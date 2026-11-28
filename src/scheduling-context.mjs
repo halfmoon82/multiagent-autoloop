@@ -3,6 +3,7 @@
 // 本模块只做文件组装与预算校验：Hub/HTTP 依赖一律由调用方经 provider 回调注入。
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { readLedger, queryActive } from './fix-ledger.mjs';
 
 export const CONTEXT_DIR = 'scheduling-context';
 export const EVENT_DETAIL_LIMIT = 4000;
@@ -18,6 +19,8 @@ const MAX_EARLIER_CHARS = 600;
 export const HANDOVER_ROUNDS = 3;
 // 每节列多少条：规则多给一些（本项目规则已排前），其余按最近在前。超出时注明总数，绝不静默截断。
 export const SECTION_LIMITS = Object.freeze({ rules: 20, runs: 10, cards: 10, dag: 10 });
+const MAX_LEDGER_BYTES = 8 * 1024;
+const MAX_INJECT_BYTES = 4 * 1024;
 const TRUNCATED_NOTE = cap => `[已截断：原文超过 ${cap} 字节，完整内容见原文路径]`;
 
 function readCapped(file, cap) {
@@ -46,6 +49,66 @@ function section(title, items, { empty = '（无）', limit = 10 } = {}) {
   const shown = list.slice(0, limit);
   const note = list.length > shown.length ? `\n（共 ${list.length} 条，此处只列前 ${shown.length} 条；其余未列出，不代表不存在）` : '';
   return `### ${title}（共 ${list.length} 条）\n${shown.map(line).join('\n')}${note}`;
+}
+
+// 修复台账：active 条目按日期最近在前（同日后写在前）；台账读取异常降级为占位并注明原因，不抛错。
+function ledgerQuery(project, query = {}) {
+  if (!project) return { entries: [], total: 0, missing: true, note: '未指定项目，无法读取修复台账' };
+  try {
+    const ledger = readLedger(project);
+    const result = queryActive(ledger, query);
+    const entries = result.entries.map((entry, index) => ({ entry, index }))
+      .sort((a, b) => (a.entry.date < b.entry.date ? 1 : a.entry.date > b.entry.date ? -1 : b.index - a.index))
+      .map(item => item.entry);
+    return { ...result, entries, problems: ledger.problems?.length ?? 0 };
+  } catch (error) {
+    return { entries: [], total: 0, missing: true, note: `修复台账读取失败（${String(error?.message || error).slice(0, 120)}），按无台账处理` };
+  }
+}
+
+const oneLine = text => String(text ?? '').replace(/[\r\n]+/g, ' ').trim();
+
+/** 按字节上限逐条装入；放不下的条目不再列出，注明「共 N 条，此处只列前 M 条」，绝不静默截断。 */
+function ledgerLines(entries, total, cap, format) {
+  const kept = [];
+  let bytes = 0;
+  for (const entry of entries) {
+    const text = format(entry);
+    const size = Buffer.byteLength(text, 'utf8') + 1;
+    if (bytes + size > cap) break;
+    kept.push(text);
+    bytes += size;
+  }
+  const note = total > kept.length ? `\n（共 ${total} 条，此处只列前 ${kept.length} 条；其余未列出，不代表不存在，完整内容见 docs/fix-ledger.jsonl）` : '';
+  return { text: kept.join('\n'), note, shown: kept.length };
+}
+
+/** 资料包「修复台账/已定决策」一节：active 条目，最近在前，有字节上限。 */
+export function buildLedgerSection(project) {
+  const result = ledgerQuery(project);
+  const head = '## 修复台账 / 已定决策（docs/fix-ledger.jsonl，只列仍生效条目）';
+  if (result.missing) return `${head}\n（${result.note || '台账缺失'}）`;
+  if (!result.entries.length) return `${head}\n（无生效条目）`;
+  const { text, note } = ledgerLines(result.entries, result.total, MAX_LEDGER_BYTES, (e) => {
+    const test = e.regressionTest ? `｜回归测试：${e.regressionTest}` : (e.decisionRef ? `｜决策出处：${oneLine(e.decisionRef)}` : '');
+    return `- ${e.id}｜${e.date}｜${e.type}｜${oneLine(e.title)}${test}`;
+  });
+  return `${head}\n（共 ${result.total} 条）\n${text}${note}`;
+}
+
+/** 派发 worker 提示的台账注入：节点写范围（contract.files）命中的 active 条目 → id+title+summary+回归测试路径。
+ *  无台账/无命中返回空串（如实为空，不编造）；读取异常降级为一行注明原因。 */
+export function buildLedgerInjection(project, files = []) {
+  const touched = (Array.isArray(files) ? files : []).filter(f => typeof f === 'string' && f);
+  if (!touched.length) return '';
+  const result = ledgerQuery(project, { files: touched });
+  if (result.missing) return result.note && !/缺失/.test(result.note) ? `【修复台账】${result.note}` : '';
+  if (!result.entries.length) return '';
+  const { text, note } = ledgerLines(result.entries, result.entries.length, MAX_INJECT_BYTES, (e) => {
+    const test = e.regressionTest ? `｜回归测试：${e.regressionTest}` : (e.decisionRef ? `｜决策出处：${oneLine(e.decisionRef)}` : '');
+    return `- ${e.id}｜${oneLine(e.title)}｜${oneLine(e.summary)}${test}`;
+  });
+  return `【修复台账·写范围相关条目（不得回退这些已修/已定内容；改动前先读对应回归测试）】\n${text}${note}`;
 }
 
 /** 状态快照：由调用方提供 provider（读 Hub/本地台账），本函数只排格式与截断；任一节异常降级为可读占位。 */
@@ -144,6 +207,7 @@ export async function buildSchedulingContext({ root, sessionId, turn, project, l
   parts.push('\n## 项目 AGENTS.md\n', agents || '（未找到 AGENTS.md）\n');
   if (contract) parts.push('\n## 调度契约（docs/scheduling-contract.md，截断版）\n', contract);
   parts.push('\n', snapshot);
+  if (project) parts.push('\n', buildLedgerSection(project));
   const handover = handoverSection(exchanges);
   if (handover) parts.push('\n', handover);
   if (lastSummary) {

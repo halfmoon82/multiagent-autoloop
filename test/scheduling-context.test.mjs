@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  buildSchedulingContext, composeTurnText, contextTrailer, truncateToBytes, codePoints,
+  buildLedgerSection, buildLedgerInjection, buildSchedulingContext, composeTurnText, contextTrailer, truncateToBytes, codePoints,
   prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, runsOfSubject,
   exchangesFrom, handoverSection, previousUnanswered,
   EVENT_DETAIL_BUDGET, CONTEXT_DIR,
@@ -273,4 +273,64 @@ test('buildSchedulingContext writes the handover section into the context file',
   assert.match(body, /## 上一轮用户原话（完整）\n+第四问/);
   assert.match(body, /## 更早的对话/);
   assert.match(body, /## 上一轮结论\n+第四答/);
+});
+
+// —— 修复台账注入（ledger-context-injection）——
+const ledgerEntry = (over = {}) => ({
+  id: 'sample-fix', date: '2026-11-01', type: 'fix', title: '示例修复', summary: '修了某处回退', regressionTest: 'test/sample.test.mjs',
+  files: ['src/sample.mjs'], status: 'active', ...over,
+});
+function withLedger(lines) {
+  const { root, project } = fixture();
+  mkdirSync(path.join(project, 'docs'), { recursive: true });
+  writeFileSync(path.join(project, 'docs', 'fix-ledger.jsonl'), lines.map(l => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n');
+  return { root, project };
+}
+
+test('资料包含台账一节：只列 active、最近在前', async () => {
+  const { root, project } = withLedger([
+    ledgerEntry({ id: 'old-fix', date: '2026-10-01' }),
+    ledgerEntry({ id: 'new-fix', date: '2026-11-20' }),
+    ledgerEntry({ id: 'dead-fix', status: 'superseded' }),
+  ]);
+  const file = await buildSchedulingContext({ root, sessionId: 's1', turn: 1, project });
+  const text = readFileSync(file, 'utf8');
+  assert.match(text, /## 修复台账 \/ 已定决策/);
+  assert.match(text, /共 2 条/);
+  assert.ok(text.indexOf('new-fix') < text.indexOf('old-fix'));
+  assert.doesNotMatch(text, /dead-fix/);
+});
+
+test('台账缺失：资料包降级为可读占位，仍落盘', async () => {
+  const { root, project } = fixture();
+  const file = await buildSchedulingContext({ root, sessionId: 's2', turn: 1, project });
+  assert.match(readFileSync(file, 'utf8'), /修复台账[\s\S]*台账文件缺失/);
+});
+
+test('台账超上限：注明总数与已列条数，不静默截断', () => {
+  const many = Array.from({ length: 200 }, (_, i) => ledgerEntry({ id: `fix-${i}`, title: `很长的标题${'x'.repeat(80)}${i}` }));
+  const { project } = withLedger(many);
+  const text = buildLedgerSection(project);
+  assert.match(text, /共 200 条，此处只列前 \d+ 条/);
+  assert.ok(Buffer.byteLength(text, 'utf8') < 9 * 1024);
+});
+
+test('写范围命中：注入 id+title+summary+回归测试；目录前缀也命中', () => {
+  const { project } = withLedger([ledgerEntry(), ledgerEntry({ id: 'other', files: ['public/'] })]);
+  const hit = buildLedgerInjection(project, ['src/sample.mjs']);
+  assert.match(hit, /sample-fix｜示例修复｜修了某处回退｜回归测试：test\/sample\.test\.mjs/);
+  assert.doesNotMatch(hit, /other/);
+  assert.match(buildLedgerInjection(project, ['public/app.js']), /other/);
+});
+
+test('写范围未命中/无 files/台账缺失：注入为空，不编造', () => {
+  const { project } = withLedger([ledgerEntry()]);
+  assert.equal(buildLedgerInjection(project, ['docs/readme.md']), '');
+  assert.equal(buildLedgerInjection(project, []), '');
+  assert.equal(buildLedgerInjection(fixture().project, ['src/sample.mjs']), '');
+});
+
+test('台账含坏行：好条目照常注入，不抛错', () => {
+  const { project } = withLedger(['{坏json', ledgerEntry()]);
+  assert.match(buildLedgerInjection(project, ['src/sample.mjs']), /sample-fix/);
 });
