@@ -55,3 +55,12 @@
 - 返工后复审沿用同一持有者，重新 claim 即续期；放弃审阅用 `release`。占位 3 小时未续期视为放弃，他人可接手。
 - DAG 节点 PR：「DAG自动审阅」以 `hub-dag-<节点id>` 占位（标识由 `src/review-claim.mjs` 的 `dagReviewHolder` 定义）；控制器合并前读取占位，持有者既不是空、也不是本节点 DAG 审阅时暂缓合并（节点记录原因、不算失败），占位释放或过期后下一轮自动合并。
 - 占位记在 PR 评论里，以 GitHub 服务器时间判先后，Codex、Claude、Hub 规则共用；持有者标识只能用 ASCII 字母、数字和 `._:-`（最长 64），且每个审阅会话或每次规则触发唯一：`<平台>-<会话 ID 或触发 ID>`，如 `codex-9f94e800`、`claude-8932a769`、`hub-pr-review-7712`。同一规则两次触发不得共用一个标识，否则会被当成续期。
+
+## 修复台账核查：触碰 active 条目按 P2
+
+2026-11-29 主人定（防回退）。目标项目的 `docs/fix-ledger.jsonl` 记录已修缺陷与已定决策（格式见 `docs/2026-11-28-fix-ledger-spec.md`）；审阅前运行 `node scripts/ledger-review.mjs --root <目标项目根> --files-from <diff 文件清单> --body-file <PR 描述>`，输出触碰的 active 条目与豁免判定。
+
+- **触碰且无豁免 → P2**：PR diff 的文件与任一 active 条目的 `files`（精确路径或目录前缀）有交集，而 PR 描述没有 `ledger-waiver: <entry-id> <理由>`，按 P2 拦截（CLI 退出码 3）。逐条核实修复，或补豁免后复审。
+- **豁免需 reviewer 确认理由成立**：有豁免只表示“作者声明可以动”，不自动放行；reviewer 必须判断理由成立（如守护已迁移、决策已被新决策取代并在台账补 `supersedes`），不成立仍按 P2。
+- **豁免格式**：每条一行 `ledger-waiver: <entry-id> <理由>`，id 须为台账 kebab-case，理由非空。格式非法按无豁免处理，核查输出会说明。豁免指向未触碰的条目不抵消其他触碰。
+- **不拦截的情形**：条目 `status` 为 superseded、或已被后续条目 `supersedes` 的不拦；未触碰任何 active 条目不拦；台账缺失输出「无台账」并如实标注，不阻塞审阅。
