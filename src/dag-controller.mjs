@@ -7,6 +7,7 @@ import { seg } from './dag-slots.mjs';
 import { nodeTier } from './dag-tier.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
+import { buildLedgerInjection } from './scheduling-context.mjs';
 
 export const HUB_TERMINAL = new Set(['done', 'cancelled', 'failed', 'nothing']);
 const SUCCESS = new Set(['done', 'accepted', 'merged']);
@@ -124,6 +125,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       `expectedAdvanceId=${run.expectedAdvanceId}（回执必须逐字一致，只从本事件 detail 读取，不得猜测）`,
       `节点契约：${JSON.stringify(node.contract || {})}`,
     ];
+    const ledger = buildLedgerInjection(root.project, node.contract?.files);
+    if (ledger) lines.push(ledger);
     // 回执模板写进派发提示：worker 只看到契约与 expectedAdvanceId 时容易漏掉 detail，
     // 中台解析出空 detail 会被判 malformed，Hub run 终态却没有合法 advance，节点白跑一轮（2026-11-19 device-binding review）。
     // 模板必须逐字可被 evaluateAdvance 接受：runId 用节点 run（不是根 run），detail 只用字符串/数字/布尔/数组。
