@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionCard, renderArchivedSessions, renderArchivedEntries, renderProjectProgress, chainUsageText } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionCard, renderArchivedSessions, renderArchivedEntries, renderProjectProgress, chainUsageText } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el } from './views.mjs';
@@ -7,7 +7,7 @@ import { initDag } from './dag-app.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
-const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionDrafts: {} };
+const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionDrafts: {}, projectsRoot: '', createdProjects: [] };
 const $ = id => document.getElementById(id);
 // 非键控列表统一走稳定替换：容器内有选区/聚焦输入/指针按下时冻结本轮，
 // 交互结束后下一轮轮询自动补齐（键控列表见下方 replaceKeyedPreserving）
@@ -25,6 +25,7 @@ export async function api(path, options = {}) {
     const error = new Error(data.error || `请求失败（${response.status}）`);
     error.status = response.status;
     if (data.conflict) error.conflict = data.conflict; // 同项目同类型已有会话：界面据此给出继续/替换
+    if (data.kind) { error.kind = data.kind; error.code = data.code; error.retryable = data.retryable === true; error.project = data.project || null; } // 新建项目：本地/远端分类与重试入口
     throw error;
   }
   return data;
@@ -41,7 +42,7 @@ export async function refresh() {
     if (serial) state.serial = serial;
     else if (!state.serial) state.serial = { chains: [] };
     state.archived = archives?.sessions || [];
-    state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.sessions = sessions || []; state.projects = projectData.projects || []; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; setConnection(true, '已连接'); if (noticeError) { noticeError = false; showNotice(''); } render(); dag.refreshDag();
+    state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.sessions = sessions || []; state.projects = projectData.projects || []; state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; setConnection(true, '已连接'); if (noticeError) { noticeError = false; showNotice(''); } render(); dag.refreshDag();
   } catch (error) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
   finally { state.loading = false; }
 }
@@ -63,6 +64,8 @@ function syncProjectFilter() {
   const select = $('project-filter');
   if (hasLiveInteraction(select)) return; // 下拉展开或聚焦时不动选项，避免打断选择
   const projects = collectProjects({ rules: state.rules, runs: state.snapshot.runs || [], cards: state.snapshot.cards || [], sessions: state.sessions });
+  // 刚创建的项目还没有规则/会话，不在上面四个来源里：就地并入下拉，选中后再有数据自然去重。
+  for (const created of state.createdProjects) if (!projects.some(item => projectName(item) === projectName(created))) projects.push(created);
   const byKey = new Map();
   for (const project of projects) {
     const key = projectName(project);
@@ -729,6 +732,57 @@ $('overview-dag-new').addEventListener('click', () => showView('authorize'));
 $('new-session-request').addEventListener('input', clearDialogFeedback);
 $('new-session-project').addEventListener('change', clearDialogFeedback);
 overrideButtons.forEach(button => button.addEventListener('click', clearDialogFeedback));
+// ---- 新建项目（页头「＋」）----
+const projectCreateDialog = $('project-create-dialog');
+const projectCreateName = $('project-create-name');
+const projectCreateSubmit = $('project-create-submit');
+const projectCreateRetry = $('project-create-retry');
+let projectCreateBusy = false;
+function createPathPreview() { // pathPreview：名称变化时实时刷新「将创建」的本地路径与远端地址
+  const name = projectCreateName.value.trim();
+  projectCreateName.classList.toggle('invalid', name.length > 0 && !projectNameValid(name));
+  projectCreateSubmit.disabled = projectCreateBusy || !projectNameValid(name);
+  $('project-create-preview').replaceChildren(renderProjectCreatePreview(name, state.projectsRoot));
+}
+function resetProjectCreateFeedback() {
+  $('project-create-ok').hidden = true; $('project-create-error').hidden = true; projectCreateRetry.hidden = true;
+}
+function setProjectCreateBusy(busy) {
+  projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; createPathPreview();
+}
+function openProjectCreate() {
+  projectCreateName.value = ''; resetProjectCreateFeedback(); setProjectCreateBusy(false);
+  projectCreateDialog.showModal(); projectCreateName.focus();
+}
+async function submitProjectCreate(retry) {
+  const name = projectCreateName.value.trim();
+  if (projectCreateBusy || !projectNameValid(name)) return;
+  resetProjectCreateFeedback(); setProjectCreateBusy(true);
+  try {
+    const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(retry ? { name, retryRemote: true } : { name }) });
+    const created = result.project;
+    if (!state.createdProjects.includes(created.path)) state.createdProjects.push(created.path);
+    state.projectFilter = projectName(created.path);
+    const ok = $('project-create-ok');
+    ok.textContent = `✓ 创建成功：本地仓库 + GitHub 私有远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
+    if (result.remote?.url) { ok.append(document.createTextNode(' 远端：')); const link = el('a', '', result.remote.url); link.href = result.remote.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; ok.append(link); }
+    ok.hidden = false;
+    render(); refresh();
+    showToast(`项目 ${created.name} 已创建并选中`);
+    setTimeout(() => { if (projectCreateDialog.open && !projectCreateBusy) projectCreateDialog.close(); }, 1500);
+  } catch (error) {
+    const box = $('project-create-error');
+    box.textContent = `✗ ${error.message}`; box.dataset.kind = error.kind || 'request'; box.hidden = false;
+    // 远端失败：本地已建好，刷新列表让它可选，并给出重试入口；本地失败什么都没留下，无需重试。
+    if (error.kind === 'remote' && error.retryable) { projectCreateRetry.hidden = false; if (error.project?.path && !state.createdProjects.includes(error.project.path)) state.createdProjects.push(error.project.path); refresh(); }
+  } finally { setProjectCreateBusy(false); }
+}
+$('new-project-entry').addEventListener('click', openProjectCreate);
+projectCreateDialog.querySelectorAll('.js-close-project-create').forEach(button => button.addEventListener('click', () => projectCreateDialog.close()));
+projectCreateName.addEventListener('input', () => { resetProjectCreateFeedback(); createPathPreview(); });
+projectCreateName.addEventListener('keydown', event => { if (event.key === 'Enter' && !projectCreateSubmit.disabled) { event.preventDefault(); submitProjectCreate(false); } });
+projectCreateSubmit.addEventListener('click', () => submitProjectCreate(false));
+projectCreateRetry.addEventListener('click', () => submitProjectCreate(true));
 $('project-filter').addEventListener('change', event => { state.projectFilter = event.target.value; render(); });
 $('clear-project-filter').addEventListener('click', () => { state.projectFilter = ''; render(); });
 $('refresh').addEventListener('click', refresh);

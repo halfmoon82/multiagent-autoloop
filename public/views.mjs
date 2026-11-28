@@ -495,3 +495,17 @@ export function renderWorkSections(snapshot, rules = [], agentNames = {}, detour
     attention: renderAttention(snapshot, rules, agentNames, detours, delegated),
   };
 }
+
+// 新建项目：名称实时校验与路径/远端预览（纯函数，渲染只用 textContent，不拼 HTML）。
+export const PROJECT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export function projectNameValid(name) { return typeof name === 'string' && name.length <= 100 && PROJECT_NAME_PATTERN.test(name); }
+export function renderProjectCreatePreview(name, root) {
+  const text = String(name || '').trim();
+  const box = el('div');
+  if (!text) { box.textContent = '输入名称后预览将创建的路径'; return box; }
+  if (!projectNameValid(text)) { box.append(el('span', 'invalid-hint', '名称需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾')); return box; }
+  const base = String(root || '').replace(/\/+$/, '');
+  const line = (label, strong, tail) => { const row = el('div'); row.append(document.createTextNode(label), el('b', '', strong), document.createTextNode(tail)); return row; };
+  box.append(line('将创建：', `${base}/${text}`, '（git init + 初始提交）'), line('远端：', `GitHub 私有仓库 ${text}`, '（gh 当前登录账号下，关联 origin 并首次推送）'));
+  return box;
+}

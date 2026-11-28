@@ -14,6 +14,7 @@ import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-s
 import { DEFAULT_MAX_SESSIONS, MAX_SESSIONS_UPPER_BOUND } from './config.mjs';
 import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
 import { discoverGitProjects } from './projects.mjs';
+import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { readDetours, publicDetour } from './detour.mjs';
 import { loadChains, chainRuleNames } from './serial-progress.mjs';
 import { aggregateProjectUsage } from './project-usage.mjs';
@@ -220,6 +221,12 @@ function modelMap(agents = []) {
   return { ...modelLabels(), ...Object.fromEntries(agents.filter(agent => agent.model).map(agent => [agent.id, agent.model])) };
 }
 
+// discoverGitProjects 有 30 秒缓存且不对外提供失效入口；换一个带哨兵根目录的调用会使缓存键失配，
+// 下一次真实调用必然重扫，新建的项目因此立即可见。哨兵目录不存在，扫描无副作用。
+function invalidateProjectDiscovery(config) {
+  discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
+}
+
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') return jsonResponse(res, 200, await hubRequest(config, '/v1/state'));
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
@@ -237,7 +244,7 @@ async function handleApi(config, req, res, url) {
     warning: config.maxSessionsWarning || null,
   });
   if (req.method === 'GET' && url.pathname === '/api/session-archives') return jsonResponse(res, 200, { sessions: await config.schedulingSessions.listArchived() });
-  if (req.method === 'GET' && url.pathname === '/api/projects') return jsonResponse(res, 200, { projects: discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }) });
+  if (req.method === 'GET' && url.pathname === '/api/projects') return jsonResponse(res, 200, { projects: discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), projectsRoot: config.projectsRoot || DEFAULT_PROJECTS_ROOT });
   if (req.method === 'GET' && url.pathname === '/api/card-router') {
     if (!config.cardRouting) throw new RequestError(503, '卡片路由不可用（未配置数据目录）');
     return jsonResponse(res, 200, config.cardRouting.status());
@@ -396,6 +403,18 @@ async function handleApi(config, req, res, url) {
     const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === record.project);
     if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
     return jsonResponse(res, 201, await config.schedulingSessions.continueSession(id));
+  }
+  if (req.method === 'POST' && url.pathname === '/api/projects') {
+    // 根目录只信服务端配置，不接受请求指定；远端失败后本地已存在，同样让发现缓存失效，项目立即可选。
+    const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+    try {
+      const created = body.retryRemote === true ? await retryProjectRemote(options) : await createProject(options);
+      invalidateProjectDiscovery(config);
+      return jsonResponse(res, body.retryRemote === true ? 200 : 201, { project: { name: created.name, path: created.path }, remote: created.remote });
+    } catch (error) {
+      if (error instanceof ProjectCreateError && error.project) invalidateProjectDiscovery(config);
+      throw error;
+    }
   }
   if (req.method === 'POST' && url.pathname === '/api/scheduling-sessions') {
     const project = String(body.project || '');
@@ -562,8 +581,8 @@ export function createConsoleServer(config, schedulingSessions) {
     if (!isPublicHost && !['127.0.0.1', 'localhost'].includes(host)) return jsonResponse(res, 403, { error: '控制台只接受本机地址' });
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
-      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
-      return jsonResponse(res, status, { error: error.message, ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}) });
+      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
+      return jsonResponse(res, status, { error: error.message, ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
     }
     const asset = FILES.get(url.pathname);
     if (asset && req.method === 'GET') {
