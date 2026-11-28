@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>会话搜索 · 可交互设计稿（进行中 + 已归档分组）</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;background:#0f1115;color:#e8eaf0}
+.layout{display:grid;grid-template-columns:360px 1fr;min-height:100vh}
+.side{border-right:1px solid #23262e;padding:14px;overflow-y:auto}
+.search input{width:100%;box-sizing:border-box;background:#171a21;border:1px solid #2a2e39;border-radius:8px;color:#e8eaf0;padding:9px 10px;font-size:13px}
+.group{font-size:12px;color:#8b91a0;margin:16px 0 6px;letter-spacing:.04em}
+.item{padding:10px 12px;border:1px solid #23262e;border-radius:10px;margin-bottom:8px;cursor:pointer}
+.item:hover{border-color:#33405a}
+.item.active{border-color:#2563eb}
+.title{font-size:13px;font-weight:600}
+.sub{font-size:11px;color:#8b91a0;margin-top:3px}
+.tag{display:inline-block;font-size:10px;border:1px solid #2a2e39;border-radius:6px;padding:1px 6px;color:#8b91a0;margin-left:6px}
+.tag.arch{color:#d9b36a;border-color:#4a3b1e}
+.hit{color:#6ea8fe}
+.empty{padding:14px;border:1px dashed #2a2e39;border-radius:10px;color:#8b91a0;font-size:12px;line-height:1.7}
+.main{padding:24px;color:#8b91a0;font-size:13px;line-height:1.8}
+.main .card{border:1px solid #23262e;border-radius:12px;padding:18px 20px;background:#14171d;color:#e8eaf0}
+.main .card h3{margin:0 0 6px;font-size:15px}
+.main .card .ro{font-size:11px;color:#d9b36a;border:1px solid #4a3b1e;border-radius:6px;padding:1px 6px}
+.main .body{margin-top:10px;font-size:13px;color:#aab1c0;white-space:pre-line}
+</style></head>
+<body>
+<div class="layout">
+  <div class="side">
+    <div class="search"><input id="q" placeholder="搜索会话（标题 / 提示词 / 项目 / 归档摘要）" aria-label="搜索会话" autocomplete="off"></div>
+    <div id="results"></div>
+  </div>
+  <div class="main" id="main">在左侧输入关键词试试，例如「回退」「fix9」「脱敏」。<br>点击进行中结果 → 打开会话工作区；点击已归档结果 → 打开只读归档视图。</div>
+</div>
+<script>
+const SESSIONS = [
+  {id:'s1', kind:'active', tag:'调度', title:'防回退机制派发跟进', project:'auto调度', time:'10:12', prompt:'我需要给整个通过 auto 调度完成开发的项目加一个防回退机制', hit:'首轮提示词'},
+  {id:'s2', kind:'active', tag:'设计', title:'控制台新建项目 + 会话搜索设计', project:'auto调度', time:'11:20', prompt:'新建项目含远端，会话搜索分进行中与已归档', hit:'首轮提示词'},
+  {id:'s3', kind:'active', tag:'调度', title:'本地脱敏周检', project:'本地脱敏', time:'09:40', prompt:'检查本周脱敏任务运行状态', hit:'项目名'},
+  {id:'a1', kind:'archived', title:'fix11 移除确认执行范围入口', project:'auto调度', time:'11-27', summary:'主人决定移除该入口，防止范围回退与误授权', hit:'归档摘要'},
+  {id:'a2', kind:'archived', title:'fix9 落盘去掉确认按钮', project:'auto调度', time:'11-26', summary:'落盘节点：去掉「确认执行范围」按钮', hit:'标题'},
+  {id:'a3', kind:'archived', title:'脱敏规则评审', project:'本地脱敏', time:'11-25', summary:'评审占位符复用键不做空白归并的决策', hit:'归档摘要'},
+];
+const q = document.getElementById('q'), results = document.getElementById('results'), main = document.getElementById('main');
+const esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function hay(s){ return (s.title+' '+s.prompt+' '+s.project+' '+(s.summary||'')).toLowerCase(); }
+function mark(text, kw){
+  const i = text.toLowerCase().indexOf(kw.toLowerCase());
+  if (i < 0) return esc(text);
+  return esc(text.slice(0,i)) + '<span class="hit">' + esc(text.slice(i, i+kw.length)) + '</span>' + esc(text.slice(i+kw.length));
+}
+function render(){
+  const kw = q.value.trim();
+  const list = kw ? SESSIONS.filter(s => hay(s).includes(kw.toLowerCase())) : SESSIONS;
+  const active = list.filter(s => s.kind==='active'), arch = list.filter(s => s.kind==='archived');
+  let html = '';
+  if (kw && !list.length) {
+    html = `<div class="empty">没有匹配「${esc(kw)}」的会话。换个关键词试试；搜索覆盖进行中与已归档会话的标题、提示词、项目名与归档摘要。</div>`;
+  } else {
+    if (active.length) html += `<div class="group">进行中（${active.length}）</div>` + active.map(s => item(s, kw)).join('');
+    if (arch.length) html += `<div class="group">已归档（${arch.length}）</div>` + arch.map(s => item(s, kw)).join('');
+    if (!kw) html = `<div class="group">进行中（${active.length}）</div>` + active.map(s => item(s,'')).join('')
+                  + `<div class="group">已归档（${arch.length}）</div>` + arch.map(s => item(s,'')).join('');
+  }
+  results.innerHTML = html;
+  results.querySelectorAll('.item').forEach(el => el.addEventListener('click', () => openSession(el.dataset.id, el)));
+}
+function item(s, kw){
+  const t = kw ? mark(s.title, kw) : esc(s.title);
+  const tag = s.kind==='archived' ? '<span class="tag arch">已归档</span>' : `<span class="tag">${s.tag}</span>`;
+  return `<div class="item" data-id="${s.id}"><div class="title">${t}${tag}</div><div class="sub">${esc(s.project)} · ${esc(s.time)} · 命中：${esc(s.hit)}</div></div>`;
+}
+function openSession(id, el){
+  results.querySelectorAll('.item').forEach(x => x.classList.remove('active'));
+  el.classList.add('active');
+  const s = SESSIONS.find(x => x.id===id);
+  if (s.kind==='active') {
+    main.innerHTML = `<div class="card"><h3>${esc(s.title)}</h3><div class="sub">${esc(s.project)} · ${esc(s.time)} · ${esc(s.tag)}会话</div><div class="body">（会话工作区：转录 + 输入框 + 操作，沿用现有布局，此处略）</div></div>`;
+  } else {
+    main.innerHTML = `<div class="card"><h3>${esc(s.title)} <span class="ro">只读归档</span></h3><div class="sub">${esc(s.project)} · 归档于 ${esc(s.time)}</div><div class="body">归档摘要：${esc(s.summary)}\n\n（只读归档视图：转录回看 + 「继续」按钮，沿用现有归档查看交互，此处略）</div></div>`;
+  }
+}
+q.addEventListener('input', render);
+render();
+</script>
+</body></html>

@@ -1,0 +1,66 @@
+{
+  "plan_id": "2026-11-29-console-project-create-search",
+  "title": "控制台新建项目（含 GitHub 私有远端）+ 会话搜索（进行中/已归档分组）",
+  "design": {
+    "manifestPath": "docs/design/2026-11-28-console-project-create-search-baseline/design-manifest.json",
+    "approvalPath": "docs/design/2026-11-28-console-project-create-search-baseline/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "project-create",
+      "title": "新建项目：后端 createProject + POST /api/projects + 页头「＋」入口与创建面板",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-0",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD docs/2026-11-29-console-project-create-search-prd.md 与 spec docs/2026-11-29-console-project-create-search-spec.md（主人 2026-11-29 确认设计与方案：含 GitHub 私有远端、根目录 /Volumes/Storage/Projects、纯「＋」图标入口）。设计基线 docs/design/2026-11-28-console-project-create-search-baseline/（已批准）。",
+        "output": "1) src/project-create.mjs：createProject——kebab-case 校验、root 默认 /Volumes/Storage/Projects 可经 config.json 覆盖、realpath 防越界、建目录 + git init + 初始提交 + gh repo create 私有 + 关联 origin + 首次推送，本地失败清理新建目录、远端失败保留本地并支持重试关联，并发同名加锁，复用 src/git-safe.mjs；2) POST /api/projects 走既有写安全校验（Host/Origin、X-Console-Request、JSON、参数校验），成功后项目自动被 discoverGitProjects 发现（处理缓存 TTL）；3) 前端页头「＋」纯图标按钮 + 创建面板：实时 kebab-case 校验、本地路径与远端地址实时预览、创建中状态、成功/失败（本地/远端分类）提示，成功后就地插入下拉并选中；渲染用 textContent 等安全方式。",
+        "error_behavior": "名称非法/同名已存在/磁盘不可写就地提示且不产生半截目录；远端失败（gh 未登录/远端同名）保留本地仓库、返回结构化错误与重试入口；API 参数非法 400，越界路径拒绝。",
+        "acceptance_example": "test/project-create.test.mjs 用临时目录与假 gh 覆盖校验/越界/本地失败清理/远端失败保留/幂等；浏览器回归覆盖打开面板→输入→预览→创建→选中链路；npm test 与 npm run test:browser 通过。",
+        "files": [
+          "src/project-create.mjs",
+          "src/server.mjs",
+          "src/config.mjs",
+          "public/index.html",
+          "public/app.mjs",
+          "public/views.mjs",
+          "test/project-create.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": ["project-create"],
+          "states": ["form", "success", "error"],
+          "interactions": ["open-create-entry", "path-preview", "submit-create", "remote-repo-link"]
+        }
+      }
+    },
+    {
+      "id": "session-search",
+      "title": "会话搜索：关键词命中进行中与已归档会话，分组展示并可打开只读归档视图",
+      "depends_on": ["project-create"],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD/Spec 同 N1。现状缺陷：public/app.mjs 的 sessionQuery 只过滤当前标签页在跑会话的首轮提示词/会话 ID/项目名，不搜已归档；归档数据来自 session-archive 既有存档。",
+        "output": "1) 搜索匹配字段扩为标题/首轮提示词/项目名/归档摘要；归档摘要取 session-archive 既有存档元数据，不足时在 API 层补只读摘要（不读全文转录、不引入索引服务）；2) 结果分「进行中」「已归档」两组展示，各组标注条数，每条显示命中来源并高亮关键词；3) 点进行中结果打开会话工作区，点已归档结果打开只读归档视图（沿用 archivedView 交互）；4) 无结果时如实提示并说明搜索覆盖范围；5) 标签页切换与搜索的相互影响按实现合理性处理并在 PR 说明。",
+        "error_behavior": "归档摘要读取失败降级为仅标题/项目名匹配并如实标注；渲染一律 textContent 等安全方式，不拼接不可信 HTML。",
+        "acceptance_example": "单测覆盖各匹配字段/分组/空结果/摘要缺失降级；浏览器回归覆盖搜索→分组→点击归档结果→只读视图链路；npm test 与 npm run test:browser 通过。",
+        "files": [
+          "public/app.mjs",
+          "public/views.mjs",
+          "src/server.mjs",
+          "src/session-archive.mjs",
+          "test/session-search.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": ["session-search"],
+          "states": ["results", "empty-result"],
+          "interactions": ["keyword-search", "grouped-active-archived", "open-archived-result"]
+        }
+      }
+    }
+  ]
+}

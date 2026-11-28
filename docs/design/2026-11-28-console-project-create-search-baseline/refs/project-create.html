@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>新建项目 · 可交互设计稿（控制台网页版）</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;background:#0f1115;color:#e8eaf0}
+.topbar{display:flex;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid #23262e;font-size:14px}
+.topbar .spacer{flex:1}
+select,input,button{font-size:13px;font-family:inherit}
+select{background:#171a21;border:1px solid #2a2e39;border-radius:8px;color:#e8eaf0;padding:7px 10px}
+.btn{background:#171a21;border:1px solid #2a2e39;border-radius:8px;color:#6ea8fe;padding:7px 12px;cursor:pointer}
+.btn:hover{border-color:#33405a}
+.btn.icon{padding:5px 10px;font-size:15px;line-height:1;font-weight:600}
+.btn.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+.btn.primary:disabled{opacity:.45;cursor:not-allowed}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:flex-start;justify-content:center;padding-top:12vh}
+.overlay.open{display:flex}
+.panel{width:520px;background:#14171d;border:1px solid #23262e;border-radius:12px;padding:20px 22px}
+.panel h2{margin:0 0 4px;font-size:16px}
+.hint{font-size:12px;color:#8b91a0;margin-bottom:6px}
+.field{margin-top:12px}
+.field label{display:block;font-size:12px;color:#8b91a0;margin-bottom:6px}
+.field input{width:100%;box-sizing:border-box;background:#171a21;border:1px solid #2a2e39;border-radius:8px;color:#e8eaf0;padding:9px 10px}
+.field input.invalid{border-color:#8a3535}
+.path{font-size:12px;color:#8b91a0;margin-top:8px;font-family:ui-monospace,monospace;line-height:1.7}
+.path b{color:#c9d4ea;font-weight:600}
+.actions{display:flex;gap:10px;margin-top:18px;justify-content:flex-end;align-items:center}
+.msg{border-radius:8px;padding:10px 12px;font-size:13px;margin-top:14px;display:none;line-height:1.6}
+.msg.show{display:block}
+.ok{border:1px solid #1d4d2b;background:#12241a;color:#7fd79a}
+.err{border:1px solid #5a2626;background:#2a1515;color:#e08f8f}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid #6ea8fe;border-top-color:transparent;border-radius:50%;animation:r .8s linear infinite;vertical-align:-2px;margin-right:6px}
+@keyframes r{to{transform:rotate(360deg)}}
+.demo{margin:14px auto 0;max-width:520px;font-size:12px;color:#5b6170;text-align:center}
+.demo button{background:none;border:1px dashed #2a2e39;color:#5b6170;border-radius:6px;padding:3px 8px;margin:0 3px;cursor:pointer;font-size:11px}
+.toast{position:fixed;top:14px;right:16px;background:#12241a;border:1px solid #1d4d2b;color:#7fd79a;border-radius:8px;padding:9px 12px;font-size:13px;display:none}
+</style></head>
+<body>
+<div class="topbar">
+  <span>项目</span>
+  <select id="project-select" aria-label="按项目筛选"><option value="">全部</option><option selected>auto调度</option><option>socialmedia-agent</option></select>
+  <button class="btn icon" id="new-project-entry" aria-label="新建项目" title="新建项目">＋</button>
+  <span class="spacer"></span><span style="color:#8b91a0;font-size:12px">已连接</span>
+</div>
+
+<div class="overlay" id="overlay">
+  <div class="panel" role="dialog" aria-label="新建项目">
+    <h2>新建项目</h2>
+    <div class="hint">在本机项目根目录下创建文件夹并初始化为 Git 仓库，同时在 GitHub 创建同名私有远端仓库并关联 origin、完成首次推送；创建后自动进入控制台项目列表。</div>
+    <div class="field"><label for="name-input">项目名称（kebab-case，小写字母/数字/中划线）</label>
+      <input id="name-input" placeholder="例如 my-new-tool" autocomplete="off"></div>
+    <div class="path" id="path-preview">输入名称后预览将创建的路径</div>
+    <div class="msg ok" id="msg-ok"></div>
+    <div class="msg err" id="msg-err"></div>
+    <div class="actions">
+      <span id="busy" style="display:none;font-size:12px;color:#8b91a0"><span class="spin"></span>正在创建（本地 → 远端 → 推送）…</span>
+      <button class="btn" id="cancel-btn">取消</button>
+      <button class="btn primary" id="create-btn" disabled>创建项目</button>
+    </div>
+  </div>
+</div>
+
+<div class="demo">演示控制（非设计内容）：
+  <button data-demo="success">模拟成功</button>
+  <button data-demo="local-fail">模拟本地失败</button>
+  <button data-demo="remote-fail">模拟远端失败</button>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const overlay = $('overlay'), nameInput = $('name-input'), createBtn = $('create-btn');
+const KEBAB = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+let demoMode = 'success';
+
+function refresh() {
+  const name = nameInput.value.trim();
+  const ok = KEBAB.test(name);
+  nameInput.classList.toggle('invalid', name.length > 0 && !ok);
+  createBtn.disabled = !ok;
+  $('path-preview').innerHTML = ok
+    ? `将创建：<b>/Volumes/Storage/Projects/${name}</b>（git init + 初始提交）<br>远端：<b>github.com/halfmoon82/${name}</b>（私有，关联 origin 并首次推送）`
+    : (name ? '<span style="color:#e08f8f">名称需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾</span>' : '输入名称后预览将创建的路径');
+  hideMsgs();
+}
+function hideMsgs(){ $('msg-ok').classList.remove('show'); $('msg-err').classList.remove('show'); }
+function openPanel(){ overlay.classList.add('open'); nameInput.value=''; refresh(); nameInput.focus(); }
+function closePanel(){ overlay.classList.remove('open'); $('busy').style.display='none'; }
+
+$('new-project-entry').addEventListener('click', openPanel);
+$('cancel-btn').addEventListener('click', closePanel);
+overlay.addEventListener('click', e => { if (e.target === overlay) closePanel(); });
+nameInput.addEventListener('input', refresh);
+nameInput.addEventListener('keydown', e => { if (e.key === 'Enter' && !createBtn.disabled) createBtn.click(); });
+
+document.querySelectorAll('[data-demo]').forEach(b => b.addEventListener('click', () => {
+  demoMode = b.dataset.demo;
+  if (!overlay.classList.contains('open')) openPanel();
+  if (!KEBAB.test(nameInput.value.trim())) { nameInput.value = 'my-new-tool'; refresh(); }
+}));
+
+createBtn.addEventListener('click', () => {
+  hideMsgs(); $('busy').style.display='inline'; createBtn.disabled = true;
+  const name = nameInput.value.trim();
+  setTimeout(() => {
+    $('busy').style.display='none'; createBtn.disabled = false;
+    if (demoMode === 'success') {
+      $('msg-ok').textContent = `✓ 创建成功：本地仓库 + GitHub 私有远端已就绪，${name} 已加入项目列表并自动选中，可直接新建调度会话。`;
+      $('msg-ok').classList.add('show');
+      const opt = document.createElement('option'); opt.textContent = name; opt.selected = true;
+      $('project-select').append(opt);
+      setTimeout(() => { closePanel(); const t=$('toast'); t.textContent=`项目 ${name} 已创建并选中`; t.style.display='block'; setTimeout(()=>t.style.display='none',2500); }, 1200);
+    } else if (demoMode === 'local-fail') {
+      $('msg-err').textContent = '✗ 创建失败：同名文件夹已存在（/Volumes/Storage/Projects/' + name + '）。本地与远端均未产生任何变更。';
+      $('msg-err').classList.add('show');
+    } else {
+      $('msg-err').innerHTML = '✗ 远端创建失败：gh 未登录或远端同名仓库已存在。<b>本地仓库已建好并保留</b>，修复后可在项目内重试关联，不会重复建本地目录。';
+      $('msg-err').classList.add('show');
+    }
+  }, 900);
+});
+</script>
+</body></html>

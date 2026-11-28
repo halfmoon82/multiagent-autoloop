@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "designId": "console-project-create-search-2026-11-28",
+  "artifacts": [
+    {
+      "path": "docs/design/2026-11-28-console-project-create-search-baseline/refs/project-create.html",
+      "sha256": "2e4b85cbaa0eaca1d053bb713c3afa55bfd44214a91982ab869999ee625834c9"
+    },
+    {
+      "path": "docs/design/2026-11-28-console-project-create-search-baseline/refs/session-search.html",
+      "sha256": "30157641fe7c45c7db1396b9f068c2ded2e81ed472743bd1d59e92ec7beabfa5"
+    },
+    {
+      "path": "docs/design/2026-11-28-console-project-create-search-baseline/verifiers/console-design.verify.mjs",
+      "sha256": "3c4ddfffa8d6745c70ecdeb5ef6d9c6cc941c200e435c01c97223d588280efa5"
+    },
+    {
+      "path": "docs/design/2026-11-28-console-project-create-search-baseline/verifiers/console-design-fallback.mjs",
+      "sha256": "11a223dd05a972225ddd2bc403dd2554fdbf473fd8ea9410d6cf4e11d937cbd3"
+    }
+  ],
+  "verifierPath": "docs/design/2026-11-28-console-project-create-search-baseline/verifiers/console-design.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-11-28-console-project-create-search-baseline/verifiers/console-design-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "project-create",
+      "route": "header#project-filter",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "form",
+        "success",
+        "error"
+      ],
+      "interactions": [
+        "open-create-entry",
+        "path-preview",
+        "submit-create",
+        "remote-repo-link"
+      ],
+      "referencePaths": [
+        "docs/design/2026-11-28-console-project-create-search-baseline/refs/project-create.html"
+      ]
+    },
+    {
+      "id": "session-search",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "results",
+        "empty-result"
+      ],
+      "interactions": [
+        "keyword-search",
+        "grouped-active-archived",
+        "open-archived-result"
+      ],
+      "referencePaths": [
+        "docs/design/2026-11-28-console-project-create-search-baseline/refs/session-search.html"
+      ]
+    }
+  ]
+}
