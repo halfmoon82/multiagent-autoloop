@@ -46,6 +46,11 @@ const state = { runs: [
     {id:'project-create',label:'新建项目',status:'active',wave:2,percent:45},
     {id:'session-search',label:'会话搜索',status:'pending',wave:3,percent:0},
     {id:'apk-build',label:'APK 打包',status:'pending',wave:4,percent:0}]},
+  { id:'dagrun-mx0lk2vf', title:'防回退机制（并行示例）', kind:'dag', nodes:[
+    {id:'fix-ledger-core',label:'台账核心',status:'done',wave:1,percent:100},
+    {id:'ctx-injection',label:'注入',status:'active',wave:2,percent:60},
+    {id:'review-gate',label:'审阅门',status:'active',wave:2,percent:30},
+    {id:'closeout',label:'沉淀闭环',status:'pending',wave:3,percent:0}]},
   { id:'v6', title:'V6 串行链', kind:'serial', nodes:[
     {id:'n1',label:'节点一',status:'done',wave:1,percent:100},
     {id:'n2',label:'节点二',status:'review',wave:1,percent:60},

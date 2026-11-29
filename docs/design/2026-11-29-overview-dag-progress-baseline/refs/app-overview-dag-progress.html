@@ -26,17 +26,25 @@ svg{display:block;cursor:pointer}
   <div class="header">总览</div>
   <div class="group">项目进度</div>
   <div id="cards"></div>
-  <div class="demo">演示控制（非设计内容）：<button id="advance">模拟节点推进</button></div>
+  <div class="demo">演示控制（非设计内容）：<button id="advance">模拟节点推进</button><button id="toggle-parallel">切换并行示例</button></div>
 </div>
 <script>
 const COMPLETION = { done:1, active:.3, review:.6, rework:.75, blocked:.2, pending:0 };
 const waveHue = w => Math.round((168 + (Math.max(1, w) - 1) * 137.5) % 360);
 const segColor = n => `hsl(${waveHue(n.wave)},52%,${Math.round(72 - 45 * COMPLETION[n.status])}%)`;
-const run = { id:'dagrun-mx174qce', title:'App 端功能补齐', nodes:[
-  {id:'refresh-fix',label:'启动修复',status:'done',wave:1,percent:100},
-  {id:'project-create',label:'新建项目',status:'active',wave:2,percent:45},
-  {id:'session-search',label:'会话搜索',status:'pending',wave:3,percent:0},
-  {id:'apk-build',label:'APK 打包',status:'pending',wave:4,percent:0}]};
+const RUNS = {
+  serial: { id:'dagrun-mx174qce', title:'App 端功能补齐', nodes:[
+    {id:'refresh-fix',label:'启动修复',status:'done',wave:1,percent:100},
+    {id:'project-create',label:'新建项目',status:'active',wave:2,percent:45},
+    {id:'session-search',label:'会话搜索',status:'pending',wave:3,percent:0},
+    {id:'apk-build',label:'APK 打包',status:'pending',wave:4,percent:0}]},
+  parallel: { id:'dagrun-mx0lk2vf', title:'防回退机制（并行示例）', nodes:[
+    {id:'fix-ledger-core',label:'台账核心',status:'done',wave:1,percent:100},
+    {id:'ctx-injection',label:'注入',status:'active',wave:2,percent:60},
+    {id:'review-gate',label:'审阅门',status:'active',wave:2,percent:30},
+    {id:'closeout',label:'沉淀闭环',status:'pending',wave:3,percent:0}]}
+};
+let run = RUNS.serial;
 let selectedId='';
 const NS='http://www.w3.org/2000/svg';
 const SIZE=280,R=90,STROKE=36,BULGE=12,ISTROKE=7,IGAP=4;
@@ -94,6 +102,9 @@ function render(){
   const d=document.createElement('div');d.className='detail';d.innerHTML=detailHtml();card.append(d);
   host.append(card);
 }
+document.getElementById('toggle-parallel').addEventListener('click',()=>{
+  run = run===RUNS.serial ? RUNS.parallel : RUNS.serial; selectedId=''; render();
+});
 document.getElementById('advance').addEventListener('click',()=>{
   const act=run.nodes.find(x=>x.status==='active');
   if(act){act.percent=Math.min(100,act.percent+25);if(act.percent===100){act.status='done';const nx=run.nodes.find(x=>x.status==='pending');if(nx){nx.status='active';nx.percent=15;}}}
