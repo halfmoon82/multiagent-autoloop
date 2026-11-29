@@ -89,6 +89,78 @@ export async function requestProjectCreate(client, { name, retryRemote = false }
   return { status: 'network-error', message };
 }
 
+// ---- 会话搜索（app-session-search，设计面 app-session-search）：纯逻辑，便于脱离 DOM 测试 ----
+// 口径与网页版 public/views.mjs 的 searchSessions 一致：标题 / 首轮提示词 / 项目名 / 归档摘要（不含完整转录）。
+// 设计合同：states results / empty-result；interactions keyword-search / grouped-active-archived / open-archived-result。
+export const SEARCH_SCOPE_TEXT = '搜索范围：标题、首轮提示词、项目名、归档摘要（不含完整转录）。';
+const flatText = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+const SUMMARY_MAX = 240;
+// 与 src/session-archive.mjs 的 archiveSearchSummary 同口径（契约测试守门）：只取存档已有元数据，不遍历全文、不建索引。
+export function archiveSearchSummary(record) {
+  const messages = Array.isArray(record?.messages) ? record.messages : [];
+  const firstUser = messages.find(message => message?.role === 'user' && message.text);
+  const lastAgent = [...messages].reverse().find(message => message?.role !== 'user' && message?.text);
+  const title = flatText(firstUser?.text || record?.prompt || '').slice(0, 120);
+  const summary = flatText(lastAgent?.text || '').slice(0, SUMMARY_MAX);
+  return { title, summary };
+}
+const searchProjectLabel = raw => {
+  const text = String(raw ?? '').trim().replace(/[/\\]+$/, '');
+  return text ? (text.split(/[/\\]/).filter(Boolean).pop() || text) : '';
+};
+const sourcesOf = (fields, needle) => fields
+  .filter(([, text]) => flatText(text).toLowerCase().includes(needle)).map(([label]) => label);
+
+/**
+ * 在已套用项目筛选的快照上做搜索。返回 null 表示没有关键词（沿用既有列表）。
+ * 与类型筛选取交集（进行中/已归档两组都受限），项目筛选由调用方在快照层先行过滤。
+ * 归档摘要缺失（原始存档读不到或没有智能体回复）时该条降级为标题/首轮提示词/项目名匹配，并带 degraded 标记。
+ */
+export function searchSessionList({ query = '', sessions = [], archives = [], rawArchives = [], kind = 'all' } = {}) {
+  const needle = flatText(query).toLowerCase();
+  if (!needle) return null;
+  const rawById = new Map((Array.isArray(rawArchives) ? rawArchives : []).filter(item => item?.id).map(item => [item.id, item]));
+  const activeHits = [];
+  for (const item of Array.isArray(sessions) ? sessions : []) {
+    if (kind !== 'all' && item?.kind !== kind) continue;
+    const sources = sourcesOf([['标题', item.title], ['首轮提示词', item.prompt], ['项目名', item.projectLabel || searchProjectLabel(item.project)]], needle);
+    if (sources.length) activeHits.push({ item, sources });
+  }
+  const archivedHits = [];
+  for (const item of Array.isArray(archives) ? archives : []) {
+    if (kind !== 'all' && item?.kind !== kind) continue;
+    const raw = rawById.get(item.id) || null;
+    const summary = raw ? archiveSearchSummary(raw) : null;
+    const degraded = !summary?.summary;
+    const sources = sourcesOf([
+      ['标题', summary?.title || item.title],
+      ['首轮提示词', raw?.prompt],
+      ['项目名', item.projectLabel || searchProjectLabel(item.project)],
+      ['归档摘要', summary?.summary],
+    ], needle);
+    if (sources.length) archivedHits.push({ item, sources, degraded, excerpt: sources.includes('归档摘要') ? summary.summary : '' });
+  }
+  return { query: needle, active: activeHits, archived: archivedHits, total: activeHits.length + archivedHits.length };
+}
+
+// 命中高亮切片：命中段 hit=true，其余普通；渲染方用 <mark> 与文本节点，不拼 HTML。
+export function highlightParts(text, query) {
+  const value = String(text ?? '');
+  if (!value) return [];
+  const needle = String(query ?? '').toLowerCase();
+  if (!needle) return [{ text: value, hit: false }];
+  const lower = value.toLowerCase();
+  const parts = [];
+  let from = 0;
+  for (let index = lower.indexOf(needle, from); index !== -1; index = lower.indexOf(needle, from)) {
+    if (index > from) parts.push({ text: value.slice(from, index), hit: false });
+    parts.push({ text: value.slice(index, index + needle.length), hit: true });
+    from = index + needle.length;
+  }
+  if (from < value.length) parts.push({ text: value.slice(from), hit: false });
+  return parts;
+}
+
 const CONTEXT_KEY = 'nomoto-sessions-context';
 
 const node = (tag, { className, text, attrs = {} } = {}, children = []) => {
@@ -132,7 +204,7 @@ export function mount(ctx) {
   let pendingOpener = null;
 
   const state = {
-    kind: 'all', query: '', archivedExpanded: false, error: '',
+    kind: 'all', query: '', search: null, archivedExpanded: false, error: '',
     view: 'list', session: null, group: null, messages: [],
     follow: true, listScroll: 0, promptExpanded: false,
     drafts: { composer: '', question: '' }, respondingSince: 0,
@@ -575,6 +647,9 @@ export function mount(ctx) {
       return chip;
     }));
 
+    if (state.search) { renderSearchResults(state.search); return; }
+    archivedToggle.hidden = false;
+
     currentBox.replaceChildren();
     if (list.current && !list.sessions.items.some(item => item.id === list.current.id)) {
       const open = node('button', { type: 'button', className: 'sessions-current-open', text: '进入会话 ›' });
@@ -602,6 +677,61 @@ export function mount(ctx) {
       if (archived.empty) archivedBox.appendChild(node('p', { className: 'hint', text: archived.reason || '暂无已归档会话' }));
       else for (const record of archived.items) archivedBox.appendChild(archivedItem(record));
     }
+    listView.scrollTop = state.listScroll;
+  }
+
+  // 搜索态：分「进行中」「已归档」两组，带条数、命中来源与关键词高亮；其余既有区块让位。
+  function highlighted(tag, text, query, className) {
+    return node(tag, { className }, highlightParts(text, query).map(part => (part.hit
+      ? node('mark', { text: part.text })
+      : document.createTextNode(part.text))));
+  }
+  function searchHit(hit, kind, query) {
+    const archived = kind === 'archived';
+    const { item } = hit;
+    const title = item.title || item.shortId || String(item.id).slice(0, 8);
+    const where = [item.projectLabel, item.kindLabel, archived ? `${item.endStatusLabel || '未知'} · 只读` : item.updatedLabel].filter(Boolean).join(' · ');
+    const degradedNote = hit.degraded ? '（摘要不可用，仅按标题/提示词/项目名匹配）' : '';
+    const box = node('button', {
+      type: 'button',
+      className: `sessions-item sessions-search-hit${archived ? ' archived' : ''}`,
+      attrs: { 'data-hit-kind': kind, 'data-hit-id': item.id },
+    }, [
+      node('div', { className: 'item-top' }, [
+        highlighted('strong', title, query, 'item-title'),
+        node('span', { className: `status-chip sessions-search-tag`, attrs: { 'data-status': archived ? 'neutral' : 'active' }, text: archived ? '已归档' : '进行中' }),
+      ]),
+      highlighted('span', where, query, 'item-subtitle'),
+      node('span', { className: 'sessions-search-source', text: `命中：${hit.sources.join('、')}${degradedNote}` }),
+      hit.excerpt ? highlighted('span', hit.excerpt.length > 60 ? `${hit.excerpt.slice(0, 60)}…` : hit.excerpt, query, 'sessions-search-excerpt') : null,
+    ]);
+    box.addEventListener('click', () => {
+      if (archived) {
+        const raw = state.rawArchives.find(entry => entry?.id === item.id);
+        void openArchive(raw || item);
+      } else void openSession(item);
+    });
+    return box;
+  }
+  function renderSearchResults(search) {
+    // app-session-search 设计合同：keyword-search / grouped-active-archived / open-archived-result；states results / empty-result。
+    currentBox.replaceChildren();
+    archivedToggle.hidden = true;
+    archivedBox.hidden = true;
+    archivedBox.replaceChildren();
+    const nodes = [];
+    const group = (label, kind, hits) => {
+      if (!hits.length) return;
+      nodes.push(node('div', { className: 'sessions-search-group', text: `${label} ${hits.length} 条`, attrs: { 'data-search-group': kind } }));
+      for (const hit of hits) nodes.push(searchHit(hit, kind, search.query));
+    };
+    group('进行中', 'active', search.active);
+    group('已归档', 'archived', search.archived);
+    if (!search.total) {
+      const archiveNote = Array.isArray(state.snapshot?.archives) ? '' : '（已归档会话读取失败，本次仅搜索了进行中会话）';
+      nodes.push(node('p', { className: 'hint sessions-search-empty', text: `没有找到匹配“${state.query.trim()}”的会话。${SEARCH_SCOPE_TEXT}${archiveNote}` }));
+    }
+    listBox.replaceChildren(...nodes);
     listView.scrollTop = state.listScroll;
   }
 
@@ -1503,7 +1633,13 @@ export function mount(ctx) {
         archives: Array.isArray(snapshot.archives) ? snapshot.archives.filter(matches) : snapshot.archives,
       };
     }
-    state.list = smodel.buildSessionList(snapshot, { kind: state.kind, query: state.query });
+    // 有关键词时：先取不带关键词的完整列表（既有视图模型只按标题/项目名过滤，会漏掉提示词与归档），
+    // 再在其上做跨「进行中/已归档」的搜索；类型筛选取交集，项目筛选已在上面套用。
+    state.list = smodel.buildSessionList(snapshot, { kind: state.kind, query: '' });
+    state.search = searchSessionList({
+      query: state.query, kind: state.kind,
+      sessions: state.list.sessions.items, archives: state.list.archived.items, rawArchives: state.rawArchives,
+    });
     renderList(state.list);
   }
 

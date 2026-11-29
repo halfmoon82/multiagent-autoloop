@@ -324,3 +324,11 @@
 .project-create-actions { display: flex; gap: 0.6rem; margin-top: 1rem; }
 .project-create-actions button { flex: 1; min-height: 46px; border-radius: 0.7rem; }
 .project-create-submit:disabled, .project-create-cancel:disabled { opacity: 0.45; }
+
+/* app-session-search：分组搜索结果 */
+.sessions-search-group { margin: 0.9rem 0 0.4rem; color: var(--ink-soft); font-size: 0.8rem; letter-spacing: 0.04em; }
+.sessions-search-hit .sessions-search-source { color: var(--secondary, var(--ink-soft)); font-size: 0.75rem; }
+.sessions-search-hit .sessions-search-excerpt { color: var(--ink-soft); font-size: 0.8rem; line-height: 1.5; }
+.sessions-search-hit mark { background: rgba(110, 168, 254, 0.28); color: inherit; border-radius: 2px; padding: 0 1px; }
+.sessions-search-hit.archived { border-style: dashed; }
+.sessions-search-empty { margin: 0.9rem 0; line-height: 1.7; }
