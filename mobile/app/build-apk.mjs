@@ -302,7 +302,13 @@ function signRelease(creds) {
 
   const digest = createHash('sha256').update(readFileSync(SIGNED_APK)).digest('hex');
   writeFileSync(`${SIGNED_APK}.sha256`, `${digest}  ${APK_NAME}\n`);
-  console.log(`[apk] 签名完成：${path.relative(here, SIGNED_APK)}（sha256 已写入同目录 .sha256）。`);
+
+  // 交付前独立验签：apksigner sign 内置的校验之外再显式核验成品，失败即拒绝把未通过校验的包当成交付物。
+  const verify = spawnSync(resolveTool('AUTOLOOP_APK_APKSIGNER', 'apksigner'), ['verify', '--verbose', SIGNED_APK], { cwd: here, stdio: 'inherit' });
+  if (verify.error || verify.status !== 0) {
+    fail(7, `apksigner 验签失败（退出码 ${verify.status ?? 'N/A'}）；已拒绝交付未通过校验的 APK。`);
+  }
+  console.log(`[apk] 签名完成并验签通过：${path.relative(here, SIGNED_APK)}（sha256 已写入同目录 .sha256）。`);
 }
 
 // 签名前门禁：合并后的清单、自写插件注册与编译产物必须完整，缺一即以码 12 退出、不进入签名。
@@ -404,7 +410,10 @@ function main() {
 try {
   main();
 } catch (error) {
-  if (partialOutput) rmSync(`${partialOutput}.idsig`, { force: true });
+  if (partialOutput) {
+    rmSync(`${partialOutput}.idsig`, { force: true });
+    rmSync(`${partialOutput}.sha256`, { force: true });
+  }
   if (partialOutput && existsSync(partialOutput)) {
     rmSync(partialOutput, { force: true });
   }
