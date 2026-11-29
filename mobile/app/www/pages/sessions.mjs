@@ -1256,27 +1256,31 @@ export function mount(ctx) {
       newMic.hidden = micBtn.hidden;
       newMic.title = micBtn.title;
 
-      // 首屏三路读取并行（此前 projects → state → sessions/archives 串行，慢隧道下往返叠加）。
-      const [projects, hubState, result] = await Promise.all([
-        ctx.client.api('projects').catch(() => null),
-        ctx.client.api('state').catch(() => null),
-        reader.load({ kind: state.kind, query: state.query }),
-      ]);
-      state.projects = Array.isArray(projects?.projects)
-        ? projects.projects.map(item => ({ id: item.path, label: item.name || item.path })).filter(item => item.id)
-        : [];
-      state.cards = Array.isArray(hubState?.cards) ? hubState.cards : [];
-      // 详情页打开时同步卡组：在「待我处理」或别的端已回答/结案的卡立即离开当前会话。
-      if (hubState && smodel && qmodel && state.view === 'detail' && state.session && state.group) {
-        const pruned = smodel.pruneQuestionGroup(state.group, smodel.openCardsBySession(state.cards, state.session, qmodel.cardsForSession).map(card => String(card.id)));
-        if (pruned !== state.group) { state.group = pruned; renderQuestion(); saveContext(); }
-      }
+      // 首屏三路读取同时发出（此前 projects → state → sessions/archives 串行，慢隧道下往返叠加）。
+      // 会话列表只等 reader.load 就先渲染；projects/state 是旁路数据，到了再补，
+      // 其中一路挂到超时也不拖住列表（审阅 P3-4：原先 Promise.all 让列表陪着等满 8s）。
+      const projectsP = ctx.client.api('projects').catch(() => null);
+      const stateP = ctx.client.api('state').catch(() => null);
+      const result = await reader.load({ kind: state.kind, query: state.query });
       state.lastResult = result;
       state.snapshot = result.snapshot;
       state.list = result.list;
       state.rawArchives = result.rawArchives;
       applyFilters();
       if (!quiet) showBanner('');
+
+      const projects = await projectsP;
+      state.projects = Array.isArray(projects?.projects)
+        ? projects.projects.map(item => ({ id: item.path, label: item.name || item.path })).filter(item => item.id)
+        : [];
+      const hubState = await stateP;
+      state.cards = Array.isArray(hubState?.cards) ? hubState.cards : [];
+      // 详情页打开时同步卡组：在「待我处理」或别的端已回答/结案的卡立即离开当前会话。
+      if (hubState && smodel && qmodel && state.view === 'detail' && state.session && state.group) {
+        const pruned = smodel.pruneQuestionGroup(state.group, smodel.openCardsBySession(state.cards, state.session, qmodel.cardsForSession).map(card => String(card.id)));
+        if (pruned !== state.group) { state.group = pruned; renderQuestion(); saveContext(); }
+      }
+      // 待开会话（通知点开）要用卡片组装待回答组，等 state 到了再开。
       if (!quiet && typeof pendingOpener === 'function') void pendingOpener();
       ctx.hooks?.notify?.refresh?.();
     } catch (error) {
