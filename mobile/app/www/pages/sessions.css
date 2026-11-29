@@ -302,3 +302,25 @@
 .sessions-permission-detail { margin: 0 0 0.55rem; padding: 0.45rem 0.55rem; max-height: 7.5rem; overflow: auto; background: #fff; border: 1px solid #edd5ae; border-radius: 0.45rem; font-size: 0.74rem; white-space: pre-wrap; word-break: break-all; }
 .sessions-permission-actions { display: flex; gap: 0.4rem; }
 .sessions-permission-actions .sessions-design-btn { min-height: 40px; }
+
+/* ---- 新建项目：头部「＋」与 bottom sheet（app-project-create） ---- */
+.sessions-heading { position: relative; padding-right: 3rem; }
+.sessions-project-create-btn { position: absolute; top: 0; right: 0; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: 0.7rem; background: #fff; color: var(--brand); cursor: pointer; }
+.sessions-project-create-btn [data-icon] { width: 1.2rem; height: 1.2rem; }
+.project-create-mask { position: fixed; inset: 0; z-index: 40; background: rgba(16, 63, 52, 0.4); }
+.project-create-mask[hidden], .project-create-sheet[hidden] { display: none; }
+.project-create-sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 41; max-height: 90dvh; overflow-y: auto; padding: 1.1rem 1.1rem calc(1.6rem + env(safe-area-inset-bottom, 0px)); background: #fff; border-top: 1px solid var(--line); border-radius: 1rem 1rem 0 0; box-shadow: 0 -8px 28px rgba(16, 63, 52, 0.18); }
+.project-create-title { margin: 0 0 0.3rem; font-size: 1rem; }
+.project-create-label { display: block; margin: 0.8rem 0 0.35rem; color: var(--secondary); font-size: 0.75rem; }
+.project-create-input { width: 100%; box-sizing: border-box; min-height: 44px; padding: 0.6rem 0.7rem; border: 1px solid var(--line); border-radius: 0.6rem; font-size: 0.95rem; background: #fff; color: var(--ink); }
+.project-create-input.invalid { border-color: #b3261e; }
+.project-create-preview { margin-top: 0.5rem; }
+.project-create-path { margin: 0.2rem 0 0; font: 0.72rem/1.7 ui-monospace, monospace; color: var(--secondary); word-break: break-all; }
+.project-create-invalid { color: #b3261e; }
+.project-create-msg { margin: 0.7rem 0 0; padding: 0.6rem 0.75rem; border-radius: 0.6rem; font-size: 0.8rem; line-height: 1.6; }
+.project-create-ok { border: 1px solid #9fd5b5; background: #eaf7ef; color: #1b6b3a; }
+.project-create-err { border: 1px solid #e3a9a4; background: #fdeeed; color: #8c1d18; }
+.project-create-link { display: inline-block; margin-top: 0.5rem; font-size: 0.78rem; color: var(--brand); word-break: break-all; }
+.project-create-actions { display: flex; gap: 0.6rem; margin-top: 1rem; }
+.project-create-actions button { flex: 1; min-height: 46px; border-radius: 0.7rem; }
+.project-create-submit:disabled, .project-create-cancel:disabled { opacity: 0.45; }
