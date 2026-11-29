@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "designDigest": "a43ad422594190597d5b3857d2ba3b3d226dc61ef236b215dbc6c10e8234cd37",
+  "designDigest": "7c29af357d2f42ca62d261d6e625437820409ca6c629d0b50bfac7baca25471c",
   "confirmedAt": "2026-11-29",
-  "evidence": "调度会话 c2418d4f：主人 2026-11-29 指出功能范围含 App 端（纠正此前网页控制台默认），App 可交互设计稿（402x874，bottom sheet 新建项目 + 分组会话搜索）经产物面板评审，主人回复「同意」确认。 同日补 app-session-resume 面（回前台恢复刷新，无视觉变更，行为演示稿），digest 更新为 cf548fc5，属主人已确认的 N1 节点内容。 同日 N1 扩范围（冷启动加载性能：主人报告解锁后总览/会话 >1 分钟），app-session-resume 面加 cold-start-load 交互（无视觉变更），digest 更新。"
+  "evidence": "调度会话 c2418d4f：主人 2026-11-29 指出功能范围含 App 端（纠正此前网页控制台默认），App 可交互设计稿（402x874，bottom sheet 新建项目 + 分组会话搜索）经产物面板评审，主人回复「同意」确认。 同日补 app-session-resume 面（回前台恢复刷新，无视觉变更，行为演示稿），digest 更新为 cf548fc5，属主人已确认的 N1 节点内容。 同日 N1 扩范围（冷启动加载性能：主人报告解锁后总览/会话 >1 分钟），app-session-resume 面加 cold-start-load 交互（无视觉变更），digest 更新。；v2（2026-11-29 调度修复）：验证器词表补齐 app-session-resume/cold-start-load 交互标记——初版漏配导致该检查必然失败（验证器缺陷，非实现缺陷）；批准的 surface/交互/参考稿全部未变，设计语义不变。"
 }

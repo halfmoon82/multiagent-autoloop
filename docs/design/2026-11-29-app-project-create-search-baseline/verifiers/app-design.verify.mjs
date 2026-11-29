@@ -14,6 +14,9 @@ const MARKERS = {
   'grouped-active-archived': { file: 'mobile/app/www/pages/sessions.mjs', any: ['已归档', '进行中', 'archived'] },
   'open-archived-result': { file: 'mobile/app/www/pages/sessions.mjs', any: ['archived', '只读', '归档'] },
   'resume-refresh': { file: 'mobile/app/www/pages/sessions.mjs', any: ['visibilitychange', 'resume', 'refresh', 'poll'] },
+  // 2026-11-29 调度修复：初版漏配 cold-start-load 标记，verify() 对无标记交互恒 false，检查必然失败（验证器缺陷，非实现缺陷）。
+  // 标记词对照 PR #407 head（8b008a7）实测命中，基线 commit 69adcb9 不命中。
+  'cold-start-load': { file: 'mobile/app/www/shell.mjs', any: ['createStartupTimeline', '启动计时线'] },
 };
 
 const read = (worktree, rel) => { try { return readFileSync(path.join(worktree, rel), 'utf8'); } catch { return null; } };

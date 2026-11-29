@@ -12,7 +12,7 @@
     },
     {
       "path": "docs/design/2026-11-29-app-project-create-search-baseline/verifiers/app-design.verify.mjs",
-      "sha256": "0bc036b0672d5a1d1f7e33c591770de2e92899b88446575cf1312bd37b588fc6"
+      "sha256": "f489e835692ace5d9b29fe3ada3afe09aeb5f8f2009ea9313a7bd41a01b3084a"
     },
     {
       "path": "docs/design/2026-11-29-app-project-create-search-baseline/verifiers/app-design-fallback.mjs",
