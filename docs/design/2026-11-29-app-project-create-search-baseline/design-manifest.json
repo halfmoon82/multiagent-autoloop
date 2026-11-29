@@ -17,6 +17,10 @@
     {
       "path": "docs/design/2026-11-29-app-project-create-search-baseline/verifiers/app-design-fallback.mjs",
       "sha256": "767217e8fd39eaa07353decfded6beb87e7e7b0d2b25fb8ac76ea987e159cbc6"
+    },
+    {
+      "path": "docs/design/2026-11-29-app-project-create-search-baseline/refs/app-session-resume.html",
+      "sha256": "c43ad7512def97d5a83423f66a73cbee681530c86e4d5f3b48759cd912b1b780"
     }
   ],
   "verifierPath": "docs/design/2026-11-29-app-project-create-search-baseline/verifiers/app-design.verify.mjs",
@@ -60,6 +64,22 @@
       ],
       "referencePaths": [
         "docs/design/2026-11-29-app-project-create-search-baseline/refs/app-session-search.html"
+      ]
+    },
+    {
+      "id": "app-session-resume",
+      "route": "sessions#detail",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "resume-foreground"
+      ],
+      "interactions": [
+        "resume-refresh"
+      ],
+      "referencePaths": [
+        "docs/design/2026-11-29-app-project-create-search-baseline/refs/app-session-resume.html"
       ]
     }
   ]

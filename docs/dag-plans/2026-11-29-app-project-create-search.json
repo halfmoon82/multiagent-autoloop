@@ -24,13 +24,26 @@
           "mobile/app/www/app.mjs",
           "mobile/app/www/shell.mjs",
           "test/mobile-session-resume-refresh.test.mjs"
-        ]
+        ],
+        "design": {
+          "surfaceIds": [
+            "app-session-resume"
+          ],
+          "states": [
+            "resume-foreground"
+          ],
+          "interactions": [
+            "resume-refresh"
+          ]
+        }
       }
     },
     {
       "id": "app-project-create",
       "title": "App 会话页「＋」入口 + bottom sheet 新建项目面板（复用 POST /api/projects）",
-      "depends_on": ["app-session-refresh-fix"],
+      "depends_on": [
+        "app-session-refresh-fix"
+      ],
       "integration_after": [],
       "parallel_group": "wave-1",
       "status": "planned",
@@ -46,16 +59,29 @@
           "test/mobile-app-project-create.test.mjs"
         ],
         "design": {
-          "surfaceIds": ["app-project-create"],
-          "states": ["form", "success", "error"],
-          "interactions": ["open-create-entry", "path-preview", "submit-create", "remote-repo-link"]
+          "surfaceIds": [
+            "app-project-create"
+          ],
+          "states": [
+            "form",
+            "success",
+            "error"
+          ],
+          "interactions": [
+            "open-create-entry",
+            "path-preview",
+            "submit-create",
+            "remote-repo-link"
+          ]
         }
       }
     },
     {
       "id": "app-session-search",
       "title": "App 会话搜索：进行中/已归档分组、命中来源、归档只读视图",
-      "depends_on": ["app-project-create"],
+      "depends_on": [
+        "app-project-create"
+      ],
       "integration_after": [],
       "parallel_group": "wave-2",
       "status": "planned",
@@ -71,16 +97,27 @@
           "test/mobile-app-session-search.test.mjs"
         ],
         "design": {
-          "surfaceIds": ["app-session-search"],
-          "states": ["results", "empty-result"],
-          "interactions": ["keyword-search", "grouped-active-archived", "open-archived-result"]
+          "surfaceIds": [
+            "app-session-search"
+          ],
+          "states": [
+            "results",
+            "empty-result"
+          ],
+          "interactions": [
+            "keyword-search",
+            "grouped-active-archived",
+            "open-archived-result"
+          ]
         }
       }
     },
     {
       "id": "app-apk-build",
       "title": "打包签名 APK 放 apk/ 目录（产物可下载），报告大小与校验和",
-      "depends_on": ["app-session-search"],
+      "depends_on": [
+        "app-session-search"
+      ],
       "integration_after": [],
       "parallel_group": "wave-3",
       "status": "planned",

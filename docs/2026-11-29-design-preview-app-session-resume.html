@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>App 回前台恢复刷新 · 可交互设计稿（402x874）</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;background:#0b0d11;color:#e8eaf0;display:flex;justify-content:center}
+.phone{width:402px;min-height:874px;background:#0f1115;border-left:1px solid #23262e;border-right:1px solid #23262e}
+.header{padding:16px;font-size:17px;font-weight:600;border-bottom:1px solid #23262e}
+.msg{margin:10px 16px;padding:11px 12px;border:1px solid #23262e;border-radius:12px;font-size:13px;line-height:1.7}
+.msg.user{background:#16202e;border-color:#22354d}
+.msg.agent{background:#14171d}
+.msg .who{font-size:11px;color:#8b91a0;margin-bottom:4px}
+.demo{margin:14px 16px;padding:12px;border:1px dashed #2a2e39;border-radius:12px;font-size:12px;color:#5b6170;line-height:2}
+.demo button{background:#171a21;border:1px solid #2a2e39;color:#6ea8fe;border-radius:8px;padding:6px 10px;cursor:pointer;font-size:12px;margin-right:6px}
+.state{margin:0 16px;font-size:12px;color:#8b91a0}
+.state b{color:#7fd79a}
+.bg .phone{opacity:.35}
+.new{animation:hl 1.6s ease}
+@keyframes hl{0%{border-color:#2563eb;box-shadow:0 0 0 2px rgba(37,99,235,.35)}100%{border-color:#23262e;box-shadow:none}}
+</style></head>
+<body>
+<div class="phone" id="phone">
+  <div class="header">防回退机制派发跟进</div>
+  <div id="msgs">
+    <div class="msg user"><div class="who">我 · 10:12</div>完成后给我报告一下</div>
+    <div class="msg agent"><div class="who">调度会话 · 10:12</div>收到，登记为完成后的跟进指令……</div>
+  </div>
+  <div class="state" id="state">状态：前台 · 轮询中</div>
+  <div class="demo">演示控制（非设计内容）：<br>
+    <button id="bg-btn">切到后台（回复在此期间到达）</button>
+    <button id="fg-btn">切回前台</button>
+  </div>
+</div>
+<script>
+let pending = false, replied = false;
+const state = document.getElementById('state');
+document.getElementById('bg-btn').addEventListener('click', () => {
+  document.body.classList.add('bg');
+  state.innerHTML = '状态：后台 · 轮询已暂停（系统挂起）';
+  setTimeout(() => { pending = true; }, 600);
+});
+document.getElementById('fg-btn').addEventListener('click', () => {
+  document.body.classList.remove('bg');
+  if (pending && !replied) {
+    replied = true;
+    const div = document.createElement('div');
+    div.className = 'msg agent new';
+    div.innerHTML = '<div class="who">调度会话 · 刚刚</div>✅ 任务完成报告：……（回前台 3 秒内自动拉取显示，无需退回列表重进）';
+    document.getElementById('msgs').append(div);
+    state.innerHTML = '状态：前台 · <b>已自动恢复拉取，新回复已显示</b>';
+  } else {
+    state.innerHTML = '状态：前台 · 轮询中';
+  }
+});
+</script>
+</body></html>
