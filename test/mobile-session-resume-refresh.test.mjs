@@ -14,7 +14,7 @@ import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 import {
-  REQUEST_TIMEOUT_MS, fetchWithTimeout, redactAddress, createStartupTimeline, createInflightGate,
+  REQUEST_TIMEOUT_MS, FILE_REQUEST_TIMEOUT_MS, fetchWithTimeout, redactAddress, createStartupTimeline, createInflightGate,
   attachForegroundResume, createMobileClient, createTokenStore,
 } from '../mobile/app/www/shell.mjs';
 
@@ -34,13 +34,16 @@ function fakeTarget() {
 
 test('回前台：visibilitychange 可见 / resume / pageshow 都触发；隐藏态不触发；可解绑', () => {
   const doc = fakeTarget(); const win = fakeTarget();
-  let n = 0;
-  const off = attachForegroundResume({ win, doc, onForeground: () => { n += 1; } });
+  let n = 0; let t = 0;
+  const off = attachForegroundResume({ win, doc, now: () => t, onForeground: () => { n += 1; } });
   doc.hidden = true; doc.visibilityState = 'hidden'; doc.fire('visibilitychange');
   assert.equal(n, 0, '切到后台不触发');
   doc.hidden = false; doc.visibilityState = 'visible'; doc.fire('visibilitychange');
-  win.fire('resume'); doc.fire('resume'); win.fire('pageshow');
+  t += 2000; win.fire('resume');
+  t += 2000; doc.fire('resume');
+  t += 2000; win.fire('pageshow');
   assert.equal(n, 4);
+  t += 2000;
   off();
   doc.fire('visibilitychange'); win.fire('resume'); win.fire('pageshow');
   assert.equal(n, 4, '解绑后不再触发');
@@ -114,19 +117,58 @@ test('启动计时线：mark/span 记录阶段、耗时与成败，条数有上�
   await assert.rejects(tl.span('connect-probe', async () => { t = 100; throw new Error('x'); }));
   t = 120; tl.mark('first-render');
   const list = tl.entries();
-  assert.equal(list.length, 3, '超过上限丢最旧');
-  assert.deepEqual(list.map(e => e.stage), ['storage-load', 'connect-probe', 'first-render']);
-  assert.equal(list[0].ms, 30); assert.equal(list[0].ok, true);
-  assert.equal(list[1].ok, false);
-  assert.equal(list[2].at, 120);
-  assert.deepEqual(seen, ['boot', 'storage-load', 'connect-probe', 'first-render']);
+  // 审阅 P3-1：只留启动早期的前 limit 条，之后停止记录与打日志（持续轮询不刷屏）。
+  assert.equal(list.length, 3, '达到上限后不再记录');
+  assert.deepEqual(list.map(e => e.stage), ['boot', 'storage-load', 'connect-probe']);
+  assert.equal(list[1].ms, 30); assert.equal(list[1].ok, true);
+  assert.equal(list[2].ok, false);
+  assert.equal(list[0].at, 10);
+  assert.deepEqual(seen, ['boot', 'storage-load', 'connect-probe'], '超限后 sink 不再被调用');
+  assert.equal(tl.full(), true);
+});
+
+test('审阅 P3-1：轮询期大量请求不会持续打计时日志', async () => {
+  let logged = 0;
+  const timeline = createStartupTimeline({ sink: () => { logged += 1; }, limit: 5 });
+  const tokenStore = createTokenStore(); await tokenStore.set('t');
+  const client = createMobileClient({ base: 'https://console.example.com', tokenStore, timeline,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }) });
+  for (let i = 0; i < 50; i += 1) await client.api('state');
+  assert.equal(logged, 5);
+  assert.equal(timeline.entries().length, 5);
+});
+
+test('审阅 P3-2：一次回前台同时到达的 visibilitychange/resume/pageshow 合并为一次拉取', () => {
+  const doc = fakeTarget(); const win = fakeTarget();
+  let t = 0; let n = 0;
+  attachForegroundResume({ win, doc, now: () => t, onForeground: () => { n += 1; } });
+  doc.fire('visibilitychange'); win.fire('resume'); doc.fire('resume'); win.fire('pageshow');
+  assert.equal(n, 1, '同一次回前台只拉一次');
+  t += 5000;
+  win.fire('resume');
+  assert.equal(n, 2, '间隔足够的下一次回前台照常触发');
+});
+
+test('审阅 P3-3：产物文件读取不受 8s 短超时约束（大文件慢网不误报连不上）', async () => {
+  const tokenStore = createTokenStore(); await tokenStore.set('t');
+  const slowFile = () => new Promise(resolve => setTimeout(() => resolve({ ok: true, status: 200, json: async () => ({ content: 'big' }) }), 120));
+  const client = createMobileClient({ base: 'https://console.example.com', tokenStore, fetchImpl: slowFile, timeoutMs: 50, fileTimeoutMs: 1000 });
+  const file = await client.sessionArtifactFile('s1', 'a.txt');
+  assert.equal(file.content, 'big');
+  await assert.rejects(client.api('state'), error => error.code === 'NETWORK', '普通 API 仍走短超时');
+  assert.ok(FILE_REQUEST_TIMEOUT_MS > REQUEST_TIMEOUT_MS);
 });
 
 test('源码接线：会话页回前台强制拉取且定时器唯一、首屏并行、读取带超时', () => {
   const src = read('mobile/app/www/pages/sessions.mjs');
   assert.match(src, /attachForegroundResume\(\{[\s\S]*?startDetailPolling\(\);\s*void refreshDetail\(\{ force: true \}\)/);
   assert.match(src, /function startDetailPolling\(\) \{\s*stopDetailPolling\(\);/, '重排前先停旧定时器');
-  assert.match(src, /Promise\.all\(\[\s*ctx\.client\.api\('projects'\)[\s\S]*?ctx\.client\.api\('state'\)[\s\S]*?reader\.load\(/);
+  // 首屏三路同时发出；会话列表只等 reader.load，不等 projects/state（审阅 P3-4：挂死的旁路请求不再拖住列表）。
+  assert.match(src, /const projectsP = ctx\.client\.api\('projects'\)/);
+  assert.match(src, /const stateP = ctx\.client\.api\('state'\)/);
+  const loadBody = src.slice(src.indexOf('async function load('), src.indexOf('reload = load;'));
+  assert.ok(loadBody.indexOf('applyFilters();') < loadBody.indexOf('await projectsP'), '列表渲染须先于等待 projects');
+  assert.ok(loadBody.indexOf('applyFilters();') < loadBody.indexOf('await stateP'), '列表渲染须先于等待 state');
   assert.match(src, /fetchImpl: fetchWithTimeout\(null\)/);
   assert.doesNotMatch(src, /let refreshing = false/, '裸布尔闸已换成可接管的在途闸');
 });
@@ -221,6 +263,8 @@ test('浏览器 smoke：首屏两路挂死时冷启动 10 秒内可用；回前�
   hang.firstScreen = false;
   console.info(`[smoke] cold-start unlock→sessions usable: ${coldMs}ms`);
   assert.ok(coldMs < 10000, `冷启动解锁后会话列表须 10 秒内可用，实测 ${coldMs}ms`);
+  // 审阅 P3-4：列表不再等挂死的 projects/state 超时，留足余量（原 8.2s 只剩 1.8s）。
+  assert.ok(coldMs < 5000, `首屏旁路请求挂死不应拖住会话列表，实测 ${coldMs}ms`);
 
   const timeline = await page.evaluate(() => (typeof window.__autoloopStartup === 'function' ? window.__autoloopStartup() : null));
   assert.ok(Array.isArray(timeline) && timeline.length > 0, '启动计时线须可在页面读取');

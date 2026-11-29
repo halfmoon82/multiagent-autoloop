@@ -204,6 +204,8 @@ export async function copyText(text, doc = globalThis.document) {
 // 4) 回前台触发：visibilitychange（可见）/ Capacitor resume / pageshow 统一入口。
 
 export const REQUEST_TIMEOUT_MS = 8000;
+// 产物文件内容读取可能是大文件，慢网下 8s 会误报「连不上」并触发重连，单独放宽。
+export const FILE_REQUEST_TIMEOUT_MS = 60000;
 
 /** 给 fetch 套上超时（AbortController）：到时中止并以 AbortError 拒绝，调用方按网络失败处理。 */
 export function fetchWithTimeout(fetchImpl, timeoutMs = REQUEST_TIMEOUT_MS) {
@@ -230,17 +232,20 @@ export function redactAddress(value) {
   return labels.length > 2 ? `*.${labels.slice(-2).join('.')}` : (host || 'addr');
 }
 
-/** 启动计时线：mark 记一个阶段（距起点与距上一阶段的毫秒），span 包一段异步并记录耗时与成败。 */
+/**
+ * 启动计时线：mark 记一个阶段（距起点与距上一阶段的毫秒），span 包一段异步并记录耗时与成败。
+ * 只记启动早期的前 limit 条：记满后停止记录与打日志，持续轮询期间不刷日志。
+ */
 export function createStartupTimeline({ now = () => globalThis.performance?.now?.() ?? Date.now(), sink = null, limit = 60 } = {}) {
   const startedAt = now();
   let last = startedAt;
   const entries = [];
   const push = (stage, extra = {}) => {
+    if (entries.length >= limit) return null;
     const t = now();
     const entry = { stage: String(stage), at: Math.round(t - startedAt), delta: Math.round(t - last), ...extra };
     last = t;
     entries.push(entry);
-    if (entries.length > limit) entries.shift();
     if (typeof sink === 'function') { try { sink(entry); } catch { /* 日志出口异常不影响启动 */ } }
     return entry;
   };
@@ -258,6 +263,7 @@ export function createStartupTimeline({ now = () => globalThis.performance?.now?
       }
     },
     entries: () => entries.map(item => ({ ...item })),
+    full: () => entries.length >= limit,
   };
 }
 
@@ -277,28 +283,39 @@ export function createInflightGate({ staleMs = 12000, now = () => Date.now() } =
   };
 }
 
-/** 回前台统一入口：visibilitychange 变可见、Capacitor resume、pageshow 都触发 onForeground。返回解绑函数。 */
-export function attachForegroundResume({ win, doc, onForeground }) {
-  const onVisibility = () => { if (doc.visibilityState !== 'hidden' && doc.hidden !== true) onForeground(); };
+/**
+ * 回前台统一入口：visibilitychange 变可见、Capacitor resume、pageshow 都触发 onForeground。返回解绑函数。
+ * 一次回前台这几个事件常常相继到达，dedupeMs 内只触发一次，避免重复拉取。
+ */
+export function attachForegroundResume({ win, doc, onForeground, now = () => Date.now(), dedupeMs = 1000 }) {
+  let lastAt = -Infinity;
+  const fire = () => {
+    const t = now();
+    if (t - lastAt < dedupeMs) return;
+    lastAt = t;
+    onForeground();
+  };
+  const onVisibility = () => { if (doc.visibilityState !== 'hidden' && doc.hidden !== true) fire(); };
   doc.addEventListener('visibilitychange', onVisibility);
-  doc.addEventListener('resume', onForeground);
-  win?.addEventListener?.('resume', onForeground);
-  win?.addEventListener?.('pageshow', onForeground);
+  doc.addEventListener('resume', fire);
+  win?.addEventListener?.('resume', fire);
+  win?.addEventListener?.('pageshow', fire);
   return () => {
     doc.removeEventListener('visibilitychange', onVisibility);
-    doc.removeEventListener('resume', onForeground);
-    win?.removeEventListener?.('resume', onForeground);
-    win?.removeEventListener?.('pageshow', onForeground);
+    doc.removeEventListener('resume', fire);
+    win?.removeEventListener?.('resume', fire);
+    win?.removeEventListener?.('pageshow', fire);
   };
 }
 
 // 移动端客户端：所有请求都钉在固定路径上，设备凭证只放在 x-device-token 头里。
 // onTransportError：任何请求连不上控制台（网络层失败）时回调，供断联重连控制器立即探测；
 // 只上报「连不上」这一事实，不带 URL、凭证或响应内容。
-export function createMobileClient({ base, state = new ShellState(), tokenStore = createTokenStore(), fetchImpl = null, onTransportError = null, timeline = null, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+export function createMobileClient({ base, state = new ShellState(), tokenStore = createTokenStore(), fetchImpl = null, onTransportError = null, timeline = null, timeoutMs = REQUEST_TIMEOUT_MS, fileTimeoutMs = FILE_REQUEST_TIMEOUT_MS } = {}) {
   const origin = normalizeBaseUrl(base);
   const doFetch = fetchWithTimeout(fetchImpl, timeoutMs);
-  const request = async (url, { method = 'GET', body, token } = {}) => {
+  const doFileFetch = fetchWithTimeout(fetchImpl, fileTimeoutMs);
+  const request = async (url, { method = 'GET', body, token, file = false } = {}) => {
     // x-console-request 与服务端写路由校验同源：原生桥/DownloadManager 与 iframe 带不了自定义头，
     // 但 App 内所有 JSON 请求都走这里，统一打上控制台请求标记（否则新读路由一律 403 缺标记）。
     const headers = { accept: 'application/json', 'x-console-request': '1' };
@@ -306,7 +323,7 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
     if (token) headers['x-device-token'] = token;
     let response;
     const t0 = Date.now();
-    try { response = await doFetch(url, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }); }
+    try { response = await (file ? doFileFetch : doFetch)(url, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }); }
     catch {
       timeline?.mark('request', { addr: redactAddress(url), ms: Date.now() - t0, ok: false });
       if (typeof onTransportError === 'function') { try { onTransportError(); } catch { /* 观察者异常不影响请求结果 */ } }
@@ -378,7 +395,7 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
     async sessionArtifactFile(id, path) {
       const token = await tokenStore.get();
       if (!token) throw new MobileShellError('DEVICE_NOT_BOUND', '尚未绑定设备，请先扫码绑定');
-      return request(mobileSessionArtifactFileUrl(origin, id, path), { token });
+      return request(mobileSessionArtifactFileUrl(origin, id, path), { token, file: true });
     },
     // A+ 预览：换一次性票据（服务端已校验文件存在），返回 { ticket, url }；iframe src=url。
     async sessionPreviewTicket(id, path) {
