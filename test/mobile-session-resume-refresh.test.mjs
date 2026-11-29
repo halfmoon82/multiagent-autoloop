@@ -5,9 +5,14 @@
 // 4) 源码接线（静态口径）：会话页回前台强制拉取、定时器唯一、首屏三路并行；app 壳登记各启动阶段。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { chromium } from '@playwright/test';
+import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { fakeHub, json, listen, close } from './helpers.mjs';
 import {
   REQUEST_TIMEOUT_MS, fetchWithTimeout, redactAddress, createStartupTimeline, createInflightGate,
   attachForegroundResume, createMobileClient, createTokenStore,
@@ -133,4 +138,115 @@ test('源码接线：app 壳登记启动各阶段并暴露读取口', () => {
   }
   assert.match(src, /window\.__autoloopStartup = /);
   assert.match(src, /createMobileClient\(\{[^}]*timeline: startup/);
+});
+
+// ---------------------------------------------------------------------------
+// 浏览器 smoke（本机无安卓模拟器时的替代验收）：真实 App 页面 + 假 Hub，量化两条验收数字。
+// ①冷启动：首屏的 projects 与 state 两路请求挂死（模拟不可达地址/挂起隧道），解锁后会话列表须 10 秒内可用
+//   ——旧实现串行且无超时，会永远卡住；串行有超时也要 ≥16 秒。
+// ②回前台：详情页有一拍挂死的在途请求时切后台，期间出现新回复；切回前台 3 秒内新回复自动显示
+//   ——旧实现在途闸被挂死请求占住，只能退回列表重进。
+const browserSkip = (() => {
+  try {
+    return existsSync(chromium.executablePath())
+      ? false
+      : 'npm test 阶段未安装 Playwright Chromium，跳过浏览器回归（安装浏览器后本地会真实执行）';
+  } catch {
+    return '无法探测 Playwright Chromium，跳过浏览器回归';
+  }
+})();
+
+test('浏览器 smoke：首屏两路挂死时冷启动 10 秒内可用；回前台 3 秒内新回复自动显示；启动计时线有记录', { skip: browserSkip, timeout: 60000 }, async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'resume-refresh-'));
+  const hub = await fakeHub((req, res) => json(res, { runs: [], cards: [], lines: [], spending: {} }));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const now = () => new Date().toISOString();
+  const record = {
+    id: 'sess-resume', kind: 'scheduling', project: '/work/x', cwd: root, title: '回前台会话',
+    status: 'idle', prompt: '看一下进度', createdAt: now(), updatedAt: now(),
+    messages: [{ role: 'user', text: '看一下进度', at: now() }, { role: 'agent', text: '第一条回复', at: now() }],
+    queue: [],
+  };
+  const sessions = {
+    async list() { return [{ ...record, messages: record.messages.map(m => ({ ...m })) }]; },
+    async listArchived() { return []; },
+  };
+  const server = createConsoleServer({
+    hubUrl: hub.url, ownerKey: 'k', host: '127.0.0.1', root, rulesFile, deviceAuth, projectRoots: [root],
+  }, sessions);
+  const url = await listen(server);
+  let browser;
+  t.after(async () => {
+    if (browser) await browser.close();
+    await close(server); await close(hub.server);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const qr = deviceAuth.createBinding();
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ viewport: { width: 402, height: 874 } });
+  const pageErrors = [];
+  page.on('pageerror', e => pageErrors.push(e.message));
+  await page.addInitScript(() => {
+    let stored = null;
+    window.AutoloopSecureStorage = { async get() { return stored; }, async set(v) { stored = v; }, async remove() { stored = null; } };
+    window.AutoloopBiometric = { async verify() { return true; } };
+    // 可控的前后台：测试改 __hidden 后派发 visibilitychange。
+    window.__hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => window.__hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (window.__hidden ? 'hidden' : 'visible') });
+  });
+  // 挂死开关：命中的请求永不返回（不 continue/fulfill），由客户端超时兜底。
+  const hang = { firstScreen: true, sessions: false, hungSessions: 0 };
+  await page.route(/\/api\/mobile\/api\/(projects|state)(\?|$)/, route => { if (hang.firstScreen) return; return route.continue(); });
+  await page.route(/\/api\/mobile\/api\/sessions(\?|$)/, route => {
+    if (hang.sessions) { hang.hungSessions += 1; return; }
+    return route.continue();
+  });
+
+  await page.goto(`${url}/mobile/`);
+  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-submit').click();
+  await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
+
+  // ① 冷启动：解锁 → 进会话页 → 列表出现目标会话（首屏 projects/state 挂死）。
+  const t0 = Date.now();
+  await page.locator('#unlock').click();
+  await page.locator('#app-main').waitFor({ state: 'visible' });
+  await page.evaluate(() => document.querySelector('[data-tab="sessions"]')?.click());
+  await page.waitForFunction(() => document.querySelector('#page-sessions .sessions-item[data-session-id="sess-resume"]'), null, { timeout: 15000 });
+  const coldMs = Date.now() - t0;
+  hang.firstScreen = false;
+  console.info(`[smoke] cold-start unlock→sessions usable: ${coldMs}ms`);
+  assert.ok(coldMs < 10000, `冷启动解锁后会话列表须 10 秒内可用，实测 ${coldMs}ms`);
+
+  const timeline = await page.evaluate(() => (typeof window.__autoloopStartup === 'function' ? window.__autoloopStartup() : null));
+  assert.ok(Array.isArray(timeline) && timeline.length > 0, '启动计时线须可在页面读取');
+  const stages = new Set(timeline.map(item => item.stage));
+  for (const stage of ['boot', 'unlock-verify', 'connect-probe', 'request', 'first-render']) assert.ok(stages.has(stage), `计时线缺阶段 ${stage}：${[...stages].join(',')}`);
+  assert.ok(!JSON.stringify(timeline).includes('127.0.0.1'), '计时线地址须脱敏');
+  console.info(`[smoke] startup timeline: ${JSON.stringify(timeline.filter(e => e.stage !== 'request'))}`);
+
+  // ② 回前台：打开详情 → 让下一拍刷新挂死 → 切后台 → 出新回复 → 切回前台。
+  await page.evaluate(() => document.querySelector('#page-sessions .sessions-item[data-session-id="sess-resume"]')?.click());
+  await page.waitForFunction(() => document.querySelector('#page-sessions')?.innerText?.includes('第一条回复'), null, { timeout: 8000 });
+  hang.sessions = true;
+  const hungDeadline = Date.now() + 12000;
+  while (hang.hungSessions === 0 && Date.now() < hungDeadline) await new Promise(r => setTimeout(r, 100));
+  assert.ok(hang.hungSessions > 0, '应已有一拍挂死的在途刷新（制造旧实现卡死的前提）');
+  await page.evaluate(() => { window.__hidden = true; document.dispatchEvent(new Event('visibilitychange')); });
+  record.messages.push({ role: 'agent', text: '切后台期间产生的新回复', at: now() });
+  record.updatedAt = now();
+  hang.sessions = false;
+  const t1 = Date.now();
+  await page.evaluate(() => { window.__hidden = false; document.dispatchEvent(new Event('visibilitychange')); });
+  await page.waitForFunction(() => document.querySelector('#page-sessions')?.innerText?.includes('切后台期间产生的新回复'), null, { timeout: 6000 });
+  const resumeMs = Date.now() - t1;
+  console.info(`[smoke] resume foreground→new reply shown: ${resumeMs}ms`);
+  assert.ok(resumeMs < 3000, `回前台 3 秒内新回复须自动显示，实测 ${resumeMs}ms`);
+  const detailOpen = await page.evaluate(() => document.querySelector('#page-sessions')?.innerText?.includes('第一条回复'));
+  assert.ok(detailOpen, '回前台后仍停留在会话详情，不需退回列表');
+  assert.deepEqual(pageErrors, []);
 });
