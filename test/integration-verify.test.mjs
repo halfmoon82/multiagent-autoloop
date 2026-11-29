@@ -247,8 +247,8 @@ test('组合3 乐观上屏 × 打断带文本：先本地上屏，经移动端 m
   assert.ok(transcript.some(text => /打断后改做这个/.test(text)), '组合3/步骤3：文本进入转录');
 
   // 步骤4：空文本被服务端拒绝（乐观气泡应转 failed，不会静默吞掉）。
-  const empty = await mobile(ctx.url, `/api/mobile/sessions/${started.id}/messages`, { method: 'POST', token: ctx.token, body: { text: '   ', interrupt: true } });
-  assert.equal(empty.status, 400, '组合3/步骤4：空文本拒绝');
+  const empty = await mobile(ctx.url, `/api/mobile/sessions/${started.id}/messages`, { method: 'POST', token: ctx.token, body: { text: '   ' } });
+  assert.equal(empty.status, 400, '组合3/步骤4：非打断空文本拒绝（interrupt:true 空文本=纯停止，见 mobile-steer-interrupt.test.mjs）');
   local = settleMessage([optimisticMessage('   ', 'local-2')], 'local-2', 'failed');
   assert.equal(local[0].sendState, 'failed');
 
