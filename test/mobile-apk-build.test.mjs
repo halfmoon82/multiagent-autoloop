@@ -123,7 +123,7 @@ function makeSandbox() {
     + '  if [ "$prev" = "--out" ]; then out="$arg"; fi\n'
     + '  prev="$arg"\n'
     + 'done\n'
-    + 'if [ -n "$out" ]; then printf "signed-apk-payload" > "$out"; fi\n', { mode: 0o755 });
+    + 'if [ -n "$out" ]; then printf "signed-apk-payload" > "$out"; printf "v4-idsig" > "$out.idsig"; fi\n', { mode: 0o755 });
 
   // 服务声明对应的自写类（清单声明的前台服务必须真实存在于源码与编译产物中）。
   mkdirSync(path.join(native, 'java', 'cool', 'autoloop', 'console', 'notify'), { recursive: true });
@@ -454,6 +454,22 @@ test('app-apk-build：未指定版本时以 mobile/app/package.json 的 version 
     const files = readdirSync(path.join(box.dir, 'apk'));
     assert.ok(files.some(name => /^nomoto-\d{4}-\d{2}-\d{2}-v7\.7\.7\.apk$/.test(name)),
       `产物文件名应含 package.json 版本 7.7.7，实际：${files.join(', ')}`);
+  } finally {
+    rmSync(box.dir, { recursive: true, force: true });
+  }
+});
+
+// --- RED 19（app-apk-build g3）：真实 apksigner 默认在 --out 旁写 v4 的 .idsig；
+// 改名只挪了 APK，留下 *.pending.apk.idsig 半截文件。产物目录里不得残留任何 pending 文件，
+// v4 签名随正式产物同名改名。
+test('app-apk-build：签名后 apk/ 不残留 pending 文件，v4 idsig 随产物同名改名', () => {
+  const box = makeSandbox();
+  try {
+    ok(runBuild(box));
+    const dir = path.join(box.dir, 'apk');
+    const files = readdirSync(dir);
+    assert.deepEqual(files.filter(name => /pending/.test(name)), [], `apk/ 不得残留 pending 文件，实际：${files.join(', ')}`);
+    assert.ok(files.includes(`${APK_NAME}.idsig`), `v4 签名应随产物改名为 ${APK_NAME}.idsig，实际：${files.join(', ')}`);
   } finally {
     rmSync(box.dir, { recursive: true, force: true });
   }

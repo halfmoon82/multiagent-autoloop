@@ -296,6 +296,8 @@ function signRelease(creds) {
     fail(7, `apksigner 签名失败（退出码 ${result.status ?? 'N/A'}）；参数含凭据已隐藏。`);
   }
   renameSync(PENDING_APK, SIGNED_APK);
+  // apksigner 默认在 --out 旁写 v4 签名（<out>.idsig）；随正式产物同名改名，不留 pending 半截文件。
+  if (existsSync(`${PENDING_APK}.idsig`)) renameSync(`${PENDING_APK}.idsig`, `${SIGNED_APK}.idsig`);
   partialOutput = SIGNED_APK;
 
   const digest = createHash('sha256').update(readFileSync(SIGNED_APK)).digest('hex');
@@ -402,6 +404,7 @@ function main() {
 try {
   main();
 } catch (error) {
+  if (partialOutput) rmSync(`${partialOutput}.idsig`, { force: true });
   if (partialOutput && existsSync(partialOutput)) {
     rmSync(partialOutput, { force: true });
   }
