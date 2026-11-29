@@ -76,7 +76,8 @@
         "resume-foreground"
       ],
       "interactions": [
-        "resume-refresh"
+        "resume-refresh",
+        "cold-start-load"
       ],
       "referencePaths": [
         "docs/design/2026-11-29-app-project-create-search-baseline/refs/app-session-resume.html"

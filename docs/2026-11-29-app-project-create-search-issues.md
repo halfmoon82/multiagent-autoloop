@@ -5,10 +5,11 @@
 波次：wave-0→1→2→3 全串行（多节点共享 mobile/app/www/pages/sessions.mjs 写范围）
 跨计划依赖：N2 消费在跑计划 2026-11-29-console-project-create-search N1 交付的 POST /api/projects，派发须在该 run 收口后。
 
-## N1 app-session-refresh-fix（wave-0，standard，无设计）
+## N1 app-session-refresh-fix（wave-0，standard；设计 surface: app-session-resume）
 
-回前台后会话详情立即恢复拉取并恢复轮询，无需退回列表重进（主人 2026-11-29 报告的 bug）。
-验收：先写复现缺陷的回归测试（RED）再修复（GREEN）；回前台 3 秒内详情自动出现新回复；不重建页面、不动输入草稿；npm test 通过。
+冷启动/回前台加载性能修复（主人 2026-11-29 报告两个问题）：①回前台后会话详情不自动刷新；②解锁后总览/会话 >1 分钟才加载（服务端实测 <150ms，慢在 App 启动链路）。
+内容：启动计时埋点（解锁→存储→逐地址探测→首 API→首渲染）→ 按定位修复（并行化/地址 failover/短超时/快照先渲染，PR 说明取舍）→ 回前台详情立即拉取恢复轮询。
+验收：回归测试先 RED 后 GREEN；冷启动解锁后 10 秒内可用（原 >60s）；回前台 3 秒内新回复自动显示；定时器唯一不动草稿；npm test 通过。
 
 ## N2 app-project-create（wave-1，standard，依赖 N1；设计 surface: app-project-create）
 
