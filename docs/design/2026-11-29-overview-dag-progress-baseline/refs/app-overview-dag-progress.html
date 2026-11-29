@@ -66,8 +66,11 @@ function ring(){
     const comp=COMPLETION[node.status],fillEnd=ia0+(ia1-ia0)*comp;
     if(comp>0)svg.append(el('path',{d:arcPath(c,c,innerR-ISTROKE/2,innerR+ISTROKE/2,ia0,fillEnd),fill:color}));
     if(['active','review','rework'].includes(node.status)){
-      const pa=ia0+(ia1-ia0)*comp,[px,py]=polar(c,c,innerR-ISTROKE-6,pa);
-      svg.append(el('path',{d:`M${px},${py} l-5,9 l10,0 Z`,fill:'#172521',transform:`rotate(${pa+180} ${px} ${py})`}));
+      const pa=i*step+step/2,pointAt=innerR-ISTROKE/2,dDeg=(4.5/pointAt)*180/Math.PI;
+      const[ax,ay]=polar(c,c,pointAt,pa),[b1x,b1y]=polar(c,c,pointAt-5.5,pa-dDeg),[b2x,b2y]=polar(c,c,pointAt-5.5,pa+dDeg);
+      const tri=el('path',{d:`M${ax},${ay} L${b1x},${b1y} L${b2x},${b2y} Z`,fill:'#172521'});
+      const tip=el('title',{});tip.textContent=`进行中：${node.label}`;tri.append(tip);
+      svg.append(tri);
     }
   });
   return svg;
