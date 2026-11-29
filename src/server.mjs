@@ -19,6 +19,7 @@ import { readDetours, publicDetour } from './detour.mjs';
 import { loadChains, chainRuleNames } from './serial-progress.mjs';
 import { aggregateProjectUsage } from './project-usage.mjs';
 import { readArchive } from './archive.mjs';
+import { archiveSearchSummary } from './session-archive.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { refreshUsage } from './chain-usage.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
@@ -243,7 +244,13 @@ async function handleApi(config, req, res, url) {
     max: MAX_SESSIONS_UPPER_BOUND,
     warning: config.maxSessionsWarning || null,
   });
-  if (req.method === 'GET' && url.pathname === '/api/session-archives') return jsonResponse(res, 200, { sessions: await config.schedulingSessions.listArchived() });
+  if (req.method === 'GET' && url.pathname === '/api/session-archives') {
+    const sessions = await config.schedulingSessions.listArchived();
+    // 为会话搜索附带只读摘要；单条失败只标 summaryError，不影响列表（客户端降级为标题/项目名匹配）。
+    return jsonResponse(res, 200, { sessions: (sessions || []).map(item => {
+      try { return { ...item, searchSummary: archiveSearchSummary(item) }; } catch { return { ...item, summaryError: true }; }
+    }) });
+  }
   if (req.method === 'GET' && url.pathname === '/api/projects') return jsonResponse(res, 200, { projects: discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), projectsRoot: config.projectsRoot || DEFAULT_PROJECTS_ROOT });
   if (req.method === 'GET' && url.pathname === '/api/card-router') {
     if (!config.cardRouting) throw new RequestError(503, '卡片路由不可用（未配置数据目录）');

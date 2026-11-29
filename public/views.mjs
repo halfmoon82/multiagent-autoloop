@@ -112,6 +112,82 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
   });
 }
 
+// 会话搜索（设计基线 session-search）：跨「进行中」与「已归档」两组匹配，不受当前类型 tab 限制。
+// 覆盖：标题 / 首轮提示词 / 项目名 / 归档摘要（另含会话 ID）。归档摘要来自 /api/session-archives 的只读 searchSummary；
+// 摘要缺失或读取失败时该条降级为只比对首轮提示词/项目名，并在结果上标注 degraded。
+export const SEARCH_SCOPE_TEXT = '搜索范围：标题、首轮提示词、项目名、归档摘要（不含完整转录）。';
+const flat = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+function sourcesOf(fields, needle) { return fields.filter(([, text]) => flat(text).toLowerCase().includes(needle)).map(([label]) => label); }
+export function sessionTitle(session) {
+  const lastUser = [...(session.messages || [])].reverse().find(message => message.role === 'user');
+  return flat(lastUser?.text || session.prompt || session.id);
+}
+export function searchSessions({ query = '', active = [], archived = [] } = {}) {
+  const needle = flat(query).toLowerCase();
+  if (!needle) return null;
+  const activeHits = [];
+  for (const session of active) {
+    const sources = sourcesOf([['标题', sessionTitle(session)], ['首轮提示词', session.prompt], ['项目名', projectName(session.project || '')], ['会话 ID', session.id]], needle);
+    if (sources.length) activeHits.push({ session, sources });
+  }
+  const archivedHits = [];
+  for (const session of archived) {
+    const summary = session.summaryError ? null : session.searchSummary;
+    const degraded = !summary;
+    const fields = [['标题', summary?.title], ['首轮提示词', session.prompt], ['项目名', projectName(session.project || '')], ['归档摘要', summary?.summary]];
+    const sources = sourcesOf(fields, needle);
+    if (sources.length) archivedHits.push({ session, sources, degraded });
+  }
+  return { active: activeHits, archived: archivedHits, query: needle };
+}
+// 命中高亮：按关键词切片，命中段用 <mark>，其余走文本节点（textContent，不拼 HTML）。
+export function highlightNodes(text, needle) {
+  const value = String(text ?? ''); const lower = value.toLowerCase(); const nodes = [];
+  if (!needle) return [document.createTextNode(value)];
+  let from = 0;
+  for (let index = lower.indexOf(needle, from); index !== -1; index = lower.indexOf(needle, from)) {
+    if (index > from) nodes.push(document.createTextNode(value.slice(from, index)));
+    nodes.push(el('mark', '', value.slice(index, index + needle.length)));
+    from = index + needle.length;
+  }
+  if (from < value.length) nodes.push(document.createTextNode(value.slice(from)));
+  return nodes;
+}
+const clip = (text, max) => (text.length > max ? `${text.slice(0, max)}…` : text);
+export function renderSessionSearchResults(result) {
+  const total = result.active.length + result.archived.length;
+  const nodes = [];
+  const group = (label, hits, kind) => {
+    const head = el('div', 'row-meta search-group-head', `${label} ${hits.length} 条`);
+    head.dataset.searchGroup = kind;
+    nodes.push(head);
+    for (const hit of hits) {
+      const { session } = hit;
+      const isArchive = kind === 'archived';
+      const item = el('article', `session-item search-hit${isArchive ? ' archived-hit' : ''}`);
+      item.dataset.ws = isArchive ? `a:${session.id}` : `s:${session.id}`;
+      if (isArchive) item.dataset.archive = session.id; else { item.dataset.session = session.id; item.dataset.kind = session.kind || 'scheduling'; }
+      const select = el('button', 'session-select'); select.type = 'button';
+      select.dataset.action = isArchive ? 'view-archive' : 'select-session'; select.dataset.id = session.id;
+      if (!isArchive) select.dataset.kind = session.kind || 'scheduling';
+      select.setAttribute('aria-label', `${isArchive ? '查看已归档会话' : '打开会话'} ${session.id}`);
+      const title = clip(isArchive ? flat(session.searchSummary?.title || session.prompt || session.id) : sessionTitle(session), 40);
+      const strong = el('strong'); strong.append(...highlightNodes(title, result.query));
+      const meta = el('span'); meta.append(...highlightNodes(`${projectName(session.project || '')}${isArchive ? ' · 已归档' : ` · ${SESSION_KIND_LABELS[session.kind || 'scheduling'] || ''}`}`, result.query));
+      const small = el('small', 'search-source', `命中：${hit.sources.join('、')}${hit.degraded ? '（摘要不可用，仅按提示词/项目名匹配）' : ''}`);
+      select.append(strong, meta, small);
+      if (isArchive && session.searchSummary?.summary && hit.sources.includes('归档摘要')) {
+        const excerpt = el('small', 'search-excerpt'); excerpt.append(...highlightNodes(clip(session.searchSummary.summary, 60), result.query)); select.append(excerpt);
+      }
+      item.append(select); nodes.push(item);
+    }
+  };
+  group('进行中', result.active, 'active');
+  group('已归档', result.archived, 'archived');
+  if (!total) nodes.push(el('div', 'empty', `没有找到匹配“${result.query}”的会话。${SEARCH_SCOPE_TEXT}`));
+  return nodes;
+}
+
 // 右侧会话工作区：单张会话卡（沿用 Codex App 会话布局：转录 + 排队芯片 + 输入框 + 操作）。
 export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '' } = {}) {
   const card = el('article', 'run-card session-card');
