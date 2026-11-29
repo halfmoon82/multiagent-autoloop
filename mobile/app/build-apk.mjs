@@ -4,7 +4,7 @@
 // 未获授权时只给出可读阻塞原因并以非零码退出，绝不改动任何文件——APK 打包失败不阻塞其他节点。
 // 授权后：生成平台 → 注入 CAMERA 权限/相机非必需声明与 minSdk 23 → 内置壳加载本地 www（不烧死任何
 // 控制台地址，首启引导添加）并经原生 HTTP 连接用户添加的控制台 → 用仓库外密钥库 zipalign + apksigner 签名
-// → 产物与 sha256 写入 work/apk/。
+// → 产物与 sha256 写入仓库根 apk/（产物机制可下载，发现深度 ≤3；文件名含日期/版本）。
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
@@ -30,10 +30,17 @@ const OFFLINE_HTML = path.join(here, 'www', 'offline.html');
 
 // 构建期工具与密钥库都来自环境变量，绝不入库；口令不写入任何产物或日志。
 const MIN_SDK = 23;
-const APK_OUT_DIR = path.join(here, 'work', 'apk');
-const APK_NAME = 'nomoto-release.apk';
+// 交付物落仓库根 apk/（相对 mobile/app 上溯两级），产物发现深度 ≤3、桌面控制台可下载。
+// 环境变量覆盖仅供测试隔离（沙箱里没有仓库根）；缺省日期取 UTC 当天，版本取 mobile/app/package.json。
+const APK_OUT_DIR = path.resolve(process.env.AUTOLOOP_APK_OUT_DIR || path.join(here, '..', '..', 'apk'));
+const APK_DATE = process.env.AUTOLOOP_APK_BUILD_DATE || new Date().toISOString().slice(0, 10);
+const APK_VERSION = process.env.AUTOLOOP_APK_VERSION || (() => {
+  try { return JSON.parse(readFileSync(path.join(here, 'package.json'), 'utf8')).version || '0'; }
+  catch { return '0'; }
+})();
+const APK_NAME = `nomoto-${APK_DATE}-v${APK_VERSION}.apk`;
 const SIGNED_APK = path.join(APK_OUT_DIR, APK_NAME);
-const PENDING_APK = path.join(APK_OUT_DIR, 'nomoto-release.pending.apk');
+const PENDING_APK = path.join(APK_OUT_DIR, `nomoto-${APK_DATE}-v${APK_VERSION}.pending.apk`);
 let partialOutput = null;
 
 class BuildError extends Error {
@@ -289,6 +296,8 @@ function signRelease(creds) {
     fail(7, `apksigner 签名失败（退出码 ${result.status ?? 'N/A'}）；参数含凭据已隐藏。`);
   }
   renameSync(PENDING_APK, SIGNED_APK);
+  // apksigner 默认在 --out 旁写 v4 签名（<out>.idsig）；随正式产物同名改名，不留 pending 半截文件。
+  if (existsSync(`${PENDING_APK}.idsig`)) renameSync(`${PENDING_APK}.idsig`, `${SIGNED_APK}.idsig`);
   partialOutput = SIGNED_APK;
 
   const digest = createHash('sha256').update(readFileSync(SIGNED_APK)).digest('hex');
@@ -395,6 +404,7 @@ function main() {
 try {
   main();
 } catch (error) {
+  if (partialOutput) rmSync(`${partialOutput}.idsig`, { force: true });
   if (partialOutput && existsSync(partialOutput)) {
     rmSync(partialOutput, { force: true });
   }

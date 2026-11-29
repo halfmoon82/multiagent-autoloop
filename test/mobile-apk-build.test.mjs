@@ -18,7 +18,10 @@ const MANIFEST_REL = path.join('android', 'app', 'src', 'main', 'AndroidManifest
 const VARS_REL = path.join('android', 'variables.gradle');
 const ASSET_CFG_REL = path.join('android', 'app', 'src', 'main', 'assets', 'capacitor.config.json');
 const UNSIGNED_REL = path.join('android', 'app', 'build', 'outputs', 'apk', 'release', 'app-release-unsigned.apk');
-const SIGNED_REL = path.join('work', 'apk', 'nomoto-release.apk');
+const APK_DATE = '2026-11-29';
+const APK_VERSION = '9.9.9-test';
+const APK_NAME = `nomoto-${APK_DATE}-v${APK_VERSION}.apk`;
+const SIGNED_REL = path.join('apk', APK_NAME);
 const LOCAL_SHELL_URL = 'https://localhost/';
 
 function shLog(file, prefix) {
@@ -120,7 +123,7 @@ function makeSandbox() {
     + '  if [ "$prev" = "--out" ]; then out="$arg"; fi\n'
     + '  prev="$arg"\n'
     + 'done\n'
-    + 'if [ -n "$out" ]; then printf "signed-apk-payload" > "$out"; fi\n', { mode: 0o755 });
+    + 'if [ -n "$out" ]; then printf "signed-apk-payload" > "$out"; printf "v4-idsig" > "$out.idsig"; fi\n', { mode: 0o755 });
 
   // 服务声明对应的自写类（清单声明的前台服务必须真实存在于源码与编译产物中）。
   mkdirSync(path.join(native, 'java', 'cool', 'autoloop', 'console', 'notify'), { recursive: true });
@@ -157,6 +160,9 @@ function runBuild(box, overrides = {}, { authorized = true } = {}) {
     AUTOLOOP_APK_KEY_PASSWORD: 'key-secret',
     AUTOLOOP_APK_ZIPALIGN: 'zipalign',
     AUTOLOOP_APK_APKSIGNER: 'apksigner',
+    AUTOLOOP_APK_OUT_DIR: path.join(dir, 'apk'), // 隔离到沙箱，避免写到真实仓库根 apk/
+    AUTOLOOP_APK_BUILD_DATE: APK_DATE,
+    AUTOLOOP_APK_VERSION: APK_VERSION,
     PATH: `${bin}${path.delimiter}${process.env.PATH || ''}`,
     AUTOLOOP_MOBILE_SRC_DIR: path.join(dir, 'mobile-src'),
     ...overrides,
@@ -224,8 +230,8 @@ test('授权构建不把控制台地址烧进 APK：无 server.url/allowNavigati
   }
 });
 
-// --- RED 4：zipalign / apksigner 用仓库外密钥库签名，产物与 sha256 写入 work/apk/ ---
-test('授权构建用环境变量密钥库签名并把产物与 sha256 写入 work/apk', () => {
+// --- RED 4：zipalign / apksigner 用仓库外密钥库签名，产物与 sha256 写入仓库根 apk/ ---
+test('授权构建用环境变量密钥库签名并把产物与 sha256 写入仓库根 apk/', () => {
   const box = makeSandbox();
   try {
     ok(runBuild(box));
@@ -234,10 +240,10 @@ test('授权构建用环境变量密钥库签名并把产物与 sha256 写入 wo
     assert.match(signing, /apksigner\s+sign\s+--ks\s+.*release\.jks\s+--ks-key-alias\s+release\s+--ks-pass\s+pass:ks-secret\s+--key-pass\s+pass:key-secret\s+--out\s+.*\.apk/);
 
     const signed = path.join(box.dir, SIGNED_REL);
-    assert.ok(existsSync(signed), '签名后产物应写入 work/apk/');
+    assert.ok(existsSync(signed), '签名后产物应写入仓库根 apk/');
     const digest = createHash('sha256').update(readFileSync(signed)).digest('hex');
     assert.match(readFileSync(`${signed}.sha256`, 'utf8'), new RegExp(digest), 'sha256 文件应含签名产物摘要');
-    assert.ok(!readdirSync(path.dirname(signed)).some(name => /secret|keystore|jks/i.test(name)), 'work/apk/ 不得出现密钥库或口令文件');
+    assert.ok(!readdirSync(path.dirname(signed)).some(name => /secret|keystore|jks/i.test(name)), 'apk/ 不得出现密钥库或口令文件');
   } finally {
     rmSync(box.dir, { recursive: true, force: true });
   }
@@ -408,6 +414,62 @@ test('签名前校验发现自写插件未 registerPlugin 时拒绝签名', () =
     assert.match(result.stderr, /DemoPlugin/);
     assert.match(result.stderr, /注册/);
     assert.ok(!existsSync(path.join(box.dir, SIGNED_REL)), '校验失败不得产出 APK');
+  } finally {
+    rmSync(box.dir, { recursive: true, force: true });
+  }
+});
+
+// --- RED 17（app-apk-build）：产物落仓库根 apk/、文件名含日期与版本、深度 ≤3 可下载 ---
+test('app-apk-build：签名产物落仓库根 apk/，文件名含日期与版本且深度 ≤3', () => {
+  const box = makeSandbox();
+  try {
+    ok(runBuild(box, {
+      AUTOLOOP_APK_OUT_DIR: path.join(box.dir, 'apk'),
+      AUTOLOOP_APK_BUILD_DATE: '2026-11-29',
+      AUTOLOOP_APK_VERSION: '1.2.3-test',
+    }));
+    const rel = path.join('apk', 'nomoto-2026-11-29-v1.2.3-test.apk');
+    const signed = path.join(box.dir, rel);
+    assert.ok(existsSync(signed), `签名产物应落在 ${rel}，而非 work/apk/nomoto-release.apk`);
+    assert.match(path.basename(signed), /^nomoto-\d{4}-\d{2}-\d{2}-v.+\.apk$/, '文件名须含日期与版本');
+    assert.ok(rel.split(path.sep).length <= 3, '产物相对仓库根深度须 ≤3 才能被桌面控制台发现');
+    const digest = createHash('sha256').update(readFileSync(signed)).digest('hex');
+    assert.match(readFileSync(`${signed}.sha256`, 'utf8'), new RegExp(digest), 'sha256 校验和文件应随产物落盘');
+    const files = readdirSync(path.dirname(signed));
+    assert.ok(!files.some(name => /secret|keystore|jks/i.test(name)), 'apk/ 不得出现密钥库或口令文件');
+  } finally {
+    rmSync(box.dir, { recursive: true, force: true });
+  }
+});
+
+// --- RED 18：未显式指定版本时从 mobile/app/package.json 读取版本号写入文件名 ---
+test('app-apk-build：未指定版本时以 mobile/app/package.json 的 version 命名产物', () => {
+  const box = makeSandbox();
+  try {
+    writeFileSync(path.join(box.dir, 'package.json'), JSON.stringify({ name: 'autoloop-mobile-shell', version: '7.7.7' }));
+    ok(runBuild(box, {
+      AUTOLOOP_APK_OUT_DIR: path.join(box.dir, 'apk'),
+      AUTOLOOP_APK_VERSION: '',
+    }));
+    const files = readdirSync(path.join(box.dir, 'apk'));
+    assert.ok(files.some(name => /^nomoto-\d{4}-\d{2}-\d{2}-v7\.7\.7\.apk$/.test(name)),
+      `产物文件名应含 package.json 版本 7.7.7，实际：${files.join(', ')}`);
+  } finally {
+    rmSync(box.dir, { recursive: true, force: true });
+  }
+});
+
+// --- RED 19（app-apk-build g3）：真实 apksigner 默认在 --out 旁写 v4 的 .idsig；
+// 改名只挪了 APK，留下 *.pending.apk.idsig 半截文件。产物目录里不得残留任何 pending 文件，
+// v4 签名随正式产物同名改名。
+test('app-apk-build：签名后 apk/ 不残留 pending 文件，v4 idsig 随产物同名改名', () => {
+  const box = makeSandbox();
+  try {
+    ok(runBuild(box));
+    const dir = path.join(box.dir, 'apk');
+    const files = readdirSync(dir);
+    assert.deepEqual(files.filter(name => /pending/.test(name)), [], `apk/ 不得残留 pending 文件，实际：${files.join(', ')}`);
+    assert.ok(files.includes(`${APK_NAME}.idsig`), `v4 签名应随产物改名为 ${APK_NAME}.idsig，实际：${files.join(', ')}`);
   } finally {
     rmSync(box.dir, { recursive: true, force: true });
   }
