@@ -86,8 +86,8 @@ function ring(run){
     if(comp>0) svg.append(el('path',{d:arcPath(c,c,innerR-ISTROKE/2,innerR+ISTROKE/2,ia0,fillEnd),fill:color}));
     // 活跃节点三角指针
     if(['active','review','rework'].includes(node.status)){
-      // 与真实实现一致：三角位于扇区中线、内圈进度弧内侧，尖端朝外指向进度弧
-      const pa=i*step+step/2, pointAt=innerR-ISTROKE/2, dDeg=(4.5/pointAt)*180/Math.PI;
+      // 主人定：指针 = 进度位置指示，与内圈进度弧填充末端对齐（非扇区中线），尖端朝外
+      const pa=ia0+(ia1-ia0)*comp, pointAt=innerR-ISTROKE/2, dDeg=(4.5/pointAt)*180/Math.PI;
       const [ax,ay]=polar(c,c,pointAt,pa),[b1x,b1y]=polar(c,c,pointAt-5.5,pa-dDeg),[b2x,b2y]=polar(c,c,pointAt-5.5,pa+dDeg);
       const tri=el('path',{d:`M${ax},${ay} L${b1x},${b1y} L${b2x},${b2y} Z`,fill:'#172521'});
       const tip=el('title',{});tip.textContent=`进行中：${node.label}`;tri.append(tip);

@@ -4,11 +4,11 @@
   "artifacts": [
     {
       "path": "docs/design/2026-11-29-overview-dag-progress-baseline/refs/web-overview-dag-progress.html",
-      "sha256": "091b024e7531037986b366215f8fc13cff6d148467f9fc2600540ae156482cfc"
+      "sha256": "419b2c7b6055f7225e2473c80f0a2cc49c4915fb44128138217c4b2bde13e4ed"
     },
     {
       "path": "docs/design/2026-11-29-overview-dag-progress-baseline/refs/app-overview-dag-progress.html",
-      "sha256": "ef9e39e8ee70b0fd8360e3284584a93c9333319b34ef2f1493206e412b1d7fda"
+      "sha256": "322ef081ce16a29582e266b990c4c837a31b4b9d4b6e3e0794ed767b8e34bd04"
     },
     {
       "path": "docs/design/2026-11-29-overview-dag-progress-baseline/verifiers/overview-design.verify.mjs",
