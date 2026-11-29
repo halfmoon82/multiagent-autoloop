@@ -109,3 +109,27 @@ test('blocked and cancelled node states map to blocked/pending kinds; blocked ru
   assert.equal(view.status.kind, 'blocked');
   assert.match(view.nodes[0].summary, /依赖缺失/);
 });
+
+test('mergeDagProgress keeps serial fields untouched and adds dagRuns + dagRunsMeta', () => {
+  const serial = { chains: [{ sourceFile: 'a-serial.json' }], errors: ['x'] };
+  const merged = mergeDagProgress(serial, { directory: dirWith({ 'r.json': root() }) });
+  assert.deepEqual(merged.chains, serial.chains);
+  assert.deepEqual(merged.errors, serial.errors);
+  assert.equal(merged.dagRuns.length, 1);
+  assert.deepEqual(merged.dagRunsMeta, { skipped: 0, degraded: false, reason: null });
+  assert.ok(!('dagRuns' in serial), 'input is not mutated');
+});
+
+test('mergeDagProgress degrades to serial-only with an honest note when the directory is missing', () => {
+  const serial = { chains: [], errors: [] };
+  const merged = mergeDagProgress(serial, { directory: path.join(tmpdir(), 'ovp-missing-abc', 'dag-runs') });
+  assert.deepEqual(merged.dagRuns, []);
+  assert.equal(merged.dagRunsMeta.degraded, true);
+  assert.ok(merged.dagRunsMeta.reason);
+  assert.deepEqual(merged.chains, []);
+});
+
+test('mergeDagProgress never throws even if the loader fails', () => {
+  const merged = mergeDagProgress({ chains: [], errors: [] }, { directory: {} });
+  assert.equal(merged.dagRunsMeta.degraded, true);
+});
