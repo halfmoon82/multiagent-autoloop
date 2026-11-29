@@ -476,7 +476,8 @@ async function sessionMessageRoute(res, url, route, ctx, body, req) {
   if (!sessions || typeof sessions.send !== 'function') fail(503, '会话通道不可用');
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   const text = String(body.text ?? '').trim();
-  if (!text) fail(400, '消息内容不能为空');
+  // interrupt===true 允许空文本=纯停止（对齐服务端 #sendToHub 空文本只取消 run 的口径）；非打断空文本仍拒绝。
+  if (!text && body.interrupt !== true) fail(400, '消息内容不能为空');
   const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
   let result;
   try {

@@ -797,7 +797,7 @@ export function mount(ctx) {
     queueToggle.setAttribute('aria-expanded', String(!queuePanel.hidden));
     steerBtn.hidden = session?.busy !== true;
     sendMode.hidden = session?.busy !== true;
-    sendMode.textContent = '当前正在执行：默认排队，点「打断」立即 steer';
+    sendMode.textContent = '当前正在执行：默认排队；点「打断」立即 steer，输入为空则仅停止';
     composerSend.setAttribute('aria-label', session?.busy === true ? '排队发送' : '发送');
     queuePreview.hidden = queue.length === 0;
     queuePreview.replaceChildren(...queue.map(item => {
@@ -1231,7 +1231,7 @@ export function mount(ctx) {
   });
 
   composerInput.value = state.drafts.composer;
-  const updateSend = () => { const disabled = !(autogrow ? autogrow.canSend(composerInput.value) : composerInput.value.trim().length > 0); composerSend.disabled = disabled; steerBtn.disabled = disabled; };
+  const updateSend = () => { const disabled = !(autogrow ? autogrow.canSend(composerInput.value) : composerInput.value.trim().length > 0); composerSend.disabled = disabled; steerBtn.disabled = false; }; // 打断按钮仅在运行中显示，空输入=纯停止，恒可点
   updateSend();
   composerInput.addEventListener('input', () => { state.drafts.composer = composerInput.value; updateSend(); saveContext(); });
   composerInput.addEventListener('keydown', event => {
@@ -1274,9 +1274,27 @@ export function mount(ctx) {
       showBanner(`发送失败：${error?.message || '请重试'}（原文已保留，点消息下方「重试」）`);
     }
   }
+  async function stopOnly() {
+    // 空文本打断=纯停止：不上屏气泡，直接以空 text + interrupt:true 请求；失败给可见 banner。
+    const sid = state.session.id;
+    try {
+      await write.sendMessage(sid, { text: '', interrupt: true });
+      showBanner('');
+      ctx.hooks?.haptic?.tap?.();
+      state.awaitingUntil = 0;
+      setTimeout(() => { if (state.view === 'detail') void refreshDetail(); }, 300);
+    } catch (error) {
+      showBanner(`停止失败：${error?.message || '请重试'}`);
+    }
+  }
   function sendComposer(interrupt) {
     const text = composerInput.value.trim();
-    if (!text || !write || !state.session || !autogrow) return Promise.resolve();
+    if (!write || !state.session || !autogrow) { showBanner('发送失败：会话尚未就绪，请稍后重试'); return Promise.resolve(); }
+    if (!text) {
+      if (interrupt === true) return stopOnly();
+      showBanner('请先输入消息内容');
+      return Promise.resolve();
+    }
     const localId = `local-${Date.now()}-${++localSeq}`;
     outbox.set(localId, { text, interrupt, attachments: pendingAttachments });
     state.messages.push(autogrow.optimisticMessage(text, localId));
