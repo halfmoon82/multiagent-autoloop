@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "designId": "app-system-push-2026-11-29",
+  "artifacts": [
+    {
+      "path": "docs/design/2026-11-29-app-system-push-baseline/refs/app-notify-prefs.html",
+      "sha256": "3343ac745877e08a5cb4dd7096a13f56fc6db2bc69ca31edaa9e4336b932a367"
+    },
+    {
+      "path": "docs/design/2026-11-29-app-system-push-baseline/refs/app-push-routing.html",
+      "sha256": "7df54debc783a6e03cd33f0eba8729afdfeccbd03ea19273ddd8bb6ad6bfa38e"
+    },
+    {
+      "path": "docs/design/2026-11-29-app-system-push-baseline/verifiers/notify-prefs.verify.mjs",
+      "sha256": "aeae4e448883faddaf9851881dc35a591307dc415cacab32b7a00f1d68ac1c0e"
+    },
+    {
+      "path": "docs/design/2026-11-29-app-system-push-baseline/verifiers/notify-prefs-fallback.mjs",
+      "sha256": "c7137b40af9d4d8446f4b1fa29bf0d605a65a17aabe681c009a35ee66de923ae"
+    }
+  ],
+  "verifierPath": "docs/design/2026-11-29-app-system-push-baseline/verifiers/notify-prefs.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-11-29-app-system-push-baseline/verifiers/notify-prefs-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "app-notify-prefs",
+      "route": "settings#notify",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "master-on",
+        "master-off",
+        "console-muted",
+        "console-offline"
+      ],
+      "interactions": [
+        "toggle-master",
+        "toggle-console",
+        "offline-pending-sync"
+      ],
+      "referencePaths": [
+        "docs/design/2026-11-29-app-system-push-baseline/refs/app-notify-prefs.html"
+      ]
+    },
+    {
+      "id": "app-push-routing",
+      "route": "notification#tap",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "tap-open-route"
+      ],
+      "interactions": [
+        "route-to-source-console"
+      ],
+      "referencePaths": [
+        "docs/design/2026-11-29-app-system-push-baseline/refs/app-push-routing.html"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>App 推送点击路由（行为演示稿，无视觉变更）· 402x874</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;background:#0b0d11;color:#e8eaf0;display:flex;justify-content:center}
+.phone{width:402px;min-height:874px;background:#0f1115;border-left:1px solid #23262e;border-right:1px solid #23262e;padding-bottom:24px}
+.header{padding:16px;font-size:17px;font-weight:600;border-bottom:1px solid #23262e}
+.step{margin:12px;padding:14px;border:1px solid #23262e;border-radius:12px}
+.step h4{margin:0 0 8px;font-size:13px;color:#6ea8fe}
+.notif{background:#171a21;border:1px solid #2a2e39;border-radius:14px;padding:12px}
+.notif .app{font-size:10px;color:#8b91a0;letter-spacing:.06em}
+.notif .t{font-size:13px;font-weight:600;margin-top:4px}
+.notif .b{font-size:12px;color:#aab1c0;margin-top:2px}
+.arrow{text-align:center;color:#5b6170;font-size:18px;margin:2px 0}
+.note{margin:10px 16px 0;padding:12px 14px;border:1px dashed #2a2e39;border-radius:12px;color:#8b91a0;font-size:11.5px;line-height:1.8}
+.note b{color:#aab1c0}
+.row{display:flex;gap:8px;align-items:center;padding:10px 12px;border:1px solid #23262e;border-radius:12px;margin-top:8px}
+.dot{width:8px;height:8px;border-radius:50%;background:#6fce97;flex:none}
+.meta{flex:1}.title{font-size:13px;font-weight:600}.sub{font-size:11px;color:#8b91a0;margin-top:2px}
+.hl{border-color:#33405a;background:#141a24}
+</style></head>
+<body>
+<div class="phone">
+  <div class="header">推送点击路由 · 行为演示</div>
+
+  <div class="step">
+    <h4>① 锁屏收到通知（App 已被杀，华为通道送达）</h4>
+    <div class="notif">
+      <div class="app">NOMOTO · 来自「笔记本」</div>
+      <div class="t">待我处理：选择合并策略</div>
+      <div class="b">auto调度 · feat/push 链需要你决策</div>
+    </div>
+  </div>
+
+  <div class="arrow">↓ 点击通知</div>
+
+  <div class="step">
+    <h4>② App 冷/热启动，切到来源控制台</h4>
+    <div class="row"><span class="dot"></span><div class="meta"><div class="title">台式机（书房）</div><div class="sub">console-a.example.com</div></div></div>
+    <div class="row hl"><span class="dot"></span><div class="meta"><div class="title">笔记本 ✓ 当前</div><div class="sub">console-b.example.com · 通知来源，自动切换</div></div></div>
+  </div>
+
+  <div class="arrow">↓ 定位</div>
+
+  <div class="step">
+    <h4>③ 打开对应事项（待办卡片 / 节点交付 / 会话详情）</h4>
+    <div class="row hl"><div class="meta"><div class="title">待我处理：选择合并策略</div><div class="sub">与 App 内状态同步；事项已处理则如实提示</div></div></div>
+  </div>
+
+  <div class="note">
+    <b>行为契约（无视觉变更，本稿仅演示路由）</b><br>
+    ① 推送载荷携带来源控制台标识，不含密钥等敏感信息；<br>
+    ② 点击后路由到来源控制台对应事项；来源控制台已解绑或事项已失效时如实提示，不误跳；<br>
+    ③ 复用既有 autoloop:notify-open 冷/热启动两条路径，不建第二套路由状态。
+  </div>
+</div>
+</body></html>

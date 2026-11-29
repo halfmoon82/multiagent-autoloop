@@ -1,0 +1,131 @@
+{
+  "plan_id": "2026-11-29-app-system-push",
+  "title": "App 系统级推送通知（华为 Push Kit 优先，多对多全量覆盖）",
+  "design": {
+    "manifestPath": "docs/design/2026-11-29-app-system-push-baseline/design-manifest.json",
+    "approvalPath": "docs/design/2026-11-29-app-system-push-baseline/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "console-push-core",
+      "title": "控制台推送核心：push token 注册/偏好存取 API + 华为通道分发器（fake 可测）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-0",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "product-spec app-system-push-notifications（d1 华为优先/d2 沿用四类事件/d3 全局+按控制台，均 user_confirmed）。现状：CardNotifier（src/notifier.mjs）轮询四类事件只做 macOS/桥内通知；device-auth 设备记录无 push token 与通知偏好字段；无华为通道。",
+        "output": "1) 设备 push token 注册/注销 API：挂在既有移动设备授权通道（x-device-token 认证），token 绑定设备记录，解除授权即失效；2) 设备级通知偏好存取 API：全局开关 + 本控制台开关（App 上报，控制台侧过滤——App 被杀后无法本地过滤）；3) 推送分发器：复用 CardNotifier 同一事件源与 mobile/src/features/notifications 通知契约（四类事件、revision 去重、白名单+凭据清洗），按设备×偏好过滤后调华为 Push Kit REST API（OAuth client token 缓存与到期刷新、单设备失败静默隔离、不影响主流程与其他设备）；4) 华为凭据（client_id/secret）只读运行目录 config，不进仓库/浏览器/日志/测试快照。",
+        "error_behavior": "华为 API 不可达或单设备推送失败：记录脱敏日志、跳过该设备，不阻塞事件分发主流程；凭据未配置时推送分发整体停用并如实标注（轮询通知不受影响）；偏好缺省=开启。",
+        "acceptance_example": "npm test：fake 华为 API 覆盖四类事件×多设备×偏好过滤矩阵、revision 去重、解绑即停推、凭据不入日志、OAuth token 缓存刷新；RED→GREEN。",
+        "files": [
+          "src/push-dispatch.mjs",
+          "src/device-auth.mjs",
+          "src/server.mjs",
+          "src/config.mjs",
+          "test/push-dispatch.test.mjs",
+          "test/push-token-api.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "app-push-client",
+      "title": "App 推送客户端：华为 Push Kit SDK 集成 + token 多控制台上报 + 点击路由来源控制台",
+      "depends_on": [
+        "console-push-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "N1 交付的 token 注册与偏好 API 契约。现状：Capacitor 6 壳已声明 POST_NOTIFICATIONS、build.gradle 预留 google-services 钩子但无推送插件；console-hub 多控制台注册表在 www/shell.mjs；通知点击路由已有 autoloop:notify-open 冷/热两路径。agconnect-services.json 属凭据不入库（构建期注入，缺省时推送能力降级并在 App 内如实标注）。",
+        "output": "1) 华为 Push Kit SDK 集成（Capacitor 原生桥，风格同 AutoloopNotify 桥；minSdk 23、面向旧版鸿蒙/安卓）；2) push token 获取后上传每个已绑定控制台，token 刷新自动重传全部控制台，解绑/401 时向对应控制台注销；3) 推送载荷携带来源控制台标识（origin），点击后复用 autoloop:notify-open 两路径切到来源控制台并定位对应事项（待办/节点交付/会话），来源已解绑或事项失效时如实提示不误跳；4) 与 node-3 写范围不相交：装配接线走 www/app.mjs 与 mobile/src/features/，不改 pages/notify.mjs。",
+        "error_behavior": "推送 SDK 初始化失败或凭据缺失：App 内通知偏好区如实标注「系统推送不可用」，既有轮询通知兜底；token 上传失败按既有重连口径重试，不阻塞 App 启动。",
+        "acceptance_example": "npm test：token 上报/重传/注销逻辑单测（fake 原生桥与 fake API）、路由载荷解析与来源切换单测；AndroidManifest/gradle 静态检查（POST_NOTIFICATIONS、HMS service 注册）。真机验证留 N4 清单。",
+        "files": [
+          "mobile/app/android/app/build.gradle",
+          "mobile/app/android/app/src/main/AndroidManifest.xml",
+          "mobile/app/android/app/src/main/java",
+          "mobile/src/features/push-registration",
+          "mobile/app/www/app.mjs",
+          "test/mobile-push-registration.test.mjs",
+          "test/mobile-push-routing.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "app-push-routing"
+          ],
+          "states": [
+            "tap-open-route"
+          ],
+          "interactions": [
+            "route-to-source-console"
+          ]
+        }
+      }
+    },
+    {
+      "id": "settings-notify-ui",
+      "title": "设置页「通知偏好」分区：总开关 + 按控制台开关列表（离线暂存补报）",
+      "depends_on": [
+        "console-push-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "已批准设计基线 surface app-notify-prefs（docs/design/2026-11-29-app-system-push-baseline，主人 2026-11-29 确认设计稿）；N1 的偏好存取 API。现状：pages/notify.mjs 只有全局开关按钮。",
+        "output": "按设计稿实现：1) 总开关保留现有语义（关闭=全部停推，列表整体置灰不可点）；2) 「按控制台」列表：每台已绑定控制台一行（名称+origin+开关），关闭=该控制台不再向本机推送、不解绑不影响 App 内数据；3) 开关状态上报对应控制台（N1 API），控制台离线时本地暂存、恢复连接自动补报，行内显示「离线，恢复后生效」；4) 已解除授权的设备不出现；渲染用 textContent/node() 安全方式。",
+        "error_behavior": "偏好上报失败：本地暂存并按既有重连口径补报，不弹错打断；控制台列表读取失败显示既有错误口径；设置读写失败仅保留会话内存值（沿用现有偏好存储口径）。",
+        "acceptance_example": "npm test + npm run test:browser：总开关置灰联动、按控制台开关往返、离线暂存恢复补报、解绑设备不出现；浏览器回归遵守原子操作纪律。",
+        "files": [
+          "mobile/app/www/pages/notify.mjs",
+          "mobile/app/www/pages/notify.css",
+          "test/mobile-notify-prefs.test.mjs",
+          "test/mobile-notify-prefs.browser.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "app-notify-prefs"
+          ],
+          "states": [
+            "master-on",
+            "master-off",
+            "console-muted",
+            "console-offline"
+          ],
+          "interactions": [
+            "toggle-master",
+            "toggle-console",
+            "offline-pending-sync"
+          ]
+        }
+      }
+    },
+    {
+      "id": "push-e2e-acceptance",
+      "title": "推送契约级回归矩阵 + 真机验收清单整理（真机执行单独授权）",
+      "depends_on": [
+        "app-push-client",
+        "settings-notify-ui"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "light",
+      "contract": {
+        "input": "N1–N3 交付物。product-spec 成功标准与 manualAcceptance 清单。",
+        "output": "1) 契约级端到端回归（fake 华为 API + fake 原生桥）：四类事件×多设备×偏好矩阵×解绑失效×凭据清洗×重复抑制，多控制台来源标识贯通（N1 分发→载荷→N2 路由）；2) 真机验收清单文档化（杀 App 收四类通知并可锁屏直复、双控制台来源标注与点击路由、按控制台开关与解绑停推、自分类权益未批时的频控提示），真机执行需主人单独授权，不自动跑。",
+        "error_behavior": "回归矩阵任一失败按缺陷处理不跳过；清单中依赖主人前置动作（AGC 凭据/自分类权益）的条目如实标注前置条件。",
+        "acceptance_example": "npm test 全绿含新回归矩阵；清单落 docs 并在 PR 描述链接；不调用真实华为 API、不需要真实凭据。",
+        "files": [
+          "test/push-e2e-contract.test.mjs",
+          "docs/2026-11-29-app-system-push-device-acceptance.md"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>App 通知偏好（全局 + 按控制台）· 可交互设计稿（402x874）</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;background:#0b0d11;color:#e8eaf0;display:flex;justify-content:center}
+.phone{width:402px;min-height:874px;background:#0f1115;border-left:1px solid #23262e;border-right:1px solid #23262e;padding-bottom:24px}
+.header{padding:16px;font-size:17px;font-weight:600;border-bottom:1px solid #23262e}
+.group{font-size:12px;color:#8b91a0;margin:18px 16px 6px;letter-spacing:.04em}
+.row{margin:0 12px 8px;padding:12px;border:1px solid #23262e;border-radius:12px;display:flex;align-items:center;gap:10px}
+.row .meta{flex:1;min-width:0}
+.title{font-size:14px;font-weight:600}
+.sub{font-size:11px;color:#8b91a0;margin-top:3px;line-height:1.6}
+.sub .warn{color:#d9b36a}
+.sub .off{color:#e07a7a}
+.sw{position:relative;width:46px;height:28px;border-radius:14px;border:1px solid #2a2e39;background:#171a21;cursor:pointer;flex:none;transition:background .15s}
+.sw::after{content:'';position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#5b6170;transition:transform .15s,background .15s}
+.sw[aria-pressed="true"]{background:#1d3a2a;border-color:#2f5d40}
+.sw[aria-pressed="true"]::after{transform:translateX(18px);background:#6fce97}
+.sw.disabled{opacity:.35;pointer-events:none}
+.note{margin:10px 16px 0;padding:12px 14px;border:1px dashed #2a2e39;border-radius:12px;color:#8b91a0;font-size:11.5px;line-height:1.8}
+.note b{color:#aab1c0;font-weight:600}
+.ghost{margin:0 12px 8px;padding:11px 12px;border:1px dashed #23262e;border-radius:12px;color:#5b6170;font-size:11.5px;line-height:1.7}
+</style></head>
+<body>
+<div class="phone">
+  <div class="header">设置</div>
+
+  <div class="group">通知偏好</div>
+
+  <div class="row">
+    <div class="meta">
+      <div class="title">系统通知</div>
+      <div class="sub">总开关：关闭后所有控制台都不再推送</div>
+    </div>
+    <button class="sw" id="master" type="button" aria-pressed="true" aria-label="系统通知总开关"></button>
+  </div>
+
+  <div class="group">按控制台</div>
+  <div id="consoles"></div>
+
+  <div class="ghost">已解除授权的设备不出现在此列表；在网页管理后台解除某台设备授权后，该设备立即停收全部推送。</div>
+
+  <div class="note">
+    <b>行为说明（设计契约）</b><br>
+    ① 总开关关闭时，按控制台列表整体置灰不可点（全部停推）。<br>
+    ② 每台控制台一个独立开关：关闭后该控制台不再向本机推送，不影响其他控制台，也不解除绑定（App 内数据照常可看）。<br>
+    ③ 开关状态由 App 上报到对应控制台，推送在控制台侧过滤——App 被杀后由系统直接展示通知，本地无法拦截。<br>
+    ④ 控制台离线时开关可改，本地暂存，恢复连接后自动补报；行内显示「离线，恢复后生效」。<br>
+    ⑤ 通知事件范围不变：待我处理 / 节点成功完成 / 会话新回复 / 整链完成；失败、重试、自愈不推。
+  </div>
+</div>
+<script>
+const consoles = [
+  { id:'c1', name:'台式机（书房）', origin:'console-a.example.com', online:true,  on:true },
+  { id:'c2', name:'笔记本',        origin:'console-b.example.com', online:false, on:true },
+];
+const master = document.getElementById('master');
+const list = document.getElementById('consoles');
+let masterOn = true;
+const esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function render(){
+  master.setAttribute('aria-pressed', String(masterOn));
+  list.innerHTML = consoles.map(c => `
+    <div class="row">
+      <div class="meta">
+        <div class="title">${esc(c.name)}</div>
+        <div class="sub">${esc(c.origin)} · ${
+          !masterOn ? '<span class="off">已被总开关停用</span>'
+          : !c.on ? '<span class="off">已屏蔽该控制台推送</span>'
+          : c.online ? '推送中' : '<span class="warn">离线，更改将在恢复后生效</span>'
+        }</div>
+      </div>
+      <button class="sw ${masterOn?'':'disabled'}" type="button" data-id="${c.id}"
+        aria-pressed="${c.on}" aria-label="屏蔽或恢复 ${esc(c.name)} 的通知"></button>
+    </div>`).join('');
+  list.querySelectorAll('.sw').forEach(sw => sw.addEventListener('click', () => {
+    const c = consoles.find(x => x.id === sw.dataset.id);
+    c.on = !c.on; render();
+  }));
+}
+master.addEventListener('click', () => { masterOn = !masterOn; render(); });
+render();
+</script>
+</body></html>

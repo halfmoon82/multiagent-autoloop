@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "designDigest": "1b877f9601fbdb886b3c7149c365c8865310d7411f727c01f5489faae15f7d8c",
+  "confirmedAt": "2026-11-29",
+  "evidence": "设计会话 2026-11-29：①app-notify-prefs 面（设置页通知偏好：总开关 + 按控制台开关列表 + 离线暂存补报 + 行为契约说明）可交互设计稿落盘 docs/2026-11-29-design-preview-app-notify-prefs.html，主人审阅后回复「确认设计稿」；d3 通知偏好粒度=全局+按控制台为主人同会话拍板（user_confirmed）。②app-push-routing 面为行为演示稿（无视觉变更），演示推送点击路由到来源控制台——对应 product-spec 成功标准第 3 条（主人已确认 spec），沿用 app-session-resume 行为面先例。"
+}
