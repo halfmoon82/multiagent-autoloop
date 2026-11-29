@@ -23,6 +23,72 @@ const OPEN_SESSION_EVENT_NAME = 'autoloop:open-session';
 
 export { loadViewModel };
 
+// ---- 新建项目（app-project-create）：纯逻辑，便于脱离 DOM 测试 ----
+// 名称口径与服务端 src/project-create.mjs 的 isProjectName 一致（kebab-case，≤100）。
+export const PROJECT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const PROJECT_NAME_MAX = 100;
+export const PROJECT_REMOTE_OWNER = 'halfmoon82';
+// 设备鉴权写路由：App 经设备令牌访问，不直连需会话头的网页路由；服务端登记该路由前请求会以 404 失败并如实提示。
+export const PROJECT_CREATE_PATH = '/api/mobile/projects';
+
+export function validateProjectName(name) {
+  const text = String(name ?? '');
+  if (!text) return { ok: false, reason: 'empty', message: '输入名称后预览将创建的路径' };
+  if (text.length > PROJECT_NAME_MAX || !PROJECT_NAME_PATTERN.test(text)) {
+    return { ok: false, reason: 'invalid', message: '需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾（最长 100 个字符）' };
+  }
+  return { ok: true, reason: null, message: '' };
+}
+
+export function previewProjectPaths(name) {
+  if (!validateProjectName(name).ok) return null;
+  const local = `Projects/${name}`;
+  const remote = `github.com/${PROJECT_REMOTE_OWNER}/${name}`;
+  return {
+    local, remote,
+    localText: `本地：${local}（git init + 初始提交）`,
+    remoteText: `远端：${remote}（私有，origin + 首推）`,
+  };
+}
+
+/**
+ * 提交新建（或远端失败后的重试关联）。结局：
+ * success / invalid（名称非法）/ local-error（本地失败，未产生变更）/ remote-error（远端失败，本地保留可重试）/ network-error。
+ * 不抛异常：界面按结局就地展示。
+ */
+export async function requestProjectCreate(client, { name, retryRemote = false } = {}, { fetchImpl } = {}) {
+  const clean = String(name ?? '').trim();
+  const check = validateProjectName(clean);
+  if (!check.ok) return { status: 'invalid', message: check.message };
+  let token;
+  try { token = await client.tokenStore.get(); } catch { token = null; }
+  if (typeof token !== 'string' || !token) return { status: 'network-error', message: '尚未绑定设备，请重新绑定后再操作' };
+  const doFetch = fetchImpl || ((url, init) => globalThis.fetch(url, init));
+  let response;
+  try {
+    response = await doFetch(new URL(PROJECT_CREATE_PATH, client.origin).toString(), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
+      body: JSON.stringify(retryRemote ? { name: clean, retryRemote: true } : { name: clean }),
+    });
+  } catch { return { status: 'network-error', message: '无法连接控制台，操作未提交，请重试' }; }
+  let payload = {};
+  try { payload = await response.json(); } catch { /* 非 JSON 响应走通用文案 */ }
+  if (response.ok) {
+    const project = payload?.project && payload.project.path ? { name: String(payload.project.name || clean), path: String(payload.project.path) } : null;
+    if (!project) return { status: 'network-error', message: '控制台返回的结果不完整，请刷新项目列表确认' };
+    return { status: 'success', project, remoteUrl: payload?.remote?.url ? String(payload.remote.url) : null };
+  }
+  const message = String(payload?.error || `操作失败（${response.status}），请重试`);
+  if (payload?.kind === 'validation') return { status: 'invalid', message };
+  if (payload?.kind === 'remote') {
+    const project = payload.project?.path ? { name: String(payload.project.name || clean), path: String(payload.project.path) } : null;
+    return { status: 'remote-error', message, retryable: payload.retryable !== false, project };
+  }
+  if (payload?.kind === 'local') return { status: 'local-error', message, retryable: false };
+  return { status: 'network-error', message };
+}
+
 const CONTEXT_KEY = 'nomoto-sessions-context';
 
 const node = (tag, { className, text, attrs = {} } = {}, children = []) => {
@@ -109,10 +175,16 @@ export function mount(ctx) {
   bannerRetry.addEventListener('click', () => { void reload(); });
   banner.appendChild(bannerRetry);
 
+  // 头部「＋」：纯图标，打开新建项目 bottom sheet（aria-label/title 均为「新建项目」）。
+  const projectCreateBtn = node('button', {
+    type: 'button', className: 'sessions-project-create-btn icon-btn',
+    attrs: { 'aria-label': '新建项目', title: '新建项目', 'data-action': 'new-project' },
+  }, [node('span', { attrs: { 'data-icon': 'plus', 'aria-hidden': 'true' } })]);
   const heading = node('div', { className: 'page-heading sessions-heading' }, [
     node('p', { className: 'eyebrow', text: 'SESSIONS' }),
     node('h1', { className: 'page-title', text: '会话管理' }),
     node('p', { className: 'page-subtitle', text: '对话、调度与 PRD 设计，各就其位。' }),
+    projectCreateBtn,
   ]);
   const newButton = node('button', { type: 'button', className: 'sessions-new-btn primary-btn full-btn', text: '＋ 新建会话' });
   const searchInput = node('input', {
@@ -221,9 +293,31 @@ export function mount(ctx) {
     newProjects, newPlatform, newPromptRow, newRecommend, newKinds, newSubmit,
   ]);
 
+  // ---- 新建项目 bottom sheet（固定节点，仅更新内部文本，不整块重建） ----
+  const pcMask = node('div', { className: 'project-create-mask', attrs: { hidden: '' } });
+  const pcName = node('input', { className: 'project-create-input', attrs: { type: 'text', id: 'project-create-name', placeholder: '例如 my-new-tool', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'aria-describedby': 'project-create-preview' } });
+  const pcPreview = node('div', { className: 'project-create-preview', attrs: { id: 'project-create-preview', 'aria-live': 'polite' } });
+  const pcLocal = node('p', { className: 'project-create-path' });
+  const pcRemote = node('p', { className: 'project-create-path' });
+  const pcHint = node('p', { className: 'hint project-create-hint', text: '输入名称后预览将创建的路径' });
+  pcPreview.append(pcLocal, pcRemote, pcHint);
+  const pcBusy = node('p', { className: 'hint project-create-busy', attrs: { hidden: '', role: 'status' } });
+  const pcOk = node('p', { className: 'project-create-msg project-create-ok', attrs: { hidden: '', role: 'status' } });
+  const pcErr = node('p', { className: 'project-create-msg project-create-err', attrs: { hidden: '', role: 'alert' } });
+  const pcRemoteLink = node('a', { className: 'project-create-link', attrs: { hidden: '', target: '_blank', rel: 'noopener noreferrer' } });
+  const pcCancel = node('button', { type: 'button', className: 'project-create-cancel', text: '取消' });
+  const pcSubmit = node('button', { type: 'button', className: 'primary project-create-submit', text: '创建项目', attrs: { disabled: '' } });
+  const pcSheet = node('div', { className: 'project-create-sheet', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建项目', hidden: '' } }, [
+    node('h2', { className: 'project-create-title', text: '新建项目' }),
+    node('p', { className: 'hint', text: '在本机项目根目录创建文件夹并初始化为 Git 仓库，同时在 GitHub 创建同名私有远端并关联推送；创建后自动进入项目列表并选中。' }),
+    node('label', { className: 'project-create-label', text: '项目名称（kebab-case）', attrs: { for: 'project-create-name' } }),
+    pcName, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
+    node('div', { className: 'project-create-actions' }, [pcCancel, pcSubmit]),
+  ]);
+
   const menuCopy = node('button', { type: 'button', text: '复制' });
   const menu = node('div', { className: 'sessions-menu', attrs: { hidden: '' } }, [menuCopy]);
-  host.replaceChildren(banner, listView, detailView, archiveView, newView, menu);
+  host.replaceChildren(banner, listView, detailView, archiveView, newView, menu, pcMask, pcSheet);
   renderIcons(host);
 
   const views = { list: listView, detail: detailView, archive: archiveView, new: newView };
@@ -1129,6 +1223,110 @@ export function mount(ctx) {
       button.disabled = false;
     }
   }
+
+  // ---- 新建项目（app-project-create） ----
+  const pc = { busy: false, retryName: null, closeTimer: null };
+  const pcShow = (el, text) => { el.textContent = text || ''; el.hidden = !text; };
+  const pcClearMessages = () => {
+    pcShow(pcOk, ''); pcShow(pcErr, ''); pcShow(pcBusy, '');
+    pcRemoteLink.hidden = true; pcRemoteLink.removeAttribute('href'); pcRemoteLink.textContent = '';
+  };
+  const pcRefresh = () => {
+    const name = pcName.value.trim();
+    const check = validateProjectName(name);
+    const preview = previewProjectPaths(name);
+    pcName.classList.toggle('invalid', name.length > 0 && !check.ok);
+    pcName.setAttribute('aria-invalid', String(name.length > 0 && !check.ok));
+    pcLocal.textContent = preview ? preview.localText : '';
+    pcRemote.textContent = preview ? preview.remoteText : '';
+    pcLocal.hidden = pcRemote.hidden = !preview;
+    pcHint.textContent = preview ? '' : check.message;
+    pcHint.hidden = Boolean(preview);
+    pcHint.classList.toggle('project-create-invalid', name.length > 0 && !check.ok);
+    pcSubmit.disabled = pc.busy || !check.ok;
+    pcCancel.disabled = pc.busy;
+    pcName.disabled = pc.busy;
+  };
+  const openProjectCreate = () => {
+    if (pc.closeTimer) { clearTimeout(pc.closeTimer); pc.closeTimer = null; }
+    pc.busy = false; pc.retryName = null;
+    pcName.value = '';
+    pcClearMessages();
+    pcSubmit.textContent = '创建项目';
+    pcMask.hidden = false; pcSheet.hidden = false;
+    host.classList.add('project-create-open');
+    pcRefresh();
+    setTimeout(() => pcName.focus(), 0);
+  };
+  const closeProjectCreate = () => {
+    if (pc.busy) return;
+    if (pc.closeTimer) { clearTimeout(pc.closeTimer); pc.closeTimer = null; }
+    pcMask.hidden = true; pcSheet.hidden = true;
+    host.classList.remove('project-create-open');
+    projectCreateBtn.focus?.();
+  };
+  // 成功后就地更新项目选择：并入列表、选中新项目；随后后台重读 /api/projects 对齐服务端（失败不影响已选中）。
+  const adoptCreatedProject = project => {
+    const item = { id: project.path, label: project.name || project.path };
+    if (!state.projects.some(existing => existing.id === item.id)) state.projects = [...state.projects, item];
+    state.activeProject = item.id;
+    if (smodel) renderNewForm();
+    void ctx.client.api('projects').then(result => {
+      if (!Array.isArray(result?.projects)) return;
+      const fresh = result.projects.map(entry => ({ id: entry.path, label: entry.name || entry.path })).filter(entry => entry.id);
+      if (fresh.some(entry => entry.id === item.id)) { state.projects = fresh; if (smodel) renderNewForm(); }
+    }).catch(() => {});
+  };
+  const submitProjectCreate = async () => {
+    if (pc.busy) return;
+    const name = pcName.value.trim();
+    if (!validateProjectName(name).ok) { pcRefresh(); return; }
+    const retry = pc.retryName === name;
+    pc.busy = true;
+    pcClearMessages();
+    pcShow(pcBusy, retry ? '正在重试关联远端（创建远端 → 推送）…' : '正在创建（本地 → 远端 → 推送）…');
+    pcRefresh();
+    const outcome = await requestProjectCreate(ctx.client, { name, retryRemote: retry });
+    pc.busy = false;
+    pcShow(pcBusy, '');
+    if (outcome.status === 'success') {
+      pc.retryName = null;
+      adoptCreatedProject(outcome.project);
+      ctx.hooks?.haptic?.success?.();
+      pcShow(pcOk, `✓ 创建成功：本地 + GitHub 私有远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
+      if (outcome.remoteUrl && /^https:\/\/github\.com\//.test(outcome.remoteUrl)) {
+        pcRemoteLink.href = outcome.remoteUrl;
+        pcRemoteLink.textContent = outcome.remoteUrl.replace(/^https:\/\//, '');
+        pcRemoteLink.hidden = false;
+      }
+      pcRefresh();
+      pcSubmit.disabled = true;
+      pc.closeTimer = setTimeout(() => { pc.closeTimer = null; closeProjectCreate(); }, 1500);
+      return;
+    }
+    if (outcome.status === 'remote-error') {
+      // 本地已建好并保留：项目立即可选；再点同名提交只补远端，不重复建本地目录。
+      if (outcome.project) adoptCreatedProject(outcome.project);
+      pc.retryName = outcome.retryable ? name : null;
+      pcShow(pcErr, `✗ ${outcome.message}`);
+      pcRefresh();
+      if (outcome.retryable) pcSubmit.textContent = '重试关联远端';
+      return;
+    }
+    pcShow(pcErr, outcome.status === 'local-error' ? `✗ 创建失败：${outcome.message}` : `✗ ${outcome.message}`);
+    pcRefresh();
+  };
+  projectCreateBtn.addEventListener('click', openProjectCreate);
+  pcCancel.addEventListener('click', closeProjectCreate);
+  pcMask.addEventListener('click', closeProjectCreate);
+  pcName.addEventListener('input', () => {
+    // 名称改动即作废「重试关联」状态与旧提示，回到普通创建。
+    if (pc.retryName && pcName.value.trim() !== pc.retryName) { pc.retryName = null; pcSubmit.textContent = '创建项目'; }
+    pcClearMessages();
+    pcRefresh();
+  });
+  pcName.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); void submitProjectCreate(); } });
+  pcSubmit.addEventListener('click', () => { void submitProjectCreate(); });
 
   // ---- 新建会话 ----
   newProjects.addEventListener('change', () => { state.activeProject = newProjects.value; });
