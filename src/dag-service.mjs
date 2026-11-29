@@ -2,7 +2,7 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, DENIED_ACTIONS, HIGH_RISK_ACTIONS, HIGH_RISK_ACTION_INFO, MAX_SLOTS, ROOT_NODE, createRunStore, isTerminal } from './dag-run.mjs';
-import { reviveNode } from './dag-controller.mjs';
+import { reviveNode, declaredArtifacts } from './dag-controller.mjs';
 import { seg } from './dag-slots.mjs';
 import { parallelShape } from './dag.mjs';
 import { assertDesignCoverage, loadNativePlan } from './dag-plan.mjs';
@@ -256,6 +256,7 @@ export function createDagService({ root, store: injected, storeDirectory, hubEvi
         nodes: loaded.nodes.map(node => ({
           id: node.id, title: String(node.title || node.id), dependsOn: [...(node.depends_on || [])],
           files: node.id === 'integration-review' || node.integration_review ? [] : [...(node.contract?.files || [])],
+          artifacts: declaredArtifacts(node),
           wave: waveOf.get(node.id) ?? lastWave, integrationReview: node.id === 'integration-review' || Boolean(node.integration_review),
         })),
         allowedActions: [...ALLOWED_ACTIONS], deniedActions: [...DENIED_ACTIONS],
