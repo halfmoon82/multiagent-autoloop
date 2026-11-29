@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { defaultWhisperPath, DEFAULT_WHISPER_MODEL } from './whisper-transcribe.mjs';
+import { DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 
 // 调度会话全局上限：默认 6、允许 1–12。缺失/非法/越界都回退 6 并告警，绝不因配置错误阻止启动。
 export const DEFAULT_MAX_SESSIONS = 6;
@@ -28,6 +29,14 @@ export function resolvePublicHost(value) {
   return null;
 }
 
+// 新建项目的根目录：config.json 的 projectsRoot（须为绝对路径）覆盖默认值；非法值告警回退默认，不阻断启动。
+export function resolveProjectsRoot(value) {
+  if (value === undefined || value === null || value === '') return DEFAULT_PROJECTS_ROOT;
+  if (typeof value === 'string' && path.isAbsolute(value)) return path.resolve(value);
+  console.warn(`[config] projectsRoot 需为绝对路径，已回退为 ${DEFAULT_PROJECTS_ROOT}`);
+  return DEFAULT_PROJECTS_ROOT;
+}
+
 export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
   if (!root) throw new Error('请设置 AGENT_AUTOLOOP_HOME 为试点数据目录');
   const file = path.join(root, 'config.json');
@@ -37,6 +46,10 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
   if (!config.url || !config.owner) throw new Error(`${file} 缺少中台地址或本人密钥`);
   const hubUrl = new URL(config.url);
   if (!['http:', 'https:'].includes(hubUrl.protocol)) throw new Error('中台地址只支持 HTTP 或 HTTPS');
+  const projectsRoot = resolveProjectsRoot(config.projectsRoot);
+  const projectRoots = (process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/).map(item => item.trim()).filter(Boolean);
+  // 新建项目的根目录必须在项目发现范围内，创建后才会自动出现在项目列表。
+  if (!projectRoots.some(item => path.resolve(item) === projectsRoot)) projectRoots.push(projectsRoot);
   const maxSessionsIssueText = maxSessionsIssue(config.maxSessions);
   return {
     root,
@@ -58,6 +71,7 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
       path: typeof config.whisper?.path === 'string' && config.whisper.path ? config.whisper.path : defaultWhisperPath(),
       model: typeof config.whisper?.model === 'string' && config.whisper.model ? config.whisper.model : DEFAULT_WHISPER_MODEL,
     },
-    projectRoots: (process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/).map(item => item.trim()).filter(Boolean),
+    projectsRoot,
+    projectRoots,
   };
 }

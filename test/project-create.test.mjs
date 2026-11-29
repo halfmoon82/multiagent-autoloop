@@ -1,0 +1,262 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createConsoleServer } from '../src/server.mjs';
+import { loadConsoleConfig } from '../src/config.mjs';
+import { discoverGitProjects } from '../src/projects.mjs';
+import { createProject, retryProjectRemote, previewProject, ProjectCreateError, DEFAULT_PROJECTS_ROOT, isProjectName } from '../src/project-create.mjs';
+import { fakeHub, json, listen, close } from './helpers.mjs';
+
+const tmp = prefix => realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+
+// 假 gh：在临时目录建一个裸仓库当"远端"，并按 gh 的 --source/--remote 语义给本地加 origin；不联网、不碰真实账号。
+function fakeGh(base, { fail = null, calls = [] } = {}) {
+  const run = async (args, { cwd } = {}) => {
+    calls.push({ args, cwd });
+    if (fail) { const error = new Error(fail.message); error.stderr = fail.message; throw error; }
+    assert.equal(args[0], 'repo'); assert.equal(args[1], 'create');
+    const name = args[2];
+    assert.ok(args.includes('--private'), '远端必须私有');
+    assert.ok(!args.includes('--public'));
+    const bare = path.join(base, `${name}.git`);
+    execFileSync('git', ['init', '--bare', '-b', 'main', bare]);
+    const source = args[args.indexOf('--source') + 1];
+    execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: source });
+    return `https://github.com/tester/${name}\n`;
+  };
+  run.calls = calls;
+  return run;
+}
+
+test('名称校验：只接受 kebab-case', () => {
+  for (const ok of ['a', 'my-tool', 'a1-b2-c3', '2026-plan']) assert.equal(isProjectName(ok), true, ok);
+  for (const bad of ['', 'My-Tool', 'a_b', 'a b', '-a', 'a-', 'a--b', '../x', 'a/b', '.hidden', 'x'.repeat(101), null, 5]) assert.equal(isProjectName(bad), false, String(bad));
+});
+
+test('默认根目录是 /Volumes/Storage/Projects，预览给出路径与远端地址', () => {
+  assert.equal(DEFAULT_PROJECTS_ROOT, '/Volumes/Storage/Projects');
+  const preview = previewProject({ name: 'my-tool', root: '/tmp/x' });
+  assert.equal(preview.path, '/tmp/x/my-tool');
+});
+
+test('成功：建目录 + git init + 初始提交 + 私有远端 + origin + 首次推送', async () => {
+  const root = tmp('pc-root-'); const base = tmp('pc-remote-');
+  const gh = fakeGh(base);
+  const result = await createProject({ name: 'my-tool', root, gh });
+  const dir = path.join(root, 'my-tool');
+  assert.equal(result.path, dir);
+  assert.equal(result.remote.url, 'https://github.com/tester/my-tool');
+  assert.match(git(dir, 'log', '--format=%s'), /初始/);
+  assert.equal(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main');
+  assert.equal(git(dir, 'remote', 'get-url', 'origin'), path.join(base, 'my-tool.git'));
+  // 首次推送已落到远端，且上游已设置
+  assert.equal(git(path.join(base, 'my-tool.git'), 'rev-parse', 'main'), git(dir, 'rev-parse', 'HEAD'));
+  assert.equal(git(dir, 'rev-parse', '--abbrev-ref', '@{u}'), 'origin/main');
+  assert.equal(readFileSync(path.join(dir, 'README.md'), 'utf8').startsWith('# my-tool'), true);
+  assert.equal(gh.calls.length, 1);
+  assert.deepEqual(gh.calls[0].args.slice(0, 3), ['repo', 'create', 'my-tool']);
+});
+
+test('名称非法：400 类校验错误，不产生任何目录', async () => {
+  const root = tmp('pc-root-');
+  for (const name of ['Bad_Name', '../escape', 'a/b', '']) {
+    await assert.rejects(createProject({ name, root, gh: fakeGh(tmp('pc-r-')) }), error => error instanceof ProjectCreateError && error.kind === 'validation' && error.status === 400);
+  }
+  assert.deepEqual(readdirSync(root), []);
+});
+
+test('同名已存在：报错且不动已有目录', async () => {
+  const root = tmp('pc-root-');
+  mkdirSync(path.join(root, 'taken')); writeFileSync(path.join(root, 'taken', 'keep.txt'), 'x');
+  await assert.rejects(createProject({ name: 'taken', root, gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'local' && error.code === 'exists' && error.status === 409);
+  assert.equal(readFileSync(path.join(root, 'taken', 'keep.txt'), 'utf8'), 'x');
+});
+
+test('越界：符号链接同名项被拒绝，不跟随到根目录之外', async () => {
+  const root = tmp('pc-root-'); const outside = tmp('pc-outside-');
+  symlinkSync(outside, path.join(root, 'sneaky'));
+  await assert.rejects(createProject({ name: 'sneaky', root, gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'local' && error.code === 'exists');
+  assert.deepEqual(readdirSync(outside), []);
+});
+
+test('根目录本身是符号链接：以真实路径为准，目标仍在真实根内', async () => {
+  const real = tmp('pc-real-'); const holder = tmp('pc-holder-');
+  const link = path.join(holder, 'link'); symlinkSync(real, link);
+  const result = await createProject({ name: 'via-link', root: link, gh: fakeGh(tmp('pc-r-')) });
+  assert.equal(result.path, path.join(real, 'via-link'));
+});
+
+test('本地失败：清理新建目录，不留半截状态', async () => {
+  const root = tmp('pc-root-');
+  const brokenGit = async (cwd, args) => { if (args[0] === 'commit') throw new Error('disk full'); return execFileSync('git', args, { cwd, encoding: 'utf8' }); };
+  await assert.rejects(createProject({ name: 'half-baked', root, gh: fakeGh(tmp('pc-r-')), git: brokenGit }), error => error.kind === 'local' && error.code === 'local-failed');
+  assert.equal(existsSync(path.join(root, 'half-baked')), false);
+});
+
+test('根目录不可写：就地报本地错误，不产生目录', async () => {
+  const base = tmp('pc-base-'); const file = path.join(base, 'a-file'); writeFileSync(file, 'x');
+  await assert.rejects(createProject({ name: 'nope', root: path.join(file, 'sub'), gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'local');
+});
+
+test('远端失败：保留本地仓库，返回结构化错误与可重试标记', async () => {
+  const root = tmp('pc-root-');
+  const gh = fakeGh(tmp('pc-r-'), { fail: { message: 'To get started with GitHub CLI, please run:  gh auth login' } });
+  await assert.rejects(createProject({ name: 'keep-local', root, gh }), error => {
+    assert.ok(error instanceof ProjectCreateError);
+    assert.equal(error.kind, 'remote'); assert.equal(error.code, 'gh-not-logged-in'); assert.equal(error.retryable, true);
+    assert.equal(error.project.path, path.join(root, 'keep-local'));
+    return true;
+  });
+  const dir = path.join(root, 'keep-local');
+  assert.match(git(dir, 'log', '--format=%s'), /初始/);
+  assert.equal(git(dir, 'remote').trim(), '');
+});
+
+test('远端同名已存在：分类为 remote-exists', async () => {
+  const root = tmp('pc-root-');
+  const gh = fakeGh(tmp('pc-r-'), { fail: { message: 'GraphQL: Name already exists on this account (createRepository)' } });
+  await assert.rejects(createProject({ name: 'dup-remote', root, gh }), error => error.kind === 'remote' && error.code === 'remote-exists');
+  assert.equal(existsSync(path.join(root, 'dup-remote', '.git')), true);
+});
+
+test('gh 未安装：分类为 gh-missing，本地保留', async () => {
+  const root = tmp('pc-root-');
+  const gh = async () => { const error = new Error('spawn gh ENOENT'); error.code = 'ENOENT'; throw error; };
+  await assert.rejects(createProject({ name: 'no-gh', root, gh }), error => error.kind === 'remote' && error.code === 'gh-missing');
+  assert.equal(existsSync(path.join(root, 'no-gh', '.git')), true);
+});
+
+test('重试关联：本地已有仓库且无 origin 时补建远端并推送；不重复建目录', async () => {
+  const root = tmp('pc-root-'); const base = tmp('pc-remote-');
+  await assert.rejects(createProject({ name: 'retry-me', root, gh: fakeGh(base, { fail: { message: 'network unreachable' } }) }), error => error.kind === 'remote' && error.code === 'remote-failed');
+  const dir = path.join(root, 'retry-me');
+  const head = git(dir, 'rev-parse', 'HEAD');
+  const result = await retryProjectRemote({ name: 'retry-me', root, gh: fakeGh(base) });
+  assert.equal(result.path, dir);
+  assert.equal(git(dir, 'rev-parse', 'HEAD'), head);
+  assert.equal(git(path.join(base, 'retry-me.git'), 'rev-parse', 'main'), head);
+});
+
+test('重试关联幂等：origin 已存在时只补推送，不再调用 gh', async () => {
+  const root = tmp('pc-root-'); const base = tmp('pc-remote-');
+  await createProject({ name: 'already-linked', root, gh: fakeGh(base) });
+  const gh = fakeGh(base);
+  await retryProjectRemote({ name: 'already-linked', root, gh });
+  assert.equal(gh.calls.length, 0);
+});
+
+test('重试关联：目录不存在或不是本流程创建的仓库时拒绝', async () => {
+  const root = tmp('pc-root-');
+  await assert.rejects(retryProjectRemote({ name: 'ghost', root, gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'local' && error.code === 'not-found' && error.status === 404);
+  mkdirSync(path.join(root, 'plain'));
+  await assert.rejects(retryProjectRemote({ name: 'plain', root, gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'local' && error.code === 'not-a-repo');
+  await assert.rejects(retryProjectRemote({ name: 'Bad', root, gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'validation');
+});
+
+test('并发同名：只有一个成功，其余拒绝，目录只创建一次', async () => {
+  const root = tmp('pc-root-'); const base = tmp('pc-remote-');
+  const gh = fakeGh(base);
+  const results = await Promise.allSettled([1, 2, 3].map(() => createProject({ name: 'racing', root, gh })));
+  assert.equal(results.filter(item => item.status === 'fulfilled').length, 1);
+  const failed = results.filter(item => item.status === 'rejected');
+  assert.equal(failed.length, 2);
+  for (const item of failed) assert.ok(['exists', 'busy'].includes(item.reason.code), item.reason.code);
+  assert.equal(gh.calls.length, 1);
+});
+
+test('初始提交不依赖本机 git 身份配置', async () => {
+  const root = tmp('pc-root-');
+  const result = await createProject({ name: 'no-identity', root, gh: fakeGh(tmp('pc-r-')) });
+  assert.ok(git(result.path, 'log', '-1', '--format=%an').length > 0);
+});
+
+// ---- API ----
+async function api(base, method, url, body, headers = {}) {
+  const response = await fetch(`${base}${url}`, { method, headers: { 'content-type': 'application/json', 'x-console-request': '1', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
+  return { status: response.status, body: await response.json() };
+}
+const dataDir = () => { const dir = tmp('pc-data-'); writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ rules: [], agents: {}, sources: {} })); return dir; };
+async function withServer(extra, fn) {
+  const hub = await fakeHub((req, res) => json(res, {}));
+  const data = dataDir(); const projectsRoot = tmp('pc-proj-'); const remotes = tmp('pc-remote-');
+  const calls = [];
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', host: '127.0.0.1', root: data, rulesFile: path.join(data, 'rules.json'), projectRoots: [projectsRoot], projectsRoot, projectCreateGh: fakeGh(remotes, { calls, ...extra }) }, false);
+  const url = await listen(server);
+  try { return await fn({ base: url, projectsRoot, remotes, calls }); }
+  finally { await close(server); await close(hub.server); }
+}
+
+test('POST /api/projects：创建成功后立即出现在 GET /api/projects（绕过发现缓存）', async () => {
+  await withServer({}, async ({ base, projectsRoot }) => {
+    const before = await api(base, 'GET', '/api/projects');
+    assert.equal(before.body.projects.some(item => item.name === 'fresh-one'), false);
+    assert.equal(before.body.projectsRoot, projectsRoot, '前端用它拼路径预览');
+    const created = await api(base, 'POST', '/api/projects', { name: 'fresh-one' });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.project.name, 'fresh-one');
+    assert.equal(created.body.project.path, path.join(projectsRoot, 'fresh-one'));
+    assert.equal(created.body.remote.url, 'https://github.com/tester/fresh-one');
+    const after = await api(base, 'GET', '/api/projects');
+    assert.ok(after.body.projects.some(item => item.path === path.join(projectsRoot, 'fresh-one')));
+  });
+});
+
+test('POST /api/projects：写安全校验（缺请求标记/非 JSON/跨站 Origin）与参数校验', async () => {
+  await withServer({}, async ({ base, projectsRoot }) => {
+    assert.equal((await api(base, 'POST', '/api/projects', { name: 'x-ok' }, { 'x-console-request': '0' })).status, 403);
+    assert.equal((await api(base, 'POST', '/api/projects', { name: 'x-ok' }, { origin: 'https://evil.example' })).status, 403);
+    const textPlain = await fetch(`${base}/api/projects`, { method: 'POST', headers: { 'content-type': 'text/plain', 'x-console-request': '1' }, body: '{"name":"x-ok"}' });
+    assert.equal(textPlain.status, 415);
+    for (const body of [{}, { name: 'Bad_Name' }, { name: '../out' }, { name: ['a'] }, { name: 'ok-name', root: '/etc' }]) {
+      const { status } = await api(base, 'POST', '/api/projects', body);
+      // root 之类多余字段被忽略：服务端只信配置里的根目录，不接受请求指定
+      if (body.root) assert.equal(status, 201); else assert.equal(status, 400, JSON.stringify(body));
+    }
+    assert.equal(existsSync('/etc/ok-name'), false);
+    assert.equal(existsSync(path.join(projectsRoot, 'ok-name')), true);
+    assert.equal(existsSync(path.join(projectsRoot, 'out')), false);
+  });
+});
+
+test('POST /api/projects：同名 409；远端失败 502 带结构化字段并保留本地，重试成功', async () => {
+  let failing = true;
+  const remotes = tmp('pc-remote-');
+  const hub = await fakeHub((req, res) => json(res, {}));
+  const projectsRoot = tmp('pc-proj-'); const data = dataDir();
+  const okGh = fakeGh(remotes);
+  const gh = async (args, options) => { if (failing) { const error = new Error('gh auth login required'); error.stderr = 'gh auth login required'; throw error; } return okGh(args, options); };
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', host: '127.0.0.1', root: data, rulesFile: path.join(data, 'rules.json'), projectRoots: [projectsRoot], projectsRoot, projectCreateGh: gh }, false);
+  const url = await listen(server);
+  try {
+    const failed = await api(url, 'POST', '/api/projects', { name: 'later-remote' });
+    assert.equal(failed.status, 502);
+    assert.equal(failed.body.kind, 'remote'); assert.equal(failed.body.code, 'gh-not-logged-in'); assert.equal(failed.body.retryable, true);
+    assert.equal(failed.body.project.name, 'later-remote');
+    assert.ok(failed.body.error.includes('本地'));
+    assert.equal((await api(url, 'POST', '/api/projects', { name: 'later-remote' })).status, 409);
+    failing = false;
+    const retried = await api(url, 'POST', '/api/projects', { name: 'later-remote', retryRemote: true });
+    assert.equal(retried.status, 200);
+    assert.equal(retried.body.remote.url, 'https://github.com/tester/later-remote');
+    assert.ok(discoverGitProjects({ roots: [projectsRoot] }).some(item => item.name === 'later-remote'));
+  } finally { await close(server); await close(hub.server); }
+});
+
+test('配置：projectsRoot 默认值、config.json 覆盖，并自动纳入项目发现根', () => {
+  const home = tmp('pc-home-');
+  writeFileSync(path.join(home, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:3350', owner: 'k' }));
+  const base = loadConsoleConfig(home);
+  assert.equal(base.projectsRoot, DEFAULT_PROJECTS_ROOT);
+  assert.ok(base.projectRoots.includes(DEFAULT_PROJECTS_ROOT));
+  const custom = tmp('pc-custom-');
+  writeFileSync(path.join(home, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:3350', owner: 'k', projectsRoot: custom }));
+  const overridden = loadConsoleConfig(home);
+  assert.equal(overridden.projectsRoot, custom);
+  assert.ok(overridden.projectRoots.includes(custom));
+  writeFileSync(path.join(home, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:3350', owner: 'k', projectsRoot: 'relative/path' }));
+  assert.equal(loadConsoleConfig(home).projectsRoot, DEFAULT_PROJECTS_ROOT, '相对路径非法，回退默认');
+});
