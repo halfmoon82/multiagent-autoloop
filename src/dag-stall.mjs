@@ -166,7 +166,7 @@ export function buildProgressEvent(rootRun, snapshot) {
   const text = [
     `DAG 推进：链 ${rootRun.runId}（计划 ${rootRun.planId}）本轮有节点状态变化：${lines}。`,
     `根 run 状态 ${rootRun.status}；detail.progress 为本次变化明细。`,
-    '请按调度契约接手：blocked/gated 节点定位根因后换打法或 revive、需要人决定的才升级；整条链完成则核实收口（PR 合并、工作区回收）。核实后本轮结束。',
+    '请按调度契约接手：blocked/gated 节点定位根因后换打法或 revive、需要人决定的才升级；整条链完成（progress 含 __root__:done）则先核实收口（PR 合并、工作区回收），再产出主人可读的完成报告：计划名、节点与 PR、测试摘要、产物路径与校验和（无产物就写明无产物）、失败与返工记录（费用未上报按既有口径写明，字段缺失标未知，不编造）；把完成报告投递为「整条链完成」通知（dag.chain.complete 事件）并写入调度会话转录。报告发出后本轮结束。',
   ].join('\n');
   // 事件 ID 由进度内容派生：同一批变化重放幂等，换一批变化即新事件；进程重启也能自愈。
   const digest = createHash('sha1').update(JSON.stringify(snapshot.progress)).digest('hex').slice(0, 12);

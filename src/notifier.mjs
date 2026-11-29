@@ -3,6 +3,7 @@ import { hubRequest } from './hub.mjs';
 import { getCardRouting } from './card-routing.mjs';
 import {
   buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, isNotifiableNodeEvent, badgeCount,
+  isChainDoneEvent, buildChainDoneNotification,
 } from '../mobile/src/features/notifications/index.mjs';
 import { createSyncState, reconcile, processedCardKeys, syncPrompt } from '../mobile/src/features/device-sync/index.mjs';
 
@@ -140,6 +141,7 @@ export class CardNotifier {
     const descriptors = [
       ...open.map(card => buildTodoNotification(card)),
       ...events.filter(isNotifiableNodeEvent).map(event => buildNodeDoneNotification(event)),
+      ...events.filter(isChainDoneEvent).map(event => buildChainDoneNotification(event)),
       ...sessions.map(session => buildSessionReplyNotification(session)).filter(Boolean),
     ];
 
