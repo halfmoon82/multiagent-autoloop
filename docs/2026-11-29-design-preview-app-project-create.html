@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>App 新建项目 · 可交互设计稿（402x874）</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;background:#0b0d11;color:#e8eaf0;display:flex;justify-content:center}
+.phone{width:402px;min-height:874px;background:#0f1115;position:relative;overflow:hidden;border-left:1px solid #23262e;border-right:1px solid #23262e}
+.header{padding:16px 16px 12px;font-size:17px;font-weight:600;border-bottom:1px solid #23262e;display:flex;align-items:center;gap:10px}
+.header .spacer{flex:1}
+.iconbtn{background:#171a21;border:1px solid #2a2e39;border-radius:8px;color:#6ea8fe;padding:6px 11px;font-size:16px;line-height:1;cursor:pointer;font-weight:600}
+.proj{padding:10px 16px;font-size:12px;color:#8b91a0;border-bottom:1px solid #1b1e25}
+.proj b{color:#c9d4ea}
+.row{padding:13px 16px;border-bottom:1px solid #1b1e25}
+.title{font-size:15px;font-weight:600}.sub{font-size:12px;color:#8b91a0;margin-top:2px}
+.sheet{position:absolute;left:0;right:0;bottom:0;background:#14171d;border-top:1px solid #2a2e39;border-radius:16px 16px 0 0;padding:18px 18px 26px;transform:translateY(105%);transition:transform .25s ease}
+.sheet.open{transform:translateY(0)}
+.sheet h2{margin:0 0 4px;font-size:16px}
+.hint{font-size:12px;color:#8b91a0;line-height:1.6}
+.field{margin-top:12px}
+.field label{display:block;font-size:12px;color:#8b91a0;margin-bottom:6px}
+.field input{width:100%;box-sizing:border-box;background:#171a21;border:1px solid #2a2e39;border-radius:10px;color:#e8eaf0;padding:11px;font-size:15px}
+.field input.invalid{border-color:#8a3535}
+.path{font-size:12px;color:#8b91a0;margin-top:8px;font-family:ui-monospace,monospace;line-height:1.7;word-break:break-all}
+.path b{color:#c9d4ea}
+.msg{border-radius:10px;padding:10px 12px;font-size:13px;margin-top:12px;display:none;line-height:1.6}
+.msg.show{display:block}
+.ok{border:1px solid #1d4d2b;background:#12241a;color:#7fd79a}
+.err{border:1px solid #5a2626;background:#2a1515;color:#e08f8f}
+.actions{display:flex;gap:10px;margin-top:16px}
+.btn{flex:1;border-radius:10px;padding:12px;font-size:15px;cursor:pointer;border:1px solid #2a2e39;background:#171a21;color:#c9d4ea}
+.btn.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+.btn.primary:disabled{opacity:.45}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid #6ea8fe;border-top-color:transparent;border-radius:50%;animation:r .8s linear infinite;vertical-align:-2px;margin-right:6px}
+@keyframes r{to{transform:rotate(360deg)}}
+.busyline{display:none;font-size:12px;color:#8b91a0;margin-top:12px}
+.demo{padding:14px 16px;font-size:11px;color:#5b6170}
+.demo button{background:none;border:1px dashed #2a2e39;color:#5b6170;border-radius:6px;padding:3px 8px;margin:0 3px;cursor:pointer;font-size:11px}
+.mask{position:absolute;inset:0;background:rgba(0,0,0,.4);opacity:0;pointer-events:none;transition:opacity .25s}
+.mask.open{opacity:1;pointer-events:auto}
+</style></head>
+<body>
+<div class="phone">
+  <div class="header"><span>会话</span><span class="spacer"></span><button class="iconbtn" id="new-project-entry" aria-label="新建项目" title="新建项目">＋</button></div>
+  <div class="proj">项目：<b id="cur-proj">auto调度</b>（点上方 ＋ 新建）</div>
+  <div class="row"><div class="title">防回退机制派发跟进</div><div class="sub">auto调度 · 调度 · 10:12</div></div>
+  <div class="row"><div class="title">App 端功能补齐设计</div><div class="sub">auto调度 · 设计 · 11:20</div></div>
+  <div class="demo">演示控制（非设计内容）：<button data-demo="success">模拟成功</button><button data-demo="local-fail">模拟本地失败</button><button data-demo="remote-fail">模拟远端失败</button></div>
+  <div class="mask" id="mask"></div>
+  <div class="sheet" id="sheet" role="dialog" aria-label="新建项目">
+    <h2>新建项目</h2>
+    <div class="hint">在本机项目根目录创建文件夹并初始化为 Git 仓库，同时在 GitHub 创建同名私有远端并关联推送；创建后自动进入项目列表并选中。</div>
+    <div class="field"><label for="name-input">项目名称（kebab-case）</label>
+      <input id="name-input" placeholder="例如 my-new-tool" autocomplete="off"></div>
+    <div class="path" id="path-preview">输入名称后预览将创建的路径</div>
+    <div class="busyline" id="busy"><span class="spin"></span>正在创建（本地 → 远端 → 推送）…</div>
+    <div class="msg ok" id="msg-ok"></div>
+    <div class="msg err" id="msg-err"></div>
+    <div class="actions"><button class="btn" id="cancel-btn">取消</button><button class="btn primary" id="create-btn" disabled>创建项目</button></div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const KEBAB = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+let demoMode = 'success';
+function refresh(){
+  const name = $('name-input').value.trim();
+  const ok = KEBAB.test(name);
+  $('name-input').classList.toggle('invalid', name.length>0 && !ok);
+  $('create-btn').disabled = !ok;
+  $('path-preview').innerHTML = ok
+    ? `本地：<b>Projects/${name}</b>（git init + 初始提交）<br>远端：<b>github.com/halfmoon82/${name}</b>（私有，origin + 首推）`
+    : (name ? '<span style="color:#e08f8f">需为 kebab-case：小写字母/数字/中划线</span>' : '输入名称后预览将创建的路径');
+  hide();
+}
+function hide(){ $('msg-ok').classList.remove('show'); $('msg-err').classList.remove('show'); $('busy').style.display='none'; }
+function open(){ $('sheet').classList.add('open'); $('mask').classList.add('open'); $('name-input').value=''; refresh(); setTimeout(()=>$('name-input').focus(),260); }
+function close(){ $('sheet').classList.remove('open'); $('mask').classList.remove('open'); }
+$('new-project-entry').addEventListener('click', open);
+$('cancel-btn').addEventListener('click', close);
+$('mask').addEventListener('click', close);
+$('name-input').addEventListener('input', refresh);
+document.querySelectorAll('[data-demo]').forEach(b => b.addEventListener('click', () => {
+  demoMode = b.dataset.demo;
+  if (!$('sheet').classList.contains('open')) open();
+  if (!KEBAB.test($('name-input').value.trim())) { $('name-input').value='my-new-tool'; refresh(); }
+}));
+$('create-btn').addEventListener('click', () => {
+  hide(); $('busy').style.display='block'; $('create-btn').disabled=true;
+  const name = $('name-input').value.trim();
+  setTimeout(() => {
+    $('busy').style.display='none'; $('create-btn').disabled=false;
+    if (demoMode==='success') {
+      $('msg-ok').textContent = `✓ 创建成功：本地 + GitHub 私有远端就绪，${name} 已加入项目列表并选中。`;
+      $('msg-ok').classList.add('show');
+      setTimeout(() => { $('cur-proj').textContent = name; close(); }, 1100);
+    } else if (demoMode==='local-fail') {
+      $('msg-err').textContent = `✗ 创建失败：同名文件夹已存在（Projects/${name}）。本地与远端均未产生变更。`;
+      $('msg-err').classList.add('show');
+    } else {
+      $('msg-err').innerHTML = '✗ 远端创建失败：gh 未登录或远端同名。<b>本地仓库已建好并保留</b>，可在项目内重试关联。';
+      $('msg-err').classList.add('show');
+    }
+  }, 900);
+});
+</script>
+</body></html>

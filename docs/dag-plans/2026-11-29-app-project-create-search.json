@@ -1,0 +1,100 @@
+{
+  "plan_id": "2026-11-29-app-project-create-search",
+  "title": "App 端新建项目 + 会话搜索 + 回前台刷新修复 + APK 打包",
+  "design": {
+    "manifestPath": "docs/design/2026-11-29-app-project-create-search-baseline/design-manifest.json",
+    "approvalPath": "docs/design/2026-11-29-app-project-create-search-baseline/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "app-session-refresh-fix",
+      "title": "回前台后会话详情立即恢复拉取与轮询（主人报告的回复不刷新 bug）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-0",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "主人 2026-11-29 报告：回复输出前退出 App 或切到别的 App，回来后回复不出现，必须退回会话列表重进才显示。PRD docs/2026-11-29-app-project-create-search-prd.md。现状：mobile/app/www 壳有 visibilitychange/resume 重连探测，但会话详情轮询后台中断后回前台不恢复。",
+        "output": "回前台（visibilitychange 变可见 / Capacitor resume）时若当前在会话详情视图：立即触发一次数据拉取并恢复轮询定时器；不重建整个页面、不清输入草稿；回归测试先复现缺陷（RED）再修复（GREEN）。",
+        "error_behavior": "拉取失败按既有重连/错误口径提示，不静默；轮询恢复幂等（重复回前台不叠多个定时器）。",
+        "acceptance_example": "回归测试覆盖后台→前台后详情拉取被触发且定时器唯一；npm test 通过；模拟器 smoke：详情页切后台→收到新回复→切回前台 3 秒内自动显示。",
+        "files": [
+          "mobile/app/www/pages/sessions.mjs",
+          "mobile/app/www/app.mjs",
+          "mobile/app/www/shell.mjs",
+          "test/mobile-session-resume-refresh.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "app-project-create",
+      "title": "App 会话页「＋」入口 + bottom sheet 新建项目面板（复用 POST /api/projects）",
+      "depends_on": ["app-session-refresh-fix"],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD/Spec 与已批准设计基线（surface app-project-create）。跨计划依赖：POST /api/projects 由计划 2026-11-29-console-project-create-search N1 交付（本节点只消费不修改，若该 API 未就绪先按契约 mock 并联调口径对齐）。",
+        "output": "会话页头部「＋」纯图标按钮（aria-label/title 新建项目）→ bottom sheet：名称 kebab-case 实时校验、本地 Projects/<名> 与远端 github.com/halfmoon82/<名>（私有）实时预览、创建中状态、成功/失败（本地/远端分类）提示、成功后就地更新项目选择并选中；渲染用 textContent/node() 安全方式。",
+        "error_behavior": "名称非法就地提示；本地失败/远端失败分类展示（远端失败保留本地、提示可重试关联）；网络失败按既有错误口径。",
+        "acceptance_example": "单测 + 移动 UI 测试覆盖打开面板/校验/预览/三种结局；npm test 通过。",
+        "files": [
+          "mobile/app/www/pages/sessions.mjs",
+          "mobile/app/www/pages/sessions.css",
+          "test/mobile-app-project-create.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": ["app-project-create"],
+          "states": ["form", "success", "error"],
+          "interactions": ["open-create-entry", "path-preview", "submit-create", "remote-repo-link"]
+        }
+      }
+    },
+    {
+      "id": "app-session-search",
+      "title": "App 会话搜索：进行中/已归档分组、命中来源、归档只读视图",
+      "depends_on": ["app-project-create"],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD/Spec 与已批准设计基线（surface app-session-search）。现状：mobile/app/www/pages/sessions.mjs 已有搜索框但只覆盖少量字段、不搜归档。",
+        "output": "搜索匹配标题/首轮提示词/项目名/归档摘要（与网页版同口径）；结果分「进行中」「已归档」两组 + 条数 + 命中来源 + 关键词高亮；点进行中进会话详情、点已归档开只读归档视图；无结果如实提示覆盖范围；与既有类型/项目筛选的组合行为在 PR 说明取舍。",
+        "error_behavior": "归档摘要缺失降级为标题/项目名匹配并如实标注；渲染安全（textContent/node()）。",
+        "acceptance_example": "单测 + 移动 UI 测试覆盖分组/空结果/归档打开/摘要缺失降级；npm test 通过。",
+        "files": [
+          "mobile/app/www/pages/sessions.mjs",
+          "mobile/app/www/pages/sessions.css",
+          "test/mobile-app-session-search.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": ["app-session-search"],
+          "states": ["results", "empty-result"],
+          "interactions": ["keyword-search", "grouped-active-archived", "open-archived-result"]
+        }
+      }
+    },
+    {
+      "id": "app-apk-build",
+      "title": "打包签名 APK 放 apk/ 目录（产物可下载），报告大小与校验和",
+      "depends_on": ["app-session-search"],
+      "integration_after": [],
+      "parallel_group": "wave-3",
+      "status": "planned",
+      "complexity": "light",
+      "contract": {
+        "input": "N1–N3 合并后的 main。既有 mobile/app/build-apk.mjs（含签名与产物输出，历史 #219/#222 加固）。",
+        "output": "运行 mobile/app/build-apk.mjs 出签名 APK；产物放 apk/ 目录（产物发现深度 ≤3，桌面控制台可下载）；文件名含日期/版本；PR 描述报告文件大小与 sha256 校验和；不发布、不上传任何外部渠道。",
+        "error_behavior": "构建失败如实报告失败步骤与日志摘要，不产出未签名/半截 APK；签名材料缺失按既有脚本校验报错，不伪造。",
+        "acceptance_example": "构建成功且签名校验通过；apk/ 下产物存在并含日期/版本命名；npm test 通过。",
+        "files": [
+          "mobile/app/build-apk.mjs",
+          "apk"
+        ]
+      }
+    }
+  ]
+}

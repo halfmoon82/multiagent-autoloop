@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "designId": "app-project-create-search-2026-11-29",
+  "artifacts": [
+    {
+      "path": "docs/design/2026-11-29-app-project-create-search-baseline/refs/app-project-create.html",
+      "sha256": "1fb9ddb370976deaac540da756ccc51f569071a0b89d357044b5d5e22ae883b9"
+    },
+    {
+      "path": "docs/design/2026-11-29-app-project-create-search-baseline/refs/app-session-search.html",
+      "sha256": "e58979f59c7127d443639db8bd115658102aaf775de48cd04f4ea76af7e7c54b"
+    },
+    {
+      "path": "docs/design/2026-11-29-app-project-create-search-baseline/verifiers/app-design.verify.mjs",
+      "sha256": "0bc036b0672d5a1d1f7e33c591770de2e92899b88446575cf1312bd37b588fc6"
+    },
+    {
+      "path": "docs/design/2026-11-29-app-project-create-search-baseline/verifiers/app-design-fallback.mjs",
+      "sha256": "767217e8fd39eaa07353decfded6beb87e7e7b0d2b25fb8ac76ea987e159cbc6"
+    }
+  ],
+  "verifierPath": "docs/design/2026-11-29-app-project-create-search-baseline/verifiers/app-design.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-11-29-app-project-create-search-baseline/verifiers/app-design-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "app-project-create",
+      "route": "sessions#header",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "form",
+        "success",
+        "error"
+      ],
+      "interactions": [
+        "open-create-entry",
+        "path-preview",
+        "submit-create",
+        "remote-repo-link"
+      ],
+      "referencePaths": [
+        "docs/design/2026-11-29-app-project-create-search-baseline/refs/app-project-create.html"
+      ]
+    },
+    {
+      "id": "app-session-search",
+      "route": "sessions#search",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "results",
+        "empty-result"
+      ],
+      "interactions": [
+        "keyword-search",
+        "grouped-active-archived",
+        "open-archived-result"
+      ],
+      "referencePaths": [
+        "docs/design/2026-11-29-app-project-create-search-baseline/refs/app-session-search.html"
+      ]
+    }
+  ]
+}
