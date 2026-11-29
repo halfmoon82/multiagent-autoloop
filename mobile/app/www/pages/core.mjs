@@ -68,6 +68,13 @@ export function nodeInnerProgress(sector) {
 }
 const innerProgressText = inner => (inner.reported ? `节点内进度 ${Math.round(inner.value * 100)}%` : `完成度档 ${Math.round(inner.value * 100)}%`);
 
+// 指针位置（占整圈的比例 0..1）：第 index 个扇区起点 + 节点内进度 × 一个扇区，即内圈弧填充末端。
+export function ringPointerFraction(index, count, inner) {
+  if (!count) return 0;
+  const value = Math.min(1, Math.max(0, Number(inner?.value) || 0));
+  return (index + value) / count;
+}
+
 // 节点环（扇区 = 节点）。view：{ key, title, percent, nodes[] }；onPick(nodeId) = 点扇区。
 export function buildProgressRing(view, { selectedId = '', onPick = null } = {}) {
   const nodes = view.nodes || [];
@@ -133,9 +140,15 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
     const mid = -90 + (index + 0.5) * step;
     const rad = (mid * Math.PI) / 180;
     if (RING_ACTIVE_KINDS.has(sector.status.kind)) {
+      // 指针 = 内圈弧填充末端（与网页版同口径），并行活跃节点各自一个；不再固定在扇区中线。
+      const fraction = ringPointerFraction(index, count, inner);
+      const tipRad = ((-90 + fraction * 360) * Math.PI) / 180;
       const at = innerRadius - RING_INNER_STROKE / 2;
       const p = (r, a) => `${center + r * Math.cos(a)} ${center + r * Math.sin(a)}`;
-      const pointer = svgNode('path', { d: `M ${p(at, rad)} L ${p(at - 5.5, rad - 4.5 / at)} L ${p(at - 5.5, rad + 4.5 / at)} Z`, class: 'ring-pointer' });
+      const pointer = svgNode('path', {
+        d: `M ${p(at, tipRad)} L ${p(at - 5.5, tipRad - 4.5 / at)} L ${p(at - 5.5, tipRad + 4.5 / at)} Z`, class: 'ring-pointer',
+        'data-ring-pointer': sector.id, 'data-ring-pointer-at': fraction.toFixed(6),
+      });
       const pointerTip = svgNode('title');
       pointerTip.textContent = `进行中：${sector.title}（${sector.status.label}）`;
       pointer.appendChild(pointerTip);
@@ -702,7 +715,7 @@ export function mount(ctx) {
       rules, state,
       projects: byProject(fullSnapshot.projects || [], filter, item => item?.path || item?.id),
       dagRuns: byProject(fullSnapshot.dagRuns || [], filter),
-      serial: fullSnapshot.serial ? { ...fullSnapshot.serial, chains: byProject(fullSnapshot.serial.chains || [], filter) } : fullSnapshot.serial,
+      serial: fullSnapshot.serial ? { ...fullSnapshot.serial, chains: byProject(fullSnapshot.serial.chains || [], filter), ...(Array.isArray(fullSnapshot.serial.dagRuns) ? { dagRuns: byProject(fullSnapshot.serial.dagRuns, filter) } : {}) } : fullSnapshot.serial,
       archive: Array.isArray(fullSnapshot.archive) ? byProject(fullSnapshot.archive, filter) : fullSnapshot.archive,
     };
   }
