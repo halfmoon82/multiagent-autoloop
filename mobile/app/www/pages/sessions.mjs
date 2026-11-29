@@ -2,7 +2,7 @@
 // 页面只改 #page-sessions 容器，跨页互调走 ctx.hooks；所有上游文本用 textContent 渲染，不拼接 HTML。
 // 视图模型经相对路径 ../src/... 加载（受限静态服务 /mobile/src/）；Node 下不装配 DOM。
 import { renderIcons } from '../icons.mjs';
-import { copyText } from '../shell.mjs';
+import { copyText, fetchWithTimeout, createInflightGate, attachForegroundResume } from '../shell.mjs';
 
 const loadViewModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
@@ -728,20 +728,30 @@ export function mount(ctx) {
     detailTimer = setTimeout(tick, pollDelay() ?? 1000);
   }
   function stopDetailPolling() { if (detailTimer) { clearTimeout(detailTimer); detailTimer = null; } }
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && state.view === 'detail' && state.detailSessionId) { startDetailPolling(); void refreshDetail(); }
+  // 回前台（visibilitychange / Capacitor resume / pageshow）：立即拉取并恢复轮询。
+  // 强制接管在途闸——WebView 挂起期间发出的请求可能永远不返回，不能让它把后续刷新全部拦死；
+  // startDetailPolling 先 stop 再排，定时器始终唯一；不碰草稿与输入框。
+  attachForegroundResume({
+    win: window, doc: document,
+    onForeground: () => {
+      if (state.view === 'detail' && state.detailSessionId) { startDetailPolling(); void refreshDetail({ force: true }); }
+    },
   });
 
-  // 在途闸：上一拍没回来就不发下一拍，避免慢隧道下请求叠加、旧结果覆盖新结果。
-  let refreshing = false;
-  async function refreshDetail() {
-    if (refreshing) return;
-    refreshing = true;
+  // 在途闸：上一拍没回来就不发下一拍，避免慢隧道下请求叠加、旧结果覆盖新结果；
+  // 超过 staleMs 仍没回来视为挂死，允许接管（回前台时 force 直接接管，旧拍迟到的结果被丢弃）。
+  const refreshGate = createInflightGate({ staleMs: 12000 });
+  let refreshSeq = 0;
+  async function refreshDetail({ force = false } = {}) {
+    const token = refreshGate.begin({ force });
+    if (token === null) return;
+    const seq = ++refreshSeq;
     try {
       // 轻量刷新：只重读活跃会话（回复就在这里）。整页 load 要串行打 projects/state/sessions/archives
       // 四次隧道往返并重绘列表；列表在详情页被隐藏，回到列表时再按当前筛选重绘（见 showView）。
       if (reader && state.lastResult) {
         const result = await reader.refreshActive(state.lastResult, { kind: state.kind, query: state.query });
+        if (seq !== refreshSeq) return; // 已被更新的一拍接管：丢弃迟到的旧结果，避免覆盖新数据
         state.lastResult = result;
         state.snapshot = result.snapshot;
         state.rawArchives = result.rawArchives;
@@ -785,7 +795,7 @@ export function mount(ctx) {
       state.session = session;
       detailTitle.textContent = session.title || '会话';
       renderDetailMeta(session);
-    } catch { /* 轮询静默失败，等下一轮 */ } finally { refreshing = false; }
+    } catch { /* 轮询静默失败，等下一轮 */ } finally { refreshGate.end(token); }
   }
 
   function renderQuestion() {
@@ -1235,6 +1245,7 @@ export function mount(ctx) {
       });
       reader = smodel.createSessionsReader({
         origin: ctx.client.origin,
+        fetchImpl: fetchWithTimeout(null), // 单请求 ≤8s：挂起的请求不再拖死首屏与在途闸
         getToken: () => ctx.client.tokenStore.get(),
         // 锁屏/解除授权后停止在途读取：壳状态翻转为不可展示主界面时，后续读取全部跳过。
         isActive: () => (typeof ctx.state?.canShowMain === 'function' ? ctx.state.canShowMain() : true),
@@ -1245,18 +1256,11 @@ export function mount(ctx) {
       newMic.hidden = micBtn.hidden;
       newMic.title = micBtn.title;
 
-      const projects = await ctx.client.api('projects').catch(() => null);
-      state.projects = Array.isArray(projects?.projects)
-        ? projects.projects.map(item => ({ id: item.path, label: item.name || item.path })).filter(item => item.id)
-        : [];
-      const hubState = await ctx.client.api('state').catch(() => null);
-      state.cards = Array.isArray(hubState?.cards) ? hubState.cards : [];
-      // 详情页打开时同步卡组：在「待我处理」或别的端已回答/结案的卡立即离开当前会话。
-      if (hubState && smodel && qmodel && state.view === 'detail' && state.session && state.group) {
-        const pruned = smodel.pruneQuestionGroup(state.group, smodel.openCardsBySession(state.cards, state.session, qmodel.cardsForSession).map(card => String(card.id)));
-        if (pruned !== state.group) { state.group = pruned; renderQuestion(); saveContext(); }
-      }
-
+      // 首屏三路读取同时发出（此前 projects → state → sessions/archives 串行，慢隧道下往返叠加）。
+      // 会话列表只等 reader.load 就先渲染；projects/state 是旁路数据，到了再补，
+      // 其中一路挂到超时也不拖住列表（审阅 P3-4：原先 Promise.all 让列表陪着等满 8s）。
+      const projectsP = ctx.client.api('projects').catch(() => null);
+      const stateP = ctx.client.api('state').catch(() => null);
       const result = await reader.load({ kind: state.kind, query: state.query });
       state.lastResult = result;
       state.snapshot = result.snapshot;
@@ -1264,6 +1268,19 @@ export function mount(ctx) {
       state.rawArchives = result.rawArchives;
       applyFilters();
       if (!quiet) showBanner('');
+
+      const projects = await projectsP;
+      state.projects = Array.isArray(projects?.projects)
+        ? projects.projects.map(item => ({ id: item.path, label: item.name || item.path })).filter(item => item.id)
+        : [];
+      const hubState = await stateP;
+      state.cards = Array.isArray(hubState?.cards) ? hubState.cards : [];
+      // 详情页打开时同步卡组：在「待我处理」或别的端已回答/结案的卡立即离开当前会话。
+      if (hubState && smodel && qmodel && state.view === 'detail' && state.session && state.group) {
+        const pruned = smodel.pruneQuestionGroup(state.group, smodel.openCardsBySession(state.cards, state.session, qmodel.cardsForSession).map(card => String(card.id)));
+        if (pruned !== state.group) { state.group = pruned; renderQuestion(); saveContext(); }
+      }
+      // 待开会话（通知点开）要用卡片组装待回答组，等 state 到了再开。
       if (!quiet && typeof pendingOpener === 'function') void pendingOpener();
       ctx.hooks?.notify?.refresh?.();
     } catch (error) {

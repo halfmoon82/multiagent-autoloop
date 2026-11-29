@@ -4,7 +4,7 @@
 import {
   ShellState, createTokenStore, createMobileClient, createBiometricGate,
   createKeyedSecureStorage, createConsoleRegistry, createReconnectController, attachReconnectLifecycle,
-  bootScreen, reconnectStatusText,
+  bootScreen, reconnectStatusText, createStartupTimeline,
   createPullRefreshGesture, createVersionWatcher, extractMobileAssetVersion, isBundledShell,
   readSessionValue, writeSessionValue, restoreTab, REFRESH_TAB_KEY, REFRESH_VERSION_KEY,
 } from './shell.mjs';
@@ -182,10 +182,15 @@ function boot() {
     : (window.AutoloopConsoleBase || els.baseUrl.value || window.location.origin));
   // 页面请求连不上控制台时立即探测；控制器在下方创建，这里按名字延迟引用。
   const onTransportError = () => { void reconnector?.onTransportError(); };
+  // 启动计时线：解锁→存储读取→连接探测→首个 API→首渲染，逐段耗时（地址已脱敏）供真机读取：
+  // window.__autoloopStartup() 取数组；同时 console.info 一行 JSON（adb logcat 可见）。无凭证、无响应内容。
+  const startup = createStartupTimeline({ sink: entry => { try { console.info(`[autoloop-startup] ${JSON.stringify(entry)}`); } catch { /* 日志不可用不影响启动 */ } } });
+  window.__autoloopStartup = () => startup.entries();
+  startup.mark('boot');
   const getClient = () => {
     const base = consoleBase();
     if (!client || clientBase !== base || clientTokens !== tokenStore) {
-      client = createMobileClient({ base, state, tokenStore, onTransportError }); // 内部强制 HTTPS / 站点根校验
+      client = createMobileClient({ base, state, tokenStore, onTransportError, timeline: startup }); // 内部强制 HTTPS / 站点根校验
       clientBase = base;
       clientTokens = tokenStore;
     }
@@ -598,6 +603,7 @@ function boot() {
     }).catch(() => { pickerError.textContent = '控制台列表加载失败，请重试'; });
   }
 
+  let firstRenderMarked = false;
   function render() {
     const screen = bootScreen({
       hub: hub.enabled, phase: state.phase,
@@ -606,6 +612,7 @@ function boot() {
       entered: hub.entered, adding: hub.adding, storageFailed: hub.storageFailed,
     });
     const showMain = screen === 'main' && state.canShowMain();
+    if (showMain && !firstRenderMarked) { firstRenderMarked = true; startup.mark('first-render'); }
     els.lockScreen.hidden = showMain;
     els.appMain.hidden = !showMain;
     // 锁屏几态：添加（绑定）卡 / 解锁卡 / 控制台列表，同一时刻只显示一块。
@@ -727,7 +734,8 @@ function boot() {
     state.beginUnlock();
     render();
     try {
-      const ok = await biometric.verify();
+      startup.mark('unlock-start');
+      const ok = await startup.span('unlock-verify', () => biometric.verify());
       if (!ok) { state.unlockFailure('生物识别未通过，请重试'); render(); return; }
       state.unlockSuccess();
       if (hub.enabled) {
@@ -842,7 +850,7 @@ function boot() {
 
   const reconnector = createReconnectController({
     state,
-    probe: () => getClient().session(),
+    probe: () => startup.span('connect-probe', () => getClient().session()),
     onChange: () => {
       // 授权失效（401）：该控制台凭证已清，撤销会话解锁标记，回锁定后需重新验证与绑定。
       if (hub.enabled && state.needsBind && hub.entered) {
@@ -873,11 +881,11 @@ function boot() {
       hub.registry = createConsoleRegistry({ storage: keyed });
       els.baseUrl.value = ''; // 不预置烧死的地址：首启引导用户填写或扫码
       try {
-        await hub.registry.load();
+        await startup.span('storage-load', () => hub.registry.load());
         hub.booted = hub.registry.current();
         if (hub.booted) {
           tokenStore = hub.registry.tokenStoreFor(hub.booted);
-          const stored = await tokenStore.get();
+          const stored = await startup.span('token-read', () => tokenStore.get());
           if (typeof stored === 'string' && stored) state.setToken(stored);
         }
       } catch {
