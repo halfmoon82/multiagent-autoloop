@@ -12,11 +12,15 @@
     },
     {
       "path": "docs/design/2026-11-29-overview-dag-progress-baseline/verifiers/overview-design.verify.mjs",
-      "sha256": "b4549c47c3ae3a52e7172c781841f9aba1ab16a2774f821c4982d3f245551abf"
+      "sha256": "d5c1bd4b9404a100022106805420ff727e57b83e90e253ae949392956eaaed76"
     },
     {
       "path": "docs/design/2026-11-29-overview-dag-progress-baseline/verifiers/overview-design-fallback.mjs",
       "sha256": "bff4bf6a2dd82a1094c993de2104c391fe62dbcc1843b0f1f2d773762a092466"
+    },
+    {
+      "path": "docs/design/2026-11-29-overview-dag-progress-baseline/refs/app-steer-interrupt.html",
+      "sha256": "58ef810fd9ef6ae10eec87b2a87d01e6aa34f8118d1ab0a3c4ecb940aa8657d0"
     }
   ],
   "verifierPath": "docs/design/2026-11-29-overview-dag-progress-baseline/verifiers/overview-design.verify.mjs",
@@ -56,6 +60,25 @@
       ],
       "referencePaths": [
         "docs/design/2026-11-29-overview-dag-progress-baseline/refs/app-overview-dag-progress.html"
+      ]
+    },
+    {
+      "id": "app-steer-interrupt",
+      "route": "sessions#composer",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "busy-empty",
+        "busy-with-text"
+      ],
+      "interactions": [
+        "steer-always-enabled",
+        "steer-empty-stop",
+        "steer-visible-feedback"
+      ],
+      "referencePaths": [
+        "docs/design/2026-11-29-overview-dag-progress-baseline/refs/app-steer-interrupt.html"
       ]
     }
   ]

@@ -10,6 +10,9 @@ const MARKERS = {
   'node-detail': { file: 'public/progress-view.mjs', any: ['progressNodeCard', 'detail', '详情', 'node'] },
   'app-dag-run-ring': { file: 'mobile/app/www/pages/core.mjs', any: ['dag', 'progress', 'run'] },
   'app-node-detail': { file: 'mobile/app/www/pages/core.mjs', any: ['detail', '详情', 'node'] },
+  'steer-always-enabled': { file: 'mobile/app/www/pages/sessions.mjs', any: ['steerBtn', '打断'] },
+  'steer-empty-stop': { file: 'src/mobile-write.mjs', any: ['interrupt'] },
+  'steer-visible-feedback': { file: 'mobile/app/www/pages/sessions.mjs', any: ['showBanner', '提示', 'banner'] },
 };
 
 const read = (worktree, rel) => { try { return readFileSync(path.join(worktree, rel), 'utf8'); } catch { return null; } };

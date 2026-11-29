@@ -1,0 +1,126 @@
+{
+  "plan_id": "2026-11-29-overview-dag-progress",
+  "title": "总览 DAG run 进度接入（两端）+ App 打断修复 + 指针口径修正 + APK",
+  "design": {
+    "manifestPath": "docs/design/2026-11-29-overview-dag-progress-baseline/design-manifest.json",
+    "approvalPath": "docs/design/2026-11-29-overview-dag-progress-baseline/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "app-steer-interrupt-fix",
+      "title": "App 打断修复：忙时恒可用 / 空文本纯停止 / 失败可见反馈",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-0",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "主人 2026-11-29 报告（症状 B：按钮在、点了没反应）。根因：App 打断按钮随输入为空禁用（网页版支持空文本纯停止）；src/mobile-write.mjs session-message 拒绝空文本；sendComposer 静默守卫无反馈。PRD/Spec 2026-11-29-overview-dag-progress。",
+        "output": "1) mobile/app/www/pages/sessions.mjs：session.busy 时打断按钮恒可用；空文本=纯停止（interrupt:true、空 text）；有文本=steer；静默守卫改可见 banner；2) src/mobile-write.mjs：interrupt===true 允许空文本（对齐服务端 #sendToHub 空文本纯停止口径），非 interrupt 仍拒绝；3) 回归测试先 RED（空文本 400/按钮禁用复现）再 GREEN。",
+        "error_behavior": "发送失败显示既有 banner 并保留原文可重试；非 interrupt 空文本仍 400。",
+        "acceptance_example": "单测覆盖纯停止/steer/可见反馈/非打断空文本仍拒绝；npm test 通过。",
+        "files": [
+          "mobile/app/www/pages/sessions.mjs",
+          "src/mobile-write.mjs",
+          "test/mobile-steer-interrupt.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": ["app-steer-interrupt"],
+          "states": ["busy-empty", "busy-with-text"],
+          "interactions": ["steer-always-enabled", "steer-empty-stop", "steer-visible-feedback"]
+        }
+      }
+    },
+    {
+      "id": "overview-dag-progress-api",
+      "title": "服务端 DAG run 进度聚合：活跃+最近 run 转 progress-view 同构数据并入 /api/serial-progress",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-0",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD/Spec 2026-11-29-overview-dag-progress。现状：/api/serial-progress 只读 *-serial.json 串行链；原生 DAG run 状态在运行目录 dag-runs/*.json，总览不可见。",
+        "output": "1) 新 src/overview-progress.mjs：读 dag-runs/*.json，把本项目活跃+最近完成 run（上限与串行链一致）转成 progress-view 同构 view（nodes/wave/status.kind/percent/title/extra.current），标 kind:'dag'；2) 并入 GET /api/serial-progress 响应，串行链字段不变、向后兼容；3) 白名单字段出服务端，不泄露运行目录绝对路径；只读+缓存 TTL；run 文件损坏跳过并计数。",
+        "error_behavior": "dag-runs 目录缺失/损坏降级为仅串行链并如实标注，不报错阻塞总览。",
+        "acceptance_example": "单测覆盖聚合/兼容/降级/路径白名单；npm test 通过。",
+        "files": [
+          "src/overview-progress.mjs",
+          "src/server.mjs",
+          "test/overview-progress.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "web-overview-dag-progress",
+      "title": "网页总览接入 DAG 进度环 + 指针口径修正（进度弧填充末端，含串行链）",
+      "depends_on": ["overview-dag-progress-api"],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "N1 交付的聚合数据；已批准设计基线（surface overview-dag-progress）；台账 decision-ring-pointer-marks-progress（指针=进度位置，对齐内圈弧填充末端）。",
+        "output": "1) public/app.mjs 总览项目进度并入 DAG view，复用 progressRing/progressOverview，来源标签「DAG/串行链」；2) public/progress-view.mjs 指针从扇区中线改为内圈弧填充末端（nodeInnerProgress 位置），串行链同改；3) 并行活跃节点各自内圈弧+指针；4) 浏览器回归覆盖 DAG 环/并行双指针/点扇区详情。",
+        "error_behavior": "DAG 数据缺失/降级时只显示串行链并如实标注；渲染安全（textContent）。",
+        "acceptance_example": "单测+浏览器回归通过；npm test 与 npm run test:browser 通过。",
+        "files": [
+          "public/app.mjs",
+          "public/progress-view.mjs",
+          "public/dag-model.mjs",
+          "test/overview-dag-progress.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": ["overview-dag-progress"],
+          "states": ["with-dag-run", "mixed-with-serial"],
+          "interactions": ["dag-progress-api", "dag-run-ring", "node-detail"]
+        }
+      }
+    },
+    {
+      "id": "app-overview-dag-progress",
+      "title": "App 总览进度环接入 DAG view + 指针口径修正",
+      "depends_on": ["overview-dag-progress-api"],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "N1 交付的聚合数据（移动端经既有只读通道获取）；已批准设计基线（surface app-overview-dag-progress）；指针口径同 N2。",
+        "output": "mobile core.mjs 进度环同口径渲染 DAG view（复用既有 ring 实现与波次色/内圈弧/膨出交互）；指针与内圈弧填充末端对齐；并行节点各自指针；点扇区切换节点详情。",
+        "error_behavior": "数据缺失降级为仅串行链；渲染安全（node()/textContent）。",
+        "acceptance_example": "移动 UI 测试覆盖 DAG 环/并行指针/详情切换；npm test 通过。",
+        "files": [
+          "mobile/app/www/pages/core.mjs",
+          "mobile/app/www/pages/core.css",
+          "mobile/src/features/dag-ring/index.mjs",
+          "test/mobile-overview-dag-progress.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": ["app-overview-dag-progress"],
+          "states": ["with-dag-run"],
+          "interactions": ["app-dag-run-ring", "app-node-detail"]
+        }
+      }
+    },
+    {
+      "id": "overview-apk-build",
+      "title": "签名 APK 放 apk/ 目录（产物可下载），报告大小与校验和",
+      "depends_on": ["app-steer-interrupt-fix", "app-overview-dag-progress"],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "light",
+      "contract": {
+        "input": "N0 与 N3 合并后的 main（含 App 打断修复与总览进度环）；既有 mobile/app/build-apk.mjs。",
+        "output": "运行 build-apk.mjs 出签名 APK 放 apk/（产物发现深度 ≤3）；文件名含日期/版本；PR 描述报告大小与 sha256；不发布不上传。",
+        "error_behavior": "构建失败如实报告，不产出未签名/半截 APK。",
+        "acceptance_example": "构建成功、签名校验通过、产物在 apk/ 可见；npm test 通过。",
+        "files": [
+          "mobile/app/build-apk.mjs",
+          "apk"
+        ]
+      }
+    }
+  ]
+}

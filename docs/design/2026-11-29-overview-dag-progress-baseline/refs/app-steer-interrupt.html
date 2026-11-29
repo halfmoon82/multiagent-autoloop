@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>App 打断修复 · 行为设计稿（402x874）：忙时恒可用 / 空文本纯停止 / 反馈可见</title>
+<style>
+:root{--bg:#f4f8f6;--surface:#fff;--ink:#172521;--muted:#68756f;--line:#dde4e0;--accent:#157a65;--danger:#b44141}
+body{margin:0;background:#e9eeeb;display:flex;justify-content:center;font-family:Inter,-apple-system,"PingFang SC",sans-serif}
+.phone{width:402px;min-height:874px;background:var(--bg);color:var(--ink);border-left:1px solid var(--line);border-right:1px solid var(--line)}
+.header{padding:16px;font-size:17px;font-weight:650;background:var(--surface);border-bottom:1px solid var(--line)}
+.msgs{padding:12px 16px}
+.msg{margin-bottom:10px;padding:11px 12px;border:1px solid var(--line);border-radius:12px;font-size:13px;line-height:1.7;background:var(--surface)}
+.msg.user{background:var(--accent);color:#fff;border-color:var(--accent)}
+.who{font-size:11px;opacity:.7;margin-bottom:4px}
+.running{margin:0 16px 10px;font-size:12px;color:var(--muted)}
+.composer{position:sticky;bottom:0;background:var(--surface);border-top:1px solid var(--line);padding:10px 12px}
+.composer input{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px;font-size:14px;margin-bottom:8px}
+.tools{display:flex;gap:8px;justify-content:flex-end}
+.btn{border-radius:8px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer;border:1px solid var(--line);background:var(--surface);color:var(--ink)}
+.btn.steer{color:var(--danger);border-color:#e8caca;background:#fff}
+.btn.send{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.banner{margin:0 16px 10px;padding:10px 12px;border-radius:10px;font-size:12px;display:none;line-height:1.6}
+.banner.show{display:block}
+.banner.warn{background:#fff3df;color:#74430e;border:1px solid #edd5ae}
+.demo{margin:12px 16px;font-size:11px;color:var(--muted)}
+</style></head>
+<body>
+<div class="phone">
+  <div class="header">防回退机制派发跟进</div>
+  <div class="msgs" id="msgs">
+    <div class="msg user"><div class="who">我</div>完成后给我报告一下</div>
+    <div class="msg"><div class="who">调度会话</div>收到，正在执行……（本轮运行中）</div>
+  </div>
+  <div class="running" id="running">● 本轮运行中——「打断」恒可用：不打字=纯停止，打字=打断并立即引导</div>
+  <div class="banner warn" id="banner"></div>
+  <div class="composer">
+    <input id="input" placeholder="输入内容后点打断=steer；不输入点打断=纯停止" aria-label="消息输入">
+    <div class="tools">
+      <button class="btn steer" id="steer">打断</button>
+      <button class="btn send" id="send" disabled>发送</button>
+    </div>
+  </div>
+  <div class="demo">行为演示：①不打字直接点「打断」→ 本轮停止（纯停止，可再发新指令）②打字后点「打断」→ 当前轮取消、文字立即作为新一轮发出 ③组件未就绪时点击 → 出可见提示，不再静默</div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let busy=true, seq=0;
+function addMsg(cls,who,text){const d=document.createElement('div');d.className='msg '+cls;d.innerHTML=`<div class="who">${who}</div>`;d.append(document.createTextNode(text));$('msgs').append(d);}
+$('input').addEventListener('input',()=>{$('send').disabled=!$('input').value.trim();});
+$('send').addEventListener('click',()=>{const t=$('input').value.trim();if(!t)return;addMsg('user','我',t);$('input').value='';$('send').disabled=true;});
+$('steer').addEventListener('click',()=>{
+  // 修复口径：忙时恒可用（不再随输入为空禁用）；组件未就绪给可见提示（此处恒就绪）
+  if(!busy){$('banner').textContent='当前没有正在执行的轮次，直接发送即可';$('banner').classList.add('show');setTimeout(()=>$('banner').classList.remove('show'),2000);return;}
+  const t=$('input').value.trim();
+  busy=false;$('running').textContent='○ 本轮已停止（interrupted）';
+  if(t){addMsg('user','我（打断引导）',t);addMsg('','调度会话',`收到打断，按新指令继续：${t}……`);busy=true;$('running').textContent='● 本轮运行中（steer 新一轮）';$('input').value='';$('send').disabled=true;}
+  else{addMsg('','系统','已停止当前轮（纯停止，未发送新内容）');}
+});
+</script>
+</body></html>
