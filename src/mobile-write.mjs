@@ -18,6 +18,7 @@ import { SchedulingSessionError } from './scheduling-session.mjs';
 import { listSessionArtifacts } from './artifacts.mjs';
 import { DagServiceError } from './dag-service.mjs';
 import { delegateOpenCard, CardDelegateError } from './card-delegate.mjs';
+import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 
 function securityHeaders() {
   // 帧隔离只依赖 CSP 的 frame-ancestors 'none'：它与旧式 DENY 帧头等价、现代浏览器均支持，
@@ -97,6 +98,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'dag-run-create', method: 'POST', pattern: /^\/api\/mobile\/dag-runs$/ },
   { key: 'dag-plan', method: 'GET', pattern: /^\/api\/mobile\/dag-plan$/ },
   { key: 'dag-preflight', method: 'GET', pattern: /^\/api\/mobile\/dag-preflight$/ },
+  { key: 'project-create', method: 'POST', pattern: /^\/api\/mobile\/projects$/ },
 ]);
 
 const NOT_IMPLEMENTED = Object.freeze({
@@ -189,8 +191,14 @@ function writeError(res, error) {
     ((error instanceof SchedulingSessionError || error instanceof PlatformModelsError || error instanceof DagServiceError) && status >= 400 && status < 500)
     // 退回事务的冷却/循环/结案失败文案本身就是给用户看的，且 502 分支要说明「重试不重复派发」。
     || (error instanceof CardDelegateError && status >= 400 && status < 600)
+    // 新建项目的文案（名称不合法/同名已存在/gh 未登录等）就是给人看的，与网页端同口径透传。
+    || (error instanceof ProjectCreateError && status >= 400 && status < 600)
   ) ? error.message : null;
-  jsonResponse(res, status, { error: error instanceof WriteError ? error.message : passthrough || (SAFE_ERRORS[status] || '操作暂时不可用，请稍后重试') });
+  // 新建项目失败与网页 /api/projects 同口径：kind/code/retryable/project 供 App 分类展示（远端失败保留本地可重试）。
+  const projectFields = error instanceof ProjectCreateError
+    ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) }
+    : {};
+  jsonResponse(res, status, { error: error instanceof WriteError ? error.message : passthrough || (SAFE_ERRORS[status] || '操作暂时不可用，请稍后重试'), ...projectFields });
 }
 
 // 关键操作审计：来源设备、时间、结果由设备台账写入。成功路径写失败要报错（不吞为成功）；
@@ -627,6 +635,31 @@ async function dagRunCreateRoute(res, ctx, body, req) {
   jsonResponse(res, 201, result);
 }
 
+// 新建项目：与网页 /api/projects 同一 createProject/retryProjectRemote。
+// 根目录只信服务端配置，请求里只取 name 与 retryRemote，其余字段（如 root）一律忽略。
+// 远端失败时本地已保留，同样让项目发现缓存失效，App 刷新后项目立即可选。
+function invalidateProjectDiscovery(config) {
+  discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
+}
+async function projectCreateRoute(res, ctx, body, req) {
+  const { config } = ctx;
+  const retry = body.retryRemote === true;
+  const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+  const fields = { projectName: String(body.name ?? '').slice(0, 100), retryRemote: retry, sourceDeviceId: ctx.device.id };
+  const action = retry ? 'project.remote.retry' : 'project.create'; // 审计动作只允许小写字母与点
+  let created;
+  try {
+    created = retry ? await retryProjectRemote(options) : await createProject(options);
+  } catch (error) {
+    if (error instanceof ProjectCreateError && error.project) invalidateProjectDiscovery(config);
+    auditFailure(ctx, req, action, fields);
+    throw error;
+  }
+  invalidateProjectDiscovery(config);
+  audit(ctx, req, action, fields);
+  jsonResponse(res, retry ? 200 : 201, { project: { name: created.name, path: created.path }, remote: created.remote });
+}
+
 async function ruleAction(req, res, url, route, ctx, body) {
   const match = url.pathname.match(route.pattern);
   const name = decodeURIComponent(match[1]);
@@ -699,6 +732,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-approve-plan') return await sessionApprovePlanRoute(res, url, route, ctx, req);
     if (route.key === 'session-permission') return await sessionPermissionRoute(res, url, route, ctx, req, body);
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);
+    if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
     if (route.key === 'dag-plan' || route.key === 'dag-preflight') return await dagReadRoute(route, res, url, ctx);
     if (route.key === 'session-message') return await sessionMessageRoute(res, url, route, ctx, body, req);
     if (route.key === 'artifacts') return await artifactsRoute(res, ctx);

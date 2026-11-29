@@ -1,6 +1,6 @@
 // app-project-create 节点（计划 2026-11-29-app-project-create-search N2）边界测试：
 // 会话页头部「＋」→ bottom sheet 新建项目。纯逻辑（校验/预览/请求/结局分类）+ 源码安全口径 + 设计合同标记。
-// 后端 POST 由控制台新建项目计划交付，这里用假 fetch 按其响应契约联调，不碰真实 gh/git。
+// 纯逻辑部分用假 fetch；末尾一组走真实服务端 POST /api/mobile/projects（设备令牌），gh 换成本地 bare 仓库。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -115,4 +115,99 @@ test('设计合同标记（verifier 静态口径）：open-create-entry / path-p
   const src = read('mobile/app/www/pages/sessions.mjs');
   assert.ok(['新建项目', 'new-project', 'project-create'].some(word => src.includes(word)));
   assert.ok(['Projects', 'pathPreview', '将创建', 'previewPath', '本地：'].some(word => src.includes(word)));
+});
+
+// ---------------------------------------------------------------------------
+// 真实服务端联调：App 走设备令牌的 POST /api/mobile/projects（审阅 P1：假 fetch 发现不了路由缺失）。
+// 真实 createConsoleServer + 真实设备绑定 + 真实 git；只把 gh 换成本地 bare 仓库，不碰 GitHub。
+// ---------------------------------------------------------------------------
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { discoverGitProjects } from '../src/projects.mjs';
+import { fakeHub, json, listen, close } from './helpers.mjs';
+
+const tmp = prefix => realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
+function fakeGh(base, state) {
+  return async args => {
+    state.calls.push(args);
+    if (state.fail) { const error = new Error(state.fail); error.stderr = state.fail; throw error; }
+    assert.ok(args.includes('--private'), '远端必须私有');
+    const name = args[2];
+    const bare = path.join(base, `${name}.git`);
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+    execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: args[args.indexOf('--source') + 1] });
+    return `https://github.com/tester/${name}\n`;
+  };
+}
+async function realConsole(t, { bindDevice = true } = {}) {
+  const hub = await fakeHub((req, res) => json(res, {}));
+  const data = tmp('apc-data-'); const projectsRoot = tmp('apc-proj-'); const remotes = tmp('apc-remote-');
+  writeFileSync(path.join(data, 'rules.json'), JSON.stringify({ rules: [], agents: {}, sources: {} }));
+  const deviceAuth = createDeviceStore({ file: path.join(data, 'device-auth.json') });
+  const token = bindDevice ? deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: '测试手机', platform: 'Android' }).deviceToken : 'not-a-device';
+  const gh = { calls: [], fail: null };
+  const server = createConsoleServer({
+    hubUrl: hub.url, ownerKey: 'k', host: '127.0.0.1', root: data, rulesFile: path.join(data, 'rules.json'),
+    projectRoots: [projectsRoot], projectsRoot, projectCreateGh: fakeGh(remotes, gh), deviceAuth,
+  }, false);
+  const origin = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); });
+  return { app: { origin, tokenStore: { get: async () => token } }, projectsRoot, gh, deviceAuth, origin, token };
+}
+
+test('真实服务端：设备令牌新建项目成功，本地仓库落盘、远端私有、立即可被发现', async t => {
+  const ctx = await realConsole(t);
+  const result = await requestProjectCreate(ctx.app, { name: 'app-made-tool' });
+  assert.equal(result.status, 'success', JSON.stringify(result));
+  assert.equal(result.project.path, path.join(ctx.projectsRoot, 'app-made-tool'), '根目录只来自服务端配置');
+  assert.equal(result.remoteUrl, 'https://github.com/tester/app-made-tool');
+  assert.equal(existsSync(path.join(ctx.projectsRoot, 'app-made-tool', '.git')), true);
+  assert.equal(ctx.gh.calls.length, 1);
+  assert.ok(discoverGitProjects({ roots: [ctx.projectsRoot] }).some(item => item.name === 'app-made-tool'), '发现缓存已失效，新项目可选');
+});
+
+test('真实服务端：远端失败保留本地并分类为 remote，retryRemote 重试关联成功且不重复建本地', async t => {
+  const ctx = await realConsole(t);
+  ctx.gh.fail = 'HTTP 401: Bad credentials';
+  const failed = await requestProjectCreate(ctx.app, { name: 'later-remote' });
+  assert.equal(failed.status, 'remote-error', JSON.stringify(failed));
+  assert.equal(failed.retryable, true);
+  assert.equal(failed.project?.path, path.join(ctx.projectsRoot, 'later-remote'));
+  assert.equal(existsSync(path.join(ctx.projectsRoot, 'later-remote', '.git')), true, '远端失败不回滚本地');
+  assert.ok(discoverGitProjects({ roots: [ctx.projectsRoot] }).some(item => item.name === 'later-remote'), '远端失败也让本地项目立即可选');
+  ctx.gh.fail = null;
+  const retried = await requestProjectCreate(ctx.app, { name: 'later-remote', retryRemote: true });
+  assert.equal(retried.status, 'success', JSON.stringify(retried));
+  assert.equal(retried.remoteUrl, 'https://github.com/tester/later-remote');
+  // 关键操作留痕：来源设备 + 结果（失败尽力留痕，成功留痕失败要报错而不是假成功）
+  const trail = ctx.deviceAuth.listAudit().filter(item => item.action.startsWith('project.')).map(item => `${item.action}:${item.result}`);
+  assert.deepEqual(trail, ['project.create:failed', 'project.remote.retry:ok']);
+});
+
+test('真实服务端：本地已存在分类为 local；服务端名称校验分类为 validation', async t => {
+  const ctx = await realConsole(t);
+  assert.equal((await requestProjectCreate(ctx.app, { name: 'dup-name' })).status, 'success');
+  const dup = await requestProjectCreate(ctx.app, { name: 'dup-name' });
+  assert.equal(dup.status, 'local-error', JSON.stringify(dup));
+  // 绕过 App 预校验直接打服务端：非法名与 root 注入都不得落盘到配置根之外
+  const raw = await fetch(`${ctx.origin}/api/mobile/projects`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': ctx.token },
+    body: JSON.stringify({ name: '../escape', root: '/tmp' }),
+  });
+  assert.equal(raw.status, 400);
+  const body = await raw.json();
+  assert.equal(body.kind, 'validation');
+  assert.equal(existsSync(path.join(ctx.projectsRoot, '..', 'escape')), false);
+});
+
+test('真实服务端：未绑定设备的令牌被拒绝，不建任何东西', async t => {
+  const ctx = await realConsole(t, { bindDevice: false });
+  const result = await requestProjectCreate(ctx.app, { name: 'no-auth-tool' });
+  assert.notEqual(result.status, 'success');
+  assert.equal(existsSync(path.join(ctx.projectsRoot, 'no-auth-tool')), false);
+  assert.equal(ctx.gh.calls.length, 0);
 });
