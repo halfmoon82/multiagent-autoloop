@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>总览项目进度 · DAG run 接入（网页版，还原真实浅色主题与进度环）可交互设计稿</title>
+<style>
+:root{--bg:#f4f6f8;--surface:#fff;--ink:#172521;--muted:#68756f;--line:#dde4e0;--accent:#157a65;--accent-soft:#e4f3ee}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:Inter,-apple-system,"PingFang SC",sans-serif}
+.topbar{height:60px;background:var(--surface);border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 24px;gap:12px;font-weight:650}
+.nav{background:var(--surface);border-bottom:1px solid var(--line);padding:0 24px;display:flex;gap:6px}
+.nav span{padding:12px 14px;font-size:13px;color:var(--muted);border-bottom:2px solid transparent}
+.nav .on{color:var(--accent);border-color:var(--accent);font-weight:600}
+main{max-width:1100px;margin:0 auto;padding:26px 24px}
+h2{font-size:16px;margin:0 0 14px}
+.cards{display:flex;gap:20px;flex-wrap:wrap}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:18px 20px;width:330px;box-shadow:0 8px 24px rgba(22,42,34,.05)}
+.card h3{margin:0;font-size:15px}
+.sub{font-size:11px;color:var(--muted);margin:3px 0 8px}
+.kind{display:inline-block;font-size:10px;border-radius:5px;padding:2px 7px;margin-left:6px;background:var(--accent-soft);color:var(--accent)}
+.kind.serial{background:#eef2f0;color:var(--muted)}
+.detail{margin-top:10px;border-top:1px solid var(--line);padding-top:10px;font-size:12px;color:var(--muted);line-height:1.8;min-height:58px}
+.detail b{color:var(--ink)}
+.ringwrap{display:flex;justify-content:center;position:relative}
+.ringcenter{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none}
+.ringcenter strong{font-size:22px;letter-spacing:-.03em}
+.ringcenter span{font-size:10px;color:var(--muted)}
+svg{display:block;cursor:pointer}
+.demo{padding:0 24px 24px;font-size:12px;color:var(--muted)}
+.demo button{background:var(--surface);border:1px solid var(--line);color:var(--accent);border-radius:8px;padding:7px 12px;cursor:pointer;font-size:12px;font-weight:600}
+</style></head>
+<body>
+<div class="topbar">Multiagent Autoloop 控制台</div>
+<div class="nav"><span class="on">总览</span><span>规则</span><span>会话</span><span>DAG</span><span>设置</span></div>
+<main>
+<h2>项目进度（串行链 + DAG run 同区展示，还原真实进度环）</h2>
+<div class="cards" id="cards"></div>
+</main>
+<div class="demo">演示控制（非设计内容）：<button id="advance">模拟节点推进</button></div>
+<script>
+// 还原 public/progress-view.mjs 真实参数：扇区铺满整圈、虚线节点分隔、内圈进度弧、活跃节点三角指针、选中膨出、中心总进度
+const COMPLETION = { done:1, active:.3, review:.6, rework:.75, blocked:.2, pending:0 };
+const waveHue = w => Math.round((168 + (Math.max(1, w) - 1) * 137.5) % 360);
+const segColor = n => `hsl(${waveHue(n.wave)},52%,${Math.round(72 - 45 * COMPLETION[n.status])}%)`;
+const SERIAL_COLORS = { done:'#157a65', active:'#2f8d76', review:'#6fae9d', pending:'#cfdad6' };
+const state = { runs: [
+  { id:'dagrun-mx174qce', title:'App 端功能补齐', kind:'dag', nodes:[
+    {id:'refresh-fix',label:'启动修复',status:'done',wave:1,percent:100},
+    {id:'project-create',label:'新建项目',status:'active',wave:2,percent:45},
+    {id:'session-search',label:'会话搜索',status:'pending',wave:3,percent:0},
+    {id:'apk-build',label:'APK 打包',status:'pending',wave:4,percent:0}]},
+  { id:'v6', title:'V6 串行链', kind:'serial', nodes:[
+    {id:'n1',label:'节点一',status:'done',wave:1,percent:100},
+    {id:'n2',label:'节点二',status:'review',wave:1,percent:60},
+    {id:'n3',label:'节点三',status:'pending',wave:1,percent:0}]}
+]};
+const selected = {};
+const NS = 'http://www.w3.org/2000/svg';
+const SIZE=280, R=90, STROKE=36, BULGE=12, ISTROKE=7, IGAP=4;
+function el(tag, attrs){ const e=document.createElementNS(NS,tag); for(const[k,v]of Object.entries(attrs))e.setAttribute(k,String(v)); return e; }
+function polar(cx,cy,r,deg){ const a=(deg-90)*Math.PI/180; return [cx+r*Math.cos(a), cy+r*Math.sin(a)]; }
+function arcPath(cx,cy,r0,r1,a0,a1){
+  const [x0,y0]=polar(cx,cy,r1,a0),[x1,y1]=polar(cx,cy,r1,a1),[x2,y2]=polar(cx,cy,r0,a1),[x3,y3]=polar(cx,cy,r0,a0);
+  const large=(a1-a0)>180?1:0;
+  return `M${x0},${y0} A${r1},${r1} 0 ${large} 1 ${x1},${y1} L${x2},${y2} A${r0},${r0} 0 ${large} 0 ${x3},${y3} Z`;
+}
+function ring(run){
+  const c=SIZE/2, n=run.nodes.length, step=360/n;
+  const svg=el('svg',{viewBox:`0 0 ${SIZE} ${SIZE}`,width:SIZE,height:SIZE});
+  const innerR = R - STROKE/2 - IGAP - ISTROKE/2;
+  run.nodes.forEach((node,i)=>{
+    const a0=i*step+0.6, a1=(i+1)*step-0.6, sel=selected[run.id]===node.id;
+    const color = run.kind==='serial' ? SERIAL_COLORS[node.status] : segColor(node);
+    const path=el('path',{d:arcPath(c,c,R-STROKE/2,(sel?R+STROKE/2+BULGE:R+STROKE/2),a0,a1),fill:color});
+    path.append(el('title',{})); path.querySelector('title').textContent=`${node.label}（点击切换详情）`;
+    path.addEventListener('click',()=>{ selected[run.id]=node.id; render(); });
+    svg.append(path);
+    // 节点分隔虚线
+    const [dx0,dy0]=polar(c,c,R-STROKE/2,i*step),[dx1,dy1]=polar(c,c,R+STROKE/2,i*step);
+    svg.append(el('line',{x1:dx0,y1:dy0,x2:dx1,y2:dy1,stroke:'#fff','stroke-width':1,'stroke-dasharray':'3 3'}));
+    // 节点名沿切线写在色带内
+    const mid=i*step+step/2, [tx,ty]=polar(c,c,R+6,mid);
+    const t=el('text',{x:tx,y:ty,'font-size':9,'text-anchor':'middle','dominant-baseline':'middle',fill:'#fff',transform:`rotate(${mid} ${tx} ${ty})`,'pointer-events':'none'});
+    t.textContent=node.label.slice(0,4); svg.append(t);
+    // 内圈进度弧（每节点一段轨道 + 按完成度填充）
+    const ia0=i*step+1, ia1=(i+1)*step-1;
+    svg.append(el('path',{d:arcPath(c,c,innerR-ISTROKE/2,innerR+ISTROKE/2,ia0,ia1),fill:'#e7ecea'}));
+    const comp=COMPLETION[node.status], fillEnd=ia0+(ia1-ia0)*comp;
+    if(comp>0) svg.append(el('path',{d:arcPath(c,c,innerR-ISTROKE/2,innerR+ISTROKE/2,ia0,fillEnd),fill:color}));
+    // 活跃节点三角指针
+    if(['active','review','rework'].includes(node.status)){
+      const pa=ia0+(ia1-ia0)*comp,[px,py]=polar(c,c,innerR-ISTROKE-6,pa);
+      const tri=el('path',{d:`M${px},${py} l-5,9 l10,0 Z`,fill:'#172521',transform:`rotate(${pa+180} ${px} ${py})`});
+      svg.append(tri);
+    }
+  });
+  return svg;
+}
+function detailHtml(run){
+  const node=run.nodes.find(x=>x.id===selected[run.id])||run.nodes.find(x=>x.status==='active')||run.nodes[0];
+  const st={done:'已完成',active:'进行中',review:'审阅中',pending:'待开始',blocked:'受阻',rework:'返工中'}[node.status];
+  return `<b>${node.label}</b> · ${st} · 节点内进度 ${node.percent}%${COMPLETION[node.status]>0&&node.percent===0?'（状态档位推导，非实测）':''}<br>节点 ${node.id} ｜ 来源：${run.kind==='dag'?'DAG run':'串行链'} ${run.id}`;
+}
+function render(){
+  document.getElementById('cards').innerHTML='';
+  for(const run of state.runs){
+    const card=document.createElement('div');card.className='card';
+    const total=Math.round(run.nodes.reduce((s,x)=>s+COMPLETION[x.status],0)/run.nodes.length*100);
+    card.innerHTML=`<h3>${run.title}<span class="kind ${run.kind==='dag'?'':'serial'}">${run.kind==='dag'?'DAG':'串行链'}</span></h3><div class="sub">${run.id}</div>`;
+    const wrap=document.createElement('div');wrap.className='ringwrap';
+    wrap.append(ring(run));
+    const center=document.createElement('div');center.className='ringcenter';
+    center.innerHTML=`<strong>${total}%</strong><span>总进度 · ${run.nodes.length} 个节点</span>`;
+    wrap.append(center);card.append(wrap);
+    const d=document.createElement('div');d.className='detail';d.innerHTML=detailHtml(run);card.append(d);
+    document.getElementById('cards').append(card);
+  }
+}
+document.getElementById('advance').addEventListener('click',()=>{
+  const run=state.runs[0];const act=run.nodes.find(x=>x.status==='active');
+  if(act){act.percent=Math.min(100,act.percent+25);if(act.percent===100){act.status='done';const nx=run.nodes.find(x=>x.status==='pending');if(nx){nx.status='active';nx.percent=15;}}}
+  render();
+});
+render();
+</script>
+</body></html>
