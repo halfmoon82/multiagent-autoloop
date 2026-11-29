@@ -8,6 +8,48 @@ import { nodeTier } from './dag-tier.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
 import { buildLedgerInjection } from './scheduling-context.mjs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+
+// ── 产物落盘保证（2026-11-29 主人拍板：APK 落在已回收 worktree、主 checkout 缺失却宣称交付）──
+// 产物契约：节点 contract.artifacts（显式）、contract.files 中的产物类文件、开发回执 detail.artifacts（数组）
+// 声明的相对路径，一律以主 checkout（root.project）为准。无声明的节点不受影响。
+const ARTIFACT_EXT = /\.(apk|aab|ipa|dmg|pkg|exe|msi|zip|tar|tgz|tar\.gz|whl|jar)$/i;
+export function declaredArtifacts(node, receiptDetail = null) {
+  const out = new Set();
+  const take = list => { for (const item of Array.isArray(list) ? list : []) { const p = String(item ?? '').trim(); if (p) out.add(p); } };
+  take(node?.contract?.artifacts);
+  take((node?.contract?.files || []).filter(f => ARTIFACT_EXT.test(String(f)) && !/\.sha256$/i.test(String(f))));
+  take(receiptDetail?.artifacts);
+  return [...out];
+}
+// 校验主 checkout 内的产物：存在、是文件；有 <产物>.sha256 时内容哈希必须一致。
+// 读盘异常一律按「不收口」返回 problems，不抛、不误放行。
+export function checkArtifactDelivery(projectRoot, artifacts, { fs = { existsSync, readFileSync, statSync } } = {}) {
+  const problems = []; const evidence = [];
+  for (const rel of artifacts) {
+    try {
+      if (!projectRoot) { problems.push({ path: rel, kind: 'no-project-root' }); continue; }
+      const base = path.resolve(projectRoot);
+      const abs = path.resolve(base, rel);
+      if (path.isAbsolute(rel) || abs === base || !abs.startsWith(base + path.sep)) { problems.push({ path: rel, kind: 'path-outside-project' }); continue; }
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) { problems.push({ path: rel, kind: 'missing' }); continue; }
+      const bytes = fs.readFileSync(abs);
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const item = { path: rel, size: bytes.length, sha256 };
+      const shaFile = `${abs}.sha256`;
+      if (fs.existsSync(shaFile)) {
+        const expected = (String(fs.readFileSync(shaFile, 'utf8')).match(/[0-9a-f]{64}/i) || [''])[0].toLowerCase();
+        if (!expected || expected !== sha256) { problems.push({ path: rel, kind: 'sha256-mismatch', expected: expected || null, actual: sha256 }); continue; }
+        item.verified = true;
+      }
+      evidence.push(item);
+    } catch (error) { problems.push({ path: rel, kind: 'read-error', message: String(error?.message || error).slice(0, 200) }); }
+  }
+  return { ok: problems.length === 0, problems, evidence };
+}
+const describeArtifactProblems = problems => problems.map(p => `${p.path}（${p.kind === 'missing' ? '主 checkout 缺失' : p.kind === 'sha256-mismatch' ? '校验和不一致' : p.kind}）`).join('；');
 
 export const HUB_TERMINAL = new Set(['done', 'cancelled', 'failed', 'nothing']);
 const SUCCESS = new Set(['done', 'accepted', 'merged']);
@@ -158,6 +200,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (design && run.role === 'review') lines.push(`设计验证证据：${JSON.stringify(n.designEvidence ? { commit: n.designEvidence.commit, designDigest: n.designEvidence.designDigest, contractDigest: n.designEvidence.contractDigest, checks: n.designEvidence.checks, captures: n.designEvidence.captures || n.designEvidence.artifacts || [], visualDiffs: n.designEvidence.visualDiffs || [], knownDeviations: n.designEvidence.knownDeviations || [] } : null)}`);
     if (run.role === 'dev' && run.attemptReason === 'design-deviation' && n.reworkRecords?.length) lines.push(`设计偏差返工记录：${JSON.stringify(n.reworkRecords.at(-1))}`);
     if (run.attemptReason) lines.push(`本次重派原因：${run.attemptReason}`);
+    if (run.role === 'dev' && declaredArtifacts(node).length) lines.push(
+      `产物落盘（强制）：本节点交付产物 ${declaredArtifacts(node).join('、')} 必须落在主 checkout（${root.project}）的同名相对路径，而不是 worktree。worktree 内构建的要拷回主 checkout 并核验存在；有 .sha256 的必须一致。`,
+      '交付证据（产物路径/大小/sha256）写进 PR 描述，并在回执 detail 里加 "artifacts":[产物相对路径]。收口会核验主 checkout，缺失或校验和不一致则不收口。',
+    );
+    if (run.role === 'dev' && n.artifactIssue) lines.push(`上次收口校验未通过：${describeArtifactProblems(n.artifactIssue.problems || [])}。本次只重做交付步骤（把产物落到主 checkout 并核验），不要重跑开发。`);
     return lines.join('\n');
   };
 
@@ -281,6 +328,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     });
   };
 
+  // 产物未落主 checkout：节点转 blocked（blocked/gated 本就唤醒调度会话），保留 PR 不合并；
+  // 调度会话 revive 后以新 attempt 只重做交付步骤。校验本身失败同样走这里，绝不误标 done。
+  async function blockForArtifacts(root, st, id, problems) {
+    const n = st.nodes[id];
+    n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'artifact-missing'; n.todo = null;
+    n.artifactIssue = { problems, at: now() };
+    n.lastError = `产物未落主 checkout，不收口：${describeArtifactProblems(problems)}`;
+    await releaseNodeSlot(root, st, id);
+  }
+
   async function onDone(root, st, id, run) {
     const n = st.nodes[id];
     if (run.role === 'review') {
@@ -308,7 +365,15 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         if (error?.code === 'SENSITIVE_PATH') return failure(root, st, id, run, 'sensitive-path');
         // 开发回执 done 但没有任何提交：属于这一轮实现失败，按失败尝试重派/换打法，
         // 不能让同一个 done run 每 tick 重抛同一错误原地空转（2026-11-19 device-binding 卡住）。
-        if (error?.code === 'NOTHING_TO_PUBLISH') return failure(root, st, id, run, 'nothing-to-publish');
+        if (error?.code === 'NOTHING_TO_PUBLISH') {
+          // 产物交付重做：代码已在原 PR，本轮只补交付步骤、没有新提交是正常的——核验产物后回到审阅/合并路径。
+          if (n.artifactIssue && n.prUrl) {
+            const redo = checkArtifactDelivery(root.project, declaredArtifacts(root.nodes.find(x => x.id === id), run.appliedAdvance?.result?.detail).concat(n.artifactIssue.problems.map(p => p.path)));
+            if (!redo.ok) return blockForArtifacts(root, st, id, redo.problems);
+            n.state = 'review'; n.todo = { kind: 'review' }; return;
+          }
+          return failure(root, st, id, run, 'nothing-to-publish');
+        }
         throw error;
       }
       store.registerPr(root.runId, id, pr.prUrl); n.prUrl = pr.prUrl;
@@ -355,6 +420,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       if (ver.slotStateChanged) { n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'verify-changed-slot'; await releaseNodeSlot(root, st, id); return; }
       if (!ver.ok) { delete n.rebasedTo; return failure(root, st, id, latest(root, id, 'dev'), 'verify-failed'); }
       delete n.rebasedTo;
+    }
+    // 产物落盘核验：合并（收口）前主 checkout 必须真有产物；缺失/不一致不收口、叫调度会话重做交付步骤。
+    {
+      const dev = latest(root, id, 'dev');
+      const declared = declaredArtifacts(root.nodes.find(x => x.id === id), dev?.appliedAdvance?.result?.detail);
+      if (declared.length) {
+        const check = checkArtifactDelivery(root.project, declared);
+        if (!check.ok) return blockForArtifacts(root, st, id, check.problems);
+        n.artifactEvidence = check.evidence; delete n.artifactIssue;
+      }
     }
     let merged;
     try { merged = await publisher.merge({ nodeId: id, prUrl: n.prUrl, commit: n.commit, runId: root.runId, evidence: n.designEvidence,
