@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { loadDagProgress, buildDagProgressView, MAX_FINISHED_RUNS } from '../src/overview-progress.mjs';
+import { loadDagProgress, buildDagProgressView, mergeDagProgress, MAX_FINISHED_RUNS } from '../src/overview-progress.mjs';
 
 const plan = [
   { id: 'a', title: 'A 节点', depends_on: [], contract: { files: ['x.mjs'], output: 'o' } },

@@ -17,6 +17,7 @@ import { discoverGitProjects } from './projects.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { readDetours, publicDetour } from './detour.mjs';
 import { loadChains, chainRuleNames } from './serial-progress.mjs';
+import { mergeDagProgress } from './overview-progress.mjs';
 import { aggregateProjectUsage } from './project-usage.mjs';
 import { readArchive } from './archive.mjs';
 import { archiveSearchSummary } from './session-archive.mjs';
@@ -326,7 +327,8 @@ async function handleApi(config, req, res, url) {
       if (cumulative) chain.cumulativeUsage = cumulative;
       else delete chain.cumulativeUsage;
     }
-    return jsonResponse(res, 200, data);
+    // 原生 DAG run 进度（只读、白名单）：并列追加，串行链字段不变；运行目录缺失/损坏降级并在 dagRunsMeta 如实标注。
+    return jsonResponse(res, 200, mergeDagProgress(data, { directory: config.root ? path.join(config.root, 'dag-runs') : '' }));
   }
   if (req.method === 'GET' && url.pathname === '/api/archive') {
     // 只读：规则文件缺失/损坏时退回只用项目根发现，不影响归档读取。
