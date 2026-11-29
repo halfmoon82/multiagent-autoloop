@@ -1,0 +1,66 @@
+{
+  "plan_id": "2026-11-29-completion-report-artifact-delivery",
+  "title": "完成主动汇报机制 + 产物落盘保证（机制级）+ 本次 APK 重建",
+  "nodes": [
+    {
+      "id": "completion-report-mechanism",
+      "title": "链完成主动汇报：唤醒指令补汇报职责 + 通知层链完成事件 + 完成报告",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-0",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "主人 2026-11-29 拍板（台账 decision-completion-must-report）：链完成无人汇报，唤醒指令只有「核实收口后本轮结束」。PRD/Spec docs/2026-11-29-completion-report-artifact-delivery-*。",
+        "output": "1) src/dag-stall.mjs 整条链完成唤醒指令补汇报职责：核实收口后产出主人可读完成报告（计划名/节点与 PR/测试摘要/产物路径与校验和/失败与返工记录），投递通知并写入调度会话转录；2) src/notifier.mjs 与 mobile/src/features/notifications 新增「整条链完成」事件类型，复用既有去重/角标/分发（macOS+App），不建第二套状态，首查种子口径沿用；3) 报告如实：无产物写明无产物、费用未上报按既有口径。",
+        "error_behavior": "通知失败不影响主流程（既有口径）；报告字段缺失按未知如实标注，不编造。",
+        "acceptance_example": "单测：链完成事件→恰好一条通知且字段齐全；重复 tick 不重发；npm test 通过。",
+        "files": [
+          "src/dag-stall.mjs",
+          "src/notifier.mjs",
+          "mobile/src/features/notifications/index.mjs",
+          "test/completion-report.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "artifact-delivery-guarantee",
+      "title": "产物落盘通用契约：收口前核验主 checkout 产物存在与校验和，缺失不收口并唤醒重做",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-0",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "主人 2026-11-29 拍板（台账 decision-artifact-must-land）：overview N4 APK 落在已回收 worktree、主 checkout 缺失却宣称交付。要求机制级保证，非一次性补救。",
+        "output": "1) 产物契约：节点 contract.files 或 PR 报告声明的产物相对路径以主 checkout 为准；2) 收口校验：产物类节点标 done 前核验主 checkout 路径存在、有 .sha256 时校验一致；缺失/不一致不收口，经既有唤醒通道叫调度会话按重试纪律只重做交付步骤；3) worker 派发 prompt 对产物节点强制产物落主 checkout 约定路径（worktree 构建须拷回并核验），交付证据（路径/大小/sha256）写入 PR。",
+        "error_behavior": "校验本身失败（读盘异常）按不收口处理并如实上报，不误标 done；无产物声明的节点不受影响的。",
+        "acceptance_example": "单测：产物缺失/校验和不一致→不收口且唤醒；产物齐→正常收口；npm test 通过。",
+        "files": [
+          "src/dag-controller.mjs",
+          "src/dag-service.mjs",
+          "test/artifact-delivery.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "apk-rebuild",
+      "title": "按新机制重建当前 main 签名 APK（含打断修复+总览环），落主 checkout apk/ 并核验",
+      "depends_on": ["artifact-delivery-guarantee"],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "light",
+      "contract": {
+        "input": "N2 交付的落盘保证机制；当前 main（含 app-steer-interrupt-fix 与总览进度环）；PR #423 的 APK 已丢失（worktree 回收），仅余校验和记录。",
+        "output": "worker 环境运行 mobile/app/build-apk.mjs 重建签名 APK，落主 checkout apk/（日期/版本命名），生成 .sha256，PR 报告路径/大小/sha256；经 N2 收口校验通过；不发布不上传。",
+        "error_behavior": "构建失败如实报告失败步骤；不产出未签名/半截 APK；签名校验失败按失败处理。",
+        "acceptance_example": "主 checkout apk/ 产物存在且 sha256 与 PR 报告一致；apksigner 验签通过；npm test 通过。",
+        "files": [
+          "mobile/app/build-apk.mjs",
+          "apk"
+        ]
+      }
+    }
+  ]
+}
