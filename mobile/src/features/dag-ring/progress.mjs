@@ -122,6 +122,42 @@ export function buildDagRunRingView(run) {
   };
 }
 
+// ---------- 聚合 DAG view（/api/serial-progress 的 dagRuns，N1 白名单字段）→ 环视图 ----------
+// 与 buildDagRunRingView 同形；节点内进度不是实测（percent=null），由完成度档推导。缺字段如实降级。
+export function buildAggregatedDagRingView(view) {
+  const source = object(view);
+  const runId = text(source.runId ?? source.id);
+  if (!runId || !Array.isArray(source.nodes)) return null;
+  const nodes = source.nodes.map(item => {
+    const raw = object(item);
+    const kind = text(object(raw.status).kind) || 'unknown';
+    const wave = Number.isFinite(raw.wave) ? raw.wave : 1;
+    return {
+      id: text(raw.id), title: text(raw.title) || text(raw.id),
+      status: { label: text(object(raw.status).label) || '未知状态', kind },
+      groupOrder: wave, wave, summary: text(raw.summary) || '暂无任务摘要',
+      agent: '未上报', model: '未上报', usageText: UNKNOWN_USAGE,
+      part: '', percent: null, prUrl: text(raw.prUrl).startsWith('https://') ? text(raw.prUrl) : '',
+      slot: raw.slot ?? null, branch: text(raw.branch),
+      color: segmentColor(kind, wave), completion: completionOf(kind),
+    };
+  }).filter(node => node.id);
+  if (!nodes.length) return null;
+  const project = text(source.project);
+  const planId = text(source.planId);
+  const extra = object(source.extra);
+  const createdAt = text(source.createdAt);
+  return {
+    key: `dag:${runId}`, kind: 'dag', id: runId, runId, planId, project, title: projectName(project), badge: '并行 DAG',
+    taskId: `dag:${project}:${planId}`,
+    subtitle: `${planId || runId} · ${nodes.length} 个节点 · 第 ${Number(extra.currentWave) || 0}/${Number(extra.totalWaves) || 0} 波${createdAt && formatDateTime(createdAt) ? ` · 创建于 ${formatDateTime(createdAt)}` : ''}`,
+    percent: Math.round(Number(source.percent) || 0),
+    segmentNote: '颜色 = 波次 · 深浅 = 完成度',
+    nodes, currentId: text(object(extra.current).id), createdAt,
+    usageText: `本次运行 · ${UNKNOWN_USAGE}`, capacityNote: '', emptyReason: '',
+  };
+}
+
 // 没有显式选择时的默认节点：当前节点 → 进行中/审阅/返工/阻塞 → 第一个未开始 → 最后一个（与网页一致）。
 export function defaultNodeId(view) {
   const nodes = array(view?.nodes);
@@ -282,7 +318,16 @@ export function buildProjectProgress(snapshot, { filter = '' } = {}) {
       return { ...view, defaultId: defaultNodeId(view), chips: chips.counts, projectChips: chips.project };
     });
 
-  const cardsOut = [...serialCards, ...dagCards];
+  // 聚合 DAG view：/api/serial-progress.dagRuns 里的活跃 run；已由 dag-runs 画过的 runId 不重复。
+  const seen = new Set(dagCards.map(card => card.runId));
+  const aggregatedCards = array(object(source.serial).dagRuns)
+    .filter(view => view && typeof view === 'object' && !seen.has(text(view.runId ?? view.id)) && !['done', 'pending', 'blocked_unknown'].includes(text(object(view.status).kind)))
+    .map(view => buildAggregatedDagRingView(view)).filter(Boolean).map(view => {
+      const chips = chipsFor(view.project);
+      return { ...view, defaultId: defaultNodeId(view), chips: chips.counts, projectChips: chips.project };
+    });
+
+  const cardsOut = [...serialCards, ...dagCards, ...aggregatedCards];
   const serialOk = Boolean(available['serial-progress']);
   const dagOk = Boolean(available['dag-runs']);
   let reason = '';
