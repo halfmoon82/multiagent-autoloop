@@ -21,6 +21,9 @@ const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '';
 const LOCAL_SHELL_URL = 'https://localhost/';
 // 页面模块按 ../src/... 动态导入视图模型；本地壳没有控制台的 /mobile/src 路由，构建期把 mobile/src 拷进 assets。
 const MOBILE_SRC = process.env.AUTOLOOP_MOBILE_SRC_DIR || path.join(here, '..', 'src');
+// cap CLI 可由 worker 指向本机预置的 @capacitor/cli 可执行文件；缺省仍走 npx cap。
+// 本地没装 @capacitor/cli 时 npx 会把同名公网包 cap 当 CLI 拉取，报 "could not determine executable to run"。
+const CAP_CLI = process.env.AUTOLOOP_APK_CAP_CLI?.trim() || '';
 
 // 自写原生源码与离线兜底页：一次性预留并入库在 native/，构建期拷入并合并生成的 android 工程。
 const NATIVE_SRC = path.join(here, 'native');
@@ -63,6 +66,9 @@ const run = (command, args, exitCode = 5, cwd = here) => {
     fail(exitCode, `步骤失败：${path.basename(command)}（退出码 ${result.status ?? 'N/A'}）`);
   }
 };
+const cap = (...args) => CAP_CLI
+  ? run(CAP_CLI, args)
+  : run('npx', ['cap', ...args]);
 
 // 自写原生源码只入库在 native/；生成目录 android/ 仍不入库。合并失败即非零退出，不产半成品。
 function copyNativeJava() {
@@ -394,9 +400,9 @@ function main() {
 
   // 全新 checkout 没有 android/ 平台目录，直接 cap sync 会失败；先生成平台再同步。
   if (!existsSync(path.join(here, 'android'))) {
-    run('npx', ['cap', 'add', 'android']);
+    cap('add', 'android');
   }
-  run('npx', ['cap', 'sync', 'android']);
+  cap('sync', 'android');
 
   // 合并自写原生源码与离线兜底页（失败即非零退出，不进入签名步骤、不产半成品）。
   mergeNativeSources();
