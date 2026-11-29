@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionCard, renderArchivedSessions, renderArchivedEntries, renderProjectProgress, chainUsageText } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, renderArchivedEntries, renderProjectProgress, chainUsageText } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el } from './views.mjs';
@@ -212,13 +212,15 @@ function renderSessionsChrome(sessions) {
     if (tab) { const active = kind === state.sessionTab; tab.classList.toggle('active', active); tab.setAttribute('aria-selected', active ? 'true' : 'false'); }
   }
   const tabList = byKind[state.sessionTab] || [];
-  const query = (state.sessionQuery || '').trim().toLowerCase();
-  const visibleList = query ? tabList.filter(session => `${session.prompt || ''} ${session.id || ''} ${projectName(session.project || '')}`.toLowerCase().includes(query)) : tabList;
-  replace('session-items', renderSessionItems(visibleList, { collapsed: state.collapsedSessions || {} }));
+  // 有关键词时跨类型搜索「进行中」与「已归档」两组（不受当前 tab 限制）；清空关键词恢复当前 tab 列表。
+  const archivedAll = (state.archived || []).filter(item => matchesProject(item.project, state.projectFilter));
+  const search = searchSessions({ query: state.sessionQuery, active: sessions, archived: archivedAll });
+  const visibleList = search ? search.active.map(hit => hit.session) : tabList;
+  replace('session-items', search ? renderSessionSearchResults(search) : renderSessionItems(tabList, { collapsed: state.collapsedSessions || {} }));
   const activeId = state.selectedSession || visibleList[0]?.id || '';
-  const activeItem = [...document.querySelectorAll('#session-items .session-item')].find(item => item.dataset.session === activeId);
+  const activeItem = [...document.querySelectorAll('#session-items .session-item')].find(item => item.dataset.session === activeId || (state.archivedView && item.dataset.archive === state.archivedView));
   if (activeItem) activeItem.classList.add('active');
-  const archived = (state.archived || []).filter(item => matchesProject(item.project, state.projectFilter));
+  const archived = archivedAll;
   $('archived-count').textContent = String(archived.length);
   $('archived-toggle').setAttribute('aria-expanded', state.archivedOpen ? 'true' : 'false');
   $('archived-entries').hidden = !state.archivedOpen;
@@ -323,7 +325,7 @@ document.addEventListener('click', async event => {
       await refresh();
       return;
     }
-    if (action === 'select-session') { state.selectedSession = id; state.archivedView = ''; render(); return; }
+    if (action === 'select-session') { state.selectedSession = id; state.archivedView = ''; if (button.dataset.kind) state.sessionTab = button.dataset.kind; render(); return; }
     if (action === 'collapse-session') { state.collapsedSessions[id] = !state.collapsedSessions[id]; render(); return; }
     if (action === 'archive-session') {
       if (!confirm('归档这条会话？转录会保留在“已归档与历史”，可只读查看或继续。')) return;

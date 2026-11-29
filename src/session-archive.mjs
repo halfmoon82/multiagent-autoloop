@@ -210,3 +210,16 @@ export function mobileRestoreContext(record) {
     command: `POST /api/scheduling-sessions/${record.id}/continue`,
   };
 }
+
+// 会话搜索用的只读归档摘要：只取存档里已有的元数据（首轮提示词、首条/末条智能体回复的开头），
+// 不遍历全文转录、不写存档、不引入索引。取不到时返回 summary 为空串，由调用方降级并如实标注。
+const SUMMARY_MAX = 240;
+const oneLine = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+export function archiveSearchSummary(record) {
+  const messages = Array.isArray(record?.messages) ? record.messages : [];
+  const firstUser = messages.find(message => message?.role === 'user' && message.text);
+  const lastAgent = [...messages].reverse().find(message => message?.role !== 'user' && message?.text);
+  const title = oneLine(firstUser?.text || record?.prompt || '').slice(0, 120);
+  const summary = oneLine(lastAgent?.text || '').slice(0, SUMMARY_MAX);
+  return { title, summary };
+}
