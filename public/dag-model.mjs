@@ -98,6 +98,7 @@ export function buildDagNodes(detail) {
       contract: node.contract || {}, summary,
       agent: latest ? (latest.agent || '未上报') : '待派发',
       model: latest ? (saved.model || latest.model || '未上报') : '模型待选择',
+      actualModel: String(latest?.actualModel || '').trim(),
       prUrl: prs.at(-1)?.prUrl || '', usage: { ...sumUsage(mine), unreportable: mine.some(item => item.usageUnreportable), noModel: mine.some(item => item.usageNoModel) }, warnings, lastError: saved.lastError || '', review: reviewResult(mine),
     };
   });

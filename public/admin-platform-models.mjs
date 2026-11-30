@@ -1,6 +1,7 @@
 // 管理后台 · 平台与模型：平台自动发现、每平台三档模型、工作分配、派发预览与保存。
 // 只经 /api/admin/platform-models 读写；所有上游文本走 textContent（el()），不拼 HTML。
 import { el } from './views.mjs';
+import { formatModel } from './format.mjs';
 
 const TIERS = [['light', '便宜档'], ['standard', '中档'], ['heavy', '高档']];
 const TIER_LABEL = Object.fromEntries(TIERS);
@@ -48,7 +49,7 @@ function heading(title, subtitle) {
 
 export function previewLines(data, draft) {
   const name = id => data.platforms.find(p => p.id === id)?.name || id || '未选择';
-  const model = (id, tier) => draft.platforms[id]?.[tier] || '平台默认';
+  const model = (id, tier) => formatModel(draft.platforms[id]?.[tier] || '平台默认');
   const pick = (id, tier) => `${name(id)} · ${model(id, tier)}`;
   if (!draft.enabled) return ['分档已关闭：所有工作沿用各平台默认模型。'];
   const { dev, review, coord } = draft.roles;
@@ -90,7 +91,7 @@ export function initAdmin({ api, toast }) {
       const nameCell = el('td'); const name = el('div', 'admin-name', platform.name);
       const isNew = Boolean(data.lastSaved) && !platform.tiers;
       if (isNew) name.append(document.createTextNode(' '), el('span', 'pill on', '新发现'));
-      name.append(el('small', '', `默认：${platform.defaultModel || '未配置'}${platform.models ? ` · ${platform.models.length} 个可选模型` : ' · 读不到模型清单，请手填'}`));
+      name.append(el('small', '', `默认：${formatModel(platform.defaultModel || '未配置')}${platform.models ? ` · ${platform.models.length} 个可选模型` : ' · 读不到模型清单，请手填'}`));
       nameCell.append(name); tr.append(nameCell);
       for (const [tier, label] of TIERS) {
         const td = el('td'); const value = draft.platforms[platform.id]?.[tier] || '';

@@ -22,7 +22,7 @@ test('run lines include model and billing status', () => {
   const paid = runLine({ id: 9, rule: '审阅', agent: 'claude', state: 'done', summary: '完成', usage: { input: 92, output: 10, cost: 1.5 } }, { claude: '默认模型' });
   assert.equal(paid.model, '默认模型'); assert.equal(paid.billing, '$1.50');
   const unpaid = runLine({ id: 10, rule: '开发', agent: 'workbuddy', state: 'done', usage: { input: 100, output: 10 } }, { workbuddy: 'hy4free' });
-  assert.equal(unpaid.model, 'hy4free'); assert.equal(unpaid.billing, '110 Token · 费用未上报');
+  assert.equal(unpaid.model, 'Hy4free', '模型名统一格式化（名称+版本风格）'); assert.equal(unpaid.billing, '110 Token · 费用未上报');
 });
 
 test('in-flight rounds show the triggering event summary and stable subject when the run has no text', () => {
@@ -292,7 +292,7 @@ test('chainNodeExecutors 每个节点只认 subject=节点 id 的轮次：服务
     { id: 2, rule: 'v6-dev', agent: 'codex', state: 'done', usage: { input: 9, output: 9 }, events: ev('n1') },
   ];
   const out = chainNodeExecutors(chain, rules, runs, [], { claude: 'opus' }, { claude: 'Claude Code', 'codex-full': 'Codex 可写调度' });
-  assert.deepEqual(out.n1, { agent: 'Claude Code', model: 'opus', usage: { input: 5, output: 7, cost: 0.02 }, running: false }, '服务端历史里更新的一轮胜过首页旧轮次');
+  assert.deepEqual(out.n1, { agent: 'Claude Code', model: 'Opus', usage: { input: 5, output: 7, cost: 0.02 }, running: false }, '服务端历史里更新的一轮胜过首页旧轮次（模型名统一格式化）');
   assert.deepEqual(out.n2, { agent: 'Codex 可写调度', model: '未配置', usage: null, running: true }, '首页正在跑的轮次覆盖历史');
   assert.equal(out.n3, undefined, '别的规则同名 subject 不算');
   assert.deepEqual(chainNodeExecutors({ ...chain, nodeRounds: undefined }, rules, runs.slice(0, 2), [], {}), {});

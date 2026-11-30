@@ -1,4 +1,4 @@
-import { statusLabel, projectName } from './format.mjs';
+import { statusLabel, projectName , modelDisplay } from './format.mjs';
 export function billingText(run) {
   const usage = run.usage || {};
   if (typeof usage.cost === 'number') return `$${usage.cost.toFixed(2)}`;
@@ -75,7 +75,7 @@ export function runLine(run, models = {}, rules = [], agentNames = {}) {
   const project = projectForRun(run, rules);
   const agentId = String(run.agent || '').trim();
   const agent = agentId ? (agentNames[agentId] || agentId) : '';
-  return { id: run.id, rule: run.rule, project, projectName: projectName(project), state: run.state, status: run.state === 'queued' && run.attempts > 0 ? '等待重试' : statusLabel(run.state), text: task.taskSummary, taskSummary: task.taskSummary, roleLabel: task.roleLabel, taskNumber: task.taskNumber, attempts: run.attempts || 0, agent, model: models[run.agent] || '未配置', billing: billingText(run) };
+  return { id: run.id, rule: run.rule, project, projectName: projectName(project), state: run.state, status: run.state === 'queued' && run.attempts > 0 ? '等待重试' : statusLabel(run.state), text: task.taskSummary, taskSummary: task.taskSummary, roleLabel: task.roleLabel, taskNumber: task.taskNumber, attempts: run.attempts || 0, agent, model: modelDisplay({ actual: run.actualModel, configured: models[run.agent] || '未配置' }), billing: billingText(run) };
 }
 const sameLocalDay = (iso, now = new Date()) => {
   if (!iso) return false;
@@ -253,7 +253,7 @@ export function chainNodeExecutors(chain, rules = [], runs = [], allChains = [],
   }
   const out = {};
   for (const [nodeId, round] of Object.entries(latest)) {
-    const entry = { agent: agentNames[round.agent] || round.agent, model: models[round.agent] || '未配置', usage: round.usage, running: round.state === 'claimed' };
+    const entry = { agent: agentNames[round.agent] || round.agent, model: modelDisplay({ actual: round.actualModel, configured: models[round.agent] || '未配置' }), usage: round.usage, running: round.state === 'claimed' };
     const adapter = String(adapters[round.agent] || '');
     if (!round.usage && UNREPORTABLE_USAGE_ADAPTERS.has(adapter)) entry.unreportable = true;
     else if (!round.usage && NO_MODEL_ADAPTERS.has(adapter)) entry.noModel = true;

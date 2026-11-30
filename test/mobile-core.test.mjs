@@ -304,7 +304,7 @@ test('执行轮次：状态、任务摘要、模型、费用、会话链接与�
   assert.equal(byId[128].statusLabel, '运行中');
   assert.equal(byId[128].taskSummary, '开发移动端核心页面');
   assert.equal(byId[128].projectLabel, '移动控制台');
-  assert.equal(byId[128].model, 'k3', '显示实际发现的模型');
+  assert.equal(byId[128].model, 'K3', '显示实际发现的模型（统一格式化）');
   assert.equal(byId[128].billing, '150 Token · 费用未上报');
   assert.equal(byId[128].canStop, true);
   assert.equal(byId[127].statusLabel, '等待重试', 'queued + attempts>0 与网页口径一致');
