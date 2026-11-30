@@ -156,8 +156,9 @@ function analyzeSegment(tokens, depth) {
     while (i < list.length && list[i].text.startsWith('-')) {
       if (['-C', '--git-dir', '--work-tree'].includes(list[i].text) || /^--(git-dir|work-tree)=/.test(list[i].text)) repoOverride = true;
       // -c alias.<名>=<命令> 内联定义别名：后续子命令实际是什么无法静态审查（可能就是 push），fail closed。
-      if (list[i].text === '-c' && /^alias\./.test(list[i + 1]?.text || '')) inlineAlias = true;
-      if (/^-calias\./.test(list[i].text)) inlineAlias = true;
+      // git 的 config section 名大小写不敏感（Alias./ALIAS. 同样生效），检测必须 /i。
+      if (list[i].text === '-c' && /^alias\./i.test(list[i + 1]?.text || '')) inlineAlias = true;
+      if (/^-calias\./i.test(list[i].text)) inlineAlias = true;
       i += GIT_GLOBAL_WITH_VALUE.has(list[i].text) ? 2 : 1;
     }
     if (inlineAlias) return ask('git -c 内联定义别名（alias.*），实际执行的命令无法静态审查，需要主人确认');

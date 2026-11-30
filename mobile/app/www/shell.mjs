@@ -854,8 +854,10 @@ export function createPullRefreshGesture({
       // 永久解除武装（2026-11-30 误触治理）：离开过顶部（上滑浏览）或明确上滑超过主轴锁
       // 距离（短列表滚不动但意图已明确）的手势，折返回顶也不再进入下拉态。
       if (!top || s.dy <= -axisLockPx) s.armed = false;
+      // 已解除武装的手势带出 disarmed 标记：接线层据此收起指示器，不冻结在「松开立即刷新」。
+      if (!s.armed) return { pulling: false, distance: 0, ready: false, disarmed: true };
       // 滚动守卫：非顶部起拉、已离开顶部、主轴横向、向上滑、惯性甩动都不接管。
-      if (!s.armed || !top || s.axis !== 'y' || s.dy <= 0 || s.inertial) return idle();
+      if (!top || s.axis !== 'y' || s.dy <= 0 || s.inertial) return idle();
       return {
         pulling: true,
         distance: Math.min(s.dy, maxPullPx),

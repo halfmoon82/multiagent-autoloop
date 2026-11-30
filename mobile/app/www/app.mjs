@@ -459,7 +459,8 @@ function boot() {
     const p = ptrPoint(e);
     if (!p || e.target?.closest?.('input, textarea, [contenteditable="true"], .card-expand, .card-expand-retry')) return false;
     if (inNestedScroller(e.target)) return false;
-    // 不在顶部也先接管：move 会实时重测 atTop，到顶后把滚动量重设掉。
+    // 不在顶部也先接管：move 实时重测 atTop，但起拉未到顶或中途离开顶部即永久解除武装，
+    // 滚动始终交还浏览器（2026-11-30 误触治理后的语义）。
     return pull.start({ x: p.x, y: p.y, t: ptrTime(e), atTop: isAtTop() });
   };
   const ptrPullLabel = () => PULL_REFRESH_TAB_LABELS[activeTab] || '当前页';
@@ -474,6 +475,7 @@ function boot() {
     const p = ptrPoint(e);
     if (!p) return;
     const r = pull.move({ x: p.x, y: p.y, atTop: isAtTop(), t: ptrTime(e) });
+    if (r.disarmed) { ptrDragging = false; ptrHide(); return; } // 已解除武装：收起指示，不冻结在「松开立即刷新」
     if (!r.pulling) return; // 未到顶：不阻止默认，列表照常滚动（触发失败不阻塞滚动）
     ptrDragging = true;
     if (e.cancelable !== false) e.preventDefault(); // 到顶下拉：挡住原生 overscroll / pointercancel

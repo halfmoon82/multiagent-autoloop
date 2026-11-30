@@ -45,7 +45,7 @@ test('下拉手势：顶部纵向越过阈值才触发，松开回弹不触发',
 test('下拉手势：未到顶时接管手势但不触发，滚动交还浏览器', () => {
   const notTop = createPullRefreshGesture();
   assert.equal(notTop.start({ x: 100, y: 100, atTop: false }), true);
-  assert.deepEqual(notTop.move({ x: 100, y: 300, atTop: false }), { pulling: false, distance: 0, ready: false });
+  assert.deepEqual(notTop.move({ x: 100, y: 300, atTop: false }), { pulling: false, distance: 0, ready: false, disarmed: true });
   assert.equal(notTop.end({ x: 100, y: 300 }).fired, false);
 
   const horiz = createPullRefreshGesture();
@@ -83,7 +83,7 @@ test('下拉手势：列表中部起拉滚到顶后继续下拉也不触发（�
   const g = createPullRefreshGesture({ thresholdPx: 56 });
   assert.equal(g.start({ x: 150, y: 600, t: 0, atTop: false }), true);
   // 手指下移 300px 把列表滚到顶；这是浏览历史，不该出现 pulling。
-  assert.deepEqual(g.move({ x: 150, y: 900, atTop: true }), { pulling: false, distance: 0, ready: false });
+  assert.deepEqual(g.move({ x: 150, y: 900, atTop: true }), { pulling: false, distance: 0, ready: false, disarmed: true });
   assert.equal(g.end({ x: 150, y: 900 }).fired, false, '只滚到顶就松手不能刷新');
 
   const scroll = createPullRefreshGesture({ thresholdPx: 56 });
@@ -558,4 +558,17 @@ test('嵌套纵向滚动区守卫：目标在可滚动的嵌套容器内不起�
   assert.match(app, /inNestedScroller|nestedScroll/, 'app.mjs 必须有嵌套滚动区守卫');
   // 守卫语义接线：ptrBegin 里调用守卫并直接 return false
   assert.match(app, /closestScrollable|scrollHeight > el\.clientHeight|scrollHeight > node\.clientHeight/, '守卫须实测容器可滚动');
+});
+
+test('下拉手势：解除武装后 move 带出 disarmed 标记（接线层据此收起指示器）', () => {
+  const g = createPullRefreshGesture({ thresholdPx: 56 });
+  g.start({ x: 150, y: 500, t: 0, atTop: true });
+  assert.equal(g.move({ x: 150, y: 560, atTop: true, t: 300 }).pulling, true, '先进入下拉态');
+  const r = g.move({ x: 150, y: 480, atTop: true, t: 600 });
+  assert.equal(r.disarmed, true, '回滑超过主轴锁距离即解除武装并带出标记');
+  assert.equal(g.end({ x: 150, y: 480, t: 700 }).fired, false);
+  // 起拉就未到顶的手势同样带 disarmed（接线层 ptrHide 幂等无害）
+  const cold = createPullRefreshGesture();
+  cold.start({ x: 150, y: 500, t: 0, atTop: false });
+  assert.equal(cold.move({ x: 150, y: 560, atTop: false, t: 300 }).disarmed, true);
 });

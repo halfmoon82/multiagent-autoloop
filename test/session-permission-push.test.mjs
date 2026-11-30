@@ -218,3 +218,11 @@ test('git -c alias.* 动态别名无法静态审查，一律弹卡（不带落�
   // 非 alias 的 -c 配置不受影响
   assert.equal(analyzeCommand('git -c core.pager=cat log --oneline').allow, true);
 });
+
+test('内联别名检测大小写不敏感：Alias./ALIAS. 同样弹卡（git config section 不区分大小写）', () => {
+  for (const command of ['git -c Alias.p=push p origin main', 'git -c ALIAS.p=push p origin main', "git -c aLiAs.p='!git push origin main' p"]) {
+    const result = analyzeCommand(command);
+    assert.equal(result.ask, true, `${command} 必须弹卡`);
+    assert.equal(result.allow, false);
+  }
+});
