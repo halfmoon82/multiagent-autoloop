@@ -58,6 +58,20 @@ export function resolveHuaweiPush(value) {
   };
 }
 
+// 运行目录 huawei-push.json 兜底：P4 交付物按 oauthClientId/oauthClientSecret 字段落盘，
+// 与 config.json 内嵌 huaweiPush.{clientId,clientSecret} 字段名不同；内嵌缺失时从这里映射。
+// 文件缺失/损坏一律返回 null（推送整体停用、界面如实标注），绝不抛错阻断控制台启动。
+export function resolveHuaweiPushFile(root) {
+  try {
+    const raw = JSON.parse(readFileSync(path.join(root, 'huawei-push.json'), 'utf8'));
+    return resolveHuaweiPush({
+      clientId: raw?.oauthClientId ?? raw?.clientId,
+      clientSecret: raw?.oauthClientSecret ?? raw?.clientSecret,
+      appId: raw?.appId, tokenUrl: raw?.tokenUrl, apiBase: raw?.apiBase,
+    });
+  } catch { return null; }
+}
+
 // 推送来源显示名（如「笔记本」）：config.json 的 consoleName，可选；去控制字符、限 60 字，缺省 null（分发器回退主机名）。
 export function resolveConsoleName(value) {
   if (typeof value !== 'string') return null;
@@ -101,7 +115,7 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
     },
     projectsRoot,
     projectRoots,
-    huaweiPush: resolveHuaweiPush(config.huaweiPush),
+    huaweiPush: resolveHuaweiPush(config.huaweiPush) ?? resolveHuaweiPushFile(root),
     consoleName: resolveConsoleName(config.consoleName),
   };
 }

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { hubRequest } from './hub.mjs';
+import { withPush } from './push-dispatch.mjs';
 import { getCardRouting } from './card-routing.mjs';
 import {
   buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, isNotifiableNodeEvent, badgeCount,
@@ -26,7 +27,10 @@ export function macosNotify({ title, body }) {
 export function createConsoleNotifier({ config, server, ...options } = {}) {
   const fetchSessions = options.fetchSessions
     || (typeof server?.listSessions === 'function' ? () => server.listSessions() : undefined);
-  return new CardNotifier({ config, ...options, fetchSessions });
+  // 推送装配：事件通知除原通道（macOS 桌面/测试桩）外，fire-and-forget 走华为推送分发。
+  // server 未装分发器或凭据未配置（enabled=false）时行为与接线前完全一致。
+  const notify = withPush(options.notify || macosNotify, server?.pushDispatcher);
+  return new CardNotifier({ config, ...options, notify, fetchSessions });
 }
 
 // 单一通知事件分发：轮询「待我处理」开放卡片、「节点成功完成」回执与「会话新回复」，分别构建独立系统通知并去重。
