@@ -113,6 +113,7 @@ CHECK() {
   test -e "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" || git clone https://github.com/KKKKhazix/agent-autoloop "$AGENT_AUTOLOOP_HOME/app"
   test -e "$AGENT_AUTOLOOP_HOME/config.json" || AGENT_AUTOLOOP_HOME="$AGENT_AUTOLOOP_HOME" "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" init
   ```
+  **版本口径：一律装上游最新版本，不锁定具体版本号**（`git clone` 默认取 main 最新；上游会持续升级，按旧版本号安装会与新版冲突）。已有旧版内核要升级时：`git -C "$AGENT_AUTOLOOP_HOME/app" fetch --tags origin && git -C "$AGENT_AUTOLOOP_HOME/app" checkout <最新 tag>`（本地有未上游化的补丁先提交到本地分支再 rebase 到新 tag），然后跑上游 `npm run test:quick` 验证，再重启中台服务（macOS：`launchctl kickstart -k gui/$(id -u)/<上游服务 Label>`）并用 `agent-autoloop status` 确认在线。
   `init` 是上游的安装命令：注册本机 worker 名，生成宿主密钥（`owner`）等全部密钥，写好 `config.json`（含 `url`，默认 `http://127.0.0.1:3350`）和起步用的 `rules.json`，装上系统服务并等中台起来。`init` 发现 `config.json` 已存在会报「已经装过了」并退出，所以**在它之前不要手写 config.json**。`agent-autoloop up` 只负责启动（平时由系统服务调用），没 `init` 过直接 `up` 会提示先运行 `init`。其余细节以上游 README / INSTALL.md 为准，本文不复述。
 - **验证**：
   ```bash

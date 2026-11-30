@@ -11,7 +11,7 @@ Multiagent Autoloop 是本机跨平台自动化的控制面。浏览器控制台
 Multiagent Autoloop 控制台（本仓库）
         │ 服务端持有 owner key，固定 Hub + 路径允许列表
         ▼
-Agent Autoloop v1.8.1 本地化运行环境（仓库外）
+Agent Autoloop 本地化运行环境（仓库外，上游内核跟随最新版本）
         │ 规则、事件和隔离工作区
         ▼
 Codex / WorkBuddy / Claude Code 等执行平台
