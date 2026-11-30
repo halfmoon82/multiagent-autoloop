@@ -25,7 +25,7 @@ function safeReason(error) {
   return /^[A-Za-z0-9_\-]{1,24}$/.test(code) ? code : 'error';
 }
 
-export function createPushDispatcher({ huawei, listTargets, fetchImpl = globalThis.fetch, log = () => {}, now = Date.now, timeoutMs = 8000 } = {}) {
+export function createPushDispatcher({ huawei, consoleName = null, listTargets, fetchImpl = globalThis.fetch, log = () => {}, now = Date.now, timeoutMs = 8000 } = {}) {
   const enabled = Boolean(huawei?.clientId && huawei?.clientSecret && typeof listTargets === 'function' && typeof fetchImpl === 'function');
   let cached = null; // { value, expiresAt }
   let inflight = null;
@@ -59,20 +59,34 @@ export function createPushDispatcher({ huawei, listTargets, fetchImpl = globalTh
     return inflight;
   }
 
-  function buildMessage(descriptor, pushToken) {
+  // 来源控制台显示名：配置优先，否则取设备访问本控制台所用地址的主机名。
+  function sourceName(origin) {
+    const configured = clean(consoleName).slice(0, 60);
+    if (configured) return configured;
+    try { return origin ? new URL(origin).host.slice(0, 60) : ''; } catch { return ''; }
+  }
+
+  // Spec §3 冻结载荷：data = { kind, key, consoleOrigin, consoleName, title, body, route }；不含密钥/token。
+  function buildMessage(descriptor, target) {
     const click = descriptor.click && typeof descriptor.click === 'object' ? descriptor.click : {};
     // 点击定位只带页面与对象 id，不带任何正文。
     const route = {};
     for (const key of ['page', 'cardId', 'runId', 'nodeId', 'sessionId']) {
       if (click[key] !== undefined && click[key] !== null) route[key] = String(click[key]).slice(0, 120);
     }
+    const title = clean(descriptor.title).slice(0, 80);
+    const body = clean(descriptor.body).slice(0, 200);
+    const consoleOrigin = typeof target.origin === 'string' ? target.origin.slice(0, 200) : '';
     return {
       validate_only: false,
       message: {
-        notification: { title: clean(descriptor.title).slice(0, 80), body: clean(descriptor.body).slice(0, 200) },
+        notification: { title, body },
         android: { notification: { click_action: { type: 1, intent: `#Intent;compo=${APP_PACKAGE}/.MainActivity;end` }, tag: String(descriptor.kind || 'autoloop').slice(0, 40) } },
-        data: JSON.stringify({ kind: String(descriptor.kind || ''), key: String(descriptor.key || '').slice(0, 200), ...route }),
-        token: [pushToken],
+        data: JSON.stringify({
+          kind: String(descriptor.kind || ''), key: String(descriptor.key || '').slice(0, 200),
+          consoleOrigin, consoleName: sourceName(consoleOrigin), title, body, route,
+        }),
+        token: [target.pushToken],
       },
     };
   }
@@ -82,7 +96,7 @@ export function createPushDispatcher({ huawei, listTargets, fetchImpl = globalTh
     const { status, body } = await request(`${huawei.apiBase}/v1/${encodeURIComponent(huawei.appId)}/messages:send`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${access}` },
-      body: JSON.stringify(buildMessage(descriptor, target.pushToken)),
+      body: JSON.stringify(buildMessage(descriptor, target)),
     });
     const code = String(body?.code ?? '');
     if (status === 200 && code === SUCCESS_CODE) return;
@@ -117,7 +131,7 @@ export function createPushDispatcher({ huawei, listTargets, fetchImpl = globalTh
       let targets;
       try { targets = listTargets(); } catch { return []; }
       const eligible = (Array.isArray(targets) ? targets : []).filter(target => (
-        target && target.pushToken && target.prefs?.global !== false && target.prefs?.console !== false
+        target && target.pushToken && target.prefs?.master !== false && target.prefs?.console !== false
         && !pushed.has(`${target.id}|${descriptor.key}`)
       ));
       // 先占位去重键（并发重复触发不会双推），失败再释放，允许下次重试。

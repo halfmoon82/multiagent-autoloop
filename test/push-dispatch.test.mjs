@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPushDispatcher, withPush } from '../src/push-dispatch.mjs';
-import { resolveHuaweiPush } from '../src/config.mjs';
+import { resolveHuaweiPush, resolveConsoleName } from '../src/config.mjs';
 import {
   buildTodoNotification, buildNodeDoneNotification, buildChainDoneNotification, buildSessionReplyNotification,
 } from '../mobile/src/features/notifications/index.mjs';
@@ -31,7 +31,8 @@ function fakeHuawei({ expiresIn = 3600, failTokens = new Set(), rejectFirstSend 
   return { fetchImpl, calls, now: () => clock, tick: ms => { clock += ms; } };
 }
 
-const device = (id, prefs = {}) => ({ id, pushToken: `push-token-${id}-xxxxxxxx`, provider: 'huawei', prefs: { global: true, console: true, ...prefs } });
+const ORIGIN = 'https://laptop.example.com';
+const device = (id, prefs = {}) => ({ id, pushToken: `push-token-${id}-xxxxxxxx`, platform: 'hms', origin: ORIGIN, prefs: { master: true, console: true, ...prefs } });
 const todo = (id = 1, createdAt = 't1') => buildTodoNotification({ id, title: '要决策', createdAt, project: '/p/demo' });
 const nodeDone = () => buildNodeDoneNotification({ runId: 'r1', nodeId: 'n1', advanceId: 'a1', outcome: 'done', summary: '完成', project: '/p/demo', detail: { prUrl: 'https://x/pr/1' } });
 const chainDone = () => buildChainDoneNotification({ type: 'dag.chain.complete', runId: 'r1', planName: 'plan', project: '/p/demo' });
@@ -39,7 +40,7 @@ const sessionReply = () => buildSessionReplyNotification({ id: 's1', kind: 'norm
 
 function make(fake, devices, extra = {}) {
   const logs = [];
-  const dispatcher = createPushDispatcher({ huawei, listTargets: () => devices, fetchImpl: fake.fetchImpl, now: fake.now, log: m => logs.push(m), ...extra });
+  const dispatcher = createPushDispatcher({ huawei, consoleName: '笔记本', listTargets: () => devices, fetchImpl: fake.fetchImpl, now: fake.now, log: m => logs.push(m), ...extra });
   return { dispatcher, logs };
 }
 
@@ -57,7 +58,7 @@ test('四类事件 × 多设备：每台符合偏好的设备各收一条', asyn
 
 test('偏好过滤矩阵：全局关/本控制台关的设备不收推送，缺省开启', async () => {
   const fake = fakeHuawei();
-  const devices = [device('on'), device('globalOff', { global: false }), device('consoleOff', { console: false }), { id: 'noprefs', pushToken: 'push-token-noprefs-xxxx', provider: 'huawei' }];
+  const devices = [device('on'), device('masterOff', { master: false }), device('consoleOff', { console: false }), { id: 'noprefs', pushToken: 'push-token-noprefs-xxxx', platform: 'hms', origin: ORIGIN }];
   const { dispatcher } = make(fake, devices);
   assert.deepEqual((await dispatcher.dispatch(todo())).sort(), ['noprefs', 'on']);
 });
@@ -136,7 +137,34 @@ test('推送内容只含白名单清洗后的字段：凭据值与正文不进�
   await dispatcher.dispatch(buildTodoNotification({ id: 9, title: 'deploy token=sk-abcdef123456 now', text: '长正文 password=hunter2', createdAt: 't', project: '/p/demo' }));
   const raw = JSON.stringify(fake.calls.sends[0].body);
   assert.ok(!raw.includes('sk-abcdef123456') && !raw.includes('hunter2') && !raw.includes('长正文'));
-  assert.equal(JSON.parse(fake.calls.sends[0].body.message.data).cardId, '9');
+  assert.equal(JSON.parse(fake.calls.sends[0].body.message.data).route.cardId, '9');
+});
+
+test('推送载荷（Spec §3）：data 含 kind/key/consoleOrigin/consoleName/title/body/route，不含 token/凭据', async () => {
+  const fake = fakeHuawei();
+  const other = { ...device('b'), origin: 'http://127.0.0.1:4100' };
+  const { dispatcher } = make(fake, [device('a'), other]);
+  const d = nodeDone();
+  await dispatcher.dispatch(d);
+  const byToken = Object.fromEntries(fake.calls.sends.map(s => [s.token, JSON.parse(s.body.message.data)]));
+  const data = byToken[device('a').pushToken];
+  assert.deepEqual(Object.keys(data).sort(), ['body', 'consoleName', 'consoleOrigin', 'key', 'kind', 'route', 'title']);
+  assert.equal(data.kind, d.kind);
+  assert.equal(data.key, d.key);
+  assert.equal(data.consoleOrigin, ORIGIN);
+  assert.equal(data.consoleName, '笔记本');
+  assert.equal(data.title, d.title);
+  assert.deepEqual(data.route, { page: d.click.page, runId: 'r1', ...(d.click.nodeId ? { nodeId: String(d.click.nodeId) } : {}) });
+  assert.equal(byToken[other.pushToken].consoleOrigin, 'http://127.0.0.1:4100', '每台设备带它注册时访问本控制台的地址');
+  const raw = JSON.stringify(fake.calls.sends.map(s => s.body.message.data));
+  assert.ok(!raw.includes('push-token-') && !raw.includes(SECRET) && !raw.includes('access-'));
+});
+
+test('consoleName 缺省取来源地址的主机名，并做清洗截断', async () => {
+  const fake = fakeHuawei();
+  const dispatcher = createPushDispatcher({ huawei, listTargets: () => [device('a')], fetchImpl: fake.fetchImpl, now: fake.now });
+  await dispatcher.dispatch(todo());
+  assert.equal(JSON.parse(fake.calls.sends[0].body.message.data).consoleName, 'laptop.example.com');
 });
 
 test('点击跳转拉起本仓库 App（包名取 capacitor appId），不是臆造包名', async () => {
@@ -172,4 +200,11 @@ test('resolveHuaweiPush：缺凭据返回 null，端点非法回退默认', () =
     assert.equal(cfg.apiBase, 'https://push-api.cloud.huawei.com');
     assert.equal(cfg.appId, 'x');
   } finally { console.warn = warn; }
+});
+
+test('resolveConsoleName：可选显示名，去控制字符并截断，空值为 null', () => {
+  assert.equal(resolveConsoleName(undefined), null);
+  assert.equal(resolveConsoleName('   '), null);
+  assert.equal(resolveConsoleName(' 笔记本\n '), '笔记本');
+  assert.equal(resolveConsoleName('x'.repeat(80)).length, 60);
 });

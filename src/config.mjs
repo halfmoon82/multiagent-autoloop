@@ -58,6 +58,13 @@ export function resolveHuaweiPush(value) {
   };
 }
 
+// 推送来源显示名（如「笔记本」）：config.json 的 consoleName，可选；去控制字符、限 60 字，缺省 null（分发器回退主机名）。
+export function resolveConsoleName(value) {
+  if (typeof value !== 'string') return null;
+  const name = value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
+  return name || null;
+}
+
 export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
   if (!root) throw new Error('请设置 AGENT_AUTOLOOP_HOME 为试点数据目录');
   const file = path.join(root, 'config.json');
@@ -95,5 +102,6 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
     projectsRoot,
     projectRoots,
     huaweiPush: resolveHuaweiPush(config.huaweiPush),
+    consoleName: resolveConsoleName(config.consoleName),
   };
 }
