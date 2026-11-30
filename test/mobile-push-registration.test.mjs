@@ -7,6 +7,7 @@ import { createPushRegistration, PUSH_TOKEN_PATH, PUSH_PLATFORM } from '../mobil
 const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
 const A = 'https://a.example.com';
 const B = 'https://b.example.com';
+const isOrigin = (url, origin) => new URL(url).origin === origin;
 
 function makeWin() {
   const handlers = new Map();
@@ -71,8 +72,8 @@ test('拿到 push token 后向每个已绑定控制台上传，用各自设备�
     assert.equal(call.method, 'POST');
     assert.deepEqual(call.body, { token: 'hms-token-0001', platform: PUSH_PLATFORM });
   }
-  assert.equal(calls.find(c => c.url.startsWith(A)).headers['x-device-token'], 'dev-a');
-  assert.equal(calls.find(c => c.url.startsWith(B)).headers['x-device-token'], 'dev-b');
+  assert.equal(calls.find(c => isOrigin(c.url, A)).headers['x-device-token'], 'dev-a');
+  assert.equal(calls.find(c => isOrigin(c.url, B)).headers['x-device-token'], 'dev-b');
 });
 
 test('没有设备令牌（未绑定）的控制台不上传', async () => {
@@ -112,7 +113,7 @@ test('新增控制台后 sync 只补传新控制台', async () => {
 
 test('上传失败按退避重试，不抛出，成功后不再排重试', async () => {
   let failB = 2;
-  const fetchImpl = makeFetch(({ url }) => (url.startsWith(B) && failB-- > 0 ? new Error('network') : { status: 200 }));
+  const fetchImpl = makeFetch(({ url }) => (isOrigin(url, B) && failB-- > 0 ? new Error('network') : { status: 200 }));
   const s = setup({ fetchImpl });
   s.reg.start();
   s.win.emit('autoloop:push-token', { token: 'hms-token-0001' });
@@ -125,9 +126,9 @@ test('上传失败按退避重试，不抛出，成功后不再排重试', async
   await s.timers.fire();
   await s.reg.idle();
   assert.equal(s.timers.pending().length, 0);
-  const toB = fetchImpl.calls.filter(c => c.url.startsWith(B));
+  const toB = fetchImpl.calls.filter(c => isOrigin(c.url, B));
   assert.equal(toB.length, 3);
-  assert.equal(fetchImpl.calls.filter(c => c.url.startsWith(A)).length, 1, '已成功的控制台不重传');
+  assert.equal(fetchImpl.calls.filter(c => isOrigin(c.url, A)).length, 1, '已成功的控制台不重传');
 });
 
 test('5xx 视为可重试失败', async () => {
@@ -143,14 +144,14 @@ test('5xx 视为可重试失败', async () => {
 });
 
 test('401/403：该控制台不再重试，通知上层并尝试注销', async () => {
-  const fetchImpl = makeFetch(({ url, init }) => (url.startsWith(A) ? { status: 401 } : { status: 200 }));
+  const fetchImpl = makeFetch(({ url, init }) => (isOrigin(url, A) ? { status: 401 } : { status: 200 }));
   const s = setup({ fetchImpl });
   s.reg.start();
   s.win.emit('autoloop:push-token', { token: 'hms-token-0001' });
   await s.reg.idle();
   assert.deepEqual(s.unauthorized, [A]);
   assert.equal(s.timers.pending().length, 0);
-  assert.ok(fetchImpl.calls.some(c => c.url.startsWith(A) && c.method === 'DELETE'));
+  assert.ok(fetchImpl.calls.some(c => isOrigin(c.url, A) && c.method === 'DELETE'));
 });
 
 test('解绑某控制台只向它发 DELETE，并忘记其登记记录；失败被吞掉', async () => {
