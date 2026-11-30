@@ -4,7 +4,7 @@
 // 全部落在 docs/** 或根目录 Markdown 才预授权；任何一步取不到证据都 fail closed（维持主人决策卡）。
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { GIT_HARDENING, sanitizedGitEnv } from './git-safe.mjs';
+import { hardenedGitArgs, sanitizedGitEnv } from './git-safe.mjs';
 
 const execFileAsync = promisify(execFile);
 const PROTECTED = new Set(['main', 'master']);
@@ -13,7 +13,7 @@ const SEGMENT = '(?!\\.\\.(?:\\/|$))[^/\\\\]+';
 export const DOCS_ONLY_PATTERN = new RegExp(`^(?:docs\\/(?:${SEGMENT}\\/)*${SEGMENT}|[^/\\\\]+\\.md)$`);
 
 const defaultExec = async (cwd, args) => {
-  const { stdout } = await execFileAsync('git', [...GIT_HARDENING, ...args], {
+  const { stdout } = await execFileAsync('git', hardenedGitArgs(args), {
     cwd, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024,
     env: sanitizedGitEnv(process.env), windowsHide: true,
   });
@@ -21,12 +21,13 @@ const defaultExec = async (cwd, args) => {
 };
 
 const lines = output => String(output || '').split('\n').map(line => line.trim()).filter(Boolean);
-// porcelain 行保留原始前导列（XY 状态位）：`XY <path>`，重命名是 `XY old -> new`，取新路径。
+// porcelain 行保留原始前导列（XY 状态位）：`XY <path>`；重命名是 `XY old -> new`，新旧路径都算改动
+// （`git mv src/x docs/x` 只查新路径会把「从 main 删除代码」当 docs-only 放行，审阅 P3-1）。
 const porcelainLines = output => String(output || '').split('\n').filter(line => line.trim());
-const porcelainPath = line => {
+const porcelainPaths = line => {
   const body = line.slice(3);
   const arrow = body.indexOf(' -> ');
-  return (arrow === -1 ? body : body.slice(arrow + 4)).replace(/^"|"$/g, '');
+  return (arrow === -1 ? [body] : [body.slice(0, arrow), body.slice(arrow + 4)]).map(file => file.replace(/^"|"$/g, ''));
 };
 
 export async function verifyDocsOnlyPush({ cwd, targets, execGit = defaultExec } = {}) {
@@ -36,10 +37,13 @@ export async function verifyDocsOnlyPush({ cwd, targets, execGit = defaultExec }
   for (const branch of targets) {
     try {
       // 本地分支不存在 / 没有 origin 跟踪引用 / 非 git 仓库：execGit 抛错 → fail closed。
-      for (const file of lines(await execGit(cwd, ['diff', '--name-only', `origin/${branch}...${branch}`]))) changed.add(file);
+      // --no-renames：重命名按 删除旧路径 + 新增新路径 列出，旧路径（可能是代码）同样参与判定。
+      for (const file of lines(await execGit(cwd, ['diff', '--name-only', '--no-renames', `origin/${branch}...${branch}`]))) changed.add(file);
       // 未提交改动（不含未跟踪文件：untracked 不会被 commit 链条带进推送，除非显式 add——
       // 显式 add 后进入 index，仍会出现在 porcelain 里）。
-      for (const line of porcelainLines(await execGit(cwd, ['status', '--porcelain', '--untracked-files=no']))) changed.add(porcelainPath(line));
+      for (const line of porcelainLines(await execGit(cwd, ['status', '--porcelain', '--untracked-files=no']))) {
+        for (const file of porcelainPaths(line)) changed.add(file);
+      }
     } catch { return false; }
   }
   for (const file of changed) if (!DOCS_ONLY_PATTERN.test(file)) return false;

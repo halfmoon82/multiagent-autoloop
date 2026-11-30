@@ -67,3 +67,13 @@ test('DOCS_ONLY_PATTERN：docs/** 与根目录 Markdown，不含子目录 Markdo
   for (const ok of ['docs/a.md', 'docs/dag-plans/p.json', 'docs/design/x.html', 'README.md', 'AGENTS.md']) assert.ok(DOCS_ONLY_PATTERN.test(ok), ok);
   for (const no of ['src/server.mjs', 'public/app.mjs', 'docs/../src/x', 'sub/README.md', 'package.json', 'docs2/a.md']) assert.ok(!DOCS_ONLY_PATTERN.test(no), no);
 });
+
+test('P3-1 rename 双向核查：代码文件改名进 docs/ 不算 docs-only（旧路径参与判定）', async () => {
+  const cwd = repo();
+  git(cwd, ['mv', 'code.mjs', 'docs/code.mjs']);
+  git(cwd, ['commit', '-m', 'rename into docs']);
+  assert.equal(await verifyDocsOnlyPush({ cwd, targets: ['main'] }), false, 'committed rename：旧路径 code.mjs 被删除，不放行');
+  const dirty = repo();
+  git(dirty, ['mv', 'code.mjs', 'docs/code.mjs']); // 未提交的 rename（在 index 里）
+  assert.equal(await verifyDocsOnlyPush({ cwd: dirty, targets: ['main'] }), false, 'porcelain rename：新旧路径都核查');
+});

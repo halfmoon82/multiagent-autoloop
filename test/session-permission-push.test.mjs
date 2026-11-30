@@ -2,7 +2,7 @@
 // 各项目反复向主人弹推送决策卡）；受保护分支推送带 pushTargets 标记，供控制面做文档级小修核验。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { analyzeCommand, decideByKind } from '../src/session-permission.mjs';
@@ -64,4 +64,66 @@ test('混合命令不做部分放行：main + tag 一起推时不带落盘标记
   const both = analyzeCommand('git push origin main && git push origin master 2>&1');
   assert.equal(both.ask, true);
   assert.deepEqual(both.pushTargets, ['main', 'master'], '都是受保护分支时取并集，逐一核验');
+});
+
+// ---- 独立审阅返工（2026-11-30）：预授权门禁的三个绕过面 ----
+test('P1-1 mutating 链条剥标记：add/commit/merge/stash 等段出现在 push 前一律维持决策卡', () => {
+  for (const command of [
+    'git add -A && git commit -m x && git push origin main',
+    'git commit -am x && git push origin main',
+    'git merge feat/code && git push origin main',
+    'git stash pop && git push origin main',
+    'git cherry-pick abc123 && git push origin main',
+    'git pull origin feat/code && git push origin main',
+    'git rebase origin/main && git push origin main',
+    'git checkout main && git push origin main',
+  ]) {
+    const result = analyzeCommand(command);
+    assert.equal(result.ask, true, command);
+    assert.equal(result.pushTargets, undefined, `${command} 不得带落盘标记`);
+  }
+  // §10 落盘真实链形态不受影响：pull 只从 origin 拉受保护分支本身
+  for (const command of [
+    'git pull --rebase origin main && git push origin main',
+    'git pull origin main && git push origin main 2>&1 | tail -1',
+    'git fetch origin main && git push origin main',
+    'git status --short && git push origin main',
+  ]) {
+    const result = analyzeCommand(command);
+    assert.equal(result.ask, true, command);
+    assert.deepEqual(result.pushTargets, ['main'], `${command} 应保留落盘标记`);
+  }
+});
+
+test('P1-2 refspec src 必须与 dst 同名：HEAD:main / feat:main 维持决策卡', () => {
+  for (const command of ['git push origin HEAD:main', 'git push origin feat/code:main', 'git push origin main~1:main']) {
+    const result = analyzeCommand(command);
+    assert.equal(result.ask, true, command);
+    assert.equal(result.pushTargets, undefined, `${command} 不得带落盘标记`);
+  }
+  const same = analyzeCommand('git push origin main:main');
+  assert.deepEqual(same.pushTargets, ['main'], 'main:main 同名 refspec 保留标记');
+});
+
+test('P2-1 cd 链推出 push 目录并随裁定带出；越出工作区或 -C 覆盖即剥标记', () => {
+  const tracked = analyzeCommand('cd /repo/sub && git push origin main');
+  assert.deepEqual(tracked.pushTargets, ['main']);
+  assert.equal(tracked.pushCwd, '/repo/sub', 'pushCwd 随裁定带出，核验用同一目录');
+  // 分组/子壳括号：cd 作用域静态不可判定，剥标记
+  const grouped = analyzeCommand('(cd /other) && git push origin main');
+  assert.equal(grouped.pushTargets, undefined);
+  // git -C 覆盖仓库：剥标记
+  const dashC = analyzeCommand('git -C /other/repo push origin main');
+  assert.equal(dashC.ask, true);
+  assert.equal(dashC.pushTargets, undefined);
+  // decideByKind：cd 出工作区 → 剥标记；cd 在工作区内 → 核验目录跟随
+  const workspace = mkdtempSync(path.join(tmpdir(), 'perm-ws-'));
+  const inside = path.join(workspace, 'sub');
+  mkdirSync(inside, { recursive: true });
+  const inWs = decideByKind({ kind: 'normal', params: execReq(`cd ${inside} && git push origin main`, workspace), known: null, workspace, writableDir: null });
+  assert.deepEqual(inWs.pushTargets, ['main']);
+  assert.equal(inWs.cwd, inside, '核验目录 = push 实际目录');
+  const outWs = decideByKind({ kind: 'normal', params: execReq('cd /tmp && git push origin main', workspace), known: null, workspace, writableDir: null });
+  assert.equal(outWs.ask, true);
+  assert.equal(outWs.pushTargets, undefined, 'cd 出工作区不得带落盘标记');
 });
