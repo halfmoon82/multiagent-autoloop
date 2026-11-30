@@ -150,3 +150,26 @@ export function archiveCreatedLabel(iso) {
   const pad = n => String(n).padStart(2, '0');
   return `创建于 ${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
 }
+
+// ---------- 模型名统一显示（与 public/format.mjs 同口径，2026-11-30 主人定：两端一致） ----------
+const MODEL_BRAND = { claude: 'Claude', sonnet: 'Sonnet', opus: 'Opus', haiku: 'Haiku', glm: 'GLM', deepseek: 'DeepSeek', kimi: 'Kimi', gpt: 'GPT', flash: 'Flash', pro: 'Pro', free: 'Free', coding: 'Coding', for: 'for', lite: 'Lite', mini: 'Mini' };
+const MODEL_STATUS = new Set(['未配置', '未上报', '模型待选择', '未识别', '平台默认', '默认', '—', '']);
+export function formatModel(id) {
+  const raw = String(id ?? '').trim();
+  if (MODEL_STATUS.has(raw)) return raw || '未配置';
+  const out = [];
+  let nums = [];
+  const flush = () => { if (nums.length) { out.push(nums.join('.')); nums = []; } };
+  for (const part of raw.split(/[-_\s]+/).filter(Boolean)) {
+    if (/^\d/.test(part)) { nums.push(part); continue; }
+    flush();
+    out.push(MODEL_BRAND[part.toLowerCase()] ?? (part[0].toUpperCase() + part.slice(1)));
+  }
+  flush();
+  return out.join(' ');
+}
+export function modelDisplay({ actual = '', configured = '' } = {}) {
+  const real = String(actual ?? '').trim();
+  if (real) return `${formatModel(real)}（实采）`;
+  return formatModel(configured);
+}

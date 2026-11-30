@@ -26,6 +26,7 @@ import { refreshUsage } from './chain-usage.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, DagServiceError, withHubUsage, collectHubRuns } from './dag-service.mjs';
 import { isTerminal } from './dag-run.mjs';
+import { attachActualModels, resolveRunModel } from './run-model.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { CardDelegateError, createCardDelegateStore, delegateOpenCard, settleDelegations } from './card-delegate.mjs';
 import { getCardRouting, CardFilterError } from './card-routing.mjs';
@@ -236,6 +237,16 @@ function modelMap(agents = []) {
 // 在途 run 的移动端环摘要补真实执行 Agent/模型/用量：与详情接口同一条 withHubUsage 链路，
 // App 总览卡/DAG 页由此与网页端信息口径一致（2026-11-30 主人定）。已完结 run 不补（不为它们翻 Hub 历史）；
 // Hub 读不到时 fail-open 保留原摘要，界面如实写未上报，列表不 502。
+// DAG 节点轮次附真实执行模型：hub.hubRun = Hub 轮次号，终态永久缓存。
+function withNodeActualModels(config, nodeRuns = []) {
+  return (nodeRuns || []).map(nodeRun => {
+    const hubRun = nodeRun?.hub?.hubRun;
+    if (!Number.isInteger(hubRun)) return nodeRun;
+    const actualModel = resolveRunModel({ root: config.root, runId: hubRun, terminal: !['queued', 'claimed', 'running'].includes(String(nodeRun?.status || '')) });
+    return actualModel ? { ...nodeRun, actualModel } : nodeRun;
+  });
+}
+
 async function enrichActiveDagSummaries(config, runs = []) {
   const active = runs.filter(run => run?.mobileSummary?.ring && !isTerminal(run.status));
   if (!active.length) return runs;
@@ -250,7 +261,7 @@ async function enrichActiveDagSummaries(config, runs = []) {
       const wanted = detail.nodeRuns.map(item => item?.hub?.hubRun).filter(Number.isInteger);
       const hubRuns = wanted.length ? await collectHubRuns(before => hubRequest(config, '/v1/state' + (before == null ? '' : `?before=${before}`)), wanted) : [];
       const full = withHubUsage(detail, hubRuns, models, adapters);
-      enriched.set(String(run.runId), buildDagRing(full.run, full.nodeRuns));
+      enriched.set(String(run.runId), buildDagRing(full.run, withNodeActualModels(config, full.nodeRuns)));
     } catch { /* 单个 run 增强失败不影响列表：保留未上报摘要 */ }
   }
   if (!enriched.size) return runs;
@@ -267,7 +278,7 @@ function invalidateProjectDiscovery(config) {
 }
 
 async function handleApi(config, req, res, url) {
-  if (req.method === 'GET' && url.pathname === '/api/state') return jsonResponse(res, 200, await hubRequest(config, '/v1/state'));
+  if (req.method === 'GET' && url.pathname === '/api/state') { const state = await hubRequest(config, '/v1/state'); return jsonResponse(res, 200, { ...state, runs: attachActualModels({ root: config.root, runs: state?.runs }) }); }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
   if (req.method === 'GET' && url.pathname === '/api/admin/platform-models') {
     let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
@@ -312,7 +323,8 @@ async function handleApi(config, req, res, url) {
     let agentMeta = [];
     try { agentMeta = readRuleOptions(config).agents; } catch { agentMeta = []; }
     const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
-    return jsonResponse(res, 200, withHubUsage(detail, hubRuns, modelMap(agentMeta), adapters));
+    const full = withHubUsage(detail, hubRuns, modelMap(agentMeta), adapters);
+    return jsonResponse(res, 200, { ...full, nodeRuns: withNodeActualModels(config, full.nodeRuns) });
   }
   let sessionMatch;
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/artifacts$/))) return jsonResponse(res, 200, { files: await config.schedulingSessions.listSessionArtifacts(decodeURIComponent(sessionMatch[1])) });
@@ -358,7 +370,12 @@ async function handleApi(config, req, res, url) {
       // 避免把上一轮（或别的签名下）残留当成当前服务端真累计。
       // 节点自己的最近一轮（服务端台账翻遍 Hub 历史，按触发事件 subject=节点 id 归属）；拿不到就剥掉旧值，界面如实写未上报。
       const rounds = usage?.nodesByChain?.get(chain.sourceFile);
-      if (rounds) chain.nodeRounds = rounds;
+      // 节点最近一轮附真实执行模型（执行证据解析；解析不到不带字段，界面按配置显示）
+      if (rounds) chain.nodeRounds = Object.fromEntries(Object.entries(rounds).map(([nodeId, round]) => {
+        if (!round || !Number.isInteger(Number(round.id))) return [nodeId, round];
+        const actualModel = resolveRunModel({ root: config.root, runId: round.id, terminal: !['queued', 'claimed'].includes(String(round.state || '')) });
+        return [nodeId, actualModel ? { ...round, actualModel } : round];
+      }));
       else delete chain.nodeRounds;
       const cumulative = usage?.byChain.get(chain.sourceFile);
       if (cumulative) chain.cumulativeUsage = cumulative;

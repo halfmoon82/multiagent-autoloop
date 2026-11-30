@@ -2,7 +2,7 @@
 // public/views.mjs、public/dag-model.mjs 同一算法的移动端副本（移动端受限静态服务只能加载 mobile/src，
 // 不能直接引用 public/）。两边口径由 test/mobile-dag-ring-parity.test.mjs 用同一份数据逐字比对守住，
 // 改动任一侧都要同步。纯函数：不碰 DOM、不依赖 Node 内置模块；只信 Hub 自报值，缺失如实标注。
-import { projectName } from '../../core/contract.mjs';
+import { projectName , modelDisplay } from '../../core/contract.mjs';
 
 const isNum = value => typeof value === 'number' && Number.isFinite(value);
 const array = value => (Array.isArray(value) ? value : []);
@@ -145,7 +145,7 @@ export function chainNodeExecutors(chain, rules = [], runs = [], allChains = [],
   }
   const out = {};
   for (const [nodeId, round] of Object.entries(latest)) {
-    const entry = { agent: agentNames[round.agent] || round.agent, model: models[round.agent] || '未配置', usage: round.usage, running: round.state === 'claimed' };
+    const entry = { agent: agentNames[round.agent] || round.agent, model: modelDisplay({ actual: round.actualModel, configured: models[round.agent] || '未配置' }), usage: round.usage, running: round.state === 'claimed' };
     const adapter = String(adapters[round.agent] || '');
     if (!round.usage && UNREPORTABLE_USAGE_ADAPTERS.has(adapter)) entry.unreportable = true;
     else if (!round.usage && NO_MODEL_ADAPTERS.has(adapter)) entry.noModel = true;

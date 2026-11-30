@@ -53,3 +53,29 @@ export function ruleLineStatus(line) {
   const next = line?.next ? `下次运行 · ${formatTime(line.next)}` : '';
   return { label: '待命', kind: '', detail: next };
 }
+
+// ---------- 模型名统一显示（2026-11-30 主人定：名称+版本；实采优先，配置兜底并标注） ----------
+// 机械格式化，不认识的段原样首字母大写，绝不编造版本号；状态文案（未配置/未上报等）原样透传。
+const MODEL_BRAND = { claude: 'Claude', sonnet: 'Sonnet', opus: 'Opus', haiku: 'Haiku', glm: 'GLM', deepseek: 'DeepSeek', kimi: 'Kimi', gpt: 'GPT', flash: 'Flash', pro: 'Pro', free: 'Free', coding: 'Coding', for: 'for', lite: 'Lite', mini: 'Mini' };
+const MODEL_STATUS = new Set(['未配置', '未上报', '模型待选择', '未识别', '平台默认', '默认', '—', '']);
+export function formatModel(id) {
+  const raw = String(id ?? '').trim();
+  if (MODEL_STATUS.has(raw)) return raw || '未配置';
+  const out = [];
+  let nums = [];
+  const flush = () => { if (nums.length) { out.push(nums.join('.')); nums = []; } };
+  for (const part of raw.split(/[-_\s]+/).filter(Boolean)) {
+    if (/^\d/.test(part)) { nums.push(part); continue; }
+    flush();
+    out.push(MODEL_BRAND[part.toLowerCase()] ?? (part[0].toUpperCase() + part.slice(1)));
+  }
+  flush();
+  return out.join(' ');
+}
+// 轮次/节点上下文：实采值（执行证据解析）优先并带（实采）标注；只有配置值时格式化显示——
+// 有（实采）标 = 真值，无标 = 配置，一眼区分（真值关系质量与费用归因）。
+export function modelDisplay({ actual = '', configured = '' } = {}) {
+  const real = String(actual ?? '').trim();
+  if (real) return `${formatModel(real)}（实采）`;
+  return formatModel(configured);
+}

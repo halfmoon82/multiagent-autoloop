@@ -1,4 +1,4 @@
-import { formatState, formatTime, formatDateTime, formatElapsed, statusLabel, scheduleLabel, projectName, ruleLineStatus } from './format.mjs';
+import { formatState, formatTime, formatDateTime, formatElapsed, statusLabel, scheduleLabel, projectName, ruleLineStatus , formatModel } from './format.mjs';
 import { splitRunSections, projectForRun, projectForCard, projectActivity, matchesProject, latestChainsByProject, ruleProject, chainUsage, chainNodeExecutors, projectUsageText, usageNotes } from './status-sections.mjs';
 import { buildSerialView, progressOverview } from './progress-view.mjs';
 export function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
@@ -38,7 +38,7 @@ export function renderRules(snapshot, rules, models = {}) {
     const card = el('article', `rule-card${line?.paused ? ' paused' : ''}`); card.dataset.rule = rule.name;
     const top = el('div', 'rule-top'); top.append(el('div', 'rule-name', rule.name), badge(status.label, status.kind));
     const description = el('p', 'rule-description', rule.prompt || '未填写处理说明');
-    const meta = el('div', 'rule-meta'); meta.append(el('span', 'chip', scheduleLabel(rule)), projectChip(rule.cwd), el('span', 'chip', `Agent · ${rule.to}`), el('span', 'chip', `模型 · ${models[rule.to] || '未配置'}`), el('span', 'chip', rule.resume ? '续接会话' : '新会话'));
+    const meta = el('div', 'rule-meta'); meta.append(el('span', 'chip', scheduleLabel(rule)), projectChip(rule.cwd), el('span', 'chip', `Agent · ${rule.to}`), el('span', 'chip', `模型 · ${formatModel(models[rule.to] || '未配置')}`), el('span', 'chip', rule.resume ? '续接会话' : '新会话'));
     if (status.detail) meta.append(el('span', 'chip', status.detail));
     const actions = el('div', 'actions');
     actions.append(button('立即运行', 'run', rule.name, 'secondary', !!line?.paused));
@@ -196,7 +196,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const title = el('div');
   const status = session.statusText || session.status || '未知';
   title.append(
-    el('div', 'run-name', `${session.agent || 'Codex ACP'}${session.model ? ` · ${session.model}` : ''} · ${session.id.slice(0, 8)}`),
+    el('div', 'run-name', `${session.agent || 'Codex ACP'}${session.model ? ` · ${formatModel(session.model)}` : ''} · ${session.id.slice(0, 8)}`),
     el('div', 'row-meta', `${SESSION_KIND_LABELS[session.kind] || '调度'}会话 · ACP · ${session.sessionId || '未识别'} · ${formatTime(session.createdAt)}${session.stopReason ? ` · ${session.stopReason}` : ''}`),
   );
   top.append(title, badge(status, session.status === 'error' ? 'bad' : session.status === 'idle' ? 'good' : ''));

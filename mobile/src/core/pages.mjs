@@ -5,7 +5,7 @@
 import {
   MOBILE_PAGE_TITLES, MOBILE_NAVIGATION, statusLabel, dagStatusLabel, cardStateLabel,
   billingText, projectName, scheduleLabel, ruleStatus, collection, titleOf, formatTokens,
-  runTaskInfo, sameLocalDay, archiveUsageLabel, archiveCreatedLabel, ACTION_LABELS, OVERVIEW_GROUP_EMPTY,
+  runTaskInfo, sameLocalDay, archiveUsageLabel, archiveCreatedLabel, ACTION_LABELS, OVERVIEW_GROUP_EMPTY, modelDisplay,
 } from './contract.mjs';
 import { buildProjectProgress } from '../features/dag-ring/progress.mjs';
 
@@ -285,7 +285,7 @@ export function buildRuns(snapshot) {
       taskNumber: info.taskNumber,
       project, projectLabel: projectName(project),
       agent,
-      model: models[agent] || '未配置',
+      model: modelDisplay({ actual: run?.actualModel, configured: models[agent] || '未配置' }),
       billing: billingText(run),
       attempts: Number(run?.attempts) || 0,
       canStop: ['claimed', 'queued'].includes(stateValue),
