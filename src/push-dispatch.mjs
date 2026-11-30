@@ -7,6 +7,8 @@
 // - 凭据（clientId/secret）、推送 token、access token 不进日志。
 import { clean } from '../mobile/src/features/notifications/index.mjs';
 
+// 点击拉起的 App：与 mobile/app/capacitor.config.json 的 appId、MainActivity 包名一致（测试锁定）。
+export const APP_PACKAGE = 'cool.autoloop.console';
 const REFRESH_MARGIN_MS = 60 * 1000;
 const MAX_PUSHED_KEYS = 2000;
 const SUCCESS_CODE = '80000000';
@@ -68,7 +70,7 @@ export function createPushDispatcher({ huawei, listTargets, fetchImpl = globalTh
       validate_only: false,
       message: {
         notification: { title: clean(descriptor.title).slice(0, 80), body: clean(descriptor.body).slice(0, 200) },
-        android: { notification: { click_action: { type: 1, intent: '#Intent;compo=com.autoloop.app/.MainActivity;end' }, tag: String(descriptor.kind || 'autoloop').slice(0, 40) } },
+        android: { notification: { click_action: { type: 1, intent: `#Intent;compo=${APP_PACKAGE}/.MainActivity;end` }, tag: String(descriptor.kind || 'autoloop').slice(0, 40) } },
         data: JSON.stringify({ kind: String(descriptor.kind || ''), key: String(descriptor.key || '').slice(0, 200), ...route }),
         token: [pushToken],
       },

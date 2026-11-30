@@ -139,6 +139,17 @@ test('推送内容只含白名单清洗后的字段：凭据值与正文不进�
   assert.equal(JSON.parse(fake.calls.sends[0].body.message.data).cardId, '9');
 });
 
+test('点击跳转拉起本仓库 App（包名取 capacitor appId），不是臆造包名', async () => {
+  const { readFileSync } = await import('node:fs');
+  const appId = JSON.parse(readFileSync(new URL('../mobile/app/capacitor.config.json', import.meta.url), 'utf8')).appId;
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  await dispatcher.dispatch(todo());
+  const click = fake.calls.sends[0].body.message.android.notification.click_action;
+  assert.equal(click.type, 1);
+  assert.equal(click.intent, `#Intent;compo=${appId}/.MainActivity;end`);
+});
+
 test('withPush：原通知先走，推送异常不影响原通知；停用时不触发', async () => {
   const seen = [];
   const calls = [];
