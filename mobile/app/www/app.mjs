@@ -439,11 +439,26 @@ function boot() {
     if (e.changedTouches?.length) return { x: e.changedTouches[0].clientX, y: e.changedTouches[0].clientY };
     return { x: e.clientX, y: e.clientY };
   };
+  // 嵌套纵向滚动区守卫（2026-11-30 误触治理）：手势落在自己可滚动的嵌套容器里
+  // （会话转录窗、展开的折叠卡片等）时，那段滚动归容器自己，下拉刷新整段不武装——
+  // 否则容器滚到中段时下拉，.content 仍在顶部，56px 就误触刷新。
+  const inNestedScroller = target => {
+    let el = target instanceof Element ? target : null;
+    while (el && el !== content) {
+      try {
+        const overflowY = getComputedStyle(el).overflowY;
+        if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 2) return true;
+      } catch { /* 测量异常不拦 */ }
+      el = el.parentElement;
+    }
+    return false;
+  };
   const ptrBegin = e => {
     if (!state.canShowMain() || stack.depth > 0) return false;
     if (e.touches && e.touches.length > 1) return false;
     const p = ptrPoint(e);
     if (!p || e.target?.closest?.('input, textarea, [contenteditable="true"], .card-expand, .card-expand-retry')) return false;
+    if (inNestedScroller(e.target)) return false;
     // 不在顶部也先接管：move 会实时重测 atTop，到顶后把滚动量重设掉。
     return pull.start({ x: p.x, y: p.y, t: ptrTime(e), atTop: isAtTop() });
   };

@@ -190,3 +190,31 @@ test('R2-P3 pull/fetch 收紧：裸 pull、跨分支 refspec、fetch 移动本�
   }
   assert.deepEqual(analyzeCommand('git pull origin main:main && git push origin main').pushTargets, ['main'], '同名 refspec 保留');
 });
+
+// ---- 既有缺口（main 遗留，2026-11-30 主人交办）：非 push 子命令的推送路径 ----
+test('git send-pack / push-pack 与 push 同等分析：直推 main 弹卡、feature 放行、强推拒绝', () => {
+  const main = analyzeCommand('git send-pack origin main');
+  assert.equal(main.ask, true, 'send-pack 直推 main 必须弹卡，不得按「非 push 命令」放行');
+  assert.deepEqual(main.pushTargets, ['main'], 'send-pack 与 push 同口径带落盘标记');
+  assert.equal(analyzeCommand('git send-pack --force origin main').allow, false, 'send-pack 强推拒绝');
+  assert.equal(analyzeCommand('git send-pack origin feat/x').allow, true, 'feature 分支放行');
+  const legacy = analyzeCommand('git push-pack origin main');
+  assert.equal(legacy.ask, true, '旧名 push-pack 同口径');
+  // 落盘链形态：pull + send-pack 同样自动放行
+  assert.deepEqual(analyzeCommand('git pull --rebase origin main && git send-pack origin main').pushTargets, ['main']);
+});
+
+test('git -c alias.* 动态别名无法静态审查，一律弹卡（不带落盘标记）', () => {
+  for (const command of [
+    'git -c alias.p=push p origin main',
+    "git -c alias.p='!git push origin main' p",
+    'git -c alias.deploy=send-pack deploy origin main',
+  ]) {
+    const result = analyzeCommand(command);
+    assert.equal(result.allow, false, command);
+    assert.equal(result.ask, true, `${command} 必须弹卡`);
+    assert.equal(result.pushTargets, undefined, `${command} 不得带落盘标记`);
+  }
+  // 非 alias 的 -c 配置不受影响
+  assert.equal(analyzeCommand('git -c core.pager=cat log --oneline').allow, true);
+});

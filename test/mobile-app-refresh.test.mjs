@@ -383,6 +383,51 @@ test('浏览器：下拉刷新出现指示并触发重载；界面版本变化�
   });
   assert.equal(await page.evaluate(() => document.getElementById('pull-refresh-indicator')?.hidden), true, '会话历史滚动不得误触下拉刷新');
 
+  // 2026-11-30 误触治理①：到顶起拉 → 上滑浏览离开顶部 → 折返回顶继续下拉，守卫必须整段解除武装。
+  await page.evaluate(async () => {
+    const surface = document.querySelector('.content');
+    surface.scrollTop = 0;
+    window.__fireTouch('touchstart', 400);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    surface.scrollTop = 260; // 上滑浏览，容器离开顶部
+    window.__fireTouch('touchmove', 300);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    surface.scrollTop = 0;   // 折返回顶
+    window.__fireTouch('touchmove', 480);
+    window.__fireTouch('touchmove', 560);
+    window.__fireTouch('touchend', 560);
+  });
+  assert.equal(await page.evaluate(() => document.getElementById('pull-refresh-indicator')?.hidden), true, '折返回顶的下拉不得误触刷新');
+
+  // 2026-11-30 误触治理②：手势落在可滚动的嵌套容器（会话转录窗/展开卡片同类）里，整段不武装。
+  await page.evaluate(async () => {
+    const surface = document.querySelector('.content');
+    surface.scrollTop = 0;
+    const nested = document.createElement('div');
+    nested.id = 'nested-scroll-fixture';
+    nested.style.cssText = 'height:120px;overflow-y:auto;overscroll-behavior:contain;';
+    const inner = document.createElement('div');
+    inner.style.height = '900px';
+    inner.textContent = '嵌套滚动内容';
+    nested.append(inner);
+    surface.prepend(nested);
+    window.__fireNested = (type, y) => {
+      const t = new Touch({ identifier: 9, target: inner, clientX: 180, clientY: y });
+      const ending = type === 'touchend' || type === 'touchcancel';
+      inner.dispatchEvent(new TouchEvent(type, {
+        bubbles: true, cancelable: true,
+        touches: ending ? [] : [t], targetTouches: ending ? [] : [t], changedTouches: [t],
+      }));
+    };
+    window.__fireNested('touchstart', 400);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    window.__fireNested('touchmove', 480);
+    window.__fireNested('touchmove', 560);
+    window.__fireNested('touchend', 560);
+  });
+  assert.equal(await page.evaluate(() => document.getElementById('pull-refresh-indicator')?.hidden), true, '嵌套滚动容器内的下拉不得误触刷新');
+  await page.evaluate(() => document.getElementById('nested-scroll-fixture')?.remove());
+
   // 已到顶下拉：从顶部起拉、匀速下拉越过阈值 → 指示器出现 → 松手刷新。
   await page.evaluate(() => window.AutoloopNav.selectTab('rules'));
   await page.waitForFunction(() => document.getElementById('app-main')?.dataset.activeTab === 'rules');
@@ -471,4 +516,46 @@ test('浏览器：下拉刷新出现指示并触发重载；界面版本变化�
   page.off('load', trackReload);
 
   assert.deepEqual(errors, []);
+});
+
+// ---------------------------------------------------------------------------
+// 2026-11-30 主人交办：会话区浏览仍易误触——整段手势回访顶部 / 先上滑后下拉 一律不刷新
+// ---------------------------------------------------------------------------
+
+test('下拉手势：到顶起拉后上滑浏览、折返回顶继续下拉也不触发（折返误触根因）', () => {
+  const g = createPullRefreshGesture({ thresholdPx: 56 });
+  assert.equal(g.start({ x: 150, y: 500, t: 0, atTop: true }), true);
+  // 上滑浏览列表：容器离开顶部（慢速，避开惯性守卫，专测折返路径）。
+  assert.equal(g.move({ x: 150, y: 300, atTop: false, t: 400 }).pulling, false);
+  // 折返回顶：此时容器已到顶，但本段手势已定性为浏览，永不进入下拉态。
+  assert.equal(g.move({ x: 150, y: 520, atTop: true, t: 900 }).pulling, false);
+  const r = g.move({ x: 150, y: 580, atTop: true, t: 1200 });
+  assert.equal(r.pulling, false, '离开过顶部的手势折返后不得进入下拉态');
+  assert.equal(r.ready, false);
+  assert.equal(g.end({ x: 150, y: 580, t: 1300 }).fired, false, '折返回顶不得误触刷新');
+});
+
+test('下拉手势：到顶起拉先明确上滑（未离开顶部）再下拉也不触发', () => {
+  const g = createPullRefreshGesture({ thresholdPx: 56, axisLockPx: 8 });
+  assert.equal(g.start({ x: 150, y: 500, t: 0, atTop: true }), true);
+  // 短列表滚不动：上滑 40px 容器仍在顶部，但向上意图已明确。
+  assert.equal(g.move({ x: 150, y: 460, atTop: true, t: 300 }).pulling, false);
+  const r = g.move({ x: 150, y: 590, atTop: true, t: 900 });
+  assert.equal(r.pulling, false, '先上滑后下拉是浏览回访，不是刷新意图');
+  assert.equal(g.end({ x: 150, y: 590, t: 1000 }).fired, false);
+});
+
+test('下拉手势：起拉即下拉、未离开过顶部的正常刷新不受新守卫影响', () => {
+  const g = createPullRefreshGesture({ thresholdPx: 56 });
+  assert.equal(g.start({ x: 150, y: 200, t: 0, atTop: true }), true);
+  assert.equal(g.move({ x: 150, y: 230, atTop: true, t: 200 }).pulling, true);
+  assert.equal(g.move({ x: 150, y: 264, atTop: true, t: 400 }).ready, true);
+  assert.equal(g.end({ x: 150, y: 264, t: 500 }).fired, true);
+});
+
+test('嵌套纵向滚动区守卫：目标在可滚动的嵌套容器内不起拉（会话转录窗/展开卡片）', () => {
+  const app = read('mobile/app/www/app.mjs');
+  assert.match(app, /inNestedScroller|nestedScroll/, 'app.mjs 必须有嵌套滚动区守卫');
+  // 守卫语义接线：ptrBegin 里调用守卫并直接 return false
+  assert.match(app, /closestScrollable|scrollHeight > el\.clientHeight|scrollHeight > node\.clientHeight/, '守卫须实测容器可滚动');
 });
