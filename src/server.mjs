@@ -167,6 +167,13 @@ function checkWrite(req, publicHost = null) {
   if (req.headers['x-console-request'] !== '1') throw new RequestError(403, '缺少控制台请求标记');
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '操作内容必须是 JSON');
 }
+// 本控制台对调用方的 origin（App 以它作多控制台注册表的键）：经 publicHost 进来恒为 https，本机直连按 Host 头。
+function requestOrigin(req, publicHost = null) {
+  const host = String(req.headers.host || '').toLowerCase();
+  const forwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const secure = forwarded === 'https' || (publicHost && host === publicHost);
+  return `${secure ? 'https' : 'http'}://${host}`;
+}
 // 远程访问层必须终结为 HTTPS；本机直连（无转发头）保持不变。
 function requireSecureTransport(req) {
   const forwarded = req.headers['x-forwarded-proto'];
@@ -389,20 +396,21 @@ async function handleApi(config, req, res, url) {
     const device = requireMobileDevice(req, config);
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
     if (handleMobileWrite(req, res, url, { device, config })) return true;
-    // 推送 token 与通知偏好：同一设备授权通道（x-device-token），只作用于调用设备自身。
-    if (url.pathname === '/api/mobile/push-token' || url.pathname === '/api/mobile/notification-prefs') {
+    // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。
+    // POST/DELETE /api/mobile/push-token；GET/PUT /api/mobile/notify-prefs。
+    if (url.pathname === '/api/mobile/push-token' || url.pathname === '/api/mobile/notify-prefs') {
       const deviceToken = req.headers['x-device-token'];
       const isPush = url.pathname === '/api/mobile/push-token';
-      if (req.method === 'GET' && !isPush) return jsonResponse(res, 200, config.deviceAuth.getNotificationPrefs(deviceToken));
-      if (req.method === 'PUT' || (req.method === 'DELETE' && isPush)) {
-        if (req.headers['sec-fetch-site'] === 'cross-site') throw new RequestError(403, '拒绝跨站请求');
-        if (req.method === 'PUT' && req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '内容必须是 JSON');
-        if (req.method === 'DELETE') return jsonResponse(res, 200, { device: config.deviceAuth.clearPushToken(deviceToken) });
-        const pushBody = await readJson(req);
-        if (isPush) return jsonResponse(res, 200, { device: config.deviceAuth.setPushToken(deviceToken, pushBody) });
-        return jsonResponse(res, 200, config.deviceAuth.setNotificationPrefs(deviceToken, pushBody));
-      }
-      throw new RequestError(404, '没有这个控制台地址');
+      const origin = requestOrigin(req, config.publicHost);
+      if (req.method === 'GET' && !isPush) return jsonResponse(res, 200, config.deviceAuth.getNotificationPrefs(deviceToken, { origin }));
+      const write = isPush ? ['POST', 'DELETE'] : ['PUT'];
+      if (!write.includes(req.method)) throw new RequestError(404, '没有这个控制台地址');
+      if (req.headers['sec-fetch-site'] === 'cross-site') throw new RequestError(403, '拒绝跨站请求');
+      if (req.method === 'DELETE') return jsonResponse(res, 200, { device: config.deviceAuth.clearPushToken(deviceToken) });
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '内容必须是 JSON');
+      const pushBody = await readJson(req);
+      if (isPush) return jsonResponse(res, 200, { device: config.deviceAuth.setPushToken(deviceToken, pushBody, { origin }) });
+      return jsonResponse(res, 200, config.deviceAuth.setNotificationPrefs(deviceToken, pushBody, { origin }));
     }
     if (req.method !== 'GET') throw new RequestError(404, '没有这个控制台地址');
     if (url.pathname === '/api/mobile/session') {
@@ -649,7 +657,7 @@ export function createConsoleServer(config, schedulingSessions) {
   server.listSessions = () => schedulingSessions.list();
   // 推送分发器：华为凭据未配置则 enabled=false（整体停用，轮询通知不受影响）；设备×偏好取自同一设备台账。
   server.pushDispatcher = createPushDispatcher({
-    huawei: config.huaweiPush, listTargets: () => deviceAuth.listPushTargets(), log: message => console.error(message),
+    huawei: config.huaweiPush, consoleName: config.consoleName || null, listTargets: () => deviceAuth.listPushTargets(), log: message => console.error(message),
   });
   server.on('close', () => schedulingSessions.dispose?.());
   return server;
