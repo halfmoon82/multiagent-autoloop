@@ -35,6 +35,19 @@ function publicDevice(device) {
   };
 }
 
+// 通知偏好缺省=开启；只认布尔值，脏数据按缺省处理。
+// 落盘口径：master=全局总开关，console=本控制台位（Spec §3：按控制台开关由各控制台各自存储本机位）。
+export function normalizePrefs(value) {
+  const src = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  return { master: src.master !== false, console: src.console !== false };
+}
+// 对外（Spec §3 冻结）：{ master, consoles: { <本控制台 origin>: boolean } }，consoles 恒只含本控制台自身。
+function publicPrefs(prefs, origin) {
+  return { master: prefs.master, consoles: { [origin]: prefs.console } };
+}
+const PUSH_PLATFORMS = ['hms'];
+const PUSH_TOKEN_PATTERN = /^[\x21-\x7e]{8,4096}$/;
+
 // 公开同步状态：normalizeSyncState 返回规范化副本，不暴露任何凭证或原始上游字段。
 function publicSyncState(state) {
   return normalizeSyncState(state);
@@ -159,6 +172,7 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
       if (device.status === 'revoked') return publicDevice(device);
       device.status = 'revoked';
       device.revokedAt = stamp();
+      delete device.push; // 解除授权即失效：推送 token 一并清除，不再接收推送
       record('revoke', { deviceId: device.id, deviceName: device.name, byDevice: actorDeviceId(actor) }, actor.type);
       flush();
       return publicDevice(device);
@@ -225,6 +239,62 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
         record(action, { ...safe, byDevice: device.id }, 'device', result);
         flush();
       } catch (error) { data.audit = prevAudit; throw error; }
+    },
+
+    // 推送 token 注册（Spec §3：{ token, platform: 'hms' }）：绑定到调用设备自身，token 明文只落盘、不进公开结构与审计。
+    // origin 为 App 访问本控制台所用的地址，推送载荷以它作 consoleOrigin，App 据此切到来源控制台。
+    setPushToken(token, { token: pushToken, platform } = {}, { origin = null } = {}) {
+      const device = authorizedByToken(token);
+      if (!device) throw new DeviceAuthError(403, '设备未授权或已解除授权', 'FORBIDDEN');
+      if (!PUSH_PLATFORMS.includes(platform)) throw new DeviceAuthError(400, '不支持的推送通道', 'INVALID_INPUT');
+      if (typeof pushToken !== 'string' || !PUSH_TOKEN_PATTERN.test(pushToken)) throw new DeviceAuthError(400, '推送 token 不合法', 'INVALID_INPUT');
+      // 同一 token 只属于一台设备：重装/换绑后旧设备记录不再重复推送。
+      for (const other of data.devices) if (other !== device && other?.push?.token === pushToken) delete other.push;
+      device.push = { token: pushToken, platform, origin: typeof origin === 'string' && origin ? origin : null, updatedAt: stamp() };
+      record('push.register', { deviceId: device.id, platform }, 'device');
+      flush();
+      return publicDevice(device);
+    },
+
+    clearPushToken(token) {
+      const device = authorizedByToken(token);
+      if (!device) throw new DeviceAuthError(403, '设备未授权或已解除授权', 'FORBIDDEN');
+      if (device.push) {
+        delete device.push;
+        record('push.unregister', { deviceId: device.id }, 'device');
+        flush();
+      }
+      return publicDevice(device);
+    },
+
+    getNotificationPrefs(token, { origin } = {}) {
+      const device = authorizedByToken(token);
+      if (!device) throw new DeviceAuthError(403, '设备未授权或已解除授权', 'FORBIDDEN');
+      return publicPrefs(normalizePrefs(device.prefs), origin);
+    },
+
+    // 局部更新：master 与 consoles[本控制台] 各自可选；consoles 里其他控制台的位不归本机存，忽略。
+    setNotificationPrefs(token, patch = {}, { origin } = {}) {
+      const device = authorizedByToken(token);
+      if (!device) throw new DeviceAuthError(403, '设备未授权或已解除授权', 'FORBIDDEN');
+      const body = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+      if (body.master !== undefined && typeof body.master !== 'boolean') throw new DeviceAuthError(400, '通知偏好 master 必须是布尔值', 'INVALID_INPUT');
+      if (body.consoles !== undefined && (!body.consoles || typeof body.consoles !== 'object' || Array.isArray(body.consoles))) throw new DeviceAuthError(400, '通知偏好 consoles 必须是对象', 'INVALID_INPUT');
+      const own = body.consoles ? body.consoles[origin] : undefined;
+      if (own !== undefined && typeof own !== 'boolean') throw new DeviceAuthError(400, '通知偏好 consoles 的取值必须是布尔值', 'INVALID_INPUT');
+      const prev = normalizePrefs(device.prefs);
+      const next = normalizePrefs({ master: body.master ?? prev.master, console: own ?? prev.console });
+      device.prefs = next;
+      record('push.prefs', { deviceId: device.id, master: next.master, console: next.console }, 'device');
+      flush();
+      return publicPrefs(next, origin);
+    },
+
+    // 推送分发用：仅已授权且登记了 token 的设备，附偏好与来源地址；不含设备访问凭据哈希。
+    listPushTargets() {
+      return data.devices
+        .filter(item => item && item.status === 'authorized' && item.push?.token)
+        .map(item => ({ id: item.id, platform: item.push.platform || 'hms', pushToken: item.push.token, origin: item.push.origin || null, prefs: normalizePrefs(item.prefs) }));
     },
 
     // 其他设备拉取最新一致状态；被解除授权的凭据无法读取。
