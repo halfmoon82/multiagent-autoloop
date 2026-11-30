@@ -7,6 +7,11 @@ const loadViewModel = typeof window === 'undefined'
 
 export { loadViewModel };
 
+import { fetchWithTimeout, consoleTokenKey, createKeyedSecureStorage } from '../shell.mjs';
+
+export const CONSOLE_PREFS_KEY = 'notify-console-prefs';
+const PREFS_PATH = '/api/mobile/notify-prefs';
+
 const str = value => String(value ?? '');
 const CHECK_MS = 1200;
 const REFRESH_MIN_MS = 5000; // 页面钩子触发的刷新节流：各页加载常连发多次，只留一次真请求
@@ -20,27 +25,28 @@ export function mount(ctx, {
   clearTimer = clearInterval,
   checkMs = CHECK_MS,
   now = Date.now,
+  fetchImpl = null,
 } = {}) {
   if (!ctx || !doc || !ctx.hooks) return () => {};
   const root = doc.getElementById('notify-root');
   if (!root) return () => {};
 
-  if (feature) return setup(ctx, doc, win, root, feature, { setTimer, clearTimer, checkMs, now });
+  if (feature) return setup(ctx, doc, win, root, feature, { setTimer, clearTimer, checkMs, now, fetchImpl });
 
   let disposed = false;
   let detach = () => {};
   const loaded = loadViewModel();
   if (loaded && typeof loaded.then === 'function') {
     loaded.then(mod => {
-      if (!disposed && mod) detach = setup(ctx, doc, win, root, mod, { setTimer, clearTimer, checkMs, now });
+      if (!disposed && mod) detach = setup(ctx, doc, win, root, mod, { setTimer, clearTimer, checkMs, now, fetchImpl });
     }).catch(() => {});
   } else if (loaded) {
-    detach = setup(ctx, doc, win, root, loaded, { setTimer, clearTimer, checkMs, now });
+    detach = setup(ctx, doc, win, root, loaded, { setTimer, clearTimer, checkMs, now, fetchImpl });
   }
   return () => { disposed = true; detach(); };
 }
 
-function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now }) {
+function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fetchImpl }) {
   const hooks = ctx.hooks || {};
   const {
     createNotifyBridge, createNotifyPreference,
@@ -61,6 +67,142 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now }) {
   });
 
   let enabled = true;
+
+  // ---- 按控制台偏好：状态存本机（安全存储按键），上报到各控制台，控制台侧过滤推送 ----
+  const prefsStorage = win?.AutoloopSecureStorage && typeof win.AutoloopSecureStorage.get === 'function' && win.AutoloopSecureStorage.get.length > 0
+    ? win.AutoloopSecureStorage : null;
+  const doFetch = fetchWithTimeout(fetchImpl);
+  const consolePrefs = { on: {}, pending: {} }; // on[origin]=false 表示已屏蔽；pending[origin]={master?,on?} 待补报
+  const rows = new Map();                       // origin -> { origin, name, offline, revoked }
+  let listError = false;
+  let lastSaved = JSON.stringify({ on: {}, pending: {} });
+  const persistPrefs = async () => {
+    if (!prefsStorage) return;
+    const text = JSON.stringify(consolePrefs);
+    if (text === lastSaved) return; // 无变化不写安全存储
+    lastSaved = text;
+    try { await prefsStorage.set(CONSOLE_PREFS_KEY, text); } catch { /* 持久化失败仅保留会话内存值 */ }
+  };
+  const loadPrefs = async () => {
+    if (!prefsStorage) return;
+    try {
+      const saved = JSON.parse(await prefsStorage.get(CONSOLE_PREFS_KEY) || 'null');
+      if (saved && typeof saved === 'object') {
+        Object.assign(consolePrefs.on, saved.on && typeof saved.on === 'object' ? saved.on : {}, consolePrefs.on);
+        Object.assign(consolePrefs.pending, saved.pending && typeof saved.pending === 'object' ? saved.pending : {}, consolePrefs.pending);
+      }
+    } catch { /* 读取失败沿用内存值 */ }
+  };
+  const keyedConsoleStorage = () => createKeyedSecureStorage(win?.AutoloopConsoleStorage || win?.Capacitor?.Plugins?.AutoloopSecureStorage || null);
+  const tokenFor = async origin => {
+    const current = typeof hooks.consoles?.current === 'function' ? hooks.consoles.current() : null;
+    const item = consoleItems().find(entry => entry.origin === origin);
+    if ((origin === current || item?.current) && ctx.client?.tokenStore?.get) return ctx.client.tokenStore.get();
+    const keyed = keyedConsoleStorage();
+    return keyed ? keyed.get(consoleTokenKey(origin)) : null;
+  };
+  function consoleItems() {
+    try { const list = hooks.consoles?.list?.(); return Array.isArray(list) ? list : []; } catch { return []; }
+  }
+  // 与控制台通讯：返回 { ok, status, body }；网络失败 ok=false,status=0。
+  const callPrefs = async (origin, method, body) => {
+    const token = await tokenFor(origin);
+    if (!token) return { ok: false, status: 0 };
+    const headers = { accept: 'application/json', 'x-console-request': '1', 'x-device-token': token };
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    try {
+      const response = await doFetch(new URL(PREFS_PATH, origin).toString(), { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      let payload = {};
+      try { payload = await response.json(); } catch { /* 非 JSON */ }
+      return { ok: response.ok, status: response.status, body: payload };
+    } catch { return { ok: false, status: 0 }; }
+  };
+  const isRevoked = result => result.status === 401 || result.status === 403;
+  const consoleOn = origin => consolePrefs.on[origin] !== false;
+  const markRevoked = origin => {
+    const row = rows.get(origin);
+    if (row) row.revoked = true;
+    delete consolePrefs.pending[origin];
+    delete consolePrefs.on[origin];
+  };
+  const inflight = new Set();
+  const flushOne = async origin => {
+    const patch = consolePrefs.pending[origin];
+    if (!patch || inflight.has(origin)) return;
+    inflight.add(origin);
+    try {
+      const body = {};
+      if (patch.master !== undefined) body.master = patch.master;
+      if (patch.on !== undefined) body.consoles = { [new URL(origin).origin]: patch.on };
+      const result = await callPrefs(origin, 'PUT', body);
+      const row = rows.get(origin);
+      if (result.ok) {
+        // 期间又有新改动则保留新的待报值，不被旧响应覆盖
+        const latest = consolePrefs.pending[origin];
+        if (latest === patch) delete consolePrefs.pending[origin];
+        if (row) row.offline = false;
+      } else if (isRevoked(result)) markRevoked(origin);
+      else if (row) row.offline = true; // 失败不打断：暂存，等重连口径补报
+      await persistPrefs();
+    } finally { inflight.delete(origin); }
+  };
+  const flushPending = async () => {
+    const origins = Object.keys(consolePrefs.pending);
+    if (!origins.length) return;
+    await Promise.all(origins.map(flushOne));
+    render();
+  };
+  const queue = (origin, patch) => { consolePrefs.pending[origin] = { ...consolePrefs.pending[origin], ...patch }; };
+
+  let refreshing = null;
+  const refreshConsoles = () => {
+    refreshing = (async () => {
+      await loadPrefs();
+      let items = [];
+      try { listError = false; items = hooks.consoles?.list ? hooks.consoles.list() : []; if (!Array.isArray(items)) items = []; } catch { listError = true; items = []; }
+      const seen = new Set();
+      for (const item of items) {
+        if (!item?.origin) continue;
+        seen.add(item.origin);
+        const row = rows.get(item.origin) || { origin: item.origin, offline: false, revoked: false };
+        row.name = str(item.name || item.origin);
+        row.current = item.current === true;
+        rows.set(item.origin, row);
+      }
+      for (const origin of [...rows.keys()]) if (!seen.has(origin)) rows.delete(origin);
+      render();
+      await Promise.all([...rows.values()].map(async row => {
+        if (consolePrefs.pending[row.origin]) { await flushOne(row.origin); return; }
+        // 数据隔离：挂载/刷新只读当前控制台；其他控制台仅在用户改动或有暂存时才发请求。
+        if (!row.current) return;
+        const result = await callPrefs(row.origin, 'GET');
+        if (result.ok) {
+          row.offline = false;
+          const remote = Object.values(result.body?.consoles || {})[0];
+          if (typeof remote === 'boolean') consolePrefs.on[row.origin] = remote;
+        } else if (isRevoked(result)) markRevoked(row.origin);
+        else row.offline = true;
+      }));
+      await persistPrefs();
+      render();
+    })().catch(() => {});
+    return refreshing;
+  };
+  const reportMaster = async value => {
+    for (const row of rows.values()) if (!row.revoked) queue(row.origin, { master: value });
+    await persistPrefs();
+    await flushPending();
+  };
+  const toggleConsole = async origin => {
+    if (!enabled) return;
+    const value = !consoleOn(origin);
+    consolePrefs.on[origin] = value;
+    queue(origin, { on: value });
+    render();
+    await persistPrefs();
+    await flushOne(origin);
+    render();
+  };
   void preference.get().then(value => { enabled = value !== false; render(); }).catch(() => {});
 
   // 解锁且安全连上才启动常驻服务；断线、未绑定或关闭偏好都停服，401 由 refresh 单独处理。
@@ -111,6 +253,12 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now }) {
   };
 
   // 设置开关：偏好存安全存储（带 key 的接口），切换后立刻同步常驻服务状态。
+  function node(tag, className, text) {
+    const el = doc.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text; // 上游文本一律 textContent
+    return el;
+  }
   function render() {
     const toggle = doc.createElement('button');
     toggle.setAttribute('type', 'button');
@@ -120,10 +268,37 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now }) {
       enabled = await preference.set(!enabled);
       await syncService();
       render();
+      await reportMaster(enabled);
     });
-    root.replaceChildren(toggle);
+    const visible = [...rows.values()].filter(row => !row.revoked);
+    const list = node('div', 'notify-consoles');
+    list.setAttribute('aria-label', '按控制台');
+    if (listError) list.appendChild(node('p', 'notify-hint', '读取控制台列表失败，请稍后重试'));
+    for (const row of visible) {
+      const muted = !consoleOn(row.origin);
+      const item = node('div', 'notify-console-row');
+      const meta = node('div', 'notify-console-meta');
+      meta.appendChild(node('div', 'notify-console-name', row.name));
+      const status = !enabled ? '已被总开关停用' : muted ? '已屏蔽该控制台推送' : row.offline ? '离线，恢复后生效' : '推送中';
+      meta.appendChild(node('div', 'notify-console-sub', `${row.origin} · ${status}`));
+      if (enabled && muted && row.offline) meta.appendChild(node('div', 'notify-console-sub', '离线，恢复后生效'));
+      const sw = doc.createElement('button');
+      sw.className = enabled ? 'notify-sw' : 'notify-sw disabled';
+      sw.setAttribute('type', 'button');
+      sw.setAttribute('aria-pressed', String(!muted));
+      sw.setAttribute('aria-label', `屏蔽或恢复 ${row.name} 的通知`);
+      sw.setAttribute('data-origin', row.origin);
+      if (!enabled) { sw.setAttribute('disabled', ''); sw.setAttribute('aria-disabled', 'true'); }
+      sw.addEventListener('click', () => toggleConsole(row.origin));
+      item.appendChild(meta);
+      item.appendChild(sw);
+      list.appendChild(item);
+    }
+    root.replaceChildren(toggle, list);
   }
   render();
+  void refreshConsoles();
+  const unsubscribe = typeof hooks.consoles?.subscribe === 'function' ? hooks.consoles.subscribe(() => { void refreshConsoles(); }) : null;
 
   controller.registerReply(win, REPLY_CALLBACK_NAME);
   // 点击系统通知拉起 App：热启动由原生回拨 autoloop:notify-open；冷启动时回拨早于页面就绪会丢，
@@ -133,9 +308,17 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now }) {
   win?.addEventListener?.('autoloop:notify-open', onNotifyOpen);
   const launch = F.takeLaunchRoute?.(win);
   if (launch) openRoute(launch);
-  const handle = setTimer(() => syncService(), checkMs);
+  // 定时检查顺带：控制台集合变化（单控制台模式绑定后才出现）即重读；有暂存则补报。
+  const signature = () => { try { return JSON.stringify((hooks.consoles?.list?.() || []).map(item => item?.origin)); } catch { return 'error'; } };
+  let lastSignature = signature();
+  const handle = setTimer(() => {
+    const next = signature();
+    if (next !== lastSignature) { lastSignature = next; void refreshConsoles(); } else void flushPending();
+    return syncService();
+  }, checkMs);
   return () => {
     clearTimer(handle);
+    try { if (typeof unsubscribe === 'function') unsubscribe(); } catch { /* 退订失败不影响卸载 */ }
     controller.unregisterReply(win, REPLY_CALLBACK_NAME);
     win?.removeEventListener?.('autoloop:notify-open', onNotifyOpen);
     controller.stop();
