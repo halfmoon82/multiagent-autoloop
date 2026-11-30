@@ -439,12 +439,28 @@ function boot() {
     if (e.changedTouches?.length) return { x: e.changedTouches[0].clientX, y: e.changedTouches[0].clientY };
     return { x: e.clientX, y: e.clientY };
   };
+  // 嵌套纵向滚动区守卫（2026-11-30 误触治理）：手势落在自己可滚动的嵌套容器里
+  // （会话转录窗、展开的折叠卡片等）时，那段滚动归容器自己，下拉刷新整段不武装——
+  // 否则容器滚到中段时下拉，.content 仍在顶部，56px 就误触刷新。
+  const inNestedScroller = target => {
+    let el = target instanceof Element ? target : null;
+    while (el && el !== content) {
+      try {
+        const overflowY = getComputedStyle(el).overflowY;
+        if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 2) return true;
+      } catch { /* 测量异常不拦 */ }
+      el = el.parentElement;
+    }
+    return false;
+  };
   const ptrBegin = e => {
     if (!state.canShowMain() || stack.depth > 0) return false;
     if (e.touches && e.touches.length > 1) return false;
     const p = ptrPoint(e);
     if (!p || e.target?.closest?.('input, textarea, [contenteditable="true"], .card-expand, .card-expand-retry')) return false;
-    // 不在顶部也先接管：move 会实时重测 atTop，到顶后把滚动量重设掉。
+    if (inNestedScroller(e.target)) return false;
+    // 不在顶部也先接管：move 实时重测 atTop，但起拉未到顶或中途离开顶部即永久解除武装，
+    // 滚动始终交还浏览器（2026-11-30 误触治理后的语义）。
     return pull.start({ x: p.x, y: p.y, t: ptrTime(e), atTop: isAtTop() });
   };
   const ptrPullLabel = () => PULL_REFRESH_TAB_LABELS[activeTab] || '当前页';
@@ -459,6 +475,7 @@ function boot() {
     const p = ptrPoint(e);
     if (!p) return;
     const r = pull.move({ x: p.x, y: p.y, atTop: isAtTop(), t: ptrTime(e) });
+    if (r.disarmed) { ptrHide(); return; } // 已解除武装：收起指示，不冻结在「松开立即刷新」；ptrDragging 保留到松手，维持「拖拽后不当成点击」抑制
     if (!r.pulling) return; // 未到顶：不阻止默认，列表照常滚动（触发失败不阻塞滚动）
     ptrDragging = true;
     if (e.cancelable !== false) e.preventDefault(); // 到顶下拉：挡住原生 overscroll / pointercancel
@@ -493,6 +510,7 @@ function boot() {
     const p = ptrPoint(e);
     if (!p) return;
     const r = pull.move({ x: p.x, y: p.y, atTop: isAtTop(), t: ptrTime(e) });
+    if (r.disarmed) { ptrHide(); return; } // 与 touch 路径一致：解除武装即收起指示
     if (!r.pulling) return;
     ptrDragging = true;
     ptrShow(r.distance, r.ready, false, r.ready ? `松开立即刷新${ptrPullLabel()}` : `下拉刷新${ptrPullLabel()}`);

@@ -15,6 +15,9 @@ const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
 const GIT_GLOBAL_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--super-prefix']);
 const PUSH_OPTION_WITH_VALUE = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
 const PUSH_DENIED_FLAGS = new Set(['--force', '--force-if-includes', '--delete', '--mirror', '--all', '--prune']);
+// 与 push 同等分析的推送子命令：send-pack 是 push 的底层传输命令（旧名 push-pack），
+// refspec 语义一致，直推受保护分支同样弹卡/走落盘核验（main 既有缺口，2026-11-30 补上）。
+const PUSH_LIKE_SUBS = new Set(['push', 'send-pack', 'push-pack']);
 
 export const deny = reason => ({ allow: false, reason });
 export const permit = reason => ({ allow: true, reason });
@@ -149,11 +152,17 @@ function analyzeSegment(tokens, depth) {
   if (command === 'git') {
     let i = 1;
     let repoOverride = false;
+    let inlineAlias = false;
     while (i < list.length && list[i].text.startsWith('-')) {
       if (['-C', '--git-dir', '--work-tree'].includes(list[i].text) || /^--(git-dir|work-tree)=/.test(list[i].text)) repoOverride = true;
+      // -c alias.<名>=<命令> 内联定义别名：后续子命令实际是什么无法静态审查（可能就是 push），fail closed。
+      // git 的 config section 名大小写不敏感（Alias./ALIAS. 同样生效），检测必须 /i。
+      if (list[i].text === '-c' && /^alias\./i.test(list[i + 1]?.text || '')) inlineAlias = true;
+      if (/^-calias\./i.test(list[i].text)) inlineAlias = true;
       i += GIT_GLOBAL_WITH_VALUE.has(list[i].text) ? 2 : 1;
     }
-    if (list[i]?.text === 'push') {
+    if (inlineAlias) return ask('git -c 内联定义别名（alias.*），实际执行的命令无法静态审查，需要主人确认');
+    if (PUSH_LIKE_SUBS.has(list[i]?.text)) {
       const verdict = analyzePush(list.slice(i + 1).map(token => token.text));
       // -C/--git-dir/--work-tree 让 push 落在另一个仓库：证据仓库会与推送仓库错绑（审阅 P2-1），剥标记维持决策卡。
       if (repoOverride && verdict.pushTargets) { const { pushTargets, ...rest } = verdict; return rest; }
@@ -248,7 +257,7 @@ export function analyzeCommand(command, depth = 0) {
     if (head.name === 'pushd' || head.name === 'popd') { dirTainted = true; continue; }
     if (head.name === 'git') {
       if (head.repoOverride) { mutating = true; continue; }
-      if (head.sub === 'push') { pushDirs.push(dirTainted ? '?' : curDir); continue; }
+      if (PUSH_LIKE_SUBS.has(head.sub)) { pushDirs.push(dirTainted ? '?' : curDir); continue; }
       if (head.sub === 'pull') { if (!pullIsSafe(head.args || [])) mutating = true; continue; }
       if (head.sub === 'fetch') { if ((head.args || []).some(arg => arg.includes(':'))) mutating = true; continue; } // fetch refspec 可移动本地分支
       if (!SAFE_GIT.has(head.sub)) mutating = true;
