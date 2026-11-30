@@ -398,9 +398,17 @@ export function renderArchivedSessions(archived = [], discoveredProjects = []) {
 }
 
 
-function countsChips(activity, cardsHere) {
+// 项目用量查找：串行链与 DAG 卡共用同一口径（/api/project-usage 服务端按日聚合）。
+function findProjectUsage(project, projectUsage = []) {
+  const key = projectName(project);
+  return (projectUsage || []).find(item => projectName(item.key || item.project) === key);
+}
+
+function countsChips(activity, cardsHere, today) {
   const chips = el('div', 'row-meta chips-line');
-  const cost = typeof activity.cost === 'number' ? `$${activity.cost.toFixed(2)}` : '未上报';
+  // 今日费用只认 /api/project-usage 的 today（当天完成轮次的服务端聚合）；Hub lines 的 totals.usage
+  // 是规则累计台账，拿它当今日费用会把项目累计冒充今日（2026-11-30 计费口径修复）。
+  const cost = typeof today?.cost === 'number' ? `$${today.cost.toFixed(2)}` : '未上报';
   chips.append(
     el('span', 'chip', `等待重试 ${activity.waiting}`),
     el('span', 'chip', `今日完成 ${activity.doneToday}`),
@@ -429,8 +437,7 @@ function projectUsageChips(project, projectUsage = [], loadError = false) {
     wrap.append(el('span', 'chip', '项目用量读取失败，请刷新重试'));
     return wrap;
   }
-  const key = projectName(project);
-  const found = (projectUsage || []).find(item => projectName(item.key || item.project) === key);
+  const found = findProjectUsage(project, projectUsage);
   wrap.append(
     el('span', 'chip', projectUsageText('项目今日', found?.today)),
     el('span', 'chip', projectUsageText('项目累计', found?.cumulative)),
@@ -442,7 +449,7 @@ function projectUsageChips(project, projectUsage = [], loadError = false) {
 export function projectStatusChips(project, { rules = [], snapshot = {}, projectUsage = [], usageLoadError = false } = {}) {
   const activity = projectActivity(project, rules, snapshot.lines || []);
   const cardsHere = (snapshot.cards || []).filter(card => card.state === 'open' && matchesProject(projectForCard(card, rules), project)).length;
-  return [countsChips(activity, cardsHere), projectUsageChips(project, projectUsage, usageLoadError)];
+  return [countsChips(activity, cardsHere, findProjectUsage(project, projectUsage)?.today), projectUsageChips(project, projectUsage, usageLoadError)];
 }
 
 // 项目任务进度：每行一个项目（串行链或有活动但无链文件）。节点段可点击，展开卡显示节点摘要。
@@ -486,7 +493,7 @@ function renderChainRow(chain, sessions, rules, openCards, lines, allChains = []
 
     const activity = projectActivity(chain.project, rules, lines);
     const cardsHere = openCards.filter(card => matchesProject(projectForCard(card, rules), chain.project)).length;
-    const chips = countsChips(activity, cardsHere);
+    const chips = countsChips(activity, cardsHere, findProjectUsage(chain.project, projectUsage)?.today);
     chips.append(el('span', 'chip chain-usage', chainUsageText(chainUsage(chain, rules, lines, allChains))));
     if (chain.createdAt) chips.append(el('span', 'chip chain-created', `创建于 ${formatDateTime(chain.createdAt)}`));
     main.append(chips);

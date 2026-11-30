@@ -170,10 +170,13 @@ export function defaultNodeId(view) {
 }
 
 // ---------- 费用汇总条：与网页 countsChips + chain-usage/创建于 + projectUsageChips 同口径 ----------
-function countsChips(project, { rules, lines, cards }) {
+function countsChips(project, { rules, lines, cards, projectUsage }) {
   const activity = projectActivity(project, rules, lines);
   const cardsHere = cards.filter(card => card?.state === 'open' && matchesProject(projectForCard(card, rules), project)).length;
-  const cost = typeof activity.cost === 'number' ? `$${activity.cost.toFixed(2)}` : '未上报';
+  // 今日费用只认 /api/project-usage 的 today（与网页 countsChips 同口径，2026-11-30 计费口径修复）；
+  // Hub lines 的 totals.usage 是规则累计台账，不能当今日费用。
+  const found = array(projectUsage).find(item => projectName(item?.key || item?.project) === projectName(project));
+  const cost = typeof found?.today?.cost === 'number' ? `$${found.today.cost.toFixed(2)}` : '未上报';
   return [
     { id: 'waiting', text: `等待重试 ${activity.waiting}` },
     { id: 'done-today', text: `今日完成 ${activity.doneToday}` },
@@ -293,7 +296,7 @@ export function buildProjectProgress(snapshot, { filter = '' } = {}) {
   const projectUsage = array(object(source.projectUsage).projects);
   const usageLoadError = !available['project-usage'];
   const context = { rules, lines, cards };
-  const chipsFor = project => ({ counts: countsChips(project, context), project: projectUsageChips(project, projectUsage, usageLoadError) });
+  const chipsFor = project => ({ counts: countsChips(project, { ...context, projectUsage }), project: projectUsageChips(project, projectUsage, usageLoadError) });
 
   const allChains = array(object(source.serial).chains);
   const chains = latestChainsByProject(allChains);

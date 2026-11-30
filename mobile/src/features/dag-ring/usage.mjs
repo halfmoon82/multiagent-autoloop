@@ -72,7 +72,9 @@ export function projectUsageText(label, usage) {
   return `${label} · 暂无用量${notes}`;
 }
 
-// 一个项目（按 basename 匹配其规则）的当日活动聚合：等待重试 / 今日完成 / 今日费用。
+// 一个项目（按 basename 匹配其规则）的当日活动计数：等待重试 / 今日完成。
+// 注意：tokens/cost 来自 Hub lines 的 totals.usage，是规则【累计】台账，不是今日口径；
+// 「今日费用」一律取 /api/project-usage 的 today（见 progress.mjs countsChips，2026-11-30 计费口径修复）。
 export function projectActivity(cwd, rules = [], lines = []) {
   const target = String(cwd || '').trim();
   const names = new Set(rules.filter(rule => target && matchesProject(rule.cwd, target)).map(rule => rule.name));

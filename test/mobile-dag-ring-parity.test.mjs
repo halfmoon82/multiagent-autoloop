@@ -36,8 +36,10 @@ const STATE = {
 };
 const MODELS = { claude: 'claude-sonnet-5-5' };
 const AGENTS = [{ id: 'claude', name: 'Claude Code', adapter: 'claude' }];
+// 今日 ≠ 累计（2026-11-30 计费口径修复）：「今日费用」chip 必须取 today，不得拿 lines 累计冒充。
 const PROJECT_USAGE = [
-  { key: 'health-service-core', today: { reported: true, cost: 27.39, tokens: 120, input: 100, output: 20 }, cumulative: { reported: true, cost: 27.39, tokens: 199000000, input: 190000000, output: 9000000 } },
+  { key: 'health-service-core', today: { reported: true, cost: 1.55, tokens: 5000, input: 4800, output: 200 }, cumulative: { reported: true, cost: 27.39, tokens: 199000000, input: 190000000, output: 9000000 } },
+  { key: 'console', today: { reported: true, cost: 0.62, tokens: 800, input: 700, output: 100 }, cumulative: { reported: true, cost: 4.5, tokens: 15, input: 10, output: 5 } },
 ];
 const CHAIN = {
   sourceFile: 'health-serial.json', project: '/work/health-service-core', percent: 78, createdAt: '2026-11-16T06:00:00Z',
@@ -178,7 +180,8 @@ test('串行链：节点详情字段与网页一致（标题/状态/节点内进
 test('串行链：费用汇总条（等待重试/今日完成/待处理/今日费用/链累计/创建于 + 项目今日/累计）与网页同口径', () => {
   assert.deepEqual(mobileChips(mobileCard('serial').el), webChips(webSerialRow()));
   const chips = mobileChips(mobileCard('serial').el);
-  assert.ok(chips.includes('今日费用 $27.39'));
+  assert.ok(chips.includes('今日费用 $1.55'), `今日费用取 project-usage 的 today（$1.55），不得显示 lines 累计 $27.39：${JSON.stringify(chips)}`);
+  assert.ok(!chips.includes('今日费用 $27.39'), 'lines totals.usage 是规则累计，冒充今日费用即口径错误');
   assert.ok(chips.includes('链累计 · 199,000,000 Token · $27.39'));
   assert.ok(chips.some(chip => chip.startsWith('创建于 2026/11/16')));
 });
