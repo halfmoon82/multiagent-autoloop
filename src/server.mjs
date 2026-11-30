@@ -234,7 +234,7 @@ function withNodeActualModels(config, nodeRuns = []) {
   return (nodeRuns || []).map(nodeRun => {
     const hubRun = nodeRun?.hub?.hubRun;
     if (!Number.isInteger(hubRun)) return nodeRun;
-    const actualModel = resolveRunModel({ root: config.root, runId: hubRun, terminal: !['claimed', 'running'].includes(String(nodeRun?.status || '')) });
+    const actualModel = resolveRunModel({ root: config.root, runId: hubRun, terminal: !['queued', 'claimed', 'running'].includes(String(nodeRun?.status || '')) });
     return actualModel ? { ...nodeRun, actualModel } : nodeRun;
   });
 }
@@ -365,7 +365,7 @@ async function handleApi(config, req, res, url) {
       // 节点最近一轮附真实执行模型（执行证据解析；解析不到不带字段，界面按配置显示）
       if (rounds) chain.nodeRounds = Object.fromEntries(Object.entries(rounds).map(([nodeId, round]) => {
         if (!round || !Number.isInteger(Number(round.id))) return [nodeId, round];
-        const actualModel = resolveRunModel({ root: config.root, runId: round.id, terminal: String(round.state || '') !== 'claimed' });
+        const actualModel = resolveRunModel({ root: config.root, runId: round.id, terminal: !['queued', 'claimed'].includes(String(round.state || '')) });
         return [nodeId, actualModel ? { ...round, actualModel } : round];
       }));
       else delete chain.nodeRounds;

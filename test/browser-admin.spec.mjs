@@ -74,7 +74,7 @@ try {
   await page.getByRole('switch', { name: '按档位选模型' }).click();
   await page.locator('.pill.on', { hasText: '已开启' }).waitFor();
   await page.getByLabel('调度会话档位').selectOption('heavy');
-  await page.locator('#admin-preview', { hasText: '调度会话 → Codex · k3.1-pro' }).waitFor();
+  await page.locator('#admin-preview', { hasText: '调度会话 → Codex · K3.1 Pro' }).waitFor();
 
   // 校验失败：Gemini 只填一档 → 服务端拒绝并在页面上说明，rules.json 不变
   await page.getByLabel('Gemini CLI 便宜档').fill('gemini-flash');

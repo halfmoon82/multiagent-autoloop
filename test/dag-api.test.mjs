@@ -578,7 +578,7 @@ test('GET /api/dag-runs 列表：在途 run 的移动端摘要补真实执行 Ag
     assert.ok(summary?.ring, '列表带移动端环摘要');
     const nodeA = summary.ring.nodes.find(n => n.id === 'a');
     assert.equal(nodeA.agent, 'claude-tier-heavy', '在途 run 环节点带真实执行 Agent（App 总览卡/DAG 页与网页同口径）');
-    assert.equal(nodeA.model, 'opus', '模型取各执行者自己的配置');
+    assert.equal(nodeA.model, 'Opus', '模型取各执行者自己的配置（统一格式化）');
     assert.match(summary.ring.summary.usageText, /费用 \$0\.50/, 'run 级费用汇总同口径更新');
     const paged = requests.length;
     assert.ok(paged >= 1, '为在途 run 翻过 Hub');

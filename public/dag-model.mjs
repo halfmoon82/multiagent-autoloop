@@ -1,3 +1,4 @@
+import { modelDisplay } from './format.mjs';
 // DAG 前端数据模型：纯函数，输入 GET /api/dag-runs/:id 的详情，输出节点/波次/分段环/用量。
 // 缺失的 Agent、模型、费用一律如实标注，不编造。
 const STATE = {
@@ -97,8 +98,7 @@ export function buildDagNodes(detail) {
       slot: saved.slot ?? latest?.slot ?? null, branch: saved.branch || '', mergeCommit: saved.mergeCommit || '',
       contract: node.contract || {}, summary,
       agent: latest ? (latest.agent || '未上报') : '待派发',
-      model: latest ? (saved.model || latest.model || '未上报') : '模型待选择',
-      actualModel: String(latest?.actualModel || '').trim(),
+      model: latest ? modelDisplay({ actual: latest.actualModel, configured: saved.model || latest.model || '未上报' }) : '模型待选择',
       prUrl: prs.at(-1)?.prUrl || '', usage: { ...sumUsage(mine), unreportable: mine.some(item => item.usageUnreportable), noModel: mine.some(item => item.usageNoModel) }, warnings, lastError: saved.lastError || '', review: reviewResult(mine),
     };
   });

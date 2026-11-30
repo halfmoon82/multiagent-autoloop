@@ -73,3 +73,14 @@ test('formatModel：机械格式化名称+版本，不编造；状态文案透�
   assert.equal(modelDisplay({ configured: 'opus' }), 'Opus', '无实采按配置格式化显示，不加实采标');
   assert.equal(mobileModelDisplay({ actual: 'claude-opus-5-5', configured: 'opus' }), 'Claude Opus 5.5（实采）');
 });
+
+test('在途（queued/claimed）轮次不写入终态缓存：跑完后再解析能拿到实采模型', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'run-model-live-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'worker', 'runs', '201-1');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'stdout-1.log'), '{"type":"system"}\n');
+  assert.equal(resolveRunModel({ root, runId: 201, terminal: false }), null, '在途暂无实采');
+  writeFileSync(path.join(dir, 'stdout-1.log'), '{"type":"system","model":"claude-opus-5-5"}\n');
+  assert.equal(resolveRunModel({ root, runId: 201, terminal: true }), 'claude-opus-5-5', 'queued 不永久缓存 null（P2 回归）');
+});
