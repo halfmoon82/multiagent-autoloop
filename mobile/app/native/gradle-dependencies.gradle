@@ -1,5 +1,8 @@
-// scaffold 一次性声明自写插件所需的 AndroidX 依赖；build-apk.mjs 合并进生成的 android/app/build.gradle。
+// scaffold 一次性声明自写插件所需的 AndroidX / HMS 依赖；build-apk.mjs 合并进生成的 android/app/build.gradle。
+// 华为 Maven 仓库（https://developer.huawei.com/repo/）需在工程 repositories 中声明：build-apk.mjs 不在本节点写范围，见 PR 说明。
+// agconnect-services.json 属凭据，构建期注入，不入库。
 dependencies {
   implementation "androidx.biometric:biometric:1.1.0"
   implementation "androidx.security:security-crypto:1.1.0-alpha06"
+  implementation "com.huawei.hms:push:6.12.0.300"
 }

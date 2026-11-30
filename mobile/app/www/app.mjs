@@ -841,6 +841,7 @@ function boot() {
     reconnector.start();
     render();
     await reconnect();
+    void push?.drain();
   }
   async function selectConsole(origin) {
     if (!hub.enabled) return;
@@ -850,6 +851,8 @@ function boot() {
   async function removeConsole(origin) {
     if (!hub.enabled) return;
     const wasCurrent = origin === hub.registry.current();
+    // 解绑：先趁凭证还在向该控制台注销 push token（失败只丢注销，不挡解绑）。
+    if (push) { try { await push.unregister(origin, await hub.registry.tokenStoreFor(origin).get()); } catch { /* 同上 */ } }
     await hub.registry.removeConsole(origin);
     notifyConsoles();
     // 移除正在使用的控制台：重建页面回到控制台列表（没有剩余时引导添加）；移除其他控制台只刷新列表。
@@ -882,6 +885,47 @@ function boot() {
     isVisible: () => document.visibilityState !== 'hidden',
   });
   attachReconnectLifecycle({ win: window, doc: document, controller: reconnector });
+
+  // ---- 华为推送（app-push-client）----
+  // token 上传每台已绑定控制台、刷新自动重传、解绑注销；点击推送按 consoleOrigin 切到来源控制台。
+  // 推送不可用（无凭据/初始化失败）只在通知偏好旁如实标注，既有轮询通知照常兜底；任何失败都不阻塞启动。
+  let push = null;
+  const pushStatusLine = () => {
+    const root = document.getElementById('notify-root');
+    if (!root?.parentNode) return null;
+    let line = document.getElementById('push-status');
+    if (!line) { line = document.createElement('p'); line.id = 'push-status'; line.className = 'hint'; line.hidden = true; root.after(line); }
+    return line;
+  };
+  const showPushStatus = status => {
+    window.AutoloopPushStatus = status;
+    const line = pushStatusLine();
+    if (!line) return;
+    line.hidden = status.available;
+    line.textContent = status.available ? '' : '系统推送不可用，已使用轮询通知';
+  };
+  if (hub.enabled || window.AutoloopPush) {
+    void Promise.all([import('./src/features/push-registration/index.mjs'), import('./src/features/notifications/index.mjs')]).then(([P, N]) => {
+      if (!hub.enabled) return; // 网页单控制台模式没有按控制台分存的凭证，不登记
+      push = P.attachPushClient({
+        win: window,
+        storage: window.sessionStorage,
+        listConsoles: () => (hub.registry ? hub.registry.list() : []),
+        current: () => hub.registry?.current() ?? null,
+        tokenFor: async origin => { try { return await hub.registry.tokenStoreFor(origin).get(); } catch { return null; } },
+        switchConsole: origin => selectConsole(origin),
+        isReady: () => hub.entered && state.canShowMain(),
+        notice: showToast,
+        openSession: N.openSessionFromNotification,
+        onStatus: showPushStatus,
+        fetchImpl: (url, init) => fetch(url, init),
+      });
+      push.start();
+      showPushStatus(push.registration.status);
+      consoleListeners.add(() => { void push.sync(); });
+      if (hub.entered) void push.drain();
+    }).catch(() => { showPushStatus({ available: false, reason: 'LOAD_FAILED' }); });
+  }
 
   render();
 
