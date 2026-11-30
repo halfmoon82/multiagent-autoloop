@@ -18,5 +18,13 @@
       android:name="cool.autoloop.console.notify.ForegroundService"
       android:exported="false"
       android:foregroundServiceType="dataSync" />
+    <!-- 华为 Push Kit：token 刷新回调。凭据（agconnect-services.json）构建期注入，缺省时桥回报 NO_CREDENTIALS。 -->
+    <service
+      android:name="cool.autoloop.console.push.AutoLoopPushService"
+      android:exported="false">
+      <intent-filter>
+        <action android:name="com.huawei.push.action.MESSAGING_EVENT" />
+      </intent-filter>
+    </service>
   </application>
 </manifest-additions>
