@@ -28,6 +28,7 @@ import { createDagService, DagServiceError, withHubUsage, collectHubRuns } from 
 import { CardDelegateError, createCardDelegateStore, delegateOpenCard, settleDelegations } from './card-delegate.mjs';
 import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
+import { createPushDispatcher } from './push-dispatch.mjs';
 import { handleMobileWrite, redeemPreviewTicket, sendPreviewHtml } from './mobile-write.mjs';
 import { createWhisperTranscriber, audioExtension, parseMultipartAudio, WhisperError, MAX_AUDIO_BYTES } from './whisper-transcribe.mjs';
 
@@ -388,6 +389,21 @@ async function handleApi(config, req, res, url) {
     const device = requireMobileDevice(req, config);
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
     if (handleMobileWrite(req, res, url, { device, config })) return true;
+    // 推送 token 与通知偏好：同一设备授权通道（x-device-token），只作用于调用设备自身。
+    if (url.pathname === '/api/mobile/push-token' || url.pathname === '/api/mobile/notification-prefs') {
+      const deviceToken = req.headers['x-device-token'];
+      const isPush = url.pathname === '/api/mobile/push-token';
+      if (req.method === 'GET' && !isPush) return jsonResponse(res, 200, config.deviceAuth.getNotificationPrefs(deviceToken));
+      if (req.method === 'PUT' || (req.method === 'DELETE' && isPush)) {
+        if (req.headers['sec-fetch-site'] === 'cross-site') throw new RequestError(403, '拒绝跨站请求');
+        if (req.method === 'PUT' && req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '内容必须是 JSON');
+        if (req.method === 'DELETE') return jsonResponse(res, 200, { device: config.deviceAuth.clearPushToken(deviceToken) });
+        const pushBody = await readJson(req);
+        if (isPush) return jsonResponse(res, 200, { device: config.deviceAuth.setPushToken(deviceToken, pushBody) });
+        return jsonResponse(res, 200, config.deviceAuth.setNotificationPrefs(deviceToken, pushBody));
+      }
+      throw new RequestError(404, '没有这个控制台地址');
+    }
     if (req.method !== 'GET') throw new RequestError(404, '没有这个控制台地址');
     if (url.pathname === '/api/mobile/session') {
       return jsonResponse(res, 200, { device, apis: [...MOBILE_API_ALLOWLIST.keys()], secure: true });
@@ -631,6 +647,10 @@ export function createConsoleServer(config, schedulingSessions) {
   });
   // 会话新回复通知的事件源：启动脚本手里只有原始 config，会话管理器只在这里装配，故由 server 暴露只读列表。
   server.listSessions = () => schedulingSessions.list();
+  // 推送分发器：华为凭据未配置则 enabled=false（整体停用，轮询通知不受影响）；设备×偏好取自同一设备台账。
+  server.pushDispatcher = createPushDispatcher({
+    huawei: config.huaweiPush, listTargets: () => deviceAuth.listPushTargets(), log: message => console.error(message),
+  });
   server.on('close', () => schedulingSessions.dispose?.());
   return server;
 }
