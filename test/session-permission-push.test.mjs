@@ -127,3 +127,66 @@ test('P2-1 cd 链推出 push 目录并随裁定带出；越出工作区或 -C �
   assert.equal(outWs.ask, true);
   assert.equal(outWs.pushTargets, undefined, 'cd 出工作区不得带落盘标记');
 });
+
+// ---- 复审 R2 返工：段白名单 / 赋值名检查 / per-push 目录绑定 ----
+test('R2-P1 包装层绕过闭合：sh -c / eval / 脚本 / make 出现即剥标记', () => {
+  for (const command of [
+    "sh -c 'git add -A && git commit -qm x' && git push origin main",
+    "bash -c 'git push origin main'",
+    "eval 'git commit -am x' && git push origin main",
+    'node scripts/land.mjs && git push origin main',
+    'make land && git push origin main',
+    'python3 gen.py && git push origin main',
+  ]) {
+    const result = analyzeCommand(command);
+    assert.equal(result.ask, true, command);
+    assert.equal(result.pushTargets, undefined, `${command} 不得带落盘标记`);
+  }
+  // 无害只读命令白名单内的真实落盘形态保留标记
+  for (const command of [
+    'grep -c "2026-11-29" docs/fix-ledger.jsonl && tail -3 docs/fix-ledger.jsonl && git push origin main',
+    'git pull --rebase origin main 2>&1 | tail -1 && git push origin main 2>&1',
+    'echo done && git push origin main',
+  ]) {
+    assert.deepEqual(analyzeCommand(command).pushTargets, ['main'], command);
+  }
+});
+
+test('R2-P2 GIT_DIR/GIT_WORK_TREE 等赋值与 -C 同效，出现即剥标记', () => {
+  for (const command of [
+    'GIT_DIR=/other/.git git push origin main',
+    'GIT_WORK_TREE=/other git push origin main',
+    'GIT_OBJECT_DIRECTORY=/other/objects git push origin main',
+  ]) {
+    const result = analyzeCommand(command);
+    assert.equal(result.ask, true, command);
+    assert.equal(result.pushTargets, undefined, `${command} 不得带落盘标记`);
+  }
+});
+
+test('R2-P2 per-push 目录绑定：push 之后的 cd 不重绑核验目录；目录不一致剥标记', () => {
+  const trailing = analyzeCommand('git push origin main && cd /repo/sub');
+  assert.deepEqual(trailing.pushTargets, ['main']);
+  assert.equal(trailing.pushCwd ?? null, null, 'push 时目录是调用方 cwd，尾部 cd 不影响');
+  const wrapped = analyzeCommand("git push origin main && bash -c 'cd /repo/sub && git push origin main'");
+  assert.equal(wrapped.pushTargets, undefined, 'bash -c 段直接剥标记（白名单外）');
+  const twoDirs = analyzeCommand('cd /repo/a && git push origin main && cd /repo/b && git push origin main');
+  assert.equal(twoDirs.pushTargets, undefined, '两个 push 绑定目录不一致，剥标记');
+  const sameDir = analyzeCommand('cd /repo/a && git push origin main && git push origin master');
+  assert.deepEqual(sameDir.pushTargets, ['main', 'master']);
+  assert.equal(sameDir.pushCwd, '/repo/a');
+});
+
+test('R2-P3 pull/fetch 收紧：裸 pull、跨分支 refspec、fetch 移动本地分支均剥标记', () => {
+  for (const command of [
+    'git pull && git push origin main',
+    'git pull origin && git push origin main',
+    'git pull origin main:master && git push origin main',
+    'git fetch origin feat/x:main && git push origin main',
+  ]) {
+    const result = analyzeCommand(command);
+    assert.equal(result.ask, true, command);
+    assert.equal(result.pushTargets, undefined, `${command} 不得带落盘标记`);
+  }
+  assert.deepEqual(analyzeCommand('git pull origin main:main && git push origin main').pushTargets, ['main'], '同名 refspec 保留');
+});

@@ -170,19 +170,27 @@ const SAFE_GIT = new Set(['push', 'fetch', 'status', 'diff', 'log', 'show', 'rev
 // pull 只在「只从 origin 拉受保护分支本身」时安全（§10 落盘链 `git pull --rebase origin main && git push origin main`）；
 // `git pull origin feat/x` 会把别的分支并进 main 再推上去，按 mutating 处理。
 const PULL_SAFE_FLAGS = new Set(['--rebase', '--no-rebase', '--ff', '--ff-only', '--no-ff', '--quiet', '-q', '--autostash', '--no-autostash', '--prune', '--no-prune', '--no-tags']);
+// 与 git 安全子命令同现也不会改变「将被推送的本地提交集合」的无害命令（只读/纯输出）。
+// 不在此列的任何命令（sh -c、eval、make、node、python、xargs……）出现即剥落盘标记（审阅 R2-P1）。
+const SAFE_COMMANDS = new Set(['echo', 'printf', 'tail', 'cat', 'head', 'grep', 'wc', 'ls', 'pwd', 'true', ':', 'date', 'test', '[']);
+// 能把 git 指到另一个仓库的环境变量赋值（与 git -C 同效，审阅 R2-P2）。
+const GIT_REPO_ENV = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_OBJECT_DIRECTORY', 'GIT_INDEX_FILE', 'GIT_NAMESPACE']);
 
 // 段首命令识别（剥赋值与 wrapper），供命令级安全扫描用；返回 null 表示空段。
+// 赋值名一并带出：GIT_DIR=… git push 与 git -C 同效（审阅 R2-P2），必须能被扫描看到。
 function segmentHead(tokens) {
   let list = tokens.slice();
-  const stripAssignments = () => { while (list.length && !list[0].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[0].text)) list.shift(); };
+  const assignments = [];
+  const stripAssignments = () => { while (list.length && !list[0].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[0].text)) { assignments.push(list[0].text.slice(0, list[0].text.indexOf('='))); list.shift(); } };
   stripAssignments();
   while (list.length && WRAPPERS.has(path.basename(list[0].text))) {
     list.shift();
-    while (list.length && (list[0].text.startsWith('-') || (!list[0].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[0].text)))) list.shift();
+    while (list.length && list[0].text.startsWith('-')) list.shift();
+    stripAssignments();
   }
   if (!list.length) return null;
   const name = path.basename(list[0].text);
-  if (name !== 'git') return { name, args: list.slice(1).map(token => token.text) };
+  if (name !== 'git') return { name, args: list.slice(1).map(token => token.text), assignments };
   let i = 1;
   let repoOverride = false;
   while (i < list.length && list[i].text.startsWith('-')) {
@@ -191,7 +199,7 @@ function segmentHead(tokens) {
   }
   const sub = list[i]?.text || '';
   const args = list.slice(i + 1).map(token => token.text);
-  return { name, sub, args, repoOverride };
+  return { name, sub, args, repoOverride, assignments };
 }
 
 function pullIsSafe(args) {
@@ -201,11 +209,10 @@ function pullIsSafe(args) {
     if (arg.startsWith('-')) return false; // 带值或未知 flag：不猜，按 mutating
     positional.push(arg);
   }
-  // 位置参数最多「远端 + 受保护分支本身」：git pull / git pull origin / git pull origin main
-  if (positional.length > 2) return false;
-  if (positional.length >= 1 && positional[0] !== 'origin') return false;
-  if (positional.length === 2 && !/^(main|master)(:(main|master))?$/.test(positional[1])) return false;
-  return true;
+  // 只放行显式「origin + 受保护分支本身」（§10 落盘链形态）：裸 pull 依赖 upstream 配置、
+  // 跨分支 refspec（main:master）都可能拉进别的内容，一律按 mutating（审阅 R2-P3）。
+  if (positional.length !== 2 || positional[0] !== 'origin') return false;
+  return /^(main|master)(:\1)?$/.test(positional[1]);
 }
 
 export function analyzeCommand(command, depth = 0) {
@@ -218,27 +225,36 @@ export function analyzeCommand(command, depth = 0) {
     const hit = take(analyzeCommand(match[1] ?? match[2], depth + 1));
     if (hit) return hit;
   }
-  // 命令级安全扫描（审阅 P1-1/P2-1）：mutating git 段、目录切换、分组括号都会让「决策时刻的证据」
-  // 与「push 时刻的实际内容/仓库」脱钩，任一出现即剥标记。
+  // 命令级安全扫描（审阅 P1-1/P2-1，R2 返工）：段**白名单**——只有 git 安全子命令、受控 cd 与
+  // 无害只读命令同现时才保留落盘标记。黑名单不可靠：sh -c/eval/make/node 等任何命令都能在内部
+  // 执行 git 改动（R2-P1），出现即剥标记维持决策卡，宁可多问一次不做猜谜。
   let mutating = false;
-  let pushDir = null;   // cd 链推出的 push 工作目录（绝对路径）；null = 调用方 cwd
-  let dirTainted = false;
+  let curDir = null;      // cd 链推出的当前目录（绝对路径）；null = 调用方 cwd
+  let dirTainted = false; // 目录静态不可判定（相对 cd 无前置、cd -、pushd/popd）
+  const pushDirs = [];    // per-push 绑定：每个 push 段记录**当时**的目录（审阅 R2-P2，尾部 cd 不再重绑）
   const segments = tokenize(text);
   for (const segment of segments) {
     const head = segmentHead(segment);
-    if (head) {
-      if (head.name === 'cd') {
-        const target = head.args?.[0];
-        if (!target || target.startsWith('-')) dirTainted = true;
-        else if (path.isAbsolute(target)) pushDir = path.normalize(target);
-        else if (pushDir && !dirTainted) pushDir = path.normalize(path.join(pushDir, target));
-        else dirTainted = true;
-      } else if (head.name === 'pushd' || head.name === 'popd') dirTainted = true;
-      else if (head.name === 'git' && head.sub !== 'push') {
-        if (head.repoOverride) mutating = true; // 证据仓库与推送仓库可能不同
-        else if (!SAFE_GIT.has(head.sub) && !(head.sub === 'pull' && pullIsSafe(head.args || []))) mutating = true;
-      }
+    if (!head) continue;
+    if ((head.assignments || []).some(name => GIT_REPO_ENV.has(name))) { mutating = true; continue; } // GIT_DIR=… 与 -C 同效
+    if (head.name === 'cd') {
+      const target = head.args?.[0];
+      if (!target || target.startsWith('-')) dirTainted = true;
+      else if (path.isAbsolute(target)) curDir = path.normalize(target);
+      else if (curDir && !dirTainted) curDir = path.normalize(path.join(curDir, target));
+      else dirTainted = true;
+      continue;
     }
+    if (head.name === 'pushd' || head.name === 'popd') { dirTainted = true; continue; }
+    if (head.name === 'git') {
+      if (head.repoOverride) { mutating = true; continue; }
+      if (head.sub === 'push') { pushDirs.push(dirTainted ? '?' : curDir); continue; }
+      if (head.sub === 'pull') { if (!pullIsSafe(head.args || [])) mutating = true; continue; }
+      if (head.sub === 'fetch') { if ((head.args || []).some(arg => arg.includes(':'))) mutating = true; continue; } // fetch refspec 可移动本地分支
+      if (!SAFE_GIT.has(head.sub)) mutating = true;
+      continue;
+    }
+    if (!SAFE_COMMANDS.has(head.name)) mutating = true;
   }
   // 分组/子壳括号会改变 cd 的作用域（(cd x) 不外泄、(...) 内 cd 影响内部），静态跟踪不可靠，剥标记。
   const grouping = /[()]/.test(text.replace(/\$\([^()]*\)|`[^`]*`|'[^']*'|"[^"]*"/g, ''));
@@ -250,10 +266,11 @@ export function analyzeCommand(command, depth = 0) {
   // pushTargets 只在「所有 ask 都是受保护分支直推」时保留并取并集：
   // `git push origin main && git push origin v1.4.0` 这类混合命令若只核验 main，
   // 未核验的 tag/分支会搭车放行——宁可多弹一次卡，不做部分放行。
-  const innerDirs = [...new Set(asks.map(item => item.pushCwd).filter(Boolean))];
-  if (!mutating && !dirTainted && !grouping && innerDirs.length <= 1 && asks.every(item => Array.isArray(item.pushTargets))) {
-    // 嵌套命令（bash -c、$()）自带的 pushCwd 优先；本层 cd 链推出的目录其次；都没有则由调用方 cwd 兜底。
-    return { ...pending, pushTargets: [...new Set(asks.flatMap(item => item.pushTargets))], pushCwd: innerDirs[0] ?? pushDir };
+  const innerDirs = asks.map(item => item.pushCwd).filter(Boolean);
+  const dirs = [...new Set([...pushDirs.filter(dir => dir !== null), ...innerDirs])];
+  const dirBroken = dirs.includes('?') || dirs.length > 1;
+  if (!mutating && !grouping && !dirBroken && asks.every(item => Array.isArray(item.pushTargets))) {
+    return { ...pending, pushTargets: [...new Set(asks.flatMap(item => item.pushTargets))], pushCwd: dirs[0] ?? null };
   }
   const { pushTargets, pushCwd, ...rest } = pending;
   return rest;
