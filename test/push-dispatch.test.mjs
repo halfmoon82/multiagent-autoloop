@@ -1,0 +1,164 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createPushDispatcher, withPush } from '../src/push-dispatch.mjs';
+import { resolveHuaweiPush } from '../src/config.mjs';
+import {
+  buildTodoNotification, buildNodeDoneNotification, buildChainDoneNotification, buildSessionReplyNotification,
+} from '../mobile/src/features/notifications/index.mjs';
+
+const SECRET = 'hw-client-secret-ABCDEFGHIJKLMNOP';
+const huawei = { clientId: 'cid-1', clientSecret: SECRET, appId: 'app-1', tokenUrl: 'https://oauth.fake/token', apiBase: 'https://push.fake' };
+
+// fake 华为 API：记录请求，可编排 OAuth/发送结果。
+function fakeHuawei({ expiresIn = 3600, failTokens = new Set(), rejectFirstSend = false } = {}) {
+  const calls = { oauth: 0, sends: [] };
+  let clock = 1_000_000;
+  let issued = 0;
+  let rejected = false;
+  const fetchImpl = async (url, init) => {
+    if (url === huawei.tokenUrl) {
+      calls.oauth += 1;
+      issued += 1;
+      return { status: 200, json: async () => ({ access_token: `access-${issued}`, expires_in: expiresIn }) };
+    }
+    const body = JSON.parse(init.body);
+    const token = body.message.token[0];
+    calls.sends.push({ url, auth: init.headers.authorization, token, body });
+    if (rejectFirstSend && !rejected) { rejected = true; return { status: 401, json: async () => ({ code: '80200003' }) }; }
+    if (failTokens.has(token)) throw new Error(`network down for ${token}`);
+    return { status: 200, json: async () => ({ code: '80000000', msg: 'Success' }) };
+  };
+  return { fetchImpl, calls, now: () => clock, tick: ms => { clock += ms; } };
+}
+
+const device = (id, prefs = {}) => ({ id, pushToken: `push-token-${id}-xxxxxxxx`, provider: 'huawei', prefs: { global: true, console: true, ...prefs } });
+const todo = (id = 1, createdAt = 't1') => buildTodoNotification({ id, title: '要决策', createdAt, project: '/p/demo' });
+const nodeDone = () => buildNodeDoneNotification({ runId: 'r1', nodeId: 'n1', advanceId: 'a1', outcome: 'done', summary: '完成', project: '/p/demo', detail: { prUrl: 'https://x/pr/1' } });
+const chainDone = () => buildChainDoneNotification({ type: 'dag.chain.complete', runId: 'r1', planName: 'plan', project: '/p/demo' });
+const sessionReply = () => buildSessionReplyNotification({ id: 's1', kind: 'normal', title: '会话', project: '/p/demo', messages: [{ role: 'agent', at: '2026-11-30T00:00:00Z' }] });
+
+function make(fake, devices, extra = {}) {
+  const logs = [];
+  const dispatcher = createPushDispatcher({ huawei, listTargets: () => devices, fetchImpl: fake.fetchImpl, now: fake.now, log: m => logs.push(m), ...extra });
+  return { dispatcher, logs };
+}
+
+test('四类事件 × 多设备：每台符合偏好的设备各收一条', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a'), device('b')]);
+  for (const d of [todo(), nodeDone(), chainDone(), sessionReply()]) {
+    assert.ok(d, '描述构建成功');
+    assert.deepEqual((await dispatcher.dispatch(d)).sort(), ['a', 'b']);
+  }
+  assert.equal(fake.calls.sends.length, 8);
+  const kinds = new Set(fake.calls.sends.map(s => JSON.parse(s.body.message.data).kind));
+  assert.equal(kinds.size, 4);
+});
+
+test('偏好过滤矩阵：全局关/本控制台关的设备不收推送，缺省开启', async () => {
+  const fake = fakeHuawei();
+  const devices = [device('on'), device('globalOff', { global: false }), device('consoleOff', { console: false }), { id: 'noprefs', pushToken: 'push-token-noprefs-xxxx', provider: 'huawei' }];
+  const { dispatcher } = make(fake, devices);
+  assert.deepEqual((await dispatcher.dispatch(todo())).sort(), ['noprefs', 'on']);
+});
+
+test('revision 去重：同 key 只推一次，重开产生新 revision 再推', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  await dispatcher.dispatch(todo(1, 't1'));
+  await dispatcher.dispatch(todo(1, 't1'));
+  assert.equal(fake.calls.sends.length, 1);
+  await dispatcher.dispatch(todo(1, 't2'));
+  assert.equal(fake.calls.sends.length, 2);
+});
+
+test('解绑即停推：设备从目标列表消失后不再收到推送', async () => {
+  const fake = fakeHuawei();
+  let devices = [device('a'), device('b')];
+  const dispatcher = createPushDispatcher({ huawei, listTargets: () => devices, fetchImpl: fake.fetchImpl, now: fake.now });
+  await dispatcher.dispatch(todo(1));
+  devices = [device('b')];
+  const sent = await dispatcher.dispatch(todo(2));
+  assert.deepEqual(sent, ['b']);
+});
+
+test('单设备失败静默隔离：其他设备照推，失败设备下次可重试，日志不含凭据与 token', async () => {
+  const bad = device('bad');
+  const fake = fakeHuawei({ failTokens: new Set([bad.pushToken]) });
+  const { dispatcher, logs } = make(fake, [bad, device('good')]);
+  assert.deepEqual(await dispatcher.dispatch(todo()), ['good']);
+  assert.equal(logs.length, 1);
+  const text = logs.join('\n');
+  assert.ok(!text.includes(SECRET) && !text.includes(bad.pushToken) && !text.includes('access-'), '日志不含凭据/token');
+  fake.calls.sends.length = 0;
+  await dispatcher.dispatch(todo());
+  assert.deepEqual(fake.calls.sends.map(s => s.token), [bad.pushToken], '失败设备重试，成功设备不重复');
+});
+
+test('OAuth token 缓存：未到期复用，到期前提前刷新', async () => {
+  const fake = fakeHuawei({ expiresIn: 3600 });
+  const { dispatcher } = make(fake, [device('a')]);
+  await dispatcher.dispatch(todo(1));
+  await dispatcher.dispatch(todo(2));
+  assert.equal(fake.calls.oauth, 1);
+  fake.tick(3600 * 1000 - 30_000); // 距到期 <60s 提前量
+  await dispatcher.dispatch(todo(3));
+  assert.equal(fake.calls.oauth, 2);
+  assert.equal(fake.calls.sends.at(-1).auth, 'Bearer access-2');
+});
+
+test('并发分发共用一次 OAuth；服务端拒绝 access token 时刷新后重试一次', async () => {
+  const fake = fakeHuawei({ rejectFirstSend: true });
+  const { dispatcher } = make(fake, [device('a'), device('b')]);
+  await dispatcher.dispatch(todo());
+  assert.equal(fake.calls.oauth, 2, '首次 + 被拒后的强制刷新');
+  assert.equal(fake.calls.sends.length, 3);
+});
+
+test('凭据未配置：整体停用，不发任何请求', async () => {
+  const fake = fakeHuawei();
+  const dispatcher = createPushDispatcher({ huawei: null, listTargets: () => [device('a')], fetchImpl: fake.fetchImpl });
+  assert.equal(dispatcher.enabled, false);
+  assert.deepEqual(await dispatcher.dispatch(todo()), []);
+  assert.equal(fake.calls.oauth + fake.calls.sends.length, 0);
+});
+
+test('OAuth 不可达：dispatch 不抛出、日志脱敏', async () => {
+  const logs = [];
+  const dispatcher = createPushDispatcher({ huawei, listTargets: () => [device('a')], fetchImpl: async () => { throw new Error(`connect fail ${SECRET}`); }, log: m => logs.push(m) });
+  assert.deepEqual(await dispatcher.dispatch(todo()), []);
+  assert.ok(!logs.join('\n').includes(SECRET));
+});
+
+test('推送内容只含白名单清洗后的字段：凭据值与正文不进载荷', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  await dispatcher.dispatch(buildTodoNotification({ id: 9, title: 'deploy token=sk-abcdef123456 now', text: '长正文 password=hunter2', createdAt: 't', project: '/p/demo' }));
+  const raw = JSON.stringify(fake.calls.sends[0].body);
+  assert.ok(!raw.includes('sk-abcdef123456') && !raw.includes('hunter2') && !raw.includes('长正文'));
+  assert.equal(JSON.parse(fake.calls.sends[0].body.message.data).cardId, '9');
+});
+
+test('withPush：原通知先走，推送异常不影响原通知；停用时不触发', async () => {
+  const seen = [];
+  const calls = [];
+  const dispatcher = { enabled: true, dispatch: async d => { calls.push(d.key); throw new Error('boom'); } };
+  withPush(d => seen.push(d.key), dispatcher)(todo());
+  await new Promise(r => setImmediate(r));
+  assert.equal(seen.length, 1);
+  assert.equal(calls.length, 1);
+  const off = [];
+  withPush(d => off.push(d.key), { enabled: false, dispatch: async () => assert.fail('不应调用') })(todo());
+  assert.equal(off.length, 1);
+});
+
+test('resolveHuaweiPush：缺凭据返回 null，端点非法回退默认', () => {
+  assert.equal(resolveHuaweiPush(undefined), null);
+  assert.equal(resolveHuaweiPush({ clientId: 'x' }), null);
+  const warn = console.warn; console.warn = () => {};
+  try {
+    const cfg = resolveHuaweiPush({ clientId: 'x', clientSecret: 'y', apiBase: 'http://evil.example.com' });
+    assert.equal(cfg.apiBase, 'https://push-api.cloud.huawei.com');
+    assert.equal(cfg.appId, 'x');
+  } finally { console.warn = warn; }
+});

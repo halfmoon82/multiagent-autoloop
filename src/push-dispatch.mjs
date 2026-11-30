@@ -1,0 +1,140 @@
+// 华为 Push Kit 推送分发器：复用 CardNotifier 产出的通知描述（四类事件：待办/节点完成/整链完成/会话回复），
+// 按设备 × 偏好过滤后调 Push Kit REST API。
+// - 通知内容只取描述里已白名单+凭据清洗过的字段（mobile/src/features/notifications），这里再清洗一次；
+// - 去重键沿用描述的 key（含 revision），每台设备同一 key 只推一次；
+// - 单设备失败静默隔离（脱敏日志），不影响其他设备与主流程；
+// - OAuth client token 缓存，到期前提前刷新，被拒（过期）时刷新后重试一次；
+// - 凭据（clientId/secret）、推送 token、access token 不进日志。
+import { clean } from '../mobile/src/features/notifications/index.mjs';
+
+const REFRESH_MARGIN_MS = 60 * 1000;
+const MAX_PUSHED_KEYS = 2000;
+const SUCCESS_CODE = '80000000';
+// Push Kit：access token 无效/过期。
+const TOKEN_EXPIRED_CODES = new Set(['80200001', '80200003']);
+
+class PushError extends Error {
+  constructor(message, code) { super(message); this.code = code; }
+}
+
+// 日志只输出结构化错误码（oauth-401 / 80300007 / http-500），绝不带原始 message：它可能含 token 或凭据。
+function safeReason(error) {
+  const code = typeof error?.code === 'string' ? error.code : '';
+  return /^[A-Za-z0-9_\-]{1,24}$/.test(code) ? code : 'error';
+}
+
+export function createPushDispatcher({ huawei, listTargets, fetchImpl = globalThis.fetch, log = () => {}, now = Date.now, timeoutMs = 8000 } = {}) {
+  const enabled = Boolean(huawei?.clientId && huawei?.clientSecret && typeof listTargets === 'function' && typeof fetchImpl === 'function');
+  let cached = null; // { value, expiresAt }
+  let inflight = null;
+  const pushed = new Map(); // `${deviceId}|${key}` → true
+  const safeLog = message => { try { log(message); } catch { /* 日志失败不影响分发 */ } };
+
+  async function request(url, init) {
+    const signal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined;
+    const response = await fetchImpl(url, { ...init, signal });
+    let body = null;
+    try { body = await response.json(); } catch { /* 非 JSON 视为空 */ }
+    return { status: response.status, body };
+  }
+
+  async function fetchAccessToken() {
+    const form = new URLSearchParams({ grant_type: 'client_credentials', client_id: huawei.clientId, client_secret: huawei.clientSecret });
+    const { status, body } = await request(huawei.tokenUrl, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form.toString(),
+    });
+    if (status !== 200 || typeof body?.access_token !== 'string' || !body.access_token) throw new PushError('oauth failed', `oauth-${status}`);
+    const ttl = Number(body.expires_in);
+    const lifetime = Number.isFinite(ttl) && ttl > 0 ? ttl * 1000 : 3600 * 1000;
+    cached = { value: body.access_token, expiresAt: now() + lifetime };
+    return cached.value;
+  }
+
+  // 并发调用共用一次刷新；未到期（含提前量）直接复用缓存。
+  async function accessToken(force = false) {
+    if (!force && cached && cached.expiresAt - REFRESH_MARGIN_MS > now()) return cached.value;
+    if (!inflight) inflight = fetchAccessToken().finally(() => { inflight = null; });
+    return inflight;
+  }
+
+  function buildMessage(descriptor, pushToken) {
+    const click = descriptor.click && typeof descriptor.click === 'object' ? descriptor.click : {};
+    // 点击定位只带页面与对象 id，不带任何正文。
+    const route = {};
+    for (const key of ['page', 'cardId', 'runId', 'nodeId', 'sessionId']) {
+      if (click[key] !== undefined && click[key] !== null) route[key] = String(click[key]).slice(0, 120);
+    }
+    return {
+      validate_only: false,
+      message: {
+        notification: { title: clean(descriptor.title).slice(0, 80), body: clean(descriptor.body).slice(0, 200) },
+        android: { notification: { click_action: { type: 1, intent: '#Intent;compo=com.autoloop.app/.MainActivity;end' }, tag: String(descriptor.kind || 'autoloop').slice(0, 40) } },
+        data: JSON.stringify({ kind: String(descriptor.kind || ''), key: String(descriptor.key || '').slice(0, 200), ...route }),
+        token: [pushToken],
+      },
+    };
+  }
+
+  async function sendOnce(target, descriptor, force) {
+    const access = await accessToken(force);
+    const { status, body } = await request(`${huawei.apiBase}/v1/${encodeURIComponent(huawei.appId)}/messages:send`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${access}` },
+      body: JSON.stringify(buildMessage(descriptor, target.pushToken)),
+    });
+    const code = String(body?.code ?? '');
+    if (status === 200 && code === SUCCESS_CODE) return;
+    if (status === 401 || TOKEN_EXPIRED_CODES.has(code)) throw new PushError('token rejected', 'token-rejected');
+    throw new PushError('send failed', code || `http-${status}`);
+  }
+
+  async function sendToDevice(target, descriptor) {
+    try {
+      try { await sendOnce(target, descriptor, false); }
+      catch (error) {
+        if (error?.code !== 'token-rejected') throw error;
+        await sendOnce(target, descriptor, true); // access token 过期：刷新后重试一次
+      }
+      return true;
+    } catch (error) {
+      safeLog(`[push] 设备 ${target.id} 推送失败：${safeReason(error)}`);
+      return false;
+    }
+  }
+
+  function remember(id, key) {
+    pushed.set(`${id}|${key}`, true);
+    if (pushed.size > MAX_PUSHED_KEYS) pushed.delete(pushed.keys().next().value);
+  }
+
+  return {
+    enabled,
+    // 分发一条通知描述；永不抛出。返回已成功推送的设备 id 列表。
+    async dispatch(descriptor) {
+      if (!enabled || !descriptor || typeof descriptor !== 'object' || !descriptor.key) return [];
+      let targets;
+      try { targets = listTargets(); } catch { return []; }
+      const eligible = (Array.isArray(targets) ? targets : []).filter(target => (
+        target && target.pushToken && target.prefs?.global !== false && target.prefs?.console !== false
+        && !pushed.has(`${target.id}|${descriptor.key}`)
+      ));
+      // 先占位去重键（并发重复触发不会双推），失败再释放，允许下次重试。
+      for (const target of eligible) remember(target.id, descriptor.key);
+      const results = await Promise.all(eligible.map(async target => {
+        const ok = await sendToDevice(target, descriptor);
+        if (!ok) pushed.delete(`${target.id}|${descriptor.key}`);
+        return ok ? target.id : null;
+      }));
+      return results.filter(Boolean);
+    },
+  };
+}
+
+// 包装 CardNotifier 的 notify：先走原通知，再 fire-and-forget 推送；推送异常绝不影响原通知。
+export function withPush(notify, dispatcher) {
+  return descriptor => {
+    try { notify?.(descriptor); } finally {
+      if (dispatcher?.enabled) void dispatcher.dispatch(descriptor).catch(() => {});
+    }
+  };
+}

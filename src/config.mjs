@@ -37,6 +37,27 @@ export function resolveProjectsRoot(value) {
   return DEFAULT_PROJECTS_ROOT;
 }
 
+// 华为 Push Kit 凭据：只读运行目录 config.json 的 huaweiPush.{clientId,clientSecret}，缺一则整体停用（返回 null）。
+// 端点可覆盖（测试/私有网关），但必须是 https 或本机 http。
+export function resolveHuaweiPush(value) {
+  if (!value || typeof value !== 'object') return null;
+  const clientId = typeof value.clientId === 'string' ? value.clientId.trim() : '';
+  const clientSecret = typeof value.clientSecret === 'string' ? value.clientSecret.trim() : '';
+  if (!clientId || !clientSecret) return null;
+  const endpoint = (raw, fallback) => {
+    if (typeof raw !== 'string' || !raw) return fallback;
+    try { const u = new URL(raw); if (u.protocol === 'https:' || ['127.0.0.1', 'localhost'].includes(u.hostname)) return raw.replace(/\/$/, ''); } catch { /* 回退默认 */ }
+    console.warn('[config] huaweiPush 端点非法，已回退默认');
+    return fallback;
+  };
+  return {
+    clientId, clientSecret,
+    appId: typeof value.appId === 'string' && value.appId.trim() ? value.appId.trim() : clientId,
+    tokenUrl: endpoint(value.tokenUrl, 'https://oauth-login.cloud.huawei.com/oauth2/v3/token'),
+    apiBase: endpoint(value.apiBase, 'https://push-api.cloud.huawei.com'),
+  };
+}
+
 export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
   if (!root) throw new Error('请设置 AGENT_AUTOLOOP_HOME 为试点数据目录');
   const file = path.join(root, 'config.json');
@@ -73,5 +94,6 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
     },
     projectsRoot,
     projectRoots,
+    huaweiPush: resolveHuaweiPush(config.huaweiPush),
   };
 }

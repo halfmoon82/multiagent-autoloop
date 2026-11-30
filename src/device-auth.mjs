@@ -35,6 +35,14 @@ function publicDevice(device) {
   };
 }
 
+// 通知偏好缺省=开启；只认布尔值，脏数据按缺省处理。
+export function normalizePrefs(value) {
+  const src = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  return { global: src.global !== false, console: src.console !== false };
+}
+const PUSH_PROVIDERS = ['huawei'];
+const PUSH_TOKEN_PATTERN = /^[\x21-\x7e]{8,4096}$/;
+
 // 公开同步状态：normalizeSyncState 返回规范化副本，不暴露任何凭证或原始上游字段。
 function publicSyncState(state) {
   return normalizeSyncState(state);
@@ -159,6 +167,7 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
       if (device.status === 'revoked') return publicDevice(device);
       device.status = 'revoked';
       device.revokedAt = stamp();
+      delete device.push; // 解除授权即失效：推送 token 一并清除，不再接收推送
       record('revoke', { deviceId: device.id, deviceName: device.name, byDevice: actorDeviceId(actor) }, actor.type);
       flush();
       return publicDevice(device);
@@ -225,6 +234,57 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
         record(action, { ...safe, byDevice: device.id }, 'device', result);
         flush();
       } catch (error) { data.audit = prevAudit; throw error; }
+    },
+
+    // 推送 token 注册：绑定到调用设备自身，token 明文只落盘、不进公开结构与审计。
+    setPushToken(token, { pushToken, provider = 'huawei' } = {}) {
+      const device = authorizedByToken(token);
+      if (!device) throw new DeviceAuthError(403, '设备未授权或已解除授权', 'FORBIDDEN');
+      if (!PUSH_PROVIDERS.includes(provider)) throw new DeviceAuthError(400, '不支持的推送通道', 'INVALID_INPUT');
+      if (typeof pushToken !== 'string' || !PUSH_TOKEN_PATTERN.test(pushToken)) throw new DeviceAuthError(400, '推送 token 不合法', 'INVALID_INPUT');
+      // 同一 token 只属于一台设备：重装/换绑后旧设备记录不再重复推送。
+      for (const other of data.devices) if (other !== device && other?.push?.token === pushToken) delete other.push;
+      device.push = { token: pushToken, provider, updatedAt: stamp() };
+      record('push.register', { deviceId: device.id, provider }, 'device');
+      flush();
+      return publicDevice(device);
+    },
+
+    clearPushToken(token) {
+      const device = authorizedByToken(token);
+      if (!device) throw new DeviceAuthError(403, '设备未授权或已解除授权', 'FORBIDDEN');
+      if (device.push) {
+        delete device.push;
+        record('push.unregister', { deviceId: device.id }, 'device');
+        flush();
+      }
+      return publicDevice(device);
+    },
+
+    getNotificationPrefs(token) {
+      const device = authorizedByToken(token);
+      if (!device) throw new DeviceAuthError(403, '设备未授权或已解除授权', 'FORBIDDEN');
+      return normalizePrefs(device.prefs);
+    },
+
+    setNotificationPrefs(token, patch = {}) {
+      const device = authorizedByToken(token);
+      if (!device) throw new DeviceAuthError(403, '设备未授权或已解除授权', 'FORBIDDEN');
+      for (const key of ['global', 'console']) {
+        if (patch?.[key] !== undefined && typeof patch[key] !== 'boolean') throw new DeviceAuthError(400, `通知偏好 ${key} 必须是布尔值`, 'INVALID_INPUT');
+      }
+      const next = normalizePrefs({ ...normalizePrefs(device.prefs), ...(patch || {}) });
+      device.prefs = next;
+      record('push.prefs', { deviceId: device.id, global: next.global, console: next.console }, 'device');
+      flush();
+      return next;
+    },
+
+    // 推送分发用：仅已授权且登记了 token 的设备，附偏好；不含设备访问凭据哈希。
+    listPushTargets() {
+      return data.devices
+        .filter(item => item && item.status === 'authorized' && item.push?.token)
+        .map(item => ({ id: item.id, provider: item.push.provider || 'huawei', pushToken: item.push.token, prefs: normalizePrefs(item.prefs) }));
     },
 
     // 其他设备拉取最新一致状态；被解除授权的凭据无法读取。
