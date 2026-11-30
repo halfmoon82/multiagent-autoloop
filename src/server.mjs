@@ -25,6 +25,8 @@ import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { refreshUsage } from './chain-usage.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, DagServiceError, withHubUsage, collectHubRuns } from './dag-service.mjs';
+import { isTerminal } from './dag-run.mjs';
+import { buildDagRing } from './dag-model.mjs';
 import { CardDelegateError, createCardDelegateStore, delegateOpenCard, settleDelegations } from './card-delegate.mjs';
 import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
@@ -223,6 +225,33 @@ function modelMap(agents = []) {
   return { ...modelLabels(), ...Object.fromEntries(agents.filter(agent => agent.model).map(agent => [agent.id, agent.model])) };
 }
 
+// 在途 run 的移动端环摘要补真实执行 Agent/模型/用量：与详情接口同一条 withHubUsage 链路，
+// App 总览卡/DAG 页由此与网页端信息口径一致（2026-11-30 主人定）。已完结 run 不补（不为它们翻 Hub 历史）；
+// Hub 读不到时 fail-open 保留原摘要，界面如实写未上报，列表不 502。
+async function enrichActiveDagSummaries(config, runs = []) {
+  const active = runs.filter(run => run?.mobileSummary?.ring && !isTerminal(run.status));
+  if (!active.length) return runs;
+  let agentMeta = [];
+  try { agentMeta = readRuleOptions(config).agents; } catch { agentMeta = []; }
+  const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
+  const models = modelMap(agentMeta);
+  const enriched = new Map();
+  for (const run of active) {
+    try {
+      const detail = config.dagService.get(run.runId);
+      const wanted = detail.nodeRuns.map(item => item?.hub?.hubRun).filter(Number.isInteger);
+      const hubRuns = wanted.length ? await collectHubRuns(before => hubRequest(config, '/v1/state' + (before == null ? '' : `?before=${before}`)), wanted) : [];
+      const full = withHubUsage(detail, hubRuns, models, adapters);
+      enriched.set(String(run.runId), buildDagRing(full.run, full.nodeRuns));
+    } catch { /* 单个 run 增强失败不影响列表：保留未上报摘要 */ }
+  }
+  if (!enriched.size) return runs;
+  return runs.map(run => {
+    const ring = enriched.get(String(run?.runId));
+    return ring ? { ...run, mobileSummary: { ...run.mobileSummary, ring, usageText: ring.summary?.usageText ?? run.mobileSummary.usageText } } : run;
+  });
+}
+
 // discoverGitProjects 有 30 秒缓存且不对外提供失效入口；换一个带哨兵根目录的调用会使缓存键失配，
 // 下一次真实调用必然重扫，新建的项目因此立即可见。哨兵目录不存在，扫描无副作用。
 function invalidateProjectDiscovery(config) {
@@ -258,7 +287,7 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, config.cardRouting.status());
   }
   let dagMatch;
-  if (req.method === 'GET' && url.pathname === '/api/dag-runs') return jsonResponse(res, 200, { runs: config.dagService ? config.dagService.list() : [] });
+  if (req.method === 'GET' && url.pathname === '/api/dag-runs') return jsonResponse(res, 200, { runs: config.dagService ? await enrichActiveDagSummaries(config, config.dagService.list()) : [] });
   if (req.method === 'GET' && (url.pathname === '/api/dag-plan' || url.pathname === '/api/dag-preflight')) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
     const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));

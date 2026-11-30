@@ -142,6 +142,30 @@ test('buildDagRingView：DAG 数据缺失显示明确空态，绝不用串行链
   assert.equal(noRing.rings.empty, true);
 });
 
+test('buildDagRingView：已完结 run 收进 archived 折叠（与网页 isTerminal 同口径），不与活跃环混排；归档环仍可选中看详情', () => {
+  const at = (runId, planId, status, createdAt) => {
+    const one = { ...run, runId, planId, status, createdAt };
+    return { ...one, mobileSummary: mobileDagSummaries([one], nodeRuns)[0] };
+  };
+  const live = at('dagrun-live1', 'plan-live', 'claimed', '2026-11-30T09:00:00+08:00');
+  const done = at('dagrun-done1', 'plan-done', 'done', '2026-11-28T09:00:00+08:00');
+  const cancelled = at('dagrun-cancel1', 'plan-cancel', 'cancelled', '2026-11-27T09:00:00+08:00');
+  const blocked = at('dagrun-blocked1', 'plan-blocked', 'blocked_unknown', '2026-11-26T09:00:00+08:00');
+  const view = buildDagRingView({ available: { 'dag-runs': true }, errors: {}, dagRuns: [done, live, cancelled, blocked] });
+  assert.deepEqual(view.rings.items.map(item => item.runId), ['dagrun-live1'], '活跃环只放进行中的 run');
+  assert.deepEqual(view.rings.archived.map(item => item.runId).sort(), ['dagrun-blocked1', 'dagrun-cancel1', 'dagrun-done1'], 'done/cancelled/blocked_unknown 与网页 isTerminal 同口径收进已归档');
+  assert.equal(view.rings.empty, false);
+  // 归档环可选中看只读详情，但不回活跃列表
+  const picked = selectRing(view, view.rings.archived[0].taskId);
+  assert.equal(picked.selected?.runId, view.rings.archived[0].runId, '归档环 selectable');
+  assert.equal(picked.rings.items.length, 1, '选中归档环不污染活跃列表');
+  // 只有归档没有活跃：活跃区空态如实，archived 仍在
+  const onlyDone = buildDagRingView({ available: { 'dag-runs': true }, errors: {}, dagRuns: [done] });
+  assert.equal(onlyDone.rings.items.length, 0);
+  assert.equal(onlyDone.rings.empty, true);
+  assert.equal(onlyDone.rings.archived.length, 1);
+});
+
 test('selectRing：切换选中环只改选中态，节点明细可点击查看契约与证据', () => {
   const view = buildDagRingView({ available: { 'dag-runs': true }, errors: {}, dagRuns: [withSummary] });
   const taskId = view.rings.items[0].taskId;
@@ -399,6 +423,23 @@ test('浏览器：总览活跃环点节点膨出说明、详情跳 DAG 页；已
   assert.equal(await row.locator('.ring-seg').count(), 1, '归档任务同款环');
   await row.locator('.ring-seg').first().dispatchEvent('click');
   await row.locator('[data-ring-detail="node-b"]').waitFor({ timeout: 4000 });
+
+  // DAG 页与网页端同口径（2026-11-30 主人定）：活跃环单独展示，已完结 run 收进「已归档」折叠，
+  // 不再与当前项目详情混排；点开折叠可选中归档环看只读详情。
+  await page.evaluate(() => window.AutoloopNav.selectTab('dag'));
+  await page.locator('#page-dag .dag-ring-card').first().waitFor({ timeout: 4000 });
+  assert.equal(await page.locator('#page-dag .dag-ring-card').count(), 1, 'DAG 页活跃环只放进行中的 run');
+  assert.match(await page.locator('#page-dag .dag-ring-card').first().innerText(), /plan-a/);
+  const dagArchived = page.locator('#page-dag [data-dag-archived]');
+  await dagArchived.waitFor({ timeout: 4000 });
+  assert.equal(await dagArchived.locator('[data-dag-archived-ring]').count(), 1, '已完结 run 收进折叠区');
+  assert.equal(await dagArchived.locator('.dag-archived-body').isHidden(), true, '归档折叠默认收起');
+  await dagArchived.locator('[data-dag-archived-toggle]').click();
+  const dagArchivedRow = dagArchived.locator('[data-dag-archived-ring]').first();
+  assert.match(await dagArchivedRow.innerText(), /plan-b/);
+  await dagArchivedRow.click();
+  await page.waitForFunction(() => document.querySelector('#page-dag .dag-detail-card')?.textContent?.includes('plan-b'), null, { timeout: 4000 });
+  assert.equal(await page.locator('#page-dag .dag-ring-card').count(), 1, '选中归档环不污染活跃列表');
 });
 
 // fix4 回归（2026-11-25）：#316 重写总览时误删 #315 的串行链详情入口与无活跃链空态——

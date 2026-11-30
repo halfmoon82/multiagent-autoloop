@@ -546,6 +546,65 @@ test('GET /api/dag-runs/:id 经假 Hub：首页之外的已完成节点仍带执
   } finally { /* t.server 已在上面关闭 */ }
 });
 
+test('GET /api/dag-runs 列表：在途 run 的移动端摘要补真实执行 Agent/模型/用量（App 与网页详情同一条 withHubUsage 链路）；已完结 run 不补也不翻 Hub', async () => {
+  const http = await import('node:http');
+  const { writeFileSync: write } = await import('node:fs');
+  const t = setup(); await listen(t.server);
+  const all = Array.from({ length: 259 }, (_, i) => ({ id: i + 1, agent: i + 1 === 77 ? 'workbuddy-tier-standard' : i + 1 === 130 ? 'claude-tier-heavy' : 'other', usage: i + 1 === 130 ? { input: 9, output: 1, cost: 0.5 } : null, state: 'done' }));
+  const requests = [];
+  const hub = http.createServer((req, res) => {
+    const before = new URL(req.url, 'http://x').searchParams.get('before');
+    requests.push(before);
+    const pool = before == null ? all : all.filter(run => run.id < Number(before));
+    const runs = pool.slice(-60).reverse();
+    res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ runs, nextBefore: runs.length ? runs.at(-1).id : null }));
+  });
+  await new Promise(resolve => hub.listen(0, '127.0.0.1', resolve));
+  await close(t.server);
+  write(path.join(t.root, 'rules.json'), JSON.stringify({ rules: [], agents: {
+    'workbuddy-tier-standard': { use: 'acp', command: ['x', '--acp', '--model', 'glm-5.3-flash'] },
+    'claude-tier-heavy': { use: 'claude', model: 'opus' },
+  } }));
+  const sessions = { async start() { return { id: 's' }; }, dispose() {} };
+  const dagService = createDagService({ root: t.root, store: t.store });
+  const server = createConsoleServer({ hubUrl: `http://127.0.0.1:${hub.address().port}`, ownerKey: 'owner-secret-zzz', host: '127.0.0.1', root: t.root, rulesFile: path.join(t.root, 'rules.json'), projectRoots: [path.dirname(t.project)], dagService }, sessions);
+  const base = await listen(server);
+  try {
+    const created = await (await post(base, '/api/dag-runs', t.payload())).json();
+    const nodeRun = t.store.createNodeRun(created.runId, { nodeId: 'a', role: 'dev' });
+    t.store.updateRun(nodeRun.runId, { hub: { hubRunId: 1, hubRun: 130 } });
+    const list = await (await fetch(`${base}/api/dag-runs`)).json();
+    const summary = list.runs.find(run => run.runId === created.runId)?.mobileSummary;
+    assert.ok(summary?.ring, '列表带移动端环摘要');
+    const nodeA = summary.ring.nodes.find(n => n.id === 'a');
+    assert.equal(nodeA.agent, 'claude-tier-heavy', '在途 run 环节点带真实执行 Agent（App 总览卡/DAG 页与网页同口径）');
+    assert.equal(nodeA.model, 'opus', '模型取各执行者自己的配置');
+    assert.match(summary.ring.summary.usageText, /费用 \$0\.50/, 'run 级费用汇总同口径更新');
+    const paged = requests.length;
+    assert.ok(paged >= 1, '为在途 run 翻过 Hub');
+    // 已完结 run：不再补（保持未上报），也不再翻 Hub
+    t.store.finishRoot(created.runId, 'done');
+    const after = await (await fetch(`${base}/api/dag-runs`)).json();
+    const doneSummary = after.runs.find(run => run.runId === created.runId)?.mobileSummary;
+    assert.equal(doneSummary.ring.nodes.find(n => n.id === 'a').agent, '未上报', '完结 run 不再做 Hub 增强，如实未上报');
+    assert.equal(requests.length, paged, '完结 run 不再触发 Hub 翻页');
+  } finally { await close(server); await new Promise(resolve => hub.close(resolve)); }
+});
+
+test('GET /api/dag-runs 列表：Hub 不可用时在途 run 摘要 fail-open，保留未上报不 502', async () => {
+  const t = setup(); const url = await listen(t.server); // 默认 hubUrl 指向 127.0.0.1:1（不可达）
+  try {
+    const created = await (await post(url, '/api/dag-runs', t.payload())).json();
+    const nodeRun = t.store.createNodeRun(created.runId, { nodeId: 'a', role: 'dev' });
+    t.store.updateRun(nodeRun.runId, { hub: { hubRunId: 1, hubRun: 5 } });
+    const res = await fetch(`${url}/api/dag-runs`);
+    assert.equal(res.status, 200, 'Hub 挂了列表也不 502');
+    const summary = (await res.json()).runs.find(run => run.runId === created.runId)?.mobileSummary;
+    assert.ok(summary?.ring, '环摘要仍在');
+    assert.equal(summary.ring.nodes.find(n => n.id === 'a').agent, '未上报', '读不到 Hub 如实未上报');
+  } finally { await close(t.server); }
+});
+
 test('Issue #255：NoMoTo 同类漏 design 经 API 在创建前拒绝且无 run', async () => {
   const t = setupNative(); const url = await listen(t.server);
   try {

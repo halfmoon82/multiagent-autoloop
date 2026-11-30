@@ -200,13 +200,14 @@ try {
   assert.equal(await page.locator('#view-dag').isVisible(), false, 'DAG ring click must not open the detail view');
   assert.equal(await page.evaluate(() => window.__xss), undefined);
   await page.getByRole('heading', { name: '项目任务进度' }).waitFor();
-  // 总览「项目任务进度」并入 DAG run（#N2）：真实 /api/serial-progress 的 dagRuns 渲染成带「DAG」来源标签的环；上游标题只当文本。
-  await page.waitForFunction(() => document.querySelector('#progress-list [data-dag-run] .ring-seg'), null, { timeout: 6000 });
-  assert.equal(await page.locator('#progress-list [data-dag-run] .ring-seg').count(), 4, '项目进度里的 DAG 环每节点一个扇区');
-  assert.match(await textIn('#progress-list [data-dag-run]'), /DAG/, 'DAG 行带来源标签');
-  assert.equal(await page.locator('#progress-list [data-dag-run] img').count(), 0, '项目进度里的 DAG 节点标题按文本渲染');
-  // 并行活跃节点：两个在途节点各自内圈弧 + 各自一枚指针，指针对齐各自填充末端；点扇区在总览内切换详情。
-  // 项目取本测试的真实项目路径：总览有项目筛选，别的项目会被筛掉。
+  // 同一活跃 DAG run 在总览只渲染一张卡（2026-11-30 主人定）：唯一入口是 #dag-overview-list 的信息全卡
+  // （真实执行 Agent/模型 + 右上角「查看运行详情 →」）；#progress-list 只放串行链，不再重复渲染 DAG 行。
+  assert.equal(await page.locator('#dag-overview-list .dag-project').count(), 1, '活跃 DAG 在总览只有一张卡');
+  assert.equal(await page.locator('#progress-list [data-dag-run]').count(), 0, '项目进度列表不重复渲染 DAG 行');
+  // serial-progress 的 dagRuns 只用于空态判断：无串行链但有在途 DAG 时，不显示「还没有节点计划」空态（下方 DAG 卡已表达进度）。
+  assert.equal(await page.locator('#progress-list .empty').count(), 0, '有在途 DAG 时不显示串行链空态');
+  assert.equal(await page.locator('#progress-state').isHidden(), true, '正常时进度区无横幅');
+  // fake 一份带并行 run 的 serial-progress：不再产生第二份 DAG 渲染（指针/扇区交互由 #dag-overview-list 卡与单元测试覆盖）。
   const PARALLEL = { chains: [], dagRunsMeta: { skipped: 0, degraded: false, reason: null }, dagRuns: [{
     key: 'dag:par-run', kind: 'dag', id: 'par-run', runId: 'par-run', project, title: 'par-demo', subtitle: 'par-plan · 3 个节点', percent: 40,
     status: { kind: 'active', label: '进行中' }, groups: [], extra: { current: { id: 'p2', title: '并行乙' } },
@@ -216,34 +217,21 @@ try {
       { id: 'p3', title: '并行丙', state: 'review', status: { kind: 'review', label: '审阅中', icon: '◐' }, wave: 2, groupOrder: 2, color: 'hsl(305, 52%, 38%)', summary: '' },
     ] }] };
   await page.route('**/api/serial-progress', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(PARALLEL) }));
-  await page.waitForFunction(() => document.querySelectorAll('#progress-list [data-dag-run="par-run"] .ring-pointer').length === 2, null, { timeout: 8000 });
-  const parallel = await page.evaluate(() => {
-    const row = document.querySelector('#progress-list [data-dag-run="par-run"]');
-    const center = 140;
-    const angles = [...row.querySelectorAll('.ring-pointer')].map(p => { const m = /^M ([\d.-]+) ([\d.-]+)/.exec(p.getAttribute('d')); return ((Math.atan2(Number(m[2]) - center, Number(m[1]) - center) * 180 / Math.PI) + 360) % 360; });
-    return { pointers: angles.length, fills: row.querySelectorAll('.ring-inner-fill').length, angles, ids: [...row.querySelectorAll('.ring-pointer')].map(p => p.dataset.ringPointer) };
-  });
-  assert.equal(parallel.pointers, 2, '并行两个在途节点两枚指针');
-  assert.equal(parallel.fills, 3, '每节点各自内圈弧');
-  assert.deepEqual(parallel.ids, ['p2', 'p3']);
-  // 完成度档：active=0.5、review=0.75；步长 120°。p2 末端 = -90 + (1+0.5)*120，p3 末端 = -90 + (2+0.75)*120
-  const wantAngle = deg => ((deg % 360) + 360) % 360;
-  assert.ok(Math.abs(parallel.angles[0] - wantAngle(-90 + 1.5 * 120)) < 0.6, `p2 指针 ${parallel.angles[0]} 对齐填充末端`);
-  assert.ok(Math.abs(parallel.angles[1] - wantAngle(-90 + 2.75 * 120)) < 0.6, `p3 指针 ${parallel.angles[1]} 对齐填充末端`);
-  const picked = await page.evaluate(() => {
-    const seg = document.querySelector('#progress-list [data-dag-run="par-run"] .ring-seg[data-ring-node="p3"]');
-    seg.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-    return document.querySelector('#progress-list [data-dag-run="par-run"] .overview-node-head strong')?.textContent;
-  });
-  assert.equal(picked, '并行丙', '点扇区在总览内切换节点详情');
-  assert.equal(await page.locator('#view-dag').isVisible(), false, '点扇区不离开总览');
-  // 降级：DAG 数据不可用只剩串行链并如实标注。
+  await page.locator('#refresh').click();
+  await page.waitForTimeout(800);
+  assert.equal(await page.locator('#progress-list [data-dag-run]').count(), 0, 'fake 的 DAG run 也不再渲染进项目进度列表');
+  assert.equal(await page.locator('#progress-list .empty').count(), 0, 'fake 在途 DAG 同样抑制串行链空态');
+  assert.equal(await page.locator('#dag-overview-list .dag-project').count(), 1, 'DAG 卡仍只有一张（来自 /api/dag-runs）');
+  // 降级：serial-progress 的 DAG 数据不可用不再影响总览（DAG 卡有自己的 #dag-state 横幅），进度区不出「仅显示串行链」提示。
   await page.unroute('**/api/serial-progress');
   await page.route('**/api/serial-progress', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ chains: [], dagRuns: [], dagRunsMeta: { skipped: 0, degraded: true, reason: 'DAG 运行目录缺失或不可读' } }) }));
-  await page.waitForFunction(() => /仅显示串行链/.test(document.querySelector('#progress-state')?.textContent || ''), null, { timeout: 8000 });
-  assert.equal(await page.locator('#progress-list [data-dag-run]').count(), 0, '降级时不显示 DAG 行');
+  await page.locator('#refresh').click();
+  await page.waitForFunction(() => document.querySelector('#progress-list .empty'), null, { timeout: 8000 });
+  assert.equal(await page.locator('#progress-list [data-dag-run]').count(), 0, '降级时同样无 DAG 行');
+  assert.ok(!/仅显示串行链/.test(await page.locator('#progress-state').innerText().catch(() => '')), '不再出现「仅显示串行链」提示');
   await page.unroute('**/api/serial-progress');
-  await page.waitForFunction(() => document.querySelector('#progress-list [data-dag-run] .ring-seg') && !document.querySelector('#progress-state')?.textContent, null, { timeout: 8000 });
+  await page.locator('#refresh').click();
+  await page.waitForFunction(() => !document.querySelector('#progress-list .empty'), null, { timeout: 8000 });
   await noOverflow('overview-desktop');
   await page.screenshot({ path: path.join(process.env.DAG_SHOTS || root, 'overview-desktop.png'), fullPage: true });
 

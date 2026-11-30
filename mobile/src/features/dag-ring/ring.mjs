@@ -36,8 +36,13 @@ function ringCard(run, summary) {
   };
 }
 
+// 已完结 run 收进「已归档」折叠，不与活跃环混排（2026-11-30 主人定，App 与网页两端一致）；
+// 状态集合与网页端 src/dag-run.mjs 的 TERMINAL_STATUSES 同口径。
+const ARCHIVED_STATUSES = new Set(['done', 'cancelled', 'abandoned', 'blocked_unknown']);
+
 // 主入口：snapshot → 任务环集合（按项目+planId 归组取最新 run）+ 选中态。
 // 没有 ring 投影的 run 一律跳过，不凭空从节点数组造环。
+// rings.items 只放在途 run；已完结 run 进 rings.archived（页面折叠展示，可选中看只读详情）。
 export function buildDagRingView(snapshot) {
   const source = object(snapshot);
   const available = Boolean(source.available?.['dag-runs']);
@@ -54,10 +59,14 @@ export function buildDagRingView(snapshot) {
       || (card.createdAt === prev.createdAt && card.runId > prev.runId);
     if (better) latest.set(card.taskId, card);
   }
-  const items = [...latest.values()].sort((a, b) =>
+  const all = [...latest.values()].sort((a, b) =>
     a.projectLabel.localeCompare(b.projectLabel) || a.planId.localeCompare(b.planId));
-  const reason = available ? RING_NO_TASKS_REASON : (error || RING_MISSING_REASON);
-  return { rings: collection(items, reason), selectedId: null, selected: null, available, error };
+  const items = all.filter(item => !ARCHIVED_STATUSES.has(item.status));
+  const archived = all.filter(item => ARCHIVED_STATUSES.has(item.status));
+  const reason = available
+    ? (items.length || !archived.length ? RING_NO_TASKS_REASON : '暂无进行中的 DAG 任务环（已完结的收在下方「已归档」）')
+    : (error || RING_MISSING_REASON);
+  return { rings: collection(items, reason, { archived }), selectedId: null, selected: null, available, error };
 }
 
 // 总览活跃 DAG 卡片：从 run 的 mobileSummary.ring 提取交互环所需的最小字段集。
@@ -103,13 +112,15 @@ export function buildActiveDagCard(run) {
 // 选中一个环：切换选中态并带出该环的节点清单，供下方详情点击节点查看；不可变，不改原视图。
 export function selectRing(view, taskId) {
   const items = array(view?.rings?.items);
-  const chosen = items.find(item => item.taskId === taskId) || null;
+  const archived = array(view?.rings?.archived);
+  const chosen = [...items, ...archived].find(item => item.taskId === taskId) || null;
   const reason = view?.rings?.reason || RING_NO_TASKS_REASON;
   return {
     ...view,
     selectedId: chosen ? taskId : null,
     selected: chosen ? { ...chosen, nodes: array(chosen.nodes).map(node => ({ ...object(node) })) } : null,
-    rings: collection(items.map(item => ({ ...item, selected: item.taskId === taskId })), reason),
+    rings: collection(items.map(item => ({ ...item, selected: item.taskId === taskId })), reason,
+      { archived: archived.map(item => ({ ...item, selected: item.taskId === taskId })) }),
   };
 }
 
