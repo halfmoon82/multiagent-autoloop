@@ -1,6 +1,6 @@
 # Guided Install Runtime Design
 
-- Status: approved design, awaiting user review of this document.
+- Status: approved design.
 - Date: 2026-11-30.
 - Scope: extend the confirmed two-stage installation playbook and console runtime setup; implement after this document is reviewed.
 - Related product contract: `docs/2026-11-26-agent-guided-release-prd.md`.
@@ -74,8 +74,8 @@ The existing upstream-kernel acquisition and hidden credential entry remain gove
 - Do not change mobile binding payloads, public access behavior, pricing assumptions, or default WorkBuddy write permissions.
 - Do not modify the upstream Autoloop kernel or distribute its source.
 - Preserve the existing two-stage install and its credentials/security rules.
-- Create a pull request for the implementation; do not merge it as part of this work.
-- Apply the same configuration contract to the current machine's five selected main repositories and chosen installed platforms only after implementation and validation. Do not add unrelated repositories, worktrees, or backups.
+- Create a pull request for the implementation. After independent review, merge only when P0–P2 findings are resolved and the repository review-claim procedure authorizes the exact reviewed commit.
+- Apply the same configuration contract to the current machine's five selected business repositories, this control-plane repository at `/Users/smy/Documents/Codex/multiagent-autoloop`, and chosen installed platforms only after implementation and validation. Do not add unrelated repositories, implementation worktrees, or backups.
 
 ## Verification
 
