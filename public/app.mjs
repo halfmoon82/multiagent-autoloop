@@ -4,7 +4,6 @@ import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el } from './views.mjs';
 import { initDag } from './dag-app.mjs';
-import { renderDagProgressRow, dagProgressNotice } from './progress-view.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
@@ -179,15 +178,17 @@ function render() {
   const spending = scopedSpending(view.snapshot, view.rules, filter);
   const summarySnapshot = scoped ? { ...view.snapshot, totals: scoped, spending: { today: spending } } : state.snapshot;
   replace('summary', renderSummary(summarySnapshot));
-  // 总览项目进度 = 串行链 + 原生 DAG run（/api/serial-progress 的 dagRuns，来源标签区分）；DAG 数据缺失只剩串行链并如实标注。
+  // 总览项目进度：#progress-list 只放串行链；同一活跃 DAG run 的唯一渲染入口是下方 #dag-overview-list
+  // （renderDagOverview，信息更全：真实执行 Agent/模型 + 右上角「查看运行详情 →」），不再重复渲染 DAG 行（2026-11-30 主人定）。
+  // serial-progress 的 dagRuns 只用于空态判断：没有串行链但有在途 DAG 时不显示「还没有节点计划」空态；其降级也不在这里提示
+  // （DAG 数据有自己的 #dag-state 横幅）。
   const scopedChains = (state.serial?.chains || []).filter(chain => matchesProject(chain.project, filter));
-  const dagRows = (state.serial?.dagRuns || []).filter(run => matchesProject(run.project, filter)).map(renderDagProgressRow);
+  const activeDagCount = (state.serial?.dagRuns || []).filter(run => matchesProject(run.project, filter)).length;
   const chainRows = renderProjectProgress({ chains: scopedChains, sessions: view.sessions, rules: view.rules, snapshot: view.snapshot, loadError: !!state.serialFailed, projectUsage: state.projectUsage || [], usageLoadError: !!state.projectUsageFailed, agentNames: agentNameMap(), agentAdapters: agentAdapterMap() });
-  replace('progress-list', scopedChains.length || !dagRows.length ? [...chainRows, ...dagRows] : dagRows);
+  replace('progress-list', !scopedChains.length && activeDagCount ? [] : chainRows);
   const progressState = $('progress-state');
-  const dagNotice = dagProgressNotice(state.serial?.dagRunsMeta);
   const progressStateText = state.serialFailed ? '加载失败：节点进度读取失败，已保留最后成功数据，请点击顶部“刷新”重试。'
-    : !state.serial ? '加载中：正在读取节点进度…' : dagNotice;
+    : !state.serial ? '加载中：正在读取节点进度…' : '';
   progressState.textContent = progressStateText;
   progressState.hidden = !progressStateText;
   progressState.className = `state-banner ${state.serialFailed ? 'error' : 'loading'}`;

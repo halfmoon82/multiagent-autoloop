@@ -394,50 +394,6 @@ export function progressOverview(view, { runId = '', open = '' } = {}) {
   return root;
 }
 
-// ---------- 总览接入 DAG run：服务端白名单 view（/api/serial-progress 的 dagRuns）→ 总览 view / 行 ----------
-// 白名单 view 不含节点内实测进度、执行 Agent、模型、费用：percent 置空（只回落状态完成度档），其余如实写未上报。
-export function dagRunOverviewView(run) {
-  const nodes = (run?.nodes || []).map(node => ({
-    ...node, percent: undefined,
-    agent: '未上报', model: '未上报', usageText: UNKNOWN_USAGE,
-    summary: node.summary || '暂无任务摘要',
-  }));
-  return {
-    key: run?.key || `dag:${run?.runId || ''}`, kind: 'dag', id: run?.runId || '', runId: run?.runId || '', project: run?.project || '',
-    title: run?.title || projectName(run?.project || ''), subtitle: run?.subtitle || '',
-    percent: Math.round(run?.percent || 0), segmentNote: '颜色 = 波次 · 深浅 = 完成度',
-    nodes, groups: [], usageText: UNKNOWN_USAGE, metrics: [],
-    extra: { current: run?.extra?.current || null },
-  };
-}
-
-// 总览里的一条 DAG 项目进度行：与串行链同一套环 + 单节点详情，来源标签「DAG」。
-export function renderDagProgressRow(run) {
-  const view = dagRunOverviewView(run);
-  const row = el('div', 'list-row dag-chain-row');
-  row.dataset.dagRun = view.runId;
-  row.dataset.chain = view.title;
-  const main = el('div', 'progress-main');
-  const head = el('div', 'progress-head');
-  const titleLine = el('div', 'title-with-badge');
-  titleLine.append(el('span', 'row-title', view.title), badge('DAG', 'good'));
-  if (run?.status?.label) titleLine.append(badge(run.status.label, run.status.kind === 'done' ? 'good' : run.status.kind === 'blocked' ? 'warn' : ''));
-  head.append(titleLine, el('span', 'progress-pct', `${view.percent}%`));
-  main.append(head);
-  if (view.subtitle) main.append(el('p', 'subtle', view.subtitle));
-  main.append(progressOverview(view, { runId: view.runId }));
-  row.append(main);
-  return row;
-}
-
-// DAG 数据缺失/降级/部分损坏时给总览一句如实说明；正常返回空串。
-export function dagProgressNotice(meta) {
-  if (!meta) return '';
-  if (meta.degraded) return `DAG 进度不可用，仅显示串行链${meta.reason ? `（${meta.reason}）` : ''}。`;
-  if (meta.skipped > 0) return `${meta.skipped} 个 DAG 运行文件无法读取，已跳过。`;
-  return '';
-}
-
 // ---------- 共用组件：分段环 / 四栏节点卡片 / 分组 / 视觉区 ----------
 export function progressDonut(view, { label = '', cls = '' } = {}) {
   const nodes = view.nodes || [];

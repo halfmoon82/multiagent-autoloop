@@ -74,6 +74,9 @@ export function mount(ctx) {
       const items = activeFilter && !activeFilter.isAll
         ? filterModel.filterByProject(fullView.rings.items, activeFilter, ring => ring.project)
         : fullView.rings.items;
+      const archived = activeFilter && !activeFilter.isAll
+        ? filterModel.filterByProject(fullView.rings.archived || [], activeFilter, ring => ring.project)
+        : (fullView.rings.archived || []);
       const emptyReason = items.length
         ? null
         : (activeFilter && !activeFilter.isAll
@@ -81,7 +84,7 @@ export function mount(ctx) {
           : fullView.rings.reason);
       activeView = {
         ...fullView,
-        rings: { ...fullView.rings, items, empty: items.length === 0, reason: emptyReason },
+        rings: { ...fullView.rings, items, archived, empty: items.length === 0, reason: emptyReason },
       };
       if (selectedId && !items.some(item => item.taskId === selectedId)) {
         selectedId = null;
@@ -89,11 +92,11 @@ export function mount(ctx) {
       }
     };
 
+    let archivedOpen = false;
     const renderRings = () => {
       ringsEl.replaceChildren();
       if (activeView.rings.empty) {
         ringsEl.appendChild(node('p', { className: 'hint', text: activeView.rings.reason || '暂无可显示的项目 DAG 任务环' }));
-        return;
       }
       for (const ring of activeView.rings.items) {
         const center = node('span', { className: 'dag-ring-center' }, [
@@ -129,6 +132,36 @@ export function mount(ctx) {
           render();
         });
         ringsEl.appendChild(card);
+      }
+      // 已完结 run 收进「已归档」折叠（2026-11-30 主人定，与网页端同口径）：默认收起，
+      // 展开后点归档环可在下方看只读详情，不回活跃列表。
+      const archivedItems = activeView.rings.archived || [];
+      if (archivedItems.length) {
+        const body = node('div', { className: 'dag-archived-body', attrs: archivedOpen ? {} : { hidden: '' } });
+        for (const ring of archivedItems) {
+          const row = node('button', {
+            className: 'dag-archived-row',
+            attrs: { type: 'button', 'data-dag-archived-ring': ring.taskId, 'aria-pressed': String(ring.taskId === selectedId) },
+          }, [
+            node('strong', { text: `${ring.projectLabel} · ${ring.planId}` }),
+            node('span', { className: 'dag-archived-meta', text: `${ring.statusLabel || '状态未知'} · ${ring.ring.percent ?? 0}%` }),
+          ]);
+          row.addEventListener('click', () => {
+            selectedId = selectedId === ring.taskId ? null : ring.taskId;
+            selectedNodeId = null;
+            render();
+          });
+          body.appendChild(row);
+        }
+        const toggle = node('button', {
+          className: 'dag-archived-toggle',
+          attrs: { type: 'button', 'aria-expanded': String(archivedOpen), 'data-dag-archived-toggle': '' },
+        }, [
+          node('span', { text: `已归档的任务环 ${archivedItems.length}` }),
+          node('span', { text: archivedOpen ? '▾' : '▸' }),
+        ]);
+        toggle.addEventListener('click', () => { archivedOpen = !archivedOpen; render(); });
+        ringsEl.appendChild(node('section', { className: 'dag-archived', attrs: { 'data-dag-archived': '' } }, [toggle, body]));
       }
     };
 

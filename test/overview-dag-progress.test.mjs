@@ -1,12 +1,13 @@
-// 总览项目进度接入 DAG run（N2）：指针=进度位置（对齐内圈弧填充末端）、并行活跃节点各自弧+指针、
-// DAG 来源行（来源标签/降级标注/渲染安全）。用最小 fake DOM 驱动真实 public/ 代码，不依赖浏览器。
+// 总览进度环：指针=进度位置（对齐内圈弧填充末端）、并行活跃节点各自弧+指针。
+// 用最小 fake DOM 驱动真实 public/ 代码，不依赖浏览器。
+// （2026-11-30 主人定：总览 DAG 唯一渲染入口是 #dag-overview-list 的 renderDagOverview 卡，
+//  serial-progress dagRuns 的 DAG 来源行已移除，对应视图函数与用例一并删除。）
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installFakeDom, byClass, textOf, walk } from './mobile-dag-ring-fake-dom.test.mjs';
 
 installFakeDom();
 const pv = await import('../public/progress-view.mjs');
-const { buildDagProgressView } = await import('../src/overview-progress.mjs');
 
 const CENTER = 140;
 const norm = deg => ((deg % 360) + 360) % 360;
@@ -51,45 +52,4 @@ test('并行活跃节点：各自内圈弧填充 + 各自一枚指针，且指�
 
 test('无活跃节点不画指针', () => {
   assert.equal(byClass(pv.progressRing(view([node('a', 'done'), node('b', 'pending')])), 'ring-pointer').length, 0);
-});
-
-const RUN = {
-  runId: 'dagrun-1', planId: 'plan-x', project: '/work/demo', status: 'claimed', createdAt: '2026-11-29T00:00:00Z',
-  nodes: [
-    { id: 'n1', title: '甲', depends_on: [], contract: { output: '产出甲' } },
-    { id: 'n2', title: '乙', depends_on: ['n1'], contract: { output: '产出乙' } },
-    { id: 'n3', title: '丙', depends_on: ['n1'], contract: { output: '产出丙' } },
-  ],
-  publish: { nodes: { n1: { state: 'accepted' }, n2: { state: 'dev', slot: 1 }, n3: { state: 'review', slot: 2 } } },
-};
-
-test('dagRunOverviewView：服务端白名单 view → 总览 view；缺失字段如实标注，不编造节点内进度', () => {
-  const v = pv.dagRunOverviewView(buildDagProgressView(RUN));
-  assert.equal(v.kind, 'dag');
-  assert.equal(v.nodes.length, 3);
-  for (const n of v.nodes) {
-    assert.equal(n.agent, '未上报');
-    assert.match(n.usageText, /未上报/);
-    assert.ok(!Number.isFinite(n.percent), 'DAG 节点没有实测节点内进度');
-    assert.equal(pv.nodeInnerProgress(n).reported, false);
-  }
-  const ring = pv.progressRing(v);
-  assert.equal(byClass(ring, 'ring-pointer').length, 2, '并行双指针');
-  assert.match(byClass(ring, 'ring-seg')[1].attrs['aria-label'], /完成度档/);
-});
-
-test('renderDagProgressRow：来源标签 DAG，复用总览环；上游文本只走 textContent', () => {
-  const server = buildDagProgressView({ ...RUN, nodes: RUN.nodes.map((n, i) => (i === 1 ? { ...n, title: '<img src=x onerror=alert(1)>' } : n)) });
-  const row = pv.renderDagProgressRow(server);
-  assert.equal(row.dataset.dagRun, 'dagrun-1');
-  assert.equal(byClass(row, 'overview-ring').length, 1, '复用 progressRing');
-  assert.ok(textOf(row).includes('DAG'), '来源标签');
-  assert.ok(!walk(row).some(n => n.tag === 'img'), '不生成 img 元素');
-});
-
-test('dagProgressNotice：DAG 数据缺失/降级/损坏如实说明，正常无提示', () => {
-  assert.equal(pv.dagProgressNotice({ degraded: false, skipped: 0 }), '');
-  assert.equal(pv.dagProgressNotice(undefined), '');
-  assert.match(pv.dagProgressNotice({ degraded: true, reason: 'DAG 运行目录缺失或不可读' }), /仅显示串行链.*DAG 运行目录缺失或不可读/);
-  assert.match(pv.dagProgressNotice({ degraded: false, skipped: 2 }), /2 个 DAG 运行文件无法读取/);
 });

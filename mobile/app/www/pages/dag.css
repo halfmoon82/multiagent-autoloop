@@ -64,3 +64,19 @@
 .dag-detail-badge { display: inline-block; margin: 0.15rem 0 0.3rem; padding: 0.1rem 0.5rem; border-radius: 999px; background: #e7f5ee; color: #0f3d2e; font-size: 0.78rem; }
 .dag-detail-usage { margin: 0.25rem 0; font-weight: 600; }
 .dag-pr-link { display: inline-block; margin: 0.15rem 0.5rem 0.3rem 0; }
+
+/* 已归档任务环折叠（2026-11-30 主人定，与网页端/总览已归档同口径）：默认收起，展开后点行看只读详情。 */
+.dag-archived { margin-top: 0.6rem; border-top: 1px dashed var(--line, #e3e9e5); }
+.dag-archived-toggle {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 0.45rem;
+  padding: 0.55rem 0.2rem; background: none; border: 0; color: var(--ink-soft, #68756f);
+  font-size: 0.9rem; text-align: left;
+}
+.dag-archived-body[hidden] { display: none; }
+.dag-archived-row {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  min-height: 44px; padding: 0.55rem 0.2rem; background: none; border: 0;
+  border-top: 1px dashed var(--line, #e3e9e5); color: inherit; text-align: left; font-size: 0.92rem;
+}
+.dag-archived-row[aria-pressed="true"] { background: var(--mint, #e7f5ee); border-radius: 0.5rem; }
+.dag-archived-meta { color: var(--ink-soft, #68756f); font-size: 0.85rem; }
