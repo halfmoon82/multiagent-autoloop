@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
@@ -21,8 +22,9 @@ const mcpStart = (id, tool) => ({ sessionUpdate: 'tool_call', toolCallId: id, ki
 const mcpApproval = id => ({ toolCall: { toolCallId: id, kind: 'execute', status: 'pending' }, options: ALLOW_ONCE });
 
 // ownerChoice：需要主人确认的请求由测试代主人在会话内决策卡上答复（默认拒绝）；null = 不答复，留给用例自己处理。
-async function runKind(kind, permissions, { updates = [], extra = {}, ownerChoice = 'reject' } = {}) {
+async function runKind(kind, permissions, { updates = [], extra = {}, ownerChoice = 'reject', setup = null } = {}) {
   const e = env();
+  if (setup) setup(e);
   const list = typeof permissions === 'function' ? permissions(e) : permissions;
   const fake = fakeAcp({ permissions: list, updates, ...extra });
   const manager = new SchedulingSessionManager({ cwd: e.project, adapterPath: '/fixed/acp.js', spawnFn: () => fake.child, writableDir: e.scripts, archiveRoot: e.home, userCodexHome: e.userCodex });
@@ -111,6 +113,33 @@ test('normal: feature/fix/hotfix branch push, commits and PR create/merge (autho
   ]);
   for (let i = 0; i < 8; i++) assert.deepEqual(r.out(i), { outcome: 'selected', optionId: 'allow' }, `request ${i}`);
 });
+// 2026-11-30 主人定 + AGENTS.md §10 落盘口径：文档级小修直推 main 预授权，不再每次弹决策卡；
+// 待推送/未提交改动含代码时维持主人决策卡（fail closed）。
+const gitIn = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+function realRepo(e, { dirtyCode = false } = {}) {
+  const dir = e.project;
+  gitIn(dir, ['init', '-b', 'main']);
+  gitIn(dir, ['config', 'user.email', 't@t']); gitIn(dir, ['config', 'user.name', 't']);
+  gitIn(dir, ['add', '-A']); gitIn(dir, ['commit', '-m', 'base']);
+  gitIn(dir, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+  mkdirSync(path.join(dir, 'docs'), { recursive: true });
+  writeFileSync(path.join(dir, 'docs', 'fix-ledger.jsonl'), '{"type":"decision"}\n');
+  gitIn(dir, ['add', '-A']); gitIn(dir, ['commit', '-m', 'docs: ledger']);
+  if (dirtyCode) writeFileSync(path.join(dir, 'a.txt'), 'code change');
+}
+test('normal: docs-only main push is pre-authorized without an owner card (§10 落盘口径)', async () => {
+  const r = await runKind('normal', [exec('git pull --rebase origin main 2>&1 | tail -1 && git push origin main 2>&1')], { setup: e => realRepo(e) });
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'allow' });
+  assert.equal(r.asked.length, 0, '文档级小修不再惊动主人');
+  assert.match(r.audit[0].reason, /文档级小修直推 main/);
+});
+test('normal: main push carrying code changes still escalates to the owner card', async () => {
+  const r = await runKind('normal', [exec('git push origin main 2>&1')], { setup: e => realRepo(e, { dirtyCode: true }) });
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' }, '主人拒绝后按拒绝收尾');
+  assert.equal(r.asked.length, 1, '含代码改动的直推 main 仍出决策卡');
+  assert.match(r.asked[0].reason, /直推 main/);
+});
+
 test('normal: a shell cwd outside the project workspace is cancelled', async () => {
   const r = await runKind('normal', e => [{ toolCall: { toolCallId: 'c1', kind: 'execute', status: 'pending', rawInput: { command: 'ls', cwd: path.dirname(e.root) } }, options: ALLOW_ONCE }, { toolCall: { toolCallId: 'c2', kind: 'execute', status: 'pending', rawInput: { command: 'ls', cwd: path.join(e.project, 'sub') } }, options: ALLOW_ONCE }]);
   assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' }); assert.equal(r.out(1).outcome, 'selected');

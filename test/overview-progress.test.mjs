@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { loadDagProgress, buildDagProgressView, mergeDagProgress, MAX_FINISHED_RUNS } from '../src/overview-progress.mjs';
+import { loadDagProgress, buildDagProgressView, mergeDagProgress } from '../src/overview-progress.mjs';
 
 const plan = [
   { id: 'a', title: 'A 节点', depends_on: [], contract: { files: ['x.mjs'], output: 'o' } },
@@ -44,16 +44,17 @@ test('aggregates an active run into a progress-view shaped dag view', () => {
   assert.ok(view.title.includes('proj'));
 });
 
-test('loadDagProgress keeps active runs and caps finished runs; sorted newest first', () => {
+// 2026-11-30 主人定：已完结 DAG run 收进「已归档」（/api/archive），不再滞留项目任务进度区；
+// 与 App 端 2026-11-25 口径一致（活跃项直接展示环，完成的收进已归档）。
+test('loadDagProgress keeps only active runs; finished runs live in the archive instead', () => {
   const files = { 'live.json': root({ runId: 'live' }) };
-  for (let i = 0; i < MAX_FINISHED_RUNS + 3; i += 1) {
-    files[`d${i}.json`] = root({ runId: `d${i}`, status: 'done', updatedAt: `2026-11-2${i}T00:00:00.000Z`.replace(/2(\d)T/, '2$1T') });
+  for (let i = 0; i < 8; i += 1) {
+    files[`d${i}.json`] = root({ runId: `d${i}`, status: 'done', updatedAt: `2026-11-2${i}T00:00:00.000Z` });
   }
+  files['cancelled.json'] = root({ runId: 'cxl', status: 'cancelled', updatedAt: '2026-11-29T09:00:00.000Z' });
   const result = loadDagProgress({ directory: dirWith(files) });
   assert.equal(result.degraded, false);
-  assert.equal(result.runs.filter(r => r.status.kind !== 'done').length, 1);
-  assert.equal(result.runs.filter(r => r.status.kind === 'done').length, MAX_FINISHED_RUNS);
-  assert.equal(result.runs[0].runId, 'live');
+  assert.deepEqual(result.runs.map(r => r.runId), ['live'], '已完结（done/cancelled）run 一律不进进度区');
 });
 
 test('ignores non-root node runs, skips corrupt files and counts them', () => {

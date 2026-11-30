@@ -30,6 +30,7 @@
 | `src/scheduling-session.mjs` | 本地 Codex ACP 调度会话启动、状态与关闭 | 浏览器直接启动进程、自动审批权限 |
 | `src/session-permission.mjs` / `src/session-codex-home.mjs` | 按 kind 的权限裁定矩阵；会话专用 CODEX_HOME（强制 on-request） | 不继承用户全局 approval_policy，不信任提示词护栏 |
 | `src/session-archive.mjs` | 调度会话写穿存档（console-sessions/）与继续提示词拼装 | ACP 进程恢复、会话业务逻辑 |
+| `src/protected-push.mjs` | 文档级小修直推 main/master 的 git 证据核验（docs/** 与根 Markdown，fail closed） | 权限矩阵裁定、feature 分支推送放行 |
 | `src/models.mjs` | 本机模型标签的只读发现与默认文案 | 模型计费推断、凭证采集 |
 | `src/dag-tier.mjs` | DAG 节点成本优先分档（light/standard/heavy）、审阅与敏感节点底线、换打法升档、`platform-models.json` 开关只读与分档规则存在性检查 | 具体模型名、执行者映射（属 Hub 规则）、rules.json 写入 |
 | `src/platform-models.mjs` | 管理后台「平台与模型」：平台自动发现与可选模型只读发现、三档模型/工作分配/会话档位校验、在状态锁内原子生成分档执行者与规则（含备份）、写 `platform-models.json` 与 `detour-policy.json` defaults、会话启动模型 | 节点分档判定、频限绕行登记、会话沙箱护栏 |
@@ -72,6 +73,7 @@
 - 规则和执行条目显示实际发现的模型；未知时显示未配置或默认文案，不编造。
 - 今日完成显示已上报费用；只有 Token 时显示 Token 与“费用未上报”；完全未上报时如实标注。
 - “待调度处理”不等于“待用户处理”；只有真正需要用户决策的卡片才升级给用户。
+- 已完结 DAG run 收进「已归档」，项目任务进度区只留在途 run（2026-11-30 主人定，与 App 端 2026-11-25 口径一致）。
 - 上游文本用 `textContent` 等安全方式渲染，不拼接不可信 HTML。
 
 ## 6. 配置与安全
@@ -109,6 +111,7 @@ npm run test:browser
 - PR 创建后自动派发独立、非作者视角 reviewer，按 [docs/review-severity.md](docs/review-severity.md) 分级：P0（真实丢钱/丢数据/泄露）、P1（主流程坏或结果错）、P2（常见场景回归）、P3（其余）。只有“会真实发生 + 本 PR 造成 + 后果够级”三条同时满足才算 P0–P2；对抗场景只在本 PR 改到外部输入、多租户、资金、隐私/凭据四类代码路径时按拦截审，且只防外部一方，worker 与作者 Agent 一律按合作方。
 - 审阅前先用 `scripts/review-claim.mjs claim` 占位，被他人占位（退出码 3）即停止；合并只能用 `review-claim.mjs merge`（校验持有者与审过的提交），不得直接 `gh pr merge`。详见 [docs/review-severity.md](docs/review-severity.md)「审阅占位」。
 - P0–P2 逐条核实并修复，重跑测试、推同一分支、复审；清零且验证绿后 squash 合并。P3 不拦合并，登记在 PR 描述“已知后续”。返工最多三轮，超限停止并报告分歧。
+- 合并授权（2026-11-30 主人定）：独立审阅 P0–P2 清零且验证绿即视为已获合并授权，直接用 `scripts/review-claim.mjs merge` 合并，不再逐次请示主人；禁止用 `git push` 直推 main 的方式合并。文档级小修（§10 落盘口径）直推 main 由控制面按 git 证据预授权（`src/protected-push.mjs`），含代码改动仍出决策卡。
 - 不直推受保护主干，不强推共享分支。仓库首次 `main` 基线引导是唯一例外，不得借此推送功能代码。
 - PR 合并不授权部署、发布、生产数据变更或真实调度规则修改；这些动作需要独立授权。
 

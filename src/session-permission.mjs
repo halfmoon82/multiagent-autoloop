@@ -66,6 +66,30 @@ function tokenize(command) {
     if (ch === '\\' && i + 1 < command.length) { text += command[++i]; has = true; continue; }
     if (/\s/.test(ch) && ch !== '\n') { endToken(); continue; }
     if (';&|\n(){}'.includes(ch)) { endSegment(); continue; }
+    if (ch === '>' || ch === '<') {
+      // 重定向不是命令参数：`2>&1`、`2>file`、`> file` 等整段丢弃——否则 `git push … 2>&1`
+      // 里的 `2>` 会被 push 分析误当 refspec，向主人弹「直推 2>」决策卡（2026-11-30 修复）。
+      if (/^[0-9]+$/.test(text)) { text = ''; has = false; } // fd 数字前缀（`2>` 的 2）不是参数
+      let j = i + 1;
+      while (j < command.length && command[j] === ch) j += 1; // >> / <<
+      if (command[j] === '&') { // >&1 / <&- ：fd 目标随操作符一起吃掉
+        j += 1;
+        while (j < command.length && /[0-9-]/.test(command[j])) j += 1;
+      } else {
+        while (j < command.length && /\s/.test(command[j]) && command[j] !== '\n') j += 1;
+        let fileQuote = null; // 目标文件名（可带引号/反斜杠）一并吃掉
+        while (j < command.length) {
+          const c = command[j];
+          if (fileQuote) { if (c === '\\' && fileQuote === '"') j += 1; else if (c === fileQuote) fileQuote = null; j += 1; continue; }
+          if (c === "'" || c === '"') { fileQuote = c; j += 1; continue; }
+          if (c === '\\') { j += 2; continue; }
+          if (/\s/.test(c) || ';&|(){}'.includes(c)) break;
+          j += 1;
+        }
+      }
+      i = j - 1;
+      continue;
+    }
     text += ch; has = true;
   }
   endSegment();
@@ -83,15 +107,27 @@ function analyzePush(args) {
     positional.push(arg);
   }
   if (positional.length < 2) return ask('git push 没有显式写出远端与分支名（裸 push / HEAD 推断），需要主人确认');
+  const offLimits = [];
   for (const spec of positional.slice(1)) {
     if (spec.startsWith('+')) return deny('禁止强制推送 refspec（+）');
     if (spec.startsWith(':')) return deny('禁止删除远端分支（:ref）');
     const parts = spec.split(':');
     if (parts.length > 2) return deny(`无法识别的 refspec：${spec}`);
     const dst = (parts[1] ?? parts[0]).replace(/^refs\/heads\//, '');
-    if (dst.includes('..') || !FEATURE_BRANCH.test(dst)) return ask(`直推 ${dst} 不在预授权范围（预授权只含 feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build/<topic> 分支），需要主人确认`);
+    const src = (parts.length === 2 ? parts[0] : parts[0]).replace(/^refs\/heads\//, '');
+    if (dst.includes('..') || !FEATURE_BRANCH.test(dst)) offLimits.push({ dst, src });
   }
-  return permit('feature 分支推送');
+  if (!offLimits.length) return permit('feature 分支推送');
+  const verdict = ask(`直推 ${offLimits[0].dst} 不在预授权范围（预授权只含 feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build/<topic> 分支），需要主人确认`);
+  // 直推目标全部是 main/master 时带 pushTargets 标记：调度会话据此做「文档级小修」git 核验
+  // （protected-push.mjs），证据齐全即按 §10 落盘口径预授权，不再每次惊动主人。
+  // 两个收紧（2026-11-30 独立审阅 P1/P2）：
+  // - src 必须与 dst 同名：`HEAD:main`、`feat/x:main` 推的不是本地 main，核验会张冠李戴，整单维持决策卡；
+  // - 混有任何其他目标（tag、其他分支）则整单维持决策卡，不做部分放行。
+  if (offLimits.every(item => /^(main|master)$/.test(item.dst) && item.src === item.dst)) {
+    return { ...verdict, pushTargets: offLimits.map(item => item.dst) };
+  }
+  return verdict;
 }
 
 function analyzeSegment(tokens, depth) {
@@ -112,26 +148,132 @@ function analyzeSegment(tokens, depth) {
   if (command === 'eval') return analyzeCommand(list.slice(1).map(token => token.text).join(' '), depth + 1);
   if (command === 'git') {
     let i = 1;
-    while (i < list.length && list[i].text.startsWith('-')) i += GIT_GLOBAL_WITH_VALUE.has(list[i].text) ? 2 : 1;
-    if (list[i]?.text === 'push') return analyzePush(list.slice(i + 1).map(token => token.text));
+    let repoOverride = false;
+    while (i < list.length && list[i].text.startsWith('-')) {
+      if (['-C', '--git-dir', '--work-tree'].includes(list[i].text) || /^--(git-dir|work-tree)=/.test(list[i].text)) repoOverride = true;
+      i += GIT_GLOBAL_WITH_VALUE.has(list[i].text) ? 2 : 1;
+    }
+    if (list[i]?.text === 'push') {
+      const verdict = analyzePush(list.slice(i + 1).map(token => token.text));
+      // -C/--git-dir/--work-tree 让 push 落在另一个仓库：证据仓库会与推送仓库错绑（审阅 P2-1），剥标记维持决策卡。
+      if (repoOverride && verdict.pushTargets) { const { pushTargets, ...rest } = verdict; return rest; }
+      return verdict;
+    }
   }
   return permit('非 push 命令');
+}
+
+// 只读或只引入远端内容的 git 子命令：不改变「将被推送的本地提交集合」。
+// 其余一切 git 子命令（add/commit/merge/rebase/stash/cherry-pick/checkout/…）都可能在决策之后、
+// push 之前把新内容送进受保护分支——链条里出现即剥掉 pushTargets 标记，维持主人决策卡（审阅 P1-1）。
+const SAFE_GIT = new Set(['push', 'fetch', 'status', 'diff', 'log', 'show', 'rev-parse', 'describe', 'ls-files', 'ls-remote', 'blame', 'shortlog', 'reflog', 'cat-file', 'for-each-ref', 'grep', 'var', 'whatchanged', 'name-rev', 'merge-base', 'cherry', 'range-diff', 'help', 'version']);
+// pull 只在「只从 origin 拉受保护分支本身」时安全（§10 落盘链 `git pull --rebase origin main && git push origin main`）；
+// `git pull origin feat/x` 会把别的分支并进 main 再推上去，按 mutating 处理。
+const PULL_SAFE_FLAGS = new Set(['--rebase', '--no-rebase', '--ff', '--ff-only', '--no-ff', '--quiet', '-q', '--autostash', '--no-autostash', '--prune', '--no-prune', '--no-tags']);
+// 与 git 安全子命令同现也不会改变「将被推送的本地提交集合」的无害命令（只读/纯输出）。
+// 不在此列的任何命令（sh -c、eval、make、node、python、xargs……）出现即剥落盘标记（审阅 R2-P1）。
+const SAFE_COMMANDS = new Set(['echo', 'printf', 'tail', 'cat', 'head', 'grep', 'wc', 'ls', 'pwd', 'true', ':', 'date', 'test', '[']);
+// 能把 git 指到另一个仓库的环境变量赋值（与 git -C 同效，审阅 R2-P2）。
+const GIT_REPO_ENV = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_OBJECT_DIRECTORY', 'GIT_INDEX_FILE', 'GIT_NAMESPACE']);
+
+// 段首命令识别（剥赋值与 wrapper），供命令级安全扫描用；返回 null 表示空段。
+// 赋值名一并带出：GIT_DIR=… git push 与 git -C 同效（审阅 R2-P2），必须能被扫描看到。
+function segmentHead(tokens) {
+  let list = tokens.slice();
+  const assignments = [];
+  const stripAssignments = () => { while (list.length && !list[0].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[0].text)) { assignments.push(list[0].text.slice(0, list[0].text.indexOf('='))); list.shift(); } };
+  stripAssignments();
+  while (list.length && WRAPPERS.has(path.basename(list[0].text))) {
+    list.shift();
+    while (list.length && list[0].text.startsWith('-')) list.shift();
+    stripAssignments();
+  }
+  if (!list.length) return null;
+  const name = path.basename(list[0].text);
+  if (name !== 'git') return { name, args: list.slice(1).map(token => token.text), assignments };
+  let i = 1;
+  let repoOverride = false;
+  while (i < list.length && list[i].text.startsWith('-')) {
+    if (['-C', '--git-dir', '--work-tree'].includes(list[i].text) || /^--(git-dir|work-tree)=/.test(list[i].text)) repoOverride = true;
+    i += GIT_GLOBAL_WITH_VALUE.has(list[i].text) ? 2 : 1;
+  }
+  const sub = list[i]?.text || '';
+  const args = list.slice(i + 1).map(token => token.text);
+  return { name, sub, args, repoOverride, assignments };
+}
+
+function pullIsSafe(args) {
+  const positional = [];
+  for (const arg of args) {
+    if (PULL_SAFE_FLAGS.has(arg) || /^--rebase=/.test(arg)) continue;
+    if (arg.startsWith('-')) return false; // 带值或未知 flag：不猜，按 mutating
+    positional.push(arg);
+  }
+  // 只放行显式「origin + 受保护分支本身」（§10 落盘链形态）：裸 pull 依赖 upstream 配置、
+  // 跨分支 refspec（main:master）都可能拉进别的内容，一律按 mutating（审阅 R2-P3）。
+  if (positional.length !== 2 || positional[0] !== 'origin') return false;
+  return /^(main|master)(:\1)?$/.test(positional[1]);
 }
 
 export function analyzeCommand(command, depth = 0) {
   if (depth > 4) return deny('命令嵌套过深，无法审查');
   const text = String(command || '');
   let pending = null; // ask 先记下：同一命令里只要有一处硬拒绝，整条按拒绝处理
-  const take = result => { if (!result.allow && !result.ask) return result; if (result.ask && !pending) pending = result; return null; };
+  const asks = [];
+  const take = result => { if (!result.allow && !result.ask) return result; if (result.ask) { asks.push(result); if (!pending) pending = result; } return null; };
   for (const match of text.matchAll(/\$\(([^()]*)\)|`([^`]*)`/g)) {
     const hit = take(analyzeCommand(match[1] ?? match[2], depth + 1));
     if (hit) return hit;
   }
-  for (const segment of tokenize(text)) {
+  // 命令级安全扫描（审阅 P1-1/P2-1，R2 返工）：段**白名单**——只有 git 安全子命令、受控 cd 与
+  // 无害只读命令同现时才保留落盘标记。黑名单不可靠：sh -c/eval/make/node 等任何命令都能在内部
+  // 执行 git 改动（R2-P1），出现即剥标记维持决策卡，宁可多问一次不做猜谜。
+  let mutating = false;
+  let curDir = null;      // cd 链推出的当前目录（绝对路径）；null = 调用方 cwd
+  let dirTainted = false; // 目录静态不可判定（相对 cd 无前置、cd -、pushd/popd）
+  const pushDirs = [];    // per-push 绑定：每个 push 段记录**当时**的目录（审阅 R2-P2，尾部 cd 不再重绑）
+  const segments = tokenize(text);
+  for (const segment of segments) {
+    const head = segmentHead(segment);
+    if (!head) continue;
+    if ((head.assignments || []).some(name => GIT_REPO_ENV.has(name))) { mutating = true; continue; } // GIT_DIR=… 与 -C 同效
+    if (head.name === 'cd') {
+      const target = head.args?.[0];
+      if (!target || target.startsWith('-')) dirTainted = true;
+      else if (path.isAbsolute(target)) curDir = path.normalize(target);
+      else if (curDir && !dirTainted) curDir = path.normalize(path.join(curDir, target));
+      else dirTainted = true;
+      continue;
+    }
+    if (head.name === 'pushd' || head.name === 'popd') { dirTainted = true; continue; }
+    if (head.name === 'git') {
+      if (head.repoOverride) { mutating = true; continue; }
+      if (head.sub === 'push') { pushDirs.push(dirTainted ? '?' : curDir); continue; }
+      if (head.sub === 'pull') { if (!pullIsSafe(head.args || [])) mutating = true; continue; }
+      if (head.sub === 'fetch') { if ((head.args || []).some(arg => arg.includes(':'))) mutating = true; continue; } // fetch refspec 可移动本地分支
+      if (!SAFE_GIT.has(head.sub)) mutating = true;
+      continue;
+    }
+    if (!SAFE_COMMANDS.has(head.name)) mutating = true;
+  }
+  // 分组/子壳括号会改变 cd 的作用域（(cd x) 不外泄、(...) 内 cd 影响内部），静态跟踪不可靠，剥标记。
+  const grouping = /[()]/.test(text.replace(/\$\([^()]*\)|`[^`]*`|'[^']*'|"[^"]*"/g, ''));
+  for (const segment of segments) {
     const hit = take(analyzeSegment(segment, depth));
     if (hit) return hit;
   }
-  return pending || permit('命令检查通过');
+  if (!pending) return permit('命令检查通过');
+  // pushTargets 只在「所有 ask 都是受保护分支直推」时保留并取并集：
+  // `git push origin main && git push origin v1.4.0` 这类混合命令若只核验 main，
+  // 未核验的 tag/分支会搭车放行——宁可多弹一次卡，不做部分放行。
+  const innerDirs = asks.map(item => item.pushCwd).filter(Boolean);
+  const dirs = [...new Set([...pushDirs.filter(dir => dir !== null), ...innerDirs])];
+  const dirBroken = dirs.includes('?') || dirs.length > 1;
+  if (!mutating && !grouping && !dirBroken && asks.every(item => Array.isArray(item.pushTargets))) {
+    return { ...pending, pushTargets: [...new Set(asks.flatMap(item => item.pushTargets))], pushCwd: dirs[0] ?? null };
+  }
+  const { pushTargets, pushCwd, ...rest } = pending;
+  return rest;
 }
 
 // ---- 权限矩阵 ----
@@ -201,7 +343,13 @@ export function decideByKind({ kind, params, known, workspace, writableDir }) {
     if (!command) return result(deny('无法取得待执行命令（fail closed）'));
     const cwd = cwdOf(call);
     if (cwd && !isWithin(workspace, cwd)) return result(ask('命令工作目录越出项目工作区，需要主人确认'));
-    return result(analyzeCommand(command));
+    const analysis = analyzeCommand(command);
+    // push 实际目录（命令内 cd 链）必须落在项目工作区内，且核验就用这个目录——证据仓库=推送仓库（审阅 P2-1）。
+    if (analysis.pushTargets && analysis.pushCwd && !isWithin(workspace, analysis.pushCwd)) {
+      const { pushTargets, pushCwd, ...rest } = analysis;
+      return result({ ...rest, cwd: cwd || workspace || '' });
+    }
+    return result({ ...analysis, cwd: analysis.pushCwd || cwd || workspace || '' });
   }
   return result(ask(`${kind === 'normal' ? '普通' : kind}会话请求 ${toolKind} 类操作，需要主人确认`));
 }
