@@ -475,7 +475,7 @@ function boot() {
     const p = ptrPoint(e);
     if (!p) return;
     const r = pull.move({ x: p.x, y: p.y, atTop: isAtTop(), t: ptrTime(e) });
-    if (r.disarmed) { ptrDragging = false; ptrHide(); return; } // 已解除武装：收起指示，不冻结在「松开立即刷新」
+    if (r.disarmed) { ptrHide(); return; } // 已解除武装：收起指示，不冻结在「松开立即刷新」；ptrDragging 保留到松手，维持「拖拽后不当成点击」抑制
     if (!r.pulling) return; // 未到顶：不阻止默认，列表照常滚动（触发失败不阻塞滚动）
     ptrDragging = true;
     if (e.cancelable !== false) e.preventDefault(); // 到顶下拉：挡住原生 overscroll / pointercancel
@@ -510,6 +510,7 @@ function boot() {
     const p = ptrPoint(e);
     if (!p) return;
     const r = pull.move({ x: p.x, y: p.y, atTop: isAtTop(), t: ptrTime(e) });
+    if (r.disarmed) { ptrHide(); return; } // 与 touch 路径一致：解除武装即收起指示
     if (!r.pulling) return;
     ptrDragging = true;
     ptrShow(r.distance, r.ready, false, r.ready ? `松开立即刷新${ptrPullLabel()}` : `下拉刷新${ptrPullLabel()}`);
