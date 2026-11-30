@@ -4,6 +4,7 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
 import { decideByKind, mergeCall } from './session-permission.mjs';
+import { verifyDocsOnlyPush } from './protected-push.mjs';
 import { randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -97,7 +98,7 @@ export function buildDesignPrompt({ project } = {}) {
 export const BRANCH_DISCIPLINE_PROMPT = [
   '【分支纪律】',
   '- 不直推 main/master 等受保护分支；任何改动先建分支：热修复走 fix/<topic> 分支，或在独立 worktree（git worktree add .worktrees/<名> -b fix/<topic>）里做。',
-  '- 单个 issue 的闭环：读 issue → 建分支 → 改代码 → 跑测试 → 提交 → git push -u origin <分支> → gh pr create 开 PR → 等 reviewer 闭环 → 仅在用户明确授权后合并。',
+  '- 单个 issue 的闭环：读 issue → 建分支 → 改代码 → 跑测试 → 提交 → git push -u origin <分支> → gh pr create 开 PR → 等 reviewer 闭环 → 独立审阅 P0–P2 清零且验证绿即视为已获合并授权（2026-11-30 主人定），直接用 scripts/review-claim.mjs merge 合并，不再向主人请示；禁止用 git push 直推 main 的方式合并。',
   '- 禁止 force push、禁止删除远端分支；文件编辑与命令工作目录限本项目工作区。以上由控制台权限层强制，违反的请求会被拒绝并记入审计。',
   '【PRD 引导触发】当对话收敛到「要做新功能/改造」时，先按 PRD 五话题（问题、目标、成功标准、非目标、用户场景）与主人确认需求，再动手；涉及跨模块新能力或产品取舍时，建议主人开设计会话出 PRD/Spec/DAG；涉及界面改动时，必须先出设计稿并经主人确认——服务端会拒绝缺 design 块的 UI 计划（DESIGN_BASELINE_MISSING），未经确认的设计稿不要进入实现。',
 ].join('\n');
@@ -1061,6 +1062,15 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       decision = decideByKind({ kind, params, known: record?.knownCalls?.get(params?.toolCall?.toolCallId), workspace: record?.cwd, writableDir: this.writableDir });
     } catch (error) {
       decision = { allow: false, reason: `裁定异常：${safeMessage(error)}`, optionId: null, toolKind: null, command: '', paths: [], title: '' };
+    }
+    // 文档级小修直推 main/master 的预授权（AGENTS.md §10 落盘口径，2026-11-30 主人定：不再每次请示）：
+    // 权限层判出的受保护直推，取 git 证据——待推送提交与未提交改动全部落在 docs/** 或根 Markdown——
+    // 才放行；证据不足、目标混杂或核验异常一律维持主人决策卡（fail closed）。
+    if (decision.ask && Array.isArray(decision.pushTargets) && decision.allowOptionId && kind === 'normal') {
+      let docsOnly = false;
+      try { docsOnly = await verifyDocsOnlyPush({ cwd: decision.cwd || record?.cwd, targets: decision.pushTargets }); }
+      catch { docsOnly = false; }
+      if (docsOnly) decision = { ...decision, allow: true, ask: false, optionId: decision.allowOptionId, reason: '文档级小修直推 main（§10 落盘口径：改动仅限 docs/ 与根 Markdown，预授权）' };
     }
     if (decision.ask && record && !record.closed) return this.#askOwner(record, params, decision);
     this.#auditPermission(record, params, decision);

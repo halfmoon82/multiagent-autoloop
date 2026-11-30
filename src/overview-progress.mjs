@@ -1,12 +1,12 @@
 // 总览 DAG 进度聚合：只读 <AGENT_AUTOLOOP_HOME>/dag-runs/*.json 里的根 run，
 // 转成与 public/progress-view.mjs 的 buildDagView 同构的 view（kind:'dag'），并入 /api/serial-progress。
+// 只在途 run 进进度区；已完结 run 由 /api/archive 收进「已归档」（2026-11-30 主人定，两端一致）。
 // 白名单字段出服务端：不带运行目录路径、授权快照、远端地址等原始 run 字段；损坏文件跳过并计数。
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { buildDagNodes, groupWaves, donutModel, dagRunSummary, segmentColor } from '../public/dag-model.mjs';
 import { isTerminal, ROOT_NODE } from './dag-run.mjs';
 
-export const MAX_FINISHED_RUNS = 5;
 const MAX_FILE_BYTES = 1024 * 1024;
 const CACHE_TTL_MS = 1000;
 
@@ -78,9 +78,10 @@ export function loadDagProgress({ directory, now = () => Date.now() } = {}) {
   const views = roots.sort((a, b) => stamp(b) - stamp(a)).map(run => {
     try { return { run, view: buildDagProgressView(run) }; } catch { skipped += 1; return null; }
   }).filter(Boolean);
+  // 2026-11-30 主人定：已完结 run 收进「已归档」（/api/archive 全量列出），不再滞留项目任务进度区——
+  // 与 App 端 2026-11-25 口径一致（活跃项直接展示环，完成的收进已归档）。进度区只留在途 run。
   const active = views.filter(item => !isTerminal(item.run.status));
-  const finished = views.filter(item => isTerminal(item.run.status)).slice(0, MAX_FINISHED_RUNS);
-  const result = { runs: [...active, ...finished].map(item => item.view), skipped, degraded: false };
+  const result = { runs: active.map(item => item.view), skipped, degraded: false };
   cache.set(directory, { at: now(), result });
   return result;
 }

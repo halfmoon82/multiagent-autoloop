@@ -66,6 +66,30 @@ function tokenize(command) {
     if (ch === '\\' && i + 1 < command.length) { text += command[++i]; has = true; continue; }
     if (/\s/.test(ch) && ch !== '\n') { endToken(); continue; }
     if (';&|\n(){}'.includes(ch)) { endSegment(); continue; }
+    if (ch === '>' || ch === '<') {
+      // 重定向不是命令参数：`2>&1`、`2>file`、`> file` 等整段丢弃——否则 `git push … 2>&1`
+      // 里的 `2>` 会被 push 分析误当 refspec，向主人弹「直推 2>」决策卡（2026-11-30 修复）。
+      if (/^[0-9]+$/.test(text)) { text = ''; has = false; } // fd 数字前缀（`2>` 的 2）不是参数
+      let j = i + 1;
+      while (j < command.length && command[j] === ch) j += 1; // >> / <<
+      if (command[j] === '&') { // >&1 / <&- ：fd 目标随操作符一起吃掉
+        j += 1;
+        while (j < command.length && /[0-9-]/.test(command[j])) j += 1;
+      } else {
+        while (j < command.length && /\s/.test(command[j]) && command[j] !== '\n') j += 1;
+        let fileQuote = null; // 目标文件名（可带引号/反斜杠）一并吃掉
+        while (j < command.length) {
+          const c = command[j];
+          if (fileQuote) { if (c === '\\' && fileQuote === '"') j += 1; else if (c === fileQuote) fileQuote = null; j += 1; continue; }
+          if (c === "'" || c === '"') { fileQuote = c; j += 1; continue; }
+          if (c === '\\') { j += 2; continue; }
+          if (/\s/.test(c) || ';&|(){}'.includes(c)) break;
+          j += 1;
+        }
+      }
+      i = j - 1;
+      continue;
+    }
     text += ch; has = true;
   }
   endSegment();
@@ -83,15 +107,22 @@ function analyzePush(args) {
     positional.push(arg);
   }
   if (positional.length < 2) return ask('git push 没有显式写出远端与分支名（裸 push / HEAD 推断），需要主人确认');
+  const offLimits = [];
   for (const spec of positional.slice(1)) {
     if (spec.startsWith('+')) return deny('禁止强制推送 refspec（+）');
     if (spec.startsWith(':')) return deny('禁止删除远端分支（:ref）');
     const parts = spec.split(':');
     if (parts.length > 2) return deny(`无法识别的 refspec：${spec}`);
     const dst = (parts[1] ?? parts[0]).replace(/^refs\/heads\//, '');
-    if (dst.includes('..') || !FEATURE_BRANCH.test(dst)) return ask(`直推 ${dst} 不在预授权范围（预授权只含 feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build/<topic> 分支），需要主人确认`);
+    if (dst.includes('..') || !FEATURE_BRANCH.test(dst)) offLimits.push(dst);
   }
-  return permit('feature 分支推送');
+  if (!offLimits.length) return permit('feature 分支推送');
+  const verdict = ask(`直推 ${offLimits[0]} 不在预授权范围（预授权只含 feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build/<topic> 分支），需要主人确认`);
+  // 直推目标全部是 main/master 时带 pushTargets 标记：调度会话据此做「文档级小修」git 核验
+  // （protected-push.mjs），证据齐全即按 §10 落盘口径预授权，不再每次惊动主人；
+  // 混有任何其他目标（tag、其他分支）则整单维持决策卡，不做部分放行。
+  if (offLimits.every(dst => /^(main|master)$/.test(dst))) return { ...verdict, pushTargets: offLimits };
+  return verdict;
 }
 
 function analyzeSegment(tokens, depth) {
@@ -122,7 +153,8 @@ export function analyzeCommand(command, depth = 0) {
   if (depth > 4) return deny('命令嵌套过深，无法审查');
   const text = String(command || '');
   let pending = null; // ask 先记下：同一命令里只要有一处硬拒绝，整条按拒绝处理
-  const take = result => { if (!result.allow && !result.ask) return result; if (result.ask && !pending) pending = result; return null; };
+  const asks = [];
+  const take = result => { if (!result.allow && !result.ask) return result; if (result.ask) { asks.push(result); if (!pending) pending = result; } return null; };
   for (const match of text.matchAll(/\$\(([^()]*)\)|`([^`]*)`/g)) {
     const hit = take(analyzeCommand(match[1] ?? match[2], depth + 1));
     if (hit) return hit;
@@ -131,7 +163,15 @@ export function analyzeCommand(command, depth = 0) {
     const hit = take(analyzeSegment(segment, depth));
     if (hit) return hit;
   }
-  return pending || permit('命令检查通过');
+  if (!pending) return permit('命令检查通过');
+  // pushTargets 只在「所有 ask 都是受保护分支直推」时保留并取并集：
+  // `git push origin main && git push origin v1.4.0` 这类混合命令若只核验 main，
+  // 未核验的 tag/分支会搭车放行——宁可多弹一次卡，不做部分放行。
+  if (asks.every(item => Array.isArray(item.pushTargets))) {
+    return { ...pending, pushTargets: [...new Set(asks.flatMap(item => item.pushTargets))] };
+  }
+  const { pushTargets, ...rest } = pending;
+  return rest;
 }
 
 // ---- 权限矩阵 ----
@@ -201,7 +241,7 @@ export function decideByKind({ kind, params, known, workspace, writableDir }) {
     if (!command) return result(deny('无法取得待执行命令（fail closed）'));
     const cwd = cwdOf(call);
     if (cwd && !isWithin(workspace, cwd)) return result(ask('命令工作目录越出项目工作区，需要主人确认'));
-    return result(analyzeCommand(command));
+    return result({ ...analyzeCommand(command), cwd: cwd || workspace || '' });
   }
   return result(ask(`${kind === 'normal' ? '普通' : kind}会话请求 ${toolKind} 类操作，需要主人确认`));
 }
