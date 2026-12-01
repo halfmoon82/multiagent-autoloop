@@ -167,6 +167,16 @@ const RING_BULGE = 12;
 const RING_INNER_STROKE = 7;
 const RING_INNER_GAP = 4;
 const RING_ACTIVE_KINDS = new Set(['active', 'review', 'rework']);
+// 等待人工决策（gated）：kind 与「阻塞」同为 blocked，按节点原始 state 区分（issue #452，主人 2026-12-01 定：
+// 等待态也要显示位置指针，空心样式与进行中区分）。与移动端 pages/core.mjs、
+// mobile/src/features/dag-ring/progress.mjs ringPointerMode 同口径，test/ring-waiting-pointer.test.mjs 守一致。
+const RING_WAITING_STATES = new Set(['gated']);
+function ringPointerMode(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (RING_ACTIVE_KINDS.has(node?.status?.kind)) return 'active';
+  if (RING_WAITING_STATES.has(String(node?.state ?? '').trim())) return 'waiting';
+  return null;
+}
 
 // 节点内进度 0..1：优先节点自报的 percent（串行编排器写入），否则回落到状态完成度档（DAG/未报 percent 的串行节点）。
 // reported=true 才是实测；档位是推导值，对外播报必须区分措辞，不把档位说成实测进度。
@@ -275,17 +285,24 @@ export function progressRing(view, { selectedId = '', onPick = null } = {}) {
     const filled = arc(innerRadius, index * innerShare, innerShare * inner.value, RING_INNER_STROKE, `ring-inner-fill ${node.status.kind}`);
     innerArcs.append(filled);
     // 正在开发的节点在进度弧内侧叠一枚三角指示，指向填充末端；并行时每个活跃节点各一枚。
-    if (RING_ACTIVE_KINDS.has(node.status.kind)) {
+    const pointerMode = ringPointerMode(node);
+    if (pointerMode) {
       // 指针 = 进度位置：落在内圈弧填充末端（与 nodeInnerProgress 同源），不是扇区中线。
-      const pointerAngleDeg = -90 + (index + inner.value) * step;
+      const fraction = count ? (index + inner.value) / count : 0;
+      const pointerAngleDeg = -90 + fraction * 360;
       const rad = (pointerAngleDeg * Math.PI) / 180;
       const pointAt = innerRadius - RING_INNER_STROKE / 2;
       const dot = document.createElementNS(NS, 'path');
       dot.setAttribute('d', `M ${center + pointAt * Math.cos(rad)} ${center + pointAt * Math.sin(rad)} L ${center + (pointAt - 5.5) * Math.cos(rad - 4.5 / pointAt)} ${center + (pointAt - 5.5) * Math.sin(rad - 4.5 / pointAt)} L ${center + (pointAt - 5.5) * Math.cos(rad + 4.5 / pointAt)} ${center + (pointAt - 5.5) * Math.sin(rad + 4.5 / pointAt)} Z`);
-      dot.setAttribute('class', 'ring-pointer');
+      // 等待人工决策用空心 waiting 样式与进行中实心区分（issue #452）。
+      dot.setAttribute('class', pointerMode === 'waiting' ? 'ring-pointer waiting' : 'ring-pointer');
       dot.dataset.ringPointer = node.id;
+      dot.dataset.ringPointerAt = fraction.toFixed(6);
+      dot.dataset.ringPointerMode = pointerMode;
       const pointerTip = document.createElementNS(NS, 'title');
-      pointerTip.textContent = `进行中：${node.title}（${node.status.label}）`;
+      pointerTip.textContent = pointerMode === 'waiting'
+        ? `等待人工决策：${node.title}`
+        : `进行中：${node.title}（${node.status.label}）`;
       dot.append(pointerTip);
       pointers.append(dot);
     }

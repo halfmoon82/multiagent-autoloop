@@ -345,6 +345,9 @@ test('浏览器：总览活跃环点节点膨出说明、详情跳 DAG 页；已
     publish: { nodes: { [nodeId]: { state: status === 'done' ? 'accepted' : 'dev', slot: 1 } } },
   });
   const rootA = mkRun('dagrun-live', projectA, 'plan-a', 'node-a', 'running');
+  // issue #452：链上同时有「开发中」与「等待人工决策」（gated）节点，验证等待态位置指针。
+  rootA.nodes.push({ id: 'node-g', title: 'node-g 标题', depends_on: [], contract: { input: 'node-g 输入', output: 'node-g 输出', error_behavior: '保留', acceptance_example: '验收' } });
+  rootA.publish.nodes['node-g'] = { state: 'gated', gateReason: '尝试满 3 次仍失败' };
   const rootB = mkRun('dagrun-dead', projectB, 'plan-b', 'node-b', 'done');
   // /api/archive 从数据目录读运行记录（与网页「已归档的任务环」同源）。
   mkdirSync(path.join(root, 'dag-runs'), { recursive: true });
@@ -382,10 +385,14 @@ test('浏览器：总览活跃环点节点膨出说明、详情跳 DAG 页；已
   // 活跃环卡片（fix6 网页同款）：扇区数 = 节点数，中心总进度，弧排节点标签，进行中节点内圈指针。
   const ringCard = page.locator('[data-ring-card="dag:dagrun-live"]');
   await ringCard.waitFor({ timeout: 6000 });
-  assert.equal(await ringCard.locator('.ring-seg').count(), 1, '一个节点一个扇区');
-  assert.match(await ringCard.innerText(), /总进度 · 1 个节点/);
-  assert.equal(await ringCard.locator('.ring-label').count(), 1, '扇区内弧排节点标签');
-  assert.equal(await ringCard.locator('.ring-pointer').count(), 1, '进行中节点的内圈指针');
+  assert.equal(await ringCard.locator('.ring-seg').count(), 2, '一个节点一个扇区');
+  assert.match(await ringCard.innerText(), /总进度 · 2 个节点/);
+  assert.equal(await ringCard.locator('.ring-label').count(), 2, '扇区内弧排节点标签');
+  assert.equal(await ringCard.locator('.ring-pointer').count(), 2, '进行中与等待人工决策各一枚内圈指针（issue #452）');
+  // 等待态指针：waiting 样式类与进行中区分，title 如实写「等待人工决策：<节点名>」。
+  assert.equal(await ringCard.locator('.ring-pointer.waiting').count(), 1, 'gated 节点有空心等待态指针');
+  const waitingTip = await page.evaluate(() => document.querySelector('[data-ring-card="dag:dagrun-live"] .ring-pointer.waiting title')?.textContent || '');
+  assert.equal(waitingTip, '等待人工决策：node-g 标题');
   assert.match(await ringCard.innerText(), /并行 DAG/);
   assert.match(await ringCard.locator('[data-chip="cost-today"]').innerText(), /^今日费用 /, '费用汇总条');
 

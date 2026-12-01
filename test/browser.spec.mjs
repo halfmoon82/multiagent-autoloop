@@ -146,9 +146,10 @@ const schedulingSessions = {
 const rulesFile = path.join(root, 'rules.json'); writeFileSync(rulesFile, JSON.stringify(rawRules));
 const detourSample = {
   detoured: { id: 'wb-hy4-browser', status: 'detoured', blockedAt: '2026-11-15T00:24:04.000Z', blockedAgent: 'workbuddy', blockedModel: 'hy4free', evidence: 'WP8 连续 5 次 refusal（429 配额）', fallbackAgent: 'claude', rules: [{ name: 'demo 巡检', originalTo: 'workbuddy' }], probe: { command: ['/secret/probe.sh'], cooldownMinutes: 30 }, lastProbeAt: null, lastProbeOk: null, history: [] },
+  manual: { id: 'wb-hy4-manual-browser', status: 'detoured', blockedAt: '2026-11-15T01:24:04.000Z', blockedAgent: 'codex-full', evidence: '人工登记绕行，未配置自动探测', fallbackAgent: 'claude', rules: [{ name: 'demo 巡检', originalTo: 'codex-full' }], probe: { command: null, cooldownMinutes: 30 }, lastProbeAt: null, lastProbeOk: null, history: [] },
   reverted: { id: 'wb-hy4-old', status: 'reverted', blockedAt: '2026-11-14T00:00:00.000Z', revertedAt: '2026-11-15T01:00:00.000Z', blockedAgent: 'workbuddy', blockedModel: 'hy4free', evidence: '旧绕行已回归', fallbackAgent: 'claude', rules: [{ name: 'demo 巡检', originalTo: 'workbuddy' }], probe: { command: ['/secret/probe.sh'], cooldownMinutes: 30 }, lastProbeAt: '2026-11-15T01:00:00.000Z', lastProbeOk: true, history: [] },
 };
-writeFileSync(path.join(root, 'detours.json'), JSON.stringify({ detours: [detourSample.detoured, detourSample.reverted] }));
+writeFileSync(path.join(root, 'detours.json'), JSON.stringify({ detours: [detourSample.detoured, detourSample.manual, detourSample.reverted] }));
 const cliPath = path.join(root, 'check.sh'); writeFileSync(cliPath, '#!/bin/sh\nexit 0\n'); chmodSync(cliPath, 0o700);
 const hubEvents = [];
 // 台账翻页的历史轮次：demo 巡检在 ?before= 页里还有更早完成的两轮，
@@ -271,6 +272,7 @@ try {
   assert.ok(!retryingText.includes('wb-hy4-old'), 'a reverted detour must not be listed anymore');
   const attentionText = await page.locator('#attention-list').innerText();
   assert.ok(attentionText.includes('绕行中'), 'the scheduling-handled queue must surface the active detour too');
+  assert.ok(attentionText.includes('需人工回归（未配置自动探测）'), 'a detour without a probe command must not pretend automatic verification is pending');
   await page.locator('#project-filter').selectOption('');
   assert.ok((await page.locator('#running-list').innerText()).includes('恢复测试'), 'clearing the project filter restores the full overview');
   await page.screenshot({ path: path.join(output, 'console-desktop.png'), fullPage: true });
