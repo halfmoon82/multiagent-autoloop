@@ -251,3 +251,21 @@ test('resolveConsoleName：可选显示名，去控制字符并截断，空值�
   assert.equal(resolveConsoleName(' 笔记本\n '), '笔记本');
   assert.equal(resolveConsoleName('x'.repeat(80)).length, 60);
 });
+
+// ---- 消息分类（2026-12-01 推送全灭事故）：不带 category 的消息被华为按资讯营销类频控（每设备每日 2~5 条），
+// 超额异步丢弃且 REST 仍返回 80000000——表现为「API 成功但手机完全收不到」。主人已获批「工作事项提醒」自分类权益，
+// 本控制台全部通知（待办/待我处理/会话回复/节点与整链完成）均属工作事项/流程提醒场景，统一携带 category=WORK。
+test('全部通知种类携带华为消息分类 category=WORK（自分类权益生效前提）', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  await dispatcher.dispatch({ ...todo(), badgeCount: 1 });
+  await dispatcher.dispatch({ kind: 'permission-request', key: 'permission-request:s1:p1', title: 't', body: 'b', badgeCount: 1, click: { page: 'session', sessionId: 's1' } });
+  for (const kind of ['node-done', 'session-reply', 'chain-done']) {
+    await dispatcher.dispatch({ kind, key: `${kind}:x:1`, title: 't', body: 'b', click: { page: 'x' } });
+  }
+  assert.equal(fake.calls.sends.length, 5);
+  for (const send of fake.calls.sends) {
+    assert.equal(send.body.message.android.notification.category, 'WORK',
+      `kind=${JSON.parse(send.body.message.data).kind} 必须携带 category=WORK，否则被按营销类频控静默丢弃`);
+  }
+});
