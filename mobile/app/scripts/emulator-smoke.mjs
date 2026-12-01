@@ -228,9 +228,8 @@ function main() {
       if (texts.length < 2) throw new StepFailure(`「${label}」页没有可见数据内容（仅 ${texts.length} 个文本节点）`);
       return { reason: `${texts.length} 个文本节点` };
     }]),
-    ['常驻通知出现', () => {
-      if (!/NoMoTo 在线/.test(sh(serialA, 'dumpsys notification --noredact'))) throw new StepFailure('系统通知里没有「NoMoTo 在线」常驻通知');
-    }],
+    // 2026-12-01 决策（decision-remove-keepalive-20261201）：常驻保活与「NoMoTo 在线」常驻通知已移除，
+    // 原「常驻通知出现」步骤同步移除；待办通知由存活 H5 转发或华为推送产出。
     ['锁屏直复一条待办', () => {
       adb(serialA, ['shell', 'input', 'keyevent', 'KEYCODE_SLEEP']);
       adb(serialA, ['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']);

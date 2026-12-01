@@ -1,7 +1,7 @@
 package cool.autoloop.console.notify;
 
 import android.content.Context;
-import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.webkit.JavascriptInterface;
@@ -10,8 +10,10 @@ import org.json.JSONObject;
 
 /**
  * window.AutoloopNotify 的原生实现。JS 侧传 JSON 字符串，@JavascriptInterface 方法
- * 切回主线程执行 start/stop/notify/cancel/onReply/setBadge；onReply 注册 JS 回调名，
+ * 切回主线程执行 notify/cancel/onReply/setBadge/setReplyContext；onReply 注册 JS 回调名，
  * 直复到达时由桥回拨该回调，供 H5 更新本地状态。
+ * 2026-12-01 起常驻保活移除（decision-remove-keepalive-20261201）：不再有 start/stop 前台服务；
+ * setReplyContext 下发直复上下文（设备令牌+基址），供 RemoteInput 直复回写答案。
  */
 final class AutoloopNotifyBridge {
   private final AutoLoopNotifications plugin;
@@ -21,44 +23,39 @@ final class AutoloopNotifyBridge {
     this.plugin = plugin;
   }
 
-  /** start(optionsJson)：启动 dataSync 前台服务，options 含 deviceToken/intervalMs/baseUrl。 */
+  /** setReplyContext(optionsJson)：下发/清除直复上下文 {deviceToken, baseUrl}；空值表示清除（未绑定/关闭偏好/401）。 */
   @JavascriptInterface
-  public void start(String options) {
+  public void setReplyContext(String options) {
     main.post(() -> {
-      Intent intent = new Intent(plugin.getContext(), ForegroundService.class);
       try {
-        JSONObject optionsJson = new JSONObject(options);
-        intent.putExtra(ForegroundService.EXTRA_DEVICE_TOKEN,
-            optionsJson.optString("deviceToken", ""));
-        intent.putExtra(ForegroundService.EXTRA_INTERVAL_MS,
-            optionsJson.optLong("intervalMs", 15_000L));
-        intent.putExtra(ForegroundService.EXTRA_BASE_URL,
-            optionsJson.optString("baseUrl", ""));
-      } catch (Exception ignored) { /* 参数缺失时用服务内已持久化的配置 */ }
-      androidx.core.content.ContextCompat.startForegroundService(plugin.getContext(), intent);
+        JSONObject json = new JSONObject(options);
+        String token = json.optString("deviceToken", "");
+        String base = json.optString("baseUrl", "");
+        SharedPreferences.Editor editor = plugin.getContext()
+            .getSharedPreferences(NotifyChannels.PREFS, Context.MODE_PRIVATE).edit();
+        if (token.isEmpty() || base.isEmpty()) {
+          editor.remove(NotifyChannels.KEY_DEVICE_TOKEN).remove(NotifyChannels.KEY_BASE_URL);
+        } else {
+          editor.putString(NotifyChannels.KEY_DEVICE_TOKEN, token).putString(NotifyChannels.KEY_BASE_URL, base);
+        }
+        editor.apply();
+      } catch (Exception ignored) { /* 参数非法则保持原上下文 */ }
     });
   }
 
-  /** stop()：停止前台服务并移除常驻通知。 */
-  @JavascriptInterface
-  public void stop() {
-    main.post(() -> plugin.getContext().stopService(
-        new Intent(plugin.getContext(), ForegroundService.class)));
-  }
-
-  /** notify(descriptorJson)：按 H5 descriptor 发一条系统通知（待办或节点完成）。 */
+  /** notify(descriptorJson)：按 H5 descriptor 发一条系统通知（待办/节点完成/会话回复/待我允许）。 */
   @JavascriptInterface
   public void notify(String descriptor) {
     main.post(() -> {
       try {
         JSONObject data = new JSONObject(descriptor);
-        // descriptor.kind 是 JS 契约值（todo / node-done / session-reply），映射到对应通知渠道。
+        // descriptor.kind 是 JS 契约值（todo / node-done / session-reply / permission-request），映射到对应通知渠道。
         String kind = data.optString("kind", "todo");
         String channel = "todo".equals(kind) ? NotifyChannels.CHANNEL_TODO
-            : "session-reply".equals(kind) ? NotifyChannels.CHANNEL_SESSION
+            : ("session-reply".equals(kind) || "permission-request".equals(kind)) ? NotifyChannels.CHANNEL_SESSION
             : NotifyChannels.CHANNEL_NODE_DONE;
-        // 与 ForegroundService 共用 kind:id:revision 键和持久化集合：进程重启后不重复，
-        // 两条路径（H5 转发、常驻服务轮询）对同一事项也只发一次。
+        // 与 onMessageReceived 共用 kind:id:revision 键和持久化集合：进程重启后不重复，
+        // 两条存活路径（H5 转发、推送 data 消息）对同一事项也只发一次。
         String key = data.optString("key", data.optString("id", ""));
         if (!NotifyChannels.claimPersistent(plugin.getContext(), key)) return; // 同一事项不重复通知
         NotifyChannels.postDescriptor(plugin.getContext(), data, channel);
@@ -94,7 +91,7 @@ final class AutoloopNotifyBridge {
     return AutoLoopNotifications.takeLaunchRoute();
   }
 
-  /** setBadge(count)：设置应用角标数量（随开放待办数变化）。 */
+  /** setBadge(count)：设置桌面角标数量（开放待办+未决权限，随处理清零），走华为角标广播。 */
   @JavascriptInterface
   public void setBadge(int count) {
     main.post(() -> NotifyChannels.setBadge(plugin.getContext(), count));

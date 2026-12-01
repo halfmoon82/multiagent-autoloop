@@ -2,13 +2,14 @@
 // 真链路：N1 分发器（createPushDispatcher，fake 华为 API）产出 data 载荷
 //        → 载荷经 fake 原生桥交回 App
 //        → N2 路由（parsePushRoute / resolvePushRoute / attachPushClient）解析来源控制台并定位。
-// 覆盖：四类事件 × 多设备 × 偏好矩阵 × 解绑失效 × 凭据清洗 × 重复抑制 × 多控制台来源标识贯通。
+// 覆盖：五类事件（含 2026-12-01 新增的 permission-request 待我允许）× 多设备 × 偏好矩阵 × 解绑失效 × 凭据清洗 × 重复抑制 × 多控制台来源标识贯通。
 // 全程不调用真实华为 API、不需要真实凭据；凭据均为合成占位值。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPushDispatcher } from '../src/push-dispatch.mjs';
 import {
   buildTodoNotification, buildNodeDoneNotification, buildChainDoneNotification, buildSessionReplyNotification,
+  buildPermissionNotification,
 } from '../mobile/src/features/notifications/index.mjs';
 import {
   parsePushRoute, resolvePushRoute, applyPushRoute, attachPushClient,
@@ -57,6 +58,8 @@ function descriptors() {
     nodeDone: buildNodeDoneNotification({ runId: 'r1', nodeId: 'n1', advanceId: 'a1', outcome: 'done', summary: '节点完成', project: '/p/demo', detail: { prUrl: 'https://x/pr/1', commit: 'deadbeef', tests: 'pass' } }),
     chainDone: buildChainDoneNotification({ type: 'dag.chain.complete', runId: 'r1', planName: 'plan', project: '/p/demo' }),
     sessionReply: buildSessionReplyNotification({ id: 's1', kind: 'normal', title: '会话 token=secret-abc', project: '/p/demo', messages: [{ role: 'agent', at: '2026-11-30T00:00:00Z' }] }),
+    // 待我允许（decision-notify-permission-request-20261201）：command 含合成敏感参数，验证不进载荷。
+    permissionRequest: { ...buildPermissionNotification({ id: 's2', kind: 'scheduling', title: '会话 token=secret-abc', project: '/p/demo', pendingPermissions: [{ id: 'p1', toolKind: 'shell', title: '运行命令', command: 'deploy --token=sk-syntheticN4cmd', paths: [], reason: '需要部署 password=hunter2secret', at: '2026-12-01T00:00:00Z' }] }), badgeCount: 2 },
   };
 }
 function makeDispatcher(fake, targets, extra = {}) {
@@ -91,7 +94,7 @@ function appHarness({ current = A, consoles = CONSOLES } = {}) {
 
 // ======================= N1 分发矩阵（fake 华为 API） =======================
 
-test('四类事件 × 多设备 × 偏好矩阵：符合偏好的设备各收一条，来源标识随载荷逐设备贯通', async () => {
+test('五类事件 × 多设备 × 偏好矩阵：符合偏好的设备各收一条，来源标识随载荷逐设备贯通', async () => {
   const fake = fakeHuawei();
   const deskA = device(A, on());
   const laptopB = device(B);                       // 缺省偏好 = 开启
@@ -102,8 +105,8 @@ test('四类事件 × 多设备 × 偏好矩阵：符合偏好的设备各收一
   for (const d of Object.values(ds)) {
     assert.deepEqual((await dispatcher.dispatch(d)).sort(), [deskA.id, laptopB.id].sort());
   }
-  assert.equal(fake.calls.sends.length, 8, '4 类事件 × 2 台符合偏好设备');
-  assert.equal(new Set(fake.calls.sends.map(s => deliveredData(s).kind)).size, 4);
+  assert.equal(fake.calls.sends.length, 10, '5 类事件 × 2 台符合偏好设备');
+  assert.equal(new Set(fake.calls.sends.map(s => deliveredData(s).kind)).size, 5);
   const data = byToken(fake);
   // 来源标识贯通：每台设备收到的是它注册时访问的那台控制台的地址。
   assert.equal(data[deskA.pushToken].consoleOrigin, A);
@@ -121,8 +124,32 @@ test('凭据清洗：事件正文疑似凭据、client secret、push token、acc
   for (const d of Object.values(descriptors())) await dispatcher.dispatch(d);
   const payload = JSON.stringify(fake.calls.sends.map(s => deliveredData(s)));
   assert.ok(!payload.includes('sk-syntheticN4') && !payload.includes('hunter2secret') && !payload.includes('secret-abc'), '正文凭据被清洗');
+  assert.ok(!payload.includes('sk-syntheticN4cmd') && !payload.includes('deploy'), 'permission-request 的完整 command 不进载荷');
   assert.ok(!payload.includes(SECRET) && !payload.includes('push-token-') && !payload.includes('access-'), '凭据/推送 token/access token 不入 data');
   assert.ok(!logs.join('\n').includes(SECRET) && !logs.join('\n').includes(target.pushToken), '日志脱敏');
+});
+
+test('待我允许端到端：permission-request 经 N1 派发带角标与来源标识，route 落到会话详情', async () => {
+  const fake = fakeHuawei();
+  const target = device(B, on());
+  const { dispatcher } = makeDispatcher(fake, [target]);
+  await dispatcher.dispatch(descriptors().permissionRequest);
+  assert.equal(fake.calls.sends.length, 1);
+  const send = fake.calls.sends[0];
+  const data = deliveredData(send);
+  assert.equal(data.kind, 'permission-request');
+  assert.equal(data.consoleOrigin, B, '来源标识贯通');
+  assert.deepEqual(data.route, { page: 'session', sessionId: 's2' }, '点击直达会话决策卡');
+  assert.equal(send.body.message.android.notification.badge.set_num, 2, '未决权限计入角标（描述符 badgeCount）');
+  // N2 路由解析：与 session-reply 同路（page=session）。
+  const route = parsePushRoute(JSON.stringify(data));
+  assert.ok(route, 'permission-request 载荷被 N2 识别');
+  assert.equal(route.origin, B);
+  // 对照：todo 带角标；node-done 不带。
+  await dispatcher.dispatch({ ...descriptors().todo, badgeCount: 1 });
+  assert.equal(fake.calls.sends.at(-1).body.message.android.notification.badge.set_num, 1);
+  await dispatcher.dispatch(descriptors().nodeDone);
+  assert.equal(fake.calls.sends.at(-1).body.message.android.notification.badge, undefined);
 });
 
 test('重复抑制：同 key 只推一次，revision 变化产生新 key 再推；并发同 key 不双推', async () => {
@@ -169,6 +196,7 @@ test('来源标识贯通：N1 真实派发的载荷喂给 parsePushRoute，四�
     nodeDone: () => descriptors().nodeDone,
     chainDone: () => descriptors().chainDone,
     sessionReply: () => descriptors().sessionReply,
+    permissionRequest: () => descriptors().permissionRequest,
   };
   for (const [name, make] of Object.entries(cases)) {
     const fake = fakeHuawei();

@@ -1,4 +1,5 @@
-// notify-events 节点边界测试：会话新回复（session-reply）通知事件源 + 移动端桥接 + 原生保活接线。
+// notify-events 节点边界测试：会话新回复（session-reply）与待我允许（permission-request）通知事件源 + 移动端桥接 + 原生通知接线。
+// 2026-12-01 决策（台账 decision-remove-keepalive-20261201 / decision-notify-permission-request-20261201）：常驻保活移除，通知收敛华为推送。
 // 纯逻辑 / 注入 transport / 读源码断言，不调用真实模型、真机推送。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,7 +10,8 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { chromium } from '@playwright/test';
 import {
-  NOTIFICATION_KINDS, buildSessionReplyNotification, shouldPushSessionReply,
+  NOTIFICATION_KINDS, buildSessionReplyNotification, buildPermissionNotification, shouldPushSessionReply,
+  badgeCount,
   createNotifyBridge, openSessionFromNotification,
   setActiveSession, takePendingSession, takeLaunchRoute, OPEN_SESSION_EVENT,
 } from '../mobile/src/features/notifications/index.mjs';
@@ -67,6 +69,48 @@ test('session-reply 不泄露疑似凭据', () => {
   assert.ok(!JSON.stringify(d).includes('sk-abcdef123456'));
 });
 
+// ---- permission-request（待我允许，decision-notify-permission-request-20261201）----
+const withPerms = (id, kind, perms) => ({ id, kind, prompt: `${kind} 会话 ${id}`, project: '/work/demo', status: 'running', messages: [], pendingPermissions: perms });
+const perm = (id, extra = {}) => ({ id, toolKind: 'shell', title: '运行命令', command: 'rm -rf /tmp/x --token=sk-secretCMD', paths: ['/tmp/x'], reason: '需要清理临时目录', at: '2026-12-01T01:00:00Z', ...extra });
+
+test('permission-request 描述符：去重键=sessionId+permission id，点击落到会话详情，计入角标', () => {
+  const d = buildPermissionNotification(withPerms('s1', 'scheduling', [perm('p1')]));
+  assert.equal(d.kind, NOTIFICATION_KINDS.PERMISSION);
+  assert.equal(d.kind, 'permission-request');
+  assert.equal(d.sessionId, 's1');
+  assert.equal(d.key, 'permission-request:s1:p1');
+  assert.equal(d.id, 'permission-request:s1');
+  assert.deepEqual({ page: d.click.page, sessionId: d.click.sessionId }, { page: 'session', sessionId: 's1' });
+  assert.ok(d.badgeKey, '待我允许计入桌面角标');
+  assert.match(d.title, /允许/);
+});
+
+test('permission-request 安全口径：白名单字段（会话标题/toolKind/reason），完整 command 不进通知', () => {
+  const d = buildPermissionNotification(withPerms('s1', 'scheduling', [perm('p1')]));
+  const text = JSON.stringify(d);
+  assert.ok(!text.includes('rm -rf'), '完整命令不进通知载荷');
+  assert.ok(!text.includes('sk-secretCMD'), '命令里的敏感参数不进通知载荷');
+  assert.ok(text.includes('shell'), 'toolKind 进通知');
+  assert.ok(text.includes('需要清理临时目录'), 'reason 进通知');
+  const dirty = buildPermissionNotification(withPerms('s2', 'normal', [perm('p2', { reason: 'token=sk-abcdef123456 需要' })]));
+  assert.ok(!JSON.stringify(dirty).includes('sk-abcdef123456'), 'reason 沿用 clean() 凭据清洗');
+});
+
+test('permission-request 字段缺失容忍：无会话 id / 无未决权限 / 非对象返回 null', () => {
+  assert.equal(buildPermissionNotification(null), null);
+  assert.equal(buildPermissionNotification({}), null);
+  assert.equal(buildPermissionNotification({ id: 's', pendingPermissions: [] }), null);
+  assert.equal(buildPermissionNotification({ id: 's', pendingPermissions: [null, {}, { id: '' }] }), null);
+});
+
+test('badgeCount 统一口径：开放待办 + 有未决权限的会话（decision-notify-permission-request-20261201）', () => {
+  const cards = [{ id: 1, state: 'open' }, { id: 2, state: 'decided' }];
+  assert.equal(badgeCount(cards), 1, '不传会话时保持旧口径');
+  assert.equal(badgeCount(cards, null), 1);
+  assert.equal(badgeCount(cards, [withPerms('s1', 'scheduling', [perm('p1')]), withPerms('s2', 'normal', [])]), 2);
+  assert.equal(badgeCount([], [withPerms('s1', 'normal', [perm('a'), perm('b')])]), 1, '同一会话多个未决权限只算 1');
+});
+
 test('shouldPushSessionReply：仅 App 后台或不在该会话详情页时推送', () => {
   assert.equal(shouldPushSessionReply({ appVisible: false, activeSessionId: 's1', sessionId: 's1' }), true);
   assert.equal(shouldPushSessionReply({ appVisible: true, activeSessionId: 's2', sessionId: 's1' }), true);
@@ -114,6 +158,51 @@ test('事件源：普通/设计/调度三类会话都发，且与待办、节点
   await notifier.poll();
   assert.deepEqual(notes.filter(n => n.kind === 'session-reply').map(n => n.sessionType).sort(), ['design', 'normal', 'scheduling']);
   assert.equal(notes.filter(n => n.kind === 'todo').length, 1);
+});
+
+test('事件源：有未决权限的会话产出 permission-request；权限处理掉后同键不再通知、新权限再通知', async () => {
+  const { notes, notifier } = driver([{ cards: [] }], [
+    [withPerms('s1', 'scheduling', [perm('p1')])],
+    [withPerms('s1', 'scheduling', [perm('p1')])],
+    [withPerms('s1', 'scheduling', [])],          // 已处理
+    [withPerms('s1', 'scheduling', [perm('p2')])], // 新权限请求
+  ]);
+  await notifier.poll(); // 首轮种子
+  assert.equal(notes.length, 0, '重启时存量未决权限不刷屏（角标仍计数）');
+  await notifier.poll();
+  assert.equal(notes.filter(n => n.kind === 'permission-request').length, 0, '同键不重复');
+  await notifier.poll();
+  await notifier.poll();
+  const perms = notes.filter(n => n.kind === 'permission-request');
+  assert.equal(perms.length, 1);
+  assert.equal(perms[0].key, 'permission-request:s1:p2');
+  assert.ok(!JSON.stringify(perms[0]).includes('rm -rf'), 'command 不进通知');
+});
+
+test('事件源：待办描述符携带 badgeCount（开放待办+未决权限），供 Push Kit 角标 set_num', async () => {
+  const { notes, notifier } = driver(
+    [{ cards: [] }, { cards: [{ id: 1, state: 'open', title: 't', createdAt: 'c1' }] }],
+    [[], [withPerms('s1', 'scheduling', [perm('p1')])]],
+  );
+  await notifier.poll();
+  await notifier.poll();
+  const todo = notes.find(n => n.kind === 'todo');
+  const permission = notes.find(n => n.kind === 'permission-request');
+  assert.equal(todo.badgeCount, 2, '1 开放待办 + 1 未决权限会话');
+  assert.equal(permission.badgeCount, 2, 'permission-request 同口径');
+});
+
+test('事件源：角标同步把未决权限计入（setBadge = 开放待办 + 未决权限会话）', async () => {
+  const badges = [];
+  const { notifier } = driver(
+    [{ cards: [{ id: 1, state: 'open', title: 't', createdAt: 'c1' }] }, { cards: [] }],
+    [[withPerms('s1', 'normal', [perm('p1')])], [withPerms('s1', 'normal', [])]],
+    { setBadge: n => badges.push(n) },
+  );
+  await notifier.poll();
+  assert.equal(badges.at(-1), 2);
+  await notifier.poll();
+  assert.equal(badges.at(-1), 0, '待办与权限都处理后角标清零');
 });
 
 test('事件源：会话来源失败/脏数据不影响主流程与其他通知', async () => {
@@ -185,45 +274,39 @@ test('点击通知回到对应会话页：切到会话 Tab 并交付 sessionId',
   assert.equal(openSessionFromNotification(null, { page: 'session', sessionId: 's1' }), false);
 });
 
-// ---- 原生保活接线：真机从未生效的根因回归 ----
+// ---- 原生通知接线（2026-12-01 起：无常驻保活，存活本地通知由 H5 轮询与 onMessageReceived 两路产出）----
 const NATIVE = 'mobile/app/native/java/cool/autoloop/console/notify';
 
-test('根因1：服务内不得动态注册无 flag 的 receiver（Android 14 起会崩溃），回复接收器在清单声明', () => {
-  const service = read(`${NATIVE}/ForegroundService.java`);
-  assert.ok(!/registerReceiver\s*\(/.test(service.replace(/\/\/.*$/gm, '')), 'ForegroundService 不应再 registerReceiver');
+test('直复接收器在清单声明（显式 Intent 投递）；服务内不得动态注册无 flag 的 receiver', () => {
   const manifest = read('mobile/app/native/manifest-additions.xml');
   assert.match(manifest, /<receiver[^>]*cool\.autoloop\.console\.notify\.NotifyReplyReceiver/);
   assert.match(manifest, /<receiver[^>]*android:exported="false"/);
-});
-
-test('根因2：前台服务经 startForegroundService 拉起，并带 dataSync 类型启动前台', () => {
-  const bridge = read(`${NATIVE}/AutoloopNotifyBridge.java`);
-  const plugin = read(`${NATIVE}/AutoLoopNotifications.java`);
-  for (const text of [bridge, plugin]) {
-    assert.match(text, /startForegroundService/);
-    assert.ok(!/getContext\(\)\.startService\(/.test(text), '不得再用 startService 拉前台服务');
+  for (const rel of ['AutoloopNotifyBridge.java', 'AutoLoopNotifications.java', 'NotifyChannels.java']) {
+    assert.ok(!/registerReceiver\s*\(/.test(read(`${NATIVE}/${rel}`).replace(/\/\/.*$/gm, '')), `${rel} 不应 registerReceiver`);
   }
-  const service = read(`${NATIVE}/ForegroundService.java`);
-  assert.match(service, /FOREGROUND_SERVICE_TYPE_DATA_SYNC/);
 });
 
-test('根因3：去重持久化 + 首轮种子，服务重启不刷屏；通知带点击意图，并轮询会话新回复', () => {
+test('去重持久化 + 通知带点击意图 + 会话渠道；正在看的会话详情不推送', () => {
   const channels = read(`${NATIVE}/NotifyChannels.java`);
   assert.match(channels, /putStringSet|getStringSet/, '去重键需持久化');
   assert.match(channels, /setContentIntent/, '通知必须可点击');
   assert.match(channels, /CHANNEL_SESSION/);
-  const service = read(`${NATIVE}/ForegroundService.java`);
-  assert.match(service, /api\/sessions/);
-  assert.match(service, /session-reply:/);
-  assert.match(service, /seeded/);
-  assert.match(service, /AppVisibility|isForeground/, '前台且在该会话详情页时不推送');
+  const push = read('mobile/app/native/java/cool/autoloop/console/push/AutoLoopPushService.java');
+  assert.match(push, /AppVisibility|shouldPushSession/, '前台且在该会话详情页时不推送');
 });
 
-test('通知渠道三类齐全，权限声明含通知与前台服务', () => {
-  const manifest = read('mobile/app/native/manifest-additions.xml');
-  for (const p of ['POST_NOTIFICATIONS', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_DATA_SYNC']) assert.match(manifest, new RegExp(p));
+test('通知渠道三类齐全，权限声明含通知与华为角标、不含前台服务', () => {
+  const manifest = read('mobile/app/native/manifest-additions.xml').replace(/<!--[\s\S]*?-->/g, '');
+  for (const p of ['POST_NOTIFICATIONS', 'com.huawei.android.launcher.permission.CHANGE_BADGE']) assert.match(manifest, new RegExp(p));
+  assert.ok(!/FOREGROUND_SERVICE/.test(manifest), '保活移除后不再声明前台服务权限');
   const channels = read(`${NATIVE}/NotifyChannels.java`);
   for (const c of ['CHANNEL_TODO', 'CHANNEL_NODE_DONE', 'CHANNEL_SESSION']) assert.match(channels, new RegExp(c));
+});
+
+test('原生桥与推送服务把 permission-request 归入会话渠道（高重要度、无直复动作）', () => {
+  for (const rel of [`${NATIVE}/AutoloopNotifyBridge.java`, 'mobile/app/native/java/cool/autoloop/console/push/AutoLoopPushService.java']) {
+    assert.match(read(rel), /permission-request/, `${rel} 需识别 permission-request`);
+  }
 });
 
 test('事件源默认惰性读控制台会话管理器；未装配时不通知也不报错', async () => {
@@ -450,7 +533,7 @@ test('通知页：会话接口失败时传 null（不种子），不是空数组
 test('原生：JS 转发的通知走持久化去重，与常驻服务共用同一键，进程重启不重复', () => {
   const bridge = read(`${NATIVE}/AutoloopNotifyBridge.java`);
   assert.match(bridge, /claimPersistent\(plugin\.getContext\(\), key\)/);
-  assert.ok(!/"notified:"\s*\+/.test(bridge), '键不加前缀，和 ForegroundService 的 kind:id:revision 一致');
+  assert.ok(!/"notified:"\s*\+/.test(bridge), '键不加前缀，与 kind:id:revision 契约一致');
   assert.ok(!/NotifyChannels\.claim\(key\)/.test(bridge));
 });
 

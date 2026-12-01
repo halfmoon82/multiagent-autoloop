@@ -1,13 +1,14 @@
 // 通知接线纯逻辑：把 notifications 契约生成的 descriptor 交给原生 AutoloopNotify 桥，
-// 并负责去重、角标、直复回写与授权失效停服。无 DOM、无 Node 内置模块，浏览器与 Node 都可导入。
+// 并负责去重、角标、直复回写与授权失效清理。无 DOM、无 Node 内置模块，浏览器与 Node 都可导入。
 // 内容/去重/冷却的权威口径在 contract.mjs，这里不新建第二套通知状态。
+// 2026-12-01 决策（decision-remove-keepalive-20261201）：常驻保活前台服务移除，不再 start/stop 原生服务；
+// 改为向原生下发「直复上下文」（设备令牌+控制台基址），供存活场景本地通知的 RemoteInput 直复回写。
 import {
-  buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, shouldPushSessionReply,
-  isNotifiableNodeEvent, badgeCount,
+  buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, buildPermissionNotification,
+  shouldPushSessionReply, isNotifiableNodeEvent, badgeCount,
 } from './contract.mjs';
 
 export const NOTIFY_PREFERENCE_KEY = 'autoloop.notify.enabled';
-export const NOTIFY_INTERVAL_MS = 15000;
 export const REPLY_CALLBACK_NAME = 'AutoloopNotifyReply';
 const NOTIFY_ENABLED_DEFAULT = true;
 
@@ -51,14 +52,13 @@ export function createNotifyBridge({
   preference = createNotifyPreference(),
   getDeviceToken = async () => null,
   getBaseUrl = () => '',
-  intervalMs = NOTIFY_INTERVAL_MS,
   onRefresh = null,
 } = {}) {
   const notified = new Set();
   const descriptors = new Map();
-  let started = false;
   let enabled = null;
   let sessionsSeeded = false;
+  let lastContext = null; // 已下发的直复上下文（内容不变不重复写原生偏好）
 
   const api = bridge && typeof bridge === 'object' ? bridge : null;
   const has = method => Boolean(api && typeof api[method] === 'function');
@@ -68,46 +68,39 @@ export function createNotifyBridge({
     catch { return undefined; } // 桥调用失败静默降级，不影响 App 主流程
   };
 
+  const pushContext = payload => {
+    const text = JSON.stringify(payload);
+    if (text === lastContext) return payload.deviceToken !== ''; // 内容不变不重复下发
+    call('setReplyContext', text);
+    lastContext = text;
+    return payload.deviceToken !== '';
+  };
+
   return {
-    get available() { return has('start') && has('notify') && has('setBadge'); },
-    get started() { return started; },
+    get available() { return has('notify') && has('setBadge'); },
     get enabled() { return enabled; },
     get notifiedKeys() { return [...notified]; },
 
     async loadEnabled() { enabled = await preference.get(); return enabled; },
     async setEnabled(value) {
       enabled = await preference.set(value);
-      if (!enabled) this.stop();
+      if (!enabled) pushContext({ deviceToken: '', baseUrl: '' }); // 关闭偏好即撤下原生直复上下文
       return enabled;
     },
 
-    // 解锁连上后把设备令牌、间隔与控制台基址交给原生服务；未绑定/关闭偏好不启动。
-    async start(options = {}) {
-      if (!has('start') || enabled === false) return false;
-      if (started) return true; // 定时器每轮都调 start：已启动就不重复拉起前台服务
-      const token = options.deviceToken ?? await getDeviceToken();
-      if (!token) return false;
-      const payload = {
-        deviceToken: str(token),
-        intervalMs: Number.isFinite(options.intervalMs) ? options.intervalMs : intervalMs,
-        baseUrl: str(options.baseUrl ?? getBaseUrl()),
-      };
-      call('start', JSON.stringify(payload));
-      started = true;
-      return true;
+    // 解锁连上后把设备令牌与控制台基址下发原生，供存活本地通知的 RemoteInput 直复回写；
+    // 未绑定/关闭偏好时清空。令牌不进通知载荷，只进原生私有偏好。
+    async syncReplyContext() {
+      if (!has('setReplyContext')) return false;
+      if (enabled === false) return pushContext({ deviceToken: '', baseUrl: '' });
+      const token = await getDeviceToken();
+      if (!token) return pushContext({ deviceToken: '', baseUrl: '' });
+      return pushContext({ deviceToken: str(token), baseUrl: str(getBaseUrl()) });
     },
 
-    stop() {
-      if (!started) return false;
-      call('stop');
-      started = false;
-      return true;
-    },
-
-    // 授权失效（401）：无条件停服并清空去重，重新绑定后才下发新令牌并重新提醒。
+    // 授权失效（401）：清空去重并撤下原生直复上下文，重新绑定后才下发新令牌并重新提醒。
     handleUnauthorized() {
-      call('stop');
-      started = false;
+      pushContext({ deviceToken: '', baseUrl: '' });
       notified.clear();
       descriptors.clear();
       sessionsSeeded = false; // 重绑后会话回复重新种子，不对历史会话补发
@@ -133,6 +126,17 @@ export function createNotifyBridge({
       return this.publish(buildNodeDoneNotification(event));
     },
 
+    // 待我允许：与 session-reply 同口径——正在看该会话详情时记为已读，离开后不补发同一条。
+    publishPermission(session, view = {}) {
+      const descriptor = buildPermissionNotification(session);
+      if (!descriptor) return false;
+      if (!shouldPushSessionReply({ ...view, sessionId: descriptor.sessionId })) {
+        notified.add(descriptor.key);
+        return false;
+      }
+      return this.publish(descriptor);
+    },
+
     // 会话新回复：不在推送条件内（正在看该会话）也记为已读，离开后不补发同一条。
     publishSessionReply(session, view = {}) {
       const descriptor = buildSessionReplyNotification(session);
@@ -150,6 +154,8 @@ export function createNotifyBridge({
       for (const session of sessions) {
         const descriptor = buildSessionReplyNotification(session);
         if (descriptor) notified.add(descriptor.key);
+        const permission = buildPermissionNotification(session);
+        if (permission) notified.add(permission.key); // 存量未决权限不刷屏，角标仍计数
       }
       sessionsSeeded = true;
     },
@@ -163,9 +169,13 @@ export function createNotifyBridge({
       for (const event of (Array.isArray(events) ? events : [])) if (this.publishNodeDone(event)) sent += 1;
       if (Array.isArray(sessions)) {
         if (!sessionsSeeded) this.seedSessions(sessions);
-        else for (const session of sessions) if (this.publishSessionReply(session, view)) sent += 1;
+        else for (const session of sessions) {
+          if (this.publishSessionReply(session, view)) sent += 1;
+          if (this.publishPermission(session, view)) sent += 1;
+        }
       }
-      this.setBadge(badgeCount(open));
+      // 角标 = 开放待办 + 有未决权限的会话；会话来源本轮不可用（null）时按待办口径降级。
+      this.setBadge(badgeCount(open, Array.isArray(sessions) ? sessions : null));
       return sent;
     },
 
