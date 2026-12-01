@@ -93,6 +93,15 @@ test('project filter uses exact canonical paths and retains legacy name matching
   assert.equal(matchesProject('', ''), true);
 });
 
+test('canonical project filters accept legacy names only when the basename is unique', () => {
+  const unique = [{ name: 'demo', path: '/workspace/demo' }];
+  const duplicate = [{ name: 'demo', path: '/alpha/demo' }, { name: 'demo', path: '/beta/demo' }];
+  assert.equal(matchesProject('demo', '/workspace/demo', unique), true);
+  assert.equal(matchesProject('/beta/demo', '/alpha/demo', duplicate), false);
+  assert.equal(matchesProject('demo', '/alpha/demo', duplicate), false);
+  assert.equal(matchesProject('/alpha/demo', '/alpha/demo', duplicate), true);
+});
+
 test('collectProjects gathers unique project identities across rules, runs, cards and sessions', () => {
   const rules = [{ name: '开发', cwd: '/workspace/demo' }];
   const projects = collectProjects({

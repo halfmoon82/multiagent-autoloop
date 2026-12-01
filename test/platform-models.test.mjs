@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -90,6 +90,35 @@ test('ACP 未通过验证时不作为持续会话平台', () => {
   assert.equal(platform.sessionCapable, false);
   assert.equal(platform.availability, 'unknown');
   assert.match(platform.unavailableReason, /ACP/i);
+});
+
+test('生产平台探测识别已登录的 Codex 和 Claude CLI，不调用模型', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-auth-'));
+  const bin = path.join(root, 'bin');
+  const previousPath = process.env.PATH;
+  const writeCli = (name, body) => {
+    const file = path.join(bin, name);
+    writeFileSync(file, `#!/bin/sh\n${body}\n`);
+    chmodSync(file, 0o755);
+  };
+  const config = setup();
+  try {
+    mkdirSync(bin, { recursive: true });
+    writeCli('codex', ':');
+    writeCli('codex-wrapper', 'test "$1 $2" = "login status" && printf "Logged in using ChatGPT\\n"');
+    writeCli('claude', 'test "$1 $2 $3" = "auth status --json" && printf "{\\"loggedIn\\":true}\\n"');
+    const rules = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+    rules.agents['codex-full'].program = path.join(bin, 'codex-wrapper');
+    writeFileSync(config.rulesFile, JSON.stringify(rules, null, 2));
+    process.env.PATH = `${bin}${path.delimiter}${previousPath || ''}`;
+    const platforms = sessionPlatforms(config, { catalog });
+    assert.deepEqual(platforms.map(platform => platform.id).sort(), ['claude', 'codex-full']);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    rmSync(root, { recursive: true, force: true });
+    rmSync(config.root, { recursive: true, force: true });
+  }
 });
 
 test('WorkBuddy/CodeBuddy 只读权限与 plan 命令保持不变', () => {

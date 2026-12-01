@@ -96,11 +96,33 @@ function executableAvailable(command) {
   const candidates = command.includes(path.sep) ? [command] : (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, command));
   return candidates.some(candidate => { try { accessSync(candidate, constants.X_OK); return true; } catch { return false; } });
 }
+function nativeAuthStatus(use, command) {
+  const args = use === 'codex' ? ['login', 'status'] : use === 'claude' ? ['auth', 'status', '--json'] : null;
+  if (!args) return 'unknown';
+  let output = '';
+  try {
+    output = execFileSync(command, args, { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (error) {
+    output = [error.stdout, error.stderr].filter(Boolean).map(value => value.toString()).join('\n');
+  }
+  if (use === 'codex') {
+    if (/^not logged in\b/im.test(output)) return 'unauthenticated';
+    if (/^logged in\b/im.test(output)) return 'authenticated';
+    return 'unknown';
+  }
+  try {
+    const status = JSON.parse(output);
+    if (status.loggedIn === true) return 'authenticated';
+    if (status.loggedIn === false) return 'unauthenticated';
+  } catch { /* Unknown CLI output must not be treated as authentication evidence. */ }
+  return 'unknown';
+}
 function defaultProbe(agent) {
-  const command = Array.isArray(agent.command) ? agent.command[0] : (agent.use === 'codex' ? 'codex' : agent.use === 'claude' ? 'claude' : null);
+  const command = agent.program || (Array.isArray(agent.command) ? agent.command[0] : (agent.use === 'codex' ? 'codex' : agent.use === 'claude' ? 'claude' : null));
   const executable = executableAvailable(command);
   const sessionAdapter = nativeSessions.has(agent.use) ? 'native' : agent.use === 'acp' && agent.sessionAdapter === 'verified-acp' ? 'verified-acp' : agent.use === 'acp' ? 'unknown' : null;
-  return { executable, authStatus: 'unknown', sessionAdapter };
+  const authStatus = executable && nativeSessions.has(agent.use) ? nativeAuthStatus(agent.use, command) : 'unknown';
+  return { executable, authStatus, sessionAdapter };
 }
 const hostKey = agent => (agent.use === 'acp' && Array.isArray(agent.command) && agent.command[0] ? `acp:${agent.command[0]}` : agent.use);
 const accessRank = agent => ({ full: 0, edit: 1, read: 2 }[agent.access || 'edit'] ?? 1);

@@ -92,11 +92,16 @@ export function splitRunSections(snapshot, models = {}, now = new Date(), rules 
   };
 }
 
-export function matchesProject(value, filter) {
+export function matchesProject(value, filter, projects = []) {
   if (!filter) return true;
   const selected = String(filter).trim();
   const actual = String(value || '').trim();
-  if (pathLike(selected)) return pathLike(actual) && actual === selected;
+  if (pathLike(selected)) {
+    if (pathLike(actual)) return actual === selected;
+    const name = projectName(selected);
+    const sameName = projects.filter(project => projectName(project.path || project.name || '') === name);
+    return sameName.length === 1 && projectName(actual) === name;
+  }
   return projectName(actual) === projectName(selected);
 }
 
