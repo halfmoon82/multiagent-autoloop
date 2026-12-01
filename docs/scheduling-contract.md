@@ -385,3 +385,12 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
   「无合法回执满次（worker 汇报未按回执格式被收下），请查看 worker 汇报原文」。
 - **派发提示**：dev 回执模板给全三版（done / failed / waiting），并明确 waiting 不计失败、到期自动复活，
   防止 worker 为等待自造词汇或误报 failed 烧重试。
+- **防重派循环两道闸（2026-12-01 复审 P2-1 加固）**：tick 内 park→reviewWaiting→runTodo 同圈完成，
+  过去的 dueAt 会同 tick 立即复活（date-only 到期日早上窗口未满即触发无限重派，waiting 不烧 attempt 永不 gate）。
+  故：① 过去的 dueAt 冷却到 `now + WAIT_MIN_PARK_MS`（4 小时）最小停靠；② 连续「dueAt 未推进」
+  （报告到期时间不晚于上一次停靠）满 `WAIT_STALL_LIMIT`（3，与重试纪律同构）次 → 转调度会话接手，
+  不再排自动复活（进 waiting 时唤醒 + dormant 兜底），dueAt 有推进则计数重置。waitHistory 审计有界（20 条）。
+- **静默停靠兜底（2026-12-01 复审 P2-2 加固）**：无自动复活计划的 waiting（缺 dueAt / 已转人工）唯一通知是
+  进入时一次边沿唤醒，notifyProgress 失败或重启即丢。dag-stall 新增 `findDagWaitingDormant`：
+  「waiting 且无 dueAtMs 且持续超 `WAITING_DORMANT_THRESHOLD_MS`（1 小时，与 blocked dormant 同口径）」
+  唤醒调度会话，since 取持久化的 `waiting.at`，重启不丢、同一段停靠只报一次。

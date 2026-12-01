@@ -157,6 +157,29 @@ export function findDagBlockedDormant(runs, { now = Date.now(), thresholdMs = BL
   return stalled;
 }
 
+// 「waiting 静默停靠」兜底（#455 复审 P2-2）：缺 dueAt 或 dueAt 连续未推进转人工的 waiting 节点没有自动复活计划，
+// 唯一通知是进入时一次边沿唤醒——notifyProgress 失败或控制台重启即永久丢失（blocked 的 dormant 兜底
+// 就是同一事故教训）。这里按同口径扫描「waiting 且无 dueAtMs 且持续超阈值」，交调度会话接手。
+// since 用 waiting.at（停靠时刻，持久化在节点上，重启不丢）；同一次停靠同一 since 只报一次。
+export const WAITING_DORMANT_THRESHOLD_MS = BLOCKED_STALL_THRESHOLD_MS;
+export function findDagWaitingDormant(runs, { now = Date.now(), thresholdMs = WAITING_DORMANT_THRESHOLD_MS } = {}) {
+  const stalled = [];
+  for (const run of runs || []) {
+    if (!run || run.nodeId !== ROOT_NODE || isTerminal(run.status) || run.publish?.cancelRequested) continue;
+    for (const [nodeId, node] of Object.entries(run.publish?.nodes || {})) {
+      if (node?.state !== 'waiting' || node.todo) continue;
+      // 已约自动复活的 waiting 由控制器 reviewWaiting 自管理，不属于静默停靠。
+      if (Number.isFinite(node.waiting?.dueAtMs)) continue;
+      const since = Number.isFinite(node.waiting?.at) ? node.waiting.at : null;
+      if (!Number.isFinite(since) || now - since < thresholdMs) continue;
+      stalled.push({ runId: run.runId, planId: run.planId, project: run.project, nodeId, state: 'waiting',
+        since, count: 1, waitingDormant: true,
+        error: `节点 ${nodeId} 停靠在 waiting 且无自动复活计划已 ${Math.round((now - since) / 60000)} 分钟（${node.waiting?.escalated ? 'dueAt 连续未推进已转人工' : '未给到期时间'}）：进入时的边沿唤醒可能已丢失，请核实等待条件后 revive 或升级` });
+    }
+  }
+  return stalled;
+}
+
 const seg = value => String(value).replace(/[^A-Za-z0-9._-]/g, '_');
 
 // 状态变化唤醒：一轮 tick 里值得调度会话知道的变化（dev/review/accepted/blocked/gated），
@@ -195,16 +218,20 @@ export function buildStallEvent(stall, now = Date.now()) {
     `DAG 节点卡住：链 ${stall.runId}（计划 ${stall.planId}）的节点 ${stall.nodeId}（状态 ${stall.state ?? '未知'}）`,
     stall.claimedStall
       ? `自 ${new Date(stall.since).toISOString()} 起 worker 已接单（claimed）超过 ${minutes} 分钟未回执，控制器不会自动重试。`
-      : `自 ${new Date(stall.since).toISOString()} 起同一错误已连续出现 ${stall.count} 次（约 ${minutes} 分钟），控制器每轮自动重试但没有进展。`,
+      : stall.waitingDormant
+        ? `自 ${new Date(stall.since).toISOString()} 起节点停靠在 waiting 且无自动复活计划（约 ${minutes} 分钟），控制器不会自动重派。`
+        : `自 ${new Date(stall.since).toISOString()} 起同一错误已连续出现 ${stall.count} 次（约 ${minutes} 分钟），控制器每轮自动重试但没有进展。`,
     `错误原文：${redactError(stall.error)}`,
     '请按调度契约处理：先定位根因（读控制台 dag-runs 状态与相关源码/配置），工程问题自行修复或派 worker 修复并做最小验证；',
     stall.state === 'gated'
       ? '修好后调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=gated-resolved）让控制器换打法重派；只有用户掌握的凭据/授权才向用户提问。核实后本轮结束。'
       : stall.claimedStall
         ? '修好后需要调度方核实 worker 是否存活：存活则等其回执，失联/僵死则换打法重派（POST /api/dag-runs/<runId>/revive，reason=change-approach）。控制器不会自动重试 claimed run。只有用户掌握的凭据/授权才向用户提问。核实后本轮结束。'
-        : stall.blockedDormant
-          ? 'blocked 控制器不会自动重派：定位根因后调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=blocked-resolved 或 change-approach）；需要用户决策的升级发卡。核实后本轮结束。'
-          : '修好后控制器下一轮会自动重试，无需手工重派。只有用户掌握的凭据/授权才向用户提问。核实后本轮结束。',
+        : stall.waitingDormant
+          ? 'waiting（无自动复活计划）控制器不会自动重派：核实等待条件（dueAt/外部窗口）是否已满足，满足或需提前处理则调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=blocked-resolved 或 change-approach）；需要用户决策的升级发卡。核实后本轮结束。'
+          : stall.blockedDormant
+            ? 'blocked 控制器不会自动重派：定位根因后调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=blocked-resolved 或 change-approach）；需要用户决策的升级发卡。核实后本轮结束。'
+            : '修好后控制器下一轮会自动重试，无需手工重派。只有用户掌握的凭据/授权才向用户提问。核实后本轮结束。',
   ].join('\n');
   return {
     id: `console:dag-stall:${seg(stall.runId)}:${seg(stall.nodeId)}:${stall.since}`,
@@ -237,6 +264,12 @@ export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.
     catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
   }
   for (const node of findDagBlockedDormant(runs, { now })) {
+    const event = buildStallEvent(node, now);
+    if (sent.has(event.id)) continue;
+    try { await post(event); sent.add(event.id); result.posted.push(event.id); }
+    catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
+  }
+  for (const node of findDagWaitingDormant(runs, { now })) {
     const event = buildStallEvent(node, now);
     if (sent.has(event.id)) continue;
     try { await post(event); sent.add(event.id); result.posted.push(event.id); }
