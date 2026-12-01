@@ -2,7 +2,7 @@
 // 依赖全部注入（store/hub/rt/wip/publisher），便于离线测试。
 import { readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
-import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError } from './dag-run.mjs';
+import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
 import { nodeTier } from './dag-tier.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
@@ -122,7 +122,7 @@ export function loadNodeStates(root) {
 // blocked / gated 都可被调度会话复活：gated 节点必然已尝试满次（change-approach 是唯一出口），
 // revive reason 映射规则——blocked 用 blocked-resolved/change-approach；gated 用 gated-resolved/change-approach，
 // 且 gated-resolved 内部也映射为 change-approach（换新代重派，与审阅底线的失败留痕一致）。
-const REVIVE_REASONS = { blocked: ['blocked-resolved', 'change-approach'], gated: ['gated-resolved', 'change-approach'] };
+const REVIVE_REASONS = { blocked: ['blocked-resolved', 'change-approach'], gated: ['gated-resolved', 'change-approach'], waiting: ['blocked-resolved', 'change-approach'] };
 export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Date.now() } = {}) {
   const st = loadNodeStates(root);
   const n = st.nodes[String(nodeId)];
@@ -134,7 +134,12 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
   if (root.publish?.cancelRequested || isTerminal(root.status)) throw new DagRunError('DAG_TERMINAL', 'DAG 已取消/终结，不得复活节点');
   // gated 节点尝试必已满次，只有换打法才能出新 attempt；外部传的 gated-resolved 语义等价于换打法，内部统一记 change-approach。
   const effectiveReason = n.state === 'gated' ? 'change-approach' : reason;
-  const role = n.state === 'gated' ? (n.gatedRole || 'dev') : (n.blockedRole || 'dev');
+  const role = n.state === 'gated' ? (n.gatedRole || 'dev') : n.state === 'waiting' ? (n.waiting?.role || 'dev') : (n.blockedRole || 'dev');
+  // 手工复活 waiting 节点：与到期自动复活同口径留审计（auto:false 可区分），到期自动复活由控制器 reviewWaiting 写入。
+  if (n.state === 'waiting') {
+    n.waitHistory ||= [];
+    n.waitHistory.push({ ...(n.waiting || {}), revivedAt: at, auto: false, evidence: String(evidence).slice(0, 500) });
+  }
   n.todo = { kind: 'revive', reason: effectiveReason, role, evidence: String(evidence).slice(0, 500), at };
   store.updateRun(root.runId, { publish: { nodes: st.nodes, approachChanges: st.approachChanges } });
   return { nodeId: String(nodeId), reason };
@@ -180,13 +185,17 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const receiptFail = run.role === 'dev'
       ? '"outcome":"failed","detail":{"tests":"<失败原因与已跑测试结论>"}'
       : '"outcome":"rework","detail":{"pr":0,"head":"<审阅的真实提交 SHA>","p0":0,"p1":0,"p2":0,"p3":0,"tests":"<真实测试结论>"}';
+    // 长时等待回执（#455）：窗口未满/依赖未到期时如实报 waiting 并给到期时间——不计失败、到期自动复活；
+    // 不要为此报 failed（会烧重试次数），也不要自造 DEV-BLOCKED 之外的词（历史写法会被归一到 waiting）。
+    const receiptWait = '"outcome":"waiting","detail":{"dueAt":"<到期时间：ISO 或 YYYY-MM-DD>","reason":"<在等什么、为什么现在做不了>"}';
     const receiptLine = detail => `{"events":[{"id":"${run.expectedAdvanceId}","type":"dag.node.advance","subject":"dag-${seg(id)}","summary":"一句话结论","detail":{"advanceId":"${run.expectedAdvanceId}","runId":"${run.runId}","nodeId":"${id}","role":"${run.role}","generation":${run.generation},"attempt":${run.attempt},${detail}}}]}`;
     lines.push(
-      '回执（写在最后一条消息的 agent-autoloop 代码块）：结构逐字照抄下方 JSON，尖括号占位符与数字计数必须换成真实值，字段不得省略或改名。达成照第一版；不通过/做不到照第二版：',
+      `回执（写在最后一条消息的 agent-autoloop 代码块）：结构逐字照抄下方 JSON，尖括号占位符与数字计数必须换成真实值，字段不得省略或改名。达成照第一版；不通过/做不到照第二版${run.role === 'dev' ? '；长时等待（窗口未满/依赖未到期）照第三版' : ''}：`,
       receiptLine(receiptOk),
       receiptLine(receiptFail),
+      ...(run.role === 'dev' ? [receiptLine(receiptWait)] : []),
       run.role === 'dev'
-        ? 'outcome 只能是：done（交付完成）或 failed（做不到，tests 里写原因）。'
+        ? 'outcome 只能是：done（交付完成）、failed（做不到，tests 里写原因）或 waiting（长时等待：窗口未满/依赖未到期，detail 必须带 dueAt 与 reason；waiting 不计失败、不烧重试，到期由控制器自动复活）。'
         : 'outcome 只能是：accepted（无 P0–P2，可合并）或 rework（有 P0–P2 需返工，分级计数写真实值）；不得写 rejected、changes_requested 等其他值。',
     );
     if (design) lines.push(
@@ -264,10 +273,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   async function gate(root, st, id, reason) { const n = st.nodes[id]; n.gatedRole = n.state === 'review' ? 'review' : 'dev'; n.state = 'gated'; n.todo = null; n.gateReason = reason; n.gateAt = now(); await releaseNodeSlot(root, st, id); }
 
   // 失败计数：累计 3 次先换打法（保存 WIP、换模型），换打法后仍满 3 次才 gate。
+  // 满次判定按有效失败次数（waiting 班不烧预算，#455）；attempt 编号仍单调递增。
   async function failure(root, st, id, run, reason, { newSlot = false } = {}) {
     const n = st.nodes[id];
-    if (run.attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason);
-    if (run.attempt >= MAX_ATTEMPTS) {
+    const attempt = effectiveAttempt(store.listRuns(), run);
+    if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason);
+    if (attempt >= MAX_ATTEMPTS) {
       const approach = await chooseApproach({ nodeId: id, run });
       if (n.slot != null) await wip.saveWip(rt, { slot: n.slot, nodeId: id, attempt: run.attempt });
       applyApproach(root, st, id, approach, run.generation + 1);
@@ -338,6 +349,44 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     await releaseNodeSlot(root, st, id);
   }
 
+  // dueAt 解析：接受 epoch 毫秒或可被 Date.parse 的字符串（ISO / YYYY-MM-DD）；解析不出返回 null。
+  const parseDueAt = value => {
+    const ms = typeof value === 'number' && Number.isFinite(value) ? value
+      : typeof value === 'string' && value.trim() ? Date.parse(value) : NaN;
+    return Number.isFinite(ms) ? { ms, iso: new Date(ms).toISOString() } : null;
+  };
+
+  // dev 回执 waiting（#455）：worker 如实报告「窗口未满/到期时间」，节点转 waiting——不计失败、
+  // 不烧 attempt 预算、不 gate；槽位照常释放（releaseSlotWorktree 自带 WIP 保全，fail closed）。
+  // 到期由 reviewWaiting 自动复活；缺 dueAt 的等待不自动复活，靠进度唤醒交给调度会话接手。
+  async function parkWaiting(root, st, id, run) {
+    const n = st.nodes[id];
+    const detail = run.appliedAdvance?.result?.detail || {};
+    const due = parseDueAt(detail.dueAt);
+    n.state = 'waiting'; n.todo = null;
+    n.blockedRole = null; n.blockedReason = null;
+    n.waiting = {
+      role: run.role, runId: run.runId, generation: run.generation, attempt: run.attempt,
+      dueAt: due ? due.iso : null, dueAtMs: due ? due.ms : null,
+      reason: String(detail.reason ?? detail.tests ?? '').slice(0, 300) || null, at: now(),
+    };
+    log(`[dag] 节点 ${id} 进入等待：${due ? `到期 ${due.iso} 自动复活` : '未给到期时间，待调度会话接手'}${n.waiting.reason ? `（${n.waiting.reason}）` : ''}`);
+    await releaseNodeSlot(root, st, id);
+  }
+
+  // waiting 到期自动复活（#455）：等价调度会话手工 dag.revive——写 revive 待办，由 runTodo 以新 attempt 重派；
+  // 复活动作写 waitHistory 审计并 log。到期前不动；无 dueAt 的等待不自动复活（进 waiting 时已唤醒调度会话）。
+  async function reviewWaiting(root, st) {
+    for (const [id, n] of Object.entries(st.nodes)) {
+      if (n.state !== 'waiting' || n.todo) continue;
+      if (!Number.isFinite(n.waiting?.dueAtMs) || now() < n.waiting.dueAtMs) continue;
+      n.waitHistory ||= [];
+      n.waitHistory.push({ ...n.waiting, revivedAt: now(), auto: true });
+      n.todo = { kind: 'revive', reason: 'waiting-due', role: n.waiting?.role || 'dev', evidence: `等待到期自动复活（dueAt ${n.waiting.dueAt}）`, at: now(), auto: true };
+      log(`[dag] 节点 ${id} 等待到期，自动复活重派（原到期 ${n.waiting.dueAt}）`);
+    }
+  }
+
   async function onDone(root, st, id, run) {
     const n = st.nodes[id];
     if (run.role === 'review') {
@@ -356,6 +405,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         generation: run.generation, attempt: run.attempt, outcome: run.outcome, recordedAt: now(),
       };
     }
+    if (run.role === 'dev' && run.outcome === 'waiting') return parkWaiting(root, st, id, run);
     if (!SUCCESS.has(run.outcome)) return failure(root, st, id, run.role === 'dev' ? run : latest(root, id, 'dev'), `outcome:${run.outcome}`);
     if (run.role === 'dev') {
       const ctx = { nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, base: n.prepareBase };
@@ -533,7 +583,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       }
       throw error;
     }
-    n.todo = null; n.state = role; n.blockedRole = null; n.blockedReason = null; n.slot = slot;
+    n.todo = null; n.state = role; n.blockedRole = null; n.blockedReason = null; n.waiting = null; n.slot = slot;
     // 记录 prepare 基准：queued 补发时重跑 prepare 必须沿用同一基准（review 用原 commit）。
     n.prepareBase = role === 'dev' ? null : n.commit;
     const prepared = await rt.prepare({ slot, nodeId: id, branch: prepBranch, base: n.prepareBase || baseRef });
@@ -585,7 +635,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       const prev = latest(root, id, role);
       if (todo.reason === 'change-approach') {
         const approach = await chooseApproach({ nodeId: id, run: prev });
-        applyApproach(root, st, id, approach, prev.generation + (prev.attempt >= MAX_ATTEMPTS ? 1 : 0), role);
+        applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(store.listRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role);
       }
       await reattempt(root, st, id, role, todo.reason, true); return;
     }
@@ -694,6 +744,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           // 先清再推进：advanceNode 自己写入的 lastError（未抛出的拒绝补发等）要保留，才能累计成卡住。
           for (const id of Object.keys(st.nodes)) { st.nodes[id].lastError = null; try { await advanceNode(root, st, id); } catch (error) { st.nodes[id].lastError = msg(error); } }
           try { await reviewBlocked(root, st); } catch (error) { st.lastError = msg(error); }
+          try { await reviewWaiting(root, st); } catch (error) { st.lastError = msg(error); }
           for (const id of Object.keys(st.nodes)) if (st.nodes[id].todo) { try { await runTodo(root, st, id); } catch (error) { st.nodes[id].lastError = msg(error); } }
           // 已验收节点在合并那一刻若 Hub run 还没落终态，onDone 里的 releaseNodeSlot 会被 fail-closed 拒绝；
           // accepted 节点之后不再走 advanceNode，没有这一步就会永久占着槽位（2026-11-19 device-binding）。
@@ -718,7 +769,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       for (const [id, n] of Object.entries(st.nodes)) {
         const prev = before[id] || {};
         // at 让「返工后再次进入同一状态」得到不同的事件 ID；同一份快照重投时 at 不变，仍然幂等。
-        if (n.state !== prev.state && PROGRESS_WAKE.has(n.state)) progress.push({ nodeId: id, from: prev.state ?? null, to: n.state, at });
+        // waiting 已约自动复活的不叫醒（无需调度会话动手）；缺 dueAt 的等待无法自动复活，必须叫醒人工接手。
+        if (n.state !== prev.state && (PROGRESS_WAKE.has(n.state) || (n.state === 'waiting' && !Number.isFinite(n.waiting?.dueAtMs)))) {
+          progress.push({ nodeId: id, from: prev.state ?? null, to: n.state, at });
+        }
       }
       // 整条链完成：本轮 finishRoot 把根 run 从非终态变成 done。终态后 tick 直接返回，所以只会出现这一次。
       if (!isTerminal(root.status) && loadRoot().status === 'done') progress.push({ nodeId: ROOT_NODE, from: root.status, to: 'done', at });
