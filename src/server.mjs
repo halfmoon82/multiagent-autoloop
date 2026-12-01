@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, readdirSync, lstatSync, realpathSync, statSync
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HubError, hubRequest } from './hub.mjs';
+import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
 import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
 import { readPlatformModels, applyPlatformModels, sessionLaunch, sessionPlatforms, PlatformModelsError } from './platform-models.mjs';
 import { loadPolicy } from './detour-policy.mjs';
@@ -28,7 +28,7 @@ import { createDagService, DagServiceError, withHubUsage, collectHubRuns } from 
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
 import { buildDagRing } from './dag-model.mjs';
-import { CardDelegateError, createCardDelegateStore, delegateOpenCard, settleDelegations } from './card-delegate.mjs';
+import { CardDelegateError, createCardDelegateStore, delegateOpenCard, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
 import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import { createPushDispatcher } from './push-dispatch.mjs';
@@ -354,8 +354,9 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/detours') return jsonResponse(res, 200, { detours: readDetours(config).map(publicDetour).filter(Boolean) });
   if (req.method === 'GET' && url.pathname === '/api/delegated-cards') {
-    // 先按 Hub 轮次收口已被调度处理完的退回；读 Hub 失败只跳过收口，照常列出。
+    // 先按记录里的 Hub 事件 ID 定向收口，旧记录再回退到最近状态页；读 Hub 失败只跳过收口，照常列出。
     if (config.cardDelegateStore?.listPending?.().length) {
+      try { await settleDelegationsByEvents(config.cardDelegateStore, eventId => readSchedulingEvent(config, eventId)); } catch { /* Hub 不可用：保留列表现状 */ }
       try { settleDelegations(config.cardDelegateStore, await hubRequest(config, '/v1/state')); } catch { /* Hub 不可用：保留列表现状 */ }
     }
     const list = config.cardDelegateStore?.listPending?.() || [];

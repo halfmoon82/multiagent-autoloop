@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   DELEGATE_REASON, CardDelegateError, createCardDelegateStore, delegateEventId, settleDelegations,
-  delegateOpenCard, delegateSubject, buildEscalationCard,
+  settleDelegationsByEvents, delegateOpenCard, delegateSubject, buildEscalationCard,
 } from '../src/card-delegate.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
@@ -230,6 +230,41 @@ test('settleDelegations moves a delegation out of the pending list once its sche
   assert.equal(store.listByOrigin(21).length, 1, '记录保留给冷却与循环检测');
 });
 
+test('settleDelegationsByEvents settles historical delegations via event lookup and records the outcome', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:41:delegate:r1', { cardId: 41, originId: 41, revision: 1, at: '2026-11-26T10:19:33Z', status: 'delegated', result: { event: 18143 } });
+  store.set('console:card:42:delegate:r1', { cardId: 42, originId: 42, revision: 1, at: '2026-11-29T06:16:55Z', status: 'delegated', result: { event: 21992 } });
+  store.set('console:card:43:delegate:r1', { cardId: 43, originId: 43, revision: 1, at: '2026-11-29T06:37:34Z', status: 'delegated', result: { event: 22011 } });
+  store.set('console:card:44:delegate:r1', { cardId: 44, originId: 44, revision: 1, at: '2026-11-29T06:40:00Z', status: 'delegated' });
+  const readEvent = async eventId => ({
+    18143: { event: 18143, runs: [{ run: 16503, state: 'nothing', finishedAt: '2026-11-26T10:20:52Z', summary: '无遗留' }] },
+    21992: { event: 21992, runs: [{ run: 20202, state: 'done', finishedAt: '2026-11-29T06:17:46Z', summary: '已重发卡片' }] },
+    22011: { event: 22011, runs: [{ run: 20222, state: 'claimed', finishedAt: null, summary: '' }] },
+  }[eventId] || { event: eventId, runs: [] });
+  const settled = await settleDelegationsByEvents(store, readEvent, () => new Date('2026-12-01T07:00:00Z'));
+  assert.deepEqual(settled.map(record => record.cardId), [41, 42]);
+  assert.deepEqual(store.listPending().map(record => record.cardId), [43, 44], '未完成轮次与没有事件 ID 的旧记录不因事件回查收口');
+  const noAction = store.get('console:card:41:delegate:r1');
+  assert.equal(noAction.status, 'settled');
+  assert.equal(noAction.settledByRun, 16503);
+  assert.equal(noAction.settledByRunState, 'nothing');
+  assert.equal(noAction.settlementOutcome, 'no-action', '本轮无事必须与已完成区分');
+  assert.equal(noAction.settlementSummary, '无遗留');
+  const done = store.get('console:card:42:delegate:r1');
+  assert.equal(done.settledByRunState, 'done');
+  assert.equal(done.settlementOutcome, 'completed');
+  assert.equal(done.settlementSummary, '已重发卡片');
+});
+
+test('settleDelegationsByEvents keeps the record pending when the Hub event read fails', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:45:delegate:r1', { cardId: 45, originId: 45, revision: 1, at: '2026-11-29T06:40:00Z', status: 'delegated', result: { event: 23001 } });
+  const settled = await settleDelegationsByEvents(store, async () => { throw new Error('hub down'); });
+  assert.deepEqual(settled, []);
+  assert.equal(store.listPending().length, 1);
+  assert.equal(store.get('console:card:45:delegate:r1').status, 'delegated');
+});
+
 test('GET /api/delegated-cards settles finished delegations through Hub state', async () => {
   const store = createCardDelegateStore();
   store.set('console:card:31:delegate:r1', { cardId: 31, originId: 31, revision: 1, at: '2026-11-19T01:00:00Z', status: 'delegated' });
@@ -240,5 +275,23 @@ test('GET /api/delegated-cards settles finished delegations through Hub state', 
   try {
     const body = await (await fetch(`${url}/api/delegated-cards`)).json();
     assert.equal(body.cards.length, 0);
+  } finally { await close(server); await close(hub.server); }
+});
+
+test('GET /api/delegated-cards settles historical delegations via the recorded event id', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:32:delegate:r1', { cardId: 32, originId: 32, revision: 1, at: '2026-11-29T06:16:55Z', status: 'delegated', result: { event: 21992 } });
+  const { hub, server, url } = await apiFixture((req, res) => {
+    if (req.url === '/v1/events/21992') return json(res, { event: 21992, runs: [{ run: 20202, state: 'done', finishedAt: '2026-11-29T06:17:46Z', summary: '已重发卡片' }] });
+    if (req.url === '/v1/state') return json(res, {}, 500); // 证明不依赖最近 60 条状态页
+    return json(res, {}, 404);
+  }, store);
+  try {
+    const body = await (await fetch(`${url}/api/delegated-cards`)).json();
+    assert.equal(body.cards.length, 0);
+    const record = store.get('console:card:32:delegate:r1');
+    assert.equal(record.status, 'settled');
+    assert.equal(record.settledByRun, 20202);
+    assert.equal(record.settlementOutcome, 'completed');
   } finally { await close(server); await close(hub.server); }
 });

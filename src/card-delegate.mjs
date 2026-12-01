@@ -72,6 +72,38 @@ export function settleDelegations(store, state, now = () => new Date()) {
   }
   return settled;
 }
+
+const SETTLEMENT_OUTCOMES = { done: 'completed', nothing: 'no-action', cancelled: 'cancelled' };
+
+/**
+ * 历史退回记录收口：新记录都保存了 Hub 数字事件 ID，直接读 /v1/events/<id> 的 runs，
+ * 不依赖 /v1/state 首页最近 60 条。读取失败或轮次未结束时保持 delegated，交给下次重试。
+ * nothing 也算轮次结束，但结算结果标为 no-action，不与 done（completed）混同。
+ */
+export async function settleDelegationsByEvents(store, readEvent, now = () => new Date()) {
+  if (typeof readEvent !== 'function') return [];
+  const settled = [];
+  for (const record of store.listPending()) {
+    const eventId = Number(record.result?.event);
+    if (!Number.isSafeInteger(eventId) || eventId <= 0) continue;
+    let payload;
+    try { payload = await readEvent(eventId); }
+    catch { continue; }
+    const run = Array.isArray(payload?.runs) ? payload.runs[0] : null;
+    if (!run || !FINISHED_RUN_STATES.has(run.state)) continue;
+    if (Date.parse(run.finishedAt || run.createdAt || 0) < Date.parse(record.at || 0)) continue;
+    settled.push(store.set(record.key, {
+      ...record,
+      status: 'settled',
+      settledAt: now().toISOString(),
+      settledByRun: run.run ?? run.id ?? null,
+      settledByRunState: run.state,
+      settlementOutcome: SETTLEMENT_OUTCOMES[run.state] || run.state,
+      settlementSummary: String(run.summary || '').slice(0, 500),
+    }));
+  }
+  return settled;
+}
 const defaultStore = createCardDelegateStore();
 
 export async function delegateOpenCard({
