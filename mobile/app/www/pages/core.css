@@ -79,6 +79,8 @@
 .ring-inner-fill { stroke: #22362e; stroke-opacity: 0.85; pointer-events: none; }
 .ring-inner-fill.pending { stroke-opacity: 0.3; }
 .ring-pointer { fill: #22362e; pointer-events: none; }
+/* 等待人工决策（gated）：空心三角与进行中实心区分（issue #452） */
+.ring-pointer.waiting { fill: none; stroke: #22362e; stroke-width: 1.4; }
 .ring-label { pointer-events: none; letter-spacing: 0.02em; paint-order: stroke; }
 .ring-label.selected { font-weight: 700; }
 .pring-node { margin-top: 0.3rem; padding: 0.6rem 0.75rem; border: 1px solid #e5e7eb; border-radius: 0.75rem; display: grid; gap: 0.35rem; }

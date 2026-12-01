@@ -39,6 +39,16 @@ const RING_BULGE = 12;
 const RING_INNER_STROKE = 7;
 const RING_INNER_GAP = 4;
 const RING_ACTIVE_KINDS = new Set(['active', 'review', 'rework']);
+// 等待人工决策（gated）：kind 与「阻塞」同为 blocked，按节点原始 state 区分（issue #452，主人 2026-12-01 定：
+// 等待态也要显示位置指针，空心样式与进行中区分）。与 mobile/src/features/dag-ring/progress.mjs
+// ringPointerMode 及网页 public/progress-view.mjs 同口径（受限静态服务下无法静态互引，测试守一致）。
+const RING_WAITING_STATES = new Set(['gated']);
+export function ringPointerMode(sector) {
+  if (!sector || typeof sector !== 'object') return null;
+  if (RING_ACTIVE_KINDS.has(sector?.status?.kind)) return 'active';
+  if (RING_WAITING_STATES.has(String(sector?.state ?? '').trim())) return 'waiting';
+  return null;
+}
 
 function svgNode(tag, attrs = {}) {
   const element = document.createElementNS(RING_NS, tag);
@@ -139,18 +149,24 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
     innerArcs.appendChild(arc(innerRadius, index * innerShare, innerShare * inner.value, RING_INNER_STROKE, `ring-inner-fill ${sector.status.kind}`));
     const mid = -90 + (index + 0.5) * step;
     const rad = (mid * Math.PI) / 180;
-    if (RING_ACTIVE_KINDS.has(sector.status.kind)) {
-      // 指针 = 内圈弧填充末端（与网页版同口径），并行活跃节点各自一个；不再固定在扇区中线。
+    const pointerMode = ringPointerMode(sector);
+    if (pointerMode) {
+      // 指针 = 内圈弧填充末端（与网页版同口径），并行活跃/等待节点各自一个；不再固定在扇区中线。
       const fraction = ringPointerFraction(index, count, inner);
       const tipRad = ((-90 + fraction * 360) * Math.PI) / 180;
       const at = innerRadius - RING_INNER_STROKE / 2;
       const p = (r, a) => `${center + r * Math.cos(a)} ${center + r * Math.sin(a)}`;
       const pointer = svgNode('path', {
-        d: `M ${p(at, tipRad)} L ${p(at - 5.5, tipRad - 4.5 / at)} L ${p(at - 5.5, tipRad + 4.5 / at)} Z`, class: 'ring-pointer',
+        d: `M ${p(at, tipRad)} L ${p(at - 5.5, tipRad - 4.5 / at)} L ${p(at - 5.5, tipRad + 4.5 / at)} Z`,
+        class: pointerMode === 'waiting' ? 'ring-pointer waiting' : 'ring-pointer',
         'data-ring-pointer': sector.id, 'data-ring-pointer-at': fraction.toFixed(6),
+        'data-ring-pointer-mode': pointerMode,
       });
       const pointerTip = svgNode('title');
-      pointerTip.textContent = `进行中：${sector.title}（${sector.status.label}）`;
+      // 等待态如实写「等待人工决策：<节点名>」，不冒用「进行中」措辞（issue #452）。
+      pointerTip.textContent = pointerMode === 'waiting'
+        ? `等待人工决策：${sector.title}`
+        : `进行中：${sector.title}（${sector.status.label}）`;
       pointer.appendChild(pointerTip);
       pointers.appendChild(pointer);
     }

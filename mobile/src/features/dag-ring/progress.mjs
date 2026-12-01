@@ -92,6 +92,8 @@ export function buildDagRunRingView(run) {
     return {
       id: text(source.id), title: text(source.title) || text(source.id),
       status: { label: text(source.statusLabel) || '未知状态', kind },
+      // 原始节点状态（dev/review/gated/…）：gated 的 kind 与「阻塞」同为 blocked，等待态指针靠 state 区分（issue #452）。
+      state: text(source.state),
       groupOrder: wave, wave,
       summary: text(source.summary) || '暂无任务摘要',
       agent: text(source.agent) || '未上报', model: text(source.model) || '未上报',
@@ -135,6 +137,7 @@ export function buildAggregatedDagRingView(view) {
     return {
       id: text(raw.id), title: text(raw.title) || text(raw.id),
       status: { label: text(object(raw.status).label) || '未知状态', kind },
+      state: text(raw.state), // 同 buildDagRunRingView：gated 等待态指针判定用（issue #452）
       groupOrder: wave, wave, summary: text(raw.summary) || '暂无任务摘要',
       agent: '未上报', model: '未上报', usageText: UNKNOWN_USAGE,
       part: '', percent: null, prUrl: text(raw.prUrl).startsWith('https://') ? text(raw.prUrl) : '',
@@ -167,6 +170,24 @@ export function defaultNodeId(view) {
     || nodes.find(node => node.status.kind === 'pending')
     || nodes[nodes.length - 1];
   return picked?.id || '';
+}
+
+// ---------- 环指针模式（issue #452，主人 2026-12-01 定）----------
+// 进行中/审阅/返工 = active（实心三角）；「等待人工决策」（gated，kind 与阻塞同为 blocked）= waiting
+// （空心三角，样式类 ring-pointer waiting 与进行中区分）；其余（未开始/已完成/普通阻塞）无指针——
+// 只有链上没有任何在途/等待位置时才整环无指针。移动端 pages/core.mjs 与网页 public/progress-view.mjs
+// 的渲染器各自内联同一判定（受限静态服务下无法静态互引），由 test/ring-waiting-pointer.test.mjs 守同口径。
+export const RING_ACTIVE_KINDS = new Set(['active', 'review', 'rework']);
+export const RING_WAITING_STATES = new Set(['gated']);
+export function ringPointerMode(sector) {
+  if (!sector || typeof sector !== 'object') return null;
+  if (RING_ACTIVE_KINDS.has(sector?.status?.kind)) return 'active';
+  if (RING_WAITING_STATES.has(text(sector?.state))) return 'waiting';
+  return null;
+}
+export function ringPointerTitle(sector, mode = ringPointerMode(sector)) {
+  if (mode === 'waiting') return `等待人工决策：${text(sector?.title)}`;
+  return `进行中：${text(sector?.title)}（${text(sector?.status?.label)}）`;
 }
 
 // ---------- 费用汇总条：与网页 countsChips + chain-usage/创建于 + projectUsageChips 同口径 ----------
