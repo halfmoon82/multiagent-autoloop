@@ -36,11 +36,11 @@ test('常驻保活通道移除：无 ForegroundService、无前台服务声明�
 });
 
 test('清单：FOREGROUND_SERVICE 权限与 dataSync 服务声明移除；POST_NOTIFICATIONS 保留；新增华为角标权限', () => {
-  // XML 注释里记录了移除决策出处，断言前剥掉注释只看有效声明。
-  const manifest = readFileSync(path.join(ROOT, 'mobile/app/native/manifest-additions.xml'), 'utf8')
-    .replace(/<!--[\s\S]*?-->/g, '');
-  assert.ok(!/FOREGROUND_SERVICE/.test(manifest), 'FOREGROUND_SERVICE* 权限必须移除');
-  assert.ok(!/ForegroundService|dataSync/.test(manifest), '前台服务声明必须移除');
+  // 直接断言原始清单（不做标签剥离）：负向断言只匹配「声明形态」，
+  // XML 注释里记录的决策出处（不含 android.permission. 前缀与服务标签）不会误伤。
+  const manifest = readFileSync(path.join(ROOT, 'mobile/app/native/manifest-additions.xml'), 'utf8');
+  assert.ok(!/android\.permission\.FOREGROUND_SERVICE/.test(manifest), 'FOREGROUND_SERVICE* 权限声明必须移除');
+  assert.ok(!/foregroundServiceType|notify\.ForegroundService/.test(manifest), '前台服务声明必须移除');
   assert.match(manifest, /android\.permission\.POST_NOTIFICATIONS/, '推送仍需要通知权限');
   assert.match(manifest, /com\.huawei\.android\.launcher\.permission\.CHANGE_BADGE/, '#450：华为桌面角标权限');
   assert.match(manifest, /<receiver[^>]*cool\.autoloop\.console\.notify\.NotifyReplyReceiver/);

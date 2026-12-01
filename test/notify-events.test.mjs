@@ -296,9 +296,10 @@ test('去重持久化 + 通知带点击意图 + 会话渠道；正在看的会�
 });
 
 test('通知渠道三类齐全，权限声明含通知与华为角标、不含前台服务', () => {
-  const manifest = read('mobile/app/native/manifest-additions.xml').replace(/<!--[\s\S]*?-->/g, '');
+  // 直接断言原始清单（不做标签剥离）：负向断言只匹配权限声明形态，注释里的决策出处不会误伤。
+  const manifest = read('mobile/app/native/manifest-additions.xml');
   for (const p of ['POST_NOTIFICATIONS', 'com.huawei.android.launcher.permission.CHANGE_BADGE']) assert.match(manifest, new RegExp(p));
-  assert.ok(!/FOREGROUND_SERVICE/.test(manifest), '保活移除后不再声明前台服务权限');
+  assert.ok(!/android\.permission\.FOREGROUND_SERVICE/.test(manifest), '保活移除后不再声明前台服务权限');
   const channels = read(`${NATIVE}/NotifyChannels.java`);
   for (const c of ['CHANNEL_TODO', 'CHANNEL_NODE_DONE', 'CHANNEL_SESSION']) assert.match(channels, new RegExp(c));
 });
