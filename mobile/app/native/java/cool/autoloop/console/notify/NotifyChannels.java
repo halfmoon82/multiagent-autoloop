@@ -6,7 +6,9 @@ import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.RemoteInput;
@@ -22,7 +24,7 @@ import java.util.Set;
  * 2026-12-01 决策（decision-remove-keepalive-20261201 / issue #451）：常驻保活前台服务与
  * 「NoMoTo 在线」常驻通知移除，通知收敛华为系统推送；存活场景本地通知由 H5 转发与
  * AutoLoopPushService.onMessageReceived 两路复用本类的描述符通知与持久化去重。
- * 桌面角标（#450）走华为角标广播（CHANGE_BADGE 权限），数量 = 开放待办 + 未决权限，处理后清零。
+ * 桌面角标（#450）走华为官方 ContentResolver.call 角标接口（需 CHANGE_BADGE 权限），数量 = 开放待办 + 未决权限，处理后清零。
  * 纯 AndroidX/Capacitor 依赖，不引入第三方推送或角标库。
  */
 public final class NotifyChannels {
@@ -48,8 +50,12 @@ public final class NotifyChannels {
   private static final int CLAIMED_MAX = 500;
   static final String PREFS = "autoloop_notify";
 
-  // 华为桌面角标广播（需 manifest 声明 com.huawei.android.launcher.permission.CHANGE_BADGE）。
-  private static final String HUAWEI_BADGE_ACTION = "com.huawei.intent.action.SET_BADGE";
+  // 华为桌面角标官方接口（#463 / PR #464 审阅 P1 返工）：《桌面角标开发指导书》规定的第三方
+  // 接口是 ContentResolver.call 到华为桌面 provider（ShortcutBadger HuaweiHomeBadger 同款）；
+  // 「CHANGE_BADGE」只是权限名（manifest 已声明），华为不存在任何官方角标广播 action，
+  // 此前把权限名当广播 action 的写法被 EMUI 桌面直接忽略，数字角标从未发出。
+  private static final String HUAWEI_BADGE_URI = "content://com.huawei.android.launcher.settings/badge/";
+  private static final String HUAWEI_BADGE_METHOD = "change_badge";
 
   private NotifyChannels() {}
 
@@ -105,17 +111,23 @@ public final class NotifyChannels {
 
   /**
    * 桌面角标（#450）：数量 = 开放待办 + 未决权限（由 H5/推送侧算好传入），处理后传 0 清零。
-   * 华为桌面不读通知 number，必须走角标广播；数量同时持久化供诊断。
+   * 华为桌面不读通知 number，必须走官方 ContentResolver.call 角标接口；数量同时持久化供诊断。
+   * extras 参数名（package/class/badgenumber）与官方文档一致；目标由 provider authority
+   * （com.huawei.android.launcher.settings）限定到华为桌面，无需也无法再 setPackage。
    */
   static void setBadge(Context ctx, int count) {
     int safe = Math.max(0, count);
     SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     sp.edit().putInt("badge", safe).apply();
-    Intent intent = new Intent(HUAWEI_BADGE_ACTION);
-    intent.putExtra("package", ctx.getPackageName());
-    intent.putExtra("class", ctx.getPackageName() + ".MainActivity");
-    intent.putExtra("badgenumber", safe);
-    ctx.sendBroadcast(intent);
+    Bundle extra = new Bundle();
+    extra.putString("package", ctx.getPackageName());
+    extra.putString("class", ctx.getPackageName() + ".MainActivity");
+    extra.putInt("badgenumber", safe);
+    try {
+      ctx.getContentResolver().call(Uri.parse(HUAWEI_BADGE_URI), HUAWEI_BADGE_METHOD, null, extra);
+    } catch (RuntimeException e) {
+      // 非华为桌面/旧 EMUI 无该 provider（Unknown authority）：角标静默降级，不影响通知主流程。
+    }
   }
 
   static int getBadge(Context ctx) {

@@ -91,7 +91,7 @@ final class AutoloopNotifyBridge {
     return AutoLoopNotifications.takeLaunchRoute();
   }
 
-  /** setBadge(count)：设置桌面角标数量（开放待办+未决权限，随处理清零），走华为角标广播。 */
+  /** setBadge(count)：设置桌面角标数量（开放待办+未决权限，随处理清零），走华为官方 ContentResolver.call 角标接口。 */
   @JavascriptInterface
   public void setBadge(int count) {
     main.post(() -> NotifyChannels.setBadge(plugin.getContext(), count));
