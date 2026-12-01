@@ -76,6 +76,8 @@ export function reviewResult(nodeRuns = []) {
 export function waitingSummary(waiting) {
   const dueAt = typeof waiting?.dueAt === 'string' && waiting.dueAt ? waiting.dueAt.slice(0, 10) : null;
   const reason = typeof waiting?.reason === 'string' && waiting.reason ? `：${waiting.reason}` : '';
+  // dueAt 连续未推进已转人工：不再显示「已约自动复活」，如实说明由调度会话接手（#455 复审 P2-1）。
+  if (waiting?.escalated) return `等待中（到期时间连续未推进，转调度会话接手）${reason}`;
   return dueAt ? `等待到期（已约自动复活 ${dueAt}）${reason}` : `等待中（未约到期时间，待调度会话接手）${reason}`;
 }
 // gate 原因文案（#455 配套）：区分「真失败满次」与「无合法回执满次」——后者是 worker 汇报没按回执格式

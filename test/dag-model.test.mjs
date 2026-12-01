@@ -189,3 +189,9 @@ test('gate 文案区分「真失败满次」与「无合法回执满次」，后
   const [other] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: 'quarantine' } }));
   assert.match(other.summary, /等待人工决策：quarantine/, '未识别的 gate 原因保留原文');
 });
+
+test('等待态文案：dueAt 连续未推进转人工的等待如实显示，不再显示已约自动复活（#455 P2-1 配套）', () => {
+  const [n] = buildDagNodes(waitingDetail({ w: { state: 'waiting', waiting: { dueAt: '2026-12-15T00:00:00.000Z', dueAtMs: null, escalated: true, reason: '窗口未满' } } }));
+  assert.doesNotMatch(n.summary, /已约自动复活/);
+  assert.match(n.summary, /待调度会话接手|转调度会话/);
+});

@@ -102,3 +102,65 @@ test('调度会话手工 revive 仍可用：waiting 节点 blocked-resolved 提�
   assert.equal(n1.waitHistory?.length, 1);
   assert.equal(n1.waitHistory[0].auto, false, '手工复活与自动复活可区分');
 });
+
+// ── 复审 P2-1：过去的 dueAt 不得同 tick 立即复活（防无限重派烧钱循环） ──────────
+import { WAIT_MIN_PARK_MS, WAIT_STALL_LIMIT } from '../src/dag-controller.mjs';
+
+test('P2-1：过去的 dueAt 不同 tick 立即复活——冷却最小停靠，冷却到期后才自动复活', async () => {
+  const s = setup([mkNode('n1')]);
+  await s.ctl.tick(); s.claimAll();
+  const past = new Date(s.clock.t - 60_000).toISOString();
+  s.receipt('n1', 'dev', 'waiting', { detail: { dueAt: past, reason: '窗口未满' } });
+  await s.ctl.tick();
+  const n1 = s.ctl.snapshot().nodes.n1;
+  assert.equal(n1.state, 'waiting');
+  assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'n1').length, 1, '过去 dueAt 不得同 tick 立即复活');
+  assert.ok(n1.waiting.dueAtMs > s.clock.t, '复活时间被冷却到未来');
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'n1').length, 1, '冷却期内不重派');
+  s.clock.t += WAIT_MIN_PARK_MS + 1000;
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'n1').length, 2, '冷却到期后自动复活');
+});
+
+test(`P2-1：dueAt 连续未推进满 ${'3'} 次转调度会话接手——不再自动复活、发唤醒（烧钱循环兜底）`, async () => {
+  const s = setup([mkNode('n1')]);
+  await s.ctl.tick(); s.claimAll();
+  const due = new Date(s.clock.t + 60_000).toISOString();
+  const park = async () => { s.receipt('n1', 'dev', 'waiting', { detail: { dueAt: due, reason: '窗口未满' } }); return s.ctl.tick(); };
+  const revives = async () => { s.clock.t += WAIT_MIN_PARK_MS + 1000; await s.ctl.tick(); s.claimAll(); };
+  await park();                                   // 第 1 班 waiting：未推进计数 0，约 due 复活
+  s.clock.t += 61_000; await s.ctl.tick(); s.claimAll(); // 复活第 2 班
+  await park();                                   // 第 2 班：同 dueAt（已过去）→ 冷却 + 计数 1
+  await revives();                                // 复活第 3 班
+  await park();                                   // 第 3 班：计数 2
+  await revives();                                // 复活第 4 班
+  const snap = await park();                      // 第 4 班：计数满 3 → 转人工
+  const n1 = snap.nodes.n1;
+  assert.equal(n1.state, 'waiting');
+  assert.equal(n1.waiting.escalated, true, 'dueAt 连续未推进满 N 转人工');
+  assert.equal(n1.waiting.dueAtMs ?? null, null, '转人工后不再排自动复活');
+  assert.deepEqual(snap.progress.map(p => [p.nodeId, p.to]), [['n1', 'waiting']], '转人工必须唤醒调度会话');
+  const dispatched = s.hub.dispatched.filter(d => d.run.nodeId === 'n1').length;
+  s.clock.t += 30 * 24 * 3600 * 1000;
+  await s.ctl.tick(); await s.ctl.tick();
+  assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'n1').length, dispatched, '转人工后无论过多久都不再自动复活');
+  assert.equal(WAIT_STALL_LIMIT, 3);
+});
+
+test('P2-1：dueAt 有推进则计数重置，正常等待不转人工', async () => {
+  const s = setup([mkNode('n1')]);
+  await s.ctl.tick(); s.claimAll();
+  const d1 = new Date(s.clock.t + 60_000).toISOString();
+  s.receipt('n1', 'dev', 'waiting', { detail: { dueAt: d1, reason: '窗口未满' } });
+  await s.ctl.tick();
+  s.clock.t += 61_000; await s.ctl.tick(); s.claimAll();
+  const d2 = new Date(s.clock.t + 120_000).toISOString();
+  s.receipt('n1', 'dev', 'waiting', { detail: { dueAt: d2, reason: '窗口仍差两天' } });
+  await s.ctl.tick();
+  const n1 = s.ctl.snapshot().nodes.n1;
+  assert.equal(n1.state, 'waiting');
+  assert.equal(n1.waiting.stallCount, 0, 'dueAt 推进则计数重置');
+  assert.ok(!n1.waiting.escalated);
+  assert.equal(n1.waiting.dueAtMs, Date.parse(d2), '按新到期时间排自动复活');
+});

@@ -123,6 +123,17 @@ export function loadNodeStates(root) {
 // revive reason 映射规则——blocked 用 blocked-resolved/change-approach；gated 用 gated-resolved/change-approach，
 // 且 gated-resolved 内部也映射为 change-approach（换新代重派，与审阅底线的失败留痕一致）。
 const REVIVE_REASONS = { blocked: ['blocked-resolved', 'change-approach'], gated: ['gated-resolved', 'change-approach'], waiting: ['blocked-resolved', 'change-approach'] };
+// 复审 P2-1（#455）：过去的 dueAt 不得同 tick 立即复活（tick 内 park→reviewWaiting→runTodo 同圈完成，
+// date-only dueAt 到期日早上窗口未满会无限重派、waiting 不烧 attempt 永不 gate——每圈一班真实模型费用）。
+// 两道闸：过去的 dueAt 给最小停靠冷却；连续「dueAt 未推进」满 WAIT_STALL_LIMIT 次转调度会话接手（与重试纪律满 3 同构）。
+export const WAIT_MIN_PARK_MS = 4 * 3600 * 1000;
+export const WAIT_STALL_LIMIT = 3;
+const WAIT_HISTORY_LIMIT = 20; // 审计有界：长链多次等待不无限增长
+const pushWaitHistory = (n, entry) => {
+  n.waitHistory ||= [];
+  n.waitHistory.push(entry);
+  if (n.waitHistory.length > WAIT_HISTORY_LIMIT) n.waitHistory.splice(0, n.waitHistory.length - WAIT_HISTORY_LIMIT);
+};
 export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Date.now() } = {}) {
   const st = loadNodeStates(root);
   const n = st.nodes[String(nodeId)];
@@ -136,10 +147,7 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
   const effectiveReason = n.state === 'gated' ? 'change-approach' : reason;
   const role = n.state === 'gated' ? (n.gatedRole || 'dev') : n.state === 'waiting' ? (n.waiting?.role || 'dev') : (n.blockedRole || 'dev');
   // 手工复活 waiting 节点：与到期自动复活同口径留审计（auto:false 可区分），到期自动复活由控制器 reviewWaiting 写入。
-  if (n.state === 'waiting') {
-    n.waitHistory ||= [];
-    n.waitHistory.push({ ...(n.waiting || {}), revivedAt: at, auto: false, evidence: String(evidence).slice(0, 500) });
-  }
+  if (n.state === 'waiting') pushWaitHistory(n, { ...(n.waiting || {}), revivedAt: at, auto: false, evidence: String(evidence).slice(0, 500) });
   n.todo = { kind: 'revive', reason: effectiveReason, role, evidence: String(evidence).slice(0, 500), at };
   store.updateRun(root.runId, { publish: { nodes: st.nodes, approachChanges: st.approachChanges } });
   return { nodeId: String(nodeId), reason };
@@ -363,14 +371,27 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const n = st.nodes[id];
     const detail = run.appliedAdvance?.result?.detail || {};
     const due = parseDueAt(detail.dueAt);
+    const at = now();
+    // 复审 P2-1 两道闸（常数见模块顶部注释）：
+    // 1) 过去的 dueAt 冷却到 now+WAIT_MIN_PARK_MS，不同 tick 立即复活；
+    // 2) 「dueAt 未推进」（报告到期时间不晚于上一次停靠）连续满 WAIT_STALL_LIMIT 次 → 转调度会话接手，
+    //    不再排自动复活（dueAtMs=null，由 waiting 无复活计划的进度唤醒 + dag-stall dormant 兜底叫醒）。
+    const prev = n.waitHistory?.at(-1);
+    const unadvanced = Boolean(due && prev && Number.isFinite(prev.reportedDueAtMs) && due.ms <= prev.reportedDueAtMs);
+    const stallCount = unadvanced ? (prev.stallCount || 0) + 1 : 0;
+    const escalated = Boolean(due) && stallCount >= WAIT_STALL_LIMIT;
+    const dueAtMs = !due || escalated ? null : due.ms > at ? due.ms : at + WAIT_MIN_PARK_MS;
     n.state = 'waiting'; n.todo = null;
     n.blockedRole = null; n.blockedReason = null;
     n.waiting = {
       role: run.role, runId: run.runId, generation: run.generation, attempt: run.attempt,
-      dueAt: due ? due.iso : null, dueAtMs: due ? due.ms : null,
-      reason: String(detail.reason ?? detail.tests ?? '').slice(0, 300) || null, at: now(),
+      dueAt: due ? due.iso : null, reportedDueAtMs: due ? due.ms : null, dueAtMs,
+      stallCount, escalated,
+      reason: String(detail.reason ?? detail.tests ?? '').slice(0, 300) || null, at,
     };
-    log(`[dag] 节点 ${id} 进入等待：${due ? `到期 ${due.iso} 自动复活` : '未给到期时间，待调度会话接手'}${n.waiting.reason ? `（${n.waiting.reason}）` : ''}`);
+    log(escalated
+      ? `[dag] 节点 ${id} 报告到期时间连续 ${stallCount} 次未推进（最后报告 ${due.iso}），转调度会话接手，不再自动复活`
+      : `[dag] 节点 ${id} 进入等待：${due ? (dueAtMs === due.ms ? `到期 ${due.iso} 自动复活` : `报告到期 ${due.iso} 已过，冷却至 ${new Date(dueAtMs).toISOString()} 自动复活`) : '未给到期时间，待调度会话接手'}${n.waiting.reason ? `（${n.waiting.reason}）` : ''}`);
     await releaseNodeSlot(root, st, id);
   }
 
@@ -380,8 +401,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     for (const [id, n] of Object.entries(st.nodes)) {
       if (n.state !== 'waiting' || n.todo) continue;
       if (!Number.isFinite(n.waiting?.dueAtMs) || now() < n.waiting.dueAtMs) continue;
-      n.waitHistory ||= [];
-      n.waitHistory.push({ ...n.waiting, revivedAt: now(), auto: true });
+      pushWaitHistory(n, { ...n.waiting, revivedAt: now(), auto: true });
       n.todo = { kind: 'revive', reason: 'waiting-due', role: n.waiting?.role || 'dev', evidence: `等待到期自动复活（dueAt ${n.waiting.dueAt}）`, at: now(), auto: true };
       log(`[dag] 节点 ${id} 等待到期，自动复活重派（原到期 ${n.waiting.dueAt}）`);
     }
