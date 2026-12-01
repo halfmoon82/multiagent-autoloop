@@ -32,7 +32,8 @@ public class AutoLoopPushService extends HmsMessageService {
   public void onMessageReceived(RemoteMessage message) {
     super.onMessageReceived(message);
     if (message == null) return;
-    String raw = message.getData().get("data");
+    // Push Kit data 消息：服务端 message.data 整段 JSON 即 getData() 返回串（getData() 是 String 不是 Map）。
+    String raw = message.getData();
     if (raw == null || raw.isEmpty()) return;
     try {
       JSONObject payload = new JSONObject(raw);
