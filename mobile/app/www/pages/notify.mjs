@@ -1,5 +1,6 @@
 // 通知接线挂载点（DAG 节点 notify-wiring）：不对应 Tab，由 app.mjs 装配阶段 mount 一次。
-// 解锁连上后把设备令牌/间隔交给原生服务 start，覆盖 ctx.hooks.notify，直复回写 App 状态。
+// 解锁连上后把设备令牌/基址作为直复上下文下发原生（2026-12-01 起常驻保活移除，不再 start 前台服务），
+// 覆盖 ctx.hooks.notify，直复回写 App 状态。
 // 只改本文件；内容/去重/角标契约在 ../src/features/notifications（纯逻辑），跨页互调一律走 ctx.hooks。
 const loadViewModel = typeof window === 'undefined'
   ? () => import('../../../src/features/notifications/index.mjs')
@@ -205,15 +206,16 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   };
   void preference.get().then(value => { enabled = value !== false; render(); }).catch(() => {});
 
-  // 解锁且安全连上才启动常驻服务；断线、未绑定或关闭偏好都停服，401 由 refresh 单独处理。
-  const syncService = async () => {
+  // 解锁且安全连上才把直复上下文（设备令牌+基址）下发原生；断线/未解锁保持现状（上下文保留，直复仍可用），
+  // 授权失效（401/重绑）无条件清除。推送过滤在控制台侧按偏好执行，这里只管直复回写所需的凭据下发。
+  const syncContext = async () => {
     const state = ctx.state || {};
     const unlocked = typeof state.canShowMain === 'function' ? state.canShowMain() : false;
     const online = str(state.connection).trim() === 'online';
     const revoked = state.needsBind === true;
-    if (revoked) { controller.handleUnauthorized(); return false; } // 401/重绑：无条件停服并清去重
-    if (enabled === false || !unlocked || !online) { controller.stop(); return false; }
-    return controller.start();
+    if (revoked) { controller.handleUnauthorized(); return false; } // 401/重绑：清去重并撤下原生上下文
+    if (enabled === false || !unlocked || !online) return false;
+    return controller.syncReplyContext();
   };
 
   // 刷新 App 内状态：复用固定只读 API，按契约生成通知并同步角标；授权失效立即停服。
@@ -247,12 +249,11 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     refresh: () => { try { prev.refresh?.(); } catch { /* 同上 */ } return refreshState(); },
     publishCard: card => controller.publishCard(card),
     publishNodeDone: event => controller.publishNodeDone(event),
-    start: () => syncService(),
-    stop: () => controller.stop(),
+    syncContext: () => syncContext(),
     handleUnauthorized: () => controller.handleUnauthorized(),
   };
 
-  // 设置开关：偏好存安全存储（带 key 的接口），切换后立刻同步常驻服务状态。
+  // 设置开关：偏好存安全存储（带 key 的接口），切换后同步直复上下文并向各控制台上报（控制台侧过滤推送）。
   function node(tag, className, text) {
     const el = doc.createElement(tag);
     if (className) el.className = className;
@@ -265,8 +266,9 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     toggle.setAttribute('aria-pressed', String(enabled));
     toggle.textContent = enabled ? '系统通知：已开启' : '系统通知：已关闭';
     toggle.addEventListener('click', async () => {
-      enabled = await preference.set(!enabled);
-      await syncService();
+      // controller.setEnabled 持久化偏好并在关闭时撤下原生直复上下文（单次写入）。
+      enabled = await controller.setEnabled(!enabled);
+      if (enabled) await syncContext();
       render();
       await reportMaster(enabled);
     });
@@ -314,13 +316,12 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   const handle = setTimer(() => {
     const next = signature();
     if (next !== lastSignature) { lastSignature = next; void refreshConsoles(); } else void flushPending();
-    return syncService();
+    return syncContext();
   }, checkMs);
   return () => {
     clearTimer(handle);
     try { if (typeof unsubscribe === 'function') unsubscribe(); } catch { /* 退订失败不影响卸载 */ }
     controller.unregisterReply(win, REPLY_CALLBACK_NAME);
     win?.removeEventListener?.('autoloop:notify-open', onNotifyOpen);
-    controller.stop();
   };
 }

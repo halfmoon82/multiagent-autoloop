@@ -1,13 +1,9 @@
 package cool.autoloop.console.notify;
 
 import android.Manifest;
-import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
-import android.os.PowerManager;
-import android.util.Log;
 
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -20,12 +16,12 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import org.json.JSONObject;
 
 /**
- * 通知 Capacitor 插件：load() 注入 window.AutoloopNotify 并申请 Android 13+ 通知权限，
- * 按持久化配置在前台服务被电池优化杀死后、下次打开 App 时自动重启。
+ * 通知 Capacitor 插件：load() 注入 window.AutoloopNotify 并申请 Android 13+ 通知权限。
+ * 2026-12-01 起常驻保活移除（decision-remove-keepalive-20261201）：不再有前台服务重启与电池优化引导；
+ * 存活本地通知由 H5 转发与推送 onMessageReceived 两路产出，杀 App 场景由华为系统推送直接展示。
  */
 @CapacitorPlugin(name = "AutoloopNotifications")
 public class AutoLoopNotifications extends Plugin {
-  private static final String TAG = "AutoloopNotify";
   private static final int REQ_POST_NOTIFICATIONS = 71;
 
   private static volatile AutoLoopNotifications instance;
@@ -38,20 +34,12 @@ public class AutoLoopNotifications extends Plugin {
     super.load();
     instance = this;
 
-    // 注入 window.AutoloopNotify：JS 全局对象暴露 start/stop/notify/cancel/onReply/setBadge。
+    // 注入 window.AutoloopNotify：JS 全局对象暴露 notify/cancel/onReply/setBadge/setReplyContext。
     getBridge().getWebView().addJavascriptInterface(
         new AutoloopNotifyBridge(this), "AutoloopNotify");
 
     requestNotificationsPermission();
-    restartIfEnabled();
     dispatchLaunchRoute(getActivity() != null ? getActivity().getIntent() : null);
-
-    // 电池优化状态只作诊断；被杀后由下次打开 App 的 restartIfEnabled 重新拉起。
-    PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
-    if (pm != null && Build.VERSION.SDK_INT >= 23
-        && !pm.isIgnoringBatteryOptimizations(getContext().getPackageName())) {
-      Log.i(TAG, "电池优化未豁免：前台服务被杀后将在下次打开 App 时自动重启");
-    }
   }
 
   /** Android 13+ 运行时请求 POST_NOTIFICATIONS，未授权时系统通知不会显示。 */
@@ -63,17 +51,6 @@ public class AutoLoopNotifications extends Plugin {
             new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_POST_NOTIFICATIONS);
       }
     }
-  }
-
-  /** 打开 App 时若上次启用过保活，按持久化配置重新拉起 dataSync 前台服务。 */
-  private void restartIfEnabled() {
-    SharedPreferences sp = getContext().getSharedPreferences(NotifyChannels.PREFS, Context.MODE_PRIVATE);
-    if (!sp.getBoolean("enabled", false)) return;
-    Intent intent = new Intent(getContext(), ForegroundService.class);
-    intent.putExtra(ForegroundService.EXTRA_DEVICE_TOKEN, sp.getString(ForegroundService.EXTRA_DEVICE_TOKEN, ""));
-    intent.putExtra(ForegroundService.EXTRA_INTERVAL_MS, sp.getLong(ForegroundService.EXTRA_INTERVAL_MS, 15_000L));
-    intent.putExtra(ForegroundService.EXTRA_BASE_URL, sp.getString(ForegroundService.EXTRA_BASE_URL, ""));
-    ContextCompat.startForegroundService(getContext(), intent);
   }
 
   @Override
@@ -126,13 +103,6 @@ public class AutoLoopNotifications extends Plugin {
   @PluginMethod
   public void setBadge(PluginCall call) {
     NotifyChannels.setBadge(getContext(), call.getInt("count", 0));
-    call.resolve();
-  }
-
-  @PluginMethod
-  public void refresh(PluginCall call) {
-    // 触发一次即时轮询：服务 onStartCommand 会立刻 post 一次 poll。
-    ContextCompat.startForegroundService(getContext(), new Intent(getContext(), ForegroundService.class));
     call.resolve();
   }
 

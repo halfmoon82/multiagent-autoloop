@@ -1,5 +1,7 @@
 // notify-wiring 节点边界测试（假桥）：内容/去重由 notifications 契约提供，JS 负责接线、
-// 去重、角标、直复回写、401 停服与偏好开关。桥不存在时静默降级，不影响 App 主流程。
+// 去重、角标、直复回写、401 清去重与偏好开关。桥不存在时静默降级，不影响 App 主流程。
+// 2026-12-01 决策（decision-remove-keepalive-20261201）：常驻保活移除，JS 桥不再 start/stop 前台服务，
+// 改为向原生下发直复上下文（设备令牌+基址），存活本地通知由 H5 轮询与推送 onMessageReceived 两路产出。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -9,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import * as notifyFeature from '../mobile/src/features/notifications/bridge.mjs';
 import {
   createNotifyBridge, createNotifyPreference,
-  NOTIFY_PREFERENCE_KEY, REPLY_CALLBACK_NAME, NOTIFY_INTERVAL_MS,
+  NOTIFY_PREFERENCE_KEY, REPLY_CALLBACK_NAME,
 } from '../mobile/src/features/notifications/bridge.mjs';
 import { buildTodoNotification } from '../mobile/src/features/notifications/index.mjs';
 import { mount as mountNotifyPage } from '../mobile/app/www/pages/notify.mjs';
@@ -38,8 +40,7 @@ function fakeBridge() {
   const calls = [];
   return {
     calls,
-    start(json) { calls.push(['start', json]); },
-    stop() { calls.push(['stop']); },
+    setReplyContext(json) { calls.push(['setReplyContext', json]); },
     notify(json) { calls.push(['notify', json]); },
     cancel(id) { calls.push(['cancel', id]); },
     onReply(name) { calls.push(['onReply', name]); },
@@ -144,6 +145,38 @@ test('syncCards 只通知新增事项并按开放待办数同步角标', () => {
   assert.deepEqual(bridge.of('setBadge').map(c => c[1]), [2, 2]);
 });
 
+test('syncCards 发布待我允许通知并把未决权限计入角标（decision-notify-permission-request-20261201）', () => {
+  const bridge = fakeBridge();
+  const notify = createNotifyBridge({ bridge });
+  const session = {
+    id: 's1', kind: 'scheduling', title: '调度会话', project: '/work/熟小麦',
+    messages: [],
+    pendingPermissions: [{ id: 'p1', toolKind: 'shell', title: '运行命令', command: 'deploy --key=sk-secretCMD', paths: [], reason: '需要部署', at: '2026-12-01T00:00:00Z' }],
+  };
+  notify.syncCards([card(1)], [], [], { appVisible: false }); // 会话首轮种子
+  const sent = notify.syncCards([card(1)], [], [session], { appVisible: false });
+  assert.equal(sent, 1, '有未决权限的会话发一条 permission-request');
+  const descriptors = bridge.payloads('notify');
+  const permission = descriptors.find(d => d.kind === 'permission-request');
+  assert.ok(permission, 'permission-request 通知下发');
+  assert.equal(permission.key, 'permission-request:s1:p1');
+  assert.ok(!JSON.stringify(permission).includes('sk-secretCMD'), 'command 不进通知载荷');
+  assert.equal(bridge.of('setBadge').map(c => c[1]).at(-1), 2, '角标 = 1 开放待办 + 1 未决权限会话');
+  assert.equal(notify.syncCards([card(1)], [], [session], { appVisible: false }), 0, '同键不重复');
+});
+
+test('待我允许：正在看该会话详情时不推送但记为已读', () => {
+  const bridge = fakeBridge();
+  const notify = createNotifyBridge({ bridge });
+  const session = {
+    id: 's9', kind: 'design', title: '设计会话', messages: [],
+    pendingPermissions: [{ id: 'p9', toolKind: 'shell', title: 't', command: 'x', paths: [], reason: '', at: 'a' }],
+  };
+  assert.equal(notify.publishPermission(session, { appVisible: true, activeSessionId: 's9' }), false);
+  assert.equal(bridge.of('notify').length, 0);
+  assert.equal(notify.publishPermission(session, { appVisible: false, activeSessionId: 's9' }), false, '已读不补发');
+});
+
 test('直复后撤销系统通知、角标更新，且同一事项不再重复通知', () => {
   const bridge = fakeBridge();
   const refreshed = [];
@@ -160,51 +193,56 @@ test('直复后撤销系统通知、角标更新，且同一事项不再重复�
   assert.equal(notify.onReply('unknown', 'x'), false, '未知事项不撤销通知');
 });
 
-test('401 授权失效：停服并清空去重，重新绑定后可再次通知', () => {
+test('401 授权失效：清空去重并清除原生直复上下文，重新绑定后可再次通知', async () => {
   const bridge = fakeBridge();
-  const notify = createNotifyBridge({ bridge });
+  const notify = createNotifyBridge({ bridge, getDeviceToken: async () => 'tok', getBaseUrl: () => 'https://auto.example' });
   notify.publishCard(card(1));
   assert.equal(bridge.of('notify').length, 1);
+  assert.equal(await notify.syncReplyContext(), true);
   notify.handleUnauthorized();
-  assert.equal(bridge.of('stop').length, 1);
-  assert.equal(notify.started, false);
+  const contexts = bridge.payloads('setReplyContext');
+  assert.deepEqual(contexts.at(-1), { deviceToken: '', baseUrl: '' }, '授权失效清除原生直复上下文');
   assert.equal(notify.publishCard(card(1)), true, '重绑后同一键可再次提醒');
   assert.equal(bridge.of('notify').length, 2);
 });
 
-test('桥不存在（浏览器）时静默降级：所有调用不抛错且不启动', async () => {
+test('桥不存在（浏览器）时静默降级：所有调用不抛错', async () => {
   const notify = createNotifyBridge({ bridge: null, getDeviceToken: async () => 'tok' });
   assert.equal(notify.available, false);
-  assert.equal(await notify.start(), false);
+  assert.equal(await notify.syncReplyContext(), false);
   assert.doesNotThrow(() => {
     notify.publishCard(card(1));
     notify.publishNodeDone(nodeDone());
     notify.setBadge(3);
     notify.onReply('x', 'y');
     notify.handleUnauthorized();
-    notify.stop();
     notify.registerReply({}, REPLY_CALLBACK_NAME);
   });
 });
 
-test('start 把设备令牌、间隔与基址交给原生服务；未绑定不启动', async () => {
-  const bridge = fakeBridge();
-  const notify = createNotifyBridge({
-    bridge, getDeviceToken: async () => 'device-token', getBaseUrl: () => 'https://auto.example',
-  });
-  assert.equal(await notify.start(), true);
-  const options = JSON.parse(bridge.of('start')[0][1]);
-  assert.equal(options.deviceToken, 'device-token');
-  assert.equal(options.intervalMs, NOTIFY_INTERVAL_MS);
-  assert.equal(options.baseUrl, 'https://auto.example');
-  assert.equal(notify.started, true);
-  assert.equal(notify.stop(), true);
-  assert.equal(notify.stop(), false, '重复 stop 不再下发');
+test('保活移除：控制器不再暴露 start/stop，桥缺 setReplyContext 时降级不抛错', async () => {
+  const notify = createNotifyBridge({ bridge: fakeBridge() });
+  assert.equal(notify.start, undefined);
+  assert.equal(notify.stop, undefined);
+  assert.equal(notify.started, undefined);
+  const legacy = createNotifyBridge({ bridge: { notify() {}, setBadge() {} } }); // 旧原生桥无 setReplyContext
+  assert.equal(await legacy.syncReplyContext(), false);
+});
 
-  const unbound = fakeBridge();
-  const noToken = createNotifyBridge({ bridge: unbound, getDeviceToken: async () => null });
-  assert.equal(await noToken.start(), false);
-  assert.equal(unbound.of('start').length, 0, '未绑定不向原生服务下发空令牌');
+test('syncReplyContext 把设备令牌与基址交给原生（直复回写用）；未绑定清空；内容不变不重复下发', async () => {
+  const bridge = fakeBridge();
+  let token = 'device-token';
+  const notify = createNotifyBridge({
+    bridge, getDeviceToken: async () => token, getBaseUrl: () => 'https://auto.example',
+  });
+  assert.equal(await notify.syncReplyContext(), true);
+  assert.deepEqual(bridge.payloads('setReplyContext'), [{ deviceToken: 'device-token', baseUrl: 'https://auto.example' }]);
+  assert.equal(await notify.syncReplyContext(), true);
+  assert.equal(bridge.of('setReplyContext').length, 1, '内容不变不重复写原生偏好');
+
+  token = null;
+  assert.equal(await notify.syncReplyContext(), false, '未绑定/令牌缺失');
+  assert.deepEqual(bridge.payloads('setReplyContext').at(-1), { deviceToken: '', baseUrl: '' }, '令牌缺失时清空原生上下文');
 });
 
 test('偏好默认开启，可关闭并持久化到带 key 的安全存储', async () => {
@@ -259,7 +297,7 @@ function mountWith(ctx, win, doc, feature, timers) {
   });
 }
 
-test('mount 覆盖 hooks.notify：解锁连上后 start，未解锁/断线/授权失效时 stop', async () => {
+test('mount 覆盖 hooks.notify：解锁连上后下发直复上下文，未解锁/断线不下发，授权失效清除', async () => {
   const bridge = fakeBridge();
   const storage = keyedStorage();
   const doc = fakeDoc(['notify-root']);
@@ -277,24 +315,23 @@ test('mount 覆盖 hooks.notify：解锁连上后 start，未解锁/断线/授�
   assert.equal(timers.length, 1, '挂载后建立一个轻量状态检查定时器');
 
   await timers[0]();
-  assert.equal(bridge.of('start').length, 0, '未解锁不启动常驻服务');
+  assert.ok(bridge.payloads('setReplyContext').every(c => c.deviceToken === ''), '未解锁/待重绑不下发设备令牌');
 
   state.phase = 'unlocked'; state.connection = 'online'; state.needsBind = false;
   await timers[0]();
-  assert.equal(bridge.of('start').length, 1, '解锁连上后下发设备令牌与间隔');
+  assert.deepEqual(bridge.payloads('setReplyContext').at(-1), { deviceToken: 'device-token', baseUrl: 'https://auto.example' }, '解锁连上后下发设备令牌与基址');
 
-  const stopsBeforeOffline = bridge.of('stop').length;
+  const beforeOffline = bridge.of('setReplyContext').length;
   state.connection = 'offline';
   await timers[0]();
-  assert.equal(bridge.of('stop').length, stopsBeforeOffline + 1, '断线时停止常驻服务');
+  assert.equal(bridge.of('setReplyContext').length, beforeOffline, '断线不重复下发（上下文保留，直复仍可用）');
 
-  const stopsBeforeRevoke = bridge.of('stop').length;
   state.connection = 'online'; state.needsBind = true;
   await timers[0]();
-  assert.ok(bridge.of('stop').length > stopsBeforeRevoke, '授权失效（重新绑定）时停止常驻服务');
+  assert.deepEqual(bridge.payloads('setReplyContext').at(-1), { deviceToken: '', baseUrl: '' }, '授权失效（重新绑定）清除原生上下文');
 });
 
-test('mount 设置开关：点击切换偏好并同步服务状态', async () => {
+test('mount 设置开关：点击切换偏好并同步直复上下文下发', async () => {
   const bridge = fakeBridge();
   const storage = keyedStorage();
   const doc = fakeDoc(['notify-root']);
@@ -312,13 +349,13 @@ test('mount 设置开关：点击切换偏好并同步服务状态', async () =>
   assert.match(elText(root), /已开启/);
   await toggle.click();
   assert.match(elText(root), /已关闭/);
-  assert.deepEqual(storage.writes, [[NOTIFY_PREFERENCE_KEY, '0']]);
+  assert.deepEqual(storage.writes, [[NOTIFY_PREFERENCE_KEY, '0']], '偏好单次写入');
   await timers[0]();
-  assert.equal(bridge.of('start').length, 0, '关闭偏好后不启动服务');
+  assert.ok(bridge.payloads('setReplyContext').every(c => c.deviceToken === ''), '关闭偏好后不下发设备令牌');
   await toggle.click();
   assert.match(elText(root), /已开启/);
   await timers[0]();
-  assert.equal(bridge.of('start').length, 1, '重新开启后恢复服务');
+  assert.deepEqual(bridge.payloads('setReplyContext').at(-1), { deviceToken: 'device-token', baseUrl: 'https://auto.example' }, '重开后恢复下发');
 });
 
 test('hooks.notify.refresh 拉取状态生成通知并同步角标', async () => {
@@ -346,7 +383,7 @@ test('hooks.notify.refresh 拉取状态生成通知并同步角标', async () =>
   assert.equal(bridge.of('notify').length, 2, '刷新不重复通知同一事项');
 });
 
-test('hooks.notify.refresh 遇 401 时停服，不把授权失效当普通断线', async () => {
+test('hooks.notify.refresh 遇 401 时清除直复上下文，不把授权失效当普通断线', async () => {
   const bridge = fakeBridge();
   const doc = fakeDoc(['notify-root']);
   const win = { AutoloopNotify: bridge, location: { origin: 'https://auto.example' } };
@@ -360,7 +397,7 @@ test('hooks.notify.refresh 遇 401 时停服，不把授权失效当普通断线
   const timers = [];
   mountWith(ctx, win, doc, {}, timers);
   await hooks.notify.refresh();
-  assert.equal(bridge.of('stop').length, 1, '401 立即停服');
+  assert.deepEqual(bridge.payloads('setReplyContext').at(-1), { deviceToken: '', baseUrl: '' }, '401 清除原生直复上下文');
   assert.doesNotThrow(() => hooks.notify.setBadge(2));
   assert.doesNotThrow(() => hooks.notify.publishCard(card(1)));
 });

@@ -3,7 +3,7 @@ import { hubRequest } from './hub.mjs';
 import { withPush } from './push-dispatch.mjs';
 import { getCardRouting } from './card-routing.mjs';
 import {
-  buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, isNotifiableNodeEvent, badgeCount,
+  buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, buildPermissionNotification, isNotifiableNodeEvent, badgeCount,
   isChainDoneEvent, buildChainDoneNotification,
 } from '../mobile/src/features/notifications/index.mjs';
 import { createSyncState, reconcile, processedCardKeys, syncPrompt } from '../mobile/src/features/device-sync/index.mjs';
@@ -120,8 +120,9 @@ export class CardNotifier {
     return !(Number.isFinite(at) && at > this.startedAt);
   }
 
-  syncBadge(open) {
-    try { this.setBadge(badgeCount(open)); } catch { /* 角标同步失败不影响主流程 */ }
+  // 角标 = 开放待办 + 有未决权限请求的会话（2026-12-01 主人口径）；处理后清零。
+  syncBadge(open, sessions = null) {
+    try { this.setBadge(badgeCount(open, sessions)); } catch { /* 角标同步失败不影响主流程 */ }
   }
 
   async poll() {
@@ -142,27 +143,32 @@ export class CardNotifier {
     const events = await this.nodeCompletionEvents(state);
     const sessions = await this.sessionList();
 
+    // 待办/待我允许描述符携带 badgeCount（开放待办+未决权限），供 Push Kit 角标 set_num 精确设置（#450）。
+    const badge = badgeCount(open, sessions);
     const descriptors = [
-      ...open.map(card => buildTodoNotification(card)),
+      ...open.map(card => ({ ...buildTodoNotification(card), badgeCount: badge })),
       ...events.filter(isNotifiableNodeEvent).map(event => buildNodeDoneNotification(event)),
       ...events.filter(isChainDoneEvent).map(event => buildChainDoneNotification(event)),
       ...sessions.map(session => buildSessionReplyNotification(session)).filter(Boolean),
+      ...sessions.map(session => buildPermissionNotification(session)).filter(Boolean)
+        .map(descriptor => ({ ...descriptor, badgeCount: badge })),
     ];
 
     if (!this.seeded) {
       this.seeded = true;
       this.notified = new Map(descriptors.map(d => [d.key, true]));
       for (const session of sessions) this.markSessionSeen(session);
-      this.syncBadge(open);
+      this.syncBadge(open, sessions);
       return;
     }
 
     for (const descriptor of descriptors) {
       if (this.notified.has(descriptor.key)) continue;
       this.notified.set(descriptor.key, true);
-      if (descriptor.sessionId && this.isRestoredHistory(descriptor)) continue;
+      // 「恢复出来的历史会话不补推」只适用会话回复；待我允许是待办性质，重启后未决仍要提醒。
+      if (descriptor.kind === 'session-reply' && descriptor.sessionId && this.isRestoredHistory(descriptor)) continue;
       try { this.notify(descriptor); } catch { /* 通知失败不影响主流程与后续轮询 */ }
     }
-    this.syncBadge(open);
+    this.syncBadge(open, sessions);
   }
 }

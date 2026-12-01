@@ -3,7 +3,7 @@
 // 通知内容只由白名单字段构建（项目名、待办摘要/详情、节点交付摘要），并再做一次疑似凭据清洗，
 // 因此不会把上游事件里的密钥/口令透传进锁屏通知。上游文本全程是纯字符串，由调用方安全渲染。
 
-export const NOTIFICATION_KINDS = Object.freeze({ TODO: 'todo', NODE_DONE: 'node-done', SESSION_REPLY: 'session-reply' });
+export const NOTIFICATION_KINDS = Object.freeze({ TODO: 'todo', NODE_DONE: 'node-done', SESSION_REPLY: 'session-reply', PERMISSION: 'permission-request' });
 export const NODE_DONE_OUTCOMES = Object.freeze(['done']);
 
 // 锁屏直复需系统生物识别；进入 App 后的点击定位路径不额外加验证门槛。
@@ -56,9 +56,16 @@ export function isNotifiableNodeEvent(event) {
   return NODE_DONE_OUTCOMES.includes(String(event.outcome ?? '').trim());
 }
 
-// App 图标角标数量 = 待我处理（开放待办）数量；处理后同步清零。
-export function badgeCount(cards) {
-  return (Array.isArray(cards) ? cards : []).filter(card => String(card?.state ?? '').trim() === 'open').length;
+// App 图标角标数量 = 待我处理（开放待办）数量 + 有待我允许权限请求的会话数（2026-12-01 主人定：
+// 主人靠角标知道有事没点，未决权限与待办同口径计入）；处理后同步清零。
+// sessions 缺省/非数组时保持旧口径（只算待办），供会话来源不可用的降级路径使用。
+export function badgeCount(cards, sessions = null) {
+  const open = (Array.isArray(cards) ? cards : []).filter(card => String(card?.state ?? '').trim() === 'open').length;
+  const permissions = (Array.isArray(sessions) ? sessions : [])
+    .filter(session => Array.isArray(session?.pendingPermissions)
+      && session.pendingPermissions.some(item => item && String(item.id ?? '').trim()))
+    .length;
+  return open + permissions;
 }
 
 // 每项「待我处理」对应一条独立系统通知：锁屏内容、点击定位、锁屏直接选择/文字回复。
@@ -167,6 +174,43 @@ export function buildSessionReplyNotification(session) {
     click: { page: 'session', sessionId, requiresBiometric: OPEN_APP_REQUIRES_BIOMETRIC },
     reply: null,
     badgeKey: null, // 会话回复不占角标
+  };
+}
+
+// ---- 待我允许（permission-request，2026-12-01 主人定 decision-notify-permission-request-20261201）----
+
+// 每个有未决权限请求（pendingPermissions）的会话对应一条系统通知：点击落到会话详情，决策卡在那里等着。
+// 去重键 = 会话 id + 首个未决权限 id：同一请求不重复通知；新请求（新 id）出现或旧请求换新时是新的提醒。
+// 安全口径：只带白名单字段（会话标题、toolKind、reason），不透传完整 command——命令可能含敏感参数。
+export function buildPermissionNotification(session) {
+  if (!session || typeof session !== 'object' || Array.isArray(session)) return null;
+  const sessionId = String(session.id ?? '').trim();
+  if (!sessionId) return null;
+  const pending = (Array.isArray(session.pendingPermissions) ? session.pendingPermissions : [])
+    .filter(item => item && typeof item === 'object' && String(item.id ?? '').trim());
+  if (!pending.length) return null;
+  const first = pending[0];
+  const permissionId = String(first.id).trim();
+  const sessionType = SESSION_TYPES.includes(session.kind) ? session.kind : 'scheduling';
+  const label = SESSION_TYPE_LABELS[sessionType];
+  const title = clean(session.title ?? session.prompt ?? '') || '会话';
+  const project = projectLabel(session.project ?? session.cwd);
+  const toolKind = clean(first.toolKind ?? '') || '操作';
+  const reason = clean(first.reason ?? '');
+  const summary = clean(first.title ?? '') || `${toolKind} 待允许`;
+  return {
+    kind: NOTIFICATION_KINDS.PERMISSION,
+    id: `permission-request:${sessionId}`,
+    key: notificationKey(NOTIFICATION_KINDS.PERMISSION, sessionId, permissionId),
+    title: `Autoloop ${label}有待您允许的操作`,
+    body: `${summary} · ${toolKind}${reason ? ` · ${reason}` : ''} · 项目 ${project}`,
+    project, sessionId, sessionType, sessionTitle: title,
+    toolKind, reason,
+    summary,
+    lockScreen: { project, summary, detail: reason },
+    click: { page: 'session', sessionId, requiresBiometric: OPEN_APP_REQUIRES_BIOMETRIC },
+    reply: null,
+    badgeKey: `permission:${sessionId}`, // 计入角标
   };
 }
 

@@ -66,6 +66,19 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
     try { return origin ? new URL(origin).host.slice(0, 60) : ''; } catch { return ''; }
   }
 
+  // 桌面角标（#450）：todo 与 permission-request 计入角标（口径=开放待办+未决权限会话）。
+  // 描述符带 badgeCount（CardNotifier 按当时开放数盖章）时用 set_num 精确设置，杀 App 场景角标也准确；
+  // 缺数时回退 add_num:1 保持单调递增，App 打开后由本地华为角标广播校准/清零。
+  const BADGE_KINDS = new Set(['todo', 'permission-request']);
+  function badgeField(descriptor) {
+    if (!BADGE_KINDS.has(String(descriptor.kind || ''))) return null;
+    const badge = { class: `${APP_PACKAGE}.MainActivity` };
+    const count = Number(descriptor.badgeCount);
+    if (Number.isFinite(count) && count >= 0) badge.set_num = Math.min(99, Math.floor(count));
+    else badge.add_num = 1;
+    return badge;
+  }
+
   // Spec §3 冻结载荷：data = { kind, key, consoleOrigin, consoleName, title, body, route }；不含密钥/token。
   function buildMessage(descriptor, target) {
     const click = descriptor.click && typeof descriptor.click === 'object' ? descriptor.click : {};
@@ -77,11 +90,17 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
     const title = clean(descriptor.title).slice(0, 80);
     const body = clean(descriptor.body).slice(0, 200);
     const consoleOrigin = typeof target.origin === 'string' ? target.origin.slice(0, 200) : '';
+    const androidNotification = {
+      click_action: { type: 1, intent: `#Intent;compo=${APP_PACKAGE}/.MainActivity;end` },
+      tag: String(descriptor.kind || 'autoloop').slice(0, 40),
+    };
+    const badge = badgeField(descriptor);
+    if (badge) androidNotification.badge = badge;
     return {
       validate_only: false,
       message: {
         notification: { title, body },
-        android: { notification: { click_action: { type: 1, intent: `#Intent;compo=${APP_PACKAGE}/.MainActivity;end` }, tag: String(descriptor.kind || 'autoloop').slice(0, 40) } },
+        android: { notification: androidNotification },
         data: JSON.stringify({
           kind: String(descriptor.kind || ''), key: String(descriptor.key || '').slice(0, 200),
           consoleOrigin, consoleName: sourceName(consoleOrigin), title, body, route,

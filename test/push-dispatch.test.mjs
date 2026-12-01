@@ -178,6 +178,49 @@ test('点击跳转拉起本仓库 App（包名取 capacitor appId），不是臆
   assert.equal(click.intent, `#Intent;compo=${appId}/.MainActivity;end`);
 });
 
+// ---- 桌面角标（#450）：Push Kit badge 字段，todo 与 permission-request 携带 ----
+test('todo 推送带华为角标 badge：描述符带 badgeCount 时按 set_num 精确设置', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  await dispatcher.dispatch({ ...todo(), badgeCount: 3 });
+  const badge = fake.calls.sends[0].body.message.android.notification.badge;
+  assert.ok(badge, 'todo 通知必须带 badge 字段');
+  assert.equal(badge.set_num, 3, '角标数 = 该设备开放待办数（含未决权限，由描述符携带）');
+  assert.equal(badge.class, 'cool.autoloop.console.MainActivity', '角标落在入口 Activity');
+  assert.equal(badge.add_num, undefined, '有精确数时不用累加');
+});
+
+test('badgeCount 缺失时回退 add_num:1；非计数类通知（节点完成/会话回复/整链完成）不带 badge', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  await dispatcher.dispatch(todo());
+  assert.deepEqual(fake.calls.sends[0].body.message.android.notification.badge, { class: 'cool.autoloop.console.MainActivity', add_num: 1 });
+  for (const kind of ['node-done', 'session-reply', 'chain-done']) {
+    const before = fake.calls.sends.length;
+    await dispatcher.dispatch({ kind, key: `${kind}:x:1`, title: 't', body: 'b', click: { page: 'x' } });
+    assert.equal(fake.calls.sends.length, before + 1);
+    assert.equal(fake.calls.sends.at(-1).body.message.android.notification.badge, undefined, `${kind} 不占角标`);
+  }
+});
+
+test('permission-request 推送同样带 badge（未决权限计入角标口径）', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  await dispatcher.dispatch({ kind: 'permission-request', key: 'permission-request:s1:p1', title: 't', body: 'b', badgeCount: 2, click: { page: 'session', sessionId: 's1' } });
+  const message = fake.calls.sends[0].body.message;
+  assert.equal(message.android.notification.badge.set_num, 2);
+  assert.deepEqual(JSON.parse(message.data).route, { page: 'session', sessionId: 's1' });
+});
+
+test('badge 数封顶 99（Push Kit set_num 上限），负数/非数按缺失回退', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  await dispatcher.dispatch({ ...todo(), key: 'todo:big:1', badgeCount: 150 });
+  assert.equal(fake.calls.sends[0].body.message.android.notification.badge.set_num, 99);
+  await dispatcher.dispatch({ ...todo(), key: 'todo:neg:1', badgeCount: -2 });
+  assert.deepEqual(fake.calls.sends[1].body.message.android.notification.badge, { class: 'cool.autoloop.console.MainActivity', add_num: 1 });
+});
+
 test('withPush：原通知先走，推送异常不影响原通知；停用时不触发', async () => {
   const seen = [];
   const calls = [];

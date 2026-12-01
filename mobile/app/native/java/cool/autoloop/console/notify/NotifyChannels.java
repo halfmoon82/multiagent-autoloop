@@ -18,25 +18,38 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * 通知渠道、常驻通知、角标与去重状态的集中持有者。
+ * 通知渠道、桌面角标与去重状态的集中持有者。
+ * 2026-12-01 决策（decision-remove-keepalive-20261201 / issue #451）：常驻保活前台服务与
+ * 「NoMoTo 在线」常驻通知移除，通知收敛华为系统推送；存活场景本地通知由 H5 转发与
+ * AutoLoopPushService.onMessageReceived 两路复用本类的描述符通知与持久化去重。
+ * 桌面角标（#450）走华为角标广播（CHANGE_BADGE 权限），数量 = 开放待办 + 未决权限，处理后清零。
  * 纯 AndroidX/Capacitor 依赖，不引入第三方推送或角标库。
  */
-final class NotifyChannels {
-  static final String CHANNEL_ONLINE = "autoloop_online";
-  static final String CHANNEL_TODO = "autoloop_todo";
-  static final String CHANNEL_NODE_DONE = "autoloop_node_done";
-  static final String CHANNEL_SESSION = "autoloop_session";
+public final class NotifyChannels {
+  public static final String CHANNEL_TODO = "autoloop_todo";
+  public static final String CHANNEL_NODE_DONE = "autoloop_node_done";
+  public static final String CHANNEL_SESSION = "autoloop_session";
   static final String EXTRA_ROUTE_PAGE = "autoloop_route_page";
   static final String EXTRA_ROUTE_SESSION = "autoloop_route_session";
   static final String EXTRA_ROUTE_CARD = "autoloop_route_card";
+
+  // RemoteInput 直复契约（原 ForegroundService 常量，保活移除后由本类持有）：
+  // 选项按钮把 label 放进 EXTRA_REPLY_TEXT，文字输入走 KEY_TEXT_REPLY 的 RemoteInput 结果。
+  static final String ACTION_REPLY = "cool.autoloop.console.notify.REPLY";
+  static final String EXTRA_CARD_ID = "cardId";
+  static final String EXTRA_REPLY_TEXT = "replyText";
+  static final String KEY_TEXT_REPLY = "autoloop_direct_reply";
+
+  // 直复上下文：JS 桥 setReplyContext 下发的设备令牌与控制台基址，供 NotifyReplyReceiver 回写答案。
+  static final String KEY_DEVICE_TOKEN = "deviceToken";
+  static final String KEY_BASE_URL = "baseUrl";
+
   private static final String PREF_CLAIMED = "claimed_keys";
   private static final int CLAIMED_MAX = 500;
   static final String PREFS = "autoloop_notify";
-  static final int ONLINE_ID = 1001;
-  static final int REBIND_ID = 1002;
 
-  // kind:id:revision 去重：同一事项只通知一次；进程内集合为一级，持久化 prefs 为二级。
-  private static final Set<String> NOTIFIED = new HashSet<>();
+  // 华为桌面角标广播（需 manifest 声明 com.huawei.android.launcher.permission.CHANGE_BADGE）。
+  private static final String HUAWEI_BADGE_ACTION = "com.huawei.intent.action.SET_BADGE";
 
   private NotifyChannels() {}
 
@@ -47,7 +60,6 @@ final class NotifyChannels {
   static void createAll(Context ctx) {
     if (Build.VERSION.SDK_INT < 26) return;
     NotificationManager nm = manager(ctx);
-    create(nm, CHANNEL_ONLINE, "NoMoTo 在线", NotificationManager.IMPORTANCE_LOW);
     create(nm, CHANNEL_TODO, "待我决策", NotificationManager.IMPORTANCE_HIGH);
     create(nm, CHANNEL_NODE_DONE, "节点完成", NotificationManager.IMPORTANCE_DEFAULT);
     create(nm, CHANNEL_SESSION, "会话新回复", NotificationManager.IMPORTANCE_HIGH);
@@ -59,41 +71,12 @@ final class NotifyChannels {
     }
   }
 
-  /** dataSync 前台服务的常驻通知：标题固定为「NoMoTo 在线」，number 同步角标。 */
-  static Notification ongoing(Context ctx, int badge) {
-    NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL_ONLINE)
-        .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-        .setContentTitle("NoMoTo 在线")
-        .setContentText("常驻保活中，待办与节点完成会通知您")
-        .setOngoing(true)
-        .setContentIntent(openApp(ctx, "", "", ""))
-        .setNumber(Math.max(0, badge))
-        .setCategory(NotificationCompat.CATEGORY_SERVICE);
-    if (Build.VERSION.SDK_INT >= 26) b.setChannelId(CHANNEL_ONLINE);
-    return b.build();
-  }
-
-  /** 设备授权失效（401）：停服务后由调用方发出「请重新绑定」通知。 */
-  static Notification rebindNotification(Context ctx) {
-    NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL_TODO)
-        .setSmallIcon(android.R.drawable.stat_notify_error)
-        .setContentTitle("请重新绑定")
-        .setContentText("设备授权已失效，请打开 App 重新绑定后继续接收通知")
-        .setAutoCancel(true);
-    return b.build();
-  }
-
-  /** 声明一个去重键；返回 false 表示同一事项已通知过。 */
-  static synchronized boolean claim(String key) {
-    if (key == null || key.isEmpty()) return false;
-    return NOTIFIED.add(key);
-  }
-
   /**
-   * 持久化去重：同一事项只通知一次，服务被系统回收重拉或进程重启后也不重复刷屏。
+   * 持久化去重：同一事项只通知一次，进程重启后也不重复刷屏。
+   * H5 转发与 onMessageReceived 两条存活路径共用同一 kind:id:revision 键，同事项只发一次。
    * 返回 true 表示首次声明；集合有上限，超出时丢弃最旧的一半以外的记录。
    */
-  static synchronized boolean claimPersistent(Context ctx, String key) {
+  public static synchronized boolean claimPersistent(Context ctx, String key) {
     if (key == null || key.isEmpty()) return false;
     SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     Set<String> claimed = new HashSet<>(sp.getStringSet(PREF_CLAIMED, new HashSet<>()));
@@ -120,21 +103,32 @@ final class NotifyChannels {
         android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
   }
 
+  /**
+   * 桌面角标（#450）：数量 = 开放待办 + 未决权限（由 H5/推送侧算好传入），处理后传 0 清零。
+   * 华为桌面不读通知 number，必须走角标广播；数量同时持久化供诊断。
+   */
   static void setBadge(Context ctx, int count) {
     int safe = Math.max(0, count);
     SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     sp.edit().putInt("badge", safe).apply();
-    // 部分桌面从常驻通知的 number 读角标：刷新常驻通知以同步。
-    NotificationManager nm = manager(ctx);
-    if (nm != null) nm.notify(ONLINE_ID, ongoing(ctx, safe));
+    Intent intent = new Intent(HUAWEI_BADGE_ACTION);
+    intent.putExtra("package", ctx.getPackageName());
+    intent.putExtra("class", ctx.getPackageName() + ".MainActivity");
+    intent.putExtra("badgenumber", safe);
+    ctx.sendBroadcast(intent);
   }
 
   static int getBadge(Context ctx) {
     return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt("badge", 0);
   }
 
+  /** 待办通知的固定 id：直复回执撤销与直复失败改文案都按它定位同一条通知。 */
+  static int todoNotificationId(String cardId) {
+    return ("todo:" + cardId).hashCode();
+  }
+
   /** 由 JS descriptor 构建并发布一条系统通知；待办带选项按钮 + 文字输入的 RemoteInput 直复。 */
-  static void postDescriptor(Context ctx, JSONObject descriptor, String kind) {
+  public static void postDescriptor(Context ctx, JSONObject descriptor, String kind) {
     boolean todo = CHANNEL_TODO.equals(kind);
     boolean session = CHANNEL_SESSION.equals(kind);
     String channel = todo ? CHANNEL_TODO : session ? CHANNEL_SESSION : CHANNEL_NODE_DONE;
@@ -149,7 +143,7 @@ final class NotifyChannels {
         .setContentIntent(openApp(ctx, page, sessionId, cardId))
         .setContentTitle(descriptor.optString("title", "Autoloop 通知"))
         .setContentText(descriptor.optString("body", ""))
-        .setAutoCancel(!todo); // 节点完成点开即撤销；待办保留到直复处理
+        .setAutoCancel(!todo); // 节点完成/会话/待允许点开即撤销；待办保留到直复处理
 
     if (todo) addReplyActions(ctx, b, descriptor);
 
@@ -171,7 +165,7 @@ final class NotifyChannels {
         choiceLabels[i] = label;
         if (label.isEmpty()) continue;
         Intent choiceIntent = replyIntent(ctx, cardId);
-        choiceIntent.putExtra(ForegroundService.EXTRA_REPLY_TEXT, label);
+        choiceIntent.putExtra(EXTRA_REPLY_TEXT, label);
         int requestCode = cardId.hashCode() + i + 1;
         builder.addAction(new NotificationCompat.Action.Builder(
             android.R.drawable.ic_menu_send, label,
@@ -181,7 +175,7 @@ final class NotifyChannels {
     }
 
     // 文字回复：RemoteInput 作为结果键，选项作为建议回复一并下发（选项按钮 + 文字）。
-    RemoteInput remoteInput = new RemoteInput.Builder(ForegroundService.KEY_TEXT_REPLY)
+    RemoteInput remoteInput = new RemoteInput.Builder(KEY_TEXT_REPLY)
         .setLabel("输入回复")
         .setChoices(choiceLabels)
         .build();
@@ -195,8 +189,8 @@ final class NotifyChannels {
 
   private static Intent replyIntent(Context ctx, String cardId) {
     return new Intent(ctx, NotifyReplyReceiver.class)
-        .setAction(ForegroundService.ACTION_REPLY)
-        .putExtra(ForegroundService.EXTRA_CARD_ID, cardId);
+        .setAction(ACTION_REPLY)
+        .putExtra(EXTRA_CARD_ID, cardId);
   }
 
   /** 直复失败：保留同一条通知并改为「直复失败，请重试」，不撤销、不丢草稿入口。 */
@@ -207,6 +201,6 @@ final class NotifyChannels {
         .setContentText("回复未送达，请重新选择或输入")
         .setAutoCancel(false);
     NotificationManager nm = manager(ctx);
-    if (nm != null) nm.notify(cardId.hashCode(), b.build());
+    if (nm != null) nm.notify(todoNotificationId(cardId), b.build());
   }
 }
