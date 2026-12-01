@@ -49,7 +49,7 @@ public final class NotifyChannels {
   static final String PREFS = "autoloop_notify";
 
   // 华为桌面角标广播（需 manifest 声明 com.huawei.android.launcher.permission.CHANGE_BADGE）。
-  private static final String HUAWEI_BADGE_ACTION = "com.huawei.intent.action.SET_BADGE";
+  private static final String HUAWEI_BADGE_ACTION = "com.huawei.android.launcher.action.CHANGE_BADGE";
 
   private NotifyChannels() {}
 

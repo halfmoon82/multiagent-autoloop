@@ -128,7 +128,7 @@ test('AutoLoopPushService.onMessageReceived：解析 data 载荷、去重、按 
 test('角标 setBadge 走华为角标广播，待办清零即角标清零', () => {
   const channels = code(read('NotifyChannels.java'));
   assert.match(channels, /setBadge\s*\(/);
-  assert.match(channels, /com\.huawei\.intent\.action\.SET_BADGE/, '华为桌面角标广播');
+  assert.match(channels, /com\.huawei\.android\.launcher\.action\.CHANGE_BADGE/, "华为桌面角标广播（官方 action，#463）");
   assert.match(channels, /badgenumber/, '角标数量 extra');
   assert.match(channels, /sendBroadcast/, '广播同步桌面角标');
 });
