@@ -112,6 +112,7 @@ function checkSelectedPlatforms(home, options) {
     if (!result.authStatus || result.authStatus === 'unknown') { checks.push(pending(checkId, `${entry.name} 已发现；需本人在 CLI 中核实登录，暂不标为可用`)); continue; }
     if (!Array.isArray(result.models) || !result.models.length) { checks.push(pending(checkId, `${entry.name} 的独立模型清单暂不可用，精确模型 ID 尚未核实`)); continue; }
     if (!model || !result.models.includes(model) || (result.configuredModel && result.configuredModel !== model)) { checks.push(fail(checkId, `${entry.name} 的精确模型 ID 未配置或不匹配`, '保存与平台模型清单一致的精确模型 ID')); continue; }
+    if (!result.configuredModel) { checks.push(pending(checkId, `${entry.name} 的实际模型配置暂不可用，精确模型 ID 尚未核实`)); continue; }
     checks.push(pass(checkId, `${entry.name}、认证状态与精确模型 ID 已核实`));
   }
   return checks;

@@ -63,9 +63,14 @@ export const defaultCatalog = {
 };
 
 export function defaultModelOf(agent) {
+  if (Array.isArray(agent.command)) {
+    for (let i = 1; i < agent.command.length; i++) {
+      const arg = agent.command[i];
+      if ((arg === '--model' || arg === '-m') && agent.command[i + 1]) return agent.command[i + 1];
+      if (typeof arg === 'string' && arg.startsWith('--model=') && arg.slice(8)) return arg.slice(8);
+    }
+  }
   if (agent.model) return agent.model;
-  const flag = Array.isArray(agent.command) ? agent.command.indexOf('--model') : -1;
-  if (flag >= 0 && agent.command[flag + 1]) return agent.command[flag + 1];
   if (agent.use === 'codex') {
     try { return readFileSync(path.join(home(), '.codex', 'config.toml'), 'utf8').match(/^model\s*=\s*"([^"]+)"/m)?.[1] ?? null; } catch { return null; }
   }

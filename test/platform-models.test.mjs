@@ -84,6 +84,32 @@ test('平台状态区分可用性、认证、会话能力与精确模型清单',
   assert.deepEqual(buddy.models, ['hy4flash-free', 'hy4std', 'deepseek-v4-pro']);
 });
 
+for (const args of [['--model', 'model-b'], ['-m', 'model-b'], ['--model=model-b']]) {
+  test(`platform discovery uses command override ${args.join(' ')} before agent and global models`, () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'pm-model-override-'));
+    const previousHome = process.env.HOME;
+    try {
+      process.env.HOME = root;
+      mkdirSync(path.join(root, '.codex'));
+      mkdirSync(path.join(root, '.codebuddy'));
+      writeFileSync(path.join(root, '.codex', 'config.toml'), 'model = "model-a"\n');
+      writeFileSync(path.join(root, '.codebuddy', 'settings.json'), JSON.stringify({ model: 'model-a' }));
+      for (const use of ['codex', 'claude', 'acp']) {
+        for (const model of [undefined, 'model-a']) {
+          const raw = { agents: { executor: { use, model, command: ['/fake/cli', ...args] } }, rules: [] };
+          const [platform] = discoverPlatforms(raw, { catalog: { [use]: () => ['model-a', 'model-b'] }, probe: verifiedProbe });
+          assert.equal(platform.defaultModel, 'model-b', `${use}, agent.model=${model}`);
+          assert.deepEqual(platform.models, ['model-a', 'model-b']);
+        }
+      }
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test('ACP 未通过验证时不作为持续会话平台', () => {
   const raw = baseRules();
   const platform = discoverPlatforms(raw, { catalog, probe: () => ({ executable: true, authStatus: 'unknown', sessionAdapter: 'unknown' }) }).find(item => item.use === 'acp');

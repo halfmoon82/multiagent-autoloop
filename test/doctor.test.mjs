@@ -135,8 +135,17 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
 for (const scenario of [
   { name: 'global config matches the independent catalog', agent: {}, want: 'pass' },
   { name: 'global config differs from the selected catalog model', agent: {}, configured: 'other-model', want: 'fail' },
-  { name: 'command model overrides global config and matches', agent: { commandModel: 'catalog-model' }, configured: 'other-model', want: 'pass' },
-  { name: 'command model differs from the selected catalog model', agent: { commandModel: 'other-model' }, want: 'fail' },
+  { name: 'independent catalog without a configured model stays pending', agent: {}, noConfiguredModel: true, want: 'pending' },
+  ...[
+    ['--model value', model => ['--model', model]],
+    ['-m value', model => ['-m', model]],
+    ['--model=value', model => [`--model=${model}`]],
+  ].flatMap(([label, args]) => [
+    { name: `${label} overrides global config and matches`, agent: { commandArgs: args('catalog-model') }, configured: 'other-model', want: 'pass' },
+    { name: `${label} overrides matching global config and differs from selection`, agent: { commandArgs: args('other-model') }, want: 'fail' },
+    { name: `${label} overrides agent.model and global config and matches`, agent: { model: 'other-model', commandArgs: args('catalog-model') }, configured: 'other-model', want: 'pass' },
+    { name: `${label} overrides matching agent.model and global config and differs from selection`, agent: { model: 'catalog-model', commandArgs: args('other-model') }, want: 'fail' },
+  ]),
   { name: 'copied unknown agent.model is not catalog evidence', agent: { model: 'unknown-model' }, selected: 'unknown-model', want: 'fail' },
   { name: 'copied unknown agent.models is not catalog evidence', agent: { models: ['unknown-model'] }, selected: 'unknown-model', want: 'fail' },
   { name: 'agent.model without an independent catalog stays pending', agent: { model: 'catalog-model' }, noCatalog: true, want: 'pending' },
@@ -148,20 +157,21 @@ for (const scenario of [
     const previousHome = process.env.HOME;
     const cli = path.join(home, 'codex');
     const calls = path.join(home, 'cli-calls');
-    const { commandModel, ...agent } = scenario.agent;
+    const { commandArgs, ...agent } = scenario.agent;
     try {
       process.env.HOME = home;
       mkdirSync(path.join(home, '.codex'));
-      writeFileSync(path.join(home, '.codex', 'config.toml'), `model = "${scenario.configured || 'catalog-model'}"\n`);
+      if (!scenario.noConfiguredModel) writeFileSync(path.join(home, '.codex', 'config.toml'), `model = "${scenario.configured || 'catalog-model'}"\n`);
       if (!scenario.noCatalog) writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify({ models: [{ slug: 'catalog-model' }, { slug: 'other-model' }] }));
       writeFileSync(cli, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/cli-calls"\n[ "$1 $2" = "login status" ] || exit 2\nprintf "Logged in using ChatGPT\\n" >&2\n');
       chmodSync(cli, 0o755);
       writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: scenario.selected || 'catalog-model' }] }));
       writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { codex: {
-        use: 'codex', ...agent, ...(commandModel ? { command: [cli, '--model', commandModel] } : { program: cli }),
+        use: 'codex', ...agent, ...(commandArgs ? { command: [cli, ...commandArgs] } : { program: cli }),
       } }, rules: [] }));
       const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
       assert.equal(byId(report)['selected-platform-codex'].status, scenario.want, formatReport(report));
+      if (scenario.noConfiguredModel) assert.doesNotMatch(byId(report)['selected-platform-codex'].detail, /精确模型 ID 已核实/);
       assert.equal(report.ok, scenario.want === 'pass');
       assert.equal(report.exitCode, scenario.want === 'pass' ? 0 : 1);
       assert.equal(readFileSync(calls, 'utf8'), 'login status\n', 'only native authentication may invoke the CLI');
