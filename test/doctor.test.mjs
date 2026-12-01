@@ -66,7 +66,7 @@ test('local：所选平台逐项核验安装、认证、ACP、模型，项目根
     assert.equal(checks['selected-platform-claude'].status, 'fail');
     assert.equal(checks['selected-platform-gemini'].status, 'pending');
     assert.equal(checks['selected-platform-codebuddy'].status, 'fail');
-    assert.equal(checks['selected-platform-opencode'].status, 'fail');
+    assert.equal(checks['selected-platform-opencode'].status, 'pending');
     assert.equal(checks['selected-platform-qwen'].status, 'fail');
     assert.equal(checks['project-roots'].status, 'pass');
     assert.deepEqual(probeCalls.sort(), ['claude', 'codebuddy', 'codex', 'gemini', 'opencode', 'qwen']);
@@ -77,6 +77,7 @@ test('local：所选平台逐项核验安装、认证、ACP、模型，项目根
 test('doctor default probe verifies native auth and preserves unknown platforms', async () => {
   const home = makeHome();
   const previousPath = process.env.PATH;
+  const previousHome = process.env.HOME;
   const bin = path.join(home, 'bin');
   mkdirSync(bin);
   const writeCli = (name, body) => {
@@ -90,7 +91,7 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
   for (const id of ['codex', 'claude', 'gemini', 'opencode', 'qwen', 'codebuddy']) writeCli(id, 'exit 2');
   const agents = {
     codex: { use: 'codex', program: codex, model: 'codex-exact' },
-    claude: { use: 'claude', command: [claude], model: 'claude-exact' },
+    claude: { use: 'claude', command: [claude], model: 'sonnet' },
     gemini: { use: 'gemini', model: 'gemini-exact' },
     opencode: { use: 'opencode', model: 'open-exact' },
     qwen: { use: 'qwen', model: 'qwen-exact' },
@@ -101,13 +102,16 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
   const check = () => runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
   try {
     process.env.PATH = bin;
+    process.env.HOME = home;
+    mkdirSync(path.join(home, '.codex'));
+    writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify({ models: [{ slug: 'codex-exact' }] }));
     let report = await check();
     let checks = byId(report);
     assert.equal(checks['selected-platform-codex'].status, 'pass');
     assert.equal(checks['selected-platform-claude'].status, 'pass');
     for (const id of ['gemini', 'opencode', 'qwen', 'codebuddy']) assert.equal(checks[`selected-platform-${id}`].status, 'pending', id);
     assert.equal(report.exitCode, 1, 'unknown authentication prevents a complete installation report');
-    writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: 'codex-exact' }, { id: 'claude', model: 'claude-exact' }] }));
+    writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: 'codex-exact' }, { id: 'claude', model: 'sonnet' }] }));
     assert.equal((await check()).exitCode, 0);
     writeCli('codex-wrapper', 'printf "Not logged in\\n" >&2\nexit 1');
     writeCli('claude-wrapper', 'printf \'{"loggedIn":false}\\n\'\nexit 1');
@@ -122,9 +126,52 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
   } finally {
     if (previousPath === undefined) delete process.env.PATH;
     else process.env.PATH = previousPath;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+for (const scenario of [
+  { name: 'global config matches the independent catalog', agent: {}, want: 'pass' },
+  { name: 'global config differs from the selected catalog model', agent: {}, configured: 'other-model', want: 'fail' },
+  { name: 'command model overrides global config and matches', agent: { commandModel: 'catalog-model' }, configured: 'other-model', want: 'pass' },
+  { name: 'command model differs from the selected catalog model', agent: { commandModel: 'other-model' }, want: 'fail' },
+  { name: 'copied unknown agent.model is not catalog evidence', agent: { model: 'unknown-model' }, selected: 'unknown-model', want: 'fail' },
+  { name: 'copied unknown agent.models is not catalog evidence', agent: { models: ['unknown-model'] }, selected: 'unknown-model', want: 'fail' },
+  { name: 'agent.model without an independent catalog stays pending', agent: { model: 'catalog-model' }, noCatalog: true, want: 'pending' },
+  { name: 'agent.models without an independent catalog stays pending', agent: { models: ['catalog-model'] }, noCatalog: true, want: 'pending' },
+  { name: 'global config without an independent catalog stays pending', agent: {}, noCatalog: true, want: 'pending' },
+]) {
+  test(`doctor model catalog: ${scenario.name}`, async () => {
+    const home = makeHome();
+    const previousHome = process.env.HOME;
+    const cli = path.join(home, 'codex');
+    const calls = path.join(home, 'cli-calls');
+    const { commandModel, ...agent } = scenario.agent;
+    try {
+      process.env.HOME = home;
+      mkdirSync(path.join(home, '.codex'));
+      writeFileSync(path.join(home, '.codex', 'config.toml'), `model = "${scenario.configured || 'catalog-model'}"\n`);
+      if (!scenario.noCatalog) writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify({ models: [{ slug: 'catalog-model' }, { slug: 'other-model' }] }));
+      writeFileSync(cli, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/cli-calls"\n[ "$1 $2" = "login status" ] || exit 2\nprintf "Logged in using ChatGPT\\n" >&2\n');
+      chmodSync(cli, 0o755);
+      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: scenario.selected || 'catalog-model' }] }));
+      writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { codex: {
+        use: 'codex', ...agent, ...(commandModel ? { command: [cli, '--model', commandModel] } : { program: cli }),
+      } }, rules: [] }));
+      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
+      assert.equal(byId(report)['selected-platform-codex'].status, scenario.want, formatReport(report));
+      assert.equal(report.ok, scenario.want === 'pass');
+      assert.equal(report.exitCode, scenario.want === 'pass' ? 0 : 1);
+      assert.equal(readFileSync(calls, 'utf8'), 'login status\n', 'only native authentication may invoke the CLI');
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+}
 
 test('push acceptance preserves completed P1-P4 prerequisites', () => {
   const text = readFileSync(new URL('../docs/2026-11-29-app-system-push-device-acceptance.md', import.meta.url), 'utf8');

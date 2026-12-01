@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { PLATFORM_CATALOG, defaultProbe } from './platform-models.mjs';
+import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbe } from './platform-models.mjs';
 
 export const UPSTREAM_URL = 'https://github.com/KKKKhazix/agent-autoloop';
 export const MIN_NODE_MAJOR = 24;
@@ -80,8 +80,9 @@ function checkRules(home) {
 
 function defaultPlatformProbe(id, { entry, agent, selected }) {
   const { executable, authStatus, sessionAdapter } = defaultProbe({ ...agent, command: agent.command || [entry.executable] });
-  const models = Array.isArray(agent.models) ? agent.models : agent.model ? [agent.model] : null;
-  const configuredModel = agent.model || (Array.isArray(agent.command) && agent.command.includes('--model') ? agent.command[agent.command.indexOf('--model') + 1] : null);
+  let models = null;
+  try { models = defaultCatalog[agent.use]?.(agent) || null; } catch { /* Missing catalog remains unverified. */ }
+  const configuredModel = defaultModelOf(agent);
   const adapter = entry.adapter === 'none' ? 'unsupported' : sessionAdapter;
   return { executable, authStatus, adapter, models, configuredModel, selected };
 }
@@ -109,7 +110,7 @@ function checkSelectedPlatforms(home, options) {
     if (entry.adapter === 'acp' && result.adapter !== 'verified-acp') { checks.push(fail(checkId, `${entry.name} 的持续会话握手未验证`, '完成 ACP 连接验证后再将其作为会话平台')); continue; }
     if (result.authStatus === 'unauthenticated') { checks.push(fail(checkId, `${entry.name} 尚未登录`, '在该 CLI 自带的登录流程中完成登录后重试')); continue; }
     if (!result.authStatus || result.authStatus === 'unknown') { checks.push(pending(checkId, `${entry.name} 已发现；需本人在 CLI 中核实登录，暂不标为可用`)); continue; }
-    if (!Array.isArray(result.models) || !result.models.length) { checks.push(fail(checkId, `${entry.name} 的模型清单暂不可用`, '从该平台的正式模型清单选择并配置精确模型 ID')); continue; }
+    if (!Array.isArray(result.models) || !result.models.length) { checks.push(pending(checkId, `${entry.name} 的独立模型清单暂不可用，精确模型 ID 尚未核实`)); continue; }
     if (!model || !result.models.includes(model) || (result.configuredModel && result.configuredModel !== model)) { checks.push(fail(checkId, `${entry.name} 的精确模型 ID 未配置或不匹配`, '保存与平台模型清单一致的精确模型 ID')); continue; }
     checks.push(pass(checkId, `${entry.name}、认证状态与精确模型 ID 已核实`));
   }
