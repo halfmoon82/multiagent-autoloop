@@ -1,6 +1,6 @@
 // native-notify 节点边界测试：纯静态校验原生源码的注入名、方法签名与错误行为。
 // 2026-12-01 决策（台账 decision-remove-keepalive-20261201 / issue #451）：常驻保活通道移除，
-// 通知收敛华为系统推送；原生源码不得再含前台服务/轮询/电池优化引导，桌面角标走华为角标广播（#450）。
+// 通知收敛华为系统推送；原生源码不得再含前台服务/轮询/电池优化引导，桌面角标走华为官方 ContentResolver.call 角标接口（#450，#463 返工）。
 // 原生源码由 build-apk.mjs 在授权打包期拷入生成的 android 工程，CI 无 Android SDK，
 // 因此这里只校验源码契约（方法名/签名/常量/关键调用），真机行为由验收清单覆盖。
 import test from 'node:test';
@@ -124,13 +124,20 @@ test('AutoLoopPushService.onMessageReceived：解析 data 载荷、去重、按 
   assert.match(service, /shouldPushSession/, '正在看的会话详情不推送');
 });
 
-// ---------- 桌面角标（#450）：华为角标广播 ----------
-test('角标 setBadge 走华为角标广播，待办清零即角标清零', () => {
+// ---------- 桌面角标（#450）：华为官方 ContentResolver.call 接口 ----------
+test('角标 setBadge 走华为官方 ContentResolver.call(change_badge)，待办清零即角标清零', () => {
   const channels = code(read('NotifyChannels.java'));
   assert.match(channels, /setBadge\s*\(/);
-  assert.match(channels, /com\.huawei\.android\.launcher\.action\.CHANGE_BADGE/, "华为桌面角标广播（官方 action，#463）");
-  assert.match(channels, /badgenumber/, '角标数量 extra');
-  assert.match(channels, /sendBroadcast/, '广播同步桌面角标');
+  // #463 返工（PR #464 审阅 P1）：CHANGE_BADGE 是权限名不是广播 action；华为官方
+  // 《桌面角标开发指导书》的第三方角标接口只有 ContentResolver.call，不存在任何广播 action。
+  assert.match(channels, /getContentResolver\(\)\s*\.call\s*\(/, '官方接口：ContentResolver.call');
+  assert.match(channels, /content:\/\/com\.huawei\.android\.launcher\.settings\/badge\//, '华为桌面角标 provider URI（官方）');
+  assert.match(channels, /["']change_badge["']/, '官方方法名 change_badge');
+  assert.match(channels, /putString\(\s*["']package["']/, 'extras：package');
+  assert.match(channels, /putString\(\s*["']class["']/, 'extras：class');
+  assert.match(channels, /putInt\(\s*["']badgenumber["']/, 'extras：badgenumber');
+  assert.ok(!/sendBroadcast\s*\(/.test(channels), '华为无官方角标广播 action，不得再 sendBroadcast（防 #463「测试锁定错误行为」反模式）');
+  assert.ok(!/launcher\.action\.CHANGE_BADGE|intent\.action\.SET_BADGE/.test(channels), '权限名/自创 action 不得再当广播 action（防 #463 反模式）');
 });
 
 // ---------- 运行时权限 ----------
