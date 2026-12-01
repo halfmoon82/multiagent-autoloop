@@ -90,4 +90,3 @@ The existing upstream-kernel acquisition and hidden credential entry remain gove
 - Exact vendor install commands and auth-status commands must be verified against the supported CLI versions before the playbook documents them.
 - ACP handshake support must be verified per CLI/version; a help flag or worker heartbeat is insufficient evidence.
 - Whether a provider exposes a stable model catalog is a per-platform capability, not a global assumption.
-
