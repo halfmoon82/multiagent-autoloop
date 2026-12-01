@@ -52,6 +52,8 @@ export function createDefaultHooks() {
   return {
     attachVoice() {},
     notify: { setBadge() {}, refresh() {} },
+    // 待办 Tab 角标（issue #452）：boot 时装配真实渲染；未装配前空操作不抛错。
+    tabs: { setTodoBadge() {} },
     openSessionArtifacts() {},
     projectFilter: {
       _listeners: projectFilterListeners,
@@ -247,6 +249,20 @@ function boot() {
   import('./collapsible-cards.mjs').then(m => m.observeCollapsibleCards(document)).catch(() => {});
   const tabBar = $('tab-bar');
   const tabs = tabBar ? [...tabBar.querySelectorAll('.tab')] : [];
+  // 待办 Tab 条数角标（issue #452）：计数由 core 页待办数据流推送（与通知角标同一个 open 计数），
+  // 这里只渲染。渲染模块按需加载；就绪前先记住最新计数，就绪后补齐——不新增轮询，
+  // 也不依赖将被 #451 移除的通知轮询桥。
+  let todoBadgeCtl = null;
+  let pendingTodoBadge = 0;
+  hooks.tabs = {
+    setTodoBadge(count) {
+      pendingTodoBadge = count;
+      todoBadgeCtl?.setTodoBadge(count);
+    },
+  };
+  import('./src/features/tab-badge/index.mjs')
+    .then(m => { todoBadgeCtl = m.mountTabBadge(tabBar); todoBadgeCtl.setTodoBadge(pendingTodoBadge); })
+    .catch(() => {});
   const pageEls = new Map([...document.querySelectorAll('.content .page')].map(el => [el.dataset.page, el]));
   let activeTab = 'core';
   // 设置页不是 Tab，经页面栈进入：栈顶是 settings 时显示设置页，弹出后回到当前 Tab 根页。

@@ -753,6 +753,8 @@ export function mount(ctx) {
     renderAuthorize(pages.authorize);
     const open = (pages.todos?.items?.items || []).filter(item => item.state === 'open').length;
     ctx.hooks?.notify?.setBadge?.(open);
+    // 待办 Tab 角标（issue #452）：与通知角标同一个 open 计数（badgeCount(open) 口径），不建第二套计数。
+    ctx.hooks?.tabs?.setTodoBadge?.(open);
   }
   ctx.hooks?.projectFilter?.onChange?.(filter => { activeFilter = filter; renderCurrent(); });
   filterPromise.then(model => { filterModel = model; renderCurrent(); });

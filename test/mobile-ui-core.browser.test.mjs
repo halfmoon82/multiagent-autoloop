@@ -102,7 +102,8 @@ test('浏览器：五页渲染真实字段，回答一条待办后列表更新�
   await page.waitForFunction(() => document.querySelector('#connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
 
   // 运行后的主导航也必须保持六栏；执行授权并入待办，不再动态追加第七个 Tab。
-  const runtimeTabs = await page.evaluate(() => [...document.querySelectorAll('#tab-bar .tab')].map(el => el.textContent.trim()));
+  // 只取标签文案：待办 Tab 内还有条数角标挂点（issue #452），角标数字不属于 Tab 文案。
+  const runtimeTabs = await page.evaluate(() => [...document.querySelectorAll('#tab-bar .tab')].map(el => el.querySelector('.nav-icon + span')?.textContent.trim()));
   assert.deepEqual(runtimeTabs, ['总览', '规则', '会话', '轮次', '待办', '管理后台']);
 
   // 回归：底部六栏图标渲染与折叠卡片全局接线不能被启动优化打断
@@ -160,6 +161,11 @@ test('浏览器：五页渲染真实字段，回答一条待办后列表更新�
   // 待办：计数经 hooks.notify.setBadge 同步。
   await page.waitForFunction(() => document.querySelector('[data-card-id="9"]')?.textContent?.includes('移动网络的访问边界'));
   assert.deepEqual(await page.evaluate(() => window.__badges.at(-1)), 1);
+  // 待办 Tab 条数角标（issue #452）：与通知角标同一个 open 计数，1 条开放待办时 Tab 上显示「1」。
+  await page.waitForFunction(() => {
+    const badge = document.querySelector('[data-tab-badge="todos"]');
+    return badge && !badge.hidden && badge.textContent === '1';
+  }, null, { timeout: 5000 });
   const card = page.locator('[data-card-id="9"]');
   assert.match(await card.innerText(), /任意网络还是仅私网/);
 
@@ -180,5 +186,10 @@ test('浏览器：五页渲染真实字段，回答一条待办后列表更新�
   await card.locator('[data-card-submit]').click();
   await page.waitForFunction(() => !document.querySelector('[data-card-id="9"]'));
   assert.deepEqual(await page.evaluate(() => window.__badges.at(-1)), 0);
+  // 处理完开放待办后 Tab 角标消失（0 不显示）。
+  await page.waitForFunction(() => {
+    const badge = document.querySelector('[data-tab-badge="todos"]');
+    return badge && badge.hidden && badge.textContent === '';
+  }, null, { timeout: 5000 });
   assert.deepEqual(pageErrors, []);
 });
