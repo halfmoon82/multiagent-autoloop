@@ -35,6 +35,7 @@ test('GET /api/detours lists serialized detours without probe commands', async (
     assert.equal(body.detours.length, 1);
     assert.equal(body.detours[0].blockedModel, 'hy4free');
     assert.equal(body.detours[0].probe, undefined);
+    assert.equal(body.detours[0].verification, 'automatic');
     assert.match(JSON.stringify(body), /"status":"detoured"/);
   } finally { await close(server); }
 });

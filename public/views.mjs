@@ -533,12 +533,14 @@ function detourItems(detours, rules, now = new Date()) {
       const blocked = detour.blockedModel ? `${detour.blockedAgent}/${detour.blockedModel}` : detour.blockedAgent;
       const firstRule = detour.rules[0]?.name;
       const project = firstRule ? ruleProject(rules, firstRule) : '';
-      // 自动核实进度：让人一眼看出它在自动跑、不用等人工。探测次数与下次时间来自 publicDetour。
+      // 核实方式必须如实：无探测命令的绕行只能人工回归，不能显示成等待自动探测。
       const count = Number(detour.probeCount) || 0;
       const cooldown = Number(detour.cooldownMinutes) || 30;
       const lastMs = detour.lastProbeAt ? Date.parse(detour.lastProbeAt) : NaN;
       const nextIn = Number.isFinite(lastMs) ? Math.max(0, Math.ceil((lastMs + cooldown * 60000 - now.getTime()) / 60000)) : null;
-      const status = `绕行中 · 自动核实 ${count > 0 ? `已探测 ${count} 次` : '待首次探测'}${nextIn !== null ? `，约 ${nextIn} 分后下一次` : ''}`;
+      const status = detour.verification === 'manual'
+        ? '绕行中 · 需人工回归（未配置自动探测）'
+        : `绕行中 · 自动核实 ${count > 0 ? `已探测 ${count} 次` : '待首次探测'}${nextIn !== null ? `，约 ${nextIn} 分后下一次` : ''}`;
       return {
         id: detour.id, rule: '频限绕行',
         ...(project ? { project, projectName: projectName(project) } : {}),

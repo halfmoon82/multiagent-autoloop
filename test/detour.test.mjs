@@ -282,6 +282,17 @@ test('publicDetour keeps display fields and strips the probe command', () => {
   assert.equal(JSON.stringify(shown).includes('probe.sh'), false);
   assert.equal(shown.cooldownMinutes, 15);
   assert.equal(shown.probeCount, 0, '刚登记还没有探测历史');
+  assert.equal(shown.verification, 'automatic', '配置探测命令的绕行由定时任务自动核实');
+});
+
+test('publicDetour marks manual verification when no probe command is configured', () => {
+  const { config } = fixture();
+  const record = recordDetour(config, { ...input, id: 'wb-hy4-manual', probe: { command: null, cooldownMinutes: 30 } }, T0);
+  const shown = publicDetour(record);
+  assert.equal(shown.verification, 'manual');
+  assert.equal(shown.probeCount, 0);
+  assert.equal(shown.probe, undefined);
+  assert.equal(JSON.stringify(shown).includes('/secret'), false);
 });
 
 test('publicDetour returns null for malformed records instead of throwing', () => {
