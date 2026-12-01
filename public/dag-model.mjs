@@ -7,6 +7,7 @@ const STATE = {
   review: { label: '独立审阅', kind: 'review', icon: '◐' },
   accepted: { label: '已合并', kind: 'done', icon: '✓' },
   blocked: { label: '阻塞', kind: 'blocked', icon: '!' },
+  waiting: { label: '等待到期', kind: 'external', icon: '⏳' },
   gated: { label: '等待人工决策', kind: 'blocked', icon: '!' },
   cancelled: { label: '已取消', kind: 'pending', icon: '×' },
 };
@@ -70,6 +71,22 @@ export function reviewResult(nodeRuns = []) {
   return { text: parts.join(' · '), rounds };
 }
 
+// 等待态摘要（#455）：如实显示到期自动复活时间；缺 dueAt 的等待不编造时间，提示待调度会话接手。
+// 日期取 ISO 串的日期段（waiting 语义是天级窗口），不做本地时区换算以免误导。
+export function waitingSummary(waiting) {
+  const dueAt = typeof waiting?.dueAt === 'string' && waiting.dueAt ? waiting.dueAt.slice(0, 10) : null;
+  const reason = typeof waiting?.reason === 'string' && waiting.reason ? `：${waiting.reason}` : '';
+  return dueAt ? `等待到期（已约自动复活 ${dueAt}）${reason}` : `等待中（未约到期时间，待调度会话接手）${reason}`;
+}
+// gate 原因文案（#455 配套）：区分「真失败满次」与「无合法回执满次」——后者是 worker 汇报没按回执格式
+// 被收下（如纯文本 DEV-BLOCKED），提示去看 worker 汇报原文；未识别的原因保留原文，不编造。
+export function gateText(reason) {
+  const text = String(reason ?? '');
+  if (text === 'outcome:failed') return '真失败满次（worker 回报 failed）';
+  if (text === 'no-valid-advance') return '无合法回执满次（worker 汇报未按回执格式被收下），请查看 worker 汇报原文';
+  return text;
+}
+
 export function buildDagNodes(detail) {
   const run = detail?.run || {}; const planNodes = (run.nodes || []).filter(node => node.id !== '__root__');
   const runtime = run.publish?.nodes || {}; const nodeRuns = detail?.nodeRuns || [];
@@ -87,8 +104,9 @@ export function buildDagNodes(detail) {
     const livePr = rootPrs.filter(pr => pr.state === 'open' || pr.state === 'merged').at(-1);
     const prs = rootPrs.length ? (livePr ? [livePr] : []) : mine.flatMap(item => item.prs || []);
     let summary = node.contract?.output ? `产出契约：${node.contract.output}` : '暂无任务摘要';
-    if (saved.blockedReason) summary = `阻塞：${saved.blockedReason}`;
-    else if (saved.gateReason) summary = `等待人工决策：${saved.gateReason}`;
+    if (state === 'waiting') summary = waitingSummary(saved.waiting);
+    else if (saved.blockedReason) summary = `阻塞：${saved.blockedReason}`;
+    else if (saved.gateReason) summary = `等待人工决策：${gateText(saved.gateReason)}`;
     const warnings = saved.warnings || null;
     const warningText = warnings ? Object.entries(warnings).map(([kind, value]) => `${kind === 'outOfScope' ? '越界' : '设计证据'}：${Array.isArray(value) ? value.join(', ') : value}`).join('；') : '';
     if (warningText) summary = `${summary}｜警示：${warningText}`;
