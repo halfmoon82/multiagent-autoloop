@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, rmSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -72,6 +72,90 @@ test('local：所选平台逐项核验安装、认证、ACP、模型，项目根
     assert.deepEqual(probeCalls.sort(), ['claude', 'codebuddy', 'codex', 'gemini', 'opencode', 'qwen']);
     assert.ok(!JSON.stringify(report).includes('model invocation'));
   } finally { rmSync(home, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true }); }
+});
+
+test('doctor default probe verifies native auth and preserves unknown platforms', async () => {
+  const home = makeHome();
+  const previousPath = process.env.PATH;
+  const bin = path.join(home, 'bin');
+  mkdirSync(bin);
+  const writeCli = (name, body) => {
+    const file = path.join(bin, name);
+    writeFileSync(file, `#!/bin/sh\n${body}\n`);
+    chmodSync(file, 0o755);
+    return file;
+  };
+  const codex = writeCli('codex-wrapper', '[ "$1 $2" = "login status" ] || exit 2\nprintf "Logged in using ChatGPT\\n" >&2');
+  const claude = writeCli('claude-wrapper', '[ "$1 $2 $3" = "auth status --json" ] || exit 2\nprintf \'{"loggedIn":true}\\n\'');
+  for (const id of ['codex', 'claude', 'gemini', 'opencode', 'qwen', 'codebuddy']) writeCli(id, 'exit 2');
+  const agents = {
+    codex: { use: 'codex', program: codex, model: 'codex-exact' },
+    claude: { use: 'claude', command: [claude], model: 'claude-exact' },
+    gemini: { use: 'gemini', model: 'gemini-exact' },
+    opencode: { use: 'opencode', model: 'open-exact' },
+    qwen: { use: 'qwen', model: 'qwen-exact' },
+    codebuddy: { use: 'acp', command: [path.join(bin, 'codebuddy')], sessionAdapter: 'verified-acp', model: 'buddy-exact' },
+  };
+  writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: Object.entries(agents).map(([id, agent]) => ({ id, model: agent.model })) }));
+  writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents, rules: [] }));
+  const check = () => runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
+  try {
+    process.env.PATH = bin;
+    let report = await check();
+    let checks = byId(report);
+    assert.equal(checks['selected-platform-codex'].status, 'pass');
+    assert.equal(checks['selected-platform-claude'].status, 'pass');
+    for (const id of ['gemini', 'opencode', 'qwen', 'codebuddy']) assert.equal(checks[`selected-platform-${id}`].status, 'pending', id);
+    assert.equal(report.exitCode, 1, 'unknown authentication prevents a complete installation report');
+    writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: 'codex-exact' }, { id: 'claude', model: 'claude-exact' }] }));
+    assert.equal((await check()).exitCode, 0);
+    writeCli('codex-wrapper', 'printf "Not logged in\\n" >&2\nexit 1');
+    writeCli('claude-wrapper', 'printf \'{"loggedIn":false}\\n\'\nexit 1');
+    checks = byId(await check());
+    assert.equal(checks['selected-platform-codex'].status, 'fail');
+    assert.equal(checks['selected-platform-claude'].status, 'fail');
+    writeCli('codex-wrapper', 'printf "unrecognized\\n"');
+    writeCli('claude-wrapper', 'printf "not-json\\n"');
+    checks = byId(await check());
+    assert.equal(checks['selected-platform-codex'].status, 'pending');
+    assert.equal(checks['selected-platform-claude'].status, 'pending');
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('push acceptance preserves completed P1-P4 prerequisites', () => {
+  const text = readFileSync(new URL('../docs/2026-11-29-app-system-push-device-acceptance.md', import.meta.url), 'utf8');
+  const rows = text.split('\n').filter(line => /^\| P[1-4] \|/.test(line));
+  assert.equal(rows.length, 4);
+  for (const row of rows) assert.match(row.split('|').at(-2), /已完成|已通过生效/);
+  assert.match(rows[1], /APP ID 120051629/);
+  assert.match(rows[2], /2026-12-01 主人核实/);
+  assert.match(rows[3], /已注入 APK 并验证 manifest/);
+});
+
+test('push acceptance preserves the approved Huawei decision ledger row', () => {
+  const ledger = readFileSync(new URL('../docs/fix-ledger.jsonl', import.meta.url), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const rows = ledger.filter(row => row.id === 'decision-huawei-review-passed-20261201');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].type, 'decision');
+  assert.equal(rows[0].status, 'active');
+  assert.match(rows[0].summary, /P3 前置解除/);
+  assert.equal(rows[0].decisionRef, '主人 2026-12-01 会话 6b2cb330 核实与确认');
+});
+
+test('guided runtime records owner acceptance of scheduler closeout', () => {
+  const ledger = readFileSync(new URL('../docs/fix-ledger.jsonl', import.meta.url), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const rows = ledger.filter(row => row.id === 'decision-guided-runtime-scheduler-closeout-20261201');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].type, 'decision');
+  assert.equal(rows[0].date, '2026-12-01');
+  assert.equal(rows[0].status, 'active');
+  assert.match(rows[0].summary, /调度会话.*审阅.*本机验收/);
+  assert.match(rows[0].summary, /不.*DAG/);
+  assert.match(rows[0].decisionRef, /主人 2026-12-01/);
 });
 
 test('local：doctor 也核验兼容环境变量中的项目根目录', async () => {

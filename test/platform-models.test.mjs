@@ -121,6 +121,31 @@ test('生产平台探测识别已登录的 Codex 和 Claude CLI，不调用模�
   }
 });
 
+test('Codex stderr login status is recognized on successful exit', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-stderr-auth-'));
+  const command = path.join(root, 'codex');
+  try {
+    for (const [message, expected] of [
+      ['Logged in using ChatGPT', 'authenticated'],
+      ['Not logged in', 'unauthenticated'],
+      ['Unrecognized status', 'unknown'],
+    ]) {
+      writeFileSync(command, `#!/bin/sh\n[ "$1 $2" = "login status" ] || exit 2\nprintf '%s\\n' '${message}' >&2\n`);
+      chmodSync(command, 0o755);
+      const raw = { agents: { codex: { use: 'codex', program: command } }, rules: [] };
+      const platform = discoverPlatforms(raw, { catalog }).find(item => item.id === 'codex');
+      assert.equal(platform.authStatus, expected);
+      assert.equal(sessionPlatforms(setupForRaw(raw), { catalog }).length, expected === 'authenticated' ? 1 : 0);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+
+  function setupForRaw(raw) {
+    const rulesFile = path.join(root, 'rules.json');
+    writeFileSync(rulesFile, JSON.stringify(raw));
+    return { root, rulesFile };
+  }
+});
+
 test('WorkBuddy/CodeBuddy 只读权限与 plan 命令保持不变', () => {
   const raw = baseRules();
   raw.agents.workbuddy.access = 'read';

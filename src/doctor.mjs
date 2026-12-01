@@ -1,9 +1,9 @@
 // 环境/配置自检（只读、可重复）：供安装 playbook 每步自验。不修复、不写任何文件、不在输出里回显凭据或响应正文。
-import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { PLATFORM_CATALOG } from './platform-models.mjs';
+import { PLATFORM_CATALOG, defaultProbe } from './platform-models.mjs';
 
 export const UPSTREAM_URL = 'https://github.com/KKKKhazix/agent-autoloop';
 export const MIN_NODE_MAJOR = 24;
@@ -78,18 +78,12 @@ function checkRules(home) {
     : pass(id, `rules.json 通过校验（${value.rules.length} 条规则）`);
 }
 
-function executableAvailable(name) {
-  return (process.env.PATH || '').split(path.delimiter).some(dir => {
-    try { accessSync(path.join(dir, name), constants.X_OK); return true; } catch { return false; }
-  });
-}
-
 function defaultPlatformProbe(id, { entry, agent, selected }) {
-  const executable = executableAvailable(entry.executable);
+  const { executable, authStatus, sessionAdapter } = defaultProbe({ ...agent, command: agent.command || [entry.executable] });
   const models = Array.isArray(agent.models) ? agent.models : agent.model ? [agent.model] : null;
   const configuredModel = agent.model || (Array.isArray(agent.command) && agent.command.includes('--model') ? agent.command[agent.command.indexOf('--model') + 1] : null);
-  const adapter = entry.adapter === 'native' ? 'native' : entry.adapter === 'acp' ? 'unknown' : 'unsupported';
-  return { executable, authStatus: 'unknown', adapter, models, configuredModel, selected };
+  const adapter = entry.adapter === 'none' ? 'unsupported' : sessionAdapter;
+  return { executable, authStatus, adapter, models, configuredModel, selected };
 }
 
 function checkSelectedPlatforms(home, options) {

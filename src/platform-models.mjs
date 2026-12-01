@@ -2,7 +2,7 @@
 // 唯一写入口 applyPlatformModels：在状态锁内原子改 rules.json（生成「平台×档位」执行者与分档规则）、
 // detour-policy.json（开发/审阅/调度主备，频限绕行共用）与 platform-models.json（开关、三档模型、会话设置）。
 // 不认识具体模型的好坏：成本排序与底线在 dag-tier.mjs；这里只把人选定的模型落到中台可执行的配置。
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { accessSync, constants, copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -99,12 +99,9 @@ function executableAvailable(command) {
 function nativeAuthStatus(use, command) {
   const args = use === 'codex' ? ['login', 'status'] : use === 'claude' ? ['auth', 'status', '--json'] : null;
   if (!args) return 'unknown';
-  let output = '';
-  try {
-    output = execFileSync(command, args, { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-  } catch (error) {
-    output = [error.stdout, error.stderr].filter(Boolean).map(value => value.toString()).join('\n');
-  }
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (result.error) return 'unknown';
+  const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
   if (use === 'codex') {
     if (/^not logged in\b/im.test(output)) return 'unauthenticated';
     if (/^logged in\b/im.test(output)) return 'authenticated';
@@ -117,7 +114,7 @@ function nativeAuthStatus(use, command) {
   } catch { /* Unknown CLI output must not be treated as authentication evidence. */ }
   return 'unknown';
 }
-function defaultProbe(agent) {
+export function defaultProbe(agent) {
   const command = agent.program || (Array.isArray(agent.command) ? agent.command[0] : (agent.use === 'codex' ? 'codex' : agent.use === 'claude' ? 'claude' : null));
   const executable = executableAvailable(command);
   const sessionAdapter = nativeSessions.has(agent.use) ? 'native' : agent.use === 'acp' && agent.sessionAdapter === 'verified-acp' ? 'verified-acp' : agent.use === 'acp' ? 'unknown' : null;
