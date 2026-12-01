@@ -54,7 +54,7 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     const select = $('authorize-project'); const projects = getProjects();
     const key = projects.map(p => p.path).join('|'); if (select.dataset.key === key) return;
     select.dataset.key = key; const prev = select.value;
-    select.replaceChildren(...[['', projects.length ? '选择目标仓库' : '未发现 Git 项目'], ...projects.map(p => [p.path, p.name])].map(([value, label]) => { const o = document.createElement('option'); o.value = value; o.textContent = label; return o; }));
+    select.replaceChildren(...[['', projects.length ? '选择目标仓库' : '未发现 Git 项目'], ...projects.map(p => [p.path, p.label || p.name])].map(([value, label]) => { const o = document.createElement('option'); o.value = value; o.textContent = label; return o; }));
     if (projects.some(p => p.path === prev)) select.value = prev;
   }
   async function refreshDag() {

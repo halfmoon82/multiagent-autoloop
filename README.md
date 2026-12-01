@@ -44,6 +44,7 @@ AGENT_AUTOLOOP_HOME="$HOME/.agent-autoloop" AUTOLOOP_CONSOLE_PORT=50761 npm star
 `AGENT_AUTOLOOP_HOME` 用上游内核的数据目录（默认 `~/.agent-autoloop`），不要另建一份。打开 `http://127.0.0.1:50761`。不设置端口时使用随机空闲端口。按 Ctrl+C 停止。
 
 `AGENT_AUTOLOOP_HOME` 应至少包含 `config.json`、`rules.json` 和当前安装版 `app/bin/agent-autoloop.ts`。这些文件属于本机运行状态，不从公开仓库获取。
+所选 Git 仓库根目录保存在 `config.json.projectRoots`，重启后仍用于项目发现；`AUTOLOOP_PROJECT_ROOTS` 仅作兼容补充。平台选择、精确模型 ID 与登录/会话能力状态见安装手册和本机 doctor。
 
 ## 安全边界
 

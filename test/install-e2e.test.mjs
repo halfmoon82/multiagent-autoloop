@@ -18,9 +18,18 @@ const REPO = path.resolve(here, '..');
 const SECRET = 'sentinel-secret-7f3a9c1d5e2b'; // 假凭据，只用于断言不泄漏
 const TOKEN = 'sentinel-device-token-4b8e6a0c';
 const HOST = 'console.example.com';
+const PLAYBOOK = readFileSync(path.join(REPO, 'docs', 'install', 'playbook.md'), 'utf8');
 
 const cleanups = [];
 test.after(() => { for (const dir of cleanups) rmSync(dir, { recursive: true, force: true }); });
+
+test('playbook：先选择六类受支持 CLI，并保存项目 roots 与精确模型核验状态', () => {
+  for (const name of ['Codex CLI', 'Claude Code', 'WorkBuddy/CodeBuddy', 'Gemini CLI', 'OpenCode', 'Qwen Code']) assert.ok(PLAYBOOK.includes(name), name);
+  assert.match(PLAYBOOK, /selectedPlatforms/);
+  assert.match(PLAYBOOK, /projectRoots/);
+  assert.match(PLAYBOOK, /精确模型 ID/);
+  assert.match(PLAYBOOK, /不调用模型|不运行模型请求/);
+});
 
 function freshMachine() {
   const root = mkdtempSync(path.join(tmpdir(), 'install-e2e-'));
@@ -66,7 +75,8 @@ test('doctor local：干净机器连跑两次结果一致，CLI 退出码 0', as
     const b = await run('doctor.mjs', ['--phase', 'local', '--json'], env);
     assert.equal(a.code, 0); assert.equal(b.code, 0);
     assert.equal(a.stdout, b.stdout);
-    assert.ok(JSON.parse(a.stdout).checks.every(x => x.status === 'pass'));
+    assert.ok(JSON.parse(a.stdout).checks.every(x => !['fail', 'pending'].includes(x.status)));
+    assert.equal(JSON.parse(a.stdout).checks.find(x => x.id === 'selected-platforms').status, 'skip');
   } finally { await close(c.server); }
 });
 

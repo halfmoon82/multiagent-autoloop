@@ -10,10 +10,11 @@ import { loadEnabledTiers } from '../src/dag-tier.mjs';
 import { resolveFallback, loadPolicy } from '../src/detour-policy.mjs';
 
 const catalog = { acp: () => ['hy4flash-free', 'hy4std', 'deepseek-v4-pro'], codex: () => ['deepseek-v4.1-flash', 'kimi-for-coding', 'k3.1-pro'], claude: () => ['haiku', 'sonnet', 'opus'] };
+const verifiedProbe = agent => ({ executable: true, authStatus: 'authenticated', sessionAdapter: agent.use === 'acp' ? agent.sessionAdapter : ['codex', 'claude'].includes(agent.use) ? 'native' : null });
 const baseRules = () => ({
   sources: { local: { name: 'local' } },
   agents: {
-    workbuddy: { name: 'WorkBuddy AI', worker: 'w', use: 'acp', command: ['/bin/wb.sh', '--acp'], access: 'full' },
+    workbuddy: { name: 'WorkBuddy AI', worker: 'w', use: 'acp', command: ['/bin/wb.sh', '--acp'], access: 'full', sessionAdapter: 'verified-acp' },
     claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'full', model: 'claude-sonnet-5-5' },
     'codex-full': { name: 'Codex 可写调度', worker: 'w', use: 'codex', access: 'full' },
     scan: { name: 'scan', worker: 'w', use: 'command', command: ['/bin/scan'] },
@@ -49,7 +50,7 @@ test('平台自动发现：只列 AI 执行者，排除脚本与生成的分档�
   const raw = baseRules();
   raw.agents['workbuddy-tier-light'] = { ...raw.agents.workbuddy };
   raw.agents.gemini = { name: 'Gemini CLI', worker: 'w', use: 'gemini', access: 'full' };
-  const list = discoverPlatforms(raw, { catalog });
+  const list = discoverPlatforms(raw, { catalog, probe: verifiedProbe });
   assert.deepEqual(list.map(p => p.id).sort(), ['claude', 'codex-full', 'gemini', 'workbuddy']);
   assert.deepEqual(list.find(p => p.id === 'claude').models, ['haiku', 'sonnet', 'opus', 'claude-sonnet-5-5'], '平台默认模型总在可选清单里');
   assert.equal(list.find(p => p.id === 'claude').defaultModel, 'claude-sonnet-5-5');
@@ -60,12 +61,53 @@ test('平台自动发现：只列 AI 执行者，排除脚本与生成的分档�
   assert.equal(list.find(p => p.id === 'gemini').sessionCapable, false, '没有会话适配器的程序不可选');
 });
 
+test('平台状态区分可用性、认证、会话能力与精确模型清单', () => {
+  const raw = baseRules();
+  raw.agents.workbuddy.sessionAdapter = 'verified-acp';
+  raw.agents.gemini = { name: 'Gemini CLI', worker: 'w', use: 'gemini', access: 'edit', command: ['/missing/gemini'] };
+  const probes = {
+    codex: () => ({ executable: true, authStatus: 'authenticated', sessionAdapter: 'native' }),
+    claude: () => ({ executable: true, authStatus: 'unauthenticated', sessionAdapter: 'native' }),
+    acp: () => ({ executable: true, authStatus: 'unknown', sessionAdapter: 'verified-acp' }),
+    gemini: () => ({ executable: false, authStatus: 'unknown', sessionAdapter: null }),
+  };
+  const list = discoverPlatforms(raw, { catalog, probe: agent => probes[agent.use]?.(agent) || {} });
+  const codex = list.find(platform => platform.use === 'codex');
+  const claudeEntry = list.find(platform => platform.use === 'claude');
+  const buddy = list.find(platform => platform.use === 'acp');
+  const gemini = list.find(platform => platform.use === 'gemini');
+  assert.deepEqual([codex.availability, codex.authStatus, codex.sessionCapable], ['available', 'authenticated', true]);
+  assert.deepEqual([claudeEntry.availability, claudeEntry.authStatus, claudeEntry.sessionCapable], ['unauthenticated', 'unauthenticated', true]);
+  assert.deepEqual([buddy.availability, buddy.authStatus, buddy.sessionCapable], ['unknown', 'unknown', true]);
+  assert.equal(gemini.availability, 'unavailable');
+  assert.match(gemini.unavailableReason, /可执行文件/);
+  assert.deepEqual(buddy.models, ['hy4flash-free', 'hy4std', 'deepseek-v4-pro']);
+});
+
+test('ACP 未通过验证时不作为持续会话平台', () => {
+  const raw = baseRules();
+  const platform = discoverPlatforms(raw, { catalog, probe: () => ({ executable: true, authStatus: 'unknown', sessionAdapter: 'unknown' }) }).find(item => item.use === 'acp');
+  assert.equal(platform.sessionCapable, false);
+  assert.equal(platform.availability, 'unknown');
+  assert.match(platform.unavailableReason, /ACP/i);
+});
+
+test('WorkBuddy/CodeBuddy 只读权限与 plan 命令保持不变', () => {
+  const raw = baseRules();
+  raw.agents.workbuddy.access = 'read';
+  raw.agents.workbuddy.command = ['/bin/codebuddy', '--acp', '--permission-mode', 'plan'];
+  const platform = discoverPlatforms(raw, { catalog, probe: verifiedProbe }).find(item => item.use === 'acp');
+  assert.equal(platform.access, 'read');
+  assert.equal(platform.sessionCapable, false);
+  assert.deepEqual(raw.agents.workbuddy.command, ['/bin/codebuddy', '--acp', '--permission-mode', 'plan']);
+});
+
 test('平台 = 宿主程序：同一程序上的多个执行者合并为一个平台，模板优先选工作分配在用、可写的执行者', () => {
   const raw = baseRules();
   // 复现本机：Codex 程序上有只读 codex、项目专用 liuxue-heal、通用 codex-full 三个执行者，且前两个登记在前
   raw.agents = { codex: { name: 'Codex', worker: 'w', use: 'codex', access: 'read' }, 'liuxue-heal': { name: '留学辅导自愈', worker: 'w', use: 'codex', access: 'full' }, ...raw.agents };
   raw.agents.feishu = { name: '飞书通知', worker: 'w', use: 'feishu', access: 'read' };
-  const list = discoverPlatforms(raw, { catalog, preferred: ['codex-full', 'claude'] });
+  const list = discoverPlatforms(raw, { catalog, preferred: ['codex-full', 'claude'], probe: verifiedProbe });
   const codex = list.filter(p => p.use === 'codex');
   assert.equal(codex.length, 1, 'Codex 程序只算一个平台');
   assert.equal(codex[0].id, 'codex-full', '模板选工作分配在用的可写执行者');
@@ -73,10 +115,10 @@ test('平台 = 宿主程序：同一程序上的多个执行者合并为一个�
   assert.ok(!list.some(p => p.id === 'liuxue-heal' || p.name === '留学辅导自愈'));
   assert.ok(!list.some(p => p.use === 'feishu'), '通知渠道不是 AI 宿主平台');
   // 没有偏好时：可写优先，不选只读
-  assert.equal(discoverPlatforms(raw, { catalog }).find(p => p.use === 'codex').access, 'full');
+  assert.equal(discoverPlatforms(raw, { catalog, probe: verifiedProbe }).find(p => p.use === 'codex').access, 'full');
   // 不同 ACP 程序是不同平台
   raw.agents.kimi = { name: 'Kimi CLI', worker: 'w', use: 'acp', command: ['/bin/kimi', '--acp'], access: 'full' };
-  assert.equal(discoverPlatforms(raw, { catalog }).filter(p => p.use === 'acp').length, 2);
+  assert.equal(discoverPlatforms(raw, { catalog, probe: verifiedProbe }).filter(p => p.use === 'acp').length, 2);
 });
 
 test('分档执行者 id 只用小写字母数字横线，可反解', () => {
@@ -203,7 +245,7 @@ test('会话启动：按会话类型给出平台、模型与启动方式；未�
   assert.equal(sessionLaunch(config, 'normal', 'claude').use, 'claude');
   assert.equal(sessionLaunch(config, 'normal', 'scan'), null, '脚本类执行者不能开会话');
   assert.equal(sessionLaunch(config, 'normal', 'workbuddy-tier-light'), null, '分档执行者不是平台');
-  assert.deepEqual(sessionPlatforms(config, { catalog }).map(p => p.id).sort(), ['claude', 'codex-full', 'workbuddy']);
+  assert.deepEqual(sessionPlatforms(config, { catalog, probe: verifiedProbe }).map(p => p.id).sort(), ['claude', 'codex-full', 'workbuddy']);
   assert.equal(sessionLaunch(config, 'scheduling'), null, '调度会话走中台规则，不在这里启动');
 });
 
@@ -215,6 +257,8 @@ test('读取接口：同一程序只出一行；工作分配映射到平台；�
   const data = readPlatformModels(config, { catalog });
   assert.deepEqual(data.platforms.map(p => p.name).sort(), ['Claude Code', 'Codex', 'WorkBuddy AI']);
   assert.equal(data.roles.review.fallback, 'codex-full', '审阅备用记的是只读 codex 执行者 → 映射到 Codex 平台');
+  assert.equal(data.roleExecutors.review.primary.id, 'claude', 'API reports the concrete registered executor for a role');
+  assert.equal(data.roleExecutors.review.fallback.id, 'codex', 'Codex host alias remains one platform but reports the selected executor');
   await applyPlatformModels(config, settings(), opts);
   const after = readPlatformModels(config, { catalog });
   assert.equal(after.platforms.find(p => p.use === 'codex').id, 'codex-full');

@@ -24,14 +24,73 @@ async function consoleServer(handler) {
 const okConsole = (req, res) => { res.writeHead(200); res.end('ok'); };
 const byId = report => Object.fromEntries(report.checks.map(c => [c.id, c]));
 
-test('local：全部通过，退出码 0', async () => {
+test('local：未选择可选平台时不阻断，退出码 0', async () => {
   const home = makeHome(); const c = await consoleServer(okConsole);
   try {
     const report = await runDoctor({ phase: 'local', home, consoleUrl: c.url });
     assert.equal(report.ok, true); assert.equal(report.exitCode, 0);
-    assert.deepEqual(report.checks.map(x => x.id), ['node-version', 'home-layout', 'console-reachable', 'rules-draft']);
-    assert.ok(report.checks.every(x => x.status === 'pass'));
+    assert.deepEqual(report.checks.map(x => x.id), ['node-version', 'home-layout', 'console-reachable', 'rules-draft', 'selected-platforms', 'project-roots']);
+    assert.equal(byId(report)['selected-platforms'].status, 'skip');
+    assert.ok(report.checks.every(x => !['fail', 'pending'].includes(x.status)));
   } finally { await close(c.server); rmSync(home, { recursive: true, force: true }); }
+});
+
+test('local：所选平台逐项核验安装、认证、ACP、模型，项目根目录单独核验且不调用模型', async () => {
+  const projectRoot = mkdtempSync(path.join(tmpdir(), 'doctor-project-root-'));
+  const home = makeHome({
+    config: { url: 'http://127.0.0.1:1', owner: 'k', projectRoots: [projectRoot], selectedPlatforms: [
+      { id: 'codex', model: 'codex-exact' }, { id: 'claude', model: 'claude-exact' }, { id: 'gemini', model: 'gemini-exact' },
+      { id: 'codebuddy', model: 'buddy-exact' }, { id: 'opencode', model: 'open-exact' }, { id: 'qwen', model: 'qwen-exact' },
+    ] },
+    rules: { agents: {
+      codex: { use: 'codex', model: 'codex-exact' }, claude: { use: 'claude', model: 'claude-exact' }, gemini: { use: 'gemini', model: 'gemini-exact' },
+      codebuddy: { use: 'acp', command: ['/bin/codebuddy', '--acp', '--permission-mode', 'plan'] }, opencode: { use: 'opencode' }, qwen: { use: 'qwen', model: 'different-model' },
+    }, rules: [] },
+  });
+  const probeCalls = [];
+  const states = {
+    codex: { executable: false, authStatus: 'unknown', adapter: 'native', models: ['codex-exact'] },
+    claude: { executable: true, authStatus: 'unauthenticated', adapter: 'native', models: ['claude-exact'] },
+    gemini: { executable: true, authStatus: 'unknown', adapter: 'unsupported', models: ['gemini-exact'] },
+    codebuddy: { executable: true, authStatus: 'unknown', adapter: 'unknown', models: ['buddy-exact'] },
+    opencode: { executable: true, authStatus: 'authenticated', adapter: 'unsupported', models: null },
+    qwen: { executable: true, authStatus: 'authenticated', adapter: 'unsupported', models: ['qwen-exact'], configuredModel: 'different-model' },
+  };
+  try {
+    const report = await runDoctor({ phase: 'local', home, consoleUrl: 'http://127.0.0.1:1', fetch: async () => { throw new Error('offline'); },
+      platformProbe: id => { probeCalls.push(id); return states[id]; },
+      projectRootProbe: value => ({ exists: value === projectRoot, gitRoot: value === projectRoot }),
+    });
+    const checks = byId(report);
+    assert.equal(checks['selected-platform-codex'].status, 'fail');
+    assert.equal(checks['selected-platform-claude'].status, 'fail');
+    assert.equal(checks['selected-platform-gemini'].status, 'pending');
+    assert.equal(checks['selected-platform-codebuddy'].status, 'fail');
+    assert.equal(checks['selected-platform-opencode'].status, 'fail');
+    assert.equal(checks['selected-platform-qwen'].status, 'fail');
+    assert.equal(checks['project-roots'].status, 'pass');
+    assert.deepEqual(probeCalls.sort(), ['claude', 'codebuddy', 'codex', 'gemini', 'opencode', 'qwen']);
+    assert.ok(!JSON.stringify(report).includes('model invocation'));
+  } finally { rmSync(home, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true }); }
+});
+
+test('local：doctor 也核验兼容环境变量中的项目根目录', async () => {
+  const projectRoot = mkdtempSync(path.join(tmpdir(), 'doctor-env-project-'));
+  const home = makeHome({ config: { url: 'http://127.0.0.1:1', owner: 'k', projectRoots: [] } });
+  const originalRoots = process.env.AUTOLOOP_PROJECT_ROOTS;
+  try {
+    process.env.AUTOLOOP_PROJECT_ROOTS = projectRoot;
+    const checked = [];
+    const report = await runDoctor({ phase: 'local', home, consoleUrl: 'http://127.0.0.1:1', fetch: async () => { throw new Error('offline'); },
+      projectRootProbe: value => { checked.push(value); return { exists: true, gitRoot: true }; },
+    });
+    assert.deepEqual(checked, [projectRoot]);
+    assert.equal(byId(report)['project-roots'].status, 'pass');
+  } finally {
+    if (originalRoots === undefined) delete process.env.AUTOLOOP_PROJECT_ROOTS;
+    else process.env.AUTOLOOP_PROJECT_ROOTS = originalRoots;
+    rmSync(home, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true });
+  }
 });
 
 test('local：缺内核输出上游 GitHub 地址与获取指引，退出码 1', async () => {

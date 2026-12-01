@@ -1,7 +1,9 @@
 // 环境/配置自检（只读、可重复）：供安装 playbook 每步自验。不修复、不写任何文件、不在输出里回显凭据或响应正文。
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import { PLATFORM_CATALOG } from './platform-models.mjs';
 
 export const UPSTREAM_URL = 'https://github.com/KKKKhazix/agent-autoloop';
 export const MIN_NODE_MAJOR = 24;
@@ -10,6 +12,7 @@ const PROBE_TIMEOUT_MS = 8000;
 const pass = (id, detail) => ({ id, status: 'pass', detail });
 const fail = (id, detail, fix) => ({ id, status: 'fail', detail, fix });
 const skip = (id, detail) => ({ id, status: 'skip', detail });
+const pending = (id, detail) => ({ id, status: 'pending', detail });
 
 // 域名：小写、无端口/路径/通配、至少两段、不是 IP / localhost（与 spec §3.3 publicHost 口径一致）。
 export function isValidPublicHost(value) {
@@ -75,6 +78,72 @@ function checkRules(home) {
     : pass(id, `rules.json 通过校验（${value.rules.length} 条规则）`);
 }
 
+function executableAvailable(name) {
+  return (process.env.PATH || '').split(path.delimiter).some(dir => {
+    try { accessSync(path.join(dir, name), constants.X_OK); return true; } catch { return false; }
+  });
+}
+
+function defaultPlatformProbe(id, { entry, agent, selected }) {
+  const executable = executableAvailable(entry.executable);
+  const models = Array.isArray(agent.models) ? agent.models : agent.model ? [agent.model] : null;
+  const configuredModel = agent.model || (Array.isArray(agent.command) && agent.command.includes('--model') ? agent.command[agent.command.indexOf('--model') + 1] : null);
+  const adapter = entry.adapter === 'native' ? 'native' : entry.adapter === 'acp' ? 'unknown' : 'unsupported';
+  return { executable, authStatus: 'unknown', adapter, models, configuredModel, selected };
+}
+
+function checkSelectedPlatforms(home, options) {
+  if (!home) return [skip('selected-platforms', '没有运行目录，无法读取所选平台')];
+  const { value, error } = readJson(path.join(home, 'config.json'));
+  if (error) return [skip('selected-platforms', `无法读取已选平台：${error}`)];
+  const selected = Array.isArray(value?.selectedPlatforms) ? value.selectedPlatforms : [];
+  if (!selected.length) return [skip('selected-platforms', '尚未在运行配置中登记所选平台')];
+  const rulesResult = readJson(path.join(home, 'rules.json'));
+  const agents = rulesResult.value?.agents || {};
+  const checks = [];
+  for (const [index, item] of selected.entries()) {
+    const id = typeof item === 'string' ? item : String(item?.id || '');
+    const model = typeof item === 'object' ? String(item.model || '') : '';
+    const entry = PLATFORM_CATALOG.find(platform => platform.id === id);
+    const checkId = `selected-platform-${id || index + 1}`;
+    if (!entry) { checks.push(fail(checkId, '所选平台不在支持目录中', '从安装手册列出的平台中重新选择')); continue; }
+    const pair = Object.entries(agents).find(([, agent]) => agent?.use === id || (id === 'codebuddy' && agent?.use === 'acp'));
+    if (!pair) { checks.push(fail(checkId, `${entry.name} 尚未登记为执行端`, '先在运行规则中登记所选平台')); continue; }
+    const [executorId, agent] = pair;
+    const result = (options.platformProbe || defaultPlatformProbe)(id, { entry, agent, executorId, selected: item }) || {};
+    if (result.executable === false) { checks.push(fail(checkId, `${entry.name} 未安装或找不到命令`, `安装 ${entry.name} 并重新运行本机检查`)); continue; }
+    if (entry.adapter === 'acp' && result.adapter !== 'verified-acp') { checks.push(fail(checkId, `${entry.name} 的持续会话握手未验证`, '完成 ACP 连接验证后再将其作为会话平台')); continue; }
+    if (result.authStatus === 'unauthenticated') { checks.push(fail(checkId, `${entry.name} 尚未登录`, '在该 CLI 自带的登录流程中完成登录后重试')); continue; }
+    if (!result.authStatus || result.authStatus === 'unknown') { checks.push(pending(checkId, `${entry.name} 已发现；需本人在 CLI 中核实登录，暂不标为可用`)); continue; }
+    if (!Array.isArray(result.models) || !result.models.length) { checks.push(fail(checkId, `${entry.name} 的模型清单暂不可用`, '从该平台的正式模型清单选择并配置精确模型 ID')); continue; }
+    if (!model || !result.models.includes(model) || (result.configuredModel && result.configuredModel !== model)) { checks.push(fail(checkId, `${entry.name} 的精确模型 ID 未配置或不匹配`, '保存与平台模型清单一致的精确模型 ID')); continue; }
+    checks.push(pass(checkId, `${entry.name}、认证状态与精确模型 ID 已核实`));
+  }
+  return checks;
+}
+
+function checkProjectRoots(home, options) {
+  if (!home) return [skip('project-roots', '没有运行目录，无法读取 Git 项目根目录')];
+  const { value, error } = readJson(path.join(home, 'config.json'));
+  if (error) return [skip('project-roots', `无法读取项目根目录：${error}`)];
+  const configured = Array.isArray(value?.projectRoots) ? value.projectRoots.filter(root => typeof root === 'string' && root.trim()) : [];
+  const environment = (process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/).map(root => root.trim()).filter(Boolean);
+  const roots = [...new Set([...configured, ...environment].map(root => path.resolve(root)))];
+  if (!roots.length) return [pass('project-roots', '尚未选择 Git 项目根目录')];
+  const probe = options.projectRootProbe || (root => {
+    try {
+      const actual = execFileSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      return { exists: existsSync(root), gitRoot: path.resolve(actual) === path.resolve(root) };
+    } catch { return { exists: existsSync(root), gitRoot: false }; }
+  });
+  const results = roots.map(root => ({ root, ...probe(root) }));
+  const failures = results.filter(result => !result.exists || !result.gitRoot);
+  const itemChecks = results.map((result, index) => result.exists && result.gitRoot
+    ? pass(`project-root-${index + 1}`, `Git 项目根目录有效：${result.root}`)
+    : fail(`project-root-${index + 1}`, `${result.root} ${!result.exists ? '不存在' : '不是 Git 仓库根目录'}`, '选择一个存在且本身为 Git 仓库根目录的路径'));
+  return [...itemChecks, failures.length ? fail('project-roots', `${failures.length} 个项目根目录未通过核验`, '按各项目根目录的检查项修复') : pass('project-roots', `${results.length} 个 Git 项目根目录分别通过核验`)];
+}
+
 function defaultTunnelPaths(home) {
   return [home && path.join(home, 'cloudflared.yml'), path.join(os.homedir(), '.cloudflared', 'config.yml'), '/etc/cloudflared/config.yml'].filter(Boolean);
 }
@@ -130,24 +199,26 @@ export async function runDoctor(options = {}) {
     await checkConsole(fetchImpl, consoleUrl),
     checkRules(home),
   ];
-  if (phase === 'public') {
+  if (phase === 'local') {
+    checks.push(...checkSelectedPlatforms(home, options), ...checkProjectRoots(home, options));
+  } else {
     checks.push(...await publicChecks({
       home, fetchImpl,
       tunnelConfigPaths: options.tunnelConfigPaths || defaultTunnelPaths(home),
       deviceToken: 'deviceToken' in options ? options.deviceToken : process.env.AUTOLOOP_DEVICE_TOKEN,
     }));
   }
-  const ok = checks.every(item => item.status !== 'fail');
+  const ok = checks.every(item => !['fail', 'pending'].includes(item.status));
   return { phase, ok, exitCode: ok ? 0 : 1, checks };
 }
 
-const MARK = { pass: '✓', fail: '✗', skip: '-' };
+const MARK = { pass: '✓', fail: '✗', skip: '-', pending: '?' };
 export function formatReport(report) {
   const lines = [`doctor --phase ${report.phase}`];
   for (const item of report.checks) {
     lines.push(`${MARK[item.status]} ${item.id}：${item.detail}`);
     if (item.status === 'fail' && item.fix) lines.push(`    修复：${item.fix}`);
   }
-  lines.push(report.ok ? '结果：全部通过' : '结果：有失败项，按上方修复路径处理后重跑');
+  lines.push(report.ok ? '结果：全部通过' : report.checks.some(item => item.status === 'pending') ? '结果：有待核实项，不能视为通过' : '结果：有失败项，按上方修复路径处理后重跑');
   return lines.join('\n');
 }

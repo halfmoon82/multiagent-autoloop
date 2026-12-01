@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { discoverGitProjects } from '../src/projects.mjs';
@@ -40,13 +40,25 @@ test('skips transient probe, rehearsal and workflow-state directories', () => {
   for (const name of ['vibe-handoff-probe', 'vibe-rehearsal-r4', 'vga-fix-workflow-state', '旧库-待删-20261027']) assert.ok(!projects.some(project => project.name === name), name);
 });
 
-test('skips dated work directories and keeps the shallower repo on name collisions', () => {
+test('skips dated work directories and keeps distinct repos with the same name', () => {
   const root = fixture();
   mkdirSync(path.join(root, '2026-08-17', 'an-z', 'work', 'stale', '.git'), { recursive: true });
   mkdirSync(path.join(root, 'holder', 'alpha', '.git'), { recursive: true });
   const projects = discoverGitProjects({ roots: [root] });
   assert.ok(!projects.some(project => project.name === 'stale'));
-  assert.deepEqual(projects.filter(project => project.name === 'alpha').map(project => project.path), [path.join(root, 'alpha')]);
+  assert.deepEqual(projects.filter(project => project.name === 'alpha').map(project => project.path).sort(), [path.join(root, 'alpha'), path.join(root, 'holder', 'alpha')].sort());
+});
+
+test('keeps distinct Git repositories with the same basename and deduplicates canonical paths', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'projects-collisions-'));
+  const first = path.join(root, 'one', 'repo');
+  const second = path.join(root, 'two', 'repo');
+  mkdirSync(path.join(first, '.git'), { recursive: true });
+  mkdirSync(path.join(second, '.git'), { recursive: true });
+  try {
+    const projects = discoverGitProjects({ roots: [root, path.join(root, 'one')] });
+    assert.deepEqual(projects.filter(project => project.name === 'repo').map(project => project.path).sort(), [first, second].sort());
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('merges rule workdirs that are git repos even without roots', () => {

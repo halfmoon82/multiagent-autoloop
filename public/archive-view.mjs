@@ -52,7 +52,8 @@ function render() {
   const filter = currentFilter();
   if (!items.length && !filter) { host.replaceChildren(); host.hidden = true; return; }
   host.hidden = false;
-  const list = filter ? items.filter(item => projectName(item.project) === filter) : items;
+  const selectedLabel = $('project-filter')?.selectedOptions?.[0]?.textContent || '';
+  const list = filter ? items.filter(item => item.project === filter || (!String(item.project || '').startsWith('/') && projectName(item.project) === selectedLabel)) : items;
   const wasOpen = host.querySelector('details')?.open ?? false;
   const details = el('details', 'arch-section');
   details.open = wasOpen;

@@ -94,8 +94,13 @@ export function splitRunSections(snapshot, models = {}, now = new Date(), rules 
 
 export function matchesProject(value, filter) {
   if (!filter) return true;
-  return projectName(value) === projectName(filter);
+  const selected = String(filter).trim();
+  const actual = String(value || '').trim();
+  if (pathLike(selected)) return pathLike(actual) && actual === selected;
+  return projectName(actual) === projectName(selected);
 }
+
+function pathLike(value) { return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value); }
 
 export function collectProjects({ rules = [], runs = [], cards = [], sessions = [] } = {}) {
   const projects = [];

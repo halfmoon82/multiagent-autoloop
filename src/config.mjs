@@ -89,9 +89,16 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
   const hubUrl = new URL(config.url);
   if (!['http:', 'https:'].includes(hubUrl.protocol)) throw new Error('中台地址只支持 HTTP 或 HTTPS');
   const projectsRoot = resolveProjectsRoot(config.projectsRoot);
-  const projectRoots = (process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/).map(item => item.trim()).filter(Boolean);
+  const configuredRoots = Array.isArray(config.projectRoots) ? config.projectRoots.filter(item => typeof item === 'string' && item.trim()) : [];
+  const environmentRoots = (process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/).map(item => item.trim()).filter(Boolean);
+  const projectRoots = [];
+  const seenRoots = new Set();
+  for (const item of [...configuredRoots, ...environmentRoots]) {
+    const canonical = path.resolve(item);
+    if (!seenRoots.has(canonical)) { seenRoots.add(canonical); projectRoots.push(canonical); }
+  }
   // 新建项目的根目录必须在项目发现范围内，创建后才会自动出现在项目列表。
-  if (!projectRoots.some(item => path.resolve(item) === projectsRoot)) projectRoots.push(projectsRoot);
+  if (!seenRoots.has(projectsRoot)) projectRoots.push(projectsRoot);
   const maxSessionsIssueText = maxSessionsIssue(config.maxSessions);
   return {
     root,

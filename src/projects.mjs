@@ -81,15 +81,5 @@ function mergeRuleProjects(discovered, rules) {
     const key = path.resolve(cwd);
     if (!found.has(key)) found.set(key, { name: path.basename(key), path: key });
   }
-  return dedupeShallowest([...found.values()]).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
-}
-
-function dedupeShallowest(projects) {
-  const byName = new Map();
-  for (const project of projects) {
-    const depth = project.path.split(path.sep).length;
-    const current = byName.get(project.name);
-    if (!current || depth < current.depth) byName.set(project.name, { project, depth });
-  }
-  return [...byName.values()].map(entry => entry.project);
+  return [...found.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.path.localeCompare(b.path));
 }

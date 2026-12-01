@@ -1,5 +1,5 @@
 import { el } from './views.mjs';
-export function openRuleForm({ rule, agents, sources, api, onSaved }) {
+export function openRuleForm({ rule, agents, sources, projects = [], api, onSaved }) {
   const dialog = document.getElementById('rule-dialog'); const container = document.getElementById('rule-form-container');
   const form = el('form', 'dialog-form'); const title = el('h2', '', rule ? '编辑调度规则' : '新建调度规则'); title.id = 'rule-dialog-title';
   const grid = el('div', 'form-grid');
@@ -18,7 +18,10 @@ export function openRuleForm({ rule, agents, sources, api, onSaved }) {
   const source = field('source', '事件来源', 'select', { optional: true }); sources.forEach(item => source.append(new Option(item.name, item.id)));
   field('types', '事件类型', 'text', { optional: true, placeholder: 'issues.opened, issues.edited', hint: '多个类型用逗号分隔' });
   const agent = field('to', '执行 Agent', 'select'); agents.forEach(item => agent.append(new Option(`${item.name} · ${item.access}`, item.id)));
-  field('cwd', '工作目录', 'text', { full: true, placeholder: '/绝对路径 或 ~/目录' });
+  const cwd = field('cwd', '工作目录', 'select', { full: true });
+  cwd.append(new Option('选择项目工作区', ''));
+  for (const project of projects) cwd.append(new Option(project.label || project.name, project.path));
+  if (rule?.cwd && !projects.some(project => project.path === rule.cwd)) cwd.append(new Option(`未配置 · ${rule.cwd}`, rule.cwd));
   field('prompt', '处理说明', 'textarea', { full: true, placeholder: '要完成什么、怎样算完成、哪些事必须先问人' });
   field('parallel', '并发上限（可留空）', 'number', { optional: true, hint: '填写后按事件对象区分事项' });
   const resumeBox = el('label', 'field'); const resume = el('input'); resume.type = 'checkbox'; resume.name = 'resume'; const resumeLabel = el('span', '', '续接上一轮的会话'); resumeBox.append(resumeLabel, resume, el('small', '', '长期任务建议关闭，改为从磁盘状态恢复'));

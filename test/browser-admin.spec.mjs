@@ -63,12 +63,12 @@ try {
   assert.equal(await page.getByLabel('Claude Code 中档').inputValue(), 'claude-sonnet-5-5');
   assert.equal(await page.getByText('（不可用）').count(), 0, '预填值都必须是可选项');
 
-  // 会话平台：Codex / Claude Code / WorkBuddy 都可选；没有会话适配器的 Gemini 显示未接入且不可选
+  // 未能核实 CLI 登录态或 ACP 握手的平台不得作为可用选择
   const designOptions = await page.getByLabel('设计会话平台').locator('option').evaluateAll(nodes => nodes.map(n => ({ text: n.textContent, disabled: n.disabled, selected: n.selected })));
-  assert.ok(designOptions.some(o => o.text === 'Gemini CLI（未接入）' && o.disabled));
-  assert.ok(designOptions.some(o => o.text === 'WorkBuddy AI' && !o.disabled), 'WorkBuddy 已接入会话');
-  assert.ok(designOptions.some(o => o.text === 'Claude Code' && !o.disabled), 'Claude Code 已接入会话');
-  assert.ok(designOptions.some(o => o.text === 'Codex' && !o.disabled && o.selected), '设计会话预填 Codex 平台');
+  assert.ok(designOptions.some(o => o.text.includes('Gemini CLI') && o.disabled));
+  assert.ok(designOptions.some(o => o.text.includes('WorkBuddy AI') && o.disabled), 'WorkBuddy remains unavailable until ACP and authentication are verified');
+  assert.ok(designOptions.some(o => o.text.includes('Claude Code') && o.disabled), 'Claude cannot be selected with unknown authentication status');
+  assert.ok(designOptions.some(o => o.text.includes('Codex') && o.disabled && o.selected), 'unverified Codex remains visible as the saved default but cannot be newly selected');
 
   // 打开开关 → 改调度会话档位 → 预览实时变化
   await page.getByRole('switch', { name: '按档位选模型' }).click();

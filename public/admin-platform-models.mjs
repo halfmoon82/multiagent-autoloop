@@ -89,9 +89,12 @@ export function initAdmin({ api, toast }) {
     for (const platform of data.platforms) {
       const tr = el('tr'); tr.dataset.platform = platform.id;
       const nameCell = el('td'); const name = el('div', 'admin-name', platform.name);
+      const availability = { available: '可用', unavailable: '未安装', unauthenticated: '未登录', unsupported: '不支持', unknown: '状态未知' }[platform.availability] || '状态未知';
+      const auth = { authenticated: '已登录', unauthenticated: '未登录', unsupported: '不支持核验', unknown: '无法核实' }[platform.authStatus] || '无法核实';
       const isNew = Boolean(data.lastSaved) && !platform.tiers;
       if (isNew) name.append(document.createTextNode(' '), el('span', 'pill on', '新发现'));
-      name.append(el('small', '', `默认：${formatModel(platform.defaultModel || '未配置')}${platform.models ? ` · ${platform.models.length} 个可选模型` : ' · 读不到模型清单，请手填'}`));
+      name.append(el('small', '', `平台状态：${availability} · 登录：${auth} · 默认：${formatModel(platform.defaultModel || '未配置')}${platform.models ? ` · ${platform.models.length} 个精确 ID` : ' · 清单暂不可用'}`));
+      if (platform.unavailableReason) name.append(el('small', 'dim', platform.unavailableReason));
       nameCell.append(name); tr.append(nameCell);
       for (const [tier, label] of TIERS) {
         const td = el('td'); const value = draft.platforms[platform.id]?.[tier] || '';
@@ -122,10 +125,16 @@ export function initAdmin({ api, toast }) {
     const body = el('tbody');
     for (const row of ROLE_ROWS) {
       const tr = el('tr'); tr.dataset.role = row.key;
-      const nameCell = el('td'); const name = el('div', 'admin-name', row.title); name.append(el('small', '', row.hint)); nameCell.append(name); tr.append(nameCell);
+      const nameCell = el('td'); const name = el('div', 'admin-name', row.title); name.append(el('small', '', row.hint));
+      if (!row.session) {
+        const executors = data.roleExecutors?.[row.key];
+        const assigned = executors ? ['primary', 'fallback'].map(side => executors[side]?.id || '未登记执行者').join(' / ') : '执行者状态未知';
+        name.append(el('small', 'dim', `实际执行者：${assigned}`));
+      }
+      nameCell.append(name); tr.append(nameCell);
       if (row.session) {
-        const sessionOptions = data.platforms.map(p => [p.id, p.sessionCapable ? p.name : `${p.name}（未接入）`]);
-        const disabled = new Set(data.platforms.filter(p => !p.sessionCapable || !complete(draft.platforms[p.id])).map(p => p.id));
+        const sessionOptions = data.platforms.map(p => [p.id, p.sessionCapable ? `${p.name}（${p.availability === 'available' ? '可用' : p.availability === 'unavailable' ? '未安装' : p.availability === 'unauthenticated' ? '未登录' : '状态未知'}）` : `${p.name}（${p.unavailableReason || '未接入'}）`]);
+        const disabled = new Set(data.platforms.filter(p => !p.sessionCapable || p.availability !== 'available' || !complete(draft.platforms[p.id])).map(p => p.id));
         const cell = el('td'); cell.append(select(sessionOptions, draft.sessions[row.key].platform, { label: `${row.title}平台`, disabledValues: disabled, onChange: v => change(d => { d.sessions[row.key].platform = v; }) }));
         tr.append(cell, el('td', 'dim', '不适用：会话中途不换平台'));
       } else {

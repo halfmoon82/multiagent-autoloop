@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConsoleConfig } from '../src/config.mjs';
@@ -15,6 +15,26 @@ test('loads local hub paths and keeps the owner credential server-side', () => {
   assert.equal(config.rulesFile, path.join(root, 'rules.json'));
   assert.equal(config.cliPath, path.join(root, 'app', 'bin', 'agent-autoloop.ts'));
   assert.equal(config.root, root);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('loads persisted project roots before environment roots and projectsRoot, preserving paths with spaces', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-config-'));
+  const original = process.env.AUTOLOOP_PROJECT_ROOTS;
+  const configFile = path.join(root, 'config.json');
+  const persistedA = path.join(root, 'persisted project a');
+  const persistedB = path.join(root, 'persisted project b');
+  const envOnly = path.join(root, 'environment project');
+  const projectsRoot = path.join(root, 'new projects');
+  try {
+    writeFileSync(configFile, JSON.stringify({ url: 'http://127.0.0.1:3350', owner: 'key', projectsRoot, projectRoots: [persistedA, persistedB] }));
+    process.env.AUTOLOOP_PROJECT_ROOTS = `${persistedA}:${envOnly}`;
+    assert.deepEqual(loadConsoleConfig(root).projectRoots, [persistedA, persistedB, envOnly, projectsRoot]);
+  } finally {
+    if (original === undefined) delete process.env.AUTOLOOP_PROJECT_ROOTS;
+    else process.env.AUTOLOOP_PROJECT_ROOTS = original;
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('rejects a missing root or incomplete config with a readable error', () => {

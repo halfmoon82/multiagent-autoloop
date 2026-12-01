@@ -21,10 +21,10 @@
 
 | 阶段 | 次数上限 | 交互点 |
 | --- | --- | --- |
-| 阶段一（本机网页版） | **≤ 4 次** | ① 启动指令（用户让你读本文）② 上游内核获取授权 ③ 用户在自己终端写入宿主密钥（上游 `init` 已生成时跳过，见 1.5）④ 确认模型分档（只有 1 个可写平台时跳过，见 1.8） |
+| 阶段一（本机网页版） | **≤ 6 次** | ① 启动指令 ② 选择要安装/使用的平台 ③ 上游内核获取授权 ④ 用户在自己终端写入宿主密钥（已生成时跳过）⑤ 确认精确模型 ID ⑥ 确认 Git 项目根目录 |
 | 阶段二（公网 + 手机 App） | 按需，逐项标注 | 提供域名与登录邮箱、`cloudflared` 浏览器授权、写入 Cloudflare Token、手机安装 App 并扫码 |
 
-阶段一除这 4 次外不得再打扰用户；超出预算说明你漏了自愈手段，先自查。
+阶段一除这 6 次外不得再打扰用户；平台选择、模型确认和项目路径预览可以合并在一次交互中完成。
 
 ### 约定变量
 
@@ -61,7 +61,7 @@ CHECK() {
 
 | 阶段 | 检查项 id |
 | --- | --- |
-| local | `node-version`、`home-layout`、`console-reachable`、`rules-draft` |
+| local | `node-version`、`home-layout`、`console-reachable`、`rules-draft`、`selected-platform-*`、`project-root-*`、`project-roots` |
 | public（在 local 之后追加） | `public-host`、`tunnel-config`、`public-reachable`、`access-blocks-anonymous`、`mobile-api` |
 
 `skip` 不算失败（例如没给设备令牌时 `mobile-api` 为 skip）。`mobile-api` 正常安装时保持 skip，手机绑定改用 2.6 的验证命令确认。
@@ -82,6 +82,15 @@ CHECK() {
   ```
   （`CHECK node-version` 不依赖运行目录，此时其余项失败属正常。）
 - **失败修复**：Node 低于 24 → 用 nvm 等工具安装 `nvm install 24 && nvm use 24`，或用系统包管理器升级；缺 git → 用系统包管理器安装。Windows → 告知用户本期不支持 Windows 引导（升级口径，不要硬装）。
+
+### 1.1a 选择 CLI 平台
+
+- **只读盘点**：分别用 `command -v <命令>` 与 `<命令> --version` 检查 Codex CLI、Claude Code、WorkBuddy/CodeBuddy、Gemini CLI、OpenCode、Qwen Code。版本命令限于 `--version`；不调用模型，不运行登录变更或提示词。登录状态若无法由已核实的非交互命令确认，记为「需本人核实登录」，不标成已登录。
+- **选择与安装**：先把六类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
+- **登录**：由用户在该 CLI 自带的终端或官方界面完成登录。凭据不进入本仓库配置、命令参数、日志或聊天。若需要浏览器登录，沿用本轮实际已连接的浏览器入口；没有入口时交回用户登录，不改用另一个浏览器。
+- **保存选择**：在 `config.json` 以 `selectedPlatforms: [{ "id": "codex", "model": "" }]` 保存所选平台，ID 只允许 `codex`、`claude`、`codebuddy`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
+- **验证**：本机 doctor 为每个所选平台单独报告可执行文件、认证状态、会话适配器和模型清单。未知登录状态写「需本人核实登录」，不能声称已就绪。未选择的平台不阻塞本机安装。
+- **失败修复**：命令不存在时只给出所选平台的官方安装文档；ACP 握手未验证时不把该平台放进持续会话选择；无法安全验证登录时请本人在 CLI 内完成并如实保留未知状态。
 
 ### 1.2 安装依赖
 
@@ -150,19 +159,20 @@ CHECK() {
   - `两次输入不一致，未写入` / `值为空，未写入` → 请用户重跑同一条命令。
   - 用户手里没有宿主密钥 → 请用户在**中台所在电脑**自己的终端运行上游 `agent-autoloop key new owner console` 为控制台新建一把（只显示这一次；用新名字 `console`，不要覆盖已有的 `owner`），再用上面的 secret-write 命令写入。
 
-### 1.6 写 rules.json 与宿主平台/模型探测
+### 1.6 登记执行者与持久项目根目录
 
 - **动作**：
-  1. 探测本机已安装的宿主 Agent：`command -v codex; command -v claude`（以及用户已在用的其他 ACP 程序）。
-  2. 1.4 的 `init` 通常已按探测到的宿主生成了起步 `rules.json`，此时**不覆盖**，直接跑验证。只有运行目录里没有 `rules.json` 时，才参照 [examples/rules.example.json](../../examples/rules.example.json) 生成：`agents` 里为每个探测到的宿主各登记一个可写执行端（`access: "full"`）和一个只读执行端（`access: "read"`），`worker` 填上游 `init` 注册的本机 worker 名（config.json 的 `worker.name`），字段含义以上游 README 为准；`rules` 先留空数组 `[]`（规则装好后在控制台表单里建）。已有 `rules.json` 不覆盖。
-  3. 写入同样用「临时文件 + rename」。
+  1. 只为已选、已安装的平台登记执行者。1.4 的 `init` 通常已生成起步 `rules.json`，此时**不覆盖**；已有规则和 Agent 不替换。新增 WorkBuddy/CodeBuddy 执行者必须保持 `access: "read"`，并使用平台的 `plan` 权限模式；ACP 未完成握手验证前不登记为持续会话平台。
+  2. 逐项请用户确认 Git 仓库根路径，只选其明确选择的仓库，不扫描整个主目录。预览每个绝对路径，并验证目录存在且 `git -C <path> rev-parse --show-toplevel` 与该路径一致；不自动加入工作树、备份或依赖目录。
+  3. 保留 `config.json` 其他字段，把规范化后的路径写入 `projectRoots`。用临时文件 + rename，并保留原文件权限。`AUTOLOOP_PROJECT_ROOTS` 仅作兼容入口，不作为持久保存方式。
 - **验证**：
   ```bash
   CHECK rules-draft
   AGENT_AUTOLOOP_HOME="$AGENT_AUTOLOOP_HOME" "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" check "$AGENT_AUTOLOOP_HOME/rules.json"
+  node scripts/doctor.mjs --phase local --json
   ```
-  两条都退出码 0。第二条是上游校验，控制台保存规则时用的是同一个命令。
-- **失败修复**：`rules-draft` 失败按其 detail 逐条修（缺 name / when / cwd 非绝对路径 / `to` 指向的执行端不在 agents 中）；上游 check 报错按其提示修字段，拿不准时对照上游 README 的 rules 格式。一个宿主都没探测到 → 升级口径：告诉用户需要先安装并登录任一受支持的 Agent 工具。
+  上游校验退出码 0；doctor 对每个所选 CLI 与每个项目根目录分别列出状态。登录或 ACP 状态未知不得标成可用。
+- **失败修复**：`rules-draft` 失败按其 detail 逐条修；上游 check 报错按提示修字段。执行端缺失时只登记已选平台；项目路径不是 Git 根时回到路径预览修正。
 
 ### 1.7 启动控制台
 
@@ -191,9 +201,9 @@ CHECK() {
   ```bash
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const w=r.platforms.filter(p=>p.access!=="read");console.log("可写平台数",w.length,w.map(p=>p.name).join("、"));process.exit(w.length>=2?0:1)'
   ```
-  - 退出码 0（≥ 2 个可写平台）→ 走下面的动作。
-  - 退出码 1（只有 1 个可写平台）→ **跳过本步，不打扰用户**：分档的「工作分配」要求主、备两个不同平台，单平台时无法保存；控制台照常可用，所有任务用该平台自己的默认模型。在交付说明里告诉用户「以后再装一个 Agent 工具就能开启按难度分档省钱」。阶段一交互次数相应减为 3 次。
-- **动作**：请用户打开 `http://127.0.0.1:50761` →「管理后台」→「平台与模型」。页面已按探测到的宿主预填「轻 / 标准 / 重」三档建议模型；请用户看一眼三档模型，在「工作分配」里为每项工作选主、备两个不同的平台，然后保存（这是阶段一唯一需要用户拍板的配置：它决定花多少钱）。
+  - 退出码 0（≥ 2 个已核实认证且可写平台）→ 走下面的动作。
+  - 退出码 1（平台不足）→ 跳过分档，不打扰用户；未核实认证的平台不能计入可写平台数。
+- **动作**：请用户打开 `http://127.0.0.1:50761` →「管理后台」→「平台与模型」。核对每个平台展示的精确模型 ID 和状态；保留用户已有模型字符串。只从已发现目录选择模型，确认轻/标准/重档与工作分配后保存，并把用户确认的精确模型 ID 回填到 `config.json.selectedPlatforms`。
 - **验证**：
   ```bash
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const ok=Boolean(r.lastSaved)&&r.platforms.some(p=>p.tiers);console.log(ok?"ok":"分档尚未保存");process.exit(ok?0:1)'
@@ -203,6 +213,7 @@ CHECK() {
 ### 1.9 阶段一总自检
 
 - **验证**：`node scripts/doctor.mjs --phase local`，退出码 0、末行 `结果：全部通过`。
+- doctor 中出现「需本人核实登录」或「ACP 握手未验证」时，保留为未验收状态，不把它改写成平台可用；只对用户实际选择的平台逐项检查。
 - **失败修复**：按每个 `✗` 项下的「修复：」处理，回到对应步骤，修好后重跑本步。
 - **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。有自己的域名和 Cloudflare 账号时，可以让我继续做阶段二，开通手机远程管理。」
 
@@ -354,6 +365,8 @@ CHECK() {
 | `home-layout` 缺 `config.json` | 1.4（上游 `init`） |
 | owner 验证不过 | 1.5 |
 | `home-layout` 缺 `rules.json` 或 `rules-draft` 不过 | 1.6 |
+| `selected-platform-*` 未通过或待核实 | 1.1a |
+| `project-root-*` 不过 | 1.6 |
 | `console-reachable` 不过 | 1.7 |
 | 分档验证不过（≥ 2 个可写平台时） | 1.8 |
 | `public-host` 不过 | 2.1 |
