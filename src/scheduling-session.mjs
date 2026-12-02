@@ -470,7 +470,7 @@ export class SchedulingSessionManager {
         if (session.project === projectId) return true;
         // Worker aliases also conflict with ordinary sessions already writing in the same directory.
         if (workerLaunch || session.workerSession) {
-          try { return realpathSync(session.cwd) === realpathSync(sessionCwd); } catch { /* unavailable workspace */ }
+          try { return realpathSync.native(session.cwd) === realpathSync.native(sessionCwd); } catch { /* unavailable workspace */ }
         }
         return false;
       });

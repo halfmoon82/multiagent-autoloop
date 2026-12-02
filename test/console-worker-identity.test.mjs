@@ -90,6 +90,15 @@ test('worker containment rejects sibling, dot-dot escape, and out-of-root symlin
   assert.equal(f.fakes.length, 0);
 });
 
+test('worker containment follows symlinks before dot-dot in cwd and registered roots', async t => {
+  const f = fixture(t);
+  await assert.rejects(async () => f.requests.start(f.config, { ...f.body, cwd: `${f.root}/escape/..` }), /inside a registered project root/);
+  // escape/.. is the fixture parent on disk, so it contains the outside Git repository.
+  const session = await f.requests.start({ ...f.config, projectRoots: [`${f.root}/escape/..`] }, { ...f.body, cwd: f.outside });
+  assert.equal(session.cwd, f.outside);
+  assert.equal(f.fakes.length, 1);
+});
+
 for (const workerFirst of [false, true]) test(`worker and normal sessions share the actual workspace (${workerFirst ? 'worker' : 'normal'} first)`, async t => {
   const f = fixture(t);
   const first = workerFirst ? await f.requests.start(f.config, f.body)
