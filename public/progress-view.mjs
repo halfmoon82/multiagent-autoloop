@@ -141,11 +141,12 @@ const overviewSelection = new Map();
 // 面板内滚动位置：2s 轮询会重建 DOM，按 view.key 记住并恢复，避免读到一半被顶回顶部。
 const overviewScroll = new Map();
 
-function overviewDefaultNode(view) {
+export function overviewDefaultNode(view) {
   const byId = id => (id ? view.nodes.find(node => node.id === id) : null);
   const current = byId(view.extra?.current?.id);
   if (current) return current;
   return view.nodes.find(node => ['active', 'review', 'rework', 'blocked'].includes(node.status.kind))
+    || view.nodes.find(node => node.status.kind === 'external') // 等待到期（#456）：与移动端 defaultNodeId 同口径
     || view.nodes.find(node => node.status.kind === 'pending')
     || view.nodes[view.nodes.length - 1] || null;
 }
@@ -170,7 +171,7 @@ const RING_ACTIVE_KINDS = new Set(['active', 'review', 'rework']);
 // 等待人工决策（gated）：kind 与「阻塞」同为 blocked，按节点原始 state 区分（issue #452，主人 2026-12-01 定：
 // 等待态也要显示位置指针，空心样式与进行中区分）。与移动端 pages/core.mjs、
 // mobile/src/features/dag-ring/progress.mjs ringPointerMode 同口径，test/ring-waiting-pointer.test.mjs 守一致。
-const RING_WAITING_STATES = new Set(['gated']);
+const RING_WAITING_STATES = new Set(['gated', 'waiting']);
 function ringPointerMode(node) {
   if (!node || typeof node !== 'object') return null;
   if (RING_ACTIVE_KINDS.has(node?.status?.kind)) return 'active';
@@ -301,7 +302,7 @@ export function progressRing(view, { selectedId = '', onPick = null } = {}) {
       dot.dataset.ringPointerMode = pointerMode;
       const pointerTip = document.createElementNS(NS, 'title');
       pointerTip.textContent = pointerMode === 'waiting'
-        ? `等待人工决策：${node.title}`
+        ? `${node.status.label || '等待'}：${node.title}`
         : `进行中：${node.title}（${node.status.label}）`;
       dot.append(pointerTip);
       pointers.append(dot);

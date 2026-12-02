@@ -167,6 +167,7 @@ export function defaultNodeId(view) {
   const byId = id => (id ? nodes.find(node => node.id === id) : null);
   const picked = byId(view?.currentId)
     || nodes.find(node => ['active', 'review', 'rework', 'blocked'].includes(node.status.kind))
+    || nodes.find(node => node.status.kind === 'external') // 等待到期（#456）：链停在等待节点，优先于未开始
     || nodes.find(node => node.status.kind === 'pending')
     || nodes[nodes.length - 1];
   return picked?.id || '';
@@ -178,7 +179,7 @@ export function defaultNodeId(view) {
 // 只有链上没有任何在途/等待位置时才整环无指针。移动端 pages/core.mjs 与网页 public/progress-view.mjs
 // 的渲染器各自内联同一判定（受限静态服务下无法静态互引），由 test/ring-waiting-pointer.test.mjs 守同口径。
 export const RING_ACTIVE_KINDS = new Set(['active', 'review', 'rework']);
-export const RING_WAITING_STATES = new Set(['gated']);
+export const RING_WAITING_STATES = new Set(['gated', 'waiting']);
 export function ringPointerMode(sector) {
   if (!sector || typeof sector !== 'object') return null;
   if (RING_ACTIVE_KINDS.has(sector?.status?.kind)) return 'active';
@@ -186,7 +187,8 @@ export function ringPointerMode(sector) {
   return null;
 }
 export function ringPointerTitle(sector, mode = ringPointerMode(sector)) {
-  if (mode === 'waiting') return `等待人工决策：${text(sector?.title)}`;
+  // 等待态措辞取节点状态标签：gated=等待人工决策、waiting=等待到期（#456），不互相冒用。
+  if (mode === 'waiting') return `${text(sector?.status?.label) || '等待'}：${text(sector?.title)}`;
   return `进行中：${text(sector?.title)}（${text(sector?.status?.label)}）`;
 }
 
