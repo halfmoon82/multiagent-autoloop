@@ -157,7 +157,11 @@ test('ACP 状态由 initialize 握手验证，不依赖 rules.json 的私有 ses
     writeFileSync(command, `#!${process.execPath}\nprocess.stdin.once('data', chunk => { const request = JSON.parse(chunk); if (request.method !== 'initialize' || Object.hasOwn(request.params, 'prompt')) process.exit(3); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1 } }) + '\\n', () => process.exit(1)); });\n`);
     chmodSync(command, 0o755);
     const result = await defaultProbeAsync({ use: 'acp', command: [command, '--acp', '--permission-mode', 'plan'], access: 'read' });
-    assert.deepEqual(result, { executable: true, authStatus: 'unknown', sessionAdapter: 'verified-acp' });
+    assert.equal(result.executable, true);
+    assert.equal(result.sessionAdapter, 'verified-acp');
+    assert.equal(result.authStatus, 'unknown', '只有 initialize 握手、没有模型清单时登录态如实保持未知');
+    assert.equal(result.verdict, 'unknown');
+    assert.ok(result.evidence.some(item => item.source === 'acp-handshake' && item.outcome === 'positive'));
 
     writeFileSync(command, '#!/bin/sh\nIFS= read -r request\nprintf \'{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"rejected"}}\\n\'\n');
     chmodSync(command, 0o755);
@@ -255,7 +259,8 @@ test('Codex stderr login status is recognized on successful exit', () => {
       const raw = { agents: { codex: { use: 'codex', program: command } }, rules: [] };
       const platform = discoverPlatforms(raw, { catalog }).find(item => item.id === 'codex');
       assert.equal(platform.authStatus, expected);
-      assert.equal(sessionPlatforms(setupForRaw(raw), { catalog }).length, expected === 'authenticated' ? 1 : 0);
+      // #501：未登录是显式负向证据 → 禁用切换；证据不足（unknown）不再禁用，带警示可选。
+      assert.equal(sessionPlatforms(setupForRaw(raw), { catalog }).length, expected === 'unauthenticated' ? 0 : 1);
     }
   } finally {
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodexHome;

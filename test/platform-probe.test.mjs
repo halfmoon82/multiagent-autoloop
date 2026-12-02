@@ -1,0 +1,242 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { clearProbeCache, executableSearchDirs, probePlatform, resolveExecutable } from '../src/platform-probe.mjs';
+import { readPlatformModels, sessionPlatforms } from '../src/platform-models.mjs';
+import { discoverModelCatalog } from '../src/model-catalog.mjs';
+
+// Issue #501：平台可用性判定改实证探查。三个真机根因（Codex 自定义 provider、Claude 包装脚本、
+// WorkBuddy ACP 从不探查）都在 launchd 同构的极简 PATH 下复现；断言只看判定、证据与可选性，不启动模型。
+
+const lab = () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'platform-probe-'));
+  const env = { HOME: path.join(root, 'home'), PATH: '/usr/bin:/bin', CODEX_HOME: path.join(root, 'home', '.codex') };
+  mkdirSync(env.CODEX_HOME, { recursive: true });
+  clearProbeCache();
+  return { root, env };
+};
+const nodeScript = (file, body) => {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `#!${process.execPath}\n${body}\n`);
+  chmodSync(file, 0o755);
+  return file;
+};
+const shellScript = (file, body) => {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `#!/bin/sh\n${body}\n`);
+  chmodSync(file, 0o755);
+  return file;
+};
+const rulesConfig = (root, agents) => {
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents, rules: [] }));
+  return { root, rulesFile };
+};
+// 轻量 shell 夹具：整套测试并行跑时才不会因 node 冷启动逼近 5s 探查超时。
+const codexFixture = (file, { login = 'Not logged in' } = {}) => shellScript(file, `
+if [ "$1 $2" = "login status" ]; then printf '%s\\n' '${login}'; exit 0; fi
+if [ "$1" = "--version" ]; then printf 'codex-cli 9.9\\n'; exit 0; fi
+exit 2
+`);
+
+test('可执行文件解析：PATH 命中、fnm/官方安装目录回退、登记绝对路径、缺失', () => {
+  const { root, env } = lab();
+  try {
+    const bin = path.join(root, 'bin');
+    nodeScript(path.join(bin, 'fixture-cli'), 'process.exit(0)');
+    assert.deepEqual(resolveExecutable('fixture-cli', { ...env, PATH: bin }), { path: path.join(bin, 'fixture-cli'), source: 'PATH' });
+    assert.equal(resolveExecutable('fixture-cli', env), null, '极简 PATH 下同目录以外找不到');
+
+    const fnmBin = path.join(env.HOME, '.local', 'share', 'fnm', 'node-versions', 'v24.1.0', 'installation', 'bin');
+    nodeScript(path.join(fnmBin, 'fnm-cli'), 'process.exit(0)');
+    assert.deepEqual(resolveExecutable('fnm-cli', env), { path: path.join(fnmBin, 'fnm-cli'), source: 'fallback' });
+
+    const official = path.join(env.HOME, '.claude', 'local');
+    nodeScript(path.join(official, 'official-cli'), 'process.exit(0)');
+    assert.deepEqual(resolveExecutable('official-cli', env), { path: path.join(official, 'official-cli'), source: 'fallback' });
+
+    const absolute = nodeScript(path.join(root, 'abs-cli'), 'process.exit(0)');
+    assert.deepEqual(resolveExecutable(absolute, env), { path: absolute, source: 'command' });
+    assert.equal(resolveExecutable('/definitely/missing-cli-501', env), null);
+    assert.ok(executableSearchDirs(env).includes('/opt/homebrew/bin'));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Codex 自定义 model_provider（API key 鉴权）：极简 PATH 下回退解析 + provider 证据 → verified', async () => {
+  const { root, env } = lab();
+  try {
+    const codex = codexFixture(path.join(env.HOME, '.local', 'bin', 'codex'));
+    writeFileSync(path.join(env.CODEX_HOME, 'config.toml'),
+      'model = "k3.1-pro"\nmodel_provider = "kimi"\n\n[model_providers.kimi]\nname = "Kimi"\nbase_url = "http://127.0.0.1:15723/coding/v1"\n');
+    const result = await probePlatform({ use: 'codex' }, { env });
+    assert.equal(result.executablePath, codex, '回退目录解析到真实可执行文件');
+    assert.equal(result.authStatus, 'authenticated', '自定义 provider 不得因 login status 误报未登录');
+    assert.equal(result.verdict, 'verified');
+    const provider = result.evidence.find(item => item.source === 'config-provider');
+    assert.equal(provider?.outcome, 'positive');
+    assert.match(provider.detail, /kimi/);
+    assert.match(result.evidence.find(item => item.source === 'executable').detail, /回退/);
+    assert.equal(result.evidence.find(item => item.source === 'cli-status').outcome, 'negative', 'login status 的 Not logged in 如实记录但不作最终结论');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Claude 包装脚本 + fnm 回退：launchd 极简 PATH 下同 wrapper 同 env 探查 → verified', async () => {
+  const { root, env } = lab();
+  try {
+    const fnmBin = path.join(env.HOME, '.local', 'share', 'fnm', 'node-versions', 'v24.2.0', 'installation', 'bin');
+    const claude = shellScript(path.join(fnmBin, 'claude'), `
+[ "$PROBE_MARKER" = "probe-env" ] || exit 9
+if [ "$1 $2 $3" = "auth status --json" ]; then printf '{"loggedIn":true}\\n'; exit 0; fi
+if [ "$1" = "--version" ]; then printf '2.0.0 (Claude Code)\\n'; exit 0; fi
+exit 2
+`);
+    const marked = { ...env, PROBE_MARKER: 'probe-env' };
+
+    // 裸命令：极简 PATH 不含 fnm，靠常见安装位置回退解析
+    const bare = await probePlatform({ use: 'claude' }, { env: marked });
+    assert.equal(bare.executablePath, claude);
+    assert.equal(bare.verdict, 'verified');
+    assert.match(bare.evidence.find(item => item.source === 'executable').detail, /回退/);
+
+    // 包装脚本：与真实启动同一 wrapper、同一 env（缺 env 时包装脚本失败 → 不冒充已登录）
+    const wrapper = shellScript(path.join(root, 'bin', 'claude-wrapper'), `exec "${claude}" "$@"`);
+    const viaWrapper = await probePlatform({ use: 'claude', program: wrapper }, { env: marked });
+    assert.equal(viaWrapper.executablePath, wrapper);
+    assert.equal(viaWrapper.authStatus, 'authenticated');
+    assert.equal(viaWrapper.verdict, 'verified');
+    const withoutEnv = await probePlatform({ use: 'claude', program: wrapper }, { env: { ...env, PROBE_MARKER: 'other' } });
+    assert.notEqual(withoutEnv.verdict, 'verified', '探测不额外注入 env，必须与启动环境一致');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Claude 包装脚本进程起不来（command not found）判 broken，并给出负向证据', async () => {
+  const { root, env } = lab();
+  try {
+    const wrapper = shellScript(path.join(root, 'bin', 'broken-wrapper'), 'exec /nonexistent/claude-501-dir/claude "$@"');
+    const result = await probePlatform({ use: 'claude', program: wrapper }, { env });
+    assert.equal(result.verdict, 'broken');
+    const liveness = result.evidence.find(item => item.source === 'liveness');
+    assert.equal(liveness?.outcome, 'negative');
+    assert.match(liveness.detail, /无法启动|未找到/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Claude 显式未登录且无其他凭据 → unauthenticated/broken；输出不可识别 → unknown', async () => {
+  const { root, env } = lab();
+  try {
+    const claude = shellScript(path.join(env.HOME, '.local', 'bin', 'claude'), `
+if [ "$1 $2 $3" = "auth status --json" ]; then printf '{"loggedIn":false}\\n'; exit 1; fi
+exit 2
+`);
+    const out = await probePlatform({ use: 'claude' }, { env });
+    assert.equal(out.authStatus, 'unauthenticated');
+    assert.equal(out.verdict, 'broken');
+    assert.match(out.evidence.find(item => item.source === 'cli-status').detail, /未登录|loggedIn=false/);
+
+    writeFileSync(claude, '#!/bin/sh\nif [ "$1 $2 $3" = "auth status --json" ]; then printf \'mystery status\\n\'; exit 0; fi\nexit 2\n');
+    const unknown = await probePlatform({ use: 'claude' }, { env });
+    assert.equal(unknown.verdict, 'unknown');
+    assert.equal(unknown.authStatus, 'unknown');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('unknown 可选（带原因），broken 禁用（带修复提示）', () => {
+  const { root, env } = lab();
+  const prev = { HOME: process.env.HOME, PATH: process.env.PATH };
+  try {
+    const claude = shellScript(path.join(env.HOME, '.local', 'bin', 'claude'), `
+if [ "$1 $2 $3" = "auth status --json" ]; then printf 'mystery status\\n'; exit 0; fi
+exit 2
+`);
+    process.env.HOME = env.HOME;
+    process.env.PATH = env.PATH;
+    const config = rulesConfig(root, { claude: { use: 'claude', program: claude, access: 'edit' } });
+    const platform = readPlatformModels(config, { catalog: { claude: () => ['haiku'] } }).platforms.find(item => item.id === 'claude');
+    assert.equal(platform.availability, 'unknown');
+    assert.equal(platform.sessionSelectable, true, 'unknown 不再禁用切换');
+    assert.ok(platform.unavailableReason, 'unknown 必须带原因文案');
+    assert.ok(platform.evidence.some(item => item.source === 'cli-status'), '证据透出到平台数据');
+    assert.deepEqual(sessionPlatforms(config, { catalog: { claude: () => ['haiku'] } }).map(item => item.id), ['claude']);
+
+    const broken = shellScript(path.join(root, 'bin', 'broken-wrapper'), 'exec /nonexistent/claude-501-dir/claude "$@"');
+    const brokenConfig = rulesConfig(root, { claude: { use: 'claude', program: broken, access: 'edit' } });
+    const disabled = readPlatformModels(brokenConfig, { catalog: { claude: () => ['haiku'] } }).platforms.find(item => item.id === 'claude');
+    assert.equal(disabled.availability, 'unavailable');
+    assert.equal(disabled.sessionSelectable, false, 'broken 必须禁用切换');
+    assert.match(disabled.unavailableReason, /无法启动|未找到|安装/);
+    assert.deepEqual(sessionPlatforms(brokenConfig, { catalog: { claude: () => ['haiku'] } }), []);
+  } finally {
+    if (prev.HOME === undefined) delete process.env.HOME; else process.env.HOME = prev.HOME;
+    if (prev.PATH === undefined) delete process.env.PATH; else process.env.PATH = prev.PATH;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy/ACP：完成 initialize 握手 + 模型清单即正向证据 → verified（不再恒为未知）', async () => {
+  const { root, env } = lab();
+  const prev = { HOME: process.env.HOME, PATH: process.env.PATH };
+  try {
+    const acp = nodeScript(path.join(env.HOME, '.local', 'bin', 'codebuddy'), `
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  let request; try { request = JSON.parse(line); } catch { return; }
+  if (request.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1 } }) + '\\n');
+  else if (request.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { models: { currentModelId: 'hy4std', availableModels: [{ modelId: 'hy4std', name: 'Hy4 Std' }] } } }) + '\\n');
+});
+setInterval(() => {}, 1000);
+`);
+    const agent = { use: 'acp', command: [acp, '--acp'], access: 'edit' };
+    process.env.HOME = env.HOME;
+    process.env.PATH = env.PATH;
+    await discoverModelCatalog(agent);
+    const result = await probePlatform(agent, { env });
+    assert.equal(result.sessionAdapter, 'verified-acp');
+    assert.equal(result.authStatus, 'authenticated');
+    assert.equal(result.verdict, 'verified');
+    const sources = result.evidence.map(item => item.source);
+    assert.ok(sources.includes('acp-handshake'), '握手是证据');
+    assert.ok(sources.includes('acp-models'), '模型清单是证据');
+  } finally {
+    if (prev.HOME === undefined) delete process.env.HOME; else process.env.HOME = prev.HOME;
+    if (prev.PATH === undefined) delete process.env.PATH; else process.env.PATH = prev.PATH;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('探查结果带 TTL 缓存：窗口内复用，过期后重探', async () => {
+  const { root, env } = lab();
+  try {
+    const counter = path.join(root, 'calls.txt');
+    shellScript(path.join(env.HOME, '.local', 'bin', 'codex'), `
+printf x >> '${counter}'
+if [ "$1 $2" = "login status" ]; then printf 'Logged in using ChatGPT\\n'; exit 0; fi
+exit 2
+`);
+    const first = await probePlatform({ use: 'codex' }, { env, ttlMs: 60_000 });
+    const second = await probePlatform({ use: 'codex' }, { env, ttlMs: 60_000 });
+    assert.equal(second, first, 'TTL 内直接复用缓存对象');
+    assert.equal(readFileSync(counter, 'utf8'), 'x', '缓存窗口内不重复启动 CLI');
+    await probePlatform({ use: 'codex' }, { env, ttlMs: 0 });
+    assert.equal(readFileSync(counter, 'utf8'), 'xx', 'TTL 过期后重探');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('证据只记录 key 存在性，不读取、不落任何凭据值', async () => {
+  const { root, env } = lab();
+  try {
+    shellScript(path.join(env.HOME, '.local', 'bin', 'claude'), `
+if [ "$1 $2 $3" = "auth status --json" ]; then printf 'mystery status\\n'; exit 0; fi
+exit 2
+`);
+    const secret = 'sk-very-secret-501-value';
+    const result = await probePlatform({ use: 'claude' }, { env: { ...env, ANTHROPIC_API_KEY: secret } });
+    const envKey = result.evidence.find(item => item.source === 'env-key');
+    assert.equal(envKey?.outcome, 'positive');
+    assert.match(envKey.detail, /ANTHROPIC_API_KEY/);
+    assert.equal(result.authStatus, 'authenticated', '任一正向证据即 authenticated');
+    assert.equal(JSON.stringify(result).includes(secret), false, '凭据值不得进入探查结果');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

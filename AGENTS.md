@@ -33,6 +33,7 @@
 | `src/protected-push.mjs` | 文档级小修直推 main/master 的 git 证据核验（docs/** 与根 Markdown，fail closed） | 权限矩阵裁定、feature 分支推送放行 |
 | `src/models.mjs` | 本机模型标签的只读发现与默认文案 | 模型计费推断、凭证采集 |
 | `src/dag-tier.mjs` | DAG 节点成本优先分档（light/standard/heavy）、审阅与敏感节点底线、换打法升档、`platform-models.json` 开关只读与分档规则存在性检查 | 具体模型名、执行者映射（属 Hub 规则）、rules.json 写入 |
+| `src/platform-probe.mjs` | 平台可用性实证探查：可执行文件解析与常见安装位置回退、多源证据链（CLI 状态 / provider 段 / 凭据与 env key 存在性 / ACP 握手与模型清单）、三级判定（verified/broken/unknown）、结果 TTL 缓存 | 凭据采集与登录动作、改写目标平台配置、模型目录发现、规则写入 |
 | `src/platform-models.mjs` | 管理后台「平台与模型」：平台自动发现与可选模型只读发现、三档模型/工作分配/会话档位校验、在状态锁内原子生成分档执行者与规则（含备份）、写 `platform-models.json` 与 `detour-policy.json` defaults、会话启动模型 | 节点分档判定、频限绕行登记、会话沙箱护栏 |
 | `src/serial-progress.mjs` | 串行编排状态文件（`*-serial.json`）读取、项目映射与进度计算 | 编排状态写入、节点计划定义 |
 | `src/chain-closeout.mjs` | 串行链收口巡检（无模型）：完成链独占 cron 规则暂停（中台 pause）、链文件归档（`.done-<日期>` 后缀）、无限期暂停规则幽灵排队 run 的宽限取消与收口审计（`closeouts.jsonl`） | rules.json 编辑、编排状态写入、事件路由 |
