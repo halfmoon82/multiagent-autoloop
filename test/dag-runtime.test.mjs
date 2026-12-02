@@ -84,6 +84,19 @@ test('getRun 回执解析：纯文本 key=value 回执被解析为合法对象�
   assert.deepEqual(receipts[2], { malformed: true });
 });
 
+test('getRun 回执解析：中文分号等分隔符的纯文本回执也能逐字段解析（2026-12-02 review att2 被吞进 advanceId 事故）', async () => {
+  // 真实事故原文：worker 用全角分号连写，空格切分后整条被当成一个 token，
+  // advanceId 吞掉后续字段 → 有效回执被判 advance-id-mismatch，审阅通过却被取消。
+  const receipt = 'advanceId=r:a:review:1:2；runId=r；nodeId=a；role=review；generation=1；attempt=2；outcome=accepted；head=f6a8cef05bcdc0239765c4adb1cfb5701b98e6a1；tests=all-green';
+  const outcomes = [{ event: 1, runs: [{ run: 3, state: 'done', events: [{ type: 'dag.node.advance', detail: receipt }] }] }];
+  let i = 0; const { request } = recorder({ 'GET /v1/events/1': () => outcomes[i++] });
+  const { receipts } = await createHubAdapter({ config: {}, request }).getRun(1);
+  assert.deepEqual(receipts[0], {
+    advanceId: 'r:a:review:1:2', runId: 'r', nodeId: 'a', role: 'review', generation: 1, attempt: 2,
+    outcome: 'accepted', head: 'f6a8cef05bcdc0239765c4adb1cfb5701b98e6a1', tests: 'all-green',
+  });
+});
+
 test('getRun 回执解析：纯文本 advanceId 空值仍标记 malformed', async () => {
   const outcomes = [{ event: 1, runs: [{ run: 3, state: 'done', events: [{ type: 'dag.node.advance', detail: 'advanceId= runId=r outcome=done' }] }] }];
   let i = 0; const { request } = recorder({ 'GET /v1/events/1': () => outcomes[i++] });

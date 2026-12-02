@@ -79,13 +79,21 @@ function checkRules(home) {
     : pass(id, `rules.json 通过校验（${value.rules.length} 条规则）`);
 }
 
+// 与管理后台共用 platform-probe 的实证探查（#501）：先取模型清单再探查，ACP 的「握手 + 模型清单」证据才算完整。
 async function defaultPlatformProbe(id, { entry, agent, selected }) {
-  const { executable, authStatus, sessionAdapter } = await defaultProbeAsync({ ...agent, command: agent.command || [entry.executable] });
+  const target = { ...agent, command: agent.command || [entry.executable] };
   let models = null;
-  try { models = agent.use === 'codex' ? defaultCatalog.codex(agent) : (await discoverModelCatalog(agent))?.map(item => item.id) || null; } catch { /* Missing catalog remains unverified. */ }
+  try { models = agent.use === 'codex' ? defaultCatalog.codex(agent) : (await discoverModelCatalog(target))?.map(item => item.id) || null; } catch { /* Missing catalog remains unverified. */ }
+  const { executable, executablePath, authStatus, sessionAdapter, verdict, evidence } = await defaultProbeAsync(target);
   const configuredModel = defaultModelOf(agent);
   const adapter = entry.adapter === 'none' ? 'unsupported' : sessionAdapter;
-  return { executable, authStatus, adapter, models, modelCatalogComplete: agent.use === 'codex', configuredModel, selected };
+  return { executable, executablePath, authStatus, adapter, verdict, evidence, models, modelCatalogComplete: agent.use === 'codex', configuredModel, selected };
+}
+
+// 证据文案：doctor 与后台同源，直接把「依据哪条证据」写进结论。
+function evidenceBasis(result, sources = null) {
+  const items = (result.evidence || []).filter(item => !sources || sources.includes(item.source)).slice(0, 4);
+  return items.length ? `依据：${items.map(item => item.detail).join('；')}` : '';
 }
 
 async function checkSelectedPlatforms(home, options) {
@@ -114,10 +122,11 @@ async function checkSelectedPlatforms(home, options) {
     const executorId = template.id;
     const agent = agents[executorId];
     const result = await (options.platformProbe || defaultPlatformProbe)(id, { entry, agent, executorId, selected: item }) || {};
-    if (result.executable === false) { checks.push(fail(checkId, `${entry.name} 未安装或找不到命令`, `安装 ${entry.name} 并重新运行本机检查`)); continue; }
-    if (entry.adapter === 'acp' && result.adapter !== 'verified-acp') { checks.push(fail(checkId, `${entry.name} 的持续会话握手未验证`, '完成 ACP 连接验证后再将其作为会话平台')); continue; }
-    if (result.authStatus === 'unauthenticated') { checks.push(fail(checkId, `${entry.name} 尚未登录`, '在该 CLI 自带的登录流程中完成登录后重试')); continue; }
-    if (!result.authStatus || result.authStatus === 'unknown') { checks.push(pending(checkId, `${entry.name} 已发现；需本人在 CLI 中核实登录，暂不标为可用`)); continue; }
+    const basis = evidenceBasis(result);
+    if (result.executable === false) { checks.push(fail(checkId, `${entry.name} 未安装或找不到命令${basis ? `（${basis}）` : ''}`, `安装 ${entry.name} 或修复包装脚本后重新运行本机检查`)); continue; }
+    if (entry.adapter === 'acp' && result.adapter !== 'verified-acp') { checks.push(fail(checkId, `${entry.name} 的持续会话握手未验证${basis ? `（${basis}）` : ''}`, '完成 ACP 连接验证后再将其作为会话平台')); continue; }
+    if (result.authStatus === 'unauthenticated') { checks.push(fail(checkId, `${entry.name} 尚未登录${basis ? `（${basis}）` : ''}`, '在该 CLI 自带的登录流程中完成登录或配置 API key 后重试')); continue; }
+    if (!result.authStatus || result.authStatus === 'unknown') { checks.push(pending(checkId, `${entry.name} 证据不足，需本人在 CLI 中核实登录，暂不标为可用${basis ? `（${basis}）` : ''}`)); continue; }
     if (!Array.isArray(result.models) || !result.models.length) { checks.push(pending(checkId, `${entry.name} 的独立模型清单暂不可用，精确模型 ID 尚未核实`)); continue; }
     if (!model || (result.configuredModel && result.configuredModel !== model)) { checks.push(fail(checkId, `${entry.name} 的精确模型 ID 未配置或不匹配`, '保存与平台模型清单一致的精确模型 ID')); continue; }
     if (!result.models.includes(model)) {

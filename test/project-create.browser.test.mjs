@@ -63,12 +63,13 @@ test('新建项目：打开面板 → 输入 → 实时预览 → 创建 → 就
   assert.match(await page.locator('#project-create-ok').innerText(), /创建成功.*fresh-tool/);
   assert.ok(existsSync(path.join(projectsRoot, 'fresh-tool', '.git')));
   assert.ok(existsSync(path.join(remotes, 'fresh-tool.git')));
-  // 就地插入下拉并选中（单次 evaluate，避开 2 秒整块重建）
-  await page.waitForFunction(() => { const select = document.getElementById('project-filter'); return select.value === 'fresh-tool' && [...select.options].some(option => option.value === 'fresh-tool'); });
+  // 就地插入下拉并选中（单次 evaluate，避开 2 秒整块重建）。筛选值是项目规范路径（#460 起同名项目靠路径区分），显示文本才是项目名。
+  const freshPath = path.join(projectsRoot, 'fresh-tool');
+  await page.waitForFunction(expected => { const select = document.getElementById('project-filter'); return select.value === expected && [...select.options].some(option => option.value === expected && option.textContent === 'fresh-tool'); }, freshPath);
   // 成功后面板自动关闭，再次刷新轮询后选中仍保持
   await page.waitForFunction(() => !document.getElementById('project-create-dialog').open, null, { timeout: 5000 });
   await page.waitForTimeout(2500);
-  assert.equal(await page.evaluate(() => document.getElementById('project-filter').value), 'fresh-tool');
+  assert.equal(await page.evaluate(() => document.getElementById('project-filter').value), freshPath);
 
   // 同名：就地提示，不产生半截目录
   await page.locator('#new-project-entry').click();
@@ -90,7 +91,8 @@ test('新建项目：打开面板 → 输入 → 实时预览 → 创建 → 就
   await page.locator('#project-create-retry').click();
   await page.locator('#project-create-ok').waitFor({ state: 'visible' });
   assert.ok(existsSync(path.join(remotes, 'remote-later.git')));
-  await page.waitForFunction(() => document.getElementById('project-filter').value === 'remote-later');
+  const remoteLaterPath = path.join(projectsRoot, 'remote-later');
+  await page.waitForFunction(expected => document.getElementById('project-filter').value === expected, remoteLaterPath);
 
   // 页面里的项目名只以文本渲染：名称校验保证无法注入标记
   assert.deepEqual(errors, []);

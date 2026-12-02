@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { runDoctor, formatReport, UPSTREAM_URL } from '../src/doctor.mjs';
 import { readPlatformModels } from '../src/platform-models.mjs';
-import { listen, close } from './helpers.mjs';
+import { listen, close, fixtureProbe } from './helpers.mjs';
 
 const RULES = { agents: { a: { name: 'A' } }, rules: [{ name: 'r', when: { cron: '* * * * *' }, to: 'a', cwd: '/tmp', prompt: 'x' }] };
 
@@ -171,25 +171,22 @@ for (const scenario of [
     const home = makeHome();
     const previousHome = process.env.HOME;
     const cli = path.join(home, 'codex');
-    const calls = path.join(home, 'cli-calls');
     const { commandArgs, ...agent } = scenario.agent;
     try {
       process.env.HOME = home;
       mkdirSync(path.join(home, '.codex'));
       if (!scenario.noConfiguredModel) writeFileSync(path.join(home, '.codex', 'config.toml'), `model = "${scenario.configured || 'catalog-model'}"\n`);
       if (!scenario.noCatalog) writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify({ models: [{ slug: 'catalog-model' }, { slug: 'other-model' }] }));
-      writeFileSync(cli, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/cli-calls"\n[ "$1 $2" = "login status" ] || exit 2\nprintf "Logged in using ChatGPT\\n" >&2\n');
-      chmodSync(cli, 0o755);
+      // 不落任何可执行假 CLI：模型/argv 解析走生产函数，探测用假探测，单测不依赖机器探测（见 helpers.fixtureProbe）。
       writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: scenario.selected || 'catalog-model' }] }));
       writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { codex: {
         use: 'codex', ...agent, ...(commandArgs ? { command: [cli, ...commandArgs] } : { program: cli }),
       } }, rules: [] }));
-      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
+      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok'), platformProbe: fixtureProbe() });
       assert.equal(byId(report)['selected-platform-codex'].status, scenario.want, formatReport(report));
       if (scenario.noConfiguredModel) assert.doesNotMatch(byId(report)['selected-platform-codex'].detail, /精确模型 ID 已核实/);
       assert.equal(report.ok, scenario.want === 'pass');
       assert.equal(report.exitCode, scenario.want === 'pass' ? 0 : 1);
-      assert.equal(readFileSync(calls, 'utf8'), 'login status\n', 'only native authentication may invoke the CLI');
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;
@@ -209,20 +206,15 @@ for (const scenario of [
     const home = makeHome();
     const cli = path.join(home, 'claude');
     try {
-      writeFileSync(cli, `#!/bin/sh\nprintf "%s\\n" "$*" >> '${home}/cli-calls'\n[ "$1 $2 $3" = "auth status --json" ] || exit 2\nprintf '{"loggedIn":true}\\n'\n`);
-      chmodSync(cli, 0o755);
       writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'claude', model }] }));
       writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { claude: { use: 'claude', program: cli, model: scenario.configured || model } }, rules: [] }));
+      // 假探测只提供独立清单（别名或精确版本）；不启动 CLI，避免测试随机器探测抖动。
+      const catalog = scenario.exactCatalog ? [model] : ['sonnet'];
       const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok'),
-        ...(scenario.exactCatalog ? { platformProbe: () => ({ executable: true, authStatus: 'authenticated', adapter: 'native', models: [model], configuredModel: scenario.configured || model }) } : {}),
+        platformProbe: fixtureProbe({ models: catalog, modelCatalogComplete: Boolean(scenario.exactCatalog) }),
       });
       assert.equal(byId(report)['selected-platform-claude'].status, scenario.want, formatReport(report));
       assert.equal(report.exitCode, scenario.want === 'pass' ? 0 : 1);
-      if (!scenario.exactCatalog) {
-        const calls = readFileSync(path.join(home, 'cli-calls'), 'utf8').trim().split('\n');
-        assert.ok(calls.includes('auth status --json'));
-        assert.ok(calls.every(call => call === 'auth status --json' || call.includes('--input-format stream-json')), 'only authentication and bounded metadata sessions may invoke the CLI');
-      }
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
 }
@@ -241,8 +233,6 @@ for (const scenario of [
       process.env.HOME = home;
       mkdirSync(path.join(home, '.codex'));
       writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify(['model-a', 'model-b', 'model-c']));
-      writeFileSync(cli, '#!/bin/sh\n[ "$1 $2" = "login status" ] || exit 2\nprintf "Logged in using ChatGPT\\n" >&2\n');
-      chmodSync(cli, 0o755);
       const agent = (model, access) => ({ use: 'codex', program: cli, access, model });
       writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: {
         codex: agent('model-a', 'read'),
@@ -259,7 +249,9 @@ for (const scenario of [
       const config = { root: home, rulesFile: path.join(home, 'rules.json') };
       const ui = readPlatformModels(config, { catalog: {}, probe: () => ({}) }).platforms.find(p => p.use === 'codex');
       assert.equal(ui.id, scenario.executor || 'codex-full');
-      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
+      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok'),
+        platformProbe: fixtureProbe({ models: ['model-a', 'model-b', 'model-c'] }),
+      });
       assert.equal(byId(report)['selected-platform-codex'].status, scenario.want, formatReport(report));
       assert.equal(report.exitCode, scenario.want === 'pass' ? 0 : 1);
     } finally {
@@ -269,6 +261,44 @@ for (const scenario of [
     }
   });
 }
+
+test('doctor 真实探测只调用原生登录状态（模型清单读取不得发起模型调用）', async () => {
+  const home = makeHome();
+  const previousPath = process.env.PATH;
+  const previousHome = process.env.HOME;
+  const bin = path.join(home, 'bin');
+  mkdirSync(bin);
+  const writeCli = (name, body) => {
+    const file = path.join(bin, name);
+    writeFileSync(file, `#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/probe-calls"\n${body}\n`);
+    chmodSync(file, 0o755);
+    return file;
+  };
+  try {
+    process.env.PATH = bin;
+    process.env.HOME = home;
+    writeCli('codex', '[ "$1 $2" = "login status" ] || exit 2\nprintf "Logged in using ChatGPT\\n" >&2');
+    writeCli('claude', '[ "$1 $2 $3" = "auth status --json" ] || exit 2\nprintf \'{"loggedIn":true}\\n\'');
+    mkdirSync(path.join(home, '.codex'));
+    writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify({ models: [{ slug: 'codex-exact' }] }));
+    writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: 'codex-exact' }, { id: 'claude', model: 'sonnet' }] }));
+    writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { codex: { use: 'codex', model: 'codex-exact' }, claude: { use: 'claude', model: 'sonnet' } }, rules: [] }));
+    const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
+    assert.equal(byId(report)['selected-platform-codex'].status, 'pass', formatReport(report));
+    assert.equal(byId(report)['selected-platform-claude'].status, 'pending', formatReport(report));
+    const calls = readFileSync(path.join(home, 'probe-calls'), 'utf8').trim().split('\n');
+    assert.ok(calls.includes('login status'));
+    assert.ok(calls.includes('auth status --json'));
+    assert.ok(calls.every(call => call === 'login status' || call === 'auth status --json' || call.includes('--input-format stream-json')),
+      `只允许登录状态与有界元数据会话，实际：${calls.join(' | ')}`);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('push acceptance preserves completed P1-P4 prerequisites', () => {
   const text = readFileSync(new URL('../docs/2026-11-29-app-system-push-device-acceptance.md', import.meta.url), 'utf8');

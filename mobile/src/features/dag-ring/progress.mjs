@@ -156,7 +156,10 @@ export function buildAggregatedDagRingView(view) {
     subtitle: `${planId || runId} · ${nodes.length} 个节点 · 第 ${Number(extra.currentWave) || 0}/${Number(extra.totalWaves) || 0} 波${createdAt && formatDateTime(createdAt) ? ` · 创建于 ${formatDateTime(createdAt)}` : ''}`,
     percent: Math.round(Number(source.percent) || 0),
     segmentNote: '颜色 = 波次 · 深浅 = 完成度',
-    nodes, currentId: text(object(extra.current).id), createdAt,
+    // 并行 DAG 没有单一「当前节点」（多条分支同时在跑），默认选中一律交给 defaultNodeId 的共用优先级：
+    // 在途 → 阻塞/等待人工决策 → 等待到期 → 未开始（#471 口径）。服务端 extra.current 取「首个非完成节点」，
+    // 在「未开始 在前、等待态 在后」的 run 上会把未开始冒充当前节点，主人就又看到「未开始」——不采信。
+    nodes, currentId: '', createdAt,
     usageText: `本次运行 · ${UNKNOWN_USAGE}`, capacityNote: '', emptyReason: '',
   };
 }

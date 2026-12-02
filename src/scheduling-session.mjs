@@ -21,6 +21,7 @@ import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
+import { isCloseoutNudge, isCloseoutReport } from './session-closeout.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
@@ -879,6 +880,8 @@ export class SchedulingSessionManager {
     record.status = 'unknown';
     record.turnStartedAt = this.now().toISOString();
     record.stopReason = null;
+    // 收口催办触发的这一轮：回复若带【收口汇报】段，按收口汇报入转录（不推送）。
+    record.closeoutRound = isCloseoutNudge(message);
     this.#pushMessage(record, 'user', message);
     // 队列项各成一条 Hub 事件；投递失败则留回队首，不丢消息。
     while (record.queue.length) {
@@ -1338,6 +1341,14 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     this.#persist(record);
   }
 
+  // 本轮回复入转录：收口催办（【会话收口自检】）触发的这一轮，若回复带【收口汇报】段，按 closeout 角色落转录——
+  // 会话新回复推送只认 agent 角色，收口汇报因此不推送（spec §1 口径：只写转录不推送）；其余回复照旧按 agent。
+  #pushReply(record, text) {
+    const report = record.closeoutRound === true && isCloseoutReport(text);
+    record.closeoutRound = false;
+    this.#pushMessage(record, report ? 'closeout' : 'agent', text);
+  }
+
   #persist(record) {
     if (!this.archive) return;
     this.archive.save({
@@ -1429,7 +1440,7 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       const reply = full || (run.summary ? String(run.summary) : '');
       if (reply) {
         record.hub.summaryEventId = Number(eventId);
-        this.#pushMessage(record, 'agent', reply);
+        this.#pushReply(record, reply);
       }
     }
     // 本轮执行者：/v1/events 不带 agent，刚结束的轮次在 /v1/state 当前页里找。找不到（读失败、已翻页）就清空，
@@ -1460,6 +1471,8 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
   #runTurn(record, text, extraBlocks = []) {
     // Each attempt clears old green before a prompt can fail or the process can disappear.
     if (record.runtimeValidation) record.runtimeValidation = beginRuntimeValidation(record.runtimeValidation, this.now());
+    // 收口催办触发的这一轮：回复若带【收口汇报】段，按收口汇报入转录（不推送）。
+    record.closeoutRound = isCloseoutNudge(text);
     record.liveText = '';
     record.activity = '';
     record.turnStartedAt = this.now().toISOString();
@@ -1496,7 +1509,7 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       } else {
         record.status = 'idle';
         record.stopReason = error ? 'interrupted' : stopReason;
-        if (reply && !interrupted) this.#pushMessage(record, 'agent', reply);
+        if (reply && !interrupted) this.#pushReply(record, reply);
       }
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
