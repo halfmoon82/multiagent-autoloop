@@ -161,6 +161,13 @@ export class ShellState {
 
 // 断线重连只对可自愈的临时错误排重试。地址非法/不安全是永久配置错误，自动重试只会空转；
 // 授权失效（needsBind）、未绑定或离线态也都不排重试，由用户改地址/重绑与 online 事件接手。
+// 连接态从失败态（error/offline）真正回到 online：各页要重取数据，否则界面停在失败时的旧画面，
+// 只能杀 App 重来（2026-12-02 主人真机反馈：控制台间歇冻结后下拉刷新拉不回数据）。
+// 启动时的 connecting→online 不算，避免首屏重复取数。
+export function reloadAfterReconnect(previous, next) {
+  return next === 'online' && (previous === 'error' || previous === 'offline');
+}
+
 export function shouldAutoRetry(error, state) {
   if (error instanceof MobileShellError && (error.code === 'INVALID_BASE' || error.code === 'INSECURE_BASE')) return false;
   if (state.needsBind) return false;
@@ -668,6 +675,11 @@ export function createReconnectController({
   let inFlight = null;
   let stopped = false;
   let nextDelayMs = null;
+  // 最近一次「已结算」的连接态：探测成功/失败或明确离线时更新。
+  // 重载判定必须比它而不是 state.connection —— attempt() 先 retry() 把状态改成 connecting，
+  // 探测内部又 connectSuccess() 改回 online，直接比 connection 永远看不到 error/offline→online
+  // （2026-12-02 返工：旧写法让退避重连/心跳恢复/回前台/立即重试成功后各页都不重取数据）。
+  let settled = null;
 
   const clearRetry = () => { if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; } nextDelayMs = null; };
   const clearHeartbeat = () => { if (heartbeatTimer !== null) { clearTimer(heartbeatTimer); heartbeatTimer = null; } };
@@ -696,14 +708,16 @@ export function createReconnectController({
       clearRetry();
       clearHeartbeat();
       const wasUnreachable = state.unreachable;
+      const settledBefore = settled;
       // 心跳只在已在线时静默探测，不把状态条闪成「正在连接」。
       const delay = heartbeat && state.connection === 'online' ? null : state.retry();
-      if (delay !== null) onChange();
+      if (delay !== null) onChange(settledBefore, state.connection);
       inFlight = (async () => {
         try {
           await probe();
           if (state.connection !== 'online') state.connectSuccess();
-          onChange();
+          settled = 'online';
+          onChange(settledBefore, settled);
           if (wasUnreachable) resumePage(); // 恢复后回到原来的页面，不停留在错误页
           scheduleHeartbeat();
           return true;
@@ -713,7 +727,8 @@ export function createReconnectController({
             if (state.retryAttempt >= unreachableAfter) state.unreachable = true;
             scheduleRetry(delay ?? state.nextRetryDelay());
           }
-          onChange();
+          settled = state.connection;
+          onChange(settledBefore, settled);
           return false;
         } finally {
           inFlight = null;
@@ -734,8 +749,10 @@ export function createReconnectController({
     onOffline() {
       if (stopped) return;
       clearHeartbeat();
+      const previous = settled;
       state.networkLost();
-      onChange();
+      settled = 'offline';
+      onChange(previous, settled);
       if (active()) scheduleRetry(state.nextRetryDelay());
     },
     onOnline() {
