@@ -789,8 +789,8 @@ export function mount(ctx) {
         archive, projectUsage,
       };
       renderCurrent();
-      // 数据加载完成（含答卡后的 reload）后校准一次桌面角标；节流避免各页并发刷新放大请求。
-      void ctx.hooks?.notify?.refresh?.();
+      // 数据加载完成（含答卡后的 reload）后强制校准一次桌面角标，避免首轮连接竞态被节流跳过。
+      void ctx.hooks?.notify?.refresh?.({ force: true });
       for (const banner of banners) banner.clear();
     } catch (error) {
       const message = `读取失败：${error?.message || error}（点「重试」再试）`;
