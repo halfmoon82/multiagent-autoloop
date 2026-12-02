@@ -10,9 +10,13 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { makeRepo, sh } from './helpers-git.mjs';
 import {
-  CHECK_WINDOW_MS, MAX_MESSAGE_CHARS, buildCloseoutMessage, checkLedgerGaps, checkMergedWorktrees, checkUnpushedCommits,
-  closeoutItemId, createSessionCloseoutScanner, trackSessionTransitions,
+  CHECK_WINDOW_MS, CLOSEOUT_MARKER, CLOSEOUT_REPORT_MARKER, MAX_MESSAGE_CHARS, MAX_NUDGES, NUDGE_FILE, RENUDGE_INTERVAL_MS,
+  buildCloseoutMessage, buildEscalationEvent, checkLedgerGaps, checkMergedWorktrees, checkUnpushedCommits,
+  closeoutItemId, createSessionCloseoutScanner, decideCloseoutAction, isCloseoutNudge, isCloseoutReport, trackSessionTransitions,
 } from '../src/session-closeout.mjs';
+import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
+import { HubSchedulingSessionAdapter } from '../src/hub-scheduling-session.mjs';
+import { buildSessionReplyNotification } from '../mobile/src/features/notifications/contract.mjs';
 
 const SID = '11111111-2222-4333-8444-555555555555';
 const T0 = Date.parse('2026-12-02T10:00:00Z');
@@ -219,7 +223,7 @@ test('端到端：真实仓本地提交不 push → 责任会话收到含提交�
   assert.match(sent[0].text, new RegExp(sha.slice(0, 7)));
   await scanner.scan();
   assert.equal(sent.length, 1);
-  assert.ok(JSON.parse(readFileSync(path.join(root, 'session-closeout-sent.json'), 'utf8')).sent.length >= 1);
+  assert.ok(JSON.parse(readFileSync(path.join(root, NUDGE_FILE), 'utf8')).items.some(item => item.nudges === 1), '催办计数落盘');
 });
 
 test('台账缺条目：会话开始后合并的 PR 没有 fix-ledger 条目才列；按 source.pr / id 尾号 / #号匹配', () => {
@@ -250,8 +254,157 @@ test('催办文案：列机器证据与自检清单，超长截断到会话消�
   assert.match(buildCloseoutMessage(session(), [{ kind: 'unpushed', key: 'main:abc', evidence: 'main 领先上游 1 个提交：abc1234' }]), /git push/);
 });
 
-const SCRIPT = fileURLToPath(new URL('../scripts/session-closeout-scan.mjs', import.meta.url));
-const listen = handler => new Promise(resolve => { const server = createServer(handler); server.listen(0, '127.0.0.1', () => resolve(server)); });
+test('收口自检清单：按项给自愈步骤 + 汇报段标记（只写转录不推送），第 2 次提醒带升级预告', () => {
+  const items = [
+    { kind: 'unpushed', key: 'main:abc', evidence: '分支 main 领先上游 1 个提交（origin/main），最新 abc1234 add a' },
+    { kind: 'worktree', key: 'feat/x:/w', evidence: 'worktree .worktrees/x（分支 feat/x）已随 PR #9 合并，未回收' },
+    { kind: 'ledger', key: 'pr-9', evidence: 'PR #9「x」已合并，docs/fix-ledger.jsonl 无对应条目' },
+  ];
+  const text = buildCloseoutMessage(session(), items, { nudge: 1 });
+  assert.ok(text.startsWith(CLOSEOUT_MARKER), '催办消息以自检标记开头，会话管理器据此识别');
+  assert.match(text, /git push/);
+  assert.match(text, /git worktree remove/);
+  assert.match(text, /fix-ledger\.jsonl/);
+  assert.ok(text.includes(CLOSEOUT_REPORT_MARKER), '汇报段标记');
+  assert.match(text, /只写进本会话转录/);
+  assert.equal(isCloseoutNudge(text), true);
+  assert.equal(isCloseoutNudge('普通消息'), false);
+  const second = buildCloseoutMessage(session(), items, { nudge: 2 });
+  assert.match(second, /第 2 次提醒/);
+  assert.match(second, /升级主人卡片/);
+});
+
+test('催办计数：第 1、2 次催办，催满后升级；间隔内/已升级不重复催', () => {
+  const t0 = T0;
+  assert.equal(decideCloseoutAction(null, { now: t0 }), 'nudge', '首次发现即催');
+  const first = { nudges: 1, lastAt: t0, escalatedAt: null };
+  assert.equal(decideCloseoutAction(first, { now: t0 + RENUDGE_INTERVAL_MS - 1 }), 'skip', '间隔内不重复催');
+  assert.equal(decideCloseoutAction(first, { now: t0 + RENUDGE_INTERVAL_MS }), 'nudge', '间隔后可再催一次');
+  const second = { nudges: MAX_NUDGES, lastAt: t0, escalatedAt: null };
+  assert.equal(decideCloseoutAction(second, { now: t0 + RENUDGE_INTERVAL_MS }), 'escalate', '催满 2 次仍未收口即升级');
+  assert.equal(decideCloseoutAction({ ...second, escalatedAt: t0 }, { now: t0 + 10 * RENUDGE_INTERVAL_MS }), 'skip', '已升级不再重复');
+});
+
+test('升级事件：机器证据 + 发卡口径，走现有调度消息通道', () => {
+  const items = [{ kind: 'worktree', key: 'feat/x:/w', evidence: 'worktree .worktrees/x（分支 feat/x）已随 PR #9 合并，未回收' }];
+  const event = buildEscalationEvent(session(), items, { now: T0 });
+  assert.equal(event.type, 'scheduling.message');
+  assert.match(event.subject, /^scheduling:session-closeout:/);
+  const detail = JSON.parse(event.detail);
+  assert.equal(detail.kind, 'session.closeout.escalate');
+  assert.equal(detail.sessionId, SID);
+  assert.match(detail.text, /PR #9/);
+  assert.match(detail.text, /升级/);
+  assert.match(detail.text, /卡片/);
+  assert.equal(buildEscalationEvent(session(), items, { now: T0 }).id, event.id, '同一批事项事件 ID 稳定（中台按 ID 去重）');
+});
+
+test('端到端：同一事项催 2 次仍未收口 → 投升级事件；已升级不重复；催办计数落盘重启不重催', async () => {
+  const item = { kind: 'unpushed', key: 'main:abc', evidence: '分支 main 领先上游 1 个提交（origin/main），最新 abc1234 add a' };
+  const f = fakeScanner({ collectItems: async () => [item] });
+  await f.scanner.scan(); // 基线：只记忙闲，不催
+  f.setSessions([session()]); f.clock.t += 60_000;
+  const r1 = await f.scanner.scan();
+  assert.deepEqual(r1.woken, [SID]);
+  assert.deepEqual(r1.escalated, []);
+  assert.equal(f.sent.length, 1);
+  f.clock.t += 60_000;
+  await f.scanner.scan();
+  assert.equal(f.sent.length, 1, '间隔内不重复催');
+  f.clock.t += RENUDGE_INTERVAL_MS - 60_000;
+  const r3 = await f.scanner.scan();
+  assert.equal(f.sent.length, 2, '第 2 次提醒');
+  assert.match(f.sent[1].text, /第 2 次提醒/);
+  assert.deepEqual(r3.escalated, [], '第 2 次催办还不升级');
+  f.clock.t += RENUDGE_INTERVAL_MS;
+  const r4 = await f.scanner.scan();
+  assert.deepEqual(r4.escalated, [SID], '催满 2 次仍未收口即升级');
+  assert.equal(f.sent.length, 2, '升级不再重复催办');
+  const escalation = f.posted.find(event => event.type === 'scheduling.message');
+  assert.ok(escalation, '升级走现有调度消息通道，由调度会话发卡');
+  assert.match(JSON.parse(escalation.detail).text, /abc1234/);
+  assert.equal(f.posted.filter(event => event.type === 'session.closeout').length, 2, '两次催办各留一条审计');
+  // 计数落盘：重启（同一运行目录、同一批事项）后不重复催办、不重复升级。
+  f.clock.t += 60_000;
+  const again = createSessionCloseoutScanner({
+    root: f.root, now: () => f.clock.t, log: () => {}, listSessions: async () => [session()],
+    sendMessage: async (id, text) => f.sent.push({ id, text }), postEvent: async event => f.posted.push(event), collectItems: async () => [item],
+  });
+  const r5 = await again.scan();
+  assert.deepEqual(r5.escalated, [], '已升级的事项重启后不再重复升级');
+  assert.equal(f.sent.length, 2);
+  assert.ok(JSON.parse(readFileSync(path.join(f.root, NUDGE_FILE), 'utf8')).items.some(entry => entry.escalatedAt));
+});
+
+// ---- 会话管理器：收口催办这一轮的汇报只写转录、不推送（spec §1 汇报口径）----
+const HUB_CONFIG = { hubUrl: 'http://127.0.0.1:9', ownerKey: 'owner-key', sourceKey: 'source-key' };
+
+// 第一次对账仍在跑（首轮无回显），第二次对账才回结论：只有收口催办这一轮产生回复。
+function fakeSessionHub(reply) {
+  let eventId = 5000;
+  let reads = 0;
+  return {
+    async postEvent() { return { event: eventId++, duplicate: false, routed: true, paused: false }; },
+    async readEvent(config, id) {
+      reads += 1;
+      const done = reads >= 2;
+      return { event: id, routed: true, paused: false, runs: [{ run: 1, rule: '调度会话执行', state: done ? 'done' : 'running', attempts: 1, error: null, finishedAt: done ? 'x' : null, summary: done ? reply : '', events: [] }] };
+    },
+    async readState() { return { cards: [], lines: [], runs: [] }; },
+    async cancelRun() { return {}; },
+  };
+}
+
+async function hubManager(reply) {
+  const home = mkdtempSync(path.join(tmpdir(), 'closeout-hub-'));
+  const manager = new SchedulingSessionManager({
+    cwd: '/x', adapterPath: '/a.js', spawnFn: () => { throw new Error('收口巡检不派私有进程'); },
+    hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: fakeSessionHub(reply) }),
+    archiveRoot: home,
+  });
+  return { manager, home };
+}
+
+test('收口催办这一轮的【收口汇报】只写转录、不推送；普通回复照旧推送', async () => {
+  const report = `已逐项处理。\n\n${CLOSEOUT_REPORT_MARKER}\n- 未推送提交：已 git push origin feat/x\n- 台账：不需要登记（PR #9 只是文档修正）`;
+  const a = await hubManager(report);
+  const started = await a.manager.start({ project: 'demo', prompt: '首轮' });
+  await a.manager.send(started.id, buildCloseoutMessage(session({ project: 'demo' }), [{ kind: 'unpushed', key: 'feat/x:abc', evidence: '分支 feat/x 领先上游 1 个提交' }]));
+  const view = a.manager.list().find(item => item.id === started.id);
+  const last = view.messages.at(-1);
+  assert.equal(view.messages[0].role, 'user');
+  assert.equal(view.messages[1].role, 'user', '催办消息本身是会话消息');
+  assert.match(view.messages[1].text, /会话收口自检/);
+  assert.equal(view.messages.filter(message => message.role === 'agent').length, 0, '首轮结论未回显，转录里只有收口汇报');
+  assert.equal(last.role, 'closeout', '收口汇报按 closeout 角色落转录');
+  assert.match(last.text, /已 git push/);
+  assert.equal(buildSessionReplyNotification(view), null, '收口汇报不产生「会话新回复」推送');
+
+  const b = await hubManager('这一轮普通结论');
+  const normal = await b.manager.start({ project: 'demo', prompt: '首轮' });
+  await b.manager.send(normal.id, '看一下当前调度');
+  const normalView = b.manager.list().find(item => item.id === normal.id);
+  assert.equal(normalView.messages.at(-1).role, 'agent', '普通回复仍按 agent 角色（会推送）');
+  assert.ok(buildSessionReplyNotification(normalView), '普通回复照旧有推送描述');
+});
+
+test('收口催办这一轮回复没带【收口汇报】段时照常按 agent 推送（不吞正常回复）', async () => {
+  const { manager } = await hubManager('我先看看再说');
+  const started = await manager.start({ project: 'demo', prompt: '首轮' });
+  await manager.send(started.id, buildCloseoutMessage(session({ project: 'demo' }), [{ kind: 'ledger', key: 'pr-9', evidence: 'PR #9 已合并，台账无条目' }]));
+  const view = manager.list().find(item => item.id === started.id);
+  assert.equal(view.messages.at(-1).role, 'agent');
+  assert.ok(buildSessionReplyNotification(view));
+});
+
+test('收口标记识别：普通消息不算催办，汇报段标记可跨内容识别', () => {
+  assert.equal(isCloseoutNudge('请看一下这个'), false);
+  assert.equal(isCloseoutNudge(`${CLOSEOUT_MARKER}正文`), true);
+  assert.equal(isCloseoutReport('【收口汇报】已处理'), true);
+  assert.equal(isCloseoutReport('随便一段'), false);
+});
+
+const SCRIPT = fileURLToPath(new URL('../scripts/session-closeout-scan.mjs', import.meta.url));const listen = handler => new Promise(resolve => { const server = createServer(handler); server.listen(0, '127.0.0.1', () => resolve(server)); });
 const readBody = req => new Promise(resolve => { let s = ''; req.on('data', c => { s += c; }); req.on('end', () => resolve(s ? JSON.parse(s) : null)); });
 
 test('CLI：经控制台会话 API 直达唤醒、经中台 /v1/events 投 session.closeout；重复运行不重复催；退出码 0', async () => {
