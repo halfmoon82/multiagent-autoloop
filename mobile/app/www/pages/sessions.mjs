@@ -304,6 +304,16 @@ export function mount(ctx) {
   const cardNoticeEl = node('p', { className: 'hint', attrs: { role: 'status', 'data-card-handled-notice': '', hidden: '' } });
   // 消息区：详情页 flex 列中唯一的滚动区（flex:1; min-height:0; overflow:auto），顶部与输入栏不随消息流滚走。
   const messageWindow = node('div', { className: 'sessions-message-window' });
+  // 运行状态行（app-run-status）：与网页「Agent 正在响应」同源同义——同一响应里的
+  // busy/status、turnStartedAt（已运行时长）、activity（工具调用带标题）。
+  // 固定节点、只改文本：每秒轮询刷新时长（忙时 1 秒一拍），不重建按钮或消息。
+  // 点位沿用全局现成样式（.row 换行、.status-pill 圆角标签、.sessions-detail-meta 小字），窄屏自动折行。
+  const runStatusPill = node('span', { className: 'status-pill sessions-run-pill' });
+  const runStatusActivity = node('span', { className: 'sessions-detail-meta sessions-run-activity', attrs: { hidden: '' } });
+  const runStatusElapsed = node('span', { className: 'sessions-detail-meta sessions-run-elapsed', attrs: { hidden: '' } });
+  const runStatus = node('div', { className: 'row sessions-run-status', attrs: { role: 'status', 'data-run-status': 'idle', hidden: '' } }, [
+    runStatusPill, runStatusActivity, runStatusElapsed,
+  ]);
   const backBottom = node('button', { type: 'button', className: 'sessions-back-bottom', text: '回到底部 ↓', attrs: { hidden: '' } });
   const composerInput = node('textarea', {
     className: 'sessions-composer-input',
@@ -792,6 +802,7 @@ export function mount(ctx) {
   function renderDetailMeta(session) {
     detailMeta.textContent = [session?.kindLabel, session?.platformLabel || session?.agent, session?.model, session?.statusLabel].filter(Boolean).join(' · ');
     detailContext.textContent = `项目 ${session?.projectLabel || '未识别'} · 会话上下文`;
+    renderRunStatus(session);
     const queue = Array.isArray(session?.queue) ? session.queue : [];
     queueToggle.textContent = `排队消息 ${queue.length}`;
     queueToggle.setAttribute('aria-expanded', String(!queuePanel.hidden));
@@ -806,6 +817,32 @@ export function mount(ctx) {
       return chip;
     }));
     renderQueuePanel(session);
+  }
+
+  // 运行状态行：忙时「正在运行 / 最近活动（工具调用带标题）/ 已运行时长」，空闲整行隐藏。
+  // 只改文本与 hidden，不清空节点——整块重渲染消息不会把这一行摘掉（见 renderMessages）。
+  function renderRunStatus(session) {
+    const view = smodel?.buildRunStatus ? smodel.buildRunStatus(session) : null;
+    if (!view || view.state !== 'busy') {
+      runStatus.hidden = true;
+      runStatus.setAttribute('data-run-status', 'idle');
+      runStatusPill.textContent = '';
+      runStatusActivity.hidden = true;
+      runStatusActivity.textContent = '';
+      runStatusActivity.classList.remove('sessions-run-tool');
+      runStatusElapsed.hidden = true;
+      runStatusElapsed.textContent = '';
+      return;
+    }
+    runStatus.hidden = false;
+    runStatus.setAttribute('data-run-status', 'busy');
+    runStatusPill.textContent = view.label;
+    runStatusActivity.hidden = !view.activity;
+    runStatusActivity.textContent = view.activity;
+    // 工具调用是独立交互：带标题的活动来自服务端 activity（正在调用工具：<标题>），单独标记。
+    runStatusActivity.classList.toggle('sessions-run-tool', view.isToolCall === true);
+    runStatusElapsed.hidden = !view.elapsedLabel;
+    runStatusElapsed.textContent = view.elapsedLabel;
   }
 
   function renderQueuePanel(session) {
@@ -1172,6 +1209,8 @@ export function mount(ctx) {
     messageWindow.replaceChildren();
     if (!total) messageWindow.appendChild(node('p', { className: 'hint', text: '暂无在线转录；可查看归档会话或等待新消息' }));
     else for (const message of state.messages) messageWindow.appendChild(messageNode(message));
+    // 运行状态贴在消息流末尾（与网页「Agent 正在响应」同位置）：重渲染消息后仍保留。
+    messageWindow.appendChild(runStatus);
     messageWindow.appendChild(questionBox);
     backBottom.hidden = state.follow;
   }

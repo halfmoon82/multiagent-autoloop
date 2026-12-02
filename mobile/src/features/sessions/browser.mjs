@@ -120,8 +120,17 @@ export function createSessionsReader({ origin = '', fetchImpl, getToken, isActiv
   const assemble = ({ active, archived, sessionsError, archivesError, summarizedArchives }, options) => {
     // 放行状态来自后端公开会话的 planApproved；摘要投影不带它，这里按 id 并回（只并布尔值）。
     const approved = new Set((active || []).filter(item => item?.planApproved === true).map(item => item.id));
+    // 运行状态同源并回（app-run-status）：turnStartedAt/activity 与网页 /api/scheduling-sessions
+    // 是同一响应字段，摘要投影只放行展示字段故此处按 id 带上；缺失留空，不编造。
+    const runState = id => {
+      const raw = (active || []).find(item => item?.id === id);
+      return {
+        turnStartedAt: typeof raw?.turnStartedAt === 'string' && raw.turnStartedAt ? raw.turnStartedAt : null,
+        activity: typeof raw?.activity === 'string' ? raw.activity.trim() : '',
+      };
+    };
     const summaries = mobileSessionSummaries(active)
-      .map(item => ({ ...item, planApproved: approved.has(item.id) }))
+      .map(item => ({ ...item, planApproved: approved.has(item.id), ...runState(item.id) }))
       .sort((a, b) => recency(b) - recency(a));
     const snapshot = {
       sessions: active === null ? null : summaries,
@@ -338,6 +347,39 @@ const AWAITING_STATUSES = new Set(['running', 'initializing', 'unknown']);
 export function isAwaitingReply(session) {
   if (!session || typeof session !== 'object') return false;
   return session.busy === true || AWAITING_STATUSES.has(session.status);
+}
+
+// 已运行时长：mm:ss，满一小时 h:mm:ss；起点缺失/非法/在未来返回空串（与网页 public/format.mjs 同口径，不编造）。
+export function formatElapsed(startedAt, nowMs = Date.now()) {
+  const start = Date.parse(startedAt || '');
+  if (!Number.isFinite(start) || start > nowMs) return '';
+  const total = Math.floor((nowMs - start) / 1000);
+  const h = Math.floor(total / 3600); const m = Math.floor((total % 3600) / 60); const sec = total % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h ? `${h}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
+}
+
+// 运行状态行（app-run-status）：网页「Agent 正在运行 / 已运行时长 / 正在调用工具」的 App 版，
+// 取值与网页同源——同一响应里的 busy / status / turnStartedAt / activity。
+// 空闲不显示；字段缺失就留空，绝不用本地时间或占位文案冒充真实状态。
+const TOOL_ACTIVITY = /^正在调用工具/;
+export function buildRunStatus(session, { now = Date.now() } = {}) {
+  if (!isAwaitingReply(session)) {
+    return { state: 'idle', visible: false, label: '', activity: '', isToolCall: false, elapsed: '', elapsedLabel: '' };
+  }
+  const activity = String(session?.activity ?? '').trim();
+  const elapsed = formatElapsed(session?.turnStartedAt, now);
+  return {
+    state: 'busy',
+    visible: true,
+    // 与网页同一口径：只要本轮在跑就写「正在运行」（initializing/unknown 网页同样按进行中显示）。
+    label: '正在运行',
+    activity,
+    // 服务端的 activity 在工具调用时是「正在调用工具：<标题>」，据此区分工具调用与其他活动。
+    isToolCall: TOOL_ACTIVITY.test(activity),
+    elapsed,
+    elapsedLabel: elapsed ? `已运行 ${elapsed}` : '',
+  };
 }
 
 // 详情页消息 = 已落定转录 + 本轮正在输出的 liveText（流式气泡）+ 服务端尚未记下的本地发送回显。
