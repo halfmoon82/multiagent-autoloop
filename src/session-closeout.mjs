@@ -54,9 +54,10 @@ export function closeoutItemId(sessionId, item) {
   return `console:session-closeout:${owner}:${seg(item.kind)}:${sha(item.key)}`;
 }
 
-/** 是否是收口巡检的催办消息（会话管理器据此把这一轮的汇报记为收口汇报、不推送）。 */
+/** 是否是收口巡检的催办消息（会话管理器据此把这一轮的汇报记为收口汇报、不推送）。
+ *  只认以标记开头的消息：巡检文案固定以它开头，用户转述这句时不会被误当成催办而静默不推送。 */
 export function isCloseoutNudge(text) {
-  return String(text ?? '').includes(CLOSEOUT_MARKER);
+  return String(text ?? '').trimStart().startsWith(CLOSEOUT_MARKER);
 }
 
 /** 是否是收口汇报段（【收口汇报】开头的段落；允许前面有其他内容，按标记识别）。 */
