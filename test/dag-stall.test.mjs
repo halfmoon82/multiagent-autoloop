@@ -6,7 +6,7 @@ import { ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createSentStore, wakeSentFile, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
+import { createSentStore, wakeSentFile, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, WAITING_DORMANT_THRESHOLD_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
 
 const pushFails = s => { s.publisher.commitPr = async () => { throw new Error("git push failed: could not read Username for 'https://github.com': terminal prompts disabled"); }; };
 const toReview = async s => { await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); };
@@ -354,4 +354,38 @@ test('wakeSentFile 迁移旧位置的去重表：合并已投事件并移除旧�
   assert.equal(store.has('old-1') && store.has('old-2'), true);
   assert.equal(existsSync(legacy), false);
   assert.deepEqual(createRunStore({ directory: runs }).listRuns(), []);
+});
+
+// ── 复审 P2-2（#455）：waiting 无自动复活计划的静默停靠兜底 ──────────────────
+test('findDagWaitingDormant：waiting 无自动复活计划超阈值才报；已约复活/阈值内/有 todo 不报', () => {
+  const now = 1_000_000_000_000;
+  const old = now - WAITING_DORMANT_THRESHOLD_MS - 1;
+  const run = { runId: 'r1', nodeId: ROOT_NODE, status: 'running', project: '/p', planId: 'p1', publish: { nodes: {
+    dormant: { state: 'waiting', waiting: { dueAt: null, dueAtMs: null, at: old } },
+    scheduled: { state: 'waiting', waiting: { dueAt: '2026-12-15', dueAtMs: now + 3600_000, at: old } },
+    fresh: { state: 'waiting', waiting: { dueAt: null, dueAtMs: null, at: now - 1000 } },
+    busy: { state: 'waiting', todo: { kind: 'revive' }, waiting: { dueAt: null, dueAtMs: null, at: old } },
+    working: { state: 'dev' },
+  } } };
+  const stalled = findDagWaitingDormant([run], { now });
+  assert.deepEqual(stalled.map(s => s.nodeId), ['dormant'], '只报无自动复活计划且超阈值的 waiting');
+  assert.equal(stalled[0].waitingDormant, true);
+  assert.equal(stalled[0].since, old);
+  const ev = buildStallEvent(stalled[0], now);
+  assert.match(JSON.parse(ev.detail).text, /revive/, '唤醒文本给出 revive 接手指引');
+});
+
+test('sweep：waiting 静默停靠超阈值唤醒一次；waitingDormant 走独立事件段', async () => {
+  const now = 1_000_000_000_000;
+  const old = now - WAITING_DORMANT_THRESHOLD_MS - 1;
+  const run = { runId: 'r1', nodeId: ROOT_NODE, status: 'running', project: '/p', planId: 'p1', publish: { nodes: {
+    n1: { state: 'waiting', waiting: { dueAt: null, dueAtMs: null, at: old } },
+  } } };
+  const posted = []; const sent = new Set();
+  const post = async event => { posted.push(event); return { event: 1 }; };
+  await sweepDagStalls({ runs: [run], post, sent, now });
+  assert.equal(posted.length, 1);
+  assert.match(JSON.parse(posted[0].detail).text, /waiting/);
+  await sweepDagStalls({ runs: [run], post, sent, now: now + 60_000 });
+  assert.equal(posted.length, 1, '同一段静默停靠不重复唤醒');
 });

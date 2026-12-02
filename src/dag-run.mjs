@@ -153,6 +153,10 @@ export function reconcileGrant(prevGrant, { confirmedActionIds, selectedOptional
 
 const DONE_OUTCOMES = new Set(['done', 'accepted', 'merged']);
 const FAIL_OUTCOMES = new Set(['rework', 'failed']);
+// 等待类 outcome（#455，仅 dev 回执开放）：worker 如实报告「窗口未满/依赖未到期」时的合法回执。
+// 落 done/waiting 但不计失败；控制器把节点转 waiting 并记 dueAt，到期自动复活。
+// 历史写法 DEV-BLOCKED / blocked 映射到同一语义（主人 2026-12-01 事故：如实报窗口未满被记失败满次 gate）。
+const WAIT_OUTCOMES = new Set(['waiting']);
 // 平台/口语 outcome 别名 → 契约词（2026-11-22 tab-swipe 事故：审阅自造 changes-requested/changes_requested 被判
 // malformed-outcome → blocked_unknown 终态，节点永久卡死且无人被通知）。身份与轮次校验（advanceId/runId/nodeId/role/
 // generation/attempt 逐字一致）不变、仍 fail-closed；这里只放宽「用词」，且放宽后仍不识别的 outcome 按一次失败尝试
@@ -162,6 +166,7 @@ const OUTCOME_ALIASES = new Map(Object.entries({
   'revise': 'rework', 'needs-revision': 'rework', 'needs-changes': 'rework', 'request-changes-required': 'rework',
   'approved': 'accepted', 'approve': 'accepted', 'accept': 'accepted', 'passed': 'accepted', 'pass': 'accepted', 'lgtm': 'accepted',
   'failure': 'failed', 'error': 'failed', 'incomplete': 'failed', 'unable': 'failed',
+  'blocked': 'waiting', 'dev-blocked': 'waiting',
 }));
 const canonicalOutcome = value => String(value ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-');
 const RECEIPT_STRING_FIELDS = ['advanceId', 'runId', 'nodeId', 'role'];
@@ -174,6 +179,15 @@ function detailMalformed(detail) {
     const type = typeof value;
     return !(type === 'string' || type === 'number' || type === 'boolean' || Array.isArray(value));
   });
+}
+
+// waiting 不烧重试预算（#455）：同一 generation 内 outcome=waiting 的班从满次判定中扣除。
+// attempt 编号照常单调递增（可追溯），但「满 3 换打法 / gate」按有效失败次数判定。
+export function effectiveAttempt(runs, run) {
+  const waiting = (runs || []).filter(other => other.project === run.project && other.planId === run.planId
+    && other.nodeId === run.nodeId && other.role === run.role && other.generation === run.generation
+    && other.outcome === 'waiting').length;
+  return Math.max(1, run.attempt - waiting);
 }
 
 // advance 回执判定（纯函数）：逐字校验 advanceId、runId/nodeId/role、generation/attempt 与 detail 形态。
@@ -214,9 +228,12 @@ export function evaluateAdvance(run, receipt) {
   }
   // outcome 归一：先按契约集合判，再查别名表；record 给出落盘用的 outcome/detail（归一/净化后）。
   const canonical = canonicalOutcome(receipt.outcome);
-  const normalized = DONE_OUTCOMES.has(canonical) ? canonical
+  let normalized = DONE_OUTCOMES.has(canonical) ? canonical
     : FAIL_OUTCOMES.has(canonical) ? canonical
-      : OUTCOME_ALIASES.get(canonical);
+      : WAIT_OUTCOMES.has(canonical) ? canonical
+        : OUTCOME_ALIASES.get(canonical);
+  // waiting 只对 dev 回执开放：review 契约只有 accepted/rework，审阅写 waiting 按无法识别处理（既有收敛口径）。
+  if (normalized && WAIT_OUTCOMES.has(normalized) && run.role !== 'dev') normalized = undefined;
   if (!normalized) {
     // 已认证回执（身份/轮次逐字一致）但 outcome 无法识别：按一次失败尝试收敛，run 落 done/failed，
     // 由调度方既有阶梯重派/换打法。worker 用词错误是协作方缺陷，不是攻击（认证层已防伪造），不该永久卡死节点。
@@ -454,7 +471,8 @@ export function createRunStore({ directory } = {}) {
           throw new DagRunError('REVIVE_REASON_REQUIRED', 'blocked_unknown run 复活必须注明原因：blocked-resolved（阻塞证据已消失，同打法重试）或 change-approach（换打法）');
         }
         // R10 契约：同一任务累计满 3 次（attempt >= MAX_ATTEMPTS）必须换打法。
-        const needNewGeneration = prev.attempt >= MAX_ATTEMPTS;
+        // waiting 班不烧预算（#455）：按有效失败次数判定，attempt 编号仍单调递增。
+        const needNewGeneration = effectiveAttempt(listRuns(), prev) >= MAX_ATTEMPTS;
         if (needNewGeneration && reason !== 'change-approach') {
           throw new DagRunError('CHANGE_APPROACH_REQUIRED', `同一任务累计已满 ${MAX_ATTEMPTS} 次，必须换打法（change-approach：换模型/换 Agent/拆小任务）再重派`);
         }

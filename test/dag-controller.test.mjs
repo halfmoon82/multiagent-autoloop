@@ -515,15 +515,24 @@ test('派发提示的回执模板逐字可被状态机接受（dev 与 review）
   }
   assert.equal(evaluateAdvance(s.store.getRun(reviewRun.runId), { ...review.receipt, outcome: 'weird-outcome' }).reason, 'malformed-outcome', '仍不识别的词按失败收敛');
   assert.deepEqual(evaluateAdvance(s.store.getRun(reviewRun.runId), { ...review.receipt, outcome: 'rework', p2: 1 }), { verdict: 'apply', failureCounted: true, nextStatus: 'done' });
-  // 两版模板齐：review 有 accepted+rework，dev 有 done+failed；各版逐字可被状态机接受。
+  // 模板齐：review 有 accepted+rework，dev 有 done+failed+waiting（#455 长时等待）；各版逐字可被状态机接受。
   const reviewTemplates = templatesOf(reviewPrompt);
   assert.deepEqual(reviewTemplates.map(t => t.receipt.outcome).sort(), ['accepted', 'rework']);
   const devTemplates = templatesOf(s.hub.last('a').prompt);
-  assert.deepEqual(devTemplates.map(t => t.receipt.outcome).sort(), ['done', 'failed']);
-  for (const t of [...reviewTemplates, ...devTemplates]) {
+  assert.deepEqual(devTemplates.map(t => t.receipt.outcome).sort(), ['done', 'failed', 'waiting']);
+  for (const t of [...reviewTemplates, ...devTemplates.filter(t => t.receipt.outcome !== 'waiting')]) {
     const verdict = evaluateAdvance(s.store.getRun(reviewRun.runId), { ...t.receipt, advanceId: reviewRun.expectedAdvanceId, runId: reviewRun.runId, nodeId: 'a', role: 'review' });
     assert.equal(verdict.verdict, 'apply', `${t.receipt.outcome} 模板逐字可接受`);
   }
+  // waiting 模板（#455）：只对 dev 开放，逐字可接受且不计失败；必须带 dueAt/reason 占位。
+  const wait = devTemplates.find(t => t.receipt.outcome === 'waiting');
+  assert.ok(wait.receipt.detail.dueAt !== undefined && wait.receipt.detail.reason !== undefined, 'waiting 模板带 dueAt/reason 占位');
+  const fakeDevRun = { status: 'claimed', runId: 'r-wait', nodeId: 'a', role: 'dev', generation: 1, attempt: 1, expectedAdvanceId: 'adv-wait' };
+  assert.deepEqual(
+    evaluateAdvance(fakeDevRun, { ...wait.receipt, advanceId: 'adv-wait', runId: 'r-wait', nodeId: 'a', role: 'dev', generation: 1, attempt: 1 }),
+    { verdict: 'apply', failureCounted: false, nextStatus: 'done' },
+    'waiting 模板逐字可接受且不计失败',
+  );
 });
 
 test('验收后残留的非终态 run 会收敛并释放槽位（Hub 已终态但 store 停在 claimed）', async () => {

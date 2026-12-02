@@ -160,3 +160,38 @@ test('终审结果：取该节点最新一轮审阅回执，如实显示结论�
   const noCounts = buildDagNodes({ ...base, nodeRuns: [{ runId: 'v1', nodeId: 'a', role: 'review', status: 'done', attempt: 1, appliedAdvance: { result: { outcome: 'accepted', detail: {} } } }] })[0];
   assert.equal(noCounts.review.text, '通过 · 分级未上报');
 });
+
+// ── #455：等待态与 gate 文案 ────────────────────────────────────────────────
+const waitingDetail = nodes => ({ run: { runId: 'r9', nodes: [{ id: 'w', title: '采样', depends_on: [], contract: { output: '采样数据' } }], publish: { nodes } }, nodeRuns: [] });
+
+test('等待态文案：有 dueAt 显示「等待到期（已约自动复活 <日期>）」，不再出现「等待人工决策：outcome:failed」', () => {
+  const [n] = buildDagNodes(waitingDetail({ w: { state: 'waiting', waiting: { dueAt: '2026-12-15T00:00:00.000Z', reason: '14 天采样窗口未满' } } }));
+  assert.equal(n.status.label, '等待到期');
+  assert.match(n.summary, /等待到期（已约自动复活 2026-12-15）/);
+  assert.match(n.summary, /14 天采样窗口未满/);
+  assert.doesNotMatch(n.summary, /等待人工决策/);
+});
+
+test('等待态文案：缺 dueAt 如实显示待调度会话接手，不编造复活时间', () => {
+  const [n] = buildDagNodes(waitingDetail({ w: { state: 'waiting', waiting: { dueAt: null, reason: '等外部条件' } } }));
+  assert.match(n.summary, /等待/);
+  assert.match(n.summary, /待调度/);
+  assert.doesNotMatch(n.summary, /已约自动复活/);
+});
+
+test('gate 文案区分「真失败满次」与「无合法回执满次」，后者提示查看 worker 汇报原文（#455 配套）', () => {
+  const [real] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: 'outcome:failed' } }));
+  assert.match(real.summary, /真失败满次/);
+  assert.doesNotMatch(real.summary, /无合法回执/);
+  const [noAdvance] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: 'no-valid-advance' } }));
+  assert.match(noAdvance.summary, /无合法回执满次/);
+  assert.match(noAdvance.summary, /worker 汇报原文/);
+  const [other] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: 'quarantine' } }));
+  assert.match(other.summary, /等待人工决策：quarantine/, '未识别的 gate 原因保留原文');
+});
+
+test('等待态文案：dueAt 连续未推进转人工的等待如实显示，不再显示已约自动复活（#455 P2-1 配套）', () => {
+  const [n] = buildDagNodes(waitingDetail({ w: { state: 'waiting', waiting: { dueAt: '2026-12-15T00:00:00.000Z', dueAtMs: null, escalated: true, reason: '窗口未满' } } }));
+  assert.doesNotMatch(n.summary, /已约自动复活/);
+  assert.match(n.summary, /待调度会话接手|转调度会话/);
+});

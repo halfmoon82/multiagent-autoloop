@@ -621,3 +621,72 @@ test('授权记录摘要覆盖冻结 remote URL', () => {
   assert.equal(first.remoteUrl, 'https://example.invalid/repo.git');
   assert.notEqual(first.digest, second.digest);
 });
+
+// ── #455：dev 回执 waiting（长时等待/停靠）语义 ──────────────────────────────
+test('advance：dev 回执 waiting 合法落 done/waiting，不计失败（窗口未满如实上报，#455）', () => {
+  const store = setup();
+  const run = store.createRun(baseInput());
+  store.claim(run.runId, { slot: 1 });
+  const verdict = store.advance(run.runId, { ...validReceipt(store.getRun(run.runId)), outcome: 'waiting', detail: { dueAt: '2026-12-15', reason: '14 天采样窗口未满' } });
+  assert.equal(verdict.verdict, 'apply');
+  assert.equal(verdict.failureCounted, false, 'waiting 不得计失败');
+  const saved = store.getRun(run.runId);
+  assert.equal(saved.status, 'done');
+  assert.equal(saved.outcome, 'waiting');
+  assert.equal(saved.failures, 0);
+  assert.equal(saved.appliedAdvance.result.detail.dueAt, '2026-12-15');
+});
+
+test('advance：历史写法 DEV-BLOCKED / blocked 映射为 waiting（dev 角色，#455 兼容口径）', () => {
+  for (const wording of ['DEV-BLOCKED', 'blocked', 'dev_blocked']) {
+    const store = setup();
+    const run = store.createRun(baseInput());
+    store.claim(run.runId, { slot: 1 });
+    const verdict = store.advance(run.runId, { ...validReceipt(store.getRun(run.runId)), outcome: wording, detail: { dueAt: '2026-12-15', reason: '窗口未满' } });
+    assert.equal(verdict.verdict, 'apply', `${wording} 应被收下`);
+    assert.equal(verdict.failureCounted, false, `${wording} 不得计失败`);
+    assert.equal(store.getRun(run.runId).outcome, 'waiting', `${wording} 归一为 waiting`);
+  }
+});
+
+test('advance：review 回执写 waiting 不开放——按无法识别 outcome 收敛（review 契约只有 accepted/rework）', () => {
+  const store = setup();
+  const run = store.createRun(baseInput({ role: 'review', nodeId: 'node-rv' }));
+  store.claim(run.runId, { slot: 1 });
+  const verdict = store.advance(run.runId, { ...validReceipt(store.getRun(run.runId)), outcome: 'waiting', detail: { dueAt: '2026-12-15' } });
+  assert.equal(verdict.verdict, 'apply');
+  assert.equal(verdict.failureCounted, true, 'review 的 waiting 按既有 malformed-outcome 口径计一次失败');
+  assert.equal(store.getRun(run.runId).outcome, 'failed');
+  assert.equal(store.getRun(run.runId).appliedAdvance.result.detail.malformedOutcome, 'waiting');
+});
+
+test('createAttempt：waiting 不烧 attempt 预算——同 generation 内 waiting 班从满次判定中扣除（#455）', () => {
+  const store = setup();
+  const run = store.createRun(baseInput());
+  store.claim(run.runId, { slot: 1 });
+  // 第 1 班真失败
+  store.advance(run.runId, { ...validReceipt(store.getRun(run.runId)), outcome: 'failed', detail: { tests: 'boom' } });
+  const att2 = store.createAttempt(run.runId, { reason: 'outcome:failed' });
+  store.claim(att2.runId, { slot: 1 });
+  // 第 2 班 waiting（不烧预算）
+  store.advance(att2.runId, { ...validReceipt(store.getRun(att2.runId)), outcome: 'waiting', detail: { dueAt: '2026-12-15' } });
+  const att3 = store.createAttempt(att2.runId, { reason: 'waiting-due' });
+  assert.equal(att3.generation, 1);
+  assert.equal(att3.attempt, 3, 'attempt 编号照常递增（单调可追溯）');
+  store.claim(att3.runId, { slot: 1 });
+  // 第 3 班 waiting 后再复活：有效失败只有 1 次，仍不得要求换打法
+  store.advance(att3.runId, { ...validReceipt(store.getRun(att3.runId)), outcome: 'waiting', detail: { dueAt: '2026-12-20' } });
+  const att4 = store.createAttempt(att3.runId, { reason: 'waiting-due' });
+  assert.equal(att4.generation, 1, 'waiting 班不得把节点推向换打法/generation+1');
+  store.claim(att4.runId, { slot: 1 });
+  // 第 4、5 班真失败：有效失败累计 1+2=3，满 3 必须换打法
+  store.advance(att4.runId, { ...validReceipt(store.getRun(att4.runId)), outcome: 'failed', detail: { tests: 'boom' } });
+  const att5 = store.createAttempt(att4.runId, { reason: 'outcome:failed' });
+  assert.equal(att5.generation, 1, '有效失败 2 次仍可同打法重派');
+  store.claim(att5.runId, { slot: 1 });
+  store.advance(att5.runId, { ...validReceipt(store.getRun(att5.runId)), outcome: 'failed', detail: { tests: 'boom' } });
+  assert.throws(() => store.createAttempt(att5.runId, { reason: 'outcome:failed' }), /换打法|change-approach/, '有效失败满 3 必须换打法');
+  const gen2 = store.createAttempt(att5.runId, { reason: 'change-approach' });
+  assert.equal(gen2.generation, 2);
+  assert.equal(gen2.attempt, 1);
+});

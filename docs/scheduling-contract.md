@@ -358,3 +358,39 @@ device-binding 链已 `done` 却留着一个 gen2att1 `queued` 孤儿。
 - 台账条目合法性：`type=decision` 必须有 `decisionRef`（PR/issue/commit/会话日期），`type=fix` 必须有仓库内相对路径 `regressionTest`，非法条目不得落账。
 - 下一轮开局必须读台账，已定事项不再重复提问、不重复引入被否决方案、不把已修复当待修复重做。
 - 本闭环是提示词层面的纪律（落在 AGENTS.md §4.13 与调度会话 prompt 模板），不改变乔哈里技能的对齐门语义，不新增硬门禁。
+
+## 17. DAG dev 回执长时等待（waiting）语义（2026-12-01，#455）
+
+背景：采样/观察类节点的合同本就是「首次派发登记窗口起点后如实 blocked，到期复活」。但 dev 回执曾只认
+done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没有合法 advance 通道，被记
+`no-valid-advance` 失败，满 3 次自动 gate 成 `outcome:failed`，总览误显示「等待人工决策」，
+实际没有任何事等用户决定（run dagrun-mx3c18v6 / n4-sampling-14d 实证）。
+
+- **回执契约**：dev 回执 `outcome` 增加 `waiting`，`detail` 带 `dueAt`（ISO 或 `YYYY-MM-DD`，也可 epoch 毫秒）
+  与 `reason`。仅 dev 角色开放；review 契约仍只有 accepted/rework，审阅写 waiting 按既有
+  无法识别 outcome 口径收敛。
+- **节点语义**：节点转 `waiting`（等待到期）——不计失败、不烧 attempt 预算、不触发 gate；槽位照常释放
+  （WIP 保全 fail closed）。`waiting` 班从「满 3 换打法 / gate」判定中扣除（`effectiveAttempt`），
+  attempt 编号仍单调递增可追溯。
+- **到期自动复活（挂点：控制器 tick 内 `reviewWaiting`，与 blocked 证据复查并列）**：巡检到 `dueAt` 到期即写
+  revive 待办（reason `waiting-due`），由 runTodo 以新 attempt 重派——等价调度会话手工 `dag.revive`，
+  复活动作写节点 `waitHistory`（`auto:true`）并记日志；调度会话手工 revive（`blocked-resolved` /
+  `change-approach`）仍可用，手工复活记 `auto:false`。缺 `dueAt` 的等待不自动复活：
+  节点停靠并唤醒调度会话人工接手。
+- **唤醒口径**：已约自动复活的等待不叫醒调度会话（无需动手）；缺 `dueAt` 的等待进入时叫醒一次。
+- **兼容口径（取舍）**：历史写法 `DEV-BLOCKED` / `blocked`（大小写、连字符/下划线变体）归一为 `waiting`，
+  与事故现场的工人用词兼容；未给 `dueAt` 的旧写法停靠并唤醒，不烧失败次数。
+- **总览文案**：`waiting` 节点显示「等待到期（已约自动复活 <日期>）：<原因>」，不再显示
+  「等待人工决策：outcome:failed」；gate 文案区分「真失败满次（worker 回报 failed）」与
+  「无合法回执满次（worker 汇报未按回执格式被收下），请查看 worker 汇报原文」。
+- **派发提示**：dev 回执模板给全三版（done / failed / waiting），并明确 waiting 不计失败、到期自动复活，
+  防止 worker 为等待自造词汇或误报 failed 烧重试。
+- **防重派循环两道闸（2026-12-01 复审 P2-1 加固）**：tick 内 park→reviewWaiting→runTodo 同圈完成，
+  过去的 dueAt 会同 tick 立即复活（date-only 到期日早上窗口未满即触发无限重派，waiting 不烧 attempt 永不 gate）。
+  故：① 过去的 dueAt 冷却到 `now + WAIT_MIN_PARK_MS`（4 小时）最小停靠；② 连续「dueAt 未推进」
+  （报告到期时间不晚于上一次停靠）满 `WAIT_STALL_LIMIT`（3，与重试纪律同构）次 → 转调度会话接手，
+  不再排自动复活（进 waiting 时唤醒 + dormant 兜底），dueAt 有推进则计数重置。waitHistory 审计有界（20 条）。
+- **静默停靠兜底（2026-12-01 复审 P2-2 加固）**：无自动复活计划的 waiting（缺 dueAt / 已转人工）唯一通知是
+  进入时一次边沿唤醒，notifyProgress 失败或重启即丢。dag-stall 新增 `findDagWaitingDormant`：
+  「waiting 且无 dueAtMs 且持续超 `WAITING_DORMANT_THRESHOLD_MS`（1 小时，与 blocked dormant 同口径）」
+  唤醒调度会话，since 取持久化的 `waiting.at`，重启不丢、同一段停靠只报一次。
