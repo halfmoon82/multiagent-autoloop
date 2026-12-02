@@ -20,6 +20,9 @@ import {
   REFRESH_TAB_KEY, REFRESH_VERSION_KEY,
   PULL_REFRESH_THRESHOLD_PX,
   reloadAfterReconnect,
+  ShellState,
+  MobileShellError,
+  createReconnectController,
 } from '../mobile/app/www/shell.mjs';
 import { pullSwipeArgs, pullFromListArgs } from '../mobile/app/scripts/emulator-smoke.mjs';
 import { createConsoleServer } from '../src/server.mjs';
@@ -586,12 +589,59 @@ test('重连成功判定：只有 error/offline → online 才让各页重取数
   assert.equal(reloadAfterReconnect('online', 'error'), false);
 });
 
-test('下拉刷新接线：非在线态先就地探测再刷新，不直接放弃；重连成功即派发 online 让各页重载', () => {
+test('下拉刷新接线：非在线态先就地探测再刷新，不直接放弃', () => {
   const app = read('mobile/app/www/app.mjs');
   const start = app.indexOf('const refreshActiveTab');
   const body = app.slice(start, app.indexOf('const pull = createPullRefreshGesture'));
   assert.ok(start > 0 && body.length > 0, '必须找到下拉刷新接线');
   assert.match(body, /reconnectForRefresh/, '下拉刷新必须先就地探测重连');
   assert.doesNotMatch(body, /恢复网络后会自动刷新/, '不得在非在线态直接放弃刷新');
-  assert.match(app, /reloadAfterReconnect\(lastConnection, state\.connection\)/, '重连成功要派发 online');
+});
+
+// 行为断言（2026-12-02 返工）：真实状态机里 error→online 必须让 app 侧派发一次 online；
+// 旧实现比较被 retry() 覆写后的 connection（error→connecting→online），这条永远命中 0 次。
+test('重连接线行为：error→online 恰好派发一次各页重载，启动首连 0 次', async () => {
+  const state = new ShellState();
+  state.setToken('tok');
+  state.unlockSuccess();
+  let fail = true;
+  let online = 0;
+  const controller = createReconnectController({
+    state,
+    probe: async () => {
+      if (fail) {
+        const error = new MobileShellError('NETWORK', '无法连接控制台');
+        state.connectFailure(error.message);
+        throw error;
+      }
+      state.connectSuccess();
+    },
+    onChange: (previous, next) => { if (reloadAfterReconnect(previous, next)) online += 1; },
+    setTimer: () => 0,
+    clearTimer: () => {},
+    heartbeatMs: 0,
+  });
+  controller.start();
+  assert.equal(await controller.attempt(), false);
+  assert.equal(online, 0, '失败结算不重载');
+  fail = false;
+  assert.equal(await controller.manualRetry(), true);
+  assert.equal(online, 1, '重连成功必须让各页重取数据，且只派发一次');
+
+  // 启动首连 connecting→online 不重复取数
+  const fresh = new ShellState();
+  fresh.setToken('tok');
+  fresh.unlockSuccess();
+  let bootOnline = 0;
+  const boot = createReconnectController({
+    state: fresh,
+    probe: async () => { fresh.connectSuccess(); },
+    onChange: (previous, next) => { if (reloadAfterReconnect(previous, next)) bootOnline += 1; },
+    setTimer: () => 0,
+    clearTimer: () => {},
+    heartbeatMs: 0,
+  });
+  await boot.attempt();
+  assert.equal(fresh.connection, 'online');
+  assert.equal(bootOnline, 0, '启动首连不重复取数');
 });

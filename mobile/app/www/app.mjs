@@ -893,14 +893,13 @@ function boot() {
   pickerAdd.addEventListener('click', startAddConsole);
   addCancel.addEventListener('click', () => { hub.adding = false; bindMessage = ''; render(); });
 
-  let lastConnection = state.connection;
   const reconnector = createReconnectController({
     state,
     probe: () => startup.span('connect-probe', () => getClient().session()),
-    onChange: () => {
-      // 从 error/offline 真正连回来时，让各页重取数据：否则界面停在失败时的旧画面，只能杀 App 重来。
-      if (reloadAfterReconnect(lastConnection, state.connection)) window.dispatchEvent(new Event('online'));
-      lastConnection = state.connection;
+    // 控制器给的是「已结算」的前后连接态（attempt 内部的 connecting 中间态不算）：
+    // 从 error/offline 真正连回来时让各页重取数据，否则界面停在失败时的旧画面，只能杀 App 重来。
+    onChange: (previous, next) => {
+      if (reloadAfterReconnect(previous, next)) window.dispatchEvent(new Event('online'));
       // 授权失效（401）：该控制台凭证已清，撤销会话解锁标记，回锁定后需重新验证与绑定。
       if (hub.enabled && state.needsBind && hub.entered) {
         hub.entered = false;
