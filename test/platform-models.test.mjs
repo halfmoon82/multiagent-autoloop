@@ -169,6 +169,31 @@ test('ACP 会话启动动态验证握手，不要求 rules.json 保存控制台�
   } finally { rmSync(config.root, { recursive: true, force: true }); }
 });
 
+for (const args of [['--model', 'registered-exact'], ['--model=registered-exact'], ['-m', 'registered-exact'], ['-m=registered-exact']]) {
+  for (const tierModel of [null, 'tier-exact']) {
+    test(`ACP session launch ${tierModel ? 'replaces the registered model with a tier override' : 'preserves the registered model without a tier override'} (${args.join(' ')})`, async () => {
+      const config = setup({ agents: {}, rules: [] });
+      const executable = path.join(config.root, 'acp-fixture');
+      try {
+        writeFileSync(executable, `#!${process.execPath}\nprocess.stdin.once('data', chunk => { const request = JSON.parse(chunk); if (request.method !== 'initialize') process.exit(3); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1 } }) + '\\n'); setInterval(() => {}, 1000); });\n`);
+        chmodSync(executable, 0o755);
+        const command = [executable, '--acp', ...args, '--permission-mode', 'plan'];
+        const agent = { use: 'acp', access: 'edit', command };
+        writeFileSync(config.rulesFile, JSON.stringify({ agents: { buddy: agent }, rules: [] }));
+        if (tierModel) writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({
+          enabled: true, platforms: { buddy: { standard: tierModel } }, sessions: { normal: { platform: 'buddy', tier: 'standard' } },
+        }));
+        const launch = await sessionLaunch(config, 'normal', 'buddy');
+        assert.equal(launch.model, tierModel);
+        assert.deepEqual(launch.command, tierModel ? [executable, '--acp', '--permission-mode', 'plan'] : command);
+        assert.deepEqual(rulesOf(config).agents.buddy, agent, 'registered command and access are not rewritten');
+        writeFileSync(config.rulesFile, JSON.stringify({ agents: { buddy: { ...agent, access: 'read' } }, rules: [] }));
+        assert.equal(await sessionLaunch(config, 'normal', 'buddy'), null, 'read/plan executors remain ineligible for writable sessions');
+      } finally { rmSync(config.root, { recursive: true, force: true }); }
+    });
+  }
+}
+
 test('生产平台探测识别已登录的 Codex 和 Claude CLI，不调用模型', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'pm-auth-'));
   const bin = path.join(root, 'bin');
@@ -418,9 +443,9 @@ test('旧版保存过的设置（每个执行者一行、项目专用执行者�
 });
 
 test('建议值：按平台可选模型由便宜到贵挑三档，挑不到就用平台默认模型', () => {
-  const platforms = discoverPlatforms(baseRules(), { catalog });
+  const platforms = discoverPlatforms(baseRules(), { catalog: { ...catalog, acp: () => ['hy3', 'hy4std', 'deepseek-v4-pro'] } });
   const s = suggestedSettings(platforms);
-  assert.deepEqual(s.platforms.workbuddy, { light: 'hy4flash-free', standard: 'hy4std', heavy: 'deepseek-v4-pro' });
+  assert.deepEqual(s.platforms.workbuddy, { light: 'hy3', standard: 'hy4std', heavy: 'deepseek-v4-pro' });
   assert.deepEqual(s.platforms.claude, { light: 'haiku', standard: 'claude-sonnet-5-5', heavy: 'opus' });
   assert.equal(s.sessions.design.tier, 'light');
 });

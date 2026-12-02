@@ -63,6 +63,52 @@ test('所选平台不存在或不可开会话：创建失败，不降级到 Code
   assert.equal(spawned.length, 0);
 });
 
+test('Claude exact selection uses registered executable and refuses a different model before inference', async () => {
+  const e = project(); const fake = fakeAcp({ modelMismatch: true }); const spawned = [];
+  const m = new SchedulingSessionManager({
+    cwd: e.p, archiveRoot: e.root, hubScheduling: false, claudeAdapterPath: '/fixed/claude-acp.js',
+    sessionLaunch: () => ({ ...launchOf.claude, model: 'claude-sonnet-5-5', program: '/fixed/claude' }),
+    claudeModelProbe: async () => ({ session: null }),
+    spawnFn: (cmd, args, options) => { spawned.push({ cmd, args, options }); return fake.child; },
+  });
+  try {
+    await assert.rejects(() => m.start({ kind: 'normal', project: e.p, prompt: 'x', platform: 'claude' }), /模型/);
+    assert.equal(spawned[0].options.env.CLAUDE_CODE_EXECUTABLE, '/fixed/claude');
+    assert.equal(fake.requests.some(r => r.method === 'session/prompt'), false);
+    assert.equal(fake.requests.find(r => r.params?.configId === 'model').params.value, 'claude-sonnet-5-5');
+  } finally { m.dispose(); }
+});
+
+for (const resolvedModel of ['claude-sonnet-5-5', 'claude-sonnet-4-6', null]) {
+  test(`Claude alias acknowledgement requires an SDK mapping to the chosen exact ID (${resolvedModel})`, async () => {
+    const e = project(); const fake = fakeAcp({ modelValue: 'sonnet' });
+    let probes = 0;
+    const m = new SchedulingSessionManager({
+      cwd: e.p, archiveRoot: e.root, hubScheduling: false, claudeAdapterPath: '/fixed/claude-acp.js',
+      sessionLaunch: () => ({ ...launchOf.claude, model: 'claude-sonnet-5-5', program: '/fixed/claude' }),
+      claudeModelProbe: async (executable, { cwd }) => {
+        probes++;
+        assert.equal(executable, '/fixed/claude');
+        assert.equal(cwd, e.p);
+        return { session: { sdkModels: [{ value: 'sonnet', resolvedModel }] } };
+      },
+      spawnFn: () => fake.child,
+    });
+    try {
+      const start = m.start({ kind: 'normal', project: e.p, prompt: 'fixture prompt', platform: 'claude' });
+      if (resolvedModel === 'claude-sonnet-5-5') {
+        assert.equal((await start).model, 'claude-sonnet-5-5');
+        await waitFor(() => fake.requests.some(r => r.method === 'session/prompt'));
+      } else {
+        await assert.rejects(start, /模型/);
+        assert.equal(fake.requests.some(r => r.method === 'session/prompt'), false);
+      }
+      assert.equal(probes, 1);
+      assert.equal(fake.requests.find(r => r.params?.configId === 'model').params.value, 'claude-sonnet-5-5');
+    } finally { m.dispose(); }
+  });
+}
+
 test('非 Codex 平台的模式核验失败即拒绝创建（fail closed）', async () => {
   const e = project(); const spawned = [];
   const m = manager(e, fakeAcp({ modeMismatch: true }), spawned);

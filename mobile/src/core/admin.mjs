@@ -22,6 +22,21 @@ const array = value => (Array.isArray(value) ? value : []);
 const blankTiers = () => ({ light: '', standard: '', heavy: '' });
 export const tiersComplete = tiers => Boolean(tiers && ADMIN_TIERS.every(([tier]) => String(tiers[tier] || '').trim()));
 
+export function assignmentReason(platform, role, draft) {
+  if (platform.access === 'read' && role !== 'review') return '只读执行者不能承担开发、调度或可写会话';
+  if (!tiersComplete(draft.platforms[platform.id])) return '尚未配齐三档模型';
+  if (['design', 'normal'].includes(role)) {
+    if (!platform.sessionCapable) return platform.unavailableReason || '会话适配器未验证';
+    if (platform.availability !== 'available') return platform.unavailableReason || '平台状态尚未核实';
+  }
+  return '';
+}
+
+export function modelChoiceOptions(platform) {
+  return (platform.modelOptions || (platform.models || []).map(id => ({ id, label: id })))
+    .map(m => [m.id, `${m.label}${m.label !== m.id ? ` · ${m.id}` : ''}${m.credits ? ` · ${m.credits}` : ''}${m.support === 'unknown' ? '（已配置，支持情况未核实）' : ''}`]);
+}
+
 // 服务端响应形态校验：形态不对直接报错回显，不用默认值掩盖。
 export function validatePlatformModels(data) {
   if (!data || typeof data !== 'object' || !Array.isArray(data.platforms)) throw new Error('平台与模型数据格式不正确，未读取到平台列表');
@@ -71,6 +86,10 @@ export function buildAdminPlatformPage(data) {
     defaultModel: platform.defaultModel || '未配置',
     modelCount: Array.isArray(platform.models) ? platform.models.length : null,
     models: Array.isArray(platform.models) ? [...platform.models] : null,
+    modelOptions: Array.isArray(platform.modelOptions) ? platform.modelOptions.map(item => ({ ...item })) : null,
+    modelStatus: platform.modelStatus,
+    availability: platform.availability,
+    unavailableReason: platform.unavailableReason,
     sessionCapable: platform.sessionCapable !== false,
     access: platform.access || null,
     isNew: Boolean(valid.lastSaved) && !platform.tiers,

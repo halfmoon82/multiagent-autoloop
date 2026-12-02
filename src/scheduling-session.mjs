@@ -19,6 +19,7 @@ import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom,
 import { readFinalMessage, readPartialMessage } from './run-output.mjs';
 import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
+import { probeClaudeModels } from './acp-probe.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
@@ -226,7 +227,7 @@ function summarizeUpdate(update) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS } = {}) {
     this.cwd = path.resolve(cwd);
     this.writableDir = writableDir ? path.resolve(writableDir) : null;
     // §6：kind=scheduling 走 Hub 事项/run/resume，绝不派生私有 ACP；normal/design 始终走 ACP。
@@ -241,6 +242,7 @@ export class SchedulingSessionManager {
     this.hubReconcileMs = hubReconcileMs;
     this.adapterPath = adapterPath;
     this.claudeAdapterPath = claudeAdapterPath;
+    this.claudeModelProbe = claudeModelProbe;
     this.spawnFn = spawnFn;
     // 调度会话全局上限：生产由 config.json maxSessions 装配（默认 6、允许 1–12）。
     this.maxSessions = maxSessions;
@@ -447,6 +449,7 @@ export class SchedulingSessionManager {
     } else if (use === 'claude') {
       if (this.spawnFn === spawn && !existsSync(this.claudeAdapterPath)) throw new SchedulingSessionError('找不到 Claude Code ACP 适配器，请先运行 npm ci', { status: 500 });
       command = [process.execPath, this.claudeAdapterPath];
+      if (launch?.program) env.CLAUDE_CODE_EXECUTABLE = launch.program;
     } else if (use === 'acp') {
       command = [...launch.command, ...(launch.model ? ['--model', launch.model] : [])];
     } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
@@ -547,8 +550,15 @@ export class SchedulingSessionManager {
         // 越出预授权范围的请求由控制台权限矩阵转成会话内决策卡，不靠平台自己的审批 UI。
         await this.#applyPlatformMode(record, sessionKind === 'design' && !record.planApproved ? 'plan' : 'default');
         if (launch?.model && use === 'claude') {
-          try { await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: 'model', value: launch.model }); }
-          catch { record.model = null; } // 适配器不认这个模型名：沿用适配器默认，不谎报
+          const selected = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: 'model', value: launch.model });
+          const current = selected?.configOptions?.find(option => option.id === 'model')?.currentValue;
+          if (current !== launch.model) {
+            // The adapter can acknowledge an exact ID as an alias; only SDK resolution proves equivalence.
+            const metadata = await this.claudeModelProbe(launch.program || 'claude', { cwd: record.cwd });
+            if (!metadata?.session?.sdkModels?.some(model => model.value === current && model.resolvedModel === launch.model)) {
+              throw new SchedulingSessionError('所选模型未能核实，未发送提示词', { status: 502 });
+            }
+          }
         }
       } else if (sessionKind === 'design') {
         if (record.planApproved) await this.#applyApprovedDesign(record);
