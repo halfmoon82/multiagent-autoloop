@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { defaultCatalog, defaultModelOf } from '../src/platform-models.mjs';
 export async function listen(server) {
   await new Promise((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject));
   return `http://127.0.0.1:${server.address().port}`;
@@ -23,3 +24,19 @@ export const json = (res, value, status = 200) => {
   res.writeHead(status, { 'content-type': 'application/json', connection: 'close' });
   res.end(JSON.stringify(value));
 };
+
+// doctor 单测用的假平台探测：状态来自测试夹具（临时 HOME 下的配置/模型清单），不启动任何子进程。
+// 假探测的口径：可执行/认证/适配器由参数固定；模型清单与已配置模型仍走生产解析
+// （defaultCatalog.codex / defaultModelOf），所以模型覆盖、argv 覆盖、配置不匹配的真实回归照样会红。
+// 真实探测路径（execFile、ACP 握手）只在专门的 probe 测试里用临时 PATH + 假脚本覆盖——
+// 这样 doctor 单测不会因本机已装 CLI、机器负载或权限沙箱而时红时绿（2026-12-02 基线常红根因）。
+export function fixtureProbe(state = {}) {
+  return (id, { agent } = {}) => ({
+    executable: state.executable ?? true,
+    authStatus: state.authStatus ?? 'authenticated',
+    adapter: state.adapter ?? 'native',
+    models: 'models' in state ? state.models : (agent?.use === 'codex' ? defaultCatalog.codex(agent) : null),
+    modelCatalogComplete: 'modelCatalogComplete' in state ? state.modelCatalogComplete : agent?.use === 'codex',
+    configuredModel: 'configuredModel' in state ? state.configuredModel : defaultModelOf(agent || {}),
+  });
+}
