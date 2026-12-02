@@ -103,8 +103,8 @@
 **不拦合并、拦或伴 v1.5.0 发布的项：**
 
 1. E2/E4 真机验收待主人执行（约 10 分钟，步骤见验收文档第 6 节）。
-2. deploy-release 前置「开放 PR=0」当前不满足：现存 4 个与本计划无关的开放 PR（#512/#518/#519/#521），需先处置。
-3. PRD 成功标准「收口巡检 5 分钟内唤醒责任会话」为运行时行为，代码与单测已覆盖，部署后需人为制造一次「合并后未跟进」实测并记录。
+2. ~~deploy-release 前置「开放 PR=0」不满足~~：02:40 的 4 个非本计划 PR（#512/#518/#519/#521）已于 03:45 全部合并，前置已满足（§7.1）。
+3. PRD 成功标准「收口巡检 5 分钟内唤醒责任会话」为运行时行为，代码与单测已覆盖；规则已于 2026-12-03 部署登记（§7.2 第 3 步），「人为制造一次合并后未跟进」的实测留作部署后观察项。
 4. parity-ring 登记的串行链配色差异（网页 `SERIAL_COLORS` vs App `segmentColor` 绿系）已按 #356 台账口径锁定，仅记录不施工。
 5. `test/doctor.test.mjs:78` 与 `test/platform-probe.test.mjs:145` 未隔离运行环境继承的 `ANTHROPIC_API_KEY`：带该变量的会话跑 `npm test` 会红（复审 P3，来源 #508 `src/platform-probe.mjs:146`）；干净环境全绿。登记已知后续，不拦本轮。
 6. D-12/D-13（P2）按 parity-overview PR「已知后续」口径登记，不拦本轮（见 §6.2）。
@@ -115,25 +115,25 @@
 
 ## 7. 部署与发布记录（n14 deploy-release，v1.5.0）
 
-**状态**：发布未执行（截止 2026-12-03 02:40 +08）。版本号与发布说明先行落盘，tag / release / APK / 控制台重启待前置满足后执行。
+**状态**：部署已执行（2026-12-03 04:20 +08）：控制台重启、收口扫描规则登记、新 APK 构建与验签均已完成；`package.json` 1.5.0 随本 PR 合并，v1.5.0 tag 与 GitHub Release 打在本 PR 的合并提交上（合并且在 CI 绿后创建，附 APK 资产）。
 
 ### 7.1 前置检查
 
-| 项 | 契约要求 | 实际（2026-12-03 02:40 +08，`main` = 9177ddd） |
+| 项 | 契约要求 | 实际（2026-12-03 04:16 +08，`main` = 235693c） |
 | --- | --- | --- |
 | main 含 #468/#470/#473 | 全部合并 | ✔ #468 12-02 02:57Z、#470 04:22Z、#473 07:46Z 合并 |
-| 开放 PR=0 | 为零才能切 tag | ✘ 4 个：**#512**（dag-runs 列表延迟/缓存）、**#518**（App 图标）、**#519**（桌面角标生命周期）、**#521**（冻结打回后下拉重连）。均非本计划节点 PR，但都来自主人同日真机反馈与性能反馈，其中 #512 修的正是「列表 6–14 秒超时 → App 杀进程重开」；带着未合并修复发版会把已知问题带进 v1.5.0 与新版 APK |
+| 开放 PR=0 | 为零才能切 tag | ✔ `gh pr list --state open` 为空：02:40 的 4 个非本计划 PR（#512/#518/#519/#521）已于 03:45 全部合并进 main（235693c） |
 | n13 整合审阅 | 无 P0–P2 拦截 | ✔ 见 §6 |
 
-处置口径：不绕过前置切 tag；由各 PR 的责任会话完成审阅合并后，再走 §7.2 执行。若开放 PR 长期不收敛（如 #518 CI 红、无人返工），再由发布节点携带具体证据升级主人决定「等」还是「剔除发布」。
+### 7.2 执行记录
 
-### 7.2 执行清单（前置满足后按序执行）
+1. **版本号**：`package.json` 1.4.0 → 1.5.0（本 PR；`package-lock.json` 版本字段不在本节点写域，不随改）。
+2. **控制台重启**：launchd 作业 `ai.local.autoloop-console`（cwd `/Volumes/Storage/auto调度`）于 04:20:48 重启，PID 99174，监听 `127.0.0.1:50761`；启动日志为 `235693c` 代码，`/api/dag-runs` 正常返回、DAG 控制器已恢复在途 run。重启时误起的一个随机端口副实例（`node scripts/start.mjs` 无端口变量）已随即清理，现仅一个实例持有 50761。
+3. **收口扫描规则登记**：Hub 规则「会话收口扫描」`cron */5` → agent `closeout-scan`（`use: command`，`scripts/session-closeout-scan.mjs --json`，`AGENT_AUTOLOOP_HOME` 指向运行目录）；登记走 `withStateLock` 原子写入并留 rules.json 备份。`/v1/state` 已见该规则（next 20:25Z），首轮 `done`；手动跑一轮 `checked/woken` 均为空（当时没有刚结束一轮的调度会话）。「人为制造欠账 → 5 分钟内唤醒」属运行时行为，未在本轮制造（会向真实调度会话发消息），留作部署后观察项。
+4. **新 APK**：`apk/nomoto-2026-12-02-v0.2.0.apk`（4.7 MB，sha256 `9dfd7d49…d2dfcf077`），签名与验签通过；签名证书 SHA-256 `8468cb00…c7a2131b8` 与上一版 APK 完全一致，可覆盖安装不丢数据。
+5. **v1.5.0 tag 与 release**：annotated tag 打在**本 PR 的 squash 合并提交**上（不是前置提交——发布提交必须带 1.5.0 版本号），GitHub Release 用 §7.3 notes 并附 APK 资产。
 
-1. **版本号**：`package.json` 1.4.0 → 1.5.0（本节点提交；`package-lock.json` 版本字段不在本节点写域，不随改）。
-2. **控制台重启**：以合并后的 `origin/main` 重启本机控制台（127.0.0.1:50761），确认启动日志为新版本、DAG 控制器恢复在途 run。
-3. **收口扫描规则登记**：Hub 规则「会话收口扫描」cron `*/5` 调 `scripts/session-closeout-scan.mjs`（`AGENT_AUTOLOOP_HOME` 指向运行目录）；登记后核对规则在册，并人为制造一次「合并后未跟进」实测，验证 5 分钟内唤醒责任会话（§6.5 第 3 条）。
-4. **新 APK**：`AUTOLOOP_APK_BUILD_AUTHORIZED=1` + Android SDK + JDK 17 + 仓库外密钥库签名构建（`mobile/app/build-apk.mjs`），产物落仓库根 `apk/` 并写 sha256；与旧包证书指纹比对一致，覆盖安装不丢数据。
-5. **v1.5.0 tag 与 release**：tag 打在发布提交上；release notes 用 §7.3，附 APK 资产。
+验证：`npm test` 2562 通过 / 0 失败 / 1 跳过（2563 用例，槽位 worktree，`235693c` + 本 PR 两提交）。主线 checkout 上同一套测试会因未跟踪的 `mobile/app/android/` 让 P3-4 用例误判「平台已存在」而红一项（与 v1.4.0 发布时同一已知环境差异，与本 PR 改动无关）。
 
 ### 7.3 release notes（v1.5.0）
 
@@ -181,8 +181,9 @@
 - **收口扫描规则登记失败**：不影响控制台主流程（巡检失败只记录日志下轮重试），登记重试并留证后再收口。
 - **APK 构建/验签失败**：不发布半成品；清理 `apk/` 半截产物，按构建脚本退出码报告阻塞原因，release 可先发（notes 注明 APK 随后补挂）。
 
-### 7.5 构建环境核验（2026-12-03）
+### 7.5 构建环境与实跑记录（2026-12-03）
 
-- Android build-tools 34.0.0、JDK 17 在位；`mobile/app/node_modules` 已就绪（含 Capacitor CLI）。
-- 签名密钥库在仓库外（PKCS12，别名 `autoloop`，与 v1.4 前各 APK 同证书），口令由所有者保管、不落库不入日志；构建时以环境变量注入。
-- 结论：APK 构建无环境缺口，前置清零后可直接执行 §7.2 第 4 步。
+- Android command-line tools（build-tools 34.0.0）+ JDK 17；`mobile/app/node_modules` 已就绪（含 Capacitor CLI）。
+- 签名密钥库在仓库外（PKCS12，别名 `autoloop`，与既有 APK 同证书）；口令由所有者保管在仓库外环境文件，构建时以环境变量注入，不落库、不入日志、不进 APK。
+- 实跑：`build-apk.mjs` 退出码 0，`cap sync` → `gradlew assembleRelease` → zipalign → apksigner 全通过，产物 `apk/nomoto-2026-12-02-v0.2.0.apk`（含 `.sha256` 与 `.idsig`）。
+- 坑位留档：口令必须取仓库外环境文件，不要从历史会话日志里拼；拼错会以 `apksigner: BadPaddingException` 失败（签名阶段才暴露，构建本身正常）。
