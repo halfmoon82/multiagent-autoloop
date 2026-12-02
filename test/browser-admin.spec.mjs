@@ -37,7 +37,7 @@ const rawRules = {
 };
 writeFileSync(rulesFile, JSON.stringify(rawRules, null, 2));
 const catalog = {
-  acp: () => [{ id: 'hy3', label: 'Hy3', credits: 'x0.00' }, { id: 'hy4-preview', label: 'Hy4 Preview', credits: 'x0.29' }],
+  acp: () => [{ id: 'hy3', label: 'Hy3', credits: 'x0.00' }, { id: 'hy4-preview', label: 'Hy4 Preview with a very long metadata model name and detailed availability information', credits: 'x0.29' }],
   codex: () => ['deepseek-v4.1-flash', 'kimi-for-coding', 'k3.1-pro'],
   claude: () => [{ id: 'haiku', label: 'Haiku5.5' }, { id: 'sonnet', label: 'Sonnet5.5' }, { id: 'opus', label: 'Opus5.5' }, { id: 'claude-sonnet-5-5', label: 'Sonnet5.5 exact' }],
 };
@@ -50,6 +50,12 @@ let context;
 try {
   context = await chromium.launchPersistentContext(profile, { channel: 'chrome', headless: true, viewport: { width: 1440, height: 1000 } });
   const page = await context.newPage(); const errors = [];
+  await page.route('**/api/admin/platform-models', async route => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch(); const data = await response.json();
+    for (const platform of data.platforms) if (platform.unavailableReason) platform.unavailableReason += ' · Authentication and adapter metadata have not yet been independently verified for this locally registered platform';
+    await route.fulfill({ response, json: data });
+  });
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   await page.goto(url);
@@ -74,6 +80,33 @@ try {
   assert.ok(buddyChoices.some(text => text.includes('Hy4 Preview') && text.includes('x0.29')));
   assert.ok(buddyChoices.some(text => text.includes('Hy3') && text.includes('x0.00')));
   assert.equal(buddyChoices.some(text => /hy4flash-free|免费/.test(text)), false);
+  for (const width of [1104, 1440, 390]) {
+    await page.setViewportSize({ width, height: 1000 });
+    const clipped = await page.evaluate(() => {
+      const failures = [];
+      for (const node of document.querySelectorAll('.admin-grid select,.admin-grid input,.admin-grid th')) {
+        const rect = node.getBoundingClientRect();
+        if (!rect.width || !rect.height) continue;
+        if (rect.left < 0 || rect.right > innerWidth + 1) failures.push(`${node.getAttribute('aria-label') || node.textContent}: viewport`);
+        for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+          if (!/(hidden|clip|auto|scroll)/.test(getComputedStyle(parent).overflowX)) continue;
+          const bound = parent.getBoundingClientRect();
+          if (rect.left < bound.left - 1 || rect.right > bound.right + 1) failures.push(`${node.getAttribute('aria-label') || node.textContent}: ${parent.className}`);
+        }
+      }
+      return failures;
+    });
+    assert.deepEqual(clipped, [], `${width}: every control and visible header must fit all clipping ancestors`);
+    for (const tier of ['便宜档', '中档', '高档']) {
+      await page.getByLabel(`WorkBuddy AI ${tier}`, { exact: true }).selectOption('hy4-preview');
+      assert.equal(await page.getByLabel(`WorkBuddy AI ${tier}`, { exact: true }).inputValue(), 'hy4-preview');
+    }
+    assert.match(await page.getByLabel('WorkBuddy AI 高档').getAttribute('title'), /very long metadata/);
+    if (width === 390) assert.equal(await page.evaluate(() => [...document.querySelectorAll('.admin-grid td:has(select),.admin-grid td:has(input)')].every(td => td.dataset.label && getComputedStyle(td, '::before').content !== 'none')), true, 'stacked controls retain visible column labels');
+    await page.screenshot({ path: path.join(output, `console-admin-${width}.png`), fullPage: true });
+  }
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.getByLabel('WorkBuddy AI 便宜档').selectOption('hy3');
   await page.getByLabel('Claude Code 中档').selectOption('sonnet');
   assert.equal(await page.getByLabel('Claude Code 中档').inputValue(), 'sonnet');
   assert.match(await page.getByLabel('Claude Code 中档').locator('option:checked').textContent(), /Sonnet5.5/);

@@ -1,5 +1,5 @@
-import { spawn } from 'node:child_process';
-import { existsSync, statSync, readFileSync, writeFileSync, renameSync, readdirSync } from 'node:fs';
+import { ChildProcess, spawn } from 'node:child_process';
+import { existsSync, statSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
@@ -32,6 +32,48 @@ export const HUB_TOOLS_PATH = path.join(REPOSITORY_ROOT, 'src', 'mcp', 'hub-tool
 // 注意：owner key 只经 AGENT_AUTOLOOP_HOME/config.json 在 MCP 子进程内读取，绝不进入这里的参数。
 export const SESSION_KIND_LABELS = { normal: '普通会话', scheduling: '调度会话', design: '设计会话' };
 const SESSION_KINDS = Object.keys(SESSION_KIND_LABELS);
+
+async function workerCloseRequest(connection, method, sessionId) {
+  let timer;
+  try {
+    await Promise.race([
+      connection.agent.request(method, { sessionId }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), 1000); }),
+    ]);
+  } catch (error) { return `${method}: ${safeMessage(error)}`; }
+  finally { clearTimeout(timer); }
+}
+
+async function terminateWorkerChild(child, processGroup) {
+  if (!(child instanceof ChildProcess)) { try { child?.kill('SIGTERM'); } catch {} return; }
+  const signal = value => {
+    if (processGroup && child.pid) {
+      try { process.kill(-child.pid, value); return; } catch {}
+    }
+    try { child.kill(value); } catch {}
+  };
+  if (process.platform === 'win32' && child.pid) {
+    await new Promise(resolve => {
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      const timer = setTimeout(() => { killer.kill(); signal('SIGKILL'); resolve(); }, 300);
+      const done = () => { clearTimeout(timer); signal('SIGKILL'); resolve(); };
+      killer.once('error', done);
+      killer.once('exit', done);
+    });
+  } else {
+    signal('SIGTERM');
+    await new Promise(resolve => setTimeout(resolve, 150));
+    // The launcher can exit before its descendants; still terminate its owned group.
+    signal('SIGKILL');
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    await new Promise(resolve => {
+      const done = () => { clearTimeout(timer); child.removeListener('exit', done); resolve(); };
+      const timer = setTimeout(done, 1000);
+      child.once('exit', done);
+    });
+  }
+}
 
 // 移动端会话视图模型（DAG 节点 sessions）：纯投影 helper，不启动/不写会话、不碰浏览器。
 // 只暴露可安全渲染的字段；缺失值留空，绝不编造状态、模型、项目或转录。
@@ -407,9 +449,11 @@ export class SchedulingSessionManager {
     return this.start({ kind: record.kind || 'scheduling', prompt, project: record.project, continuedFrom: record.id, planApproved: record.planApproved === true, platform: record.platform || null });
   }
 
-  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null } = {}) {
+  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false } = {}) {
+    workerSignal?.throwIfAborted();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
+    const sessionCwd = this.#projectCwd(projectId);
     const base = sessionKind === 'design'
       ? buildDesignPrompt({ project: projectId })
       : sessionKind === 'scheduling'
@@ -421,20 +465,28 @@ export class SchedulingSessionManager {
       : prompt ? `${base}\n\n【本次附加说明】\n${prompt}` : base;
     const text = this.#validatePrompt(composed, 64000);
     const checkSlot = () => {
-      const duplicate = [...this.sessions.values()].find(session => session.project === projectId && (session.kind || 'scheduling') === sessionKind);
+      const duplicate = [...this.sessions.values()].find(session => {
+        if ((session.kind || 'scheduling') !== sessionKind) return false;
+        if (session.project === projectId) return true;
+        // Worker aliases also conflict with ordinary sessions already writing in the same directory.
+        if (workerLaunch || session.workerSession) {
+          try { return realpathSync.native(session.cwd) === realpathSync.native(sessionCwd); } catch { /* unavailable workspace */ }
+        }
+        return false;
+      });
       if (duplicate) throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}（${duplicate.id.slice(0, 8)}），请先关闭再开启`, { status: 409, conflict: { sessionId: duplicate.id, kind: sessionKind, project: projectId } });
       if (this.sessions.size >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
     };
     checkSlot();
+    workerSignal?.throwIfAborted();
     // §6：调度会话从首轮起进入 Hub，绝不派生私有 ACP 进程；normal/design 保持既有 ACP 语义。
     // Hub 路径：护栏/任务说明（base）进本轮资料文件，事件正文只放用户原话，避免 4000 码点预算截掉用户需求。
     if (sessionKind === 'scheduling' && this.hubScheduling) {
       const userText = String(prompt ?? '').trim() || '按调度会话护栏开局：读 open 事项并汇报处理清单。';
       return this.#startHubSession({ projectId, text: this.#validatePrompt(userText, 64000), guide: base, continuedFrom });
     }
-    const sessionCwd = this.#projectCwd(projectId);
-    let launch = null;
-    try { launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null; } catch { launch = null; }
+    let launch = workerLaunch;
+    if (!launch) try { launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null; } catch { launch = null; }
     checkSlot();
     if (platform && !launch) throw new SchedulingSessionError(`所选平台「${platform}」不可用于${SESSION_KIND_LABELS[sessionKind]}（未登记、只读或缺少启动命令）`, { status: 400 });
     const use = launch?.use || 'codex';
@@ -453,7 +505,9 @@ export class SchedulingSessionManager {
     } else if (use === 'acp') {
       command = [...launch.command, ...(launch.model ? ['--model', launch.model] : [])];
     } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
-    const child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+    const workerProcessGroup = Boolean(workerLaunch) && process.platform !== 'win32';
+    const child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
+      ...(workerProcessGroup ? { detached: true } : {}) });
     if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
     let stderrTail = '';
     child.stderr.on('data', chunk => { stderrTail = (stderrTail + chunk.toString()).slice(-4096); });
@@ -488,6 +542,9 @@ export class SchedulingSessionManager {
       promptTurn: null,
       closed: false,
       knownCalls: new Map(),
+      workerReceiptRepair,
+      workerSession: Boolean(workerLaunch),
+      workerProcessGroup,
     };
     this.sessions.set(record.id, record);
 
@@ -529,7 +586,10 @@ export class SchedulingSessionManager {
       }
     }).catch(() => {});
 
+    const abortStartup = () => { record.closed = true; this.#destroyRecord(record); };
+    workerSignal?.addEventListener('abort', abortStartup, { once: true });
     try {
+      workerSignal?.throwIfAborted();
       const initialized = await connection.agent.request(methods.agent.initialize, {
         protocolVersion: 1,
         clientCapabilities: {},
@@ -548,7 +608,7 @@ export class SchedulingSessionManager {
       if (use !== 'codex') {
         // Claude Code / WorkBuddy 没有 Codex 的沙箱模式：设计会话 plan（只规划），普通会话 default（每次越权都问）。
         // 越出预授权范围的请求由控制台权限矩阵转成会话内决策卡，不靠平台自己的审批 UI。
-        await this.#applyPlatformMode(record, sessionKind === 'design' && !record.planApproved ? 'plan' : 'default');
+        await this.#applyPlatformMode(record, workerReceiptRepair || (sessionKind === 'design' && !record.planApproved) ? 'plan' : 'default');
         if (launch?.model && use === 'claude') {
           const selected = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: 'model', value: launch.model });
           const current = selected?.configOptions?.find(option => option.id === 'model')?.currentValue;
@@ -563,18 +623,21 @@ export class SchedulingSessionManager {
       } else if (sessionKind === 'design') {
         if (record.planApproved) await this.#applyApprovedDesign(record);
         else await this.#applyDesignGuards(record);
-      } else await this.#applySandboxMode(record, sessionKind === 'normal' ? 'workspace-write' : 'read-only');
+      } else await this.#applySandboxMode(record, sessionKind === 'normal' && !workerReceiptRepair ? 'workspace-write' : 'read-only');
+      workerSignal?.throwIfAborted();
       record.status = 'idle';
 
       this.#pushMessage(record, 'user', text);
-      this.#runTurn(record, text, sessionKind === 'normal' ? [BRANCH_DISCIPLINE_PROMPT] : []);
+      this.#runTurn(record, text, sessionKind === 'normal' && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT] : []);
       return toPublicSession(record);
     } catch (error) {
       record.status = 'error';
       record.error = safeMessage(error);
-      this.#destroyRecord(record);
+      await this.#destroyRecord(record);
       const openLabel = { normal: '开启普通会话失败', scheduling: '开启调度会话失败', design: '开启会话失败（设计会话，已按只读 + Plan Mode 要求关闭）' }[sessionKind] || '开启会话失败';
       throw new SchedulingSessionError(`${openLabel}：${record.error}`, { status: 502 });
+    } finally {
+      workerSignal?.removeEventListener('abort', abortStartup);
     }
   }
 
@@ -1012,16 +1075,31 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       return toPublicSession(record);
     }
     record.status = 'closing';
+    if (record.workerSession) record.closed = true;
     record.updatedAt = this.now().toISOString();
     this.#cancelPendingPermissions(record); // 先回「取消」再关连接，适配器才收得到
-    if (record.sessionId) {
-      try { await record.connection.agent.request(methods.agent.session.cancel, { sessionId: record.sessionId }); } catch {}
-      try { await record.connection.agent.request(methods.agent.session.close, { sessionId: record.sessionId }); } catch {}
+    const cleanupWarnings = [];
+    try {
+      if (record.sessionId) {
+        if (record.workerSession) {
+          for (const method of [methods.agent.session.cancel, methods.agent.session.close]) {
+            const warning = await workerCloseRequest(record.connection, method, record.sessionId);
+            if (warning) cleanupWarnings.push(warning);
+          }
+        } else {
+          try { await record.connection.agent.request(methods.agent.session.cancel, { sessionId: record.sessionId }); } catch {}
+          try { await record.connection.agent.request(methods.agent.session.close, { sessionId: record.sessionId }); } catch {}
+        }
+      }
+    } finally {
+      if (record.workerSession) record.status = 'closed';
+      record.updatedAt = this.now().toISOString();
+      this.#persist(record);
+      await this.#destroyRecord(record);
     }
-    record.updatedAt = this.now().toISOString();
-    this.#persist(record);
-    this.#destroyRecord(record);
-    return toPublicSession({ ...record, status: 'closed', updatedAt: record.updatedAt });
+    const cleanupWarning = cleanupWarnings.length ? `ACP cleanup required process termination: ${cleanupWarnings.join('; ')}` : null;
+    if (cleanupWarning) console.error(`[worker-cleanup] ${record.id}: ${cleanupWarning}`);
+    return { ...toPublicSession({ ...record, status: 'closed', updatedAt: record.updatedAt }), ...(cleanupWarning ? { cleanupWarning } : {}) };
   }
 
   dispose() {
@@ -1074,6 +1152,7 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     let decision;
     try {
       decision = decideByKind({ kind, params, known: record?.knownCalls?.get(params?.toolCall?.toolCallId), workspace: record?.cwd, writableDir: this.writableDir });
+      if (record?.workerReceiptRepair) decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '回执修复不允许调用工具' };
     } catch (error) {
       decision = { allow: false, reason: `裁定异常：${safeMessage(error)}`, optionId: null, toolKind: null, command: '', paths: [], title: '' };
     }
@@ -1304,6 +1383,7 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       prompt: [{ type: 'text', text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
     });
     const finish = (reply, stopReason, error) => {
+      if (record.workerSession && record.closed) return;
       const interrupted = record.interruptRequested;
       record.liveText = '';
       record.activity = '';
@@ -1353,9 +1433,12 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
   }
 
   #destroyRecord(record) {
+    if (record.workerSession) record.closed = true;
     this.#cancelPendingPermissions(record);
-    this.sessions.delete(record.id);
     try { record.connection?.close(); } catch {}
+    if (record.workerSession) return record.termination ||= terminateWorkerChild(record.child, record.workerProcessGroup)
+      .finally(() => this.sessions.delete(record.id));
+    this.sessions.delete(record.id);
     try { record.child?.kill('SIGTERM'); } catch {}
   }
 }

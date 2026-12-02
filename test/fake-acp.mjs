@@ -4,7 +4,7 @@ const line = value => `${JSON.stringify(value)}\n`;
 
 // 最小假 ACP 适配器：首个 prompt 返回后依次下发 permissions 中的 session/request_permission，
 // 并按 id 收集控制台的裁决（outcomes[id]）。
-export function fakeAcp({ permissions = [], updates = [], failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null } = {}) {
+export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null } = {}) {
   const requests = [];
   const outcomes = {};
   const stdin = new PassThrough(); const stdout = new PassThrough(); const stderr = new PassThrough();
@@ -19,7 +19,11 @@ export function fakeAcp({ permissions = [], updates = [], failSetMode = false, m
       if (!raw.trim()) continue;
       const message = JSON.parse(raw); requests.push(message);
       if (!message.method) { if (message.result) outcomes[message.id] = message.result.outcome; continue; }
-      if (message.method === 'initialize') respond(message, { agentInfo: { name: 'fake-codex' }, agentCapabilities: {} });
+      if (message.method === 'initialize') {
+        const initialized = () => { if (!stdout.writableEnded) respond(message, { agentInfo: { name: 'fake-codex' }, agentCapabilities: {} }); };
+        if (initializeDelayMs) setTimeout(initialized, initializeDelayMs);
+        else initialized();
+      }
       else if (message.method === 'session/new') respond(message, { sessionId: 'fake-session' });
       // 对齐 @agentclientprotocol/codex-acp@2.6.0 真实行为：set_mode 成功响应是空对象，configOptions 只在 set_config_option 响应里。
       else if (message.method === 'session/set_mode') {

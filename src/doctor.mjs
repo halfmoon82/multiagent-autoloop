@@ -109,7 +109,7 @@ async function checkSelectedPlatforms(home, options) {
     const entry = PLATFORM_CATALOG.find(platform => platform.id === id);
     const checkId = `selected-platform-${id || index + 1}`;
     if (!entry) { checks.push(fail(checkId, '所选平台不在支持目录中', '从安装手册列出的平台中重新选择')); continue; }
-    const template = templates.find(platform => platform.use === id || (id === 'codebuddy' && platform.use === 'acp'));
+    const template = templates.find(platform => platform.use === id || (id === 'codebuddy' && ['acp', 'console-acp'].includes(platform.use)));
     if (!template) { checks.push(fail(checkId, `${entry.name} 尚未登记为执行端`, '先在运行规则中登记所选平台')); continue; }
     const executorId = template.id;
     const agent = agents[executorId];

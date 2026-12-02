@@ -162,7 +162,7 @@ CHECK() {
 ### 1.6 登记执行者与持久项目根目录
 
 - **动作**：
-  1. 只为已选、已安装的平台登记执行者。1.4 的 `init` 通常已生成起步 `rules.json`，此时**不覆盖**；已有规则和 Agent 不替换。新增 WorkBuddy/CodeBuddy 执行者必须保持 `access: "read"`，并使用平台的 `plan` 权限模式；控制台对其启动命令执行 ACP `initialize` 核验，成功后才登记适配能力，不向规则写入额外字段。
+  1. 只为已选、已安装的平台登记执行者。1.4 的 `init` 通常已生成起步 `rules.json`，此时**不覆盖**；已有规则和 Agent 不替换。WorkBuddy/CodeBuddy 按用户已明确的用途登记：开发/编辑用 `dev`，审计/只读用 `audit`；新登记用途不明确时才询问，既有只读意图默认保留。使用下面的登记工具，不给 Hub 规则添加控制台私有字段。
   2. 逐项请用户确认 Git 仓库根路径，只选其明确选择的仓库，不扫描整个主目录。预览每个绝对路径，并验证目录存在且 `git -C <path> rev-parse --show-toplevel` 与该路径一致；不自动加入工作树、备份或依赖目录。
   3. 保留 `config.json` 其他字段，把规范化后的路径写入 `projectRoots`。用临时文件 + rename，并保留原文件权限。`AUTOLOOP_PROJECT_ROOTS` 仅作兼容入口，不作为持久保存方式。
 - **验证**：
@@ -173,6 +173,36 @@ CHECK() {
   ```
   上游校验退出码 0；doctor 对每个所选 CLI 与每个项目根目录分别列出状态。登录或 ACP 状态未知不得标成可用。
 - **失败修复**：`rules-draft` 失败按其 detail 逐条修；上游 check 报错按提示修字段。执行端缺失时只登记已选平台；项目路径不是 Git 根时回到路径预览修正。
+
+#### WorkBuddy 用途与受控开发桥接
+
+CodeBuddy 的 `--permission-mode default` 是正常审批下的可写模式，`plan` 是计划模式；本集成仅使用这两种模式，不使用绕过审批的模式。先核对安装版本的帮助与 ACP 模式元数据（本轮只读盘点版本为 2.188.1），不能只凭可执行或握手成功宣称能开发。
+
+上游原生 `use: "acp"` 的 `access: "edit"` 只允许工作区文件编辑和读/搜索，**所有 execute 请求都拒绝**，无法据此运行构建和测试。开发登记使用本控制台提供的 `console-acp` 插件：Hub 轮次转交本机控制台普通会话，复用 `src/session-permission.mjs`、模式落账核验、权限审计和会话内「允许一次/拒绝」回调。工作区编辑、测试按既有策略执行；强推硬拒绝；需要主人的操作继续显示权限卡。没有额外的全权限或绕过开关。
+
+在最终安装目录运行，`--root` 是运行目录；插件记录本安装目录的绝对启动路径，迁移/移除安装目录前须重新登记。控制台须在同机运行并已登记项目根目录（包含派发 worktree）；桥接只接受直接回环访问，不接受公网或移动代理入口。
+
+```bash
+# 已有执行者：只预览。intent=dev 是用户明确选择开发后的变更；audit 明确保留只读。
+node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent dev --dry-run
+node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent dev
+# 已明确只读的安装：原生 ACP + read + plan，不安装开发桥接。
+node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent audit
+# 不传 intent：保留已有用途，不静默升级只读权限。
+node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy
+```
+
+新登记还需 `--worker <已登记本机worker名> --executable <codebuddy绝对路径>`。非默认控制台端口使用 `--console-url http://127.0.0.1:<端口>`。工具在状态锁内生成草稿、执行上游 `check`、备份原规则，再原子替换；更新指定执行者和已生成三档的适配器/权限模式，保留各档模型、其他执行者、规则和配置。不修改登录或凭据。`config.json` 的 `selectedPlatforms` 仍按 1.1a 保存，不由此工具改写。
+
+开发规则必须 `resume: false`：每轮业务新建普通会话，完成/失败时关闭并留存档；不恢复旧 ACP 进程，也不支持通用业务续跑。启动前由客户端生成请求身份，同一身份只启动一次且绑定完整启动参数；即使启动响应丢失，也按该身份取消。初始化期间取消会阻止后续业务提示词，取消先到时拒绝迟到的创建请求。
+
+开发桥接关闭 worker 会话时，先取消未答复的权限卡；ACP 取消和关闭请求各最多等待 1 秒，超时也继续关闭连接、留存会话与权限审计。随后终止本次启动拥有的进程：POSIX 使用独立进程组，先 SIGTERM、150 毫秒后 SIGKILL（含组内后代）；Windows 使用该子进程的 taskkill 进程树清理。清理结束才释放工作区槽位，不扫描或终止其他会话进程。交互式会话与 Hub 调度会话的关闭方式不变。
+
+上游 Hub 即使规则为 `resume: false`，遇到损坏回执仍会携带上一轮 `session` 发送 `repairPrompt`。桥接返回的是私有请求标识：仅对同一工作区、命令和模型的已完成答复接受这种回执修复。控制台从私有记录取原始最终答复（包括待决问题和原回执），以新 ACP 会话的 `plan` 模式重写回执，并通过既有权限裁定和审计明确拒绝所有工具请求；不附业务分支操作提示，不重做文件编辑或命令。完整重写文本仍交给 Hub 原有回执解析器校验，不剥除损坏回执或伪造成功。私有记录只在当前控制台进程中保留；重启后或记录缺失时拒绝修复，不重跑业务。
+
+并发、会话数量和同工作区唯一性沿用控制台限制；控制台离线、模式核验失败或调用超时会使轮次失败，不回退到其他执行者。只读审计保持原生 ACP 的限制。交互式普通 WorkBuddy 会话使用 `default`；设计会话批准前仍使用 `plan`，批准后才转 `default`。
+
+验收应分别记录：规则 `check`、安装预览、ACP 初始化/新建及 `mode` 回读、假 ACP 的 edit/execute/拒绝/人工批准回调，以及在单独授权后执行的真实开发轮次。未发送推理提示词时，模型额度与实际开发可用性仍未验证；元数据不能证明认证或计费。
 
 ### 1.7 启动控制台
 
@@ -209,7 +239,7 @@ CHECK() {
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const ok=Boolean(r.lastSaved)&&r.platforms.some(p=>p.tiers);console.log(ok?"ok":"分档尚未保存");process.exit(ok?0:1)'
   ```
 - **失败修复**：页面提示「三档要么都填，要么都不填」或「模型名不合法」→ 按提示改后再保存；「主/备平台必须是已登记的平台」或「主平台和备用平台不能相同」→ 在「工作分配」里改选两个列表中实际存在的不同平台；「是只读执行者，不能承担…」→ 选可写平台；平台列表为空 → 回到 1.6 检查 `agents` 登记。
-- 工作分配显示所有登记平台并解释禁用原因；WorkBuddy 配齐三档后可用于审阅，其只读权限与 plan 模式保持不变，不能用于开发、调度或可写会话。积分仅展示 CLI 原文，不根据模型 ID 宣称免费或补造未上报模型。
+- 工作分配显示所有登记平台并解释禁用原因。只读 WorkBuddy 配齐三档后可用于审阅，保持 `read` / `plan`，不能用于开发、调度或可写会话；明确选择开发的登记走 1.6 的 `console-acp` / `edit` / `default` 桥接，三档生成保留这套模式。积分仅展示 CLI 原文，不根据模型 ID 宣称免费或补造未上报模型。
 
 ### 1.9 阶段一总自检
 

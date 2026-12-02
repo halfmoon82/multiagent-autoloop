@@ -46,6 +46,21 @@ const settings = (over = {}) => ({
 });
 const opts = { check: async () => {}, catalog, dagProjects: ['/p/auto'] };
 
+test('console-backed ACP development tiers keep edit/default and model flags without private rule fields', async () => {
+  const raw = baseRules();
+  raw.agents.workbuddy = { name: 'WorkBuddy', worker: 'w', use: 'console-acp', access: 'edit', command: ['/bin/codebuddy', '--acp', '--permission-mode', 'default'] };
+  const config = setup(raw);
+  await applyPlatformModels(config, settings(), { ...opts, probe: agent => ({ ...verifiedProbe(agent), sessionAdapter: agent.use === 'console-acp' ? 'verified-acp' : verifiedProbe(agent).sessionAdapter }) });
+  const saved = rulesOf(config);
+  for (const [tier, model] of [['light', 'hy4flash-free'], ['standard', 'hy4std'], ['heavy', 'deepseek-v4-pro']]) {
+    const agent = saved.agents[`workbuddy-tier-${tier}`];
+    assert.equal(agent.use, 'console-acp');
+    assert.equal(agent.access, 'edit');
+    assert.deepEqual(agent.command, ['/bin/codebuddy', '--acp', '--permission-mode', 'default', '--model', model]);
+    assert.deepEqual(Object.keys(agent).sort(), ['access', 'command', 'name', 'use', 'worker']);
+  }
+});
+
 test('平台自动发现：只列 AI 执行者，排除脚本与生成的分档执行者；带默认模型与可选模型', () => {
   const raw = baseRules();
   raw.agents['workbuddy-tier-light'] = { ...raw.agents.workbuddy };

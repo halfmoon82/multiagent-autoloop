@@ -26,7 +26,8 @@ const WRITE_ROLES = new Set(['dev', 'coord']);
 // 会话能直接开的平台：Codex（内置 Codex ACP 适配器，带只读/工作区写沙箱）、Claude Code（claude-agent-acp）、
 // WorkBuddy 等 ACP 执行者（读其登记的 command）。后两者没有 Codex 那样的沙箱，安全靠控制台权限矩阵：
 // 设计会话固定 plan 模式、普通会话 default 模式，所有越出预授权范围的请求都出会话内决策卡由主人裁定。
-const SESSION_USES = new Set(['codex', 'claude', 'acp']);
+const SESSION_USES = new Set(['codex', 'claude', 'acp', 'console-acp']);
+const isAcp = agent => agent.use === 'acp' || agent.use === 'console-acp';
 
 export const tierAgentId = (platform, tier) => `${platform}-tier-${tier}`;
 export function parseTierAgent(id) {
@@ -71,7 +72,7 @@ export function defaultModelOf(agent) {
   if (agent.use === 'codex') {
     try { return readFileSync(path.join(home(), '.codex', 'config.toml'), 'utf8').match(/^model\s*=\s*"([^"]+)"/m)?.[1] ?? null; } catch { return null; }
   }
-  if (agent.use === 'acp') {
+  if (isAcp(agent)) {
     const settings = readJson(path.join(home(), '.codebuddy', 'settings.json'));
     return typeof settings?.model === 'string' ? settings.model : null;
   }
@@ -122,14 +123,14 @@ function parseNativeAuthStatus(use, output) {
 export function defaultProbe(agent) {
   const command = agent.program || (Array.isArray(agent.command) ? agent.command[0] : (agent.use === 'codex' ? 'codex' : agent.use === 'claude' ? 'claude' : null));
   const executable = executableAvailable(command);
-  const sessionAdapter = nativeSessions.has(agent.use) ? 'native' : agent.use === 'acp' ? 'unknown' : null;
+  const sessionAdapter = nativeSessions.has(agent.use) ? 'native' : isAcp(agent) ? 'unknown' : null;
   const authStatus = executable && nativeSessions.has(agent.use) ? nativeAuthStatus(agent.use, command) : 'unknown';
   return { executable, authStatus, sessionAdapter };
 }
 export async function defaultProbeAsync(agent) {
   const command = agent.program || agent.command?.[0] || (nativeSessions.has(agent.use) ? agent.use : null);
   const executable = executableAvailable(command);
-  const capability = { executable, authStatus: 'unknown', sessionAdapter: nativeSessions.has(agent.use) ? 'native' : agent.use === 'acp' ? 'unknown' : null };
+  const capability = { executable, authStatus: 'unknown', sessionAdapter: nativeSessions.has(agent.use) ? 'native' : isAcp(agent) ? 'unknown' : null };
   if (executable && nativeSessions.has(agent.use)) {
     capability.authStatus = await new Promise(resolve => {
       execFile(command, agent.use === 'codex' ? ['login', 'status'] : ['auth', 'status', '--json'], {
@@ -137,7 +138,7 @@ export async function defaultProbeAsync(agent) {
       }, (error, stdout, stderr) => resolve(error && (error.killed || error.code === 'ENOENT') ? 'unknown' : parseNativeAuthStatus(agent.use, [stdout, stderr].filter(Boolean).join('\n'))));
     });
   }
-  if (agent.use === 'acp' && capability.executable) capability.sessionAdapter = await probeAcp(agent.command);
+  if (isAcp(agent) && capability.executable) capability.sessionAdapter = await probeAcp(agent.command);
   return capability;
 }
 async function asyncPlatformProbe(raw) {
@@ -155,7 +156,7 @@ export async function sessionPlatformsAsync(config, options = {}) {
   const data = await readPlatformModelsAsync(config, options);
   return sessionPlatformChoices(config, data);
 }
-const hostKey = agent => (agent.use === 'acp' && Array.isArray(agent.command) && agent.command[0] ? `acp:${agent.command[0]}` : agent.use);
+const hostKey = agent => (isAcp(agent) && Array.isArray(agent.command) && agent.command[0] ? `acp:${agent.command[0]}` : agent.use);
 const accessRank = agent => ({ full: 0, edit: 1, read: 2 }[agent.access || 'edit'] ?? 1);
 
 export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [], probe = defaultProbe } = {}) {
@@ -173,7 +174,7 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
     // 可写优先（分档执行者复制模板的权限，开发/调度需要写）；同权限内再按在用偏好、同名、被引用多少。
     const [id, agent] = [...members].sort((a, b) => accessRank(a[1]) - accessRank(b[1]) || order(a[0]) - order(b[0]) || (b[0] === b[1].use) - (a[0] === a[1].use) || uses(b[0]) - uses(a[0]))[0];
     let models = null;
-    try { models = catalog[agent.use] ? catalog[agent.use](agent) : null; } catch { models = null; }
+    try { models = catalog[isAcp(agent) ? 'acp' : agent.use]?.(agent) || null; } catch { models = null; }
     const defaultModel = defaultModelOf(agent);
     const catalogAvailable = Boolean(models?.length);
     const modelOptions = (models || []).map(model => typeof model === 'string' ? { id: model, label: model, support: 'reported' } : model);
@@ -185,17 +186,17 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
     const sessionCapable = access !== 'read' && (capability.sessionAdapter === 'native' || capability.sessionAdapter === 'verified-acp');
     const authStatus = capability.authStatus || 'unknown';
     const availability = capability.executable === false ? 'unavailable'
-      : agent.use === 'acp' && capability.sessionAdapter !== 'verified-acp' ? 'unknown'
+      : isAcp(agent) && capability.sessionAdapter !== 'verified-acp' ? 'unknown'
         : authStatus === 'unauthenticated' ? 'unauthenticated'
           : authStatus === 'unknown' ? 'unknown'
             : capability.executable === true ? 'available' : 'unknown';
     const reasons = [];
     if (availability === 'unavailable') reasons.push(`未找到可执行文件 ${Array.isArray(agent.command) ? agent.command[0] : agent.use}`);
-    if (agent.use === 'acp' && capability.sessionAdapter !== 'verified-acp') reasons.push('ACP 握手尚未验证');
+    if (isAcp(agent) && capability.sessionAdapter !== 'verified-acp') reasons.push('ACP 握手尚未验证');
     if (authStatus === 'unknown') reasons.push('登录状态未能自动核实');
     if (authStatus === 'unauthenticated') reasons.push('尚未登录');
     if (access === 'read' && SESSION_USES.has(agent.use)) reasons.push('只读执行者不能启动会话');
-    const adapter = PLATFORM_CATALOG.find(entry => entry.id === agent.use || (entry.id === 'codebuddy' && agent.use === 'acp'));
+    const adapter = PLATFORM_CATALOG.find(entry => entry.id === agent.use || (entry.id === 'codebuddy' && isAcp(agent)));
     return {
       id, name: HOST_NAMES[agent.use] || agent.name || adapter?.name || id, use: agent.use, access,
       sessionCapable, availability, authStatus,
@@ -345,7 +346,7 @@ function validate(input, platforms) {
 // ---- rules.json 生成 ----
 function tierAgent(base, tier, model) {
   const agent = { ...base, name: `${base.name || 'agent'}·${tier}` };
-  if (base.use === 'acp' && Array.isArray(base.command)) {
+  if (isAcp(base) && Array.isArray(base.command)) {
     const command = [];
     for (let i = 0; i < base.command.length; i++) {
       if (base.command[i] === '--model' || base.command[i] === '-m') { i++; continue; }
@@ -448,12 +449,12 @@ export async function sessionLaunch(config, kind, platformId = null) {
   try { raw = JSON.parse(readFileSync(config.rulesFile, 'utf8')); } catch { return null; }
   const agent = raw.agents?.[id];
   if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') return null;
-  if (agent.use === 'acp' && await probeAcp(agent.command) !== 'verified-acp') return null;
+  if (isAcp(agent) && await probeAcp(agent.command) !== 'verified-acp') return null;
   const tier = item?.tier && TIERS.includes(item.tier) ? item.tier : 'light';
   const model = saved?.platforms?.[id]?.[tier] || (platformId ? null : undefined);
   if (model === undefined) return null;
   let command = null;
-  if (agent.use === 'acp') {
+  if (isAcp(agent)) {
     if (!Array.isArray(agent.command) || !agent.command.length) return null;
     command = [];
     for (let i = 0; i < agent.command.length; i++) {
@@ -462,7 +463,7 @@ export async function sessionLaunch(config, kind, platformId = null) {
       command.push(agent.command[i]);
     }
   }
-  return { platform: id, use: agent.use, tier, model, label: HOST_NAMES[agent.use] || agent.name || id, command,
+  return { platform: id, use: isAcp(agent) ? 'acp' : agent.use, tier, model, label: HOST_NAMES[agent.use] || agent.name || id, command,
     ...(agent.use === 'claude' ? { program: agent.program || agent.command?.[0] || 'claude' } : {}) };
 }
 

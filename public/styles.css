@@ -217,6 +217,19 @@ form.session-message .button{white-space:nowrap}
 .note{background:#fff8ec;border:1px solid #f0dcb8;color:#7a4a10;border-radius:10px;padding:12px 16px;font-size:13px}
 .admin-actions{display:flex;gap:10px;justify-content:flex-end;align-items:center}.admin-actions .subtle{margin-right:auto}
 @media(max-width:900px){.admin-layout{grid-template-columns:1fr}.admin-grid{display:block;overflow-x:auto}}
+#admin-platform-models .admin-grid{display:table;table-layout:fixed;overflow:visible}
+#admin-platform-models .admin-grid th,#admin-platform-models .admin-grid td{overflow-wrap:anywhere;padding:12px}
+#admin-platform-models .admin-grid select,#admin-platform-models .admin-grid input{width:100%;min-width:0}
+#admin-platform-models .panel-heading{flex-wrap:wrap;gap:8px}
+#admin-platform-models .admin-preview,#admin-platform-models .admin-foot{overflow-wrap:anywhere}
+@media(max-width:600px){
+  #admin-platform-models .admin-grid thead{display:none}
+  #admin-platform-models .admin-grid tbody,#admin-platform-models .admin-grid tr,#admin-platform-models .admin-grid td{display:block;width:100%}
+  #admin-platform-models .admin-grid tr{padding:8px 0;border-bottom:1px solid var(--line)}
+  #admin-platform-models .admin-grid td{border:0;padding:6px 16px}
+  #admin-platform-models .admin-grid td:not(:first-child)::before{content:attr(data-label);display:block;margin-bottom:5px;color:var(--muted);font-size:12px}
+  #admin-platform-models .admin-actions{flex-wrap:wrap}
+}
 /* 设备授权管理后台：一次性二维码与设备/审计列表 */
 .device-qr{display:flex;flex-direction:column;gap:10px;padding:16px 20px;border-top:1px solid var(--line)}
 .device-qr[hidden]{display:none}
