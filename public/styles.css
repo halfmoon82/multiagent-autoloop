@@ -210,6 +210,7 @@ form.session-message .button{white-space:nowrap}
 .admin-grid select,.admin-grid input{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:#fff;font-size:13px;min-width:150px;max-width:100%}
 .admin-grid td.dim{color:var(--muted);font-size:12px}
 .admin-name{font-weight:700;font-size:14px}.admin-name small{display:block;font-weight:400;color:var(--muted);font-size:12px;margin-top:3px}
+.runtime-validation{display:block;font-size:12px;font-weight:400;color:var(--muted);line-height:1.6;margin-top:6px;overflow-wrap:anywhere;min-width:0}
 .admin-foot{padding:10px 20px 14px}
 .admin-floors{padding:12px 20px 14px 38px;margin:0;display:grid;gap:6px;font-size:13px;line-height:1.6}
 .admin-preview{padding:12px 20px;font-size:13px;line-height:1.9}

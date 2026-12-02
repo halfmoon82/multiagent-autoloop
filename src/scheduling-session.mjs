@@ -20,6 +20,7 @@ import { readFinalMessage, readPartialMessage } from './run-output.mjs';
 import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { probeClaudeModels } from './acp-probe.mjs';
+import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
@@ -32,6 +33,7 @@ export const HUB_TOOLS_PATH = path.join(REPOSITORY_ROOT, 'src', 'mcp', 'hub-tool
 // 注意：owner key 只经 AGENT_AUTOLOOP_HOME/config.json 在 MCP 子进程内读取，绝不进入这里的参数。
 export const SESSION_KIND_LABELS = { normal: '普通会话', scheduling: '调度会话', design: '设计会话' };
 const SESSION_KINDS = Object.keys(SESSION_KIND_LABELS);
+const authenticationFailure = message => /auth(?:entication|orization)?[ _:-]*(?:failed|failure|required|error)|unauthori[sz]ed|(?:invalid|expired|missing)[ _:-]*(?:credentials?|token|api.?key)|(?:credentials?|token).*(?:invalid|expir)|(?:log.?in|sign.?in)[ _:-]*(?:required|failed)|please (?:log.?in|sign.?in)|not (?:authenticated|logged in)|(?:登录|认证).*(?:失败|过期|失效)/i.test(message || '');
 
 async function workerCloseRequest(connection, method, sessionId) {
   let timer;
@@ -214,6 +216,7 @@ function toPublicSession(record) {
     sessionId: record.sessionId,
     agent: record.agent,
     model: record.model || null,
+    reportedModel: record.reportedModel || null,
     tier: record.tier || null,
     platform: record.platform || null,
     platformLabel: record.platformLabel || null,
@@ -486,7 +489,7 @@ export class SchedulingSessionManager {
       return this.#startHubSession({ projectId, text: this.#validatePrompt(userText, 64000), guide: base, continuedFrom });
     }
     let launch = workerLaunch;
-    if (!launch) try { launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null; } catch { launch = null; }
+    if (!launch) launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null;
     checkSlot();
     if (platform && !launch) throw new SchedulingSessionError(`所选平台「${platform}」不可用于${SESSION_KIND_LABELS[sessionKind]}（未登记、只读或缺少启动命令）`, { status: 400 });
     const use = launch?.use || 'codex';
@@ -505,12 +508,15 @@ export class SchedulingSessionManager {
     } else if (use === 'acp') {
       command = [...launch.command, ...(launch.model ? ['--model', launch.model] : [])];
     } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
+    const runtimeValidation = beginRuntimeValidation(launch?.runtimeValidation, this.now());
     const workerProcessGroup = Boolean(workerLaunch) && process.platform !== 'win32';
-    const child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
-      ...(workerProcessGroup ? { detached: true } : {}) });
-    if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
+    let child;
+    try {
+      child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
+        ...(workerProcessGroup ? { detached: true } : {}) });
+      if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
+    } catch (error) { finishRuntimeValidation(runtimeValidation, { at: this.now() }); throw error; }
     let stderrTail = '';
-    child.stderr.on('data', chunk => { stderrTail = (stderrTail + chunk.toString()).slice(-4096); });
 
     const record = {
       id: randomUUID(),
@@ -521,6 +527,8 @@ export class SchedulingSessionManager {
       platform: launch?.platform || null,
       platformLabel: launch?.label || 'Codex',
       model: launch?.model || null,
+      runtimeValidation,
+      reportedModel: null,
       tier: launch?.tier || null,
       cwd: sessionCwd,
       status: 'initializing',
@@ -547,6 +555,11 @@ export class SchedulingSessionManager {
       workerProcessGroup,
     };
     this.sessions.set(record.id, record);
+    child.stderr.on('data', chunk => {
+      stderrTail = (stderrTail + chunk.toString()).slice(-4096);
+      // stdout and stderr can drain in either order during process exit.
+      if (record.closed && authenticationFailure(stderrTail)) this.#recordRuntimeValidation(record, false, { message: stderrTail });
+    });
 
     const touch = note => { record.updatedAt = this.now().toISOString(); return note; };
     const acpClient = client({ name: 'autoloop-console' })
@@ -571,6 +584,7 @@ export class SchedulingSessionManager {
     const connection = acpClient.connect(stream);
     record.connection = connection;
     connection.closed.then(() => {
+      if (record.status === 'running' || record.status === 'initializing' || authenticationFailure(stderrTail)) this.#recordRuntimeValidation(record, false, { message: stderrTail });
       record.closed = true;
       this.#cancelPendingPermissions(record); // 进程退出后授权卡已无人接收，清掉以免界面残留失效按钮
       if (!this.sessions.has(record.id)) return;
@@ -603,6 +617,9 @@ export class SchedulingSessionManager {
       });
       if (!session?.sessionId) throw new SchedulingSessionError('Codex ACP 没有返回会话 ID', { status: 502 });
       record.sessionId = session.sessionId;
+      if (use === 'acp' && launch?.model) {
+        await this.#verifyAcpModel(record, session);
+      }
       // 设计会话：首个 prompt 前完成沙箱/协作模式核验，任一失败即创建失败，不降级。
       // 未放行：read-only + 原生 Plan Mode（只做规划）；已放行（主人确认计划）：workspace-write + 默认协作模式（AGENTS.md §10 落盘登记）。
       if (use !== 'codex') {
@@ -631,6 +648,7 @@ export class SchedulingSessionManager {
       this.#runTurn(record, text, sessionKind === 'normal' && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT] : []);
       return toPublicSession(record);
     } catch (error) {
+      this.#recordRuntimeValidation(record, false, error);
       record.status = 'error';
       record.error = safeMessage(error);
       await this.#destroyRecord(record);
@@ -1053,7 +1071,13 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     if ((record.kind || 'scheduling') !== 'design') throw new SchedulingSessionError('只有设计会话需要放行落盘', { status: 400 });
     if (record.planApproved) return toPublicSession(record);
     if (record.closed || !record.connection || !record.sessionId) throw new SchedulingSessionError('会话已关闭，无法放行；请在已归档列表继续该会话', { status: 409 });
-    await this.#applyApprovedDesign(record);
+    try {
+      // Finish any plan-mode recheck before switching to the approved default mode.
+      await record.designGuard;
+      await this.#applyApprovedDesign(record);
+      if (record.use === 'acp' && record.model) await this.#verifyAcpModel(record);
+    }
+    catch (error) { this.#recordRuntimeValidation(record, false, error); throw error; }
     record.planApproved = true;
     record.updatedAt = this.now().toISOString();
     this.#persist(record);
@@ -1075,7 +1099,8 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       return toPublicSession(record);
     }
     record.status = 'closing';
-    if (record.workerSession) record.closed = true;
+    if (record.promptTurn && record.turnStartedAt) this.#recordRuntimeValidation(record, false);
+    record.closed = true;
     record.updatedAt = this.now().toISOString();
     this.#cancelPendingPermissions(record); // 先回「取消」再关连接，适配器才收得到
     const cleanupWarnings = [];
@@ -1108,10 +1133,35 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
 
   // 非 Codex 平台的权限模式：set_mode + 用 set_config_option(configId='mode') 复读核验（Claude Code 与 WorkBuddy 的 ACP 均支持），失败即拒绝创建。
   async #applyPlatformMode(record, modeId) {
-    await record.connection.agent.request(methods.agent.session.setMode, { sessionId: record.sessionId, modeId });
+    const changed = await record.connection.agent.request(methods.agent.session.setMode, { sessionId: record.sessionId, modeId });
+    this.#checkAcpModelReports(record, changed);
     const applied = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: 'mode', value: modeId });
+    this.#checkAcpModelReports(record, applied);
     const options = Array.isArray(applied?.configOptions) ? applied.configOptions : [];
     if (!options.some(option => option.id === 'mode' && option.currentValue === modeId)) throw new Error(`无法将会话设置为 ${modeId} 模式`);
+  }
+
+  #checkAcpModelReports(record, metadata = {}) {
+    if (record.use !== 'acp' || !record.model) return false;
+    if (record.modelConflict) throw record.modelConflict;
+    const options = (metadata.configOptions || []).filter(item => item.id === 'model' || item.category === 'model' || item.id === record.modelOptionId);
+    record.modelOptionId = options[0]?.id || record.modelOptionId || 'model';
+    const reports = options.filter(option => option.currentValue !== undefined).map(option => option.currentValue);
+    if (metadata.models?.currentModelId !== undefined) reports.push(metadata.models.currentModelId);
+    if (reports.some(model => model !== record.model)) {
+      record.reportedModel = reports.find(model => model !== record.model) ?? null;
+      record.modelConflict = new SchedulingSessionError('所选模型与 ACP 报告模型不一致，未发送提示词', { status: 502 });
+      throw record.modelConflict;
+    }
+    if (reports.length) record.reportedModel = record.model;
+    return reports.length > 0;
+  }
+
+  async #verifyAcpModel(record, metadata = {}) {
+    if (!this.#checkAcpModelReports(record, metadata)) {
+      const selected = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: record.modelOptionId, value: record.model });
+      if (!this.#checkAcpModelReports(record, selected)) throw new SchedulingSessionError('ACP 没有报告所选模型，未发送提示词', { status: 502 });
+    }
   }
 
   // 放行落盘（主人确认计划后）：workspace-write（经 #applySandboxMode）+ 退出 Plan Mode，逐个核验返回的 configOptions。
@@ -1373,18 +1423,34 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
   }
 
   #runTurn(record, text, extraBlocks = []) {
+    // Each attempt clears old green before a prompt can fail or the process can disappear.
+    if (record.runtimeValidation) record.runtimeValidation = beginRuntimeValidation(record.runtimeValidation, this.now());
     record.liveText = '';
     record.activity = '';
     record.turnStartedAt = this.now().toISOString();
     record.status = 'running';
     record.updatedAt = this.now().toISOString();
-    record.promptTurn = record.connection.agent.request(methods.agent.session.prompt, {
-      sessionId: record.sessionId,
-      prompt: [{ type: 'text', text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
-    });
-    const finish = (reply, stopReason, error) => {
-      if (record.workerSession && record.closed) return;
+    const recheckModel = record.promptStarted && record.use === 'acp' && record.model;
+    record.promptStarted = true;
+    record.promptTurn = (async () => {
+      if (recheckModel) await this.#verifyAcpModel(record);
+      if (record.closed || record.status === 'closing') throw new Error('ACP session closed before prompt');
+      return record.connection.agent.request(methods.agent.session.prompt, {
+        sessionId: record.sessionId,
+        prompt: [{ type: 'text', text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
+      });
+    })();
+    const finish = async (reply, stopReason, error) => {
+      if (record.closed) return;
+      if ((record.kind || 'scheduling') === 'design' && !error && !record.interruptRequested) {
+        record.designGuard = record.planApproved ? this.#applyApprovedDesign(record) : this.#applyDesignGuards(record);
+        try { await record.designGuard; }
+        catch (guardError) { error = new Error(`设计会话模式漂移：${safeMessage(guardError)}`); }
+        finally { record.designGuard = null; }
+      }
+      if (record.closed) return;
       const interrupted = record.interruptRequested;
+      this.#recordRuntimeValidation(record, !error && !interrupted && !record.closed && stopReason === 'end_turn' && Boolean(reply?.trim()), error);
       record.liveText = '';
       record.activity = '';
       record.turnStartedAt = null;
@@ -1399,16 +1465,6 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       }
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
-      if ((record.kind || 'scheduling') === 'design' && !error && !interrupted) {
-        // 契约：每轮结束后重复 set 并读取 configOptions 核验仍为 read-only + plan，不一致置 error。
-        this.#applyDesignGuards(record).catch(guardError => {
-          if (record.status === 'error' || record.closed) return;
-          record.status = 'error';
-          record.error = `设计会话模式漂移：${safeMessage(guardError)}`;
-          record.updatedAt = this.now().toISOString();
-          this.#persist(record);
-        });
-      }
       // 被打断的轮次收尾后，给适配器一段取消窗口再续跑队列；正常结束的轮次立即续跑
       if (interrupted) {
         setTimeout(() => {
@@ -1418,7 +1474,7 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     };
     record.promptTurn.then(response => {
       const interrupted = response?.stopReason && response.stopReason !== 'end_turn';
-      finish(interrupted ? '' : record.liveText.trim(), response?.stopReason, null);
+      return finish(interrupted ? '' : record.liveText.trim(), response?.stopReason, null);
     }).catch(error => finish('', null, error));
   }
 
@@ -1432,8 +1488,16 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     }
   }
 
+  #recordRuntimeValidation(record, success, error = null) {
+    try {
+      finishRuntimeValidation(record.runtimeValidation, { success: success && !record.closed && !record.modelConflict, reportedModel: record.reportedModel,
+        authenticationFailure: /auth|unauthor|credential|log.?in|token.*expir|登录|认证/i.test(error?.message || ''), at: this.now() });
+    } catch { console.error('[acp-runtime-validation] could not persist runtime result'); }
+  }
+
   #destroyRecord(record) {
-    if (record.workerSession) record.closed = true;
+    if (record.status === 'running' || record.status === 'initializing') this.#recordRuntimeValidation(record, false);
+    record.closed = true;
     this.#cancelPendingPermissions(record);
     try { record.connection?.close(); } catch {}
     if (record.workerSession) return record.termination ||= terminateWorkerChild(record.child, record.workerProcessGroup)

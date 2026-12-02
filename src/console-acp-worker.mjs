@@ -2,6 +2,8 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isWithin } from './session-permission.mjs';
+import { defaultModelOf } from './platform-models.mjs';
+import { runtimeValidationContext } from './acp-runtime-validation.mjs';
 
 export function localConsoleUrl(value) {
   const url = new URL(value);
@@ -23,7 +25,9 @@ export function resolveWorkerLaunch(config, body) {
     && (agent.model || null) === (body.model || null));
   if (!entry) throw new Error('worker command/model is not registered for console-acp edit access');
   const [id, agent] = entry;
-  return { project: cwd, launch: { use: 'acp', platform: id, command: agent.command, model: agent.model || null, label: agent.name || id } };
+  const model = defaultModelOf(agent);
+  return { project: cwd, launch: { use: 'acp', platform: id, command: agent.command, model, label: agent.name || id,
+    runtimeValidation: runtimeValidationContext(config, id, model) } };
 }
 
 const REPAIR_PREFIX = '你上一条消息的回执读不懂（';

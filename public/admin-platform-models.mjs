@@ -2,7 +2,7 @@
 // 只经 /api/admin/platform-models 读写；所有上游文本走 textContent（el()），不拼 HTML。
 import { el } from './views.mjs';
 import { formatModel } from './format.mjs';
-import { assignmentReason, modelChoiceOptions } from '../mobile/src/core/admin.mjs';
+import { assignmentReason, modelChoiceOptions, runtimeValidationSummary } from '../mobile/src/core/admin.mjs';
 export { assignmentReason };
 
 const TIERS = [['light', '便宜档'], ['standard', '中档'], ['heavy', '高档']];
@@ -97,6 +97,7 @@ export function initAdmin({ api, toast }) {
       if (isNew) name.append(document.createTextNode(' '), el('span', 'pill on', '新发现'));
       name.append(el('small', '', `平台状态：${availability} · 登录：${auth} · 默认：${formatModel(platform.defaultModel || '未配置')}${platform.models ? ` · ${platform.models.length} 个模型 ID` : ' · 清单暂不可用'}`));
       if (platform.unavailableReason) name.append(el('small', 'dim', platform.unavailableReason));
+      if (platform.runtimeValidation) name.append(el('small', 'runtime-validation', `默认模型 · ${runtimeValidationSummary(platform.runtimeValidation.models[platform.defaultModel])}`));
       nameCell.append(name); tr.append(nameCell);
       for (const [tier, label] of TIERS) {
         const td = el('td'); const value = draft.platforms[platform.id]?.[tier] || '';
@@ -106,6 +107,7 @@ export function initAdmin({ api, toast }) {
           const input = el('input'); input.value = value; input.placeholder = '未配置 = 平台默认'; input.setAttribute('aria-label', `${platform.name} ${label}`);
           input.addEventListener('change', () => setValue(input.value.trim())); td.append(input);
         }
+        if (platform.runtimeValidation) td.append(el('small', 'runtime-validation', runtimeValidationSummary(platform.runtimeValidation.models[value] || { requestedModel: value })));
         tr.append(td);
       }
       body.append(tr);

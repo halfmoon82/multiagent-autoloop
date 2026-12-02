@@ -11,6 +11,7 @@ import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
 import { readDetours, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
+import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 
 export class PlatformModelsError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 
@@ -267,7 +268,7 @@ function rolesByPlatform(raw, platforms, roles) {
   return Object.fromEntries(ROLES.map(role => [role, { primary: toPlatform(roles[role].primary), fallback: toPlatform(roles[role].fallback) }]));
 }
 
-export function readPlatformModels(config, { catalog = defaultCatalog, policy, probe = defaultProbe } = {}) {
+export function readPlatformModels(config, { catalog = defaultCatalog, policy, probe = defaultProbe, now = () => new Date() } = {}) {
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   const saved = loadSettings(config);
   const policyRoles = currentRoles(config, policy);
@@ -280,6 +281,14 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
       platform.modelOptions.push({ id, label: id, support: 'unknown' });
     }
     platform.models = platform.modelOptions.length ? platform.modelOptions.map(model => model.id) : null;
+    if (platform.use === 'console-acp') {
+      platform.runtimeValidation = { models: Object.fromEntries((platform.models || []).map(model => {
+        try { return [model, readRuntimeValidation(runtimeValidationContext(config, platform.id, model), now())]; }
+        catch { return [model, { status: 'invalidated', requestedModel: model }]; }
+      })) };
+      if (platform.runtimeValidation.models[platform.defaultModel]?.status === 'recent-success' && platform.sessionCapable && platform.availability === 'unknown') platform.availability = 'available';
+    }
+    platform.sessionSelectable = platform.sessionCapable && (platform.availability === 'available' || (platform.use === 'console-acp' && platform.availability === 'unknown'));
   }
   const roles = rolesByPlatform(raw, platforms, policyRoles);
   const roleExecutors = Object.fromEntries(ROLES.map(role => [role, Object.fromEntries(['primary', 'fallback'].map(side => {
@@ -449,10 +458,14 @@ export async function sessionLaunch(config, kind, platformId = null) {
   try { raw = JSON.parse(readFileSync(config.rulesFile, 'utf8')); } catch { return null; }
   const agent = raw.agents?.[id];
   if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') return null;
-  if (isAcp(agent) && await probeAcp(agent.command) !== 'verified-acp') return null;
   const tier = item?.tier && TIERS.includes(item.tier) ? item.tier : 'light';
-  const model = saved?.platforms?.[id]?.[tier] || (platformId ? null : undefined);
+  const model = saved?.platforms?.[id]?.[tier] || (agent.use === 'console-acp' ? defaultModelOf(agent) : platformId ? null : undefined);
   if (model === undefined) return null;
+  const runtimeValidation = agent.use === 'console-acp' ? runtimeValidationContext(config, id, model) : null;
+  if (isAcp(agent) && await probeAcp(agent.command) !== 'verified-acp') {
+    finishRuntimeValidation(beginRuntimeValidation(runtimeValidation), {});
+    throw new PlatformModelsError('所选平台 ACP 握手失败，未启动会话', 502);
+  }
   let command = null;
   if (isAcp(agent)) {
     if (!Array.isArray(agent.command) || !agent.command.length) return null;
@@ -464,6 +477,7 @@ export async function sessionLaunch(config, kind, platformId = null) {
     }
   }
   return { platform: id, use: isAcp(agent) ? 'acp' : agent.use, tier, model, label: HOST_NAMES[agent.use] || agent.name || id, command,
+    ...(agent.use === 'console-acp' ? { runtimeValidation } : {}),
     ...(agent.use === 'claude' ? { program: agent.program || agent.command?.[0] || 'claude' } : {}) };
 }
 
@@ -474,9 +488,10 @@ export function sessionPlatforms(config, { catalog = defaultCatalog, probe = def
 }
 function sessionPlatformChoices(config, data) {
   const saved = loadSettings(config);
-  return data.platforms.filter(platform => platform.sessionCapable && platform.availability === 'available').map(platform => ({
+  return data.platforms.filter(platform => platform.sessionSelectable).map(platform => ({
     id: platform.id, name: platform.name, use: platform.use, defaultModel: platform.defaultModel,
     models: platform.models, modelOptions: platform.modelOptions, tiers: platform.tiers || null,
+    availability: platform.availability, authStatus: platform.authStatus, runtimeValidation: platform.runtimeValidation,
     isDefault: saved?.enabled === true && saved.sessions && (saved.sessions.design?.platform === platform.id || saved.sessions.normal?.platform === platform.id),
   }));
 }
