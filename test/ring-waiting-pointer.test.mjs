@@ -111,3 +111,69 @@ test('无任何在途/等待位置时才不显示指针：全 pending/done/普�
   const el = core.buildProgressRing(ringFeature.buildDagRunRingView(withSummary(quiet)));
   assert.equal(pointers(el).length, 0, '无 active/gated 位置不画指针');
 });
+
+// ---- #456 后续（2026-12-02 主人真机反馈）：真 waiting 状态（等待到期）的环显示 ----
+// 背景：n4-sampling-14d 按 waiting 语义停靠后，服务端各投影如实输出「等待到期」（kind=external），
+// 但环渲染三端（移动端 core.mjs / mobile feature / 网页 progress-view）只认 gated：
+// ① waiting 节点无位置指针（链上看似「没有停点」）；② 默认选中跳过 external 落到第一个 pending，
+// 主人看到「未开始」误以为状态错误。同口径修复：waiting → 空心指针、措辞「等待到期」、默认选中 external 优先于 pending。
+const RUN_WAITING = {
+  runId: 'dagrun-waiting', nodeId: '__root__', project: '/work/console', planId: 'waiting-plan', status: 'running',
+  createdAt: '2026-12-02T09:00:00+08:00',
+  authorizationSnapshot: { schema: 2, planDigest: 'c'.repeat(64), allowedActions: ['worktree'] },
+  nodes: [
+    { id: 'a', title: '实机切换', depends_on: [], contract: {} },
+    { id: 'b', title: '采样等待', depends_on: ['a'], contract: {} },
+    { id: 'c', title: '到期判定', depends_on: ['b'], contract: {} },
+  ],
+  publish: { nodes: {
+    a: { state: 'accepted', slot: 1, branch: 'feat/a', mergeCommit: 'abc' },
+    b: { state: 'waiting', waiting: { role: 'dev', dueAt: '2026-12-15', dueAtMs: 1797299220000, reason: '14 天采样窗口未满' } },
+    c: { state: 'pending' },
+  } },
+};
+const waitingMobileView = () => ringFeature.buildDagRunRingView(withSummary(RUN_WAITING));
+
+test('waiting 视图模型：kind=external、原始 state 透传、服务端措辞「等待到期」', () => {
+  const view = waitingMobileView();
+  const b = view.nodes.find(node => node.id === 'b');
+  assert.equal(b.state, 'waiting', 'waiting 原始状态必须透传到环节点');
+  assert.equal(b.status.kind, 'external');
+  assert.equal(b.status.label, '等待到期');
+});
+
+test('ringPointerMode/Title：waiting → 空心指针，措辞「等待到期」不冒用「等待人工决策」', () => {
+  const sector = { title: '采样等待', state: 'waiting', status: { kind: 'external', label: '等待到期' } };
+  assert.equal(ringFeature.ringPointerMode(sector), 'waiting');
+  assert.equal(ringFeature.ringPointerTitle(sector), '等待到期：采样等待');
+  // gated 旧口径不变
+  assert.equal(ringFeature.ringPointerTitle({ title: '核心实现', state: 'gated', status: { kind: 'blocked', label: '等待人工决策' } }), '等待人工决策：核心实现');
+});
+
+test('移动端环渲染：waiting 节点画空心指针，tip 写「等待到期：<节点名>」', () => {
+  const el = core.buildProgressRing(waitingMobileView());
+  const all = pointers(el);
+  assert.equal(all.length, 1, '仅 waiting 节点一枚指针');
+  assert.equal(all[0].attrs['data-ring-pointer'], 'b');
+  assert.equal(all[0].attrs['data-ring-pointer-mode'], 'waiting');
+  assert.ok(String(all[0].attrs.class).split(/\s+/).includes('waiting'), '空心 waiting 样式类');
+  assert.equal(tipOf(all[0]), '等待到期：采样等待');
+});
+
+test('网页版环渲染同口径：waiting 节点画 waiting 指针且措辞一致', () => {
+  const view = webProgress.buildDagView({ run: RUN_WAITING, nodeRuns: [] });
+  const el = webProgress.progressRing(view);
+  const all = pointers(el);
+  assert.equal(all.length, 1);
+  assert.equal(all[0].dataset?.ringPointer ?? all[0].attrs['data-ring-pointer'], 'b');
+  assert.equal(tipOf(all[0]), '等待到期：采样等待');
+});
+
+test('默认选中：external（等待到期）优先于 pending——不再落到「未开始」节点', () => {
+  const view = waitingMobileView();
+  assert.equal(ringFeature.defaultNodeId(view), 'b', '链停在等待节点，默认选中必须是它');
+  // 网页版同口径（overviewDefaultNode 导出供守门）
+  const webView = webProgress.buildDagView({ run: RUN_WAITING, nodeRuns: [] });
+  webView.extra = { current: null };
+  assert.equal(webProgress.overviewDefaultNode(webView)?.id, 'b');
+});

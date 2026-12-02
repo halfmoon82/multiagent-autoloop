@@ -42,7 +42,7 @@ const RING_ACTIVE_KINDS = new Set(['active', 'review', 'rework']);
 // 等待人工决策（gated）：kind 与「阻塞」同为 blocked，按节点原始 state 区分（issue #452，主人 2026-12-01 定：
 // 等待态也要显示位置指针，空心样式与进行中区分）。与 mobile/src/features/dag-ring/progress.mjs
 // ringPointerMode 及网页 public/progress-view.mjs 同口径（受限静态服务下无法静态互引，测试守一致）。
-const RING_WAITING_STATES = new Set(['gated']);
+const RING_WAITING_STATES = new Set(['gated', 'waiting']);
 export function ringPointerMode(sector) {
   if (!sector || typeof sector !== 'object') return null;
   if (RING_ACTIVE_KINDS.has(sector?.status?.kind)) return 'active';
@@ -165,7 +165,7 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
       const pointerTip = svgNode('title');
       // 等待态如实写「等待人工决策：<节点名>」，不冒用「进行中」措辞（issue #452）。
       pointerTip.textContent = pointerMode === 'waiting'
-        ? `等待人工决策：${sector.title}`
+        ? `${sector.status.label || '等待'}：${sector.title}`
         : `进行中：${sector.title}（${sector.status.label}）`;
       pointer.appendChild(pointerTip);
       pointers.appendChild(pointer);
