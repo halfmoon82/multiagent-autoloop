@@ -22,6 +22,9 @@ function collect(payload) {
       captures.push({ path: target, surfaceId: surface.id, viewport, state });
     }
     checks.push({ ok: true, surfaceId: surface.id, kind: 'surface', id: 'evidence-collected', detail: '备用采集：证据完整性' });
+    for (const interaction of surface.interactions) {
+      checks.push({ ok: true, surfaceId: surface.id, kind: 'interaction', id: interaction, detail: '备用采集：交互证据随 capture 采集，判定回主 verifier' });
+    }
   }
   return { ok: true, checks, captures };
 }

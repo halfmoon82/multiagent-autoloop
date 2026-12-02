@@ -12,7 +12,7 @@
   },
   {
    "path": "docs/design/2026-12-02-parity-closeout-baseline/verifiers/parity-design-fallback.mjs",
-   "sha256": "59b3ebd604bd259c543deb3edc744e2be84c4266d7bb8eec28cde83bf69667ce"
+   "sha256": "3a904a6f9ffe473f0249edf0cd7847b7ba5ebf3b9395cd201a04f85e5e3b873c"
   }
  ],
  "verifierPath": "docs/design/2026-12-02-parity-closeout-baseline/verifiers/parity-design.verify.mjs",
