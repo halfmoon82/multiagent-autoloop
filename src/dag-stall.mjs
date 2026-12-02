@@ -110,7 +110,8 @@ export function findDagGated(runs, { now = Date.now(), thresholdMs = STALL_THRES
 // 「claimed 接单后未回执」发现（无模型）：worker 已接单但长期没交付，控制器不会自动重试，
 // 需要调度会话核实 worker 是否存活、必要时换打法重派。与「报错卡住」「gated」并列：
 // 不是失败（不 gate），但长期没人接手值得调度方知道。
-// since 用 updatedAt（claimed 迁移时间）；同一节点同一 since 只报一次（事件 id 含 since，中台按 id 去重）。
+// since 用 updatedAt（claimed 迁移时间；中台排队期间控制器会刷新心跳，故也可能是最后心跳时间）；
+// 同一节点同一 since 只报一次（事件 id 含 since，中台按 id 去重）。
 export function findDagClaimedStalls(runs, { now = Date.now(), thresholdMs = CLAIMED_STALL_THRESHOLD_MS } = {}) {
   const stalled = [];
   for (const run of runs || []) {

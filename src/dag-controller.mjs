@@ -126,6 +126,7 @@ const REVIVE_REASONS = { blocked: ['blocked-resolved', 'change-approach'], gated
 // 复审 P2-1（#455）：过去的 dueAt 不得同 tick 立即复活（tick 内 park→reviewWaiting→runTodo 同圈完成，
 // date-only dueAt 到期日早上窗口未满会无限重派、waiting 不烧 attempt 永不 gate——每圈一班真实模型费用）。
 // 两道闸：过去的 dueAt 给最小停靠冷却；连续「dueAt 未推进」满 WAIT_STALL_LIMIT 次转调度会话接手（与重试纪律满 3 同构）。
+export const QUEUE_HEARTBEAT_MAX_MS = 2 * 60 * 60 * 1000; // 排队心跳上限：超过 2 小时无人接单，停刷并按最后心跳告警
 export const WAIT_MIN_PARK_MS = 4 * 3600 * 1000;
 export const WAIT_STALL_LIMIT = 3;
 const WAIT_HISTORY_LIMIT = 20; // 审计有界：长链多次等待不无限增长
@@ -563,7 +564,20 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       // 中台排队 ≠ worker 卡住：hub 侧仍 queued（worker 未接单）时刷新 updatedAt 心跳，
       // dag-stall 的 claimed 阈值从真正接单起算；不刷会让排队 30 分钟就误唤调度会话
       // （2026-12-02 parity-closeout 链多节点实证）。
-      if (h.status === 'queued') store.updateRun(run.runId, {});
+      // 但心跳必须有上限：queue 也可能是「hub 根本没有 run 记录」（worker 挂了/规则被停/无人消费），
+      // 无限刷新会让这种真卡住永久静默（复审 P2，2026-12-02）。超上限停刷，让 dag-stall 按最后心跳报出来。
+      if (h.status === 'queued') {
+        const queuedSinceMs = Number(run.hub.queuedSinceMs);
+        if (!Number.isFinite(queuedSinceMs)) store.updateRun(run.runId, { hub: { ...run.hub, queuedSinceMs: now() } });
+        const startedAt = Number.isFinite(queuedSinceMs) ? queuedSinceMs : now();
+        const ageMs = Date.now() - Date.parse(run.updatedAt);
+        // 写放大节流：updatedAt 距今超过 60s 才重写（tick 15s 一次，阈值 30 分钟，秒级刷新无意义）。
+        if (now() - startedAt < QUEUE_HEARTBEAT_MAX_MS && (!Number.isFinite(ageMs) || ageMs > 60_000)) store.updateRun(run.runId, {});
+      } else if (h.status === 'claimed' && Number.isFinite(Number(run.hub?.queuedSinceMs))) {
+        // worker 已接单：清掉排队起点，之后若再次排队重新计时。
+        const { queuedSinceMs, ...hubRest } = run.hub;
+        store.updateRun(run.runId, { hub: hubRest });
+      }
       // Hub 侧带回的 DAG 回执（重启后补消费）：逐条交给状态机裁决，旧/重复/畸形回执由 advance 判 stale/duplicate/invalid，
       // 绝不在这里自行改状态；裁决后 run 已变化则按新状态重走一遍（至多一次，避免递归空转）。
       if (!replayed && Array.isArray(h.receipts) && h.receipts.length) {
