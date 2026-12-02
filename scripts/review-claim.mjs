@@ -51,9 +51,44 @@ export function parseCleanupMarkers(comments) {
     .filter(Boolean);
 }
 
-export function cleanupGuide({ pr, branch, repo, attempts }) {
-  const target = repo ? `repos/${repo}/git/refs/heads/${branch}` : `（先确认仓库）git/refs/heads/${branch}`;
-  return `PR #${pr} 已合并，远端源分支 ${branch} 删除未成功（已重试 ${attempts} 次），但合并结果不受影响；失败已登记到该 PR 评论（review-claim-cleanup 标记，可用 gh pr view --comments 查询）。请人工核实后删除这条已合并 PR 的源分支：gh api -X DELETE ${target}。`;
+export function cleanupGuide({ pr, branch, repo, attempts, reason, viewError }) {
+  const target = repo && branch
+    ? `repos/${repo}/git/refs/heads/${branch}`
+    : '（先确认仓库与源分支）repos/<owner>/<repo>/git/refs/heads/<已合并 PR 源分支>';
+  const openings = {
+    'view-failed': `PR #${pr} 已合并，但合并后查询源分支信息失败${viewError ? `（${viewError}）` : ''}，无法自动删除远端源分支`,
+    'repo-unknown': `PR #${pr} 已合并，但无法确定目标仓库，无法自动删除远端源分支`,
+  };
+  const opening = openings[reason] || `PR #${pr} 已合并，远端源分支 ${branch} 删除未成功（已重试 ${attempts} 次）`;
+  return `${opening}；合并结果不受影响；失败已登记到该 PR 评论（review-claim-cleanup 标记，可用 gh pr view --comments 查询）。请人工核实后删除这条已合并 PR 的源分支：gh api -X DELETE ${target}。`;
+}
+
+// 失败登记统一走一条路径：查询失败/删除失败都留可查询清单；登记评论写失败也不静默。
+async function registerCleanupFailure({ input, merged, runner, gh, now, branch, repo, attempts = 0, errors = [], reason, viewError }) {
+  const guide = cleanupGuide({ pr: input.pr, branch, repo, attempts, reason, viewError });
+  const rec = {
+    pr: String(input.pr), branch, head: merged.head || null, repo, attempts,
+    errors: errors.slice(0, 3), at: new Date(now()).toISOString(), status: 'pending',
+    ...(reason ? { reason } : {}), ...(viewError ? { viewError } : {}),
+  };
+  try {
+    await runner(gh, ['pr', 'comment', ...targetArgs(input), '--body', cleanupMarker(rec)]);
+  } catch (error) {
+    const registrationError = String(error?.message || error).split('\n')[0];
+    return { ...merged, cleanup: { status: 'pending', branch, attempts, registered: false, registrationError,
+      guide: `${guide} 警告：失败登记评论写入失败（${registrationError}），请人工补登记。` } };
+  }
+  return { ...merged, cleanup: { status: 'pending', branch, attempts, registered: true, guide } };
+}
+
+// input.repo 缺省时用 gh repo view 发现目标仓库（gh 2.86.0 支持 nameWithOwner 字段）。
+async function resolveBaseRepo({ runner, gh }) {
+  try {
+    const { stdout } = await runner(gh, ['repo', 'view', '--json', 'nameWithOwner']);
+    return String(JSON.parse(String(stdout || '{}')).nameWithOwner || '').trim() || null;
+  } catch {
+    return null;
+  }
 }
 
 // 删分支重试：分支已被删（404 / Reference does not exist）视为清理完成。
@@ -84,38 +119,45 @@ export async function mergeWithCleanup(input, deps = {}) {
   const merged = await claims.merge({ ...input, deleteBranch: false });
   if (!merged.ok || !input.deleteBranch) return merged;
 
-  const { stdout } = await runner(gh, ['pr', 'view', ...targetArgs(input), '--json', 'state,headRefName,headRepositoryOwner,headRepository,repository']);
-  const pr = JSON.parse(String(stdout || '{}'));
+  // 只请求 gh pr view 真实支持的字段：gh 2.86.0 没有 repository 字段，
+  // 误用会报 Unknown JSON field，导致合并已成功却抛错，既不输出结果也不登记。
+  let pr = {};
+  let viewError = null;
+  try {
+    const { stdout } = await runner(gh, ['pr', 'view', ...targetArgs(input), '--json', 'state,headRefName,headRepositoryOwner,isCrossRepository']);
+    pr = JSON.parse(String(stdout || '{}'));
+  } catch (error) {
+    viewError = String(error?.message || error).split('\n')[0];
+  }
   const branch = String(pr.headRefName || '').trim();
   const state = String(pr.state || '').toUpperCase();
   const skip = reason => ({ ...merged, cleanup: { status: 'skipped', reason, branch: branch || null } });
 
+  // 查询失败不是可静默跳过的守卫：不删分支，按失败登记路径返回，合并结果不受影响。
+  if (viewError) {
+    return registerCleanupFailure({ input, merged, runner, gh, now, branch: branch || null,
+      repo: input.repo || null, attempts: 0, errors: [viewError], reason: 'view-failed', viewError });
+  }
+
   // 禁删远端分支纪律：只有已合并 PR 的源分支才可能是清理对象。
   if (state !== 'MERGED') return skip('not-merged');
   if (!branch || PROTECTED_BRANCHES.has(branch.toLowerCase())) return skip('protected-branch');
+
+  const repo = input.repo || await resolveBaseRepo({ runner, gh });
+  if (!repo) {
+    return registerCleanupFailure({ input, merged, runner, gh, now, branch,
+      repo: null, attempts: 0, errors: ['目标仓库未知'], reason: 'repo-unknown' });
+  }
+  // fork 判定用 GitHub 原生 isCrossRepository；缺失时回退到 head owner 与 base owner 比较。
   const headOwner = String(pr.headRepositoryOwner?.login || '');
-  const base = String(pr.repository?.nameWithOwner || '');
-  if (headOwner && base && headOwner !== base.split('/')[0]) return skip('fork-branch');
-  const repo = input.repo || base;
-  if (!repo || !REPO_RE.test(repo) || !BRANCH_RE.test(branch)) return skip('invalid-target');
+  if (pr.isCrossRepository === true || (headOwner && headOwner !== repo.split('/')[0])) return skip('fork-branch');
+  if (!REPO_RE.test(repo) || !BRANCH_RE.test(branch)) return skip('invalid-target');
 
   const del = await deleteBranchWithRetry({ runner, gh, repo, branch, attempts, delay });
   if (del.deleted) return { ...merged, cleanup: { status: 'deleted', branch, attempts: del.attempts } };
 
-  const guide = cleanupGuide({ pr: input.pr, branch, repo, attempts: del.attempts });
-  const rec = {
-    pr: String(input.pr), branch, head: merged.head || null, repo, attempts: del.attempts,
-    errors: del.errors.slice(0, 3), at: new Date(now()).toISOString(), status: 'pending',
-  };
-  try {
-    await runner(gh, ['pr', 'comment', ...targetArgs(input), '--body', cleanupMarker(rec)]);
-  } catch (error) {
-    // 登记失败不得静默：并入 warning 与 guide，调用方仍能看见。
-    const reason = String(error?.message || error).split('\n')[0];
-    return { ...merged, cleanup: { status: 'pending', branch, attempts: del.attempts, registered: false,
-      registrationError: reason, guide: `${guide} 警告：失败登记评论写入失败（${reason}），请人工补登记。` } };
-  }
-  return { ...merged, cleanup: { status: 'pending', branch, attempts: del.attempts, registered: true, guide } };
+  return registerCleanupFailure({ input, merged, runner, gh, now, branch, repo,
+    attempts: del.attempts, errors: del.errors });
 }
 
 export async function main(argv = process.argv.slice(2), deps = {}) {
