@@ -20,3 +20,7 @@ Codex uses `gpt-6.1-sol`; Claude uses `claude-opus-5-5`, with `claude-sonnet-5-5
 Local doctor retains two pending checks: its independent Claude model catalog does not verify the selected exact version, and WorkBuddy authentication cannot be verified non-interactively. The admin API's configured-model catalog does not override these doctor evidence limits. No real inference smoke test was performed. Issue #458 remains open for those acceptance limits; PR merge is not a claim that every platform is ready.
 
 Private runtime configuration, project paths and detailed logs remain outside the public repository. This closeout does not authorize a release or remote deployment.
+
+## Model Catalog Follow-Up
+
+PR #470 subsequently added authoritative SDK/ACP model discovery and fixed assignment visibility. Claude's exact-model pending check is now resolved, and WorkBuddy has three configured tiers with read-only review eligibility; its authentication remains unknown. See [the follow-up acceptance record](2026-12-02-model-catalog-acceptance.md) for current evidence and limits.
