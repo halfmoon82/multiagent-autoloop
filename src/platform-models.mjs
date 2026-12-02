@@ -63,13 +63,24 @@ export const defaultCatalog = {
 };
 
 export function defaultModelOf(agent) {
+  let configModel = null;
   if (Array.isArray(agent.command)) {
     for (let i = 1; i < agent.command.length; i++) {
       const arg = agent.command[i];
       if ((arg === '--model' || arg === '-m') && agent.command[i + 1]) return agent.command[i + 1];
-      if (typeof arg === 'string' && arg.startsWith('--model=') && arg.slice(8)) return arg.slice(8);
+      const explicit = /^(?:--model|-m)=(.+)$/.exec(arg);
+      if (explicit) return explicit[1];
+      if (agent.use !== 'codex') continue;
+      const override = arg === '-c' || arg === '--config' ? agent.command[++i] : /^(?:--config|-c)=(.*)$/.exec(arg)?.[1];
+      const match = /^\s*model\s*=\s*(.+?)\s*$/.exec(override || '');
+      if (!match) continue;
+      // Codex accepts TOML strings, falling back to the raw value; later -c entries win.
+      const value = match[1];
+      try { configModel = JSON.parse(value); }
+      catch { configModel = value.startsWith("'") && value.endsWith("'") ? value.slice(1, -1) : value; }
     }
   }
+  if (configModel !== null) return configModel;
   if (agent.model) return agent.model;
   if (agent.use === 'codex') {
     try { return readFileSync(path.join(home(), '.codex', 'config.toml'), 'utf8').match(/^model\s*=\s*"([^"]+)"/m)?.[1] ?? null; } catch { return null; }

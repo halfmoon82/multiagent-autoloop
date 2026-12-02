@@ -84,7 +84,7 @@ test('平台状态区分可用性、认证、会话能力与精确模型清单',
   assert.deepEqual(buddy.models, ['hy4flash-free', 'hy4std', 'deepseek-v4-pro']);
 });
 
-for (const args of [['--model', 'model-b'], ['-m', 'model-b'], ['--model=model-b']]) {
+for (const args of [['--model', 'model-b'], ['-m', 'model-b'], ['--model=model-b'], ['-m=model-b']]) {
   test(`platform discovery uses command override ${args.join(' ')} before agent and global models`, () => {
     const root = mkdtempSync(path.join(tmpdir(), 'pm-model-override-'));
     const previousHome = process.env.HOME;
@@ -106,6 +106,23 @@ for (const args of [['--model', 'model-b'], ['-m', 'model-b'], ['--model=model-b
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const args of [
+  ['-c', 'model="model-b"'], ['--config', 'model="model-b"'],
+  ['--config=model="model-b"'], ['-c=model="model-b"'],
+]) {
+  test(`platform discovery honors Codex config override ${args.join(' ')}`, () => {
+    const raw = { agents: { codex: { use: 'codex', model: 'model-a', command: ['/fake/cli', ...args] } }, rules: [] };
+    const [platform] = discoverPlatforms(raw, { catalog: { codex: () => ['model-a', 'model-b'] }, probe: verifiedProbe });
+    assert.equal(platform.defaultModel, 'model-b');
+    for (const explicit of [['--model', 'model-a'], ['-m', 'model-a'], ['--model=model-a'], ['-m=model-a']]) {
+      for (const commandArgs of [[...args, ...explicit], [...explicit, ...args]]) {
+        raw.agents.codex.command = ['/fake/cli', ...commandArgs];
+        assert.equal(discoverPlatforms(raw, { catalog, probe: verifiedProbe })[0].defaultModel, 'model-a');
+      }
     }
   });
 }

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbe } from './platform-models.mjs';
+import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbe, readPlatformModels } from './platform-models.mjs';
 
 export const UPSTREAM_URL = 'https://github.com/KKKKhazix/agent-autoloop';
 export const MIN_NODE_MAJOR = 24;
@@ -84,7 +84,8 @@ function defaultPlatformProbe(id, { entry, agent, selected }) {
   try { models = defaultCatalog[agent.use]?.(agent) || null; } catch { /* Missing catalog remains unverified. */ }
   const configuredModel = defaultModelOf(agent);
   const adapter = entry.adapter === 'none' ? 'unsupported' : sessionAdapter;
-  return { executable, authStatus, adapter, models, configuredModel, selected };
+  // Claude's static aliases are a partial catalog, not evidence against exact version IDs.
+  return { executable, authStatus, adapter, models, modelCatalogComplete: agent.use !== 'claude', configuredModel, selected };
 }
 
 function checkSelectedPlatforms(home, options) {
@@ -95,6 +96,12 @@ function checkSelectedPlatforms(home, options) {
   if (!selected.length) return [skip('selected-platforms', '尚未在运行配置中登记所选平台')];
   const rulesResult = readJson(path.join(home, 'rules.json'));
   const agents = rulesResult.value?.agents || {};
+  let templates;
+  try {
+    templates = readPlatformModels({ root: home, rulesFile: path.join(home, 'rules.json') }, { catalog: {}, probe: () => ({}) }).platforms;
+  } catch {
+    return [fail('selected-platforms', '无法解析平台模板配置', '修复 rules.json、platform-models.json 和 detour-policy.json 后重新检查')];
+  }
   const checks = [];
   for (const [index, item] of selected.entries()) {
     const id = typeof item === 'string' ? item : String(item?.id || '');
@@ -102,16 +109,23 @@ function checkSelectedPlatforms(home, options) {
     const entry = PLATFORM_CATALOG.find(platform => platform.id === id);
     const checkId = `selected-platform-${id || index + 1}`;
     if (!entry) { checks.push(fail(checkId, '所选平台不在支持目录中', '从安装手册列出的平台中重新选择')); continue; }
-    const pair = Object.entries(agents).find(([, agent]) => agent?.use === id || (id === 'codebuddy' && agent?.use === 'acp'));
-    if (!pair) { checks.push(fail(checkId, `${entry.name} 尚未登记为执行端`, '先在运行规则中登记所选平台')); continue; }
-    const [executorId, agent] = pair;
+    const template = templates.find(platform => platform.use === id || (id === 'codebuddy' && platform.use === 'acp'));
+    if (!template) { checks.push(fail(checkId, `${entry.name} 尚未登记为执行端`, '先在运行规则中登记所选平台')); continue; }
+    const executorId = template.id;
+    const agent = agents[executorId];
     const result = (options.platformProbe || defaultPlatformProbe)(id, { entry, agent, executorId, selected: item }) || {};
     if (result.executable === false) { checks.push(fail(checkId, `${entry.name} 未安装或找不到命令`, `安装 ${entry.name} 并重新运行本机检查`)); continue; }
     if (entry.adapter === 'acp' && result.adapter !== 'verified-acp') { checks.push(fail(checkId, `${entry.name} 的持续会话握手未验证`, '完成 ACP 连接验证后再将其作为会话平台')); continue; }
     if (result.authStatus === 'unauthenticated') { checks.push(fail(checkId, `${entry.name} 尚未登录`, '在该 CLI 自带的登录流程中完成登录后重试')); continue; }
     if (!result.authStatus || result.authStatus === 'unknown') { checks.push(pending(checkId, `${entry.name} 已发现；需本人在 CLI 中核实登录，暂不标为可用`)); continue; }
     if (!Array.isArray(result.models) || !result.models.length) { checks.push(pending(checkId, `${entry.name} 的独立模型清单暂不可用，精确模型 ID 尚未核实`)); continue; }
-    if (!model || !result.models.includes(model) || (result.configuredModel && result.configuredModel !== model)) { checks.push(fail(checkId, `${entry.name} 的精确模型 ID 未配置或不匹配`, '保存与平台模型清单一致的精确模型 ID')); continue; }
+    if (!model || (result.configuredModel && result.configuredModel !== model)) { checks.push(fail(checkId, `${entry.name} 的精确模型 ID 未配置或不匹配`, '保存与平台模型清单一致的精确模型 ID')); continue; }
+    if (!result.models.includes(model)) {
+      checks.push(result.modelCatalogComplete === false
+        ? pending(checkId, `${entry.name} 的模型清单未覆盖所选精确版本，支持情况尚未核实`)
+        : fail(checkId, `${entry.name} 的精确模型 ID 未配置或不匹配`, '保存与平台模型清单一致的精确模型 ID'));
+      continue;
+    }
     if (!result.configuredModel) { checks.push(pending(checkId, `${entry.name} 的实际模型配置暂不可用，精确模型 ID 尚未核实`)); continue; }
     checks.push(pass(checkId, `${entry.name}、认证状态与精确模型 ID 已核实`));
   }

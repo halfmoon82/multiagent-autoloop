@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { runDoctor, formatReport, UPSTREAM_URL } from '../src/doctor.mjs';
+import { readPlatformModels } from '../src/platform-models.mjs';
 import { listen, close } from './helpers.mjs';
 
 const RULES = { agents: { a: { name: 'A' } }, rules: [{ name: 'r', when: { cron: '* * * * *' }, to: 'a', cwd: '/tmp', prompt: 'x' }] };
@@ -140,12 +141,25 @@ for (const scenario of [
     ['--model value', model => ['--model', model]],
     ['-m value', model => ['-m', model]],
     ['--model=value', model => [`--model=${model}`]],
+    ['-m=value', model => [`-m=${model}`]],
+    ['-c model=value', model => ['-c', `model="${model}"`]],
+    ['--config model=value', model => ['--config', `model="${model}"`]],
+    ['--config=model=value', model => [`--config=model="${model}"`]],
+    ['-c=model=value', model => [`-c=model="${model}"`]],
   ].flatMap(([label, args]) => [
     { name: `${label} overrides global config and matches`, agent: { commandArgs: args('catalog-model') }, configured: 'other-model', want: 'pass' },
     { name: `${label} overrides matching global config and differs from selection`, agent: { commandArgs: args('other-model') }, want: 'fail' },
     { name: `${label} overrides agent.model and global config and matches`, agent: { model: 'other-model', commandArgs: args('catalog-model') }, configured: 'other-model', want: 'pass' },
     { name: `${label} overrides matching agent.model and global config and differs from selection`, agent: { model: 'catalog-model', commandArgs: args('other-model') }, want: 'fail' },
   ]),
+  ...['--model', '-m'].flatMap(flag => [
+    { name: `${flag} wins over earlier config override`, agent: { commandArgs: ['-c', 'model="other-model"', flag, 'catalog-model'] }, want: 'pass' },
+    { name: `${flag} wins over later config override`, agent: { commandArgs: [flag, 'other-model', '--config=model="catalog-model"'] }, want: 'fail' },
+  ]),
+  { name: 'last repeated config model wins', agent: { commandArgs: ['-c', 'model="catalog-model"', '--config', 'model="other-model"'] }, want: 'fail' },
+  { name: 'literal config string wins', agent: { commandArgs: ['-c', "model = 'other-model'"] }, want: 'fail' },
+  { name: 'raw config string wins', agent: { commandArgs: ['--config=model=other-model'] }, want: 'fail' },
+  { name: 'other config keys do not override model', agent: { commandArgs: ['-c', 'model_provider="other-model"', '-c', 'model_reasoning_effort="high"'] }, want: 'pass' },
   { name: 'copied unknown agent.model is not catalog evidence', agent: { model: 'unknown-model' }, selected: 'unknown-model', want: 'fail' },
   { name: 'copied unknown agent.models is not catalog evidence', agent: { models: ['unknown-model'] }, selected: 'unknown-model', want: 'fail' },
   { name: 'agent.model without an independent catalog stays pending', agent: { model: 'catalog-model' }, noCatalog: true, want: 'pending' },
@@ -175,6 +189,74 @@ for (const scenario of [
       assert.equal(report.ok, scenario.want === 'pass');
       assert.equal(report.exitCode, scenario.want === 'pass' ? 0 : 1);
       assert.equal(readFileSync(calls, 'utf8'), 'login status\n', 'only native authentication may invoke the CLI');
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const scenario of [
+  { name: 'alias-only catalog cannot reject an exact version', want: 'pending' },
+  { name: 'unknown exact version is not invented as available', model: 'claude-sonnet-unknown', want: 'pending' },
+  { name: 'independent exact catalog confirms the configured version', exactCatalog: true, want: 'pass' },
+  { name: 'exact catalog cannot hide a configuration mismatch', exactCatalog: true, configured: 'sonnet', want: 'fail' },
+]) {
+  test(`doctor Claude model: ${scenario.name}`, async () => {
+    const model = scenario.model || 'claude-sonnet-4-5-20250929';
+    const home = makeHome();
+    const cli = path.join(home, 'claude');
+    try {
+      writeFileSync(cli, `#!/bin/sh\nprintf "%s\\n" "$*" >> '${home}/cli-calls'\n[ "$1 $2 $3" = "auth status --json" ] || exit 2\nprintf '{"loggedIn":true}\\n'\n`);
+      chmodSync(cli, 0o755);
+      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'claude', model }] }));
+      writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { claude: { use: 'claude', program: cli, model: scenario.configured || model } }, rules: [] }));
+      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok'),
+        ...(scenario.exactCatalog ? { platformProbe: () => ({ executable: true, authStatus: 'authenticated', adapter: 'native', models: [model], configuredModel: scenario.configured || model }) } : {}),
+      });
+      assert.equal(byId(report)['selected-platform-claude'].status, scenario.want, formatReport(report));
+      assert.equal(report.exitCode, scenario.want === 'pass' ? 0 : 1);
+      if (!scenario.exactCatalog) assert.equal(readFileSync(path.join(home, 'cli-calls'), 'utf8'), 'auth status --json\n');
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+}
+
+for (const scenario of [
+  { name: 'writable template matches selection', selected: 'model-b', want: 'pass' },
+  { name: 'read-only executor matches but writable template differs', selected: 'model-a', want: 'fail' },
+  { name: 'policy preference selects equal-access template', access: 'full', preferred: 'project-codex', executor: 'project-codex', selected: 'model-c', want: 'pass' },
+  { name: 'saved platform selects equal-access template', access: 'full', saved: 'project-codex', executor: 'project-codex', selected: 'model-c', want: 'pass' },
+]) {
+  test(`doctor Codex template: ${scenario.name}`, async () => {
+    const home = makeHome();
+    const previousHome = process.env.HOME;
+    const cli = path.join(home, 'codex');
+    try {
+      process.env.HOME = home;
+      mkdirSync(path.join(home, '.codex'));
+      writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify(['model-a', 'model-b', 'model-c']));
+      writeFileSync(cli, '#!/bin/sh\n[ "$1 $2" = "login status" ] || exit 2\nprintf "Logged in using ChatGPT\\n" >&2\n');
+      chmodSync(cli, 0o755);
+      const agent = (model, access) => ({ use: 'codex', program: cli, access, model });
+      writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: {
+        codex: agent('model-a', 'read'),
+        'codex-full': agent('model-b', scenario.access || 'full'),
+        'project-codex': agent('model-c', 'full'),
+        'codex-tier-heavy': agent('model-a', 'full'),
+      }, rules: [] }));
+      if (scenario.preferred || scenario.saved) {
+        const preferred = scenario.preferred || 'unregistered';
+        writeFileSync(path.join(home, 'detour-policy.json'), JSON.stringify({ defaults: Object.fromEntries(['dev', 'review', 'coord'].map(role => [role, { primary: preferred, fallback: preferred }])) }));
+      }
+      if (scenario.saved) writeFileSync(path.join(home, 'platform-models.json'), JSON.stringify({ platforms: { [scenario.saved]: {} } }));
+      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: scenario.selected }] }));
+      const config = { root: home, rulesFile: path.join(home, 'rules.json') };
+      const ui = readPlatformModels(config, { catalog: {}, probe: () => ({}) }).platforms.find(p => p.use === 'codex');
+      assert.equal(ui.id, scenario.executor || 'codex-full');
+      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
+      assert.equal(byId(report)['selected-platform-codex'].status, scenario.want, formatReport(report));
+      assert.equal(report.exitCode, scenario.want === 'pass' ? 0 : 1);
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;
