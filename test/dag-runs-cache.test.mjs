@@ -134,3 +134,43 @@ test('#509 列表裁剪根 run 大字段，详情仍完整返回', async () => {
     await close(server); await close(hub.server);
   }
 });
+
+test('#512 P1：同一 Hub run 被 done + claimed 节点共享时不得进终态长缓存；claimed 完成后取到最终 usage', async () => {
+  const t = setup();
+  const hubRun = { id: 500, agent: 'agent-x', state: 'running', usage: { input: 10, output: 0, cost: 0.1 } };
+  const hub = await fakeHub((req, res) => json(res, { runs: [hubRun], nextBefore: null }));
+  const dagService = createDagService({ root: t.root, store: t.store });
+  const sessions = { async start() { return { id: 's' }; }, dispose() {} };
+  const server = createConsoleServer({
+    hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root: t.root,
+    rulesFile: path.join(t.root, 'rules.json'), projectRoots: [path.dirname(t.projects[0])],
+    dagService, dagHubPageCacheMs: 0,
+  }, sessions);
+  const url = await listen(server);
+  try {
+    const root = await (await fetch(listUrl(url), { method: 'POST', headers, body: t.payload(t.projects[0]) })).json();
+
+    // 先建 claimed 节点 b，再建 done 节点 a：listRuns 顺序让 a 最后处理，
+    // 复现「后写覆盖」把共享 hubRun 误判为全终态。
+    const b = t.store.claim(t.store.createNodeRun(root.runId, { nodeId: 'b', role: 'dev' }).runId, { slot: 2 });
+    t.store.updateRun(b.runId, { hub: { hubRun: 500 } });
+    let a = t.store.createNodeRun(root.runId, { nodeId: 'a', role: 'dev' });
+    a = t.store.claim(a.runId, { slot: 1 });
+    a = t.store.advance(a.runId, { advanceId: a.expectedAdvanceId, runId: a.runId, nodeId: 'a', role: 'dev', generation: 1, attempt: 1, outcome: 'done' }).run || t.store.getRun(a.runId);
+    t.store.updateRun(a.runId, { hub: { hubRun: 500 } });
+
+    const usageOf = async () => {
+      const detail = await (await fetch(`${url}/api/dag-runs/${root.runId}`)).json();
+      return Object.fromEntries(detail.nodeRuns.map(run => [run.nodeId, run.usage?.input]));
+    };
+    assert.deepEqual(await usageOf(), { b: 10, a: 10 }, '首轮共享 hubRun 的中间用量');
+
+    hubRun.usage = { input: 20, output: 0, cost: 0.2 };
+    hubRun.state = 'done';
+    t.store.advance(b.runId, { advanceId: b.expectedAdvanceId, runId: b.runId, nodeId: 'b', role: 'dev', generation: 1, attempt: 1, outcome: 'done' });
+
+    assert.deepEqual(await usageOf(), { b: 20, a: 20 }, '共享 hubRun 全部终态后才可长缓存，且必须取到最终用量');
+  } finally {
+    await close(server); await close(hub.server);
+  }
+});

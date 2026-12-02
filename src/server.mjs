@@ -258,16 +258,21 @@ const hubStatePage = (config, before) => hubRequest(
 
 // 节点轮次只存 Hub 轮次号；已终态轮次的 Agent/用量是终值，按轮次号复用长 TTL 缓存，
 // 刷新时只重取在途节点轮次（通常 1 页），不再为历史轮次把 12 页翻满。
+// 同一 Hub run 可被多个节点轮次共享（线上 24038/24061/24098/24100 等）：必须所有引用它的
+// 节点轮次都终态、且 Hub run 自身已终态，才可进长缓存；否则在途节点的用量会被冻在中间值。
+const HUB_TERMINAL_STATES = new Set(['done', 'completed', 'succeeded', 'nothing', 'failed', 'error', 'cancelled', 'canceled', 'refusal', 'refused']);
+const hubRunTerminal = run => Boolean(run && (run.finishedAt || HUB_TERMINAL_STATES.has(String(run.state || ''))));
+
 async function hubRunsForDetail(config, detail) {
-  const terminal = new Map();
+  const terminalById = new Map();
   for (const nodeRun of detail.nodeRuns || []) {
     const id = nodeRun?.hub?.hubRun;
     if (!Number.isInteger(id)) continue;
-    terminal.set(id, isTerminal(nodeRun.status));
+    terminalById.set(id, (terminalById.get(id) ?? true) && isTerminal(nodeRun.status));
   }
   const byId = new Map();
   const missing = [];
-  for (const id of terminal.keys()) {
+  for (const id of terminalById.keys()) {
     const cached = config.dagHubRunCache?.get(id);
     if (cached) byId.set(id, cached); else missing.push(id);
   }
@@ -276,7 +281,7 @@ async function hubRunsForDetail(config, detail) {
     for (const run of fetched) {
       const id = Number(run?.id);
       byId.set(id, run);
-      if (terminal.get(id) === true) config.dagHubRunCache?.set(id, run);
+      if (terminalById.get(id) === true && hubRunTerminal(run)) config.dagHubRunCache?.set(id, run);
     }
   }
   return [...byId.values()];
