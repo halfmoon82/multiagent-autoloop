@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, chmo
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  defaultProbe, discoverPlatforms, readPlatformModels, applyPlatformModels, suggestedSettings, sessionLaunch, sessionPlatforms, tierAgentId, parseTierAgent, PlatformModelsError,
+  defaultProbeAsync, discoverPlatforms, readPlatformModels, applyPlatformModels, suggestedSettings, sessionLaunch, sessionPlatforms, tierAgentId, parseTierAgent, PlatformModelsError,
 } from '../src/platform-models.mjs';
 import { loadEnabledTiers } from '../src/dag-tier.mjs';
 import { resolveFallback, loadPolicy } from '../src/detour-policy.mjs';
@@ -135,28 +135,28 @@ test('ACP 未通过验证时不作为持续会话平台', () => {
   assert.match(platform.unavailableReason, /ACP/i);
 });
 
-test('ACP 状态由 initialize 握手验证，不依赖 rules.json 的私有 sessionAdapter 字段', () => {
+test('ACP 状态由 initialize 握手验证，不依赖 rules.json 的私有 sessionAdapter 字段', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'pm-acp-probe-'));
   const command = path.join(root, 'codebuddy');
   try {
     writeFileSync(command, `#!${process.execPath}\nprocess.stdin.once('data', chunk => { const request = JSON.parse(chunk); if (request.method !== 'initialize' || Object.hasOwn(request.params, 'prompt')) process.exit(3); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1 } }) + '\\n', () => process.exit(1)); });\n`);
     chmodSync(command, 0o755);
-    const result = defaultProbe({ use: 'acp', command: [command, '--acp', '--permission-mode', 'plan'], access: 'read' });
+    const result = await defaultProbeAsync({ use: 'acp', command: [command, '--acp', '--permission-mode', 'plan'], access: 'read' });
     assert.deepEqual(result, { executable: true, authStatus: 'unknown', sessionAdapter: 'verified-acp' });
 
     writeFileSync(command, '#!/bin/sh\nIFS= read -r request\nprintf \'{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"rejected"}}\\n\'\n');
     chmodSync(command, 0o755);
-    const rejected = defaultProbe({ use: 'acp', command: [command, '--acp', '--permission-mode', 'plan'], access: 'read' });
+    const rejected = await defaultProbeAsync({ use: 'acp', command: [command, '--acp', '--permission-mode', 'plan'], access: 'read' });
     assert.equal(rejected.sessionAdapter, 'unknown');
     assert.equal(rejected.authStatus, 'unknown');
 
     writeFileSync(command, '#!/bin/sh\nIFS= read -r request\nprintf \'{"id":1,"result":{"protocolVersion":1}}\\n\'\n');
     chmodSync(command, 0o755);
-    assert.equal(defaultProbe({ use: 'acp', command: [command, '--acp', '--permission-mode', 'plan'] }).sessionAdapter, 'unknown');
+    assert.equal((await defaultProbeAsync({ use: 'acp', command: [command, '--acp', '--permission-mode', 'plan'] })).sessionAdapter, 'unknown');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('ACP 会话启动动态验证握手，不要求 rules.json 保存控制台私有字段', () => {
+test('ACP 会话启动动态验证握手，不要求 rules.json 保存控制台私有字段', async () => {
   const config = setup({ agents: {}, rules: [] });
   const command = path.join(config.root, 'codebuddy');
   try {
@@ -164,7 +164,7 @@ test('ACP 会话启动动态验证握手，不要求 rules.json 保存控制台�
     chmodSync(command, 0o755);
     writeFileSync(config.rulesFile, JSON.stringify({ agents: { workbuddy: { use: 'acp', command: [command, '--acp', '--permission-mode', 'plan'], access: 'edit' } }, rules: [] }));
     writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ enabled: true, platforms: { workbuddy: { light: 'model-exact' } }, sessions: { normal: { platform: 'workbuddy', tier: 'light' } } }));
-    const session = sessionLaunch(config, 'normal');
+    const session = await sessionLaunch(config, 'normal');
     assert.deepEqual(session, { platform: 'workbuddy', use: 'acp', tier: 'light', model: 'model-exact', label: 'workbuddy', command: [command, '--acp', '--permission-mode', 'plan'] });
   } finally { rmSync(config.root, { recursive: true, force: true }); }
 });
@@ -374,17 +374,17 @@ test('会话启动：按会话类型给出平台、模型与启动方式；未�
   raw.agents.workbuddy.command = [codebuddy, '--acp'];
   delete raw.agents.workbuddy.sessionAdapter;
   writeFileSync(config.rulesFile, JSON.stringify(raw, null, 2));
-  assert.equal(sessionLaunch(config, 'design'), null);
+  assert.equal(await sessionLaunch(config, 'design'), null);
   await applyPlatformModels(config, settings(), opts);
-  assert.deepEqual(sessionLaunch(config, 'design'), { platform: 'codex-full', use: 'codex', tier: 'standard', model: 'kimi-for-coding', label: 'Codex', command: null });
-  assert.deepEqual(sessionLaunch(config, 'normal'), { platform: 'codex-full', use: 'codex', tier: 'light', model: 'deepseek-v4.1-flash', label: 'Codex', command: null });
+  assert.deepEqual(await sessionLaunch(config, 'design'), { platform: 'codex-full', use: 'codex', tier: 'standard', model: 'kimi-for-coding', label: 'Codex', command: null });
+  assert.deepEqual(await sessionLaunch(config, 'normal'), { platform: 'codex-full', use: 'codex', tier: 'light', model: 'deepseek-v4.1-flash', label: 'Codex', command: null });
   // 新建会话时显式选平台：不依赖「已开启分档」；WorkBuddy 带上启动命令（去掉旧 --model），Claude Code 用别名模型
-  assert.deepEqual(sessionLaunch(config, 'normal', 'workbuddy'), { platform: 'workbuddy', use: 'acp', tier: 'light', model: 'hy4flash-free', label: 'WorkBuddy AI', command: [codebuddy, '--acp'] });
-  assert.equal(sessionLaunch(config, 'normal', 'claude').use, 'claude');
-  assert.equal(sessionLaunch(config, 'normal', 'scan'), null, '脚本类执行者不能开会话');
-  assert.equal(sessionLaunch(config, 'normal', 'workbuddy-tier-light'), null, '分档执行者不是平台');
+  assert.deepEqual(await sessionLaunch(config, 'normal', 'workbuddy'), { platform: 'workbuddy', use: 'acp', tier: 'light', model: 'hy4flash-free', label: 'WorkBuddy AI', command: [codebuddy, '--acp'] });
+  assert.equal((await sessionLaunch(config, 'normal', 'claude')).use, 'claude');
+  assert.equal(await sessionLaunch(config, 'normal', 'scan'), null, '脚本类执行者不能开会话');
+  assert.equal(await sessionLaunch(config, 'normal', 'workbuddy-tier-light'), null, '分档执行者不是平台');
   assert.deepEqual(sessionPlatforms(config, { catalog, probe: verifiedProbe }).map(p => p.id).sort(), ['claude', 'codex-full', 'workbuddy']);
-  assert.equal(sessionLaunch(config, 'scheduling'), null, '调度会话走中台规则，不在这里启动');
+  assert.equal(await sessionLaunch(config, 'scheduling'), null, '调度会话走中台规则，不在这里启动');
 });
 
 test('读取接口：同一程序只出一行；工作分配映射到平台；保存后平台 id 稳定、三档不丢', async () => {

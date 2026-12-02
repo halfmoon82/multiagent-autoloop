@@ -418,9 +418,12 @@ export class SchedulingSessionManager {
       ? String(prompt ?? '').trim()
       : prompt ? `${base}\n\n【本次附加说明】\n${prompt}` : base;
     const text = this.#validatePrompt(composed, 64000);
-    const duplicate = [...this.sessions.values()].find(session => session.project === projectId && (session.kind || 'scheduling') === sessionKind);
-    if (duplicate) throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}（${duplicate.id.slice(0, 8)}），请先关闭再开启`, { status: 409, conflict: { sessionId: duplicate.id, kind: sessionKind, project: projectId } });
-    if (this.sessions.size >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
+    const checkSlot = () => {
+      const duplicate = [...this.sessions.values()].find(session => session.project === projectId && (session.kind || 'scheduling') === sessionKind);
+      if (duplicate) throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}（${duplicate.id.slice(0, 8)}），请先关闭再开启`, { status: 409, conflict: { sessionId: duplicate.id, kind: sessionKind, project: projectId } });
+      if (this.sessions.size >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
+    };
+    checkSlot();
     // §6：调度会话从首轮起进入 Hub，绝不派生私有 ACP 进程；normal/design 保持既有 ACP 语义。
     // Hub 路径：护栏/任务说明（base）进本轮资料文件，事件正文只放用户原话，避免 4000 码点预算截掉用户需求。
     if (sessionKind === 'scheduling' && this.hubScheduling) {
@@ -429,7 +432,8 @@ export class SchedulingSessionManager {
     }
     const sessionCwd = this.#projectCwd(projectId);
     let launch = null;
-    try { launch = this.sessionLaunch ? this.sessionLaunch(sessionKind, platform || null) : null; } catch { launch = null; }
+    try { launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null; } catch { launch = null; }
+    checkSlot();
     if (platform && !launch) throw new SchedulingSessionError(`所选平台「${platform}」不可用于${SESSION_KIND_LABELS[sessionKind]}（未登记、只读或缺少启动命令）`, { status: 400 });
     const use = launch?.use || 'codex';
     const env = { ...process.env, NO_BROWSER: process.env.NO_BROWSER || '1' };

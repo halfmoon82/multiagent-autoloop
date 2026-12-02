@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbe, readPlatformModels } from './platform-models.mjs';
+import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbeAsync, readPlatformModels } from './platform-models.mjs';
 
 export const UPSTREAM_URL = 'https://github.com/KKKKhazix/agent-autoloop';
 export const MIN_NODE_MAJOR = 24;
@@ -78,8 +78,8 @@ function checkRules(home) {
     : pass(id, `rules.json 通过校验（${value.rules.length} 条规则）`);
 }
 
-function defaultPlatformProbe(id, { entry, agent, selected }) {
-  const { executable, authStatus, sessionAdapter } = defaultProbe({ ...agent, command: agent.command || [entry.executable] });
+async function defaultPlatformProbe(id, { entry, agent, selected }) {
+  const { executable, authStatus, sessionAdapter } = await defaultProbeAsync({ ...agent, command: agent.command || [entry.executable] });
   let models = null;
   try { models = defaultCatalog[agent.use]?.(agent) || null; } catch { /* Missing catalog remains unverified. */ }
   const configuredModel = defaultModelOf(agent);
@@ -88,7 +88,7 @@ function defaultPlatformProbe(id, { entry, agent, selected }) {
   return { executable, authStatus, adapter, models, modelCatalogComplete: agent.use !== 'claude', configuredModel, selected };
 }
 
-function checkSelectedPlatforms(home, options) {
+async function checkSelectedPlatforms(home, options) {
   if (!home) return [skip('selected-platforms', '没有运行目录，无法读取所选平台')];
   const { value, error } = readJson(path.join(home, 'config.json'));
   if (error) return [skip('selected-platforms', `无法读取已选平台：${error}`)];
@@ -113,7 +113,7 @@ function checkSelectedPlatforms(home, options) {
     if (!template) { checks.push(fail(checkId, `${entry.name} 尚未登记为执行端`, '先在运行规则中登记所选平台')); continue; }
     const executorId = template.id;
     const agent = agents[executorId];
-    const result = (options.platformProbe || defaultPlatformProbe)(id, { entry, agent, executorId, selected: item }) || {};
+    const result = await (options.platformProbe || defaultPlatformProbe)(id, { entry, agent, executorId, selected: item }) || {};
     if (result.executable === false) { checks.push(fail(checkId, `${entry.name} 未安装或找不到命令`, `安装 ${entry.name} 并重新运行本机检查`)); continue; }
     if (entry.adapter === 'acp' && result.adapter !== 'verified-acp') { checks.push(fail(checkId, `${entry.name} 的持续会话握手未验证`, '完成 ACP 连接验证后再将其作为会话平台')); continue; }
     if (result.authStatus === 'unauthenticated') { checks.push(fail(checkId, `${entry.name} 尚未登录`, '在该 CLI 自带的登录流程中完成登录后重试')); continue; }
@@ -210,7 +210,7 @@ export async function runDoctor(options = {}) {
     checkRules(home),
   ];
   if (phase === 'local') {
-    checks.push(...checkSelectedPlatforms(home, options), ...checkProjectRoots(home, options));
+    checks.push(...await checkSelectedPlatforms(home, options), ...checkProjectRoots(home, options));
   } else {
     checks.push(...await publicChecks({
       home, fetchImpl,

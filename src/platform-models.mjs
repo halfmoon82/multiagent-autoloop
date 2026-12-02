@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { accessSync, constants, copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { probeAcp } from './acp-probe.mjs';
 import { readDetours, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
@@ -17,8 +17,6 @@ export const SETTINGS_FILE = 'platform-models.json';
 const POLICY_FILE = 'detour-policy.json';
 const ROLES = ['dev', 'review', 'coord'];
 const SESSION_KINDS = ['design', 'normal'];
-const ACP_PROBE_TIMEOUT_MS = 5000;
-const ACP_PROBE_SCRIPT = fileURLToPath(new URL('../scripts/probe-acp.mjs', import.meta.url));
 const TIER_RE = /^(.+)-tier-(light|standard|heavy)$/;
 const MODEL_RE = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
 const GENERATED_RULE = /·(light|standard|heavy)$/;
@@ -133,22 +131,30 @@ function nativeAuthStatus(use, command) {
   } catch { /* Unknown CLI output must not be treated as authentication evidence. */ }
   return 'unknown';
 }
-function acpHandshake(command) {
-  if (!Array.isArray(command) || !command.length) return 'unknown';
-  const result = spawnSync(process.execPath, [ACP_PROBE_SCRIPT], {
-    encoding: 'utf8', input: JSON.stringify(command), timeout: ACP_PROBE_TIMEOUT_MS + 1000,
-    maxBuffer: 64 * 1024, stdio: ['pipe', 'pipe', 'ignore'],
-  });
-  if (result.error || result.status !== 0) return 'unknown';
-  try { return JSON.parse(result.stdout).sessionAdapter === 'verified-acp' ? 'verified-acp' : 'unknown'; }
-  catch { return 'unknown'; }
-}
 export function defaultProbe(agent) {
   const command = agent.program || (Array.isArray(agent.command) ? agent.command[0] : (agent.use === 'codex' ? 'codex' : agent.use === 'claude' ? 'claude' : null));
   const executable = executableAvailable(command);
-  const sessionAdapter = nativeSessions.has(agent.use) ? 'native' : agent.use === 'acp' ? acpHandshake(agent.command) : null;
+  const sessionAdapter = nativeSessions.has(agent.use) ? 'native' : agent.use === 'acp' ? 'unknown' : null;
   const authStatus = executable && nativeSessions.has(agent.use) ? nativeAuthStatus(agent.use, command) : 'unknown';
   return { executable, authStatus, sessionAdapter };
+}
+export async function defaultProbeAsync(agent) {
+  const capability = defaultProbe(agent);
+  if (agent.use === 'acp' && capability.executable) capability.sessionAdapter = await probeAcp(agent.command);
+  return capability;
+}
+async function asyncPlatformProbe(raw) {
+  const results = new Map(await Promise.all(Object.values(raw.agents || {}).filter(agent => agent.use === 'acp')
+    .map(async agent => [JSON.stringify(agent.command), await defaultProbeAsync(agent)])));
+  return agent => agent.use === 'acp' ? results.get(JSON.stringify(agent.command)) || defaultProbe(agent) : defaultProbe(agent);
+}
+export async function readPlatformModelsAsync(config, options = {}) {
+  const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+  return readPlatformModels(config, { ...options, probe: options.probe || await asyncPlatformProbe(raw) });
+}
+export async function sessionPlatformsAsync(config, options = {}) {
+  const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+  return sessionPlatforms(config, { ...options, probe: options.probe || await asyncPlatformProbe(raw) });
 }
 const hostKey = agent => (agent.use === 'acp' && Array.isArray(agent.command) && agent.command[0] ? `acp:${agent.command[0]}` : agent.use);
 const accessRank = agent => ({ full: 0, edit: 1, read: 2 }[agent.access || 'edit'] ?? 1);
@@ -384,7 +390,7 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
     return await withStateLockAsync(config, async () => {
       const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
       // 与读取接口同一偏好算平台 id（已保存设置 → 当前工作分配），页面提交的 id 才对得上。
-      const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)) });
+      const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe: await asyncPlatformProbe(raw) });
       const settings = validate(input, platforms);
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
       const busy = readDetours(config).find(item => item.status === 'detoured' && (parseTierAgent(item.blockedAgent) || item.rules.some(rule => GENERATED_RULE.test(rule.name) || coordNames.has(rule.name))));
@@ -419,7 +425,7 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
 
 // ---- 运行时读取：设计/普通会话启动参数 ----
 // platformId 缺省 = 管理后台设置的会话平台（需开启分档）；显式传入 = 用户在新建会话时选的平台。
-export function sessionLaunch(config, kind, platformId = null) {
+export async function sessionLaunch(config, kind, platformId = null) {
   if (!SESSION_KINDS.includes(kind)) return null;
   const saved = loadSettings(config);
   const item = saved?.sessions?.[kind];
@@ -429,7 +435,7 @@ export function sessionLaunch(config, kind, platformId = null) {
   try { raw = JSON.parse(readFileSync(config.rulesFile, 'utf8')); } catch { return null; }
   const agent = raw.agents?.[id];
   if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') return null;
-  if (agent.use === 'acp' && acpHandshake(agent.command) !== 'verified-acp') return null;
+  if (agent.use === 'acp' && await probeAcp(agent.command) !== 'verified-acp') return null;
   const tier = item?.tier && TIERS.includes(item.tier) ? item.tier : 'light';
   const model = saved?.platforms?.[id]?.[tier] || (platformId ? null : undefined);
   if (model === undefined) return null;

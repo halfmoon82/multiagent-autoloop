@@ -1,0 +1,96 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import * as platforms from '../src/platform-models.mjs';
+import { createConsoleServer } from '../src/server.mjs';
+import { listen, close } from './helpers.mjs';
+
+const script = fileURLToPath(new URL('../scripts/probe-acp.mjs', import.meta.url));
+function probe(command) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [script], { timeout: 8000 }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(JSON.parse(stdout).sessionAdapter);
+    });
+    child.stdin.end(JSON.stringify(command));
+  });
+}
+const alive = pid => {
+  try {
+    process.kill(pid, 0);
+    return !/^Z/.test(execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+  } catch { return false; }
+};
+
+test('ACP keeps input open until an asynchronous SDK initialize response arrives', async () => {
+  const code = `import { agent, methods, ndJsonStream } from '@agentclientprotocol/sdk';
+    import { Readable, Writable } from 'node:stream';
+    const connection = agent({ name: 'fixture' }).onRequest(methods.agent.initialize, async () => {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      return { protocolVersion: 1, agentCapabilities: {}, authMethods: [] };
+    }).connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
+    connection.closed.then(() => process.exit(0));`;
+  assert.equal(await probe([process.execPath, '--input-type=module', '-e', code]), 'verified-acp');
+});
+
+for (const mode of ['success', 'timeout']) {
+  test(`ACP ${mode} cleans a signal-resistant adapter and its descendants`, { skip: process.platform === 'win32' }, async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'acp-lifecycle-'));
+    const pidFile = path.join(root, 'pids.json');
+    let pids;
+    try {
+      const code = `const { spawn } = require('node:child_process');
+        const descendant = spawn(process.execPath, ['-e', 'process.on("SIGTERM",()=>{}); setInterval(()=>{},1000)'], { stdio: 'ignore' });
+        process.on('SIGTERM', () => {});
+        require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify([process.pid, descendant.pid]));
+        process.stdin.on('data', () => { ${mode === 'success' ? `setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }) + '\\n'), 100);` : ''} });
+        setInterval(() => {}, 1000);`;
+      assert.equal(await probe([process.execPath, '-e', code]), mode === 'success' ? 'verified-acp' : 'unknown');
+      pids = JSON.parse(readFileSync(pidFile, 'utf8'));
+      for (let i = 0; i < 40 && pids.some(alive); i++) await delay(25);
+      assert.deepEqual(pids.map(alive), [false, false]);
+    } finally {
+      pids ||= JSON.parse(readFileSync(pidFile, 'utf8'));
+      for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test('ACP capability probing lets other console callbacks run while initialization waits', async () => {
+  const code = `process.stdin.on('data', () => setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }) + '\\n'), 150)); setInterval(() => {}, 1000);`;
+  let ticked = false;
+  const timer = setTimeout(() => { ticked = true; }, 20);
+  try {
+    const result = await platforms.defaultProbeAsync({ use: 'acp', command: [process.execPath, '-e', code] });
+    assert.equal(result.sessionAdapter, 'verified-acp');
+    assert.equal(ticked, true, 'initialization must not block the console event loop');
+  } finally { clearTimeout(timer); }
+});
+
+test('a slow ACP platform request does not delay another HTTP request', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'acp-http-'));
+  const rulesFile = path.join(root, 'rules.json');
+  const code = `process.stdin.on('data', () => setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }) + '\\n'), 350)); setInterval(()=>{},1000);`;
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { use: 'acp', command: [process.execPath, '-e', code], access: 'read' } }, rules: [] }));
+  const server = createConsoleServer({ root, rulesFile, host: '127.0.0.1', hubUrl: 'http://127.0.0.1:1', ownerKey: 'test', projectRoots: [] });
+  const url = await listen(server);
+  let request;
+  try {
+    let finished = false;
+    request = fetch(`${url}/api/admin/platform-models`).then(async response => { finished = true; return response.json(); });
+    await delay(50);
+    assert.equal((await fetch(`${url}/api/projects`)).status, 200);
+    assert.equal(finished, false, 'unrelated HTTP response must arrive before initialization completes');
+    assert.equal((await request).platforms[0].adapterKind, 'verified-acp');
+  } finally {
+    await request;
+    await close(server);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
