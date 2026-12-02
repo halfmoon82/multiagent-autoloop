@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { execFileSync } from 'node:child_process';
 import { createConsoleServer } from '../src/server.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeAcp, ALLOW_ONCE, waitFor } from './fake-acp.mjs';
@@ -66,7 +67,7 @@ for (const ending of ['end_turn', 'cancelled', 'error', 'timeout']) {
 
 test('Hub worker runs through console mode verification and permission callbacks, including owner approval', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'console-worker-'));
-  const project = path.join(root, 'project'); mkdirSync(path.join(project, '.git'), { recursive: true });
+  const project = path.join(root, 'project'); mkdirSync(project, { recursive: true }); execFileSync('git', ['init', project], { stdio: 'ignore' });
   const command = ['/opt/bin/codebuddy', '--acp', '--permission-mode', 'default'];
   const rulesFile = path.join(root, 'rules.json');
   writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { use: 'console-acp', access: 'edit', worker: 'local', command, model: 'metadata-model' } }, rules: [] }));
