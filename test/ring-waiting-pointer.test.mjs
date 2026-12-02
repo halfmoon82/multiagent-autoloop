@@ -271,3 +271,25 @@ test('默认选中双端同口径：等待/决策节点优先于未开始，三�
       `${name}：App 聚合视图默认选中（服务端 projection 的 current 不得把未开始节点冒充当前节点）`);
   }
 });
+
+test('聚合视图不采信服务端 extra.current：未开始节点不得冒充当前节点（#471 回归）', () => {
+  // 服务端 /api/serial-progress 的 extra.current = 「active/review → 首个非完成节点」，
+  // 「未开始」排在等待态前面时会把 pending 当当前节点。聚合视图必须忽略它，默认选中走共用优先级。
+  const projection = {
+    runId: 'dagrun-agg-current', project: '/work/console', planId: 'parity-plan', percent: 20,
+    nodes: [
+      { id: 'p', title: '未开始', wave: 1, state: 'pending', status: { kind: 'pending', label: '未开始' } },
+      { id: 'w', title: '等待到期', wave: 1, state: 'waiting', status: { kind: 'external', label: '等待到期' } },
+    ],
+    extra: { current: { id: 'p' }, currentWave: 1, totalWaves: 1 },
+  };
+  const view = ringFeature.buildAggregatedDagRingView(projection);
+  assert.equal(view.currentId, '', '聚合视图不把服务端 current 当默认选中依据');
+  assert.equal(ringFeature.defaultNodeId(view), 'w', '默认选中落在等待态，而不是排在前面的未开始');
+});
+
+test('聚合 DAG view 的指针与网页逐项一致（第三读取路径也锁 parity）', () => {
+  const webRows = pointerRows(webProgress.progressRing(webProgress.buildDagView({ run: MIXED_RUN, nodeRuns: [] })));
+  const aggRows = pointerRows(core.buildProgressRing(ringFeature.buildAggregatedDagRingView(buildDagProgressView(MIXED_RUN))));
+  assert.deepEqual(aggRows, webRows, '聚合视图（服务端投影）指针集合必须与网页一致：节点/模式/空心/位置/措辞');
+});
