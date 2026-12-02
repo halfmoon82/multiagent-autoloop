@@ -17,6 +17,8 @@ const webDag = await import('../public/dag-views.mjs');
 const webArchive = await import('../public/archive-view.mjs');
 const core = await import('../mobile/app/www/pages/core.mjs');
 const ring = await import('../mobile/src/features/dag-ring/index.mjs');
+const webStatus = await import('../public/status-sections.mjs');
+const mobileFilter = await import('../mobile/src/features/project-filter/index.mjs');
 const { buildOverview } = await import('../mobile/src/core/index.mjs');
 const { mobileDagSummaries } = await import('../src/dag-service.mjs');
 
@@ -382,4 +384,75 @@ test('总览渲染：计数、四类概览各带最近 5 条、待复查同字�
   core.renderOverviewSections(refs, page, { state: { totals: {}, timers: [] } });
   assert.ok(byAttr(host, 'data-core-section').some(el => el.getAttribute('data-core-section') === 'review'), '待复查区块保留');
   assert.equal(textOf(refs.review), '没有等待到期的复查。');
+});
+
+// g1a3 返工（审阅 P1）：选了项目筛选后，四类计数前三格必须是该项目的数字。
+// 网页 public/app.mjs 用 scopedTotals 按所选项目的规则行重算 totals；App 曾把全局 totals 原样带进
+// 筛选后的快照，导致同屏「计数是全局、面板和四类概览是该项目」。
+test('项目筛选下四类计数按所选项目汇总，与网页 scopedTotals 同值', () => {
+  const fullState = {
+    ...STATE,
+    totals: { running: 9, queued: 2, retrying: 1, doneToday: 4 },
+    lines: [
+      { name: 'health串行推进', totals: { running: 2, queued: 0, retrying: 0, doneToday: 1 } },
+      { name: '控制台 · DAG 开发', totals: { running: 1, queued: 1, retrying: 1, doneToday: 3 } },
+    ],
+  };
+  const snapshot = mobileSnapshot({ state: fullState });
+  const groups = [{ id: 'attention', label: '待调度处理', count: 2 }];
+  const consoleFilter = { isAll: false, selectedId: '/work/console', selectedLabel: 'console' };
+  const scoped = core.filterSnapshotByProject(snapshot, consoleFilter, mobileFilter);
+  // 网页同输入：scopedTotals 只聚合所选项目的规则行 totals。
+  const webTotals = webStatus.scopedTotals(fullState, RULES, '/work/console');
+  assert.deepEqual(scoped.state.totals, webTotals, '筛选后的 totals 必须与网页 scopedTotals 逐字段相等');
+  assert.deepEqual(scoped.state.lines.map(line => line.name), ['控制台 · DAG 开发']);
+  // 前三格 = 网页 formatState 公式（运行 / 排队+重试 / 今日完成），不是全局 9 / 3 / 4。
+  const counters = core.overviewCounters(scoped.state, groups);
+  assert.deepEqual(counters.slice(0, 3).map(item => item.count), [
+    webTotals.running, webTotals.queued + webTotals.retrying, webTotals.doneToday,
+  ]);
+  assert.deepEqual(counters.slice(0, 3).map(item => item.count), [1, 2, 3]);
+  // 第 4 格仍是筛选后的「待调度处理」面板计数，与下方同名面板同源。
+  assert.equal(counters[3].count, 2);
+  // 另一项目与「筛到没有数据的项目」也只能取该项目行的汇总（网页同口径：空行汇总为 0）。
+  const health = core.filterSnapshotByProject(snapshot, { isAll: false, selectedId: '/work/health-service-core', selectedLabel: 'health-service-core' }, mobileFilter);
+  assert.deepEqual(health.state.totals, webStatus.scopedTotals(fullState, RULES, '/work/health-service-core'));
+  const none = core.filterSnapshotByProject(snapshot, { isAll: false, selectedId: '/work/missing', selectedLabel: 'missing' }, mobileFilter);
+  assert.deepEqual(none.state.totals, webStatus.scopedTotals(fullState, RULES, '/work/missing'));
+});
+
+test('总览计数区块渲染筛选后的数字，且页面模型与计数用同一份快照（接线锁死）', () => {
+  const fullState = {
+    ...STATE,
+    totals: { running: 9, queued: 2, retrying: 1, doneToday: 4 },
+    lines: [
+      { name: 'health串行推进', totals: { running: 2, queued: 0, retrying: 0, doneToday: 1 } },
+      { name: '控制台 · DAG 开发', totals: { running: 1, queued: 1, retrying: 1, doneToday: 3 } },
+    ],
+    timers: [
+      { rule: 'health串行推进', about: '健康项目复查', at: '2026-12-03T09:00:00+08:00' },
+      { rule: '控制台 · DAG 开发', about: '控制台复查', at: '2026-12-03T10:00:00+08:00' },
+    ],
+  };
+  const scoped = core.filterSnapshotByProject(
+    mobileSnapshot({ state: fullState }),
+    { isAll: false, selectedId: '/work/console', selectedLabel: 'console' },
+    mobileFilter,
+  );
+  const host = makeNode('section');
+  const refs = core.mountOverviewSections(host);
+  core.renderOverviewSections(refs, {
+    ready: true, usage: '费用 $0.62', metrics: { items: [] }, activity: { empty: true, reason: '暂无最近动态' },
+  }, scoped);
+  assert.deepEqual(byAttr(refs.counters, 'data-metric').map(el => textOf(el)), [
+    '1 · 正在运行', '2 · 等待重试', '3 · 今日完成', '0 · 待调度处理',
+  ]);
+  // 待复查同样只认筛选后的快照：只显示所选项目的定时器（与网页 timersForProject 同口径）。
+  assert.match(textOf(refs.review), /控制台复查/);
+  assert.doesNotMatch(textOf(refs.review), /健康项目复查/);
+  // 计数区块只认传入的快照：若接线退回全局快照，会渲染 9 / 3 / 4，与本条断言冲突。
+  const src = readFileSync(path.join(ROOT, 'mobile', 'app', 'www', 'pages', 'core.mjs'), 'utf8');
+  assert.match(src, /const snapshot = filteredSnapshot\(\);\s*\n\s*const pages = coreModel\.buildPages\(snapshot,/,
+    '页面模型必须用已筛选快照构建');
+  assert.match(src, /renderOverview\(pages\.overview, snapshot\)/, '计数区块必须收到同一份已筛选快照');
 });

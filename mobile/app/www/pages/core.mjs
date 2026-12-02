@@ -392,6 +392,54 @@ export function overviewCounters(state, groups = []) {
   }));
 }
 
+// 项目筛选后的四类计数：与网页 scopedTotals（public/status-sections.mjs）同口径——只汇总所选项目的
+// 规则行 totals，不沿用全局 totals。否则选了项目后前 3 格仍是全局数字，与第 4 格、下方四类概览对不上。
+export function overviewTotalsFromLines(lines = []) {
+  const totals = { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 };
+  for (const line of Array.isArray(lines) ? lines : []) {
+    const perLine = line?.totals || {};
+    for (const key of ['running', 'queued', 'retrying', 'unknown', 'doneToday']) {
+      const value = Number(perLine[key]);
+      if (Number.isFinite(value)) totals[key] += value;
+    }
+  }
+  return totals;
+}
+
+// 项目筛选后的快照：各列表按规则所属项目过滤，state.totals 用已过滤的规则行重新汇总
+// （见 overviewTotalsFromLines），保证计数、面板与四类概览同屏同源。
+export function filterSnapshotByProject(fullSnapshot, filter, filterModel) {
+  const byProject = filterModel.filterByProject;
+  const rules = fullSnapshot.rules ? {
+    ...fullSnapshot.rules,
+    rules: byProject(fullSnapshot.rules.rules || [], filter, item => item?.cwd),
+    mobileRules: byProject(fullSnapshot.rules.mobileRules || [], filter),
+  } : null;
+  const projectByRule = new Map();
+  for (const rule of fullSnapshot.rules?.mobileRules || []) projectByRule.set(rule.name, rule.project);
+  for (const rule of fullSnapshot.rules?.rules || []) projectByRule.set(rule.name, rule.cwd);
+  const lines = fullSnapshot.state
+    ? byProject(fullSnapshot.state.lines || [], filter, item => projectByRule.get(item?.name) || '')
+    : [];
+  const state = fullSnapshot.state ? {
+    ...fullSnapshot.state,
+    runs: byProject(fullSnapshot.state.runs || [], filter, item => item?.project || item?.cwd),
+    cards: byProject(fullSnapshot.state.cards || [], filter, item => item?.project || item?.cwd),
+    lines,
+    // 待复查与网页 timersForProject 同口径：按规则所属项目过滤。
+    timers: byProject(fullSnapshot.state.timers || [], filter, item => projectByRule.get(item?.rule) || ''),
+    totals: overviewTotalsFromLines(lines),
+  } : null;
+  return {
+    ...fullSnapshot,
+    rules, state,
+    projects: byProject(fullSnapshot.projects || [], filter, item => item?.path || item?.id),
+    dagRuns: byProject(fullSnapshot.dagRuns || [], filter),
+    serial: fullSnapshot.serial ? { ...fullSnapshot.serial, chains: byProject(fullSnapshot.serial.chains || [], filter), ...(Array.isArray(fullSnapshot.serial.dagRuns) ? { dagRuns: byProject(fullSnapshot.serial.dagRuns, filter) } : {}) } : fullSnapshot.serial,
+    archive: Array.isArray(fullSnapshot.archive) ? byProject(fullSnapshot.archive, filter) : fullSnapshot.archive,
+  };
+}
+
 // 待复查到期时间：与网页 formatTime 同格式（月-日 时:分）；非法/缺失给「—」，不编造时间。
 function timerAtText(value) {
   const time = Date.parse(String(value ?? ''));
@@ -650,8 +698,9 @@ export function mount(ctx) {
     }
   }
 
-  function renderOverview(page) {
-    renderOverviewSections(refs, page, fullSnapshot);
+  function renderOverview(page, snapshot) {
+    // 计数与面板必须用同一份（筛选后的）快照：传全局快照会让选了项目的用户看到全局数字。
+    renderOverviewSections(refs, page, snapshot);
     // 项目任务进度：串行链 + 活跃并行 DAG 同面板成环（fix6，与网页版同内容同口径）；视图模型未就绪时如实提示。
     renderProjects(page.projectProgress);
   }
@@ -793,32 +842,7 @@ export function mount(ctx) {
 
   function filteredSnapshot() {
     if (!fullSnapshot || !activeFilter || activeFilter.isAll || !filterModel) return fullSnapshot;
-    const filter = activeFilter;
-    const byProject = filterModel.filterByProject;
-    const rules = fullSnapshot.rules ? {
-      ...fullSnapshot.rules,
-      rules: byProject(fullSnapshot.rules.rules || [], filter, item => item?.cwd),
-      mobileRules: byProject(fullSnapshot.rules.mobileRules || [], filter),
-    } : null;
-    const projectByRule = new Map();
-    for (const rule of fullSnapshot.rules?.mobileRules || []) projectByRule.set(rule.name, rule.project);
-    for (const rule of fullSnapshot.rules?.rules || []) projectByRule.set(rule.name, rule.cwd);
-    const state = fullSnapshot.state ? {
-      ...fullSnapshot.state,
-      runs: byProject(fullSnapshot.state.runs || [], filter, item => item?.project || item?.cwd),
-      cards: byProject(fullSnapshot.state.cards || [], filter, item => item?.project || item?.cwd),
-      lines: byProject(fullSnapshot.state.lines || [], filter, item => projectByRule.get(item?.name) || ''),
-      // 待复查与网页 timersForProject 同口径：按规则所属项目过滤。
-      timers: byProject(fullSnapshot.state.timers || [], filter, item => projectByRule.get(item?.rule) || ''),
-    } : null;
-    return {
-      ...fullSnapshot,
-      rules, state,
-      projects: byProject(fullSnapshot.projects || [], filter, item => item?.path || item?.id),
-      dagRuns: byProject(fullSnapshot.dagRuns || [], filter),
-      serial: fullSnapshot.serial ? { ...fullSnapshot.serial, chains: byProject(fullSnapshot.serial.chains || [], filter), ...(Array.isArray(fullSnapshot.serial.dagRuns) ? { dagRuns: byProject(fullSnapshot.serial.dagRuns, filter) } : {}) } : fullSnapshot.serial,
-      archive: Array.isArray(fullSnapshot.archive) ? byProject(fullSnapshot.archive, filter) : fullSnapshot.archive,
-    };
+    return filterSnapshotByProject(fullSnapshot, activeFilter, filterModel);
   }
 
   function renderCurrent() {
@@ -830,8 +854,9 @@ export function mount(ctx) {
     // 隐藏集合 = 本页刚答的卡 ∪ 统一状态源里所有本机已办结的卡（含会话窗答的），角标计数同源。
     const hiddenIds = new Set(answeredIds);
     for (const id of answeredSource?.locallyAnsweredIds?.() || []) hiddenIds.add(String(id));
-    const pages = coreModel.buildPages(filteredSnapshot(), { hiddenIds, projectScope });
-    renderOverview(pages.overview);
+    const snapshot = filteredSnapshot();
+    const pages = coreModel.buildPages(snapshot, { hiddenIds, projectScope });
+    renderOverview(pages.overview, snapshot);
     renderRules(pages.rules);
     renderRuns(pages.runs);
     renderTodos(pages.todos);
