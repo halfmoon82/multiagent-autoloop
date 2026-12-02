@@ -107,6 +107,7 @@ npm run test:browser
 - 小步原子提交，提交信息说明架构意图和验证证据；不把无关格式化混入行为修改。
 - 并行 AI 修改使用独立 worktree；不得同时编辑同一目录。
 - 派发必开 worktree（硬约束，2026-11-14 多起共享 checkout 碰撞事故后确立）：任何 worker 会话（AI 开发/改造任务）必须先 `git worktree add .worktrees/<任务名> -b feat/<topic>` 开局（任务名 kebab-case ASCII）、在 worktree 内开发与提交，禁止在共享 checkout（仓库主 checkout）直接开发；监工派发 prompt 必须显式写入该指令；主 checkout 常驻 main，只保留给控制台服务运行与文档级小修。会话收尾须回收 worktree（合并后 archive/remove）。违反此约束造成的碰撞（分支被切走、垃圾文件混入提交、服务部署被堵）由当事会话负责清理。
+- 会话内命令 cwd 纪律（2026-12-02 主人多次被确认卡打扰后确立）：worker/审阅等被派发会话的所有命令 cwd 必须落在项目工作区内——审阅用 detached worktree 也建在 `.worktrees/` 下，临时文件写 worktree 内或项目内临时路径，不写 `/tmp`；命令不串链（串链触发 mutating 剥离预授权）。cwd 越出项目工作区会命中控制台权限层 fail-safe（`src/session-permission.mjs`），每条命令都向主人弹确认卡；派发 prompt 必须显式写入本条。
 - 提交前运行适用测试、`git diff --check`、敏感信息扫描，并审阅 staged diff。
 - PR 创建后自动派发独立、非作者视角 reviewer，按 [docs/review-severity.md](docs/review-severity.md) 分级：P0（真实丢钱/丢数据/泄露）、P1（主流程坏或结果错）、P2（常见场景回归）、P3（其余）。只有“会真实发生 + 本 PR 造成 + 后果够级”三条同时满足才算 P0–P2；对抗场景只在本 PR 改到外部输入、多租户、资金、隐私/凭据四类代码路径时按拦截审，且只防外部一方，worker 与作者 Agent 一律按合作方。
 - 审阅前先用 `scripts/review-claim.mjs claim` 占位，被他人占位（退出码 3）即停止；合并只能用 `review-claim.mjs merge`（校验持有者与审过的提交），不得直接 `gh pr merge`。详见 [docs/review-severity.md](docs/review-severity.md)「审阅占位」。
