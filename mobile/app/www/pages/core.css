@@ -79,6 +79,10 @@
 .ring-inner-fill { stroke: #22362e; stroke-opacity: 0.85; pointer-events: none; }
 .ring-inner-fill.pending { stroke-opacity: 0.3; }
 .ring-pointer { fill: #22362e; pointer-events: none; }
+/* 扇区分隔线（与网页 public/dag.css 同口径）：同波次虚线 node、跨波次实线 wave（2026-12-03 parity 复审 D-01）。 */
+.ring-divider { pointer-events: none; }
+.ring-divider.node { stroke: #3f4d47; stroke-opacity: 0.32; stroke-width: 1; stroke-dasharray: 2 3; }
+.ring-divider.wave { stroke: #3f4d47; stroke-opacity: 0.7; stroke-width: 1.6; }
 /* 等待人工决策（gated）：空心三角与进行中实心区分（issue #452） */
 .ring-pointer.waiting { fill: none; stroke: #22362e; stroke-width: 1.4; }
 .ring-label { pointer-events: none; letter-spacing: 0.02em; paint-order: stroke; }

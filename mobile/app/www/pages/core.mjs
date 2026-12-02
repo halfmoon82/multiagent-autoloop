@@ -28,7 +28,8 @@ const node = (tag, { className, text, attrs = {} } = {}, children = []) => {
 };
 
 // ---------- 项目任务进度环（fix6 project-ring-web-parity，2026-11-26 主人定）----------
-// 与网页版 public/progress-view.mjs progressRing 同参数同画法：节点 = 连续扇区铺满整圈（光滑相接、无分隔线），
+// 与网页版 public/progress-view.mjs progressRing 同参数同画法：节点 = 连续扇区铺满整圈，
+// 扇区间画分隔线（同一波次内虚线 node、波次之间实线 wave，2026-12-03 parity 复审定：渲染以网页为准），
 // 节点名沿扇区中线切线方向写在色带内（按弧长截断，不越出扇区），内圈每节点一段进度弧，进行中节点叠三角指针，
 // 中心总进度% 与节点数；点扇区向外膨出并切换下方节点详情。窄屏只缩放环尺寸、详情放在环下方。
 const RING_NS = 'http://www.w3.org/2000/svg';
@@ -97,6 +98,7 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
   const innerTrack = svgNode('g', { class: 'ring-inner-track' });
   const innerArcs = svgNode('g', { class: 'ring-inner-arcs' });
   const pointers = svgNode('g', { class: 'ring-pointers' });
+  const dividers = svgNode('g', { class: 'ring-dividers' });
   const labels = svgNode('g', { class: 'ring-labels' });
   const circumference = 2 * Math.PI * radius;
   const share = count ? circumference / count : 0;
@@ -170,6 +172,19 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
       pointer.appendChild(pointerTip);
       pointers.appendChild(pointer);
     }
+    // 扇区分隔线（与网页 progress-view 同口径）：同一波次内虚线，波次之间实线；选中扇区相邻的外端随膨出延长。
+    if (index > 0) {
+      const waveBoundary = sector.groupOrder !== nodes[index - 1].groupOrder;
+      const angle = (-90 + index * step) * Math.PI / 180;
+      const outer = radius + RING_STROKE / 2 + (selected || nodes[index - 1].id === selectedId ? RING_BULGE : 0);
+      dividers.appendChild(svgNode('line', {
+        x1: center + (radius - RING_STROKE / 2) * Math.cos(angle),
+        y1: center + (radius - RING_STROKE / 2) * Math.sin(angle),
+        x2: center + outer * Math.cos(angle),
+        y2: center + outer * Math.sin(angle),
+        class: waveBoundary ? 'ring-divider wave' : 'ring-divider node',
+      }));
+    }
     const labelAt = selected ? arcAt + RING_BULGE / 2 : arcAt;
     const x = center + labelAt * Math.cos(rad);
     const y = center + labelAt * Math.sin(rad);
@@ -189,7 +204,7 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
   percent.textContent = `${view.percent}%`;
   const sub = svgNode('text', { x: center, y: center + 18, 'text-anchor': 'middle', class: 'pring-sub' });
   sub.textContent = `总进度 · ${count} 个节点`;
-  svg.append(segs, innerTrack, innerArcs, pointers, labels, percent, sub);
+  svg.append(segs, innerTrack, innerArcs, pointers, dividers, labels, percent, sub);
   wrap.appendChild(svg);
   return wrap;
 }
