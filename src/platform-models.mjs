@@ -99,13 +99,30 @@ function executableAvailable(command) {
   const candidates = command.includes(path.sep) ? [command] : (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, command));
   return candidates.some(candidate => { try { accessSync(candidate, constants.X_OK); return true; } catch { return false; } });
 }
+// Codex 自定义 model_provider（如 Kimi/cc-switch，API key 鉴权）不走 ChatGPT 账号登录，
+// `codex login status` 恒报 Not logged in——不能据此判 unauthenticated（2026-12-02 管理后台
+// 「尚未登录」误报并禁用切换的紧急修复）。判定：config.toml 声明非 openai 的 model_provider
+// 且存在对应 [model_providers.<name>] 段 → 鉴权由 provider key 承担，视为 authenticated。
+export function codexHasCustomProvider(env = process.env) {
+  try {
+    const home = env.CODEX_HOME || path.join(os.homedir(), '.codex');
+    const toml = readFileSync(path.join(home, 'config.toml'), 'utf8');
+    const provider = toml.match(/^\s*model_provider\s*=\s*"([^"]+)"/m)?.[1];
+    if (!provider || provider === 'openai') return false;
+    return new RegExp(`^\\s*\\[model_providers\\.${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]`, 'm').test(toml);
+  } catch { return false; }
+}
+function codexAuthWithProviderFallback(status, env = process.env) {
+  return status === 'unauthenticated' && codexHasCustomProvider(env) ? 'authenticated' : status;
+}
 function nativeAuthStatus(use, command) {
   const args = use === 'codex' ? ['login', 'status'] : use === 'claude' ? ['auth', 'status', '--json'] : null;
   if (!args) return 'unknown';
   const result = spawnSync(command, args, { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   if (result.error) return 'unknown';
   const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
-  return parseNativeAuthStatus(use, output);
+  const status = parseNativeAuthStatus(use, output);
+  return use === 'codex' ? codexAuthWithProviderFallback(status) : status;
 }
 function parseNativeAuthStatus(use, output) {
   if (use === 'codex') {
@@ -135,7 +152,11 @@ export async function defaultProbeAsync(agent) {
     capability.authStatus = await new Promise(resolve => {
       execFile(command, agent.use === 'codex' ? ['login', 'status'] : ['auth', 'status', '--json'], {
         encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true,
-      }, (error, stdout, stderr) => resolve(error && (error.killed || error.code === 'ENOENT') ? 'unknown' : parseNativeAuthStatus(agent.use, [stdout, stderr].filter(Boolean).join('\n'))));
+      }, (error, stdout, stderr) => {
+        if (error && (error.killed || error.code === 'ENOENT')) return resolve('unknown');
+        const status = parseNativeAuthStatus(agent.use, [stdout, stderr].filter(Boolean).join('\n'));
+        resolve(agent.use === 'codex' ? codexAuthWithProviderFallback(status) : status);
+      });
     });
   }
   if (isAcp(agent) && capability.executable) capability.sessionAdapter = await probeAcp(agent.command);
