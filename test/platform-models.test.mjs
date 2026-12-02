@@ -8,6 +8,9 @@ import {
 } from '../src/platform-models.mjs';
 import { loadEnabledTiers } from '../src/dag-tier.mjs';
 import { resolveFallback, loadPolicy } from '../src/detour-policy.mjs';
+import { loadConsoleConfig, saveMaxSessions } from '../src/config.mjs';
+import { createConsoleServer } from '../src/server.mjs';
+import { listen, close } from './helpers.mjs';
 
 const catalog = { acp: () => ['hy4flash-free', 'hy4std', 'deepseek-v4-pro'], codex: () => ['deepseek-v4.1-flash', 'kimi-for-coding', 'k3.1-pro'], claude: () => ['haiku', 'sonnet', 'opus'] };
 const verifiedProbe = agent => ({ executable: true, authStatus: 'authenticated', sessionAdapter: agent.use === 'acp' ? 'verified-acp' : ['codex', 'claude'].includes(agent.use) ? 'native' : null });
@@ -513,6 +516,87 @@ test('读取接口：首次进入时会话预填跟随当前工作分配', () =>
   const data = readPlatformModels(config, { catalog });
   assert.equal(data.sessions.design.platform, 'codex-full');
   assert.equal(data.suggested.sessions.normal.platform, 'codex-full');
+});
+
+// ---- 管理后台「最大会话数」可配置项（admin-max-sessions） ----
+// 运行目录 config.json 是唯一权威来源；读写都经控制台 API，写入走状态锁 + 临时文件原子替换。
+function limitRoot(extra = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-limit-'));
+  mkdirSync(path.join(root, 'app', 'bin'), { recursive: true });
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:3350', owner: 'private-owner-key', consoleName: '本机', ...extra }, null, 2));
+  return root;
+}
+const limitFile = root => path.join(root, 'config.json');
+const putLimit = (url, body) => fetch(`${url}/api/session-limit`, {
+  method: 'PUT',
+  headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+  body: JSON.stringify(body),
+});
+const limitManager = config => ({ maxSessions: config.maxSessions, async list() { return []; }, async listArchived() { return { sessions: [] }; } });
+
+test('管理后台最大会话数：未配置时如实下发默认 6 与允许范围，不编造当前值', async () => {
+  const config = loadConsoleConfig(limitRoot());
+  const server = createConsoleServer(config, limitManager(config));
+  const url = await listen(server);
+  try {
+    const data = await (await fetch(`${url}/api/session-limit`)).json();
+    assert.deepEqual({ maxSessions: data.maxSessions, default: data.default, min: data.min, max: data.max }, { maxSessions: 6, default: 6, min: 1, max: 12 });
+  } finally { await close(server); }
+});
+
+test('管理后台保存最大会话数：原子写 config.json 且保留其他字段，立即作用于新建会话', async () => {
+  const root = limitRoot();
+  const config = loadConsoleConfig(root);
+  const manager = limitManager(config);
+  const server = createConsoleServer(config, manager);
+  const url = await listen(server);
+  try {
+    const response = await putLimit(url, { maxSessions: 8 });
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.maxSessions, 8, '保存后返回新上限');
+    assert.equal(data.default, 6);
+    assert.equal(data.max, 12);
+    assert.equal(manager.maxSessions, 8, '运行中的会话管理器立即按新上限判定新建会话');
+    const saved = JSON.parse(readFileSync(limitFile(root), 'utf8'));
+    assert.equal(saved.maxSessions, 8);
+    assert.equal(saved.owner, 'private-owner-key', '写回不得丢其他字段');
+    assert.equal(saved.consoleName, '本机');
+    assert.deepEqual(readdirSync(root).filter(name => name.startsWith('config.json.')), [], '不得留下临时文件');
+    assert.equal((await (await fetch(`${url}/api/session-limit`)).json()).maxSessions, 8, '再读与保存一致（同源）');
+    // 表单提交的是字符串：整数字符串照常接受
+    assert.equal((await putLimit(url, { maxSessions: '10' })).status, 200);
+    assert.equal(JSON.parse(readFileSync(limitFile(root), 'utf8')).maxSessions, 10);
+  } finally { await close(server); }
+});
+
+test('管理后台最大会话数：0/13/abc/2.5 被拒并保留原值', async () => {
+  const root = limitRoot({ maxSessions: 6 });
+  const config = loadConsoleConfig(root);
+  const manager = limitManager(config);
+  const server = createConsoleServer(config, manager);
+  const url = await listen(server);
+  try {
+    for (const value of [0, 13, 'abc', 2.5, null, '']) {
+      const response = await putLimit(url, { maxSessions: value });
+      assert.equal(response.status, 400, `${JSON.stringify(value)} 应被拒`);
+      const data = await response.json();
+      assert.match(data.error, /最大会话数|越界|整数/);
+      assert.equal(JSON.parse(readFileSync(limitFile(root), 'utf8')).maxSessions, 6, `${JSON.stringify(value)} 不得改写原值`);
+      assert.equal(manager.maxSessions, 6, `${JSON.stringify(value)} 不得改变运行中上限`);
+    }
+  } finally { await close(server); }
+});
+
+test('管理后台保存最大会话数：写失败不留半截文件（原文件字节不变）', async () => {
+  const root = limitRoot();
+  const before = readFileSync(limitFile(root));
+  chmodSync(root, 0o500);
+  try {
+    await assert.rejects(saveMaxSessions({ root }, 8));
+  } finally { chmodSync(root, 0o700); }
+  assert.deepEqual(readFileSync(limitFile(root)), before, '原文件必须原样保留');
+  assert.deepEqual(readdirSync(root).filter(name => name.startsWith('config.json.')), [], '不得残留临时文件');
 });
 
 // 2026-12-02 紧急修复（主人真机被阻）：Codex 走自定义 model_provider（如 Kimi/cc-switch，API key 鉴权）时，

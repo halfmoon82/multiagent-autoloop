@@ -1,23 +1,53 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { defaultWhisperPath, DEFAULT_WHISPER_MODEL } from './whisper-transcribe.mjs';
 import { DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
+import { withStateLockAsync } from './detour.mjs';
 
 // 调度会话全局上限：默认 6、允许 1–12。缺失/非法/越界都回退 6 并告警，绝不因配置错误阻止启动。
 export const DEFAULT_MAX_SESSIONS = 6;
+export const MIN_SESSIONS = 1;
 export const MAX_SESSIONS_UPPER_BOUND = 12;
+
+export class ConfigWriteError extends Error {
+  constructor(message, status = 400) { super(message); this.status = status; }
+}
 
 export function maxSessionsIssue(value) {
   if (value === undefined || value === null || value === '') return '未配置，使用默认值';
   if (typeof value !== 'number' || !Number.isInteger(value)) return '不是整数';
-  if (value < 1 || value > MAX_SESSIONS_UPPER_BOUND) return `值 ${value} 越界（允许 1–${MAX_SESSIONS_UPPER_BOUND}）`;
+  if (value < MIN_SESSIONS || value > MAX_SESSIONS_UPPER_BOUND) return `值 ${value} 越界（允许 ${MIN_SESSIONS}–${MAX_SESSIONS_UPPER_BOUND}）`;
   return null;
 }
 
 export function resolveMaxSessions(value, issue = maxSessionsIssue(value)) {
   if (!issue) return value;
-  console.warn(`[config] maxSessions ${issue}，回退为 ${DEFAULT_MAX_SESSIONS}（允许 1–${MAX_SESSIONS_UPPER_BOUND}）`);
+  console.warn(`[config] maxSessions ${issue}，回退为 ${DEFAULT_MAX_SESSIONS}（允许 ${MIN_SESSIONS}–${MAX_SESSIONS_UPPER_BOUND}）`);
   return DEFAULT_MAX_SESSIONS;
+}
+
+// 管理后台保存最大会话数：只改 config.json 的 maxSessions 一个字段，其余内容原样保留。
+// 与规则保存共用状态锁（同款口径），先写临时文件再原子替换：中途失败不会留下半截配置。
+export async function saveMaxSessions(config, value) {
+  const issue = maxSessionsIssue(value);
+  if (issue) throw new ConfigWriteError(`最大会话数${issue}`);
+  const file = path.join(config.root, 'config.json');
+  const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  return withStateLockAsync(config, async () => {
+    let parsed;
+    try { parsed = JSON.parse(readFileSync(file, 'utf8')); }
+    catch (error) { throw new ConfigWriteError(`读不到 ${file}：${error.message}`, 500); }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new ConfigWriteError(`${file} 内容不是对象`, 500);
+    try {
+      writeFileSync(temp, JSON.stringify({ ...parsed, maxSessions: value }, null, 2) + '\n', { mode: 0o600 });
+      renameSync(temp, file);
+    } catch (error) {
+      throw new ConfigWriteError(`保存最大会话数失败：${error.message}`, 500);
+    } finally {
+      try { unlinkSync(temp); } catch { /* 已成功 rename 或从未创建 */ }
+    }
+    return value;
+  });
 }
 
 // 公网域名（Cloudflare Tunnel）：单个小写 DNS 主机名，无端口/路径/通配/协议。缺省为 null；非法值告警回退 null，不阻断启动。
