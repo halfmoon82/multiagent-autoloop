@@ -79,6 +79,16 @@ function copyNativeJava() {
   cpSync(source, target, { recursive: true });
 }
 
+// 图标等 res 资源只入库在 native/res/，构建期覆盖生成工程里的默认（Capacitor 蓝 X）资源；
+// 冲突文件以 native/res 为准（cpSync 默认 force 覆盖），保证原生工程可重建且图标统一。
+function copyNativeRes() {
+  const source = path.join(NATIVE_SRC, 'res');
+  if (!existsSync(source)) return;
+  const target = path.join(here, 'android', 'app', 'src', 'main', 'res');
+  mkdirSync(target, { recursive: true });
+  cpSync(source, target, { recursive: true, force: true });
+}
+
 function mergeManifest(manifestPath, additionsXml) {
   let manifest = readFileSync(manifestPath, 'utf8');
   let body = additionsXml
@@ -190,6 +200,7 @@ function mergeNativeSources() {
   if (!existsSync(manifestPath)) fail(8, '未找到生成的 AndroidManifest.xml：请先成功执行 cap add android / cap sync android。');
   if (!existsSync(gradlePath)) fail(10, '未找到生成的 android/app/build.gradle：请先成功执行 cap add android。');
   copyNativeJava();
+  copyNativeRes();
   mergeManifest(manifestPath, readFileSync(MANIFEST_ADDITIONS, 'utf8'));
   mergeGradle(gradlePath, readFileSync(GRADLE_DEPS, 'utf8'));
   injectOfflineUrl();
