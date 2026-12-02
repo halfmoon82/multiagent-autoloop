@@ -124,6 +124,9 @@ const ringFacts = el => ({
   labels: byClass(el, 'ring-label').map(textOf),
   colors: byClass(el, 'ring-seg').map(s => s.attrs.stroke),
   pointers: byClass(el, 'ring-pointer').length,
+  // 扇区分隔线：同一波次内虚线（node）、波次之间实线（wave），与网页 progress-view 同口径。
+  dividers: byClass(el, 'ring-divider').map(l => ['wave', 'node'].find(c => String(l.attrs.class || '').split(/\s+/).includes(c)) || ''),
+  dividerCoords: byClass(el, 'ring-divider').map(l => ['x1', 'y1', 'x2', 'y2'].map(k => String(l.attrs[k]))),
   selected: byClass(el, 'ring-seg').filter(s => String(s.attrs.class).includes('selected')).map(s => s.attrs['data-ring-node'] ?? s.dataset?.ringNode),
 });
 const webPercent = el => textOf(byClass(el, 'overview-ring-center')[0]);
@@ -198,6 +201,10 @@ test('并行 DAG：扇区/标签/百分比/副标题/用量与网页 renderDagOv
   assert.deepEqual(m.labels, w.labels);
   assert.deepEqual(m.colors, w.colors, '颜色 = 波次 · 深浅 = 完成度');
   assert.equal(m.pointers, w.pointers);
+  // D-01 复审拦截项（integration-review 返工 2026-12-03）：App 环补扇区分隔线，与网页同画。
+  assert.ok(w.dividers.length > 0, '网页版本身画分隔线，本断言守的是 App 补齐而非双方都不画');
+  assert.deepEqual(m.dividers, w.dividers, '分隔线条数与 node/wave 类别与网页一致：同波次虚线、跨波次实线');
+  assert.deepEqual(m.dividerCoords, w.dividerCoords, '分隔线端点几何与网页一致');
   assert.equal(mobilePercent(el), webPercent(web));
   assert.equal(card.subtitle, textOf(byClass(web, 'subtle')[0]));
   assert.equal(card.usageText, textOf(byClass(web, 'dag-usage')[0]));
@@ -292,7 +299,7 @@ test('节点详情渲染失败就地重试，不拖垮整张卡', () => {
   assert.match(textOf(panel), /恢复后的摘要/);
 });
 
-test('源码守门：环画法与网页同参数，标签截断不越扇区；无节点分隔线；不拼接 HTML', () => {
+test('源码守门：环画法与网页同参数，标签截断不越扇区；扇区分隔线与网页同画；不拼接 HTML', () => {
   const src = readFileSync(path.join(ROOT, 'mobile', 'app', 'www', 'pages', 'core.mjs'), 'utf8');
   const web = readFileSync(path.join(ROOT, 'public', 'progress-view.mjs'), 'utf8');
   for (const name of ['RING_SIZE', 'RING_RADIUS', 'RING_STROKE', 'RING_BULGE', 'RING_INNER_STROKE', 'RING_INNER_GAP']) {
@@ -300,7 +307,10 @@ test('源码守门：环画法与网页同参数，标签截断不越扇区；�
     const pattern = new RegExp(`const ${name} = (\\d+);`);
     assert.equal(value.call(null, pattern), (pattern.exec(src) || [])[1], `${name} 与网页一致`);
   }
-  assert.doesNotMatch(src, /ring-divider/, '设计稿 v3：扇区光滑相接，不画节点分隔线');
+  // D-01（integration-review 复审 2026-12-03）：按对齐三原则「渲染以网页为准」，App 补扇区分隔线
+  // （同波次虚线 node、跨波次实线 wave），旧「光滑相接」反断言随 parity 决策反转，不再无决策豁免。
+  assert.match(src, /ring-divider/, 'App 环必须画扇区分隔线，与网页 progress-view 同口径');
+  for (const kind of ['node', 'wave']) assert.match(src, new RegExp(`ring-divider ${kind}`), `分隔线保留 ${kind} 类别`);
   assert.ok(!/innerHTML|insertAdjacentHTML/.test(src));
   const viewModel = readFileSync(path.join(ROOT, 'mobile', 'src', 'features', 'dag-ring', 'progress.mjs'), 'utf8')
     + readFileSync(path.join(ROOT, 'mobile', 'src', 'features', 'dag-ring', 'usage.mjs'), 'utf8');

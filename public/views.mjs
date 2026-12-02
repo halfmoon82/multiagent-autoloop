@@ -11,7 +11,9 @@ export function renderSummary(snapshot) {
     ['正在运行', view.active, 'Agent 正在处理', ''],
     ['等待重试', view.waiting, '排队或等待下一次尝试', ''],
     ['今日完成', view.doneToday, `输入与输出合计 ${view.tokens} Token · 今日费用 ${view.cost}`, ''],
-    ['需要您处理', view.openCards, '仅产品、凭据与穷尽失败', 'attention'],
+    // D-09（parity 复审 2026-12-03）：第 4 格与 App 同名同源——「待调度处理」，计数取 formatState.attention
+    // （runs unknown/cancelled，与下方「待调度处理」面板同源同值）；「需要您处理」口径收敛到待我处理页/卡片区。
+    ['待调度处理', view.attention, '失联或已停止的任务，调度方按契约自行处理', 'attention'],
   ];
   return items.map(([label, value, note, kind]) => { const card = el('article', `metric ${kind}`); card.append(el('div', 'metric-label', label), el('div', 'metric-value', String(value)), el('div', 'metric-note', note)); return card; });
 }
