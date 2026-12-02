@@ -12,8 +12,12 @@ const root = mkdtempSync(path.join(tmpdir(), 'console-admin-data-'));
 const repo = path.join(root, 'auto'); mkdirSync(path.join(repo, '.git'), { recursive: true });
 const cliBin = path.join(root, 'bin'); mkdirSync(cliBin);
 const previousPath = process.env.PATH;
+const previousHome = process.env.HOME;
 for (const name of ['codex', 'claude']) { const file = path.join(cliBin, name); writeFileSync(file, '#!/bin/sh\nexit 0\n'); chmodSync(file, 0o755); }
 process.env.PATH = `${cliBin}${path.delimiter}/usr/bin:/bin`;
+// 隔离本机真实平台配置（~/.codex provider、~/.claude 凭据、API key），探查结论只由本测试的夹具决定（#501）。
+process.env.HOME = root;
+for (const key of ['CODEX_HOME', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) delete process.env[key];
 const profile = mkdtempSync(path.join(tmpdir(), 'console-admin-profile-'));
 const output = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rulesFile = path.join(root, 'rules.json');
@@ -130,12 +134,14 @@ try {
   await page.getByLabel('WorkBuddy AI 中档').selectOption('hy4-preview');
   await page.getByLabel('审阅主平台', { exact: true }).selectOption('workbuddy');
 
-  // 未能核实 CLI 登录态或 ACP 握手的平台不得作为可用选择
+  // #501 三级判定：broken（装不上/起不来/显式未登录）禁用；unknown 可选，但带警示徽标与原因文案。
   const designOptions = await page.getByLabel('设计会话平台').locator('option').evaluateAll(nodes => nodes.map(n => ({ text: n.textContent, disabled: n.disabled, selected: n.selected })));
   assert.ok(designOptions.some(o => o.text.includes('Gemini CLI') && o.disabled));
-  assert.ok(designOptions.some(o => o.text.includes('WorkBuddy AI') && o.disabled), 'WorkBuddy remains unavailable until ACP and authentication are verified');
-  assert.ok(designOptions.some(o => o.text.includes('Claude Code') && o.disabled), 'Claude cannot be selected with unknown authentication status');
-  assert.ok(designOptions.some(o => o.text.includes('Codex') && o.disabled && o.selected), 'unverified Codex remains visible as the saved default but cannot be newly selected');
+  assert.ok(designOptions.some(o => o.text.includes('WorkBuddy AI') && o.disabled), 'WorkBuddy with a broken ACP command remains unavailable');
+  assert.ok(designOptions.some(o => o.text.includes('Claude Code') && !o.disabled && /状态未知/.test(o.text)), 'Claude with unknown evidence is selectable and carries a warning');
+  assert.ok(designOptions.some(o => o.text.includes('Codex') && !o.disabled && o.selected && /状态未知/.test(o.text)), 'unverified Codex stays visible as the saved default and remains selectable with a warning');
+  // 判定依据透出到平台行
+  await page.locator('tr[data-platform="claude"] .admin-name', { hasText: /判定依据/ }).waitFor();
 
   // 打开开关 → 改调度会话档位 → 预览实时变化
   await page.getByRole('switch', { name: '按档位选模型' }).click();
@@ -204,5 +210,5 @@ try {
   assert.deepEqual(errors.filter(text => !/status of 400/.test(text)), []);
   console.log('PASS browser-admin: platform discovery, prefill, session platform gating, preview, validation error, save, disable, narrow layout');
 } finally {
-  if (context) await context.close(); await close(consoleServer); await close(hub.server); if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath; rmSync(root, { recursive: true, force: true }); rmSync(profile, { recursive: true, force: true });
+  if (context) await context.close(); await close(consoleServer); await close(hub.server); if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath; if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome; rmSync(root, { recursive: true, force: true }); rmSync(profile, { recursive: true, force: true });
 }

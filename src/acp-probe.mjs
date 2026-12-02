@@ -34,13 +34,13 @@ export function probeAcpMetadata(command, { cwd = process.cwd(), timeoutMs = 500
   return result;
 }
 
-export function probeAcp(command) {
+export function probeAcp(command, { env = process.env } = {}) {
   if (!Array.isArray(command) || !command.length) return Promise.resolve('unknown');
   const key = JSON.stringify(command);
   if (inFlight.has(key)) return inFlight.get(key);
   const result = new Promise(resolve => {
     const child = execFile(process.execPath, [script], {
-      encoding: 'utf8', timeout: 6500, maxBuffer: 64 * 1024, windowsHide: true,
+      encoding: 'utf8', timeout: 6500, maxBuffer: 64 * 1024, windowsHide: true, env,
     }, (error, stdout) => {
       if (error) return resolve('unknown');
       try { resolve(JSON.parse(stdout).sessionAdapter === 'verified-acp' ? 'verified-acp' : 'unknown'); }

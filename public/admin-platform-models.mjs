@@ -138,6 +138,11 @@ export function initAdmin({ api, toast }) {
       if (isNew) name.append(document.createTextNode(' '), el('span', 'pill on', '新发现'));
       name.append(el('small', '', `平台状态：${availability} · 登录：${auth} · 默认：${formatModel(platform.defaultModel || '未配置')}${platform.models ? ` · ${platform.models.length} 个模型 ID` : ' · 清单暂不可用'}`));
       if (platform.unavailableReason) name.append(el('small', 'dim', platform.unavailableReason));
+      // #501：判定依据透出——告诉人「依据哪条证据得出该结论」，不再笼统「未登录」。
+      if (platform.evidence?.length) {
+        const marks = { positive: '✓', negative: '✗', neutral: '–' };
+        name.append(el('small', 'dim', `判定依据：${platform.evidence.map(item => `${marks[item.outcome] || '–'} ${item.detail}`).join('；')}`));
+      }
       if (platform.runtimeValidation) name.append(el('small', 'runtime-validation', `默认模型 · ${runtimeValidationSummary(platform.runtimeValidation.models[platform.defaultModel])}`));
       nameCell.append(name); tr.append(nameCell);
       for (const [tier, label] of TIERS) {
@@ -157,6 +162,16 @@ export function initAdmin({ api, toast }) {
     return panel;
   }
 
+  // 可选项文案：被禁用时给出原因；可选的 unknown 平台带警示徽标与原因（#501：unknown 不拦切换，但要说明）。
+  const roleOptionLabel = (platform, role) => {
+    const reason = assignmentReason(platform, role, draft);
+    if (reason) return `${platform.name}（${reason}）`;
+    if (['design', 'normal'].includes(role) && platform.availability === 'unknown') {
+      return `${platform.name}（⚠ 状态未知${platform.unavailableReason ? `：${platform.unavailableReason}` : ''}，可试运行）`;
+    }
+    return platform.name;
+  };
+
   function rolesPanel() {
     const panel = el('section', 'panel');
     panel.append(heading('工作分配', '主平台被频限拦住时自动切备用平台，档位不变'));
@@ -174,7 +189,7 @@ export function initAdmin({ api, toast }) {
       }
       nameCell.append(name); tr.append(nameCell);
       if (row.session) {
-        const sessionOptions = data.platforms.map(p => { const reason = assignmentReason(p, row.key, draft); return [p.id, reason ? `${p.name}（${reason}）` : p.name]; });
+        const sessionOptions = data.platforms.map(p => [p.id, roleOptionLabel(p, row.key)]);
         const disabled = new Set(data.platforms.filter(p => assignmentReason(p, row.key, draft)).map(p => p.id));
         const cell = el('td'); cell.append(select(sessionOptions, draft.sessions[row.key].platform, { label: `${row.title}平台`, disabledValues: disabled, onChange: v => change(d => { d.sessions[row.key].platform = v; }) }));
         tr.append(cell, el('td', 'dim', '不适用：会话中途不换平台'));

@@ -2,12 +2,12 @@
 // 唯一写入口 applyPlatformModels：在状态锁内原子改 rules.json（生成「平台×档位」执行者与分档规则）、
 // detour-policy.json（开发/审阅/调度主备，频限绕行共用）与 platform-models.json（开关、三档模型、会话设置）。
 // 不认识具体模型的好坏：成本排序与底线在 dag-tier.mjs；这里只把人选定的模型落到中台可执行的配置。
-import { execFile, spawnSync } from 'node:child_process';
-import { accessSync, constants, copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { probeAcp } from './acp-probe.mjs';
 import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
+import { probePlatform, probePlatformSync, verdictOf, resolveExecutable, codexHasCustomProvider } from './platform-probe.mjs';
 import { readDetours, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
@@ -87,82 +87,19 @@ export function defaultModelOf(agent) {
 const NON_AI_USES = new Set(['command', 'delivery', 'desktop', 'dsh', 'feishu', 'github', 'gitlab', 'webhook']);
 const HOST_NAMES = { codex: 'Codex', claude: 'Claude Code' };
 export const PLATFORM_CATALOG = Object.freeze([
-  { id: 'codex', name: 'Codex CLI', executable: 'codex', adapter: 'native', authCheck: 'manual', modelCatalog: 'local-models-json' },
-  { id: 'claude', name: 'Claude Code', executable: 'claude', adapter: 'native', authCheck: 'manual', modelCatalog: 'acp-metadata' },
-  { id: 'codebuddy', name: 'WorkBuddy / CodeBuddy', executable: 'codebuddy', adapter: 'acp', authCheck: 'unknown', modelCatalog: 'acp-metadata' },
+  { id: 'codex', name: 'Codex CLI', executable: 'codex', adapter: 'native', authCheck: 'cli-status+config-provider', modelCatalog: 'local-models-json' },
+  { id: 'claude', name: 'Claude Code', executable: 'claude', adapter: 'native', authCheck: 'cli-status+credentials', modelCatalog: 'acp-metadata' },
+  { id: 'codebuddy', name: 'WorkBuddy / CodeBuddy', executable: 'codebuddy', adapter: 'acp', authCheck: 'acp-handshake+models', modelCatalog: 'acp-metadata' },
   { id: 'gemini', name: 'Gemini CLI', executable: 'gemini', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
   { id: 'opencode', name: 'OpenCode', executable: 'opencode', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
   { id: 'qwen', name: 'Qwen Code', executable: 'qwen', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
 ]);
-const nativeSessions = new Set(['codex', 'claude']);
-function executableAvailable(command) {
-  if (!command) return false;
-  const candidates = command.includes(path.sep) ? [command] : (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, command));
-  return candidates.some(candidate => { try { accessSync(candidate, constants.X_OK); return true; } catch { return false; } });
-}
-// Codex 自定义 model_provider（如 Kimi/cc-switch，API key 鉴权）不走 ChatGPT 账号登录，
-// `codex login status` 恒报 Not logged in——不能据此判 unauthenticated（2026-12-02 管理后台
-// 「尚未登录」误报并禁用切换的紧急修复）。判定：config.toml 声明非 openai 的 model_provider
-// 且存在对应 [model_providers.<name>] 段 → 鉴权由 provider key 承担，视为 authenticated。
-export function codexHasCustomProvider(env = process.env) {
-  try {
-    const home = env.CODEX_HOME || path.join(os.homedir(), '.codex');
-    const toml = readFileSync(path.join(home, 'config.toml'), 'utf8');
-    const provider = toml.match(/^\s*model_provider\s*=\s*"([^"]+)"/m)?.[1];
-    if (!provider || provider === 'openai') return false;
-    return new RegExp(`^\\s*\\[model_providers\\.${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]`, 'm').test(toml);
-  } catch { return false; }
-}
-function codexAuthWithProviderFallback(status, env = process.env) {
-  return status === 'unauthenticated' && codexHasCustomProvider(env) ? 'authenticated' : status;
-}
-function nativeAuthStatus(use, command) {
-  const args = use === 'codex' ? ['login', 'status'] : use === 'claude' ? ['auth', 'status', '--json'] : null;
-  if (!args) return 'unknown';
-  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-  if (result.error) return 'unknown';
-  const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
-  const status = parseNativeAuthStatus(use, output);
-  return use === 'codex' ? codexAuthWithProviderFallback(status) : status;
-}
-function parseNativeAuthStatus(use, output) {
-  if (use === 'codex') {
-    if (/^not logged in\b/im.test(output)) return 'unauthenticated';
-    if (/^logged in\b/im.test(output)) return 'authenticated';
-    return 'unknown';
-  }
-  try {
-    const status = JSON.parse(output);
-    if (status.loggedIn === true) return 'authenticated';
-    if (status.loggedIn === false) return 'unauthenticated';
-  } catch { /* Unknown CLI output must not be treated as authentication evidence. */ }
-  return 'unknown';
-}
-export function defaultProbe(agent) {
-  const command = agent.program || (Array.isArray(agent.command) ? agent.command[0] : (agent.use === 'codex' ? 'codex' : agent.use === 'claude' ? 'claude' : null));
-  const executable = executableAvailable(command);
-  const sessionAdapter = nativeSessions.has(agent.use) ? 'native' : isAcp(agent) ? 'unknown' : null;
-  const authStatus = executable && nativeSessions.has(agent.use) ? nativeAuthStatus(agent.use, command) : 'unknown';
-  return { executable, authStatus, sessionAdapter };
-}
-export async function defaultProbeAsync(agent) {
-  const command = agent.program || agent.command?.[0] || (nativeSessions.has(agent.use) ? agent.use : null);
-  const executable = executableAvailable(command);
-  const capability = { executable, authStatus: 'unknown', sessionAdapter: nativeSessions.has(agent.use) ? 'native' : isAcp(agent) ? 'unknown' : null };
-  if (executable && nativeSessions.has(agent.use)) {
-    capability.authStatus = await new Promise(resolve => {
-      execFile(command, agent.use === 'codex' ? ['login', 'status'] : ['auth', 'status', '--json'], {
-        encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true,
-      }, (error, stdout, stderr) => {
-        if (error && (error.killed || error.code === 'ENOENT')) return resolve('unknown');
-        const status = parseNativeAuthStatus(agent.use, [stdout, stderr].filter(Boolean).join('\n'));
-        resolve(agent.use === 'codex' ? codexAuthWithProviderFallback(status) : status);
-      });
-    });
-  }
-  if (isAcp(agent) && capability.executable) capability.sessionAdapter = await probeAcp(agent.command);
-  return capability;
-}
+// 平台可用性判定与证据链在 platform-probe.mjs（#501）：管理后台与 doctor 共用同一探查实现。
+// 这里保留同步/异步两个默认探查入口，既有调用方（readPlatformModels 默认参数、doctor、测试）不变。
+export { codexHasCustomProvider };
+export const defaultProbe = agent => probePlatformSync(agent);
+export const defaultProbeAsync = (agent, options = {}) => probePlatform(agent, options);
+
 async function asyncPlatformProbe(raw) {
   const keyOf = agent => JSON.stringify([agent.use, agent.program, agent.command]);
   const agents = new Map(Object.entries(raw.agents || {}).filter(([id, agent]) => !parseTierAgent(id) && !NON_AI_USES.has(agent.use)).map(([, agent]) => [keyOf(agent), agent]));
@@ -207,21 +144,24 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
     const access = agent.access || 'edit';
     const sessionCapable = access !== 'read' && (capability.sessionAdapter === 'native' || capability.sessionAdapter === 'verified-acp');
     const authStatus = capability.authStatus || 'unknown';
-    const availability = capability.executable === false ? 'unavailable'
-      : isAcp(agent) && capability.sessionAdapter !== 'verified-acp' ? 'unknown'
-        : authStatus === 'unauthenticated' ? 'unauthenticated'
-          : authStatus === 'unknown' ? 'unknown'
-            : capability.executable === true ? 'available' : 'unknown';
+    // 三级判定（#501，platform-probe.mjs）：verified/broken/unknown；只有 broken 禁用切换。
+    const verdict = verdictOf(agent, capability);
+    const evidence = Array.isArray(capability.evidence) ? capability.evidence : [];
+    const negatives = evidence.filter(item => item.outcome === 'negative').map(item => item.detail);
+    const availability = verdict === 'verified' ? 'available'
+      : verdict === 'broken' ? (capability.executable === false ? 'unavailable' : authStatus === 'unauthenticated' ? 'unauthenticated' : 'unavailable')
+        : 'unknown';
     const reasons = [];
-    if (availability === 'unavailable') reasons.push(`未找到可执行文件 ${Array.isArray(agent.command) ? agent.command[0] : agent.use}`);
+    if (availability === 'unavailable') reasons.push(negatives[0] || `未找到可执行文件 ${Array.isArray(agent.command) ? agent.command[0] : agent.use}（请检查安装或包装脚本）`);
     if (isAcp(agent) && capability.sessionAdapter !== 'verified-acp') reasons.push('ACP 握手尚未验证');
     if (authStatus === 'unknown') reasons.push('登录状态未能自动核实');
-    if (authStatus === 'unauthenticated') reasons.push('尚未登录');
+    if (authStatus === 'unauthenticated') reasons.push(negatives.find(detail => /未登录/.test(detail)) || '尚未登录：请在该平台 CLI 完成登录或配置 API key 后重试');
     if (access === 'read' && SESSION_USES.has(agent.use)) reasons.push('只读执行者不能启动会话');
     const adapter = PLATFORM_CATALOG.find(entry => entry.id === agent.use || (entry.id === 'codebuddy' && isAcp(agent)));
     return {
       id, name: HOST_NAMES[agent.use] || agent.name || adapter?.name || id, use: agent.use, access,
-      sessionCapable, availability, authStatus,
+      sessionCapable, availability, authStatus, verdict,
+      evidence, executablePath: capability.executablePath || null,
       defaultModel, models: models?.length ? models : null,
       modelOptions, modelCatalogComplete: false,
       modelStatus: catalogAvailable ? 'available' : 'catalog-unavailable',
@@ -309,7 +249,8 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
       })) };
       if (platform.runtimeValidation.models[platform.defaultModel]?.status === 'recent-success' && platform.sessionCapable && platform.availability === 'unknown') platform.availability = 'available';
     }
-    platform.sessionSelectable = platform.sessionCapable && (platform.availability === 'available' || (platform.use === 'console-acp' && platform.availability === 'unknown'));
+    // #501：只有 broken（装不上/起不来/显式未登录）禁用切换；unknown 可选，UI 带警示徽标与原因文案。
+    platform.sessionSelectable = platform.sessionCapable && !['unavailable', 'unauthenticated'].includes(platform.availability);
   }
   const roles = rolesByPlatform(raw, platforms, policyRoles);
   const roleExecutors = Object.fromEntries(ROLES.map(role => [role, Object.fromEntries(['primary', 'fallback'].map(side => {
@@ -505,7 +446,7 @@ export async function sessionLaunch(config, kind, platformId = null) {
   }
   return { platform: id, use: isAcp(agent) ? 'acp' : agent.use, tier, model, label: HOST_NAMES[agent.use] || agent.name || id, command,
     ...(agent.use === 'console-acp' ? { runtimeValidation } : {}),
-    ...(agent.use === 'claude' ? { program: agent.program || agent.command?.[0] || 'claude' } : {}) };
+    ...(agent.use === 'claude' ? { program: agent.program || agent.command?.[0] || resolveExecutable('claude')?.path || 'claude' } : {}) };
 }
 
 // 新建会话可选的平台清单（网页与 App 的平台选择共用）：只列可开会话的可写平台。
@@ -518,7 +459,8 @@ function sessionPlatformChoices(config, data) {
   return data.platforms.filter(platform => platform.sessionSelectable).map(platform => ({
     id: platform.id, name: platform.name, use: platform.use, defaultModel: platform.defaultModel,
     models: platform.models, modelOptions: platform.modelOptions, tiers: platform.tiers || null,
-    availability: platform.availability, authStatus: platform.authStatus, runtimeValidation: platform.runtimeValidation,
+    availability: platform.availability, authStatus: platform.authStatus, verdict: platform.verdict,
+    evidence: platform.evidence, unavailableReason: platform.unavailableReason, runtimeValidation: platform.runtimeValidation,
     isDefault: saved?.enabled === true && saved.sessions && (saved.sessions.design?.platform === platform.id || saved.sessions.normal?.platform === platform.id),
   }));
 }
