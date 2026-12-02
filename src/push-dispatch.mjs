@@ -95,8 +95,17 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
     // 主人已获批「工作事项提醒」自分类权益，本控制台全部通知均属工作事项/流程提醒场景，统一按官方云端取值 WORK 携带。
     // 注意：category 是 AndroidConfig（android 层级）字段；AndroidNotification 结构体没有 category，
     // 放进 notification 会被华为当未知字段静默忽略，消息仍按 MARKETING 频控（官方 https-send-api 文档）。
+    const dataPayload = JSON.stringify({
+      kind: String(descriptor.kind || ''), key: String(descriptor.key || '').slice(0, 200),
+      consoleOrigin, consoleName: sourceName(consoleOrigin), title, body, route,
+    });
+    // 杀 App 冷启动点击直达：HMS 的消息 data 点击透传仅 NC≥9.1.1 生效（官方自定义点击文档），
+    // 可靠做法是把同一份路由 JSON 编进 intent URI 的 S.data extra——App 端 AutoLoopPush.captureLaunchRoute
+    // 读 intent.getStringExtra("data") 还原路由；launchFlags=0x04000000（CLEAR_TOP）为官方要求，
+    // 配合 MainActivity singleTask 热启动走 onNewIntent，不重复建 Activity。
+    const intent = `#Intent;compo=${APP_PACKAGE}/.MainActivity;S.data=${encodeURIComponent(dataPayload)};launchFlags=0x04000000;end`;
     const androidNotification = {
-      click_action: { type: 1, intent: `#Intent;compo=${APP_PACKAGE}/.MainActivity;end` },
+      click_action: { type: 1, intent },
       tag: String(descriptor.kind || 'autoloop').slice(0, 40),
     };
     const badge = badgeField(descriptor);
@@ -106,10 +115,7 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
       message: {
         notification: { title, body },
         android: { category: 'WORK', notification: androidNotification },
-        data: JSON.stringify({
-          kind: String(descriptor.kind || ''), key: String(descriptor.key || '').slice(0, 200),
-          consoleOrigin, consoleName: sourceName(consoleOrigin), title, body, route,
-        }),
+        data: dataPayload,
         token: [target.pushToken],
       },
     };

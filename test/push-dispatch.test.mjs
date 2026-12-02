@@ -175,7 +175,15 @@ test('点击跳转拉起本仓库 App（包名取 capacitor appId），不是臆
   await dispatcher.dispatch(todo());
   const click = fake.calls.sends[0].body.message.android.notification.click_action;
   assert.equal(click.type, 1);
-  assert.equal(click.intent, `#Intent;compo=${appId}/.MainActivity;end`);
+  // 杀 App 冷启动点击直达（2026-12-02 A 组验收缺口）：HMS 的 data 透传仅 NC≥9.1.1 生效，
+  // 官方可靠做法是把路由 JSON 编进 intent URI 的 S.data extra（App 端 captureLaunchRoute 读同名 extra），
+  // 并带 FLAG_ACTIVITY_CLEAR_TOP（0x04000000，官方要求，配合 singleTask 走 onNewIntent）。
+  const dataJson = fake.calls.sends[0].body.message.data;
+  assert.equal(click.intent, `#Intent;compo=${appId}/.MainActivity;S.data=${encodeURIComponent(dataJson)};launchFlags=0x04000000;end`);
+  // App 端按 intent.getStringExtra("data") 还原路由：必须能解析出 consoleOrigin 与 route。
+  const decoded = JSON.parse(decodeURIComponent(/S\.data=([^;]+);/.exec(click.intent)[1]));
+  assert.equal(decoded.consoleOrigin, ORIGIN);
+  assert.equal(decoded.route.page, 'todos');
 });
 
 // ---- 桌面角标（#450）：Push Kit badge 字段，todo 与 permission-request 携带 ----
