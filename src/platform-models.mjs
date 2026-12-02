@@ -403,6 +403,9 @@ function buildRules(raw, settings, { dagProjects }) {
   }
   // 分档事件类型与派发方同一函数计算（含 64 字符截短），保证「生成的规则」=「派发的事件」。
   const generated = [];
+  // 不同 checkout 可能同名（basename 相同）：事件类型按 basename 生成，会撞成同一个 dag.<slug>.<role>，
+  // 基础规则被匹配多次就会生成重名分档规则（中台保存直接拒绝）。同名规则只生成一次。
+  const generatedNames = new Set();
   for (const project of new Set(dagProjects)) {
     for (const role of ['dev', 'review']) {
       const baseType = dagEventType(project, role);
@@ -411,7 +414,10 @@ function buildRules(raw, settings, { dagProjects }) {
         if (types.length !== 1 || types[0] !== baseType || GENERATED_RULE.test(rule.name)) continue;
         for (const tier of TIERS) {
           if (role === 'review' && tier === 'light') continue; // 审阅底线 ≥ standard，便宜档审阅永不派发
-          generated.push({ ...JSON.parse(JSON.stringify(rule)), name: `${rule.name}·${tier}`, when: { ...rule.when, types: [dagEventType(project, `${role}.${tier}`)] }, to: tierAgentId(settings.roles[role].primary, tier) });
+          const name = `${rule.name}·${tier}`;
+          if (generatedNames.has(name)) continue;
+          generatedNames.add(name);
+          generated.push({ ...JSON.parse(JSON.stringify(rule)), name, when: { ...rule.when, types: [dagEventType(project, `${role}.${tier}`)] }, to: tierAgentId(settings.roles[role].primary, tier) });
         }
       }
     }
