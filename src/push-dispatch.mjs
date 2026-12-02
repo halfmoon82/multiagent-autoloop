@@ -100,10 +100,13 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
       consoleOrigin, consoleName: sourceName(consoleOrigin), title, body, route,
     });
     // 杀 App 冷启动点击直达：HMS 的消息 data 点击透传仅 NC≥9.1.1 生效（官方自定义点击文档），
-    // 可靠做法是把同一份路由 JSON 编进 intent URI 的 S.data extra——App 端 AutoLoopPush.captureLaunchRoute
+    // 可靠做法是把路由编进 intent URI 的 S.data extra——App 端 AutoLoopPush.captureLaunchRoute
     // 读 intent.getStringExtra("data") 还原路由；launchFlags=0x04000000（CLEAR_TOP）为官方要求，
     // 配合 MainActivity singleTask 热启动走 onNewIntent，不重复建 Activity。
-    const intent = `#Intent;compo=${APP_PACKAGE}/.MainActivity;S.data=${encodeURIComponent(dataPayload)};launchFlags=0x04000000;end`;
+    // S.data 只带 consoleOrigin+route（App 端 parsePushRoute 仅消费这两个字段）：全量复制 data 会让
+    // 最长中文正文的消息体超华为 4096B 硬上限被确定性拒收（复审 P2-1）。
+    const intentRoute = JSON.stringify({ consoleOrigin, route });
+    const intent = `#Intent;compo=${APP_PACKAGE}/.MainActivity;S.data=${encodeURIComponent(intentRoute)};launchFlags=0x04000000;end`;
     const androidNotification = {
       click_action: { type: 1, intent },
       tag: String(descriptor.kind || 'autoloop').slice(0, 40),
