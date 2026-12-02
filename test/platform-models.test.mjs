@@ -244,6 +244,9 @@ test('生产平台探测识别已登录的 Codex 和 Claude CLI，不调用模�
 test('Codex stderr login status is recognized on successful exit', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'pm-stderr-auth-'));
   const command = path.join(root, 'codex');
+  // 隔离本机真实 ~/.codex/config.toml（自定义 provider 会影响 unauthenticated 判定）
+  const prevCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = path.join(root, 'empty-codex-home');
   try {
     for (const [message, expected] of [
       ['Logged in using ChatGPT', 'authenticated'],
@@ -257,7 +260,10 @@ test('Codex stderr login status is recognized on successful exit', () => {
       assert.equal(platform.authStatus, expected);
       assert.equal(sessionPlatforms(setupForRaw(raw), { catalog }).length, expected === 'authenticated' ? 1 : 0);
     }
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodexHome;
+    rmSync(root, { recursive: true, force: true });
+  }
 
   function setupForRaw(raw) {
     const rulesFile = path.join(root, 'rules.json');
@@ -571,4 +577,47 @@ test('管理后台保存最大会话数：写失败不留半截文件（原文�
   } finally { chmodSync(root, 0o700); }
   assert.deepEqual(readFileSync(limitFile(root)), before, '原文件必须原样保留');
   assert.deepEqual(readdirSync(root).filter(name => name.startsWith('config.json.')), [], '不得残留临时文件');
+});
+
+// 2026-12-02 紧急修复（主人真机被阻）：Codex 走自定义 model_provider（如 Kimi/cc-switch，API key 鉴权）时，
+// `codex login status` 恒报 "Not logged in"（它只反映 ChatGPT 账号登录态），探测误判 unauthenticated
+// 导致管理后台显示「尚未登录」且禁止切换平台。修复口径：login status 未登录 + config.toml 声明自定义
+// model_provider（含对应 [model_providers.<name>] 段）→ 视为 authenticated（provider key 鉴权，与 login 无关）。
+test('Codex 自定义 model_provider：login status 未登录但 provider 配置在 → authenticated 且可选', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-codex-provider-'));
+  const command = path.join(root, 'codex');
+  const codexHome = path.join(root, 'codex-home');
+  const prevHome = process.env.CODEX_HOME;
+  try {
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(command, '#!/bin/sh\n[ "$1 $2" = "login status" ] || exit 2\nprintf \'Not logged in\\n\'\n');
+    chmodSync(command, 0o755);
+    process.env.CODEX_HOME = codexHome;
+    const raw = { agents: { codex: { use: 'codex', program: command } }, rules: [] };
+
+    // 自定义 provider（kimi）：应判 authenticated、平台可选
+    writeFileSync(path.join(codexHome, 'config.toml'), 'model = "k3.1-pro"\nmodel_provider = "kimi"\n\n[model_providers.kimi]\nname = "Kimi"\nbase_url = "http://127.0.0.1:15723/coding/v1"\n');
+    const withProvider = discoverPlatforms(raw, { catalog }).find(item => item.id === 'codex');
+    assert.equal(withProvider.authStatus, 'authenticated', '自定义 provider 不得因 login status 误报未登录');
+    assert.equal(sessionPlatforms(setupForRaw2(root, raw), { catalog }).length, 1, '自定义 provider 平台必须可切换选择');
+
+    // 显式 openai provider：仍按 login status 判 unauthenticated（不误放行）
+    writeFileSync(path.join(codexHome, 'config.toml'), 'model_provider = "openai"\n');
+    const openaiOnly = discoverPlatforms(raw, { catalog }).find(item => item.id === 'codex');
+    assert.equal(openaiOnly.authStatus, 'unauthenticated');
+
+    // 无 config.toml：维持 unauthenticated
+    rmSync(path.join(codexHome, 'config.toml'));
+    const noConfig = discoverPlatforms(raw, { catalog }).find(item => item.id === 'codex');
+    assert.equal(noConfig.authStatus, 'unauthenticated');
+  } finally {
+    if (prevHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  function setupForRaw2(rootDir, raw) {
+    const rulesFile = path.join(rootDir, 'rules.json');
+    writeFileSync(rulesFile, JSON.stringify(raw));
+    return { root: rootDir, rulesFile };
+  }
 });
