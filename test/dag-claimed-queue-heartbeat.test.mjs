@@ -78,3 +78,40 @@ test('心跳只动时间戳：不改 status/expectedAdvanceId（回执幂等不�
   assert.equal(after.status, before.status);
   assert.equal(after.expectedAdvanceId, before.expectedAdvanceId);
 });
+
+test('排队后接单：queuedSinceMs 被清（null 语义）、不再心跳，接单不回执仍会报（复审 P2 核心验收）', async () => {
+  const s = setup([mkNode('a')]);
+  s.clock.t = 1_800_000_000_000;
+  await s.ctl.tick();                        // 派发，hub queued
+  await s.ctl.tick();                        // 记排队起点 + 心跳
+  assert.equal(s.runOf('a').hub.queuedSinceMs, s.clock.t, '排队起点已落盘');
+
+  s.claimAll();                              // worker 接单
+  s.clock.t += 60_000;
+  await s.ctl.tick();
+  assert.equal(s.runOf('a').hub.queuedSinceMs, null, '接单后排队起点以 null 清掉（hub merge 不支持删键）');
+
+  ageRun(s, 'a', 'dev');                     // 接单后跑了 31 分钟未回执
+  s.clock.t += 60_000;
+  await s.ctl.tick();
+  const ageMs = Date.now() - new Date(s.runOf('a').updatedAt).getTime();
+  assert.ok(ageMs > 29 * 60 * 1000, `接单后不得再心跳（updatedAt 落后 ${Math.round(ageMs / 60000)} 分钟）`);
+  const stalls = findDagClaimedStalls(s.store.listRuns(), { now: Date.now() });
+  assert.equal(stalls.length, 1, '已接单不回执必须报出来');
+  assert.equal(stalls[0].queuedStall, false);
+});
+
+test('超上限文案：排队过久与 worker 不回执可区分（queuedStall 标记）', async () => {
+  const s = setup([mkNode('a')]);
+  const t0 = 1_800_000_000_000;
+  s.clock.t = t0;
+  await s.ctl.tick();
+  await s.ctl.tick();                        // 排队起点
+  ageRun(s, 'a', 'dev');
+  s.clock.t = t0 + 2 * 60 * 60 * 1000 + 60_000;
+  await s.ctl.tick();
+  const stalls = findDagClaimedStalls(s.store.listRuns(), { now: Date.now() });
+  assert.equal(stalls.length, 1);
+  assert.equal(stalls[0].queuedStall, true);
+  assert.match(stalls[0].error, /排队 \d+ 分钟仍未被 worker 接单/);
+});

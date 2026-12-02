@@ -567,16 +567,17 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       // 但心跳必须有上限：queue 也可能是「hub 根本没有 run 记录」（worker 挂了/规则被停/无人消费），
       // 无限刷新会让这种真卡住永久静默（复审 P2，2026-12-02）。超上限停刷，让 dag-stall 按最后心跳报出来。
       if (h.status === 'queued') {
-        const queuedSinceMs = Number(run.hub.queuedSinceMs);
-        if (!Number.isFinite(queuedSinceMs)) store.updateRun(run.runId, { hub: { ...run.hub, queuedSinceMs: now() } });
-        const startedAt = Number.isFinite(queuedSinceMs) ? queuedSinceMs : now();
+        // 只写变化键：updateRun 对 hub 是 merge 语义，且不能用捕获时的 run.hub 做基底回滚同 tick 刚写入的 hubRun（复审 P3-1）。
+        const q = Number(run.hub?.queuedSinceMs);
+        const hasQueuedSince = Number.isFinite(q) && q > 0; // null/0/'' 一律视为未排队（复审 P3-3）
+        if (!hasQueuedSince) store.updateRun(run.runId, { hub: { queuedSinceMs: now() } });
+        const startedAt = hasQueuedSince ? q : now();
         const ageMs = Date.now() - Date.parse(run.updatedAt);
         // 写放大节流：updatedAt 距今超过 60s 才重写（tick 15s 一次，阈值 30 分钟，秒级刷新无意义）。
         if (now() - startedAt < QUEUE_HEARTBEAT_MAX_MS && (!Number.isFinite(ageMs) || ageMs > 60_000)) store.updateRun(run.runId, {});
-      } else if (h.status === 'claimed' && Number.isFinite(Number(run.hub?.queuedSinceMs))) {
-        // worker 已接单：清掉排队起点，之后若再次排队重新计时。
-        const { queuedSinceMs, ...hubRest } = run.hub;
-        store.updateRun(run.runId, { hub: hubRest });
+      } else if (h.status === 'claimed' && Number(run.hub?.queuedSinceMs) > 0) {
+        // worker 已接单：清掉排队起点（hub 合并不支持删键，用 null 表示已清；读取按 >0 判定），再次排队重新计时。
+        store.updateRun(run.runId, { hub: { queuedSinceMs: null } });
       }
       // Hub 侧带回的 DAG 回执（重启后补消费）：逐条交给状态机裁决，旧/重复/畸形回执由 advance 判 stale/duplicate/invalid，
       // 绝不在这里自行改状态；裁决后 run 已变化则按新状态重走一遍（至多一次，避免递归空转）。
