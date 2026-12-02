@@ -7,6 +7,9 @@
 // 欠账按「归属 + 类型 + 事项键」派生事项 ID 去重（同 dag-stall 的持久化去重表）；
 // ①–③ 是仓库级痕迹，归属取仓库（同一仓库的旧欠账只催一次，不分摊到每个结束一轮的会话），其余归属会话。
 // 事项键带状态（如分支头提交），状态变化即新事项、再催一次。
+// 催办纪律（n11）：同一事项最多催 2 次（间隔 RENUDGE_INTERVAL_MS），仍存在则投升级事件，由调度会话按
+// 机器证据向主人发卡（现有卡片机制）；催办间隔内、已升级、状态未变都不重复催。
+// 唤醒消息带收口自检清单与汇报口径（【收口汇报】段只写转录、不推送）。
 // 先经 /api/scheduling-sessions/:id/messages 直达唤醒责任会话，再投 session.closeout 事件留审计。
 // 任何一步失败只记错误、不抛出，下轮重试；唤醒失败的事项不记已催。
 import path from 'node:path';
@@ -24,6 +27,16 @@ export const CHECK_WINDOW_MS = 30 * 60 * 1000; // busy→idle 后持续核查的
 export const MAX_MESSAGE_CHARS = 3800; // 会话消息上限 4000，留余量
 export const SENT_FILE = 'session-closeout-sent.json';
 export const STATE_FILE = 'session-closeout-state.json';
+export const NUDGE_FILE = 'session-closeout-nudges.json';
+// 同一事项最多催 2 次；催过 2 次仍未收口即升级主人卡片（spec §1.4）。
+export const MAX_NUDGES = 2;
+// 同一事项的两次催办最小间隔：既防同一轮里反复打扰，又保证 2 次催办能在核查窗口（30 分钟）内走完。
+export const RENUDGE_INTERVAL_MS = 10 * 60 * 1000;
+// 会话被唤醒后按这段标记汇报收口结果；scheduling-session 据此把汇报写进转录且不推送。
+export const CLOSEOUT_MARKER = '【会话收口自检】';
+export const CLOSEOUT_REPORT_MARKER = '【收口汇报】';
+const NUDGE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 催办计数保留期：事项键带状态，过期条目自然失效
+const NUDGE_LIMIT = 1000;
 const MAX_EVIDENCE_CHARS = 300;
 const INACTIVE = new Set(['closing', 'closed']);
 // unknown：中台会话发出一轮后、第一次对账前的状态，可能正在跑，按忙处理。
@@ -41,6 +54,68 @@ const clip = (text, max) => { const value = String(text ?? ''); return value.len
 export function closeoutItemId(sessionId, item) {
   const owner = item?.scope ? `scope-${sha(item.scope)}` : seg(sessionId);
   return `console:session-closeout:${owner}:${seg(item.kind)}:${sha(item.key)}`;
+}
+
+/** 是否是收口巡检的催办消息（会话管理器据此把这一轮的汇报记为收口汇报、不推送）。 */
+export function isCloseoutNudge(text) {
+  return String(text ?? '').includes(CLOSEOUT_MARKER);
+}
+
+/** 是否是收口汇报段（【收口汇报】开头的段落；允许前面有其他内容，按标记识别）。 */
+export function isCloseoutReport(text) {
+  return String(text ?? '').includes(CLOSEOUT_REPORT_MARKER);
+}
+
+/**
+ * 收口事项的下一步动作（纯函数）：
+ * - 从没催过 → nudge；
+ * - 催过但已过 RENUDGE_INTERVAL_MS、未满 MAX_NUDGES 次 → nudge（第二次）；
+ * - 已催满 MAX_NUDGES 次仍未收口 → escalate（升级主人卡片，由调度会话按证据发卡）；
+ * - 已升级、或距上次催办不足间隔 → skip（不重复打扰）。
+ */
+export function decideCloseoutAction(entry, { now = Date.now(), maxNudges = MAX_NUDGES, intervalMs = RENUDGE_INTERVAL_MS } = {}) {
+  if (entry?.escalatedAt) return 'skip';
+  const nudges = Number(entry?.nudges) || 0;
+  if (nudges > 0 && !(Number(entry?.lastAt) >= 0 && now - Number(entry.lastAt) >= intervalMs)) return 'skip';
+  return nudges >= maxNudges ? 'escalate' : 'nudge';
+}
+
+/** 催办计数表：按事项 ID 记已催次数、上次催办时刻与是否已升级。原子写，损坏按空表（最坏重催一次）。 */
+export function createNudgeStore({ file = null } = {}) {
+  const records = new Map();
+  const load = () => {
+    if (!file || !existsSync(file)) return;
+    try {
+      for (const item of JSON.parse(readFileSync(file, 'utf8'))?.items || []) {
+        if (item && typeof item.id === 'string') records.set(item.id, item);
+      }
+    } catch { /* 计数表损坏按空表处理，最坏重催一次 */ }
+  };
+  const flush = () => {
+    if (!file) return;
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify({ items: [...records.values()] }), { mode: 0o600 });
+    renameSync(tmp, file);
+  };
+  load();
+  return {
+    get: id => records.get(id) || null,
+    set(id, record) { const next = { ...record, id }; records.set(id, next); flush(); return next; },
+    size: () => records.size,
+    // 过期条目按上次催办时刻清理，再按上限裁掉最旧的：事项键带状态，过期即不再相关。
+    prune(now = Date.now()) {
+      let changed = false;
+      for (const [id, record] of records) {
+        if (!(now - Number(record.lastAt) < NUDGE_TTL_MS)) { records.delete(id); changed = true; }
+      }
+      if (records.size > NUDGE_LIMIT) {
+        for (const id of [...records.keys()].slice(0, records.size - NUDGE_LIMIT)) records.delete(id);
+        changed = true;
+      }
+      if (changed) flush();
+    },
+  };
 }
 
 /**
@@ -183,31 +258,66 @@ export async function listMergedPrsWithGh(cwd, { limit = 30 } = {}) {
 }
 
 const NEXT_STEP = {
-  unpushed: '把未推送提交 git push 到远端（不该推的说明原因）',
-  worktree: '回收已合并分支的 worktree（git worktree remove <路径>，必要时删本地分支）',
-  ledger: '给已合并 PR 补 docs/fix-ledger.jsonl 条目（不需要登记的说明原因）',
+  unpushed: '补 push：把未推送提交 git push 到远端；不该推的说明原因',
+  worktree: '回收 worktree：已合并分支的 worktree 用 git worktree remove <路径> 回收，必要时删本地分支',
+  ledger: '补台账：给已合并 PR 补 docs/fix-ledger.jsonl 条目；不需要登记的说明原因',
   followup: '兑现到期的 followup，或说明改期原因',
 };
 
-/** 催办文案：列机器证据 + 对应自检步骤；超长截断，保证不超会话消息上限。 */
-export function buildCloseoutMessage(session, items) {
+/**
+ * 催办文案 = 收口自检清单注入：先列机器证据（每项一条），再给逐项处理步骤与汇报口径。
+ * 汇报段标记（CLOSEOUT_REPORT_MARKER）由 scheduling-session 识别：只写进会话转录、不推送。
+ */
+export function buildCloseoutMessage(session, items, { nudge = 1 } = {}) {
+  const list = Array.isArray(items) ? items : [];
   const head = [
-    `【会话收口自检】本会话刚结束一轮，收口巡检在所在项目（${String(session?.project ?? '')}）的机器痕迹里发现以下未收口事项（仓库级事项每项只提醒一次，不一定都是本会话留下的）：`,
+    `${CLOSEOUT_MARKER}本会话刚结束一轮，收口巡检在所在项目（${String(session?.project ?? '')}）的机器痕迹里发现 ${list.length} 项未收口（仓库级事项每项只提醒一次，不一定都是本会话留下的）${nudge > 1 ? `；这是第 ${nudge} 次提醒，仍未处理会升级主人卡片` : ''}：`,
   ];
-  const kinds = [...new Set(items.map(item => item.kind))];
+  const kinds = [...new Set(list.map(item => item.kind))];
   const tail = [
-    '请逐项处理：',
+    '收口自检清单（逐项处理，工程类自行处理、不请示）：',
     ...kinds.map((kind, index) => `${index + 1}. ${NEXT_STEP[kind] || '处理上述事项'}`),
-    '处理完在本会话写一段收口汇报（做了什么、哪些不需要处理及原因）。本消息由无模型巡检自动发出，同一事项只提醒一次，状态变化才再提醒。',
+    `处理完在本会话回复一段以「${CLOSEOUT_REPORT_MARKER}」开头的汇报：逐项写「已处理（做了什么）」或「不需要处理（原因）」；`,
+    '这段汇报只写进本会话转录，不推送、不另发通知。只有需要主人决定的产品、资金、隐私、对外影响事项才升级，工程类问题自己处理。',
   ].join('\n');
   const lines = [];
   let used = head.join('\n').length + tail.length + 40;
-  for (const [index, item] of items.entries()) {
+  for (const [index, item] of list.entries()) {
     const line = `- ${item.evidence}`;
-    if (used + line.length + 1 > MAX_MESSAGE_CHARS) { lines.push(`- …另有 ${items.length - index} 项未列出`); break; }
+    if (used + line.length + 1 > MAX_MESSAGE_CHARS) { lines.push(`- …另有 ${list.length - index} 项未列出`); break; }
     lines.push(line); used += line.length + 1;
   }
   return clip([...head, ...lines, tail].join('\n'), MAX_MESSAGE_CHARS);
+}
+
+/**
+ * 升级事件（催满 MAX_NUDGES 次仍未收口）：投 scheduling.message 唤醒调度会话，
+ * 由它按现有卡片机制向主人发升级卡——无模型扫描器不直接造卡，只提供机器证据与发卡口径。
+ */
+export function buildEscalationEvent(session, items, { nudges = MAX_NUDGES, now = Date.now() } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const project = String(session?.project ?? session?.id ?? '');
+  const text = [
+    `【会话收口升级】会话「${project}」的收口欠账已催 ${nudges} 次仍未收口，需要升级主人卡片：`,
+    ...list.map(item => `- ${item.evidence}`),
+    '请按现有卡片机制向主人发一张升级卡片，写清是什么事、有什么影响、需要主人做什么，并附上上述机器证据；',
+    '只升级需要主人决定或只有主人能做的事项，工程类问题继续由调度方自行处理（AGENTS.md §4.10），不要重复询问已定事项。',
+  ].join('\n');
+  return {
+    id: `console:session-closeout:escalate:${seg(session?.id)}:${sha(list.map(item => item.key).join(','))}`,
+    type: 'scheduling.message',
+    subject: `scheduling:session-closeout:${seg(session?.id)}`,
+    summary: clip(`收口欠账催 ${nudges} 次未收口，升级主人卡片：${project}`, 80),
+    detail: JSON.stringify({
+      kind: 'session.closeout.escalate',
+      sessionId: session?.id ?? null,
+      project: session?.project ?? null,
+      nudges,
+      at: new Date(now).toISOString(),
+      text,
+      items: list.map(item => ({ kind: item.kind, key: item.key, scope: item.scope ?? null, evidence: item.evidence })),
+    }),
+  };
 }
 
 function readState(file) {
@@ -225,9 +335,10 @@ function writeState(file, state) {
  * 扫描器。依赖全部可注入（测试用假实现）：
  * - listSessions()：会话列表（控制台 /api/scheduling-sessions 视图：id/status/busy/project/cwd/createdAt/updatedAt）；
  * - sendMessage(id, text)：直达唤醒（控制台 /api/scheduling-sessions/:id/messages）；
- * - postEvent(event)：session.closeout 审计事件（中台 /v1/events）；
+ * - postEvent(event)：session.closeout 审计事件与 session.closeout.escalate 升级事件（中台 /v1/events）；
  * - collectItems(session, { errors })：给出欠账事项；默认跑 ①–④ 四项核查，单项出错记入 errors 不影响其他项。
- * root 下落两个文件：去重表 session-closeout-sent.json、忙闲基线 session-closeout-state.json（重启不重催、不丢 busy→idle）。
+ * root 下落三个文件：去重表 session-closeout-sent.json、忙闲基线 session-closeout-state.json（重启不重催、不丢 busy→idle）、
+ * 催办计数 session-closeout-nudges.json（同一事项最多催 2 次，之后升级）。
  */
 export function createSessionCloseoutScanner({
   root, listSessions, sendMessage, postEvent, now = () => Date.now(), log = console.log,
@@ -235,6 +346,7 @@ export function createSessionCloseoutScanner({
 } = {}) {
   if (!root) throw new Error('收口巡检需要运行目录');
   const sent = createSentStore({ file: path.join(root, SENT_FILE) });
+  const nudges = createNudgeStore({ file: path.join(root, NUDGE_FILE) });
   const stateFile = path.join(root, STATE_FILE);
 
   const defaultCollect = async (session, { errors }) => {
@@ -261,9 +373,10 @@ export function createSessionCloseoutScanner({
   const collect = collectItems || defaultCollect;
 
   async function scan() {
-    const result = { checked: [], woken: [], errors: [] };
+    const result = { checked: [], woken: [], escalated: [], errors: [] };
     try {
       const at = now();
+      nudges.prune(at);
       const tracked = trackSessionTransitions(await listSessions(), readState(stateFile), at);
       writeState(stateFile, tracked.state);
       for (const session of tracked.due) {
@@ -271,23 +384,56 @@ export function createSessionCloseoutScanner({
         let items;
         try { items = await collect(session, { errors: result.errors }); }
         catch (error) { result.errors.push(`${session.id}：核查失败：${error.message}`); continue; }
-        const fresh = (items || []).filter(item => item?.kind && item.key && !sent.has(closeoutItemId(session.id, item)));
-        if (!fresh.length) continue;
-        const ids = fresh.map(item => closeoutItemId(session.id, item));
-        try { await sendMessage(session.id, buildCloseoutMessage(session, fresh)); }
-        catch (error) { result.errors.push(`${session.id}：唤醒失败：${error.message}`); continue; }
-        for (const id of ids) sent.add(id);
-        result.woken.push(session.id);
-        log(`[session-closeout] 已唤醒会话 ${session.id}：${fresh.length} 项欠账`);
-        try {
-          await postEvent({
-            id: `console:session-closeout:${seg(session.id)}:${sha(ids.join(','))}`,
-            type: 'session.closeout',
-            subject: `session-closeout:${seg(session.id)}`,
-            summary: clip(`会话收口欠账 ${fresh.length} 项：${fresh.map(item => item.kind).join('、')}`, 80),
-            detail: JSON.stringify({ sessionId: session.id, project: session.project ?? null, kind: session.kind ?? null, wokenAt: new Date(at).toISOString(), items: fresh.map(item => ({ id: closeoutItemId(session.id, item), kind: item.kind, key: item.key, scope: item.scope ?? null, evidence: item.evidence })) }),
-          });
-        } catch (error) { result.errors.push(`${session.id}：审计事件投递失败：${error.message}`); }
+        // 逐项决定：催办（未满 2 次）、升级（催满 2 次仍未收口）或跳过（间隔内/已升级）。
+        const plan = (items || []).filter(item => item?.kind && item.key).flatMap(item => {
+          const id = closeoutItemId(session.id, item);
+          const entry = nudges.get(id);
+          const action = decideCloseoutAction(entry, { now: at });
+          return action === 'skip' ? [] : [{ id, item, action, entry }];
+        });
+        const toNudge = plan.filter(item => item.action === 'nudge');
+        const toEscalate = plan.filter(item => item.action === 'escalate');
+
+        if (toNudge.length) {
+          // 同一批里各项已催次数可能不同，文案按最多次数标注（第二次提醒）。
+          const nudge = Math.max(0, ...toNudge.map(entry => Number(entry.entry?.nudges) || 0)) + 1;
+          let woken = false;
+          try { await sendMessage(session.id, buildCloseoutMessage(session, toNudge.map(entry => entry.item), { nudge })); woken = true; }
+          catch (error) { result.errors.push(`${session.id}：唤醒失败：${error.message}`); }
+          if (woken) {
+            const ids = [];
+            for (const { id, item, entry } of toNudge) {
+              const count = (Number(entry?.nudges) || 0) + 1;
+              nudges.set(id, { owner: item.scope ? 'scope' : 'session', nudges: count, lastAt: at, sessionId: session.id, escalatedAt: entry?.escalatedAt ?? null, evidence: item.evidence ?? '' });
+              sent.add(id);
+              ids.push(id);
+            }
+            result.woken.push(session.id);
+            log(`[session-closeout] 已唤醒会话 ${session.id}：${toNudge.length} 项欠账（第 ${nudge} 次提醒）`);
+            try {
+              await postEvent({
+                id: `console:session-closeout:${seg(session.id)}:${sha(ids.join(','))}:n${nudge}`,
+                type: 'session.closeout',
+                subject: `session-closeout:${seg(session.id)}`,
+                summary: clip(`会话收口欠账 ${toNudge.length} 项（第 ${nudge} 次提醒）：${toNudge.map(entry => entry.item.kind).join('、')}`, 80),
+                detail: JSON.stringify({ sessionId: session.id, project: session.project ?? null, kind: session.kind ?? null, wokenAt: new Date(at).toISOString(), nudge, items: toNudge.map(({ id, item }) => ({ id, kind: item.kind, key: item.key, scope: item.scope ?? null, evidence: item.evidence })) }),
+              });
+            } catch (error) { result.errors.push(`${session.id}：审计事件投递失败：${error.message}`); }
+          }
+        }
+
+        if (toEscalate.length) {
+          let posted = false;
+          try { await postEvent(buildEscalationEvent(session, toEscalate.map(entry => entry.item), { now: at })); posted = true; }
+          catch (error) { result.errors.push(`${session.id}：升级事件投递失败：${error.message}`); }
+          if (posted) {
+            for (const { id, entry } of toEscalate) {
+              nudges.set(id, { ...(entry || {}), nudges: Number(entry?.nudges) || MAX_NUDGES, lastAt: Number(entry?.lastAt) || at, sessionId: session.id, escalatedAt: at, evidence: entry?.evidence ?? '' });
+            }
+            result.escalated.push(session.id);
+            log(`[session-closeout] 会话 ${session.id} 的 ${toEscalate.length} 项欠账催满 ${MAX_NUDGES} 次未收口，已投升级事件`);
+          }
+        }
       }
     } catch (error) {
       result.errors.push(`巡检失败：${error.message}`);
