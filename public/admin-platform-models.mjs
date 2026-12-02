@@ -32,12 +32,13 @@ export function initialDraft(data) {
 function select(options, value, { label, disabledValues = new Set(), onChange }) {
   const node = el('select'); node.setAttribute('aria-label', label);
   for (const [optionValue, text] of options) {
-    const option = el('option', '', text); option.value = optionValue;
+    const option = el('option', '', text); option.value = optionValue; option.title = text;
     if (disabledValues.has(optionValue)) option.disabled = true;
     if (optionValue === value) option.selected = true;
     node.append(option);
   }
   if (!options.some(([optionValue]) => optionValue === value)) { const missing = el('option', '', value ? `${value}（不可用）` : '请选择'); missing.value = value || ''; missing.selected = true; missing.disabled = true; node.prepend(missing); }
+  node.title = node.selectedOptions[0]?.textContent || '';
   node.addEventListener('change', () => onChange(node.value));
   return node;
 }
@@ -109,7 +110,7 @@ export function initAdmin({ api, toast }) {
       }
       body.append(tr);
     }
-    table.append(body); panel.append(table);
+    table.append(body); labelColumns(table); panel.append(table);
     return panel;
   }
 
@@ -150,7 +151,7 @@ export function initAdmin({ api, toast }) {
       }
       tr.append(tierCell); body.append(tr);
     }
-    table.append(body); panel.append(table);
+    table.append(body); labelColumns(table); panel.append(table);
     panel.append(el('p', 'subtle admin-foot', '会话类改动只影响之后新建的会话，已打开的会话保持原平台和模型。新建会话时也可以临时改选平台。Codex 带只读/工作区写沙箱；Claude Code、WorkBuddy 没有沙箱，靠控制台权限矩阵把越权操作转成会话内决策卡，由您决定。'));
     return panel;
   }
@@ -202,4 +203,9 @@ export function initAdmin({ api, toast }) {
   }
 
   return { load, loaded: () => Boolean(data) };
+}
+
+function labelColumns(table) {
+  const labels = [...table.tHead.rows[0].cells].map(cell => cell.textContent);
+  for (const row of table.tBodies[0].rows) for (const [index, cell] of [...row.cells].entries()) cell.dataset.label = labels[index];
 }

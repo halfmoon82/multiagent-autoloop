@@ -407,7 +407,7 @@ export class SchedulingSessionManager {
     return this.start({ kind: record.kind || 'scheduling', prompt, project: record.project, continuedFrom: record.id, planApproved: record.planApproved === true, platform: record.platform || null });
   }
 
-  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null } = {}) {
+  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null, workerLaunch = null } = {}) {
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
     const base = sessionKind === 'design'
@@ -433,8 +433,8 @@ export class SchedulingSessionManager {
       return this.#startHubSession({ projectId, text: this.#validatePrompt(userText, 64000), guide: base, continuedFrom });
     }
     const sessionCwd = this.#projectCwd(projectId);
-    let launch = null;
-    try { launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null; } catch { launch = null; }
+    let launch = workerLaunch;
+    if (!launch) try { launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null; } catch { launch = null; }
     checkSlot();
     if (platform && !launch) throw new SchedulingSessionError(`所选平台「${platform}」不可用于${SESSION_KIND_LABELS[sessionKind]}（未登记、只读或缺少启动命令）`, { status: 400 });
     const use = launch?.use || 'codex';

@@ -39,13 +39,13 @@ export function metadataModels(session) {
 export const cachedModelCatalog = agent => cache.get(keyOf(agent))?.models || null;
 
 export async function discoverModelCatalog(agent, { probe = probeAcpMetadata, probeClaude = probeClaudeModels } = {}) {
-  if (!['claude', 'acp'].includes(agent.use)) return null;
+  if (!['claude', 'acp', 'console-acp'].includes(agent.use)) return null;
   const key = keyOf(agent);
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < (hit.models?.length ? 600_000 : 30_000)) return hit.pending;
   const entry = { at: Date.now(), models: null };
   entry.pending = (async () => {
-    const command = agent.use === 'acp' ? agent.command : [process.execPath, adapter];
+    const command = agent.use !== 'claude' ? agent.command : [process.execPath, adapter];
     const executable = agent.program || agent.command?.[0] || 'claude';
     const [metadata, sdk] = await Promise.all([
       probe(command, agent.use === 'claude' ? { claudeExecutable: executable } : {}),

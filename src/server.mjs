@@ -11,6 +11,7 @@ import { readPlatformModelsAsync, applyPlatformModels, sessionLaunch, sessionPla
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
+import { resolveWorkerLaunch } from './console-acp-worker.mjs';
 import { DEFAULT_MAX_SESSIONS, MAX_SESSIONS_UPPER_BOUND } from './config.mjs';
 import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
 import { discoverGitProjects } from './projects.mjs';
@@ -495,6 +496,13 @@ async function handleApi(config, req, res, url) {
       if (error instanceof ProjectCreateError && error.project) invalidateProjectDiscovery(config);
       throw error;
     }
+  }
+  if (req.method === 'POST' && url.pathname === '/api/worker-sessions') {
+    // Workers are local processes, never a mobile/public proxy entry. Keep the normal Host/Origin/write checks above.
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) || !/^127\.0\.0\.1(?::\d+)?$/.test(req.headers.host || '') || req.headers['x-forwarded-for'] || req.headers['x-forwarded-host']) throw new RequestError(403, 'worker sessions require direct loopback access');
+    let target;
+    try { target = resolveWorkerLaunch(config, body); } catch (error) { throw new RequestError(400, error.message); }
+    return jsonResponse(res, 201, await config.schedulingSessions.start({ kind: 'normal', project: target.project, prompt: body.prompt, workerLaunch: target.launch }));
   }
   if (req.method === 'POST' && url.pathname === '/api/scheduling-sessions') {
     const project = String(body.project || '');
