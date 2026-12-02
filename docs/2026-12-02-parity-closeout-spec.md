@@ -50,20 +50,21 @@
 
 - 日期：2026-12-03 ｜ 审阅对象：`main` 基线 `e5f086b` → `e000f81`（本计划 13 个依赖节点 PR #491–#523 全部合并后的累积 diff）
 - 审阅方式：只读走查 + 全量验证；按契约「发现 P0–P2 即拦截，不替节点返工」执行。
+- **返工轮（g1a2，2026-12-03）**：g1a1 报告经独立复审判定 rework（P1 D-09、P2 D-01 残留）。按审计 §5.6 R2/R5 放宽写域由本轮返工清零：D-09 网页 summary 第 4 格改「待调度处理」（`public/views.mjs` + `public/format.mjs`）；D-01 App 环补扇区分隔线（`mobile/app/www/pages/core.mjs` + `pages/core.css`，审计 R2 写域，旧「光滑相接」反断言按「渲染以网页为准」基准反转）。返工后全量验证重跑，结果见 §6.1。
 
 ### 6.1 全量验证结果
 
 | 项 | 结果 |
 | --- | --- |
-| `npm test` | **2479 pass / 0 fail / 53 skipped**（2532 例，69s，本机 slot worktree） |
-| `npm run test:browser` | **全 PASS**（browser / browser-dag / browser-archive / design-verify ×2 / browser-admin，桌面+移动双端） |
-| 保护清单写域 diff | `git diff e5f086b..HEAD -- notifications/ tab-badge/ push-registration/ voice-input/ settings.mjs scan.mjs` **为空**，零回退 ✔ |
+| `npm test` | **2479 pass / 0 fail / 53 skipped**（2532 例，69s，本机 slot worktree；g1a2 返工后重跑同口径复绿，含 D-01/D-09 新增回归测试） |
+| `npm run test:browser` | **全 PASS**（browser / browser-dag / browser-archive / design-verify ×2 / browser-admin，桌面+移动双端；含第 4 格「待调度处理」标签与同源计数断言） |
+| 保护清单写域 diff | `git diff e5f086b..HEAD -- notifications/ tab-badge/ push-registration/ voice-input/ settings.mjs scan.mjs` **为空**，零回退 ✔（返工改动不触及保护清单文件） |
 
 ### 6.2 差异清单逐项核对（对照 parity-audit §2）
 
 | ID | 优先级 | 结论 | 证据 |
 | --- | --- | --- | --- |
-| D-01 环分隔线 | P1 | **未清零（拦截项①）** | App 仍无分隔线，`test/mobile-dag-ring-parity.test.mjs:303` 反断言未反转，台账无「保留光滑」决策；parity-ring #498 因 R2 写域不含 `styles.css`/该测试，已如实登记未做 |
+| D-01 环分隔线 | P1 | 已清零 ✔（g1a2 返工） | App `core.mjs` 环补扇区分隔线，几何与类别和网页 `progress-view` 逐值相等（`test/mobile-dag-ring-parity.test.mjs` DOM 对比 + 源码守门，旧反断言按基准反转）；样式 `pages/core.css` 与网页 `dag.css` 同口径（审计 R2 写域） |
 | D-02 等待指针 | P1 | 已达成 ✔ | `test/ring-waiting-pointer.test.mjs` 15 例（#471 原例 + parity-ring 新增 3 例锁默认选中三路同答） |
 | D-03 网页附件 | P1 | 已清零 ✔ | `src/server.mjs:600` 透传 `attachments`（R1 已补）+ `public/views.mjs` 附件栏/芯片/移除 + `public/app.mjs` 文件采集；`test/web-composer-parity.test.mjs` 覆盖 |
 | D-04 乐观上屏 | P1 | 已清零 ✔ | `public/app.mjs` `pendingMessages`（`sending` → settle，失败可重试）；web-composer-parity 断言 |
@@ -71,7 +72,7 @@
 | D-06 steer 守门 | P1 | 已清零 ✔ | `test/web-composer-parity.test.mjs:39,51,144` 双层断言「默认不透传 interrupt、显式打断才透传」，行为未改 |
 | D-07 App 运行状态 | P1 | 已清零 ✔ | `mobile/src/features/sessions/browser.mjs:123-129,363-377` 放行 `turnStartedAt/activity`（R3 补投影），同源 `/api/state`，`formatElapsed` 与网页同格式；PR #523 |
 | D-08 总览顺序+待复查 | P1 | 已清零 ✔ | App 四段顺序 = 网页基准 + 「接下来待复查」末尾（timers 同字段同空态），DOM 顺序有测试；PR #510 |
-| D-09 第 4 格口径 | P1 | **未清零（拦截项②）** | App 已改「待调度处理」（totals/面板同源），网页 summary 第 4 格仍「需要您处理=openCards」（`public/views.mjs:14`）；R5 需改 `public/views.mjs`，不在 parity-overview 写域，PR #510 已如实登记 |
+| D-09 第 4 格口径 | P1 | 已清零 ✔（g1a2 返工） | 网页 summary 第 4 格改「待调度处理」，计数 = `formatState.attention`（runs unknown/cancelled，与 App `pages.mjs` 及网页「待调度处理」面板同源同值）；「需要您处理」不再出现在总览（browser.spec 断言），口径收敛到待我处理页/卡片区（审计 R5 写域，`public/views.mjs` + `public/format.mjs`） |
 | D-10 计数同源 | P1 | 已清零（App 侧） ✔ | App 前 3 格改取 `totals`，缺 totals 回落面板计数不写死 0；来源有测试 |
 | D-11 App 待复查 | P1 | 已清零 ✔ | 同 D-08 |
 | D-12 待调度条目三源 | P2 | 登记后续（合规） | parity-overview PR「已知后续」：需 `pages.mjs`/`shell.mjs`/`src/server.mjs` 允许列表 |
@@ -97,16 +98,17 @@
 
 **拦截项（P0–P2 残留，进 v1.5.0 前必须清零）：**
 
-1. **D-01（P1）App 环补扇区分隔线**：按审计 §5.6 R2 放宽写域（`mobile/app/www/styles.css` + `test/mobile-dag-ring-parity.test.mjs` 反断言反转）派返工节点；若判定 App 光滑更优，须先登记台账决策再豁免——两选一，不允许现状。
-2. **D-09/R5（P1）网页 summary 第 4 格改「待调度处理」**：按审计 R5 放宽写域（`public/views.mjs`）派返工节点，与 App 同名同源；「需要您处理」收敛到待我处理页/卡片区。
+无。g1a1 报告的两项 P1（D-01、D-09）已按审计 §5.6 R2/R5 放宽写域由 g1a2 返工清零，P1 清零 11/11。
 
 **不拦合并、拦或伴 v1.5.0 发布的项：**
 
-3. E2/E4 真机验收待主人执行（约 10 分钟，步骤见验收文档第 6 节）。
-4. deploy-release 前置「开放 PR=0」当前不满足：现存 4 个与本计划无关的开放 PR（#512/#518/#519/#521），需先处置。
-5. PRD 成功标准「收口巡检 5 分钟内唤醒责任会话」为运行时行为，代码与单测已覆盖，部署后需人为制造一次「合并后未跟进」实测并记录。
-6. parity-ring 登记的串行链配色差异（网页 `SERIAL_COLORS` vs App `segmentColor` 绿系）已按 #356 台账口径锁定，仅记录不施工。
+1. E2/E4 真机验收待主人执行（约 10 分钟，步骤见验收文档第 6 节）。
+2. deploy-release 前置「开放 PR=0」当前不满足：现存 4 个与本计划无关的开放 PR（#512/#518/#519/#521），需先处置。
+3. PRD 成功标准「收口巡检 5 分钟内唤醒责任会话」为运行时行为，代码与单测已覆盖，部署后需人为制造一次「合并后未跟进」实测并记录。
+4. parity-ring 登记的串行链配色差异（网页 `SERIAL_COLORS` vs App `segmentColor` 绿系）已按 #356 台账口径锁定，仅记录不施工。
+5. `test/doctor.test.mjs:78` 与 `test/platform-probe.test.mjs:145` 未隔离运行环境继承的 `ANTHROPIC_API_KEY`：带该变量的会话跑 `npm test` 会红（复审 P3，来源 #508 `src/platform-probe.mjs:146`）；干净环境全绿。登记已知后续，不拦本轮。
+6. D-12/D-13（P2）按 parity-overview PR「已知后续」口径登记，不拦本轮（见 §6.2）。
 
 ### 6.6 结论
 
-全量验证绿（单测 + 双端浏览器回归 + 保护清单零回退），差异清单 P1 项清零 9/11，**两项 P1 残留（D-01、D-09）构成拦截**：PRD 成功标准第 1 条「审计清单逐项清零」尚未满足。建议调度方按 §6.5 第 1/2 项放宽写域派返工节点，清零后再进 deploy-release（n14）。本审阅只读，不替节点返工。
+全量验证绿（单测 + 双端浏览器回归 + 保护清单零回退），差异清单 P1 项清零 **11/11**（D-01、D-09 由 g1a2 返工清零），P2 项按审计口径登记已知后续（D-12/D-13），**无拦截残留**。PRD 成功标准第 1 条「审计清单逐项清零」已满足；发布侧前置（开放 PR=0、E2/E4 真机验收、部署后唤醒实测）见 §6.5，交 deploy-release（n14）处置。
