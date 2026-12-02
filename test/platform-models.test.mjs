@@ -337,6 +337,26 @@ test('重复保存幂等；改主平台后生成规则跟着改，不残留旧�
   assert.equal(raw.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'codex-full-tier-light');
 });
 
+test('同名目录（basename 撞车）生成同事件类型时，分档规则只生成一次，不产生重复规则名', async () => {
+  // 2026-12-02 线上实证：两个同名 checkout（Desktop 与 Storage 各一份 health-service-core）
+  // 生成同一 dag.<basename>.dev 事件类型，基础规则被匹配两次，生成出 5 条重名分档规则，中台保存直接报「规则名重复」。
+  const config = setup();
+  const dupCheck = async (_config, draft) => {
+    const doc = JSON.parse(readFileSync(draft, 'utf8'));
+    const seen = new Set();
+    for (const rule of doc.rules) {
+      assert.ok(!seen.has(rule.name), `规则名重复：${rule.name}`);
+      seen.add(rule.name);
+    }
+  };
+  await applyPlatformModels(config, settings(), { ...opts, check: dupCheck, dagProjects: ['/p/auto', '/Volumes/elsewhere/auto'] });
+  const raw = rulesOf(config);
+  const names = raw.rules.map(r => r.name);
+  assert.equal(new Set(names).size, names.length, '规则名整体不重复');
+  assert.equal(raw.rules.filter(r => r.name === 'DAG自动开发·light').length, 1, '撞车项目只生成一份分档规则');
+  assert.equal(raw.rules.filter(r => r.when.types?.includes('dag.auto.dev.light')).length, 1);
+});
+
 test('关闭：清掉生成的执行者与规则，调度会话规则回到主平台，DAG 回落原事件类型', async () => {
   const config = setup();
   await applyPlatformModels(config, settings(), opts);
