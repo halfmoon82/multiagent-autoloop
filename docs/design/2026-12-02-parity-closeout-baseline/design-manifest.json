@@ -8,11 +8,11 @@
   },
   {
    "path": "docs/design/2026-12-02-parity-closeout-baseline/verifiers/parity-design.verify.mjs",
-   "sha256": "418208cecd9d91fde03c4a13385cb5491d605c52628db0a33046eb7d8da6ef46"
+   "sha256": "2744dddb8ea0993b3c652fd3ea774f976ec12914b0add4921ec8d8af4319edd0"
   },
   {
    "path": "docs/design/2026-12-02-parity-closeout-baseline/verifiers/parity-design-fallback.mjs",
-   "sha256": "7881d2309af3dc9e101cb543ae49bcecdd191d30339e9b4fd5839464bdec676d"
+   "sha256": "59b3ebd604bd259c543deb3edc744e2be84c4266d7bb8eec28cde83bf69667ce"
   }
  ],
  "verifierPath": "docs/design/2026-12-02-parity-closeout-baseline/verifiers/parity-design.verify.mjs",
