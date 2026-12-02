@@ -355,6 +355,159 @@ function makeSection(container, key, title) {
   return body;
 }
 
+// ---------- 总览区块顺序（parity-overview，2026-12-02 主人定：以网页端为准）----------
+// 网页 public/index.html 的顺序：四类计数 → 项目任务进度 → 四类概览（各最近 5 条）→ 接下来的复查。
+// App 独有区块（今日用量、最近动态）按保护清单留在基准四段之后，不打断基准顺序。
+const OVERVIEW_SECTIONS = Object.freeze([
+  ['counters', '四类任务计数'],
+  ['projects', '项目任务进度'],
+  ['metrics', '任务概览'],
+  ['review', '接下来待复查'],
+  ['usage', '今日用量'],
+  ['activity', '最近动态'],
+]);
+
+const COUNTER_LABELS = Object.freeze({
+  running: '正在运行', retrying: '等待重试', doneToday: '今日完成', attention: '待调度处理',
+});
+
+// 四类计数：前 3 格取 /api/state.totals（Hub 聚合，与网页 formatState 同源同公式：
+// 运行=totals.running、等待重试=queued+retrying、今日完成=totals.doneToday）；第 4 格「待调度处理」
+// 与下方面板同源同值（totals 无该分组，按面板计数，避免计数与条目对不上）。缺 totals 时如实回落到
+// 面板计数，不写死 0 冒充「今天什么都没发生」。
+export function overviewCounters(state, groups = []) {
+  const totals = state && typeof state.totals === 'object' && !Array.isArray(state.totals) ? state.totals : null;
+  const num = value => (value === null || value === undefined || value === '' ? null : (Number.isFinite(Number(value)) ? Number(value) : null));
+  const panelCount = id => (groups.find(group => group?.id === id)?.count ?? null);
+  const retrying = totals && (num(totals.queued) !== null || num(totals.retrying) !== null)
+    ? (num(totals.queued) || 0) + (num(totals.retrying) || 0) : null;
+  const values = {
+    running: totals ? num(totals.running) : null,
+    retrying,
+    doneToday: totals ? num(totals.doneToday) : null,
+    attention: panelCount('attention'),
+  };
+  return ['running', 'retrying', 'doneToday', 'attention'].map(id => ({
+    id, label: COUNTER_LABELS[id], count: values[id] ?? panelCount(id) ?? 0,
+  }));
+}
+
+// 项目筛选后的四类计数：与网页 scopedTotals（public/status-sections.mjs）同口径——只汇总所选项目的
+// 规则行 totals，不沿用全局 totals。否则选了项目后前 3 格仍是全局数字，与第 4 格、下方四类概览对不上。
+export function overviewTotalsFromLines(lines = []) {
+  const totals = { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 };
+  for (const line of Array.isArray(lines) ? lines : []) {
+    const perLine = line?.totals || {};
+    for (const key of ['running', 'queued', 'retrying', 'unknown', 'doneToday']) {
+      const value = Number(perLine[key]);
+      if (Number.isFinite(value)) totals[key] += value;
+    }
+  }
+  return totals;
+}
+
+// 项目筛选后的快照：各列表按规则所属项目过滤，state.totals 用已过滤的规则行重新汇总
+// （见 overviewTotalsFromLines），保证计数、面板与四类概览同屏同源。
+export function filterSnapshotByProject(fullSnapshot, filter, filterModel) {
+  const byProject = filterModel.filterByProject;
+  const rules = fullSnapshot.rules ? {
+    ...fullSnapshot.rules,
+    rules: byProject(fullSnapshot.rules.rules || [], filter, item => item?.cwd),
+    mobileRules: byProject(fullSnapshot.rules.mobileRules || [], filter),
+  } : null;
+  const projectByRule = new Map();
+  for (const rule of fullSnapshot.rules?.mobileRules || []) projectByRule.set(rule.name, rule.project);
+  for (const rule of fullSnapshot.rules?.rules || []) projectByRule.set(rule.name, rule.cwd);
+  const lines = fullSnapshot.state
+    ? byProject(fullSnapshot.state.lines || [], filter, item => projectByRule.get(item?.name) || '')
+    : [];
+  const state = fullSnapshot.state ? {
+    ...fullSnapshot.state,
+    runs: byProject(fullSnapshot.state.runs || [], filter, item => item?.project || item?.cwd),
+    cards: byProject(fullSnapshot.state.cards || [], filter, item => item?.project || item?.cwd),
+    lines,
+    // 待复查与网页 timersForProject 同口径：按规则所属项目过滤。
+    timers: byProject(fullSnapshot.state.timers || [], filter, item => projectByRule.get(item?.rule) || ''),
+    totals: overviewTotalsFromLines(lines),
+  } : null;
+  return {
+    ...fullSnapshot,
+    rules, state,
+    projects: byProject(fullSnapshot.projects || [], filter, item => item?.path || item?.id),
+    dagRuns: byProject(fullSnapshot.dagRuns || [], filter),
+    serial: fullSnapshot.serial ? { ...fullSnapshot.serial, chains: byProject(fullSnapshot.serial.chains || [], filter), ...(Array.isArray(fullSnapshot.serial.dagRuns) ? { dagRuns: byProject(fullSnapshot.serial.dagRuns, filter) } : {}) } : fullSnapshot.serial,
+    archive: Array.isArray(fullSnapshot.archive) ? byProject(fullSnapshot.archive, filter) : fullSnapshot.archive,
+  };
+}
+
+// 待复查到期时间：与网页 formatTime 同格式（月-日 时:分）；非法/缺失给「—」，不编造时间。
+function timerAtText(value) {
+  const time = Date.parse(String(value ?? ''));
+  if (!Number.isFinite(time)) return '—';
+  return new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(time));
+}
+
+export function mountOverviewSections(container) {
+  const refs = {};
+  for (const [key, title] of OVERVIEW_SECTIONS) refs[key] = makeSection(container, key, title);
+  return refs;
+}
+
+// 渲染基准四段 + 末尾 App 独有区块。项目任务进度环依赖挂载期状态（选中的扇区/折叠），
+// 由 mount 内的 renderProjects 单独填充，这里只保证区块位置与内容口径。
+export function renderOverviewSections(refs, page, snapshot = null) {
+  // 四类计数：与下方面板同一份数据，缺状态时整块如实提示。
+  refs.counters.replaceChildren();
+  if (!page.ready) {
+    refs.counters.appendChild(node('p', { className: 'hint', text: page.error || '状态数据缺失，未编造四类计数' }));
+  } else {
+    for (const tile of overviewCounters(snapshot?.state, page.metrics?.items || [])) {
+      refs.counters.appendChild(node('div', { className: 'core-metric', attrs: { 'data-metric': tile.id } }, [
+        node('strong', { text: `${tile.count} · ${tile.label}` }),
+      ]));
+    }
+  }
+  // 四组各自带网页版同款空态文案；待调度处理不等于待用户处理，不升级给用户。
+  renderCollection(refs.metrics, page.metrics, group => {
+    const box = node('div', { className: 'core-metric', attrs: { 'data-metric': group.id } }, [
+      node('strong', { text: group.label }),
+      node('span', { className: 'hint', text: '最近 5 条' }),
+    ]);
+    if (group.titles?.length) {
+      const list = node('ul', { className: 'core-list' });
+      for (const title of group.titles) list.appendChild(node('li', { text: title }));
+      box.appendChild(list);
+    } else {
+      box.appendChild(node('p', { className: 'hint', text: group.emptyReason || '暂无数据' }));
+    }
+    if (group.id === 'attention') box.appendChild(node('p', { className: 'hint', text: '调度方按契约自行处理，不升级给您' }));
+    return box;
+  });
+  // 接下来待复查：与网页 renderTimers 同字段（规则名 / 事项 / 到期时间）、同空态；
+  // 无定时器时区块保留并如实空态，不隐藏。
+  const timers = Array.isArray(snapshot?.state?.timers) ? snapshot.state.timers : [];
+  refs.review.replaceChildren();
+  if (!timers.length) {
+    refs.review.appendChild(node('p', { className: 'hint', text: '没有等待到期的复查。' }));
+  } else {
+    for (const timer of timers) {
+      refs.review.appendChild(node('div', { className: 'core-item' }, [
+        node('strong', { text: String(timer?.rule ?? '').trim() || '未命名' }),
+        node('span', {
+          className: 'core-meta',
+          text: [String(timer?.about ?? timer?.key ?? '').trim(), timerAtText(timer?.at)].filter(Boolean).join(' · '),
+        }),
+      ]));
+    }
+  }
+  refs.usage.replaceChildren(node('p', { className: 'core-usage', text: page.usage || '用量未上报' }));
+  if (!page.ready && page.error) refs.usage.appendChild(node('p', { className: 'hint', text: page.error }));
+  renderCollection(refs.activity, page.activity, item => node('div', { className: 'core-item' }, [
+    node('strong', { text: item.title }),
+    node('span', { className: 'core-meta', text: [item.statusLabel, item.at].filter(Boolean).join(' · ') }),
+  ]));
+}
+
 function makeBanner(container, onRetry) {
   const banner = node('div', { className: 'core-banner', attrs: { hidden: '' } });
   const message = node('span', { className: 'core-banner-text' });
@@ -408,10 +561,8 @@ export function mount(ctx) {
   banners.push(makeBanner(runsEl, () => reload()));
   banners.push(makeBanner(todosEl, () => reload()));
 
-  refs.usage = makeSection(overviewEl, 'usage', '今日用量');
-  refs.metrics = makeSection(overviewEl, 'metrics', '任务概览');
-  refs.projects = makeSection(overviewEl, 'projects', '项目任务进度');
-  refs.activity = makeSection(overviewEl, 'activity', '最近动态');
+  // 总览区块按网页顺序创建（四类计数 → 项目进度 → 四类概览 → 待复查），App 独有区块置末尾。
+  Object.assign(refs, mountOverviewSections(overviewEl));
   refs.rules = makeSection(rulesEl, 'rules', '调度规则');
   refs.runs = makeSection(runsEl, 'runs', '执行轮次');
   refs.todos = makeSection(todosEl, 'todos', '待我处理');
@@ -547,30 +698,11 @@ export function mount(ctx) {
     }
   }
 
-  function renderOverview(page) {
-    refs.usage.replaceChildren(node('p', { className: 'core-usage', text: page.usage || '用量未上报' }));
-    if (!page.ready && page.error) refs.usage.appendChild(node('p', { className: 'hint', text: page.error }));
-    // 四组各自带网页版同款空态文案；待调度处理不等于待用户处理，不升级给用户。
-    renderCollection(refs.metrics, page.metrics, group => {
-      const box = node('div', { className: 'core-metric', attrs: { 'data-metric': group.id } }, [
-        node('strong', { text: `${group.count} · ${group.label}` }),
-      ]);
-      if (group.titles?.length) {
-        const list = node('ul', { className: 'core-list' });
-        for (const title of group.titles) list.appendChild(node('li', { text: title }));
-        box.appendChild(list);
-      } else {
-        box.appendChild(node('p', { className: 'hint', text: group.emptyReason || '暂无数据' }));
-      }
-      if (group.id === 'attention') box.appendChild(node('p', { className: 'hint', text: '调度方按契约自行处理，不升级给您' }));
-      return box;
-    });
+  function renderOverview(page, snapshot) {
+    // 计数与面板必须用同一份（筛选后的）快照：传全局快照会让选了项目的用户看到全局数字。
+    renderOverviewSections(refs, page, snapshot);
     // 项目任务进度：串行链 + 活跃并行 DAG 同面板成环（fix6，与网页版同内容同口径）；视图模型未就绪时如实提示。
     renderProjects(page.projectProgress);
-    renderCollection(refs.activity, page.activity, item => node('div', { className: 'core-item' }, [
-      node('strong', { text: item.title }),
-      node('span', { className: 'core-meta', text: [item.statusLabel, item.at].filter(Boolean).join(' · ') }),
-    ]));
   }
 
   function renderRules(page) {
@@ -710,30 +842,7 @@ export function mount(ctx) {
 
   function filteredSnapshot() {
     if (!fullSnapshot || !activeFilter || activeFilter.isAll || !filterModel) return fullSnapshot;
-    const filter = activeFilter;
-    const byProject = filterModel.filterByProject;
-    const rules = fullSnapshot.rules ? {
-      ...fullSnapshot.rules,
-      rules: byProject(fullSnapshot.rules.rules || [], filter, item => item?.cwd),
-      mobileRules: byProject(fullSnapshot.rules.mobileRules || [], filter),
-    } : null;
-    const projectByRule = new Map();
-    for (const rule of fullSnapshot.rules?.mobileRules || []) projectByRule.set(rule.name, rule.project);
-    for (const rule of fullSnapshot.rules?.rules || []) projectByRule.set(rule.name, rule.cwd);
-    const state = fullSnapshot.state ? {
-      ...fullSnapshot.state,
-      runs: byProject(fullSnapshot.state.runs || [], filter, item => item?.project || item?.cwd),
-      cards: byProject(fullSnapshot.state.cards || [], filter, item => item?.project || item?.cwd),
-      lines: byProject(fullSnapshot.state.lines || [], filter, item => projectByRule.get(item?.name) || ''),
-    } : null;
-    return {
-      ...fullSnapshot,
-      rules, state,
-      projects: byProject(fullSnapshot.projects || [], filter, item => item?.path || item?.id),
-      dagRuns: byProject(fullSnapshot.dagRuns || [], filter),
-      serial: fullSnapshot.serial ? { ...fullSnapshot.serial, chains: byProject(fullSnapshot.serial.chains || [], filter), ...(Array.isArray(fullSnapshot.serial.dagRuns) ? { dagRuns: byProject(fullSnapshot.serial.dagRuns, filter) } : {}) } : fullSnapshot.serial,
-      archive: Array.isArray(fullSnapshot.archive) ? byProject(fullSnapshot.archive, filter) : fullSnapshot.archive,
-    };
+    return filterSnapshotByProject(fullSnapshot, activeFilter, filterModel);
   }
 
   function renderCurrent() {
@@ -745,8 +854,9 @@ export function mount(ctx) {
     // 隐藏集合 = 本页刚答的卡 ∪ 统一状态源里所有本机已办结的卡（含会话窗答的），角标计数同源。
     const hiddenIds = new Set(answeredIds);
     for (const id of answeredSource?.locallyAnsweredIds?.() || []) hiddenIds.add(String(id));
-    const pages = coreModel.buildPages(filteredSnapshot(), { hiddenIds, projectScope });
-    renderOverview(pages.overview);
+    const snapshot = filteredSnapshot();
+    const pages = coreModel.buildPages(snapshot, { hiddenIds, projectScope });
+    renderOverview(pages.overview, snapshot);
     renderRules(pages.rules);
     renderRuns(pages.runs);
     renderTodos(pages.todos);
