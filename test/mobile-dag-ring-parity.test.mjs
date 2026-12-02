@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installFakeDom, byClass, byAttr, textOf, walk } from './mobile-dag-ring-fake-dom.test.mjs';
+import { installFakeDom, byClass, byAttr, textOf, walk, makeNode } from './mobile-dag-ring-fake-dom.test.mjs';
 
 installFakeDom();
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -303,4 +303,78 @@ test('源码守门：环画法与网页同参数，标签截断不越扇区；�
     + readFileSync(path.join(ROOT, 'mobile', 'src', 'features', 'dag-ring', 'usage.mjs'), 'utf8');
   assert.ok(!/from\s+['"]node:/.test(viewModel), '视图模型可直接作为浏览器模块加载');
   assert.ok(!/\bdocument\.|\bwindow\./.test(viewModel.replace(/\/\/.*$/gm, '')));
+});
+
+// ---------------------------------------------------------------------------
+// parity-overview（n10，2026-12-02 主人定：以网页端为准）：总览区块顺序与取值双端一致。
+// 网页 public/index.html：#summary（四类计数）→ 项目任务进度 → 四类概览（各最近 5 条）→ 接下来的复查。
+// App 独有区块（今日用量、最近动态）按保护清单留在基准四段之后，不打断基准顺序。
+// ---------------------------------------------------------------------------
+test('总览区块顺序：四类计数 → 项目任务进度 → 四类概览 → 接下来待复查，App 独有区块置末尾', () => {
+  const host = makeNode('section');
+  core.mountOverviewSections(host);
+  const sections = byAttr(host, 'data-core-section').map(el => el.getAttribute('data-core-section'));
+  assert.deepEqual(sections, ['counters', 'projects', 'metrics', 'review', 'usage', 'activity'],
+    '基准四段顺序与网页一致，今日用量/最近动态在待复查之后');
+});
+
+test('四类计数取 /api/state.totals（Hub 聚合），第 4 格与待调度处理面板同源同值', () => {
+  const groups = [
+    { id: 'running', label: '正在运行', count: 1 },
+    { id: 'retrying', label: '等待重试', count: 1 },
+    { id: 'doneToday', label: '今日完成', count: 2 },
+    { id: 'attention', label: '待调度处理', count: 3 },
+  ];
+  // 网页 formatState 公式：运行=totals.running；等待重试=queued+retrying；今日完成=totals.doneToday。
+  const counters = core.overviewCounters({ totals: { running: 9, queued: 2, retrying: 1, doneToday: 4 } }, groups);
+  assert.deepEqual(counters.map(item => [item.id, item.label, item.count]), [
+    ['running', '正在运行', 9], ['retrying', '等待重试', 3], ['doneToday', '今日完成', 4], ['attention', '待调度处理', 3],
+  ]);
+  // 第 4 格不取 totals.unknown，与下方「待调度处理」面板同值，计数与条目对得上。
+  assert.equal(counters[3].count, groups[3].count);
+  // 缺 totals（老 Hub/局部响应）时如实回落面板计数，不写死 0。
+  assert.deepEqual(core.overviewCounters({}, groups).map(item => item.count), [1, 1, 2, 3]);
+  assert.deepEqual(core.overviewCounters(null, groups).map(item => item.count), [1, 1, 2, 3]);
+});
+
+test('总览渲染：计数、四类概览各带最近 5 条、待复查同字段与空态（无定时器不隐藏区块）', () => {
+  const host = makeNode('section');
+  const refs = core.mountOverviewSections(host);
+  const page = {
+    ready: true,
+    error: null,
+    usage: '费用 $1.20 · Token 3.4k',
+    metrics: { empty: false, items: [
+      { id: 'running', label: '正在运行', count: 2, titles: ['任务甲', '任务乙'] },
+      { id: 'retrying', label: '等待重试', count: 0, titles: [], emptyReason: '没有等待重试的任务。' },
+      { id: 'doneToday', label: '今日完成', count: 0, titles: [], emptyReason: '今天还没有完成任务。' },
+      { id: 'attention', label: '待调度处理', count: 1, titles: ['失联任务'], emptyReason: '没有等待调度处理的事。' },
+    ] },
+    activity: { empty: true, reason: '暂无最近动态' },
+  };
+  core.renderOverviewSections(refs, page, {
+    state: {
+      totals: { running: 5, queued: 1, retrying: 1, doneToday: 2 },
+      timers: [{ rule: '控制台巡检', about: '半小时后复查', at: '2026-12-02T21:30:00+08:00' }],
+    },
+  });
+  // 计数瓦片：数字来自 totals，标签四类。
+  assert.deepEqual(byAttr(refs.counters, 'data-metric').map(el => textOf(el)), [
+    '5 · 正在运行', '2 · 等待重试', '2 · 今日完成', '1 · 待调度处理',
+  ]);
+  // 四类概览：四组、组内有最近 5 条标题、空组如实空态。
+  const groupBoxes = byAttr(refs.metrics, 'data-metric');
+  assert.equal(groupBoxes.length, 4);
+  assert.match(textOf(groupBoxes[0]), /正在运行[\s\S]*最近 5 条[\s\S]*任务甲[\s\S]*任务乙/);
+  assert.match(textOf(groupBoxes[1]), /没有等待重试的任务。/);
+  assert.match(textOf(groupBoxes[3]), /调度方按契约自行处理，不升级给您/);
+  // 待复查：规则名 / 事项 / 到期时间，与网页 renderTimers 同字段。
+  assert.match(textOf(refs.review), /控制台巡检/);
+  assert.match(textOf(refs.review), /半小时后复查/);
+  assert.match(textOf(refs.review), /12\/02 21:30/); // 与网页 formatTime 同格式（zh-CN 月/日 时:分）
+  assert.doesNotMatch(textOf(refs.review), /没有等待到期的复查/);
+  // 无定时器：区块仍在原位置、如实空态，不隐藏。
+  core.renderOverviewSections(refs, page, { state: { totals: {}, timers: [] } });
+  assert.ok(byAttr(host, 'data-core-section').some(el => el.getAttribute('data-core-section') === 'review'), '待复查区块保留');
+  assert.equal(textOf(refs.review), '没有等待到期的复查。');
 });
