@@ -4,6 +4,10 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createServer } from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { makeRepo, sh } from './helpers-git.mjs';
 import {
   CHECK_WINDOW_MS, MAX_MESSAGE_CHARS, buildCloseoutMessage, checkLedgerGaps, checkMergedWorktrees, checkUnpushedCommits,
@@ -190,4 +194,54 @@ test('催办文案：列机器证据与自检清单，超长截断到会话消�
   assert.match(text, /收口/);
   assert.match(text, /PR #0/);
   assert.match(buildCloseoutMessage(session(), [{ kind: 'unpushed', key: 'main:abc', evidence: 'main 领先上游 1 个提交：abc1234' }]), /git push/);
+});
+
+const SCRIPT = fileURLToPath(new URL('../scripts/session-closeout-scan.mjs', import.meta.url));
+const listen = handler => new Promise(resolve => { const server = createServer(handler); server.listen(0, '127.0.0.1', () => resolve(server)); });
+const readBody = req => new Promise(resolve => { let s = ''; req.on('data', c => { s += c; }); req.on('end', () => resolve(s ? JSON.parse(s) : null)); });
+
+test('CLI：经控制台会话 API 直达唤醒、经中台 /v1/events 投 session.closeout；重复运行不重复催；退出码 0', async () => {
+  const { project } = makeRepo();
+  const sha = commit(project, 'debt.txt');
+  const messages = []; const events = [];
+  let current = session({ cwd: project, busy: true, status: 'running' });
+  const consoleServer = await listen(async (req, res) => {
+    const body = await readBody(req);
+    res.setHeader('content-type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/scheduling-sessions') return res.end(JSON.stringify([current]));
+    const m = req.url.match(/^\/api\/scheduling-sessions\/([^/]+)\/messages$/);
+    if (req.method === 'POST' && m && req.headers['x-console-request'] === '1') { messages.push({ id: decodeURIComponent(m[1]), text: body.text }); return res.end('{}'); }
+    res.statusCode = 404; res.end('{"error":"nope"}');
+  });
+  const hubServer = await listen(async (req, res) => {
+    const body = await readBody(req);
+    if (req.method === 'POST' && req.url === '/v1/events' && req.headers.authorization === 'Bearer src-key') events.push(body);
+    res.setHeader('content-type', 'application/json'); res.end('{}');
+  });
+  const home = mkdtempSync(path.join(tmpdir(), 'closeout-cli-'));
+  writeFileSync(path.join(home, 'config.json'), JSON.stringify({ url: `http://127.0.0.1:${hubServer.address().port}`, owner: 'owner-key', source: { key: 'src-key' } }));
+  const run = () => promisify(execFile)(process.execPath, [SCRIPT, '--console', `http://127.0.0.1:${consoleServer.address().port}`], { env: { ...process.env, AGENT_AUTOLOOP_HOME: home } });
+  try {
+    await run();
+    assert.equal(messages.length, 0, '首轮只建基线');
+    current = session({ cwd: project, updatedAt: '2026-12-02T09:45:00Z' });
+    const out = await run();
+    assert.match(out.stdout, /唤醒 1 个/);
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].id, SID);
+    assert.match(messages[0].text, new RegExp(sha.slice(0, 7)));
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, 'session.closeout');
+    const again = await run();
+    assert.match(again.stdout, /没事可做/);
+    assert.equal(messages.length, 1, '重复运行不重复催');
+  } finally { consoleServer.close(); hubServer.close(); }
+});
+
+test('CLI：控制台不可达只报错不崩，退出码 0（下轮重试）；--console 只接受本机地址', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'closeout-cli-'));
+  writeFileSync(path.join(home, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:9', owner: 'k' }));
+  const out = await promisify(execFile)(process.execPath, [SCRIPT, '--console', 'http://127.0.0.1:9'], { env: { ...process.env, AGENT_AUTOLOOP_HOME: home } });
+  assert.match(out.stderr, /连不上控制台/);
+  await assert.rejects(promisify(execFile)(process.execPath, [SCRIPT, '--console', 'http://example.com'], { env: { ...process.env, AGENT_AUTOLOOP_HOME: home } }), /127\.0\.0\.1/);
 });
