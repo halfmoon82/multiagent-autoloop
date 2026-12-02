@@ -36,8 +36,8 @@ body {
 .brand strong { display: block; font-size: 1.15rem; letter-spacing: 0.01em; }
 .brand small { display: block; color: var(--ink-soft); font-size: 0.85rem; }
 .brand-gem {
-  display: grid; place-items: center; width: 2.5rem; height: 2.5rem; flex: 0 0 auto;
-  border-radius: 0.7rem; background: var(--ink); color: #fff; font-weight: 700; font-size: 1.2rem;
+  display: block; width: 2.5rem; height: 2.5rem; flex: 0 0 auto;
+  border-radius: 0.7rem; object-fit: cover; background: var(--ink);
 }
 .card {
   background: var(--card); border: 1px solid var(--line); border-radius: 0.9rem;

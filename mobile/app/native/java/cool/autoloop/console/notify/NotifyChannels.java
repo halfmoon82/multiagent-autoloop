@@ -19,6 +19,8 @@ import org.json.JSONObject;
 import java.util.HashSet;
 import java.util.Set;
 
+import cool.autoloop.console.R;
+
 /**
  * 通知渠道、桌面角标与去重状态的集中持有者。
  * 2026-12-01 决策（decision-remove-keepalive-20261201 / issue #451）：常驻保活前台服务与
@@ -151,7 +153,7 @@ public final class NotifyChannels {
     String cardId = click != null && click.has("cardId") ? String.valueOf(click.opt("cardId")) : "";
 
     NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, channel)
-        .setSmallIcon(todo || session ? android.R.drawable.stat_notify_chat : android.R.drawable.stat_sys_download_done)
+        .setSmallIcon(R.drawable.ic_stat_autoloop)
         .setContentIntent(openApp(ctx, page, sessionId, cardId))
         .setContentTitle(descriptor.optString("title", "Autoloop 通知"))
         .setContentText(descriptor.optString("body", ""))
@@ -208,7 +210,7 @@ public final class NotifyChannels {
   /** 直复失败：保留同一条通知并改为「直复失败，请重试」，不撤销、不丢草稿入口。 */
   static void postReplyFailure(Context ctx, String cardId) {
     NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL_TODO)
-        .setSmallIcon(android.R.drawable.stat_notify_error)
+        .setSmallIcon(R.drawable.ic_stat_autoloop)
         .setContentTitle("直复失败，请重试")
         .setContentText("回复未送达，请重新选择或输入")
         .setAutoCancel(false);

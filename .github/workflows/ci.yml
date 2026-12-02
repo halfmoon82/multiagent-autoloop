@@ -80,10 +80,13 @@ jobs:
           npm install --no-audit --no-fund
           npx --no-install cap add android
 
-          # 与 build-apk.mjs 相同的合并口径：java 源文件 + gradle 依赖块 + 华为 Maven 仓库。
+          # 与 build-apk.mjs 相同的合并口径：java 源文件 + res 资源 + gradle 依赖块 + 华为 Maven 仓库。
           # 追加成独立的 dependencies / allprojects 块，避免原地改写生成文件。
           mkdir -p android/app/src/main/java
           cp -R native/java/. android/app/src/main/java/
+          # res（通知小图标/启动图标）同样只入库在 native/res/：漏拷会让 R.drawable.* 在 javac 阶段解析不到。
+          mkdir -p android/app/src/main/res
+          cp -R native/res/. android/app/src/main/res/
           cat native/gradle-dependencies.gradle >> android/app/build.gradle
           cat >> android/build.gradle <<'GRADLE'
           allprojects {
