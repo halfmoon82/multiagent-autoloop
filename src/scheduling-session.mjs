@@ -407,7 +407,8 @@ export class SchedulingSessionManager {
     return this.start({ kind: record.kind || 'scheduling', prompt, project: record.project, continuedFrom: record.id, planApproved: record.planApproved === true, platform: record.platform || null });
   }
 
-  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null, workerLaunch = null } = {}) {
+  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false } = {}) {
+    workerSignal?.throwIfAborted();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
     const base = sessionKind === 'design'
@@ -426,6 +427,7 @@ export class SchedulingSessionManager {
       if (this.sessions.size >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
     };
     checkSlot();
+    workerSignal?.throwIfAborted();
     // §6：调度会话从首轮起进入 Hub，绝不派生私有 ACP 进程；normal/design 保持既有 ACP 语义。
     // Hub 路径：护栏/任务说明（base）进本轮资料文件，事件正文只放用户原话，避免 4000 码点预算截掉用户需求。
     if (sessionKind === 'scheduling' && this.hubScheduling) {
@@ -488,6 +490,7 @@ export class SchedulingSessionManager {
       promptTurn: null,
       closed: false,
       knownCalls: new Map(),
+      workerReceiptRepair,
     };
     this.sessions.set(record.id, record);
 
@@ -529,7 +532,10 @@ export class SchedulingSessionManager {
       }
     }).catch(() => {});
 
+    const abortStartup = () => { record.closed = true; this.#destroyRecord(record); };
+    workerSignal?.addEventListener('abort', abortStartup, { once: true });
     try {
+      workerSignal?.throwIfAborted();
       const initialized = await connection.agent.request(methods.agent.initialize, {
         protocolVersion: 1,
         clientCapabilities: {},
@@ -548,7 +554,7 @@ export class SchedulingSessionManager {
       if (use !== 'codex') {
         // Claude Code / WorkBuddy 没有 Codex 的沙箱模式：设计会话 plan（只规划），普通会话 default（每次越权都问）。
         // 越出预授权范围的请求由控制台权限矩阵转成会话内决策卡，不靠平台自己的审批 UI。
-        await this.#applyPlatformMode(record, sessionKind === 'design' && !record.planApproved ? 'plan' : 'default');
+        await this.#applyPlatformMode(record, workerReceiptRepair || (sessionKind === 'design' && !record.planApproved) ? 'plan' : 'default');
         if (launch?.model && use === 'claude') {
           const selected = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: 'model', value: launch.model });
           const current = selected?.configOptions?.find(option => option.id === 'model')?.currentValue;
@@ -563,11 +569,12 @@ export class SchedulingSessionManager {
       } else if (sessionKind === 'design') {
         if (record.planApproved) await this.#applyApprovedDesign(record);
         else await this.#applyDesignGuards(record);
-      } else await this.#applySandboxMode(record, sessionKind === 'normal' ? 'workspace-write' : 'read-only');
+      } else await this.#applySandboxMode(record, sessionKind === 'normal' && !workerReceiptRepair ? 'workspace-write' : 'read-only');
+      workerSignal?.throwIfAborted();
       record.status = 'idle';
 
       this.#pushMessage(record, 'user', text);
-      this.#runTurn(record, text, sessionKind === 'normal' ? [BRANCH_DISCIPLINE_PROMPT] : []);
+      this.#runTurn(record, text, sessionKind === 'normal' && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT] : []);
       return toPublicSession(record);
     } catch (error) {
       record.status = 'error';
@@ -575,6 +582,8 @@ export class SchedulingSessionManager {
       this.#destroyRecord(record);
       const openLabel = { normal: '开启普通会话失败', scheduling: '开启调度会话失败', design: '开启会话失败（设计会话，已按只读 + Plan Mode 要求关闭）' }[sessionKind] || '开启会话失败';
       throw new SchedulingSessionError(`${openLabel}：${record.error}`, { status: 502 });
+    } finally {
+      workerSignal?.removeEventListener('abort', abortStartup);
     }
   }
 
@@ -1074,6 +1083,7 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     let decision;
     try {
       decision = decideByKind({ kind, params, known: record?.knownCalls?.get(params?.toolCall?.toolCallId), workspace: record?.cwd, writableDir: this.writableDir });
+      if (record?.workerReceiptRepair) decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '回执修复不允许调用工具' };
     } catch (error) {
       decision = { allow: false, reason: `裁定异常：${safeMessage(error)}`, optionId: null, toolKind: null, command: '', paths: [], title: '' };
     }

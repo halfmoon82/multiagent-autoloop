@@ -11,7 +11,7 @@ import { readPlatformModelsAsync, applyPlatformModels, sessionLaunch, sessionPla
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
-import { resolveWorkerLaunch } from './console-acp-worker.mjs';
+import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
 import { DEFAULT_MAX_SESSIONS, MAX_SESSIONS_UPPER_BOUND } from './config.mjs';
 import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
 import { discoverGitProjects } from './projects.mjs';
@@ -497,12 +497,17 @@ async function handleApi(config, req, res, url) {
       throw error;
     }
   }
-  if (req.method === 'POST' && url.pathname === '/api/worker-sessions') {
+  const workerAction = url.pathname.match(/^\/api\/worker-sessions\/([^/]+)\/(cancel|finish)$/);
+  if (req.method === 'POST' && (url.pathname === '/api/worker-sessions' || workerAction)) {
     // Workers are local processes, never a mobile/public proxy entry. Keep the normal Host/Origin/write checks above.
     if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) || !/^127\.0\.0\.1(?::\d+)?$/.test(req.headers.host || '') || req.headers['x-forwarded-for'] || req.headers['x-forwarded-host']) throw new RequestError(403, 'worker sessions require direct loopback access');
-    let target;
-    try { target = resolveWorkerLaunch(config, body); } catch (error) { throw new RequestError(400, error.message); }
-    return jsonResponse(res, 201, await config.schedulingSessions.start({ kind: 'normal', project: target.project, prompt: body.prompt, workerLaunch: target.launch }));
+    try {
+      if (workerAction) return jsonResponse(res, 200, await config.workerRequests[workerAction[2]](decodeURIComponent(workerAction[1])));
+      return jsonResponse(res, 201, await config.workerRequests.start(config, body));
+    } catch (error) {
+      if (error instanceof SchedulingSessionError) throw error;
+      throw new RequestError(400, error.message);
+    }
   }
   if (req.method === 'POST' && url.pathname === '/api/scheduling-sessions') {
     const project = String(body.project || '');
@@ -661,7 +666,7 @@ export function createConsoleServer(config, schedulingSessions) {
   const cardDelegateStore = config.cardDelegateStore || createCardDelegateStore({ file: config.root ? path.join(config.root, 'card-delegates.json') : null });
   const deviceAuth = config.deviceAuth || createDeviceStore({ file: config.root ? path.join(config.root, 'device-auth.json') : null });
   const whisperTranscriber = config.whisperTranscriber || createWhisperTranscriber(config.whisper || {});
-  config = { ...config, whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config) };
+  config = { ...config, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config) };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const host = req.headers.host?.split(':')[0]?.toLowerCase();
