@@ -22,7 +22,7 @@ const rawRules = {
   agents: {
     codex: { name: 'Codex', worker: 'w', use: 'codex', access: 'read' },
     'liuxue-heal': { name: '留学辅导自愈', worker: 'w', use: 'codex', access: 'full' },
-    workbuddy: { name: 'WorkBuddy AI', worker: 'w', use: 'acp', command: ['/bin/wb.sh', '--acp'], access: 'full' },
+    workbuddy: { name: 'WorkBuddy AI', worker: 'w', use: 'acp', command: ['/bin/wb.sh', '--acp', '--permission-mode', 'plan'], access: 'read', model: 'hy4-preview' },
     claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'full', model: 'claude-sonnet-5-5' },
     'codex-full': { name: 'Codex 可写调度', worker: 'w', use: 'codex', access: 'full' },
     gemini: { name: 'Gemini CLI', worker: 'w', use: 'gemini', access: 'full' },
@@ -36,7 +36,11 @@ const rawRules = {
   elsewhere: [],
 };
 writeFileSync(rulesFile, JSON.stringify(rawRules, null, 2));
-const catalog = { acp: () => ['hy4flash-free', 'hy4std', 'deepseek-v4-pro'], codex: () => ['deepseek-v4.1-flash', 'kimi-for-coding', 'k3.1-pro'], claude: () => ['haiku', 'sonnet', 'opus'] };
+const catalog = {
+  acp: () => [{ id: 'hy3', label: 'Hy3', credits: 'x0.00' }, { id: 'hy4-preview', label: 'Hy4 Preview', credits: 'x0.29' }],
+  codex: () => ['deepseek-v4.1-flash', 'kimi-for-coding', 'k3.1-pro'],
+  claude: () => [{ id: 'haiku', label: 'Haiku5.5' }, { id: 'sonnet', label: 'Sonnet5.5' }, { id: 'opus', label: 'Opus5.5' }, { id: 'claude-sonnet-5-5', label: 'Sonnet5.5 exact' }],
+};
 const snapshot = { seq: 1, totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 }, spending: { today: { rounds: 0, tokens: 0, cost: 0, missingCost: 0 } }, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [], hasMore: false };
 const hub = await fakeHub((req, res) => json(res, req.url.startsWith('/v1/state') ? snapshot : {}));
 const sessions = { async list() { return []; }, async listArchived() { return []; }, async restoreFromHub() {}, dispose() {} };
@@ -61,11 +65,29 @@ try {
   assert.equal(await page.locator('tr[data-platform="gemini"] input').count(), 3, 'Gemini 读不到模型清单 → 三档手填');
   // 首次进入：开关显示真实状态（关闭），表中预填建议值
   await page.locator('.pill.off', { hasText: '已关闭' }).waitFor();
-  assert.equal(await page.getByLabel('WorkBuddy AI 便宜档').inputValue(), 'hy4flash-free');
+  assert.equal(await page.getByLabel('WorkBuddy AI 便宜档').inputValue(), 'hy3');
   assert.equal(await page.getByLabel('Claude Code 高档').inputValue(), 'opus');
   assert.equal(await page.getByLabel('Codex 中档').inputValue(), 'kimi-for-coding');
   assert.equal(await page.getByLabel('Claude Code 中档').inputValue(), 'claude-sonnet-5-5');
   assert.equal(await page.getByText('（不可用）').count(), 0, '预填值都必须是可选项');
+  const buddyChoices = await page.getByLabel('WorkBuddy AI 便宜档').locator('option').evaluateAll(nodes => nodes.map(n => n.textContent));
+  assert.ok(buddyChoices.some(text => text.includes('Hy4 Preview') && text.includes('x0.29')));
+  assert.ok(buddyChoices.some(text => text.includes('Hy3') && text.includes('x0.00')));
+  assert.equal(buddyChoices.some(text => /hy4flash-free|免费/.test(text)), false);
+  await page.getByLabel('Claude Code 中档').selectOption('sonnet');
+  assert.equal(await page.getByLabel('Claude Code 中档').inputValue(), 'sonnet');
+  assert.match(await page.getByLabel('Claude Code 中档').locator('option:checked').textContent(), /Sonnet5.5/);
+  await page.getByLabel('Claude Code 中档').selectOption('claude-sonnet-5-5');
+  for (const label of ['开发主平台', '调度会话主平台', '设计会话平台', '普通会话平台']) {
+    const options = await page.getByLabel(label, { exact: true }).locator('option').evaluateAll(nodes => nodes.map(n => ({ value: n.value, text: n.textContent, disabled: n.disabled })));
+    assert.ok(options.some(o => o.value === 'workbuddy' && o.disabled && /只读/.test(o.text)), label);
+  }
+  await page.getByLabel('开发主平台', { exact: true }).selectOption('codex-full');
+  await page.getByLabel('WorkBuddy AI 中档').selectOption('');
+  const incomplete = await page.getByLabel('审阅主平台', { exact: true }).locator('option').evaluateAll(nodes => nodes.map(n => ({ value: n.value, text: n.textContent, disabled: n.disabled })));
+  assert.ok(incomplete.some(o => o.value === 'workbuddy' && o.disabled && /三档/.test(o.text)));
+  await page.getByLabel('WorkBuddy AI 中档').selectOption('hy4-preview');
+  await page.getByLabel('审阅主平台', { exact: true }).selectOption('workbuddy');
 
   // 未能核实 CLI 登录态或 ACP 握手的平台不得作为可用选择
   const designOptions = await page.getByLabel('设计会话平台').locator('option').evaluateAll(nodes => nodes.map(n => ({ text: n.textContent, disabled: n.disabled, selected: n.selected })));
@@ -94,8 +116,11 @@ try {
   await page.getByText(/^最近保存：/).waitFor();
   const saved = JSON.parse(readFileSync(rulesFile, 'utf8'));
   assert.equal(saved.agents['claude-tier-heavy'].model, 'opus');
-  assert.deepEqual(saved.agents['workbuddy-tier-light'].command, ['/bin/wb.sh', '--acp', '--model', 'hy4flash-free']);
-  assert.equal(saved.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'workbuddy-tier-light');
+  assert.equal(saved.agents['claude-tier-standard'].model, 'claude-sonnet-5-5');
+  assert.deepEqual(saved.agents['workbuddy-tier-light'].command, ['/bin/wb.sh', '--acp', '--permission-mode', 'plan', '--model', 'hy3']);
+  assert.equal(saved.agents['workbuddy-tier-standard'].access, 'read');
+  assert.equal(saved.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'codex-full-tier-light');
+  assert.equal(saved.rules.find(r => r.when.types?.includes('dag.auto.review.standard')).to, 'workbuddy-tier-standard');
   assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full-tier-heavy');
   assert.ok(readdirSync(root).some(f => /^rules\.json\.bak-.*platform-models$/.test(f)));
   // 已保存后，没配三档的 Gemini 标「新发现」

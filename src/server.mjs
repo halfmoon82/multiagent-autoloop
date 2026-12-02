@@ -284,7 +284,7 @@ async function handleApi(config, req, res, url) {
     let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
     return jsonResponse(res, 200, await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy }));
   }
-  if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config) });
+  if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config, config.platformCatalog ? { catalog: config.platformCatalog } : {}) });
   if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') return jsonResponse(res, 200, await config.schedulingSessions.list());
   if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, {
     maxSessions: config.schedulingSessions?.maxSessions ?? config.maxSessions ?? DEFAULT_MAX_SESSIONS,

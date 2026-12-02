@@ -418,9 +418,9 @@ test('旧版保存过的设置（每个执行者一行、项目专用执行者�
 });
 
 test('建议值：按平台可选模型由便宜到贵挑三档，挑不到就用平台默认模型', () => {
-  const platforms = discoverPlatforms(baseRules(), { catalog });
+  const platforms = discoverPlatforms(baseRules(), { catalog: { ...catalog, acp: () => ['hy3', 'hy4std', 'deepseek-v4-pro'] } });
   const s = suggestedSettings(platforms);
-  assert.deepEqual(s.platforms.workbuddy, { light: 'hy4flash-free', standard: 'hy4std', heavy: 'deepseek-v4-pro' });
+  assert.deepEqual(s.platforms.workbuddy, { light: 'hy3', standard: 'hy4std', heavy: 'deepseek-v4-pro' });
   assert.deepEqual(s.platforms.claude, { light: 'haiku', standard: 'claude-sonnet-5-5', heavy: 'opus' });
   assert.equal(s.sessions.design.tier, 'light');
 });

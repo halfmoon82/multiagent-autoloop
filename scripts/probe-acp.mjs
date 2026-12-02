@@ -2,18 +2,21 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 const PROTOCOL_VERSION = 1;
-const TIMEOUT_MS = 5000;
-let command;
-try { command = JSON.parse(readFileSync(0, 'utf8')); } catch { process.exit(0); }
+let input;
+try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { process.exit(0); }
+const command = Array.isArray(input) ? input : input?.command;
+const metadata = !Array.isArray(input) && input?.metadata === true;
+const TIMEOUT_MS = Math.min(5000, Math.max(100, Number(input?.timeoutMs) || 5000));
 if (!Array.isArray(command) || !command.length) process.exit(0);
 
 const child = spawn(command[0], command.slice(1), { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: process.platform !== 'win32' });
 let buffer = '';
 let settled = false;
+let verified = false;
 const signalGroup = signal => {
   try { process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch {} }
 };
-const finish = async sessionAdapter => {
+const finish = async (sessionAdapter, session = null) => {
   if (settled) return;
   settled = true;
   clearTimeout(timer);
@@ -38,29 +41,39 @@ const finish = async sessionAdapter => {
       child.once('exit', () => { clearTimeout(limit); resolve(); });
     });
   }
-  process.stdout.write(JSON.stringify({ sessionAdapter }), () => process.exit(0));
+  process.stdout.write(JSON.stringify({ sessionAdapter, ...(metadata ? { session } : {}) }), () => process.exit(0));
 };
-const timer = setTimeout(() => finish('unknown'), TIMEOUT_MS);
-process.once('SIGTERM', () => finish('unknown'));
-child.once('error', () => finish('unknown'));
-child.once('exit', () => finish('unknown'));
+const incomplete = () => finish(verified ? 'verified-acp' : 'unknown');
+const timer = setTimeout(incomplete, TIMEOUT_MS);
+process.once('SIGTERM', incomplete);
+child.once('error', incomplete);
+child.once('exit', incomplete);
 child.stdout.setEncoding('utf8');
 child.stdout.on('data', chunk => {
   buffer += chunk;
-  if (buffer.length > 128 * 1024) return void finish('unknown');
+  if (buffer.length > 128 * 1024) return void incomplete();
   const lines = buffer.split(/\r?\n/);
   buffer = lines.pop() || '';
   for (const line of lines) {
     try {
       const response = JSON.parse(line);
-      if (response.id !== 1) continue;
-      finish(response.jsonrpc === '2.0' && !response.error && response.result?.protocolVersion === PROTOCOL_VERSION ? 'verified-acp' : 'unknown');
-      return;
+      if (input?.format === 'claude-sdk') {
+        if (Array.isArray(response.sdkModels)) return void finish('unknown', { sdkModels: response.sdkModels });
+        continue;
+      }
+      if (response.jsonrpc !== '2.0') continue;
+      if (response.id === 1) {
+        verified = !response.error && response.result?.protocolVersion === PROTOCOL_VERSION;
+        if (!verified || !metadata) return void incomplete();
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: input.cwd || process.cwd(), mcpServers: [] } }) + '\n');
+      } else if (response.id === 2 && metadata && verified) {
+        return void finish('verified-acp', response.error ? null : response.result);
+      }
     } catch { /* Ignore non-protocol output. */ }
   }
 });
-child.stdin.on('error', () => finish('unknown'));
-child.stdin.write(JSON.stringify({
+child.stdin.on('error', incomplete);
+if (input?.format !== 'claude-sdk') child.stdin.write(JSON.stringify({
   jsonrpc: '2.0', id: 1, method: 'initialize',
   params: { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {}, clientInfo: { name: 'agent-autoloop-console', version: '1.0.0' } },
 }) + '\n');

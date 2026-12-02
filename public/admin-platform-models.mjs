@@ -2,6 +2,8 @@
 // 只经 /api/admin/platform-models 读写；所有上游文本走 textContent（el()），不拼 HTML。
 import { el } from './views.mjs';
 import { formatModel } from './format.mjs';
+import { assignmentReason, modelChoiceOptions } from '../mobile/src/core/admin.mjs';
+export { assignmentReason };
 
 const TIERS = [['light', '便宜档'], ['standard', '中档'], ['heavy', '高档']];
 const TIER_LABEL = Object.fromEntries(TIERS);
@@ -14,7 +16,6 @@ const ROLE_ROWS = [
 ];
 
 const clone = value => JSON.parse(JSON.stringify(value));
-const complete = tiers => Boolean(tiers && TIERS.every(([tier]) => String(tiers[tier] || '').trim()));
 
 export function initialDraft(data) {
   const saved = Boolean(data.lastSaved);
@@ -93,32 +94,28 @@ export function initAdmin({ api, toast }) {
       const auth = { authenticated: '已登录', unauthenticated: '未登录', unsupported: '不支持核验', unknown: '无法核实' }[platform.authStatus] || '无法核实';
       const isNew = Boolean(data.lastSaved) && !platform.tiers;
       if (isNew) name.append(document.createTextNode(' '), el('span', 'pill on', '新发现'));
-      name.append(el('small', '', `平台状态：${availability} · 登录：${auth} · 默认：${formatModel(platform.defaultModel || '未配置')}${platform.models ? ` · ${platform.models.length} 个精确 ID` : ' · 清单暂不可用'}`));
+      name.append(el('small', '', `平台状态：${availability} · 登录：${auth} · 默认：${formatModel(platform.defaultModel || '未配置')}${platform.models ? ` · ${platform.models.length} 个模型 ID` : ' · 清单暂不可用'}`));
       if (platform.unavailableReason) name.append(el('small', 'dim', platform.unavailableReason));
       nameCell.append(name); tr.append(nameCell);
       for (const [tier, label] of TIERS) {
         const td = el('td'); const value = draft.platforms[platform.id]?.[tier] || '';
         const setValue = next => change(d => { d.platforms[platform.id] = { ...(d.platforms[platform.id] || {}), [tier]: next }; });
-        if (platform.models) td.append(select([['', '未配置'], ...platform.models.map(m => [m, m])], value, { label: `${platform.name} ${label}`, onChange: setValue }));
+        if (platform.models && platform.modelStatus !== 'catalog-unavailable') td.append(select([['', '未配置'], ...modelChoiceOptions(platform)], value, { label: `${platform.name} ${label}`, onChange: setValue }));
         else {
           const input = el('input'); input.value = value; input.placeholder = '未配置 = 平台默认'; input.setAttribute('aria-label', `${platform.name} ${label}`);
           input.addEventListener('change', () => setValue(input.value.trim())); td.append(input);
         }
-        if (value === 'hy4flash-free') td.append(document.createTextNode(' '), el('span', 'pill free', '免费'));
         tr.append(td);
       }
       body.append(tr);
     }
     table.append(body); panel.append(table);
-    panel.append(el('p', 'subtle admin-foot', '新平台在三档配好之前，只用它自己的默认模型；配好后才会出现在下方「工作分配」的可选平台里。'));
     return panel;
   }
 
   function rolesPanel() {
     const panel = el('section', 'panel');
     panel.append(heading('工作分配', '主平台被频限拦住时自动切备用平台，档位不变'));
-    const configured = data.platforms.filter(p => complete(draft.platforms[p.id]));
-    const options = configured.map(p => [p.id, p.name]);
     const table = el('table', 'admin-grid'); const head = el('tr');
     for (const text of ['工作类型', '主平台', '备用平台', '档位']) head.append(el('th', '', text));
     table.append(el('thead')); table.tHead.append(head);
@@ -133,15 +130,15 @@ export function initAdmin({ api, toast }) {
       }
       nameCell.append(name); tr.append(nameCell);
       if (row.session) {
-        const sessionOptions = data.platforms.map(p => [p.id, p.sessionCapable ? `${p.name}（${p.availability === 'available' ? '可用' : p.availability === 'unavailable' ? '未安装' : p.availability === 'unauthenticated' ? '未登录' : '状态未知'}）` : `${p.name}（${p.unavailableReason || '未接入'}）`]);
-        const disabled = new Set(data.platforms.filter(p => !p.sessionCapable || p.availability !== 'available' || !complete(draft.platforms[p.id])).map(p => p.id));
+        const sessionOptions = data.platforms.map(p => { const reason = assignmentReason(p, row.key, draft); return [p.id, reason ? `${p.name}（${reason}）` : p.name]; });
+        const disabled = new Set(data.platforms.filter(p => assignmentReason(p, row.key, draft)).map(p => p.id));
         const cell = el('td'); cell.append(select(sessionOptions, draft.sessions[row.key].platform, { label: `${row.title}平台`, disabledValues: disabled, onChange: v => change(d => { d.sessions[row.key].platform = v; }) }));
         tr.append(cell, el('td', 'dim', '不适用：会话中途不换平台'));
       } else {
         for (const side of ['primary', 'fallback']) {
-          // 开发与调度会话需要写权限：只读执行者不出现在可选项里（审阅可以只读）。
-          const roleOptions = ['dev', 'coord'].includes(row.key) ? configured.filter(p => p.access !== 'read').map(p => [p.id, p.name]) : options;
-          const cell = el('td'); cell.append(select(roleOptions, draft.roles[row.key][side], { label: `${row.title}${side === 'primary' ? '主平台' : '备用平台'}`, onChange: v => change(d => { d.roles[row.key][side] = v; }) }));
+          const roleOptions = data.platforms.map(p => { const reason = assignmentReason(p, row.key, draft); return [p.id, reason ? `${p.name}（${reason}）` : p.name]; });
+          const disabledValues = new Set(data.platforms.filter(p => assignmentReason(p, row.key, draft)).map(p => p.id));
+          const cell = el('td'); cell.append(select(roleOptions, draft.roles[row.key][side], { label: `${row.title}${side === 'primary' ? '主平台' : '备用平台'}`, disabledValues, onChange: v => change(d => { d.roles[row.key][side] = v; }) }));
           tr.append(cell);
         }
       }

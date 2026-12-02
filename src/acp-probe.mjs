@@ -2,7 +2,37 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../scripts/probe-acp.mjs', import.meta.url));
+const claudeScript = fileURLToPath(new URL('../scripts/probe-claude-models.mjs', import.meta.url));
 const inFlight = new Map();
+const metadataCache = new Map();
+
+export const probeClaudeModels = (executable, options = {}) => probeAcpMetadata(
+  [process.execPath, claudeScript, executable], { ...options, format: 'claude-sdk' });
+
+export function probeAcpMetadata(command, { cwd = process.cwd(), timeoutMs = 5000, claudeExecutable, format = 'acp' } = {}) {
+  if (!Array.isArray(command) || !command.length) return Promise.resolve({ sessionAdapter: 'unknown', session: null });
+  const key = JSON.stringify({ command, cwd, timeoutMs, claudeExecutable, format, home: process.env.HOME, path: process.env.PATH });
+  const hit = metadataCache.get(key);
+  if (hit && Date.now() - hit.at < hit.ttl) return hit.result;
+  const entry = { at: Date.now(), ttl: 30_000 };
+  const result = new Promise(resolve => {
+    const child = execFile(process.execPath, [script], {
+      encoding: 'utf8', timeout: Math.min(timeoutMs, 5000) + 1000, killSignal: 'SIGTERM',
+      maxBuffer: 256 * 1024, windowsHide: true, cwd,
+      env: claudeExecutable ? { ...process.env, CLAUDE_CODE_EXECUTABLE: claudeExecutable } : process.env,
+    }, (error, stdout) => {
+      if (error) return resolve({ sessionAdapter: 'unknown', session: null });
+      try { const value = JSON.parse(stdout); if (value.session) entry.ttl = 600_000; resolve(value); }
+      catch { resolve({ sessionAdapter: 'unknown', session: null }); }
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({ command, cwd, timeoutMs, metadata: true, format }));
+  });
+  entry.result = result;
+  metadataCache.set(key, entry);
+  if (metadataCache.size > 64) metadataCache.delete(metadataCache.keys().next().value);
+  return result;
+}
 
 export function probeAcp(command) {
   if (!Array.isArray(command) || !command.length) return Promise.resolve('unknown');

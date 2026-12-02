@@ -38,7 +38,7 @@ test('ACP keeps input open until an asynchronous SDK initialize response arrives
   assert.equal(await probe([process.execPath, '--input-type=module', '-e', code]), 'verified-acp');
 });
 
-for (const mode of ['success', 'timeout']) {
+for (const mode of ['success', 'timeout', 'metadata-success', 'metadata-timeout']) {
   test(`ACP ${mode} cleans a signal-resistant adapter and its descendants`, { skip: process.platform === 'win32' }, async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'acp-lifecycle-'));
     const pidFile = path.join(root, 'pids.json');
@@ -48,9 +48,14 @@ for (const mode of ['success', 'timeout']) {
         const descendant = spawn(process.execPath, ['-e', 'process.on("SIGTERM",()=>{}); setInterval(()=>{},1000)'], { stdio: 'ignore' });
         process.on('SIGTERM', () => {});
         require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify([process.pid, descendant.pid]));
-        process.stdin.on('data', () => { ${mode === 'success' ? `setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }) + '\\n'), 100);` : ''} });
+        process.stdin.on('data', chunk => {
+          const req = JSON.parse(chunk);
+          ${mode === 'success' || mode.startsWith('metadata-') ? `if (req.id === 1) setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }) + '\\n'), 100);` : ''}
+          ${mode === 'metadata-success' ? `if (req.id === 2) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { models: { availableModels: [] } } }) + '\\n');` : ''}
+        });
         setInterval(() => {}, 1000);`;
-      assert.equal(await probe([process.execPath, '-e', code]), mode === 'success' ? 'verified-acp' : 'unknown');
+      const command = [process.execPath, '-e', code];
+      assert.equal(await probe(mode.startsWith('metadata-') ? { command, metadata: true } : command), mode === 'timeout' ? 'unknown' : 'verified-acp');
       pids = JSON.parse(readFileSync(pidFile, 'utf8'));
       for (let i = 0; i < 40 && pids.some(alive); i++) await delay(25);
       assert.deepEqual(pids.map(alive), [false, false]);

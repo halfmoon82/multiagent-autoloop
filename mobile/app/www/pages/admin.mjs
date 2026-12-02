@@ -176,7 +176,7 @@ async function loadPlatform(ctx, model, host) {
         const value = draft.platforms[platform.id]?.[tier] || '';
         const setValue = next => change(d => { d.platforms[platform.id] = { ...(d.platforms[platform.id] || {}), [tier]: next }; });
         let control;
-        if (platform.models) control = select([['', '未配置'], ...platform.models.map(m => [m, m])], value, `${platform.name} ${label}`, setValue);
+        if (platform.models && platform.modelStatus !== 'catalog-unavailable') control = select([['', '未配置'], ...model.modelChoiceOptions(platform)], value, `${platform.name} ${label}`, setValue);
         else {
           control = el('input');
           control.value = value;
@@ -188,25 +188,24 @@ async function loadPlatform(ctx, model, host) {
       }
       plat.append(box);
     }
-    plat.append(el('p', 'hint', '新平台在三档配好之前，只用它自己的默认模型；配好后才会出现在下方「工作分配」的可选平台里。'));
     nodes.push(plat);
 
     const roles = el('section', 'card');
     roles.append(el('h3', '', '工作分配'), el('p', 'hint', '主平台被频限拦住时自动切备用平台，档位不变'));
-    const configured = page.platforms.filter(p => model.tiersComplete(draft.platforms[p.id]));
     for (const row of model.ADMIN_ROLE_ROWS) {
       const box = el('div', 'core-card');
       box.dataset.role = row.key;
       box.append(el('strong', '', row.title), el('p', 'core-meta', row.hint));
       if (row.session) {
-        const options = page.platforms.map(p => [p.id, p.sessionCapable ? p.name : `${p.name}（未接入）`]);
-        const disabled = new Set(page.platforms.filter(p => !p.sessionCapable || !model.tiersComplete(draft.platforms[p.id])).map(p => p.id));
+        const options = page.platforms.map(p => { const reason = model.assignmentReason(p, row.key, draft); return [p.id, reason ? `${p.name}（${reason}）` : p.name]; });
+        const disabled = new Set(page.platforms.filter(p => model.assignmentReason(p, row.key, draft)).map(p => p.id));
         box.append(field('平台', select(options, draft.sessions[row.key]?.platform, `${row.title}平台`, v => change(d => { d.sessions[row.key].platform = v; }), disabled)));
         box.append(el('p', 'hint', '不适用：会话中途不换平台'));
       } else {
         for (const side of ['primary', 'fallback']) {
-          const pool = ['dev', 'coord'].includes(row.key) ? configured.filter(p => p.access !== 'read') : configured;
-          box.append(field(side === 'primary' ? '主平台' : '备用平台', select(pool.map(p => [p.id, p.name]), draft.roles[row.key]?.[side], `${row.title}${side === 'primary' ? '主平台' : '备用平台'}`, v => change(d => { d.roles[row.key][side] = v; }))));
+          const options = page.platforms.map(p => { const reason = model.assignmentReason(p, row.key, draft); return [p.id, reason ? `${p.name}（${reason}）` : p.name]; });
+          const disabled = new Set(page.platforms.filter(p => model.assignmentReason(p, row.key, draft)).map(p => p.id));
+          box.append(field(side === 'primary' ? '主平台' : '备用平台', select(options, draft.roles[row.key]?.[side], `${row.title}${side === 'primary' ? '主平台' : '备用平台'}`, v => change(d => { d.roles[row.key][side] = v; }), disabled)));
         }
       }
       if (row.auto) box.append(el('span', 'core-status', row.auto));

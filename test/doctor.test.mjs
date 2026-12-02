@@ -110,11 +110,11 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
     let report = await check();
     let checks = byId(report);
     assert.equal(checks['selected-platform-codex'].status, 'pass');
-    assert.equal(checks['selected-platform-claude'].status, 'pass');
+    assert.equal(checks['selected-platform-claude'].status, 'pending', 'authentication alone cannot confirm the missing independent model catalog');
     for (const id of ['gemini', 'opencode', 'qwen', 'codebuddy']) assert.equal(checks[`selected-platform-${id}`].status, 'pending', id);
     assert.equal(report.exitCode, 1, 'unknown authentication prevents a complete installation report');
     writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: 'codex-exact' }, { id: 'claude', model: 'sonnet' }] }));
-    assert.equal((await check()).exitCode, 0);
+    assert.equal((await check()).exitCode, 1, 'Claude metadata is unavailable even when native authentication succeeds');
     writeCli('codex-wrapper', 'printf "Not logged in\\n" >&2\nexit 1');
     writeCli('claude-wrapper', 'printf \'{"loggedIn":false}\\n\'\nexit 1');
     checks = byId(await check());
@@ -218,7 +218,11 @@ for (const scenario of [
       });
       assert.equal(byId(report)['selected-platform-claude'].status, scenario.want, formatReport(report));
       assert.equal(report.exitCode, scenario.want === 'pass' ? 0 : 1);
-      if (!scenario.exactCatalog) assert.equal(readFileSync(path.join(home, 'cli-calls'), 'utf8'), 'auth status --json\n');
+      if (!scenario.exactCatalog) {
+        const calls = readFileSync(path.join(home, 'cli-calls'), 'utf8').trim().split('\n');
+        assert.ok(calls.includes('auth status --json'));
+        assert.ok(calls.every(call => call === 'auth status --json' || call.includes('--input-format stream-json')), 'only authentication and bounded metadata sessions may invoke the CLI');
+      }
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
 }

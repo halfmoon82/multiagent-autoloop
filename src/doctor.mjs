@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbeAsync, readPlatformModels } from './platform-models.mjs';
+import { discoverModelCatalog } from './model-catalog.mjs';
 
 export const UPSTREAM_URL = 'https://github.com/KKKKhazix/agent-autoloop';
 export const MIN_NODE_MAJOR = 24;
@@ -81,11 +82,10 @@ function checkRules(home) {
 async function defaultPlatformProbe(id, { entry, agent, selected }) {
   const { executable, authStatus, sessionAdapter } = await defaultProbeAsync({ ...agent, command: agent.command || [entry.executable] });
   let models = null;
-  try { models = defaultCatalog[agent.use]?.(agent) || null; } catch { /* Missing catalog remains unverified. */ }
+  try { models = agent.use === 'codex' ? defaultCatalog.codex(agent) : (await discoverModelCatalog(agent))?.map(item => item.id) || null; } catch { /* Missing catalog remains unverified. */ }
   const configuredModel = defaultModelOf(agent);
   const adapter = entry.adapter === 'none' ? 'unsupported' : sessionAdapter;
-  // Claude's static aliases are a partial catalog, not evidence against exact version IDs.
-  return { executable, authStatus, adapter, models, modelCatalogComplete: agent.use !== 'claude', configuredModel, selected };
+  return { executable, authStatus, adapter, models, modelCatalogComplete: agent.use === 'codex', configuredModel, selected };
 }
 
 async function checkSelectedPlatforms(home, options) {
