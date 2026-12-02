@@ -52,6 +52,37 @@ test('网页消息路由透传 attachments（D-03：前端发了不能被丢弃�
   } finally { await close(server); }
 });
 
+test('网页消息路由放宽请求体上限到 20MB（与 App session-message 同口径），其余写路由仍 64KB', async () => {
+  const sendCalls = [];
+  const manager = {
+    async send(id, text, options = {}) { sendCalls.push({ id, text, options }); return { id, status: 'idle', statusText: '待命', messages: [], queuedCount: 0 }; },
+  };
+  const root = mkdtempSync(path.join(tmpdir(), 'web-composer-root-'));
+  const projectRoot = mkdtempSync(path.join(tmpdir(), 'web-composer-projects-'));
+  mkdirSync(path.join(projectRoot, 'demo', '.git'), { recursive: true });
+  const rulesFile = path.join(projectRoot, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [], elsewhere: [] }));
+  const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:1', ownerKey: 'k', host: '127.0.0.1', root, projectRoots: [projectRoot], rulesFile }, manager);
+  const url = await listen(server);
+  try {
+    // ≥1MB 真实附件走网页路由：base64 膨胀后远超旧 64KB 上限，必须放行（普通截图几百 KB，一发就失败的 P1）。
+    const bigBase64 = Buffer.alloc(1024 * 1024 + 1, 7).toString('base64');
+    const big = await fetch(`${url}/api/scheduling-sessions/s1/messages`, {
+      method: 'POST', headers: writeHeaders,
+      body: JSON.stringify({ text: '大截图', attachments: [{ name: 'big.png', type: 'image/png', size: 1024 * 1024 + 1, dataBase64: bigBase64 }] }),
+    });
+    assert.equal(big.status, 200, '≥1MB 附件必须能通过网页消息路由（旧 64KB 上限会 413 拒掉普通截图）');
+    assert.equal(sendCalls.length, 1);
+    assert.equal(sendCalls[0].options.attachments[0].dataBase64.length, bigBase64.length, '附件必须原样透传，不得截断');
+
+    // 其余写路由仍保持 64KB 上限，放宽不外溢。
+    const otherRoute = await fetch(`${url}/api/scheduling-sessions`, {
+      method: 'POST', headers: writeHeaders, body: JSON.stringify({ project: 'x'.repeat(70 * 1024) }),
+    });
+    assert.equal(otherRoute.status, 413, '非消息写路由仍必须拒绝超过 64KB 的请求体');
+  } finally { await close(server); }
+});
+
 test('网页附件口径与 App 一致：accept 列表、≤4 个、单个 5MB 客户端预检（服务端仍为唯一权威）', () => {
   const app = read('mobile/app/www/pages/sessions.mjs');
   const views = read('public/views.mjs');

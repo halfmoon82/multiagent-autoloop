@@ -193,9 +193,9 @@ function requireMobileDevice(req, config) {
   if (!device) throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
   return device;
 }
-async function readJson(req) {
+async function readJson(req, limit = 65536) {
   let size = 0; const chunks = [];
-  for await (const chunk of req) { size += chunk.length; if (size > 65536) throw new RequestError(413, '请求内容过大'); chunks.push(chunk); }
+  for await (const chunk of req) { size += chunk.length; if (size > limit) throw new RequestError(413, '请求内容过大'); chunks.push(chunk); }
   if (!size) return {};
   try { const value = JSON.parse(Buffer.concat(chunks).toString('utf8')); if (!value || Array.isArray(value) || typeof value !== 'object') throw new Error(); return value; }
   catch { throw new RequestError(400, '请求内容不是有效的 JSON 对象'); }
@@ -474,7 +474,11 @@ async function handleApi(config, req, res, url) {
     throw new RequestError(404, '没有这个控制台地址');
   }
   if (!['POST', 'PUT', 'DELETE'].includes(req.method)) return false;
-  checkWrite(req, config.publicHost); const body = await readJson(req);
+  checkWrite(req, config.publicHost);
+  // 网页会话消息可带 base64 附件（客户端预检单个 5MB，base64 膨胀约 4/3），与 App 端
+  // session-message（mobile-write.mjs）同口径放宽到 20MB；其余写路由仍为 64KB。
+  const messageBody = req.method === 'POST' && /^\/api\/scheduling-sessions\/[^/]+\/messages$/.test(url.pathname);
+  const body = await readJson(req, messageBody ? 20 * 1024 * 1024 : 65536);
   const continueMatch = req.method === 'POST' ? url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/continue$/) : null;
   if (continueMatch) {
     const id = decodeURIComponent(continueMatch[1]);
