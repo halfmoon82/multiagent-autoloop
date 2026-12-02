@@ -193,9 +193,9 @@ function requireMobileDevice(req, config) {
   if (!device) throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
   return device;
 }
-async function readJson(req) {
+async function readJson(req, limit = 65536) {
   let size = 0; const chunks = [];
-  for await (const chunk of req) { size += chunk.length; if (size > 65536) throw new RequestError(413, '请求内容过大'); chunks.push(chunk); }
+  for await (const chunk of req) { size += chunk.length; if (size > limit) throw new RequestError(413, '请求内容过大'); chunks.push(chunk); }
   if (!size) return {};
   try { const value = JSON.parse(Buffer.concat(chunks).toString('utf8')); if (!value || Array.isArray(value) || typeof value !== 'object') throw new Error(); return value; }
   catch { throw new RequestError(400, '请求内容不是有效的 JSON 对象'); }
@@ -488,7 +488,11 @@ async function handleApi(config, req, res, url) {
     throw new RequestError(404, '没有这个控制台地址');
   }
   if (!['POST', 'PUT', 'DELETE'].includes(req.method)) return false;
-  checkWrite(req, config.publicHost); const body = await readJson(req);
+  checkWrite(req, config.publicHost);
+  // 网页会话消息可带 base64 附件（客户端预检单个 5MB，base64 膨胀约 4/3），与 App 端
+  // session-message（mobile-write.mjs）同口径放宽到 20MB；其余写路由仍为 64KB。
+  const messageBody = req.method === 'POST' && /^\/api\/scheduling-sessions\/[^/]+\/messages$/.test(url.pathname);
+  const body = await readJson(req, messageBody ? 20 * 1024 * 1024 : 65536);
   // 管理后台「最大会话数」：校验通过才落盘（状态锁内原子替换 config.json），
   // 并即时更新运行中的会话管理器——只影响之后新建的会话，已在跑的会话不受影响。
   if (req.method === 'PUT' && url.pathname === '/api/session-limit') {
@@ -593,7 +597,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/close$/))) return jsonResponse(res, 200, await config.schedulingSessions.close(decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/permissions\/([^/]+)$/))) return jsonResponse(res, 200, config.schedulingSessions.answerPermission(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.choice || '')));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/))) return jsonResponse(res, 200, await config.schedulingSessions.approvePlan(decodeURIComponent(match[1])));
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/messages$/))) return jsonResponse(res, 200, await config.schedulingSessions.send(decodeURIComponent(match[1]), body.text, { interrupt: body.interrupt === true }));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/messages$/))) return jsonResponse(res, 200, await config.schedulingSessions.send(decodeURIComponent(match[1]), body.text, { interrupt: body.interrupt === true, attachments: Array.isArray(body.attachments) ? body.attachments : [] }));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/rules\/([^/]+)$/))) return jsonResponse(res, 200, await saveRule(config, body, decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/rules\/([^/]+)\/(run|pause|resume)$/))) {
     const name = decodeURIComponent(match[1]); const action = match[2];

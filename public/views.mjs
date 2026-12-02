@@ -66,6 +66,38 @@ function chatBubble(message) {
   bubble.append(el('div', 'bubble-text', message.text), el('div', 'bubble-time', formatTime(message.at)));
   return bubble;
 }
+// 乐观上屏气泡（对齐 App composer-ux）：已点发送、服务端尚未确认的消息；失败回滚为「发送失败」并保留原文可重试。
+function pendingMessageBubble(sessionId, item) {
+  const bubble = el('div', 'bubble user');
+  bubble.append(el('div', 'bubble-text', item.text), el('div', 'bubble-time', item.sendState === 'failed' ? '发送失败' : '发送中…'));
+  if (item.sendState === 'failed') {
+    const retry = queueOp('重试', 'retry-send', `${sessionId}:${item.localId}`, '用原文重发这条消息');
+    retry.classList.add('session-retry');
+    retry.title = '原文与附件已保留，点击重发';
+    bubble.append(retry);
+  }
+  return bubble;
+}
+// 附件 accept 列表与 App composer（mobile/app/www/pages/sessions.mjs）逐字一致；数量/大小服务端为唯一权威，客户端仅预检。
+export const SESSION_ATTACHMENT_ACCEPT = 'image/*,text/*,.md,.json,.mjs,.js,.ts,.css,.html,.csv,.yaml,.yml,.xml,.log,.pdf';
+// 待发附件芯片：渲染路径（renderSessionCard）与命令式刷新（app.mjs，卡片被钉住时）共用同一状态源。
+export function renderSessionAttachmentChips(sessionId, items = []) {
+  return items.map((item, index) => {
+    const chip = el('span', 'chip session-attachment-chip');
+    if (String(item.type || '').startsWith('image/')) {
+      const preview = el('img', 'session-attachment-image');
+      preview.alt = `预览 ${item.name}`;
+      preview.src = `data:${item.type};base64,${item.dataBase64}`;
+      preview.style.maxWidth = '72px';
+      preview.style.maxHeight = '48px';
+      preview.style.borderRadius = '4px';
+      chip.append(preview);
+    }
+    const remove = queueOp('移除', 'session-attachment-remove', `${sessionId}:${index}`, `移除附件 ${item.name}`);
+    chip.append(el('span', '', `${item.name} · ${Math.ceil(item.size / 1024)}KB`), remove);
+    return chip;
+  });
+}
 function queueOp(text, action, id, ariaLabel) {
   const node = el('button', 'queue-op', text);
   node.type = 'button';
@@ -189,7 +221,7 @@ export function renderSessionSearchResults(result) {
 }
 
 // 右侧会话工作区：单张会话卡（沿用 Codex App 会话布局：转录 + 排队芯片 + 输入框 + 操作）。
-export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '' } = {}) {
+export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [] } = {}) {
   const card = el('article', 'run-card session-card');
   card.dataset.session = session.id; card.dataset.ws = `s:${session.id}`;
   const top = el('div', 'run-top');
@@ -219,12 +251,13 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const closed = ['closing', 'closed'].includes(session.status);
   const log = el('div', 'chat-log');
   for (const message of session.messages || []) log.append(chatBubble(message));
+  for (const item of pending) log.append(pendingMessageBubble(session.id, item));
   if (session.liveText) {
     const streaming = el('div', 'bubble agent streaming');
     streaming.append(el('div', 'bubble-text', session.liveText), el('div', 'bubble-time', '正在输出…'));
     log.append(streaming);
   }
-  if (!(session.messages || []).length && !session.liveText) log.append(el('div', 'empty', session.busy ? 'Agent 正在处理首轮分析…' : '还没有对话，发一条消息开始。'));
+  if (!(session.messages || []).length && !session.liveText && !pending.length) log.append(el('div', 'empty', session.busy ? 'Agent 正在处理首轮分析…' : '还没有对话，发一条消息开始。'));
   // 「Agent 正在响应」：本轮进行中常驻一行（脉动点 + 最近活动 + 已运行时长），让用户确认没有卡死。
   if (!closed && session.turnStartedAt) {
     const elapsed = formatElapsed(session.turnStartedAt);
@@ -287,14 +320,29 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
       }
       form.append(queueList);
     }
-    const input = el('textarea'); input.name = 'message'; input.required = true; input.rows = 1; input.dataset.autogrow = ''; input.value = draft;
+    // 附件上传（对齐 App composer：多选、图片预览、待发清单可移除；限制口径一致，服务端为唯一权威）。
+    // 独立一行放在输入表单上方（block 流，artifactsPanel 同款），不动表单自身的 flex 行布局。
+    const attachmentBar = el('div', 'session-attachments-bar');
+    attachmentBar.append(button('添加附件', 'session-attach', session.id, 'secondary'));
+    const attachmentChips = el('div', 'session-attachments');
+    attachmentChips.replaceChildren(...renderSessionAttachmentChips(session.id, attachments));
+    attachmentBar.append(attachmentChips);
+    const attachmentInput = el('input', 'session-attachment-input');
+    attachmentInput.type = 'file';
+    attachmentInput.hidden = true;
+    attachmentInput.multiple = true;
+    attachmentInput.accept = SESSION_ATTACHMENT_ACCEPT;
+    attachmentInput.dataset.id = session.id;
+    attachmentInput.setAttribute('aria-hidden', 'true');
+    attachmentBar.append(attachmentInput);
+    const input = el('textarea'); input.name = 'message'; input.rows = 1; input.dataset.autogrow = ''; input.value = draft;
     input.placeholder = session.busy ? '排队跟进：本轮结束后自动发送；需要立即介入请点「打断」' : '继续指挥这次会话，例如：现在重点看哪一项？回车发送，Alt/Shift+回车换行';
     input.setAttribute('aria-label', `发消息给会话 ${session.id}`);
     const submit = button('发送', '', '', 'primary');
     submit.type = 'submit';
     form.append(input, submit);
     if (session.busy) form.append(button('打断', 'interrupt-session', session.id, 'danger'));
-    card.append(form);
+    card.append(attachmentBar, form);
     if (artifactsPanel && artifactsPanel.sessionId === session.id) {
       const panel = el('div', 'artifact-panel');
       panel.setAttribute('aria-label', '会话产物文件');
