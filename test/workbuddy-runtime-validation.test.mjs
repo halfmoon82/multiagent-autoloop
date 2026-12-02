@@ -34,7 +34,24 @@ function fixture(t) {
   const fakes = [];
   const manager = new SchedulingSessionManager({ cwd: root, archiveRoot: root, now: () => at,
     sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform),
-    spawnFn: () => { if (next.spawnError) throw new Error('fixture spawn failed'); const fake = fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fixture reply' } }], ...next }); fakes.push(fake); return fake.child; } });
+    spawnFn: () => {
+      if (next.spawnError) throw new Error('fixture spawn failed');
+      const { transformResponse, ...options } = next;
+      const fake = fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fixture reply' } }], ...options });
+      if (transformResponse) {
+        const write = fake.child.stdout.write.bind(fake.child.stdout);
+        fake.child.stdout.write = chunk => {
+          const response = JSON.parse(chunk.toString());
+          const delay = transformResponse(response, fake.requests.find(request => request.id === response.id), fake);
+          if (delay) {
+            setTimeout(() => { if (!fake.child.stdout.writableEnded) write(`${JSON.stringify(response)}\n`); }, delay);
+            return true;
+          }
+          return write(`${JSON.stringify(response)}\n`);
+        };
+      }
+      fakes.push(fake); return fake.child;
+    } });
   t.after(async () => { for (const session of manager.list()) await manager.close(session.id); manager.dispose(); rmSync(root, { recursive: true, force: true }); });
   const data = () => readPlatformModels(config, { catalog, probe, now: () => at });
   return { root, cli, config, rules, manager, fakes, data,
@@ -231,4 +248,170 @@ test('a worker using different startup flags cannot validate the ordinary-sessio
   const session = await requests.start(f.config, { requestId: randomUUID(), command: agent.command, model: agent.model, cwd: f.root, prompt: 'fixture' });
   const done = await f.done(session); assert.equal(done.stopReason, 'end_turn');
   assert.equal(f.data().platforms[0].runtimeValidation.models[models[2]].status, 'unverified');
+});
+
+for (const conflicting of ['models', 'configOptions', 'duplicate-option']) test(`session/new rejects conflicting ${conflicting} model reports`, async t => {
+  const f = fixture(t);
+  f.next({ transformResponse(response, request) {
+    if (request?.method !== 'session/new') return;
+    response.result.configOptions = [{ id: 'model', currentValue: conflicting === 'configOptions' ? 'other-model' : models[0] }];
+    response.result.models = { currentModelId: conflicting === 'models' ? 'other-model' : models[0], availableModels: [] };
+    if (conflicting === 'duplicate-option') response.result.configOptions.push({ id: 'provider-model', category: 'model', currentValue: 'other-model' });
+  } });
+  await assert.rejects(f.start(), /模型/);
+  assert.equal(f.fakes[0].requests.filter(r => r.method === 'session/prompt').length, 0);
+  assert.equal(f.data().platforms[0].runtimeValidation.models[models[0]].status, 'failed');
+});
+
+for (const kind of ['normal', 'design']) for (const method of ['session/set_mode', 'session/set_config_option']) {
+  test(`${kind} rejects a model change reported by ${method} before its first prompt`, async t => {
+    const f = fixture(t);
+    const model = kind === 'normal' ? models[0] : models[1];
+    f.next({ transformResponse(response, request) {
+      if (request?.method === method && (method === 'session/set_mode' || request.params.configId === 'mode')) {
+        response.result.configOptions = [...(response.result.configOptions || []), { id: 'model', category: 'model', currentValue: 'other-model' }];
+      }
+    } });
+    await assert.rejects(f.start(kind), /模型/);
+    assert.equal(f.fakes[0].requests.filter(r => r.method === 'session/prompt').length, 0);
+    assert.equal(f.data().platforms[0].runtimeValidation.models[model].status, 'failed');
+  });
+}
+
+for (const kind of ['normal', 'design']) test(`${kind} rechecks all model reports before a subsequent prompt`, async t => {
+  const f = fixture(t);
+  let conflict = false;
+  f.next({ transformResponse(response, request) {
+    if (conflict && request?.method === 'session/set_config_option' && request.params.configId === 'model') {
+      response.result.models = { currentModelId: 'other-model', availableModels: [] };
+    }
+  } });
+  const session = await f.start(kind); await f.done(session);
+  conflict = true;
+  await f.manager.send(session.id, 'followup'); await f.done(session);
+  assert.equal(f.fakes[0].requests.filter(r => r.method === 'session/prompt').length, 1);
+  assert.equal(f.data().platforms[0].runtimeValidation.models[kind === 'normal' ? models[0] : models[1]].status, 'failed');
+});
+
+for (const method of ['session/set_mode', 'session/set_config_option']) test(`approvePlan rejects a model change reported by ${method} and clears old green`, async t => {
+  const f = fixture(t);
+  let conflict = false;
+  f.next({ transformResponse(response, request) {
+    if (conflict && request?.method === method && (method === 'session/set_mode' || request.params.configId === 'mode')) {
+      response.result.models = { currentModelId: 'other-model', availableModels: [] };
+    }
+  } });
+  const session = await f.start('design'); await f.done(session);
+  assert.equal(f.data().platforms[0].runtimeValidation.models[models[1]].status, 'recent-success');
+  conflict = true;
+  await assert.rejects(f.manager.approvePlan(session.id), /模型/);
+  assert.equal(f.manager.list()[0].planApproved, false);
+  assert.equal(f.data().platforms[0].runtimeValidation.models[models[1]].status, 'failed');
+  assert.equal(f.fakes[0].requests.filter(r => r.method === 'session/prompt').length, 1);
+});
+
+test('design mode recheck after a prompt cannot validate success using an old model readback', async t => {
+  const f = fixture(t);
+  f.next({ transformResponse(response, request, fake) {
+    if (request?.method === 'session/set_config_option' && request.params.configId === 'mode' && fake.requests.some(r => r.method === 'session/prompt')) {
+      response.result.configOptions.push({ id: 'model', currentValue: 'other-model' });
+    }
+  } });
+  const session = await f.start('design'); await f.done(session);
+  await waitFor(() => f.fakes[0].requests.filter(r => r.method === 'session/set_config_option' && r.params.configId === 'mode').length === 2);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(f.manager.list()[0].status, 'error');
+  assert.equal(f.data().platforms[0].runtimeValidation.models[models[1]].status, 'failed');
+});
+
+for (const action of ['close', 'interrupt', 'dispose']) test(`${action} prevents a late successful prompt from restoring green`, async t => {
+  const f = fixture(t);
+  f.next({ promptDelayMs: 25, transformResponse(response, request) {
+    if (request?.method === 'session/cancel') return 60;
+  } });
+  const session = await f.start();
+  if (action === 'close') await f.manager.close(session.id);
+  if (action === 'interrupt') await f.manager.send(session.id, '', { interrupt: true });
+  if (action === 'dispose') f.manager.dispose();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(f.data().platforms[0].runtimeValidation.models[models[0]].status, 'failed');
+});
+
+for (const worker of [false, true]) test(`closing a completed ${worker ? 'worker' : 'ordinary session'} preserves successful evidence`, async t => {
+  const f = fixture(t);
+  const agent = f.rules.agents['workbuddy-tier-heavy'];
+  const session = worker ? await new ConsoleWorkerRequests(f.manager).start(f.config, { requestId: randomUUID(), cwd: f.root, command: agent.command, model: agent.model, prompt: 'fixture' }) : await f.start();
+  await f.done(session);
+  await f.manager.close(session.id);
+  assert.equal(f.data().platforms[0].runtimeValidation.models[worker ? models[2] : models[0]].status, 'recent-success');
+});
+
+test('explicit authentication failure on idle exit invalidates the current and other-family-model successes', async t => {
+  const f = fixture(t);
+  const old = await f.start(); await f.done(old); await f.manager.close(old.id);
+  const session = await f.start('design'); await f.done(session);
+  const fake = f.fakes[1];
+  fake.child.stderr.write('Authentication failed: please login');
+  fake.child.exitCode = 1;
+  fake.child.stdout.end();
+  await waitFor(() => f.manager.list().find(s => s.id === session.id)?.status === 'error');
+  for (const model of [models[0], models[1]]) assert.equal(f.data().platforms[0].runtimeValidation.models[model].status, 'failed');
+});
+
+test('authentication stderr drained after stdout closes still invalidates idle success', async t => {
+  const f = fixture(t); const session = await f.start(); await f.done(session);
+  f.fakes[0].child.exitCode = 1; f.fakes[0].child.stdout.end();
+  await waitFor(() => f.manager.list()[0]?.status === 'error');
+  f.fakes[0].child.stderr.write('Authentication failed: please login');
+  assert.equal(f.data().platforms[0].runtimeValidation.models[models[0]].status, 'failed');
+});
+
+test('a clean ACP exit after a completed prompt preserves successful evidence', async t => {
+  const f = fixture(t); const session = await f.start(); await f.done(session);
+  f.fakes[0].child.stderr.write('Authentication successful');
+  f.fakes[0].child.exitCode = 0; f.fakes[0].child.stdout.end();
+  await waitFor(() => f.manager.list()[0]?.status === 'closed');
+  assert.equal(f.data().platforms[0].runtimeValidation.models[models[0]].status, 'recent-success');
+});
+
+test('approvePlan rechecks the model even when mode responses omit model metadata', async t => {
+  const f = fixture(t); const session = await f.start('design'); await f.done(session);
+  f.fakes[0].reportModel('other-model');
+  await assert.rejects(f.manager.approvePlan(session.id), /模型/);
+  assert.equal(f.manager.list()[0].planApproved, false);
+  assert.equal(f.data().platforms[0].runtimeValidation.models[models[1]].status, 'failed');
+});
+
+test('approvePlan waits for an in-flight design guard so a late plan response cannot undo default', async t => {
+  const f = fixture(t);
+  f.next({ transformResponse(response, request, fake) {
+    if (request?.method === 'session/set_mode' && request.params.modeId === 'plan' && fake.requests.some(r => r.method === 'session/prompt')) return 40;
+  } });
+  const session = await f.start('design');
+  await waitFor(() => f.fakes[0].requests.filter(r => r.method === 'session/set_mode').length === 2);
+  await f.manager.approvePlan(session.id); await f.done(session);
+  assert.equal(f.manager.list()[0].planApproved, true);
+  const calls = f.fakes[0].requests.filter(r => r.method === 'session/set_config_option' && r.params.configId === 'mode');
+  assert.equal(calls.at(-1).params.value, 'default');
+});
+
+test('a superseded successful prompt cannot overwrite the latest failed attempt', async t => {
+  const f = fixture(t); f.next({ promptDelayMs: 50 });
+  const older = await f.start();
+  const project = path.join(f.root, 'second-project'); mkdirSync(path.join(project, '.git'), { recursive: true });
+  f.next({ promptError: 'fixture failure' });
+  await f.done(await f.manager.start({ kind: 'normal', project, platform: 'workbuddy', prompt: 'fixture' }));
+  await f.done(older);
+  assert.equal(f.data().platforms[0].runtimeValidation.models[models[0]].status, 'failed');
+});
+
+test('authentication failure from a superseded idle session also invalidates newer family green', async t => {
+  const f = fixture(t); const older = await f.start(); await f.done(older);
+  const project = path.join(f.root, 'second-project'); mkdirSync(path.join(project, '.git'), { recursive: true });
+  await f.done(await f.manager.start({ kind: 'normal', project, platform: 'workbuddy', prompt: 'fixture' }));
+  await f.done(await f.start('design'));
+  f.fakes[0].child.stderr.write('Authentication failed: please login');
+  f.fakes[0].child.exitCode = 1; f.fakes[0].child.stdout.end();
+  await waitFor(() => f.manager.list().find(s => s.id === older.id)?.status === 'error');
+  for (const model of [models[0], models[1]]) assert.equal(f.data().platforms[0].runtimeValidation.models[model].status, 'failed');
 });
