@@ -41,12 +41,13 @@ export function dagEventType(project, role) {
 // 由 evaluateAdvance 判 stale（不计失败），避免同一次审阅被非结构化输出误计失败。
 function parsePlainReceipt(text) {
   if (typeof text !== 'string' || !text.trim()) return null;
+  // 逐段扫描 key=value，而不是按空白切 token：worker 常用全角分号/逗号连写
+  // （"advanceId=x；runId=y；…"），只按空白切会把整条吞进第一个值，
+  // 有效回执被判 advance-id-mismatch 后取消（2026-12-02 merge-cleanup review att2 实证）。
   const out = {};
-  for (const part of text.trim().split(/\s+/)) {
-    const eq = part.indexOf('=');
-    if (eq < 1) continue;
-    const key = part.slice(0, eq), value = part.slice(eq + 1);
-    if (!/^[A-Za-z][A-Za-z0-9]*$/.test(key)) continue;
+  for (const match of text.matchAll(/([A-Za-z][A-Za-z0-9]*)=([^\s；，、]+)/g)) {
+    const key = match[1], value = match[2];
+    if (key === '') continue;
     out[key] = value === 'true' ? true : value === 'false' ? false : /^\d+$/.test(value) ? Number(value) : value;
   }
   return typeof out.advanceId === 'string' && out.advanceId.trim() ? out : null;
