@@ -19,6 +19,7 @@ import {
   readSessionValue, writeSessionValue, restoreTab,
   REFRESH_TAB_KEY, REFRESH_VERSION_KEY,
   PULL_REFRESH_THRESHOLD_PX,
+  reloadAfterReconnect,
 } from '../mobile/app/www/shell.mjs';
 import { pullSwipeArgs, pullFromListArgs } from '../mobile/app/scripts/emulator-smoke.mjs';
 import { createConsoleServer } from '../src/server.mjs';
@@ -571,4 +572,26 @@ test('下拉手势：解除武装后 move 带出 disarmed 标记（接线层据�
   const cold = createPullRefreshGesture();
   cold.start({ x: 150, y: 500, t: 0, atTop: false });
   assert.equal(cold.move({ x: 150, y: 560, atTop: false, t: 300 }).disarmed, true);
+});
+
+// ---------------------------------------------------------------------------
+// 断线后下拉刷新可自愈（2026-12-02 主人真机反馈：控制台间歇冻结后下拉无效，必须杀 App 重开）
+// ---------------------------------------------------------------------------
+
+test('重连成功判定：只有 error/offline → online 才让各页重取数据', () => {
+  assert.equal(reloadAfterReconnect('error', 'online'), true);
+  assert.equal(reloadAfterReconnect('offline', 'online'), true);
+  assert.equal(reloadAfterReconnect('connecting', 'online'), false, '启动首连不重复取数');
+  assert.equal(reloadAfterReconnect('online', 'online'), false, '心跳成功不反复重取');
+  assert.equal(reloadAfterReconnect('online', 'error'), false);
+});
+
+test('下拉刷新接线：非在线态先就地探测再刷新，不直接放弃；重连成功即派发 online 让各页重载', () => {
+  const app = read('mobile/app/www/app.mjs');
+  const start = app.indexOf('const refreshActiveTab');
+  const body = app.slice(start, app.indexOf('const pull = createPullRefreshGesture'));
+  assert.ok(start > 0 && body.length > 0, '必须找到下拉刷新接线');
+  assert.match(body, /reconnectForRefresh/, '下拉刷新必须先就地探测重连');
+  assert.doesNotMatch(body, /恢复网络后会自动刷新/, '不得在非在线态直接放弃刷新');
+  assert.match(app, /reloadAfterReconnect\(lastConnection, state\.connection\)/, '重连成功要派发 online');
 });

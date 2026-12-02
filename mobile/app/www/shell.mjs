@@ -161,6 +161,13 @@ export class ShellState {
 
 // 断线重连只对可自愈的临时错误排重试。地址非法/不安全是永久配置错误，自动重试只会空转；
 // 授权失效（needsBind）、未绑定或离线态也都不排重试，由用户改地址/重绑与 online 事件接手。
+// 连接态从失败态（error/offline）真正回到 online：各页要重取数据，否则界面停在失败时的旧画面，
+// 只能杀 App 重来（2026-12-02 主人真机反馈：控制台间歇冻结后下拉刷新拉不回数据）。
+// 启动时的 connecting→online 不算，避免首屏重复取数。
+export function reloadAfterReconnect(previous, next) {
+  return next === 'online' && (previous === 'error' || previous === 'offline');
+}
+
 export function shouldAutoRetry(error, state) {
   if (error instanceof MobileShellError && (error.code === 'INVALID_BASE' || error.code === 'INSECURE_BASE')) return false;
   if (state.needsBind) return false;
