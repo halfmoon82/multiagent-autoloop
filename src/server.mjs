@@ -12,7 +12,7 @@ import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
-import { DEFAULT_MAX_SESSIONS, MAX_SESSIONS_UPPER_BOUND } from './config.mjs';
+import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError } from './config.mjs';
 import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
 import { discoverGitProjects } from './projects.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
@@ -278,6 +278,26 @@ function invalidateProjectDiscovery(config) {
   discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
 }
 
+// 调度会话上限的对外形态：当前值（运行中管理器优先）、默认值与上下限同源下发，双端共用。
+function sessionLimitPayload(config) {
+  return {
+    maxSessions: config.schedulingSessions?.maxSessions ?? config.maxSessions ?? DEFAULT_MAX_SESSIONS,
+    default: DEFAULT_MAX_SESSIONS,
+    min: MIN_SESSIONS,
+    max: MAX_SESSIONS_UPPER_BOUND,
+    warning: config.maxSessionsWarning || null,
+  };
+}
+
+// 表单输入可能是整数字符串；其余非整数一律按非法值拒绝，不做静默取整。
+function parseMaxSessionsInput(value) {
+  if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) throw new RequestError(400, '请填写最大会话数');
+  const numeric = typeof value === 'string' && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
+  const issue = maxSessionsIssue(numeric);
+  if (issue) throw new RequestError(400, `最大会话数${issue}`);
+  return numeric;
+}
+
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') { const state = await hubRequest(config, '/v1/state'); return jsonResponse(res, 200, { ...state, runs: attachActualModels({ root: config.root, runs: state?.runs }) }); }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
@@ -287,13 +307,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config, config.platformCatalog ? { catalog: config.platformCatalog } : {}) });
   if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') return jsonResponse(res, 200, await config.schedulingSessions.list());
-  if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, {
-    maxSessions: config.schedulingSessions?.maxSessions ?? config.maxSessions ?? DEFAULT_MAX_SESSIONS,
-    default: DEFAULT_MAX_SESSIONS,
-    min: 1,
-    max: MAX_SESSIONS_UPPER_BOUND,
-    warning: config.maxSessionsWarning || null,
-  });
+  if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, sessionLimitPayload(config));
   if (req.method === 'GET' && url.pathname === '/api/session-archives') {
     const sessions = await config.schedulingSessions.listArchived();
     // 为会话搜索附带只读摘要；单条失败只标 summaryError，不影响列表（客户端降级为标题/项目名匹配）。
@@ -475,6 +489,16 @@ async function handleApi(config, req, res, url) {
   }
   if (!['POST', 'PUT', 'DELETE'].includes(req.method)) return false;
   checkWrite(req, config.publicHost); const body = await readJson(req);
+  // 管理后台「最大会话数」：校验通过才落盘（状态锁内原子替换 config.json），
+  // 并即时更新运行中的会话管理器——只影响之后新建的会话，已在跑的会话不受影响。
+  if (req.method === 'PUT' && url.pathname === '/api/session-limit') {
+    const value = parseMaxSessionsInput(body.maxSessions);
+    await saveMaxSessions(config, value);
+    config.maxSessions = value;
+    config.maxSessionsWarning = null;
+    if (config.schedulingSessions) config.schedulingSessions.maxSessions = value;
+    return jsonResponse(res, 200, sessionLimitPayload(config));
+  }
   const continueMatch = req.method === 'POST' ? url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/continue$/) : null;
   if (continueMatch) {
     const id = decodeURIComponent(continueMatch[1]);
@@ -674,7 +698,7 @@ export function createConsoleServer(config, schedulingSessions) {
     if (!isPublicHost && !['127.0.0.1', 'localhost'].includes(host)) return jsonResponse(res, 403, { error: '控制台只接受本机地址' });
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
-      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
+      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
       return jsonResponse(res, status, { error: error.message, ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
     }
     const asset = FILES.get(url.pathname);
