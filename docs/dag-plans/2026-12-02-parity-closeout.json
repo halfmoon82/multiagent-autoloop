@@ -126,6 +126,45 @@
    }
   },
   {
+   "id": "admin-max-sessions",
+   "title": "管理后台可配置最大会话数（maxSessions，双端）",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "issue": 489,
+   "complexity": "standard",
+   "contract": {
+    "input": "控制台 maxSessions 现仅 config.json 手写（默认 6、允许 1–12，日志实证）；主人 2026-12-02 增补指令；设计基准 surface admin-max-sessions。",
+    "output": "双端管理后台（public/admin-platform-models.mjs + mobile/app/www/pages/admin.mjs）新增最大会话数配置项；管理 API 读写（复用 Host/Origin/JSON 校验），原子写 config.json（withStateLock 同款口径）；保存即时对新建会话生效、运行中会话不受影响；当前值/默认值/上下限同源下发。",
+    "error_behavior": "非法值（越界/非数）拒绝并保留原值；写失败不留半截文件；未配置时如实显示默认值 6 不编造。",
+    "acceptance_example": "后台改 6→8 新建会话上限生效；输入 0/13/abc 被拒并保留原值；双端显示与保存一致；测试锁定。",
+    "files": [
+     "src/config.mjs",
+     "src/server.mjs",
+     "public/admin-platform-models.mjs",
+     "mobile/app/www/pages/admin.mjs",
+     "test/platform-models.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "admin-max-sessions"
+     ],
+     "states": [
+      "default",
+      "editing",
+      "invalid"
+     ],
+     "interactions": [
+      "view-current",
+      "edit-save",
+      "validation-error",
+      "same-source-bounds"
+     ]
+    }
+   }
+  },
+  {
    "id": "parity-ring",
    "title": "环渲染双端对齐（#471 回归+清单余项，取值同源）",
    "depends_on": [
@@ -340,7 +379,8 @@
     "parity-status",
     "parity-overview",
     "closeout-prompt",
-    "badge-e2-e4"
+    "badge-e2-e4",
+    "admin-max-sessions"
    ],
    "integration_after": [],
    "parallel_group": null,

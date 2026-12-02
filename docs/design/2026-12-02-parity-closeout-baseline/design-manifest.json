@@ -4,7 +4,7 @@
  "artifacts": [
   {
    "path": "docs/design/2026-12-02-parity-closeout-baseline/refs/parity-principles.html",
-   "sha256": "fdb896fdae08ba620182a07b69d7e9102360149e3615864db3c1b670429e08f5"
+   "sha256": "1f5b4c0dc64bfd966bc13347f269e253ae90e9facc9ddedc4a6504145dccccdd"
   },
   {
    "path": "docs/design/2026-12-02-parity-closeout-baseline/verifiers/parity-design.verify.mjs",
@@ -96,6 +96,28 @@
     "project-progress",
     "four-groups-recent5",
     "next-review"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-02-parity-closeout-baseline/refs/parity-principles.html"
+   ]
+  },
+  {
+   "id": "admin-max-sessions",
+   "route": "admin#platform-models",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "default",
+    "editing",
+    "invalid"
+   ],
+   "interactions": [
+    "view-current",
+    "edit-save",
+    "validation-error",
+    "same-source-bounds"
    ],
    "referencePaths": [
     "docs/design/2026-12-02-parity-closeout-baseline/refs/parity-principles.html"

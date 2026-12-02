@@ -1,4 +1,4 @@
-# Issues 拆解：parity-closeout（14 节点）
+# Issues 拆解：parity-closeout（15 节点）
 
 - 计划：docs/dag-plans/2026-12-02-parity-closeout.json ｜ PRD/Spec：docs/2026-12-02-parity-closeout-{prd,spec}.md
 - Epic 与子 Issue 号在 GitHub 登记后回写本表。
@@ -12,6 +12,7 @@
 | ci-native-compile | CI 加 native java 编译检查 | — |
 | test-baseline | doctor/browser 环境性失败治理，基线复绿 | — |
 | merge-cleanup | review-claim merge 删分支失败兜底 | — |
+| admin-max-sessions | 管理后台可配置最大会话数（双端） | — |
 
 ## Wave 2
 | 节点 | 一句话 | 依赖 |
