@@ -379,8 +379,9 @@ try {
   // 退回调度：一键退回产生 Hub 事件，成功后原卡结案；原选项和答案保持不变
   const delegateBefore = hubEvents.length;
   snapshot.cards.push({ id: 12, state: 'open', title: '退回调度测试卡', text: '这是一个产品语言背景。', options: ['保留', '取消'], rule: 'beta 巡检', createdAt: '2026-11-17T00:00:00Z' });
-  await page.waitForTimeout(2500);
+  // 硬等待在慢机器上会错过 2s 轮询窗口（本机实测抖动），改为等卡片选项真正渲染出来
   const delegateCard = page.locator('.decision-card').filter({ hasText: '退回调度测试卡' });
+  await delegateCard.getByRole('button', { name: '保留', exact: true }).waitFor({ timeout: 6000 });
   assert.deepEqual(await delegateCard.locator('[data-action="answer-choice"]').allInnerTexts(), ['保留', '取消'], 'delegate card options must stay in original order');
   await delegateCard.getByRole('button', { name: '退回调度处理', exact: true }).click();
   await page.waitForTimeout(2500);
@@ -768,6 +769,13 @@ try {
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => document.querySelector('#session-workspace').innerText.includes('回车发送测试'), null, { timeout: 6000 });
   assert.equal(await page.getByLabel('发消息给会话 browser-session').inputValue(), '', 'input must clear after Enter send');
+  // 乐观上屏后，上面两个等待都被本地「发送中」气泡提前满足，不再隐含「回包已到」；
+  // 草稿会钉住卡片、回包在钉住期间不渲染（2026-11-15 钉住语义），所以填草稿前必须先等真实回包渲染出来。
+  await page.waitForFunction(() => {
+    const text = document.querySelector('#session-workspace')?.innerText || '';
+    return text.includes('收到：重点看执行轮次') && text.includes('收到：回车发送测试');
+  }, null, { timeout: 6000 });
+  assert.equal((await page.locator('#session-workspace').innerText()).includes('发送中'), false, 'optimistic sending bubbles must be replaced by real messages once replies arrive');
   const newlineInput = page.getByLabel('发消息给会话 browser-session');
   await newlineInput.fill('第一行');
   await page.keyboard.press('Alt+Enter');
