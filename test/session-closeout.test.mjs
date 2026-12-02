@@ -64,6 +64,60 @@ test('未推送提交：本地提交不 push 列出分支与提交号；push 后
   assert.deepEqual((await checkUnpushedCommits({ cwd: project })).map(i => i.key), [`feat/x:${sha2}`]);
 });
 
+test('未推送提交（审阅 P2 回归）：上游是另一个名字的分支（如 origin/main）且已 squash 合并，不算未推送', async () => {
+  const { project } = makeRepo();
+  sh(project, 'push', '-q', 'origin', 'main');
+  // git checkout -b x origin/main：上游被配成 origin/main。
+  sh(project, 'checkout', '-qb', 'fix/merged', 'origin/main');
+  sh(project, 'config', 'branch.fix/merged.remote', 'origin');
+  sh(project, 'config', 'branch.fix/merged.merge', 'refs/heads/main');
+  commit(project, 'merged.txt');
+  // 分支已推到同名远端并 squash 合并进 main，随后远端分支被删（本地只剩上游 origin/main）。
+  sh(project, 'push', '-q', 'origin', 'fix/merged');
+  sh(project, 'checkout', '-q', 'main');
+  sh(project, 'merge', '-q', '--squash', 'fix/merged');
+  sh(project, 'commit', '-qm', 'squash fix/merged (#300)');
+  sh(project, 'push', '-q', 'origin', 'main');
+  sh(project, 'push', '-q', 'origin', '--delete', 'fix/merged');
+  assert.equal(sh(project, 'rev-parse', '--abbrev-ref', 'fix/merged@{upstream}'), 'origin/main');
+  assert.deepEqual(await checkUnpushedCommits({ cwd: project }), [], '上游名不同的分支不和它比较');
+  // 同名远端分支还在、本地领先它：照常列出（真欠账）。
+  sh(project, 'checkout', '-qb', 'feat/y', 'origin/main');
+  sh(project, 'push', '-q', '-u', 'origin', 'feat/y');
+  sh(project, 'config', 'branch.feat/y.merge', 'refs/heads/main'); // 上游被改成 main，也按同名远端比较
+  const sha = commit(project, 'y.txt');
+  assert.deepEqual((await checkUnpushedCommits({ cwd: project })).map(i => i.key), [`feat/y:${sha}`]);
+  // 已随 merged PR 合并的分支（headRefName）即使同名远端还在也不催 push。
+  assert.deepEqual(await checkUnpushedCommits({ cwd: project, mergedPrs: [{ number: 9, headRefName: 'feat/y' }] }), []);
+});
+
+test('状态跟踪（审阅 P3）：unknown（发出一轮、尚未对账）按忙处理，不催', () => {
+  let r = trackSessionTransitions([session({ status: 'idle' })], {}, T0);
+  r = trackSessionTransitions([session({ status: 'unknown', updatedAt: '2026-12-02T09:31:00Z' })], r.state, T0 + 1000);
+  assert.deepEqual(r.due, [], 'unknown 期间不当空闲');
+  r = trackSessionTransitions([session({ status: 'idle', updatedAt: '2026-12-02T09:31:00Z' })], r.state, T0 + 2000);
+  assert.deepEqual(r.due.map(s => s.id), [SID], 'unknown→idle 照常触发');
+});
+
+test('仓库级欠账（审阅 P3）：同一仓库的同一事项只催一次，不分摊到每个结束一轮的会话', async () => {
+  const other = '99999999-2222-4333-8444-555555555555';
+  const f = fakeScanner({ collectItems: async () => [{ kind: 'ledger', key: 'pr-9', scope: 'repo:/r', evidence: 'PR #9 缺条目' }] });
+  f.setSessions([session({ busy: true }), session({ id: other, busy: true })]); await f.scanner.scan();
+  f.setSessions([session(), session({ id: other, busy: true })]); f.clock.t += 60_000; await f.scanner.scan();
+  f.setSessions([session(), session({ id: other })]); f.clock.t += 60_000; await f.scanner.scan();
+  assert.deepEqual(f.sent.map(s => s.id), [SID], '另一个会话不再收到同一仓库旧欠账');
+  assert.equal(closeoutItemId(SID, { kind: 'ledger', key: 'pr-9', scope: 'repo:/r' }), closeoutItemId(other, { kind: 'ledger', key: 'pr-9', scope: 'repo:/r' }));
+  assert.match(f.sent[0].text, /项目/);
+});
+
+test('台账缺条目（审阅 P3）：格式校验没过但能解析、写明了 PR 的行也算有条目', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'closeout-ledger-'));
+  mkdirSync(path.join(root, 'docs'));
+  writeFileSync(path.join(root, 'docs', 'fix-ledger.jsonl'), [JSON.stringify({ id: 'fix-loose-601', title: '缺字段' }), JSON.stringify({ title: '见 #602' }), '{not json #603'].join('\n') + '\n');
+  const prs = [601, 602, 603].map(number => ({ number, title: `pr ${number}`, mergedAt: '2026-12-02T09:40:00Z' }));
+  assert.deepEqual(checkLedgerGaps({ cwd: root, mergedPrs: prs, since: '2026-12-02T09:00:00Z' }).map(i => i.key), ['pr-603']);
+});
+
 test('残留 worktree：分支有 merged PR 的列出（带 PR 号与路径）；未合并分支、主工作区不列', async () => {
   const { project } = makeRepo();
   sh(project, 'worktree', 'add', '-q', path.join(project, '.worktrees', 'done'), '-b', 'feat/done');
