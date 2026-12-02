@@ -1,0 +1,385 @@
+{
+ "plan_id": "2026-12-02-parity-closeout",
+ "title": "双端一致性与会话收口治理（parity-closeout）：收口自检+双端对齐+乔哈里内生+基线复绿+v1.5.0",
+ "design": {
+  "manifestPath": "docs/design/2026-12-02-parity-closeout-baseline/design-manifest.json",
+  "approvalPath": "docs/design/2026-12-02-parity-closeout-baseline/design-approval.json"
+ },
+ "nodes": [
+  {
+   "id": "parity-audit",
+   "title": "双端内容/渲染差异全面审计（差异清单+App 独有功能保护清单）",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "issue": 475,
+   "complexity": "standard",
+   "contract": {
+    "input": "主人 2026-12-02 问题清单（环指针/附件/运行状态/总览顺序/steer 五项点名）+ 对齐三原则（设计基准）。",
+    "output": "docs/parity-audit-2026-12.md：双端差异清单（每项含现象/两端现状/权威源/归属节点/验收口径）+ App 独有功能保护清单（选择控制台、改名、语音、推送角标、扫码）。",
+    "error_behavior": "清单必须覆盖主人点名 5 项，缺项即返工；不得把「取值不同源」归为渲染差异搪塞。",
+    "acceptance_example": "文档含 5 项点名项 + 保护清单 + 每项归属节点；n7–n10 按单施工无遗漏。",
+    "files": [
+     "docs/parity-audit-2026-12.md"
+    ]
+   }
+  },
+  {
+   "id": "closeout-scanner",
+   "title": "会话收口扫描器（无模型）：机器痕迹核查+去重+唤醒直达",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "issue": 476,
+   "complexity": "heavy",
+   "contract": {
+    "input": "PRD 问题 1（一周三起太监事故）；dag-stall 同款巡检模式；console-sessions 状态与 wake-sent 去重机制。",
+    "output": "src/session-closeout.mjs + scripts/session-closeout-scan.mjs + test/session-closeout.test.mjs：busy→idle 会话核查未推送提交/残留 worktree/台账缺条目/到期 followup（留接口），事项 ID 去重，session.closeout 事件留审计 + /api/scheduling-sessions/:id/messages 直达唤醒。",
+    "error_behavior": "巡检失败不阻塞控制台主流程（错误日志+下轮重试）；同一事项只催一次，状态变化再催；零模型调用。",
+    "acceptance_example": "人为制造欠账（本地提交不 push）→ 5 分钟内责任会话收到收口消息；重复扫描不重复催；npm test 绿。",
+    "files": [
+     "src/session-closeout.mjs",
+     "scripts/session-closeout-scan.mjs",
+     "test/session-closeout.test.mjs"
+    ]
+   }
+  },
+  {
+   "id": "johari-inject",
+   "title": "乔哈里内生：三类人类交互会话强制注入，worker 排除",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "issue": 477,
+   "complexity": "standard",
+   "contract": {
+    "input": "主人 2026-12-02 指令：内生全局（不含派发会话、只含人类交互会话）应用乔哈里技能。",
+    "output": "normal/scheduling/design 会话启动上下文强制注入乔哈里技能（对齐门语义不变，不新增硬门禁）；worker/dag 派发会话不注入；test 锁定注入矩阵。",
+    "error_behavior": "注入失败不得阻断会话启动（降级为现状并告警）；不得改变 worker 会话任何行为。",
+    "acceptance_example": "测试断言三类会话上下文含乔哈里、worker 上下文不含；既有对齐门测试零回归。",
+    "files": [
+     "src/scheduling-session.mjs",
+     "test/johari-injection.test.mjs"
+    ]
+   }
+  },
+  {
+   "id": "ci-native-compile",
+   "title": "CI 加 native java 编译检查",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "issue": 478,
+   "complexity": "light",
+   "contract": {
+    "input": "台账 fix-apk 系列教训：#453 编译错误直到打包才暴露（CI 不编译原生源码）。",
+    "output": "CI workflow 增加 native java 编译检查（gradle compileReleaseJavaWithJavac 或等价轻量 javac 检查），失败即红。",
+    "error_behavior": "检查本身环境缺失时显式跳过并标注，不得静默通过。",
+    "acceptance_example": "人为引入一处编译错误 → CI 红；main 当前代码 → CI 绿。",
+    "files": [
+     ".github/workflows/ci.yml"
+    ]
+   }
+  },
+  {
+   "id": "test-baseline",
+   "title": "doctor/browser 环境性失败治理，基线复绿",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "issue": 479,
+   "complexity": "standard",
+   "contract": {
+    "input": "主 checkout npm test 基线 27（doctor 机器探测）+2（browser 超时）常红，掩盖真回归（2026-12-02 两次实证）。",
+    "output": "doctor 测试与本机探测隔离（fake/显式 skip 口径）；browser 超时项定位根因（负载/等待条件）修复或显式标注；基线复绿。",
+    "error_behavior": "不得为过测删除有效断言；跳过必须显式标注原因；真实回归必须仍然红。",
+    "acceptance_example": "主 checkout npm test 0 失败；人为引入回归仍被捕获。",
+    "files": [
+     "test/doctor.test.mjs",
+     "test/helpers.mjs"
+    ]
+   }
+  },
+  {
+   "id": "merge-cleanup",
+   "title": "review-claim merge 删分支失败兜底",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "issue": 480,
+   "complexity": "light",
+   "contract": {
+    "input": "PR #471 合并时 --delete-branch 失败无兜底（审阅者留警告，远端分支残留）。",
+    "output": "scripts/review-claim.mjs merge：删分支失败重试 + 失败登记（可查询清单）+ 汇报口径；仅限已合并 PR 源分支，不违反禁删远端分支纪律。",
+    "error_behavior": "删除失败不影响 merge 结果本身；登记失败不得静默。",
+    "acceptance_example": "模拟删除失败 → merge 仍成功 + 登记在案 + 输出含后续处置指引；测试锁定。",
+    "files": [
+     "scripts/review-claim.mjs",
+     "test/review-claim.test.mjs"
+    ]
+   }
+  },
+  {
+   "id": "parity-ring",
+   "title": "环渲染双端对齐（#471 回归+清单余项，取值同源）",
+   "depends_on": [
+    "parity-audit"
+   ],
+   "integration_after": [],
+   "parallel_group": "wave-2",
+   "status": "planned",
+   "issue": 481,
+   "complexity": "standard",
+   "contract": {
+    "input": "n1 差异清单环渲染项 + 设计基准 surface dual-ring-parity；#471 已修 waiting 指针/默认选中。",
+    "output": "双端环渲染按基准对齐：waiting/gated 指针、默认选中、状态文案/配色同源（public/dag-model.mjs 权威）；#471 修复回归验证。",
+    "error_behavior": "保护清单零回退；取值不得两端各自推导。",
+    "acceptance_example": "surface dual-ring-parity 各 state/interaction 双端一致；parity 测试锁定；保护清单零回退。",
+    "files": [
+     "public/progress-view.mjs",
+     "mobile/src/features/dag-ring/progress.mjs",
+     "mobile/app/www/pages/core.mjs",
+     "test/ring-waiting-pointer.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "dual-ring-parity"
+     ],
+     "states": [
+      "waiting",
+      "gated",
+      "active"
+     ],
+     "interactions": [
+      "waiting-pointer-parity",
+      "default-selection-parity",
+      "status-label-same-source"
+     ]
+    }
+   }
+  },
+  {
+   "id": "parity-composer",
+   "title": "网页附件上传 + 乐观上屏 + steer 口径统一",
+   "depends_on": [
+    "parity-audit"
+   ],
+   "integration_after": [],
+   "parallel_group": "wave-2",
+   "status": "planned",
+   "issue": 482,
+   "complexity": "heavy",
+   "contract": {
+    "input": "n1 清单会话框项 + 设计基准 surface dual-composer；主人实证网页发送延迟致重复发消息（2026-12-02 两起）。",
+    "output": "网页补附件上传（向 App 看齐，口径一致）；网页乐观上屏（对齐 App：乐观气泡/失败保留重试/空输入回车静默）；steer 统一「显式打断才 steer，默认排队」（先审计 App 是否误 steer 再修）。",
+    "error_behavior": "附件失败可见可重试；乐观上屏失败必须回滚气泡并保留原文；保护清单零回退。",
+    "acceptance_example": "surface dual-composer 各 state/interaction 双端一致；发送点击即上屏（不等回包）；测试锁定。",
+    "files": [
+     "public/app.mjs",
+     "public/views.mjs",
+     "mobile/app/www/pages/sessions.mjs",
+     "test/mobile-composer-ux.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "dual-composer"
+     ],
+     "states": [
+      "empty",
+      "with-text",
+      "sending",
+      "failed"
+     ],
+     "interactions": [
+      "attachment-upload",
+      "optimistic-send",
+      "steer-explicit-only",
+      "empty-enter-noop"
+     ]
+    }
+   }
+  },
+  {
+   "id": "parity-status",
+   "title": "App 补运行状态显示（运行中/时长/工具调用）",
+   "depends_on": [
+    "parity-audit",
+    "parity-composer"
+   ],
+   "integration_after": [],
+   "parallel_group": "wave-2",
+   "status": "planned",
+   "issue": 483,
+   "complexity": "standard",
+   "contract": {
+    "input": "n1 清单运行状态项 + 设计基准 surface app-run-status：网页有「Agent 正在运行/运行时间/调用工具」，App 无。",
+    "output": "App 会话页补运行状态显示，取值与网页同源（同一 API 字段）；窄屏布局适配。",
+    "error_behavior": "数据缺失如实标注不编造；保护清单零回退。",
+    "acceptance_example": "surface app-run-status 各 interaction 与网页同取值；测试锁定。",
+    "files": [
+     "mobile/app/www/pages/sessions.mjs",
+     "mobile/src/features/sessions/browser.mjs",
+     "test/mobile-session-inputs.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "app-run-status"
+     ],
+     "states": [
+      "busy",
+      "idle"
+     ],
+     "interactions": [
+      "busy-indicator",
+      "elapsed-time",
+      "tool-calls"
+     ]
+    }
+   }
+  },
+  {
+   "id": "parity-overview",
+   "title": "App 总览区块顺序对齐网页（四类计数→项目进度→四类概览→待复查）",
+   "depends_on": [
+    "parity-audit",
+    "parity-ring"
+   ],
+   "integration_after": [],
+   "parallel_group": "wave-2",
+   "status": "planned",
+   "issue": 484,
+   "complexity": "standard",
+   "contract": {
+    "input": "n1 清单总览项 + 设计基准 surface app-overview-order；主人 2026-12-02 指定以网页端为准。",
+    "output": "App 总览区块顺序 = 四类任务计数 → 项目任务进度 → 四类任务概览（各最近 5 条）→ 接下来待复查；取值与网页同源。",
+    "error_behavior": "缺数据的区块如实空态，不隐藏不编造；保护清单零回退。",
+    "acceptance_example": "surface app-overview-order 顺序与取值双端一致；测试锁定。",
+    "files": [
+     "mobile/app/www/pages/core.mjs",
+     "test/mobile-dag-ring-parity.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "app-overview-order"
+     ],
+     "states": [
+      "default"
+     ],
+     "interactions": [
+      "section-order-parity",
+      "four-counters",
+      "project-progress",
+      "four-groups-recent5",
+      "next-review"
+     ]
+    }
+   }
+  },
+  {
+   "id": "closeout-prompt",
+   "title": "收口自检提示词 + 汇报口径 + 升级卡片接线",
+   "depends_on": [
+    "closeout-scanner",
+    "johari-inject"
+   ],
+   "integration_after": [],
+   "parallel_group": "wave-2",
+   "status": "planned",
+   "issue": 485,
+   "complexity": "standard",
+   "contract": {
+    "input": "n2 扫描器唤醒消息；Spec §1 收口自检清单与汇报口径。",
+    "output": "会话收口自检清单注入（被唤醒会话按单自愈：补 push/回收 worktree/补台账）；收口汇报段写转录（不推送）；同一事项催 2 次未收口升级主人卡片；docs/scheduling-contract.md 补收口条款。",
+    "error_behavior": "自愈动作限工程类（§4.10），产品决策仍升级；升级卡片含机器证据。",
+    "acceptance_example": "端到端演练：制造欠账→唤醒→自愈→汇报段在转录；二次未收口→升级卡片。",
+    "files": [
+     "src/session-closeout.mjs",
+     "src/scheduling-session.mjs",
+     "docs/scheduling-contract.md",
+     "test/session-closeout.test.mjs"
+    ]
+   }
+  },
+  {
+   "id": "badge-e2-e4",
+   "title": "E2/E4 角标真机验收（配合点：主人 10 分钟）",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-2",
+   "status": "planned",
+   "issue": 486,
+   "complexity": "light",
+   "contract": {
+    "input": "验收文档 E2/E4 未验收项；E1/E3 已于 2026-12-02 通过（口径：仅 todo/permission-request 带角标）。",
+    "output": "E2 待我允许角标+1、E4 他端处理校准真机验收；docs/2026-11-29-app-system-push-device-acceptance.md 勾选更新。",
+    "error_behavior": "构造推送必须与真实描述符同构（kind 白名单教训）；未过项如实记录不硬勾。",
+    "acceptance_example": "E2/E4 勾选并附证据；台账登记。",
+    "files": [
+     "docs/2026-11-29-app-system-push-device-acceptance.md"
+    ]
+   }
+  },
+  {
+   "id": "integration-review",
+   "title": "整链整合审阅：双端回归+基线绿+保护清单终验",
+   "depends_on": [
+    "parity-audit",
+    "closeout-scanner",
+    "johari-inject",
+    "ci-native-compile",
+    "test-baseline",
+    "merge-cleanup",
+    "parity-ring",
+    "parity-composer",
+    "parity-status",
+    "parity-overview",
+    "closeout-prompt",
+    "badge-e2-e4"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "issue": 487,
+   "complexity": "standard",
+   "contract": {
+    "input": "全部节点合并结果、PR、测试与跨模块契约。",
+    "output": "只读整合审阅 + 全量验证（npm test 基线绿、test:browser 双端回归）+ App 独有功能保护清单零回退终验 + 剩余问题清单。",
+    "error_behavior": "发现 P0–P2 即拦截，不替节点返工。",
+    "acceptance_example": "审阅报告逐项核对 PRD 成功标准；保护清单逐项在位。",
+    "files": [
+     "docs/2026-12-02-parity-closeout-spec.md"
+    ]
+   },
+   "integration_review": true,
+   "read_only": true
+  },
+  {
+   "id": "deploy-release",
+   "title": "部署控制台 + 新 APK + v1.5.0 release（授权点）",
+   "depends_on": [
+    "integration-review"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "issue": 488,
+   "complexity": "standard",
+   "contract": {
+    "input": "n13 通过；主人 2026-12-02 计划确认即含本次部署与发布授权。",
+    "output": "控制台重启（含收口扫描规则登记）+ 新 APK 构建挂产物 + v1.5.0 tag 与 release（notes 含本计划全部 PR 与 #468/#470/#473）。",
+    "error_behavior": "前置检查不满足（开放 PR≠0 或缺 #468/#470/#473）即停止并报告；发布失败回滚口径写清。",
+    "acceptance_example": "tag v1.5.0 在 GitHub 可见；APK 产物页可下载；控制台重启后收口扫描规则在册。",
+    "files": [
+     "package.json",
+     "docs/2026-12-02-parity-closeout-spec.md"
+    ]
+   }
+  }
+ ]
+}

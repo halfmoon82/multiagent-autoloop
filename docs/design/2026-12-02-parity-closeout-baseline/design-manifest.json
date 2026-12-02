@@ -1,0 +1,105 @@
+{
+ "schema": 1,
+ "designId": "parity-closeout-2026-12-02",
+ "artifacts": [
+  {
+   "path": "docs/design/2026-12-02-parity-closeout-baseline/refs/parity-principles.html",
+   "sha256": "fdb896fdae08ba620182a07b69d7e9102360149e3615864db3c1b670429e08f5"
+  },
+  {
+   "path": "docs/design/2026-12-02-parity-closeout-baseline/verifiers/parity-design.verify.mjs",
+   "sha256": "418208cecd9d91fde03c4a13385cb5491d605c52628db0a33046eb7d8da6ef46"
+  },
+  {
+   "path": "docs/design/2026-12-02-parity-closeout-baseline/verifiers/parity-design-fallback.mjs",
+   "sha256": "7881d2309af3dc9e101cb543ae49bcecdd191d30339e9b4fd5839464bdec676d"
+  }
+ ],
+ "verifierPath": "docs/design/2026-12-02-parity-closeout-baseline/verifiers/parity-design.verify.mjs",
+ "fallbackVerifierPath": "docs/design/2026-12-02-parity-closeout-baseline/verifiers/parity-design-fallback.mjs",
+ "surfaces": [
+  {
+   "id": "dual-ring-parity",
+   "route": "overview#ring",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "waiting",
+    "gated",
+    "active"
+   ],
+   "interactions": [
+    "waiting-pointer-parity",
+    "default-selection-parity",
+    "status-label-same-source"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-02-parity-closeout-baseline/refs/parity-principles.html"
+   ]
+  },
+  {
+   "id": "dual-composer",
+   "route": "sessions#composer",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "empty",
+    "with-text",
+    "sending",
+    "failed"
+   ],
+   "interactions": [
+    "attachment-upload",
+    "optimistic-send",
+    "steer-explicit-only",
+    "empty-enter-noop"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-02-parity-closeout-baseline/refs/parity-principles.html"
+   ]
+  },
+  {
+   "id": "app-run-status",
+   "route": "sessions#detail",
+   "viewports": [
+    "402x874"
+   ],
+   "states": [
+    "busy",
+    "idle"
+   ],
+   "interactions": [
+    "busy-indicator",
+    "elapsed-time",
+    "tool-calls"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-02-parity-closeout-baseline/refs/parity-principles.html"
+   ]
+  },
+  {
+   "id": "app-overview-order",
+   "route": "overview",
+   "viewports": [
+    "402x874"
+   ],
+   "states": [
+    "default"
+   ],
+   "interactions": [
+    "section-order-parity",
+    "four-counters",
+    "project-progress",
+    "four-groups-recent5",
+    "next-review"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-02-parity-closeout-baseline/refs/parity-principles.html"
+   ]
+  }
+ ]
+}
