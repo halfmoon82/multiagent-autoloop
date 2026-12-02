@@ -877,6 +877,7 @@ export function mount(ctx) {
     renderTodos(pages.todos);
     renderAuthorize(pages.authorize);
     const open = (pages.todos?.items?.items || []).filter(item => item.state === 'open').length;
+    // 通知钩子把开放待办与最近未决权限会话合并后调用原生 setBadge，统一走 badgeCount 口径。
     ctx.hooks?.notify?.setBadge?.(open);
     // 待办 Tab 角标（issue #452）：与通知角标同一个 open 计数（badgeCount(open) 口径），不建第二套计数。
     ctx.hooks?.tabs?.setTodoBadge?.(open);
@@ -913,6 +914,8 @@ export function mount(ctx) {
         archive, projectUsage,
       };
       renderCurrent();
+      // 数据加载完成（含答卡后的 reload）后强制校准一次桌面角标，避免首轮连接竞态被节流跳过。
+      void ctx.hooks?.notify?.refresh?.({ force: true });
       for (const banner of banners) banner.clear();
     } catch (error) {
       const message = `读取失败：${error?.message || error}（点「重试」再试）`;
