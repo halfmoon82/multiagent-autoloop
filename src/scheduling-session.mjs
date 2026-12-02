@@ -1,5 +1,5 @@
 import { ChildProcess, spawn } from 'node:child_process';
-import { existsSync, statSync, readFileSync, writeFileSync, renameSync, readdirSync } from 'node:fs';
+import { existsSync, statSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
@@ -453,6 +453,7 @@ export class SchedulingSessionManager {
     workerSignal?.throwIfAborted();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
+    const sessionCwd = this.#projectCwd(projectId);
     const base = sessionKind === 'design'
       ? buildDesignPrompt({ project: projectId })
       : sessionKind === 'scheduling'
@@ -464,7 +465,15 @@ export class SchedulingSessionManager {
       : prompt ? `${base}\n\n【本次附加说明】\n${prompt}` : base;
     const text = this.#validatePrompt(composed, 64000);
     const checkSlot = () => {
-      const duplicate = [...this.sessions.values()].find(session => session.project === projectId && (session.kind || 'scheduling') === sessionKind);
+      const duplicate = [...this.sessions.values()].find(session => {
+        if ((session.kind || 'scheduling') !== sessionKind) return false;
+        if (session.project === projectId) return true;
+        // Worker aliases also conflict with ordinary sessions already writing in the same directory.
+        if (workerLaunch || session.workerSession) {
+          try { return realpathSync(session.cwd) === realpathSync(sessionCwd); } catch { /* unavailable workspace */ }
+        }
+        return false;
+      });
       if (duplicate) throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}（${duplicate.id.slice(0, 8)}），请先关闭再开启`, { status: 409, conflict: { sessionId: duplicate.id, kind: sessionKind, project: projectId } });
       if (this.sessions.size >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
     };
@@ -476,7 +485,6 @@ export class SchedulingSessionManager {
       const userText = String(prompt ?? '').trim() || '按调度会话护栏开局：读 open 事项并汇报处理清单。';
       return this.#startHubSession({ projectId, text: this.#validatePrompt(userText, 64000), guide: base, continuedFrom });
     }
-    const sessionCwd = this.#projectCwd(projectId);
     let launch = workerLaunch;
     if (!launch) try { launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null; } catch { launch = null; }
     checkSlot();

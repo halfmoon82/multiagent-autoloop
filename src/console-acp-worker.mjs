@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isWithin } from './session-permission.mjs';
@@ -11,8 +11,9 @@ export function localConsoleUrl(value) {
 
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
 export function resolveWorkerLaunch(config, body) {
-  const cwd = body.cwd;
-  if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || !existsSync(path.join(cwd, '.git')) || !(config.projectRoots || []).some(root => isWithin(root, cwd))) throw new Error('worker cwd must be a Git workspace inside a registered project root');
+  let cwd;
+  try { if (typeof body.cwd === 'string' && path.isAbsolute(body.cwd)) cwd = realpathSync(body.cwd); } catch { /* invalid workspace */ }
+  if (!cwd || !existsSync(path.join(cwd, '.git')) || !(config.projectRoots || []).some(root => isWithin(root, cwd))) throw new Error('worker cwd must be a Git workspace inside a registered project root');
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   const entry = Object.entries(raw.agents || {}).find(([, agent]) => agent.use === 'console-acp' && agent.access === 'edit'
     && Array.isArray(agent.command) && agent.command.length && JSON.stringify(agent.command) === JSON.stringify(body.command)
