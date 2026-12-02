@@ -252,7 +252,7 @@ test('resolveConsoleName：可选显示名，去控制字符并截断，空值�
   assert.equal(resolveConsoleName('x'.repeat(80)).length, 60);
 });
 
-// ---- 消息分类（2026-12-01 推送全灭事故）：不带 category 的消息被华为按资讯营销类频控（每设备每日 2~5 条），
+// ---- 消息分类（2026-12-01 推送全灭事故；2026-12-02 更正字段层级）：不带 category 的消息被华为按资讯营销类频控（每设备每日 2~5 条），
 // 超额异步丢弃且 REST 仍返回 80000000——表现为「API 成功但手机完全收不到」。主人已获批「工作事项提醒」自分类权益，
 // 本控制台全部通知（待办/待我处理/会话回复/节点与整链完成）均属工作事项/流程提醒场景，统一携带 category=WORK。
 test('全部通知种类携带华为消息分类 category=WORK（自分类权益生效前提）', async () => {
@@ -265,7 +265,11 @@ test('全部通知种类携带华为消息分类 category=WORK（自分类权益
   }
   assert.equal(fake.calls.sends.length, 5);
   for (const send of fake.calls.sends) {
-    assert.equal(send.body.message.android.notification.category, 'WORK',
-      `kind=${JSON.parse(send.body.message.data).kind} 必须携带 category=WORK，否则被按营销类频控静默丢弃`);
+    // category 必须是 AndroidConfig（message.android）层级字段——AndroidNotification 结构体没有 category，
+    // 放错层级会被华为静默忽略，消息仍按 MARKETING 频控（官方文档：https-send-api AndroidConfig.category）。
+    assert.equal(send.body.message.android.category, 'WORK',
+      `kind=${JSON.parse(send.body.message.data).kind} 必须在 android 层级携带 category=WORK，否则被按营销类频控静默丢弃`);
+    assert.equal(send.body.message.android.notification.category, undefined,
+      'category 放在 android.notification 里会被华为当作未知字段忽略（2026-12-02 三次全灭事故根因）');
   }
 });
