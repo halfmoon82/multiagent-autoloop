@@ -42,50 +42,58 @@ export async function refresh() {
     if (serial) state.serial = serial;
     else if (!state.serial) state.serial = { chains: [] };
     state.archived = archives?.sessions || [];
-    state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.sessions = sessions || []; state.projects = projectData.projects || []; state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; setConnection(true, '已连接'); if (noticeError) { noticeError = false; showNotice(''); } render(); dag.refreshDag();
+    state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.sessions = sessions || []; state.projects = labelProjects(projectData.projects || []); state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; setConnection(true, '已连接'); if (noticeError) { noticeError = false; showNotice(''); } render(); dag.refreshDag();
   } catch (error) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
   finally { state.loading = false; }
 }
 function projectView() {
   const filter = state.projectFilter;
   if (!filter) return { snapshot: state.snapshot, rules: state.rules, sessions: state.sessions };
+  const matches = value => matchesProject(value, filter, state.projects);
   return {
     snapshot: {
       ...state.snapshot,
-      runs: (state.snapshot.runs || []).filter(run => matchesProject(projectForRun(run, state.rules), filter)),
-      cards: (state.snapshot.cards || []).filter(card => matchesProject(projectForCard(card, state.rules), filter)),
+      runs: (state.snapshot.runs || []).filter(run => matches(projectForRun(run, state.rules))),
+      cards: (state.snapshot.cards || []).filter(card => matches(projectForCard(card, state.rules))),
     },
-    rules: state.rules.filter(rule => matchesProject(rule.cwd, filter)),
-    sessions: state.sessions.filter(session => matchesProject(session.project, filter)),
+    rules: state.rules.filter(rule => matches(rule.cwd)),
+    sessions: state.sessions.filter(session => matches(session.project)),
   };
+}
+
+function labelProjects(projects) {
+  const counts = new Map();
+  for (const project of projects) counts.set(project.name, (counts.get(project.name) || 0) + 1);
+  return projects.map(project => ({ ...project, label: counts.get(project.name) > 1 ? `${project.name} · ${project.path.slice(0, project.path.lastIndexOf('/'))}` : project.name }));
 }
 
 function syncProjectFilter() {
   const select = $('project-filter');
   if (hasLiveInteraction(select)) return; // 下拉展开或聚焦时不动选项，避免打断选择
-  const projects = collectProjects({ rules: state.rules, runs: state.snapshot.runs || [], cards: state.snapshot.cards || [], sessions: state.sessions });
-  // 刚创建的项目还没有规则/会话，不在上面四个来源里：就地并入下拉，选中后再有数据自然去重。
-  for (const created of state.createdProjects) if (!projects.some(item => projectName(item) === projectName(created))) projects.push(created);
-  const byKey = new Map();
-  for (const project of projects) {
-    const key = projectName(project);
-    if (!byKey.has(key)) byKey.set(key, project);
+  const byPath = new Map(state.projects.map(project => [project.path, project]));
+  const legacy = collectProjects({ rules: state.rules, runs: state.snapshot.runs || [], cards: state.snapshot.cards || [], sessions: state.sessions });
+  for (const value of [...legacy, ...state.createdProjects]) {
+    const projectPath = String(value || '').trim();
+    if (projectPath.startsWith('/') && !byPath.has(projectPath)) byPath.set(projectPath, { path: projectPath, name: projectName(projectPath), label: projectName(projectPath) });
   }
-  if (state.projectFilter && !byKey.has(state.projectFilter)) state.projectFilter = '';
-  const entries = [['', '全部项目', ''], ...[...byKey.entries()].map(([key, raw]) => [key, key, raw])];
+  const counts = new Map();
+  for (const project of byPath.values()) counts.set(project.name, (counts.get(project.name) || 0) + 1);
+  const projects = [...byPath.values()].map(project => ({ ...project, label: counts.get(project.name) > 1 && !project.label?.includes(' · ') ? `${project.name} · ${project.path.slice(0, project.path.lastIndexOf('/'))}` : project.label || project.name }));
+  if (state.projectFilter && !byPath.has(state.projectFilter)) state.projectFilter = '';
+  const entries = [['', '全部项目', ''], ...projects.map(project => [project.path, project.label, project.path])];
   select.replaceChildren(...entries.map(([value, label, title]) => {
     const option = el('option', '', label); option.value = value; if (title && title !== label) option.title = title; return option;
   }));
   select.value = state.projectFilter;
   $('clear-project-filter').hidden = !state.projectFilter;
   const projectSelect = $('new-session-project');
-  const projectsKey = state.projects.map(project => `${project.name}${project.path}`).join('|');
+  const projectsKey = state.projects.map(project => `${project.label || project.name}${project.path}`).join('|');
   if (projectsKey !== state.projectsKey) {
     // 守卫通过前不写 projectsKey：写后再 return 会把这次重建永久跳过（直到项目列表再变化）
     if (hasLiveInteraction(projectSelect)) return; // 下拉展开或聚焦时不动选项，避免打断选择
     state.projectsKey = projectsKey;
     const previousProject = projectSelect.value;
-    projectSelect.replaceChildren(...[['', state.projects.length ? '选择被调度的项目' : '未发现 Git 项目（配置 AUTOLOOP_PROJECT_ROOTS）'], ...state.projects.map(project => [project.path, project.name])].map(([value, label]) => { const option = el('option', '', label); option.value = value; if (value) option.title = value; return option; }));
+    projectSelect.replaceChildren(...[['', state.projects.length ? '选择被调度的项目' : '未发现 Git 项目（配置项目根目录）'], ...state.projects.map(project => [project.path, project.label || project.name])].map(([value, label]) => { const option = el('option', '', label); option.value = value; if (value) option.title = value; return option; }));
     if (state.projects.some(project => project.path === previousProject)) projectSelect.value = previousProject;
   }
 }
@@ -220,7 +228,7 @@ function renderSessionsChrome(sessions) {
   }
   const tabList = byKind[state.sessionTab] || [];
   // 有关键词时跨类型搜索「进行中」与「已归档」两组（不受当前 tab 限制）；清空关键词恢复当前 tab 列表。
-  const archivedAll = (state.archived || []).filter(item => matchesProject(item.project, state.projectFilter));
+  const archivedAll = (state.archived || []).filter(item => matchesProject(item.project, state.projectFilter, state.projects));
   const search = searchSessions({ query: state.sessionQuery, active: sessions, archived: archivedAll });
   const visibleList = search ? search.active.map(hit => hit.session) : tabList;
   replace('session-items', search ? renderSessionSearchResults(search) : renderSessionItems(tabList, { collapsed: state.collapsedSessions || {} }));
@@ -308,7 +316,7 @@ document.addEventListener('click', async event => {
     if (action === 'run' && !confirm(`立即运行“${id}”？这会启动对应 Agent，并可能消耗模型额度。`)) return;
     if (action === 'cancel' && !confirm(`确定停止第 ${id} 轮？`)) return;
     if (action === 'close-session' && !confirm(`关闭调度会话“${id}”？`)) return;
-    if (action === 'edit') { const rule = state.rules.find(item => item.name === id); openRuleForm({ rule, agents: state.agents, sources: state.sources, api, onSaved: refresh }); return; }
+    if (action === 'edit') { const rule = state.rules.find(item => item.name === id); openRuleForm({ rule, agents: state.agents, sources: state.sources, projects: state.projects, api, onSaved: refresh }); return; }
     if (action === 'session-permission') { const [sessionId, requestId, choice] = id.split('|'); await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`, { method: 'POST', body: JSON.stringify({ choice }) }); showNotice(choice === 'allow' ? '已允许这一次。' : '已拒绝。'); await refresh(); return; }
     if (action === 'answer-choice') { const split = id.lastIndexOf(':'); const answered = await api(`/api/cards/${id.slice(0, split)}/answer`, { method: 'POST', body: JSON.stringify({ choice: Number(id.slice(split + 1)) }) }); showNotice(wakeNotice(answered)); await refresh(); return; }
     if (action === 'delegate-card') {
@@ -356,7 +364,7 @@ document.addEventListener('click', async event => {
       if (!confirm('继续调度将新建会话、注入该存档最近 10 轮转录，并启动 Codex 消耗模型额度。继续？')) return;
       const resumed = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/continue`, { method: 'POST', body: JSON.stringify({}) });
       showNotice(`会话 ${resumed.id.slice(0, 8)} 已从存档继续。`);
-      state.projectFilter = projectName(resumed.project || '');
+      state.projectFilter = resumed.project || '';
       state.sessionTab = resumed.kind || 'scheduling'; state.selectedSession = resumed.id; state.archivedView = '';
       await refresh();
       return;
@@ -562,7 +570,7 @@ document.addEventListener('submit', async event => {
   }
   catch (error) { showNotice(error.message); }
 });
-$('new-rule').addEventListener('click', () => openRuleForm({ agents: state.agents, sources: state.sources, api, onSaved: refresh }));
+$('new-rule').addEventListener('click', () => openRuleForm({ agents: state.agents, sources: state.sources, projects: state.projects, api, onSaved: refresh }));
 $('authorize-back').addEventListener('click', () => showView('sessions'));
 $('archived-toggle').addEventListener('click', () => { state.archivedOpen = !state.archivedOpen; render(); });
 document.querySelectorAll('.session-kind-tabs [data-kind]').forEach(tab => tab.addEventListener('click', () => { state.sessionTab = tab.dataset.kind; state.selectedSession = ''; state.sessionQuery = ''; $('session-search').value = ''; render(); }));
@@ -655,7 +663,7 @@ async function createFromDialog() {
   const platform = $('new-session-platform').value || undefined;
   const session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform }) });
   showToast(`${KIND_NAMES[session.kind] || '会话'}已创建并进入${KIND_NAMES[session.kind] || '会话'}列表。`);
-  state.projectFilter = projectName(session.project || '');
+  state.projectFilter = session.project || '';
   state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; state.archivedView = ''; state.sessionQuery = '';
   $('session-search').value = '';
   closeNewSession();
@@ -705,7 +713,7 @@ $('conflict-continue').addEventListener('click', async () => {
   const { sessionId, kind, project } = pendingConflict;
   const draft = $('new-session-request').value.trim();
   closeNewSession();
-  state.projectFilter = projectName(project || ''); state.sessionTab = kind || 'scheduling'; state.selectedSession = sessionId; state.archivedView = ''; state.sessionQuery = '';
+  state.projectFilter = project || ''; state.sessionTab = kind || 'scheduling'; state.selectedSession = sessionId; state.archivedView = ''; state.sessionQuery = '';
   $('session-search').value = '';
   showView('sessions');
   await refresh();
@@ -771,7 +779,7 @@ async function submitProjectCreate(retry) {
     const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(retry ? { name, retryRemote: true } : { name }) });
     const created = result.project;
     if (!state.createdProjects.includes(created.path)) state.createdProjects.push(created.path);
-    state.projectFilter = projectName(created.path);
+    state.projectFilter = created.path;
     const ok = $('project-create-ok');
     ok.textContent = `✓ 创建成功：本地仓库 + GitHub 私有远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
     if (result.remote?.url) { ok.append(document.createTextNode(' 远端：')); const link = el('a', '', result.remote.url); link.href = result.remote.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; ok.append(link); }

@@ -2,8 +2,8 @@
 // 唯一写入口 applyPlatformModels：在状态锁内原子改 rules.json（生成「平台×档位」执行者与分档规则）、
 // detour-policy.json（开发/审阅/调度主备，频限绕行共用）与 platform-models.json（开关、三档模型、会话设置）。
 // 不认识具体模型的好坏：成本排序与底线在 dag-tier.mjs；这里只把人选定的模型落到中台可执行的配置。
-import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { accessSync, constants, copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readDetours, withStateLockAsync, DetourError } from './detour.mjs';
@@ -63,9 +63,25 @@ export const defaultCatalog = {
 };
 
 export function defaultModelOf(agent) {
+  let configModel = null;
+  if (Array.isArray(agent.command)) {
+    for (let i = 1; i < agent.command.length; i++) {
+      const arg = agent.command[i];
+      if ((arg === '--model' || arg === '-m') && agent.command[i + 1]) return agent.command[i + 1];
+      const explicit = /^(?:--model|-m)=(.+)$/.exec(arg);
+      if (explicit) return explicit[1];
+      if (agent.use !== 'codex') continue;
+      const override = arg === '-c' || arg === '--config' ? agent.command[++i] : /^(?:--config|-c)=(.*)$/.exec(arg)?.[1];
+      const match = /^\s*model\s*=\s*(.+?)\s*$/.exec(override || '');
+      if (!match) continue;
+      // Codex accepts TOML strings, falling back to the raw value; later -c entries win.
+      const value = match[1];
+      try { configModel = JSON.parse(value); }
+      catch { configModel = value.startsWith("'") && value.endsWith("'") ? value.slice(1, -1) : value; }
+    }
+  }
+  if (configModel !== null) return configModel;
   if (agent.model) return agent.model;
-  const flag = Array.isArray(agent.command) ? agent.command.indexOf('--model') : -1;
-  if (flag >= 0 && agent.command[flag + 1]) return agent.command[flag + 1];
   if (agent.use === 'codex') {
     try { return readFileSync(path.join(home(), '.codex', 'config.toml'), 'utf8').match(/^model\s*=\s*"([^"]+)"/m)?.[1] ?? null; } catch { return null; }
   }
@@ -82,10 +98,49 @@ export function defaultModelOf(agent) {
 // 可写优先，其次工作分配在用（preferred 顺序）、id 与程序同名、被规则引用更多。新程序登记后自动出现。
 const NON_AI_USES = new Set(['command', 'delivery', 'desktop', 'dsh', 'feishu', 'github', 'gitlab', 'webhook']);
 const HOST_NAMES = { codex: 'Codex', claude: 'Claude Code' };
+export const PLATFORM_CATALOG = Object.freeze([
+  { id: 'codex', name: 'Codex CLI', executable: 'codex', adapter: 'native', authCheck: 'manual', modelCatalog: 'local-models-json' },
+  { id: 'claude', name: 'Claude Code', executable: 'claude', adapter: 'native', authCheck: 'manual', modelCatalog: 'documented' },
+  { id: 'codebuddy', name: 'WorkBuddy / CodeBuddy', executable: 'codebuddy', adapter: 'acp', authCheck: 'unknown', modelCatalog: 'acp-help' },
+  { id: 'gemini', name: 'Gemini CLI', executable: 'gemini', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
+  { id: 'opencode', name: 'OpenCode', executable: 'opencode', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
+  { id: 'qwen', name: 'Qwen Code', executable: 'qwen', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
+]);
+const nativeSessions = new Set(['codex', 'claude']);
+function executableAvailable(command) {
+  if (!command) return false;
+  const candidates = command.includes(path.sep) ? [command] : (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, command));
+  return candidates.some(candidate => { try { accessSync(candidate, constants.X_OK); return true; } catch { return false; } });
+}
+function nativeAuthStatus(use, command) {
+  const args = use === 'codex' ? ['login', 'status'] : use === 'claude' ? ['auth', 'status', '--json'] : null;
+  if (!args) return 'unknown';
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (result.error) return 'unknown';
+  const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
+  if (use === 'codex') {
+    if (/^not logged in\b/im.test(output)) return 'unauthenticated';
+    if (/^logged in\b/im.test(output)) return 'authenticated';
+    return 'unknown';
+  }
+  try {
+    const status = JSON.parse(output);
+    if (status.loggedIn === true) return 'authenticated';
+    if (status.loggedIn === false) return 'unauthenticated';
+  } catch { /* Unknown CLI output must not be treated as authentication evidence. */ }
+  return 'unknown';
+}
+export function defaultProbe(agent) {
+  const command = agent.program || (Array.isArray(agent.command) ? agent.command[0] : (agent.use === 'codex' ? 'codex' : agent.use === 'claude' ? 'claude' : null));
+  const executable = executableAvailable(command);
+  const sessionAdapter = nativeSessions.has(agent.use) ? 'native' : agent.use === 'acp' && agent.sessionAdapter === 'verified-acp' ? 'verified-acp' : agent.use === 'acp' ? 'unknown' : null;
+  const authStatus = executable && nativeSessions.has(agent.use) ? nativeAuthStatus(agent.use, command) : 'unknown';
+  return { executable, authStatus, sessionAdapter };
+}
 const hostKey = agent => (agent.use === 'acp' && Array.isArray(agent.command) && agent.command[0] ? `acp:${agent.command[0]}` : agent.use);
 const accessRank = agent => ({ full: 0, edit: 1, read: 2 }[agent.access || 'edit'] ?? 1);
 
-export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [] } = {}) {
+export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [], probe = defaultProbe } = {}) {
   const groups = new Map();
   for (const [id, agent] of Object.entries(raw?.agents || {})) {
     if (!agent || !agent.use || NON_AI_USES.has(agent.use) || parseTierAgent(id)) continue;
@@ -104,7 +159,30 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
     const defaultModel = defaultModelOf(agent);
     // 平台默认模型总在可选清单里（如 claude 的别名清单不含具体版本号）。
     if (models?.length && defaultModel && !models.includes(defaultModel)) models = [...models, defaultModel];
-    return { id, name: HOST_NAMES[agent.use] || agent.name || id, use: agent.use, access: agent.access || 'edit', defaultModel, models: models?.length ? models : null, sessionCapable: SESSION_USES.has(agent.use) && (agent.access || 'edit') !== 'read' && (agent.use !== 'acp' || Array.isArray(agent.command) && agent.command.length > 0) };
+    const capability = probe(agent) || {};
+    const access = agent.access || 'edit';
+    const sessionCapable = access !== 'read' && (capability.sessionAdapter === 'native' || capability.sessionAdapter === 'verified-acp');
+    const authStatus = capability.authStatus || 'unknown';
+    const availability = capability.executable === false ? 'unavailable'
+      : agent.use === 'acp' && capability.sessionAdapter !== 'verified-acp' ? 'unknown'
+        : authStatus === 'unauthenticated' ? 'unauthenticated'
+          : authStatus === 'unknown' ? 'unknown'
+            : capability.executable === true ? 'available' : 'unknown';
+    const reasons = [];
+    if (availability === 'unavailable') reasons.push(`未找到可执行文件 ${Array.isArray(agent.command) ? agent.command[0] : agent.use}`);
+    if (agent.use === 'acp' && capability.sessionAdapter !== 'verified-acp') reasons.push('ACP 握手尚未验证');
+    if (authStatus === 'unknown') reasons.push('登录状态未能自动核实');
+    if (authStatus === 'unauthenticated') reasons.push('尚未登录');
+    if (access === 'read' && SESSION_USES.has(agent.use)) reasons.push('只读执行者不能启动会话');
+    const adapter = PLATFORM_CATALOG.find(entry => entry.id === agent.use || (entry.id === 'codebuddy' && agent.use === 'acp'));
+    return {
+      id, name: HOST_NAMES[agent.use] || agent.name || adapter?.name || id, use: agent.use, access,
+      sessionCapable, availability, authStatus,
+      defaultModel, models: models?.length ? models : null,
+      modelStatus: models?.length ? 'available' : 'catalog-unavailable',
+      unavailableReason: reasons.join('；') || (!models?.length ? '模型清单暂不可用' : undefined),
+      adapterKind: capability.sessionAdapter || 'unsupported',
+    };
   });
 }
 
@@ -166,17 +244,22 @@ function rolesByPlatform(raw, platforms, roles) {
   return Object.fromEntries(ROLES.map(role => [role, { primary: toPlatform(roles[role].primary), fallback: toPlatform(roles[role].fallback) }]));
 }
 
-export function readPlatformModels(config, { catalog = defaultCatalog, policy } = {}) {
+export function readPlatformModels(config, { catalog = defaultCatalog, policy, probe = defaultProbe } = {}) {
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   const saved = loadSettings(config);
   const policyRoles = currentRoles(config, policy);
-  const platforms = discoverPlatforms(raw, { catalog, preferred: preferredIds(saved, policyRoles) });
+  const platforms = discoverPlatforms(raw, { catalog, preferred: preferredIds(saved, policyRoles), probe });
   const roles = rolesByPlatform(raw, platforms, policyRoles);
+  const roleExecutors = Object.fromEntries(ROLES.map(role => [role, Object.fromEntries(['primary', 'fallback'].map(side => {
+    const id = policyRoles[role]?.[side];
+    return [side, { id: raw.agents?.[id] ? id : null, platform: roles[role]?.[side] || null }];
+  }))]));
   const suggested = suggestedSettings(platforms, roles);
   return {
     enabled: saved?.enabled === true,
     platforms: platforms.map(platform => ({ ...platform, tiers: saved?.platforms?.[platform.id] || null })),
     roles,
+    roleExecutors,
     sessions: saved?.sessions || suggested.sessions,
     suggested,
     lastSaved: saved?.savedAt ? { at: saved.savedAt, backup: saved.backup || null } : null,
@@ -333,6 +416,7 @@ export function sessionLaunch(config, kind, platformId = null) {
   try { raw = JSON.parse(readFileSync(config.rulesFile, 'utf8')); } catch { return null; }
   const agent = raw.agents?.[id];
   if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') return null;
+  if (agent.use === 'acp' && agent.sessionAdapter !== 'verified-acp') return null;
   const tier = item?.tier && TIERS.includes(item.tier) ? item.tier : 'light';
   const model = saved?.platforms?.[id]?.[tier] || (platformId ? null : undefined);
   if (model === undefined) return null;
@@ -346,10 +430,10 @@ export function sessionLaunch(config, kind, platformId = null) {
 }
 
 // 新建会话可选的平台清单（网页与 App 的平台选择共用）：只列可开会话的可写平台。
-export function sessionPlatforms(config, { catalog = defaultCatalog } = {}) {
-  const data = readPlatformModels(config, { catalog });
+export function sessionPlatforms(config, { catalog = defaultCatalog, probe = defaultProbe } = {}) {
+  const data = readPlatformModels(config, { catalog, probe });
   const saved = loadSettings(config);
-  return data.platforms.filter(platform => platform.sessionCapable).map(platform => ({
+  return data.platforms.filter(platform => platform.sessionCapable && platform.availability === 'available').map(platform => ({
     id: platform.id, name: platform.name, use: platform.use, defaultModel: platform.defaultModel,
     models: platform.models, tiers: platform.tiers || null,
     isDefault: saved?.enabled === true && saved.sessions && (saved.sessions.design?.platform === platform.id || saved.sessions.normal?.platform === platform.id),

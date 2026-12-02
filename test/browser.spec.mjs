@@ -10,6 +10,8 @@ import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const root = mkdtempSync(path.join(tmpdir(), 'console-browser-data-'));
 const demoRepo = path.join(root, 'demo-repo'); mkdirSync(path.join(demoRepo, '.git'), { recursive: true });
+const duplicateRepoA = path.join(root, 'workspace-a', 'repo'); mkdirSync(path.join(duplicateRepoA, '.git'), { recursive: true });
+const duplicateRepoB = path.join(root, 'workspace-b', 'repo'); mkdirSync(path.join(duplicateRepoB, '.git'), { recursive: true });
 const profile = mkdtempSync(path.join(tmpdir(), 'console-browser-profile-'));
 const output = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const snapshot = {
@@ -215,6 +217,21 @@ try {
   };
   const filterOptions = await page.locator('#project-filter').locator('option').allInnerTexts();
   assert.ok(filterOptions.includes('全部项目'), 'project filter must offer an explicit 全部 option');
+  const canonicalProjects = [demoRepo, duplicateRepoA, duplicateRepoB].sort();
+  for (const selector of ['#project-filter', '#new-session-project', '#authorize-project']) {
+    const values = await page.locator(selector).locator('option').evaluateAll(options => options.map(option => option.value).filter(Boolean).sort());
+    assert.deepEqual(values.filter(value => canonicalProjects.includes(value)), canonicalProjects, `${selector} must expose every catalog path including same-name repos`);
+  }
+  await page.locator('#project-filter').selectOption(duplicateRepoA);
+  await page.locator('#refresh').click();
+  assert.equal(await page.locator('#project-filter').inputValue(), duplicateRepoA, 'project filter selection must survive a refresh by canonical path');
+  await page.locator('#project-filter').selectOption('');
+  await page.locator('[data-view="rules"]').click();
+  await page.locator('#new-rule').click();
+  const ruleProjectValues = await page.locator('#rule-form-container [name="cwd"]').locator('option').evaluateAll(options => options.map(option => option.value).filter(Boolean).sort());
+  assert.deepEqual(ruleProjectValues, canonicalProjects, 'rule working-directory selector must use the same catalog path IDs');
+  await page.locator('#rule-dialog').getByRole('button', { name: '取消' }).click();
+  await page.locator('[data-view="overview"]').click();
   assert.equal(await page.locator('#attention-list').count(), 1, 'overview must have one attention list');
   // 运行环境从总览搬到管理后台的「运行环境」分区，内容仍随实时快照刷新
   assert.equal(await page.locator('#view-overview #environment-list').count(), 0, 'overview must no longer host the runtime environment panel');
@@ -239,11 +256,11 @@ try {
   assert.ok(attentionBefore.includes('wb-hy4-browser') || attentionBefore.includes('没有等待调度处理的事'), 'scheduling queue only lists scheduling-handleable items (detours count as scheduling-handled)');
   const metric = async index => page.locator('#summary .metric').nth(index).innerText();
   assert.match(await metric(2), /9/, 'unfiltered summary uses the hub totals');
-  await page.locator('#project-filter').selectOption(path.basename(root));
+  await page.locator('#project-filter').selectOption(root);
   assert.match(await metric(0), /正在运行[\s\S]*1/, 'scoped summary counts only the filtered project running rounds');
   assert.match(await metric(2), /今日完成[\s\S]*2[\s\S]*1,000 Token/, 'scoped summary totals come from that project rule lines');
   assert.match(await metric(2), /今日费用 \$0\.50/, 'scoped summary cost comes from that project usage');
-  await page.locator('#project-filter').selectOption('beta');
+  await page.locator('#project-filter').selectOption('/elsewhere/beta');
   assert.match(await metric(1), /等待重试[\s\S]*2/, 'switching the filter rescopes every metric');
   assert.match(await metric(2), /未上报/, 'a project without reported cost must not fabricate one');
   assert.ok(!(await page.locator('#running-list').innerText()).includes('恢复测试'), 'project filter must hide other projects from running list');
@@ -283,7 +300,7 @@ try {
     assert.equal(await card.getByRole('button', { name: '退回调度处理', exact: true }).count(), 1, 'every open card must expose exactly one delegate action');
   }
   assert.deepEqual(await betaCard.locator('[data-action="answer-choice"]').allInnerTexts(), ['继续', '暂停'], 'adding the delegate action must not change original option order');
-  await page.locator('#project-filter').selectOption('beta');
+  await page.locator('#project-filter').selectOption('/elsewhere/beta');
   await page.waitForTimeout(300);
   assert.equal(await page.locator('.decision-card').count(), 1, 'cards view must filter by project');
   assert.ok((await page.locator('.decision-card').first().innerText()).includes('是否继续测试'), 'only the beta project card stays visible');
@@ -372,7 +389,7 @@ try {
   assert.equal(snapshot.cards.find(card => card.id === 12)?.state, 'closed', 'source card must be closed only after the event is accepted');
   await page.setViewportSize({ width: 360, height: 800 });
   await page.getByRole('button', { name: '调度规则', exact: true }).click(); await page.getByRole('button', { name: '新建规则', exact: true }).click();
-  await page.getByLabel('规则名称').fill('手机创建测试'); await page.getByLabel('Cron 表达式').fill('0 9 * * *'); await page.getByLabel('工作目录').fill(root); await page.getByLabel('处理说明').fill('验证手机表单');
+  await page.getByLabel('规则名称').fill('手机创建测试'); await page.getByLabel('Cron 表达式').fill('0 9 * * *'); await page.getByLabel('工作目录').selectOption(demoRepo); await page.getByLabel('处理说明').fill('验证手机表单');
   await page.getByRole('button', { name: '创建规则', exact: true }).click();
   try { await page.locator('#rule-dialog').waitFor({ state: 'hidden', timeout: 5000 }); }
   catch (error) { console.log('DIALOG DIAGNOSTIC:', await page.locator('#rule-dialog').innerText()); console.log('HUB REQUESTS:', hub.requests.map(x => x.url)); throw error; }
@@ -431,7 +448,7 @@ try {
   await page.waitForTimeout(4500);
   assert.equal(await page.evaluate(node => node.isConnected && document.activeElement === node, chatNode), true, 'session chat input DOM node must survive background refreshes while it holds a draft');
   await probeCompositionAcrossRefresh(chatInput, '拼音补输入');
-  assert.equal(await page.locator('#project-filter').inputValue(), 'demo-repo', 'starting a session must switch the project filter to the new session so the card stays visible');
+  assert.equal(await page.locator('#project-filter').inputValue(), demoRepo, 'starting a session must switch the project filter to the new session so the card stays visible');
   assert.equal(await page.locator('#clear-project-filter').getAttribute('hidden'), null, 'a clear-filter button must be shown while a filter is active');
   await page.getByRole('button', { name: '总览', exact: true }).click();
   // 总览常驻 DAG 入口：当前没有运行中的 DAG 也能进入执行授权页（11-19：入口只藏在运行详情里，到不了）。
@@ -609,13 +626,13 @@ try {
   await page.locator('#refresh').click();
   await page.waitForTimeout(300);
   assert.equal(await page.locator('#progress-state').isHidden(), true, 'recovered refresh must clear the error state');
-  await page.locator('#project-filter').selectOption('demo-repo');
+  await page.locator('#project-filter').selectOption(demoRepo);
   await page.waitForTimeout(300);
   assert.equal(await page.locator('#progress-list .list-row').count(), 1, 'project filter keeps only the matching chain row');
   await page.locator('#project-filter').selectOption('');
   await page.waitForTimeout(300);
   assert.equal(await page.locator('#progress-list').getByText('无节点计划').count(), 0, 'projects without a node plan must never appear in project progress');
-  await page.locator('#project-filter').selectOption('beta');
+  await page.locator('#project-filter').selectOption('/elsewhere/beta');
   await page.waitForTimeout(200);
   await page.locator('#clear-project-filter').click();
   assert.equal(await page.locator('#project-filter').inputValue(), '', 'clear-filter must reset the project filter');

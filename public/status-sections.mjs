@@ -92,10 +92,20 @@ export function splitRunSections(snapshot, models = {}, now = new Date(), rules 
   };
 }
 
-export function matchesProject(value, filter) {
+export function matchesProject(value, filter, projects = []) {
   if (!filter) return true;
-  return projectName(value) === projectName(filter);
+  const selected = String(filter).trim();
+  const actual = String(value || '').trim();
+  if (pathLike(selected)) {
+    if (pathLike(actual)) return actual === selected;
+    const name = projectName(selected);
+    const sameName = projects.filter(project => projectName(project.path || project.name || '') === name);
+    return sameName.length === 1 && projectName(actual) === name;
+  }
+  return projectName(actual) === projectName(selected);
 }
+
+function pathLike(value) { return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value); }
 
 export function collectProjects({ rules = [], runs = [], cards = [], sessions = [] } = {}) {
   const projects = [];

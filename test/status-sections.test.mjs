@@ -82,14 +82,24 @@ test('decision cards fall back to their creating rule workdir so cards can be gr
   assert.equal(matchesProject(projectForCard({ rule: 'V6开发' }, rules), 'guide-app'), true, 'the rule-derived project must match the project filter by basename');
 });
 
-test('project filter matches by project basename across identifier styles', () => {
+test('project filter uses exact canonical paths and retains legacy name matching', () => {
   assert.equal(matchesProject('/workspace/demo', ''), true);
   assert.equal(matchesProject('/workspace/demo', '/workspace/demo'), true);
   assert.equal(matchesProject('/workspace/demo', 'owner/demo'), true);
   assert.equal(matchesProject('/workspace/demo', '/workspace/demo2'), false);
-  assert.equal(matchesProject('/alpha/demo', '/beta/demo'), true);
+  assert.equal(matchesProject('/alpha/demo', '/beta/demo'), false, 'distinct same-name repos must remain separate when filtered by path');
+  assert.equal(matchesProject('/alpha/demo', 'demo'), true, 'legacy basename filters remain supported');
   assert.equal(matchesProject('未识别', '未识别'), true);
   assert.equal(matchesProject('', ''), true);
+});
+
+test('canonical project filters accept legacy names only when the basename is unique', () => {
+  const unique = [{ name: 'demo', path: '/workspace/demo' }];
+  const duplicate = [{ name: 'demo', path: '/alpha/demo' }, { name: 'demo', path: '/beta/demo' }];
+  assert.equal(matchesProject('demo', '/workspace/demo', unique), true);
+  assert.equal(matchesProject('/beta/demo', '/alpha/demo', duplicate), false);
+  assert.equal(matchesProject('demo', '/alpha/demo', duplicate), false);
+  assert.equal(matchesProject('/alpha/demo', '/alpha/demo', duplicate), true);
 });
 
 test('collectProjects gathers unique project identities across rules, runs, cards and sessions', () => {

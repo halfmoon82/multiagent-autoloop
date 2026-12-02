@@ -1,6 +1,6 @@
 // 管理后台 · 平台与模型 浏览器回归：临时运行目录 + 假 Hub + 临时浏览器 profile，不调用真实模型、不碰真实规则。
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,10 @@ import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const root = mkdtempSync(path.join(tmpdir(), 'console-admin-data-'));
 const repo = path.join(root, 'auto'); mkdirSync(path.join(repo, '.git'), { recursive: true });
+const cliBin = path.join(root, 'bin'); mkdirSync(cliBin);
+const previousPath = process.env.PATH;
+for (const name of ['codex', 'claude']) { const file = path.join(cliBin, name); writeFileSync(file, '#!/bin/sh\nexit 0\n'); chmodSync(file, 0o755); }
+process.env.PATH = `${cliBin}${path.delimiter}/usr/bin:/bin`;
 const profile = mkdtempSync(path.join(tmpdir(), 'console-admin-profile-'));
 const output = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rulesFile = path.join(root, 'rules.json');
@@ -63,12 +67,12 @@ try {
   assert.equal(await page.getByLabel('Claude Code 中档').inputValue(), 'claude-sonnet-5-5');
   assert.equal(await page.getByText('（不可用）').count(), 0, '预填值都必须是可选项');
 
-  // 会话平台：Codex / Claude Code / WorkBuddy 都可选；没有会话适配器的 Gemini 显示未接入且不可选
+  // 未能核实 CLI 登录态或 ACP 握手的平台不得作为可用选择
   const designOptions = await page.getByLabel('设计会话平台').locator('option').evaluateAll(nodes => nodes.map(n => ({ text: n.textContent, disabled: n.disabled, selected: n.selected })));
-  assert.ok(designOptions.some(o => o.text === 'Gemini CLI（未接入）' && o.disabled));
-  assert.ok(designOptions.some(o => o.text === 'WorkBuddy AI' && !o.disabled), 'WorkBuddy 已接入会话');
-  assert.ok(designOptions.some(o => o.text === 'Claude Code' && !o.disabled), 'Claude Code 已接入会话');
-  assert.ok(designOptions.some(o => o.text === 'Codex' && !o.disabled && o.selected), '设计会话预填 Codex 平台');
+  assert.ok(designOptions.some(o => o.text.includes('Gemini CLI') && o.disabled));
+  assert.ok(designOptions.some(o => o.text.includes('WorkBuddy AI') && o.disabled), 'WorkBuddy remains unavailable until ACP and authentication are verified');
+  assert.ok(designOptions.some(o => o.text.includes('Claude Code') && o.disabled), 'Claude cannot be selected with unknown authentication status');
+  assert.ok(designOptions.some(o => o.text.includes('Codex') && o.disabled && o.selected), 'unverified Codex remains visible as the saved default but cannot be newly selected');
 
   // 打开开关 → 改调度会话档位 → 预览实时变化
   await page.getByRole('switch', { name: '按档位选模型' }).click();
@@ -116,5 +120,5 @@ try {
   assert.deepEqual(errors.filter(text => !/status of 400/.test(text)), []);
   console.log('PASS browser-admin: platform discovery, prefill, session platform gating, preview, validation error, save, disable, narrow layout');
 } finally {
-  if (context) await context.close(); await close(consoleServer); await close(hub.server); rmSync(root, { recursive: true, force: true }); rmSync(profile, { recursive: true, force: true });
+  if (context) await context.close(); await close(consoleServer); await close(hub.server); if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath; rmSync(root, { recursive: true, force: true }); rmSync(profile, { recursive: true, force: true });
 }
