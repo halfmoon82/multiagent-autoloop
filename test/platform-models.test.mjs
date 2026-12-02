@@ -169,6 +169,31 @@ test('ACP 会话启动动态验证握手，不要求 rules.json 保存控制台�
   } finally { rmSync(config.root, { recursive: true, force: true }); }
 });
 
+for (const args of [['--model', 'registered-exact'], ['--model=registered-exact'], ['-m', 'registered-exact'], ['-m=registered-exact']]) {
+  for (const tierModel of [null, 'tier-exact']) {
+    test(`ACP session launch ${tierModel ? 'replaces the registered model with a tier override' : 'preserves the registered model without a tier override'} (${args.join(' ')})`, async () => {
+      const config = setup({ agents: {}, rules: [] });
+      const executable = path.join(config.root, 'acp-fixture');
+      try {
+        writeFileSync(executable, `#!${process.execPath}\nprocess.stdin.once('data', chunk => { const request = JSON.parse(chunk); if (request.method !== 'initialize') process.exit(3); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1 } }) + '\\n'); setInterval(() => {}, 1000); });\n`);
+        chmodSync(executable, 0o755);
+        const command = [executable, '--acp', ...args, '--permission-mode', 'plan'];
+        const agent = { use: 'acp', access: 'edit', command };
+        writeFileSync(config.rulesFile, JSON.stringify({ agents: { buddy: agent }, rules: [] }));
+        if (tierModel) writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({
+          enabled: true, platforms: { buddy: { standard: tierModel } }, sessions: { normal: { platform: 'buddy', tier: 'standard' } },
+        }));
+        const launch = await sessionLaunch(config, 'normal', 'buddy');
+        assert.equal(launch.model, tierModel);
+        assert.deepEqual(launch.command, tierModel ? [executable, '--acp', '--permission-mode', 'plan'] : command);
+        assert.deepEqual(rulesOf(config).agents.buddy, agent, 'registered command and access are not rewritten');
+        writeFileSync(config.rulesFile, JSON.stringify({ agents: { buddy: { ...agent, access: 'read' } }, rules: [] }));
+        assert.equal(await sessionLaunch(config, 'normal', 'buddy'), null, 'read/plan executors remain ineligible for writable sessions');
+      } finally { rmSync(config.root, { recursive: true, force: true }); }
+    });
+  }
+}
+
 test('生产平台探测识别已登录的 Codex 和 Claude CLI，不调用模型', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'pm-auth-'));
   const bin = path.join(root, 'bin');

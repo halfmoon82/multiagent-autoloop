@@ -457,8 +457,8 @@ export async function sessionLaunch(config, kind, platformId = null) {
     if (!Array.isArray(agent.command) || !agent.command.length) return null;
     command = [];
     for (let i = 0; i < agent.command.length; i++) {
-      if (agent.command[i] === '--model' || agent.command[i] === '-m') { i++; continue; }
-      if (/^(--model|-m)=/.test(agent.command[i])) continue;
+      if (model && (agent.command[i] === '--model' || agent.command[i] === '-m')) { i++; continue; }
+      if (model && /^(--model|-m)=/.test(agent.command[i])) continue;
       command.push(agent.command[i]);
     }
   }
