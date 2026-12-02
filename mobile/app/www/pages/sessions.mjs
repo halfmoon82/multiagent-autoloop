@@ -1237,6 +1237,10 @@ export function mount(ctx) {
   composerInput.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
+      // 空输入回车=静默无操作，与发送按钮 disabled 同口径（canSend）：Android IME 在通知深链
+      // 进会话、输入连接关闭/焦点恢复时会补发合成 Enter，不得因此弹「请先输入消息内容」错误横幅。
+      const empty = autogrow ? !autogrow.canSend(composerInput.value) : !composerInput.value.trim();
+      if (empty) return;
       void sendComposer(false);
     }
   });
