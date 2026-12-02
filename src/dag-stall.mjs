@@ -110,7 +110,8 @@ export function findDagGated(runs, { now = Date.now(), thresholdMs = STALL_THRES
 // 「claimed 接单后未回执」发现（无模型）：worker 已接单但长期没交付，控制器不会自动重试，
 // 需要调度会话核实 worker 是否存活、必要时换打法重派。与「报错卡住」「gated」并列：
 // 不是失败（不 gate），但长期没人接手值得调度方知道。
-// since 用 updatedAt（claimed 迁移时间）；同一节点同一 since 只报一次（事件 id 含 since，中台按 id 去重）。
+// since 用 updatedAt（claimed 迁移时间；中台排队期间控制器会刷新心跳，故也可能是最后心跳时间）；
+// 同一节点同一 since 只报一次（事件 id 含 since，中台按 id 去重）。
 export function findDagClaimedStalls(runs, { now = Date.now(), thresholdMs = CLAIMED_STALL_THRESHOLD_MS } = {}) {
   const stalled = [];
   for (const run of runs || []) {
@@ -126,8 +127,12 @@ export function findDagClaimedStalls(runs, { now = Date.now(), thresholdMs = CLA
       const since = latest.updatedAt ? new Date(latest.updatedAt).getTime() : (latest.createdAt ? new Date(latest.createdAt).getTime() : null);
       if (!Number.isFinite(since)) continue;
       if (now - since < thresholdMs) continue;
+      const queuedStall = Number(latest.hub?.queuedSinceMs) > 0;
       stalled.push({ runId: run.runId, planId: run.planId, project: run.project, nodeId, state: node.state,
-        since, count: 1, claimedStall: true, error: `Hub run ${latest.runId} 已 claimed ${Math.round((now - since) / 60000)} 分钟，worker 接单后未回执（控制器不会自动重试，请核实 worker 是否存活，必要时换打法重派）` });
+        since, count: 1, claimedStall: true, queuedStall,
+        error: queuedStall
+          ? `Hub run ${latest.runId} 排队 ${Math.round((now - since) / 60000)} 分钟仍未被 worker 接单（心跳上限已过；控制器不会自动重试，请核实 worker 是否存活/规则与队列是否正常，必要时换打法重派）`
+          : `Hub run ${latest.runId} 已 claimed ${Math.round((now - since) / 60000)} 分钟，worker 接单后未回执（控制器不会自动重试，请核实 worker 是否存活，必要时换打法重派）` });
     }
   }
   return stalled;
