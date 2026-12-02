@@ -693,3 +693,16 @@ test('conformance：checks 全绿但缺显式设计结论仍不 merge，回到�
   assert.equal(s.runOf('ui', 'review').attempt, 2);
   assert.ok(!['blocked', 'gated'].includes(s.ctl.snapshot().nodes.ui.state));
 });
+
+test('空 tick 不重写 root：publish 无变化时 updatedAt 不空转，DAG 列表缓存才能命中', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick();                       // 首轮派发并落盘
+  const before = s.store.getRun(s.root.runId).updatedAt;
+  s.clock.t += 1000;
+  await s.ctl.tick();                       // Hub 无新回执，节点视图无变化
+  assert.equal(s.store.getRun(s.root.runId).updatedAt, before, '空 tick 不写 root');
+  s.claimAll(); assert.ok(s.hub.last('a'));
+  s.receipt('a', 'dev', 'done'); s.clock.t += 1000;
+  await s.ctl.tick();                       // 有状态变化时必须落盘
+  assert.notEqual(s.store.getRun(s.root.runId).updatedAt, before, '状态变化后更新 root');
+});

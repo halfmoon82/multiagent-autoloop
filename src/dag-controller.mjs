@@ -84,7 +84,9 @@ export function loadNodeStates(root) {
       designConformance: ui ? false : null, designStatus: ui ? 'missing' : 'not-required',
       designEvidenceState: ui ? 'missing' : 'not-required', designEvidenceIdentity: null,
       reworkRecords: [],
-      ...(saved[node.id] || { state: 'pending', slot: null, branch: `feat/dag-${seg(root.runId)}-${seg(node.id)}`, model: null, todo: null }),
+      // 深拷贝已落盘视图：控制器后续修改 st 不得顺带改到 root.publish 内存对象，
+      // persist 才能靠序列化比较判断本轮是否真的有变化。
+      ...(saved[node.id] ? structuredClone(saved[node.id]) : { state: 'pending', slot: null, branch: `feat/dag-${seg(root.runId)}-${seg(node.id)}`, model: null, todo: null }),
     };
     // 查询视图每次都按当前 SHA 失效；旧 accepted/merged 不得反推两项结论。
     const review = n.codeReviewEvidence;
@@ -114,7 +116,7 @@ export function loadNodeStates(root) {
     } else { n.designConformance = null; n.designEvidenceState = 'not-required'; }
     nodes[node.id] = n;
   }
-  return { nodes, approachChanges: root.publish?.approachChanges || [] };
+  return { nodes, approachChanges: structuredClone(root.publish?.approachChanges || []) };
 }
 
 // 节点状态视图与 revive 请求共用：控制台 API 只写待办（不直接迁移节点状态），
@@ -159,7 +161,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   const latest = (root, nodeId, role) => store.listRuns()
     .filter(r => r.project === root.project && r.planId === root.planId && r.nodeId === nodeId && r.role === role)
     .reduce((best, r) => !best || r.generation > best.generation || (r.generation === best.generation && r.attempt > best.attempt) ? r : best, null);
-  const persist = (root, st) => store.updateRun(root.runId, { publish: { nodes: st.nodes, approachChanges: st.approachChanges } });
+  // 空 tick 不重写 root：控制器每 15s 跑一轮，若无节点状态变化仍落盘会让 updatedAt 空转，
+  // 使 /api/dag-runs 的「updatedAt 变化即失效」缓存永远命中不了。只在 publish 内容变化时写。
+  const persist = (root, st) => {
+    const next = { nodes: st.nodes, approachChanges: st.approachChanges };
+    const current = { nodes: root.publish?.nodes || {}, approachChanges: root.publish?.approachChanges || [] };
+    if (JSON.stringify(current) === JSON.stringify(next)) return root;
+    return store.updateRun(root.runId, { publish: next });
+  };
 
   const load = root => loadNodeStates(root);
 
