@@ -614,7 +614,7 @@ async function loadSessionPlatforms() {
   const previous = select.value;
   try {
     const { platforms = [] } = await api('/api/session-platforms');
-    select.replaceChildren(new Option('默认（管理后台设置）', ''), ...platforms.map(item => new Option(`${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}`, item.id)));
+    select.replaceChildren(new Option('默认（管理后台设置）', ''), ...platforms.map(item => new Option(`${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ' · 状态未知，可试运行' : ''}`, item.id)));
     if ([...select.options].some(option => option.value === previous)) select.value = previous;
   } catch { /* 平台清单暂不可用：保留「默认」，不阻断创建 */ }
 }

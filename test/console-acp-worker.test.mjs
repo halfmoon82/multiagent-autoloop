@@ -72,7 +72,7 @@ for (const ending of ['end_turn', 'cancelled', 'error', 'timeout']) {
 test('Hub worker runs through console mode verification and permission callbacks, including owner approval', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'console-worker-'));
   const project = path.join(root, 'project'); mkdirSync(project, { recursive: true }); execFileSync('git', ['init', project], { stdio: 'ignore' });
-  const command = ['/opt/bin/codebuddy', '--acp', '--permission-mode', 'default'];
+  const command = [process.execPath, '--acp', '--permission-mode', 'default'];
   const rulesFile = path.join(root, 'rules.json');
   writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { use: 'console-acp', access: 'edit', worker: 'local', command, model: 'metadata-model' } }, rules: [] }));
   const calls = [
@@ -91,7 +91,7 @@ test('Hub worker runs through console mode verification and permission callbacks
     const response = await post({ requestId: randomUUID(), command, model: 'metadata-model', cwd: project, prompt: 'fixture development task' });
     assert.equal(response.status, 201, JSON.stringify(response.body));
     const started = response.body;
-    assert.deepEqual(spawned, ['/opt/bin/codebuddy', ['--acp', '--permission-mode', 'default', '--model', 'metadata-model']]);
+    assert.deepEqual(spawned, [process.execPath, ['--acp', '--permission-mode', 'default', '--model', 'metadata-model']]);
     await waitFor(() => manager.list()[0]?.pendingPermissions?.length === 2);
     assert.deepEqual(fake.outcomes['perm-0'], { outcome: 'selected', optionId: 'allow' });
     assert.deepEqual(fake.outcomes['perm-1'], { outcome: 'selected', optionId: 'allow' });

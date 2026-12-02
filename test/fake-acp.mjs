@@ -4,7 +4,7 @@ const line = value => `${JSON.stringify(value)}\n`;
 
 // 最小假 ACP 适配器：首个 prompt 返回后依次下发 permissions 中的 session/request_permission，
 // 并按 id 收集控制台的裁决（outcomes[id]）。
-export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null } = {}) {
+export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0 } = {}) {
   const requests = [];
   const outcomes = {};
   const stdin = new PassThrough(); const stdout = new PassThrough(); const stderr = new PassThrough();
@@ -24,7 +24,7 @@ export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0,
         if (initializeDelayMs) setTimeout(initialized, initializeDelayMs);
         else initialized();
       }
-      else if (message.method === 'session/new') respond(message, { sessionId: 'fake-session' });
+      else if (message.method === 'session/new') respond(message, { sessionId: 'fake-session', ...(newModel ? { configOptions: [{ id: 'model', currentValue: newModel }] } : {}) });
       // 对齐 @agentclientprotocol/codex-acp@2.6.0 真实行为：set_mode 成功响应是空对象，configOptions 只在 set_config_option 响应里。
       else if (message.method === 'session/set_mode') {
         if (failSetMode) stdout.write(line({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'mode unavailable' } }));
@@ -35,12 +35,13 @@ export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0,
         setTimeout(() => {
           updates.forEach(update => stdout.write(line({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session', update } })));
           permissions.forEach((params, i) => stdout.write(line({ jsonrpc: '2.0', id: `perm-${i}`, method: 'session/request_permission', params: { sessionId: 'fake-session', ...params } })));
-          respond(message, { stopReason: 'end_turn' });
-        }, 0);
+          if (promptError) stdout.write(line({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: promptError } }));
+          else respond(message, { stopReason });
+        }, promptDelayMs);
       } else if (message.method === 'session/close' || message.method === 'session/cancel') respond(message, {});
     }
   });
-  return { child, requests, outcomes };
+  return { child, requests, outcomes, reportModel: value => { modelValue = value; } };
 }
 
 export const ALLOW_ONCE = [{ optionId: 'allow', name: '允许', kind: 'allow_once' }, { optionId: 'deny', name: '拒绝', kind: 'reject_once' }];

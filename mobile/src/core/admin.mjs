@@ -27,7 +27,7 @@ export function assignmentReason(platform, role, draft) {
   if (!tiersComplete(draft.platforms[platform.id])) return '尚未配齐三档模型';
   if (['design', 'normal'].includes(role)) {
     if (!platform.sessionCapable) return platform.unavailableReason || '会话适配器未验证';
-    if (platform.availability !== 'available') return platform.unavailableReason || '平台状态尚未核实';
+    if (platform.sessionSelectable !== true && platform.availability !== 'available') return platform.unavailableReason || '平台状态尚未核实';
   }
   return '';
 }
@@ -35,6 +35,19 @@ export function assignmentReason(platform, role, draft) {
 export function modelChoiceOptions(platform) {
   return (platform.modelOptions || (platform.models || []).map(id => ({ id, label: id })))
     .map(m => [m.id, `${m.label}${m.label !== m.id ? ` · ${m.id}` : ''}${m.credits ? ` · ${m.credits}` : ''}${m.support === 'unknown' ? '（已配置，支持情况未核实）' : ''}`]);
+}
+
+export function runtimeValidationSummary(proof) {
+  const status = { 'recent-success': '近期成功（连接）', expired: '已过期', failed: '最近尝试失败', pending: '验证中', invalidated: '配置或 CLI 已变更', unverified: '未验证' }[proof?.status] || '未验证';
+  const parts = [status];
+  if (proof?.requestedModel) parts.push(`请求：${proof.requestedModel}`);
+  if (proof?.reportedModel) parts.push(`报告：${proof.reportedModel}`);
+  if (proof?.source === 'server-acp-prompt') parts.push('来源：服务端 ACP prompt');
+  if (proof?.source === 'server-acp-session') parts.push('来源：服务端 ACP 会话');
+  if (proof?.verifiedAt) parts.push(`验证：${proof.verifiedAt}`);
+  else if (proof?.attemptedAt) parts.push(`尝试：${proof.attemptedAt}`);
+  if (proof?.expiresAt) parts.push(`到期：${proof.expiresAt}`);
+  return parts.join(' · ');
 }
 
 // 服务端响应形态校验：形态不对直接报错回显，不用默认值掩盖。
@@ -91,6 +104,9 @@ export function buildAdminPlatformPage(data) {
     availability: platform.availability,
     unavailableReason: platform.unavailableReason,
     sessionCapable: platform.sessionCapable !== false,
+    sessionSelectable: platform.sessionSelectable,
+    authStatus: platform.authStatus,
+    runtimeValidation: platform.runtimeValidation,
     access: platform.access || null,
     isNew: Boolean(valid.lastSaved) && !platform.tiers,
   }));

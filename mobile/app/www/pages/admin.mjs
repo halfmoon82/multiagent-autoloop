@@ -172,6 +172,10 @@ async function loadPlatform(ctx, model, host) {
       box.append(title);
       if (platform.isNew) title.append(document.createTextNode(' '), el('span', 'core-status good', '新发现'));
       box.append(el('p', 'core-meta', `默认：${platform.defaultModel}${platform.models ? ` · ${platform.modelCount} 个可选模型` : ' · 读不到模型清单，请手填'}`));
+      if (platform.runtimeValidation) {
+        box.append(el('p', 'core-meta', `登录：${platform.authStatus === 'unknown' ? '无法核实' : platform.authStatus} · 默认模型：${model.runtimeValidationSummary(platform.runtimeValidation.models[platform.defaultModel])}`));
+        if (platform.unavailableReason) box.append(el('p', 'core-meta', platform.unavailableReason));
+      }
       for (const [tier, label] of model.ADMIN_TIERS) {
         const value = draft.platforms[platform.id]?.[tier] || '';
         const setValue = next => change(d => { d.platforms[platform.id] = { ...(d.platforms[platform.id] || {}), [tier]: next }; });
@@ -185,6 +189,7 @@ async function loadPlatform(ctx, model, host) {
           control.addEventListener('change', () => setValue(control.value.trim()));
         }
         box.append(field(label, control));
+        if (platform.runtimeValidation) box.append(el('p', 'core-meta', model.runtimeValidationSummary(platform.runtimeValidation.models[value] || { requestedModel: value })));
       }
       plat.append(box);
     }

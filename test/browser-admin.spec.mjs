@@ -47,6 +47,7 @@ const sessions = { async list() { return []; }, async listArchived() { return []
 const consoleServer = createConsoleServer({ hubUrl: hub.url, ownerKey: 'not-returned', rulesFile, cliPath: '/nonexistent', root, projectRoots: [root], platformCatalog: catalog, platformCheck: async () => {} }, sessions);
 const url = await listen(consoleServer);
 let context;
+let interactiveBuddy = false;
 try {
   context = await chromium.launchPersistentContext(profile, { channel: 'chrome', headless: true, viewport: { width: 1440, height: 1000 } });
   const page = await context.newPage(); const errors = [];
@@ -54,6 +55,13 @@ try {
     if (route.request().method() !== 'GET') return route.continue();
     const response = await route.fetch(); const data = await response.json();
     for (const platform of data.platforms) if (platform.unavailableReason) platform.unavailableReason += ' · Authentication and adapter metadata have not yet been independently verified for this locally registered platform';
+    if (interactiveBuddy) {
+      const buddy = data.platforms.find(p => p.id === 'workbuddy');
+      Object.assign(buddy, { use: 'console-acp', access: 'edit', sessionCapable: true, sessionSelectable: true, availability: 'unknown', authStatus: 'unknown', runtimeValidation: { models: {
+        hy3: { status: 'recent-success', source: 'server-acp-prompt', requestedModel: 'hy3', reportedModel: 'hy3', verifiedAt: '2026-12-02T09:00:00Z', expiresAt: '2026-12-02T15:00:00Z' },
+        'hy4-preview': { status: 'unverified', requestedModel: 'hy4-preview' },
+      } } });
+    }
     await route.fulfill({ response, json: data });
   });
   page.on('pageerror', error => errors.push(error.message));
@@ -169,6 +177,24 @@ try {
   const off = JSON.parse(readFileSync(rulesFile, 'utf8'));
   assert.ok(!Object.keys(off.agents).some(id => /-tier-/.test(id)));
   assert.equal(off.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full');
+
+  interactiveBuddy = true;
+  await page.reload();
+  await page.getByRole('button', { name: '管理后台', exact: true }).click();
+  for (const label of ['设计会话平台', '普通会话平台']) {
+    assert.equal(await page.getByLabel(label).locator('option[value="workbuddy"]').isDisabled(), false);
+    await page.getByLabel(label).selectOption('workbuddy');
+  }
+  assert.match(await page.locator('tr[data-platform="workbuddy"]').textContent(), /近期成功/);
+  assert.match(await page.locator('tr[data-platform="workbuddy"]').textContent(), /服务端 ACP prompt/);
+  assert.match(await page.locator('tr[data-platform="workbuddy"]').textContent(), /未验证/);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 1000 });
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll('.runtime-validation')].every(node => {
+      const bounds = node.getBoundingClientRect(); return bounds.left >= 0 && bounds.right <= innerWidth && node.scrollWidth <= node.clientWidth + 1;
+    })), true, `${width}: runtime evidence text must fit`);
+    await page.screenshot({ path: path.join(output, `console-admin-runtime-${width}.png`), fullPage: true });
+  }
 
   // 窄屏不横向溢出
   await page.setViewportSize({ width: 390, height: 900 });
