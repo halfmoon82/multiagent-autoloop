@@ -23,7 +23,7 @@ const PLAN = {
   nodes: [{ id: 'n1', title: '节点一', files: ['src/a.mjs'], dependsOn: [], wave: 1 }],
 };
 
-async function open(t, { sessions, routes, cards = [] }) {
+async function open(t, { sessions, routes, cards = [], holdReloads = false }) {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-session-actions-ui-'));
   const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards, lines: [], spending: {} } : { ok: true }));
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
@@ -40,7 +40,21 @@ async function open(t, { sessions, routes, cards = [] }) {
     window.AutoloopSecureStorage = { async get() { return stored; }, async set(value) { stored = value; }, async remove() { stored = null; } };
     window.AutoloopBiometric = { async verify() { return true; } };
   });
-  await page.route('**/api/mobile/api/sessions', route => route.fulfill({ json: { sessions: sessions() } }));
+  // holdReloads：首次 sessions 拉取（初始渲染）正常回；其后到达的拉取（close 成功后的 quiet reload）
+  // 持有不回。close 成功触发 reload({quiet:true})，完成后 renderList 会整表重建（replaceChildren 换掉全部
+  // 行节点），异步落点把刚设置的行展开态（open class）一并吞掉——负载下等待轮询变慢，竞态窗口放大成
+  // 30s 超时（2026-12-02 审阅 P1，探针延迟 reload 响应可确定性复现）。持有不回保证交互序列内不再有
+  // 异步重建；被持有的请求 ≤8s 在页面内自行超时，quiet 分支静默吞掉，不影响断言。
+  let sessionsRequests = 0;
+  const heldReloadRoutes = [];
+  await page.route('**/api/mobile/api/sessions', route => {
+    sessionsRequests += 1;
+    if (sessionsRequests === 1 || !holdReloads) return route.fulfill({ json: { sessions: sessions() } });
+    heldReloadRoutes.push(route);
+  });
+  t.after(async () => {
+    while (heldReloadRoutes.length) await heldReloadRoutes.pop().abort().catch(() => {});
+  });
   await page.route('**/api/mobile/**', route => {
     const request = route.request();
     const pathname = new URL(request.url()).pathname;
@@ -59,13 +73,16 @@ async function open(t, { sessions, routes, cards = [] }) {
   return { page, pageErrors, posts };
 }
 
-// 在页面内合成指针序列，定位与操作在同一 evaluate 内完成。
+// 在页面内合成指针序列，定位与操作在同一 evaluate 内完成；pointerup 处理器同步落定行展开态，
+// 因此展开与否也在同一任务里直接返回断言，不走 rAF 轮询等待（列表整表重建会换掉行节点，
+// 轮询可能永远读到换新后的无展开行）。
 const swipeRow = (page, id, dx) => page.evaluate(([sessionId, delta]) => {
   const row = document.querySelector(`[data-swipe-row="${sessionId}"]`);
   const rect = row.getBoundingClientRect();
   const x0 = rect.left + rect.width * 0.8; const y = rect.top + rect.height / 2;
   const fire = (type, x) => row.dispatchEvent(new PointerEvent(type, { pointerId: 7, pointerType: 'touch', isPrimary: true, bubbles: true, cancelable: true, clientX: x, clientY: y }));
   fire('pointerdown', x0); fire('pointermove', x0 + delta / 2); fire('pointermove', x0 + delta); fire('pointerup', x0 + delta);
+  return row.classList.contains('open');
 }, [id, dx]);
 
 test('浏览器：左滑露出关闭→二次确认→行消失；滑动不进入；失败保留原状并提示；双按钮显隐', { skip: browserSkip }, async t => {
@@ -76,6 +93,7 @@ test('浏览器：左滑露出关闭→二次确认→行消失；滑动不进�
     { id: 'sess-d', kind: 'normal', project: '/work/p', status: 'idle', prompt: '会失败的会话 D', updatedAt: '2026-11-23T23:00:00Z' },
   ];
   const { page, pageErrors, posts } = await open(t, {
+    holdReloads: true,
     sessions: () => live,
     routes: (route, pathname) => {
       if (pathname === '/api/mobile/sessions/sess-a/close') { live = live.filter(item => item.id !== 'sess-a'); return route.fulfill({ json: { id: 'sess-a', status: 'closed' } }); }
@@ -93,8 +111,7 @@ test('浏览器：左滑露出关闭→二次确认→行消失；滑动不进�
   assert.deepEqual(await buttons('sess-a'), []);
 
   // 滑动中不触发点击进入：滑完仍在列表。
-  await swipeRow(page, 'sess-a', -120);
-  await page.waitForFunction(() => document.querySelector('[data-swipe-row="sess-a"]').classList.contains('open'));
+  assert.equal(await swipeRow(page, 'sess-a', -120), true, '左滑后行展开');
   assert.equal(await page.evaluate(() => document.querySelector('[data-view="detail"]').hidden), true, '滑动不进入会话');
 
   // 第一次点「关闭」只进入确认态，不发请求；第二次才提交。
@@ -106,9 +123,9 @@ test('浏览器：左滑露出关闭→二次确认→行消失；滑动不进�
   await page.waitForFunction(() => !document.querySelector('[data-swipe-row="sess-a"]'));
   assert.equal(posts.filter(item => item.pathname === '/api/mobile/sessions/sess-a/close').length, 1);
 
-  // 失败：行保留，提示原因。
-  await swipeRow(page, 'sess-d', -120);
-  await page.waitForFunction(() => document.querySelector('[data-swipe-row="sess-d"]').classList.contains('open'));
+  // 失败：行保留，提示原因。（展开态已在 swipeRow 内同步断言；不再走 rAF 轮询，
+  // 避免 close 成功触发的整表重建换新行节点后，轮询永远读不到展开态。）
+  assert.equal(await swipeRow(page, 'sess-d', -120), true, '左滑后行展开');
   await page.waitForTimeout(250); // 等 160ms 滑动动画落定，避免点击被 track 遮挡
   await page.locator('[data-swipe-row="sess-d"] .sessions-close-action').click();
   await page.locator('[data-swipe-row="sess-d"] .sessions-close-action').click();
