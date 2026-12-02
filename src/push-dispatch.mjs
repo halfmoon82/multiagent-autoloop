@@ -90,13 +90,14 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
     const title = clean(descriptor.title).slice(0, 80);
     const body = clean(descriptor.body).slice(0, 200);
     const consoleOrigin = typeof target.origin === 'string' ? target.origin.slice(0, 200) : '';
-    // 消息分类（2026-12-01 推送全灭事故）：缺 category 的消息被华为按资讯营销类频控（每设备每日 2~5 条），
-    // 超额异步丢弃且 REST 仍返回 80000000，表现为「API 成功但手机收不到」。主人已获批「工作事项提醒」自分类权益，
-    // 本控制台全部通知均属工作事项/流程提醒场景，统一按官方云端取值 WORK 携带。
+    // 消息分类（2026-12-01 推送全灭事故；2026-12-02 更正层级）：缺 category 的消息被华为按资讯营销类频控
+    // （每设备每日 2~5 条），超额异步丢弃且 REST 仍返回 80000000，表现为「API 成功但手机收不到」。
+    // 主人已获批「工作事项提醒」自分类权益，本控制台全部通知均属工作事项/流程提醒场景，统一按官方云端取值 WORK 携带。
+    // 注意：category 是 AndroidConfig（android 层级）字段；AndroidNotification 结构体没有 category，
+    // 放进 notification 会被华为当未知字段静默忽略，消息仍按 MARKETING 频控（官方 https-send-api 文档）。
     const androidNotification = {
       click_action: { type: 1, intent: `#Intent;compo=${APP_PACKAGE}/.MainActivity;end` },
       tag: String(descriptor.kind || 'autoloop').slice(0, 40),
-      category: 'WORK',
     };
     const badge = badgeField(descriptor);
     if (badge) androidNotification.badge = badge;
@@ -104,7 +105,7 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
       validate_only: false,
       message: {
         notification: { title, body },
-        android: { notification: androidNotification },
+        android: { category: 'WORK', notification: androidNotification },
         data: JSON.stringify({
           kind: String(descriptor.kind || ''), key: String(descriptor.key || '').slice(0, 200),
           consoleOrigin, consoleName: sourceName(consoleOrigin), title, body, route,
