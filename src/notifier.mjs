@@ -32,7 +32,7 @@ export function createConsoleNotifier({ config, server, ...options } = {}) {
   // 推送装配：事件通知除原通道（macOS 桌面/测试桩）外，fire-and-forget 走华为推送分发。
   // server 未装分发器或凭据未配置（enabled=false）时行为与接线前完全一致。
   const notify = withPush(options.notify || macosNotify, server?.pushDispatcher);
-  // 节点完成事件源：Hub /v1/state 不返回 nodeEvents，缺省读 dag-runs 已应用的 done 回执。
+  // 节点完成事件源：Hub /v1/state 不返回 nodeEvents，缺省读 dag-runs 根 run 里已合并 PR（节点真正完成）。
   const fetchNodeEvents = options.fetchNodeEvents
     || (config?.root ? createNodeEventSource({ directory: path.join(config.root, 'dag-runs') }) : undefined);
   return new CardNotifier({ config, ...options, notify, fetchSessions, fetchNodeEvents });
