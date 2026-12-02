@@ -17,6 +17,14 @@ test('acp agent 去掉 --acp，追加 -p ping 与 --model', () => {
   assert.deepEqual(command, ['/pilot/bin/workbuddy-ai-acp.sh', '--model', 'hy4flash-free', '-p', '只回复ok两个字母']);
 });
 
+test('console-acp uses the ACP one-shot probe and preserves exact model arguments', () => {
+  assert.deepEqual(probeCommand({ use: 'console-acp', command: ['/fixture/codebuddy', '--acp', '--permission-mode', 'default'], model: 'vendor/model:v2' }),
+    ['/fixture/codebuddy', '--permission-mode', 'default', '-p', '只回复ok两个字母', '--model', 'vendor/model:v2']);
+  assert.deepEqual(probeCommand({ use: 'console-acp', command: ['/fixture/codebuddy', '--acp', '--model=vendor/model:v2'] }),
+    ['/fixture/codebuddy', '--model=vendor/model:v2', '-p', '只回复ok两个字母']);
+  assert.equal(probeCommand({ use: 'console-acp' }), null);
+});
+
 test('claude program 追加 -p ping 与 --model', () => {
   const command = probeCommand({ use: 'claude', program: '/pilot/bin/claude-real-home.sh', model: 'opus' });
   assert.deepEqual(command, ['/pilot/bin/claude-real-home.sh', '-p', '只回复ok两个字母', '--model', 'opus']);

@@ -1,16 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createConsoleServer } from '../src/server.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeAcp, ALLOW_ONCE, waitFor } from './fake-acp.mjs';
-import { runConsoleWorker } from '../src/console-acp-worker.mjs';
+import { runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
 
 function request(server, body, { headers = {}, remoteAddress = '127.0.0.1', url = '/api/worker-sessions', method = 'POST' } = {}) {
   const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
@@ -140,6 +140,152 @@ function workerFixture(options = {}) {
   };
   return { root, command, manager, server, fakes, fetchFn, turn: { access: 'edit', command, cwd: root, prompt: 'business task' },
     client: { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, timeoutMs: 1000, emit: () => {} } };
+}
+
+for (const cleanup of ['ok', 'http-error', 'lost-response', 'rejection', 'body-timeout']) {
+  test(`confirmed reply and asks survive cleanup ${cleanup} through the plugin`, async () => {
+    const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: fixedReply } }] });
+    const output = [];
+    try {
+      const text = await runConsoleWorker(f.turn, { ...f.client, requestTimeoutMs: 40, emit: value => output.push(value), fetchFn: async (url, init) => {
+        const response = await f.fetchFn(url, init);
+        if (!url.endsWith('/cancel') || cleanup === 'ok') return response;
+        if (cleanup === 'http-error') return { ok: false, status: 502, json: async () => ({ error: 'fixture cleanup rejected' }) };
+        if (cleanup === 'body-timeout') return { ok: true, json: () => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })) };
+        throw new Error(`fixture cleanup ${cleanup}`);
+      } });
+      assert.equal(text, fixedReply);
+      const plugin = (await import(`data:text/javascript;base64,${Buffer.from(workerPluginSource({ node: process.execPath, script: 'fixture', consoleUrl: f.client.consoleUrl })).toString('base64')}`)).default;
+      const result = plugin.read(output.map(value => JSON.stringify(value)).join('\n'), 0, '');
+      assert.equal(result.text, fixedReply);
+      assert.equal(JSON.parse(result.text.split('```agent-autoloop\n')[1].split('\n```')[0]).ask[0].key, 'quota');
+      assert.equal(result.error, undefined);
+      if (cleanup === 'ok') assert.equal(result.cleanupWarning, undefined);
+      else assert.match(result.cleanupWarning, /cleanup|timeout/i);
+      assert.equal(f.manager.list().length, 0, 'server teardown completes even when its HTTP response is lost');
+    } finally { f.manager.dispose(); }
+  });
+}
+
+for (const completed of [true, false]) for (const cleanup of ['http-error', 'lost-response', 'rejection']) {
+  test(`worker script/plugin preserve ${completed ? 'completed asks' : 'pre-completion failure'} after cleanup ${cleanup}`, async () => {
+    const script = fileURLToPath(new URL('../scripts/console-acp-worker.mjs', import.meta.url));
+    const source = `
+      process.argv = [process.execPath, ${JSON.stringify(script)}, 'http://127.0.0.1:50761', JSON.stringify({ access: 'edit', command: ['fixture'], cwd: '/fixture', prompt: 'fixture' })];
+      globalThis.fetch = async url => {
+        if (url.endsWith('/cancel')) {
+          if (${JSON.stringify(cleanup)} === 'http-error') return { ok: false, status: 502, json: async () => ({ error: 'fixture cleanup rejected' }) };
+          throw new Error('fixture cleanup ${cleanup}');
+        }
+        const value = url.endsWith('/api/worker-sessions') ? { id: 'fixture' }
+          : url.endsWith('/finish') ? { text: ${JSON.stringify(fixedReply)} }
+          : [{ id: 'fixture', status: ${completed ? "'idle'" : "'error'"}, error: 'fixture business failed', stopReason: 'end_turn', messages: [{ role: 'agent', text: ${JSON.stringify(fixedReply)} }] }];
+        return { ok: true, json: async () => value };
+      };
+      await import(${JSON.stringify(pathToFileURL(script).href)});
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', source], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = ''; let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; }); child.stderr.on('data', chunk => { stderr += chunk; });
+    const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); });
+    const plugin = (await import(`data:text/javascript;base64,${Buffer.from(workerPluginSource({ node: process.execPath, script, consoleUrl: 'http://127.0.0.1:50761' })).toString('base64')}`)).default;
+    const result = plugin.read(stdout, code, stderr);
+    if (completed) {
+      assert.equal(code, 0, stdout);
+      assert.equal(result.text, fixedReply);
+      assert.equal(result.error, undefined);
+      assert.match(result.cleanupWarning, /fixture cleanup/);
+    } else {
+      assert.equal(code, 1);
+      assert.match(result.error, /fixture business failed/);
+      assert.equal(result.text, undefined);
+      assert.match(stdout, /cleanupWarning/);
+    }
+  });
+}
+
+const processAlive = pid => {
+  try { process.kill(pid, 0); } catch { return false; }
+  try {
+    return !/^Z/.test(execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+  } catch { return true; }
+};
+
+for (const [ending, ignored] of [['stop', 'both'], ['timeout', 'both'], ['success', 'both'], ['success', 'close'], ['success', 'none']]) {
+  test(`worker ${ending} cleans owned processes when ACP ignores ${ignored}, preserves evidence, and frees the workspace`, { skip: process.platform === 'win32' }, async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'worker-owned-teardown-'));
+    execFileSync('git', ['init', root], { cwd: root, stdio: 'ignore' });
+    const command = ['/fixture/codebuddy', '--acp', '--permission-mode', 'default'];
+    const rulesFile = path.join(root, 'rules.json');
+    writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { use: 'console-acp', access: 'edit', command } }, rules: [] }));
+    const children = []; const journals = [];
+    const manager = new SchedulingSessionManager({ cwd: root, archiveRoot: root, hubScheduling: false, maxSessions: 1,
+      spawnFn: (_program, _args, options) => {
+        const journal = path.join(root, `child-${children.length}.jsonl`);
+        journals.push(journal);
+        const child = spawn(process.execPath, [fileURLToPath(new URL('./fixtures/worker-acp-teardown.mjs', import.meta.url)), children.length ? 'success' : ending, ignored, journal], options);
+        children.push(child);
+        return child;
+      } });
+    const server = createConsoleServer({ root, rulesFile, projectRoots: [root], hubUrl: 'http://127.0.0.1:1' }, manager);
+    const fetchFn = async (url, init) => {
+      const response = await request(server, init.body ? JSON.parse(init.body) : undefined, { url: new URL(url).pathname, method: init.method });
+      return { ok: response.status < 400, json: async () => response.body };
+    };
+    const controller = new AbortController();
+    const turn = { access: 'edit', command, cwd: root, prompt: 'fixture teardown task' };
+    const output = [];
+    const client = { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, requestTimeoutMs: 5000, emit: value => output.push(value) };
+    const journalEntries = i => readFileSync(journals[i], 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const bounded = async promise => {
+      let timer;
+      try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('worker cleanup did not settle')), 4500); })]); }
+      finally { clearTimeout(timer); }
+    };
+    try {
+      const run = runConsoleWorker(turn, { ...client, signal: controller.signal, timeoutMs: ending === 'timeout' ? 0 : 10000 });
+      const checked = ending === 'success' ? assert.doesNotReject(bounded(run).then(text => assert.equal(text, 'completed fixture task')))
+        : assert.rejects(bounded(run), ending === 'stop' ? /fixture stop/ : /timed out/);
+      await waitFor(() => children.length && manager.list()[0]?.sessionId);
+      const id = manager.list()[0].id;
+      const connection = manager.sessions.get(id).connection;
+      if (ending === 'stop') {
+        await waitFor(() => manager.list()[0]?.pendingPermissions?.length === 1);
+        controller.abort(new Error('fixture stop'));
+      }
+      await waitFor(() => journalEntries(0).some(entry => entry.signal === 'SIGTERM'), 3500);
+      const overlap = await request(server, { requestId: randomUUID(), command, cwd: root, prompt: 'overlapping task' });
+      assert.equal(overlap.status, 409, 'workspace stays reserved until process termination finishes');
+      await checked;
+      if (ignored !== 'none') assert.ok(output.some(entry => /session\/(cancel|close).*timed out/.test(entry.cleanupWarning)), 'unresponsive ACP shutdown must leave a cleanup warning');
+      await bounded(connection.closed);
+      assert.ok(children[0].exitCode !== null || children[0].signalCode !== null, 'owned child exit must be observed before cleanup returns');
+      const entries = journalEntries(0);
+      await waitFor(() => !processAlive(entries[0].descendant));
+      assert.equal(processAlive(entries[0].child), false);
+      assert.ok(entries.some(entry => entry.method === 'session/cancel'));
+      assert.ok(entries.some(entry => entry.method === 'session/close'));
+      if (ending === 'stop') assert.deepEqual(entries.find(entry => entry.id === 'permission' && entry.result)?.result.outcome, { outcome: 'cancelled' });
+      assert.equal(manager.list().length, 0, 'no closing session may occupy the only slot');
+      const archive = await manager.archive.read(id);
+      assert.equal(archive.endStatus, 'closed');
+      assert.ok(archive.closedAt);
+      if (ending === 'success') assert.equal(archive.messages.at(-1).text, 'completed fixture task');
+      const audit = readFileSync(path.join(root, 'permission-audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.ok(audit.some(entry => entry.session === id && entry.toolCallId === 'owned-tool'));
+      assert.equal(await bounded(runConsoleWorker(turn, { ...client, timeoutMs: 10000 })), 'completed fixture task');
+      assert.equal(manager.list().length, 0);
+      assert.ok(children[1].exitCode !== null || children[1].signalCode !== null);
+      await waitFor(() => !processAlive(journalEntries(1)[0].descendant));
+    } finally {
+      manager.dispose();
+      for (let i = 0; i < children.length; i++) {
+        const pids = [children[i].pid];
+        try { pids.push(journalEntries(i)[0].descendant); } catch {}
+        for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+      }
+    }
+  });
 }
 
 test('lost startup response closes the real ACP session by client identity', async () => {

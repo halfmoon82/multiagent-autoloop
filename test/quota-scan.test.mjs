@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_PATTERNS, matchesPattern, readRunFailures, scanForQuotaDetours,
 } from '../src/quota-scan.mjs';
+import { dueForProbe, markProbeResult, publicDetour, readDetours } from '../src/detour.mjs';
 
 const NOW = new Date('2026-11-17T12:00:00+08:00');
 
@@ -121,6 +122,29 @@ test('three consecutive quota hits register a detour with §12 fields and policy
   const saved = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   assert.equal(saved.rules[0].to, 'claude');
   assert.equal(saved.rules[1].to, 'workbuddy');
+});
+
+test('console-acp autoProbe survives scan, failed verification, and restore without invoking inference', () => {
+  const { config } = fixture({ runs: threeQuota });
+  const rules = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+  rules.agents.workbuddy = { use: 'console-acp', command: ['/fixture/codebuddy', '--acp', '--permission-mode', 'default'], model: 'vendor/model:v2' };
+  writeFileSync(config.rulesFile, JSON.stringify(rules));
+  const result = scanForQuotaDetours(config, { now: NOW, cooldownMinutes: 1 });
+  assert.equal(result.detours.length, 1);
+  const [detour] = dueForProbe(config, NOW);
+  assert.deepEqual(detour.probe.command, ['/fixture/codebuddy', '--permission-mode', 'default', '-p', '只回复ok两个字母', '--model', 'vendor/model:v2']);
+  assert.equal(publicDetour(detour).verification, 'automatic');
+  assert.equal(JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules[0].to, 'claude');
+  // Supply verification outcomes directly: no probe command is executed by this lifecycle test.
+  markProbeResult(config, detour.id, false, NOW);
+  assert.equal(dueForProbe(config, NOW).length, 0);
+  assert.equal(readDetours(config)[0].status, 'detoured');
+  const recoveredAt = new Date(NOW.getTime() + 60000);
+  assert.equal(dueForProbe(config, recoveredAt).length, 1);
+  markProbeResult(config, detour.id, true, recoveredAt);
+  assert.equal(readDetours(config)[0].status, 'reverted');
+  assert.deepEqual(JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules, rules.rules);
+  assert.deepEqual(readDetours(config)[0].history.map(item => item.event), ['detoured', 'probe-fail', 'probe-ok', 'reverted']);
 });
 
 test('three quota hits on a non-primary agent do not register a detour (P1-b)', () => {

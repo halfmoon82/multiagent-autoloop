@@ -77,8 +77,8 @@ export class ConsoleWorkerRequests {
     entry.controller?.abort(new Error('worker request cancelled'));
     // A create may still be inside initialize. Its signal prevents any later prompt; await its cleanup.
     await entry.promise?.catch(() => {});
-    if (entry.session && this.manager.list().some(item => item.id === entry.session.id)) await this.manager.close(entry.session.id);
-    return { cancelled: true };
+    const closed = entry.session && this.manager.list().some(item => item.id === entry.session.id) ? await this.manager.close(entry.session.id) : null;
+    return { cancelled: true, ...(closed?.cleanupWarning ? { cleanupWarning: closed.cleanupWarning } : {}) };
   }
 }
 
@@ -116,7 +116,13 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
       await new Promise(resolve => setTimeout(resolve, pollMs));
     }
   } finally {
-    await request(`/api/worker-sessions/${requestId}/cancel`, {}, null);
+    // Cleanup must not replace a confirmed reply (including asks) or the original business failure.
+    try {
+      const cleanup = await request(`/api/worker-sessions/${requestId}/cancel`, {}, null);
+      if (cleanup.cleanupWarning) emit({ session: requestId, cleanupWarning: cleanup.cleanupWarning });
+    } catch (error) {
+      emit({ session: requestId, cleanupWarning: `Worker cleanup not confirmed: ${error.message}` });
+    }
   }
 }
 

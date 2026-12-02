@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { ChildProcess, spawn } from 'node:child_process';
 import { existsSync, statSync, readFileSync, writeFileSync, renameSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -32,6 +32,48 @@ export const HUB_TOOLS_PATH = path.join(REPOSITORY_ROOT, 'src', 'mcp', 'hub-tool
 // 注意：owner key 只经 AGENT_AUTOLOOP_HOME/config.json 在 MCP 子进程内读取，绝不进入这里的参数。
 export const SESSION_KIND_LABELS = { normal: '普通会话', scheduling: '调度会话', design: '设计会话' };
 const SESSION_KINDS = Object.keys(SESSION_KIND_LABELS);
+
+async function workerCloseRequest(connection, method, sessionId) {
+  let timer;
+  try {
+    await Promise.race([
+      connection.agent.request(method, { sessionId }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), 1000); }),
+    ]);
+  } catch (error) { return `${method}: ${safeMessage(error)}`; }
+  finally { clearTimeout(timer); }
+}
+
+async function terminateWorkerChild(child, processGroup) {
+  if (!(child instanceof ChildProcess)) { try { child?.kill('SIGTERM'); } catch {} return; }
+  const signal = value => {
+    if (processGroup && child.pid) {
+      try { process.kill(-child.pid, value); return; } catch {}
+    }
+    try { child.kill(value); } catch {}
+  };
+  if (process.platform === 'win32' && child.pid) {
+    await new Promise(resolve => {
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      const timer = setTimeout(() => { killer.kill(); signal('SIGKILL'); resolve(); }, 300);
+      const done = () => { clearTimeout(timer); signal('SIGKILL'); resolve(); };
+      killer.once('error', done);
+      killer.once('exit', done);
+    });
+  } else {
+    signal('SIGTERM');
+    await new Promise(resolve => setTimeout(resolve, 150));
+    // The launcher can exit before its descendants; still terminate its owned group.
+    signal('SIGKILL');
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    await new Promise(resolve => {
+      const done = () => { clearTimeout(timer); child.removeListener('exit', done); resolve(); };
+      const timer = setTimeout(done, 1000);
+      child.once('exit', done);
+    });
+  }
+}
 
 // 移动端会话视图模型（DAG 节点 sessions）：纯投影 helper，不启动/不写会话、不碰浏览器。
 // 只暴露可安全渲染的字段；缺失值留空，绝不编造状态、模型、项目或转录。
@@ -455,7 +497,9 @@ export class SchedulingSessionManager {
     } else if (use === 'acp') {
       command = [...launch.command, ...(launch.model ? ['--model', launch.model] : [])];
     } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
-    const child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+    const workerProcessGroup = Boolean(workerLaunch) && process.platform !== 'win32';
+    const child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
+      ...(workerProcessGroup ? { detached: true } : {}) });
     if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
     let stderrTail = '';
     child.stderr.on('data', chunk => { stderrTail = (stderrTail + chunk.toString()).slice(-4096); });
@@ -491,6 +535,8 @@ export class SchedulingSessionManager {
       closed: false,
       knownCalls: new Map(),
       workerReceiptRepair,
+      workerSession: Boolean(workerLaunch),
+      workerProcessGroup,
     };
     this.sessions.set(record.id, record);
 
@@ -579,7 +625,7 @@ export class SchedulingSessionManager {
     } catch (error) {
       record.status = 'error';
       record.error = safeMessage(error);
-      this.#destroyRecord(record);
+      await this.#destroyRecord(record);
       const openLabel = { normal: '开启普通会话失败', scheduling: '开启调度会话失败', design: '开启会话失败（设计会话，已按只读 + Plan Mode 要求关闭）' }[sessionKind] || '开启会话失败';
       throw new SchedulingSessionError(`${openLabel}：${record.error}`, { status: 502 });
     } finally {
@@ -1021,16 +1067,31 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       return toPublicSession(record);
     }
     record.status = 'closing';
+    if (record.workerSession) record.closed = true;
     record.updatedAt = this.now().toISOString();
     this.#cancelPendingPermissions(record); // 先回「取消」再关连接，适配器才收得到
-    if (record.sessionId) {
-      try { await record.connection.agent.request(methods.agent.session.cancel, { sessionId: record.sessionId }); } catch {}
-      try { await record.connection.agent.request(methods.agent.session.close, { sessionId: record.sessionId }); } catch {}
+    const cleanupWarnings = [];
+    try {
+      if (record.sessionId) {
+        if (record.workerSession) {
+          for (const method of [methods.agent.session.cancel, methods.agent.session.close]) {
+            const warning = await workerCloseRequest(record.connection, method, record.sessionId);
+            if (warning) cleanupWarnings.push(warning);
+          }
+        } else {
+          try { await record.connection.agent.request(methods.agent.session.cancel, { sessionId: record.sessionId }); } catch {}
+          try { await record.connection.agent.request(methods.agent.session.close, { sessionId: record.sessionId }); } catch {}
+        }
+      }
+    } finally {
+      if (record.workerSession) record.status = 'closed';
+      record.updatedAt = this.now().toISOString();
+      this.#persist(record);
+      await this.#destroyRecord(record);
     }
-    record.updatedAt = this.now().toISOString();
-    this.#persist(record);
-    this.#destroyRecord(record);
-    return toPublicSession({ ...record, status: 'closed', updatedAt: record.updatedAt });
+    const cleanupWarning = cleanupWarnings.length ? `ACP cleanup required process termination: ${cleanupWarnings.join('; ')}` : null;
+    if (cleanupWarning) console.error(`[worker-cleanup] ${record.id}: ${cleanupWarning}`);
+    return { ...toPublicSession({ ...record, status: 'closed', updatedAt: record.updatedAt }), ...(cleanupWarning ? { cleanupWarning } : {}) };
   }
 
   dispose() {
@@ -1314,6 +1375,7 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       prompt: [{ type: 'text', text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
     });
     const finish = (reply, stopReason, error) => {
+      if (record.workerSession && record.closed) return;
       const interrupted = record.interruptRequested;
       record.liveText = '';
       record.activity = '';
@@ -1363,9 +1425,12 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
   }
 
   #destroyRecord(record) {
+    if (record.workerSession) record.closed = true;
     this.#cancelPendingPermissions(record);
-    this.sessions.delete(record.id);
     try { record.connection?.close(); } catch {}
+    if (record.workerSession) return record.termination ||= terminateWorkerChild(record.child, record.workerProcessGroup)
+      .finally(() => this.sessions.delete(record.id));
+    this.sessions.delete(record.id);
     try { record.child?.kill('SIGTERM'); } catch {}
   }
 }
