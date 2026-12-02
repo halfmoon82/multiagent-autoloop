@@ -12,6 +12,7 @@ import { installFakeDom, byClass, byAttr, textOf, walk, makeNode } from './mobil
 installFakeDom();
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const webViews = await import('../public/views.mjs');
+const { formatTime } = await import('../public/format.mjs');
 const webDag = await import('../public/dag-views.mjs');
 const webArchive = await import('../public/archive-view.mjs');
 const core = await import('../mobile/app/www/pages/core.mjs');
@@ -352,10 +353,11 @@ test('总览渲染：计数、四类概览各带最近 5 条、待复查同字�
     ] },
     activity: { empty: true, reason: '暂无最近动态' },
   };
+  const dueAt = '2026-12-02T21:30:00+08:00';
   core.renderOverviewSections(refs, page, {
     state: {
       totals: { running: 5, queued: 1, retrying: 1, doneToday: 2 },
-      timers: [{ rule: '控制台巡检', about: '半小时后复查', at: '2026-12-02T21:30:00+08:00' }],
+      timers: [{ rule: '控制台巡检', about: '半小时后复查', at: dueAt }],
     },
   });
   // 计数瓦片：数字来自 totals，标签四类。
@@ -371,7 +373,10 @@ test('总览渲染：计数、四类概览各带最近 5 条、待复查同字�
   // 待复查：规则名 / 事项 / 到期时间，与网页 renderTimers 同字段。
   assert.match(textOf(refs.review), /控制台巡检/);
   assert.match(textOf(refs.review), /半小时后复查/);
-  assert.match(textOf(refs.review), /12\/02 21:30/); // 与网页 formatTime 同格式（zh-CN 月/日 时:分）
+  // 与网页 formatTime 同格式：同输入直接对比网页格式化结果，避免写死时区——
+  // 两端都按运行环境时区渲染，CI（UTC）与本地（UTC+8）都必须相等。
+  assert.ok(textOf(refs.review).includes(`· ${formatTime(dueAt)}`),
+    `待复查到期时间应与网页 formatTime 一致：期望「${formatTime(dueAt)}」，实际「${textOf(refs.review)}」`);
   assert.doesNotMatch(textOf(refs.review), /没有等待到期的复查/);
   // 无定时器：区块仍在原位置、如实空态，不隐藏。
   core.renderOverviewSections(refs, page, { state: { totals: {}, timers: [] } });
