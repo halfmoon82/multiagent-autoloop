@@ -6,6 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { accessSync, constants, copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readDetours, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
@@ -16,6 +17,8 @@ export const SETTINGS_FILE = 'platform-models.json';
 const POLICY_FILE = 'detour-policy.json';
 const ROLES = ['dev', 'review', 'coord'];
 const SESSION_KINDS = ['design', 'normal'];
+const ACP_PROBE_TIMEOUT_MS = 5000;
+const ACP_PROBE_SCRIPT = fileURLToPath(new URL('../scripts/probe-acp.mjs', import.meta.url));
 const TIER_RE = /^(.+)-tier-(light|standard|heavy)$/;
 const MODEL_RE = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
 const GENERATED_RULE = /·(light|standard|heavy)$/;
@@ -130,10 +133,20 @@ function nativeAuthStatus(use, command) {
   } catch { /* Unknown CLI output must not be treated as authentication evidence. */ }
   return 'unknown';
 }
+function acpHandshake(command) {
+  if (!Array.isArray(command) || !command.length) return 'unknown';
+  const result = spawnSync(process.execPath, [ACP_PROBE_SCRIPT], {
+    encoding: 'utf8', input: JSON.stringify(command), timeout: ACP_PROBE_TIMEOUT_MS + 1000,
+    maxBuffer: 64 * 1024, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  if (result.error || result.status !== 0) return 'unknown';
+  try { return JSON.parse(result.stdout).sessionAdapter === 'verified-acp' ? 'verified-acp' : 'unknown'; }
+  catch { return 'unknown'; }
+}
 export function defaultProbe(agent) {
   const command = agent.program || (Array.isArray(agent.command) ? agent.command[0] : (agent.use === 'codex' ? 'codex' : agent.use === 'claude' ? 'claude' : null));
   const executable = executableAvailable(command);
-  const sessionAdapter = nativeSessions.has(agent.use) ? 'native' : agent.use === 'acp' && agent.sessionAdapter === 'verified-acp' ? 'verified-acp' : agent.use === 'acp' ? 'unknown' : null;
+  const sessionAdapter = nativeSessions.has(agent.use) ? 'native' : agent.use === 'acp' ? acpHandshake(agent.command) : null;
   const authStatus = executable && nativeSessions.has(agent.use) ? nativeAuthStatus(agent.use, command) : 'unknown';
   return { executable, authStatus, sessionAdapter };
 }
@@ -416,7 +429,7 @@ export function sessionLaunch(config, kind, platformId = null) {
   try { raw = JSON.parse(readFileSync(config.rulesFile, 'utf8')); } catch { return null; }
   const agent = raw.agents?.[id];
   if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') return null;
-  if (agent.use === 'acp' && agent.sessionAdapter !== 'verified-acp') return null;
+  if (agent.use === 'acp' && acpHandshake(agent.command) !== 'verified-acp') return null;
   const tier = item?.tier && TIERS.includes(item.tier) ? item.tier : 'light';
   const model = saved?.platforms?.[id]?.[tier] || (platformId ? null : undefined);
   if (model === undefined) return null;

@@ -90,13 +90,14 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
   const codex = writeCli('codex-wrapper', '[ "$1 $2" = "login status" ] || exit 2\nprintf "Logged in using ChatGPT\\n" >&2');
   const claude = writeCli('claude-wrapper', '[ "$1 $2 $3" = "auth status --json" ] || exit 2\nprintf \'{"loggedIn":true}\\n\'');
   for (const id of ['codex', 'claude', 'gemini', 'opencode', 'qwen', 'codebuddy']) writeCli(id, 'exit 2');
+  const codebuddy = writeCli('codebuddy', 'IFS= read -r request\ncase "$request" in *"initialize"*) printf \'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\\n\' ;; *) exit 2 ;; esac');
   const agents = {
     codex: { use: 'codex', program: codex, model: 'codex-exact' },
     claude: { use: 'claude', command: [claude], model: 'sonnet' },
     gemini: { use: 'gemini', model: 'gemini-exact' },
     opencode: { use: 'opencode', model: 'open-exact' },
     qwen: { use: 'qwen', model: 'qwen-exact' },
-    codebuddy: { use: 'acp', command: [path.join(bin, 'codebuddy')], sessionAdapter: 'verified-acp', model: 'buddy-exact' },
+    codebuddy: { use: 'acp', command: [codebuddy], model: 'buddy-exact' },
   };
   writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: Object.entries(agents).map(([id, agent]) => ({ id, model: agent.model })) }));
   writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents, rules: [] }));
