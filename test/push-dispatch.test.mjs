@@ -175,7 +175,34 @@ test('点击跳转拉起本仓库 App（包名取 capacitor appId），不是臆
   await dispatcher.dispatch(todo());
   const click = fake.calls.sends[0].body.message.android.notification.click_action;
   assert.equal(click.type, 1);
-  assert.equal(click.intent, `#Intent;compo=${appId}/.MainActivity;end`);
+  // 杀 App 冷启动点击直达（2026-12-02 A 组验收缺口）：HMS 的 data 透传仅 NC≥9.1.1 生效，
+  // 官方可靠做法是把路由编进 intent URI 的 S.data extra（App 端 captureLaunchRoute 读同名 extra），
+  // 并带 FLAG_ACTIVITY_CLEAR_TOP（0x04000000，官方要求，配合 singleTask 走 onNewIntent）。
+  // 载荷瘦身（复审 P2-1）：App 端 parsePushRoute 只消费 consoleOrigin+route；全量复制 data 会让
+  // 最长中文正文的消息体超华为 4096B 硬上限被确定性拒收，故 S.data 只带这两个字段。
+  const intentRoute = JSON.stringify({ consoleOrigin: ORIGIN, route: { page: 'todos', cardId: '1' } });
+  assert.equal(click.intent, `#Intent;compo=${appId}/.MainActivity;S.data=${encodeURIComponent(intentRoute)};launchFlags=0x04000000;end`);
+  // App 端按 intent.getStringExtra("data") 还原路由：必须能解析出 consoleOrigin 与 route。
+  const decoded = JSON.parse(decodeURIComponent(/S\.data=([^;]+);/.exec(click.intent)[1]));
+  assert.equal(decoded.consoleOrigin, ORIGIN);
+  assert.equal(decoded.route.page, 'todos');
+  assert.equal(decoded.title, undefined, 'S.data 不复制 title/body（防消息体超 4096B）');
+});
+
+// 华为 Push Kit 消息体硬上限 4096B（不含 token）：最长中文正文（title 80 字 + body 200 字截断上限）
+// 也不许超限——超限时 REST 直接拒收，表现为「API 报错、手机收不到」（复审 P2-1 的确定性回归护栏）。
+test('消息体大小护栏：最长中文正文不触华为 4096B 上限', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  const zh = n => '决'.repeat(n);
+  await dispatcher.dispatch({
+    kind: 'permission-request', key: 'permission-request:s1:p1',
+    title: zh(80), body: `${zh(60)} · execute · ${zh(120)} · 项目 demo`,
+    click: { page: 'session', sessionId: 's1' }, badgeCount: 1,
+  });
+  assert.equal(fake.calls.sends.length, 1);
+  const bytes = Buffer.byteLength(JSON.stringify(fake.calls.sends[0].body), 'utf8');
+  assert.ok(bytes < 4096, `消息体 ${bytes}B 触达华为 4096B 上限，推送会被拒收`);
 });
 
 // ---- 桌面角标（#450）：Push Kit badge 字段，todo 与 permission-request 携带 ----
