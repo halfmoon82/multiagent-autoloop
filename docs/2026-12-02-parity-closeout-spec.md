@@ -133,7 +133,9 @@
 4. **新 APK**：`apk/nomoto-2026-12-02-v0.2.0.apk`（4.7 MB，sha256 `9dfd7d49…d2dfcf077`），签名与验签通过；签名证书 SHA-256 `8468cb00…c7a2131b8` 与上一版 APK 完全一致，可覆盖安装不丢数据。
 5. **v1.5.0 tag 与 release**：annotated tag 打在**本 PR 的 squash 合并提交**上（不是前置提交——发布提交必须带 1.5.0 版本号），GitHub Release 用 §7.3 notes 并附 APK 资产。
 
-验证：`npm test` 2562 通过 / 0 失败 / 1 跳过（2563 用例，槽位 worktree，`235693c` + 本 PR 两提交）。主线 checkout 上同一套测试会因未跟踪的 `mobile/app/android/` 让 P3-4 用例误判「平台已存在」而红一项（与 v1.4.0 发布时同一已知环境差异，与本 PR 改动无关）。
+验证：`npm test` 2531 通过 / 0 失败 / 1 跳过（2532 用例，槽位 worktree，冻结 prepareBase `9177ddd` + 本 PR 三提交）、`npm run test:browser` 全绿。主线 checkout 上同一套测试会因未跟踪的 `mobile/app/android/` 让 P3-4 用例误判「平台已存在」而红一项（与 v1.4.0 发布时同一已知环境差异，与本 PR 改动无关）。
+
+**分支基线**：本分支变基回本节点冻结 prepareBase `9177ddd`（#524 合并点），与 base 的差异收敛为契约内两文件。此前把 `main` 合进分支，发布器按 `prepareBase..HEAD` 统计改动时会把其他节点合并进来的 `.github/workflows/ci.yml` 判为越界敏感路径而硬拦；变基后该差异归零，其他节点对 `main` 的 4 个后续合并（#512/#518/#519/#521）留在 `main`，squash 合并时不受影响。CI 首跑有一条会话滚动用例因几何抖动失败（本地同用例绿、重跑绿），非本 PR 改动引入。
 
 ### 7.3 release notes（v1.5.0）
 
