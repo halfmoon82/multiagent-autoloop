@@ -8,7 +8,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import * as notifyFeature from '../mobile/src/features/notifications/bridge.mjs';
+import * as notifyIndex from '../mobile/src/features/notifications/index.mjs';
 import {
   createNotifyBridge, createNotifyPreference,
   NOTIFY_PREFERENCE_KEY, REPLY_CALLBACK_NAME,
@@ -17,6 +17,7 @@ import { buildTodoNotification } from '../mobile/src/features/notifications/inde
 import { mount as mountNotifyPage } from '../mobile/app/www/pages/notify.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = rel => readFileSync(path.join(ROOT, rel), 'utf8');
 const FEATURE_DIR = path.join(ROOT, 'mobile', 'src', 'features', 'notifications');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -220,6 +221,24 @@ test('桥不存在（浏览器）时静默降级：所有调用不抛错', async
   });
 });
 
+test('角标 boot 校准：开放待办 0 且会话无未决权限时 setBadge(0)', () => {
+  const bridge = fakeBridge();
+  const notify = createNotifyBridge({ bridge });
+  notify.syncCards([], [], [{ id: 's1', kind: 'normal', messages: [], pendingPermissions: [] }]);
+  assert.deepEqual(bridge.of('setBadge').map(call => call[1]), [0], '启动数据加载完成即按真实待办口径归零');
+});
+
+test('角标口径：未决权限会话计入，权限处理后同步归 0', () => {
+  const bridge = fakeBridge();
+  const notify = createNotifyBridge({ bridge });
+  const pending = { id: 's1', kind: 'scheduling', messages: [], pendingPermissions: [{ id: 'p1' }] };
+  const cleared = { id: 's1', kind: 'scheduling', messages: [], pendingPermissions: [] };
+  notify.syncCards([], [], [pending, cleared]);
+  assert.equal(bridge.of('setBadge').at(-1)[1], 1, '同一会话多个未决权限只算 1，无权限会话不计');
+  notify.syncCards([], [], [cleared]);
+  assert.equal(bridge.of('setBadge').at(-1)[1], 0, '权限处理完立即清零');
+});
+
 test('保活移除：控制器不再暴露 start/stop，桥缺 setReplyContext 时降级不抛错', async () => {
   const notify = createNotifyBridge({ bridge: fakeBridge() });
   assert.equal(notify.start, undefined);
@@ -291,7 +310,8 @@ test('registerReply 注册回调名并把锁屏直复接回控制器', () => {
 // ---------------------------------------------------------------------------
 function mountWith(ctx, win, doc, feature, timers) {
   return mountNotifyPage(ctx, {
-    doc, win, feature: notifyFeature,
+    doc, win, feature: notifyIndex,
+    initialRefresh: false,
     setTimer(fn) { timers.push(fn); return timers.length; },
     clearTimer() {},
   });
@@ -419,6 +439,67 @@ test('mount 覆盖默认空操作钩子且桥缺失时仍可安全调用', async
   assert.match(elText(doc.getElementById('notify-root')), /已开启/);
 });
 
+test('mount boot：解锁后首轮数据加载调用 setBadge(0)', async () => {
+  const bridge = fakeBridge();
+  const doc = fakeDoc(['notify-root']);
+  const win = { AutoloopNotify: bridge, location: { origin: 'https://auto.example' } };
+  const state = fakeState({ phase: 'unlocked', connection: 'online', needsBind: false });
+  const hooks = { notify: {} };
+  const ctx = {
+    state, hooks,
+    client: {
+      tokenStore: { get: async () => 't' },
+      api: async name => (name === 'sessions' ? [{ id: 's1', kind: 'normal', messages: [], pendingPermissions: [] }] : { cards: [], nodeEvents: [] }),
+    },
+  };
+  mountNotifyPage(ctx, { doc, win, feature: notifyIndex, setTimer: () => 1, clearTimer() {} });
+  await flush();
+  await flush();
+  assert.deepEqual(bridge.of('setBadge').map(call => call[1]), [0], 'boot 完成数据加载即校准桌面角标为 0');
+});
+
+test('hooks.notify.setBadge：叠加最近会话未决权限校准，最后一条处理完归 0', async () => {
+  const bridge = fakeBridge();
+  const doc = fakeDoc(['notify-root']);
+  const win = { AutoloopNotify: bridge, location: { origin: 'https://auto.example' } };
+  const state = fakeState({ phase: 'unlocked', connection: 'online', needsBind: false });
+  const hooks = { notify: {} };
+  let sessions = [{ id: 's1', kind: 'scheduling', messages: [], pendingPermissions: [{ id: 'p1' }] }];
+  const ctx = {
+    state, hooks,
+    client: {
+      tokenStore: { get: async () => 't' },
+      api: async name => (name === 'sessions' ? sessions : { cards: [], nodeEvents: [] }),
+    },
+  };
+  mountNotifyPage(ctx, { doc, win, feature: notifyIndex, initialRefresh: false, setTimer: () => 1, clearTimer() {} });
+  await hooks.notify.refresh({ force: true });
+  assert.equal(bridge.of('setBadge').at(-1)[1], 1, 'boot 校准把未决权限会话计入');
+  hooks.notify.setBadge(0);
+  assert.equal(bridge.of('setBadge').at(-1)[1], 1, 'core 只推开放卡时仍叠加未决权限会话');
+
+  sessions = [{ id: 's1', kind: 'scheduling', messages: [], pendingPermissions: [] }];
+  await hooks.notify.refresh({ force: true });
+  assert.equal(bridge.of('setBadge').at(-1)[1], 0, '权限处理完 refresh 后清零');
+  hooks.notify.setBadge(0);
+  assert.equal(bridge.of('setBadge').at(-1)[1], 0, '最后一条处理完不依赖下一次推送');
+  hooks.notify.setBadge(1);
+  assert.equal(bridge.of('setBadge').at(-1)[1], 1, '有开放待办时按 open + pending 计算');
+});
+
+test('角标生命周期接线：数据加载、回前台与处理完事项都触发校准', () => {
+  const app = read('mobile/app/www/app.mjs');
+  const core = read('mobile/app/www/pages/core.mjs');
+  const sessions = read('mobile/app/www/pages/sessions.mjs');
+  assert.match(app, /onVersionForeground[\s\S]*hooks\.notify\?\.refresh\?\.\(\{\s*force:\s*true\s*\}\)/, '回前台校准角标');
+  assert.match(app, /visibilitychange[\s\S]*onVersionForeground/, 'visibilitychange 走统一回前台入口');
+  assert.match(app, /addEventListener\('resume',\s*onVersionForeground\)/, 'Capacitor resume 走统一回前台入口');
+  assert.match(core, /notify\?\.setBadge\?\.?\(open\)/, 'core 有待办数据时触发角标校准');
+  assert.match(core, /renderCurrent\(\);[\s\S]*notify\?\.refresh\?\./, '数据加载完成后刷新真实待办口径');
+  assert.match(sessions, /answerPermission[\s\S]*notify\?\.refresh\?\.\(\{\s*force:\s*true\s*\}\)/, '权限处理后立即校准角标');
+  assert.match(sessions, /submitQuestion[\s\S]*notify\?\.refresh\?\.\(\{\s*force:\s*true\s*\}\)/, '会话内答卡后立即校准角标');
+});
+
 test('页面钩子连发的 refresh 在节流窗内只发一次请求；时间过窗后再拉取', async () => {
   const bridge = fakeBridge();
   const doc = fakeDoc(['notify-root']);
@@ -428,7 +509,7 @@ test('页面钩子连发的 refresh 在节流窗内只发一次请求；时间�
   let calls = 0;
   const ctx = { state, hooks, client: { tokenStore: { get: async () => 't' }, api: async name => { if (name === 'state') calls += 1; return name === 'sessions' ? [] : { cards: [], nodeEvents: [] }; } } };
   let clock = 1000;
-  mountNotifyPage(ctx, { doc, win, feature: notifyFeature, setTimer: () => 1, clearTimer() {}, now: () => clock });
+  mountNotifyPage(ctx, { doc, win, feature: notifyIndex, initialRefresh: false, setTimer: () => 1, clearTimer() {}, now: () => clock });
   await hooks.notify.refresh();
   await hooks.notify.refresh();
   assert.equal(calls, 1, '各页加载连发 refresh 只留一次真请求');
@@ -444,7 +525,7 @@ test('授权失效或未解锁时 refresh 不发请求（避免对已撤销设�
     const hooks = { notify: {} };
     let calls = 0;
     const ctx = { state: fakeState(flags), hooks, client: { tokenStore: { get: async () => 't' }, api: async () => { calls += 1; return {}; } } };
-    mountNotifyPage(ctx, { doc, win, feature: notifyFeature, setTimer: () => 1, clearTimer() {} });
+    mountNotifyPage(ctx, { doc, win, feature: notifyIndex, initialRefresh: false, setTimer: () => 1, clearTimer() {} });
     await hooks.notify.refresh();
     assert.equal(calls, 0);
   }
@@ -456,7 +537,7 @@ test('mount 与已有钩子串联：先前包装的 setBadge/refresh 继续被�
   const seen = [];
   const hooks = { notify: { setBadge: n => seen.push(['badge', n]), refresh: () => seen.push(['refresh']) } };
   const ctx = { state: fakeState({ phase: 'unlocked', connection: 'online', needsBind: false }), hooks, client: { tokenStore: { get: async () => 't' }, api: async () => ({ cards: [] }) } };
-  mountNotifyPage(ctx, { doc, win, feature: notifyFeature, setTimer: () => 1, clearTimer() {} });
+  mountNotifyPage(ctx, { doc, win, feature: notifyIndex, initialRefresh: false, setTimer: () => 1, clearTimer() {} });
   hooks.notify.setBadge(3);
   await hooks.notify.refresh();
   assert.deepEqual(seen, [['badge', 3], ['refresh']]);

@@ -27,27 +27,28 @@ export function mount(ctx, {
   checkMs = CHECK_MS,
   now = Date.now,
   fetchImpl = null,
+  initialRefresh = true,
 } = {}) {
   if (!ctx || !doc || !ctx.hooks) return () => {};
   const root = doc.getElementById('notify-root');
   if (!root) return () => {};
 
-  if (feature) return setup(ctx, doc, win, root, feature, { setTimer, clearTimer, checkMs, now, fetchImpl });
+  if (feature) return setup(ctx, doc, win, root, feature, { setTimer, clearTimer, checkMs, now, fetchImpl, initialRefresh });
 
   let disposed = false;
   let detach = () => {};
   const loaded = loadViewModel();
   if (loaded && typeof loaded.then === 'function') {
     loaded.then(mod => {
-      if (!disposed && mod) detach = setup(ctx, doc, win, root, mod, { setTimer, clearTimer, checkMs, now, fetchImpl });
+      if (!disposed && mod) detach = setup(ctx, doc, win, root, mod, { setTimer, clearTimer, checkMs, now, fetchImpl, initialRefresh });
     }).catch(() => {});
   } else if (loaded) {
-    detach = setup(ctx, doc, win, root, loaded, { setTimer, clearTimer, checkMs, now, fetchImpl });
+    detach = setup(ctx, doc, win, root, loaded, { setTimer, clearTimer, checkMs, now, fetchImpl, initialRefresh });
   }
   return () => { disposed = true; detach(); };
 }
 
-function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fetchImpl }) {
+function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fetchImpl, initialRefresh }) {
   const hooks = ctx.hooks || {};
   const {
     createNotifyBridge, createNotifyPreference,
@@ -206,6 +207,9 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   };
   void preference.get().then(value => { enabled = value !== false; render(); }).catch(() => {});
 
+  // 最近一次成功读取的会话列表：core 页只推开放卡集合，桌面角标需要叠加有未决权限的会话。
+  let badgeSessions = null;
+
   // 解锁且安全连上才把直复上下文（设备令牌+基址）下发原生；断线/未解锁保持现状（上下文保留，直复仍可用），
   // 授权失效（401/重绑）无条件清除。推送过滤在控制台侧按偏好执行，这里只管直复回写所需的凭据下发。
   const syncContext = async () => {
@@ -234,6 +238,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
       // null = 本轮没拿到会话列表：不推送、也不消耗首轮种子（否则恢复后会把历史回复当新回复）。
       let sessions = null;
       try { const list = await ctx.client.api('sessions'); sessions = Array.isArray(list) ? list : (Array.isArray(list?.sessions) ? list.sessions : null); } catch (error) { if (error?.status === 401) throw error; }
+      if (Array.isArray(sessions)) badgeSessions = sessions;
       const visible = doc?.visibilityState !== 'hidden';
       controller.syncCards(state?.cards, state?.nodeEvents, sessions, { appVisible: visible, activeSessionId: win?.AutoloopActiveSession || null });
     } catch (error) {
@@ -241,12 +246,19 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     }
   };
 
+  // core 页每次重渲染只交开放待办数；叠加最近会话里的未决权限后，统一复用 badgeCount 口径。
+  const setBadge = count => {
+    const open = Number(count);
+    const normalized = Number.isFinite(open) && open >= 0 ? Math.floor(open) : 0;
+    return controller.setBadge(normalized + F.badgeCount([], badgeSessions));
+  };
+
   // 与已有钩子串联而非覆盖：先前挂的 setBadge/refresh（含外部包装）继续生效。
   const prev = hooks.notify && typeof hooks.notify === 'object' ? hooks.notify : {};
   hooks.notify = {
     ...prev,
-    setBadge: count => { try { prev.setBadge?.(count); } catch { /* 前序钩子失败不影响原生角标 */ } return controller.setBadge(count); },
-    refresh: () => { try { prev.refresh?.(); } catch { /* 同上 */ } return refreshState(); },
+    setBadge: count => { try { prev.setBadge?.(count); } catch { /* 前序钩子失败不影响原生角标 */ } return setBadge(count); },
+    refresh: options => { try { prev.refresh?.(); } catch { /* 同上 */ } return refreshState(options); },
     publishCard: card => controller.publishCard(card),
     publishNodeDone: event => controller.publishNodeDone(event),
     syncContext: () => syncContext(),
@@ -303,6 +315,8 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   const unsubscribe = typeof hooks.consoles?.subscribe === 'function' ? hooks.consoles.subscribe(() => { void refreshConsoles(); }) : null;
 
   controller.registerReply(win, REPLY_CALLBACK_NAME);
+  // App 启动进入主界面后首轮校准：锁定/待重绑时 refreshState 自行跳过，不新增轮询。
+  if (initialRefresh) void refreshState({ force: true });
   // 点击系统通知拉起 App：热启动由原生回拨 autoloop:notify-open；冷启动时回拨早于页面就绪会丢，
   // 挂载时再向原生取一次暂存路由。两条路径都清掉暂存，避免之后重载再次误跳。
   const openRoute = route => { try { F.openSessionFromNotification?.(win, route); } catch { /* 定位失败不影响 App */ } };

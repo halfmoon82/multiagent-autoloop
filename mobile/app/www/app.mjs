@@ -590,7 +590,11 @@ function boot() {
   });
   versionCheck.start();
   void versionCheck.check();
-  const onVersionForeground = () => { void versionCheck.onForeground(); };
+  const onVersionForeground = () => {
+    void versionCheck.onForeground();
+    // 回前台按开放决策卡 + 未决权限会话重新校准桌面角标；桥不可用（网页版）时钩子静默降级。
+    try { void hooks.notify?.refresh?.({ force: true }); } catch { /* 角标校准失败不影响回前台 */ }
+  };
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'hidden') onVersionForeground();
   });

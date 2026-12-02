@@ -489,6 +489,8 @@ export function mount(ctx) {
       for (const item of state.snapshot?.sessions || []) if (item.id === session.id) item.pendingPermissions = (item.pendingPermissions || []).filter(entry => entry.id !== requestId);
       showBanner('');
       renderDetailActions();
+      // 未决权限处理完立即按真实待办口径校准角标；最后一条处理完即归 0，不等下一次推送。
+      ctx.hooks?.notify?.refresh?.({ force: true });
     } catch (error) {
       card.querySelectorAll('button').forEach(button => { button.disabled = false; });
       showBanner(`答复失败：${error?.message || '请重试'}`);
@@ -1134,6 +1136,7 @@ export function mount(ctx) {
         ? smodel.pruneQuestionGroup(state.group, state.group.questions.map(item => item.id).filter(id => String(id) !== String(active.id)))
         : qmodel.submitAnswer(state.group, active.id, active.kind === 'choice' ? active.selected : payload.text, { ok: true });
       ctx.hooks?.haptic?.success?.();
+      ctx.hooks?.notify?.refresh?.({ force: true });
     } catch (error) {
       state.group = qmodel.submitAnswer(state.group, active.id, null, { ok: false, error: error?.message || '提交失败，请重试' });
     }
