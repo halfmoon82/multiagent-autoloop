@@ -231,11 +231,22 @@ export function createDagService({ root, store: injected, storeDirectory, hubEvi
     return run;
   };
   return {
+    // 列表只返回页面真正消费的字段：网页只用 runId 再拉详情，App 只用 mobileSummary（含 ring）。
+    // 根 run 的 nodes[].contract、publish、designBaseline 等大字段只在 GET /api/dag-runs/:id
+    // 详情接口返回；authorizationSnapshot 既有摘要契约在用，保留。避免列表响应被历史 run 撑到 MB 级。
     list: () => {
       const all = store.listRuns();
       const runs = all.filter(run => run.nodeId === ROOT_NODE);
       const summaries = new Map(mobileDagSummaries(runs, all).map(summary => [summary.runId, summary]));
-      return runs.map(run => ({ ...run, mobileSummary: summaries.get(String(run.runId)) || null }));
+      return runs.map(run => ({
+        schema: run.schema, runId: run.runId, project: run.project, planId: run.planId,
+        nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt,
+        status: run.status, slot: run.slot, failures: run.failures, outcome: run.outcome,
+        prs: run.prs, createdAt: run.createdAt, updatedAt: run.updatedAt,
+        remoteUrl: run.remoteUrl, planDigest: run.planDigest,
+        authorizationSnapshot: run.authorizationSnapshot,
+        mobileSummary: summaries.get(String(run.runId)) || null,
+      }));
     },
     get(id) {
       const run = getRoot(id);

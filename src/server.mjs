@@ -29,6 +29,7 @@ import { createDagService, DagServiceError, withHubUsage, collectHubRuns } from 
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
 import { buildDagRing } from './dag-model.mjs';
+import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
 import { CardDelegateError, createCardDelegateStore, delegateOpenCard, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
 import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
@@ -248,6 +249,44 @@ function withNodeActualModels(config, nodeRuns = []) {
   });
 }
 
+export { DAG_ENRICH_CACHE_MS };
+const hubStatePage = (config, before) => hubRequest(
+  config,
+  '/v1/state' + (before == null ? '' : `?before=${before}`),
+  Number.isFinite(config.dagHubPageCacheMs) ? { cacheMs: config.dagHubPageCacheMs } : {},
+);
+
+// 节点轮次只存 Hub 轮次号；已终态轮次的 Agent/用量是终值，按轮次号复用长 TTL 缓存，
+// 刷新时只重取在途节点轮次（通常 1 页），不再为历史轮次把 12 页翻满。
+// 同一 Hub run 可被多个节点轮次共享（线上 24038/24061/24098/24100 等）：必须所有引用它的
+// 节点轮次都终态、且 Hub run 自身已终态，才可进长缓存；否则在途节点的用量会被冻在中间值。
+const HUB_TERMINAL_STATES = new Set(['done', 'completed', 'succeeded', 'nothing', 'failed', 'error', 'cancelled', 'canceled', 'refusal', 'refused']);
+const hubRunTerminal = run => Boolean(run && (run.finishedAt || HUB_TERMINAL_STATES.has(String(run.state || ''))));
+
+async function hubRunsForDetail(config, detail) {
+  const terminalById = new Map();
+  for (const nodeRun of detail.nodeRuns || []) {
+    const id = nodeRun?.hub?.hubRun;
+    if (!Number.isInteger(id)) continue;
+    terminalById.set(id, (terminalById.get(id) ?? true) && isTerminal(nodeRun.status));
+  }
+  const byId = new Map();
+  const missing = [];
+  for (const id of terminalById.keys()) {
+    const cached = config.dagHubRunCache?.get(id);
+    if (cached) byId.set(id, cached); else missing.push(id);
+  }
+  if (missing.length) {
+    const fetched = await collectHubRuns(before => hubStatePage(config, before), missing);
+    for (const run of fetched) {
+      const id = Number(run?.id);
+      byId.set(id, run);
+      if (terminalById.get(id) === true && hubRunTerminal(run)) config.dagHubRunCache?.set(id, run);
+    }
+  }
+  return [...byId.values()];
+}
+
 async function enrichActiveDagSummaries(config, runs = []) {
   const active = runs.filter(run => run?.mobileSummary?.ring && !isTerminal(run.status));
   if (!active.length) return runs;
@@ -255,16 +294,22 @@ async function enrichActiveDagSummaries(config, runs = []) {
   try { agentMeta = readRuleOptions(config).agents; } catch { agentMeta = []; }
   const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
   const models = modelMap(agentMeta);
+  const cache = config.dagEnrichCache;
   const enriched = new Map();
-  for (const run of active) {
+  const enrichOne = async run => {
+    const detail = config.dagService.get(run.runId);
+    const hubRuns = await hubRunsForDetail(config, detail);
+    const full = withHubUsage(detail, hubRuns, models, adapters);
+    return buildDagRing(full.run, withNodeActualModels(config, full.nodeRuns));
+  };
+  // 多个活跃 root 并行增强；同 run 的并发刷新由缓存 single-flight 合并。
+  await Promise.all(active.map(async run => {
+    const key = dagEnrichCacheKey(run);
     try {
-      const detail = config.dagService.get(run.runId);
-      const wanted = detail.nodeRuns.map(item => item?.hub?.hubRun).filter(Number.isInteger);
-      const hubRuns = wanted.length ? await collectHubRuns(before => hubRequest(config, '/v1/state' + (before == null ? '' : `?before=${before}`)), wanted) : [];
-      const full = withHubUsage(detail, hubRuns, models, adapters);
-      enriched.set(String(run.runId), buildDagRing(full.run, withNodeActualModels(config, full.nodeRuns)));
+      const ring = cache ? await cache.getOrCompute(key, () => enrichOne(run)) : await enrichOne(run);
+      enriched.set(String(run.runId), ring);
     } catch { /* 单个 run 增强失败不影响列表：保留未上报摘要 */ }
-  }
+  }));
   if (!enriched.size) return runs;
   return runs.map(run => {
     const ring = enriched.get(String(run?.runId));
@@ -333,8 +378,7 @@ async function handleApi(config, req, res, url) {
     const detail = config.dagService.get(decodeURIComponent(dagMatch[1]));
     // 节点执行 Agent / Token / 费用只在 Hub 轮次上：首页只有最近一小段，已完成节点的轮次要按轮次号定向取回；
     // 读不到 Hub 时原样返回，界面如实写未上报，不让详情页 502。
-    const wanted = detail.nodeRuns.map(item => item?.hub?.hubRun).filter(Number.isInteger);
-    const hubRuns = wanted.length ? await collectHubRuns(before => hubRequest(config, '/v1/state' + (before == null ? '' : `?before=${before}`)), wanted) : [];
+    const hubRuns = await hubRunsForDetail(config, detail);
     let agentMeta = [];
     try { agentMeta = readRuleOptions(config).agents; } catch { agentMeta = []; }
     const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
@@ -418,7 +462,7 @@ async function handleApi(config, req, res, url) {
         if (!config.dagService) return null;
         const detail = config.dagService.get(item.runId);
         const wanted = detail.nodeRuns.map(run => run?.hub?.hubRun).filter(Number.isInteger);
-        const hubRuns = wanted.length ? await collectHubRuns(before => hubRequest(config, '/v1/state' + (before == null ? '' : `?before=${before}`)), wanted) : [];
+        const hubRuns = wanted.length ? await collectHubRuns(before => hubStatePage(config, before), wanted) : [];
         // 取不全（Hub 不可达/翻页上限）就不缓存也不给数：宁可写未上报，不给偏低的"最终值"。
         if (wanted.length && !wanted.every(id => hubRuns.some(run => Number(run?.id) === id))) return null;
         return sumRunUsage(withHubUsage(detail, hubRuns).nodeRuns);
@@ -694,7 +738,9 @@ export function createConsoleServer(config, schedulingSessions) {
   const cardDelegateStore = config.cardDelegateStore || createCardDelegateStore({ file: config.root ? path.join(config.root, 'card-delegates.json') : null });
   const deviceAuth = config.deviceAuth || createDeviceStore({ file: config.root ? path.join(config.root, 'device-auth.json') : null });
   const whisperTranscriber = config.whisperTranscriber || createWhisperTranscriber(config.whisper || {});
-  config = { ...config, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config) };
+  const dagEnrichCache = config.dagEnrichCache || createDagEnrichCache({ ttlMs: config.dagEnrichCacheMs ?? DAG_ENRICH_CACHE_MS, now: config.dagEnrichNow });
+  const dagHubRunCache = config.dagHubRunCache || createDagHubRunCache({ now: config.dagEnrichNow });
+  config = { ...config, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config), dagEnrichCache, dagHubRunCache };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const host = req.headers.host?.split(':')[0]?.toLowerCase();
