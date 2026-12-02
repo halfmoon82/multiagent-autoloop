@@ -223,7 +223,7 @@ test('端到端：真实仓本地提交不 push → 责任会话收到含提交�
   assert.match(sent[0].text, new RegExp(sha.slice(0, 7)));
   await scanner.scan();
   assert.equal(sent.length, 1);
-  assert.ok(JSON.parse(readFileSync(path.join(root, 'session-closeout-sent.json'), 'utf8')).sent.length >= 1);
+  assert.ok(JSON.parse(readFileSync(path.join(root, NUDGE_FILE), 'utf8')).items.some(item => item.nudges === 1), '催办计数落盘');
 });
 
 test('台账缺条目：会话开始后合并的 PR 没有 fix-ledger 条目才列；按 source.pr / id 尾号 / #号匹配', () => {

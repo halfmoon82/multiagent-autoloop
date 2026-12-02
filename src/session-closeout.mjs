@@ -19,13 +19,11 @@ import { promisify } from 'node:util';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { defaultGit } from './git-safe.mjs';
 import { LEDGER_RELATIVE_PATH, readLedger } from './fix-ledger.mjs';
-import { createSentStore } from './dag-stall.mjs';
 
 const execFileAsync = promisify(execFile);
 
 export const CHECK_WINDOW_MS = 30 * 60 * 1000; // busy→idle 后持续核查的时长；窗口内每轮复查，靠事项去重防重复催
 export const MAX_MESSAGE_CHARS = 3800; // 会话消息上限 4000，留余量
-export const SENT_FILE = 'session-closeout-sent.json';
 export const STATE_FILE = 'session-closeout-state.json';
 export const NUDGE_FILE = 'session-closeout-nudges.json';
 // 同一事项最多催 2 次；催过 2 次仍未收口即升级主人卡片（spec §1.4）。
@@ -337,15 +335,14 @@ function writeState(file, state) {
  * - sendMessage(id, text)：直达唤醒（控制台 /api/scheduling-sessions/:id/messages）；
  * - postEvent(event)：session.closeout 审计事件与 session.closeout.escalate 升级事件（中台 /v1/events）；
  * - collectItems(session, { errors })：给出欠账事项；默认跑 ①–④ 四项核查，单项出错记入 errors 不影响其他项。
- * root 下落三个文件：去重表 session-closeout-sent.json、忙闲基线 session-closeout-state.json（重启不重催、不丢 busy→idle）、
- * 催办计数 session-closeout-nudges.json（同一事项最多催 2 次，之后升级）。
+ * root 下落两个文件：忙闲基线 session-closeout-state.json（重启不丢 busy→idle）、
+ * 催办计数 session-closeout-nudges.json（同一事项最多催 2 次、之后升级；重启不重催）。
  */
 export function createSessionCloseoutScanner({
   root, listSessions, sendMessage, postEvent, now = () => Date.now(), log = console.log,
   git = defaultGit, listMergedPrs = listMergedPrsWithGh, checkDueFollowups = checkFollowups, collectItems = null,
 } = {}) {
   if (!root) throw new Error('收口巡检需要运行目录');
-  const sent = createSentStore({ file: path.join(root, SENT_FILE) });
   const nudges = createNudgeStore({ file: path.join(root, NUDGE_FILE) });
   const stateFile = path.join(root, STATE_FILE);
 
@@ -405,7 +402,6 @@ export function createSessionCloseoutScanner({
             for (const { id, item, entry } of toNudge) {
               const count = (Number(entry?.nudges) || 0) + 1;
               nudges.set(id, { owner: item.scope ? 'scope' : 'session', nudges: count, lastAt: at, sessionId: session.id, escalatedAt: entry?.escalatedAt ?? null, evidence: item.evidence ?? '' });
-              sent.add(id);
               ids.push(id);
             }
             result.woken.push(session.id);
