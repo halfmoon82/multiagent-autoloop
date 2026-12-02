@@ -10,7 +10,7 @@ import path from 'node:path';
 import { hubRequest, HubError } from './hub.mjs';
 import { discoverGitProjects } from './projects.mjs';
 import { readRuleOptions, defaultCheck } from './rules.mjs';
-import { readPlatformModels, applyPlatformModels, sessionPlatforms, PlatformModelsError } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, sessionPlatformsAsync, PlatformModelsError } from './platform-models.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { reconcile, syncPrompt, createSyncState } from '../mobile/src/features/device-sync/index.mjs';
 import { classifySessionRequest } from './session-classify.mjs';
@@ -513,7 +513,7 @@ async function adminPlatformModelsRoute(res, ctx, body, req) {
   const { config, device } = ctx;
   if (req.method === 'GET') {
     let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
-    jsonResponse(res, 200, readPlatformModels(config, { policy }));
+    jsonResponse(res, 200, await readPlatformModelsAsync(config, { policy }));
     return;
   }
   const dagProjects = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).map(item => item.path);
@@ -727,7 +727,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'rule-action') return await ruleAction(req, res, url, route, ctx, body);
     if (route.key === 'session-classify') return sessionClassifyRoute(res, body);
     if (route.key === 'admin-platform-models') return await adminPlatformModelsRoute(res, ctx, body, req);
-    if (route.key === 'session-platforms') return jsonResponse(res, 200, { platforms: sessionPlatforms(ctx.config) });
+    if (route.key === 'session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(ctx.config) });
     if (route.key === 'session-create') return await sessionCreateRoute(res, body, ctx, req);
     if (route.key === 'session-close') return await sessionCloseRoute(res, url, route, ctx, req);
     if (route.key === 'session-approve-plan') return await sessionApprovePlanRoute(res, url, route, ctx, req);

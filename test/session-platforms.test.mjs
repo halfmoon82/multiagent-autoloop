@@ -8,6 +8,31 @@ import { fakeAcp, waitFor } from './fake-acp.mjs';
 
 const project = () => { const root = mkdtempSync(path.join(tmpdir(), 'plat-')); const p = path.join(root, 'proj'); mkdirSync(path.join(p, '.git'), { recursive: true }); writeFileSync(path.join(p, 'a.txt'), 'a'); return { root, p }; };
 const launchOf = { claude: { platform: 'claude', use: 'claude', tier: 'light', model: 'haiku', label: 'Claude Code', command: null }, workbuddy: { platform: 'workbuddy', use: 'acp', tier: 'light', model: 'hy4std', label: 'WorkBuddy AI', command: ['/bin/wb.sh', '--acp'] } };
+
+for (const sameProject of [true, false]) {
+  test(`async capability discovery rechecks ${sameProject ? 'project uniqueness' : 'global session capacity'}`, async () => {
+    const e = project();
+    const second = sameProject ? e : project();
+    const ready = [];
+    let spawns = 0;
+    const m = new SchedulingSessionManager({
+      cwd: e.p, archiveRoot: e.root, hubScheduling: false, maxSessions: 1,
+      claudeAdapterPath: '/fixed/claude-acp.js',
+      sessionLaunch: () => new Promise(resolve => ready.push(resolve)),
+      spawnFn: () => { spawns++; return fakeAcp({}).child; },
+    });
+    try {
+      const outcomes = Promise.allSettled([e, second].map(item => m.start({ kind: 'normal', project: item.p, prompt: 'review', platform: 'claude' })));
+      assert.equal(ready.length, 2);
+      for (const resolve of ready) resolve(launchOf.claude);
+      const results = await outcomes;
+      assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+      assert.equal(spawns, 1);
+      assert.match(results.find(result => result.status === 'rejected').reason.message, sameProject ? /已有进行中/ : /最多同时/);
+    } finally { m.dispose(); }
+  });
+}
+
 function manager(e, fake, spawned) {
   return new SchedulingSessionManager({
     cwd: e.p, archiveRoot: e.root, hubScheduling: false, claudeAdapterPath: '/fixed/claude-acp.js', adapterPath: '/fixed/codex-acp.js',
