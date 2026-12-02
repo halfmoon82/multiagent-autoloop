@@ -411,7 +411,7 @@
    "issue": 488,
    "complexity": "standard",
    "contract": {
-    "input": "n13 通过；主人 2026-12-02 计划确认即含本次部署与发布授权。",
+    "input": "n13 通过；主人 2026-12-02 计划确认即含本次部署与发布授权（计划已声明 optionalHighRiskActions: deploy/release，创建 run 时勾选写入授权快照）。",
     "output": "控制台重启（含收口扫描规则登记）+ 新 APK 构建挂产物 + v1.5.0 tag 与 release（notes 含本计划全部 PR 与 #468/#470/#473）。",
     "error_behavior": "前置检查不满足（开放 PR≠0 或缺 #468/#470/#473）即停止并报告；发布失败回滚口径写清。",
     "acceptance_example": "tag v1.5.0 在 GitHub 可见；APK 产物页可下载；控制台重启后收口扫描规则在册。",
@@ -421,5 +421,9 @@
     ]
    }
   }
+ ],
+ "optionalHighRiskActions": [
+  "deploy",
+  "release"
  ]
 }
