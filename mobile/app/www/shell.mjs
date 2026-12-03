@@ -212,7 +212,7 @@ export async function copyText(text, doc = globalThis.document) {
 
 export const REQUEST_TIMEOUT_MS = 8000;
 // 隧道/网关瞬时错误（502/503/504，如 Cloudflare edge 重连、控制台瞬时冻结）：只对幂等 GET 做短退避重试，
-// 最多 2 次；写请求重试可能重复提交，一律不重试（2026-12-03 真机：总览整页 502 且刷新无效）。
+// 最多 2 次；写请求重试可能重复提交，一律不重试；file 请求超时长达 60s，重试最坏要等 3×60s，也不重试（2026-12-03 真机：总览整页 502 且刷新无效）。
 export const GATEWAY_RETRY_STATUSES = new Set([502, 503, 504]);
 export const GATEWAY_RETRY_MAX = 2;
 export const GATEWAY_RETRY_DELAY_MS = 600;
@@ -345,7 +345,7 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
     try {
       const send = () => (file ? doFileFetch : doFetch)(url, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
       response = await send();
-      for (let attempt = 1; method === 'GET' && attempt <= GATEWAY_RETRY_MAX && await isGatewayError(response); attempt += 1) {
+      for (let attempt = 1; method === 'GET' && !file && attempt <= GATEWAY_RETRY_MAX && await isGatewayError(response); attempt += 1) {
         await new Promise(resolve => setTimeout(resolve, gatewayRetryDelayMs * attempt));
         response = await send();
       }
