@@ -40,6 +40,25 @@ test('worker plugin roundtrip consumes the actual console transcript and closes 
   } finally { manager.dispose(); }
 });
 
+test('调度 worker 接受由现有规则明确登记的项目，即使不在项目根目录下', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-rules-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'console-worker-registered-'));
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const command = ['/fixture/codebuddy', '--acp', '--permission-mode', 'default'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { use: 'console-acp', access: 'edit', command } }, rules: [{ name: '项目规则', cwd: project }] }));
+  const fake = fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const manager = new SchedulingSessionManager({ cwd: root, archiveRoot: root, hubScheduling: false, spawnFn: () => fake.child });
+  const server = createConsoleServer({ root, rulesFile, projectRoots: [root], hubUrl: 'http://127.0.0.1:1' }, manager);
+  try {
+    const ordinary = await request(server, { requestId: randomUUID(), command, cwd: project, prompt: '检查' });
+    assert.equal(ordinary.status, 400);
+    const response = await request(server, { requestId: randomUUID(), command, cwd: project, prompt: '检查', scheduling: true });
+    assert.equal(response.status, 201, JSON.stringify(response.body));
+    await manager.close(response.body.id);
+  } finally { manager.dispose(); }
+});
+
 for (const ending of ['end_turn', 'cancelled', 'error', 'timeout']) {
   test(`console worker reports ${ending} and closes its session; never treats a partial response as success`, async () => {
     const calls = []; const output = [];
@@ -384,8 +403,14 @@ test('WorkBuddy 调度执行权限请求显示在对应 Hub 会话并可答复',
 
 test('控制台重启后 WorkBuddy 调度轮次仍续接原会话', async () => {
   const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const project = mkdtempSync(path.join(tmpdir(), 'console-worker-registered-'));
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const rulesFile = path.join(f.root, 'rules.json');
+  const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  rules.rules.push({ name: '项目规则', cwd: project });
+  writeFileSync(rulesFile, JSON.stringify(rules));
   const contextFile = path.join(f.root, 'context.json');
-  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project: f.root }) }] }));
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project }) }] }));
   const output = [];
   let next;
   try {

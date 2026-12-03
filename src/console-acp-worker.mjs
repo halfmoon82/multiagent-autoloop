@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { isWithin } from './session-permission.mjs';
 import { defaultModelOf } from './platform-models.mjs';
 import { runtimeValidationContext } from './acp-runtime-validation.mjs';
+import { discoverGitProjects, findProject } from './projects.mjs';
 
 export function localConsoleUrl(value) {
   const url = new URL(value);
@@ -14,12 +15,14 @@ export function localConsoleUrl(value) {
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
 export function resolveWorkerLaunch(config, body) {
   let cwd;
+  const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   // Native realpath follows symlinks before resolving subsequent '..' components.
   try { if (typeof body.cwd === 'string' && path.isAbsolute(body.cwd)) cwd = realpathSync.native(body.cwd); } catch { /* invalid workspace */ }
-  if (!cwd || !existsSync(path.join(cwd, '.git')) || !(config.projectRoots || []).some(root => {
+  const inRoot = cwd && (config.projectRoots || []).some(root => {
     try { return isWithin(realpathSync.native(root), cwd); } catch { return false; }
-  })) throw new Error('worker cwd must be a Git workspace inside a registered project root');
-  const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+  });
+  const registeredProject = body.scheduling === true && cwd && findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: raw.rules || [], exclude: [config.root] }), cwd);
+  if (!cwd || !existsSync(path.join(cwd, '.git')) || (!inRoot && !registeredProject)) throw new Error('worker cwd must be a Git workspace inside a registered project root or a registered scheduling project');
   const entry = Object.entries(raw.agents || {}).find(([, agent]) => agent.use === 'console-acp' && agent.access === 'edit'
     && Array.isArray(agent.command) && agent.command.length && JSON.stringify(agent.command) === JSON.stringify(body.command)
     && (agent.model || null) === (body.model || null));
@@ -49,7 +52,7 @@ export class ConsoleWorkerRequests {
       try { prior = JSON.parse(readFileSync(path.join(config.root, 'console-worker-continuations', `${requestIdentity(body.resume)}.json`), 'utf8')); }
       catch { /* no durable scheduling continuation */ }
     }
-    const requestBody = body.resume && prior?.scheduling && !body.scheduling ? { ...body, cwd: JSON.parse(prior.binding)[0] } : body;
+    const requestBody = body.resume && prior?.scheduling && !body.scheduling ? { ...body, scheduling: true, cwd: JSON.parse(prior.binding)[0] } : body;
     const target = resolveWorkerLaunch(config, requestBody);
     const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null]);
     const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null]);
