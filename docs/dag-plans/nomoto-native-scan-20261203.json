@@ -1,0 +1,31 @@
+{
+ "plan_id": "nomoto-native-scan-20261203",
+ "title": "NoMoTo 原生扫码：相机 + 相册",
+ "nodes": [
+  {
+   "id": "native-scan-impl",
+   "title": "原生扫码插件、相册解码、JS 守卫与构建/CI 集成",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "heavy",
+   "contract": {
+    "input": "主人 2026-12-03 确认：成熟原生扫码组件，相机 + 相册，共用严格绑定解析，图片仅本机处理，保留手工粘贴。",
+    "output": "绑定页两个入口；APK 走 zxing-android-embedded 4.3.0 + ZXing core；build-apk.mjs 与 CI 同口径合并 desugaring；回归与 Java 单测。",
+    "error_behavior": "取消不提交；权限拒绝/无码/读图失败/非法载荷/多码/桥缺失均显示固定提示；原生壳不回退 getUserMedia。",
+    "acceptance_example": "合成二维码图经原生解码得到载荷并走 parseBindPayload；两个入口在绑定在途时都被拒绝。",
+    "files": [
+     "mobile/app/www/scan.mjs",
+     "mobile/app/www/native-scan.mjs",
+     "mobile/app/www/app.mjs",
+     "mobile/app/www/index.html",
+     "mobile/app/build-apk.mjs",
+     "mobile/app/native",
+     "src/server.mjs",
+     ".github/workflows/ci.yml"
+    ]
+   }
+  }
+ ]
+}
