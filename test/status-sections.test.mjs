@@ -326,3 +326,10 @@ test('DAG 派发轮次带中文角色标签：审阅/开发从事件类型识别
   assert.equal(plain.roleLabel, '');
   assert.equal(plain.taskSummary, '调度异常扫描');
 });
+
+test('matchesProject treats a project alias path as the same project', async () => {
+  const { matchesProject } = await import('../public/status-sections.mjs');
+  const projects = [{ name: 'app', path: '/a/app', aliases: ['/moved/app'] }];
+  assert.equal(matchesProject('/moved/app', '/a/app', projects), true);
+  assert.equal(matchesProject('/other/app', '/a/app', projects), false);
+});
