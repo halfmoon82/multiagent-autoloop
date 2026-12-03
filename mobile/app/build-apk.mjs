@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { mergeNativeGradle } from './merge-native-gradle.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const authorized = process.env.AUTOLOOP_APK_BUILD_AUTHORIZED === '1';
@@ -133,15 +134,8 @@ function mergeManifest(manifestPath, additionsXml) {
 }
 
 function mergeGradle(gradlePath, additions) {
-  let gradle = readFileSync(gradlePath, 'utf8');
-  const lines = additions.split(/\r?\n/).map(line => line.trim()).filter(line => /^implementation\b/.test(line));
-  const missing = lines.filter(line => !gradle.includes(line));
-  if (!missing.length) return;
-  const open = gradle.indexOf('dependencies {');
-  if (open < 0) fail(10, '生成的 build.gradle 缺少 dependencies 块，无法合并原生依赖');
-  const brace = gradle.indexOf('{', open);
-  gradle = `${gradle.slice(0, brace + 1)}\n    ${missing.join('\n    ')}${gradle.slice(brace + 1)}`;
-  writeFileSync(gradlePath, gradle);
+  const gradle = readFileSync(gradlePath, 'utf8');
+  writeFileSync(gradlePath, mergeNativeGradle(gradle, additions));
 }
 
 function generatedAssetDirs() {
