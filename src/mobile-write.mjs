@@ -8,7 +8,7 @@ import { createReadStream, readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { hubRequest, HubError } from './hub.mjs';
-import { discoverGitProjects } from './projects.mjs';
+import { discoverGitProjects, findProject } from './projects.mjs';
 import { readRuleOptions, defaultCheck } from './rules.mjs';
 import { readPlatformModelsAsync, applyPlatformModels, sessionPlatformsAsync, PlatformModelsError } from './platform-models.mjs';
 import { loadPolicy } from './detour-policy.mjs';
@@ -317,7 +317,7 @@ async function sessionContinue(res, url, route, ctx) {
   const record = list.find(item => item?.id === id);
   if (!record) fail(404);
   // 不放宽网页侧校验：项目必须仍在已发现仓库列表中。
-  const known = discoverGitProjects({ roots: ctx.config.projectRoots || [], rules: readRuleOptions(ctx.config).rules || [] }).find(item => item.path === record.project);
+  const known = findProject(discoverGitProjects({ roots: ctx.config.projectRoots || [], rules: readRuleOptions(ctx.config).rules || [] }), record.project);
   if (!known) fail(400);
   const result = await sessions.continueSession(id);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });

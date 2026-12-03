@@ -11,6 +11,15 @@ const el = (tag, className, text) => {
   if (text !== undefined) element.textContent = String(text);
   return element;
 };
+// design:maxsessions-same-prompts 与网页 public/session-limit.mjs 的 LIMIT_PROMPTS 逐字一致（移动端静态服务下无法互引，
+// test/max-sessions-prompts.test.mjs 守一致）。范围/默认值只取自 /api/session-limit 下发值。
+export const LIMIT_PROMPTS = Object.freeze({
+  saved: value => `已保存，立即生效（${value}）`,
+  outOfRange: limit => `超出范围，允许 ${limit.min}–${limit.max}，未保存`,
+  unreachable: '无法连接控制台，未保存，输入值已保留',
+  retry: '重试',
+  defaults: limit => `默认 ${limit.default} 个 · 允许 ${limit.min}–${limit.max}`,
+});
 const loadModel = () => import('../src/core/index.mjs');
 
 /** 页面挂载点。ctx.hooks.admin 可由后续节点补 loader(paneId, host)：返回 Promise，resolve 即视为已加载。 */
@@ -128,9 +137,10 @@ async function loadPlatform(ctx, model, host) {
     let response;
     try {
       response = await globalThis.fetch(new URL('/api/session-limit', ctx.client.origin).toString(), { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
-    } catch { throw new Error(method === 'GET' ? '无法连接控制台，未读取到会话上限' : '无法连接控制台，未保存，请重试'); }
+    } catch { throw new Error(LIMIT_PROMPTS.unreachable); }
     let payload = {};
     try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
+    if (response.status === 400 && method === 'PUT' && limit) throw new Error(LIMIT_PROMPTS.outOfRange(limit));
     if (!response.ok) throw new Error(String(payload?.error || `${method === 'GET' ? '读取' : '保存'}失败（${response.status}），请重试`));
     return payload;
   };
@@ -145,8 +155,11 @@ async function loadPlatform(ctx, model, host) {
   let limitError = '';
   let limitDraft = '';
   let limitSaving = false;
-  try { limit = await limitCall('GET'); limitDraft = String(limit.maxSessions); }
-  catch (failure) { limitError = `上限读取失败：${failure.message}`; }
+  const loadLimit = async () => {
+    try { limit = await limitCall('GET'); limitDraft = String(limit.maxSessions); limitError = ''; }
+    catch (failure) { limitError = String(failure?.message || LIMIT_PROMPTS.unreachable); }
+  };
+  await loadLimit();
 
   const rerender = () => host.replaceChildren(...render());
   const change = mutate => { mutate(draft); error = ''; notice = ''; confirming = false; rerender(); };
@@ -188,7 +201,7 @@ async function loadPlatform(ctx, model, host) {
     limitCard.append(el('h3', '', '最大会话数'));
     if (!limit) limitCard.append(el('p', 'hint', '未读取到当前上限，请重试或检查控制台连接'));
     else {
-      limitCard.append(el('p', 'hint', `当前上限 ${limit.maxSessions} 个 · 默认 ${limit.default} 个 · 允许 ${limit.min}–${limit.max}`));
+      limitCard.append(el('p', 'hint', `当前上限 ${limit.maxSessions} 个 · ${LIMIT_PROMPTS.defaults(limit)}`));
       const input = el('input');
       input.type = 'number';
       input.min = String(limit.min);
@@ -206,7 +219,14 @@ async function loadPlatform(ctx, model, host) {
       limitCard.append(field('最大会话数', input), save);
       if (limit.warning) limitCard.append(el('p', 'hint', `配置回退原因：${limit.warning}`));
     }
-    if (limitError) { const box = el('p', 'status error', limitError); box.setAttribute('role', 'alert'); box.dataset.adminLimitError = ''; limitCard.append(box); }
+    if (limitError) {
+      const box = el('p', 'status error', limitError); box.setAttribute('role', 'alert'); box.dataset.adminLimitError = ''; limitCard.append(box);
+      // design:maxsessions-retry 读取或保存失败都可点重试；输入值（limitDraft）保留不清空。
+      const retry = el('button', 'core-action admin-limit-retry', LIMIT_PROMPTS.retry);
+      retry.type = 'button'; retry.dataset.adminLimitRetry = '';
+      retry.addEventListener('click', () => { void (limit ? submitLimit() : loadLimit().then(rerender)); });
+      limitCard.append(retry);
+    }
     limitCard.append(el('p', 'hint', '只影响之后新建的会话，已打开的会话不受影响。'));
     nodes.push(limitCard);
 
@@ -317,12 +337,12 @@ async function loadPlatform(ctx, model, host) {
     const raw = String(limitDraft ?? '').trim();
     const value = Number(raw);
     if (!limit || !/^\d+$/.test(raw) || !Number.isInteger(value) || value < limit.min || value > limit.max) {
-      limitError = limit ? `请输入 ${limit.min}–${limit.max} 之间的整数` : '未读取到当前上限，无法保存'; rerender(); return;
+      limitError = limit ? LIMIT_PROMPTS.outOfRange(limit) : LIMIT_PROMPTS.unreachable; rerender(); return;
     }
     limitSaving = true; limitError = ''; rerender();
     try {
       const result = await limitCall('PUT', { maxSessions: value });
-      limit = result; limitDraft = String(result.maxSessions); notice = `最大会话数已保存为 ${result.maxSessions}`;
+      limit = result; limitDraft = String(result.maxSessions); notice = LIMIT_PROMPTS.saved(result.maxSessions);
     } catch (failure) { limitError = String(failure?.message || '保存失败，请重试'); }
     finally { limitSaving = false; rerender(); }
   }

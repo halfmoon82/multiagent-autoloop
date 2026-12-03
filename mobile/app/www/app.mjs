@@ -10,6 +10,8 @@ import {
   reloadAfterReconnect,
 } from './shell.mjs';
 import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
+import { createNativeScanSession, nativeScanBridge } from './native-scan.mjs';
+import { pickBrowserImage } from './album.mjs';
 
 export const MOBILE_PAGES = Object.freeze([
   'core', 'sessions', 'artifacts', 'dag', 'project-filter', 'notify', 'voice', 'font-touch', 'devices', 'admin', 'settings',
@@ -117,7 +119,7 @@ function boot() {
     lockScreen: $('lock-screen'), appMain: $('app-main'),
     bindCard: $('bind-card'), unlockCard: $('unlock-card'), toast: $('toast'),
     baseUrl: $('base-url'), bindName: $('bind-name'), bindPayload: $('bind-payload'), bindSubmit: $('bind-submit'), bindStatus: $('bind-status'),
-    scanBind: $('scan-bind'), scanVideo: $('scan-video'), scanStatus: $('scan-status'),
+    scanBind: $('scan-bind'), albumBind: $('album-bind'), scanCancel: $('scan-cancel'), scanVideo: $('scan-video'), scanStatus: $('scan-status'),
     unlock: $('unlock'), lockError: $('lock-error'),
     deviceName: $('device-name'), connectionStatus: $('connection-status'),
     connectionError: $('connection-error'), reconnect: $('reconnect'), rebind: $('rebind'),
@@ -141,6 +143,7 @@ function boot() {
   let clientTokens = null;
   let bindMessage = '';
   let scanSession = null;
+  let bindPending = false;
   let toastTimer = null;
 
   // ---- 多控制台（console-hub）----
@@ -713,11 +716,11 @@ function boot() {
   }
 
   async function doBind(payloadText) {
-    if (els.bindSubmit.disabled) return false; // 一次性码只提交一次：绑定进行中不重复提交
+    if (bindPending || scanSession || els.bindSubmit.disabled) return false;
+    bindPending = true;
     els.bindSubmit.disabled = true; // 同时也是「有绑定请求在途」的唯一标记：期间不允许开始新的扫码
-    // 手工提交时若取景还开着，先收掉（识别触发的绑定已先关相机，这里是空操作），保证任何绑定在途时都没有相机在跑。
-    if (scanSession) { stopScan(); showScanStatus(''); }
     els.scanBind.disabled = true;
+    els.albumBind.disabled = true;
     bindMessage = '';
     render();
     try {
@@ -736,12 +739,18 @@ function boot() {
       render();
       return false;
     } finally {
+      bindPending = false;
       els.bindSubmit.disabled = false;
       if (!scanSession) els.scanBind.disabled = false; // 请求落定后才允许重新扫码；扫码进行中则保持由扫码会话管理
+      if (!scanSession) els.albumBind.disabled = false;
     }
   }
 
-  els.bindSubmit.addEventListener('click', () => { void doBind(els.bindPayload.value); });
+  els.bindSubmit.addEventListener('click', () => {
+    if (bindPending || scanSession) return;
+    showScanStatus('');
+    void doBind(els.bindPayload.value);
+  });
 
   // 取景框收起后文案会上移：把状态行滚进可视区，保证失败原因手机上看得见（非浏览器环境无此方法时忽略）。
   const showScanStatus = text => {
@@ -757,18 +766,23 @@ function boot() {
     if (scanSession !== target) return;
     scanSession = null;
     els.scanVideo.hidden = true;
-    els.scanBind.disabled = els.bindSubmit.disabled; // 绑定请求还在途时不得重新开放扫码（baseline 行为）
+    els.scanCancel.hidden = true;
+    els.bindSubmit.disabled = bindPending;
+    els.scanBind.disabled = bindPending;
+    els.albumBind.disabled = bindPending;
   };
 
-  const startScan = async () => {
-    if (els.bindSubmit.disabled || scanSession?.active || els.scanBind.disabled) return;
-    showScanStatus('正在打开摄像头，请对准二维码…');
-    els.scanVideo.hidden = false;
+  const startScan = async (album = false) => {
+    if (bindPending || els.bindSubmit.disabled || scanSession || els.scanBind.disabled) return;
+    showScanStatus(album ? '正在选择图片…' : '正在打开摄像头，请对准二维码…');
+    const native = Boolean(window.Capacitor);
+    els.scanVideo.hidden = native || album;
+    els.scanCancel.hidden = false;
     els.scanBind.disabled = true;
-    const camera = window.AutoloopScanCamera || createUserMediaCamera({ video: els.scanVideo });
-    const session = createScanSession({
-      openCamera: () => camera.open(),
-      abortOpen: () => { try { camera.abort?.(); } catch { /* 取消通知失败不阻断 */ } },
+    els.albumBind.disabled = true;
+    els.bindSubmit.disabled = true;
+    const camera = native || album ? null : window.AutoloopScanCamera || createUserMediaCamera({ video: els.scanVideo });
+    const callbacks = {
       onProgress: message => { if (scanSession === session) showScanStatus(message); },
       onPayload: payloadText => {
         if (scanSession !== session) return;
@@ -787,7 +801,13 @@ function boot() {
         stopScan(session);
         showScanStatus(`${message}（可继续手工粘贴）`);
       },
-    });
+    };
+    const session = native || album
+      ? createNativeScanSession({ ...callbacks, run: ({ signal }) => native
+        ? nativeScanBridge(window)[album ? 'pickImage' : 'startCamera']()
+        : pickBrowserImage({ signal }) })
+      : createScanSession({ ...callbacks, openCamera: () => camera.open(),
+        abortOpen: () => { try { camera.abort?.(); } catch { /* cancellation is best effort */ } } });
     scanSession = session;
     try {
       const started = await session.start();
@@ -802,6 +822,8 @@ function boot() {
   };
 
   els.scanBind.addEventListener('click', () => { void startScan(); });
+  els.albumBind.addEventListener('click', () => { void startScan(true); });
+  els.scanCancel.addEventListener('click', () => { stopScan(); showScanStatus('已取消，可重新扫码或从相册选择。'); });
   // 事件对象不能当作 stopScan 的 target 传入：用无参包装，离开页面时关闭当前会话的相机。
   const stopCurrentScan = () => { stopScan(); };
   window.addEventListener('pagehide', stopCurrentScan);

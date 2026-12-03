@@ -51,6 +51,11 @@ public final class AutoLoopBridge {
           + ".catch(function(e){return {started:false,reason:String((e&&e.message)||'')+' '+String((e&&e.code)||'')};});}"
           + "};";
 
+  static final String QR_SCAN_SHIM =
+      "window.AutoloopQrScan={"
+          + "startCamera:function(){return window.Capacitor.nativePromise('AutoloopQrScan','startCamera',{});},"
+          + "pickImage:function(){return window.Capacitor.nativePromise('AutoloopQrScan','pickImage',{});}};";
+
   private static WeakReference<WebView> webViewRef = new WeakReference<>(null);
 
   private AutoLoopBridge() {}
@@ -76,6 +81,7 @@ public final class AutoLoopBridge {
     webView.evaluateJavascript(SECURE_STORAGE_SHIM, null);
     webView.evaluateJavascript(BIOMETRIC_SHIM, null);
     webView.evaluateJavascript(DOWNLOAD_SHIM, null);
+    webView.evaluateJavascript(QR_SCAN_SHIM, null);
   }
 
   static WebView webView() {

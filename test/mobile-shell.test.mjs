@@ -406,6 +406,11 @@ test('移动端静态壳由固定白名单提供，带安全响应头，不提�
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.match(response.headers.get('content-security-policy'), /default-src 'self'/);
   }
+  for (const p of ['/mobile/native-scan.mjs', '/mobile/album.mjs']) {
+    const response = await fetch(`${url}${p}`);
+    assert.equal(response.status, 200, p);
+    assert.match(response.headers.get('content-type'), /javascript/);
+  }
   for (const p of ['/mobile/../src/server.mjs', '/mobile/package.json', '/mobile/capacitor.config.json', '/mobile/build-apk.mjs', '/mobile/%2e%2e/src/server.mjs', '/mobile/vendor/%2e%2e/%2e%2e/src/server.mjs', '/mobile/vendor/LICENSE', '/mobile/vendor/jsqr.LICENSE', '/mobile/vendor/evil.mjs']) {
     assert.equal((await fetch(`${url}${p}`)).status, 404, `${p} 不得被静态服务提供`);
   }

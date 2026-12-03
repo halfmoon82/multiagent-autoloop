@@ -15,6 +15,11 @@ const PREFS_PATH = '/api/mobile/notify-prefs';
 
 const str = value => String(value ?? '');
 const CHECK_MS = 1200;
+const HANDLED_HINT = '这条请求已处理';
+const HINT_MS = 2500;
+const HIGHLIGHT_MS = 2000;
+const LOCATE_TRIES = 6;
+const LOCATE_WAIT_MS = 250;
 const REFRESH_MIN_MS = 5000; // 页面钩子触发的刷新节流：各页加载常连发多次，只留一次真请求
 
 /** 挂载点。ctx 含 client / state / hooks；其余参数仅供测试注入，浏览器走默认。 */
@@ -320,10 +325,70 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   // 点击系统通知拉起 App：热启动由原生回拨 autoloop:notify-open；冷启动时回拨早于页面就绪会丢，
   // 挂载时再向原生取一次暂存路由。两条路径都清掉暂存，避免之后重载再次误跳。
   const openRoute = route => { try { F.openSessionFromNotification?.(win, route); } catch { /* 定位失败不影响 App */ } };
-  const onNotifyOpen = event => { F.takeLaunchRoute?.(win); openRoute(event?.detail); };
+  // design:notify-locate-highlight：点「待我允许/待我决策」通知后切到待办、滚动到对应卡并高亮 2 秒；
+  // 点会话新回复停在最新回复（会话页取待开会话）。定位失败降级为打开待我处理列表，不丢通知。
+  // design:notify-handled-hint：卡已处理/会话已关闭时提示「这条请求已处理」，不报错不空白。
+  const locate = route => {
+    if (!route || typeof route !== 'object') return Promise.resolve();
+    if (route.page === 'session') {
+      openRoute(route);
+      return checkSessionHandled(route.sessionId).catch(() => {});
+    }
+    if (route.page === 'todos') return locateTodo(route.cardId).catch(() => { selectPage('todos'); });
+    return Promise.resolve();
+  };
+  const selectPage = name => {
+    try { (hooks.selectTab || win?.AutoloopNav?.selectTab)?.(name); } catch { /* 导航失败不影响通知 */ }
+  };
+  const showHint = () => {
+    try {
+      const host = doc.body || root;
+      const hint = doc.createElement('div'); // 每次独立一条，连续多条互不覆盖
+      hint.className = 'notify-handled-hint';
+      hint.setAttribute?.('role', 'status');
+      hint.textContent = HANDLED_HINT;
+      host.appendChild(hint);
+      setTimeout(() => { try { hint.remove?.(); } catch { /* 已移除 */ } }, HINT_MS);
+    } catch { /* 提示失败不影响主流程 */ }
+  };
+  const apiList = async (name, key) => {
+    if (typeof ctx.client?.api !== 'function') return null;
+    const data = await ctx.client.api(name);
+    return Array.isArray(data) ? data : (Array.isArray(data?.[key]) ? data[key] : null);
+  };
+  async function checkSessionHandled(sessionId) {
+    const id = str(sessionId).trim();
+    if (!id) return;
+    const list = await apiList('sessions', 'sessions');
+    if (list && !list.some(item => str(item?.id) === id)) showHint(); // 会话已关闭：停在列表并提示
+  }
+  const findCardEl = id => {
+    const all = typeof doc.querySelectorAll === 'function' ? doc.querySelectorAll('[data-card-id]') : [];
+    return [...all].find(el => el.getAttribute?.('data-card-id') === id) || null;
+  };
+  async function locateTodo(cardId) {
+    const id = str(cardId).trim();
+    selectPage('todos'); // 先落到待我处理列表：后续任何一步失败都停在这里
+    if (!id) return;
+    let cards = null;
+    try { cards = await apiList('state', 'cards'); } catch { cards = null; }
+    if (cards === null) { try { const state = typeof ctx.client?.api === 'function' ? await ctx.client.api('state') : null; cards = Array.isArray(state?.cards) ? state.cards : null; } catch { cards = null; } }
+    if (cards && !cards.some(card => str(card?.id ?? card?.cardId) === id && (card?.state ?? 'open') === 'open')) { showHint(); return; }
+    for (let i = 0; i < LOCATE_TRIES; i++) {
+      const el = findCardEl(id);
+      if (el) {
+        try { el.scrollIntoView?.({ block: 'center', behavior: 'smooth' }); } catch { /* 滚动失败仍高亮 */ }
+        el.classList?.add('notify-highlight');
+        setTimeout(() => { try { el.classList?.remove('notify-highlight'); } catch { /* 节点已卸载 */ } }, HIGHLIGHT_MS);
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, LOCATE_WAIT_MS));
+    }
+  }
+  const onNotifyOpen = event => { F.takeLaunchRoute?.(win); void locate(event?.detail); };
   win?.addEventListener?.('autoloop:notify-open', onNotifyOpen);
   const launch = F.takeLaunchRoute?.(win);
-  if (launch) openRoute(launch);
+  if (launch) void locate(launch);
   // 定时检查顺带：控制台集合变化（单控制台模式绑定后才出现）即重读；有暂存则补报。
   const signature = () => { try { return JSON.stringify((hooks.consoles?.list?.() || []).map(item => item?.origin)); } catch { return 'error'; } };
   let lastSignature = signature();

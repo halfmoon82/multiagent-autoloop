@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { discoverGitProjects } from '../src/projects.mjs';
+import { discoverGitProjects, findProject } from '../src/projects.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { listen, close } from './helpers.mjs';
 
@@ -87,4 +87,50 @@ test('GET /api/projects lists discovered git projects', async () => {
     const body = await response.json();
     assert.deepEqual(body.projects.map(project => project.name), ['alpha', 'beta']);
   } finally { await close(server); }
+});
+
+test('lists one project per real directory: symlinked or moved paths become aliases, rule path stays primary', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const root = mkdtempSync(path.join(tmpdir(), 'projects-alias-'));
+  try {
+    const real = path.join(root, 'moved', 'app');
+    mkdirSync(path.join(real, '.git'), { recursive: true });
+    const link = path.join(root, 'desk-app');
+    symlinkSync(real, link, 'dir');
+    const projects = discoverGitProjects({ roots: [root], rules: [{ name: 'r', cwd: link }] });
+    const apps = projects.filter(project => project.name === 'desk-app' || project.name === 'app');
+    assert.equal(apps.length, 1);
+    assert.equal(apps[0].path, link);
+    assert.deepEqual(apps[0].aliases, [real]);
+    assert.equal(findProject(projects, real), apps[0]);
+    assert.equal(findProject(projects, link), apps[0]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('skips linked git worktrees, timestamped agent workspaces and the console runtime home', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'projects-worktree-'));
+  try {
+    const main = path.join(root, 'main-repo');
+    mkdirSync(path.join(main, '.git', 'worktrees', 'feature'), { recursive: true });
+    const worktree = path.join(root, 'main-repo-feature');
+    mkdirSync(worktree);
+    writeFileSync(path.join(worktree, '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'feature')}\n`);
+    const submodule = path.join(root, 'with-sub');
+    mkdirSync(submodule);
+    writeFileSync(path.join(submodule, '.git'), 'gitdir: ../other/.git/modules/with-sub\n');
+    mkdirSync(path.join(root, 'WorkBuddy AI', '2026-10-08-10-01-17', 'cloned', '.git'), { recursive: true });
+    const home = path.join(root, 'runtime-home');
+    mkdirSync(path.join(home, 'app', '.git'), { recursive: true });
+    const projects = discoverGitProjects({ roots: [root], exclude: [home] });
+    assert.deepEqual(projects.map(project => project.name), ['main-repo', 'with-sub']);
+    const ruled = discoverGitProjects({ roots: [root], exclude: [home], rules: [{ name: 'r', cwd: worktree }] });
+    assert.ok(ruled.some(project => project.path === worktree), '规则显式指向的 worktree 仍保留');
+    assert.ok(discoverGitProjects({ roots: [worktree] }).some(project => project.path === worktree), '显式根目录的 worktree 保留');
+    const lonely = mkdtempSync(path.join(tmpdir(), 'projects-lonely-'));
+    const lonelyTree = path.join(lonely, 'checkout');
+    mkdirSync(lonelyTree);
+    writeFileSync(path.join(lonelyTree, '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'feature')}\n`);
+    assert.ok(discoverGitProjects({ roots: [lonely] }).some(project => project.path === lonelyTree), '主仓库不在列表时 worktree 照常列出');
+    rmSync(lonely, { recursive: true, force: true });
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
