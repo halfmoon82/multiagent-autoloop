@@ -350,6 +350,43 @@ function parseMaxSessionsInput(value) {
   return numeric;
 }
 
+// 继续调度（网页与 App 共用）：存档必须存在、项目仍在已发现仓库列表中，再按平台决策新建会话。
+// design:resume-platform-dropdown / design:resume-no-fallback：选了平台以选的为准；没选用管理后台平台（设计/普通会话需已开启分档）；
+// 失败只报错，不换平台、不回退存档里的旧平台。
+async function continueArchivedSession(config, id, platform) {
+  const sessions = config.schedulingSessions;
+  const archived = await sessions.listArchived();
+  const record = (Array.isArray(archived) ? archived : archived?.sessions || []).find(item => item?.id === id);
+  if (!record) throw new RequestError(404, '会话存档不存在');
+  const known = findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), record.project);
+  if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
+  if (platform !== undefined && platform !== null && typeof platform !== 'string') throw new RequestError(400, '平台必须是字符串');
+  let tieringEnabled = false;
+  try { tieringEnabled = JSON.parse(readFileSync(path.join(config.root, SETTINGS_FILE), 'utf8'))?.enabled === true; } catch { /* 无设置 = 未开启 */ }
+  // 管理器带存档时走平台决策；无存档的替身管理器（仅测试）保持原 continueSession。
+  return sessions.archive ? resumeArchivedSession(sessions, id, { platform, tieringEnabled }) : sessions.continueSession(id);
+}
+// App 继续调度：与 mobile-write 写路由同口径校验（同源/隧道例外、控制台请求标记、JSON），设备已在上游鉴权。
+// 在网关钩子之前接管，使 App 传入的平台与网页走同一 continueArchivedSession，不再经旧 continueSession 回退存档平台。
+const MOBILE_CONTINUE = /^\/api\/mobile\/sessions\/([^/]+)\/continue$/;
+async function mobileContinue(config, req, res, url, device) {
+  const origin = req.headers.origin;
+  const tunneled = typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].length > 0;
+  if (origin && !tunneled && origin !== `http://${req.headers.host}` && origin !== `https://${req.headers.host}`) throw new RequestError(403, '拒绝跨站操作');
+  if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) throw new RequestError(403, '拒绝跨站操作');
+  if (req.headers['x-console-request'] !== '1') throw new RequestError(403, '缺少控制台请求标记');
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '操作内容必须是 JSON');
+  const body = await readJson(req);
+  const id = decodeURIComponent(url.pathname.match(MOBILE_CONTINUE)[1]);
+  let result;
+  try { result = await continueArchivedSession(config, id, body.platform); }
+  catch (error) {
+    // 与移动网关同口径：只透传给人看的会话/存档文案，Hub 等内部错误换成固定文案，不回显内部细节。
+    if (error instanceof RequestError || error instanceof ArchiveError || error instanceof SchedulingSessionError) throw error;
+    throw new RequestError(502, '操作暂时不可用，请稍后重试');
+  }
+  return jsonResponse(res, 201, { ...result, sourceDeviceId: device?.id });
+}
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') { const state = await hubRequest(config, '/v1/state'); return jsonResponse(res, 200, { ...state, runs: attachActualModels({ root: config.root, runs: state?.runs }) }); }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
@@ -507,6 +544,7 @@ async function handleApi(config, req, res, url) {
     }
     if (req.method !== 'GET' && url.pathname === '/api/mobile/session') throw new RequestError(404, '没有这个控制台地址');
     const device = requireMobileDevice(req, config);
+    if (req.method === 'POST' && MOBILE_CONTINUE.test(url.pathname)) return mobileContinue(config, req, res, url, device);
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
     if (handleMobileWrite(req, res, url, { device, config })) return true;
     // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。
@@ -555,20 +593,7 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, sessionLimitPayload(config));
   }
   const continueMatch = req.method === 'POST' ? url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/continue$/) : null;
-  if (continueMatch) {
-    const id = decodeURIComponent(continueMatch[1]);
-    const archived = await config.schedulingSessions.listArchived();
-    const record = archived.find(item => item.id === id);
-    if (!record) throw new RequestError(404, '会话存档不存在');
-    const known = findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), record.project);
-    if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
-    // design:resume-platform-dropdown / design:resume-no-fallback：选了平台以选的为准；没选用管理后台平台（需已开启分档）。
-    let tieringEnabled = false;
-    try { tieringEnabled = JSON.parse(readFileSync(path.join(config.root, SETTINGS_FILE), 'utf8'))?.enabled === true; } catch { /* 无设置 = 未开启 */ }
-    const sessions = config.schedulingSessions;
-    // 管理器带存档时走平台决策；无存档的替身管理器（仅测试）保持原 continueSession。
-    return jsonResponse(res, 201, sessions.archive ? await resumeArchivedSession(sessions, id, { platform: body.platform, tieringEnabled }) : await sessions.continueSession(id));
-  }
+  if (continueMatch) return jsonResponse(res, 201, await continueArchivedSession(config, decodeURIComponent(continueMatch[1]), body.platform));
   if (req.method === 'POST' && url.pathname === '/api/projects') {
     // 根目录只信服务端配置，不接受请求指定；远端失败后本地已存在，同样让发现缓存失效，项目立即可选。
     const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };

@@ -227,13 +227,28 @@ export function archiveSearchSummary(record) {
 // design:resume-platform-dropdown / design:resume-no-fallback
 // 继续调度的平台决策：选了平台以选的为准；没选则用管理后台平台，要求已开启分档。
 // 不回退存档里记录的旧平台；所选平台不可用时由 start 抛错（握手失败等），这里不换平台重试、不创建会话。
+// 平台分档只管设计/普通会话（platform-models 的 SESSION_KINDS）；调度会话走 Hub、不按平台启动，不受分档开关拦截。
+// 网页与 App（/api/mobile/sessions/:id/continue）共用本函数，两端口径一致。
+export const TIERING_OFF_MESSAGE = '管理后台未开启平台分档，请先开启';
+const NO_FALLBACK_SUFFIX = '未创建会话，不回退旧平台';
+const TIERED_KINDS = new Set(['design', 'normal']);
 export async function resumeArchivedSession(manager, id, { platform = null, tieringEnabled = false } = {}) {
   if (!manager?.archive) throw new ArchiveError('会话存档不可用（未配置运行目录）', { status: 503 });
   const chosen = String(platform ?? '').trim() || null;
-  if (!chosen && !tieringEnabled) throw new ArchiveError('管理后台未开启平台分档，请先开启', { status: 409 });
   let record;
   try { record = await manager.archive.read(id); }
   catch (error) { throw new ArchiveError(`无法继续该会话：${error.message}`, { status: error.status || 400 }); }
+  const kind = record.kind || 'scheduling';
+  const tiered = TIERED_KINDS.has(kind);
+  // 调度会话的执行者由中台规则分派，指定平台会被静默忽略，等于偷换平台：直接拒绝。
+  if (chosen && !tiered) throw new ArchiveError(`调度会话由中台规则分派执行者，不能指定平台。${NO_FALLBACK_SUFFIX}`, { status: 400 });
+  if (!chosen && !tieringEnabled && tiered) throw new ArchiveError(`${TIERING_OFF_MESSAGE}。${NO_FALLBACK_SUFFIX}`, { status: 409 });
   const prompt = await manager.archive.buildContinuation(id);
-  return manager.start({ kind: record.kind || 'scheduling', prompt, project: record.project, continuedFrom: record.id, planApproved: record.planApproved === true, platform: chosen });
+  try {
+    return await manager.start({ kind, prompt, project: record.project, continuedFrom: record.id, planApproved: record.planApproved === true, platform: chosen });
+  } catch (error) {
+    // 同项目已有会话等冲突原样上抛（界面据 conflict 处理）；其余失败（握手失败、平台不可用）补一句不回退。
+    if (error?.conflict || !tiered) throw error;
+    throw new ArchiveError(`${String(error?.message || '开启会话失败').replace(/[。.]$/, '')}。${NO_FALLBACK_SUFFIX}`, { status: error?.status || 502 });
+  }
 }
