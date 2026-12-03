@@ -170,19 +170,22 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
 
   // 节点改动的比对起点：fetch 当前 main，取它与 HEAD 的 merge-base。
   // 冻结 base 仍是准入校验与提交范围的底线；这里只影响「哪些文件算节点改的」。
+  // fetch 失败一律退回冻结 base（不采信本地可能被预置的 ref），并回报用了哪条路径。
   const nodeDiffBase = async (cwd, frozenBase) => {
+    const root = store.getRun(rootRunId);
+    if (!root.remoteUrl) return { base: frozenBase, fallback: 'no-remote' };
+    const name = String(root.baseBranch || 'main');
+    const ref = `refs/dag-scope/main-${process.pid}-${Date.now()}`; // 一次性 ref：不可被预先写入，也不与并发节点互相覆盖
+    try { await rt.git(rt.project, ['fetch', '-q', root.remoteUrl, `+refs/heads/${name}:${ref}`]); }
+    catch { return { base: frozenBase, fallback: 'fetch-failed' }; }
     try {
-      const root = store.getRun(rootRunId);
-      if (!root.remoteUrl) return frozenBase;
-      const name = String(root.baseBranch || 'main');
-      const ref = 'refs/dag-scope/main';
-      try { await rt.git(rt.project, ['fetch', '-q', root.remoteUrl, `+refs/heads/${name}:${ref}`]); } catch { /* 离线/无凭据时沿用本地已有 ref */ }
       const mergeBase = String(await rt.git(cwd, ['merge-base', ref, 'HEAD']) ?? '').trim();
-      if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(mergeBase)) return frozenBase;
+      if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(mergeBase)) return { base: frozenBase, fallback: 'merge-base-invalid' };
       // 分叉点不得早于冻结 base，否则退回冻结 base，保持原有拦截口径。
       await rt.git(cwd, ['merge-base', '--is-ancestor', frozenBase, mergeBase]);
-      return mergeBase;
-    } catch { return frozenBase; }
+      return { base: mergeBase, fallback: null };
+    } catch { return { base: frozenBase, fallback: 'merge-base-failed' }; }
+    finally { try { await rt.git(rt.project, ['update-ref', '-d', ref]); } catch { /* 清理失败不影响本轮 */ } }
   };
 
   return {
@@ -206,7 +209,7 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       // 任何合过 main 的分支都会被误判成敏感路径（2026-12-03 session-composer attempt 2 实证）。
       // 改为与「当前 main 与本分支的分叉点」比，只留节点自己引入的改动；取不到分叉点就退回冻结 base。
       const diffBase = await nodeDiffBase(worktree, baseCommit);
-      const files = [...new Set([...uncommittedFiles, ...await committed(worktree, diffBase)])];
+      const files = [...new Set([...uncommittedFiles, ...await committed(worktree, diffBase.base)])];
       const readOnlyDesign = new Set((root.designBaseline?.readOnlyPaths || []).map(normalizeProjectPath));
       const protectedDesign = files.filter(file => readOnlyDesign.has(file));
       if (protectedDesign.length) throw new PublishError(`设计基线/参考产物只读：${protectedDesign.join(', ')}`, 'DESIGN_BASELINE_READONLY');
@@ -218,13 +221,13 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       const currentHead = String(await rt.git(worktree, ['rev-parse', 'HEAD'])).trim();
       await rt.git(worktree, ['update-ref', `refs/heads/${branch}`, currentHead]);
       await rt.git(worktree, ['symbolic-ref', 'HEAD', `refs/heads/${branch}`]);
-      let commit, warnings = [];
+      let commit, warnings = diffBase.fallback ? [`改动范围比对退回冻结 base（${diffBase.fallback}）`] : [];
       if (uncommittedFiles.length) {
         // 不执行 git add/commit：用 no-filter hash-object + update-index + commit-tree，
         // 防止 worker 配置 clean filter 或 hooks 在控制器侧执行。
         const built = await buildWorktreeTree({ git: rt.git, cwd: worktree, base: 'HEAD' });
         const { tree } = built;
-        warnings = built.warnings || [];
+        warnings = [...warnings, ...(built.warnings || [])];
         commit = String(await rt.git(worktree, ['commit-tree', tree, '-p', 'HEAD', '-m', `${nodeId}: ${root.runId}`], { env: {
           GIT_AUTHOR_NAME: 'dag-controller', GIT_AUTHOR_EMAIL: 'dag-controller@localhost',
           GIT_COMMITTER_NAME: 'dag-controller', GIT_COMMITTER_EMAIL: 'dag-controller@localhost',
