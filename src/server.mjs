@@ -14,7 +14,7 @@ import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-s
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
 import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError } from './config.mjs';
 import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
-import { discoverGitProjects } from './projects.mjs';
+import { discoverGitProjects, findProject } from './projects.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { readDetours, publicDetour } from './detour.mjs';
 import { loadChains, chainRuleNames } from './serial-progress.mjs';
@@ -59,9 +59,12 @@ const MOBILE_FILES = new Map([
   ['/mobile/app.mjs', ['app.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/shell.mjs', ['shell.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/scan.mjs', ['scan.mjs', 'text/javascript; charset=utf-8']],
+  ['/mobile/native-scan.mjs', ['native-scan.mjs', 'text/javascript; charset=utf-8']],
+  ['/mobile/album.mjs', ['album.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/icons.mjs', ['icons.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/collapsible-cards.mjs', ['collapsible-cards.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/vendor/qr-decoder.mjs', ['vendor/qr-decoder.mjs', 'text/javascript; charset=utf-8']],
+  ['/mobile/vendor/jsqr.mjs', ['vendor/jsqr.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/mobile/brand.css', ['brand.css', 'text/css; charset=utf-8']],
   ['/mobile/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json; charset=utf-8']],
@@ -554,7 +557,7 @@ async function handleApi(config, req, res, url) {
     const archived = await config.schedulingSessions.listArchived();
     const record = archived.find(item => item.id === id);
     if (!record) throw new RequestError(404, '会话存档不存在');
-    const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === record.project);
+    const known = findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), record.project);
     if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
     return jsonResponse(res, 201, await config.schedulingSessions.continueSession(id));
   }

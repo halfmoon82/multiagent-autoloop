@@ -40,6 +40,8 @@
         <label for="bind-payload">绑定二维码内容</label>
         <input id="bind-payload" type="text" placeholder="autoloop://bind?token=…" autocomplete="off" autocapitalize="off" spellcheck="false">
         <button id="scan-bind" type="button">扫码绑定</button>
+        <button id="album-bind" type="button">从相册选择</button>
+        <button id="scan-cancel" type="button" hidden>取消</button>
         <video id="scan-video" playsinline muted autoplay hidden aria-label="扫码取景"></video>
         <p id="scan-status" class="status" role="status"></p>
         <button id="bind-submit" class="primary" type="button">绑定设备</button>

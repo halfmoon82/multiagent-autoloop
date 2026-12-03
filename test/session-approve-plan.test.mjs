@@ -43,13 +43,14 @@ test('design: after approvePlan, writes inside the workspace are allowed like a 
   const fake = fakeAcp({ permissions: [edit(path.join(e.project, 'a.txt')), edit(e.outside)] });
   const m = managerFor(e, fake);
   const started = await m.start({ kind: 'design', project: e.project, prompt: '开始' });
-  await waitFor(() => m.list()[0]?.pendingPermissions?.length === 2);
-  assert.deepEqual(fake.outcomes, {}, '放行前工作区内编辑不自动放行，等主人在决策卡上答复');
+  // 2026-12-03 主人定：放行前后权限一致——工作区内编辑放行前也直接获批，工作区外写入放行前后都出卡。
+  await waitFor(() => fake.outcomes['perm-0'] && m.list()[0]?.pendingPermissions?.length === 1);
+  assert.deepEqual(fake.outcomes['perm-0'], { outcome: 'selected', optionId: 'allow' }, '放行前工作区内编辑同样直接获批');
   for (const card of m.list()[0].pendingPermissions) m.answerPermission(started.id, card.id, 'reject');
   await waitFor(() => Object.keys(fake.outcomes).length >= 2);
-  assert.deepEqual(fake.outcomes['perm-0'], { outcome: 'selected', optionId: 'deny' }, '主人拒绝 = 显式拒绝，不伪装成主人取消');
-  assert.deepEqual(fake.outcomes['perm-1'], { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(fake.outcomes['perm-1'], { outcome: 'selected', optionId: 'deny' }, '主人拒绝 = 显式拒绝，不伪装成主人取消');
 
+  delete fake.outcomes['perm-0'];
   await m.approvePlan(started.id);
   await m.send(started.id, '现在落盘');
   await waitFor(() => fake.outcomes['perm-0']?.optionId === 'allow');
@@ -72,13 +73,13 @@ test('design: approvePlan fails closed when collaboration_mode cannot be switche
   const started = await m.start({ kind: 'design', project: e.project, prompt: '设计' });
   await assert.rejects(() => m.approvePlan(started.id), /协作模式/);
   assert.ok(!m.list().find(s => s.id === started.id)?.planApproved, '核验失败不得留下半解锁状态');
-  // 权限仍按设计会话只读裁定
-  const deniedFake = fakeAcp({ permissions: [edit(path.join(e.project, 'a.txt'))] });
+  // 半解锁失败后权限照常：工作区外写入仍出卡等主人答复（放行前后同口径，2026-12-03）
+  const deniedFake = fakeAcp({ permissions: [edit(e.outside)] });
   m.dispose();
   const m2 = managerFor(e, deniedFake);
   const s2 = await m2.start({ kind: 'design', project: e.project, prompt: '设计' });
   await waitFor(() => m2.list()[0]?.pendingPermissions?.length === 1);
-  assert.deepEqual(deniedFake.outcomes, {}, '半解锁失败后仍按设计会话处理：不自动放行，等主人答复');
+  assert.deepEqual(deniedFake.outcomes, {}, '工作区外写入不自动放行，等主人答复');
   m2.answerPermission(s2.id, m2.list()[0].pendingPermissions[0].id, 'reject');
   await waitFor(() => Object.keys(deniedFake.outcomes).length >= 1);
   assert.deepEqual(deniedFake.outcomes['perm-0'], { outcome: 'selected', optionId: 'deny' });

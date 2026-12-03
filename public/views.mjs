@@ -261,7 +261,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   }
   if (!(session.messages || []).length && !session.liveText && !pending.length) log.append(el('div', 'empty', session.busy ? 'Agent 正在处理首轮分析…' : '还没有对话，发一条消息开始。'));
   // 「Agent 正在响应」：本轮进行中常驻一行（脉动点 + 最近活动 + 已运行时长），让用户确认没有卡死。
-  if (!closed && session.turnStartedAt) {
+  if (!closed && (session.turnStartedAt || session.busy)) {
     const elapsed = formatElapsed(session.turnStartedAt);
     const working = el('div', 'agent-working');
     working.setAttribute('role', 'status');

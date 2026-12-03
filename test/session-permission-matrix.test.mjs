@@ -41,20 +41,57 @@ async function runKind(kind, permissions, { updates = [], extra = {}, ownerChoic
   return result;
 }
 
-// ---- 事故复现：调度/设计会话请求 shell 与被禁写入必须被拒并留痕 ----
-for (const kind of ['scheduling', 'design']) {
-  test(`${kind}: shell execution is rejected via reject_once (never reported as user-cancelled) and audited`, async () => {
-    const r = await runKind(kind, [exec('git status'), exec('gh pr merge 12 --squash'), exec('git push origin main')]);
-    for (const i of [0, 1, 2]) assert.deepEqual(r.out(i), { outcome: 'selected', optionId: 'deny' });
-    assert.equal(r.audit.length, 3);
-    assert.ok(r.audit.every(item => item.decision === 'denied' && item.kind === kind && item.toolKind === 'execute' && item.at));
+// ---- 事故复现：调度会话请求 shell 与被禁写入必须被拒并留痕 ----
+test('scheduling: shell execution is rejected via reject_once (never reported as user-cancelled) and audited', async () => {
+  const r = await runKind('scheduling', [exec('git status'), exec('gh pr merge 12 --squash'), exec('git push origin main')]);
+  for (const i of [0, 1, 2]) assert.deepEqual(r.out(i), { outcome: 'selected', optionId: 'deny' });
+  assert.equal(r.audit.length, 3);
+  assert.ok(r.audit.every(item => item.decision === 'denied' && item.kind === 'scheduling' && item.toolKind === 'execute' && item.at));
+});
+test('scheduling: network/fetch is rejected via reject_once; allow_always-only requests fall back to cancelled', async () => {
+  const r = await runKind('scheduling', [fetchReq, { toolCall: { toolCallId: 'a', kind: 'other', status: 'pending' }, options: ALLOW_ALWAYS_ONLY }]);
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' });
+  assert.equal(r.out(1).outcome, 'cancelled', 'no reject option offered → fail-closed fallback');
+});
+
+// ---- 2026-12-03 主人定：设计会话放行前后权限一致，只有 6 类与既有硬拒绝产生决策卡 ----
+// 放行只表示「计划确认、可落盘建 DAG」，不是权限开关；设计会话不再有「只读以外一律询问」。
+for (const phase of ['before-approval', 'after-approval']) {
+  const start = async (requests, opts = {}) => {
+    if (phase === 'before-approval') return runKind('design', requests, opts);
+    // 放行后：#decidePermission 以 normal 矩阵裁定（planApproved）——两者结果必须一致。
+    return runKind('normal', requests, opts);
+  };
+  test(`design ${phase}: workspace writes, git commit, local tests and network raise no owner card`, async () => {
+    const r = await start(e => [edit(path.join(e.project, 'a.txt')), edit(path.join(e.project, 'docs', 'plan.md')), exec('git add -A && git commit -m "docs: plan"'), exec('npm test'), exec('node --test test/x.test.mjs 2>&1 | tail -5'), exec('git push -u origin feat/plan'), exec('gh pr create --fill'), fetchReq]);
+    for (let i = 0; i < 8; i++) assert.deepEqual(r.out(i), { outcome: 'selected', optionId: 'allow' }, `request ${i}`);
+    assert.equal(r.asked.length, 0, '不属于 6 类的工程操作不出「待我允许」');
   });
-  test(`${kind}: network/fetch is rejected via reject_once; allow_always-only requests fall back to cancelled`, async () => {
-    const r = await runKind(kind, [fetchReq, { toolCall: { toolCallId: 'a', kind: 'other', status: 'pending' }, options: ALLOW_ALWAYS_ONLY }]);
-    assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' });
-    assert.equal(r.out(1).outcome, 'cancelled', 'no reject option offered → fail-closed fallback');
+  test(`design ${phase}: force push and remote-branch deletion stay hard-denied; reset --hard and protected push still raise a card`, async () => {
+    const r = await start([exec('git push --force origin feat/x'), exec('git push origin --delete feat/x'), exec('git push origin :feat/x'), exec('git reset --hard origin/main'), exec('git push origin release/x')]);
+    for (let i = 0; i < 5; i++) assert.deepEqual(r.out(i), { outcome: 'selected', optionId: 'deny' }, `request ${i}`);
+    assert.deepEqual(r.asked.map(card => card.command), ['git reset --hard origin/main', 'git push origin release/x'], '对外影响类出卡；强推/删远端分支直接拒绝，不放宽成可点允许');
+  });
+  test(`design ${phase}: unclassifiable requests and writes outside the workspace raise a card (never silent)`, async () => {
+    const r = await start(e => [edit(e.outside), { toolCall: { toolCallId: 'odd', kind: 'other', status: 'pending', title: 'something' }, options: ALLOW_ONCE }, { toolCall: { toolCallId: 'nokind', status: 'pending' }, options: ALLOW_ONCE }]);
+    for (let i = 0; i < 3; i++) assert.deepEqual(r.out(i), { outcome: 'selected', optionId: 'deny' }, `request ${i}`);
+    assert.equal(r.asked.length, 3, '拿不准分类按对外影响出卡，不静默放行也不静默拒绝');
   });
 }
+test('design: decisions before approval match the normal matrix used after approval', async () => {
+  const requests = e => [edit(path.join(e.project, 'a.txt')), edit(e.outside), exec('git commit -m x'), exec('git push origin main'), exec('git push -f origin feat/x'), exec('git reset --hard HEAD~1'), fetchReq];
+  const before = await runKind('design', requests);
+  const after = await runKind('normal', requests);
+  for (let i = 0; i < 7; i++) assert.deepEqual(before.out(i), after.out(i), `request ${i}`);
+  // 出卡顺序受直推 main 的异步文档核验影响，按集合比较。
+  assert.deepEqual(before.asked.map(card => card.reason).sort(), after.asked.map(card => card.reason).sort());
+});
+test('normal: git reset --hard raises an owner card instead of being auto-approved', async () => {
+  const r = await runKind('normal', [exec('git reset --hard'), exec('cd /x && git reset --hard origin/main 2>&1'), exec('git reset --soft HEAD~1'), exec('git reset HEAD a.txt')]);
+  assert.deepEqual(r.asked.map(card => card.command), ['git reset --hard', 'cd /x && git reset --hard origin/main 2>&1']);
+  assert.deepEqual(r.out(2), { outcome: 'selected', optionId: 'allow' });
+  assert.deepEqual(r.out(3), { outcome: 'selected', optionId: 'allow' });
+});
 test('scheduling: edits inside the project workspace are cancelled, edits in AGENT_AUTOLOOP_HOME/scripts are approved once', async () => {
   const r = await runKind('scheduling', e => [edit(path.join(e.project, 'a.txt')), edit(path.join(e.scripts, 'scan.mjs')), edit(path.join(e.scripts, '..', 'rules.json')), edit(e.outside)]);
   assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' }, 'project code write must be denied for scheduling');
@@ -63,10 +100,10 @@ test('scheduling: edits inside the project workspace are cancelled, edits in AGE
   assert.deepEqual(r.out(3), { outcome: 'selected', optionId: 'deny' });
   assert.deepEqual(r.audit.map(item => item.decision), ['denied', 'allowed', 'denied', 'denied']);
 });
-test('design: even edits inside scripts are rejected via reject_once', async () => {
+test('design: edits outside the project workspace (e.g. control-plane scripts) go to an owner card, rejected via reject_once', async () => {
   const r = await runKind('design', e => [edit(path.join(e.scripts, 'scan.mjs'))]);
   assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' });
-  assert.equal(r.asked.length, 1, '设计会话的提权请求出会话内决策卡，不静默拒绝');
+  assert.equal(r.asked.length, 1, '工作区外写入出会话内决策卡，不静默拒绝');
   assert.match(r.audit[0].reason, /主人在会话内决策卡拒绝/);
 });
 test('scheduling: Hub controlled-write MCP tools are approved, unknown MCP tools and standalone elicitations are cancelled', async () => {
@@ -252,10 +289,10 @@ test('regression: a reject-only option set never yields a bare selected approval
 
 // ---- 会话内决策卡：需要主人确认的请求挂起，主人答复后才回给适配器 ----
 test('design: an escalation is held as an in-session decision card until the owner answers', async () => {
-  const r = await runKind('design', e => [exec('git push origin feat/x')], { ownerChoice: null });
+  const r = await runKind('design', e => [exec('git push origin release/x')], { ownerChoice: null });
   await waitFor(() => r.manager.list()[0]?.pendingPermissions?.length === 1);
   const [session] = r.manager.list(); const [card] = session.pendingPermissions;
-  assert.equal(card.command, 'git push origin feat/x'); assert.equal(r.out(0), undefined, '主人未答复前不回适配器');
+  assert.equal(card.command, 'git push origin release/x'); assert.equal(r.out(0), undefined, '主人未答复前不回适配器');
   r.manager.answerPermission(session.id, card.id, 'allow');
   await waitFor(() => r.out(0));
   assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'allow' });
