@@ -62,6 +62,7 @@ const MOBILE_FILES = new Map([
   ['/mobile/icons.mjs', ['icons.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/collapsible-cards.mjs', ['collapsible-cards.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/vendor/qr-decoder.mjs', ['vendor/qr-decoder.mjs', 'text/javascript; charset=utf-8']],
+  ['/mobile/vendor/jsqr.mjs', ['vendor/jsqr.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/mobile/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json; charset=utf-8']],
   ['/mobile/icon.svg', ['icon.svg', 'image/svg+xml']],
