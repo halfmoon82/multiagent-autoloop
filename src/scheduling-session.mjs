@@ -1,11 +1,11 @@
 import { ChildProcess, spawn } from 'node:child_process';
-import { existsSync, statSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, statSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
 import { decideByKind, mergeCall } from './session-permission.mjs';
 import { verifyDocsOnlyPush } from './protected-push.mjs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
@@ -187,10 +187,10 @@ export const CONSOLE_DAG_ENTRY_LABELS = Object.freeze(['总览', '项目任务�
 // 手工入口仅兜底：默认创建方式是调度会话里的 dag.create（见【调度动作】）。
 export const CONSOLE_DAG_ENTRY_TEXT = '需要用户在控制台手工创建 DAG（执行授权，仅兜底）时，只按这条路径指引：「总览」→「项目任务进度」面板右上角「新建 DAG（执行授权）」→ 选项目、填计划编号 →「读取计划与预检」→ 勾选确认框 →「确认并进入事件链」。不要编造其他界面路径；不确定某个按钮在哪时如实说不确定，不要猜。';
 
-export function buildSchedulingPrompt({ project, writableDir } = {}) {
+export function buildSchedulingPrompt({ project, writableDir, hub = false } = {}) {
   return [
-    `你是 Multiagent Autoloop 的调度会话，负责项目 ${project} 的调度诊断与协调。你的会话工作目录就是该项目仓库。`,
-    writableDir ? `【可写范围】事件链扫描等调度脚本请用文件编辑写入 ${writableDir}（仅该目录内编辑自动批准；shell 执行、目录外写入、网络请求一律拒绝）。` : '【可写范围】本会话只读，无写权限。',
+    hub ? `你是 Multiagent Autoloop 的调度会话，负责项目 ${project} 的调度诊断与协调。实际工作目录由 Hub 规则指定，操作项目时须核对并明确指定该项目路径。` : `你是 Multiagent Autoloop 的调度会话，负责项目 ${project} 的调度诊断与协调。你的会话工作目录就是该项目仓库。`,
+    hub ? '【权限】执行权限由 Hub 规则的执行者及宿主决定；授权与行为护栏仍须遵守。' : writableDir ? `【可写范围】事件链扫描等调度脚本请用文件编辑写入 ${writableDir}（仅该目录内编辑自动批准；shell 执行、目录外写入、网络请求一律拒绝）。` : '【可写范围】本会话只读，无写权限。',
     `【行为护栏——开局即生效，任何情况下不得违反】`,
     `1. 重试纪律：同一任务的执行尝试（含首次执行与换打法后的再执行）累计满 3 次仍失败，必须换打法（改派 Agent、换模型、拆小任务或改无模型脚本），禁止同一原因无限重试；每次再执行前先定位失败原因并写明失败原因与已尝试路径。`,
     `   所有替代方式穷尽仍失败的任务，挂起并在会话中升级给用户（这是工程问题唯一允许升级的出口）。`,
@@ -231,6 +231,9 @@ const statusLabel = status => ({ initializing: '初始化中', running: '运行�
 const hasHubShape = hub => Number.isSafeInteger(hub?.lastEventId) && hub.lastEventId > 0;
 // #102：终态标记只落在既有 .hub.json 旁车；closed:true 一经落盘即不可回退。
 const isHubTerminal = record => record.status === 'closing' || record.status === 'closed';
+const sameProject = (left, right) => {
+  try { return realpathSync.native(left) === realpathSync.native(right); } catch { return false; }
+};
 
 function toPublicSession(record) {
   const view = {
@@ -318,6 +321,7 @@ export class SchedulingSessionManager {
     this.maxSessions = maxSessions;
     this.now = now;
     this.sessions = new Map();
+    this.startingHubSessions = new Map();
     // 会话存档：写穿到运行目录，重启后留档可继续；不可用时降级为纯内存。
     this.archive = archiveRoot ? new SessionArchive(archiveRoot) : null;
     // 运行目录（AGENT_AUTOLOOP_HOME）：资料文件、dag-runs、rules.json、worker/runs 都在这里；
@@ -343,7 +347,15 @@ export class SchedulingSessionManager {
     // Hub 会话没有 ACP 分片通道：运行中从本机 worker stdout 回显部分输出到 liveText（1s 节流），
     // 让 App/网页的流式气泡对 Hub 会话同样生效（2026-11-25 真机反馈：Hub 会话整条等对账无增量）。
     this.#streamActiveHubSessions(sessions);
-    return sessions.map(toPublicSession);
+    return sessions.map(record => {
+      const view = toPublicSession(record);
+      if (record.hub) {
+        for (const child of sessions.filter(item => item.workerParent === record.id && sameProject(item.project, record.project))) {
+          view.pendingPermissions.push(...toPublicSession(child).pendingPermissions);
+        }
+      }
+      return view;
+    });
   }
 
   // 运行中的 Hub 会话：按 runId 读本机执行目录的最新 stdout，把已产出的 agent 文本放进 liveText。
@@ -415,6 +427,12 @@ export class SchedulingSessionManager {
       // #96：无合法 Hub 旁车的是 ACP 时代旧存档。它只属于历史区——不恢复成活跃/
       // 待复核视图、不参与 (project,kind) 查重、更不补写旁车。直接跳过即不进入 sessions。
       if (!hasHubShape(hub)) continue;
+      if (this.runtimeRoot && item.project) {
+        const marker = path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(item.project).digest('hex')}.json`);
+        try {
+          if (JSON.parse(readFileSync(marker, 'utf8')).id === item.id) unlinkSync(marker);
+        } catch (error) { if (error.code !== 'ENOENT') failures.push(`${item.id}：无法清理首轮投递标记`); }
+      }
       // #102：已 close 的会话旁车带 closed:true——只进历史区，不复活、不参与查重与名额、不对账。
       // 旧旁车无该字段按未关处理（向后兼容）。
       if (hub.closed === true) continue;
@@ -478,7 +496,7 @@ export class SchedulingSessionManager {
     return this.start({ kind: record.kind || 'scheduling', prompt, project: record.project, continuedFrom: record.id, planApproved: record.planApproved === true, platform: record.platform || null });
   }
 
-  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false } = {}) {
+  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null } = {}) {
     workerSignal?.throwIfAborted();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
@@ -492,7 +510,7 @@ export class SchedulingSessionManager {
     const rawBase = sessionKind === 'design'
       ? buildDesignPrompt({ project: projectId })
       : sessionKind === 'scheduling'
-        ? buildSchedulingPrompt({ project: projectId, writableDir: this.writableDir })
+        ? buildSchedulingPrompt({ project: projectId, writableDir: this.writableDir, hub: Boolean(this.hubScheduling) })
         : '';
     // 追加而非前置：既有会话提示词/转录的起始内容与测试契约保持不变。
     const base = johariBlock ? (rawBase ? `${rawBase}\n\n${johariBlock}` : johariBlock) : rawBase;
@@ -520,7 +538,17 @@ export class SchedulingSessionManager {
     // Hub 路径：护栏/任务说明（base）进本轮资料文件，事件正文只放用户原话，避免 4000 码点预算截掉用户需求。
     if (sessionKind === 'scheduling' && this.hubScheduling) {
       const userText = String(prompt ?? '').trim() || '按调度会话护栏开局：读 open 事项并汇报处理清单。';
-      return this.#startHubSession({ projectId, text: this.#validatePrompt(userText, 64000), guide: base, continuedFrom });
+      const text = this.#validatePrompt(userText, 64000);
+      const fingerprint = JSON.stringify([text, continuedFrom]);
+      const existing = this.startingHubSessions.get(projectId);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) throw new SchedulingSessionError('该项目的调度会话正在创建，请稍后重试', { status: 409 });
+        return existing.promise;
+      }
+      const promise = this.#startHubSession({ projectId, text, guide: base, continuedFrom });
+      this.startingHubSessions.set(projectId, { fingerprint, promise });
+      try { return await promise; }
+      finally { this.startingHubSessions.delete(projectId); }
     }
     let launch = workerLaunch;
     if (!launch) launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null;
@@ -586,6 +614,7 @@ export class SchedulingSessionManager {
       knownCalls: new Map(),
       workerReceiptRepair,
       workerSession: Boolean(workerLaunch),
+      workerParent: workerLaunch ? workerParent : null,
       workerProcessGroup,
     };
     this.sessions.set(record.id, record);
@@ -645,7 +674,12 @@ export class SchedulingSessionManager {
       });
       record.agent = initialized.agentInfo?.title || initialized.agentInfo?.name || record.agent;
 
-      const session = await connection.agent.request(methods.agent.session.new, {
+      let session;
+      if (workerResume) {
+        if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
+        await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers: [] });
+        session = { sessionId: workerResume };
+      } else session = await connection.agent.request(methods.agent.session.new, {
         cwd: sessionCwd,
         mcpServers: sessionKind === 'scheduling' ? [buildHubMcpServer()] : [],
       });
@@ -707,13 +741,14 @@ export class SchedulingSessionManager {
     // 上一轮执行者以旁车记录为准（轮次结束时记下）；旧会话没有记录时再从 /v1/state 当前页找，找不到不编造。
     const prevAgent = record.hub?.lastAgent || (hubState ? prevAgentFrom(hubState, subject) : null);
     // 护栏每轮都进资料文件：换执行者后新会话没有历史，只能靠资料重建；重启恢复的记录按项目重新生成。
-    const guide = record.guide || buildSchedulingPrompt({ project: record.project, writableDir: this.writableDir });
+    const guide = record.guide || buildSchedulingPrompt({ project: record.project, writableDir: this.writableDir, hub: true });
     const file = await buildSchedulingContext({
-      root: this.runtimeRoot, sessionId: record.id, turn, project: record.project, lastSummary, prevAgent,
+      root: this.runtimeRoot, sessionId: record.id, turn, attempt: this.hubScheduling?.attemptFor?.(record.id, turn) || 0, project: record.project, lastSummary, prevAgent,
       guide, userText: text, providers: this.#snapshotProviders(hubState, record.project),
       // 交接段：本轮消息尚未写进转录，配出来的最后一轮就是「上一轮」。
       exchanges: exchangesFrom(record.messages, { rounds: HANDOVER_ROUNDS }),
     }).catch(() => null);
+    if (this.runtimeRoot && !file) throw new SchedulingSessionError('无法保存本轮上下文资料，调度消息未派发', { status: 503 });
     return composeTurnText({ text, trailer: contextTrailer(file), project: record.project });
   }
 
@@ -766,7 +801,19 @@ export class SchedulingSessionManager {
   }
 
   async #startHubSession({ projectId, text: rawText, guide = '', continuedFrom }) {
-    const id = randomUUID();
+    const file = this.runtimeRoot ? path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(projectId).digest('hex')}.json`) : null;
+    let id = randomUUID();
+    if (file) {
+      try {
+        mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        try { writeFileSync(file, JSON.stringify({ id }), { flag: 'wx', mode: 0o600 }); }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
+        id = JSON.parse(readFileSync(file, 'utf8')).id;
+        if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new Error('投递记录格式错误');
+      } catch (error) {
+        throw new SchedulingSessionError(`无法保存调度会话投递记录：${safeMessage(error)}`, { status: 503 });
+      }
+    }
     const turn = 1;
     const text = await this.#hubTurnText({ id, project: projectId, messages: [], guide }, turn, rawText);
     let result;
@@ -815,6 +862,16 @@ export class SchedulingSessionManager {
     this.sessions.set(record.id, record);
     // 先记用户消息再对账：worker 结论追加在用户消息之后，转录顺序才正确。
     this.#pushMessage(record, 'user', rawText);
+    if (file) {
+      try {
+        await this.archive.save({ ...record, endStatus: 'active' });
+        this.#persistHubState(record, { throwOnError: true });
+        unlinkSync(file);
+      } catch (error) {
+        this.sessions.delete(record.id);
+        throw new SchedulingSessionError(`会话已投递但无法保存存档，请重试原消息：${safeMessage(error)}`, { status: 503 });
+      }
+    }
     await this.#reconcileHubRun(record, eventId);
     return toPublicSession(record);
   }
@@ -946,7 +1003,12 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     if ((record.kind || 'scheduling') === 'design' && raw.startsWith('/')) {
       throw new SchedulingSessionError('设计会话不接受斜杠命令（防止切换模式），请用自然语言描述需求', { status: 400 });
     }
-    if (record.hub) return this.#sendToHub(record, enriched, { interrupt, maxPrompt: attachments.length ? 12000 : 4000 });
+    if (record.hub) {
+      if (record.hubSending) throw new SchedulingSessionError('上一条消息正在发送，请稍后重试', { status: 409 });
+      record.hubSending = true;
+      try { return await this.#sendToHub(record, enriched, { interrupt, maxPrompt: attachments.length ? 12000 : 4000 }); }
+      finally { record.hubSending = false; }
+    }
     if (record.status === 'idle') {
       const message = this.#validatePrompt(enriched, attachments.length ? 12000 : 4000);
       this.#pushMessage(record, 'user', message);
@@ -1289,8 +1351,12 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
 
   // 主人答复会话内决策卡：allow = 仅允许这一次（allow_once），reject = 拒绝（reject_once，没有则取消）。
   answerPermission(sessionId, requestId, choice) {
-    const record = this.sessions.get(String(sessionId || ''));
+    let record = this.sessions.get(String(sessionId || ''));
     if (!record) throw new SchedulingSessionError('会话不存在或已关闭', { status: 404 });
+    if (record.hub && !record.pendingPermissions?.has(String(requestId || ''))) {
+      const child = [...this.sessions.values()].find(item => item.workerParent === record.id && sameProject(item.project, record.project) && item.pendingPermissions?.has(String(requestId || '')));
+      if (child) record = child;
+    }
     const pending = record.pendingPermissions?.get(String(requestId || ''));
     if (!pending) throw new SchedulingSessionError('这条授权请求已处理或已失效', { status: 409 });
     if (choice !== 'allow' && choice !== 'reject') throw new SchedulingSessionError('答复必须是 allow 或 reject', { status: 400 });

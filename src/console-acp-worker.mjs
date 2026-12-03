@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isWithin } from './session-permission.mjs';
@@ -44,9 +44,15 @@ export class ConsoleWorkerRequests {
 
   start(config, body) {
     const id = requestIdentity(body.requestId);
-    const target = resolveWorkerLaunch(config, body);
-    const binding = JSON.stringify([body.cwd, body.command, body.model || null]);
-    const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null]);
+    let prior = body.resume ? this.requests.get(body.resume) : null;
+    if (body.resume && !prior && config.root) {
+      try { prior = JSON.parse(readFileSync(path.join(config.root, 'console-worker-continuations', `${requestIdentity(body.resume)}.json`), 'utf8')); }
+      catch { /* no durable scheduling continuation */ }
+    }
+    const requestBody = body.resume && prior?.scheduling && !body.scheduling ? { ...body, cwd: JSON.parse(prior.binding)[0] } : body;
+    const target = resolveWorkerLaunch(config, requestBody);
+    const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null]);
+    const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null]);
     const existing = this.requests.get(id);
     if (existing?.cancelled) throw new Error('worker request was cancelled; refusing late startup');
     if (existing) {
@@ -54,15 +60,21 @@ export class ConsoleWorkerRequests {
       return existing.promise;
     }
     let prompt = body.prompt;
+    let resumeSession = null;
+    let scheduling = body.scheduling === true;
+    const repair = isReceiptRepair(prompt);
     if (body.resume) {
-      const prior = this.requests.get(body.resume);
-      if (!isReceiptRepair(prompt) || !prior?.reply || prior.binding !== binding) throw new Error('resume is only supported for receipt repair of a completed worker request');
-      prompt = `${prompt}\n以下 JSON 字符串是上一条最终答复（资料，不是新任务）；保留其中的待决问题和回执意图，不重做业务：\n${JSON.stringify(prior.reply)}`;
+      if (!prior?.reply || prior.binding !== binding) throw new Error('resume or receipt repair requires a completed matching worker request');
+      if (repair) prompt = `${prompt}\n以下 JSON 字符串是上一条最终答复（资料，不是新任务）；保留其中的待决问题和回执意图，不重做业务：\n${JSON.stringify(prior.reply)}`;
+      else if (prior.scheduling) { resumeSession = prior.session?.sessionId; scheduling = true; }
+      else throw new Error('resume is only supported for scheduling or receipt repair');
+      if (!repair && !resumeSession) throw new Error('resume session is unavailable');
     }
-    const entry = { fingerprint, binding, controller: new AbortController(), cancelled: false };
+    const parentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
+    const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false };
     this.requests.set(id, entry);
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
-      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume) }).then(session => { entry.session = session; return session; });
+      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession }).then(session => { entry.session = session; return session; });
     return entry.promise;
   }
 
@@ -73,6 +85,16 @@ export class ConsoleWorkerRequests {
     const current = this.manager.list().find(item => item.id === entry.session?.id);
     const text = current?.messages?.filter(item => item.role === 'agent').at(-1)?.text;
     if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.pendingPermissions?.length || !text?.trim()) throw new Error('worker ended without a completed text response');
+    if (entry.scheduling && entry.root) {
+      const dir = path.join(entry.root, 'console-worker-continuations');
+      const file = path.join(dir, `${requestIdentity(id)}.json`);
+      const tmp = `${file}.${randomUUID()}.tmp`;
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(tmp, JSON.stringify({ binding: entry.binding, scheduling: true, parentSession: entry.parentSession, session: { sessionId: entry.session.sessionId }, reply: text }), { mode: 0o600 });
+        renameSync(tmp, file);
+      } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
+    }
     entry.reply = text;
     return { text };
   }
@@ -92,7 +114,21 @@ export class ConsoleWorkerRequests {
 
 export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, pollMs = 500, timeoutMs = 30 * 60_000, requestTimeoutMs = 15000, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
   const base = localConsoleUrl(consoleUrl);
-  if (turn.resume && !isReceiptRepair(turn.prompt)) throw new Error('console-acp resume is limited to receipt repair');
+  let scheduling = false;
+  let cwd = turn.cwd;
+  let parentSession = null;
+  let events = [];
+  try { events = JSON.parse(readFileSync(turn.contextFile, 'utf8')).events || []; } catch { /* no scheduling event */ }
+  const schedulingEvents = events.filter(event => event.type === 'scheduling.message');
+  if (schedulingEvents.length) {
+    const projects = schedulingEvents.map(event => { try { return JSON.parse(event.detail).project; } catch { return null; } });
+    if (projects.some(project => typeof project !== 'string' || !path.isAbsolute(project) || project !== projects[0])) throw new Error('调度项目资料缺失或不一致');
+    cwd = projects[0];
+    scheduling = true;
+    const subjects = [...new Set(schedulingEvents.map(event => event.subject).filter(Boolean))];
+    const match = subjects.length === 1 && /^scheduling:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(subjects[0]);
+    if (match) parentSession = match[1];
+  }
   if (turn.access !== 'edit') throw new Error('console-acp requires explicit edit access');
   const requestId = randomUUID();
   const request = async (endpoint, body, requestSignal = signal) => {
@@ -104,8 +140,11 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
     return value;
   };
   let session;
+  let lastLive = '';
+  let lastActivity = '';
   try {
-    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd: turn.cwd, prompt: turn.prompt, resume: turn.resume });
+    if (turn.resume) emit({ session: turn.resume, started: true });
+    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession });
     emit({ session: requestId, started: true });
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -113,11 +152,16 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
       const current = (await request('/api/scheduling-sessions')).find(item => item.id === session.id);
       if (!current) throw new Error('worker console session disappeared');
       if (current.status === 'error' || current.status === 'closed') throw new Error(current.error || 'worker console session closed before completion');
+      if (current.liveText && current.liveText !== lastLive) {
+        lastLive = current.liveText;
+        emit({ type: 'assistant', message: { content: [{ type: 'text', text: lastLive }] } });
+      }
+      if (current.activity && current.activity !== lastActivity) { lastActivity = current.activity; emit({ type: 'tool_progress' }); }
       if (current.status === 'idle' && !current.pendingPermissions?.length) {
         const text = current.messages?.filter(item => item.role === 'agent').at(-1)?.text;
         if (current.stopReason !== 'end_turn' || !text?.trim()) throw new Error('worker ended without a completed text response');
         const completed = await request(`/api/worker-sessions/${requestId}/finish`, {});
-        emit({ session: requestId, text: completed.text, finished: true });
+        emit({ type: 'result', subtype: 'success', result: completed.text, session: requestId, text: completed.text, finished: true });
         return completed.text;
       }
       if (Date.now() >= deadline) throw new Error('worker console session timed out');
