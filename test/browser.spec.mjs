@@ -823,22 +823,20 @@ try {
   assert.equal(await msgInput.isEnabled(), true, 'busy 时输入框必须保持可输入');
   assert.equal(await page.getByRole('button', { name: '打断', exact: true }).count(), 1, 'busy 时必须提供打断按钮');
   await msgInput.fill('补充：先看 NAS 部署');
-  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('button', { name: '排队', exact: true }).click(); // session-composer：运行中发送键变「排队」
   await page.waitForTimeout(300);
   assert.deepEqual(record.sendCalls.at(-1), { text: '补充：先看 NAS 部署', interrupt: false }, 'busy 时发送默认排队，不打断当前轮');
   assert.ok((await page.locator('#notice').innerText()).includes('排队'), 'queued sends must say they will follow after the turn');
   await page.getByRole('button', { name: '补充：先看 NAS 部署', exact: true }).waitFor({ timeout: 5000 });
   schedulingSessions.delayMs = 2300; // 真实网络节奏：打断请求跨过一次 2s 后台刷新
   await msgInput.fill('方向变了，停下');
-  // atomic-ok: 有意持有旧节点——下面断言打断请求期间卡片确实重建（isConnected 为 false）
-  const draftNode = await msgInput.elementHandle();
   await page.getByRole('button', { name: '打断', exact: true }).click();
   for (let i = 0; i < 50 && !record.sendCalls?.some(call => call.interrupt); i++) await page.waitForTimeout(200); // 等打断请求送达（含注入延迟）
   assert.ok(record.sendCalls.some(call => call.interrupt), 'interrupt request must reach the session');
   await page.waitForTimeout(2600); // 等响应返回 + 两轮刷新
-  assert.deepEqual(record.sendCalls.at(-1), { text: '', interrupt: true }, '打断必须是纯停止：不带草稿文本，Codex 原生 Stop 语义');
-  assert.equal(await page.evaluate(node => node.isConnected, draftNode), false, 'card must rebuild during the slow interrupt request (click focuses the button, so the draft does not pin it)');
-  assert.equal(await msgInput.inputValue(), '方向变了，停下', 'a pure stop must leave the draft untouched for re-editing');
+  assert.deepEqual(record.sendCalls.at(-1), { text: '方向变了，停下', interrupt: true }, 'session-composer：有内容打断 = 停止当前轮并立即发送');
+  assert.ok((await sessionCard.innerText()).includes('方向变了，停下'), '有内容打断：消息立刻上屏');
+  assert.equal(await msgInput.inputValue(), '', '有内容打断：输入框随发送清空');
   schedulingSessions.delayMs = 0;
   record.status = 'running'; record.busy = true; record.statusText = '运行中';
   await msgInput.fill(''); // 清空草稿解冻卡片，让运行中状态与打断按钮渲染出来
@@ -855,9 +853,9 @@ try {
   await page.waitForTimeout(2500);
   const queueInput = page.getByLabel('发消息给会话 browser-session');
   await queueInput.fill('队列消息一');
-  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('button', { name: '排队', exact: true }).click();
   await queueInput.fill('队列消息二');
-  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('button', { name: '排队', exact: true }).click();
   const chipOne = page.getByRole('button', { name: '队列消息一', exact: true });
   const chipTwo = page.getByRole('button', { name: '队列消息二', exact: true });
   await chipOne.waitFor({ timeout: 5000 });
