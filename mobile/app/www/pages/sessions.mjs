@@ -943,9 +943,12 @@ export function mount(ctx) {
     const files = [...(attachmentInput.files || [])];
     attachmentInput.value = '';
     const problems = [];
+    let total = pendingAttachments.reduce((sum, item) => sum + (item.size || 0), 0);
     for (const file of files) {
       if (file.size > 5 * 1024 * 1024) { problems.push(`${file.name} 超过 5MB，未添加；其他附件不受影响`); continue; }
-      try { pendingAttachments.push(await readAttachment(file)); }
+      // 合计上限与服务端 MAX_ATTACHMENT_TOTAL_BYTES 同口径（30MB）：只跳过让合计越界的这个文件。
+      if (total + file.size > 30 * 1024 * 1024) { problems.push(`${file.name} 加入后附件合计超过 30MB，未添加；其他附件不受影响`); continue; }
+      try { pendingAttachments.push(await readAttachment(file)); total += file.size; }
       catch (error) { problems.push(`${error?.message || `无法读取附件 ${file.name}`}，未添加；其他附件不受影响`); }
     }
     renderAttachments();
