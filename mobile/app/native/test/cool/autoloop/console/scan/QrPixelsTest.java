@@ -24,6 +24,26 @@ public class QrPixelsTest {
     catch (QrPixels.ScanFailure e) { assertEquals(code, e.code); assertFalse(e.getMessage().contains(BIND)); }
   }
   @Test public void syntheticBindingImage() throws Exception { assertEquals(BIND, QrPixels.decode(image(BIND), 500, 500)); }
+  @Test public void selfContainedHttpsAndPort() throws Exception {
+    for (String origin : new String[] { "https://console.example.com", "https://console.example.com:8443", "http://127.0.0.1:50761", "http://[::1]:50761" }) {
+      String payload = origin + "/mobile/#bind=" + repeat('a');
+      assertEquals(payload, QrPixels.decode(image(payload), 500, 500));
+    }
+  }
+  @Test public void newAndOldCodesAreAmbiguous() throws Exception {
+    failure("AMBIGUOUS", image("https://console.example.com/mobile/#bind=" + repeat('a'), BIND), 1000, 500);
+  }
+  @Test public void unsafeAndExtraUrlContentRejected() throws Exception {
+    for (String prefix : new String[] {
+      "http://console.example.com/mobile/#bind=", "ftp://console.example.com/mobile/#bind=",
+      "https://user@console.example.com/mobile/#bind=", "https://console.example.com/mobile/?#bind=",
+      "https://console.example.com/mobile/?extra=1#bind=", "https://console.example.com/other/mobile/#bind=",
+      "https://console.example.com/other/../mobile/#bind=", "https://console.example.com/%6dobile/#bind=",
+      "https://%63onsole.example.com/mobile/#bind=", "https://console.example.com/mobile/#bind=%61",
+    }) failure("INVALID_BIND", image(prefix + repeat('a')), 500, 500);
+    for (String suffix : new String[] { "&x=1", "#extra", "&bind=" + repeat('b'), "%xy" })
+      failure("INVALID_BIND", image("https://console.example.com/mobile/#bind=" + repeat('a') + suffix), 500, 500);
+  }
   @Test public void barePayloadAndWhitespace() throws Exception { assertEquals("  " + repeat('b') + "  ", QrPixels.decode(image("  " + repeat('b') + "  "), 500, 500)); }
   @Test public void twoBindableCodesAreAmbiguous() throws Exception { failure("AMBIGUOUS", image(BIND, repeat('b')), 1000, 500); }
   @Test public void unrelatedCodeDoesNotHideBindableCode() throws Exception { assertEquals(BIND, QrPixels.decode(image("https://example.invalid/", BIND), 1000, 500)); }

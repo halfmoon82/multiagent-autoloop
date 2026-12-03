@@ -47,6 +47,7 @@ const FILES = new Map([
   ['/views.mjs', ['views.mjs', 'text/javascript; charset=utf-8']], ['/rule-form.mjs', ['rule-form.mjs', 'text/javascript; charset=utf-8']],
   ['/dag-model.mjs', ['dag-model.mjs', 'text/javascript; charset=utf-8']], ['/dag-views.mjs', ['dag-views.mjs', 'text/javascript; charset=utf-8']], ['/dag-authorize.mjs', ['dag-authorize.mjs', 'text/javascript; charset=utf-8']], ['/dag-app.mjs', ['dag-app.mjs', 'text/javascript; charset=utf-8']], ['/admin-platform-models.mjs', ['admin-platform-models.mjs', 'text/javascript; charset=utf-8']], ['/progress-view.mjs', ['progress-view.mjs', 'text/javascript; charset=utf-8']], ['/dag.css', ['dag.css', 'text/css; charset=utf-8']],
   ['/device.mjs', ['device.mjs', 'text/javascript; charset=utf-8']], ['/qr.mjs', ['qr.mjs', 'text/javascript; charset=utf-8']],
+  ['/vendor/qrcode-generator.mjs', ['vendor/qrcode-generator.mjs', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']], ['/brand.css', ['brand.css', 'text/css; charset=utf-8']],
   ['/archive-view.mjs', ['archive-view.mjs', 'text/javascript; charset=utf-8']], ['/archive.css', ['archive.css', 'text/css; charset=utf-8']],
   ['/session-limit.mjs', ['session-limit.mjs', 'text/javascript; charset=utf-8']],
@@ -703,7 +704,10 @@ async function handleApi(config, req, res, url) {
   // 设备授权管理后台：与规则/会话写操作共用 checkWrite，不新增弱认证入口。
   if (url.pathname.startsWith('/api/devices')) {
     if (!config.deviceAuth) throw new RequestError(503, '设备授权通道不可用（未配置数据目录）');
-    if (req.method === 'POST' && url.pathname === '/api/devices/bindings') return jsonResponse(res, 201, config.deviceAuth.createBinding());
+    if (req.method === 'POST' && url.pathname === '/api/devices/bindings') {
+      const origin = config.publicHost ? `https://${config.publicHost}` : requestOrigin(req);
+      return jsonResponse(res, 201, config.deviceAuth.createBinding('admin', { origin }));
+    }
     if (req.method === 'POST' && url.pathname === '/api/devices/bind') return jsonResponse(res, 201, config.deviceAuth.bindDevice(body));
     let deviceMatch;
     if (req.method === 'POST' && (deviceMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/revoke$/))) return jsonResponse(res, 200, config.deviceAuth.revokeDevice(decodeURIComponent(deviceMatch[1]), { type: 'admin' }));
