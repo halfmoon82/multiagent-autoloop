@@ -21,6 +21,7 @@ import { DagServiceError, createDagBounded } from './dag-service.mjs';
 import { delegateOpenCard, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { checkForUpdate } from './update-check.mjs';
+import { saveMaxSessions, sessionLimitPayload, parseMaxSessionsValue } from './config.mjs';
 
 function securityHeaders() {
   // 帧隔离只依赖 CSP 的 frame-ancestors 'none'：它与旧式 DENY 帧头等价、现代浏览器均支持，
@@ -101,6 +102,8 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'dag-plan', method: 'GET', pattern: /^\/api\/mobile\/dag-plan$/ },
   { key: 'dag-preflight', method: 'GET', pattern: /^\/api\/mobile\/dag-preflight$/ },
   { key: 'project-create', method: 'POST', pattern: /^\/api\/mobile\/projects$/ },
+  { key: 'session-limit', method: 'GET', pattern: /^\/api\/mobile\/session-limit$/ },
+  { key: 'session-limit', method: 'PUT', pattern: /^\/api\/mobile\/session-limit$/ },
   { key: 'update-check', method: 'GET', pattern: /^\/api\/mobile\/update-check$/ },
 ]);
 
@@ -665,6 +668,24 @@ async function projectCreateRoute(res, ctx, body, req) {
   jsonResponse(res, retry ? 200 : 201, { project: { name: created.name, path: created.path }, remote: created.remote });
 }
 
+// 管理后台「最大会话数」的 App 通道：与网页 /api/session-limit 同一份数据与校验，走设备鉴权。
+async function sessionLimitRoute(res, ctx, body, req) {
+  const { config, device } = ctx;
+  if (req.method === 'GET') return jsonResponse(res, 200, sessionLimitPayload(config));
+  const parsed = parseMaxSessionsValue(body.maxSessions);
+  if (parsed.error) fail(400, parsed.error);
+  try { await saveMaxSessions(config, parsed.value); }
+  catch (error) {
+    auditFailure(ctx, req, 'admin.session.limit', { sourceDeviceId: device.id });
+    fail(Number.isInteger(error?.status) && error.status >= 400 && error.status < 600 ? error.status : 500, error?.message);
+  }
+  config.maxSessions = parsed.value;
+  config.maxSessionsWarning = null;
+  if (config.schedulingSessions) config.schedulingSessions.maxSessions = parsed.value;
+  audit(ctx, req, 'admin.session.limit', { sourceDeviceId: device.id });
+  jsonResponse(res, 200, sessionLimitPayload(config));
+}
+
 // App 检查更新：服务端读 GitHub Releases（只读公开 API，不带令牌），按 app-v* tag 与 App 上报的版本比较。
 // current 只接受严格 x.y.z；其余一律 400，不把任意字符串带进比较或响应。
 async function updateCheckRoute(res, url, ctx) {
@@ -747,6 +768,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-permission') return await sessionPermissionRoute(res, url, route, ctx, req, body);
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);
     if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
+    if (route.key === 'session-limit') return await sessionLimitRoute(res, ctx, body, req);
     if (route.key === 'update-check') return await updateCheckRoute(res, url, ctx);
     if (route.key === 'dag-plan' || route.key === 'dag-preflight') return await dagReadRoute(route, res, url, ctx);
     if (route.key === 'session-message') return await sessionMessageRoute(res, url, route, ctx, body, req);

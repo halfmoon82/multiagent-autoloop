@@ -178,15 +178,7 @@ async function loadRuntime(ctx, model, host) {
     row.append(el('strong', '', item.name), el('span', 'core-meta', `${item.kind} · ${item.statusLabel}`));
     env.append(row);
   }
-  const timers = el('section', 'card');
-  timers.append(el('h3', '', '待复查'));
-  if (!view.timers.length) timers.append(el('p', 'hint', view.timersReason));
-  for (const timer of view.timers) {
-    const row = el('div', 'core-item');
-    row.append(el('strong', '', timer.rule || '未命名'), el('span', 'core-meta', [timer.about, timer.at].filter(Boolean).join(' · ')));
-    timers.append(row);
-  }
-  host.replaceChildren(env, timers);
+  host.replaceChildren(env);
 }
 
 async function loadPlatform(ctx, model, host) {
@@ -200,7 +192,7 @@ async function loadPlatform(ctx, model, host) {
     if (body !== undefined) headers['content-type'] = 'application/json';
     let response;
     try {
-      response = await globalThis.fetch(new URL('/api/session-limit', ctx.client.origin).toString(), { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      response = await globalThis.fetch(new URL('/api/mobile/session-limit', ctx.client.origin).toString(), { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     } catch { throw new Error(LIMIT_PROMPTS.unreachable); }
     let payload = {};
     try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
