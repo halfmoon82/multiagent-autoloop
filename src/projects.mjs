@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 const MAX_DEPTH = 4;
@@ -7,6 +7,20 @@ let cache = { key: null, at: 0, value: [] };
 const SKIP_DIRS = new Set(['node_modules', 'Library', 'Pods', 'vendor']);
 // 临时产物命名约定：探针/排练/工作流状态目录与标记待删的目录不是可调度项目
 const JUNK_NAME = /(待删|-(workflow-state|probe|rehearsal)(-r\d+)?$)/;
+// Agent 按时间戳建的临时工作区目录：2026-08-17 或 2026-10-08-10-01-17（WorkBuddy 等）。
+const DATED_DIR = /^\d{4}-\d{2}-\d{2}(-\d{2}-\d{2}-\d{2})?$/;
+
+const realOf = dir => { try { return realpathSync.native(dir); } catch { return path.resolve(dir); } };
+// 链接 worktree（.git 是指向 <主仓库>/.git/worktrees/<名> 的文件）是某个仓库的临时工作副本，不单列为项目；
+// 规则显式指向时仍由 mergeRuleProjects 保留。
+function isLinkedWorktree(dir) {
+  try {
+    const marker = path.join(dir, '.git');
+    if (!statSync(marker).isFile()) return false;
+    return /^gitdir:.*[\\/]\.git[\\/]worktrees[\\/]/m.test(readFileSync(marker, 'utf8'));
+  } catch { return false; }
+}
+const inside = (dir, root) => dir === root || dir.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
 // 全局一级项目筛选的「全部」哨兵（Spec §8.2）：不是任何真实项目，表示不过滤。
 // 与 mobile/src/features/project-filter 的视图模型共用同一常量值，由测试守门一致性。
@@ -42,27 +56,36 @@ function withMobileSummaries(projects) {
   return projects.map(project => ({ ...project, mobileSummary: mobileProjectSummary(project) }));
 }
 
-export function discoverGitProjects({ roots = [], rules = [] } = {}) {
-  const cacheKey = roots.join('|');
+// exclude：不参与发现的目录（默认控制台运行目录 AGENT_AUTOLOOP_HOME，里面的 app 等是运行时副本）。
+export function discoverGitProjects({ roots = [], rules = [], exclude = [process.env.AGENT_AUTOLOOP_HOME] } = {}) {
+  const excluded = [...new Set(exclude.filter(item => typeof item === 'string' && item).flatMap(item => [path.resolve(item), realOf(item)]))];
+  const cacheKey = [...roots, '\0exclude', ...excluded].join('|');
   if (cache.key === cacheKey && Date.now() - cache.at < CACHE_TTL_MS) {
     return withMobileSummaries(mergeRuleProjects(cache.value, rules));
   }
   const found = new Map();
-  const consider = dir => {
+  const consider = (dir, depth) => {
     if (!dir || /[\x00-\x1f\x7f]/.test(dir)) return false;
     if (JUNK_NAME.test(path.basename(dir))) return false;
+    if (excluded.some(root => inside(path.resolve(dir), root))) return true;
     if (!existsSync(path.join(dir, '.git'))) return false;
+    const real = realOf(dir);
+    if (excluded.some(root => inside(real, root))) return true;
+    // 显式配置为项目根目录（depth 0）的 worktree 保留：长期分支工作区可以这样加回列表。
+    if (depth > 0 && isLinkedWorktree(dir)) return true;
     const key = path.resolve(dir);
-    if (!found.has(key)) found.set(key, { name: path.basename(key), path: key });
+    // 同一仓库经不同路径（软链、迁移后的旧路径）只列一次，其余路径记为 aliases。
+    if (!found.has(real)) found.set(real, { name: path.basename(key), path: key, aliases: [] });
+    else if (found.get(real).path !== key && !found.get(real).aliases.includes(key)) found.get(real).aliases.push(key);
     return true;
   };
   const walk = (dir, depth) => {
-    if (depth > MAX_DEPTH || consider(dir)) return;
+    if (depth > MAX_DEPTH || consider(dir, depth)) return;
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
-      if (/^\d{4}-\d{2}-\d{2}$/.test(entry.name)) continue;
+      if (DATED_DIR.test(entry.name)) continue;
       walk(path.join(dir, entry.name), depth + 1);
     }
   };
@@ -72,14 +95,33 @@ export function discoverGitProjects({ roots = [], rules = [] } = {}) {
   return withMobileSummaries(mergeRuleProjects(discovered, rules));
 }
 
+// 规则 cwd 是已有调度记录的路径口径：与已发现项目同一真实目录时，以规则路径为主路径，其余路径进 aliases。
 function mergeRuleProjects(discovered, rules) {
-  const found = new Map(discovered.map(project => [project.path, project]));
+  const found = new Map(discovered.map(project => [realOf(project.path), { ...project, aliases: [...(project.aliases || [])] }]));
   for (const rule of rules || []) {
     const cwd = rule?.cwd;
     if (!cwd || /[\x00-\x1f\x7f]/.test(cwd)) continue;
     if (!existsSync(path.join(cwd, '.git'))) continue;
     const key = path.resolve(cwd);
-    if (!found.has(key)) found.set(key, { name: path.basename(key), path: key });
+    const real = realOf(key);
+    const existing = found.get(real);
+    if (!existing) { found.set(real, { name: path.basename(key), path: key, aliases: [] }); continue; }
+    if (existing.path === key || existing.ruleOwned) continue;
+    existing.aliases = [existing.path, ...existing.aliases.filter(item => item !== key)];
+    existing.path = key; existing.name = path.basename(key); existing.ruleOwned = true;
   }
-  return [...found.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.path.localeCompare(b.path));
+  return [...found.values()]
+    .map(({ ruleOwned, ...project }) => project)
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.path.localeCompare(b.path));
+}
+
+/** 在项目列表里找某条记录的项目：主路径、别名或同一真实目录都算同一项目。 */
+export function findProject(projects, value) {
+  const wanted = String(value || '').trim();
+  if (!wanted) return null;
+  const key = path.resolve(wanted);
+  const direct = projects.find(project => project.path === key || (project.aliases || []).includes(key));
+  if (direct) return direct;
+  const real = realOf(key);
+  return projects.find(project => realOf(project.path) === real) || null;
 }

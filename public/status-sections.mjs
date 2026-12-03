@@ -97,7 +97,8 @@ export function matchesProject(value, filter, projects = []) {
   const selected = String(filter).trim();
   const actual = String(value || '').trim();
   if (pathLike(selected)) {
-    if (pathLike(actual)) return actual === selected;
+    // 迁移或软链造成的旧路径（/api/projects 的 aliases）算同一项目。
+    if (pathLike(actual)) return actual === selected || Boolean(projects.find(project => project.path === selected)?.aliases?.includes(actual));
     const name = projectName(selected);
     const sameName = projects.filter(project => projectName(project.path || project.name || '') === name);
     return sameName.length === 1 && projectName(actual) === name;
