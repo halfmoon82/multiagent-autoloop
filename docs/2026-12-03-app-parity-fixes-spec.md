@@ -94,3 +94,10 @@
 - P3 CI 顺序：`npm test` 在安装 Chromium 之前跑，浏览器类单测在 CI 恒跳过。建议把安装步骤挪到 `npm test` 之前。
 - P3 服务端用户可见的「Autoloop」（`src/hub.mjs`、`src/mem-throttle.mjs`、`src/scheduling-session.mjs`），同上轮。
 - P3 测试隔离（继承 `AGENT_AUTOLOOP_HOME`、`ANTHROPIC_API_KEY`、`CLAUDE_*` 时失败），同上轮。
+
+## 整合复审（integration-review attempt 4，2026-12-04，main 02a430a）
+结论：**仍拦截**。main 自 attempt 3 以来没有新提交，也没有修 `test/mobile-ui-core.browser.test.mjs:135` 的 PR。
+- `npm test`（`env -i HOME PATH`）：2898 项，2895 通过，1 失败，2 跳过；失败项仍是第 135 行等待已删除的 `[data-core-section="usage"]`，超时 30 秒。
+- `npm run test:browser`：10 组全部 PASS。
+- 9 个设计面结论与 attempt 3 相同：9/9 通过。
+- 放行条件：有人合并一个把第 135 行断言改到 `[data-overview-cost]` 的 PR。本节点只读，不替节点返工；在此之前重派本节点结论不会变。
