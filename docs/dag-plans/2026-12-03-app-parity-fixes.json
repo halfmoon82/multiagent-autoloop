@@ -28,7 +28,8 @@
       "auth-boundary"
      ]
     }
-   }
+   },
+   "issue": 531
   },
   {
    "id": "brand-icons",
@@ -61,7 +62,8 @@
       "brand-icon"
      ]
     }
-   }
+   },
+   "issue": 532
   },
   {
    "id": "overview-boxes",
@@ -86,7 +88,8 @@
       "overview-cost-boxes"
      ]
     }
-   }
+   },
+   "issue": 533
   },
   {
    "id": "session-composer",
@@ -115,7 +118,8 @@
       "session-composer"
      ]
     }
-   }
+   },
+   "issue": 534
   },
   {
    "id": "max-sessions-prompts",
@@ -141,7 +145,8 @@
       "max-sessions"
      ]
     }
-   }
+   },
+   "issue": 535
   },
   {
    "id": "notify-direct",
@@ -166,7 +171,8 @@
       "notify-direct"
      ]
     }
-   }
+   },
+   "issue": 536
   },
   {
    "id": "resume-platform",
@@ -198,7 +204,8 @@
       "resume-scheduling"
      ]
     }
-   }
+   },
+   "issue": 537
   },
   {
    "id": "decision-card",
@@ -231,7 +238,8 @@
       "decision-card"
      ]
     }
-   }
+   },
+   "issue": 538
   },
   {
    "id": "design-confirm-card",
@@ -264,7 +272,8 @@
       "design-confirm-card"
      ]
     }
-   }
+   },
+   "issue": 539
   },
   {
    "id": "integration-review",
@@ -294,7 +303,8 @@
     "files": [
      "docs/2026-12-03-app-parity-fixes-spec.md"
     ]
-   }
+   },
+   "issue": 540
   },
   {
    "id": "deploy-live",
@@ -315,7 +325,8 @@
      "package.json",
      "docs/2026-12-03-app-parity-fixes-spec.md"
     ]
-   }
+   },
+   "issue": 541
   }
  ],
  "optionalHighRiskActions": [
