@@ -642,10 +642,15 @@ test('回复正文：johari 标记整段截断、沉淀检查行去掉；不留�
   assert.ok(Date.now() - started < 500, '大量未闭合起点不能二次方');
 });
 
-test('太监检测：「接下来」标题 + 列表的写法算承诺；列表写「无」不算', () => {
+test('太监检测：「接下来」标题 + 列表只在条目是将来动作/等事件时算承诺；已完成、交给主人、无事可做的条目不算', () => {
   const list = '已推送。\n\n**接下来**\n1. 等 CI 跑完。\n2. 等复审返回。\n3. 合并后部署。';
   assert.equal(detectStall(stallView(list), { now: LATER(10) }), null, '等 CI/复审：30 分钟内算合法等待');
   assert.ok(detectStall(stallView(list), { now: LATER(45) }), '超时仍无动静按停摆');
-  assert.equal(detectStall(stallView('已完成。\n\n**下一步**\n1. 无。'), { now: LATER(60) }), null);
-  assert.equal(detectStall(stallView('已完成。\n\n接下来\n- 没有待办。'), { now: LATER(60) }), null);
+  for (const text of ['**接下来**\n1. 我合并 PR。\n2. 重启服务。', '下一步\n- 合并 PR\n- 回收 worktree', '接下来\n- 先查占位状态\n- 再合并']) {
+    assert.ok(detectStall(stallView(text), { now: LATER(10) }), text);
+  }
+  for (const text of ['下一步\n1. 见上', '**下一步**\n- 已合并', '接下来\n- 已完成 PR #1', '下一步\n- 主人验收', '下一步\n- 等主人验收',
+    '接下来\n- 部署（待放行）', '**接下来**\n* 观察 24 小时', '**接下来**\n- 无', '下一步\n- 无需处理', '下一步\n- 合并已完成', '接下来\n- 部署，须主人放行']) {
+    assert.equal(detectStall(stallView(text), { now: LATER(60) }), null, text);
+  }
 });
