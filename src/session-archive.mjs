@@ -2,6 +2,7 @@
 // 控制台重启后会话留档可回溯、可一键继续。只接受 UUID 文件名，加载做形状校验。
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
+import { originalPromptText } from './session-title.mjs';
 
 export class ArchiveError extends Error {
   constructor(message, { status = 400 } = {}) { super(message); this.name = 'ArchiveError'; this.status = status; }
@@ -219,7 +220,7 @@ export function archiveSearchSummary(record) {
   const messages = Array.isArray(record?.messages) ? record.messages : [];
   const firstUser = messages.find(message => message?.role === 'user' && message.text);
   const lastAgent = [...messages].reverse().find(message => message?.role !== 'user' && message?.text);
-  const title = oneLine(firstUser?.text || record?.prompt || '').slice(0, 120);
+  const title = oneLine(originalPromptText(firstUser?.text || record?.prompt || '')).slice(0, 120);
   const summary = oneLine(lastAgent?.text || '').slice(0, SUMMARY_MAX);
   return { title, summary };
 }

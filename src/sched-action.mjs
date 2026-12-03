@@ -74,10 +74,10 @@ export function actionKey({ eventId, action, params }) {
   return safeName(`${eventId || 'noevent'}-${action}-${sha(JSON.stringify(params ?? {}))}`);
 }
 
-async function consoleFetch(pathname, { method = 'POST', body } = {}) {
+export async function consoleFetch(pathname, { method = 'POST', body, base = CONSOLE_BASE } = {}) {
   let response;
   try {
-    response = await fetch(`${CONSOLE_BASE}${pathname}`, {
+    response = await fetch(`${base}${pathname}`, {
       method,
       headers: { 'x-console-request': '1', 'content-type': 'application/json' },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -89,6 +89,8 @@ async function consoleFetch(pathname, { method = 'POST', body } = {}) {
     throw new SchedActionError(`连不上控制台：${error.message}`, { status: 502, permanent: false });
   }
   const data = await response.json().catch(() => null);
+  // 202：控制台已接手、在后台创建（设计预检耗时长）。这是成功受理，不是失败：写幂等标记，不触发 Hub 重派。
+  if (response.status === 202) return { accepted: true, ...(data || {}) };
   if (!response.ok) {
     throw new SchedActionError(data?.error || `控制台 ${pathname} 返回 ${response.status}`, { status: response.status, permanent: response.status < 500 });
   }
