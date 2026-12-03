@@ -321,14 +321,15 @@ test('源码守门：环画法与网页同参数，标签截断不越扇区；�
 // ---------------------------------------------------------------------------
 // parity-overview（n10，2026-12-02 主人定：以网页端为准）：总览区块顺序与取值双端一致。
 // 网页 public/index.html：#summary（四类计数）→ 项目任务进度 → 四类概览（各最近 5 条）→ 接下来的复查。
-// App 独有区块（今日用量、最近动态）按保护清单留在基准四段之后，不打断基准顺序。
+// App 独有区块（最近动态）按保护清单留在基准四段之后，不打断基准顺序。
+// 2026-12-03 主人定：今日费用只在顶部出现一次，总览不再有「今日用量」区块。
 // ---------------------------------------------------------------------------
-test('总览区块顺序：四类计数 → 项目任务进度 → 四类概览 → 接下来待复查，App 独有区块置末尾', () => {
+test('总览区块顺序：四类计数 → 项目任务进度 → 四类概览 → 接下来待复查，最近动态置末尾', () => {
   const host = makeNode('section');
   core.mountOverviewSections(host);
   const sections = byAttr(host, 'data-core-section').map(el => el.getAttribute('data-core-section'));
-  assert.deepEqual(sections, ['counters', 'projects', 'metrics', 'review', 'usage', 'activity'],
-    '基准四段顺序与网页一致，今日用量/最近动态在待复查之后');
+  assert.deepEqual(sections, ['counters', 'projects', 'metrics', 'review', 'activity'],
+    '基准四段顺序与网页一致，最近动态在待复查之后，且不含今日用量区块');
 });
 
 test('四类计数取 /api/state.totals（Hub 聚合），第 4 格与待调度处理面板同源同值', () => {

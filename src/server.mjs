@@ -14,7 +14,7 @@ import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
 import { createDesignConfirmService, DesignConfirmError, isSpokenConfirm } from './design-confirm.mjs';
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
-import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError } from './config.mjs';
+import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue } from './config.mjs';
 import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
@@ -334,24 +334,10 @@ function invalidateProjectDiscovery(config) {
   discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
 }
 
-// 调度会话上限的对外形态：当前值（运行中管理器优先）、默认值与上下限同源下发，双端共用。
-function sessionLimitPayload(config) {
-  return {
-    maxSessions: config.schedulingSessions?.maxSessions ?? config.maxSessions ?? DEFAULT_MAX_SESSIONS,
-    default: DEFAULT_MAX_SESSIONS,
-    min: MIN_SESSIONS,
-    max: MAX_SESSIONS_UPPER_BOUND,
-    warning: config.maxSessionsWarning || null,
-  };
-}
-
-// 表单输入可能是整数字符串；其余非整数一律按非法值拒绝，不做静默取整。
 function parseMaxSessionsInput(value) {
-  if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) throw new RequestError(400, '请填写最大会话数');
-  const numeric = typeof value === 'string' && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
-  const issue = maxSessionsIssue(numeric);
-  if (issue) throw new RequestError(400, `最大会话数${issue}`);
-  return numeric;
+  const parsed = parseMaxSessionsValue(value);
+  if (parsed.error) throw new RequestError(400, parsed.error);
+  return parsed.value;
 }
 
 // 继续调度（网页与 App 共用）：存档必须存在、项目仍在已发现仓库列表中，再按平台决策新建会话。

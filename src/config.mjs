@@ -26,6 +26,25 @@ export function resolveMaxSessions(value, issue = maxSessionsIssue(value)) {
   return DEFAULT_MAX_SESSIONS;
 }
 
+// 调度会话上限的对外形态：当前值（运行中管理器优先）、默认值与上下限同源下发，网页与 App 共用。
+export function sessionLimitPayload(config) {
+  return {
+    maxSessions: config.schedulingSessions?.maxSessions ?? config.maxSessions ?? DEFAULT_MAX_SESSIONS,
+    default: DEFAULT_MAX_SESSIONS,
+    min: MIN_SESSIONS,
+    max: MAX_SESSIONS_UPPER_BOUND,
+    warning: config.maxSessionsWarning || null,
+  };
+}
+
+// 表单输入可能是整数字符串；其余非整数一律按非法值拒绝，不做静默取整。返回 { value } 或 { error }。
+export function parseMaxSessionsValue(value) {
+  if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) return { error: '请填写最大会话数' };
+  const numeric = typeof value === 'string' && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
+  const issue = maxSessionsIssue(numeric);
+  return issue ? { error: `最大会话数${issue}` } : { value: numeric };
+}
+
 // 管理后台保存最大会话数：只改 config.json 的 maxSessions 一个字段，其余内容原样保留。
 // 与规则保存共用状态锁（同款口径），先写临时文件再原子替换：中途失败不会留下半截配置。
 export async function saveMaxSessions(config, value) {

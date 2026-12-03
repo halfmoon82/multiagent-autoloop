@@ -361,9 +361,10 @@ export function buildArchivedRingSection(archived, { isOpen = false, onToggle = 
 }
 
 function makeSection(container, key, title) {
-  const card = node('section', { className: 'card core-section', attrs: { 'data-core-section': key } }, [
+  // 标题为空的区块不渲染标题（总览顶部的四类计数直接显示费用与卡片，不加标题）。
+  const card = node('section', { className: 'card core-section', attrs: { 'data-core-section': key } }, title ? [
     node('h3', { text: title }),
-  ]);
+  ] : []);
   const body = node('div', { className: 'core-section-body' });
   card.appendChild(body);
   container.appendChild(card);
@@ -374,11 +375,10 @@ function makeSection(container, key, title) {
 // 网页 public/index.html 的顺序：四类计数 → 项目任务进度 → 四类概览（各最近 5 条）→ 接下来的复查。
 // App 独有区块（今日用量、最近动态）按保护清单留在基准四段之后，不打断基准顺序。
 const OVERVIEW_SECTIONS = Object.freeze([
-  ['counters', '四类任务计数'],
+  ['counters', ''],
   ['projects', '项目任务进度'],
   ['metrics', '任务概览'],
   ['review', '接下来待复查'],
-  ['usage', '今日用量'],
   ['activity', '最近动态'],
 ]);
 
@@ -528,8 +528,6 @@ export function renderOverviewSections(refs, page, snapshot = null) {
       ]));
     }
   }
-  refs.usage.replaceChildren(node('p', { className: 'core-usage', text: page.usage || '用量未上报' }));
-  if (!page.ready && page.error) refs.usage.appendChild(node('p', { className: 'hint', text: page.error }));
   renderCollection(refs.activity, page.activity, item => node('div', { className: 'core-item' }, [
     node('strong', { text: item.title }),
     node('span', { className: 'core-meta', text: [item.statusLabel, item.at].filter(Boolean).join(' · ') }),
