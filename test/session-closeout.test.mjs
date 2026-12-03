@@ -1,7 +1,7 @@
 // 会话收口扫描器（无模型）：busy→idle 会话核查机器痕迹，事项 ID 去重，session.closeout 留审计 + 会话消息直达唤醒。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createServer } from 'node:http';
@@ -12,8 +12,10 @@ import { makeRepo, sh } from './helpers-git.mjs';
 import {
   CHECK_WINDOW_MS, CLOSEOUT_MARKER, CLOSEOUT_REPORT_MARKER, MAX_MESSAGE_CHARS, MAX_NUDGES, NUDGE_FILE, RENUDGE_INTERVAL_MS,
   buildCloseoutMessage, buildEscalationEvent, checkLedgerGaps, checkMergedWorktrees, checkUnpushedCommits,
+  pendingLedgerPrFor, readRemoteLedgerEntries, repoScope,
   closeoutItemId, createSessionCloseoutScanner, decideCloseoutAction, isCloseoutNudge, isCloseoutReport, trackSessionTransitions,
 } from '../src/session-closeout.mjs';
+import { STALL_EVENT_GRACE_MS, STALL_GRACE_MS, detectStall } from '../src/closeout-stall.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { HubSchedulingSessionAdapter } from '../src/hub-scheduling-session.mjs';
 import { buildSessionReplyNotification } from '../mobile/src/features/notifications/contract.mjs';
@@ -318,7 +320,7 @@ test('端到端：同一事项催 2 次仍未收口 → 投升级事件；已升
   const item = { kind: 'unpushed', key: 'main:abc', evidence: '分支 main 领先上游 1 个提交（origin/main），最新 abc1234 add a' };
   const f = fakeScanner({ collectItems: async () => [item] });
   await f.scanner.scan(); // 基线：只记忙闲，不催
-  f.setSessions([session()]); f.clock.t += 60_000;
+  f.setSessions([session({ kind: 'normal' })]); f.clock.t += 60_000;
   const r1 = await f.scanner.scan();
   assert.deepEqual(r1.woken, [SID]);
   assert.deepEqual(r1.escalated, []);
@@ -342,7 +344,7 @@ test('端到端：同一事项催 2 次仍未收口 → 投升级事件；已升
   // 计数落盘：重启（同一运行目录、同一批事项）后不重复催办、不重复升级。
   f.clock.t += 60_000;
   const again = createSessionCloseoutScanner({
-    root: f.root, now: () => f.clock.t, log: () => {}, listSessions: async () => [session()],
+    root: f.root, now: () => f.clock.t, log: () => {}, listSessions: async () => [session({ kind: 'normal' })],
     sendMessage: async (id, text) => f.sent.push({ id, text }), postEvent: async event => f.posted.push(event), collectItems: async () => [item],
   });
   const r5 = await again.scan();
@@ -466,4 +468,136 @@ test('CLI：控制台不可达只报错不崩，退出码 0（下轮重试）；
   const out = await promisify(execFile)(process.execPath, [SCRIPT, '--console', 'http://127.0.0.1:9'], { env: { ...process.env, AGENT_AUTOLOOP_HOME: home } });
   assert.match(out.stderr, /连不上控制台/);
   await assert.rejects(promisify(execFile)(process.execPath, [SCRIPT, '--console', 'http://example.com'], { env: { ...process.env, AGENT_AUTOLOOP_HOME: home } }), /127\.0\.0\.1/);
+});
+
+// ---- 收口噪声治理（2026-12-03 真实命中复盘）----
+const ledgerFile = 'docs/fix-ledger.jsonl';
+const ledgerRow = pr => JSON.stringify({ id: `fix-x-${pr}`, type: 'fix', title: `t${pr}`, source: { pr } });
+
+test('台账以 origin/main 为准：本地主检出落后、远端台账已有条目时不报缺', async () => {
+  const { project } = makeRepo();
+  mkdirSync(path.join(project, 'docs'), { recursive: true });
+  writeFileSync(path.join(project, ledgerFile), `${ledgerRow(1)}\n`);
+  sh(project, 'add', '-A'); sh(project, 'commit', '-qm', 'ledger'); sh(project, 'push', '-q', 'origin', 'main');
+  // 远端新增 #558 的条目，本地主检出没拉。
+  const other = path.join(path.dirname(project), 'other');
+  sh(path.dirname(project), 'clone', '-q', path.join(path.dirname(project), 'remote.git'), other);
+  writeFileSync(path.join(other, ledgerFile), `${ledgerRow(1)}\n${ledgerRow(558)}\n`);
+  sh(other, 'add', '-A'); sh(other, 'commit', '-qm', 'add 558'); sh(other, 'push', '-q', 'origin', 'main');
+  sh(project, 'fetch', '-q', 'origin');
+  const prs = [{ number: 558, title: 'qr', mergedAt: '2026-12-03T00:00:00Z', headRefName: 'x' }];
+  assert.equal(checkLedgerGaps({ cwd: project, mergedPrs: prs }).length, 1, '只看本地文件会误报');
+  const entries = await readRemoteLedgerEntries({ cwd: project });
+  assert.deepEqual(checkLedgerGaps({ cwd: project, mergedPrs: prs, entries }), [], '按 origin/main 求值不误报');
+  assert.equal(await readRemoteLedgerEntries({ cwd: '/nope' }), null, '读不到远端返回 null，退回本地文件');
+});
+
+test('补登 PR 已开未合并：该 PR 号的台账欠账暂不催，合并后仍缺才算', () => {
+  const prs = [{ number: 555, title: 'brand', mergedAt: '2026-12-03T00:00:00Z' }];
+  const open = [{ number: 566, title: 'chore(ledger): 补登 #555', headRefName: 'chore/ledger-555', body: '', files: [{ path: ledgerFile }] }];
+  assert.ok(pendingLedgerPrFor(555, open));
+  assert.equal(pendingLedgerPrFor(55, open), null, '号码按整数匹配，#55 不命中 #555');
+  assert.equal(pendingLedgerPrFor(555, [{ ...open[0], files: [{ path: 'src/a.mjs' }] }]), null, '没改台账文件的 PR 不算补登');
+  assert.deepEqual(checkLedgerGaps({ cwd: '/x', mergedPrs: prs, entries: [], openPrs: open }), []);
+  assert.equal(checkLedgerGaps({ cwd: '/x', mergedPrs: prs, entries: [], openPrs: [] }).length, 1);
+});
+
+test('未推送提交：分支已在 origin/main 里、或提交与回滚相抵消的不算欠账', async () => {
+  const { project } = makeRepo();
+  sh(project, 'checkout', '-qb', 'feat/old'); sh(project, 'push', '-q', 'origin', 'feat/old');
+  commit(project, 'old.txt');
+  sh(project, 'checkout', '-q', 'main'); sh(project, 'merge', '-q', '--ff-only', 'feat/old'); sh(project, 'push', '-q', 'origin', 'main');
+  assert.deepEqual(await checkUnpushedCommits({ cwd: project }), [], '同名远端分支旧，但内容已在 main 里');
+  sh(project, 'checkout', '-qb', 'feat/zero'); sh(project, 'push', '-q', 'origin', 'feat/zero');
+  commit(project, 'z.txt'); sh(project, 'revert', '--no-edit', 'HEAD');
+  assert.deepEqual(await checkUnpushedCommits({ cwd: project }), [], '提交 + 回滚净效果为零');
+  commit(project, 'real.txt');
+  assert.equal((await checkUnpushedCommits({ cwd: project })).length, 1, '有真实差异仍然报');
+});
+
+test('仓库归属：软链路径与真实路径得到同一 scope', async () => {
+  const { project, base } = makeRepo();
+  const link = path.join(base, 'link'); symlinkSync(project, link);
+  assert.equal(await repoScope({ cwd: link }), await repoScope({ cwd: project }));
+});
+
+test('调度会话：欠账只催 1 次，不二催也不升级', async () => {
+  const f = fakeScanner({ collectItems: async () => [{ kind: 'ledger', key: 'pr-9', evidence: 'PR #9 缺条目' }] });
+  await f.scanner.scan();
+  f.setSessions([session({ kind: 'scheduling' })]); f.clock.t += 60_000; await f.scanner.scan();
+  f.clock.t += RENUDGE_INTERVAL_MS; await f.scanner.scan();
+  f.clock.t += RENUDGE_INTERVAL_MS; const r = await f.scanner.scan();
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(r.escalated, []);
+  assert.equal(f.posted.filter(e => e.type === 'scheduling.message').length, 0);
+});
+
+test('升级前必须用 origin/main 复核过：未复核（verified:false）的事项不升级，复核后才升级', async () => {
+  let verified = false;
+  const f = fakeScanner({ collectItems: async () => [{ kind: 'unpushed', key: 'k', evidence: 'e', verified }] });
+  await f.scanner.scan();
+  f.setSessions([session({ kind: 'normal' })]); f.clock.t += 60_000; await f.scanner.scan();
+  f.clock.t += RENUDGE_INTERVAL_MS; await f.scanner.scan();
+  f.clock.t += RENUDGE_INTERVAL_MS; let r = await f.scanner.scan();
+  assert.deepEqual(r.escalated, [], '没复核成功不拿旧数据发卡');
+  verified = true; f.clock.t += 60_000;
+  r = await f.scanner.scan();
+  assert.deepEqual(r.escalated, [SID]);
+});
+
+// ---- 「太监」检测：承诺了下一步却停了 ----
+const stallView = (text, over = {}) => ({ status: 'idle', busy: false, pendingPermissions: [], queuedCount: 0, messages: [{ role: 'user', text: '继续', at: '2026-12-03T12:00:00Z' }, { role: 'agent', text, at: '2026-12-03T12:10:00Z' }], ...over });
+const LATER = min => Date.parse('2026-12-03T12:10:00Z') + min * 60_000;
+
+test('太监检测：承诺下一步、无决策请求、空闲超过宽限才算；证据带尾部原文', () => {
+  const view = stallView('已核对完。\n\n接下来我先读占位逻辑，然后合并 PR。');
+  assert.equal(detectStall(view, { now: LATER(1) }), null, '空闲不足宽限不催，别抢主人的话');
+  const hit = detectStall(view, { now: LATER(5) });
+  assert.equal(hit.kind, 'stall'); assert.equal(hit.once, true);
+  assert.match(hit.evidence, /接下来我先读占位逻辑/);
+  assert.equal(detectStall(view, { now: LATER(5) }).key, hit.key, '同一条回复同一个键');
+  assert.notEqual(detectStall(stallView('接下来我先读占位逻辑，然后合并 PR。 '), { now: LATER(5) }).key, hit.key);
+});
+
+test('太监检测：合法停点不催（等主人、等定时复查、忙、有待批权限、排队、gate=paused、末尾不是 agent）', () => {
+  const now = LATER(60);
+  const base = '接下来我会合并 PR。';
+  assert.equal(detectStall(stallView(`${base} 你确认后我再动手，回复「继续」即可。`), { now }), null, '请主人决策');
+  assert.equal(detectStall(stallView(`${base} 明早 10:00 自动复查结果。`), { now }), null, '按时间点复查');
+  assert.equal(detectStall(stallView(`${base}\n<!-- johari:v1 mode=standard phase=waiting gate=paused kb=skipped -->`), { now }), null, 'gate=paused');
+  assert.equal(detectStall(stallView(base, { busy: true, status: 'running' }), { now }), null);
+  assert.equal(detectStall(stallView(base, { pendingPermissions: [{ id: 'p' }] }), { now }), null);
+  assert.equal(detectStall(stallView(base, { queuedCount: 1 }), { now }), null);
+  const userLast = stallView(base); userLast.messages.push({ role: 'user', text: '好', at: '2026-12-03T12:11:00Z' });
+  assert.equal(detectStall(userLast, { now }), null, '主人刚回话，轮到 agent');
+  assert.equal(detectStall(stallView('已全部完成，结果如上。'), { now }), null, '没有承诺');
+});
+
+test('太监检测：「等通知」只在宽限内算合法，超时无动静按停摆；放弃太久的旧会话不追溯', () => {
+  const view = stallView('接下来我等审阅者回报结论，通过后我来合并。');
+  assert.equal(detectStall(view, { now: LATER(10) }), null, '30 分钟内通知可能还会来');
+  assert.ok(detectStall(view, { now: LATER(STALL_EVENT_GRACE_MS / 60_000 + 5) }), '超时仍没动静，是托词');
+  assert.equal(detectStall(view, { now: LATER(60 * 7) }), null, '超过 6 小时不追溯');
+  assert.ok(STALL_GRACE_MS < STALL_EVENT_GRACE_MS);
+});
+
+test('太监检测：上一条用户消息本身是收口催办时不再催（防催办与停摆互相触发）', () => {
+  const view = stallView('接下来我先读占位逻辑，然后合并 PR。');
+  view.messages[0] = { role: 'user', text: '【会话收口自检】本会话刚结束一轮……', at: '2026-12-03T12:00:00Z' };
+  assert.equal(detectStall(view, { now: LATER(5) }), null);
+});
+
+test('扫描：停摆会话被唤醒一次；同一次停顿不重复催；会话继续后再停是新的一次；不升级主人卡片', async () => {
+  const stalled = text => session({ kind: 'normal', messages: [{ role: 'user', text: '继续', at: '2026-12-02T09:20:00Z' }, { role: 'agent', text, at: '2026-12-02T09:30:00Z' }] });
+  const f = fakeScanner({ collectItems: async () => [] });
+  f.setSessions([stalled('接下来我合并 PR。')]); await f.scanner.scan();
+  f.clock.t += 5 * 60_000; await f.scanner.scan(); // 事先没有 busy→idle 也要能发现：停摆会话早就空闲
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /接下来要做/);
+  assert.match(f.sent[0].text, /以工具调用继续/);
+  f.clock.t += RENUDGE_INTERVAL_MS * 3; const r = await f.scanner.scan();
+  assert.equal(f.sent.length, 1, '同一次停顿只催一次');
+  assert.deepEqual(r.escalated, [], '停摆不升级主人卡片');
+  f.setSessions([stalled('下一步：我再查一遍台账。')]); f.clock.t += 5 * 60_000; await f.scanner.scan();
+  assert.equal(f.sent.length, 2, '新的停顿是新事项');
 });
