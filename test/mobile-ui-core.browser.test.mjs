@@ -132,7 +132,8 @@ test('浏览器：五页渲染真实字段，回答一条待办后列表更新�
   assert.match(metrics, /今日完成/);
   assert.match(metrics, /待调度处理/);
   assert.match(metrics, /开发核心页面/);
-  assert.match(await page.locator('[data-core-section="usage"]').innerText(), /\$0\.25/);
+  // 2026-12-03 #581：总览的「今日用量」区块已删除，今日费用只在顶部费用条出现一次。
+  assert.match(await page.locator('[data-overview-cost]').innerText(), /\$0\.25/);
   assert.match(await page.locator('[data-core-section="projects"]').innerText(), /移动控制台/);
 
   // 规则：真实名称、触发与状态；状态已知时动作按钮可用。
