@@ -651,6 +651,17 @@ export function mount(ctx) {
     }
   };
 
+  // 包一层会话读取：活跃会话响应成功时从副本里取 decisions，原响应原样交给 reader。
+  const withDecisionCapture = ({ fetchImpl }) => ({
+    fetchImpl: async (url, init) => {
+      const response = await fetchImpl(url, init);
+      try {
+        if (response?.ok && typeof response.clone === 'function' && new URL(String(url)).pathname === smodel?.SESSION_READ_PATHS?.[0]) captureDecisions(await response.clone().json());
+      } catch { /* 解析失败交给 reader 报错 */ }
+      return response;
+    },
+  });
+
   // design:decision-pick-option App 点决策卡：与网页同一 pickDecision，来源记 App；选后不可再改。
   async function pickDecision(session, decisionId, option, button) {
     if (!ctx.client?.origin) return;
@@ -1895,16 +1906,7 @@ export function mount(ctx) {
       reader = smodel.createSessionsReader({
         origin: ctx.client.origin,
         // 单请求 ≤8s：挂起的请求不再拖死首屏与在途闸；会话读取顺带取出决策卡（见 captureDecisions）。
-        fetchImpl: (() => {
-          const base = fetchWithTimeout(null);
-          return async (url, init) => {
-            const response = await base(url, init);
-            if (response?.ok && typeof response.clone === 'function' && new URL(String(url)).pathname === smodel.SESSION_READ_PATHS?.[0]) {
-              try { captureDecisions(await response.clone().json()); } catch { /* 解析失败交给 reader 报错 */ }
-            }
-            return response;
-          };
-        })(),
+        ...withDecisionCapture({ fetchImpl: fetchWithTimeout(null) }),
         getToken: () => ctx.client.tokenStore.get(),
         // 锁屏/解除授权后停止在途读取：壳状态翻转为不可展示主界面时，后续读取全部跳过。
         isActive: () => (typeof ctx.state?.canShowMain === 'function' ? ctx.state.canShowMain() : true),
