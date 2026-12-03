@@ -20,6 +20,8 @@ const loadNotifyModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
   : () => import('../src/features/notifications/index.mjs');
 const OPEN_SESSION_EVENT_NAME = 'autoloop:open-session';
+// 队列为空时「立即引导」不可用的提示（设计稿 ② E，与网页 public/views.mjs QUEUE_EMPTY_HINT 同文案）。
+export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
 
 export { loadViewModel };
 
@@ -313,14 +315,15 @@ export function mount(ctx) {
   const cardNoticeEl = node('p', { className: 'hint', attrs: { role: 'status', 'data-card-handled-notice': '', hidden: '' } });
   // 消息区：详情页 flex 列中唯一的滚动区（flex:1; min-height:0; overflow:auto），顶部与输入栏不随消息流滚走。
   const messageWindow = node('div', { className: 'sessions-message-window' });
-  // 运行状态行（app-run-status）：与网页「Agent 正在响应」同源同义——同一响应里的
-  // busy/status、turnStartedAt（已运行时长）、activity（工具调用带标题）。
+  // design:composer-status-line —— 状态行（设计稿 ② B，与网页同源同义）：只剩一行变化的小字
+  // （最近活动 + 已运行时长），无胶囊、无圆点、无「正在运行」字样；空闲整行隐藏。
+  // 字段同一响应里的 busy/status、turnStartedAt（已运行时长）、activity（工具调用带标题）。
   // 固定节点、只改文本：每秒轮询刷新时长（忙时 1 秒一拍），不重建按钮或消息。
-  // 点位沿用全局现成样式（.row 换行、.status-pill 圆角标签、.sessions-detail-meta 小字），窄屏自动折行。
-  const runStatusPill = node('span', { className: 'status-pill sessions-run-pill' });
-  const runStatusActivity = node('span', { className: 'sessions-detail-meta sessions-run-activity', attrs: { hidden: '' } });
-  const runStatusElapsed = node('span', { className: 'sessions-detail-meta sessions-run-elapsed', attrs: { hidden: '' } });
-  const runStatus = node('div', { className: 'row sessions-run-status', attrs: { role: 'status', 'data-run-status': 'idle', hidden: '' } }, [
+  // 「正在运行」只留给读屏（role=status 播报完整语义），视觉上不出现胶囊与字样。
+  const runStatusPill = node('span', { className: 'sessions-sr-only sessions-run-pill' });
+  const runStatusActivity = node('span', { className: 'sessions-run-activity', attrs: { hidden: '' } });
+  const runStatusElapsed = node('span', { className: 'sessions-run-elapsed', attrs: { hidden: '' } });
+  const runStatus = node('div', { className: 'sessions-run-status', attrs: { role: 'status', 'data-run-status': 'idle', hidden: '' } }, [
     runStatusPill, runStatusActivity, runStatusElapsed,
   ]);
   const backBottom = node('button', { type: 'button', className: 'sessions-back-bottom', text: '回到底部 ↓', attrs: { hidden: '' } });
@@ -334,26 +337,41 @@ export function mount(ctx) {
   const composerSend = node('button', { type: 'button', className: 'sessions-send send-btn', attrs: { disabled: '', 'aria-label': '发送' } }, [
     node('span', { attrs: { 'data-icon': 'send', 'aria-hidden': 'true' } }),
   ]);
-  const steerBtn = node('button', { type: 'button', className: 'sessions-steer-btn', text: '打断', attrs: { hidden: '', title: '打断当前轮并立即发送（steer）', 'aria-label': '打断当前轮并立即发送' } });
-  const sendMode = node('span', { className: 'sessions-send-mode', attrs: { hidden: '' } });
+  // 打断（设计稿 ② G/H，与网页同一套）：输入为空 = 纯停止；有内容 = 停止当前轮并立即发送。
+  const steerBtn = node('button', { type: 'button', className: 'sessions-steer-btn', text: '打断', attrs: { hidden: '', title: '输入为空：只停止当前轮；有内容：停止并立即发送', 'aria-label': '打断' } });
+  // 运行中发送键变「排队」（设计稿 ② B）：本轮结束后自动发送。
+  const sendQueueLabel = node('span', { className: 'sessions-send-label', text: '排队', attrs: { hidden: '' } });
+  composerSend.appendChild(sendQueueLabel);
+  // 运行中的发送口径说明只留给读屏，不再占一行可见文字（设计稿 ② B 只有状态小字一行）。
+  const sendMode = node('span', { className: 'sessions-send-mode sessions-sr-only', attrs: { hidden: '' } });
   const attachmentInput = node('input', { className: 'sessions-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: 'image/*,text/*,.md,.json,.mjs,.js,.ts,.css,.html,.csv,.yaml,.yml,.xml,.log,.pdf' } });
-  const attachBtn = node('button', { type: 'button', className: 'sessions-attach-btn', attrs: { 'aria-label': '添加附件', title: '添加文件或图片附件' } }, [
+  const attachBtn = node('button', { type: 'button', className: 'sessions-attach-btn', attrs: { 'aria-label': '添加附件', title: '可一次多选，单个文件不超过 5MB' } }, [
     node('span', { attrs: { 'data-icon': 'plus', 'aria-hidden': 'true' } }),
+    node('span', { className: 'sessions-attach-label', text: '添加附件' }),
   ]);
+  // 待发附件芯片在输入框内、工具行之上自动换行：多少个都完整显示，不被截断（设计稿 ② D）。
   const attachmentList = node('div', { className: 'sessions-attachments' });
-  // + 附件按钮与发送键同组放在输入框之后：窄屏下输入框优先占宽，+ 不再被挤到独占一行。
   // 输入框独占上一行，加号/语音/打断/发送固定在下方独立工具行：行高恒定，不随输入框增高漂移。
   const composerTools = node('div', { className: 'sessions-composer-tools' }, [attachBtn, micBtn, steerBtn, composerSend]);
   const composerRow = node('div', { className: 'sessions-composer' }, [
-    sendMode, composerInput, composerTools,
+    sendMode, composerInput, attachmentList, composerTools,
   ]);
+  // 打断成功的一行小字（设计稿 ② G「已停止当前轮」），几秒后自动隐去；失败走红色横幅。
+  const composerNote = node('p', { className: 'sessions-composer-note', attrs: { role: 'status', hidden: '' } });
+  let composerNoteTimer = null;
+  const flashComposerNote = text => {
+    composerNote.textContent = text;
+    composerNote.hidden = false;
+    if (composerNoteTimer) clearTimeout(composerNoteTimer);
+    composerNoteTimer = setTimeout(() => { composerNote.hidden = true; composerNote.textContent = ''; }, 3000);
+  };
   const queuePreview = node('div', { className: 'sessions-queue-preview', attrs: { hidden: '' } });
   const detailActions = node('div', { className: 'sessions-detail-actions' });
   const detailTop = node('div', { className: 'sessions-detail-top' }, [
     detailHero, detailActions, detailContext, sessionTools, infoPanel, queuePanel, pendingStrip, cardNoticeEl,
   ]);
   const detailView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'detail', hidden: '' } }, [
-    detailTop, messageWindow, backBottom, queuePreview, attachmentInput, attachmentList, composerRow,
+    detailTop, messageWindow, backBottom, queuePreview, attachmentInput, composerNote, composerRow,
   ]);
 
   const archiveBody = node('div', { className: 'sessions-archive-body' });
@@ -449,7 +467,18 @@ export function mount(ctx) {
   }
   window.addEventListener('resize', () => { fitDetail(); regrow(); });
 
-  const showView = name => {
+  // 页面栈与会话页子视图对齐：栈上最多一条会话页记录，代表当前子视图；回列表即全部出栈。
+  // 此前各入口各自 pushView、只有「‹ 会话列表」按钮 popView：新建会话提交、归档恢复、详情内再开会话（通知点开）
+  // 等路径回到列表时栈里残留记录，壳的下拉手势在 stack.depth > 0 时一律不武装——
+  // 会话列表从此下拉不刷新，只能杀 App（2026-12-03 主人真机反馈）。
+  const syncNavStack = (name, navId) => {
+    const hooks = ctx.hooks;
+    if (typeof hooks?.currentView !== 'function' || typeof hooks.popView !== 'function') return;
+    while (hooks.currentView()?.type === 'sessions') hooks.popView();
+    if (name !== 'list' && typeof hooks.pushView === 'function') hooks.pushView({ type: 'sessions', view: name, ...(navId ? { id: navId } : {}) });
+  };
+  const showView = (name, { navId = null } = {}) => {
+    syncNavStack(name, navId);
     state.view = name;
     if (name !== 'detail') stopDetailPolling();
     // 详情轮询只更新快照不重绘隐藏的列表；回到列表时按当前类型/搜索/项目筛选重建一次，不显示旧状态。
@@ -478,7 +507,6 @@ export function mount(ctx) {
   });
 
   const goList = () => {
-    if (typeof ctx.hooks?.popView === 'function' && state.view !== 'list') ctx.hooks.popView();
     showView('list');
     saveContext();
   };
@@ -810,12 +838,11 @@ export function mount(ctx) {
     state.permissionKey = (session.pendingPermissions || []).map(item => item.id).join(',');
     renderDetailActions();
     renderDetailMeta(session);
-    showView('detail');
+    showView('detail', { navId: session.id });
     renderQuestion();
     renderMessages();
     // 定位到底部必须发生在消息渲染之后：先滚后渲染会被新内容把位置顶回最上面。
     if (state.follow) scrollToBottom();
-    if (typeof ctx.hooks?.pushView === 'function') ctx.hooks.pushView({ type: 'sessions', view: 'detail', id: session.id });
     state.detailSessionId = session.id;
     syncActiveSession();
     startDetailPolling();
@@ -829,10 +856,13 @@ export function mount(ctx) {
     const queue = Array.isArray(session?.queue) ? session.queue : [];
     queueToggle.textContent = `排队消息 ${queue.length}`;
     queueToggle.setAttribute('aria-expanded', String(!queuePanel.hidden));
-    steerBtn.hidden = session?.busy !== true;
-    sendMode.hidden = session?.busy !== true;
-    sendMode.textContent = '当前正在执行：默认排队；点「打断」立即 steer，输入为空则仅停止';
-    composerSend.setAttribute('aria-label', session?.busy === true ? '排队发送' : '发送');
+    const busy = session?.busy === true;
+    steerBtn.hidden = !busy;
+    sendQueueLabel.hidden = !busy;
+    sendMode.hidden = !busy;
+    sendMode.textContent = '当前正在执行：默认排队；点「打断」停止当前轮，有内容会立即发送';
+    composerSend.classList.toggle('queue-mode', busy);
+    composerSend.setAttribute('aria-label', busy ? '排队' : '发送');
     queuePreview.hidden = queue.length === 0;
     queuePreview.replaceChildren(...queue.map(item => {
       const chip = node('button', { type: 'button', className: 'queue-chip', text: `${item.id} · ${item.text}`, attrs: { title: '打开队列管理' } });
@@ -860,8 +890,10 @@ export function mount(ctx) {
     runStatus.hidden = false;
     runStatus.setAttribute('data-run-status', 'busy');
     runStatusPill.textContent = view.label;
-    runStatusActivity.hidden = !view.activity;
-    runStatusActivity.textContent = view.activity;
+    // 活动与时长都缺失时只写「处理中…」，不显示「正在运行」字样（与网页 composerStatusText 同口径）
+    const activity = view.activity || (view.elapsedLabel ? '' : '处理中…');
+    runStatusActivity.hidden = !activity;
+    runStatusActivity.textContent = activity;
     // 工具调用是独立交互：带标题的活动来自服务端 activity（正在调用工具：<标题>），单独标记。
     runStatusActivity.classList.toggle('sessions-run-tool', view.isToolCall === true);
     runStatusElapsed.hidden = !view.elapsedLabel;
@@ -870,19 +902,28 @@ export function mount(ctx) {
 
   function renderQueuePanel(session) {
     const items = Array.isArray(session?.queue) ? session.queue : [];
-    // 正在编辑排队消息时不重建面板：详情轮询每轮都会走到这里，重建会销毁聚焦中的 textarea，
-    // 软键盘随之收起、输入内容丢失（App 端 2026-12-03 实测无法编辑）。编辑结束（失焦）后下一轮再刷新。
+    // design:composer-queue-edit-stable —— 正在编辑排队消息时不重建面板：详情轮询每轮都会走到这里，
+    // 重建会销毁聚焦中的 textarea，软键盘随之收起、输入内容丢失（App 端 2026-12-03 实测无法编辑）。
+    // 编辑结束（失焦）后下一轮再刷新。
     const editing = document.activeElement;
     if (editing && editing.classList?.contains('sessions-queue-input') && queuePanel.contains(editing)) return;
     queuePanel.replaceChildren();
     const clear =node('button', { type: 'button', className: 'sessions-queue-clear', text: '清空队列', attrs: { disabled: items.length ? '' : 'disabled' } });
     clear.disabled = items.length === 0;
     clear.addEventListener('click', () => { void runQueueAction('clearQueued', null); });
+    // design:composer-steer-now —— 队列头「立即引导」：引导第一条；队列为空时不可用并提示（设计稿 ② E，与网页同文案）。
+    const steerFirst = node('button', { type: 'button', className: 'sessions-queue-steer sessions-queue-steer-first', text: '立即引导', attrs: { 'aria-label': items.length ? '立即引导第一条排队消息' : '立即引导（队列为空）' } });
+    steerFirst.disabled = items.length === 0;
+    if (!items.length) steerFirst.title = QUEUE_EMPTY_HINT;
+    steerFirst.addEventListener('click', () => {
+      if (!items.length) { showBanner(QUEUE_EMPTY_HINT); return; }
+      void runQueueAction('steerQueued', items[0]);
+    });
     queuePanel.appendChild(node('div', { className: 'sessions-queue-head' }, [
-      node('strong', { text: `排队消息 · ${items.length}` }), clear,
+      node('strong', { text: `排队消息 · ${items.length}` }), steerFirst, clear,
     ]));
     if (!items.length) {
-      queuePanel.appendChild(node('p', { className: 'hint', text: '没有排队消息。忙碌时发送会默认加入队列。' }));
+      queuePanel.appendChild(node('p', { className: 'hint sessions-queue-empty', text: QUEUE_EMPTY_HINT }));
       return;
     }
     items.forEach((item, index) => {
@@ -912,7 +953,7 @@ export function mount(ctx) {
       const chip = node('span', { className: 'sessions-attachment-chip' });
       if (item.type.startsWith('image/')) chip.appendChild(node('img', { className: 'sessions-attachment-image', attrs: { alt: `预览 ${item.name}`, src: `data:${item.type};base64,${item.dataBase64}` } }));
       chip.appendChild(node('span', { text: `${item.name} · ${Math.ceil(item.size / 1024)}KB` }));
-      const remove = node('button', { type: 'button', text: '移除', attrs: { 'aria-label': `移除附件 ${item.name}` } });
+      const remove = node('button', { type: 'button', text: '✕', attrs: { 'aria-label': `移除附件 ${item.name}` } });
       remove.addEventListener('click', () => { pendingAttachments.splice(index, 1); renderAttachments(); });
       chip.appendChild(remove);
       return chip;
@@ -926,21 +967,22 @@ export function mount(ctx) {
       reader.readAsDataURL(file);
     });
   }
+  // design:composer-attach-multi —— 系统选择器一次多选、数量不设上限；单个 >5MB 只提示该文件，其余照常添加（与网页同口径）。
   attachmentInput.addEventListener('change', async () => {
-    try {
-      showBanner('');
-      const files = [...(attachmentInput.files || [])];
-      if (pendingAttachments.length + files.length > 4) throw new Error('最多添加 4 个附件');
-      for (const file of files) {
-        if (file.size > 5 * 1024 * 1024) throw new Error(`${file.name} 超过 5MB`);
-        pendingAttachments.push(await readAttachment(file));
-      }
-      attachmentInput.value = '';
-      renderAttachments();
-    } catch (error) {
-      attachmentInput.value = '';
-      showBanner(`添加附件失败：${error?.message || '请重试'}`);
+    showBanner('');
+    const files = [...(attachmentInput.files || [])];
+    attachmentInput.value = '';
+    const problems = [];
+    let total = pendingAttachments.reduce((sum, item) => sum + (item.size || 0), 0);
+    for (const file of files) {
+      if (file.size > 5 * 1024 * 1024) { problems.push(`${file.name} 超过 5MB，未添加；其他附件不受影响`); continue; }
+      // 合计上限与服务端 MAX_ATTACHMENT_TOTAL_BYTES 同口径（30MB）：只跳过让合计越界的这个文件。
+      if (total + file.size > 30 * 1024 * 1024) { problems.push(`${file.name} 加入后附件合计超过 30MB，未添加；其他附件不受影响`); continue; }
+      try { pendingAttachments.push(await readAttachment(file)); total += file.size; }
+      catch (error) { problems.push(`${error?.message || `无法读取附件 ${file.name}`}，未添加；其他附件不受影响`); }
     }
+    renderAttachments();
+    if (problems.length) showBanner(problems.join('；'));
   });
   attachBtn.addEventListener('click', () => { attachmentInput.click(); });
 
@@ -1023,6 +1065,8 @@ export function mount(ctx) {
     win: window, doc: document,
     onForeground: () => {
       if (state.view === 'detail' && state.detailSessionId) { startDetailPolling(); void refreshDetail({ force: true }); }
+      // 停在列表时回前台同样重取：后台期间网页端关闭/新建的会话立即对齐，不必再下拉。
+      else if (state.view === 'list' && !host.hidden) void load({ quiet: true });
     },
   });
 
@@ -1345,12 +1389,15 @@ export function mount(ctx) {
       showBanner(`发送失败：${error?.message || '请重试'}（原文已保留，点消息下方「重试」）`);
     }
   }
+  // design:composer-interrupt —— 与网页同一套（设计稿 ② G/H）：输入为空 = 纯停止（不上屏气泡）；
+  // 有内容 = 停止当前轮并立即发送（走 sendComposer(true) 乐观上屏）。失败显示红色横幅，输入保留。
   async function stopOnly() {
     // 空文本打断=纯停止：不上屏气泡，直接以空 text + interrupt:true 请求；失败给可见 banner。
     const sid = state.session.id;
     try {
       await write.sendMessage(sid, { text: '', interrupt: true });
       showBanner('');
+      flashComposerNote('已停止当前轮');
       ctx.hooks?.haptic?.tap?.();
       state.awaitingUntil = 0;
       setTimeout(() => { if (state.view === 'detail') void refreshDetail(); }, 300);
@@ -1367,13 +1414,15 @@ export function mount(ctx) {
       return Promise.resolve();
     }
     const localId = `local-${Date.now()}-${++localSeq}`;
-    outbox.set(localId, { text, interrupt, attachments: pendingAttachments });
+    // 打断带内容：服务端按 interrupt 只取文本，附件留在输入区不随打断丢失（与网页同口径）
+    const steering = interrupt === true;
+    outbox.set(localId, { text, interrupt, attachments: steering ? [] : pendingAttachments });
     state.messages.push(autogrow.optimisticMessage(text, localId));
     composerInput.value = '';
     composerInput.dispatchEvent(new Event('autoloop-autogrow'));
     state.drafts.composer = '';
     state.follow = true;
-    pendingAttachments = [];
+    if (!steering) pendingAttachments = [];
     renderAttachments();
     updateSend();
     saveContext();
@@ -1413,8 +1462,7 @@ export function mount(ctx) {
       archiveBody.appendChild(box);
     }
     archiveRestore.hidden = Boolean(detail.empty);
-    showView('archive');
-    if (typeof ctx.hooks?.pushView === 'function') ctx.hooks.pushView({ type: 'sessions', view: 'archive', id: record.id });
+    showView('archive', { navId: record.id });
   }
   archiveBack.addEventListener('click', goList);
   archiveRestore.addEventListener('click', () => { void restoreArchive(state.archiveRecord, archiveRestore); });
@@ -1640,7 +1688,6 @@ export function mount(ctx) {
     renderNewForm();
     // 平台清单每次进入新建页刷新一次；读取失败保留「默认平台」，不阻断创建。
     if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; renderNewForm(); }).catch(() => {});
-    if (typeof ctx.hooks?.pushView === 'function') ctx.hooks.pushView({ type: 'sessions', view: 'new' });
   });
   searchInput.addEventListener('input', event => {
     state.query = event.target.value;

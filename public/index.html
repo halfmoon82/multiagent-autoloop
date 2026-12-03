@@ -4,15 +4,23 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>Autoloop 控制台</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%228%22 fill=%22%23157a65%22/%3E%3Ctext x=%2216%22 y=%2222%22 text-anchor=%22middle%22 font-family=%22Arial%22 font-size=%2218%22 font-weight=%22700%22 fill=%22white%22%3EA%3C/text%3E%3C/svg%3E">
+  <title>NoMoTo</title>
+  <link rel="icon" href="/mobile/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/dag.css">
   <link rel="stylesheet" href="/archive.css">
+  <link rel="stylesheet" href="/brand.css">
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="#overview" aria-label="Autoloop 控制台首页"><span class="brand-mark" aria-hidden="true">A</span><span class="brand-text">Autoloop <strong>控制台</strong></span></a>
+    <!-- design:brand-name-nomoto 顶栏品牌名 NoMoTo + 原图标 -->
+    <a class="brand" href="#overview" aria-label="NoMoTo 首页"><img class="brand-mark" src="/mobile/icon.svg" alt="" aria-hidden="true" width="34" height="34"><span class="brand-text"><strong>NoMoTo</strong></span></a>
+    <span class="brand-credit">
+      <!-- design:brand-powered-by-link 点字样新窗口打开项目仓库（纯链接，不调 GitHub 接口） -->
+      <a class="brand-powered" href="https://github.com/halfmoon82/multiagent-autoloop" target="_blank" rel="noopener noreferrer">powered by halfmoon82</a>
+      <!-- design:brand-star-link 空心星标：同一仓库页，由使用者登录 GitHub 后自己点 Star；不持凭据、不显示星数 -->
+      <a class="brand-star" href="https://github.com/halfmoon82/multiagent-autoloop" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 上给项目加星（新窗口）" title="在 GitHub 上给项目加星">☆</a>
+    </span>
     <div class="header-actions"><label class="project-filter">项目 <select id="project-filter" aria-label="按项目筛选"></select></label><button id="new-project-entry" class="icon-button project-create-entry" type="button" aria-label="新建项目" title="新建项目">＋</button><button id="clear-project-filter" class="text-button" type="button" hidden>全部</button><span id="connection" class="connection" role="status"><span class="dot"></span>正在连接</span><button class="button secondary device-entry" data-go="devices" type="button" aria-label="设备授权"><span class="device-entry-text">设备授权</span><span id="device-count" class="count" hidden>0</span></button><button id="refresh" class="button secondary" type="button">刷新</button></div>
   </header>
   <nav class="navigation" aria-label="控制台工作区">

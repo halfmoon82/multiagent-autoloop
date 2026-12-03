@@ -55,4 +55,7 @@ test('browser album: real synthetic image, unrelated codes and multiple binding 
   assert.deepEqual(decodeAlbumFrame(image(['unrelated', payload])), { text: payload });
   assert.deepEqual(decodeAlbumFrame(image([payload, 'b'.repeat(64)])), { error: 'AMBIGUOUS' });
   assert.deepEqual(decodeAlbumFrame(image(['unrelated'])), { error: 'INVALID_BIND' });
+  const newPayload = `https://console.example.com:8443/mobile/#bind=${'a'.repeat(64)}`;
+  assert.deepEqual(decodeAlbumFrame(image([newPayload])), { text: newPayload });
+  assert.deepEqual(decodeAlbumFrame(image([newPayload, payload])), { error: 'AMBIGUOUS' });
 });

@@ -54,7 +54,7 @@ test('页面接线：工具行独立、自适应轮询、乐观上屏、隐藏�
   const js = read('mobile/app/www/pages/sessions.mjs');
   const css = read('mobile/app/www/pages/sessions.css');
   assert.match(js, /sessions-composer-tools/);
-  assert.match(js, /\[composerInput, composerTools\]|sendMode, composerInput, composerTools/);
+  assert.match(js, /sendMode, composerInput, attachmentList, composerTools/, '输入框 → 附件芯片 → 工具行（设计稿 ② D）');
   assert.doesNotMatch(js, /setInterval\(\(\) => \{\s*if \(state\.view === 'detail'/, '不再写死 5 秒 setInterval');
   assert.match(js, /buildComposerView/); assert.match(js, /visibilitychange/);
   assert.match(js, /optimisticMessage/); assert.match(js, /sessions-retry/);
@@ -108,4 +108,137 @@ test('接线：会话输入框 Enter 处理器空输入守卫——与发送按�
   assert.ok(guardIdx > -1, 'Enter 处理器缺空输入守卫（canSend/trim 判空）——合成 Enter 会误弹「请先输入消息内容」');
   assert.ok(guardIdx < sendIdx, '空输入守卫必须先于 sendComposer(false)');
   assert.match(body, /return/, '空输入守卫必须是早退（静默无操作），不得落到错误横幅');
+});
+
+// ---- session-composer（设计稿 ②，App 与网页同一套）：真实页面验收 ----
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { chromium } from '@playwright/test';
+import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { fakeHub, json, listen, close } from './helpers.mjs';
+
+const browserSkip = (() => {
+  try { return existsSync(chromium.executablePath()) ? false : '未安装 Playwright Chromium，跳过浏览器回归'; }
+  catch { return '无法探测 Playwright Chromium，跳过浏览器回归'; }
+})();
+
+async function openAppSession(t, record, sessionsImpl = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), 'mobile-composer-'));
+  const rulesFile = path.join(root, 'rules.json'); writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+  const calls = [];
+  const sync = () => { record.queued = record.queue; record.queuedCount = record.queue.length; };
+  const sessions = {
+    async list() { return [structuredClone(record)]; },
+    async listArchived() { return []; },
+    async send(id, text, opts) { calls.push(['send', text, opts]); return record; },
+    async steerQueued(id, itemId) { calls.push(['steerQueued', itemId]); record.queue = record.queue.filter(item => item.id !== itemId); sync(); return record; },
+    ...sessionsImpl(calls, sync),
+  };
+  const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards: [], lines: [], spending: {} } : { ok: true }));
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'secret', host: '127.0.0.1', root, rulesFile, deviceAuth, projectRoots: [] }, sessions);
+  const url = await listen(server);
+  const browser = await chromium.launch({ headless: true });
+  t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
+  const page = await browser.newPage({ viewport: { width: 402, height: 874 } });
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(() => { let stored = null; window.AutoloopSecureStorage = { async get() { return stored; }, async set(v) { stored = v; }, async remove() { stored = null; } }; window.AutoloopBiometric = { async verify() { return true; } }; });
+  await page.goto(`${url}/mobile/`);
+  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-submit').click();
+  await page.locator('#unlock').click();
+  await page.locator('[data-tab="sessions"]').click();
+  await page.locator('.sessions-item').click();
+  await page.locator('.sessions-composer-input').waitFor({ state: 'visible' });
+  return { page, calls, errors };
+}
+
+const baseRecord = over => ({
+  id: 's1', sessionId: 's1', kind: 'normal', title: '对话框验收', project: '/work/p', status: 'idle', statusText: '待命', agent: 'Codex', model: 'GPT', prompt: 'x',
+  messages: [{ role: 'agent', text: '好的，我先读代码。', at: '2026-12-03T00:00:00Z' }], queue: [], queued: [], queuedCount: 0, liveText: '', busy: false,
+  createdAt: '2026-12-03T00:00:00Z', updatedAt: '2026-12-03T00:00:00Z', ...over,
+});
+
+test('App 浏览器：一次多选 5 个附件全部显示不截断，超 5MB 只提示该文件（attach-multi / file-too-large）', { skip: browserSkip }, async t => {
+  const { page, calls, errors } = await openAppSession(t, baseRecord(), () => ({}));
+  assert.equal(await page.locator('.sessions-attach-btn').getAttribute('aria-label'), '添加附件');
+  const files = [1, 2, 3, 4, 5].map(i => ({ name: `附件${i}.jpg`, mimeType: 'image/jpeg', buffer: Buffer.from([i, i, i]) }));
+  await page.locator('.sessions-attachment-input').setInputFiles(files);
+  await page.waitForFunction(() => document.querySelectorAll('.sessions-attachment-chip').length === 5);
+  const layout = await page.evaluate(() => {
+    const box = document.querySelector('.sessions-attachments').getBoundingClientRect();
+    return [...document.querySelectorAll('.sessions-attachment-chip')].map(chip => {
+      const r = chip.getBoundingClientRect(); const label = chip.querySelector('span');
+      return { inside: r.left >= box.left - 1 && r.right <= box.right + 1 && r.right <= innerWidth, full: label.scrollWidth <= label.clientWidth + 1, visible: r.width > 0 && r.height > 0 };
+    });
+  });
+  assert.equal(layout.length, 5, '5 个附件都在（无数量上限）');
+  assert.ok(layout.every(item => item.inside && item.full && item.visible), `5 个附件芯片都完整可见、不被截断：${JSON.stringify(layout)}`);
+  // 超限：单个 >5MB 只提示该文件，已选附件不受影响
+  await page.locator('.sessions-attachment-input').setInputFiles([{ name: 'photo.jpg', mimeType: 'image/jpeg', buffer: Buffer.alloc(5 * 1024 * 1024 + 1, 1) }, { name: '附件6.jpg', mimeType: 'image/jpeg', buffer: Buffer.from([6]) }]);
+  await page.waitForFunction(() => document.querySelectorAll('.sessions-attachment-chip').length === 6);
+  const banner = await page.evaluate(() => { const node = document.querySelector('.sessions-banner'); return { text: node.textContent, color: getComputedStyle(node).color }; });
+  assert.match(banner.text, /photo\.jpg 超过 5MB，未添加；其他附件不受影响/);
+  const [r, g, b] = banner.color.match(/\d+/g).map(Number);
+  assert.ok(r > 120 && r > g + 40 && r > b + 40, `超限提示必须是红色（实测 rgb(${r}, ${g}, ${b})）`);
+  await page.locator('.sessions-composer-input').fill('看这些图');
+  await page.locator('.sessions-send').click();
+  await page.waitForFunction(() => document.querySelectorAll('.sessions-attachment-chip').length === 0);
+  assert.equal(calls.at(-1)[2].attachments.length, 6, '6 个附件全部随消息上送');
+  assert.deepEqual(errors, []);
+});
+
+test('App 浏览器：运行中状态行只剩一行小字，打断两用，队列为空时立即引导禁用并提示', { skip: browserSkip }, async t => {
+  const record = baseRecord({ status: 'running', statusText: '运行中', busy: true, turnStartedAt: new Date(Date.now() - 42000).toISOString(), activity: '正在调用工具：Read' });
+  const { page, calls, errors } = await openAppSession(t, record, () => ({}));
+  await page.locator('.sessions-steer-btn').waitFor({ state: 'visible' });
+  // 状态行：一行小字，无胶囊、无圆点、看不到「正在运行」
+  const line = await page.evaluate(() => {
+    const row = document.querySelector('.sessions-run-status');
+    const r = row.getBoundingClientRect();
+    // 可见文字：排除只给读屏的 1px 裁剪节点
+    const visible = [...row.children].filter(child => !child.hidden && child.getBoundingClientRect().width > 1).map(child => child.textContent).join(' ');
+    return { text: visible, height: r.height, lineHeight: parseFloat(getComputedStyle(row).fontSize) * 2.2, pills: row.querySelectorAll('.status-pill, .working-dot').length, radius: getComputedStyle(row).borderRadius };
+  });
+  assert.match(line.text, /正在调用工具：Read/);
+  assert.match(line.text, /已运行 00:4\d/);
+  assert.doesNotMatch(line.text, /正在运行/, '可见文字不出现「正在运行」');
+  assert.equal(line.pills, 0, '无胶囊、无圆点');
+  assert.ok(line.height <= line.lineHeight, `只占一行（${line.height}px）`);
+  // 发送键变「排队」
+  assert.equal(await page.locator('.sessions-send').getAttribute('aria-label'), '排队');
+  // 队列为空：立即引导禁用 + 提示
+  await page.locator('.sessions-queue-toggle').click();
+  const steerFirst = page.locator('.sessions-queue-steer-first');
+  assert.equal(await steerFirst.isDisabled(), true, '队列为空时立即引导不可用');
+  assert.match(await page.locator('.sessions-queue-panel').innerText(), /队列里没有消息，无需引导/);
+  // 打断（输入为空）= 纯停止：不上屏
+  const before = await page.locator('.sessions-message').count();
+  await page.locator('.sessions-steer-btn').click();
+  await page.waitForFunction(() => /已停止当前轮/.test(document.querySelector('.sessions-composer-note')?.textContent || ''));
+  assert.deepEqual(calls.at(-1), ['send', '', { interrupt: true }]);
+  assert.equal(await page.locator('.sessions-message').count(), before, '纯停止不上屏气泡');
+  // 打断（有内容）= 停止并立即发送，消息立刻上屏
+  await page.locator('.sessions-composer-input').fill('换个思路');
+  await page.locator('.sessions-steer-btn').click();
+  await page.waitForFunction(() => document.querySelector('.sessions-composer-input').value === '');
+  assert.deepEqual(calls.at(-1), ['send', '换个思路', { interrupt: true }]);
+  assert.match(await page.locator('.sessions-message-window').innerText(), /换个思路/);
+  assert.deepEqual(errors, []);
+});
+
+test('App 浏览器：打断失败显示红色提示并保留输入，不静默失败', { skip: browserSkip }, async t => {
+  const record = baseRecord({ status: 'running', statusText: '运行中', busy: true, turnStartedAt: new Date().toISOString() });
+  const { page, errors } = await openAppSession(t, record, () => ({ async send() { const error = new Error('会话初始化中，请稍候再试'); error.status = 409; throw error; } }));
+  await page.locator('.sessions-steer-btn').waitFor({ state: 'visible' });
+  await page.locator('.sessions-steer-btn').click();
+  await page.locator('.sessions-banner').waitFor({ state: 'visible' });
+  assert.match(await page.locator('.sessions-banner').innerText(), /停止失败/);
+  await page.locator('.sessions-composer-input').fill('换个思路');
+  await page.locator('.sessions-steer-btn').click();
+  await page.waitForFunction(() => /发送失败/.test(document.querySelector('.sessions-banner')?.textContent || ''));
+  assert.match(await page.locator('.sessions-message-window').innerText(), /换个思路/, '失败的消息保留原文（可重试）');
+  assert.equal(await page.locator('.sessions-retry').filter({ hasText: '重试' }).count() >= 1, true);
+  assert.deepEqual(errors, []);
 });

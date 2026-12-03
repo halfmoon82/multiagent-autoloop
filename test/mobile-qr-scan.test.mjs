@@ -124,8 +124,13 @@ test('scanFrame：非 NoMoTo 载荷抛 INVALID_BIND，提示不含二维码原�
     && error.code === 'INVALID_BIND'
     // 与 shell.mjs 的固定安全提示逐字相等，等价于不回显任何二维码原文（含 URL 与其中的 token）。
     // 用全等而非 includes 子串判断，避免被误判为「URL 子串白名单校验」。
-    && error.message === '请粘贴完整的绑定二维码内容（autoloop://bind?token=…）'
+    && error.message === '请粘贴完整的绑定二维码内容'
   ));
+});
+
+test('scanFrame：带 HTTPS origin/端口的新码真实图像经独立解码后通过共享校验', () => {
+  const text = `https://console.example.com:8443/mobile/#bind=${token('a')}`;
+  assert.deepEqual(scanFrame(renderQrImage(text)), { text, token: token('a') });
 });
 
 test('scanFrame：空帧返回 null，等下一帧', () => {

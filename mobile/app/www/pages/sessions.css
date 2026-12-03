@@ -274,14 +274,15 @@
 .sessions-queue-actions button { flex: 1 1 4.2rem; min-height: 36px; margin: 0; padding: 0.3rem 0.45rem; font-size: 0.66rem; }
 .sessions-queue-actions .sessions-queue-steer { background: var(--brand); color: #fff; border-color: var(--brand); }
 .sessions-composer-wrap { flex: none; }
-.sessions-send-mode { display: block; margin: 0.25rem 0 0.2rem; color: var(--secondary); font-size: 0.64rem; }
 .sessions-steer-btn { flex: none; min-height: 2.75rem; margin: 0; padding: 0.45rem 0.6rem; border-color: var(--brand-ink); color: var(--brand-ink); font-size: 0.7rem; }
 .queue-chip { min-height: 30px; margin: 0; padding: 0.25rem 0.55rem; border: 0; border-radius: 999px; background: var(--mint); color: var(--brand-ink); font-size: 0.64rem; white-space: nowrap; }
 .sessions-back-bottom { position: absolute; right: 0.35rem; bottom: 5.5rem; z-index: 3; margin: 0; box-shadow: 0 2px 8px rgba(15,61,46,0.14); }
 
 /* 真实附件选择与预览。 */
-.sessions-attach-btn { flex: none; display: grid; place-items: center; width: 2.75rem; min-height: 2.75rem; margin: 0; padding: 0.6rem; border: 0; border-radius: 50%; background: transparent; color: var(--ink-soft); }
+.sessions-attach-btn { flex: none; display: inline-flex; align-items: center; gap: 0.2rem; min-height: 2.75rem; margin: 0; padding: 0.4rem 0.55rem; border: 0; border-radius: 999px; background: transparent; color: var(--ink-soft); font-size: 0.7rem; white-space: nowrap; }
+/* 待发附件：在输入框与工具行之间自动换行，多少个都完整可见（设计稿 ② D，不横向截断） */
 .sessions-attachments { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.sessions-attachments:empty { display: none; }
 .sessions-attachment-chip { display: inline-flex; align-items: center; gap: 0.3rem; max-width: 100%; padding: 0.25rem 0.4rem; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--secondary); font-size: 0.64rem; }
 .sessions-attachment-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sessions-attachment-chip button { min-height: 28px; margin: 0; padding: 0.1rem 0.25rem; border: 0; background: transparent; color: var(--brand); font-size: 0.62rem; }
@@ -337,3 +338,19 @@
 .project-create-check { display: flex; gap: 0.5rem; align-items: center; font-size: 0.85rem; font-weight: 600; }
 .project-create-deploy { margin: 0.6rem 0 0 1.4rem; padding-left: 0.7rem; border-left: 2px solid var(--line, #dde4e0); }
 .project-create-deploy[hidden] { display: none; }
+
+/* 会话对话框（设计稿 ② session-composer，与网页同一套）：状态行一行小字，无胶囊无圆点；空闲整行隐藏。 */
+.sessions-run-status { display: flex; gap: 0.4rem; align-items: baseline; padding: 0.2rem 0.15rem; color: var(--secondary); font-size: 0.66rem; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
+.sessions-run-status[hidden] { display: none; }
+.sessions-run-activity { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.sessions-run-elapsed { flex: none; color: var(--tertiary); }
+.sessions-composer-note { margin: 0.2rem 0.15rem; color: var(--secondary); font-size: 0.66rem; }
+.sessions-composer-note[hidden] { display: none; }
+/* 运行中发送键变「排队」：图标换成文字胶囊按钮 */
+.sessions-send-label[hidden] { display: none; }
+.sessions-send.send-btn.queue-mode { width: auto; padding: 0.45rem 0.8rem; border-radius: 999px; font-size: 0.72rem; }
+.sessions-send.send-btn.queue-mode [data-icon] { display: none; }
+.sessions-queue-head .sessions-queue-steer-first { min-height: 34px; margin: 0 0 0 auto; padding: 0.3rem 0.55rem; font-size: 0.66rem; background: var(--brand); color: #fff; border-color: var(--brand); }
+.sessions-queue-head .sessions-queue-steer-first:disabled { background: #d8dfda; color: #89958f; border-color: #d8dfda; }
+/* 只给读屏的文字：不占位、不可见 */
+.sessions-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }

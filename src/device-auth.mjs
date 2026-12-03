@@ -122,7 +122,17 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
 
   return {
     // 一次性二维码：只返回一次明文令牌，台账里只有哈希；绑定后作废并写审计。
-    createBinding(source = 'admin') {
+    createBinding(source = 'admin', { origin = null } = {}) {
+      let base = null;
+      if (origin !== null) {
+        try {
+          const url = new URL(origin);
+          const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+          if ((url.protocol !== 'https:' && !(local && url.protocol === 'http:')) || url.username || url.password ||
+            (origin !== url.origin && origin !== `${url.origin}/`)) throw new Error();
+          base = url.origin;
+        } catch { throw new DeviceAuthError(400, '绑定二维码的控制台地址无效', 'INVALID_ORIGIN'); }
+      }
       const token = random(32).toString('hex');
       const createdAt = stamp();
       const expiresAt = new Date(Date.parse(createdAt) + ttlMs).toISOString();
@@ -132,7 +142,7 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
       record('qr.create', { bindingId: binding.id }, source);
       flush();
       // 返回 bindingId 供网页在审计里识别这张码是否已被设备端消费；凭证明文只在此刻出现一次。
-      return { token, qrPayload: `autoloop://bind?token=${token}`, bindingId: binding.id, createdAt, expiresAt };
+      return { token, qrPayload: base ? `${base}/mobile/#bind=${token}` : `autoloop://bind?token=${token}`, bindingId: binding.id, createdAt, expiresAt };
     },
 
     bindDevice({ token, name, platform } = {}, source = 'device') {

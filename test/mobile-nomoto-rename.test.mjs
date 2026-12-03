@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseBindPayload } from '../mobile/app/www/shell.mjs';
 
 const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'mobile', 'app');
 const read = rel => readFileSync(path.join(APP_DIR, rel), 'utf8');
@@ -44,6 +45,7 @@ test('文案以外的行为零变化：appId、绑定协议与固定 API 清单�
   const config = JSON.parse(read('capacitor.config.json'));
   assert.equal(config.server?.androidScheme, 'https');
   const shell = read('www/shell.mjs');
-  assert.match(shell, /autoloop:\/\/bind/, '设备绑定协议不得改动');
+  const token = 'a'.repeat(64);
+  assert.equal(parseBindPayload(`autoloop://bind?token=${token}`), token, '旧版设备绑定协议保持兼容');
   assert.match(shell, /MOBILE_API_KEYS/, '固定 API 清单不得改动');
 });

@@ -95,10 +95,27 @@ export function renderSessionAttachmentChips(sessionId, items = []) {
       preview.style.borderRadius = '4px';
       chip.append(preview);
     }
-    const remove = queueOp('移除', 'session-attachment-remove', `${sessionId}:${index}`, `移除附件 ${item.name}`);
+    const remove = queueOp('✕', 'session-attachment-remove', `${sessionId}:${index}`, `移除附件 ${item.name}`);
     chip.append(el('span', '', `${item.name} · ${Math.ceil(item.size / 1024)}KB`), remove);
     return chip;
   });
+}
+// 队列为空时「立即引导」不可用的就地提示（设计稿 ② E，与 App 同文案）。
+export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
+// 状态行文字（设计稿 ② B，与 App buildRunStatus 同源字段）：最近活动 + 已运行时长；空闲返回空串（整行隐藏）。
+export function composerStatusText(session, now = Date.now()) {
+  if (!session || !(session.busy === true || session.turnStartedAt)) return '';
+  const activity = String(session.activity || '').trim();
+  const elapsed = session.turnStartedAt ? formatElapsed(session.turnStartedAt, now) : '';
+  const text = [activity, elapsed ? `已运行 ${elapsed}` : ''].filter(Boolean).join(' · ');
+  return text || '处理中…';
+}
+// 状态行节点：可见部分只有变化的小字；「Agent 正在响应」只给读屏（与 App 的读屏标签同做法），视觉上不出现。
+export function renderComposerStatusLine(text) {
+  const line = el('div', 'composer-status-line agent-working');
+  line.setAttribute('role', 'status');
+  line.append(el('span', 'sr-only', 'Agent 正在响应 · '), el('span', 'composer-status-text', text));
+  return line;
 }
 function queueOp(text, action, id, ariaLabel) {
   const node = el('button', 'queue-op', text);
@@ -260,33 +277,36 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     log.append(streaming);
   }
   if (!(session.messages || []).length && !session.liveText && !pending.length) log.append(el('div', 'empty', session.busy ? 'Agent 正在处理首轮分析…' : '还没有对话，发一条消息开始。'));
-  // 「Agent 正在响应」：本轮进行中常驻一行（脉动点 + 最近活动 + 已运行时长），让用户确认没有卡死。
-  if (!closed && (session.turnStartedAt || session.busy)) {
-    const elapsed = formatElapsed(session.turnStartedAt);
-    const working = el('div', 'agent-working');
-    working.setAttribute('role', 'status');
-    working.append(el('span', 'working-dot'), el('span', 'working-text', `Agent 正在响应${session.activity ? ` · ${session.activity}` : ''}`), ...(elapsed ? [el('span', 'working-elapsed', `已运行 ${elapsed}`)] : []));
-    log.append(working);
-  }
+
   card.append(log);
+  // 状态行（设计稿 ② B，与 App 同源同义）：只剩一行变化的小字（最近活动 + 已运行时长），无胶囊、无圆点、无「正在运行」字样；空闲整行不渲染。
+  const statusText = closed ? '' : composerStatusText(session);
+  if (statusText) card.append(renderComposerStatusLine(statusText));
 
   if (!closed) {
     const form = el('form', 'session-message');
     form.dataset.action = 'session-message'; form.dataset.id = session.id;
-    // 排队消息与输入框一体（与 Codex 原生一致：芯片排在输入框上方，头部提供整批清空）
-    if (session.queued?.length) {
+    // 排队消息与输入框一体：运行中或有排队时显示队列头；队列为空时「立即引导」不可用并就地提示（设计稿 ② C/E）
+    const queued = session.queued || [];
+    if (queued.length || session.busy) {
       const queueList = el('div', 'queue-list');
       const queueHead = el('div', 'queue-head');
-      queueHead.append(el('span', 'queue-head-label', `排队中的消息 ${session.queued.length}`));
-      queueHead.append(queueOp('清空队列', 'queue-clear', session.id, null));
+      queueHead.append(el('span', 'queue-head-label', `排队消息 · ${queued.length}`));
+      const steerFirst = queueOp('立即引导', 'queue-steer-first', session.id, queued.length ? `立即引导第一条排队消息 ${queued[0].text}` : '立即引导（队列为空）');
+      steerFirst.classList.add('queue-steer-now');
+      steerFirst.disabled = !queued.length;
+      if (!queued.length) steerFirst.title = QUEUE_EMPTY_HINT;
+      queueHead.append(steerFirst);
+      if (queued.length) queueHead.append(queueOp('清空队列', 'queue-clear', session.id, null));
       queueList.append(queueHead);
+      if (!queued.length) queueList.append(el('div', 'queue-empty-hint', QUEUE_EMPTY_HINT));
       queueList.setAttribute('aria-label', '排队中的消息');
-      for (const item of session.queued) {
+      for (const item of queued) {
         const row = el('div', 'queue-item');
         if (queueEditing && queueEditing.sessionId === session.id && queueEditing.itemId === item.id) {
           row.classList.add('queue-item-editing'); // 编辑态：编辑器横向展开，高度封顶 3 行（主人定的交互口径）
           const editor = el('textarea', 'queue-editor');
-          editor.value = item.text;
+          editor.value = typeof queueEditing.draft === 'string' ? queueEditing.draft : item.text;
           editor.rows = 2;
           editor.dataset.autogrow = '';
           editor.dataset.autogrowMax = '76'; // 高度最多 3 行：横向展开阅读，纵向符合阅读习惯
@@ -304,10 +324,13 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
           chip.dataset.id = `${session.id}:${item.id}`;
           chip.title = '立即发送这条（steer in：注入当前轮，agent 马上看到）';
           const ops = el('span', 'queue-ops');
+          const steerNow = queueOp('立即引导', 'queue-steer', `${session.id}:${item.id}`, `立即引导排队消息 ${item.text}`);
+          steerNow.classList.add('queue-steer-now');
           ops.append(
             queueOp('编辑', 'queue-edit', `${session.id}:${item.id}`, `编辑排队消息 ${item.text}`),
             queueOp('↑', 'queue-move', `${session.id}:${item.id}:up`, `上移排队消息 ${item.text}`),
             queueOp('↓', 'queue-move', `${session.id}:${item.id}:down`, `下移排队消息 ${item.text}`),
+            steerNow,
           );
           const remove = el('button', 'queue-op queue-remove', '×');
           remove.type = 'button';
@@ -322,13 +345,12 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
       }
       form.append(queueList);
     }
-    // 附件上传（对齐 App composer：多选、图片预览、待发清单可移除；限制口径一致，服务端为唯一权威）。
-    // 独立一行放在输入表单上方（block 流，artifactsPanel 同款），不动表单自身的 flex 行布局。
-    const attachmentBar = el('div', 'session-attachments-bar');
-    attachmentBar.append(button('添加附件', 'session-attach', session.id, 'secondary'));
+    // 输入框 → 待发附件芯片（自动换行，多少个都完整显示）→ 工具行「＋ 添加附件 … 打断 发送/排队」（设计稿 ② A–D，与 App 同一套）。
+    const input = el('textarea'); input.name = 'message'; input.rows = 1; input.dataset.autogrow = ''; input.value = draft;
+    input.placeholder = session.busy ? '排队跟进：本轮结束后自动发送；点「打断」停止当前轮，有内容会立即发送' : '继续指挥这次会话，例如：现在重点看哪一项？回车发送，Alt/Shift+回车换行';
+    input.setAttribute('aria-label', `发消息给会话 ${session.id}`);
     const attachmentChips = el('div', 'session-attachments');
     attachmentChips.replaceChildren(...renderSessionAttachmentChips(session.id, attachments));
-    attachmentBar.append(attachmentChips);
     const attachmentInput = el('input', 'session-attachment-input');
     attachmentInput.type = 'file';
     attachmentInput.hidden = true;
@@ -336,15 +358,22 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     attachmentInput.accept = SESSION_ATTACHMENT_ACCEPT;
     attachmentInput.dataset.id = session.id;
     attachmentInput.setAttribute('aria-hidden', 'true');
-    attachmentBar.append(attachmentInput);
-    const input = el('textarea'); input.name = 'message'; input.rows = 1; input.dataset.autogrow = ''; input.value = draft;
-    input.placeholder = session.busy ? '排队跟进：本轮结束后自动发送；需要立即介入请点「打断」' : '继续指挥这次会话，例如：现在重点看哪一项？回车发送，Alt/Shift+回车换行';
-    input.setAttribute('aria-label', `发消息给会话 ${session.id}`);
-    const submit = button('发送', '', '', 'primary');
+    const tools = el('div', 'session-composer-tools');
+    const attach = button('＋ 添加附件', 'session-attach', session.id, 'secondary');
+    attach.setAttribute('aria-label', '添加附件');
+    attach.title = '可一次多选，单个文件不超过 5MB';
+    tools.append(attach, attachmentInput, el('span', 'session-composer-spacer'));
+    if (session.busy) {
+      const stop = button('打断', 'interrupt-session', session.id, 'danger');
+      stop.title = '输入为空：只停止当前轮；有内容：停止并立即发送';
+      tools.append(stop);
+    }
+    const submit = button(session.busy ? '排队' : '发送', '', '', 'primary');
     submit.type = 'submit';
-    form.append(input, submit);
-    if (session.busy) form.append(button('打断', 'interrupt-session', session.id, 'danger'));
-    card.append(attachmentBar, form);
+    if (session.busy) submit.title = '本轮结束后自动发送';
+    tools.append(submit);
+    form.append(input, attachmentChips, tools);
+    card.append(form);
     if (artifactsPanel && artifactsPanel.sessionId === session.id) {
       const panel = el('div', 'artifact-panel');
       panel.setAttribute('aria-label', '会话产物文件');

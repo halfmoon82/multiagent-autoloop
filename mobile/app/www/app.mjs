@@ -2,7 +2,7 @@
 // 页面模块由下方清单登记：首屏页立即加载，其余延迟到首屏渲染后；各页导出 mount(ctx)，ctx 含 client / state / hooks。
 // 跨页互调一律走 ctx.hooks，不直接 import 其他页面模块。
 import {
-  ShellState, createTokenStore, createMobileClient, createBiometricGate,
+  ShellState, createTokenStore, createMobileClient, createBiometricGate, parseBindTarget, normalizeBaseUrl, MobileShellError,
   createKeyedSecureStorage, createConsoleRegistry, createReconnectController, attachReconnectLifecycle,
   bootScreen, reconnectStatusText, createStartupTimeline,
   createPullRefreshGesture, createVersionWatcher, extractMobileAssetVersion, isBundledShell,
@@ -65,6 +65,7 @@ export function createDefaultHooks() {
     },
     pushView() {},
     popView() {},
+    currentView() { return null; },
     haptic: { tap() {}, success() {} },
     download() {},
     openSettings() {},
@@ -240,8 +241,8 @@ function boot() {
   const stack = createViewStack();
   const guard = createBackGuard();
   const ctx = {
-    // 多控制台下还没有当前控制台（首启添加前）时给 null，页面按「未连接」跳过请求，而不是在定时器里抛错。
-    get client() { return hub.enabled && !hub.registry.current() ? null : getClient(); },
+    // 绑定前不让后台页面用备用地址创建客户端；错误手填值交由 doBind 就地处理。
+    get client() { return !state.token || (hub.enabled && !hub.registry.current()) ? null : getClient(); },
     state,
     hooks,
   };
@@ -301,6 +302,8 @@ function boot() {
 
   hooks.pushView = view => { stack.push(view); renderViewState(); };
   hooks.popView = () => { const view = stack.pop(); renderViewState(); return view; };
+  // 栈顶只读：页面据此判断自己登记的子视图是否仍在栈上（避免重复入栈/漏出栈，见会话页 syncNavStack）。
+  hooks.currentView = () => stack.current();
 
   function showToast(text) {
     els.toast.textContent = text;
@@ -724,6 +727,15 @@ function boot() {
     bindMessage = '';
     render();
     try {
+      const target = parseBindTarget(payloadText);
+      if (target.base) {
+        els.baseUrl.value = target.base;
+        // 单控制台壳可能有旧注入值；新码携带的目标同样优先于它。
+        if (!hub.enabled) window.AutoloopConsoleBase = target.base;
+      } else {
+        if (!els.baseUrl.value.trim()) throw new MobileShellError('LEGACY_BIND_BASE', '旧版绑定码不含控制台地址，请重新生成二维码，或填写控制台地址后重试');
+        normalizeBaseUrl(els.baseUrl.value);
+      }
       if (hub.enabled) bindMessage = await bindHubConsole(payloadText);
       else {
         await getClient().bind(payloadText, els.bindName.value || 'Android 设备', 'Android');
@@ -737,6 +749,7 @@ function boot() {
     } catch (error) {
       bindMessage = error?.message || '绑定失败，请检查二维码是否有效或已过期';
       render();
+      if (error?.code === 'LEGACY_BIND_BASE') els.baseUrl.focus();
       return false;
     } finally {
       bindPending = false;

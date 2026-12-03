@@ -9,6 +9,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./brand.css">
   <!-- 页面模块各自的样式：由受限静态服务 /mobile/pages/<kebab>.css 提供 -->
   <link rel="stylesheet" href="./pages/core.css">
   <link rel="stylesheet" href="./pages/sessions.css">
@@ -31,13 +32,12 @@
       <div id="bind-card" class="card">
         <h2>设备绑定</h2>
         <p class="hint">在电脑控制台「设备授权管理」生成一次性二维码：可点「扫码绑定」用后置摄像头扫描，也可把二维码内容手工填到下面。首次使用或授权被解除后需要重新绑定。</p>
-        <label for="base-url">控制台地址</label>
-        <input id="base-url" type="url" value="https://auto.socialmore.net" placeholder="https://auto.socialmore.net" autocomplete="off" autocapitalize="off" spellcheck="false">
-        <p class="hint">打包版直接加载 https://auto.socialmore.net/mobile/ 与控制台同源，无需手工注入地址；仅自建控制台时才改这里。任意移动网络或外部 Wi-Fi 下使用 HTTPS 地址，只有本机回环允许 http。</p>
+        <label for="base-url">控制台地址（旧版绑定码备用）</label>
+        <input id="base-url" type="url" placeholder="https://console.example.com" autocomplete="off" autocapitalize="off" spellcheck="false">
         <label for="bind-name">设备名称</label>
         <input id="bind-name" type="text" value="Android 设备" maxlength="80" autocomplete="off">
         <label for="bind-payload">绑定二维码内容</label>
-        <input id="bind-payload" type="text" placeholder="autoloop://bind?token=…" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input id="bind-payload" type="text" placeholder="粘贴完整绑定码" autocomplete="off" autocapitalize="off" spellcheck="false">
         <button id="scan-bind" type="button">扫码绑定</button>
         <button id="album-bind" type="button">从相册选择</button>
         <button id="scan-cancel" type="button" hidden>取消</button>
@@ -60,13 +60,14 @@
     <!-- 主界面：仅生物识别通过后显示。各页面模块只改自己的容器，跨页互调走 ctx.hooks。 -->
     <main id="app-main" class="screen" hidden aria-label="控制台">
       <header class="app-header">
-        <div class="brand"><img class="brand-gem" src="./icon.svg" alt="" aria-hidden="true" width="40" height="40"><div><strong>NoMoTo</strong><small id="device-name">未绑定设备</small></div></div>
+        <div class="brand"><img class="brand-gem" src="./icon.svg" alt="" aria-hidden="true" width="40" height="40"><div><!-- design:brand-name-nomoto --><strong>NoMoTo</strong><small id="device-name">未绑定设备</small></div></div>
         <div class="header-meta">
           <span id="connection-status" class="connection-dot" data-state="offline" role="img" aria-label="未连接" title="未连接"></span>
           <div id="project-filter-root" aria-label="全局项目筛选"></div>
           <button id="open-settings" type="button" class="gear-btn" aria-label="设备与偏好">&#9881;</button>
         </div>
       </header>
+      <div class="brand-credit"><!-- design:brand-powered-by-link --><a class="brand-powered" href="https://github.com/halfmoon82/multiagent-autoloop" target="_blank" rel="noopener noreferrer">powered by halfmoon82</a><!-- design:brand-star-link --><a class="brand-star" href="https://github.com/halfmoon82/multiagent-autoloop" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 上给项目加星（新窗口）" title="在 GitHub 上给项目加星">☆</a></div>
 
 
 

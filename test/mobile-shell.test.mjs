@@ -76,6 +76,37 @@ test('parseBindPayload 接受完整载荷、裸 64hex 与前后空格；网址/�
 // ---------------------------------------------------------------------------
 // RED 2：生物识别门禁——失败绝不进入主界面；授权失效必须回锁定/重绑
 // ---------------------------------------------------------------------------
+test('自包含绑定码：严格解析 origin 与 token，旧消费者仍取得 token，恶意载荷不回显', async () => {
+  const { parseBindTarget } = await import('../mobile/app/www/shell.mjs');
+  const token = 'a'.repeat(64);
+  for (const base of ['https://console.example.com', 'https://console.example.com:8443', 'http://127.0.0.1:50761', 'http://[::1]:50761']) {
+    const payload = `${base}/mobile/#bind=${token}`;
+    assert.equal(parseBindPayload(payload), token);
+    assert.deepEqual(parseBindTarget(payload), { base, token });
+  }
+  for (const old of [token, `autoloop://bind?token=${token}`]) assert.deepEqual(parseBindTarget(old), { base: null, token });
+  for (const bad of [
+    `http://console.example.com/mobile/#bind=${token}`, `javascript://console.example.com/mobile/#bind=${token}`,
+    `https://user@console.example.com/mobile/#bind=${token}`, `https://console.example.com/other/mobile/#bind=${token}`,
+    `https://console.example.com/mobile/?#bind=${token}`, `https://console.example.com/mobile/?x=1#bind=${token}`,
+    `https://console.example.com/mobile/#bind=${token}&x=1`, `https://console.example.com/mobile/#bind=${token}#x`,
+    `https://console.example.com/mobile/#bind=${token}&bind=${token}`, `https://console.example.com/mobile/#bind=${token.toUpperCase()}`,
+    `https://console.example.com/%6dobile/#bind=${token}`, `https://console.example.com/other/../mobile/#bind=${token}`,
+    `https://console.example.com/mobile/#bind=%61${token.slice(1)}`, `https://console.example.com/mobile/#bind=%2561${token.slice(1)}`,
+    `https://console.example.com/mobile/#bind=%xy${token}`, `https://console.example.com\\mobile/#bind=${token}`,
+    `https://console.example.com/mo\nbile/#bind=${token}`, `https://%63onsole.example.com/mobile/#bind=${token}`,
+  ]) {
+    assert.throws(() => parseBindTarget(bad), e => e.code === 'INVALID_BIND' && !e.message.includes(token) && !e.message.includes(bad));
+  }
+});
+
+test('客户端不能把自包含码的 token 发送到其他 origin', async () => {
+  let calls = 0;
+  const client = createMobileClient({ base: 'https://wrong.example.com', fetchImpl: async () => { calls++; } });
+  await assert.rejects(() => client.bind(`https://console.example.com/mobile/#bind=${'a'.repeat(64)}`), e => e.code === 'INVALID_BIND' && !e.message.includes('a'.repeat(64)));
+  assert.equal(calls, 0);
+});
+
 test('生物识别门禁：初始锁定，失败不进入主界面，成功后才显示主界面', () => {
   const state = new ShellState();
   assert.equal(state.phase, 'locked');
@@ -399,7 +430,7 @@ async function issueDevice(url, store, name = 'Pixel') {
 
 test('移动端静态壳由固定白名单提供，带安全响应头，不提供目录遍历和构建文件', async t => {
   const { url } = await setup(t);
-  const allowed = ['/mobile/', '/mobile/index.html', '/mobile/app.mjs', '/mobile/shell.mjs', '/mobile/scan.mjs', '/mobile/icons.mjs', '/mobile/collapsible-cards.mjs', '/mobile/vendor/qr-decoder.mjs', '/mobile/vendor/jsqr.mjs', '/mobile/styles.css', '/mobile/manifest.webmanifest', '/mobile/icon.svg'];
+  const allowed = ['/mobile/', '/mobile/index.html', '/mobile/app.mjs', '/mobile/shell.mjs', '/mobile/scan.mjs', '/mobile/icons.mjs', '/mobile/collapsible-cards.mjs', '/mobile/vendor/qr-decoder.mjs', '/mobile/styles.css', '/mobile/manifest.webmanifest', '/mobile/icon.svg', '/mobile/brand.css', '/mobile/vendor/jsqr.mjs'];
   for (const p of allowed) {
     const response = await fetch(`${url}${p}`);
     assert.equal(response.status, 200, p);

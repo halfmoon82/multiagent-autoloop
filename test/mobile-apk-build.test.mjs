@@ -295,11 +295,10 @@ test('未授权时只提示并以退出码 2 拒绝，不改动任何文件', ()
   }
 });
 
-// --- RED 8：内置壳预置默认控制台地址，避免手工注入 ---
-test('www/index.html 预置默认控制台地址与同源 /mobile/ 说明', () => {
+test('www/index.html 不烧死个人域名，地址字段仅供旧绑定码兼容', () => {
   const html = readFileSync(INDEX_HTML, 'utf8');
-  assert.match(html, /id="base-url"[^>]*value="https:\/\/auto\.socialmore\.net"/, '控制台地址应预置默认值，不必手工注入');
-  assert.match(html, /https:\/\/auto\.socialmore\.net\/mobile\//, '应说明打包版直接加载同源 /mobile/');
+  assert.doesNotMatch(html, /auto\.socialmore\.net|打包版直接加载/);
+  assert.match(html, /旧版绑定码/);
 });
 
 // --- RED 9：原生权限与前台服务声明一次性合并进生成的 manifest ---
