@@ -631,8 +631,21 @@ test('refreshOriginMain：fetch 成功返回 true，失败（离线/无远端）
   assert.equal(await refreshOriginMain({ cwd: project, git: async () => { throw new Error('offline'); } }), false);
 });
 
-test('回复正文：元信息行剥干净，嵌套/拼接出的注释起止符不残留（CodeQL 多字符清理告警回归）', () => {
+test('回复正文：johari 标记整段截断、沉淀检查行去掉；不留注释起点，超长未闭合输入线性（CodeQL 清理告警回归）', () => {
   assert.equal(replyBody('正文。\n<!-- johari:v1 mode=light -->\n[沉淀检查] candidates=0'), '正文。');
-  assert.equal(replyBody('a<!<!-- x -->-- b'), 'a b');
-  assert.doesNotMatch(replyBody('x <!<!<!-- y -->-->-- z'), /<!--|-->/);
+  assert.equal(replyBody('正文。 [沉淀检查] candidates=0。\n<!-- johari:v1 -->'), '正文。');
+  assert.equal(replyBody('a<!<!-- x -->-- b'), 'a<!');
+  assert.equal(replyBody('x <!<!<!-- y -->-->-- z').includes('<' + '!--'), false);
+  assert.equal(replyBody('没有任何标记的正文。'), '没有任何标记的正文。');
+  const started = Date.now();
+  replyBody(`${'<' + '!--'.repeat(1)} `.repeat(200_000));
+  assert.ok(Date.now() - started < 500, '大量未闭合起点不能二次方');
+});
+
+test('太监检测：「接下来」标题 + 列表的写法算承诺；列表写「无」不算', () => {
+  const list = '已推送。\n\n**接下来**\n1. 等 CI 跑完。\n2. 等复审返回。\n3. 合并后部署。';
+  assert.equal(detectStall(stallView(list), { now: LATER(10) }), null, '等 CI/复审：30 分钟内算合法等待');
+  assert.ok(detectStall(stallView(list), { now: LATER(45) }), '超时仍无动静按停摆');
+  assert.equal(detectStall(stallView('已完成。\n\n**下一步**\n1. 无。'), { now: LATER(60) }), null);
+  assert.equal(detectStall(stallView('已完成。\n\n接下来\n- 没有待办。'), { now: LATER(60) }), null);
 });
