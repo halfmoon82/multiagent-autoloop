@@ -15,3 +15,20 @@
 .admin-subnav a.active { background: var(--brand-ink); color: #fff; }
 .admin-pane .card, .admin-card { border-radius: 15px; }
 .admin-limit-retry { min-height: 44px; margin: 0.2rem 0 0.6rem; }
+
+.admin-update-row { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; margin-bottom: 0.6rem; }
+.admin-update-name { font-weight: 600; }
+.admin-update-sub { color: var(--ink-soft); font-size: 0.8rem; margin-top: 0.15rem; }
+.admin-update-badge { font-size: 0.72rem; padding: 0.15rem 0.6rem; border-radius: 99px; border: 1px solid var(--line, #2a2e39); white-space: nowrap; }
+.admin-update-badge[data-tone="new"] { color: #b6791a; }
+.admin-update-badge[data-tone="ok"] { color: #157a65; }
+.admin-update-badge[data-tone="err"] { color: var(--danger); }
+.admin-update-check { width: 100%; }
+.admin-update-result { margin-top: 0.8rem; padding: 0.7rem 0.8rem; border-radius: 10px; border: 1px solid var(--line, #2a2e39); font-size: 0.88rem; line-height: 1.6; }
+.admin-update-result[data-tone="new"] { border-color: #b6791a; }
+.admin-update-result[data-tone="err"] { border-color: var(--danger); color: var(--danger); }
+.admin-update-title { margin: 0 0 0.4rem; font-weight: 600; }
+.admin-update-notes { margin: 0.4rem 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.78rem; }
+.admin-update-actions { display: flex; gap: 0.5rem; margin: 0.5rem 0; }
+.admin-update-hint, .admin-update-state { margin: 0.4rem 0; font-size: 0.8rem; color: var(--ink-soft); }
+.admin-update-link { display: inline-block; margin-top: 0.3rem; }

@@ -63,6 +63,7 @@ const MOBILE_FILES = new Map([
   ['/mobile/scan.mjs', ['scan.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/native-scan.mjs', ['native-scan.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/album.mjs', ['album.mjs', 'text/javascript; charset=utf-8']],
+  ['/mobile/update.mjs', ['update.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/icons.mjs', ['icons.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/collapsible-cards.mjs', ['collapsible-cards.mjs', 'text/javascript; charset=utf-8']],
   ['/mobile/vendor/qr-decoder.mjs', ['vendor/qr-decoder.mjs', 'text/javascript; charset=utf-8']],

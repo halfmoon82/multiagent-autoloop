@@ -177,6 +177,18 @@ function injectOfflineUrl() {
   for (const file of targets) writeFileSync(file, html);
 }
 
+// 「检查更新」的本地版本来源：构建期把 APK_VERSION 写进包内 app-version.json（与文件名里的 vX.Y.Z 同值）。
+// 只有严格 x.y.z 才写：试验/带后缀的版本号不进文件，App 端读不到就如实显示「版本未知」，不猜、不让构建失败。
+function writeAppVersion() {
+  const dirs = generatedAssetDirs();
+  for (const dir of dirs) {
+    const file = path.join(dir, 'app-version.json');
+    if (/^\d+\.\d+\.\d+$/.test(APK_VERSION)) writeFileSync(file, `${JSON.stringify({ version: APK_VERSION })}\n`);
+    else rmSync(file, { force: true });
+  }
+  if (!/^\d+\.\d+\.\d+$/.test(APK_VERSION)) console.warn(`[apk] 版本号 ${APK_VERSION} 不是 x.y.z，未写入 app-version.json（App 内检查更新将显示版本未知）。`);
+}
+
 // 本地壳的页面模块需要 mobile/src 视图模型：拷到 assets/<public|www>/src，与浏览器里 /mobile/src 同一相对路径。
 function copyMobileSources() {
   if (!existsSync(MOBILE_SRC)) fail(11, '缺少 mobile/src 视图模型目录，本地壳无法加载页面模块');
@@ -213,6 +225,7 @@ function mergeNativeSources() {
   ensureHuaweiMaven(path.join(here, 'android', 'build.gradle'));
   injectOfflineUrl();
   copyMobileSources();
+  writeAppVersion();
 }
 
 function patchAndroidPlatform() {

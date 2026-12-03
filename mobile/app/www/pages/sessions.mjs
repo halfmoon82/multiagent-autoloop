@@ -30,6 +30,14 @@ export const PROJECT_NAME_MAX = 100;
 export const PROJECT_REMOTE_OWNER = 'halfmoon82';
 // 设备鉴权写路由：App 经设备令牌访问，不直连需会话头的网页路由；服务端登记该路由前请求会以 404 失败并如实提示。
 export const PROJECT_CREATE_PATH = '/api/mobile/projects';
+// design:update-check-agents-init 与网页 public/index.html 的 AGENTS.md 选项文案逐字一致（test/mobile-app-project-create.test.mjs 守门）。
+export const AGENTS_OPTION_TEXT = Object.freeze({
+  label: '按架构规范初始化 AGENTS.md',
+  hint: '初始提交里附带 AGENTS.md：项目目标与边界、技术栈与命令、目录边界、AI 工作协议、测试、日志、Git/worktree、发布回滚、安全禁区。使用固定模板，只替换项目名与部署选项。',
+  deployLabel: '同意 agent 验证通过后直接部署',
+  deployOff: '关闭：AGENTS.md 写明「部署前须主人批准」。',
+  deployOn: '开启：AGENTS.md 写明「验证绿后可直接部署；部署后须跑冒烟并保留回滚路径」。',
+});
 
 export function validateProjectName(name) {
   const text = String(name ?? '');
@@ -56,7 +64,7 @@ export function previewProjectPaths(name) {
  * success / invalid（名称非法）/ local-error（本地失败，未产生变更）/ remote-error（远端失败，本地保留可重试）/ network-error。
  * 不抛异常：界面按结局就地展示。
  */
-export async function requestProjectCreate(client, { name, retryRemote = false } = {}, { fetchImpl } = {}) {
+export async function requestProjectCreate(client, { name, retryRemote = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
   const clean = String(name ?? '').trim();
   const check = validateProjectName(clean);
   if (!check.ok) return { status: 'invalid', message: check.message };
@@ -69,7 +77,8 @@ export async function requestProjectCreate(client, { name, retryRemote = false }
     response = await doFetch(new URL(PROJECT_CREATE_PATH, client.origin).toString(), {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
-      body: JSON.stringify(retryRemote ? { name: clean, retryRemote: true } : { name: clean }),
+      // 子选项依赖父选项：只有 agentsMd 严格为 true 才带 directDeploy；缺省不带字段，与旧请求逐字一致。
+      body: JSON.stringify(retryRemote ? { name: clean, retryRemote: true } : agentsMd === true ? { name: clean, agentsMd: true, directDeploy: directDeploy === true } : { name: clean }),
     });
   } catch { return { status: 'network-error', message: '无法连接控制台，操作未提交，请重试' }; }
   let payload = {};
@@ -388,12 +397,24 @@ export function mount(ctx) {
   const pcErr = node('p', { className: 'project-create-msg project-create-err', attrs: { hidden: '', role: 'alert' } });
   const pcRemoteLink = node('a', { className: 'project-create-link', attrs: { hidden: '', target: '_blank', rel: 'noopener noreferrer' } });
   const pcCancel = node('button', { type: 'button', className: 'project-create-cancel', text: '取消' });
+  const pcAgents = node('input', { attrs: { type: 'checkbox', id: 'project-create-agents' } });
+  const pcDeploy = node('input', { attrs: { type: 'checkbox', id: 'project-create-deploy' } });
+  const pcDeployHint = node('p', { className: 'hint', text: AGENTS_OPTION_TEXT.deployOff });
+  const pcDeployBox = node('div', { className: 'project-create-deploy', attrs: { hidden: '' } }, [
+    node('label', { className: 'project-create-check' }, [pcDeploy, node('span', { text: AGENTS_OPTION_TEXT.deployLabel })]),
+    pcDeployHint,
+  ]);
+  const pcAgentsBox = node('div', { className: 'project-create-agents' }, [
+    node('label', { className: 'project-create-check' }, [pcAgents, node('span', { text: AGENTS_OPTION_TEXT.label })]),
+    node('p', { className: 'hint', text: AGENTS_OPTION_TEXT.hint }),
+    pcDeployBox,
+  ]);
   const pcSubmit = node('button', { type: 'button', className: 'primary project-create-submit', text: '创建项目', attrs: { disabled: '' } });
   const pcSheet = node('div', { className: 'project-create-sheet', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建项目', hidden: '' } }, [
     node('h2', { className: 'project-create-title', text: '新建项目' }),
     node('p', { className: 'hint', text: '在本机项目根目录创建文件夹并初始化为 Git 仓库，同时在 GitHub 创建同名私有远端并关联推送；创建后自动进入项目列表并选中。' }),
     node('label', { className: 'project-create-label', text: '项目名称（kebab-case）', attrs: { for: 'project-create-name' } }),
-    pcName, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
+    pcName, pcAgentsBox, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
     node('div', { className: 'project-create-actions' }, [pcCancel, pcSubmit]),
   ]);
 
@@ -1444,11 +1465,17 @@ export function mount(ctx) {
     pcSubmit.disabled = pc.busy || !check.ok;
     pcCancel.disabled = pc.busy;
     pcName.disabled = pc.busy;
+    pcAgents.disabled = pc.busy || Boolean(pc.retryName);
+    pcDeploy.disabled = pc.busy || Boolean(pc.retryName);
+    // 子选项依赖父选项：只有勾选 AGENTS.md 才显示「直接部署」，取消父选项时子选项复位。
+    pcDeployBox.hidden = !pcAgents.checked;
+    if (!pcAgents.checked) pcDeploy.checked = false;
+    pcDeployHint.textContent = pcDeploy.checked ? AGENTS_OPTION_TEXT.deployOn : AGENTS_OPTION_TEXT.deployOff;
   };
   const openProjectCreate = () => {
     if (pc.closeTimer) { clearTimeout(pc.closeTimer); pc.closeTimer = null; }
     pc.busy = false; pc.retryName = null;
-    pcName.value = '';
+    pcName.value = ''; pcAgents.checked = false; pcDeploy.checked = false;
     pcClearMessages();
     pcSubmit.textContent = '创建项目';
     pcMask.hidden = false; pcSheet.hidden = false;
@@ -1484,7 +1511,7 @@ export function mount(ctx) {
     pcClearMessages();
     pcShow(pcBusy, retry ? '正在重试关联远端（创建远端 → 推送）…' : '正在创建（本地 → 远端 → 推送）…');
     pcRefresh();
-    const outcome = await requestProjectCreate(ctx.client, { name, retryRemote: retry });
+    const outcome = await requestProjectCreate(ctx.client, { name, retryRemote: retry, agentsMd: pcAgents.checked, directDeploy: pcAgents.checked && pcDeploy.checked });
     pc.busy = false;
     pcShow(pcBusy, '');
     if (outcome.status === 'success') {
@@ -1524,6 +1551,8 @@ export function mount(ctx) {
     pcRefresh();
   });
   pcName.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); void submitProjectCreate(); } });
+  pcAgents.addEventListener('change', pcRefresh);
+  pcDeploy.addEventListener('change', pcRefresh);
   pcSubmit.addEventListener('click', () => { void submitProjectCreate(); });
 
   // ---- 新建会话 ----

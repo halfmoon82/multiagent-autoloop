@@ -19,6 +19,7 @@ import { listSessionArtifacts } from './artifacts.mjs';
 import { DagServiceError } from './dag-service.mjs';
 import { delegateOpenCard, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
+import { checkForUpdate } from './update-check.mjs';
 
 function securityHeaders() {
   // 帧隔离只依赖 CSP 的 frame-ancestors 'none'：它与旧式 DENY 帧头等价、现代浏览器均支持，
@@ -99,6 +100,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'dag-plan', method: 'GET', pattern: /^\/api\/mobile\/dag-plan$/ },
   { key: 'dag-preflight', method: 'GET', pattern: /^\/api\/mobile\/dag-preflight$/ },
   { key: 'project-create', method: 'POST', pattern: /^\/api\/mobile\/projects$/ },
+  { key: 'update-check', method: 'GET', pattern: /^\/api\/mobile\/update-check$/ },
 ]);
 
 const NOT_IMPLEMENTED = Object.freeze({
@@ -662,6 +664,15 @@ async function projectCreateRoute(res, ctx, body, req) {
   jsonResponse(res, retry ? 200 : 201, { project: { name: created.name, path: created.path }, remote: created.remote });
 }
 
+// App 检查更新：服务端读 GitHub Releases（只读公开 API，不带令牌），按 app-v* tag 与 App 上报的版本比较。
+// current 只接受严格 x.y.z；其余一律 400，不把任意字符串带进比较或响应。
+async function updateCheckRoute(res, url, ctx) {
+  const current = String(url.searchParams.get('current') || '');
+  if (!/^\d+\.\d+\.\d+$/.test(current)) return jsonResponse(res, 400, { error: '缺少或不合法的 App 版本号（需为 x.y.z）' });
+  const { config } = ctx;
+  jsonResponse(res, 200, await checkForUpdate({ kind: 'app', current, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) }));
+}
+
 async function ruleAction(req, res, url, route, ctx, body) {
   const match = url.pathname.match(route.pattern);
   const name = decodeURIComponent(match[1]);
@@ -735,6 +746,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-permission') return await sessionPermissionRoute(res, url, route, ctx, req, body);
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);
     if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
+    if (route.key === 'update-check') return await updateCheckRoute(res, url, ctx);
     if (route.key === 'dag-plan' || route.key === 'dag-preflight') return await dagReadRoute(route, res, url, ctx);
     if (route.key === 'session-message') return await sessionMessageRoute(res, url, route, ctx, body, req);
     if (route.key === 'artifacts') return await artifactsRoute(res, ctx);

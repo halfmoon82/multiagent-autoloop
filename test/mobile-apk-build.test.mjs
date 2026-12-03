@@ -537,3 +537,21 @@ test('build-apk：native/res 拷入生成工程 res，冲突文件以 native/res
     rmSync(box.dir, { recursive: true, force: true });
   }
 });
+
+// --- 检查更新的本地版本：严格 x.y.z 才写入包内 app-version.json，试验版本号不让构建失败 ---
+test('构建写入包内 app-version.json：x.y.z 写入；带后缀的试验版本不写且不失败', () => {
+  const strict = makeSandbox();
+  const loose = makeSandbox();
+  try {
+    ok(runBuild(strict, { AUTOLOOP_APK_VERSION: '1.5.0' }));
+    const versionFiles = dir => ['public', 'www'].map(name => path.join(dir, 'android', 'app', 'src', 'main', 'assets', name, 'app-version.json')).filter(file => existsSync(file));
+    const written = versionFiles(strict.dir);
+    assert.ok(written.length >= 1, '应写入至少一个 assets 目录');
+    for (const file of written) assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { version: '1.5.0' });
+    ok(runBuild(loose));
+    assert.deepEqual(versionFiles(loose.dir), [], '9.9.9-test 不写入版本文件');
+  } finally {
+    rmSync(strict.dir, { recursive: true, force: true });
+    rmSync(loose.dir, { recursive: true, force: true });
+  }
+});
