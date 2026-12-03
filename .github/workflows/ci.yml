@@ -87,7 +87,11 @@ jobs:
           # res（通知小图标/启动图标）同样只入库在 native/res/：漏拷会让 R.drawable.* 在 javac 阶段解析不到。
           mkdir -p android/app/src/main/res
           cp -R native/res/. android/app/src/main/res/
-          cat native/gradle-dependencies.gradle >> android/app/build.gradle
+          node merge-native-gradle.mjs android/app/build.gradle native/gradle-dependencies.gradle
+          mkdir -p android/app/src/test/java
+          cp -R native/test/. android/app/src/test/java/
+          # Match packaging's retained API 23 floor (ZXing core uses desugaring).
+          sed -i 's/minSdkVersion = [0-9]*/minSdkVersion = 23/' android/variables.gradle
           cat >> android/build.gradle <<'GRADLE'
           allprojects {
             repositories {
@@ -100,3 +104,4 @@ jobs:
           cd android
           chmod +x ./gradlew
           ./gradlew --no-daemon :app:compileReleaseJavaWithJavac
+          ./gradlew --no-daemon :app:testReleaseUnitTest

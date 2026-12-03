@@ -147,6 +147,7 @@ function makeSandbox() {
   // 仓库外密钥库（仅存在于临时目录，绝不入库）。
   writeFileSync(path.join(dir, 'release.jks'), 'fake-keystore-bytes');
   copyFileSync(BUILD_SCRIPT, path.join(dir, 'build-apk.mjs'));
+  copyFileSync(path.join(ROOT, 'mobile/app/merge-native-gradle.mjs'), path.join(dir, 'merge-native-gradle.mjs'));
   return { dir, commands, signing };
 }
 

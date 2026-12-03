@@ -14,6 +14,16 @@ import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const payloadOf = seed => `autoloop://bind?token=${seed.repeat(64)}`;
 
+const nativeInit = () => {
+  window.Capacitor = {};
+  window.__native = { calls: [], replies: [], webOpens: 0 };
+  window.AutoloopQrScan = Object.fromEntries(['startCamera', 'pickImage'].map(method => [method, () => {
+    window.__native.calls.push(method);
+    return new Promise(resolve => window.__native.replies.push(resolve));
+  }]));
+  window.AutoloopScanCamera = { open() { window.__native.webOpens++; throw new Error('must use native'); } };
+};
+
 async function launch() {
   for (const options of [{ headless: true }, { headless: true, channel: 'chrome' }]) {
     try { return await chromium.launch(options); } catch { /* 试下一种 */ }
@@ -171,4 +181,102 @@ test('浏览器：play 挂起时离开页面再重新扫码，旧启动晚归不
   await page.evaluate(() => { window.dispatchEvent(new Event('beforeunload')); });
   assert.deepEqual(await page.evaluate(() => window.__media.stops), [1, 1]);
   assert.equal(pageErrors.length, 0, JSON.stringify(pageErrors));
+});
+
+test('原生页面：相机/相册/手工共用忙守卫，Activity 暂停不取消，取消后重试可绑定', async t => {
+  const ctx = await openBindPage(t, nativeInit); if (!ctx) return;
+  const { page, held, pageErrors } = ctx;
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => window.__native.calls.length === 1);
+  assert.deepEqual(await page.evaluate(() => ['scan-bind', 'album-bind', 'bind-submit'].map(id => document.getElementById(id).disabled)), [true, true, true]);
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    document.getElementById('bind-payload').value = 'a'.repeat(64);
+    for (const id of ['album-bind', 'bind-submit', 'scan-bind']) { const b = document.getElementById(id); b.disabled = false; b.click(); }
+  });
+  assert.equal(held.length, 0); assert.equal(await page.evaluate(() => window.__native.calls.length), 1);
+  await page.evaluate(() => window.__native.replies.shift()({ cancelled: true }));
+  await page.waitForFunction(() => document.getElementById('scan-status').textContent.includes('已取消'));
+  await page.locator('#album-bind').click();
+  await page.waitForFunction(() => window.__native.calls.length === 2);
+  await page.evaluate(text => window.__native.replies.shift()({ text }), payloadOf('b'));
+  await page.waitForFunction(() => document.getElementById('bind-submit').disabled && document.getElementById('scan-status').textContent.includes('正在绑定'));
+  assert.equal(held.length, 1);
+  await page.evaluate(() => { for (const id of ['album-bind', 'scan-bind', 'bind-submit']) { const b = document.getElementById(id); b.disabled = false; b.click(); } });
+  assert.equal(held.length, 1); assert.equal(await page.evaluate(() => window.__native.calls.length), 2);
+  await held.shift().fulfill({ status: 503, contentType: 'application/json', body: '{}' });
+  await page.waitForFunction(() => document.getElementById('scan-status').textContent.includes('绑定未完成'));
+  assert.equal(await page.evaluate(() => window.__native.webOpens), 0);
+  assert.deepEqual(pageErrors, []);
+});
+
+test('原生页面：导航取消丢弃晚回调，图片错误/多码/权限拒绝可见且不绑定', async t => {
+  const ctx = await openBindPage(t, nativeInit); if (!ctx) return;
+  const { page, held, pageErrors } = ctx;
+  await page.locator('#album-bind').click();
+  await page.waitForFunction(() => window.__native.calls.length === 1);
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => window.__native.calls.length === 2);
+  await page.evaluate(text => window.__native.replies.shift()({ text }), payloadOf('c'));
+  assert.equal(held.length, 0);
+  await page.evaluate(() => window.__native.replies.shift()({ error: 'PERMISSION_DENIED' }));
+  await page.waitForFunction(() => document.getElementById('scan-status').textContent.includes('权限被拒绝'));
+  for (const [error, expected] of [['AMBIGUOUS', '多个'], ['NO_QR', '没有识别'], ['IMAGE_ERROR', '无法读取'], ['INVALID_BIND', '不是有效']]) {
+    await page.locator('#album-bind').click();
+    await page.waitForFunction(() => window.__native.replies.length === 1);
+    await page.evaluate(error => window.__native.replies.shift()({ error }), error);
+    await page.waitForFunction(expected => document.getElementById('scan-status').textContent.includes(expected), expected);
+  }
+  assert.equal(held.length, 0); assert.deepEqual(pageErrors, []);
+});
+
+test('原生页面：桥缺失或拒绝均有提示，绝不回退 WebView 相机', async t => {
+  const ctx = await openBindPage(t, () => {
+    window.Capacitor = {}; window.__webOpens = 0;
+    window.AutoloopScanCamera = { open() { window.__webOpens++; } };
+  }); if (!ctx) return;
+  const { page, held } = ctx;
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => document.getElementById('scan-status').textContent.includes('组件不可用'));
+  await page.evaluate(() => { window.AutoloopQrScan = { startCamera: async () => { throw new Error('private-detail'); } }; });
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => document.getElementById('scan-status').textContent.includes('扫码失败'));
+  assert.equal(await page.evaluate(() => window.__webOpens), 0); assert.equal(held.length, 0);
+});
+
+test('浏览器相册：合成图片本地识别后仅提交绑定码，取消不提交，页面没有溢出', async t => {
+  const ctx = await openBindPage(t, () => {}); if (!ctx) return;
+  const { page, held, pageErrors } = ctx;
+  page.on('filechooser', () => {});
+  await page.locator('#album-bind').click();
+  await page.waitForFunction(() => document.querySelector('input[accept="image/*"]'));
+  await page.evaluate(() => document.querySelector('input[accept="image/*"]').dispatchEvent(new Event('cancel')));
+  await page.waitForFunction(() => document.getElementById('scan-status').textContent.includes('已取消'));
+  assert.equal(held.length, 0);
+  await page.locator('#album-bind').click();
+  await page.waitForFunction(() => document.querySelector('input[accept="image/*"]'));
+  const { size, modules } = encodeQr(payloadOf('e'));
+  const dataUrl = await page.evaluate(({ size, modules }) => {
+    const dim = (size + 8) * 8; const canvas = document.createElement('canvas'); canvas.width = canvas.height = dim;
+    const ctx = canvas.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, dim, dim); ctx.fillStyle = '#000';
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (modules[y][x]) ctx.fillRect((x + 4) * 8, (y + 4) * 8, 8, 8);
+    return canvas.toDataURL('image/png');
+  }, { size, modules });
+  await page.locator('input[accept="image/*"]').setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: Buffer.from(dataUrl.split(',')[1], 'base64') });
+  await page.waitForFunction(() => !document.getElementById('scan-status').textContent.includes('正在选择'));
+  assert.match(await page.locator('#scan-status').textContent(), /正在绑定/);
+  await page.waitForFunction(() => document.getElementById('bind-submit').disabled && document.getElementById('scan-status').textContent.includes('正在绑定'));
+  assert.equal(held.length, 1);
+  const body = held[0].request().postDataJSON();
+  assert.equal(body.token, 'e'.repeat(64));
+  assert.ok(!JSON.stringify(body).includes('image/png'));
+  await held.shift().fulfill({ status: 503, contentType: 'application/json', body: '{}' });
+  await page.waitForFunction(() => document.getElementById('scan-status').textContent.includes('绑定未完成'));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.screenshot({ path: path.resolve('work/native-scan-mobile.png'), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.screenshot({ path: path.resolve('work/native-scan-desktop.png'), fullPage: true });
+  assert.deepEqual(pageErrors, []);
 });

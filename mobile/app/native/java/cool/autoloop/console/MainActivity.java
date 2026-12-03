@@ -14,6 +14,7 @@ import cool.autoloop.console.auth.AutoLoopWebChromeClient;
 import cool.autoloop.console.notify.AutoLoopNotifications;
 import cool.autoloop.console.push.AutoLoopPush;
 import cool.autoloop.console.speech.AutoLoopSpeech;
+import cool.autoloop.console.scan.AutoloopQrScan;
 
 /** 自写插件的统一注册点：onCreate 之前 registerPlugin 全部插件，之后接好 WebView 客户端与桥。 */
 public class MainActivity extends BridgeActivity {
@@ -25,6 +26,7 @@ public class MainActivity extends BridgeActivity {
     registerPlugin(AutoLoopPush.class);
     registerPlugin(AutoLoopSpeech.class);
     registerPlugin(AutoLoopDownloads.class);
+    registerPlugin(AutoloopQrScan.class);
 
     super.onCreate(savedInstanceState);
 

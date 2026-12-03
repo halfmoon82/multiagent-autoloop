@@ -1,0 +1,42 @@
+package cool.autoloop.console.scan;
+
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
+import org.junit.Test;
+import static org.junit.Assert.*;
+import java.util.Arrays;
+
+public class QrPixelsTest {
+  private static final String BIND = "autoloop://bind?token=" + repeat('a');
+  private static String repeat(char c) { char[] a = new char[64]; Arrays.fill(a, c); return new String(a); }
+  private int[] image(String... texts) throws Exception {
+    int[] pixels = new int[500 * texts.length * 500]; Arrays.fill(pixels, 0xffffffff);
+    for (int i = 0; i < texts.length; i++) {
+      BitMatrix qr = new QRCodeWriter().encode(texts[i], BarcodeFormat.QR_CODE, 420, 420);
+      for (int y = 0; y < 420; y++) for (int x = 0; x < 420; x++)
+        pixels[(y + 40) * 500 * texts.length + i * 500 + x + 40] = qr.get(x, y) ? 0xff000000 : 0xffffffff;
+    }
+    return pixels;
+  }
+  private void failure(String code, int[] pixels, int w, int h) throws Exception {
+    try { QrPixels.decode(pixels, w, h); fail("expected " + code); }
+    catch (QrPixels.ScanFailure e) { assertEquals(code, e.code); assertFalse(e.getMessage().contains(BIND)); }
+  }
+  @Test public void syntheticBindingImage() throws Exception { assertEquals(BIND, QrPixels.decode(image(BIND), 500, 500)); }
+  @Test public void barePayloadAndWhitespace() throws Exception { assertEquals("  " + repeat('b') + "  ", QrPixels.decode(image("  " + repeat('b') + "  "), 500, 500)); }
+  @Test public void twoBindableCodesAreAmbiguous() throws Exception { failure("AMBIGUOUS", image(BIND, repeat('b')), 1000, 500); }
+  @Test public void unrelatedCodeDoesNotHideBindableCode() throws Exception { assertEquals(BIND, QrPixels.decode(image("https://example.invalid/", BIND), 1000, 500)); }
+  @Test public void unrelatedAndMalformedCodesRejected() throws Exception { failure("INVALID_BIND", image(BIND + "&extra=1"), 500, 500); }
+  @Test public void noCode() throws Exception { int[] white = new int[500 * 500]; Arrays.fill(white, -1); failure("NO_QR", white, 500, 500); }
+  @Test public void rotatedAndInvertedImages() throws Exception {
+    int[] pixels = image(BIND); int[] rotated = new int[pixels.length];
+    for (int y = 0; y < 500; y++) for (int x = 0; x < 500; x++) rotated[x * 500 + 499 - y] = pixels[y * 500 + x] ^ 0x00ffffff;
+    assertEquals(BIND, QrPixels.decode(rotated, 500, 500));
+  }
+  @Test public void sampledDimensionsStayBounded() {
+    assertEquals(1, QrImageSize.sample(800, 600));
+    assertEquals(8, QrImageSize.sample(12000, 9000));
+    assertEquals(64, QrImageSize.sample(100000, 100));
+  }
+}
