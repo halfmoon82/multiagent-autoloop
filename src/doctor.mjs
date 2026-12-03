@@ -79,6 +79,21 @@ function checkRules(home) {
     : pass(id, `rules.json 通过校验（${value.rules.length} 条规则）`);
 }
 
+function checkSchedulingRoute(home) {
+  const id = 'scheduling-route';
+  const rules = home ? readJson(path.join(home, 'rules.json')).value : null;
+  if (!Array.isArray(rules?.rules)) return skip(id, '规则文件不可用，无法检查调度消息接收规则');
+  const source = readJson(path.join(home, 'config.json')).value?.source;
+  if (typeof source?.name !== 'string' || !source.name || typeof source.key !== 'string' || !source.key) {
+    return fail(id, '事件来源名称或凭据未配置，无法发送调度消息', '按上游安装说明配置本机事件来源');
+  }
+  const matches = rules.rules.filter(rule => rule?.when?.source === source.name && Array.isArray(rule.when.types)
+    && rule.when.types.some(type => typeof type === 'string' && (type === '*' || type === 'scheduling.message'
+      || (type.endsWith('.*') && 'scheduling.message'.startsWith(type.slice(0, -1))))));
+  return matches.length ? pass(id, `存在 ${matches.length} 条接收调度消息的规则；实际派发及项目目录需另行核验`)
+    : fail(id, '没有接收调度会话消息的规则，消息不会派发', '配置调度消息接收规则并核实执行者及项目工作目录');
+}
+
 // 与管理后台共用 platform-probe 的实证探查（#501）：先取模型清单再探查，ACP 的「握手 + 模型清单」证据才算完整。
 async function defaultPlatformProbe(id, { entry, agent, selected }) {
   const target = { ...agent, command: agent.command || [entry.executable] };
@@ -219,7 +234,7 @@ export async function runDoctor(options = {}) {
     checkRules(home),
   ];
   if (phase === 'local') {
-    checks.push(...await checkSelectedPlatforms(home, options), ...checkProjectRoots(home, options));
+    checks.push(checkSchedulingRoute(home), ...await checkSelectedPlatforms(home, options), ...checkProjectRoots(home, options));
   } else {
     checks.push(...await publicChecks({
       home, fetchImpl,
