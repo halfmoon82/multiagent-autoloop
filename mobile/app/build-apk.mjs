@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { mergeNativeGradle } from './merge-native-gradle.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const authorized = process.env.AUTOLOOP_APK_BUILD_AUTHORIZED === '1';
@@ -133,15 +134,8 @@ function mergeManifest(manifestPath, additionsXml) {
 }
 
 function mergeGradle(gradlePath, additions) {
-  let gradle = readFileSync(gradlePath, 'utf8');
-  const lines = additions.split(/\r?\n/).map(line => line.trim()).filter(line => /^implementation\b/.test(line));
-  const missing = lines.filter(line => !gradle.includes(line));
-  if (!missing.length) return;
-  const open = gradle.indexOf('dependencies {');
-  if (open < 0) fail(10, '生成的 build.gradle 缺少 dependencies 块，无法合并原生依赖');
-  const brace = gradle.indexOf('{', open);
-  gradle = `${gradle.slice(0, brace + 1)}\n    ${missing.join('\n    ')}${gradle.slice(brace + 1)}`;
-  writeFileSync(gradlePath, gradle);
+  const gradle = readFileSync(gradlePath, 'utf8');
+  writeFileSync(gradlePath, mergeNativeGradle(gradle, additions));
 }
 
 function generatedAssetDirs() {
@@ -191,6 +185,19 @@ function copyMobileSources() {
   for (const dir of dirs) cpSync(MOBILE_SRC, path.join(dir, 'src'), { recursive: true });
 }
 
+// com.huawei.hms:push 不在 Google / Maven Central：在生成工程的顶层 build.gradle 追加华为仓库（与 ci.yml native-compile 同口径）。
+// 已声明则不重复追加；仓库地址不含凭据。
+const HUAWEI_MAVEN_URL = 'https://developer.huawei.com/repo/';
+const HUAWEI_MAVEN_DECLARED = /maven\s*\{\s*url\s*=?\s*(?:uri\()?\s*['"]https:\/\/developer\.huawei\.com\/repo\/['"]/;
+function ensureHuaweiMaven(rootGradlePath) {
+  if (!existsSync(rootGradlePath)) fail(10, '未找到生成的 android/build.gradle：请先成功执行 cap add android。');
+  const gradle = readFileSync(rootGradlePath, 'utf8');
+  // 幂等检查只认完整的 maven { url '…' } 声明（不是 URL 子串判断，也不涉及任何信任决策）。
+  if (HUAWEI_MAVEN_DECLARED.test(gradle)) return;
+  const block = `\nallprojects {\n  repositories {\n    maven { url '${HUAWEI_MAVEN_URL}' }\n  }\n}\n`;
+  writeFileSync(rootGradlePath, `${gradle.replace(/\s*$/, '\n')}${block}`);
+}
+
 function mergeNativeSources() {
   for (const file of [MANIFEST_ADDITIONS, GRADLE_DEPS]) {
     if (!existsSync(file)) fail(10, `缺少 native/ 原生接缝文件：${path.basename(file)}`);
@@ -203,6 +210,7 @@ function mergeNativeSources() {
   copyNativeRes();
   mergeManifest(manifestPath, readFileSync(MANIFEST_ADDITIONS, 'utf8'));
   mergeGradle(gradlePath, readFileSync(GRADLE_DEPS, 'utf8'));
+  ensureHuaweiMaven(path.join(here, 'android', 'build.gradle'));
   injectOfflineUrl();
   copyMobileSources();
 }

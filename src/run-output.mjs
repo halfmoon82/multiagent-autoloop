@@ -116,6 +116,26 @@ export function partialMessageFromStdout(text) {
 
 export const MAX_PARTIAL_MESSAGE_CHARS = 20000;
 
+// Only expose fixed labels: tool arguments and command output can contain secrets.
+export function readRunActivity({ root, runId } = {}) {
+  const file = listStdoutFiles(root, runId)[0];
+  if (!file) return '';
+  try {
+    const events = parseLines(readFileSync(file, 'utf8'));
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (['item.started', 'item.updated', 'item.completed'].includes(event.type)) {
+        if (event.item?.type === 'command_execution') return '最近活动：执行命令';
+        if (event.item?.type === 'file_change') return '最近活动：修改文件';
+        if (event.item?.type === 'mcp_tool_call' || event.item?.type === 'web_search') return '最近活动：调用工具';
+      }
+      if (event.type === 'assistant' && event.message?.content?.some(block => block?.type === 'tool_use')) return '最近活动：调用工具';
+      if (event.type === 'tool_progress') return '最近活动：调用工具';
+    }
+  } catch { /* Unavailable worker logs leave activity unknown. */ }
+  return '';
+}
+
 /** 读某一轮当前已产出的部分回复（不要求完成）；读不到返回 null。长度收敛，避免长轮撑爆前端。 */
 export function readPartialMessage({ root, runId, max = MAX_PARTIAL_MESSAGE_CHARS } = {}) {
   for (const file of listStdoutFiles(root, runId)) {

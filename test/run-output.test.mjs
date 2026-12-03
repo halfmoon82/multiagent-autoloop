@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { cleanFinalMessage, finalMessageFromStdout, readFinalMessage, readPartialMessage, MAX_FINAL_MESSAGE_CHARS } from '../src/run-output.mjs';
+import { cleanFinalMessage, finalMessageFromStdout, readFinalMessage, readPartialMessage, readRunActivity, MAX_FINAL_MESSAGE_CHARS } from '../src/run-output.mjs';
 
 // 复刻两种插件的真实输出形状（plugins/codex/agent.ts、plugins/claude/agent.ts 的 read() 解析口径）。
 const codexStdout = (...texts) => [
@@ -133,5 +133,20 @@ test('readPartialMessage：按最新 attempt/turn 发现 stdout，截断到上�
     assert.ok([...partial].length <= 20000 + 20);
     assert.equal(readPartialMessage({ root, runId: 999 }), null, '不存在的 run 返回 null');
     assert.equal(readPartialMessage({ root: null, runId: 42 }), null);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('最近活动只读取当前执行日志并隐藏工具输入', () => {
+  const root = runsRoot({
+    '42-1/stdout-1.log': JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: 'secret' } }),
+    '42-2/stdout-1.log': JSON.stringify({ type: 'thread.started' }),
+    '43-1/stdout-1.log': JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'secret' } }] } }),
+    '44-1/stdout-1.log': JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', arguments: 'secret' } }),
+  });
+  try {
+    assert.equal(readRunActivity({ root, runId: 42 }), '', '新尝试没有活动时不得回退到旧尝试');
+    assert.equal(readRunActivity({ root, runId: 43 }), '最近活动：调用工具');
+    assert.equal(readRunActivity({ root, runId: 44 }), '最近活动：调用工具');
+    assert.equal(readRunActivity({ root, runId: '../42' }), '');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

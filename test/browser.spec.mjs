@@ -1207,6 +1207,116 @@ try {
   assert.deepEqual(errors, [], '扫码绑定不得产生脚本错误');
   console.log('PASS browser: qr scan bind — fake camera frame decoded, bound, camera closed');
 
+  // ===== 扫码失败反馈（2026-12-03 真机：相机关闭后页面毫无变化）：手机视口下，失败文案在相机关闭后仍可见且在视口内 =====
+  // 覆盖相机桥的第二个 init script 在上一个之后执行，按 window.__camMode 决定帧/中断/空闲；只用合成码。
+  await page.addInitScript(() => {
+    window.AutoloopScanCamera = {
+      async open() {
+        window.__camOpened = (window.__camOpened || 0) + 1;
+        const mode = window.__camMode;
+        return {
+          read() {
+            if (mode === 'interrupt') throw Object.assign(new Error('track ended'), { name: 'CameraInterruptedError' });
+            if (mode === 'idle' || !window.__scanMatrix) return null;
+            const { size, modules } = window.__scanMatrix;
+            const scale = 6; const quiet = 4; const dim = (size + quiet * 2) * scale;
+            const canvas = document.createElement('canvas'); canvas.width = dim; canvas.height = dim;
+            const context = canvas.getContext('2d', { willReadFrequently: true });
+            context.fillStyle = '#fff'; context.fillRect(0, 0, dim, dim); context.fillStyle = '#000';
+            for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (modules[y][x]) context.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
+            return context.getImageData(0, 0, dim, dim);
+          },
+          close() { window.__camClosed = (window.__camClosed || 0) + 1; },
+        };
+      },
+    };
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const freshScanPage = async (mode, text) => {
+    await page.evaluate(() => sessionStorage.removeItem('__fake_secure_token'));
+    await page.goto(`${url}/mobile/`);
+    await page.locator('#scan-bind').waitFor({ state: 'visible' });
+    const matrix = encodeQr(text);
+    await page.evaluate(({ m, matrixValue }) => { window.__camMode = m; window.__scanMatrix = matrixValue; }, { m: mode, matrixValue: { size: matrix.size, modules: matrix.modules } });
+  };
+  const scanStatusInViewport = () => page.evaluate(() => {
+    const el = document.getElementById('scan-status'); const rect = el.getBoundingClientRect();
+    return { text: el.textContent, visible: rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight };
+  });
+  const bindRequests = [];
+  page.on('request', request => { if (request.url().includes('/api/mobile/bind')) bindRequests.push(request.url()); });
+
+  // 1) 识别成功但网络绑定失败：相机已关、取景框收起、失败原因在视口内，没有任何成功信号，且只提交一次。
+  const failQr = await (await fetch(`${url}/api/devices/bindings`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: '{}' })).json();
+  await freshScanPage('qr', failQr.qrPayload);
+  await page.route('**/api/mobile/bind', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }));
+  bindRequests.length = 0;
+  await page.evaluate(() => { window.__camClosed = 0; });
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => document.getElementById('scan-status')?.textContent?.includes('绑定未完成'));
+  const netFail = await scanStatusInViewport();
+  assert.ok(netFail.visible, '绑定失败文案必须在手机视口内可见');
+  assert.match(netFail.text, /请求失败/);
+  assert.equal(await page.locator('#scan-video').isVisible(), false, '失败后取景框收起');
+  assert.equal(await page.evaluate(() => window.__camClosed), 1, '识别后相机恰好关闭一次');
+  assert.equal(bindRequests.length, 1, '一次扫码只提交一次绑定');
+  assert.equal(await page.locator('#bind-payload').inputValue(), '', '一次性码不留在输入框');
+  const failBody = await page.locator('body').innerText();
+  assert.ok(!failBody.includes('绑定成功'), '网络绑定失败时不得出现成功信号');
+  assert.ok(!failBody.includes(failQr.token), '一次性令牌不得出现在页面');
+  await page.unroute('**/api/mobile/bind');
+  assert.equal(await page.locator('#scan-bind').isEnabled(), true, '失败后可以重新扫码');
+
+  // 2) 非 NoMoTo 二维码：不发绑定请求，相机关闭，提示可见。
+  await freshScanPage('qr', 'https://example.invalid/not-a-nomoto-code');
+  bindRequests.length = 0;
+  await page.evaluate(() => { window.__camClosed = 0; });
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => document.getElementById('scan-status')?.textContent?.includes('不是有效'));
+  assert.ok((await scanStatusInViewport()).visible, '无效二维码提示必须在视口内');
+  assert.equal(bindRequests.length, 0, '无效二维码不得发起绑定');
+  assert.equal(await page.evaluate(() => window.__camClosed), 1);
+  assert.equal(await page.locator('#scan-video').isVisible(), false);
+
+  // 3) 相机被系统中断：提示「中断」而不是「识别失败」，相机关闭。
+  await freshScanPage('interrupt', failQr.qrPayload);
+  await page.evaluate(() => { window.__camClosed = 0; });
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => document.getElementById('scan-status')?.textContent?.includes('中断'));
+  assert.ok((await scanStatusInViewport()).visible, '相机中断提示必须在视口内');
+  assert.equal(await page.evaluate(() => window.__camClosed), 1);
+
+  // 4) 真实 pagehide / beforeunload：取景中离开页面必须关闭相机，且不抛未捕获错误（事件对象不得被当成会话传入）。
+  await freshScanPage('idle', failQr.qrPayload);
+  await page.evaluate(() => { window.__camClosed = 0; window.__lateErrors = []; window.addEventListener('error', event => window.__lateErrors.push(event.message)); });
+  const errorsBefore = errors.length;
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => window.__camOpened >= 1 && document.getElementById('scan-video')?.hidden === false);
+  await page.evaluate(() => { window.dispatchEvent(new Event('pagehide')); });
+  assert.equal(await page.evaluate(() => window.__camClosed), 1, 'pagehide 必须关闭相机');
+  assert.equal(await page.locator('#scan-video').isVisible(), false);
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => window.__camOpened >= 2 && document.getElementById('scan-video')?.hidden === false);
+  await page.evaluate(() => { window.dispatchEvent(new Event('beforeunload')); });
+  assert.equal(await page.evaluate(() => window.__camClosed), 2, 'beforeunload 必须关闭相机');
+  assert.deepEqual(await page.evaluate(() => window.__lateErrors), [], '离开页面事件不得产生未捕获错误');
+  assert.equal(errors.length, errorsBefore, '离开页面事件不得产生页面错误');
+
+  // 5) 失败之后重新扫码可成功绑定（无残留状态），同时把页面恢复为后续回归期望的「已绑定待解锁」状态。
+  const retryQr = await (await fetch(`${url}/api/devices/bindings`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: '{}' })).json();
+  await freshScanPage('qr', retryQr.qrPayload);
+  bindRequests.length = 0;
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
+  assert.equal(bindRequests.length, 1, '重新扫码成功绑定且只提交一次');
+  assert.equal(await page.locator('#scan-status').innerText(), '', '成功后不留失败文案');
+
+  // 绑定接口的 503 会被 Chrome 记成资源加载错误：属本组回归主动制造的预期噪音，剔除后其余错误仍要为零。
+  for (let index = errors.length - 1; index >= 0; index--) if (errors[index].includes('/api/mobile/bind')) errors.splice(index, 1);
+  assert.deepEqual(errors, [], '扫码失败反馈回归不得产生脚本错误');
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  console.log('PASS browser: qr scan failure feedback — visible in mobile viewport, camera closed, no success signal, pagehide/beforeunload safe');
+
   // ===== 会话详情滚动回归（2026-11-21 真机事故：嵌套滚动区被提示词块挤压，详情拉不动；
   // 2026-11-23 #243 按主人要求改为手机对话框习惯：详情固定高、消息窗唯一滚动区、输入栏常驻底部。
   // 断言对象从整页 document 滚动改为消息窗自身滚动，锚定意图不变：可滚动/追新不拽走/回到底部/触摸可滑）

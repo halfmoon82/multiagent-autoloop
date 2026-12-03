@@ -277,6 +277,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     log.append(streaming);
   }
   if (!(session.messages || []).length && !session.liveText && !pending.length) log.append(el('div', 'empty', session.busy ? 'Agent 正在处理首轮分析…' : '还没有对话，发一条消息开始。'));
+
   card.append(log);
   // 状态行（设计稿 ② B，与 App 同源同义）：只剩一行变化的小字（最近活动 + 已运行时长），无胶囊、无圆点、无「正在运行」字样；空闲整行不渲染。
   const statusText = closed ? '' : composerStatusText(session);
