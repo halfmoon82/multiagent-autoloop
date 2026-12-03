@@ -51,6 +51,7 @@ const FILES = new Map([
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/archive-view.mjs', ['archive-view.mjs', 'text/javascript; charset=utf-8']], ['/archive.css', ['archive.css', 'text/css; charset=utf-8']],
   ['/session-limit.mjs', ['session-limit.mjs', 'text/javascript; charset=utf-8']],
+  ['/update-check.mjs', ['update-check.mjs', 'text/javascript; charset=utf-8']],
 ]);
 // 移动端壳资源（独立前端，不与 public/ 网页控制台混用）：固定白名单，不读取任意路径。
 const MOBILE = path.join(MODULE_DIR, '..', 'mobile', 'app', 'www');
@@ -362,7 +363,10 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/update-check') {
     const current = readConsoleVersion();
     if (!current) return jsonResponse(res, 200, { status: 'error', kind: 'console', current: null, error: 'unknown-version', message: '无法读取本地版本号，不能比较。' });
-    return jsonResponse(res, 200, await checkForUpdate({ kind: 'console', current, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) }));
+    // repoPath：本控制台所在仓库根（真实路径），前端「交给会话处理」据此预选项目；不在项目列表里就不预选。
+    let repoPath = null;
+    try { repoPath = realpathSync(path.join(MODULE_DIR, '..')); } catch { /* 取不到就不预选 */ }
+    return jsonResponse(res, 200, { ...(await checkForUpdate({ kind: 'console', current, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) })), repoPath });
   }
   if (req.method === 'GET' && url.pathname === '/api/session-archives') {
     const sessions = await config.schedulingSessions.listArchived();
