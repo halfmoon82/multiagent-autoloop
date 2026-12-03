@@ -28,7 +28,7 @@ export function openRuleForm({ rule, agents, sources, projects = [], api, onSave
   grid.append(resumeBox);
   const actions = el('div', 'dialog-actions'); const cancel = el('button', 'button secondary', '取消'); cancel.type = 'button'; cancel.addEventListener('click', () => dialog.close());
   const submit = el('button', 'button primary', rule ? '保存规则' : '创建规则'); submit.type = 'submit'; actions.append(cancel, submit);
-  form.append(title, el('p', 'subtle', '保存前会使用当前 Autoloop 版本校验，失败不会改动正式规则。'), grid, actions);
+  form.append(title, el('p', 'subtle', '保存前会使用当前版本校验，失败不会改动正式规则。'), grid, actions);
   if (rule) {
     fields.name.value = rule.name; fields.name.readOnly = true; fields.cwd.value = rule.cwd; fields.prompt.value = rule.prompt; fields.to.value = rule.to; fields.parallel.value = rule.parallel || ''; resume.checked = !!rule.resume;
     const isCron = !!rule.when?.cron; fields.trigger.value = isCron ? 'cron' : 'event'; fields.cron.value = rule.when?.cron || ''; fields.source.value = rule.when?.source || sources[0]?.id; fields.types.value = (rule.when?.types || []).join(', ');
