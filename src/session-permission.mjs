@@ -162,6 +162,8 @@ function analyzeSegment(tokens, depth) {
       i += GIT_GLOBAL_WITH_VALUE.has(list[i].text) ? 2 : 1;
     }
     if (inlineAlias) return ask('git -c 内联定义别名（alias.*），实际执行的命令无法静态审查，需要主人确认');
+    // reset --hard 丢弃未提交改动、不可恢复：按对外影响出卡（主人 2026-12-01/12-03 口径），不自动放行。
+    if (list[i]?.text === 'reset' && list.slice(i + 1).some(token => token.text === '--hard')) return ask('git reset --hard 会丢弃未提交改动且不可恢复，需要主人确认');
     if (PUSH_LIKE_SUBS.has(list[i]?.text)) {
       const verdict = analyzePush(list.slice(i + 1).map(token => token.text));
       // -C/--git-dir/--work-tree 让 push 落在另一个仓库：证据仓库会与推送仓库错绑（审阅 P2-1），剥标记维持决策卡。
@@ -336,8 +338,11 @@ export function decideByKind({ kind, params, known, workspace, writableDir }) {
   if (!toolKind) return result(kind === 'scheduling' ? deny('无法识别的权限请求（fail closed）') : ask('无法识别的权限请求，需要主人确认'));
 
   if (toolKind === 'read' || toolKind === 'search' || toolKind === 'think') return result(permit('只读操作'));
-  // 设计会话（计划未放行）：只读沙箱 + Plan Mode。除只读操作外的提权请求不静默拒绝，交给主人在会话内决策卡里决定。
-  if (kind === 'design') return result(ask('设计会话（计划未放行）请求越出只读范围的操作，需要主人确认'));
+  // design:auth-no-design-readonly-gate（2026-12-03 主人定）：设计会话放行前后权限一致，不再有「只读以外一律询问」。
+  // 放行只表示计划确认、可落盘建 DAG；设计会话与普通会话走同一矩阵（工作区内写、本地命令、feature 推送自动放行）。
+  // design:auth-six-categories-only：只有 docs/scheduling-contract.md 的 6 类（产品功能/个人隐私/财务/对外影响/
+  // 只有主人掌握的凭据或授权/穷举失败）与既有硬拒绝产生决策卡；拿不准分类按对外影响出卡（下方 ask 兜底），
+  // 强推、删远端分支仍硬拒绝，reset --hard 等破坏性本地操作按对外影响出卡（analyzeSegment）。
   if (toolKind === 'edit') {
     const root = kind === 'scheduling' ? writableDir : workspace;
     if (!root) return result(deny('没有可写范围'));
@@ -346,7 +351,7 @@ export function decideByKind({ kind, params, known, workspace, writableDir }) {
     return result(kind === 'scheduling' ? deny('调度会话只能编辑 AGENT_AUTOLOOP_HOME/scripts') : ask('写入越出项目工作区，需要主人确认'));
   }
   if (kind === 'scheduling') return result(deny(`调度会话不允许 ${toolKind}（shell/网络/合并等远端动作由派发的 worker 执行）`));
-  // 以下仅普通会话（含已放行落盘的设计会话）：GitHub 推送 feature 分支 / 开 PR / 合并 PR 已由主人预授权给所有会话。
+  // 以下普通会话与设计会话（放行前后同口径）：GitHub 推送 feature 分支 / 开 PR / 合并 PR 已由主人预授权给所有会话。
   if (toolKind === 'fetch') return result(permit('网络访问'));
   if (toolKind === 'execute') {
     if (!command) return result(deny('无法取得待执行命令（fail closed）'));
@@ -360,5 +365,5 @@ export function decideByKind({ kind, params, known, workspace, writableDir }) {
     }
     return result({ ...analysis, cwd: analysis.pushCwd || cwd || workspace || '' });
   }
-  return result(ask(`${kind === 'normal' ? '普通' : kind}会话请求 ${toolKind} 类操作，需要主人确认`));
+  return result(ask(`${kind === 'normal' ? '普通' : kind === 'design' ? '设计' : kind}会话请求 ${toolKind} 类操作，需要主人确认`));
 }
