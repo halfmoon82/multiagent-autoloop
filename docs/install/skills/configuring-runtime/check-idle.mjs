@@ -14,7 +14,9 @@ if (!base || base.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].i
 const timeoutMs = Math.min(60000, Math.max(500, Number(args['timeout-ms']) || 10000));
 
 const busyRun = new Set(['claimed', 'queued']);
-const idleSession = new Set(['idle', 'error', 'closed']);
+// 与上游 src/server.mjs 的 HUB_TERMINAL_STATES 同口径（不含 unknown）。
+const terminalRun = new Set(['done', 'completed', 'succeeded', 'nothing', 'failed', 'error', 'cancelled', 'canceled', 'refusal', 'refused']);
+const idleSession =new Set(['idle', 'error', 'closed']);
 const busySession = new Set(['running', 'initializing', 'closing']);
 
 async function read(pathname) {
@@ -27,8 +29,9 @@ export function judgeHub(state) {
   const states = state.runs.map(run => run?.state);
   const busy = states.filter(s => busyRun.has(s)).length;
   if (busy) return { verdict: 'busy', reason: `${busy} hub run(s) claimed or queued` };
-  const odd = states.filter(s => typeof s !== 'string').length;
-  return odd ? { verdict: 'unknown', reason: 'hub run without a state' } : { verdict: 'idle' };
+  // 只有明确终态才算空闲；unknown（丢心跳的正常状态）、未识别字符串、缺失状态一律要求等待。
+  const unconfirmed = states.filter(s => typeof s !== 'string' || !terminalRun.has(s)).length;
+  return unconfirmed ? { verdict: 'unknown', reason: `${unconfirmed} hub run(s) without an explicit terminal state` } : { verdict: 'idle' };
 }
 export function judgeSessions(list) {
   const sessions = Array.isArray(list) ? list : null;

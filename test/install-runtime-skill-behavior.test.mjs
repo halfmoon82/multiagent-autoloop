@@ -173,6 +173,25 @@ test('空闲门禁：读不到/非 JSON/未知状态一律 fail-closed（退出 
   await withConsole({ state: { nothing: true }, sessions: [] }, async url => assert.equal((await idleCheck(url)).code, 4));
   await withConsole({ state: RUNS_IDLE, sessions: [], stateStatus: 500 }, async url => assert.equal((await idleCheck(url)).code, 4));
 });
+test('空闲门禁：Hub run 状态 unknown（丢心跳的正常状态）或未识别字符串 → 不空闲（退出 4，等待）', async () => {
+  const idleSessions = [{ id: 's', status: 'idle', pendingPermissions: [], queuedCount: 0 }];
+  for (const state of ['unknown', 'brand-new-state', '', 'DONE', 'running']) {
+    await withConsole({ state: { runs: [{ id: 1, state }] }, sessions: idleSessions }, async url => {
+      const { code, report } = await idleCheck(url);
+      assert.equal(code, 4, `state=${JSON.stringify(state)}`); assert.equal(report.idle, false); assert.equal(report.hub.verdict, 'unknown');
+    });
+  }
+  // 一个终态 run 不能掩盖另一个 unknown run
+  await withConsole({ state: { runs: [{ id: 1, state: 'done' }, { id: 2, state: 'unknown' }] }, sessions: idleSessions }, async url => assert.equal((await idleCheck(url)).code, 4));
+  // queued/claimed 仍是 busy（退出 3），优先于 unknown
+  await withConsole({ state: { runs: [{ id: 1, state: 'unknown' }, { id: 2, state: 'queued' }] }, sessions: idleSessions }, async url => assert.equal((await idleCheck(url)).code, 3));
+});
+test('空闲门禁：Hub 全部为上游明确终态才算空闲（退出 0）', async () => {
+  const idleSessions = [{ id: 's', status: 'idle', pendingPermissions: [], queuedCount: 0 }];
+  const runs = ['done', 'completed', 'succeeded', 'nothing', 'failed', 'error', 'cancelled', 'canceled', 'refusal', 'refused'].map((state, id) => ({ id, state }));
+  await withConsole({ state: { runs }, sessions: idleSessions }, async url => assert.equal((await idleCheck(url)).code, 0));
+  await withConsole({ state: { runs: [] }, sessions: idleSessions }, async url => assert.equal((await idleCheck(url)).code, 0));
+});
 test('空闲门禁：控制台不可达 → 退出 4；非本机 URL 被拒绝', async () => {
   assert.equal((await idleCheck('http://127.0.0.1:1')).code, 4);
   assert.equal(spawnSync(process.execPath, [IDLE, '--console-url', 'http://example.com'], { cwd: REPO, encoding: 'utf8' }).status, 2);
