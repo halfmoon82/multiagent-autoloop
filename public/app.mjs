@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, composerStatusText, renderComposerStatusLine } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el } from './views.mjs';
@@ -8,7 +8,7 @@ import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
 import { mountUpdateCheck, handoffPrompt, pickConsoleProject } from './update-check.mjs';
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
-const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {} };
+const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {} };
 const $ = id => document.getElementById(id);
 // 非键控列表统一走稳定替换：容器内有选区/聚焦输入/指针按下时冻结本轮，
 // 交互结束后下一轮轮询自动补齐（键控列表见下方 replaceKeyedPreserving）
@@ -250,7 +250,7 @@ function renderSessionsChrome(sessions) {
   const selected = tabList.find(session => session.id === state.selectedSession) || tabList[0] || null;
   let workspaceNodes;
   if (archive) {
-    workspaceNodes = renderArchivedSessions([archive], state.projects);
+    workspaceNodes = renderArchivedSessions([archive], state.projects, state.sessionPlatforms, state.resumePlatformChoice);
   } else if (selected) {
     workspaceNodes = [renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: state.artifactsPanel, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [] })];
   } else {
@@ -402,7 +402,7 @@ document.addEventListener('click', async event => {
       await refresh();
       return;
     }
-    if (action === 'view-archive') { state.archivedView = id; state.selectedSession = ''; render(); return; }
+    if (action === 'view-archive') { if (!state.sessionPlatforms.length) await loadSessionPlatforms(); state.archivedView = id; state.selectedSession = ''; render(); return; }
     if (action === 'approve-plan') {
       if (!confirm('确认计划已定稿？放行后该设计会话将退出 Plan Mode 并获得本仓库工作区写权限，立即落盘计划文档并登记 GitHub 事项（AGENTS.md §10）。')) return;
       const released = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/approve-plan`, { method: 'POST', body: JSON.stringify({}) });
@@ -413,7 +413,10 @@ document.addEventListener('click', async event => {
     if (action === 'design-authorize') { showView('authorize'); return; }
     if (action === 'continue-session') {
       if (!confirm('继续调度将新建会话、注入该存档最近 10 轮转录，并启动 Codex 消耗模型额度。继续？')) return;
-      const resumed = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/continue`, { method: 'POST', body: JSON.stringify({}) });
+      // design:resume-platform-dropdown / design:resume-no-fallback：以下拉所选为准；分档未开启或平台握手失败时服务端报错，这里只提示，不换平台。
+      // 选择存在 state（change 事件写入），不读 DOM：轮询重建的下拉可能已被冲回默认。
+      const platform = state.resumePlatformChoice[id] || undefined;
+      const resumed = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/continue`, { method: 'POST', body: JSON.stringify({ platform }) });
       showNotice(`会话 ${resumed.id.slice(0, 8)} 已从存档继续。`);
       state.projectFilter = resumed.project || '';
       state.sessionTab = resumed.kind || 'scheduling'; state.selectedSession = resumed.id; state.archivedView = '';
@@ -678,6 +681,9 @@ function refreshSessionAttachmentChips(sessionId) {
   container.replaceChildren(...renderSessionAttachmentChips(sessionId, state.attachments[sessionId] || []));
 }
 document.addEventListener('change', async event => {
+  // design:resume-platform-dropdown：记下存档卡的平台改选，轮询重建时据此恢复，继续调度以此为准。
+  const resumeSelect = event.target instanceof HTMLSelectElement && event.target.dataset.resumePlatform ? event.target : null;
+  if (resumeSelect) { state.resumePlatformChoice[resumeSelect.dataset.resumePlatform] = resumeSelect.value; return; }
   const input = event.target instanceof HTMLInputElement && event.target.classList.contains('session-attachment-input') ? event.target : null;
   if (!input) return;
   const sessionId = input.dataset.id || '';
@@ -742,7 +748,8 @@ async function loadSessionPlatforms() {
   const previous = select.value;
   try {
     const { platforms = [] } = await api('/api/session-platforms');
-    select.replaceChildren(new Option('默认（管理后台设置）', ''), ...platforms.map(item => new Option(`${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ` · ⚠ 状态未知${item.unavailableReason ? `（${item.unavailableReason}）` : ''}，可试运行` : ''}`, item.id)));
+    state.sessionPlatforms = platforms;
+    select.replaceChildren(new Option('默认（管理后台设置）', ''), ...platforms.map(item => new Option(platformOptionLabel(item), item.id)));
     if ([...select.options].some(option => option.value === previous)) select.value = previous;
   } catch { /* 平台清单暂不可用：保留「默认」，不阻断创建 */ }
 }

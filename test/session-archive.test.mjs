@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { SessionArchive, ArchiveError, CONTINUATION_TURNS } from '../src/session-archive.mjs';
+import { SessionArchive, ArchiveError, CONTINUATION_TURNS, resumeArchivedSession } from '../src/session-archive.mjs';
 
 const root = () => mkdtempSync(path.join(tmpdir(), 'archive-home-'));
 
@@ -97,4 +97,249 @@ test('continuation prompt carries the last turns and a resume instruction', asyn
   assert.match(prompt, /先简要汇报上次中断时的状态/);
   assert.ok(!prompt.includes('消息0') && !prompt.includes('消息3'), 'older turns are left out');
   assert.ok(prompt.includes('消息4') && prompt.includes('消息13'), `the last ${CONTINUATION_TURNS} turns are included`);
+});
+
+// design:resume-platform-dropdown / design:resume-no-fallback
+const resumeFixture = async () => {
+  const home = root();
+  const archive = new SessionArchive(home);
+  const id = 'abababab-0000-0000-0000-000000000001';
+  await archive.save({ id, kind: 'design', project: '/p/demo', agent: 'Codex ACP', platform: 'old-platform', prompt: '首轮', messages: [{ role: 'user', text: '继续', at: '2026-11-15T01:00:00Z' }], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', closedAt: null, endStatus: 'interrupted' });
+  const starts = [];
+  const manager = { archive, async start(options) { starts.push(options); if (options.platform === 'dead') { const e = new Error('所选平台 ACP 握手失败，未启动会话'); e.status = 502; throw e; } return { id: 'new-session' }; } };
+  return { id, starts, manager };
+};
+
+test('resume: 默认平台 = 管理后台平台，不带旧存档平台', async () => {
+  const { id, starts, manager } = await resumeFixture();
+  const result = await resumeArchivedSession(manager, id, { tieringEnabled: true });
+  assert.equal(result.id, 'new-session');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].platform, null, '不回退存档里的旧平台');
+  assert.equal(starts[0].continuedFrom, id);
+});
+
+test('resume: 分档未开启且没选平台 → 提示并且不创建会话', async () => {
+  const { id, starts, manager } = await resumeFixture();
+  await assert.rejects(() => resumeArchivedSession(manager, id, { tieringEnabled: false }), /管理后台未开启平台分档，请先开启/);
+  assert.equal(starts.length, 0);
+});
+
+test('resume: 显式改选以选的为准，即使分档未开启', async () => {
+  const { id, starts, manager } = await resumeFixture();
+  await resumeArchivedSession(manager, id, { platform: ' codebuddy ', tieringEnabled: false });
+  assert.equal(starts[0].platform, 'codebuddy');
+});
+
+test('resume: 调度会话走 Hub 不按平台启动，分档未开启也不拦截', async () => {
+  const { starts, manager } = await resumeFixture();
+  const sid = 'abababab-0000-0000-0000-000000000002';
+  await manager.archive.save({ id: sid, kind: 'scheduling', project: '/p/demo', agent: 'Codex ACP', prompt: '首轮', messages: [], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', closedAt: null, endStatus: 'closed' });
+  await resumeArchivedSession(manager, sid, { tieringEnabled: false });
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].kind, 'scheduling');
+  assert.equal(starts[0].platform, null);
+});
+
+test('resume: 调度会话指定平台 → 拒绝，不静默忽略所选平台', async () => {
+  const { starts, manager } = await resumeFixture();
+  const sid = 'abababab-0000-0000-0000-000000000003';
+  await manager.archive.save({ id: sid, kind: 'scheduling', project: '/p/demo', agent: 'Codex ACP', prompt: '首轮', messages: [], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', closedAt: null, endStatus: 'closed' });
+  await assert.rejects(() => resumeArchivedSession(manager, sid, { platform: 'claude', tieringEnabled: true }), error => error instanceof ArchiveError && error.status === 400 && /不能指定平台/.test(error.message));
+  assert.equal(starts.length, 0);
+});
+
+test('resume: 失败提示写明未创建会话、不回退旧平台；同项目冲突原样上抛', async () => {
+  const { id, manager } = await resumeFixture();
+  await assert.rejects(() => resumeArchivedSession(manager, id, { tieringEnabled: false }), error => error.status === 409 && /未创建会话，不回退旧平台/.test(error.message));
+  await assert.rejects(() => resumeArchivedSession(manager, id, { platform: 'dead' }), error => error.status === 502 && /握手失败.*。未创建会话，不回退旧平台/.test(error.message));
+  const conflict = { sessionId: 'x', kind: 'design', project: '/p/demo' };
+  manager.start = async () => { const e = new Error('项目已有进行中的设计会话'); e.status = 409; e.conflict = conflict; throw e; };
+  await assert.rejects(() => resumeArchivedSession(manager, id, { tieringEnabled: true }), error => error.conflict === conflict);
+});
+
+test('resume: 所选平台握手失败 → 原样报错，不换平台重试', async () => {
+  const { id, starts, manager } = await resumeFixture();
+  await assert.rejects(() => resumeArchivedSession(manager, id, { platform: 'dead', tieringEnabled: true }), /握手失败/);
+  assert.equal(starts.length, 1, '只尝试一次，不回退');
+  assert.equal(starts[0].platform, 'dead');
+});
+
+// 路由层：网页 /api/scheduling-sessions/:id/continue 与 App /api/mobile/sessions/:id/continue 共用同一平台决策。
+// design:resume-platform-dropdown（两端）/ design:resume-no-fallback
+const routeFixture = async (t, { tiering = true } = {}) => {
+  const { mkdirSync, rmSync } = await import('node:fs');
+  const { createConsoleServer } = await import('../src/server.mjs');
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { listen, close } = await import('./helpers.mjs');
+  const home = root();
+  const project = path.join(home, 'demo');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  const rulesFile = path.join(home, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ rules: [], agents: {}, sources: {} }));
+  writeFileSync(path.join(home, 'platform-models.json'), JSON.stringify({ enabled: tiering }));
+  const archive = new SessionArchive(path.join(home, 'archive'));
+  const id = 'cdcdcdcd-0000-0000-0000-000000000001';
+  await archive.save({ id, kind: 'design', project, agent: 'Codex ACP', platform: 'old-platform', prompt: '首轮', messages: [{ role: 'user', text: '继续', at: '2026-11-15T01:00:00Z' }], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', closedAt: null, endStatus: 'interrupted' });
+  const starts = [];
+  const sessions = {
+    archive,
+    async listArchived() { return [await archive.read(id)]; },
+    async continueSession() { throw new Error('旧 continueSession 会回退存档平台，不应被调用'); },
+    async start(options) {
+      starts.push(options);
+      if (options.platform === 'dead') { const e = new Error('所选平台 ACP 握手失败，未启动会话'); e.status = 502; throw e; }
+      return { id: 'new-session', kind: options.kind, platform: options.platform || 'admin-default' };
+    },
+    async list() { return []; },
+  };
+  const store = createDeviceStore({ file: path.join(home, 'device-auth.json') });
+  const bound = store.bindDevice({ token: store.createBinding().token, name: '测试手机', platform: 'Android' });
+  const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:9', ownerKey: 'k', sourceKey: 's', host: '127.0.0.1', root: home, rulesFile, projectRoots: [home], deviceAuth: store }, sessions);
+  const url = await listen(server);
+  t.after(async () => { await close(server); rmSync(home, { recursive: true, force: true }); });
+  const post = (pathname, body, extra = {}) => fetch(url + pathname, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: url, ...extra }, body: JSON.stringify(body), signal: AbortSignal.timeout(6000) });
+  return {
+    id, starts,
+    web: body => post(`/api/scheduling-sessions/${id}/continue`, body),
+    app: (body, extra = {}) => post(`/api/mobile/sessions/${id}/continue`, body, { 'x-forwarded-proto': 'https', 'x-device-token': bound.deviceToken, ...extra }),
+  };
+};
+
+for (const side of ['web', 'app']) {
+  test(`resume route (${side}): 默认 = 管理后台平台，不回退存档旧平台`, async t => {
+    const ctx = await routeFixture(t);
+    const response = await ctx[side]({});
+    assert.equal(response.status, 201);
+    assert.equal(ctx.starts.length, 1);
+    assert.equal(ctx.starts[0].platform, null);
+    assert.equal(ctx.starts[0].continuedFrom, ctx.id);
+  });
+  test(`resume route (${side}): 显式改选以选的为准`, async t => {
+    const ctx = await routeFixture(t);
+    assert.equal((await ctx[side]({ platform: 'claude' })).status, 201);
+    assert.equal(ctx.starts[0].platform, 'claude');
+  });
+  test(`resume route (${side}): 分档未开启 → 409 提示，不创建会话`, async t => {
+    const ctx = await routeFixture(t, { tiering: false });
+    const response = await ctx[side]({});
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /管理后台未开启平台分档，请先开启/);
+    assert.equal(ctx.starts.length, 0);
+  });
+  test(`resume route (${side}): 所选平台握手失败 → 报错，只尝试一次`, async t => {
+    const ctx = await routeFixture(t);
+    const response = await ctx[side]({ platform: 'dead' });
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error, /握手失败.*不回退旧平台/);
+    assert.equal(ctx.starts.length, 1);
+  });
+}
+
+test('resume route (app): 未绑定 401、缺控制台标记 403、平台非字符串 400', async t => {
+  const ctx = await routeFixture(t);
+  assert.equal((await ctx.app({}, { 'x-device-token': '' })).status, 401);
+  assert.equal((await ctx.app({}, { 'x-console-request': '' })).status, 403);
+  assert.equal((await ctx.app({ platform: 42 })).status, 400);
+  assert.equal(ctx.starts.length, 0);
+});
+
+// App 端：继续调度旁的平台下拉与请求（mobile/app/www/pages/sessions.mjs）。
+test('App resume: 下拉默认 = 管理后台平台，调度会话置灰', async () => {
+  const { resumePlatformOptions, RESUME_DEFAULT_LABEL } = await import('../mobile/app/www/pages/sessions.mjs');
+  const design = resumePlatformOptions([{ id: 'claude', name: 'Claude Code', defaultModel: 'm1' }, { id: '' }, null], 'design');
+  assert.equal(design.disabled, false);
+  assert.deepEqual(design.options.map(item => item.id), ['', 'claude']);
+  assert.equal(design.options[0].label, RESUME_DEFAULT_LABEL);
+  assert.equal(design.options[1].label, 'Claude Code · m1');
+  const sched = resumePlatformOptions([{ id: 'claude', name: 'Claude Code' }], 'scheduling');
+  assert.equal(sched.disabled, true);
+  assert.deepEqual(sched.options.map(item => item.id), ['']);
+});
+
+test('App resume: 带所选平台请求；失败抛服务端原文且只请求一次', async () => {
+  const { requestResume } = await import('../mobile/app/www/pages/sessions.mjs');
+  const client = { origin: 'https://console.example', tokenStore: { get: async () => 'dev-token' } };
+  const calls = [];
+  const reply = (status, body) => async (url, init) => { calls.push([url, init]); return { ok: status < 400, status, json: async () => body }; };
+  assert.equal((await requestResume(client, 'abc', 'claude', { fetchImpl: reply(201, { id: 'new' }) })).id, 'new');
+  assert.equal(new URL(calls[0][0]).pathname, '/api/mobile/sessions/abc/continue');
+  assert.deepEqual(JSON.parse(calls[0][1].body), { platform: 'claude' });
+  assert.equal(calls[0][1].headers['x-device-token'], 'dev-token');
+  await requestResume(client, 'abc', '', { fetchImpl: reply(201, { id: 'new' }) });
+  assert.deepEqual(JSON.parse(calls[1][1].body), {}, '没选 = 管理后台平台，不带旧平台');
+  await assert.rejects(() => requestResume(client, 'abc', '', { fetchImpl: reply(409, { error: '管理后台未开启平台分档，请先开启。未创建会话，不回退旧平台' }) }), /管理后台未开启平台分档，请先开启/);
+  await assert.rejects(() => requestResume(client, 'abc', 'dead', { fetchImpl: reply(502, { error: '所选平台 ACP 握手失败，未启动会话。未创建会话，不回退旧平台' }) }), /握手失败/);
+  assert.equal(calls.length, 4, '失败不换平台重试');
+});
+
+// 网页端：存档卡「继续调度」旁的平台下拉渲染（public/views.mjs renderArchivedSessions）。
+test('web resume: 下拉默认 = 管理后台平台，列出可选平台；调度会话置灰；项目不可用时禁用', async t => {
+  const saved = { document: globalThis.document, Option: globalThis.Option };
+  t.after(() => { globalThis.document = saved.document; globalThis.Option = saved.Option; });
+  const makeNode = tag => ({ tag, className: '', textContent: '', dataset: {}, children: [], attrs: {},
+    append(...items) { this.children.push(...items); }, prepend(...items) { this.children.unshift(...items); },
+    appendChild(item) { this.children.push(item); return item; },
+    setAttribute(key, value) { this.attrs[key] = value; }, addEventListener() {}, classList: { add() {}, remove() {}, toggle() {} } });
+  globalThis.document = { createElement: makeNode, createTextNode: text => ({ textContent: String(text) }) };
+  globalThis.Option = class { constructor(text, value) { this.text = text; this.value = value; } };
+  const { renderArchivedSessions } = await import('../public/views.mjs');
+  const record = (id, kind) => ({ id, kind, project: '/p/demo', platform: 'old-platform', messages: [], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', endStatus: 'closed' });
+  const find = (node, match) => match(node) ? node : (node.children || []).map(child => find(child, match)).find(Boolean);
+  const selectOf = card => find(card, node => node.tag === 'select');
+  const platforms = [{ id: 'claude', name: 'Claude Code', defaultModel: 'm1' }];
+
+  const [design] = renderArchivedSessions([record('aaaaaaaa-1', 'design')], [{ path: '/p/demo' }], platforms);
+  const select = selectOf(design);
+  assert.equal(select.dataset.resumePlatform, 'aaaaaaaa-1');
+  assert.equal(select.disabled, false);
+  assert.deepEqual(select.children.map(option => option.value), ['', 'claude'], '首项留空 = 管理后台平台，不出现存档旧平台');
+  assert.equal(select.children[0].text, '默认（管理后台设置）');
+  assert.equal(select.children[1].text, 'Claude Code · m1');
+
+  const sched = selectOf(renderArchivedSessions([record('bbbbbbbb-1', 'scheduling')], [{ path: '/p/demo' }], platforms)[0]);
+  assert.equal(sched.disabled, true);
+  assert.deepEqual(sched.children.map(option => option.value), ['']);
+
+  const gone = selectOf(renderArchivedSessions([record('cccccccc-1', 'design')], [], platforms)[0]);
+  assert.equal(gone.disabled, true, '项目不可用时下拉随按钮一起禁用');
+});
+
+// 返工 P1：轮询每 1–2 秒重建存档卡，下拉选中值不得被冲回「默认」，否则点继续调度会静默改用管理后台平台。
+test('web resume: 选定平台后重新渲染不丢值；所选平台已不在清单时保留原选择、不静默换回默认', async t => {
+  const saved = { document: globalThis.document, Option: globalThis.Option };
+  t.after(() => { globalThis.document = saved.document; globalThis.Option = saved.Option; });
+  const makeNode = tag => ({ tag, className: '', textContent: '', dataset: {}, children: [], attrs: {},
+    append(...items) { this.children.push(...items); }, prepend(...items) { this.children.unshift(...items); },
+    appendChild(item) { this.children.push(item); return item; },
+    setAttribute(key, value) { this.attrs[key] = value; }, addEventListener() {}, classList: { add() {}, remove() {}, toggle() {} } });
+  globalThis.document = { createElement: makeNode, createTextNode: text => ({ textContent: String(text) }) };
+  globalThis.Option = class { constructor(text, value, defaultSelected = false, selected = false) { this.text = text; this.value = value; this.defaultSelected = defaultSelected; this.selected = selected; } };
+  const { renderArchivedSessions } = await import('../public/views.mjs');
+  const record = { id: 'dddddddd-1', kind: 'normal', project: '/p/demo', platform: 'old-platform', messages: [], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', endStatus: 'closed' };
+  const find = (node, match) => match(node) ? node : (node.children || []).map(child => find(child, match)).find(Boolean);
+  const selectOf = card => find(card, node => node.tag === 'select');
+  const chosenOf = select => select.children.filter(option => option.selected).map(option => option.value);
+  const platforms = [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex' }];
+
+  // 显式改选 codex 后的下一轮重建：仍选中 codex
+  const kept = selectOf(renderArchivedSessions([record], [{ path: '/p/demo' }], platforms, { 'dddddddd-1': 'codex' })[0]);
+  assert.deepEqual(chosenOf(kept), ['codex']);
+  assert.equal(kept.value, 'codex');
+  // 没改选：默认项选中
+  const fresh = selectOf(renderArchivedSessions([record], [{ path: '/p/demo' }], platforms, {})[0]);
+  assert.deepEqual(chosenOf(fresh), ['']);
+  // 所选平台从清单消失：保留该选择（服务端会报不可用），不退回默认、不回退存档旧平台
+  const vanished = selectOf(renderArchivedSessions([record], [{ path: '/p/demo' }], [platforms[0]], { 'dddddddd-1': 'codex' })[0]);
+  assert.deepEqual(chosenOf(vanished), ['codex']);
+  assert.ok(!vanished.children.some(option => option.value === 'old-platform'));
+});
+
+test('web resume: app.mjs 把下拉改选记进 state，重建时传回，继续调度按 state 取平台', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../public/app.mjs', import.meta.url), 'utf8');
+  assert.match(source, /resumePlatformChoice\s*:\s*\{\}/, 'state 里有每个存档的平台选择');
+  assert.match(source, /renderArchivedSessions\(\[archive\], state\.projects, state\.sessionPlatforms, state\.resumePlatformChoice\)/);
+  assert.match(source, /dataset\.resumePlatform[\s\S]{0,300}state\.resumePlatformChoice\[[^\]]+\]\s*=/, 'change 事件写回 state');
+  assert.match(source, /const platform = state\.resumePlatformChoice\[id\] \|\| undefined/, '继续调度只认 state 里的选择');
 });

@@ -100,6 +100,44 @@ export async function requestProjectCreate(client, { name, retryRemote = false, 
   return { status: 'network-error', message };
 }
 
+// ---- 继续调度的平台下拉（设计稿 ⑤，与网页 public/views.mjs 同一套） ----
+// design:resume-platform-dropdown：「继续调度」旁加平台下拉，留空 = 管理后台平台；选了以选的为准。
+// 平台分档只管设计/普通会话；调度会话由中台规则分派执行者，下拉置灰（服务端同样拒绝指定平台）。
+export const RESUME_DEFAULT_LABEL = '默认（管理后台设置）';
+export function resumePlatformOptions(platforms = [], kind = 'scheduling') {
+  const tiered = kind === 'design' || kind === 'normal';
+  if (!tiered) return { disabled: true, hint: '调度会话由中台规则分派执行者，不按平台启动', options: [{ id: '', label: '中台规则分派' }] };
+  const items = (Array.isArray(platforms) ? platforms : []).filter(item => item && typeof item.id === 'string' && item.id)
+    .map(item => ({ id: item.id, label: `${item.name || item.id}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ` · ⚠ 状态未知${item.unavailableReason ? `（${item.unavailableReason}）` : ''}，可试运行` : ''}` }));
+  return { disabled: false, hint: '', options: [{ id: '', label: RESUME_DEFAULT_LABEL }, ...items] };
+}
+
+// design:resume-no-fallback：带上所选平台调设备鉴权写路由；失败（分档未开启 / 握手失败）抛出服务端原文，
+// 不换平台重试、不回退旧平台。成功返回新会话。
+export async function requestResume(client, id, platform = '', { fetchImpl } = {}) {
+  const value = String(id ?? '').trim();
+  if (!value) throw new Error('会话不存在或已失效');
+  let token;
+  try { token = await client.tokenStore.get(); } catch { token = null; }
+  if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+  const url = new URL(`/api/mobile/sessions/${encodeURIComponent(value)}/continue`, client.origin);
+  if (url.origin !== new URL(client.origin).origin) throw new Error('写操作目标不是当前控制台');
+  const chosen = String(platform ?? '').trim();
+  const doFetch = fetchImpl || ((target, init) => globalThis.fetch(target, init));
+  let response;
+  try {
+    response = await doFetch(url.toString(), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
+      body: JSON.stringify(chosen ? { platform: chosen } : {}),
+    });
+  } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+  let payload = {};
+  try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
+  if (!response.ok) throw new Error(String(payload?.error || `操作失败（${response.status}），请重试`));
+  return payload;
+}
+
 // ---- 会话搜索（app-session-search，设计面 app-session-search）：纯逻辑，便于脱离 DOM 测试 ----
 // 口径与网页版 public/views.mjs 的 searchSessions 一致：标题 / 首轮提示词 / 项目名 / 归档摘要（不含完整转录）。
 // 设计合同：states results / empty-result；interactions keyword-search / grouped-active-archived / open-archived-result。
@@ -394,8 +432,11 @@ export function mount(ctx) {
   const archiveBody = node('div', { className: 'sessions-archive-body' });
   const archiveRestore = node('button', { type: 'button', className: 'sessions-restore primary', text: '继续调度 · 新建会话' });
   const archiveBack = node('button', { type: 'button', className: 'sessions-back', text: '‹ 会话列表' });
+  // design:resume-platform-dropdown：「继续调度」旁的平台下拉。
+  const archivePlatform = node('select', { className: 'sessions-project-select sessions-resume-platform', attrs: { 'aria-label': '继续调度的平台' } });
+  const archiveResume = node('div', { className: 'sessions-resume-row' }, [archivePlatform, archiveRestore]);
   const archiveView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'archive', hidden: '' } }, [
-    archiveBack, archiveBody, archiveRestore,
+    archiveBack, archiveBody, archiveResume,
   ]);
 
   const newProjects = node('select', { className: 'sessions-project-select', attrs: { 'aria-label': '项目工作区' } });
@@ -1494,7 +1535,19 @@ export function mount(ctx) {
       archiveBody.appendChild(box);
     }
     archiveRestore.hidden = Boolean(detail.empty);
+    archiveResume.hidden = Boolean(detail.empty);
+    renderResumePlatform(record);
     showView('archive', { navId: record.id });
+    // 平台清单每次进入存档页刷新一次；读取失败保留「默认」，不阻断继续调度。
+    if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; if (state.archiveRecord === record) renderResumePlatform(record); }).catch(() => {});
+  }
+  function renderResumePlatform(record) {
+    const previous = archivePlatform.value;
+    const view = resumePlatformOptions(state.platforms, record?.kind);
+    archivePlatform.replaceChildren(...view.options.map(item => node('option', { text: item.label, attrs: { value: item.id } })));
+    archivePlatform.disabled = view.disabled;
+    archivePlatform.title = view.hint;
+    archivePlatform.value = view.options.some(item => item.id === previous) ? previous : '';
   }
   archiveBack.addEventListener('click', goList);
   archiveRestore.addEventListener('click', () => { void restoreArchive(state.archiveRecord, archiveRestore); });
@@ -1503,7 +1556,8 @@ export function mount(ctx) {
     if (!write || !smodel || !record?.id) return;
     button.disabled = true;
     try {
-      await write.continueSession(record.id);
+      // design:resume-no-fallback：以下拉所选为准；失败只提示原因，不换平台、不回退旧平台。
+      await requestResume(ctx.client, record.id, archivePlatform.disabled ? '' : archivePlatform.value);
       if (state.list?.archived?.items) {
         const next = smodel.applyRestoreResult(state.list.archived, record.id, { ok: true, newSessionId: '已创建新会话' });
         state.list.archived = next;

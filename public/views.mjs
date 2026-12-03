@@ -460,7 +460,12 @@ export function renderArchivedEntries(archived = [], discoveredProjects = []) {
 
 const ARCHIVE_STATUS = { interrupted: ['被重启中断', 'warn'], error: ['异常结束', 'bad'], closed: ['已关闭', ''] };
 
-export function renderArchivedSessions(archived = [], discoveredProjects = []) {
+// design:resume-platform-dropdown：「继续调度」旁的平台下拉，留空 = 管理后台平台；不回退存档里的旧平台。
+export function platformOptionLabel(item) {
+  return `${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ` · ⚠ 状态未知${item.unavailableReason ? `（${item.unavailableReason}）` : ''}，可试运行` : ''}`;
+}
+// choices：{ 存档 id: 已选平台 id }，由调用方跨轮询保存；重建时据此恢复选中，避免轮询把选择冲回默认。
+export function renderArchivedSessions(archived = [], discoveredProjects = [], platforms = [], choices = {}) {
   if (!archived.length) return [el('div', 'empty', '还没有已存档的会话。')];
   const known = new Set(discoveredProjects.map(project => projectName(project.path)));
   return archived.map(record => {
@@ -487,7 +492,17 @@ export function renderArchivedSessions(archived = [], discoveredProjects = []) {
     const canContinue = known.has(projectName(record.project));
     const resume = button(canContinue ? '继续调度' : '项目已不可用', 'continue-session', record.id, 'primary', !canContinue);
     if (!canContinue) resume.title = '该项目已不在已发现的 Git 仓库列表中';
-    actions.append(resume);
+    // 平台分档只管设计/普通会话；调度会话由中台规则分派执行者，下拉置灰并说明（服务端同样拒绝指定平台）。
+    const tiered = record.kind === 'design' || record.kind === 'normal';
+    const platform = el('select', 'resume-platform'); platform.dataset.resumePlatform = record.id; platform.setAttribute('aria-label', '继续调度的平台'); platform.disabled = !canContinue || !tiered;
+    if (!tiered) platform.title = '调度会话由中台规则分派执行者，不按平台启动';
+    const chosen = tiered ? String(choices?.[record.id] || '') : '';
+    const listed = tiered ? platforms.map(item => new Option(platformOptionLabel(item), item.id, false, item.id === chosen)) : [];
+    // 所选平台已不在清单（下线/读取失败）：保留该选择并标注，由服务端报不可用；不退回默认、不回退存档旧平台。
+    if (chosen && !listed.some(option => option.value === chosen)) listed.push(new Option(`${chosen} · ⚠ 当前不在平台清单`, chosen, false, true));
+    platform.append(new Option(tiered ? '默认（管理后台设置）' : '中台规则分派', '', false, !chosen), ...listed);
+    platform.value = chosen;
+    actions.append(platform, resume);
     card.append(actions, el('div', 'row-meta', '继续 = 新建会话并注入最近 10 轮转录，会启动 Codex 消耗模型额度。'));
     return card;
   });
