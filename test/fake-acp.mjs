@@ -4,12 +4,13 @@ const line = value => `${JSON.stringify(value)}\n`;
 
 // 最小假 ACP 适配器：首个 prompt 返回后依次下发 permissions 中的 session/request_permission，
 // 并按 id 收集控制台的裁决（outcomes[id]）。
-export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0 } = {}) {
+export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0, loadSession = false, waitForPermissions = false } = {}) {
   const requests = [];
   const outcomes = {};
   const stdin = new PassThrough(); const stdout = new PassThrough(); const stderr = new PassThrough();
   const child = { stdin, stdout, stderr, pid: 4243, kill() { stdout.end(); } };
   let buffer = '';
+  let pendingPrompt = null;
   const respond = (request, result) => stdout.write(line({ jsonrpc: '2.0', id: request.id, result }));
   stdin.on('data', chunk => {
     buffer += chunk.toString();
@@ -18,13 +19,14 @@ export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0,
       const raw = buffer.slice(0, index); buffer = buffer.slice(index + 1);
       if (!raw.trim()) continue;
       const message = JSON.parse(raw); requests.push(message);
-      if (!message.method) { if (message.result) outcomes[message.id] = message.result.outcome; continue; }
+      if (!message.method) { if (message.result) outcomes[message.id] = message.result.outcome; if (pendingPrompt && Object.keys(outcomes).length === permissions.length) { respond(pendingPrompt, { stopReason }); pendingPrompt = null; } continue; }
       if (message.method === 'initialize') {
-        const initialized = () => { if (!stdout.writableEnded) respond(message, { agentInfo: { name: 'fake-codex' }, agentCapabilities: {} }); };
+        const initialized = () => { if (!stdout.writableEnded) respond(message, { agentInfo: { name: 'fake-codex' }, agentCapabilities: { loadSession } }); };
         if (initializeDelayMs) setTimeout(initialized, initializeDelayMs);
         else initialized();
       }
       else if (message.method === 'session/new') respond(message, { sessionId: 'fake-session', ...(newModel ? { configOptions: [{ id: 'model', currentValue: newModel }] } : {}) });
+      else if (message.method === 'session/load') respond(message, {});
       // 对齐 @agentclientprotocol/codex-acp@2.6.0 真实行为：set_mode 成功响应是空对象，configOptions 只在 set_config_option 响应里。
       else if (message.method === 'session/set_mode') {
         if (failSetMode) stdout.write(line({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'mode unavailable' } }));
@@ -34,9 +36,10 @@ export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0,
       else if (message.method === 'session/prompt') {
         setTimeout(() => {
           updates.forEach(update => stdout.write(line({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session', update } })));
+          if (waitForPermissions && permissions.length) pendingPrompt = message;
           permissions.forEach((params, i) => stdout.write(line({ jsonrpc: '2.0', id: `perm-${i}`, method: 'session/request_permission', params: { sessionId: 'fake-session', ...params } })));
           if (promptError) stdout.write(line({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: promptError } }));
-          else respond(message, { stopReason });
+          else if (!pendingPrompt) respond(message, { stopReason });
         }, promptDelayMs);
       } else if (message.method === 'session/close' || message.method === 'session/cancel') respond(message, {});
     }

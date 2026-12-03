@@ -9,9 +9,10 @@ import { runDoctor, formatReport, UPSTREAM_URL } from '../src/doctor.mjs';
 import { readPlatformModels } from '../src/platform-models.mjs';
 import { listen, close, fixtureProbe } from './helpers.mjs';
 
-const RULES = { agents: { a: { name: 'A' } }, rules: [{ name: 'r', when: { cron: '* * * * *' }, to: 'a', cwd: '/tmp', prompt: 'x' }] };
+const route = to => ({ name: 'coord', when: { source: 'local', types: ['scheduling.message'] }, to, cwd: '/tmp', prompt: 'x' });
+const RULES = { agents: { a: { name: 'A' } }, rules: [{ name: 'r', when: { cron: '* * * * *' }, to: 'a', cwd: '/tmp', prompt: 'x' }, route('a')] };
 
-function makeHome({ kernel = true, config = { url: 'http://127.0.0.1:1', owner: 'k' }, rules = RULES } = {}) {
+function makeHome({ kernel = true, config = { url: 'http://127.0.0.1:1', owner: 'k', source: { name: 'local', key: 'k' } }, rules = RULES } = {}) {
   const home = mkdtempSync(path.join(tmpdir(), 'doctor-'));
   if (config) writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
   if (rules) writeFileSync(path.join(home, 'rules.json'), typeof rules === 'string' ? rules : JSON.stringify(rules));
@@ -25,12 +26,42 @@ async function consoleServer(handler) {
 const okConsole = (req, res) => { res.writeHead(200); res.end('ok'); };
 const byId = report => Object.fromEntries(report.checks.map(c => [c.id, c]));
 
+test('安装自检发现缺少调度消息接收规则', async () => {
+  const home = makeHome({ rules: { agents: { a: { name: 'A' } }, rules: [] } });
+  try {
+    const report = await runDoctor({ phase: 'local', home, fetch: async () => new Response('ok') });
+    assert.equal(byId(report)['scheduling-route'].status, 'fail');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('安装自检识别上游支持的调度事件通配规则', async () => {
+  for (const pattern of ['scheduling.message', 'scheduling.*', '*']) {
+    const home = makeHome({ rules: { agents: { a: { name: 'A' } }, rules: [{ ...route('a'), when: { source: 'local', types: [pattern] } }] } });
+    try {
+      const report = await runDoctor({ phase: 'local', home, fetch: async () => new Response('ok') });
+      assert.equal(byId(report)['scheduling-route'].status, 'pass');
+      assert.match(byId(report)['scheduling-route'].detail, /另行核验/);
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  }
+});
+
+test('调度路由检查使用实际配置的事件来源', async () => {
+  const config = { url: 'http://127.0.0.1:1', owner: 'k', source: { name: 'custom', key: 'k' } };
+  for (const [source, expected] of [['custom', 'pass'], ['local', 'fail']]) {
+    const home = makeHome({ config, rules: { agents: { a: { name: 'A' } }, rules: [{ ...route('a'), when: { source, types: ['scheduling.message'] } }] } });
+    try {
+      const report = await runDoctor({ phase: 'local', home, fetch: async () => new Response('ok') });
+      assert.equal(byId(report)['scheduling-route'].status, expected);
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  }
+});
+
 test('local：未选择可选平台时不阻断，退出码 0', async () => {
   const home = makeHome(); const c = await consoleServer(okConsole);
   try {
     const report = await runDoctor({ phase: 'local', home, consoleUrl: c.url });
     assert.equal(report.ok, true); assert.equal(report.exitCode, 0);
-    assert.deepEqual(report.checks.map(x => x.id), ['node-version', 'home-layout', 'console-reachable', 'rules-draft', 'selected-platforms', 'project-roots']);
+    assert.deepEqual(report.checks.map(x => x.id), ['node-version', 'home-layout', 'console-reachable', 'rules-draft', 'scheduling-route', 'selected-platforms', 'project-roots']);
     assert.equal(byId(report)['selected-platforms'].status, 'skip');
     assert.ok(report.checks.every(x => !['fail', 'pending'].includes(x.status)));
   } finally { await close(c.server); rmSync(home, { recursive: true, force: true }); }
@@ -100,7 +131,7 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
     codebuddy: { use: 'acp', command: [codebuddy], model: 'buddy-exact' },
   };
   writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: Object.entries(agents).map(([id, agent]) => ({ id, model: agent.model })) }));
-  writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents, rules: [] }));
+  writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents, rules: [route('codex')] }));
   const check = () => runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
   try {
     process.env.PATH = bin;
@@ -178,10 +209,10 @@ for (const scenario of [
       if (!scenario.noConfiguredModel) writeFileSync(path.join(home, '.codex', 'config.toml'), `model = "${scenario.configured || 'catalog-model'}"\n`);
       if (!scenario.noCatalog) writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify({ models: [{ slug: 'catalog-model' }, { slug: 'other-model' }] }));
       // 不落任何可执行假 CLI：模型/argv 解析走生产函数，探测用假探测，单测不依赖机器探测（见 helpers.fixtureProbe）。
-      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: scenario.selected || 'catalog-model' }] }));
+      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'codex', model: scenario.selected || 'catalog-model' }] }));
       writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { codex: {
         use: 'codex', ...agent, ...(commandArgs ? { command: [cli, ...commandArgs] } : { program: cli }),
-      } }, rules: [] }));
+      } }, rules: [route('codex')] }));
       const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok'), platformProbe: fixtureProbe() });
       assert.equal(byId(report)['selected-platform-codex'].status, scenario.want, formatReport(report));
       if (scenario.noConfiguredModel) assert.doesNotMatch(byId(report)['selected-platform-codex'].detail, /精确模型 ID 已核实/);
@@ -206,8 +237,8 @@ for (const scenario of [
     const home = makeHome();
     const cli = path.join(home, 'claude');
     try {
-      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'claude', model }] }));
-      writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { claude: { use: 'claude', program: cli, model: scenario.configured || model } }, rules: [] }));
+      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'claude', model }] }));
+      writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { claude: { use: 'claude', program: cli, model: scenario.configured || model } }, rules: [route('claude')] }));
       // 假探测只提供独立清单（别名或精确版本）；不启动 CLI，避免测试随机器探测抖动。
       const catalog = scenario.exactCatalog ? [model] : ['sonnet'];
       const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok'),
@@ -239,13 +270,13 @@ for (const scenario of [
         'codex-full': agent('model-b', scenario.access || 'full'),
         'project-codex': agent('model-c', 'full'),
         'codex-tier-heavy': agent('model-a', 'full'),
-      }, rules: [] }));
+      }, rules: [route('codex')] }));
       if (scenario.preferred || scenario.saved) {
         const preferred = scenario.preferred || 'unregistered';
         writeFileSync(path.join(home, 'detour-policy.json'), JSON.stringify({ defaults: Object.fromEntries(['dev', 'review', 'coord'].map(role => [role, { primary: preferred, fallback: preferred }])) }));
       }
       if (scenario.saved) writeFileSync(path.join(home, 'platform-models.json'), JSON.stringify({ platforms: { [scenario.saved]: {} } }));
-      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: scenario.selected }] }));
+      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'codex', model: scenario.selected }] }));
       const config = { root: home, rulesFile: path.join(home, 'rules.json') };
       const ui = readPlatformModels(config, { catalog: {}, probe: () => ({}) }).platforms.find(p => p.use === 'codex');
       assert.equal(ui.id, scenario.executor || 'codex-full');
