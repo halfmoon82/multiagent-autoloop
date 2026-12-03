@@ -4,6 +4,7 @@ import { hubRequest } from './hub.mjs';
 import { createNodeEventSource } from './node-events.mjs';
 import { withPush } from './push-dispatch.mjs';
 import { getCardRouting } from './card-routing.mjs';
+import { createMemAlertSource } from './mem-throttle.mjs';
 import {
   buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, buildPermissionNotification, isNotifiableNodeEvent, badgeCount,
   isChainDoneEvent, buildChainDoneNotification,
@@ -35,7 +36,9 @@ export function createConsoleNotifier({ config, server, ...options } = {}) {
   // 节点完成事件源：Hub /v1/state 不返回 nodeEvents，缺省读 dag-runs 根 run 里已合并 PR（节点真正完成）。
   const fetchNodeEvents = options.fetchNodeEvents
     || (config?.root ? createNodeEventSource({ directory: path.join(config.root, 'dag-runs') }) : undefined);
-  return new CardNotifier({ config, ...options, notify, fetchSessions, fetchNodeEvents });
+  // 内存告警（PRD 8.2）：读 mem-monitor 状态文件，配置缺省关闭（关闭时不产生任何通知）。
+  const fetchAlerts = options.fetchAlerts || (config?.root ? createMemAlertSource({ root: config.root }) : undefined);
+  return new CardNotifier({ config, ...options, notify, fetchSessions, fetchNodeEvents, fetchAlerts });
 }
 
 // 单一通知事件分发：轮询「待我处理」开放卡片、「节点成功完成」回执与「会话新回复」，分别构建独立系统通知并去重。
@@ -44,13 +47,15 @@ export function createConsoleNotifier({ config, server, ...options } = {}) {
 // 普通失败、自动重试、调度自愈不通知：isNotifiableNodeEvent 只放行 done 回执；
 // 失败若形成待办，则只发该待办通知（卡片照常分发）。
 export class CardNotifier {
-  constructor({ config, intervalMs = 15000, notify = macosNotify, fetchState, setTimer = setInterval, clearTimer = clearInterval, routing, fetchNodeEvents, fetchSessions, setBadge, syncState = null, onSyncPrompt = null, now = Date.now } = {}) {
+  constructor({ config, intervalMs = 15000, notify = macosNotify, fetchState, setTimer = setInterval, clearTimer = clearInterval, routing, fetchNodeEvents, fetchSessions, fetchAlerts, setBadge, syncState = null, onSyncPrompt = null, now = Date.now } = {}) {
     // 路由装配复用本轮询周期；无数据目录（如纯通知测试）则不启用。
     this.routing = routing === undefined ? getCardRouting(config) : routing;
     this.intervalMs = intervalMs;
     this.notify = notify;
     this.fetchState = fetchState || (() => hubRequest(config, '/v1/state', { timeout: 5000 }));
     this.fetchNodeEvents = fetchNodeEvents || null;
+    // 本机告警来源（内存紧张/严重/恢复）：来源自己去重，返回的每条都是新告警；未注入则不启用。
+    this.fetchAlerts = typeof fetchAlerts === 'function' ? fetchAlerts : null;
     // 会话新回复事件源（普通/设计/调度全类型）：缺省惰性读控制台会话管理器（server 装配后才存在），没有则不启用。
     this.fetchSessions = fetchSessions || (() => config?.schedulingSessions?.list?.() ?? []);
     this.setBadge = setBadge || (() => {});
@@ -130,7 +135,20 @@ export class CardNotifier {
     try { this.setBadge(badgeCount(open, sessions)); } catch { /* 角标同步失败不影响主流程 */ }
   }
 
+  // 本机告警不依赖中台（中台变慢往往正是内存紧张的结果），也不参与首轮种子；来源失败静默跳过。
+  async sendAlerts() {
+    if (!this.fetchAlerts) return;
+    let list;
+    try { list = await this.fetchAlerts(); } catch { return; }
+    for (const descriptor of Array.isArray(list) ? list : []) {
+      if (!descriptor?.key || this.notified.has(descriptor.key)) continue;
+      this.notified.set(descriptor.key, true);
+      try { this.notify(descriptor); } catch { /* 通知失败不影响主流程 */ }
+    }
+  }
+
   async poll() {
+    await this.sendAlerts();
     let state;
     try { state = await this.fetchState(); } catch { return; } // 中台断线等下次轮询
 
