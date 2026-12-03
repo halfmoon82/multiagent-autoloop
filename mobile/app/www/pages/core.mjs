@@ -386,6 +386,12 @@ const COUNTER_LABELS = Object.freeze({
   running: '正在运行', retrying: '等待重试', doneToday: '今日完成', attention: '待调度处理',
 });
 
+// 注释文案与网页 public/views.mjs renderSummary 同字。
+const COUNTER_NOTES = Object.freeze({
+  running: 'Agent 正在处理', retrying: '排队或等待下一次尝试', doneToday: '今天已完成的轮次',
+  attention: '失联或已停止的任务，调度方按契约自行处理',
+});
+
 // 四类计数：前 3 格取 /api/state.totals（Hub 聚合，与网页 formatState 同源同公式：
 // 运行=totals.running、等待重试=queued+retrying、今日完成=totals.doneToday）；第 4 格「待调度处理」
 // 与下方面板同源同值（totals 无该分组，按面板计数，避免计数与条目对不上）。缺 totals 时如实回落到
@@ -471,16 +477,23 @@ export function mountOverviewSections(container) {
 // 渲染基准四段 + 末尾 App 独有区块。项目任务进度环依赖挂载期状态（选中的扇区/折叠），
 // 由 mount 内的 renderProjects 单独填充，这里只保证区块位置与内容口径。
 export function renderOverviewSections(refs, page, snapshot = null) {
-  // 四类计数：与下方面板同一份数据，缺状态时整块如实提示。
+  // design:overview-cost-top 今日费用置顶；design:overview-boxes-static 四方框三层（类别名/大数字/注释），不可点击。
+  // 四类计数：与下方面板同一份数据，缺状态时整块如实提示「状态数据缺失」，不编造数字。
   refs.counters.replaceChildren();
   if (!page.ready) {
-    refs.counters.appendChild(node('p', { className: 'hint', text: page.error || '状态数据缺失，未编造四类计数' }));
+    refs.counters.appendChild(node('p', { className: 'hint', text: '状态数据缺失' }));
+    if (page.error) refs.counters.appendChild(node('p', { className: 'hint', text: page.error }));
   } else {
+    refs.counters.appendChild(node('p', { className: 'core-cost-top', attrs: { 'data-overview-cost': '' }, text: `今日${page.usage || '费用未上报'}` }));
+    const grid = node('div', { className: 'core-boxes', attrs: { 'data-overview-boxes': '' } });
     for (const tile of overviewCounters(snapshot?.state, page.metrics?.items || [])) {
-      refs.counters.appendChild(node('div', { className: 'core-metric', attrs: { 'data-metric': tile.id } }, [
-        node('strong', { text: `${tile.count} · ${tile.label}` }),
+      grid.appendChild(node('div', { className: 'core-metric core-box', attrs: { 'data-metric': tile.id } }, [
+        node('span', { className: 'core-box-label', text: tile.label }),
+        node('strong', { className: 'core-box-value', text: String(tile.count) }),
+        node('span', { className: 'core-box-note', text: COUNTER_NOTES[tile.id] }),
       ]));
     }
+    refs.counters.appendChild(grid);
   }
   // 四组各自带网页版同款空态文案；待调度处理不等于待用户处理，不升级给用户。
   renderCollection(refs.metrics, page.metrics, group => {
