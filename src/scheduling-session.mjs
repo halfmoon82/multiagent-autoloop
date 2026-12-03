@@ -1227,6 +1227,8 @@ ${manifest}`;
     if (!record) throw new SchedulingSessionError('会话不存在（已关闭的会话请先在已归档列表继续）', { status: 404 });
     if ((record.kind || 'scheduling') !== 'design' || !record.decisions) throw new SchedulingSessionError('只有设计会话有产品决策卡', { status: 400 });
     if (['closing', 'closed'].includes(record.status)) throw new SchedulingSessionError('会话已关闭，请在已归档列表继续该会话后再选', { status: 409 });
+    // 异常会话发不出回写：先拒绝，避免记下一个设计会话永远收不到的选定。
+    if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，选择没有记录；请关闭后在已归档列表继续该会话再选', { status: 409 });
     let card;
     try { card = pickOption(record.decisions, decisionId, option, { by, source, now: this.now }); }
     catch (error) { throw error instanceof DecisionCardError ? new SchedulingSessionError(error.message, { status: error.status }) : error; }
