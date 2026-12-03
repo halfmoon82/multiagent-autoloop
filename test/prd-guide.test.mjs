@@ -66,3 +66,10 @@ test('产物输出纪律不得声称手机产物页看不到下载类文件（�
   assert.ok(ARTIFACT_OUTPUT_PROMPT.includes(`${MAX_BYTES / 1024}KB`) && ARTIFACT_OUTPUT_PROMPT.includes(`${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB`));
   assert.ok(!ARTIFACT_OUTPUT_PROMPT.includes('新的优先'), '50 个上限按遍历顺序截断，不是按时间取最新');
 });
+
+test('产物输出纪律说明手机端图片可直接查看，其余下载类只能下载', async () => {
+  const { ARTIFACT_OUTPUT_PROMPT } = await import('../src/scheduling-session.mjs');
+  assert.ok(/图片[^。]*手机端可以直接查看/.test(ARTIFACT_OUTPUT_PROMPT));
+  assert.ok(ARTIFACT_OUTPUT_PROMPT.includes('只能下载、不预览'));
+  assert.ok(!ARTIFACT_OUTPUT_PROMPT.includes('不预览的：'), '图片在手机端会预览，不能整体归入不预览');
+});

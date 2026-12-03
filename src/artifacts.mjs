@@ -4,7 +4,7 @@ import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 export const ARTIFACT_EXTENSIONS = new Set(['.md', '.markdown', '.html', '.htm']);
-// 可下载的交付物（二进制）：只给桌面控制台「下载」，不预览、不进手机产物页。
+// 可下载的交付物（二进制）：作为可下载文件列出，不预览；手机端另对图片（png/jpg/jpeg/gif/webp，限大小）提供在线查看。
 // 刻意不含 txt/json/csv：它们在仓库里到处都是，会把整个项目当成产物。
 export const DOWNLOAD_EXTENSIONS = new Set(['.apk', '.ipa', '.zip', '.tgz', '.dmg', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.xlsx', '.docx', '.pptx']);
 export const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
