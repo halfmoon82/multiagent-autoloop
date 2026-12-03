@@ -3,14 +3,15 @@
 // Git 一律走 git-safe 的 hardened 执行器；远端创建走 gh CLI 既有登录态，不读取、不保存任何 token。
 import { execFile } from 'node:child_process';
 import { lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { createGitRunner } from './git-safe.mjs';
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_PROJECTS_ROOT = '/Volumes/Storage/Projects';
+// 默认放在当前用户主目录下，不写死任何机器的路径；需要别处时在 config.json 设置绝对路径 projectsRoot。
+export const DEFAULT_PROJECTS_ROOT = path.join(homedir(), 'Projects');
 const NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_NAME_LENGTH = 100; // GitHub 仓库名上限
 const GH_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
