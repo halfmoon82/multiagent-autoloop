@@ -14,3 +14,4 @@
 .admin-subnav a { flex: 1; padding: 0.5rem 0.7rem; border-radius: 999px; color: var(--secondary); font-size: 0.75rem; text-align: center; text-decoration: none; }
 .admin-subnav a.active { background: var(--brand-ink); color: #fff; }
 .admin-pane .card, .admin-card { border-radius: 15px; }
+.admin-limit-retry { min-height: 44px; margin: 0.2rem 0 0.6rem; }
