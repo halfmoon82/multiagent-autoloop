@@ -10,11 +10,11 @@ import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { SessionArchive } from './session-archive.mjs';
-import { listArtifacts, readArtifact, resolveDownload } from './artifacts.mjs';
+import { listArtifacts, readArtifact, resolveDownload, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
-import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun } from './hub-scheduling-session.mjs';
+import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText } from './hub-scheduling-session.mjs';
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
 import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
 import { ROOT_NODE } from './dag-run.mjs';
@@ -25,6 +25,7 @@ const ATTACHMENT_TEXT_LIMIT = 12000;
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { isCloseoutNudge, isCloseoutReport } from './session-closeout.mjs';
+import { originalPromptText } from './session-title.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
@@ -104,7 +105,7 @@ export function mobileSessionSummaries(sessions = []) {
         id: session.id,
         kind,
         kindLabel: SESSION_KIND_LABELS[kind],
-        title: String(session.prompt ?? '').trim().slice(0, 120) || '会话',
+        title: originalPromptText(session.prompt).slice(0, 120) || '会话',
         project,
         projectLabel: shortProjectLabel(project),
         status: String(session.status ?? '').trim() || null,
@@ -138,10 +139,25 @@ export function buildDesignPrompt({ project } = {}) {
     '【协作方式】两阶段：规划阶段原生 Plan Mode + 只读沙箱，只读取代码与文档、提问和出方案；主人确认计划后控制台放行（退出 Plan Mode + 工作区可写）。',
     '【产出约定】需求闭合后以约定 JSON 块输出 product-spec（背景、成功标准、非目标、验收命令），控制台据此计算 specDigest；主人确认后再拆解 DAG 与执行范围；放行后立即按 AGENTS.md §10 落盘（PRD/spec/issues 文档 + docs/dag-plans/<plan>.json）并登记 GitHub Epic/issues，两项完成才算交付。',
     PRD_GUIDE_PROMPT,
+    ARTIFACT_OUTPUT_PROMPT,
     '【设计稿门禁·落盘契约】计划含任何界面改动（新增/改动页面、布局、交互、视觉状态，或节点写范围命中 public/、mobile/app/www/、html/css/jsx/tsx/vue/svelte 及 App 入口、components/pages/views/layouts/hooks/contexts/client/frontend/web 目录的 js/ts）时，docs/dag-plans/<plan>.json 必须带 design 块：design.manifestPath 指向设计清单（design-manifest.json，含 surfaces/verifier/产物 hash），design.approvalPath 指向一次批准记录；每个 UI 节点另需 contract.design（surfaceIds 等归属）。纯后端/纯逻辑计划不写 design 块。服务端在「读取计划与预检」与「新建 DAG」时强制校验：UI 计划缺 design 块按 DESIGN_BASELINE_MISSING 拒绝且不创建 run，UI 节点漏 contract.design 按 DESIGN_CONTRACT_MISSING 拒绝——所以落盘前先自查这两项，不要让主人等到预检才被发现。',
     '【边界】本会话只做规划与设计：不执行实现、不触碰部署、不修改真实调度规则；实现由后续事件链按授权快照派发。',
   ].join('\n');
 }
+
+// 产物输出纪律（2026-12-04 主人定）：主人只能在会话产物页看到文件，worktree 或会话外的路径等于不存在。
+// 发现规则的数字与扩展名取自 artifacts.mjs 的常量，产物页改了规则这里自动跟着变。
+const listExt = (set) => [...set].join(' ');
+export const ARTIFACT_OUTPUT_PROMPT = [
+  '【产物输出纪律】',
+  '- 主人在本控制台的会话「产物」页看你的交付。凡是需要主人确认的内容，以及需要主人审阅、打开看、下载安装的东西（设计稿、方案、PRD/Spec、预览页、报告、APK、安装包），都必须出现在产物页；没出现在产物页，等于没有交付。',
+  `- 产物页的发现规则：只认本会话开始后新建或修改的文件；只扫工作目录下 ${MAX_DEPTH} 层（根目录、docs/、docs/子目录/ 依次是第 1、2、3 层，再往下的文件看不到）；最多列 ${MAX_FILES} 个，超出的可能不显示，所以产物要少而集中；跳过以 . 开头的目录和文件，以及 ${[...EXCLUDED_DIRS].filter((n) => !n.startsWith('.')).join('、')}、.worktrees。`,
+  `- 能在产物页直接预览的只有：${listExt(ARTIFACT_EXTENSIONS)}（预览上限 ${MAX_BYTES / 1024}KB，超大的改成 zip）。作为可下载文件列出的：${listExt(DOWNLOAD_EXTENSIONS)}（单个不超过 ${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB），手机和桌面产物页都能看到；其中 png/jpg/jpeg/gif/webp 图片在手机端可以直接查看，太大的只能下载，其余类型（apk、zip、pdf 等）只能下载、不预览。`,
+  '- .txt、.json、.csv、.log、代码文件等其他扩展名不会出现在产物页。需要主人看内容时，改写成 .md 或 .html；需要主人拿走原文件时，打成 .zip 并同时给一份 .md 说明。',
+  '- 必须落在本会话工作目录（主 checkout）内。在 .worktrees/ 里或工作目录之外产出的文件，主人看不到；要拷回主 checkout（设计稿、方案放 docs/，安装包放 apk/，不要埋在三层以下），并在回复里给出相对路径。',
+  '- 交付前自查：你在回复里给出的每个路径，扩展名是否在上面两类里、是否在主 checkout 内、深度是否不超过限制、不在被跳过的目录里、是本会话写的或改过的。有任何一项不满足，先改好再请主人确认；确认类材料只在文件已落到产物页后才请主人确认。',
+  '- 可下载的安装包附同名 .sha256，并在回复里写明校验值。',
+].join('\n');
 
 // 普通会话分支纪律：作为首轮的独立提示块送达，用户输入保持逐字；机械约束在权限层（session-permission.mjs）。
 export const BRANCH_DISCIPLINE_PROMPT = [
@@ -203,9 +219,11 @@ export function buildSchedulingPrompt({ project, writableDir, hub = false } = {}
     `5. 事件 subject 使用无空格的稳定 ASCII 标识；自然语言说明放 summary/detail。`,
     `6. 实现边界：琐碎自愈（本地调度脚本、配置、状态、规则的小修，见任务 2）由本会话直接做，不必派发；项目代码的实现一律通过独立 worker 会话执行（每个 worker 独立 worktree/分支/交付边界，模型选择见 docs/scheduling-contract.md 的模型派发规则）。禁止本会话亲自写项目代码，也禁止在本会话内派生子智能体/子会话代劳——那等同于本会话直接实施，同样违反本护栏。判别标准：worker 指按第 4 条开独立 worktree、有独立交付边界的正式派发；除此之外的一切子会话均属代劳。收到实现类需求时的标准动作：拆解任务 → 选择模型 → 按第 4 条开 worktree → 派发 worker → 审阅交付并合并结果。`,
     `7. 沉淀纪律：主人拍板的事项（决策、否决、范围确认）当轮在项目台账 docs/fix-ledger.jsonl 追加 type=decision 条目（写明决策出处 decisionRef，必要时更新既有条目），沉淀完成才算该轮闭环；跨项目可复用的协作教训走统一知识库 admission（knowledge-admission 流程）；worker 只消费沉淀结果、不写台账，其修复交付由审阅/调度方在合并时登记 fix 条目。这是提示词纪律，不改变乔哈里对齐门语义、不新增硬门禁；口径见 docs/scheduling-contract.md §16。`,
+    ARTIFACT_OUTPUT_PROMPT,
     `【控制台入口】${CONSOLE_DAG_ENTRY_TEXT}`,
     `【工具】autoloop-hub MCP 工具：list_rules（规则与暂停状态）、list_runs（最近轮次与失败原因）、list_cards（待处理卡片）、resume_rule / pause_rule / run_rule（受控写：自愈恢复与重触发；run_rule 同规则 10 分钟冷却）；read_console_doc（按白名单路径读取控制台文档全文）。`,
     `【调度动作】回执事件里可写 sched.command：dag.revive（复活阻塞节点）、dag.create（创建 DAG 执行授权）、run_rule / pause_rule（规则重触发/暂停）。dag.create 是默认创建方式，手工控制台入口仅作兜底；用它之前必须先：读计划 → 把执行范围（节点、授权动作、收益/代价）用用户话在会话里出示 → 用户在本会话明确同意 → 然后提交 {action:'dag.create', project, planId, planDigest, remoteUrl, confirmedActionIds}（planDigest 与 confirmedActionIds 必须来自 GET /api/dag-plan 的真实读取，服务端会校验；可选高风险动作不得代选，需要时请用户走手工确认页；未先出示执行范围一律不提交）。`,
+    `【长等待先报状态】任何预计超过 1 分钟的等待（dag.create 设计预检常要几十分钟、CI、部署、轮询某状态）：先用一句话告诉主人在等什么、预计多久、如何查看进度，然后结束本轮，不要在本轮里 sleep 轮询干等——主人看不到命令，只看得到你写的话，长时间无文字会被当成卡死而关会话重开。dag.create 返回 202（creating:true）表示控制台已在后台创建，进度在 GET /api/dag-runs 的 creations[]；不要重复提交。`,
     `【控制台文档索引】需要调度契约/架构细节时用 read_console_doc 按需读取（提示词不内联全文，以工具读到的磁盘内容为准）：`,
     `- AGENTS.md —— 控制台仓库总规则`,
     `- README.md —— 控制台概述`,
@@ -226,6 +244,8 @@ export class SchedulingSessionError extends Error {
 }
 
 const safeMessage = error => String(error?.message || error || '未知错误').replace(/[\r\n]+/g, ' ');
+// 对账写入的轮次级提示：下一次对账拿到新状态时清掉，不跨轮残留。
+const HUB_TRANSIENT_ERRORS = ['Hub 状态待复核', '本轮没有派发', '本轮已停止'];
 const statusLabel = status => ({ initializing: '初始化中', running: '运行中', idle: '待命', error: '异常', unknown: '待复核', closing: '关闭中', closed: '已关闭' })[status] || status;
 
 // #96：只有带正整数 lastEventId 的 console-sessions/<id>.hub.json 旁车才算 Hub 形态。
@@ -373,7 +393,9 @@ export class SchedulingSessionManager {
       hub.lastLiveAt = nowMs;
       const partial = readPartialMessage({ root: this.runtimeRoot, runId: hub.runId });
       if (typeof partial === 'string' && partial) record.liveText = partial;
-      record.activity = readRunActivity({ root: this.runtimeRoot, runId: hub.runId });
+      // 只跑命令不说话的轮次也要让人看到在动（#547 固定文案，不暴露命令内容）；尚未接单时说明在排队。
+      const activity = readRunActivity({ root: this.runtimeRoot, runId: hub.runId });
+      record.activity = activity || (hub.lastState === 'queued' ? hub.queuedText || '排队中：等待本机 worker 接单' : '');
     }
   }
 
@@ -717,7 +739,7 @@ export class SchedulingSessionManager {
 
       this.#pushMessage(record, 'user', text);
       // 普通会话的用户输入保持逐字：分支纪律仍是首轮第一块，乔哈里紧随其后作为启动上下文。
-      const startupBlocks = sessionKind === 'normal' && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT] : [];
+      const startupBlocks = sessionKind === 'normal' && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT, ARTIFACT_OUTPUT_PROMPT] : [];
       if (johariBlock) startupBlocks.push(johariBlock);
       this.#runTurn(record, text, startupBlocks);
       return toPublicSession(record);
@@ -1510,7 +1532,17 @@ ${manifest}`;
     }
     const run = readHubRun(payload);
     if (!run) {
-      record.status = 'unknown';
+      // 事件已入库却没有 run：区分「没有规则接」「规则被暂停跳过」与「刚入库还没派」，
+      // 前两种是终态，必须明说，否则界面一直「待复核」，主人只能猜（2026-12-03 另一台机器事故）。
+      const blocked = record.hub.lastEventId === Number(eventId) ? hubEventBlockedReason(payload) : null;
+      if (blocked) {
+        record.status = 'error';
+        record.error = blocked;
+        record.turnStartedAt = null;
+        record.activity = '';
+      } else {
+        record.status = 'unknown';
+      }
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
       return null;
@@ -1539,11 +1571,15 @@ ${manifest}`;
       this.#persist(record);
       return run;
     }
-    if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; }
+    if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; record.activity = ''; }
     if (run.runId) record.hub.runId = run.runId;
     record.hub.lastState = run.state ?? null;
+    // 排队/启动失败重试的人话：只在 queued 时读一次 /v1/state（共享 1s 缓存），其余状态清空。
+    record.hub.queuedText = run.state === 'queued' ? queuedActivityText({ run, state: await this.#readHubSnapshot() }) : '';
     record.status = mapHubStateToStatus(run.state);
-    if (typeof record.error === 'string' && record.error.startsWith('Hub 状态待复核')) record.error = null;
+    if (typeof record.error === 'string' && HUB_TRANSIENT_ERRORS.some(prefix => record.error.startsWith(prefix))) record.error = null;
+    // 被停止的轮次如实写明，不让「已停止」混同于「出了问题」。
+    if (run.state === 'cancelled' && !record.error) record.error = '本轮已停止（run 被取消），可直接发下一条消息继续。';
     // failed/error/cancelled 等一切非运行终态都不留 liveText：buildComposerView 只看文本非空，
     // 残留 partial 会让失败会话永远挂一个「正在输出」假气泡（review P2-2）。
     if (record.status !== 'running' && record.status !== 'unknown') record.liveText = '';

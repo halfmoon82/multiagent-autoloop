@@ -13,7 +13,7 @@ import { ensureMirror } from './dag-mirror.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { formatUsage, sumUsage } from '../public/dag-model.mjs';
 import { freezeDesignBaseline } from './design-baseline.mjs';
-import { smokeApprovedDesign as defaultSmokeApprovedDesign, verifyDesign as defaultVerifyDesign } from './design-verify.mjs';
+import { smokeApprovedDesign as defaultSmokeApprovedDesign, verifyDesign as defaultVerifyDesign, createVerifierDepsCache } from './design-verify.mjs';
 
 export class DagServiceError extends Error {
   constructor(message, status = 400, { code = null, details = undefined } = {}) {
@@ -23,6 +23,40 @@ export class DagServiceError extends Error {
   }
 }
 const CODE_STATUS = { CONFLICT: 409, RELEASE_DENIED: 409, CORRUPT_STATE: 500 };
+const CREATION_RESULT_TTL_MS = 10 * 60 * 1000;
+// POST /api/dag-runs 同步等待上限：小计划照旧 201 直接返回；超过就 202，创建在后台继续（sched-action 客户端超时 90s）。
+const DAG_CREATE_WAIT_MS = 20_000;
+const PENDING = Symbol('pending');
+
+// 设计预检可能跑几十分钟：最多等 DAG_CREATE_WAIT_MS，仍未完成就回 202 + 进度，创建在后台继续。
+// 重复提交同一计划复用同一任务（不另起预检），进度也在 GET /api/dag-runs 的 creations 里。网页与 App 共用。
+export async function createDagBounded(config, body, project) {
+  const creating = config.dagService.create(body, project);
+  const waitMs = Number.isFinite(config.dagCreateWaitMs) ? config.dagCreateWaitMs : DAG_CREATE_WAIT_MS;
+  let timer;
+  const pending = new Promise(resolve => { timer = setTimeout(() => resolve(PENDING), waitMs); });
+  try {
+    const result = await Promise.race([creating, pending]);
+    if (result !== PENDING) return { status: 201, body: result };
+  } finally { clearTimeout(timer); }
+  creating.catch(() => {}); // 后台失败写进 creations，不在这里冒成未处理拒绝
+  const creation = config.dagService.creationOf?.(project) || null;
+  return { status: 202, body: { creating: true, creation, message: `DAG 正在后台创建：${creation?.text || '处理中'}。不要重复提交，刷新即可看到进度。` } };
+}
+
+// 创建进度的人话：界面横幅、409 文案与调度会话共用。
+export function progressText(job) {
+  if (!job) return '';
+  if (job.stage === 'design-preflight') return `设计预检 ${job.done}/${job.total} 个 UI 节点${job.nodeId ? `（当前 ${job.nodeId}）` : ''}`;
+  if (job.stage === 'mirror') return '设计预检已通过，正在同步远端镜像';
+  if (job.stage === 'created') return `已创建 ${job.runId}`;
+  if (job.stage === 'failed') return `创建失败：${job.error}`;
+  return '正在校验计划';
+}
+const publicCreation = job => ({
+  project: job.project, planId: job.planId, planDigest: job.planDigest, startedAt: job.startedAt, finishedAt: job.finishedAt,
+  stage: job.stage, nodeId: job.nodeId, done: job.done, total: job.total, runId: job.runId, error: job.error, text: progressText(job),
+});
 const wrap = fn => { try { return fn(); } catch (error) {
   if (error instanceof DagServiceError) throw error;
   if (error?.name === 'DagRunError') throw new DagServiceError(error.message, CODE_STATUS[error.code] || (error.code === 'ENOENT' ? 404 : 400));
@@ -146,7 +180,7 @@ export function mobileDagSummaries(runs = [], nodeRuns = []) {
   }).filter(Boolean);
 }
 
-async function preflightDesignRun({ loaded, project, store, resolveDesignCommit, smokeApprovedDesign, verifyDesign }) {
+async function preflightDesignRun({ loaded, project, store, resolveDesignCommit, smokeApprovedDesign, verifyDesign, onProgress = () => {}, depsCache = null }) {
   if (!loaded.designBaseline) return null;
   let frozenDesign = null;
   try { assertDesignCoverage({ designBaseline: loaded.designBaseline, nodes: loaded.nodes }); }
@@ -184,8 +218,10 @@ async function preflightDesignRun({ loaded, project, store, resolveDesignCommit,
           const details = { stage: 'evidence-directory', reason: String(error?.message || error).slice(0, 1000) };
           throw new DagServiceError(`${code}：设计证据目录不可用：${details.reason}`, 400, { code, details });
         }
-  for (const node of loaded.nodes.filter(item => item.contract?.design != null)) {
-    const common = { nodeId: node.id, project, commit, contract: node.contract.design };
+  const designNodes = loaded.nodes.filter(item => item.contract?.design != null);
+  for (const [index, node] of designNodes.entries()) {
+    const common = { nodeId: node.id, project, commit, contract: node.contract.design, ...(depsCache ? { depsCache } : {}) };
+    onProgress({ stage: 'design-preflight', nodeId: node.id, done: index, total: designNodes.length });
     try {
       const result = await smokeApprovedDesign({ ...common, designBaseline: frozenDesign, evidenceDir: path.join(preflightRoot, node.id, 'approved-sample') });
       if (!result?.ok || result.status !== 'pass') throw new Error('批准样例 smoke 未通过');
@@ -220,7 +256,8 @@ async function preflightDesignRun({ loaded, project, store, resolveDesignCommit,
 export function createDagService({ root, store: injected, storeDirectory, hubEvidence = async () => ({}), now = Date.now,
   log = console.error, writeAudit = (dir, name, content) => writeFileSync(path.join(dir, name), content),
   smokeApprovedDesign = defaultSmokeApprovedDesign, verifyDesign = defaultVerifyDesign,
-  resolveDesignCommit = async project => String(await defaultGit(project, ['rev-parse', 'HEAD'])).trim() } = {}) {
+  resolveDesignCommit = async project => String(await defaultGit(project, ['rev-parse', 'HEAD'])).trim(),
+  createDepsCache = () => createVerifierDepsCache() } = {}) {
   // 存储惰性创建：控制台启动不碰磁盘，root 不可写时只有 DAG 接口报错，不影响其它功能。
   let lazy = injected || null;
   const storeProxy = new Proxy({}, { get: (_, key) => { lazy ||= createRunStore({ directory: storeDirectory }); const value = lazy[key]; return typeof value === 'function' ? value.bind(lazy) : value; } });
@@ -230,6 +267,35 @@ export function createDagService({ root, store: injected, storeDirectory, hubEvi
     if (!run || run.nodeId !== ROOT_NODE) throw new DagServiceError('DAG run 不存在', 404);
     return run;
   };
+  const creations = new Map(); // project → 创建任务（见 create）
+  async function createNow({ body, project, loaded, job }) {
+    const designNodes = loaded.nodes.filter(item => item.contract?.design != null).length;
+    Object.assign(job, { stage: designNodes ? 'design-preflight' : 'mirror', total: designNodes });
+    const depsCache = designNodes ? createDepsCache() : null;
+    let frozenDesign;
+    try {
+      frozenDesign = await preflightDesignRun({
+        loaded, project, store, resolveDesignCommit, smokeApprovedDesign, verifyDesign, depsCache,
+        onProgress: ({ nodeId, done, total }) => Object.assign(job, { stage: 'design-preflight', nodeId, done, total }),
+      });
+    } finally { depsCache?.dispose(); }
+    Object.assign(job, { stage: 'mirror', nodeId: null, done: job.total });
+    // 计划未声明的高风险动作即便勾选也不写入：planOptionalActions 作为授权白名单交给 store 校验。
+    const planOptionalActions = optionalActionOptions(loaded).map(a => a.id);
+    // run 创建时冻结用户确认的 remote URL；之后 worker 改 remote.origin.url/insteadOf 不影响 push 目标。
+    let remoteUrl = String(body.remoteUrl ?? '').trim() || null;
+    if (!remoteUrl) {
+      try { remoteUrl = String(await defaultGit(project, ['remote', 'get-url', 'origin'])).trim() || null; }
+      catch { remoteUrl = null; }
+    }
+    let mirror = null;
+    if (remoteUrl) mirror = await ensureMirror({ root, remoteUrl, baseBranch: 'main' });
+    return wrap(() => store.createRun({
+      project, planId: loaded.planId, planDigest: body.planDigest, confirmedActionIds: body.confirmedActionIds,
+      selectedOptionalActions: body.selectedOptionalActions ?? [], planOptionalActions,
+      confirm: body.confirm, nodeId: ROOT_NODE, role: 'dev', nodes: loaded.nodes, designBaseline: frozenDesign, remoteUrl: mirror?.remoteUrl ?? remoteUrl, mirrorPath: mirror?.mirrorPath ?? null, baseBranch: mirror?.baseBranch ?? null, baseCommit: mirror?.baseCommit ?? null,
+    }));
+  }
   return {
     // 列表只返回页面真正消费的字段：网页只用 runId 再拉详情，App 只用 mobileSummary（含 ring）。
     // 根 run 的 nodes[].contract、publish、designBaseline 等大字段只在 GET /api/dag-runs/:id
@@ -307,31 +373,35 @@ export function createDagService({ root, store: injected, storeDirectory, hubEvi
       checks.push({ id: 'capabilities', label: 'Codex 能力记录', ok: caps.ok, message: caps.ok ? '能力记录有效' : `${caps.error.message}。${caps.error.remediation || ''}` });
       return { project, planId: id || null, source: 'vibe', checks };
     },
+    // 创建中的 DAG（含最近 10 分钟内结束的结果）：给 GET /api/dag-runs、界面与调度会话看「正在预检第几个节点 / 失败原因」。
+    creations: () => [...creations.values()].filter(job => !job.finishedAt || now() - Date.parse(job.finishedAt) < CREATION_RESULT_TTL_MS).map(publicCreation),
+    creationOf: project => { const job = creations.get(project); return job ? publicCreation(job) : null; },
+    // 2026-12-03 事故：设计预检同步跑约 35 分钟，调用方超时后重试，每次重试都另起一整套预检（并发 npm ci 拖垮控制台），
+    // 最后又都因「每项目一个活跃 DAG」被拒。现在：已有活跃 run 立即 409；同项目同计划的在途创建复用同一任务；
+    // 同项目不同计划的在途创建 409。进度写进 creations，调用方不必干等。
     async create(body, project) {
       const loaded = loadPlan(project, String(body.planId || ''));
       if (createPlanDigest({ ...loaded, authorizationSnapshot: null }) !== body.planDigest) {
         const code = loaded.designBaseline ? 'DESIGN_DIGEST_MISMATCH' : 'PLAN_DIGEST_MISMATCH';
         throw new DagServiceError(`${code}：planDigest 与服务端计划不一致，计划已变化需重新确认`, 400, { code });
       }
-      const frozenDesign = await preflightDesignRun({ loaded, project, store, resolveDesignCommit, smokeApprovedDesign, verifyDesign });
-      // 计划未声明的高风险动作即便勾选也不写入：planOptionalActions 作为授权白名单交给 store 校验。
-      const planOptionalActions = optionalActionOptions(loaded).map(a => a.id);
-      // run 创建时冻结用户确认的 remote URL；之后 worker 改 remote.origin.url/insteadOf 不影响 push 目标。
-      let remoteUrl = String(body.remoteUrl ?? '').trim() || null;
-      if (!remoteUrl) {
-        try { remoteUrl = String(await defaultGit(project, ['remote', 'get-url', 'origin'])).trim() || null; }
-        catch { remoteUrl = null; }
+      const active = wrap(() => store.listRuns()).find(run => run.project === project && run.nodeId === ROOT_NODE && !isTerminal(run.status));
+      if (active) throw new DagServiceError(`项目 ${project} 已存在活跃 run ${active.runId}（planId ${active.planId}，状态 ${active.status}），每项目最多一个活跃 DAG`, 409, { code: 'CONFLICT' });
+      const inflight = creations.get(project);
+      if (inflight && !inflight.finishedAt) {
+        if (inflight.planId === loaded.planId && inflight.planDigest === body.planDigest) return inflight.promise;
+        throw new DagServiceError(`项目 ${project} 正在创建另一个 DAG（planId ${inflight.planId}，${progressText(inflight)}），等它结束再提交`, 409, { code: 'CREATE_IN_PROGRESS' });
       }
-      let mirror = null;
-      if (remoteUrl) mirror = await ensureMirror({ root, remoteUrl, baseBranch: 'main' });
-      return wrap(() => {
-        const designBaseline = frozenDesign;
-        return store.createRun({
-          project, planId: loaded.planId, planDigest: body.planDigest, confirmedActionIds: body.confirmedActionIds,
-          selectedOptionalActions: body.selectedOptionalActions ?? [], planOptionalActions,
-          confirm: body.confirm, nodeId: ROOT_NODE, role: 'dev', nodes: loaded.nodes, designBaseline, remoteUrl: mirror?.remoteUrl ?? remoteUrl, mirrorPath: mirror?.mirrorPath ?? null, baseBranch: mirror?.baseBranch ?? null, baseCommit: mirror?.baseCommit ?? null,
-        });
+      const job = { project, planId: loaded.planId, planDigest: body.planDigest, startedAt: new Date(now()).toISOString(), stage: 'starting', nodeId: null, done: 0, total: 0, finishedAt: null, runId: null, error: null };
+      creations.set(project, job);
+      job.promise = createNow({ body, project, loaded, job }).then(run => {
+        Object.assign(job, { stage: 'created', runId: run.runId, finishedAt: new Date(now()).toISOString() });
+        return run;
+      }, error => {
+        Object.assign(job, { stage: 'failed', error: String(error?.message || error).slice(0, 1000), finishedAt: new Date(now()).toISOString() });
+        throw error;
       });
+      return job.promise;
     },
     cancel(id) {
       const run = getRoot(id);

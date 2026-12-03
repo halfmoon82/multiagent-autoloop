@@ -3,14 +3,16 @@
 // Git 一律走 git-safe 的 hardened 执行器；远端创建走 gh CLI 既有登录态，不读取、不保存任何 token。
 import { execFile } from 'node:child_process';
 import { lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { createGitRunner } from './git-safe.mjs';
+import { renderAgentsMd } from './agents-md-template.mjs';
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_PROJECTS_ROOT = '/Volumes/Storage/Projects';
+// 默认放在当前用户主目录下，不写死任何机器的路径；需要别处时在 config.json 设置绝对路径 projectsRoot。
+export const DEFAULT_PROJECTS_ROOT = path.join(homedir(), 'Projects');
 const NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_NAME_LENGTH = 100; // GitHub 仓库名上限
 const GH_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -121,15 +123,24 @@ async function linkRemote({ target, name, gh, git }) {
   return { name, path: target, remote: { url: url || await remoteUrlOf(git, target) } };
 }
 
-async function localSteps({ target, name, git }) {
+async function localSteps({ target, name, git, agentsMd, directDeploy }) {
   await git(target, ['init', '-b', 'main']);
   writeFileSync(path.join(target, 'README.md'), `# ${name}\n`);
-  await git(target, ['add', '--', 'README.md']);
+  const files = ['README.md'];
+  // 可选：按架构规范固定模板初始化 AGENTS.md，随初始提交一起推到远端。
+  if (agentsMd) {
+    writeFileSync(path.join(target, 'AGENTS.md'), renderAgentsMd({ name, directDeploy }));
+    files.push('AGENTS.md');
+  }
+  await git(target, ['add', '--', ...files]);
   await git(target, ['commit', '-m', INITIAL_MESSAGE], COMMIT_IDENTITY);
 }
 
-export async function createProject({ name, root = DEFAULT_PROJECTS_ROOT, gh = defaultGh, git = defaultGit } = {}) {
+// agentsMd / directDeploy 必须是严格布尔 true 才生效；directDeploy 只在 agentsMd 开启时有意义，否则忽略。
+export async function createProject({ name, root = DEFAULT_PROJECTS_ROOT, gh = defaultGh, git = defaultGit, agentsMd = false, directDeploy = false } = {}) {
   assertName(name);
+  agentsMd = agentsMd === true;
+  directDeploy = agentsMd && directDeploy === true;
   const realRoot = resolveRoot(root, { create: true });
   const target = path.join(realRoot, name);
   return withLock(target, async () => {
@@ -140,7 +151,7 @@ export async function createProject({ name, root = DEFAULT_PROJECTS_ROOT, gh = d
     }
     try {
       if (!inside(realRoot, realpathSync(target))) throw new Error('目标路径越出项目根目录');
-      await localSteps({ target, name, git });
+      await localSteps({ target, name, git, agentsMd, directDeploy });
     } catch (error) {
       rmSync(target, { recursive: true, force: true }); // 只清理本次新建的目录
       throw new ProjectCreateError('local', 'local-failed', `创建失败：本地初始化出错（${String(error?.message || error).split('\n')[0].slice(0, 160)}）。已清理，本地与远端均未产生任何变更。`);

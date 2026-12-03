@@ -122,6 +122,21 @@ test('台账缺条目（审阅 P3）：格式校验没过但能解析、写明�
   assert.deepEqual(checkLedgerGaps({ cwd: root, mergedPrs: prs, since: '2026-12-02T09:00:00Z' }).map(i => i.key), ['pr-603']);
 });
 
+test('台账缺条目：补台账的 PR 本身不算缺条目（只改 docs/ 且含台账文件才豁免）', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'closeout-ledger-self-'));
+  mkdirSync(path.join(root, 'docs'));
+  writeFileSync(path.join(root, 'docs', 'fix-ledger.jsonl'), JSON.stringify({ id: 'fix-x-701', source: { pr: 701 } }) + '\n');
+  const merged = { mergedAt: '2026-12-02T09:40:00Z' };
+  const prs = [
+    { number: 701, title: 'fix: 有台账', ...merged, files: [{ path: 'src/a.mjs' }] },
+    { number: 702, title: 'docs(ledger): 补登 #701', ...merged, files: [{ path: 'docs/fix-ledger.jsonl' }] },
+    { number: 703, title: 'docs: 只改计划文档', ...merged, files: [{ path: 'docs/dag-plans/x.json' }] },
+    { number: 704, title: 'docs(ledger): 顺手带代码', ...merged, files: [{ path: 'docs/fix-ledger.jsonl' }, { path: 'src/b.mjs' }] },
+    { number: 705, title: 'docs(ledger): 没测出文件清单', ...merged },
+  ];
+  assert.deepEqual(checkLedgerGaps({ cwd: root, mergedPrs: prs, since: '2026-12-02T09:00:00Z' }).map(i => i.key), ['pr-703', 'pr-704', 'pr-705']);
+});
+
 test('残留 worktree：分支有 merged PR 的列出（带 PR 号与路径）；未合并分支、主工作区不列', async () => {
   const { project } = makeRepo();
   sh(project, 'worktree', 'add', '-q', path.join(project, '.worktrees', 'done'), '-b', 'feat/done');

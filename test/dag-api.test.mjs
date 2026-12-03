@@ -253,7 +253,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const BOOTSTRAP_PLAN_ID = 'console-hub-native-and-card-routing';
 const bootstrapPlan = () => JSON.parse(readFileSync(path.join(repoRoot, 'docs', 'dag-plans', `${BOOTSTRAP_PLAN_ID}.json`), 'utf8'));
 
-function setupNative() {
+function setupNative({ service = {}, server: serverExtra = {} } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'dag-native-api-'));
   const projectRoot = mkdtempSync(path.join(tmpdir(), 'dag-native-api-proj-'));
   const project = path.join(projectRoot, 'native-demo');
@@ -282,11 +282,12 @@ function setupNative() {
     root, store, resolveDesignCommit: async () => 'a'.repeat(40),
     smokeApprovedDesign: async () => ({ ok: true, status: 'pass', evidence: { collector: 'approved-sample' } }),
     verifyDesign: async () => ({ ok: true, status: 'pass', evidence: { collector: 'fallback' } }),
+    ...service,
   });
   const sessions = { async start() { return { id: 's' }; }, dispose() {} };
-  const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:1', ownerKey: 'k', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), projectRoots: [projectRoot], dagService }, sessions);
+  const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:1', ownerKey: 'k', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), projectRoots: [projectRoot], dagService, ...serverExtra }, sessions);
   const payload = over => JSON.stringify({ project, planId: BOOTSTRAP_PLAN_ID, planDigest, confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, ...over });
-  return { server, project, store, planDigest, payload };
+  return { server, project, store, planDigest, payload, dagService };
 }
 
 test('GET /api/dag-plan 原生计划无需 .vibe：返回六节点、波次与一致 digest', async () => {
@@ -616,5 +617,56 @@ test('Issue #255：NoMoTo 同类漏 design 经 API 在创建前拒绝且无 run'
     assert.equal(res.status, 400);
     assert.match((await res.json()).error, /DESIGN_CONTRACT_MISSING/);
     assert.equal(t.store.listRuns().length, 0);
+  } finally { await close(t.server); }
+});
+
+// 2026-12-03 事故回归：设计预检同步跑约 35 分钟，调用方超时重试，每次重试都另起一整套预检。
+test('POST /api/dag-runs 预检超过等待上限回 202 + 进度；重复提交复用同一任务；结束后出现在列表', async () => {
+  let release; const gate = new Promise(resolve => { release = resolve; });
+  let smokeCalls = 0;
+  const t = setupNative({
+    service: { smokeApprovedDesign: async () => { smokeCalls += 1; await gate; return { ok: true, status: 'pass', evidence: { collector: 'approved-sample' } }; } },
+    server: { dagCreateWaitMs: 50 },
+  });
+  const url = await listen(t.server);
+  try {
+    const first = await post(url, '/api/dag-runs', t.payload());
+    assert.equal(first.status, 202);
+    const body = await first.json();
+    assert.equal(body.creating, true);
+    assert.equal(body.creation.stage, 'design-preflight');
+    assert.match(body.message, /设计预检 0\/\d+ 个 UI 节点/);
+    const second = await post(url, '/api/dag-runs', t.payload());
+    assert.equal(second.status, 202, '重复提交同计划：复用在途任务，不报错');
+    assert.equal(smokeCalls, 1, '重复提交不得另起一套预检');
+    const listing = await (await fetch(`${url}/api/dag-runs`)).json();
+    assert.equal(listing.creations.length, 1);
+    assert.equal(listing.creations[0].finishedAt, null);
+    release();
+    for (let i = 0; i < 100 && !t.store.listRuns().some(r => r.nodeId === ROOT_NODE); i += 1) await new Promise(r => setTimeout(r, 20));
+    assert.equal(t.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 1, '后台创建完成且只建一条');
+    const after = await (await fetch(`${url}/api/dag-runs`)).json();
+    assert.equal(after.creations[0].stage, 'created');
+    assert.match(after.creations[0].text, /已创建 /);
+    const callsBefore = smokeCalls;
+    assert.equal((await post(url, '/api/dag-runs', t.payload())).status, 409, '已有活跃 run：立即 409，不再跑预检');
+    assert.equal(smokeCalls, callsBefore, '活跃 run 存在时不进预检');
+  } finally { release(); await close(t.server); }
+});
+
+test('后台创建失败：creations 带失败原因，之后可以重新提交', async () => {
+  let fail = true;
+  const t = setupNative({
+    service: { smokeApprovedDesign: async () => { if (fail) throw new Error('浏览器起不来'); return { ok: true, status: 'pass', evidence: { collector: 'approved-sample' } }; } },
+  });
+  const url = await listen(t.server);
+  try {
+    const res = await post(url, '/api/dag-runs', t.payload());
+    assert.equal(res.status, 400);
+    const listing = await (await fetch(`${url}/api/dag-runs`)).json();
+    assert.equal(listing.creations[0].stage, 'failed');
+    assert.match(listing.creations[0].text, /创建失败：.*浏览器起不来/);
+    fail = false;
+    assert.equal((await post(url, '/api/dag-runs', t.payload())).status, 201, '失败结束后允许重提');
   } finally { await close(t.server); }
 });

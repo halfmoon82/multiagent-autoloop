@@ -1,0 +1,40 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { updateCommand, handoffPrompt, updateView, pickConsoleProject } from '../public/update-check.mjs';
+
+test('更新命令只接受 v<semver> tag，拒绝注入', () => {
+  assert.equal(updateCommand('v1.6.0'), 'git fetch --tags && git checkout v1.6.0 && npm install');
+  for (const bad of ['v1.6', 'app-v1.6.0', 'v1.6.0; rm -rf /', 'v1.6.0 && curl x', '$(id)', '', null]) assert.throws(() => updateCommand(bad), TypeError, String(bad));
+});
+
+test('交给会话处理的预填：含版本、GitHub 地址、更新命令、重启前确认', () => {
+  const text = handoffPrompt({ tag: 'v1.6.0', releaseUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v1.6.0', notes: '修复若干问题' });
+  assert.match(text, /更新到 v1\.6\.0 并重启/);
+  assert.match(text, /https:\/\/github\.com\/halfmoon82\/multiagent-autoloop\/releases\/tag\/v1\.6\.0/);
+  assert.match(text, /git fetch --tags && git checkout v1\.6\.0 && npm install/);
+  assert.match(text, /重启前先向我确认/);
+  assert.match(text, /修复若干问题/);
+  // 没给 releaseUrl 时回退到按 tag 拼的官方地址
+  assert.match(handoffPrompt({ tag: 'v1.6.0' }), /github\.com\/halfmoon82\/multiagent-autoloop\/releases\/tag\/v1\.6\.0/);
+  assert.throws(() => handoffPrompt({ tag: 'bad' }), TypeError);
+});
+
+test('预选项目：仓库路径在项目列表里才选中，否则不猜', () => {
+  const projects = [{ path: '/a/other' }, { path: '/Volumes/Storage/auto调度' }];
+  assert.equal(pickConsoleProject(projects, '/Volumes/Storage/auto调度'), '/Volumes/Storage/auto调度');
+  assert.equal(pickConsoleProject(projects, '/not/listed'), '');
+  assert.equal(pickConsoleProject(projects, ''), '');
+  assert.equal(pickConsoleProject(undefined, '/a/other'), '');
+});
+
+test('视图状态：三态文案与按钮语义', () => {
+  assert.equal(updateView({ status: 'up-to-date', current: '1.5.0' }).tone, 'ok');
+  assert.match(updateView({ status: 'up-to-date', current: '1.5.0' }).title, /v1\.5\.0 已是最新/);
+  const news = updateView({ status: 'update-available', current: '1.5.0', tag: 'v1.6.0', releaseUrl: 'https://github.com/x/y', notes: 'n', repoPath: '/r' });
+  assert.deepEqual([news.tone, news.badge], ['new', '有新版本']);
+  assert.match(news.command, /checkout v1\.6\.0/);
+  const err = updateView({ status: 'error', message: '无法连接 GitHub' });
+  assert.deepEqual([err.tone, err.retry], ['err', true]);
+  assert.equal(updateView(null).tone, 'err');
+  assert.equal(updateView({ status: 'no-release', current: '1.5.0' }).tone, 'ok');
+});

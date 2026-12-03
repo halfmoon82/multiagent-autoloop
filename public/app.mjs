@@ -6,6 +6,7 @@ import { el } from './views.mjs';
 import { initDag } from './dag-app.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
+import { mountUpdateCheck, handoffPrompt, pickConsoleProject } from './update-check.mjs';
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {} };
 const $ = id => document.getElementById(id);
@@ -301,6 +302,11 @@ document.querySelectorAll('.admin-subnav a[data-admin-pane]').forEach(link => li
     $(item.dataset.adminPane).hidden = !active;
   });
 }));
+// 软件更新：「交给会话处理」预选本控制台仓库项目 + 普通会话，预填 GitHub 地址与更新命令；不自动创建。
+mountUpdateCheck({
+  api, host: $('update-result'), button: $('update-check'), badge: $('update-badge'),
+  onHandoff: info => openNewSession({ project: pickConsoleProject(state.projects, info.repoPath), kind: 'normal', prompt: handoffPrompt(info) }),
+});
 devices = initDevices({ api, notify: showNotice, showView });
 document.querySelectorAll('[data-go]').forEach(item => item.addEventListener('click', () => showView(item.dataset.go)));
 async function perform(action, id, body = {}) {
@@ -743,13 +749,21 @@ async function loadSessionPlatforms() {
     if ([...select.options].some(option => option.value === previous)) select.value = previous;
   } catch { /* 平台清单暂不可用：保留「默认」，不阻断创建 */ }
 }
-function openNewSession() {
+// prefill：{ project, kind, prompt }；用于「交给会话处理」等入口。只预填，不创建：必须由用户点「创建会话」。
+function openNewSession(prefill = null) {
+  if (prefill instanceof Event) prefill = null;
   loadSessionPlatforms();
   showView('sessions');
   if (!$('new-session-project').options.length) { showNotice('未发现可用项目，请先配置 AUTOLOOP_PROJECT_ROOTS。'); return; }
   typeOverride = 'auto'; classification = null; classifiedText = '';
   overrideButtons.forEach(button => { const active = button.dataset.typeOverride === 'auto'; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active)); });
   $('new-session-request').value = '';
+  if (prefill?.project) { const select = $('new-session-project'); if ([...select.options].some(option => option.value === prefill.project)) select.value = prefill.project; }
+  if (prefill?.kind) {
+    typeOverride = prefill.kind;
+    overrideButtons.forEach(button => { const active = button.dataset.typeOverride === prefill.kind; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active)); });
+  }
+  if (prefill?.prompt) $('new-session-request').value = prefill.prompt;
   clearDialogFeedback();
   paintClassification();
   newSessionDialog.showModal();
@@ -794,8 +808,8 @@ async function createFromDialog() {
   closeNewSession();
   await refresh();
 }
-$('overview-new-session').addEventListener('click', openNewSession);
-$('session-new').addEventListener('click', openNewSession);
+$('overview-new-session').addEventListener('click', () => openNewSession());
+$('session-new').addEventListener('click', () => openNewSession());
 newSessionDialog.querySelectorAll('.js-close-new-session').forEach(button => button.addEventListener('click', closeNewSession));
 overrideButtons.forEach(button => button.addEventListener('click', () => {
   typeOverride = button.dataset.typeOverride;
@@ -886,14 +900,25 @@ function createPathPreview() { // pathPreview：名称变化时实时刷新「�
   projectCreateSubmit.disabled = projectCreateBusy || !projectNameValid(name);
   $('project-create-preview').replaceChildren(renderProjectCreatePreview(name, state.projectsRoot));
 }
+const agentsCheck = $('project-create-agents');
+const deployCheck = $('project-create-deploy');
+function paintAgentsOptions() { // 子选项依赖父选项：只有勾选 AGENTS.md 才显示「直接部署」，取消父选项时子选项复位
+  $('project-create-deploy-box').hidden = !agentsCheck.checked;
+  if (!agentsCheck.checked) deployCheck.checked = false;
+  $('project-create-deploy-hint').textContent = deployCheck.checked
+    ? '开启：AGENTS.md 写明「验证绿后可直接部署；部署后须跑冒烟并保留回滚路径」。'
+    : '关闭：AGENTS.md 写明「部署前须主人批准」。';
+}
+agentsCheck.addEventListener('change', paintAgentsOptions);
+deployCheck.addEventListener('change', paintAgentsOptions);
 function resetProjectCreateFeedback() {
   $('project-create-ok').hidden = true; $('project-create-error').hidden = true; projectCreateRetry.hidden = true;
 }
 function setProjectCreateBusy(busy) {
-  projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; createPathPreview();
+  projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; agentsCheck.disabled = busy; deployCheck.disabled = busy; createPathPreview();
 }
 function openProjectCreate() {
-  projectCreateName.value = ''; resetProjectCreateFeedback(); setProjectCreateBusy(false);
+  projectCreateName.value = ''; agentsCheck.checked = false; deployCheck.checked = false; paintAgentsOptions(); resetProjectCreateFeedback(); setProjectCreateBusy(false);
   projectCreateDialog.showModal(); projectCreateName.focus();
 }
 async function submitProjectCreate(retry) {
@@ -901,7 +926,7 @@ async function submitProjectCreate(retry) {
   if (projectCreateBusy || !projectNameValid(name)) return;
   resetProjectCreateFeedback(); setProjectCreateBusy(true);
   try {
-    const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(retry ? { name, retryRemote: true } : { name }) });
+    const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(retry ? { name, retryRemote: true } : { name, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked }) });
     const created = result.project;
     if (!state.createdProjects.includes(created.path)) state.createdProjects.push(created.path);
     state.projectFilter = created.path;

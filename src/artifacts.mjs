@@ -4,14 +4,14 @@ import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 export const ARTIFACT_EXTENSIONS = new Set(['.md', '.markdown', '.html', '.htm']);
-// 可下载的交付物（二进制）：只给桌面控制台「下载」，不预览、不进手机产物页。
+// 可下载的交付物（二进制）：作为可下载文件列出，不预览；手机端另对图片（png/jpg/jpeg/gif/webp，限大小）提供在线查看。
 // 刻意不含 txt/json/csv：它们在仓库里到处都是，会把整个项目当成产物。
 export const DOWNLOAD_EXTENSIONS = new Set(['.apk', '.ipa', '.zip', '.tgz', '.dmg', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.xlsx', '.docx', '.pptx']);
 export const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
-const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.worktrees', 'dist', 'build', 'coverage', '.next', '.cache']);
-const MAX_DEPTH = 3;
-const MAX_FILES = 50;
-const MAX_BYTES = 500 * 1024;
+export const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.worktrees', 'dist', 'build', 'coverage', '.next', '.cache']);
+export const MAX_DEPTH = 3;
+export const MAX_FILES = 50;
+export const MAX_BYTES = 500 * 1024;
 
 function insideRoot(root, target) {
   return target === root || target.startsWith(root + path.sep);
@@ -30,8 +30,8 @@ function assertInside(root, relPath) {
 }
 
 // since：只收会话开始后新建/修改的文件（按 mtime），否则同项目所有会话看到的都是整个仓库的旧文档。
-// 结果按修改时间倒序，上限先留给最新产物。
-// includeFiles：桌面控制台额外列出可下载的二进制交付物（kind='file'）；缺省只列文档，手机产物页口径不变。
+// 结果按修改时间倒序；注意 maxFiles 在遍历中途截断、排序在截断之后，文件多时保留的是先遍历到的，不一定是最新的。
+// includeFiles：桌面控制台额外列出可下载的二进制交付物（kind='file'）；缺省只列文档；手机端 artifactsRoute 也传 includeFiles，同样会列出这些可下载文件。
 export function listArtifacts(cwd, { maxDepth = MAX_DEPTH, maxFiles = MAX_FILES, since = null, includeFiles = false } = {}) {
   if (!cwd) return [];
   const sinceMs = since ? Date.parse(since) : NaN;

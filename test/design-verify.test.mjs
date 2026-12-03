@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { defaultGit } from '../src/dag-slots.mjs';
-import { verifyDesign as verifyDesignModule } from '../src/design-verify.mjs';
+import { verifyDesign as verifyDesignModule, createVerifierDepsCache } from '../src/design-verify.mjs';
 import { makeRepo, sh } from './helpers-git.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -376,4 +376,29 @@ test('rework2：非数组 knownDeviations 走既定 fallback，而不是主路�
   assert.equal(result.evidence.collector, 'fallback');
   assert.match(result.evidence.recovery.primaryError, /knownDeviations.*数组|knownDeviations.*array/i);
   assert.equal(result.evidence.coverage.complete, true);
+});
+
+// 2026-12-03：9 个 UI 节点 × smoke/fallback = 18 次 npm ci，单次创建约 35 分钟。预检内共享一份依赖。
+test('createVerifierDepsCache：同一锁文件在一次预检内只安装一次，verifier 照常能读到依赖', async () => {
+  const f = makeVerifierProject();
+  writeFileSync(path.join(f.project, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', type: 'module' }));
+  writeFileSync(path.join(f.project, 'package-lock.json'), JSON.stringify({ name: 'demo', lockfileVersion: 3, packages: {} }));
+  const primary = `import { mkdirSync, writeFileSync } from 'node:fs';\nimport path from 'node:path';\nexport async function verify({ evidenceDir }) {\n  const dep = await import('shared-dep-marker/index.js');\n  mkdirSync(evidenceDir, { recursive: true });\n  const file = path.join(evidenceDir, 'overview.png'); writeFileSync(file, 'png');\n  return { ok: dep.ok === true, checks: [{ id: 'dep', ok: dep.ok === true }], captures: [{ surfaceId: 'overview', path: file }] };\n}\n`;
+  sh(f.project, 'add', 'package.json', 'package-lock.json');
+  const commit = approveVerifier(f, primary);
+  let installs = 0;
+  const cache = createVerifierDepsCache({ install: async dir => {
+    installs += 1;
+    const pkg = path.join(dir, 'node_modules', 'shared-dep-marker'); mkdirSync(pkg, { recursive: true });
+    writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: 'shared-dep-marker', type: 'module' }));
+    writeFileSync(path.join(pkg, 'index.js'), 'export const ok = true;\n');
+  } });
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      const result = await verifyDesignModule({ nodeId: `ui-${i}`, project: f.project, commit, designBaseline: f.designBaseline, contract: f.contract,
+        evidenceDir: mkdtempSync(path.join(tmpdir(), 'design-deps-cache-')), depsCache: cache });
+      assert.equal(result.status, 'pass', JSON.stringify(result.evidence?.checks));
+    }
+    assert.equal(installs, 1, '三次 verifier 共用一次安装');
+  } finally { cache.dispose(); }
 });

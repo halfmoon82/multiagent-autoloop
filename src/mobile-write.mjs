@@ -17,9 +17,10 @@ import { reconcile, syncPrompt, createSyncState } from '../mobile/src/features/d
 import { classifySessionRequest } from './session-classify.mjs';
 import { SchedulingSessionError } from './scheduling-session.mjs';
 import { listSessionArtifacts } from './artifacts.mjs';
-import { DagServiceError } from './dag-service.mjs';
+import { DagServiceError, createDagBounded } from './dag-service.mjs';
 import { delegateOpenCard, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
+import { checkForUpdate } from './update-check.mjs';
 
 function securityHeaders() {
   // 帧隔离只依赖 CSP 的 frame-ancestors 'none'：它与旧式 DENY 帧头等价、现代浏览器均支持，
@@ -100,6 +101,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'dag-plan', method: 'GET', pattern: /^\/api\/mobile\/dag-plan$/ },
   { key: 'dag-preflight', method: 'GET', pattern: /^\/api\/mobile\/dag-preflight$/ },
   { key: 'project-create', method: 'POST', pattern: /^\/api\/mobile\/projects$/ },
+  { key: 'update-check', method: 'GET', pattern: /^\/api\/mobile\/update-check$/ },
 ]);
 
 const NOT_IMPLEMENTED = Object.freeze({
@@ -631,14 +633,14 @@ async function dagRunCreateRoute(res, ctx, body, req) {
     selectedOptionalActions: Array.isArray(body.selectedOptionalActions) ? body.selectedOptionalActions.map(String) : [],
   };
   const fields = { project: known.path, planId: payload.planId, sourceDeviceId: ctx.device.id };
-  let result;
-  try { result = await dag.create(payload, known.path); } catch (error) { auditFailure(ctx, req, 'dag.create', fields); throw error; }
+  let outcome;
+  try { outcome = await createDagBounded(ctx.config, payload, known.path); } catch (error) { auditFailure(ctx, req, 'dag.create', fields); throw error; }
   audit(ctx, req, 'dag.create', fields);
-  jsonResponse(res, 201, result);
+  jsonResponse(res, outcome.status, outcome.body);
 }
 
 // 新建项目：与网页 /api/projects 同一 createProject/retryProjectRemote。
-// 根目录只信服务端配置，请求里只取 name 与 retryRemote，其余字段（如 root）一律忽略。
+// 根目录只信服务端配置，请求里只取 name、retryRemote、agentsMd、directDeploy，其余字段（如 root）一律忽略。
 // 远端失败时本地已保留，同样让项目发现缓存失效，App 刷新后项目立即可选。
 function invalidateProjectDiscovery(config) {
   discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
@@ -646,8 +648,9 @@ function invalidateProjectDiscovery(config) {
 async function projectCreateRoute(res, ctx, body, req) {
   const { config } = ctx;
   const retry = body.retryRemote === true;
-  const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
-  const fields = { projectName: String(body.name ?? '').slice(0, 100), retryRemote: retry, sourceDeviceId: ctx.device.id };
+  const agentsMd = body.agentsMd === true;
+  const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+  const fields = { projectName: String(body.name ?? '').slice(0, 100), retryRemote: retry, agentsMd, directDeploy: options.directDeploy, sourceDeviceId: ctx.device.id };
   const action = retry ? 'project.remote.retry' : 'project.create'; // 审计动作只允许小写字母与点
   let created;
   try {
@@ -660,6 +663,15 @@ async function projectCreateRoute(res, ctx, body, req) {
   invalidateProjectDiscovery(config);
   audit(ctx, req, action, fields);
   jsonResponse(res, retry ? 200 : 201, { project: { name: created.name, path: created.path }, remote: created.remote });
+}
+
+// App 检查更新：服务端读 GitHub Releases（只读公开 API，不带令牌），按 app-v* tag 与 App 上报的版本比较。
+// current 只接受严格 x.y.z；其余一律 400，不把任意字符串带进比较或响应。
+async function updateCheckRoute(res, url, ctx) {
+  const current = String(url.searchParams.get('current') || '');
+  if (!/^\d+\.\d+\.\d+$/.test(current)) return jsonResponse(res, 400, { error: '缺少或不合法的 App 版本号（需为 x.y.z）' });
+  const { config } = ctx;
+  jsonResponse(res, 200, await checkForUpdate({ kind: 'app', current, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) }));
 }
 
 async function ruleAction(req, res, url, route, ctx, body) {
@@ -735,6 +747,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-permission') return await sessionPermissionRoute(res, url, route, ctx, req, body);
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);
     if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
+    if (route.key === 'update-check') return await updateCheckRoute(res, url, ctx);
     if (route.key === 'dag-plan' || route.key === 'dag-preflight') return await dagReadRoute(route, res, url, ctx);
     if (route.key === 'session-message') return await sessionMessageRoute(res, url, route, ctx, body, req);
     if (route.key === 'artifacts') return await artifactsRoute(res, ctx);
