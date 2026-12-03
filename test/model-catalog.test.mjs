@@ -56,7 +56,9 @@ test('ACP metadata is asynchronous, cached and deduplicated and preserves names 
 });
 
 test('ACP session metadata timeout preserves verified initialize but no model evidence', async () => {
-  const result = await acp.probeAcpMetadata(fixture(null, true), { timeoutMs: 150 });
+  // 超时窗口要容得下子进程启动 + initialize 的 30ms 往返；150ms 在满负载跑全量套件时会偶发读不到 initialize
+  // 而误判成 unknown（2026-12-03 controller verify 实测 1/3 复现），这里放宽到 2s，只保留「session/new 挂住」这一意图。
+  const result = await acp.probeAcpMetadata(fixture(null, true), { timeoutMs: 2000 });
   assert.equal(result.sessionAdapter, 'verified-acp');
   assert.equal(result.session, null);
 });
