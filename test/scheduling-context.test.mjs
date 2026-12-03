@@ -12,6 +12,22 @@ import {
 
 const detailOf = (project, text) => JSON.stringify({ project, text });
 
+test('同轮不同消息不会覆盖已交给 worker 的资料，同消息重试保留原快照', async () => {
+  const { root, project } = fixture();
+  const base = { root, project, sessionId: 'context-safety', turn: 1 };
+  const first = await buildSchedulingContext({ ...base, userText: '旧消息', lastSummary: '旧快照' });
+  const original = readFileSync(first, 'utf8');
+  const repeated = await buildSchedulingContext({ ...base, userText: '旧消息', lastSummary: '新快照' });
+  const second = await buildSchedulingContext({ ...base, userText: '新消息' });
+  const retried = await buildSchedulingContext({ ...base, userText: '旧消息', lastSummary: '修复后快照', attempt: 1 });
+  assert.equal(repeated, first);
+  assert.equal(readFileSync(first, 'utf8'), original);
+  assert.notEqual(second, first);
+  assert.notEqual(retried, first);
+  assert.match(readFileSync(retried, 'utf8'), /修复后快照/);
+  assert.match(readFileSync(second, 'utf8'), /新消息/);
+});
+
 function fixture({ agentsMd = '# 项目规则\n必须 TDD。', contract = '# 调度契约\n最小门禁。' } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'sched-ctx-root-'));
   const project = mkdtempSync(path.join(tmpdir(), 'sched-ctx-proj-'));

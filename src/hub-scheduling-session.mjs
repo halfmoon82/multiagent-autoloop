@@ -3,6 +3,9 @@
 // 凭据只经 config 在服务端使用，绝不进入浏览器；不新增执行状态登记，状态从 Hub 事件读取。
 import { loadConsoleConfig } from './config.mjs';
 import { hubRequest, postSchedulingEvent, readSchedulingEvent } from './hub.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 
 export const HUB_SCHEDULING_AGENT_LABEL = 'Hub 事项';
 
@@ -112,6 +115,51 @@ export class HubSchedulingSessionAdapter {
     this.now = now;
     // 本地幂等：同一 event.id 只向 Hub 投递一次，防重复轮次造成重复执行。
     this.posted = new Map();
+    this.unroutedAttempts = new Map();
+    this.pendingPayloads = new Map();
+    this.loadedTurns = new Set();
+  }
+
+  #stateFile(turnId) {
+    const root = this.#config().root;
+    return root ? path.join(root, 'scheduling-delivery', `${createHash('sha256').update(turnId).digest('hex')}.json`) : null;
+  }
+
+  #loadTurn(turnId) {
+    if (this.loadedTurns.has(turnId)) return;
+    const file = this.#stateFile(turnId);
+    if (file) {
+      try {
+        const state = JSON.parse(readFileSync(file, 'utf8'));
+        if (state.turnId !== turnId || !Number.isSafeInteger(state.attempt) || state.attempt < 0) throw new Error('invalid delivery state');
+        if (state.payload) this.pendingPayloads.set(turnId, state.payload);
+        if (state.result) this.posted.set(turnId, state.result);
+        this.unroutedAttempts.set(turnId, state.attempt);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw new HubSchedulingError('无法读取调度投递记录，已停止发送', { status: 503 });
+      }
+    }
+    this.loadedTurns.add(turnId);
+  }
+
+  #saveTurn(turnId) {
+    const file = this.#stateFile(turnId);
+    if (!file) return;
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    try {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(tmp, JSON.stringify({ turnId, attempt: this.unroutedAttempts.get(turnId) || 0,
+        payload: this.pendingPayloads.get(turnId) || null, result: this.posted.get(turnId) || null }), { mode: 0o600 });
+      renameSync(tmp, file);
+    } catch {
+      throw new HubSchedulingError('无法保存调度投递记录，已停止发送', { status: 503 });
+    } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
+  }
+
+  attemptFor(sessionId, turn) {
+    const turnId = schedulingEventId(sessionId, turn);
+    this.#loadTurn(turnId);
+    return this.unroutedAttempts.get(turnId) || 0;
   }
 
   #config() {
@@ -126,19 +174,40 @@ export class HubSchedulingSessionAdapter {
 
   async postTurn({ sessionId, turn, project, text }) {
     const event = buildSchedulingEvent({ sessionId, turn, project, text });
-    if (this.posted.has(event.id)) return this.posted.get(event.id);
+    const turnId = event.id;
+    this.#loadTurn(turnId);
+    const payload = createHash('sha256').update(JSON.stringify(event)).digest('hex');
+    const pending = this.pendingPayloads.get(turnId);
+    if (pending && pending !== payload) throw new HubSchedulingError('上一条消息的投递结果尚不明确，重试内容不一致；请先核实原消息状态', { status: 409 });
+    if (this.posted.has(turnId)) return this.posted.get(turnId);
+    this.pendingPayloads.set(turnId, payload);
+    this.#saveTurn(turnId);
+    const attempt = this.unroutedAttempts.get(turnId) || 0;
+    if (attempt) event.id = `${turnId}:retry:${attempt}`;
     let result;
     try {
       result = await this.hubClient.postEvent(this.#config(), event);
     } catch (error) {
       const clientStatus = error?.status;
+      if (!pending && clientStatus >= 400 && clientStatus < 500) {
+        this.pendingPayloads.delete(turnId);
+        this.#saveTurn(turnId);
+      }
       const reason = clientStatus === 404 || /规则|not\s*found|no match/i.test(safeMessage(error))
         ? '没有匹配的调度规则或规则未接线'
         : '中台不可用或调度未接线';
       const status = clientStatus >= 400 && clientStatus < 500 ? clientStatus : 502;
       throw new HubSchedulingError(`${reason}：${safeMessage(error)}（输入已保留，未派生本地进程）`, { status });
     }
-    this.posted.set(event.id, result);
+    if (Array.isArray(result?.routed) && result.routed.length === 0) {
+      this.unroutedAttempts.set(turnId, attempt + 1);
+      this.pendingPayloads.delete(turnId);
+      this.#saveTurn(turnId);
+      const reason = Array.isArray(result.paused) && result.paused.length ? '匹配的调度规则已暂停' : '没有匹配的调度规则';
+      throw new HubSchedulingError(`${reason}：消息已记录但未派发。恢复规则后请重新发送`, { status: 503 });
+    }
+    this.posted.set(turnId, result);
+    this.#saveTurn(turnId);
     return result;
   }
 

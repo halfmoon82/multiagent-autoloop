@@ -210,9 +210,223 @@ test('duplicate event ids do not produce a second execution', async () => {
   const client = fakeHubClient();
   const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
   await adapter.postTurn({ sessionId: 's-1', turn: 1, project: 'owner/demo', text: '第一轮' });
-  await adapter.postTurn({ sessionId: 's-1', turn: 1, project: 'owner/demo', text: '重复的同一轮' });
+  await adapter.postTurn({ sessionId: 's-1', turn: 1, project: 'owner/demo', text: '第一轮' });
+  await assert.rejects(adapter.postTurn({ sessionId: 's-1', turn: 1, project: 'owner/demo', text: '不同内容' }), /内容.*不一致/);
   const posted = client.calls.filter(call => call[0] === 'postEvent');
   assert.equal(posted.length, 1, 'the same event id must be posted to the Hub only once');
+});
+
+test('Hub 已接收但没有匹配规则时，不得报告调度消息已派发', async () => {
+  const client = fakeHubClient();
+  client.postEvent = async () => ({ event: 87, duplicate: false, routed: [], paused: [] });
+  const manager = newManager(new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client }));
+  await assert.rejects(manager.start({ project: fixtureProject(), prompt: '检查项目' }), /未匹配.*规则|没有.*规则/);
+  assert.equal(manager.list().length, 0);
+});
+
+test('调度规则暂停时说明消息已记录但未派发', async () => {
+  const client = fakeHubClient();
+  client.postEvent = async () => ({ event: 87, duplicate: false, routed: [], paused: ['coord'] });
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
+  await assert.rejects(adapter.postTurn({ sessionId: 's-1', turn: 1, project: 'p', text: 'x' }), /规则已暂停.*未派发/);
+});
+
+test('确认未派发后重试使用新的事件身份，避免 Hub 去重吞掉消息', async () => {
+  const client = fakeHubClient();
+  const ids = [];
+  client.postEvent = async (_config, event) => {
+    ids.push(event.id);
+    return ids.length === 1
+      ? { event: 87, duplicate: false, routed: [], paused: [] }
+      : { event: 88, duplicate: false, routed: ['coord'], paused: [] };
+  };
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
+  const turn = { sessionId: 's-1', turn: 2, project: 'p', text: 'x' };
+  await assert.rejects(adapter.postTurn(turn), /未派发/);
+  await adapter.postTurn(turn);
+  assert.notEqual(ids[0], ids[1]);
+});
+
+test('重试响应丢失或控制台重启后仍复用同一事件身份', async () => {
+  const client = fakeHubClient();
+  const events = new Map();
+  let loseReply = true;
+  client.postEvent = async (_config, event) => {
+    if (events.has(event.id)) return { ...events.get(event.id), duplicate: true };
+    const result = events.size === 0
+      ? { event: 87, duplicate: false, routed: [], paused: [] }
+      : { event: 88, duplicate: false, routed: ['coord'], paused: [] };
+    events.set(event.id, result);
+    if (result.event === 88 && loseReply) { loseReply = false; throw new Error('connection lost'); }
+    return result;
+  };
+  const turn = { sessionId: 's-1', turn: 2, project: 'p', text: 'x' };
+  let adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
+  await assert.rejects(adapter.postTurn(turn), /未派发/);
+  await assert.rejects(adapter.postTurn(turn), /connection lost/);
+  adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
+  await assert.rejects(adapter.postTurn(turn), /未派发/);
+  const result = await adapter.postTurn(turn);
+  assert.equal(result.event, 88);
+  assert.equal(result.duplicate, true);
+  assert.equal(events.size, 2);
+});
+
+test('投递结果不明时不能用同一轮次发送不同内容', async () => {
+  const client = fakeHubClient();
+  let calls = 0;
+  client.postEvent = async () => { calls++; throw new Error('connection lost'); };
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
+  const turn = { sessionId: 's-1', turn: 2, project: 'p', text: '旧内容' };
+  await assert.rejects(adapter.postTurn(turn), /connection lost/);
+  await assert.rejects(adapter.postTurn({ ...turn, text: '新内容' }), /内容.*不一致|不同内容/);
+  assert.equal(calls, 1);
+});
+
+test('Hub 明确拒绝无效事件后允许修正内容', async () => {
+  const client = fakeHubClient();
+  let count = 0;
+  client.postEvent = async () => {
+    if (++count === 1) throw Object.assign(new Error('invalid event'), { status: 400 });
+    return { event: 88, routed: ['coord'], paused: [] };
+  };
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
+  const turn = { sessionId: 's-1', turn: 2, project: 'p', text: '旧内容' };
+  await assert.rejects(adapter.postTurn(turn), /invalid event/);
+  assert.equal((await adapter.postTurn({ ...turn, text: '修正内容' })).event, 88);
+});
+
+test('结果不明后再遇到 401 不得解除内容绑定，即使进程重启', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'hub-pending-'));
+  const client = fakeHubClient();
+  let calls = 0;
+  client.postEvent = async () => {
+    if (++calls === 1) throw new Error('connection lost');
+    throw Object.assign(new Error('unauthorized'), { status: 401 });
+  };
+  const config = { ...HUB_CONFIG, root };
+  const turn = { sessionId: 's-1', turn: 2, project: 'p', text: '旧内容' };
+  const make = () => new HubSchedulingSessionAdapter({ hubConfig: config, hubClient: client });
+  await assert.rejects(make().postTurn(turn), /connection lost/);
+  await assert.rejects(make().postTurn(turn), /unauthorized/);
+  await assert.rejects(make().postTurn({ ...turn, text: '新内容' }), /内容.*不一致/);
+  assert.equal(calls, 2);
+});
+
+test('控制台重启后仍拒绝用未确认轮次发送不同内容', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'hub-pending-'));
+  const client = fakeHubClient();
+  let calls = 0;
+  client.postEvent = async () => { calls++; throw new Error('connection lost'); };
+  const config = { ...HUB_CONFIG, root };
+  const turn = { sessionId: 's-1', turn: 2, project: 'p', text: '旧内容' };
+  await assert.rejects(new HubSchedulingSessionAdapter({ hubConfig: config, hubClient: client }).postTurn(turn), /connection lost/);
+  await assert.rejects(new HubSchedulingSessionAdapter({ hubConfig: config, hubClient: client }).postTurn({ ...turn, text: '新内容' }), /内容.*不一致|不同内容/);
+  assert.equal(calls, 1);
+});
+
+test('同一调度会话不能并发发送两条消息', async () => {
+  const client = fakeHubClient();
+  const original = client.postEvent;
+  let release;
+  let entered;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  let count = 0;
+  client.postEvent = async (...args) => {
+    if (++count === 2) { entered(); await blocked; }
+    return original(...args);
+  };
+  const manager = newManager(new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client }));
+  const session = await manager.start({ project: fixtureProject(), prompt: '初始消息' });
+  const first = manager.send(session.id, '第一条');
+  await waiting;
+  try { await assert.rejects(manager.send(session.id, '第二条'), /发送.*进行|正在发送/); }
+  finally { release(); await first; }
+});
+
+test('首轮投递响应丢失并重启后重试，不重复创建 Hub 事件', async () => {
+  const home = archiveHome();
+  const project = fixtureProject();
+  const client = fakeHubClient();
+  const events = new Map();
+  client.postEvent = async (_config, event) => {
+    if (events.has(event.id)) return { ...events.get(event.id), duplicate: true };
+    const result = { event: 7184, routed: ['coord'], paused: [] };
+    events.set(event.id, result);
+    throw new Error('connection lost');
+  };
+  const make = () => newManager(new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: home }, hubClient: client }), { archiveRoot: home });
+  await assert.rejects(make().start({ project, prompt: '只读验证' }), /connection lost/);
+  const session = await make().start({ project, prompt: '只读验证' });
+  assert.equal(session.kind, 'scheduling');
+  assert.equal(events.size, 1);
+});
+
+test('同项目并发创建调度会话只启动一次，异文请求拒绝', async () => {
+  const client = fakeHubClient();
+  const original = client.postEvent;
+  let release;
+  let entered;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  client.postEvent = async (...args) => { calls++; entered(); await blocked; return original(...args); };
+  const manager = newManager(new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client }));
+  const project = fixtureProject();
+  const first = manager.start({ project, prompt: '第一条' });
+  await waiting;
+  const same = manager.start({ project, prompt: '第一条' });
+  try { await assert.rejects(manager.start({ project, prompt: '另一条' }), /创建.*进行|正在创建/); }
+  finally { release(); }
+  const [a, b] = await Promise.all([first, same]);
+  assert.equal(a.id, b.id);
+  assert.equal(calls, 1);
+});
+
+test('上下文资料无法写入时不得派发 Hub 事件', async () => {
+  const home = archiveHome();
+  writeFileSync(path.join(home, 'scheduling-context'), 'not a directory');
+  const client = fakeHubClient();
+  const manager = newManager(new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: home }, hubClient: client }), { archiveRoot: home });
+  await assert.rejects(manager.start({ project: fixtureProject(), prompt: '初始消息' }), /资料|上下文/);
+  assert.equal(client.calls.filter(call => call[0] === 'postEvent').length, 0);
+});
+
+test('首轮存档失败保留投递标记，恢复后不会二次派发', async () => {
+  const home = archiveHome();
+  const project = fixtureProject();
+  writeFileSync(path.join(home, 'console-sessions'), 'not a directory');
+  const client = fakeHubClient();
+  const events = new Map();
+  client.postEvent = async (_config, event) => {
+    if (events.has(event.id)) return { ...events.get(event.id), duplicate: true };
+    const result = { event: 7184, routed: ['coord'], paused: [] };
+    events.set(event.id, result);
+    return result;
+  };
+  const make = () => newManager(new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: home }, hubClient: client }), { archiveRoot: home });
+  await assert.rejects(make().start({ project, prompt: '验证' }), /存档|保存/);
+  assert.equal(events.size, 1);
+  const markers = readdirSync(path.join(home, 'scheduling-delivery')).filter(name => name.startsWith('start-'));
+  assert.equal(markers.length, 1);
+});
+
+test('已存档会话的残留首轮标记在关闭后不影响新会话', async () => {
+  const home = archiveHome();
+  const project = fixtureProject();
+  const client = fakeHubClient();
+  const make = () => newManager(new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: home }, hubClient: client }), { archiveRoot: home });
+  const firstManager = make();
+  const first = await firstManager.start({ project, prompt: '旧消息' });
+  const { createHash } = await import('node:crypto');
+  const marker = path.join(home, 'scheduling-delivery', `start-${createHash('sha256').update(project).digest('hex')}.json`);
+  writeFileSync(marker, JSON.stringify({ id: first.id }));
+  const restored = make();
+  await restored.restoreFromHub();
+  await restored.close(first.id);
+  const second = await restored.start({ project, prompt: '新消息' });
+  assert.notEqual(second.id, first.id);
 });
 
 test('Hub run state maps to console session status', () => {
