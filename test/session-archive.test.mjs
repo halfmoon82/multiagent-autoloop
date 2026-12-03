@@ -304,3 +304,42 @@ test('web resume: 下拉默认 = 管理后台平台，列出可选平台；调�
   const gone = selectOf(renderArchivedSessions([record('cccccccc-1', 'design')], [], platforms)[0]);
   assert.equal(gone.disabled, true, '项目不可用时下拉随按钮一起禁用');
 });
+
+// 返工 P1：轮询每 1–2 秒重建存档卡，下拉选中值不得被冲回「默认」，否则点继续调度会静默改用管理后台平台。
+test('web resume: 选定平台后重新渲染不丢值；所选平台已不在清单时保留原选择、不静默换回默认', async t => {
+  const saved = { document: globalThis.document, Option: globalThis.Option };
+  t.after(() => { globalThis.document = saved.document; globalThis.Option = saved.Option; });
+  const makeNode = tag => ({ tag, className: '', textContent: '', dataset: {}, children: [], attrs: {},
+    append(...items) { this.children.push(...items); }, prepend(...items) { this.children.unshift(...items); },
+    appendChild(item) { this.children.push(item); return item; },
+    setAttribute(key, value) { this.attrs[key] = value; }, addEventListener() {}, classList: { add() {}, remove() {}, toggle() {} } });
+  globalThis.document = { createElement: makeNode, createTextNode: text => ({ textContent: String(text) }) };
+  globalThis.Option = class { constructor(text, value, defaultSelected = false, selected = false) { this.text = text; this.value = value; this.defaultSelected = defaultSelected; this.selected = selected; } };
+  const { renderArchivedSessions } = await import('../public/views.mjs');
+  const record = { id: 'dddddddd-1', kind: 'normal', project: '/p/demo', platform: 'old-platform', messages: [], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', endStatus: 'closed' };
+  const find = (node, match) => match(node) ? node : (node.children || []).map(child => find(child, match)).find(Boolean);
+  const selectOf = card => find(card, node => node.tag === 'select');
+  const chosenOf = select => select.children.filter(option => option.selected).map(option => option.value);
+  const platforms = [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex' }];
+
+  // 显式改选 codex 后的下一轮重建：仍选中 codex
+  const kept = selectOf(renderArchivedSessions([record], [{ path: '/p/demo' }], platforms, { 'dddddddd-1': 'codex' })[0]);
+  assert.deepEqual(chosenOf(kept), ['codex']);
+  assert.equal(kept.value, 'codex');
+  // 没改选：默认项选中
+  const fresh = selectOf(renderArchivedSessions([record], [{ path: '/p/demo' }], platforms, {})[0]);
+  assert.deepEqual(chosenOf(fresh), ['']);
+  // 所选平台从清单消失：保留该选择（服务端会报不可用），不退回默认、不回退存档旧平台
+  const vanished = selectOf(renderArchivedSessions([record], [{ path: '/p/demo' }], [platforms[0]], { 'dddddddd-1': 'codex' })[0]);
+  assert.deepEqual(chosenOf(vanished), ['codex']);
+  assert.ok(!vanished.children.some(option => option.value === 'old-platform'));
+});
+
+test('web resume: app.mjs 把下拉改选记进 state，重建时传回，继续调度按 state 取平台', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../public/app.mjs', import.meta.url), 'utf8');
+  assert.match(source, /resumePlatformChoice\s*:\s*\{\}/, 'state 里有每个存档的平台选择');
+  assert.match(source, /renderArchivedSessions\(\[archive\], state\.projects, state\.sessionPlatforms, state\.resumePlatformChoice\)/);
+  assert.match(source, /dataset\.resumePlatform[\s\S]{0,300}state\.resumePlatformChoice\[[^\]]+\]\s*=/, 'change 事件写回 state');
+  assert.match(source, /const platform = state\.resumePlatformChoice\[id\] \|\| undefined/, '继续调度只认 state 里的选择');
+});
