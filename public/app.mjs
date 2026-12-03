@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, composerStatusText, renderComposerStatusLine } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el } from './views.mjs';
@@ -207,7 +207,7 @@ function render() {
   progressState.className = `state-banner ${state.serialFailed ? 'error' : 'loading'}`;
   const work = renderWorkSections(view.snapshot, view.rules, agentNameMap(), state.detours || [], state.delegatedCards || []);
   replace('running-list', work.running); replace('retrying-list', work.retrying); replace('done-list', work.doneToday); replace('attention-list', work.attention); replace('environment-list', renderEnvironment(state.snapshot)); replace('timer-list', renderTimers({ ...state.snapshot, timers: timersForProject(state.snapshot.timers || [], state.rules, filter) }));
-  replace('rules-list', renderRules(view.snapshot, view.rules, state.models)); renderSessionsChrome(view.sessions); replace('runs-list', renderRuns(view.snapshot, view.rules)); replaceKeyedPreserving('cards-list', renderCards(view.snapshot, view.rules), 'card', state.skipPinOnce); state.skipPinOnce = null;
+  replace('rules-list', renderRules(view.snapshot, view.rules, state.models)); renderSessionsChrome(view.sessions); replace('runs-list', renderRuns(view.snapshot, view.rules)); replaceKeyedPreserving('cards-list', renderCards(view.snapshot, view.rules, view.sessions), 'card', state.skipPinOnce); state.skipPinOnce = null;
   syncProjectFilter();
   document.querySelectorAll('form[data-action="answer-text"]').forEach(form => { if (draftAnswers[form.dataset.id] !== undefined && form.elements.answer.value !== draftAnswers[form.dataset.id]) { form.elements.answer.value = draftAnswers[form.dataset.id]; autoGrow(form.elements.answer); } });
   document.querySelectorAll('form[data-action="session-message"]').forEach(form => { if (draftMessages[form.dataset.id] !== undefined && form.elements.message.value !== draftMessages[form.dataset.id]) { form.elements.message.value = draftMessages[form.dataset.id]; autoGrow(form.elements.message); } });
@@ -217,7 +217,7 @@ function render() {
     if (!previous || previous.atBottom) { log.scrollTop = log.scrollHeight; return; }
     log.scrollTop = Math.min(previous.top, Math.max(log.scrollHeight - log.clientHeight, 0));
   });
-  const count = state.snapshot.cards?.filter(card => card.state === 'open').length || 0; $('card-count').textContent = String(count); $('card-count').hidden = !count;
+  const count = (state.snapshot.cards?.filter(card => card.state === 'open').length || 0) + designConfirmSessions(state.sessions).filter(session => session.designConfirm.status !== 'confirmed').length; $('card-count').textContent = String(count); $('card-count').hidden = !count;
   const sessionCount = state.sessions.length; $('session-nav-count').textContent = String(sessionCount); $('session-nav-count').hidden = !sessionCount;
   restoreFocus(focus);
 }
@@ -346,6 +346,14 @@ document.addEventListener('click', async event => {
     if (action === 'close-session' && !confirm(`关闭调度会话“${id}”？`)) return;
     if (action === 'edit') { const rule = state.rules.find(item => item.name === id); openRuleForm({ rule, agents: state.agents, sources: state.sources, projects: state.projects, api, onSaved: refresh }); return; }
     if (action === 'session-permission') { const [sessionId, requestId, choice] = id.split('|'); await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`, { method: 'POST', body: JSON.stringify({ choice }) }); showNotice(choice === 'allow' ? '已允许这一次。' : '已拒绝。'); await refresh(); return; }
+    // design:confirm-by-click 网页点设计稿确认卡：id = 会话|设计稿摘要；摘要随卡片带回，设计稿已更新则服务端拒绝并提示重新确认。
+    if (action === 'design-confirm' || action === 'design-revise') {
+      const [sessionId, digest] = id.split('|');
+      let note = '';
+      if (action === 'design-revise') { note = (prompt('请输入修改意见（回到设计会话，旧确认作废）') || '').trim(); if (!note) return; }
+      const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/design-confirm`, { method: 'POST', body: JSON.stringify({ action: action === 'design-confirm' ? 'confirm' : 'revise', digest, note }) });
+      showNotice(action === 'design-confirm' ? '已确认设计稿。' : result.notified === false ? '已记录修改意见，但设计会话暂时没收到，请在会话里再说一遍。' : '已把修改意见发给设计会话，旧确认已作废。'); await refresh(); return;
+    }
     // design:decision-pick-option 网页点决策卡：id = 会话|决策编号|选项（选项名可能含 |，取前两段之后的全部）。
     if (action === 'pick-decision') {
       const [sessionId, decisionId, ...rest] = id.split('|'); const option = rest.join('|');

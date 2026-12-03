@@ -451,10 +451,41 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   return card;
 }
 
-export function renderCards(snapshot, rules = []) {
+// 设计稿确认卡（设计稿 ⑥，与 App 同文案）：待确认 / 已确认 / 需要修改 / 设计稿改动后失效 四态。
+// design:confirm-by-click 点卡即确认（与会话里口头确认等效）；确认只由主人产生，系统不代确认。
+export const DESIGN_INVALIDATED_TEXT = '设计稿已更新，之前的确认失效，需重新确认';
+export const DESIGN_REVISE_TEXT = '请输入修改意见（回到设计会话，旧确认作废）';
+export function designConfirmSessions(sessions = []) {
+  return (sessions || []).filter(session => (session.kind || 'scheduling') === 'design' && session.designConfirm);
+}
+export function renderDesignConfirmCards(sessions = []) {
+  return designConfirmSessions(sessions).map(session => {
+    const info = session.designConfirm;
+    const box = el('article', `decision-card design-confirm-card ${info.status}`);
+    box.dataset.card = `design-${session.id}`; box.dataset.designConfirm = info.status;
+    const top = el('div', 'run-top');
+    top.append(el('div', 'run-name', '设计稿待确认'), badge(info.status === 'confirmed' ? '已确认' : info.status === 'revise' ? '需要修改' : '待确认', info.status === 'confirmed' ? 'good' : 'warn'));
+    box.append(top, el('p', 'decision-text', info.summary));
+    if (info.status === 'confirmed' && info.confirmation) {
+      box.append(el('div', 'decision-banner ok', `已确认 · 确认人：${info.confirmation.by} · ${formatDateTime(info.confirmation.at)}${info.confirmation.sourceLabel ? ` · ${info.confirmation.sourceLabel}` : ''}`));
+      return box;
+    }
+    if (info.status === 'invalidated') box.append(el('div', 'decision-banner bad', DESIGN_INVALIDATED_TEXT));
+    if (info.status === 'revise') box.append(el('div', 'decision-banner', DESIGN_REVISE_TEXT));
+    const actions = el('div', 'actions');
+    if (info.previewPath) { const preview = button('打开预览', 'artifact-view', session.id, 'secondary'); preview.dataset.path = info.previewPath; actions.append(preview); }
+    // design:confirm-by-click（网页）：id = 会话|设计稿摘要，摘要随卡片带回，设计稿已变则服务端拒绝。
+    actions.append(button('确认设计稿', 'design-confirm', `${session.id}|${info.digest}`, 'primary'), button('需要修改', 'design-revise', `${session.id}|${info.digest}`, 'secondary'));
+    box.append(actions);
+    return box;
+  });
+}
+
+export function renderCards(snapshot, rules = [], sessions = []) {
   const cards = (snapshot.cards || []).filter(card => ['open', 'decided'].includes(card.state));
-  if (!cards.length) return [el('div', 'empty', '没有等待您回答的卡片。')];
-  return cards.map(card => {
+  const designCards = renderDesignConfirmCards(sessions);
+  if (!cards.length && !designCards.length) return [el('div', 'empty', '没有等待您回答的卡片。')];
+  return [...designCards, ...cards.map(card => {
     const box = el('article', 'decision-card'); box.dataset.card = String(card.id); const top = el('div', 'run-top'); top.append(el('div', 'run-name', card.title), badge(statusLabel(card.state), card.state === 'open' ? 'warn' : 'good'));
     const meta = el('div', 'row-meta', `规则 · ${card.rule || '未关联'} · ${formatTime(card.createdAt)}`);
     box.append(top, projectChip(projectForCard(card, rules)), meta, el('p', 'decision-text', card.text || ''));
@@ -468,7 +499,7 @@ export function renderCards(snapshot, rules = []) {
       const submit = button('发送回答', '', '', 'primary'); submit.type = 'submit'; answer.append(input, submit); box.append(answer);
     } else box.append(el('p', 'row-meta', `已选择：${card.choice ?? card.answer ?? '—'}，等待后续执行。`));
     return box;
-  });
+  })];
 }
 
 // 已归档与历史（默认折叠区）：紧凑条目，提供只读查看与恢复入口。

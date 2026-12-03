@@ -12,6 +12,7 @@ import { ArchiveError, resumeArchivedSession } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
+import { createDesignConfirmService, DesignConfirmError, isSpokenConfirm } from './design-confirm.mjs';
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
 import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError } from './config.mjs';
 import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
@@ -412,6 +413,45 @@ async function mobileDecision(config, req, res, url, device) {
   audit('ok');
   return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
 }
+// design:confirm-by-click 设计稿确认卡点选（设计稿 ⑥）：网页与 App 同一入口函数，来源分别记 web / app。
+// 确认/需要修改都必须带卡片上看到的设计稿摘要，摘要与当前不符一律拒绝（设计稿在卡片展示后又改过）。
+async function designConfirmAction(config, id, body, { source }) {
+  const sessions = config.schedulingSessions;
+  const service = config.designConfirm;
+  if (!service || typeof sessions?.list !== 'function') throw new RequestError(503, '会话通道不可用');
+  const session = (await sessions.list()).find(item => item?.id === id);
+  if (!session) throw new RequestError(404, '会话不存在（已关闭的会话请先在已归档列表继续）');
+  const action = String(body?.action ?? '');
+  if (!['confirm', 'revise'].includes(action)) throw new RequestError(400, '操作必须是 confirm 或 revise');
+  try {
+    if (action === 'confirm') return { ...service.confirm(session, body.digest, { by: '主人', source }), notified: false };
+    const result = service.revise(session, body.digest, body.note, { by: '主人', source });
+    let notified = true;
+    try { await sessions.send(id, result.text); } catch { notified = false; }
+    return { revision: result.revision, designConfirm: result.designConfirm, notified };
+  } catch (error) {
+    if (error instanceof DesignConfirmError) throw new RequestError(error.status, error.message);
+    throw error;
+  }
+}
+const MOBILE_DESIGN_CONFIRM = /^\/api\/mobile\/sessions\/([^/]+)\/design-confirm$/;
+async function mobileDesignConfirm(config, req, res, url, device) {
+  const origin = req.headers.origin;
+  const tunneled = typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].length > 0;
+  if (origin && !tunneled && origin !== `http://${req.headers.host}` && origin !== `https://${req.headers.host}`) throw new RequestError(403, '拒绝跨站操作');
+  if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) throw new RequestError(403, '拒绝跨站操作');
+  if (req.headers['x-console-request'] !== '1') throw new RequestError(403, '缺少控制台请求标记');
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '操作内容必须是 JSON');
+  const body = await readJson(req);
+  const id = decodeURIComponent(url.pathname.match(MOBILE_DESIGN_CONFIRM)[1]);
+  const fields = { sessionId: id, op: String(body?.action ?? ''), sourceDeviceId: device?.id };
+  const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.design.confirm', fields, result); } catch { /* 审计失败不影响结果 */ } };
+  let result;
+  try { result = await designConfirmAction(config, id, body, { source: 'app' }); }
+  catch (error) { audit('failed'); throw error; }
+  audit('ok');
+  return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
+}
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') { const state = await hubRequest(config, '/v1/state'); return jsonResponse(res, 200, { ...state, runs: attachActualModels({ root: config.root, runs: state?.runs }) }); }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
@@ -420,7 +460,8 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy }));
   }
   if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config, config.platformCatalog ? { catalog: config.platformCatalog } : {}) });
-  if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') return jsonResponse(res, 200, await config.schedulingSessions.list());
+  // 设计会话附带 designConfirm（设计稿确认卡状态）；非设计会话与无设计稿的设计会话原样返回。
+  if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') { const list = await config.schedulingSessions.list(); return jsonResponse(res, 200, config.designConfirm ? config.designConfirm.annotate(list) : list); }
   if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, sessionLimitPayload(config));
   // 管理后台「检查更新」：服务端读 GitHub Releases（只读公开 API，不带令牌），按 v* tag 与根 package.json 版本比较。
   // 网络注入点 config.updateFetch 仅供测试；失败如实返回 status:'error'，不抛 5xx。
@@ -584,6 +625,7 @@ async function handleApi(config, req, res, url) {
     const device = requireMobileDevice(req, config);
     if (req.method === 'POST' && MOBILE_CONTINUE.test(url.pathname)) return mobileContinue(config, req, res, url, device);
     if (req.method === 'POST' && MOBILE_DECISION.test(url.pathname)) return mobileDecision(config, req, res, url, device);
+    if (req.method === 'POST' && MOBILE_DESIGN_CONFIRM.test(url.pathname)) return mobileDesignConfirm(config, req, res, url, device);
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
     if (handleMobileWrite(req, res, url, { device, config })) return true;
     // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。
@@ -717,6 +759,8 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/steer$/))) return jsonResponse(res, 200, await config.schedulingSessions.steerQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/close$/))) return jsonResponse(res, 200, await config.schedulingSessions.close(decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/permissions\/([^/]+)$/))) return jsonResponse(res, 200, config.schedulingSessions.answerPermission(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.choice || '')));
+  // design:confirm-by-click 网页点设计稿确认卡：确认 / 需要修改，来源记 web。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
   // design:decision-pick-option 网页点决策卡：记录所选并回写设计会话，选后不可再改。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: 'web' }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/))) return jsonResponse(res, 200, await config.schedulingSessions.approvePlan(decodeURIComponent(match[1])));
@@ -802,6 +846,24 @@ const NULL_SESSIONS = {
   async listArchived() { return { sessions: [] }; },
 };
 
+// design:confirm-by-word 口头确认：主人在设计会话里明确说「确认设计稿」，与点卡等效。
+// 只在设计会话、非打断、整句是明确确认句式、且卡片待确认/已失效时记录；其余按普通消息发送。
+const SPOKEN_WRAPPED = Symbol.for('autoloop.designConfirm.spoken');
+function wrapSpokenConfirm(sessions, service) {
+  if (!sessions || typeof sessions.send !== 'function' || typeof sessions.list !== 'function' || sessions[SPOKEN_WRAPPED]) return;
+  const send = sessions.send.bind(sessions);
+  sessions.send = async (id, text, options = {}) => {
+    if (!options?.interrupt && isSpokenConfirm(text)) {
+      try {
+        const session = (await sessions.list()).find(item => item?.id === id);
+        if (session && service.spoken(session, text)) return send(id, `${String(text)}\n\n【设计稿已确认】主人口头确认了设计稿，已记录确认人与设计稿摘要；之后设计稿有改动，这次确认会作废并需要主人重新确认。`, options);
+      } catch { /* 记录失败按普通消息发送 */ }
+    }
+    return send(id, text, options);
+  };
+  Object.defineProperty(sessions, SPOKEN_WRAPPED, { value: true });
+}
+
 export function createConsoleServer(config, schedulingSessions) {
   // schedulingSessions === false 为显式关闭会话：用 NULL_SESSIONS，不装配真实管理器。
   // undefined/null 走默认装配；其余对象按注入件使用。
@@ -815,6 +877,9 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform) });
   }
+  // 设计稿确认卡服务（设计稿 ⑥）：状态存在会话旁车；口头确认挂在会话 send 上，网页与 App 的会话消息同一入口。
+  const designConfirm = config.designConfirm || createDesignConfirmService({ root: config.root || null });
+  wrapSpokenConfirm(schedulingSessions, designConfirm);
   const dagService = config.dagService || (config.root ? createDagService({ root: config.root, storeDirectory: path.join(config.root, 'dag-runs') }) : null);
   // 退回记录落盘：重启后「待代理决策」列表不丢；无运行目录退回内存 store（退回行为不变）。
   const cardDelegateStore = config.cardDelegateStore || createCardDelegateStore({ file: config.root ? path.join(config.root, 'card-delegates.json') : null });
@@ -822,7 +887,7 @@ export function createConsoleServer(config, schedulingSessions) {
   const whisperTranscriber = config.whisperTranscriber || createWhisperTranscriber(config.whisper || {});
   const dagEnrichCache = config.dagEnrichCache || createDagEnrichCache({ ttlMs: config.dagEnrichCacheMs ?? DAG_ENRICH_CACHE_MS, now: config.dagEnrichNow });
   const dagHubRunCache = config.dagHubRunCache || createDagHubRunCache({ now: config.dagEnrichNow });
-  config = { ...config, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config), dagEnrichCache, dagHubRunCache };
+  config = { ...config, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config), dagEnrichCache, dagHubRunCache };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const host = req.headers.host?.split(':')[0]?.toLowerCase();
