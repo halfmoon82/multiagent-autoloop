@@ -340,7 +340,8 @@
 .project-create-deploy[hidden] { display: none; }
 
 /* 会话对话框（设计稿 ② session-composer，与网页同一套）：状态行一行小字，无胶囊无圆点；空闲整行隐藏。 */
-.sessions-run-status { display: flex; gap: 0.4rem; align-items: baseline; padding: 0.2rem 0.15rem; color: var(--secondary); font-size: 0.66rem; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
+/* flex:none：消息窗是 flex 列，本行带 overflow:hidden 时最小高度为 0，消息一多就被压成几像素（2026-12-03 主人真机：小字又不见了）。 */
+.sessions-run-status { flex: none; display: flex; gap: 0.4rem; align-items: baseline; padding: 0.2rem 0.15rem; color: var(--secondary); font-size: 0.66rem; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
 .sessions-run-status[hidden] { display: none; }
 .sessions-run-activity { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .sessions-run-elapsed { flex: none; color: var(--tertiary); }
