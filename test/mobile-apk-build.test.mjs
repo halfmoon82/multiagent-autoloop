@@ -104,6 +104,9 @@ function makeSandbox() {
   writeFileSync(path.join(assetsPublic, 'offline.html'), readFileSync(path.join(wwwDir, 'offline.html')));
   writeFileSync(path.join(dir, 'android', 'app', 'build.gradle'),
     'apply plugin: "com.android.application"\n\ndependencies {\n  implementation "androidx.core:core:1.0.0"\n}\n');
+  // Capacitor 生成的工程顶层 build.gradle：华为 HMS 仓库要靠它声明（见 RED 10b）。
+  writeFileSync(path.join(dir, 'android', 'build.gradle'),
+    'buildscript {\n  repositories {\n    google()\n  }\n}\n\nallprojects {\n  repositories {\n    google()\n    mavenCentral()\n  }\n}\n');
 
   // 构建工具假命令：只记录参数，不调用真实 SDK。
   const commands = path.join(dir, 'commands.log');
@@ -322,6 +325,38 @@ test('授权构建把 androidx.biometric 与 security-crypto 依赖合并进 bui
     const gradle = readFileSync(path.join(box.dir, 'android', 'app', 'build.gradle'), 'utf8');
     assert.match(gradle, /androidx\.biometric:biometric/);
     assert.match(gradle, /androidx\.security:security-crypto/);
+  } finally {
+    rmSync(box.dir, { recursive: true, force: true });
+  }
+});
+
+// --- RED 10b：华为 Maven 仓库由构建脚本声明，不依赖 CI 或本机临时 init 脚本 ---
+test('授权构建在生成的顶层 build.gradle 声明华为 Maven 仓库，且重复构建不重复追加', () => {
+  const box = makeSandbox();
+  try {
+    ok(runBuild(box));
+    const rootGradle = path.join(box.dir, 'android', 'build.gradle');
+    const once = readFileSync(rootGradle, 'utf8');
+    assert.match(once, /maven\s*\{\s*url\s+['"]https:\/\/developer\.huawei\.com\/repo\/['"]\s*\}/);
+    assert.equal(once.split('developer.huawei.com/repo/').length - 1, 1, '只声明一次');
+    assert.match(once, /mavenCentral\(\)/, '保留生成工程原有仓库');
+    ok(runBuild(box));
+    const twice = readFileSync(rootGradle, 'utf8');
+    assert.equal(twice.split('developer.huawei.com/repo/').length - 1, 1, '第二次构建不重复追加');
+  } finally {
+    rmSync(box.dir, { recursive: true, force: true });
+  }
+});
+
+// --- RED 10c：URL 仅出现在注释或别的上下文里不算已声明，仍要追加真正的仓库声明 ---
+test('顶层 build.gradle 只在注释里提到华为地址时，仍追加真正的 maven 声明', () => {
+  const box = makeSandbox();
+  try {
+    const rootGradle = path.join(box.dir, 'android', 'build.gradle');
+    writeFileSync(rootGradle, `${readFileSync(rootGradle, 'utf8')}// 参考 https://developer.huawei.com/repo/ 文档\n`);
+    ok(runBuild(box));
+    const gradle = readFileSync(rootGradle, 'utf8');
+    assert.match(gradle, /maven\s*\{\s*url\s+'https:\/\/developer\.huawei\.com\/repo\/'\s*\}/);
   } finally {
     rmSync(box.dir, { recursive: true, force: true });
   }
