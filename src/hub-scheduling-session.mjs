@@ -72,6 +72,18 @@ export function readHubRun(payload) {
   return { runId: run.run ?? null, state: run.state ?? null, summary: typeof run.summary === 'string' ? run.summary : null };
 }
 
+// 事件已入库但不会有 run 的两种终态（Hub kernel/decide.ts：routed=接单规则，paused=被暂停而跳过的规则）。
+// 只有 routed 为空、且 payload 形状完整（含 routed 数组）时才判定；runs 非空或形状不明一律返回 null，
+// 交给调用方按「待复核」处理，绝不把读不清的状态说成失败。
+export function hubEventBlockedReason(payload) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.routed)) return null;
+  if (Array.isArray(payload.runs) && payload.runs.length) return null;
+  if (payload.routed.length) return null;
+  const paused = Array.isArray(payload.paused) ? payload.paused.filter(name => typeof name === 'string' && name) : [];
+  if (paused.length) return `本轮没有派发：调度规则「${paused.join('」「')}」已暂停，消息已记录但被跳过。恢复规则后重发即可（输入未丢失）。`;
+  return '本轮没有派发：中台没有接 scheduling.message 的规则（规则缺失或被改名），消息已记录但没有 worker 执行。请在管理后台恢复「调度会话执行」规则后重发。';
+}
+
 // #100 权威词表来源（只读核对，不复制实现）：中台 host/state.ts 的 tally/active 查询与
 // 本仓库 src/dag-runtime.mjs 的 HUB_STATES —— queued / claimed / unknown / done / nothing / cancelled
 // 是中台实际写入的 run.state；failed / refusal 为执行异常或被拒终态。其余 running/active/in_progress、

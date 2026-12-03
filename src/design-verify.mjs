@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
-  rmSync, statSync, writeFileSync,
+  rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -122,7 +122,44 @@ export function validateDesignEvidence({ evidence, designBaseline, contract, nod
   };
 }
 
-async function executeVerifier({ source, execRoot, spec, exportKind, payload, childEnv, timeoutMs }) {
+const npmCi = (cwd, env) => execFileAsync('npm', ['ci', '--ignore-scripts', '--prefer-offline'], {
+  cwd, env, timeout: 10 * 60 * 1000, maxBuffer: 32 * 1024 * 1024,
+});
+
+// 一次创建前预检内共享的 verifier 依赖（2026-12-03：9 个 UI 节点 × smoke/fallback = 18 次 npm ci，
+// 单次创建约 35 分钟）。按 package.json + package-lock.json 内容摘要各装一份，同摘要复用；
+// 只在同一次预检（同一 commit、同一信任范围）内共享，结束即 dispose，不跨预检、不进发布期验证。
+export function createVerifierDepsCache({ install = npmCi } = {}) {
+  const entries = new Map(); // digest → Promise<node_modules 目录>
+  const dirs = [];
+  const read = file => (existsSync(file) ? readFileSync(file) : Buffer.alloc(0));
+  return {
+    async modulesFor(execDir, env) {
+      const pkg = read(path.join(execDir, 'package.json'));
+      const lock = read(path.join(execDir, 'package-lock.json'));
+      const digest = sha256(Buffer.concat([pkg, Buffer.from('\0'), lock]));
+      if (!entries.has(digest)) {
+        const job = (async () => {
+          const dir = mkdtempSync(path.join(tmpdir(), 'design-verify-deps-'));
+          dirs.push(dir);
+          writeFileSync(path.join(dir, 'package.json'), pkg);
+          writeFileSync(path.join(dir, 'package-lock.json'), lock);
+          await install(dir, env);
+          const modules = path.join(dir, 'node_modules');
+          if (!existsSync(modules)) mkdirSync(modules);
+          return modules;
+        })();
+        entries.set(digest, job);
+        // 失败不缓存：下一个 verifier 照旧重试安装，错误语义与逐次 npm ci 一致。
+        job.catch(() => { if (entries.get(digest) === job) entries.delete(digest); });
+      }
+      return entries.get(digest);
+    },
+    dispose() { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); entries.clear(); },
+  };
+}
+
+async function executeVerifier({ source, execRoot, spec, exportKind, payload, childEnv, timeoutMs, depsCache = null }) {
   const root = realpathSync(source);
   const file = realpathSync(path.resolve(root, spec.relativePath));
   if (!contained(root, file)) throw new DesignVerifyError(`设计 verifier 逃逸精确 commit worktree：${spec.relativePath}`);
@@ -135,9 +172,8 @@ async function executeVerifier({ source, execRoot, spec, exportKind, payload, ch
     const executablePath = path.join(execDir, spec.relativePath);
     writeFileSync(executablePath, sourceBytes); chmodSync(executablePath, 0o600);
     if (existsSync(path.join(execDir, 'package-lock.json'))) {
-      await execFileAsync('npm', ['ci', '--ignore-scripts', '--prefer-offline'], {
-        cwd: execDir, env: childEnv, timeout: 10 * 60 * 1000, maxBuffer: 32 * 1024 * 1024,
-      });
+      if (depsCache && !existsSync(path.join(execDir, 'node_modules'))) symlinkSync(await depsCache.modulesFor(execDir, childEnv), path.join(execDir, 'node_modules'), 'dir');
+      else await npmCi(execDir, childEnv);
     }
     const nonce = randomBytes(32).toString('hex');
     const wirePayload = { ...payload, verifierUrl: pathToFileURL(executablePath).href, exportKind, nonce };
@@ -215,7 +251,7 @@ async function executeVerifier({ source, execRoot, spec, exportKind, payload, ch
   } finally { rmSync(execDir, { recursive: true, force: true }); }
 }
 
-async function runDesignVerification({ nodeId, project, commit, designBaseline, contract, evidenceDir, timeoutMs = CHILD_TIMEOUT_MS, smoke = false } = {}) {
+async function runDesignVerification({ nodeId, project, commit, designBaseline, contract, evidenceDir, timeoutMs = CHILD_TIMEOUT_MS, smoke = false, depsCache = null } = {}) {
   if (!String(project ?? '').trim()) throw new DesignVerifyError('设计 verifier 需要 project');
   if (!String(commit ?? '').trim()) throw new DesignVerifyError('设计 verifier 需要 commit');
   if (!String(evidenceDir ?? '').trim()) throw new DesignVerifyError('设计 verifier 需要 evidenceDir');
@@ -235,7 +271,7 @@ async function runDesignVerification({ nodeId, project, commit, designBaseline, 
     if (smoke && !samples.length) throw incomplete('批准样例 smoke 需要至少一个 hash-covered referencePath');
     const basePayload = { nodeId, worktree: source, contract, designBaseline, evidenceDir, commit, mode: smoke ? 'approved-sample' : 'implementation', approvedSamples: samples };
     const collect = async (spec, exportKind, directory) => {
-      const result = await executeVerifier({ source, spec, exportKind, payload: { ...basePayload, evidenceDir: directory }, childEnv, timeoutMs });
+      const result = await executeVerifier({ source, spec, exportKind, payload: { ...basePayload, evidenceDir: directory }, childEnv, timeoutMs, depsCache });
       const rawEvidence = {
         commit, designDigest: designBaseline.designDigest,
         contractDigest: designContractDigest({ designDigest: designBaseline.designDigest, contract }),

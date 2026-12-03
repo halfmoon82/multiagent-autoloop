@@ -15,6 +15,7 @@ import {
   numericEventId,
   readHubRun,
   matterTurn,
+  hubEventBlockedReason,
 } from '../src/hub-scheduling-session.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { postSchedulingEvent, readSchedulingEvent } from '../src/hub.mjs';
@@ -71,7 +72,7 @@ function fakeHubClient(overrides = {}) {
         throw error;
       }
       if (overrides.readError) throw overrides.readError;
-      return { event: eventId, routed: true, paused: false, runs: overrides.runs ?? [buildRun()] };
+      return { event: eventId, routed: overrides.routed ?? true, paused: overrides.paused ?? false, runs: overrides.runs ?? [buildRun()] };
     },
     async cancelRun(config, runId) {
       calls.push(['cancelRun', runId]);
@@ -953,4 +954,39 @@ test('Hub 会话没有回复文字时仍显示最近工具活动，且不暴露�
   const failed = manager.list().find(item => item.id === started.id);
   assert.equal(failed.status, 'error');
   assert.equal(failed.activity, '');
+});
+
+// 另一台机器事故回归：事件入库但 routed 为空，会话一直「待复核」，主人以为卡死。
+test('hubEventBlockedReason 只在 routed 为空且形状完整时给出终态原因', () => {
+  assert.match(hubEventBlockedReason({ routed: [], paused: [], runs: [] }), /没有接 scheduling\.message 的规则/);
+  assert.match(hubEventBlockedReason({ routed: [], paused: ['调度会话执行'], runs: [] }), /「调度会话执行」已暂停/);
+  assert.equal(hubEventBlockedReason({ routed: ['调度会话执行'], paused: [], runs: [] }), null, '已路由、run 尚未生成：不是终态');
+  assert.equal(hubEventBlockedReason({ routed: [], runs: [{ run: 1 }] }), null);
+  assert.equal(hubEventBlockedReason({ routed: true, runs: [] }), null, '形状不明不下结论');
+  assert.equal(hubEventBlockedReason(null), null);
+});
+
+test('未路由的调度消息：会话落 error 并明说原因，不再停在待复核', async () => {
+  const client = fakeHubClient({ routed: [], paused: [], runs: [] });
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
+  const started = await newManager(adapter).start({ project: fixtureProject(), prompt: '没人接' });
+  assert.equal(started.status, 'error');
+  assert.equal(started.statusText, '异常');
+  assert.match(started.error, /本轮没有派发：中台没有接 scheduling\.message 的规则/);
+  assert.equal(started.turnStartedAt, null, '不再显示「正在响应」计时');
+});
+
+test('被暂停规则跳过的调度消息同样明说', async () => {
+  const client = fakeHubClient({ routed: [], paused: ['调度会话执行'], runs: [] });
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
+  const started = await newManager(adapter).start({ project: fixtureProject(), prompt: '被暂停' });
+  assert.equal(started.status, 'error');
+  assert.match(started.error, /「调度会话执行」已暂停/);
+});
+
+test('被取消的轮次如实写「本轮已停止」', async () => {
+  const client = fakeHubClient({ state: 'cancelled' });
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
+  const started = await newManager(adapter).start({ project: fixtureProject(), prompt: 'x' });
+  assert.match(started.error, /本轮已停止/);
 });

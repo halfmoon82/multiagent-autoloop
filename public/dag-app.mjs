@@ -4,6 +4,13 @@ import { renderSerialDetail } from './progress-view.mjs';
 import { renderAuthorize, renderPreflight } from './dag-authorize.mjs';
 import { stableReplace } from './dom-stable.mjs';
 
+const elapsedSince = iso => {
+  const seconds = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  if (!Number.isFinite(seconds)) return '';
+  const minutes = Math.floor(seconds / 60);
+  return minutes ? `${minutes} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+};
+
 export function initDag({ api, notify, showView, getProjects, getOverviewContext = () => null }) {
   const $ = id => document.getElementById(id);
   const s = { details: [], loaded: false, failed: '', loading: false, selectedRun: '', selectedNode: '', slotNote: {}, historyOpen: false, plan: null, planError: '', preflight: null, preflightError: '', checked: false, submitting: false, created: null, authProject: '', optionalGrants: [], serialDetail: null };
@@ -11,10 +18,14 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
 
   function banner() {
     const box = $('dag-state');
-    const text = s.failed ? `加载失败：${s.failed}。保留最后成功数据，可点击顶部“刷新”重试；不会把未知当成完成。`
+    // 创建中/刚失败的 DAG 优先展示：创建可能跑几十分钟，用户必须看得到「在跑、跑到哪、失败原因」。
+    const creating = (s.creations || []).filter(item => !item.finishedAt || item.stage === 'failed');
+    const creatingText = creating.map(item => `${item.stage === 'failed' ? '创建失败' : '正在创建 DAG'}（${item.planId}）：${item.text}${item.finishedAt ? '' : `，已用 ${elapsedSince(item.startedAt)}`}`).join('\n');
+    const text = creatingText || (s.failed ? `加载失败：${s.failed}。保留最后成功数据，可点击顶部“刷新”重试；不会把未知当成完成。`
       : !s.loaded ? '加载中：正在读取 DAG 运行…'
-      : !s.details.length ? '空状态：当前没有 DAG 运行。从“新建 DAG（执行授权）”开始。' : '';
-    box.textContent = text; box.hidden = !text; box.className = `state-banner ${s.failed ? 'error' : s.loaded ? 'empty' : 'loading'}`;
+      : !s.details.length ? '空状态：当前没有 DAG 运行。从“新建 DAG（执行授权）”开始。' : '');
+    const tone = creating.some(item => item.stage === 'failed') || (!creatingText && s.failed) ? 'error' : creatingText ? 'loading' : s.loaded ? 'empty' : 'loading';
+    box.textContent = text; box.hidden = !text; box.className = `state-banner ${tone}`;
   }
   function renderAll() {
     const active = s.details.filter(d => isDagActive(d.run));
@@ -64,6 +75,7 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
       const list = await api('/api/dag-runs');
       const details = await Promise.all((list.runs || []).map(run => api(`/api/dag-runs/${encodeURIComponent(run.runId)}`).catch(() => null)));
       s.details = details.filter(Boolean).sort((a, b) => String(b.run.createdAt).localeCompare(String(a.run.createdAt))); s.failed = ''; s.loaded = true;
+      s.creations = Array.isArray(list.creations) ? list.creations : [];
     } catch (error) { s.failed = error.message; }
     finally { s.loading = false; }
     renderAll();
@@ -82,7 +94,10 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     if (!s.plan || !s.checked || s.submitting) return;
     s.submitting = true; s.planError = ''; renderAuth();
     try {
-      s.created = await post('/api/dag-runs', { project: s.plan.project, planId: s.plan.planId, planDigest: s.plan.planDigest, remoteUrl: s.plan.remoteUrl, confirm: true, confirmedActionIds: s.plan.allowedActions, selectedOptionalActions: s.optionalGrants });
+      const result = await post('/api/dag-runs', { project: s.plan.project, planId: s.plan.planId, planDigest: s.plan.planDigest, remoteUrl: s.plan.remoteUrl, confirm: true, confirmedActionIds: s.plan.allowedActions, selectedOptionalActions: s.optionalGrants });
+      // 202：后台创建中（设计预检可能几十分钟）。告诉用户在跑什么，回 DAG 页看进度横幅，不要重复提交。
+      if (result?.creating) { notify(result.message || 'DAG 正在后台创建，刷新可看进度。'); await refreshDag(); showView('dag'); return; }
+      s.created = result;
       notify('已创建 DAG，授权快照由服务端生成。'); s.selectedRun = s.created.runId; await refreshDag(); showView('dag');
     } catch (error) { s.planError = error.message; }
     finally { s.submitting = false; renderAuth(); }
