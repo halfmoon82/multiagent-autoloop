@@ -8,6 +8,7 @@ import { nodeTier } from './dag-tier.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
 import { buildLedgerInjection } from './scheduling-context.mjs';
+import { memThrottleFor } from './mem-throttle.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -156,8 +157,24 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
   return { nodeId: String(nodeId), reason };
 }
 
-export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log } = {}) {
+// throttle：内存严重级并发降级（src/mem-throttle.mjs）。缺省取运行目录（dag-runs 的上级）共享实例；
+// 其配置缺省关闭，关闭时 limit 恒为 MAX_SLOTS 且不做任何额外检查，行为与接入前一致。
+const defaultThrottle = store => (store?.directory ? memThrottleFor(path.dirname(store.directory)) : null);
+export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store) } = {}) {
   const loadRoot = () => store.getRun(rootRunId);
+  // 本轮并发上限：tick 开头刷新一次；只限制「新开一路 worker」，已在跑的不打断，排队的单保留待办/pending。
+  let mem = null;
+  const refreshThrottle = () => {
+    try { const s = throttle?.refresh?.(now()); mem = s?.enabled ? { ...s, limit: Math.max(1, Math.min(MAX_SLOTS, Number(s.limit) || MAX_SLOTS)) } : null; }
+    catch (error) { mem = null; log(`[dag] 读取内存降级状态失败，按正常处理：${msg(error)}`); }
+  };
+  const inflight = root => store.listRuns().filter(r => r.project === root.project && r.planId === root.planId && r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status)).length;
+  const atLimit = root => Boolean(mem && inflight(root) >= mem.limit);
+  const persistThrottle = root => {
+    const saved = root.publish?.memThrottle;
+    const next = mem || (saved ? { enabled: false, limit: MAX_SLOTS, max: MAX_SLOTS, phase: 'normal', reason: '内存降级未启用' } : null);
+    if (next && JSON.stringify(saved) !== JSON.stringify(next)) store.updateRun(root.runId, { publish: { memThrottle: next } });
+  };
   const nodeList = root => (root.nodes || []).filter(node => node.id !== ROOT_NODE);
   const latest = (root, nodeId, role) => store.listRuns()
     .filter(r => r.project === root.project && r.planId === root.planId && r.nodeId === nodeId && r.role === role)
@@ -653,6 +670,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   async function runTodo(root, st, id) {
     const n = st.nodes[id]; const todo = n.todo;
+    // 内存降级：在跑数已达本轮上限时待办原样保留，有空位再派（不拒单、不丢单、不记失败）。
+    if (atLimit(root)) return;
     if (todo.kind === 'review') {
       if (todo.rebase) {
         // 变基重审：槽位记录绑定的是开发期的 branch/base，直接复用会被 fail closed 拒绝；
@@ -740,6 +759,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           n.state = 'dev'; n.slot = adopted; n.prepareBase = null;
           await advanceNode(root, st, node.id); continue;
         }
+        if (atLimit(root)) break; // 内存降级：新单保持 pending，有空位即派
         const slot = freeSlot(root, st, node.id); if (slot == null) break;
         const run = store.createNodeRun(root.runId, { nodeId: node.id, role: 'dev' });
         n.state = 'dev'; await start(root, st, node.id, run, slot, { prepare: true });
@@ -771,7 +791,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   const snapshot = (root = loadRoot(), progress = []) => {
     const st = load(root); const slots = {};
     for (const [id, n] of Object.entries(st.nodes)) if (n.slot != null) slots[n.slot] = id;
-    return { runId: root.runId, status: root.status, nodes: st.nodes, slots, approachChanges: st.approachChanges, capacity: MAX_SLOTS, progress };
+    return { runId: root.runId, status: root.status, nodes: st.nodes, slots, approachChanges: st.approachChanges, capacity: mem ? mem.limit : MAX_SLOTS, ...(mem ? { memThrottle: mem } : {}), progress };
   };
 
   return {
@@ -785,6 +805,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     async tick() {
       const root = loadRoot(); if (isTerminal(root.status)) return snapshot(root);
       const st = load(root);
+      refreshThrottle();
       const before = Object.fromEntries(Object.entries(st.nodes).map(([id, n]) => [id, { error: n.lastError, since: n.errorSince, count: n.errorCount, state: n.state }]));
       try {
         if (root.publish?.cancelRequested) await cancelStep(root, st);
@@ -811,7 +832,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         // 链终结（done 或 cancelled）后收掉遗留的非终态孤儿 run——派发中途失败、已被更新的
         // attempt 取代却永远停在 queued 的旧 run。只动被取代的，不碰活着的；否则占"每项目一条活跃 DAG"名额。
         if (isTerminal(loadRoot().status)) closeoutSupersededRuns(store, root.runId, { log });
-      } finally { trackPersistentErrors(st, before, now()); persist(root, st); }
+      } finally {
+        trackPersistentErrors(st, before, now()); persist(root, st);
+        if (!isTerminal(loadRoot().status)) { try { persistThrottle(loadRoot()); } catch (error) { log(`[dag] 写入内存降级状态失败：${msg(error)}`); } }
+      }
       const progress = [];
       const at = now();
       for (const [id, n] of Object.entries(st.nodes)) {
