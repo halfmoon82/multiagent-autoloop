@@ -1,6 +1,6 @@
 // parity-composer（dual-composer）：网页附件上传 + 乐观上屏 + steer 口径守门。
 // 施工单：docs/parity-audit-2026-12.md §5.2 n8 + §5.6 R1（网页路由必须透传 attachments）。
-// 口径权威：App mobile/app/www/pages/sessions.mjs composer（限制 4 个/单个 5MB/accept 列表一致）；
+// 口径权威：App mobile/app/www/pages/sessions.mjs composer（数量不限/单个 5MB/合计 30MB/accept 列表一致）；
 // 服务端校验（src/session-attachments.mjs）为唯一权威，网页不造第二套协议。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -98,7 +98,12 @@ test('网页附件口径与 App 一致：accept 列表、数量不限、单个 5
     assert.match(src, /5 \* 1024 \* 1024/, `${name}客户端必须预检单个附件 5MB`);
     assert.match(src, /超过 5MB，未添加；其他附件不受影响/, `${name}超限只提示该文件，不中断其余附件`);
     assert.match(src, /readAsDataURL/, `${name}附件读取同协议（dataURL → dataBase64）`);
+    assert.match(src, /total \+ file\.size > 30 \* 1024 \* 1024/, `${name}客户端合计预检与服务端 30MB 同口径`);
+    assert.match(src, /加入后附件合计超过 30MB，未添加；其他附件不受影响/, `${name}合计越界只提示该文件`);
   }
+  const server = read('src/session-attachments.mjs');
+  assert.match(server, /MAX_ATTACHMENT_TOTAL_BYTES = 30 \* 1024 \* 1024/, '客户端合计预检必须与服务端上限一致');
+  assert.doesNotMatch(server, /附件最多/, '服务端不得再限制附件数量');
 });
 
 test('设计标记：两端实现处都写 design:composer-* 五个标记（verifier 口径）', () => {
@@ -333,3 +338,51 @@ test('网页浏览器：发送失败显示红色提示并保留原文，可重�
 function deliver(source) {
   return source.match(/async function deliverSessionMessage[\s\S]*?\n\}/)?.[0] || '';
 }
+
+// ---- 审阅 P1 回归（PR #563）：经真实服务端（SchedulingSessionManager + session-attachments）发送 ----
+// 旧测试用假 send 绕过了服务端校验，前端放开数量后服务端仍限 4 个 / 合计 12MB，5 个附件必然发送失败。
+import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
+import { fakeAcp, waitFor as waitForAcp } from './fake-acp.mjs';
+
+async function realSessionServer(t) {
+  const root = mkdtempSync(path.join(tmpdir(), 'web-composer-real-'));
+  const fake = fakeAcp({});
+  const manager = new SchedulingSessionManager({ hubScheduling: false, archiveRoot: root, cwd: root, adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.child, settleMs: 0 });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [], elsewhere: [] }));
+  const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:1', ownerKey: 'k', host: '127.0.0.1', root, projectRoots: [root], rulesFile }, manager);
+  const url = await listen(server);
+  t.after(async () => { manager.dispose(); await close(server); rmSync(root, { recursive: true, force: true }); });
+  const started = await manager.start({ project: '/workspace/demo', prompt: '开始' });
+  await waitForAcp(() => manager.list().find(item => item.id === started.id)?.status === 'idle', 3000);
+  const prompts = () => fake.requests.filter(request => request.method === 'session/prompt').map(request => request.params.prompt[0].text);
+  return { url, manager, id: started.id, prompts };
+}
+const file = (name, bytes, fill = 7, type = 'image/jpeg') => ({ name, type, size: bytes, dataBase64: Buffer.alloc(bytes, fill).toString('base64') });
+
+test('真实服务端：网页一次发 6 个附件（含 3 个 4.5MB）能发出去，提示词列出全部文件', async t => {
+  const { url, id, prompts } = await realSessionServer(t);
+  const before = prompts().length;
+  const big = Math.floor(4.5 * 1024 * 1024);
+  const attachments = [file('大图1.jpg', big), file('大图2.jpg', big), file('大图3.jpg', big), file('图4.jpg', 3), file('图5.jpg', 3), file('图6.jpg', 3)];
+  const response = await fetch(`${url}/api/scheduling-sessions/${id}/messages`, { method: 'POST', headers: writeHeaders, body: JSON.stringify({ text: '看这些图', attachments }) });
+  const body = await response.json();
+  assert.equal(response.status, 200, `数量不限：6 个附件（合计约 13.5MB）必须能发出去，实际：${body.error || response.status}`);
+  await waitForAcp(() => prompts().length > before, 3000);
+  const prompt = prompts().at(-1);
+  for (const item of attachments) assert.ok(prompt.includes(item.name), `提示词必须列出 ${item.name}`);
+});
+
+test('真实服务端：12 个文本附件不会把提示词撑过上限，单个超过 5MB 仍被拒', async t => {
+  const { url, id, prompts } = await realSessionServer(t);
+  const before = prompts().length;
+  const texts = Array.from({ length: 12 }, (_, i) => ({ name: `说明${i + 1}.md`, type: 'text/markdown', dataBase64: Buffer.from('正文'.repeat(1000)).toString('base64') }));
+  const ok = await fetch(`${url}/api/scheduling-sessions/${id}/messages`, { method: 'POST', headers: writeHeaders, body: JSON.stringify({ text: '看这些文档', attachments: texts }) });
+  const okBody = await ok.json();
+  assert.equal(ok.status, 200, `12 个文本附件必须能发出去，实际：${okBody.error || ok.status}`);
+  await waitForAcp(() => prompts().length > before, 3000);
+  for (const item of texts) assert.ok(prompts().at(-1).includes(item.name), `提示词必须列出 ${item.name}`);
+  const tooBig = await fetch(`${url}/api/scheduling-sessions/${id}/messages`, { method: 'POST', headers: writeHeaders, body: JSON.stringify({ text: '大文件', attachments: [file('photo.jpg', 5 * 1024 * 1024 + 1)] }) });
+  assert.equal(tooBig.status, 400, '单个超过 5MB 仍由服务端拒绝');
+  assert.match((await tooBig.json()).error, /photo\.jpg/);
+});

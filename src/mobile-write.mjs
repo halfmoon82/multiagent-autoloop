@@ -6,6 +6,7 @@
 
 import { createReadStream, readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
+import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import path from 'node:path';
 import { hubRequest, HubError } from './hub.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
@@ -717,7 +718,7 @@ async function syncRoute(req, res, url, ctx, body) {
 // 实际业务处理；由同步 handleMobileWrite 以 fire-and-forget 方式调用，自行捕获全部错误。
 async function executeWrite(route, req, res, url, ctx) {
   try {
-    const body = req.method === 'GET' ? {} : await readJson(req, route.key === 'session-message' ? 20 * 1024 * 1024 : 65536);
+    const body = req.method === 'GET' ? {} : await readJson(req, route.key === 'session-message' ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
     if (route.key === 'sync') return await syncRoute(req, res, url, ctx, body);
     if (route.key === 'card-answer' || route.key === 'card-authorize') return await cardWrite(route, req, res, url, ctx, body);
     if (route.key === 'card-resolve') return await cardResolveRoute(req, res, url, route, ctx, body);
