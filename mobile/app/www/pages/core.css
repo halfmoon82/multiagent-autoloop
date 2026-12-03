@@ -113,3 +113,13 @@
 .pring-archived-row { padding: 0.55rem 0; border-top: 1px dashed var(--line, #e3e9e5); }
 .pring-archived-row .pring-pct { font-size: 1rem; }
 .pring-archived-row .pring-svg { width: min(64vw, 240px); }
+
+/* design:overview-boxes-static：今日费用置顶 + 四方框两列静态展示（不可点击），<320px 退单列。 */
+.core-cost-top { margin: 0 0 0.6rem; font-size: 0.86rem; font-weight: 650; }
+.core-boxes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.6rem; }
+.core-boxes .core-box { display: flex; flex-direction: column; gap: 0.2rem; padding: 0.7rem; border: 1px solid var(--line); border-radius: 12px; cursor: default; }
+.core-boxes .core-box:last-child { border-bottom: 1px solid var(--line); }
+.core-box-label { color: var(--secondary); font-size: 0.72rem; }
+.core-box-value { font-size: 1.6rem; line-height: 1.1; }
+.core-box-note { color: var(--ink-soft); font-size: 0.66rem; line-height: 1.4; }
+@media (max-width: 319px) { .core-boxes { grid-template-columns: 1fr; } }

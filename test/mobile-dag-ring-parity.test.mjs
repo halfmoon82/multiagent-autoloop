@@ -374,7 +374,7 @@ test('总览渲染：计数、四类概览各带最近 5 条、待复查同字�
   });
   // 计数瓦片：数字来自 totals，标签四类。
   assert.deepEqual(byAttr(refs.counters, 'data-metric').map(el => textOf(el)), [
-    '5 · 正在运行', '2 · 等待重试', '2 · 今日完成', '1 · 待调度处理',
+    '正在运行5Agent 正在处理', '等待重试2排队或等待下一次尝试', '今日完成2今天已完成的轮次', '待调度处理1失联或已停止的任务，调度方按契约自行处理',
   ]);
   // 四类概览：四组、组内有最近 5 条标题、空组如实空态。
   const groupBoxes = byAttr(refs.metrics, 'data-metric');
@@ -455,7 +455,7 @@ test('总览计数区块渲染筛选后的数字，且页面模型与计数用�
     ready: true, usage: '费用 $0.62', metrics: { items: [] }, activity: { empty: true, reason: '暂无最近动态' },
   }, scoped);
   assert.deepEqual(byAttr(refs.counters, 'data-metric').map(el => textOf(el)), [
-    '1 · 正在运行', '2 · 等待重试', '3 · 今日完成', '0 · 待调度处理',
+    '正在运行1Agent 正在处理', '等待重试2排队或等待下一次尝试', '今日完成3今天已完成的轮次', '待调度处理0失联或已停止的任务，调度方按契约自行处理',
   ]);
   // 待复查同样只认筛选后的快照：只显示所选项目的定时器（与网页 timersForProject 同口径）。
   assert.match(textOf(refs.review), /控制台复查/);
