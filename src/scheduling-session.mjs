@@ -14,7 +14,7 @@ import { listArtifacts, readArtifact, resolveDownload } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
-import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason } from './hub-scheduling-session.mjs';
+import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText } from './hub-scheduling-session.mjs';
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
 import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
 import { ROOT_NODE } from './dag-run.mjs';
@@ -363,7 +363,7 @@ export class SchedulingSessionManager {
       if (typeof partial === 'string' && partial) record.liveText = partial;
       // 只跑命令不说话的轮次也要让人看到在动（#547 固定文案，不暴露命令内容）；尚未接单时说明在排队。
       const activity = readRunActivity({ root: this.runtimeRoot, runId: hub.runId });
-      record.activity = activity || (hub.lastState === 'queued' ? '排队中：等待本机 worker 接单' : '');
+      record.activity = activity || (hub.lastState === 'queued' ? hub.queuedText || '排队中：等待本机 worker 接单' : '');
     }
   }
 
@@ -1482,6 +1482,8 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; record.activity = ''; }
     if (run.runId) record.hub.runId = run.runId;
     record.hub.lastState = run.state ?? null;
+    // 排队/启动失败重试的人话：只在 queued 时读一次 /v1/state（共享 1s 缓存），其余状态清空。
+    record.hub.queuedText = run.state === 'queued' ? queuedActivityText({ run, state: await this.#readHubSnapshot() }) : '';
     record.status = mapHubStateToStatus(run.state);
     if (typeof record.error === 'string' && HUB_TRANSIENT_ERRORS.some(prefix => record.error.startsWith(prefix))) record.error = null;
     // 被停止的轮次如实写明，不让「已停止」混同于「出了问题」。

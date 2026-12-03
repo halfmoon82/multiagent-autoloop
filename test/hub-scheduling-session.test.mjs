@@ -16,6 +16,7 @@ import {
   readHubRun,
   matterTurn,
   hubEventBlockedReason,
+  queuedActivityText,
 } from '../src/hub-scheduling-session.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { postSchedulingEvent, readSchedulingEvent } from '../src/hub.mjs';
@@ -184,8 +185,8 @@ test('#92 numericEventId / readHubRun tolerate the real shapes and reject the ol
   assert.equal(numericEventId({ event: 7184, duplicate: false, routed: true, paused: false }), 7184);
   assert.equal(numericEventId({ id: 'console:s:turn:1', runId: 'run-1', state: 'running' }), null, 'the old response shape must not be mistaken for a numeric id');
   assert.equal(numericEventId(null), null);
-  assert.deepEqual(readHubRun({ event: 7184, runs: [{ run: 6586, rule: 'r', state: 'done', attempts: 1, error: null, finishedAt: 'x', summary: '', events: [] }] }), { runId: 6586, state: 'done', summary: '' });
-  assert.deepEqual(readHubRun({ event: 7184, runs: [{ run: 6586, rule: 'r', state: 'done', attempts: 1, error: null, finishedAt: 'x', summary: '结论', events: [] }] }), { runId: 6586, state: 'done', summary: '结论' });
+  assert.deepEqual(readHubRun({ event: 7184, runs: [{ run: 6586, rule: 'r', state: 'done', attempts: 1, error: null, finishedAt: 'x', summary: '', events: [] }] }), { runId: 6586, state: 'done', summary: '', attempts: 1, error: null });
+  assert.deepEqual(readHubRun({ event: 7184, runs: [{ run: 6586, rule: 'r', state: 'done', attempts: 1, error: null, finishedAt: 'x', summary: '结论', events: [] }] }), { runId: 6586, state: 'done', summary: '结论', attempts: 1, error: null });
   assert.equal(readHubRun({ event: 7184, runs: [] }), null);
   assert.equal(readHubRun({ id: 'e1', runId: 'run-1', state: 'running' }), null);
 });
@@ -989,4 +990,38 @@ test('被取消的轮次如实写「本轮已停止」', async () => {
   const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
   const started = await newManager(adapter).start({ project: fixtureProject(), prompt: 'x' });
   assert.match(started.error, /本轮已停止/);
+});
+
+// 2026-12-03 7968e181 回归：发布轮次排队 55 分钟 + 两次「Operation not permitted」启动失败，界面看不到原因。
+test('queuedActivityText：启动失败重试说原因，worker 忙时说在等谁', () => {
+  const nowMs = Date.parse('2026-12-03T06:00:00Z');
+  const failed = { runId: 5, state: 'queued', attempts: 2, error: '/bin/sh: /x/bin/codex-pilot.sh: Operation not permitted\nmore' };
+  assert.equal(queuedActivityText({ run: failed, nowMs }), '启动失败，等待第 3 次重试：/bin/sh: /x/bin/codex-pilot.sh: Operation not permitted');
+  const state = { runs: [
+    { id: 1, rule: 'DAG自动开发·heavy', state: 'claimed', claimedAt: '2026-12-03T05:20:00Z' },
+    { id: 2, rule: 'DAG自动审阅·standard', state: 'claimed', claimedAt: '2026-12-03T05:50:00Z' },
+    { id: 3, rule: '等待远端推送', state: 'queued' },
+    { id: 5, rule: '调度会话执行', state: 'claimed', claimedAt: '2026-12-03T05:59:00Z' },
+  ] };
+  assert.equal(queuedActivityText({ run: { runId: 5, state: 'queued', attempts: 0, error: null }, state, nowMs }),
+    '排队中：本机 worker 正在执行 2 个任务（DAG自动开发·heavy 40 分钟、DAG自动审阅·standard 10 分钟），空出后接单');
+  assert.equal(queuedActivityText({ run: { runId: 5, state: 'queued', attempts: 0, error: null }, state: null, nowMs }), '排队中：等待本机 worker 接单');
+  assert.equal(queuedActivityText({ run: { runId: 5, state: 'claimed', attempts: 2, error: 'x' }, nowMs }), '', '已接单不再报排队');
+});
+
+test('readHubRun 带出 attempts 与 error（Hub /v1/events runs[0] 真实字段）', () => {
+  assert.deepEqual(readHubRun({ runs: [{ run: 7, state: 'queued', summary: null, attempts: 2, error: 'boom' }] }),
+    { runId: 7, state: 'queued', summary: null, attempts: 2, error: 'boom' });
+  assert.equal(readHubRun({ runs: [{ run: 7, state: 'queued', error: '' }] }).error, null);
+});
+
+test('排队中的 Hub 会话：活动行显示启动失败重试原因', async () => {
+  const client = fakeHubClient({ runs: [{ run: 6586, rule: '调度会话执行', state: 'queued', attempts: 1, error: '/bin/sh: x.sh: Operation not permitted', summary: null }] });
+  client.readState = async () => ({ runs: [] });
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
+  const manager = newManager(adapter);
+  const started = await manager.start({ project: fixtureProject(), prompt: '发布' });
+  assert.equal(started.status, 'running');
+  const [listed] = manager.list();
+  assert.equal(listed.activity, '启动失败，等待第 2 次重试：/bin/sh: x.sh: Operation not permitted');
 });

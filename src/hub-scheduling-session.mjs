@@ -69,7 +69,30 @@ export function numericEventId(result) {
 export function readHubRun(payload) {
   const run = Array.isArray(payload?.runs) ? payload.runs[0] : null;
   if (!run || typeof run !== 'object') return null;
-  return { runId: run.run ?? null, state: run.state ?? null, summary: typeof run.summary === 'string' ? run.summary : null };
+  return {
+    runId: run.run ?? null, state: run.state ?? null, summary: typeof run.summary === 'string' ? run.summary : null,
+    attempts: Number.isInteger(Number(run.attempts)) ? Number(run.attempts) : 0,
+    error: typeof run.error === 'string' && run.error.trim() ? run.error.trim() : null,
+  };
+}
+
+// 排队中的人话（2026-12-03 7968e181：排队 55 分钟 + 两次启动失败，界面只有「待复核」）。
+// 启动失败重试时 Hub 仍是 queued，但 run 带 error 与 attempts——必须把原因说出来；
+// 再给出本机 worker 正被哪些任务占着（来自 /v1/state 的 claimed runs），让人知道是在等而不是坏了。
+// 只用固定字段（规则名、已运行分钟、错误首行），不展示命令参数或输出。
+export function queuedActivityText({ run, state, nowMs = Date.now() } = {}) {
+  if (!run || run.state !== 'queued') return '';
+  const firstLine = text => String(text).split('\n')[0].replace(/\s+/g, ' ').trim().slice(0, 160);
+  if (run.error && run.attempts > 0) return `启动失败，等待第 ${run.attempts + 1} 次重试：${firstLine(run.error)}`;
+  const busy = (Array.isArray(state?.runs) ? state.runs : [])
+    .filter(item => item?.state === 'claimed' && Number(item.id) !== Number(run.runId))
+    .map(item => {
+      const minutes = Math.floor((nowMs - Date.parse(item.claimedAt)) / 60000);
+      return `${item.rule || item.agent || `#${item.id}`}${Number.isFinite(minutes) && minutes > 0 ? ` ${minutes} 分钟` : ''}`;
+    });
+  if (!busy.length) return '排队中：等待本机 worker 接单';
+  const shown = busy.slice(0, 3).join('、');
+  return `排队中：本机 worker 正在执行 ${busy.length} 个任务（${shown}${busy.length > 3 ? ' 等' : ''}），空出后接单`;
 }
 
 // 事件已入库但不会有 run 的两种终态（Hub kernel/decide.ts：routed=接单规则，paused=被暂停而跳过的规则）。
