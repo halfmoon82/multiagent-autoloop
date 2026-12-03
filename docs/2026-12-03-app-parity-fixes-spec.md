@@ -66,3 +66,31 @@
 - P2 App 总览费用重复、多余标题：修复在 #581（未合并）。
 - P3 服务端仍有用户可见的「Autoloop」：`src/hub.mjs` 连不上中台的报错（App 横幅会显示）、`src/mem-throttle.mjs` 内存告警推送标题、`src/scheduling-session.mjs` 调度会话自我介绍。不在 PRD 的 public/、mobile/app/www/ 范围内，建议后续统一为 NoMoTo。
 - P3 测试隔离：`npm test` 继承 worker 的 `AGENT_AUTOLOOP_HOME`、`ANTHROPIC_API_KEY`、`CLAUDE_*` 后有 11 项失败，测试应自行清理这些变量。
+
+## 整合复审（integration-review attempt 3，2026-12-04，main 02a430a，#581 已合并）
+结论：**仍拦截**。#581 修好了上轮的 P1、P2，但它让 App 总览的浏览器回归测试变红（新 P2），`npm test` 不全绿。
+
+### 上轮问题复核
+- P1 最大会话数（App 经隧道）：已修。App 改为请求 `/api/mobile/session-limit`（`mobile/app/www/pages/admin.mjs`），服务端新增设备鉴权的 GET/PUT，与网页共用 `sessionLimitPayload`/`parseMaxSessionsValue`；`test/mobile-write-api.test.mjs` 覆盖未鉴权拒绝、读取、非法值。该设计面两端一致，通过。
+- P2 App 总览重复费用与多余标题：已修。`OVERVIEW_SECTIONS` 去掉 `usage`，`counters` 标题置空且不渲染 `<h3>`；费用只在四方框上方的 `[data-overview-cost]` 出现一次。该设计面通过。
+
+### 测试（干净环境 `env -i HOME PATH`）
+- `npm test`：2898 项，2895 通过，**1 失败**，2 跳过。失败项为 `test/mobile-ui-core.browser.test.mjs`「浏览器：五页渲染真实字段……」，单独跑两次都稳定复现，超时位置在第 135 行。
+- `npm run test:browser`：10 组全部 PASS。
+- `grep -rn "Autoloop" public mobile/app/www`（排除内部标识符）：仍只剩 `mobile/app/www/shell.mjs:230` 一行代码注释，界面不可见。
+
+### 新 P2：总览浏览器回归测试断言已删除的区块
+- 现象：第 135 行等待 `[data-core-section="usage"]`，#581 已删掉这个区块，元素永远不出现，测试超时失败。
+- 为什么 CI 没拦住：CI 先跑 `npm test`、后装 Playwright Chromium，`npm test` 阶段这条浏览器测试被跳过；本机已装浏览器时才会真跑。#581 只改了 `test/mobile-dag-ring-parity.test.mjs` 的区块顺序断言，漏了这条。
+- 修法（交回对应节点或后续 PR，本节点不返工）：把断言改到费用的新位置 `[data-overview-cost]`。审阅时临时改这一行验证过，该文件 1/1 通过，验证后已还原。顺带把 `mobile/app/www/pages/core.mjs:376` 注释里的「今日用量」去掉。
+
+### 9 个设计面（复审后）
+- 授权边界、图标与顶栏品牌位、会话对话框、通知直达、继续调度、设计会话决策卡、设计稿确认卡：与上轮一致，通过。
+- 最大会话数、总览：#581 合并后两端与设计稿一致，通过。
+- 9/9 设计面通过；阻塞只剩上面的测试 P2。
+
+### 剩余问题清单（复审后）
+- P2 `test/mobile-ui-core.browser.test.mjs:135` 断言已删除的 `usage` 区块，本机 `npm test` 红。
+- P3 CI 顺序：`npm test` 在安装 Chromium 之前跑，浏览器类单测在 CI 恒跳过。建议把安装步骤挪到 `npm test` 之前。
+- P3 服务端用户可见的「Autoloop」（`src/hub.mjs`、`src/mem-throttle.mjs`、`src/scheduling-session.mjs`），同上轮。
+- P3 测试隔离（继承 `AGENT_AUTOLOOP_HOME`、`ANTHROPIC_API_KEY`、`CLAUDE_*` 时失败），同上轮。
