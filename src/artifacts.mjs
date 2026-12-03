@@ -8,9 +8,9 @@ export const ARTIFACT_EXTENSIONS = new Set(['.md', '.markdown', '.html', '.htm']
 // 刻意不含 txt/json/csv：它们在仓库里到处都是，会把整个项目当成产物。
 export const DOWNLOAD_EXTENSIONS = new Set(['.apk', '.ipa', '.zip', '.tgz', '.dmg', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.xlsx', '.docx', '.pptx']);
 export const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
-const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.worktrees', 'dist', 'build', 'coverage', '.next', '.cache']);
-const MAX_DEPTH = 3;
-const MAX_FILES = 50;
+export const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.worktrees', 'dist', 'build', 'coverage', '.next', '.cache']);
+export const MAX_DEPTH = 3;
+export const MAX_FILES = 50;
 const MAX_BYTES = 500 * 1024;
 
 function insideRoot(root, target) {
