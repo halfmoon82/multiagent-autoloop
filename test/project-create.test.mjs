@@ -260,3 +260,47 @@ test('配置：projectsRoot 默认值、config.json 覆盖，并自动纳入项�
   writeFileSync(path.join(home, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:3350', owner: 'k', projectsRoot: 'relative/path' }));
   assert.equal(loadConsoleConfig(home).projectsRoot, DEFAULT_PROJECTS_ROOT, '相对路径非法，回退默认');
 });
+
+// ---- AGENTS.md 初始化（可选）----
+test('POST /api/projects：agentsMd / directDeploy 透传到初始提交；缺省与现状一致', async () => {
+  await withServer({}, async ({ base, projectsRoot }) => {
+    const plain = await api(base, 'POST', '/api/projects', { name: 'api-plain' });
+    assert.equal(plain.status, 201);
+    assert.equal(existsSync(path.join(projectsRoot, 'api-plain', 'AGENTS.md')), false);
+
+    const rules = await api(base, 'POST', '/api/projects', { name: 'api-rules', agentsMd: true });
+    assert.equal(rules.status, 201);
+    const rulesText = readFileSync(path.join(projectsRoot, 'api-rules', 'AGENTS.md'), 'utf8');
+    assert.match(rulesText, /部署须主人批准/);
+
+    const deploy = await api(base, 'POST', '/api/projects', { name: 'api-deploy', agentsMd: true, directDeploy: true });
+    assert.equal(deploy.status, 201);
+    assert.match(readFileSync(path.join(projectsRoot, 'api-deploy', 'AGENTS.md'), 'utf8'), /主人已同意直接部署/);
+
+    // 只勾「直接部署」而没勾 agentsMd：子选项依赖父选项，不生成文件。
+    const orphan = await api(base, 'POST', '/api/projects', { name: 'api-orphan', directDeploy: true });
+    assert.equal(orphan.status, 201);
+    assert.equal(existsSync(path.join(projectsRoot, 'api-orphan', 'AGENTS.md')), false);
+  });
+});
+
+test('GET /api/update-check：控制台 kind，落后时提示，网络失败如实返回 error 而非 5xx', async () => {
+  const hub = await fakeHub((req, res) => json(res, {}));
+  const data = dataDir();
+  const mk = updateFetch => createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', host: '127.0.0.1', root: data, rulesFile: path.join(data, 'rules.json'), updateFetch }, false);
+  const rel = tag => ({ tag_name: tag, html_url: `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/${tag}`, body: 'n', draft: false, prerelease: false, assets: [] });
+  const ahead = mk(async () => ({ ok: true, json: async () => [rel('v999.0.0'), rel('app-v999.0.0')] }));
+  const down = mk(async () => { throw new Error('offline'); });
+  const aheadUrl = await listen(ahead); const downUrl = await listen(down);
+  try {
+    const update = await api(aheadUrl, 'GET', '/api/update-check');
+    assert.equal(update.status, 200);
+    assert.equal(update.body.status, 'update-available');
+    assert.equal(update.body.kind, 'console');
+    assert.equal(update.body.latest, '999.0.0');
+    assert.match(update.body.current, /^\d+\.\d+\.\d+$/);
+    const failed = await api(downUrl, 'GET', '/api/update-check');
+    assert.equal(failed.status, 200);
+    assert.deepEqual([failed.body.status, failed.body.error], ['error', 'network']);
+  } finally { await close(ahead); await close(down); await close(hub.server); }
+});

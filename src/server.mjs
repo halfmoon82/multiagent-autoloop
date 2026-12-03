@@ -34,6 +34,7 @@ import { CardDelegateError, createCardDelegateStore, delegateOpenCard, settleDel
 import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import { createPushDispatcher } from './push-dispatch.mjs';
+import { checkForUpdate, readConsoleVersion } from './update-check.mjs';
 import { handleMobileWrite, redeemPreviewTicket, sendPreviewHtml } from './mobile-write.mjs';
 import { createWhisperTranscriber, audioExtension, parseMultipartAudio, WhisperError, MAX_AUDIO_BYTES } from './whisper-transcribe.mjs';
 
@@ -356,6 +357,13 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config, config.platformCatalog ? { catalog: config.platformCatalog } : {}) });
   if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') return jsonResponse(res, 200, await config.schedulingSessions.list());
   if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, sessionLimitPayload(config));
+  // 管理后台「检查更新」：服务端读 GitHub Releases（只读公开 API，不带令牌），按 v* tag 与根 package.json 版本比较。
+  // 网络注入点 config.updateFetch 仅供测试；失败如实返回 status:'error'，不抛 5xx。
+  if (req.method === 'GET' && url.pathname === '/api/update-check') {
+    const current = readConsoleVersion();
+    if (!current) return jsonResponse(res, 200, { status: 'error', kind: 'console', current: null, error: 'unknown-version', message: '无法读取本地版本号，不能比较。' });
+    return jsonResponse(res, 200, await checkForUpdate({ kind: 'console', current, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) }));
+  }
   if (req.method === 'GET' && url.pathname === '/api/session-archives') {
     const sessions = await config.schedulingSessions.listArchived();
     // 为会话搜索附带只读摘要；单条失败只标 summaryError，不影响列表（客户端降级为标题/项目名匹配）。
@@ -562,7 +570,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/projects') {
     // 根目录只信服务端配置，不接受请求指定；远端失败后本地已存在，同样让发现缓存失效，项目立即可选。
-    const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+    const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd: body.agentsMd === true, directDeploy: body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
     try {
       const created = body.retryRemote === true ? await retryProjectRemote(options) : await createProject(options);
       invalidateProjectDiscovery(config);

@@ -637,7 +637,7 @@ async function dagRunCreateRoute(res, ctx, body, req) {
 }
 
 // 新建项目：与网页 /api/projects 同一 createProject/retryProjectRemote。
-// 根目录只信服务端配置，请求里只取 name 与 retryRemote，其余字段（如 root）一律忽略。
+// 根目录只信服务端配置，请求里只取 name、retryRemote、agentsMd、directDeploy，其余字段（如 root）一律忽略。
 // 远端失败时本地已保留，同样让项目发现缓存失效，App 刷新后项目立即可选。
 function invalidateProjectDiscovery(config) {
   discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
@@ -645,8 +645,9 @@ function invalidateProjectDiscovery(config) {
 async function projectCreateRoute(res, ctx, body, req) {
   const { config } = ctx;
   const retry = body.retryRemote === true;
-  const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
-  const fields = { projectName: String(body.name ?? '').slice(0, 100), retryRemote: retry, sourceDeviceId: ctx.device.id };
+  const agentsMd = body.agentsMd === true;
+  const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+  const fields = { projectName: String(body.name ?? '').slice(0, 100), retryRemote: retry, agentsMd, directDeploy: options.directDeploy, sourceDeviceId: ctx.device.id };
   const action = retry ? 'project.remote.retry' : 'project.create'; // 审计动作只允许小写字母与点
   let created;
   try {
