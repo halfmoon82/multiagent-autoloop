@@ -136,7 +136,7 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
     const item = el('article', `session-item${collapsed[session.id] ? ' collapsed' : ''}`);
     item.dataset.session = session.id; item.dataset.kind = kind; item.dataset.ws = `s:${session.id}`;
     const lastUser = [...(session.messages || [])].reverse().find(message => message.role === 'user');
-    const title = String(lastUser?.text || session.prompt || session.id).trim().replace(/\s+/g, ' ');
+    const title = originalPromptText(lastUser?.text || session.prompt || session.id).replace(/\s+/g, ' ');
     const created = String(formatTime(session.createdAt)).split(' ')[0].replace('/', '-');
     const last = [...(session.messages || [])].reverse().find(message => message.text);
     const preview = String(last?.text || session.prompt || '').trim().replace(/\s+/g, ' ');
@@ -168,10 +168,27 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
 // 摘要缺失或读取失败时该条降级为只比对首轮提示词/项目名，并在结果上标注 degraded。
 export const SEARCH_SCOPE_TEXT = '搜索范围：标题、首轮提示词、项目名、归档摘要（不含完整转录）。';
 const flat = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+// 续跑会话的提示词带「【会话续跑】」包装，标题要还原成原任务说明（同口径：src/session-title.mjs，契约测试守门）。
+export function originalPromptText(value) {
+  let text = String(value ?? '').trim();
+  for (let depth = 0; depth < 10 && text.startsWith('【会话续跑】'); depth += 1) {
+    const mark = '【首轮调度说明】\n';
+    const start = text.indexOf(mark);
+    if (start >= 0) {
+      const body = text.slice(start + mark.length);
+      const end = body.indexOf('\n\n【最近转录】');
+      text = (end >= 0 ? body.slice(0, end) : body).trim();
+      if (text) continue;
+    }
+    const firstOwner = /【主人】([^\n]+)/.exec(text);
+    return firstOwner ? firstOwner[1].trim() : String(value ?? '').trim();
+  }
+  return text;
+}
 function sourcesOf(fields, needle) { return fields.filter(([, text]) => flat(text).toLowerCase().includes(needle)).map(([label]) => label); }
 export function sessionTitle(session) {
   const lastUser = [...(session.messages || [])].reverse().find(message => message.role === 'user');
-  return flat(lastUser?.text || session.prompt || session.id);
+  return flat(originalPromptText(lastUser?.text || session.prompt || session.id));
 }
 export function searchSessions({ query = '', active = [], archived = [] } = {}) {
   const needle = flat(query).toLowerCase();
@@ -222,7 +239,7 @@ export function renderSessionSearchResults(result) {
       select.dataset.action = isArchive ? 'view-archive' : 'select-session'; select.dataset.id = session.id;
       if (!isArchive) select.dataset.kind = session.kind || 'scheduling';
       select.setAttribute('aria-label', `${isArchive ? '查看已归档会话' : '打开会话'} ${session.id}`);
-      const title = clip(isArchive ? flat(session.searchSummary?.title || session.prompt || session.id) : sessionTitle(session), 40);
+      const title = clip(isArchive ? flat(originalPromptText(session.searchSummary?.title || session.prompt || session.id)) : sessionTitle(session), 40);
       const strong = el('strong'); strong.append(...highlightNodes(title, result.query));
       const meta = el('span'); meta.append(...highlightNodes(`${projectName(session.project || '')}${isArchive ? ' · 已归档' : ` · ${SESSION_KIND_LABELS[session.kind || 'scheduling'] || ''}`}`, result.query));
       const small = el('small', 'search-source', `命中：${hit.sources.join('、')}${hit.degraded ? '（摘要不可用，仅按提示词/项目名匹配）' : ''}`);
