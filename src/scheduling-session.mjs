@@ -10,7 +10,7 @@ import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { SessionArchive } from './session-archive.mjs';
-import { listArtifacts, readArtifact, resolveDownload } from './artifacts.mjs';
+import { listArtifacts, readArtifact, resolveDownload, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
@@ -146,11 +146,17 @@ export function buildDesignPrompt({ project } = {}) {
 }
 
 // 产物输出纪律（2026-12-04 主人定）：主人只能在会话产物页看到文件，worktree 或会话外的路径等于不存在。
+// 发现规则的数字与扩展名取自 artifacts.mjs 的常量，产物页改了规则这里自动跟着变。
+const listExt = (set) => [...set].join(' ');
 export const ARTIFACT_OUTPUT_PROMPT = [
   '【产物输出纪律】',
-  '- 凡是需要主人确认的内容（设计稿、方案、PRD/Spec、预览页）以及需要主人下载安装的文件（APK、安装包等），必须落到本会话工作目录（主 checkout）内，让它出现在会话产物里；只写在 .worktrees/ 或工作目录之外，主人看不到，等于没有交付。',
-  '- 在 worktree 里产出的文件，要拷回主 checkout（设计稿放 docs/，安装包放 apk/），并在回复里给出相对路径；需要确认时只在文件落到产物后才请主人确认。',
-  '- 可预览的确认材料用 md/html；可下载安装的用 apk/zip 等，并附 .sha256。',
+  '- 主人在本控制台的会话「产物」页看你的交付。凡是需要主人确认的内容，以及需要主人审阅、打开看、下载安装的东西（设计稿、方案、PRD/Spec、预览页、报告、APK、安装包），都必须出现在产物页；没出现在产物页，等于没有交付。',
+  `- 产物页的发现规则：只认本会话开始后新建或修改的文件；只扫工作目录下 ${MAX_DEPTH} 层（根目录、docs/、docs/子目录/ 依次是第 1、2、3 层，再往下的文件看不到）；最多列 ${MAX_FILES} 个，超出的可能不显示，所以产物要少而集中；跳过以 . 开头的目录和文件，以及 ${[...EXCLUDED_DIRS].filter((n) => !n.startsWith('.')).join('、')}、.worktrees。`,
+  `- 能在产物页直接预览的只有：${listExt(ARTIFACT_EXTENSIONS)}（预览上限 ${MAX_BYTES / 1024}KB，超大的改成 zip）。作为可下载文件列出的：${listExt(DOWNLOAD_EXTENSIONS)}（单个不超过 ${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB），手机和桌面产物页都能看到；其中 png/jpg/jpeg/gif/webp 图片在手机端可以直接查看，太大的只能下载，其余类型（apk、zip、pdf 等）只能下载、不预览。`,
+  '- .txt、.json、.csv、.log、代码文件等其他扩展名不会出现在产物页。需要主人看内容时，改写成 .md 或 .html；需要主人拿走原文件时，打成 .zip 并同时给一份 .md 说明。',
+  '- 必须落在本会话工作目录（主 checkout）内。在 .worktrees/ 里或工作目录之外产出的文件，主人看不到；要拷回主 checkout（设计稿、方案放 docs/，安装包放 apk/，不要埋在三层以下），并在回复里给出相对路径。',
+  '- 交付前自查：你在回复里给出的每个路径，扩展名是否在上面两类里、是否在主 checkout 内、深度是否不超过限制、不在被跳过的目录里、是本会话写的或改过的。有任何一项不满足，先改好再请主人确认；确认类材料只在文件已落到产物页后才请主人确认。',
+  '- 可下载的安装包附同名 .sha256，并在回复里写明校验值。',
 ].join('\n');
 
 // 普通会话分支纪律：作为首轮的独立提示块送达，用户输入保持逐字；机械约束在权限层（session-permission.mjs）。
