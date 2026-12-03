@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -251,4 +251,67 @@ test('App 点卡：POST /api/mobile/sessions/:id/decisions/:did 需设备凭据�
   const ok = await fetch(route, { method: 'POST', headers: headers(ctx.token), body: '{"option":"打开仓库页"}' });
   assert.equal(ok.status, 200);
   assert.deepEqual(ctx.calls[0], ['s1', 'star-click', '打开仓库页', { by: '主人', source: 'app' }]);
+});
+
+// ---- 两端渲染：待决 / 已选定 / 不合格卡（设计稿 ⑨ A/B/C） ----
+const pendingCard = () => { const s = createDecisionState(); ingestReply(s, block([STAR]), { now }); return publicDecisions(s); };
+const chosenCard = () => { const s = createDecisionState(); ingestReply(s, block([STAR]), { now }); pickOption(s, 'star-click', '打开仓库页', { by: '主人', source: 'web', now }); return publicDecisions(s); };
+const rejectedCard = () => { const s = createDecisionState(); ingestReply(s, block([{ ...STAR, options: [STAR.options[0]] }]), { now }); return publicDecisions(s); };
+
+async function withDom() {
+  const dom = await import('./mobile-dag-ring-fake-dom.test.mjs');
+  dom.installFakeDom();
+  return dom;
+}
+
+test('网页决策卡：待决显示收益代价、推荐与理由、每个选项一颗「选这个」', async () => {
+  const { textOf } = await withDom();
+  const { renderDecisionCards } = await import('../public/views.mjs');
+  const view = pendingCard();
+  const [card] = renderDecisionCards({ id: 's1', decisions: view.decisions, decisionRejects: view.rejected });
+  const text = textOf(card);
+  for (const clause of ['星标点击后怎么上星？', '不决定的后果', '打开仓库页（推荐）', '收益：无需任何授权', '代价：使用者多点一步', '推荐理由：不持有任何凭据']) assert.ok(text.includes(clause), clause);
+  const all = (function collect(el, out = []) { if (el?.dataset?.action === 'pick-decision') out.push(el); for (const c of el?.children || []) collect(c, out); return out; })(card);
+  assert.equal(all.length, 2);
+  assert.equal(all[0].dataset.id, 's1|star-click|打开仓库页');
+  assert.equal(all[0].textContent, '选这个');
+});
+
+test('网页决策卡：已选定只显示所选·选择人·时间；不合格卡只显示退回提示', async () => {
+  const { textOf } = await withDom();
+  const { renderDecisionCards } = await import('../public/views.mjs');
+  const chosen = chosenCard();
+  const [card] = renderDecisionCards({ id: 's1', decisions: chosen.decisions, decisionRejects: [] });
+  const text = textOf(card);
+  assert.match(text, /已选：打开仓库页 · 主人 · /);
+  assert.ok(!text.includes('选这个'), '已选定不可再改');
+  const rejected = rejectedCard();
+  const nodes = renderDecisionCards({ id: 's1', decisions: rejected.decisions, decisionRejects: rejected.rejected });
+  assert.equal(nodes.length, 1);
+  assert.equal(textOf(nodes[0]), '这张卡不合格，已退回设计会话重写，不会展示给你');
+  assert.deepEqual(renderDecisionCards({ id: 's1' }), []);
+});
+
+test('App 决策卡：三态与网页同文案，点选回调带决策编号与选项', async () => {
+  const { textOf } = await withDom();
+  const { decisionCardNodes } = await import('../mobile/app/www/pages/sessions.mjs');
+  const picks = [];
+  const pending = pendingCard();
+  const [card] = decisionCardNodes({ decisions: pending.decisions, decisionRejects: [] }, (id, option) => picks.push([id, option]));
+  const text = textOf(card);
+  for (const clause of ['星标点击后怎么上星？', '打开仓库页（推荐）', '收益：一步完成。', '代价：要新增登录授权流程。', '推荐理由：']) assert.ok(text.includes(clause), clause);
+  const buttons = (function collect(el, out = []) { if (el?.attrs?.['data-action'] === 'decision-pick') out.push(el); for (const c of el?.children || []) collect(c, out); return out; })(card);
+  assert.equal(buttons.length, 2);
+  buttons[1].click();
+  assert.deepEqual(picks, [['star-click', '使用者授权后一键上星']]);
+  const chosen = chosenCard();
+  assert.match(textOf(decisionCardNodes({ decisions: chosen.decisions }, () => {})[0]), /已选：打开仓库页 · 主人 · /);
+  const rejected = rejectedCard();
+  assert.equal(textOf(decisionCardNodes({ decisions: [], decisionRejects: rejected.rejected }, () => {})[0]), '这张卡不合格，已退回设计会话重写，不会展示给你');
+});
+
+test('两端都带设计交互标记', () => {
+  const read = rel => readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '..', rel), 'utf8');
+  for (const rel of ['public/views.mjs', 'mobile/app/www/pages/sessions.mjs']) assert.ok(read(rel).includes('design:decision-pick-option'), rel);
+  for (const marker of ['design:decision-pick-by-word', 'design:decision-writeback']) assert.ok(read('src/decision-card.mjs').includes(marker), marker);
 });

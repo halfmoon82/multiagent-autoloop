@@ -238,6 +238,53 @@ const node = (tag, { className, text, attrs = {} } = {}, children = []) => {
   return element;
 };
 
+// 设计会话产品决策卡（设计稿 ⑨，与网页同文案）：待决 / 已选定 / 不合格退回三态，沿用会话内「需要您确认」卡样式。
+// design:decision-pick-option 每个选项一颗「选这个」，点选即记录并回写设计会话；选定后只显示结果，不可再改。
+export const DECISION_REJECTED_TEXT = '这张卡不合格，已退回设计会话重写，不会展示给你';
+const decisionStamp = value => {
+  const time = Date.parse(String(value ?? ''));
+  if (!Number.isFinite(time)) return '';
+  const d = new Date(time); const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+export function decisionCardNodes(session, onPick) {
+  const nodes = [];
+  for (const decision of Array.isArray(session?.decisions) ? session.decisions : []) {
+    if (!decision || typeof decision.id !== 'string') continue;
+    const title = node('strong', { className: 'sessions-permission-title', text: decision.question || '' });
+    if (decision.status === 'chosen' && decision.chosen) {
+      nodes.push(node('div', { className: 'sessions-permission-card sessions-decision-card chosen', attrs: { 'data-decision': decision.id } }, [
+        title,
+        node('div', { className: 'sessions-decision-banner ok', text: `已选：${decision.chosen.option} · ${decision.chosen.by || '主人'} · ${decisionStamp(decision.chosen.at)}` }),
+      ]));
+      continue;
+    }
+    const options = (Array.isArray(decision.options) ? decision.options : []).map(option => {
+      const pick = node('button', { type: 'button', className: `sessions-design-btn${option.recommended ? ' primary' : ''}`, text: '选这个', attrs: { 'data-action': 'decision-pick', 'data-option': option.label } });
+      pick.addEventListener('click', event => { event?.stopPropagation?.(); onPick?.(decision.id, option.label, pick); });
+      return node('div', { className: 'sessions-decision-option' }, [
+        node('span', { className: 'sessions-decision-text' }, [
+          node('b', { text: `${option.label}${option.recommended ? '（推荐）' : ''}` }),
+          node('span', { text: `收益：${option.benefit}` }),
+          node('span', { text: `代价：${option.cost}` }),
+        ]),
+        pick,
+      ]);
+    });
+    nodes.push(node('div', { className: 'sessions-permission-card sessions-decision-card', attrs: { role: 'alert', 'data-decision': decision.id } }, [
+      title,
+      decision.impact ? node('p', { className: 'sessions-permission-reason', text: decision.impact }) : null,
+      node('div', { className: 'sessions-decision-options' }, options),
+      decision.reason ? node('p', { className: 'sessions-decision-reason', text: `推荐理由：${decision.reason}` }) : null,
+    ]));
+  }
+  for (const reject of Array.isArray(session?.decisionRejects) ? session.decisionRejects : []) {
+    nodes.push(node('div', { className: 'sessions-decision-banner bad', text: DECISION_REJECTED_TEXT, attrs: { 'data-decision-rejected': String(reject?.id ?? '') } }));
+  }
+  return nodes;
+}
+const decisionKeyOf = entry => JSON.stringify([(entry?.decisions || []).map(item => `${item.id}:${item.status}`), (entry?.decisionRejects || []).map(item => item.id)]);
+
 /** 页面挂载点。ctx 含 client / state / hooks。 */
 export function mount(ctx) {
   if (typeof document === 'undefined') return;
@@ -587,7 +634,49 @@ export function mount(ctx) {
   // ---- 列表 ----
   function renderDetailActions() {
     const row = state.session ? designActionsRow(state.session) : null;
-    detailActions.replaceChildren(...(row ? [row] : []), ...permissionCards(state.session));
+    const decisions = state.session ? decisionCardNodes(decisionsFor(state.session.id), (decisionId, option, button) => void pickDecision(state.session, decisionId, option, button)) : [];
+    detailActions.replaceChildren(...(row ? [row] : []), ...permissionCards(state.session), ...decisions);
+  }
+
+  // 决策卡数据：会话投影只放行既定展示字段，这里从同一次会话读取的原始响应里按 id 取 decisions（不多打请求）。
+  const rawDecisions = new Map();
+  const decisionsFor = id => rawDecisions.get(id) || { decisions: [], decisionRejects: [] };
+  const captureDecisions = payload => {
+    const list = Array.isArray(payload) ? payload : (Array.isArray(payload?.sessions) ? payload.sessions : []);
+    rawDecisions.clear();
+    for (const item of list) {
+      if (item && typeof item.id === 'string' && (Array.isArray(item.decisions) || Array.isArray(item.decisionRejects))) {
+        rawDecisions.set(item.id, { decisions: Array.isArray(item.decisions) ? item.decisions : [], decisionRejects: Array.isArray(item.decisionRejects) ? item.decisionRejects : [] });
+      }
+    }
+  };
+
+  // design:decision-pick-option App 点决策卡：与网页同一 pickDecision，来源记 App；选后不可再改。
+  async function pickDecision(session, decisionId, option, button) {
+    if (!ctx.client?.origin) return;
+    detailActions.querySelectorAll?.('[data-action="decision-pick"]')?.forEach?.(item => { item.disabled = true; });
+    if (button) button.disabled = true;
+    try {
+      const token = await ctx.client.tokenStore.get();
+      if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+      let response;
+      try {
+        response = await globalThis.fetch(new URL(`/api/mobile/sessions/${encodeURIComponent(session.id)}/decisions/${encodeURIComponent(decisionId)}`, ctx.client.origin).toString(), {
+          method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token }, body: JSON.stringify({ option }),
+        });
+      } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+      let payload = {};
+      try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
+      if (!response.ok) throw new Error(String(payload?.error || `操作失败（${response.status}），请重试`));
+      if (Array.isArray(payload?.decisions)) rawDecisions.set(session.id, { decisions: payload.decisions, decisionRejects: Array.isArray(payload.decisionRejects) ? payload.decisionRejects : [] });
+      state.decisionKey = decisionKeyOf(decisionsFor(session.id));
+      ctx.hooks?.haptic?.success?.();
+      showBanner('');
+      renderDetailActions();
+    } catch (error) {
+      showBanner(`选择失败：${error?.message || '请重试'}`);
+      renderDetailActions();
+    }
   }
 
   // 会话内决策卡：需要主人确认的越权请求，与调度会话的决策卡同一交互（不弹原生窗口）。
@@ -909,6 +998,7 @@ export function mount(ctx) {
     }
     detailTitle.textContent = session.title || '会话';
     state.permissionKey = (session.pendingPermissions || []).map(item => item.id).join(',');
+    state.decisionKey = decisionKeyOf(decisionsFor(session.id));
     renderDetailActions();
     renderDetailMeta(session);
     showView('detail', { navId: session.id });
@@ -1167,7 +1257,8 @@ export function mount(ctx) {
       if (!session) return;
       // 会话内决策卡：待确认请求集合变化时才重绘（用 id 串比对，避免每次轮询重建按钮造成抖动）。
       const permissionKey = (session.pendingPermissions || []).map(item => item.id).join(',');
-      if (permissionKey !== state.permissionKey) { state.permissionKey = permissionKey; state.session = session; renderDetailActions(); }
+      const decisionKey = decisionKeyOf(decisionsFor(session.id));
+      if (permissionKey !== state.permissionKey || decisionKey !== state.decisionKey) { state.permissionKey = permissionKey; state.decisionKey = decisionKey; state.session = session; renderDetailActions(); }
       if (smodel?.isAwaitingReply(session)) state.awaitingUntil = 0; // 服务端已确认在跑，交给状态判断
       let messages = mapMessages(session);
       const echo = [...state.messages].reverse().find(message => message.role === '主人' && !message.at);
@@ -1803,7 +1894,17 @@ export function mount(ctx) {
       });
       reader = smodel.createSessionsReader({
         origin: ctx.client.origin,
-        fetchImpl: fetchWithTimeout(null), // 单请求 ≤8s：挂起的请求不再拖死首屏与在途闸
+        // 单请求 ≤8s：挂起的请求不再拖死首屏与在途闸；会话读取顺带取出决策卡（见 captureDecisions）。
+        fetchImpl: (() => {
+          const base = fetchWithTimeout(null);
+          return async (url, init) => {
+            const response = await base(url, init);
+            if (response?.ok && typeof response.clone === 'function' && new URL(String(url)).pathname === smodel.SESSION_READ_PATHS?.[0]) {
+              try { captureDecisions(await response.clone().json()); } catch { /* 解析失败交给 reader 报错 */ }
+            }
+            return response;
+          };
+        })(),
         getToken: () => ctx.client.tokenStore.get(),
         // 锁屏/解除授权后停止在途读取：壳状态翻转为不可展示主界面时，后续读取全部跳过。
         isActive: () => (typeof ctx.state?.canShowMain === 'function' ? ctx.state.canShowMain() : true),
