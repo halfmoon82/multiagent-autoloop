@@ -240,6 +240,41 @@ test('设计会话：讨论句不记为选定，原样转给设计会话', async
   m.dispose();
 });
 
+test('设计会话：连续续跑两次后待决卡仍在、放行仍 409、已选定记录仍在（审阅 P1 回归）', async () => {
+  const e = env();
+  const SECOND = { ...STAR, id: 'star-count', question: '星标旁要不要显示星数？' };
+  const fake1 = fakeAcp({ updates: [reply(block([STAR, SECOND]))] }); const m1 = managerFor(e, fake1);
+  const s1 = await m1.start({ kind: 'design', project: e.project, prompt: '设计星标' });
+  await waitFor(() => m1.list().find(s => s.id === s1.id)?.status === 'idle' && m1.list()[0].decisions?.length === 2);
+  await m1.pickDecision(s1.id, 'star-click', '打开仓库页', { by: '主人', source: 'web' });
+  await waitFor(() => m1.list().find(s => s.id === s1.id)?.status === 'idle');
+  await m1.close(s1.id);
+
+  // 续跑一次：不出新卡、也不选定，直接关闭。
+  const fake2 = fakeAcp({ updates: [reply('上次停在星标取舍，等你决定星数。')] }); const m2 = managerFor(e, fake2);
+  const s2 = await m2.continueSession(s1.id);
+  await waitFor(() => m2.list().find(s => s.id === s2.id)?.status === 'idle');
+  assert.equal(m2.list().find(s => s.id === s2.id).decisions.length, 2);
+  await m2.close(s2.id);
+
+  // 再续跑一次：决策状态必须沿续跑链接上。
+  const fake3 = fakeAcp({ updates: [reply('继续。')] }); const m3 = managerFor(e, fake3);
+  const s3 = await m3.continueSession(s2.id);
+  await waitFor(() => m3.list().find(s => s.id === s3.id)?.status === 'idle');
+  const view = m3.list().find(s => s.id === s3.id);
+  assert.equal(view.decisions.length, 2);
+  const chosen = view.decisions.find(d => d.id === 'star-click');
+  assert.equal(chosen.status, 'chosen');
+  assert.equal(chosen.chosen.option, '打开仓库页');
+  assert.equal(chosen.chosen.by, '主人');
+  assert.equal(chosen.chosen.source, 'web');
+  assert.ok(chosen.chosen.at);
+  assert.equal(view.decisions.find(d => d.id === 'star-count').status, 'pending');
+  await assert.rejects(() => m3.approvePlan(s3.id), error => error.status === 409);
+  await assert.rejects(() => m3.pickDecision(s3.id, 'star-click', '使用者授权后一键上星'), error => error.status === 409);
+  m3.dispose();
+});
+
 test('设计会话：会话异常时点卡被拒，不留下回写不了的选定', async () => {
   const e = env(); const fake = fakeAcp({ updates: [reply(block([STAR]))] }); const m = managerFor(e, fake);
   const started = await m.start({ kind: 'design', project: e.project, prompt: '设计星标' });

@@ -650,6 +650,8 @@ export class SchedulingSessionManager {
       decisions: sessionKind === 'design' ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
     };
     this.sessions.set(record.id, record);
+    // 续跑接上的决策卡立刻写到新会话名下：下一次续跑读的是本会话的旁车，不能等到出新卡或选定才落盘。
+    if (record.decisions && continuedFrom) this.#saveDecisions(record);
     child.stderr.on('data', chunk => {
       stderrTail = (stderrTail + chunk.toString()).slice(-4096);
       // stdout and stderr can drain in either order during process exit.
