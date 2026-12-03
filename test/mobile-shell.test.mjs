@@ -211,6 +211,18 @@ test('createMobileClient：控制台自己带 error 原因的 502 不重试（�
   assert.equal(calls, 1);
 });
 
+test('createMobileClient：file 请求（60s 超时）遇网关 502 不重试，避免最坏 3×60s 的等待', async () => {
+  const tokenStore = createTokenStore();
+  await tokenStore.set('t'.repeat(64));
+  let calls = 0;
+  const client = createMobileClient({
+    base: 'https://auto.socialmore.net', tokenStore, gatewayRetryDelayMs: 1,
+    fetchImpl: async () => { calls += 1; return new Response('', { status: 502 }); },
+  });
+  await assert.rejects(() => client.sessionArtifactFile('s1', 'docs/a.md'), error => error.status === 502);
+  assert.equal(calls, 1, '长超时的文件请求不重试');
+});
+
 test('createTokenStore 默认只在内存保存设备凭证，不碰 localStorage/sessionStorage', async () => {
   const forbidden = name => new Proxy({}, { get() { throw new Error(`不得访问 ${name}`); }, set() { throw new Error(`不得写入 ${name}`); } });
   const saved = {
