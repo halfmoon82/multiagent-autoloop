@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -37,6 +37,25 @@ test('worker plugin roundtrip consumes the actual console transcript and closes 
   try {
     assert.equal(await runConsoleWorker({ access: 'edit', command, cwd: root, prompt: 'fixture' }, { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {} }), 'actual ACP final reply');
     assert.equal(manager.list().length, 0);
+  } finally { manager.dispose(); }
+});
+
+test('调度 worker 接受由现有规则明确登记的项目，即使不在项目根目录下', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-rules-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'console-worker-registered-'));
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const command = ['/fixture/codebuddy', '--acp', '--permission-mode', 'default'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { use: 'console-acp', access: 'edit', command } }, rules: [{ name: '项目规则', cwd: project }] }));
+  const fake = fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const manager = new SchedulingSessionManager({ cwd: root, archiveRoot: root, hubScheduling: false, spawnFn: () => fake.child });
+  const server = createConsoleServer({ root, rulesFile, projectRoots: [root], hubUrl: 'http://127.0.0.1:1' }, manager);
+  try {
+    const ordinary = await request(server, { requestId: randomUUID(), command, cwd: project, prompt: '检查' });
+    assert.equal(ordinary.status, 400);
+    const response = await request(server, { requestId: randomUUID(), command, cwd: project, prompt: '检查', scheduling: true });
+    assert.equal(response.status, 201, JSON.stringify(response.body));
+    await manager.close(response.body.id);
   } finally { manager.dispose(); }
 });
 
@@ -331,6 +350,93 @@ test('a repair that still has invalid JSON is returned intact for Hub validation
     assert.equal(await runConsoleWorker({ ...f.turn, resume: session, prompt: repairPrompt('不是合法的 JSON') }, f.client), brokenReply);
     assert.equal(f.manager.list().length, 0);
   } finally { f.manager.dispose(); }
+});
+
+test('调度轮次通过 WorkBuddy 桥接续接原会话', async () => {
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const contextFile = path.join(f.root, 'context.json');
+  const project = path.join(f.root, 'target');
+  mkdirSync(project); execFileSync('git', ['init', project], { stdio: 'ignore' });
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project, text: '检查' }) }] }));
+  const output = [];
+  try {
+    await runConsoleWorker({ ...f.turn, contextFile }, { ...f.client, emit: value => output.push(value) });
+    assert.equal(f.fakes[0].requests.find(item => item.method === 'session/new').params.cwd, realpathSync(project));
+    const session = output.at(-1).session;
+    await runConsoleWorker({ ...f.turn, contextFile, resume: session, prompt: '继续' }, f.client);
+    assert.ok(f.fakes[1].requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session'));
+    assert.ok(!f.fakes[1].requests.some(item => item.method === 'session/new'));
+  } finally { f.manager.dispose(); }
+});
+
+test('WorkBuddy 桥接输出可被调度会话读取完整答复', async () => {
+  const { finalMessageFromStdout } = await import('../src/run-output.mjs');
+  const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完整答复' } }] });
+  const output = [];
+  try {
+    await runConsoleWorker(f.turn, { ...f.client, emit: value => output.push(value) });
+    assert.equal(finalMessageFromStdout(output.map(value => JSON.stringify(value)).join('\n')), '完整答复');
+  } finally { f.manager.dispose(); }
+});
+
+test('WorkBuddy 调度执行权限请求显示在对应 Hub 会话并可答复', async () => {
+  const f = workerFixture({ waitForPermissions: true, permissions: [{ toolCall: { toolCallId: 'push', kind: 'execute', title: 'git push', rawInput: { command: 'git push origin main' } }, options: ALLOW_ONCE }],
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }], promptDelayMs: 20 });
+  const contextFile = path.join(f.root, 'context.json');
+  const parent = randomUUID();
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', subject: `scheduling:${parent}`, detail: JSON.stringify({ project: f.root }) }] }));
+  const hub = { postTurn: async () => ({ event: 1 }), readStatus: async () => ({ runs: [{ run: 1, state: 'claimed' }] }), readState: async () => ({}) };
+  const fake = f.fakes;
+  f.manager.hubScheduling = hub;
+  try {
+    // Reuse the manager's own Hub session id so that the permission card has a real parent.
+    const parentSession = await f.manager.start({ project: f.root, prompt: '检查' });
+    writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', subject: `scheduling:${parentSession.id}`, detail: JSON.stringify({ project: f.root }) }] }));
+    const running = runConsoleWorker({ ...f.turn, contextFile }, { ...f.client, timeoutMs: 5000 });
+    await waitFor(() => f.manager.list().find(item => item.id === parentSession.id)?.pendingPermissions.length);
+    const card = f.manager.list().find(item => item.id === parentSession.id).pendingPermissions[0];
+    f.manager.answerPermission(parentSession.id, card.id, 'reject');
+    await running;
+    assert.equal(fake[0].outcomes['perm-0'].optionId, 'deny');
+  } finally { f.manager.dispose(); }
+});
+
+test('控制台重启后 WorkBuddy 调度轮次仍续接原会话', async () => {
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const project = mkdtempSync(path.join(tmpdir(), 'console-worker-registered-'));
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const rulesFile = path.join(f.root, 'rules.json');
+  const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  rules.rules.push({ name: '项目规则', cwd: project });
+  writeFileSync(rulesFile, JSON.stringify(rules));
+  const contextFile = path.join(f.root, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project }) }] }));
+  const output = [];
+  let next;
+  try {
+    await runConsoleWorker({ ...f.turn, contextFile }, { ...f.client, emit: value => output.push(value) });
+    const session = output.at(-1).session;
+    f.manager.dispose();
+    const fake = fakeAcp({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+    next = new SchedulingSessionManager({ cwd: f.root, archiveRoot: f.root, hubScheduling: false, spawnFn: () => fake.child });
+    const server = createConsoleServer({ root: f.root, rulesFile: path.join(f.root, 'rules.json'), projectRoots: [f.root], hubUrl: 'http://127.0.0.1:1' }, next);
+    const fetchFn = async (url, init) => {
+      const response = await request(server, init.body ? JSON.parse(init.body) : undefined, { url: new URL(url).pathname, method: init.method });
+      return { ok: response.status < 400, json: async () => response.body };
+    };
+    writeFileSync(contextFile, JSON.stringify({ events: [], answers: [{ text: '同意' }] }));
+    await runConsoleWorker({ ...f.turn, contextFile, resume: session, prompt: '继续' }, { ...f.client, fetchFn });
+    assert.ok(fake.requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session'));
+  } finally { next?.dispose(); f.manager.dispose(); }
+});
+
+test('续接失败时先报告原会话已开始，防止 Hub 自动以空上下文新开', async () => {
+  const output = [];
+  await assert.rejects(runConsoleWorker({ access: 'edit', command: ['fake'], cwd: '/p', prompt: '继续', resume: randomUUID() }, {
+    consoleUrl: 'http://127.0.0.1:50761', emit: value => output.push(value),
+    fetchFn: async () => ({ ok: false, json: async () => ({ error: 'resume unavailable' }) }),
+  }), /resume unavailable/);
+  assert.equal(output[0].started, true);
 });
 
 test('worker identity is idempotent, payload-bound, and cancellation wins over late create', async () => {

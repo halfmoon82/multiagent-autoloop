@@ -3,6 +3,13 @@ import assert from 'node:assert/strict';
 import { buildOpenItemsTasks } from '../src/scheduling-prompt-open-items.mjs';
 import { buildSchedulingPrompt } from '../src/scheduling-session.mjs';
 
+test('Hub 调度说明明确实际工作目录由规则和执行者决定', () => {
+  const text = buildSchedulingPrompt({ project: '/workspace/demo', hub: true });
+  assert.match(text, /工作目录.*规则/);
+  assert.doesNotMatch(text, /会话工作目录就是该项目仓库/);
+  assert.doesNotMatch(text, /本会话只读，无写权限/);
+});
+
 test('open-items task section leads with git open issues/PRs and demotes state scanning', () => {
   const lines = buildOpenItemsTasks({ project: '/workspace/demo' });
   const text = lines.join('\n');
