@@ -437,7 +437,7 @@ test('移动端静态壳由固定白名单提供，带安全响应头，不提�
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.match(response.headers.get('content-security-policy'), /default-src 'self'/);
   }
-  for (const p of ['/mobile/native-scan.mjs', '/mobile/album.mjs']) {
+  for (const p of ['/mobile/native-scan.mjs', '/mobile/album.mjs', '/mobile/update.mjs']) {
     const response = await fetch(`${url}${p}`);
     assert.equal(response.status, 200, p);
     assert.match(response.headers.get('content-type'), /javascript/);

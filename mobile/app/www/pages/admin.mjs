@@ -3,7 +3,7 @@
 // 平台与模型：只读字段 + 可编辑表单，保存前确认、保存即自动备份（服务端既有语义）；失败回显错误并保留表单内容。
 // 运行环境：只读在线状态与待复查。所有文本用 textContent 渲染，不拼接 HTML，也不直接访问 Hub。
 // 视图模型经相对路径 ../src/... 动态加载（同 core.mjs），Node 边界测试不装配 DOM。
-export const ADMIN_PANES = Object.freeze(['admin-pane-platform', 'admin-pane-runtime', 'admin-pane-mobile']);
+export const ADMIN_PANES = Object.freeze(['admin-pane-platform', 'admin-pane-runtime', 'admin-pane-updates', 'admin-pane-mobile']);
 
 const el = (tag, className, text) => {
   const element = document.createElement(tag);
@@ -92,7 +92,71 @@ export function mount(ctx) {
 async function defaultLoader(ctx, pane, host) {
   const model = await loadModel();
   if (pane === 'admin-pane-runtime') return loadRuntime(ctx, model, host);
+  if (pane === 'admin-pane-updates') return loadUpdates(ctx, host);
   return loadPlatform(ctx, model, host);
+}
+
+// 软件更新：版本来自包内 app-version.json，检查走设备鉴权的 /api/mobile/update-check（tag app-v*）。
+// 下载安装由原生 AutoloopUpdate 插件完成（下载 → sha256 校验 → 系统安装界面），点「安装」的永远是用户。
+async function loadUpdates(ctx, host) {
+  const { readAppVersion, requestUpdateCheck, updateView, updateBridge, installUpdate } = await import('../update.mjs');
+  const current = await readAppVersion();
+  const row = el('div', 'admin-update-row');
+  const info = el('div', 'admin-update-info');
+  info.append(el('div', 'admin-update-name', '软件更新'), el('div', 'admin-update-sub', current ? `nomoto 当前版本 v${current} · 来源 GitHub Releases（tag app-v*）` : '无法读取本机 App 版本'));
+  const badge = el('span', 'admin-update-badge', '未检查');
+  const check = el('button', 'admin-update-check primary', '检查更新');
+  check.type = 'button';
+  const result = el('div', 'admin-update-result');
+  result.setAttribute('aria-live', 'polite');
+  result.hidden = true;
+  row.append(info, badge);
+  host.replaceChildren(row, check, result);
+
+  const paint = view => {
+    badge.textContent = view.badge;
+    badge.dataset.tone = view.tone;
+    result.dataset.tone = view.tone;
+    result.hidden = false;
+    const nodes = [el('p', 'admin-update-title', view.title)];
+    if (view.tone === 'new') {
+      if (view.notes) nodes.push(el('pre', 'admin-update-notes', view.notes));
+      const actions = el('div', 'admin-update-actions');
+      const bridge = updateBridge();
+      if (view.installable && bridge) {
+        const install = el('button', 'primary', '下载并安装');
+        install.type = 'button';
+        const state = el('p', 'admin-update-state');
+        state.setAttribute('role', 'status');
+        install.addEventListener('click', async () => {
+          install.disabled = true; state.textContent = '正在下载并校验…';
+          const outcome = await installUpdate(bridge, view.apk);
+          install.disabled = false;
+          state.textContent = outcome.status === 'started' ? '安装包已校验，请在系统安装界面点「安装」。' : outcome.message;
+        });
+        actions.append(install);
+        nodes.push(actions, state, el('p', 'admin-update-hint', '下载后校验 sha256，通过才调起系统安装界面；覆盖安装会保留数据（须与当前包同一签名）。'));
+      } else {
+        if (view.blocked) nodes.push(el('p', 'admin-update-hint', view.blocked));
+        else if (!bridge) nodes.push(el('p', 'admin-update-hint', '当前环境不支持应用内安装，请到 release 页手动下载。'));
+      }
+      if (view.releaseUrl) {
+        const link = el('a', 'admin-update-link', '查看 release');
+        link.href = view.releaseUrl; link.target = '_blank'; link.rel = 'noopener noreferrer';
+        nodes.push(link);
+      }
+    }
+    result.replaceChildren(...nodes);
+  };
+
+  const run = async () => {
+    check.disabled = true; check.textContent = '检查中…';
+    try {
+      if (!current) paint(updateView({ status: 'error', message: '无法读取本机 App 版本，不能比较。请重新安装最新安装包。' }, current));
+      else paint(updateView(await requestUpdateCheck(ctx.client, current), current));
+    } finally { check.disabled = false; check.textContent = '检查更新'; }
+  };
+  check.addEventListener('click', () => { void run(); });
 }
 
 async function loadRuntime(ctx, model, host) {
