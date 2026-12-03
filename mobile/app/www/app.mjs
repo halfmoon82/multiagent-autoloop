@@ -714,7 +714,10 @@ function boot() {
 
   async function doBind(payloadText) {
     if (els.bindSubmit.disabled) return false; // 一次性码只提交一次：绑定进行中不重复提交
-    els.bindSubmit.disabled = true;
+    els.bindSubmit.disabled = true; // 同时也是「有绑定请求在途」的唯一标记：期间不允许开始新的扫码
+    // 手工提交时若取景还开着，先收掉（识别触发的绑定已先关相机，这里是空操作），保证任何绑定在途时都没有相机在跑。
+    if (scanSession) { stopScan(); showScanStatus(''); }
+    els.scanBind.disabled = true;
     bindMessage = '';
     render();
     try {
@@ -734,6 +737,7 @@ function boot() {
       return false;
     } finally {
       els.bindSubmit.disabled = false;
+      if (!scanSession) els.scanBind.disabled = false; // 请求落定后才允许重新扫码；扫码进行中则保持由扫码会话管理
     }
   }
 
@@ -753,11 +757,11 @@ function boot() {
     if (scanSession !== target) return;
     scanSession = null;
     els.scanVideo.hidden = true;
-    els.scanBind.disabled = false;
+    els.scanBind.disabled = els.bindSubmit.disabled; // 绑定请求还在途时不得重新开放扫码（baseline 行为）
   };
 
   const startScan = async () => {
-    if (scanSession?.active || els.scanBind.disabled) return;
+    if (els.bindSubmit.disabled || scanSession?.active || els.scanBind.disabled) return;
     showScanStatus('正在打开摄像头，请对准二维码…');
     els.scanVideo.hidden = false;
     els.scanBind.disabled = true;

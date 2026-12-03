@@ -218,6 +218,44 @@ test('相机桥：轨道 ended（系统收回相机）后 read 抛出可识别�
   assert.deepEqual(log, ['stop:video']);
 });
 
+// 回归（审阅第 1 轮）：旧启动卡在 video.play 时被 abort，新相机随后打开同一个 <video>；
+// 旧 play 迟到 resolve 后，旧启动的清理不得再次停旧轨道，也不得清掉新相机的预览。
+test('相机桥：play 挂起时 abort 并重启，旧 play 迟到不清空新预览、不重复停轨', async () => {
+  const stops = { old: 0, next: 0 };
+  const mk = key => ({ getTracks: () => [{ stop() { stops[key]++; }, readyState: 'live' }] });
+  const oldStream = mk('old'); const newStream = mk('next');
+  let releaseOldPlay;
+  const video = { srcObject: null, videoWidth: 4, videoHeight: 4, play: () => new Promise(resolve => { releaseOldPlay = resolve; }) };
+  const doc = okDoc();
+  const oldCamera = createUserMediaCamera({ video, doc, mediaDevices: { getUserMedia: async () => oldStream } });
+  const oldOpen = oldCamera.open(); const oldRejected = assert.rejects(oldOpen, error => error.name === 'AbortError');
+  await tick(0);
+  assert.equal(video.srcObject, oldStream);
+  oldCamera.abort();
+  assert.equal(stops.old, 1); assert.equal(video.srcObject, null);
+  video.play = async () => {};
+  const newCamera = createUserMediaCamera({ video, doc, mediaDevices: { getUserMedia: async () => newStream } });
+  const newSource = await newCamera.open();
+  assert.equal(video.srcObject, newStream);
+  releaseOldPlay(); await oldRejected; await tick(0);
+  assert.equal(stops.old, 1, '旧轨道只停一次（释放幂等）');
+  assert.equal(stops.next, 0, '新相机的轨道不得被旧启动停掉');
+  assert.equal(video.srcObject, newStream, '新预览不得被旧启动清空');
+  newSource.close();
+  assert.equal(stops.next, 1); assert.equal(video.srcObject, null);
+});
+test('相机桥：重复 abort / close 对同一条流幂等，且不清掉已被他人占用的 video', async () => {
+  const log = []; const stream = fakeStream(log);
+  const other = { getTracks: () => [] };
+  const video = { srcObject: null, videoWidth: 4, videoHeight: 4, play: async () => {} };
+  const camera = createUserMediaCamera({ video, mediaDevices: { getUserMedia: async () => stream }, doc: okDoc() });
+  const source = await camera.open();
+  video.srcObject = other; // 另一路预览已接管同一个 video
+  source.close(); source.close(); camera.abort();
+  assert.deepEqual(log, ['stop:video'], '轨道只停一次');
+  assert.equal(video.srcObject, other, 'video 已被他人占用时不得清空');
+});
+
 // ---------------------------------------------------------------------------
 // 会话：无画面 / 中断 / 进度 / 取消与重启隔离
 // ---------------------------------------------------------------------------

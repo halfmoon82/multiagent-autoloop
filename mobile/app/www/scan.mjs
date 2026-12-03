@@ -49,15 +49,23 @@ export function createUserMediaCamera({
 } = {}) {
   let generation = 0; // 每次 open/abort 自增，让过期的 open 在拿到流后自行释放
   let pending = null; // 已取得但还没交付给会话的流（play/画布阶段），abort 时必须能停掉
+  const released = new WeakSet(); // 同一条流只释放一次：abort、play 失败清理、close 可能先后撞上同一条流
+  // 幂等释放：停轨道一次；只有 <video> 仍显示「这条流」时才清空 srcObject。
+  // 旧启动晚归时 <video> 可能已被新相机接管，此时绝不能清掉新预览。
   const release = stream => {
-    try { for (const track of stream?.getTracks?.() || []) track.stop(); } catch { /* 停轨失败不阻断清理 */ }
+    if (!stream || typeof stream !== 'object') return;
+    if (!released.has(stream)) {
+      released.add(stream);
+      try { for (const track of stream.getTracks?.() || []) track.stop(); } catch { /* 停轨失败不阻断清理 */ }
+    }
+    if (video.srcObject === stream) video.srcObject = null;
   };
   const aborted = () => Object.assign(new Error('摄像头启动已取消'), { name: 'AbortError' });
   return {
     // 会话超时/取消时调用：停掉尚未交付的流，并让仍在等待的 open 在返回前自行释放。
     abort() {
       generation++;
-      if (pending) { release(pending); pending = null; video.srcObject = null; }
+      if (pending) { release(pending); pending = null; }
     },
     async open() {
       if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
@@ -82,8 +90,7 @@ export function createUserMediaCamera({
         if (!context) throw new Error('画布不可用');
       } catch (error) {
         // play / 画布任一步失败：已取得的轨道必须停掉，不能留下常亮摄像头。
-        release(stream);
-        video.srcObject = null;
+        release(stream); // 幂等且只在 video 仍属于这条流时清空 srcObject
         if (pending === stream) pending = null;
         throw error;
       }
@@ -107,7 +114,6 @@ export function createUserMediaCamera({
           if (stopped) return;
           stopped = true;
           release(stream);
-          video.srcObject = null;
         },
       };
     },
