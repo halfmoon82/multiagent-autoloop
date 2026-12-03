@@ -6,7 +6,7 @@ import { globSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { withSandbox } from './lib/test-sandbox.mjs';
+import { withSandbox } from './lib/with-sandbox.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
@@ -19,7 +19,7 @@ const files = globSync('test/*.test.mjs', { cwd: root })
 const extra = process.argv.slice(2);
 
 const code = await withSandbox(async (tmp) => {
-  const child = spawn(process.execPath, ['--test', ...files, ...extra], {
+  const child = spawn(process.execPath, ['--test', ...extra, ...files], {
     stdio: 'inherit',
     cwd: root,
     env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
