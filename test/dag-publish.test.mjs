@@ -381,6 +381,26 @@ test('commitPr：凭据/CI/发布脚本类敏感路径仍然硬拦', async () =>
   assert.throws(() => sh(t.remote, 'rev-parse', 'feat/a'));
 });
 
+test('commitPr：worker 合并进来的 main 改动不算节点改动（main 改过 CI 也不误报敏感路径）', async () => {
+  const t = await boot();
+  // main 在冻结 base 之后自行改了 CI 配置（真实链上每天都会发生）
+  mkdirSync(path.join(t.project, '.github/workflows'), { recursive: true });
+  writeFileSync(path.join(t.project, '.github/workflows/ci.yml'), 'name: ci\n');
+  sh(t.project, 'add', '.github/workflows/ci.yml'); sh(t.project, 'commit', '-qm', 'ci by main'); sh(t.project, 'push', '-q', 'origin', 'main');
+  // 节点只改自己范围里的文件，再把 main 合进来
+  t.write('src/a.mjs', 'export const a = 1;\n');
+  const wt = t.ctx.worktree;
+  sh(wt, 'add', 'src/a.mjs'); sh(wt, 'commit', '-qm', 'node change');
+  sh(wt, 'fetch', '-q', t.remote, 'main');
+  sh(wt, 'merge', '--no-edit', 'FETCH_HEAD');
+  const out = await t.pub.commitPr(t.ctx);
+  assert.ok(out.commit, '合过 main 的分支照常发布');
+  assert.deepEqual((out.outOfScope || []).filter(file => file.startsWith('.github/')), [], 'main 的 CI 改动不记成节点越界');
+  // 节点自己动手改受保护路径仍要拦，即便 main 也改过同一目录
+  t.write('.github/workflows/node-added.yml', 'name: n\n');
+  await assert.rejects(t.pub.commitPr(t.ctx), error => error.code === 'SENSITIVE_PATH');
+});
+
 test('commitPr：凭据类永远拦；.env.example 与显式声明的受保护路径放行', async () => {
   const creds = await boot();
   creds.write('src/a.mjs', 'ok\n'); creds.write('src/i18n/en.key', 'k\n');

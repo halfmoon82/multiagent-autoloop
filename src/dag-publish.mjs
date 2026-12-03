@@ -168,6 +168,23 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
     }
   };
 
+  // 节点改动的比对起点：fetch 当前 main，取它与 HEAD 的 merge-base。
+  // 冻结 base 仍是准入校验与提交范围的底线；这里只影响「哪些文件算节点改的」。
+  const nodeDiffBase = async (cwd, frozenBase) => {
+    try {
+      const root = store.getRun(rootRunId);
+      if (!root.remoteUrl) return frozenBase;
+      const name = String(root.baseBranch || 'main');
+      const ref = 'refs/dag-scope/main';
+      try { await rt.git(rt.project, ['fetch', '-q', root.remoteUrl, `+refs/heads/${name}:${ref}`]); } catch { /* 离线/无凭据时沿用本地已有 ref */ }
+      const mergeBase = String(await rt.git(cwd, ['merge-base', ref, 'HEAD']) ?? '').trim();
+      if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(mergeBase)) return frozenBase;
+      // 分叉点不得早于冻结 base，否则退回冻结 base，保持原有拦截口径。
+      await rt.git(cwd, ['merge-base', '--is-ancestor', frozenBase, mergeBase]);
+      return mergeBase;
+    } catch { return frozenBase; }
+  };
+
   return {
     // 执行层高风险动作门禁：不只靠 UI，须按授权记录逐项判定（显式选中且摘要一致才放行）。
     requireOptionalGrant(action, why = '执行') {
@@ -185,7 +202,11 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       const frozenRootBase = root.publish?.nodes?.[nodeId]?.prepareBase;
       if (frozenRootBase !== base) throw new PublishError(`prepare base 与服务端根 run 冻结值不一致：${base} / ${frozenRootBase}`, 'BASE_MISMATCH');
       if (!baseCommit) throw new PublishError(`冻结基准 commit ${base} 不存在，无法核对本节点提交范围`, 'BASE_REF_MISSING');
-      const files = [...new Set([...uncommittedFiles, ...await committed(worktree, baseCommit)])];
+      // 与冻结 base 比会把「worker 合并进来的 main 自身改动」也算成节点改动：main 改过 .github/ 之后，
+      // 任何合过 main 的分支都会被误判成敏感路径（2026-12-03 session-composer attempt 2 实证）。
+      // 改为与「当前 main 与本分支的分叉点」比，只留节点自己引入的改动；取不到分叉点就退回冻结 base。
+      const diffBase = await nodeDiffBase(worktree, baseCommit);
+      const files = [...new Set([...uncommittedFiles, ...await committed(worktree, diffBase)])];
       const readOnlyDesign = new Set((root.designBaseline?.readOnlyPaths || []).map(normalizeProjectPath));
       const protectedDesign = files.filter(file => readOnlyDesign.has(file));
       if (protectedDesign.length) throw new PublishError(`设计基线/参考产物只读：${protectedDesign.join(', ')}`, 'DESIGN_BASELINE_READONLY');
