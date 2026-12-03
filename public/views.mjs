@@ -256,6 +256,40 @@ export function renderSessionSearchResults(result) {
   return nodes;
 }
 
+// 设计会话产品决策卡（设计稿 ⑨，与 App 同文案）：待决 / 已选定 / 不合格退回三态。
+// design:decision-pick-option 每个选项一颗「选这个」，点选即记录并回写设计会话；选定后只显示结果，不可再改。
+export const DECISION_REJECTED_TEXT = '这张卡不合格，已退回设计会话重写，不会展示给你';
+export function renderDecisionCards(session) {
+  const nodes = [];
+  for (const decision of session?.decisions || []) {
+    const card = el('div', `permission-card decision-card ${decision.status === 'chosen' ? 'chosen' : 'pending'}`);
+    card.dataset.decision = decision.id;
+    card.append(el('strong', 'permission-title', decision.question));
+    if (decision.status === 'chosen' && decision.chosen) {
+      card.append(el('div', 'decision-banner ok', `已选：${decision.chosen.option} · ${decision.chosen.by || '主人'} · ${formatDateTime(decision.chosen.at)}`));
+      nodes.push(card); continue;
+    }
+    card.setAttribute('role', 'alert');
+    if (decision.impact) card.append(el('p', 'permission-reason', decision.impact));
+    const list = el('div', 'decision-options');
+    for (const option of decision.options || []) {
+      const item = el('div', 'decision-option');
+      const body = el('span', 'decision-option-text');
+      body.append(el('b', '', `${option.label}${option.recommended ? '（推荐）' : ''}`), el('span', 'decision-gain', `收益：${option.benefit}`), el('span', 'decision-cost', `代价：${option.cost}`));
+      item.append(body, button('选这个', 'pick-decision', `${session.id}|${decision.id}|${option.label}`, option.recommended ? 'primary' : 'secondary'));
+      list.append(item);
+    }
+    card.append(list);
+    if (decision.reason) card.append(el('p', 'decision-reason', `推荐理由：${decision.reason}`));
+    nodes.push(card);
+  }
+  for (const reject of session?.decisionRejects || []) {
+    const ban = el('div', 'decision-banner bad', DECISION_REJECTED_TEXT); ban.dataset.decisionRejected = reject.id;
+    nodes.push(ban);
+  }
+  return nodes;
+}
+
 // 右侧会话工作区：单张会话卡（沿用 Codex App 会话布局：转录 + 排队芯片 + 输入框 + 操作）。
 export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [] } = {}) {
   const card = el('article', 'run-card session-card');
@@ -283,6 +317,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     actions.append(button('允许一次', 'session-permission', `${session.id}|${request.id}|allow`, 'primary'), button('拒绝', 'session-permission', `${session.id}|${request.id}|reject`, 'danger'));
     ask.append(actions); card.append(ask);
   }
+  card.append(...renderDecisionCards(session));
 
   const closed = ['closing', 'closed'].includes(session.status);
   const log = el('div', 'chat-log');

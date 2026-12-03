@@ -26,6 +26,7 @@ import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { isCloseoutNudge, isCloseoutReport } from './session-closeout.mjs';
 import { originalPromptText } from './session-title.mjs';
+import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
@@ -139,6 +140,7 @@ export function buildDesignPrompt({ project } = {}) {
     '【协作方式】两阶段：规划阶段原生 Plan Mode + 只读沙箱，只读取代码与文档、提问和出方案；主人确认计划后控制台放行（退出 Plan Mode + 工作区可写）。',
     '【产出约定】需求闭合后以约定 JSON 块输出 product-spec（背景、成功标准、非目标、验收命令），控制台据此计算 specDigest；主人确认后再拆解 DAG 与执行范围；放行后立即按 AGENTS.md §10 落盘（PRD/spec/issues 文档 + docs/dag-plans/<plan>.json）并登记 GitHub Epic/issues，两项完成才算交付。',
     PRD_GUIDE_PROMPT,
+    '【产品决策卡】需要主人做产品取舍时不要用一段文字提问：在回复里输出 ```json 代码块 {"decisions":[{"id","question","impact","options":[{"label","benefit","cost"}],"recommendation","recommendationReason"}]}，控制台据此在会话内出决策卡（网页与 App 一致）。question 是一句完整的决策问题，impact 写不决定的后果；至少两个选项，每个写收益与代价（含金钱、时间或风险）；recommendation 必须是某个选项的 label，并写推荐理由；全部用产品语言。不合格的卡会被退回让你重写、不展示给主人。主人点卡或在会话里口头选定后，你会收到【决策卡已选定】或【决策已记录】，把该条 decision 的 chosen 写为所选，之后不得再改；还有未决的决策卡期间不替主人选、不进入拆解。',
     ARTIFACT_OUTPUT_PROMPT,
     '【设计稿门禁·落盘契约】计划含任何界面改动（新增/改动页面、布局、交互、视觉状态，或节点写范围命中 public/、mobile/app/www/、html/css/jsx/tsx/vue/svelte 及 App 入口、components/pages/views/layouts/hooks/contexts/client/frontend/web 目录的 js/ts）时，docs/dag-plans/<plan>.json 必须带 design 块：design.manifestPath 指向设计清单（design-manifest.json，含 surfaces/verifier/产物 hash），design.approvalPath 指向一次批准记录；每个 UI 节点另需 contract.design（surfaceIds 等归属）。纯后端/纯逻辑计划不写 design 块。服务端在「读取计划与预检」与「新建 DAG」时强制校验：UI 计划缺 design 块按 DESIGN_BASELINE_MISSING 拒绝且不创建 run，UI 节点漏 contract.design 按 DESIGN_CONTRACT_MISSING 拒绝——所以落盘前先自查这两项，不要让主人等到预检才被发现。',
     '【边界】本会话只做规划与设计：不执行实现、不触碰部署、不修改真实调度规则；实现由后续事件链按授权快照派发。',
@@ -286,8 +288,11 @@ function toPublicSession(record) {
     turnStartedAt: ['running', 'unknown'].includes(record.status) ? record.turnStartedAt || null : record.status === 'initializing' ? record.createdAt : null,
     activity: record.status === 'running' ? record.activity || '' : '',
     pendingPermissions: [...(record.pendingPermissions?.values() || [])].map(item => ({ id: item.id, toolKind: item.toolKind, title: item.title, command: item.command, paths: item.paths, reason: item.reason, at: item.at })),
-    queuedCount: (record.queue || []).length,
-    queued: (record.queue || []).map(item => ({ id: item.id, text: item.text, at: item.at })),
+    // 设计会话产品决策卡（设计稿 ⑨）：合格卡（待决/已选定）与退回记录（只有编号与原因，不展示卡片内容）。
+    ...(() => { const view = publicDecisions(record.decisions); return { decisions: view.decisions, decisionRejects: view.rejected }; })(),
+    // 控制台代发的轮次（决策回写/退回重写）不算主人的排队消息，不展示、不可编辑。
+    queuedCount: (record.queue || []).filter(item => !item.system).length,
+    queued: (record.queue || []).filter(item => !item.system).map(item => ({ id: item.id, text: item.text, at: item.at })),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
@@ -641,8 +646,12 @@ export class SchedulingSessionManager {
       workerSession: Boolean(workerLaunch),
       workerParent: workerLaunch ? workerParent : null,
       workerProcessGroup,
+      // 决策卡状态只属于设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
+      decisions: sessionKind === 'design' ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
     };
     this.sessions.set(record.id, record);
+    // 续跑接上的决策卡立刻写到新会话名下：下一次续跑读的是本会话的旁车，不能等到出新卡或选定才落盘。
+    if (record.decisions && continuedFrom) this.#saveDecisions(record);
     child.stderr.on('data', chunk => {
       stderrTail = (stderrTail + chunk.toString()).slice(-4096);
       // stdout and stderr can drain in either order during process exit.
@@ -1034,6 +1043,17 @@ ${manifest}`;
     if ((record.kind || 'scheduling') === 'design' && raw.startsWith('/')) {
       throw new SchedulingSessionError('设计会话不接受斜杠命令（防止切换模式），请用自然语言描述需求', { status: 400 });
     }
+    // design:decision-pick-by-word 口头回答：主人在会话里直接说选哪个，等同点卡；记录后把说明附在这条消息后面回写。
+    if ((record.kind || 'scheduling') === 'design' && !interrupt && raw) {
+      const chosen = [];
+      for (const pick of matchSpokenChoices(record.decisions, raw)) {
+        try { chosen.push(pickOption(record.decisions, pick.id, pick.option, { by: '主人', source: 'word', now: this.now })); } catch { /* 已选定或已撤下：按普通消息处理 */ }
+      }
+      if (chosen.length) {
+        this.#saveDecisions(record);
+        enriched = `${enriched}\n\n${spokenNote(chosen)}`;
+      }
+    }
     if (record.hub) {
       if (record.hubSending) throw new SchedulingSessionError('上一条消息正在发送，请稍后重试', { status: 409 });
       record.hubSending = true;
@@ -1104,7 +1124,7 @@ ${manifest}`;
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     if (['closing', 'closed'].includes(record.status)) throw new SchedulingSessionError('会话已关闭，请开启新会话', { status: 409 });
-    record.queue = [];
+    record.queue = record.queue.filter(item => item.system);
     record.updatedAt = this.now().toISOString();
     return toPublicSession(record);
   }
@@ -1203,6 +1223,37 @@ ${manifest}`;
     return this.send(target.id, text);
   }
 
+  // design:decision-writeback 点卡选定：记录所选、选择人、时间并回写设计会话；选后不可再改。
+  async pickDecision(id, decisionId, option, { by = '主人', source = 'web' } = {}) {
+    const record = this.sessions.get(String(id || ''));
+    if (!record) throw new SchedulingSessionError('会话不存在（已关闭的会话请先在已归档列表继续）', { status: 404 });
+    if ((record.kind || 'scheduling') !== 'design' || !record.decisions) throw new SchedulingSessionError('只有设计会话有产品决策卡', { status: 400 });
+    if (['closing', 'closed'].includes(record.status)) throw new SchedulingSessionError('会话已关闭，请在已归档列表继续该会话后再选', { status: 409 });
+    // 异常会话发不出回写：先拒绝，避免记下一个设计会话永远收不到的选定。
+    if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，选择没有记录；请关闭后在已归档列表继续该会话再选', { status: 409 });
+    let card;
+    try { card = pickOption(record.decisions, decisionId, option, { by, source, now: this.now }); }
+    catch (error) { throw error instanceof DecisionCardError ? new SchedulingSessionError(error.message, { status: error.status }) : error; }
+    record.updatedAt = this.now().toISOString();
+    this.#saveDecisions(record);
+    this.#sendSystemTurn(record, writebackText(card));
+    this.#persist(record);
+    return toPublicSession(record);
+  }
+
+  // 控制台替会话发的一轮（决策回写、不合格卡退回）：不进主人转录；会话忙时排在队首，本轮结束后发出。
+  #sendSystemTurn(record, text) {
+    if (record.closed || record.status === 'error') return;
+    if (record.status === 'idle') { this.#runTurn(record, text); return; }
+    record.queue.unshift({ id: randomUUID(), text, at: this.now().toISOString(), system: true });
+  }
+
+  #saveDecisions(record) {
+    if (!record.decisions || !this.archive?.root) return;
+    try { writeDecisionState(this.archive.root, record.id, record.decisions); }
+    catch { console.error('[decision-card] 决策卡状态写入失败，仅保留在内存'); }
+  }
+
   // 主人确认计划后放行设计会话落盘：退出 Plan Mode + 工作区可写，权限裁定切到普通会话矩阵（限本仓库工作区）。
   // 依据 AGENTS.md §10：确认即授权，不得二次停等；会话关闭后无法在内存放行，需继续会话（planApproved 随存档恢复）。
   async approvePlan(id) {
@@ -1210,6 +1261,9 @@ ${manifest}`;
     if (!record) throw new SchedulingSessionError('会话不存在（已关闭的会话请先在已归档列表继续）', { status: 404 });
     if ((record.kind || 'scheduling') !== 'design') throw new SchedulingSessionError('只有设计会话需要放行落盘', { status: 400 });
     if (record.planApproved) return toPublicSession(record);
+    // 未决期间不进入拆解：还有待主人决定的决策卡时拒绝放行。
+    const undecided = pendingDecisions(record.decisions);
+    if (undecided.length) throw new SchedulingSessionError(`还有 ${undecided.length} 张决策卡待你决定（${undecided.map(card => card.question).join('；')}），选定后再放行`, { status: 409 });
     if (record.closed || !record.connection || !record.sessionId) throw new SchedulingSessionError('会话已关闭，无法放行；请在已归档列表继续该会话', { status: 409 });
     try {
       // Finish any plan-mode recheck before switching to the approved default mode.
@@ -1630,6 +1684,12 @@ ${manifest}`;
         record.status = 'idle';
         record.stopReason = error ? 'interrupted' : stopReason;
         if (reply && !interrupted) this.#pushReply(record, reply);
+        // 设计会话回复里的 decisions[]：合格的出卡，不合格的退回设计会话重写（不展示）。
+        if (reply && !interrupted && record.decisions) {
+          const { added, rejects } = ingestReply(record.decisions, reply, { now: this.now });
+          if (added.length || rejects.length) this.#saveDecisions(record);
+          if (rejects.length) record.queue.unshift({ id: randomUUID(), text: rejectText(rejects), at: this.now().toISOString(), system: true });
+        }
       }
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
@@ -1650,7 +1710,7 @@ ${manifest}`;
     // 队列项恒为对象（null 纯打断标记随"打断=纯停止"语义已退役，不再入队）
     while (record.status === 'idle' && record.queue.length) {
       const next = record.queue.shift();
-      this.#pushMessage(record, 'user', next.text);
+      if (!next.system) this.#pushMessage(record, 'user', next.text);
       this.#runTurn(record, next.text);
       break;
     }
