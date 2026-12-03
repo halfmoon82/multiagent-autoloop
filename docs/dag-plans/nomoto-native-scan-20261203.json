@@ -8,7 +8,7 @@
    "depends_on": [],
    "integration_after": [],
    "parallel_group": null,
-   "status": "planned",
+   "status": "done",
    "complexity": "heavy",
    "contract": {
     "input": "主人 2026-12-03 确认：成熟原生扫码组件，相机 + 相册，共用严格绑定解析，图片仅本机处理，保留手工粘贴。",
@@ -25,7 +25,13 @@
      "src/server.mjs",
      ".github/workflows/ci.yml"
     ]
-   }
+   },
+   "issue": 554,
+   "pr": 558,
+   "mergeCommit": "96041557596ac20804a1c3e3581b2604ce4969f2"
   }
- ]
+ ],
+ "status": "source-complete",
+ "epic": 553,
+ "deviceAcceptanceIssue": 546
 }
