@@ -15,7 +15,7 @@ import {
   pendingLedgerPrFor, readRemoteLedgerEntries, repoScope,
   closeoutItemId, createSessionCloseoutScanner, refreshOriginMain, decideCloseoutAction, isCloseoutNudge, isCloseoutReport, trackSessionTransitions,
 } from '../src/session-closeout.mjs';
-import { STALL_EVENT_GRACE_MS, STALL_GRACE_MS, detectStall } from '../src/closeout-stall.mjs';
+import { STALL_EVENT_GRACE_MS, STALL_GRACE_MS, detectStall, replyBody } from '../src/closeout-stall.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { HubSchedulingSessionAdapter } from '../src/hub-scheduling-session.mjs';
 import { buildSessionReplyNotification } from '../mobile/src/features/notifications/contract.mjs';
@@ -629,4 +629,10 @@ test('refreshOriginMain：fetch 成功返回 true，失败（离线/无远端）
   const { project } = makeRepo();
   assert.equal(await refreshOriginMain({ cwd: project }), true);
   assert.equal(await refreshOriginMain({ cwd: project, git: async () => { throw new Error('offline'); } }), false);
+});
+
+test('回复正文：元信息行剥干净，嵌套/拼接出的注释起止符不残留（CodeQL 多字符清理告警回归）', () => {
+  assert.equal(replyBody('正文。\n<!-- johari:v1 mode=light -->\n[沉淀检查] candidates=0'), '正文。');
+  assert.equal(replyBody('a<!<!-- x -->-- b'), 'a b');
+  assert.doesNotMatch(replyBody('x <!<!<!-- y -->-->-- z'), /<!--|-->/);
 });

@@ -46,9 +46,16 @@ const WAIT_EVENT = /(等待|通知|会收到|唤醒|回调|到了再|到了我|�
 const sha = text => createHash('sha256').update(String(text)).digest('hex').slice(0, 16);
 const clip = (text, max) => { const value = String(text ?? ''); return value.length > max ? `…${value.slice(-(max - 1))}` : value; };
 
-/** 去掉元信息行后的回复正文。 */
+/** 去掉元信息行后的回复正文。反复剥离直到稳定：一次替换后可能拼出新的 `<!--`（如 `<!<!-- x -->--`），
+ *  最后再清掉残留的注释起止符，结果里不留 HTML 注释片段。 */
 export function replyBody(text) {
-  return String(text ?? '').replace(META, '').trim();
+  let current = String(text ?? '');
+  for (let i = 0; i < 10; i += 1) {
+    const next = current.replace(META, '');
+    if (next === current) break;
+    current = next;
+  }
+  return current.replace(/<!--|-->/g, '').trim();
 }
 
 /**
