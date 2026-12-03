@@ -101,3 +101,10 @@
 - `npm run test:browser`：10 组全部 PASS。
 - 9 个设计面结论与 attempt 3 相同：9/9 通过。
 - 放行条件：有人合并一个把第 135 行断言改到 `[data-overview-cost]` 的 PR。本节点只读，不替节点返工；在此之前重派本节点结论不会变。
+
+## 整合复审（integration-review generation 2 attempt 1，2026-12-04，main 02a430a）
+结论：**仍拦截**，与 attempt 3、4 相同。main 仍是 02a430a，没有新的修复 PR；本分支除本文件外与 main 无差异。
+- `npm test`（`env -i HOME PATH`）：2898 项，2895 通过，1 失败，2 跳过；失败项仍是 `test/mobile-ui-core.browser.test.mjs:135` 等待已删除的 `[data-core-section="usage"]`。
+- `npm run test:browser`：10 组全部 PASS。
+- 9/9 设计面通过，结论不变。
+- 本节点写范围只有本文件，不能改测试。再次重派不会改变结论；需要另开一个把第 135 行断言改为 `[data-overview-cost]` 的修复 PR 并合并，之后重派本节点即可放行。
