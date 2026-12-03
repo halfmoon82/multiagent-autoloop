@@ -11,25 +11,32 @@
    lsof -a -p "$PID" -d cwd -Fn | sed -n 's/^n/cwd=/p'      # 须为主 checkout / 上游 app 目录，不是 .worktrees
    ps -o pid,lstart,command -p "$PID"                         # 命令行须是预期的 node 与 start.mjs 绝对路径
    ```
-2. **活跃 run 门禁**：有 worker/调度/DAG 会话在途时**不重启其依赖的服务**——运行中的 worker-owned Hub 中途重启会打断在途会话；官方 updater 也可能在更新后立即重启，所以**更新命令之前**就要过门禁。确认零活跃会话后再动；等不到就另约窗口，不硬停。
+2. **活跃工作门禁（两个来源都要读，读不到就等）**：Hub 的 run 与控制台本机会话（普通/设计会话）是两套状态，只读其一会漏掉另一边。运行中的 worker-owned Hub 或控制台会话中途重启会被打断；官方 updater 也可能在更新后立即重启，所以**更新命令之前**就要过门禁。用随技能分发的只读脚本 [check-idle.mjs](check-idle.mjs)，它同时读 `/api/state` 与 `/api/scheduling-sessions`；任一来源读不到、返回非预期形状或出现未知状态都判「不空闲」。
    ```bash
-   curl -s --max-time 10 "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/state" > "$BK/state-before.json"   # $BK 见 §1
-   agent-autoloop status                                      # 在途 run/会话数须为 0；有则本次只做备份与只读检查
+   BK="$AGENT_AUTOLOOP_HOME/backups/upgrade-$(date +%Y%m%d-%H%M%S)"   # 先定义；目录由 §1 的官方备份命令创建，这里不 mkdir、不重定向进它
+   node "$AGENT_AUTOLOOP_HOME/app/docs/install/skills/configuring-runtime/check-idle.mjs" --console-url "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT"
    ```
+   退出码 `0` = 两源都明确空闲；`3` = 有在途 run/会话；`4` = 无法确认。**只有 `0` 才能继续**，`3`/`4` 都是「等」：本次只做备份与只读检查，另约窗口，不硬停。`agent-autoloop status` 可作人工补充，不替代脚本。零活跃只说明此刻，不保证之后不会有新派发：**更新命令前、服务切换前、崩溃恢复演练前各重跑一次**，每次都以 `0` 为准。
 3. **回滚点**：§1 备份完成后才有回滚点；没有备份不动刀。
 4. **命令纪律**：脱离交互 shell 的链路（launchd、systemd、cron）一律写绝对路径（先 `which node` 取值），脚本首步 `command -v` 预检并 fail-loud 写日志；执行后由存活会话核查结果日志，不默认成功。
 
 ## 1. 备份
 
-先用上游官方备份命令（以当前上游文档为准）保存 `hub.db`、`master.key`、`config.json`、`rules.json`，再手工补存平台与插件状态（目录与文件按实际存在为准，缺的跳过）：
+上游官方备份命令是 `agent-autoloop backup [目录]`（读自已安装上游的 `agent-autoloop help` 与其 `cli/backup.ts`；以安装版本的当前帮助为准，先跑 `agent-autoloop help` 核对）。它**不产出压缩包，不需要解压**：把 `hub.db`（SQLite 在线页拷贝）、`master.key`、`config.json`、`rules.json`、`secrets.env`（存在才拷）直接写进给定目录；目录必须不存在或为空，否则报错，所以要先备份、再补存手工文件。不填目录时默认放 `~/.agent-autoloop/backups/<时间戳>`。备份时 Hub 可以在跑，恢复（`agent-autoloop restore <目录>`）才要求先停 Hub。本文不执行真实备份。
 
 ```bash
-BK="$AGENT_AUTOLOOP_HOME/backups/upgrade-$(date +%Y%m%d-%H%M%S)"; umask 077; mkdir -p "$BK"
-for f in config.json rules.json platform-models.json detour-policy.json; do [ -e "$AGENT_AUTOLOOP_HOME/$f" ] && cp -p "$AGENT_AUTOLOOP_HOME/$f" "$BK/"; done
+# BK 沿用 §0.2 定义的值；官方命令负责创建它（私有 0700）
+agent-autoloop backup "$BK"                                        # 输出 hub.db master.key config.json rules.json（及 secrets.env）
+# 官方备份之后再手工补存平台与插件状态（目录与文件按实际存在为准，缺的跳过）
+for f in platform-models.json detour-policy.json; do [ -e "$AGENT_AUTOLOOP_HOME/$f" ] && cp -p "$AGENT_AUTOLOOP_HOME/$f" "$BK/"; done
 for d in plugins acp-runtime-validation; do [ -e "$AGENT_AUTOLOOP_HOME/$d" ] && cp -Rp "$AGENT_AUTOLOOP_HOME/$d" "$BK/"; done
 git -C "$AGENT_AUTOLOOP_HOME/app" rev-parse HEAD > "$BK/app-commit.txt"      # 代码回滚目标
-sqlite3 "$BK/hub.db" "PRAGMA quick_check;"                                    # 官方备份产出的 db，须输出 ok
+# 先确认文件真实存在且非空，再校验：对不存在的路径 sqlite3 会新建一个空库并返回 ok，那是假通过
+[ -s "$BK/hub.db" ] && [ -s "$BK/master.key" ] || { echo "备份不完整：hub.db 或 master.key 缺失/为空，停止"; exit 1; }
+sqlite3 -readonly "$BK/hub.db" "PRAGMA quick_check; SELECT COUNT(*) FROM sqlite_master WHERE type='table';"   # 第一行须为 ok，第二行（表数）须大于 0
 ```
+
+备份目录含密钥，保持私有，不进仓库、聊天或日志。`restore` 本身也会拒绝缺 `hub.db`/`master.key`、密钥格式损坏或零表的目录。
 
 ## 2. 内核升级
 
@@ -46,7 +53,7 @@ git -C "$APP" checkout <最新tag>
 
 - **回滚**：`git -C "$APP" checkout "$OLD"` → 重跑 `npm run test:quick` → 恢复服务并如实汇报；数据库回滚须先停 Hub（过 §0 门禁），再用 `$BK` 里的备份文件覆盖，不用静默降级冒充成功。
 - 若上游提供官方 updater 命令，同样先过 §0.2 再执行（它可能立即重启服务）；否则按上面手工 checkout。
-- 重启中台服务（再次确认零活跃会话；macOS：`launchctl kickstart -k "gui/$(id -u)/<服务 Label>"`，Linux：`systemctl --user restart <服务名>`）。
+- 重启中台服务（再跑一次 §0.2 的 check-idle.mjs，须退出 0；macOS：`launchctl kickstart -k "gui/$(id -u)/<服务 Label>"`，Linux：`systemctl --user restart <服务名>`）。
 6. **升级后验证**：`agent-autoloop status` 在线；`node scripts/doctor.mjs --phase local` 退出码 0；`config.json`、`platform-models.json`、`detour-policy.json` 与备份逐字节一致（预期不变）；用户角色、三档、规则与项目根保持。CLI 升级使旧 `recent-success` 证明失效——按 SKILL.md 证据阶梯第 5 层对精确模型重做最小实跑（须有推理授权），过期状态只写「待重新验证」，不沿用旧绿灯。
 
 ## 3. 控制台登录自启（launchd / systemd）
@@ -73,13 +80,13 @@ plutil -lint "$AGENT_AUTOLOOP_HOME/staging/com.agent-autoloop.console.plist"
 **安装/切换**（用户确认后在维护窗口执行；每步给出实际输出）：
 
 ```bash
-# 0) §0 门禁：监听 PID/cwd 已确认，零活跃会话，§1 备份已完成
+# 0) §0 门禁：监听 PID/cwd 已确认，check-idle.mjs 刚刚重跑且退出 0，§1 备份已完成
 # 1) 停旧进程（仅确认属于本控制台的 PID）：kill -TERM "$PID"，再次 lsof 确认端口空闲
 # 2) 放入并拉起
 cp "$AGENT_AUTOLOOP_HOME/staging/com.agent-autoloop.console.plist" "$HOME/Library/LaunchAgents/" && launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.agent-autoloop.console.plist"
 #    Linux：cp 到 ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now agent-autoloop-console
 # 3) 唯一监听与 cwd（同 §0.1）；curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$PORT/api/state"  → 200
-# 4) 受控恢复演练：kill -KILL "$(lsof -nP -iTCP:$PORT -sTCP:LISTEN -t | head -1)"；等监管自动拉起（不用 kickstart）后重做第 3 步，PID 应已变化
+# 4) 受控恢复演练（演练前再跑一次 check-idle.mjs，须退出 0；演练会杀掉控制台进程，打断其会话）：kill -KILL "$(lsof -nP -iTCP:$PORT -sTCP:LISTEN -t | head -1)"；等监管自动拉起（不用 kickstart）后重做第 3 步，PID 应已变化
 # 5) 日志：tail -n 20 "$AGENT_AUTOLOOP_HOME/logs/console.log" 无启动错误；Linux 另看 journalctl --user -u agent-autoloop-console -n 20
 # 回退：launchctl bootout "gui/$(id -u)/com.agent-autoloop.console"（Linux：systemctl --user disable --now ...），恢复原启动方式
 ```

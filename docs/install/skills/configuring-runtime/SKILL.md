@@ -37,7 +37,8 @@ description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude
 | `@workbuddy/cli-vnext` | `workbuddy` | API/OAuth CLI | 否，不是编码 CLI，不登记为 `codebuddy` |
 | `@tencent-ai/codebuddy-code` | `codebuddy` | 编码 CLI | **是**：配置目录 id `codebuddy`（`selectedPlatforms`），rules 登记执行者稳定 id 常为 `workbuddy`；命令 `codebuddy --acp` |
 
-- 编码 CLI 安装：`npm install -g @tencent-ai/codebuddy-code`；安装与登录先读当前官方文档（[Playbook 1.1a](../../playbook.md) 的链接），不从旧记录复制命令。
+- 编码 CLI 安装：`npm install -g @tencent-ai/codebuddy-code`；官方文档入口：[产品主页与文档](https://cnb.cool/codebuddy/codebuddy-code)（随包 README 所列）与 [Playbook 1.1a](../../playbook.md) 的链接。
+- **`codebuddy` 的交互登录入口**（据已安装 2.188.1 的 `codebuddy --help` 与随包 CHANGELOG）：它没有 `auth`/`login` 子命令；不带 `-p` 直接运行 `codebuddy` 进入交互会话，在会话里用斜杠命令 `/login` 登录（CHANGELOG 记载 `/login` 在设置了 `CODEBUDDY_API_KEY` 或 `CODEBUDDY_AUTH_TOKEN` 时会提示冲突，须由本人按提示处理）。这一步必须由本人在自己的终端完成，Agent 不代登录、不读取或转写凭据。登录是否生效没有已核实的非交互核验命令，记「需本人核实登录」。桌面版 WorkBuddy 登录与 `workbuddy`（API/OAuth）登录都不能代替它。该入口来自已安装版本的帮助与随包文档，不是本技能的实机登录验收；版本变化后以当前 `--help` 与官方文档为准。
 - **一次安装或登录只对这一个 CLI 客户端生效**：桌面版、`workbuddy`、`codebuddy` 的登录态互相独立；一个过期不推断其他也过期，逐个用该 CLI 自己的方式核实。诊断登录问题时，过期 OAuth 状态的处理是走该 CLI 官方流程拿**新的登录入口**，不是让用户翻找旧凭据。
 - 不把 `workbuddy` 可执行文件登记为 `codebuddy`、不对它套用 `--acp`/`--permission-mode` 假设，除非当前官方文档加 ACP 握手实证支持。
 
@@ -53,23 +54,21 @@ description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude
 | 6 真实任务验收 | 最小且获推理授权的真实任务 | 文件编辑、测试、权限回调（批准/拒绝）全链路；优先用户真实维护/开发任务，不做反复无谓 smoke |
 
 - 多档共用同一有权限模型时，一份共享 `recent-success` 只覆盖该共享模型，**不等于逐档独立验证过**；报告时如实写共享口径。
-- 探查进程必须带超时与进程组清理（SIGTERM → 短等 → SIGKILL），不留会话进程常驻。
+- 探查进程必须带超时与进程组清理（SIGTERM → 短等 → SIGKILL），不留会话进程常驻。本仓库已有的有界实现是 `src/acp-probe.mjs`（`probeAcpMetadata`/`probeClaudeModels`，经 `scripts/probe-acp.mjs` 在独立进程组内执行），不依赖 `timeout`/`pgrep`（macOS 默认没有）。
 
 ## 精确模型 ID：发现命令
 
-- 每步检查点与重入断点：`node scripts/doctor.mjs --phase local --json`（只读，可反复跑）。
 先走控制台已有的有界目录接口（内部带超时与进程清理，不发推理提示词）：`curl -s --max-time 60 "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models"`，每个平台的 `models`/`modelOptions`、`authStatus`、`adapterKind`、`evidence` 即第 2–4 层证据。控制台未起时才直接探查，且必须给进程设上限并清理子进程：
 
 | 平台 | 认证核验（只读、不发提示词） | 精确模型发现 |
 | --- | --- | --- |
 | Codex | `codex login status` | 本机 `~/.codex/models.json` 清单（接口读取同源） |
-| Claude Code | `claude auth status`（默认 JSON） | `timeout 60 node scripts/probe-claude-models.mjs "$(command -v claude)"` 取 SDK `supportedModels()` 的 `resolvedModel`；脚本已关闭会话并释放输入，外面仍套 `timeout`，超时后用 `pgrep -f probe-claude-models` 核查无残留。不从 `sonnet`/`opus` 别名、标签或二进制字符串推映射 |
+| Claude Code | `claude auth status`（默认 JSON） | `node docs/install/skills/configuring-runtime/probe-claude.mjs "$(command -v claude)"` 取 SDK `supportedModels()` 的 `resolvedModel`；它走 `probeClaudeModels`，超时后对进程组先 SIGTERM、再 SIGKILL，无需 `timeout`/`pgrep`；探不到时输出 `{"sdkModels":null}` 并退出 1（映射写「未知」）。不从 `sonnet`/`opus` 别名、标签或二进制字符串推映射 |
 | WorkBuddy/CodeBuddy（`codebuddy`） | 当前 `codebuddy --help` 没有 auth 子命令：无已核实的非交互核验，写「需本人核实登录」；ACP `initialize` 成功不证明已登录 | ACP `configOptions` / `session/new` 元数据，经 `scripts/probe-acp.mjs`（stdin 传 `{"command":["<codebuddy绝对路径>","--acp"],"metadata":true,"timeoutMs":5000}`，自带超时与进程组清理）或上面的接口 |
 | Gemini / OpenCode / Qwen | 本控制台尚无会话适配（目录 `adapter: none`）：只做第 1 层，认证与模型写「未知」，不编造命令 | 先读该 CLI 当前 `--help` 与官方文档 |
 
 - 每步检查点与重入断点：`node scripts/doctor.mjs --phase local --json`（只读，可反复跑）。
 - 登记与用途变更走 `node scripts/configure-workbuddy.mjs`（先 `--dry-run` 预览，状态锁内原子替换，保留其他执行者）；它不改模型，改模型见下节。
-- 版本差异与未知状态如实保留：CLI 命令随版本可能变化，未知写未知，不编造。
 - 版本差异与未知状态如实保留：CLI 命令随版本可能变化，未知写未知，不编造。
 
 ## 配置一致性（六处咬合才算配置完）
@@ -83,7 +82,7 @@ description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude
 | 会话平台与档位 | 会话可开的可写平台且配齐三档；设计/普通各选一个平台+档位 | 管理后台保存校验 |
 | `projectRoots` | 仅用户明确确认的 Git 根；重启后仍生效 | doctor `project-roots` + `GET /api/projects`（重启后复核一致） |
 
-**基础默认被账号限制时的改法**：`defaultModelOf` 的优先级是登记命令里的 `--model` > agent `model` 字段 > `~/.codebuddy/settings.json`，所以只改 settings.json 压不过登记里已有的 `--model`；而 `configure-workbuddy.mjs` 不接受 `--model`，现有受支持的 API 也没有改基础命令模型的入口。用随技能分发的 [set-base-model.mjs](set-base-model.mjs) 一次改两处：登记命令的 `--model` 与 `config.json.selectedPlatforms[].model`。脚本在状态锁内执行，先过 `agent-autoloop check`，写前备份 `rules.json`/`config.json`（`.bak-<时间>-base-model`），保留文件权限，失败还原，不读不打印任何密钥。`<id>` 取当前账号已实测可调用的精确 ID：
+**基础默认被账号限制时的改法**：`defaultModelOf` 的优先级是登记命令里的 `--model` > agent `model` 字段 > `~/.codebuddy/settings.json`，所以只改 settings.json 压不过登记里已有的 `--model`；而 `configure-workbuddy.mjs` 不接受 `--model`，现有受支持的 API 也没有改基础命令模型的入口。用随技能分发的 [set-base-model.mjs](set-base-model.mjs) 一次改两处：登记命令的 `--model` 与 `config.json.selectedPlatforms[].model`。脚本在状态锁内执行，先过 `agent-autoloop check`，写前备份 `rules.json`/`config.json`（`.bak-<时间>-base-model`），保留文件权限，不读不打印任何密钥（JSON 解析失败也只报文件名）。两个文件无法一次原子替换，所以脚本先写事务日志 `.base-model-txn.json`（只含文件名与哈希）：进程在两次 rename 之间被杀后，再次 `--apply` 会在锁内用日志前滚到同一模型；若两处文件在中断后被别人改过，则拒绝覆盖并保留日志与备份，交人工处理。被杀进程留下的状态锁约 60 秒后过期回收，重入会等待它。预览遇到未完成事务只报告不写。`<id>` 取当前账号已实测可调用的精确 ID：
 
 ```bash
 node docs/install/skills/configuring-runtime/set-base-model.mjs --root "$AGENT_AUTOLOOP_HOME" --agent <执行者id，常为 workbuddy> --model <精确模型ID>          # 预览
