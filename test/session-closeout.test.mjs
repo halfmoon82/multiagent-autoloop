@@ -13,7 +13,7 @@ import {
   CHECK_WINDOW_MS, CLOSEOUT_MARKER, CLOSEOUT_REPORT_MARKER, MAX_MESSAGE_CHARS, MAX_NUDGES, NUDGE_FILE, RENUDGE_INTERVAL_MS,
   buildCloseoutMessage, buildEscalationEvent, checkLedgerGaps, checkMergedWorktrees, checkUnpushedCommits,
   pendingLedgerPrFor, readRemoteLedgerEntries, repoScope,
-  closeoutItemId, createSessionCloseoutScanner, decideCloseoutAction, isCloseoutNudge, isCloseoutReport, trackSessionTransitions,
+  closeoutItemId, createSessionCloseoutScanner, refreshOriginMain, decideCloseoutAction, isCloseoutNudge, isCloseoutReport, trackSessionTransitions,
 } from '../src/session-closeout.mjs';
 import { STALL_EVENT_GRACE_MS, STALL_GRACE_MS, detectStall } from '../src/closeout-stall.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
@@ -600,4 +600,33 @@ test('扫描：停摆会话被唤醒一次；同一次停顿不重复催；会�
   assert.deepEqual(r.escalated, [], '停摆不升级主人卡片');
   f.setSessions([stalled('下一步：我再查一遍台账。')]); f.clock.t += 5 * 60_000; await f.scanner.scan();
   assert.equal(f.sent.length, 2, '新的停顿是新事项');
+});
+
+test('太监检测（审阅 P2 回归）：已完成/否定/无事可做/交给主人的收尾句式不算承诺', () => {
+  const now = LATER(60);
+  for (const text of [
+    '审阅通过后我已完成合并，结论如上。',
+    '完成后我检查了一遍，没问题。',
+    '已完成。我先跑了全量测试再提交，23 项全过。',
+    '接下来我不会再改动任何文件。',
+    '全部完成。下一步：无。',
+    '已完成。接下来：无需处理。',
+    '已合并。部署须主人放行（X8）。下一步：主人放行后我来部署。',
+    '我约了一次复查，看三个节点是否推进。',
+  ]) assert.equal(detectStall(stallView(text), { now }), null, text);
+  for (const text of ['接下来我先读占位逻辑，然后合并 PR。', '下一步：先查占位状态再合并。', '我现在写入 P3 到 PR 描述，然后合并。']) {
+    assert.ok(detectStall(stallView(text), { now }), text);
+  }
+});
+
+test('太监检测：出错/中断的会话不催（等人工处理，不是忘了继续）', () => {
+  for (const status of ['error', 'interrupted', 'failed']) {
+    assert.equal(detectStall(stallView('接下来我先读占位逻辑，然后合并 PR。', { status }), { now: LATER(60) }), null, status);
+  }
+});
+
+test('refreshOriginMain：fetch 成功返回 true，失败（离线/无远端）返回 false 而不抛', async () => {
+  const { project } = makeRepo();
+  assert.equal(await refreshOriginMain({ cwd: project }), true);
+  assert.equal(await refreshOriginMain({ cwd: project, git: async () => { throw new Error('offline'); } }), false);
 });
