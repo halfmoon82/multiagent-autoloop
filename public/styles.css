@@ -264,3 +264,4 @@ form.session-message .button{white-space:nowrap}
 .project-create-busy{margin-right:auto;color:var(--muted);font-size:12px}
 .project-create-busy[hidden]{display:none}
 @media(max-width:800px){.project-create-entry{width:28px;height:28px;flex:none}.header-actions{gap:5px}.project-filter select{max-width:92px}}
+.resume-platform{min-height:38px;max-width:260px}

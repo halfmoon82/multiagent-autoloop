@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { SessionArchive, ArchiveError, CONTINUATION_TURNS } from '../src/session-archive.mjs';
+import { SessionArchive, ArchiveError, CONTINUATION_TURNS, resumeArchivedSession } from '../src/session-archive.mjs';
 
 const root = () => mkdtempSync(path.join(tmpdir(), 'archive-home-'));
 
@@ -97,4 +97,43 @@ test('continuation prompt carries the last turns and a resume instruction', asyn
   assert.match(prompt, /先简要汇报上次中断时的状态/);
   assert.ok(!prompt.includes('消息0') && !prompt.includes('消息3'), 'older turns are left out');
   assert.ok(prompt.includes('消息4') && prompt.includes('消息13'), `the last ${CONTINUATION_TURNS} turns are included`);
+});
+
+// design:resume-platform-dropdown / design:resume-no-fallback
+const resumeFixture = async () => {
+  const home = root();
+  const archive = new SessionArchive(home);
+  const id = 'abababab-0000-0000-0000-000000000001';
+  await archive.save({ id, kind: 'design', project: '/p/demo', agent: 'Codex ACP', platform: 'old-platform', prompt: '首轮', messages: [{ role: 'user', text: '继续', at: '2026-11-15T01:00:00Z' }], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', closedAt: null, endStatus: 'interrupted' });
+  const starts = [];
+  const manager = { archive, async start(options) { starts.push(options); if (options.platform === 'dead') { const e = new Error('所选平台 ACP 握手失败，未启动会话'); e.status = 502; throw e; } return { id: 'new-session' }; } };
+  return { id, starts, manager };
+};
+
+test('resume: 默认平台 = 管理后台平台，不带旧存档平台', async () => {
+  const { id, starts, manager } = await resumeFixture();
+  const result = await resumeArchivedSession(manager, id, { tieringEnabled: true });
+  assert.equal(result.id, 'new-session');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].platform, null, '不回退存档里的旧平台');
+  assert.equal(starts[0].continuedFrom, id);
+});
+
+test('resume: 分档未开启且没选平台 → 提示并且不创建会话', async () => {
+  const { id, starts, manager } = await resumeFixture();
+  await assert.rejects(() => resumeArchivedSession(manager, id, { tieringEnabled: false }), /管理后台未开启平台分档，请先开启/);
+  assert.equal(starts.length, 0);
+});
+
+test('resume: 显式改选以选的为准，即使分档未开启', async () => {
+  const { id, starts, manager } = await resumeFixture();
+  await resumeArchivedSession(manager, id, { platform: ' codebuddy ', tieringEnabled: false });
+  assert.equal(starts[0].platform, 'codebuddy');
+});
+
+test('resume: 所选平台握手失败 → 原样报错，不换平台重试', async () => {
+  const { id, starts, manager } = await resumeFixture();
+  await assert.rejects(() => resumeArchivedSession(manager, id, { platform: 'dead', tieringEnabled: true }), /握手失败/);
+  assert.equal(starts.length, 1, '只尝试一次，不回退');
+  assert.equal(starts[0].platform, 'dead');
 });

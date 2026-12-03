@@ -223,3 +223,17 @@ export function archiveSearchSummary(record) {
   const summary = oneLine(lastAgent?.text || '').slice(0, SUMMARY_MAX);
   return { title, summary };
 }
+
+// design:resume-platform-dropdown / design:resume-no-fallback
+// 继续调度的平台决策：选了平台以选的为准；没选则用管理后台平台，要求已开启分档。
+// 不回退存档里记录的旧平台；所选平台不可用时由 start 抛错（握手失败等），这里不换平台重试、不创建会话。
+export async function resumeArchivedSession(manager, id, { platform = null, tieringEnabled = false } = {}) {
+  if (!manager?.archive) throw new ArchiveError('会话存档不可用（未配置运行目录）', { status: 503 });
+  const chosen = String(platform ?? '').trim() || null;
+  if (!chosen && !tieringEnabled) throw new ArchiveError('管理后台未开启平台分档，请先开启', { status: 409 });
+  let record;
+  try { record = await manager.archive.read(id); }
+  catch (error) { throw new ArchiveError(`无法继续该会话：${error.message}`, { status: error.status || 400 }); }
+  const prompt = await manager.archive.buildContinuation(id);
+  return manager.start({ kind: record.kind || 'scheduling', prompt, project: record.project, continuedFrom: record.id, planApproved: record.planApproved === true, platform: chosen });
+}

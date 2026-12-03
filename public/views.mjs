@@ -443,7 +443,11 @@ export function renderArchivedEntries(archived = [], discoveredProjects = []) {
 
 const ARCHIVE_STATUS = { interrupted: ['被重启中断', 'warn'], error: ['异常结束', 'bad'], closed: ['已关闭', ''] };
 
-export function renderArchivedSessions(archived = [], discoveredProjects = []) {
+// design:resume-platform-dropdown：「继续调度」旁的平台下拉，留空 = 管理后台平台；不回退存档里的旧平台。
+export function platformOptionLabel(item) {
+  return `${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ` · ⚠ 状态未知${item.unavailableReason ? `（${item.unavailableReason}）` : ''}，可试运行` : ''}`;
+}
+export function renderArchivedSessions(archived = [], discoveredProjects = [], platforms = []) {
   if (!archived.length) return [el('div', 'empty', '还没有已存档的会话。')];
   const known = new Set(discoveredProjects.map(project => projectName(project.path)));
   return archived.map(record => {
@@ -470,7 +474,9 @@ export function renderArchivedSessions(archived = [], discoveredProjects = []) {
     const canContinue = known.has(projectName(record.project));
     const resume = button(canContinue ? '继续调度' : '项目已不可用', 'continue-session', record.id, 'primary', !canContinue);
     if (!canContinue) resume.title = '该项目已不在已发现的 Git 仓库列表中';
-    actions.append(resume);
+    const platform = el('select', 'resume-platform'); platform.dataset.resumePlatform = record.id; platform.setAttribute('aria-label', '继续调度的平台'); platform.disabled = !canContinue;
+    platform.append(...[new Option('默认（管理后台设置）', ''), ...platforms.map(item => new Option(platformOptionLabel(item), item.id))]);
+    actions.append(platform, resume);
     card.append(actions, el('div', 'row-meta', '继续 = 新建会话并注入最近 10 轮转录，会启动 Codex 消耗模型额度。'));
     return card;
   });

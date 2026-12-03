@@ -7,7 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
 import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, sessionLaunch, sessionPlatformsAsync, PlatformModelsError } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE } from './platform-models.mjs';
+import { ArchiveError, resumeArchivedSession } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
@@ -561,7 +562,12 @@ async function handleApi(config, req, res, url) {
     if (!record) throw new RequestError(404, '会话存档不存在');
     const known = findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), record.project);
     if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
-    return jsonResponse(res, 201, await config.schedulingSessions.continueSession(id));
+    // design:resume-platform-dropdown / design:resume-no-fallback：选了平台以选的为准；没选用管理后台平台（需已开启分档）。
+    let tieringEnabled = false;
+    try { tieringEnabled = JSON.parse(readFileSync(path.join(config.root, SETTINGS_FILE), 'utf8'))?.enabled === true; } catch { /* 无设置 = 未开启 */ }
+    const sessions = config.schedulingSessions;
+    // 管理器带存档时走平台决策；无存档的替身管理器（仅测试）保持原 continueSession。
+    return jsonResponse(res, 201, sessions.archive ? await resumeArchivedSession(sessions, id, { platform: body.platform, tieringEnabled }) : await sessions.continueSession(id));
   }
   if (req.method === 'POST' && url.pathname === '/api/projects') {
     // 根目录只信服务端配置，不接受请求指定；远端失败后本地已存在，同样让发现缓存失效，项目立即可选。
@@ -757,7 +763,7 @@ export function createConsoleServer(config, schedulingSessions) {
     if (!isPublicHost && !['127.0.0.1', 'localhost'].includes(host)) return jsonResponse(res, 403, { error: '控制台只接受本机地址' });
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
-      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
+      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
       return jsonResponse(res, status, { error: error.message, ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
     }
     const asset = FILES.get(url.pathname);
