@@ -567,6 +567,32 @@ test('预览票据：设备鉴权签发，兑换一次性，HTML 流仅预览放
   assert.equal(after.status, 200, '兑换异常不得击落控制台进程');
 });
 
+// App 管理后台「最大会话数」：隧道只放行 /api/mobile/*，故走设备鉴权的专用路径，与网页同一份数据与校验。
+test('App 最大会话数：未绑定设备拒绝；绑定设备可读、可写，非法值 400 且原值不变', async t => {
+  const ctx = await setup(t);
+  const auth = { token: ctx.deviceToken };
+  writeFileSync(path.join(ctx.root, 'config.json'), JSON.stringify({ keep: 'me' }));
+
+  const anon = await mobileFetch(ctx.url, '/api/mobile/session-limit');
+  assert.ok([401, 403].includes(anon.status), `未绑定应被拒，实际 ${anon.status}`);
+
+  const read = await mobileFetch(ctx.url, '/api/mobile/session-limit', auth);
+  assert.equal(read.status, 200);
+  const current = await read.json();
+  assert.deepEqual([current.default, current.min, current.max], [6, 1, 12]);
+
+  const bad = await mobileFetch(ctx.url, '/api/mobile/session-limit', { method: 'PUT', body: { maxSessions: 13 }, ...auth });
+  assert.equal(bad.status, 400);
+
+  const saved = await mobileFetch(ctx.url, '/api/mobile/session-limit', { method: 'PUT', body: { maxSessions: 8 }, ...auth });
+  assert.equal(saved.status, 200);
+  assert.equal((await saved.json()).maxSessions, 8);
+  const file = JSON.parse(readFileSync(path.join(ctx.root, 'config.json'), 'utf8'));
+  assert.deepEqual(file, { keep: 'me', maxSessions: 8 }, '只改 maxSessions，其余字段保留');
+  const again = await mobileFetch(ctx.url, '/api/mobile/session-limit', auth);
+  assert.equal((await again.json()).maxSessions, 8);
+});
+
 // 设计门回归：artifacts-preview 的 open-preview 检查扫描整个 src/mobile-write.mjs，
 // 要求保留 sendPreviewHtml 标记，且整文件不得再出现旧式帧隔离响应头字面量
 // （通用安全头定义与说明注释都算，见 fix3-design.verify.mjs 的 notAny）。
