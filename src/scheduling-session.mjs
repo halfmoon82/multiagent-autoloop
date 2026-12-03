@@ -14,9 +14,9 @@ import { listArtifacts, readArtifact, resolveDownload } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
-import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun } from './hub-scheduling-session.mjs';
+import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason } from './hub-scheduling-session.mjs';
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
-import { readFinalMessage, readPartialMessage } from './run-output.mjs';
+import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
 import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { probeClaudeModels } from './acp-probe.mjs';
@@ -203,6 +203,7 @@ export function buildSchedulingPrompt({ project, writableDir } = {}) {
     `【控制台入口】${CONSOLE_DAG_ENTRY_TEXT}`,
     `【工具】autoloop-hub MCP 工具：list_rules（规则与暂停状态）、list_runs（最近轮次与失败原因）、list_cards（待处理卡片）、resume_rule / pause_rule / run_rule（受控写：自愈恢复与重触发；run_rule 同规则 10 分钟冷却）；read_console_doc（按白名单路径读取控制台文档全文）。`,
     `【调度动作】回执事件里可写 sched.command：dag.revive（复活阻塞节点）、dag.create（创建 DAG 执行授权）、run_rule / pause_rule（规则重触发/暂停）。dag.create 是默认创建方式，手工控制台入口仅作兜底；用它之前必须先：读计划 → 把执行范围（节点、授权动作、收益/代价）用用户话在会话里出示 → 用户在本会话明确同意 → 然后提交 {action:'dag.create', project, planId, planDigest, remoteUrl, confirmedActionIds}（planDigest 与 confirmedActionIds 必须来自 GET /api/dag-plan 的真实读取，服务端会校验；可选高风险动作不得代选，需要时请用户走手工确认页；未先出示执行范围一律不提交）。`,
+    `【长等待先报状态】任何预计超过 1 分钟的等待（dag.create 设计预检常要几十分钟、CI、部署、轮询某状态）：先用一句话告诉主人在等什么、预计多久、如何查看进度，然后结束本轮，不要在本轮里 sleep 轮询干等——主人看不到命令，只看得到你写的话，长时间无文字会被当成卡死而关会话重开。dag.create 返回 202（creating:true）表示控制台已在后台创建，进度在 GET /api/dag-runs 的 creations[]；不要重复提交。`,
     `【控制台文档索引】需要调度契约/架构细节时用 read_console_doc 按需读取（提示词不内联全文，以工具读到的磁盘内容为准）：`,
     `- AGENTS.md —— 控制台仓库总规则`,
     `- README.md —— 控制台概述`,
@@ -223,6 +224,8 @@ export class SchedulingSessionError extends Error {
 }
 
 const safeMessage = error => String(error?.message || error || '未知错误').replace(/[\r\n]+/g, ' ');
+// 对账写入的轮次级提示：下一次对账拿到新状态时清掉，不跨轮残留。
+const HUB_TRANSIENT_ERRORS = ['Hub 状态待复核', '本轮没有派发', '本轮已停止'];
 const statusLabel = status => ({ initializing: '初始化中', running: '运行中', idle: '待命', error: '异常', unknown: '待复核', closing: '关闭中', closed: '已关闭' })[status] || status;
 
 // #96：只有带正整数 lastEventId 的 console-sessions/<id>.hub.json 旁车才算 Hub 形态。
@@ -358,6 +361,10 @@ export class SchedulingSessionManager {
       hub.lastLiveAt = nowMs;
       const partial = readPartialMessage({ root: this.runtimeRoot, runId: hub.runId });
       if (typeof partial === 'string' && partial) record.liveText = partial;
+      // 只跑命令不说话的轮次也要让人看到在动：最近一次工具调用进活动行（与 ACP 会话同一字段）。
+      const activity = readRunActivity({ root: this.runtimeRoot, runId: hub.runId });
+      if (activity) record.activity = activity;
+      else if (hub.lastState === 'queued') record.activity = '排队中：等待本机 worker 接单';
     }
   }
 
@@ -1426,7 +1433,17 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     }
     const run = readHubRun(payload);
     if (!run) {
-      record.status = 'unknown';
+      // 事件已入库却没有 run：区分「没有规则接」「规则被暂停跳过」与「刚入库还没派」，
+      // 前两种是终态，必须明说，否则界面一直「待复核」，主人只能猜（2026-12-03 另一台机器事故）。
+      const blocked = record.hub.lastEventId === Number(eventId) ? hubEventBlockedReason(payload) : null;
+      if (blocked) {
+        record.status = 'error';
+        record.error = blocked;
+        record.turnStartedAt = null;
+        record.activity = '';
+      } else {
+        record.status = 'unknown';
+      }
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
       return null;
@@ -1455,11 +1472,13 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       this.#persist(record);
       return run;
     }
-    if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; }
+    if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; record.activity = ''; }
     if (run.runId) record.hub.runId = run.runId;
     record.hub.lastState = run.state ?? null;
     record.status = mapHubStateToStatus(run.state);
-    if (typeof record.error === 'string' && record.error.startsWith('Hub 状态待复核')) record.error = null;
+    if (typeof record.error === 'string' && HUB_TRANSIENT_ERRORS.some(prefix => record.error.startsWith(prefix))) record.error = null;
+    // 被停止的轮次如实写明，不让「已停止」混同于「出了问题」。
+    if (run.state === 'cancelled' && !record.error) record.error = '本轮已停止（run 被取消），可直接发下一条消息继续。';
     // failed/error/cancelled 等一切非运行终态都不留 liveText：buildComposerView 只看文本非空，
     // 残留 partial 会让失败会话永远挂一个「正在输出」假气泡（review P2-2）。
     if (record.status !== 'running' && record.status !== 'unknown') record.liveText = '';

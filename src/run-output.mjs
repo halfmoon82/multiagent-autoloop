@@ -114,6 +114,48 @@ export function partialMessageFromStdout(text) {
   return null;
 }
 
+// 运行中活动（2026-12-03 13814e3d 事故）：worker 一轮只跑命令不说话（如等 dag.create 设计预检 19 分钟），
+// partial 为空，界面只剩「待复核」，主人误以为卡死而关会话重开。这里从同一份 stdout 取「最近一次工具调用」，
+// 文案沿用 ACP 会话的「正在调用工具：…」口径（App 端 isToolCall 按此前缀识别），并带已执行条数。
+const ACTIVITY_MAX_CHARS = 80;
+const shortCommand = command => String(command ?? '')
+  .replace(/^\/bin\/(?:ba|z)?sh\s+-lc\s+/, '')
+  .replace(/^(['"])([\s\S]*)\1$/, '$2')
+  .replace(/\s+/g, ' ').trim();
+const clip = text => { const chars = [...text]; return chars.length > ACTIVITY_MAX_CHARS ? `${chars.slice(0, ACTIVITY_MAX_CHARS).join('')}…` : text; };
+
+export function activityFromStdout(text) {
+  const events = parseLines(text);
+  let count = 0;
+  let last = null;
+  for (const event of events) {
+    // Codex --json：每条命令一对 item.started/item.completed，按 started 计数
+    if (event.type === 'item.started' && event.item?.type === 'command_execution') {
+      count += 1; last = `执行命令 ${shortCommand(event.item.command)}`;
+    } else if (event.type === 'item.started' && event.item?.type && event.item.type !== 'agent_message' && event.item.type !== 'reasoning') {
+      count += 1; last = String(event.item.type);
+    } else if (event.type === 'assistant') {
+      // Claude stream-json：assistant 消息里的 tool_use 块
+      for (const block of Array.isArray(event.message?.content) ? event.message.content : []) {
+        if (block?.type !== 'tool_use') continue;
+        count += 1;
+        const input = block.input && typeof block.input === 'object' ? block.input : {};
+        const target = input.command ?? input.file_path ?? input.path ?? input.pattern ?? input.url ?? '';
+        last = `${block.name || '工具'}${target ? ` ${shortCommand(target)}` : ''}`;
+      }
+    }
+  }
+  if (!last) return null;
+  return `正在调用工具：${clip(last)}（本轮已执行 ${count} 步）`;
+}
+
+/** 读某一轮最近一次工具调用（运行中活动行）；读不到返回 null。 */
+export function readRunActivity({ root, runId } = {}) {
+  const [latest] = listStdoutFiles(root, runId);
+  if (!latest) return null;
+  try { return activityFromStdout(readFileSync(latest, 'utf8')); } catch { return null; }
+}
+
 export const MAX_PARTIAL_MESSAGE_CHARS = 20000;
 
 /** 读某一轮当前已产出的部分回复（不要求完成）；读不到返回 null。长度收敛，避免长轮撑爆前端。 */

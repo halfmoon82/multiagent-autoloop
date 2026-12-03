@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { cleanFinalMessage, finalMessageFromStdout, readFinalMessage, readPartialMessage, MAX_FINAL_MESSAGE_CHARS } from '../src/run-output.mjs';
+import { activityFromStdout, cleanFinalMessage, finalMessageFromStdout, readFinalMessage, readPartialMessage, readRunActivity, MAX_FINAL_MESSAGE_CHARS } from '../src/run-output.mjs';
 
 // 复刻两种插件的真实输出形状（plugins/codex/agent.ts、plugins/claude/agent.ts 的 read() 解析口径）。
 const codexStdout = (...texts) => [
@@ -134,4 +134,28 @@ test('readPartialMessage：按最新 attempt/turn 发现 stdout，截断到上�
     assert.equal(readPartialMessage({ root, runId: 999 }), null, '不存在的 run 返回 null');
     assert.equal(readPartialMessage({ root: null, runId: 42 }), null);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// 2026-12-03 13814e3d 回归：worker 19 分钟只跑命令不说话，界面只剩「待复核」。活动行必须给出最近一步。
+test('activityFromStdout 从只跑命令的 Codex 轮次取出最近一条命令与步数', () => {
+  const stdout = [
+    JSON.stringify({ type: 'thread.started', thread_id: 't1' }),
+    JSON.stringify({ type: 'turn.started' }),
+    JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: "/bin/zsh -lc 'cat context.json'" } }),
+    JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', command: "/bin/zsh -lc 'cat context.json'", exit_code: 0 } }),
+    JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: "/bin/zsh -lc 'sleep 240; ls dag-runs'" } }),
+  ].join('\n');
+  assert.equal(activityFromStdout(stdout), '正在调用工具：执行命令 sleep 240; ls dag-runs（本轮已执行 2 步）');
+  assert.equal(readPartialMessage({ root: runsRoot({ '7-1/stdout-1.log': stdout }), runId: 7 }), null, '没有文字时 partial 仍为空');
+  assert.match(readRunActivity({ root: runsRoot({ '7-1/stdout-1.log': stdout }), runId: 7 }), /^正在调用工具：执行命令 sleep 240/);
+});
+
+test('activityFromStdout 识别 Claude stream-json 的 tool_use，长命令截断，没有工具返回 null', () => {
+  const long = 'x'.repeat(200);
+  const stdout = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: long } }] } });
+  const activity = activityFromStdout(stdout);
+  assert.match(activity, /^正在调用工具：Bash x+…（本轮已执行 1 步）$/);
+  assert.ok([...activity].length < 120);
+  assert.equal(activityFromStdout(codexStdout('只有文字')), null);
+  assert.equal(readRunActivity({ root: runsRoot({}), runId: 9 }), null);
 });
