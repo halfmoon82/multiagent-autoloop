@@ -272,3 +272,35 @@ test('App resume: 带所选平台请求；失败抛服务端原文且只请求�
   await assert.rejects(() => requestResume(client, 'abc', 'dead', { fetchImpl: reply(502, { error: '所选平台 ACP 握手失败，未启动会话。未创建会话，不回退旧平台' }) }), /握手失败/);
   assert.equal(calls.length, 4, '失败不换平台重试');
 });
+
+// 网页端：存档卡「继续调度」旁的平台下拉渲染（public/views.mjs renderArchivedSessions）。
+test('web resume: 下拉默认 = 管理后台平台，列出可选平台；调度会话置灰；项目不可用时禁用', async t => {
+  const saved = { document: globalThis.document, Option: globalThis.Option };
+  t.after(() => { globalThis.document = saved.document; globalThis.Option = saved.Option; });
+  const makeNode = tag => ({ tag, className: '', textContent: '', dataset: {}, children: [], attrs: {},
+    append(...items) { this.children.push(...items); }, prepend(...items) { this.children.unshift(...items); },
+    appendChild(item) { this.children.push(item); return item; },
+    setAttribute(key, value) { this.attrs[key] = value; }, addEventListener() {}, classList: { add() {}, remove() {}, toggle() {} } });
+  globalThis.document = { createElement: makeNode, createTextNode: text => ({ textContent: String(text) }) };
+  globalThis.Option = class { constructor(text, value) { this.text = text; this.value = value; } };
+  const { renderArchivedSessions } = await import('../public/views.mjs');
+  const record = (id, kind) => ({ id, kind, project: '/p/demo', platform: 'old-platform', messages: [], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', endStatus: 'closed' });
+  const find = (node, match) => match(node) ? node : (node.children || []).map(child => find(child, match)).find(Boolean);
+  const selectOf = card => find(card, node => node.tag === 'select');
+  const platforms = [{ id: 'claude', name: 'Claude Code', defaultModel: 'm1' }];
+
+  const [design] = renderArchivedSessions([record('aaaaaaaa-1', 'design')], [{ path: '/p/demo' }], platforms);
+  const select = selectOf(design);
+  assert.equal(select.dataset.resumePlatform, 'aaaaaaaa-1');
+  assert.equal(select.disabled, false);
+  assert.deepEqual(select.children.map(option => option.value), ['', 'claude'], '首项留空 = 管理后台平台，不出现存档旧平台');
+  assert.equal(select.children[0].text, '默认（管理后台设置）');
+  assert.equal(select.children[1].text, 'Claude Code · m1');
+
+  const sched = selectOf(renderArchivedSessions([record('bbbbbbbb-1', 'scheduling')], [{ path: '/p/demo' }], platforms)[0]);
+  assert.equal(sched.disabled, true);
+  assert.deepEqual(sched.children.map(option => option.value), ['']);
+
+  const gone = selectOf(renderArchivedSessions([record('cccccccc-1', 'design')], [], platforms)[0]);
+  assert.equal(gone.disabled, true, '项目不可用时下拉随按钮一起禁用');
+});
