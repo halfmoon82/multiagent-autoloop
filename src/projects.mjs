@@ -11,14 +11,15 @@ const JUNK_NAME = /(待删|-(workflow-state|probe|rehearsal)(-r\d+)?$)/;
 const DATED_DIR = /^\d{4}-\d{2}-\d{2}(-\d{2}-\d{2}-\d{2})?$/;
 
 const realOf = dir => { try { return realpathSync.native(dir); } catch { return path.resolve(dir); } };
-// 链接 worktree（.git 是指向 <主仓库>/.git/worktrees/<名> 的文件）是某个仓库的临时工作副本，不单列为项目；
-// 规则显式指向时仍由 mergeRuleProjects 保留。
-function isLinkedWorktree(dir) {
+// 链接 worktree（.git 是指向 <主仓库>/.git/worktrees/<名> 的文件）：返回主仓库目录，否则 null。
+// 主仓库也在项目列表里时，worktree 只是它的工作副本，不单列；主仓库不在列表时（如设计验证的临时检出）照常列出。
+function linkedWorktreeMain(dir) {
   try {
     const marker = path.join(dir, '.git');
-    if (!statSync(marker).isFile()) return false;
-    return /^gitdir:.*[\\/]\.git[\\/]worktrees[\\/]/m.test(readFileSync(marker, 'utf8'));
-  } catch { return false; }
+    if (!statSync(marker).isFile()) return null;
+    const match = readFileSync(marker, 'utf8').match(/^gitdir:\s*(.*?)[\\/]\.git[\\/]worktrees[\\/][^\r\n]*$/m);
+    return match ? realOf(path.resolve(dir, match[1])) : null;
+  } catch { return null; }
 }
 const inside = (dir, root) => dir === root || dir.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
@@ -71,11 +72,11 @@ export function discoverGitProjects({ roots = [], rules = [], exclude = [process
     if (!existsSync(path.join(dir, '.git'))) return false;
     const real = realOf(dir);
     if (excluded.some(root => inside(real, root))) return true;
-    // 显式配置为项目根目录（depth 0）的 worktree 保留：长期分支工作区可以这样加回列表。
-    if (depth > 0 && isLinkedWorktree(dir)) return true;
     const key = path.resolve(dir);
+    // 显式配置为项目根目录（depth 0）的 worktree 不算副本：长期分支工作区可以这样加回列表。
+    const worktreeOf = depth > 0 ? linkedWorktreeMain(dir) : null;
     // 同一仓库经不同路径（软链、迁移后的旧路径）只列一次，其余路径记为 aliases。
-    if (!found.has(real)) found.set(real, { name: path.basename(key), path: key, aliases: [] });
+    if (!found.has(real)) found.set(real, { name: path.basename(key), path: key, aliases: [], ...(worktreeOf ? { worktreeOf } : {}) });
     else if (found.get(real).path !== key && !found.get(real).aliases.includes(key)) found.get(real).aliases.push(key);
     return true;
   };
@@ -106,12 +107,15 @@ function mergeRuleProjects(discovered, rules) {
     const real = realOf(key);
     const existing = found.get(real);
     if (!existing) { found.set(real, { name: path.basename(key), path: key, aliases: [] }); continue; }
+    if (existing.worktreeOf && existing.path === key) { existing.ruleOwned = true; continue; }
     if (existing.path === key || existing.ruleOwned) continue;
     existing.aliases = [existing.path, ...existing.aliases.filter(item => item !== key)];
     existing.path = key; existing.name = path.basename(key); existing.ruleOwned = true;
   }
+  // 规则显式指向的 worktree 保留（ruleOwned）；其余主仓库已在列表中的 worktree 去掉。
   return [...found.values()]
-    .map(({ ruleOwned, ...project }) => project)
+    .filter(project => !project.worktreeOf || project.ruleOwned || !found.has(project.worktreeOf))
+    .map(({ ruleOwned, worktreeOf, ...project }) => project)
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.path.localeCompare(b.path));
 }
 

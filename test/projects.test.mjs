@@ -126,5 +126,11 @@ test('skips linked git worktrees, timestamped agent workspaces and the console r
     const ruled = discoverGitProjects({ roots: [root], exclude: [home], rules: [{ name: 'r', cwd: worktree }] });
     assert.ok(ruled.some(project => project.path === worktree), '规则显式指向的 worktree 仍保留');
     assert.ok(discoverGitProjects({ roots: [worktree] }).some(project => project.path === worktree), '显式根目录的 worktree 保留');
+    const lonely = mkdtempSync(path.join(tmpdir(), 'projects-lonely-'));
+    const lonelyTree = path.join(lonely, 'checkout');
+    mkdirSync(lonelyTree);
+    writeFileSync(path.join(lonelyTree, '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'feature')}\n`);
+    assert.ok(discoverGitProjects({ roots: [lonely] }).some(project => project.path === lonelyTree), '主仓库不在列表时 worktree 照常列出');
+    rmSync(lonely, { recursive: true, force: true });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
