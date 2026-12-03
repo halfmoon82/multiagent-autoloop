@@ -348,6 +348,20 @@ test('授权构建在生成的顶层 build.gradle 声明华为 Maven 仓库，�
   }
 });
 
+// --- RED 10c：URL 仅出现在注释或别的上下文里不算已声明，仍要追加真正的仓库声明 ---
+test('顶层 build.gradle 只在注释里提到华为地址时，仍追加真正的 maven 声明', () => {
+  const box = makeSandbox();
+  try {
+    const rootGradle = path.join(box.dir, 'android', 'build.gradle');
+    writeFileSync(rootGradle, `${readFileSync(rootGradle, 'utf8')}// 参考 https://developer.huawei.com/repo/ 文档\n`);
+    ok(runBuild(box));
+    const gradle = readFileSync(rootGradle, 'utf8');
+    assert.match(gradle, /maven\s*\{\s*url\s+'https:\/\/developer\.huawei\.com\/repo\/'\s*\}/);
+  } finally {
+    rmSync(box.dir, { recursive: true, force: true });
+  }
+});
+
 // --- RED 11：native/java 源码拷入生成的 android 工程 ---
 test('授权构建把 native/java 源码拷入生成的 android 工程', () => {
   const box = makeSandbox();
