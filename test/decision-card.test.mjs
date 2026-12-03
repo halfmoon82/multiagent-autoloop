@@ -119,6 +119,57 @@ test('口头回答：会话里说选哪个等同点卡；含糊或否定不记�
   assert.match(spokenNote([publicDecisions(state).decisions[0]]), /口头/);
 });
 
+test('口头回答：讨论、不带问号的疑问、迟疑和宽泛否定都不记为选定（审阅 P1 回归）', () => {
+  const state = createDecisionState();
+  ingestReply(state, block([STAR]), { now });
+  for (const said of [
+    '我在想打开仓库页会不会太慢',
+    '打开仓库页那个方案再展开讲讲',
+    '先说说使用者授权后一键上星的缺点',
+    '不太想打开仓库页',
+    '我不太想要打开仓库页',
+    '第一个问题我还没想好',
+    '推荐的那个就行吗我再想想',
+    '打开仓库页是不是更稳妥',
+    '选打开仓库页呢',
+    '打开仓库页',
+    '打开仓库页和授权哪个好',
+    '要不要选第二个',
+    '我觉得按推荐的来也许可以，再考虑一下',
+    '别按推荐的来，选第二个',
+    '先别选打开仓库页',
+    '就打开仓库页吧，不过还得再比较一下',
+    '选第二个还是第一个',
+  ]) {
+    assert.deepEqual(matchSpokenChoices(state, said), [], said);
+  }
+  assert.equal(pendingDecisions(state).length, 1, '误判说法不改变待决状态');
+});
+
+test('口头回答：明确的确认句式才记录', () => {
+  const state = createDecisionState();
+  ingestReply(state, block([STAR]), { now });
+  const first = [{ id: 'star-click', option: '打开仓库页' }];
+  const second = [{ id: 'star-click', option: '使用者授权后一键上星' }];
+  for (const said of ['就打开仓库页吧', '选打开仓库页', '定打开仓库页', '就选打开仓库页。', '我选「打开仓库页」', '打开仓库页吧', '打开仓库页就行', '按推荐的来', '就按推荐吧', '同意推荐', '选第一个']) {
+    assert.deepEqual(matchSpokenChoices(state, said), first, said);
+  }
+  for (const said of ['选第二个', '就第二个吧', '选项2', '用使用者授权后一键上星']) {
+    assert.deepEqual(matchSpokenChoices(state, said), second, said);
+  }
+});
+
+test('口头回答：选项名自带否定字时按选项名识别，不误当否定', () => {
+  const state = createDecisionState();
+  const quiet = { ...STAR, id: 'quiet', options: [
+    { label: '不上线', benefit: '零风险。', cost: '功能晚到。' },
+    { label: '灰度上线', benefit: '早拿反馈。', cost: '要盯指标。' },
+  ], recommendation: '灰度上线' };
+  ingestReply(state, block([quiet]), { now });
+  assert.deepEqual(matchSpokenChoices(state, '就不上线吧'), [{ id: 'quiet', option: '不上线' }]);
+  assert.deepEqual(matchSpokenChoices(state, '别选不上线'), []);
+});
+
 test('决策状态旁车读写：损坏或缺失按空状态', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'decision-'));
   assert.deepEqual(publicDecisions(readDecisionState(dir, 'abc')), { decisions: [], rejected: [] });
@@ -175,6 +226,27 @@ test('设计会话：口头回答记录选定并随消息回写', async () => {
   assert.equal(after.decisions[0].status, 'chosen');
   assert.equal(after.decisions[0].chosen.source, 'word');
   await waitFor(() => prompts(fake).some(text => text.startsWith('就打开仓库页吧') && text.includes('【决策已记录】')));
+  m.dispose();
+});
+
+test('设计会话：讨论句不记为选定，原样转给设计会话', async () => {
+  const e = env(); const fake = fakeAcp({ updates: [reply(block([STAR]))] }); const m = managerFor(e, fake);
+  const started = await m.start({ kind: 'design', project: e.project, prompt: '设计星标' });
+  await waitFor(() => m.list().find(s => s.id === started.id)?.status === 'idle' && m.list()[0].decisions?.length === 1);
+  const after = await m.send(started.id, '我在想打开仓库页会不会太慢');
+  assert.equal(after.decisions[0].status, 'pending');
+  await waitFor(() => prompts(fake).some(text => text.startsWith('我在想打开仓库页会不会太慢')));
+  assert.ok(!prompts(fake).some(text => text.startsWith('我在想打开仓库页') && text.includes('【决策已记录】')));
+  m.dispose();
+});
+
+test('设计会话：会话异常时点卡被拒，不留下回写不了的选定', async () => {
+  const e = env(); const fake = fakeAcp({ updates: [reply(block([STAR]))] }); const m = managerFor(e, fake);
+  const started = await m.start({ kind: 'design', project: e.project, prompt: '设计星标' });
+  await waitFor(() => m.list().find(s => s.id === started.id)?.status === 'idle' && m.list()[0].decisions?.length === 1);
+  m.sessions.get(started.id).status = 'error';
+  await assert.rejects(() => m.pickDecision(started.id, 'star-click', '打开仓库页'), error => error.status === 409);
+  assert.equal(m.list().find(s => s.id === started.id).decisions[0].status, 'pending');
   m.dispose();
 });
 

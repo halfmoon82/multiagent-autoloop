@@ -147,33 +147,50 @@ export function pickOption(state, id, option, { by = '主人', source = 'web', n
 }
 
 const ORDINALS = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8 };
-const NEGATION = /(不要|不选|别选|别|不用|不是|不想|否掉|排除)\s*$/;
+// 疑问、讨论、迟疑、转折：出现任意一个就不当作回答（宁可漏记让主人点卡，也不把讨论记成不可改的决定）。
+const NOT_AN_ANSWER = /[?？]|吗|呢|么|会不会|是不是|要不要|能不能|行不行|好不好|可不可以|哪个|哪一个|哪种|还是|讲讲|说说|聊聊|展开|介绍|解释|缺点|优点|好处|坏处|区别|对比|比较|想想|想一想|考虑|琢磨|没想好|还没|不确定|不一定|也许|或许|可能|大概|看看|犹豫|纠结|不过|但是|可是|只是|先别|等等|等一下|再说/;
+// 整句只能是「[语气词][确认动词]目标[确认尾]」：动词或确认尾至少有一个，目标必须恰好是选项名、序号或推荐项。
+// 否定（不要/别/不太想…）不在句式里，自然不匹配；选项名自带否定字（如「不上线」）按选项名整体识别。
+const LEAD = /^(?:(?:好的?|行|嗯+|ok)[，,、\s]*)?(?:那么?就?|我)?(?:决定)?/i;
+const CONFIRM = /^(就选|就定|就用|就按|选定|同意|就|选|定|用|按)?\s*(.+?)\s*(吧|就行|就好|就可以|好了|了)?$/;
+const ORDINAL = /^(?:第\s*([一二两三四五六七八1-8])\s*个(?:方案|选项)?|选项\s*([1-8]))$/;
+const RECOMMENDED = /^(?:你的)?推荐(?:的)?(?:那个|方案|那个方案)?(?:来)?$/;
+const unquote = value => value.replace(/^[「“"'『]+|[」”"'』]+$/g, '').trim();
+
+function spokenTarget(message) {
+  const said = String(message ?? '').trim().replace(/[。！!.~～\s]+$/, '');
+  if (!said || said.length > 80 || NOT_AN_ANSWER.test(said)) return null;
+  const match = said.replace(LEAD, '').match(CONFIRM);
+  if (!match || (!match[1] && !match[3])) return null;
+  const target = unquote(match[2]);
+  return target ? { verb: match[1] || '', target } : null;
+}
 
 // design:decision-pick-by-word 口头回答：主人在会话里直接说选哪个，效果等同点卡。
-// 只认明确的说法：唯一提到的选项名（前面不是否定词）；或只有一张待决卡时的「第 N 个」「按推荐」。提问句不算回答。
+// 只认明确的确认句式：「就选 X」「定 X」「X 吧」「选第 N 个」「按推荐的来」；讨论、疑问、迟疑、否定一律不记录。
+// 选项名只能对上一张待决卡；「第 N 个」「按推荐」只在仅有一张待决卡时成立。
 export function matchSpokenChoices(state, message) {
-  const said = String(message ?? '').trim();
-  if (!said || /[?？]/.test(said)) return [];
+  const spoken = spokenTarget(message);
+  if (!spoken) return [];
   const pending = pendingDecisions(state);
-  const picks = [];
+  const candidates = [...new Set([spoken.target, unquote(`${spoken.verb}${spoken.target}`)])];
+  const byLabel = [];
   for (const card of pending) {
-    const mentioned = card.options.filter(option => {
-      const at = said.indexOf(option.label);
-      return at >= 0 && !NEGATION.test(said.slice(Math.max(0, at - 4), at));
-    });
-    const negated = card.options.some(option => said.includes(option.label)) && !mentioned.length;
-    if (mentioned.length === 1) picks.push({ id: card.id, option: mentioned[0].label });
-    else if (!mentioned.length && !negated && pending.length === 1) {
-      const ordinal = said.match(/第\s*([一二两三四五六七八1-8])\s*个/) || said.match(/选项\s*([1-8])/);
-      if (ordinal) {
-        const index = (ORDINALS[ordinal[1]] || Number(ordinal[1])) - 1;
-        if (card.options[index]) picks.push({ id: card.id, option: card.options[index].label });
-      } else if (/(按|选|就|用)(你的)?推荐|推荐的(那个|方案)?(就行|吧|来)|同意推荐/.test(said) && !/不(要|按|选|用)推荐/.test(said)) {
-        picks.push({ id: card.id, option: card.recommendation });
-      }
-    }
+    const option = card.options.find(item => candidates.includes(item.label));
+    if (option) byLabel.push({ id: card.id, option: option.label });
   }
-  return picks;
+  if (byLabel.length) return byLabel.length === 1 ? byLabel : [];
+  if (pending.length !== 1) return [];
+  const [card] = pending;
+  for (const candidate of candidates) {
+    const ordinal = candidate.match(ORDINAL);
+    if (ordinal) {
+      const picked = card.options[(ORDINALS[ordinal[1]] || Number(ordinal[1] || ordinal[2])) - 1];
+      return picked ? [{ id: card.id, option: picked.label }] : [];
+    }
+    if (RECOMMENDED.test(candidate)) return [{ id: card.id, option: card.recommendation }];
+  }
+  return [];
 }
 
 const chosenLine = card => `- 「${card.question}」→ ${card.chosen.option}（编号 ${card.id}；${card.chosen.by} · ${SOURCE_LABELS[card.chosen.source] || '卡片'} · ${card.chosen.at}）`;
