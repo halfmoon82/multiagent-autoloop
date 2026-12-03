@@ -1,0 +1,335 @@
+{
+ "plan_id": "2026-12-03-app-parity-fixes",
+ "title": "App 与网页回归修复与品牌统一（NoMoTo）",
+ "design": {
+  "manifestPath": "docs/design/2026-12-03-app-parity-fixes-baseline/design-manifest.json",
+  "approvalPath": "docs/design/2026-12-03-app-parity-fixes-baseline/design-approval.json"
+ },
+ "nodes": [
+  {
+   "id": "auth-boundary",
+   "title": "授权只剩 6 类：去掉设计会话放行前除只读外一律询问的限制",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "complexity": "heavy",
+   "contract": {
+    "input": "主人 2026-12-03 定：除 docs/scheduling-contract.md 的 6 类外任何时刻都不弹「待我允许」；放行只表示计划确认可落盘建 DAG。当前 src/session-permission.mjs 的设计会话分支对只读外一律 ask。",
+    "output": "设计会话在放行前与放行后权限一致，仅 6 类（产品功能/个人隐私/财务/对外影响/只有主人掌握的凭据或授权/穷举失败）与既有硬拒绝（强推、删远端分支、reset --hard 属对外影响仍出卡）产生决策卡；矩阵测试覆盖设计会话放行前后。实现处写 design:auth-six-categories-only 与 design:auth-no-design-readonly-gate 标记。",
+    "error_behavior": "拿不准分类时按对外影响出卡，不静默放行也不静默拒绝；不得放宽强推与删远端分支。",
+    "acceptance_example": "设计会话放行前执行写文件、git commit、本地测试均无「待我允许」；git push --force 仍出卡。",
+    "files": [
+     "src/session-permission.mjs",
+     "test/session-permission-matrix.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "auth-boundary"
+     ]
+    }
+   },
+   "issue": 531
+  },
+  {
+   "id": "brand-icons",
+   "title": "品牌统一：NoMoTo 名称、原图标、powered by halfmoon82 与星标（两端）",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "设计稿 ⑧；原图标 15 个 PNG 在 docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/（取自 apk/nomoto-release-2026-11-25.apk，尺寸 36–432）；仓库当前 #516 把图标换成了深绿 A。",
+    "output": "两端顶栏与 App 桌面/圆形/通知图标换回原图标；顶栏品牌名 NoMoTo，旁显示「powered by halfmoon82」与空心星标，点字样或星标新窗口打开 https://github.com/halfmoon82/multiagent-autoloop，不调 GitHub 接口、不持凭据、不显示星数；public/ 与 mobile/app/www/ 用户可见字符串不再出现 Autoloop（含 public/index.html 标题与 rule-form 提示语），内部桥接标识符不改；gen-app-icons.mjs 改为从原图标生成，不再产出深绿 A。实现处写 design:brand-name-nomoto 等四个标记。",
+    "error_behavior": "原图标缺尺寸时用同图等比缩放并在 PR 说明；不得改 GitHub 仓库名。",
+    "acceptance_example": "test/brand-parity.test.mjs 断言两端顶栏含 NoMoTo、链接指向该仓库、用户可见文案无 Autoloop；mobile-app-icon 测试的图标哈希与原图一致。",
+    "files": [
+     "public/index.html",
+     "public/brand.css",
+     "public/brand",
+     "public/rule-form.mjs",
+     "mobile/app/www/index.html",
+     "mobile/app/www/brand.css",
+     "mobile/app/www/icon.svg",
+     "mobile/app/scripts/gen-app-icons.mjs",
+     "mobile/app/native/res",
+     "test/mobile-app-icon.test.mjs",
+     "test/brand-parity.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "brand-icon"
+     ]
+    }
+   },
+   "issue": 532
+  },
+  {
+   "id": "overview-boxes",
+   "title": "App 总览：今日费用置顶 + 四个两列方框，去掉「正在运行」胶囊",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "设计稿 ①；网页版 public/views.mjs 总览为对齐基准且本次不改。",
+    "output": "App 总览今日费用置顶，四个方框（正在运行/等待重试/今日完成/待调度处理）为类别名、大数字、注释三层，两列，不可点击；数据缺失整块提示「状态数据缺失」不编造数字；<320px 退单列。实现处写 design:overview-cost-top 与 design:overview-boxes-static。",
+    "error_behavior": "不得改 public/ 下网页总览；待调度处理口径沿用现有，不新增数据源。",
+    "acceptance_example": "mobile-overview-parity 测试断言区块顺序、四格取值同源网页、无「正在运行」胶囊。",
+    "files": [
+     "mobile/app/www/pages/core.mjs",
+     "mobile/app/www/pages/core.css",
+     "test/mobile-overview-parity.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "overview-cost-boxes"
+     ]
+    }
+   },
+   "issue": 533
+  },
+  {
+   "id": "session-composer",
+   "title": "会话对话框两端对齐：附件、状态小字、打断、立即引导",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "complexity": "heavy",
+   "contract": {
+    "input": "设计稿 ②（8 个状态，App 与网页同一套）；#522 已合并网页附件代码但线上进程早于合并，需实测。",
+    "output": "网页补「添加附件」按钮，两端一次可多选、数量不限、单文件 ≤5MB（超限只提示该文件）；状态行只剩一行变化的小字，无胶囊无圆点，空闲隐藏；两端都有打断按钮（输入为空=纯停止，有内容=停止并发送）；排队消息「立即引导」，队列为空时不可用并提示；轮询刷新不打断排队编辑与输入。实现处写 design:composer-* 五个标记。",
+    "error_behavior": "失败显示红色提示并保留输入；不得再静默失败。",
+    "acceptance_example": "web-composer-parity 与 mobile-composer-ux 断言两端按钮、5 个附件不被截断、队列为空时立即引导禁用。",
+    "files": [
+     "public/app.mjs",
+     "public/views.mjs",
+     "public/styles.css",
+     "mobile/app/www/pages/sessions.mjs",
+     "mobile/app/www/pages/sessions.css",
+     "test/mobile-composer-ux.test.mjs",
+     "test/web-composer-parity.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "session-composer"
+     ]
+    }
+   },
+   "issue": 534
+  },
+  {
+   "id": "max-sessions-prompts",
+   "title": "最大会话数提示对齐：读取/保存/超范围/失败，两端同口径",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "设计稿 ③；maxSessions 配置与校验已存在（#489），边界取值同源 src/config.mjs。",
+    "output": "两端显示默认值与允许范围；保存成功「已保存，立即生效（N）」；超范围「超出范围，允许 1–12，未保存」；读取或保存失败「无法连接控制台，未保存，输入值已保留」并可点重试。实现处写 design:maxsessions-same-prompts 与 design:maxsessions-retry。",
+    "error_behavior": "失败不丢输入；范围值从配置读取不在前端写死。",
+    "acceptance_example": "max-sessions-prompts 测试断言两端文案逐字一致。",
+    "files": [
+     "public/session-limit.mjs",
+     "mobile/app/www/pages/admin.mjs",
+     "mobile/app/www/pages/admin.css",
+     "test/max-sessions-prompts.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "max-sessions"
+     ]
+    }
+   },
+   "issue": 535
+  },
+  {
+   "id": "notify-direct",
+   "title": "通知直达：点通知定位到那张卡并高亮，卡已处理时给提示（App）",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "设计稿 ④；网页无系统推送，不适用。",
+    "output": "点「待我允许/待我决策」通知后滚动到对应卡并高亮 2 秒；点会话新回复停在最新回复；卡已处理或会话已关闭时提示「这条请求已处理」，不报错不空白；多个节点连续完成逐条出现互不覆盖。实现处写 design:notify-locate-highlight 与 design:notify-handled-hint。",
+    "error_behavior": "定位失败降级为打开待我处理列表，不丢通知。",
+    "acceptance_example": "mobile-notify-locate 测试覆盖卡存在/已处理两种落点。",
+    "files": [
+     "mobile/app/www/pages/notify.mjs",
+     "mobile/app/www/pages/notify.css",
+     "test/mobile-notify-locate.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "notify-direct"
+     ]
+    }
+   },
+   "issue": 536
+  },
+  {
+   "id": "resume-platform",
+   "title": "继续调度：旁加平台下拉，分档未开启/平台不可用不回退旧平台（两端）",
+   "depends_on": [
+    "session-composer"
+   ],
+   "integration_after": [],
+   "parallel_group": "wave-2",
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "设计稿 ⑤；归档会话「继续调度」当前无平台选择。",
+    "output": "「继续调度」旁增加平台下拉，默认当前管理后台平台，选了以选的为准；分档未开启提示「管理后台未开启平台分档，请先开启」，所设平台不可用提示握手失败，两种都不创建会话也不回退旧平台。实现处写 design:resume-platform-dropdown（两端）与 design:resume-no-fallback。",
+    "error_behavior": "失败只提示不静默换平台。",
+    "acceptance_example": "session-archive 测试覆盖正常/分档未开启/平台不可用三情形与显式改选。",
+    "files": [
+     "src/session-archive.mjs",
+     "src/server.mjs",
+     "public/app.mjs",
+     "public/views.mjs",
+     "public/styles.css",
+     "mobile/app/www/pages/sessions.mjs",
+     "mobile/app/www/pages/sessions.css",
+     "test/session-archive.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "resume-scheduling"
+     ]
+    }
+   },
+   "issue": 537
+  },
+  {
+   "id": "decision-card",
+   "title": "设计会话产品取舍以会话内决策卡呈现，点选或口头回答均记录并回写（两端）",
+   "depends_on": [
+    "resume-platform"
+   ],
+   "integration_after": [],
+   "parallel_group": "wave-3",
+   "status": "planned",
+   "complexity": "heavy",
+   "contract": {
+    "input": "设计稿 ⑨；docs/scheduling-contract.md「待我处理卡片陈述规则」。设计会话当前只能用文字提问，没有发产品决策卡的通道。",
+    "output": "设计会话产出 decisions[] 未决条目时，两端会话内出决策卡：产品语言标题、每个选项收益与代价、推荐理由；点选或会话里口头回答等效，记录所选、选择人、时间并回写该条 decision 的 chosen，选后不可再改；选项不足两个或推荐不在选项内的卡退回设计会话重写、不展示。实现处写 design:decision-pick-option（两端）与 design:decision-pick-by-word、design:decision-writeback。",
+    "error_behavior": "不合格卡不展示；未决期间不进入拆解。",
+    "acceptance_example": "decision-card 测试覆盖待决/已选定/不合格卡与口头回答。",
+    "files": [
+     "src/decision-card.mjs",
+     "src/scheduling-session.mjs",
+     "src/server.mjs",
+     "public/app.mjs",
+     "public/views.mjs",
+     "public/styles.css",
+     "mobile/app/www/pages/sessions.mjs",
+     "mobile/app/www/pages/sessions.css",
+     "test/decision-card.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "decision-card"
+     ]
+    }
+   },
+   "issue": 538
+  },
+  {
+   "id": "design-confirm-card",
+   "title": "设计稿确认卡：待我处理里点卡或口头确认，设计稿摘要变化即失效（两端）",
+   "depends_on": [
+    "decision-card",
+    "notify-direct"
+   ],
+   "integration_after": [],
+   "parallel_group": "wave-4",
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "设计稿 ⑥；AGENTS.md §10 与设计稿门禁：设计稿未经主人确认不进入拆解。",
+    "output": "待我处理出现「设计稿待确认」卡，带打开预览/确认设计稿/需要修改；点卡与会话里口头确认等效，任一产生即记录确认人、时间、设计稿摘要；设计稿改动后摘要变化已有确认失效并提示重新确认；系统不代主人确认；开发中出现设计偏差只在卡片报告并走返工。实现处写 design:confirm-by-click（两端）、design:confirm-by-word、design:confirm-digest-invalidate。",
+    "error_behavior": "摘要不匹配时拒绝记录确认。",
+    "acceptance_example": "design-confirm 测试覆盖点卡/口头/摘要变化三条路径。",
+    "files": [
+     "src/design-confirm.mjs",
+     "src/server.mjs",
+     "public/app.mjs",
+     "public/views.mjs",
+     "public/styles.css",
+     "mobile/app/www/pages/notify.mjs",
+     "mobile/app/www/pages/notify.css",
+     "test/design-confirm.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "design-confirm-card"
+     ]
+    }
+   },
+   "issue": 539
+  },
+  {
+   "id": "integration-review",
+   "title": "整合审阅：双端逐面比对设计稿 + 全量验证",
+   "depends_on": [
+    "auth-boundary",
+    "brand-icons",
+    "overview-boxes",
+    "session-composer",
+    "max-sessions-prompts",
+    "notify-direct",
+    "resume-platform",
+    "decision-card",
+    "design-confirm-card"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "integration_review": true,
+   "read_only": true,
+   "contract": {
+    "input": "全部节点合并结果、PR、测试与跨模块契约。",
+    "output": "只读整合审阅：npm test 与 npm run test:browser 全绿；设计稿 9 个设计面两端逐面核对；用户可见字符串无 Autoloop；剩余问题清单。",
+    "error_behavior": "发现 P0–P2 即拦截，不替节点返工。",
+    "acceptance_example": "审阅报告逐项核对 PRD 成功标准，每个设计面 App 与网页一致。",
+    "files": [
+     "docs/2026-12-03-app-parity-fixes-spec.md"
+    ]
+   },
+   "issue": 540
+  },
+  {
+   "id": "deploy-live",
+   "title": "部署控制台并核对线上是新版本，构建新 APK（授权点）",
+   "depends_on": [
+    "integration-review"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "integration-review 通过；创建 run 时勾选 deploy 才执行（默认关闭）。",
+    "output": "控制台重启后线上加载的是合并后的版本：网页重新加载能看到附件按钮、NoMoTo 顶栏与星标；新 APK 构建挂产物页。",
+    "error_behavior": "前置不满足（开放 PR≠0、测试未绿）即停止并报告；部署失败给出回滚口径，不自动重试。",
+    "acceptance_example": "线上网页源码含 design:composer-attach-multi 标记；产物页可下载新 APK 且桌面图标为原图标。",
+    "files": [
+     "package.json",
+     "docs/2026-12-03-app-parity-fixes-spec.md"
+    ]
+   },
+   "issue": 541
+  }
+ ],
+ "optionalHighRiskActions": [
+  "deploy"
+ ]
+}

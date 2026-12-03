@@ -1,0 +1,275 @@
+{
+ "schema": 1,
+ "designId": "app-parity-fixes-2026-12-03",
+ "artifacts": [
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/refs/app-parity-fixes.html",
+   "sha256": "658cf7c8df81872476096e448a43132f7b435a2bc1a88b46d2947cd911ab3244"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/verifiers/app-parity-fixes.verify.mjs",
+   "sha256": "17629491ff59903beab00f701069240a5ada977355859103469ea02a4ef5cde5"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/verifiers/app-parity-fixes-fallback.mjs",
+   "sha256": "a1f3e2725588651918d89141299540d55a0ae046b3966bad6f9a05ad3c45a040"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-8c.png",
+   "sha256": "bfcc1b0fa931b14bb241372c76ab4f04374b67d02363c98d9cb12edfdacdf5f3"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-9w.png",
+   "sha256": "27ed3603010ebc278f64f8645741ab132ff517abb5308eb9df6c8e42a48956b2"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-Em.png",
+   "sha256": "2ed4c251cedd5486399c8727cb7115d785494ae5c3325ef3b827b04e99f4be69"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-FS.png",
+   "sha256": "d35dbfff175b83c13ef59cf924abfc810f7b6a158595d7417c5498ea8c7c7ed1"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-Gc.png",
+   "sha256": "ab93096331e7cd8ec379f73f1e9adcaaa9ee1115c9f4ff10411a811fb9700174"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-Lf.png",
+   "sha256": "4a82bc1e9923576275869998925ce0ae021a79aa18b24a0dd87ad6b61ca85053"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-QZ.png",
+   "sha256": "a4dfe340a61f1ed36c509e664a2348d777f318426b2c4a01e911fa8d3064514c"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-RJ.png",
+   "sha256": "ed346eb1e3f0280f15709393705899b3ff55c20b88f4e0308006b3c33cf5fe14"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-Tr.png",
+   "sha256": "6adcfc9dd1e1b82b985d223fc8a01c8e8f0dd3b9051d38062674b2380af79a50"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-as.png",
+   "sha256": "bd24fd383253bf8d43f0a81f11c071d76d1d555114376dd647cd9fb38fa0a9da"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-fO.png",
+   "sha256": "1ee4cd9ff371dcb2e3938097e434f6fb8731688ed7165e61fc63693ad5b2f455"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-o-.png",
+   "sha256": "87cb2f2ffe992652bb4fa768c73719a37b5852ab17fbf8e170e888f7a42b0761"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-preview-96.png",
+   "sha256": "4c084654aaff53b59849b053a08f2865a2cb209e135f52571f1e1aa907da69de"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-wb.png",
+   "sha256": "40911a00922868686854a4804b93fd6e56b503664696de03f450bff690affb6d"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-yn.png",
+   "sha256": "72b71c3581ca3b5a23b1c168d69b9d855b3f184fa079902a01f088eb4f0607d5"
+  },
+  {
+   "path": "docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/old-zr.png",
+   "sha256": "9597f4a522d7216db30ebc08ae17ce206d7a164f72f101f28f4472d018ceff8b"
+  }
+ ],
+ "verifierPath": "docs/design/2026-12-03-app-parity-fixes-baseline/verifiers/app-parity-fixes.verify.mjs",
+ "fallbackVerifierPath": "docs/design/2026-12-03-app-parity-fixes-baseline/verifiers/app-parity-fixes-fallback.mjs",
+ "surfaces": [
+  {
+   "id": "overview-cost-boxes",
+   "route": "overview",
+   "viewports": [
+    "402x874"
+   ],
+   "states": [
+    "default",
+    "data-missing"
+   ],
+   "interactions": [
+    "overview-cost-top",
+    "overview-boxes-static"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-03-app-parity-fixes-baseline/refs/app-parity-fixes.html"
+   ]
+  },
+  {
+   "id": "session-composer",
+   "route": "sessions#composer",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "idle",
+    "busy",
+    "busy-queued",
+    "multi-attach",
+    "queue-empty-steer",
+    "file-too-large",
+    "interrupt-empty",
+    "interrupt-with-text"
+   ],
+   "interactions": [
+    "composer-attach-multi",
+    "composer-interrupt",
+    "composer-steer-now",
+    "composer-status-line",
+    "composer-queue-edit-stable"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-03-app-parity-fixes-baseline/refs/app-parity-fixes.html"
+   ]
+  },
+  {
+   "id": "max-sessions",
+   "route": "admin#platform-models",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "loaded",
+    "saved",
+    "out-of-range",
+    "failed"
+   ],
+   "interactions": [
+    "maxsessions-same-prompts",
+    "maxsessions-retry"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-03-app-parity-fixes-baseline/refs/app-parity-fixes.html"
+   ]
+  },
+  {
+   "id": "notify-direct",
+   "route": "notify",
+   "viewports": [
+    "402x874"
+   ],
+   "states": [
+    "permission-located",
+    "new-reply",
+    "handled",
+    "multi-node"
+   ],
+   "interactions": [
+    "notify-locate-highlight",
+    "notify-handled-hint"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-03-app-parity-fixes-baseline/refs/app-parity-fixes.html"
+   ]
+  },
+  {
+   "id": "resume-scheduling",
+   "route": "sessions#archive",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "ok",
+    "tier-off",
+    "platform-unavailable",
+    "explicit-platform"
+   ],
+   "interactions": [
+    "resume-platform-dropdown",
+    "resume-no-fallback"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-03-app-parity-fixes-baseline/refs/app-parity-fixes.html"
+   ]
+  },
+  {
+   "id": "design-confirm-card",
+   "route": "pending#design-confirm",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "pending",
+    "confirmed",
+    "revise",
+    "invalidated"
+   ],
+   "interactions": [
+    "confirm-by-click",
+    "confirm-by-word",
+    "confirm-digest-invalidate"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-03-app-parity-fixes-baseline/refs/app-parity-fixes.html"
+   ]
+  },
+  {
+   "id": "auth-boundary",
+   "route": "sessions#permission",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "default"
+   ],
+   "interactions": [
+    "auth-six-categories-only",
+    "auth-no-design-readonly-gate"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-03-app-parity-fixes-baseline/refs/app-parity-fixes.html"
+   ]
+  },
+  {
+   "id": "brand-icon",
+   "route": "topbar",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "default"
+   ],
+   "interactions": [
+    "brand-name-nomoto",
+    "brand-powered-by-link",
+    "brand-star-link",
+    "launcher-icons-original"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-03-app-parity-fixes-baseline/refs/app-parity-fixes.html"
+   ]
+  },
+  {
+   "id": "decision-card",
+   "route": "sessions#decision",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "pending",
+    "chosen",
+    "rejected-card"
+   ],
+   "interactions": [
+    "decision-pick-option",
+    "decision-pick-by-word",
+    "decision-writeback"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-03-app-parity-fixes-baseline/refs/app-parity-fixes.html"
+   ]
+  }
+ ]
+}
