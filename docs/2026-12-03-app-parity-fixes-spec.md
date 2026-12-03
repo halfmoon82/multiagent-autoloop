@@ -31,3 +31,38 @@
 - `npm test`
 - `npm run test:browser`
 - `grep -rn "Autoloop" public mobile/app/www`（排除 `Autoloop[A-Z]` 内部标识符与 window.Autoloop*，用户可见部分无输出）
+
+## 整合审阅（integration-review，2026-12-04，main a0a36ea）
+结论：**拦截**。最大会话数（App）有 P1，总览（App）有 P2，修复在未合并的 #581；#581 合并后复审这两个设计面即可放行。
+
+### 测试与验收命令
+- `npm test`：2897 项、2895 通过、0 失败（2 项跳过），在干净环境下跑（`env -i HOME PATH`）。直接在 worker 环境里跑会失败 11 项：`AGENT_AUTOLOOP_HOME` 被继承导致项目发现排除了测试目录，`ANTHROPIC_API_KEY`/`CLAUDE_*` 被继承导致平台探查判定变化。代码本身没问题（P3，测试隔离）。
+- `npm run test:browser`：10 组全部 PASS。
+- 设计标记：verifier 的 25 个交互、37 处 `design:<id>` 标记全部存在。
+- `grep -rn "Autoloop" public mobile/app/www`（排除内部标识符）：只剩 `mobile/app/www/shell.mjs:230` 一行代码注释，界面不可见。
+
+### 9 个设计面逐面核对
+| 设计面 | 节点 PR | App | 网页 | 结论 |
+|---|---|---|---|---|
+| 授权边界 | #548 | 同一服务端逻辑 | 同一服务端逻辑 | 通过：`src/session-permission.mjs` 已无设计会话「只读以外一律询问」，只剩 6 类 |
+| 图标与顶栏品牌位 | #555 | NoMoTo、powered by halfmoon82、空心星标，均链到仓库页；桌面/圆形/前景图标与原图标逐字节一致，通知小图标与 mdpi 圆形由原图等比缩放 | 标题 NoMoTo，顶栏同款文案与链接，图标共用 `/mobile/icon.svg`（内嵌原图标） | 通过 |
+| 总览页 | #550 | 今日费用已置顶 + 四方框，但底部「今日用量」区块仍在（费用出现两次），四方框上方还挂着「四类任务计数」标题 | 网页不改（非目标） | **P2**：与设计稿不一致，#581 删除重复区块与标题 |
+| 会话对话框 | #569 | 添加附件（多选、单个 ≤5MB）、打断、立即引导、空队列提示、状态小字 | 同一套文案（`QUEUE_EMPTY_HINT` 等同字） | 通过 |
+| 最大会话数 | #549 | 经隧道访问时请求 `/api/session-limit`，隧道只放行 `/api/mobile/*`，读取恒为「读取失败（404）」，保存也失败 | 本机正常 | **P1**：App 远程使用时该设计面四个状态都到不了。#581 新增 `/api/mobile/session-limit` |
+| 通知直达 | #560 | 定位并高亮卡，已处理提示 | 仅 App | 通过 |
+| 继续调度 | #586 | 平台下拉，失败不回退旧平台 | 同 | 通过 |
+| 设计会话决策卡 | #587 | 点选或口头回答，回写 `decisions[].chosen` | 同 | 通过 |
+| 设计稿确认卡 | #589 | 点卡或口头确认，摘要变化即失效 | 同 | 通过 |
+
+### PRD 成功标准
+- 9 个设计面与设计稿一致：7 个通过，总览、最大会话数（App）未通过，见上表。
+- 网页「添加附件」：代码已具备；线上是否为新版本由 deploy-live 核对，本节点不核。
+- 原图标与顶栏品牌：通过。
+- public/ 与 mobile/app/www/ 无用户可见 Autoloop：通过。
+- 设计会话放行前非 6 类操作不弹「待我允许」：通过（代码与回归测试）。
+
+### 剩余问题清单
+- P1 最大会话数（App 经隧道）404：修复在 #581（未合并）。
+- P2 App 总览费用重复、多余标题：修复在 #581（未合并）。
+- P3 服务端仍有用户可见的「Autoloop」：`src/hub.mjs` 连不上中台的报错（App 横幅会显示）、`src/mem-throttle.mjs` 内存告警推送标题、`src/scheduling-session.mjs` 调度会话自我介绍。不在 PRD 的 public/、mobile/app/www/ 范围内，建议后续统一为 NoMoTo。
+- P3 测试隔离：`npm test` 继承 worker 的 `AGENT_AUTOLOOP_HOME`、`ANTHROPIC_API_KEY`、`CLAUDE_*` 后有 11 项失败，测试应自行清理这些变量。
