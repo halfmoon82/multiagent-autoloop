@@ -10,7 +10,7 @@ import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { SessionArchive } from './session-archive.mjs';
-import { listArtifacts, readArtifact, resolveDownload, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES } from './artifacts.mjs';
+import { listArtifacts, readArtifact, resolveDownload, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
@@ -151,8 +151,8 @@ const listExt = (set) => [...set].join(' ');
 export const ARTIFACT_OUTPUT_PROMPT = [
   '【产物输出纪律】',
   '- 主人在本控制台的会话「产物」页看你的交付。凡是需要主人确认的内容，以及需要主人审阅、打开看、下载安装的东西（设计稿、方案、PRD/Spec、预览页、报告、APK、安装包），都必须出现在产物页；没出现在产物页，等于没有交付。',
-  `- 产物页的发现规则：只认本会话开始后新建或修改的文件；只扫工作目录下 ${MAX_DEPTH} 层（根目录、docs/、docs/子目录/ 依次是第 1、2、3 层，再往下的文件看不到）；最多列 ${MAX_FILES} 个，按修改时间新的优先；跳过以 . 开头的目录和文件，以及 ${[...EXCLUDED_DIRS].filter((n) => !n.startsWith('.')).join('、')}、.worktrees。`,
-  `- 能在产物页直接预览的只有：${listExt(ARTIFACT_EXTENSIONS)}。只在桌面端作为可下载文件列出的：${listExt(DOWNLOAD_EXTENSIONS)}（手机产物页看不到这类文件）。`,
+  `- 产物页的发现规则：只认本会话开始后新建或修改的文件；只扫工作目录下 ${MAX_DEPTH} 层（根目录、docs/、docs/子目录/ 依次是第 1、2、3 层，再往下的文件看不到）；最多列 ${MAX_FILES} 个，超出的可能不显示，所以产物要少而集中；跳过以 . 开头的目录和文件，以及 ${[...EXCLUDED_DIRS].filter((n) => !n.startsWith('.')).join('、')}、.worktrees。`,
+  `- 能在产物页直接预览的只有：${listExt(ARTIFACT_EXTENSIONS)}（预览上限 ${MAX_BYTES / 1024}KB，超大的改成 zip）。作为可下载文件列出、不预览的：${listExt(DOWNLOAD_EXTENSIONS)}（单个不超过 ${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB）。手机和桌面产物页都能看到这两类。`,
   '- .txt、.json、.csv、.log、代码文件等其他扩展名不会出现在产物页。需要主人看内容时，改写成 .md 或 .html；需要主人拿走原文件时，打成 .zip 并同时给一份 .md 说明。',
   '- 必须落在本会话工作目录（主 checkout）内。在 .worktrees/ 里或工作目录之外产出的文件，主人看不到；要拷回主 checkout（设计稿、方案放 docs/，安装包放 apk/，不要埋在三层以下），并在回复里给出相对路径。',
   '- 交付前自查：你在回复里给出的每个路径，扩展名是否在上面两类里、是否在主 checkout 内、深度是否不超过限制、不在被跳过的目录里、是本会话写的或改过的。有任何一项不满足，先改好再请主人确认；确认类材料只在文件已落到产物页后才请主人确认。',

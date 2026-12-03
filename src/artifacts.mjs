@@ -11,7 +11,7 @@ export const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
 export const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.worktrees', 'dist', 'build', 'coverage', '.next', '.cache']);
 export const MAX_DEPTH = 3;
 export const MAX_FILES = 50;
-const MAX_BYTES = 500 * 1024;
+export const MAX_BYTES = 500 * 1024;
 
 function insideRoot(root, target) {
   return target === root || target.startsWith(root + path.sep);
@@ -30,8 +30,8 @@ function assertInside(root, relPath) {
 }
 
 // since：只收会话开始后新建/修改的文件（按 mtime），否则同项目所有会话看到的都是整个仓库的旧文档。
-// 结果按修改时间倒序，上限先留给最新产物。
-// includeFiles：桌面控制台额外列出可下载的二进制交付物（kind='file'）；缺省只列文档，手机产物页口径不变。
+// 结果按修改时间倒序；注意 maxFiles 在遍历中途截断、排序在截断之后，文件多时保留的是先遍历到的，不一定是最新的。
+// includeFiles：桌面控制台额外列出可下载的二进制交付物（kind='file'）；缺省只列文档；手机端 artifactsRoute 也传 includeFiles，同样会列出这些可下载文件。
 export function listArtifacts(cwd, { maxDepth = MAX_DEPTH, maxFiles = MAX_FILES, since = null, includeFiles = false } = {}) {
   if (!cwd) return [];
   const sinceMs = since ? Date.parse(since) : NaN;
