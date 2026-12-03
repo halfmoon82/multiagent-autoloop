@@ -10,3 +10,5 @@
 .notify-sw[aria-pressed="true"] { background: #1d3a2a; border-color: #2f5d40; }
 .notify-sw[aria-pressed="true"]::after { transform: translateX(18px); background: #6fce97; }
 .notify-sw.disabled { opacity: .35; pointer-events: none; }
+.notify-highlight { outline: 2px solid #6fce97; outline-offset: 2px; transition: outline-color .3s; }
+.notify-handled-hint { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: 50; padding: 8px 14px; border-radius: 10px; background: #171a21; border: 1px solid #2a2e39; color: #e6e8ee; font-size: 13px; }
