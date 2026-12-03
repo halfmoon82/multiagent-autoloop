@@ -470,19 +470,34 @@ export function mount(ctx) {
 
   // 悬浮底部：详情视图高度 = 可视视口（已扣软键盘）减去其顶部偏移，输入栏因此始终贴在键盘上方；
   // visualViewport 不可用时退回 CSS 的 100dvh 兜底。
+  // 高度以滚动容器 .content 的可视高度为准，减去详情区在容器内的固定偏移（与当前滚动位置无关）。
+  // 此前用 getBoundingClientRect().top：键盘弹出时系统把页面滚动一段，键盘收起的 resize 触发时仍停在滚动后位置，
+  // 量到错误的 top，详情区高度算错且不再重算——输入框悬空、顶部「回会话列表」滑不上去（2026-12-03 主人真机反馈）。
   const fitDetail = () => {
     if (state.view !== 'detail') { detailView.style.height = ''; return; }
     const vv = window.visualViewport;
-    if (!vv) { detailView.style.height = ''; return; }
-    const top = Math.max(0, detailView.getBoundingClientRect().top);
-    const bottomGap = Number.parseFloat(getComputedStyle(document.getElementById('app-main') || document.body).paddingBottom) || 0;
-    const navHeight = document.getElementById('tab-bar')?.getBoundingClientRect().height || 0;
-    detailView.style.height = `${Math.max(240, Math.floor(vv.height - top - bottomGap - navHeight))}px`;
+    const scroller = detailView.closest('.content');
+    if (!vv || !scroller) { detailView.style.height = ''; return; }
+    const offset = detailView.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+    detailView.style.height = `${Math.max(240, Math.floor(scroller.clientHeight - Math.max(0, offset)))}px`;
+  };
+  // 键盘收起后系统给出的视口尺寸会分几次到位：复位滚动并在随后几帧内重新定高，直到稳定。
+  let refitTimers = [];
+  const refitAfterKeyboard = () => {
+    for (const timer of refitTimers) clearTimeout(timer);
+    refitTimers = [0, 120, 350].map(delay => setTimeout(() => {
+      if (state.view !== 'detail') return;
+      const scroller = detailView.closest('.content');
+      if (scroller) scroller.scrollTop = 0;
+      window.scrollTo(0, 0);
+      fitDetail(); regrow();
+    }, delay));
   };
   if (window.visualViewport) {
-    window.visualViewport.addEventListener('resize', () => { fitDetail(); regrow(); });
+    window.visualViewport.addEventListener('resize', () => { fitDetail(); regrow(); refitAfterKeyboard(); });
   }
-  window.addEventListener('resize', () => { fitDetail(); regrow(); });
+  window.addEventListener('resize', () => { fitDetail(); regrow(); refitAfterKeyboard(); });
+  host.addEventListener('focusout', () => { if (state.view === 'detail') refitAfterKeyboard(); });
 
   // 页面栈与会话页子视图对齐：栈上最多一条会话页记录，代表当前子视图；回列表即全部出栈。
   // 此前各入口各自 pushView、只有「‹ 会话列表」按钮 popView：新建会话提交、归档恢复、详情内再开会话（通知点开）
