@@ -1,1 +1,1 @@
-{"agents":{"dev":{"name":"Dev"}},"rules":[{"name":"smoke","when":{"cron":"0 * * * *"},"to":"dev","cwd":"/tmp","prompt":"noop"}]}
+{"sources":{"local":{"name":"Local"}},"agents":{"dev":{"name":"Dev"}},"rules":[{"name":"try","when":{"source":"local","types":["try.*"]},"to":"dev","cwd":"/tmp","prompt":"noop"}]}

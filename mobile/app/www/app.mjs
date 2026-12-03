@@ -65,6 +65,7 @@ export function createDefaultHooks() {
     },
     pushView() {},
     popView() {},
+    currentView() { return null; },
     haptic: { tap() {}, success() {} },
     download() {},
     openSettings() {},
@@ -301,6 +302,8 @@ function boot() {
 
   hooks.pushView = view => { stack.push(view); renderViewState(); };
   hooks.popView = () => { const view = stack.pop(); renderViewState(); return view; };
+  // 栈顶只读：页面据此判断自己登记的子视图是否仍在栈上（避免重复入栈/漏出栈，见会话页 syncNavStack）。
+  hooks.currentView = () => stack.current();
 
   function showToast(text) {
     els.toast.textContent = text;

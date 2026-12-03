@@ -1,7 +1,8 @@
 // 调度会话每轮的资料包：项目 AGENTS.md + 调度契约 + 状态快照 + 上一轮结论 + 未收尾事项。
 // Hub 事件 detail 上限 4000 字节，正文只放「先读这个文件」的一行路径提示，完整资料落盘到运行目录。
 // 本模块只做文件组装与预算校验：Hub/HTTP 依赖一律由调用方经 provider 回调注入。
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { readLedger, queryActive } from './fix-ledger.mjs';
 
@@ -192,7 +193,7 @@ export function handoverSection(exchanges = []) {
  * guide：调度会话护栏/任务说明（首轮的调度提示词），放进资料文件而不是事件正文，避免挤掉用户原话。
  * exchanges：exchangesFrom(转录) 的结果；有则写交接段（上一轮用户原话 + 更早问答），并以其最后一轮回答作上一轮结论。
  */
-export async function buildSchedulingContext({ root, sessionId, turn, project, lastSummary = '', openItems = '', prevAgent = null, providers = {}, guide = '', userText = '', exchanges = [] } = {}) {
+export async function buildSchedulingContext({ root, sessionId, turn, attempt = 0, project, lastSummary = '', openItems = '', prevAgent = null, providers = {}, guide = '', userText = '', exchanges = [] } = {}) {
   if (!root || !sessionId) return null;
   // project 允许不存在：AGENTS.md/契约找不到时按「（未找到）」占位，资料照常落盘——
   // 项目路径本身也是资料，缺路径不应阻断每轮上下文。
@@ -219,14 +220,16 @@ export async function buildSchedulingContext({ root, sessionId, turn, project, l
   }
   if (openItems) parts.push('\n## 未收尾事项\n', String(openItems), '\n');
   const dir = path.join(root, CONTEXT_DIR);
-  const file = path.join(dir, `${sessionId}-turn${turn}.md`);
+  const digest = createHash('sha256').update(String(userText)).digest('hex');
+  const file = path.join(dir, `${sessionId}-turn${turn}-attempt${attempt}-${digest}.md`);
+  const tmp = `${file}.tmp-${randomUUID()}`;
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${file}.tmp-${process.pid}`;
     writeFileSync(tmp, parts.join('\n'), { mode: 0o600 });
-    renameSync(tmp, file);
+    try { linkSync(tmp, file); } catch (error) { if (error.code !== 'EEXIST') throw error; }
     return file;
   } catch { return null; }
+  finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
 }
 
 /** 事件正文尾部提示；没有资料文件时返回空串。 */

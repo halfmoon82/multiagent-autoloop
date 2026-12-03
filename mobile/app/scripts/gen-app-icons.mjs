@@ -1,132 +1,70 @@
 #!/usr/bin/env node
-// 可复现的 App 图标素材生成器（Issue #516）。
-// 唯一图形来源是仓库里的 mobile/app/www/icon.svg（深绿 #0f3d2e 底 + A 字形）：
-//   1) 用 Playwright 把 icon.svg 渲染成高分辨率母版 PNG（方形 / 圆形 / adaptive 前景）；
-//   2) 用 macOS 自带 sips 等比缩放到各密度，写入 mobile/app/native/res/mipmap-*；
-// 生成物（各密度 PNG）提交入库，构建期由 build-apk.mjs 覆盖进生成的 android 工程。
-// 不引入任何外部来源二进制，也不联网拉素材。仅本机开发时运行一次即可。
+// 可复现的 App 图标素材生成器：图标来源是设计基线里的 15 个原图标 PNG（取自 nomoto-release-2026-11-25.apk），
+// 不再渲染深绿 A 字标。
+// design:launcher-icons-original
+//   1) 各密度 legacy / round / adaptive 前景、通知小图标：有对应尺寸的原图标就逐字节复制；
+//   2) 原图标缺该尺寸（mdpi 圆形、通知小图标的其余密度）时，用同一张原图等比缩放（macOS sips）；
+//   3) www/icon.svg 内嵌 192px 原图标（两端顶栏共用，仍走既有的 /mobile/icon.svg 路由）。
+// 原图标只读，不改基线目录。仅本机开发时运行一次，生成物提交入库。
 //
 // 用法：node mobile/app/scripts/gen-app-icons.mjs
-// 若 Playwright 不在默认解析路径（例如在 git worktree 中运行），可设置
-//   PLAYWRIGHT_BASE=/path/to/node_modules   （该目录下需有 playwright 包）。
-import { mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const APP = path.resolve(here, '..');
-const ICON_SVG = path.join(APP, 'www', 'icon.svg');
+const ROOT = path.resolve(APP, '..', '..');
+export const ORIGINALS = path.join(ROOT, 'docs', 'design', '2026-12-03-app-parity-fixes-baseline', 'assets', 'original-icons');
 const RES = path.join(APP, 'native', 'res');
+const ICON_SVG = path.join(APP, 'www', 'icon.svg');
 
-// 各密度目标：mdpi 48 / hdpi 72 / xhdpi 96 / xxhdpi 144 / xxxhdpi 192（legacy 与 round）。
-const DENSITIES = [
-  ['mdpi', 48],
-  ['hdpi', 72],
-  ['xhdpi', 96],
-  ['xxhdpi', 144],
-  ['xxxhdpi', 192],
-];
-// adaptive 前景按 108dp 画布：mdpi=108 … xxxhdpi=432。
-const FG_DENSITIES = [
-  ['mdpi', 108],
-  ['hdpi', 162],
-  ['xhdpi', 216],
-  ['xxhdpi', 324],
-  ['xxxhdpi', 432],
-];
+// 原图标与用途的对应（按尺寸 + 外形：圆形图标四角透明、方形图标带圆角底）。
+export const LEGACY = [['mdpi', 'old-9w.png', 48], ['hdpi', 'old-yn.png', 72], ['xhdpi', 'old-FS.png', 96], ['xxhdpi', 'old-RJ.png', 144], ['xxxhdpi', 'old-o-.png', 192]];
+export const ROUND = [['mdpi', null, 48], ['hdpi', 'old-8c.png', 72], ['xhdpi', 'old-wb.png', 96], ['xxhdpi', 'old-fO.png', 144], ['xxxhdpi', 'old-Gc.png', 192]];
+export const FOREGROUND = [['mdpi', 'old-QZ.png', 108], ['hdpi', 'old-zr.png', 162], ['xhdpi', 'old-Em.png', 216], ['xxhdpi', 'old-Lf.png', 324], ['xxxhdpi', 'old-as.png', 432]];
+// 通知小图标：原图只有 36px（24dp@hdpi），其余密度由它等比缩放；drawable/ 放同一张 36px 作兜底。
+export const STAT = { original: 'old-Tr.png', hdpi: 36, scaled: [['mdpi', 24], ['xhdpi', 48], ['xxhdpi', 72], ['xxxhdpi', 96]] };
+// 缺尺寸的圆形图标（mdpi 48）从同密度最大的圆形原图缩放。
+const ROUND_SCALE_SOURCE = 'old-Gc.png';
+const SVG_SOURCE = 'old-o-.png';
 
-// adaptive 前景安全区 ~66%：把 icon.svg 里 A 的包围盒（高 116、宽 108，居中于 96,96）
-// 等比缩放到 108dp 画布的 66%（高 ~71.3dp），再居中。
-const A_PATH = 'M96 38 150 154h-24l-11-25H77l-11 25H42L96 38Zm0 42-14 33h28l-14-33Z';
-const SAFE_SCALE = (108 * 0.66) / 116; // ≈ 0.6145
+const src = name => {
+  const file = path.join(ORIGINALS, name);
+  if (!existsSync(file)) throw new Error(`缺少原图标 ${name}（${ORIGINALS}）`);
+  return file;
+};
 
-async function loadPlaywright() {
-  try {
-    return await import('playwright');
-  } catch (err) {
-    const base = process.env.PLAYWRIGHT_BASE;
-    if (base) {
-      try {
-        const req = createRequire(path.join(base, 'index.js'));
-        const resolved = req.resolve('playwright');
-        return await import(pathToFileURL(resolved).href);
-      } catch (err2) {
-        throw new Error(`无法加载 playwright：${err.message}；PLAYWRIGHT_BASE 解析失败：${err2.message}`);
-      }
-    }
-    throw new Error(`${err.message}\nPlaywright 不可用。请在本机安装 playwright（npm i -D playwright && npx playwright install chromium），或设置 PLAYWRIGHT_BASE 指向含 playwright 的 node_modules 后重跑。`);
-  }
+function sipsResize(from, to, px) {
+  const r = spawnSync('sips', ['-z', String(px), String(px), from, '--out', to], { encoding: 'utf8' });
+  if (r.error || r.status !== 0) throw new Error(`sips 缩放失败 ${path.basename(to)}：${r.error?.message || r.stderr || r.status}`);
 }
 
-function svgToHtml(svg, { square = 768, circle = false, foreground = false } = {}) {
-  if (foreground) {
-    const svgFg = `<svg xmlns="http://www.w3.org/2000/svg" width="${square}" height="${square}" viewBox="0 0 108 108">`
-      + `<g transform="translate(54 54) scale(${SAFE_SCALE.toFixed(4)}) translate(-96 -96)">`
-      + `<path d="${A_PATH}" fill="#FFFFFF" fill-rule="evenodd"/></g></svg>`;
-    return `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:transparent}#t{width:${square}px;height:${square}px}</style><div id="t">${svgFg}</div>`;
-  }
-  // 把 icon.svg 设成满铺：去掉固定尺寸属性，注入 width/height=100%。
-  const inline = svg
-    .replace(/<svg\b([^>]*)>/, (m, attrs) => `<svg ${attrs.replace(/\s(width|height)="[^"]*"/g, '')} width="100%" height="100%" preserveAspectRatio="xMidYMid meet">`);
-  const clip = circle ? 'border-radius:50%;overflow:hidden;' : '';
-  return `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:transparent}#t{width:${square}px;height:${square}px;${clip}}</style><div id="t">${inline}</div>`;
+function put(name, dir, file, px, note) {
+  const out = path.join(RES, dir);
+  mkdirSync(out, { recursive: true });
+  const target = path.join(out, file);
+  if (name) copyFileSync(src(name), target);
+  else sipsResize(src(note.from), target, px);
+  console.log(`[icons] ${dir}/${file} ${px}px ${name ? `← ${name}` : `← ${note.from} 等比缩放`}`);
 }
 
-async function renderPng(page, html, out, size) {
-  await page.setViewportSize({ width: size, height: size });
-  await page.setContent(html, { waitUntil: 'load' });
-  const el = await page.$('#t');
-  await el.screenshot({ path: out, omitBackground: true });
+function main() {
+  for (const [density, name, px] of LEGACY) put(name, `mipmap-${density}`, 'ic_launcher.png', px);
+  for (const [density, name, px] of ROUND) put(name, `mipmap-${density}`, 'ic_launcher_round.png', px, { from: ROUND_SCALE_SOURCE });
+  for (const [density, name, px] of FOREGROUND) put(name, `mipmap-${density}`, 'ic_launcher_foreground.png', px);
+
+  put(STAT.original, 'drawable', 'ic_stat_autoloop.png', STAT.hdpi);
+  put(STAT.original, 'drawable-hdpi', 'ic_stat_autoloop.png', STAT.hdpi);
+  for (const [density, px] of STAT.scaled) put(null, `drawable-${density}`, 'ic_stat_autoloop.png', px, { from: STAT.original });
+  // 旧的深绿 A 矢量通知图标与之同名，必须移除，否则同目录下两种格式冲突。
+  rmSync(path.join(RES, 'drawable', 'ic_stat_autoloop.xml'), { force: true });
+
+  const b64 = readFileSync(src(SVG_SOURCE)).toString('base64');
+  writeFileSync(ICON_SVG, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" role="img" aria-label="NoMoTo">\n  <image width="192" height="192" href="data:image/png;base64,${b64}"/>\n</svg>\n`);
+  console.log('[icons] www/icon.svg ← ' + SVG_SOURCE);
+  console.log('[icons] 完成：图标已按原图标重新生成。');
 }
 
-function sipsResize(src, dst, px) {
-  const r = spawnSync('sips', ['-z', String(px), String(px), src, '--out', dst], { encoding: 'utf8' });
-  if (r.error || r.status !== 0) {
-    throw new Error(`sips 缩放失败 ${path.basename(dst)}：${r.error?.message || r.stderr || r.status}`);
-  }
-}
-
-async function main() {
-  const svg = readFileSync(ICON_SVG, 'utf8');
-  const { chromium } = await loadPlaywright();
-  let browser;
-  let tmp;
-  try {
-    browser = await chromium.launch();
-    tmp = mkdtempSync(path.join(APP, 'scripts', '.icons-'));
-    const page = await browser.newPage({ deviceScaleFactor: 1 });
-
-    // 母版：方形 full icon 768px、圆形 round icon 768px、adaptive 前景 864px。
-    const masterFull = path.join(tmp, 'full.png');
-    const masterRound = path.join(tmp, 'round.png');
-    const masterFg = path.join(tmp, 'foreground.png');
-    await renderPng(page, svgToHtml(svg, { square: 768 }), masterFull, 768);
-    await renderPng(page, svgToHtml(svg, { square: 768, circle: true }), masterRound, 768);
-    await renderPng(page, svgToHtml(svg, { square: 864, foreground: true }), masterFg, 864);
-
-    for (const [density, px] of DENSITIES) {
-      const dir = path.join(RES, `mipmap-${density}`);
-      mkdirSync(dir, { recursive: true });
-      sipsResize(masterFull, path.join(dir, 'ic_launcher.png'), px);
-      sipsResize(masterRound, path.join(dir, 'ic_launcher_round.png'), px);
-      console.log(`[icons] mipmap-${density}/ic_launcher(.png / _round.png) ${px}px`);
-    }
-    for (const [density, px] of FG_DENSITIES) {
-      const dir = path.join(RES, `mipmap-${density}`);
-      mkdirSync(dir, { recursive: true });
-      sipsResize(masterFg, path.join(dir, 'ic_launcher_foreground.png'), px);
-      console.log(`[icons] mipmap-${density}/ic_launcher_foreground.png ${px}px`);
-    }
-  } finally {
-    if (browser) await browser.close();
-    if (tmp) rmSync(tmp, { recursive: true, force: true });
-  }
-  console.log('[icons] 完成：native/res 下各密度图标已更新。');
-}
-
-main().catch((err) => {
-  console.error(`[icons] 生成失败：${err.message}`);
-  process.exit(1);
-});
+try { main(); } catch (err) { console.error(`[icons] 生成失败：${err.message}`); process.exit(1); }

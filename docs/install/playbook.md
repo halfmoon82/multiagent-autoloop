@@ -63,7 +63,7 @@ CHECK() {
 
 | 阶段 | 检查项 id |
 | --- | --- |
-| local | `node-version`、`home-layout`、`console-reachable`、`rules-draft`、`selected-platform-*`、`project-root-*`、`project-roots` |
+| local | `node-version`、`home-layout`、`console-reachable`、`rules-draft`、`scheduling-route`、`selected-platform-*`、`project-root-*`、`project-roots` |
 | public（在 local 之后追加） | `public-host`、`tunnel-config`、`public-reachable`、`access-blocks-anonymous`、`mobile-api` |
 
 `skip` 不算失败（例如没给设备令牌时 `mobile-api` 为 skip）。`mobile-api` 正常安装时保持 skip，手机绑定改用 2.6 的验证命令确认。
@@ -199,6 +199,8 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 
 开发规则必须 `resume: false`：每轮业务新建普通会话，完成/失败时关闭并留存档；不恢复旧 ACP 进程，也不支持通用业务续跑。启动前由客户端生成请求身份，同一身份只启动一次且绑定完整启动参数；即使启动响应丢失，也按该身份取消。初始化期间取消会阻止后续业务提示词，取消先到时拒绝迟到的创建请求。
 
+调度规则使用 `resume: true`：桥接依据调度事件绑定已登记项目，恢复同一 ACP 会话并重新核验权限模式；控制台重启后从运行目录的续接记录恢复绑定。卡片回答和定时复查沿用已有绑定，无法核验时停止，不新开业务会话。调度执行中需要用户批准的权限请求同时显示在对应调度会话。
+
 开发桥接关闭 worker 会话时，先取消未答复的权限卡；ACP 取消和关闭请求各最多等待 1 秒，超时也继续关闭连接、留存会话与权限审计。随后终止本次启动拥有的进程：POSIX 使用独立进程组，先 SIGTERM、150 毫秒后 SIGKILL（含组内后代）；Windows 使用该子进程的 taskkill 进程树清理。清理结束才释放工作区槽位，不扫描或终止其他会话进程。交互式会话与 Hub 调度会话的关闭方式不变。
 
 上游 Hub 即使规则为 `resume: false`，遇到损坏回执仍会携带上一轮 `session` 发送 `repairPrompt`。桥接返回的是私有请求标识：仅对同一工作区、命令和模型的已完成答复接受这种回执修复。控制台从私有记录取原始最终答复（包括待决问题和原回执），以新 ACP 会话的 `plan` 模式重写回执，并通过既有权限裁定和审计明确拒绝所有工具请求；不附业务分支操作提示，不重做文件编辑或命令。完整重写文本仍交给 Hub 原有回执解析器校验，不剥除损坏回执或伪造成功。私有记录只在当前控制台进程中保留；重启后或记录缺失时拒绝修复，不重跑业务。
@@ -261,7 +263,23 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 
 ### 1.9 阶段一总自检
 
+#### 接通调度会话
+
+先在「管理后台 → 平台与模型」配置调度主平台与档位，并确认对应执行者已登记、接单程序在线。控制面目录必须是当前安装包的绝对目录。执行以下命令预览并安装；程序复用当前选择的执行者，不修改其权限，检查草稿后备份并原子替换规则：
+
+```bash
+node scripts/configure-scheduling.mjs --root "$AGENT_AUTOLOOP_HOME" --cwd "$(pwd -P)" --dry-run
+node scripts/configure-scheduling.mjs --root "$AGENT_AUTOLOOP_HOME" --cwd "$(pwd -P)"
+"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" check "$AGENT_AUTOLOOP_HOME/rules.json"
+"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" emit scheduling.message --dry-run
+CHECK scheduling-route
+```
+
+预演须显示匹配的调度规则，再到控制台创建新的调度会话，发送一条最小只读请求，核实产生 run 且回复对应项目。若命令提示执行者不存在，先完成平台与模型设置；若规则暂停，先用上游 `agent-autoloop resume <规则名>` 恢复。预演仅检查静态路由，不证明 worker 在线或实际运行成功。原生 Hub 的启动目录来自规则，目标项目来自事件资料；二者可能不同，执行者须显式核对目标项目路径。
+
 - **验证**：`node scripts/doctor.mjs --phase local`，退出码 0、末行 `结果：全部通过`。
+- `scheduling-route` 检查缺少 `scheduling.message` 接收规则时，调度会话未接线，不得报告安装完成。上游 `init` 的试运行规则不包含本控制台的调度规则；规则存在也只证明静态匹配，需另核验是否暂停、执行者、项目工作目录与权限，再通过受控派发验证。
+- 上游规则的 `cwd` 固定，不能把事件里的项目路径当作进程启动目录；也不能为通过检查擅自改变执行者权限。现有安装不覆盖或删除原规则。
 - doctor 中出现「需本人核实登录」或「ACP 握手未验证」时，保留为未验收状态，不把它改写成平台可用；ACP `initialize` 仅核验协议适配，不代表认证或模型调用成功。只对用户实际选择的平台逐项检查。
 - **失败修复**：按每个 `✗` 项下的「修复：」处理，回到对应步骤，修好后重跑本步。
 - **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。有自己的域名和 Cloudflare 账号时，可以让我继续做阶段二，开通手机远程管理。」
@@ -414,6 +432,7 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 | `home-layout` 缺 `config.json` | 1.4（上游 `init`） |
 | owner 验证不过 | 1.5 |
 | `home-layout` 缺 `rules.json` 或 `rules-draft` 不过 | 1.6 |
+| `scheduling-route` 不过 | 1.9，先核实调度接线与权限 |
 | `selected-platform-*` 未通过或待核实 | 1.1a |
 | `project-root-*` 不过 | 1.6 |
 | `console-reachable` 不过 | 1.7 |

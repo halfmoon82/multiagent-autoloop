@@ -1,0 +1,12 @@
+/* 顶栏品牌位：原图标 + NoMoTo；「powered by halfmoon82」与空心星标是顶栏下的一行小字，
+   不并入顶栏同一行（402 宽屏幕上会把项目筛选挤成 0 宽）。 */
+.brand-gem { background: none; }
+#app-main .brand-credit {
+  flex: none; display: flex; align-items: center; gap: 0.5rem;
+  margin: -0.4rem 0 0.4rem 3.2rem; height: 1.3rem;
+}
+/* 视觉保持小字，44dp 点按热区用伪元素扩张（不撑高这一行）。 */
+#app-main .brand-credit a { position: relative; min-height: 0; min-width: 0; text-decoration: none; }
+#app-main .brand-credit a::after { content: ""; position: absolute; left: -6px; right: -6px; top: 50%; height: 44px; transform: translateY(-50%); }
+.brand-powered { font-size: 0.62rem; color: var(--ink-soft); white-space: nowrap; }
+.brand-star { border: 1px solid var(--line); background: #fff; border-radius: 0.4rem; padding: 0 0.35rem; font-size: 0.68rem; line-height: 1.3; color: var(--brand-ink); }

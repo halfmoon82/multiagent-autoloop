@@ -67,15 +67,15 @@ function listTree(dir, base = dir) {
   }).sort();
 }
 
-test('doctor local：干净机器连跑两次结果一致，CLI 退出码 0', async () => {
+test('doctor local：干净机器缺少调度规则时明确失败，结果可重复', async () => {
   const { home } = freshMachine(); const c = await fakeConsole();
   try {
     const env = { AGENT_AUTOLOOP_HOME: home, AUTOLOOP_CONSOLE_URL: c.url };
     const a = await run('doctor.mjs', ['--phase', 'local', '--json'], env);
     const b = await run('doctor.mjs', ['--phase', 'local', '--json'], env);
-    assert.equal(a.code, 0); assert.equal(b.code, 0);
+    assert.equal(a.code, 1); assert.equal(b.code, 1);
     assert.equal(a.stdout, b.stdout);
-    assert.ok(JSON.parse(a.stdout).checks.every(x => !['fail', 'pending'].includes(x.status)));
+    assert.equal(JSON.parse(a.stdout).checks.find(x => x.id === 'scheduling-route').status, 'fail');
     assert.equal(JSON.parse(a.stdout).checks.find(x => x.id === 'selected-platforms').status, 'skip');
   } finally { await close(c.server); }
 });

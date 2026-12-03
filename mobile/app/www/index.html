@@ -9,6 +9,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./brand.css">
   <!-- 页面模块各自的样式：由受限静态服务 /mobile/pages/<kebab>.css 提供 -->
   <link rel="stylesheet" href="./pages/core.css">
   <link rel="stylesheet" href="./pages/sessions.css">
@@ -59,13 +60,14 @@
     <!-- 主界面：仅生物识别通过后显示。各页面模块只改自己的容器，跨页互调走 ctx.hooks。 -->
     <main id="app-main" class="screen" hidden aria-label="控制台">
       <header class="app-header">
-        <div class="brand"><img class="brand-gem" src="./icon.svg" alt="" aria-hidden="true" width="40" height="40"><div><strong>NoMoTo</strong><small id="device-name">未绑定设备</small></div></div>
+        <div class="brand"><img class="brand-gem" src="./icon.svg" alt="" aria-hidden="true" width="40" height="40"><div><!-- design:brand-name-nomoto --><strong>NoMoTo</strong><small id="device-name">未绑定设备</small></div></div>
         <div class="header-meta">
           <span id="connection-status" class="connection-dot" data-state="offline" role="img" aria-label="未连接" title="未连接"></span>
           <div id="project-filter-root" aria-label="全局项目筛选"></div>
           <button id="open-settings" type="button" class="gear-btn" aria-label="设备与偏好">&#9881;</button>
         </div>
       </header>
+      <div class="brand-credit"><!-- design:brand-powered-by-link --><a class="brand-powered" href="https://github.com/halfmoon82/multiagent-autoloop" target="_blank" rel="noopener noreferrer">powered by halfmoon82</a><!-- design:brand-star-link --><a class="brand-star" href="https://github.com/halfmoon82/multiagent-autoloop" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 上给项目加星（新窗口）" title="在 GitHub 上给项目加星">☆</a></div>
 
 
 

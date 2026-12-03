@@ -428,7 +428,18 @@ export function mount(ctx) {
   }
   window.addEventListener('resize', () => { fitDetail(); regrow(); });
 
-  const showView = name => {
+  // 页面栈与会话页子视图对齐：栈上最多一条会话页记录，代表当前子视图；回列表即全部出栈。
+  // 此前各入口各自 pushView、只有「‹ 会话列表」按钮 popView：新建会话提交、归档恢复、详情内再开会话（通知点开）
+  // 等路径回到列表时栈里残留记录，壳的下拉手势在 stack.depth > 0 时一律不武装——
+  // 会话列表从此下拉不刷新，只能杀 App（2026-12-03 主人真机反馈）。
+  const syncNavStack = (name, navId) => {
+    const hooks = ctx.hooks;
+    if (typeof hooks?.currentView !== 'function' || typeof hooks.popView !== 'function') return;
+    while (hooks.currentView()?.type === 'sessions') hooks.popView();
+    if (name !== 'list' && typeof hooks.pushView === 'function') hooks.pushView({ type: 'sessions', view: name, ...(navId ? { id: navId } : {}) });
+  };
+  const showView = (name, { navId = null } = {}) => {
+    syncNavStack(name, navId);
     state.view = name;
     if (name !== 'detail') stopDetailPolling();
     // 详情轮询只更新快照不重绘隐藏的列表；回到列表时按当前类型/搜索/项目筛选重建一次，不显示旧状态。
@@ -457,7 +468,6 @@ export function mount(ctx) {
   });
 
   const goList = () => {
-    if (typeof ctx.hooks?.popView === 'function' && state.view !== 'list') ctx.hooks.popView();
     showView('list');
     saveContext();
   };
@@ -789,12 +799,11 @@ export function mount(ctx) {
     state.permissionKey = (session.pendingPermissions || []).map(item => item.id).join(',');
     renderDetailActions();
     renderDetailMeta(session);
-    showView('detail');
+    showView('detail', { navId: session.id });
     renderQuestion();
     renderMessages();
     // 定位到底部必须发生在消息渲染之后：先滚后渲染会被新内容把位置顶回最上面。
     if (state.follow) scrollToBottom();
-    if (typeof ctx.hooks?.pushView === 'function') ctx.hooks.pushView({ type: 'sessions', view: 'detail', id: session.id });
     state.detailSessionId = session.id;
     syncActiveSession();
     startDetailPolling();
@@ -1002,6 +1011,8 @@ export function mount(ctx) {
     win: window, doc: document,
     onForeground: () => {
       if (state.view === 'detail' && state.detailSessionId) { startDetailPolling(); void refreshDetail({ force: true }); }
+      // 停在列表时回前台同样重取：后台期间网页端关闭/新建的会话立即对齐，不必再下拉。
+      else if (state.view === 'list' && !host.hidden) void load({ quiet: true });
     },
   });
 
@@ -1392,8 +1403,7 @@ export function mount(ctx) {
       archiveBody.appendChild(box);
     }
     archiveRestore.hidden = Boolean(detail.empty);
-    showView('archive');
-    if (typeof ctx.hooks?.pushView === 'function') ctx.hooks.pushView({ type: 'sessions', view: 'archive', id: record.id });
+    showView('archive', { navId: record.id });
   }
   archiveBack.addEventListener('click', goList);
   archiveRestore.addEventListener('click', () => { void restoreArchive(state.archiveRecord, archiveRestore); });
@@ -1611,7 +1621,6 @@ export function mount(ctx) {
     renderNewForm();
     // 平台清单每次进入新建页刷新一次；读取失败保留「默认平台」，不阻断创建。
     if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; renderNewForm(); }).catch(() => {});
-    if (typeof ctx.hooks?.pushView === 'function') ctx.hooks.pushView({ type: 'sessions', view: 'new' });
   });
   searchInput.addEventListener('input', event => {
     state.query = event.target.value;

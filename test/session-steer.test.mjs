@@ -218,7 +218,8 @@ test('Hub 打断带文本：新轮 post 失败不推进轮次，文本可用同�
     client.calls.push(['postEvent', event]);
     return { event: 7190, duplicate: false, routed: true, paused: false };
   };
-  await manager.send(started.id, '重试文本', { interrupt: false });
+  await assert.rejects(manager.send(started.id, '不同内容', { interrupt: false }), /内容.*不一致/);
+  await manager.send(started.id, '别丢了我', { interrupt: false });
   const posted = client.calls.filter(call => call[0] === 'postEvent').map(call => call[1]);
   assert.equal(posted.at(-1).id, `console:${started.id}:turn:2`, '失败后重试必须仍用 turn 2');
 });
