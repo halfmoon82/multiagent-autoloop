@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>检查更新 + 新建项目 AGENTS.md 初始化 · 可交互设计稿</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;background:#0b0d11;color:#e8eaf0;padding:24px}
+h1{font-size:18px;margin:0 0 4px}.note{font-size:12px;color:#8b91a0;margin-bottom:20px;line-height:1.7}
+.grid{display:flex;gap:28px;flex-wrap:wrap;align-items:flex-start}
+.frame{background:#0f1115;border:1px solid #23262e;border-radius:12px;position:relative;overflow:hidden}
+.web{width:620px;min-height:420px}.app{width:402px;min-height:520px}
+.cap{font-size:12px;color:#6ea8fe;margin:0 0 8px;font-weight:600}
+.head{padding:14px 16px;border-bottom:1px solid #23262e;font-weight:600;font-size:15px}
+.panel{margin:14px 16px;border:1px solid #23262e;border-radius:10px;background:#14171d}
+.prow{padding:12px 14px;display:flex;align-items:center;gap:10px;border-bottom:1px solid #1b1e25}
+.prow:last-child{border-bottom:0}
+.prow .t{font-size:14px;font-weight:600}.prow .s{font-size:12px;color:#8b91a0;margin-top:2px;line-height:1.6}
+.grow{flex:1}
+.btn{border-radius:8px;padding:8px 14px;font-size:13px;cursor:pointer;border:1px solid #2a2e39;background:#171a21;color:#c9d4ea}
+.btn.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+.btn:disabled{opacity:.5;cursor:default}
+.badge{font-size:11px;border-radius:99px;padding:2px 9px;border:1px solid #2a2e39;color:#8b91a0;white-space:nowrap}
+.badge.new{color:#f5c26b;border-color:#6b5320;background:#2a2212}
+.badge.ok{color:#7fd79a;border-color:#1d4d2b;background:#12241a}
+.badge.err{color:#e08f8f;border-color:#5a2626;background:#2a1515}
+.result{margin:0 16px 14px;border-radius:10px;padding:12px 14px;font-size:13px;line-height:1.7;display:none}
+.result.show{display:block}
+.result.new{border:1px solid #6b5320;background:#2a2212}
+.result.ok{border:1px solid #1d4d2b;background:#12241a;color:#7fd79a}
+.result.err{border:1px solid #5a2626;background:#2a1515;color:#e08f8f}
+.result .acts{margin-top:10px;display:flex;gap:8px;flex-wrap:wrap}
+.field{margin:12px 16px 0}.field label{display:block;font-size:12px;color:#8b91a0;margin-bottom:6px}
+.field input[type=text]{width:100%;box-sizing:border-box;background:#171a21;border:1px solid #2a2e39;border-radius:10px;color:#e8eaf0;padding:10px;font-size:14px}
+.opt{margin:12px 16px 0;border:1px solid #23262e;border-radius:10px;padding:10px 12px;background:#14171d}
+.opt label{display:flex;gap:8px;align-items:flex-start;font-size:13px;cursor:pointer;line-height:1.5}
+.opt .hint{font-size:12px;color:#8b91a0;margin:4px 0 0 24px;line-height:1.6}
+.sub{margin:10px 0 0 24px;padding-left:12px;border-left:2px solid #2a2e39;display:none}
+.sub.show{display:block}
+.sub .hint{margin-left:24px}
+.preview{margin:12px 16px 0;font-size:12px;color:#8b91a0;font-family:ui-monospace,monospace;line-height:1.7}
+.preview b{color:#c9d4ea}
+.foot{margin:16px;display:flex;gap:10px;justify-content:flex-end}
+.demo{padding:10px 16px;font-size:11px;color:#5b6170;border-top:1px solid #1b1e25}
+.demo button{background:none;border:1px dashed #2a2e39;color:#5b6170;border-radius:6px;padding:3px 8px;margin:2px;cursor:pointer;font-size:11px}
+</style></head>
+<body>
+<h1>检查更新 + 新建项目 AGENTS.md 初始化</h1>
+<div class="note">设计稿，仅用于确认交互与文案，不含真实逻辑。「演示控制」不属于设计内容。<br>
+版本口径：控制台 tag <code>v1.5.0</code>，App tag <code>app-v1.5.0</code>（附 <code>nomoto-v1.5.0.apk</code> 与 <code>.sha256</code>）。按钮按 tag 前缀过滤 release 列表，不用 <code>releases/latest</code>。</div>
+
+<div class="grid">
+<div><p class="cap">① 网页端 · 管理后台 → 软件更新</p>
+<div class="frame web">
+  <div class="head">管理后台</div>
+  <div class="panel">
+    <div class="prow"><div><div class="t">软件更新</div><div class="s">控制台当前版本 <b>v1.5.0</b> · 来源 GitHub Releases（tag v*）</div></div><div class="grow"></div><span class="badge" id="w-badge">未检查</span><button class="btn primary" id="w-check">检查更新</button></div>
+  </div>
+  <div class="result" id="w-result"></div>
+  <div class="demo">演示控制：<button data-w="latest">已是最新</button><button data-w="new">发现新版本</button><button data-w="fail">网络失败</button></div>
+</div></div>
+
+<div><p class="cap">② App · 管理后台 → 软件更新</p>
+<div class="frame app">
+  <div class="head">管理后台</div>
+  <div class="panel">
+    <div class="prow"><div><div class="t">软件更新</div><div class="s">nomoto 当前版本 <b>v1.5.0</b><br>来源 GitHub Releases（tag app-v*）</div></div><div class="grow"></div><span class="badge" id="a-badge">未检查</span></div>
+    <div class="prow"><button class="btn primary grow" id="a-check">检查更新</button></div>
+  </div>
+  <div class="result" id="a-result"></div>
+  <div class="demo">演示控制：<button data-a="latest">已是最新</button><button data-a="new">发现新版本</button><button data-a="fail">网络失败</button></div>
+</div></div>
+</div>
+
+<h1 style="margin-top:36px">③ 新建项目：AGENTS.md 初始化选项（两端同构）</h1>
+<div class="note">在现有「新建项目」弹窗（App 为底部面板）的名称输入下方增加一个勾选项。未勾选时与现在完全一致。「直接部署」是勾选项的子选项，默认关闭。</div>
+<div class="grid">
+<div class="frame" style="width:460px;padding-bottom:4px">
+  <div class="head">新建项目</div>
+  <div class="field"><label>项目名称（kebab-case）</label><input type="text" id="p-name" value="my-new-tool"></div>
+  <div class="opt">
+    <label><input type="checkbox" id="p-agents"><span>按架构规范初始化 AGENTS.md</span></label>
+    <div class="hint">初始提交里附带 AGENTS.md：项目目标与边界、技术栈与命令、目录边界、AI 工作协议、测试、日志、Git/worktree、发布回滚、安全禁区。使用固定模板，只替换项目名与部署选项。</div>
+    <div class="sub" id="p-sub">
+      <label><input type="checkbox" id="p-deploy"><span>同意 agent 验证通过后直接部署</span></label>
+      <div class="hint" id="p-deploy-hint"></div>
+    </div>
+  </div>
+  <div class="preview" id="p-preview"></div>
+  <div class="foot"><button class="btn">取消</button><button class="btn primary">创建项目</button></div>
+</div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+function show(box,cls,html){box.className='result show '+cls;box.innerHTML=html}
+function run(p,mode){
+  const box=$(p+'-result'),badge=$(p+'-badge');
+  if(mode==='latest'){badge.className='badge ok';badge.textContent='已是最新';show(box,'ok','✓ 当前 v1.5.0 已是最新版本。');}
+  else if(mode==='fail'){badge.className='badge err';badge.textContent='检查失败';show(box,'err','✗ 无法连接 GitHub，请检查网络后重试。本地版本不受影响。<div class="acts"><button class="btn">重试</button></div>');}
+  else{
+    badge.className='badge new';badge.textContent='有新版本';
+    show(box,'new', p==='w'
+      ?'发现新版本 <b>v1.6.0</b>（当前 v1.5.0）。<br>更新说明：取自 release notes 前几行<div class="acts"><button class="btn primary">查看 release</button><button class="btn">稍后</button></div><div style="font-size:12px;color:#8b91a0;margin-top:8px">网页端不会自动替换运行中的服务：请按 release 说明拉取代码并重启。</div>'
+      :'发现新版本 <b>app-v1.6.0</b>（当前 v1.5.0）。<br>下载后校验 sha256<div class="acts"><button class="btn primary">下载并安装</button><button class="btn">稍后</button></div><div style="font-size:12px;color:#8b91a0;margin-top:8px">校验通过后调起系统安装界面；校验失败会删除文件并提示。</div>');
+  }
+}
+function busy(p,mode){const b=$(p+'-check');b.disabled=true;b.textContent='检查中…';setTimeout(()=>{b.disabled=false;b.textContent='检查更新';run(p,mode)},700)}
+$('w-check').onclick=()=>busy('w','new');$('a-check').onclick=()=>busy('a','new');
+document.querySelectorAll('[data-w]').forEach(b=>b.onclick=()=>busy('w',b.dataset.w));
+document.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>busy('a',b.dataset.a));
+function pv(){
+  const n=$('p-name').value.trim()||'my-new-tool',on=$('p-agents').checked,dep=$('p-deploy').checked;
+  $('p-sub').classList.toggle('show',on);
+  $('p-deploy-hint').textContent=dep?'开启：AGENTS.md 写明「验证绿后可直接部署；部署后须跑冒烟并保留回滚路径」。':'关闭：AGENTS.md 写明「部署前须主人批准」。';
+  $('p-preview').innerHTML='初始提交文件：<b>README.md</b>'+(on?'、<b>AGENTS.md</b>（部署：'+(dep?'直接部署':'须批准')+'）':'')+'<br>项目：<b>'+n+'</b>';
+}
+['p-name','p-agents','p-deploy'].forEach(i=>$(i).addEventListener('input',pv));pv();
+</script>
+</body></html>

@@ -31,3 +31,12 @@ test('普通会话分支纪律含 PRD/设计会话及时触发提示', () => {
     assert.ok(BRANCH_DISCIPLINE_PROMPT.includes(clause), `普通会话提示缺少：${clause}`);
   }
 });
+
+test('产物输出纪律：普通/设计/调度会话提示都带，且点明主 checkout 与产物页', async () => {
+  const { ARTIFACT_OUTPUT_PROMPT, buildSchedulingPrompt } = await import('../src/scheduling-session.mjs');
+  for (const clause of ['需要主人确认', '下载安装', '主 checkout', '.worktrees/', '.sha256']) {
+    assert.ok(ARTIFACT_OUTPUT_PROMPT.includes(clause), `缺少：${clause}`);
+  }
+  assert.ok(buildDesignPrompt({ project: 'p' }).includes(ARTIFACT_OUTPUT_PROMPT));
+  assert.ok(buildSchedulingPrompt({ project: 'p' }).includes(ARTIFACT_OUTPUT_PROMPT));
+});
