@@ -26,6 +26,7 @@ h1{font-size:18px;margin:0 0 4px}.note{font-size:12px;color:#8b91a0;margin-botto
 .result.new{border:1px solid #6b5320;background:#2a2212}
 .result.ok{border:1px solid #1d4d2b;background:#12241a;color:#7fd79a}
 .result.err{border:1px solid #5a2626;background:#2a1515;color:#e08f8f}
+.cmd{margin-top:10px;background:#0b0d11;border:1px solid #23262e;border-radius:8px;padding:10px 12px;font-family:ui-monospace,monospace;font-size:12px;color:#c9d4ea;line-height:1.7}
 .result .acts{margin-top:10px;display:flex;gap:8px;flex-wrap:wrap}
 .field{margin:12px 16px 0}.field label{display:block;font-size:12px;color:#8b91a0;margin-bottom:6px}
 .field input[type=text]{width:100%;box-sizing:border-box;background:#171a21;border:1px solid #2a2e39;border-radius:10px;color:#e8eaf0;padding:10px;font-size:14px}
@@ -98,7 +99,7 @@ function run(p,mode){
   else{
     badge.className='badge new';badge.textContent='有新版本';
     show(box,'new', p==='w'
-      ?'发现新版本 <b>v1.6.0</b>（当前 v1.5.0）。<br>更新说明：取自 release notes 前几行<div class="acts"><button class="btn primary">查看 release</button><button class="btn">稍后</button></div><div style="font-size:12px;color:#8b91a0;margin-top:8px">网页端不会自动替换运行中的服务：请按 release 说明拉取代码并重启。</div>'
+      ?'发现新版本 <b>v1.6.0</b>（当前 v1.5.0）。<br>更新说明：取自 release notes 前几行<div class="cmd">cd 项目目录 &amp;&amp; git fetch --tags &amp;&amp; git checkout v1.6.0 &amp;&amp; npm install<br>然后重启控制台服务</div><div class="acts"><button class="btn primary">复制更新命令</button><button class="btn">交给会话处理</button><button class="btn">查看 release</button></div><div style="font-size:12px;color:#8b91a0;margin-top:8px">控制台不能替换自己：你可以在终端执行上面的命令，也可以点「交给会话处理」新开一个普通会话，预填「把控制台更新到 v1.6.0 并重启」。重启服务前会话仍会先征得你的同意。</div>'
       :'发现新版本 <b>app-v1.6.0</b>（当前 v1.5.0）。<br>下载后校验 sha256<div class="acts"><button class="btn primary">下载并安装</button><button class="btn">稍后</button></div><div style="font-size:12px;color:#8b91a0;margin-top:8px">校验通过后调起系统安装界面；校验失败会删除文件并提示。</div>');
   }
 }
