@@ -10,6 +10,7 @@ import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { encodeQr } from '../public/qr.mjs';
+import { decodeQrMatrix } from './qr-helpers.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const payloadOf = seed => `autoloop://bind?token=${seed.repeat(64)}`;
@@ -31,27 +32,100 @@ async function launch() {
   return null;
 }
 
-async function openBindPage(t, initScript) {
+async function openBindPage(t, initScript, { keyed = false, publicHost = null } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-qr-scan-ui-'));
   const hub = await fakeHub((req, res) => json(res, { runs: [], cards: [], lines: [], spending: {} }));
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
-  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, projectRoots: [root] });
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, publicHost, projectRoots: [root] });
   const url = await listen(server);
   const browser = await launch();
   if (!browser) { await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); t.skip('没有可用的 Chromium/Chrome，跳过浏览器回归'); return null; }
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
-  const page = await (await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true })).newPage();
+  const page = await (await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, bypassCSP: true })).newPage();
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
   await page.addInitScript(initScript);
+  if (keyed) await page.addInitScript(() => {
+    window.__keys = {};
+    window.AutoloopConsoleStorage = {
+      async nativeGet({ key }) { return { value: window.__keys[key] ?? null }; },
+      async nativeSet({ key, value }) { window.__keys[key] = value; return {}; },
+      async nativeRemove({ key }) { delete window.__keys[key]; return {}; },
+    };
+  });
   // 绑定接口：每个请求先登记再持有，由测试逐个放行/拒绝；绝不触达真实绑定。
   const held = [];
   await page.route('**/api/mobile/bind', route => { held.push(route); });
   await page.goto(`${url}/mobile/`);
   await page.locator('#scan-bind').waitFor({ state: 'visible' });
+  if (keyed) await page.waitForFunction(() => document.getElementById('base-url').value === '');
   t.after(async () => { while (held.length) await held.pop().abort().catch(() => {}); });
-  return { page, held, pageErrors };
+  return { page, held, pageErrors, url, deviceAuth };
 }
+
+for (const mode of ['camera', 'album', 'paste']) for (const keyed of [true, false]) {
+  test(`自包含码：${mode} / ${keyed ? '多控制台' : '单控制台'} 覆盖空白或错误地址，仅向码内 origin 提交 token`, async t => {
+    const ctx = await openBindPage(t, nativeInit, { keyed }); if (!ctx) return;
+    const { page, held, deviceAuth, url, pageErrors } = ctx;
+    const target = 'https://console.example.com:8443';
+    const qr = deviceAuth.createBinding('admin', { origin: target });
+    await page.locator('#base-url').fill(keyed ? '' : 'https://wrong.example.com/not-root');
+    // 覆盖运行壳残留的地址：新码必须比该值优先。
+    await page.evaluate(() => { window.AutoloopConsoleBase = 'https://stale.example.com'; });
+    if (mode === 'paste') {
+      await page.locator('#bind-payload').fill(qr.qrPayload);
+      await page.locator('#bind-submit').click();
+    } else {
+      await page.locator(mode === 'camera' ? '#scan-bind' : '#album-bind').click();
+      await page.waitForFunction(() => window.__native.replies.length === 1);
+      await page.evaluate(text => window.__native.replies.shift()({ text }), qr.qrPayload);
+    }
+    await page.waitForFunction(() => document.getElementById('bind-submit').disabled && document.getElementById('base-url').value === 'https://console.example.com:8443');
+    await page.waitForTimeout(100);
+    assert.equal(held.length, 1);
+    const route = held.shift();
+    assert.equal(route.request().url(), `${target}/api/mobile/bind`);
+    const body = route.request().postDataJSON();
+    assert.deepEqual(body, { token: qr.token, name: 'Android 设备', platform: 'Android' });
+    // 测试进程转发至假服务器；页面仍收到来自码内 origin 的响应，不访问公网。
+    const response = await fetch(`${url}/api/mobile/bind`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: JSON.stringify(body) });
+    assert.equal(response.status, 201);
+    await route.fulfill({ status: response.status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: await response.text() });
+    await page.waitForFunction(() => document.getElementById('bind-status').textContent.includes('绑定成功'));
+    assert.equal(deviceAuth.listDevices().length, 1);
+    assert.equal(held.length, 0);
+    if (keyed) {
+      const keys = await page.evaluate(() => window.__keys);
+      assert.equal(keys['current-console'], target);
+      assert.equal(JSON.parse(keys.consoles)[0].origin, target);
+      assert.ok(keys['console.example.com:8443:device-token']);
+      assert.ok(!keys['stale.example.com:device-token']);
+    } else assert.equal(await page.evaluate(() => window.AutoloopConsoleBase), target);
+    assert.deepEqual(pageErrors, []);
+  });
+}
+
+test('旧码缺地址给兼容提示并聚焦地址，补齐后仍能绑定；错误码不回显', async t => {
+  const ctx = await openBindPage(t, nativeInit, { keyed: true }); if (!ctx) return;
+  const { page, held } = ctx;
+  await page.locator('#bind-payload').fill(payloadOf('a'));
+  await page.locator('#bind-submit').click();
+  await page.waitForFunction(() => document.getElementById('bind-status').textContent.includes('旧版绑定码'));
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'base-url');
+  assert.equal(held.length, 0);
+  await page.locator('#base-url').fill(ctx.url);
+  await page.locator('#bind-submit').click();
+  await page.waitForTimeout(100);
+  assert.equal(held.length, 1);
+  await held.shift().fulfill({ status: 410, contentType: 'application/json', body: JSON.stringify({ error: 'expired' }) });
+  await page.waitForFunction(() => document.getElementById('bind-status').textContent.includes('已过期'));
+  const malicious = `https://console.example.com/mobile/#bind=${'b'.repeat(64)}&x=1`;
+  await page.locator('#bind-payload').fill(malicious);
+  await page.locator('#bind-submit').click();
+  await page.waitForFunction(() => document.getElementById('bind-status').textContent.includes('完整'));
+  assert.equal(held.length, 0);
+  assert.ok(!(await page.locator('#bind-status').textContent()).includes('b'.repeat(64)));
+});
 
 // 假相机：read() 每次画当前 window.__qr 的真实 QR 帧；close 计数。open 次数可见。
 const fakeCameraInit = () => {
@@ -92,11 +166,13 @@ test('浏览器：绑定请求在途时不能开始新扫码，旧请求结果�
   const ctx = await openBindPage(t, fakeCameraInit);
   if (!ctx) return;
   const { page, held, pageErrors } = ctx;
-  await setQr(page, payloadOf('a'));
+  await page.locator('#base-url').fill('https://wrong.example.com/not-root');
+  await setQr(page, `${ctx.url}/mobile/#bind=${'a'.repeat(64)}`);
   await page.locator('#scan-bind').click();
   await page.waitForFunction(() => document.getElementById('bind-submit').disabled === true);
   await page.waitForFunction(() => document.getElementById('scan-video').hidden === true);
   assert.equal(held.length, 1, '第一个码已提交一次');
+  assert.equal(held[0].request().url(), `${ctx.url}/api/mobile/bind`);
   let snapshot = await state(page);
   assert.equal(snapshot.scanDisabled, true, '绑定请求在途期间扫码按钮必须保持禁用');
   assert.equal(snapshot.closes, 1);
@@ -256,7 +332,8 @@ test('浏览器相册：合成图片本地识别后仅提交绑定码，取消�
   assert.equal(held.length, 0);
   await page.locator('#album-bind').click();
   await page.waitForFunction(() => document.querySelector('input[accept="image/*"]'));
-  const { size, modules } = encodeQr(payloadOf('e'));
+  await page.locator('#base-url').fill('');
+  const { size, modules } = encodeQr(`${ctx.url}/mobile/#bind=${'e'.repeat(64)}`);
   const dataUrl = await page.evaluate(({ size, modules }) => {
     const dim = (size + 8) * 8; const canvas = document.createElement('canvas'); canvas.width = canvas.height = dim;
     const ctx = canvas.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, dim, dim); ctx.fillStyle = '#000';
@@ -269,6 +346,7 @@ test('浏览器相册：合成图片本地识别后仅提交绑定码，取消�
   await page.waitForFunction(() => document.getElementById('bind-submit').disabled && document.getElementById('scan-status').textContent.includes('正在绑定'));
   assert.equal(held.length, 1);
   const body = held[0].request().postDataJSON();
+  assert.equal(held[0].request().url(), `${ctx.url}/api/mobile/bind`);
   assert.equal(body.token, 'e'.repeat(64));
   assert.ok(!JSON.stringify(body).includes('image/png'));
   await held.shift().fulfill({ status: 503, contentType: 'application/json', body: '{}' });
@@ -279,4 +357,56 @@ test('浏览器相册：合成图片本地识别后仅提交绑定码，取消�
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.screenshot({ path: path.resolve('work/native-scan-desktop.png'), fullPage: true });
   assert.deepEqual(pageErrors, []);
+});
+
+test('新码绑定失败明确区分过期、无效、已用与网络错误，不回显 token 或误报成功', async t => {
+  const ctx = await openBindPage(t, nativeInit, { keyed: true }); if (!ctx) return;
+  const { page, held } = ctx;
+  const text = `${ctx.url}/mobile/#bind=${'f'.repeat(64)}`;
+  for (const [status, expected] of [[410, '已过期'], [400, '无效'], [409, '已使用'], [null, '无法连接']]) {
+    await page.locator('#album-bind').click();
+    await page.waitForFunction(() => window.__native.replies.length === 1);
+    await page.evaluate(text => window.__native.replies.shift()({ text }), text);
+    await page.waitForTimeout(100);
+    assert.equal(held.length, 1);
+    const route = held.shift();
+    if (status) await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ error: text }) });
+    else await route.abort('failed');
+    await page.waitForFunction(expected => document.getElementById('scan-status').textContent.includes(expected), expected);
+    const snapshot = await page.evaluate(() => ({ scan: document.getElementById('scan-status').textContent, bind: document.getElementById('bind-status').textContent, keys: window.__keys }));
+    assert.match(snapshot.scan, /二维码已识别但绑定未完成/);
+    assert.ok(!snapshot.bind.includes('绑定成功') && !snapshot.scan.includes('f'.repeat(64)));
+    assert.deepEqual(snapshot.keys, {});
+  }
+});
+
+test('本地管理页展示长公网 origin 码：独立解码一致、静区保留、手机桌面不溢出', async t => {
+  const publicHost = `${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.example.com`;
+  const ctx = await openBindPage(t, () => {}, { publicHost }); if (!ctx) return;
+  const { page, url } = ctx;
+  await page.goto(url);
+  await page.locator('.header-actions [data-go="devices"]').click();
+  await page.getByRole('button', { name: '生成一次性二维码' }).click();
+  await page.waitForFunction(() => document.querySelector('#device-qr .qr-grid span'));
+  const rendered = await page.evaluate(() => {
+    const grid = document.querySelector('#device-qr .qr-grid');
+    const size = Number(grid.dataset.size);
+    const flags = Array.from(grid.children, e => e.classList.contains('on'));
+    return { modules: Array.from({ length: size }, (_, y) => flags.slice(y * size, (y + 1) * size)), payload: document.getElementById('device-qr-token').value };
+  });
+  assert.equal(decodeQrMatrix(rendered.modules), rendered.payload);
+  assert.equal(new URL(rendered.payload).origin, `https://${publicHost}`);
+  for (const [width, height] of [[390, 844], [1280, 800]]) {
+    await page.setViewportSize({ width, height });
+    const layout = await page.evaluate(() => {
+      const grid = document.querySelector('#device-qr .qr-grid');
+      const box = grid.getBoundingClientRect();
+      const cell = grid.firstElementChild.getBoundingClientRect();
+      return { overflow: document.documentElement.scrollWidth > innerWidth, right: box.right, cell: cell.width, quiet: parseFloat(getComputedStyle(grid).paddingLeft) };
+    });
+    assert.equal(layout.overflow, false);
+    assert.ok(layout.right <= width && layout.cell > 0);
+    assert.ok(layout.quiet >= layout.cell * 4 - 0.1);
+    await page.screenshot({ path: path.resolve(`work/address-fix-qr-${width}.png`), fullPage: true });
+  }
 });
