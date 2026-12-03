@@ -94,13 +94,30 @@ export async function requestProjectCreate(client, { name, retryRemote = false }
 // 设计合同：states results / empty-result；interactions keyword-search / grouped-active-archived / open-archived-result。
 export const SEARCH_SCOPE_TEXT = '搜索范围：标题、首轮提示词、项目名、归档摘要（不含完整转录）。';
 const flatText = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+// 续跑会话的提示词带「【会话续跑】」包装，标题要还原成原任务说明（同口径：src/session-title.mjs，契约测试守门）。
+export function originalPromptText(value) {
+  let text = String(value ?? '').trim();
+  for (let depth = 0; depth < 10 && text.startsWith('【会话续跑】'); depth += 1) {
+    const mark = '【首轮调度说明】\n';
+    const start = text.indexOf(mark);
+    if (start >= 0) {
+      const body = text.slice(start + mark.length);
+      const end = body.indexOf('\n\n【最近转录】');
+      text = (end >= 0 ? body.slice(0, end) : body).trim();
+      if (text) continue;
+    }
+    const firstOwner = /【主人】([^\n]+)/.exec(text);
+    return firstOwner ? firstOwner[1].trim() : String(value ?? '').trim();
+  }
+  return text;
+}
 const SUMMARY_MAX = 240;
 // 与 src/session-archive.mjs 的 archiveSearchSummary 同口径（契约测试守门）：只取存档已有元数据，不遍历全文、不建索引。
 export function archiveSearchSummary(record) {
   const messages = Array.isArray(record?.messages) ? record.messages : [];
   const firstUser = messages.find(message => message?.role === 'user' && message.text);
   const lastAgent = [...messages].reverse().find(message => message?.role !== 'user' && message?.text);
-  const title = flatText(firstUser?.text || record?.prompt || '').slice(0, 120);
+  const title = flatText(originalPromptText(firstUser?.text || record?.prompt || '')).slice(0, 120);
   const summary = flatText(lastAgent?.text || '').slice(0, SUMMARY_MAX);
   return { title, summary };
 }

@@ -22,6 +22,7 @@ import { saveSessionAttachments, attachmentPrompt } from './session-attachments.
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { isCloseoutNudge, isCloseoutReport } from './session-closeout.mjs';
+import { originalPromptText } from './session-title.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
@@ -101,7 +102,7 @@ export function mobileSessionSummaries(sessions = []) {
         id: session.id,
         kind,
         kindLabel: SESSION_KIND_LABELS[kind],
-        title: String(session.prompt ?? '').trim().slice(0, 120) || '会话',
+        title: originalPromptText(session.prompt).slice(0, 120) || '会话',
         project,
         projectLabel: shortProjectLabel(project),
         status: String(session.status ?? '').trim() || null,
