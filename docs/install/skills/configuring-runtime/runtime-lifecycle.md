@@ -11,10 +11,16 @@
    lsof -a -p "$PID" -d cwd -Fn | sed -n 's/^n/cwd=/p'      # 须为主 checkout / 上游 app 目录，不是 .worktrees
    ps -o pid,lstart,command -p "$PID"                         # 命令行须是预期的 node 与 start.mjs 绝对路径
    ```
+   本文区分两个产品目录，不共用一个 `APP`：`KERNEL_APP="$AGENT_AUTOLOOP_HOME/app"` 是上游内核 checkout（不含本控制台技能）；`CONSOLE_APP` 是控制台的稳定安装根目录，取自**控制台端口（默认 `50761`）监听者**的 cwd 或安装来源核实结果，必须是绝对路径、不在 `.worktrees/` 下，且已发布本技能的脚本。控制台技能脚本（`check-idle.mjs`、`write-service-unit.mjs`）一律从 `CONSOLE_APP` 执行。
+   ```bash
+   KERNEL_APP="$AGENT_AUTOLOOP_HOME/app"
+   CONSOLE_APP=<按上面核实得到的控制台安装根目录绝对路径>   # 例如对控制台端口重跑上面的 lsof 取 cwd，并与安装来源核对
+   [ -f "$CONSOLE_APP/docs/install/skills/configuring-runtime/check-idle.mjs" ] || { echo "CONSOLE_APP 未发布 check-idle.mjs，停止"; exit 1; }
+   ```
 2. **活跃工作门禁（两个来源都要读，读不到就等）**：Hub 的 run 与控制台本机会话（普通/设计会话）是两套状态，只读其一会漏掉另一边。运行中的 worker-owned Hub 或控制台会话中途重启会被打断；官方 updater 也可能在更新后立即重启，所以**更新命令之前**就要过门禁。用随技能分发的只读脚本 [check-idle.mjs](check-idle.mjs)，它同时读 `/api/state` 与 `/api/scheduling-sessions`；任一来源读不到、返回非预期形状或出现未知状态都判「不空闲」。
    ```bash
    BK="$AGENT_AUTOLOOP_HOME/backups/upgrade-$(date +%Y%m%d-%H%M%S)"   # 先定义；目录由 §1 的官方备份命令创建，这里不 mkdir、不重定向进它
-   node "$AGENT_AUTOLOOP_HOME/app/docs/install/skills/configuring-runtime/check-idle.mjs" --console-url "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT"
+   node "$CONSOLE_APP/docs/install/skills/configuring-runtime/check-idle.mjs" --console-url "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT"
    ```
    退出码 `0` = 两源都明确空闲；`3` = 有在途 run/会话；`4` = 无法确认。**只有 `0` 才能继续**，`3`/`4` 都是「等」：本次只做备份与只读检查，另约窗口，不硬停。`agent-autoloop status` 可作人工补充，不替代脚本。零活跃只说明此刻，不保证之后不会有新派发：**更新命令前、服务切换前、崩溃恢复演练前各重跑一次**，每次都以 `0` 为准。
 3. **回滚点**：§1 备份完成后才有回滚点；没有备份不动刀。
@@ -30,7 +36,7 @@ agent-autoloop backup "$BK"                                        # 输出 hub.
 # 官方备份之后再手工补存平台与插件状态（目录与文件按实际存在为准，缺的跳过）
 for f in platform-models.json detour-policy.json; do [ -e "$AGENT_AUTOLOOP_HOME/$f" ] && cp -p "$AGENT_AUTOLOOP_HOME/$f" "$BK/"; done
 for d in plugins acp-runtime-validation; do [ -e "$AGENT_AUTOLOOP_HOME/$d" ] && cp -Rp "$AGENT_AUTOLOOP_HOME/$d" "$BK/"; done
-git -C "$AGENT_AUTOLOOP_HOME/app" rev-parse HEAD > "$BK/app-commit.txt"      # 代码回滚目标
+git -C "$KERNEL_APP" rev-parse HEAD > "$BK/app-commit.txt"      # 代码回滚目标
 # 先确认文件真实存在且非空，再校验：对不存在的路径 sqlite3 会新建一个空库并返回 ok，那是假通过
 [ -s "$BK/hub.db" ] && [ -s "$BK/master.key" ] || { echo "备份不完整：hub.db 或 master.key 缺失/为空，停止"; exit 1; }
 sqlite3 -readonly "$BK/hub.db" "PRAGMA quick_check; SELECT COUNT(*) FROM sqlite_master WHERE type='table';"   # 第一行须为 ok，第二行（表数）须大于 0
@@ -40,18 +46,18 @@ sqlite3 -readonly "$BK/hub.db" "PRAGMA quick_check; SELECT COUNT(*) FROM sqlite_
 
 ## 2. 内核升级
 
-先完成 §0 全部门禁与 §1 备份，再动手。控制台与内核版本互相独立，控制台仓库不锁内核版本号。`APP="$AGENT_AUTOLOOP_HOME/app"`；`<上游仓库>` 与 `<服务 Label>` 取自上游官方文档/现有安装，不在此猜测。
+先完成 §0 全部门禁与 §1 备份，再动手。控制台与内核版本互相独立，控制台仓库不锁内核版本号。本节只操作内核：`KERNEL_APP="$AGENT_AUTOLOOP_HOME/app"`（见 §0.1）；`<上游仓库>` 与 `<服务 Label>` 取自上游官方文档/现有安装，不在此猜测。
 
 ```bash
-APP="$AGENT_AUTOLOOP_HOME/app"; OLD="$(git -C "$APP" describe --tags --always)"; echo "old=$OLD"
-git -C "$APP" fetch --tags origin
-gh release view --repo <上游仓库> --json tagName -q .tagName   # 最新 release；或 git -C "$APP" tag --sort=-v:refname | head -3。不凭本地已有 tag 判断「已是最新」
-git -C "$APP" status --short                                   # 有本地补丁先提交到本地分支再 rebase 到新 tag
-git -C "$APP" checkout <最新tag>
-(cd "$APP" && npm run test:quick)                              # 上游快速测试；失败即回滚，见下
+KERNEL_APP="$AGENT_AUTOLOOP_HOME/app"; OLD="$(git -C "$KERNEL_APP" describe --tags --always)"; echo "old=$OLD"
+git -C "$KERNEL_APP" fetch --tags origin
+gh release view --repo <上游仓库> --json tagName -q .tagName   # 最新 release；或 git -C "$KERNEL_APP" tag --sort=-v:refname | head -3。不凭本地已有 tag 判断「已是最新」
+git -C "$KERNEL_APP" status --short                            # 有本地补丁先提交到本地分支再 rebase 到新 tag
+git -C "$KERNEL_APP" checkout <最新tag>
+(cd "$KERNEL_APP" && npm run test:quick)                              # 上游快速测试；失败即回滚，见下
 ```
 
-- **回滚**：`git -C "$APP" checkout "$OLD"` → 重跑 `npm run test:quick` → 恢复服务并如实汇报；数据库回滚须先停 Hub（过 §0 门禁），再用 `$BK` 里的备份文件覆盖，不用静默降级冒充成功。
+- **回滚**：`git -C "$KERNEL_APP" checkout "$OLD"` → 重跑 `npm run test:quick` → 恢复服务并如实汇报；数据库回滚须先停 Hub（过 §0 门禁），再用 `$BK` 里的备份文件覆盖，不用静默降级冒充成功。
 - 若上游提供官方 updater 命令，同样先过 §0.2 再执行（它可能立即重启服务）；否则按上面手工 checkout。
 - 重启中台服务（再跑一次 §0.2 的 check-idle.mjs，须退出 0；macOS：`launchctl kickstart -k "gui/$(id -u)/<服务 Label>"`，Linux：`systemctl --user restart <服务名>`）。
 6. **升级后验证**：`agent-autoloop status` 在线；`node scripts/doctor.mjs --phase local` 退出码 0；`config.json`、`platform-models.json`、`detour-policy.json` 与备份逐字节一致（预期不变）；用户角色、三档、规则与项目根保持。CLI 升级使旧 `recent-success` 证明失效——按 SKILL.md 证据阶梯第 5 层对精确模型重做最小实跑（须有推理授权），过期状态只写「待重新验证」，不沿用旧绿灯。
@@ -67,12 +73,12 @@ git -C "$APP" checkout <最新tag>
 - **登录边界**：用户 LaunchAgent / 用户级 systemd 服务在本人登录后启动；不宣称登录前可用（验证过登录前可用才能说，物理重启未做也不宣称）。
 - **唯一监听**：端口被占（EADDRINUSE）时先确认占用者是不是本控制台；是就不用再启，不是才换端口并全程使用同一端口。
 
-**生成单元文件**用 [write-service-unit.mjs](write-service-unit.mjs)：plist 值全部做 XML 转义，只写到 `--out`，不加载、不重启任何服务，不读 env 文件内容。参数：`APP` = 控制台主 checkout 绝对路径（脚本拒绝 `.worktrees/` 路径）；`NODE` = `command -v node` 的绝对路径；`PORT` = 控制台端口；`ENVF` = 私有 env 文件路径（可选，须已存在且 `chmod 600`，值由用户自己写）。
+**生成单元文件**用 [write-service-unit.mjs](write-service-unit.mjs)：plist 值全部做 XML 转义，只写到 `--out`，不加载、不重启任何服务，不读 env 文件内容。参数：`CONSOLE_APP` = 控制台稳定安装根目录绝对路径（§0.1 核实；脚本拒绝 `.worktrees/` 路径，不是 `KERNEL_APP`）；`NODE` = `command -v node` 的绝对路径；`PORT` = 控制台端口；`ENVF` = 私有 env 文件路径（可选，须已存在且 `chmod 600`，值由用户自己写）。
 
 ```bash
-NODE="$(command -v node)"; APP=<控制台主checkout绝对路径>; PORT=50761; ENVF="$HOME/.agent-autoloop/console.env"
+NODE="$(command -v node)"; PORT=50761; ENVF="$HOME/.agent-autoloop/console.env"
 # macOS：先写到暂存路径审阅，再由用户确认后放入 LaunchAgents
-node "$APP/docs/install/skills/configuring-runtime/write-service-unit.mjs" --kind launchd --node "$NODE" --app "$APP" --home "$AGENT_AUTOLOOP_HOME" --port "$PORT" --log "$AGENT_AUTOLOOP_HOME/logs/console.log" --env-path "$ENVF" --out "$AGENT_AUTOLOOP_HOME/staging/com.agent-autoloop.console.plist"
+node "$CONSOLE_APP/docs/install/skills/configuring-runtime/write-service-unit.mjs" --kind launchd --node "$NODE" --app "$CONSOLE_APP" --home "$AGENT_AUTOLOOP_HOME" --port "$PORT" --log "$AGENT_AUTOLOOP_HOME/logs/console.log" --env-path "$ENVF" --out "$AGENT_AUTOLOOP_HOME/staging/com.agent-autoloop.console.plist"
 plutil -lint "$AGENT_AUTOLOOP_HOME/staging/com.agent-autoloop.console.plist"
 # Linux：--kind systemd，--out 指向 staging/agent-autoloop-console.service；路径不得含空格/引号/%/$
 ```

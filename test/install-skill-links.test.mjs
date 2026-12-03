@@ -27,6 +27,23 @@ test('install 技能：随发布包分发，文件内相对链接在发布包内
   }
 });
 
+test('runbook：控制台技能脚本从 CONSOLE_APP 执行，不从内核 KERNEL_APP 执行；发布包内含这些脚本', () => {
+  const shipped = new Set(collectFiles(REPO).map(f => f.rel));
+  for (const helper of ['check-idle.mjs', 'write-service-unit.mjs']) {
+    assert.ok(shipped.has(`${SKILL_DIR}/configuring-runtime/${helper}`), `${helper} 未随控制台发布包分发`);
+  }
+  const runbook = readFileSync(path.join(REPO, SKILL_DIR, 'configuring-runtime', 'runtime-lifecycle.md'), 'utf8');
+  const executed = [...runbook.matchAll(/node\s+"([^"]*configuring-runtime\/[^"]+\.mjs)"/g)].map(m => m[1]);
+  assert.ok(executed.some(p => p.endsWith('/check-idle.mjs')), 'runbook 未执行 check-idle.mjs');
+  for (const p of executed) {
+    assert.ok(p.startsWith('$CONSOLE_APP/'), `控制台技能脚本必须从 CONSOLE_APP 执行：${p}`);
+    assert.doesNotMatch(p, /KERNEL_APP|\/app\//, `不得从内核 checkout 执行：${p}`);
+  }
+  assert.doesNotMatch(runbook, /\$AGENT_AUTOLOOP_HOME\/app\/docs\//, '内核 app 不含控制台技能');
+  assert.doesNotMatch(runbook, /\$APP\b|\bAPP=/, '不得再用单一 APP 同时指代两个产品目录');
+  assert.match(runbook, /CONSOLE_APP=/); assert.match(runbook, /KERNEL_APP="\$AGENT_AUTOLOOP_HOME\/app"/);
+});
+
 test('install 技能：Playbook 技能入口链接在发布包内可达', () => {
   const shipped = new Set(collectFiles(REPO).map(f => f.rel));
   const playbook = readFileSync(path.join(REPO, 'docs', 'install', 'playbook.md'), 'utf8');
