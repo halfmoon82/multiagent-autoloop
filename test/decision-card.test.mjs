@@ -1,0 +1,201 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices,
+  validateDecision, writebackText, rejectText, spokenNote, readDecisionState, writeDecisionState, DecisionCardError,
+} from '../src/decision-card.mjs';
+import { SchedulingSessionManager, buildDesignPrompt } from '../src/scheduling-session.mjs';
+import { fakeAcp, waitFor } from './fake-acp.mjs';
+
+const AT = new Date('2026-12-03T10:05:00+08:00');
+const now = () => AT;
+const STAR = {
+  id: 'star-click',
+  question: '星标点击后怎么上星？',
+  impact: '不决定的后果：顶栏星标先不上线。',
+  options: [
+    { label: '打开仓库页', benefit: '无需任何授权，行为可预期。', cost: '使用者多点一步。' },
+    { label: '使用者授权后一键上星', benefit: '一步完成。', cost: '要新增登录授权流程。' },
+  ],
+  recommendation: '打开仓库页',
+  recommendationReason: '不持有任何凭据，也不会以他人账号替使用者操作。',
+};
+const block = decisions => `需求整理如下。\n\n\`\`\`json\n${JSON.stringify({ decisions })}\n\`\`\`\n`;
+
+test('待决：合格的 decisions 条目成卡，带标题、收益代价与推荐理由', () => {
+  const state = createDecisionState();
+  const result = ingestReply(state, block([STAR]), { now });
+  assert.equal(result.added.length, 1);
+  assert.equal(result.rejects.length, 0);
+  const view = publicDecisions(state);
+  assert.equal(view.decisions.length, 1);
+  const [card] = view.decisions;
+  assert.equal(card.status, 'pending');
+  assert.equal(card.question, '星标点击后怎么上星？');
+  assert.equal(card.recommendation, '打开仓库页');
+  assert.match(card.reason, /不持有任何凭据/);
+  assert.deepEqual(card.options.map(o => o.label), ['打开仓库页', '使用者授权后一键上星']);
+  assert.ok(card.options.every(o => o.benefit && o.cost));
+  assert.equal(pendingDecisions(state).length, 1);
+});
+
+test('不合格卡：选项不足两个、推荐不在选项内都退回重写且不展示', () => {
+  const state = createDecisionState();
+  const single = { ...STAR, id: 'one', options: [STAR.options[0]] };
+  const offList = { ...STAR, id: 'off', recommendation: '直接替用户上星' };
+  const result = ingestReply(state, block([single, offList]), { now });
+  assert.equal(result.added.length, 0);
+  assert.deepEqual(result.rejects.map(r => r.id).sort(), ['off', 'one']);
+  assert.ok(result.rejects.find(r => r.id === 'one').errors.some(e => e.code === 'OPTIONS_TOO_FEW'));
+  assert.ok(result.rejects.find(r => r.id === 'off').errors.some(e => e.code === 'RECOMMENDATION_NOT_IN_OPTIONS'));
+  const view = publicDecisions(state);
+  assert.equal(view.decisions.length, 0, '不合格卡不展示');
+  assert.deepEqual(view.rejected.map(r => r.id).sort(), ['off', 'one']);
+  assert.ok(!JSON.stringify(view.rejected).includes('打开仓库页'), '退回记录不带卡片内容');
+  assert.equal(pendingDecisions(state).length, 0);
+  const text = rejectText(result.rejects);
+  assert.match(text, /退回/);
+  assert.match(text, /至少两个选项/);
+  // 同一不合格内容重复输出不再重复退回（防循环）
+  assert.equal(ingestReply(state, block([single, offList]), { now }).rejects.length, 0);
+  // 重写合格后同 id 变成待决卡，退回记录撤下
+  ingestReply(state, block([{ ...STAR, id: 'one' }]), { now });
+  assert.deepEqual(publicDecisions(state).decisions.map(d => d.id), ['one']);
+  assert.deepEqual(publicDecisions(state).rejected.map(r => r.id), ['off']);
+});
+
+test('不合格卡：缺收益或代价、缺推荐理由同样退回', () => {
+  const noCost = validateDecision({ ...STAR, options: [{ label: 'A', benefit: '快' }, { label: 'B', benefit: '稳', cost: '慢' }] });
+  assert.equal(noCost.ok, false);
+  assert.ok(noCost.errors.some(e => e.code === 'OPTION_COST_MISSING'));
+  const noReason = validateDecision({ ...STAR, recommendationReason: '' });
+  assert.ok(noReason.errors.some(e => e.code === 'RECOMMENDATION_REASON_MISSING'));
+  const dup = validateDecision({ ...STAR, options: [STAR.options[0], STAR.options[0]] });
+  assert.ok(dup.errors.some(e => e.code === 'OPTIONS_DUPLICATE'));
+  assert.equal(validateDecision(STAR).ok, true);
+});
+
+test('已选定：点选记录所选、选择人、时间，选后不可再改', () => {
+  const state = createDecisionState();
+  ingestReply(state, block([STAR]), { now });
+  const card = pickOption(state, 'star-click', '打开仓库页', { by: '主人', source: 'web', now });
+  assert.equal(card.status, 'chosen');
+  assert.deepEqual(card.chosen, { option: '打开仓库页', by: '主人', source: 'web', at: AT.toISOString() });
+  assert.equal(pendingDecisions(state).length, 0);
+  assert.throws(() => pickOption(state, 'star-click', '使用者授权后一键上星', { by: '主人', source: 'app', now }),
+    error => error instanceof DecisionCardError && error.status === 409);
+  assert.throws(() => pickOption(state, 'nope', '打开仓库页', { now }), error => error.status === 404);
+  // 设计会话之后再输出同 id 的不同内容，已选定不被覆盖
+  ingestReply(state, block([{ ...STAR, options: [...STAR.options, { label: '第三种', benefit: 'x', cost: 'y' }] }]), { now });
+  const [after] = publicDecisions(state).decisions;
+  assert.equal(after.status, 'chosen');
+  assert.equal(after.chosen.option, '打开仓库页');
+  assert.equal(after.options.length, 2);
+  assert.match(writebackText(card), /chosen/);
+  assert.match(writebackText(card), /打开仓库页/);
+});
+
+test('点选不在选项内的值被拒绝', () => {
+  const state = createDecisionState();
+  ingestReply(state, block([STAR]), { now });
+  assert.throws(() => pickOption(state, 'star-click', '随便', { now }), error => error.status === 400);
+  assert.equal(pendingDecisions(state).length, 1);
+});
+
+test('口头回答：会话里说选哪个等同点卡；含糊或否定不记录', () => {
+  const state = createDecisionState();
+  ingestReply(state, block([STAR]), { now });
+  assert.deepEqual(matchSpokenChoices(state, '今天天气不错'), []);
+  assert.deepEqual(matchSpokenChoices(state, '不要打开仓库页'), [], '否定不算选择');
+  assert.deepEqual(matchSpokenChoices(state, '打开仓库页和使用者授权后一键上星都行'), [], '两个都提到算含糊');
+  assert.deepEqual(matchSpokenChoices(state, '就打开仓库页吧'), [{ id: 'star-click', option: '打开仓库页' }]);
+  assert.deepEqual(matchSpokenChoices(state, '选第二个'), [{ id: 'star-click', option: '使用者授权后一键上星' }]);
+  assert.deepEqual(matchSpokenChoices(state, '按推荐的来'), [{ id: 'star-click', option: '打开仓库页' }]);
+  pickOption(state, 'star-click', '打开仓库页', { by: '主人', source: 'word', now });
+  assert.deepEqual(matchSpokenChoices(state, '选第二个'), [], '已选定的不再匹配');
+  assert.match(spokenNote([publicDecisions(state).decisions[0]]), /口头/);
+});
+
+test('决策状态旁车读写：损坏或缺失按空状态', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'decision-'));
+  assert.deepEqual(publicDecisions(readDecisionState(dir, 'abc')), { decisions: [], rejected: [] });
+  const state = createDecisionState();
+  ingestReply(state, block([STAR]), { now });
+  pickOption(state, 'star-click', '打开仓库页', { by: '主人', source: 'web', now });
+  writeDecisionState(dir, 'abc', state);
+  assert.equal(publicDecisions(readDecisionState(dir, 'abc')).decisions[0].chosen.option, '打开仓库页');
+  writeFileSync(path.join(dir, 'bad.decisions.json'), '{oops');
+  assert.deepEqual(publicDecisions(readDecisionState(dir, 'bad')).decisions, []);
+  assert.deepEqual(publicDecisions(readDecisionState(dir, '../x')).decisions, [], '非法 id 不读盘');
+});
+
+// ---- 会话管理器集成 ----
+function env() {
+  const root = mkdtempSync(path.join(tmpdir(), 'decision-mgr-'));
+  const home = path.join(root, 'home'); const scripts = path.join(home, 'scripts');
+  const project = path.join(root, 'project'); const userCodex = path.join(root, 'user-codex');
+  mkdirSync(scripts, { recursive: true }); mkdirSync(path.join(project, '.git'), { recursive: true }); mkdirSync(userCodex);
+  return { home, scripts, project, userCodex };
+}
+const reply = text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+const managerFor = (e, fake) => new SchedulingSessionManager({ cwd: e.project, adapterPath: '/fixed/acp.js', spawnFn: () => fake.child, writableDir: e.scripts, archiveRoot: e.home, userCodexHome: e.userCodex, now, settleMs: 5 });
+const prompts = fake => fake.requests.filter(r => r.method === 'session/prompt').map(r => r.params.prompt.map(p => p.text).join('\n'));
+
+test('设计会话提示词要求产品取舍走 decisions 块、未决不拆解', () => {
+  const prompt = buildDesignPrompt({ project: 'demo' });
+  assert.match(prompt, /决策卡/);
+  assert.match(prompt, /未决.{0,12}不进入拆解|不进入拆解/);
+});
+
+test('设计会话：回复出 decisions 即出卡；未决期间不能放行拆解；点选回写设计会话', async () => {
+  const e = env(); const fake = fakeAcp({ updates: [reply(block([STAR]))] }); const m = managerFor(e, fake);
+  const started = await m.start({ kind: 'design', project: e.project, prompt: '设计星标' });
+  await waitFor(() => m.list().find(s => s.id === started.id)?.decisions?.length === 1);
+  const view = m.list().find(s => s.id === started.id);
+  assert.equal(view.decisions[0].status, 'pending');
+  await assert.rejects(() => m.approvePlan(started.id), error => error.status === 409 && /待你决定/.test(error.message));
+  await waitFor(() => m.list().find(s => s.id === started.id)?.status === 'idle');
+  const picked = await m.pickDecision(started.id, 'star-click', '打开仓库页', { by: '主人', source: 'web' });
+  assert.equal(picked.decisions[0].status, 'chosen');
+  assert.equal(picked.decisions[0].chosen.by, '主人');
+  await waitFor(() => prompts(fake).some(text => text.startsWith('【决策卡已选定】')));
+  assert.ok(prompts(fake).find(text => text.startsWith('【决策卡已选定】')).includes('打开仓库页'));
+  await assert.rejects(() => m.pickDecision(started.id, 'star-click', '使用者授权后一键上星', { source: 'app' }), error => error.status === 409);
+  m.dispose();
+});
+
+test('设计会话：口头回答记录选定并随消息回写', async () => {
+  const e = env(); const fake = fakeAcp({ updates: [reply(block([STAR]))] }); const m = managerFor(e, fake);
+  const started = await m.start({ kind: 'design', project: e.project, prompt: '设计星标' });
+  await waitFor(() => m.list().find(s => s.id === started.id)?.status === 'idle' && m.list()[0].decisions?.length === 1);
+  const after = await m.send(started.id, '就打开仓库页吧');
+  assert.equal(after.decisions[0].status, 'chosen');
+  assert.equal(after.decisions[0].chosen.source, 'word');
+  await waitFor(() => prompts(fake).some(text => text.startsWith('就打开仓库页吧') && text.includes('【决策已记录】')));
+  m.dispose();
+});
+
+test('设计会话：不合格卡自动退回设计会话重写，界面只见退回提示', async () => {
+  const e = env(); const bad = { ...STAR, options: [STAR.options[0]] };
+  const fake = fakeAcp({ updates: [reply(block([bad]))] }); const m = managerFor(e, fake);
+  const started = await m.start({ kind: 'design', project: e.project, prompt: '设计星标' });
+  await waitFor(() => prompts(fake).some(text => text.startsWith('【决策卡退回重写】')));
+  const view = m.list().find(s => s.id === started.id);
+  assert.equal(view.decisions.length, 0);
+  assert.equal(view.decisionRejects.length, 1);
+  assert.ok(!view.messages.some(message => message.text.startsWith('【决策卡退回重写】')), '退回消息不进主人转录');
+  assert.equal(view.queuedCount, 0, '代发轮次不算主人排队消息');
+  m.dispose();
+});
+
+test('非设计会话不解析决策卡', async () => {
+  const e = env(); const fake = fakeAcp({ updates: [reply(block([STAR]))] }); const m = managerFor(e, fake);
+  const started = await m.start({ kind: 'normal', project: e.project, prompt: 'hi' });
+  await waitFor(() => m.list().find(s => s.id === started.id)?.status === 'idle');
+  assert.deepEqual(m.list().find(s => s.id === started.id).decisions, []);
+  await assert.rejects(() => m.pickDecision(started.id, 'star-click', '打开仓库页'), error => error.status === 400);
+  m.dispose();
+});
