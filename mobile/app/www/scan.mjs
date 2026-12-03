@@ -11,6 +11,11 @@ export const SCAN_MESSAGES = Object.freeze({
   invalidPayload: '这不是有效的 NoMoTo 一次性绑定码，请重新扫描或改用手工粘贴。',
   noQr: '没有识别到二维码，请对准二维码重试或改用手工粘贴。',
   decodeFailed: '二维码识别失败，请重试或改用手工粘贴。',
+  noFrames: '摄像头已打开但没有拿到画面，请检查相机是否被其他应用占用后重试，或改用手工粘贴。',
+  interrupted: '摄像头被系统中断或关闭，请重新点击扫码绑定，或改用手工粘贴。',
+  openTimeout: '打开摄像头超时，请重试或改用手工粘贴二维码内容。',
+  searching: '仍在识别，请保持二维码完整入镜、对焦并避免反光…',
+  recognized: '已识别二维码，正在绑定…',
   generic: '扫码失败，请改用手工粘贴二维码内容。',
 });
 
@@ -42,25 +47,57 @@ export function createUserMediaCamera({
   mediaDevices = globalThis.navigator?.mediaDevices,
   doc = globalThis.document,
 } = {}) {
+  let generation = 0; // 每次 open/abort 自增，让过期的 open 在拿到流后自行释放
+  let pending = null; // 已取得但还没交付给会话的流（play/画布阶段），abort 时必须能停掉
+  const release = stream => {
+    try { for (const track of stream?.getTracks?.() || []) track.stop(); } catch { /* 停轨失败不阻断清理 */ }
+  };
+  const aborted = () => Object.assign(new Error('摄像头启动已取消'), { name: 'AbortError' });
   return {
+    // 会话超时/取消时调用：停掉尚未交付的流，并让仍在等待的 open 在返回前自行释放。
+    abort() {
+      generation++;
+      if (pending) { release(pending); pending = null; video.srcObject = null; }
+    },
     async open() {
       if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
         const error = new Error('当前环境不支持调用摄像头');
         error.name = 'NotFoundError';
         throw error;
       }
+      const mine = ++generation;
       const stream = await mediaDevices.getUserMedia({
         video: { facingMode: { ideal: 'environment' } },
         audio: false,
       });
-      video.srcObject = stream;
-      if (typeof video.play === 'function') await video.play();
-      const canvas = doc.createElement('canvas');
-      const context = canvas.getContext('2d', { willReadFrequently: true });
+      if (mine !== generation) { release(stream); throw aborted(); }
+      pending = stream;
+      let canvas; let context;
+      try {
+        video.srcObject = stream;
+        if (typeof video.play === 'function') await video.play();
+        if (mine !== generation) throw aborted();
+        canvas = doc.createElement('canvas');
+        context = canvas.getContext('2d', { willReadFrequently: true });
+        if (!context) throw new Error('画布不可用');
+      } catch (error) {
+        // play / 画布任一步失败：已取得的轨道必须停掉，不能留下常亮摄像头。
+        release(stream);
+        video.srcObject = null;
+        if (pending === stream) pending = null;
+        throw error;
+      }
+      pending = null;
       let stopped = false;
       return {
         read() {
-          if (stopped || !video.videoWidth || !video.videoHeight) return null;
+          if (stopped) return null;
+          // 系统收回相机（切后台、被其他应用抢占、权限撤销）时轨道变为 ended：明确报中断，不当成「没扫到码」。
+          const tracks = stream.getTracks?.() || [];
+          if (tracks.some(track => track.readyState === 'ended')) {
+            throw Object.assign(new Error('摄像头轨道已结束'), { name: 'CameraInterruptedError' });
+          }
+          if (!video.videoWidth || !video.videoHeight) return null;
           canvas.width = video.videoWidth;
           canvas.height = video.videoHeight;
           context.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -69,7 +106,7 @@ export function createUserMediaCamera({
         close() {
           if (stopped) return;
           stopped = true;
-          for (const track of stream.getTracks?.() || []) track.stop();
+          release(stream);
           video.srcObject = null;
         },
       };
@@ -85,29 +122,50 @@ export function createScanSession({
   validate = parseBindPayload,
   onPayload = () => {},
   onError = () => {},
+  onProgress = () => {}, // 识别过久时的一次性提示（不结束扫描）
+  abortOpen = () => {}, // 打开超时/取消时通知相机桥停掉尚未交付的流
   frameIntervalMs = 120,
-  maxFrames = 150,
+  maxFrames = 150, // 实际解码过的帧数上限；到了仍没码才报「没识别到二维码」
+  noFrameMs = 6000, // 打开后这么久都没有视频画面：报「没有画面」，与没识别到码区分
+  openTimeoutMs = 10000,
+  hintAfterMs = 8000,
 } = {}) {
   let source = null;
   let timer = null;
-  let frames = 0;
+  let hintTimer = null;
+  let frames = 0; // 解码过的有效帧
   let running = false;
+  let generation = 0; // stop/重启都会自增：过期的启动与过期的 tick 一律作废，互不污染
+  let lastFrameAt = 0; // 最近一次拿到视频画面的时间（打开时记为起点）
 
-  const stop = () => {
-    running = false;
-    if (timer !== null) { clearTimeout(timer); timer = null; }
-    const current = source;
-    source = null;
-    if (current && typeof current.close === 'function') {
+  const closed = new WeakSet(); // 同一个相机源只关一次（迟到关闭与正常关闭可能重叠）
+  const closeSource = current => {
+    if (current && typeof current === 'object' && typeof current.close === 'function' && !closed.has(current)) {
+      closed.add(current);
       try { current.close(); } catch { /* 关相机失败也要继续走兜底 */ }
     }
   };
+  const stop = () => {
+    generation++;
+    running = false;
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    if (hintTimer !== null) { clearTimeout(hintTimer); hintTimer = null; }
+    const current = source;
+    source = null;
+    closeSource(current);
+    try { abortOpen(); } catch { /* 取消通知失败不阻断 */ }
+  };
+  // 终止并报错：先关相机再提示，保证任何错误路径都不留下运行中的相机。
+  const fail = message => { stop(); onError(message); };
 
-  const tick = async () => {
-    if (!running || !source) return;
+  const tick = async mine => {
+    if (mine !== generation || !running || !source) return;
     try {
       const frame = await source.read();
+      if (mine !== generation) return; // 读帧期间被取消/重启
       if (frame) {
+        frames++;
+        lastFrameAt = Date.now();
         const result = scanFrame(frame, { decode, validate });
         if (result) {
           stop(); // 扫到合法载荷后立刻关摄像头，绑定在相机之外完成
@@ -115,37 +173,61 @@ export function createScanSession({
           catch (error) { onError(error?.message || SCAN_MESSAGES.generic); }
           return;
         }
+        if (frames >= maxFrames) { fail(SCAN_MESSAGES.noQr); return; }
+      } else if (Date.now() - lastFrameAt >= noFrameMs) {
+        // 从打开（或上一帧）起连续 noFrameMs 没有新画面：含出过画面后视频尺寸丢失/流冻结，不会无限轮询。
+        fail(SCAN_MESSAGES.noFrames);
+        return;
       }
     } catch (error) {
+      if (mine !== generation) return;
+      if (error?.name === 'CameraInterruptedError') { fail(SCAN_MESSAGES.interrupted); return; }
       const invalid = error instanceof MobileShellError && error.code === 'INVALID_BIND';
-      onError(invalid ? SCAN_MESSAGES.invalidPayload : SCAN_MESSAGES.decodeFailed);
-      stop();
+      fail(invalid ? SCAN_MESSAGES.invalidPayload : SCAN_MESSAGES.decodeFailed);
       return;
     }
-    frames++;
-    if (frames >= maxFrames) { onError(SCAN_MESSAGES.noQr); stop(); return; }
-    if (running) timer = setTimeout(() => void tick(), frameIntervalMs);
+    if (mine === generation && running) timer = setTimeout(() => void tick(mine), frameIntervalMs);
   };
 
   return {
     get active() { return running; },
     async start() {
-      stop(); // 重开前先收掉上一次可能还开着的摄像头
+      stop(); // 重开前先收掉上一次可能还开着的摄像头，并使旧的挂起启动作废
+      const mine = generation;
       frames = 0;
+      let opened;
+      let openTimer = null;
+      let timedOut = false;
       try {
-        source = await openCamera();
+        const opening = new Promise(resolve => resolve(openCamera())); // 同步调用，openCamera 抛错也转成 rejection
+        // 迟到的相机（超时/取消/被重启取代之后才返回）必须立刻关掉，不能常亮。
+        opening.then(late => { if (mine !== generation || timedOut) closeSource(late); }, () => {});
+        opened = await Promise.race([
+          opening,
+          new Promise((_, reject) => { openTimer = setTimeout(() => { timedOut = true; reject(Object.assign(new Error('open timeout'), { name: 'OpenTimeout' })); }, openTimeoutMs); }),
+        ]);
       } catch (error) {
-        onError(describeCameraError(error));
-        stop();
+        if (mine !== generation) return false; // 已被取消/重启：静默，由新会话负责反馈
+        if (error?.name === 'OpenTimeout') { fail(SCAN_MESSAGES.openTimeout); return false; }
+        fail(describeCameraError(error));
+        return false;
+      } finally {
+        if (openTimer !== null) clearTimeout(openTimer);
+      }
+      if (mine !== generation) { closeSource(opened); return false; }
+      if (!opened || typeof opened.read !== 'function') {
+        closeSource(opened);
+        fail(SCAN_MESSAGES.cameraUnavailable);
         return false;
       }
-      if (!source || typeof source.read !== 'function') {
-        onError(SCAN_MESSAGES.cameraUnavailable);
-        stop();
-        return false;
-      }
+      source = opened;
       running = true;
-      await tick();
+      lastFrameAt = Date.now();
+      hintTimer = setTimeout(() => {
+        hintTimer = null;
+        if (mine === generation && running && frames > 0) { try { onProgress(SCAN_MESSAGES.searching); } catch { /* 提示失败不影响扫描 */ } }
+      }, hintAfterMs);
+      await tick(mine);
       return true;
     },
     stop,
