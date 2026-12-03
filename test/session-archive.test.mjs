@@ -131,9 +131,144 @@ test('resume: 显式改选以选的为准，即使分档未开启', async () => 
   assert.equal(starts[0].platform, 'codebuddy');
 });
 
+test('resume: 调度会话走 Hub 不按平台启动，分档未开启也不拦截', async () => {
+  const { starts, manager } = await resumeFixture();
+  const sid = 'abababab-0000-0000-0000-000000000002';
+  await manager.archive.save({ id: sid, kind: 'scheduling', project: '/p/demo', agent: 'Codex ACP', prompt: '首轮', messages: [], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', closedAt: null, endStatus: 'closed' });
+  await resumeArchivedSession(manager, sid, { tieringEnabled: false });
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].kind, 'scheduling');
+  assert.equal(starts[0].platform, null);
+});
+
+test('resume: 调度会话指定平台 → 拒绝，不静默忽略所选平台', async () => {
+  const { starts, manager } = await resumeFixture();
+  const sid = 'abababab-0000-0000-0000-000000000003';
+  await manager.archive.save({ id: sid, kind: 'scheduling', project: '/p/demo', agent: 'Codex ACP', prompt: '首轮', messages: [], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', closedAt: null, endStatus: 'closed' });
+  await assert.rejects(() => resumeArchivedSession(manager, sid, { platform: 'claude', tieringEnabled: true }), error => error instanceof ArchiveError && error.status === 400 && /不能指定平台/.test(error.message));
+  assert.equal(starts.length, 0);
+});
+
+test('resume: 失败提示写明未创建会话、不回退旧平台；同项目冲突原样上抛', async () => {
+  const { id, manager } = await resumeFixture();
+  await assert.rejects(() => resumeArchivedSession(manager, id, { tieringEnabled: false }), error => error.status === 409 && /未创建会话，不回退旧平台/.test(error.message));
+  await assert.rejects(() => resumeArchivedSession(manager, id, { platform: 'dead' }), error => error.status === 502 && /握手失败.*。未创建会话，不回退旧平台/.test(error.message));
+  const conflict = { sessionId: 'x', kind: 'design', project: '/p/demo' };
+  manager.start = async () => { const e = new Error('项目已有进行中的设计会话'); e.status = 409; e.conflict = conflict; throw e; };
+  await assert.rejects(() => resumeArchivedSession(manager, id, { tieringEnabled: true }), error => error.conflict === conflict);
+});
+
 test('resume: 所选平台握手失败 → 原样报错，不换平台重试', async () => {
   const { id, starts, manager } = await resumeFixture();
   await assert.rejects(() => resumeArchivedSession(manager, id, { platform: 'dead', tieringEnabled: true }), /握手失败/);
   assert.equal(starts.length, 1, '只尝试一次，不回退');
   assert.equal(starts[0].platform, 'dead');
+});
+
+// 路由层：网页 /api/scheduling-sessions/:id/continue 与 App /api/mobile/sessions/:id/continue 共用同一平台决策。
+// design:resume-platform-dropdown（两端）/ design:resume-no-fallback
+const routeFixture = async (t, { tiering = true } = {}) => {
+  const { mkdirSync, rmSync } = await import('node:fs');
+  const { createConsoleServer } = await import('../src/server.mjs');
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { listen, close } = await import('./helpers.mjs');
+  const home = root();
+  const project = path.join(home, 'demo');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  const rulesFile = path.join(home, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ rules: [], agents: {}, sources: {} }));
+  writeFileSync(path.join(home, 'platform-models.json'), JSON.stringify({ enabled: tiering }));
+  const archive = new SessionArchive(path.join(home, 'archive'));
+  const id = 'cdcdcdcd-0000-0000-0000-000000000001';
+  await archive.save({ id, kind: 'design', project, agent: 'Codex ACP', platform: 'old-platform', prompt: '首轮', messages: [{ role: 'user', text: '继续', at: '2026-11-15T01:00:00Z' }], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', closedAt: null, endStatus: 'interrupted' });
+  const starts = [];
+  const sessions = {
+    archive,
+    async listArchived() { return [await archive.read(id)]; },
+    async continueSession() { throw new Error('旧 continueSession 会回退存档平台，不应被调用'); },
+    async start(options) {
+      starts.push(options);
+      if (options.platform === 'dead') { const e = new Error('所选平台 ACP 握手失败，未启动会话'); e.status = 502; throw e; }
+      return { id: 'new-session', kind: options.kind, platform: options.platform || 'admin-default' };
+    },
+    async list() { return []; },
+  };
+  const store = createDeviceStore({ file: path.join(home, 'device-auth.json') });
+  const bound = store.bindDevice({ token: store.createBinding().token, name: '测试手机', platform: 'Android' });
+  const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:9', ownerKey: 'k', sourceKey: 's', host: '127.0.0.1', root: home, rulesFile, projectRoots: [home], deviceAuth: store }, sessions);
+  const url = await listen(server);
+  t.after(async () => { await close(server); rmSync(home, { recursive: true, force: true }); });
+  const post = (pathname, body, extra = {}) => fetch(url + pathname, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: url, ...extra }, body: JSON.stringify(body), signal: AbortSignal.timeout(6000) });
+  return {
+    id, starts,
+    web: body => post(`/api/scheduling-sessions/${id}/continue`, body),
+    app: (body, extra = {}) => post(`/api/mobile/sessions/${id}/continue`, body, { 'x-forwarded-proto': 'https', 'x-device-token': bound.deviceToken, ...extra }),
+  };
+};
+
+for (const side of ['web', 'app']) {
+  test(`resume route (${side}): 默认 = 管理后台平台，不回退存档旧平台`, async t => {
+    const ctx = await routeFixture(t);
+    const response = await ctx[side]({});
+    assert.equal(response.status, 201);
+    assert.equal(ctx.starts.length, 1);
+    assert.equal(ctx.starts[0].platform, null);
+    assert.equal(ctx.starts[0].continuedFrom, ctx.id);
+  });
+  test(`resume route (${side}): 显式改选以选的为准`, async t => {
+    const ctx = await routeFixture(t);
+    assert.equal((await ctx[side]({ platform: 'claude' })).status, 201);
+    assert.equal(ctx.starts[0].platform, 'claude');
+  });
+  test(`resume route (${side}): 分档未开启 → 409 提示，不创建会话`, async t => {
+    const ctx = await routeFixture(t, { tiering: false });
+    const response = await ctx[side]({});
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /管理后台未开启平台分档，请先开启/);
+    assert.equal(ctx.starts.length, 0);
+  });
+  test(`resume route (${side}): 所选平台握手失败 → 报错，只尝试一次`, async t => {
+    const ctx = await routeFixture(t);
+    const response = await ctx[side]({ platform: 'dead' });
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error, /握手失败.*不回退旧平台/);
+    assert.equal(ctx.starts.length, 1);
+  });
+}
+
+test('resume route (app): 未绑定 401、缺控制台标记 403、平台非字符串 400', async t => {
+  const ctx = await routeFixture(t);
+  assert.equal((await ctx.app({}, { 'x-device-token': '' })).status, 401);
+  assert.equal((await ctx.app({}, { 'x-console-request': '' })).status, 403);
+  assert.equal((await ctx.app({ platform: 42 })).status, 400);
+  assert.equal(ctx.starts.length, 0);
+});
+
+// App 端：继续调度旁的平台下拉与请求（mobile/app/www/pages/sessions.mjs）。
+test('App resume: 下拉默认 = 管理后台平台，调度会话置灰', async () => {
+  const { resumePlatformOptions, RESUME_DEFAULT_LABEL } = await import('../mobile/app/www/pages/sessions.mjs');
+  const design = resumePlatformOptions([{ id: 'claude', name: 'Claude Code', defaultModel: 'm1' }, { id: '' }, null], 'design');
+  assert.equal(design.disabled, false);
+  assert.deepEqual(design.options.map(item => item.id), ['', 'claude']);
+  assert.equal(design.options[0].label, RESUME_DEFAULT_LABEL);
+  assert.equal(design.options[1].label, 'Claude Code · m1');
+  const sched = resumePlatformOptions([{ id: 'claude', name: 'Claude Code' }], 'scheduling');
+  assert.equal(sched.disabled, true);
+  assert.deepEqual(sched.options.map(item => item.id), ['']);
+});
+
+test('App resume: 带所选平台请求；失败抛服务端原文且只请求一次', async () => {
+  const { requestResume } = await import('../mobile/app/www/pages/sessions.mjs');
+  const client = { origin: 'https://console.example', tokenStore: { get: async () => 'dev-token' } };
+  const calls = [];
+  const reply = (status, body) => async (url, init) => { calls.push([url, init]); return { ok: status < 400, status, json: async () => body }; };
+  assert.equal((await requestResume(client, 'abc', 'claude', { fetchImpl: reply(201, { id: 'new' }) })).id, 'new');
+  assert.equal(new URL(calls[0][0]).pathname, '/api/mobile/sessions/abc/continue');
+  assert.deepEqual(JSON.parse(calls[0][1].body), { platform: 'claude' });
+  assert.equal(calls[0][1].headers['x-device-token'], 'dev-token');
+  await requestResume(client, 'abc', '', { fetchImpl: reply(201, { id: 'new' }) });
+  assert.deepEqual(JSON.parse(calls[1][1].body), {}, '没选 = 管理后台平台，不带旧平台');
+  await assert.rejects(() => requestResume(client, 'abc', '', { fetchImpl: reply(409, { error: '管理后台未开启平台分档，请先开启。未创建会话，不回退旧平台' }) }), /管理后台未开启平台分档，请先开启/);
+  await assert.rejects(() => requestResume(client, 'abc', 'dead', { fetchImpl: reply(502, { error: '所选平台 ACP 握手失败，未启动会话。未创建会话，不回退旧平台' }) }), /握手失败/);
+  assert.equal(calls.length, 4, '失败不换平台重试');
 });

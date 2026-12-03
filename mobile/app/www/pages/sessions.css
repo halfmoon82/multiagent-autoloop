@@ -129,6 +129,11 @@
   background: var(--card); border: 1px solid var(--line); border-radius: 0.6rem;
 }
 .sessions-restore { width: 100%; }
+/* 继续调度：平台下拉在按钮上方（窄屏竖排），选了以选的为准 */
+.sessions-resume-row { display: flex; flex-direction: column; gap: 0.4rem; }
+.sessions-resume-row[hidden] { display: none; }
+.sessions-resume-row .sessions-resume-platform { margin: 0; }
+.sessions-resume-platform:disabled { color: var(--secondary); background: var(--card); }
 .sessions-project-select {
   width: 100%; min-height: 48px; margin: 0.4rem 0; padding: 0.6rem;
   font: inherit; font-size: 1rem; color: var(--ink); background: #fff;
