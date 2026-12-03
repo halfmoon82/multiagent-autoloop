@@ -243,12 +243,93 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
       // null = 本轮没拿到会话列表：不推送、也不消耗首轮种子（否则恢复后会把历史回复当新回复）。
       let sessions = null;
       try { const list = await ctx.client.api('sessions'); sessions = Array.isArray(list) ? list : (Array.isArray(list?.sessions) ? list.sessions : null); } catch (error) { if (error?.status === 401) throw error; }
-      if (Array.isArray(sessions)) badgeSessions = sessions;
+      if (Array.isArray(sessions)) { badgeSessions = sessions; try { renderDesignConfirm(sessions); } catch { /* 确认卡渲染失败不影响通知 */ } }
       const visible = doc?.visibilityState !== 'hidden';
       controller.syncCards(state?.cards, state?.nodeEvents, sessions, { appVisible: visible, activeSessionId: win?.AutoloopActiveSession || null });
     } catch (error) {
       if (error?.status === 401) controller.handleUnauthorized();
     }
+  };
+
+  // ---- 设计稿确认卡（设计稿 ⑥，与网页同文案）：待我处理页顶部，待确认 / 已确认 / 需要修改 / 失效 四态 ----
+  // design:confirm-by-click（App）：点「确认设计稿」即记录；摘要随卡片带回，设计稿已更新则服务端拒绝并提示重新确认。
+  // 点卡与会话里口头确认等效，确认只由主人产生，App 不代确认。
+  let designBox = null;
+  const ensureDesignBox = () => {
+    if (designBox) return designBox;
+    const page = doc.getElementById?.('page-todos');
+    if (!page || typeof doc.createElement !== 'function') return null;
+    designBox = doc.createElement('div');
+    designBox.setAttribute?.('data-design-confirm-root', '');
+    if (typeof page.prepend === 'function') page.prepend(designBox); else page.appendChild(designBox);
+    return designBox;
+  };
+  const designBase = () => str(ctx.client?.origin || win?.AutoloopConsoleBase || win?.location?.origin || '');
+  const postDesign = async (sessionId, body) => {
+    const store = ctx.client?.tokenStore;
+    const token = store && typeof store.get === 'function' ? await store.get() : null;
+    if (!token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+    let response;
+    try {
+      response = await doFetch(new URL(`/api/mobile/sessions/${encodeURIComponent(sessionId)}/design-confirm`, designBase()).toString(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
+        body: JSON.stringify(body),
+      });
+    } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+    let payload = {};
+    try { payload = await response.json(); } catch { /* 非 JSON */ }
+    if (!response.ok) throw new Error(str(payload?.error) || `操作失败（${response.status}）`);
+    return payload;
+  };
+  const openDesignPreview = async (sessionId, previewPath) => {
+    const issued = await ctx.client.sessionPreviewTicket(sessionId, previewPath);
+    win?.open?.(designBase() + str(issued?.url), '_blank');
+  };
+  const DESIGN_INVALIDATED_TEXT = '设计稿已更新，之前的确认失效，需重新确认';
+  const DESIGN_REVISE_TEXT = '请输入修改意见（回到设计会话，旧确认作废）';
+  const renderDesignConfirm = sessions => {
+    const box = ensureDesignBox();
+    if (!box) return;
+    const list = (Array.isArray(sessions) ? sessions : []).filter(item => item?.designConfirm && (item.kind || 'scheduling') === 'design');
+    const fmt = iso => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? str(iso) : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+    const cards = list.map(session => {
+      const info = session.designConfirm;
+      const card = doc.createElement('div');
+      card.className = `design-confirm-card ${info.status}`;
+      card.setAttribute?.('data-design-confirm', info.status);
+      card.setAttribute?.('data-card-id', `design-${session.id}`);
+      const title = doc.createElement('b'); title.textContent = '设计稿待确认';
+      const summary = doc.createElement('p'); summary.className = 'design-confirm-summary'; summary.textContent = str(info.summary);
+      card.append(title, summary);
+      const banner = (text, kind) => { const b = doc.createElement('div'); b.className = `design-confirm-banner ${kind || ''}`.trim(); b.textContent = text; card.appendChild(b); return b; };
+      if (info.status === 'confirmed' && info.confirmation) {
+        banner(`已确认 · 确认人：${str(info.confirmation.by)} · ${fmt(info.confirmation.at)}${info.confirmation.sourceLabel ? ` · ${str(info.confirmation.sourceLabel)}` : ''}`, 'ok');
+        return card;
+      }
+      if (info.status === 'invalidated') banner(DESIGN_INVALIDATED_TEXT, 'bad');
+      if (info.status === 'revise') banner(DESIGN_REVISE_TEXT);
+      const errorLine = doc.createElement('div'); errorLine.className = 'design-confirm-error'; errorLine.hidden = true;
+      const run = async (body, button) => {
+        button.disabled = true; errorLine.hidden = true;
+        try { await postDesign(session.id, { ...body, digest: info.digest }); await refreshState({ force: true }); }
+        catch (error) { errorLine.textContent = str(error?.message) || '操作失败，请重试'; errorLine.hidden = false; }
+        finally { button.disabled = false; }
+      };
+      const actions = doc.createElement('div'); actions.className = 'design-confirm-actions';
+      const mk = (text, onClick, primary) => { const b = doc.createElement('button'); b.setAttribute('type', 'button'); b.className = primary ? 'design-confirm-btn primary' : 'design-confirm-btn'; b.textContent = text; b.addEventListener('click', () => onClick(b)); actions.appendChild(b); return b; };
+      if (info.previewPath) mk('打开预览', async button => { button.disabled = true; try { await openDesignPreview(session.id, info.previewPath); } catch { errorLine.textContent = '预览加载失败，可重试'; errorLine.hidden = false; } finally { button.disabled = false; } });
+      mk('确认设计稿', button => run({ action: 'confirm' }, button), true);
+      const form = doc.createElement('div'); form.className = 'design-confirm-revise'; form.hidden = true;
+      const input = doc.createElement('input'); input.setAttribute('type', 'text'); input.setAttribute('placeholder', DESIGN_REVISE_TEXT); input.setAttribute('aria-label', '设计稿修改意见');
+      const send = doc.createElement('button'); send.setAttribute('type', 'button'); send.className = 'design-confirm-btn'; send.textContent = '发送修改意见';
+      send.addEventListener('click', () => { const note = str(input.value).trim(); if (!note) { errorLine.textContent = '请写明要改什么'; errorLine.hidden = false; return; } void run({ action: 'revise', note }, send); });
+      form.append(input, send);
+      mk('需要修改', () => { form.hidden = !form.hidden; });
+      card.append(actions, form, errorLine);
+      return card;
+    });
+    box.replaceChildren(...cards);
   };
 
   // core 页每次重渲染只交开放待办数；叠加最近会话里的未决权限后，统一复用 badgeCount 口径。
