@@ -111,7 +111,13 @@ function pv(){
   const n=$('p-name').value.trim()||'my-new-tool',on=$('p-agents').checked,dep=$('p-deploy').checked;
   $('p-sub').classList.toggle('show',on);
   $('p-deploy-hint').textContent=dep?'开启：AGENTS.md 写明「验证绿后可直接部署；部署后须跑冒烟并保留回滚路径」。':'关闭：AGENTS.md 写明「部署前须主人批准」。';
-  $('p-preview').innerHTML='初始提交文件：<b>README.md</b>'+(on?'、<b>AGENTS.md</b>（部署：'+(dep?'直接部署':'须批准')+'）':'')+'<br>项目：<b>'+n+'</b>';
+  // 用 DOM 节点与 textContent 构造，输入框的值不经 innerHTML（避免把用户输入当 HTML 解析）。
+  const bold=t=>{const b=document.createElement('b');b.textContent=t;return b};
+  const text=t=>document.createTextNode(t);
+  const nodes=[text('初始提交文件：'),bold('README.md')];
+  if(on) nodes.push(text('、'),bold('AGENTS.md'),text('（部署：'+(dep?'直接部署':'须批准')+'）'));
+  nodes.push(document.createElement('br'),text('项目：'),bold(n));
+  $('p-preview').replaceChildren(...nodes);
 }
 ['p-name','p-agents','p-deploy'].forEach(i=>$(i).addEventListener('input',pv));pv();
 </script>
