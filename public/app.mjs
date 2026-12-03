@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el } from './views.mjs';
@@ -13,8 +13,10 @@ const $ = id => document.getElementById(id);
 // 交互结束后下一轮轮询自动补齐（键控列表见下方 replaceKeyedPreserving）
 function replace(id, nodes) { stableReplace(id, nodes); }
 let noticeError = false;
-function showNotice(text) { noticeError = false; const box = $('notice'); box.textContent = text; box.hidden = !text; }
+function showNotice(text) { noticeError = false; const box = $('notice'); box.classList.remove('error'); box.textContent = text; box.hidden = !text; }
 function showErrorNotice(text) { showNotice(text); noticeError = true; }
+// 操作失败：红色提示，停留到下一次操作（不随后台刷新自动消失）；调用方负责保留输入（不得静默失败）。
+function showActionError(text) { showNotice(text); $('notice').classList.add('error'); }
 let toastTimer;
 function showToast(text) { const box = $('toast'); box.textContent = text; box.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { box.hidden = true; }, 2800); }
 function setConnection(online, text) { const node = $('connection'); node.className = `connection ${online ? 'online' : 'offline'}`; node.replaceChildren(el('span', 'dot'), document.createTextNode(text)); }
@@ -111,7 +113,9 @@ function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
   // 只有输入框里真有内容（草稿或输入法组词中）才值得钉住；空输入框重建无损失。
   // 否则发送后输入框已清空、焦点仍在，卡片会被无限期冻结，刚发出的消息永远不呈现
   // （2026-11-15 事故：回车发送后消息"消失"，必须点按钮让输入框失焦才刷新）。
-  if (active && (active.value || active.isComposing) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
+  // design:composer-queue-edit-stable —— 正在编辑排队消息时（即便已清空）同样钉住：刷新不得销毁聚焦中的编辑框（与 App 一致）。
+  const editingQueue = active?.classList?.contains('queue-editor');
+  if (active && (active.value || active.isComposing || editingQueue) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
     const card = active.closest(`[data-${keyAttr}]`);
     if (card && card.dataset[keyAttr] === skipKey) {
       // 提交后本轮：跳过更新，让新消息/新状态立即呈现
@@ -252,6 +256,24 @@ function renderSessionsChrome(sessions) {
     workspaceNodes = [el('div', 'workspace-empty', '从左侧选择一个会话，或输入首轮提示词新建会话。')];
   }
   replaceKeyedPreserving('session-workspace-body', workspaceNodes, 'ws', state.skipPinOnce ? `s:${state.skipPinOnce}` : null);
+  if (selected && !archive) syncComposerStatusLine(selected);
+}
+// design:composer-status-line —— 状态行只剩一行变化的小字（最近活动 + 已运行时长），无胶囊无圆点；空闲整行隐藏。
+// 卡片被输入草稿/排队编辑钉住时不重建，这里就地只改这一行文字，输入与编辑不受打扰。
+function syncComposerStatusLine(session) {
+  const card = document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(session.id)}"]`);
+  if (!card) return;
+  const text = ['closing', 'closed'].includes(session.status) ? '' : composerStatusText(session);
+  let line = card.querySelector('.composer-status-line');
+  if (!text) { line?.remove(); return; }
+  if (!line) {
+    line = renderComposerStatusLine(text);
+    const log = card.querySelector('.chat-log');
+    if (log) log.after(line); else card.append(line);
+    return;
+  }
+  const visible = line.querySelector('.composer-status-text');
+  if (visible && visible.textContent !== text) visible.textContent = text;
 }
 
 let devices;
@@ -325,14 +347,23 @@ document.addEventListener('click', async event => {
       await refresh();
       return;
     }
+    if (action === 'queue-steer-first') {
+      // design:composer-steer-now —— 队列头「立即引导」：引导第一条排队消息；队列为空时按钮禁用，并就地提示（与 App 同文案）
+      const first = (state.sessions || []).find(session => session.id === id)?.queued?.[0];
+      if (!first) { showNotice(QUEUE_EMPTY_HINT); return; }
+      await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(first.id)}/steer`, { method: 'POST', body: JSON.stringify({}) });
+      showNotice('已立即引导：这条排队消息已送进当前轮。');
+      await refresh();
+      return;
+    }
     if (action === 'queue-steer' || action === 'queue-delete') {
-      // 队列消息管理（与 Codex 输入体验一致）：steer in = 立即追加发送（打断当前轮马上送达）；
+      // 队列消息管理（与 Codex 输入体验一致）：立即引导 = 把这条注入当前轮（原生 steering），agent 马上看到；
       // 删除 = 从队列移除这条，剩余队列保持顺序
       const split = id.lastIndexOf(':');
       const sessionId = id.slice(0, split); const itemId = id.slice(split + 1);
       if (action === 'queue-steer') {
         await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}/steer`, { method: 'POST', body: JSON.stringify({}) });
-        showNotice('已立即送出该队列消息，当前轮已打断。');
+        showNotice('已立即引导：这条排队消息已送进当前轮。');
       } else {
         await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`, { method: 'DELETE', body: JSON.stringify({}) });
         showNotice('已删除队列消息。');
@@ -384,11 +415,13 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'interrupt-session') {
-      // 与 Codex 原生 Stop 一致：纯停止本轮，队列转暂停；不带草稿文本、不动输入框
-      if (!confirm('停止本轮调度？队列将暂停，可编辑消息或点「恢复队列」继续跟进。')) return;
+      // design:composer-interrupt —— 与 App 同一套（设计稿 ② G/H）：输入为空 = 纯停止（不上屏、不动队列）；
+      // 有内容 = 停止当前轮并立即发送（乐观上屏）。失败显示红色提示，草稿保留。
+      const text = (liveFormInput('session-message', id, 'message')?.value || '').trim();
+      if (text) { sendSessionMessage(id, text, { interrupt: true }); return; }
       await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: JSON.stringify({ text: '', interrupt: true }) });
       await refresh();
-      showNotice('已停止本轮，队列已暂停，可点「恢复队列」继续跟进。');
+      showNotice('已停止当前轮');
       return;
     }
     if (action === 'queue-edit') { const split = id.lastIndexOf(':'); state.queueEditing = { sessionId: id.slice(0, split), itemId: id.slice(split + 1) }; render(); return; }
@@ -466,7 +499,7 @@ document.addEventListener('click', async event => {
       body = { reason };
     }
     await perform(action, id, body);
-  } catch (error) { showNotice(error.message); } finally { button.disabled = false; }
+  } catch (error) { showActionError(error.message); } finally { button.disabled = false; }
 });
 // 极简 Markdown 渲染：标题/列表/代码块/引用/链接/粗斜体/行内代码，全部走 textContent，无 HTML 注入面
 function renderMarkdown(text) {
@@ -555,6 +588,8 @@ function autoGrow(node) {
 }
 document.addEventListener('input', event => {
   if (event.target?.dataset?.autogrow !== undefined) autoGrow(event.target);
+  // 排队消息编辑草稿进 state：失焦后卡片照常重建，编辑框按草稿恢复，不丢已改内容
+  if (event.target?.classList?.contains('queue-editor') && state.queueEditing) state.queueEditing.draft = event.target.value;
   const messageForm = event.target.closest?.('form[data-action="session-message"]');
   if (messageForm) state.sessionDrafts[messageForm.dataset.id] = event.target.value; // 切换会话后草稿仍保留
 });
@@ -581,17 +616,18 @@ document.addEventListener('submit', async event => {
 // 乐观上屏（对齐 App composer-ux）：点发送立即清空输入、插入「发送中」气泡，不等回包——
 // 等待回包期间输入框原文仍在，用户以为没发出而再点一次（2026-12-02 两起网页重复发送事故）。
 // 失败回滚为「发送失败」气泡并保留原文与附件，点「重试」复用同一条（同一 localId，不重复入账）。
-const sendOutbox = new Map(); // localId → { sessionId, text, attachments }
+const sendOutbox = new Map(); // localId → { sessionId, text, attachments, interrupt }
 let sendSeq = 0;
-function sendSessionMessage(sessionId, text) {
-  const attachments = state.attachments[sessionId] || [];
+function sendSessionMessage(sessionId, text, { interrupt = false } = {}) {
+  // 打断带内容 = 停止当前轮并立即发送：服务端按 interrupt 只取文本（附件留在输入区，不随打断丢失）
+  const attachments = interrupt ? [] : state.attachments[sessionId] || [];
   const localId = `local-${Date.now()}-${++sendSeq}`;
-  sendOutbox.set(localId, { sessionId, text, attachments });
+  sendOutbox.set(localId, { sessionId, text, attachments, interrupt });
   (state.pendingMessages[sessionId] ||= []).push({ localId, text, sendState: 'sending' });
   const input = liveFormInput('session-message', sessionId, 'message');
   if (input) input.value = ''; // 先清空再渲染：输入框有内容会钉住卡片，乐观气泡就进不来（2026-11-15 钉住语义）
   delete state.sessionDrafts[sessionId];
-  state.attachments[sessionId] = [];
+  if (!interrupt) state.attachments[sessionId] = [];
   state.skipPinOnce = sessionId;
   render(); // 立即呈现「发送中」气泡，不等回包也不等轮询
   const liveInput = liveFormInput('session-message', sessionId, 'message');
@@ -601,23 +637,23 @@ function sendSessionMessage(sessionId, text) {
 async function deliverSessionMessage(localId) {
   const entry = sendOutbox.get(localId);
   if (!entry) return;
-  const { sessionId, text, attachments } = entry;
+  const { sessionId, text, attachments, interrupt } = entry;
   const item = (state.pendingMessages[sessionId] || []).find(pending => pending.localId === localId);
   if (item && item.sendState !== 'sending') { item.sendState = 'sending'; render(); }
   try {
-    const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/messages`, { method: 'POST', body: JSON.stringify({ text, ...(attachments.length ? { attachments } : {}) }) });
+    const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/messages`, { method: 'POST', body: JSON.stringify({ text, ...(attachments.length ? { attachments } : {}), ...(interrupt ? { interrupt: true } : {}) }) });
     sendOutbox.delete(localId);
     state.pendingMessages[sessionId] = (state.pendingMessages[sessionId] || []).filter(pending => pending.localId !== localId);
     if (!state.pendingMessages[sessionId].length) delete state.pendingMessages[sessionId];
     state.skipPinOnce = sessionId;
     const queued = result.queuedCount || 0;
     await refresh();
-    showNotice(queued ? `已排队，本轮结束后自动跟进（队列 ${queued} 条）。` : '已发送。');
+    showNotice(interrupt ? '已停止当前轮并立即发送。' : queued ? `已排队，本轮结束后自动跟进（队列 ${queued} 条）。` : '已发送。');
   }
   catch (error) {
     if (item) item.sendState = 'failed';
     render();
-    showNotice(`发送失败：${error.message}（原文已保留，点气泡下「重试」可重发）`);
+    showActionError(`发送失败：${error.message}（原文已保留，点气泡下「重试」可重发）`);
   }
 }
 function readAttachment(file) {
@@ -639,19 +675,19 @@ document.addEventListener('change', async event => {
   const input = event.target instanceof HTMLInputElement && event.target.classList.contains('session-attachment-input') ? event.target : null;
   if (!input) return;
   const sessionId = input.dataset.id || '';
-  try {
-    const files = [...(input.files || [])];
-    const current = state.attachments[sessionId] || [];
-    if (current.length + files.length > 4) throw new Error('最多添加 4 个附件'); // 与 App 同口径
-    for (const file of files) {
-      if (file.size > 5 * 1024 * 1024) throw new Error(`${file.name} 超过 5MB`);
-      current.push(await readAttachment(file));
-    }
-    state.attachments[sessionId] = current;
-    refreshSessionAttachmentChips(sessionId);
+  // design:composer-attach-multi —— 系统选择器一次多选、数量不设上限；单个 >5MB 只提示该文件，其余照常添加（与 App 同口径）。
+  const files = [...(input.files || [])];
+  input.value = '';
+  const current = state.attachments[sessionId] || [];
+  const problems = [];
+  for (const file of files) {
+    if (file.size > 5 * 1024 * 1024) { problems.push(`${file.name} 超过 5MB，未添加；其他附件不受影响`); continue; }
+    try { current.push(await readAttachment(file)); }
+    catch (error) { problems.push(`${error.message || `无法读取附件 ${file.name}`}，未添加；其他附件不受影响`); }
   }
-  catch (error) { showNotice(`添加附件失败：${error.message || '请重试'}`); }
-  finally { input.value = ''; }
+  state.attachments[sessionId] = current;
+  refreshSessionAttachmentChips(sessionId);
+  if (problems.length) showActionError(problems.join('；'));
 });
 $('new-rule').addEventListener('click', () => openRuleForm({ agents: state.agents, sources: state.sources, projects: state.projects, api, onSaved: refresh }));
 $('authorize-back').addEventListener('click', () => showView('sessions'));
