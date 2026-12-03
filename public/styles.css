@@ -234,7 +234,7 @@ form.session-message .button{white-space:nowrap}
 /* 设备授权管理后台：一次性二维码与设备/审计列表 */
 .device-qr{display:flex;flex-direction:column;gap:10px;padding:16px 20px;border-top:1px solid var(--line)}
 .device-qr[hidden]{display:none}
-.qr-grid{display:grid;grid-template-columns:repeat(var(--qr-size,21),6px);grid-auto-rows:6px;width:max-content;padding:24px;background:#fff;border:1px solid var(--line);border-radius:10px}
+.qr-grid{display:grid;grid-template-columns:repeat(var(--qr-size,21),minmax(0,1fr));grid-template-rows:repeat(var(--qr-size,21),minmax(0,1fr));width:min(100%,calc(var(--qr-size,21)*6px + 50px));aspect-ratio:1;box-sizing:border-box;padding:24px;background:#fff;border:1px solid var(--line);border-radius:8px}
 .qr-grid span{background:#fff}
 .qr-grid span.on{background:#000}
 .qr-token-label{display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:var(--muted)}
