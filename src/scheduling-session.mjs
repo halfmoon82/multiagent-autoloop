@@ -19,6 +19,9 @@ import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom,
 import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
 import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
+
+// 带附件时用户正文额度（附件清单另计，见 send）。
+const ATTACHMENT_TEXT_LIMIT = 12000;
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { isCloseoutNudge, isCloseoutReport } from './session-closeout.mjs';
@@ -976,12 +979,18 @@ export class SchedulingSessionManager {
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
     const raw = String(text ?? '').trim();
     let enriched = raw;
+    // 附件清单不占用户正文额度：数量不限时清单随文件数增长（内联正文另有总预算），上限 = 正文额度 + 清单长度。
+    let attachmentChars = 0;
     if (!interrupt && attachments.length) {
       if (!this.runtimeRoot) throw new SchedulingSessionError('会话附件存储不可用', { status: 500 });
+      if (raw.length > ATTACHMENT_TEXT_LIMIT) throw new SchedulingSessionError(`发送内容不能超过 ${ATTACHMENT_TEXT_LIMIT} 字（当前 ${raw.length} 字）`);
+      const manifest = attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments));
+      attachmentChars = manifest.length + 2;
       enriched = `${raw}
 
-${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
+${manifest}`;
     }
+    const promptLimit = attachments.length && !interrupt ? ATTACHMENT_TEXT_LIMIT + attachmentChars : 4000;
     // B4 空上下文守卫：只拦「继续/已解决」这类续接话术，且仅当确实没有可续接的东西——
     // 转录里没有 worker 结论、首轮 run 不在进行中、Hub 同事项也没有未收尾卡片。
     // 先比正则再读 Hub（不是续接话术不花一次请求）；读 Hub 失败按「有上下文」放行，宁可放过不误拦。
@@ -1006,11 +1015,11 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     if (record.hub) {
       if (record.hubSending) throw new SchedulingSessionError('上一条消息正在发送，请稍后重试', { status: 409 });
       record.hubSending = true;
-      try { return await this.#sendToHub(record, enriched, { interrupt, maxPrompt: attachments.length ? 12000 : 4000 }); }
+      try { return await this.#sendToHub(record, enriched, { interrupt, maxPrompt: promptLimit }); }
       finally { record.hubSending = false; }
     }
     if (record.status === 'idle') {
-      const message = this.#validatePrompt(enriched, attachments.length ? 12000 : 4000);
+      const message = this.#validatePrompt(enriched, promptLimit);
       this.#pushMessage(record, 'user', message);
       this.#runTurn(record, message);
       return toPublicSession(record);
@@ -1031,7 +1040,7 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       try { await record.connection?.agent?.request(methods.agent.session.cancel, { sessionId: record.sessionId }); } catch { /* 连接断开时由 promptTurn 收尾 */ }
       return toPublicSession(record);
     }
-    const message = this.#validatePrompt(enriched, attachments.length ? 12000 : 4000);
+    const message = this.#validatePrompt(enriched, promptLimit);
     const pendingMessages = record.queue.length;
     if (pendingMessages >= 10) throw new SchedulingSessionError('排队消息过多（最多 10 条），请等本轮结束', { status: 429 });
     record.queue.push({ id: randomUUID(), text: message, at: this.now().toISOString() });
