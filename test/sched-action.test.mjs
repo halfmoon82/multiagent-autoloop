@@ -208,3 +208,16 @@ test('dag.create 成功后写幂等标记，重复同事件不重复创建', asy
   assert.equal(calls.length, 1, '同一事件重复处理不得重复创建 DAG');
   assert.equal(again.skipped[0].reason, '已处理（幂等）');
 });
+
+// 202 = 控制台已在后台创建（设计预检耗时长）：算成功受理，不触发 Hub 重派。
+test('consoleFetch 把 202 当作已受理返回，不抛错', async () => {
+  const { createServer } = await import('node:http');
+  const { consoleFetch } = await import('../src/sched-action.mjs');
+  const server = createServer((req, res) => { res.writeHead(202, { 'content-type': 'application/json' }); res.end(JSON.stringify({ creating: true, message: '后台创建中' })); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const result = await consoleFetch('/api/dag-runs', { body: {}, base: `http://127.0.0.1:${server.address().port}` });
+    assert.equal(result.accepted, true);
+    assert.equal(result.creating, true);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});

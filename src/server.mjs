@@ -25,7 +25,7 @@ import { archiveSearchSummary } from './session-archive.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { refreshUsage } from './chain-usage.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
-import { createDagService, DagServiceError, withHubUsage, collectHubRuns } from './dag-service.mjs';
+import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns } from './dag-service.mjs';
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
 import { buildDagRing } from './dag-model.mjs';
@@ -372,7 +372,10 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, config.cardRouting.status());
   }
   let dagMatch;
-  if (req.method === 'GET' && url.pathname === '/api/dag-runs') return jsonResponse(res, 200, { runs: config.dagService ? await enrichActiveDagSummaries(config, config.dagService.list()) : [] });
+  if (req.method === 'GET' && url.pathname === '/api/dag-runs') return jsonResponse(res, 200, {
+    runs: config.dagService ? await enrichActiveDagSummaries(config, config.dagService.list()) : [],
+    creations: config.dagService?.creations?.() || [],
+  });
   if (req.method === 'GET' && (url.pathname === '/api/dag-plan' || url.pathname === '/api/dag-preflight')) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
     const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
@@ -605,7 +608,8 @@ async function handleApi(config, req, res, url) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
     const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === path.resolve(String(body.project || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
-    return jsonResponse(res, 201, await config.dagService.create(body, known.path));
+    const { status, body: result } = await createDagBounded(config, body, known.path);
+    return jsonResponse(res, status, result);
   }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)\/cancel$/))) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');

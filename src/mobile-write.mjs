@@ -17,7 +17,7 @@ import { reconcile, syncPrompt, createSyncState } from '../mobile/src/features/d
 import { classifySessionRequest } from './session-classify.mjs';
 import { SchedulingSessionError } from './scheduling-session.mjs';
 import { listSessionArtifacts } from './artifacts.mjs';
-import { DagServiceError } from './dag-service.mjs';
+import { DagServiceError, createDagBounded } from './dag-service.mjs';
 import { delegateOpenCard, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 
@@ -631,10 +631,10 @@ async function dagRunCreateRoute(res, ctx, body, req) {
     selectedOptionalActions: Array.isArray(body.selectedOptionalActions) ? body.selectedOptionalActions.map(String) : [],
   };
   const fields = { project: known.path, planId: payload.planId, sourceDeviceId: ctx.device.id };
-  let result;
-  try { result = await dag.create(payload, known.path); } catch (error) { auditFailure(ctx, req, 'dag.create', fields); throw error; }
+  let outcome;
+  try { outcome = await createDagBounded(ctx.config, payload, known.path); } catch (error) { auditFailure(ctx, req, 'dag.create', fields); throw error; }
   audit(ctx, req, 'dag.create', fields);
-  jsonResponse(res, 201, result);
+  jsonResponse(res, outcome.status, outcome.body);
 }
 
 // 新建项目：与网页 /api/projects 同一 createProject/retryProjectRemote。
