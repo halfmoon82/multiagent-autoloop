@@ -9,7 +9,7 @@ import {
   readSessionValue, writeSessionValue, restoreTab, REFRESH_TAB_KEY, REFRESH_VERSION_KEY,
   reloadAfterReconnect,
 } from './shell.mjs';
-import { createScanSession, createUserMediaCamera } from './scan.mjs';
+import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
 
 export const MOBILE_PAGES = Object.freeze([
   'core', 'sessions', 'artifacts', 'dag', 'project-filter', 'notify', 'voice', 'font-touch', 'devices', 'admin', 'settings',
@@ -713,7 +713,11 @@ function boot() {
   }
 
   async function doBind(payloadText) {
-    els.bindSubmit.disabled = true;
+    if (els.bindSubmit.disabled) return false; // 一次性码只提交一次：绑定进行中不重复提交
+    els.bindSubmit.disabled = true; // 同时也是「有绑定请求在途」的唯一标记：期间不允许开始新的扫码
+    // 手工提交时若取景还开着，先收掉（识别触发的绑定已先关相机，这里是空操作），保证任何绑定在途时都没有相机在跑。
+    if (scanSession) { stopScan(); showScanStatus(''); }
+    els.scanBind.disabled = true;
     bindMessage = '';
     render();
     try {
@@ -733,48 +737,75 @@ function boot() {
       return false;
     } finally {
       els.bindSubmit.disabled = false;
+      if (!scanSession) els.scanBind.disabled = false; // 请求落定后才允许重新扫码；扫码进行中则保持由扫码会话管理
     }
   }
 
   els.bindSubmit.addEventListener('click', () => { void doBind(els.bindPayload.value); });
 
-  const stopScan = () => {
-    if (!scanSession) return;
-    scanSession.stop();
+  // 取景框收起后文案会上移：把状态行滚进可视区，保证失败原因手机上看得见（非浏览器环境无此方法时忽略）。
+  const showScanStatus = text => {
+    els.scanStatus.textContent = text;
+    els.scanStatus.dataset.state = text ? 'shown' : '';
+    if (text) { try { els.scanStatus.scrollIntoView?.({ block: 'nearest' }); } catch { /* 滚动失败不影响提示 */ } }
+  };
+
+  // 只清理「当前」会话：被取消/取代的旧启动晚归时不得误关新会话（pending start 与重启隔离）。
+  const stopScan = (target = scanSession) => {
+    if (!target) return;
+    target.stop();
+    if (scanSession !== target) return;
     scanSession = null;
     els.scanVideo.hidden = true;
-    els.scanBind.disabled = false;
+    els.scanBind.disabled = els.bindSubmit.disabled; // 绑定请求还在途时不得重新开放扫码（baseline 行为）
   };
 
   const startScan = async () => {
-    if (scanSession?.active) return;
-    els.scanStatus.textContent = '正在打开摄像头，请对准二维码…';
+    if (els.bindSubmit.disabled || scanSession?.active || els.scanBind.disabled) return;
+    showScanStatus('正在打开摄像头，请对准二维码…');
     els.scanVideo.hidden = false;
     els.scanBind.disabled = true;
     const camera = window.AutoloopScanCamera || createUserMediaCamera({ video: els.scanVideo });
-    scanSession = createScanSession({
+    const session = createScanSession({
       openCamera: () => camera.open(),
+      abortOpen: () => { try { camera.abort?.(); } catch { /* 取消通知失败不阻断 */ } },
+      onProgress: message => { if (scanSession === session) showScanStatus(message); },
       onPayload: payloadText => {
-        els.scanStatus.textContent = '已识别二维码，正在绑定…';
+        if (scanSession !== session) return;
+        // 相机已先关闭，取景框收起；识别成功与绑定结果都落在固定状态行，不依赖输入框是否有内容。
+        stopScan(session);
+        showScanStatus(SCAN_MESSAGES.recognized);
         els.bindPayload.value = payloadText; // 自动填入后走同一提交路径
         void doBind(payloadText).then(ok => {
           els.bindPayload.value = ''; // 扫到的码无论成败都不留在输入框
-          els.scanStatus.textContent = ok ? '' : bindMessage;
-          stopScan();
+          // 成功：绑定成功文案在 bind-status；失败：把原因同时留在扫码状态行并提示可重试，且不出现任何成功文案。
+          showScanStatus(ok ? '' : `${bindMessage || '绑定未完成'}（二维码已识别但绑定未完成，可重新扫码或手工粘贴）`);
         });
       },
       onError: message => {
-        els.scanStatus.textContent = `${message}（可继续手工粘贴）`;
-        stopScan();
+        if (scanSession !== session) return;
+        stopScan(session);
+        showScanStatus(`${message}（可继续手工粘贴）`);
       },
     });
-    const started = await scanSession.start();
-    if (!started) stopScan();
+    scanSession = session;
+    try {
+      const started = await session.start();
+      if (!started && scanSession === session) stopScan(session);
+    } catch {
+      // start 内部已覆盖已知失败；兜底：未知异常也必须关相机并给出可读提示，不再静默吞掉。
+      if (scanSession === session) {
+        stopScan(session);
+        showScanStatus(`${SCAN_MESSAGES.generic}`);
+      }
+    }
   };
 
-  els.scanBind.addEventListener('click', () => { void startScan().catch(() => { stopScan(); }); });
-  window.addEventListener('pagehide', stopScan);
-  window.addEventListener('beforeunload', stopScan);
+  els.scanBind.addEventListener('click', () => { void startScan(); });
+  // 事件对象不能当作 stopScan 的 target 传入：用无参包装，离开页面时关闭当前会话的相机。
+  const stopCurrentScan = () => { stopScan(); };
+  window.addEventListener('pagehide', stopCurrentScan);
+  window.addEventListener('beforeunload', stopCurrentScan);
 
   els.unlock.addEventListener('click', async () => {
     state.beginUnlock();

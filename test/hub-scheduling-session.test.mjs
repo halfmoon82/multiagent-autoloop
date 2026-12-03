@@ -931,3 +931,26 @@ test('运行中的 Hub 会话 list() 回显 stdout 部分输出到 liveText；fa
   assert.equal(dead.status, 'error');
   assert.equal(dead.liveText, '', 'failed/error 终态不得残留 liveText');
 });
+
+test('Hub 会话没有回复文字时仍显示最近工具活动，且不暴露命令内容', async () => {
+  const ov = { state: 'running' };
+  const client = fakeHubClient(ov);
+  const manager = newManager(new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client }), { hubReconcileMs: 0 });
+  const started = await manager.start({ project: fixtureProject(), prompt: '执行任务' });
+  const dir = path.join(manager.runtimeRoot, 'worker', 'runs', '6586-1');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'stdout-1.log'), [
+    JSON.stringify({ type: 'thread.started', thread_id: 't1' }),
+    JSON.stringify({ type: 'item.started', item: { id: 'item_1', type: 'command_execution', command: 'secret-command', status: 'in_progress' } }),
+  ].join('\n'));
+  const live = manager.list().find(item => item.id === started.id);
+  assert.equal(live.liveText, '');
+  assert.match(live.activity, /执行命令/);
+  assert.doesNotMatch(live.activity, /secret-command/);
+  ov.state = 'failed';
+  manager.list();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const failed = manager.list().find(item => item.id === started.id);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.activity, '');
+});

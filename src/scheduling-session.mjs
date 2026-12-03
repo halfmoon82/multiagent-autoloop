@@ -16,7 +16,7 @@ import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
 import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun } from './hub-scheduling-session.mjs';
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
-import { readFinalMessage, readPartialMessage } from './run-output.mjs';
+import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
 import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { probeClaudeModels } from './acp-probe.mjs';
@@ -358,6 +358,7 @@ export class SchedulingSessionManager {
       hub.lastLiveAt = nowMs;
       const partial = readPartialMessage({ root: this.runtimeRoot, runId: hub.runId });
       if (typeof partial === 'string' && partial) record.liveText = partial;
+      record.activity = readRunActivity({ root: this.runtimeRoot, runId: hub.runId });
     }
   }
 
@@ -857,6 +858,10 @@ export class SchedulingSessionManager {
       }
       record.hub.turn = turn;
       record.hub.lastEventId = numericEventId(result);
+      record.hub.runId = null;
+      record.hub.lastLiveAt = null;
+      record.activity = '';
+      record.liveText = '';
       record.status = 'unknown';
       record.turnStartedAt = this.now().toISOString();
       record.stopReason = null;
@@ -877,6 +882,10 @@ export class SchedulingSessionManager {
     }
     record.hub.turn = turn;
     record.hub.lastEventId = numericEventId(result);
+    record.hub.runId = null;
+    record.hub.lastLiveAt = null;
+    record.activity = '';
+    record.liveText = '';
     record.status = 'unknown';
     record.turnStartedAt = this.now().toISOString();
     record.stopReason = null;
