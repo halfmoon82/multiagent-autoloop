@@ -390,6 +390,28 @@ async function mobileContinue(config, req, res, url, device) {
   }
   return jsonResponse(res, 201, { ...result, sourceDeviceId: device?.id });
 }
+// App 点决策卡（设计稿 ⑨）：与 App 继续调度同口径校验，设备已在上游鉴权；与网页同一 sessions.pickDecision，来源记 app。
+const MOBILE_DECISION = /^\/api\/mobile\/sessions\/([^/]+)\/decisions\/([^/]+)$/;
+async function mobileDecision(config, req, res, url, device) {
+  const origin = req.headers.origin;
+  const tunneled = typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].length > 0;
+  if (origin && !tunneled && origin !== `http://${req.headers.host}` && origin !== `https://${req.headers.host}`) throw new RequestError(403, '拒绝跨站操作');
+  if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) throw new RequestError(403, '拒绝跨站操作');
+  if (req.headers['x-console-request'] !== '1') throw new RequestError(403, '缺少控制台请求标记');
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '操作内容必须是 JSON');
+  const sessions = config.schedulingSessions;
+  if (!sessions || typeof sessions.pickDecision !== 'function') throw new RequestError(503, '会话通道不可用');
+  const body = await readJson(req);
+  const [, rawId, rawDecision] = url.pathname.match(MOBILE_DECISION);
+  const id = decodeURIComponent(rawId); const decisionId = decodeURIComponent(rawDecision);
+  const fields = { sessionId: id, decisionId, sourceDeviceId: device?.id };
+  const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.decision', fields, result); } catch { /* 审计失败不影响结果 */ } };
+  let result;
+  try { result = await sessions.pickDecision(id, decisionId, String(body.option ?? ''), { by: '主人', source: 'app' }); }
+  catch (error) { audit('failed'); throw error; }
+  audit('ok');
+  return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
+}
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') { const state = await hubRequest(config, '/v1/state'); return jsonResponse(res, 200, { ...state, runs: attachActualModels({ root: config.root, runs: state?.runs }) }); }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
@@ -561,6 +583,7 @@ async function handleApi(config, req, res, url) {
     if (req.method !== 'GET' && url.pathname === '/api/mobile/session') throw new RequestError(404, '没有这个控制台地址');
     const device = requireMobileDevice(req, config);
     if (req.method === 'POST' && MOBILE_CONTINUE.test(url.pathname)) return mobileContinue(config, req, res, url, device);
+    if (req.method === 'POST' && MOBILE_DECISION.test(url.pathname)) return mobileDecision(config, req, res, url, device);
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
     if (handleMobileWrite(req, res, url, { device, config })) return true;
     // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。
@@ -694,6 +717,8 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/steer$/))) return jsonResponse(res, 200, await config.schedulingSessions.steerQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/close$/))) return jsonResponse(res, 200, await config.schedulingSessions.close(decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/permissions\/([^/]+)$/))) return jsonResponse(res, 200, config.schedulingSessions.answerPermission(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.choice || '')));
+  // design:decision-pick-option 网页点决策卡：记录所选并回写设计会话，选后不可再改。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: 'web' }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/))) return jsonResponse(res, 200, await config.schedulingSessions.approvePlan(decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/messages$/))) return jsonResponse(res, 200, await config.schedulingSessions.send(decodeURIComponent(match[1]), body.text, { interrupt: body.interrupt === true, attachments: Array.isArray(body.attachments) ? body.attachments : [] }));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/rules\/([^/]+)$/))) return jsonResponse(res, 200, await saveRule(config, body, decodeURIComponent(match[1])));

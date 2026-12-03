@@ -199,3 +199,56 @@ test('非设计会话不解析决策卡', async () => {
   await assert.rejects(() => m.pickDecision(started.id, 'star-click', '打开仓库页'), error => error.status === 400);
   m.dispose();
 });
+
+// ---- 网页与 App 点卡路由 ----
+async function serverSetup(t) {
+  const { createConsoleServer } = await import('../src/server.mjs');
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { SchedulingSessionError } = await import('../src/scheduling-session.mjs');
+  const { listen, close } = await import('./helpers.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'decision-api-'));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ rules: [], agents: {}, sources: {} }));
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const bound = store.bindDevice({ token: store.createBinding().token, name: '测试手机', platform: 'Android' });
+  const calls = [];
+  const sessions = {
+    async list() { return []; },
+    async pickDecision(id, decisionId, option, meta) {
+      calls.push([id, decisionId, option, meta]);
+      if (decisionId === 'done') throw new SchedulingSessionError('这张决策卡已选定，不能再改', { status: 409 });
+      return { id, decisions: [{ id: decisionId, status: 'chosen', chosen: { option, ...meta } }] };
+    },
+  };
+  const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:1', ownerKey: 'k', host: '127.0.0.1', root, rulesFile, projectRoots: [root], deviceAuth: store }, sessions);
+  const url = await listen(server);
+  t.after(() => close(server));
+  return { url, calls, token: bound.deviceToken };
+}
+
+test('网页点卡：POST /api/scheduling-sessions/:id/decisions/:did 记录来源 web，已选定返回 409', async t => {
+  const ctx = await serverSetup(t);
+  const headers = { 'content-type': 'application/json', 'x-console-request': '1' };
+  const ok = await fetch(`${ctx.url}/api/scheduling-sessions/s1/decisions/star-click`, { method: 'POST', headers, body: JSON.stringify({ option: '打开仓库页' }) });
+  assert.equal(ok.status, 200);
+  assert.equal((await ok.json()).decisions[0].chosen.option, '打开仓库页');
+  assert.deepEqual(ctx.calls[0], ['s1', 'star-click', '打开仓库页', { by: '主人', source: 'web' }]);
+  const again = await fetch(`${ctx.url}/api/scheduling-sessions/s1/decisions/done`, { method: 'POST', headers, body: JSON.stringify({ option: '打开仓库页' }) });
+  assert.equal(again.status, 409);
+  const noMarker = await fetch(`${ctx.url}/api/scheduling-sessions/s1/decisions/star-click`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(noMarker.status, 403);
+  assert.equal(ctx.calls.length, 2);
+});
+
+test('App 点卡：POST /api/mobile/sessions/:id/decisions/:did 需设备凭据，来源记 app', async t => {
+  const ctx = await serverSetup(t);
+  const origin = new URL(ctx.url).origin;
+  const headers = token => ({ 'content-type': 'application/json', 'x-console-request': '1', 'x-forwarded-proto': 'https', origin, ...(token ? { 'x-device-token': token } : {}) });
+  const route = `${ctx.url}/api/mobile/sessions/s1/decisions/star-click`;
+  assert.equal((await fetch(route, { method: 'POST', headers: headers(), body: '{"option":"打开仓库页"}' })).status, 401);
+  assert.equal((await fetch(route, { method: 'POST', headers: { ...headers(ctx.token), 'x-console-request': '0' }, body: '{"option":"打开仓库页"}' })).status, 403);
+  assert.equal(ctx.calls.length, 0, '鉴权失败不触达会话');
+  const ok = await fetch(route, { method: 'POST', headers: headers(ctx.token), body: '{"option":"打开仓库页"}' });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ctx.calls[0], ['s1', 'star-click', '打开仓库页', { by: '主人', source: 'app' }]);
+});
