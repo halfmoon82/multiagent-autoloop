@@ -221,3 +221,162 @@ test('CI 检查未跑完或失败时拒绝合并；全绿或无检查才合并',
     else assert.equal(result.ok, true);
   }
 });
+
+// ---- merge-cleanup：删分支失败兜底（node merge-cleanup / issue #480）----
+// 假 gh：覆盖 claim/merge/comment/view + api DELETE，记录每次调用，可注入删分支失败次数。
+function fakeCleanupGh({ branch = 'feat/merge-cleanup', deleteFailures = 0, mergeActuallyMerges = true, headOwner = 'owner', baseOwner = 'owner' } = {}) {
+  const state = {
+    head: 'aaa1111', merged: false, branch, comments: [], calls: [],
+    deleteAttempts: 0, deleteFailures, mergeActuallyMerges,
+  };
+  state.comments.push({ body: claimMarker({ holder: 'codex-a', head: 'aaa1111', state: 'active' }), createdAt: new Date().toISOString() });
+  const runner = async (cmd, args) => {
+    state.calls.push([cmd, args]);
+    if (args[0] === 'pr' && args[1] === 'view') {
+      // gh 2.86.0 的 pr view --json 没有 repository 字段；mock 不得伪造它掩盖真实缺陷。
+      const fields = String(args[args.indexOf('--json') + 1] || '').split(',');
+      if (fields.includes('repository')) throw new Error('error: Unknown JSON field: repository');
+      return { stdout: JSON.stringify({
+        headRefOid: state.head, state: state.merged ? 'MERGED' : 'OPEN', comments: state.comments, statusCheckRollup: [],
+        headRefName: state.branch,
+        headRepositoryOwner: { login: headOwner },
+        isCrossRepository: headOwner !== baseOwner,
+      }) };
+    }
+    if (args[0] === 'pr' && args[1] === 'comment') {
+      state.comments.push({ body: args[args.indexOf('--body') + 1], createdAt: new Date().toISOString() });
+      return { stdout: '' };
+    }
+    if (args[0] === 'pr' && args[1] === 'merge') {
+      if (state.mergeActuallyMerges) state.merged = true;
+      return { stdout: '' };
+    }
+    if (args[0] === 'api' && args[1] === '-X' && args[2] === 'DELETE') {
+      state.deleteAttempts++;
+      if (state.deleteAttempts <= state.deleteFailures) throw new Error('error: could not delete ref (branch is checked out in a worktree)');
+      return { stdout: '' };
+    }
+    throw new Error(`unexpected ${cmd} ${args.join(' ')}`);
+  };
+  return { state, runner };
+}
+const cleanupApi = () => import('../scripts/review-claim.mjs');
+
+test('merge-cleanup：删除偶发失败时重试并在成功次数内清掉分支', async () => {
+  const { mergeWithCleanup } = await cleanupApi();
+  const gh = fakeCleanupGh({ deleteFailures: 2 });
+  const result = await mergeWithCleanup({ pr: '116', holder: 'codex-a', head: 'aaa1111', deleteBranch: true, repo: 'owner/repo' }, { runner: gh.runner, delay: 0, attempts: 3 });
+  assert.equal(result.ok, true);
+  assert.equal(result.cleanup.status, 'deleted');
+  assert.equal(result.cleanup.attempts, 3);
+  assert.equal(gh.state.deleteAttempts, 3);
+  // 删分支由本脚本控制，核心 merge 不再带 --delete-branch，避免双重删除与含糊告警。
+  const mergeCall = gh.state.calls.find(([, a]) => a[1] === 'merge')[1];
+  assert.equal(mergeCall.includes('--delete-branch'), false);
+});
+
+test('merge-cleanup：删除全部重试失败仍 merge 成功，登记在案并带后续处置指引', async () => {
+  const { mergeWithCleanup, parseCleanupMarkers } = await cleanupApi();
+  const gh = fakeCleanupGh({ deleteFailures: 99 });
+  const result = await mergeWithCleanup({ pr: '116', holder: 'codex-a', head: 'aaa1111', deleteBranch: true, repo: 'owner/repo' }, { runner: gh.runner, delay: 0, attempts: 3 });
+  assert.equal(result.ok, true, '删分支失败不影响 merge 结果');
+  assert.equal(result.cleanup.status, 'pending');
+  assert.equal(result.cleanup.registered, true);
+  assert.equal(result.cleanup.attempts, 3);
+  assert.match(result.cleanup.guide, /删除未成功/);
+  assert.match(result.cleanup.guide, /删分支|refs\/heads/);
+  const records = parseCleanupMarkers(gh.state.comments);
+  assert.equal(records.length, 1, '失败登记为可查询的一条清单记录');
+  assert.deepEqual([records[0].pr, records[0].branch, records[0].status], ['116', 'feat/merge-cleanup', 'pending']);
+});
+
+test('merge-cleanup：未确认合并时不做删分支（守住禁删远端分支纪律）', async () => {
+  const { mergeWithCleanup } = await cleanupApi();
+  const gh = fakeCleanupGh({ mergeActuallyMerges: false });
+  const result = await mergeWithCleanup({ pr: '116', holder: 'codex-a', head: 'aaa1111', deleteBranch: true, repo: 'owner/repo' }, { runner: gh.runner, delay: 0, attempts: 3 });
+  assert.equal(result.ok, true);
+  assert.equal(result.cleanup.status, 'skipped');
+  assert.equal(gh.state.deleteAttempts, 0, 'PR 未确认 MERGED，绝不删远端分支');
+  assert.equal(gh.state.calls.some(([, a]) => a[0] === 'api'), false);
+});
+
+test('merge-cleanup：保护分支（main）不删，登记说明跳过', async () => {
+  const { mergeWithCleanup } = await cleanupApi();
+  const gh = fakeCleanupGh({ branch: 'main' });
+  const result = await mergeWithCleanup({ pr: '116', holder: 'codex-a', head: 'aaa1111', deleteBranch: true, repo: 'owner/repo' }, { runner: gh.runner, delay: 0, attempts: 3 });
+  assert.equal(result.ok, true);
+  assert.equal(result.cleanup.status, 'skipped');
+  assert.equal(gh.state.deleteAttempts, 0);
+});
+
+test('merge-cleanup：fork 源分支不自动删（只删本仓库已合并 PR 的源分支）', async () => {
+  const { mergeWithCleanup } = await cleanupApi();
+  const gh = fakeCleanupGh({ headOwner: 'forker', baseOwner: 'owner' });
+  const result = await mergeWithCleanup({ pr: '116', holder: 'codex-a', head: 'aaa1111', deleteBranch: true, repo: 'owner/repo' }, { runner: gh.runner, delay: 0, attempts: 3 });
+  assert.equal(result.ok, true);
+  assert.equal(result.cleanup.status, 'skipped');
+  assert.equal(gh.state.deleteAttempts, 0);
+});
+
+test('merge-cleanup：分支已被删（404/不存在）视为清理完成', async () => {
+  const { mergeWithCleanup } = await cleanupApi();
+  const gh = fakeCleanupGh();
+  const original = gh.runner;
+  const runner = async (cmd, args) => {
+    if (args[0] === 'api') throw new Error('error: Reference does not exist');
+    return original(cmd, args);
+  };
+  const result = await mergeWithCleanup({ pr: '116', holder: 'codex-a', head: 'aaa1111', deleteBranch: true, repo: 'owner/repo' }, { runner, delay: 0, attempts: 3 });
+  assert.equal(result.ok, true);
+  assert.equal(result.cleanup.status, 'deleted');
+  assert.equal(result.cleanup.attempts, 1);
+});
+
+test('merge-cleanup：清单标记可往返解析，普通评论不会被当成登记记录', () => {
+  const cleanupApiSync = cleanupApi();
+  return cleanupApiSync.then(({ cleanupMarker, parseCleanupMarkers }) => {
+    const rec = { pr: '116', branch: 'feat/x', head: 'aaa1111', repo: 'owner/repo', attempts: 3, errors: ['boom'], at: '2026-12-02T03:00:00Z', status: 'pending' };
+    const comments = [
+      { body: 'review-claim-cleanup feat/x（普通文字，不算记录）', createdAt: '2026-12-02T03:00:00Z' },
+      { body: cleanupMarker(rec), createdAt: '2026-12-02T03:00:01Z' },
+    ];
+    const parsed = parseCleanupMarkers(comments);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].branch, 'feat/x');
+    assert.deepEqual(parsed[0].errors, ['boom']);
+  });
+});
+
+test('merge-cleanup：清理查询不再请求 gh 2.86.0 不支持的 repository 字段（Unknown JSON field 回归）', async () => {
+  const { mergeWithCleanup, parseCleanupMarkers } = await cleanupApi();
+  const gh = fakeCleanupGh({ deleteFailures: 0 });
+  const result = await mergeWithCleanup({ pr: '116', holder: 'codex-a', head: 'aaa1111', deleteBranch: true, repo: 'owner/repo' }, { runner: gh.runner, delay: 0, attempts: 3 });
+  assert.equal(result.ok, true);
+  assert.equal(result.cleanup.status, 'deleted');
+  assert.equal(gh.state.deleteAttempts, 1);
+  const viewArgs = gh.state.calls.map(([, a]) => a).find(a => a[0] === 'pr' && a[1] === 'view' && String(a[a.indexOf('--json') + 1] || '').includes('headRefName'));
+  assert.ok(viewArgs, '清理查询应请求 headRefName 等 gh 支持的字段');
+  const fields = String(viewArgs[viewArgs.indexOf('--json') + 1]).split(',');
+  assert.equal(fields.includes('repository'), false, 'gh pr view --json 不支持 repository 字段');
+  assert.ok(fields.includes('state') && fields.includes('headRefName'));
+  assert.equal(parseCleanupMarkers(gh.state.comments).length, 0, '删除成功无需登记');
+});
+
+test('merge-cleanup：pr view 网络失败同样走登记而非抛错，报告含失败原因', async () => {
+  const { mergeWithCleanup } = await cleanupApi();
+  const gh = fakeCleanupGh({ deleteFailures: 0 });
+  const original = gh.runner;
+  const runner = async (cmd, args) => {
+    // 核心 merge 的 view 只请求 headRefOid,state,comments,statusCheckRollup；清理查询带 isCrossRepository。
+    if (args[0] === 'pr' && args[1] === 'view' && String(args[args.indexOf('--json') + 1] || '').includes('isCrossRepository')) {
+      throw new Error('network down');
+    }
+    return original(cmd, args);
+  };
+  const result = await mergeWithCleanup({ pr: '116', holder: 'codex-a', head: 'aaa1111', deleteBranch: true, repo: 'owner/repo' }, { runner, delay: 0, attempts: 3 });
+  assert.equal(result.ok, true);
+  assert.equal(result.cleanup.status, 'pending');
+  assert.equal(result.cleanup.registered, true);
+  assert.equal(gh.state.deleteAttempts, 0);
+  assert.match(result.cleanup.guide, /network down/);
+});

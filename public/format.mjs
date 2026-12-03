@@ -13,7 +13,10 @@ export function formatState(snapshot) {
     waiting: (totals.queued || 0) + (totals.retrying || 0),
     unknown: totals.unknown || 0,
     doneToday: totals.doneToday || 0,
-    openCards: (snapshot.cards || []).filter(card => card.state === 'open').length,
+    // 第 4 格「待调度处理」：与 App（mobile/src/core/pages.mjs attention）和网页「待调度处理」面板
+    // （status-sections.splitRunSections.needsAttention）同源同值——runs 中 unknown/cancelled 计数，
+    // 不取 totals.unknown，也不数开放卡片（待用户处理另计，不混进待调度处理；AGENTS §5）。
+    attention: (snapshot.runs || []).filter(run => ['unknown', 'cancelled'].includes(run.state)).length,
     tokens: formatNumber(snapshot.spending?.today?.tokens),
     cost: formatCost(snapshot.spending?.today),
   };

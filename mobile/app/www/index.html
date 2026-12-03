@@ -26,7 +26,7 @@
   <div class="app">
     <!-- 锁屏两态：未绑定只显示绑定卡；已绑定未解锁只显示解锁卡。错误信息就近显示。 -->
     <section id="lock-screen" class="screen" aria-label="解锁与绑定">
-      <div class="brand"><span class="brand-gem">N</span><div><strong>NoMoTo</strong><small>手机控制台</small></div></div>
+      <div class="brand"><img class="brand-gem" src="./icon.svg" alt="" aria-hidden="true" width="40" height="40"><div><strong>NoMoTo</strong><small>手机控制台</small></div></div>
 
       <div id="bind-card" class="card">
         <h2>设备绑定</h2>
@@ -58,7 +58,7 @@
     <!-- 主界面：仅生物识别通过后显示。各页面模块只改自己的容器，跨页互调走 ctx.hooks。 -->
     <main id="app-main" class="screen" hidden aria-label="控制台">
       <header class="app-header">
-        <div class="brand"><span class="brand-gem">N</span><div><strong>NoMoTo</strong><small id="device-name">未绑定设备</small></div></div>
+        <div class="brand"><img class="brand-gem" src="./icon.svg" alt="" aria-hidden="true" width="40" height="40"><div><strong>NoMoTo</strong><small id="device-name">未绑定设备</small></div></div>
         <div class="header-meta">
           <span id="connection-status" class="connection-dot" data-state="offline" role="img" aria-label="未连接" title="未连接"></span>
           <div id="project-filter-root" aria-label="全局项目筛选"></div>

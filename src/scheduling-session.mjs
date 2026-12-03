@@ -21,6 +21,7 @@ import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
+import { isCloseoutNudge, isCloseoutReport } from './session-closeout.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
@@ -148,6 +149,28 @@ export const BRANCH_DISCIPLINE_PROMPT = [
   '【PRD 引导触发】当对话收敛到「要做新功能/改造」时，先按 PRD 五话题（问题、目标、成功标准、非目标、用户场景）与主人确认需求，再动手；涉及跨模块新能力或产品取舍时，建议主人开设计会话出 PRD/Spec/DAG；涉及界面改动时，必须先出设计稿并经主人确认——服务端会拒绝缺 design 块的 UI 计划（DESIGN_BASELINE_MISSING），未经确认的设计稿不要进入实现。',
 ].join('\n');
 
+// 乔哈里内生（2026-12-02 主人定）：人类交互会话启动即带乔哈里技能；派发 worker 会话不注入。
+// 只注入提示词，不改对齐门语义、不新增硬门禁；技能文件缺失时按此内联契约执行。
+export const JOHARI_SKILL_NAME = 'aligning-with-johari-windows';
+export function buildJohariStartupPrompt() {
+  return [
+    '【乔哈里协作·启动即生效】',
+    `- 本会话是人类交互会话，全程应用乔哈里技能 ${JOHARI_SKILL_NAME}（对齐门 + 开放区检索 + 沉淀检查），不是可选建议；技能未挂载时按本段内联契约执行。`,
+    '- 分级：light（一步、低风险、自足）直接作答；standard（缺用户标准、改代码/配置、诊断、设计、审阅）与 deep（高风险、不可逆/对外动作、分歧、反复失败）先只读定位，再在实质工作前输出唯一一行：[对齐门] 模式：<light|standard|deep>｜持久开放区：<命中且有效|无相关知识|过期或冲突|未检索（开放区足够）>｜当前开放区：<足够|部分足够|不足>｜隐藏区：<无触发|触发，等待补充|默认继续（可撤回）>｜盲区：<无触发|触发，结论前确认>。',
+    '- 隐藏区触发时只问一个高信息量问题并等待；盲区仅在会改变安全、授权、不可逆、业务含义或结论时才暂停；可撤回默认继续仅限不需要授权、无对外影响、改错也便宜的场景。',
+    '- 每轮最后一行追加标记：<!-- johari:v1 mode=<light|standard|deep> phase=<waiting|complete|blocked> gate=<not-required|passed|paused> kb=<not-required|checked|skipped> admission=<not-due|none|pending|resolved> candidates=<0-5> -->',
+    '- 终局按沉淀规则给出 [沉淀检查]（candidates=0）或 [沉淀候选] 并询问是否写入统一知识库；等待时以 phase=waiting 收尾。',
+    '- 派发出去的子会话/worker 不适用本技能：由本会话先与主人对齐，再把对齐后的目标、验收标准与边界写进派发说明。',
+    '- 对齐门只负责发现与确认，不新增任何硬门禁；授权、安全、证据与落盘纪律照常生效。',
+  ].join('\n');
+}
+
+// 注入矩阵：三类人类交互会话注入；workerLaunch（派发 worker）与 workerReceiptRepair（回执修复）一律不注入。
+export function shouldInjectJohari({ kind, workerLaunch = null, workerReceiptRepair = false } = {}) {
+  if (workerLaunch || workerReceiptRepair) return false;
+  return SESSION_KINDS.includes(kind);
+}
+
 export function buildHubMcpServer() {
   return {
     name: 'autoloop-hub',
@@ -272,9 +295,11 @@ function summarizeUpdate(update) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS } = {}) {
     this.cwd = path.resolve(cwd);
     this.writableDir = writableDir ? path.resolve(writableDir) : null;
+    // 乔哈里注入文案可注入（测试模拟技能不可用）；生产用内联契约，纯文本不会失败。
+    this.johariPrompt = typeof johariPrompt === 'function' ? johariPrompt : buildJohariStartupPrompt;
     // §6：kind=scheduling 走 Hub 事项/run/resume，绝不派生私有 ACP；normal/design 始终走 ACP。
     // 显式注入适配器（生产装配或测试）优先；false 保留旧 ACP 语义。
     // 缺省且为真实 ACP 默认装配（未注入假 spawnFn/adapterPath）时自动启用 Hub——本机服务由
@@ -457,11 +482,19 @@ export class SchedulingSessionManager {
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
     const sessionCwd = this.#projectCwd(projectId);
-    const base = sessionKind === 'design'
+    // 乔哈里注入失败不得阻断会话启动：降级为现状并告警（worker 会话不注入，行为保持不变）。
+    let johariBlock = '';
+    if (shouldInjectJohari({ kind: sessionKind, workerLaunch, workerReceiptRepair })) {
+      try { johariBlock = String(this.johariPrompt() || '').trim(); }
+      catch (error) { console.warn(`[session] 乔哈里注入失败，降级为现状：${safeMessage(error)}`); }
+    }
+    const rawBase = sessionKind === 'design'
       ? buildDesignPrompt({ project: projectId })
       : sessionKind === 'scheduling'
         ? buildSchedulingPrompt({ project: projectId, writableDir: this.writableDir })
         : '';
+    // 追加而非前置：既有会话提示词/转录的起始内容与测试契约保持不变。
+    const base = johariBlock ? (rawBase ? `${rawBase}\n\n${johariBlock}` : johariBlock) : rawBase;
     // normal：prompt 逐字等于用户输入，不组装任何额外提示词；其余 kind 在基础提示词后附用户说明。
     const composed = sessionKind === 'normal'
       ? String(prompt ?? '').trim()
@@ -645,7 +678,10 @@ export class SchedulingSessionManager {
       record.status = 'idle';
 
       this.#pushMessage(record, 'user', text);
-      this.#runTurn(record, text, sessionKind === 'normal' && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT] : []);
+      // 普通会话的用户输入保持逐字：分支纪律仍是首轮第一块，乔哈里紧随其后作为启动上下文。
+      const startupBlocks = sessionKind === 'normal' && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT] : [];
+      if (johariBlock) startupBlocks.push(johariBlock);
+      this.#runTurn(record, text, startupBlocks);
       return toPublicSession(record);
     } catch (error) {
       this.#recordRuntimeValidation(record, false, error);
@@ -844,6 +880,8 @@ export class SchedulingSessionManager {
     record.status = 'unknown';
     record.turnStartedAt = this.now().toISOString();
     record.stopReason = null;
+    // 收口催办触发的这一轮：回复若带【收口汇报】段，按收口汇报入转录（不推送）。
+    record.closeoutRound = isCloseoutNudge(message);
     this.#pushMessage(record, 'user', message);
     // 队列项各成一条 Hub 事件；投递失败则留回队首，不丢消息。
     while (record.queue.length) {
@@ -1303,6 +1341,14 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
     this.#persist(record);
   }
 
+  // 本轮回复入转录：收口催办（【会话收口自检】）触发的这一轮，若回复带【收口汇报】段，按 closeout 角色落转录——
+  // 会话新回复推送只认 agent 角色，收口汇报因此不推送（spec §1 口径：只写转录不推送）；其余回复照旧按 agent。
+  #pushReply(record, text) {
+    const report = record.closeoutRound === true && isCloseoutReport(text);
+    record.closeoutRound = false;
+    this.#pushMessage(record, report ? 'closeout' : 'agent', text);
+  }
+
   #persist(record) {
     if (!this.archive) return;
     this.archive.save({
@@ -1394,7 +1440,7 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       const reply = full || (run.summary ? String(run.summary) : '');
       if (reply) {
         record.hub.summaryEventId = Number(eventId);
-        this.#pushMessage(record, 'agent', reply);
+        this.#pushReply(record, reply);
       }
     }
     // 本轮执行者：/v1/events 不带 agent，刚结束的轮次在 /v1/state 当前页里找。找不到（读失败、已翻页）就清空，
@@ -1425,6 +1471,8 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
   #runTurn(record, text, extraBlocks = []) {
     // Each attempt clears old green before a prompt can fail or the process can disappear.
     if (record.runtimeValidation) record.runtimeValidation = beginRuntimeValidation(record.runtimeValidation, this.now());
+    // 收口催办触发的这一轮：回复若带【收口汇报】段，按收口汇报入转录（不推送）。
+    record.closeoutRound = isCloseoutNudge(text);
     record.liveText = '';
     record.activity = '';
     record.turnStartedAt = this.now().toISOString();
@@ -1461,7 +1509,7 @@ ${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, id, attachments))}`;
       } else {
         record.status = 'idle';
         record.stopReason = error ? 'interrupted' : stopReason;
-        if (reply && !interrupted) this.#pushMessage(record, 'agent', reply);
+        if (reply && !interrupted) this.#pushReply(record, reply);
       }
       record.updatedAt = this.now().toISOString();
       this.#persist(record);

@@ -8,6 +8,9 @@ import {
 } from '../src/platform-models.mjs';
 import { loadEnabledTiers } from '../src/dag-tier.mjs';
 import { resolveFallback, loadPolicy } from '../src/detour-policy.mjs';
+import { loadConsoleConfig, saveMaxSessions } from '../src/config.mjs';
+import { createConsoleServer } from '../src/server.mjs';
+import { listen, close } from './helpers.mjs';
 
 const catalog = { acp: () => ['hy4flash-free', 'hy4std', 'deepseek-v4-pro'], codex: () => ['deepseek-v4.1-flash', 'kimi-for-coding', 'k3.1-pro'], claude: () => ['haiku', 'sonnet', 'opus'] };
 const verifiedProbe = agent => ({ executable: true, authStatus: 'authenticated', sessionAdapter: agent.use === 'acp' ? 'verified-acp' : ['codex', 'claude'].includes(agent.use) ? 'native' : null });
@@ -157,7 +160,11 @@ test('ACP 状态由 initialize 握手验证，不依赖 rules.json 的私有 ses
     writeFileSync(command, `#!${process.execPath}\nprocess.stdin.once('data', chunk => { const request = JSON.parse(chunk); if (request.method !== 'initialize' || Object.hasOwn(request.params, 'prompt')) process.exit(3); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1 } }) + '\\n', () => process.exit(1)); });\n`);
     chmodSync(command, 0o755);
     const result = await defaultProbeAsync({ use: 'acp', command: [command, '--acp', '--permission-mode', 'plan'], access: 'read' });
-    assert.deepEqual(result, { executable: true, authStatus: 'unknown', sessionAdapter: 'verified-acp' });
+    assert.equal(result.executable, true);
+    assert.equal(result.sessionAdapter, 'verified-acp');
+    assert.equal(result.authStatus, 'unknown', '只有 initialize 握手、没有模型清单时登录态如实保持未知');
+    assert.equal(result.verdict, 'unknown');
+    assert.ok(result.evidence.some(item => item.source === 'acp-handshake' && item.outcome === 'positive'));
 
     writeFileSync(command, '#!/bin/sh\nIFS= read -r request\nprintf \'{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"rejected"}}\\n\'\n');
     chmodSync(command, 0o755);
@@ -241,6 +248,9 @@ test('生产平台探测识别已登录的 Codex 和 Claude CLI，不调用模�
 test('Codex stderr login status is recognized on successful exit', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'pm-stderr-auth-'));
   const command = path.join(root, 'codex');
+  // 隔离本机真实 ~/.codex/config.toml（自定义 provider 会影响 unauthenticated 判定）
+  const prevCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = path.join(root, 'empty-codex-home');
   try {
     for (const [message, expected] of [
       ['Logged in using ChatGPT', 'authenticated'],
@@ -252,9 +262,13 @@ test('Codex stderr login status is recognized on successful exit', () => {
       const raw = { agents: { codex: { use: 'codex', program: command } }, rules: [] };
       const platform = discoverPlatforms(raw, { catalog }).find(item => item.id === 'codex');
       assert.equal(platform.authStatus, expected);
-      assert.equal(sessionPlatforms(setupForRaw(raw), { catalog }).length, expected === 'authenticated' ? 1 : 0);
+      // #501：未登录是显式负向证据 → 禁用切换；证据不足（unknown）不再禁用，带警示可选。
+      assert.equal(sessionPlatforms(setupForRaw(raw), { catalog }).length, expected === 'unauthenticated' ? 0 : 1);
     }
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodexHome;
+    rmSync(root, { recursive: true, force: true });
+  }
 
   function setupForRaw(raw) {
     const rulesFile = path.join(root, 'rules.json');
@@ -329,6 +343,26 @@ test('重复保存幂等；改主平台后生成规则跟着改，不残留旧�
   const raw = rulesOf(config);
   assert.equal(raw.rules.filter(r => r.when.types?.includes('dag.auto.dev.light')).length, 1);
   assert.equal(raw.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'codex-full-tier-light');
+});
+
+test('同名目录（basename 撞车）生成同事件类型时，分档规则只生成一次，不产生重复规则名', async () => {
+  // 2026-12-02 线上实证：两个同名 checkout（Desktop 与 Storage 各一份 health-service-core）
+  // 生成同一 dag.<basename>.dev 事件类型，基础规则被匹配两次，生成出 5 条重名分档规则，中台保存直接报「规则名重复」。
+  const config = setup();
+  const dupCheck = async (_config, draft) => {
+    const doc = JSON.parse(readFileSync(draft, 'utf8'));
+    const seen = new Set();
+    for (const rule of doc.rules) {
+      assert.ok(!seen.has(rule.name), `规则名重复：${rule.name}`);
+      seen.add(rule.name);
+    }
+  };
+  await applyPlatformModels(config, settings(), { ...opts, check: dupCheck, dagProjects: ['/p/auto', '/Volumes/elsewhere/auto'] });
+  const raw = rulesOf(config);
+  const names = raw.rules.map(r => r.name);
+  assert.equal(new Set(names).size, names.length, '规则名整体不重复');
+  assert.equal(raw.rules.filter(r => r.name === 'DAG自动开发·light').length, 1, '撞车项目只生成一份分档规则');
+  assert.equal(raw.rules.filter(r => r.when.types?.includes('dag.auto.dev.light')).length, 1);
 });
 
 test('关闭：清掉生成的执行者与规则，调度会话规则回到主平台，DAG 回落原事件类型', async () => {
@@ -487,4 +521,128 @@ test('读取接口：首次进入时会话预填跟随当前工作分配', () =>
   const data = readPlatformModels(config, { catalog });
   assert.equal(data.sessions.design.platform, 'codex-full');
   assert.equal(data.suggested.sessions.normal.platform, 'codex-full');
+});
+
+// ---- 管理后台「最大会话数」可配置项（admin-max-sessions） ----
+// 运行目录 config.json 是唯一权威来源；读写都经控制台 API，写入走状态锁 + 临时文件原子替换。
+function limitRoot(extra = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-limit-'));
+  mkdirSync(path.join(root, 'app', 'bin'), { recursive: true });
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:3350', owner: 'private-owner-key', consoleName: '本机', ...extra }, null, 2));
+  return root;
+}
+const limitFile = root => path.join(root, 'config.json');
+const putLimit = (url, body) => fetch(`${url}/api/session-limit`, {
+  method: 'PUT',
+  headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+  body: JSON.stringify(body),
+});
+const limitManager = config => ({ maxSessions: config.maxSessions, async list() { return []; }, async listArchived() { return { sessions: [] }; } });
+
+test('管理后台最大会话数：未配置时如实下发默认 6 与允许范围，不编造当前值', async () => {
+  const config = loadConsoleConfig(limitRoot());
+  const server = createConsoleServer(config, limitManager(config));
+  const url = await listen(server);
+  try {
+    const data = await (await fetch(`${url}/api/session-limit`)).json();
+    assert.deepEqual({ maxSessions: data.maxSessions, default: data.default, min: data.min, max: data.max }, { maxSessions: 6, default: 6, min: 1, max: 12 });
+  } finally { await close(server); }
+});
+
+test('管理后台保存最大会话数：原子写 config.json 且保留其他字段，立即作用于新建会话', async () => {
+  const root = limitRoot();
+  const config = loadConsoleConfig(root);
+  const manager = limitManager(config);
+  const server = createConsoleServer(config, manager);
+  const url = await listen(server);
+  try {
+    const response = await putLimit(url, { maxSessions: 8 });
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.maxSessions, 8, '保存后返回新上限');
+    assert.equal(data.default, 6);
+    assert.equal(data.max, 12);
+    assert.equal(manager.maxSessions, 8, '运行中的会话管理器立即按新上限判定新建会话');
+    const saved = JSON.parse(readFileSync(limitFile(root), 'utf8'));
+    assert.equal(saved.maxSessions, 8);
+    assert.equal(saved.owner, 'private-owner-key', '写回不得丢其他字段');
+    assert.equal(saved.consoleName, '本机');
+    assert.deepEqual(readdirSync(root).filter(name => name.startsWith('config.json.')), [], '不得留下临时文件');
+    assert.equal((await (await fetch(`${url}/api/session-limit`)).json()).maxSessions, 8, '再读与保存一致（同源）');
+    // 表单提交的是字符串：整数字符串照常接受
+    assert.equal((await putLimit(url, { maxSessions: '10' })).status, 200);
+    assert.equal(JSON.parse(readFileSync(limitFile(root), 'utf8')).maxSessions, 10);
+  } finally { await close(server); }
+});
+
+test('管理后台最大会话数：0/13/abc/2.5 被拒并保留原值', async () => {
+  const root = limitRoot({ maxSessions: 6 });
+  const config = loadConsoleConfig(root);
+  const manager = limitManager(config);
+  const server = createConsoleServer(config, manager);
+  const url = await listen(server);
+  try {
+    for (const value of [0, 13, 'abc', 2.5, null, '']) {
+      const response = await putLimit(url, { maxSessions: value });
+      assert.equal(response.status, 400, `${JSON.stringify(value)} 应被拒`);
+      const data = await response.json();
+      assert.match(data.error, /最大会话数|越界|整数/);
+      assert.equal(JSON.parse(readFileSync(limitFile(root), 'utf8')).maxSessions, 6, `${JSON.stringify(value)} 不得改写原值`);
+      assert.equal(manager.maxSessions, 6, `${JSON.stringify(value)} 不得改变运行中上限`);
+    }
+  } finally { await close(server); }
+});
+
+test('管理后台保存最大会话数：写失败不留半截文件（原文件字节不变）', async () => {
+  const root = limitRoot();
+  const before = readFileSync(limitFile(root));
+  chmodSync(root, 0o500);
+  try {
+    await assert.rejects(saveMaxSessions({ root }, 8));
+  } finally { chmodSync(root, 0o700); }
+  assert.deepEqual(readFileSync(limitFile(root)), before, '原文件必须原样保留');
+  assert.deepEqual(readdirSync(root).filter(name => name.startsWith('config.json.')), [], '不得残留临时文件');
+});
+
+// 2026-12-02 紧急修复（主人真机被阻）：Codex 走自定义 model_provider（如 Kimi/cc-switch，API key 鉴权）时，
+// `codex login status` 恒报 "Not logged in"（它只反映 ChatGPT 账号登录态），探测误判 unauthenticated
+// 导致管理后台显示「尚未登录」且禁止切换平台。修复口径：login status 未登录 + config.toml 声明自定义
+// model_provider（含对应 [model_providers.<name>] 段）→ 视为 authenticated（provider key 鉴权，与 login 无关）。
+test('Codex 自定义 model_provider：login status 未登录但 provider 配置在 → authenticated 且可选', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-codex-provider-'));
+  const command = path.join(root, 'codex');
+  const codexHome = path.join(root, 'codex-home');
+  const prevHome = process.env.CODEX_HOME;
+  try {
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(command, '#!/bin/sh\n[ "$1 $2" = "login status" ] || exit 2\nprintf \'Not logged in\\n\'\n');
+    chmodSync(command, 0o755);
+    process.env.CODEX_HOME = codexHome;
+    const raw = { agents: { codex: { use: 'codex', program: command } }, rules: [] };
+
+    // 自定义 provider（kimi）：应判 authenticated、平台可选
+    writeFileSync(path.join(codexHome, 'config.toml'), 'model = "k3.1-pro"\nmodel_provider = "kimi"\n\n[model_providers.kimi]\nname = "Kimi"\nbase_url = "http://127.0.0.1:15723/coding/v1"\n');
+    const withProvider = discoverPlatforms(raw, { catalog }).find(item => item.id === 'codex');
+    assert.equal(withProvider.authStatus, 'authenticated', '自定义 provider 不得因 login status 误报未登录');
+    assert.equal(sessionPlatforms(setupForRaw2(root, raw), { catalog }).length, 1, '自定义 provider 平台必须可切换选择');
+
+    // 显式 openai provider：仍按 login status 判 unauthenticated（不误放行）
+    writeFileSync(path.join(codexHome, 'config.toml'), 'model_provider = "openai"\n');
+    const openaiOnly = discoverPlatforms(raw, { catalog }).find(item => item.id === 'codex');
+    assert.equal(openaiOnly.authStatus, 'unauthenticated');
+
+    // 无 config.toml：维持 unauthenticated
+    rmSync(path.join(codexHome, 'config.toml'));
+    const noConfig = discoverPlatforms(raw, { catalog }).find(item => item.id === 'codex');
+    assert.equal(noConfig.authStatus, 'unauthenticated');
+  } finally {
+    if (prevHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  function setupForRaw2(rootDir, raw) {
+    const rulesFile = path.join(rootDir, 'rules.json');
+    writeFileSync(rulesFile, JSON.stringify(raw));
+    return { root: rootDir, rulesFile };
+  }
 });

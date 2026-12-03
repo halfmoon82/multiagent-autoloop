@@ -4,6 +4,8 @@
 > 你负责全部工程动作；只在本文标注【用户交互】的地方打扰用户。
 > 适用：macOS / Linux，Node.js 24+。不支持 Windows 引导。
 
+> **配套技能**：涉及平台身份判定（WorkBuddy 桌面版 / `workbuddy` / `codebuddy` 三者区别）、登录核实、精确模型 ID、账号受限模型、六处配置一致性，或内核升级与服务自启的判断题时，先按 [docs/install/skills/configuring-runtime/SKILL.md](skills/configuring-runtime/SKILL.md) 的口径做决定，再回到本手册执行对应步骤；本手册只保留步骤与命令，不复述技能里的判断规则。
+
 ## 0. 总规则（每一步都适用）
 
 1. **每步 = 动作 + 验证 + 失败修复。** 验证命令退出码 0 才进入下一步；非 0 按该步「失败修复」处理后重跑本步验证。
@@ -86,6 +88,7 @@ CHECK() {
 ### 1.1a 选择 CLI 平台
 
 - **只读盘点**：分别用 `command -v <命令>` 与 `<命令> --version` 检查 Codex CLI、Claude Code、WorkBuddy/CodeBuddy、Gemini CLI、OpenCode、Qwen Code。版本命令限于 `--version`；不调用模型，不运行登录变更或提示词。登录状态若无法由已核实的非交互命令确认，记为「需本人核实登录」，不标成已登录。
+- **WorkBuddy 身份判定（先于登记）**：WorkBuddy 桌面版、`@workbuddy/cli-vnext`（`workbuddy` 可执行，API/OAuth CLI）与 `@tencent-ai/codebuddy-code`（`codebuddy` 可执行，编码 CLI）是三个产品。本控制台登记的编码 CLI 是后者，命令为 `codebuddy --acp`；`npm install -g @tencent-ai/codebuddy-code` 安装。三者安装与登录互不通用：一个客户端的登录态过期不推断其他客户端也过期，逐个核实。不要把 `workbuddy` 登记为 `codebuddy`，不要对它套用 `--acp` 参数假设。
 - **选择与安装**：先把六类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
 - **登录**：由用户在该 CLI 自带的终端或官方界面完成登录。凭据不进入本仓库配置、命令参数、日志或聊天。若需要浏览器登录，沿用本轮实际已连接的浏览器入口；没有入口时交回用户登录，不改用另一个浏览器。
 - **保存选择**：在 `config.json` 以 `selectedPlatforms: [{ "id": "codex", "model": "" }]` 保存所选平台，ID 只允许 `codex`、`claude`、`codebuddy`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
@@ -212,6 +215,8 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 
 分别检查平台基础默认模型和三档实际配置，不把一档成功推广为全部模型就绪。例如使用 `deepseek-v4.1-flash` / `glm-5.3` / `kimi-k3.1-pro` 三档时，逐档经普通会话或 Hub 的 `console-acp` worker 执行最小真实请求；基础默认 `gpt-6.1-sol` 另测。此处是核验步骤，不替用户设置模型，也不构成额度授权。模型目录的免费/积分文案仅为 CLI 原文标注，不能证明账户无需付费；目录未报告或未真实验证的 `hy4-flash` 不承诺可用。
 
+目录列出的模型还可能受账号套餐限制。若 ACP 仅返回 `Internal error`，从本次 CLI 日志提取脱敏的模型 ID、错误码与原因；例如 `model [...] is not allowed for user type [personal_free_user]` 是账号无权调用，不能靠重启、放宽文件权限或重复请求解决。保留该模型未通过的结果，在已授权的配置范围内改用当前账号已实测可调用的精确模型，并核验变更后的默认模型和各档实际派发；多个档位可以使用同一可用模型，但不能宣称获得了套餐未开放的模型。保留受限模型则由用户恢复相应账号权限，不自动购买、升级套餐或切换身份。不得上传包含凭据的完整 CLI 日志。
+
 两条受控路径共用运行目录私有 `acp-runtime-validation/` 记录，没有 HTTP 导入或 worker 自报证明入口。仅 `end_turn` 且有非空文本、模型精确匹配的成功 prompt 可记 `recent-success`；登录状态仍为 `unknown`。记录绑定注册平台及其三档启动配置、可执行文件/启动脚本的文件身份和精确请求模型，有效期 **6 小时**，以限制登录态、额度和服务状态变化造成的陈旧绿灯。配置/CLI 升级使旧证据失效，失败、中断或无文本回复覆盖本模型旧成功，已知认证失败使同配置其他模型旧成功失效。运行中显示验证中，不保留旧绿；验证来源和起止时间在管理后台逐模型展示。
 
 升级后重复以上最小验证。失败时先查请求/报告模型、当前 CLI 版本和启动配置，再核对登录及额度；需本人登录时交回本人恢复，不能自动登录或调整权限。修复后由用户再次显式请求，不能后台反复消耗额度。过期或配置变化后的状态只是待重新验证，不能以旧成功对外报告验收完成。
@@ -251,6 +256,7 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const ok=Boolean(r.lastSaved)&&r.platforms.some(p=>p.tiers);console.log(ok?"ok":"分档尚未保存");process.exit(ok?0:1)'
   ```
 - **失败修复**：页面提示「三档要么都填，要么都不填」或「模型名不合法」→ 按提示改后再保存；「主/备平台必须是已登记的平台」或「主平台和备用平台不能相同」→ 在「工作分配」里改选两个列表中实际存在的不同平台；「是只读执行者，不能承担…」→ 选可写平台；平台列表为空 → 回到 1.6 检查 `agents` 登记。
+- **配置一致性**：`config.json.selectedPlatforms[].model`、基础默认、三档、角色主备、会话平台与 `projectRoots` 六处如何互相咬合、基础默认被账号限制时怎么改（管理后台不编辑基础默认），按 [configuring-runtime 技能](skills/configuring-runtime/SKILL.md) 的「配置一致性」表执行；`selectedPlatforms` 回填的是模板执行者的基础默认精确 ID。
 - 工作分配显示所有登记平台并解释禁用原因。只读 WorkBuddy 配齐三档后可用于审阅，保持 `read` / `plan`，不能用于开发、调度或可写会话；明确选择开发的登记走 1.6 的 `console-acp` / `edit` / `default` 桥接，三档生成保留这套模式。积分仅展示 CLI 原文，不根据模型 ID 宣称免费或补造未上报模型。
 
 ### 1.9 阶段一总自检

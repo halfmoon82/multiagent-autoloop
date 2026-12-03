@@ -17,39 +17,50 @@ export class HubError extends Error {
 
 // 中台状态共享缓存（2026-11-20 中台卡顿根因：中台单线程同步读库，内存紧张时每次 /v1/state 都要
 // 逐页从磁盘读，整个中台随之停摆；控制台通知、台账、DAG、会话、接口各自轮询，重复加重负载）。
-// 只缓存 owner 身份的整页 GET /v1/state（不含 ?before= 翻页）：
+// 缓存 owner 身份的 GET /v1/state 首页与 ?before= 翻页：
 //   - 有效期内与并发请求共享同一次中台请求（single-flight），每个调用方拿独立副本；
+//   - 首页默认 1s；历史翻页只增不删，默认 3s，同页重复/并发只打一次中台；
 //   - 控制台对中台的任何写请求都会让缓存代际失效，写之前发起的在途读不会在写之后被复用；
-//   - 失败不缓存；HUB_STATE_CACHE_MS 或调用方 cacheMs=0 关闭。
+//   - 失败不缓存；HUB_STATE_CACHE_MS / HUB_STATE_PAGE_CACHE_MS 或调用方 cacheMs=0 关闭。
 //   - 按轮次精确计费的台账（chain-usage）传 cacheMs=0：翻页一致性优先，且它自身 30s 才刷新一次。
 const DEFAULT_STATE_CACHE_MS = 1000;
-const stateCache = new Map();   // `${hubUrl}\0${ownerKey}` → { generation, at, promise }
+const DEFAULT_STATE_PAGE_CACHE_MS = 3000;
+const STATE_CACHE_MAX_ENTRIES = 64;
+const stateCache = new Map();   // `${hubUrl}\0${ownerKey}\0${path}` → { generation, at, promise }
 const generations = new Map();  // hubUrl → 写代际
 const generationOf = hubUrl => generations.get(hubUrl) || 0;
 export function resetHubStateCache() { stateCache.clear(); generations.clear(); }
 
-function stateCacheMs(override) {
+function stateCacheMs(override, paged) {
   if (Number.isFinite(override) && override >= 0) return override;
-  const env = Number(process.env.HUB_STATE_CACHE_MS);
-  return Number.isFinite(env) && env >= 0 ? env : DEFAULT_STATE_CACHE_MS;
+  const envName = paged ? 'HUB_STATE_PAGE_CACHE_MS' : 'HUB_STATE_CACHE_MS';
+  const fallback = paged ? DEFAULT_STATE_PAGE_CACHE_MS : DEFAULT_STATE_CACHE_MS;
+  const env = Number(process.env[envName]);
+  return Number.isFinite(env) && env >= 0 ? env : fallback;
 }
 
-async function cachedState(config, options) {
-  const ttl = stateCacheMs(options.cacheMs);
-  if (!ttl) return rawHubRequest(config, '/v1/state', options);
-  const cacheKey = `${config.hubUrl}\0${config.ownerKey}`;
+function trimStateCache() {
+  while (stateCache.size > STATE_CACHE_MAX_ENTRIES) stateCache.delete(stateCache.keys().next().value);
+}
+
+async function cachedState(config, path, options) {
+  const paged = path.includes('?');
+  const ttl = stateCacheMs(options.cacheMs, paged);
+  if (!ttl) return rawHubRequest(config, path, options);
+  const cacheKey = `${config.hubUrl}\0${config.ownerKey}\0${path}`;
   const generation = generationOf(config.hubUrl);
   const hit = stateCache.get(cacheKey);
   if (hit && hit.generation === generation && Date.now() - hit.at < ttl) return structuredClone(await hit.promise);
-  const entry = { generation, at: Date.now(), promise: rawHubRequest(config, '/v1/state', options) };
+  const entry = { generation, at: Date.now(), promise: rawHubRequest(config, path, options) };
   stateCache.set(cacheKey, entry);
+  trimStateCache();
   try { return structuredClone(await entry.promise); }
   catch (error) { if (stateCache.get(cacheKey) === entry) stateCache.delete(cacheKey); throw error; }
 }
 
 export async function hubRequest(config, path, options = {}) {
   const { method = 'GET', auth = 'owner' } = options;
-  if (method === 'GET' && auth === 'owner' && path === '/v1/state') return cachedState(config, options);
+  if (method === 'GET' && auth === 'owner' && (path === '/v1/state' || path.startsWith('/v1/state?'))) return cachedState(config, path, options);
   if (method !== 'GET') {
     // 写之前与写之后各推进一次代际：写进行中发起的读、写之前的在途读都不会在写之后被复用。
     generations.set(config.hubUrl, generationOf(config.hubUrl) + 1);

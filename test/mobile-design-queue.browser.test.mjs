@@ -23,9 +23,10 @@ test('会话忙碌发送、打断 steer 与队列管理全链路', { skip }, asy
   };
   record.queued = record.queue;
   const calls = [];
+  let listCalls = 0;
   const sync = () => { record.queued = record.queue; record.queuedCount = record.queue.length; };
   const sessions = {
-    async list() { return [record]; },
+    async list() { listCalls += 1; return [record]; },
     async listArchived() { return []; },
     async send(id, text, opts) { calls.push(['send', id, text, opts]); if (!opts?.interrupt) { record.queue = [...record.queue, { id: `q${record.queue.length + 3}`, text, at: '' }]; sync(); } return record; },
     async updateQueued(id, itemId, text) { calls.push(['updateQueued', id, itemId, text]); record.queue = record.queue.map(item => item.id === itemId ? { ...item, text } : item); sync(); return record; },
@@ -68,6 +69,14 @@ test('会话忙碌发送、打断 steer 与队列管理全链路', { skip }, asy
   await page.locator('[data-queue-id="q2"] [aria-label="上移第 2 条"]').click();
   assert.ok(calls.some(call => call[0] === 'moveQueued' && call[1] === 'busy-1' && call[2] === 'q2' && call[3] === 'up'));
   const edit = page.locator('[data-queue-id="q1"] .sessions-queue-input');
+  // 回归：编辑中遇到详情刷新，输入框不得被重建（否则软键盘收起、输入丢失，App 端实测无法编辑）。
+  await page.evaluate(() => { const el = document.querySelector('[data-queue-id="q1"] .sessions-queue-input'); el.focus(); el.value = '编辑中的草稿'; el.__keep = true; });
+  const before = listCalls;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  for (let i = 0; i < 50 && listCalls === before; i += 1) await page.waitForTimeout(100);
+  assert.ok(listCalls > before, '应触发了一次详情刷新');
+  await page.waitForTimeout(200);
+  assert.deepEqual(await page.evaluate(() => { const el = document.querySelector('[data-queue-id="q1"] .sessions-queue-input'); return { kept: el.__keep === true, focused: document.activeElement === el, value: el.value }; }), { kept: true, focused: true, value: '编辑中的草稿' });
   await edit.fill('修改后的排队消息');
   await edit.dispatchEvent('change');
   await page.waitForTimeout(100);

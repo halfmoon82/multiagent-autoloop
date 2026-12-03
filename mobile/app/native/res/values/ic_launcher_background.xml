@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 品牌底色：与 www/icon.svg 的深绿底一致（正式图标 #0f3d2e）。adaptive icon 背景引用本色。 -->
+<resources>
+    <color name="ic_launcher_background">#0F3D2E</color>
+</resources>

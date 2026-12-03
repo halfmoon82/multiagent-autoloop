@@ -73,7 +73,7 @@ export function buildNewSessionForm({ projects = [], prompt = '', classification
   const chosen = SESSION_KINDS.includes(selectedKind) ? selectedKind : (recommendation?.kind || 'normal');
 
   const platformItems = (Array.isArray(platforms) ? platforms : []).filter(item => item && typeof item.id === 'string' && item.id)
-    .map(item => ({ id: item.id, label: `${item.name || item.id}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ' · 状态未知，可试运行' : ''}`, selected: item.id === selectedPlatform }));
+    .map(item => ({ id: item.id, label: `${item.name || item.id}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ` · ⚠ 状态未知${item.unavailableReason ? `（${item.unavailableReason}）` : ''}，可试运行` : ''}`, selected: item.id === selectedPlatform }));
   return {
     // 平台选择：首项「默认」= 管理后台设置的会话平台；其余是可写的 Codex / Claude Code / WorkBuddy 等。
     platformOptions: [{ id: '', label: '默认平台', selected: !platformItems.some(item => item.selected) }, ...platformItems],

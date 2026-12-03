@@ -160,6 +160,69 @@ test('createMobileClient 所有 JSON 请求携带 x-console-request 标记（服
   assert.equal(seen[0].headers['x-console-request'], '1', '缺标记会被服务端写路由 403 拒绝（真机产物/下载不可用根因）');
 });
 
+test('createMobileClient：GET 遇到网关 502/503/504 先短重试，恢复后照常返回（隧道 edge 重连的瞬时 502 不应让页面停在失败态）', async () => {
+  const tokenStore = createTokenStore();
+  await tokenStore.set('t'.repeat(64));
+  const statuses = [502, 504, 200];
+  const calls = [];
+  const client = createMobileClient({
+    base: 'https://auto.socialmore.net', tokenStore, gatewayRetryDelayMs: 1,
+    fetchImpl: async (url, init) => {
+      calls.push(init.method);
+      const status = statuses.shift() ?? 200;
+      return status === 200
+        ? new Response(JSON.stringify({ files: ['ok'] }), { status, headers: { 'content-type': 'application/json' } })
+        : new Response('<html>Bad gateway</html>', { status, headers: { 'content-type': 'text/html' } });
+    },
+  });
+  assert.deepEqual(await client.artifacts(), ['ok']);
+  assert.equal(calls.length, 3, '两次网关错误后第三次成功');
+});
+
+test('createMobileClient：网关错误持续存在时重试有上限并抛出原错误；非 GET 写请求绝不重试', async () => {
+  const tokenStore = createTokenStore();
+  await tokenStore.set('t'.repeat(64));
+  let getCalls = 0;
+  const failing = createMobileClient({
+    base: 'https://auto.socialmore.net', tokenStore, gatewayRetryDelayMs: 1,
+    fetchImpl: async () => { getCalls += 1; return new Response('', { status: 502 }); },
+  });
+  await assert.rejects(() => failing.artifacts(), error => error.status === 502 && /请求失败（502）/.test(error.message));
+  assert.equal(getCalls, 3, '首次 + 最多 2 次重试');
+
+  let postCalls = 0;
+  const writer = createMobileClient({
+    base: 'https://auto.socialmore.net', tokenStore, gatewayRetryDelayMs: 1,
+    fetchImpl: async () => { postCalls += 1; return new Response('', { status: 502 }); },
+  });
+  await assert.rejects(() => writer.bind('a'.repeat(64)), error => error.status === 502);
+  assert.equal(postCalls, 1, '写请求重试可能重复提交，不得重试');
+});
+
+test('createMobileClient：控制台自己带 error 原因的 502 不重试（只重试隧道/网关层的空体或 HTML 502）', async () => {
+  const tokenStore = createTokenStore();
+  await tokenStore.set('t'.repeat(64));
+  let calls = 0;
+  const client = createMobileClient({
+    base: 'https://auto.socialmore.net', tokenStore, gatewayRetryDelayMs: 1,
+    fetchImpl: async () => { calls += 1; return new Response(JSON.stringify({ error: '连不上 Autoloop 中台：timeout' }), { status: 502, headers: { 'content-type': 'application/json' } }); },
+  });
+  await assert.rejects(() => client.artifacts(), error => error.status === 502 && /连不上 Autoloop 中台/.test(error.message));
+  assert.equal(calls, 1);
+});
+
+test('createMobileClient：file 请求（60s 超时）遇网关 502 不重试，避免最坏 3×60s 的等待', async () => {
+  const tokenStore = createTokenStore();
+  await tokenStore.set('t'.repeat(64));
+  let calls = 0;
+  const client = createMobileClient({
+    base: 'https://auto.socialmore.net', tokenStore, gatewayRetryDelayMs: 1,
+    fetchImpl: async () => { calls += 1; return new Response('', { status: 502 }); },
+  });
+  await assert.rejects(() => client.sessionArtifactFile('s1', 'docs/a.md'), error => error.status === 502);
+  assert.equal(calls, 1, '长超时的文件请求不重试');
+});
+
 test('createTokenStore 默认只在内存保存设备凭证，不碰 localStorage/sessionStorage', async () => {
   const forbidden = name => new Proxy({}, { get() { throw new Error(`不得访问 ${name}`); }, set() { throw new Error(`不得写入 ${name}`); } });
   const saved = {

@@ -7,6 +7,7 @@ import {
   bootScreen, reconnectStatusText, createStartupTimeline,
   createPullRefreshGesture, createVersionWatcher, extractMobileAssetVersion, isBundledShell,
   readSessionValue, writeSessionValue, restoreTab, REFRESH_TAB_KEY, REFRESH_VERSION_KEY,
+  reloadAfterReconnect,
 } from './shell.mjs';
 import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
 
@@ -424,11 +425,18 @@ function boot() {
   };
 
   let refreshing = false;
+  // 控制台间歇冻结时，一次请求超时就会把连接态打到 error；此时若下拉刷新直接放弃，页面只能靠杀 App
+  // 重来（2026-12-02 主人真机反馈）。改为先就地探测一次：连回来就照常刷新当前页。
+  let reconnectForRefresh = null;
   const refreshActiveTab = async () => {
     if (refreshing || !state.canShowMain()) return;
-    if (state.connection !== 'online') { showToast('当前离线，恢复网络后会自动刷新'); return; }
     refreshing = true;
     const label = PULL_REFRESH_TAB_LABELS[activeTab] || '当前页';
+    if (state.connection !== 'online') {
+      ptrShow(48, false, true, '正在重连控制台…');
+      const online = typeof reconnectForRefresh === 'function' ? await reconnectForRefresh() : false;
+      if (!online) { refreshing = false; ptrHide(); showToast('控制台暂时连不上，稍后会自动重试'); return; }
+    }
     ptrShow(48, false, true, `正在刷新${label}…`);
     try {
       // 各页已监听 online 事件重载自身数据；角标走 notify 钩子。整页监听只负责指示与收尾。
@@ -590,7 +598,11 @@ function boot() {
   });
   versionCheck.start();
   void versionCheck.check();
-  const onVersionForeground = () => { void versionCheck.onForeground(); };
+  const onVersionForeground = () => {
+    void versionCheck.onForeground();
+    // 回前台按开放决策卡 + 未决权限会话重新校准桌面角标；桥不可用（网页版）时钩子静默降级。
+    try { void hooks.notify?.refresh?.({ force: true }); } catch { /* 角标校准失败不影响回前台 */ }
+  };
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'hidden') onVersionForeground();
   });
@@ -915,7 +927,10 @@ function boot() {
   const reconnector = createReconnectController({
     state,
     probe: () => startup.span('connect-probe', () => getClient().session()),
-    onChange: () => {
+    // 控制器给的是「已结算」的前后连接态（attempt 内部的 connecting 中间态不算）：
+    // 从 error/offline 真正连回来时让各页重取数据，否则界面停在失败时的旧画面，只能杀 App 重来。
+    onChange: (previous, next) => {
+      if (reloadAfterReconnect(previous, next)) window.dispatchEvent(new Event('online'));
       // 授权失效（401）：该控制台凭证已清，撤销会话解锁标记，回锁定后需重新验证与绑定。
       if (hub.enabled && state.needsBind && hub.entered) {
         hub.entered = false;
@@ -927,6 +942,7 @@ function boot() {
     resumePage: () => renderViewState(),
     isVisible: () => document.visibilityState !== 'hidden',
   });
+  reconnectForRefresh = () => reconnector.manualRetry();
   attachReconnectLifecycle({ win: window, doc: document, controller: reconnector });
 
   // ---- 华为推送（app-push-client）----

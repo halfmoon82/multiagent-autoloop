@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, renderArchivedEntries, renderProjectProgress, chainUsageText } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el } from './views.mjs';
@@ -7,7 +7,7 @@ import { initDag } from './dag-app.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
-const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionDrafts: {}, projectsRoot: '', createdProjects: [] };
+const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {} };
 const $ = id => document.getElementById(id);
 // 非键控列表统一走稳定替换：容器内有选区/聚焦输入/指针按下时冻结本轮，
 // 交互结束后下一轮轮询自动补齐（键控列表见下方 replaceKeyedPreserving）
@@ -247,7 +247,7 @@ function renderSessionsChrome(sessions) {
   if (archive) {
     workspaceNodes = renderArchivedSessions([archive], state.projects);
   } else if (selected) {
-    workspaceNodes = [renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: state.artifactsPanel, draft: state.sessionDrafts[selected.id] || '' })];
+    workspaceNodes = [renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: state.artifactsPanel, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [] })];
   } else {
     workspaceNodes = [el('div', 'workspace-empty', '从左侧选择一个会话，或输入首轮提示词新建会话。')];
   }
@@ -341,6 +341,20 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'select-session') { state.selectedSession = id; state.archivedView = ''; if (button.dataset.kind) state.sessionTab = button.dataset.kind; render(); return; }
+    if (action === 'session-attach') { document.querySelector(`input.session-attachment-input[data-id="${CSS.escape(id)}"]`)?.click(); return; }
+    if (action === 'session-attachment-remove') {
+      const split = id.lastIndexOf(':');
+      const sessionId = id.slice(0, split); const index = Number(id.slice(split + 1));
+      const items = state.attachments[sessionId] || [];
+      if (items[index]) { items.splice(index, 1); refreshSessionAttachmentChips(sessionId); }
+      return;
+    }
+    if (action === 'retry-send') {
+      // 失败气泡的重试：复用 outbox 同一条（原文 + 附件 + 同一 localId），不重复入账
+      const split = id.lastIndexOf(':');
+      void deliverSessionMessage(id.slice(split + 1));
+      return;
+    }
     if (action === 'collapse-session') { state.collapsedSessions[id] = !state.collapsedSessions[id]; render(); return; }
     if (action === 'archive-session') {
       if (!confirm('归档这条会话？转录会保留在“已归档与历史”，可只读查看或继续。')) return;
@@ -520,6 +534,9 @@ document.addEventListener('keydown', event => {
   event.preventDefault();
   // Chrome 不会为 Alt/Shift+Enter 插入换行，需手动在光标处插入
   if (event.altKey || event.shiftKey) { insertNewline(event.target); return; }
+  // 空输入回车 = 静默无操作（与发送按钮同口径）：Android IME 会在焦点恢复时补发合成 Enter，
+  // 不得因此发起空请求或弹错；非空校验在服务端。
+  if (form.dataset.action === 'session-message' && !event.target.value.trim()) return;
   if (typeof form.requestSubmit === 'function') form.requestSubmit();
   else form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
 });
@@ -556,19 +573,85 @@ document.addEventListener('submit', async event => {
   if (!chatForm) return;
   event.preventDefault();
   const input = chatForm.elements.message;
-  const text = input.value;
   const sessionId = chatForm.dataset.id;
+  const text = input.value.trim();
+  if (!text) return; // 空输入静默无操作（不发请求、不弹错），非空校验在服务端
+  sendSessionMessage(sessionId, text);
+});
+// 乐观上屏（对齐 App composer-ux）：点发送立即清空输入、插入「发送中」气泡，不等回包——
+// 等待回包期间输入框原文仍在，用户以为没发出而再点一次（2026-12-02 两起网页重复发送事故）。
+// 失败回滚为「发送失败」气泡并保留原文与附件，点「重试」复用同一条（同一 localId，不重复入账）。
+const sendOutbox = new Map(); // localId → { sessionId, text, attachments }
+let sendSeq = 0;
+function sendSessionMessage(sessionId, text) {
+  const attachments = state.attachments[sessionId] || [];
+  const localId = `local-${Date.now()}-${++sendSeq}`;
+  sendOutbox.set(localId, { sessionId, text, attachments });
+  (state.pendingMessages[sessionId] ||= []).push({ localId, text, sendState: 'sending' });
+  const input = liveFormInput('session-message', sessionId, 'message');
+  if (input) input.value = ''; // 先清空再渲染：输入框有内容会钉住卡片，乐观气泡就进不来（2026-11-15 钉住语义）
+  delete state.sessionDrafts[sessionId];
+  state.attachments[sessionId] = [];
+  state.skipPinOnce = sessionId;
+  render(); // 立即呈现「发送中」气泡，不等回包也不等轮询
+  const liveInput = liveFormInput('session-message', sessionId, 'message');
+  if (liveInput) { autoGrow(liveInput); liveInput.focus({ preventScroll: true }); }
+  void deliverSessionMessage(localId);
+}
+async function deliverSessionMessage(localId) {
+  const entry = sendOutbox.get(localId);
+  if (!entry) return;
+  const { sessionId, text, attachments } = entry;
+  const item = (state.pendingMessages[sessionId] || []).find(pending => pending.localId === localId);
+  if (item && item.sendState !== 'sending') { item.sendState = 'sending'; render(); }
   try {
-    const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/messages`, { method: 'POST', body: JSON.stringify({ text }) });
-    const liveInput = liveFormInput('session-message', sessionId, 'message');
-    if (liveInput && liveInput.value === text) { liveInput.value = ''; autoGrow(liveInput); } // 发送后仍原样才清空；慢请求期间用户已改内容则不打扰
+    const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/messages`, { method: 'POST', body: JSON.stringify({ text, ...(attachments.length ? { attachments } : {}) }) });
+    sendOutbox.delete(localId);
+    state.pendingMessages[sessionId] = (state.pendingMessages[sessionId] || []).filter(pending => pending.localId !== localId);
+    if (!state.pendingMessages[sessionId].length) delete state.pendingMessages[sessionId];
     state.skipPinOnce = sessionId;
-    delete state.sessionDrafts[sessionId];
     const queued = result.queuedCount || 0;
     await refresh();
     showNotice(queued ? `已排队，本轮结束后自动跟进（队列 ${queued} 条）。` : '已发送。');
   }
-  catch (error) { showNotice(error.message); }
+  catch (error) {
+    if (item) item.sendState = 'failed';
+    render();
+    showNotice(`发送失败：${error.message}（原文已保留，点气泡下「重试」可重发）`);
+  }
+}
+function readAttachment(file) {
+  // 与 App composer 同协议：dataURL → dataBase64（服务端 session-attachments.mjs 为唯一校验权威）
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`无法读取附件 ${file.name}`));
+    reader.onload = () => resolve({ name: file.name, type: file.type || 'application/octet-stream', size: file.size, dataBase64: String(reader.result).split(',')[1] || '' });
+    reader.readAsDataURL(file);
+  });
+}
+// 附件芯片命令式刷新：卡片被草稿/选区钉住时 2s 刷新不会重建它，选完文件必须就地呈现（2026-11-15 钉住语义）。
+function refreshSessionAttachmentChips(sessionId) {
+  const container = document.querySelector(`.session-card[data-session="${CSS.escape(sessionId)}"] .session-attachments`);
+  if (!container) return;
+  container.replaceChildren(...renderSessionAttachmentChips(sessionId, state.attachments[sessionId] || []));
+}
+document.addEventListener('change', async event => {
+  const input = event.target instanceof HTMLInputElement && event.target.classList.contains('session-attachment-input') ? event.target : null;
+  if (!input) return;
+  const sessionId = input.dataset.id || '';
+  try {
+    const files = [...(input.files || [])];
+    const current = state.attachments[sessionId] || [];
+    if (current.length + files.length > 4) throw new Error('最多添加 4 个附件'); // 与 App 同口径
+    for (const file of files) {
+      if (file.size > 5 * 1024 * 1024) throw new Error(`${file.name} 超过 5MB`);
+      current.push(await readAttachment(file));
+    }
+    state.attachments[sessionId] = current;
+    refreshSessionAttachmentChips(sessionId);
+  }
+  catch (error) { showNotice(`添加附件失败：${error.message || '请重试'}`); }
+  finally { input.value = ''; }
 });
 $('new-rule').addEventListener('click', () => openRuleForm({ agents: state.agents, sources: state.sources, projects: state.projects, api, onSaved: refresh }));
 $('authorize-back').addEventListener('click', () => showView('sessions'));
@@ -614,7 +697,7 @@ async function loadSessionPlatforms() {
   const previous = select.value;
   try {
     const { platforms = [] } = await api('/api/session-platforms');
-    select.replaceChildren(new Option('默认（管理后台设置）', ''), ...platforms.map(item => new Option(`${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ' · 状态未知，可试运行' : ''}`, item.id)));
+    select.replaceChildren(new Option('默认（管理后台设置）', ''), ...platforms.map(item => new Option(`${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ` · ⚠ 状态未知${item.unavailableReason ? `（${item.unavailableReason}）` : ''}，可试运行` : ''}`, item.id)));
     if ([...select.options].some(option => option.value === previous)) select.value = previous;
   } catch { /* 平台清单暂不可用：保留「默认」，不阻断创建 */ }
 }

@@ -18,6 +18,7 @@ import {
   classifyTranscribeStatus, resolveVoiceProvider, transcribeBlob, createRecorder,
   TranscribeUnavailableError, TranscribeRejectedError, TRANSCRIBE_PATH,
 } from '../mobile/src/features/voice-input/index.mjs';
+import { buildRunStatus, formatElapsed, createSessionsReader } from '../mobile/src/features/sessions/index.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = rel => readFileSync(path.join(ROOT, rel), 'utf8');
@@ -148,6 +149,96 @@ test('页面接线：三处输入框接入 auto-grow，新建表单有麦克风�
   const voice = read('mobile/app/www/pages/voice.mjs');
   assert.match(voice, /notifyInput\(el\)/);
   assert.match(voice, /autoloop:voice-unavailable/);
+});
+
+// ---------- 运行状态（app-run-status）：取值与网页同源，缺失不编造 ----------
+
+const AT = value => Date.parse(value);
+
+test('run-status：忙=正在运行+最近活动+已运行时长；空闲隐藏；缺字段如实留空', () => {
+  const now = AT('2026-12-03T10:00:30Z');
+  const busy = buildRunStatus({ busy: true, status: 'running', turnStartedAt: '2026-12-03T10:00:00Z', activity: '正在调用工具：读取文件' }, { now });
+  assert.equal(busy.state, 'busy');
+  assert.equal(busy.visible, true);
+  assert.equal(busy.label, '正在运行');
+  assert.equal(busy.activity, '正在调用工具：读取文件');
+  assert.equal(busy.isToolCall, true, '工具调用是独立交互');
+  assert.equal(busy.elapsed, '00:30');
+  assert.equal(busy.elapsedLabel, '已运行 00:30');
+  // 网页口径：status=running 即忙（busy 布尔同义投影），不要求两个字段同时出现。
+  assert.equal(buildRunStatus({ status: 'running', turnStartedAt: '2026-12-03T10:00:00Z' }, { now }).state, 'busy');
+
+  const idle = buildRunStatus({ busy: false, status: 'idle', turnStartedAt: null, activity: '' }, { now });
+  assert.equal(idle.state, 'idle');
+  assert.equal(idle.visible, false);
+  assert.equal(idle.label, '');
+  assert.equal(idle.elapsedLabel, '');
+  assert.equal(idle.activity, '');
+
+  // 缺 turnStartedAt/activity：不编造时间与工具名。
+  const missing = buildRunStatus({ busy: true }, { now });
+  assert.equal(missing.state, 'busy');
+  assert.equal(missing.elapsed, '');
+  assert.equal(missing.elapsedLabel, '');
+  assert.equal(missing.activity, '');
+  assert.equal(missing.isToolCall, false);
+  // 非工具活动原样透传，不冒充工具调用。
+  const thinking = buildRunStatus({ busy: true, activity: '正在思考' }, { now });
+  assert.equal(thinking.activity, '正在思考');
+  assert.equal(thinking.isToolCall, false);
+});
+
+test('formatElapsed：mm:ss 与满一小时 h:mm:ss；非法或未来起点返回空串', () => {
+  const now = AT('2026-12-03T10:00:00Z');
+  assert.equal(formatElapsed('2026-12-03T09:58:59Z', now), '01:01');
+  assert.equal(formatElapsed('2026-12-03T08:00:00Z', now), '2:00:00');
+  assert.equal(formatElapsed('2026-12-03T10:00:00Z', now), '00:00');
+  assert.equal(formatElapsed('', now), '');
+  assert.equal(formatElapsed(null, now), '');
+  assert.equal(formatElapsed('不是时间', now), '');
+  assert.equal(formatElapsed('2026-12-03T10:00:10Z', now), '', '未来起点不编造');
+});
+
+test('reader：摘要按 id 并回接口原始 turnStartedAt/activity（与网页同一字段）', async () => {
+  const active = [{
+    id: 'a1', prompt: '跑着的会话', status: 'running', busy: true, kind: 'normal', project: '/work/p',
+    turnStartedAt: '2026-12-03T10:00:00.000Z', activity: '正在调用工具：rg',
+  }];
+  const reader = createSessionsReader({
+    origin: 'https://console.example',
+    getToken: async () => 'tok',
+    fetchImpl: async url => ({
+      ok: true,
+      json: async () => (new URL(url).pathname === '/api/mobile/api/sessions' ? { sessions: active } : { sessions: [] }),
+    }),
+  });
+  const { snapshot } = await reader.load();
+  const item = snapshot.sessions[0];
+  assert.equal(item.turnStartedAt, active[0].turnStartedAt);
+  assert.equal(item.activity, active[0].activity);
+  const view = buildRunStatus(item, { now: AT('2026-12-03T10:00:30.000Z') });
+  assert.equal(view.state, 'busy');
+  assert.equal(view.elapsed, '00:30');
+  assert.equal(view.isToolCall, true);
+});
+
+test('页面接线：详情页运行状态行照 buildRunStatus 渲染，且不吃掉既有输入栏结构', () => {
+  const page = read('mobile/app/www/pages/sessions.mjs');
+  assert.match(page, /buildRunStatus/);
+  assert.match(page, /sessions-run-status/);
+  assert.match(page, /data-run-status/);
+  assert.match(page, /sessions-run-pill/);
+  assert.match(page, /sessions-run-activity/);
+  assert.match(page, /sessions-run-elapsed/);
+  assert.match(page, /sessions-run-tool/, '工具调用段单独标记');
+  assert.match(page, /messageWindow\.appendChild\(runStatus\)/, '重渲染消息后运行状态行仍在');
+  assert.match(page, /growLater\(composerInput[,)]/, '既有输入栏接线不回退');
+  const model = read('mobile/src/features/sessions/browser.mjs');
+  assert.match(model, /turnStartedAt/);
+  assert.match(model, /activity/);
+  assert.match(model, /正在运行/);
+  assert.match(model, /已运行/);
+  assert.match(model, /正在调用工具/);
 });
 
 // ---------- 浏览器回归（假 Hub；无 Chromium 时显式跳过） ----------
@@ -281,5 +372,57 @@ test('浏览器：会话详情输入栏常驻底部——消息窗内部滚动�
   assert.ok(typed.inputHeight > before.inputHeight, '多行输入长高');
   assert.equal(typed.sendDisabled, false, '有内容启用发送');
   assert.ok(typed.composerBottom <= typed.viewport, '长高后输入栏仍在视口内');
+  assert.deepEqual(pageErrors, []);
+});
+
+test('浏览器：运行中的会话详情显示「正在运行 / 工具调用 / 已运行时长」，空闲隐藏且不残留', { skip: browserSkip }, async t => {
+  const { page, pageErrors } = await openSessionsNewForm(t);
+  const seed = [{
+    id: 'run-1', title: '跑着的会话', project: '/work/p', status: 'running', busy: true, kind: 'normal',
+    turnStartedAt: new Date(Date.now() - 65000).toISOString(), activity: '正在调用工具：读取文件',
+    messages: [{ role: 'user', text: '开始', at: '' }],
+  }];
+  const state = seed.map(item => ({ ...item }));
+  await page.route('**/api/mobile/api/sessions', route => route.fulfill({ json: { sessions: structuredClone(state) } }));
+  await page.route('**/api/mobile/api/session-archives', route => route.fulfill({ json: { sessions: [] } }));
+  await page.locator('.sessions-back').last().click(); // 回列表
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.locator('.sessions-item').first().waitFor({ state: 'visible' });
+  await page.locator('.sessions-item').first().click();
+  await page.locator('.sessions-composer-input').waitFor({ state: 'visible' });
+
+  // 整块重渲染会在 2 秒内重建消息区：用单个 page.evaluate 取当前节点。
+  const readRow = () => page.evaluate(() => {
+    const row = document.querySelector('.sessions-run-status');
+    if (!row) return null;
+    return {
+      hidden: row.hidden,
+      state: row.getAttribute('data-run-status'),
+      role: row.getAttribute('role'),
+      text: row.textContent,
+      pill: row.querySelector('.sessions-run-pill')?.textContent || '',
+      activity: row.querySelector('.sessions-run-activity')?.textContent || '',
+      tool: row.querySelector('.sessions-run-tool')?.textContent || '',
+      elapsed: row.querySelector('.sessions-run-elapsed')?.textContent || '',
+    };
+  });
+
+  await page.waitForFunction(() => document.querySelector('.sessions-run-status')?.getAttribute('data-run-status') === 'busy');
+  const busy = await readRow();
+  assert.equal(busy.hidden, false);
+  assert.equal(busy.role, 'status');
+  assert.match(busy.pill, /正在运行/);
+  assert.match(busy.tool, /正在调用工具：读取文件/, '工具调用带标题');
+  assert.match(busy.elapsed, /^已运行 \d{2}:\d{2}$/, '已运行时长');
+
+  // 本轮结束：状态转为空闲，行隐藏且不编造内容（强制回前台拉取一次，避免等轮询间隔）。
+  state[0] = { ...state[0], status: 'idle', busy: false, turnStartedAt: null, activity: '' };
+  await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+  await page.waitForFunction(() => document.querySelector('.sessions-run-status')?.hidden === true);
+  const idle = await readRow();
+  assert.equal(idle.state, 'idle');
+  assert.equal(idle.pill, '');
+  assert.equal(idle.elapsed, '');
+  assert.equal(idle.activity, '');
   assert.deepEqual(pageErrors, []);
 });

@@ -474,3 +474,30 @@ test('app-apk-build：签名后 apk/ 不残留 pending 文件，v4 idsig 随产�
     rmSync(box.dir, { recursive: true, force: true });
   }
 });
+
+// --- RED 20（issue #516）：native/res 在构建期拷入生成的 android 工程，冲突文件以 native/res 为准。
+// 生成的 android/ 目录不入库，正式图标资源必须走「native/res 源码 + 构建期复制」，这里锁住该行为。
+test('build-apk：native/res 拷入生成工程 res，冲突文件以 native/res 为准并补齐新资源', () => {
+  const box = makeSandbox();
+  try {
+    // 生成工程里预置 Capacitor 默认（蓝 X）图标资源，模拟 cap add 产物。
+    const genLauncher = path.join(box.dir, 'android', 'app', 'src', 'main', 'res', 'mipmap-xxxhdpi', 'ic_launcher.png');
+    mkdirSync(path.dirname(genLauncher), { recursive: true });
+    writeFileSync(genLauncher, 'CAPACITOR-DEFAULT-BLUE-X');
+
+    // native/res 提供正式图标资源（一个冲突覆盖、一个新增）。
+    const natRes = path.join(box.dir, 'native', 'res');
+    mkdirSync(path.join(natRes, 'mipmap-xxxhdpi'), { recursive: true });
+    writeFileSync(path.join(natRes, 'mipmap-xxxhdpi', 'ic_launcher.png'), 'AUTOLOOP-FORMAL-ICON');
+    mkdirSync(path.join(natRes, 'drawable'), { recursive: true });
+    writeFileSync(path.join(natRes, 'drawable', 'ic_stat_autoloop.xml'), '<vector xmlns:android="http://schemas.android.com/apk/res/android"/>');
+
+    ok(runBuild(box));
+
+    assert.equal(readFileSync(genLauncher, 'utf8'), 'AUTOLOOP-FORMAL-ICON', '冲突文件必须被 native/res 覆盖');
+    assert.ok(existsSync(path.join(box.dir, 'android', 'app', 'src', 'main', 'res', 'drawable', 'ic_stat_autoloop.xml')),
+      'native/res 新增资源（通知小图标）必须拷入生成工程');
+  } finally {
+    rmSync(box.dir, { recursive: true, force: true });
+  }
+});

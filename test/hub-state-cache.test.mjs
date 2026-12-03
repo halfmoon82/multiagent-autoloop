@@ -79,15 +79,32 @@ test('失败不缓存：下一次调用重新请求中台', async t => {
   assert.equal(hub.hits.state, 2);
 });
 
-test('翻页读取（?before=）与其他路径、source 身份不走缓存', async t => {
+test('翻页读取（?before=）短 TTL 缓存：同页并发只发一次，写请求后代际失效', async t => {
+  resetHubStateCache();
+  const hub = await fakeHub({ delayMs: 50 }); t.after(hub.close);
+  const [a, b] = await Promise.all([hubRequest(hub.config, '/v1/state?before=10'), hubRequest(hub.config, '/v1/state?before=10')]);
+  assert.equal(hub.hits.statePaged, 1, '同页并发 single-flight');
+  assert.deepEqual(a, b);
+  await hubRequest(hub.config, '/v1/state?before=10');
+  assert.equal(hub.hits.statePaged, 1, '有效期内顺序读命中缓存');
+  await hubRequest(hub.config, '/v1/cards/7/answer', { method: 'POST', body: { answer: 'x' } });
+  await hubRequest(hub.config, '/v1/state?before=10');
+  assert.equal(hub.hits.statePaged, 2, '写之后翻页缓存失效');
+  await hubRequest(hub.config, '/v1/state?before=11');
+  assert.equal(hub.hits.statePaged, 3, '不同页互不串缓存');
+  await hubRequest(hub.config, '/v1/state?before=11', { cacheMs: 0 });
+  assert.equal(hub.hits.statePaged, 4, 'cacheMs=0 直读');
+});
+
+test('source 身份与其他路径不走缓存', async t => {
   resetHubStateCache();
   const hub = await fakeHub(); t.after(hub.close);
-  await hubRequest(hub.config, '/v1/state?before=10');
-  await hubRequest(hub.config, '/v1/state?before=10');
-  assert.equal(hub.hits.statePaged, 2);
   await hubRequest(hub.config, '/v1/state', { auth: 'source' });
   await hubRequest(hub.config, '/v1/state', { auth: 'source' });
   assert.equal(hub.hits.state, 2, 'source 身份不与 owner 共享缓存');
+  await hubRequest(hub.config, '/v1/cards');
+  await hubRequest(hub.config, '/v1/cards');
+  assert.equal(hub.hits.state, 2);
 });
 
 test('不同中台地址互不共享缓存', async t => {

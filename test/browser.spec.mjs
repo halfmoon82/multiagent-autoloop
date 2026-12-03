@@ -25,7 +25,7 @@ const snapshot = {
     { name: 'demo 巡检', paused: null, totals: { running: 0, queued: 0, retrying: 0, unknown: 0, done: 3, nothing: 0, doneToday: 1, usage: { input: 1234, output: 432, cost: 0.21 } } },
   ],
   runs: [{ id: 3, rule: '恢复测试', agent: 'fake', state: 'claimed', attempts: 0, createdAt: '2026-11-11T03:00:00Z', summary: '',
-    events: [{ source: 'local', type: 'run.manual', subject: 'recovery-75', summary: 'owner 手动触发恢复核验' }] }, { id: 4, rule: 'beta 巡检', agent: 'fake', state: 'queued', attempts: 2, project: '/elsewhere/beta', createdAt: '2026-11-14T01:00:00Z', summary: 'beta 项目等待重试' }, { id: 5, rule: 'demo 巡检', agent: 'fake', state: 'done', finishedAt: new Date().toISOString(), usage: { input: 60, output: 40, cost: 0.07 }, summary: '今日完成一次巡检' }], timers: [],
+    events: [{ source: 'local', type: 'run.manual', subject: 'recovery-75', summary: 'owner 手动触发恢复核验' }] }, { id: 4, rule: 'beta 巡检', agent: 'fake', state: 'queued', attempts: 2, project: '/elsewhere/beta', createdAt: '2026-11-14T01:00:00Z', summary: 'beta 项目等待重试' }, { id: 5, rule: 'demo 巡检', agent: 'fake', state: 'done', finishedAt: new Date().toISOString(), usage: { input: 60, output: 40, cost: 0.07 }, summary: '今日完成一次巡检' }, { id: 6, rule: 'demo 巡检', agent: 'fake', state: 'unknown', createdAt: '2026-11-14T02:00:00Z', summary: '失联待核实' }, { id: 7, rule: 'demo 巡检', agent: 'fake', state: 'cancelled', createdAt: '2026-11-14T02:30:00Z', summary: '已停止' }], timers: [],
   hasMore: true, nextBefore: 3,
 };
 const rawRules = { sources: { local: { name: '本机' } }, agents: { fake: { name: '无模型 Agent', use: 'command', access: 'read' } }, rules: [{ name: '恢复测试', when: { source: 'local', types: ['recovery.*'] }, to: 'fake', cwd: root, prompt: '只验证控制台', resume: false }, { name: 'beta 巡检', when: { source: 'local', types: ['beta.*'] }, to: 'fake', cwd: '/elsewhere/beta', prompt: 'beta 项目巡检', resume: false }, { name: 'demo 巡检', when: { cron: '0 9 * * *' }, to: 'fake', cwd: demoRepo, prompt: 'demo 项目巡检', resume: false }], elsewhere: [] };
@@ -245,6 +245,12 @@ try {
   assert.equal(await page.locator('#admin-environment').isHidden(), true, 'switching back hides the runtime environment pane');
   await page.getByRole('button', { name: '总览', exact: true }).click();
   assert.match(await page.locator('#summary').innerText(), /今日完成/); assert.match(await page.locator('#summary').innerText(), /1,234/);
+  // D-09（integration-review 复审 2026-12-03）：总览第 4 格与 App 同名同源——「待调度处理」，
+  // 计数 = runs 中 unknown/cancelled（与「待调度处理」面板 needsAttention 同源）；「需要您处理」收敛到待我处理页。
+  assert.match(await page.locator('#summary').innerText(), /待调度处理/);
+  assert.ok(!(await page.locator('#summary').innerText()).includes('需要您处理'), '总览四格不再出现「需要您处理」（口径收敛到待我处理页/卡片区）');
+  const summaryMetric = async index => page.locator('#summary .metric').nth(index).innerText();
+  assert.match(await summaryMetric(3), /待调度处理[\s\S]*2/, '第 4 格计数与待调度处理面板同源（fixture 里 unknown+cancelled 共 2）');
   assert.ok((await page.locator('#running-list').innerText()).includes(`项目 · ${path.basename(root)}`), 'overview task summary must show its short project name');
   assert.ok((await page.locator('#running-list').innerText()).includes('执行 · 无模型 Agent'), 'overview items must show which agent executes them');
   // #75：run 无 text 的在途轮次必须显示触发事件的任务摘要 + 稳定任务编号
@@ -379,8 +385,9 @@ try {
   // 退回调度：一键退回产生 Hub 事件，成功后原卡结案；原选项和答案保持不变
   const delegateBefore = hubEvents.length;
   snapshot.cards.push({ id: 12, state: 'open', title: '退回调度测试卡', text: '这是一个产品语言背景。', options: ['保留', '取消'], rule: 'beta 巡检', createdAt: '2026-11-17T00:00:00Z' });
-  await page.waitForTimeout(2500);
+  // 硬等待在慢机器上会错过 2s 轮询窗口（本机实测抖动），改为等卡片选项真正渲染出来
   const delegateCard = page.locator('.decision-card').filter({ hasText: '退回调度测试卡' });
+  await delegateCard.getByRole('button', { name: '保留', exact: true }).waitFor({ timeout: 6000 });
   assert.deepEqual(await delegateCard.locator('[data-action="answer-choice"]').allInnerTexts(), ['保留', '取消'], 'delegate card options must stay in original order');
   await delegateCard.getByRole('button', { name: '退回调度处理', exact: true }).click();
   await page.waitForTimeout(2500);
@@ -768,6 +775,13 @@ try {
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => document.querySelector('#session-workspace').innerText.includes('回车发送测试'), null, { timeout: 6000 });
   assert.equal(await page.getByLabel('发消息给会话 browser-session').inputValue(), '', 'input must clear after Enter send');
+  // 乐观上屏后，上面两个等待都被本地「发送中」气泡提前满足，不再隐含「回包已到」；
+  // 草稿会钉住卡片、回包在钉住期间不渲染（2026-11-15 钉住语义），所以填草稿前必须先等真实回包渲染出来。
+  await page.waitForFunction(() => {
+    const text = document.querySelector('#session-workspace')?.innerText || '';
+    return text.includes('收到：重点看执行轮次') && text.includes('收到：回车发送测试');
+  }, null, { timeout: 6000 });
+  assert.equal((await page.locator('#session-workspace').innerText()).includes('发送中'), false, 'optimistic sending bubbles must be replaced by real messages once replies arrive');
   const newlineInput = page.getByLabel('发消息给会话 browser-session');
   await newlineInput.fill('第一行');
   await page.keyboard.press('Alt+Enter');

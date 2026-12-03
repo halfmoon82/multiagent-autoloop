@@ -65,6 +65,8 @@ export function previewLines(data, draft) {
 export function initAdmin({ api, toast }) {
   const root = document.getElementById('admin-platform-models');
   let data = null; let draft = null; let error = ''; let saving = false;
+  // 最大会话数：与平台配置分开读写（/api/session-limit 同时是当前值、默认值与上下限的唯一来源）。
+  let limit = null; let limitDraft = ''; let limitError = ''; let limitSaving = false;
 
   const rerender = () => { if (data) root.replaceChildren(...render()); };
   const change = mutate => { mutate(draft); error = ''; rerender(); };
@@ -79,6 +81,45 @@ export function initAdmin({ api, toast }) {
     toggle.setAttribute('role', 'switch'); toggle.setAttribute('aria-checked', String(draft.enabled)); toggle.setAttribute('aria-label', '按档位选模型');
     toggle.addEventListener('click', () => change(d => { d.enabled = !d.enabled; }));
     row.append(text, toggle); panel.append(row); return panel;
+  }
+
+  function sessionLimitPanel() {
+    const panel = el('section', 'panel');
+    panel.append(heading('最大会话数', '同时可开启的调度会话上限，保存后立即对新建会话生效'));
+    if (!limit) { panel.append(el('p', 'subtle admin-foot', '上限读取中…')); return panel; }
+    const row = el('div', 'tier-switch');
+    const text = el('div');
+    const title = el('strong', '', `当前上限 ${limit.maxSessions} 个`); text.append(title, document.createTextNode(' '), el('span', 'pill', `允许 ${limit.min}–${limit.max}`));
+    text.append(el('p', 'subtle', `默认 ${limit.default} 个 · 当前值以运行目录 config.json 为准`));
+    const controls = el('div', 'admin-actions');
+    const input = el('input'); input.type = 'number'; input.min = String(limit.min); input.max = String(limit.max); input.step = '1';
+    input.value = limitDraft; input.id = 'admin-max-sessions'; input.setAttribute('aria-label', '最大会话数');
+    // 输入时不整页重绘，避免打断编辑；错误在提交时给出。
+    input.addEventListener('input', () => { limitDraft = input.value; limitError = ''; });
+    const save = el('button', 'button primary', limitSaving ? '正在保存…' : '保存上限');
+    save.type = 'button'; save.id = 'admin-max-sessions-save'; save.disabled = limitSaving;
+    save.addEventListener('click', () => { void submitLimit(); });
+    controls.append(input, save);
+    row.append(text, controls); panel.append(row);
+    if (limit.warning) panel.append(el('p', 'subtle admin-foot', `配置回退原因：${limit.warning}`));
+    if (limitError) { const box = el('div', 'dialog-error', limitError); box.setAttribute('role', 'alert'); box.id = 'admin-max-sessions-error'; panel.append(box); }
+    panel.append(el('p', 'subtle admin-foot', '只影响之后新建的会话，已打开的会话不受影响；保存会在状态锁内原子改写 config.json，不会留下半截文件。'));
+    return panel;
+  }
+
+  async function submitLimit() {
+    const raw = String(limitDraft ?? '').trim();
+    const value = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isInteger(value) || value < limit.min || value > limit.max) {
+      limitError = `请输入 ${limit.min}–${limit.max} 之间的整数`; rerender(); return;
+    }
+    limitSaving = true; limitError = ''; rerender();
+    try {
+      const result = await api('/api/session-limit', { method: 'PUT', body: JSON.stringify({ maxSessions: value }) });
+      limit = result; limitDraft = String(result.maxSessions); limitSaving = false;
+      toast(`最大会话数已保存为 ${result.maxSessions}`);
+      rerender();
+    } catch (failure) { limitSaving = false; limitError = failure.message; rerender(); }
   }
 
   function platformPanel() {
@@ -97,6 +138,11 @@ export function initAdmin({ api, toast }) {
       if (isNew) name.append(document.createTextNode(' '), el('span', 'pill on', '新发现'));
       name.append(el('small', '', `平台状态：${availability} · 登录：${auth} · 默认：${formatModel(platform.defaultModel || '未配置')}${platform.models ? ` · ${platform.models.length} 个模型 ID` : ' · 清单暂不可用'}`));
       if (platform.unavailableReason) name.append(el('small', 'dim', platform.unavailableReason));
+      // #501：判定依据透出——告诉人「依据哪条证据得出该结论」，不再笼统「未登录」。
+      if (platform.evidence?.length) {
+        const marks = { positive: '✓', negative: '✗', neutral: '–' };
+        name.append(el('small', 'dim', `判定依据：${platform.evidence.map(item => `${marks[item.outcome] || '–'} ${item.detail}`).join('；')}`));
+      }
       if (platform.runtimeValidation) name.append(el('small', 'runtime-validation', `默认模型 · ${runtimeValidationSummary(platform.runtimeValidation.models[platform.defaultModel])}`));
       nameCell.append(name); tr.append(nameCell);
       for (const [tier, label] of TIERS) {
@@ -116,6 +162,16 @@ export function initAdmin({ api, toast }) {
     return panel;
   }
 
+  // 可选项文案：被禁用时给出原因；可选的 unknown 平台带警示徽标与原因（#501：unknown 不拦切换，但要说明）。
+  const roleOptionLabel = (platform, role) => {
+    const reason = assignmentReason(platform, role, draft);
+    if (reason) return `${platform.name}（${reason}）`;
+    if (['design', 'normal'].includes(role) && platform.availability === 'unknown') {
+      return `${platform.name}（⚠ 状态未知${platform.unavailableReason ? `：${platform.unavailableReason}` : ''}，可试运行）`;
+    }
+    return platform.name;
+  };
+
   function rolesPanel() {
     const panel = el('section', 'panel');
     panel.append(heading('工作分配', '主平台被频限拦住时自动切备用平台，档位不变'));
@@ -133,7 +189,7 @@ export function initAdmin({ api, toast }) {
       }
       nameCell.append(name); tr.append(nameCell);
       if (row.session) {
-        const sessionOptions = data.platforms.map(p => { const reason = assignmentReason(p, row.key, draft); return [p.id, reason ? `${p.name}（${reason}）` : p.name]; });
+        const sessionOptions = data.platforms.map(p => [p.id, roleOptionLabel(p, row.key)]);
         const disabled = new Set(data.platforms.filter(p => assignmentReason(p, row.key, draft)).map(p => p.id));
         const cell = el('td'); cell.append(select(sessionOptions, draft.sessions[row.key].platform, { label: `${row.title}平台`, disabledValues: disabled, onChange: v => change(d => { d.sessions[row.key].platform = v; }) }));
         tr.append(cell, el('td', 'dim', '不适用：会话中途不换平台'));
@@ -184,7 +240,7 @@ export function initAdmin({ api, toast }) {
   }
 
   function render() {
-    const nodes = [switchPanel(), platformPanel(), rolesPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
+    const nodes = [switchPanel(), sessionLimitPanel(), platformPanel(), rolesPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
     if (error) { const box = el('div', 'dialog-error', error); box.setAttribute('role', 'alert'); box.id = 'admin-error'; nodes.push(box); }
     nodes.push(actions());
     return nodes;
@@ -200,7 +256,11 @@ export function initAdmin({ api, toast }) {
   }
 
   async function load() {
-    try { data = await api('/api/admin/platform-models'); draft = initialDraft(data); error = ''; rerender(); }
+    try {
+      const [next, limitData] = await Promise.all([api('/api/admin/platform-models'), api('/api/session-limit').catch(() => null)]);
+      data = next; limit = limitData; limitDraft = limitData ? String(limitData.maxSessions) : '';
+      draft = initialDraft(data); error = ''; limitError = limitData ? '' : '上限读取失败，请刷新重试'; rerender();
+    }
     catch (failure) { root.replaceChildren(el('div', 'dialog-error', `读取失败：${failure.message}`)); }
   }
 

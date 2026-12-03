@@ -161,6 +161,13 @@ export class ShellState {
 
 // 断线重连只对可自愈的临时错误排重试。地址非法/不安全是永久配置错误，自动重试只会空转；
 // 授权失效（needsBind）、未绑定或离线态也都不排重试，由用户改地址/重绑与 online 事件接手。
+// 连接态从失败态（error/offline）真正回到 online：各页要重取数据，否则界面停在失败时的旧画面，
+// 只能杀 App 重来（2026-12-02 主人真机反馈：控制台间歇冻结后下拉刷新拉不回数据）。
+// 启动时的 connecting→online 不算，避免首屏重复取数。
+export function reloadAfterReconnect(previous, next) {
+  return next === 'online' && (previous === 'error' || previous === 'offline');
+}
+
 export function shouldAutoRetry(error, state) {
   if (error instanceof MobileShellError && (error.code === 'INVALID_BASE' || error.code === 'INSECURE_BASE')) return false;
   if (state.needsBind) return false;
@@ -204,6 +211,18 @@ export async function copyText(text, doc = globalThis.document) {
 // 4) 回前台触发：visibilitychange（可见）/ Capacitor resume / pageshow 统一入口。
 
 export const REQUEST_TIMEOUT_MS = 8000;
+// 隧道/网关瞬时错误（502/503/504，如 Cloudflare edge 重连、控制台瞬时冻结）：只对幂等 GET 做短退避重试，
+// 最多 2 次；写请求重试可能重复提交，一律不重试；file 请求超时长达 60s，重试最坏要等 3×60s，也不重试（2026-12-03 真机：总览整页 502 且刷新无效）。
+export const GATEWAY_RETRY_STATUSES = new Set([502, 503, 504]);
+export const GATEWAY_RETRY_MAX = 2;
+export const GATEWAY_RETRY_DELAY_MS = 600;
+// 只重试「网关层」错误：502/503/504 且响应体不是带 error 字段的 JSON。控制台自己的 5xx 一定带具体原因
+// （如「连不上 Autoloop 中台」），重试只会放大等待；隧道/代理层的 5xx 是 HTML 或空体，界面兜底文案才是「请求失败（502）」。
+async function isGatewayError(response) {
+  if (!GATEWAY_RETRY_STATUSES.has(response.status)) return false;
+  try { const payload = await response.clone().json(); return !(payload && typeof payload === 'object' && payload.error); }
+  catch { return true; }
+}
 // 产物文件内容读取可能是大文件，慢网下 8s 会误报「连不上」并触发重连，单独放宽。
 export const FILE_REQUEST_TIMEOUT_MS = 60000;
 
@@ -311,7 +330,7 @@ export function attachForegroundResume({ win, doc, onForeground, now = () => Dat
 // 移动端客户端：所有请求都钉在固定路径上，设备凭证只放在 x-device-token 头里。
 // onTransportError：任何请求连不上控制台（网络层失败）时回调，供断联重连控制器立即探测；
 // 只上报「连不上」这一事实，不带 URL、凭证或响应内容。
-export function createMobileClient({ base, state = new ShellState(), tokenStore = createTokenStore(), fetchImpl = null, onTransportError = null, timeline = null, timeoutMs = REQUEST_TIMEOUT_MS, fileTimeoutMs = FILE_REQUEST_TIMEOUT_MS } = {}) {
+export function createMobileClient({ base, state = new ShellState(), tokenStore = createTokenStore(), fetchImpl = null, onTransportError = null, timeline = null, timeoutMs = REQUEST_TIMEOUT_MS, fileTimeoutMs = FILE_REQUEST_TIMEOUT_MS, gatewayRetryDelayMs = GATEWAY_RETRY_DELAY_MS } = {}) {
   const origin = normalizeBaseUrl(base);
   const doFetch = fetchWithTimeout(fetchImpl, timeoutMs);
   const doFileFetch = fetchWithTimeout(fetchImpl, fileTimeoutMs);
@@ -323,7 +342,14 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
     if (token) headers['x-device-token'] = token;
     let response;
     const t0 = Date.now();
-    try { response = await (file ? doFileFetch : doFetch)(url, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }); }
+    try {
+      const send = () => (file ? doFileFetch : doFetch)(url, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      response = await send();
+      for (let attempt = 1; method === 'GET' && !file && attempt <= GATEWAY_RETRY_MAX && await isGatewayError(response); attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, gatewayRetryDelayMs * attempt));
+        response = await send();
+      }
+    }
     catch {
       timeline?.mark('request', { addr: redactAddress(url), ms: Date.now() - t0, ok: false });
       if (typeof onTransportError === 'function') { try { onTransportError(); } catch { /* 观察者异常不影响请求结果 */ } }
@@ -668,6 +694,11 @@ export function createReconnectController({
   let inFlight = null;
   let stopped = false;
   let nextDelayMs = null;
+  // 最近一次「已结算」的连接态：探测成功/失败或明确离线时更新。
+  // 重载判定必须比它而不是 state.connection —— attempt() 先 retry() 把状态改成 connecting，
+  // 探测内部又 connectSuccess() 改回 online，直接比 connection 永远看不到 error/offline→online
+  // （2026-12-02 返工：旧写法让退避重连/心跳恢复/回前台/立即重试成功后各页都不重取数据）。
+  let settled = null;
 
   const clearRetry = () => { if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; } nextDelayMs = null; };
   const clearHeartbeat = () => { if (heartbeatTimer !== null) { clearTimer(heartbeatTimer); heartbeatTimer = null; } };
@@ -696,14 +727,16 @@ export function createReconnectController({
       clearRetry();
       clearHeartbeat();
       const wasUnreachable = state.unreachable;
+      const settledBefore = settled;
       // 心跳只在已在线时静默探测，不把状态条闪成「正在连接」。
       const delay = heartbeat && state.connection === 'online' ? null : state.retry();
-      if (delay !== null) onChange();
+      if (delay !== null) onChange(settledBefore, state.connection);
       inFlight = (async () => {
         try {
           await probe();
           if (state.connection !== 'online') state.connectSuccess();
-          onChange();
+          settled = 'online';
+          onChange(settledBefore, settled);
           if (wasUnreachable) resumePage(); // 恢复后回到原来的页面，不停留在错误页
           scheduleHeartbeat();
           return true;
@@ -713,7 +746,8 @@ export function createReconnectController({
             if (state.retryAttempt >= unreachableAfter) state.unreachable = true;
             scheduleRetry(delay ?? state.nextRetryDelay());
           }
-          onChange();
+          settled = state.connection;
+          onChange(settledBefore, settled);
           return false;
         } finally {
           inFlight = null;
@@ -734,8 +768,10 @@ export function createReconnectController({
     onOffline() {
       if (stopped) return;
       clearHeartbeat();
+      const previous = settled;
       state.networkLost();
-      onChange();
+      settled = 'offline';
+      onChange(previous, settled);
       if (active()) scheduleRetry(state.nextRetryDelay());
     },
     onOnline() {

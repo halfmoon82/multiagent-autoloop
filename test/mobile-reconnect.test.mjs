@@ -12,7 +12,7 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 import {
   ShellState, MobileShellError, createReconnectController, reconnectStatusText, attachReconnectLifecycle,
-  createMobileClient, createTokenStore,
+  createMobileClient, createTokenStore, reloadAfterReconnect,
 } from '../mobile/app/www/shell.mjs';
 
 function fakeClock() {
@@ -39,7 +39,7 @@ const netError = () => new MobileShellError('NETWORK', '无法连接控制台，
 function setup({ results = [], backoffMs = [1000, 2000, 4000, 8000, 15000], heartbeatMs = 0, unreachableAfter = 5 } = {}) {
   const state = unlocked({ backoffMs });
   const clock = fakeClock();
-  const calls = { probe: 0, change: 0, resume: 0 };
+  const calls = { probe: 0, change: 0, resume: 0, transitions: [] };
   const queue = [...results];
   const controller = createReconnectController({
     state,
@@ -54,7 +54,7 @@ function setup({ results = [], backoffMs = [1000, 2000, 4000, 8000, 15000], hear
       state.connectSuccess();
       return {};
     },
-    onChange: () => { calls.change += 1; },
+    onChange: (previous, next) => { calls.change += 1; calls.transitions.push([previous, next]); },
     resumePage: () => { calls.resume += 1; },
     setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     heartbeatMs, unreachableAfter,
@@ -170,6 +170,71 @@ test('同一时刻只跑一个探测：并发触发复用同一个 Promise', asy
   assert.equal(calls.probe, 1);
 });
 
+// ---------------------------------------------------------------------------
+// 2026-12-02 真机反馈返工：重连成功必须真的让各页重取数据（reloadAfterReconnect 要能命中）
+// ---------------------------------------------------------------------------
+
+const reloadsOf = calls => calls.transitions.filter(([previous, next]) => reloadAfterReconnect(previous, next)).length;
+
+test('重连成功通知：启动首连 connecting→online 不触发各页重载', async () => {
+  const { state, calls, controller } = setup({ results: ['ok'] });
+  assert.equal(state.connection, 'offline');
+  assert.equal(await controller.attempt(), true);
+  assert.equal(state.connection, 'online');
+  assert.deepEqual(calls.transitions, [[null, 'connecting'], [null, 'online']], '首连只有连接中与一次成功两个通知');
+  assert.equal(reloadsOf(calls), 0, '启动首连不重复取数');
+});
+
+test('重连成功通知：退避自动重连成功恰好触发一次各页重载（穿透 retry() 的 connecting）', async () => {
+  const { state, clock, calls, controller } = setup({ results: [netError(), 'ok'] });
+  await controller.attempt();
+  assert.equal(state.connection, 'error');
+  assert.equal(reloadsOf(calls), 0, '失败结算不重载');
+  assert.deepEqual(clock.pending(), [1000]);
+  await clock.fire();
+  assert.equal(state.connection, 'online');
+  assert.equal(reloadsOf(calls), 1, 'error→online 必须让各页重取数据');
+  assert.deepEqual(calls.transitions, [[null, 'connecting'], [null, 'error'], ['error', 'connecting'], ['error', 'online']],
+    '失败→重连中→成功三次通知里只有最后一次算「恢复」');
+  assert.equal(calls.probe, 2, '恢复只探测一次，无请求风暴');
+  assert.deepEqual(clock.pending(), []);
+});
+
+test('重连成功通知：立即重试 / 回前台 / online 事件恢复各恰好一次重载，心跳成功不重载', async () => {
+  // 立即重试（重连页按钮）
+  const manual = setup({ results: [...Array.from({ length: 5 }, netError), 'ok'] });
+  await manual.controller.attempt();
+  for (let i = 0; i < 4; i++) await manual.clock.fire();
+  assert.equal(manual.state.unreachable, true);
+  assert.equal(reloadsOf(manual.calls), 0);
+  assert.equal(await manual.controller.manualRetry(), true);
+  assert.equal(reloadsOf(manual.calls), 1, '「立即重试」恢复后各页要重取数据');
+  assert.equal(manual.calls.probe, 6);
+
+  // 回前台立即探测
+  const foreground = setup({ results: [netError(), 'ok'] });
+  await foreground.controller.attempt();
+  assert.equal(await foreground.controller.onForeground(), true);
+  assert.equal(reloadsOf(foreground.calls), 1, '回前台恢复后各页要重取数据');
+
+  // 离线 → online 事件
+  const online = setup({ results: [netError(), 'ok'] });
+  await online.controller.attempt();
+  online.controller.onOffline();
+  assert.equal(online.state.connection, 'offline');
+  assert.equal(await online.controller.onOnline(), true);
+  assert.equal(reloadsOf(online.calls), 1, 'online 事件恢复后各页要重取数据');
+
+  // 心跳成功不重载
+  const heartbeat = setup({ heartbeatMs: 30000, results: ['ok', 'ok'] });
+  await heartbeat.controller.attempt();
+  assert.equal(reloadsOf(heartbeat.calls), 0);
+  await heartbeat.clock.fire();
+  assert.equal(heartbeat.state.connection, 'online');
+  assert.equal(reloadsOf(heartbeat.calls), 0, '心跳成功不反复重取');
+  assert.equal(heartbeat.calls.probe, 2);
+});
+
 test('生命周期接线：visibilitychange 变可见/resume 走回前台探测，offline/online 走控制器', () => {
   const listeners = { doc: new Map(), win: new Map() };
   const target = map => ({
@@ -251,11 +316,17 @@ test('浏览器：中台不可达自动退避重连，持续连不上进重连�
   page.on('pageerror', error => errors.push(error.message));
   await page.clock.install();
   await page.goto(`${url}/mobile/`);
+  // 统计 app 对「各页重取数据」派发的 online 事件（P2-1 返工：必须真的派发、且只派发一次）。
+  await page.evaluate(() => {
+    window.__onlineDispatches = 0;
+    window.addEventListener('online', () => { window.__onlineDispatches += 1; });
+  });
   await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
   await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
+  assert.equal(await page.evaluate(() => window.__onlineDispatches), 0, '启动首连不重复取数');
 
   // 用户在会话页输入了一半（会话页为首屏后懒加载，#293，先等页面全部挂载）。
   await page.waitForFunction(() => window.__autoloopPagesReady === true);
@@ -295,6 +366,7 @@ test('浏览器：中台不可达自动退避重连，持续连不上进重连�
   assert.equal(await page.evaluate(() => document.querySelector('.content').hidden), false);
   assert.equal(await page.evaluate(() => document.getElementById('app-main').dataset.activeTab), 'sessions', '恢复后回到原来的页面');
   assert.equal(await page.evaluate(() => document.querySelector('.sessions-composer-input').value), '写了一半的消息', '重连全程不清空输入');
+  assert.equal(await page.evaluate(() => window.__onlineDispatches), 1, '退避重连成功恰好派发一次 online，让各页重取数据');
 
   // 再断一次：重连页上点「立即重试」直接恢复。
   down = true;
@@ -305,5 +377,6 @@ test('浏览器：中台不可达自动退避重连，持续连不上进重连�
   await page.locator('#reconnect-now').click();
   await page.waitForFunction(() => document.getElementById('reconnect-panel').hidden && document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
   assert.equal(await page.evaluate(() => document.getElementById('app-main').dataset.activeTab), 'sessions');
+  assert.equal(await page.evaluate(() => window.__onlineDispatches), 2, '「立即重试」恢复同样让各页重取数据，且不重复派发');
   assert.deepEqual(errors, []);
 });

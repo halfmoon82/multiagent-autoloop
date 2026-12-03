@@ -7,15 +7,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installFakeDom, byClass, byAttr, textOf, walk } from './mobile-dag-ring-fake-dom.test.mjs';
+import { installFakeDom, byClass, byAttr, textOf, walk, makeNode } from './mobile-dag-ring-fake-dom.test.mjs';
 
 installFakeDom();
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const webViews = await import('../public/views.mjs');
+const { formatTime } = await import('../public/format.mjs');
 const webDag = await import('../public/dag-views.mjs');
 const webArchive = await import('../public/archive-view.mjs');
 const core = await import('../mobile/app/www/pages/core.mjs');
 const ring = await import('../mobile/src/features/dag-ring/index.mjs');
+const webStatus = await import('../public/status-sections.mjs');
+const mobileFilter = await import('../mobile/src/features/project-filter/index.mjs');
 const { buildOverview } = await import('../mobile/src/core/index.mjs');
 const { mobileDagSummaries } = await import('../src/dag-service.mjs');
 
@@ -121,6 +124,9 @@ const ringFacts = el => ({
   labels: byClass(el, 'ring-label').map(textOf),
   colors: byClass(el, 'ring-seg').map(s => s.attrs.stroke),
   pointers: byClass(el, 'ring-pointer').length,
+  // 扇区分隔线：同一波次内虚线（node）、波次之间实线（wave），与网页 progress-view 同口径。
+  dividers: byClass(el, 'ring-divider').map(l => ['wave', 'node'].find(c => String(l.attrs.class || '').split(/\s+/).includes(c)) || ''),
+  dividerCoords: byClass(el, 'ring-divider').map(l => ['x1', 'y1', 'x2', 'y2'].map(k => String(l.attrs[k]))),
   selected: byClass(el, 'ring-seg').filter(s => String(s.attrs.class).includes('selected')).map(s => s.attrs['data-ring-node'] ?? s.dataset?.ringNode),
 });
 const webPercent = el => textOf(byClass(el, 'overview-ring-center')[0]);
@@ -195,6 +201,10 @@ test('并行 DAG：扇区/标签/百分比/副标题/用量与网页 renderDagOv
   assert.deepEqual(m.labels, w.labels);
   assert.deepEqual(m.colors, w.colors, '颜色 = 波次 · 深浅 = 完成度');
   assert.equal(m.pointers, w.pointers);
+  // D-01 复审拦截项（integration-review 返工 2026-12-03）：App 环补扇区分隔线，与网页同画。
+  assert.ok(w.dividers.length > 0, '网页版本身画分隔线，本断言守的是 App 补齐而非双方都不画');
+  assert.deepEqual(m.dividers, w.dividers, '分隔线条数与 node/wave 类别与网页一致：同波次虚线、跨波次实线');
+  assert.deepEqual(m.dividerCoords, w.dividerCoords, '分隔线端点几何与网页一致');
   assert.equal(mobilePercent(el), webPercent(web));
   assert.equal(card.subtitle, textOf(byClass(web, 'subtle')[0]));
   assert.equal(card.usageText, textOf(byClass(web, 'dag-usage')[0]));
@@ -289,7 +299,7 @@ test('节点详情渲染失败就地重试，不拖垮整张卡', () => {
   assert.match(textOf(panel), /恢复后的摘要/);
 });
 
-test('源码守门：环画法与网页同参数，标签截断不越扇区；无节点分隔线；不拼接 HTML', () => {
+test('源码守门：环画法与网页同参数，标签截断不越扇区；扇区分隔线与网页同画；不拼接 HTML', () => {
   const src = readFileSync(path.join(ROOT, 'mobile', 'app', 'www', 'pages', 'core.mjs'), 'utf8');
   const web = readFileSync(path.join(ROOT, 'public', 'progress-view.mjs'), 'utf8');
   for (const name of ['RING_SIZE', 'RING_RADIUS', 'RING_STROKE', 'RING_BULGE', 'RING_INNER_STROKE', 'RING_INNER_GAP']) {
@@ -297,10 +307,162 @@ test('源码守门：环画法与网页同参数，标签截断不越扇区；�
     const pattern = new RegExp(`const ${name} = (\\d+);`);
     assert.equal(value.call(null, pattern), (pattern.exec(src) || [])[1], `${name} 与网页一致`);
   }
-  assert.doesNotMatch(src, /ring-divider/, '设计稿 v3：扇区光滑相接，不画节点分隔线');
+  // D-01（integration-review 复审 2026-12-03）：按对齐三原则「渲染以网页为准」，App 补扇区分隔线
+  // （同波次虚线 node、跨波次实线 wave），旧「光滑相接」反断言随 parity 决策反转，不再无决策豁免。
+  assert.match(src, /ring-divider/, 'App 环必须画扇区分隔线，与网页 progress-view 同口径');
+  for (const kind of ['node', 'wave']) assert.match(src, new RegExp(`ring-divider ${kind}`), `分隔线保留 ${kind} 类别`);
   assert.ok(!/innerHTML|insertAdjacentHTML/.test(src));
   const viewModel = readFileSync(path.join(ROOT, 'mobile', 'src', 'features', 'dag-ring', 'progress.mjs'), 'utf8')
     + readFileSync(path.join(ROOT, 'mobile', 'src', 'features', 'dag-ring', 'usage.mjs'), 'utf8');
   assert.ok(!/from\s+['"]node:/.test(viewModel), '视图模型可直接作为浏览器模块加载');
   assert.ok(!/\bdocument\.|\bwindow\./.test(viewModel.replace(/\/\/.*$/gm, '')));
+});
+
+// ---------------------------------------------------------------------------
+// parity-overview（n10，2026-12-02 主人定：以网页端为准）：总览区块顺序与取值双端一致。
+// 网页 public/index.html：#summary（四类计数）→ 项目任务进度 → 四类概览（各最近 5 条）→ 接下来的复查。
+// App 独有区块（今日用量、最近动态）按保护清单留在基准四段之后，不打断基准顺序。
+// ---------------------------------------------------------------------------
+test('总览区块顺序：四类计数 → 项目任务进度 → 四类概览 → 接下来待复查，App 独有区块置末尾', () => {
+  const host = makeNode('section');
+  core.mountOverviewSections(host);
+  const sections = byAttr(host, 'data-core-section').map(el => el.getAttribute('data-core-section'));
+  assert.deepEqual(sections, ['counters', 'projects', 'metrics', 'review', 'usage', 'activity'],
+    '基准四段顺序与网页一致，今日用量/最近动态在待复查之后');
+});
+
+test('四类计数取 /api/state.totals（Hub 聚合），第 4 格与待调度处理面板同源同值', () => {
+  const groups = [
+    { id: 'running', label: '正在运行', count: 1 },
+    { id: 'retrying', label: '等待重试', count: 1 },
+    { id: 'doneToday', label: '今日完成', count: 2 },
+    { id: 'attention', label: '待调度处理', count: 3 },
+  ];
+  // 网页 formatState 公式：运行=totals.running；等待重试=queued+retrying；今日完成=totals.doneToday。
+  const counters = core.overviewCounters({ totals: { running: 9, queued: 2, retrying: 1, doneToday: 4 } }, groups);
+  assert.deepEqual(counters.map(item => [item.id, item.label, item.count]), [
+    ['running', '正在运行', 9], ['retrying', '等待重试', 3], ['doneToday', '今日完成', 4], ['attention', '待调度处理', 3],
+  ]);
+  // 第 4 格不取 totals.unknown，与下方「待调度处理」面板同值，计数与条目对得上。
+  assert.equal(counters[3].count, groups[3].count);
+  // 缺 totals（老 Hub/局部响应）时如实回落面板计数，不写死 0。
+  assert.deepEqual(core.overviewCounters({}, groups).map(item => item.count), [1, 1, 2, 3]);
+  assert.deepEqual(core.overviewCounters(null, groups).map(item => item.count), [1, 1, 2, 3]);
+});
+
+test('总览渲染：计数、四类概览各带最近 5 条、待复查同字段与空态（无定时器不隐藏区块）', () => {
+  const host = makeNode('section');
+  const refs = core.mountOverviewSections(host);
+  const page = {
+    ready: true,
+    error: null,
+    usage: '费用 $1.20 · Token 3.4k',
+    metrics: { empty: false, items: [
+      { id: 'running', label: '正在运行', count: 2, titles: ['任务甲', '任务乙'] },
+      { id: 'retrying', label: '等待重试', count: 0, titles: [], emptyReason: '没有等待重试的任务。' },
+      { id: 'doneToday', label: '今日完成', count: 0, titles: [], emptyReason: '今天还没有完成任务。' },
+      { id: 'attention', label: '待调度处理', count: 1, titles: ['失联任务'], emptyReason: '没有等待调度处理的事。' },
+    ] },
+    activity: { empty: true, reason: '暂无最近动态' },
+  };
+  const dueAt = '2026-12-02T21:30:00+08:00';
+  core.renderOverviewSections(refs, page, {
+    state: {
+      totals: { running: 5, queued: 1, retrying: 1, doneToday: 2 },
+      timers: [{ rule: '控制台巡检', about: '半小时后复查', at: dueAt }],
+    },
+  });
+  // 计数瓦片：数字来自 totals，标签四类。
+  assert.deepEqual(byAttr(refs.counters, 'data-metric').map(el => textOf(el)), [
+    '5 · 正在运行', '2 · 等待重试', '2 · 今日完成', '1 · 待调度处理',
+  ]);
+  // 四类概览：四组、组内有最近 5 条标题、空组如实空态。
+  const groupBoxes = byAttr(refs.metrics, 'data-metric');
+  assert.equal(groupBoxes.length, 4);
+  assert.match(textOf(groupBoxes[0]), /正在运行[\s\S]*最近 5 条[\s\S]*任务甲[\s\S]*任务乙/);
+  assert.match(textOf(groupBoxes[1]), /没有等待重试的任务。/);
+  assert.match(textOf(groupBoxes[3]), /调度方按契约自行处理，不升级给您/);
+  // 待复查：规则名 / 事项 / 到期时间，与网页 renderTimers 同字段。
+  assert.match(textOf(refs.review), /控制台巡检/);
+  assert.match(textOf(refs.review), /半小时后复查/);
+  // 与网页 formatTime 同格式：同输入直接对比网页格式化结果，避免写死时区——
+  // 两端都按运行环境时区渲染，CI（UTC）与本地（UTC+8）都必须相等。
+  assert.ok(textOf(refs.review).includes(`· ${formatTime(dueAt)}`),
+    `待复查到期时间应与网页 formatTime 一致：期望「${formatTime(dueAt)}」，实际「${textOf(refs.review)}」`);
+  assert.doesNotMatch(textOf(refs.review), /没有等待到期的复查/);
+  // 无定时器：区块仍在原位置、如实空态，不隐藏。
+  core.renderOverviewSections(refs, page, { state: { totals: {}, timers: [] } });
+  assert.ok(byAttr(host, 'data-core-section').some(el => el.getAttribute('data-core-section') === 'review'), '待复查区块保留');
+  assert.equal(textOf(refs.review), '没有等待到期的复查。');
+});
+
+// g1a3 返工（审阅 P1）：选了项目筛选后，四类计数前三格必须是该项目的数字。
+// 网页 public/app.mjs 用 scopedTotals 按所选项目的规则行重算 totals；App 曾把全局 totals 原样带进
+// 筛选后的快照，导致同屏「计数是全局、面板和四类概览是该项目」。
+test('项目筛选下四类计数按所选项目汇总，与网页 scopedTotals 同值', () => {
+  const fullState = {
+    ...STATE,
+    totals: { running: 9, queued: 2, retrying: 1, doneToday: 4 },
+    lines: [
+      { name: 'health串行推进', totals: { running: 2, queued: 0, retrying: 0, doneToday: 1 } },
+      { name: '控制台 · DAG 开发', totals: { running: 1, queued: 1, retrying: 1, doneToday: 3 } },
+    ],
+  };
+  const snapshot = mobileSnapshot({ state: fullState });
+  const groups = [{ id: 'attention', label: '待调度处理', count: 2 }];
+  const consoleFilter = { isAll: false, selectedId: '/work/console', selectedLabel: 'console' };
+  const scoped = core.filterSnapshotByProject(snapshot, consoleFilter, mobileFilter);
+  // 网页同输入：scopedTotals 只聚合所选项目的规则行 totals。
+  const webTotals = webStatus.scopedTotals(fullState, RULES, '/work/console');
+  assert.deepEqual(scoped.state.totals, webTotals, '筛选后的 totals 必须与网页 scopedTotals 逐字段相等');
+  assert.deepEqual(scoped.state.lines.map(line => line.name), ['控制台 · DAG 开发']);
+  // 前三格 = 网页 formatState 公式（运行 / 排队+重试 / 今日完成），不是全局 9 / 3 / 4。
+  const counters = core.overviewCounters(scoped.state, groups);
+  assert.deepEqual(counters.slice(0, 3).map(item => item.count), [
+    webTotals.running, webTotals.queued + webTotals.retrying, webTotals.doneToday,
+  ]);
+  assert.deepEqual(counters.slice(0, 3).map(item => item.count), [1, 2, 3]);
+  // 第 4 格仍是筛选后的「待调度处理」面板计数，与下方同名面板同源。
+  assert.equal(counters[3].count, 2);
+  // 另一项目与「筛到没有数据的项目」也只能取该项目行的汇总（网页同口径：空行汇总为 0）。
+  const health = core.filterSnapshotByProject(snapshot, { isAll: false, selectedId: '/work/health-service-core', selectedLabel: 'health-service-core' }, mobileFilter);
+  assert.deepEqual(health.state.totals, webStatus.scopedTotals(fullState, RULES, '/work/health-service-core'));
+  const none = core.filterSnapshotByProject(snapshot, { isAll: false, selectedId: '/work/missing', selectedLabel: 'missing' }, mobileFilter);
+  assert.deepEqual(none.state.totals, webStatus.scopedTotals(fullState, RULES, '/work/missing'));
+});
+
+test('总览计数区块渲染筛选后的数字，且页面模型与计数用同一份快照（接线锁死）', () => {
+  const fullState = {
+    ...STATE,
+    totals: { running: 9, queued: 2, retrying: 1, doneToday: 4 },
+    lines: [
+      { name: 'health串行推进', totals: { running: 2, queued: 0, retrying: 0, doneToday: 1 } },
+      { name: '控制台 · DAG 开发', totals: { running: 1, queued: 1, retrying: 1, doneToday: 3 } },
+    ],
+    timers: [
+      { rule: 'health串行推进', about: '健康项目复查', at: '2026-12-03T09:00:00+08:00' },
+      { rule: '控制台 · DAG 开发', about: '控制台复查', at: '2026-12-03T10:00:00+08:00' },
+    ],
+  };
+  const scoped = core.filterSnapshotByProject(
+    mobileSnapshot({ state: fullState }),
+    { isAll: false, selectedId: '/work/console', selectedLabel: 'console' },
+    mobileFilter,
+  );
+  const host = makeNode('section');
+  const refs = core.mountOverviewSections(host);
+  core.renderOverviewSections(refs, {
+    ready: true, usage: '费用 $0.62', metrics: { items: [] }, activity: { empty: true, reason: '暂无最近动态' },
+  }, scoped);
+  assert.deepEqual(byAttr(refs.counters, 'data-metric').map(el => textOf(el)), [
+    '1 · 正在运行', '2 · 等待重试', '3 · 今日完成', '0 · 待调度处理',
+  ]);
+  // 待复查同样只认筛选后的快照：只显示所选项目的定时器（与网页 timersForProject 同口径）。
+  assert.match(textOf(refs.review), /控制台复查/);
+  assert.doesNotMatch(textOf(refs.review), /健康项目复查/);
+  // 计数区块只认传入的快照：若接线退回全局快照，会渲染 9 / 3 / 4，与本条断言冲突。
+  const src = readFileSync(path.join(ROOT, 'mobile', 'app', 'www', 'pages', 'core.mjs'), 'utf8');
+  assert.match(src, /const snapshot = filteredSnapshot\(\);\s*\n\s*const pages = coreModel\.buildPages\(snapshot,/,
+    '页面模型必须用已筛选快照构建');
+  assert.match(src, /renderOverview\(pages\.overview, snapshot\)/, '计数区块必须收到同一份已筛选快照');
 });
