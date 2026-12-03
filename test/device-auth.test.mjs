@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createDeviceStore, DeviceAuthError, BINDING_TTL_MS } from '../src/device-auth.mjs';
 import { createConsoleServer } from '../src/server.mjs';
-import { encodeQr, decodeQr } from '../public/qr.mjs';
+import { encodeQr } from '../public/qr.mjs';
+import { decodeQrMatrix } from './qr-helpers.mjs';
 import { listen, close } from './helpers.mjs';
 
 function fixture(t) {
@@ -46,15 +47,14 @@ test('createBinding 生成一次性二维码令牌并按 TTL 过期，令牌本�
 
 test('一次性二维码是真实可解码的 QR：编码 qrPayload 后解码结果逐字一致，且含三个定位角', t => {
   const { store } = makeStore(t);
-  const qr = store.createBinding();
+  const qr = store.createBinding('admin', { origin: 'https://console.example.com' });
   const { modules, size } = encodeQr(qr.qrPayload);
   assert.equal(modules.length, size, '矩阵为方阵');
   assert.ok(modules.every(row => row.length === size), '每行长度等于版本尺寸');
   assert.equal(modules[0][0], true, '左上定位角');
   assert.equal(modules[0][size - 1], true, '右上定位角');
   assert.equal(modules[size - 1][0], true, '左下定位角');
-  assert.equal(decodeQr(modules), qr.qrPayload, '解码渲染的二维码必须等于 qrPayload');
-  assert.ok(decodeQr(modules).includes(qr.token), '二维码内容携带一次性令牌，手机扫码可完成绑定');
+  assert.equal(decodeQrMatrix(modules), qr.qrPayload, '独立解码渲染的二维码必须等于 qrPayload');
 });
 
 test('绑定成功后二维码作废：重复使用、过期、未知令牌都给出可读错误', t => {
@@ -192,7 +192,55 @@ test('GET /qr.mjs 由静态白名单提供，页面能加载真实二维码模�
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /text\/javascript/);
     assert.match(await response.text(), /export function encodeQr/);
+    const vendor = await fetch(`${url}/vendor/qrcode-generator.mjs`);
+    assert.equal(vendor.status, 200);
+    assert.match(vendor.headers.get('content-type'), /text\/javascript/);
+    assert.match(await vendor.text(), /export default qrcode/);
+    for (const name of ['THIRD_PARTY.md', 'qrcode-generator.LICENSE', 'other.mjs']) {
+      assert.equal((await fetch(`${url}/vendor/${name}`)).status, 404);
+    }
   } finally { await close(server); }
+});
+
+test('本地管理页生成绑定码优先 publicHost；无配置使用已校验本地 origin，忽略调用方 URL/forwarded-host', async t => {
+  for (const publicHost of ['console.example.com', null]) {
+    const { root } = fixture(t);
+    const server = createConsoleServer({ ...base, root, publicHost });
+    const url = await listen(server);
+    try {
+      const response = await fetch(`${url}/api/devices/bindings`, {
+        method: 'POST', headers: { ...writeHeaders(), origin: url, 'x-forwarded-host': 'attacker.invalid' },
+        body: JSON.stringify({ origin: 'https://attacker.invalid', url: 'https://attacker.invalid' }),
+      });
+      assert.equal(response.status, 201);
+      const qr = await response.json();
+      assert.equal(qr.qrPayload, `${publicHost ? `https://${publicHost}` : url}/mobile/#bind=${qr.token}`);
+      const payload = new URL(qr.qrPayload);
+      assert.equal(payload.search, '');
+      assert.equal(payload.hash, `#bind=${qr.token}`);
+    } finally { await close(server); }
+  }
+});
+
+test('长 origin 的自包含码可由独立 jsQR 解码，持久化与审计不存明文 token', async t => {
+  const { decodeQrMatrix } = await import('./qr-helpers.mjs');
+  const { store, file } = makeStore(t);
+  const origin = `https://${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.example.com:8443`;
+  const qr = store.createBinding('admin', { origin });
+  assert.equal(qr.qrPayload, `${origin}/mobile/#bind=${qr.token}`);
+  const matrix = encodeQr(qr.qrPayload);
+  assert.ok(matrix.size > 37, '自动增长至版本 5 以上');
+  assert.equal(decodeQrMatrix(matrix.modules), qr.qrPayload);
+  assert.equal(readFileSync(file, 'utf8').includes(qr.token), false);
+  assert.equal(JSON.stringify(store.listAudit()).includes(qr.token), false);
+});
+
+test('纯模块只接受明确安全 origin，非法地址不创建绑定或写审计', t => {
+  const { store } = makeStore(t);
+  for (const origin of ['http://remote.example.com', 'https://user@console.example.com', 'https://console.example.com/nested', 'https://console.example.com?x=1', 'javascript:alert(1)']) {
+    assert.throws(() => store.createBinding('admin', { origin }), e => e.code === 'INVALID_ORIGIN');
+  }
+  assert.deepEqual(store.listAudit(), []);
 });
 
 test('设备 API 写操作沿用现有安全校验，走通二维码→绑定→解除全链路', async t => {
