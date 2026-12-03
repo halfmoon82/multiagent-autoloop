@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
 import { loadConsoleConfig } from '../src/config.mjs';
@@ -37,8 +37,9 @@ test('名称校验：只接受 kebab-case', () => {
   for (const bad of ['', 'My-Tool', 'a_b', 'a b', '-a', 'a-', 'a--b', '../x', 'a/b', '.hidden', 'x'.repeat(101), null, 5]) assert.equal(isProjectName(bad), false, String(bad));
 });
 
-test('默认根目录是 /Volumes/Storage/Projects，预览给出路径与远端地址', () => {
-  assert.equal(DEFAULT_PROJECTS_ROOT, '/Volumes/Storage/Projects');
+test('默认根目录取当前用户主目录下的 Projects，不写死开发机路径，预览给出路径', () => {
+  assert.equal(DEFAULT_PROJECTS_ROOT, path.join(homedir(), 'Projects'));
+  assert.ok(!DEFAULT_PROJECTS_ROOT.startsWith('/Volumes/'));
   const preview = previewProject({ name: 'my-tool', root: '/tmp/x' });
   assert.equal(preview.path, '/tmp/x/my-tool');
 });
