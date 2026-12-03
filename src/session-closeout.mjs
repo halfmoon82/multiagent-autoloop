@@ -16,9 +16,10 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { defaultGit } from './git-safe.mjs';
 import { LEDGER_RELATIVE_PATH, readLedger } from './fix-ledger.mjs';
+import { detectStall } from './closeout-stall.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -152,8 +153,31 @@ async function isGitRepo(git, cwd) {
 export async function repoScope({ cwd, git = defaultGit } = {}) {
   try {
     const dir = (await git(cwd, ['rev-parse', '--git-common-dir'])).trim();
-    return dir ? `repo:${path.resolve(cwd, dir)}` : null;
+    if (!dir) return null;
+    const abs = path.resolve(cwd, dir);
+    // 软链/大小写不同的路径指向同一仓库时必须得到同一归属，否则同一欠账会被各会话各催一次。
+    try { return `repo:${realpathSync(abs)}`; } catch { return `repo:${abs}`; }
   } catch { return null; }
+}
+
+// 默认分支的远端跟踪引用：只认 origin/main、origin/master。
+const defaultRemoteRef = remotes => ['origin/main', 'origin/master'].find(ref => remotes.has(ref)) || '';
+
+/**
+ * 领先上游的提交是否真有「没发布出去的内容」。以下两种不算欠账（取不到证据时按有内容处理，宁可多问）：
+ * - 分支头已是默认分支的祖先：这些提交早就在 main 里了，只是同名远端分支旧；
+ * - 相对与上游的分叉点没有任何文件差异：提交与回滚相互抵消，推送没有意义。
+ */
+async function hasUnpublishedContent({ cwd, git, branch, upstream, remotes }) {
+  const main = defaultRemoteRef(remotes);
+  if (main) {
+    try { await git(cwd, ['merge-base', '--is-ancestor', branch, main]); return false; } catch { /* 退出码 1 = 不是祖先，继续核查 */ }
+  }
+  try {
+    const base = (await git(cwd, ['merge-base', upstream, branch])).trim();
+    if (base && !(await git(cwd, ['diff', '--name-only', base, branch])).trim()) return false;
+  } catch { /* 取不到分叉点：按有内容处理 */ }
+  return true;
 }
 
 /**
@@ -178,6 +202,7 @@ export async function checkUnpushedCommits({ cwd, git = defaultGit, mergedPrs = 
     let ahead;
     try { ahead = Number((await git(cwd, ['rev-list', '--count', `${upstream}..${branch}`])).trim()); } catch { continue; } // 上游已删等：跳过
     if (!Number.isInteger(ahead) || ahead <= 0) continue;
+    if (!await hasUnpublishedContent({ cwd, git, branch, upstream, remotes })) continue;
     const [head, ...subject] = (await git(cwd, ['log', '-1', '--format=%H %s', branch])).trim().split(' ');
     items.push({
       kind: 'unpushed', key: `${branch}:${head}`,
@@ -213,14 +238,36 @@ export async function checkMergedWorktrees({ cwd, git = defaultGit, mergedPrs = 
   return items;
 }
 
-// 台账宽松读取：能解析成对象的行都算（格式校验没过的行也写明了 PR，丢掉它会误报缺条目）。
+// 台账宽松解析：能解析成对象的行都算（格式校验没过的行也写明了 PR，丢掉它会误报缺条目）。
+function parseLedgerLoose(text) {
+  return String(text ?? '').split('\n').flatMap(raw => {
+    if (!raw.trim()) return [];
+    try { const parsed = JSON.parse(raw); return parsed && typeof parsed === 'object' ? [parsed] : []; } catch { return []; }
+  });
+}
+
 function readLedgerLoose(cwd) {
-  try {
-    return readFileSync(path.join(cwd, LEDGER_RELATIVE_PATH), 'utf8').split('\n').flatMap(raw => {
-      if (!raw.trim()) return [];
-      try { const parsed = JSON.parse(raw); return parsed && typeof parsed === 'object' ? [parsed] : []; } catch { return []; }
-    });
-  } catch { return []; }
+  try { return parseLedgerLoose(readFileSync(path.join(cwd, LEDGER_RELATIVE_PATH), 'utf8')); } catch { return []; }
+}
+
+/**
+ * 台账以 origin/main 为准：合并发生在远端，会话所在的本地主检出常常落后几个到十几个提交（实测落后 7–14 个），
+ * 按本地文件判断会把已登记的 PR 报成缺条目。读不到 origin/main（没有远端、没有该文件）时返回 null，调用方退回本地文件。
+ */
+export async function readRemoteLedgerEntries({ cwd, git = defaultGit } = {}) {
+  for (const ref of ['origin/main', 'origin/master']) {
+    try { return parseLedgerLoose(await git(cwd, ['show', `${ref}:${LEDGER_RELATIVE_PATH}`])); } catch { /* 下一个候选 */ }
+  }
+  return null;
+}
+
+/** 补登 PR 还开着：台账改动已在路上、只是没合并。改动含台账文件且标题/分支/正文提到该 PR 号才算。 */
+export function pendingLedgerPrFor(number, openPrs = []) {
+  const re = new RegExp(`(?<!\\d)${number}(?!\\d)`);
+  return (openPrs || []).find(pr => {
+    const files = Array.isArray(pr?.files) ? pr.files.map(file => (typeof file === 'string' ? file : file?.path)) : [];
+    return files.includes(LEDGER_RELATIVE_PATH) && re.test(`${pr.title ?? ''} ${pr.headRefName ?? ''} ${pr.body ?? ''}`);
+  }) || null;
 }
 
 function ledgerCovers(entry, number) {
@@ -239,10 +286,10 @@ function isLedgerOnlyPr(pr) {
 }
 
 /** ③ 台账缺条目：since 之后合并的 PR 在 docs/fix-ledger.jsonl 里找不到对应条目。项目没有台账文件则不查。 */
-export function checkLedgerGaps({ cwd, mergedPrs = [], since = null } = {}) {
+export function checkLedgerGaps({ cwd, mergedPrs = [], since = null, entries: remoteEntries = null, openPrs = [] } = {}) {
   if (!cwd) return [];
-  if (readLedger(cwd).missing) return [];
-  const entries = readLedgerLoose(cwd);
+  if (!remoteEntries && readLedger(cwd).missing) return [];
+  const entries = remoteEntries || readLedgerLoose(cwd);
   const sinceMs = since ? Date.parse(since) : NaN;
   const items = [];
   for (const pr of mergedPrs || []) {
@@ -251,6 +298,7 @@ export function checkLedgerGaps({ cwd, mergedPrs = [], since = null } = {}) {
     if (Number.isFinite(sinceMs) && !(Date.parse(pr.mergedAt) >= sinceMs)) continue;
     if (isLedgerOnlyPr(pr)) continue;
     if (entries.some(entry => ledgerCovers(entry, number))) continue;
+    if (pendingLedgerPrFor(number, openPrs)) continue; // 补登 PR 已开、等合并：不再催，合并后仍缺才算
     items.push({ kind: 'ledger', key: `pr-${number}`, evidence: clip(`PR #${number}「${pr.title ?? ''}」已合并，docs/fix-ledger.jsonl 无对应条目`, MAX_EVIDENCE_CHARS) });
   }
   return items;
@@ -259,9 +307,21 @@ export function checkLedgerGaps({ cwd, mergedPrs = [], since = null } = {}) {
 /** ④ 到期 followup：登记格式第二期定，本期只留接口。实现返回 [{ kind:'followup', key, evidence }]。 */
 export async function checkFollowups() { return []; }
 
+/** 把 origin/main 拉到最新再判断（只拉主干，不动工作区）。成功返回 true；离线、没有远端等失败返回 false，调用方据此不拿旧数据升级。 */
+export async function refreshOriginMain({ cwd, git = defaultGit } = {}) {
+  try { await git(cwd, ['fetch', '--quiet', 'origin', 'main']); return true; } catch { return false; }
+}
+
 /** 默认取 merged PR：gh 在项目目录下列最近合并的 PR。gh 不可用时抛错，由调用方记错误。 */
 export async function listMergedPrsWithGh(cwd, { limit = 30 } = {}) {
   const { stdout } = await execFileAsync('gh', ['pr', 'list', '--state', 'merged', '--limit', String(limit), '--json', 'number,title,headRefName,mergedAt,files'], { cwd, timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
+  const list = JSON.parse(stdout || '[]');
+  return Array.isArray(list) ? list : [];
+}
+
+/** 取开着的 PR（含改动文件与正文），用来识别「补登 PR 已开未合并」。gh 不可用时抛错，调用方按空处理。 */
+export async function listOpenPrsWithGh(cwd, { limit = 50 } = {}) {
+  const { stdout } = await execFileAsync('gh', ['pr', 'list', '--state', 'open', '--limit', String(limit), '--json', 'number,title,headRefName,body,files'], { cwd, timeout: 30000, maxBuffer: 8 * 1024 * 1024 });
   const list = JSON.parse(stdout || '[]');
   return Array.isArray(list) ? list : [];
 }
@@ -271,6 +331,7 @@ const NEXT_STEP = {
   worktree: '回收 worktree：已合并分支的 worktree 用 git worktree remove <路径> 回收，必要时删本地分支',
   ledger: '补台账：给已合并 PR 补 docs/fix-ledger.jsonl 条目；不需要登记的说明原因',
   followup: '兑现到期的 followup，或说明改期原因',
+  stall: '继续执行你上一条回复里承诺的下一步（本链路纯文本回复会结束回合，必须以工具调用继续）；确实在等事件就写明等什么、靠什么被唤醒；需要主人决定的写出待决项',
 };
 
 /**
@@ -279,8 +340,11 @@ const NEXT_STEP = {
  */
 export function buildCloseoutMessage(session, items, { nudge = 1 } = {}) {
   const list = Array.isArray(items) ? items : [];
+  const stallOnly = list.length > 0 && list.every(item => item.kind === 'stall');
   const head = [
-    `${CLOSEOUT_MARKER}本会话刚结束一轮，收口巡检在所在项目（${String(session?.project ?? '')}）的机器痕迹里发现 ${list.length} 项未收口（仓库级事项每项只提醒一次，不一定都是本会话留下的）${nudge > 1 ? `；这是第 ${nudge} 次提醒，仍未处理会升级主人卡片` : ''}：`,
+    stallOnly
+      ? `${CLOSEOUT_MARKER}本会话上一条回复以「接下来要做」的承诺结尾，但之后没有任何动作，回合已经结束：`
+      : `${CLOSEOUT_MARKER}本会话刚结束一轮，收口巡检在所在项目（${String(session?.project ?? '')}）的机器痕迹里发现 ${list.length} 项未收口（仓库级事项每项只提醒一次，不一定都是本会话留下的）${nudge > 1 ? `；这是第 ${nudge} 次提醒，仍未处理会升级主人卡片` : ''}：`,
   ];
   const kinds = [...new Set(list.map(item => item.kind))];
   const tail = [
@@ -351,7 +415,7 @@ function writeState(file, state) {
  */
 export function createSessionCloseoutScanner({
   root, listSessions, sendMessage, postEvent, now = () => Date.now(), log = console.log,
-  git = defaultGit, listMergedPrs = listMergedPrsWithGh, checkDueFollowups = checkFollowups, collectItems = null,
+  git = defaultGit, listMergedPrs = listMergedPrsWithGh, listOpenPrs = listOpenPrsWithGh, checkDueFollowups = checkFollowups, collectItems = null,
 } = {}) {
   if (!root) throw new Error('收口巡检需要运行目录');
   const nudges = createNudgeStore({ file: path.join(root, NUDGE_FILE) });
@@ -368,12 +432,20 @@ export function createSessionCloseoutScanner({
     const repo = await isGitRepo(git, cwd);
     if (repo) {
       const scope = await repoScope({ cwd, git });
-      const scoped = fn => async () => (await fn()).map(item => (scope ? { ...item, scope } : item));
+      // 判断前先把 origin/main 拉新：本地主检出常落后许多提交，拿旧数据催办或升级会冤枉会话。拉不到的事项标 verified:false，不升级。
+      const fresh = await refreshOriginMain({ cwd, git });
+      const scoped = fn => async () => (await fn()).map(item => ({ ...item, ...(scope ? { scope } : {}), verified: fresh }));
       // merged PR 取不到时未推送核查照常跑（只是少了已合并排除）。
       const prsOrEmpty = async () => { try { return await mergedPrs(); } catch { return []; } };
       await attempt('未推送提交', scoped(async () => checkUnpushedCommits({ cwd, git, mergedPrs: await prsOrEmpty() })));
       await attempt('残留 worktree', scoped(async () => checkMergedWorktrees({ cwd, git, mergedPrs: await mergedPrs() })));
-      await attempt('台账', scoped(async () => checkLedgerGaps({ cwd, mergedPrs: await mergedPrs(), since: session.createdAt })));
+      await attempt('台账', scoped(async () => {
+        const prs = await mergedPrs();
+        const entries = await readRemoteLedgerEntries({ cwd, git });
+        let openPrs = [];
+        try { openPrs = await listOpenPrs(cwd); } catch { /* 取不到按没有补登 PR 处理，宁可多问 */ }
+        return checkLedgerGaps({ cwd, mergedPrs: prs, since: session.createdAt, entries, openPrs });
+      }));
     }
     await attempt('followup', () => checkDueFollowups(session));
     return items;
@@ -385,18 +457,35 @@ export function createSessionCloseoutScanner({
     try {
       const at = now();
       nudges.prune(at);
-      const tracked = trackSessionTransitions(await listSessions(), readState(stateFile), at);
+      const listed = await listSessions();
+      const tracked = trackSessionTransitions(listed, readState(stateFile), at);
       writeState(stateFile, tracked.state);
-      for (const session of tracked.due) {
+      // 太监检测不受 CHECK_WINDOW 限制（「等通知」型停摆要空闲超过 30 分钟才判定）：对所有在册会话单独核查一遍。
+      const dueIds = new Set(tracked.due.map(item => item.id));
+      const stallOnly = (Array.isArray(listed) ? listed : []).filter(item => item?.id && !dueIds.has(item.id));
+      const stallOf = session => {
+        try { return detectStall(session, { now: at, idleSince: tracked.state.sessions?.[session.id]?.idleSince ?? null }); }
+        catch (error) { result.errors.push(`${session.id}：太监检测失败：${error.message}`); return null; }
+      };
+      for (const session of [...tracked.due, ...stallOnly]) {
+        const stall = stallOf(session);
+        if (!dueIds.has(session.id) && !stall) continue;
         result.checked.push(session.id);
-        let items;
-        try { items = await collect(session, { errors: result.errors }); }
-        catch (error) { result.errors.push(`${session.id}：核查失败：${error.message}`); continue; }
+        let items = [];
+        if (dueIds.has(session.id)) {
+          try { items = await collect(session, { errors: result.errors }); }
+          catch (error) { result.errors.push(`${session.id}：核查失败：${error.message}`); if (!stall) continue; items = []; }
+        }
+        if (stall) items = [...(items || []), stall];
         // 逐项决定：催办（未满 2 次）、升级（催满 2 次仍未收口）或跳过（间隔内/已升级）。
         const plan = (items || []).filter(item => item?.kind && item.key).flatMap(item => {
           const id = closeoutItemId(session.id, item);
           const entry = nudges.get(id);
+          // 调度会话是调度方：欠账只催 1 次，之后既不二催也不升级（工程欠账本就不该升级给主人，AGENTS.md §4.10）。
+          if ((item.once || session.kind === 'scheduling') && (Number(entry?.nudges) || 0) >= 1) return [];
           const action = decideCloseoutAction(entry, { now: at });
+          // 升级前必须是刚用 origin/main 复核过的证据；没复核成功（离线等）的事项推迟到下一轮，不拿旧数据发卡。
+          if (action === 'escalate' && item.verified === false) return [];
           return action === 'skip' ? [] : [{ id, item, action, entry }];
         });
         const toNudge = plan.filter(item => item.action === 'nudge');
