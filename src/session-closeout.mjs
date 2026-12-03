@@ -229,6 +229,15 @@ function ledgerCovers(entry, number) {
   return new RegExp(`#${number}(?!\\d)`).test(`${entry?.title ?? ''} ${entry?.summary ?? ''}`);
 }
 
+/** 补台账的 PR 自身不需要台账条目：改动全在 docs/ 下且含台账文件。文件清单缺失/读不到时不豁免（宁可多问）。 */
+function isLedgerOnlyPr(pr) {
+  const paths = Array.isArray(pr?.files)
+    ? pr.files.map(file => (typeof file === 'string' ? file : file?.path)).filter(Boolean)
+    : [];
+  if (!paths.length) return false;
+  return paths.every(rel => rel.startsWith('docs/')) && paths.some(rel => rel === LEDGER_RELATIVE_PATH);
+}
+
 /** ③ 台账缺条目：since 之后合并的 PR 在 docs/fix-ledger.jsonl 里找不到对应条目。项目没有台账文件则不查。 */
 export function checkLedgerGaps({ cwd, mergedPrs = [], since = null } = {}) {
   if (!cwd) return [];
@@ -240,6 +249,7 @@ export function checkLedgerGaps({ cwd, mergedPrs = [], since = null } = {}) {
     const number = Number(pr?.number);
     if (!Number.isSafeInteger(number) || number <= 0) continue;
     if (Number.isFinite(sinceMs) && !(Date.parse(pr.mergedAt) >= sinceMs)) continue;
+    if (isLedgerOnlyPr(pr)) continue;
     if (entries.some(entry => ledgerCovers(entry, number))) continue;
     items.push({ kind: 'ledger', key: `pr-${number}`, evidence: clip(`PR #${number}「${pr.title ?? ''}」已合并，docs/fix-ledger.jsonl 无对应条目`, MAX_EVIDENCE_CHARS) });
   }
@@ -251,7 +261,7 @@ export async function checkFollowups() { return []; }
 
 /** 默认取 merged PR：gh 在项目目录下列最近合并的 PR。gh 不可用时抛错，由调用方记错误。 */
 export async function listMergedPrsWithGh(cwd, { limit = 30 } = {}) {
-  const { stdout } = await execFileAsync('gh', ['pr', 'list', '--state', 'merged', '--limit', String(limit), '--json', 'number,title,headRefName,mergedAt'], { cwd, timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
+  const { stdout } = await execFileAsync('gh', ['pr', 'list', '--state', 'merged', '--limit', String(limit), '--json', 'number,title,headRefName,mergedAt,files'], { cwd, timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
   const list = JSON.parse(stdout || '[]');
   return Array.isArray(list) ? list : [];
 }
