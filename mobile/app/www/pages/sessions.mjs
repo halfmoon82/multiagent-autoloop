@@ -849,8 +849,12 @@ export function mount(ctx) {
 
   function renderQueuePanel(session) {
     const items = Array.isArray(session?.queue) ? session.queue : [];
+    // 正在编辑排队消息时不重建面板：详情轮询每轮都会走到这里，重建会销毁聚焦中的 textarea，
+    // 软键盘随之收起、输入内容丢失（App 端 2026-12-03 实测无法编辑）。编辑结束（失焦）后下一轮再刷新。
+    const editing = document.activeElement;
+    if (editing && editing.classList?.contains('sessions-queue-input') && queuePanel.contains(editing)) return;
     queuePanel.replaceChildren();
-    const clear = node('button', { type: 'button', className: 'sessions-queue-clear', text: '清空队列', attrs: { disabled: items.length ? '' : 'disabled' } });
+    const clear =node('button', { type: 'button', className: 'sessions-queue-clear', text: '清空队列', attrs: { disabled: items.length ? '' : 'disabled' } });
     clear.disabled = items.length === 0;
     clear.addEventListener('click', () => { void runQueueAction('clearQueued', null); });
     queuePanel.appendChild(node('div', { className: 'sessions-queue-head' }, [
