@@ -8,7 +8,7 @@ import path from 'node:path';
 import { probeAcp } from './acp-probe.mjs';
 import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
 import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, resolveExecutable, codexHasCustomProvider } from './platform-probe.mjs';
-import { readDetours, withStateLockAsync, DetourError } from './detour.mjs';
+import { readDetours, updateDetoursUnlocked, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
@@ -408,6 +408,43 @@ function buildRules(raw, settings, { dagProjects }) {
   return next;
 }
 
+// 进行中绕行与再生成规则的对账：绕行针对的是「被拦执行者当时的模型」。本次保存换掉该模型
+// （或执行者消失、再生成后的规则不再经过它）时绕行前提已不存在，随保存关闭；模型没变时把改派
+// 重放到再生成后的规则上（快照 originalTo 更新为新目标），保护不丢，核实/回归仍走 detour verify 原节奏。
+function reconcileDetours(detours, { raw, next, coordNames, at }) {
+  const closed = [];
+  const kept = [];
+  for (const detour of detours) {
+    if (detour.status !== 'detoured') continue;
+    if (!(parseTierAgent(detour.blockedAgent) || (detour.rules || []).some(rule => GENERATED_RULE.test(rule.name) || coordNames.has(rule.name)))) continue;
+    const close = (reason) => {
+      detour.status = 'reverted';
+      detour.revertedAt = at;
+      detour.history = [...(detour.history || []), { at, event: 'reverted', note: `平台分档保存：${reason}` }];
+      closed.push({ id: detour.id, reason });
+    };
+    const before = raw.agents?.[detour.blockedAgent];
+    const after = next.agents?.[detour.blockedAgent];
+    if (!before || !after || defaultModelOf(before) !== defaultModelOf(after)) { close(after ? '被拦模型已更换，绕行前提不再存在' : '被拦执行者已不存在'); continue; }
+    const updated = [];
+    let reapplied = 0;
+    for (const snapshot of detour.rules || []) {
+      const rule = next.rules.find(item => item.name === snapshot.name);
+      if (!rule) continue;
+      if (rule.to === detour.fallbackAgent) { updated.push({ name: rule.name, originalTo: snapshot.originalTo }); continue; } // 非再生成规则，改派仍在
+      if (rule.to !== detour.blockedAgent || !next.agents?.[detour.fallbackAgent]) continue; // 新派发不再经过被拦执行者，或替代执行者已不存在
+      updated.push({ name: rule.name, originalTo: rule.to });
+      rule.to = detour.fallbackAgent;
+      reapplied += 1;
+    }
+    if (!updated.length) { close('再生成后的规则不再经过被拦执行者'); continue; }
+    detour.rules = updated;
+    if (reapplied) detour.history = [...(detour.history || []), { at, event: 'reapplied', note: '平台分档保存后再生成规则，绕行改派已重放' }];
+    kept.push(detour.id);
+  }
+  return { closed, kept, changed: closed.length > 0 || kept.length > 0 };
+}
+
 function atomicWrite(file, data) {
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(temp, data, { mode: 0o600 });
@@ -425,8 +462,6 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe, fullAccessCapability });
       const settings = validate(input, platforms);
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
-      const busy = readDetours(config).find(item => item.status === 'detoured' && (parseTierAgent(item.blockedAgent) || item.rules.some(rule => GENERATED_RULE.test(rule.name) || coordNames.has(rule.name))));
-      if (busy) throw new PlatformModelsError(`有进行中的频限绕行（${busy.id}）涉及分档或调度会话规则，等它恢复后再保存`, 409);
       const nextRaw = { ...raw, agents: { ...(raw.agents || {}) } };
       if (!nextRaw.agents.antigravity && (settings.sessions.design.platform === 'antigravity' || settings.sessions.normal.platform === 'antigravity' || Object.hasOwn(settings.fullAccessByPlatform, 'antigravity') || Object.hasOwn(settings.platforms, 'antigravity') || Object.values(settings.roles).some(pair => pair.primary === 'antigravity' || pair.fallback === 'antigravity'))) {
         const worker = Object.values(nextRaw.agents).find(agent => agent.worker && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.worker;
@@ -434,9 +469,12 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
         if (virtual) nextRaw.agents.antigravity = virtual;
       }
       const next = buildRules(nextRaw, settings, { dagProjects });
+      const at = now();
+      const detours = readDetours(config);
+      const detoursBefore = JSON.parse(JSON.stringify(detours));
+      const reconciled = reconcileDetours(detours, { raw, next, coordNames, at: at.toISOString() });
       const policyDoc = readPolicyDoc(config);
       const nextPolicy = { ...policyDoc, defaults: { ...(policyDoc.defaults || {}), ...settings.roles } };
-      const at = now();
       const backup = `rules.json.bak-${stamp(at)}-platform-models`;
       const directory = path.dirname(config.rulesFile);
       const draft = path.join(directory, `.console-pm-${process.pid}-${Date.now()}.json`);
@@ -446,14 +484,17 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
         copyFileSync(config.rulesFile, path.join(directory, backup));
         renameSync(draft, config.rulesFile);
       } finally { try { unlinkSync(draft); } catch {} }
+      let detoursWritten = false;
       try {
+        if (reconciled.changed) { updateDetoursUnlocked(config, () => detours); detoursWritten = true; }
         atomicWrite(path.join(config.root, POLICY_FILE), JSON.stringify(nextPolicy, null, 2) + '\n');
         atomicWrite(settingsPath(config), JSON.stringify({ ...settings, savedAt: at.toISOString(), backup }, null, 2) + '\n');
       } catch (error) {
         copyFileSync(path.join(directory, backup), config.rulesFile); // 规则与设置不一致比不改更糟：回滚规则
+        if (detoursWritten) { try { updateDetoursUnlocked(config, () => detoursBefore); } catch {} } // 绕行登记随规则一起回滚
         throw new PlatformModelsError(`设置写入失败，规则已回滚：${error.message}`, 500);
       }
-      return { saved: true, backup, at: at.toISOString() };
+      return { saved: true, backup, at: at.toISOString(), ...(reconciled.changed ? { detours: { closed: reconciled.closed, kept: reconciled.kept } } : {}) };
     });
   } catch (error) {
     if (error instanceof DetourError) throw new PlatformModelsError(error.message, 409);
