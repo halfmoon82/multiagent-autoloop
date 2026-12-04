@@ -405,7 +405,7 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'select-session') { state.selectedSession = id; state.archivedView = ''; if (button.dataset.kind) state.sessionTab = button.dataset.kind; render(); return; }
-    if (action === 'session-attach') { document.querySelector(`input.session-attachment-input[data-id="${CSS.escape(id)}"]`)?.click(); return; }
+    if (action === 'session-attach') { openAttachmentPicker(id); return; }
     if (action === 'session-attachment-remove') {
       const split = id.lastIndexOf(':');
       const sessionId = id.slice(0, split); const index = Number(id.slice(split + 1));
@@ -691,6 +691,26 @@ async function deliverSessionMessage(localId) {
     render();
     showActionError(`发送失败：${error.message}（原文已保留，点气泡下「重试」可重发）`);
   }
+}
+// 系统文件选择器开着的几秒里，页面每秒轮询会重建会话卡片：卡片里的 <input type=file> 被换掉，
+// 用户点「打开」后 change 事件落在已脱离页面的旧控件上，附件不出现。
+// 因此点击时改用挂在 body 下、不随卡片重建的常驻控件；目标会话记在 data-id，change 处理仍按 data-id 取会话。
+function openAttachmentPicker(sessionId) {
+  const template = document.querySelector(`input.session-attachment-input[data-id="${CSS.escape(sessionId)}"]`);
+  let picker = document.getElementById('session-attachment-picker');
+  if (!picker) {
+    picker = el('input', 'session-attachment-input');
+    picker.id = 'session-attachment-picker';
+    picker.type = 'file';
+    picker.hidden = true;
+    picker.setAttribute('aria-hidden', 'true');
+    document.body.append(picker);
+  }
+  picker.multiple = true;
+  picker.accept = template?.accept || '';
+  picker.dataset.id = sessionId;
+  picker.value = '';
+  picker.click();
 }
 function readAttachment(file) {
   // 与 App composer 同协议：dataURL → dataBase64（服务端 session-attachments.mjs 为唯一校验权威）
