@@ -219,8 +219,8 @@ export function mount(ctx) {
     // 每次渲染后重放未落地的跨页跳入：数据未到时 applyPick 会保留 pendingPick，加载完成即生效。
     const render = () => { renderRings(); renderDetail(); applyPick(); };
 
-    reload = async () => {
-      banner.hidden = true;
+    reload = async ({ quiet = false } = {}) => {
+      if (!quiet) banner.hidden = true; // 自动刷新不先隐藏：持续失败时横幅不每 10 秒闪一次
       try {
         const response = await ctx.client.api('dag-runs');
         const runs = Array.isArray(response?.runs) ? response.runs : [];
@@ -229,6 +229,7 @@ export function mount(ctx) {
         });
         applyFilter();
         render();
+        banner.hidden = true;
       } catch (error) {
         bannerText.textContent = `DAG 数据读取失败：${error?.message || error || '未读取到项目 DAG 进度'}`;
         banner.hidden = false;
@@ -265,7 +266,7 @@ export function mount(ctx) {
     window.addEventListener('autoloop:tab-refresh', event => {
       const detail = event?.detail || {};
       if (detail.tab !== 'dag') return;
-      const running = reload();
+      const running = reload({ quiet: detail.source === 'auto' });
       if (typeof detail.track === 'function') detail.track(running);
     });
   }).catch(error => {

@@ -180,9 +180,33 @@ test('浏览器：会话列表停在原地时，网页端新建的会话在自�
   live.sessions.push(mk('sess-web', '网页端新建'));
   await page.waitForFunction(() => document.querySelector('#page-sessions .sessions-item[data-session-id="sess-web"]'), null, { timeout: 15000 });
 
+  // 左滑展开「关闭」后等过一个自动刷新周期：该行不得被重建（否则展开态/二次确认丢失，第二次点击会误开会话）。
+  await page.evaluate(() => {
+    const row = document.querySelector('#page-sessions [data-swipe-row="sess-a"]');
+    row.dataset.probe = 'kept';
+    row.classList.add('open');
+    row.querySelector('.sessions-close-action').dataset.confirm = '1';
+  });
+  await page.waitForTimeout(6500);
+  assert.equal(await page.evaluate(() => document.querySelector('#page-sessions [data-swipe-row="sess-a"]')?.dataset.probe), 'kept', '二次确认态期间自动刷新不得重建列表');
+  await page.evaluate(() => { document.querySelector('#page-sessions .sessions-close-action[data-confirm="1"]').dataset.confirm = '0'; });
+  live.sessions.push(mk('sess-web2', '确认态结束后出现'));
+  await page.waitForFunction(() => document.querySelector('#page-sessions .sessions-item[data-session-id="sess-web2"]'), null, { timeout: 15000 });
+
   // 当前在会话 Tab：定时期间不应去取 dag-runs（只刷新当前 Tab）。
   const before = apiHits.filter(key => key === 'dag-runs').length;
   await page.waitForTimeout(6500);
   assert.equal(apiHits.filter(key => key === 'dag-runs').length, before, '会话 Tab 的定时刷新不得去取 DAG 数据');
   assert.deepEqual(errors, []);
+});
+
+test('接线（静态）：会话列表自动刷新遇左滑展开/二次确认/手势进行中让路；项目筛选器下拉也刷新；DAG 自动刷新不闪横幅', () => {
+  const sessions = read('mobile/app/www/pages/sessions.mjs');
+  assert.match(sessions, /detail\.source === 'auto' && listInteractionBusy\(\)/);
+  assert.match(sessions, /activeRowGestures/);
+  const filter = read('mobile/app/www/pages/project-filter.mjs');
+  assert.match(filter, /autoloop:tab-refresh/);
+  assert.match(filter, /detail\.source !== 'pull'/);
+  const dag = read('mobile/app/www/pages/dag.mjs');
+  assert.match(dag, /if \(!quiet\) banner\.hidden = true/);
 });
