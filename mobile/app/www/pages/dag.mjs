@@ -261,6 +261,13 @@ export function mount(ctx) {
       observer.observe(main, { attributes: true, attributeFilter: ['hidden'] });
     }
     window.addEventListener('online', () => { void reload(); });
+    // 定时自动刷新与下拉刷新：只在当前 Tab 是 DAG 时响应。
+    window.addEventListener('autoloop:tab-refresh', event => {
+      const detail = event?.detail || {};
+      if (detail.tab !== 'dag') return;
+      const running = reload();
+      if (typeof detail.track === 'function') detail.track(running);
+    });
   }).catch(error => {
     bannerText.textContent = `DAG 页面不可用：${error?.message || error || '加载失败'}`;
     banner.hidden = false;

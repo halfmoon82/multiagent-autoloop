@@ -1986,6 +1986,14 @@ export function mount(ctx) {
   }
   ctx.hooks?.projectFilter?.onChange?.(() => { applyFilters(); });
   window.addEventListener('online', () => { void load(); });
+  // 定时自动刷新与下拉刷新：只在当前 Tab 是会话且停在列表时整页重取（详情页有自己的 1~5 秒轮询）。
+  // 自动刷新静默（失败不弹横幅，保留旧数据）；下拉是主人主动操作，失败照常提示。
+  window.addEventListener('autoloop:tab-refresh', event => {
+    const detail = event?.detail || {};
+    if (detail.tab !== 'sessions' || host.hidden || state.view !== 'list') return;
+    const running = load({ quiet: detail.source === 'auto' });
+    if (typeof detail.track === 'function') detail.track(running);
+  });
   window.addEventListener('pagehide', () => {
     stopDetailPolling();
     saveContext();
