@@ -8,6 +8,7 @@ import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
 import { mountUpdateCheck, handoffPrompt, pickConsoleProject } from './update-check.mjs';
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
+import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {} };
 const $ = id => document.getElementById(id);
 // 非键控列表统一走稳定替换：容器内有选区/聚焦输入/指针按下时冻结本轮，
@@ -755,6 +756,7 @@ const NEW_SESSION_DEFAULT_HINT = '默认普通会话。需要从完整 PRD 开�
 const NEW_SESSION_MANUAL_HINT = '按你的选择创建{kind}。';
 let typeOverride = 'normal';
 let typePicked = false; // 主人是否手动点过类型（预填入口视同手动）
+let dispatchPreselected = false; // 口令识别预选（手动点选后不再自动改）
 
 function selectType(kind, picked) {
   typeOverride = CLASS_META[kind] ? kind : 'normal';
@@ -767,7 +769,10 @@ function paintClassification() {
   const meta = CLASS_META[typeOverride];
   $('classification-icon').textContent = meta.icon;
   $('classification-title').textContent = typePicked ? `${meta.title} · 手动指定` : meta.title;
-  $('classification-reason').textContent = typePicked && typeOverride !== 'normal' ? NEW_SESSION_MANUAL_HINT.replace('{kind}', meta.title) : NEW_SESSION_DEFAULT_HINT;
+  // design:newsession-dispatch-preselect 命中调度口令时预选调度会话并给一行说明；手动选择优先。
+  $('classification-reason').textContent = typePicked && typeOverride !== 'normal'
+    ? NEW_SESSION_MANUAL_HINT.replace('{kind}', meta.title)
+    : dispatchPreselected && typeOverride === 'scheduling' ? DISPATCH_PRESELECT_HINT : NEW_SESSION_DEFAULT_HINT;
   $('classification-contract').textContent = meta.contract;
 }
 // 会话平台选择：来自 /api/session-platforms（可写的 Codex / Claude Code / WorkBuddy 等）；留空 = 管理后台设置的默认平台。
@@ -788,6 +793,7 @@ function openNewSession(prefill = null) {
   showView('sessions');
   if (!$('new-session-project').options.length) { showNotice('未发现可用项目，请先配置 AUTOLOOP_PROJECT_ROOTS。'); return; }
   selectType('normal', false);
+  dispatchPreselected = false;
   $('new-session-request').value = '';
   if (prefill?.project) { const select = $('new-session-project'); if ([...select.options].some(option => option.value === prefill.project)) select.value = prefill.project; }
   if (prefill?.kind) selectType(prefill.kind, true);
@@ -843,8 +849,14 @@ overrideButtons.forEach(button => button.addEventListener('click', () => {
   selectType(button.dataset.typeOverride, true);
   paintClassification();
 }));
-// 输入只影响「创建」按钮可用与否，不请求分类、不改类型。
-$('new-session-request').addEventListener('input', () => paintClassification());
+// 输入不改用户已点的类型；仅在用户未手动选择时，按调度口令特征把类型预选成调度会话（不自动创建、不自动发送）。
+$('new-session-request').addEventListener('input', () => {
+  if (!typePicked) {
+    const hit = looksLikeDispatchPrompt($('new-session-request').value);
+    if (hit !== dispatchPreselected) { dispatchPreselected = hit; selectType(hit ? 'scheduling' : 'normal', false); }
+  }
+  paintClassification();
+});
 $('create-session').addEventListener('click', async event => {
   const button = event.currentTarget;
   const project = $('new-session-project').value.trim();

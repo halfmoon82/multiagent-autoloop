@@ -55,6 +55,7 @@ const FILES = new Map([
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']], ['/brand.css', ['brand.css', 'text/css; charset=utf-8']],
   ['/archive-view.mjs', ['archive-view.mjs', 'text/javascript; charset=utf-8']], ['/archive.css', ['archive.css', 'text/css; charset=utf-8']],
   ['/session-limit.mjs', ['session-limit.mjs', 'text/javascript; charset=utf-8']],
+  ['/dispatch-prompt.mjs', ['dispatch-prompt.mjs', 'text/javascript; charset=utf-8']],
   ['/voice-input.mjs', ['voice-input.mjs', 'text/javascript; charset=utf-8']], ['/voice-ui.mjs', ['voice-ui.mjs', 'text/javascript; charset=utf-8']], ['/voice-boot.mjs', ['voice-boot.mjs', 'text/javascript; charset=utf-8']],
   ['/update-check.mjs', ['update-check.mjs', 'text/javascript; charset=utf-8']],
 ]);
