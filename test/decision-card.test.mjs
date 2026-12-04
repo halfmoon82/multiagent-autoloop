@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices,
   validateDecision, writebackText, rejectText, spokenNote, readDecisionState, writeDecisionState, DecisionCardError,
@@ -418,7 +419,7 @@ test('App 决策卡：三态与网页同文案，点选回调带决策编号与�
 });
 
 test('两端都带设计交互标记', () => {
-  const read = rel => readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '..', rel), 'utf8');
+  const read = rel => readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', rel), 'utf8');
   for (const rel of ['public/views.mjs', 'mobile/app/www/pages/sessions.mjs']) assert.ok(read(rel).includes('design:decision-pick-option'), rel);
   for (const marker of ['design:decision-pick-by-word', 'design:decision-writeback']) assert.ok(read('src/decision-card.mjs').includes(marker), marker);
 });
