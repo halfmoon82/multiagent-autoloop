@@ -1,9 +1,13 @@
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, spawn, execFile } from 'node:child_process';
 import { existsSync, statSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
-import { decideByKind, mergeCall } from './session-permission.mjs';
+import { decideByKind, mergeCall, detectPrCreated } from './session-permission.mjs';
+import { buildReviewRequest } from './pr-review-chain.mjs';
+import { skipReview } from './pr-review-sweep.mjs';
+import { postReviewRequestEvent } from './hub.mjs';
+import { loadConsoleConfig } from './config.mjs';
 import { verifyDocsOnlyPush } from './protected-push.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
@@ -165,7 +169,7 @@ export const ARTIFACT_OUTPUT_PROMPT = [
 export const BRANCH_DISCIPLINE_PROMPT = [
   '【分支纪律】',
   '- 不直推 main/master 等受保护分支；任何改动先建分支：热修复走 fix/<topic> 分支，或在独立 worktree（git worktree add .worktrees/<名> -b fix/<topic>）里做。',
-  '- 单个 issue 的闭环：读 issue → 建分支 → 改代码 → 跑测试 → 提交 → git push -u origin <分支> → gh pr create 开 PR → 等 reviewer 闭环 → 独立审阅 P0–P2 清零且验证绿即视为已获合并授权（2026-11-30 主人定），直接用 scripts/review-claim.mjs merge 合并，不再向主人请示；禁止用 git push 直推 main 的方式合并。',
+  '- 单个 issue 的闭环：读 issue → 建分支 → 改代码 → 跑测试 → 提交 → git push -u origin <分支> → gh pr create 开 PR；开 PR 后不要自己派发审阅或等待结果，控制台会派发，结论出来后会回到本会话 → 独立审阅 P0–P2 清零且验证绿即视为已获合并授权（2026-11-30 主人定），直接用 scripts/review-claim.mjs merge 合并，不再向主人请示；禁止用 git push 直推 main 的方式合并。',
   '- 禁止 force push、禁止删除远端分支；文件编辑与命令工作目录限本项目工作区。以上由控制台权限层强制，违反的请求会被拒绝并记入审计。',
   '【PRD 引导触发】当对话收敛到「要做新功能/改造」时，先按 PRD 五话题（问题、目标、成功标准、非目标、用户场景）与主人确认需求，再动手；涉及界面改动时，必须先出设计稿并经主人确认——服务端会拒绝缺 design 块的 UI 计划（DESIGN_BASELINE_MISSING），未经确认的设计稿不要进入实现。',
   '【是否建议改开设计会话（S1 标准）】按 steps、domains、uncertainty、failure_cost、toolchain 五维各打 0–5 分求和。只有三条都满足才建议主人改开设计会话：总分 >15；能拆出 3 个以上可同时开工的节点；预计跨会话、跨天或需中断续跑。其余情况一律在本会话做完；拿不准就不升级；主人明确说「走复杂流程」时直接建议升级。',
@@ -351,8 +355,30 @@ function summarizeUpdate(update) {
   return '收到会话更新';
 }
 
+// review-via-chain 名单：「PR独立审阅」规则的工作目录与合并命令绑定单一仓库，别的仓库的 PR 不能交给它。
+// 与 scripts/pr-review-sweep.mjs 同口径：PR_REVIEW_CHAIN_REPOS（逗号分隔）整体覆盖默认。
+export function reviewChainRepos(env = process.env) {
+  return String(env.PR_REVIEW_CHAIN_REPOS || 'halfmoon82/multiagent-autoloop').split(',').map(item => item.trim()).filter(Boolean);
+}
+
+// 生产装配：在会话工作目录里用 gh 查 PR（target 是 PR 链接或分支；缺省取当前分支），用事件来源密钥投 Hub。
+function defaultReviewDispatch(hubConfig) {
+  const lookupPr = ({ target, repo, cwd }) => new Promise((resolve, reject) => {
+    const args = ['pr', 'view', ...(target ? [String(target)] : []), '--json', 'number,headRefOid,headRefName,title,url', ...(repo ? ['--repo', repo] : [])];
+    execFile('gh', args, { cwd, timeout: 30000, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+      if (error) return reject(new Error(String(error.message || error).split('\n')[0]));
+      try {
+        const pr = JSON.parse(String(stdout || '{}'));
+        const match = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(String(pr.url ?? ''));
+        resolve(pr?.number ? { number: pr.number, headSha: pr.headRefOid, headRefName: pr.headRefName, title: pr.title, repo: match ? match[1] : repo || null } : null);
+      } catch (parseError) { reject(parseError); }
+    });
+  });
+  return { lookupPr, post: event => postReviewRequestEvent(hubConfig(), event), repos: null };
+}
+
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch } = {}) {
     this.cwd = path.resolve(cwd);
     this.writableDir = writableDir ? path.resolve(writableDir) : null;
     // 乔哈里注入文案可注入（测试模拟技能不可用）；生产用内联契约，纯文本不会失败。
@@ -392,6 +418,12 @@ export class SchedulingSessionManager {
     this.sessionLaunch = typeof sessionLaunch === 'function' ? sessionLaunch : null;
     this.auditFile = archiveRoot ? path.join(archiveRoot, 'permission-audit.jsonl') : null;
     this.auditWarned = false;
+    // review-via-chain：普通会话成功开 PR 后登记「待审阅 PR」事件。显式注入（测试）优先；false 关闭；
+    // 缺省只在真实进程装配（生产）时启用，注入假 spawnFn 的单元测试不会去连中台或跑 gh。
+    this.reviewDispatch = reviewDispatch === false ? null
+      : reviewDispatch && typeof reviewDispatch.post === 'function' ? reviewDispatch
+        : spawnFn === spawn && archiveRoot ? defaultReviewDispatch(() => this.hubScheduling?.hubConfig || loadConsoleConfig(archiveRoot)) : null;
+    this.reviewPosted = new Set(); // `${repo}#${pr}`：同一 PR 只登记一次（跨会话、跨工具调用）
   }
 
   list() {
@@ -715,6 +747,7 @@ export class SchedulingSessionManager {
       promptTurn: null,
       closed: false,
       knownCalls: new Map(),
+      reviewCalls: new Set(),
       workerReceiptRepair,
       workerSession: Boolean(workerLaunch),
       workerParent: workerLaunch ? workerParent : null,
@@ -746,6 +779,7 @@ export class SchedulingSessionManager {
         if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && update.toolCallId) {
           record.knownCalls.set(update.toolCallId, mergeCall(record.knownCalls.get(update.toolCallId), update));
           if (record.knownCalls.size > 500) record.knownCalls.delete(record.knownCalls.keys().next().value);
+          if (update.status === 'completed') this.#maybeDispatchReview(record, update.toolCallId);
         }
         if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
           record.liveText += update.content.text;
@@ -1568,6 +1602,48 @@ ${manifest}`;
     if (!text) throw new SchedulingSessionError('请填写发送内容');
     if (text.length > max) throw new SchedulingSessionError(`发送内容不能超过 ${max} 字（当前 ${text.length} 字）`);
     return text;
+  }
+
+  // review-via-chain：只看人类交互的普通会话（DAG worker 的 PR 由控制器审阅节点负责）；同一工具调用只看一次。
+  #maybeDispatchReview(record, toolCallId) {
+    if (!this.reviewDispatch || record.kind !== 'normal' || record.workerSession || record.workerReceiptRepair) return;
+    if (record.reviewCalls.has(toolCallId)) return;
+    const found = detectPrCreated(record.knownCalls.get(toolCallId));
+    if (!found) return;
+    record.reviewCalls.add(toolCallId);
+    this.#dispatchReview(record, found).catch(error => console.error(`[review-dispatch] ${safeMessage(error)}`));
+  }
+
+  // 查 PR → 名单与 [skip-review] 过滤 → 投 chain.pr.review。失败只记错误并在会话内提示，不影响会话与 PR 本身。
+  // 事件 id 与 pr-review-sweep 同口径（PR + 提交），巡检再投同一条时由 Hub 去重；审阅结论由巡检按 authorSession 回传。
+  async #dispatchReview(record, found) {
+    const dispatch = this.reviewDispatch;
+    const label = found.pr ? `PR #${found.pr}` : found.head ? `分支 ${found.head} 的 PR` : '刚开的 PR';
+    let pr;
+    try {
+      pr = await dispatch.lookupPr({ target: found.url || found.head || null, repo: found.repo, head: found.head, cwd: record.cwd });
+      if (!pr?.number) throw new Error('没查到这个 PR');
+    } catch (error) { return this.#reviewDispatchFailed(record, label, error); }
+    const repo = pr.repo || found.repo;
+    const repos = Array.isArray(dispatch.repos) ? dispatch.repos : reviewChainRepos();
+    if (!repo || !repos.includes(repo) || skipReview(pr)) return; // 「PR独立审阅」规则只绑定名单里的仓库
+    const key = `${repo}#${pr.number}`;
+    if (this.reviewPosted.has(key)) return;
+    this.reviewPosted.add(key);
+    try {
+      await dispatch.post(buildReviewRequest({ repo, pr: pr.number, branch: pr.headRefName || found.head, headSha: pr.headSha || '', session: record.id, project: record.project, round: 1 }));
+      console.log(`[review-dispatch] 已登记审阅：${repo} PR #${pr.number}（会话 ${record.id.slice(0, 8)}）`);
+    } catch (error) {
+      this.reviewPosted.delete(key); // 投递失败允许之后重试
+      this.#reviewDispatchFailed(record, `PR #${pr.number}`, error);
+    }
+  }
+
+  #reviewDispatchFailed(record, label, error) {
+    const reason = safeMessage(error);
+    console.error(`[review-dispatch] 会话 ${record.id.slice(0, 8)} ${label} 审阅登记失败：${reason}`);
+    if (!this.sessions.has(record.id)) return;
+    this.#pushMessage(record, 'system', `【控制台】${label} 的审阅登记失败（${reason}），PR 本身不受影响。不要自己派发审阅或等待结果；控制台巡检会稍后重试登记，仍未派发请告诉主人。`);
   }
 
   #pushMessage(record, role, text) {
