@@ -6,7 +6,7 @@ import { ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createSentStore, wakeSentFile, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
+import { createSentStore, wakeSentFile, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
 
 const pushFails = s => { s.publisher.commitPr = async () => { throw new Error("git push failed: could not read Username for 'https://github.com': terminal prompts disabled"); }; };
 const toReview = async s => { await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); };
@@ -495,4 +495,57 @@ test('sweep：不同链互不影响冷却', async () => {
   const post = async event => { posted.push(event); return { event: 1 }; };
   await sweepDagStalls({ runs: [mk('r1'), mk('r2')], post, sent, now, directory: dir, lastWoke });
   assert.equal(posted.length, 2, '两条不同的链各叫一次');
+});
+
+test('worker 存活探测：按 hub 轮次号找 worker 运行目录，看最新文件时间判断是否还在跑', () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'worker-home-'));
+  const dir = path.join(home, 'worker', 'runs', '26005-1');
+  mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, 'stdout-1.log');
+  writeFileSync(log, 'x');
+  const now = 1_800_000_000_000;
+  const at = new Date(now - 60_000);
+  utimesSync(log, at, at);
+  utimesSync(dir, at, at);
+  const alive = createWorkerActivityProbe({ home, now: () => now });
+  assert.equal(alive({ hub: { hubRun: 26005 } }).active, true, '一分钟前还在写输出 → 活跃');
+
+  const stale = new Date(now - WORKER_ACTIVITY_WINDOW_MS - 60_000);
+  utimesSync(log, stale, stale);
+  utimesSync(dir, stale, stale);
+  const idle = createWorkerActivityProbe({ home, now: () => now });
+  assert.equal(idle({ hub: { hubRun: 26005 } }).active, false, '超过窗口没有新输出 → 不算活跃');
+
+  assert.equal(alive({ hub: {} }), null, '没有轮次号 → 未知');
+  assert.deepEqual(alive({ hub: { hubRun: 999999 } }), { active: false, at: null }, '有轮次号但没有 worker 目录 → 无证据');
+  assert.equal(createWorkerActivityProbe({})({ hub: { hubRun: 26005 } }), null, '没有运行目录时不做探测');
+});
+
+test('claimed 超时巡检：worker 仍在写输出时不误报，输出停滞超窗口才报并注明停在哪', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll();
+  const runs = s.store.listRuns();
+  const due = Date.now() + CLAIMED_STALL_THRESHOLD_MS;
+  assert.deepEqual(findDagClaimedStalls(runs, { now: due, workerActivity: () => ({ active: true, at: Date.now() }) }), [],
+    'worker 活着就不叫醒调度会话');
+
+  const stale = findDagClaimedStalls(runs, { now: due, workerActivity: () => ({ active: false, at: due - 40 * 60_000 }) });
+  assert.equal(stale.length, 1);
+  assert.match(stale[0].error, /最后一次输出在 40 分钟前/);
+
+  const unknown = findDagClaimedStalls(runs, { now: due, workerActivity: () => null });
+  assert.equal(unknown.length, 1, '看不到存活证据时按原口径上报');
+  assert.match(unknown[0].error, /claimed.*未回执/);
+});
+
+test('claimed 超时巡检：sweep 把存活探测透传下去，worker 活着时一条都不投', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll();
+  const posted = [];
+  const post = async e => { posted.push(e); return { event: 1 }; };
+  const due = Date.now() + CLAIMED_STALL_THRESHOLD_MS;
+  await sweepDagStalls({ runs: s.store.listRuns(), post, sent: new Set(), now: due, workerActivity: () => ({ active: true, at: due }) });
+  assert.equal(posted.filter(e => e.id.includes('dag-stall')).length, 0);
+  await sweepDagStalls({ runs: s.store.listRuns(), post, sent: new Set(), now: due, workerActivity: () => null });
+  assert.equal(posted.filter(e => e.id.includes('dag-stall')).length, 1, '无证据时照常投递');
 });
