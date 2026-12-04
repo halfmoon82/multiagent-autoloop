@@ -1,6 +1,7 @@
 // 会话收口扫描器（无模型）：busy→idle 会话核查机器痕迹，事项 ID 去重，session.closeout 留审计 + 会话消息直达唤醒。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { fixtureProject } from './session-project-fixture.mjs';
 import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -391,7 +392,7 @@ async function hubManager(reply) {
 test('收口催办这一轮的【收口汇报】只写转录、不推送；普通回复照旧推送', async () => {
   const report = `已逐项处理。\n\n${CLOSEOUT_REPORT_MARKER}\n- 未推送提交：已 git push origin feat/x\n- 台账：不需要登记（PR #9 只是文档修正）`;
   const a = await hubManager(report);
-  const started = await a.manager.start({ project: 'demo', prompt: '首轮' });
+  const started = await a.manager.start({ project: fixtureProject('demo'), prompt: '首轮' });
   await a.manager.send(started.id, buildCloseoutMessage(session({ project: 'demo' }), [{ kind: 'unpushed', key: 'feat/x:abc', evidence: '分支 feat/x 领先上游 1 个提交' }]));
   const view = a.manager.list().find(item => item.id === started.id);
   const last = view.messages.at(-1);
@@ -404,7 +405,7 @@ test('收口催办这一轮的【收口汇报】只写转录、不推送；普�
   assert.equal(buildSessionReplyNotification(view), null, '收口汇报不产生「会话新回复」推送');
 
   const b = await hubManager('这一轮普通结论');
-  const normal = await b.manager.start({ project: 'demo', prompt: '首轮' });
+  const normal = await b.manager.start({ project: fixtureProject('demo'), prompt: '首轮' });
   await b.manager.send(normal.id, '看一下当前调度');
   const normalView = b.manager.list().find(item => item.id === normal.id);
   assert.equal(normalView.messages.at(-1).role, 'agent', '普通回复仍按 agent 角色（会推送）');
@@ -413,7 +414,7 @@ test('收口催办这一轮的【收口汇报】只写转录、不推送；普�
 
 test('收口催办这一轮回复没带【收口汇报】段时照常按 agent 推送（不吞正常回复）', async () => {
   const { manager } = await hubManager('我先看看再说');
-  const started = await manager.start({ project: 'demo', prompt: '首轮' });
+  const started = await manager.start({ project: fixtureProject('demo'), prompt: '首轮' });
   await manager.send(started.id, buildCloseoutMessage(session({ project: 'demo' }), [{ kind: 'ledger', key: 'pr-9', evidence: 'PR #9 已合并，台账无条目' }]));
   const view = manager.list().find(item => item.id === started.id);
   assert.equal(view.messages.at(-1).role, 'agent');

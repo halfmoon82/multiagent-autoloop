@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { fixtureProject } from './session-project-fixture.mjs';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -98,14 +99,14 @@ for (const kind of ['normal', 'scheduling', 'design']) {
     process.env.CODEX_HOME = user; // 事故复现：控制台进程环境里带着用户全局 CODEX_HOME
     try {
       const manager = new SchedulingSessionManager({
-        cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', codexHomeDir: target, userCodexHome: user,
+        cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', codexHomeDir: target, userCodexHome: user,
         spawnFn: (command, args, options) => {
           seenEnv = options.env;
           configAtSpawn = existsSync(path.join(target, 'config.toml')) ? readFileSync(path.join(target, 'config.toml'), 'utf8') : null;
           return fake.child;
         },
       });
-      await manager.start({ kind, project: '/workspace/demo', prompt: '开始' });
+      await manager.start({ kind, project: fixtureProject('/workspace/demo'), prompt: '开始' });
       assert.equal(seenEnv.CODEX_HOME, target);
       assert.notEqual(seenEnv.CODEX_HOME, user);
       assert.match(configAtSpawn || '', /^approval_policy = "on-request"$/m, 'config must be in place before the adapter process starts');
@@ -134,11 +135,11 @@ for (const kind of ['normal', 'design']) {
     const user = userHome(); const target = tmp(); const fake = fakeAcp();
     let configAtSpawn = null;
     const manager = new SchedulingSessionManager({
-      cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', codexHomeDir: target, userCodexHome: user,
+      cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', codexHomeDir: target, userCodexHome: user,
       sessionLaunch: k => (k === kind ? { platform: 'codex-full', use: 'codex', tier: 'heavy', model: 'k3.1-pro', label: 'Codex 可写调度' } : null),
       spawnFn: () => { configAtSpawn = readFileSync(path.join(target, 'config.toml'), 'utf8'); return fake.child; },
     });
-    const started = await manager.start({ kind, project: '/workspace/demo', prompt: '开始' });
+    const started = await manager.start({ kind, project: fixtureProject('/workspace/demo'), prompt: '开始' });
     assert.match(configAtSpawn, /^model = "k3\.1-pro"$/m);
     assert.equal(started.model, 'k3.1-pro');
     assert.equal(started.tier, 'heavy');
@@ -149,8 +150,8 @@ for (const kind of ['normal', 'design']) {
 test('未开启分档（sessionLaunch 返回空）时会话沿用用户默认模型', async () => {
   const user = userHome(); const target = tmp(); const fake = fakeAcp();
   let configAtSpawn = null;
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', codexHomeDir: target, userCodexHome: user, sessionLaunch: () => null, spawnFn: () => { configAtSpawn = readFileSync(path.join(target, 'config.toml'), 'utf8'); return fake.child; } });
-  await manager.start({ kind: 'normal', project: '/workspace/demo', prompt: '开始' });
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', codexHomeDir: target, userCodexHome: user, sessionLaunch: () => null, spawnFn: () => { configAtSpawn = readFileSync(path.join(target, 'config.toml'), 'utf8'); return fake.child; } });
+  await manager.start({ kind: 'normal', project: fixtureProject('/workspace/demo'), prompt: '开始' });
   assert.match(configAtSpawn, /^model = "kimi-for-coding"$/m);
   manager.dispose();
 });
@@ -159,8 +160,8 @@ test('default CODEX_HOME lives under the runtime home (<archiveRoot>/codex-home)
   const root = mkdtempSync(path.join(tmpdir(), 'autoloop-home-'));
   const fake = fakeAcp();
   let seenEnv = null;
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', archiveRoot: root, userCodexHome: userHome(), spawnFn: (c, a, o) => { seenEnv = o.env; return fake.child; } });
-  await manager.start({ kind: 'normal', project: '/workspace/demo', prompt: '开始' });
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', archiveRoot: root, userCodexHome: userHome(), spawnFn: (c, a, o) => { seenEnv = o.env; return fake.child; } });
+  await manager.start({ kind: 'normal', project: fixtureProject('/workspace/demo'), prompt: '开始' });
   assert.equal(seenEnv.CODEX_HOME, path.join(root, 'codex-home'));
   manager.dispose();
 });
@@ -170,8 +171,8 @@ test('fails closed: when the dedicated home cannot be prepared the adapter is ne
   const blocker = path.join(base, 'file');
   writeFileSync(blocker, 'x');
   let spawned = false;
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', codexHomeDir: path.join(blocker, 'codex-home'), userCodexHome: userHome(), spawnFn: () => { spawned = true; return fakeAcp().child; } });
-  await assert.rejects(() => manager.start({ kind: 'normal', project: '/workspace/demo', prompt: '开始' }), /CODEX_HOME/);
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', codexHomeDir: path.join(blocker, 'codex-home'), userCodexHome: userHome(), spawnFn: () => { spawned = true; return fakeAcp().child; } });
+  await assert.rejects(() => manager.start({ kind: 'normal', project: fixtureProject('/workspace/demo'), prompt: '开始' }), /CODEX_HOME/);
   assert.equal(spawned, false);
   assert.equal(manager.list().length, 0);
   mkdirSync(path.join(base, 'ok'));

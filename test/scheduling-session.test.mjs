@@ -7,6 +7,8 @@ import path from 'node:path';
 import { SchedulingSessionManager, SchedulingSessionError } from '../src/scheduling-session.mjs';
 import { HubSchedulingSessionAdapter, HUB_SCHEDULING_AGENT_LABEL } from '../src/hub-scheduling-session.mjs';
 
+import { fixtureProject, initSessionProject } from './session-project-fixture.mjs';
+
 function jsonLine(value) {
   return `${JSON.stringify(value)}\n`;
 }
@@ -81,20 +83,20 @@ test('starts a Codex ACP scheduling session in the configured project and closes
     spawnFn: (command, args, options) => {
       assert.equal(command, process.execPath);
       assert.deepEqual(args, ['/fixed/codex-acp.js']);
-      assert.equal(options.cwd, '/workspace/control-plane');
+      assert.equal(options.cwd, fixtureProject('owner-alpha/demo'));
       assert.equal(options.shell, false);
       return fake.process;
     },
   });
 
-  const started = await manager.start({ prompt: '检查当前待调度事项', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '检查当前待调度事项', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
   assert.equal(started.sessionId, 'fake-session');
-  assert.equal(started.project, 'owner-alpha/demo');
-  assert.equal(started.cwd, '/workspace/control-plane');
+  assert.equal(started.project, fixtureProject('owner-alpha/demo'));
+  assert.equal(started.cwd, fixtureProject('owner-alpha/demo'));
   assert.equal(started.status, 'running');
   assert.deepEqual(fake.requests.map(request => request.method), ['initialize', 'session/new', 'session/set_mode', 'session/set_config_option', 'session/prompt']);
-  assert.equal(fake.requests[1].params.cwd, '/workspace/control-plane');
+  assert.equal(fake.requests[1].params.cwd, fixtureProject('owner-alpha/demo'));
   assert.deepEqual(fake.requests[3].params, { sessionId: 'fake-session', configId: 'mode', value: 'read-only' });
   assert.equal(fake.requests[4].params.sessionId, 'fake-session');
   assert.equal(fake.requests[4].params.prompt[0].type, 'text');
@@ -110,7 +112,7 @@ test('starts a Codex ACP scheduling session in the configured project and closes
 test('keeps behavioral guardrails inline and routes console docs through read_console_doc', async () => {
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  await manager.start({ project: '/workspace/demo' });
+  await manager.start({ project: fixtureProject('/workspace/demo') });
   await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
   const text = fake.requests.find(request => request.method === 'session/prompt').params.prompt[0].text;
   // 行为护栏必须在开局内联生效
@@ -138,7 +140,7 @@ test('keeps behavioral guardrails inline and routes console docs through read_co
 test('prompt stays slim: no doc injection parameters are accepted or required', async () => {
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  await manager.start({ project: '/workspace/demo' });
+  await manager.start({ project: fixtureProject('/workspace/demo') });
   await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
   const text = fake.requests.find(request => request.method === 'session/prompt').params.prompt[0].text;
   assert.ok(text.length < 6000, `scheduling prompt should stay slim, got ${text.length} chars`);
@@ -150,11 +152,11 @@ test('prompt stays slim: no doc injection parameters are accepted or required', 
   await manager.close(manager.list()[0].id);
 });
 
-test('starts the session inside the project repo and falls back to the console cwd', async () => {
+test('starts inside the project repo and rejects missing or non-Git projects without spawning', async () => {
   const { mkdtempSync, mkdirSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const repo = mkdtempSync((await import('node:path')).join(tmpdir(), 'target-repo-'));
-  mkdirSync((await import('node:path')).join(repo, '.git'), { recursive: true });
+  initSessionProject(repo);
   let seenCwd;
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false,
@@ -172,9 +174,8 @@ test('starts the session inside the project repo and falls back to the console c
     cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js',
     spawnFn: (command, args, options) => { fallbackCwd = options.cwd; return fake2.process; },
   });
-  const fallback = await manager2.start({ project: 'owner/not-on-disk' });
-  assert.equal(fallbackCwd, '/workspace/control-plane', 'unknown projects fall back to the console cwd');
-  await manager2.close(fallback.id);
+  await assert.rejects(manager2.start({ project: 'owner/not-on-disk' }), /项目工作区不可用/);
+  assert.equal(fallbackCwd, undefined);
 
   const plainDir = mkdtempSync((await import('node:path')).join((await import('node:os')).tmpdir(), 'plain-dir-'));
   let plainCwd;
@@ -183,9 +184,8 @@ test('starts the session inside the project repo and falls back to the console c
     cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js',
     spawnFn: (command, args, options) => { plainCwd = options.cwd; return fake3.process; },
   });
-  const plain = await manager3.start({ project: plainDir });
-  assert.equal(plainCwd, '/workspace/control-plane', 'a directory without .git must not become the session cwd');
-  await manager3.close(plain.id);
+  await assert.rejects(manager3.start({ project: plainDir }), /项目工作区不可用/);
+  assert.equal(plainCwd, undefined);
 });
 
 test('auto-approves file edits inside the writable scripts dir and cancels everything else', async () => {
@@ -195,7 +195,7 @@ test('auto-approves file edits inside the writable scripts dir and cancels every
   const writableDir = mkdtempSync(path.join(tmpdir(), 'writable-'));
   const fake = fakeAdapter({ askPermission: true });
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, writableDir });
-  await manager.start({ prompt: '读取状态', project: 'owner-alpha/demo' });
+  await manager.start({ prompt: '读取状态', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.requests.some(message => message.id === 'permission-1' && message.result));
   const denied = fake.requests.find(message => message.id === 'permission-1' && message.result);
   assert.deepEqual(denied?.result.outcome, { outcome: 'selected', optionId: 'deny' }, 'permission without a known writable scope must be denied via the reject option');
@@ -226,7 +226,7 @@ test('auto-approves file edits inside the writable scripts dir and cancels every
     }
   });
   const manager2 = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => proc, writableDir });
-  await manager2.start({ project: 'owner-alpha/demo' });
+  await manager2.start({ project: fixtureProject('owner-alpha/demo') });
   const perm = { jsonrpc: '2.0', id: 'perm-in', method: 'session/request_permission', params: { sessionId: 's-perm', toolCall: { toolCallId: 't1', kind: 'edit', status: 'pending', locations: [{ path: path.join(writableDir, 'scan.mjs') }] }, options: [{ optionId: 'allow', name: '允许', kind: 'allow_once' }, { optionId: 'deny', name: '拒绝', kind: 'reject_once' }] } };
   const permOut = { jsonrpc: '2.0', id: 'perm-out', method: 'session/request_permission', params: { sessionId: 's-perm', toolCall: { toolCallId: 't2', kind: 'edit', status: 'pending', locations: [{ path: '/etc/crontab' }] }, options: [{ optionId: 'allow', name: '允许', kind: 'allow_once' }, { optionId: 'deny', name: '拒绝', kind: 'reject_once' }] } };
   const permTraverse = { jsonrpc: '2.0', id: 'perm-tr', method: 'session/request_permission', params: { sessionId: 's-perm', toolCall: { toolCallId: 't3', kind: 'edit', status: 'pending', locations: [{ path: path.join(writableDir, '..', 'escape.mjs') }] }, options: [{ optionId: 'allow', name: '允许', kind: 'allow_once' }, { optionId: 'deny', name: '拒绝', kind: 'reject_once' }] } };
@@ -254,7 +254,7 @@ test('auto-approves file edits inside the writable scripts dir and cancels every
 test('rejects ACP permission requests via the reject option instead of approving them or faking a user cancel', async () => {
   const fake = fakeAdapter({ askPermission: true });
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '读取调度状态', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '读取调度状态', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.requests.some(message => message.id === 'permission-1' && message.result));
   const permissionResponse = fake.requests.find(message => message.id === 'permission-1' && message.result);
   assert.deepEqual(permissionResponse?.result.outcome, { outcome: 'selected', optionId: 'deny' });
@@ -267,11 +267,11 @@ test('rejects ACP permission requests via the reject option instead of approving
 
 test('enforces concurrency and prompt size without exposing process control to the browser', async () => {
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fakeAdapter().process, maxSessions: 1 });
-  await manager.start({ prompt: '第一条', project: 'owner-alpha/demo' });
-  await assert.rejects(manager.start({ prompt: '第二条', project: 'owner-beta/other' }), /最多/);
-  await assert.rejects(manager.start({ prompt: 'x'.repeat(65000), project: 'owner-delta/big' }), /64000/);
+  await manager.start({ prompt: '第一条', project: fixtureProject('owner-alpha/demo') });
+  await assert.rejects(manager.start({ prompt: '第二条', project: fixtureProject('owner-beta/other') }), /最多/);
+  await assert.rejects(manager.start({ prompt: 'x'.repeat(65000), project: fixtureProject('owner-delta/big') }), /64000/);
   await manager.close(manager.list()[0].id);
-  const bigContext = await manager.start({ project: 'owner-gamma/big', prompt: 'y'.repeat(5000) });
+  const bigContext = await manager.start({ project: fixtureProject('owner-gamma/big'), prompt: 'y'.repeat(5000) });
   assert.match(manager.list().find(session => session.id === bigContext.id).prompt, /y{100}/);
   await manager.close(bigContext.id);
   await assert.rejects(manager.close('missing'), SchedulingSessionError);
@@ -279,24 +279,24 @@ test('enforces concurrency and prompt size without exposing process control to t
 
 test('rejects a start when the ACP adapter is missing and cleans up after initialize failures', async () => {
   const missing = new SchedulingSessionManager({ hubScheduling: false, adapterPath: '/definitely/not/there.js' });
-  await assert.rejects(missing.start({ project: 'owner/demo' }), /适配器/);
+  await assert.rejects(missing.start({ project: fixtureProject('owner/demo') }), /适配器/);
 
   const failing = fakeAdapter({ failInitialize: true });
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => failing.process });
-  await assert.rejects(manager.start({ project: 'owner/demo' }), /开启调度会话失败/);
+  await assert.rejects(manager.start({ project: fixtureProject('owner/demo') }), /开启调度会话失败/);
   assert.deepEqual(manager.list(), []);
   assert.ok(failing.process.killedWith, 'failed start must terminate the adapter process');
 });
 
 test('rejects control characters in project and prefers duplicate message over capacity limit', async () => {
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fakeAdapter().process, maxSessions: 1 });
-  await manager.start({ project: 'owner/demo' });
-  await assert.rejects(manager.start({ project: 'owner/demo' }), /已有进行中的调度会话/);
-  await assert.rejects(manager.start({ project: 'owner/other' }), /最多同时开启/);
+  await manager.start({ project: fixtureProject('owner/demo') });
+  await assert.rejects(manager.start({ project: fixtureProject('owner/demo') }), /已有进行中的调度会话/);
+  await assert.rejects(manager.start({ project: fixtureProject('owner/other') }), /最多同时开启/);
   await assert.rejects(manager.start({ project: 'bad\x00project' }), /控制字符/);
   await manager.close(manager.list()[0].id);
-  const spaced = await manager.start({ project: '/home/alice/projects/AI project demo' });
-  assert.equal(spaced.project, '/home/alice/projects/AI project demo');
+  const spaced = await manager.start({ project: fixtureProject('AI project demo') });
+  assert.equal(spaced.project, fixtureProject('AI project demo'));
   await manager.close(spaced.id);
 });
 
@@ -305,9 +305,9 @@ test('rejects a second active session for the same project but allows other proj
   const second = fakeAdapter();
   let n = 0;
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => (++n === 1 ? first.process : second.process) });
-  await manager.start({ project: '/home/alice/projects/console' });
-  await assert.rejects(manager.start({ project: '/home/alice/projects/console' }), /已有进行中的调度会话/);
-  const other = await manager.start({ project: 'owner/other' });
+  await manager.start({ project: fixtureProject('console') });
+  await assert.rejects(manager.start({ project: fixtureProject('console') }), /已有进行中的调度会话/);
+  const other = await manager.start({ project: fixtureProject('owner/other') });
   assert.equal(manager.list().length, 2);
   for (const session of manager.list()) await manager.close(session.id);
 });
@@ -315,7 +315,7 @@ test('rejects a second active session for the same project but allows other proj
 test('drains adapter stderr so a chatty child cannot deadlock the session', async () => {
   const fake = fakeAdapter({ stderrBytes: 200 * 1024 });
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '检查状态', project: 'owner/demo' });
+  const started = await manager.start({ prompt: '检查状态', project: fixtureProject('owner/demo') });
   await waitFor(() => manager.list().find(session => session.id === started.id)?.status === 'idle');
   assert.equal(manager.list()[0].stopReason, 'end_turn');
   await manager.close(started.id);
@@ -324,7 +324,7 @@ test('drains adapter stderr so a chatty child cannot deadlock the session', asyn
 test('marks the session error when the adapter process exits on its own', async () => {
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '读取状态', project: 'owner/demo' });
+  const started = await manager.start({ prompt: '读取状态', project: fixtureProject('owner/demo') });
   await waitFor(() => manager.list().find(session => session.id === started.id)?.status === 'running');
   fake.process.kill('SIGKILL');
   await waitFor(() => manager.list().find(session => session.id === started.id)?.status === 'error');
@@ -334,7 +334,7 @@ test('marks the session error when the adapter process exits on its own', async 
 test('keeps a transcript and accepts follow-up messages while the agent is idle', async () => {
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '首轮调度分析', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度分析', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => manager.list()[0]?.status === 'idle');
   let listed = manager.list()[0];
   assert.deepEqual(listed.messages.map(message => message.role), ['user', 'agent']);
@@ -361,7 +361,7 @@ test('session/new carries the autoloop-hub MCP server pointing at the bundled re
   const { existsSync } = await import('node:fs');
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  await manager.start({ project: '/workspace/demo' });
+  await manager.start({ project: fixtureProject('/workspace/demo') });
   await waitFor(() => fake.requests.some(request => request.method === 'session/new'));
   const newRequest = fake.requests.find(request => request.method === 'session/new');
   assert.equal(Array.isArray(newRequest.params.mcpServers), true);
@@ -381,7 +381,7 @@ test('session/new carries the autoloop-hub MCP server pointing at the bundled re
 test('scheduling prompt instructs native MCP tools first and keeps the console API as fallback', async () => {
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  await manager.start({ project: '/workspace/demo' });
+  await manager.start({ project: fixtureProject('/workspace/demo') });
   await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
   const text = fake.requests.find(request => request.method === 'session/prompt').params.prompt[0].text;
   assert.match(text, /autoloop-hub MCP 工具/);
@@ -453,7 +453,7 @@ function controlledAdapter({ holdInitialize = false, rejectPromptOnCancel = fals
 test('queues follow-up messages while the agent is running and flushes them in order after the turn', async () => {
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
 
@@ -484,7 +484,7 @@ test('queues follow-up messages while the agent is running and flushes them in o
 test('removeQueued drops only the chosen queued message and unknown ids are 404', async () => {
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
   await manager.send(id, '第一条');
@@ -509,7 +509,7 @@ test('removeQueued drops only the chosen queued message and unknown ids are 404'
 test('updateQueued edits in place, moveQueued reorders within bounds, clearQueued empties the queue', async () => {
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
   await manager.send(id, '第一条');
@@ -533,7 +533,7 @@ test('updateQueued edits in place, moveQueued reorders within bounds, clearQueue
 test('steer in injects the queued message into the live turn via _session/steering, without cancelling', async () => {
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
   await manager.send(id, '第一条');
@@ -557,7 +557,7 @@ test('steer in injects the queued message into the live turn via _session/steeri
 test('a steering transport failure reports 502 and restores the message to the queue', async () => {
   const fake = controlledAdapter({ failSteering: true });
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
   await manager.send(id, '第一条');
@@ -572,7 +572,7 @@ test('a steering transport failure reports 502 and restores the message to the q
 test('a send during the settle window wins and the settle timer then no-ops', async () => {
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, settleMs: 120 });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
   await manager.send(id, '排队一');
@@ -595,7 +595,7 @@ test('a send during the settle window wins and the settle timer then no-ops', as
 test('closing during the settle window is safe when the timer fires', async () => {
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, settleMs: 40 });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
   await manager.send(id, '排队一');
@@ -610,7 +610,7 @@ test('closing during the settle window is safe when the timer fires', async () =
 test('steer in with no active turn starts a new turn immediately and keeps the remaining queue', async () => {
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, settleMs: 200 });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
   await manager.send(id, '第一条');
@@ -637,7 +637,7 @@ test('steer in with no active turn starts a new turn immediately and keeps the r
 test('interrupt is a pure stop and the queue continues automatically after the turn settles', async () => {
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, settleMs: 30 });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
   await manager.send(id, '排队一');
@@ -661,7 +661,7 @@ test('interrupt is a pure stop and the queue continues automatically after the t
 test('interrupt with an empty text stops the turn without sending a new prompt', async () => {
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
 
@@ -681,7 +681,7 @@ test('interrupt with an empty text stops the turn without sending a new prompt',
 test('a genuine turn failure still marks the session as error instead of hiding it', async () => {
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const request = fake.prompts[0];
   fake.process.stdout.write(jsonLine({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: 'prompt boom' } }));
@@ -693,7 +693,7 @@ test('a genuine turn failure still marks the session as error instead of hiding 
 test('a cancel-induced prompt rejection settles as interrupted, not error, and the queue still drains', async () => {
   const fake = controlledAdapter({ rejectPromptOnCancel: true });
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, settleMs: 30 });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
 
@@ -712,7 +712,7 @@ test('a cancel-induced prompt rejection settles as interrupted, not error, and t
 test('steerQueued is rejected with 409 before touching the queue while initializing or in error', async () => {
   const fake = controlledAdapter({ holdInitialize: true });
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const starting = manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const starting = manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => manager.list().length === 1);
   const id = manager.list()[0].id;
   await manager.send(id, '初始化期间排一条');
@@ -733,7 +733,7 @@ test('steerQueued is rejected with 409 before touching the queue while initializ
 test('interrupt is rejected while the session is still initializing, while queueing stays open', async () => {
   const fake = controlledAdapter({ holdInitialize: true });
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  const starting = manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const starting = manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => manager.list().length === 1);
   const id = manager.list()[0].id;
   assert.equal(manager.list()[0].status, 'initializing');
@@ -760,7 +760,7 @@ test('sessions persist to the archive and reappear as interrupted after a simula
   const home = mkdtempSync(join(tmpdir(), 'sess-archive-'));
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, archiveRoot: home });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.requests.some(message => message.method === 'session/prompt'));
   await manager.send(started.id, '补充一条');
   await waitFor(() => manager.list()[0].status === 'idle');
@@ -771,7 +771,7 @@ test('sessions persist to the archive and reappear as interrupted after a simula
   const archived = await revived.listArchived();
   assert.equal(archived.length, 1);
   assert.equal(archived[0].endStatus, 'interrupted');
-  assert.equal(archived[0].project, 'owner-alpha/demo');
+  assert.equal(archived[0].project, fixtureProject('owner-alpha/demo'));
   assert.equal(archived[0].messages.length, 4, 'transcript includes both turns and the follow-up');
   await manager.close(started.id);
 });
@@ -783,7 +783,7 @@ test('closed sessions archive as closed and continue starts a new session with t
   const home = mkdtempSync(join(tmpdir(), 'sess-archive-'));
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, archiveRoot: home });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => manager.list()[0].status === 'idle');
   await manager.close(started.id);
   const archived = await manager.listArchived();
@@ -816,7 +816,7 @@ test('active in-memory sessions never appear in the archived list', async () => 
   const home = mkdtempSync(join(tmpdir(), 'sess-archive-'));
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, archiveRoot: home });
-  await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.requests.some(message => message.method === 'session/prompt'));
   const archived = await manager.listArchived();
   assert.equal(archived.length, 0, 'an active session must not surface as archived while it lives in memory');
@@ -830,7 +830,7 @@ test('an adapter crash persists the error end-status so a restart shows 异常�
   const home = mkdtempSync(join(tmpdir(), 'sess-archive-'));
   const fake = controlledAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, archiveRoot: home });
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner-alpha/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   fake.process.kill();
   await waitFor(() => manager.list()[0].status === 'error');
@@ -897,7 +897,7 @@ function writeHubShapeArchive(home, id, project, hub) {
 
 test('#96 ACP-era archives stay historical, never get a hub sidecar, and never block a new scheduling session', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'legacy-archive-'));
-  const project = 'owner/legacy';
+  const project = fixtureProject('owner/legacy');
   const oldIds = ['b0882d18-0000-0000-0000-000000000001', '59b6a1cf-0000-0000-0000-000000000002', '17c34d27-0000-0000-0000-000000000003'];
   for (const id of oldIds) writeLegacyAcpArchive(home, id, project);
 
@@ -927,7 +927,7 @@ test('#96 forged sidecar with a non-numeric lastEventId is treated as a legacy a
   const dir = path.join(home, 'console-sessions');
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({
-    id, kind: 'scheduling', project: 'owner/legacy', agent: HUB_SCHEDULING_AGENT_LABEL,
+    id, kind: 'scheduling', project: fixtureProject('owner/legacy'), agent: HUB_SCHEDULING_AGENT_LABEL,
     prompt: '被误判的旧会话', messages: [],
     createdAt: '2026-11-17T01:00:00Z', updatedAt: '2026-11-17T01:05:00Z', closedAt: null, endStatus: 'interrupted',
   }));
@@ -941,14 +941,14 @@ test('#96 forged sidecar with a non-numeric lastEventId is treated as a legacy a
   assert.equal(manager.list().length, 0, 'a null lastEventId must not be mistaken for a Hub shape');
   assert.equal(client.calls.length, 0, 'a legacy archive must not trigger a Hub read');
   assert.equal((await manager.listArchived()).length, 1, 'it stays visible in history');
-  const created = await manager.start({ project: 'owner/legacy', prompt: '新建' });
-  assert.equal(created.project, 'owner/legacy');
+  const created = await manager.start({ project: fixtureProject('owner/legacy'), prompt: '新建' });
+  assert.equal(created.project, fixtureProject('owner/legacy'));
 });
 
 test('#96 hub-shape archives still reconcile through GET runs[0] (no #94 regression)', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'hub-shape-'));
   const id = 'aaaaaaaa-0000-0000-0000-000000000001';
-  writeHubShapeArchive(home, id, 'owner/demo', { sessionId: id, subject: `scheduling:${id}`, turn: 2, lastEventId: 7191, runId: null });
+  writeHubShapeArchive(home, id, fixtureProject('owner/demo'), { sessionId: id, subject: `scheduling:${id}`, turn: 2, lastEventId: 7191, runId: null });
   const client = legacyHubClient({ firstEventId: 7191, runs: [{ run: 6592, state: 'running' }] });
   const manager = legacyHubManager(home, client);
   await manager.restoreFromHub();
@@ -961,7 +961,7 @@ test('#96 hub-shape archives still reconcile through GET runs[0] (no #94 regress
 test('#96 recovery never fabricates a hub sidecar when lastEventId is missing', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'lost-sidecar-'));
   const id = 'cccccccc-0000-0000-0000-000000000001';
-  writeHubShapeArchive(home, id, 'owner/demo', { sessionId: id, subject: `scheduling:${id}`, turn: 2, lastEventId: 7191, runId: null });
+  writeHubShapeArchive(home, id, fixtureProject('owner/demo'), { sessionId: id, subject: `scheduling:${id}`, turn: 2, lastEventId: 7191, runId: null });
   const sidecar = path.join(home, 'console-sessions', `${id}.hub.json`);
   const { unlinkSync } = await import('node:fs');
   unlinkSync(sidecar); // 模拟 Hub 形态会话的旁车丢失，recovery 不得凭空补写
@@ -1011,7 +1011,7 @@ function refreshingManager(client, { reconcileMs = 20 } = {}) {
 test('#100 claimed maps to running and periodic reconciliation catches done without losing the final state', async () => {
   const client = sequenceHubClient(['claimed', 'done']);
   const manager = refreshingManager(client);
-  const session = await manager.start({ project: 'owner/demo', prompt: '周期刷新验证' });
+  const session = await manager.start({ project: fixtureProject('owner/demo'), prompt: '周期刷新验证' });
   assert.equal(session.status, 'running', '中台真实 state=claimed 必须映射为运行中，而不是待复核');
   assert.equal(manager.list()[0].status, 'running');
 
@@ -1031,7 +1031,7 @@ test('#100 claimed maps to running and periodic reconciliation catches done with
 test('#100 a failed reconciliation degrades only that session to unknown with a readable reason, and can recover', async () => {
   const client = sequenceHubClient(['claimed']);
   const manager = refreshingManager(client);
-  const session = await manager.start({ project: 'owner/demo', prompt: '降级验证' });
+  const session = await manager.start({ project: fixtureProject('owner/demo'), prompt: '降级验证' });
   assert.equal(session.status, 'running');
 
   client.failOnce();
@@ -1053,7 +1053,7 @@ test('#100 a failed reconciliation degrades only that session to unknown with a 
 test('#100 reconciliation is throttled to at least the configured interval', async () => {
   const client = sequenceHubClient(['claimed']);
   const manager = refreshingManager(client, { reconcileMs: 5000 });
-  await manager.start({ project: 'owner/demo', prompt: '节流验证' });
+  await manager.start({ project: fixtureProject('owner/demo'), prompt: '节流验证' });
   const reads = () => client.calls.filter(call => call[0] === 'readEvent').length;
   assert.equal(reads(), 1, 'start already reconciles once');
   for (let i = 0; i < 10; i += 1) manager.list();
@@ -1068,7 +1068,7 @@ function readSidecar(home, id) {
 
 test('#102 close persists a terminal marker into the existing sidecar and a restart does not resurrect or block a new session', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'close-persist-'));
-  const project = 'owner/close';
+  const project = fixtureProject('owner/close');
   const manager = legacyHubManager(home, legacyHubClient({ runs: [{ run: 6663, state: 'claimed' }] }));
   const session = await manager.start({ project, prompt: 'close 持久化验证' });
   const id = session.id;
@@ -1104,7 +1104,7 @@ test('#102 close persists a terminal marker into the existing sidecar and a rest
 
 test('#102 a legacy sidecar without a closed field stays open (backward compatible) and still occupies the project slot', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'close-legacy-'));
-  const project = 'owner/legacy-open';
+  const project = fixtureProject('owner/legacy-open');
   const id = 'c1030000-0000-0000-0000-000000000001';
   // 旧旁车形状：有合法数字 lastEventId，但没有 closed 字段。
   writeHubShapeArchive(home, id, project, { sessionId: id, subject: `scheduling:${id}`, turn: 2, lastEventId: 7191, runId: null });
@@ -1120,7 +1120,7 @@ test('#102 a legacy sidecar without a closed field stays open (backward compatib
 test('#102 a failed terminal write is diagnosable and keeps the in-memory state consistent', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'close-write-fail-'));
   const manager = legacyHubManager(home, legacyHubClient());
-  const session = await manager.start({ project: 'owner/fail', prompt: '终态写失败验证' });
+  const session = await manager.start({ project: fixtureProject('owner/fail'), prompt: '终态写失败验证' });
   const sidecar = path.join(home, 'console-sessions', `${session.id}.hub.json`);
   unlinkSync(sidecar);
   mkdirSync(sidecar); // 目标变成目录：renameSync 无法覆盖，终态写入抛错
@@ -1136,7 +1136,7 @@ test('#102 a failed terminal write is diagnosable and keeps the in-memory state 
 
 test('#102 a closed Hub session can still be continued from the history area', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'close-continue-'));
-  const project = 'owner/continue';
+  const project = fixtureProject('owner/continue');
   const manager = legacyHubManager(home, legacyHubClient());
   const session = await manager.start({ project, prompt: '续跑验证' });
   await manager.close(session.id);
@@ -1156,7 +1156,7 @@ test('attachments are saved and included in the next agent prompt', async () => 
   const archiveRoot = mkdtempSync(path.join(tmpdir(), 'session-attachments-manager-'));
   const manager = new SchedulingSessionManager({ hubScheduling: false, archiveRoot, adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
   try {
-    const started = await manager.start({ project: '/workspace/demo' });
+    const started = await manager.start({ project: fixtureProject('/workspace/demo') });
     await waitFor(() => manager.list()[0]?.status === 'idle');
     await manager.send(started.id, '请分析附件', { attachments: [{ name: '说明.md', type: 'text/markdown', dataBase64: Buffer.from('附件正文').toString('base64') }, { name: '截图.png', type: 'image/png', dataBase64: Buffer.from([1, 2]).toString('base64') }] });
     await waitFor(() => fake.requests.filter(request => request.method === 'session/prompt').length >= 2);

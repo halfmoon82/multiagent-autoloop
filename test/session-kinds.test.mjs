@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { fixtureProject } from './session-project-fixture.mjs';
 import { PassThrough } from 'node:stream';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 
@@ -56,12 +57,12 @@ const waitFor = async predicate => {
 
 test('normal session uses the project workspace with the exact user prompt and no Hub MCP', async () => {
   const fake = fakeAdapter();
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ kind: 'normal', project: '/workspace/demo', prompt: '分析账单 API，不要修改文件' });
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', spawnFn: () => fake.process });
+  const started = await manager.start({ kind: 'normal', project: fixtureProject('/workspace/demo'), prompt: '分析账单 API，不要修改文件' });
   await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
   assert.equal(started.kind, 'normal');
   assert.deepEqual(fake.requests.map(request => request.method), ['initialize', 'session/new', 'session/set_mode', 'session/set_config_option', 'session/prompt']);
-  assert.equal(fake.requests[1].params.cwd, '/workspace/demo');
+  assert.equal(fake.requests[1].params.cwd, fixtureProject('/workspace/demo'));
   assert.deepEqual(fake.requests[1].params.mcpServers, []);
   assert.deepEqual(fake.requests[3].params, { sessionId: 'fake-session', configId: 'mode', value: 'workspace-write' });
   assert.equal(fake.requests[4].params.prompt[0].text, '分析账单 API，不要修改文件');
@@ -70,8 +71,8 @@ test('normal session uses the project workspace with the exact user prompt and n
 
 test('design session enforces read-only and native Plan Mode before the first prompt', async () => {
   const fake = fakeAdapter();
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ kind: 'design', project: '/workspace/demo', prompt: '设计多租户计费并拆解 DAG' });
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', spawnFn: () => fake.process });
+  const started = await manager.start({ kind: 'design', project: fixtureProject('/workspace/demo'), prompt: '设计多租户计费并拆解 DAG' });
   await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
   assert.equal(started.kind, 'design');
   // 只截取到首个 prompt：每轮结束后的护栏复核会产生额外的 set_mode/set_config_option，不属于首轮顺序断言范围。
@@ -90,26 +91,26 @@ test('design session enforces read-only and native Plan Mode before the first pr
 
 test('design session fails closed when read-only mode cannot be set', async () => {
   const fake = fakeAdapter({ failMode: true });
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', spawnFn: () => fake.process });
-  await assert.rejects(() => manager.start({ kind: 'design', project: '/workspace/demo', prompt: '设计新功能' }), /开启会话失败/);
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', spawnFn: () => fake.process });
+  await assert.rejects(() => manager.start({ kind: 'design', project: fixtureProject('/workspace/demo'), prompt: '设计新功能' }), /开启会话失败/);
   assert.equal(fake.requests.some(request => request.method === 'session/prompt'), false);
   assert.equal(manager.list().length, 0);
 });
 
 test('one active session per project and kind allows normal, scheduling and design to coexist', async () => {
   const fakes = [];
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', maxSessions: 3, spawnFn: () => { const fake = fakeAdapter(); fakes.push(fake); return fake.process; } });
-  await manager.start({ kind: 'normal', project: '/workspace/demo', prompt: '普通问答' });
-  await manager.start({ kind: 'scheduling', project: '/workspace/demo', prompt: '调度诊断' });
-  await manager.start({ kind: 'design', project: '/workspace/demo', prompt: '设计新功能' });
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', maxSessions: 3, spawnFn: () => { const fake = fakeAdapter(); fakes.push(fake); return fake.process; } });
+  await manager.start({ kind: 'normal', project: fixtureProject('/workspace/demo'), prompt: '普通问答' });
+  await manager.start({ kind: 'scheduling', project: fixtureProject('/workspace/demo'), prompt: '调度诊断' });
+  await manager.start({ kind: 'design', project: fixtureProject('/workspace/demo'), prompt: '设计新功能' });
   assert.deepEqual(manager.list().map(session => session.kind).sort(), ['design', 'normal', 'scheduling']);
-  await assert.rejects(() => manager.start({ kind: 'normal', project: '/workspace/demo', prompt: '重复普通会话' }), /已有进行中的普通会话/);
+  await assert.rejects(() => manager.start({ kind: 'normal', project: fixtureProject('/workspace/demo'), prompt: '重复普通会话' }), /已有进行中的普通会话/);
 });
 
 test('design session queue edits cannot smuggle slash commands', async () => {
   const fake = fakeAdapter();
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ kind: 'design', project: '/workspace/demo', prompt: '设计新功能' });
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', spawnFn: () => fake.process });
+  const started = await manager.start({ kind: 'design', project: fixtureProject('/workspace/demo'), prompt: '设计新功能' });
   const queued = await manager.send(started.id, '先补充一点背景');
   assert.equal(queued.queued.length, 1, '运行中的设计会话应把消息排进队列');
   await assert.rejects(() => manager.updateQueued(started.id, queued.queued[0].id, '/plan 偷偷切换模式'), /设计会话不接受斜杠命令/);
@@ -117,8 +118,8 @@ test('design session queue edits cannot smuggle slash commands', async () => {
 
 test('design session never auto-approves: even edits inside the writable dir wait for the owner, who rejects', async () => {
   const fake = fakeAdapter({ askPermission: true });
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', writableDir: process.cwd(), spawnFn: () => fake.process });
-  await manager.start({ kind: 'design', project: '/workspace/demo', prompt: '设计新功能' });
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', writableDir: process.cwd(), spawnFn: () => fake.process });
+  await manager.start({ kind: 'design', project: fixtureProject('/workspace/demo'), prompt: '设计新功能' });
   await waitFor(() => manager.list()[0]?.pendingPermissions?.length === 1);
   assert.ok(!fake.responses.some(response => response.id === 'perm-1'), '主人答复前不得回适配器（更不能自动放行）');
   const [session] = manager.list();
@@ -130,8 +131,8 @@ test('design session never auto-approves: even edits inside the writable dir wai
 
 test('design session re-verifies read-only + plan after each turn and errors on drift', async () => {
   const fake = fakeAdapter({ driftMode: true });
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', spawnFn: () => fake.process });
-  const started = await manager.start({ kind: 'design', project: '/workspace/demo', prompt: '设计新功能' });
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', spawnFn: () => fake.process });
+  const started = await manager.start({ kind: 'design', project: fixtureProject('/workspace/demo'), prompt: '设计新功能' });
   await waitFor(() => { const item = manager.list().find(entry => entry.id === started.id); return item && item.status === 'error'; });
   const session = manager.list().find(entry => entry.id === started.id);
   assert.match(session.error, /模式漂移/, '每轮结束后复核 read-only + plan，漂移必须置 error');

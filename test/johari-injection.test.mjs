@@ -2,6 +2,7 @@
 // 注入只是启动提示词的一段文本，不改对齐门语义、不新增硬门禁；失败降级为现状并告警。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { fixtureProject } from './session-project-fixture.mjs';
 import { PassThrough } from 'node:stream';
 import {
   SchedulingSessionManager,
@@ -51,7 +52,7 @@ const startWith = async (manager, options) => {
 };
 const newManager = options => {
   const fake = fakeAdapter();
-  const manager = new SchedulingSessionManager({ cwd: '/workspace/demo', adapterPath: '/fixed/acp.js', spawnFn: () => fake.process, ...options });
+  const manager = new SchedulingSessionManager({ cwd: fixtureProject('/workspace/demo'), adapterPath: '/fixed/acp.js', spawnFn: () => fake.process, ...options });
   manager.__fake = fake;
   return manager;
 };
@@ -76,7 +77,7 @@ test('启动注入文本含技能名、对齐门与 v1 标记，且声明子会�
 
 test('normal 会话首轮带乔哈里，用户输入保持逐字，分支纪律照旧', async () => {
   const manager = newManager();
-  const { parts } = await startWith(manager, { kind: 'normal', project: '/workspace/demo', prompt: '分析账单 API，不要修改文件' });
+  const { parts } = await startWith(manager, { kind: 'normal', project: fixtureProject('/workspace/demo'), prompt: '分析账单 API，不要修改文件' });
   assert.equal(parts[0].text, '分析账单 API，不要修改文件');
   const blocks = parts.slice(1).map(part => part.text).join('\n');
   assert.match(blocks, /aligning-with-johari-windows/);
@@ -86,12 +87,12 @@ test('normal 会话首轮带乔哈里，用户输入保持逐字，分支纪律�
 
 test('design 与 scheduling 会话启动上下文含乔哈里技能', async () => {
   const designManager = newManager();
-  const design = await startWith(designManager, { kind: 'design', project: '/workspace/demo', prompt: '设计多租户计费并拆解 DAG' });
+  const design = await startWith(designManager, { kind: 'design', project: fixtureProject('/workspace/demo'), prompt: '设计多租户计费并拆解 DAG' });
   assert.match(design.parts[0].text, /aligning-with-johari-windows/);
   assert.match(design.parts[0].text, /PRD/, '设计会话原有 PRD 引导不得回退');
 
   const schedulingManager = newManager({ hubScheduling: false });
-  const scheduling = await startWith(schedulingManager, { kind: 'scheduling', project: '/workspace/demo', prompt: '调度诊断' });
+  const scheduling = await startWith(schedulingManager, { kind: 'scheduling', project: fixtureProject('/workspace/demo'), prompt: '调度诊断' });
   assert.match(scheduling.parts[0].text, /aligning-with-johari-windows/);
   assert.match(scheduling.parts[0].text, /调度会话/, '调度会话原有护栏不得回退');
 });
@@ -99,14 +100,14 @@ test('design 与 scheduling 会话启动上下文含乔哈里技能', async () =
 test('worker 派发会话与回执修复会话完全不注入乔哈里', async () => {
   const workerManager = newManager();
   const worker = await startWith(workerManager, {
-    kind: 'normal', project: '/workspace/demo', prompt: '实现节点 johari-inject', workerLaunch: { use: 'codex' },
+    kind: 'normal', project: fixtureProject('/workspace/demo'), prompt: '实现节点 johari-inject', workerLaunch: { use: 'codex' },
   });
   assert.equal(worker.parts[0].text, '实现节点 johari-inject');
   assert.doesNotMatch(worker.parts.map(part => part.text).join('\n'), /乔哈里|aligning-with-johari-windows/);
 
   const repairManager = newManager();
   const repair = await startWith(repairManager, {
-    kind: 'normal', project: '/workspace/demo', prompt: '补回执', workerLaunch: { use: 'codex' }, workerReceiptRepair: true,
+    kind: 'normal', project: fixtureProject('/workspace/demo'), prompt: '补回执', workerLaunch: { use: 'codex' }, workerReceiptRepair: true,
   });
   assert.equal(repair.parts[0].text, '补回执');
   assert.doesNotMatch(repair.parts.map(part => part.text).join('\n'), /乔哈里|aligning-with-johari-windows/);
@@ -118,7 +119,7 @@ test('注入失败不阻断会话启动：降级为现状并告警', async () =>
   console.warn = (...args) => warnings.push(args.join(' '));
   try {
     const manager = newManager({ johariPrompt: () => { throw new Error('skill unavailable'); } });
-    const { started, parts } = await startWith(manager, { kind: 'normal', project: '/workspace/demo', prompt: '普通问答' });
+    const { started, parts } = await startWith(manager, { kind: 'normal', project: fixtureProject('/workspace/demo'), prompt: '普通问答' });
     assert.equal(started.status, 'running');
     assert.equal(parts[0].text, '普通问答');
     assert.doesNotMatch(parts.map(part => part.text).join('\n'), /aligning-with-johari-windows/);

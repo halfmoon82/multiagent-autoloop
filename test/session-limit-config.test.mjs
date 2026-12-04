@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { fixtureProject } from './session-project-fixture.mjs';
 import { PassThrough } from 'node:stream';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -100,9 +101,9 @@ test('默认上限 6：并发开满 6 个后再开被拒，文案带当前上限
   });
   assert.equal(manager.maxSessions, 6);
   try {
-    for (let i = 0; i < 6; i += 1) await manager.start({ project: `owner/project-${i}`, prompt: `任务${i}` });
+    for (let i = 0; i < 6; i += 1) await manager.start({ project: fixtureProject(`owner/project-${i}`), prompt: `任务${i}` });
     assert.equal(manager.list().length, 6);
-    await assert.rejects(manager.start({ project: 'owner/project-7', prompt: '超额' }), error => {
+    await assert.rejects(manager.start({ project: fixtureProject('owner/project-7'), prompt: '超额' }), error => {
       assert.match(error.message, /最多同时开启 6 个会话/);
       return true;
     });
