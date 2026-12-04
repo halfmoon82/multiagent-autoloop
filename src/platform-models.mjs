@@ -2,9 +2,10 @@
 // 唯一写入口 applyPlatformModels：在状态锁内原子改 rules.json（生成「平台×档位」执行者与分档规则）、
 // detour-policy.json（开发/审阅/调度主备，频限绕行共用）与 platform-models.json（开关、三档模型、会话设置）。
 // 不认识具体模型的好坏：成本排序与底线在 dag-tier.mjs；这里只把人选定的模型落到中台可执行的配置。
-import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { probeAcp } from './acp-probe.mjs';
 import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
 import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, resolveExecutable, codexHasCustomProvider } from './platform-probe.mjs';
@@ -12,6 +13,7 @@ import { readDetours, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
+import { consoleAcpPluginPath, workerPluginSource } from './console-acp-plugin.mjs';
 
 export class PlatformModelsError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 
@@ -22,6 +24,7 @@ const SESSION_KINDS = ['design', 'normal'];
 const TIER_RE = /^(.+)-tier-(light|standard|heavy)$/;
 const MODEL_RE = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
 const GENERATED_RULE = /·(light|standard|heavy)$/;
+const consoleWorkerScript = fileURLToPath(new URL('../scripts/console-acp-worker.mjs', import.meta.url));
 // 需要写权限的工作：开发与调度会话不能落到只读执行者上（审阅可以只读）。
 const WRITE_ROLES = new Set(['dev', 'coord']);
 // 会话能直接开的平台：Codex（内置 Codex ACP 适配器，带只读/工作区写沙箱）、Claude Code（claude-agent-acp）、
@@ -29,6 +32,7 @@ const WRITE_ROLES = new Set(['dev', 'coord']);
 // 设计会话固定 plan 模式、普通会话 default 模式，所有越出预授权范围的请求都出会话内决策卡由主人裁定。
 const SESSION_USES = new Set(['codex', 'claude', 'acp', 'console-acp']);
 const isAcp = agent => agent.use === 'acp' || agent.use === 'console-acp';
+const isAntigravity = agent => Array.isArray(agent?.command) && path.basename(agent.command[0] || '') === 'agy';
 
 export const tierAgentId = (platform, tier) => `${platform}-tier-${tier}`;
 export function parseTierAgent(id) {
@@ -101,13 +105,13 @@ export { codexHasCustomProvider };
 export const defaultProbe = agent => probePlatformSync(agent);
 export const defaultProbeAsync = (agent, options = {}) => probePlatform(agent, options);
 
-async function asyncPlatformProbe(raw, { includeAntigravity = true, env = process.env } = {}) {
+async function asyncPlatformProbe(raw, { includeAntigravity = true, env = process.env, probePlatform = defaultProbeAsync } = {}) {
   const keyOf = agent => JSON.stringify([agent.use, agent.program, agent.command]);
   const agents = new Map(Object.entries(raw.agents || {}).filter(([id, agent]) => !parseTierAgent(id) && !NON_AI_USES.has(agent.use)).map(([, agent]) => [keyOf(agent), agent]));
   const worker = Object.entries(raw.agents || {}).find(([id, agent]) => agent.worker && !parseTierAgent(id) && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.[1]?.worker;
   const virtual = includeAntigravity ? antigravityAgent({ worker, env }) : null;
   if (virtual && ![...agents.values()].some(agent => isAcp(agent) && JSON.stringify(agent.command) === JSON.stringify(virtual.command))) agents.set(keyOf(virtual), virtual);
-  const results = new Map(await Promise.all([...agents].map(async ([key, agent]) => [key, await defaultProbeAsync(agent, { env })])));
+  const results = new Map(await Promise.all([...agents].map(async ([key, agent]) => [key, await probePlatform(agent, { env })])));
   return agent => results.get(keyOf(agent)) || {};
 }
 export async function readPlatformModelsAsync(config, options = {}) {
@@ -365,9 +369,36 @@ function tierAgent(base, tier, model) {
       command.push(base.command[i]);
     }
     agent.command = [...command, '--model', model];
-    delete agent.model;
+    if (isAntigravity(base)) {
+      agent.use = 'console-acp';
+      agent.model = model;
+    }
+    else delete agent.model;
   } else agent.model = model;
   return agent;
+}
+
+function ensureConsoleAcpPlugin(config, env) {
+  const file = consoleAcpPluginPath(config.root);
+  const port = Number(config.port) || Number(env.AUTOLOOP_CONSOLE_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PlatformModelsError('无法确定本机控制台监听端口，未启用 Antigravity 任务桥接', 500);
+  const source = workerPluginSource({ node: process.execPath, script: consoleWorkerScript, consoleUrl: `http://127.0.0.1:${port}` });
+  if (existsSync(file) && readFileSync(file, 'utf8') === source) return false;
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const draft = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(draft, source, { mode: 0o600 });
+    chmodSync(draft, 0o600);
+    renameSync(draft, file);
+  } finally { try { unlinkSync(draft); } catch {} }
+  return true;
+}
+
+export function refreshConsoleAcpPlugin(config, { env = process.env } = {}) {
+  if (typeof config?.root !== 'string' || !config.root) return false;
+  const settings = loadSettings(config);
+  if (settings?.enabled !== true || !settings.platforms?.antigravity) return false;
+  return ensureConsoleAcpPlugin(config, env);
 }
 
 function buildRules(raw, settings, { dagProjects }) {
@@ -415,13 +446,13 @@ function atomicWrite(file, data) {
 }
 const stamp = now => now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, '').replace('T', '-');
 
-export async function applyPlatformModels(config, input, { check, catalog = defaultCatalog, dagProjects = [], fullAccessCapability = fullAccessCapabilityFor, env = process.env, now = () => new Date() } = {}) {
+export async function applyPlatformModels(config, input, { check, catalog = defaultCatalog, dagProjects = [], fullAccessCapability = fullAccessCapabilityFor, env = process.env, now = () => new Date(), probePlatform = defaultProbeAsync } = {}) {
   if (typeof check !== 'function') throw new PlatformModelsError('缺少中台配置校验', 500);
   try {
     return await withStateLockAsync(config, async () => {
       const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
       // 与读取接口同一偏好算平台 id（已保存设置 → 当前工作分配），页面提交的 id 才对得上。
-      const probe = await asyncPlatformProbe(raw, { env });
+      const probe = await asyncPlatformProbe(raw, { env, probePlatform });
       const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe, fullAccessCapability });
       const settings = validate(input, platforms);
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
@@ -443,6 +474,7 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       try {
         writeFileSync(draft, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
         await check(config, draft);
+        if (settings.enabled && settings.platforms.antigravity) ensureConsoleAcpPlugin(config, env);
         copyFileSync(config.rulesFile, path.join(directory, backup));
         renameSync(draft, config.rulesFile);
       } finally { try { unlinkSync(draft); } catch {} }

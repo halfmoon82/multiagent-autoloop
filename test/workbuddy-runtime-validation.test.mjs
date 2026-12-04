@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, statSync, chmodSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -32,9 +32,11 @@ function fixture(t) {
   let at = new Date('2026-12-02T00:00:00Z');
   let next = {};
   const fakes = [];
+  const spawned = [];
   const manager = new SchedulingSessionManager({ cwd: root, archiveRoot: root, now: () => at,
     sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform),
-    spawnFn: () => {
+    spawnFn: (command, args) => {
+      spawned.push({ command, args });
       if (next.spawnError) throw new Error('fixture spawn failed');
       const { transformResponse, ...options } = next;
       const fake = fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fixture reply' } }], ...options });
@@ -54,13 +56,130 @@ function fixture(t) {
     } });
   t.after(async () => { for (const session of manager.list()) await manager.close(session.id); manager.dispose(); rmSync(root, { recursive: true, force: true }); });
   const data = () => readPlatformModels(config, { catalog, probe, now: () => at });
-  return { root, cli, config, rules, manager, fakes, data,
+  return { root, cli, config, rules, manager, fakes, spawned, data,
     advance: ms => { at = new Date(at.getTime() + ms); }, next: value => { next = value; },
     save: () => writeFileSync(config.rulesFile, JSON.stringify(rules)),
     start: (kind = 'normal') => manager.start({ kind, project: root, platform: 'workbuddy', prompt: 'fixture prompt' }),
     done: async session => { await waitFor(() => ['idle', 'error'].includes(manager.list().find(s => s.id === session.id)?.status)); return manager.list().find(s => s.id === session.id); },
   };
 }
+
+test('Antigravity ACP selects tiered model through model and thought-level options without CLI model flags', async t => {
+  const f = fixture(t);
+  const configured = JSON.parse(readFileSync(path.join(f.root, 'platform-models.json'), 'utf8'));
+  configured.platforms.antigravity = { ...configured.platforms.workbuddy, light: 'gemini-4-neon-high' };
+  delete configured.platforms.workbuddy;
+  configured.sessions.normal.platform = 'antigravity';
+  writeFileSync(path.join(f.root, 'platform-models.json'), JSON.stringify(configured));
+  f.rules.agents.antigravity = { ...f.rules.agents.workbuddy, use: 'acp', command: [process.execPath, f.cli], name: 'Antigravity' };
+  delete f.rules.agents.workbuddy;
+  f.save();
+  let thoughtLevel = 'xhigh';
+  let modeChanges = 0;
+  f.next({ transformResponse(response, request) {
+    if (request?.method === 'session/new') response.result.configOptions = [
+      { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] },
+      { id: 'thought_level', category: 'thought_level', currentValue: 'xhigh', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+    ];
+    if (request?.method === 'session/set_config_option') {
+      if (request.params.configId === 'thought_level') thoughtLevel = request.params.value;
+      if (request.params.configId === 'mode' && ++modeChanges > 1) thoughtLevel = 'xhigh';
+      const model = request.params.configId === 'model' ? request.params.value : 'gemini-4-neon';
+      response.result.configOptions = [
+        { id: 'model', category: 'model', currentValue: model, options: [{ value: 'gemini-4-neon' }] },
+        { id: 'thought_level', category: 'thought_level', currentValue: thoughtLevel, options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+        ...(request.params.configId === 'mode' ? [{ id: 'mode', category: 'mode', currentValue: request.params.value }] : []),
+      ];
+    }
+  } });
+  const session = await f.manager.start({ kind: 'normal', project: f.root, platform: 'antigravity', prompt: 'fixture prompt' });
+  await f.done(session);
+  assert.equal(f.spawned[0].args.includes('--model'), false);
+  assert.deepEqual(f.fakes[0].requests.filter(r => r.method === 'session/set_config_option').slice(0, 3).map(r => [r.params.configId, r.params.value]), [
+    ['model', 'gemini-4-neon'], ['thought_level', 'high'], ['mode', 'default'],
+  ]);
+  assert.equal(f.manager.list()[0].reportedModel, 'gemini-4-neon-high');
+  await f.manager.send(session.id, 'follow up');
+  await f.done(session);
+  assert.equal(f.fakes[0].requests.filter(r => r.method === 'session/prompt').length, 2);
+  assert.deepEqual(f.fakes[0].requests.filter(r => r.method === 'session/set_config_option').slice(-3).map(r => [r.params.configId, r.params.value]), [
+    ['mode', 'default'], ['model', 'gemini-4-neon'], ['thought_level', 'high'],
+  ]);
+  assert.equal(f.manager.list()[0].reportedModel, 'gemini-4-neon-high');
+});
+
+for (const [fullAccessEnabled, expectedMode] of [[true, 'accept-edits'], [false, 'default']]) test(`Antigravity task tier applies its model and thought level before prompting (full access ${fullAccessEnabled ? 'on' : 'off'})`, async t => {
+  const f = fixture(t);
+  const model = 'gemini-4-neon-high';
+  if (!fullAccessEnabled) {
+    const file = path.join(f.root, 'platform-models.json');
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    settings.fullAccessByPlatform = { antigravity: false };
+    writeFileSync(file, JSON.stringify(settings));
+  }
+  const agy = path.join(f.root, 'agy');
+  writeFileSync(agy, `#!${process.execPath}\nprocess.stdin.resume();\n`);
+  chmodSync(agy, 0o755);
+  const command = [agy, 'acp', '--model', model];
+  f.rules.agents['antigravity-tier-heavy'] = {
+    name: 'Antigravity·heavy', worker: 'local', use: 'console-acp', access: 'edit', command,
+  };
+  f.save();
+  let thoughtLevel = 'xhigh';
+  f.next({ transformResponse(response, request) {
+    if (request?.method === 'session/new') response.result.configOptions = [
+      { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] },
+      { id: 'thought_level', category: 'thought_level', currentValue: 'xhigh', options: [{ value: 'high' }, { value: 'xhigh' }] },
+    ];
+    if (request?.method === 'session/set_config_option') {
+      if (request.params.configId === 'thought_level') thoughtLevel = request.params.value;
+      response.result.configOptions = [
+        { id: 'model', category: 'model', currentValue: request.params.configId === 'model' ? request.params.value : 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] },
+        { id: 'thought_level', category: 'thought_level', currentValue: thoughtLevel, options: [{ value: 'high' }, { value: 'xhigh' }] },
+        ...(request.params.configId === 'mode' ? [{ id: 'mode', category: 'mode', currentValue: request.params.value }] : []),
+      ];
+    }
+  } });
+  const session = await new ConsoleWorkerRequests(f.manager).start(f.config, {
+    requestId: randomUUID(), command, cwd: f.root, prompt: 'controlled task',
+  });
+  await f.done(session);
+  assert.deepEqual(f.spawned[0].args, ['acp'], 'the model marker must not reach agy');
+  const calls = f.fakes[0].requests;
+  assert.deepEqual(calls.filter(request => request.method === 'session/set_config_option').slice(0, 3).map(request => [request.params.configId, request.params.value]), [
+    ['model', 'gemini-4-neon'], ['thought_level', 'high'], ['mode', expectedMode],
+  ]);
+  assert.ok(calls.findIndex(request => request.method === 'session/prompt') > calls.findIndex(request => request.method === 'session/set_config_option' && request.params.configId === 'thought_level'));
+  assert.equal(f.manager.list()[0].reportedModel, model);
+});
+
+test('Antigravity ACP fails closed when the permission-mode change alters the selected thought level', async t => {
+  const f = fixture(t);
+  const configured = JSON.parse(readFileSync(path.join(f.root, 'platform-models.json'), 'utf8'));
+  configured.platforms.antigravity = { ...configured.platforms.workbuddy, light: 'gemini-4-neon-high' };
+  delete configured.platforms.workbuddy;
+  configured.sessions.normal.platform = 'antigravity';
+  writeFileSync(path.join(f.root, 'platform-models.json'), JSON.stringify(configured));
+  f.rules.agents.antigravity = { ...f.rules.agents.workbuddy, use: 'acp', command: [process.execPath, f.cli], name: 'Antigravity' };
+  delete f.rules.agents.workbuddy;
+  f.save();
+  f.next({ transformResponse(response, request) {
+    if (request?.method === 'session/new') response.result.configOptions = [
+      { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] },
+      { id: 'thought_level', category: 'thought_level', currentValue: 'high', options: [{ value: 'high' }, { value: 'xhigh' }] },
+    ];
+    if (request?.method === 'session/set_config_option') {
+      const thought = request.params.configId === 'thought_level' ? request.params.value : 'xhigh';
+      response.result.configOptions = [
+        { id: 'model', category: 'model', currentValue: 'gemini-4-neon' },
+        { id: 'thought_level', category: 'thought_level', currentValue: thought },
+        ...(request.params.configId === 'mode' ? [{ id: 'mode', category: 'mode', currentValue: request.params.value }] : []),
+      ];
+    }
+  } });
+  await assert.rejects(f.manager.start({ kind: 'normal', project: f.root, platform: 'antigravity', prompt: 'fixture prompt' }), /思考档位/);
+  assert.equal(f.fakes[0].requests.filter(r => r.method === 'session/prompt').length, 0);
+});
 
 test('unknown console ACP is explicitly selectable on shared API and admin without claiming authentication', async t => {
   const f = fixture(t);
