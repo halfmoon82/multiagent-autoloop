@@ -68,7 +68,14 @@ export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0
   install('调度会话执行', 'scheduling.message', sourceAgentId(coord), consoleDir, { resume: true, emits: { source, types: ['sched.command'] } });
   const actionScript = path.join(consoleDir, 'scripts/sched-action.mjs');
   const actions = next.rules.filter(rule => consumes(rule, source, 'sched.command'));
-  if (actions.length && (actions.length !== 1 || actions[0].name !== '调度动作执行' || next.agents[actions[0].to]?.use !== 'command' || !next.agents[actions[0].to].command?.includes(actionScript))) throw new Error('sched.command 接收者或安装路径冲突');
+  if (actions.length) {
+    const rule = actions[0]; const agent = next.agents[rule.to]; const command = agent?.command;
+    if (actions.length !== 1 || rule.name !== '调度动作执行' || rule.to !== 'sched-action' || agent?.use !== 'command'
+      || !Array.isArray(command) || command.length !== 2 || !path.isAbsolute(command[1])
+      || path.basename(command[1]) !== 'sched-action.mjs' || path.basename(path.dirname(command[1])) !== 'scripts'
+      || !/^node(?:\.exe)?$/.test(path.basename(command[0]))) throw new Error('sched.command 接收者或安装路径冲突');
+    agent.command = [process.execPath, actionScript]; rule.cwd = consoleDir;
+  }
   if (!actions.length) {
     if (next.agents['sched-action']) throw new Error('sched-action 执行者名称冲突');
     next.agents['sched-action'] = { name: '调度动作执行', worker: config.worker.name, use: 'command', command: [process.execPath, actionScript] };
