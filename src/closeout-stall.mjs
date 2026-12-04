@@ -4,7 +4,7 @@
 //
 // 保守原则（宁可漏，不可错催）：下列任一成立就不算太监——
 // - 会话还在忙、有待批权限、有排队消息；
-// - 空闲不足 STALL_GRACE_MS（主人通常 1–4 分钟内就会回，别抢话）；
+// - 空闲不足 STALL_GRACE_MS（与收口巡检同口径：从 agent 最新回复起满 30 分钟主人仍无新输入才催，主人 2026-12-04 确认）；
 // - 回复在请主人决策/确认/授权，或带 gate=paused；
 // - 回复写明按时间点自动复查（定时、cron、明早、具体日期）：这类等待由调度器兜底，不看空闲时长；
 // - 回复写明在等外部事件的通知（审阅者结论、CI、后台任务）且空闲不足 STALL_EVENT_GRACE_MS：
@@ -14,7 +14,7 @@
 // - 停得太久（超过 STALL_MAX_AGE_MS）：会话已被主人放弃，上线时也不追溯翻旧账。
 import { createHash } from 'node:crypto';
 
-export const STALL_GRACE_MS = 3 * 60 * 1000;
+export const STALL_GRACE_MS = 30 * 60 * 1000;
 export const STALL_EVENT_GRACE_MS = 30 * 60 * 1000;
 export const STALL_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const NUDGE_MARKER = '【会话收口自检】';
