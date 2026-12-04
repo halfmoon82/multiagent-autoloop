@@ -1,0 +1,177 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>会话流程与通知设计稿（新建会话 / 建议升级 / 通知随已读消失 / 收口后问关闭）</title>
+<style>
+body{font-family:-apple-system,"PingFang SC",sans-serif;margin:18px;color:#1d2a25;background:#fff}
+:root{--mut:#68756f;--line:#dde4e0;--ac:#157a65;--soft:#e4f3ee;--bad:#b44141;--warn:#a55b12}
+h1{font-size:17px;margin:0 0 4px}h2{font-size:15px;margin:26px 0 4px;border-top:2px solid #c9d1cd;padding-top:12px}h3{font-size:12px;margin:10px 0 4px;color:var(--mut)}
+.note{font-size:12px;color:var(--mut);line-height:1.6;margin:3px 0 8px;max-width:860px}.tag{font-size:10px;border-radius:8px;padding:1px 6px;background:#fff3df;color:var(--warn);margin-left:4px}
+.cols{display:flex;gap:18px;flex-wrap:wrap;align-items:flex-start}.col{flex:1;min-width:300px;max-width:430px}.col>b{display:block;font-size:12px;margin-bottom:4px}
+.app{background:#f4f6f8;border:1px solid #c9d1cd;border-radius:16px;padding:10px}.web{background:#fff;border:1px solid #c9d1cd;border-radius:8px;padding:10px}
+.states{display:grid;gap:10px}.st{border:1px dashed #b9c4be;border-radius:10px;padding:8px;background:#fafcfb;margin-bottom:8px}.st>i{display:block;font-style:normal;font-size:11px;color:var(--ac);font-weight:700;margin-bottom:6px}
+.field{border:1px solid var(--line);border-radius:8px;background:#fff;padding:7px 9px;font-size:13px;margin:5px 0}.field label{display:block;font-size:11px;color:var(--mut);margin-bottom:2px}
+.ta{border:1px solid var(--line);border-radius:6px;padding:6px;font-size:13px;min-height:44px;background:#fff}.ta.ph{color:#9aa6a0}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}.chip{border:1px solid var(--line);background:#fff;border-radius:14px;padding:4px 11px;font-size:12px}.chip.on{background:var(--ac);color:#fff;border-color:var(--ac)}
+.hint{font-size:12px;color:var(--mut);margin:4px 0}.bt{border:1px solid var(--line);background:#fff;border-radius:7px;padding:5px 11px;font-size:12px;display:inline-block}.pri{background:var(--ac);color:#fff;border-color:var(--ac)}
+.b{max-width:85%;padding:7px 10px;border-radius:12px;font-size:13px;margin:4px 0}.b.a{background:#eef2f0;border:1px solid var(--line)}.b.u{background:var(--ac);color:#fff;margin-left:auto}
+.card{border:1px solid var(--line);border-left:3px solid var(--ac);background:#fff;border-radius:8px;padding:9px;font-size:12px;margin:5px 0;line-height:1.55}.card.warn{border-left-color:var(--warn)}.card .row{display:flex;gap:6px;margin-top:7px;flex-wrap:wrap}
+.card.done{background:#f7faf9;color:var(--mut)}.ban{background:var(--soft);color:#0c5c4b;border:1px solid #bfe0d4;border-radius:8px;padding:7px 9px;font-size:12px;margin:4px 0}
+.shade{background:#2a2f2d;border-radius:14px;padding:8px;color:#fff}.shade .hd{font-size:11px;color:#aab5af;margin:0 4px 6px;display:flex;justify-content:space-between}
+.nt{background:#3a413e;border-radius:10px;padding:8px 10px;margin:5px 0;font-size:12px;line-height:1.45}.nt b{display:block;font-size:12px}.nt small{color:#aab5af}.nt.gone{opacity:.35;text-decoration:line-through}
+.badge{display:inline-block;min-width:18px;height:18px;border-radius:9px;background:var(--bad);color:#fff;font-size:11px;text-align:center;line-height:18px;padding:0 4px}
+table{border-collapse:collapse;font-size:12px;background:#fff;width:100%}td,th{border:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}th{background:#f0f3f2}
+</style>
+<h1>会话流程与通知设计稿（静态界面 + 交互，所有状态直接展开）</h1>
+<p class="note">待主人确认。对应 PRD <code>docs/2026-12-04-session-flow-notify-prd.md</code> 与 Spec 的三个界面节点：新建会话页（含建议升级卡）、通知随已读消失、收口后询问是否关闭会话。每个设计面左 App、右网页；虚线框是同一界面的不同状态，不需要点击。<span class="tag">新增</span> 表示此前没提过、请你重点看一眼的内容。</p>
+<h2>① 新建会话页（两端同一套）</h2>
+<p class="note">变化：去掉首句关键词「推荐」，类型默认「普通会话」。你手动点选类型始终优先。是否需要升级为设计会话，改由新会话的第一轮 agent 判断（见②）。</p>
+<div class="cols">
+<div class="col"><b>App</b><div class="app">
+<div class="st"><i>A. 默认状态（输入前、输入中都一样，不再随输入变化）<span class="tag">新增</span></i>
+<div class="field"><label>项目</label>留学辅导</div>
+<div class="field"><label>平台</label>Claude Code</div>
+<div class="chips"><span class="chip on">普通会话</span><span class="chip">设计会话</span><span class="chip">调度会话</span></div>
+<div class="hint">默认普通会话。需要从完整 PRD 开始的大项目，会话里会建议你改开设计会话。</div>
+<div class="ta">帮我把登录页的报错提示改成中文，顺便检查下其他页面</div>
+<div style="margin-top:8px"><span class="bt pri">创建会话</span></div></div>
+<div class="st"><i>B. 手动选了设计会话</i>
+<div class="chips"><span class="chip">普通会话</span><span class="chip on">设计会话</span><span class="chip">调度会话</span></div>
+<div class="hint">按你的选择创建设计会话。</div></div>
+</div></div>
+<div class="col"><b>网页</b><div class="web">
+<div class="st"><i>A. 默认状态</i>
+<div class="field"><label>项目</label>留学辅导</div>
+<div class="field"><label>平台</label>Claude Code</div>
+<div class="chips"><span class="chip on">普通会话</span><span class="chip">设计会话</span><span class="chip">调度会话</span></div>
+<div class="hint">默认普通会话。需要从完整 PRD 开始的大项目，会话里会建议你改开设计会话。</div>
+<div class="ta">帮我把登录页的报错提示改成中文，顺便检查下其他页面</div>
+<div style="margin-top:8px"><span class="bt pri">创建会话</span></div></div>
+<div class="st"><i>B. 手动选了设计会话</i>
+<div class="chips"><span class="chip">普通会话</span><span class="chip on">设计会话</span><span class="chip">调度会话</span></div>
+<div class="hint">按你的选择创建设计会话。</div></div>
+</div></div></div>
+<table style="margin-top:8px"><tr><th>交互</th><th>设计（App 与网页一致）</th></tr>
+<tr><td>输入首句</td><td>不再请求分类，类型选择不随输入变化，没有「· 推荐」后缀</td></tr>
+<tr><td>不选类型直接创建</td><td>创建普通会话</td></tr>
+<tr><td>手动选类型</td><td>按所选创建，优先于一切自动判断</td></tr>
+<tr><td>已存在同项目同类型会话</td><td>沿用现有 409 提示，不变</td></tr></table>
+
+<h2>② 会话里的「建议升级为设计会话」卡（两端同一套）<span class="tag">新增</span></h2>
+<p class="note">普通会话第一轮，agent 按 S1 评分判断。只有「总分 &gt;15、能拆出 3 个以上可同时开工的节点、预计跨会话或跨天」三条都满足才出这张卡；其余情况不出卡，也不输出评分行。拿不准一律不升级。你说「走复杂流程」时直接出卡。卡只是建议，不会自动切换。</p>
+<div class="cols">
+<div class="col"><b>App</b><div class="app">
+<div class="st"><i>A. 建议升级（待你选）</i>
+<div class="b u">做一个多租户的计费系统，从 PRD 开始</div>
+<div class="b a">这件事涉及多个模块，需要先把需求、验收和拆分定下来。</div>
+<div class="card warn"><b>建议改开设计会话</b><br>S1：17 → 建议设计会话<br>理由：可同时开工的节点约 4 个；预计跨天；失败代价高。<div class="row"><span class="bt pri">开设计会话</span><span class="bt">留在本会话</span></div></div></div>
+<div class="st"><i>B. 已选「开设计会话」</i>
+<div class="card done"><b>建议改开设计会话</b><br>已选：开设计会话</div>
+<div class="ban">已新建设计会话，并带上了本会话的摘要。本会话已自动关闭，转录保留在归档里。</div></div>
+<div class="st"><i>C. 已选「留在本会话」</i>
+<div class="card done"><b>建议改开设计会话</b><br>已选：留在本会话。本会话不再就此提醒。</div></div>
+<div class="st"><i>D. 新建设计会话失败</i>
+<div class="ban" style="background:#fdecec;color:#7d2323;border-color:#f0c4c4">没能新建设计会话：该项目已有进行中的设计会话（a1b2c3d4）。请先关闭它，或到那个会话里继续。本会话保持不变，不会关闭。</div></div>
+<div class="st"><i>E. 点选时本会话还在运行一轮<span class="tag">新增</span></i>
+<div class="ban">已新建设计会话。本会话还在运行一轮，不会被打断，这一轮结束后自动关闭。</div></div>
+</div></div>
+<div class="col"><b>网页</b><div class="web">
+<div class="st"><i>A. 建议升级（待你选）</i>
+<div class="b u">做一个多租户的计费系统，从 PRD 开始</div>
+<div class="b a">这件事涉及多个模块，需要先把需求、验收和拆分定下来。</div>
+<div class="card warn"><b>建议改开设计会话</b><br>S1：17 → 建议设计会话<br>理由：可同时开工的节点约 4 个；预计跨天；失败代价高。<div class="row"><span class="bt pri">开设计会话</span><span class="bt">留在本会话</span></div></div></div>
+<div class="st"><i>B. 已选「开设计会话」</i>
+<div class="card done"><b>建议改开设计会话</b><br>已选：开设计会话</div>
+<div class="ban">已新建设计会话，并带上了本会话的摘要。本会话已自动关闭，转录保留在归档里。</div></div>
+<div class="st"><i>C. 已选「留在本会话」</i>
+<div class="card done"><b>建议改开设计会话</b><br>已选：留在本会话。本会话不再就此提醒。</div></div>
+<div class="st"><i>D. 新建设计会话失败</i>
+<div class="ban" style="background:#fdecec;color:#7d2323;border-color:#f0c4c4">没能新建设计会话：该项目已有进行中的设计会话（a1b2c3d4）。请先关闭它，或到那个会话里继续。本会话保持不变，不会关闭。</div></div>
+<div class="st"><i>E. 点选时本会话还在运行一轮<span class="tag">新增</span></i>
+<div class="ban">已新建设计会话。本会话还在运行一轮，不会被打断，这一轮结束后自动关闭。</div></div>
+</div></div></div>
+<table style="margin-top:8px"><tr><th>交互</th><th>设计</th></tr>
+<tr><td>出卡条件</td><td>只在三条都满足或你明确说「走复杂流程」时出；日常请求不出卡、不显示评分行</td></tr>
+<tr><td>开设计会话</td><td>新建设计会话，首轮带本会话摘要；新建成功后自动关闭原普通会话，转录保留在归档里，需要时可从归档续接<span class="tag">已定</span></td></tr>
+<tr><td>关闭的时机</td><td>只在设计会话新建成功之后才关；新建失败不关。原会话正在运行一轮时不打断，等这一轮结束后再关</td></tr>
+<tr><td>留在本会话</td><td>卡变为已选定，不可再改；本会话不再就此提醒</td></tr>
+<tr><td>已选定后</td><td>只显示结果，不再有按钮；两端同步显示</td></tr>
+<tr><td>失败</td><td>如实显示原因，本会话保持不变，卡片仍可再选</td></tr></table>
+<h2>③ 通知随已读消失（仅 App，手机系统通知栏）<span class="tag">新增</span></h2>
+<p class="note">「看过」的口径：在手机 App 里打开该会话详情。网页端已读不联动。下面是同一个通知栏在不同时刻的样子；划线淡出的是被撤销的通知。角标数字与通知栏同步变化。</p>
+<div class="cols">
+<div class="col"><b>手机通知栏</b><div class="app">
+<div class="st"><i>A. 有 3 条会话回复 + 1 条待我允许</i>
+<div class="shade"><div class="hd"><span>NoMoTo</span><span>角标 <span class="badge">1</span></span></div>
+<div class="nt"><b>新会话回复 · 留学辅导</b><small>方案已改好，请看一下</small></div>
+<div class="nt"><b>新会话回复 · health-service-core</b><small>知识库已更新</small></div>
+<div class="nt"><b>新会话回复 · auto调度</b><small>PRD 已提交</small></div>
+<div class="nt"><b>待我允许 · auto调度</b><small>写入越出项目工作区</small></div></div></div>
+<div class="st"><i>B. 在 App 里打开了「留学辅导」「auto调度」两个会话详情</i>
+<div class="shade"><div class="hd"><span>NoMoTo</span><span>角标 <span class="badge">1</span></span></div>
+<div class="nt gone"><b>新会话回复 · 留学辅导</b><small>方案已改好，请看一下</small></div>
+<div class="nt"><b>新会话回复 · health-service-core</b><small>知识库已更新</small></div>
+<div class="nt gone"><b>新会话回复 · auto调度</b><small>PRD 已提交</small></div>
+<div class="nt"><b>待我允许 · auto调度</b><small>写入越出项目工作区</small></div></div>
+<div class="hint">划线的两条在你打开会话详情的当下从通知栏消失；没打开过的那条留着。</div></div>
+<div class="st"><i>C. 在会话里点了「允许一次」</i>
+<div class="shade"><div class="hd"><span>NoMoTo</span><span>角标 <span class="badge">0</span> 已清除</span></div>
+<div class="nt"><b>新会话回复 · health-service-core</b><small>知识库已更新</small></div>
+<div class="nt gone"><b>待我允许 · auto调度</b><small>写入越出项目工作区</small></div></div>
+<div class="hint">决策做完，对应的「待我允许」通知和角标一起消失。</div></div>
+</div></div>
+<div class="col"><b>边界情形</b><div class="app">
+<div class="st"><i>D. App 被系统杀掉后，你从别处（网页）处理了决策</i>
+<div class="hint">此时 App 不在运行，无法立刻撤销通知。下次你打开 App 的瞬间，已处理的通知一次性清掉，角标同步。<br><b>如实说明：</b>杀掉 App 期间通知会暂时还在，这一点需要真机验证后才能确认能否做到更早撤销，验证结果会写回 Spec。</div></div>
+<div class="st"><i>E. 同一会话又来了新回复</i>
+<div class="hint">被撤销后，同一会话的新回复会产生新的通知，不会被「已读」吞掉。</div></div>
+<div class="st"><i>F. 你只是点开通知栏的通知</i>
+<div class="hint">系统本来就会把被点的那条移除，行为不变；同时进入会话详情，按 A–C 的规则清理其余已看过的。</div></div>
+</div></div></div>
+<table style="margin-top:8px"><tr><th>时机</th><th>结果</th></tr>
+<tr><td>在 App 里打开会话详情</td><td>该会话的「新会话回复」通知撤销，角标重算</td></tr>
+<tr><td>在会话里处理决策卡（允许、拒绝、选项）</td><td>该会话对应的「待我允许」「待我决策」通知撤销，角标重算</td></tr>
+<tr><td>App 回到前台</td><td>以已处理状态为准，批量清掉已处理项</td></tr>
+<tr><td>未打开的会话</td><td>通知保持不变</td></tr>
+<tr><td>网页端已读</td><td>不联动（第二期再做）</td></tr></table>
+
+<h2>④ 收口完成后问「是否关闭本会话」（两端同一套）<span class="tag">新增</span></h2>
+<p class="note">收口巡检的催办规则本身没有界面变化：设计会话不催；调度会话要等它派发的 DAG 全部完成才催；普通会话只查自己留下的事项，且 agent 最新一条回复之后 30 分钟内你没有新输入才催。这里设计的是催办处理完之后的一张卡。收口完成后的关闭由你点，收口巡检不会自动关。（唯一的自动关闭见②：你选「开设计会话」且新建成功后，关闭原普通会话。）</p>
+<div class="cols">
+<div class="col"><b>App</b><div class="app">
+<div class="st"><i>A. 收口汇报全部处理完 → 出现询问卡</i>
+<div class="b a">【收口汇报】1. 回收 worktree：已处理。2. 补台账：已处理。</div>
+<div class="card warn"><b>收口已完成，是否关闭本会话？</b><br>本会话留下的事项都处理完了：分支已合并，worktree 已回收，台账已补。<div class="row"><span class="bt pri">关闭会话</span><span class="bt">保留</span></div></div></div>
+<div class="st"><i>B. 选了「关闭会话」</i>
+<div class="card done"><b>收口已完成，是否关闭本会话？</b><br>已选：关闭会话</div>
+<div class="ban">会话已关闭，转录保留在归档里。</div></div>
+<div class="st"><i>C. 选了「保留」</i>
+<div class="card done"><b>收口已完成，是否关闭本会话？</b><br>已选：保留。这一轮不再询问，下次收口完成时再问。</div></div>
+<div class="st"><i>D. 汇报里还有未完成项 → 不出卡</i>
+<div class="b a">【收口汇报】1. 回收 worktree：已处理。2. 补台账：PR #597 等待审阅合并。</div>
+<div class="hint">有未完成事项时不问是否关闭。</div></div>
+<div class="st"><i>E. 关闭失败</i>
+<div class="ban" style="background:#fdecec;color:#7d2323;border-color:#f0c4c4">没能关闭会话：会话仍在运行一轮。请等它结束后再试。卡片保持待选。</div></div>
+</div></div>
+<div class="col"><b>网页</b><div class="web">
+<div class="st"><i>A. 收口汇报全部处理完 → 出现询问卡</i>
+<div class="b a">【收口汇报】1. 回收 worktree：已处理。2. 补台账：已处理。</div>
+<div class="card warn"><b>收口已完成，是否关闭本会话？</b><br>本会话留下的事项都处理完了：分支已合并，worktree 已回收，台账已补。<div class="row"><span class="bt pri">关闭会话</span><span class="bt">保留</span></div></div></div>
+<div class="st"><i>B. 选了「关闭会话」</i>
+<div class="card done"><b>收口已完成，是否关闭本会话？</b><br>已选：关闭会话</div>
+<div class="ban">会话已关闭，转录保留在归档里。</div></div>
+<div class="st"><i>C. 选了「保留」</i>
+<div class="card done"><b>收口已完成，是否关闭本会话？</b><br>已选：保留。这一轮不再询问，下次收口完成时再问。</div></div>
+<div class="st"><i>D. 汇报里还有未完成项 → 不出卡</i>
+<div class="b a">【收口汇报】1. 回收 worktree：已处理。2. 补台账：PR #597 等待审阅合并。</div>
+<div class="hint">有未完成事项时不问是否关闭。</div></div>
+<div class="st"><i>E. 关闭失败</i>
+<div class="ban" style="background:#fdecec;color:#7d2323;border-color:#f0c4c4">没能关闭会话：会话仍在运行一轮。请等它结束后再试。卡片保持待选。</div></div>
+</div></div></div>
+<table style="margin-top:8px"><tr><th>交互</th><th>设计</th></tr>
+<tr><td>出卡条件</td><td>收口汇报里每一项都是「已处理」或「不需要处理」，且没有未完成事项</td></tr>
+<tr><td>关闭会话</td><td>走现有关闭接口，会话进入归档，转录保留</td></tr>
+<tr><td>保留</td><td>卡变为已选定；同一轮收口不再询问，下一次收口完成才再问</td></tr>
+<tr><td>已选定后</td><td>只显示结果，不可再改；两端同步显示</td></tr>
+<tr><td>系统行为</td><td>收口巡检不自动关闭；你一直不点，卡一直在，不再催</td></tr>
+<tr><td>样式</td><td>沿用会话内「需要您确认」卡片的现有样式，只是新增文案与两个按钮</td></tr></table>
+
+<h2>需要你确认</h2>
+<p class="note">1. 新建页去掉「推荐」后，类型默认普通会话，是否同意？<br>2. 「建议升级」卡的文案与两个按钮（开设计会话、留在本会话）是否同意？<br>3. 通知「看过」的口径只算手机 App 内打开会话详情，是否同意？<br>4. 收口完成后的询问卡文案与两个按钮（关闭会话、保留）是否同意？<br>确认后我把这份稿子登记为设计基线，再落盘 DAG 计划。如有任何一处要改，直接说哪一块、怎么改。</p>
