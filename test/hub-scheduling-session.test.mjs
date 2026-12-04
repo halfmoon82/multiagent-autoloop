@@ -29,8 +29,7 @@ const ARCHIVED_ID = 'aaaaaaaa-0000-0000-0000-000000000001';
 
 // 调度会话首轮 prompt 会落一份资料文件（AGENTS.md/契约/快照）；测试需要一个最小项目夹具。
 function fixtureProject() {
-  const dir = mkdtempSync(path.join(tmpdir(), 'sched-proj-'));
-  initSessionProject(dir);
+  const dir = initSessionProject(mkdtempSync(path.join(tmpdir(), 'sched-proj-')));
   writeFileSync(path.join(dir, 'AGENTS.md'), '# 项目规则\n必须 TDD。');
   mkdirSync(path.join(dir, 'docs'), { recursive: true });
   writeFileSync(path.join(dir, 'docs', 'scheduling-contract.md'), '# 契约');

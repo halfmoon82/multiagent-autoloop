@@ -155,8 +155,7 @@ test('prompt stays slim: no doc injection parameters are accepted or required', 
 test('starts inside the project repo and rejects missing or non-Git projects without spawning', async () => {
   const { mkdtempSync, mkdirSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
-  const repo = mkdtempSync((await import('node:path')).join(tmpdir(), 'target-repo-'));
-  initSessionProject(repo);
+  const repo = initSessionProject(mkdtempSync((await import('node:path')).join(tmpdir(), 'target-repo-')));
   let seenCwd;
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false,

@@ -9,7 +9,6 @@ import { PassThrough } from 'node:stream';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
@@ -22,7 +21,7 @@ import { buildSessionReplyNotification, NOTIFICATION_KINDS } from '../mobile/src
 import { createAuthorizeClient, buildAuthorizeView, buildCreateBody } from '../mobile/src/features/design-authorize/index.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
-const WORKTREE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const WORKTREE = fixtureProject('integration-project');
 const DIGEST = 'a'.repeat(64);
 
 // ---------- 公共夹具 ----------
