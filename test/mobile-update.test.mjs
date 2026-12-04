@@ -108,5 +108,8 @@ test('原生更新：清单声明安装权限与受限 FileProvider，插件已�
   assert.match(readFileSync(new URL('../mobile/app/native/java/cool/autoloop/console/MainActivity.java', import.meta.url), 'utf8'), /registerPlugin\(AutoloopUpdate\.class\)/);
   const build = readFileSync(new URL('../mobile/app/build-apk.mjs', import.meta.url), 'utf8');
   assert.match(build, /app-version\.json/);
-  assert.equal(JSON.parse(readFileSync(new URL('../mobile/app/package.json', import.meta.url), 'utf8')).version, '1.5.0');
+  // 2026-12-04 发布口径：App 版本必须与控制台根版本同步（#599 起不再把版本号写死在测试里，避免每次发版必红）。
+  const rootVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+  assert.match(rootVersion, /^\d+\.\d+\.\d+$/);
+  assert.equal(JSON.parse(readFileSync(new URL('../mobile/app/package.json', import.meta.url), 'utf8')).version, rootVersion);
 });
