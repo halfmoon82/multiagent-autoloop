@@ -114,3 +114,52 @@
 - 审阅要求：部署节点审阅必须核对进程与端口、线上版本、产物名与 sha256；任一不符 → rework。
 
 **验收**：`test/dag-controller-no-pr.test.mjs` 覆盖两类节点的分叉；`npm test` 全绿。
+
+## 7. 整合审阅（integration-review，run dagrun-mx8tnewz-c8411def g1a1，2026-12-04）
+
+只读审阅，不替节点返工。审阅对象：`origin/main` `5a2d71f`，含本计划 7 个功能节点合并结果：#615 deploy-node-no-pr、#616 trusted-write-paths、#617 closeout-gating、#620 session-type-first-turn、#643 notify-clear-on-read、#650 review-via-chain、#655 closeout-ask-close。
+
+### 7.1 结论
+
+**拦截：1 项 P1（§7.4 R-1）。** 主人 2026-12-04 定的「调度口令走新建页预选」（PRD §1.2b、本文 §3 session-type-first-turn 末两条、台账 `decision-dispatch-prompt-preselect-20261204`）网页和 App 都没有实现，deploy-live 不应在它补上之前执行。其余成功标准在代码与测试层面满足；全量验证绿。
+
+### 7.2 验证
+
+| 命令 | 结果 |
+|---|---|
+| `npm test`（干净环境：去掉 `AGENT_AUTOLOOP_HOME`、`ANTHROPIC_API_KEY`、`CLAUDECODE` 等会话变量） | 3054 项：3052 过、0 失败、2 跳过 |
+| `npm test`（原样继承 worker 会话环境） | 3042 过、10 失败；失败集中在 doctor、platform-probe、mobile-write-api、mobile-session-actions-write、integration-verify、workbuddy-runtime-validation，单独去掉上述变量后同 6 个文件 169/169 全过。属测试未隔离环境变量的旧问题（#524 已登记），非本计划引入，见 R-3 |
+| `npm run test:browser` | 6 个 spec 全 PASS（browser / dag / archive / design-verify ×2 / admin / update-agents） |
+| 冻结设计 verifier `session-flow-notify.verify.mjs`，4 个设计面全选 | 15 项交互标记全部命中，29 份采集，`ok=true` |
+
+### 7.3 设计面逐面核对（App 与网页）
+
+| 设计面 | 网页 | App | 核对 |
+|---|---|---|---|
+| ① 新建会话页 | `public/app.mjs` 默认普通会话、无「· 推荐」、手动优先；`public/index.html` 默认提示 | `mobile/app/www/pages/sessions.mjs` 同三项 | 默认提示文案两端逐字相同（`NEW_SESSION_DEFAULT_HINT`）；**缺调度口令预选（R-1）** |
+| ② 建议改开设计会话卡 | `public/views.mjs` `UPGRADE_TEXT` / `renderUpgradeCard` | `sessions.mjs` `UPGRADE_TEXT` / `upgradeCardNodes` | 文案对象逐字相同；五态（待选 / 已选开设计会话 / 已选留在本会话 / 新建失败 / 原会话运行中等本轮结束再关）两端都有 |
+| ③ 通知随已读消失 | 仅 App（按 PRD Q3 (a)，网页不联动） | `pages/notify.mjs` 打开会话、处理决策、回前台三处撤销；`src/push-dispatch.mjs` tag 带会话摘要 | 一致 |
+| ④ 收口后询问关闭 | `public/views.mjs` `CLOSEOUT_ASK_TEXT` / `renderCloseoutAskCard` | `sessions.mjs` `CLOSEOUT_ASK_TEXT` / `closeoutAskNodes` | 文案逐字相同；有未完成项不出卡、选保留收起、关闭失败显示原因卡保持待选，两端一致 |
+
+### 7.4 PRD 成功标准逐项
+
+| # | 标准 | 证据 | 结论 |
+|---|---|---|---|
+| 1 | 受信目录写入不出卡；白名单外仍出卡；强推/删远端仍拒 | `test/session-permission-matrix.test.mjs:345` 起 normal、design 各三组（受信放行、`..`/符号链接/`/tmp`/兄弟目录仍出卡、目录不存在不放行）；`:379` 调度会话不变、execute 不扩大；`:303` 强推 | 满足（线上审计日志待部署后看） |
+| 2 | 20 条真实首句回放，设计会话推荐比例下降且该进设计的仍被推荐 | 新建一律普通会话（`src/session-classify.mjs`、`src/server.mjs`），升级交首轮 agent 按 S1 出卡；PRD 写明阈值待主人定，回放样例不在本仓库 | 机制满足；真实首句回放未做（R-4） |
+| 3 | 普通会话开 PR 后由调度链派发审阅，会话不自等 | `test/session-review-dispatch.test.mjs:58`、`:103`、`:149`；`src/hub.mjs:115` `postReviewRequestEvent` | 满足（运行时待部署后实测） |
+| 4 | App 打开会话 / 处理决策后对应通知消失，未读不动 | `test/mobile-notify-clear.test.mjs` 44–194 行 12 项（含三开二剩一、后台打开不算、多控制台隔离） | 代码满足；App 被杀场景按 Spec 降级为下次打开时清理，真机未验（R-2） |
+| 5 | 收口巡检按类型分流、只查自己的事、静默 30 分钟 | `test/closeout-stall.test.mjs:45/56`（29:59 不催、30:00 催）、`:65`（用户消息重置）、`:79`（设计会话）、`:88–149`（调度会话 DAG 未完成不查）、`:207`（#593/#596 不催到无关会话）、`:167`（太监同口径） | 满足 |
+| 6 | 收口全部处理完问一次是否关闭；选保留本轮不再问 | `test/session-closeout-ask-close.test.mjs:29/37/58/79` | 满足 |
+| 7 | 声明 `producesPr:false` 的节点无提交直接进审阅、accepted 即验收 | `test/dag-controller-no-pr.test.mjs:9/22`；计划 `deploy-live` 已带 `producesPr:false` | 满足 |
+| 8 | 未声明的节点无提交仍按失败重派 | `test/dag-controller-no-pr.test.mjs:40` | 满足 |
+| 追加 | 调度口令预选（§3 补充验收） | 两端新建页 `input` 只刷新表单（`public/app.mjs:847`、`sessions.mjs:1914`），全仓库无口令识别代码与测试；#620 合并头 `9f0d450` 同样没有 | **未实现（R-1）** |
+
+### 7.5 剩余问题清单
+
+- **R-1（P1，拦截）调度口令预选缺失。** 决定于 2026-12-04 写入 PRD/Spec（提交 `2e2b29c`）并要求并入 #620，但 #620 最终合并内容不含该项，#608 已关闭。后果：主人拿派发口令新建会话会落到普通会话，普通会话不挂调度链工具，无法创建或推进 DAG，这正是主人指出的回退。需要一个补丁节点在网页与 App 新建页实现并补测试（§3 补充验收四条），合并后再执行 deploy-live。本节点写范围只有本文件，不代为实现。
+- **R-2（待真机）** 华为推送在 App 被杀时展示的通知能否按 tag 撤销，未真机验证；当前降级为下次打开 App 时一次性清理。部署后需主人真机看一次。
+- **R-3（P3，旧问题）** 部分测试未隔离 `AGENT_AUTOLOOP_HOME`、`ANTHROPIC_API_KEY`、`CLAUDECODE`，在 agent 会话里直接跑 `npm test` 会红 10 项，干净环境全绿。
+- **R-4（待主人）** S1 阈值为暂定，尚未用主人真实首句回放校准（PRD §7）。
+- **R-5（P3）** 已关闭的原普通会话在归档里没有标注「已升级为设计会话」（#620 已知后续）。
+- **R-6（运行时）** 审阅事件登记、收口巡检 30 分钟静默与询问关闭都是运行时行为，部署后各需一次实测。
