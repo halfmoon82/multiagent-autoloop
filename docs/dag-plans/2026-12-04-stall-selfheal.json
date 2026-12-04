@@ -1,0 +1,30 @@
+{
+ "plan_id": "2026-12-04-stall-selfheal",
+ "title": "等待卡死自动发现：过期等待叫醒调度会话 + 控制器心跳",
+ "nodes": [
+  {
+   "id": "stall-detect",
+   "title": "过期等待与控制器停摆必须叫醒调度会话",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "事故：2026-12-04 08:04 整合审阅节点回执 waiting，报告到期时间 07:45 已过，控制器静默冷却 4 小时且巡检对「有 dueAtMs 的等待」直接跳过，无人叫醒。复盘 docs/2026-12-04-dag-stall-selfheal-proposal.md，需求 docs/2026-12-04-stall-selfheal-spec.md。",
+    "output": "src/dag-controller.mjs parkWaiting()：detail.dueAt 在落地时已过期时给 n.waiting 加 needsReview:true（dueAtMs 冷却与 stallCount/escalated 语义不变）。src/dag-stall.mjs 新增 findDagWaitingNeedsReview（needsReview 且 now-waiting.at≥15 分钟→产出 stall，文案说明阻塞条件需重新核实）与 findDagControllerStalled（非终态 DAG 的 <runId>.controller.lock mtime 超 5 分钟→产出 stall），两者接进 sweepDagStalls 并共用既有去重表。src/dag-runtime.mjs 每轮 tick 成功后 touch 锁文件 mtime 作为心跳。",
+    "error_behavior": "唤醒投递失败逐轮重试并记日志，不静默丢弃；不做自动 revive，避免每 15 分钟烧一次 attempt；心跳刷新失败只记日志不影响推进。",
+    "acceptance_example": "test/dag-controller-waiting.test.mjs 断言过期 dueAt 停靠后 waiting.needsReview===true、未过期不设；test/dag-stall.test.mjs 断言 needsReview 15 分钟内不报、超过报；心跳 stale 报、fresh 不报；npm test 全绿（main 既有 4 条无关红除外）。",
+    "files": [
+     "src/dag-controller.mjs",
+     "src/dag-stall.mjs",
+     "src/dag-runtime.mjs",
+     "test/dag-controller-waiting.test.mjs",
+     "test/dag-stall.test.mjs"
+    ]
+   },
+   "issue": 595
+  }
+ ],
+ "epic": 594
+}
