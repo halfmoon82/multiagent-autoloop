@@ -325,8 +325,9 @@ test('adapter process exit clears pending decision cards (no stale buttons)', as
 
 // ---- trusted-write-paths（Q1 2026-12-04）：只放知识库与 Claude 记忆目录的 edit，不含 /tmp ----
 // 默认受信目录按 HOME 解析：用例把 HOME 指到临时目录，结束后还原。
+// AGENT_AUTOLOOP_HOME 指到用例自己的数据目录（默认不写 config.json → 用默认受信目录），避免读到本机真实配置。
 function withTrustedHome(kind, build, opts = {}) {
-  const saved = process.env.HOME;
+  const saved = { HOME: process.env.HOME, AGENT_AUTOLOOP_HOME: process.env.AGENT_AUTOLOOP_HOME };
   let trusted;
   return runKind(kind, e => {
     const home = path.join(e.root, 'fakehome');
@@ -334,8 +335,12 @@ function withTrustedHome(kind, build, opts = {}) {
     mkdirSync(trusted.kb, { recursive: true }); mkdirSync(trusted.memory, { recursive: true });
     mkdirSync(path.join(home, '.claude', 'projects', '-Volumes-x', 'other'), { recursive: true });
     process.env.HOME = home;
+    process.env.AGENT_AUTOLOOP_HOME = e.home;
+    if (opts.config !== undefined) writeFileSync(path.join(e.home, 'config.json'), typeof opts.config === 'string' ? opts.config : JSON.stringify(opts.config));
     return build(e, trusted, home);
-  }, opts).finally(() => { if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved; });
+  }, opts).finally(() => {
+    for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  });
 }
 for (const kind of ['normal', 'design']) {
   test(`${kind}: edits inside trusted dirs (knowledge-base, claude memory) are auto-approved with no owner card`, async () => {
@@ -379,6 +384,40 @@ test('trusted dirs do not widen execute and leave scheduling sessions unchanged'
   const s = await withTrustedHome('scheduling', (e, t) => [edit(path.join(t.kb, 'note.md')), edit(path.join(t.memory, 'MEMORY.md'))]);
   assert.deepEqual(s.out(0), { outcome: 'selected', optionId: 'deny' });
   assert.deepEqual(s.out(1), { outcome: 'selected', optionId: 'deny' });
+});
+
+// 审阅 R1/R2 P2：配置项必须真的进入运行路径——经 SchedulingSessionManager 的真实裁定链读 AGENT_AUTOLOOP_HOME/config.json。
+test('config wiring: trustedWritePaths [] in config.json disables the default trusted dirs at runtime', async () => {
+  const r = await withTrustedHome('normal', (e, t) => [edit(path.join(t.kb, 'note.md')), edit(path.join(t.memory, 'MEMORY.md'))], { config: { url: 'http://127.0.0.1:1', owner: 'o', trustedWritePaths: [] } });
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'deny' });
+  assert.equal(r.asked.length, 2, '配置为空数组时不再放行默认目录');
+});
+test('config wiring: a custom trustedWritePaths entry replaces the defaults at runtime (~ expands to HOME)', async () => {
+  const r = await withTrustedHome('design', (e, t, home) => {
+    mkdirSync(path.join(home, 'notes'), { recursive: true });
+    return [edit(path.join(home, 'notes', 'a.md')), edit(path.join(t.kb, 'note.md'))];
+  }, { config: { url: 'http://127.0.0.1:1', owner: 'o', trustedWritePaths: ['~/notes'] } });
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'allow' }, '自定义目录放行');
+  assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'deny' }, '覆盖后默认知识库不再放行');
+  assert.equal(r.asked.length, 1);
+  assert.ok(r.audit.some(item => item.decision === 'allowed' && /受信目录内编辑/.test(item.reason)));
+});
+test('config wiring: an unreadable config.json trusts nothing (fail closed)', async () => {
+  const r = await withTrustedHome('normal', (e, t) => [edit(path.join(t.kb, 'note.md'))], { config: '{not json' });
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' });
+  assert.equal(r.asked.length, 1);
+});
+test('config wiring: config changes take effect without restarting the session manager', async () => {
+  const { trustedWritePathsFromConfig } = await import('../src/session-permission.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'trusted-cfg-'));
+  assert.deepEqual(trustedWritePathsFromConfig(root, '/h'), ['/h/Documents/knowledge-base', '/h/.claude/projects/*/memory'], '无 config.json 用默认');
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ trustedWritePaths: ['/abs/kb'] }));
+  assert.deepEqual(trustedWritePathsFromConfig(root, '/h'), ['/abs/kb']);
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url: 'x' }));
+  assert.deepEqual(trustedWritePathsFromConfig(root, '/h'), ['/h/Documents/knowledge-base', '/h/.claude/projects/*/memory'], '未配置该项用默认');
+  assert.deepEqual(trustedWritePathsFromConfig('', '/h'), ['/h/Documents/knowledge-base', '/h/.claude/projects/*/memory'], '无数据目录用默认');
+  rmSync(root, { recursive: true });
 });
 
 test('resolveTrustedWritePaths: default, override, empty list, invalid type', async () => {
