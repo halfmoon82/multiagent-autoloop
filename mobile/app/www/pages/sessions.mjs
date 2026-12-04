@@ -3,6 +3,7 @@
 // 视图模型经相对路径 ../src/... 加载（受限静态服务 /mobile/src/）；Node 下不装配 DOM。
 import { renderIcons } from '../icons.mjs';
 import { copyText, fetchWithTimeout, createInflightGate, attachForegroundResume } from '../shell.mjs';
+import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 
 const loadViewModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
@@ -379,7 +380,7 @@ export function mount(ctx) {
     view: 'list', session: null, group: null, messages: [],
     follow: true, listScroll: 0, promptExpanded: false,
     drafts: { composer: '', question: '' }, respondingSince: 0,
-    projects: [], cards: [], newPrompt: '', selectedKind: null, platforms: [], selectedPlatform: '', permissionKey: '',
+    projects: [], cards: [], newPrompt: '', selectedKind: null, kindPicked: false, platforms: [], selectedPlatform: '', permissionKey: '',
     list: null, rawArchives: [], menuText: '',
   };
 
@@ -1911,8 +1912,14 @@ export function mount(ctx) {
   newProjects.addEventListener('change', () => { state.activeProject = newProjects.value; });
   newPlatform.addEventListener('change', () => { state.selectedPlatform = newPlatform.value; });
   // design:newsession-default-normal 类型默认普通会话：输入不请求首句分类，类型不随输入变化。
+  // design:newsession-dispatch-preselect 用户未手动选类型时，命中调度口令特征把类型预选成调度会话（不自动创建、不自动发送）。
   newPrompt.addEventListener('input', () => {
     state.newPrompt = newPrompt.value;
+    if (!state.kindPicked) {
+      const hit = looksLikeDispatchPrompt(newPrompt.value);
+      const next = hit ? 'scheduling' : null;
+      if (next !== state.selectedKind) state.selectedKind = next;
+    }
     renderNewForm();
   });
 
@@ -1934,7 +1941,9 @@ export function mount(ctx) {
     if (state.activeProject) newProjects.value = state.activeProject;
     if (newPrompt.value !== form.prompt) newPrompt.value = form.prompt;
     // design:newsession-no-recommend 没有「· 推荐」后缀；是否改开设计会话由会话第一轮 agent 判断。
-    newRecommend.textContent = form.selectedKind !== 'normal' ? `按你的选择创建${form.kindOptions.find(option => option.selected)?.label || '会话'}。` : NEW_SESSION_DEFAULT_HINT;
+    newRecommend.textContent = !state.kindPicked && state.selectedKind === 'scheduling'
+      ? DISPATCH_PRESELECT_HINT
+      : form.selectedKind !== 'normal' ? `按你的选择创建${form.kindOptions.find(option => option.selected)?.label || '会话'}。` : NEW_SESSION_DEFAULT_HINT;
     const ordered = ['normal', 'design', 'scheduling'].map(id => form.kindOptions.find(option => option.id === id)).filter(Boolean);
     newKinds.replaceChildren(...ordered.map(option => {
       const chip = node('button', {
@@ -1945,6 +1954,7 @@ export function mount(ctx) {
       // design:newsession-manual-wins 手动点选的类型优先，按所选创建。
       chip.addEventListener('click', () => {
         state.selectedKind = option.id;
+        state.kindPicked = true; // design:newsession-manual-wins 手动点选后不再自动改类型
         renderNewForm();
       });
       return chip;
@@ -1967,6 +1977,7 @@ export function mount(ctx) {
         ctx.hooks?.haptic?.success?.();
         state.newPrompt = '';
         state.selectedKind = null;
+        state.kindPicked = false;
         showView('list');
         await reload();
       } catch (error) {
@@ -1978,6 +1989,9 @@ export function mount(ctx) {
   });
   newView.querySelector('.sessions-back').addEventListener('click', goList);
   newButton.addEventListener('click', () => {
+    // 草稿会保留（既有设计），所以重进新建页要按保留的文本重算预选，否则口令草稿会以普通会话提交。
+    state.kindPicked = false;
+    state.selectedKind = looksLikeDispatchPrompt(state.newPrompt) ? 'scheduling' : null;
     showView('new');
     renderNewForm();
     // 平台清单每次进入新建页刷新一次；读取失败保留「默认平台」，不阻断创建。
