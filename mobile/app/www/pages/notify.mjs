@@ -227,6 +227,56 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     return controller.syncReplyContext();
   };
 
+  // ---- 通知随已读消失（Spec notify-clear-on-read；PRD Q3 (a)：「看过」只算手机 App 内打开会话详情）----
+  // 原生按 tag（服务端 <kind>:<id 摘要>）与存活期本地通知 id 撤销；桥缺方法（旧安装包）或抛错一律静默，
+  // 撤销失败不影响通知与角标主流程。
+  const native = (method, payload) => {
+    try {
+      const api = win?.AutoloopNotify;
+      if (api && typeof api[method] === 'function') api[method](JSON.stringify(payload));
+    } catch { /* 撤销失败不影响主流程 */ }
+  };
+  const clearIds = (kind, ids) => { if (ids.length) native('clearNotifications', { kind, ids }); };
+  const isVisible = () => doc?.visibilityState !== 'hidden';
+  // design:notify-clear-on-open-session：App 前台停在某会话详情即撤销该会话的「新会话回复」通知；
+  // 未打开的会话不动。同一会话之后的新回复产生新通知（去重键含回复序号，见 contract）。
+  let clearedActive = null;
+  const clearActiveSession = ({ force = false } = {}) => {
+    if (!isVisible()) { clearedActive = null; return; } // 后台停在详情不算看过；回前台再算
+    const id = str(win?.AutoloopActiveSession).trim() || null;
+    if (!id) { clearedActive = null; return; }
+    if (!force && id === clearedActive) return;
+    clearedActive = id;
+    clearIds('session-reply', [id]);
+  };
+  // design:notify-clear-on-decision：决策卡（待办、待我允许）处理后撤销对应通知，角标由 syncCards 同轮重算。
+  // 存活期：与上一轮开放集合比对，消失的逐条撤销（覆盖本地通知与推送通知）。
+  // design:notify-clear-on-foreground：每次刷新（挂载首轮、app.mjs 回前台 force 刷新、答卡后刷新）把
+  // 「仍开放」的集合交给原生，按 tag 批量撤销其余已处理项——App 被杀期间处理过的，降级为下次打开时一次性清理。
+  // 会话列表本轮没拿到时不知道权限是否已处理，「待我允许」不清理也不比对。
+  let lastOpen = null; // { todo: Set, 'permission-request': Set | null }
+  // 存活期本地通知没有 tag（原生按 descriptor.id 的 hashCode 发布）：强制刷新时把「已无未决权限」的会话逐个交给
+  // 原生按 id 撤销，覆盖进程被杀前发出、仍留在通知栏的本地「待我允许」。
+  const clearHandled = (cards, sessions, { force = false } = {}) => {
+    if (!Array.isArray(cards)) return; // 状态缺卡片列表：不知道哪些已处理，不清理
+    const todo = new Set((Array.isArray(cards) ? cards : [])
+      .filter(card => str(card?.state).trim() === 'open')
+      .map(card => str(card?.id ?? card?.cardId).trim()).filter(Boolean));
+    const permission = Array.isArray(sessions)
+      ? new Set(sessions.filter(item => Array.isArray(item?.pendingPermissions) && item.pendingPermissions.some(p => p && str(p.id).trim()))
+        .map(item => str(item.id).trim()).filter(Boolean))
+      : null;
+    if (lastOpen) {
+      clearIds('todo', [...lastOpen.todo].filter(id => !todo.has(id)));
+      if (permission && lastOpen['permission-request']) clearIds('permission-request', [...lastOpen['permission-request']].filter(id => !permission.has(id)));
+    }
+    if (permission && force) clearIds('permission-request', sessions.map(item => str(item?.id).trim()).filter(id => id && !permission.has(id) && !lastOpen?.['permission-request']?.has(id)));
+    lastOpen = { todo, 'permission-request': permission || lastOpen?.['permission-request'] || null };
+    const keep = { todo: [...todo] };
+    if (permission) keep['permission-request'] = [...permission];
+    native('pruneNotifications', { keep });
+  };
+
   // 刷新 App 内状态：复用固定只读 API，按契约生成通知并同步角标；授权失效立即停服。
   let lastRefresh = -Infinity;
   const refreshState = async ({ force = false } = {}) => {
@@ -246,6 +296,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
       if (Array.isArray(sessions)) { badgeSessions = sessions; try { renderDesignConfirm(sessions); } catch { /* 确认卡渲染失败不影响通知 */ } }
       const visible = doc?.visibilityState !== 'hidden';
       controller.syncCards(state?.cards, state?.nodeEvents, sessions, { appVisible: visible, activeSessionId: win?.AutoloopActiveSession || null });
+      try { clearHandled(state?.cards, sessions, { force }); clearActiveSession({ force: true }); } catch { /* 撤销失败不影响主流程 */ }
     } catch (error) {
       if (error?.status === 401) controller.handleUnauthorized();
     }
@@ -476,6 +527,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   const handle = setTimer(() => {
     const next = signature();
     if (next !== lastSignature) { lastSignature = next; void refreshConsoles(); } else void flushPending();
+    try { clearActiveSession(); } catch { /* 撤销失败不影响定时检查 */ }
     return syncContext();
   }, checkMs);
   return () => {
