@@ -1,0 +1,259 @@
+{
+  "plan_id": "2026-12-04-central-push-service",
+  "title": "发行方集中推送服务（免账号绑定、明文最小化通知、多控制台）",
+  "design": {
+    "manifestPath": "docs/design/2026-12-04-central-push-baseline/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-04-central-push-baseline/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "push-service-core",
+      "title": "推送服务核心：绑定令牌/设备与控制台身份/幂等/限流封禁/偏好（fake 华为可测）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-0",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "docs/2026-12-04-central-push-service-prd.md（已确认，d1 免账号安装身份、d2 控制台与设备分别限额+自动封禁、d4 留存）与 docs/2026-12-04-central-push-service-spec.md。现状：仓库无独立推送服务，控制台直连华为。",
+        "output": "新增独立服务包 push-service/：1) 版本化 HTTPS API：绑定令牌申请（单次、10 分钟）与消费、设备 Token 注册/更新/注销、偏好同步、事件提交、解绑；2) 服务管理 consoleId/deviceId/eventId，每个控制台独立可轮换可撤销的发送身份，APK 不含可跨控制台写入的长期共享密钥；3) 幂等键 事件ID×设备ID；4) 控制台与设备分别限流、请求大小限制、事件白名单，持续异常身份自动封禁且不影响他人；5) 存储抽象（PostgreSQL 生产、内存/SQLite 测试）；6) 日志与指标不含正文、Token、绑定令牌、凭据。",
+        "error_behavior": "令牌过期/重复使用/已撤销：明确错误码，不建立第二条绑定；被封禁控制台提交：拒绝并返回原因；校验失败不泄露其他租户信息。",
+        "acceptance_example": "push-service 自带测试（在 Spec 中固定命令）：绑定单次与过期、多控制台隔离、解绑即停、幂等并发、限流与自动封禁、日志脱敏；RED→GREEN。",
+        "files": [
+          "push-service/src/api.mjs",
+          "push-service/src/binding.mjs",
+          "push-service/src/identity.mjs",
+          "push-service/src/ratelimit.mjs",
+          "push-service/src/store.mjs",
+          "push-service/test/core.test.mjs",
+          "push-service/package.json"
+        ]
+      },
+      "risk": [
+        "security",
+        "data"
+      ]
+    },
+    {
+      "id": "push-service-delivery",
+      "title": "推送服务投递：华为 Push Kit 发送、重试、状态分层、24 小时留存清理与指标",
+      "depends_on": [
+        "push-service-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "docs/2026-12-04-central-push-service-spec.md；push-service-core 的存储与事件接收；d3 摘要规则（只用会话标题≤30 字）、d4 留存（正文 24 小时、设备映射解绑后 30 天内删除）、d5 只统计不设目标。",
+        "output": "1) 华为 OAuth 凭据只读服务端秘密配置，token 缓存刷新；2) 按设备发送 notification 消息，正文 `[项目名] 会话摘要有新回复`，项目名与标题限长、去控制字符、凭据清洗，载荷只含事件类型/事件ID/来源控制台/不透明路由ID；3) 内部状态 queued/provider-accepted/retrying/failed/expired，无设备回执不生成 delivered；4) 有限重试，Token 失效标记停发；5) 24 小时过期删除正文，解绑后 30 天内清理设备映射；6) 分阶段指标（提交、接受、厂商接受、失败分类、过期、点击）与告警钩子，对外标明分母；7) 凭据缺失时整体停用并如实标注。",
+        "error_behavior": "华为超时/限流：有限重试到 24 小时后 expired 并删正文；单设备失败不阻断其他设备；凭据过期或配额耗尽：告警且不静默丢弃。",
+        "acceptance_example": "push-service 测试（fake 华为 API）：重试与 expired、Token 失效、状态分层无 delivered、留存清理、日志不含正文与 Token、凭据轮换。",
+        "files": [
+          "push-service/src/dispatch.mjs",
+          "push-service/src/huawei.mjs",
+          "push-service/src/retention.mjs",
+          "push-service/src/metrics.mjs",
+          "push-service/test/delivery.test.mjs"
+        ]
+      },
+      "risk": [
+        "security",
+        "data"
+      ]
+    },
+    {
+      "id": "console-push-client",
+      "title": "控制台侧改造：事件改投集中服务、绑定令牌申请、发送身份保管",
+      "depends_on": [
+        "push-service-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "docs/2026-12-04-central-push-service-spec.md 控制台章节；现状：src/push-dispatch.mjs（11-29 方案）按设备直连华为。本计划取代该发送方式，沿用四类事件、revision 去重、白名单与凭据清洗、按控制台偏好。",
+        "output": "1) 推送分发器改为向 push.westatement.cn（可配置）提交事件，使用绑定阶段得到的控制台发送身份；2) 绑定令牌申请 API（供 App 绑定页与控制台展示）；3) 发送身份与服务地址只存运行目录 config，不进仓库、浏览器、日志；4) 提交失败有限重试并可观察，不阻塞 DAG/会话/规则；5) 去掉控制台持有华为凭据的配置项。",
+        "error_behavior": "服务不可达：脱敏日志、有限重试，轮询通知不受影响；未绑定或未配置：推送整体停用并如实标注。",
+        "acceptance_example": "npm test：fake 推送服务覆盖四类事件提交、重试不阻塞、身份不入日志、未配置停用；RED→GREEN。",
+        "files": [
+          "src/push-dispatch.mjs",
+          "src/config.mjs",
+          "src/server.mjs",
+          "src/device-auth.mjs",
+          "test/push-dispatch.test.mjs",
+          "test/push-bind-token-api.test.mjs"
+        ]
+      },
+      "risk": [
+        "security"
+      ]
+    },
+    {
+      "id": "app-push-registration",
+      "title": "App 注册与点击路由：Token 上报到集中服务、多控制台来源切换",
+      "depends_on": [
+        "push-service-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "docs/2026-12-04-central-push-service-spec.md App 章节；沿用已确认的点击路由行为（切到来源控制台并打开事项，来源失效明确提示不误跳）。",
+        "output": "1) mobile/src/features/push-registration：Token 获取/上报/刷新/注销纯逻辑，改为向集中服务提交，不再逐控制台维护同一 Token；2) 路由载荷解析（来源控制台标识+不透明路由ID）；3) 华为 SDK 仅含应用公开标识，不含 OAuth client secret 与服务端密钥；4) 注册状态对外暴露给设置页（ok/register-failed/service-down/console-blocked）。",
+        "error_behavior": "Token 获取/注册失败：状态如实上报给 UI，保留轮询与手动刷新降级；来源控制台失效：给出提示，不跳到其他控制台。",
+        "acceptance_example": "npm test：注册/刷新/注销、路由解析、来源失效、APK 配置不含服务端秘密的静态检查；RED→GREEN。",
+        "files": [
+          "mobile/src/features/push-registration/index.mjs",
+          "mobile/src/features/push-registration/state.mjs",
+          "mobile/app/android/app/src/main/AndroidManifest.xml",
+          "test/push-registration.test.mjs"
+        ]
+      },
+      "risk": [
+        "security"
+      ]
+    },
+    {
+      "id": "app-push-status-ui",
+      "title": "设置页推送状态行：正常/注册失败/服务不可用/控制台被封禁",
+      "depends_on": [
+        "app-push-registration"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "已批准设计基线 surface push-status（docs/design/2026-12-04-central-push-baseline，主人 2026-12-04 确认设计稿）；app-push-registration 暴露的状态。",
+        "output": "在设置页「通知偏好」中新增「推送服务」状态行，按设计稿呈现四种状态与重试入口；状态只表述推送是否可用，不写已送达；既有总开关与按控制台开关不变。",
+        "error_behavior": "状态读取失败时显示服务不可用并保留轮询；渲染用安全文本方式。",
+        "acceptance_example": "npm test + npm run test:browser：四种状态渲染、重试触发重新注册、不出现「已送达」字样；浏览器回归遵守原子操作纪律。",
+        "files": [
+          "mobile/app/www/pages/notify.mjs",
+          "mobile/app/www/pages/notify.css",
+          "test/mobile-push-status.test.mjs",
+          "test/mobile-push-status.browser.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "push-status"
+          ],
+          "states": [
+            "ok",
+            "register-failed",
+            "service-down",
+            "console-blocked"
+          ],
+          "interactions": [
+            "retry-register"
+          ]
+        }
+      }
+    },
+    {
+      "id": "app-push-bind-ui",
+      "title": "绑定控制台页：明文处理说明、绑定码输入与结果",
+      "depends_on": [
+        "app-push-registration",
+        "console-push-client"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "已批准设计基线 surface push-bind（docs/design/2026-12-04-central-push-baseline）；控制台绑定令牌 API 与 App 注册逻辑。",
+        "output": "新增绑定页：先显示「不是端到端加密」说明并须勾选同意；输入绑定码（10 分钟、单次有效，设计会话建议值已随设计稿确认）；结果展示成功、已过期、已被使用、服务不可达，失败不显示为成功。",
+        "error_behavior": "绑定码错误/过期/已使用/网络失败：明确提示，不建立第二条绑定。",
+        "acceptance_example": "npm test + npm run test:browser：同意前不可继续、六种状态渲染、绑定码提交往返、失败不显示成功。",
+        "files": [
+          "mobile/app/www/pages/push-bind.mjs",
+          "mobile/app/www/pages/push-bind.css",
+          "test/mobile-push-bind.test.mjs",
+          "test/mobile-push-bind.browser.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "push-bind"
+          ],
+          "states": [
+            "consent",
+            "enter-code",
+            "success",
+            "expired",
+            "used",
+            "unreachable"
+          ],
+          "interactions": [
+            "accept-consent",
+            "submit-code"
+          ]
+        }
+      }
+    },
+    {
+      "id": "app-push-manage-ui",
+      "title": "已绑定控制台管理页：列表、确认解绑、空状态",
+      "depends_on": [
+        "app-push-registration",
+        "push-service-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "已批准设计基线 surface push-manage（docs/design/2026-12-04-central-push-baseline）；服务端解绑 API。",
+        "output": "新增管理页：列出已绑定控制台与绑定时间；解绑前确认，说明立即停止推送、待发通知清除、设备数据 30 天内删除；无绑定时显示空状态。",
+        "error_behavior": "解绑请求失败：保留该行并提示重试，不显示为已解绑。",
+        "acceptance_example": "npm test + npm run test:browser：列表渲染、确认/取消、解绑后该行消失、失败保留。",
+        "files": [
+          "mobile/app/www/pages/push-manage.mjs",
+          "mobile/app/www/pages/push-manage.css",
+          "test/mobile-push-manage.test.mjs",
+          "test/mobile-push-manage.browser.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "push-manage"
+          ],
+          "states": [
+            "list",
+            "confirm-unbind",
+            "empty"
+          ],
+          "interactions": [
+            "unbind-console"
+          ]
+        }
+      }
+    },
+    {
+      "id": "push-e2e-acceptance",
+      "title": "阶段 A 联通验收清单：本机控制台 + 主人手机 APK（真机步骤单独授权）",
+      "depends_on": [
+        "push-service-delivery",
+        "console-push-client",
+        "app-push-status-ui",
+        "app-push-bind-ui",
+        "app-push-manage-ui"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-3",
+      "status": "planned",
+      "complexity": "light",
+      "contract": {
+        "input": "docs/2026-12-04-central-push-service-prd.md 第 12 节阶段 A、第 14 节上线前置条件。",
+        "output": "交付验收文档 docs/2026-12-04-central-push-device-acceptance.md：fake 华为的自动化回归结果，加主人手机真机清单（绑定、被杀后系统通知、Token 刷新、点击切到来源控制台、解绑即停、日志无正文）；列出上线前置项（DNS、证书、备案范围、具名主体、华为账号与自分类权益、隐私说明）的当前状态。",
+        "error_behavior": "真机步骤需华为账号与 Push 服务就绪并经主人单独授权，未授权只交付自动化部分并如实标注未覆盖。",
+        "acceptance_example": "npm test 与 npm run test:browser 与 push-service 测试全绿；文档逐条标注已验证/未验证。",
+        "files": [
+          "docs/2026-12-04-central-push-device-acceptance.md"
+        ]
+      }
+    }
+  ]
+}

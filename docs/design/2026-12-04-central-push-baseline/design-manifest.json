@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "designId": "central-push-service-2026-12-04",
+  "artifacts": [
+    {
+      "path": "docs/design/2026-12-04-central-push-baseline/refs/central-push-app.html",
+      "sha256": "66bb9c31b7309a5bfe34f8b1d21637b774310ad526960b57978701ee78cac12b"
+    },
+    {
+      "path": "docs/design/2026-12-04-central-push-baseline/verifiers/central-push.verify.mjs",
+      "sha256": "818eee004f26851d1580301a697a1709e532ac2006588dc01fdc8261e879d78b"
+    },
+    {
+      "path": "docs/design/2026-12-04-central-push-baseline/verifiers/central-push-fallback.mjs",
+      "sha256": "912473ae1a679c1252c2790909739d0fbd5ba435ecfa6248e69782477adc1341"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-04-central-push-baseline/verifiers/central-push.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-04-central-push-baseline/verifiers/central-push-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "push-status",
+      "route": "settings#notify",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "ok",
+        "register-failed",
+        "service-down",
+        "console-blocked"
+      ],
+      "interactions": [
+        "retry-register"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-04-central-push-baseline/refs/central-push-app.html"
+      ]
+    },
+    {
+      "id": "push-bind",
+      "route": "settings#bind",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "consent",
+        "enter-code",
+        "success",
+        "expired",
+        "used",
+        "unreachable"
+      ],
+      "interactions": [
+        "accept-consent",
+        "submit-code"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-04-central-push-baseline/refs/central-push-app.html"
+      ]
+    },
+    {
+      "id": "push-manage",
+      "route": "settings#manage",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "list",
+        "confirm-unbind",
+        "empty"
+      ],
+      "interactions": [
+        "unbind-console"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-04-central-push-baseline/refs/central-push-app.html"
+      ]
+    }
+  ]
+}
