@@ -71,6 +71,7 @@ test('Antigravity task tier generation sends model markers through the console w
   const raw = baseRules();
   raw.agents.antigravity = { name: 'Antigravity', worker: 'w', use: 'acp', command: [agy, 'acp'], access: 'edit' };
   const config = setup(raw);
+  config.port = 50761;
   try {
     writeFileSync(agy, `#!${process.execPath}\nif (process.argv[2] === '--version') { console.log('fixture agy'); process.exit(0); }\nprocess.stdin.on('data', chunk => { const request = JSON.parse(chunk.toString()); const result = request.id === 1 ? { protocolVersion: 1 } : { sessionId: 'fixture', configOptions: [{ id: 'mode', options: [{ value: 'default' }, { value: 'accept-edits' }] }] }; process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n'); });\n`);
     chmodSync(agy, 0o755);
@@ -92,6 +93,36 @@ test('Antigravity task tier generation sends model markers through the console w
     }
     assert.ok(existsSync(path.join(config.root, 'plugins/console-acp/agent.ts')));
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(config.root, { recursive: true, force: true }); }
+});
+
+test('Antigravity worker plugin targets the console actual ephemeral listen port', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-antigravity-port-'));
+  const agy = path.join(root, 'agy');
+  const raw = baseRules();
+  raw.agents.antigravity = { name: 'Antigravity', worker: 'w', use: 'acp', command: [agy, 'acp'], access: 'edit' };
+  const config = setup(raw);
+  config.platformCheck = async () => {};
+  const server = createConsoleServer({ ...config, host: '127.0.0.1', port: 0, hubUrl: 'http://127.0.0.1:1', ownerKey: 'test-owner' });
+  try {
+    writeFileSync(agy, `#!${process.execPath}\nif (process.argv[2] === '--version') { console.log('fixture agy'); process.exit(0); }\nprocess.stdin.on('data', chunk => { const request = JSON.parse(chunk.toString()); const result = request.id === 1 ? { protocolVersion: 1 } : { sessionId: 'fixture', configOptions: [{ id: 'mode', options: [{ value: 'default' }, { value: 'accept-edits' }] }] }; process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n'); });\n`);
+    chmodSync(agy, 0o755);
+    const url = await listen(server);
+    const response = await fetch(`${url}/api/admin/platform-models`, {
+      method: 'PUT', headers: { origin: url, 'x-console-request': '1', 'content-type': 'application/json' },
+      body: JSON.stringify(settings({
+        platforms: { ...settings().platforms, antigravity: { light: 'gemini-4-neon-high', standard: 'gemini-4-neon-xhigh', heavy: 'gemini-4-hydrogen-medium' } },
+        roles: { dev: { primary: 'antigravity', fallback: 'claude' }, review: { primary: 'antigravity', fallback: 'codex-full' }, coord: { primary: 'antigravity', fallback: 'claude' } },
+        sessions: { coord: { tier: 'light' }, design: { platform: 'antigravity', tier: 'light' }, normal: { platform: 'antigravity', tier: 'standard' } },
+      })),
+    });
+    assert.equal(response.status, 200, await response.text());
+    const plugin = readFileSync(path.join(config.root, 'plugins/console-acp/agent.ts'), 'utf8');
+    assert.ok(plugin.includes(url), `plugin must call the actual listener ${url}`);
+  } finally {
+    if (server.listening) await close(server);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(config.root, { recursive: true, force: true });
+  }
 });
 
 test('平台自动发现：只列 AI 执行者，排除脚本与生成的分档执行者；带默认模型与可选模型', () => {

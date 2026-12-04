@@ -380,7 +380,8 @@ function tierAgent(base, tier, model) {
 
 function ensureConsoleAcpPlugin(config, env) {
   const file = consoleAcpPluginPath(config.root);
-  const port = Number(config.port) || Number(env.AUTOLOOP_CONSOLE_PORT) || 50761;
+  const port = Number(config.port) || Number(env.AUTOLOOP_CONSOLE_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PlatformModelsError('无法确定本机控制台监听端口，未启用 Antigravity 任务桥接', 500);
   const source = workerPluginSource({ node: process.execPath, script: consoleWorkerScript, consoleUrl: `http://127.0.0.1:${port}` });
   if (existsSync(file) && readFileSync(file, 'utf8') === source) return false;
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });

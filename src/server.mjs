@@ -950,6 +950,10 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     return jsonResponse(res, 404, { error: '没有这个控制台地址' });
   });
+  server.on('listening', () => {
+    const address = server.address();
+    if (address && typeof address === 'object') config.port = address.port;
+  });
   // §6.3 重启后按 Hub 事项恢复调度会话视图；由启动脚本在 listen 后调用。失败只记录，不阻止控制台启动。
   server.restoreSchedulingSessions = () => schedulingSessions.restoreFromHub().catch(error => {
     console.error(`[console] 恢复 Hub 调度会话失败：${error.message}`);
