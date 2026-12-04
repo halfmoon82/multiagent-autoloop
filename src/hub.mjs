@@ -109,3 +109,9 @@ export async function postSchedulingEvent(config, event) {
 export async function readSchedulingEvent(config, eventId) {
   return hubRequest(config, `/v1/events/${encodeURIComponent(eventId)}`, { auth: 'source' });
 }
+
+// review-via-chain：普通会话开 PR 后由控制台登记「待审阅 PR」事件（type=chain.pr.review，触发「PR独立审阅」规则）。
+// 用事件来源密钥投递；event.id 按 PR + 提交生成，重复投递由 Hub 幂等去重（返回 duplicate）。
+export async function postReviewRequestEvent(config, event) {
+  return hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' });
+}
