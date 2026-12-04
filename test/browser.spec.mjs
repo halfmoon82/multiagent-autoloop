@@ -403,33 +403,35 @@ try {
   catch (error) { console.log('DIALOG DIAGNOSTIC:', await page.locator('#rule-dialog').innerText()); console.log('HUB REQUESTS:', hub.requests.map(x => x.url)); throw error; }
   const saved = JSON.parse(readFileSync(rulesFile, 'utf8')); assert.equal(saved.rules.at(-1).name, '手机创建测试');
   await page.getByRole('button', { name: '会话管理', exact: false }).click();
-  // 新建会话对话框全链（设计基线）：打开 → 输入首轮提示词 → 语义分类 → 手动覆盖 → 确认门 → 创建后出现在列表。
+  // 新建会话对话框全链（设计稿 ①）：打开 → 默认普通会话 → 输入不改类型、无「推荐」→ 手动选择优先 → 确认门 → 创建后出现在列表。
   await page.locator('#session-new').click();
   await page.locator('#new-session-dialog').waitFor({ state: 'visible' });
-  // 步骤1 打开：对话框结构与初始态
+  // 步骤1 打开：对话框结构与初始态（默认普通会话）
   assert.ok((await page.locator('#new-session-dialog .dialog-heading').innerText()).includes('新建会话'), 'dialog heading must show 新建会话');
   assert.equal(await page.locator('#new-session-project').isVisible(), true, 'dialog project select must be visible');
   assert.equal(await page.locator('#new-session-request').isVisible(), true, 'dialog prompt textarea must be visible');
-  assert.equal(await page.locator('#classification-title').innerText(), '等待输入', 'classification must start at waiting state');
-  assert.equal(await page.locator('[data-type-override]').count(), 4, 'dialog must offer 4 override options');
+  assert.equal(await page.locator('#classification-title').innerText(), '普通会话', 'type must default to 普通会话');
+  assert.equal(await page.locator('[data-type-override]').count(), 3, 'dialog offers 3 session types, no 自动');
+  assert.equal(await page.locator('[data-type-override="normal"]').getAttribute('aria-pressed'), 'true', 'normal is preselected');
   assert.equal(await page.locator('#create-session').isDisabled(), true, 'create button must be disabled before a prompt is entered');
   await page.locator('#new-session-project').selectOption(demoRepo);
-  // 步骤2 输入首轮提示词：实时语义分类 + 理由 + 契约
+  // 步骤2 输入首轮提示词：类型不随输入变化，没有「推荐」后缀
   await page.locator('#new-session-request').fill('设计一个多租户计费方案并拆解为可并行的 DAG');
-  await page.waitForFunction(() => document.querySelector('#classification-title')?.textContent?.includes('设计会话'), null, { timeout: 5000 });
-  assert.ok((await page.locator('#classification-reason').innerText()).includes('PRD'), 'classification reason must be shown');
-  assert.ok((await page.locator('#classification-contract').innerText()).includes('Plan Mode'), 'design contract must be shown');
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('#classification-title').innerText(), '普通会话', 'typing must not change the type');
+  assert.ok(!(await page.locator('#new-session-dialog').innerText()).includes('推荐'), 'no 推荐 suffix anywhere in the dialog');
+  assert.ok((await page.locator('#classification-reason').innerText()).includes('会话里会建议你改开设计会话'), 'default hint explains in-session upgrade');
   assert.equal(await page.locator('#create-session').isEnabled(), true, 'create button must enable after a prompt is entered');
-  // 步骤3 手动覆盖：按钮态与标题、契约同步
-  await page.locator('[data-type-override="normal"]').click();
-  assert.ok((await page.locator('#classification-title').innerText()).includes('普通会话 · 手动指定'), 'manual override must mark the classification');
-  assert.equal(await page.locator('[data-type-override="normal"]').getAttribute('aria-pressed'), 'true', 'override button must expose pressed state');
-  assert.ok((await page.locator('#classification-contract').innerText()).includes('不组装额外提示词'), 'override must update the contract');
-  await page.locator('[data-type-override="auto"]').click();
-  assert.ok((await page.locator('#classification-title').innerText()).includes('设计会话 · 推荐'), 'returning to auto must restore the recommendation');
+  // 步骤3 手动选择：按钮态与标题、契约同步
+  await page.locator('[data-type-override="design"]').click();
+  assert.ok((await page.locator('#classification-title').innerText()).includes('设计会话 · 手动指定'), 'manual pick must mark the type');
+  assert.equal(await page.locator('[data-type-override="design"]').getAttribute('aria-pressed'), 'true', 'picked button must expose pressed state');
+  assert.ok((await page.locator('#classification-reason').innerText()).includes('按你的选择创建设计会话'), 'manual hint');
+  assert.ok((await page.locator('#classification-contract').innerText()).includes('Plan Mode'), 'design contract must be shown');
   // 步骤4 确认门：确认前不创建会话、不发送首轮
   await page.locator('#new-session-request').fill('排查失败任务并恢复调度规则');
-  await page.waitForFunction(() => document.querySelector('#classification-title')?.textContent?.includes('调度会话'), null, { timeout: 5000 });
+  await page.locator('[data-type-override="scheduling"]').click();
+  assert.ok((await page.locator('#classification-title').innerText()).includes('调度会话'), 'manual scheduling pick');
   assert.equal(schedulingSessions.startCalls?.length || 0, 0, 'no session turn may run before the user confirms');
   // 步骤5 确认创建：会话出现在对应 tab 与列表，对话框关闭
   await page.locator('#create-session').click();
