@@ -88,7 +88,8 @@ export function scanFiles(files) {
   const hits = [];
   for (const file of files) {
     if (file.st.isSymbolicLink()) { hits.push(`${file.rel}：符号链接`); continue; }
-    if (KERNEL_PATH.test(file.rel) && !MOBILE_WEB_PATH.test(file.rel)) hits.push(`${file.rel}：上游内核文件`);
+    // 先在 App 网页资源目录内剥掉前缀再判：www 里再出现 app/ 段（如 mobile/app/www/app/x.mjs）仍按内核拦。
+    if (KERNEL_PATH.test(file.rel.replace(MOBILE_WEB_PATH, ''))) hits.push(`${file.rel}：上游内核文件`);
     if (SECRET_FILE.test(file.rel) && !SECRET_FILE_OK.test(file.rel)) hits.push(`${file.rel}：密钥文件`);
     if (!file.st.isFile() || file.st.size > MAX_SCAN_BYTES) continue;
     const buffer = readFileSync(file.abs);

@@ -94,6 +94,12 @@ test('发布包带上控制台运行必需的移动端模块，但不带 android
   }
 });
 
+test('守门：App 网页资源里再嵌套 app/ 段仍按内核拦', () => {
+  const root = fakeSource();
+  put(root, 'mobile/app/www/app/kernel.mjs', 'upstream\n');
+  assertFails(root, /mobile\/app\/www\/app\/kernel\.mjs.*内核/);
+});
+
 test('APK 只进附件清单（记录 sha256），不拷进发布目录', () => {
   const root = fakeSource();
   const apkDir = workdir();
