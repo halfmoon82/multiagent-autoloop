@@ -1,6 +1,7 @@
 // 按会话 kind 的 ACP 权限裁定（纯函数，无副作用；审计与连接由 scheduling-session.mjs 负责）。
 // 原则：提示词护栏无强制层不构成约束，权限在这里机械化强制；任何无法识别的请求一律 fail closed。
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export const HUB_SERVER = 'autoloop-hub';
@@ -50,6 +51,66 @@ export function isWithin(root, target) {
   const resolved = resolveReal(target);
   return Boolean(resolved) && (resolved === realRoot || resolved.startsWith(realRoot + path.sep));
 }
+
+// ---- 受信写入目录（Q1 2026-12-04：只放知识库与 Claude 记忆目录，不含 /tmp）----
+// 默认值在调用时按当前 HOME 解析；`*` 只匹配一层目录名。配置项 trustedWritePaths 覆盖默认（见 config.mjs）。
+export function defaultTrustedWritePaths(home = os.homedir()) {
+  return [path.join(home, 'Documents', 'knowledge-base'), path.join(home, '.claude', 'projects', '*', 'memory')];
+}
+
+// 规范化配置值：缺省用默认；显式 [] 表示不信任任何目录；类型非法告警回退默认；非绝对路径条目丢弃；~/ 按 home 展开。
+export function normalizeTrustedWritePaths(value, home = process.env.HOME || os.homedir()) {
+  if (value === undefined || value === null) return defaultTrustedWritePaths(home);
+  if (!Array.isArray(value)) {
+    console.warn('[config] trustedWritePaths 需为字符串数组，已回退默认');
+    return defaultTrustedWritePaths(home);
+  }
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const expanded = item === '~' || item.startsWith('~/') ? path.join(home || '', item.slice(1)) : item;
+    if (path.isAbsolute(expanded)) out.push(path.normalize(expanded));
+    else console.warn(`[config] trustedWritePaths 条目 ${JSON.stringify(item)} 不是绝对路径，已忽略`);
+  }
+  return out;
+}
+
+// 运行路径的配置接线：每次裁定现读 AGENT_AUTOLOOP_HOME/config.json 的 trustedWritePaths，改配置无需重启。
+// 没有数据目录或没有 config.json 用默认；config.json 存在但读不了/不是合法 JSON 时不信任任何目录（fail closed，出卡）。
+export function trustedWritePathsFromConfig(root = process.env.AGENT_AUTOLOOP_HOME, home = process.env.HOME || os.homedir()) {
+  if (!root) return defaultTrustedWritePaths(home);
+  let config;
+  try { config = JSON.parse(readFileSync(path.join(root, 'config.json'), 'utf8')); }
+  catch (error) { return error?.code === 'ENOENT' ? defaultTrustedWritePaths(home) : []; }
+  if (!config || typeof config !== 'object') return [];
+  return normalizeTrustedWritePaths(config.trustedWritePaths, home);
+}
+
+// 把受信目录模式展开成真实存在的目录；不存在、不是目录、本身是符号链接的一律不算（不存在不放行）。
+export function expandTrustedRoots(patterns) {
+  const roots = [];
+  for (const pattern of Array.isArray(patterns) ? patterns : []) {
+    if (typeof pattern !== 'string' || !path.isAbsolute(pattern)) continue;
+    let candidates = [path.parse(pattern).root];
+    for (const part of path.normalize(pattern).slice(path.parse(pattern).root.length).split(path.sep).filter(Boolean)) {
+      const next = [];
+      for (const base of candidates) {
+        if (part === '..') continue; // 受信目录配置里的 .. 不展开，整条丢弃
+        if (part.includes('*')) {
+          if (part !== '*') continue; // 只支持整段 `*`
+          try { for (const entry of readdirSync(base, { withFileTypes: true })) if (entry.isDirectory()) next.push(path.join(base, entry.name)); } catch { /* 目录不存在 */ }
+        } else next.push(path.join(base, part));
+      }
+      candidates = next;
+    }
+    for (const dir of candidates) {
+      try { const st = lstatSync(dir); if (st.isDirectory() && !st.isSymbolicLink()) roots.push(dir); } catch { /* 不存在不放行 */ }
+    }
+  }
+  return roots;
+}
+
+function isWithinTrusted(roots, target) { return roots.some(root => isWithin(root, target)); }
 
 // ---- shell 命令分析（普通会话）----
 function tokenize(command) {
@@ -308,7 +369,7 @@ export function mergeCall(known, toolCall) {
 }
 
 // kind: normal | scheduling | design。返回 { allow, reason, toolKind, command, paths, optionId }。
-export function decideByKind({ kind, params, known, workspace, writableDir }) {
+export function decideByKind({ kind, params, known, workspace, writableDir, trustedWritePaths }) {
   const call = mergeCall(known, params?.toolCall);
   const toolKind = text(call.kind) || null;
   const paths = (Array.isArray(call.locations) ? call.locations : []).map(location => text(location?.path)).filter(Boolean);
@@ -348,6 +409,12 @@ export function decideByKind({ kind, params, known, workspace, writableDir }) {
     if (!root) return result(deny('没有可写范围'));
     if (!paths.length) return result(deny('编辑请求缺少文件路径'));
     if (paths.every(file => isWithin(root, file))) return result(permit(kind === 'scheduling' ? '调度脚本目录内编辑' : '项目工作区内编辑'));
+    // 受信目录只放行 edit，只对普通与设计会话生效；调度会话不变。路径逐个 realpath 判定，.. 与符号链接逃逸不命中。
+    if (kind !== 'scheduling') {
+      // 调用方显式传入优先；否则按 AGENT_AUTOLOOP_HOME/config.json 现读（scheduling-session 的真实裁定链走这里）。
+      const trusted = expandTrustedRoots(trustedWritePaths ?? trustedWritePathsFromConfig());
+      if (trusted.length && paths.every(file => isWithin(root, file) || isWithinTrusted(trusted, file))) return result(permit('受信目录内编辑'));
+    }
     return result(kind === 'scheduling' ? deny('调度会话只能编辑 AGENT_AUTOLOOP_HOME/scripts') : ask('写入越出项目工作区，需要主人确认'));
   }
   if (kind === 'scheduling') return result(deny(`调度会话不允许 ${toolKind}（shell/网络/合并等远端动作由派发的 worker 执行）`));

@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, composerStatusText, renderComposerStatusLine } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el } from './views.mjs';
@@ -359,6 +359,19 @@ document.addEventListener('click', async event => {
       const [sessionId, decisionId, ...rest] = id.split('|'); const option = rest.join('|');
       await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/decisions/${encodeURIComponent(decisionId)}`, { method: 'POST', body: JSON.stringify({ option }) });
       showNotice(`已选定「${option}」，已告知设计会话。`); await refresh(); return;
+    }
+    // design:upgrade-open-design / design:upgrade-stay 网页点「建议改开设计会话」卡：id = 会话|design 或 stay。
+    // 失败（含 409）由 showActionError 如实显示原因；服务端同时把原因记在卡上，刷新后卡仍可再选。
+    if (action === 'session-upgrade') {
+      const [sessionId, choice] = id.split('|');
+      let result;
+      try { result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/upgrade`, { method: 'POST', body: JSON.stringify({ choice }) }); }
+      catch (error) { await refresh(); throw error; }
+      if (choice === 'design' && result.session) {
+        showNotice(result.originClosed ? UPGRADE_TEXT.closed : result.closePending ? UPGRADE_TEXT.closePending : `已新建设计会话，并带上了本会话的摘要。本会话没能自动关闭（${result.closeError || '原因未知'}），可以手动关闭。`);
+        state.sessionTab = 'design'; state.selectedSession = result.session.id; state.archivedView = '';
+      } else showNotice(UPGRADE_TEXT.choseStay);
+      await refresh(); return;
     }
     if (action === 'answer-choice') { const split = id.lastIndexOf(':'); const answered = await api(`/api/cards/${id.slice(0, split)}/answer`, { method: 'POST', body: JSON.stringify({ choice: Number(id.slice(split + 1)) }) }); showNotice(wakeNotice(answered)); await refresh(); return; }
     if (action === 'delegate-card') {
@@ -724,8 +737,11 @@ $('archived-toggle').addEventListener('click', () => { state.archivedOpen = !sta
 document.querySelectorAll('.session-kind-tabs [data-kind]').forEach(tab => tab.addEventListener('click', () => { state.sessionTab = tab.dataset.kind; state.selectedSession = ''; state.sessionQuery = ''; $('session-search').value = ''; render(); }));
 $('session-search').addEventListener('input', event => { state.sessionQuery = event.target.value; render(); });
 
-// 新建会话对话框（设计基线 new-session-dialog）：打开 → 输入首轮提示词实时语义分类 → 手动覆盖 → 确认门 → 创建反馈。
+// 新建会话对话框（设计稿 ① new-session-page）：打开 → 输入首轮提示词 → 手动选类型（默认普通会话）→ 确认门 → 创建反馈。
 // 确认前不创建会话、不发送任何首轮；确认后一次调用按确认的 kind 创建并随首轮发送。
+// design:newsession-default-normal 类型默认普通会话，不再请求首句分类，类型不随输入变化。
+// design:newsession-no-recommend 没有「· 推荐」后缀；是否改开设计会话由会话第一轮 agent 判断（见「建议改开设计会话」卡）。
+// design:newsession-manual-wins 手动点选的类型优先于一切自动判断，按所选创建。
 const KIND_NAMES = { normal: '普通会话', scheduling: '调度会话', design: '设计会话' };
 const CLASS_META = {
   normal: { icon: '○', title: '普通会话', reason: '单次问答、分析或普通开发，不需要调度协调或 PRD 引导。', contract: '普通会话：直接创建于项目工作区，不组装额外提示词。' },
@@ -734,26 +750,24 @@ const CLASS_META = {
 };
 const newSessionDialog = $('new-session-dialog');
 const overrideButtons = [...document.querySelectorAll('[data-type-override]')];
-let typeOverride = 'auto';
-let classification = null; // 服务端语义分类结果 { kind, reason }
-let classifiedText = '';
+// 两端同一套文案（设计稿 ①）：默认态提示升级由会话内建议；手动选了别的类型就按所选创建。
+const NEW_SESSION_DEFAULT_HINT = '默认普通会话。需要从完整 PRD 开始的大项目，会话里会建议你改开设计会话。';
+const NEW_SESSION_MANUAL_HINT = '按你的选择创建{kind}。';
+let typeOverride = 'normal';
+let typePicked = false; // 主人是否手动点过类型（预填入口视同手动）
 
+function selectType(kind, picked) {
+  typeOverride = CLASS_META[kind] ? kind : 'normal';
+  typePicked = picked;
+  overrideButtons.forEach(button => { const active = button.dataset.typeOverride === typeOverride; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active)); });
+}
 function paintClassification() {
   const text = $('new-session-request').value.trim();
   $('create-session').disabled = !text;
-  const kind = typeOverride === 'auto' ? classification?.kind : typeOverride;
-  const meta = kind ? CLASS_META[kind] : null;
-  if (!text || !meta) {
-    classification = text ? classification : null;
-    $('classification-icon').textContent = '○';
-    $('classification-title').textContent = '等待输入';
-    $('classification-reason').textContent = '普通问答/分析、调度协调、复杂 PRD 设计会进入不同会话协议。';
-    $('classification-contract').textContent = CLASS_META.normal.contract;
-    return;
-  }
+  const meta = CLASS_META[typeOverride];
   $('classification-icon').textContent = meta.icon;
-  $('classification-title').textContent = `${meta.title}${typeOverride === 'auto' ? ' · 推荐' : ' · 手动指定'}`;
-  $('classification-reason').textContent = typeOverride === 'auto' ? (classification?.reason || meta.reason) : meta.reason;
+  $('classification-title').textContent = typePicked ? `${meta.title} · 手动指定` : meta.title;
+  $('classification-reason').textContent = typePicked && typeOverride !== 'normal' ? NEW_SESSION_MANUAL_HINT.replace('{kind}', meta.title) : NEW_SESSION_DEFAULT_HINT;
   $('classification-contract').textContent = meta.contract;
 }
 // 会话平台选择：来自 /api/session-platforms（可写的 Codex / Claude Code / WorkBuddy 等）；留空 = 管理后台设置的默认平台。
@@ -773,14 +787,10 @@ function openNewSession(prefill = null) {
   loadSessionPlatforms();
   showView('sessions');
   if (!$('new-session-project').options.length) { showNotice('未发现可用项目，请先配置 AUTOLOOP_PROJECT_ROOTS。'); return; }
-  typeOverride = 'auto'; classification = null; classifiedText = '';
-  overrideButtons.forEach(button => { const active = button.dataset.typeOverride === 'auto'; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active)); });
+  selectType('normal', false);
   $('new-session-request').value = '';
   if (prefill?.project) { const select = $('new-session-project'); if ([...select.options].some(option => option.value === prefill.project)) select.value = prefill.project; }
-  if (prefill?.kind) {
-    typeOverride = prefill.kind;
-    overrideButtons.forEach(button => { const active = button.dataset.typeOverride === prefill.kind; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active)); });
-  }
+  if (prefill?.kind) selectType(prefill.kind, true);
   if (prefill?.prompt) $('new-session-request').value = prefill.prompt;
   clearDialogFeedback();
   paintClassification();
@@ -816,7 +826,7 @@ function localConflict(project, kind) {
 async function createFromDialog() {
   const project = $('new-session-project').value.trim();
   const prompt = $('new-session-request').value.trim();
-  const kind = typeOverride !== 'auto' ? typeOverride : (classification?.kind || null);
+  const kind = typeOverride;
   const platform = $('new-session-platform').value || undefined;
   const session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform }) });
   showToast(`${KIND_NAMES[session.kind] || '会话'}已创建并进入${KIND_NAMES[session.kind] || '会话'}列表。`);
@@ -830,32 +840,19 @@ $('overview-new-session').addEventListener('click', () => openNewSession());
 $('session-new').addEventListener('click', () => openNewSession());
 newSessionDialog.querySelectorAll('.js-close-new-session').forEach(button => button.addEventListener('click', closeNewSession));
 overrideButtons.forEach(button => button.addEventListener('click', () => {
-  typeOverride = button.dataset.typeOverride;
-  overrideButtons.forEach(item => { const active = item === button; item.classList.toggle('active', active); item.setAttribute('aria-pressed', String(active)); });
+  selectType(button.dataset.typeOverride, true);
   paintClassification();
 }));
-$('new-session-request').addEventListener('input', async () => {
-  const text = $('new-session-request').value.trim();
-  paintClassification();
-  if (!text) { classification = null; classifiedText = ''; return; }
-  if (typeOverride !== 'auto' || text === classifiedText) return;
-  const pending = text;
-  try {
-    const result = await api('/api/session-classify', { method: 'POST', body: JSON.stringify({ text }) });
-    if ($('new-session-request').value.trim() !== pending) return; // 输入已变化，丢弃过期结果
-    classification = result.kind ? result : null;
-    classifiedText = pending;
-    paintClassification();
-  } catch { /* 分类暂不可用不阻断创建 */ }
-});
+// 输入只影响「创建」按钮可用与否，不请求分类、不改类型。
+$('new-session-request').addEventListener('input', () => paintClassification());
 $('create-session').addEventListener('click', async event => {
   const button = event.currentTarget;
   const project = $('new-session-project').value.trim();
   const prompt = $('new-session-request').value.trim();
   if (!project) { showDialogError('请先从列表选择项目工作区。'); return; }
   if (!prompt) { showDialogError('请先输入首轮提示词。'); return; }
-  // 确认门：手动覆盖优先，自动则用语义分类；确认后创建会话并随首轮一次性发送。
-  const kind = typeOverride !== 'auto' ? typeOverride : (classification?.kind || null);
+  // 确认门：按所选类型（默认普通会话）；确认后创建会话并随首轮一次性发送。
+  const kind = typeOverride;
   const conflict = localConflict(project, kind);
   if (conflict) { showDialogConflict(conflict); return; }
   if (!confirm(`为项目 ${projectName(project)} 开启${KIND_NAMES[kind] || '会话'}并发送首轮？这会启动 ${$('new-session-platform').selectedOptions[0]?.value ? $('new-session-platform').selectedOptions[0].textContent.split(' · ')[0] : '所选平台'}，并可能消耗模型额度。`)) return;

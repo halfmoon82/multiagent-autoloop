@@ -167,8 +167,30 @@ export const BRANCH_DISCIPLINE_PROMPT = [
   '- 不直推 main/master 等受保护分支；任何改动先建分支：热修复走 fix/<topic> 分支，或在独立 worktree（git worktree add .worktrees/<名> -b fix/<topic>）里做。',
   '- 单个 issue 的闭环：读 issue → 建分支 → 改代码 → 跑测试 → 提交 → git push -u origin <分支> → gh pr create 开 PR → 等 reviewer 闭环 → 独立审阅 P0–P2 清零且验证绿即视为已获合并授权（2026-11-30 主人定），直接用 scripts/review-claim.mjs merge 合并，不再向主人请示；禁止用 git push 直推 main 的方式合并。',
   '- 禁止 force push、禁止删除远端分支；文件编辑与命令工作目录限本项目工作区。以上由控制台权限层强制，违反的请求会被拒绝并记入审计。',
-  '【PRD 引导触发】当对话收敛到「要做新功能/改造」时，先按 PRD 五话题（问题、目标、成功标准、非目标、用户场景）与主人确认需求，再动手；涉及跨模块新能力或产品取舍时，建议主人开设计会话出 PRD/Spec/DAG；涉及界面改动时，必须先出设计稿并经主人确认——服务端会拒绝缺 design 块的 UI 计划（DESIGN_BASELINE_MISSING），未经确认的设计稿不要进入实现。',
+  '【PRD 引导触发】当对话收敛到「要做新功能/改造」时，先按 PRD 五话题（问题、目标、成功标准、非目标、用户场景）与主人确认需求，再动手；涉及界面改动时，必须先出设计稿并经主人确认——服务端会拒绝缺 design 块的 UI 计划（DESIGN_BASELINE_MISSING），未经确认的设计稿不要进入实现。',
+  '【是否建议改开设计会话（S1 标准）】按 steps、domains、uncertainty、failure_cost、toolchain 五维各打 0–5 分求和。只有三条都满足才建议主人改开设计会话：总分 >15；能拆出 3 个以上可同时开工的节点；预计跨会话、跨天或需中断续跑。其余情况一律在本会话做完；拿不准就不升级；主人明确说「走复杂流程」时直接建议升级。',
+  '- 建议升级时在回复里单独输出一行：S1：<总分>→建议设计会话（理由），控制台据此出「建议改开设计会话」卡，由主人选择，你不要自己切换。日常请求不输出评分行。',
 ].join('\n');
+
+// 普通会话回复里的 S1 建议行：「S1：17→建议设计会话（理由）」。只认建议升级的固定格式，其余评分行不出卡。
+const UPGRADE_LINE = /S1\s*[:：]\s*(\d{1,2})\s*(?:→|->)\s*建议(?:改开)?设计会话\s*(?:[（(]([^）)\n]*)[）)])?/;
+export function parseUpgradeSuggestion(text) {
+  const match = String(text ?? '').match(UPGRADE_LINE);
+  if (!match) return null;
+  return { score: Number(match[1]), reason: String(match[2] ?? '').trim() };
+}
+
+// 升级为设计会话时带过去的原会话摘要：首轮说明 + 最近若干条转录。
+const UPGRADE_CONTEXT_TURNS = 12;
+function upgradeContext(record) {
+  const turns = (record.messages || []).filter(message => message.role === 'user' || message.role === 'agent').slice(-UPGRADE_CONTEXT_TURNS);
+  const transcript = turns.map(message => `【${message.role === 'user' ? '主人' : '普通会话'}】${message.text}`).join('\n');
+  return [
+    `【由普通会话升级】主人在普通会话（${record.id.slice(0, 8)}）里选择改开设计会话。下面是原会话的摘要，请先简要复述需求，再按设计会话协议从 PRD 开始推进。`,
+    record.upgrade?.reason ? `【升级理由】S1：${record.upgrade.score} → ${record.upgrade.reason}` : record.upgrade ? `【升级理由】S1：${record.upgrade.score}` : '',
+    transcript ? `【原会话最近转录】\n${transcript}` : '',
+  ].filter(Boolean).join('\n\n');
+}
 
 // 乔哈里内生（2026-12-02 主人定）：人类交互会话启动即带乔哈里技能；派发 worker 会话不注入。
 // 只注入提示词，不改对齐门语义、不新增硬门禁；技能文件缺失时按此内联契约执行。
@@ -290,6 +312,10 @@ function toPublicSession(record) {
     pendingPermissions: [...(record.pendingPermissions?.values() || [])].map(item => ({ id: item.id, toolKind: item.toolKind, title: item.title, command: item.command, paths: item.paths, reason: item.reason, at: item.at })),
     // 设计会话产品决策卡（设计稿 ⑨）：合格卡（待决/已选定）与退回记录（只有编号与原因，不展示卡片内容）。
     ...(() => { const view = publicDecisions(record.decisions); return { decisions: view.decisions, decisionRejects: view.rejected }; })(),
+    // 「建议改开设计会话」卡（设计稿 ②）：只属于普通会话；null = 没有建议。
+    upgrade: record.upgrade ? { score: record.upgrade.score, reason: record.upgrade.reason, status: record.upgrade.status, suggestedAt: record.upgrade.suggestedAt || null,
+      chosenAt: record.upgrade.chosenAt || null, by: record.upgrade.by || null, source: record.upgrade.source || null,
+      designSessionId: record.upgrade.designSessionId || null, error: record.upgrade.error || null, closePending: record.closeAfterTurn === true } : null,
     // 控制台代发的轮次（决策回写/退回重写）不算主人的排队消息，不展示、不可编辑。
     queuedCount: (record.queue || []).filter(item => !item.system).length,
     queued: (record.queue || []).filter(item => !item.system).map(item => ({ id: item.id, text: item.text, at: item.at })),
@@ -517,13 +543,60 @@ export class SchedulingSessionManager {
   }
 
   // 用存档转录新建会话续跑（ACP 无法跨进程重连，只能新建）。
-  async continueSession(id) {
+  // kind 可选：缺省沿用原类型；换类型时按新类型注入提示词与权限矩阵（设计会话的放行状态不跨类型继承）。
+  async continueSession(id, { kind = null } = {}) {
     if (!this.archive) throw new SchedulingSessionError('会话存档不可用（未配置运行目录）', { status: 503 });
+    if (kind !== null && kind !== undefined && !SESSION_KINDS.includes(kind)) throw new SchedulingSessionError('会话类型必须是 normal、scheduling 或 design', { status: 400 });
     let record;
     try { record = await this.archive.read(id); }
     catch (error) { throw new SchedulingSessionError(`无法继续该会话：${error.message}`, { status: error.status || 400 }); }
     const prompt = await this.archive.buildContinuation(id);
-    return this.start({ kind: record.kind || 'scheduling', prompt, project: record.project, continuedFrom: record.id, planApproved: record.planApproved === true, platform: record.platform || null });
+    const originalKind = record.kind || 'scheduling';
+    const nextKind = kind || originalKind;
+    return this.start({ kind: nextKind, prompt, project: record.project, continuedFrom: record.id, planApproved: nextKind === originalKind && record.planApproved === true, platform: nextKind === originalKind ? record.platform || null : null });
+  }
+
+  // 「建议改开设计会话」卡的点选（网页与 App 共用）：choice = design | stay。
+  // design:upgrade-open-design 新建设计会话，首轮带设计提示词与原会话摘要（continuedFrom 指回原会话）。
+  // design:upgrade-auto-close-origin 设计会话新建成功后关闭原普通会话；原会话正在运行一轮时不打断，等该轮结束再关。
+  // design:upgrade-failure-keeps-origin 新建失败（含 409）如实抛出原因，原会话保持不变、不关闭，卡仍可再选；
+  // 关闭原会话失败不影响已建好的设计会话（closeError 带回原因）。
+  async upgradeSession(id, choice, { by = '主人', source = 'web' } = {}) {
+    const record = this.sessions.get(String(id || ''));
+    if (!record) throw new SchedulingSessionError('会话不存在（已关闭的会话请先在已归档列表继续）', { status: 404 });
+    if ((record.kind || 'scheduling') !== 'normal' || !record.upgrade) throw new SchedulingSessionError('这个会话没有「建议改开设计会话」卡', { status: 400 });
+    if (!['design', 'stay'].includes(choice)) throw new SchedulingSessionError('选项必须是 design（开设计会话）或 stay（留在本会话）', { status: 400 });
+    const card = record.upgrade;
+    if (card.status !== 'pending') throw new SchedulingSessionError(`这张卡已选定（${card.status === 'design' ? '开设计会话' : '留在本会话'}），不可再改`, { status: 409 });
+    if (card.creating) throw new SchedulingSessionError('正在新建设计会话，请稍候', { status: 409 });
+    if (['closing', 'closed'].includes(record.status) || record.closed) throw new SchedulingSessionError('会话已关闭，无法再选', { status: 409 });
+    const stamp = () => ({ chosenAt: this.now().toISOString(), by, source });
+    if (choice === 'stay') {
+      Object.assign(card, { status: 'stay', error: null }, stamp());
+      record.updatedAt = this.now().toISOString();
+      this.#persist(record);
+      return { origin: toPublicSession(record), session: null, originClosed: false, closePending: false, closeError: null };
+    }
+    card.creating = true;
+    let session;
+    try {
+      session = await this.start({ kind: 'design', prompt: upgradeContext(record), project: record.project, continuedFrom: record.id });
+    } catch (error) {
+      card.error = safeMessage(error);
+      record.updatedAt = this.now().toISOString();
+      throw error;
+    } finally { card.creating = false; }
+    Object.assign(card, { status: 'design', designSessionId: session.id, error: null }, stamp());
+    record.updatedAt = this.now().toISOString();
+    let originClosed = false; let closePending = false; let closeError = null;
+    if (['running', 'initializing'].includes(record.status)) {
+      record.closeAfterTurn = true; closePending = true;
+      this.#persist(record);
+    } else {
+      try { await this.close(record.id); originClosed = true; }
+      catch (error) { closeError = safeMessage(error); this.#persist(record); }
+    }
+    return { session, origin: toPublicSession(record), originClosed, closePending, closeError };
   }
 
   async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null } = {}) {
@@ -648,6 +721,8 @@ export class SchedulingSessionManager {
       workerProcessGroup,
       // 决策卡状态只属于设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
       decisions: sessionKind === 'design' ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
+      upgrade: null,
+      closeAfterTurn: false,
     };
     this.sessions.set(record.id, record);
     // 续跑接上的决策卡立刻写到新会话名下：下一次续跑读的是本会话的旁车，不能等到出新卡或选定才落盘。
@@ -1690,9 +1765,20 @@ ${manifest}`;
           if (added.length || rejects.length) this.#saveDecisions(record);
           if (rejects.length) record.queue.unshift({ id: randomUUID(), text: rejectText(rejects), at: this.now().toISOString(), system: true });
         }
+        // design:upgrade-card-suggest 普通会话回复带 S1 建议行即出「建议改开设计会话」卡；已出过卡（含已选定）不再出。
+        if (reply && !interrupted && (record.kind || 'scheduling') === 'normal' && !record.workerSession && !record.upgrade) {
+          const suggestion = parseUpgradeSuggestion(reply);
+          if (suggestion) record.upgrade = { ...suggestion, status: 'pending', suggestedAt: this.now().toISOString(), error: null };
+        }
       }
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
+      // design:upgrade-auto-close-origin 已升级为设计会话、点选时本会话还在跑：这一轮结束后自动关闭，不再续跑队列。
+      if (record.closeAfterTurn) {
+        record.closeAfterTurn = false;
+        void this.close(record.id).catch(error => console.error(`[session-upgrade] 原普通会话自动关闭失败：${safeMessage(error)}`));
+        return;
+      }
       // 被打断的轮次收尾后，给适配器一段取消窗口再续跑队列；正常结束的轮次立即续跑
       if (interrupted) {
         setTimeout(() => {

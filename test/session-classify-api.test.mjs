@@ -9,7 +9,7 @@ import { listen, close } from './helpers.mjs';
 const config = { hubUrl: 'http://127.0.0.1:1', ownerKey: 'server-secret', host: '127.0.0.1' };
 const writeHeaders = { 'content-type': 'application/json', 'x-console-request': '1' };
 
-test('classify endpoint recommends normal, scheduling or design from the first sentence', async () => {
+test('新建会话缺省恒为普通会话；classify 接口保留但恒返回 normal；手动 kind 优先', async () => {
   const calls = [];
   const manager = {
     async list() { return []; },
@@ -25,25 +25,25 @@ test('classify endpoint recommends normal, scheduling or design from the first s
   const url = await listen(server);
   try {
     const classify = async text => (await fetch(`${url}/api/session-classify`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) })).json();
-    // 只读推断：不带写请求头也可用。
+    // 只读接口保留给旧调用方：不带写请求头也可用，但关键词与长句规则已删除，恒为普通会话。
     assert.equal((await classify('分析一下账单 API 的依赖关系')).kind, 'normal');
-    assert.equal((await classify('排查失败任务并恢复调度规则')).kind, 'scheduling');
+    assert.equal((await classify('排查失败任务并恢复调度规则')).kind, 'normal');
     const design = await classify('设计一个多租户计费方案，并拆解为可并行执行的 DAG');
-    assert.equal(design.kind, 'design');
-    assert.match(design.reason, /PRD/);
-    assert.equal((await classify('')).kind, null);
+    assert.equal(design.kind, 'normal');
+    assert.match(design.reason, /设计会话/);
+    assert.equal((await classify('')).kind, 'normal');
 
     const started = await fetch(`${url}/api/scheduling-sessions`, { method: 'POST', headers: writeHeaders, body: JSON.stringify({ prompt: '设计计费方案', project: repo, kind: 'design' }) });
     assert.equal(started.status, 201);
     assert.equal(calls.at(-1)[3], 'design', 'kind must be passed through to the session manager');
 
     const post = body => fetch(`${url}/api/scheduling-sessions`, { method: 'POST', headers: writeHeaders, body: JSON.stringify(body) });
-    // 创建流：未指定 kind 时由服务端按首轮提示词语义分类，不再默认 scheduling。
-    assert.equal((await post({ prompt: '检查调度', project: repo })).status, 201);
-    assert.equal(calls.at(-1)[3], 'scheduling', 'scheduling-intent prompt classifies as scheduling');
-    assert.equal((await post({ prompt: '分析一下账单 API 的依赖关系', project: repo })).status, 201);
-    assert.deepEqual(calls.at(-1).slice(1), ['分析一下账单 API 的依赖关系', repo, 'normal'], 'normal prompt is passed verbatim with classified kind');
-    // 用户覆盖优先于分类建议。
+    // 创建流：未指定 kind 时恒为普通会话，不按首句分类（PRD 场景 B 两个首句回放）。
+    for (const prompt of ['检查调度', '帮我把登录页的报错提示改成中文，顺便检查下其他页面', '做一个多租户的计费系统，从 PRD 开始']) {
+      assert.equal((await post({ prompt, project: repo })).status, 201);
+      assert.deepEqual(calls.at(-1).slice(1), [prompt, repo, 'normal'], `「${prompt}」缺省 kind 应为普通会话`);
+    }
+    // 手动选择优先。
     assert.equal((await post({ prompt: '分析一下账单 API 的依赖关系', project: repo, kind: 'scheduling' })).status, 201);
     assert.equal(calls.at(-1)[3], 'scheduling');
     // 空首轮提示词：不开会话，只返回提示（含显式 kind 也不例外）。

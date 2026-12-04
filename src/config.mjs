@@ -3,6 +3,7 @@ import path from 'node:path';
 import { defaultWhisperPath, DEFAULT_WHISPER_MODEL } from './whisper-transcribe.mjs';
 import { DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { withStateLockAsync } from './detour.mjs';
+import { normalizeTrustedWritePaths } from './session-permission.mjs';
 
 // 调度会话全局上限：默认 6、允许 1–12。缺失/非法/越界都回退 6 并告警，绝不因配置错误阻止启动。
 export const DEFAULT_MAX_SESSIONS = 6;
@@ -121,6 +122,13 @@ export function resolveHuaweiPushFile(root) {
   } catch { return null; }
 }
 
+// 受信写入目录：config.json 的 trustedWritePaths（字符串数组，绝对路径或 ~/ 开头，整段 `*` 匹配一层目录）。
+// 缺省用默认（知识库与 Claude 记忆目录）；显式 [] 表示不信任任何目录；类型非法告警回退默认；非绝对路径条目丢弃。
+// 规范化逻辑与运行路径共用 session-permission.mjs 的同一实现（权限裁定每次现读 config.json，见 trustedWritePathsFromConfig）。
+export function resolveTrustedWritePaths(value, home = process.env.HOME) {
+  return normalizeTrustedWritePaths(value, home);
+}
+
 // 推送来源显示名（如「笔记本」）：config.json 的 consoleName，可选；去控制字符、限 60 字，缺省 null（分发器回退主机名）。
 export function resolveConsoleName(value) {
   if (typeof value !== 'string') return null;
@@ -173,5 +181,6 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
     projectRoots,
     huaweiPush: resolveHuaweiPush(config.huaweiPush) ?? resolveHuaweiPushFile(root),
     consoleName: resolveConsoleName(config.consoleName),
+    trustedWritePaths: resolveTrustedWritePaths(config.trustedWritePaths),
   };
 }

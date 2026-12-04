@@ -110,14 +110,14 @@
     </section>
   </main>
   <dialog id="new-session-dialog" class="new-session-dialog" aria-labelledby="new-session-title">
-    <div class="dialog-heading"><div><p class="eyebrow">NEW SESSION</p><h2 id="new-session-title">新建会话</h2><p class="subtle">根据第一句话的语义推荐会话类型，您也可以手动更改。</p></div><button class="icon-button js-close-new-session" type="button" aria-label="关闭">×</button></div>
+    <div class="dialog-heading"><div><p class="eyebrow">NEW SESSION</p><h2 id="new-session-title">新建会话</h2><p class="subtle">默认普通会话，您也可以手动选择类型。</p></div><button class="icon-button js-close-new-session" type="button" aria-label="关闭">×</button></div>
     <label class="form-field">项目工作区<select id="new-session-project" aria-label="项目工作区"></select></label>
     <label class="form-field">会话平台<select id="new-session-platform" aria-label="会话平台"><option value="">默认（管理后台设置）</option></select></label>
     <label class="form-field">您想做什么？<textarea id="new-session-request" aria-label="首轮提示词" placeholder="例如：分析一下账单 API 的依赖；排查失败的调度任务；设计一个多租户计费方案…"></textarea></label>
     <div class="session-classification">
-      <div class="classification-top"><span>语义判断</span><span id="classification-method">语义分类 · 关键词 + 意图</span></div>
-      <div class="classification-result"><span id="classification-icon">○</span><div><strong id="classification-title">等待输入</strong><p id="classification-reason">普通问答/分析、调度协调、复杂 PRD 设计会进入不同会话协议。</p></div></div>
-      <div class="classification-override" role="radiogroup" aria-label="手动选择会话类型"><button type="button" class="active" data-type-override="auto" aria-pressed="true">自动</button><button type="button" data-type-override="normal" aria-pressed="false">普通</button><button type="button" data-type-override="scheduling" aria-pressed="false">调度</button><button type="button" data-type-override="design" aria-pressed="false">设计</button></div>
+      <div class="classification-top"><span>会话类型</span><span id="classification-method">默认普通会话 · 手动选择优先</span></div>
+      <div class="classification-result"><span id="classification-icon">○</span><div><strong id="classification-title">普通会话</strong><p id="classification-reason">默认普通会话。需要从完整 PRD 开始的大项目，会话里会建议你改开设计会话。</p></div></div>
+      <div class="classification-override" role="radiogroup" aria-label="手动选择会话类型"><button type="button" class="active" data-type-override="normal" aria-pressed="true">普通会话</button><button type="button" data-type-override="design" aria-pressed="false">设计会话</button><button type="button" data-type-override="scheduling" aria-pressed="false">调度会话</button></div>
     </div>
     <div id="classification-contract" class="classification-contract">普通会话：直接创建于项目工作区，不组装额外提示词。</div>
     <div id="new-session-error" class="dialog-error" role="alert" hidden></div>

@@ -100,6 +100,7 @@ try {
   await page.locator('#new-session-dialog').waitFor({ state: 'visible' });
   await page.locator('#new-session-project').selectOption(project);
   await page.locator('#new-session-request').fill('设计一个多租户计费方案并进入 PRD、DAG 与授权确认');
+  await page.locator('[data-type-override="design"]').click();
   await page.waitForFunction(() => document.querySelector('#classification-title')?.textContent?.includes('设计会话'), null, { timeout: 5000 });
   await page.locator('#create-session').click();
   await page.locator('#session-workspace [data-action="design-authorize"]').waitFor({ timeout: 5000 });
@@ -331,6 +332,7 @@ test('授权确认页呈现可选高风险动作收益/代价，DAG 详情显示
     await page.locator('#new-session-dialog').waitFor({ state: 'visible' });
     await page.locator('#new-session-project').selectOption(bproject);
     await page.locator('#new-session-request').fill('设计一个多租户计费方案并进入 PRD、DAG 与授权确认');
+    await page.locator('[data-type-override="design"]').click();
     await page.waitForFunction(() => document.querySelector('#classification-title')?.textContent?.includes('设计会话'), null, { timeout: 5000 });
     await page.locator('#create-session').click();
     await page.locator('#session-workspace [data-action="design-authorize"]').waitFor({ timeout: 5000 });

@@ -74,6 +74,8 @@ export async function verify({ worktree, contract, evidenceDir }) {
           await page.locator('#session-new').click();
           await page.locator('#new-session-project').selectOption(worktree);
           await page.locator('#new-session-request').fill('设计一个多租户计费方案并进入 PRD、DAG 与授权确认');
+          // 新建默认普通会话、不再按首句推荐（session-type-first-turn，主人 2026-12-04 确认）：手动选设计会话。
+          await page.locator('[data-type-override="design"]').click();
           await page.waitForFunction(() => document.querySelector('#classification-title')?.textContent?.includes('设计会话'));
           await page.locator('#create-session').click();
           await page.locator('#session-workspace [data-action="design-authorize"]').waitFor();

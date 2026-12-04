@@ -99,6 +99,13 @@ export function mount(ctx) {
       observer.observe(main, { attributes: true, attributeFilter: ['hidden'] });
     }
     window.addEventListener('online', () => { void load(); });
+    // 下拉刷新（pull）也重取项目列表：网页端新建项目后筛选器能跟上；定时自动刷新不动它，避免打断正在选择。
+    window.addEventListener('autoloop:tab-refresh', event => {
+      const detail = event?.detail || {};
+      if (detail.source !== 'pull') return;
+      const running = load();
+      if (typeof detail.track === 'function') detail.track(running);
+    });
   }).catch(error => {
     status.textContent = `项目筛选不可用：${error?.message || error || '加载失败'}`;
     status.hidden = false;

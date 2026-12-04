@@ -283,7 +283,45 @@ export function decisionCardNodes(session, onPick) {
   }
   return nodes;
 }
-const decisionKeyOf = entry => JSON.stringify([(entry?.decisions || []).map(item => `${item.id}:${item.status}`), (entry?.decisionRejects || []).map(item => item.id)]);
+const decisionKeyOf = entry => JSON.stringify([(entry?.decisions || []).map(item => `${item.id}:${item.status}`), (entry?.decisionRejects || []).map(item => item.id),
+  entry?.upgrade ? `${entry.upgrade.status}:${entry.upgrade.error || ''}` : '']);
+
+// 新建页默认态提示（设计稿 ①，与网页同文案）。
+export const NEW_SESSION_DEFAULT_HINT = '默认普通会话。需要从完整 PRD 开始的大项目，会话里会建议你改开设计会话。';
+
+// 「建议改开设计会话」卡（设计稿 ②，与网页同文案）。
+// design:upgrade-card-suggest 普通会话首轮按 S1 建议升级时出卡：评分行 + 理由 + 「开设计会话」「留在本会话」。
+// design:upgrade-stay 选定后只显示结果、不再有按钮；留在本会话后不再就此提醒。新建失败如实显示原因，卡仍可再选。
+export const UPGRADE_TEXT = Object.freeze({
+  title: '建议改开设计会话',
+  open: '开设计会话', stay: '留在本会话',
+  choseDesign: '已选：开设计会话',
+  choseStay: '已选：留在本会话。本会话不再就此提醒。',
+  closed: '已新建设计会话，并带上了本会话的摘要。本会话已自动关闭，转录保留在归档里。',
+  closePending: '已新建设计会话。本会话还在运行一轮，不会被打断，这一轮结束后自动关闭。',
+  failed: reason => `没能新建设计会话：${reason}。本会话保持不变，不会关闭。`,
+});
+export function upgradeCardNodes(upgrade, onChoose) {
+  if (!upgrade || typeof upgrade !== 'object') return [];
+  const title = node('strong', { className: 'sessions-permission-title', text: UPGRADE_TEXT.title });
+  if (upgrade.status === 'design' || upgrade.status === 'stay') {
+    return [node('div', { className: 'sessions-permission-card sessions-upgrade-card chosen', attrs: { 'data-upgrade': upgrade.status } }, [
+      title, node('p', { className: 'sessions-permission-reason', text: upgrade.status === 'design' ? UPGRADE_TEXT.choseDesign : UPGRADE_TEXT.choseStay }),
+    ])];
+  }
+  const open = node('button', { type: 'button', className: 'sessions-design-btn primary', text: UPGRADE_TEXT.open, attrs: { 'data-action': 'upgrade-design' } });
+  const stay = node('button', { type: 'button', className: 'sessions-design-btn', text: UPGRADE_TEXT.stay, attrs: { 'data-action': 'upgrade-stay' } });
+  open.addEventListener('click', event => { event?.stopPropagation?.(); onChoose?.('design'); });
+  stay.addEventListener('click', event => { event?.stopPropagation?.(); onChoose?.('stay'); });
+  const nodes = [node('div', { className: 'sessions-permission-card sessions-upgrade-card', attrs: { role: 'alert', 'data-upgrade': 'pending' } }, [
+    title,
+    node('p', { className: 'sessions-permission-reason', text: `S1：${upgrade.score} → 建议设计会话` }),
+    upgrade.reason ? node('p', { className: 'sessions-permission-reason', text: `理由：${upgrade.reason}` }) : null,
+    node('div', { className: 'sessions-permission-actions' }, [open, stay]),
+  ])];
+  if (upgrade.error) nodes.push(node('div', { className: 'sessions-decision-banner bad', text: UPGRADE_TEXT.failed(String(upgrade.error).replace(/[。.]+$/, '')) }));
+  return nodes;
+}
 
 /** 页面挂载点。ctx 含 client / state / hooks。 */
 export function mount(ctx) {
@@ -321,7 +359,7 @@ export function mount(ctx) {
     view: 'list', session: null, group: null, messages: [],
     follow: true, listScroll: 0, promptExpanded: false,
     drafts: { composer: '', question: '' }, respondingSince: 0,
-    projects: [], cards: [], newPrompt: '', selectedKind: null, classification: null, platforms: [], selectedPlatform: '', permissionKey: '',
+    projects: [], cards: [], newPrompt: '', selectedKind: null, platforms: [], selectedPlatform: '', permissionKey: '',
     list: null, rawArchives: [], menuText: '',
   };
 
@@ -502,7 +540,7 @@ export function mount(ctx) {
     node('div', { className: 'page-heading sessions-new-heading' }, [
       node('p', { className: 'eyebrow', text: 'NEW SESSION' }),
       node('h1', { className: 'page-title', text: '您想做什么？' }),
-      node('p', { className: 'page-subtitle', text: '输入第一句话，系统会推荐会话类型，您也可以手动更改。' }),
+      node('p', { className: 'page-subtitle', text: '默认普通会话，您也可以手动选择类型。' }),
     ]),
     newProjects, newPlatform, newPromptRow, newRecommend, newKinds, newSubmit,
   ]);
@@ -635,7 +673,8 @@ export function mount(ctx) {
   function renderDetailActions() {
     const row = state.session ? designActionsRow(state.session) : null;
     const decisions = state.session ? decisionCardNodes(decisionsFor(state.session.id), (decisionId, option, button) => void pickDecision(state.session, decisionId, option, button)) : [];
-    detailActions.replaceChildren(...(row ? [row] : []), ...permissionCards(state.session), ...decisions);
+    const upgrade = state.session ? upgradeCardNodes(decisionsFor(state.session.id).upgrade, choice => void chooseUpgrade(state.session, choice)) : [];
+    detailActions.replaceChildren(...(row ? [row] : []), ...permissionCards(state.session), ...decisions, ...upgrade);
   }
 
   // 决策卡数据：会话投影只放行既定展示字段，这里从同一次会话读取的原始响应里按 id 取 decisions（不多打请求）。
@@ -645,8 +684,9 @@ export function mount(ctx) {
     const list = Array.isArray(payload) ? payload : (Array.isArray(payload?.sessions) ? payload.sessions : []);
     rawDecisions.clear();
     for (const item of list) {
-      if (item && typeof item.id === 'string' && (Array.isArray(item.decisions) || Array.isArray(item.decisionRejects))) {
-        rawDecisions.set(item.id, { decisions: Array.isArray(item.decisions) ? item.decisions : [], decisionRejects: Array.isArray(item.decisionRejects) ? item.decisionRejects : [] });
+      if (item && typeof item.id === 'string' && (Array.isArray(item.decisions) || Array.isArray(item.decisionRejects) || item.upgrade)) {
+        rawDecisions.set(item.id, { decisions: Array.isArray(item.decisions) ? item.decisions : [], decisionRejects: Array.isArray(item.decisionRejects) ? item.decisionRejects : [],
+          upgrade: item.kind === 'normal' && item.upgrade && typeof item.upgrade === 'object' ? item.upgrade : null });
       }
     }
   };
@@ -686,6 +726,46 @@ export function mount(ctx) {
       renderDetailActions();
     } catch (error) {
       showBanner(`选择失败：${error?.message || '请重试'}`);
+      renderDetailActions();
+    }
+  }
+
+  // design:upgrade-open-design / design:upgrade-stay App 点「建议改开设计会话」卡：与网页同一 upgradeSession，来源记 App。
+  // 失败（含 409）如实显示原因，原会话不变、卡仍可再选；开设计会话成功后回列表，原会话按服务端结果关闭或等本轮结束再关。
+  async function chooseUpgrade(session, choice) {
+    if (!ctx.client?.origin) return;
+    detailActions.querySelectorAll?.('[data-action^="upgrade-"]')?.forEach?.(item => { item.disabled = true; });
+    try {
+      const token = await ctx.client.tokenStore.get();
+      if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+      let response;
+      try {
+        response = await globalThis.fetch(new URL(`/api/mobile/sessions/${encodeURIComponent(session.id)}/upgrade`, ctx.client.origin).toString(), {
+          method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token }, body: JSON.stringify({ choice }),
+        });
+      } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+      let payload = {};
+      try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
+      if (!response.ok) {
+        const reason = String(payload?.error || `操作失败（${response.status}）`);
+        const entry = decisionsFor(session.id);
+        if (entry.upgrade) rawDecisions.set(session.id, { ...entry, upgrade: { ...entry.upgrade, error: reason } });
+        throw new Error(reason);
+      }
+      const entry = decisionsFor(session.id);
+      if (payload?.origin?.upgrade) rawDecisions.set(session.id, { ...entry, upgrade: payload.origin.upgrade });
+      state.decisionKey = decisionKeyOf(decisionsFor(session.id));
+      ctx.hooks?.haptic?.success?.();
+      if (choice === 'design' && payload?.session) {
+        showBanner(payload.originClosed ? UPGRADE_TEXT.closed : payload.closePending ? UPGRADE_TEXT.closePending : `已新建设计会话，并带上了本会话的摘要。本会话没能自动关闭（${payload.closeError || '原因未知'}），可以手动关闭。`);
+        showView('list');
+        await reload();
+        return;
+      }
+      showBanner('');
+      renderDetailActions();
+    } catch (error) {
+      showBanner(`没能完成：${error?.message || '请重试'}`);
       renderDetailActions();
     }
   }
@@ -767,6 +847,10 @@ export function mount(ctx) {
 
   // 会话行：左滑露出「关闭」→ 再点一次「确认关闭」才真正关闭。滑动中不触发点击进入。
   let openSwipeRow = null;
+  let activeRowGestures = 0; // 正在进行的行内手势数（pointerdown 起、pointerup/cancel 止）
+  // 列表是否正被主人操作：有展开的左滑行、处于二次确认态、或手指还按在某行上。供自动刷新判断是否让路。
+  const listInteractionBusy = () => Boolean(openSwipeRow) || activeRowGestures > 0
+    || Boolean(listBox?.querySelector?.('.sessions-close-action[data-confirm="1"]'));
   function sessionItem(item) {
     const swipe = smodel.createRowSwipe();
     const status = item.status === 'running' ? 'active' : (item.status === 'idle' ? 'done' : 'neutral');
@@ -801,6 +885,7 @@ export function mount(ctx) {
       wasOpen = swipe.open;
       if (!swipe.start({ x: event.clientX, y: event.clientY })) return;
       pointerId = event.pointerId;
+      activeRowGestures += 1;
       dragged = false;
     });
     row.addEventListener('pointermove', event => {
@@ -815,6 +900,7 @@ export function mount(ctx) {
     const finish = event => {
       if (event.pointerId !== pointerId) return;
       pointerId = null;
+      activeRowGestures = Math.max(0, activeRowGestures - 1);
       const result = swipe.end();
       setOffset(result.offset, true);
       row.classList.toggle('open', result.open);
@@ -824,7 +910,7 @@ export function mount(ctx) {
     row.addEventListener('pointerup', finish);
     row.addEventListener('pointercancel', event => {
       if (event.pointerId !== pointerId) return;
-      pointerId = null; swipe.cancel(); setOffset(swipe.offset, true);
+      pointerId = null; activeRowGestures = Math.max(0, activeRowGestures - 1); swipe.cancel(); setOffset(swipe.offset, true);
     });
     box.addEventListener('click', event => {
       // 滑动结束补发的 click、或行处于展开态时的点击：只收起，不进入会话。
@@ -1794,30 +1880,17 @@ export function mount(ctx) {
   // ---- 新建会话 ----
   newProjects.addEventListener('change', () => { state.activeProject = newProjects.value; });
   newPlatform.addEventListener('change', () => { state.selectedPlatform = newPlatform.value; });
+  // design:newsession-default-normal 类型默认普通会话：输入不请求首句分类，类型不随输入变化。
   newPrompt.addEventListener('input', () => {
     state.newPrompt = newPrompt.value;
-    void classifyDebounced();
     renderNewForm();
   });
-  let classifyTimer = null;
-  async function classifyDebounced() {
-    if (!write || state.newPrompt.trim().length < 3) return;
-    if (classifyTimer) clearTimeout(classifyTimer);
-    classifyTimer = setTimeout(async () => {
-      try {
-        const result = await write.classify(state.newPrompt);
-        state.classification = result && result.kind ? { kind: result.kind, reason: result.reason } : null;
-        state.selectedKind = state.classification?.kind || state.selectedKind;
-        renderNewForm();
-      } catch { /* 分类失败时允许手动选择，不阻断输入 */ }
-    }, 400);
-  }
 
   function renderNewForm() {
     if (!smodel) return;
     const form = smodel.buildNewSessionForm({
       projects: state.projects, prompt: state.newPrompt,
-      classification: state.classification, selectedKind: state.selectedKind,
+      classification: null, selectedKind: state.selectedKind || 'normal',
       platforms: state.platforms, selectedPlatform: state.selectedPlatform,
     });
     newPlatform.replaceChildren(...form.platformOptions.map(item => node('option', { text: item.label, attrs: { value: item.id } })));
@@ -1830,13 +1903,16 @@ export function mount(ctx) {
       : [node('option', { text: form.projectOptions.reason || '暂无可选项目', attrs: { value: '' } })]));
     if (state.activeProject) newProjects.value = state.activeProject;
     if (newPrompt.value !== form.prompt) newPrompt.value = form.prompt;
-    newRecommend.textContent = form.recommendation?.reason || form.hint;
-    newKinds.replaceChildren(...form.kindOptions.map(option => {
+    // design:newsession-no-recommend 没有「· 推荐」后缀；是否改开设计会话由会话第一轮 agent 判断。
+    newRecommend.textContent = form.selectedKind !== 'normal' ? `按你的选择创建${form.kindOptions.find(option => option.selected)?.label || '会话'}。` : NEW_SESSION_DEFAULT_HINT;
+    const ordered = ['normal', 'design', 'scheduling'].map(id => form.kindOptions.find(option => option.id === id)).filter(Boolean);
+    newKinds.replaceChildren(...ordered.map(option => {
       const chip = node('button', {
         type: 'button',
         className: `sessions-chip${option.selected ? ' active' : ''}`,
-        text: option.label + (option.recommended ? ' · 推荐' : ''),
+        text: option.label,
       });
+      // design:newsession-manual-wins 手动点选的类型优先，按所选创建。
       chip.addEventListener('click', () => {
         state.selectedKind = option.id;
         renderNewForm();
@@ -1855,12 +1931,12 @@ export function mount(ctx) {
         await write.createSession({
           project: newProjects.value || state.activeProject,
           prompt: state.newPrompt,
-          kind: state.selectedKind || undefined,
+          kind: state.selectedKind || 'normal',
           platform: state.selectedPlatform || undefined,
         });
         ctx.hooks?.haptic?.success?.();
         state.newPrompt = '';
-        state.classification = null;
+        state.selectedKind = null;
         showView('list');
         await reload();
       } catch (error) {
@@ -1986,6 +2062,16 @@ export function mount(ctx) {
   }
   ctx.hooks?.projectFilter?.onChange?.(() => { applyFilters(); });
   window.addEventListener('online', () => { void load(); });
+  // 定时自动刷新与下拉刷新：只在当前 Tab 是会话且停在列表时整页重取（详情页有自己的 1~5 秒轮询）。
+  // 自动刷新静默（失败不弹横幅，保留旧数据）；下拉是主人主动操作，失败照常提示。
+  window.addEventListener('autoloop:tab-refresh', event => {
+    const detail = event?.detail || {};
+    if (detail.tab !== 'sessions' || host.hidden || state.view !== 'list') return;
+    // 自动刷新会整表重建：左滑露出「关闭」/二次确认/手势进行中时跳过，下一拍再补，不打断主人的操作（主人下拉是主动刷新，不跳过）。
+    if (detail.source === 'auto' && listInteractionBusy()) return;
+    const running = load({ quiet: detail.source === 'auto' });
+    if (typeof detail.track === 'function') detail.track(running);
+  });
   window.addEventListener('pagehide', () => {
     stopDetailPolling();
     saveContext();

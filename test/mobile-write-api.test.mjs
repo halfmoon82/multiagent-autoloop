@@ -96,6 +96,11 @@ function makeSessions(artifact) {
       return { name: artifact.name, size: artifact.size, real: artifact.real };
     },
     async notifyCardAnswered(info) { this.calls.push(['notify', info]); return true; },
+    async upgradeSession(id, choice, opts) {
+      this.calls.push(['upgrade', id, choice, opts]);
+      if (choice === 'design' && id === 'sess-busy') { const error = new SchedulingSessionError('项目 x 已有进行中的设计会话（a1b2c3d4），请先关闭再开启', { status: 409 }); throw error; }
+      return { origin: { id, upgrade: { status: choice } }, session: choice === 'design' ? { id: 'sess-design', kind: 'design' } : null, originClosed: choice === 'design', closePending: false, closeError: null };
+    },
   };
 }
 
@@ -283,13 +288,13 @@ test('绑定设备可经移动端网关创建会话，复用同一会话管理�
   assert.deepEqual(startCall[1], { kind: 'scheduling', prompt: '请调度失败任务', project: WORKTREE, platform: null });
 });
 
-test('移动端创建会话：kind 缺省按首轮语义分类，非法 kind / 缺提示词 / 未知项目 400', async t => {
+test('移动端创建会话：kind 缺省恒为普通会话，非法 kind / 缺提示词 / 未知项目 400', async t => {
   const ctx = await setup(t);
   const auto = await mobileFetch(ctx.url, '/api/mobile/sessions', {
     method: 'POST', token: ctx.deviceToken, body: { project: WORKTREE, prompt: '请调度失败任务' },
   });
   assert.equal(auto.status, 201);
-  assert.equal(ctx.sessions.calls.at(-1)[1].kind, 'scheduling');
+  assert.equal(ctx.sessions.calls.at(-1)[1].kind, 'normal', '缺省不再按首句分类');
 
   const badKind = await mobileFetch(ctx.url, '/api/mobile/sessions', {
     method: 'POST', token: ctx.deviceToken, body: { project: WORKTREE, prompt: 'x', kind: 'evil' },
@@ -313,17 +318,32 @@ test('移动端创建会话：kind 缺省按首轮语义分类，非法 kind / �
   assert.equal(ctx.sessions.calls.filter(call => call[0] === 'start').length, 1, '失败路径不得创建会话');
 });
 
-test('绑定设备可经移动端网关做首轮语义分类，未绑定 401', async t => {
+test('移动端 session-classify 接口保留：绑定设备恒得 normal，未绑定 401', async t => {
   const ctx = await setup(t);
   const bound = await mobileFetch(ctx.url, '/api/mobile/session-classify', {
     method: 'POST', token: ctx.deviceToken, body: { text: '请调度失败任务' },
   });
   assert.equal(bound.status, 200);
-  assert.equal((await bound.json()).kind, 'scheduling');
+  assert.equal((await bound.json()).kind, 'normal');
 
   const unbound = await mobileFetch(ctx.url, '/api/mobile/session-classify', {
     method: 'POST', body: { text: '请调度失败任务' },
   });
+  assert.equal(unbound.status, 401);
+});
+
+test('移动端「建议改开设计会话」卡：来源记 app；新建失败 409 如实透传原因；未绑定 401', async t => {
+  const ctx = await setup(t);
+  const ok = await mobileFetch(ctx.url, '/api/mobile/sessions/sess-live/upgrade', { method: 'POST', token: ctx.deviceToken, body: { choice: 'design' } });
+  assert.equal(ok.status, 200);
+  const body = await ok.json();
+  assert.equal(body.session.kind, 'design');
+  assert.equal(body.originClosed, true);
+  assert.deepEqual(ctx.sessions.calls.at(-1), ['upgrade', 'sess-live', 'design', { by: '主人', source: 'app' }]);
+  const busy = await mobileFetch(ctx.url, '/api/mobile/sessions/sess-busy/upgrade', { method: 'POST', token: ctx.deviceToken, body: { choice: 'design' } });
+  assert.equal(busy.status, 409);
+  assert.match((await busy.json()).error, /已有进行中的设计会话/);
+  const unbound = await mobileFetch(ctx.url, '/api/mobile/sessions/sess-live/upgrade', { method: 'POST', body: { choice: 'stay' } });
   assert.equal(unbound.status, 401);
 });
 
