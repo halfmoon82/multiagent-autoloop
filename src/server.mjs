@@ -689,13 +689,13 @@ async function handleApi(config, req, res, url) {
     const project = String(body.project || '');
     const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === project);
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
-    // 创建流：首轮提示词必填，创建完成前会话不执行任何轮次；kind 缺省时按首轮语义分类，显式 kind 视为用户覆盖。
+    // 创建流：首轮提示词必填，创建完成前会话不执行任何轮次。
+    // design:newsession-default-normal kind 缺省恒为普通会话，不再按首句分类；显式 kind 视为用户手动选择，始终优先。
     const prompt = String(body.prompt ?? '').trim();
     if (!prompt) throw new RequestError(400, '请先输入首轮提示词，再创建会话');
     const explicit = body.kind === undefined || body.kind === null || body.kind === '' ? null : String(body.kind);
     if (explicit && !['normal', 'scheduling', 'design'].includes(explicit)) throw new RequestError(400, '会话类型必须是 normal、scheduling 或 design');
-    const kind = explicit || classifySessionRequest(prompt).kind;
-    if (!kind) throw new RequestError(400, '无法判定会话类型，请补充首轮提示词');
+    const kind = explicit || 'normal';
     const platform = String(body.platform ?? '').trim() || null;
     return jsonResponse(res, 201, await config.schedulingSessions.start({ kind, prompt, project: known.path, platform }));
   }
@@ -749,7 +749,9 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
   // design:decision-pick-option 网页点决策卡：记录所选并回写设计会话，选后不可再改。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: 'web' }));
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/))) return jsonResponse(res, 200, await config.schedulingSessions.approvePlan(decodeURIComponent(match[1])));
+  // design:upgrade-open-design / design:upgrade-stay 网页点「建议改开设计会话」卡：choice = design | stay，来源记 web。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/upgrade$/))) return jsonResponse(res, 200, await config.schedulingSessions.upgradeSession(decodeURIComponent(match[1]), String(body.choice ?? ''), { by: '主人', source: 'web' }));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/)))return jsonResponse(res, 200, await config.schedulingSessions.approvePlan(decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/messages$/))) return jsonResponse(res, 200, await config.schedulingSessions.send(decodeURIComponent(match[1]), body.text, { interrupt: body.interrupt === true, attachments: Array.isArray(body.attachments) ? body.attachments : [] }));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/rules\/([^/]+)$/))) return jsonResponse(res, 200, await saveRule(config, body, decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/rules\/([^/]+)\/(run|pause|resume)$/))) {
