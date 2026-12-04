@@ -847,6 +847,10 @@ export function mount(ctx) {
 
   // 会话行：左滑露出「关闭」→ 再点一次「确认关闭」才真正关闭。滑动中不触发点击进入。
   let openSwipeRow = null;
+  let activeRowGestures = 0; // 正在进行的行内手势数（pointerdown 起、pointerup/cancel 止）
+  // 列表是否正被主人操作：有展开的左滑行、处于二次确认态、或手指还按在某行上。供自动刷新判断是否让路。
+  const listInteractionBusy = () => Boolean(openSwipeRow) || activeRowGestures > 0
+    || Boolean(listBox?.querySelector?.('.sessions-close-action[data-confirm="1"]'));
   function sessionItem(item) {
     const swipe = smodel.createRowSwipe();
     const status = item.status === 'running' ? 'active' : (item.status === 'idle' ? 'done' : 'neutral');
@@ -881,6 +885,7 @@ export function mount(ctx) {
       wasOpen = swipe.open;
       if (!swipe.start({ x: event.clientX, y: event.clientY })) return;
       pointerId = event.pointerId;
+      activeRowGestures += 1;
       dragged = false;
     });
     row.addEventListener('pointermove', event => {
@@ -895,6 +900,7 @@ export function mount(ctx) {
     const finish = event => {
       if (event.pointerId !== pointerId) return;
       pointerId = null;
+      activeRowGestures = Math.max(0, activeRowGestures - 1);
       const result = swipe.end();
       setOffset(result.offset, true);
       row.classList.toggle('open', result.open);
@@ -904,7 +910,7 @@ export function mount(ctx) {
     row.addEventListener('pointerup', finish);
     row.addEventListener('pointercancel', event => {
       if (event.pointerId !== pointerId) return;
-      pointerId = null; swipe.cancel(); setOffset(swipe.offset, true);
+      pointerId = null; activeRowGestures = Math.max(0, activeRowGestures - 1); swipe.cancel(); setOffset(swipe.offset, true);
     });
     box.addEventListener('click', event => {
       // 滑动结束补发的 click、或行处于展开态时的点击：只收起，不进入会话。
@@ -2056,6 +2062,16 @@ export function mount(ctx) {
   }
   ctx.hooks?.projectFilter?.onChange?.(() => { applyFilters(); });
   window.addEventListener('online', () => { void load(); });
+  // 定时自动刷新与下拉刷新：只在当前 Tab 是会话且停在列表时整页重取（详情页有自己的 1~5 秒轮询）。
+  // 自动刷新静默（失败不弹横幅，保留旧数据）；下拉是主人主动操作，失败照常提示。
+  window.addEventListener('autoloop:tab-refresh', event => {
+    const detail = event?.detail || {};
+    if (detail.tab !== 'sessions' || host.hidden || state.view !== 'list') return;
+    // 自动刷新会整表重建：左滑露出「关闭」/二次确认/手势进行中时跳过，下一拍再补，不打断主人的操作（主人下拉是主动刷新，不跳过）。
+    if (detail.source === 'auto' && listInteractionBusy()) return;
+    const running = load({ quiet: detail.source === 'auto' });
+    if (typeof detail.track === 'function') detail.track(running);
+  });
   window.addEventListener('pagehide', () => {
     stopDetailPolling();
     saveContext();
