@@ -75,6 +75,24 @@ export function isCloseoutReport(text) {
   return String(text ?? '').includes(CLOSEOUT_REPORT_MARKER);
 }
 
+const REPORT_ITEM = /^\s*(?:[-*•]|\d+[.)、])\s*(.+)$/;
+const ITEM_DONE = /已处理|不需要处理/;
+const ITEM_OPEN = /未处理|未完成|待处理|没处理|没完成|尚未|暂未|仍未/;
+
+/**
+ * design:closeout-ask-close-card 收口汇报是否「全部收口」：至少一项，且逐项都是「已处理」或「不需要处理」、没有未完成项。
+ * 只看【收口汇报】之后的段落；没有逐项条目（无法确认）一律按未完成处理，不出卡。
+ * design:closeout-ask-close-no-auto 巡检与汇报判定只决定「出不出卡」，从不自动关闭会话；关闭只由主人点卡触发。
+ * design:closeout-ask-close-keep 选保留后同一轮不再问，下一次收口汇报再次全部完成才重新出卡（状态在会话的 closeoutAsk）。
+ */
+export function isCloseoutReportComplete(text) {
+  const source = String(text ?? '');
+  const at = source.lastIndexOf(CLOSEOUT_REPORT_MARKER);
+  if (at < 0) return false;
+  const items = source.slice(at + CLOSEOUT_REPORT_MARKER.length).split('\n').map(line => line.match(REPORT_ITEM)?.[1]).filter(Boolean);
+  return items.length > 0 && items.every(item => ITEM_DONE.test(item) && !ITEM_OPEN.test(item));
+}
+
 /**
  * 收口事项的下一步动作（纯函数）：
  * - 从没催过 → nudge；

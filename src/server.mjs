@@ -30,6 +30,7 @@ import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns } from './dag-service.mjs';
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
+import { attachOfficialCostToNodeRuns, attachOfficialCostToRuns } from './official-cost.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
 import { CardDelegateError, createCardDelegateStore, delegateOpenCard, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
@@ -272,7 +273,7 @@ function modelMap(agents = []) {
 // Hub 读不到时 fail-open 保留原摘要，界面如实写未上报，列表不 502。
 // DAG 节点轮次附真实执行模型：hub.hubRun = Hub 轮次号，终态永久缓存。
 function withNodeActualModels(config, nodeRuns = []) {
-  return (nodeRuns || []).map(nodeRun => {
+  return attachOfficialCostToNodeRuns({ root: config.root, nodeRuns }).map(nodeRun => {
     const hubRun = nodeRun?.hub?.hubRun;
     if (!Number.isInteger(hubRun)) return nodeRun;
     const actualModel = resolveRunModel({ root: config.root, runId: hubRun, terminal: !['queued', 'claimed', 'running'].includes(String(nodeRun?.status || '')) });
@@ -459,7 +460,16 @@ async function mobileDesignConfirm(config, req, res, url, device) {
   return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
 }
 async function handleApi(config, req, res, url) {
-  if (req.method === 'GET' && url.pathname === '/api/state') { const state = await hubRequest(config, '/v1/state'); return jsonResponse(res, 200, { ...state, runs: attachActualModels({ root: config.root, runs: state?.runs }) }); }
+  if (req.method === 'GET' && url.pathname === '/api/state') {
+    const state = await hubRequest(config, '/v1/state');
+    const runs = attachOfficialCostToRuns({ root: config.root, runs: attachActualModels({ root: config.root, runs: state?.runs }) });
+    const today = new Date();
+    const todayRuns = runs.filter(run => ['done', 'nothing'].includes(run?.state) && new Date(run.finishedAt || run.createdAt || '').toDateString() === today.toDateString());
+    const officialCost = todayRuns.reduce((sum, run) => sum + (Number(run?.usage?.officialCost?.amount) || 0), 0);
+    const officialCostRounds = todayRuns.filter(run => typeof run?.usage?.officialCost?.amount === 'number').length;
+    const spending = officialCostRounds ? { ...state?.spending, today: { ...state?.spending?.today, officialCost, officialCostRounds } } : state?.spending;
+    return jsonResponse(res, 200, { ...state, ...(spending ? { spending } : {}), runs });
+  }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
   if (req.method === 'GET' && url.pathname === '/api/admin/platform-models') {
     let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
@@ -594,7 +604,7 @@ async function handleApi(config, req, res, url) {
         const hubRuns = wanted.length ? await collectHubRuns(before => hubStatePage(config, before), wanted) : [];
         // 取不全（Hub 不可达/翻页上限）就不缓存也不给数：宁可写未上报，不给偏低的"最终值"。
         if (wanted.length && !wanted.every(id => hubRuns.some(run => Number(run?.id) === id))) return null;
-        return sumRunUsage(withHubUsage(detail, hubRuns).nodeRuns);
+        return sumRunUsage(withNodeActualModels(config, withHubUsage(detail, hubRuns).nodeRuns));
       },
     });
     return jsonResponse(res, 200, { archived });
@@ -603,6 +613,7 @@ async function handleApi(config, req, res, url) {
     const rules = readRuleOptions(config).rules || [];
     const usage = await refreshUsage({ config, rules, chains: [] });
     const state = await hubRequest(config, '/v1/state');
+    state.runs = attachOfficialCostToRuns({ root: config.root, runs: state?.runs });
     return jsonResponse(res, 200, aggregateProjectUsage({ state, rules, cumulativeByRule: usage?.byRule }));
   }
   if (req.method === 'GET' && url.pathname === '/api/closeouts') return jsonResponse(res, 200, { closeouts: readCloseouts(config.root) });

@@ -17,6 +17,7 @@ import { SessionArchive } from './session-archive.mjs';
 import { listArtifacts, readArtifact, resolveDownload, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
+import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT } from './ponytail-guide.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
 import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText } from './hub-scheduling-session.mjs';
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
@@ -28,7 +29,7 @@ import { saveSessionAttachments, attachmentPrompt } from './session-attachments.
 const ATTACHMENT_TEXT_LIMIT = 12000;
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
-import { isCloseoutNudge, isCloseoutReport } from './session-closeout.mjs';
+import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete } from './session-closeout.mjs';
 import { originalPromptText } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
 
@@ -138,12 +139,13 @@ export function mobileSessionSummaries(sessions = []) {
 }
 
 // 设计会话专用引导提示词：收敛 PRD/Spec/DAG，不复用调度会话的派发 worker 文案。
-export function buildDesignPrompt({ project } = {}) {
+export function buildDesignPrompt({ project, ponytail = true } = {}) {
   return [
     `你是 ${project} 上的设计会话，负责把产品需求收敛为可评审的 PRD、Spec 与可并行执行的 DAG。`,
     '【协作方式】两阶段：规划阶段原生 Plan Mode + 只读沙箱，只读取代码与文档、提问和出方案；主人确认计划后控制台放行（退出 Plan Mode + 工作区可写）。',
     '【产出约定】需求闭合后以约定 JSON 块输出 product-spec（背景、成功标准、非目标、验收命令），控制台据此计算 specDigest；主人确认后再拆解 DAG 与执行范围；放行后立即按 AGENTS.md §10 落盘（PRD/spec/issues 文档 + docs/dag-plans/<plan>.json）并登记 GitHub Epic/issues，两项完成才算交付。',
     PRD_GUIDE_PROMPT,
+    ...(ponytail ? [PONYTAIL_DESIGN_PROMPT] : []),
     '【产品决策卡】需要主人做产品取舍时不要用一段文字提问：在回复里输出 ```json 代码块 {"decisions":[{"id","question","impact","options":[{"label","benefit","cost"}],"recommendation","recommendationReason"}]}，控制台据此在会话内出决策卡（网页与 App 一致）。question 是一句完整的决策问题，impact 写不决定的后果；至少两个选项，每个写收益与代价（含金钱、时间或风险）；recommendation 必须是某个选项的 label，并写推荐理由；全部用产品语言。不合格的卡会被退回让你重写、不展示给主人。主人点卡或在会话里口头选定后，你会收到【决策卡已选定】或【决策已记录】，把该条 decision 的 chosen 写为所选，之后不得再改；还有未决的决策卡期间不替主人选、不进入拆解。',
     ARTIFACT_OUTPUT_PROMPT,
     '【设计稿门禁·落盘契约】计划含任何界面改动（新增/改动页面、布局、交互、视觉状态，或节点写范围命中 public/、mobile/app/www/、html/css/jsx/tsx/vue/svelte 及 App 入口、components/pages/views/layouts/hooks/contexts/client/frontend/web 目录的 js/ts）时，docs/dag-plans/<plan>.json 必须带 design 块：design.manifestPath 指向设计清单（design-manifest.json，含 surfaces/verifier/产物 hash），design.approvalPath 指向一次批准记录；每个 UI 节点另需 contract.design（surfaceIds 等归属）。纯后端/纯逻辑计划不写 design 块。服务端在「读取计划与预检」与「新建 DAG」时强制校验：UI 计划缺 design 块按 DESIGN_BASELINE_MISSING 拒绝且不创建 run，UI 节点漏 contract.design 按 DESIGN_CONTRACT_MISSING 拒绝——所以落盘前先自查这两项，不要让主人等到预检才被发现。',
@@ -216,6 +218,15 @@ export function buildJohariStartupPrompt() {
 export function shouldInjectJohari({ kind, workerLaunch = null, workerReceiptRepair = false } = {}) {
   if (workerLaunch || workerReceiptRepair) return false;
   return SESSION_KINDS.includes(kind);
+}
+
+// Ponytail 最小必要注入矩阵：普通人类会话注 dev，设计会话注 design；
+// 调度会话、console-acp 派发 worker（避免与 DAG 控制器双注）与回执修复会话零注入。
+export function shouldInjectPonytail({ kind, workerLaunch = null, workerReceiptRepair = false } = {}) {
+  if (workerLaunch || workerReceiptRepair) return null;
+  if (kind === 'normal') return 'dev';
+  if (kind === 'design') return 'design';
+  return null;
 }
 
 export function buildHubMcpServer() {
@@ -320,6 +331,8 @@ function toPublicSession(record) {
     upgrade: record.upgrade ? { score: record.upgrade.score, reason: record.upgrade.reason, status: record.upgrade.status, suggestedAt: record.upgrade.suggestedAt || null,
       chosenAt: record.upgrade.chosenAt || null, by: record.upgrade.by || null, source: record.upgrade.source || null,
       designSessionId: record.upgrade.designSessionId || null, error: record.upgrade.error || null, closePending: record.closeAfterTurn === true } : null,
+    // 「收口已完成，是否关闭本会话」卡（设计稿 ④）：null = 没有卡。
+    closeoutAsk: record.closeoutAsk ? { status: record.closeoutAsk.status, askedAt: record.closeoutAsk.askedAt, chosenAt: record.closeoutAsk.chosenAt || null, error: record.closeoutAsk.error || null } : null,
     // 控制台代发的轮次（决策回写/退回重写）不算主人的排队消息，不展示、不可编辑。
     queuedCount: (record.queue || []).filter(item => !item.system).length,
     queued: (record.queue || []).filter(item => !item.system).map(item => ({ id: item.id, text: item.text, at: item.at })),
@@ -596,6 +609,7 @@ export class SchedulingSessionManager {
   async upgradeSession(id, choice, { by = '主人', source = 'web' } = {}) {
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('会话不存在（已关闭的会话请先在已归档列表继续）', { status: 404 });
+    if (choice === 'closeout-close' || choice === 'closeout-keep') return this.answerCloseoutAsk(record, choice.slice('closeout-'.length));
     if ((record.kind || 'scheduling') !== 'normal' || !record.upgrade) throw new SchedulingSessionError('这个会话没有「建议改开设计会话」卡', { status: 400 });
     if (!['design', 'stay'].includes(choice)) throw new SchedulingSessionError('选项必须是 design（开设计会话）或 stay（留在本会话）', { status: 400 });
     const card = record.upgrade;
@@ -642,8 +656,9 @@ export class SchedulingSessionManager {
       try { johariBlock = String(this.johariPrompt() || '').trim(); }
       catch (error) { console.warn(`[session] 乔哈里注入失败，降级为现状：${safeMessage(error)}`); }
     }
+    const ponytailMode = shouldInjectPonytail({ kind: sessionKind, workerLaunch, workerReceiptRepair });
     const rawBase = sessionKind === 'design'
-      ? buildDesignPrompt({ project: projectId })
+      ? buildDesignPrompt({ project: projectId, ponytail: ponytailMode === 'design' })
       : sessionKind === 'scheduling'
         ? buildSchedulingPrompt({ project: projectId, writableDir: this.writableDir, hub: Boolean(this.hubScheduling) })
         : '';
@@ -856,8 +871,9 @@ export class SchedulingSessionManager {
       record.status = 'idle';
 
       this.#pushMessage(record, 'user', text);
-      // 普通会话的用户输入保持逐字：分支纪律仍是首轮第一块，乔哈里紧随其后作为启动上下文。
+      // 普通会话的用户输入保持逐字：分支纪律仍是首轮第一块，Ponytail 紧随产物纪律之后，乔哈里留在末尾作为启动上下文。
       const startupBlocks = sessionKind === 'normal' && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT, ARTIFACT_OUTPUT_PROMPT] : [];
+      if (ponytailMode === 'dev') startupBlocks.push(PONYTAIL_DEV_PROMPT);
       if (johariBlock) startupBlocks.push(johariBlock);
       this.#runTurn(record, text, startupBlocks);
       return toPublicSession(record);
@@ -1658,6 +1674,36 @@ ${manifest}`;
     const report = record.closeoutRound === true && isCloseoutReport(text);
     record.closeoutRound = false;
     this.#pushMessage(record, report ? 'closeout' : 'agent', text);
+    // design:closeout-ask-close-card 收口汇报逐项都已收口且没有未完成项：发一张「收口已完成，是否关闭本会话」卡。
+    // 卡待选时不重发、不催（一直不点则一直在）；选保留后，只有下一次收口汇报再次全部完成才会再问。
+    if (report && isCloseoutReportComplete(text) && record.closeoutAsk?.status !== 'pending') {
+      record.closeoutAsk = { status: 'pending', askedAt: this.now().toISOString(), error: null };
+    }
+  }
+
+  // 收口完成卡的点选（网页与 App 经 upgrade 路由的 choice 传入）：close = 关闭会话，keep = 保留。
+  // design:closeout-ask-close-no-auto 关闭只由主人点出来：巡检与汇报本身从不调用 close。
+  // design:closeout-ask-close-keep 选保留：卡收起，同一轮不再问；下一次收口完成才再出卡。
+  // 关闭失败（如会话仍在运行一轮）如实带回原因，卡保持待选。
+  async answerCloseoutAsk(record, choice) {
+    const card = record.closeoutAsk;
+    if (!card) throw new SchedulingSessionError('这个会话没有「收口已完成」卡', { status: 400 });
+    if (card.status !== 'pending') throw new SchedulingSessionError('这张卡已经选过了', { status: 409 });
+    if (choice === 'keep') {
+      Object.assign(card, { status: 'keep', error: null, chosenAt: this.now().toISOString() });
+      record.updatedAt = this.now().toISOString();
+      this.#persist(record);
+      return { origin: toPublicSession(record), session: null, originClosed: false, closePending: false, closeError: null };
+    }
+    try {
+      if (['running', 'initializing'].includes(record.status)) throw new SchedulingSessionError('会话还在运行一轮，暂时不能关闭；这一轮结束后再点关闭', { status: 409 });
+      await this.close(record.id);
+    } catch (error) {
+      card.error = safeMessage(error);
+      throw error;
+    }
+    Object.assign(card, { status: 'close', error: null, chosenAt: this.now().toISOString() });
+    return { origin: toPublicSession(record), session: null, originClosed: true, closePending: false, closeError: null };
   }
 
   #persist(record) {

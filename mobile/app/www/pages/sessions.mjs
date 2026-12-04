@@ -285,7 +285,7 @@ export function decisionCardNodes(session, onPick) {
   return nodes;
 }
 const decisionKeyOf = entry => JSON.stringify([(entry?.decisions || []).map(item => `${item.id}:${item.status}`), (entry?.decisionRejects || []).map(item => item.id),
-  entry?.upgrade ? `${entry.upgrade.status}:${entry.upgrade.error || ''}` : '']);
+  entry?.upgrade ? `${entry.upgrade.status}:${entry.upgrade.error || ''}` : '', entry?.closeoutAsk ? `${entry.closeoutAsk.status}:${entry.closeoutAsk.error || ''}` : '']);
 
 // 新建页默认态提示（设计稿 ①，与网页同文案）。
 export const NEW_SESSION_DEFAULT_HINT = '默认普通会话。需要从完整 PRD 开始的大项目，会话里会建议你改开设计会话。';
@@ -302,6 +302,26 @@ export const UPGRADE_TEXT = Object.freeze({
   closePending: '已新建设计会话。本会话还在运行一轮，不会被打断，这一轮结束后自动关闭。',
   failed: reason => `没能新建设计会话：${reason}。本会话保持不变，不会关闭。`,
 });
+// design:closeout-ask-close-card 收口汇报全部处理完后的「收口已完成，是否关闭本会话」卡（与网页同文案）。
+// design:closeout-ask-close-keep 选保留后卡收起；design:closeout-ask-close-no-auto 关闭只由主人点出。
+export const CLOSEOUT_ASK_TEXT = Object.freeze({
+  title: '收口已完成，是否关闭本会话',
+  close: '关闭会话', keep: '保留',
+  failed: reason => `没能关闭会话：${reason}。卡片保持待选，你可以稍后再点。`,
+});
+export function closeoutAskNodes(ask, onChoose) {
+  if (!ask || typeof ask !== 'object' || ask.status !== 'pending') return [];
+  const close = node('button', { type: 'button', className: 'sessions-design-btn primary', text: CLOSEOUT_ASK_TEXT.close, attrs: { 'data-action': 'closeout-close' } });
+  const keep = node('button', { type: 'button', className: 'sessions-design-btn', text: CLOSEOUT_ASK_TEXT.keep, attrs: { 'data-action': 'closeout-keep' } });
+  close.addEventListener('click', event => { event?.stopPropagation?.(); onChoose?.('closeout-close'); });
+  keep.addEventListener('click', event => { event?.stopPropagation?.(); onChoose?.('closeout-keep'); });
+  const nodes = [node('div', { className: 'sessions-permission-card sessions-closeout-ask-card', attrs: { role: 'alert', 'data-closeout-ask': 'pending' } }, [
+    node('strong', { className: 'sessions-permission-title', text: CLOSEOUT_ASK_TEXT.title }),
+    node('div', { className: 'sessions-permission-actions' }, [close, keep]),
+  ])];
+  if (ask.error) nodes.push(node('div', { className: 'sessions-decision-banner bad', text: CLOSEOUT_ASK_TEXT.failed(String(ask.error).replace(/[。.]+$/, '')) }));
+  return nodes;
+}
 export function upgradeCardNodes(upgrade, onChoose) {
   if (!upgrade || typeof upgrade !== 'object') return [];
   const title = node('strong', { className: 'sessions-permission-title', text: UPGRADE_TEXT.title });
@@ -675,7 +695,8 @@ export function mount(ctx) {
     const row = state.session ? designActionsRow(state.session) : null;
     const decisions = state.session ? decisionCardNodes(decisionsFor(state.session.id), (decisionId, option, button) => void pickDecision(state.session, decisionId, option, button)) : [];
     const upgrade = state.session ? upgradeCardNodes(decisionsFor(state.session.id).upgrade, choice => void chooseUpgrade(state.session, choice)) : [];
-    detailActions.replaceChildren(...(row ? [row] : []), ...permissionCards(state.session), ...decisions, ...upgrade);
+    const closeoutAsk = state.session ? closeoutAskNodes(decisionsFor(state.session.id).closeoutAsk, choice => void chooseUpgrade(state.session, choice)) : [];
+    detailActions.replaceChildren(...(row ? [row] : []), ...permissionCards(state.session), ...decisions, ...upgrade, ...closeoutAsk);
   }
 
   // 决策卡数据：会话投影只放行既定展示字段，这里从同一次会话读取的原始响应里按 id 取 decisions（不多打请求）。
@@ -685,9 +706,10 @@ export function mount(ctx) {
     const list = Array.isArray(payload) ? payload : (Array.isArray(payload?.sessions) ? payload.sessions : []);
     rawDecisions.clear();
     for (const item of list) {
-      if (item && typeof item.id === 'string' && (Array.isArray(item.decisions) || Array.isArray(item.decisionRejects) || item.upgrade)) {
+      if (item && typeof item.id === 'string' && (Array.isArray(item.decisions) || Array.isArray(item.decisionRejects) || item.upgrade || item.closeoutAsk)) {
         rawDecisions.set(item.id, { decisions: Array.isArray(item.decisions) ? item.decisions : [], decisionRejects: Array.isArray(item.decisionRejects) ? item.decisionRejects : [],
-          upgrade: item.kind === 'normal' && item.upgrade && typeof item.upgrade === 'object' ? item.upgrade : null });
+          upgrade: item.kind === 'normal' && item.upgrade && typeof item.upgrade === 'object' ? item.upgrade : null,
+          closeoutAsk: item.closeoutAsk && typeof item.closeoutAsk === 'object' ? item.closeoutAsk : null });
       }
     }
   };
@@ -735,7 +757,7 @@ export function mount(ctx) {
   // 失败（含 409）如实显示原因，原会话不变、卡仍可再选；开设计会话成功后回列表，原会话按服务端结果关闭或等本轮结束再关。
   async function chooseUpgrade(session, choice) {
     if (!ctx.client?.origin) return;
-    detailActions.querySelectorAll?.('[data-action^="upgrade-"]')?.forEach?.(item => { item.disabled = true; });
+    detailActions.querySelectorAll?.('[data-action^="upgrade-"],[data-action^="closeout-"]')?.forEach?.(item => { item.disabled = true; });
     try {
       const token = await ctx.client.tokenStore.get();
       if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
@@ -750,10 +772,18 @@ export function mount(ctx) {
       if (!response.ok) {
         const reason = String(payload?.error || `操作失败（${response.status}）`);
         const entry = decisionsFor(session.id);
-        if (entry.upgrade) rawDecisions.set(session.id, { ...entry, upgrade: { ...entry.upgrade, error: reason } });
+        if (choice.startsWith('closeout-')) { if (entry.closeoutAsk) rawDecisions.set(session.id, { ...entry, closeoutAsk: { ...entry.closeoutAsk, error: reason } }); }
+        else if (entry.upgrade) rawDecisions.set(session.id, { ...entry, upgrade: { ...entry.upgrade, error: reason } });
         throw new Error(reason);
       }
       const entry = decisionsFor(session.id);
+      if (choice.startsWith('closeout-')) {
+        rawDecisions.set(session.id, { ...entry, closeoutAsk: payload?.origin?.closeoutAsk || null });
+        state.decisionKey = decisionKeyOf(decisionsFor(session.id));
+        ctx.hooks?.haptic?.success?.();
+        if (choice === 'closeout-close') { showBanner('会话已关闭，转录保留在归档里。'); showView('list'); await reload(); return; }
+        showBanner(''); renderDetailActions(); return;
+      }
       if (payload?.origin?.upgrade) rawDecisions.set(session.id, { ...entry, upgrade: payload.origin.upgrade });
       state.decisionKey = decisionKeyOf(decisionsFor(session.id));
       ctx.hooks?.haptic?.success?.();

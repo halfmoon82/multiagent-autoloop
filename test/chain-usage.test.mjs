@@ -3,10 +3,11 @@
 // 幂等不重复计费，翻页预算截断必须有持久化断点续翻（不得静默封顶）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, statSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
+import { readLedger } from '../src/chain-usage.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 // 测试要逐轮验证增量入账，跳过热路径 TTL；断言也绝不依赖固定日历日期。
@@ -81,6 +82,18 @@ const finished = (id, rule, usage) => ({
 const open = (id, rule) => ({ ...finished(id, rule, null), state: 'claimed', finishedAt: null, usage: null });
 const beforeCalls = hub => hub.requests.filter(item => item.url.includes('before=')).length;
 const readLedgerFile = root => JSON.parse(readFileSync(path.join(root, 'chain-usage.json'), 'utf8'));
+
+test('v2 费用台账迁移为可重建状态，以便历史轮次补算官价且不沿用旧累计', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'chain-usage-v2-'));
+  try {
+    writeFileSync(path.join(root, 'chain-usage.json'), JSON.stringify({ version: 2, seen: [9], complete: true, rules: { 'V6开发': { counted: [9], cost: 1, input: 10, output: 2, rounds: 1, missingCostRounds: 0 } } }));
+    const ledger = readLedger(root);
+    assert.equal(ledger.version, 3);
+    assert.deepEqual(ledger.seen, []);
+    assert.deepEqual(ledger.rules, {});
+    assert.equal(ledger.complete, false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test('链累计翻遍 Hub 全部历史轮次，只算链规则已开始且完成的轮次', async () => {
   const { store, hub, server, chainUsageOf } = await setup();
@@ -190,10 +203,10 @@ test('陈旧 pending 转入不阻塞记账：不再全量深翻，完成后靠�
   try {
     // 预置台账（旧形态：pending 是纯 id 数组 + 陈旧 updatedAt）：10/9/8 已计，run 7 三天前就看到还没完成。
     writeFileSync(path.join(root, 'chain-usage.json'), JSON.stringify({
-      version: 2, complete: true, updatedAt: isoDaysAgo(3), nodesTracked: true,   // 本例只测陈旧 pending，不触发老台账节点补翻
+      version: 3, complete: true, updatedAt: isoDaysAgo(3), nodesTracked: true,   // 本例只测陈旧 pending，不触发老台账节点补翻
       seen: [8, 9, 10],
       rules: {
-        'V6串行推进': { counted: [10, 9, 8], pending: [7], input: 3, output: 3, cost: 3, costReported: true, rounds: 3, missingCostRounds: 0 },
+        'V6串行推进': { counted: [10, 9, 8], pending: [7], input: 3, output: 3, cost: 3, costReported: true, officialCost: 0, officialCostReported: false, officialCostByRun: {}, rounds: 3, missingCostRounds: 0 },
       },
     }));
     store.runs = [
@@ -226,8 +239,8 @@ test('unsettled 册满时溢出只计数不静默丢账', async () => {
     process.env.CHAIN_USAGE_UNSETTLED_MAX = '2';
     const staleIds = [70, 71, 72, 73, 74];
     writeFileSync(path.join(root, 'chain-usage.json'), JSON.stringify({
-      version: 2, complete: true, updatedAt: isoDaysAgo(3), seen: [...staleIds, 80],
-      rules: { 'V6串行推进': { counted: [80], pending: staleIds, input: 1, output: 1, cost: 1, costReported: true, rounds: 1, missingCostRounds: 0 } },
+      version: 3, complete: true, updatedAt: isoDaysAgo(3), seen: [...staleIds, 80],
+      rules: { 'V6串行推进': { counted: [80], pending: staleIds, input: 1, output: 1, cost: 1, costReported: true, officialCost: 0, officialCostReported: false, officialCostByRun: {}, rounds: 1, missingCostRounds: 0 } },
     }));
     store.runs = [finished(80, 'V6串行推进', { input: 1, output: 1, cost: 1 }), ...staleIds.map(id => open(id, 'V6串行推进'))];
     const usage = await chainUsageOf();
