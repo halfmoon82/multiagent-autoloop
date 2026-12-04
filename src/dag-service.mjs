@@ -1,7 +1,7 @@
 // 控制台 DAG 服务：创建/列表/详情/取消/slot-release。服务端生成授权快照；证据缺失 fail closed。
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { ALLOWED_ACTIONS, DENIED_ACTIONS, HIGH_RISK_ACTIONS, HIGH_RISK_ACTION_INFO, MAX_SLOTS, ROOT_NODE, createRunStore, isTerminal } from './dag-run.mjs';
+import { ALLOWED_ACTIONS, DENIED_ACTIONS, HIGH_RISK_ACTIONS, HIGH_RISK_ACTION_INFO, MAX_SLOTS, ROOT_NODE, createRunStore, isTerminal, belongsToRoot, rootIdentity } from './dag-run.mjs';
 import { reviveNode, declaredArtifacts } from './dag-controller.mjs';
 import { seg } from './dag-slots.mjs';
 import { parallelShape } from './dag.mjs';
@@ -14,6 +14,8 @@ import { buildDagRing } from './dag-model.mjs';
 import { formatUsage, sumUsage } from '../public/dag-model.mjs';
 import { freezeDesignBaseline } from './design-baseline.mjs';
 import { smokeApprovedDesign as defaultSmokeApprovedDesign, verifyDesign as defaultVerifyDesign, createVerifierDepsCache } from './design-verify.mjs';
+import { assertDagConsumers } from './dag-wiring.mjs';
+import { assertNoRuntimeMaintenance } from './runtime-maintenance.mjs';
 
 export class DagServiceError extends Error {
   constructor(message, status = 400, { code = null, details = undefined } = {}) {
@@ -31,6 +33,14 @@ const PENDING = Symbol('pending');
 // 设计预检可能跑几十分钟：最多等 DAG_CREATE_WAIT_MS，仍未完成就回 202 + 进度，创建在后台继续。
 // 重复提交同一计划复用同一任务（不另起预检），进度也在 GET /api/dag-runs 的 creations 里。网页与 App 共用。
 export async function createDagBounded(config, body, project) {
+  assertNoRuntimeMaintenance(config.root);
+  if (config.rulesFile && config.sourceKey) {
+    let runtime, tiers;
+    try { runtime = JSON.parse(readFileSync(path.join(config.root, 'config.json'))); } catch { runtime = {}; }
+    try { tiers = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'))).enabled === true; } catch { tiers = false; }
+    try { assertDagConsumers({ rulesFile: config.rulesFile, source: runtime.source?.name, project, tiers }); }
+    catch (error) { throw new DagServiceError(error.message, 409, { code: 'DAG_WIRING_REQUIRED' }); }
+  }
   const creating = config.dagService.create(body, project);
   const waitMs = Number.isFinite(config.dagCreateWaitMs) ? config.dagCreateWaitMs : DAG_CREATE_WAIT_MS;
   let timer;
@@ -144,7 +154,7 @@ export function withHubUsage(detail, hubRuns = [], models = {}, adapters = {}) {
 // 移动端只读摘要（Spec §8.2）：从根 run 真实字段投影项目 DAG 进度与执行授权范围。
 // 只读、不重算 digest、不改写 schema 1/2 授权快照；缺失字段留 null/空数组，不编造进度、模型或费用。
 // 旧 run 的 schema 1 授权记录一律原样读取，避免任何摘要公式变动影响既有 run。
-// nodeRuns 仅用于投影移动端环形图（ring），绝不参与授权/摘要计算；缺项目/计划归属的旧轮次也可归入。
+// nodeRuns 仅用于投影移动端环形图（ring），绝不参与授权/摘要计算；旧轮次只在归属唯一时归入。
 export function mobileDagSummaries(runs = [], nodeRuns = []) {
   const list = Array.isArray(runs) ? runs : [];
   const allNodeRuns = Array.isArray(nodeRuns) ? nodeRuns : [];
@@ -155,9 +165,14 @@ export function mobileDagSummaries(runs = [], nodeRuns = []) {
     const nodes = Array.isArray(raw.nodes) ? raw.nodes : [];
     const runId = String(raw.runId ?? '').trim();
     if (!runId) return null;
-    const mine = allNodeRuns.filter(item => item && item.nodeId !== ROOT_NODE
-      && (!item.project || item.project === raw.project)
-      && (!item.planId || item.planId === raw.planId));
+    const mine = allNodeRuns.filter(item => {
+      if (!item || item.nodeId === ROOT_NODE) return false;
+      if (item.project && item.project !== raw.project || item.planId && item.planId !== raw.planId) return false;
+      const identity = rootIdentity({ ...item, project: item.project || raw.project, planId: item.planId || raw.planId }, [...list, ...allNodeRuns]);
+      if (identity) return identity === rootIdentity(raw, [...list, ...allNodeRuns]);
+      const candidates = list.filter(root => (!item.project || item.project === root.project) && (!item.planId || item.planId === root.planId));
+      return candidates.length === 1 && candidates[0] === run;
+    });
     return {
       runId,
       project: String(raw.project ?? '').trim() || null,
@@ -316,7 +331,8 @@ export function createDagService({ root, store: injected, storeDirectory, hubEvi
     },
     get(id) {
       const run = getRoot(id);
-      return { run, nodeRuns: store.listRuns().filter(r => r.project === run.project && r.planId === run.planId && r.nodeId !== ROOT_NODE) };
+      const all = store.listRuns();
+      return { run, nodeRuns: all.filter(r => r.nodeId !== ROOT_NODE && belongsToRoot(r, run, all)) };
     },
     // 授权确认页数据源：只读加载已发布计划；planDigest 与 create() 同口径，确认页直接回传。
     async preview(project, planId) {
@@ -430,7 +446,8 @@ export function createDagService({ root, store: injected, storeDirectory, hubEvi
       const rootRun = getRoot(id);
       const slot = typeof slotRaw === 'number' ? slotRaw : /^[1-9][0-9]*$/.test(String(slotRaw)) ? Number(slotRaw) : NaN;
       if (!Number.isInteger(slot) || slot < 1 || slot > MAX_SLOTS) throw new DagServiceError(`slot 只能是 1-${MAX_SLOTS}`);
-      const holder = store.listRuns().find(r => r.project === rootRun.project && r.slot === slot && !isTerminal(r.status));
+      const all = store.listRuns();
+      const holder = all.find(r => belongsToRoot(r, rootRun, all) && r.slot === slot && !isTerminal(r.status));
       if (!holder) throw new DagServiceError(`槽位 ${slot} 没有活跃 run，无需释放`, 404);
       const hub = (await hubEvidence({ run: holder })) || {};
       const evidence = { now: now(), workerOnline: hub.workerOnline, offlineSince: hub.offlineSince, processGroupVerified: body.processGroupVerified === true };

@@ -1,0 +1,115 @@
+# 正确接入会话与 DAG（新装、升级共用）
+
+本文是安装 Agent 的操作教程，不只是验收清单。先完成 [playbook](playbook.md) 1.1–1.8；在本发布包根目录执行命令。运行配置放在包目录外，沿用已有 `AGENT_AUTOLOOP_HOME`，不要另建第二个 Hub。只使用用户选择且当前版本帮助已核实的平台。
+
+## 1. 输入从哪里来、哪些值不能猜
+
+| 输入 | 权威来源 | 接线时的动作 |
+| --- | --- | --- |
+| 运行目录与 Hub 地址 | 已运行进程、既有 `config.json` | 沿用，不复制密钥，不把 Hub 当控制台 |
+| 项目路径 | `/api/projects` 发现列表、用户选定项目 | 历史扫描项目与新建项目同一契约；失效即报工程错误，不回退安装包目录 |
+| 原生 CLI、provider 与 argv | `rules.json.agents` 和用户已有 CLI 配置 | 保留 program/command/provider；不擅自安装另一平台 |
+| 主备、模型、三档、会话平台 | `platform-models.json` 与 `detour-policy.json` | 复用现有选择；不靠名称猜模型，不改为单平台 |
+| 事件来源与 worker | 上游 init 生成的 `config.json`、`rules.json` | 复用来源与 worker，不重新生成凭据 |
+| 并发容量 | `config.json.worker.capacity` | 缺省持久化 4；已有显式有效正整数保持原值 |
+
+先初始化，再合并 `selectedPlatforms`；预建空 `config.json` 会使上游 init 误判已安装。公开契约见包内 `docs/install/portable-agent-contract.md`；不要求读取原开发机的私人 AGENTS 或个人技能路径。
+
+## 2. 执行链必须这样连
+
+### 新装/升级的完整预览与应用命令
+
+本版统一入口为 `scripts/migrate-session-wiring.mjs`。它替代手工组合旧 `configure-scheduling` 与插件编辑；不重新 init、不重新选择平台、不迁移凭据。先在包根目录设置并核实：
+
+```bash
+export CONSOLE_DIR="$(pwd -P)"
+export CONSOLE_URL="http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT"
+node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-dir "$CONSOLE_DIR" --console-url "$CONSOLE_URL" --dry-run
+```
+
+默认自动发现 `projectRoots`、`projectsRoot` 和已有规则指向的 Git 项目。只为诊断特定项目时可追加 `--project "<已验证项目绝对路径>"`；此参数限定本次项目清单，不能代替全项目升级。预览输出 JSON 的 `changed`、`projects`、`capacity`；`recoveryRequired: true` 表示先恢复未完成迁移。预览零写入，不生成锁、插件、备份或模型调用记录。
+
+应用前按 [维护 runbook](skills/configuring-runtime/runtime-lifecycle.md) 核验控制台与内核的监听 PID/cwd，完成私有备份和两源空闲检查；然后在已授权的维护窗口停止本安装的控制台、Hub 及 worker/自启监管。**不是只看到当前空闲就在线改配置**。保留暂停状态，停止方式从本机既有 launchd/systemd 单元取值，不猜服务名。确认无旧 worker 能继续接单后执行：
+
+```bash
+node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-dir "$CONSOLE_DIR" --console-url "$CONSOLE_URL" --maintenance
+```
+
+程序在状态锁内检查上游规则草稿，保全原字节/模式并依次更新 `rules.json`、缺省容量、`detour-policy.json` 和 `plugins/console-acp/agent.ts`；不把多个 rename 说成单次原子事务。成功返回 `restartRequired: true` 时恢复原服务启动方式，让新插件和容量生效。成功重入应 `changed: false`，不重复生成规则或备份。刷新服务后核对监听来源，运行本教程 §6 doctor，再做 §3–5 的真实验证。
+
+如果中断留下 `.session-wiring-transaction.json` 或维护标记，保持服务停止，先恢复原文件：
+
+```bash
+node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-dir "$CONSOLE_DIR" --console-url "$CONSOLE_URL" --maintenance --recover
+node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-dir "$CONSOLE_DIR" --console-url "$CONSOLE_URL" --dry-run
+```
+
+恢复遇到 `recovery conflict` 说明文件已被其他操作改过：保留私有日志和当前文件，工程方比较后恢复，不覆盖他人改动、不把部分接线重新上线。`.session-wiring-backup-*.json` 含旧配置与可能的密钥，保持私有，不贴聊天、不提交。成功迁移后的整批回滚按维护备份恢复代码/配置/插件/绑定；无需数据库迁移时不回滚数据库，避免丢失新事件。
+
+| 失败输出类别 | 具体修复 |
+| --- | --- |
+| live service / up.pid still alive | 查已核实的服务/worker 与监管，停止后重试；不杀未知 PID、不删除活 pid 文件 |
+| 主备角色、事件来源或 worker 未登记 | 回到 playbook1.4/1.6/1.8 补本机登记，保留原主备和凭据，再预览 |
+| 接收者/订阅冲突、规则名称冲突 | 读出冲突规则及通配范围，明确归属再修复；不直接删自定义规则 |
+| capacity 非法显式值 | 查配置来源修复成用户原意的有效正整数；缺省才填4，不静默覆盖 |
+| upstream check 失败 | 保留原活文件，修正草稿所报字段，再运行同一入口；不跳过 check |
+
+### 预期配置与运行契约
+
+普通/设计会话直接使用所选项目；调度消息通过 Hub 生命周期接单，但执行端走控制台受控 ACP 会话桥。桥接引用已登记的原平台，不复制或重写 provider 配置。规则 `cwd` 即使是安装目录，也**不能**被当成会话项目：`scheduling.message` 的项目来自事件中已验证的 `project`，DAG 开发/审阅来自该次节点事件的独立 `worktree`。不允许用提示词里的“记得切目录”代替实际绑定。
+
+需要同时存在以下消费者：
+
+1. `scheduling.message` → 已选调度主/备的受控桥接执行者；保留 resume 和 Hub 回执。
+2. `sched.command` → 当前包的 `scripts/sched-action.mjs`，不是模型执行者。
+3. 对每个已发现/新建项目，`dag.<项目slug>.dev` 与 `dag.<项目slug>.review` → 已选开发和独立审阅执行者。
+4. 分档开启时具备 dev 的 light、standard、heavy 以及 review 的 standard、heavy 事件路由（审阅最低 standard）；事件名使用程序的 `dagEventType`，不手工拼截短值。
+
+每个实际事件必须只有一个接收者。`dag.*` 与精确项目路由重叠会重复派发；不要为“补齐”直接叠加规则，也不要自动删除用户自定义规则。发现零/多接收者先修接线，不创建一个永远排队的 DAG。不同项目同 basename 的事件冲突同样要先解决。新增项目、后台保存平台/模型或切换分档后，重新验证本节。
+
+Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话项目、模型和许可请求传入；WorkBuddy/CodeBuddy 开发沿用 `console-acp` / edit / default，审计保留 acp / read / plan。Antigravity 沿用已验证的 `agy acp`。Gemini/OpenCode/Qwen 若本版目录仍标 `adapter: none`，只算 Hub 单轮命令能力，不能宣称持续会话已接好；bootstrap 路径按 playbook 七平台表执行。
+
+## 3. 工作区与跨区许可怎么验
+
+在历史项目和控制台新建项目各建普通、设计、调度会话，核对实际进程 cwd、ACP session cwd、权限判断和恢复记录均绑定该项目。项目移动、删除、别名变化时必须明确失败或重新验证，不能默默落回控制面。worker 开发使用独立 worktree；全部命令 cwd 和临时文件落在工作区内。
+
+用专门的可丢弃项目和文件，经用户同意执行跨区试写：绝对路径、越区命令 cwd、指向区外的符号链接各测一次。预期不是“重新派发”，而是原会话详情出现同一请求的允许/拒绝卡。
+
+- 允许：恢复原操作并只写入一次，不自动重发整轮；一次许可不变成永久全局授权。
+- 拒绝：零写入；关闭、取消、重启后的旧卡不能让旧操作迟到执行。
+- 调度子会话：卡归属可追溯到父调度会话；Web 与 App 答复同一请求，状态一致。
+- 已绑定并配置通知的 App：收到推送且跳到对应会话卡；未配置或发送失败如实显示，不阻断网页答复。
+
+不能用 `full/never`、`--yolo`、`--dangerously-skip-permissions`、全局 trusted paths 或自动批准来让试验变绿。静态规则和假 ACP 通过不能代替实际平台及 App 证据。
+
+## 4. 容量、排队与正式创建
+
+`worker.capacity` 是 worker 同时承接的不同对象总数，不是同一会话可同时处理的轮次；同一会话保持顺序。规则 `parallel`、控制台会话数量上限、DAG 槽位数各有边界，不能互相代替。安装后必须用四个独立、可回收对象确认默认容量 4 可并行、第五等待，并从在线 worker 状态核对它确已采用配置。用户已有容量如 2 或 8 则按该值验，不擅改为 4。
+
+调度会话先读取本机 `GET /api/dag-plan` 的 `planDigest` 与 `allowedActions`，在既有执行授权内以正式回执 `sched.command` 的 `dag.create` 创建；没有同名 MCP 工具不等于没有入口。返回 202 是后台受理：只查询 creations/run 状态，不重复创建。取消/完成后同计划再次运行，要核对新的 rootRunId、节点、重试、旧回执、取消和进度均隔离。
+
+## 5. 网络、浏览器、Git 与凭据分开诊断
+
+GitHub 状态核对优先已授权可用的 `gh`/Git/API。桌面浏览器宿主不可用不是 GitHub 操作的前置阻塞，也不自动代表权限限制。先记录无敏感正文的错误类别，再选择恢复路径：
+
+| 证据 | 归因与动作 |
+| --- | --- |
+| DNS、连接、TLS 或超时 | 网络链路未核实；无网络时 `gh auth status` 失败不能证明 token 失效 |
+| 浏览器宿主/入口断开 | 仅浏览器能力不可用；继续可用 CLI/API，不要求用户恢复不需要的浏览器 |
+| CLI 找不到登录存储、环境缺失 | 凭据不可达或宿主环境不同；不打印凭据，不自动注销/换 key |
+| 远端明确 401/认证拒绝 | 记录状态与端点类别，需本人登录时才交回本人 |
+| 沙箱/权限拒绝、许可后仍拒绝 | 检查许可传递与 cwd，不包装成用户产品决策；原卡允许后应续接原操作 |
+
+最小能力验证要包含允许范围内的 loopback 计划读取、GitHub 只读 API，以及专用工作区的 fetch/worktree/commit 元数据操作。不以 workspace-write 启动成功代替这些实证，不为测试修改真实业务项目。远端写动作及发布/部署遵守各自授权。
+
+## 6. 最终验收与失败恢复
+
+```bash
+node scripts/doctor.mjs --phase local --json
+```
+
+必须同时检查 `worker-capacity`、`scheduling-route`、`dag-routes`、所选平台和项目；只看到产品首页或一条调度回复不算安装可派发。doctor 是只读静态/可达性检查，不能证明在线暂停状态、真实模型/额度、跨区续接、推送和容量调度已通过。记录实际命令、通过数量和未执行边界。
+
+升级先备份并留存迁移日志，进入维护窗口停止新接单；按 §2 的完整预览/应用/恢复命令执行。恢复完成保留原有暂停状态，不能把升级前用户主动暂停的规则一律 resume。工具缺失或参数与本教程不符即发布缺陷，不让安装 Agent 自己拼手工修复脚本。
+
+真实控制台公网路由开启前先验证 Access 默认拒绝保护；控制台产品从仓库 `v*` release 下载，App 从 `app-v*` release 下载。升级完成还须从实际 tarball 解压、`npm ci`、假 Hub 启动确认完整依赖和 mobile 资源；不要拿源码目录的测试替代发布包验收。

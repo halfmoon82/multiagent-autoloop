@@ -21,6 +21,7 @@ import {
 import { renderAgentsMd } from '../src/agents-md-template.mjs';
 import { detectStall, replyBody } from '../src/closeout-stall.mjs';
 import { mkNode, setup } from './dag-fakes.mjs';
+import { fixtureProject } from './session-project-fixture.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -67,7 +68,7 @@ const newManager = (t, options) => {
   return manager;
 };
 const startWith = async (manager, options) => {
-  const started = await manager.start(options);
+  const started = await manager.start({ ...options, project: fixtureProject(options.project) });
   await waitFor(() => manager.__fake.requests.some(request => request.method === 'session/prompt'));
   const prompt = manager.__fake.requests.find(request => request.method === 'session/prompt');
   return { started, parts: prompt.params.prompt };

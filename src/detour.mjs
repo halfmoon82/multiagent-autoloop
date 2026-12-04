@@ -3,6 +3,8 @@
 // 只拥有 detours.json 状态机、rules.json 的原子替换与状态锁；探测命令本身由登记时给出。
 import { closeSync, existsSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { coordAgentId, sourceAgentId, defaultModelOf } from './session-execution.mjs';
+import { probeCommand as recoveryProbeCommand } from '../scripts/detour-probe.mjs';
 
 export class DetourError extends Error {}
 
@@ -171,19 +173,39 @@ export function recordDetour(config, input, now = new Date()) {
     const blockedAgent = text(input.blockedAgent, '被拦 Agent');
     const blockedModel = String(input.blockedModel ?? '').trim();
     const evidence = text(input.evidence, '频限证据');
-    const fallbackAgent = text(input.fallbackAgent, '替代 Agent');
+    let fallbackAgent = text(input.fallbackAgent, '替代 Agent');
     const ruleNames = Array.isArray(input.ruleNames) ? input.ruleNames.map((name) => text(name, '规则名称')) : [];
     if (!ruleNames.length) throw new DetourError('请给出至少一条受影响的规则');
     if (blockedAgent === fallbackAgent) throw new DetourError('被拦 Agent 和替代 Agent 不能相同');
     const cooldownMinutes = Number(input.probe?.cooldownMinutes ?? 30);
     if (!Number.isFinite(cooldownMinutes) || cooldownMinutes < 1) throw new DetourError('核实冷却要至少是 1 分钟');
-    const probeCommand = Array.isArray(input.probe?.command) && input.probe.command.length ? input.probe.command.map(String) : null;
+    let probeCommand = Array.isArray(input.probe?.command) && input.probe.command.length ? input.probe.command.map(String) : null;
 
     const detours = readDetours(config);
     if (detours.some((item) => item.id === id)) throw new DetourError(`已有同名绕行记录：${id}（id 是一次性标识，请换一个新的）`);
 
     const raw = readRules(config);
     const backup = JSON.parse(JSON.stringify(raw));
+    if (probeCommand?.[0] === 'console-session') {
+      const bridge = raw.agents[blockedAgent];
+      const source = raw.agents[bridge?.command?.[1]];
+      if (!source || bridge.command[0] !== 'console-session') throw new DetourError('被拦调度平台缺少恢复探针接线');
+      probeCommand = recoveryProbeCommand({ ...source, model: bridge.model || defaultModelOf(source),
+        ...(!source.program && !source.command && ['codex', 'claude'].includes(source.use) ? { program: source.use } : {}) });
+      if (!probeCommand) throw new DetourError('被拦调度平台不支持恢复探针');
+    }
+    const controlled = raw.rules.filter(rule => ruleNames.includes(rule.name)
+      && raw.agents[rule.to]?.command?.[0] === 'console-session');
+    if (controlled.length) {
+      if (controlled.length !== ruleNames.length) throw new DetourError('受控调度与其他业务规则须分别登记绕行');
+      const source = sourceAgentId(fallbackAgent);
+      const readOnlyReview = raw.agents[source]?.access === 'read' && controlled.every(rule =>
+        rule.when?.types?.length === 1 && /^dag\.[^.]+\.review(?:\.(?:standard|heavy))?$/.test(rule.when.types[0]));
+      fallbackAgent = readOnlyReview ? source : coordAgentId(fallbackAgent);
+      const fallback = raw.agents[fallbackAgent];
+      if (!readOnlyReview && (fallback?.use !== 'console-acp' || fallback.command?.[0] !== 'console-session')) throw new DetourError('替代调度平台缺少受控 ACP 接线');
+      if (blockedAgent === fallbackAgent) throw new DetourError('被拦 Agent 和替代 Agent 不能相同');
+    }
     const snapshots = [];
     for (const name of ruleNames) {
       const rule = raw.rules.find((item) => item.name === name);

@@ -262,8 +262,8 @@ for (const args of [['--model', 'registered-exact'], ['--model=registered-exact'
           enabled: true, platforms: { buddy: { standard: tierModel } }, sessions: { normal: { platform: 'buddy', tier: 'standard' } },
         }));
         const launch = await sessionLaunch(config, 'normal', 'buddy');
-        assert.equal(launch.model, tierModel);
-        assert.deepEqual(launch.command, tierModel ? [executable, '--acp', '--permission-mode', 'plan'] : command);
+        assert.equal(launch.model, tierModel || 'registered-exact');
+        assert.deepEqual([...launch.command, '--model', launch.model], [executable, '--acp', '--permission-mode', 'plan', '--model', tierModel || 'registered-exact']);
         assert.deepEqual(rulesOf(config).agents.buddy, agent, 'registered command and access are not rewritten');
         writeFileSync(config.rulesFile, JSON.stringify({ agents: { buddy: { ...agent, access: 'read' } }, rules: [] }));
         assert.equal(await sessionLaunch(config, 'normal', 'buddy'), null, 'read/plan executors remain ineligible for writable sessions');
@@ -376,14 +376,14 @@ test('保存：生成平台×档位执行者、DAG 分档规则、调度会话�
   assert.equal(raw.agents['claude-tier-heavy'].model, 'opus');
   assert.equal(raw.agents['codex-full-tier-light'].model, 'deepseek-v4.1-flash');
   const byType = t => raw.rules.find(r => r.when.types?.includes(t));
-  assert.equal(byType('dag.auto.dev.light').to, 'workbuddy-tier-light');
-  assert.equal(byType('dag.auto.dev.heavy').to, 'workbuddy-tier-heavy');
+  assert.equal(byType('dag.auto.dev.light').to, 'coord-acp-workbuddy-tier-light');
+  assert.equal(byType('dag.auto.dev.heavy').to, 'coord-acp-workbuddy-tier-heavy');
   assert.equal(byType('dag.auto.dev.heavy').parallel, 5);
-  assert.equal(byType('dag.auto.review.heavy').to, 'claude-tier-heavy');
+  assert.equal(byType('dag.auto.review.heavy').to, 'coord-acp-claude-tier-heavy');
   assert.equal(byType('dag.auto.review.light'), undefined, '审阅不会用便宜档，不生成');
   assert.equal(byType('dag.node.dev.light'), undefined, '非已知项目的旧链不生成');
-  assert.equal(byType('dag.auto.dev').to, 'workbuddy', '原规则保留作兜底');
-  assert.equal(byType('scheduling.message').to, 'codex-full-tier-light');
+  assert.equal(byType('dag.auto.dev').to, 'coord-acp-workbuddy', '基础规则保留并走受控执行');
+  assert.equal(byType('scheduling.message').to, 'coord-acp-codex-full-tier-light');
   const policy = loadPolicy(config);
   assert.deepEqual(policy.defaults.review, { primary: 'claude', fallback: 'codex-full' });
   assert.ok(readdirSync(config.root).some(f => /^rules\.json\.bak-.*platform-models$/.test(f)), '保存前自动备份');
@@ -398,7 +398,7 @@ test('重复保存幂等；改主平台后生成规则跟着改，不残留旧�
   await applyPlatformModels(config, settings({ roles: { ...settings().roles, dev: { primary: 'codex-full', fallback: 'claude' } } }), opts);
   const raw = rulesOf(config);
   assert.equal(raw.rules.filter(r => r.when.types?.includes('dag.auto.dev.light')).length, 1);
-  assert.equal(raw.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'codex-full-tier-light');
+  assert.equal(raw.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'coord-acp-codex-full-tier-light');
 });
 
 test('同名目录（basename 撞车）生成同事件类型时，分档规则只生成一次，不产生重复规则名', async () => {
@@ -429,7 +429,7 @@ test('关闭：清掉生成的执行者与规则，调度会话规则回到主�
   const raw = rulesOf(config);
   assert.ok(!Object.keys(raw.agents).some(id => parseTierAgent(id)));
   assert.ok(!raw.rules.some(r => parseTierAgent(r.to)));
-  assert.equal(raw.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full');
+  assert.equal(raw.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'coord-acp-codex-full');
   assert.deepEqual([...loadEnabledTiers(config.root)], []);
 });
 
@@ -544,7 +544,7 @@ test('旧版保存过的设置（每个执行者一行、项目专用执行者�
   await applyPlatformModels(config, settings(), opts);
   const saved = rulesOf(config);
   assert.ok(!Object.keys(saved.agents).some(id => id.startsWith('liuxue-heal-tier-')), '不得从项目专用执行者复制分档执行者');
-  assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full-tier-light');
+  assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'coord-acp-codex-full-tier-light');
 });
 
 test('建议值：按平台可选模型由便宜到贵挑三档，挑不到就用平台默认模型', () => {

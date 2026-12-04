@@ -1,0 +1,147 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createConsoleServer } from '../src/server.mjs';
+import { listen, close } from './helpers.mjs';
+import { buildRules, ensureProjectDagRoutes } from '../src/platform-models.mjs';
+import { recordDetour, revertDetour } from '../src/detour.mjs';
+import { loadPolicy, resolveFallback } from '../src/detour-policy.mjs';
+import { assertDagConsumers } from '../src/dag-wiring.mjs';
+
+const pair = { primary: 'codex', fallback: 'claude' };
+const settings = enabled => ({ enabled, platforms: { codex: { light: 'c-light', standard: 'c-standard', heavy: 'c-heavy' }, claude: { light: 'a-light', standard: 'a-standard', heavy: 'a-heavy' } }, roles: { coord: pair, dev: pair, review: { primary: 'claude', fallback: 'codex' } }, sessions: { coord: { tier: 'standard' } } });
+const raw = () => ({ sources: { console: {} }, agents: { codex: { use: 'codex', worker: 'local', model: 'c-exact' }, claude: { use: 'claude', worker: 'local', model: 'a-exact' } }, rules: [{ name: '调度会话执行', when: { source: 'console', types: ['scheduling.message'] }, to: 'codex', cwd: '/control' }] });
+
+for (const enabled of [false, true]) test(`project routes are controlled and stable after repeated saves (tiers=${enabled})`, () => {
+  const source = raw();
+  const first = buildRules(source, settings(enabled), { dagProjects: ['/projects/old', '/projects/new'] });
+  for (const project of ['old', 'new']) for (const role of ['dev', 'review']) {
+    const rule = first.rules.find(r => r.when.types.includes(`dag.${project}.${role}`));
+    assert.ok(rule, 'missing base receiver');
+    assert.equal(rule.cwd, `/projects/${project}`);
+    assert.equal(first.agents[rule.to].use, 'console-acp');
+    assert.deepEqual(first.agents[rule.to].command, ['console-session', role === 'dev' ? 'codex' : 'claude']);
+    if (enabled) {
+      const tier = first.rules.find(r => r.when.types.includes(`dag.${project}.${role}.standard`));
+      assert.deepEqual(first.agents[tier.to].command, ['console-session', `${role === 'dev' ? 'codex' : 'claude'}-tier-standard`]);
+    }
+  }
+  assert.deepEqual(first.agents.codex, source.agents.codex);
+  assert.deepEqual(buildRules(first, settings(enabled), { dagProjects: ['/projects/old', '/projects/new'] }), first);
+  const disabled = buildRules(first, settings(false), { dagProjects: ['/projects/old', '/projects/new'] });
+  assert.ok(disabled.rules.every(r => !r.when.types.some(type => /\.(light|standard|heavy)$/.test(type))));
+  assert.equal(disabled.agents['coord-acp-claude'].model, 'a-exact');
+});
+test('overlapping or cross-project consumers fail instead of silently changing custom routes', () => {
+  const source = raw();
+  source.rules.push({ name: 'custom', when: { source: 'console', types: ['dag.*'] }, to: 'codex', cwd: '/projects/old' });
+  assert.throws(() => buildRules(source, settings(false), { dagProjects: ['/projects/old'] }), /订阅|接收|冲突/);
+});
+test('project onboarding without saved settings is explicitly skipped', async () => {
+  assert.deepEqual(await ensureProjectDagRoutes({}, '/projects/new'), { changed: false, skipped: 'platform-settings-missing' });
+});
+test('new project onboarding validates, persists controlled routes and reenters without changes', async t => {
+  const root = mkdtempSync(path.resolve('.route-lifecycle-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = { root, rulesFile: path.join(root, 'rules.json') };
+  writeFileSync(config.rulesFile, JSON.stringify(raw()));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify(settings(true)));
+  let checks = 0;
+  const check = async (_config, draft) => {
+    checks++;
+    assert.ok(JSON.parse(readFileSync(draft)).rules.some(r => r.when.types.includes('dag.new.dev')));
+  };
+  assert.equal((await ensureProjectDagRoutes(config, '/projects/new', { check })).changed, true);
+  assert.equal((await ensureProjectDagRoutes(config, '/projects/new', { check })).changed, false);
+  assert.equal(checks, 1);
+  const installed = JSON.parse(readFileSync(config.rulesFile));
+  assert.deepEqual(installed.agents[installed.rules.find(r => r.when.types.includes('dag.new.review.standard')).to].command, ['console-session', 'claude-tier-standard']);
+  const bytes = readFileSync(config.rulesFile, 'utf8');
+  await assert.rejects(ensureProjectDagRoutes(config, '/projects/another', { check: async () => { throw new Error('upstream rejected'); } }), /upstream rejected/);
+  assert.equal(readFileSync(config.rulesFile, 'utf8'), bytes);
+  writeFileSync(path.join(root, 'detours.json'), JSON.stringify({ detours: [{ status: 'detoured', rules: [{ name: 'DAG·new·dev' }] }] }));
+  await assert.rejects(ensureProjectDagRoutes(config, '/projects/another', { check }), /频限绕行/);
+  assert.equal(readFileSync(config.rulesFile, 'utf8'), bytes);
+});
+test('explicit read-only reviewers remain read-only while development stays controlled', () => {
+  const input = raw(); input.agents.claude.access = 'read';
+  const saved = settings(true); saved.roles.coord = { primary: 'codex', fallback: 'codex' }; saved.roles.dev = { primary: 'codex', fallback: 'codex' };
+  const result = buildRules(input, saved, { dagProjects: ['/projects/new'] });
+  assert.equal(result.rules.find(r => r.when.types.includes('dag.new.review')).to, 'claude');
+  assert.equal(result.agents.claude.access, 'read');
+  assert.equal(result.rules.find(r => r.when.types.includes('dag.new.review.standard')).to, 'claude-tier-standard');
+  assert.equal(result.agents['claude-tier-standard'].access, 'read');
+});
+
+test('DAG creation preflight accepts read-only review but rejects read-only development', t => {
+  const root = mkdtempSync(path.resolve('.readonly-routing-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const input = raw(); input.agents.claude.access = 'read';
+  const saved = settings(true); saved.roles.coord = { primary: 'codex', fallback: 'codex' }; saved.roles.dev = { primary: 'codex', fallback: 'codex' };
+  const result = buildRules(input, saved, { dagProjects: ['/projects/new'] });
+  const rulesFile = path.join(root, 'rules.json'); writeFileSync(rulesFile, JSON.stringify(result));
+  assert.doesNotThrow(() => assertDagConsumers({ rulesFile, source: 'console', project: '/projects/new', tiers: true }));
+  result.rules.find(r => r.when.types.includes('dag.new.dev')).to = 'claude';
+  writeFileSync(rulesFile, JSON.stringify(result));
+  assert.throws(() => assertDagConsumers({ rulesFile, source: 'console', project: '/projects/new', tiers: true }), /只读/);
+});
+test('POST new project installs DAG routes using saved settings before reporting success', async t => {
+  const root = mkdtempSync(path.resolve('.route-api-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const projectsRoot = path.join(root, 'projects'); mkdirSync(projectsRoot);
+  const rulesFile = path.join(root, 'rules.json'); writeFileSync(rulesFile, JSON.stringify(raw()));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify(settings(false)));
+  const server = createConsoleServer({ root, rulesFile, projectsRoot, projectRoots: [projectsRoot], platformCheck: async () => {}, projectCreateGh: async args => {
+    const bare = path.join(root, `${args[2]}.git`);
+    execFileSync('git', ['init', '--bare', '-b', 'main', bare], { cwd: root, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: args[args.indexOf('--source') + 1], stdio: 'ignore' });
+    return `https://github.com/tester/${args[2]}\n`;
+  } }, false);
+  const base = await listen(server); t.after(() => close(server));
+  const response = await fetch(`${base}/api/projects`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: JSON.stringify({ name: 'fresh' }) });
+  assert.equal(response.status, 201, JSON.stringify(await response.json()));
+  const installed = JSON.parse(readFileSync(rulesFile));
+  for (const role of ['dev', 'review']) {
+    const route = installed.rules.find(rule => rule.when.types.includes(`dag.fresh.${role}`));
+    assert.ok(route); assert.equal(route.cwd, path.join(projectsRoot, 'fresh'));
+    assert.equal(installed.agents[route.to].use, 'console-acp');
+  }
+  server.closeAllConnections();
+});
+
+for (const tier of [null, 'standard']) test(`controlled review can detour to a read-only reviewer without widening access (tier=${tier})`, t => {
+  const root = mkdtempSync(path.resolve('.readonly-detour-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const input = raw(); input.agents.claude.access = 'read';
+  const saved = settings(true);
+  saved.roles.coord = saved.roles.dev = { primary: 'codex', fallback: 'codex' };
+  saved.roles.review = { primary: 'codex', fallback: 'claude' };
+  const result = buildRules(input, saved, { dagProjects: ['/projects/new'] });
+  const config = { root, rulesFile: path.join(root, 'rules.json') };
+  writeFileSync(config.rulesFile, JSON.stringify(result));
+  writeFileSync(path.join(root, 'detour-policy.json'), JSON.stringify({ defaults: { review: saved.roles.review } }));
+  const rule = result.rules.find(r => r.when.types.includes(`dag.new.review${tier ? '.' + tier : ''}`));
+  const fallback = resolveFallback('review', rule.to, { policy: loadPolicy(config) });
+  recordDetour(config, { id: 'readonly-review', blockedAgent: rule.to, fallbackAgent: fallback, evidence: 'quota fixture', ruleNames: [rule.name] });
+  const installed = JSON.parse(readFileSync(config.rulesFile));
+  const target = installed.rules.find(r => r.name === rule.name).to;
+  assert.equal(target, `claude${tier ? '-tier-' + tier : ''}`);
+  assert.equal(installed.agents[target].access, 'read');
+  revertDetour(config, 'readonly-review');
+  assert.equal(JSON.parse(readFileSync(config.rulesFile)).rules.find(r => r.name === rule.name).to, rule.to);
+  const dev = result.rules.find(r => r.when.types.includes('dag.new.dev'));
+  assert.throws(() => recordDetour(config, { id: 'readonly-dev', blockedAgent: dev.to, fallbackAgent: 'claude', evidence: 'quota fixture', ruleNames: [dev.name] }), /受控 ACP/);
+});
+test('project read-only review override without tier choices retains its exact model for generated routes', () => {
+  const input = raw(); input.agents.observer = { use: 'claude', access: 'read', worker: 'local', model: 'review-exact' };
+  const result = buildRules(input, settings(true), { dagProjects: ['/projects/new'], roleOverrides: {
+    '/projects': { review: { primary: 'observer', fallback: 'codex' } },
+  } });
+  for (const tier of ['standard', 'heavy']) {
+    const route = result.rules.find(r => r.when.types.includes(`dag.new.review.${tier}`));
+    assert.equal(result.agents[route.to]?.access, 'read');
+    assert.equal(result.agents[route.to]?.model, 'review-exact');
+  }
+});

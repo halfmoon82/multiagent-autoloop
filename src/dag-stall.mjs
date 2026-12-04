@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hubRequest } from './hub.mjs';
-import { createRunStore, isTerminal, ROOT_NODE } from './dag-run.mjs';
+import { createRunStore, isTerminal, ROOT_NODE, belongsToRoot, rootIdentity } from './dag-run.mjs';
 
 export const STALL_THRESHOLD_MS = 10 * 60 * 1000;
 export const CLAIMED_STALL_THRESHOLD_MS = 30 * 60 * 1000; // claimed 是 worker 在跑，正常长任务可能超 10 分钟，阈值放宽到 30 分钟
@@ -168,7 +168,7 @@ export function findDagClaimedStalls(runs, { now = Date.now(), thresholdMs = CLA
     for (const [nodeId, node] of Object.entries(run.publish?.nodes || {})) {
       if (node?.state !== 'dev' && node?.state !== 'review') continue;
       // 只看本链（project+planId）的同 nodeId+role run，跨项目 nodeId 碰撞不误取。
-      const latest = (runs || []).filter(r => r.project === run.project && r.planId === run.planId && r.nodeId === nodeId && r.role === node.state)
+      const latest = (runs || []).filter(r => belongsToRoot(r, run, runs) && r.nodeId === nodeId && r.role === node.state)
         .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0];
       // claimed = 已派给 worker 但还没回执；长期 claimed 才是「worker 接单但不交付」的卡住。
       // queued（run 已建未 claim）是控制器自身的短暂状态，几秒内就会被 claim，不算卡住。
@@ -204,7 +204,7 @@ export function findDagBlockedDormant(runs, { now = Date.now(), thresholdMs = BL
     if (!run || run.nodeId !== ROOT_NODE || isTerminal(run.status) || run.publish?.cancelRequested) continue;
     for (const [nodeId, node] of Object.entries(run.publish?.nodes || {})) {
       if (node?.state !== 'blocked' || node.todo) continue;
-      const latest = (runs || []).filter(r => r.project === run.project && r.planId === run.planId && r.nodeId === nodeId && r.role === (node.blockedRole || 'dev'))
+      const latest = (runs || []).filter(r => belongsToRoot(r, run, runs) && r.nodeId === nodeId && r.role === (node.blockedRole || 'dev'))
         .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0];
       if (!latest) continue;
       const since = latest.updatedAt ? new Date(latest.updatedAt).getTime() : null;
@@ -444,9 +444,17 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
 // 只动非终态且非最新的 run，活着的/最新的 run 一律不碰；cancelReason 记 superseded-by-later-attempt 可审计。
 export function findStaleNonTerminalRuns(runs, { project, planId } = {}) {
   const all = (runs || []).filter(r => r && r.nodeId !== ROOT_NODE);
+  const sameInstance = (a, b) => {
+    const id = rootIdentity(a, runs);
+    if (id) return id === rootIdentity(b, runs);
+    // Rootless standalone legacy stores retain their historical retry behavior;
+    // ambiguous children in a store with roots must not cancel one another.
+    return !a.rootRunId && !b.rootRunId && !(runs || []).some(root => root.nodeId === ROOT_NODE && root.project === a.project && root.planId === a.planId);
+  };
   // 「被取代」看全集：收官时取代者（最新 attempt）通常已 done，只盯非终态会永远找不到取代者。
   const isSuperseded = run => all.some(other =>
     other !== run && other.project === run.project && other.planId === run.planId
+    && sameInstance(other, run)
     && other.nodeId === run.nodeId && other.role === run.role
     && (other.generation > run.generation || (other.generation === run.generation && other.attempt > run.attempt)));
   return all.filter(run => !isTerminal(run.status) && (project == null || run.project === project) && (planId == null || run.planId === planId) && isSuperseded(run));
@@ -456,7 +464,8 @@ export function findStaleNonTerminalRuns(runs, { project, planId } = {}) {
 export function closeoutSupersededRuns(store, rootRunId, { reason = 'superseded-by-later-attempt', log = () => {} } = {}) {
   const root = store.getRun(rootRunId);
   if (!root || !isTerminal(root.status)) return [];
-  const stale = findStaleNonTerminalRuns(store.listRuns(), { project: root.project, planId: root.planId });
+  const all = store.listRuns();
+  const stale = findStaleNonTerminalRuns(all.filter(run => belongsToRoot(run, root, all)), { project: root.project, planId: root.planId });
   const closed = [];
   for (const run of stale) {
     try {

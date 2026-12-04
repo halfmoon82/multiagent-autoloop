@@ -1,5 +1,5 @@
 import { ChildProcess, spawn, execFile } from 'node:child_process';
-import { existsSync, statSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs';
+import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
@@ -24,6 +24,8 @@ import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom,
 import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
 import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
+import { resolveProjectWorkspace } from './projects.mjs';
+import { prepareNativeLauncher } from './native-launcher.mjs';
 
 // 带附件时用户正文额度（附件清单另计，见 send）。
 const ATTACHMENT_TEXT_LIMIT = 12000;
@@ -264,10 +266,9 @@ export function buildSchedulingPrompt({ project, writableDir, hub = false } = {}
     `【调度动作】回执事件里可写 sched.command：dag.revive（复活阻塞节点）、dag.create（创建 DAG 执行授权）、run_rule / pause_rule（规则重触发/暂停）。dag.create 是默认创建方式，手工控制台入口仅作兜底；用它之前必须先：读计划 → 把执行范围（节点、授权动作、收益/代价）用用户话在会话里出示 → 用户在本会话明确同意 → 然后提交 {action:'dag.create', project, planId, planDigest, remoteUrl, confirmedActionIds}（planDigest 与 confirmedActionIds 必须来自 GET /api/dag-plan 的真实读取，服务端会校验；可选高风险动作不得代选，需要时请用户走手工确认页；未先出示执行范围一律不提交）。`,
     `【长等待先报状态】任何预计超过 1 分钟的等待（dag.create 设计预检常要几十分钟、CI、部署、轮询某状态）：先用一句话告诉主人在等什么、预计多久、如何查看进度，然后结束本轮，不要在本轮里 sleep 轮询干等——主人看不到命令，只看得到你写的话，长时间无文字会被当成卡死而关会话重开。dag.create 返回 202（creating:true）表示控制台已在后台创建，进度在 GET /api/dag-runs 的 creations[]；不要重复提交。`,
     `【控制台文档索引】需要调度契约/架构细节时用 read_console_doc 按需读取（提示词不内联全文，以工具读到的磁盘内容为准）：`,
-    `- AGENTS.md —— 控制台仓库总规则`,
+    `- docs/install/portable-agent-contract.md —— 随发行包提供的完整公开协作契约，派发前必读；分页时用 nextOffset 继续读取，直到 nextOffset 为 null`,
     `- README.md —— 控制台概述`,
-    `- docs/scheduling-contract.md —— 调度契约全文（调度方职责、模型派发规则、事件链不变量、自愈与升级纪律）；派发 worker、选择模型或调整调度行为前必读`,
-    `- docs/architecture.md —— 控制台架构与模块边界`,
+    ...['AGENTS.md', 'docs/scheduling-contract.md', 'docs/architecture.md'].filter(file => existsSync(path.join(REPOSITORY_ROOT, file))).map(file => `- ${file} —— 开发 checkout 的补充契约，按需读取`),
     ...buildOpenItemsTasks({ project }),
   ].join('\n');
 }
@@ -324,6 +325,7 @@ function toPublicSession(record) {
     // 「Agent 正在响应」指示：本轮开始时间（界面算已运行时长）与最近一次活动。只在本轮进行中给出，结束即清空。
     turnStartedAt: ['running', 'unknown'].includes(record.status) ? record.turnStartedAt || null : record.status === 'initializing' ? record.createdAt : null,
     activity: record.status === 'running' ? record.activity || '' : '',
+    hasPendingPermissions: Boolean(record.pendingPermissions?.size),
     pendingPermissions: [...(record.pendingPermissions?.values() || [])].map(item => ({ id: item.id, toolKind: item.toolKind, title: item.title, command: item.command, paths: item.paths, reason: item.reason, at: item.at })),
     // 设计会话产品决策卡（设计稿 ⑨）：合格卡（待决/已选定）与退回记录（只有编号与原因，不展示卡片内容）。
     ...(() => { const view = publicDecisions(record.decisions); return { decisions: view.decisions, decisionRejects: view.rejected }; })(),
@@ -448,6 +450,8 @@ export class SchedulingSessionManager {
     this.#streamActiveHubSessions(sessions);
     return sessions.map(record => {
       const view = toPublicSession(record);
+      // A bridged worker stays pollable, but its user-facing authorization belongs only to its Hub parent.
+      if (record.workerParent && sessions.some(parent => parent.id === record.workerParent && parent.hub && sameProject(parent.project, record.project))) view.pendingPermissions = [];
       if (record.hub) {
         for (const child of sessions.filter(item => item.workerParent === record.id && sameProject(item.project, record.project))) {
           view.pendingPermissions.push(...toPublicSession(child).pendingPermissions);
@@ -528,14 +532,16 @@ export class SchedulingSessionManager {
       // #96：无合法 Hub 旁车的是 ACP 时代旧存档。它只属于历史区——不恢复成活跃/
       // 待复核视图、不参与 (project,kind) 查重、更不补写旁车。直接跳过即不进入 sessions。
       if (!hasHubShape(hub)) continue;
+      let sessionCwd;
+      try { if (hub.closed !== true) sessionCwd = this.#archivedWorkspace(item); }
+      catch (error) { failures.push(`${item.id}：${safeMessage(error)}`); continue; }
       if (this.runtimeRoot && item.project) {
         const marker = path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(item.project).digest('hex')}.json`);
         try {
           if (JSON.parse(readFileSync(marker, 'utf8')).id === item.id) unlinkSync(marker);
         } catch (error) { if (error.code !== 'ENOENT') failures.push(`${item.id}：无法清理首轮投递标记`); }
       }
-      // #102：已 close 的会话旁车带 closed:true——只进历史区，不复活、不参与查重与名额、不对账。
-      // 旧旁车无该字段按未关处理（向后兼容）。
+      // Closed Hub sessions still clear delivery markers but need no live workspace.
       if (hub.closed === true) continue;
       const nowIso = this.now().toISOString();
       const record = {
@@ -543,7 +549,7 @@ export class SchedulingSessionManager {
         kind: 'scheduling',
         sessionId: item.id,
         agent: HUB_SCHEDULING_AGENT_LABEL,
-        cwd: this.#projectCwd(item.project),
+        cwd: sessionCwd,
         status: 'unknown',
         project: item.project || '未识别',
         writableDir: null,
@@ -571,6 +577,8 @@ export class SchedulingSessionManager {
           lastState: null,
         },
       };
+      try { this.#saveWorkspace(record); }
+      catch (error) { failures.push(`${item.id}：${safeMessage(error)}`); continue; }
       // 先把视图放进列表，再对账；这样 Hub 失败时会话仍在列表、状态为待复核。
       this.sessions.set(record.id, record);
       if (record.hub.lastEventId) {
@@ -650,6 +658,16 @@ export class SchedulingSessionManager {
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
     const sessionCwd = this.#projectCwd(projectId);
+    if (continuedFrom) {
+      if (!this.archive) throw new SchedulingSessionError('会话存档不可用', { status: 503 });
+      const prior = await this.archive.read(continuedFrom);
+      if (this.#archivedWorkspace(prior) !== sessionCwd) throw new SchedulingSessionError('项目绑定不一致：续聊项目与原会话不同', { status: 409 });
+    }
+    if (workerParent) {
+      const parent = this.sessions.get(workerParent) || this.#startingHubParent(workerParent);
+      if (!workerLaunch || !parent || parent.kind !== 'scheduling' || parent.closed || parent.cwd !== sessionCwd) throw new SchedulingSessionError('项目绑定不一致：调度父会话与 worker 项目不同或不可用', { status: 409 });
+      this.#checkWorkspace(parent);
+    }
     // 乔哈里注入失败不得阻断会话启动：降级为现状并告警（worker 会话不注入，行为保持不变）。
     let johariBlock = '';
     if (shouldInjectJohari({ kind: sessionKind, workerLaunch, workerReceiptRepair })) {
@@ -671,16 +689,15 @@ export class SchedulingSessionManager {
     const text = this.#validatePrompt(composed, 64000);
     const checkSlot = () => {
       const duplicate = [...this.sessions.values()].find(session => {
+        if (Boolean(session.workerSession) !== Boolean(workerLaunch) && (workerParent || session.workerParent)) return false;
         if ((session.kind || 'scheduling') !== sessionKind) return false;
         if (session.project === projectId) return true;
-        // Worker aliases also conflict with ordinary sessions already writing in the same directory.
-        if (workerLaunch || session.workerSession) {
-          try { return realpathSync.native(session.cwd) === realpathSync.native(sessionCwd); } catch { /* unavailable workspace */ }
-        }
-        return false;
+        return session.cwd === sessionCwd;
       });
       if (duplicate) throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}（${duplicate.id.slice(0, 8)}），请先关闭再开启`, { status: 409, conflict: { sessionId: duplicate.id, kind: sessionKind, project: projectId } });
-      if (this.sessions.size >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
+      // Hub already limits workers through worker.capacity. A bridge child is the
+      // execution of its parent, not an additional user-created conversation.
+      if (!workerLaunch && [...this.sessions.values()].filter(session => !session.workerSession).length >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
     };
     checkSlot();
     workerSignal?.throwIfAborted();
@@ -690,15 +707,16 @@ export class SchedulingSessionManager {
       const userText = String(prompt ?? '').trim() || '按调度会话护栏开局：读 open 事项并汇报处理清单。';
       const text = this.#validatePrompt(userText, 64000);
       const fingerprint = JSON.stringify([text, continuedFrom]);
-      const existing = this.startingHubSessions.get(projectId);
+      const existing = this.startingHubSessions.get(sessionCwd);
       if (existing) {
         if (existing.fingerprint !== fingerprint) throw new SchedulingSessionError('该项目的调度会话正在创建，请稍后重试', { status: 409 });
         return existing.promise;
       }
-      const promise = this.#startHubSession({ projectId, text, guide: base, continuedFrom });
-      this.startingHubSessions.set(projectId, { fingerprint, promise });
-      try { return await promise; }
-      finally { this.startingHubSessions.delete(projectId); }
+      const startup = { fingerprint };
+      this.startingHubSessions.set(sessionCwd, startup);
+      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, guide: base, continuedFrom, startup });
+      try { return await startup.promise; }
+      finally { this.startingHubSessions.delete(sessionCwd); }
     }
     let launch = workerLaunch;
     if (!launch) launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null;
@@ -710,13 +728,18 @@ export class SchedulingSessionManager {
     if (use === 'codex') {
       if (this.spawnFn === spawn && !existsSync(this.adapterPath)) throw new SchedulingSessionError('找不到 Codex ACP 适配器，请先运行 npm ci', { status: 500 });
       // fail closed：专用 CODEX_HOME 准备失败就不启动，绝不回退到继承全局 approval_policy 的环境。
-      try { env.CODEX_HOME = prepareSessionCodexHome({ targetDir: this.codexHomeDir, userCodexHome: this.userCodexHome || defaultUserCodexHome(), model: launch?.model || null }); }
+      try {
+        if (existsSync(this.codexHomeDir) && lstatSync(this.codexHomeDir).isSymbolicLink()) throw new Error('会话专用 CODEX_HOME 不能是符号链接');
+        const targetDir = launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir;
+        env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: this.userCodexHome || defaultUserCodexHome(), model: launch?.model || null });
+      }
       catch (error) { throw new SchedulingSessionError(`无法准备会话专用 CODEX_HOME：${safeMessage(error)}`, { status: 500 }); }
       command = [process.execPath, this.adapterPath];
+      if (launch?.program) env.CODEX_PATH = prepareNativeLauncher(this.codexHomeDir, launch);
     } else if (use === 'claude') {
       if (this.spawnFn === spawn && !existsSync(this.claudeAdapterPath)) throw new SchedulingSessionError('找不到 Claude Code ACP 适配器，请先运行 npm ci', { status: 500 });
       command = [process.execPath, this.claudeAdapterPath];
-      if (launch?.program) env.CLAUDE_CODE_EXECUTABLE = launch.program;
+      if (launch?.program) env.CLAUDE_CODE_EXECUTABLE = prepareNativeLauncher(this.codexHomeDir, launch);
     } else if (use === 'acp') {
       command = [...launch.command, ...(launch.model ? ['--model', launch.model] : [])];
     } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
@@ -724,6 +747,7 @@ export class SchedulingSessionManager {
     const workerProcessGroup = Boolean(workerLaunch) && process.platform !== 'win32';
     let child;
     try {
+      this.#checkWorkspace({ project: projectId, cwd: sessionCwd });
       child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
         ...(workerProcessGroup ? { detached: true } : {}) });
       if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
@@ -834,6 +858,8 @@ export class SchedulingSessionManager {
       record.agent = initialized.agentInfo?.title || initialized.agentInfo?.name || record.agent;
 
       let session;
+      this.#checkWorkspace(record);
+      this.#saveWorkspace(record);
       if (workerResume) {
         if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
         await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers: [] });
@@ -965,7 +991,7 @@ export class SchedulingSessionManager {
     };
   }
 
-  async #startHubSession({ projectId, text: rawText, guide = '', continuedFrom }) {
+  async #startHubSession({ projectId, sessionCwd, text: rawText, guide = '', continuedFrom, startup }) {
     const file = this.runtimeRoot ? path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(projectId).digest('hex')}.json`) : null;
     let id = randomUUID();
     if (file) {
@@ -981,6 +1007,10 @@ export class SchedulingSessionManager {
     }
     const turn = 1;
     const text = await this.#hubTurnText({ id, project: projectId, messages: [], guide }, turn, rawText);
+    const workspace = { id, project: projectId, cwd: sessionCwd };
+    this.#checkWorkspace(workspace);
+    this.#saveWorkspace(workspace);
+    startup.workspace = { ...workspace, kind: 'scheduling' };
     let result;
     try {
       result = await this.hubScheduling.postTurn({ sessionId: id, turn, project: projectId, text });
@@ -995,7 +1025,7 @@ export class SchedulingSessionManager {
       kind: 'scheduling',
       sessionId: id,
       agent: HUB_SCHEDULING_AGENT_LABEL,
-      cwd: this.#projectCwd(projectId),
+      cwd: sessionCwd,
       status: 'unknown',
       turnStartedAt: nowIso,
       project: projectId,
@@ -1062,6 +1092,7 @@ export class SchedulingSessionManager {
         record.interruptRequested = false;
         throw new SchedulingSessionError(`打断 Hub run 失败：${safeMessage(error)}`, { status: 502 });
       }
+      this.#invalidateWorkerPermissions(record);
       record.interruptRequested = false;
       record.status = 'idle';
       record.stopReason = 'interrupted';
@@ -1074,6 +1105,7 @@ export class SchedulingSessionManager {
       const messageText = await this.#hubTurnText(record, turn, steerText, { hubState });
       let result;
       try {
+        this.#checkWorkspace(record);
         result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
       } catch (error) {
         throw new SchedulingSessionError(`发送失败：${safeMessage(error)}（内容已保留，请重试）`, { status: error.status || 502 });
@@ -1097,6 +1129,7 @@ export class SchedulingSessionManager {
     const messageText = await this.#hubTurnText(record, turn, message, { hubState });
     let result;
     try {
+      this.#checkWorkspace(record);
       result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
     } catch (error) {
       // 输入保留：不记入转录、不推进轮次，让调用方/界面保留草稿可重试。
@@ -1120,6 +1153,7 @@ export class SchedulingSessionManager {
       const queuedTurn = record.hub.turn + 1;
       try {
         const queuedText = await this.#hubTurnText(record, queuedTurn, next.text, { hubState });
+        this.#checkWorkspace(record);
         const queuedResult = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn: queuedTurn, project: record.project, text: queuedText });
         record.queue.shift();
         record.hub.turn = queuedTurn;
@@ -1140,6 +1174,7 @@ export class SchedulingSessionManager {
     if (['closing', 'closed'].includes(record.status)) throw new SchedulingSessionError('会话已关闭，请开启新会话', { status: 409 });
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
     const raw = String(text ?? '').trim();
+    if (!interrupt || raw) this.#checkWorkspace(record);
     let enriched = raw;
     // 附件清单不占用户正文额度：数量不限时清单随文件数增长（内联正文另有总预算），上限 = 正文额度 + 清单长度。
     let attachmentChars = 0;
@@ -1280,6 +1315,7 @@ ${manifest}`;
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
     const index = record.queue.findIndex(item => item.id === String(itemId || ''));
     if (index === -1) throw new SchedulingSessionError('队列消息不存在或已送达', { status: 404 });
+    this.#checkWorkspace(record);
     const [item] = record.queue.splice(index, 1);
     record.updatedAt = this.now().toISOString();
     // 原生 _session/steering（codex-acp 2.6）：运行中把消息注入当前轮，agent 立即看到，不打断、不新开轮
@@ -1417,6 +1453,7 @@ ${manifest}`;
       // #102：先把终态写进既有旁车——写失败抛可诊断错误且内存完全不变（与磁盘一致），
       // 绝不出现「内存已关、磁盘仍活跃」导致重启复活。写成功后再落写穿存档并移出活跃表。
       this.#persistHubState({ ...record, status: 'closed' }, { throwOnError: true });
+      this.#invalidateWorkerPermissions(record);
       record.status = 'closed';
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
@@ -1526,6 +1563,7 @@ ${manifest}`;
   // 三种结果：自动放行 / 策略拒绝（显式 reject 选项）/ 需主人确认——后者挂起为会话内决策卡，
   // 主人在网页或 App 里点「允许一次 / 拒绝」后才回复适配器；会话关闭或被打断则按取消收尾。
   async #decidePermission(params, record = null) {
+    if (record?.closed || record?.workerAuthorizationClosed) return { outcome: 'cancelled' };
     const kind = record?.planApproved ? 'normal' : (record?.kind || 'scheduling');
     let decision;
     try {
@@ -1543,6 +1581,7 @@ ${manifest}`;
       catch { docsOnly = false; }
       if (docsOnly) decision = { ...decision, allow: true, ask: false, optionId: decision.allowOptionId, reason: '文档级小修直推 main（§10 落盘口径：改动仅限 docs/ 与根 Markdown，预授权）' };
     }
+    if (record?.closed || record?.workerAuthorizationClosed) return { outcome: 'cancelled' };
     if (decision.ask && record && !record.closed) return this.#askOwner(record, params, decision);
     this.#auditPermission(record, params, decision);
     if (decision.allow) return { outcome: 'selected', optionId: decision.optionId };
@@ -1595,6 +1634,15 @@ ${manifest}`;
     record.pendingPermissions?.clear();
   }
 
+  #invalidateWorkerPermissions(parent) {
+    for (const child of this.sessions.values()) {
+      if (child.workerParent !== parent.id || !sameProject(child.project, parent.project)) continue;
+      // Closing a Hub session does not cancel its run, but may never leave a live approval behind.
+      child.workerAuthorizationClosed = true;
+      this.#cancelPendingPermissions(child);
+    }
+  }
+
   #auditPermission(record, params, decision, via = 'policy') {
     const entry = {
       via,
@@ -1608,11 +1656,56 @@ ${manifest}`;
     catch { if (!this.auditWarned) { this.auditWarned = true; console.error('[permission] 审计日志写入失败'); } }
   }
 
-  #projectCwd(project) {
+  #startingHubParent(id) {
+    const pending = [...this.startingHubSessions.values()].find(item => item.workspace?.id === id);
+    if (pending) return pending.workspace;
+    if (!this.archive || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) return null;
     try {
-      if (existsSync(project) && statSync(project).isDirectory() && existsSync(path.join(project, '.git'))) return path.resolve(project);
-    } catch { /* 回退控制台工作目录 */ }
-    return this.cwd;
+      // A lost Hub response leaves the validated binding and delivery identity for late workers.
+      const binding = JSON.parse(readFileSync(path.join(this.archive.root, `${id}.workspace.json`), 'utf8'));
+      const marker = path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(binding.project).digest('hex')}.json`);
+      if (JSON.parse(readFileSync(marker, 'utf8')).id !== id) return null;
+      return { id, kind: 'scheduling', ...binding };
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw new SchedulingSessionError(`无法校验调度父会话工作区：${safeMessage(error)}`, { status: 409 });
+    }
+  }
+
+  #projectCwd(project) {
+    try { return resolveProjectWorkspace(project); }
+    catch (error) { throw new SchedulingSessionError(error.message, { status: 409 }); }
+  }
+
+  #checkWorkspace(record) {
+    if (this.#projectCwd(record.project) !== record.cwd) throw new SchedulingSessionError(`项目绑定不一致：${record.project} 的真实目录已改变`, { status: 409 });
+  }
+
+  #archivedWorkspace(record) {
+    const cwd = this.#projectCwd(record.project);
+    const file = path.join(this.archive.root, `${record.id}.workspace.json`);
+    try {
+      const binding = JSON.parse(readFileSync(file, 'utf8'));
+      if (binding.project !== record.project || binding.cwd !== cwd) throw new Error('项目绑定不一致：存档工作区已改变');
+    } catch (error) {
+      // Legacy archives have no binding snapshot; validate their project on first continuation.
+      if (error.code !== 'ENOENT') throw new SchedulingSessionError(`无法恢复会话工作区：${safeMessage(error)}`, { status: 409 });
+    }
+    return cwd;
+  }
+
+  #saveWorkspace(record) {
+    if (!this.archive?.root) return;
+    this.#archivedWorkspace(record);
+    const file = path.join(this.archive.root, `${record.id}.workspace.json`);
+    const tmp = `${file}.tmp-${process.pid}`;
+    try {
+      mkdirSync(this.archive.root, { recursive: true, mode: 0o700 });
+      writeFileSync(tmp, JSON.stringify({ project: record.project, cwd: record.cwd }), { mode: 0o600 });
+      renameSync(tmp, file);
+    } catch (error) {
+      throw new SchedulingSessionError(`无法保存会话工作区绑定：${safeMessage(error)}`, { status: 503 });
+    } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
   }
 
   #validateProject(project) {
@@ -1863,6 +1956,7 @@ ${manifest}`;
     record.promptTurn = (async () => {
       if (recheckModel) await this.#verifyAcpModel(record);
       if (record.closed || record.status === 'closing') throw new Error('ACP session closed before prompt');
+      this.#checkWorkspace(record);
       return record.connection.agent.request(methods.agent.session.prompt, {
         sessionId: record.sessionId,
         prompt: [{ type: 'text', text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],

@@ -138,3 +138,9 @@ test('classifyKind honours an explicit coord kind', () => {
   assert.equal(classifyKind('执行波开发', 'coord'), 'coord');
   assert.equal(classifyKind('执行波开发', 'bogus'), 'dev'); // 未知显式值不生效，回退关键词
 });
+test('controlled DAG fallback keeps its adapter for native or controlled policy IDs and tiers', () => {
+  const policy = { defaults: { ...DEFAULT_POLICY }, projects: {} };
+  assert.equal(resolveFallback('dev', 'coord-acp-workbuddy', { policy }), 'coord-acp-claude');
+  assert.equal(resolveFallback('dev', 'coord-acp-workbuddy-tier-heavy', { policy }), 'coord-acp-claude-tier-heavy');
+  assert.equal(resolveFallback('dev', 'coord-acp-claude', { policy }), null);
+});

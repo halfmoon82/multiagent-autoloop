@@ -1,3 +1,4 @@
+import { fixtureProject } from './session-project-fixture.mjs';
 // parity-composer（dual-composer）：网页附件上传 + 乐观上屏 + steer 口径守门。
 // 施工单：docs/parity-audit-2026-12.md §5.2 n8 + §5.6 R1（网页路由必须透传 attachments）。
 // 口径权威：App mobile/app/www/pages/sessions.mjs composer（数量不限/单个 5MB/合计 30MB/accept 列表一致）；
@@ -353,7 +354,7 @@ async function realSessionServer(t) {
   const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:1', ownerKey: 'k', host: '127.0.0.1', root, projectRoots: [root], rulesFile }, manager);
   const url = await listen(server);
   t.after(async () => { manager.dispose(); await close(server); rmSync(root, { recursive: true, force: true }); });
-  const started = await manager.start({ project: '/workspace/demo', prompt: '开始' });
+  const started = await manager.start({ project: fixtureProject('demo'), prompt: '开始' });
   await waitForAcp(() => manager.list().find(item => item.id === started.id)?.status === 'idle', 3000);
   const prompts = () => fake.requests.filter(request => request.method === 'session/prompt').map(request => request.params.prompt[0].text);
   return { url, manager, id: started.id, prompts };

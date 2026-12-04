@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -290,8 +290,13 @@ for (const [ending, ignored] of [['stop', 'both'], ['timeout', 'both'], ['succes
       assert.equal(archive.endStatus, 'closed');
       assert.ok(archive.closedAt);
       if (ending === 'success') assert.equal(archive.messages.at(-1).text, 'completed fixture task');
-      const audit = readFileSync(path.join(root, 'permission-audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
-      assert.ok(audit.some(entry => entry.session === id && entry.toolCallId === 'owned-tool'));
+      // An immediate timeout may cancel before session/prompt (and its tool request) is sent.
+      const auditFile = path.join(root, 'permission-audit.jsonl');
+      if (ending !== 'timeout' || existsSync(auditFile)) {
+        assert.ok(existsSync(auditFile));
+        const audit = readFileSync(auditFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+        assert.ok(audit.some(entry => entry.session === id && entry.toolCallId === 'owned-tool'));
+      } else assert.equal(existsSync(auditFile), false, 'no fabricated tool audit before prompt');
       assert.equal(await bounded(runConsoleWorker(turn, { ...client, timeoutMs: 10000 })), 'completed fixture task');
       assert.equal(manager.list().length, 0);
       assert.ok(children[1].exitCode !== null || children[1].signalCode !== null);

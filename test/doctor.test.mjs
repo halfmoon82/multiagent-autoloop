@@ -15,7 +15,7 @@ const RULES = { agents: { a: { name: 'A' } }, rules: [{ name: 'r', when: { cron:
 
 function makeHome({ kernel = true, config = { url: 'http://127.0.0.1:1', owner: 'k', source: { name: 'local', key: 'k' } }, rules = RULES } = {}) {
   const home = mkdtempSync(path.join(tmpdir(), 'doctor-'));
-  if (config) writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+  if (config) writeFileSync(path.join(home, 'config.json'), JSON.stringify({ worker: { capacity: 4 }, ...config }));
   if (rules) writeFileSync(path.join(home, 'rules.json'), typeof rules === 'string' ? rules : JSON.stringify(rules));
   if (kernel) { mkdirSync(path.join(home, 'app', 'bin'), { recursive: true }); writeFileSync(path.join(home, 'app', 'bin', 'agent-autoloop.ts'), '// fake'); }
   return home;
@@ -70,7 +70,7 @@ test('local：未选择可选平台时不阻断，退出码 0', async () => {
   try {
     const report = await runDoctor({ phase: 'local', home, consoleUrl: c.url });
     assert.equal(report.ok, true); assert.equal(report.exitCode, 0);
-    assert.deepEqual(report.checks.map(x => x.id), ['node-version', 'home-layout', 'console-reachable', 'rules-draft', 'scheduling-route', 'selected-platforms', 'project-roots']);
+    assert.deepEqual(report.checks.map(x => x.id), ['node-version', 'home-layout', 'console-reachable', 'rules-draft', 'scheduling-route', 'worker-capacity', 'dag-routes', 'selected-platforms', 'project-roots']);
     assert.equal(byId(report)['selected-platforms'].status, 'skip');
     assert.ok(report.checks.every(x => !['fail', 'pending'].includes(x.status)));
   } finally { await close(c.server); rmSync(home, { recursive: true, force: true }); }
@@ -243,7 +243,7 @@ for (const scenario of [
       if (!scenario.noConfiguredModel) writeFileSync(path.join(home, '.codex', 'config.toml'), `model = "${scenario.configured || 'catalog-model'}"\n`);
       if (!scenario.noCatalog) writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify({ models: [{ slug: 'catalog-model' }, { slug: 'other-model' }] }));
       // 不落任何可执行假 CLI：模型/argv 解析走生产函数，探测用假探测，单测不依赖机器探测（见 helpers.fixtureProbe）。
-      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'codex', model: scenario.selected || 'catalog-model' }] }));
+      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ worker: { capacity: 4 }, source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'codex', model: scenario.selected || 'catalog-model' }] }));
       writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { codex: {
         use: 'codex', ...agent, ...(commandArgs ? { command: [cli, ...commandArgs] } : { program: cli }),
       } }, rules: [route('codex')] }));
@@ -271,7 +271,7 @@ for (const scenario of [
     const home = makeHome();
     const cli = path.join(home, 'claude');
     try {
-      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'claude', model }] }));
+      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ worker: { capacity: 4 }, source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'claude', model }] }));
       writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { claude: { use: 'claude', program: cli, model: scenario.configured || model } }, rules: [route('claude')] }));
       // 假探测只提供独立清单（别名或精确版本）；不启动 CLI，避免测试随机器探测抖动。
       const catalog = scenario.exactCatalog ? [model] : ['sonnet'];
@@ -310,7 +310,7 @@ for (const scenario of [
         writeFileSync(path.join(home, 'detour-policy.json'), JSON.stringify({ defaults: Object.fromEntries(['dev', 'review', 'coord'].map(role => [role, { primary: preferred, fallback: preferred }])) }));
       }
       if (scenario.saved) writeFileSync(path.join(home, 'platform-models.json'), JSON.stringify({ platforms: { [scenario.saved]: {} } }));
-      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'codex', model: scenario.selected }] }));
+      writeFileSync(path.join(home, 'config.json'), JSON.stringify({ worker: { capacity: 4 }, source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'codex', model: scenario.selected }] }));
       const config = { root: home, rulesFile: path.join(home, 'rules.json') };
       const ui = readPlatformModels(config, { catalog: {}, probe: () => ({}) }).platforms.find(p => p.use === 'codex');
       assert.equal(ui.id, scenario.executor || 'codex-full');

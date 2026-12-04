@@ -1,10 +1,25 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isWithin } from './session-permission.mjs';
-import { defaultModelOf } from './platform-models.mjs';
-import { runtimeValidationContext } from './acp-runtime-validation.mjs';
+import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
+import { createRunStore, isTerminal, rootIdentity, currentRootOf } from './dag-run.mjs';
+import { assertNoRuntimeMaintenance } from './runtime-maintenance.mjs';
+
+export function resolveDagWorkerContext(config, context) {
+  if (!config.root || !context || typeof context.runId !== 'string') throw new Error('DAG 工作区资料缺失');
+  const store = createRunStore({ directory: path.join(config.root, 'dag-runs') });
+  const all = store.listRuns();
+  const run = all.find(item => item.runId === context.runId);
+  const identity = run && rootIdentity(run, all);
+  const root = currentRootOf(run, all);
+  if (!run || !root || isTerminal(root.status) || root.publish?.cancelRequested || isTerminal(run.status)) throw new Error('DAG 已取消/终结或节点不存在（terminal）');
+  if (run.status !== 'claimed' || context.rootRunId !== identity || context.project !== run.project || context.nodeId !== run.nodeId || context.role !== run.role || context.generation !== run.generation || context.attempt !== run.attempt || context.expectedAdvanceId !== run.expectedAdvanceId || context.slot !== run.slot) throw new Error('DAG 派发资料过期（stale）或与已接单节点不符');
+  const expected = path.join(run.project, '.worktrees', `dag-${root.runId}-slot-${run.slot}`);
+  if (typeof context.worktree !== 'string' || !path.isAbsolute(context.worktree) || realpathSync.native(context.worktree) !== realpathSync.native(expected)) throw new Error('DAG worktree 与控制器分配工作区不符');
+  return realpathSync.native(expected);
+}
 
 export function localConsoleUrl(value) {
   const url = new URL(value);
@@ -14,6 +29,7 @@ export function localConsoleUrl(value) {
 
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
 export function resolveWorkerLaunch(config, body) {
+  assertNoRuntimeMaintenance(config.root);
   let cwd;
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   // Native realpath follows symlinks before resolving subsequent '..' components.
@@ -22,15 +38,19 @@ export function resolveWorkerLaunch(config, body) {
     try { return isWithin(realpathSync.native(root), cwd); } catch { return false; }
   });
   const registeredProject = body.scheduling === true && cwd && findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: raw.rules || [], exclude: [config.root] }), cwd);
-  if (!cwd || !existsSync(path.join(cwd, '.git')) || (!inRoot && !registeredProject)) throw new Error('worker cwd must be a Git workspace inside a registered project root or a registered scheduling project');
+  const dagWorkspace = body.dagContext ? resolveDagWorkerContext(config, body.dagContext) : null;
+  if (dagWorkspace && dagWorkspace !== cwd) throw new Error('DAG worker cwd 与控制器工作区不符');
+  if (!cwd || !existsSync(path.join(cwd, '.git')) || (!inRoot && !registeredProject && !dagWorkspace)) throw new Error('worker cwd must be a Git workspace inside a registered project root or a registered scheduling project');
   const entry = Object.entries(raw.agents || {}).find(([, agent]) => agent.use === 'console-acp' && agent.access === 'edit'
     && Array.isArray(agent.command) && agent.command.length && JSON.stringify(agent.command) === JSON.stringify(body.command)
     && (agent.model || null) === (body.model || null));
   if (!entry) throw new Error('worker command/model is not registered for console-acp edit access');
   const [id, agent] = entry;
-  const model = defaultModelOf(agent);
-  return { project: cwd, launch: { use: 'acp', platform: id, command: agent.command, model, label: agent.name || id,
-    runtimeValidation: runtimeValidationContext(config, id, model) } };
+  const bridge = agent.command[0] === 'console-session';
+  const source = bridge ? agent.command[1] : null;
+  if (bridge && (agent.command.length !== 2 || !source || !raw.agents[source] || raw.agents[source].command?.[0] === 'console-session')) throw new Error('调度桥接平台登记缺失或循环');
+  const model = bridge ? agent.model || defaultModelOf(raw.agents[source]) : defaultModelOf(agent);
+  return { project: cwd, launch: resolveSessionExecution(config, source || id, source ? raw.agents[source] : agent, { model }) };
 }
 
 const REPAIR_PREFIX = '你上一条消息的回执读不懂（';
@@ -54,7 +74,12 @@ export class ConsoleWorkerRequests {
     }
     const requestBody = body.resume && prior?.scheduling && !body.scheduling ? { ...body, scheduling: true, cwd: JSON.parse(prior.binding)[0] } : body;
     const target = resolveWorkerLaunch(config, requestBody);
-    const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null]);
+    const launch = target.launch;
+    // Bridge commands stay constant when their registered source changes; bind the effective launcher too.
+    const launchBinding = body.command?.[0] === 'console-session' ? [createHash('sha256').update(JSON.stringify([
+      launch.platform, launch.use, launch.command, launch.program || null, launch.args || [], launch.runtimeValidation?.fingerprint || null,
+    ])).digest('hex')] : [];
+    const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null, ...launchBinding, ...(body.dagContext ? [body.dagContext.runId, body.dagContext.expectedAdvanceId] : [])]);
     const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null]);
     const existing = this.requests.get(id);
     if (existing?.cancelled) throw new Error('worker request was cancelled; refusing late startup');
@@ -87,7 +112,7 @@ export class ConsoleWorkerRequests {
     if (entry.reply) return { text: entry.reply };
     const current = this.manager.list().find(item => item.id === entry.session?.id);
     const text = current?.messages?.filter(item => item.role === 'agent').at(-1)?.text;
-    if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.pendingPermissions?.length || !text?.trim()) throw new Error('worker ended without a completed text response');
+    if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.hasPendingPermissions || current.pendingPermissions?.length || !text?.trim()) throw new Error('worker ended without a completed text response');
     if (entry.scheduling && entry.root) {
       const dir = path.join(entry.root, 'console-worker-continuations');
       const file = path.join(dir, `${requestIdentity(id)}.json`);
@@ -123,6 +148,14 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
   let events = [];
   try { events = JSON.parse(readFileSync(turn.contextFile, 'utf8')).events || []; } catch { /* no scheduling event */ }
   const schedulingEvents = events.filter(event => event.type === 'scheduling.message');
+  const dagEvents = events.filter(event => typeof event.type === 'string' && event.type.startsWith('dag.'));
+  let dagContext = null;
+  if (dagEvents.length) {
+    if (schedulingEvents.length || dagEvents.length !== 1) throw new Error('DAG 任务事件批次不唯一');
+    try { dagContext = JSON.parse(dagEvents[0].detail); } catch { throw new Error('DAG 事件资料无法读取'); }
+    if (!dagContext?.worktree || !path.isAbsolute(dagContext.worktree) || !dagContext.runId) throw new Error('DAG 缺少控制器工作区');
+    cwd = dagContext.worktree;
+  }
   if (schedulingEvents.length) {
     const projects = schedulingEvents.map(event => { try { return JSON.parse(event.detail).project; } catch { return null; } });
     if (projects.some(project => typeof project !== 'string' || !path.isAbsolute(project) || project !== projects[0])) throw new Error('调度项目资料缺失或不一致');
@@ -147,7 +180,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
   let lastActivity = '';
   try {
     if (turn.resume) emit({ session: turn.resume, started: true });
-    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession });
+    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession, ...(dagContext ? { dagContext } : {}) });
     emit({ session: requestId, started: true });
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -160,7 +193,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
         emit({ type: 'assistant', message: { content: [{ type: 'text', text: lastLive }] } });
       }
       if (current.activity && current.activity !== lastActivity) { lastActivity = current.activity; emit({ type: 'tool_progress' }); }
-      if (current.status === 'idle' && !current.pendingPermissions?.length) {
+      if (current.status === 'idle' && !current.hasPendingPermissions && !current.pendingPermissions?.length) {
         const text = current.messages?.filter(item => item.role === 'agent').at(-1)?.text;
         if (current.stopReason !== 'end_turn' || !text?.trim()) throw new Error('worker ended without a completed text response');
         const completed = await request(`/api/worker-sessions/${requestId}/finish`, {});
