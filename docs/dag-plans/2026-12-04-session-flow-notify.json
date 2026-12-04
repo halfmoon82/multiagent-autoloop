@@ -7,6 +7,27 @@
  },
  "nodes": [
   {
+   "id": "deploy-node-no-pr",
+   "title": "不改代码的节点（部署/发布/核对）能正常验收，不再被当成失败无限重派",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "事故：dagrun-mx736wi6-5087b5b3 的 deploy-live 连续 5 次交回完成但无提交，控制器 onDone 一律调 commitPr 发 PR，命中 NOTHING_TO_PUBLISH 后按失败重派，整条链卡在 10/11（总览 95%）。PRD §1.7。",
+    "output": "计划节点可声明 producesPr:false：控制器对这类节点的 dev 完成回执跳过 commitPr，直接进入独立审阅（state=review、todo=review），审阅核对部署证据（进程与端口、线上版本、产物校验和）后 accepted 即验收；prs[] 记录一条 kind=deploy 的证据而不要求 merged PR。未声明该字段的节点行为完全不变。",
+    "error_behavior": "未声明 producesPr:false 且交回完成却无提交，仍按 nothing-to-publish 计失败重派（不得靠什么都不做混过验收）；声明节点若审阅给出 rework，按既有返工阶梯处理；证据缺失（版本对不上/产物不存在）审阅必须 rework。",
+    "acceptance_example": "单测：producesPr:false 的节点 dev 交回 done、槽位无提交 → 节点进入 review 且 lastError 为空、不产生失败计数；同样输入在未声明节点上 → 记 nothing-to-publish 失败并重派。",
+    "files": [
+     "src/dag-controller.mjs",
+     "src/dag-run.mjs",
+     "test/dag-controller-no-pr.test.mjs"
+    ]
+   },
+   "issue": 606
+  },
+  {
    "id": "trusted-write-paths",
    "title": "权限矩阵新增受信写入目录：知识库与 Claude 记忆目录写入不再出「待我允许」",
    "depends_on": [],
@@ -24,7 +45,8 @@
      "src/config.mjs",
      "test/session-permission-matrix.test.mjs"
     ]
-   }
+   },
+   "issue": 607
   },
   {
    "id": "session-type-first-turn",
@@ -59,7 +81,8 @@
       "upgrade-card"
      ]
     }
-   }
+   },
+   "issue": 608
   },
   {
    "id": "notify-clear-on-read",
@@ -86,7 +109,8 @@
       "notify-clear-on-read"
      ]
     }
-   }
+   },
+   "issue": 609
   },
   {
    "id": "closeout-gating",
@@ -107,7 +131,8 @@
      "test/session-closeout.test.mjs",
      "test/closeout-stall.test.mjs"
     ]
-   }
+   },
+   "issue": 610
   },
   {
    "id": "review-via-chain",
@@ -131,7 +156,8 @@
      "src/hub.mjs",
      "test/session-review-dispatch.test.mjs"
     ]
-   }
+   },
+   "issue": 611
   },
   {
    "id": "closeout-ask-close",
@@ -162,7 +188,8 @@
       "closeout-ask-close"
      ]
     }
-   }
+   },
+   "issue": 612
   },
   {
    "id": "integration-review",
@@ -184,13 +211,14 @@
    "read_only": true,
    "contract": {
     "input": "全部节点合并结果、PR、测试与跨模块契约。",
-    "output": "只读整合审阅：npm test 与 npm run test:browser 全绿；设计稿 4 个设计面两端逐面核对；逐项核对 PRD 成功标准 1–6；剩余问题清单。",
+    "output": "只读整合审阅：npm test 与 npm run test:browser 全绿；设计稿 4 个设计面两端逐面核对；逐项核对 PRD 成功标准 1–8；剩余问题清单。",
     "error_behavior": "发现 P0–P2 即拦截，不替节点返工。",
     "acceptance_example": "审阅报告逐项核对 PRD 成功标准，每个设计面 App 与网页一致（通知面仅 App）。",
     "files": [
      "docs/2026-12-04-session-flow-notify-spec.md"
     ]
-   }
+   },
+   "issue": 613
   },
   {
    "id": "deploy-live",
@@ -212,31 +240,12 @@
      "docs/2026-12-04-session-flow-notify-spec.md"
     ]
    },
-   "producesPr": false
-  },
-  {
-   "id": "deploy-node-no-pr",
-   "title": "不改代码的节点（部署/发布/核对）能正常验收，不再被当成失败无限重派",
-   "depends_on": [],
-   "integration_after": [],
-   "parallel_group": null,
-   "status": "planned",
-   "complexity": "standard",
    "producesPr": false,
-   "contract": {
-    "input": "事故：dagrun-mx736wi6-5087b5b3 的 deploy-live 连续 5 次交回完成但无提交，控制器 onDone 一律调 commitPr 发 PR，命中 NOTHING_TO_PUBLISH 后按失败重派，整条链卡在 10/11（总览 95%）。PRD §1.7。",
-    "output": "计划节点可声明 producesPr:false：控制器对这类节点的 dev 完成回执跳过 commitPr，直接进入独立审阅（state=review、todo=review），审阅核对部署证据（进程与端口、线上版本、产物校验和）后 accepted 即验收；prs[] 记录一条 kind=deploy 的证据而不要求 merged PR。未声明该字段的节点行为完全不变。",
-    "error_behavior": "未声明 producesPr:false 且交回完成却无提交，仍按 nothing-to-publish 计失败重派（不得靠什么都不做混过验收）；声明节点若审阅给出 rework，按既有返工阶梯处理；证据缺失（版本对不上/产物不存在）审阅必须 rework。",
-    "acceptance_example": "单测：producesPr:false 的节点 dev 交回 done、槽位无提交 → 节点进入 review 且 lastError 为空、不产生失败计数；同样输入在未声明节点上 → 记 nothing-to-publish 失败并重派。",
-    "files": [
-     "src/dag-controller.mjs",
-     "src/dag-run.mjs",
-     "test/dag-controller-no-pr.test.mjs"
-    ]
-   }
+   "issue": 614
   }
  ],
  "optionalHighRiskActions": [
   "deploy"
- ]
+ ],
+ "epic": 605
 }
