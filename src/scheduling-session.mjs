@@ -44,6 +44,11 @@ export const HUB_TOOLS_PATH = path.join(REPOSITORY_ROOT, 'src', 'mcp', 'hub-tool
 // 注意：owner key 只经 AGENT_AUTOLOOP_HOME/config.json 在 MCP 子进程内读取，绝不进入这里的参数。
 export const SESSION_KIND_LABELS = { normal: '普通会话', scheduling: '调度会话', design: '设计会话' };
 const SESSION_KINDS = Object.keys(SESSION_KIND_LABELS);
+const antigravityModelConfig = model => {
+  const match = /^(.*)-(xhigh|high|medium|low)$/.exec(String(model || ''));
+  return match ? { model: match[1], thoughtLevel: match[2] } : { model, thoughtLevel: null };
+};
+const isAntigravityLaunch = launch => launch?.use === 'acp' && (path.basename(launch.command?.[0] || '') === 'agy' || /^antigravity(?:-tier-(?:light|standard|heavy))?$/.test(launch.platform || ''));
 const authenticationFailure = message => /auth(?:entication|orization)?[ _:-]*(?:failed|failure|required|error)|unauthori[sz]ed|(?:invalid|expired|missing)[ _:-]*(?:credentials?|token|api.?key)|(?:credentials?|token).*(?:invalid|expir)|(?:log.?in|sign.?in)[ _:-]*(?:required|failed)|please (?:log.?in|sign.?in)|not (?:authenticated|logged in)|(?:登录|认证).*(?:失败|过期|失效)/i.test(message || '');
 
 async function workerCloseRequest(connection, method, sessionId) {
@@ -718,7 +723,7 @@ export class SchedulingSessionManager {
       command = [process.execPath, this.claudeAdapterPath];
       if (launch?.program) env.CLAUDE_CODE_EXECUTABLE = launch.program;
     } else if (use === 'acp') {
-      command = [...launch.command, ...(launch.model ? ['--model', launch.model] : [])];
+      command = [...launch.command, ...(launch.model && !isAntigravityLaunch(launch) ? ['--model', launch.model] : [])];
     } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
     const runtimeValidation = beginRuntimeValidation(launch?.runtimeValidation, this.now());
     const workerProcessGroup = Boolean(workerLaunch) && process.platform !== 'win32';
@@ -737,6 +742,7 @@ export class SchedulingSessionManager {
       agent: launch ? `${launch.label} ACP` : 'Codex ACP',
       use,
       platform: launch?.platform || null,
+      antigravity: isAntigravityLaunch(launch),
       platformLabel: launch?.label || 'Codex',
       model: launch?.model || null,
       runtimeValidation,
@@ -1469,20 +1475,58 @@ ${manifest}`;
   #checkAcpModelReports(record, metadata = {}) {
     if (record.use !== 'acp' || !record.model) return false;
     if (record.modelConflict) throw record.modelConflict;
+    const antigravity = record.antigravity === true;
+    const expectedModel = antigravity ? antigravityModelConfig(record.model).model : record.model;
     const options = (metadata.configOptions || []).filter(item => item.id === 'model' || item.category === 'model' || item.id === record.modelOptionId);
     record.modelOptionId = options[0]?.id || record.modelOptionId || 'model';
     const reports = options.filter(option => option.currentValue !== undefined).map(option => option.currentValue);
     if (metadata.models?.currentModelId !== undefined) reports.push(metadata.models.currentModelId);
-    if (reports.some(model => model !== record.model)) {
-      record.reportedModel = reports.find(model => model !== record.model) ?? null;
+    if (reports.some(model => model !== expectedModel)) {
+      record.reportedModel = reports.find(model => model !== expectedModel) ?? null;
       record.modelConflict = new SchedulingSessionError('所选模型与 ACP 报告模型不一致，未发送提示词', { status: 502 });
       throw record.modelConflict;
+    }
+    if (antigravity && record.antigravityModelVerified) {
+      const { thoughtLevel } = antigravityModelConfig(record.model);
+      if (thoughtLevel) {
+        const thought = (metadata.configOptions || []).find(item => item.id === 'thought_level' || item.category === 'thought_level');
+        if (thought?.currentValue !== undefined && thought.currentValue !== thoughtLevel) {
+          record.reportedModel = `${expectedModel}-${thought.currentValue}`;
+          record.modelConflict = new SchedulingSessionError('所选 Antigravity 思考档位与 ACP 报告不一致，未发送提示词', { status: 502 });
+          throw record.modelConflict;
+        }
+        record.reportedModel = record.model;
+        return true;
+      }
     }
     if (reports.length) record.reportedModel = record.model;
     return reports.length > 0;
   }
 
   async #verifyAcpModel(record, metadata = {}) {
+    if (record.antigravity) {
+      const { model, thoughtLevel } = antigravityModelConfig(record.model);
+      const options = Array.isArray(metadata.configOptions) ? metadata.configOptions : [];
+      const modelOption = options.find(item => item.id === 'model' || item.category === 'model');
+      const modelOptionId = modelOption?.id || (record.antigravityModelVerified ? 'model' : null);
+      if (!modelOptionId || (modelOption && !modelOption.options?.some(item => item.value === model))) throw new SchedulingSessionError('Antigravity ACP 未公布所选基础模型，未发送提示词', { status: 502 });
+      const selectedModel = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: modelOptionId, value: model });
+      const selectedModelValue = selectedModel?.configOptions?.find(item => item.id === modelOptionId)?.currentValue;
+      if (selectedModelValue !== model) throw new SchedulingSessionError('Antigravity ACP 未能核实所选基础模型，未发送提示词', { status: 502 });
+      let selected = selectedModel;
+      if (thoughtLevel) {
+        const thoughtOption = options.find(item => item.id === 'thought_level' || item.category === 'thought_level');
+        const thoughtOptionId = thoughtOption?.id || (record.antigravityModelVerified ? 'thought_level' : null);
+        if (!thoughtOptionId || (thoughtOption && !thoughtOption.options?.some(item => item.value === thoughtLevel))) throw new SchedulingSessionError('Antigravity ACP 未公布所选思考档位，未发送提示词', { status: 502 });
+        selected = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: thoughtOptionId, value: thoughtLevel });
+        const selectedThought = selected?.configOptions?.find(item => item.id === thoughtOptionId)?.currentValue;
+        if (selectedThought !== thoughtLevel) throw new SchedulingSessionError('Antigravity ACP 未能核实所选思考档位，未发送提示词', { status: 502 });
+      }
+      record.antigravityModelVerified = true;
+      this.#checkAcpModelReports(record, selected);
+      record.reportedModel = record.model;
+      return;
+    }
     if (!this.#checkAcpModelReports(record, metadata)) {
       const selected = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: record.modelOptionId, value: record.model });
       if (!this.#checkAcpModelReports(record, selected)) throw new SchedulingSessionError('ACP 没有报告所选模型，未发送提示词', { status: 502 });

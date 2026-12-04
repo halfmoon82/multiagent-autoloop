@@ -65,6 +65,24 @@ test('console-backed ACP development tiers keep edit/default and model flags wit
   }
 });
 
+test('Antigravity tier agents keep model IDs in metadata instead of unsupported CLI flags', async () => {
+  const raw = baseRules();
+  raw.agents.antigravity = { name: 'Antigravity', worker: 'w', use: 'acp', command: ['/Users/test/.local/bin/agy', 'acp'], access: 'edit' };
+  raw.rules[0].to = 'antigravity';
+  const config = setup(raw);
+  const input = settings({
+    platforms: { workbuddy: { light: 'hy4flash-free', standard: 'hy4std', heavy: 'deepseek-v4-pro' }, claude: { light: 'haiku', standard: 'claude-sonnet-5-5', heavy: 'opus' }, 'codex-full': { light: 'deepseek-v4.1-flash', standard: 'kimi-for-coding', heavy: 'k3.1-pro' }, antigravity: { light: 'gemini-4-neon-high', standard: 'gemini-4-neon-xhigh', heavy: 'gemini-4-hydrogen-medium' } },
+    roles: { dev: { primary: 'antigravity', fallback: 'claude' }, review: { primary: 'antigravity', fallback: 'claude' }, coord: { primary: 'antigravity', fallback: 'claude' } },
+    sessions: { coord: { tier: 'light' }, design: { platform: 'antigravity', tier: 'light' }, normal: { platform: 'antigravity', tier: 'light' } },
+  });
+  await applyPlatformModels(config, input, { ...opts, probe: agent => ({ ...verifiedProbe(agent), sessionAdapter: 'verified-acp' }) });
+  for (const [tier, model] of [['light', 'gemini-4-neon-high'], ['standard', 'gemini-4-neon-xhigh'], ['heavy', 'gemini-4-hydrogen-medium']]) {
+    const agent = rulesOf(config).agents[`antigravity-tier-${tier}`];
+    assert.deepEqual(agent.command, ['/Users/test/.local/bin/agy', 'acp']);
+    assert.equal(agent.model, model);
+  }
+});
+
 test('平台自动发现：只列 AI 执行者，排除脚本与生成的分档执行者；带默认模型与可选模型', () => {
   const raw = baseRules();
   raw.agents['workbuddy-tier-light'] = { ...raw.agents.workbuddy };

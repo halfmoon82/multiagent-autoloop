@@ -29,6 +29,7 @@ const WRITE_ROLES = new Set(['dev', 'coord']);
 // 设计会话固定 plan 模式、普通会话 default 模式，所有越出预授权范围的请求都出会话内决策卡由主人裁定。
 const SESSION_USES = new Set(['codex', 'claude', 'acp', 'console-acp']);
 const isAcp = agent => agent.use === 'acp' || agent.use === 'console-acp';
+const isAntigravity = agent => Array.isArray(agent?.command) && path.basename(agent.command[0] || '') === 'agy';
 
 export const tierAgentId = (platform, tier) => `${platform}-tier-${tier}`;
 export function parseTierAgent(id) {
@@ -364,8 +365,9 @@ function tierAgent(base, tier, model) {
       if (/^(--model|-m)=/.test(base.command[i])) continue;
       command.push(base.command[i]);
     }
-    agent.command = [...command, '--model', model];
-    delete agent.model;
+    agent.command = isAntigravity(base) ? command : [...command, '--model', model];
+    if (isAntigravity(base)) agent.model = model;
+    else delete agent.model;
   } else agent.model = model;
   return agent;
 }
