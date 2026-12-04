@@ -271,3 +271,15 @@ form.session-message .button{white-space:nowrap}
 .decision-options{display:grid;gap:6px;margin:6px 0}.decision-option{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:8px 10px;background:#fff;border:1px solid #edd5ae;border-radius:6px}.decision-option-text{display:grid;gap:2px;font-size:12px;line-height:1.5}.decision-option-text b{font-size:13px}.decision-option .button{flex:none}.decision-reason{margin:4px 0 0;font-size:12px;line-height:1.55}.decision-banner{margin:10px 0;padding:8px 10px;border-radius:6px;font-size:12px}.decision-card .decision-banner{margin:6px 0 0}.decision-banner.ok{background:#e4f3ee;color:#157a65;border:1px solid #bfe0d4}.decision-banner.bad{background:#fbeaea;color:#b44141;border:1px solid #efc9c9}
 
 .design-confirm-card{border-left-color:var(--warning)}.design-confirm-card.confirmed{border-left-color:var(--accent)}.design-confirm-card .actions{border-top:0;padding-top:4px}
+
+/* 网页版语音输入（设计稿 docs/design/2026-12-05-web-voice-input-draft.html） */
+.voice-mic{width:32px;height:32px;min-height:32px;padding:0;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;line-height:1}
+.voice-mic.rec{background:var(--danger);border-color:var(--danger);color:#fff}
+.voice-mic.busy{background:var(--accent-soft,#e4f3ee);border-color:var(--accent)}
+.voice-mic:disabled{opacity:.45;cursor:not-allowed}
+.voice-status{font-size:12px;color:var(--danger);margin-left:4px;white-space:nowrap}
+.voice-row{display:flex;align-items:center;gap:8px;margin:-4px 0 8px}
+.voice-hint{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.5;border-radius:8px;padding:7px 9px;margin:6px 0 0;background:#fff3df;color:#74430e;border:1px solid #edd5ae}
+.voice-hint[hidden]{display:none}
+.voice-hint.bad{background:#fbeaea;color:#7a2424;border-color:#efc4c4}
+.voice-hint-close{margin-left:auto;flex:none;border:0;background:transparent;color:inherit;text-decoration:underline;cursor:pointer;font-size:12px}

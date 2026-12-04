@@ -114,6 +114,7 @@
     <label class="form-field">项目工作区<select id="new-session-project" aria-label="项目工作区"></select></label>
     <label class="form-field">会话平台<select id="new-session-platform" aria-label="会话平台"><option value="">默认（管理后台设置）</option></select></label>
     <label class="form-field">您想做什么？<textarea id="new-session-request" aria-label="首轮提示词" placeholder="例如：分析一下账单 API 的依赖；排查失败的调度任务；设计一个多租户计费方案…"></textarea></label>
+    <div class="voice-row"><button type="button" class="button secondary voice-mic" data-voice-target="new-session-request" aria-label="语音输入" title="语音输入">🎤</button></div>
     <div class="session-classification">
       <div class="classification-top"><span>语义判断</span><span id="classification-method">语义分类 · 关键词 + 意图</span></div>
       <div class="classification-result"><span id="classification-icon">○</span><div><strong id="classification-title">等待输入</strong><p id="classification-reason">普通问答/分析、调度协调、复杂 PRD 设计会进入不同会话协议。</p></div></div>
@@ -147,5 +148,6 @@
   <script type="module" src="/app.mjs"></script>
 <script type="module" src="/archive-view.mjs"></script>
 <script type="module" src="/session-limit.mjs"></script>
+<script type="module" src="/voice-boot.mjs"></script>
 </body>
 </html>

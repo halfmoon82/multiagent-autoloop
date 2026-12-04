@@ -55,6 +55,7 @@ const FILES = new Map([
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']], ['/brand.css', ['brand.css', 'text/css; charset=utf-8']],
   ['/archive-view.mjs', ['archive-view.mjs', 'text/javascript; charset=utf-8']], ['/archive.css', ['archive.css', 'text/css; charset=utf-8']],
   ['/session-limit.mjs', ['session-limit.mjs', 'text/javascript; charset=utf-8']],
+  ['/voice-input.mjs', ['voice-input.mjs', 'text/javascript; charset=utf-8']], ['/voice-ui.mjs', ['voice-ui.mjs', 'text/javascript; charset=utf-8']], ['/voice-boot.mjs', ['voice-boot.mjs', 'text/javascript; charset=utf-8']],
   ['/update-check.mjs', ['update-check.mjs', 'text/javascript; charset=utf-8']],
 ]);
 // 移动端壳资源（独立前端，不与 public/ 网页控制台混用）：固定白名单，不读取任意路径。
@@ -220,14 +221,32 @@ async function readRaw(req, limit) {
   return Buffer.concat(chunks);
 }
 // 语音转写：设备级鉴权后受理；音频为 audio/* 或 multipart，校验顺序 401→415→503→429→413。
-async function handleSpeechTranscribe(config, req, res) {
+// 调用方：带 x-device-token 的走设备授权（App，令牌无效即 401，不退回网页通道）；
+// 无令牌但带 x-console-request 的是网页控制台，须通过同源校验，冷却共用一个键。
+const WEB_SPEECH_KEY = 'web-console';
+function speechCaller(config, req) {
   requireSecureTransport(req);
-  const device = requireMobileDevice(req, config);
+  if (req.headers['x-device-token'] !== undefined) return requireMobileDevice(req, config).id;
+  if (req.headers['x-console-request'] !== '1') throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
+  const origin = req.headers.origin;
+  if (origin && !originAllowed(origin, req.headers.host, config.publicHost)) throw new RequestError(403, '拒绝跨站操作');
+  if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) throw new RequestError(403, '拒绝跨站操作');
+  return WEB_SPEECH_KEY;
+}
+// 只读：转写工具是否可用；不回传路径等细节。
+function handleSpeechStatus(config, req, res) {
+  speechCaller(config, req);
+  let available = true;
+  try { config.whisperTranscriber.assertAvailable(); } catch (error) { if (error instanceof WhisperError) available = false; else throw error; }
+  return jsonResponse(res, 200, { available });
+}
+async function handleSpeechTranscribe(config, req, res) {
+  const callerKey = speechCaller(config, req);
   const transcriber = config.whisperTranscriber;
   const contentType = req.headers['content-type'] || '';
   const multipart = contentType.split(';')[0].trim().toLowerCase() === 'multipart/form-data';
   if (!multipart && !audioExtension(contentType)) throw new RequestError(415, '请上传音频内容');
-  try { transcriber.assertAvailable(); transcriber.claimCooldown(device.id); }
+  try { transcriber.assertAvailable(); transcriber.claimCooldown(callerKey); }
   catch (error) { if (error instanceof WhisperError) throw new RequestError(error.status, error.message); throw error; }
   let audio = await readRaw(req, MAX_AUDIO_BYTES);
   let extension = audioExtension(contentType);
@@ -595,6 +614,7 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, classifySessionRequest(body.text));
   }
   if (req.method === 'POST' && url.pathname === '/api/speech/transcribe') return handleSpeechTranscribe(config, req, res);
+  if (req.method === 'GET' && url.pathname === '/api/speech/status') return handleSpeechStatus(config, req, res);
   // 移动端安全入口（Spec §5）：设备级授权 + 固定只读 API 中继 + HTTPS，不新增弱认证入口。
   // 控制台仍只监听本机；公网 HTTPS 终结与设备级网关的部署需单独授权，不在本 PR 内暴露远程访问。
   if (url.pathname.startsWith('/api/mobile/')) {
