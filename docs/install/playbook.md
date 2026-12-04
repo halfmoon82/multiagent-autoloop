@@ -90,18 +90,21 @@ CHECK() {
 - **只读盘点**：分别用 `command -v <命令>` 与 `<命令> --version` 检查 Codex CLI、Claude Code、WorkBuddy/CodeBuddy、Antigravity CLI、Gemini CLI、OpenCode、Qwen Code。版本命令限于 `--version`；不调用模型，不运行登录变更或提示词。登录状态若无法由已核实的非交互命令确认，记为「需本人核实登录」，不标成已登录。
 - **WorkBuddy 身份判定（先于登记）**：WorkBuddy 桌面版、`@workbuddy/cli-vnext`（`workbuddy` 可执行，API/OAuth CLI）与 `@tencent-ai/codebuddy-code`（`codebuddy` 可执行，编码 CLI）是三个产品。本控制台登记的编码 CLI 是后者，命令为 `codebuddy --acp`；`npm install -g @tencent-ai/codebuddy-code` 安装。三者安装与登录互不通用：一个客户端的登录态过期不推断其他客户端也过期，逐个核实。不要把 `workbuddy` 登记为 `codebuddy`，不要对它套用 `--acp` 参数假设。
 - **选择与安装**：先把七类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Antigravity](https://antigravity.google/docs/getting-started/)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
-- **Antigravity 安装与接入**：仅在用户选择 Antigravity 后执行，按以下顺序完成：
-  1. macOS/Linux 按[官方 CLI 安装说明](https://antigravity.google/docs/cli/overview)安装并确认命令可用：
-     ```bash
-     curl -fsSL https://antigravity.google/cli/install.sh | bash
-     command -v agy
-     agy --version
-     ```
-     若 `agy` 已安装但找不到，按官方 troubleshooting 配置 PATH；`agy install` 只配置 PATH/别名，不下载 CLI。
-  2. 让用户在自己的终端运行 `agy`，完成 Google 登录和首次设置。不得代输凭据或把凭据写入配置、参数、日志或聊天。
-  3. 登录后打开控制台「管理后台 → 平台与模型」，确认 Antigravity 已通过 `agy acp` 握手；页面读取精确模型 ID 和可用模式，不发送模型提示词。未通过验证时先修复 CLI/PATH/登录，不保存该平台。
-  4. 选择模型档位、工作分配及普通/设计会话平台后保存；平台配置此时才写入 `rules.json`。完全访问默认开启，可在 Antigravity 行关闭；该设置仍受控制台权限矩阵约束。设计会话计划获批前固定为 `plan`，不受完全访问覆盖。
-  5. 完成下方「保存选择」后，在发布包根目录运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才算通过。无法确认登录时保留「需本人核实登录」，不得报为已就绪。
+- **Antigravity 安装与接入**：仅在用户选择 Antigravity 后，在 macOS/Linux 用户自己的终端复制执行下面整段。首次运行会进入 `agy` 交互入口并按提示打开浏览器登录。凭据和验证码由本人输入，不发给 Agent；登录完成后按 Ctrl+C 退出交互入口。此步骤不发送模型提示词。
+  ```bash
+  set -eu
+  if ! command -v agy >/dev/null 2>&1; then
+    curl -fsSL https://antigravity.google/cli/install.sh | bash
+    hash -r
+  fi
+  command -v agy
+  agy --version
+  agy
+  ```
+  若安装后终端仍找不到 `agy`，按[官方 troubleshooting](https://antigravity.google/docs/cli/overview)重新打开终端再执行；`agy install` 只配置 PATH/别名，不下载 CLI。随后：
+  1. 打开「管理后台 → 平台与模型」，确认 `agy acp` 握手及精确模型清单通过；失败时先修复，不保存 Antigravity。
+  2. 选择模型档位、工作分配及普通/设计会话平台后保存。完全访问默认开启，可在 Antigravity 行关闭；设计会话计划获批前固定为 `plan`，不受该设置覆盖。
+  3. 完成下方「保存选择」后，在发布包根目录运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才算通过。无法确认登录时保留「需本人核实登录」，不得报为已就绪。
   ACP 启动不得使用 `--dangerously-skip-permissions`。
 - **登录**：由用户在所选 CLI 自带的终端或官方界面完成登录。凭据不进入本仓库配置、命令参数、日志或聊天。若需要浏览器登录，沿用本轮实际已连接的浏览器入口；没有入口时交回用户登录，不改用另一个浏览器。
 - **暂存选择**：先在会话中记录所选平台，不创建或修改运行目录配置。完成 1.4 初始化并核验 1.5 后，再合并保存到已有 `config.json` 的 `selectedPlatforms`；ID 只允许 `codex`、`claude`、`codebuddy`、`antigravity`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。

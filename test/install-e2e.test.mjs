@@ -32,6 +32,9 @@ test('playbook：先选择七类受支持 CLI，并保存项目 roots 与精确�
   assert.match(PLAYBOOK, /完成下方「保存选择」后.*CHECK selected-platform-antigravity/);
   assert.match(PLAYBOOK, /antigravity: \['--print'\]/);
   assert.match(PLAYBOOK, /const ids = \['codex', 'claude', 'codebuddy', 'antigravity'/);
+  const antigravity = PLAYBOOK.match(/- \*\*Antigravity 安装与接入\*\*([\s\S]*?)- \*\*登录\*\*/)?.[1];
+  assert.ok(antigravity, 'Antigravity onboarding section exists');
+  assert.match(antigravity, /curl -fsSL https:\/\/antigravity\.google\/cli\/install\.sh \| bash[\s\S]*command -v agy[\s\S]*agy --version[\s\S]*^\s+agy$/m);
 });
 
 function freshMachine() {
