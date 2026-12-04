@@ -9,6 +9,8 @@ GitHub Epic：[#626](https://github.com/halfmoon82/multiagent-autoloop/issues/62
 
 ### 修订2：公开包审计与并行执行
 
+执行补正（合同修订3）：使用独立计划编号 2026-12-04-session-workspace-wiring-repair-r2。复现证明同 planId 替代运行会从旧 root 取节点尝试，正式修复归 #630 / PRD AC19；controller、store 的查重/advance/retry、取消、展示均按 root 执行实例关联，不能仅修一个筛选。旧计划保留历史；实际派发只读取 r2 JSON。
+
 2026-12-04 用户确认将新增发现纳入执行并尽量并行。#633 审计的六项问题按 PRD AC13-AC18 验收：#645 修运行依赖/静态资源闭包及必读文档分发/有界完整读取；#646 修 init 顺序、六平台 bootstrap、Access 先于公网路由、doctor 产品/Hub 身份及 App 下载来源。既有 #631 汇总最终接线教程，#632 对实际压缩包和全部新增行为独立验收。
 
 四个起点无依赖且文件隔离；permission-continuation 等 workspace-binding 与 coord-acp-bridge；runtime-wiring-migration 等 coord-acp-bridge 与 installer-safety，依靠现有 permission request/answer 契约与权限支线并行；playbook-wiring-guide 等全部实现支线，最后 integration-review。新增安装测试文件隔离，避免共享 test/install-e2e.test.mjs 的虚假并行。

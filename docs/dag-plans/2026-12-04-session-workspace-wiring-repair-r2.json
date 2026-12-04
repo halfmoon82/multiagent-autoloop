@@ -1,0 +1,262 @@
+{
+  "plan_id": "2026-12-04-session-workspace-wiring-repair-r2",
+  "title": "会话项目工作区、跨区许可与安装正确接线修复",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-04",
+  "decisionRef": "2026-12-04 用户明确要求将新增发现纳入当前执行并重新安排节点依赖，能并行尽量并行",
+  "documents": {
+    "prd": "docs/2026-12-04-session-workspace-wiring-repair-prd.md",
+    "spec": "docs/superpowers/specs/2026-12-04-session-workspace-wiring-repair-design.md",
+    "issues": "docs/2026-12-04-session-workspace-wiring-repair-issues.md"
+  },
+  "nodes": [
+    {
+      "id": "workspace-binding",
+      "title": "统一会话选定项目的真实工作区，取消控制面回退",
+      "depends_on": [],
+      "complexity": "heavy",
+      "contract": {
+        "input": "已确认 PRD AC1、AC2；Spec §4.1；扫描历史项目与 Nomoto 新建项目。 复用控制器mirror内旧WIP refs/dag-wip/dagrun-mx8oxxoi-800457f8/workspace-binding/2，commit 02f015291acea680f29b02d2830082f2ac90ba4a；先读交接文档及既有实现与RED/GREEN，仅恢复本节点文件差异，不全树覆盖最新main，不重做完成的核对。",
+        "output": "服务端统一解析已登记项目真实目录，供 spawn、ACP new/load、权限 workspace、存档及恢复复用；支持 worktree 的 .git 文件、空格与符号链接。 同时更新因严格项目校验受影响的既有测试夹具，使用真实临时Git根；补齐相关文件归属，不恢复错误回退以迁就旧测试。",
+        "error_behavior": "路径失效或项目绑定不一致时在启动或续聊前返回可定位错误，不回退控制面，不产生业务决策卡。",
+        "acceptance_example": "RED 复现无效项目回退；GREEN 覆盖 normal/design/Hub scheduling 及历史/新建项目，进程和 ACP cwd 均为所选项目，失效项目零 spawn。 旧回合2796通过/85失败/82跳过仅作诊断，不作验收；先处理本节点造成的旧fixture回归，其余初始基线失败单列并由对应节点修复。",
+        "files": [
+          "src/scheduling-session.mjs",
+          "src/projects.mjs",
+          "test/scheduling-session.test.mjs",
+          "test/project-create.test.mjs",
+          "test/session-workspace-binding.test.mjs",
+          "test/projects.test.mjs",
+          "test/session-project-fixture.mjs",
+          "test/hub-scheduling-session.test.mjs",
+          "test/integration-verify.test.mjs",
+          "test/johari-injection.test.mjs",
+          "test/session-closeout.test.mjs",
+          "test/session-codex-home.test.mjs",
+          "test/session-kinds.test.mjs",
+          "test/session-limit-config.test.mjs",
+          "test/session-steer.test.mjs",
+          "test/web-composer-parity.test.mjs"
+        ]
+      },
+      "status": "planned",
+      "integration_after": [],
+      "parallel_group": null,
+      "issue": 627,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/627"
+    },
+    {
+      "id": "coord-acp-bridge",
+      "title": "补齐 Codex/Claude 受控调度桥接并保持主备与分档",
+      "depends_on": [],
+      "complexity": "heavy",
+      "contract": {
+        "input": "与 workspace-binding 并行，使用现有 SchedulingSessionManager 的 project 参数作为边界；真实项目路径由会话管理器统一解析，本节点不复制该解析器、不修改 projects/scheduling-session 文件；PRD AC2、AC9、AC11；Spec §4.2、§4.5；现有 console-acp 与用户 coord 主备配置。",
+        "output": "共享平台启动解析，生成调度专用受控执行者；Codex 保持专用 CODEX_HOME on-request/workspace-write，Claude/CodeBuddy 使用受控 ACP；保留 Hub 生命周期及用户主备、精确模型与 provider；后台保存、分档开关和绕行恢复均维持桥接。",
+        "error_behavior": "能力或配置不满足时返回具体接线错误，不偷偷改平台、不降为无审批原生模式、不全局替换业务执行者。",
+        "acceptance_example": "Codex 主/Claude 备与反向组合通过夹具；Codex 启动配置受控；三档、分档开关、后台重存、频限绕行及回归后仍进入同一项目与权限链；Hub 回执、取消、重启续聊保持。补验实际子进程网络/审批策略、GitHub CLI/API、loopback 真实计划读取及 sched.command 事件回传；缺同名 MCP 不误判无入口，不全局 full/never。",
+        "files": [
+          "src/session-execution.mjs",
+          "src/console-acp-worker.mjs",
+          "src/platform-models.mjs",
+          "src/detour.mjs",
+          "src/workbuddy-registration.mjs",
+          "test/console-acp-worker.test.mjs",
+          "test/platform-models.test.mjs",
+          "test/session-platforms.test.mjs",
+          "test/coord-acp-bridge.test.mjs"
+        ]
+      },
+      "status": "planned",
+      "integration_after": [],
+      "parallel_group": null,
+      "issue": 628,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/628"
+    },
+    {
+      "id": "release-artifact-closure",
+      "title": "补齐发布包运行依赖与可读的便携调度契约",
+      "depends_on": [],
+      "complexity": "standard",
+      "contract": {
+        "input": "#633第1、6项；公开v1.6.0包150文件且mobile为0、两入口ERR_MODULE_NOT_FOUND的复现；read_console_doc16KiB拒读19/44KiB文档。与其他三条起步支线文件隔离。 上一替代尝试已保全测试WIP：mirror内refs/dag-wip/dagrun-mx8qbkxh-2819659b/release-artifact-closure/1，commit074970a9091b7de5909c23846c93f06f6765f2a3，仅test/mcp-hub-tools.test.mjs差异；读后复用有效RED，勿整树覆盖main。",
+        "output": "发布名单包含服务端相对模块依赖闭包和承诺提供的移动静态资源；必要控制面文档提供不含本机路径/私有授权的便携版本；文档工具支持有界分段完整读回，明确缺文件与超限错误。",
+        "error_behavior": "缺依赖或必读文档时真实包smoke明确失败；不把私有AGENTS原样放入公开包，不全量删除规则规避敏感扫描，不在节点内发布release或修改版本；代码提交和PR由控制器完成。",
+        "acceptance_example": "先RED：真实buildRelease产物解压import server/notifier失败与必读文档拒读；GREEN：从真实tarball解压、包内npm ci，隔离fake Hub启动API成功，文档逐页重组与源契约一致；扫描密钥/个人路径/状态。运行 node --test test/release.test.mjs test/release-runtime-smoke.test.mjs test/mcp-hub-tools.test.mjs；全量基线差异单列。",
+        "files": [
+          "scripts/release.mjs",
+          "src/mcp/hub-tools.mjs",
+          "docs/install/portable-agent-contract.md",
+          "test/release.test.mjs",
+          "test/release-runtime-smoke.test.mjs",
+          "test/mcp-hub-tools.test.mjs"
+        ]
+      },
+      "status": "planned",
+      "integration_after": [],
+      "parallel_group": null,
+      "issue": 645,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/645"
+    },
+    {
+      "id": "installer-safety",
+      "title": "修复首次引导、平台bootstrap、公网保护顺序和基础自检",
+      "depends_on": [],
+      "complexity": "standard",
+      "contract": {
+        "input": "#633第2-5项及APK定位偏差；Playbook1.1a写config早于init、上游默认仅发现Claude/Codex、先隧道后Access、doctor302/401/404都pass的证据。",
+        "output": "先确认平台选择、完整初始化后再合并配置的可重入流程；六类所选平台各有经实际CLI帮助核验的bootstrap/正式接入步骤，保留主备/模型；Access默认拒绝在真实控制台公网路由启动前生效；基础doctor校验产品/API身份及Hub而非任意HTTP可达；正确v*/app-v*下载路径。",
+        "error_behavior": "半初始化不覆盖凭据，不要求安装未选择平台，不把网络失败判token过期；公网中途失败保持不暴露；未知平台状态明确unknown，假200/302/401/404不能报告就绪；不触碰真实域名/凭据/服务。",
+        "acceptance_example": "先RED复现文档执行顺序和各类HTTP误报，再在空目录fake上游/各平台CLI夹具中按教程逐步验证到完整初始化；拒绝/恢复/重入保留已有配置；通过loopback与fake Cloudflare策略证明未保护时真实控制台路由不能启用；源码/夹具/真实平台证据分列。运行 node --test test/doctor.test.mjs test/install-e2e.test.mjs test/installer-safety.test.mjs test/platform-probe.test.mjs；旧探测失败先对照基线并定位，不能删断言取绿。",
+        "files": [
+          "docs/install/playbook.md",
+          "src/doctor.mjs",
+          "src/platform-probe.mjs",
+          "test/doctor.test.mjs",
+          "test/platform-probe.test.mjs",
+          "test/install-e2e.test.mjs",
+          "test/installer-safety.test.mjs"
+        ]
+      },
+      "status": "planned",
+      "integration_after": [],
+      "parallel_group": null,
+      "issue": 646,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/646"
+    },
+    {
+      "id": "permission-continuation",
+      "title": "越区权限卡允许后恢复原操作并保持父会话与通知关联",
+      "depends_on": [
+        "workspace-binding",
+        "coord-acp-bridge"
+      ],
+      "complexity": "heavy",
+      "contract": {
+        "input": "前两节点交付；PRD AC3、AC4、AC9；Spec §4.3、§4.4、§4.5；现有权限矩阵、父子会话与推送契约。",
+        "output": "越区写前请求现有允许卡；允许恢复原协议请求并真正完成一次，拒绝零写入；覆盖编辑、越区 cwd、绝对目标和符号链接；调度权限归属正确父会话并沿用现有通知；不新增 UI 布局。",
+        "error_behavior": "重复回答、关闭、取消、重启令旧许可失效；底层仍拒绝时报告许可传递错误；未知写范围保守请求许可，不以 cwd 代替隔离，不反复生成业务问题。",
+        "acceptance_example": "假 ACP 检查允许/拒绝及单次副作用；Web/App 同一权限请求处理后状态一致；推送正确路由且去重、失败不丢卡；真实许可传递另列实测证据，不能用 fake 冒充。补验 fetch/worktree/commit 的受保护 Git 元数据及 worktree 共用目录：需许可时允许恢复原操作一次，拒绝零写入，底层仍拒绝报许可传递错误。",
+        "files": [
+          "src/session-permission.mjs",
+          "src/session-codex-home.mjs",
+          "src/scheduling-session.mjs",
+          "src/notifier.mjs",
+          "test/session-permission-matrix.test.mjs",
+          "test/session-permission-push.test.mjs",
+          "test/push-e2e-contract.test.mjs",
+          "test/session-permission-continuation.test.mjs"
+        ]
+      },
+      "status": "planned",
+      "integration_after": [],
+      "parallel_group": null,
+      "issue": 629,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/629"
+    },
+    {
+      "id": "runtime-wiring-migration",
+      "title": "提供可执行统一接线、旧版迁移与默认容量4",
+      "depends_on": [
+        "coord-acp-bridge",
+        "installer-safety"
+      ],
+      "complexity": "heavy",
+      "contract": {
+        "input": "coord-acp-bridge 与 installer-safety 交付；权限卡接口保持现有 request/answer 契约，可与 permission-continuation 并行；PRD AC5、AC6、AC9、AC11、AC12；Spec §4.5、§5、§6、§7；已有运行配置、原生或 ACP 旧路由。安装/项目接入生成 dev/review 基础规则及分档路由，升级补缺、槽位 cwd、回执、去重和交叉订阅检查；DAG 创建预检识别无接收者/多接收者，不留下无人接单的 run。 AC19：已实证取消后以相同planId重建run，dag-controller.latest和dag-run.currentRunFor/createNodeRun/advance仅按project+planId筛选，会混用旧节点并继承取消状态；首次retry丢rootRunId也须覆盖。当前采用独立修订planId止血，正式修复以root执行实例隔离全部节点尝试、回执、取消、槽位和展示。",
+        "output": "新增 configure-session-runtime CLI 的 dry-run/apply，复用共享接线生成器；已知旧路由可迁移；缺失 worker.capacity 写4，显式有效值保留；备份、状态锁、上游 check、中断恢复和维护窗口完整。",
+        "error_behavior": "dry-run 无任何写入；能力不足、自定义冲突、非法容量和活跃任务返回约定错误；多文件中断恢复一致性，保留原暂停状态，不更改凭据，不丢弃旧 run。",
+        "acceptance_example": "新装/原生升级/既有桥接/非默认端口夹具通过；重入 changed=false；注入提交中断可恢复；四独立轮次并行第五等待，同一会话串行；旧配置无关字段不变。保留 sched.command emits、sched-action 绝对路径/端口；夹具验证 loopback 真实摘要读取到回执动作、创建受理和 Hub 首节点，202 不重复创建。 新建专属安装链测试文件避免与 installer-safety 的 test/install-e2e.test.mjs 并发写冲突；最终权限组合在整合节点验收。 RED/GREEN：同project+planId旧root取消/完成后创建新root，同名node从新实例generation1attempt1启动；retry保留rootRunId，旧回执不得推进新root，新root取消不得改变旧root历史；不只修controller筛选而遗漏store查重/advance。",
+        "files": [
+          "scripts/configure-session-runtime.mjs",
+          "src/configure-session-runtime.mjs",
+          "scripts/configure-scheduling.mjs",
+          "src/configure-scheduling.mjs",
+          "src/dag-service.mjs",
+          "src/server.mjs",
+          "src/console-acp-worker.mjs",
+          "src/workbuddy-registration.mjs",
+          "test/configure-scheduling.test.mjs",
+          "test/dag-service.test.mjs",
+          "test/configure-session-runtime.test.mjs",
+          "test/worker-capacity-contract.test.mjs",
+          "test/session-runtime-install-e2e.test.mjs",
+          "test/dag-api.test.mjs",
+          "src/dag-controller.mjs",
+          "src/dag-run.mjs",
+          "src/dag-runtime.mjs",
+          "test/dag-controller.test.mjs",
+          "test/dag-run.test.mjs",
+          "test/dag-runtime.test.mjs"
+        ]
+      },
+      "status": "planned",
+      "integration_after": [],
+      "parallel_group": null,
+      "issue": 630,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/630"
+    },
+    {
+      "id": "playbook-wiring-guide",
+      "title": "把正确接入方式写成 Agent 可照做的安装升级教程",
+      "depends_on": [
+        "permission-continuation",
+        "runtime-wiring-migration",
+        "release-artifact-closure",
+        "installer-safety"
+      ],
+      "complexity": "standard",
+      "contract": {
+        "input": "统一接线 CLI 的最终接口和前四节点交付；用户再次强调 playbook 不能只设门禁和管验证；PRD AC9-AC12；Spec §4.5、§5 全部要求。给出历史/新建项目的 DAG 基础与分档规则接入命令，doctor 检查 dev/review 实际事件接收者，漏基础规则不得全绿。 PRD AC13-AC18 与 #633审计；installer-safety 已修首次初始化、公网保护顺序和基础就绪探测，本节点把最终迁移/桥接/权限接口和DAG消费者检查接入教程及doctor。",
+        "output": "首次安装与升级均明确给出平台登记、输入来源、依赖安装、预览/应用命令、预期变化、实际服务刷新、具体失败修复和验证；配套技能、doctor 与相关架构段落一致；没有需要 Agent 猜测的关键接线步骤。",
+        "error_behavior": "平台未登记、适配器缺失、旧路由残留、目录失效、许可未传达、容量未生效和推送失败均有可执行修复；静态通过不能冒充真实验收；不得用改选 WorkBuddy 绕过。区分网络受限、浏览器宿主不可用、凭据不可达、远端明确认证拒绝和许可传递错误；未知标 unknown，不自动注销/换 token，不继承其他项目浏览器约束。",
+        "acceptance_example": "从干净发布包按文档逐步执行，无手工补插件或开发机文件依赖，即生成正确接线；旧安装按升级章节成功迁移；文档命令与程序接口由契约测试核验。包含有效网络/凭据对照、Git 元数据许可、浏览器宿主恢复及真实摘要到 sched.command 的完整操作步骤；GitHub 核对和派发不以浏览器为前提。 验证独立 v*/app-v* 的下载和校验入口，manifest pending 不称已校验；完整教程回归保留早期安全修复。",
+        "files": [
+          "docs/install/playbook.md",
+          "docs/install/skills/configuring-runtime/SKILL.md",
+          "docs/install/skills/configuring-runtime/runtime-lifecycle.md",
+          "docs/architecture.md",
+          "docs/scheduling-contract.md",
+          "test/install-runtime-skill-behavior.test.mjs",
+          "test/playbook-session-wiring.test.mjs",
+          "src/doctor.mjs",
+          "test/doctor.test.mjs"
+        ]
+      },
+      "status": "planned",
+      "integration_after": [],
+      "parallel_group": null,
+      "issue": 631,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/631"
+    },
+    {
+      "id": "integration-review",
+      "title": "独立整合审阅与发布包链路验收，区分实测和未验收",
+      "depends_on": [
+        "playbook-wiring-guide"
+      ],
+      "complexity": "heavy",
+      "integration_review": true,
+      "contract": {
+        "input": "所有实现节点的 PR、测试及打包产物；PRD AC9-AC12；已确认 Spec §4.5、§9 验收矩阵与 §10 发布边界。新旧安装无 DAG 基础规则时仅按教程完成接入，缺规则应明确预检失败，补齐后首节点可领取；新建项目不依赖手工复制开发机规则。 八节点修订计划及 #633 六项缺口；PRD AC13-AC18；发布授权与回滚合同。 AC19同计划多次执行隔离回归，确认root/child/receipt归属。",
+        "output": "非作者独立审阅、全量与浏览器回归、真实包安装升级验证；报告主备平台实际 cwd、越区允许/拒绝、容量及已配置 App 的证据；回写节点 PR/Issue 和项目台账。验收报告写入 docs/install/acceptance-session-workspace-wiring-repair.md 并提交文档 PR，避免无提交节点被当成 nothing-to-publish 重派。",
+        "error_behavior": "P0-P2 回原节点修复并复审；无模型/真机/部署授权时如实记未验收，继续可做的工程项；不得用本节点绕过发布、服务重启或真实配置授权。",
+        "acceptance_example": "npm test、npm run test:browser、git diff --check 有本批结果；真实包夹具安装升级通过；各真实项目/平台/App 项逐条有证据或明确未验收；独立审阅 P0-P2 清零后按约定合并。补验主备实际策略、GitHub CLI/API、loopback、Git 元数据许可、真实摘要到 Hub 首节点的单次创建；注入网络/宿主/认证错误验证归因，夹具与真实证据分列。 公开压缩包下载/解压后服务入口smoke，必读文档可完整读取，空目录按顺序bootstrap、各平台单独选择、错误HTTP身份不通过、公网受保护后才启用真实路由均须有本批证据；未关闭阻断不签发发布通过。",
+        "files": [
+          "docs/install/acceptance-session-workspace-wiring-repair.md"
+        ]
+      },
+      "status": "planned",
+      "integration_after": [],
+      "parallel_group": null,
+      "issue": 632,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/632"
+    }
+  ],
+  "github": {
+    "epic": 626,
+    "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/626"
+  },
+  "revision": 3,
+  "supersedes_run": "dagrun-mx8qbkxh-2819659b"
+}

@@ -3,10 +3,10 @@
 状态：已确认计划的实施交接，2026-12-04。不得把本文件当成实现已完成声明。
 
 ```text
-作为本项目调度方，实施已确认计划 2026-12-04-session-workspace-wiring-repair。
+作为本项目调度方，实施已确认计划 2026-12-04-session-workspace-wiring-repair-r2（合同修订3）。
 GitHub Epic：https://github.com/halfmoon82/multiagent-autoloop/issues/626；八个子 Issue：#627-#632、#645、#646；审计汇总 #633。
 仓库：halfmoon82/multiagent-autoloop。目标是本项目，不是其他被调度业务项目。
-先读取当前项目 AGENTS.md，以及已登记 Epic、子 Issue 和 docs/dag-plans/2026-12-04-session-workspace-wiring-repair.json；按 DAG 引用的 PRD、Spec 和节点契约执行，不依赖历史聊天，不重新规划已经确认的产品要求。
+先读取当前项目 AGENTS.md，以及已登记 Epic、子 Issue 和 docs/dag-plans/2026-12-04-session-workspace-wiring-repair-r2.json；按 DAG 引用的 PRD、Spec 和节点契约执行，不依赖历史聊天，不重新规划已经确认的产品要求。
 
 交付重点：
 1. 所选项目成为 normal/design/scheduling 的真实工作区，覆盖历史扫描与新建项目；无效绑定明确报错，不回退控制面。

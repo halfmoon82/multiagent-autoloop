@@ -86,6 +86,8 @@ Epic：[#626 会话工作区与安装正确接线修复](https://github.com/half
 
 ## 旧成果继承与执行纪律
 
+当前派发源改为 docs/dag-plans/2026-12-04-session-workspace-wiring-repair-r2.json（合同修订3）；旧编号仅供历史查阅。实际替换时发现 controller.latest、store.currentRunFor/createNodeRun/advance 以 project+planId 混取旧执行节点，已纳入 #630 / AC19；新增拥有 src/dag-controller.mjs、src/dag-run.mjs、src/dag-runtime.mjs 和对应三组测试，按 root 实例隔离并确保 retry 保留 rootRunId。首次替代 run dagrun-mx8qbkxh-2819659b 因该缺陷取消，以独立修订编号止血，不能再次恢复旧编号。
+
 旧 run dagrun-mx8oxxoi-800457f8 已取消。最新控制器保存 refs/dag-wip/dagrun-mx8oxxoi-800457f8/workspace-binding/2，对应提交 02f015291acea680f29b02d2830082f2ac90ba4a。新 workspace-binding 从该提交恢复本节点文件差异，再修正旧测试 fixture；不得复制旧仓库全树覆盖新主线，也不得将未通过的全量测试称为交付。
 
 每个代码 worker 使用项目内独立 worktree 和分支；所有命令 cwd、临时文件位于项目内，不用 /tmp、不串链。TDD 后开 PR；reviewer 非作者、先 review-claim 占位；P0-P2 清零且验证绿按项目授权合并，不直推代码到 main。节点 PR 回写并关闭对应 Issue，最后登记 fix 台账。

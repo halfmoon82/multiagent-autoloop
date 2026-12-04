@@ -4,7 +4,7 @@
 - GitHub Epic：[#626](https://github.com/halfmoon82/multiagent-autoloop/issues/626)；八节点 #627-#632、#645、#646；审计汇总 #633。
 - 确认来源：用户在完整方案后提出“给我一个口令，我要交个nomoto控制台的调度会话区完成实现”；按 AGENTS.md §10 视为整体确认。
 - 完整技术方案（Spec）：[已确认方案](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/superpowers/specs/2026-12-04-session-workspace-wiring-repair-design.md)。
-- 事项：[节点清单](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-04-session-workspace-wiring-repair-issues.md)；[DAG](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/dag-plans/2026-12-04-session-workspace-wiring-repair.json)。
+- 事项：[节点清单](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-04-session-workspace-wiring-repair-issues.md)；[当前DAG](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/dag-plans/2026-12-04-session-workspace-wiring-repair-r2.json)。
 
 ## 用户与问题
 
@@ -38,7 +38,9 @@
 - AC17：六类已支持平台均给出经 CLI 帮助核实的登记/bootstrap 路径，保留用户选择、主备和模型；控制台 v* 与 App app-v* 下载来源准确。
 - AC18：包内具备可公开分发的必读契约；read_console_doc 可按有界分页/章节完整读取大文档，缺文档明确失败，不打包个人授权或路径。
 
-修订2按用户“新发现追加当前run，能并行尽量并行”执行；受运行快照不可变约束，取消旧 run 后以同一计划的新摘要创建替代 run，保留旧工作成果。依赖与文件拥有关系以修订 DAG 为准。
+- AC19：同项目同计划取消/完成后再次运行，节点、重试、回执、取消与进度均按 root 执行实例隔离；旧回执和旧取消状态不得影响新 run。重试保留 rootRunId。
+
+当前执行计划编号为 2026-12-04-session-workspace-wiring-repair-r2（合同修订3）。首次尝试同编号替换时已实证旧节点混入新run，故临时以独立修订编号隔离并把正式修复纳入 #630；保留原计划作为历史，不重新派发旧计划。
 
 输入：已发现/新建项目、已保存的平台模型主备配置、已有运行目录和内核能力。输出：正确项目绑定、受控执行者、可执行迁移、默认容量配置、安装教程和可审计验收。
 
