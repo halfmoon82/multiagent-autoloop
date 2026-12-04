@@ -18,6 +18,7 @@ import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync 
 import path from 'node:path';
 import { probeAcp } from './acp-probe.mjs';
 import { cachedModelCatalog } from './model-catalog.mjs';
+import { probeAcpMetadata } from './acp-probe.mjs';
 
 export const NATIVE_USES = new Set(['codex', 'claude']);
 export const isAcpUse = use => use === 'acp' || use === 'console-acp';
@@ -68,6 +69,12 @@ export function resolveExecutable(command, env = process.env) {
     return { path: candidate, source: pathDirs.has(dir) ? 'PATH' : 'fallback' };
   }
   return null;
+}
+
+export function antigravityAgent({ env = process.env, worker, resolve = resolveExecutable } = {}) {
+  const resolved = resolve('agy', env);
+  if (!resolved || !worker) return null;
+  return { name: 'Antigravity', worker, use: 'acp', command: [resolved.path, 'acp'], access: 'edit' };
 }
 
 const codexHome = env => env.CODEX_HOME || path.join(env.HOME || '', '.codex');
@@ -272,16 +279,21 @@ export async function probePlatform(agent, { env = process.env, acp = probeAcp, 
         evaluateLivenessOnly(await runCli(resolved.path, ['--version'], env, 1200), capability.evidence, resolved.path);
         // 与真实启动同一命令、同一 env：command 里带 --acp 等参数，探测不自行改写。
         const acpCommand = Array.isArray(agent.command) && agent.command.length ? agent.command : [resolved.path];
-        const adapter = await acp(acpCommand, { env });
+        const antigravity = path.basename(resolved.path) === 'agy';
+        const metadata = antigravity ? await probeAcpMetadata(acpCommand, { env }) : null;
+        const adapter = metadata?.sessionAdapter || await acp(acpCommand, { env });
         if (adapter === 'verified-acp') {
           capability.sessionAdapter = 'verified-acp';
           capability.evidence.push(evidence.positive('acp-handshake', 'ACP initialize 握手成功'));
-          if (catalogModels?.length) {
-            capability.evidence.push(evidence.positive('acp-models', `ACP 模型清单返回 ${catalogModels.length} 个模型`));
-            capability.authStatus = 'authenticated';
-          }
+          capability.acpModes = (metadata?.session?.configOptions || []).filter(option => typeof option.id === 'string' && Array.isArray(option.options))
+            .map(option => ({ configId: option.id, values: option.options.filter(item => typeof item.value === 'string').map(item => item.value) }));
+          if (catalogModels?.length || metadata?.session?.models?.availableModels?.length) capability.evidence.push(evidence.positive('acp-models', `ACP 模型清单返回 ${catalogModels?.length || metadata.session.models.availableModels.length} 个模型`));
+          capability.authStatus = metadata?.authStatus || (catalogModels?.length ? 'authenticated' : 'unknown');
+          if (capability.authStatus === 'unauthenticated') capability.evidence.push(evidence.negative('cli-status', 'ACP 明确要求先完成登录'));
         } else {
-          capability.evidence.push(evidence.neutral('acp-handshake', 'ACP 握手未通过（未返回有效 initialize 结果）'));
+          capability.authStatus = metadata?.authStatus || 'unknown';
+          if (capability.authStatus === 'unauthenticated') capability.evidence.push(evidence.negative('cli-status', 'ACP 明确要求先完成登录'));
+          else capability.evidence.push(evidence.neutral('acp-handshake', 'ACP 握手未通过（未返回有效 initialize 结果）'));
         }
       } else {
         evaluateLivenessOnly(await runCli(resolved.path, ['--version'], env), capability.evidence, resolved.path);

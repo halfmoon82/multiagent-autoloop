@@ -27,15 +27,15 @@
 | `src/config.mjs` | 外部运行目录、Hub 地址、服务端密钥和监听配置 | 浏览器配置、业务规则 |
 | `src/hub.mjs` | Autoloop Hub 请求、超时和错误转换 | 路由级参数校验、任意 URL 代理 |
 | `src/rules.mjs` | 规则表单转换、草稿校验和原子替换 | Agent 权限定义、目标项目执行 |
-| `src/scheduling-session.mjs` | 本地 Codex ACP 调度会话启动、状态与关闭 | 浏览器直接启动进程、自动审批权限 |
+| `src/scheduling-session.mjs` | 本地 Codex/已登记 ACP 会话启动、模式核验、状态与关闭 | 浏览器直接启动进程、绕过控制台权限矩阵 |
 | `src/ponytail-guide.mjs` | 开发/设计/审阅三段纯提示词契约（最小完备改动、复用阶梯、实证审阅与 P3 精简边界） | 运行时副作用、UI 开关、权限裁定、上游内核改写 |
 | `src/session-permission.mjs` / `src/session-codex-home.mjs` | 按 kind 的权限裁定矩阵；会话专用 CODEX_HOME（强制 on-request） | 不继承用户全局 approval_policy，不信任提示词护栏 |
 | `src/session-archive.mjs` | 调度会话写穿存档（console-sessions/）与继续提示词拼装 | ACP 进程恢复、会话业务逻辑 |
 | `src/protected-push.mjs` | 文档级小修直推 main/master 的 git 证据核验（docs/** 与根 Markdown，fail closed） | 权限矩阵裁定、feature 分支推送放行 |
 | `src/models.mjs` | 本机模型标签的只读发现与默认文案 | 模型计费推断、凭证采集 |
 | `src/dag-tier.mjs` | DAG 节点成本优先分档（light/standard/heavy）、审阅与敏感节点底线、换打法升档、`platform-models.json` 开关只读与分档规则存在性检查 | 具体模型名、执行者映射（属 Hub 规则）、rules.json 写入 |
-| `src/platform-probe.mjs` | 平台可用性实证探查：可执行文件解析与常见安装位置回退、多源证据链（CLI 状态 / provider 段 / 凭据与 env key 存在性 / ACP 握手与模型清单）、三级判定（verified/broken/unknown）、结果 TTL 缓存 | 凭据采集与登录动作、改写目标平台配置、模型目录发现、规则写入 |
-| `src/platform-models.mjs` | 管理后台「平台与模型」：平台自动发现与可选模型只读发现、三档模型/工作分配/会话档位校验、在状态锁内原子生成分档执行者与规则（含备份）、写 `platform-models.json` 与 `detour-policy.json` defaults、会话启动模型 | 节点分档判定、频限绕行登记、会话沙箱护栏 |
+| `src/platform-probe.mjs` | 平台可用性实证探查：可执行文件解析与常见安装位置回退、多源证据链（CLI 状态 / provider 段 / 凭据与 env key 存在性 / ACP 握手、模型与模式元数据）、三级判定（verified/broken/unknown）、结果 TTL 缓存 | 凭据采集与登录动作、改写目标平台配置、模型目录发现、规则写入 |
+| `src/platform-models.mjs` | 管理后台「平台与模型」：平台自动发现与可选模型只读发现、Antigravity 虚拟注册、全访问能力门控与持久化、三档模型/工作分配/会话档位校验、在状态锁内原子生成分档执行者与规则（含备份）、写 `platform-models.json` 与 `detour-policy.json` defaults、会话启动模型/权限模式 | 节点分档判定、频限绕行登记、会话工具权限裁定 |
 | `src/serial-progress.mjs` | 串行编排状态文件（`*-serial.json`）读取、项目映射与进度计算 | 编排状态写入、节点计划定义 |
 | `src/chain-closeout.mjs` | 串行链收口巡检（无模型）：完成链独占 cron 规则暂停（中台 pause）、链文件归档（`.done-<日期>` 后缀）、无限期暂停规则幽灵排队 run 的宽限取消与收口审计（`closeouts.jsonl`） | rules.json 编辑、编排状态写入、事件路由 |
 | `src/dag-stall.mjs` | DAG 巡检（无模型）：读节点持续报错（`errorSince/errorCount`）、「等待人工决策」（`gated`）与「claimed 接单未回执」发现卡住；读控制器本轮 `progress` 把需要调度会话接手的变化（blocked/gated 与整条链完成）合并成一条 `scheduling.message` 唤醒调度会话，正常推进不叫醒（凭据去敏、按事件 ID 去重）；链终结时收尾「已被更高 attempt 取代且从未派出」的非终态孤儿 run | 节点推进与重试、修复动作本身、中台规则、claimed 存活 run 的处置 |

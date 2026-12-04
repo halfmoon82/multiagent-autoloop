@@ -13,6 +13,7 @@ const child = spawn(command[0], command.slice(1), { stdio: ['pipe', 'pipe', 'ign
 let buffer = '';
 let settled = false;
 let verified = false;
+let authStatus = 'unknown';
 const signalGroup = signal => {
   try { process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch {} }
 };
@@ -41,7 +42,7 @@ const finish = async (sessionAdapter, session = null) => {
       child.once('exit', () => { clearTimeout(limit); resolve(); });
     });
   }
-  process.stdout.write(JSON.stringify({ sessionAdapter, ...(metadata ? { session } : {}) }), () => process.exit(0));
+  process.stdout.write(JSON.stringify({ sessionAdapter, ...(metadata ? { session, ...(input?.format !== 'claude-sdk' ? { authStatus } : {}) } : {}) }), () => process.exit(0));
 };
 const incomplete = () => finish(verified ? 'verified-acp' : 'unknown');
 const timer = setTimeout(incomplete, TIMEOUT_MS);
@@ -63,10 +64,13 @@ child.stdout.on('data', chunk => {
       }
       if (response.jsonrpc !== '2.0') continue;
       if (response.id === 1) {
+        if (/authentication required/i.test(String(response.error?.message || ''))) authStatus = 'unauthenticated';
         verified = !response.error && response.result?.protocolVersion === PROTOCOL_VERSION;
         if (!verified || !metadata) return void incomplete();
         child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: input.cwd || process.cwd(), mcpServers: [] } }) + '\n');
       } else if (response.id === 2 && metadata && verified) {
+        if (!response.error) authStatus = 'authenticated';
+        else if (/authentication required/i.test(String(response.error.message || ''))) authStatus = 'unauthenticated';
         return void finish('verified-acp', response.error ? null : response.result);
       }
     } catch { /* Ignore non-protocol output. */ }

@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { clearProbeCache, executableSearchDirs, probePlatform, probePlatformSync, resolveExecutable } from '../src/platform-probe.mjs';
 import { readPlatformModels, sessionPlatforms } from '../src/platform-models.mjs';
+import { antigravityAgent } from '../src/platform-probe.mjs';
+import { discoverPlatforms } from '../src/platform-models.mjs';
 import { discoverModelCatalog } from '../src/model-catalog.mjs';
 
 // Issue #501：平台可用性判定改实证探查。三个真机根因（Codex 自定义 provider、Claude 包装脚本、
@@ -63,6 +65,35 @@ test('可执行文件解析：PATH 命中、fnm/官方安装目录回退、登�
     assert.deepEqual(resolveExecutable(absolute, env), { path: absolute, source: 'command' });
     assert.equal(resolveExecutable('/definitely/missing-cli-501', env), null);
     assert.ok(executableSearchDirs(env).includes('/opt/homebrew/bin'));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Antigravity candidate uses the resolved agy executable and ACP args', () => {
+  const { root, env } = lab();
+  try {
+    const bin = path.join(root, 'bin');
+    const agy = nodeScript(path.join(bin, 'agy'), 'process.exit(0)');
+    const configuredEnv = { ...env, PATH: bin };
+    const agent = antigravityAgent({ env: configuredEnv, worker: 'w' });
+    assert.deepEqual(agent.command, [agy, 'acp']);
+    assert.equal(agent.use, 'acp');
+    assert.equal(agent.worker, 'w');
+    assert.equal(antigravityAgent({ env: { ...env, PATH: '' }, worker: 'w', resolve: () => null }), null);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Antigravity is virtual until registered and duplicate agy ACP hosts group together', () => {
+  const { root, env } = lab();
+  try {
+    const agy = nodeScript(path.join(root, 'bin', 'agy'), 'process.exit(0)');
+    const base = { agents: { codex: { use: 'codex', worker: 'worker-1', access: 'full' } }, rules: [] };
+    const virtual = discoverPlatforms(base, { env: { ...env, PATH: path.dirname(agy) }, catalog: {}, probe: () => ({}) });
+    assert.ok(virtual.some(platform => platform.id === 'antigravity' && platform.name === 'Antigravity'));
+    assert.equal(Object.hasOwn(base.agents, 'antigravity'), false, 'read-only discovery must not register the executor');
+    base.agents.registered = { name: 'Antigravity custom', use: 'acp', worker: 'worker-1', access: 'edit', command: [agy, 'acp', '--agent', 'default'] };
+    const grouped = discoverPlatforms(base, { env: { ...env, PATH: path.dirname(agy) }, catalog: {}, probe: () => ({}) });
+    assert.equal(grouped.filter(platform => platform.use === 'acp').length, 1);
+    assert.equal(grouped.find(platform => platform.use === 'acp').id, 'registered');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

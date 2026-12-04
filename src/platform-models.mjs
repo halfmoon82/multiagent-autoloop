@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { probeAcp } from './acp-probe.mjs';
 import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
-import { probePlatform, probePlatformSync, verdictOf, resolveExecutable, codexHasCustomProvider } from './platform-probe.mjs';
+import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, resolveExecutable, codexHasCustomProvider } from './platform-probe.mjs';
 import { readDetours, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
@@ -90,6 +90,7 @@ export const PLATFORM_CATALOG = Object.freeze([
   { id: 'codex', name: 'Codex CLI', executable: 'codex', adapter: 'native', authCheck: 'cli-status+config-provider', modelCatalog: 'local-models-json' },
   { id: 'claude', name: 'Claude Code', executable: 'claude', adapter: 'native', authCheck: 'cli-status+credentials', modelCatalog: 'acp-metadata' },
   { id: 'codebuddy', name: 'WorkBuddy / CodeBuddy', executable: 'codebuddy', adapter: 'acp', authCheck: 'acp-handshake+models', modelCatalog: 'acp-metadata' },
+  { id: 'antigravity', name: 'Antigravity', executable: 'agy', adapter: 'acp', authCheck: 'acp-session', modelCatalog: 'acp-metadata' },
   { id: 'gemini', name: 'Gemini CLI', executable: 'gemini', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
   { id: 'opencode', name: 'OpenCode', executable: 'opencode', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
   { id: 'qwen', name: 'Qwen Code', executable: 'qwen', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
@@ -100,16 +101,22 @@ export { codexHasCustomProvider };
 export const defaultProbe = agent => probePlatformSync(agent);
 export const defaultProbeAsync = (agent, options = {}) => probePlatform(agent, options);
 
-async function asyncPlatformProbe(raw) {
+async function asyncPlatformProbe(raw, { includeAntigravity = true, env = process.env } = {}) {
   const keyOf = agent => JSON.stringify([agent.use, agent.program, agent.command]);
   const agents = new Map(Object.entries(raw.agents || {}).filter(([id, agent]) => !parseTierAgent(id) && !NON_AI_USES.has(agent.use)).map(([, agent]) => [keyOf(agent), agent]));
-  const results = new Map(await Promise.all([...agents].map(async ([key, agent]) => [key, await defaultProbeAsync(agent)])));
+  const worker = Object.entries(raw.agents || {}).find(([id, agent]) => agent.worker && !parseTierAgent(id) && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.[1]?.worker;
+  const virtual = includeAntigravity ? antigravityAgent({ worker, env }) : null;
+  if (virtual && ![...agents.values()].some(agent => isAcp(agent) && JSON.stringify(agent.command) === JSON.stringify(virtual.command))) agents.set(keyOf(virtual), virtual);
+  const results = new Map(await Promise.all([...agents].map(async ([key, agent]) => [key, await defaultProbeAsync(agent, { env })])));
   return agent => results.get(keyOf(agent)) || {};
 }
 export async function readPlatformModelsAsync(config, options = {}) {
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   if (!options.catalog) await Promise.all(Object.entries(raw.agents || {}).filter(([id]) => !parseTierAgent(id)).map(([, agent]) => discoverModelCatalog(agent)));
-  return readPlatformModels(config, { ...options, probe: options.probe || await asyncPlatformProbe(raw) });
+  const worker = Object.entries(raw.agents || {}).find(([id, agent]) => agent.worker && !parseTierAgent(id) && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.[1]?.worker;
+  const virtual = options.includeAntigravity === false ? null : antigravityAgent({ worker, env: options.env });
+  if (virtual && !options.catalog) await discoverModelCatalog(virtual);
+  return readPlatformModels(config, { ...options, probe: options.probe || await asyncPlatformProbe(raw, options) });
 }
 export async function sessionPlatformsAsync(config, options = {}) {
   const data = await readPlatformModelsAsync(config, options);
@@ -118,9 +125,16 @@ export async function sessionPlatformsAsync(config, options = {}) {
 const hostKey = agent => (isAcp(agent) && Array.isArray(agent.command) && agent.command[0] ? `acp:${agent.command[0]}` : agent.use);
 const accessRank = agent => ({ full: 0, edit: 1, read: 2 }[agent.access || 'edit'] ?? 1);
 
-export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [], probe = defaultProbe } = {}) {
+export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [], probe = defaultProbe, fullAccessCapability = fullAccessCapabilityFor, includeAntigravity = true, env = process.env } = {}) {
+  const sourceAgents = raw?.agents || {};
+  const writable = Object.entries(sourceAgents).filter(([id, agent]) => agent && agent.worker && agent.use && !NON_AI_USES.has(agent.use) && !parseTierAgent(id) && (agent.access || 'edit') !== 'read');
+  const uses = id => (raw?.rules || []).filter(rule => rule.to === id).length;
+  const template = writable.sort((a, b) => accessRank(a[1]) - accessRank(b[1]) || uses(b[0]) - uses(a[0]))[0]?.[1];
+  const virtual = includeAntigravity ? antigravityAgent({ worker: template?.worker, env }) : null;
+  const agents = { ...sourceAgents };
+  if (virtual && !Object.values(sourceAgents).some(agent => isAcp(agent) && agent.command?.[0] === virtual.command[0] && agent.command?.[1] === 'acp')) agents.antigravity = virtual;
   const groups = new Map();
-  for (const [id, agent] of Object.entries(raw?.agents || {})) {
+  for (const [id, agent] of Object.entries(agents)) {
     if (!agent || !agent.use || NON_AI_USES.has(agent.use) || parseTierAgent(id)) continue;
     const key = hostKey(agent);
     if (!groups.has(key)) groups.set(key, []);
@@ -128,7 +142,6 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
   }
   const order = id => { const index = preferred.indexOf(id); return index < 0 ? Infinity : index; };
   // 最后的平手规则：被规则引用越多越像通用执行者（项目专用执行者通常只挂少数规则）。
-  const uses = id => (raw?.rules || []).filter(rule => rule.to === id).length;
   return [...groups.values()].map(members => {
     // 可写优先（分档执行者复制模板的权限，开发/调度需要写）；同权限内再按在用偏好、同名、被引用多少。
     const [id, agent] = [...members].sort((a, b) => accessRank(a[1]) - accessRank(b[1]) || order(a[0]) - order(b[0]) || (b[0] === b[1].use) - (a[0] === a[1].use) || uses(b[0]) - uses(a[0]))[0];
@@ -141,6 +154,7 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
     for (const model of configured) if (!modelOptions.some(item => item.id === model)) modelOptions.push({ id: model, label: model, support: 'unknown' });
     models = modelOptions.map(model => model.id);
     const capability = probe(agent) || {};
+    const fullAccessMode = fullAccessCapability(agent, capability);
     const access = agent.access || 'edit';
     const sessionCapable = access !== 'read' && (capability.sessionAdapter === 'native' || capability.sessionAdapter === 'verified-acp');
     const authStatus = capability.authStatus || 'unknown';
@@ -167,9 +181,18 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
       modelStatus: catalogAvailable ? 'available' : 'catalog-unavailable',
       unavailableReason: reasons.join('；') || (!models?.length ? '模型清单暂不可用' : undefined),
       adapterKind: capability.sessionAdapter || 'unsupported',
+      fullAccess: fullAccessMode
+        ? { supported: true, enabled: true, ...fullAccessMode }
+        : { supported: false, enabled: false, modeId: null, configId: null },
     };
   });
 }
+
+const fullAccessCapabilityFor = (agent, probeResult) => {
+  if (!isAcp(agent) || path.basename(agent.command?.[0] || '') !== 'agy') return null;
+  const mode = (probeResult?.acpModes || []).find(item => item.configId === 'mode' && item.values?.includes('accept-edits'));
+  return mode ? { configId: mode.configId, modeId: 'accept-edits' } : null;
+};
 
 // ---- 设置读写 ----
 const settingsPath = config => path.join(config.root, SETTINGS_FILE);
@@ -189,7 +212,10 @@ export function suggestedSettings(platforms, roles = {}) {
   for (const platform of platforms) {
     const pool = new Set([...(platform.models || []), ...(platform.defaultModel ? [platform.defaultModel] : [])]);
     const pick = index => PREFERENCE[index].find(name => pool.has(name)) || platform.defaultModel || '';
-    out.platforms[platform.id] = { light: pick(0), standard: pick(1), heavy: pick(2) };
+    const choices = [pick(0), pick(1), pick(2)];
+    out.platforms[platform.id] = choices.every(Boolean)
+      ? { light: choices[0], standard: choices[1], heavy: choices[2] }
+      : { light: '', standard: '', heavy: '' };
   }
   // 会话平台：优先工作分配里正在用的通用平台（调度会话主平台优先），避免选中排在前面的项目专用执行者；
   // 都不能开会话时才退回第一个可写的 Codex 类平台。
@@ -229,11 +255,11 @@ function rolesByPlatform(raw, platforms, roles) {
   return Object.fromEntries(ROLES.map(role => [role, { primary: toPlatform(roles[role].primary), fallback: toPlatform(roles[role].fallback) }]));
 }
 
-export function readPlatformModels(config, { catalog = defaultCatalog, policy, probe = defaultProbe, now = () => new Date() } = {}) {
+export function readPlatformModels(config, { catalog = defaultCatalog, policy, probe = defaultProbe, fullAccessCapability = fullAccessCapabilityFor, includeAntigravity = true, env = process.env, now = () => new Date() } = {}) {
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   const saved = loadSettings(config);
   const policyRoles = currentRoles(config, policy);
-  const platforms = discoverPlatforms(raw, { catalog, preferred: preferredIds(saved, policyRoles), probe });
+  const platforms = discoverPlatforms(raw, { catalog, preferred: preferredIds(saved, policyRoles), probe, fullAccessCapability, includeAntigravity, env });
   for (const platform of platforms) {
     const configured = [...Object.values(saved?.platforms?.[platform.id] || {}),
       ...Object.entries(raw.agents || {}).filter(([id]) => parseTierAgent(id)?.platform === platform.id).map(([, agent]) => defaultModelOf(agent))];
@@ -260,7 +286,14 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
   const suggested = suggestedSettings(platforms, roles);
   return {
     enabled: saved?.enabled === true,
-    platforms: platforms.map(platform => ({ ...platform, tiers: saved?.platforms?.[platform.id] || null })),
+    fullAccessByPlatform: saved?.fullAccessByPlatform || {},
+    platforms: platforms.map(platform => ({
+      ...platform,
+      fullAccess: platform.fullAccess.supported
+        ? { ...platform.fullAccess, enabled: typeof saved?.fullAccessByPlatform?.[platform.id] === 'boolean' ? saved.fullAccessByPlatform[platform.id] : true }
+        : platform.fullAccess,
+      tiers: saved?.platforms?.[platform.id] || null,
+    })),
     roles,
     roleExecutors,
     sessions: saved?.sessions || suggested.sessions,
@@ -288,6 +321,13 @@ function validate(input, platforms) {
     }
   }
   const enabled = input.enabled === true;
+  const fullAccessByPlatform = {};
+  for (const [id, value] of Object.entries(input.fullAccessByPlatform || {})) {
+    const platform = known.get(id);
+    if (!platform) throw new PlatformModelsError(`不是已登记的平台：${id}`);
+    if (typeof value !== 'boolean') throw new PlatformModelsError(`${platform.name} 的完全访问设置必须是 true 或 false`);
+    if (platform.fullAccess?.supported) fullAccessByPlatform[id] = value;
+  }
   const roles = {};
   for (const role of ROLES) {
     const pair = input.roles?.[role];
@@ -311,7 +351,7 @@ function validate(input, platforms) {
     if (enabled && !tiersOf[platform.id]) throw new PlatformModelsError(`${platform.name} 还没配齐三档模型`);
     sessions[kind] = { platform: platform.id, tier: item.tier };
   }
-  return { enabled, platforms: tiersOf, roles, sessions };
+  return { enabled, platforms: tiersOf, roles, sessions, fullAccessByPlatform };
 }
 
 // ---- rules.json 生成 ----
@@ -375,18 +415,25 @@ function atomicWrite(file, data) {
 }
 const stamp = now => now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, '').replace('T', '-');
 
-export async function applyPlatformModels(config, input, { check, catalog = defaultCatalog, dagProjects = [], now = () => new Date() } = {}) {
+export async function applyPlatformModels(config, input, { check, catalog = defaultCatalog, dagProjects = [], fullAccessCapability = fullAccessCapabilityFor, env = process.env, now = () => new Date() } = {}) {
   if (typeof check !== 'function') throw new PlatformModelsError('缺少中台配置校验', 500);
   try {
     return await withStateLockAsync(config, async () => {
       const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
       // 与读取接口同一偏好算平台 id（已保存设置 → 当前工作分配），页面提交的 id 才对得上。
-      const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe: await asyncPlatformProbe(raw) });
+      const probe = await asyncPlatformProbe(raw, { env });
+      const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe, fullAccessCapability });
       const settings = validate(input, platforms);
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
       const busy = readDetours(config).find(item => item.status === 'detoured' && (parseTierAgent(item.blockedAgent) || item.rules.some(rule => GENERATED_RULE.test(rule.name) || coordNames.has(rule.name))));
       if (busy) throw new PlatformModelsError(`有进行中的频限绕行（${busy.id}）涉及分档或调度会话规则，等它恢复后再保存`, 409);
-      const next = buildRules(raw, settings, { dagProjects });
+      const nextRaw = { ...raw, agents: { ...(raw.agents || {}) } };
+      if (!nextRaw.agents.antigravity && (settings.sessions.design.platform === 'antigravity' || settings.sessions.normal.platform === 'antigravity' || Object.hasOwn(settings.fullAccessByPlatform, 'antigravity') || Object.hasOwn(settings.platforms, 'antigravity') || Object.values(settings.roles).some(pair => pair.primary === 'antigravity' || pair.fallback === 'antigravity'))) {
+        const worker = Object.values(nextRaw.agents).find(agent => agent.worker && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.worker;
+        const virtual = antigravityAgent({ worker, env });
+        if (virtual) nextRaw.agents.antigravity = virtual;
+      }
+      const next = buildRules(nextRaw, settings, { dagProjects });
       const policyDoc = readPolicyDoc(config);
       const nextPolicy = { ...policyDoc, defaults: { ...(policyDoc.defaults || {}), ...settings.roles } };
       const at = now();
@@ -416,7 +463,7 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
 
 // ---- 运行时读取：设计/普通会话启动参数 ----
 // platformId 缺省 = 管理后台设置的会话平台（需开启分档）；显式传入 = 用户在新建会话时选的平台。
-export async function sessionLaunch(config, kind, platformId = null) {
+export async function sessionLaunch(config, kind, platformId = null, { env = process.env, fullAccessCapability = fullAccessCapabilityFor, probe = defaultProbeAsync } = {}) {
   if (!SESSION_KINDS.includes(kind)) return null;
   const saved = loadSettings(config);
   const item = saved?.sessions?.[kind];
@@ -429,6 +476,12 @@ export async function sessionLaunch(config, kind, platformId = null) {
   const tier = item?.tier && TIERS.includes(item.tier) ? item.tier : 'light';
   const model = saved?.platforms?.[id]?.[tier] || (agent.use === 'console-acp' ? defaultModelOf(agent) : platformId ? null : undefined);
   if (model === undefined) return null;
+  let fullAccess = { supported: false, enabled: false, modeId: null, configId: null };
+  if (isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy') {
+    const capability = await probe(agent, { env });
+    const mode = fullAccessCapability(agent, capability);
+    if (mode) fullAccess = { supported: true, enabled: saved?.fullAccessByPlatform?.[id] !== false, ...mode };
+  }
   const runtimeValidation = agent.use === 'console-acp' ? runtimeValidationContext(config, id, model) : null;
   if (isAcp(agent) && await probeAcp(agent.command) !== 'verified-acp') {
     finishRuntimeValidation(beginRuntimeValidation(runtimeValidation), {});
@@ -444,14 +497,14 @@ export async function sessionLaunch(config, kind, platformId = null) {
       command.push(agent.command[i]);
     }
   }
-  return { platform: id, use: isAcp(agent) ? 'acp' : agent.use, tier, model, label: HOST_NAMES[agent.use] || agent.name || id, command,
+  return { platform: id, use: isAcp(agent) ? 'acp' : agent.use, tier, model, label: HOST_NAMES[agent.use] || agent.name || id, command, fullAccess,
     ...(agent.use === 'console-acp' ? { runtimeValidation } : {}),
     ...(agent.use === 'claude' ? { program: agent.program || agent.command?.[0] || resolveExecutable('claude')?.path || 'claude' } : {}) };
 }
 
 // 新建会话可选的平台清单（网页与 App 的平台选择共用）：只列可开会话的可写平台。
-export function sessionPlatforms(config, { catalog = defaultCatalog, probe = defaultProbe } = {}) {
-  const data = readPlatformModels(config, { catalog, probe });
+export function sessionPlatforms(config, { catalog = defaultCatalog, probe = defaultProbe, includeAntigravity = true } = {}) {
+  const data = readPlatformModels(config, { catalog, probe, includeAntigravity });
   return sessionPlatformChoices(config, data);
 }
 function sessionPlatformChoices(config, data) {

@@ -22,12 +22,12 @@ const mcpStart = (id, tool) => ({ sessionUpdate: 'tool_call', toolCallId: id, ki
 const mcpApproval = id => ({ toolCall: { toolCallId: id, kind: 'execute', status: 'pending' }, options: ALLOW_ONCE });
 
 // ownerChoice：需要主人确认的请求由测试代主人在会话内决策卡上答复（默认拒绝）；null = 不答复，留给用例自己处理。
-async function runKind(kind, permissions, { updates = [], extra = {}, ownerChoice = 'reject', setup = null } = {}) {
+async function runKind(kind, permissions, { updates = [], extra = {}, ownerChoice = 'reject', setup = null, launch = null } = {}) {
   const e = env();
   if (setup) setup(e);
   const list = typeof permissions === 'function' ? permissions(e) : permissions;
   const fake = fakeAcp({ permissions: list, updates, ...extra });
-  const manager = new SchedulingSessionManager({ cwd: e.project, adapterPath: '/fixed/acp.js', spawnFn: () => fake.child, writableDir: e.scripts, archiveRoot: e.home, userCodexHome: e.userCodex });
+  const manager = new SchedulingSessionManager({ cwd: e.project, adapterPath: '/fixed/acp.js', spawnFn: () => fake.child, writableDir: e.scripts, archiveRoot: e.home, userCodexHome: e.userCodex, sessionLaunch: launch ? async () => launch : null });
   await manager.start({ kind, project: e.project, prompt: '开始' });
   const asked = [];
   const owner = ownerChoice ? setInterval(() => {
@@ -125,6 +125,29 @@ test('normal: workspace writes, shell and network are approved once (never allow
   for (const i of [0, 1, 2, 3, 4, 5]) assert.deepEqual(r.out(i), { outcome: 'selected', optionId: 'allow' }, `request ${i}`);
   assert.equal(r.out(6).outcome, 'cancelled');
   assert.ok(r.audit.slice(0, 6).every(item => item.decision === 'allowed' && item.kind === 'normal'));
+});
+test('Antigravity accept-edits mode keeps protected operations and unknown requests under the console matrix', async () => {
+  const r = await runKind('normal', e => [exec('git push origin main'), { toolCall: { toolCallId: 'unknown-1', kind: 'other', status: 'pending' }, options: ALLOW_ONCE }], {
+    launch: { use: 'acp', platform: 'antigravity', command: ['/fixed/agy', 'acp'], fullAccess: { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' } } });
+  assert.equal(r.fake.requests.find(request => request.method === 'session/set_mode')?.params.modeId, 'accept-edits');
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' }, 'protected branch pushes remain denied');
+  assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'deny' }, 'unknown request classes remain fail closed');
+  assert.equal(r.audit.length, 2);
+  r.manager.dispose();
+});
+test('unapproved Antigravity design sessions keep Plan Mode when full access is enabled', async () => {
+  const r = await runKind('design', [], { launch: { use: 'acp', platform: 'antigravity', command: ['/fixed/agy', 'acp'], fullAccess: { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' } } });
+  assert.equal(r.fake.requests.find(request => request.method === 'session/set_mode')?.params.modeId, 'plan');
+  r.manager.dispose();
+});
+test('Antigravity full-access readback mismatch closes the session before any prompt', async () => {
+  const e = env(); const fake = fakeAcp({ modeMismatch: true });
+  const manager = new SchedulingSessionManager({ cwd: e.project, adapterPath: '/fixed/acp.js', spawnFn: () => fake.child,
+    writableDir: e.scripts, archiveRoot: e.home, userCodexHome: e.userCodex,
+    sessionLaunch: async () => ({ use: 'acp', platform: 'antigravity', command: ['/fixed/agy', 'acp'], fullAccess: { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' } }) });
+  await assert.rejects(() => manager.start({ kind: 'normal', project: e.project, prompt: '开始' }), /无法将会话设置为 accept-edits 模式/);
+  assert.equal(fake.requests.some(request => request.method === 'session/prompt'), false);
+  assert.equal(manager.list().length, 0);
 });
 test('normal: writes outside the workspace, traversal and symlink escapes are cancelled', async () => {
   const r = await runKind('normal', e => {

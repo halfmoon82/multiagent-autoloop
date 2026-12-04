@@ -76,6 +76,18 @@ test('local：未选择可选平台时不阻断，退出码 0', async () => {
   } finally { await close(c.server); rmSync(home, { recursive: true, force: true }); }
 });
 
+test('doctor recognizes Antigravity as a selected ACP platform', async () => {
+  const home = makeHome({
+    config: { url: 'http://127.0.0.1:1', owner: 'k', source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'antigravity', model: 'gemini-exact' }] },
+    rules: { agents: { antigravity: { name: 'Antigravity', worker: 'w', use: 'acp', command: ['/usr/bin/agy', 'acp'], access: 'edit', model: 'gemini-exact' } }, rules: [route('antigravity')] },
+  });
+  try {
+    const report = await runDoctor({ phase: 'local', home, fetch: async () => new Response('ok'),
+      platformProbe: id => ({ executable: true, authStatus: 'authenticated', adapter: 'verified-acp', models: ['gemini-exact'], configuredModel: 'gemini-exact' }) });
+    assert.equal(byId(report)['selected-platform-antigravity'].status, 'pass');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test('local：所选平台逐项核验安装、认证、ACP、模型，项目根目录单独核验且不调用模型', async () => {
   const projectRoot = mkdtempSync(path.join(tmpdir(), 'doctor-project-root-'));
   const home = makeHome({
@@ -150,6 +162,8 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
     for (const key of Object.keys(previousAuth)) delete process.env[key];
     process.env.PATH = bin;
     process.env.HOME = home;
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
     mkdirSync(path.join(home, '.codex'));
     writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify({ models: [{ slug: 'codex-exact' }] }));
     let report = await check();
@@ -162,11 +176,13 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
     assert.equal((await check()).exitCode, 1, 'Claude metadata is unavailable even when native authentication succeeds');
     writeCli('codex-wrapper', 'printf "Not logged in\\n" >&2\nexit 1');
     writeCli('claude-wrapper', 'printf \'{"loggedIn":false}\\n\'\nexit 1');
+    clearProbeCache();
     checks = byId(await check());
     assert.equal(checks['selected-platform-codex'].status, 'fail');
     assert.equal(checks['selected-platform-claude'].status, 'fail');
     writeCli('codex-wrapper', 'printf "unrecognized\\n"');
     writeCli('claude-wrapper', 'printf "not-json\\n"');
+    clearProbeCache();
     checks = byId(await check());
     assert.equal(checks['selected-platform-codex'].status, 'pending');
     assert.equal(checks['selected-platform-claude'].status, 'pending');

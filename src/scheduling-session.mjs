@@ -742,6 +742,7 @@ export class SchedulingSessionManager {
       runtimeValidation,
       reportedModel: null,
       tier: launch?.tier || null,
+      fullAccess: launch?.fullAccess || null,
       cwd: sessionCwd,
       status: 'initializing',
       project: projectId,
@@ -851,7 +852,12 @@ export class SchedulingSessionManager {
       if (use !== 'codex') {
         // Claude Code / WorkBuddy 没有 Codex 的沙箱模式：设计会话 plan（只规划），普通会话 default（每次越权都问）。
         // 越出预授权范围的请求由控制台权限矩阵转成会话内决策卡，不靠平台自己的审批 UI。
-        await this.#applyPlatformMode(record, workerReceiptRepair || (sessionKind === 'design' && !record.planApproved) ? 'plan' : 'default');
+        const mode = workerReceiptRepair || (sessionKind === 'design' && !record.planApproved)
+          ? { configId: 'mode', modeId: 'plan' }
+          : launch?.fullAccess?.supported && launch.fullAccess.enabled
+            ? launch.fullAccess
+            : { configId: 'mode', modeId: 'default' };
+        await this.#applyPlatformMode(record, mode.modeId, mode.configId);
         if (launch?.model && use === 'claude') {
           const selected = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: 'model', value: launch.model });
           const current = selected?.configOptions?.find(option => option.id === 'model')?.currentValue;
@@ -1451,13 +1457,13 @@ ${manifest}`;
   }
 
   // 非 Codex 平台的权限模式：set_mode + 用 set_config_option(configId='mode') 复读核验（Claude Code 与 WorkBuddy 的 ACP 均支持），失败即拒绝创建。
-  async #applyPlatformMode(record, modeId) {
+  async #applyPlatformMode(record, modeId, configId = 'mode') {
     const changed = await record.connection.agent.request(methods.agent.session.setMode, { sessionId: record.sessionId, modeId });
     this.#checkAcpModelReports(record, changed);
-    const applied = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: 'mode', value: modeId });
+    const applied = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId, value: modeId });
     this.#checkAcpModelReports(record, applied);
     const options = Array.isArray(applied?.configOptions) ? applied.configOptions : [];
-    if (!options.some(option => option.id === 'mode' && option.currentValue === modeId)) throw new Error(`无法将会话设置为 ${modeId} 模式`);
+    if (!options.some(option => option.id === configId && option.currentValue === modeId)) throw new Error(`无法将会话设置为 ${modeId} 模式`);
   }
 
   #checkAcpModelReports(record, metadata = {}) {
@@ -1486,7 +1492,10 @@ ${manifest}`;
   // 放行落盘（主人确认计划后）：workspace-write（经 #applySandboxMode）+ 退出 Plan Mode，逐个核验返回的 configOptions。
   // 核验任一失败即抛错且不置 planApproved，不留半解锁状态；幂等（已放行直接返回）。
   async #applyApprovedDesign(record) {
-    if (record.use && record.use !== 'codex') return this.#applyPlatformMode(record, 'default');
+    if (record.use && record.use !== 'codex') {
+      const fullAccess = record.fullAccess?.supported && record.fullAccess.enabled ? record.fullAccess : { configId: 'mode', modeId: 'default' };
+      return this.#applyPlatformMode(record, fullAccess.modeId, fullAccess.configId);
+    }
     await this.#applySandboxMode(record, 'workspace-write');
     const applied = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: 'collaboration_mode', value: 'default' });
     const options = Array.isArray(applied?.configOptions) ? applied.configOptions : [];

@@ -164,6 +164,11 @@ async function checkSelectedPlatforms(home, options) {
         && Array.isArray(agent.command) && path.basename(agent.command[0] || '') === entry.executable);
       if (commands.length === 1) template = { id: commands[0][0] };
     }
+    if (!template && id === 'antigravity') {
+      const candidates = Object.entries(agents).filter(([, agent]) => agent?.use === 'acp'
+        && Array.isArray(agent.command) && path.basename(agent.command[0] || '') === 'agy');
+      if (candidates.length === 1) template = { id: candidates[0][0] };
+    }
     if (!template) { checks.push(fail(checkId, `${entry.name} 尚未登记为执行端`, '先在运行规则中登记所选平台')); continue; }
     const executorId = template.id;
     const agent = agents[executorId];
