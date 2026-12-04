@@ -442,7 +442,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const n = st.nodes[id];
     if (run.role === 'review') {
       const reviewedHead = String(run.appliedAdvance?.result?.detail?.head || '');
-      if (reviewedHead && reviewedHead !== n.commit) {
+      if (reviewedHead && reviewedHead !== n.commit && root.nodes.find(x => x.id === id)?.producesPr !== false) {
         n.codeReviewAccepted = false; n.codeReviewStatus = 'stale';
         n.codeReviewEvidence = { source: 'independent-review', runId: run.runId, commit: reviewedHead, generation: run.generation, attempt: run.attempt, status: 'stale' };
         n.state = 'review'; n.todo = { kind: 'review' };
@@ -458,6 +458,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     }
     if (run.role === 'dev' && run.outcome === 'waiting') return parkWaiting(root, st, id, run);
     if (!SUCCESS.has(run.outcome)) return failure(root, st, id, run.role === 'dev' ? run : latest(root, id, 'dev'), `outcome:${run.outcome}`);
+    // producesPr:false（部署类节点）：交付物是线上状态而非提交，dev 完成回执不走 commitPr，直接进独立审阅核对部署证据。
+    // 未声明的节点行为不变：无提交仍按 nothing-to-publish 失败重派。
+    const noPr = root.nodes.find(x => x.id === id)?.producesPr === false;
+    if (run.role === 'dev' && noPr) {
+      store.registerDeployEvidence(root.runId, id, { runId: run.runId, generation: run.generation, attempt: run.attempt, detail: run.appliedAdvance?.result?.detail ?? null });
+      n.state = 'review'; n.todo = { kind: 'review' }; n.lastError = null; return;
+    }
     if (run.role === 'dev') {
       const ctx = { nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, base: n.prepareBase };
       let pr;
@@ -492,6 +499,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       n.state = 'review'; n.todo = { kind: 'review' }; return;
     }
     if (run.slotStateChanged) { n.state = 'blocked'; n.blockedRole = 'review'; n.blockedReason = 'review-changed-slot'; await releaseNodeSlot(root, st, id); return; }
+    if (noPr) {
+      // 无 PR 节点：只有独立审阅明确 accepted（核对过进程/端口、线上版本、产物校验和）才验收；其余重审。
+      if (run.outcome !== 'accepted') { n.state = 'review'; n.todo = { kind: 'review' }; return; }
+      n.state = 'accepted'; n.lastError = null;
+      await releaseNodeSlot(root, st, id);
+      return;
+    }
     if (!designEvidenceCurrent(root, id, n)) {
       // 同 SHA 证据丢失/失效：自动补验，并重新创建独立 review；不直接 merge，也不重新确认设计。
       const dev = latest(root, id, 'dev');
