@@ -1,0 +1,113 @@
+{
+ "schema": 1,
+ "designId": "session-flow-notify-2026-12-04",
+ "artifacts": [
+  {
+   "path": "docs/design/2026-12-04-session-flow-notify-baseline/refs/session-flow-notify.html",
+   "sha256": "79b11e3cc1b9f340d4e64599126332468bcae6098a1ce173f969d2a028cd9262"
+  },
+  {
+   "path": "docs/design/2026-12-04-session-flow-notify-baseline/verifiers/session-flow-notify.verify.mjs",
+   "sha256": "efaababa105b309920f2f2baa7ce410fcd24a50f23fa969b0b6e38d061060304"
+  },
+  {
+   "path": "docs/design/2026-12-04-session-flow-notify-baseline/verifiers/session-flow-notify-fallback.mjs",
+   "sha256": "58aa8bb024d4fa46f1542adadb0c82ef8a8639d8fd4c49fca714e348a2aceaa7"
+  }
+ ],
+ "verifierPath": "docs/design/2026-12-04-session-flow-notify-baseline/verifiers/session-flow-notify.verify.mjs",
+ "fallbackVerifierPath": "docs/design/2026-12-04-session-flow-notify-baseline/verifiers/session-flow-notify-fallback.mjs",
+ "surfaces": [
+  {
+   "id": "new-session-page",
+   "route": "sessions#new",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "default",
+    "manual-design"
+   ],
+   "interactions": [
+    "newsession-default-normal",
+    "newsession-no-recommend",
+    "newsession-manual-wins"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-04-session-flow-notify-baseline/refs/session-flow-notify.html"
+   ]
+  },
+  {
+   "id": "upgrade-card",
+   "route": "sessions#detail",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "suggest",
+    "chose-design",
+    "chose-stay",
+    "create-failed",
+    "origin-running"
+   ],
+   "interactions": [
+    "upgrade-card-suggest",
+    "upgrade-open-design",
+    "upgrade-stay",
+    "upgrade-auto-close-origin",
+    "upgrade-failure-keeps-origin"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-04-session-flow-notify-baseline/refs/session-flow-notify.html"
+   ]
+  },
+  {
+   "id": "notify-clear-on-read",
+   "route": "notify",
+   "viewports": [
+    "402x874"
+   ],
+   "states": [
+    "has-replies-and-permission",
+    "opened-two-sessions",
+    "decision-done",
+    "app-killed",
+    "new-reply-after-clear"
+   ],
+   "interactions": [
+    "notify-clear-on-open-session",
+    "notify-clear-on-decision",
+    "notify-clear-on-foreground",
+    "notify-tag-has-session"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-04-session-flow-notify-baseline/refs/session-flow-notify.html"
+   ]
+  },
+  {
+   "id": "closeout-ask-close",
+   "route": "sessions#detail",
+   "viewports": [
+    "1440x900",
+    "402x874"
+   ],
+   "states": [
+    "ask",
+    "chose-close",
+    "chose-keep",
+    "has-open-items",
+    "close-failed"
+   ],
+   "interactions": [
+    "closeout-ask-close-card",
+    "closeout-ask-close-keep",
+    "closeout-ask-close-no-auto"
+   ],
+   "referencePaths": [
+    "docs/design/2026-12-04-session-flow-notify-baseline/refs/session-flow-notify.html"
+   ]
+  }
+ ]
+}

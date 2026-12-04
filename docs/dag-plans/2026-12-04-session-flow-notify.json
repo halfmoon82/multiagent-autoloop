@@ -1,0 +1,219 @@
+{
+ "plan_id": "2026-12-04-session-flow-notify",
+ "title": "会话授权白名单、默认普通会话、审阅走调度链、通知随已读消失、收口巡检降噪",
+ "design": {
+  "manifestPath": "docs/design/2026-12-04-session-flow-notify-baseline/design-manifest.json",
+  "approvalPath": "docs/design/2026-12-04-session-flow-notify-baseline/design-approval.json"
+ },
+ "nodes": [
+  {
+   "id": "trusted-write-paths",
+   "title": "权限矩阵新增受信写入目录：知识库与 Claude 记忆目录写入不再出「待我允许」",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "PRD 5.1 / Spec trusted-write-paths。主人 2026-12-04 确认 Q1：只放知识库与 Claude 记忆目录，不含 /tmp。",
+    "output": "decideByKind 的 edit 分支：路径全部落在受信目录内按「受信目录内编辑」放行（配置项 trustedWritePaths，默认 ~/Documents/knowledge-base 与 ~/.claude/projects/*/memory）；其余工作区外写入仍 ask。只放行 edit，不扩大 execute。普通与设计会话适用，调度会话不变。",
+    "error_behavior": "判定前 realpath：.. 穿越与符号链接逃逸出卡；受信目录不存在时不放行。拿不准按对外影响出卡。",
+    "acceptance_example": "矩阵测试：受信目录内写放行且审计无 asked；.. 穿越与符号链接逃逸出卡；/tmp 仍出卡；强推与删远端分支仍硬拒绝。",
+    "files": [
+     "src/session-permission.mjs",
+     "src/config.mjs",
+     "test/session-permission-matrix.test.mjs"
+    ]
+   }
+  },
+  {
+   "id": "session-type-first-turn",
+   "title": "新建会话恒为普通会话；首轮 S1 提示；建议升级卡；升级成功后关闭原普通会话",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "complexity": "heavy",
+   "contract": {
+    "input": "PRD 1.2 / Spec session-type-first-turn；设计稿 ①②。主人确认：首轮 agent 按 vibe-entry S1 判断，新建默认普通会话；选 3：新建设计会话成功后自动关闭原普通会话。",
+    "output": "server.mjs 缺省 kind 改为 normal，不再调用 classifySessionRequest，session-classify 去掉关键词与 45 字规则；新建页去掉「推荐」后缀，默认普通会话，手动选择优先。BRANCH_DISCIPLINE_PROMPT 用 S1 标准替换模糊说法（总分>15 且可并行节点>=3 且预计跨会话或跨天才建议升级，拿不准不升级，日常不输出评分行）。会话内出「建议改开设计会话」卡（开设计会话/留在本会话），选定后只显示结果；continueSession 增加可选 kind；设计会话新建成功后关闭原普通会话，失败不关，原会话运行中等该轮结束再关。实现处写 design:newsession-default-normal、design:newsession-no-recommend、design:newsession-manual-wins、design:upgrade-card-suggest、design:upgrade-open-design、design:upgrade-stay、design:upgrade-auto-close-origin、design:upgrade-failure-keeps-origin。",
+    "error_behavior": "新建设计会话失败（含 409）如实显示原因，原会话保持不变且不关闭，卡仍可再选；关闭原会话失败不影响设计会话已创建。",
+    "acceptance_example": "不带 kind 新建恒为 normal；带 kind=design 仍生效；升级后的设计会话带设计提示词与原会话摘要；失败路径原会话不关。",
+    "files": [
+     "src/server.mjs",
+     "src/session-classify.mjs",
+     "src/scheduling-session.mjs",
+     "public/app.mjs",
+     "public/views.mjs",
+     "mobile/app/www/pages/sessions.mjs",
+     "test/session-classify.test.mjs",
+     "test/session-upgrade.test.mjs",
+     "src/mobile-write.mjs",
+     "test/session-classify-api.test.mjs",
+     "test/mobile-sessions.test.mjs",
+     "test/mobile-write-api.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "new-session-page",
+      "upgrade-card"
+     ]
+    }
+   }
+  },
+  {
+   "id": "notify-clear-on-read",
+   "title": "通知随已读消失：推送 tag 带会话 id，App 已读或决策后撤销系统通知",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "complexity": "heavy",
+   "contract": {
+    "input": "PRD 1.4 / Spec notify-clear-on-read；设计稿 ③。主人确认 Q3：「看过」只算手机 App 内打开会话详情。",
+    "output": "push-dispatch 的 tag 改为 <kind>:<会话或卡片 id 摘要>（长度受华为上限约束，先查官方文档）；App 在打开会话详情、处理决策卡、回到前台三个时机按 tag 撤销已展示的通知并重算角标；未打开的会话通知不动；同一会话新回复产生新通知。实现处写 design:notify-clear-on-open-session、design:notify-clear-on-decision、design:notify-clear-on-foreground、design:notify-tag-has-session。",
+    "error_behavior": "App 被系统杀掉期间无法撤销时降级为「下次打开时一次性清理」，并在验收清单如实写明；撤销失败不影响通知与角标主流程。",
+    "acceptance_example": "构造三条会话回复通知，打开其中两个会话，通知栏只剩一条；处理一张决策卡，对应通知与角标同时消失；真机验证结果写回 Spec。",
+    "files": [
+     "src/push-dispatch.mjs",
+     "mobile/app/www/pages/notify.mjs",
+     "mobile/app/native/java/cool/autoloop/console/notify/AutoloopNotifyBridge.java",
+     "mobile/app/native/java/cool/autoloop/console/push/AutoLoopPushService.java",
+     "test/mobile-notify-clear.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "notify-clear-on-read"
+     ]
+    }
+   }
+  },
+  {
+   "id": "closeout-gating",
+   "title": "收口巡检按会话类型分流：设计会话豁免、调度会话待 DAG 完成、普通会话只查自己的事项且静默 30 分钟才催",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": "wave-1",
+   "status": "planned",
+   "complexity": "heavy",
+   "contract": {
+    "input": "PRD 1.5 / Spec closeout-gating。主人确认：计时起点是 agent 最新回复（进入待命），其后 30 分钟内主人无新输入才催；太监检测同样满 30 分钟才触发。",
+    "output": "createSessionCloseoutScanner 在核查前按 kind 分流：design 跳过；scheduling 仅在其派发的 DAG run 全部节点完成后核查，没有派发过 DAG 或对应关系查不到时不核查；normal 只核查本会话自己留下的事项（用 permission-audit 里本会话的 git push、gh pr create、git worktree add 记录归属：分支、PR、worktree），不查整个仓库。核查窗口改为 [idleSince+30 分钟, idleSince+30 分钟+CHECK_WINDOW]，窗口内同一事项最多催 2 次的纪律不变；期间出现用户消息则 idleSince 重置。closeout-stall 太监检测同口径。",
+    "error_behavior": "归属证据取不到时宁可少催，不退回整仓库核查；审计日志读取失败只记错误不抛出。",
+    "acceptance_example": "fake 时钟测边界（29 分 59 秒不催、30 分整催）；设计会话回放无催办；DAG 未完成的调度会话无催办；PR #593 与 #596 的欠账不会触发对不相关普通会话的催办。",
+    "files": [
+     "src/session-closeout.mjs",
+     "src/closeout-stall.mjs",
+     "test/session-closeout.test.mjs",
+     "test/closeout-stall.test.mjs"
+    ]
+   }
+  },
+  {
+   "id": "review-via-chain",
+   "title": "普通会话开 PR 后由控制台派发独立审阅，会话不再自己派发后等结果",
+   "depends_on": [
+    "trusted-write-paths",
+    "session-type-first-turn"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "heavy",
+   "contract": {
+    "input": "PRD 1.3 / Spec review-via-chain。主人确认 Q4 选 (b)：PR 创建后由控制台自动派发，会话内禁止自行派发。首步先核实调度链现有 review 节点与 scripts/review-claim.mjs 能否被普通会话的 PR 复用，结果写回 Spec。",
+    "output": "控制台在权限层看到普通会话成功执行 gh pr create 后，登记一条「待审阅 PR」事件投给 Hub，由调度链按现有审阅规则派发 reviewer；普通会话首轮提示加一句「开 PR 后不要自己派发审阅或等待结果，控制台会派发，结论出来后会回到本会话」；不给普通会话挂载 Hub MCP，不改审阅分级与合并授权口径。",
+    "error_behavior": "登记事件失败只记错误并在会话内提示，不阻断 PR 创建；同一 PR 重复事件去重。",
+    "acceptance_example": "普通会话开 PR 后 Hub 出现一条审阅事件；会话内无审阅子进程；审阅结论能回到会话或 PR 评论。",
+    "files": [
+     "src/session-permission.mjs",
+     "src/scheduling-session.mjs",
+     "src/hub.mjs",
+     "test/session-review-dispatch.test.mjs"
+    ]
+   }
+  },
+  {
+   "id": "closeout-ask-close",
+   "title": "收口汇报全部处理完后发「是否关闭本会话」决策卡",
+   "depends_on": [
+    "closeout-gating",
+    "session-type-first-turn",
+    "review-via-chain"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "PRD 1.6 / Spec closeout-ask-close；设计稿 ④。收口巡检不自动关闭，关闭由主人点。",
+    "output": "收口汇报逐项都是「已处理」或「不需要处理」且没有未完成项时，复用会话内决策卡发「收口已完成，是否关闭本会话」（关闭会话/保留）；选关闭走现有关闭接口；选保留则同一轮不再询问，下一次收口完成才再问；有未完成项不出卡。实现处写 design:closeout-ask-close-card、design:closeout-ask-close-keep、design:closeout-ask-close-no-auto。",
+    "error_behavior": "关闭失败（如会话仍在运行一轮）如实显示原因，卡片保持待选；你一直不点则卡一直在，不再催。",
+    "acceptance_example": "汇报含未完成项不发卡；全部处理完发一张卡；选保留后同一轮不重复发。",
+    "files": [
+     "src/session-closeout.mjs",
+     "src/scheduling-session.mjs",
+     "public/views.mjs",
+     "mobile/app/www/pages/sessions.mjs",
+     "test/session-closeout-ask-close.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "closeout-ask-close"
+     ]
+    }
+   }
+  },
+  {
+   "id": "integration-review",
+   "title": "整合审阅：双端逐面比对设计稿 + 全量验证",
+   "depends_on": [
+    "trusted-write-paths",
+    "session-type-first-turn",
+    "notify-clear-on-read",
+    "closeout-gating",
+    "review-via-chain",
+    "closeout-ask-close"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "integration_review": true,
+   "read_only": true,
+   "contract": {
+    "input": "全部节点合并结果、PR、测试与跨模块契约。",
+    "output": "只读整合审阅：npm test 与 npm run test:browser 全绿；设计稿 4 个设计面两端逐面核对；逐项核对 PRD 成功标准 1–6；剩余问题清单。",
+    "error_behavior": "发现 P0–P2 即拦截，不替节点返工。",
+    "acceptance_example": "审阅报告逐项核对 PRD 成功标准，每个设计面 App 与网页一致（通知面仅 App）。",
+    "files": [
+     "docs/2026-12-04-session-flow-notify-spec.md"
+    ]
+   }
+  },
+  {
+   "id": "deploy-live",
+   "title": "部署控制台并核对线上是新版本，构建新 APK（授权点）",
+   "depends_on": [
+    "integration-review"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "integration-review 通过；创建 run 时勾选 deploy 才执行（默认关闭）。",
+    "output": "控制台重启后线上加载合并后的版本；新 APK 构建挂产物页，并写明 sha256。",
+    "error_behavior": "前置不满足（开放 PR 不为 0、测试未绿）即停止并报告；部署失败给出回滚口径，不自动重试。",
+    "acceptance_example": "线上网页源码含 design:newsession-default-normal 标记；产物页可下载新 APK。",
+    "files": [
+     "package.json",
+     "docs/2026-12-04-session-flow-notify-spec.md"
+    ]
+   }
+  }
+ ],
+ "optionalHighRiskActions": [
+  "deploy"
+ ]
+}
