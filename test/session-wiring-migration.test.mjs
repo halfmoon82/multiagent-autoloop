@@ -166,3 +166,28 @@ test('project role overrides and read-only review policies remain executable aft
   assert.equal(policy.projects[f.project].dev.primary, 'coord-acp-special');
   assert.equal(plan.rules.agents[policy.projects[f.project].dev.fallback].use, 'console-acp');
 });
+
+test('active detours prevent preview and apply with zero config writes', async t => {
+  const f = fixture(t);
+  const installed = planSessionWiring({ ...f, projects: [f.project] });
+  writeFileSync(path.join(f.root, 'rules.json'), JSON.stringify(installed.rules));
+  const rule = installed.rules.rules.find(r => r.when.types.includes('dag.project.dev'));
+  writeFileSync(path.join(f.root, 'detours.json'), JSON.stringify({ detours: [{ id: 'cooldown', status: 'detoured', rules: [{ name: rule.name, originalTo: rule.to }], blockedAgent: rule.to, fallbackAgent: 'coord-acp-claude' }] }));
+  const before = readFileSync(path.join(f.root, 'rules.json'));
+  const options = { root: f.root, consoleDir: f.consoleDir, projects: [f.project] };
+  await assert.rejects(migrateSessionWiring({ ...options, dryRun: true }), /频限绕行/);
+  await assert.rejects(migrateSessionWiring({ ...options, maintenance: true, assertOffline: async () => {}, check: async () => {} }), /频限绕行/);
+  assert.deepEqual(readFileSync(path.join(f.root, 'rules.json')), before);
+  assert.equal(existsSync(path.join(f.root, '.session-wiring-transaction.json')), false);
+});
+test('a single registered platform can install without prior tier settings and reenter', async t => {
+  const f = fixture(t); delete f.raw.agents.claude;
+  writeFileSync(path.join(f.root, 'rules.json'), JSON.stringify(f.raw));
+  rmSync(path.join(f.root, 'platform-models.json'));
+  const options = { root: f.root, consoleDir: f.consoleDir, projects: [f.project], maintenance: true, assertOffline: async () => {}, check: async () => {} };
+  assert.equal((await migrateSessionWiring(options)).changed, true);
+  const settings = JSON.parse(readFileSync(path.join(f.root, 'platform-models.json')));
+  assert.equal(settings.enabled, false);
+  assert.deepEqual(settings.roles.coord, { primary: 'codex', fallback: 'codex' });
+  assert.equal((await migrateSessionWiring(options)).changed, false);
+});

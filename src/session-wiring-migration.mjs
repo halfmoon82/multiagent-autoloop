@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, u
 import { createHash, randomUUID } from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
-import { withStateLockAsync } from './detour.mjs';
+import { withStateLockAsync, readDetours } from './detour.mjs';
 import { defaultCheck } from './rules.mjs';
 import { buildRules } from './platform-models.mjs';
 import { coordAgentId, sourceAgentId } from './session-execution.mjs';
@@ -19,10 +19,28 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
 const consumes = (rule, source, type) => rule.when?.source === source && rule.when.types?.some(pattern => pattern === '*' || pattern === type || (pattern.endsWith('.*') && type.startsWith(pattern.slice(0, -1))));
 
-export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0.0.1:50761', raw = read(path.join(root, 'rules.json')), config = read(path.join(root, 'config.json')), settings = read(path.join(root, 'platform-models.json')), projects, env = process.env } = {}) {
+export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0.0.1:50761', raw = read(path.join(root, 'rules.json')), config = read(path.join(root, 'config.json')), settings = null, projects, env = process.env } = {}) {
   if (!path.isAbsolute(root || '') || !path.isAbsolute(consoleDir || '') || !existsSync(path.join(consoleDir, 'scripts/console-acp-worker.mjs'))) throw new Error('root and consoleDir must identify an installed console');
   const source = config.source?.name;
   if (!source || !config.source?.key || !raw.sources?.[source] || !config.worker?.name) throw new Error('事件来源或 worker 未登记');
+  const active = readDetours({ root }).find(item => item.status === 'detoured');
+  if (active) throw new Error(`有进行中的频限绕行（${active.id}）；保持现有接线，恢复后再迁移`);
+  const settingsFile = path.join(root, 'platform-models.json');
+  const missingSettings = !existsSync(settingsFile);
+  if (!settings) {
+    if (!missingSettings) settings = read(settingsFile);
+    else {
+      const policyFile = path.join(root, 'detour-policy.json');
+      const defaults = existsSync(policyFile) ? read(policyFile).defaults : null;
+      const writable = Object.entries(raw.agents || {}).filter(([id, a]) => !id.startsWith('coord-acp-') && !/-tier-(light|standard|heavy)$/.test(id)
+        && ['codex', 'claude', 'acp', 'console-acp'].includes(a.use) && a.access !== 'read');
+      const roles = defaults && ['dev', 'review', 'coord'].every(role => defaults[role]?.primary && defaults[role]?.fallback)
+        ? Object.fromEntries(Object.entries(defaults).filter(([role]) => ['dev', 'review', 'coord'].includes(role)).map(([role, pair]) => [role, Object.fromEntries(Object.entries(pair).map(([key, id]) => [key, sourceAgentId(id)]))]))
+        : writable.length === 1 ? Object.fromEntries(['dev', 'review', 'coord'].map(role => [role, { primary: writable[0][0], fallback: writable[0][0] }])) : null;
+      if (!roles) throw new Error('缺少平台角色配置：先在平台与模型保存主备分配；单平台可保留同一主备且不绕行');
+      settings = { enabled: false, platforms: {}, roles, sessions: { coord: { tier: 'standard' }, normal: { platform: roles.coord.primary, tier: 'standard' }, design: { platform: roles.coord.primary, tier: 'standard' } } };
+    }
+  }
   const nextConfig = structuredClone(config);
   if (nextConfig.worker.capacity === undefined) nextConfig.worker.capacity = 4;
   if (!Number.isSafeInteger(nextConfig.worker.capacity) || nextConfig.worker.capacity < 1) throw new Error('worker.capacity must be a positive integer; refusing to replace explicit invalid value');
@@ -84,6 +102,7 @@ export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0
     ...(policy.projects ? { projects: Object.fromEntries(Object.entries(policy.projects).map(([id, section]) => [id, Object.fromEntries(Object.entries(section).map(([role, pair]) => [role, controlled(pair)]))])) } : {}) };
   const files = { 'rules.json': json(rules), 'config.json': json(nextConfig), 'detour-policy.json': json(nextPolicy),
     'plugins/console-acp/agent.ts': workerPluginSource({ node: process.execPath, script: path.join(consoleDir, 'scripts/console-acp-worker.mjs'), consoleUrl }) };
+  if (missingSettings) files['platform-models.json'] = json(settings);
   return { config: nextConfig, rules, projects: known, files };
 }
 
@@ -115,7 +134,7 @@ function atomic(file, bytes, mode) {
 function rollback(root, transaction) {
   for (const entry of transaction.entries) {
     const file = path.join(root, entry.name);
-    if (!['rules.json', 'config.json', 'detour-policy.json', 'plugins/console-acp/agent.ts'].includes(entry.name)) throw new Error('invalid migration journal path');
+    if (!['rules.json', 'config.json', 'detour-policy.json', 'plugins/console-acp/agent.ts', 'platform-models.json'].includes(entry.name)) throw new Error('invalid migration journal path');
     const current = existsSync(file) ? hash(readFileSync(file)) : null;
     if (current !== entry.beforeHash && current !== entry.afterHash) throw new Error(`recovery conflict: ${entry.name}; preserve journal and inspect`);
   }

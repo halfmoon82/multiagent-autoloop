@@ -311,7 +311,7 @@ function validate(input, platforms) {
     const pair = input.roles?.[role];
     const primary = String(pair?.primary ?? '').trim(); const fallback = String(pair?.fallback ?? '').trim();
     if (!known.has(primary) || !known.has(fallback)) throw new PlatformModelsError(`${role} 的主/备平台必须是已登记的平台`);
-    if (primary === fallback) throw new PlatformModelsError(`${role} 的主平台和备用平台不能相同`);
+    if (primary === fallback && platforms.filter(p => !WRITE_ROLES.has(role) || p.access !== 'read').length > 1) throw new PlatformModelsError(`${role} 的主平台和备用平台不能相同`);
     for (const id of [primary, fallback]) {
       if (WRITE_ROLES.has(role) && known.get(id).access === 'read') throw new PlatformModelsError(`${known.get(id).name} 是只读执行者，不能承担${role === 'dev' ? '开发' : '调度会话'}`);
     }
@@ -475,10 +475,13 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       const policyDoc = readPolicyDoc(config);
       const coordPairs = Object.values(policyDoc.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
       const next = buildRules(nextRaw, settings, { dagProjects, coordPairs, roleOverrides: policyDoc.projects });
-      const controlledPair = pair => Object.fromEntries(Object.entries(pair).map(([key, id]) => [key, coordAgentId(id)]));
-      const nextPolicy = { ...policyDoc, defaults: { ...(policyDoc.defaults || {}), ...settings.roles, coord: controlledPair(settings.roles.coord) },
+      const controlledPair = pair => Object.fromEntries(Object.entries(pair).map(([key, id]) => {
+        const source = sourceAgentId(id); const bridge = coordAgentId(source);
+        return [key, next.agents[bridge] ? bridge : source];
+      }));
+      const nextPolicy = { ...policyDoc, defaults: { ...(policyDoc.defaults || {}), ...Object.fromEntries(Object.entries(settings.roles).map(([role, pair]) => [role, controlledPair(pair)])) },
         ...(policyDoc.projects ? { projects: Object.fromEntries(Object.entries(policyDoc.projects).map(([project, section]) => [project,
-          { ...section, ...(section.coord ? { coord: controlledPair(section.coord) } : {}) }])) } : {}) };
+          Object.fromEntries(Object.entries(section).map(([role, pair]) => [role, controlledPair(pair)]))])) } : {}) };
       const at = now();
       const backup = `rules.json.bak-${stamp(at)}-platform-models`;
       const directory = path.dirname(config.rulesFile);

@@ -194,6 +194,13 @@ export function recordDetour(config, input, now = new Date()) {
         ...(!source.program && !source.command && ['codex', 'claude'].includes(source.use) ? { program: source.use } : {}) });
       if (!probeCommand) throw new DetourError('被拦调度平台不支持恢复探针');
     }
+    const requested = raw.rules.filter(rule => ruleNames.includes(rule.name));
+    if (requested.length === ruleNames.length && requested.every(rule => raw.agents[rule.to]?.access === 'read'
+      && rule.when?.types?.length === 1 && /^dag\.[^.]+\.review(?:\.(?:standard|heavy))?$/.test(rule.when.types[0]))) {
+      const source = sourceAgentId(fallbackAgent);
+      fallbackAgent = raw.agents[source]?.access === 'read' ? source : coordAgentId(source);
+      if (raw.agents[source]?.access !== 'read' && raw.agents[fallbackAgent]?.command?.[0] !== 'console-session') throw new DetourError('替代审阅平台缺少受控 ACP 接线');
+    }
     const controlled = raw.rules.filter(rule => ruleNames.includes(rule.name)
       && raw.agents[rule.to]?.command?.[0] === 'console-session');
     if (controlled.length) {

@@ -236,12 +236,12 @@ export function shouldInjectPonytail({ kind, workerLaunch = null, workerReceiptR
   return null;
 }
 
-export function buildHubMcpServer() {
+export function buildHubMcpServer(root = process.env.AGENT_AUTOLOOP_HOME || '') {
   return {
     name: 'autoloop-hub',
     command: process.execPath,
     args: [HUB_TOOLS_PATH],
-    env: [{ name: 'AGENT_AUTOLOOP_HOME', value: process.env.AGENT_AUTOLOOP_HOME || '' }],
+    env: [{ name: 'AGENT_AUTOLOOP_HOME', value: root }],
   };
 }
 
@@ -658,7 +658,7 @@ export class SchedulingSessionManager {
     return { session, origin: toPublicSession(record), originClosed, closePending, closeError };
   }
 
-  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null } = {}) {
+  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false } = {}) {
     workerSignal?.throwIfAborted();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
@@ -866,13 +866,14 @@ export class SchedulingSessionManager {
       let session;
       this.#checkWorkspace(record);
       this.#saveWorkspace(record);
+      const mcpServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling) ? [buildHubMcpServer(this.runtimeRoot || undefined)] : [];
       if (workerResume) {
         if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
-        await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers: [] });
+        await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers });
         session = { sessionId: workerResume };
       } else session = await connection.agent.request(methods.agent.session.new, {
         cwd: sessionCwd,
-        mcpServers: sessionKind === 'scheduling' ? [buildHubMcpServer()] : [],
+        mcpServers,
       });
       if (!session?.sessionId) throw new SchedulingSessionError('Codex ACP 没有返回会话 ID', { status: 502 });
       record.sessionId = session.sessionId;

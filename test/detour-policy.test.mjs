@@ -144,3 +144,18 @@ test('controlled DAG fallback keeps its adapter for native or controlled policy 
   assert.equal(resolveFallback('dev', 'coord-acp-workbuddy-tier-heavy', { policy }), 'coord-acp-claude-tier-heavy');
   assert.equal(resolveFallback('dev', 'coord-acp-claude', { policy }), null);
 });
+
+test('single-platform policy explicitly disables self detours at every tier', () => {
+  const { config } = rootWithPolicy({ defaults: { coord: { primary: 'coord-acp-only', fallback: 'coord-acp-only' } } });
+  const policy = loadPolicy(config);
+  assert.equal(resolveFallback('coord', 'coord-acp-only', { policy }), null);
+  assert.equal(resolveFallback('coord', 'coord-acp-only-tier-standard', { policy }), null);
+});
+
+test('controlled policy IDs preserve native business fallback routing with and without tiers', () => {
+  const { config } = rootWithPolicy({ defaults: { dev: { primary: 'coord-acp-codex', fallback: 'coord-acp-claude' } } });
+  const policy = loadPolicy(config);
+  assert.equal(resolveFallback('dev', 'codex', { policy }), 'claude');
+  assert.equal(resolveFallback('dev', 'codex-tier-standard', { policy }), 'claude-tier-standard');
+  assert.equal(resolveFallback('dev', 'coord-acp-codex-tier-standard', { policy }), 'coord-acp-claude-tier-standard');
+});

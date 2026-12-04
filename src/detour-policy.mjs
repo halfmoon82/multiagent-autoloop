@@ -40,7 +40,7 @@ function validatePair(pair, label) {
   for (const key of ['primary', 'fallback']) {
     if (typeof pair[key] !== 'string' || !pair[key].trim()) throw new PolicyError(`${label}.${key} 要是非空字符串`);
   }
-  if (pair.primary.trim() === pair.fallback.trim()) throw new PolicyError(`${label} 的主/备 Agent 不能相同`);
+  // A single-platform installation explicitly has no alternate; resolveFallback never self-routes.
   return { primary: pair.primary.trim(), fallback: pair.fallback.trim() };
 }
 
@@ -103,7 +103,8 @@ export function resolveFallback(kind, blockedAgent, { policy, cwd } = {}) {
   const agent = controlled ? sourceAgentId(original) : original;
   if (!agent) throw new PolicyError('缺少被拦 Agent');
   const selected = effectivePolicy(policy, cwd)[kind];
-  const rule = controlled ? { primary: sourceAgentId(selected.primary), fallback: coordAgentId(sourceAgentId(selected.fallback)) } : selected;
+  if (sourceAgentId(selected.primary) === sourceAgentId(selected.fallback)) return null;
+  const rule = { primary: sourceAgentId(selected.primary), fallback: controlled ? coordAgentId(sourceAgentId(selected.fallback)) : sourceAgentId(selected.fallback) };
   // 管理后台生成的分档执行者（<平台>-tier-<档>）：按平台判主备，绕到备用平台的同一档。
   const tiered = /^(.+)-tier-(light|standard|heavy)$/.exec(agent);
   if (tiered) return tiered[1] === rule.primary ? `${rule.fallback}-tier-${tiered[2]}` : null;

@@ -384,7 +384,7 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const w=r.platforms.filter(p=>p.access!=="read");console.log("可写平台数",w.length,w.map(p=>p.name).join("、"));process.exit(w.length>=2?0:1)'
   ```
   - 退出码 0（≥ 2 个已核实认证且可写平台）→ 走下面的动作。
-  - 退出码 1（平台不足）→ 跳过分档，不打扰用户；未核实认证的平台不能计入可写平台数。
+  - 退出码 1（平台不足）→ 跳过分档，不打扰用户；单平台新装在 1.9 完整迁移时沿用唯一登记平台建立不分档设置、无备用；未核实认证的平台不能计入可写平台数。
 - **动作**：请用户打开 `http://127.0.0.1:50761` →「管理后台」→「平台与模型」。核对每个平台展示的精确模型 ID 和状态；保留用户已有模型字符串。只从已发现目录选择模型，确认轻/标准/重档与工作分配后保存，并把用户确认的精确模型 ID 回填到 `config.json.selectedPlatforms`。
 - **验证**：
   ```bash

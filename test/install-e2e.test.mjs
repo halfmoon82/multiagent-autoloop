@@ -35,7 +35,7 @@ test('playbook：先选择七类受支持 CLI，并保存项目 roots 与精确�
   const antigravity = PLAYBOOK.match(/- \*\*Antigravity 安装与接入\*\*([\s\S]*?)- \*\*登录\*\*/)?.[1];
   assert.ok(antigravity, 'Antigravity onboarding section exists');
   assert.match(antigravity, /curl -fsSL https:\/\/antigravity\.google\/cli\/install\.sh \| bash[\s\S]*command -v agy[\s\S]*agy --version[\s\S]*^\s+agy$/m);
-  assert.ok(PLAYBOOK.indexOf('### 1.7 启动控制台') < PLAYBOOK.indexOf('确认 `agy acp` 握手'), 'ACP setup follows console startup');
+  assert.ok(PLAYBOOK.indexOf('### 1.7 启动控制台') < PLAYBOOK.indexOf('**Antigravity 后台接入**'), 'ACP setup follows console startup');
 });
 
 function freshMachine() {

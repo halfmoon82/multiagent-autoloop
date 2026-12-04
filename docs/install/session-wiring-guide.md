@@ -19,7 +19,7 @@
 
 ### 新装/升级的完整预览与应用命令
 
-本版统一入口为 `scripts/migrate-session-wiring.mjs`。它替代手工组合旧 `configure-scheduling` 与插件编辑；不重新 init、不重新选择平台、不迁移凭据。先在包根目录设置并核实：
+本版统一入口为 `scripts/migrate-session-wiring.mjs`。它替代手工组合旧 `configure-scheduling` 与插件编辑；不重新 init、不重新选择平台、不迁移凭据。尚无分档设置时，只有一个已登记可写平台的安装会沿用该平台创建不分档设置；主备相同表示没有备用，不做自绕行。已有完整角色政策则保留；多平台却缺少角色分配时先在后台保存，不猜主备。先在包根目录设置并核实：
 
 ```bash
 export CONSOLE_DIR="$(pwd -P)"
@@ -35,7 +35,7 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-dir "$CONSOLE_DIR" --console-url "$CONSOLE_URL" --maintenance
 ```
 
-程序在状态锁内检查上游规则草稿，保全原字节/模式并依次更新 `rules.json`、缺省容量、`detour-policy.json` 和 `plugins/console-acp/agent.ts`；不把多个 rename 说成单次原子事务。成功返回 `restartRequired: true` 时恢复原服务启动方式，让新插件和容量生效。成功重入应 `changed: false`，不重复生成规则或备份。刷新服务后核对监听来源，运行本教程 §6 doctor，再做 §3–5 的真实验证。
+仍有活动频限绕行时预览和应用均拒绝，保持现有规则与绕行记录；按原冷却/核实流程恢复后再迁移，不为升级强行撤销绕行。程序在状态锁内检查上游规则草稿，保全原字节/模式并依次更新 `rules.json`、缺省容量、`detour-policy.json` 、`plugins/console-acp/agent.ts` 与首次缺失的 `platform-models.json`；不把多个 rename 说成单次原子事务。成功返回 `restartRequired: true` 时恢复原服务启动方式，让新插件和容量生效。成功重入应 `changed: false`，不重复生成规则或备份。刷新服务后核对监听来源，运行本教程 §6 doctor，再做 §3–5 的真实验证。
 
 如果中断留下 `.session-wiring-transaction.json` 或维护标记，保持服务停止，先恢复原文件：
 

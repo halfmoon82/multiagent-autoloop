@@ -16,7 +16,7 @@ export function resolveDagWorkerContext(config, context) {
   const root = currentRootOf(run, all);
   if (!run || !root || isTerminal(root.status) || root.publish?.cancelRequested || isTerminal(run.status)) throw new Error('DAG 已取消/终结或节点不存在（terminal）');
   if (run.status !== 'claimed' || context.rootRunId !== identity || context.project !== run.project || context.nodeId !== run.nodeId || context.role !== run.role || context.generation !== run.generation || context.attempt !== run.attempt || context.expectedAdvanceId !== run.expectedAdvanceId || context.slot !== run.slot) throw new Error('DAG 派发资料过期（stale）或与已接单节点不符');
-  const expected = path.join(run.project, '.worktrees', `dag-${root.runId}-slot-${run.slot}`);
+  const expected = path.join(root.mirrorPath || run.project, '.worktrees', `dag-${root.runId}-slot-${run.slot}`);
   if (typeof context.worktree !== 'string' || !path.isAbsolute(context.worktree) || realpathSync.native(context.worktree) !== realpathSync.native(expected)) throw new Error('DAG worktree 与控制器分配工作区不符');
   return realpathSync.native(expected);
 }
@@ -102,7 +102,7 @@ export class ConsoleWorkerRequests {
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false };
     this.requests.set(id, entry);
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
-      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession }).then(session => { entry.session = session; return session; });
+      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession, workerScheduling: scheduling }).then(session => { entry.session = session; return session; });
     return entry.promise;
   }
 

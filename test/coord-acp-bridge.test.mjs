@@ -352,6 +352,11 @@ for (const platform of ['codex', 'claude']) {
     assert.equal(spawned[0].cmd, process.execPath);
     assert.deepEqual(spawned[0].args, [`/fixture/${platform}-acp.js`]);
     assert.equal(fakes[1].requests.find(item => item.method === 'session/load').params.cwd, f.project);
+    for (const method of ['session/new', 'session/load']) {
+      const request = fakes[method === 'session/new' ? 0 : 1].requests.find(item => item.method === method);
+      assert.equal(request.params.mcpServers.length, 1, 'scheduling worker keeps its Hub MCP on new/load');
+      assert.equal(request.params.mcpServers[0].env.find(item => item.name === 'AGENT_AUTOLOOP_HOME').value, f.config.root);
+    }
     if (platform === 'codex') {
       const effective = readFileSync(path.join(spawned[0].opts.env.CODEX_HOME, 'config.toml'), 'utf8');
       assert.match(effective, /approval_policy = "on-request"/);
@@ -363,3 +368,19 @@ for (const platform of ['codex', 'claude']) {
     assert.equal(first.model, `${platform}-exact`);
   });
 }
+
+test('read-only primary review detours to a controlled writable fallback after settings save', async t => {
+  const f = fixture(t);
+  const input = f.read();
+  input.sources = { console: {} }; input.rules[0].when.source = 'console';
+  input.agents.observer = { use: 'acp', access: 'read', command: ['/fixture/observer'], worker: 'local', model: 'review-exact' };
+  writeFileSync(f.config.rulesFile, JSON.stringify(input));
+  f.settings.platforms.observer = { light: 'o-light', standard: 'o-standard', heavy: 'o-heavy' };
+  f.settings.roles.review = { primary: 'observer', fallback: 'claude' };
+  await applyPlatformModels(f.config, f.settings, { ...options, dagProjects: [f.project] });
+  const raw = f.read();
+  const rule = raw.rules.find(r => r.when.types.includes(`dag.${path.basename(f.project)}.review.standard`));
+  const fallback = resolveFallback('review', rule.to, { policy: loadPolicy(f.config), cwd: f.project });
+  recordDetour(f.config, { id: 'readonly-primary', blockedAgent: rule.to, fallbackAgent: fallback, evidence: 'fixture quota', ruleNames: [rule.name] });
+  assert.equal(f.read().agents[f.read().rules.find(r => r.name === rule.name).to].use, 'console-acp');
+});

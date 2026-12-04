@@ -11,10 +11,11 @@ test('DAG event uses only the claimed root instance slot and rejects stale or fo
   const project = path.join(root, 'project');
   mkdirSync(path.join(project, '.git'), { recursive: true });
   const store = createRunStore({ directory: path.join(root, 'dag-runs') });
-  const parent = store.createRun({ project, planId: 'plan', planDigest: 'digest', nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS] });
+  const mirror = path.join(root, 'controller-mirror');
+  const parent = store.createRun({ project, mirrorPath: mirror, planId: 'plan', planDigest: 'digest', nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS] });
   const node = store.createNodeRun(parent.runId, { nodeId: 'a', role: 'dev' });
   const claimed = store.claim(node.runId, { slot: 1 });
-  const worktree = path.join(project, '.worktrees', `dag-${parent.runId}-slot-1`);
+  const worktree = path.join(mirror, '.worktrees', `dag-${parent.runId}-slot-1`);
   mkdirSync(path.join(worktree, '.git'), { recursive: true });
   const context = { project, rootRunId: parent.runId, runId: claimed.runId, nodeId: 'a', role: 'dev', generation: claimed.generation, attempt: claimed.attempt, slot: 1, worktree, expectedAdvanceId: claimed.expectedAdvanceId };
   assert.equal(resolveDagWorkerContext({ root }, context), worktree);
