@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, statSync, chmodSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -106,6 +106,51 @@ test('Antigravity ACP selects tiered model through model and thought-level optio
     ['mode', 'default'], ['model', 'gemini-4-neon'], ['thought_level', 'high'],
   ]);
   assert.equal(f.manager.list()[0].reportedModel, 'gemini-4-neon-high');
+});
+
+for (const [fullAccessEnabled, expectedMode] of [[true, 'accept-edits'], [false, 'default']]) test(`Antigravity task tier applies its model and thought level before prompting (full access ${fullAccessEnabled ? 'on' : 'off'})`, async t => {
+  const f = fixture(t);
+  const model = 'gemini-4-neon-high';
+  if (!fullAccessEnabled) {
+    const file = path.join(f.root, 'platform-models.json');
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    settings.fullAccessByPlatform = { antigravity: false };
+    writeFileSync(file, JSON.stringify(settings));
+  }
+  const agy = path.join(f.root, 'agy');
+  writeFileSync(agy, `#!${process.execPath}\nprocess.stdin.resume();\n`);
+  chmodSync(agy, 0o755);
+  const command = [agy, 'acp', '--model', model];
+  f.rules.agents['antigravity-tier-heavy'] = {
+    name: 'Antigravity·heavy', worker: 'local', use: 'console-acp', access: 'edit', command,
+  };
+  f.save();
+  let thoughtLevel = 'xhigh';
+  f.next({ transformResponse(response, request) {
+    if (request?.method === 'session/new') response.result.configOptions = [
+      { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] },
+      { id: 'thought_level', category: 'thought_level', currentValue: 'xhigh', options: [{ value: 'high' }, { value: 'xhigh' }] },
+    ];
+    if (request?.method === 'session/set_config_option') {
+      if (request.params.configId === 'thought_level') thoughtLevel = request.params.value;
+      response.result.configOptions = [
+        { id: 'model', category: 'model', currentValue: request.params.configId === 'model' ? request.params.value : 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] },
+        { id: 'thought_level', category: 'thought_level', currentValue: thoughtLevel, options: [{ value: 'high' }, { value: 'xhigh' }] },
+        ...(request.params.configId === 'mode' ? [{ id: 'mode', category: 'mode', currentValue: request.params.value }] : []),
+      ];
+    }
+  } });
+  const session = await new ConsoleWorkerRequests(f.manager).start(f.config, {
+    requestId: randomUUID(), command, cwd: f.root, prompt: 'controlled task',
+  });
+  await f.done(session);
+  assert.deepEqual(f.spawned[0].args, ['acp'], 'the model marker must not reach agy');
+  const calls = f.fakes[0].requests;
+  assert.deepEqual(calls.filter(request => request.method === 'session/set_config_option').slice(0, 3).map(request => [request.params.configId, request.params.value]), [
+    ['model', 'gemini-4-neon'], ['thought_level', 'high'], ['mode', expectedMode],
+  ]);
+  assert.ok(calls.findIndex(request => request.method === 'session/prompt') > calls.findIndex(request => request.method === 'session/set_config_option' && request.params.configId === 'thought_level'));
+  assert.equal(f.manager.list()[0].reportedModel, model);
 });
 
 test('Antigravity ACP fails closed when the permission-mode change alters the selected thought level', async t => {

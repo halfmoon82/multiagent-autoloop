@@ -374,9 +374,9 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 
 ### 1.8 确认模型分档【用户交互 ④：确认模型分档】
 
-- **Antigravity 后台接入**（仅在已选择时）：此时控制台已在 1.7 启动。打开「管理后台 → 平台与模型」，确认启动命令为 `agy acp`、ACP 握手成功且精确模型清单已读取；失败时先修复，不保存为可用。按下方分档条件选择普通/设计会话平台、模型档位和工作分配后保存。模型 ID 按 ACP 返回的精确名称填写；例如 `gemini-4-neon-high` 表示 ACP 基础模型 `gemini-4-neon` 加 `thought_level=high`。启动 ACP 时不传 `--model`，会话通过 ACP `session/set_config_option` 设置并回读核验 `model` 与 `thought_level`。完全访问默认开启，可在 Antigravity 行关闭；该设置不能覆盖设计会话批准计划前的 `plan` 模式。完成 1.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才表示平台登记与探测通过，不等于真实会话或任务派发已验收。登录状态无法确认时保留「需本人核实登录」，不得报为已就绪。
+- **Antigravity 后台接入**（仅在已选择时）：此时控制台已在 1.7 启动。打开「管理后台 → 平台与模型」，确认 `agy acp` 握手和精确模型清单通过；失败时先修复，不保存为可用。按下方分档条件选择普通/设计会话平台、模型档位和工作分配后保存。档位值是控制台使用的组合标识，不是 ACP 清单原样返回的完整模型名；例如 `gemini-4-neon-high` 表示 ACP 基础模型 `gemini-4-neon` 与 `thought_level=high`。启动 ACP 时不传 `--model`，会话通过 ACP `session/set_config_option` 分别设置并回读核验 `model` 与 `thought_level`。完全访问默认开启，可在 Antigravity 行关闭；该设置不能覆盖设计会话批准计划前的 `plan` 模式。完成 1.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才表示平台登记与探测通过，不等于真实会话或任务派发已验收。登录状态无法确认时保留「需本人核实登录」，不得报为已就绪。
 - **普通会话真机验收**：保存后，在控制台新建一条平台为 Antigravity 的普通会话，发送最小可辨认请求；必须收到预期回复，并在会话详情/状态中核对实际模型（示例 `gemini-4-neon-high`）。若显示 `acp closed`、无回复或实际模型不符，回到 ACP 启动命令、登录态和模型设置修复后重试；不得仅凭后台可选、保存成功或 doctor 通过报告普通会话已接通。2026-12-04 本机已按此步骤创建普通会话，收到预期文本，回读模型为 `gemini-4-neon-high`。
-- **任务派发验收边界**：Hub 任务派发是另一条执行路径。即使后台可配置模型档位和工作分配，也必须单独派发一条受控任务并核对任务实际使用的模型及结果；普通会话真机成功、ACP 握手成功或保存配置均不能替代该验证。当前任务派发档位应用尚未验证通过，不得标记为 Antigravity 任务平台已接通。
+- **Hub 任务派发与验收**：任务档位执行者通过本机 `console-acp` 桥接启动。模型档位标识随已登记执行器传递，在启动 `agy` 前剥除；桥接会通过 ACP 分别设置基础 `model` 与 `thought_level` 并回读核验，完全访问开关对应 ACP `accept-edits` 模式，关闭时使用 `default`。握手、普通会话成功或后台保存均不能代替任务验收：从已分配 Antigravity 的 DAG/Hub 路径派发一条低风险受控任务，确认任务返回预期结果，并在任务执行会话中核对实际模型档位；只有这项真机验证通过，才报告 Antigravity 任务平台已接通。若 ACP 选项或回读不符，桥接会在发送任务提示词前失败。
 
 - **先判断平台数**（你做，不问用户）：
   ```bash
