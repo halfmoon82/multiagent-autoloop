@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isWithin } from './session-permission.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
+import { localConsoleUrl, workerPluginSource } from './console-acp-plugin.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
 import { createRunStore, isTerminal, rootIdentity, currentRootOf } from './dag-run.mjs';
 import { assertNoRuntimeMaintenance } from './runtime-maintenance.mjs';
@@ -21,10 +22,17 @@ export function resolveDagWorkerContext(config, context) {
   return realpathSync.native(expected);
 }
 
-export function localConsoleUrl(value) {
-  const url = new URL(value);
-  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error('console URL must be http://127.0.0.1:<port>');
-  return url.origin;
+export { localConsoleUrl, workerPluginSource };
+
+function workerFullAccess(config, id, command) {
+  const platform = id.replace(/-tier-(?:light|standard|heavy)$/, '');
+  if (platform !== 'antigravity' || path.basename(command[0] || '') !== 'agy') return null;
+  let enabled = true;
+  try {
+    const saved = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'), 'utf8'));
+    enabled = saved.fullAccessByPlatform?.[platform] !== false;
+  } catch { /* Antigravity full access defaults on; ACP readback remains the runtime gate. */ }
+  return { supported: true, enabled, modeId: 'accept-edits', configId: 'mode' };
 }
 
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
@@ -43,14 +51,16 @@ export function resolveWorkerLaunch(config, body) {
   if (!cwd || !existsSync(path.join(cwd, '.git')) || (!inRoot && !registeredProject && !dagWorkspace)) throw new Error('worker cwd must be a Git workspace inside a registered project root or a registered scheduling project');
   const entry = Object.entries(raw.agents || {}).find(([, agent]) => agent.use === 'console-acp' && agent.access === 'edit'
     && Array.isArray(agent.command) && agent.command.length && JSON.stringify(agent.command) === JSON.stringify(body.command)
-    && (agent.model || null) === (body.model || null));
+    && (!body.model || (defaultModelOf(agent) || agent.model || null) === body.model));
   if (!entry) throw new Error('worker command/model is not registered for console-acp edit access');
   const [id, agent] = entry;
   const bridge = agent.command[0] === 'console-session';
   const source = bridge ? agent.command[1] : null;
   if (bridge && (agent.command.length !== 2 || !source || !raw.agents[source] || raw.agents[source].command?.[0] === 'console-session')) throw new Error('调度桥接平台登记缺失或循环');
   const model = bridge ? agent.model || defaultModelOf(raw.agents[source]) : defaultModelOf(agent);
-  return { project: cwd, launch: resolveSessionExecution(config, source || id, source ? raw.agents[source] : agent, { model }) };
+  const launchAgent = source ? raw.agents[source] : agent;
+  return { project: cwd, launch: { ...resolveSessionExecution(config, source || id, launchAgent, { model }),
+    fullAccess: workerFullAccess(config, source || id, launchAgent.command || []) } };
 }
 
 const REPAIR_PREFIX = '你上一条消息的回执读不懂（';
@@ -212,8 +222,4 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
       emit({ session: requestId, cleanupWarning: `Worker cleanup not confirmed: ${error.message}` });
     }
   }
-}
-
-export function workerPluginSource({ node, script, consoleUrl }) {
-  return `// Console ACP worker: permission policy and owner callbacks stay in the console.\nexport default {\n  command: turn => [${JSON.stringify(node)}, ${JSON.stringify(script)}, ${JSON.stringify(localConsoleUrl(consoleUrl))}, JSON.stringify(turn)],\n  read(stdout, code, stderr) {\n    let result = {};\n    for (const line of stdout.trim().split('\\n')) { try { Object.assign(result, JSON.parse(line)); } catch {} }\n    if (code !== null && (code !== 0 || !result.finished || result.error)) return { session: result.session, started: result.started, error: result.error || stderr.slice(-300) || 'Console ACP worker failed' };\n    return result;\n  }\n};\n`;
 }
