@@ -24,8 +24,10 @@ export class ReleaseError extends Error {
 }
 
 const ROOT_FILES = ['README.md', 'LICENSE', 'package.json', 'package-lock.json'];
-const ROOT_DIRS = ['src', 'public', 'scripts', 'examples', 'docs/install'];
-const REQUIRED = ['README.md', 'LICENSE', 'package.json', 'docs/install', 'src', 'public', 'examples'];
+// mobile/src 是服务端运行时依赖（会话/通知/同步模块），mobile/app/www 是 App 网页资源（/mobile/* 静态服务）：
+// 少了它们，装出来的控制台起不来（v1.6.0 发布包即因此不可全新安装）。android 工程与构建产物不入包。
+const ROOT_DIRS = ['src', 'public', 'scripts', 'examples', 'docs/install', 'mobile/src', 'mobile/app/www'];
+const REQUIRED = ['README.md', 'LICENSE', 'package.json', 'docs/install', 'src', 'public', 'examples', 'mobile/src', 'mobile/app/www'];
 
 // 运行状态与依赖：在包含目录内遇到即排除（不是错误）
 const EXCLUDED_SEGMENTS = new Set(['node_modules', '.git', '.worktrees', 'state', 'work']);
@@ -34,8 +36,9 @@ const EXCLUDED_SUFFIX = /\.(db|db-shm|db-wal|sqlite|sqlite3|log|pid)$/i;
 // 密钥文件：遇到即守门失败
 const SECRET_FILE = /(^|\/)(\.env(\..+)?|master\.key|[^/]+\.(pem|key|p12|pfx))$/i;
 const SECRET_FILE_OK = /(^|\/)\.env\.example$/i;
-// 上游内核：包含目录内任何 app/ 路径段（根 app/ 本就不在包含范围内）
+// 上游内核：包含目录内任何 app/ 路径段；唯一例外是 App 网页资源 mobile/app/www（服务端要按 /mobile/* 提供）
 const KERNEL_PATH = /(^|\/)app\//;
+const MOBILE_WEB_PATH = /^mobile\/app\/www\//;
 
 // 规则用字符类书写，保证本文件自身不含会触发规则的字面量
 const CONTENT_RULES = [
@@ -85,7 +88,7 @@ export function scanFiles(files) {
   const hits = [];
   for (const file of files) {
     if (file.st.isSymbolicLink()) { hits.push(`${file.rel}：符号链接`); continue; }
-    if (KERNEL_PATH.test(file.rel)) hits.push(`${file.rel}：上游内核文件`);
+    if (KERNEL_PATH.test(file.rel) && !MOBILE_WEB_PATH.test(file.rel)) hits.push(`${file.rel}：上游内核文件`);
     if (SECRET_FILE.test(file.rel) && !SECRET_FILE_OK.test(file.rel)) hits.push(`${file.rel}：密钥文件`);
     if (!file.st.isFile() || file.st.size > MAX_SCAN_BYTES) continue;
     const buffer = readFileSync(file.abs);
