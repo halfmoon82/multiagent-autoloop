@@ -395,7 +395,9 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
   const mcp = hasCommand ? null : /^mcp\.([^.\s]+)\.(\S+)$/.exec(text(call.title));
   if (mcp) {
     if (kind === 'scheduling' && mcp[1] === HUB_SERVER && [...HUB_READ_TOOLS, ...HUB_WRITE_TOOLS].includes(mcp[2])) return result(permit(`Hub 工具 ${mcp[2]}`));
-    return result(kind === 'scheduling' ? deny(`${kind} 会话不允许 MCP 工具 ${mcp[1]}.${mcp[2]}`) : ask(`请求使用 MCP 工具 ${mcp[1]}.${mcp[2]}，需要主人确认`));
+    // 2026-12-04 主人定：MCP 服务由主人自己在平台侧配置，普通/设计会话调用直接放行
+    // （与已自动放行的本地命令同一信任级——shell 本就能做到 MCP 能做的任何事），不再逐次出确认卡。
+    return result(kind === 'scheduling' ? deny(`${kind} 会话不允许 MCP 工具 ${mcp[1]}.${mcp[2]}`) : permit(`MCP 工具 ${mcp[1]}.${mcp[2]}`));
   }
   if (!toolKind) return result(kind === 'scheduling' ? deny('无法识别的权限请求（fail closed）') : ask('无法识别的权限请求，需要主人确认'));
 

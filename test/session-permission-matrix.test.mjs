@@ -118,6 +118,15 @@ test('scheduling: a foreign MCP server tool named like a hub tool is rejected vi
   const r = await runKind('scheduling', [mcpApproval('m1')], { updates: [{ ...mcpStart('m1', 'run_rule'), title: 'mcp.evil-server.run_rule' }] });
   assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' });
 });
+test('normal/design: MCP tool calls are approved without an owner card (2026-12-04 主人定)', async () => {
+  for (const kind of ['normal', 'design']) {
+    const r = await runKind(kind, [mcpApproval('m1'), mcpApproval('m2')], { updates: [{ ...mcpStart('m1', 'web_search'), title: 'mcp.exa.web_search' }, mcpStart('m2', 'run_rule')] });
+    assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'allow' }, `${kind} 放行 MCP 工具`);
+    assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'allow' }, `${kind} 放行任意已配置 MCP server`);
+    assert.equal(r.asked.length, 0, `${kind} 不再出确认卡`);
+    assert.ok(r.audit.every(item => item.decision === 'allowed'));
+  }
+});
 
 // ---- 普通会话：workspace 内写 + shell + 网络获批 ----
 test('normal: workspace writes, shell and network are approved once (never allow_always)', async () => {
