@@ -174,3 +174,18 @@
 - **R-4（待主人）** S1 阈值为暂定，尚未用主人真实首句回放校准（PRD §7）。
 - **R-5（P3）** 已关闭的原普通会话在归档里没有标注「已升级为设计会话」（#620 已知后续）。
 - **R-6（运行时）** 审阅事件登记、收口巡检 30 分钟静默与询问关闭都是运行时行为，部署后各需一次实测。
+
+## 8. 部署核对（deploy-live，run dagrun-mx8x6c92-2ad93c73 g2a1，2026-12-04）
+
+前置：开放 PR 中无本链节点（#648/#649/#656 属其他事项）；main `5207706` 上 `npm test` 3096 项，3094 通过，0 失败，2 跳过。#660/#662/#663 均已合并，§7.5 R-1 关闭。
+
+| 项 | 结果 |
+|---|---|
+| 控制台进程 | PID 51249，2026-12-04 19:28:15 启动（`node scripts/start.mjs`），监听 127.0.0.1:50761；启动后 main 只合入文档与 `scripts/release.mjs`，`src/`、`public/`、`mobile/` 无改动，本轮不重启 |
+| 线上版本 | `/api/update-check` → current 1.7.0，status up-to-date |
+| 线上源码 | `/app.mjs`、`/index.html`、`/dispatch-prompt.mjs` 与 main `public/` 同名文件 sha256 一致；`/app.mjs` 含 `design:newsession-default-normal` 标记 |
+| 产物页 APK | 产物列表含 `apk/nomoto-2026-12-04-v1.7.0.apk`，下载接口 200、5,362,204 字节，sha256 `0a48b12bf95a1ed3fde65b6fe26da76c50077f76ea79a5c1e6a55deafb5820c8`，与 `.sha256` 文件及 release `app-v1.7.0` 附件摘要一致 |
+
+失败与回滚口径同 `docs/deploy-records/2026-12-04-v1.7.0.md`：回滚到 v1.6.0 后 `launchctl kickstart -k` 重启，App 装回 `app-v1.6.0`；不自动执行。R-2、R-4、R-6 仍待真机或运行时实测，本节点不覆盖。
+
+复核（run dagrun-mx8xcmmn-720f0714 g2a2，2026-12-04）：PID 51249 仍在 127.0.0.1:50761；`/api/update-check` current 1.7.0；`/app.mjs`、`/index.html`、`/dispatch-prompt.mjs` 与 main `5207706` 的 `public/` 摘要一致，标记仍在；APK 本地文件、`.sha256` 与 release `app-v1.7.0` 附件摘要均为 `0a48b12b…5820c8`。干净克隆跑 `npm test`：3096 项，3094 通过，0 失败，2 跳过。在槽位 worktree 内跑会有 8 项因槽位目录位于 `AGENT_AUTOLOOP_HOME` 之下（项目发现按设计排除该目录）报「项目不在已发现列表」，属运行位置问题，与代码无关。
