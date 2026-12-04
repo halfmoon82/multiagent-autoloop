@@ -946,4 +946,11 @@ export function mount(ctx) {
     observer.observe(main, { attributes: true, attributeFilter: ['hidden'] });
   }
   window.addEventListener('online', () => { void load(); });
+  // 定时自动刷新与下拉刷新：总览/规则/轮次/待办四个 Tab 共用一次 load()，只在当前 Tab 是它们之一时响应。
+  window.addEventListener('autoloop:tab-refresh', event => {
+    const detail = event?.detail || {};
+    if (!['core', 'rules', 'rounds', 'todos'].includes(detail.tab)) return;
+    const running = load();
+    if (typeof detail.track === 'function') detail.track(running);
+  });
 }
