@@ -75,6 +75,16 @@ test('aggregateProjectUsage 混合上报：有费用即累加费用，未报轮�
   assert.equal(demo.cumulative.cost, 0.5);
 });
 
+test('aggregateProjectUsage keeps official estimates separate from Hub reported costs', () => {
+  const state = { lines: [], runs: [
+    { id: 1, rule: 'demo 开发', state: 'done', finishedAt: '2026-11-17T02:00:00Z', usage: { input: 100, output: 10, officialCost: { amount: 0.005, currency: 'USD' } } },
+    { id: 2, rule: 'demo 审阅', state: 'done', finishedAt: '2026-11-17T03:00:00Z', usage: { input: 20, output: 2, cost: 0.25 } },
+  ] };
+  const demo = usageOf(aggregateProjectUsage({ state, rules, now: NOW }).projects, 'demo');
+  assert.equal(demo.today.cost, 0.25);
+  assert.equal(demo.today.officialCost, 0.005);
+});
+
 test('aggregateProjectUsage 忽略非数字 usage 字段与未知规则行', () => {
   const state = { lines: [
     { name: 'demo 开发', usage: { input: '999', output: null, cost: 'x' } },

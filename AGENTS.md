@@ -33,6 +33,7 @@
 | `src/session-archive.mjs` | 调度会话写穿存档（console-sessions/）与继续提示词拼装 | ACP 进程恢复、会话业务逻辑 |
 | `src/protected-push.mjs` | 文档级小修直推 main/master 的 git 证据核验（docs/** 与根 Markdown，fail closed） | 权限矩阵裁定、feature 分支推送放行 |
 | `src/models.mjs` | 本机模型标签的只读发现与默认文案 | 模型计费推断、凭证采集 |
+| `src/official-cost.mjs` | Codex 运行日志探针、按 OpenAI Standard API 文本 Token 官价估算并与 Hub 实报字段分离 | 实际 provider 账单、未观测的缓存写入/计费档位推断、Hub 数据写入 |
 | `src/dag-tier.mjs` | DAG 节点成本优先分档（light/standard/heavy）、审阅与敏感节点底线、换打法升档、`platform-models.json` 开关只读与分档规则存在性检查 | 具体模型名、执行者映射（属 Hub 规则）、rules.json 写入 |
 | `src/platform-probe.mjs` | 平台可用性实证探查：可执行文件解析与常见安装位置回退、多源证据链（CLI 状态 / provider 段 / 凭据与 env key 存在性 / ACP 握手与模型清单）、三级判定（verified/broken/unknown）、结果 TTL 缓存 | 凭据采集与登录动作、改写目标平台配置、模型目录发现、规则写入 |
 | `src/platform-models.mjs` | 管理后台「平台与模型」：平台自动发现与可选模型只读发现、三档模型/工作分配/会话档位校验、在状态锁内原子生成分档执行者与规则（含备份）、写 `platform-models.json` 与 `detour-policy.json` defaults、会话启动模型 | 节点分档判定、频限绕行登记、会话沙箱护栏 |

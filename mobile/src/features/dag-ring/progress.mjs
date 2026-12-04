@@ -203,11 +203,12 @@ function countsChips(project, { rules, lines, cards, projectUsage }) {
   // Hub lines 的 totals.usage 是规则累计台账，不能当今日费用。
   const found = array(projectUsage).find(item => projectName(item?.key || item?.project) === projectName(project));
   const cost = typeof found?.today?.cost === 'number' ? `$${found.today.cost.toFixed(2)}` : '未上报';
+  const official = typeof found?.today?.officialCost === 'number' ? ` · 官价估算 $${found.today.officialCost.toFixed(2)}` : '';
   return [
     { id: 'waiting', text: `等待重试 ${activity.waiting}` },
     { id: 'done-today', text: `今日完成 ${activity.doneToday}` },
     { id: 'cards', text: `待您处理 ${cardsHere} 张` },
-    { id: 'cost-today', text: `今日费用 ${cost}` },
+    { id: 'cost-today', text: `今日费用 ${cost}${official}` },
   ];
 }
 

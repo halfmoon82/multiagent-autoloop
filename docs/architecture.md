@@ -72,7 +72,13 @@ Codex / WorkBuddy / Claude Code 等执行平台
 
 - 从 `HOME` 下的 Codex、WorkBuddy 和 Claude 配置只读发现显示标签。
 - `HOME` 缺失时返回通用默认文案，不回退到某个真实用户目录。
-- 只展示发现结果；费用只能使用 Hub 上报，不能按模型名猜测。
+- 模型只展示发现结果；实际费用只信 Hub 上报。另有 Codex 官价探针时，必须标为独立估算，不可混成实际上报费用。
+
+### Codex 官价估算 `src/official-cost.mjs`
+
+- 只读 Codex worker stdout 与对应 rollout session，按完成事件 Token 和实采模型计算 OpenAI Standard API 文本 Token 官价估算。
+- 估算使用独立 `usage.officialCost` 字段，保留 Hub `usage.cost`；仅对精确支持的模型、短上下文、无未知缓存写入期限记录估算。
+- 估算不代表自定义 provider 实际扣费；不包含无法从运行记录核实的工具费用、快速档、区域溢价或其他计费项目，不写回 Hub。
 
 ### 前端 `public/`
 

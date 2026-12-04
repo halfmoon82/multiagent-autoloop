@@ -2,9 +2,10 @@ export const formatNumber = value => new Intl.NumberFormat('zh-CN').format(Numbe
 export const formatTime = value => value ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value)) : '—';
 export const formatDateTime = value => { if (/^\d{4}-\d{2}-\d{2}$/.test(String(value ?? ''))) return String(value); const time = Date.parse(String(value ?? '')); return Number.isFinite(time) ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(time)) : ''; };
 export function formatCost(spending = {}) {
-  if (spending.missingCost === spending.rounds || (!spending.rounds && !spending.cost)) return '未上报';
+  const official = typeof spending.officialCost === 'number' ? ` · 官价估算 $${spending.officialCost.toFixed(2)}` : '';
+  if (spending.missingCost === spending.rounds || (!spending.rounds && !spending.cost)) return `未上报${official}`;
   const missing = spending.missingCost ? `（${spending.missingCost} 轮未报）` : '';
-  return `$${Number(spending.cost || 0).toFixed(2)}${missing}`;
+  return `$${Number(spending.cost || 0).toFixed(2)}${missing}${official}`;
 }
 export function formatState(snapshot) {
   const totals = snapshot.totals || {};
