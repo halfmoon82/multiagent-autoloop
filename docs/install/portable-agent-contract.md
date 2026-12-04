@@ -31,6 +31,7 @@ their own authorization. A successful build or test is not business acceptance.
 - 频限绕行记录原平台/模型、证据和时间；按冷却节奏低成本核实，恢复后回归原选择。频限本身不计入实现失败次数。
 - worker.capacity 是不同对象的总执行容量，缺省安装写入 4，保留已有有效显式值；同一会话顺序处理。控制台可见会话数、规则 parallel、DAG 槽位各自独立，父会话及其内部 worker 不重复计算用户会话数。
 - DAG 创建前，目标项目基础及已启用分档的开发/审阅事件各有唯一接收者，且声明 dag.node.advance 回执出口。缺失或交叉订阅先修复接线。202 表示创建仍在进行，只查询状态，禁止重复创建。
+- Hub 回执的 agent-autoloop 起止围栏必须各自独立占一行；events[].detail 是文字，结构化动作使用 JSON.stringify 后的 JSON 字符串，不能直接放对象。完整 dag.create 构造示例见 docs/install/session-wiring-guide.md；只发送已授权动作，格式修复不得重做业务。
 - GitHub 核对优先使用可用 CLI/API；浏览器宿主不可用不代表网络或权限受限。网络失败不能证明 token 失效；保留原凭据，分别报告网络、认证和许可证据。
 
 ## 证据与交付

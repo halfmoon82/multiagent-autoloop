@@ -108,6 +108,7 @@ export class ConsoleWorkerRequests {
       else throw new Error('resume is only supported for scheduling or receipt repair');
       if (!repair && !resumeSession) throw new Error('resume session is unavailable');
     }
+    if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。';
     const parentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false };
     this.requests.set(id, entry);
@@ -121,7 +122,10 @@ export class ConsoleWorkerRequests {
     if (!entry || entry.cancelled) throw new Error('worker request is unavailable or cancelled');
     if (entry.reply) return { text: entry.reply };
     const current = this.manager.list().find(item => item.id === entry.session?.id);
-    const text = current?.messages?.filter(item => item.role === 'agent').at(-1)?.text;
+    // ACP can concatenate commentary and final chunks without a message boundary.
+    // Restore only the transport fence's line boundary; never rewrite its payload.
+    const text = current?.messages?.filter(item => item.role === 'agent').at(-1)?.text
+      ?.replace(/(\S)([ \t]*```agent-autoloop[ \t]*\r?\n)/g, '$1\n$2');
     if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.hasPendingPermissions || current.pendingPermissions?.length || !text?.trim()) throw new Error('worker ended without a completed text response');
     if (entry.scheduling && entry.root) {
       const dir = path.join(entry.root, 'console-worker-continuations');

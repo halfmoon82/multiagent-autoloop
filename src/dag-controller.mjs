@@ -227,9 +227,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     // 长时等待回执（#455）：窗口未满/依赖未到期时如实报 waiting 并给到期时间——不计失败、到期自动复活；
     // 不要为此报 failed（会烧重试次数），也不要自造 DEV-BLOCKED 之外的词（历史写法会被归一到 waiting）。
     const receiptWait = '"outcome":"waiting","detail":{"dueAt":"<到期时间：ISO 或 YYYY-MM-DD>","reason":"<在等什么、为什么现在做不了>"}';
-    const receiptLine = detail => `{"events":[{"id":"${run.expectedAdvanceId}","type":"dag.node.advance","subject":"dag-${seg(id)}","summary":"一句话结论","detail":{"advanceId":"${run.expectedAdvanceId}","runId":"${run.runId}","nodeId":"${id}","role":"${run.role}","generation":${run.generation},"attempt":${run.attempt},${detail}}}]}`;
+    const receiptLine = detail => JSON.stringify({ events: [{ id: run.expectedAdvanceId, type: "dag.node.advance",
+      subject: `dag-${seg(id)}`, summary: "一句话结论", detail: JSON.stringify({ advanceId: run.expectedAdvanceId,
+        runId: run.runId, nodeId: id, role: run.role, generation: run.generation, attempt: run.attempt, ...JSON.parse(`{${detail}}`) }) }] });
     lines.push(
       `回执（写在最后一条消息的 agent-autoloop 代码块）：结构逐字照抄下方 JSON，尖括号占位符与数字计数必须换成真实值，字段不得省略或改名。达成照第一版；不通过/做不到照第二版${run.role === 'dev' ? '；长时等待（窗口未满/依赖未到期）照第三版' : ''}：`,
+      "起止围栏各自独立占一行；events[].detail 是 JSON 字符串（保持转义），不是直接嵌套对象。",
       receiptLine(receiptOk),
       receiptLine(receiptFail),
       ...(run.role === 'dev' ? [receiptLine(receiptWait)] : []),
