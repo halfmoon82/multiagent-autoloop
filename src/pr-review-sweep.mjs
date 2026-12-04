@@ -49,7 +49,7 @@ export function findCreatedPrs(audit, { now = Date.now(), lookbackMs = LOOKBACK_
     const at = Date.parse(entry.at);
     if (!Number.isFinite(at) || now - at > lookbackMs) continue;
     const parsed = parsePrCreate(entry.command);
-    if (!parsed?.head) continue;
+    if (!parsed) continue; // 缺 --head（或被审计截断）时 head 为 null，由巡检回退到会话当前分支
     found.push({ session: entry.session, project: entry.project ?? null, at: entry.at, head: parsed.head, repo: parsed.repo, base: parsed.base });
   }
   return found;
@@ -69,7 +69,7 @@ export function skipReview(pr) {
  * - wake(sessionId, text)：唤醒作者会话。
  */
 export function createPrReviewSweeper({
-  root, readAudit, lookupPr, postEvent, readRuns, wake, now = () => Date.now(), log = console.log,
+  root, readAudit, lookupPr, resolveBranch = async () => null, postEvent, readRuns, wake, now = () => Date.now(), log = console.log,
 } = {}) {
   if (!root) throw new Error('PR 审阅巡检需要运行目录');
   const stateFile = path.join(root, SWEEP_STATE_FILE);
@@ -82,6 +82,10 @@ export function createPrReviewSweeper({
     try {
       // 1. 登记：作者会话开了 PR → 请求审阅。
       for (const created of findCreatedPrs(await readAudit(), { now: at })) {
+        if (!created.head) {
+          try { created.head = await resolveBranch({ project: created.project }); } catch { created.head = null; }
+          if (!created.head || ['main', 'master'].includes(created.head)) continue;
+        }
         const key = `${created.repo || ''}#${created.head}`;
         if (state.prs[key]?.number) continue;
         let pr;
@@ -115,11 +119,14 @@ export function createPrReviewSweeper({
               detail: JSON.stringify({ pr: number, branch: tracked.branch, repo: tracked.repo, round, reviewRun: run.id }) });
             result.reworked.push(number);
           } else if (run.rule === REWORK_RULE && verdict.kind === 'rework-done') {
-            tracked.round = round + 1;
-            await postEvent(buildReviewRequest({ repo: tracked.repo, pr: number, branch: tracked.branch, headSha: `rework-${run.id}`, session: tracked.session, project: tracked.project, round: tracked.round }));
+            const nextRound = round + 1;
+            await postEvent(buildReviewRequest({ repo: tracked.repo, pr: number, branch: tracked.branch, headSha: `rework-${run.id}`, session: tracked.session, project: tracked.project, round: nextRound }));
+            tracked.round = nextRound; // 投成功后才推进轮次，失败重试不会多算
             result.reworked.push(number);
           }
-          const text = run.rule === REVIEW_RULE ? buildReviewReport({ verdict: reviewRoundsExhausted(round) && verdict.kind === 'changes' ? { ...verdict, kind: 'blocked' } : verdict, pr: number, round }) : null;
+          const text = run.rule === REVIEW_RULE
+            ? buildReviewReport({ verdict: reviewRoundsExhausted(round) && verdict.kind === 'changes' ? { ...verdict, kind: 'blocked' } : verdict, pr: number, round })
+            : (verdict.kind === 'blocked' ? buildReviewReport({ verdict, pr: number, round }) : null);
           if (text && tracked.session) { await wake(tracked.session, text); result.reported.push(number); }
           state.reported[reportKey] = { at, pr: number, verdict: verdict.kind };
         } catch (error) { result.errors.push(`PR #${number}：回传失败：${error.message}`); }

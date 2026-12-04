@@ -20,7 +20,8 @@ test('识别创建 PR：取 --head 分支，兼容 owner:branch、-H、--repo；
   assert.equal(parsePrCreate('git push -u origin fix/x 2>&1 | tail -2; gh pr create --head fix/x --title "x"').head, 'fix/x');
   assert.equal(parsePrCreate('echo "run gh pr create --head fix/x later"'), null, '引号内的提到不算');
   assert.equal(parsePrCreate('git commit -m "gh pr create is next"'), null);
-  assert.equal(parsePrCreate('gh pr create --title "no head"').head, null, '缺 --head 返回 head=null，由巡检跳过');
+  assert.equal(parsePrCreate('gh pr create --title "no head"').head, null, '缺 --head 返回 head=null，由巡检回退当前分支');
+  assert.equal(parsePrCreate('gh pr create --head --title x').head, null, '--head 后面跟的是另一个 flag 不当分支');
   assert.equal(parsePrCreate('gh pr create --head "bad branch;rm -rf"'), null, '分支名含非法字符不接');
   assert.equal(parsePrCreate('gh pr create --head fix/x --repo "not a repo"'), null);
   assert.deepEqual(splitStatements('a && b; c\nd || e'), ['a', 'b', 'c', 'd', 'e']);
@@ -38,7 +39,7 @@ test('只认普通会话放行的 execute 记录，且在回看窗口内；设�
     audit('gh pr create --head fix/old --title t', { at: '2026-12-03T01:00:00Z' }),
     audit('gh pr create --title "no head"'),
   ];
-  assert.deepEqual(findCreatedPrs(rows, { now: T0 }).map(item => item.head), ['fix/a']);
+  assert.deepEqual(findCreatedPrs(rows, { now: T0 }).map(item => item.head), ['fix/a', null]);
 });
 
 test('审阅请求：subject=pr-<号>、type=chain.pr.review，同一 PR 同一提交 ID 相同，换提交换 ID', () => {
@@ -143,7 +144,7 @@ test('登记：查不到 PR、标题带 [skip-review]、投事件失败——都
 test('回传：审阅已合并 → 唤醒作者会话收尾；同一个 run 只回传一次；不是本巡检登记的 PR 不插手', async () => {
   const f = fakeSweeper();
   await f.sweeper.sweep();
-  f.world.runs = [run(900, '审阅'.length ? 'PR独立审阅' : '', 'MERGED: #42'), run(901, 'PR独立审阅', 'MERGED: #99', 99)];
+  f.world.runs = [run(900, 'PR独立审阅', 'MERGED: #42'), run(901, 'PR独立审阅', 'MERGED: #99', 99)];
   const r = await f.sweeper.sweep();
   assert.deepEqual(r.reported, [42]);
   assert.equal(f.woken.length, 1);
@@ -191,4 +192,31 @@ test('巡检不抛：读审计/读 runs/唤醒失败都只记错误；唤醒失�
   const broken = fakeSweeper({ readAudit: async () => { throw new Error('读不到'); } });
   const rb = await broken.sweeper.sweep();
   assert.match(rb.errors.join(), /巡检失败/);
+});
+
+test('缺 --head 的 gh pr create：回退会话项目当前分支登记；取不到或在 main 上则跳过', async () => {
+  const f = fakeSweeper({ resolveBranch: async ({ project }) => (project === '/p' ? 'fix/x' : null) });
+  f.world.audit = [audit('gh pr create --base main --title "t"')];
+  assert.deepEqual((await f.sweeper.sweep()).requested, [42]);
+  const g = fakeSweeper({ resolveBranch: async () => 'main' });
+  g.world.audit = [audit('gh pr create --title t')];
+  assert.deepEqual((await g.sweeper.sweep()).requested, []);
+  const h = fakeSweeper({ resolveBranch: async () => { throw new Error('git 失败'); } });
+  h.world.audit = [audit('gh pr create --title t')];
+  assert.deepEqual((await h.sweeper.sweep()).requested, []);
+});
+
+test('投复审失败不推进轮次；返工被阻塞会叫醒作者', async () => {
+  let fail = true;
+  const f = fakeSweeper({ postEvent: async e => { if (fail && e.id.includes('pr-review') && f.posted.length) throw new Error('中台不可达'); f.posted.push(e); } });
+  await f.sweeper.sweep();
+  f.world.runs = [run(930, 'PR独立审阅', 'VERDICT: CHANGES'), run(931, 'PR返工', 'REWORK-DONE: 1')];
+  await f.sweeper.sweep();
+  fail = false;
+  await f.sweeper.sweep();
+  const reviews = f.posted.filter(e => e.type === 'chain.pr.review');
+  assert.equal(JSON.parse(reviews.at(-1).detail).round, 2, '失败重试后仍是第 2 轮');
+  f.world.runs.push(run(932, 'PR返工', 'REWORK-BLOCKED: 缺权限'));
+  await f.sweeper.sweep();
+  assert.match(f.woken.at(-1).text, /阻塞/);
 });

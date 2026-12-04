@@ -63,10 +63,18 @@ async function lookupPr({ repo, head, project }) {
   return { number: hit.number, title: hit.title, headSha: hit.headRefOid, repo: repo || (match ? match[1] : null) };
 }
 
+// 缺 --head 时回退：会话项目目录当前所在分支。
+async function resolveBranch({ project }) {
+  if (!project || !path.isAbsolute(project)) return null;
+  const { stdout } = await execFileAsync('git', ['-C', project, 'branch', '--show-current'], { timeout: 10000 });
+  return stdout.trim() || null;
+}
+
 const sweeper = createPrReviewSweeper({
   root: config.root,
   readAudit: () => readRecentAudit(path.join(config.root, 'permission-audit.jsonl')),
   lookupPr,
+  resolveBranch,
   postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
   readRuns: async () => (await hubRequest(config, '/v1/state'))?.runs || [],
   wake: (id, text) => consoleFetch(base, `/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: { text } }),

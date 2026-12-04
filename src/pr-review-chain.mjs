@@ -59,7 +59,7 @@ function words(statement) {
 function flagValue(tokens, long, short = null) {
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
-    if (token === long || (short && token === short)) return tokens[i + 1] ?? null;
+    if (token === long || (short && token === short)) { const next = tokens[i + 1] ?? null; return next && !next.startsWith('-') ? next : null; }
     if (token.startsWith(`${long}=`)) return token.slice(long.length + 1);
   }
   return null;
@@ -67,7 +67,7 @@ function flagValue(tokens, long, short = null) {
 
 /**
  * 从一条 shell 命令识别「创建 PR」。返回 { head, repo, base } 或 null。
- * 只认顶层语句里的 `gh pr create`（引号内、heredoc 正文里提到它不算）；
+ * 只认顶层语句里的 `gh pr create`（引号内提到它不算；heredoc 正文未做识别）；
  * --head 取值可带 `owner:branch`，只留分支名；缺 --head 时返回 head=null，由调用方回退当前分支。
  */
 export function parsePrCreate(command) {
