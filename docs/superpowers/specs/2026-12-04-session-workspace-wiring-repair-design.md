@@ -43,6 +43,7 @@ GitHub Epic：[#626](https://github.com/halfmoon82/multiagent-autoloop/issues/62
 - 同轮 GitHub CLI 先报连接 api.github.com 失败，随后 gh auth status 报 token invalid；宿主侧 gh api user 与远端查询成功。因此认证状态在受限环境中未查实，不能据此要求用户重登或替换 token。Git 元数据限制已见于上下文，但不能把模型自述当成已执行过 fetch 的命令证据。
 - 浏览器工具实际报 browser access host unavailable / native pipe startup failed。该错误证明宿主入口不可用，不证明用户禁用了浏览器，也不足以确定 IPC 或网络中的具体根因。
 - 本机已登记 scheduling.message -> 调度会话执行 -> sched.command -> 调度动作执行 -> sched-action。控制台 GET /api/dag-plan 能读出本计划六节点及授权动作；尚未实测受限调度进程能访问该接口，也未创建 DAG。保留现有入口并补端到端验证，不另建调度协议。
+- 止血补查：本机原配置仅有收口扫描、调度消息与调度动作三条规则，无 DAG 开发/审阅接收者。v1.6.0 playbook §1.8 之后只调用 configure-scheduling；该程序不生成 DAG 基础规则。platform-models 的 buildRules 只从已存在的基础规则派生分档规则，doctor scheduling-route 只查 scheduling.message。缺口同时在可执行接入教程、基础规则生成与诊断覆盖，不能归咎于用户未选择模型。
 
 采用：在控制台扩展已有受控 ACP 桥接，为调度生成专用执行者；安装、升级和平台保存共用这套生成与解析逻辑。
 
@@ -111,6 +112,7 @@ Hub 规则的 cwd 仍可承担桥接启动和控制面脚本定位，但不能�
 - 节点 permission-continuation 验证 fetch、独立 worktree 创建与 commit 的 Git 元数据写入。主工作区内受平台保护的 .git 或 worktree 共用 Git 目录需要许可时，必须通过原操作请求和权限卡继续，不重派一轮、不全局解除保护。不得修改不属于当前节点的任意平台内部沙箱。
 - 调度会话读 GET /api/dag-plan?project=<已发现项目的完整路径>&planId=<计划编号>，获取当前 planDigest 和 allowedActions；在既有执行授权满足后，把 {action:'dag.create',project,planId,planDigest,remoteUrl,confirmedActionIds} 放入回执 sched.command 的 detail，由现有 command 执行器调用 POST /api/dag-runs。confirmedActionIds 来自真实读取，不硬编码过期摘要或代选可选高风险动作。
 - 桥接必须保留回执事件解析与 emits 配置；安装迁移保留 sched-action 的绝对 Node/脚本路径及端口接线。读取摘要、回执事件、动作执行、202/创建状态和首节点派发都要有可关联证据；无同名 MCP 工具时仍应使用此正式回执入口。
+- runtime-wiring-migration 还须提供项目级 DAG dev/review 基础规则生成与旧安装补齐，包含精确事件类型、独立审阅角色、实际槽位 cwd、分档、emits 回执与重入去重；历史扫描、新建项目和平台重存走同一入口。按 Hub 通配规则检查重复/交叉订阅，不能重复派发同一节点。playbook 给出首次安装、已有项目补接和新项目接入的完整命令；doctor 及 DAG 创建预检明确识别无接收者或多接收者，不能只查 scheduling.message 或等待模型提醒。节点 #630 实现、#631 教程诊断、#632 包内首次安装到首节点领取的验收分别承担。
 - 网络受限、浏览器宿主不可用、凭据不可达、远端明确认证拒绝、权限回调或许可传递错误分别报告。只有远端明确认证拒绝并排除环境差异后才判认证无效；证据不足标记 unknown。工程恢复先用可用 CLI/API 或受支持入口，不能反复生成“恢复浏览器/重新派发”卡。
 - 浏览器不是 GitHub API 查询和 DAG 派发的前提。仅任务确需网页操作时探测实际宿主、安装或连接入口；宿主不可用时报告具体恢复步骤和缺失条件，不凭空归因为用户权限，也不把其他项目的历史浏览器约束套到本项目。
 

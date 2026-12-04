@@ -101,7 +101,7 @@
       ],
       "complexity": "heavy",
       "contract": {
-        "input": "前三节点交付；PRD AC5、AC6、AC9、AC11；Spec §4.5、§5、§6、§7；已有运行配置、原生或 ACP 旧路由。",
+        "input": "前三节点交付；PRD AC5、AC6、AC9、AC11、AC12；Spec §4.5、§5、§6、§7；已有运行配置、原生或 ACP 旧路由。安装/项目接入生成 dev/review 基础规则及分档路由，升级补缺、槽位 cwd、回执、去重和交叉订阅检查；DAG 创建预检识别无接收者/多接收者，不留下无人接单的 run。",
         "output": "新增 configure-session-runtime CLI 的 dry-run/apply，复用共享接线生成器；已知旧路由可迁移；缺失 worker.capacity 写4，显式有效值保留；备份、状态锁、上游 check、中断恢复和维护窗口完整。",
         "error_behavior": "dry-run 无任何写入；能力不足、自定义冲突、非法容量和活跃任务返回约定错误；多文件中断恢复一致性，保留原暂停状态，不更改凭据，不丢弃旧 run。",
         "acceptance_example": "新装/原生升级/既有桥接/非默认端口夹具通过；重入 changed=false；注入提交中断可恢复；四独立轮次并行第五等待，同一会话串行；旧配置无关字段不变。保留 sched.command emits、sched-action 绝对路径/端口；夹具验证 loopback 真实摘要读取到回执动作、创建受理和 Hub 首节点，202 不重复创建。",
@@ -110,9 +110,13 @@
           "src/configure-session-runtime.mjs",
           "scripts/configure-scheduling.mjs",
           "src/configure-scheduling.mjs",
+          "src/dag-service.mjs",
+          "src/server.mjs",
           "src/console-acp-worker.mjs",
           "src/workbuddy-registration.mjs",
           "test/configure-scheduling.test.mjs",
+          "test/dag-service.test.mjs",
+          "test/server.test.mjs",
           "test/configure-session-runtime.test.mjs",
           "test/worker-capacity-contract.test.mjs",
           "test/install-e2e.test.mjs"
@@ -132,7 +136,7 @@
       ],
       "complexity": "standard",
       "contract": {
-        "input": "统一接线 CLI 的最终接口和前四节点交付；用户再次强调 playbook 不能只设门禁和管验证；PRD AC9-AC11；Spec §4.5、§5 全部要求。",
+        "input": "统一接线 CLI 的最终接口和前四节点交付；用户再次强调 playbook 不能只设门禁和管验证；PRD AC9-AC12；Spec §4.5、§5 全部要求。给出历史/新建项目的 DAG 基础与分档规则接入命令，doctor 检查 dev/review 实际事件接收者，漏基础规则不得全绿。",
         "output": "首次安装与升级均明确给出平台登记、输入来源、依赖安装、预览/应用命令、预期变化、实际服务刷新、具体失败修复和验证；配套技能、doctor 与相关架构段落一致；没有需要 Agent 猜测的关键接线步骤。",
         "error_behavior": "平台未登记、适配器缺失、旧路由残留、目录失效、许可未传达、容量未生效和推送失败均有可执行修复；静态通过不能冒充真实验收；不得用改选 WorkBuddy 绕过。区分网络受限、浏览器宿主不可用、凭据不可达、远端明确认证拒绝和许可传递错误；未知标 unknown，不自动注销/换 token，不继承其他项目浏览器约束。",
         "acceptance_example": "从干净发布包按文档逐步执行，无手工补插件或开发机文件依赖，即生成正确接线；旧安装按升级章节成功迁移；文档命令与程序接口由契约测试核验。包含有效网络/凭据对照、Git 元数据许可、浏览器宿主恢复及真实摘要到 sched.command 的完整操作步骤；GitHub 核对和派发不以浏览器为前提。",
@@ -164,7 +168,7 @@
       "complexity": "heavy",
       "integration_review": true,
       "contract": {
-        "input": "所有实现节点的 PR、测试及打包产物；PRD AC9-AC11；已确认 Spec §4.5、§9 验收矩阵与 §10 发布边界。",
+        "input": "所有实现节点的 PR、测试及打包产物；PRD AC9-AC12；已确认 Spec §4.5、§9 验收矩阵与 §10 发布边界。新旧安装无 DAG 基础规则时仅按教程完成接入，缺规则应明确预检失败，补齐后首节点可领取；新建项目不依赖手工复制开发机规则。",
         "output": "非作者独立审阅、全量与浏览器回归、真实包安装升级验证；报告主备平台实际 cwd、越区允许/拒绝、容量及已配置 App 的证据；回写节点 PR/Issue 和项目台账。验收报告写入 docs/install/acceptance-session-workspace-wiring-repair.md 并提交文档 PR，避免无提交节点被当成 nothing-to-publish 重派。",
         "error_behavior": "P0-P2 回原节点修复并复审；无模型/真机/部署授权时如实记未验收，继续可做的工程项；不得用本节点绕过发布、服务重启或真实配置授权。",
         "acceptance_example": "npm test、npm run test:browser、git diff --check 有本批结果；真实包夹具安装升级通过；各真实项目/平台/App 项逐条有证据或明确未验收；独立审阅 P0-P2 清零后按约定合并。补验主备实际策略、GitHub CLI/API、loopback、Git 元数据许可、真实摘要到 Hub 首节点的单次创建；注入网络/宿主/认证错误验证归因，夹具与真实证据分列。",
