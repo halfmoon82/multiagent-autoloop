@@ -24,6 +24,12 @@ const SESSION_KINDS = ['design', 'normal'];
 const TIER_RE = /^(.+)-tier-(light|standard|heavy)$/;
 const MODEL_RE = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
 const GENERATED_RULE = /·(light|standard|heavy)$/;
+const isLegacyGeneratedTierRule = rule => {
+  const tier = parseTierAgent(rule?.to)?.tier;
+  const types = rule?.when?.types;
+  return Boolean(tier && rule.name?.endsWith(`-${tier}`) && Array.isArray(types) && types.length === 1
+    && new RegExp(`^dag\\..+\\.(dev|review)\\.${tier}$`).test(types[0]));
+};
 const consoleWorkerScript = fileURLToPath(new URL('../scripts/console-acp-worker.mjs', import.meta.url));
 // 需要写权限的工作：开发与调度会话不能落到只读执行者上（审阅可以只读）。
 const WRITE_ROLES = new Set(['dev', 'coord']);
@@ -404,7 +410,7 @@ export function refreshConsoleAcpPlugin(config, { env = process.env } = {}) {
 function buildRules(raw, settings, { dagProjects }) {
   const next = JSON.parse(JSON.stringify(raw));
   for (const id of Object.keys(next.agents)) if (parseTierAgent(id)) delete next.agents[id];
-  next.rules = next.rules.filter(rule => !(GENERATED_RULE.test(rule.name) && parseTierAgent(rule.to)));
+  next.rules = next.rules.filter(rule => !(parseTierAgent(rule.to) && (GENERATED_RULE.test(rule.name) || isLegacyGeneratedTierRule(rule))));
   const coordRules = next.rules.filter(rule => rule.when?.types?.includes('scheduling.message'));
   if (!settings.enabled) {
     for (const rule of coordRules) { const parsed = parseTierAgent(rule.to); if (parsed) rule.to = parsed.platform; }
