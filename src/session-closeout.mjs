@@ -16,14 +16,23 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { defaultGit } from './git-safe.mjs';
 import { LEDGER_RELATIVE_PATH, readLedger } from './fix-ledger.mjs';
 import { detectStall } from './closeout-stall.mjs';
+import { parsePrCreate, splitStatements } from './pr-review-chain.mjs';
 
 const execFileAsync = promisify(execFile);
 
-export const CHECK_WINDOW_MS = 30 * 60 * 1000; // busy→idle 后持续核查的时长；窗口内每轮复查，靠事项去重防重复催
+export const CHECK_WINDOW_MS = 30 * 60 * 1000; // 静默期满后持续核查的时长；窗口内每轮复查，靠事项去重防重复催
+// 静默期：从 agent 最新回复（进入待命，即 idleSince）起满这段时间、期间主人没有新输入，才开始核查与催办（主人 2026-12-04 确认）。
+export const CLOSEOUT_QUIET_MS = 30 * 60 * 1000;
+// 归属证据：控制台权限审计（运行目录下），记有每个会话放行执行过的命令。
+export const AUDIT_FILE = 'permission-audit.jsonl';
+const MAX_AUDIT_BYTES = 8 * 1024 * 1024; // 只读审计文件末尾这么多字节
+const DAG_RUNS_DIR = 'dag-runs';
+const DAG_RUNS_SCAN_LIMIT = 50; // 只看最近修改的这么多份 run 记录
+const ROOT_NODE = '__root__';
 export const MAX_MESSAGE_CHARS = 3800; // 会话消息上限 4000，留余量
 export const STATE_FILE = 'session-closeout-state.json';
 export const NUDGE_FILE = 'session-closeout-nudges.json';
@@ -122,9 +131,11 @@ export function createNudgeStore({ file = null } = {}) {
  * 会话忙闲跟踪（纯函数）：返回 { due, state }。
  * - 第一次见到的会话只记基线，不触发（上线时不追溯催全部旧会话）；
  * - 上次 busy、这次 idle，或两次都 idle 但 updatedAt 变了（两次扫描之间跑完了一轮），记 idleSince=now；
- * - idleSince 起 CHECK_WINDOW_MS 内每轮都列入核查；关闭中/已关闭不查；不在册的会话清出状态。
+ * - 核查窗口是 [idleSince+quietMs, idleSince+quietMs+CHECK_WINDOW_MS]：静默期内不查（主人可能还会回话），窗口内每轮都列入核查；
+ *   静默期内主人发了消息，会话转忙、idleSince 清空，下一次进入待命重新计时；
+ * - 关闭中/已关闭不查；不在册的会话清出状态。
  */
-export function trackSessionTransitions(sessions, state = {}, now = Date.now()) {
+export function trackSessionTransitions(sessions, state = {}, now = Date.now(), { quietMs = CLOSEOUT_QUIET_MS } = {}) {
   const previous = state?.sessions && typeof state.sessions === 'object' ? state.sessions : {};
   const next = {};
   const due = [];
@@ -139,9 +150,166 @@ export function trackSessionTransitions(sessions, state = {}, now = Date.now()) 
     else if (prev.busy || prev.updatedAt !== updatedAt) idleSince = now;
     next[id] = { busy, updatedAt, idleSince };
     if (INACTIVE.has(session.status) || busy || idleSince == null) continue;
-    if (now - idleSince <= CHECK_WINDOW_MS) due.push(session);
+    const elapsed = now - idleSince;
+    if (elapsed >= quietMs && elapsed <= quietMs + CHECK_WINDOW_MS) due.push(session);
   }
   return { due, state: { sessions: next } };
+}
+
+// ---- 归属证据：本会话在权限审计里留下的 git push / gh pr create / git worktree add / checkout -b ----
+const BRANCH_RE = /^[A-Za-z0-9._/-]+$/;
+const SHELL_STOP = /^(?:\||\|\||&|&&|;|\d*>>?.*|<.*)$/; // 管道、重定向之后不再是 git 参数
+
+function shellWords(statement) {
+  const out = [];
+  const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(statement))) out.push(m[1] !== undefined ? m[1].replace(/\\(.)/g, '$1') : (m[2] !== undefined ? m[2] : m[3]));
+  const stop = out.findIndex(token => SHELL_STOP.test(token));
+  return stop >= 0 ? out.slice(0, stop) : out;
+}
+
+const cleanBranch = raw => {
+  const value = String(raw ?? '').replace(/^\+/, '').replace(/^refs\/heads\//, '');
+  return value && value !== 'HEAD' && BRANCH_RE.test(value) ? value : null;
+};
+
+const tryRealpath = target => { try { return realpathSync(target); } catch { return path.resolve(target); } };
+
+/** 一条 git 语句里本会话「留下」的分支与 worktree 路径。dir 是语句执行目录（取不到时为 null，相对路径不记）。 */
+function gitStatementTraces(tokens, dir, owned) {
+  let i = tokens.indexOf('git');
+  if (i < 0) return;
+  i += 1;
+  while (i < tokens.length && tokens[i].startsWith('-')) {
+    if (tokens[i] === '-C') { const next = tokens[i + 1]; dir = next ? (dir ? path.resolve(dir, next) : (path.isAbsolute(next) ? next : null)) : dir; i += 2; continue; }
+    i += tokens[i] === '-c' ? 2 : 1;
+  }
+  const sub = tokens[i];
+  const args = tokens.slice(i + 1);
+  const addBranch = raw => { const branch = cleanBranch(raw); if (branch) owned.branches.add(branch); };
+  if (sub === 'push') {
+    if (args.some(arg => arg === '--delete' || arg === '-d')) return;
+    const positional = [];
+    for (let k = 0; k < args.length; k += 1) {
+      if (['--repo', '-o', '--push-option', '--receive-pack', '--exec'].includes(args[k])) { k += 1; continue; }
+      if (!args[k].startsWith('-')) positional.push(args[k]);
+    }
+    // 第一个是远端，其余是 refspec；没写 refspec（推当前分支）取不到分支名，宁可少记。
+    for (const spec of positional.slice(1)) {
+      const at = spec.indexOf(':');
+      if (at < 0) addBranch(spec);
+      else if (spec.slice(at + 1)) addBranch(spec.slice(at + 1));
+    }
+  } else if (sub === 'worktree' && args[0] === 'add') {
+    const positional = [];
+    for (let k = 1; k < args.length; k += 1) {
+      if (['-b', '-B'].includes(args[k])) { addBranch(args[k + 1]); k += 1; continue; }
+      if (args[k] === '--reason') { k += 1; continue; }
+      if (!args[k].startsWith('-')) positional.push(args[k]);
+    }
+    const target = positional[0];
+    if (target && (path.isAbsolute(target) || dir)) owned.worktrees.add(tryRealpath(dir ? path.resolve(dir, target) : target));
+  } else if (sub === 'checkout' || sub === 'switch') {
+    for (let k = 0; k < args.length; k += 1) if (['-b', '-B', '-c', '-C', '--orphan'].includes(args[k])) addBranch(args[k + 1]);
+  }
+}
+
+/**
+ * 本会话留下的事项归属（纯函数）：从权限审计里该会话已放行执行的命令取分支与 worktree 路径。
+ * 认 git push 的 refspec、gh pr create --head、git worktree add（路径与 -b 分支）、git checkout -b / switch -c。
+ * 命令里 `cd <目录>` 与 `git -C <目录>` 用来解析相对路径；起点是 cwd（会话项目目录）或审计记录的 project。
+ * 返回 { branches:Set, worktrees:Set }；没有任何证据时两者为空（调用方据此不核查仓库级事项）。
+ */
+export function sessionOwnership(audit, sessionId, { cwd = null } = {}) {
+  const owned = { branches: new Set(), worktrees: new Set() };
+  for (const entry of Array.isArray(audit) ? audit : []) {
+    if (!sessionId || entry?.session !== sessionId || entry.decision !== 'allowed' || entry.toolKind !== 'execute') continue;
+    const command = String(entry.command ?? '');
+    if (!command) continue;
+    let dir = cwd || entry.project || null;
+    for (const statement of splitStatements(command)) {
+      const tokens = shellWords(statement);
+      if (tokens[0] === 'cd' && tokens[1]) { dir = dir ? path.resolve(dir, tokens[1]) : (path.isAbsolute(tokens[1]) ? tokens[1] : null); continue; }
+      gitStatementTraces(tokens, dir, owned);
+      const pr = parsePrCreate(statement);
+      if (pr?.head) { const branch = cleanBranch(pr.head); if (branch) owned.branches.add(branch); }
+    }
+  }
+  return owned;
+}
+
+const REPO_KINDS = new Set(['unpushed', 'worktree', 'ledger']);
+
+/**
+ * 只留本会话自己的仓库级事项：未推送、台账按分支归属；worktree 按分支或路径归属。
+ * 其他类型（followup、停摆）本来就按会话归属，原样保留。owned 为 null（证据取不到）时仓库级事项一律不留。
+ */
+export function filterOwnedItems(items, owned) {
+  const branches = owned?.branches instanceof Set ? owned.branches : new Set();
+  const worktrees = owned?.worktrees instanceof Set ? owned.worktrees : new Set();
+  return (Array.isArray(items) ? items : []).filter(item => {
+    if (!REPO_KINDS.has(item?.kind)) return true;
+    if (item.branch && branches.has(item.branch)) return true;
+    return item.kind === 'worktree' && !!item.path && (worktrees.has(item.path) || worktrees.has(tryRealpath(item.path)));
+  });
+}
+
+/** 读权限审计末尾（只看最近的）。文件不存在返回空数组；读失败抛错，由调用方记错误。 */
+export function readAuditTail(file, { maxBytes = MAX_AUDIT_BYTES } = {}) {
+  if (!existsSync(file)) return [];
+  const text = readFileSync(file, 'utf8');
+  const lines = (text.length > maxBytes ? text.slice(text.length - maxBytes) : text).split('\n');
+  if (text.length > maxBytes) lines.shift();
+  return lines.flatMap(line => { try { return line.trim() ? [JSON.parse(line)] : []; } catch { return []; } });
+}
+
+const timeOf = value => { const t = Date.parse(value ?? ''); return Number.isFinite(t) ? t : null; };
+const sameProject = (a, b) => !!a && !!b && (a === b || tryRealpath(a) === tryRealpath(b));
+
+/**
+ * 调度会话派发的 DAG run：读运行目录 dag-runs/ 下最近的根 run 记录，按以下任一条件对应到本会话：
+ * - 记录写明派发会话 id（sessionId / createdBy.sessionId）是本会话；
+ * - 记录没写派发会话 id（现有创建链路都不写），但与会话同项目（realpath 比较），且创建时间落在
+ *   [会话 createdAt, 会话 closedAt（没有则不设上限）] 内。写明别的会话 id 的记录不算。
+ * 会话缺项目或创建时间时只认显式 id。目录读不到、或没有任何记录对应上，返回 null（调用方不核查，宁可少催）。
+ * 第二个参数可传会话对象或会话 id（只传 id 时只认显式 id）。
+ */
+export function readSessionDagRuns(root, sessionOrId) {
+  const session = typeof sessionOrId === 'string' ? { id: sessionOrId } : (sessionOrId || {});
+  const sessionId = session.id || null;
+  const from = timeOf(session.createdAt);
+  const until = timeOf(session.closedAt);
+  const project = session.project || null;
+  const dir = path.join(root, DAG_RUNS_DIR);
+  let names;
+  try {
+    names = readdirSync(dir).filter(name => name.endsWith('.json'))
+      .map(name => { try { return { name, at: statSync(path.join(dir, name)).mtimeMs }; } catch { return null; } })
+      .filter(Boolean).sort((a, b) => b.at - a.at).slice(0, DAG_RUNS_SCAN_LIMIT).map(item => item.name);
+  } catch { return null; }
+  const runs = [];
+  for (const name of names) {
+    try {
+      const raw = JSON.parse(readFileSync(path.join(dir, name), 'utf8'));
+      if (raw?.nodeId !== ROOT_NODE || !raw.runId) continue;
+      const owner = raw.sessionId || raw.createdBy?.sessionId || null;
+      if (owner) {
+        if (sessionId && owner === sessionId) runs.push({ runId: raw.runId, status: raw.status });
+        continue;
+      }
+      const created = timeOf(raw.createdAt);
+      if (from == null || created == null || !sameProject(project, raw.project)) continue;
+      if (created < from || (until != null && created > until)) continue;
+      runs.push({ runId: raw.runId, status: raw.status });
+    } catch { /* 单条损坏不影响其余 */ }
+  }
+  return runs.length ? runs : null;
+}
+
+/** DAG run 全部完成：至少一条且每条根 run 都是 done。 */
+export function dagRunsComplete(runs) {
+  return Array.isArray(runs) && runs.length > 0 && runs.every(run => run?.status === 'done');
 }
 
 async function isGitRepo(git, cwd) {
@@ -205,7 +373,7 @@ export async function checkUnpushedCommits({ cwd, git = defaultGit, mergedPrs = 
     if (!await hasUnpublishedContent({ cwd, git, branch, upstream, remotes })) continue;
     const [head, ...subject] = (await git(cwd, ['log', '-1', '--format=%H %s', branch])).trim().split(' ');
     items.push({
-      kind: 'unpushed', key: `${branch}:${head}`,
+      kind: 'unpushed', key: `${branch}:${head}`, branch,
       evidence: clip(`分支 ${branch} 领先上游 ${ahead} 个提交（${upstream}），最新 ${short(head)} ${subject.join(' ')}`, MAX_EVIDENCE_CHARS),
     });
   }
@@ -233,7 +401,7 @@ export async function checkMergedWorktrees({ cwd, git = defaultGit, mergedPrs = 
     const pr = worktree.branch && byBranch.get(worktree.branch);
     if (!pr) continue;
     const rel = main && worktree.path.startsWith(`${main.path}${path.sep}`) ? path.relative(main.path, worktree.path) : worktree.path;
-    items.push({ kind: 'worktree', key: `${worktree.branch}:${worktree.path}`, evidence: clip(`worktree ${rel}（分支 ${worktree.branch}）已随 PR #${pr.number} 合并，未回收`, MAX_EVIDENCE_CHARS) });
+    items.push({ kind: 'worktree', key: `${worktree.branch}:${worktree.path}`, branch: worktree.branch, path: worktree.path, evidence: clip(`worktree ${rel}（分支 ${worktree.branch}）已随 PR #${pr.number} 合并，未回收`, MAX_EVIDENCE_CHARS) });
   }
   return items;
 }
@@ -299,7 +467,7 @@ export function checkLedgerGaps({ cwd, mergedPrs = [], since = null, entries: re
     if (isLedgerOnlyPr(pr)) continue;
     if (entries.some(entry => ledgerCovers(entry, number))) continue;
     if (pendingLedgerPrFor(number, openPrs)) continue; // 补登 PR 已开、等合并：不再催，合并后仍缺才算
-    items.push({ kind: 'ledger', key: `pr-${number}`, evidence: clip(`PR #${number}「${pr.title ?? ''}」已合并，docs/fix-ledger.jsonl 无对应条目`, MAX_EVIDENCE_CHARS) });
+    items.push({ kind: 'ledger', key: `pr-${number}`, ...(pr.headRefName ? { branch: pr.headRefName } : {}), evidence: clip(`PR #${number}「${pr.title ?? ''}」已合并，docs/fix-ledger.jsonl 无对应条目`, MAX_EVIDENCE_CHARS) });
   }
   return items;
 }
@@ -409,15 +577,24 @@ function writeState(file, state) {
  * - listSessions()：会话列表（控制台 /api/scheduling-sessions 视图：id/status/busy/project/cwd/createdAt/updatedAt）；
  * - sendMessage(id, text)：直达唤醒（控制台 /api/scheduling-sessions/:id/messages）；
  * - postEvent(event)：session.closeout 审计事件与 session.closeout.escalate 升级事件（中台 /v1/events）；
- * - collectItems(session, { errors })：给出欠账事项；默认跑 ①–④ 四项核查，单项出错记入 errors 不影响其他项。
+ * - collectItems(session, { errors })：给出欠账事项；默认跑 ①–④ 四项核查，单项出错记入 errors 不影响其他项；
+ *   普通会话的 ①–③ 只留本会话自己的事项（归属证据见 sessionOwnership），证据取不到时不查仓库级事项；
+ * - readAudit()：权限审计记录（默认读 root/permission-audit.jsonl 末尾）；
+ * - resolveDagRuns(session)：调度会话派发的 DAG 根 run 列表 [{ runId, status }]，查不到返回 null；
+ * - quietMs：静默期（默认 30 分钟），从进入待命起满这段时间才核查。
+ * 核查前按会话类型分流：design 跳过；scheduling 只在它派发的 DAG run 全部完成后核查（查不到对应关系不核查）；
+ * normal 照常核查但只查自己的事项。太监检测同口径分流。
  * root 下落两个文件：忙闲基线 session-closeout-state.json（重启不丢 busy→idle）、
  * 催办计数 session-closeout-nudges.json（同一事项最多催 2 次、之后升级；重启不重催）。
  */
 export function createSessionCloseoutScanner({
   root, listSessions, sendMessage, postEvent, now = () => Date.now(), log = console.log,
   git = defaultGit, listMergedPrs = listMergedPrsWithGh, listOpenPrs = listOpenPrsWithGh, checkDueFollowups = checkFollowups, collectItems = null,
+  readAudit = null, resolveDagRuns = null, quietMs = CLOSEOUT_QUIET_MS,
 } = {}) {
   if (!root) throw new Error('收口巡检需要运行目录');
+  const auditOf = readAudit || (() => readAuditTail(path.join(root, AUDIT_FILE)));
+  const dagRunsOf = resolveDagRuns || (async session => readSessionDagRuns(root, session));
   const nudges = createNudgeStore({ file: path.join(root, NUDGE_FILE) });
   const stateFile = path.join(root, STATE_FILE);
 
@@ -429,7 +606,15 @@ export function createSessionCloseoutScanner({
     };
     let merged = null; // 每个会话只调一次 gh（失败也只调一次，后续各项拿同一个错误）
     const mergedPrs = () => (merged ||= Promise.resolve().then(() => listMergedPrs(cwd)));
-    const repo = await isGitRepo(git, cwd);
+    // 普通会话只查自己留下的事项：先取归属证据；取不到或没有任何证据时不查仓库级事项（宁可少催，不退回整仓库）。
+    let owned = null;
+    const normal = session.kind === 'normal';
+    if (normal) {
+      try { owned = sessionOwnership(auditOf(), session.id, { cwd }); }
+      catch (error) { errors.push(`${session.id}/归属证据：审计日志读取失败：${error.message}`); }
+    }
+    const hasEvidence = !normal || (owned && (owned.branches.size > 0 || owned.worktrees.size > 0));
+    const repo = hasEvidence && await isGitRepo(git, cwd);
     if (repo) {
       const scope = await repoScope({ cwd, git });
       // 判断前先把 origin/main 拉新：本地主检出常落后许多提交，拿旧数据催办或升级会冤枉会话。拉不到的事项标 verified:false，不升级。
@@ -448,7 +633,7 @@ export function createSessionCloseoutScanner({
       }));
     }
     await attempt('followup', () => checkDueFollowups(session));
-    return items;
+    return normal ? filterOwnedItems(items, owned) : items;
   };
   const collect = collectItems || defaultCollect;
 
@@ -458,9 +643,17 @@ export function createSessionCloseoutScanner({
       const at = now();
       nudges.prune(at);
       const listed = await listSessions();
-      const tracked = trackSessionTransitions(listed, readState(stateFile), at);
+      const tracked = trackSessionTransitions(listed, readState(stateFile), at, { quietMs });
       writeState(stateFile, tracked.state);
-      // 太监检测不受 CHECK_WINDOW 限制（「等通知」型停摆要空闲超过 30 分钟才判定）：对所有在册会话单独核查一遍。
+      // 太监检测不受 CHECK_WINDOW 限制（自带 30 分钟静默期）：对所有在册会话单独核查一遍。
+      // 按会话类型分流（收口与太监同口径）：设计会话不查；调度会话只在它派发的 DAG run 全部完成后查。
+      const gate = async session => {
+        const kind = session.kind || 'scheduling';
+        if (kind === 'design') return false;
+        if (kind !== 'scheduling') return true;
+        try { return dagRunsComplete(await dagRunsOf(session)); }
+        catch (error) { result.errors.push(`${session.id}：DAG 对应关系读取失败：${error.message}`); return false; }
+      };
       const dueIds = new Set(tracked.due.map(item => item.id));
       const stallOnly = (Array.isArray(listed) ? listed : []).filter(item => item?.id && !dueIds.has(item.id));
       const stallOf = session => {
@@ -470,6 +663,7 @@ export function createSessionCloseoutScanner({
       for (const session of [...tracked.due, ...stallOnly]) {
         const stall = stallOf(session);
         if (!dueIds.has(session.id) && !stall) continue;
+        if (!await gate(session)) continue;
         result.checked.push(session.id);
         let items = [];
         if (dueIds.has(session.id)) {

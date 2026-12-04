@@ -7,7 +7,7 @@ import {
   bootScreen, reconnectStatusText, createStartupTimeline,
   createPullRefreshGesture, createVersionWatcher, extractMobileAssetVersion, isBundledShell,
   readSessionValue, writeSessionValue, restoreTab, REFRESH_TAB_KEY, REFRESH_VERSION_KEY,
-  reloadAfterReconnect,
+  reloadAfterReconnect, TAB_REFRESH_EVENT, createAutoRefresher,
 } from './shell.mjs';
 import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
 import { createNativeScanSession, nativeScanBridge } from './native-scan.mjs';
@@ -445,12 +445,15 @@ function boot() {
     }
     ptrShow(48, false, true, `正在刷新${label}…`);
     try {
-      // 各页已监听 online 事件重载自身数据；角标走 notify 钩子。整页监听只负责指示与收尾。
-      window.dispatchEvent(new Event('online'));
+      // 下拉只管当前 Tab：派发带 tab 的刷新事件，各页只响应自己的 Tab（不再广播 online 让所有页一起重载）。
+      // 页面通过 detail.track 登记自己的加载，指示器等它们落定（最多 8 秒）再收起，不再固定 600ms 就假装完成。
+      const tracked = [];
+      window.dispatchEvent(new CustomEvent(TAB_REFRESH_EVENT, { detail: { tab: activeTab, source: 'pull', track: p => { tracked.push(Promise.resolve(p)); } } }));
       hooks.notify?.refresh?.();
       hooks.haptic?.success?.();
       window.dispatchEvent(new CustomEvent(REFRESH_EVENT, { detail: { tab: activeTab } }));
-      await new Promise(resolve => setTimeout(resolve, 600));
+      await Promise.race([Promise.allSettled(tracked), new Promise(resolve => setTimeout(resolve, 8000))]);
+      await new Promise(resolve => setTimeout(resolve, 300));
     } finally {
       refreshing = false;
       ptrHide();
@@ -604,7 +607,18 @@ function boot() {
   });
   versionCheck.start();
   void versionCheck.check();
+  // 定时自动刷新当前 Tab（与网页控制台双端一致）：可见、在线、不在输入时按各 Tab 间隔派发；
+  // 下拉刷新是兜底，同一事件、只管当前 Tab。输入中（焦点在输入框/文本域）不刷新，避免打断编辑。
+  const autoRefresher = createAutoRefresher({
+    getTab: () => visiblePage(),
+    isActive: () => state.canShowMain() && !state.needsBind && state.connection === 'online' && stack.depth === 0,
+    isVisible: () => document.visibilityState !== 'hidden',
+    isTyping: () => { const el = document.activeElement; return Boolean(el && el.matches?.('input, textarea, [contenteditable="true"]')); },
+    dispatch: detail => window.dispatchEvent(new CustomEvent(TAB_REFRESH_EVENT, { detail })),
+  });
+  autoRefresher.start();
   const onVersionForeground = () => {
+    autoRefresher.nudge();
     void versionCheck.onForeground();
     // 回前台按开放决策卡 + 未决权限会话重新校准桌面角标；桥不可用（网页版）时钩子静默降级。
     try { void hooks.notify?.refresh?.({ force: true }); } catch { /* 角标校准失败不影响回前台 */ }

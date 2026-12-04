@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   createDesignConfirmState, observeDesign, confirmDesign, requestRevision, isSpokenConfirm, publicDesignConfirm,
   readSessionDesign, createDesignConfirmService, readDesignConfirmState, writeDesignConfirmState, DesignConfirmError,
@@ -399,7 +400,7 @@ test('App 确认卡：需要修改展开输入框，空意见不提交，有意�
 });
 
 test('两端与服务端都带设计交互标记', () => {
-  const read = rel => readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '..', rel), 'utf8');
+  const read = rel => readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', rel), 'utf8');
   for (const rel of ['public/views.mjs', 'mobile/app/www/pages/notify.mjs']) assert.ok(read(rel).includes('design:confirm-by-click'), rel);
   for (const marker of ['design:confirm-by-word', 'design:confirm-digest-invalidate']) assert.ok(read('src/design-confirm.mjs').includes(marker), marker);
 });
