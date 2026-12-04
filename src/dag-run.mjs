@@ -577,6 +577,18 @@ export function createRunStore({ directory } = {}) {
       });
     },
 
+    // producesPr:false 节点没有 PR：登记一条 kind=deploy 的部署证据（幂等，同 run/代际/班次只记一条）。
+    registerDeployEvidence(runId, nodeId, { runId: devRunId, generation, attempt, detail } = {}) {
+      return withRunLock(runId, () => {
+        const run = getRun(runId);
+        const ref = `deploy:${nodeId}:g${generation}a${attempt}`;
+        const existing = (run.prs || []).find(entry => entry.prUrl === ref);
+        if (existing) return existing;
+        const entry = { prUrl: ref, kind: 'deploy', nodeId, state: 'evidence', devRunId, evidence: detail ?? null, registeredAt: iso() };
+        return saveRun({ ...run, prs: [...(run.prs || []), entry] }).prs.find(x => x.prUrl === ref);
+      });
+    },
+
     registerPr(runId, nodeId, prUrl) {
       return withRunLock(runId, () => {
         const run = getRun(runId);
