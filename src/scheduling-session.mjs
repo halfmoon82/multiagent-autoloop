@@ -29,7 +29,7 @@ import { saveSessionAttachments, attachmentPrompt } from './session-attachments.
 const ATTACHMENT_TEXT_LIMIT = 12000;
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
-import { isCloseoutNudge, isCloseoutReport } from './session-closeout.mjs';
+import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete } from './session-closeout.mjs';
 import { originalPromptText } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
 
@@ -331,6 +331,8 @@ function toPublicSession(record) {
     upgrade: record.upgrade ? { score: record.upgrade.score, reason: record.upgrade.reason, status: record.upgrade.status, suggestedAt: record.upgrade.suggestedAt || null,
       chosenAt: record.upgrade.chosenAt || null, by: record.upgrade.by || null, source: record.upgrade.source || null,
       designSessionId: record.upgrade.designSessionId || null, error: record.upgrade.error || null, closePending: record.closeAfterTurn === true } : null,
+    // 「收口已完成，是否关闭本会话」卡（设计稿 ④）：null = 没有卡。
+    closeoutAsk: record.closeoutAsk ? { status: record.closeoutAsk.status, askedAt: record.closeoutAsk.askedAt, chosenAt: record.closeoutAsk.chosenAt || null, error: record.closeoutAsk.error || null } : null,
     // 控制台代发的轮次（决策回写/退回重写）不算主人的排队消息，不展示、不可编辑。
     queuedCount: (record.queue || []).filter(item => !item.system).length,
     queued: (record.queue || []).filter(item => !item.system).map(item => ({ id: item.id, text: item.text, at: item.at })),
@@ -607,6 +609,7 @@ export class SchedulingSessionManager {
   async upgradeSession(id, choice, { by = '主人', source = 'web' } = {}) {
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('会话不存在（已关闭的会话请先在已归档列表继续）', { status: 404 });
+    if (choice === 'closeout-close' || choice === 'closeout-keep') return this.answerCloseoutAsk(record, choice.slice('closeout-'.length));
     if ((record.kind || 'scheduling') !== 'normal' || !record.upgrade) throw new SchedulingSessionError('这个会话没有「建议改开设计会话」卡', { status: 400 });
     if (!['design', 'stay'].includes(choice)) throw new SchedulingSessionError('选项必须是 design（开设计会话）或 stay（留在本会话）', { status: 400 });
     const card = record.upgrade;
@@ -1671,6 +1674,36 @@ ${manifest}`;
     const report = record.closeoutRound === true && isCloseoutReport(text);
     record.closeoutRound = false;
     this.#pushMessage(record, report ? 'closeout' : 'agent', text);
+    // design:closeout-ask-close-card 收口汇报逐项都已收口且没有未完成项：发一张「收口已完成，是否关闭本会话」卡。
+    // 卡待选时不重发、不催（一直不点则一直在）；选保留后，只有下一次收口汇报再次全部完成才会再问。
+    if (report && isCloseoutReportComplete(text) && record.closeoutAsk?.status !== 'pending') {
+      record.closeoutAsk = { status: 'pending', askedAt: this.now().toISOString(), error: null };
+    }
+  }
+
+  // 收口完成卡的点选（网页与 App 经 upgrade 路由的 choice 传入）：close = 关闭会话，keep = 保留。
+  // design:closeout-ask-close-no-auto 关闭只由主人点出来：巡检与汇报本身从不调用 close。
+  // design:closeout-ask-close-keep 选保留：卡收起，同一轮不再问；下一次收口完成才再出卡。
+  // 关闭失败（如会话仍在运行一轮）如实带回原因，卡保持待选。
+  async answerCloseoutAsk(record, choice) {
+    const card = record.closeoutAsk;
+    if (!card) throw new SchedulingSessionError('这个会话没有「收口已完成」卡', { status: 400 });
+    if (card.status !== 'pending') throw new SchedulingSessionError('这张卡已经选过了', { status: 409 });
+    if (choice === 'keep') {
+      Object.assign(card, { status: 'keep', error: null, chosenAt: this.now().toISOString() });
+      record.updatedAt = this.now().toISOString();
+      this.#persist(record);
+      return { origin: toPublicSession(record), session: null, originClosed: false, closePending: false, closeError: null };
+    }
+    try {
+      if (['running', 'initializing'].includes(record.status)) throw new SchedulingSessionError('会话还在运行一轮，暂时不能关闭；这一轮结束后再点关闭', { status: 409 });
+      await this.close(record.id);
+    } catch (error) {
+      card.error = safeMessage(error);
+      throw error;
+    }
+    Object.assign(card, { status: 'close', error: null, chosenAt: this.now().toISOString() });
+    return { origin: toPublicSession(record), session: null, originClosed: true, closePending: false, closeError: null };
   }
 
   #persist(record) {

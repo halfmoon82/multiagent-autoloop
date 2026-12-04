@@ -323,6 +323,28 @@ export function renderUpgradeCard(session) {
   return nodes;
 }
 
+// design:closeout-ask-close-card 收口汇报全部处理完后出的会话内决策卡：关闭会话 / 保留。
+// design:closeout-ask-close-keep 选保留后卡收起，同一轮不再问。design:closeout-ask-close-no-auto 关闭只由主人点出。
+// 关闭失败（如会话仍在运行一轮）如实显示原因，卡保持待选；一直不点则一直在，不催。
+export const CLOSEOUT_ASK_TEXT = Object.freeze({
+  title: '收口已完成，是否关闭本会话',
+  close: '关闭会话', keep: '保留',
+  failed: reason => `没能关闭会话：${reason}。卡片保持待选，你可以稍后再点。`,
+});
+export function renderCloseoutAskCard(session) {
+  const ask = session?.closeoutAsk;
+  if (!ask || ask.status !== 'pending' || ['closing', 'closed'].includes(session.status)) return [];
+  const card = el('div', 'permission-card closeout-ask-card pending');
+  card.dataset.closeoutAsk = 'pending'; card.setAttribute('role', 'alert');
+  card.append(el('strong', 'permission-title', CLOSEOUT_ASK_TEXT.title));
+  const actions = el('div', 'actions');
+  actions.append(button(CLOSEOUT_ASK_TEXT.close, 'session-upgrade', `${session.id}|closeout-close`, 'primary'), button(CLOSEOUT_ASK_TEXT.keep, 'session-upgrade', `${session.id}|closeout-keep`));
+  card.append(actions);
+  const nodes = [card];
+  if (ask.error) nodes.push(el('div', 'decision-banner bad', CLOSEOUT_ASK_TEXT.failed(String(ask.error).replace(/[。.]+$/, ''))));
+  return nodes;
+}
+
 // 右侧会话工作区：单张会话卡（沿用 Codex App 会话布局：转录 + 排队芯片 + 输入框 + 操作）。
 export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [] } = {}) {
   const card = el('article', 'run-card session-card');
@@ -352,6 +374,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   }
   card.append(...renderDecisionCards(session));
   card.append(...renderUpgradeCard(session));
+  card.append(...renderCloseoutAskCard(session));
 
   const closed = ['closing', 'closed'].includes(session.status);
   const log = el('div', 'chat-log');
