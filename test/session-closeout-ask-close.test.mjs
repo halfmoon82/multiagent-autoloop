@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { CLOSEOUT_MARKER, isCloseoutReportComplete } from '../src/session-closeout.mjs';
 import { fakeAcp, waitFor } from './fake-acp.mjs';
@@ -117,4 +118,11 @@ test('网页与 App 的收口完成卡：待选两颗按钮、同文案；已选
   buttons[0].click(); buttons[1].click();
   assert.deepEqual(picks, ['closeout-close', 'closeout-keep']);
   assert.deepEqual(app.closeoutAskNodes({ status: 'keep' }, () => {}), []);
+});
+
+// 设计验证器按文件查 design:<id> 标记：card 在两端视图，keep / no-auto 在 session-closeout.mjs。
+test('设计标记落在验证器要求的文件里', () => {
+  const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
+  for (const rel of ['public/views.mjs', 'mobile/app/www/pages/sessions.mjs']) assert.ok(read(rel).includes('design:closeout-ask-close-card'), rel);
+  for (const id of ['keep', 'no-auto']) assert.ok(read('src/session-closeout.mjs').includes(`design:closeout-ask-close-${id}`), id);
 });
