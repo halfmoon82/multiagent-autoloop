@@ -64,12 +64,13 @@ export function skipReview(pr) {
  * 巡检依赖全部可注入：
  * - readAudit()：审计记录；
  * - lookupPr({ repo, head, project })：按分支查 open PR，返回 { number, title, headSha, repo } 或 null；
+ * - allowedRepos：只登记这些仓库（owner/name）的 PR；「PR独立审阅」规则的工作目录和合并命令绑定单一仓库，别的仓库的 PR 不能交给它；null 表示不限；
  * - postEvent(event)：向 Hub 投事件；
  * - readRuns()：Hub 状态里的 runs；
  * - wake(sessionId, text)：唤醒作者会话。
  */
 export function createPrReviewSweeper({
-  root, readAudit, lookupPr, resolveBranch = async () => null, postEvent, readRuns, wake, now = () => Date.now(), log = console.log,
+  root, readAudit, lookupPr, resolveBranch = async () => null, allowedRepos = null, postEvent, readRuns, wake, now = () => Date.now(), log = console.log,
 } = {}) {
   if (!root) throw new Error('PR 审阅巡检需要运行目录');
   const stateFile = path.join(root, SWEEP_STATE_FILE);
@@ -93,12 +94,15 @@ export function createPrReviewSweeper({
           created.head = state.resolved[created.entryKey];
           if (!created.head) continue;
         }
+        const inScope = repo => !allowedRepos || (repo && allowedRepos.includes(repo));
+        if (created.repo && !inScope(created.repo)) continue;
         const key = `${created.repo || ''}#${created.head}`;
         if (state.prs[key]?.number) continue;
         let pr;
         try { pr = await lookupPr({ repo: created.repo, head: created.head, project: created.project }); }
         catch (error) { result.errors.push(`${created.session}：查 PR 失败：${error.message}`); continue; }
         if (!pr?.number || skipReview(pr)) continue;
+        if (!inScope(pr.repo || created.repo)) continue; // 会话在别的仓库开的 PR：本链不接
         try {
           await postEvent(buildReviewRequest({ repo: pr.repo || created.repo, pr: pr.number, branch: created.head, headSha: pr.headSha, session: created.session, project: created.project, round: 1 }));
         } catch (error) { result.errors.push(`PR #${pr.number}：投审阅请求失败：${error.message}`); continue; }
