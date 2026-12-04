@@ -220,3 +220,16 @@ test('投复审失败不推进轮次；返工被阻塞会叫醒作者', async ()
   await f.sweeper.sweep();
   assert.match(f.woken.at(-1).text, /阻塞/);
 });
+
+test('缺 --head：回退结果按审计条目钉住，分支之后切换也不会把同一条命令误登记成别的 PR', async () => {
+  let branch = 'fix/x';
+  const f = fakeSweeper({ resolveBranch: async () => branch });
+  f.world.audit = [audit('gh pr create --title t', { toolCallId: 'call-1' })];
+  f.world.prs['fix/x'] = null;
+  await f.sweeper.sweep(); // 此时 fix/x 还查不到 PR，分支被钉住
+  branch = 'fix/other';
+  f.world.prs['fix/other'] = { number: 77, title: 'other', headSha: 's', repo: 'o/r' };
+  f.world.prs['fix/x'] = { number: 42, title: 'fix x', headSha: 'sha1', repo: 'o/r' };
+  const r = await f.sweeper.sweep();
+  assert.deepEqual(r.requested, [42], '仍按第一次解析的分支登记，不会登成别人的 #77');
+});

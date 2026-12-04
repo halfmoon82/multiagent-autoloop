@@ -50,7 +50,7 @@ export function findCreatedPrs(audit, { now = Date.now(), lookbackMs = LOOKBACK_
     if (!Number.isFinite(at) || now - at > lookbackMs) continue;
     const parsed = parsePrCreate(entry.command);
     if (!parsed) continue; // 缺 --head（或被审计截断）时 head 为 null，由巡检回退到会话当前分支
-    found.push({ session: entry.session, project: entry.project ?? null, at: entry.at, head: parsed.head, repo: parsed.repo, base: parsed.base });
+    found.push({ entryKey: `${entry.session}:${entry.toolCallId ?? entry.at}`, session: entry.session, project: entry.project ?? null, at: entry.at, head: parsed.head, repo: parsed.repo, base: parsed.base });
   }
   return found;
 }
@@ -77,14 +77,21 @@ export function createPrReviewSweeper({
   async function sweep() {
     const result = { requested: [], reported: [], reworked: [], errors: [] };
     const state = readJson(stateFile, { prs: {}, reported: {} });
-    state.prs ||= {}; state.reported ||= {};
+    state.prs ||= {}; state.reported ||= {}; state.resolved ||= {};
     const at = now();
     try {
       // 1. 登记：作者会话开了 PR → 请求审阅。
       for (const created of findCreatedPrs(await readAudit(), { now: at })) {
         if (!created.head) {
-          try { created.head = await resolveBranch({ project: created.project }); } catch { created.head = null; }
-          if (!created.head || ['main', 'master'].includes(created.head)) continue;
+          // 缺 --head：只在第一次见到这条审计时解析一次并钉住结果（含「跳过」），
+          // 之后分支再切换也不会把同一条命令误认成别的 PR。
+          if (!(created.entryKey in state.resolved)) {
+            let branch = null;
+            try { branch = await resolveBranch({ project: created.project }); } catch { branch = null; }
+            state.resolved[created.entryKey] = branch && !['main', 'master'].includes(branch) ? branch : '';
+          }
+          created.head = state.resolved[created.entryKey];
+          if (!created.head) continue;
         }
         const key = `${created.repo || ''}#${created.head}`;
         if (state.prs[key]?.number) continue;
@@ -135,7 +142,7 @@ export function createPrReviewSweeper({
       result.errors.push(`巡检失败：${error.message}`);
     }
     // 状态只保留最近的条目，防止无界增长。
-    for (const table of ['prs', 'reported']) {
+    for (const table of ['prs', 'reported', 'resolved']) {
       const keys = Object.keys(state[table]);
       if (keys.length > STATE_LIMIT) for (const key of keys.slice(0, keys.length - STATE_LIMIT)) delete state[table][key];
     }
