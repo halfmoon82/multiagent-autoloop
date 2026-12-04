@@ -16,7 +16,9 @@ GitHub Epic：https://github.com/halfmoon82/multiagent-autoloop/issues/626；六
 5. playbook 必须教安装 Agent 如何正确接入，交付真实可用的登记、预览/应用、迁移、服务刷新和具体修复命令；只加门禁和验证不算完成。
 
 开工先复核最新 main、相关在途 PR 和现有模块边界。按六节点依赖派发，不覆盖并行工作。任何实现 worker 先在目标项目创建独立工作区：
-git worktree add .worktrees/<任务名> -b fix/<topic>
+先 git fetch origin main 并记录 FETCH_HEAD 的准确提交 SHA，再单独执行：
+git worktree add .worktrees/<任务名> -b fix/<topic> <已核验的main提交SHA>
+不能默认 origin/main 已更新，也不能从服务所在的旧 release HEAD 直接开实现分支；不切换运行服务的主 checkout。
 所有命令 cwd 和临时文件在项目内，不用 /tmp，不串链，不在运行服务的共享 checkout 开发。
 
 先写 RED 复现再最小实现；复用已有项目、ACP、权限卡和通知链。PR 后安排独立非作者审阅，review-claim 占位/合并，P0-P2 清零且验证绿后按既有授权合并，回写 PR、Issue 与台账。
