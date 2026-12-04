@@ -138,3 +138,11 @@
 - P3 CI 先跑 `npm test` 后装 Chromium，浏览器类单测在 CI 恒跳过（#581 的漏网就是这么来的），建议把安装步骤挪到前面。
 - P3 服务端用户可见的「Autoloop」：`src/hub.mjs` 连不上中台的报错、`src/mem-throttle.mjs` 内存告警标题、`src/scheduling-session.mjs` 调度会话自我介绍，建议统一为 NoMoTo。
 - P3 测试隔离：继承 `AGENT_AUTOLOOP_HOME`、`ANTHROPIC_API_KEY`、`CLAUDE_*` 时有测试失败，测试应自行清理这些变量。
+
+## 部署核对（deploy-live generation 2 attempt 1，2026-12-04，main 218aeb9）
+结论：**线上已是合并后的版本，新 APK 可从产物页下载**。主人 2026-12-04 09:05 授权部署。
+- 前置：开放 PR 为 0；main CI run 47258001847（#603）success。
+- 控制台：上一轮（g1a5）已在 11:23 按 main 218aeb9 重启，监听 127.0.0.1:50761，进程工作目录为主 checkout。本轮未再重启。
+- 网页：线上 `/app.mjs`、`/index.html` 与仓库 `public/` 逐字一致（sha256 相同）；源码含 `design:composer-attach-multi`、`design:brand-name-nomoto`（顶栏 NoMoTo + 原图标）、`design:brand-star-link`（空心星标指向仓库页）。
+- APK：`apk/nomoto-2026-12-04-v1.6.0.apk` 出现在调度会话产物页列表；经产物下载接口取回 200、5353927 字节，sha256 与随附 `.sha256` 一致（68b06439…）。APK 内启动图标 PNG 与仓库 `mobile/app/native/res/mipmap-*/ic_launcher*` 逐个比对一致（mdpi 圆形图标被打包工具去重，其余全部命中）。APK 打包基线 93d182d 之后 `mobile/` 无改动，不需要重新构建。
+- 回滚口径：控制台回到上一版只需在主 checkout 切回前一提交后重启 `npm start`；App 回滚改发上一版 APK（产物页保留 2026-11-28 版本）。不自动重试。
