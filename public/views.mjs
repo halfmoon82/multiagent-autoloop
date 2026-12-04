@@ -49,6 +49,8 @@ export function renderRules(snapshot, rules, models = {}) {
     card.append(top, description, meta, actions); return card;
   });
 }
+// 语音按钮：事件委托由 voice-ui.mjs 统一处理；是否可用在点击时才检查（环境不满足时显示原因，不隐藏）。
+function micButton() { const node = el('button', 'button secondary voice-mic', '🎤'); node.type = 'button'; node.title = '语音输入'; node.setAttribute('aria-label', '语音输入'); return node; }
 function button(text, action, id, style = 'secondary', disabled = false) { const node = el('button', `button ${style}`, text); node.type = 'button'; node.dataset.action = action; node.dataset.id = id; node.disabled = disabled; return node; }
 export function renderRuns(snapshot, rules = []) {
   const runs = snapshot.runs || [];
@@ -446,7 +448,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     const attach = button('＋ 添加附件', 'session-attach', session.id, 'secondary');
     attach.setAttribute('aria-label', '添加附件');
     attach.title = '可一次多选，单个文件不超过 5MB';
-    tools.append(attach, attachmentInput, el('span', 'session-composer-spacer'));
+    tools.append(attach, attachmentInput, micButton(), el('span', 'session-composer-spacer'));
     if (session.busy) {
       const stop = button('打断', 'interrupt-session', session.id, 'danger');
       stop.title = '输入为空：只停止当前轮；有内容：停止并立即发送';
@@ -528,7 +530,7 @@ export function renderCards(snapshot, rules = [], sessions = []) {
       const resolve = button('结案', 'resolve', String(card.id), 'secondary'); box.append(resolve);
       const answer = el('form', 'text-answer'); answer.dataset.action = 'answer-text'; answer.dataset.id = card.id;
       const input = el('textarea'); input.name = 'answer'; input.required = true; input.rows = 1; input.dataset.autogrow = ''; input.placeholder = '输入其他回答，回车发送，Alt/Shift+回车换行'; input.setAttribute('aria-label', `回答 ${card.title}`);
-      const submit = button('发送回答', '', '', 'primary'); submit.type = 'submit'; answer.append(input, submit); box.append(answer);
+      const submit = button('发送回答', '', '', 'primary'); submit.type = 'submit'; answer.append(input, micButton(), submit); box.append(answer);
     } else box.append(el('p', 'row-meta', `已选择：${card.choice ?? card.answer ?? '—'}，等待后续执行。`));
     return box;
   })];

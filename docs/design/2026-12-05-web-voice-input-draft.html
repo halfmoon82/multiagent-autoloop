@@ -1,0 +1,59 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>网页版语音输入设计稿（待确认）</title>
+<style>
+:root{--mut:#68756f;--line:#dde4e0;--ac:#157a65;--soft:#e4f3ee;--bad:#b44141;--warn:#a55b12}
+body{font:14px/1.6 -apple-system,"PingFang SC",sans-serif;max-width:980px;margin:20px auto;padding:0 14px;color:#1d2b26}
+h1{font-size:18px}h2{font-size:15px;border-top:2px solid #c9d1cd;padding-top:12px;margin-top:26px}
+.note{font-size:12px;color:var(--mut);max-width:860px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.st{border:1px dashed #b9c4be;border-radius:10px;padding:8px;background:#fafcfb}.st>i{display:block;font-style:normal;font-size:11px;color:var(--ac);font-weight:700;margin-bottom:6px}
+.comp{border:1px solid var(--line);border-radius:8px;background:#fff;padding:6px}
+.ta{border:1px solid var(--line);border-radius:6px;padding:6px;font-size:13px;color:#9aa6a0;min-height:34px}.ta.v{color:#1d2b26}
+.tools{display:flex;gap:6px;margin-top:6px;align-items:center}.sp{flex:1}
+.bt{border:1px solid var(--line);background:#fff;border-radius:7px;padding:4px 9px;font-size:12px;display:inline-block}
+.pri{background:var(--ac);color:#fff;border-color:var(--ac)}.dis{opacity:.45}
+.mic{width:30px;height:30px;padding:0;text-align:center;line-height:28px;border-radius:50%}
+.mic.rec{background:var(--bad);color:#fff;border-color:var(--bad)}.mic.busy{background:var(--soft);border-color:var(--ac)}.mic.off{opacity:.45;border-style:dashed}
+.rt{font-size:12px;color:var(--bad);margin-left:4px}
+.ban{background:#fff3df;color:#74430e;border:1px solid #edd5ae;border-radius:8px;padding:7px 9px;font-size:12px;margin:6px 0 0}
+.ban.bad{background:#fbeaea;color:#7a2424;border-color:#efc4c4}.ban code{background:#fff;border:1px solid #e3d3b5;border-radius:4px;padding:1px 5px;user-select:all}
+table{border-collapse:collapse;font-size:12px;width:100%}td,th{border:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}th{background:#f0f3f2}
+</style>
+<h1>网页版语音输入设计稿</h1>
+<p class="note">待主人确认。虚线框是同一输入框的不同状态，全部静态展开，不需要点击。只改网页版，App 端不动。</p>
+
+<h2>① 会话输入框：麦克风按钮位置与状态</h2>
+<p class="note">麦克风按钮放在工具行「＋ 添加附件」右侧，与 App 一致。圆形 30px，键盘可聚焦，带 aria-label。会话输入框、新建会话的首轮提示词框、问题回答框都挂同一个按钮。</p>
+<div class="grid">
+<div class="st"><i>A. 空闲</i><div class="comp"><div class="ta">继续指挥这次会话…</div><div class="tools"><span class="bt">＋ 添加附件</span><span class="bt mic" title="语音输入">🎤</span><span class="sp"></span><span class="bt pri">发送</span></div></div></div>
+<div class="st"><i>B. 检查环境中（点击后约 1 秒内）</i><div class="comp"><div class="ta">继续指挥这次会话…</div><div class="tools"><span class="bt">＋ 添加附件</span><span class="bt mic busy">…</span><span class="sp"></span><span class="bt pri">发送</span></div></div></div>
+<div class="st"><i>C. 录音中（再点一次停止）</i><div class="comp"><div class="ta">继续指挥这次会话…</div><div class="tools"><span class="bt">＋ 添加附件</span><span class="bt mic rec">■</span><span class="rt">● 录音中 00:07 / 最长 60 秒</span><span class="sp"></span><span class="bt pri">发送</span></div></div></div>
+<div class="st"><i>D. 转写中</i><div class="comp"><div class="ta">继续指挥这次会话…</div><div class="tools"><span class="bt">＋ 添加附件</span><span class="bt mic busy">…</span><span class="rt" style="color:var(--ac)">转写中…</span><span class="sp"></span><span class="bt pri">发送</span></div></div></div>
+<div class="st"><i>E. 转写完成：文字追加到光标处，可编辑，不自动发送</i><div class="comp"><div class="ta v">现在重点看账单 API 的依赖</div><div class="tools"><span class="bt">＋ 添加附件</span><span class="bt mic">🎤</span><span class="sp"></span><span class="bt pri">发送</span></div></div></div>
+<div class="st"><i>F. 转写结果为空</i><div class="comp"><div class="ta">继续指挥这次会话…</div><div class="tools"><span class="bt">＋ 添加附件</span><span class="bt mic">🎤</span><span class="sp"></span><span class="bt pri">发送</span></div></div><div class="ban">没有识别到内容，请靠近麦克风再试一次。</div></div>
+</div>
+
+<h2>② 点击麦克风时的环境检查与提示</h2>
+<p class="note">每次点击先依次检查：浏览器和连接 → 麦克风硬件与权限 → 服务端转写引擎。任一项不满足就在输入框下方给出提示，键盘输入不受影响，不重复弹窗。提示条可关闭。</p>
+<div class="grid">
+<div class="st"><i>G. 页面不是 HTTPS 也不是 localhost</i><div class="ban bad">浏览器只允许在 HTTPS 或 localhost 页面使用麦克风。请通过 HTTPS 地址访问控制台。</div></div>
+<div class="st"><i>H. 浏览器不支持录音</i><div class="ban bad">当前浏览器不支持录音，请换用最新版 Chrome、Edge、Safari 或 Firefox。</div></div>
+<div class="st"><i>I. 没有检测到麦克风</i><div class="ban bad">没有检测到麦克风。请接入麦克风后再试。</div></div>
+<div class="st"><i>J. 麦克风权限被拒绝</i><div class="ban bad">麦克风权限被拒绝。请点击地址栏左侧的锁形图标，把麦克风改为「允许」，然后重试。</div></div>
+<div class="st"><i>K. 服务端没装转写引擎（接口返回 503）</i><div class="ban">运行控制台的这台电脑没有检测到语音转写工具。请安装任一兼容 whisper 命令行的转写工具（例如 <code>pip install -U openai-whisper</code>，并安装 ffmpeg），或在 config.json 的 <code>whisper.path</code> 指定你已有工具的路径。装好后刷新页面再试。</div></div>
+<div class="st"><i>L. 转写失败、超时或太频繁（502、504、429）</i><div class="ban bad">转写失败，请重试。（429 时显示：请求过于频繁，请稍后再试。）</div></div>
+<div class="st"><i>M. 环境不满足时的按钮</i><div class="comp"><div class="tools"><span class="bt">＋ 添加附件</span><span class="bt mic off" title="语音输入不可用，点击查看原因">🎤</span><span class="sp"></span><span class="bt pri">发送</span></div></div><div class="note">按钮保持可见但变灰，点击显示对应提示。不隐藏，这样用户知道有这个功能和为什么用不了。</div></div>
+</div>
+
+<h2>③ 交互与约定</h2>
+<table>
+<tr><th>项目</th><th>设计</th></tr>
+<tr><td>触发方式</td><td>点击开始，再点击停止。不做按住说话。录音达到 60 秒自动停止并转写。</td></tr>
+<tr><td>发送</td><td>转写结果只进输入框，永不自动发送。</td></tr>
+<tr><td>追加规则</td><td>输入框已有文字时，在光标处插入，必要时补一个空格。</td></tr>
+<tr><td>录音中切走页面或会话</td><td>丢弃本次录音，释放麦克风，不上传。</td></tr>
+<tr><td>环境检查</td><td>新增只读接口 <code>GET /api/speech/status</code>，返回 whisper 是否可用。沿用现有设备鉴权，不新增写操作。结果缓存 60 秒。</td></tr>
+<tr><td>转写接口</td><td>复用现有 <code>POST /api/speech/transcribe</code>，不改协议。</td></tr>
+<tr><td>网页鉴权（已确认方案 A）</td><td>转写接口和状态接口同时接受两种调用方：带有效设备令牌的（App）照旧；没带令牌的（网页）必须通过与其他网页写操作相同的同源校验和 <code>x-console-request</code> 头。音频类型与大小限制不变。网页端共用一个冷却计时（3 秒）。</td></tr>
+<tr><td>转写工具</td><td>不强制某一个工具。沿用现有机制：优先用 config.json 的 <code>whisper.path</code>，其次环境变量 <code>AUTOLOOP_WHISPER_PATH</code>，再其次 PATH 里的 <code>whisper</code>。只要该命令兼容 whisper 命令行参数（输入文件、<code>--model</code>、<code>--output_format txt</code>、<code>--output_dir</code>）即可。本次不改服务端转写逻辑。</td></tr>
+<tr><td>输入法兼容</td><td>回车发送要避开输入法组合态，语音按钮和输入法自带语音不冲突。</td></tr>
+</table>
