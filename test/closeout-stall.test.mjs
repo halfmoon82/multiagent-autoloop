@@ -159,7 +159,8 @@ test('调度会话默认对应关系：别的项目、会话创建前、会话�
   assert.deepEqual(readSessionDagRuns(root, s), [{ runId: 'mine', status: 'queued' }]);
   writeRun(root, realRoot({ runId: 'explicit', project: '/repo/else', createdAt: '2026-12-01T00:00:00.000Z', sessionId: SID, status: 'done' }));
   assert.deepEqual(readSessionDagRuns(root, s).map(run => run.runId).sort(), ['explicit', 'mine'], '记着本会话 id 的根 run 照旧算');
-  assert.equal(readSessionDagRuns(root, { id: SID, kind: 'scheduling' }), null, '会话缺项目或创建时间时只认显式 id');
+  assert.deepEqual(readSessionDagRuns(root, { id: SID, kind: 'scheduling' }).map(run => run.runId), ['explicit'], '会话缺项目或创建时间时只认显式 id');
+  assert.deepEqual(readSessionDagRuns(root, SID).map(run => run.runId), ['explicit'], '只传会话 id 时同样只认显式 id');
   assert.equal(readSessionDagRuns(path.join(root, 'missing'), s), null, '目录读不到返回 null');
 });
 

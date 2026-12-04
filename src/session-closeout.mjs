@@ -264,11 +264,23 @@ export function readAuditTail(file, { maxBytes = MAX_AUDIT_BYTES } = {}) {
   return lines.flatMap(line => { try { return line.trim() ? [JSON.parse(line)] : []; } catch { return []; } });
 }
 
+const timeOf = value => { const t = Date.parse(value ?? ''); return Number.isFinite(t) ? t : null; };
+const sameProject = (a, b) => !!a && !!b && (a === b || tryRealpath(a) === tryRealpath(b));
+
 /**
- * 调度会话派发的 DAG run：读运行目录 dag-runs/ 下最近的根 run 记录，按记录里的派发会话 id（sessionId）对应。
- * 目录读不到、或没有任何记录写明是本会话派发的，返回 null（对应关系查不到，调用方不核查，宁可少催）。
+ * 调度会话派发的 DAG run：读运行目录 dag-runs/ 下最近的根 run 记录，按以下任一条件对应到本会话：
+ * - 记录写明派发会话 id（sessionId / createdBy.sessionId）是本会话；
+ * - 记录没写派发会话 id（现有创建链路都不写），但与会话同项目（realpath 比较），且创建时间落在
+ *   [会话 createdAt, 会话 closedAt（没有则不设上限）] 内。写明别的会话 id 的记录不算。
+ * 会话缺项目或创建时间时只认显式 id。目录读不到、或没有任何记录对应上，返回 null（调用方不核查，宁可少催）。
+ * 第二个参数可传会话对象或会话 id（只传 id 时只认显式 id）。
  */
-export function readSessionDagRuns(root, sessionId) {
+export function readSessionDagRuns(root, sessionOrId) {
+  const session = typeof sessionOrId === 'string' ? { id: sessionOrId } : (sessionOrId || {});
+  const sessionId = session.id || null;
+  const from = timeOf(session.createdAt);
+  const until = timeOf(session.closedAt);
+  const project = session.project || null;
   const dir = path.join(root, DAG_RUNS_DIR);
   let names;
   try {
@@ -281,7 +293,15 @@ export function readSessionDagRuns(root, sessionId) {
     try {
       const raw = JSON.parse(readFileSync(path.join(dir, name), 'utf8'));
       if (raw?.nodeId !== ROOT_NODE || !raw.runId) continue;
-      if (sessionId && (raw.sessionId === sessionId || raw.createdBy?.sessionId === sessionId)) runs.push({ runId: raw.runId, status: raw.status });
+      const owner = raw.sessionId || raw.createdBy?.sessionId || null;
+      if (owner) {
+        if (sessionId && owner === sessionId) runs.push({ runId: raw.runId, status: raw.status });
+        continue;
+      }
+      const created = timeOf(raw.createdAt);
+      if (from == null || created == null || !sameProject(project, raw.project)) continue;
+      if (created < from || (until != null && created > until)) continue;
+      runs.push({ runId: raw.runId, status: raw.status });
     } catch { /* 单条损坏不影响其余 */ }
   }
   return runs.length ? runs : null;
@@ -574,7 +594,7 @@ export function createSessionCloseoutScanner({
 } = {}) {
   if (!root) throw new Error('收口巡检需要运行目录');
   const auditOf = readAudit || (() => readAuditTail(path.join(root, AUDIT_FILE)));
-  const dagRunsOf = resolveDagRuns || (async session => readSessionDagRuns(root, session.id));
+  const dagRunsOf = resolveDagRuns || (async session => readSessionDagRuns(root, session));
   const nudges = createNudgeStore({ file: path.join(root, NUDGE_FILE) });
   const stateFile = path.join(root, STATE_FILE);
 
