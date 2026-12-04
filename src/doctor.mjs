@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbeAsync, readPlatformModels } from './platform-models.mjs';
+import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbeAsync, parseTierAgent, readPlatformModels } from './platform-models.mjs';
 import { discoverModelCatalog } from './model-catalog.mjs';
 
 export const UPSTREAM_URL = 'https://github.com/KKKKhazix/agent-autoloop';
@@ -163,6 +163,12 @@ async function checkSelectedPlatforms(home, options) {
       const commands = Object.entries(agents).filter(([, agent]) => agent?.use === 'command'
         && Array.isArray(agent.command) && path.basename(agent.command[0] || '') === entry.executable);
       if (commands.length === 1) template = { id: commands[0][0] };
+    }
+    if (!template && id === 'antigravity') {
+      const candidates = Object.entries(agents).filter(([agentId, agent]) => !parseTierAgent(agentId)
+        && agent?.use === 'acp'
+        && Array.isArray(agent.command) && path.basename(agent.command[0] || '') === 'agy');
+      if (candidates.length === 1) template = { id: candidates[0][0] };
     }
     if (!template) { checks.push(fail(checkId, `${entry.name} 尚未登记为执行端`, '先在运行规则中登记所选平台')); continue; }
     const executorId = template.id;

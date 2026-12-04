@@ -14,6 +14,25 @@ const cliBin = path.join(root, 'bin'); mkdirSync(cliBin);
 const previousPath = process.env.PATH;
 const previousHome = process.env.HOME;
 for (const name of ['codex', 'claude']) { const file = path.join(cliBin, name); writeFileSync(file, '#!/bin/sh\nexit 0\n'); chmodSync(file, 0o755); }
+const agy = path.join(cliBin, 'agy');
+writeFileSync(agy, `#!${process.execPath}
+if (process.argv.includes('--version')) process.exit(0);
+let buffer = '';
+process.stdin.on('data', chunk => {
+  buffer += chunk;
+  while (buffer.includes('\\n')) {
+    const end = buffer.indexOf('\\n'); const request = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+    const result = request.method === 'initialize'
+      ? { protocolVersion: 1 }
+      : { sessionId: 'probe-session', models: { availableModels: [{ modelId: 'gemini-exact', name: 'Gemini Exact' }] }, configOptions: [
+        { id: 'model', category: 'model', currentValue: 'gemini-exact', options: [{ value: 'gemini-exact', name: 'Gemini Exact' }] },
+        { id: 'mode', category: 'mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }, { value: 'accept-edits', name: 'Accept edits' }, { value: 'plan', name: 'Plan' }] },
+      ] };
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n');
+  }
+});
+setInterval(() => {}, 1000);
+`); chmodSync(agy, 0o755);
 process.env.PATH = `${cliBin}${path.delimiter}/usr/bin:/bin`;
 // 隔离本机真实平台配置（~/.codex provider、~/.claude 凭据、API key），探查结论只由本测试的夹具决定（#501）。
 process.env.HOME = root;
@@ -77,7 +96,12 @@ try {
 
   // 平台 = 宿主程序：Codex 上三个执行者只算一个「Codex」平台；脚本不算平台；读不到清单的 Gemini 改手填
   const platformNames = await page.locator('tr[data-platform] .admin-name').evaluateAll(nodes => nodes.map(n => n.firstChild.textContent.trim()));
-  assert.deepEqual(platformNames.sort(), ['Claude Code', 'Codex', 'Gemini CLI', 'WorkBuddy AI']);
+  assert.deepEqual(platformNames.sort(), ['Antigravity', 'Claude Code', 'Codex', 'Gemini CLI', 'WorkBuddy AI']);
+  const antigravitySwitch = page.getByRole('switch', { name: 'Antigravity完全访问' });
+  assert.equal(await antigravitySwitch.getAttribute('aria-checked'), 'true', 'verified adapter defaults to full access');
+  assert.equal(await page.getByRole('switch', { name: 'Codex完全访问' }).count(), 0, 'unsupported adapters do not expose a toggle');
+  assert.match(await page.locator('tr[data-platform="codex-full"]').textContent(), /不支持可验证的完全访问模式/);
+  await page.getByText('工具权限仍由控制台权限矩阵检查并记录', { exact: false }).waitFor();
   assert.equal(await page.locator('tr[data-platform="codex-full"]').count(), 1, 'Codex 平台以可写的 codex-full 为模板');
   assert.equal(await page.locator('tr[data-platform] .admin-name', { hasText: /留学辅导自愈|Codex 可写调度/ }).count(), 0, '执行者名不当平台显示');
   assert.equal(await page.locator('tr[data-platform="gemini"] input').count(), 3, 'Gemini 读不到模型清单 → 三档手填');
@@ -170,12 +194,14 @@ try {
   assert.equal(saved.rules.find(r => r.when.types?.includes('dag.auto.review.standard')).to, 'workbuddy-tier-standard');
   assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full-tier-heavy');
   assert.ok(readdirSync(root).some(f => /^rules\.json\.bak-.*platform-models$/.test(f)));
+  assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { antigravity: true });
   // 已保存后，没配三档的 Gemini 标「新发现」
   await page.locator('tr[data-platform="gemini"] .pill', { hasText: '新发现' }).waitFor();
   await page.screenshot({ path: path.join(output, 'console-admin.png'), fullPage: true });
 
   // 关闭开关 → 生成物清掉，调度会话回到主平台
   await page.getByRole('switch', { name: '按档位选模型' }).click();
+  await page.getByRole('switch', { name: 'Antigravity完全访问' }).click();
   await page.locator('#admin-preview', { hasText: '分档已关闭' }).waitFor();
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await page.locator('.pill.off', { hasText: '已关闭' }).waitFor();
@@ -183,6 +209,10 @@ try {
   const off = JSON.parse(readFileSync(rulesFile, 'utf8'));
   assert.ok(!Object.keys(off.agents).some(id => /-tier-/.test(id)));
   assert.equal(off.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full');
+  assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { antigravity: false });
+  await page.reload();
+  await page.getByRole('button', { name: '管理后台', exact: true }).click();
+  assert.equal(await page.getByRole('switch', { name: 'Antigravity完全访问' }).getAttribute('aria-checked'), 'false', 'explicit off survives reload');
 
   interactiveBuddy = true;
   await page.reload();

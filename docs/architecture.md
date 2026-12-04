@@ -62,6 +62,13 @@ Codex / WorkBuddy / Claude Code 等执行平台
 - 审计：每次裁定追加到 `<AGENT_AUTOLOOP_HOME>/permission-audit.jsonl`（时间、kind、项目、工具类型、命令、路径、结论、原因），拒绝同时写 stderr。
 - 生命周期：控制台进程持有连接；关闭会话会发送 `session/close` 并终止适配器进程。
 
+### 平台与模型 `src/platform-models.mjs`
+
+- Antigravity 通过本机 `agy acp` 加入平台发现；只解析可执行文件、ACP 握手、模型 ID 和模式元数据，不代替用户登录，也不读取凭据内容。发现结果保持虚拟，管理员保存引用该平台的配置后才写入 `rules.json`。
+- 管理后台按平台保存完全访问设置。只有已验证且明确报告受支持模式的适配器才显示开关；缺省开启，显式关闭保存在 `platform-models.json`。当前 Antigravity 使用 ACP 报告的 `mode=accept-edits`，未验证时保持安全模式。
+- 设置只影响之后新建的普通会话和计划获批后的设计会话。未获批设计会话始终设置并核验 `plan`；完全访问不能覆盖该模式。每个 `session/request_permission` 仍经 `decideByKind` 和权限审计，未知请求 fail closed。不得用 `--dangerously-skip-permissions` 绕过控制台权限处理。
+- 完全访问设置不改变 Hub worker、定时规则或 `rules.json` 中执行者权限。
+
 ### HTTP 服务 `src/server.mjs`
 
 - 拥有：静态资源、`/api/*` 路由、参数校验、本机 Host/Origin 校验和统一错误响应。
