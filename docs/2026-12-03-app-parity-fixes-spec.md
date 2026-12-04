@@ -123,3 +123,18 @@
 - #591 核对：只把第 135 行断言改为 `[data-overview-cost]`，无产品代码改动。本地把同一改动套到 main 上单跑该文件：1/1 通过，确认它能消除唯一的 P2。
 - 9/9 设计面通过，结论不变。
 - 放行条件：#591 合并后重派本节点，复跑 `npm test` 全绿即放行。
+
+## 整合复审（integration-review generation 2 attempt 4，2026-12-04，main 5533378，#591 已合并）
+结论：**放行**。#591（b1c824e）已合并，唯一的 P2 已消除；本轮无 P0–P2。
+- main 自 02a430a 以来的改动：#591 把 `test/mobile-ui-core.browser.test.mjs` 的断言改为 `[data-overview-cost]`；#592 只补修复台账；5533378 只加一篇复盘文档。没有产品代码改动，9 个设计面结论不受影响。
+- `npm test`（`env -i HOME PATH`，本节点文档叠在 main 5533378 上）：2898 项，2896 通过，0 失败，2 跳过，连续两次全绿。第一次跑出现过 1 项失败：同一文件第 121 行等待折叠卡片接线，5 秒超时，当时本机负载约 12；单独跑该文件 3/3 通过，之后两次全量都通过。判为高负载下的偶发超时（P3）。
+- `npm run test:browser`：10 组全部 PASS。
+- 设计 verifier：9 个设计面、25 个交互的 `design:<id>` 标记全部命中，无偏差。
+- `grep -rn "Autoloop" public mobile/app/www`（排除内部标识符）：只剩 `mobile/app/www/shell.mjs:230` 一行代码注释，界面不可见。
+- 9/9 设计面两端与设计稿一致。PRD 成功标准：设计面、原图标与顶栏品牌、public/ 与 mobile/app/www/ 无用户可见 Autoloop、非 6 类操作不弹「待我允许」，都已满足；网页「添加附件」线上版本由 deploy-live 核对。
+
+### 剩余问题清单（全部 P3，不拦合并）
+- P3 `test/mobile-ui-core.browser.test.mjs:121` 折叠卡片接线等待只给 5 秒，本机高负载时偶发超时，建议放宽到默认超时。
+- P3 CI 先跑 `npm test` 后装 Chromium，浏览器类单测在 CI 恒跳过（#581 的漏网就是这么来的），建议把安装步骤挪到前面。
+- P3 服务端用户可见的「Autoloop」：`src/hub.mjs` 连不上中台的报错、`src/mem-throttle.mjs` 内存告警标题、`src/scheduling-session.mjs` 调度会话自我介绍，建议统一为 NoMoTo。
+- P3 测试隔离：继承 `AGENT_AUTOLOOP_HOME`、`ANTHROPIC_API_KEY`、`CLAUDE_*` 时有测试失败，测试应自行清理这些变量。
