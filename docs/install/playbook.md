@@ -101,11 +101,7 @@ CHECK() {
   agy --version
   agy
   ```
-  若安装后终端仍找不到 `agy`，按[官方 troubleshooting](https://antigravity.google/docs/cli/overview)重新打开终端再执行；`agy install` 只配置 PATH/别名，不下载 CLI。随后：
-  1. 打开「管理后台 → 平台与模型」，确认 `agy acp` 握手及精确模型清单通过；失败时先修复，不保存 Antigravity。
-  2. 选择模型档位、工作分配及普通/设计会话平台后保存。完全访问默认开启，可在 Antigravity 行关闭；设计会话计划获批前固定为 `plan`，不受该设置覆盖。
-  3. 完成下方「保存选择」后，在发布包根目录运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才算通过。无法确认登录时保留「需本人核实登录」，不得报为已就绪。
-  ACP 启动不得使用 `--dangerously-skip-permissions`。
+  若安装后终端仍找不到 `agy`，按[官方 troubleshooting](https://antigravity.google/docs/cli/overview)重新打开终端再执行；`agy install` 只配置 PATH/别名，不下载 CLI。控制台接入步骤见 1.8。ACP 启动不得使用 `--dangerously-skip-permissions`。
 - **登录**：由用户在所选 CLI 自带的终端或官方界面完成登录。凭据不进入本仓库配置、命令参数、日志或聊天。若需要浏览器登录，沿用本轮实际已连接的浏览器入口；没有入口时交回用户登录，不改用另一个浏览器。
 - **暂存选择**：先在会话中记录所选平台，不创建或修改运行目录配置。完成 1.4 初始化并核验 1.5 后，再合并保存到已有 `config.json` 的 `selectedPlatforms`；ID 只允许 `codex`、`claude`、`codebuddy`、`antigravity`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
 - **验证**：本机 doctor 为每个所选平台单独报告可执行文件、认证状态、会话适配器和模型清单；Antigravity 检查项为 `selected-platform-antigravity`。未知登录状态写「需本人核实登录」，不能声称已就绪。未选择的平台不阻塞本机安装。
@@ -377,6 +373,8 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
   - `/api/state` 返回 502 → 上游内核没在跑或 `url` 端口不对：用 `"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" status` 看中台是否在线，不在线就 `"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" service install`（或前台 `up`）拉起，再核对 config.json 的 `url`。返回 401/403 → 宿主密钥不对，按 1.5 动作 B 写入正确的值。
 
 ### 1.8 确认模型分档【用户交互 ④：确认模型分档】
+
+- **Antigravity 后台接入**（仅在已选择时）：此时控制台已在 1.7 启动。打开「管理后台 → 平台与模型」，确认 `agy acp` 握手和精确模型清单通过；失败时先修复，不保存为可用。符合下方分档条件时，设置模型档位、工作分配及普通/设计会话平台后保存。完全访问默认开启，可在 Antigravity 行关闭；该设置不能覆盖设计会话批准计划前的 `plan` 模式。完成 1.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才算通过。登录状态无法确认时保留「需本人核实登录」，不得报为已就绪。
 
 - **先判断平台数**（你做，不问用户）：
   ```bash

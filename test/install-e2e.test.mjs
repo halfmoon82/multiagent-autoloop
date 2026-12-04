@@ -29,12 +29,13 @@ test('playbook：先选择七类受支持 CLI，并保存项目 roots 与精确�
   assert.match(PLAYBOOK, /projectRoots/);
   assert.match(PLAYBOOK, /精确模型 ID/);
   assert.match(PLAYBOOK, /不调用模型|不运行模型请求/);
-  assert.match(PLAYBOOK, /完成下方「保存选择」后.*CHECK selected-platform-antigravity/);
+  assert.match(PLAYBOOK, /完成 1\.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`/);
   assert.match(PLAYBOOK, /antigravity: \['--print'\]/);
   assert.match(PLAYBOOK, /const ids = \['codex', 'claude', 'codebuddy', 'antigravity'/);
   const antigravity = PLAYBOOK.match(/- \*\*Antigravity 安装与接入\*\*([\s\S]*?)- \*\*登录\*\*/)?.[1];
   assert.ok(antigravity, 'Antigravity onboarding section exists');
   assert.match(antigravity, /curl -fsSL https:\/\/antigravity\.google\/cli\/install\.sh \| bash[\s\S]*command -v agy[\s\S]*agy --version[\s\S]*^\s+agy$/m);
+  assert.ok(PLAYBOOK.indexOf('### 1.7 启动控制台') < PLAYBOOK.indexOf('确认 `agy acp` 握手'), 'ACP setup follows console startup');
 });
 
 function freshMachine() {
