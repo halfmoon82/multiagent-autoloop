@@ -187,3 +187,5 @@
 | 产物页 APK | 产物列表含 `apk/nomoto-2026-12-04-v1.7.0.apk`，下载接口 200、5,362,204 字节，sha256 `0a48b12bf95a1ed3fde65b6fe26da76c50077f76ea79a5c1e6a55deafb5820c8`，与 `.sha256` 文件及 release `app-v1.7.0` 附件摘要一致 |
 
 失败与回滚口径同 `docs/deploy-records/2026-12-04-v1.7.0.md`：回滚到 v1.6.0 后 `launchctl kickstart -k` 重启，App 装回 `app-v1.6.0`；不自动执行。R-2、R-4、R-6 仍待真机或运行时实测，本节点不覆盖。
+
+复核（run dagrun-mx8xcmmn-720f0714 g2a2，2026-12-04）：PID 51249 仍在 127.0.0.1:50761；`/api/update-check` current 1.7.0；`/app.mjs`、`/index.html`、`/dispatch-prompt.mjs` 与 main `5207706` 的 `public/` 摘要一致，标记仍在；APK 本地文件、`.sha256` 与 release `app-v1.7.0` 附件摘要均为 `0a48b12b…5820c8`。干净克隆跑 `npm test`：3096 项，3094 通过，0 失败，2 跳过。在槽位 worktree 内跑会有 8 项因路径含 `.worktrees`（项目发现会跳过这类目录）报「项目不在已发现列表」，属运行位置问题，与代码无关。
