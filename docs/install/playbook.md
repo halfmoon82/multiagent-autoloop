@@ -3,6 +3,7 @@
 > 读者：用户本地的 Agent（Claude Code、Codex 等）。用户只需对你说一句「读 docs/install/playbook.md，帮我装好」。
 > 你负责全部工程动作；只在本文标注【用户交互】的地方打扰用户。
 > 适用：macOS / Linux，Node.js 24+。不支持 Windows 引导。
+> **会话接线必读**：[正确接入会话与 DAG](session-wiring-guide.md) 定义输入来源、实际工作区绑定、受控执行链、容量及跨区允许后的续接；新装/升级均执行，不能只跑自检。
 
 > **配套技能**：涉及平台身份判定（WorkBuddy 桌面版 / `workbuddy` / `codebuddy` 三者区别）、登录核实、精确模型 ID、账号受限模型、六处配置一致性，或内核升级与服务自启的判断题时，先按 [docs/install/skills/configuring-runtime/SKILL.md](skills/configuring-runtime/SKILL.md) 的口径做决定，再回到本手册执行对应步骤；本手册只保留步骤与命令，不复述技能里的判断规则。
 
@@ -16,7 +17,7 @@
    - **禁止**让用户把凭据贴进聊天；用户主动贴了也不要转写，告诉对方「这段已进聊天记录，请到原平台作废换新，再用 secret-write 写入新值」。
    - 你自己**不读取、不打印**凭据文件内容（不 `cat`、不 `echo`）。验证凭据存在只用本文给出的「只看有没有、不输出值」命令。
    - 你的命令工具通常没有交互终端，不能代用户跑 secret-write：把完整命令给用户，请对方在**自己的终端窗口**执行。
-5. **什么时候问用户。** 只在 [AGENTS.md](../../AGENTS.md) §4 第 3 条列出的六类门禁处提问：设计决策、业务含义、外部授权、凭据、部署目标、不可逆操作。其余（目录选择、端口、依赖安装、配置修复、脚本报错）都由你自己决定并处理，不要把工程选项丢给用户挑。
+5. **什么时候问用户。** 按包内[公开协作契约](portable-agent-contract.md)，只在设计决策、业务含义、外部授权、凭据、部署目标、不可逆操作这些门禁处提问。其余（目录选择、端口、依赖安装、配置修复、脚本报错）都由你自己决定并处理，不要把工程选项丢给用户挑。
 6. **升级口径。** 某步按「失败修复」处理 3 次仍不过，停下，用大白话告诉用户：卡在哪一步、已经试过什么、需要对方做什么（只限上面六类）。不要无限重试。
 
 ### 用户交互预算
@@ -63,7 +64,7 @@ CHECK() {
 
 | 阶段 | 检查项 id |
 | --- | --- |
-| local | `node-version`、`home-layout`、`console-reachable`、`rules-draft`、`scheduling-route`、`selected-platform-*`、`project-root-*`、`project-roots` |
+| local | `node-version`、`home-layout`、`console-reachable`、`rules-draft`、`scheduling-route`、`worker-capacity`、`dag-routes`、`selected-platform-*`、`project-root-*`、`project-roots` |
 | public（在 local 之后追加） | `public-host`、`tunnel-config`、`public-reachable`、`access-blocks-anonymous`、`mobile-api` |
 
 `skip` 不算失败（例如没给设备令牌时 `mobile-api` 为 skip）。`mobile-api` 正常安装时保持 skip，手机绑定改用 2.6 的验证命令确认。
@@ -384,7 +385,7 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const w=r.platforms.filter(p=>p.access!=="read");console.log("可写平台数",w.length,w.map(p=>p.name).join("、"));process.exit(w.length>=2?0:1)'
   ```
   - 退出码 0（≥ 2 个已核实认证且可写平台）→ 走下面的动作。
-  - 退出码 1（平台不足）→ 跳过分档，不打扰用户；未核实认证的平台不能计入可写平台数。
+  - 退出码 1（平台不足）→ 跳过分档，不打扰用户；单平台新装在 1.9 完整迁移时沿用唯一登记平台建立不分档设置、无备用；未核实认证的平台不能计入可写平台数。
 - **动作**：请用户打开 `http://127.0.0.1:50761` →「管理后台」→「平台与模型」。核对每个平台展示的精确模型 ID 和状态；保留用户已有模型字符串。只从已发现目录选择模型，确认轻/标准/重档与工作分配后保存，并把用户确认的精确模型 ID 回填到 `config.json.selectedPlatforms`。
 - **验证**：
   ```bash
@@ -398,21 +399,21 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 
 #### 接通调度会话
 
-先在「管理后台 → 平台与模型」配置调度主平台与档位，并确认对应执行者已登记、接单程序在线。控制面目录必须是当前安装包的绝对目录。执行以下命令预览并安装；程序复用当前选择的执行者，不修改其权限，检查草稿后备份并原子替换规则：
+先在「管理后台 → 平台与模型」配置主备平台与档位，确认执行者登记和接单程序在线。在安装包根目录预览完整接线：
 
 ```bash
-node scripts/configure-scheduling.mjs --root "$AGENT_AUTOLOOP_HOME" --cwd "$(pwd -P)" --dry-run
-node scripts/configure-scheduling.mjs --root "$AGENT_AUTOLOOP_HOME" --cwd "$(pwd -P)"
-"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" check "$AGENT_AUTOLOOP_HOME/rules.json"
-"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" emit scheduling.message --dry-run
-CHECK scheduling-route
+export CONSOLE_DIR="$(pwd -P)"
+export CONSOLE_URL="http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT"
+node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-dir "$CONSOLE_DIR" --console-url "$CONSOLE_URL" --dry-run
 ```
 
-预演须显示匹配的调度规则，再到控制台创建新的调度会话，发送一条最小只读请求，核实产生 run 且回复对应项目。若命令提示执行者不存在，先完成平台与模型设置；若规则暂停，先用上游 `agent-autoloop resume <规则名>` 恢复。预演仅检查静态路由，不证明 worker 在线或实际运行成功。原生 Hub 的启动目录来自规则，目标项目来自事件资料；二者可能不同，执行者须显式核对目标项目路径。
+随后严格执行 [会话与 DAG 接线教程 §2](session-wiring-guide.md#2-执行链必须这样连) 的维护步骤：核实监听来源、私有备份及空闲状态，停止本安装的控制台、Hub、worker 与自启监管，再运行同一入口的 `--maintenance` 应用；按原方式重启服务并核验实际来源。迁移中断时保持停止，按教程执行 `--maintenance --recover`，再预览和应用。不要用旧 `configure-scheduling` 的局部安装替代本步骤。
+
+统一入口安装受控原生桥、调度消息/动作、项目 DAG 开发/审阅及档位消费者，并在容量缺失时持久化默认值 4，保留已有有效配置。继续完成教程 §3–6 的实际项目工作区、允许/拒绝续接、容量与 doctor 验证。不得以提示词“核对目标项目”替代 ACP 和进程的实际绑定；静态路由检查不证明执行成功，也不得恢复用户主动暂停的规则。
 
 - **验证**：`node scripts/doctor.mjs --phase local`，退出码 0、末行 `结果：全部通过`。
 - `scheduling-route` 检查缺少 `scheduling.message` 接收规则时，调度会话未接线，不得报告安装完成。上游 `init` 的试运行规则不包含本控制台的调度规则；规则存在也只证明静态匹配，需另核验是否暂停、执行者、项目工作目录与权限，再通过受控派发验证。
-- 上游规则的 `cwd` 固定，不能把事件里的项目路径当作进程启动目录；也不能为通过检查擅自改变执行者权限。现有安装不覆盖或删除原规则。
+- 原生 Hub 规则的静态 `cwd` 不是用户项目绑定；受控桥必须验证事件项目/节点 worktree 后作为实际会话工作区。不能为通过检查擅自改变执行者权限，现有自定义规则不覆盖或删除。
 - doctor 中出现「需本人核实登录」或「ACP 握手未验证」时，保留为未验收状态，不把它改写成平台可用；ACP `initialize` 仅核验协议适配，不代表认证或模型调用成功。只对用户实际选择的平台逐项检查。
 - **失败修复**：按每个 `✗` 项下的「修复：」处理，回到对应步骤，修好后重跑本步。
 - **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。有自己的域名和 Cloudflare 账号时，可以让我继续做阶段二，开通手机远程管理。」

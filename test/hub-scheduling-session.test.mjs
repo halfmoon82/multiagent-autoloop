@@ -1,6 +1,7 @@
+import { fixtureProject as gitProject } from './session-project-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -27,8 +28,9 @@ const EVENT_WHITELIST = new Set(['id', 'type', 'subject', 'summary', 'detail', '
 const ARCHIVED_ID = 'aaaaaaaa-0000-0000-0000-000000000001';
 
 // 调度会话首轮 prompt 会落一份资料文件（AGENTS.md/契约/快照）；测试需要一个最小项目夹具。
+let projectNumber = 0;
 function fixtureProject() {
-  const dir = mkdtempSync(path.join(tmpdir(), 'sched-proj-'));
+  const dir = gitProject(`sched-proj-${projectNumber++}`);
   writeFileSync(path.join(dir, 'AGENTS.md'), '# 项目规则\n必须 TDD。');
   mkdirSync(path.join(dir, 'docs'), { recursive: true });
   writeFileSync(path.join(dir, 'docs', 'scheduling-contract.md'), '# 契约');
@@ -102,7 +104,7 @@ function archiveHome() {
 }
 
 // 直接落一份 console-sessions 存档与它的 Hub 恢复凭据旁车，模拟重启前已经创建的会话。
-function writeArchivedHubSession(home, { id = ARCHIVED_ID, project = 'owner/demo', text = '重启前', hub } = {}) {
+function writeArchivedHubSession(home, { id = ARCHIVED_ID, project = gitProject('owner/demo'), text = '重启前', hub } = {}) {
   const dir = path.join(home, 'console-sessions');
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({
@@ -395,7 +397,7 @@ test('上下文资料无法写入时不得派发 Hub 事件', async () => {
   assert.equal(client.calls.filter(call => call[0] === 'postEvent').length, 0);
 });
 
-test('首轮存档失败保留投递标记，恢复后不会二次派发', async () => {
+test('工作区存档失败在首轮派发前拒绝，修复后复用投递标记', async () => {
   const home = archiveHome();
   const project = fixtureProject();
   writeFileSync(path.join(home, 'console-sessions'), 'not a directory');
@@ -408,10 +410,15 @@ test('首轮存档失败保留投递标记，恢复后不会二次派发', async
     return result;
   };
   const make = () => newManager(new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: home }, hubClient: client }), { archiveRoot: home });
-  await assert.rejects(make().start({ project, prompt: '验证' }), /存档|保存/);
-  assert.equal(events.size, 1);
+  await assert.rejects(make().start({ project, prompt: '验证' }), /会话工作区/);
+  assert.equal(events.size, 0, '无法保存工作区绑定时不得投递');
   const markers = readdirSync(path.join(home, 'scheduling-delivery')).filter(name => name.startsWith('start-'));
   assert.equal(markers.length, 1);
+  const marker = JSON.parse(readFileSync(path.join(home, 'scheduling-delivery', markers[0]), 'utf8'));
+  unlinkSync(path.join(home, 'console-sessions'));
+  const started = await make().start({ project, prompt: '验证' });
+  assert.equal(started.id, marker.id);
+  assert.equal(events.size, 1);
 });
 
 test('已存档会话的残留首轮标记在关闭后不影响新会话', async () => {
@@ -493,7 +500,7 @@ test('#92 a done run maps to idle and a failed run maps to error at start', asyn
   for (const [state, expected] of [['done', 'idle'], ['failed', 'error']]) {
     const client = fakeHubClient({ state });
     const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
-    const started = await newManager(adapter).start({ project: 'owner/demo', prompt: 'x' });
+    const started = await newManager(adapter).start({ project: gitProject('owner/demo'), prompt: 'x' });
     assert.equal(started.status, expected);
   }
 });
@@ -502,7 +509,7 @@ test('#100 a nothing run lands as idle at start（回复没事可做的规则会
   for (const [state, expectedStatus] of [['nothing', 'idle'], ['done', 'idle'], ['refusal', 'error']]) {
     const client = fakeHubClient({ state });
     const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
-    const started = await newManager(adapter).start({ project: 'owner/demo', prompt: 'x' });
+    const started = await newManager(adapter).start({ project: gitProject('owner/demo'), prompt: 'x' });
     assert.equal(started.status, expectedStatus, `state=${state} 的会话状态应正确落地`);
     assert.equal(started.statusText, ({ idle: '待命', error: '异常' })[expectedStatus], 'statusText 与终态一致，停在待复核即为回归');
   }
@@ -631,7 +638,7 @@ test('#92 restart recovery rebuilds scheduling views from console-sessions + GET
   assert.equal(views.length, 1);
   assert.equal(views[0].status, 'running');
   assert.equal(views[0].hubRunId, 6592, 'runId is derived from GET runs[0].run');
-  assert.equal(views[0].project, 'owner/demo');
+  assert.equal(views[0].project, gitProject('owner/demo'));
   assert.equal(views[0].agent, HUB_SCHEDULING_AGENT_LABEL);
   assert.equal(views[0].hubSubject, `scheduling:${ARCHIVED_ID}`);
   assert.deepEqual(client.calls.filter(call => call[0] === 'readEvent').map(call => call[1]), [7191]);
@@ -711,7 +718,7 @@ test('normal and design sessions keep the existing ACP spawn path', async () => 
   const client = fakeHubClient();
   const adapter = new HubSchedulingSessionAdapter({ hubConfig: HUB_CONFIG, hubClient: client });
   const manager = new SchedulingSessionManager({ cwd: '/x', adapterPath: '/a.js', spawnFn: () => { spawned += 1; return makeProcess(); }, hubScheduling: adapter });
-  const started = await manager.start({ kind: 'normal', project: '/x', prompt: '普通会话' });
+  const started = await manager.start({ kind: 'normal', project: gitProject('normal'), prompt: '普通会话' });
   assert.equal(spawned, 1, 'normal sessions must still use ACP');
   assert.equal(started.sessionId, 'acp-1');
   assert.equal(client.calls.length, 0, 'normal sessions must not touch the Hub scheduling adapter');

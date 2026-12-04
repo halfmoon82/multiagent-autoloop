@@ -190,9 +190,9 @@ try {
   assert.equal(saved.agents['claude-tier-standard'].model, 'claude-sonnet-5-5');
   assert.deepEqual(saved.agents['workbuddy-tier-light'].command, ['/bin/wb.sh', '--acp', '--permission-mode', 'plan', '--model', 'hy3']);
   assert.equal(saved.agents['workbuddy-tier-standard'].access, 'read');
-  assert.equal(saved.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'codex-full-tier-light');
+  assert.equal(saved.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'coord-acp-codex-full-tier-light');
   assert.equal(saved.rules.find(r => r.when.types?.includes('dag.auto.review.standard')).to, 'workbuddy-tier-standard');
-  assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full-tier-heavy');
+  assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'coord-acp-codex-full-tier-heavy');
   assert.ok(readdirSync(root).some(f => /^rules\.json\.bak-.*platform-models$/.test(f)));
   assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { antigravity: true });
   // 已保存后，没配三档的 Gemini 标「新发现」
@@ -208,7 +208,7 @@ try {
   await page.waitForFunction(() => document.querySelector('#admin-save')?.textContent === '保存');
   const off = JSON.parse(readFileSync(rulesFile, 'utf8'));
   assert.ok(!Object.keys(off.agents).some(id => /-tier-/.test(id)));
-  assert.equal(off.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full');
+  assert.equal(off.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'coord-acp-codex-full');
   assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { antigravity: false });
   await page.reload();
   await page.getByRole('button', { name: '管理后台', exact: true }).click();

@@ -2,7 +2,7 @@
 // 依赖全部注入（store/hub/rt/wip/publisher），便于离线测试。
 import { readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
-import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt } from './dag-run.mjs';
+import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
 import { nodeTier } from './dag-tier.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
@@ -169,7 +169,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     try { const s = throttle?.refresh?.(now()); mem = s?.enabled ? { ...s, limit: Math.max(1, Math.min(MAX_SLOTS, Number(s.limit) || MAX_SLOTS)) } : null; }
     catch (error) { mem = null; log(`[dag] 读取内存降级状态失败，按正常处理：${msg(error)}`); }
   };
-  const inflight = root => store.listRuns().filter(r => r.project === root.project && r.planId === root.planId && r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status)).length;
+  const instanceRuns = root => { const all = store.listRuns(); return all.filter(r => belongsToRoot(r, root, all)); };
+  const inflight = root => instanceRuns(root).filter(r => r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status)).length;
   const atLimit = root => Boolean(mem && inflight(root) >= mem.limit);
   const persistThrottle = root => {
     const saved = root.publish?.memThrottle;
@@ -177,8 +178,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (next && JSON.stringify(saved) !== JSON.stringify(next)) store.updateRun(root.runId, { publish: { memThrottle: next } });
   };
   const nodeList = root => (root.nodes || []).filter(node => node.id !== ROOT_NODE);
-  const latest = (root, nodeId, role) => store.listRuns()
-    .filter(r => r.project === root.project && r.planId === root.planId && r.nodeId === nodeId && r.role === role)
+  const latest = (root, nodeId, role) => instanceRuns(root)
+    .filter(r => r.nodeId === nodeId && r.role === role)
     .reduce((best, r) => !best || r.generation > best.generation || (r.generation === best.generation && r.attempt > best.attempt) ? r : best, null);
   // 空 tick 不重写 root：控制器每 15s 跑一轮，若无节点状态变化仍落盘会让 updatedAt 空转，
   // 使 /api/dag-runs 的「updatedAt 变化即失效」缓存永远命中不了。只在 publish 内容变化时写。
@@ -801,7 +802,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       const live = ['dev', 'review'].map(role => latest(root, id, role)).filter(r => r && !isTerminal(r.status));
       if (!live.length && await releaseNodeSlot(root, st, id)) n.state = n.state === 'accepted' ? 'accepted' : 'cancelled';
     }
-    const left = store.listRuns().some(r => r.project === root.project && r.runId !== root.runId && r.slot != null && !isTerminal(r.status));
+    const left = instanceRuns(root).some(r => r.runId !== root.runId && r.slot != null && !isTerminal(r.status));
     if (!left && Object.values(st.nodes).every(n => n.slot == null)) store.finishRoot(root.runId, 'cancelled');
   }
 
