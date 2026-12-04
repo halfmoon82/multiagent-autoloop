@@ -14,6 +14,9 @@ GitHub Epic：https://github.com/halfmoon82/multiagent-autoloop/issues/626；六
 3. 跨区写入先出原有会话允许卡；允许真正继续原操作一次，拒绝不写；父会话、Web/App 状态与已配置推送闭环。
 4. 安装升级显式配置 worker.capacity，缺失默认4，已有有效显式值保留；区分总容量与同会话串行。
 5. playbook 必须教安装 Agent 如何正确接入，交付真实可用的登记、预览/应用、迁移、服务刷新和具体修复命令；只加门禁和验证不算完成。
+6. 本轮已补充 PRD AC9-AC11 / Spec §4.5：验证有效网络、Git 元数据写入和正式 DAG 回执入口；区分宿主不可用、网络受限与认证拒绝，不能仅凭受限环境中的 gh auth status 报错要求换 token。
+
+创建 DAG 走现有正式入口：先 GET /api/dag-plan（project 参数用已发现项目的完整路径）读真实 planDigest/allowedActions；满足既有会话执行授权后，在回执 events 中发 sched.command，detail 携带 {action:'dag.create',project,planId,planDigest,remoteUrl,confirmedActionIds}，由 sched-action 执行。202 为已受理，只读 creations/run 进度，不重复提交。没有同名 MCP 工具不等于没有派发入口；不可访问本机接口时先诊断有效网络和接线，禁止猜摘要。浏览器不是这条链的前提。
 
 开工先复核最新 main、相关在途 PR 和现有模块边界。按六节点依赖派发，不覆盖并行工作。任何实现 worker 先在目标项目创建独立工作区：
 先 git fetch origin main 并记录 FETCH_HEAD 的准确提交 SHA，再单独执行：
