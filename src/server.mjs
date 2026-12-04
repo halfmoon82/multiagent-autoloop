@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
 import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
 import { ArchiveError, resumeArchivedSession } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
@@ -952,7 +952,11 @@ export function createConsoleServer(config, schedulingSessions) {
   });
   server.on('listening', () => {
     const address = server.address();
-    if (address && typeof address === 'object') config.port = address.port;
+    if (address && typeof address === 'object') {
+      config.port = address.port;
+      try { refreshConsoleAcpPlugin(config); }
+      catch (error) { console.error(`[console] 刷新 Antigravity ACP 桥接地址失败：${error.message}`); }
+    }
   });
   // §6.3 重启后按 Hub 事项恢复调度会话视图；由启动脚本在 listen 后调用。失败只记录，不阻止控制台启动。
   server.restoreSchedulingSessions = () => schedulingSessions.restoreFromHub().catch(error => {

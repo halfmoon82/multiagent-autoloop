@@ -103,6 +103,7 @@ test('Antigravity worker plugin targets the console actual ephemeral listen port
   const config = setup(raw);
   config.platformCheck = async () => {};
   const server = createConsoleServer({ ...config, host: '127.0.0.1', port: 0, hubUrl: 'http://127.0.0.1:1', ownerKey: 'test-owner' });
+  let restartedServer;
   try {
     writeFileSync(agy, `#!${process.execPath}\nif (process.argv[2] === '--version') { console.log('fixture agy'); process.exit(0); }\nprocess.stdin.on('data', chunk => { const request = JSON.parse(chunk.toString()); const result = request.id === 1 ? { protocolVersion: 1 } : { sessionId: 'fixture', configOptions: [{ id: 'mode', options: [{ value: 'default' }, { value: 'accept-edits' }] }] }; process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n'); });\n`);
     chmodSync(agy, 0o755);
@@ -116,9 +117,17 @@ test('Antigravity worker plugin targets the console actual ephemeral listen port
       })),
     });
     assert.equal(response.status, 200, await response.text());
-    const plugin = readFileSync(path.join(config.root, 'plugins/console-acp/agent.ts'), 'utf8');
+    const pluginPath = path.join(config.root, 'plugins/console-acp/agent.ts');
+    const plugin = readFileSync(pluginPath, 'utf8');
     assert.ok(plugin.includes(url), `plugin must call the actual listener ${url}`);
+    restartedServer = createConsoleServer({ ...config, host: '127.0.0.1', port: 0, hubUrl: 'http://127.0.0.1:1', ownerKey: 'test-owner' });
+    const restartedUrl = await listen(restartedServer);
+    assert.notEqual(restartedUrl, url, 'restart should simulate a different random listening port');
+    const restartedPlugin = readFileSync(pluginPath, 'utf8');
+    assert.ok(restartedPlugin.includes(restartedUrl), `plugin must be refreshed to the restarted listener ${restartedUrl}`);
+    assert.ok(!restartedPlugin.includes(url), `plugin must not retain stale listener ${url}`);
   } finally {
+    if (restartedServer?.listening) await close(restartedServer);
     if (server.listening) await close(server);
     rmSync(root, { recursive: true, force: true });
     rmSync(config.root, { recursive: true, force: true });

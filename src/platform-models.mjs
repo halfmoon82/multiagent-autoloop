@@ -394,6 +394,13 @@ function ensureConsoleAcpPlugin(config, env) {
   return true;
 }
 
+export function refreshConsoleAcpPlugin(config, { env = process.env } = {}) {
+  if (typeof config?.root !== 'string' || !config.root) return false;
+  const settings = loadSettings(config);
+  if (settings?.enabled !== true || !settings.platforms?.antigravity) return false;
+  return ensureConsoleAcpPlugin(config, env);
+}
+
 function buildRules(raw, settings, { dagProjects }) {
   const next = JSON.parse(JSON.stringify(raw));
   for (const id of Object.keys(next.agents)) if (parseTierAgent(id)) delete next.agents[id];
