@@ -3,7 +3,7 @@
 // 安全：execFile 不经 shell，参数全部来自白名单常量/校验后的配置；stderr 只留服务端不回传。
 import { execFile } from 'node:child_process';
 import { accessSync, constants, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_WHISPER_MODEL = 'small';
@@ -24,10 +24,23 @@ export function findWhisperOnPath(pathEnv = process.env.PATH) {
   return null;
 }
 
-export function defaultWhisperPath(env = process.env) {
+// 常见安装位置回退（与 platform-probe 同一思路）：控制台常由 launchd/非交互 shell 启动，
+// PATH 里没有 ~/.local/bin（pipx/pip 用户级）与 /opt/homebrew/bin（Apple Silicon Homebrew），
+// 只扫 PATH 会把已安装的 whisper 判成不可用（2026-12-04 实证：网页麦克风因此不可用）。
+export function fallbackBinDirs(home = homedir()) {
+  return [path.join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+}
+
+export function defaultWhisperPath(env = process.env, { fallbackDirs = fallbackBinDirs() } = {}) {
   const fromEnv = typeof env.AUTOLOOP_WHISPER_PATH === 'string' ? env.AUTOLOOP_WHISPER_PATH.trim() : '';
   if (fromEnv) return fromEnv;
-  return findWhisperOnPath(env.PATH);
+  return findWhisperOnPath(env.PATH) || findWhisperOnPath(fallbackDirs.join(path.delimiter));
+}
+
+// whisper 子进程的 PATH：补上 whisper 所在目录与常见 bin 目录，否则 launchd 环境找不到 ffmpeg 等依赖。
+export function whisperChildPath(whisperPath, pathEnv = process.env.PATH, fallbackDirs = fallbackBinDirs()) {
+  const dirs = [whisperPath ? path.dirname(whisperPath) : null, ...String(pathEnv || '').split(path.delimiter), ...fallbackDirs];
+  return [...new Set(dirs.filter(Boolean))].join(path.delimiter);
 }
 export const MAX_AUDIO_BYTES = 2 * 1024 * 1024;
 export const MAX_AUDIO_SECONDS = 60;
@@ -85,7 +98,7 @@ export function parseMultipartAudio(buffer, contentType) {
 
 export function createWhisperTranscriber(options = {}) {
   // options.path（config.json 覆盖）优先；否则按环境变量 → PATH 探测解析，可能为 null（不可用）。
-  const whisperPath = options.path || defaultWhisperPath();
+  const whisperPath = options.path || defaultWhisperPath(process.env, { fallbackDirs: options.fallbackDirs ?? fallbackBinDirs() });
   const model = options.model || DEFAULT_WHISPER_MODEL;
   if (!MODEL_PATTERN.test(model)) throw new Error('whisper 模型名不合法');
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 60000;
@@ -116,7 +129,7 @@ export function createWhisperTranscriber(options = {}) {
         writeFileSync(input, audio, { mode: 0o600 });
         const args = [input, '--model', model, '--output_format', 'txt', '--output_dir', dir, '--fp16', 'False'];
         await new Promise((resolve, reject) => {
-          execFile(whisperPath, args, { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, env: { PATH: process.env.PATH, HOME: process.env.HOME } }, error => {
+          execFile(whisperPath, args, { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, env: { PATH: whisperChildPath(whisperPath), HOME: process.env.HOME } }, error => {
             if (!error) return resolve();
             // stderr 只记服务端日志，不回传客户端。
             console.error(`[whisper] 转写失败：${error.killed ? '超时' : `退出 ${error.code}`}`);

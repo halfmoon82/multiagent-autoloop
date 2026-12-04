@@ -9,6 +9,7 @@ import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { loadConsoleConfig } from '../src/config.mjs';
+import { defaultWhisperPath } from '../src/whisper-transcribe.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const FAKE_WHISPER = `#!/bin/sh
@@ -146,7 +147,8 @@ test('配置路径不可执行 503（客户端降级）；默认解析不可用�
   try {
     process.env.PATH = empty;
     delete process.env.AUTOLOOP_WHISPER_PATH;
-    assert.throws(() => createWhisperTranscriber({}).assertAvailable(), error => error.status === 503);
+    // fallbackDirs: [] 隔离开发机真实安装（~/.local/bin、Homebrew），只验证「解析不到 → 503」语义。
+    assert.throws(() => createWhisperTranscriber({ fallbackDirs: [] }).assertAvailable(), error => error.status === 503);
   } finally {
     process.env.PATH = savedPath;
     if (savedWhisper === undefined) delete process.env.AUTOLOOP_WHISPER_PATH;
@@ -181,7 +183,8 @@ test('config.mjs 默认 whisper 路径走 env 解析，config.json 覆盖优先�
     delete process.env.AUTOLOOP_WHISPER_PATH;
     process.env.PATH = root;
     writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:1', owner: 'o' }));
-    assert.equal(loadConsoleConfig(root).whisper.path, null);
+    // 与解析器一致即可：本机可能装有 whisper（常见位置回退会命中），null 语义由 whisper-path.test 用隔离目录覆盖。
+    assert.equal(loadConsoleConfig(root).whisper.path, defaultWhisperPath());
   } finally {
     process.env.PATH = savedPath;
     if (savedWhisper === undefined) delete process.env.AUTOLOOP_WHISPER_PATH;
