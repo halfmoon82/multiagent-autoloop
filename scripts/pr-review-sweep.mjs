@@ -75,6 +75,7 @@ const sweeper = createPrReviewSweeper({
   readAudit: () => readRecentAudit(path.join(config.root, 'permission-audit.jsonl')),
   lookupPr,
   resolveBranch,
+  allowedRepos: (process.env.PR_REVIEW_CHAIN_REPOS || 'halfmoon82/multiagent-autoloop').split(',').map(item => item.trim()).filter(Boolean),
   postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
   readRuns: async () => (await hubRequest(config, '/v1/state'))?.runs || [],
   wake: (id, text) => consoleFetch(base, `/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: { text } }),

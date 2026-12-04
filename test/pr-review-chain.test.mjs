@@ -233,3 +233,16 @@ test('缺 --head：回退结果按审计条目钉住，分支之后切换也不�
   const r = await f.sweeper.sweep();
   assert.deepEqual(r.requested, [42], '仍按第一次解析的分支登记，不会登成别人的 #77');
 });
+
+test('只登记允许仓库的 PR：别的仓库（命令里 --repo 或 gh 查到的）一律不投', async () => {
+  const f = fakeSweeper({ allowedRepos: ['o/r'] });
+  f.world.audit = [audit('gh pr create --head fix/x --repo other/repo --title t')];
+  await f.sweeper.sweep();
+  assert.equal(f.posted.length, 0, '命令显式指向别的仓库');
+  const g = fakeSweeper({ allowedRepos: ['o/r'] });
+  g.world.prs['fix/x'] = { number: 5, title: 't', headSha: 's', repo: 'ramanger/app' };
+  await g.sweeper.sweep();
+  assert.equal(g.posted.length, 0, '按分支查到的 PR 属于别的仓库');
+  const h = fakeSweeper({ allowedRepos: ['o/r'] });
+  assert.deepEqual((await h.sweeper.sweep()).requested, [42], '允许仓库照常登记');
+});
