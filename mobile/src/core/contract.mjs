@@ -66,7 +66,8 @@ export const formatTokens = value => Number(value || 0).toLocaleString('en-US');
 // 计费口径与 public/status-sections.mjs billingText 一致：只信 Hub 自报值，缺失如实标注。
 export function billingText(run) {
   const usage = run?.usage && typeof run.usage === 'object' && !Array.isArray(run.usage) ? run.usage : {};
-  if (typeof usage.cost === 'number') return `$${usage.cost.toFixed(2)}`;
+  if (typeof usage.cost === 'number') return `$${usage.cost.toFixed(2)}${typeof usage.officialCost?.amount === 'number' ? ` · 官价估算 $${usage.officialCost.amount.toFixed(2)}` : ''}`;
+  if (typeof usage.officialCost?.amount === 'number') return `官价估算 $${usage.officialCost.amount.toFixed(2)}`;
   if (typeof usage.input === 'number' || typeof usage.output === 'number') {
     return `${formatTokens((usage.input || 0) + (usage.output || 0))} Token · 费用未上报`;
   }
@@ -136,9 +137,11 @@ export function archiveUsageLabel(usage) {
   if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return '用量未上报';
   const tokens = Number(usage.tokens) || ((Number(usage.input) || 0) + (Number(usage.output) || 0));
   const hasCost = typeof usage.cost === 'number' && Number.isFinite(usage.cost);
+  const officialCost = typeof usage.officialCost === 'number' && Number.isFinite(usage.officialCost) ? usage.officialCost : null;
   const tokenText = tokens > 0 ? `Token ${formatTokens(tokens)}` : null;
-  if (hasCost && tokenText) return `费用 $${usage.cost.toFixed(2)} · ${tokenText}`;
-  if (hasCost) return `费用 $${usage.cost.toFixed(2)} · Token 未上报`;
+  if (hasCost && tokenText) return `费用 $${usage.cost.toFixed(2)}${officialCost !== null ? ` · 官价估算 $${officialCost.toFixed(2)}` : ''} · ${tokenText}`;
+  if (hasCost) return `费用 $${usage.cost.toFixed(2)}${officialCost !== null ? ` · 官价估算 $${officialCost.toFixed(2)}` : ''} · Token 未上报`;
+  if (officialCost !== null) return `官价估算 $${officialCost.toFixed(2)}${tokenText ? ` · ${tokenText}` : ''}`;
   if (tokenText) return `${tokenText} · 费用未上报`;
   return '用量未上报';
 }

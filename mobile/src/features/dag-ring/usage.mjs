@@ -1,20 +1,21 @@
 // 项目任务进度的用量/计数口径（fix6 project-ring-web-parity）：与网页版 public/status-sections.mjs、
 // public/views.mjs、public/dag-model.mjs 同一算法的移动端副本（移动端受限静态服务只能加载 mobile/src，
 // 不能直接引用 public/）。两边口径由 test/mobile-dag-ring-parity.test.mjs 用同一份数据逐字比对守住，
-// 改动任一侧都要同步。纯函数：不碰 DOM、不依赖 Node 内置模块；只信 Hub 自报值，缺失如实标注。
+// 改动任一侧都要同步。纯函数：不碰 DOM、不依赖 Node 内置模块；Hub 实报与 Codex 官价估算分开展示。
 import { projectName , modelDisplay } from '../../core/contract.mjs';
 
 const isNum = value => typeof value === 'number' && Number.isFinite(value);
 const array = value => (Array.isArray(value) ? value : []);
 
 export function sumUsage(items = []) {
-  let cost = null; let input = 0; let output = 0; let tokenReported = false;
+  let cost = null; let officialCost = null; let input = 0; let output = 0; let tokenReported = false;
   for (const item of items) {
     const usage = item?.usage; if (!usage) continue;
     if (isNum(usage.cost)) cost = (cost || 0) + usage.cost;
+    if (isNum(usage.officialCost?.amount)) officialCost = (officialCost ?? 0) + usage.officialCost.amount;
     if (isNum(usage.input) || isNum(usage.output)) { tokenReported = true; input += usage.input || 0; output += usage.output || 0; }
   }
-  return { cost, input, output, tokens: input + output, reported: cost !== null || tokenReported };
+  return { cost, ...(officialCost !== null ? { officialCost } : {}), input, output, tokens: input + output, reported: cost !== null || officialCost !== null || tokenReported };
 }
 
 export function formatUsage(usage) {
@@ -22,7 +23,7 @@ export function formatUsage(usage) {
   const tokenReported = usage.input > 0 || usage.output > 0 || usage.tokens > 0;
   if (usage.unreportable && usage.cost === null && !tokenReported) return '该执行者不上报用量';
   if (usage.noModel && usage.cost === null && !tokenReported) return '不需要模型';
-  const costText = usage.cost === null ? '费用未上报' : `费用 $${usage.cost.toFixed(2)}`;
+  const costText = [isNum(usage.cost) ? `费用 $${usage.cost.toFixed(2)}` : null, isNum(usage.officialCost) ? `官价估算 $${usage.officialCost.toFixed(2)}` : null].filter(Boolean).join(' · ') || '费用未上报';
   const tokenText = tokenReported ? `Token ${number.format(usage.tokens)}（入 ${number.format(usage.input)} / 出 ${number.format(usage.output)}）` : 'Token 未上报';
   return `${costText} · ${tokenText}`;
 }
@@ -64,7 +65,7 @@ export function projectUsageText(label, usage) {
   const fmt = value => Number(value || 0).toLocaleString('en-US');
   const tokens = fmt(usage.tokens);
   const split = (usage.input > 0 || usage.output > 0) ? `（入 ${fmt(usage.input)} / 出 ${fmt(usage.output)}）` : '';
-  const cost = typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : null;
+  const cost = [typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : null, typeof usage.officialCost === 'number' ? `官价估算 $${usage.officialCost.toFixed(2)}` : null].filter(Boolean).join(' · ') || null;
   const token = usage.tokens > 0 ? `Token ${tokens}${split}` : null;
   if (cost && token) return `${label} · ${cost} · ${token}${notes}`;
   if (cost) return `${label} · ${cost}${notes}`;
@@ -175,7 +176,8 @@ export function chainUsage(chain, rules = [], lines = [], allChains = []) {
 export function chainUsageText(usage) {
   const tokens = (usage.tokens || 0).toLocaleString('en-US');
   const notes = usageNotes(usage);
-  if (typeof usage.cost === 'number') return `链累计 · ${tokens} Token · $${usage.cost.toFixed(2)}${notes}`;
+  if (typeof usage.cost === 'number') return `链累计 · ${tokens} Token · $${usage.cost.toFixed(2)}${typeof usage.officialCost === 'number' ? ` · 官价估算 $${usage.officialCost.toFixed(2)}` : ''}${notes}`;
+  if (typeof usage.officialCost === 'number') return `链累计 · ${tokens} Token · 官价估算 $${usage.officialCost.toFixed(2)}${notes}`;
   if (usage.tokens > 0) return `链累计 · ${tokens} Token · 费用未上报${notes}`;
   return `链累计 · 暂无用量${notes}`;
 }
@@ -196,7 +198,7 @@ export function archiveUsageText(usage) {
   if (!usage) return '用量未上报';
   const tokens = Number(usage.tokens) || 0;
   const tokenText = tokens > 0 ? `Token ${formatNumber(tokens)}（入 ${formatNumber(usage.input)} / 出 ${formatNumber(usage.output)}）` : 'Token 未上报';
-  const costText = typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : '费用未上报';
+  const costText = [typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : null, typeof usage.officialCost === 'number' ? `官价估算 $${usage.officialCost.toFixed(2)}` : null].filter(Boolean).join(' · ') || '费用未上报';
   const partial = Number(usage.missingCostRounds) > 0 && typeof usage.cost === 'number' ? `（${formatNumber(usage.missingCostRounds)} 轮未上报费用，实际更高）` : '';
   return `${costText}${partial} · ${tokenText}`;
 }

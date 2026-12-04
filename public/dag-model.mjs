@@ -16,20 +16,24 @@ const TERMINAL = new Set(['done', 'cancelled', 'abandoned', 'blocked_unknown']);
 const isNum = value => typeof value === 'number' && Number.isFinite(value);
 
 export function sumUsage(items = []) {
-  let cost = null; let input = 0; let output = 0; let tokenReported = false;
+  let cost = null; let officialCost = null; let input = 0; let output = 0; let tokenReported = false;
   for (const item of items) {
     const usage = item?.usage; if (!usage) continue;
     if (isNum(usage.cost)) cost = (cost || 0) + usage.cost;
+    if (isNum(usage.officialCost?.amount)) officialCost = (officialCost ?? 0) + usage.officialCost.amount;
     if (isNum(usage.input) || isNum(usage.output)) { tokenReported = true; input += usage.input || 0; output += usage.output || 0; }
   }
-  return { cost, input, output, tokens: input + output, reported: cost !== null || tokenReported };
+  return { cost, ...(officialCost !== null ? { officialCost } : {}), input, output, tokens: input + output, reported: cost !== null || officialCost !== null || tokenReported };
 }
 export function formatUsage(usage) {
   const number = new Intl.NumberFormat('zh-CN');
   const tokenReported = usage.input > 0 || usage.output > 0 || usage.tokens > 0;
   if (usage.unreportable && usage.cost === null && !tokenReported) return '该执行者不上报用量';
   if (usage.noModel && usage.cost === null && !tokenReported) return '不需要模型';
-  const costText = usage.cost === null ? '费用未上报' : `费用 $${usage.cost.toFixed(2)}`;
+  const costText = [
+    isNum(usage.cost) ? `费用 $${usage.cost.toFixed(2)}` : null,
+    isNum(usage.officialCost) ? `官价估算 $${usage.officialCost.toFixed(2)}` : null,
+  ].filter(Boolean).join(' · ') || '费用未上报';
   const tokenText = tokenReported ? `Token ${number.format(usage.tokens)}（入 ${number.format(usage.input)} / 出 ${number.format(usage.output)}）` : 'Token 未上报';
   return `${costText} · ${tokenText}`;
 }

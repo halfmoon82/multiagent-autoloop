@@ -1,5 +1,5 @@
 // 项目级今日/累计用量聚合（Issue #59）：只信各 Agent 自报的费用与 Token，
-// 控制台不折算、不按模型名估算。今日取自当天完成轮次自报 usage；
+// 实报费用只信 Hub usage；Codex 官价估算以独立 officialCost 汇总。今日取自当天完成轮次；
 // 累计优先用 chain-usage.mjs 台账（runs 全量翻页累加，真·自首次运行）——
 // Hub 规则行 usage 只是当日窗口，不能当累计；台账缺失时回退规则行并如实标注。
 // 缺失即如实标注未上报，不返回零费用冒充上报。
@@ -19,10 +19,11 @@ const sameLocalDay = (iso, now) => {
   return date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
 };
 
-const emptyAcc = () => ({ cost: null, input: 0, output: 0, tokenReported: false, missingCostRounds: 0, unresolvedRounds: 0, backfillPending: false });
+const emptyAcc = () => ({ cost: null, officialCost: null, input: 0, output: 0, tokenReported: false, missingCostRounds: 0, unresolvedRounds: 0, backfillPending: false });
 function addUsage(acc, usage) {
   if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return;
   if (isNum(usage.cost)) acc.cost = (acc.cost ?? 0) + usage.cost;
+  if (isNum(usage.officialCost?.amount)) acc.officialCost = (acc.officialCost ?? 0) + usage.officialCost.amount;
   if (isNum(usage.input) || isNum(usage.output)) {
     acc.tokenReported = true;
     acc.input += isNum(usage.input) ? usage.input : 0;
@@ -31,10 +32,11 @@ function addUsage(acc, usage) {
 }
 const finish = acc => ({
   cost: acc.cost,
+  officialCost: acc.officialCost,
   input: acc.input,
   output: acc.output,
   tokens: acc.input + acc.output,
-  reported: acc.cost !== null || acc.tokenReported,
+  reported: acc.cost !== null || acc.officialCost !== null || acc.tokenReported,
   missingCostRounds: acc.missingCostRounds,
   unresolvedRounds: acc.unresolvedRounds,
   ...(acc.backfillPending ? { backfillPending: true } : {}),
@@ -45,6 +47,7 @@ const addTotals = (acc, totals) => {
   acc.input += totals.input || 0;
   acc.output += totals.output || 0;
   if (isNum(totals.cost)) acc.cost = (acc.cost ?? 0) + totals.cost;
+  if (isNum(totals.officialCost)) acc.officialCost = (acc.officialCost ?? 0) + totals.officialCost;
   if ((totals.input || 0) + (totals.output || 0) > 0) acc.tokenReported = true;
   // 台账口径标记必须一路透传到界面：未补全到底时如实标注，不把部分覆盖冒充全量。
   acc.missingCostRounds += totals.missingCostRounds || 0;

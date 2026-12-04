@@ -4,7 +4,7 @@
 // <root>/chain-usage.json 台账。关键纪律：
 //   - 只计已开始且已终态的轮次（有 finishedAt，且 claimedAt 或 usage 存在），与中台
 //     §6.2 spending 判据一致；从未开跑就取消的轮次不计轮数，同时清出 pending/unsettled。
-//   - 费用缺失记 missingCostRounds，cost 保持 null，不用零冒充上报。
+//   - 实报费用 cost 与 Codex 官价 officialCost 分账；缺少两者时记录 missingCostRounds，不用零冒充上报。
 //   - counted 去重：重复读取、翻页重叠、并发路由共享扫描都不会重复计费。
 //   - 回填游标单调：resumeCursor 只往更深（更小 id）推进，逐页落盘。阶段一被预算截断
 //     或在前沿停止时，阶段二从"最深未扫描点"续翻，绝不因为前沿页都已见就跳过尾部历史。
@@ -17,7 +17,7 @@
 //     否则双路由签名乒乓会把台账永久冻结在首扫那一刻。
 //   - 中台故障在本模块内折成 null（调用方回退规则行今日窗口），不把面板打成 502；
 //     故障进入退避，退避期内零中台请求，但仍按已落盘台账重建当前签名下的结果。
-// 控制台不折算、不按模型名估算费用。
+// Codex 官价估算只进入独立字段，不覆盖 Hub 实报费用。
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { hubRequest } from './hub.mjs';
@@ -25,10 +25,11 @@ import { chainRuleNames } from './serial-progress.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
 import { readRuleOptions } from './rules.mjs';
 import { NO_MODEL_ADAPTERS } from './dag-service.mjs';
+import { probeCodexRun } from './official-cost.mjs';
 
 export const LEDGER_FILE = 'chain-usage.json';
-const LEDGER_VERSION = 2;
-const LEGACY_VERSIONS = new Set([1]);
+const LEDGER_VERSION = 3;
+const LEGACY_VERSIONS = new Set([1, 2]);
 const REFRESH_TTL_MS = 30000;
 const BACKFILL_STEP_MS = 5000;   // 未到底时两次深翻之间的最小间隔
 const MAX_PAGES_PER_REFRESH = 100;
@@ -59,7 +60,7 @@ const numEnv = (name, fallback, { allowZero = false } = {}) => {
   return fallback;
 };
 
-const emptyEntry = () => ({ counted: [], pending: [], unsettled: [], unresolved: 0, input: 0, output: 0, cost: 0, costReported: false, rounds: 0, missingCostRounds: 0, missingByAgent: {} });
+const emptyEntry = () => ({ counted: [], pending: [], unsettled: [], unresolved: 0, input: 0, output: 0, cost: 0, costReported: false, officialCost: 0, officialCostReported: false, officialCostByRun: {}, rounds: 0, missingCostRounds: 0, missingByAgent: {} });
 
 export function ledgerPath(root) { return path.join(root, LEDGER_FILE); }
 
@@ -104,6 +105,7 @@ export function readLedger(root) {
   catch { return blank; }
   if (!data || typeof data !== 'object') return blank;
   if (data.version !== LEDGER_VERSION && !LEGACY_VERSIONS.has(data.version)) return blank;
+  if (data.version !== LEDGER_VERSION && Object.values(data.rules || {}).some(entry => Array.isArray(entry?.counted) && entry.counted.length)) return blank;
   const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : null;
   const seen = new Set(idList(data.seen));
   const rules = {};
@@ -129,6 +131,7 @@ export function readLedger(root) {
       unsettled: idList(entry.unsettled),
       unresolved: isNum(entry.unresolved) ? entry.unresolved : 0,
       missingByAgent: entry.missingByAgent && typeof entry.missingByAgent === 'object' ? entry.missingByAgent : {},
+      officialCostByRun: entry.officialCostByRun && typeof entry.officialCostByRun === 'object' ? entry.officialCostByRun : {},
     };
   }
   return {
@@ -188,6 +191,7 @@ const totalsOf = (acc, backfillPending, noModelAgents = new Set()) => {
     output: acc.output,
     tokens: acc.input + acc.output,
     cost: acc.costReported ? acc.cost : null,
+    officialCost: acc.officialCostReported ? acc.officialCost : null,
     rounds: acc.rounds,
     missingCostRounds: missingOf(acc, noModelAgents),
     unresolvedRounds: acc.unresolved,
@@ -200,6 +204,8 @@ const sumEntries = (entries, backfillPending, noModelAgents) => {
   for (const entry of entries) {
     acc.input += entry.input; acc.output += entry.output; acc.cost += entry.cost;
     acc.costReported = acc.costReported || entry.costReported;
+    acc.officialCost += entry.officialCost;
+    acc.officialCostReported = acc.officialCostReported || entry.officialCostReported;
     acc.rounds += entry.rounds;
     acc.missingCostRounds += missingOf(entry, noModelAgents || new Set());
     acc.unresolved += entry.unresolved || 0;
@@ -310,14 +316,14 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
   // 已知规则的轮次按触发事件 subject 逐个记"最近一轮"；展示时再按链规则与节点 id 过滤（buildResult），
   // 这样不依赖扫描时链是否已加载（项目用量路由不带链）、链文件晚于轮次出现或节点后加，都不用重翻历史。
   // 每条规则只留轮次号最大的 NODE_SUBJECTS_MAX 个 subject，台账体积有上限。
-  const noteNode = (name, id, run) => {
+  const noteNode = (name, id, run, usage = run.usage) => {
     for (const event of run.events || []) {
       const nodeId = cleaned(event?.subject);
       if (!nodeId) continue;
       const byNode = ledger.nodes[name] || (ledger.nodes[name] = {});
       const prev = byNode[nodeId];
       if (prev && prev.id > id) continue;
-      const next = { id, agent: cleaned(run.agent), state: cleaned(run.state), usage: run.usage && typeof run.usage === 'object' && !Array.isArray(run.usage) ? run.usage : null };
+      const next = { id, agent: cleaned(run.agent), state: cleaned(run.state), usage: usage && typeof usage === 'object' && !Array.isArray(usage) ? usage : null };
       if (prev && JSON.stringify(prev) === JSON.stringify(next)) continue;
       byNode[nodeId] = next;   // 同一轮次再次出现（跑完、被定向核实）时刷新状态与自报用量
       const keys = Object.keys(byNode);
@@ -399,8 +405,25 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
       }
       const name = cleaned(run.rule);
       if (!known.has(name)) continue;
-      noteNode(name, id, run);
+      const usage = run.usage && typeof run.usage === 'object' ? run.usage : null;
+      const officialCost = run.finishedAt ? probeCodexRun({ root: config.root, runId: id }) : null;
+      const nodeUsage = officialCost ? { ...(usage || {}), officialCost } : usage;
       const view = viewFor(name);
+      const previousOfficialCost = view.entry.officialCostByRun[String(id)];
+      if (!officialCost) {
+        if (isNum(previousOfficialCost)) {
+          view.entry.officialCost -= previousOfficialCost;
+          delete view.entry.officialCostByRun[String(id)];
+          view.entry.officialCostReported = Object.keys(view.entry.officialCostByRun).length > 0;
+          dirty = true; wroteSinceChange = false;
+        }
+      } else if (officialCost && previousOfficialCost !== officialCost.amount) {
+        view.entry.officialCost += (officialCost.amount - (isNum(previousOfficialCost) ? previousOfficialCost : 0));
+        view.entry.officialCostReported = true;
+        view.entry.officialCostByRun[String(id)] = officialCost.amount;
+        dirty = true; wroteSinceChange = false;
+      }
+      noteNode(name, id, run, nodeUsage);
       if (view.counted.has(id)) continue;
       if (!run.finishedAt) {
         if (!view.pending.has(id) && !view.unsettled.has(id)) {
@@ -420,14 +443,13 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
       view.entry.counted.push(id);
       view.entry.rounds += 1;
       dirty = true; wroteSinceChange = false;
-      const usage = run.usage && typeof run.usage === 'object' ? run.usage : null;
       if (usage) {
         if (isNum(usage.input)) view.entry.input += usage.input;
         if (isNum(usage.output)) view.entry.output += usage.output;
         if (isNum(usage.cost)) { view.entry.cost += usage.cost; view.entry.costReported = true; }
-        else noteMissing(view.entry, run);
+        else if (!officialCost) noteMissing(view.entry, run);
       } else {
-        noteMissing(view.entry, run);
+        if (!officialCost) noteMissing(view.entry, run);
       }
     }
     return { unseenFinished, pageMin };
