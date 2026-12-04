@@ -1,0 +1,27 @@
+# Nomoto 调度派发口令
+
+状态：已确认计划的实施交接，2026-12-04。不得把本文件当成实现已完成声明。
+
+```text
+作为本项目调度方，实施已确认计划 2026-12-04-session-workspace-wiring-repair。
+GitHub Epic：https://github.com/halfmoon82/multiagent-autoloop/issues/626；六个子 Issue：#627-#632。
+仓库：halfmoon82/multiagent-autoloop。目标是本项目，不是其他被调度业务项目。
+先读取当前项目 AGENTS.md，以及已登记 Epic、子 Issue 和 docs/dag-plans/2026-12-04-session-workspace-wiring-repair.json；按 DAG 引用的 PRD、Spec 和节点契约执行，不依赖历史聊天，不重新规划已经确认的产品要求。
+
+交付重点：
+1. 所选项目成为 normal/design/scheduling 的真实工作区，覆盖历史扫描与新建项目；无效绑定明确报错，不回退控制面。
+2. 补齐 Codex/Claude/已有 ACP 的受控调度桥接；保留用户主备、模型、Hub 生命周期，后台重存和绕行恢复不旁路。
+3. 跨区写入先出原有会话允许卡；允许真正继续原操作一次，拒绝不写；父会话、Web/App 状态与已配置推送闭环。
+4. 安装升级显式配置 worker.capacity，缺失默认4，已有有效显式值保留；区分总容量与同会话串行。
+5. playbook 必须教安装 Agent 如何正确接入，交付真实可用的登记、预览/应用、迁移、服务刷新和具体修复命令；只加门禁和验证不算完成。
+
+开工先复核最新 main、相关在途 PR 和现有模块边界。按六节点依赖派发，不覆盖并行工作。任何实现 worker 先在目标项目创建独立工作区：
+git worktree add .worktrees/<任务名> -b fix/<topic>
+所有命令 cwd 和临时文件在项目内，不用 /tmp，不串链，不在运行服务的共享 checkout 开发。
+
+先写 RED 复现再最小实现；复用已有项目、ACP、权限卡和通知链。PR 后安排独立非作者审阅，review-claim 占位/合并，P0-P2 清零且验证绿后按既有授权合并，回写 PR、Issue 与台账。
+当前会话若出现旧接线、目录或工程权限问题，先定位并通过已授权工程路径修复；需要跨区时走真实权限卡，不反复让我重新派发，也不切换 WorkBuddy 规避。
+
+完成 npm test、npm run test:browser、真实包安装/升级夹具与 Spec 验收矩阵。真实平台/真机项按已有授权实测，缺少条件如实列未验收；不得用 fake 或静态 doctor 冒充真实通过。工程自愈持续推进，只有真实产品/外部授权边界或穷尽替代方式仍失败才升级给我。
+本次先完成实现、测试、独立审阅和按授权合并；release 发布、本机部署/重启及真实配置变更沿用各自授权边界，不把代码合并说成本机已修复。
+```
