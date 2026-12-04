@@ -18,13 +18,14 @@
 
 | 验证 | 结果 |
 | --- | --- |
-| `npm test`（含权限重定向及嵌套目录修复） | 3221 项：3150 通过、0 失败、71 跳过；权限专项 99/99 |
-| `npm run test:browser` | 全套通过：overview/mobile、DAG、archive、design-verify、admin、update；权限改动后另跑 browser.spec 通过 |
+| `npm test`（受审 head66fb0fd，整合 #668/#671） | 3225 项：3154 通过、0 失败、71 跳过；权限专项 99/99 |
+| `npm run test:browser` | head66fb0fd CI 与本地最终全套均通过 |
 | 真实 tarball smoke | 1/1；压缩包解压、npm ci、模块/API/必读契约与索引通过 |
 | 压缩包内迁移 CLI | 单平台新装默认4、旧发布目录已删除升级保留显式7，两场景真实上游 check、零写预览、应用及幂等通过 |
 | 实际上游内核与 worker 容量验收 | 1/1；真实队列四运行、第五等待、同对象串行；执行进程为无模型 sentinel |
 | 真实 Hub → worker → 原生 Codex → 父卡 → 回执 | 1 卡、1 次 Allow、1 原生子会话、1 Hub run；写前目标不存在，允许后续写，Hub done，无重派 |
 | Codex / Claude 真实平台 | 隔离项目允许/拒绝、父卡与 Hub MCP 读取已实测；Hub+模型组合只实测 Codex |
-| 独立审阅 | a7b83c2 代码 P0–P2 清零；后续权限重定向与嵌套目录增量复审 39/39，无新增 P0–P2；最终提交身份仍须绑定 |
+| 真实模型创建 DAG 到首节点 | 1 原生 Codex、1摘要GET、1创建POST(201)、1动作run、1根、首节点claimed并进入slot；首节点是无模型哨兵，夹具明确指引回执格式 |
+| 独立审阅及合并 | 正式 review6192358950 绑定66fb0fd，P0–P2清零、175 pass/1 skip、59条豁免成立；PR669已合并 efdcaf0 |
 
-详细命令、证据类型和未覆盖项见 [本批验收记录](acceptance-session-workspace-wiring-repair.md)。浏览器宿主连接失败不是用户权限限制；真机 App、真实推送、真实模型正式创建 DAG 到首节点的组合验收仍未完成。源码合并、公开发布、本机切换分别记录，不能互相替代。
+详细命令、证据类型和未覆盖项见 [本批验收记录](acceptance-session-workspace-wiring-repair.md)。浏览器宿主连接失败不是用户权限限制；真机 App、真实推送仍未完成。真实 DAG 组合验收暴露的围栏/字符串 detail 兼容缺口由后续补丁补回归与指引，不能只靠夹具格式要求规避。源码合并、公开发布、本机切换分别记录，不能互相替代。

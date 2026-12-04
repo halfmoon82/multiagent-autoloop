@@ -267,9 +267,9 @@ test('loopback plan digest and sched.command receipt survive the controlled work
   const plan = await response.json();
   assert.match(plan.planDigest, /^[a-f0-9]{64}$/);
   assert.ok(plan.allowedActions.length);
-  const event = { id: 'bridge-create', type: 'sched.command', subject: 'bridge-plan', detail: {
+  const event = { id: 'bridge-create', type: 'sched.command', subject: 'bridge-plan', detail: JSON.stringify({
     action: 'dag.create', project: f.project, planId: 'bridge-plan', planDigest: plan.planDigest, confirmedActionIds: plan.allowedActions,
-  } };
+  }) };
   receipt = `Fixture plan ready\n\`\`\`agent-autoloop\n${JSON.stringify({ events: [event] })}\n\`\`\``;
   const contextFile = path.join(f.config.root, 'context.json');
   writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project: f.project }) }] }));

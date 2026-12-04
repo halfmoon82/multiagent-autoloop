@@ -88,6 +88,17 @@ Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话�
 
 调度会话先读取本机 `GET /api/dag-plan` 的 `planDigest` 与 `allowedActions`，在既有执行授权内以正式回执 `sched.command` 的 `dag.create` 创建；没有同名 MCP 工具不等于没有入口。返回 202 是后台受理：只查询 creations/run 状态，不重复创建。取消/完成后同计划再次运行，要核对新的 rootRunId、节点、重试、旧回执、取消和进度均隔离。
 
+**回执传输格式**：agent-autoloop 开始和结束代码围栏必须各自独立占一行；`events[].detail` 是文字，结构化动作须先 `JSON.stringify(action)`，不能直接嵌入对象。以下代码展示回执数据的构造方式（变量必须来自实际读取且已授权的当前计划，不使用占位符派发）：
+
+```js
+const action = { action: "dag.create", project, planId, planDigest, confirmedActionIds };
+const receipt = { events: [{ id: stableEventId, type: "sched.command",
+  subject: planId, detail: JSON.stringify(action) }] };
+// 将 JSON.stringify(receipt) 放在独立起止行的 agent-autoloop 代码块中返回。
+```
+
+不要把未触发调度动作当成已创建成功：核对动作回执、唯一 root 和首节点领取。回执格式错误时只修复回执，不重做已完成的业务；已受理的创建只查状态。
+
 ## 5. 网络、浏览器、Git 与凭据分开诊断
 
 GitHub 状态核对优先已授权可用的 `gh`/Git/API。桌面浏览器宿主不可用不是 GitHub 操作的前置阻塞，也不自动代表权限限制。先记录无敏感正文的错误类别，再选择恢复路径：
