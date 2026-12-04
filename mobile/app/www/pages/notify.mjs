@@ -236,7 +236,15 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
       if (api && typeof api[method] === 'function') api[method](JSON.stringify(payload));
     } catch { /* 撤销失败不影响主流程 */ }
   };
-  const clearIds = (kind, ids) => { if (ids.length) native('clearNotifications', { kind, ids }); };
+  // 当前控制台（规范化 origin）：tag 带来源摘要，撤销与批量清理只动当前控制台的通知；一部手机绑多台控制台时
+  // 其他控制台的通知不动（复审 P2）。拿不到当前控制台时不撤也不清理。
+  const currentOrigin = () => {
+    try { return new URL(str(win?.AutoloopConsoleBase || win?.location?.origin || '')).origin.replace(/^null$/, ''); } catch { return ''; }
+  };
+  const clearIds = (kind, ids) => {
+    const origin = currentOrigin();
+    if (ids.length && origin) native('clearNotifications', { kind, ids, origin });
+  };
   const isVisible = () => doc?.visibilityState !== 'hidden';
   // design:notify-clear-on-open-session：App 前台停在某会话详情即撤销该会话的「新会话回复」通知；
   // 未打开的会话不动。同一会话之后的新回复产生新通知（去重键含回复序号，见 contract）。
@@ -274,7 +282,8 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     lastOpen = { todo, 'permission-request': permission || lastOpen?.['permission-request'] || null };
     const keep = { todo: [...todo] };
     if (permission) keep['permission-request'] = [...permission];
-    native('pruneNotifications', { keep });
+    const origin = currentOrigin();
+    if (origin) native('pruneNotifications', { keep, origin });
   };
 
   // 刷新 App 内状态：复用固定只读 API，按契约生成通知并同步角标；授权失效立即停服。

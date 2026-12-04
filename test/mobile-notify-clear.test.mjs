@@ -19,6 +19,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = rel => readFileSync(path.join(ROOT, rel), 'utf8');
 const flush = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
 const digest = id => createHash('sha256').update(String(id), 'utf8').digest('hex').slice(0, 16);
+// 来源控制台摘要：SHA-256(规范化 origin) 前 2 字节 hex。多台控制台同绑一部手机时，按它区分通知来自哪台（复审 P2）。
+const src = origin => createHash('sha256').update(new URL(origin).origin, 'utf8').digest('hex').slice(0, 4);
 
 // ---------- 服务端：tag = <kind>:<id 摘要> ----------
 const huawei = { clientId: 'cid', clientSecret: 'secret-xxxxxxxx', appId: 'app', tokenUrl: 'https://oauth.fake/token', apiBase: 'https://push.fake' };
@@ -37,6 +39,7 @@ const reply = (id, count = 1) => buildSessionReplyNotification({
   messages: Array.from({ length: count }, (_, i) => ({ role: 'agent', at: `2026-12-04T00:0${i}:00Z` })),
 });
 const tagOf = send => send.message.android.notification.tag;
+const O = src('https://laptop.example');
 
 test('tag 带会话摘要：session-reply / permission-request 用 sessionId，todo 用 cardId', async () => {
   const fake = fakeHuawei();
@@ -46,9 +49,9 @@ test('tag 带会话摘要：session-reply / permission-request 用 sessionId，t
   await dispatcher.dispatch(buildPermissionNotification({ id: sid, kind: 'normal', title: 't', pendingPermissions: [{ id: 'p1', toolKind: 'edit' }] }));
   await dispatcher.dispatch(buildTodoNotification({ id: 'card-42', title: '决策', createdAt: 't1', project: '/p' }));
   assert.deepEqual(fake.sends.map(tagOf), [
-    `session-reply:${digest(sid)}`, `permission-request:${digest(sid)}`, `todo:${digest('card-42')}`,
+    `session-reply:${O}${digest(sid)}`, `permission-request:${O}${digest(sid)}`, `todo:${O}${digest('card-42')}`,
   ]);
-  for (const tag of fake.sends.map(tagOf)) assert.ok(tag.length <= 64, `tag 过长：${tag}`);
+  for (const tag of fake.sends.map(tagOf)) assert.ok(tag.length <= 40, `tag 过长：${tag}`);
 });
 
 test('不同会话 tag 不同（华为同 tag 互相覆盖，不能再按类型共用一个）', async () => {
@@ -67,9 +70,19 @@ test('同一会话新回复：新去重键照常推送一条新通知，tag 不�
   assert.equal(tagOf(fake.sends[0]), tagOf(fake.sends[1]));
 });
 
-test('notifyTag：缺对象 id 时回退为纯类型；导出与分发同口径', () => {
-  assert.equal(notifyTag({ kind: 'session-reply', click: { sessionId: 's1' } }), `session-reply:${digest('s1')}`);
+test('两台控制台同一会话 id：tag 不同（来源摘要区分），同一台的 origin 写法差异不影响', async () => {
+  const fake = fakeHuawei();
+  const other = { ...device, id: 'd2', origin: 'https://desk.example' };
+  const dispatcher = createPushDispatcher({ huawei, listTargets: () => [device, other], fetchImpl: fake.fetchImpl });
+  await dispatcher.dispatch(reply('s1'));
+  assert.deepEqual(fake.sends.map(tagOf), [`session-reply:${O}${digest('s1')}`, `session-reply:${src('https://desk.example')}${digest('s1')}`]);
+  assert.equal(notifyTag({ kind: 'todo', click: { cardId: 'c' } }, 'HTTPS://Laptop.Example:443/'), `todo:${O}${digest('c')}`);
+});
+
+test('notifyTag：缺对象 id 时回退为纯类型；缺来源时只用 id 摘要；导出与分发同口径', () => {
+  assert.equal(notifyTag({ kind: 'session-reply', click: { sessionId: 's1' } }, 'https://laptop.example'), `session-reply:${O}${digest('s1')}`);
   assert.equal(notifyTag({ kind: 'todo', click: { cardId: 7 } }), `todo:${digest('7')}`);
+  assert.equal(notifyTag({ kind: 'todo', click: { cardId: 7 } }, 'not a url'), `todo:${digest('7')}`);
   assert.equal(notifyTag({ kind: 'node-done', click: {} }), 'node-done');
   assert.equal(notifyTag({}), 'autoloop');
 });
@@ -79,7 +92,7 @@ function el() {
   return { children: [], attrs: {}, className: '', textContent: '', setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k] ?? null; }, addEventListener() {}, replaceChildren(...k) { this.children = k; }, appendChild(k) { this.children.push(k); return k; } };
 }
 
-function setup({ cards = [], sessions = [], failSessions = false, failState = false, nativeThrows = false } = {}) {
+function setup({ cards = [], sessions = [], failSessions = false, failState = false, nativeThrows = false, consoleBase = 'https://auto.example' } = {}) {
   const root = el();
   const doc = { visibilityState: 'visible', body: el(), getElementById: id => (id === 'notify-root' ? root : null), createElement: () => el(), querySelectorAll: () => [] };
   const calls = { clear: [], prune: [], badge: [] };
@@ -90,7 +103,8 @@ function setup({ cards = [], sessions = [], failSessions = false, failState = fa
       clearNotifications: guard(text => calls.clear.push(JSON.parse(text))),
       pruneNotifications: guard(text => calls.prune.push(JSON.parse(text))),
     },
-    location: { origin: 'https://auto.example' },
+    location: { origin: 'https://localhost' },
+    ...(consoleBase ? { AutoloopConsoleBase: consoleBase } : {}),
     addEventListener() {}, removeEventListener() {},
   };
   const data = { cards, sessions };
@@ -164,6 +178,24 @@ test('启动/回前台一次性清理：挂载首轮刷新即按当前状态清�
   await flush(5);
   assert.equal(t.calls.prune.length, 1);
   assert.deepEqual(t.calls.prune[0].keep, { todo: [], 'permission-request': [] });
+  assert.equal(t.calls.prune[0].origin, 'https://auto.example', '只清理当前控制台的通知');
+});
+
+test('多台控制台：撤销与清理都带当前控制台来源，其他控制台的通知不动（复审 P2）', async () => {
+  const t = setup({ cards: [{ id: 'c1', state: 'open' }], sessions: [session('s1', true)], consoleBase: 'HTTPS://A.example/' });
+  await flush(5);
+  t.data.cards = [];
+  await t.ctx.hooks.notify.refresh({ force: true });
+  t.win.AutoloopActiveSession = 's1'; t.tick(); await flush(5);
+  assert.ok(t.calls.prune.length > 0 && t.calls.prune.every(c => c.origin === 'https://a.example'));
+  assert.ok(t.calls.clear.length > 0 && t.calls.clear.every(c => c.origin === 'https://a.example'));
+});
+
+test('不知道当前控制台（无控制台地址）：不做批量清理，避免误撤其他控制台的通知', async () => {
+  const t = setup({ cards: [{ id: 'c1', state: 'open' }], consoleBase: null });
+  t.win.location = { origin: 'null' };
+  await t.ctx.hooks.notify.refresh({ force: true });
+  assert.equal(t.calls.prune.length, 0);
 });
 
 test('会话列表没拿到：不清理「待我允许」（不知道是否已处理），待办照常', async () => {
@@ -208,16 +240,22 @@ test('原生：桥暴露 clearNotifications / pruneNotifications，按 tag 遍�
   assert.match(bridge, /@JavascriptInterface\s+public void pruneNotifications\(String \w+\)/);
   assert.match(bridge, /getActiveNotifications\(\)/);
   assert.match(bridge, /\.cancel\(tag, \w+\.getId\(\)\)/);
-  assert.match(bridge, /AutoLoopPushService\.notifyTag\(/, '与服务端同一 tag 算法');
+  assert.match(bridge, /AutoLoopPushService\.notifyTag\(kind, \w+, origin\)/, '与服务端同一 tag 算法，带来源控制台');
+  assert.match(bridge, /AutoLoopPushService\.sourceDigest\(origin\)/, '批量清理只匹配当前控制台前缀');
+  assert.match(bridge, /if \(origin\.isEmpty\(\)\) return;/, '缺来源不做批量清理');
+  assert.match(bridge, /tag\.startsWith\(/, '按 kind:来源 前缀匹配');
   assert.match(bridge, /\(kind \+ ":" \+ id\)\.hashCode\(\)/, '存活期本地通知按 descriptor.id 的 hashCode 撤销');
 });
 
 test('原生 notifyTag 与服务端同算法：SHA-256、UTF-8、前 8 字节小写 hex', () => {
   const push = read('mobile/app/native/java/cool/autoloop/console/push/AutoLoopPushService.java');
-  assert.match(push, /public static String notifyTag\(String kind, String id\)/);
+  assert.match(push, /public static String notifyTag\(String kind, String id, String origin\)/);
+  assert.match(push, /public static String sourceDigest\(String origin\)/);
+  assert.match(push, /i < 2/, '来源摘要取前 2 字节');
   assert.match(push, /MessageDigest\.getInstance\("SHA-256"\)/);
   assert.match(push, /StandardCharsets\.UTF_8/);
-  assert.match(push, /i < 8/);
+  assert.match(push, /hexDigest\(id, 8\)/, 'id 摘要取前 8 字节');
   assert.match(push, /String\.format\("%02x"/);
-  assert.match(push, /\+ ":" \+ hex/);
+  assert.match(push, /sourceDigest\(origin\) \+ hex/, '来源摘要在 id 摘要之前');
+  assert.match(push, /\+ ":" \+ suffix/);
 });

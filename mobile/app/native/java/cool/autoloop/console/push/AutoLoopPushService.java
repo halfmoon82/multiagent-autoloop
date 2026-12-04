@@ -87,18 +87,40 @@ public class AutoLoopPushService extends HmsMessageService {
 
   /**
    * 推送通知 tag：与服务端 src/push-dispatch.mjs notifyTag 同算法（测试锁定）——
-   * kind + ":" + SHA-256(UTF-8 id) 前 8 字节小写 hex；id 为空时只用 kind。App 按它撤销已读/已处理的系统推送通知。
+   * kind + ":" + 来源摘要 + SHA-256(UTF-8 id) 前 8 字节小写 hex；id 为空时只用 kind。
+   * origin 由 JS 侧传入已规范化的 new URL(..).origin；为空时省略来源摘要。App 按它撤销已读/已处理的系统推送通知。
    */
-  public static String notifyTag(String kind, String id) {
+  public static String notifyTag(String kind, String id, String origin) {
     String k = kind == null || kind.isEmpty() ? "autoloop" : kind;
     if (id == null || id.isEmpty()) return k.length() > 40 ? k.substring(0, 40) : k;
+    String hex = hexDigest(id, 8);
+    if (hex.isEmpty()) return k;
+    String suffix = sourceDigest(origin) + hex;
+    int max = 40 - 1 - suffix.length();
+    return (k.length() > max ? k.substring(0, max) : k) + ":" + suffix;
+  }
+
+  /** 来源控制台摘要：SHA-256(UTF-8 origin) 前 2 字节小写 hex；origin 为空返回空串（多控制台只清理当前那台）。 */
+  public static String sourceDigest(String origin) {
+    if (origin == null || origin.isEmpty()) return "";
+    StringBuilder hex = new StringBuilder();
     try {
-      byte[] hash = MessageDigest.getInstance("SHA-256").digest(id.getBytes(StandardCharsets.UTF_8));
-      StringBuilder hex = new StringBuilder();
-      for (int i = 0; i < 8; i++) hex.append(String.format("%02x", hash[i]));
-      return (k.length() > 23 ? k.substring(0, 23) : k) + ":" + hex;
+      byte[] hash = MessageDigest.getInstance("SHA-256").digest(origin.getBytes(StandardCharsets.UTF_8));
+      for (int i = 0; i < 2; i++) hex.append(String.format("%02x", hash[i]));
     } catch (Exception e) {
-      return k;
+      return "";
+    }
+    return hex.toString();
+  }
+
+  private static String hexDigest(String value, int bytes) {
+    try {
+      byte[] hash = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+      StringBuilder hex = new StringBuilder();
+      for (int i = 0; i < bytes; i++) hex.append(String.format("%02x", hash[i]));
+      return hex.toString();
+    } catch (Exception e) {
+      return "";
     }
   }
 
