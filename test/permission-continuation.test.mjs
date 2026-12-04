@@ -17,7 +17,9 @@ function fixture(t, { platform = 'codex', operation = 'absolute', hub = false, w
   const destination = path.join(outside, 'result.txt');
   const link = path.join(project, 'linked'); symlinkSync(outside, link);
   const target = operation === 'symlink' ? path.join(link, 'result.txt') : destination;
-  const toolCall = operation === 'cwd'
+  const toolCall = operation === 'redirect'
+    ? { toolCallId: 'original-operation', kind: 'execute', title: 'write result', rawInput: { command: `printf %s WIRING_OK > '${target}'`, cwd: project } }
+    : operation === 'cwd'
     ? { toolCallId: 'original-operation', kind: 'execute', title: 'write result', rawInput: { command: 'node write-result.mjs', cwd: outside } }
     : { toolCallId: 'original-operation', kind: 'edit', title: 'write result', locations: [{ path: target }] };
   const fake = fakeAcp({ permissions: [{ toolCall, options: ALLOW_ONCE }], waitForPermissions,
@@ -46,7 +48,7 @@ function fixture(t, { platform = 'codex', operation = 'absolute', hub = false, w
   return { root, project, destination, fake, manager, launch, writes: () => writes };
 }
 
-for (const platform of ['codex', 'claude', 'acp']) for (const operation of ['absolute', 'cwd', 'symlink']) for (const choice of ['allow', 'reject']) {
+for (const platform of ['codex', 'claude', 'acp']) for (const operation of ['absolute', 'cwd', 'symlink', 'redirect']) for (const choice of ['allow', 'reject']) {
   test(`${platform}: ${operation} cross-workspace ${choice} resumes the original operation exactly once or writes nothing`, async t => {
     const f = fixture(t, { platform, operation });
     const session = await f.manager.start({ kind: 'normal', project: f.project, prompt: 'perform one operation', workerLaunch: f.launch });
