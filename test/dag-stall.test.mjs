@@ -3,10 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkNode, setup } from './dag-fakes.mjs';
 import { ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createSentStore, wakeSentFile, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, WAITING_DORMANT_THRESHOLD_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
+import { createSentStore, wakeSentFile, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, CONTROLLER_HEARTBEAT_STALL_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
 
 const pushFails = s => { s.publisher.commitPr = async () => { throw new Error("git push failed: could not read Username for 'https://github.com': terminal prompts disabled"); }; };
 const toReview = async s => { await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); };
@@ -388,4 +388,65 @@ test('sweep：waiting 静默停靠超阈值唤醒一次；waitingDormant 走独�
   assert.match(JSON.parse(posted[0].detail).text, /waiting/);
   await sweepDagStalls({ runs: [run], post, sent, now: now + 60_000 });
   assert.equal(posted.length, 1, '同一段静默停靠不重复唤醒');
+});
+
+// ── 2026-12-04 整合审阅事故：过期等待叫醒 + 控制器心跳 ─────────────────────
+test('findDagWaitingNeedsReview：needsReview 超 15 分钟才报；未标记/阈值内/有 todo 不报', () => {
+  const now = 1_000_000_000_000;
+  const old = now - WAITING_REVIEW_THRESHOLD_MS - 1;
+  const run = { runId: 'r1', nodeId: ROOT_NODE, status: 'running', project: '/p', planId: 'p1', publish: { nodes: {
+    overdue: { state: 'waiting', waiting: { dueAt: '2026-12-03T23:45:00.000Z', dueAtMs: now + 3600_000, needsReview: true, at: old } },
+    fresh: { state: 'waiting', waiting: { dueAt: '2026-12-03T23:45:00.000Z', dueAtMs: now + 3600_000, needsReview: true, at: now - 1000 } },
+    quiet: { state: 'waiting', waiting: { dueAt: '2026-12-15', dueAtMs: now + 3600_000, needsReview: false, at: old } },
+    busy: { state: 'waiting', todo: { kind: 'revive' }, waiting: { dueAt: '2026-12-03T23:45:00.000Z', needsReview: true, at: old } },
+  } } };
+  const stalled = findDagWaitingNeedsReview([run], { now });
+  assert.deepEqual(stalled.map(s => s.nodeId), ['overdue'], '只报标记待核实且超阈值的 waiting');
+  assert.equal(stalled[0].waitingReview, true);
+  const ev = buildStallEvent(stalled[0], now);
+  assert.match(JSON.parse(ev.detail).text, /阻塞条件可能已解除/);
+  assert.match(JSON.parse(ev.detail).text, /revive/, '唤醒文本给出 revive 接手指引');
+});
+
+test('findDagControllerStalled：心跳超 5 分钟才报；新鲜心跳/终态/无锁文件不报', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-hb-'));
+  const now = 1_000_000_000_000;
+  const stale = path.join(dir, 'r1.controller.lock');
+  const fresh = path.join(dir, 'r2.controller.lock');
+  writeFileSync(stale, '111');
+  writeFileSync(fresh, '222');
+  const old = new Date(now - CONTROLLER_HEARTBEAT_STALL_MS - 60_000);
+  utimesSync(stale, old, old);
+  const runs = [
+    { runId: 'r1', nodeId: ROOT_NODE, status: 'running', project: '/p', planId: 'p1', publish: { nodes: {} } },
+    { runId: 'r2', nodeId: ROOT_NODE, status: 'running', project: '/p', planId: 'p1', publish: { nodes: {} } },
+    { runId: 'r3', nodeId: ROOT_NODE, status: 'done', project: '/p', planId: 'p1', publish: { nodes: {} } },
+    { runId: 'r4', nodeId: ROOT_NODE, status: 'running', project: '/p', planId: 'p1', publish: { nodes: {} } },
+  ];
+  const stalled = findDagControllerStalled(runs, { directory: dir, now });
+  assert.deepEqual(stalled.map(s => s.runId), ['r1'], '只报心跳过期且未终结的链');
+  assert.equal(stalled[0].controllerStalled, true);
+  assert.match(buildStallEvent(stalled[0], now).detail, /控制器/, '文案说清是控制器停摆');
+  assert.deepEqual(findDagControllerStalled(runs, { now }), [], '缺 directory 时不报，避免误报');
+});
+
+test('sweep：needsReview 唤醒一次后不重复；心跳停摆独立唤醒', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-hb-sweep-'));
+  const now = 1_000_000_000_000;
+  const lock = path.join(dir, 'r1.controller.lock');
+  writeFileSync(lock, '111');
+  const old = new Date(now - WAITING_REVIEW_THRESHOLD_MS - 1);
+  utimesSync(lock, old, old);
+  const run = { runId: 'r1', nodeId: ROOT_NODE, status: 'running', project: '/p', planId: 'p1', publish: { nodes: {
+    n1: { state: 'waiting', waiting: { dueAt: '2026-12-03T23:45:00.000Z', dueAtMs: now + 3600_000, needsReview: true, at: old.getTime() } },
+  } } };
+  const posted = []; const sent = new Set();
+  const post = async event => { posted.push(event); return { event: 1 }; };
+  await sweepDagStalls({ runs: [run], post, sent, now, directory: dir });
+  const kinds = posted.map(e => e.id);
+  assert.ok(kinds.some(id => id.includes(':n1:')), '过期等待要叫醒');
+  assert.ok(kinds.some(id => id.includes(`:${ROOT_NODE}:`)), '心跳停摆要叫醒');
+  const before = posted.length;
+  await sweepDagStalls({ runs: [run], post, sent, now: now + 60_000, directory: dir });
+  assert.equal(posted.length, before, '同一段等待/同一次停摆不重复唤醒');
 });

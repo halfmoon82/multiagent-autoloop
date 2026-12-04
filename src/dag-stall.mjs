@@ -4,7 +4,7 @@
 // 同一次卡住最多唤醒一次；错误变了或恢复后再卡，首次时间变化才会再唤醒。
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hubRequest } from './hub.mjs';
 import { createRunStore, isTerminal, ROOT_NODE } from './dag-run.mjs';
 
@@ -185,6 +185,47 @@ export function findDagWaitingDormant(runs, { now = Date.now(), thresholdMs = WA
   return stalled;
 }
 
+// 「报告到期时间已过」的等待（2026-12-04 整合审阅事故）：worker 报 waiting 时写的到期时间在回执落地前
+// 已经过去，控制器只能按 WAIT_MIN_PARK_MS 冷却重试，不会自己判断阻塞条件是否已解除；而原 dormant 扫描
+// 只认「没有 dueAtMs 的等待」，于是这段时间无人值守。这里按 needsReview 标记在 15 分钟后叫醒调度会话
+// 核实阻塞条件（PR 是否已合并、外部窗口是否已到），由调度方决定 revive 还是继续等——不自动烧 attempt。
+export const WAITING_REVIEW_THRESHOLD_MS = 15 * 60 * 1000;
+export function findDagWaitingNeedsReview(runs, { now = Date.now(), thresholdMs = WAITING_REVIEW_THRESHOLD_MS } = {}) {
+  const stalled = [];
+  for (const run of runs || []) {
+    if (!run || run.nodeId !== ROOT_NODE || isTerminal(run.status) || run.publish?.cancelRequested) continue;
+    for (const [nodeId, node] of Object.entries(run.publish?.nodes || {})) {
+      if (node?.state !== 'waiting' || node.todo) continue;
+      if (node.waiting?.needsReview !== true) continue;
+      const since = Number.isFinite(node.waiting?.at) ? node.waiting.at : null;
+      if (!Number.isFinite(since) || now - since < thresholdMs) continue;
+      stalled.push({ runId: run.runId, planId: run.planId, project: run.project, nodeId, state: 'waiting',
+        since, count: 1, waitingReview: true,
+        error: `等待报告的到期时间 ${node.waiting?.dueAt || '未知'} 在回执落地时已过去，阻塞条件需要重新核实（PR 是否已合并、外部窗口是否已到）` });
+    }
+  }
+  return stalled;
+}
+
+// 控制器心跳（2026-12-04）：控制器一轮 tick 是单飞的，某一步挂住（外部调用不返回、槽位恢复极慢）时
+// 整个进程内的 DAG 一起停摆，publish 不再落盘，界面上只看到节点「不动」。dag-runtime 每轮成功后刷新
+// 本 run 控制器锁文件的 mtime 作为心跳；超过阈值没更新即视为停摆，交调度会话核实。
+export const CONTROLLER_HEARTBEAT_STALL_MS = 5 * 60 * 1000;
+export function findDagControllerStalled(runs, { directory, now = Date.now(), thresholdMs = CONTROLLER_HEARTBEAT_STALL_MS } = {}) {
+  const stalled = [];
+  if (!directory) return stalled;
+  for (const run of runs || []) {
+    if (!run || run.nodeId !== ROOT_NODE || isTerminal(run.status) || run.publish?.cancelRequested) continue;
+    let mtimeMs;
+    try { mtimeMs = statSync(path.join(directory, `${run.runId}.controller.lock`)).mtimeMs; } catch { continue; }
+    if (!Number.isFinite(mtimeMs) || now - mtimeMs < thresholdMs) continue;
+    stalled.push({ runId: run.runId, planId: run.planId, project: run.project, nodeId: ROOT_NODE, state: 'controller',
+      since: mtimeMs, count: 1, controllerStalled: true,
+      error: `控制器 ${Math.round((now - mtimeMs) / 60000)} 分钟没有推进（心跳停在 ${new Date(mtimeMs).toISOString()}），可能卡在某一轮 tick` });
+  }
+  return stalled;
+}
+
 const seg = value => String(value).replace(/[^A-Za-z0-9._-]/g, '_');
 
 // 状态变化唤醒：一轮 tick 里值得调度会话知道的变化（dev/review/accepted/blocked/gated），
@@ -221,14 +262,22 @@ export function buildStallEvent(stall, now = Date.now()) {
   const minutes = Math.max(1, Math.round((now - stall.since) / 60000));
   const text = [
     `DAG 节点卡住：链 ${stall.runId}（计划 ${stall.planId}）的节点 ${stall.nodeId}（状态 ${stall.state ?? '未知'}）`,
-    stall.claimedStall
-      ? `自 ${new Date(stall.since).toISOString()} 起 worker 已接单（claimed）超过 ${minutes} 分钟未回执，控制器不会自动重试。`
-      : stall.waitingDormant
-        ? `自 ${new Date(stall.since).toISOString()} 起节点停靠在 waiting 且无自动复活计划（约 ${minutes} 分钟），控制器不会自动重派。`
-        : `自 ${new Date(stall.since).toISOString()} 起同一错误已连续出现 ${stall.count} 次（约 ${minutes} 分钟），控制器每轮自动重试但没有进展。`,
+    stall.controllerStalled
+      ? `自 ${new Date(stall.since).toISOString()} 起控制器超过 ${minutes} 分钟没有推进（心跳未刷新），本进程内所有 DAG 可能一起停摆。`
+      : stall.claimedStall
+        ? `自 ${new Date(stall.since).toISOString()} 起 worker 已接单（claimed）超过 ${minutes} 分钟未回执，控制器不会自动重试。`
+        : stall.waitingReview
+          ? `节点停在 waiting 已约 ${minutes} 分钟，且回执报告的到期时间在落地时就已经过去——阻塞条件可能已解除，控制器只会按冷却重试、不会自己判断。`
+          : stall.waitingDormant
+            ? `自 ${new Date(stall.since).toISOString()} 起节点停靠在 waiting 且无自动复活计划（约 ${minutes} 分钟），控制器不会自动重派。`
+            : `自 ${new Date(stall.since).toISOString()} 起同一错误已连续出现 ${stall.count} 次（约 ${minutes} 分钟），控制器每轮自动重试但没有进展。`,
     `错误原文：${redactError(stall.error)}`,
     '请按调度契约处理：先定位根因（读控制台 dag-runs 状态与相关源码/配置），工程问题自行修复或派 worker 修复并做最小验证；',
-    stall.state === 'gated'
+    stall.controllerStalled
+      ? '先看控制台进程与控制台日志确认卡在哪一步（槽位恢复/外部调用/Hub 探测）；进程还在但一轮 tick 挂住时，重启控制台可恢复，但会中断正在跑的会话，须先记录影响并如实汇报。核实后本轮结束。'
+      : stall.waitingReview
+        ? '核实阻塞条件是否已满足：已满足则调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=blocked-resolved）让控制器重派；未满足就说明下一步与预计时间，本轮不必 revive（同一次停靠只叫醒一次）。需要用户决策的升级发卡。核实后本轮结束。'
+        : stall.state === 'gated'
       ? '修好后调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=gated-resolved）让控制器换打法重派；只有用户掌握的凭据/授权才向用户提问。核实后本轮结束。'
       : stall.claimedStall
         ? '修好后需要调度方核实 worker 是否存活：存活则等其回执，失联/僵死则换打法重派（POST /api/dag-runs/<runId>/revive，reason=change-approach）。控制器不会自动重试 claimed run。只有用户掌握的凭据/授权才向用户提问。核实后本轮结束。'
@@ -248,8 +297,20 @@ export function buildStallEvent(stall, now = Date.now()) {
 }
 
 // sent 记本进程已被中台收下的事件 ID，避免每轮重复投递；进程重启后由中台按事件 ID 去重兜底。
-export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.now(), thresholdMs = STALL_THRESHOLD_MS } = {}) {
+export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.now(), thresholdMs = STALL_THRESHOLD_MS, directory = null } = {}) {
   const result = { posted: [], errors: [] };
+  for (const node of findDagControllerStalled(runs, { directory, now })) {
+    const event = buildStallEvent(node, now);
+    if (sent.has(event.id)) continue;
+    try { await post(event); sent.add(event.id); result.posted.push(event.id); }
+    catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
+  }
+  for (const node of findDagWaitingNeedsReview(runs, { now })) {
+    const event = buildStallEvent(node, now);
+    if (sent.has(event.id)) continue;
+    try { await post(event); sent.add(event.id); result.posted.push(event.id); }
+    catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
+  }
   for (const stall of findDagStalls(runs, { now, thresholdMs })) {
     const event = buildStallEvent(stall, now);
     if (sent.has(event.id)) continue;
@@ -296,7 +357,7 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
     if (running) return;
     running = true;
     try {
-      const result = await sweepDagStalls({ runs: store.listRuns(), post, sent: sentStore, thresholdMs });
+      const result = await sweepDagStalls({ runs: store.listRuns(), post, sent: sentStore, thresholdMs, directory });
       for (const id of result.posted) log(`[dag-stall] 已唤醒调度会话：${id}`);
       if (result.errors.length) log(`[dag-stall] 投递失败（下轮重试）：${result.errors.join('；')}`);
     } catch (error) { log(`[dag-stall] 巡检失败：${error.message}`); }
