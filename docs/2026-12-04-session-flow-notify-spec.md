@@ -117,6 +117,8 @@
 
 ## 7. 整合审阅（integration-review，run dagrun-mx8tnewz-c8411def g1a1，2026-12-04）
 
+复核：run dagrun-mx8u7c04-31ff1243 g1a2（同日重派，原因是上一轮回执无效）。`origin/main` 仍为 `5a2d71f`，未有新合并；重跑 `npm test`（干净环境 3052 过、0 失败、2 跳过）与 `npm run test:browser`（全 PASS），全仓库仍无调度口令识别代码，以下结论不变。
+
 只读审阅，不替节点返工。审阅对象：`origin/main` `5a2d71f`，含本计划 7 个功能节点合并结果：#615 deploy-node-no-pr、#616 trusted-write-paths、#617 closeout-gating、#620 session-type-first-turn、#643 notify-clear-on-read、#650 review-via-chain、#655 closeout-ask-close。
 
 ### 7.1 结论
