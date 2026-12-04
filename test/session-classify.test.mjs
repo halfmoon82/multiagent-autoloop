@@ -30,6 +30,7 @@ test('普通会话首轮提示用 S1 标准替换模糊的「跨模块新能力�
   assert.match(prompt, /跨会话|跨天/);
   assert.match(prompt, /三条都满足|同时满足/);
   assert.match(prompt, /拿不准.{0,6}不升级/);
+  assert.match(prompt, /首轮回复就必须先给 S1 评分行/, '复杂改造类需求首轮必答 S1，不得推迟到需求确认之后');
   assert.match(prompt, /走复杂流程/);
   assert.match(prompt, /S1：<总分>→建议设计会话/, '只在建议升级时输出固定格式的评分行');
   assert.match(prompt, /日常.{0,12}不输出评分行/);
