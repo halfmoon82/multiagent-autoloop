@@ -49,7 +49,7 @@
 | `src/review-claim.mjs` | PR 审阅占位（PR 评论记录、服务器时间判先后、持有者校验与按审过提交合并） | 审阅结论判定、PR 创建、分级口径 |
 | `src/server.mjs` | 本机 HTTP API、静态资源、安全校验和路由允许列表 | 调度业务状态存储 |
 | `public/` | 状态展示、表单和交互 | 密钥、直接 Hub 访问、业务文件写入 |
-| `scripts/` | 通用启动入口、`detour.mjs` 频限绕行 CLI、`review-claim.mjs` 审阅占位 CLI | 真实试点绝对路径或项目部署逻辑 |
+| `scripts/` | 通用启动入口、`detour.mjs` 频限绕行 CLI、`review-claim.mjs` 审阅占位 CLI、`pr-review-register.mjs` 登记待审阅 PR CLI | 真实试点绝对路径或项目部署逻辑 |
 | `test/` | 单元、集成和假 Hub 浏览器回归 | 真实模型调用、真实项目数据依赖 |
 
 修改跨模块行为时，先写拥有该行为的边界测试。不要把目标项目的异常错误转移到控制台修补。
@@ -113,6 +113,7 @@ npm run test:browser
 - 会话内命令 cwd 纪律（2026-12-02 主人多次被确认卡打扰后确立）：worker/审阅等被派发会话的所有命令 cwd 必须落在项目工作区内——审阅用 detached worktree 也建在 `.worktrees/` 下，临时文件写 worktree 内或项目内临时路径，不写 `/tmp`；命令不串链（串链触发 mutating 剥离预授权）。cwd 越出项目工作区会命中控制台权限层 fail-safe（`src/session-permission.mjs`），每条命令都向主人弹确认卡；派发 prompt 必须显式写入本条。
 - 提交前运行适用测试、`git diff --check`、敏感信息扫描，并审阅 staged diff。
 - PR 创建后自动派发独立、非作者视角 reviewer，按 [docs/review-severity.md](docs/review-severity.md) 分级：P0（真实丢钱/丢数据/泄露）、P1（主流程坏或结果错）、P2（常见场景回归）、P3（其余）。只有“会真实发生 + 本 PR 造成 + 后果够级”三条同时满足才算 P0–P2；对抗场景只在本 PR 改到外部输入、多租户、资金、隐私/凭据四类代码路径时按拦截审，且只防外部一方，worker 与作者 Agent 一律按合作方。
+- 后台/调度会话（worker，非控制台普通会话）开的 PR 不在审阅链自动登记范围（自动登记只读控制台权限审计里的普通会话 `gh pr create`）：开完先跑 `node scripts/pr-review-register.mjs --repo <owner/name> --pr <号>` 补登记，脚本校验仓库名单与 PR 状态、按 PR+head 幂等投递；登记后审阅与合并仍由 Hub 链承接，不自己派 reviewer、不轮询（2026-12-04 实证：#652 挂了 78 分钟无人审、#664 靠人工补登记）。
 - 审阅前先用 `scripts/review-claim.mjs claim` 占位，被他人占位（退出码 3）即停止；合并只能用 `review-claim.mjs merge`（校验持有者与审过的提交），不得直接 `gh pr merge`。详见 [docs/review-severity.md](docs/review-severity.md)「审阅占位」。
 - P0–P2 逐条核实并修复，重跑测试、推同一分支、复审；清零且验证绿后 squash 合并。P3 不拦合并，登记在 PR 描述“已知后续”。返工最多三轮，超限停止并报告分歧。
 - 合并授权（2026-11-30 主人定）：独立审阅 P0–P2 清零且验证绿即视为已获合并授权，直接用 `scripts/review-claim.mjs merge` 合并，不再逐次请示主人；禁止用 `git push` 直推 main 的方式合并。文档级小修（§10 落盘口径）直推 main 由控制面按 git 证据预授权（`src/protected-push.mjs`），含代码改动仍出决策卡。
