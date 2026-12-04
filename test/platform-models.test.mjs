@@ -65,6 +65,34 @@ test('console-backed ACP development tiers keep edit/default and model flags wit
   }
 });
 
+test('Antigravity tier agent generation keeps model IDs in metadata instead of unsupported CLI flags', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-antigravity-tiers-'));
+  const agy = path.join(root, 'agy');
+  const raw = baseRules();
+  raw.agents.antigravity = { name: 'Antigravity', worker: 'w', use: 'acp', command: [agy, 'acp'], access: 'edit' };
+  const config = setup(raw);
+  try {
+    writeFileSync(agy, `#!${process.execPath}\nif (process.argv[2] === '--version') { console.log('fixture agy'); process.exit(0); }\nprocess.stdin.on('data', chunk => { const request = JSON.parse(chunk.toString()); const result = request.id === 1 ? { protocolVersion: 1 } : { sessionId: 'fixture', configOptions: [{ id: 'mode', options: [{ value: 'default' }, { value: 'accept-edits' }] }] }; process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n'); });\n`);
+    chmodSync(agy, 0o755);
+    const input = settings({
+      platforms: { ...settings().platforms, antigravity: { light: 'gemini-4-neon-high', standard: 'gemini-4-neon-xhigh', heavy: 'gemini-4-hydrogen-medium' } },
+      roles: { dev: { primary: 'antigravity', fallback: 'claude' }, review: { primary: 'antigravity', fallback: 'codex-full' }, coord: { primary: 'antigravity', fallback: 'claude' } },
+      sessions: { coord: { tier: 'light' }, design: { platform: 'antigravity', tier: 'light' }, normal: { platform: 'antigravity', tier: 'standard' } },
+    });
+    await applyPlatformModels(config, input, {
+      ...opts,
+      env: { ...process.env, HOME: root },
+    });
+    const saved = rulesOf(config);
+    for (const [tier, model] of [['light', 'gemini-4-neon-high'], ['standard', 'gemini-4-neon-xhigh'], ['heavy', 'gemini-4-hydrogen-medium']]) {
+      const agent = saved.agents[`antigravity-tier-${tier}`];
+      assert.deepEqual(agent.command, [agy, 'acp']);
+      assert.equal(agent.model, model);
+      assert.ok(!agent.command.includes('--model') && !agent.command.includes('-m'));
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(config.root, { recursive: true, force: true }); }
+});
+
 test('平台自动发现：只列 AI 执行者，排除脚本与生成的分档执行者；带默认模型与可选模型', () => {
   const raw = baseRules();
   raw.agents['workbuddy-tier-light'] = { ...raw.agents.workbuddy };

@@ -31,6 +31,7 @@ const WRITE_ROLES = new Set(['dev', 'coord']);
 // 设计会话固定 plan 模式、普通会话 default 模式，所有越出预授权范围的请求都出会话内决策卡由主人裁定。
 const SESSION_USES = new Set(['codex', 'claude', 'acp', 'console-acp']);
 const isAcp = agent => agent.use === 'acp' || agent.use === 'console-acp';
+const isAntigravity = agent => Array.isArray(agent?.command) && path.basename(agent.command[0] || '') === 'agy';
 
 export const tierAgentId = (platform, tier) => `${platform}-tier-${tier}`;
 export function parseTierAgent(id) {
@@ -75,13 +76,13 @@ export { codexHasCustomProvider };
 export const defaultProbe = agent => probePlatformSync(agent);
 export const defaultProbeAsync = (agent, options = {}) => probePlatform(agent, options);
 
-async function asyncPlatformProbe(raw, { includeAntigravity = true, env = process.env } = {}) {
+async function asyncPlatformProbe(raw, { includeAntigravity = true, env = process.env, probePlatform = defaultProbeAsync } = {}) {
   const keyOf = agent => JSON.stringify([agent.use, agent.program, agent.command]);
   const agents = new Map(Object.entries(raw.agents || {}).filter(([id, agent]) => !parseTierAgent(id) && !isCoordAgent(id) && !NON_AI_USES.has(agent.use)).map(([, agent]) => [keyOf(agent), agent]));
   const worker = Object.entries(raw.agents || {}).find(([id, agent]) => agent.worker && !parseTierAgent(id) && !isCoordAgent(id) && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.[1]?.worker;
   const virtual = includeAntigravity ? antigravityAgent({ worker, env }) : null;
   if (virtual && ![...agents.values()].some(agent => isAcp(agent) && JSON.stringify(agent.command) === JSON.stringify(virtual.command))) agents.set(keyOf(virtual), virtual);
-  const results = new Map(await Promise.all([...agents].map(async ([key, agent]) => [key, await defaultProbeAsync(agent, { env })])));
+  const results = new Map(await Promise.all([...agents].map(async ([key, agent]) => [key, await probePlatform(agent, { env })])));
   return agent => results.get(keyOf(agent)) || {};
 }
 export async function readPlatformModelsAsync(config, options = {}) {
@@ -336,8 +337,9 @@ function tierAgent(base, tier, model) {
   const agent = { ...base, name: `${base.name || 'agent'}·${tier}` };
   if (Array.isArray(base.command)) agent.command = withoutModelArguments(base.command, base.use);
   if (isAcp(base) && Array.isArray(base.command)) {
-    agent.command = [...agent.command, '--model', model];
-    delete agent.model;
+    agent.command = isAntigravity(base) ? agent.command : [...agent.command, '--model', model];
+    if (isAntigravity(base)) agent.model = model;
+    else delete agent.model;
   } else agent.model = model;
   return agent;
 }
@@ -451,13 +453,13 @@ function atomicWrite(file, data) {
 }
 const stamp = now => now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, '').replace('T', '-');
 
-export async function applyPlatformModels(config, input, { check, catalog = defaultCatalog, dagProjects = [], fullAccessCapability = fullAccessCapabilityFor, env = process.env, now = () => new Date() } = {}) {
+export async function applyPlatformModels(config, input, { check, catalog = defaultCatalog, dagProjects = [], fullAccessCapability = fullAccessCapabilityFor, env = process.env, now = () => new Date(), probePlatform = defaultProbeAsync } = {}) {
   if (typeof check !== 'function') throw new PlatformModelsError('缺少中台配置校验', 500);
   try {
     return await withStateLockAsync(config, async () => {
       const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
       // 与读取接口同一偏好算平台 id（已保存设置 → 当前工作分配），页面提交的 id 才对得上。
-      const probe = await asyncPlatformProbe(raw, { env });
+      const probe = await asyncPlatformProbe(raw, { env, probePlatform });
       const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe, fullAccessCapability });
       const settings = validate(input, platforms);
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
