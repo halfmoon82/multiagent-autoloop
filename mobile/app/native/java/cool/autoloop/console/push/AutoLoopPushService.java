@@ -5,6 +5,9 @@ import com.huawei.hms.push.RemoteMessage;
 
 import org.json.JSONObject;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+
 import cool.autoloop.console.notify.AppVisibility;
 import cool.autoloop.console.notify.NotifyChannels;
 
@@ -80,6 +83,23 @@ public class AutoLoopPushService extends HmsMessageService {
       descriptor.put("reply", new JSONObject().put("choices", new org.json.JSONArray()).put("allowText", true));
     }
     return descriptor;
+  }
+
+  /**
+   * 推送通知 tag：与服务端 src/push-dispatch.mjs notifyTag 同算法（测试锁定）——
+   * kind + ":" + SHA-256(UTF-8 id) 前 8 字节小写 hex；id 为空时只用 kind。App 按它撤销已读/已处理的系统推送通知。
+   */
+  public static String notifyTag(String kind, String id) {
+    String k = kind == null || kind.isEmpty() ? "autoloop" : kind;
+    if (id == null || id.isEmpty()) return k.length() > 40 ? k.substring(0, 40) : k;
+    try {
+      byte[] hash = MessageDigest.getInstance("SHA-256").digest(id.getBytes(StandardCharsets.UTF_8));
+      StringBuilder hex = new StringBuilder();
+      for (int i = 0; i < 8; i++) hex.append(String.format("%02x", hash[i]));
+      return (k.length() > 23 ? k.substring(0, 23) : k) + ":" + hex;
+    } catch (Exception e) {
+      return k;
+    }
   }
 
   /** kind → 通知渠道：待我允许归入会话渠道（高重要度、无直复动作）。 */
