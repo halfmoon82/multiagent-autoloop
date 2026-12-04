@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "designDigest": "1d9cfbd81ebdb4821904d81132bedde970d186511d4097659889d9b8dd2a1f3c",
-  "confirmedAt": "2026-11-19",
+  "designDigest": "83fa6237970a1c96b56015c4d43aa80d7746a7314b707dea552a8db003504a60",
+  "confirmedAt": "2026-12-04",
   "evidence": "docs/design/2026-11-16-parallel-dag/README.md#基线修订记录"
 }
