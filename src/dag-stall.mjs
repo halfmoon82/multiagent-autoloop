@@ -210,7 +210,11 @@ export function findDagWaitingNeedsReview(runs, { now = Date.now(), thresholdMs 
 // 控制器心跳（2026-12-04）：控制器一轮 tick 是单飞的，某一步挂住（外部调用不返回、槽位恢复极慢）时
 // 整个进程内的 DAG 一起停摆，publish 不再落盘，界面上只看到节点「不动」。dag-runtime 每轮成功后刷新
 // 本 run 控制器锁文件的 mtime 作为心跳；超过阈值没更新即视为停摆，交调度会话核实。
-export const CONTROLLER_HEARTBEAT_STALL_MS = 5 * 60 * 1000;
+// 2026-12-04 主人关注唤醒成本：正常槽位恢复最慢一两分钟，5 分钟容易误报；放宽到 10 分钟照样能发现真停摆。
+export const CONTROLLER_HEARTBEAT_STALL_MS = 10 * 60 * 1000;
+// 每条链两次唤醒的最小间隔：中台不可达/抖动时不会连环叫醒调度会话（同一故障本就有事件 ID 去重，
+// 这里防的是「故障反复出现」，每次都是一整轮调度会话的费用）。
+export const WAKE_COOLDOWN_MS = 30 * 60 * 1000;
 export function findDagControllerStalled(runs, { directory, now = Date.now(), thresholdMs = CONTROLLER_HEARTBEAT_STALL_MS } = {}) {
   const stalled = [];
   if (!directory) return stalled;
@@ -297,48 +301,52 @@ export function buildStallEvent(stall, now = Date.now()) {
 }
 
 // sent 记本进程已被中台收下的事件 ID，避免每轮重复投递；进程重启后由中台按事件 ID 去重兜底。
-export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.now(), thresholdMs = STALL_THRESHOLD_MS, directory = null } = {}) {
+export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.now(), thresholdMs = STALL_THRESHOLD_MS, directory = null,
+  cooldownMs = WAKE_COOLDOWN_MS, lastWoke = new Map() } = {}) {
   const result = { posted: [], errors: [] };
+  // 冷却 + 合并：一轮巡检里同一条链只叫一次（多个节点/多种故障合并成第一条），且 30 分钟内不再叫第二次。
+  // 代价是同一链的其他故障要等冷却过去才报；收益是正常抖动不会连环烧一轮调度会话。
+  const cooled = runId => Number.isFinite(lastWoke.get(runId)) && now - lastWoke.get(runId) < cooldownMs;
   for (const node of findDagControllerStalled(runs, { directory, now })) {
     const event = buildStallEvent(node, now);
-    if (sent.has(event.id)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); }
+    if (sent.has(event.id) || cooled(node.runId)) continue;
+    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
     catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
   }
   for (const node of findDagWaitingNeedsReview(runs, { now })) {
     const event = buildStallEvent(node, now);
-    if (sent.has(event.id)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); }
+    if (sent.has(event.id) || cooled(node.runId)) continue;
+    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
     catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
   }
   for (const stall of findDagStalls(runs, { now, thresholdMs })) {
     const event = buildStallEvent(stall, now);
-    if (sent.has(event.id)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); }
+    if (sent.has(event.id) || cooled(stall.runId)) continue;
+    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(stall.runId, now); }
     catch (error) { result.errors.push(`${stall.runId}/${stall.nodeId}：${error.message}`); }
   }
   for (const node of findDagClaimedStalls(runs, { now, thresholdMs: CLAIMED_STALL_THRESHOLD_MS })) {
     const event = buildStallEvent(node, now);
-    if (sent.has(event.id)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); }
+    if (sent.has(event.id) || cooled(node.runId)) continue;
+    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
     catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
   }
   for (const node of findDagGated(runs, { now, thresholdMs })) {
     const event = buildStallEvent(node, now);
-    if (sent.has(event.id)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); }
+    if (sent.has(event.id) || cooled(node.runId)) continue;
+    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
     catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
   }
   for (const node of findDagBlockedDormant(runs, { now })) {
     const event = buildStallEvent(node, now);
-    if (sent.has(event.id)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); }
+    if (sent.has(event.id) || cooled(node.runId)) continue;
+    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
     catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
   }
   for (const node of findDagWaitingDormant(runs, { now })) {
     const event = buildStallEvent(node, now);
-    if (sent.has(event.id)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); }
+    if (sent.has(event.id) || cooled(node.runId)) continue;
+    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
     catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
   }
   return result;
@@ -352,12 +360,14 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
   // sent 持久化到 dag-runs 旁的文件（wakeSentFile）；服务重启不重投已发过的卡住/恢复事件。可由调用方注入（共享给进度唤醒）。
   const sentStore = sent || createSentStore({ file: wakeSentFile(directory) });
   const post = event => hub(config, '/v1/events', { method: 'POST', body: event, auth: 'source' });
+  // 每条链最近一次唤醒时刻：跨轮次保留，30 分钟冷却才成立（进程重启重置，最坏是多叫一次）。
+  const lastWoke = new Map();
   let timer = null; let running = false;
   const tick = async () => {
     if (running) return;
     running = true;
     try {
-      const result = await sweepDagStalls({ runs: store.listRuns(), post, sent: sentStore, thresholdMs, directory });
+      const result = await sweepDagStalls({ runs: store.listRuns(), post, sent: sentStore, thresholdMs, directory, lastWoke });
       for (const id of result.posted) log(`[dag-stall] 已唤醒调度会话：${id}`);
       if (result.errors.length) log(`[dag-stall] 投递失败（下轮重试）：${result.errors.join('；')}`);
     } catch (error) { log(`[dag-stall] 巡检失败：${error.message}`); }
