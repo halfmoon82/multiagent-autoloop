@@ -164,3 +164,26 @@ test('P2-1：dueAt 有推进则计数重置，正常等待不转人工', async (
   assert.ok(!n1.waiting.escalated);
   assert.equal(n1.waiting.dueAtMs, Date.parse(d2), '按新到期时间排自动复活');
 });
+
+// 2026-12-04 整合审阅事故：worker 报的 dueAt 在回执落地前就过去时，不能只靠 4 小时冷却静默重试，
+// 必须打 needsReview 让巡检叫醒调度会话核实阻塞条件（PR 是否已合并/窗口是否已到）。
+test('`dueAt` 在回执落地时已过去：标 needsReview，由巡检交代调度会话核实', async () => {
+  const s = setup([mkNode('n1')]);
+  await s.ctl.tick(); s.claimAll();
+  const past = new Date(s.clock.t - 5 * 60 * 1000).toISOString();
+  s.receipt('n1', 'dev', 'waiting', { detail: { dueAt: past, reason: '等待 PR 合并' } });
+  const snap = await s.ctl.tick();
+  const n1 = snap.nodes.n1;
+  assert.equal(n1.state, 'waiting');
+  assert.equal(n1.waiting.needsReview, true, '到期时间已过 → 必须标记待核实');
+  assert.equal(n1.waiting.escalated, false, '首次过期不算未推进，仍保留冷却复活');
+  assert.ok(n1.waiting.dueAtMs > s.clock.t, '冷却复活仍然保留，needsReview 只是加叫醒');
+});
+
+test('`dueAt` 在未来：不设 needsReview，安静等到期自动复活', async () => {
+  const s = setup([mkNode('n1')]);
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('n1', 'dev', 'waiting', { detail: { dueAt: DUE, reason: '窗口未满' } });
+  const snap = await s.ctl.tick();
+  assert.equal(snap.nodes.n1.waiting.needsReview, false, '未过期不叫醒，保持原有安静等待');
+});

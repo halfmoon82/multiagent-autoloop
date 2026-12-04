@@ -408,17 +408,21 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const stallCount = unadvanced ? (prev.stallCount || 0) + 1 : 0;
     const escalated = Boolean(due) && stallCount >= WAIT_STALL_LIMIT;
     const dueAtMs = !due || escalated ? null : due.ms > at ? due.ms : at + WAIT_MIN_PARK_MS;
+    // 报告里写的到期时间在回执落地时已经过去：阻塞条件很可能已经解除（PR 已合并/窗口已到），
+    // 但控制器自己判断不了。标 needsReview，由 dag-stall 巡检 15 分钟后叫醒调度会话核实——
+    // 否则会像 2026-12-04 整合审阅那样静默冷却 4 小时，只能靠主人肉眼发现问题。
+    const needsReview = Boolean(due && due.ms <= at);
     n.state = 'waiting'; n.todo = null;
     n.blockedRole = null; n.blockedReason = null;
     n.waiting = {
       role: run.role, runId: run.runId, generation: run.generation, attempt: run.attempt,
-      dueAt: due ? due.iso : null, reportedDueAtMs: due ? due.ms : null, dueAtMs,
+      dueAt: due ? due.iso : null, reportedDueAtMs: due ? due.ms : null, dueAtMs, needsReview,
       stallCount, escalated,
       reason: String(detail.reason ?? detail.tests ?? '').slice(0, 300) || null, at,
     };
     log(escalated
       ? `[dag] 节点 ${id} 报告到期时间连续 ${stallCount} 次未推进（最后报告 ${due.iso}），转调度会话接手，不再自动复活`
-      : `[dag] 节点 ${id} 进入等待：${due ? (dueAtMs === due.ms ? `到期 ${due.iso} 自动复活` : `报告到期 ${due.iso} 已过，冷却至 ${new Date(dueAtMs).toISOString()} 自动复活`) : '未给到期时间，待调度会话接手'}${n.waiting.reason ? `（${n.waiting.reason}）` : ''}`);
+      : `[dag] 节点 ${id} 进入等待：${due ? (dueAtMs === due.ms ? `到期 ${due.iso} 自动复活` : `报告到期 ${due.iso} 已过，冷却至 ${new Date(dueAtMs).toISOString()} 自动复活，同时提醒调度会话核实阻塞条件`) : '未给到期时间，待调度会话接手'}${n.waiting.reason ? `（${n.waiting.reason}）` : ''}`);
     await releaseNodeSlot(root, st, id);
   }
 

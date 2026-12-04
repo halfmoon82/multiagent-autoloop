@@ -4,7 +4,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createController, HUB_TERMINAL } from './dag-controller.mjs';
 import { createGhAdapter } from './dag-gh.mjs';
@@ -209,6 +209,10 @@ export function startDagControllers({ config, store, directory = path.join(confi
         if (!held?.ctl) continue;
         try {
           const snap = await held.ctl.tick();
+          // 心跳：每轮推进成功后刷新本 run 控制器锁文件的 mtime。dag-stall 靠它判断控制器是否停摆——
+          // tick 是单飞的，某一步挂住就再也不会写 publish，界面上只看到节点不动（2026-12-04 事故）。
+          try { if (held.lock?.file) { const stamp = new Date(); utimesSync(held.lock.file, stamp, stamp); } }
+          catch { /* 心跳刷新失败不影响推进，由巡检按旧心跳报警 */ }
           // tick 已持久化后再叫醒：中台侧按 subject 串起同一链的事项，重复事件 ID 去重。
           if (snap?.progress?.length) {
             try { await notifyProgress(rootRun, snap); }
