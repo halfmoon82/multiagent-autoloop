@@ -6,7 +6,7 @@ import { ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createSentStore, wakeSentFile, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, CONTROLLER_HEARTBEAT_STALL_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
+import { createSentStore, wakeSentFile, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
 
 const pushFails = s => { s.publisher.commitPr = async () => { throw new Error("git push failed: could not read Username for 'https://github.com': terminal prompts disabled"); }; };
 const toReview = async s => { await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); };
@@ -440,13 +440,59 @@ test('sweep：needsReview 唤醒一次后不重复；心跳停摆独立唤醒', 
   const run = { runId: 'r1', nodeId: ROOT_NODE, status: 'running', project: '/p', planId: 'p1', publish: { nodes: {
     n1: { state: 'waiting', waiting: { dueAt: '2026-12-03T23:45:00.000Z', dueAtMs: now + 3600_000, needsReview: true, at: old.getTime() } },
   } } };
-  const posted = []; const sent = new Set();
+  const posted = []; const sent = new Set(); const lastWoke = new Map();
   const post = async event => { posted.push(event); return { event: 1 }; };
-  await sweepDagStalls({ runs: [run], post, sent, now, directory: dir });
-  const kinds = posted.map(e => e.id);
-  assert.ok(kinds.some(id => id.includes(':n1:')), '过期等待要叫醒');
-  assert.ok(kinds.some(id => id.includes(`:${ROOT_NODE}:`)), '心跳停摆要叫醒');
+  await sweepDagStalls({ runs: [run], post, sent, now, directory: dir, lastWoke });
+  assert.equal(posted.length, 1, '同一条链一轮巡检只叫醒一次（等待与心跳合并）');
+  assert.ok(posted[0].id.includes(`:${ROOT_NODE}:`), '控制器停摆优先于节点等待被报出');
   const before = posted.length;
-  await sweepDagStalls({ runs: [run], post, sent, now: now + 60_000, directory: dir });
-  assert.equal(posted.length, before, '同一段等待/同一次停摆不重复唤醒');
+  await sweepDagStalls({ runs: [run], post, sent, now: now + 60_000, directory: dir, lastWoke });
+  assert.equal(posted.length, before, '同一段等待/同一次停摆/冷却期内不重复唤醒');
+  // 心跳正常但等待仍待核实的链：单独一条链时由等待那一路叫醒
+  const dir2 = mkdtempSync(path.join(tmpdir(), 'dag-hb-sweep2-'));
+  const lock2 = path.join(dir2, 'r2.controller.lock');
+  writeFileSync(lock2, '222');
+  const run2 = { ...run, runId: 'r2' };
+  const posted2 = []; const sent2 = new Set();
+  await sweepDagStalls({ runs: [run2], post: async e => { posted2.push(e); return { event: 1 }; }, sent: sent2, now, directory: dir2 });
+  assert.equal(posted2.length, 1);
+  assert.ok(posted2[0].id.includes(':n1:'), '心跳正常时由过期等待那一路叫醒');
+});
+
+// ── 2026-12-04 唤醒经济性：同链一轮只叫一次 + 30 分钟冷却 ─────────────────────
+test('sweep：同一条链多节点卡住只叫一次（合并），冷却内再现故障不再叫', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-cool-'));
+  const now = 1_000_000_000_000;
+  const old = now - STALL_THRESHOLD_MS - 1;
+  const run = { runId: 'r1', nodeId: ROOT_NODE, status: 'running', project: '/p', planId: 'p1', publish: { nodes: {
+    n1: { state: 'dev', lastError: 'boom-1', errorSince: old, errorCount: 2 },
+    n2: { state: 'dev', lastError: 'boom-2', errorSince: old, errorCount: 2 },
+    n3: { state: 'dev', lastError: 'boom-3', errorSince: old, errorCount: 2 },
+  } } };
+  const posted = []; const sent = new Set(); const lastWoke = new Map();
+  const post = async event => { posted.push(event); return { event: 1 }; };
+  await sweepDagStalls({ runs: [run], post, sent, now, directory: dir, lastWoke });
+  assert.equal(posted.length, 1, '三个节点同时卡住只叫一次调度会话');
+  const first = posted[0];
+  // 30 分钟冷却内换了故障（新事件 ID）也不再叫醒
+  const later = { ...run, publish: { nodes: { n1: { state: 'dev', lastError: 'another', errorSince: now + 1000, errorCount: 1 } } } };
+  await sweepDagStalls({ runs: [later], post, sent, now: now + 60_000, directory: dir, lastWoke });
+  assert.equal(posted.length, 1, '冷却期内同链不再唤醒');
+  // 冷却过去后可以再叫
+  await sweepDagStalls({ runs: [later], post, sent, now: now + WAKE_COOLDOWN_MS + 1000, directory: dir, lastWoke });
+  assert.equal(posted.length, 2, '冷却过后新故障可以再唤醒一次');
+  assert.ok(first.id.includes(':n1:'), '合并后取本轮第一条故障');
+});
+
+test('sweep：不同链互不影响冷却', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-cool2-'));
+  const now = 1_000_000_000_000;
+  const old = now - STALL_THRESHOLD_MS - 1;
+  const mk = id => ({ runId: id, nodeId: ROOT_NODE, status: 'running', project: '/p', planId: 'p1', publish: { nodes: {
+    a: { state: 'dev', lastError: 'boom', errorSince: old, errorCount: 2 },
+  } } });
+  const posted = []; const sent = new Set(); const lastWoke = new Map();
+  const post = async event => { posted.push(event); return { event: 1 }; };
+  await sweepDagStalls({ runs: [mk('r1'), mk('r2')], post, sent, now, directory: dir, lastWoke });
+  assert.equal(posted.length, 2, '两条不同的链各叫一次');
 });
