@@ -121,11 +121,18 @@
 
 复核：run dagrun-mx8uxdtv-d74409d9 g1a3（审阅 dagrun-mx8ultyz-0c0bd96d 以 R-1 判 rework）。本分支已合入 `origin/main` `d39dfa6`（新增 #652 dag-stall、#653 installer-safety，均不涉及本计划写范围）；干净环境 `npm test` 3070 项 3068 过、0 失败、2 跳过，`npm run test:browser` 全 PASS。`public/`、`mobile/app/www/` 仍无调度口令识别代码，R-1 仍成立。R-1 要改的是 `public/app.mjs`、`mobile/app/www/pages/sessions.mjs` 与新测试，不在本节点写范围（只有本文件）；本节点按契约「发现 P0–P2 即拦截，不替节点返工」只能拦截，重派本节点无法消除 R-1，需由调度方加补丁节点实现后再重跑整合审阅。
 
+复核：run dagrun-mx8vxuak-647a8b87 g2a1（重派原因 change-approach：R-1 的补丁已由 PR #660 `feat/dispatch-prompt-preselect` 头 `5523ebc` 单独实现，本轮改为审阅「main + #660」的合并结果，不再只看 main）。
+- 审阅对象：`origin/main` `d3bc88f` 本地合入 #660 头 `5523ebc`（无冲突，合并点 `224e93a`，只在临时检出里做，不推送）。
+- 验证：干净环境 `npm test` 3083 项 3081 过、0 失败、2 跳过；`npm run test:browser` 六个 spec 全 PASS（含 #660 新增的「口令→预选调度并说明」「手动改回普通后不被覆盖」两条断言）。两套全量测试并行跑时，#647 的语音浏览器用例 `test/web-voice-browser.test.mjs` 在两棵树上都因机器负载超时；它单独跑 4/4 过，串行重跑全量也过，不是本计划的问题。单看 `origin/main` `d3bc88f`：3078 项，除这条负载超时外全部通过。
+- 设计面：冻结 verifier 的 15 个 `design:` 标记逐文件全部命中，#660 新增的 `design:newsession-dispatch-preselect` 两端都有；`UPGRADE_TEXT`、`CLOSEOUT_ASK_TEXT`、`NEW_SESSION_DEFAULT_HINT` 两端逐字相同；网页与 App 的口令判定函数逐行相同（`public/dispatch-prompt.mjs`、`mobile/app/www/pages/dispatch-prompt.mjs`）。
+- R-1 核对（Spec §3 补充验收四条）：①命中「计划路径」或「两个及以上指令词」时，两端都预选调度会话并给一行说明，网页创建时发 `typeOverride`，App 发 `state.selectedKind`；②手动点类型后网页 `typePicked`、App `kindPicked` 锁定，输入不再改；③普通文本不命中，保持普通会话；④服务端缺省仍为 `normal`，`session-classify` 没有动。App 的新模块走 `/mobile/pages/<kebab>.mjs` 规则放行，网页的新模块在 `src/server.mjs` 白名单里放行。**R-1 在 #660 里已解决，没有新的 P0–P2。**
+- 结论改为**有条件放行**：#660 合入 main 后，本计划没有剩余拦截项。#660 在本轮时仍是 open，CI `test` 还在跑；deploy-live 必须等 #660 合并后再执行。
+
 只读审阅，不替节点返工。审阅对象：`origin/main` `5a2d71f`，含本计划 7 个功能节点合并结果：#615 deploy-node-no-pr、#616 trusted-write-paths、#617 closeout-gating、#620 session-type-first-turn、#643 notify-clear-on-read、#650 review-via-chain、#655 closeout-ask-close。
 
 ### 7.1 结论
 
-**拦截：1 项 P1（§7.4 R-1）。** 主人 2026-12-04 定的「调度口令走新建页预选」（PRD §1.2b、本文 §3 session-type-first-turn 末两条、台账 `decision-dispatch-prompt-preselect-20261204`）网页和 App 都没有实现，deploy-live 不应在它补上之前执行。其余成功标准在代码与测试层面满足；全量验证绿。
+**g2a1 更新：有条件放行。** R-1 已由 PR #660 补齐（见本节开头 g2a1 复核）；#660 合入后没有 P0–P2，deploy-live 等 #660 合并后再执行。以下是 g1 时的结论：**拦截：1 项 P1（§7.4 R-1）。** 主人 2026-12-04 定的「调度口令走新建页预选」（PRD §1.2b、本文 §3 session-type-first-turn 末两条、台账 `decision-dispatch-prompt-preselect-20261204`）网页和 App 都没有实现，deploy-live 不应在它补上之前执行。其余成功标准在代码与测试层面满足；全量验证绿。
 
 ### 7.2 验证
 
@@ -157,11 +164,11 @@
 | 6 | 收口全部处理完问一次是否关闭；选保留本轮不再问 | `test/session-closeout-ask-close.test.mjs:29/37/58/79` | 满足 |
 | 7 | 声明 `producesPr:false` 的节点无提交直接进审阅、accepted 即验收 | `test/dag-controller-no-pr.test.mjs:9/22`；计划 `deploy-live` 已带 `producesPr:false` | 满足 |
 | 8 | 未声明的节点无提交仍按失败重派 | `test/dag-controller-no-pr.test.mjs:40` | 满足 |
-| 追加 | 调度口令预选（§3 补充验收） | 两端新建页 `input` 只刷新表单（`public/app.mjs:847`、`sessions.mjs:1914`），全仓库无口令识别代码与测试；#620 合并头 `9f0d450` 同样没有 | **未实现（R-1）** |
+| 追加 | 调度口令预选（§3 补充验收） | g1：两端新建页 `input` 只刷新表单，全仓库无口令识别代码与测试。g2a1：#660 `5523ebc` 补齐，有 `test/dispatch-prompt.test.mjs` 同表比对和 `test/browser.spec.mjs` 预选断言 | g1 未实现（R-1）；**g2a1 在 main + #660 上满足，等 #660 合并** |
 
 ### 7.5 剩余问题清单
 
-- **R-1（P1，拦截）调度口令预选缺失。** 决定于 2026-12-04 写入 PRD/Spec（提交 `2e2b29c`）并要求并入 #620，但 #620 最终合并内容不含该项，#608 已关闭。后果：主人拿派发口令新建会话会落到普通会话，普通会话不挂调度链工具，无法创建或推进 DAG，这正是主人指出的回退。需要一个补丁节点在网页与 App 新建页实现并补测试（§3 补充验收四条），合并后再执行 deploy-live。本节点写范围只有本文件，不代为实现。
+- **R-1（P1 → g2a1 已由 #660 解决，等合并）调度口令预选缺失。** g2a1 在 main + #660 上核对过四条补充验收，全部满足；#660 合并前 deploy-live 不执行。以下是 g1 时的原始描述： 决定于 2026-12-04 写入 PRD/Spec（提交 `2e2b29c`）并要求并入 #620，但 #620 最终合并内容不含该项，#608 已关闭。后果：主人拿派发口令新建会话会落到普通会话，普通会话不挂调度链工具，无法创建或推进 DAG，这正是主人指出的回退。需要一个补丁节点在网页与 App 新建页实现并补测试（§3 补充验收四条），合并后再执行 deploy-live。本节点写范围只有本文件，不代为实现。
 - **R-2（待真机）** 华为推送在 App 被杀时展示的通知能否按 tag 撤销，未真机验证；当前降级为下次打开 App 时一次性清理。部署后需主人真机看一次。
 - **R-3（P3，旧问题）** 部分测试未隔离 `AGENT_AUTOLOOP_HOME`、`ANTHROPIC_API_KEY`、`CLAUDECODE`，在 agent 会话里直接跑 `npm test` 会红 10 项，干净环境全绿。
 - **R-4（待主人）** S1 阈值为暂定，尚未用主人真实首句回放校准（PRD §7）。
