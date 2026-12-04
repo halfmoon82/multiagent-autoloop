@@ -140,7 +140,7 @@ test('归属解析：从权限审计取本会话的 git push / gh pr create / gi
     auditRow('git push origin feat/denied', { decision: 'denied' }),
     auditRow('git push origin feat/someone-else', { session: OTHER }),
     auditRow('git push origin --delete feat/old'),
-  ];
+  ].map(line => JSON.parse(line));
   const owned = sessionOwnership(audit, SID, { cwd: '/repo' });
   assert.deepEqual([...owned.branches].sort(), ['feat/local', 'feat/mine', 'feat/pr-head', 'feat/pushed-via-refspec', 'feat/wt']);
   assert.deepEqual([...owned.worktrees], [path.resolve('/repo', '.worktrees/w1')]);
