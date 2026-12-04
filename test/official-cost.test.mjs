@@ -65,6 +65,23 @@ test('probeCodexRun returns null when any completed turn has no official price e
   assert.equal(probeCodexRun({ root, homeDir: home, runId: 52 }), null);
 });
 
+test('probeCodexRun retries a terminal miss after rollout model evidence arrives', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-late-'));
+  const home = mkdtempSync(path.join(tmpdir(), 'official-cost-late-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(home, { recursive: true, force: true }); });
+  const threadId = 'eeee1111-2222-3333-4444-555566667777';
+  const dir = path.join(root, 'worker', 'runs', '54-1');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'stdout-1.log'), `${JSON.stringify({ type: 'thread.started', thread_id: threadId })}\n${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 10 } })}\n`);
+  assert.equal(probeCodexRun({ root, homeDir: home, runId: 54, now: () => 0 }), null);
+
+  const sessionDir = path.join(home, '.codex', 'sessions', '2026', '12', '04');
+  mkdirSync(sessionDir, { recursive: true });
+  writeFileSync(path.join(sessionDir, `rollout-${threadId}.jsonl`), '{"type":"session_meta","model":"gpt-6-luna"}\n');
+  const result = probeCodexRun({ root, homeDir: home, runId: 54, now: () => 16_000 });
+  assert.equal(result.amount, 0.000015);
+});
+
 test('attachOfficialCostToRuns preserves Hub cost and annotates only completed Codex estimates', t => {
   const root = mkdtempSync(path.join(tmpdir(), 'official-cost-attach-'));
   const home = mkdtempSync(path.join(tmpdir(), 'official-cost-attach-home-'));

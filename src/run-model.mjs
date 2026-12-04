@@ -10,11 +10,12 @@ import path from 'node:path';
 
 const TAIL_BYTES = 256 * 1024;
 const RUNNING_TTL_MS = 15000;
+const THREAD_MISS_TTL_MS = 15000;
 const SESSION_SEARCH_DAYS = 14;
 
 const terminalCache = new Map();   // runId → model|null
 const runningCache = new Map();    // runId → { at, model }
-const threadCache = new Map();     // threadId → model|null（会话文件不可变）
+const threadCache = new Map();     // threadId → { model, at }；命中模型稳定，未找到文件短 TTL
 
 const readTail = file => {
   const fd = openSync(file, 'r');
@@ -33,8 +34,10 @@ const lastMatch = (text, pattern) => {
 };
 
 // 在 ~/.codex/sessions 下按 thread_id 找 rollout 文件（按日期目录组织，只翻最近 N 天）。
-export function resolveCodexThreadModel(homeDir, threadId) {
-  if (threadCache.has(threadId)) return threadCache.get(threadId);
+export function resolveCodexThreadModel(homeDir, threadId, { now = () => Date.now() } = {}) {
+  const cached = threadCache.get(threadId);
+  if (cached?.model) return cached.model;
+  if (cached && now() - cached.at < THREAD_MISS_TTL_MS) return null;
   let model = null;
   try {
     const base = path.join(homeDir, '.codex', 'sessions');
@@ -50,7 +53,7 @@ export function resolveCodexThreadModel(homeDir, threadId) {
     }
     for (const file of files.sort()) model = lastMatch(readTail(file), /"model":"([^"]+)"/g) || model;
   } catch { /* 会话目录不可读：如实未采集 */ }
-  threadCache.set(threadId, model);
+  threadCache.set(threadId, { model, at: now() });
   return model;
 }
 

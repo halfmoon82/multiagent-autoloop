@@ -64,7 +64,12 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
   const id = Number(runId);
   if (!root || !Number.isSafeInteger(id) || id < 1 || !homeDir) return null;
   const key = `${path.resolve(root)}:${id}`;
-  if (terminalCache.has(key)) return terminalCache.get(key);
+  const terminalHit = terminalCache.get(key);
+  if (terminalHit) {
+    if (terminalHit.result) return terminalHit.result;
+    if (now() - terminalHit.at < RESULT_TTL_MS) return null;
+    terminalCache.delete(key);
+  }
   const cached = runningCache.get(key);
   if (!terminal && cached && now() - cached.at < RESULT_TTL_MS) return cached.result;
 
@@ -76,10 +81,10 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
     try { files = readdirSync(dir).filter(name => /^stdout-\d+\.log$/.test(name)).sort(); } catch { continue; }
     for (const name of files) {
       for (const event of completedUsageEvents(path.join(dir, name))) {
-        const model = event.threadId ? resolveCodexThreadModel(homeDir, event.threadId) : null;
+        const model = event.threadId ? resolveCodexThreadModel(homeDir, event.threadId, { now }) : null;
         const priced = calculateCodexOfficialCost({ model, usage: event.usage });
         if (!priced) {
-          if (terminal) terminalCache.set(key, null);
+          if (terminal) terminalCache.set(key, { at: now(), result: null });
           else runningCache.set(key, { at: now(), result: null });
           return null;
         }
@@ -99,7 +104,7 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
     models: [...models].sort(),
     completedTurns: completed,
   } : null;
-  if (terminal) terminalCache.set(key, result);
+  if (terminal) terminalCache.set(key, { at: now(), result });
   else runningCache.set(key, { at: now(), result });
   return result;
 }
