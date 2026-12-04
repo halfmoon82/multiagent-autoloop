@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { makeRepo, sh } from './helpers-git.mjs';
 import {
-  AUDIT_FILE, CHECK_WINDOW_MS, CLOSEOUT_QUIET_MS, createSessionCloseoutScanner, dagRunsComplete, filterOwnedItems, sessionOwnership,
+  AUDIT_FILE, CHECK_WINDOW_MS, CLOSEOUT_QUIET_MS, createSessionCloseoutScanner, dagRunsComplete, filterOwnedItems, readSessionDagRuns, sessionOwnership,
   trackSessionTransitions,
 } from '../src/session-closeout.mjs';
 import { STALL_GRACE_MS, detectStall } from '../src/closeout-stall.mjs';
@@ -120,6 +120,47 @@ test('调度会话默认对应关系：dag-runs 根 run 记有本会话 id 才�
   assert.equal(dagRunsComplete([{ status: 'queued' }]), false);
   assert.equal(dagRunsComplete([]), false);
   assert.equal(dagRunsComplete([{ status: 'done' }]), true);
+});
+
+// 真实根 run 记录格式（取自运行目录 dag-runs/dagrun-mx8hf77a-1c741b19.json 的字段，节点从简）：不带派发会话 id，
+// 只有 project 与 createdAt；控制器在全部节点 accepted 后才把 status 置为 done，其间一直是 queued。
+const realRoot = (over = {}) => ({
+  schema: 1, runId: 'dagrun-mx8hf77a-1c741b19', project: '/repo/auto', planId: '2026-12-04-session-flow-notify', nodeId: '__root__', role: 'dev',
+  generation: 1, attempt: 1, status: 'queued', slot: null, failures: 0, outcome: null, prs: [],
+  nodes: [{ id: 'closeout-gating', status: 'planned' }], remoteUrl: 'https://github.com/o/r.git', baseBranch: 'main',
+  createdAt: '2026-12-04T10:30:00.000Z', updatedAt: '2026-12-04T10:40:00.000Z',
+  publish: { nodes: { 'closeout-gating': { state: 'dev', slot: 5 } } }, ...over,
+});
+const writeRun = (root, run) => {
+  mkdirSync(path.join(root, 'dag-runs'), { recursive: true });
+  writeFileSync(path.join(root, 'dag-runs', `${run.runId}.json`), JSON.stringify(run));
+};
+const schedSession = (over = {}) => ({ kind: 'scheduling', project: '/repo/auto', cwd: '/repo/auto', createdAt: '2026-12-04T10:00:00.000Z', ...over });
+
+test('调度会话默认对应关系（真实记录格式）：同项目、会话创建后建的根 run 算它派发的；未完成不核查，done 才核查', async () => {
+  const running = fake(); writeRun(running.root, realRoot());
+  await idleThenScan(running, 31 * MIN, schedSession());
+  assert.equal(running.sent.length, 0, '真实格式根 run 仍 queued（DAG 未完成）：不核查');
+  const done = fake(); writeRun(done.root, realRoot({ status: 'done' }));
+  await idleThenScan(done, 31 * MIN, schedSession());
+  assert.equal(done.sent.length, 1, '真实格式根 run 已 done：核查');
+});
+
+test('调度会话默认对应关系：别的项目、会话创建前、会话关闭后、记着别的会话 id 的根 run 都不算', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'closeout-dagmap-'));
+  writeRun(root, realRoot({ runId: 'other-project', project: '/repo/else', status: 'done' }));
+  writeRun(root, realRoot({ runId: 'before', createdAt: '2026-12-04T09:59:59.000Z', status: 'done' }));
+  writeRun(root, realRoot({ runId: 'after-close', createdAt: '2026-12-04T12:00:00.000Z', status: 'done' }));
+  writeRun(root, realRoot({ runId: 'someone-else', sessionId: OTHER, status: 'done' }));
+  writeRun(root, { ...realRoot({ runId: 'node-run', status: 'done' }), nodeId: 'closeout-gating' });
+  const s = { id: SID, ...schedSession({ closedAt: '2026-12-04T11:00:00.000Z' }) };
+  assert.equal(readSessionDagRuns(root, s), null, '都不算本会话派发：对应关系查不到');
+  writeRun(root, realRoot({ runId: 'mine', status: 'queued' }));
+  assert.deepEqual(readSessionDagRuns(root, s), [{ runId: 'mine', status: 'queued' }]);
+  writeRun(root, realRoot({ runId: 'explicit', project: '/repo/else', createdAt: '2026-12-01T00:00:00.000Z', sessionId: SID, status: 'done' }));
+  assert.deepEqual(readSessionDagRuns(root, s).map(run => run.runId).sort(), ['explicit', 'mine'], '记着本会话 id 的根 run 照旧算');
+  assert.equal(readSessionDagRuns(root, { id: SID, kind: 'scheduling' }), null, '会话缺项目或创建时间时只认显式 id');
+  assert.equal(readSessionDagRuns(path.join(root, 'missing'), s), null, '目录读不到返回 null');
 });
 
 test('太监检测同口径：空闲不满 30 分钟不催，30 分整催', () => {
