@@ -247,9 +247,27 @@ export function fetchWithTimeout(fetchImpl, timeoutMs = REQUEST_TIMEOUT_MS) {
     const timedOut = new Promise((_, reject) => {
       timer = setTimeout(() => { controller.abort(); reject(Object.assign(new Error('request timeout'), { name: 'TimeoutError' })); }, timeoutMs);
     });
-    return Promise.race([Promise.resolve(doFetch(input, { ...init, signal: controller.signal })), timedOut]).finally(() => clearTimeout(timer));
+    timer?.unref?.(); // Node 测试/脚本环境不被到点前的计时器拖住退出
+    timedOut.catch(() => {}); // 响应体没人读时计时器仍会到点，拒绝不能变成未处理的 rejection
+    // 响应头到了不代表完事：隧道半死时响应体可能永远不来。计时器覆盖到响应体读完，
+    // json()/text() 等同样与它竞速（此前头一到就清计时器，body 读取永久挂起，页面加载既不渲染也不报错）。
+    const guardBody = response => {
+      if (!response || typeof response !== 'object') return response;
+      return new Proxy(response, {
+        get(target, prop) {
+          const value = target[prop];
+          if (typeof value !== 'function') return value;
+          if (prop === 'clone') return () => guardBody(target.clone());
+          if (BODY_READERS.has(prop)) return (...args) => Promise.race([Promise.resolve(value.apply(target, args)), timedOut]); // 计时器不在此清：clone 与原响应共用，读完一份不能让另一份失去保护
+          return value.bind(target);
+        },
+      });
+    };
+    return Promise.race([Promise.resolve(doFetch(input, { ...init, signal: controller.signal })), timedOut])
+      .then(guardBody, error => { clearTimeout(timer); throw error; });
   };
 }
+const BODY_READERS = new Set(['json', 'text', 'arrayBuffer', 'blob', 'formData']);
 
 /** 地址脱敏：只用于计时日志。IPv4 保留前两段，域名保留末两段，其余一律 `addr`。 */
 export function redactAddress(value) {
@@ -312,6 +330,59 @@ export function createInflightGate({ staleMs = 12000, now = () => Date.now() } =
   };
 }
 
+// ---------------------------------------------------------------------------
+// 定时自动刷新（与网页控制台双端一致）：网页端每 1~2 秒整包重取，App 此前只有会话详情页轮询，
+// 总览/DAG/会话列表/待办取到一次就停住（2026-12-03 主人真机：DAG 一小时 0%）。
+// 壳只负责「何时刷新当前 Tab」：到间隔、页面可见、在线、不在输入、上一拍已落定才派发事件；
+// 具体取哪些数据由各页监听 TAB_REFRESH_EVENT 自己决定，且只响应自己的 Tab。
+// 下拉刷新（source: 'pull'）与定时刷新（source: 'auto'）走同一事件，下拉只管当前 Tab。
+export const TAB_REFRESH_EVENT = 'autoloop:tab-refresh';
+// 手机走隧道，比网页端的 2 秒保守：会话列表 5 秒，其余 10 秒；产物页内容不随时间变化，不定时刷新。
+export const AUTO_REFRESH_MS = Object.freeze({ core: 10000, rules: 10000, rounds: 10000, todos: 10000, dag: 10000, sessions: 5000 });
+
+/**
+ * 当前 Tab 定时刷新调度器。dispatch(detail) 由壳实现（派发 TAB_REFRESH_EVENT）；
+ * 页面通过 detail.track(promise) 登记自己的加载，所有登记的落定后才放开在途闸（挂死超过 staleMs 可接管）。
+ */
+export function createAutoRefresher({
+  getTab, isActive = () => true, isVisible = () => true, isTyping = () => false, dispatch,
+  intervals = AUTO_REFRESH_MS, tickMs = 1000, staleMs = 12000,
+  now = () => Date.now(), setTimer = (fn, ms) => setInterval(fn, ms), clearTimer = id => clearInterval(id),
+} = {}) {
+  if (typeof getTab !== 'function' || typeof dispatch !== 'function') throw new TypeError('createAutoRefresher 需要 getTab 与 dispatch');
+  const gate = createInflightGate({ staleMs, now });
+  const lastByTab = new Map();
+  let lastAny = 0;
+  let forceNext = false;
+  let timer = null;
+  const tick = () => {
+    const tab = getTab();
+    const interval = tab ? intervals[tab] : undefined;
+    if (!interval) return;
+    if (!isActive() || !isVisible() || isTyping()) return;
+    const t = now();
+    const since = lastByTab.get(tab) ?? lastAny;
+    if (!forceNext && t - since < interval) return;
+    const token = gate.begin();
+    if (token === null) return;
+    forceNext = false;
+    lastByTab.set(tab, t);
+    lastAny = t;
+    const tracked = [];
+    const release = () => gate.end(token);
+    try { dispatch({ tab, source: 'auto', track: promise => { tracked.push(Promise.resolve(promise)); } }); }
+    catch { release(); return; }
+    if (tracked.length) void Promise.allSettled(tracked).then(release);
+    else release();
+  };
+  return {
+    start() { if (timer !== null) return; lastAny = now(); timer = setTimer(tick, tickMs); },
+    stop() { if (timer !== null) { clearTimer(timer); timer = null; } },
+    /** 回前台：下一拍不等间隔，立即刷新当前 Tab。 */
+    nudge() { forceNext = true; },
+  };
+}
+
 /**
  * 回前台统一入口：visibilitychange 变可见、Capacitor resume、pageshow 都触发 onForeground。返回解绑函数。
  * 一次回前台这几个事件常常相继到达，dedupeMs 内只触发一次，避免重复拉取。
@@ -367,7 +438,16 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
     }
     timeline?.mark('request', { addr: redactAddress(url), ms: Date.now() - t0, ok: response.ok, status: response.status });
     let payload = {};
-    try { payload = await response.json(); } catch { /* 非 JSON 响应用通用错误文案 */ }
+    try { payload = await response.json(); }
+    catch (error) {
+      // 响应体超时 = 隧道半死，按网络失败交重连控制器；不能当成空数据返回（页面会把空对象当「无数据」渲染）。
+      if (error?.name === 'TimeoutError') {
+        timeline?.mark('request', { addr: redactAddress(url), ms: Date.now() - t0, ok: false, stage: 'body' });
+        if (typeof onTransportError === 'function') { try { onTransportError(); } catch { /* 观察者异常不影响请求结果 */ } }
+        throw new MobileShellError('NETWORK', '无法连接控制台，请检查网络或地址');
+      }
+      /* 非 JSON 响应用通用错误文案 */
+    }
     if (!response.ok) {
       const error = new MobileShellError(`HTTP_${response.status}`, payload?.error || `请求失败（${response.status}）`);
       error.status = response.status;

@@ -1,0 +1,73 @@
+# 会话工作区修复节点清单
+
+状态：已确认，2026-12-04。节点状态 planned 表示尚未实施，与需求已确认不矛盾。
+
+Epic：[#626 会话工作区与安装正确接线修复](https://github.com/halfmoon82/multiagent-autoloop/issues/626)。
+
+| 节点 | GitHub Issue |
+| --- | --- |
+| workspace-binding | [#627](https://github.com/halfmoon82/multiagent-autoloop/issues/627) |
+| coord-acp-bridge | [#628](https://github.com/halfmoon82/multiagent-autoloop/issues/628) |
+| permission-continuation | [#629](https://github.com/halfmoon82/multiagent-autoloop/issues/629) |
+| runtime-wiring-migration | [#630](https://github.com/halfmoon82/multiagent-autoloop/issues/630) |
+| playbook-wiring-guide | [#631](https://github.com/halfmoon82/multiagent-autoloop/issues/631) |
+| integration-review | [#632](https://github.com/halfmoon82/multiagent-autoloop/issues/632) |
+
+[PRD](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-04-session-workspace-wiring-repair-prd.md) · [Spec](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/superpowers/specs/2026-12-04-session-workspace-wiring-repair-design.md) · [DAG](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/dag-plans/2026-12-04-session-workspace-wiring-repair.json)
+
+本计划六个节点按以下依赖串行。多个节点拥有相同核心模块，不为并行速度制造共享 checkout 或并发写碰撞。
+
+## 1. workspace-binding：统一会话选定项目的真实工作区，取消控制面回退
+
+- 依赖：无。
+- 输出：服务端统一解析已登记项目真实目录，供 spawn、ACP new/load、权限 workspace、存档及恢复复用；支持 worktree 的 .git 文件、空格与符号链接。
+- 失败：路径失效或项目绑定不一致时在启动或续聊前返回可定位错误，不回退控制面，不产生业务决策卡。
+- 验收：RED 复现无效项目回退；GREEN 覆盖 normal/design/Hub scheduling 及历史/新建项目，进程和 ACP cwd 均为所选项目，失效项目零 spawn。
+- 文件范围：`src/scheduling-session.mjs`、`src/projects.mjs`、`test/scheduling-session.test.mjs`、`test/project-create.test.mjs`、`test/session-workspace-binding.test.mjs`。
+
+## 2. coord-acp-bridge：补齐 Codex/Claude 受控调度桥接并保持主备与分档
+
+- 依赖：workspace-binding。
+- 输出：共享平台启动解析，生成调度专用受控执行者；Codex 保持专用 CODEX_HOME on-request/workspace-write，Claude/CodeBuddy 使用受控 ACP；保留 Hub 生命周期及用户主备、精确模型与 provider；后台保存、分档开关和绕行恢复均维持桥接。
+- 失败：能力或配置不满足时返回具体接线错误，不偷偷改平台、不降为无审批原生模式、不全局替换业务执行者。
+- 验收：Codex 主/Claude 备与反向组合通过夹具；Codex 启动配置受控；三档、分档开关、后台重存、频限绕行及回归后仍进入同一项目与权限链；Hub 回执、取消、重启续聊保持。
+- 文件范围：`src/session-execution.mjs`、`src/console-acp-worker.mjs`、`src/platform-models.mjs`、`src/detour.mjs`、`src/workbuddy-registration.mjs`、`test/console-acp-worker.test.mjs`、`test/platform-models.test.mjs`、`test/session-platforms.test.mjs`、`test/coord-acp-bridge.test.mjs`。
+
+## 3. permission-continuation：越区权限卡允许后恢复原操作并保持父会话与通知关联
+
+- 依赖：coord-acp-bridge。
+- 输出：越区写前请求现有允许卡；允许恢复原协议请求并真正完成一次，拒绝零写入；覆盖编辑、越区 cwd、绝对目标和符号链接；调度权限归属正确父会话并沿用现有通知；不新增 UI 布局。
+- 失败：重复回答、关闭、取消、重启令旧许可失效；底层仍拒绝时报告许可传递错误；未知写范围保守请求许可，不以 cwd 代替隔离，不反复生成业务问题。
+- 验收：假 ACP 检查允许/拒绝及单次副作用；Web/App 同一权限请求处理后状态一致；推送正确路由且去重、失败不丢卡；真实许可传递另列实测证据，不能用 fake 冒充。
+- 文件范围：`src/session-permission.mjs`、`src/session-codex-home.mjs`、`src/scheduling-session.mjs`、`src/notifier.mjs`、`test/session-permission-matrix.test.mjs`、`test/session-permission-push.test.mjs`、`test/push-e2e-contract.test.mjs`、`test/session-permission-continuation.test.mjs`。
+
+## 4. runtime-wiring-migration：提供可执行统一接线、旧版迁移与默认容量4
+
+- 依赖：permission-continuation。
+- 输出：新增 configure-session-runtime CLI 的 dry-run/apply，复用共享接线生成器；已知旧路由可迁移；缺失 worker.capacity 写4，显式有效值保留；备份、状态锁、上游 check、中断恢复和维护窗口完整。
+- 失败：dry-run 无任何写入；能力不足、自定义冲突、非法容量和活跃任务返回约定错误；多文件中断恢复一致性，保留原暂停状态，不更改凭据，不丢弃旧 run。
+- 验收：新装/原生升级/既有桥接/非默认端口夹具通过；重入 changed=false；注入提交中断可恢复；四独立轮次并行第五等待，同一会话串行；旧配置无关字段不变。
+- 文件范围：`scripts/configure-session-runtime.mjs`、`src/configure-session-runtime.mjs`、`scripts/configure-scheduling.mjs`、`src/configure-scheduling.mjs`、`src/console-acp-worker.mjs`、`src/workbuddy-registration.mjs`、`test/configure-scheduling.test.mjs`、`test/configure-session-runtime.test.mjs`、`test/worker-capacity-contract.test.mjs`、`test/install-e2e.test.mjs`。
+
+## 5. playbook-wiring-guide：把正确接入方式写成 Agent 可照做的安装升级教程
+
+- 依赖：runtime-wiring-migration。
+- 输出：首次安装与升级均明确给出平台登记、输入来源、依赖安装、预览/应用命令、预期变化、实际服务刷新、具体失败修复和验证；配套技能、doctor 与相关架构段落一致；没有需要 Agent 猜测的关键接线步骤。
+- 失败：平台未登记、适配器缺失、旧路由残留、目录失效、许可未传达、容量未生效和推送失败均有可执行修复；静态通过不能冒充真实验收；不得用改选 WorkBuddy 绕过。
+- 验收：从干净发布包按文档逐步执行，无手工补插件或开发机文件依赖，即生成正确接线；旧安装按升级章节成功迁移；文档命令与程序接口由契约测试核验。
+- 文件范围：`docs/install/playbook.md`、`docs/install/skills/configuring-runtime/SKILL.md`、`docs/install/skills/configuring-runtime/runtime-lifecycle.md`、`docs/architecture.md`、`docs/scheduling-contract.md`、`src/doctor.mjs`、`test/doctor.test.mjs`、`test/install-runtime-skill-behavior.test.mjs`、`test/install-e2e.test.mjs`、`test/playbook-session-wiring.test.mjs`。
+
+## 6. integration-review：独立整合审阅与发布包链路验收，区分实测和未验收
+
+- 依赖：playbook-wiring-guide。
+- 输出：非作者独立审阅、全量与浏览器回归、真实包安装升级验证；报告主备平台实际 cwd、越区允许/拒绝、容量及已配置 App 的证据；回写节点 PR/Issue 和项目台账。
+- 失败：P0-P2 回原节点修复并复审；无模型/真机/部署授权时如实记未验收，继续可做的工程项；不得用本节点绕过发布、服务重启或真实配置授权。
+- 验收：npm test、npm run test:browser、git diff --check 有本批结果；真实包夹具安装升级通过；各真实项目/平台/App 项逐条有证据或明确未验收；独立审阅 P0-P2 清零后按约定合并。
+- 文件范围：仅写 docs/install/acceptance-session-workspace-wiring-repair.md 验收报告并提交文档 PR；对实现源码独立只读审阅，缺陷退回拥有该实现的节点。
+
+
+## 执行纪律
+
+每个代码 worker 使用项目内独立 worktree 和分支；所有命令 cwd、临时文件位于项目内，不用 /tmp、不串链。TDD 后开 PR；reviewer 非作者、先 review-claim 占位；P0-P2 清零且验证绿按项目授权合并，不直推代码到 main。节点 PR 回写并关闭对应 Issue，最后登记 fix 台账。
+
+纯工程问题由调度方处理；不以目录/模型/接线修复为由反复让主人选择。开始前核查最新 main 和相邻 PR，不能覆盖并行任务对同一模块的已确认行为。
