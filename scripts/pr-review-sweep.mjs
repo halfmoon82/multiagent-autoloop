@@ -1,0 +1,82 @@
+#!/usr/bin/env node
+// PR 审阅事件链巡检 CLI（无模型）：跑一轮 src/pr-review-sweep.mjs 后退出。
+// 运行形态：Hub 规则「PR审阅链巡检」cron */5 调用本脚本（规则登记属运行目录，部署时按授权写入）。
+// 用法：AGENT_AUTOLOOP_HOME=<运行目录> node scripts/pr-review-sweep.mjs [--console http://127.0.0.1:50761] [--json]
+// 登记：读权限审计里普通会话成功的 gh pr create → 按分支查 PR 号 → 向中台投 chain.pr.review（触发「PR独立审阅」规则）。
+// 回传：读中台状态里审阅/返工 run 的结论 → 唤醒作者会话（控制台会话消息 API）→ CHANGES 串返工、返工完成串复审。
+// 单项失败只打印、退出码仍为 0（巡检不阻塞主流程，下轮重试）；读不到运行目录配置才以 1 退出。
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { loadConsoleConfig } from '../src/config.mjs';
+import { hubRequest } from '../src/hub.mjs';
+import { createPrReviewSweeper, readRecentAudit } from '../src/pr-review-sweep.mjs';
+
+const execFileAsync = promisify(execFile);
+
+function args(argv = process.argv.slice(2)) {
+  const options = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const key = argv[i].replace(/^--/, '');
+    options[key] = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true;
+  }
+  return options;
+}
+
+function localConsole(value) {
+  const url = new URL(value);
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') throw new Error('--console 只接受本机 http://127.0.0.1:<端口>');
+  return url.origin;
+}
+
+async function consoleFetch(base, pathname, { method = 'GET', body } = {}) {
+  let response;
+  try {
+    response = await fetch(`${base}${pathname}`, {
+      method,
+      headers: method === 'GET' ? {} : { 'x-console-request': '1', 'content-type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (error) { throw new Error(`连不上控制台：${error.message}`); }
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error || `控制台 ${pathname} 返回 ${response.status}`);
+  return data;
+}
+
+let config;
+const options = args();
+try { config = loadConsoleConfig(); }
+catch (error) { console.error(`没跑成：${error.message}`); process.exit(1); }
+
+const base = localConsole(options.console || process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`);
+
+// 按分支查 open PR：在会话项目目录里跑 gh（仓库由该目录的 git 远端决定，--repo 缺省时不猜）。
+async function lookupPr({ repo, head, project }) {
+  const cwd = project && path.isAbsolute(project) ? project : process.cwd();
+  const ghArgs = ['pr', 'list', '--state', 'open', '--head', head, '--limit', '5', '--json', 'number,title,headRefOid,url', ...(repo ? ['--repo', repo] : [])];
+  const { stdout } = await execFileAsync('gh', ghArgs, { cwd, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
+  const list = JSON.parse(stdout || '[]');
+  const hit = Array.isArray(list) ? list[0] : null;
+  if (!hit?.number) return null;
+  const match = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(String(hit.url ?? ''));
+  return { number: hit.number, title: hit.title, headSha: hit.headRefOid, repo: repo || (match ? match[1] : null) };
+}
+
+const sweeper = createPrReviewSweeper({
+  root: config.root,
+  readAudit: () => readRecentAudit(path.join(config.root, 'permission-audit.jsonl')),
+  lookupPr,
+  postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
+  readRuns: async () => (await hubRequest(config, '/v1/state'))?.runs || [],
+  wake: (id, text) => consoleFetch(base, `/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: { text } }),
+  log: line => console.error(line),
+});
+
+const result = await sweeper.sweep();
+if (options.json === true) console.log(JSON.stringify(result, null, 2));
+else if (result.requested.length || result.reported.length || result.reworked.length) {
+  console.log(`PR 审阅链：登记审阅 ${result.requested.length}，回传结论 ${result.reported.length}，串返工/复审 ${result.reworked.length}。`);
+} else console.log('没事可做：没有新开的 PR，也没有待回传的审阅结论。');
+for (const error of result.errors) console.error(`  ${error}`);
+process.exit(0);

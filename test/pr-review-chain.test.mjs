@@ -1,0 +1,194 @@
+// PR 审阅走 Hub 事件链：识别开 PR、登记审阅、回传结论、返工闭环。普通会话不自己派发审阅、不在会话里等结果。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  MAX_REVIEW_ROUNDS, buildReviewReport, buildReviewRequest, parsePrCreate, parseReviewVerdict, reviewRequestId,
+  reviewRoundsExhausted, splitStatements,
+} from '../src/pr-review-chain.mjs';
+import { SWEEP_STATE_FILE, createPrReviewSweeper, findCreatedPrs, readRecentAudit } from '../src/pr-review-sweep.mjs';
+
+const T0 = Date.parse('2026-12-04T02:00:00Z');
+const audit = (command, over = {}) => ({ at: '2026-12-04T01:50:00Z', kind: 'normal', decision: 'allowed', toolKind: 'execute', session: 'sess-a', project: '/p', command, ...over });
+
+test('识别创建 PR：取 --head 分支，兼容 owner:branch、-H、--repo；引号内与 heredoc 正文里提到 gh pr create 不算', () => {
+  assert.deepEqual(parsePrCreate('gh pr create --base main --head fix/x --title "t"'), { head: 'fix/x', repo: null, base: 'main' });
+  assert.equal(parsePrCreate('gh pr create -H me:feat/y -R halfmoon82/multiagent-autoloop --title t').head, 'feat/y');
+  assert.equal(parsePrCreate('gh pr create --head=chore/z --repo=a/b').repo, 'a/b');
+  assert.equal(parsePrCreate('git push -u origin fix/x 2>&1 | tail -2; gh pr create --head fix/x --title "x"').head, 'fix/x');
+  assert.equal(parsePrCreate('echo "run gh pr create --head fix/x later"'), null, '引号内的提到不算');
+  assert.equal(parsePrCreate('git commit -m "gh pr create is next"'), null);
+  assert.equal(parsePrCreate('gh pr create --title "no head"').head, null, '缺 --head 返回 head=null，由巡检跳过');
+  assert.equal(parsePrCreate('gh pr create --head "bad branch;rm -rf"'), null, '分支名含非法字符不接');
+  assert.equal(parsePrCreate('gh pr create --head fix/x --repo "not a repo"'), null);
+  assert.deepEqual(splitStatements('a && b; c\nd || e'), ['a', 'b', 'c', 'd', 'e']);
+  assert.deepEqual(splitStatements('echo "a && b" && c'), ['echo "a && b"', 'c']);
+});
+
+test('只认普通会话放行的 execute 记录，且在回看窗口内；设计/调度会话、被拒、被询问的不算', () => {
+  const rows = [
+    audit('gh pr create --head fix/a --title t'),
+    audit('gh pr create --head fix/design --title t', { kind: 'design' }),
+    audit('gh pr create --head fix/sched --title t', { kind: 'scheduling' }),
+    audit('gh pr create --head fix/denied --title t', { decision: 'denied' }),
+    audit('gh pr create --head fix/asked --title t', { decision: 'asked' }),
+    audit('gh pr create --head fix/read --title t', { toolKind: 'read' }),
+    audit('gh pr create --head fix/old --title t', { at: '2026-12-03T01:00:00Z' }),
+    audit('gh pr create --title "no head"'),
+  ];
+  assert.deepEqual(findCreatedPrs(rows, { now: T0 }).map(item => item.head), ['fix/a']);
+});
+
+test('审阅请求：subject=pr-<号>、type=chain.pr.review，同一 PR 同一提交 ID 相同，换提交换 ID', () => {
+  const a = buildReviewRequest({ repo: 'o/r', pr: 7, branch: 'fix/x', headSha: 'abc', session: 's1', project: '/p' });
+  assert.equal(a.type, 'chain.pr.review');
+  assert.equal(a.subject, 'pr-7');
+  assert.deepEqual(JSON.parse(a.detail), { pr: 7, branch: 'fix/x', repo: 'o/r', headSha: 'abc', authorSession: 's1', project: '/p', round: 1 });
+  assert.equal(a.id, reviewRequestId({ repo: 'o/r', pr: 7, head: 'abc' }));
+  assert.notEqual(a.id, reviewRequestId({ repo: 'o/r', pr: 7, head: 'def' }));
+  assert.throws(() => buildReviewRequest({ repo: 'o/r', pr: 0 }), /PR 号/);
+  assert.throws(() => buildReviewRequest({ repo: 'bad repo', pr: 1 }), /仓库/);
+  assert.ok(a.summary.length <= 80);
+});
+
+test('审阅结论解析：MERGED / CHANGES / CLEAN / 待主人确认 / 占位被占 / 返工完成与阻塞 / 无法识别', () => {
+  assert.deepEqual(parseReviewVerdict('MERGED: #596\n其后是要点'), { kind: 'merged', pr: 596, line: 'MERGED: #596' });
+  assert.equal(parseReviewVerdict('VERDICT: CHANGES').kind, 'changes');
+  assert.equal(parseReviewVerdict('VERDICT: CLEAN bbf4b9f1').kind, 'clean');
+  assert.equal(parseReviewVerdict('VERDICT: APPROVE-PENDING-CONFIRM').kind, 'needs-owner');
+  assert.equal(parseReviewVerdict('NEED-DESIGN-CONFIRM').kind, 'needs-owner');
+  assert.equal(parseReviewVerdict('SKIPPED: 他人占位 sched-rev-525').kind, 'skipped');
+  assert.equal(parseReviewVerdict('REWORK-DONE: 3').kind, 'rework-done');
+  assert.equal(parseReviewVerdict('REWORK-BLOCKED: 缺权限').kind, 'blocked');
+  assert.equal(parseReviewVerdict('').kind, 'unknown');
+  assert.equal(parseReviewVerdict('我觉得没问题').kind, 'unknown');
+});
+
+test('回传文案：已合并→收尾；CHANGES→已串返工、不要自己再派；待主人确认；无关结论不叫醒', () => {
+  assert.match(buildReviewReport({ verdict: { kind: 'merged', line: 'MERGED: #5' }, pr: 5 }), /回收.*worktree/);
+  const changes = buildReviewReport({ verdict: { kind: 'changes', line: 'VERDICT: CHANGES' }, pr: 5, round: 2 });
+  assert.match(changes, /第 2 轮/);
+  assert.match(changes, /不需要自己再派审阅者或等通知/);
+  assert.match(buildReviewReport({ verdict: { kind: 'needs-owner', line: 'x' }, pr: 5 }), /主人确认/);
+  assert.equal(buildReviewReport({ verdict: { kind: 'skipped', line: 'x' }, pr: 5 }), null);
+  assert.equal(buildReviewReport({ verdict: { kind: 'unknown', line: 'x' }, pr: 5 }), null);
+  assert.equal(reviewRoundsExhausted(MAX_REVIEW_ROUNDS), true);
+  assert.equal(reviewRoundsExhausted(MAX_REVIEW_ROUNDS - 1), false);
+});
+
+test('读审计尾部：丢掉被截断的第一行，坏行跳过，文件不存在返回空', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'prchain-audit-'));
+  const file = path.join(dir, 'a.jsonl');
+  writeFileSync(file, `${JSON.stringify(audit('first'))}\n${JSON.stringify(audit('second'))}\nnot json\n${JSON.stringify(audit('third'))}\n`);
+  assert.equal(readRecentAudit(file).length, 3);
+  const small = readRecentAudit(file, { maxBytes: 150 });
+  assert.ok(small.every(item => item.command), '截断后的残行不会进结果');
+  assert.deepEqual(readRecentAudit(path.join(dir, 'missing.jsonl')), []);
+});
+
+// ---- 巡检：登记 + 回传 + 返工闭环 ----
+function fakeSweeper(over = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), 'prchain-sweep-'));
+  const posted = []; const woken = []; const logs = [];
+  const world = { audit: [audit('gh pr create --head fix/x --base main --title "t"')], runs: [], prs: { 'fix/x': { number: 42, title: 'fix x', headSha: 'sha1', repo: 'o/r' } } };
+  const clock = { t: T0 };
+  const sweeper = createPrReviewSweeper({
+    root, now: () => clock.t, log: line => logs.push(line),
+    readAudit: async () => world.audit,
+    lookupPr: async ({ head }) => world.prs[head] ?? null,
+    postEvent: async event => { posted.push(event); },
+    readRuns: async () => world.runs,
+    wake: async (id, text) => { woken.push({ id, text }); },
+    ...over,
+  });
+  return { root, sweeper, posted, woken, logs, world, clock };
+}
+const run = (id, rule, summary, pr = 42) => ({ id, rule, state: 'done', summary, events: [{ type: 'chain.pr.review', subject: `pr-${pr}` }] });
+
+test('登记：作者会话开 PR → 向 Hub 投一条审阅请求；重复巡检、重启后都不重复投', async () => {
+  const f = fakeSweeper();
+  const r1 = await f.sweeper.sweep();
+  assert.deepEqual(r1.requested, [42]);
+  assert.equal(f.posted.length, 1);
+  assert.equal(f.posted[0].type, 'chain.pr.review');
+  assert.equal(f.posted[0].subject, 'pr-42');
+  await f.sweeper.sweep();
+  assert.equal(f.posted.length, 1, '同一 PR 只投一次');
+  const again = createPrReviewSweeper({ root: f.root, now: () => f.clock.t, log: () => {}, readAudit: async () => f.world.audit, lookupPr: async () => f.world.prs['fix/x'], postEvent: async e => f.posted.push(e), readRuns: async () => [], wake: async () => {} });
+  await again.sweep();
+  assert.equal(f.posted.length, 1, '重启后（状态落盘）也不重复投');
+  assert.equal(JSON.parse(readFileSync(path.join(f.root, SWEEP_STATE_FILE), 'utf8')).prs['#fix/x'].number, 42);
+});
+
+test('登记：查不到 PR、标题带 [skip-review]、投事件失败——都不记已登记（失败的下轮重试，其余不投）', async () => {
+  const f = fakeSweeper();
+  f.world.prs = {};
+  await f.sweeper.sweep();
+  assert.equal(f.posted.length, 0, '查不到 PR 不投');
+  f.world.prs = { 'fix/x': { number: 43, title: '[skip-review] 补台账', headSha: 's', repo: 'o/r' } };
+  await f.sweeper.sweep();
+  assert.equal(f.posted.length, 0, '显式声明跳过审阅的不投');
+  let fail = true;
+  const g = fakeSweeper({ postEvent: async event => { if (fail) throw new Error('中台不可达'); g.posted.push(event); } });
+  const r = await g.sweeper.sweep();
+  assert.deepEqual(r.requested, []);
+  assert.match(r.errors.join(), /投审阅请求失败/);
+  fail = false;
+  await g.sweeper.sweep();
+  assert.equal(g.posted.length, 1, '失败不记已登记，下轮重试');
+});
+
+test('回传：审阅已合并 → 唤醒作者会话收尾；同一个 run 只回传一次；不是本巡检登记的 PR 不插手', async () => {
+  const f = fakeSweeper();
+  await f.sweeper.sweep();
+  f.world.runs = [run(900, '审阅'.length ? 'PR独立审阅' : '', 'MERGED: #42'), run(901, 'PR独立审阅', 'MERGED: #99', 99)];
+  const r = await f.sweeper.sweep();
+  assert.deepEqual(r.reported, [42]);
+  assert.equal(f.woken.length, 1);
+  assert.equal(f.woken[0].id, 'sess-a');
+  assert.match(f.woken[0].text, /PR #42/);
+  await f.sweeper.sweep();
+  assert.equal(f.woken.length, 1, '同一结论只回传一次');
+});
+
+test('返工闭环：CHANGES → 投返工请求并告知作者；返工完成 → 再投复审（第 2 轮）；满 3 轮停下并汇报不再自动复审', async () => {
+  const f = fakeSweeper();
+  await f.sweeper.sweep();
+  f.world.runs = [run(910, 'PR独立审阅', 'VERDICT: CHANGES')];
+  const r1 = await f.sweeper.sweep();
+  assert.deepEqual(r1.reworked, [42]);
+  assert.equal(f.posted.at(-1).type, 'chain.pr.rework');
+  assert.match(f.woken.at(-1).text, /已投返工请求/);
+  f.world.runs.push(run(911, 'PR返工', 'REWORK-DONE: 2'));
+  await f.sweeper.sweep();
+  const review2 = f.posted.at(-1);
+  assert.equal(review2.type, 'chain.pr.review');
+  assert.equal(JSON.parse(review2.detail).round, 2);
+  f.world.runs.push(run(912, 'PR独立审阅', 'VERDICT: CHANGES'));
+  await f.sweeper.sweep();
+  f.world.runs.push(run(913, 'PR返工', 'REWORK-DONE: 1'));
+  await f.sweeper.sweep();
+  assert.equal(JSON.parse(f.posted.at(-1).detail).round, 3);
+  const before = f.posted.length;
+  f.world.runs.push(run(914, 'PR独立审阅', 'VERDICT: CHANGES'));
+  await f.sweeper.sweep();
+  assert.equal(f.posted.length, before, '满 3 轮仍有 P0–P2：不再自动投返工');
+  assert.match(f.woken.at(-1).text, /阻塞|分歧点|主人/);
+});
+
+test('巡检不抛：读审计/读 runs/唤醒失败都只记错误；唤醒失败不记已回传，下轮重试', async () => {
+  let failWake = true;
+  const f = fakeSweeper({ wake: async (id, text) => { if (failWake) throw new Error('控制台不可达'); f.woken.push({ id, text }); } });
+  await f.sweeper.sweep();
+  f.world.runs = [run(920, 'PR独立审阅', 'MERGED: #42')];
+  const r = await f.sweeper.sweep();
+  assert.match(r.errors.join(), /回传失败/);
+  failWake = false;
+  await f.sweeper.sweep();
+  assert.equal(f.woken.length, 1);
+  const broken = fakeSweeper({ readAudit: async () => { throw new Error('读不到'); } });
+  const rb = await broken.sweeper.sweep();
+  assert.match(rb.errors.join(), /巡检失败/);
+});
