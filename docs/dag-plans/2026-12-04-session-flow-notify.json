@@ -58,9 +58,9 @@
    "complexity": "heavy",
    "contract": {
     "input": "PRD 1.2 / Spec session-type-first-turn；设计稿 ①②。主人确认：首轮 agent 按 vibe-entry S1 判断，新建默认普通会话；选 3：新建设计会话成功后自动关闭原普通会话。",
-    "output": "server.mjs 缺省 kind 改为 normal，不再调用 classifySessionRequest，session-classify 去掉关键词与 45 字规则；新建页去掉「推荐」后缀，默认普通会话，手动选择优先。BRANCH_DISCIPLINE_PROMPT 用 S1 标准替换模糊说法（总分>15 且可并行节点>=3 且预计跨会话或跨天才建议升级，拿不准不升级，日常不输出评分行）。会话内出「建议改开设计会话」卡（开设计会话/留在本会话），选定后只显示结果；continueSession 增加可选 kind；设计会话新建成功后关闭原普通会话，失败不关，原会话运行中等该轮结束再关。实现处写 design:newsession-default-normal、design:newsession-no-recommend、design:newsession-manual-wins、design:upgrade-card-suggest、design:upgrade-open-design、design:upgrade-stay、design:upgrade-auto-close-origin、design:upgrade-failure-keeps-origin。",
+    "output": "server.mjs 缺省 kind 改为 normal，不再调用 classifySessionRequest，session-classify 去掉关键词与 45 字规则；新建页去掉「推荐」后缀，默认普通会话，手动选择优先。BRANCH_DISCIPLINE_PROMPT 用 S1 标准替换模糊说法（总分>15 且可并行节点>=3 且预计跨会话或跨天才建议升级，拿不准不升级，日常不输出评分行）。会话内出「建议改开设计会话」卡（开设计会话/留在本会话），选定后只显示结果；continueSession 增加可选 kind；设计会话新建成功后关闭原普通会话，失败不关，原会话运行中等该轮结束再关。实现处写 design:newsession-default-normal、design:newsession-no-recommend、design:newsession-manual-wins、design:upgrade-card-suggest、design:upgrade-open-design、design:upgrade-stay、design:upgrade-auto-close-origin、design:upgrade-failure-keeps-origin。 追加（2026-12-04 主人方案二）：新建页（网页与 App）在首轮输入命中调度口令特征（计划编号 + docs/dag-plans/<planId>.json 路径，或同时出现「派发计划/创建 DAG/子 Issue/调度会话」结构化指令）时，把类型预选为 scheduling 并给一行说明；不自动创建、不自动发送、用户手动改选优先；服务端缺省 kind 仍为 normal，不恢复关键词自动分类。",
     "error_behavior": "新建设计会话失败（含 409）如实显示原因，原会话保持不变且不关闭，卡仍可再选；关闭原会话失败不影响设计会话已创建。",
-    "acceptance_example": "不带 kind 新建恒为 normal；带 kind=design 仍生效；升级后的设计会话带设计提示词与原会话摘要；失败路径原会话不关。",
+    "acceptance_example": "不带 kind 新建恒为 normal；带 kind=design 仍生效；升级后的设计会话带设计提示词与原会话摘要；失败路径原会话不关。 追加验收：粘贴带计划编号与计划路径的派发口令时新建页预选「调度」；手动改回普通后按普通创建；普通任务描述仍默认普通；设计不被关键词误推荐。",
     "files": [
      "src/server.mjs",
      "src/session-classify.mjs",
