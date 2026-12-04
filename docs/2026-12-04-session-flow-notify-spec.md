@@ -99,3 +99,15 @@
 - UI 节点实现处写 `design:<交互id>` 标记；网页与 App 同一设计面用同一份文案。
 - 部署（deploy-live）默认关闭，创建 run 时勾选才执行。
 - 验收命令：`npm test`、`npm run test:browser`。
+
+## 纯部署节点验收（PRD §1.7，节点 deploy-node-no-pr）
+
+**问题**：`onDone()` 对所有 dev 回执一律 `commitPr`，部署类节点没有提交 → `NOTHING_TO_PUBLISH` → 计失败重派，永不可验收（本链 deploy-live 已连续 5 次）。
+
+**方案**：计划节点支持 `producesPr: false`（顶层字段，缺省为 true）。
+- 控制器：该类节点 dev 回交 `done` 时跳过 `commitPr`，直接 `state='review'; todo={kind:'review'}`；槽位保留给审阅读证据。
+- 验收：审阅 `accepted` 即节点 accepted；根 run 的 `prs[]` 记一条 `{nodeId, state:'deployed', evidence}`，不参与「必须 merged」的收口判断。
+- 反例：未声明 `producesPr` 的节点交回 done 但无提交，仍按 `nothing-to-publish` 计失败重派。
+- 审阅要求：部署节点审阅必须核对进程与端口、线上版本、产物名与 sha256；任一不符 → rework。
+
+**验收**：`test/dag-controller-no-pr.test.mjs` 覆盖两类节点的分叉；`npm test` 全绿。
