@@ -3,7 +3,7 @@ import path from 'node:path';
 import { defaultWhisperPath, DEFAULT_WHISPER_MODEL } from './whisper-transcribe.mjs';
 import { DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { withStateLockAsync } from './detour.mjs';
-import { defaultTrustedWritePaths } from './session-permission.mjs';
+import { normalizeTrustedWritePaths } from './session-permission.mjs';
 
 // 调度会话全局上限：默认 6、允许 1–12。缺失/非法/越界都回退 6 并告警，绝不因配置错误阻止启动。
 export const DEFAULT_MAX_SESSIONS = 6;
@@ -124,20 +124,9 @@ export function resolveHuaweiPushFile(root) {
 
 // 受信写入目录：config.json 的 trustedWritePaths（字符串数组，绝对路径或 ~/ 开头，整段 `*` 匹配一层目录）。
 // 缺省用默认（知识库与 Claude 记忆目录）；显式 [] 表示不信任任何目录；类型非法告警回退默认；非绝对路径条目丢弃。
+// 规范化逻辑与运行路径共用 session-permission.mjs 的同一实现（权限裁定每次现读 config.json，见 trustedWritePathsFromConfig）。
 export function resolveTrustedWritePaths(value, home = process.env.HOME) {
-  if (value === undefined || value === null) return defaultTrustedWritePaths(home);
-  if (!Array.isArray(value)) {
-    console.warn('[config] trustedWritePaths 需为字符串数组，已回退默认');
-    return defaultTrustedWritePaths(home);
-  }
-  const out = [];
-  for (const item of value) {
-    if (typeof item !== 'string') continue;
-    const expanded = item === '~' || item.startsWith('~/') ? path.join(home || '', item.slice(1)) : item;
-    if (path.isAbsolute(expanded)) out.push(path.normalize(expanded));
-    else console.warn(`[config] trustedWritePaths 条目 ${JSON.stringify(item)} 不是绝对路径，已忽略`);
-  }
-  return out;
+  return normalizeTrustedWritePaths(value, home);
 }
 
 // 推送来源显示名（如「笔记本」）：config.json 的 consoleName，可选；去控制字符、限 60 字，缺省 null（分发器回退主机名）。
