@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>发行方集中推送服务 · App 界面设计稿（402x874，可交互）</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;background:#0b0d11;color:#e8eaf0;display:flex;justify-content:center;gap:24px;flex-wrap:wrap;padding:16px}
+.col{width:402px}
+.cap{font-size:12px;color:#8b91a0;margin:0 0 8px;line-height:1.7}
+.phone{width:402px;min-height:700px;background:#0f1115;border:1px solid #23262e;border-radius:14px;padding-bottom:24px;box-sizing:border-box}
+.header{padding:16px;font-size:17px;font-weight:600;border-bottom:1px solid #23262e}
+.group{font-size:12px;color:#8b91a0;margin:18px 16px 6px;letter-spacing:.04em}
+.row{margin:0 12px 8px;padding:12px;border:1px solid #23262e;border-radius:12px;display:flex;align-items:center;gap:10px}
+.meta{flex:1;min-width:0}.title{font-size:14px;font-weight:600}
+.sub{font-size:11px;color:#8b91a0;margin-top:3px;line-height:1.6}
+.ok{color:#6fce97}.warn{color:#d9b36a}.off{color:#e07a7a}
+.btn{border:1px solid #2a2e39;background:#171a21;color:#e8eaf0;border-radius:10px;padding:8px 12px;font-size:12px;cursor:pointer}
+.btn.pri{background:#1d3a2a;border-color:#2f5d40;color:#6fce97}.btn.dan{color:#e07a7a}
+.sw{position:relative;width:46px;height:28px;border-radius:14px;border:1px solid #2a2e39;background:#171a21;cursor:pointer;flex:none}
+.sw::after{content:'';position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#5b6170;transition:transform .15s}
+.sw[aria-pressed="true"]{background:#1d3a2a;border-color:#2f5d40}
+.sw[aria-pressed="true"]::after{transform:translateX(18px);background:#6fce97}
+.note{margin:10px 16px 0;padding:12px 14px;border:1px dashed #2a2e39;border-radius:12px;color:#8b91a0;font-size:11.5px;line-height:1.8}
+.note b{color:#aab1c0}
+.box{margin:14px 12px;padding:14px;border:1px solid #3a3320;background:#1a1710;border-radius:12px;font-size:12px;line-height:1.8;color:#d9c9a0}
+.code{margin:14px 12px;padding:18px;border:1px solid #23262e;border-radius:12px;text-align:center;font-size:26px;letter-spacing:.3em;font-weight:600}
+.hide{display:none}
+.tabs{display:flex;gap:6px;margin:12px;flex-wrap:wrap}
+</style></head>
+<body>
+<div class="col">
+<p class="cap"><b>页面 1：设置 › 通知偏好（改动）</b><br>在 11-29 已确认的设计上新增「推送服务状态」行，其余（总开关、按控制台开关）不变。点下方按钮切换状态：</p>
+<div class="tabs" id="stTabs">
+<button class="btn pri" data-s="ok">正常</button><button class="btn" data-s="noreg">Token 注册失败</button><button class="btn" data-s="down">服务不可用</button><button class="btn" data-s="blocked">控制台被封禁</button>
+</div>
+<div class="phone">
+<div class="header">设置</div>
+<div class="group">通知偏好</div>
+<div class="row"><div class="meta"><div class="title">系统通知</div><div class="sub">总开关：关闭后所有控制台都不再推送</div></div><button class="sw" aria-pressed="true" aria-label="总开关"></button></div>
+<div class="group">推送服务</div>
+<div class="row"><div class="meta"><div class="title">系统推送状态</div><div class="sub" id="stText"></div></div><button class="btn" id="stBtn">重试</button></div>
+<div class="group">按控制台</div>
+<div class="row"><div class="meta"><div class="title">台式机（书房）</div><div class="sub" id="c1sub"></div></div><button class="sw" aria-pressed="true" aria-label="台式机开关"></button></div>
+<div class="row"><div class="meta"><div class="title">笔记本</div><div class="sub">已绑定 · 通知开启</div></div><button class="sw" aria-pressed="true" aria-label="笔记本开关"></button></div>
+<div class="row"><div class="meta"><div class="title">管理已绑定控制台</div><div class="sub">解绑、查看绑定时间</div></div><button class="btn" data-go="manage">进入</button></div>
+<div class="row"><div class="meta"><div class="title">添加控制台</div><div class="sub">用绑定码绑定新的控制台</div></div><button class="btn pri" data-go="bind">绑定</button></div>
+<div class="note"><b>行为说明</b><br>① 状态只表述「系统推送是否可用」，不写「已送达」。② 注册失败或服务不可用时，轮询与手动刷新照常，该行如实显示，不显示成可用。③ 控制台被封禁时显示原因与「联系发行方」，其他控制台不受影响。</div>
+</div>
+</div>
+
+<div class="col">
+<p class="cap"><b>页面 2：绑定控制台（新增）</b><br>步骤：说明 → 输入绑定码 → 结果。点按钮前进。</p>
+<div class="phone" id="bindPage">
+<div class="header">绑定控制台</div>
+<div id="b1"><div class="box"><b>绑定前请知悉</b><br>通知内容会经发行方推送服务和华为推送处理，<b>不是端到端加密</b>。通知只包含项目名和会话标题（最长 30 字），不含回复正文。解绑后设备数据在 30 天内删除。</div>
+<div class="row"><div class="meta"><div class="sub">我已阅读并了解以上说明</div></div><button class="sw" id="agree" aria-pressed="false" aria-label="同意"></button></div>
+<div style="margin:12px"><button class="btn pri" id="toB2" disabled style="width:100%;opacity:.4">继续</button></div></div>
+<div id="b2" class="hide"><div class="note"><b>在控制台点「绑定手机」</b>，扫码或输入显示的绑定码（10 分钟内有效，只能用一次）。</div>
+<div class="code">K7M2-9QXA</div>
+<div class="tabs"><button class="btn pri" data-r="ok">模拟成功</button><button class="btn" data-r="expired">已过期</button><button class="btn" data-r="used">已被使用</button><button class="btn" data-r="net">服务不可达</button></div></div>
+<div id="b3" class="hide"><div class="row"><div class="meta"><div class="title" id="rTitle"></div><div class="sub" id="rSub"></div></div></div><div style="margin:12px"><button class="btn" data-go="back">返回</button></div></div>
+</div>
+</div>
+
+<div class="col">
+<p class="cap"><b>页面 3：管理已绑定控制台（新增）</b><br>点「解绑」弹出确认，确认后该控制台立即停止向本机推送。</p>
+<div class="phone">
+<div class="header">已绑定控制台</div>
+<div id="list"></div>
+<div class="box hide" id="confirm"><b>解绑「<span id="cn"></span>」？</b><br>解绑后立即停止向本机推送，待发通知清除，设备数据 30 天内删除。再次使用需重新绑定。
+<div style="margin-top:10px;display:flex;gap:8px"><button class="btn dan" id="yes">确认解绑</button><button class="btn" id="no">取消</button></div></div>
+<div class="note"><b>行为说明</b><br>① 解绑只影响所选控制台。② 换机或重装后旧映射失效，需要重新绑定（推广期无账号，无法自动恢复）。③ 同一控制台重复绑定码被拒绝并提示原因。</div>
+</div>
+</div>
+
+<script>
+const S={ok:['<span class="ok">可用</span> · 本机已向发行方推送服务注册','重新注册'],noreg:['<span class="warn">未注册</span> · 获取或注册推送 Token 失败，当前靠轮询刷新','重试'],down:['<span class="off">推送服务暂不可用</span> · 通知可能延迟，靠轮询刷新','重试']
+,blocked:['<span class="off">控制台被封禁</span> · 因发送异常被限制，请联系发行方','联系发行方']};
+function st(k){stText.innerHTML=S[k][0];stBtn.textContent=S[k][1];c1sub.innerHTML=k==='blocked'?'<span class="off">已被限制，不再推送</span>':'已绑定 · 通知开启';
+ document.querySelectorAll('#stTabs .btn').forEach(b=>b.classList.toggle('pri',b.dataset.s===k));}
+document.querySelectorAll('#stTabs .btn').forEach(b=>b.onclick=()=>st(b.dataset.s));st('ok');
+document.querySelectorAll('.sw').forEach(s=>{if(s.id!=='agree')s.onclick=()=>s.setAttribute('aria-pressed',s.getAttribute('aria-pressed')!=='true')});
+agree.onclick=()=>{const on=agree.getAttribute('aria-pressed')!=='true';agree.setAttribute('aria-pressed',on);toB2.disabled=!on;toB2.style.opacity=on?1:.4};
+toB2.onclick=()=>{b1.classList.add('hide');b2.classList.remove('hide')};
+const R={ok:['绑定成功','已绑定「台式机（书房）」，现在可以收到它的系统通知。'],expired:['绑定码已过期','请在控制台重新生成绑定码。未建立任何绑定。'],used:['绑定码已被使用','每个绑定码只能用一次。未建立第二条绑定，请重新生成。'],net:['无法连接推送服务','请检查网络后重试。绑定未完成，不会显示为成功。']};
+document.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>{b2.classList.add('hide');b3.classList.remove('hide');rTitle.textContent=R[b.dataset.r][0];rSub.textContent=R[b.dataset.r][1]});
+document.querySelectorAll('[data-go=back]').forEach(b=>b.onclick=()=>{b3.classList.add('hide');b1.classList.remove('hide')});
+let items=[['台式机（书房）','2026-12-01 绑定'],['笔记本','2026-12-03 绑定']],pick=null;
+function draw(){list.innerHTML=items.length?items.map((x,i)=>`<div class="row"><div class="meta"><div class="title">${x[0]}</div><div class="sub">${x[1]}</div></div><button class="btn dan" data-i="${i}">解绑</button></div>`).join(''):'<div class="note">暂无已绑定控制台。</div>';
+ list.querySelectorAll('[data-i]').forEach(b=>b.onclick=()=>{pick=+b.dataset.i;cn.textContent=items[pick][0];confirm.classList.remove('hide')})}
+yes.onclick=()=>{items.splice(pick,1);confirm.classList.add('hide');draw()};no.onclick=()=>confirm.classList.add('hide');draw();
+</script>
+</body></html>
