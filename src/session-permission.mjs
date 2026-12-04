@@ -3,6 +3,7 @@
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parsePrCreate } from './pr-review-chain.mjs';
 
 export const HUB_SERVER = 'autoloop-hub';
 export const HUB_READ_TOOLS = ['list_rules', 'list_runs', 'list_cards', 'read_console_doc'];
@@ -433,4 +434,40 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
     return result({ ...analysis, cwd: analysis.pushCwd || cwd || workspace || '' });
   }
   return result(ask(`${kind === 'normal' ? '普通' : kind === 'design' ? '设计' : kind}会话请求 ${toolKind} 类操作，需要主人确认`));
+}
+
+// ---- 权限层看到的「成功开 PR」（review-via-chain）----
+// 普通会话放行的 shell 调用结束后，适配器会推 tool_call_update(status=completed)。这里把合并后的调用判成
+// 「成功执行了 gh pr create」，并尽量从命令输出里读出 PR 链接（gh 成功时把链接打到 stdout）。
+// 只认 completed 且退出码不是非 0；读不到输出时 pr/url 为 null，由调用方按分支查 PR。
+const PR_URL = /https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/pull\/(\d+)/;
+
+function outputText(call) {
+  const parts = [];
+  const raw = call.rawOutput;
+  if (typeof raw === 'string') parts.push(raw);
+  else if (raw && typeof raw === 'object') for (const key of ['stdout', 'output', 'formatted_output', 'aggregated_output']) if (typeof raw[key] === 'string') parts.push(raw[key]);
+  for (const item of Array.isArray(call.content) ? call.content : []) {
+    const inner = item?.content ?? item;
+    if (inner?.type === 'text' && typeof inner.text === 'string') parts.push(inner.text);
+  }
+  return parts.join('\n');
+}
+
+function exitCodeOf(call) {
+  const raw = call.rawOutput;
+  if (!raw || typeof raw !== 'object') return null;
+  for (const key of ['exit_code', 'exitCode', 'code']) if (Number.isInteger(raw[key])) return raw[key];
+  return null;
+}
+
+export function detectPrCreated(call) {
+  if (!call || call.kind !== 'execute' || call.status !== 'completed') return null;
+  const exitCode = exitCodeOf(call);
+  if (exitCode !== null && exitCode !== 0) return null;
+  const parsed = parsePrCreate(commandOf(call));
+  if (!parsed) return null;
+  const match = PR_URL.exec(outputText(call));
+  // 输出里的链接是 gh 实际建 PR 的仓库，优先于命令里的 --repo。
+  return { ...parsed, repo: match ? match[1] : parsed.repo, pr: match ? Number(match[2]) : null, url: match ? match[0] : null };
 }
