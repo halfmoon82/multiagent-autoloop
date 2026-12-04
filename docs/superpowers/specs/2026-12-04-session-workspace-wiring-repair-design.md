@@ -1,11 +1,19 @@
 # 会话工作区、权限回调与安装接线修复方案
 
 日期：2026-12-04。
-GitHub Epic：[#626](https://github.com/halfmoon82/multiagent-autoloop/issues/626)；节点 #627-#632，引用关系见配套 DAG。
+GitHub Epic：[#626](https://github.com/halfmoon82/multiagent-autoloop/issues/626)；八节点 #627-#632、#645、#646，引用关系见配套 DAG 修订2。
 状态：已确认，2026-12-04。确认来源：用户在完整方案后要求提供 Nomoto 调度实施口令，按 AGENTS.md §10 确认整体方案；不代表代码已实现、真实配置已迁移或发布已验收。
 依据：控制台 v1.6.0，提交 `93d182da300ff37586f672bb97959ba2303c6a93`，以及本轮已核验的本机上游适配器。上游内核与控制台分开发行，原开发机尚未直接核验。
 
 ## 1. 目标与完成标准
+
+### 修订2：公开包审计与并行执行
+
+2026-12-04 用户确认将新增发现纳入执行并尽量并行。#633 审计的六项问题按 PRD AC13-AC18 验收：#645 修运行依赖/静态资源闭包及必读文档分发/有界完整读取；#646 修 init 顺序、六平台 bootstrap、Access 先于公网路由、doctor 产品/Hub 身份及 App 下载来源。既有 #631 汇总最终接线教程，#632 对实际压缩包和全部新增行为独立验收。
+
+四个起点无依赖且文件隔离；permission-continuation 等 workspace-binding 与 coord-acp-bridge；runtime-wiring-migration 等 coord-acp-bridge 与 installer-safety，依靠现有 permission request/answer 契约与权限支线并行；playbook-wiring-guide 等全部实现支线，最后 integration-review。新增安装测试文件隔离，避免共享 test/install-e2e.test.mjs 的虚假并行。
+
+运行快照不可原地改拓扑：取消旧 run、保留控制器 WIP 后用当前摘要创建替代 run。workspace-binding 仅从节点清单指定 WIP 恢复其文件差异，保留最新主线；修复失效项目测试 fixture，原有全量失败必须归因后处理。不能以旧 run 修改前的合同代表新审计已进入执行。
 
 用户范围：本机用户，以及通过新 release 首次安装或升级的外部用户。
 

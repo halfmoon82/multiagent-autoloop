@@ -1,7 +1,7 @@
 # 会话工作区与正确安装接线 PRD
 
 - 状态：已确认，2026-12-04。
-- GitHub Epic：[#626](https://github.com/halfmoon82/multiagent-autoloop/issues/626)；子 Issue #627-#632。
+- GitHub Epic：[#626](https://github.com/halfmoon82/multiagent-autoloop/issues/626)；八节点 #627-#632、#645、#646；审计汇总 #633。
 - 确认来源：用户在完整方案后提出“给我一个口令，我要交个nomoto控制台的调度会话区完成实现”；按 AGENTS.md §10 视为整体确认。
 - 完整技术方案（Spec）：[已确认方案](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/superpowers/specs/2026-12-04-session-workspace-wiring-repair-design.md)。
 - 事项：[节点清单](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-04-session-workspace-wiring-repair-issues.md)；[DAG](https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/dag-plans/2026-12-04-session-workspace-wiring-repair.json)。
@@ -28,6 +28,17 @@
 - AC12（止血补查）：安装/项目接入生成 DAG 开发与独立审阅基础接收规则，并按用户角色和分档生成所需路由，覆盖新发现和新建项目。升级补齐已知缺失，保留自定义规则并拒绝重复/交叉订阅。doctor 必须检查实际 DAG 事件的接收者；仅调度消息能回复不能判安装可派发。基础规则未接好时，创建预检应明确报告工程缺口，不能留到创建后无接收者空等。
 
 ## 输入、输出与失败
+
+### 2026-12-04 公开包审计补充（已确认）
+
+- AC13：公开压缩包包含服务、通知入口的完整运行依赖及 mobile 静态资源；从实际压缩包解压、npm ci 后用假 Hub 启动服务验证，不能仅测试源码目录。
+- AC14：先完成初始化再合并平台选择配置；空运行目录安装及重入不因预建 config.json 阻断初始化。
+- AC15：真实控制台公网路由启用前，Access 默认拒绝保护已生效；仅用假服务验证顺序，不连接真实公开隧道。
+- AC16：doctor 核验控制台产品/API 身份及 Hub 就绪；302、401、404 和假 200 页面不得判通过。
+- AC17：六类已支持平台均给出经 CLI 帮助核实的登记/bootstrap 路径，保留用户选择、主备和模型；控制台 v* 与 App app-v* 下载来源准确。
+- AC18：包内具备可公开分发的必读契约；read_console_doc 可按有界分页/章节完整读取大文档，缺文档明确失败，不打包个人授权或路径。
+
+修订2按用户“新发现追加当前run，能并行尽量并行”执行；受运行快照不可变约束，取消旧 run 后以同一计划的新摘要创建替代 run，保留旧工作成果。依赖与文件拥有关系以修订 DAG 为准。
 
 输入：已发现/新建项目、已保存的平台模型主备配置、已有运行目录和内核能力。输出：正确项目绑定、受控执行者、可执行迁移、默认容量配置、安装教程和可审计验收。
 

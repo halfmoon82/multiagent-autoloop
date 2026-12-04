@@ -4,7 +4,7 @@
 
 ```text
 作为本项目调度方，实施已确认计划 2026-12-04-session-workspace-wiring-repair。
-GitHub Epic：https://github.com/halfmoon82/multiagent-autoloop/issues/626；六个子 Issue：#627-#632。
+GitHub Epic：https://github.com/halfmoon82/multiagent-autoloop/issues/626；八个子 Issue：#627-#632、#645、#646；审计汇总 #633。
 仓库：halfmoon82/multiagent-autoloop。目标是本项目，不是其他被调度业务项目。
 先读取当前项目 AGENTS.md，以及已登记 Epic、子 Issue 和 docs/dag-plans/2026-12-04-session-workspace-wiring-repair.json；按 DAG 引用的 PRD、Spec 和节点契约执行，不依赖历史聊天，不重新规划已经确认的产品要求。
 
@@ -18,7 +18,9 @@ GitHub Epic：https://github.com/halfmoon82/multiagent-autoloop/issues/626；六
 
 创建 DAG 走现有正式入口：先 GET /api/dag-plan（project 参数用已发现项目的完整路径）读真实 planDigest/allowedActions；满足既有会话执行授权后，在回执 events 中发 sched.command，detail 携带 {action:'dag.create',project,planId,planDigest,remoteUrl,confirmedActionIds}，由 sched-action 执行。202 为已受理，只读 creations/run 进度，不重复提交。没有同名 MCP 工具不等于没有派发入口；不可访问本机接口时先诊断有效网络和接线，禁止猜摘要。浏览器不是这条链的前提。
 
-开工先复核最新 main、相关在途 PR 和现有模块边界。按六节点依赖派发，不覆盖并行工作。任何实现 worker 先在目标项目创建独立工作区：
+新增六项审计纳入 PRD AC13-AC18。按修订2 DAG 派发：四个无依赖起点并行，权限与迁移两支线并行，教程汇总后独立整合。旧 run 已取消，不恢复旧摘要；替代 run 使用当前真实摘要，继承节点清单记录的 WIP。不得另建重复 run 或重复定时创建任务。
+
+开工先复核最新 main、相关在途 PR 和现有模块边界。控制器已提供独立 slot worktree 时直接使用，不嵌套新 worktree；手工派发未提供槽位时才按以下方式创建独立工作区：
 先 git fetch origin main 并记录 FETCH_HEAD 的准确提交 SHA，再单独执行：
 git worktree add .worktrees/<任务名> -b fix/<topic> <已核验的main提交SHA>
 不能默认 origin/main 已更新，也不能从服务所在的旧 release HEAD 直接开实现分支；不切换运行服务的主 checkout。
