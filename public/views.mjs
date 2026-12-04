@@ -290,6 +290,37 @@ export function renderDecisionCards(session) {
   return nodes;
 }
 
+// 「建议改开设计会话」卡（设计稿 ②，与 App 同文案）。
+// design:upgrade-card-suggest 普通会话首轮按 S1 建议升级时出卡：评分行 + 理由 + 两个按钮。
+// design:upgrade-stay 选定后只显示结果、不再有按钮；留在本会话后不再就此提醒。新建失败如实显示原因，卡仍可再选。
+export const UPGRADE_TEXT = Object.freeze({
+  title: '建议改开设计会话',
+  open: '开设计会话', stay: '留在本会话',
+  choseDesign: '已选：开设计会话',
+  choseStay: '已选：留在本会话。本会话不再就此提醒。',
+  closed: '已新建设计会话，并带上了本会话的摘要。本会话已自动关闭，转录保留在归档里。',
+  closePending: '已新建设计会话。本会话还在运行一轮，不会被打断，这一轮结束后自动关闭。',
+  failed: reason => `没能新建设计会话：${reason}。本会话保持不变，不会关闭。`,
+});
+export function renderUpgradeCard(session) {
+  const upgrade = session?.upgrade;
+  if (!upgrade || session.kind !== 'normal') return [];
+  const card = el('div', `permission-card upgrade-card ${upgrade.status === 'pending' ? 'pending' : 'chosen'}`);
+  card.dataset.upgrade = upgrade.status;
+  card.append(el('strong', 'permission-title', UPGRADE_TEXT.title));
+  if (upgrade.status === 'design') { card.append(el('p', 'permission-reason', UPGRADE_TEXT.choseDesign)); return [card]; }
+  if (upgrade.status === 'stay') { card.append(el('p', 'permission-reason', UPGRADE_TEXT.choseStay)); return [card]; }
+  card.setAttribute('role', 'alert');
+  card.append(el('p', 'permission-reason', `S1：${upgrade.score} → 建议设计会话`));
+  if (upgrade.reason) card.append(el('p', 'permission-reason', `理由：${upgrade.reason}`));
+  const actions = el('div', 'actions');
+  actions.append(button(UPGRADE_TEXT.open, 'session-upgrade', `${session.id}|design`, 'primary'), button(UPGRADE_TEXT.stay, 'session-upgrade', `${session.id}|stay`));
+  card.append(actions);
+  const nodes = [card];
+  if (upgrade.error) nodes.push(el('div', 'decision-banner bad', UPGRADE_TEXT.failed(upgrade.error.replace(/[。.]+$/, ''))));
+  return nodes;
+}
+
 // 右侧会话工作区：单张会话卡（沿用 Codex App 会话布局：转录 + 排队芯片 + 输入框 + 操作）。
 export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [] } = {}) {
   const card = el('article', 'run-card session-card');
@@ -318,6 +349,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     ask.append(actions); card.append(ask);
   }
   card.append(...renderDecisionCards(session));
+  card.append(...renderUpgradeCard(session));
 
   const closed = ['closing', 'closed'].includes(session.status);
   const log = el('div', 'chat-log');

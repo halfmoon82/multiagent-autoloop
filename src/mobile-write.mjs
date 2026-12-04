@@ -97,6 +97,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-create', method: 'POST', pattern: /^\/api\/mobile\/sessions$/ },
   { key: 'session-close', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/close$/ },
   { key: 'session-approve-plan', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/approve-plan$/ },
+  { key: 'session-upgrade', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/upgrade$/ },
   { key: 'session-permission', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/permissions\/([^/]+)$/ },
   { key: 'dag-run-create', method: 'POST', pattern: /^\/api\/mobile\/dag-runs$/ },
   { key: 'dag-plan', method: 'GET', pattern: /^\/api\/mobile\/dag-plan$/ },
@@ -540,8 +541,8 @@ async function sessionCreateRoute(res, body, ctx, req) {
   if (!prompt) fail(400, '请先输入首轮提示词，再创建会话');
   const explicit = body.kind === undefined || body.kind === null || body.kind === '' ? null : String(body.kind);
   if (explicit && !['normal', 'scheduling', 'design'].includes(explicit)) fail(400, '会话类型必须是 normal、scheduling 或 design');
-  const kind = explicit || classifySessionRequest(prompt).kind;
-  if (!kind) fail(400, '无法判定会话类型，请补充首轮提示词');
+  // 与网页同口径：kind 缺省恒为普通会话，不再按首句分类；显式 kind 是用户手动选择，始终优先。
+  const kind = explicit || 'normal';
   const platform = String(body.platform ?? '').trim() || null;
   const fields = { project: known.path, kind, platform, sourceDeviceId: ctx.device.id };
   let result;
@@ -601,6 +602,20 @@ async function sessionPermissionRoute(res, url, route, ctx, req, body) {
   let result;
   try { result = sessions.answerPermission(id, requestId, String(body?.choice || '')); } catch (error) { auditFailure(ctx, req, 'session.permission', fields); throw error; }
   audit(ctx, req, 'session.permission', { ...fields, choice: String(body?.choice || '') });
+  jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
+}
+
+// 「建议改开设计会话」卡点选：与网页 /api/scheduling-sessions/:id/upgrade 同一 sessions.upgradeSession，来源记 app。
+async function sessionUpgradeRoute(res, url, route, ctx, req, body) {
+  const sessions = ctx.config.schedulingSessions;
+  if (!sessions || typeof sessions.upgradeSession !== 'function') fail(503, '会话通道不可用');
+  const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
+  const choice = String(body?.choice ?? '');
+  const fields = { sessionId: id, choice, sourceDeviceId: ctx.device.id };
+  let result;
+  try { result = await sessions.upgradeSession(id, choice, { by: '主人', source: 'app' }); }
+  catch (error) { auditFailure(ctx, req, 'session.upgrade', fields); throw error; }
+  audit(ctx, req, 'session.upgrade', fields);
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
 }
 
@@ -766,6 +781,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-close') return await sessionCloseRoute(res, url, route, ctx, req);
     if (route.key === 'session-approve-plan') return await sessionApprovePlanRoute(res, url, route, ctx, req);
     if (route.key === 'session-permission') return await sessionPermissionRoute(res, url, route, ctx, req, body);
+    if (route.key === 'session-upgrade') return await sessionUpgradeRoute(res, url, route, ctx, req, body);
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);
     if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
     if (route.key === 'session-limit') return await sessionLimitRoute(res, ctx, body, req);

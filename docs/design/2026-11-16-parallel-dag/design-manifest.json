@@ -36,7 +36,7 @@
     },
     {
       "path": "docs/design/2026-11-16-parallel-dag/verify-production.mjs",
-      "sha256": "44614ba36be52a76e1d272ad94b54e85cdf097aeb35fad7877924816ac641c24"
+      "sha256": "d578a1d5e7a67248b1fdef70bc7d31f672d61176c17f92156a2c412e491eb2a2"
     }
   ],
   "surfaces": [
