@@ -108,20 +108,21 @@ CHECK() {
 - **验证**：本机 doctor 为每个所选平台单独报告可执行文件、认证状态、会话适配器和模型清单；Antigravity 检查项为 `selected-platform-antigravity`。未知登录状态写「需本人核实登录」，不能声称已就绪。未选择的平台不阻塞本机安装。
 - **失败修复**：命令不存在时只给出所选平台的官方安装文档；控制台以有超时、缓存和进程树清理的 ACP `initialize` / `session/new` 读取模型元数据，不发送模型提示词。模型名、ID 与 CLI 上报积分分别保留；Claude 精确 ID 仅采用登记 CLI 的 SDK `supportedModels()` 返回的 `resolvedModel`，不从别名、标签或二进制字符串推断。发现不完整时保留已配置 ID，并标记支持情况未核实；目录失败仍可手填，不据此推断不支持。握手失败时不把该平台放进持续会话选择，也不在 `rules.json` 写控制台私有状态；无法安全验证登录时保留 unknown。
 
-#### 六平台 bootstrap 与正式登记
+#### 七平台 bootstrap 与正式登记
 
-上游 `init --agent` 只按名称自动发现 Claude/Codex，不保留传入的包装脚本或自定义路径。因此六类平台首次初始化都用 `--command` 传入已核实的绝对路径；**不要求为此安装未选的 Claude/Codex**。1.4 随后把本次生成的 Codex/Claude 执行者原子登记为原生 `use` + `program`，不会长期以通用命令替代原生适配器。先用当前所选 CLI 的 `--help` 核对下表，再把第一主选平台的 ID 和绝对可执行路径传给 1.4。多选时其余执行者在 1.6 增量登记；不从 bootstrap 推断主备、模型或登录状态。
+上游 `init --agent` 只按名称自动发现 Claude/Codex，不保留传入的包装脚本或自定义路径。因此首次初始化用 `--command` 传入已核实的绝对路径；**不要求为此安装未选的 Claude/Codex**。Antigravity bootstrap 仅用 `agy --print {prompt}` 满足上游单次命令入口；正式会话仍通过管理后台登记的 `agy acp`，不把 ACP 服务当成单次 prompt 命令。1.4 随后把本次生成的 Codex/Claude 执行者原子登记为原生 `use` + `program`，不会长期以通用命令替代原生适配器。先用当前所选 CLI 的 `--help` 核对下表，再把第一主选平台的 ID 和绝对可执行路径传给 1.4。多选时其余执行者在 1.6 增量登记；不从 bootstrap 推断主备、模型或登录状态。
 
 | 平台 ID | 帮助核对与 bootstrap 参数 | 1.6 正式接入 |
 | --- | --- | --- |
 | `codex` | `codex --help` 有 `exec`；`init --command '"<绝对路径>" exec {prompt}'` | 1.4 将生成的 `agent` 改为原生 `use: "codex"`、`program: "<绝对路径>"`；保留模型与 provider |
 | `claude` | `claude --help` 有 `--print`；`init --command '"<绝对路径>" --print {prompt}'` | 1.4 将生成的 `agent` 改为原生 `use: "claude"`、`program: "<绝对路径>"`；保留模型和用途 |
 | `codebuddy` | `codebuddy --help` 有 `--print`、`--permission-mode`、`--acp`；`init --command '"<绝对路径>" --print --permission-mode default {prompt}'` | bootstrap 的 `agent` 不承担正式开发；按下方工具以新 ID `workbuddy` 登记 `console-acp`/edit/default，审计用 acp/read/plan；不要把非 ACP 的 bootstrap ID 传给配置工具 |
+| `antigravity` | `agy --help` 有 `--print`；`init --command '"<绝对路径>" --print {prompt}'` | 管理后台以 `agy acp` 登记持续会话平台；bootstrap 的 `--print` 不代替 ACP |
 | `gemini` | `gemini --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令，不冒称有持续会话适配 |
 | `opencode` | `opencode --help` 有 `run`，再核对 `opencode run --help`；`init --command '"<绝对路径>" run {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "run", "{prompt}"]`；仅 Hub 单轮命令 |
 | `qwen` | `qwen --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令 |
 
-2026-12-04 帮助证据：实际执行了 Codex 0.153.4、Claude Code 2.1.327、CodeBuddy 2.188.1、Gemini CLI 0.72.0、OpenCode 1.19.6、Qwen Code 0.29.4 的 `--help`，以及上游 `init --help`。后三个 CLI 用隔离临时目录取得发行包运行帮助，没有登录或调用模型；安装到用户环境时仍须重新核对当前版本。Qwen 0.29.4 的 `--prompt` 仍可用但标为 deprecated，移除后按新帮助更新参数，不能带旧参数硬跑。
+2026-12-04 帮助证据：实际执行了 Codex 0.153.4、Claude Code 2.1.327、CodeBuddy 2.188.1、Antigravity CLI 1.5.24、Gemini CLI 0.72.0、OpenCode 1.19.6、Qwen Code 0.29.4 的 `--help`，以及上游 `init --help`。后三个 CLI 用隔离临时目录取得发行包运行帮助，没有登录或调用模型；安装到用户环境时仍须重新核对当前版本。Qwen 0.29.4 的 `--prompt` 仍可用但标为 deprecated，移除后按新帮助更新参数，不能带旧参数硬跑。
 
 后三者当前在控制台目录仍为 `adapter: none`，认证、精确模型目录与持续会话保持 unknown；命令登记可用不等于 normal/design/scheduling 已接入。不伪造原生 `use: "gemini|opencode|qwen"` 插件。模型参数仅在当前帮助确认后沿用已有精确 ID（Gemini/Qwen 的 `--model`、OpenCode `run --model`）；不改角色主备、三档或已有模型。未核验的项目留在 doctor 报告里，不以本机网页可达宣告全链路完成。
 
@@ -167,7 +168,7 @@ try {
   const cli = path.join(root, 'app/bin/agent-autoloop.ts');
   const configFile = path.join(root, 'config.json');
   const rulesFile = path.join(root, 'rules.json');
-  const commands = { codex: ['exec'], claude: ['--print'], codebuddy: ['--print', '--permission-mode', 'default'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
+  const commands = { codex: ['exec'], claude: ['--print'], codebuddy: ['--print', '--permission-mode', 'default'], antigravity: ['--print'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
   if (!Object.hasOwn(commands, id)) throw new Error();
   const command = [executable, ...commands[id], '{prompt}'];
   const env = { ...process.env, AGENT_AUTOLOOP_HOME: root };
@@ -177,7 +178,7 @@ try {
     if (!path.isAbsolute(executable) || /["\r\n]/.test(executable)) throw new Error();
     fs.accessSync(executable, fs.constants.X_OK);
     const help = run(executable, ['--help']).toString();
-    const required = { codex: 'exec', claude: '--print', codebuddy: '--print', gemini: '--prompt', opencode: 'run', qwen: '--prompt' };
+    const required = { codex: 'exec', claude: '--print', codebuddy: '--print', antigravity: '--print', gemini: '--prompt', opencode: 'run', qwen: '--prompt' };
     if (!help.includes(required[id])) throw new Error();
     run(cli, ['init', '--command', [`"${executable}"`, ...commands[id], '{prompt}'].join(' ')]);
   }
@@ -221,7 +222,7 @@ try {
   - 用户拒绝 → 停在这里，告诉用户没有内核无法继续，随时可以回来接着装（重入后从本步开始）。
   - 已有配置但规则或服务检查失败 → 按半初始化处理，保留所有现有文件和凭据，不删除配置、不覆盖密钥，也不盲目重跑 `init`；先查上游的恢复说明并验证恢复结果。
   - clone 失败（网络/目录已存在且非空）→ 目录非空时不要删，先 `git -C "$AGENT_AUTOLOOP_HOME/app" status` 看是不是已有的 clone，是就 `git pull`；否则换网络重试。
-  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按六平台表用所选平台的绝对路径和 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
+  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按七平台表用所选平台的绝对路径和 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
   - 原生登记的规则 `check` 失败 → 原规则未替换、临时草稿已清理；修复校验原因后用同一平台和路径重入 1.4，不重跑 init、不删除凭据。`.before-native-registration` 保留转换前的规则；核对 `agents.agent.use` 为所选 `codex` / `claude`、`program` 为已验证的绝对路径，规则的 `to` 仍引用原 ID。
   - `init` 报端口被占（中台起不来）→ 先确认是不是本机已有另一份上游安装（回到「约定变量」的探测，改用那个目录）；确实不是时加 `--port <空闲端口>` 重跑 `init`。
   - 文件存在但不可执行 → 按上游 README 的安装方式处理（通常是 `chmod +x` 该文件并确保其解释器可用）。
@@ -266,7 +267,7 @@ try {
   const rules = JSON.parse(fs.readFileSync(path.join(root, 'rules.json'), 'utf8'));
   if (!config.owner || !config.worker?.key || !config.source?.key || !config.url || !rules.agents || !Array.isArray(rules.rules)) throw new Error();
   const selected = JSON.parse(input);
-  const ids = ['codex', 'claude', 'codebuddy', 'gemini', 'opencode', 'qwen'];
+  const ids = ['codex', 'claude', 'codebuddy', 'antigravity', 'gemini', 'opencode', 'qwen'];
   if (!Array.isArray(selected) || !selected.length || selected.some(item => !ids.includes(item?.id) || (item.model !== undefined && typeof item.model !== 'string'))) throw new Error();
   const merged = new Map((config.selectedPlatforms || []).map(item => [typeof item === 'string' ? item : item.id, typeof item === 'string' ? { id: item, model: '' } : item]));
   for (const item of selected) {

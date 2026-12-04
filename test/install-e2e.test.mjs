@@ -30,6 +30,8 @@ test('playbook：先选择七类受支持 CLI，并保存项目 roots 与精确�
   assert.match(PLAYBOOK, /精确模型 ID/);
   assert.match(PLAYBOOK, /不调用模型|不运行模型请求/);
   assert.match(PLAYBOOK, /完成下方「保存选择」后.*CHECK selected-platform-antigravity/);
+  assert.match(PLAYBOOK, /antigravity: \['--print'\]/);
+  assert.match(PLAYBOOK, /const ids = \['codex', 'claude', 'codebuddy', 'antigravity'/);
 });
 
 function freshMachine() {

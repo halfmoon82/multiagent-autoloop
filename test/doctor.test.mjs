@@ -77,13 +77,14 @@ test('local：未选择可选平台时不阻断，退出码 0', async () => {
 });
 
 test('doctor recognizes Antigravity as a selected ACP platform', async () => {
+  const tierAgent = model => ({ name: `Antigravity · ${model}`, worker: 'w', use: 'acp', command: ['/usr/bin/agy', 'acp', '--model', model], access: 'edit' });
   const home = makeHome({
     config: { url: 'http://127.0.0.1:1', owner: 'k', source: { name: 'local', key: 'k' }, selectedPlatforms: [{ id: 'antigravity', model: 'gemini-exact' }] },
-    rules: { agents: { antigravity: { name: 'Antigravity', worker: 'w', use: 'acp', command: ['/usr/bin/agy', 'acp'], access: 'edit', model: 'gemini-exact' } }, rules: [route('antigravity')] },
+    rules: { agents: { antigravity: { name: 'Antigravity', worker: 'w', use: 'acp', command: ['/usr/bin/agy', 'acp'], access: 'edit', model: 'gemini-exact' }, 'antigravity-tier-light': tierAgent('light'), 'antigravity-tier-standard': tierAgent('standard'), 'antigravity-tier-heavy': tierAgent('heavy') }, rules: [route('antigravity')] },
   });
   try {
     const report = await runDoctor({ phase: 'local', home, fetch: async () => new Response('ok'),
-      platformProbe: id => ({ executable: true, authStatus: 'authenticated', adapter: 'verified-acp', models: ['gemini-exact'], configuredModel: 'gemini-exact' }) });
+      platformProbe: (id, { executorId }) => { assert.equal(executorId, 'antigravity'); return { executable: true, authStatus: 'authenticated', adapter: 'verified-acp', models: ['gemini-exact'], configuredModel: 'gemini-exact' }; } });
     assert.equal(byId(report)['selected-platform-antigravity'].status, 'pass');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
