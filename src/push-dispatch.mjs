@@ -5,6 +5,7 @@
 // - 单设备失败静默隔离（脱敏日志），不影响其他设备与主流程；
 // - OAuth client token 缓存，到期前提前刷新，被拒（过期）时刷新后重试一次；
 // - 凭据（clientId/secret）、推送 token、access token 不进日志。
+import { createHash } from 'node:crypto';
 import { clean } from '../mobile/src/features/notifications/index.mjs';
 
 // 点击拉起的 App：与 mobile/app/capacitor.config.json 的 appId、MainActivity 包名一致（测试锁定）。
@@ -14,6 +15,23 @@ const MAX_PUSHED_KEYS = 2000;
 const SUCCESS_CODE = '80000000';
 // Push Kit：access token 无效/过期。
 const TOKEN_EXPIRED_CODES = new Set(['80200001', '80200003']);
+
+// design:notify-tag-has-session：通知 tag = <kind>:<会话或卡片 id 摘要>，App 打开会话/处理决策后按 tag 撤销。
+// 华为 Push Kit 文档（https-send-api，2025-08-30 版）对 AndroidNotification.tag 只说明「同一应用下同 tag 的消息相互覆盖，
+// 只展示最新一条」，未给出长度上限；这里沿用原 40 字符上限（类型最长 18 + ':' + 16 位 hex），并只受 4096B 消息体约束。
+// 摘要 = SHA-256(UTF-8 id) 前 8 字节小写 hex，与原生 AutoLoopPushService.notifyTag 同算法（测试锁定）。
+// 同 tag 覆盖的副作用：同一会话（或卡片）只留最新一条通知，新回复照常产生新通知（去重键含回复序号）。
+const TAG_ID_FIELD = { todo: 'cardId', 'session-reply': 'sessionId', 'permission-request': 'sessionId' };
+const TAG_MAX = 40;
+export function notifyTag(descriptor) {
+  const kind = String(descriptor?.kind || 'autoloop').slice(0, TAG_MAX);
+  const field = TAG_ID_FIELD[kind];
+  const raw = field ? descriptor?.click?.[field] : undefined;
+  const id = raw === undefined || raw === null ? '' : String(raw);
+  if (!id) return kind;
+  const hex = createHash('sha256').update(id, 'utf8').digest('hex').slice(0, 16);
+  return `${kind.slice(0, TAG_MAX - 17)}:${hex}`;
+}
 
 class PushError extends Error {
   constructor(message, code) { super(message); this.code = code; }
@@ -109,7 +127,7 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
     const intent = `#Intent;compo=${APP_PACKAGE}/.MainActivity;S.data=${encodeURIComponent(intentRoute)};launchFlags=0x04000000;end`;
     const androidNotification = {
       click_action: { type: 1, intent },
-      tag: String(descriptor.kind || 'autoloop').slice(0, 40),
+      tag: notifyTag(descriptor),
     };
     const badge = badgeField(descriptor);
     if (badge) androidNotification.badge = badge;
