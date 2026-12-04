@@ -193,11 +193,15 @@ test('a single registered platform can install without prior tier settings and r
 });
 test('upgrading into a new release directory relocates only the recognized scheduling action command', t => {
   const f = fixture(t);
+  const removed = path.join(f.root, 'removed-release');
+  f.raw.rules.push({ name: '调度会话执行', when: { source: 'console', types: ['scheduling.message'] }, to: 'codex', cwd: removed });
   f.raw.agents['sched-action'] = { use: 'command', worker: 'local', command: [process.execPath, '/previous-release/scripts/sched-action.mjs'] };
   f.raw.rules.push({ name: '调度动作执行', when: { source: 'console', types: ['sched.command'] }, to: 'sched-action', cwd: '/previous-release' });
   const result = planSessionWiring({ ...f, projects: [f.project] });
   assert.deepEqual(result.rules.agents['sched-action'].command, [process.execPath, path.join(f.consoleDir, 'scripts/sched-action.mjs')]);
   assert.equal(result.rules.rules.find(r => r.name === '调度动作执行').cwd, f.consoleDir);
+  assert.equal(existsSync(removed), false);
+  assert.equal(result.rules.rules.find(r => r.name === '调度会话执行').cwd, f.consoleDir);
   f.raw.agents['sched-action'].command.push('--custom');
   assert.throws(() => planSessionWiring({ ...f, projects: [f.project] }), /冲突/);
 });

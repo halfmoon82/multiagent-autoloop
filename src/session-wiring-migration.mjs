@@ -65,7 +65,9 @@ export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0
   };
   const coord = settings.roles?.coord?.primary;
   if (!coord) throw new Error('请先保存平台与模型的主备角色分配');
-  install('调度会话执行', 'scheduling.message', sourceAgentId(coord), consoleDir, { resume: true, emits: { source, types: ['sched.command'] } });
+  const coordRule = install('调度会话执行', 'scheduling.message', sourceAgentId(coord), consoleDir, { resume: true, emits: { source, types: ['sched.command'] } });
+  // The upstream worker enters rule.cwd before the bridge can resolve the event's project.
+  if (coordRule.name === '调度会话执行') coordRule.cwd = consoleDir;
   const actionScript = path.join(consoleDir, 'scripts/sched-action.mjs');
   const actions = next.rules.filter(rule => consumes(rule, source, 'sched.command'));
   if (actions.length) {
