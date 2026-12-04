@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { runDoctor, formatReport, UPSTREAM_URL } from '../src/doctor.mjs';
 import { readPlatformModels } from '../src/platform-models.mjs';
+import { clearProbeCache } from '../src/platform-probe.mjs';
 import { listen, close, fixtureProbe } from './helpers.mjs';
 
 const route = to => ({ name: 'coord', when: { source: 'local', types: ['scheduling.message'] }, to, cwd: '/tmp', prompt: 'x' });
@@ -23,13 +24,21 @@ async function consoleServer(handler) {
   const server = http.createServer((req, res) => { res.setHeader('connection', 'close'); handler(req, res); });
   return { server, url: await listen(server) };
 }
-const okConsole = (req, res) => { res.writeHead(200); res.end('ok'); };
+const consoleHtml = '<title>NoMoTo</title><script type="module" src="/app.mjs"></script>';
+const hubState = { now: '2026-12-04T00:00:00Z', totals: {}, lines: [], agents: [], runs: [], cards: [] };
+const readyFetch = async url => new Response(new URL(url).pathname === '/api/state' ? JSON.stringify(hubState) : consoleHtml,
+  { headers: { 'content-type': new URL(url).pathname === '/api/state' ? 'application/json' : 'text/html' } });
+const okConsole = (req, res) => {
+  const api = req.url === '/api/state';
+  res.writeHead(200, { 'content-type': api ? 'application/json' : 'text/html' });
+  res.end(api ? JSON.stringify(hubState) : consoleHtml);
+};
 const byId = report => Object.fromEntries(report.checks.map(c => [c.id, c]));
 
 test('安装自检发现缺少调度消息接收规则', async () => {
   const home = makeHome({ rules: { agents: { a: { name: 'A' } }, rules: [] } });
   try {
-    const report = await runDoctor({ phase: 'local', home, fetch: async () => new Response('ok') });
+    const report = await runDoctor({ phase: 'local', home, fetch: readyFetch });
     assert.equal(byId(report)['scheduling-route'].status, 'fail');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -38,7 +47,7 @@ test('安装自检识别上游支持的调度事件通配规则', async () => {
   for (const pattern of ['scheduling.message', 'scheduling.*', '*']) {
     const home = makeHome({ rules: { agents: { a: { name: 'A' } }, rules: [{ ...route('a'), when: { source: 'local', types: [pattern] } }] } });
     try {
-      const report = await runDoctor({ phase: 'local', home, fetch: async () => new Response('ok') });
+      const report = await runDoctor({ phase: 'local', home, fetch: readyFetch });
       assert.equal(byId(report)['scheduling-route'].status, 'pass');
       assert.match(byId(report)['scheduling-route'].detail, /另行核验/);
     } finally { rmSync(home, { recursive: true, force: true }); }
@@ -50,7 +59,7 @@ test('调度路由检查使用实际配置的事件来源', async () => {
   for (const [source, expected] of [['custom', 'pass'], ['local', 'fail']]) {
     const home = makeHome({ config, rules: { agents: { a: { name: 'A' } }, rules: [{ ...route('a'), when: { source, types: ['scheduling.message'] } }] } });
     try {
-      const report = await runDoctor({ phase: 'local', home, fetch: async () => new Response('ok') });
+      const report = await runDoctor({ phase: 'local', home, fetch: readyFetch });
       assert.equal(byId(report)['scheduling-route'].status, expected);
     } finally { rmSync(home, { recursive: true, force: true }); }
   }
@@ -110,6 +119,7 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
   const home = makeHome();
   const previousPath = process.env.PATH;
   const previousHome = process.env.HOME;
+  const previousAuth = Object.fromEntries(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'].map(key => [key, process.env[key]]));
   const bin = path.join(home, 'bin');
   mkdirSync(bin);
   const writeCli = (name, body) => {
@@ -132,8 +142,12 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
   };
   writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: Object.entries(agents).map(([id, agent]) => ({ id, model: agent.model })) }));
   writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents, rules: [route('codex')] }));
-  const check = () => runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
+  const check = () => {
+    clearProbeCache(); // Each assertion changes the fake CLI's authentication state.
+    return runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: readyFetch });
+  };
   try {
+    for (const key of Object.keys(previousAuth)) delete process.env[key];
     process.env.PATH = bin;
     process.env.HOME = home;
     mkdirSync(path.join(home, '.codex'));
@@ -161,6 +175,9 @@ test('doctor default probe verifies native auth and preserves unknown platforms'
     else process.env.PATH = previousPath;
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
+    for (const [key, value] of Object.entries(previousAuth)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
     rmSync(home, { recursive: true, force: true });
   }
 });
@@ -213,7 +230,7 @@ for (const scenario of [
       writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { codex: {
         use: 'codex', ...agent, ...(commandArgs ? { command: [cli, ...commandArgs] } : { program: cli }),
       } }, rules: [route('codex')] }));
-      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok'), platformProbe: fixtureProbe() });
+      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: readyFetch, platformProbe: fixtureProbe() });
       assert.equal(byId(report)['selected-platform-codex'].status, scenario.want, formatReport(report));
       if (scenario.noConfiguredModel) assert.doesNotMatch(byId(report)['selected-platform-codex'].detail, /精确模型 ID 已核实/);
       assert.equal(report.ok, scenario.want === 'pass');
@@ -241,7 +258,7 @@ for (const scenario of [
       writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { claude: { use: 'claude', program: cli, model: scenario.configured || model } }, rules: [route('claude')] }));
       // 假探测只提供独立清单（别名或精确版本）；不启动 CLI，避免测试随机器探测抖动。
       const catalog = scenario.exactCatalog ? [model] : ['sonnet'];
-      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok'),
+      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: readyFetch,
         platformProbe: fixtureProbe({ models: catalog, modelCatalogComplete: Boolean(scenario.exactCatalog) }),
       });
       assert.equal(byId(report)['selected-platform-claude'].status, scenario.want, formatReport(report));
@@ -280,7 +297,7 @@ for (const scenario of [
       const config = { root: home, rulesFile: path.join(home, 'rules.json') };
       const ui = readPlatformModels(config, { catalog: {}, probe: () => ({}) }).platforms.find(p => p.use === 'codex');
       assert.equal(ui.id, scenario.executor || 'codex-full');
-      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok'),
+      const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: readyFetch,
         platformProbe: fixtureProbe({ models: ['model-a', 'model-b', 'model-c'] }),
       });
       assert.equal(byId(report)['selected-platform-codex'].status, scenario.want, formatReport(report));
@@ -314,7 +331,7 @@ test('doctor 真实探测只调用原生登录状态（模型清单读取不得�
     writeFileSync(path.join(home, '.codex', 'models.json'), JSON.stringify({ models: [{ slug: 'codex-exact' }] }));
     writeFileSync(path.join(home, 'config.json'), JSON.stringify({ selectedPlatforms: [{ id: 'codex', model: 'codex-exact' }, { id: 'claude', model: 'sonnet' }] }));
     writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { codex: { use: 'codex', model: 'codex-exact' }, claude: { use: 'claude', model: 'sonnet' } }, rules: [] }));
-    const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: async () => new Response('ok') });
+    const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: readyFetch });
     assert.equal(byId(report)['selected-platform-codex'].status, 'pass', formatReport(report));
     assert.equal(byId(report)['selected-platform-claude'].status, 'pending', formatReport(report));
     const calls = readFileSync(path.join(home, 'probe-calls'), 'utf8').trim().split('\n');
@@ -395,8 +412,10 @@ test('local：缺内核输出上游 GitHub 地址与获取指引，退出码 1',
   } finally { await close(c.server); rmSync(home, { recursive: true, force: true }); }
 });
 
-test('local：Node 版本过低、未设运行目录、缺配置文件各自失败', async () => {
-  const old = await runDoctor({ phase: 'local', home: makeHome(), nodeVersion: '22.1.0', consoleUrl: 'http://127.0.0.1:1', fetch: async () => { throw new Error('x'); } });
+test('local：Node 版本过低、未设运行目录、缺配置文件各自失败', async t => {
+  const oldHome = makeHome();
+  t.after(() => rmSync(oldHome, { recursive: true, force: true }));
+  const old = await runDoctor({ phase: 'local', home: oldHome, nodeVersion: '22.1.0', consoleUrl: 'http://127.0.0.1:1', fetch: async () => { throw new Error('x'); } });
   assert.equal(byId(old)['node-version'].status, 'fail');
   const none = await runDoctor({ phase: 'local', home: undefined, nodeVersion: '24.0.0', fetch: async () => { throw new Error('x'); } });
   assert.equal(byId(none)['home-layout'].status, 'fail'); assert.match(byId(none)['home-layout'].detail, /AGENT_AUTOLOOP_HOME/);
@@ -445,7 +464,7 @@ function fakeFetch({ publicRoot = 302, publicApi = 302, mobile = 200 } = {}) {
       return new Response(status === 200 ? '{"secret":"leak"}' : 'login', { status, headers: status >= 300 && status < 400 ? { location: 'https://team.cloudflareaccess.com/login' } : {} });
     }
     if (u.pathname === '/api/mobile/session') return new Response('{}', { status: init.headers?.['x-device-token'] === 'good' ? mobile : 401 });
-    return new Response('ok', { status: 200 });
+    return readyFetch(url);
   };
   fn.calls = calls; return fn;
 }
