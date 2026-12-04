@@ -4,12 +4,30 @@ import { randomUUID } from 'node:crypto';
 import { isWithin } from './session-permission.mjs';
 import { defaultModelOf } from './platform-models.mjs';
 import { runtimeValidationContext } from './acp-runtime-validation.mjs';
+import { localConsoleUrl, workerPluginSource } from './console-acp-plugin.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
 
-export function localConsoleUrl(value) {
-  const url = new URL(value);
-  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error('console URL must be http://127.0.0.1:<port>');
-  return url.origin;
+export { localConsoleUrl, workerPluginSource };
+
+function withoutModelFlags(command) {
+  const args = [];
+  for (let index = 0; index < command.length; index++) {
+    if (command[index] === '--model' || command[index] === '-m') { index++; continue; }
+    if (/^(?:--model|-m)=/.test(command[index])) continue;
+    args.push(command[index]);
+  }
+  return args;
+}
+
+function workerFullAccess(config, id, command) {
+  const platform = id.replace(/-tier-(?:light|standard|heavy)$/, '');
+  if (platform !== 'antigravity' || path.basename(command[0] || '') !== 'agy') return null;
+  let enabled = true;
+  try {
+    const saved = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'), 'utf8'));
+    enabled = saved.fullAccessByPlatform?.[platform] !== false;
+  } catch { /* Antigravity full access defaults on; ACP readback remains the runtime gate. */ }
+  return { supported: true, enabled, modeId: 'accept-edits', configId: 'mode' };
 }
 
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
@@ -25,11 +43,12 @@ export function resolveWorkerLaunch(config, body) {
   if (!cwd || !existsSync(path.join(cwd, '.git')) || (!inRoot && !registeredProject)) throw new Error('worker cwd must be a Git workspace inside a registered project root or a registered scheduling project');
   const entry = Object.entries(raw.agents || {}).find(([, agent]) => agent.use === 'console-acp' && agent.access === 'edit'
     && Array.isArray(agent.command) && agent.command.length && JSON.stringify(agent.command) === JSON.stringify(body.command)
-    && (agent.model || null) === (body.model || null));
+    && (!body.model || (defaultModelOf(agent) || agent.model || null) === body.model));
   if (!entry) throw new Error('worker command/model is not registered for console-acp edit access');
   const [id, agent] = entry;
   const model = defaultModelOf(agent);
-  return { project: cwd, launch: { use: 'acp', platform: id, command: agent.command, model, label: agent.name || id,
+  return { project: cwd, launch: { use: 'acp', platform: id, command: withoutModelFlags(agent.command), model, label: agent.name || id,
+    fullAccess: workerFullAccess(config, id, agent.command),
     runtimeValidation: runtimeValidationContext(config, id, model) } };
 }
 
@@ -179,8 +198,4 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
       emit({ session: requestId, cleanupWarning: `Worker cleanup not confirmed: ${error.message}` });
     }
   }
-}
-
-export function workerPluginSource({ node, script, consoleUrl }) {
-  return `// Console ACP worker: permission policy and owner callbacks stay in the console.\nexport default {\n  command: turn => [${JSON.stringify(node)}, ${JSON.stringify(script)}, ${JSON.stringify(localConsoleUrl(consoleUrl))}, JSON.stringify(turn)],\n  read(stdout, code, stderr) {\n    let result = {};\n    for (const line of stdout.trim().split('\\n')) { try { Object.assign(result, JSON.parse(line)); } catch {} }\n    if (code !== null && (code !== 0 || !result.finished || result.error)) return { session: result.session, started: result.started, error: result.error || stderr.slice(-300) || 'Console ACP worker failed' };\n    return result;\n  }\n};\n`;
 }

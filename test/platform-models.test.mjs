@@ -65,7 +65,7 @@ test('console-backed ACP development tiers keep edit/default and model flags wit
   }
 });
 
-test('Antigravity tier agent generation keeps model IDs in metadata instead of unsupported CLI flags', async () => {
+test('Antigravity task tier generation sends model markers through the console worker, never to agy', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'pm-antigravity-tiers-'));
   const agy = path.join(root, 'agy');
   const raw = baseRules();
@@ -86,10 +86,11 @@ test('Antigravity tier agent generation keeps model IDs in metadata instead of u
     const saved = rulesOf(config);
     for (const [tier, model] of [['light', 'gemini-4-neon-high'], ['standard', 'gemini-4-neon-xhigh'], ['heavy', 'gemini-4-hydrogen-medium']]) {
       const agent = saved.agents[`antigravity-tier-${tier}`];
-      assert.deepEqual(agent.command, [agy, 'acp']);
+      assert.equal(agent.use, 'console-acp', 'task tiers must route through the console ACP worker');
+      assert.deepEqual(agent.command, [agy, 'acp', '--model', model], 'the model marker travels with the task command and is stripped before agy starts');
       assert.equal(agent.model, model);
-      assert.ok(!agent.command.includes('--model') && !agent.command.includes('-m'));
     }
+    assert.ok(existsSync(path.join(config.root, 'plugins/console-acp/agent.ts')));
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(config.root, { recursive: true, force: true }); }
 });
 
