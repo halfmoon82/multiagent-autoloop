@@ -3,6 +3,7 @@
 - 日期：2026-12-04
 - 计划：`docs/dag-plans/2026-12-04-stall-selfheal.json`
 - 复盘与证据：`docs/2026-12-04-dag-stall-selfheal-proposal.md`
+- 已交付：2026-12-04 由 PR #596 以普通小修完成（合并 aa9f45c），未走 DAG；节点 #595 与 Epic #594 已关闭。
 - 触发事故：计划 `2026-12-03-app-parity-fixes` 的 `integration-review` 节点在阻塞条件（PR #591）已解除后，仍停在 waiting 并静默冷却 4 小时，无人叫醒。
 
 ## 用户/场景
