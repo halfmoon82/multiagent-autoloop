@@ -22,12 +22,13 @@ export const CARD_QUICK_ACTIONS = Object.freeze([
   { id: 'delegate-return', label: '退回调度' },
 ]);
 
-// 今日用量：已上报费用 → Token + 费用未上报 → 用量未上报。只信 Hub 自报值，不折算、不按模型估算。
+// 今日用量：Hub 实报费用和 Codex 官价估算分开展示；缺少两者时保留 Token/未上报文案。
 function usageText(state, runs, available, error) {
   if (!available) return `状态数据缺失，用量未上报（${error || '未读取到控制台状态'}）`;
   const today = object(state.spending?.today);
   let tokens = 0;
   let cost = null;
+  let officialCost = typeof today.officialCost === 'number' ? today.officialCost : null;
   if (Object.keys(today).length) {
     tokens = Number(today.tokens || ((today.input || 0) + (today.output || 0))) || 0;
     cost = typeof today.cost === 'number' ? today.cost : null;
@@ -36,11 +37,13 @@ function usageText(state, runs, available, error) {
       const usage = object(run?.usage);
       tokens += (Number(usage.input) || 0) + (Number(usage.output) || 0);
       if (typeof usage.cost === 'number') cost = (cost ?? 0) + usage.cost;
+      if (typeof usage.officialCost?.amount === 'number') officialCost = (officialCost ?? 0) + usage.officialCost.amount;
     }
   }
   const tokenText = tokens > 0 ? `Token ${formatTokens(tokens)}` : null;
-  if (cost !== null && tokenText) return `费用 $${cost.toFixed(2)} · ${tokenText}`;
-  if (cost !== null) return `费用 $${cost.toFixed(2)}`;
+  if (cost !== null && tokenText) return `费用 $${cost.toFixed(2)}${officialCost !== null ? ` · 官价估算 $${officialCost.toFixed(2)}` : ''} · ${tokenText}`;
+  if (cost !== null) return `费用 $${cost.toFixed(2)}${officialCost !== null ? ` · 官价估算 $${officialCost.toFixed(2)}` : ''}`;
+  if (officialCost !== null) return `官价估算 $${officialCost.toFixed(2)}${tokenText ? ` · ${tokenText}` : ''}`;
   if (tokenText) return `${tokenText} · 费用未上报`;
   return '用量未上报';
 }

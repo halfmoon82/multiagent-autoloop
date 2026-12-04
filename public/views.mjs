@@ -620,11 +620,12 @@ function countsChips(activity, cardsHere, today) {
   // 今日费用只认 /api/project-usage 的 today（当天完成轮次的服务端聚合）；Hub lines 的 totals.usage
   // 是规则累计台账，拿它当今日费用会把项目累计冒充今日（2026-11-30 计费口径修复）。
   const cost = typeof today?.cost === 'number' ? `$${today.cost.toFixed(2)}` : '未上报';
+  const official = typeof today?.officialCost === 'number' ? ` · 官价估算 $${today.officialCost.toFixed(2)}` : '';
   chips.append(
     el('span', 'chip', `等待重试 ${activity.waiting}`),
     el('span', 'chip', `今日完成 ${activity.doneToday}`),
     el('span', 'chip', `待您处理 ${cardsHere} 张`),
-    el('span', 'chip', `今日费用 ${cost}`),
+    el('span', 'chip', `今日费用 ${cost}${official}`),
   );
   return chips;
 }
@@ -636,7 +637,8 @@ export function chainUsageText(usage) {
   const tokens = (usage.tokens || 0).toLocaleString('en-US');
   // 台账还没翻到底（历史回填中）与未上报轮次都要如实标注，不把部分覆盖冒充全量。
   const notes = usageNotes(usage);
-  if (typeof usage.cost === 'number') return `链累计 · ${tokens} Token · $${usage.cost.toFixed(2)}${notes}`;
+  if (typeof usage.cost === 'number') return `链累计 · ${tokens} Token · $${usage.cost.toFixed(2)}${typeof usage.officialCost === 'number' ? ` · 官价估算 $${usage.officialCost.toFixed(2)}` : ''}${notes}`;
+  if (typeof usage.officialCost === 'number') return `链累计 · ${tokens} Token · 官价估算 $${usage.officialCost.toFixed(2)}${notes}`;
   if (usage.tokens > 0) return `链累计 · ${tokens} Token · 费用未上报${notes}`;
   return `链累计 · 暂无用量${notes}`;
 }

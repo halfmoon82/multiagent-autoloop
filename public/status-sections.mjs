@@ -1,12 +1,13 @@
 import { statusLabel, projectName , modelDisplay } from './format.mjs';
 export function billingText(run) {
   const usage = run.usage || {};
-  if (typeof usage.cost === 'number') return `$${usage.cost.toFixed(2)}`;
+  if (typeof usage.cost === 'number') return `$${usage.cost.toFixed(2)}${typeof usage.officialCost?.amount === 'number' ? ` · 官价估算 $${usage.officialCost.amount.toFixed(2)}` : ''}`;
+  if (typeof usage.officialCost?.amount === 'number') return `官价估算 $${usage.officialCost.amount.toFixed(2)}`;
   if (typeof usage.input === 'number' || typeof usage.output === 'number') return `${(usage.input || 0) + (usage.output || 0)} Token · 费用未上报`;
   return '费用未上报';
 }
 // 项目级今日/累计用量的展示口径：已上报费用 → Token + 费用未上报 → 暂无用量。
-// 只展示 Hub 自报值，缺失如实标注，不折算、不按模型名估算。
+// Hub 实报与 Codex 官价估算分开展示，缺项如实标注。
 export function projectUsageText(label, usage) {
   // 如实标注必须在任何分支都跟着走：既无费用又无 Token 时也要交代"补全中/未上报/长期未完成"。
   const notes = usageNotes(usage);
@@ -14,7 +15,7 @@ export function projectUsageText(label, usage) {
   const fmt = value => Number(value || 0).toLocaleString('en-US');
   const tokens = fmt(usage.tokens);
   const split = (usage.input > 0 || usage.output > 0) ? `（入 ${fmt(usage.input)} / 出 ${fmt(usage.output)}）` : '';
-  const cost = typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : null;
+  const cost = [typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : null, typeof usage.officialCost === 'number' ? `官价估算 $${usage.officialCost.toFixed(2)}` : null].filter(Boolean).join(' · ') || null;
   const token = usage.tokens > 0 ? `Token ${tokens}${split}` : null;
   if (cost && token) return `${label} · ${cost} · ${token}${notes}`;
   if (cost) return `${label} · ${cost}${notes}`;
@@ -279,7 +280,7 @@ export function chainNodeExecutors(chain, rules = [], runs = [], allChains = [],
 export function chainUsage(chain, rules = [], lines = [], allChains = []) {
   if (chain?.cumulativeUsage && typeof chain.cumulativeUsage === 'object') return chain.cumulativeUsage;
   const names = chainRules(chain, rules, allChains);
-  let tokens = 0, cost = 0, hasCost = false, rounds = 0, missingCostRounds = 0;
+  let tokens = 0, cost = 0, hasCost = false, officialCost = 0, hasOfficialCost = false, rounds = 0, missingCostRounds = 0;
   for (const line of lines || []) {
     if (!names.has(line.name)) continue;
     const t = line.totals || {};
@@ -288,9 +289,10 @@ export function chainUsage(chain, rules = [], lines = [], allChains = []) {
     const finished = (t.done || 0) + (t.nothing || 0);
     rounds += finished;
     if (typeof usage.cost === 'number') { hasCost = true; cost += usage.cost; }
+    if (typeof usage.officialCost?.amount === 'number') { hasOfficialCost = true; officialCost += usage.officialCost.amount; }
     else missingCostRounds += finished;
   }
-  return { tokens, cost: hasCost ? cost : undefined, rounds, missingCostRounds };
+  return { tokens, cost: hasCost ? cost : undefined, officialCost: hasOfficialCost ? officialCost : undefined, rounds, missingCostRounds };
 }
 
 // 每个调度会话负责的项目任务总进度：只统计绑定到该项目工作目录的规则行。

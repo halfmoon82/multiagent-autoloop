@@ -33,7 +33,7 @@ const lastMatch = (text, pattern) => {
 };
 
 // 在 ~/.codex/sessions 下按 thread_id 找 rollout 文件（按日期目录组织，只翻最近 N 天）。
-function codexSessionModel(homeDir, threadId) {
+export function resolveCodexThreadModel(homeDir, threadId) {
   if (threadCache.has(threadId)) return threadCache.get(threadId);
   let model = null;
   try {
@@ -74,7 +74,7 @@ export function resolveRunModel({ root, homeDir = process.env.HOME, runId, termi
         const direct = lastMatch(text, /"model":"(?! <)([^"<]+)"/g);   // claude stream-json；排除 <synthetic>
         if (direct) { model = direct; continue; }
         const threadId = lastMatch(text, /"thread_id":"([0-9a-f-]{36})"/g);
-        if (threadId && homeDir) model = codexSessionModel(homeDir, threadId) || model;
+        if (threadId && homeDir) model = resolveCodexThreadModel(homeDir, threadId) || model;
       }
     }
   } catch { /* worker 目录不可读：如实未采集 */ }
