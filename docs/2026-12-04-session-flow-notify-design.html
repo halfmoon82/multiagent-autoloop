@@ -64,11 +64,13 @@ table{border-collapse:collapse;font-size:12px;background:#fff;width:100%}td,th{b
 <div class="card warn"><b>建议改开设计会话</b><br>S1：17 → 建议设计会话<br>理由：可同时开工的节点约 4 个；预计跨天；失败代价高。<div class="row"><span class="bt pri">开设计会话</span><span class="bt">留在本会话</span></div></div></div>
 <div class="st"><i>B. 已选「开设计会话」</i>
 <div class="card done"><b>建议改开设计会话</b><br>已选：开设计会话</div>
-<div class="ban">已新建设计会话，并带上了本会话的摘要。</div></div>
+<div class="ban">已新建设计会话，并带上了本会话的摘要。本会话已自动关闭，转录保留在归档里。</div></div>
 <div class="st"><i>C. 已选「留在本会话」</i>
 <div class="card done"><b>建议改开设计会话</b><br>已选：留在本会话。本会话不再就此提醒。</div></div>
 <div class="st"><i>D. 新建设计会话失败</i>
-<div class="ban" style="background:#fdecec;color:#7d2323;border-color:#f0c4c4">没能新建设计会话：该项目已有进行中的设计会话（a1b2c3d4）。请先关闭它，或到那个会话里继续。本会话保持不变。</div></div>
+<div class="ban" style="background:#fdecec;color:#7d2323;border-color:#f0c4c4">没能新建设计会话：该项目已有进行中的设计会话（a1b2c3d4）。请先关闭它，或到那个会话里继续。本会话保持不变，不会关闭。</div></div>
+<div class="st"><i>E. 点选时本会话还在运行一轮<span class="tag">新增</span></i>
+<div class="ban">已新建设计会话。本会话还在运行一轮，不会被打断，这一轮结束后自动关闭。</div></div>
 </div></div>
 <div class="col"><b>网页</b><div class="web">
 <div class="st"><i>A. 建议升级（待你选）</i>
@@ -77,15 +79,18 @@ table{border-collapse:collapse;font-size:12px;background:#fff;width:100%}td,th{b
 <div class="card warn"><b>建议改开设计会话</b><br>S1：17 → 建议设计会话<br>理由：可同时开工的节点约 4 个；预计跨天；失败代价高。<div class="row"><span class="bt pri">开设计会话</span><span class="bt">留在本会话</span></div></div></div>
 <div class="st"><i>B. 已选「开设计会话」</i>
 <div class="card done"><b>建议改开设计会话</b><br>已选：开设计会话</div>
-<div class="ban">已新建设计会话，并带上了本会话的摘要。</div></div>
+<div class="ban">已新建设计会话，并带上了本会话的摘要。本会话已自动关闭，转录保留在归档里。</div></div>
 <div class="st"><i>C. 已选「留在本会话」</i>
 <div class="card done"><b>建议改开设计会话</b><br>已选：留在本会话。本会话不再就此提醒。</div></div>
 <div class="st"><i>D. 新建设计会话失败</i>
-<div class="ban" style="background:#fdecec;color:#7d2323;border-color:#f0c4c4">没能新建设计会话：该项目已有进行中的设计会话（a1b2c3d4）。请先关闭它，或到那个会话里继续。本会话保持不变。</div></div>
+<div class="ban" style="background:#fdecec;color:#7d2323;border-color:#f0c4c4">没能新建设计会话：该项目已有进行中的设计会话（a1b2c3d4）。请先关闭它，或到那个会话里继续。本会话保持不变，不会关闭。</div></div>
+<div class="st"><i>E. 点选时本会话还在运行一轮<span class="tag">新增</span></i>
+<div class="ban">已新建设计会话。本会话还在运行一轮，不会被打断，这一轮结束后自动关闭。</div></div>
 </div></div></div>
 <table style="margin-top:8px"><tr><th>交互</th><th>设计</th></tr>
 <tr><td>出卡条件</td><td>只在三条都满足或你明确说「走复杂流程」时出；日常请求不出卡、不显示评分行</td></tr>
-<tr><td>开设计会话</td><td>新建设计会话，首轮带本会话摘要；原普通会话保留，不自动关闭</td></tr>
+<tr><td>开设计会话</td><td>新建设计会话，首轮带本会话摘要；新建成功后自动关闭原普通会话，转录保留在归档里，需要时可从归档续接<span class="tag">已定</span></td></tr>
+<tr><td>关闭的时机</td><td>只在设计会话新建成功之后才关；新建失败不关。原会话正在运行一轮时不打断，等这一轮结束后再关</td></tr>
 <tr><td>留在本会话</td><td>卡变为已选定，不可再改；本会话不再就此提醒</td></tr>
 <tr><td>已选定后</td><td>只显示结果，不再有按钮；两端同步显示</td></tr>
 <tr><td>失败</td><td>如实显示原因，本会话保持不变，卡片仍可再选</td></tr></table>
@@ -128,7 +133,7 @@ table{border-collapse:collapse;font-size:12px;background:#fff;width:100%}td,th{b
 <tr><td>网页端已读</td><td>不联动（第二期再做）</td></tr></table>
 
 <h2>④ 收口完成后问「是否关闭本会话」（两端同一套）<span class="tag">新增</span></h2>
-<p class="note">收口巡检的催办规则本身没有界面变化：设计会话不催；调度会话要等它派发的 DAG 全部完成才催；普通会话只查自己留下的事项，且 agent 最新一条回复之后 30 分钟内你没有新输入才催。这里设计的是催办处理完之后的一张卡。关闭永远由你点，系统不会自动关。</p>
+<p class="note">收口巡检的催办规则本身没有界面变化：设计会话不催；调度会话要等它派发的 DAG 全部完成才催；普通会话只查自己留下的事项，且 agent 最新一条回复之后 30 分钟内你没有新输入才催。这里设计的是催办处理完之后的一张卡。收口完成后的关闭由你点，收口巡检不会自动关。（唯一的自动关闭见②：你选「开设计会话」且新建成功后，关闭原普通会话。）</p>
 <div class="cols">
 <div class="col"><b>App</b><div class="app">
 <div class="st"><i>A. 收口汇报全部处理完 → 出现询问卡</i>
@@ -165,7 +170,7 @@ table{border-collapse:collapse;font-size:12px;background:#fff;width:100%}td,th{b
 <tr><td>关闭会话</td><td>走现有关闭接口，会话进入归档，转录保留</td></tr>
 <tr><td>保留</td><td>卡变为已选定；同一轮收口不再询问，下一次收口完成才再问</td></tr>
 <tr><td>已选定后</td><td>只显示结果，不可再改；两端同步显示</td></tr>
-<tr><td>系统行为</td><td>不自动关闭；你一直不点，卡一直在，不再催</td></tr>
+<tr><td>系统行为</td><td>收口巡检不自动关闭；你一直不点，卡一直在，不再催</td></tr>
 <tr><td>样式</td><td>沿用会话内「需要您确认」卡片的现有样式，只是新增文案与两个按钮</td></tr></table>
 
 <h2>需要你确认</h2>
