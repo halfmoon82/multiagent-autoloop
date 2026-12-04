@@ -97,12 +97,12 @@ CHECK() {
 
 #### 六平台 bootstrap 与正式登记
 
-上游 `init --help` 仅自动发现 Claude/Codex，其他平台必须走 `--command`；**不要求为此安装未选的 Claude/Codex**。先用当前所选 CLI 的 `--help` 核对下表，再把第一主选平台的 ID 和绝对可执行路径传给 1.4。多选时 bootstrap 只负责生成运行目录，其余执行者在 1.6 增量登记；不从 bootstrap 推断主备、模型或登录状态。
+上游 `init --agent` 只按名称自动发现 Claude/Codex，不保留传入的包装脚本或自定义路径。因此六类平台首次初始化都用 `--command` 传入已核实的绝对路径；**不要求为此安装未选的 Claude/Codex**。1.4 随后把本次生成的 Codex/Claude 执行者原子登记为原生 `use` + `program`，不会长期以通用命令替代原生适配器。先用当前所选 CLI 的 `--help` 核对下表，再把第一主选平台的 ID 和绝对可执行路径传给 1.4。多选时其余执行者在 1.6 增量登记；不从 bootstrap 推断主备、模型或登录状态。
 
 | 平台 ID | 帮助核对与 bootstrap 参数 | 1.6 正式接入 |
 | --- | --- | --- |
-| `codex` | `codex --help` 有 `exec`；`init --agent codex` | 原生 `use: "codex"`，保留 `program`、模型与 provider |
-| `claude` | `claude --help` 有 `--print`；`init --agent claude` | 原生 `use: "claude"`，保留命令、模型和用途 |
+| `codex` | `codex --help` 有 `exec`；`init --command '"<绝对路径>" exec {prompt}'` | 1.4 将生成的 `agent` 改为原生 `use: "codex"`、`program: "<绝对路径>"`；保留模型与 provider |
+| `claude` | `claude --help` 有 `--print`；`init --command '"<绝对路径>" --print {prompt}'` | 1.4 将生成的 `agent` 改为原生 `use: "claude"`、`program: "<绝对路径>"`；保留模型和用途 |
 | `codebuddy` | `codebuddy --help` 有 `--print`、`--permission-mode`、`--acp`；`init --command '"<绝对路径>" --print --permission-mode default {prompt}'` | bootstrap 的 `agent` 不承担正式开发；按下方工具以新 ID `workbuddy` 登记 `console-acp`/edit/default，审计用 acp/read/plan；不要把非 ACP 的 bootstrap ID 传给配置工具 |
 | `gemini` | `gemini --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令，不冒称有持续会话适配 |
 | `opencode` | `opencode --help` 有 `run`，再核对 `opencode run --help`；`init --command '"<绝对路径>" run {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "run", "{prompt}"]`；仅 Hub 单轮命令 |
@@ -141,7 +141,7 @@ CHECK() {
   ```bash
   test -e "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" || git clone https://github.com/KKKKhazix/agent-autoloop "$AGENT_AUTOLOOP_HOME/app"
   ```
-  然后用下面的初始化步骤：把代码块作为 `node --input-type=module - "$AGENT_AUTOLOOP_HOME" "<首选平台ID>" "<该CLI绝对路径>"` 的标准输入执行。脚本只执行帮助检查、首次 init、规则 check 与 status；不发送模型请求。已有配置一律不重跑 init；半初始化只报告恢复方向，不覆盖凭据。
+  然后用下面的初始化步骤：把代码块作为 `node --input-type=module - "$AGENT_AUTOLOOP_HOME" "<首选平台ID>" "<该CLI绝对路径>"` 的标准输入执行。脚本只执行帮助检查、首次 init、生成执行者的原生登记、规则 check 与 status；不发送模型请求。已有配置一律不重跑 init；仅当 `agent` 的 worker 和完整 command 与本步骤的 bootstrap 精确一致时才完成原生登记。已有其他执行者及主备、模型、provider 均不改；半初始化不覆盖凭据。
 
 <!-- installer:init-selected -->
 ```js
@@ -149,12 +149,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 const [root, id, executable] = process.argv.slice(2);
+let temporary;
 try {
   const cli = path.join(root, 'app/bin/agent-autoloop.ts');
   const configFile = path.join(root, 'config.json');
   const rulesFile = path.join(root, 'rules.json');
-  const commands = { codebuddy: ['--print', '--permission-mode', 'default'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
-  if (!['codex', 'claude', ...Object.keys(commands)].includes(id)) throw new Error();
+  const commands = { codex: ['exec'], claude: ['--print'], codebuddy: ['--print', '--permission-mode', 'default'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
+  if (!Object.hasOwn(commands, id)) throw new Error();
+  const command = [executable, ...commands[id], '{prompt}'];
   const env = { ...process.env, AGENT_AUTOLOOP_HOME: root };
   const run = (file, args) => execFileSync(file, args, { env, timeout: 60000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   fs.accessSync(cli, fs.constants.X_OK);
@@ -164,20 +166,35 @@ try {
     const help = run(executable, ['--help']).toString();
     const required = { codex: 'exec', claude: '--print', codebuddy: '--print', gemini: '--prompt', opencode: 'run', qwen: '--prompt' };
     if (!help.includes(required[id])) throw new Error();
-    const args = ['init'];
-    if (['codex', 'claude'].includes(id)) args.push('--agent', id);
-    else args.push('--command', [`"${executable}"`, ...commands[id], '{prompt}'].join(' '));
-    run(cli, args);
+    run(cli, ['init', '--command', [`"${executable}"`, ...commands[id], '{prompt}'].join(' ')]);
   }
   const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
   if (!config.owner || !config.worker?.name || !config.worker?.key || !config.source?.key || !/^http:\/\/127\.0\.0\.1:\d+$/.test(config.url)) throw new Error();
+  if (['codex', 'claude'].includes(id)) {
+    const original = fs.readFileSync(rulesFile, 'utf8');
+    const rules = JSON.parse(original);
+    const bootstrap = rules.agents?.agent;
+    if (bootstrap?.use === 'command' && bootstrap.worker === config.worker.name
+      && JSON.stringify(bootstrap.command) === JSON.stringify(command)) {
+      const { command: unused, ...agent } = bootstrap;
+      const next = { ...rules, agents: { ...rules.agents, agent: { ...agent, use: id, program: executable } } };
+      const mode = fs.statSync(rulesFile).mode & 0o777;
+      temporary = `${rulesFile}.native-${process.pid}`;
+      fs.writeFileSync(temporary, JSON.stringify(next, null, 2) + '\n', { mode, flag: 'wx' });
+      run(cli, ['check', temporary]);
+      const backup = `${rulesFile}.before-native-registration`;
+      if (!fs.existsSync(backup)) fs.writeFileSync(backup, original, { mode, flag: 'wx' });
+      fs.renameSync(temporary, rulesFile);
+      temporary = undefined;
+    }
+  }
   run(cli, ['check', rulesFile]);
   run(cli, ['status']);
   console.log('初始化及上游状态已核验，可继续 1.5');
 } catch {
   console.error('初始化未完成：核对所选 CLI 帮助、上游文件与服务；已有配置按半初始化恢复，保留全部凭据');
   process.exitCode = 1;
-}
+} finally { if (temporary) fs.rmSync(temporary, { force: true }); }
 ```
 
   **版本口径：一律装上游最新版本，不锁定具体版本号**（`git clone` 默认取 main 最新；上游会持续升级，按旧版本号安装会与新版冲突）。已有旧版内核要升级时：`git -C "$AGENT_AUTOLOOP_HOME/app" fetch --tags origin && git -C "$AGENT_AUTOLOOP_HOME/app" checkout <最新 tag>`（本地有未上游化的补丁先提交到本地分支再 rebase 到新 tag），然后跑上游 `npm run test:quick` 验证，再重启中台服务（macOS：`launchctl kickstart -k gui/$(id -u)/<上游服务 Label>`）并用 `agent-autoloop status` 确认在线。
@@ -191,7 +208,8 @@ try {
   - 用户拒绝 → 停在这里，告诉用户没有内核无法继续，随时可以回来接着装（重入后从本步开始）。
   - 已有配置但规则或服务检查失败 → 按半初始化处理，保留所有现有文件和凭据，不删除配置、不覆盖密钥，也不盲目重跑 `init`；先查上游的恢复说明并验证恢复结果。
   - clone 失败（网络/目录已存在且非空）→ 目录非空时不要删，先 `git -C "$AGENT_AUTOLOOP_HOME/app" status` 看是不是已有的 clone，是就 `git pull`；否则换网络重试。
-  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按六平台表用所选平台的 `--agent` 或 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
+  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按六平台表用所选平台的绝对路径和 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
+  - 原生登记的规则 `check` 失败 → 原规则未替换、临时草稿已清理；修复校验原因后用同一平台和路径重入 1.4，不重跑 init、不删除凭据。`.before-native-registration` 保留转换前的规则；核对 `agents.agent.use` 为所选 `codex` / `claude`、`program` 为已验证的绝对路径，规则的 `to` 仍引用原 ID。
   - `init` 报端口被占（中台起不来）→ 先确认是不是本机已有另一份上游安装（回到「约定变量」的探测，改用那个目录）；确实不是时加 `--port <空闲端口>` 重跑 `init`。
   - 文件存在但不可执行 → 按上游 README 的安装方式处理（通常是 `chmod +x` 该文件并确保其解释器可用）。
 

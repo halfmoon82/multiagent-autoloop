@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
@@ -111,12 +111,16 @@ const root = process.env.AGENT_AUTOLOOP_HOME;
 const args = process.argv.slice(2);
 if (args[0] === 'init') {
   if (fs.existsSync(path.join(root, 'config.json'))) process.exit(9);
+  // Like upstream, --agent discovers a bare CLI; only --command retains a custom path.
+  if (args.includes('--agent')) process.exit(8);
+  const words = args[args.indexOf('--command') + 1].match(/"[^"]*"|[^\\s]+/g).map(word => word.replace(/^"|"$/g, ''));
   fs.writeFileSync(path.join(root, 'init-args.json'), JSON.stringify(args));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({url:'http://127.0.0.1:3350',owner:'keep-owner',worker:{name:'fixture',key:'keep-worker'},source:{name:'local',key:'keep-source'}}),{mode:0o600});
-  fs.writeFileSync(path.join(root, 'rules.json'), JSON.stringify({agents:{},rules:[]}));
+  fs.writeFileSync(path.join(root, 'rules.json'), JSON.stringify({agents:{agent:{name:'Agent',worker:'fixture',use:'command',command:words}},rules:[{name:'fixture',to:'agent'}]}));
 } else if (args[0] === 'check') {
   const rules = JSON.parse(fs.readFileSync(args[1]));
   if (!rules.agents || !Array.isArray(rules.rules)) process.exit(3);
+  if (fs.existsSync(path.join(root, 'reject-check'))) process.exit(4);
 } else if (args[0] !== 'status') process.exit(2);
 `);
   chmodSync(file, 0o755);
@@ -133,7 +137,13 @@ test('教程脚本在空目录按六类选择完成 init，再合并配置；重
     assert.equal(init.status, 0, init.stderr);
     assert.ok(!JSON.parse(readFileSync(path.join(root, 'config.json'))).selectedPlatforms);
     const args = JSON.parse(readFileSync(path.join(root, 'init-args.json')));
-    assert.equal(args[1], ['codex', 'claude'].includes(id) ? '--agent' : '--command');
+    assert.equal(args[1], '--command');
+    const registered = JSON.parse(readFileSync(path.join(root, 'rules.json'))).agents.agent;
+    if (['codex', 'claude'].includes(id)) {
+      assert.equal(registered.use, id);
+      assert.equal(registered.program, cli);
+      assert.equal(registered.command, undefined);
+    } else assert.equal(registered.command[0], cli);
     assert.ok(!args.join(' ').includes('bypass'));
     const configFile = path.join(root, 'config.json');
     const config = JSON.parse(readFileSync(configFile));
@@ -153,6 +163,62 @@ test('教程脚本在空目录按六类选择完成 init，再合并配置；重
     assert.equal(after.owner, 'keep-owner');
     assert.equal(after.selectedPlatforms[0].model, 'exact-model');
   }
+});
+
+test('自定义原生 CLI 路径含空格时保留到正式执行者，重入不改主备、模型或 provider', t => {
+  for (const id of ['codex', 'claude']) {
+    const root = lab(t);
+    fakeUpstream(root);
+    const cli = path.join(root, 'custom cli wrapper');
+    writeFileSync(cli, '#!/bin/sh\n[ "$1" = "--help" ] || exit 2\nprintf "exec --print\\n"\n', { mode: 0o755 });
+    const result = runStep('init-selected', [root, id, cli]);
+    assert.equal(result.status, 0, result.stderr);
+    const file = path.join(root, 'rules.json');
+    const rules = JSON.parse(readFileSync(file));
+    assert.equal(rules.agents.agent.use, id);
+    assert.equal(rules.agents.agent.program, cli);
+    assert.equal(rules.agents.agent.worker, 'fixture');
+    assert.equal(rules.rules[0].to, 'agent');
+    Object.assign(rules.agents.agent, { model: 'keep-model', provider: 'keep-provider', access: 'read' });
+    rules.agents.fallback = { use: 'command', command: ['/keep/fallback'] };
+    rules.defaults = { primary: 'agent', fallback: 'fallback' };
+    writeFileSync(file, JSON.stringify(rules));
+    const before = readFileSync(file, 'utf8');
+    assert.equal(runStep('init-selected', [root, id, cli]).status, 0);
+    assert.equal(readFileSync(file, 'utf8'), before);
+  }
+});
+
+test('原生登记校验失败保留 bootstrap 与凭据，恢复后可重入完成', t => {
+  const root = lab(t);
+  fakeUpstream(root);
+  const cli = path.join(root, 'claude-wrapper');
+  writeFileSync(cli, '#!/bin/sh\nprintf -- "--print\\n"\n', { mode: 0o755 });
+  const seed = spawnSync(path.join(root, 'app/bin/agent-autoloop.ts'), ['init', '--command', `"${cli}" --print {prompt}`], {
+    env: { ...process.env, AGENT_AUTOLOOP_HOME: root }, encoding: 'utf8',
+  });
+  assert.equal(seed.status, 0, seed.stderr);
+  const file = path.join(root, 'rules.json');
+  const rules = JSON.parse(readFileSync(file));
+  Object.assign(rules.agents.agent, { model: 'keep-model', provider: 'keep-provider', access: 'read' });
+  writeFileSync(file, JSON.stringify(rules));
+  chmodSync(file, 0o600);
+  const original = readFileSync(file, 'utf8');
+  const rejection = path.join(root, 'reject-check');
+  writeFileSync(rejection, 'fixture');
+  assert.notEqual(runStep('init-selected', [root, 'claude', cli]).status, 0);
+  const config = readFileSync(path.join(root, 'config.json'), 'utf8');
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.equal(readdirSync(root).some(name => name.startsWith('rules.json.native-')), false);
+  rmSync(rejection);
+  assert.equal(runStep('init-selected', [root, 'claude', cli]).status, 0);
+  assert.equal(JSON.parse(readFileSync(file)).agents.agent.use, 'claude');
+  assert.equal(JSON.parse(readFileSync(file)).agents.agent.program, cli);
+  for (const key of ['model', 'provider', 'access']) assert.equal(JSON.parse(readFileSync(file)).agents.agent[key], rules.agents.agent[key]);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(readFileSync(`${file}.before-native-registration`, 'utf8'), original);
+  assert.equal(readdirSync(root).some(name => name.startsWith('rules.json.native-')), false);
+  assert.equal(readFileSync(path.join(root, 'config.json'), 'utf8'), config);
 });
 
 test('半初始化、未知选择、未取得内核时拒绝，修复后从原配置恢复', t => {

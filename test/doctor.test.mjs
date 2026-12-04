@@ -412,8 +412,10 @@ test('local：缺内核输出上游 GitHub 地址与获取指引，退出码 1',
   } finally { await close(c.server); rmSync(home, { recursive: true, force: true }); }
 });
 
-test('local：Node 版本过低、未设运行目录、缺配置文件各自失败', async () => {
-  const old = await runDoctor({ phase: 'local', home: makeHome(), nodeVersion: '22.1.0', consoleUrl: 'http://127.0.0.1:1', fetch: async () => { throw new Error('x'); } });
+test('local：Node 版本过低、未设运行目录、缺配置文件各自失败', async t => {
+  const oldHome = makeHome();
+  t.after(() => rmSync(oldHome, { recursive: true, force: true }));
+  const old = await runDoctor({ phase: 'local', home: oldHome, nodeVersion: '22.1.0', consoleUrl: 'http://127.0.0.1:1', fetch: async () => { throw new Error('x'); } });
   assert.equal(byId(old)['node-version'].status, 'fail');
   const none = await runDoctor({ phase: 'local', home: undefined, nodeVersion: '24.0.0', fetch: async () => { throw new Error('x'); } });
   assert.equal(byId(none)['home-layout'].status, 'fail'); assert.match(byId(none)['home-layout'].detail, /AGENT_AUTOLOOP_HOME/);
