@@ -41,7 +41,12 @@ function freshMachine() {
   return { root, home, source };
 }
 async function fakeConsole() {
-  const server = http.createServer((req, res) => { res.writeHead(200, { connection: 'close' }); res.end('ok'); });
+  const server = http.createServer((req, res) => {
+    const api = req.url === '/api/state';
+    res.writeHead(200, { connection: 'close', 'content-type': api ? 'application/json' : 'text/html' });
+    res.end(api ? JSON.stringify({ now: '2026-12-04T00:00:00Z', totals: {}, lines: [], agents: [], runs: [], cards: [] })
+      : '<title>NoMoTo</title><script type="module" src="/app.mjs"></script>');
+  });
   return { server, url: await listen(server) };
 }
 function setPublicHost(home) {
@@ -50,7 +55,11 @@ function setPublicHost(home) {
 }
 // 假公网：匿名请求 302 到 Access 登录；带设备令牌的移动端接口 200。
 const fakePublicFetch = async (url, init = {}) => {
-  const { pathname } = new URL(url);
+  const { hostname, pathname } = new URL(url);
+  if (hostname !== HOST) return new Response(pathname === '/api/state'
+    ? JSON.stringify({ now: '2026-12-04T00:00:00Z', totals: {}, lines: [], agents: [], runs: [], cards: [] })
+    : '<title>NoMoTo</title><script type="module" src="/app.mjs"></script>',
+  { headers: { 'content-type': pathname === '/api/state' ? 'application/json' : 'text/html' } });
   if (pathname.startsWith('/api/mobile/') && init.headers?.['x-device-token'] === TOKEN) return new Response('{}', { status: 200 });
   return new Response(null, { status: 302, headers: { location: 'https://team.cloudflareaccess.com/login' } });
 };

@@ -91,9 +91,26 @@ CHECK() {
 - **WorkBuddy 身份判定（先于登记）**：WorkBuddy 桌面版、`@workbuddy/cli-vnext`（`workbuddy` 可执行，API/OAuth CLI）与 `@tencent-ai/codebuddy-code`（`codebuddy` 可执行，编码 CLI）是三个产品。本控制台登记的编码 CLI 是后者，命令为 `codebuddy --acp`；`npm install -g @tencent-ai/codebuddy-code` 安装。三者安装与登录互不通用：一个客户端的登录态过期不推断其他客户端也过期，逐个核实。不要把 `workbuddy` 登记为 `codebuddy`，不要对它套用 `--acp` 参数假设。
 - **选择与安装**：先把六类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
 - **登录**：由用户在该 CLI 自带的终端或官方界面完成登录。凭据不进入本仓库配置、命令参数、日志或聊天。若需要浏览器登录，沿用本轮实际已连接的浏览器入口；没有入口时交回用户登录，不改用另一个浏览器。
-- **保存选择**：在 `config.json` 以 `selectedPlatforms: [{ "id": "codex", "model": "" }]` 保存所选平台，ID 只允许 `codex`、`claude`、`codebuddy`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
+- **暂存选择**：先在会话中记录所选平台，不创建或修改运行目录配置。完成 1.4 初始化并核验 1.5 后，再合并保存到已有 `config.json` 的 `selectedPlatforms`；ID 只允许 `codex`、`claude`、`codebuddy`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
 - **验证**：本机 doctor 为每个所选平台单独报告可执行文件、认证状态、会话适配器和模型清单。未知登录状态写「需本人核实登录」，不能声称已就绪。未选择的平台不阻塞本机安装。
 - **失败修复**：命令不存在时只给出所选平台的官方安装文档；控制台以有超时、缓存和进程树清理的 ACP `initialize` / `session/new` 读取模型元数据，不发送模型提示词。模型名、ID 与 CLI 上报积分分别保留；Claude 精确 ID 仅采用登记 CLI 的 SDK `supportedModels()` 返回的 `resolvedModel`，不从别名、标签或二进制字符串推断。发现不完整时保留已配置 ID，并标记支持情况未核实；目录失败仍可手填，不据此推断不支持。握手失败时不把该平台放进持续会话选择，也不在 `rules.json` 写控制台私有状态；无法安全验证登录时保留 unknown。
+
+#### 六平台 bootstrap 与正式登记
+
+上游 `init --agent` 只按名称自动发现 Claude/Codex，不保留传入的包装脚本或自定义路径。因此六类平台首次初始化都用 `--command` 传入已核实的绝对路径；**不要求为此安装未选的 Claude/Codex**。1.4 随后把本次生成的 Codex/Claude 执行者原子登记为原生 `use` + `program`，不会长期以通用命令替代原生适配器。先用当前所选 CLI 的 `--help` 核对下表，再把第一主选平台的 ID 和绝对可执行路径传给 1.4。多选时其余执行者在 1.6 增量登记；不从 bootstrap 推断主备、模型或登录状态。
+
+| 平台 ID | 帮助核对与 bootstrap 参数 | 1.6 正式接入 |
+| --- | --- | --- |
+| `codex` | `codex --help` 有 `exec`；`init --command '"<绝对路径>" exec {prompt}'` | 1.4 将生成的 `agent` 改为原生 `use: "codex"`、`program: "<绝对路径>"`；保留模型与 provider |
+| `claude` | `claude --help` 有 `--print`；`init --command '"<绝对路径>" --print {prompt}'` | 1.4 将生成的 `agent` 改为原生 `use: "claude"`、`program: "<绝对路径>"`；保留模型和用途 |
+| `codebuddy` | `codebuddy --help` 有 `--print`、`--permission-mode`、`--acp`；`init --command '"<绝对路径>" --print --permission-mode default {prompt}'` | bootstrap 的 `agent` 不承担正式开发；按下方工具以新 ID `workbuddy` 登记 `console-acp`/edit/default，审计用 acp/read/plan；不要把非 ACP 的 bootstrap ID 传给配置工具 |
+| `gemini` | `gemini --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令，不冒称有持续会话适配 |
+| `opencode` | `opencode --help` 有 `run`，再核对 `opencode run --help`；`init --command '"<绝对路径>" run {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "run", "{prompt}"]`；仅 Hub 单轮命令 |
+| `qwen` | `qwen --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令 |
+
+2026-12-04 帮助证据：实际执行了 Codex 0.153.4、Claude Code 2.1.327、CodeBuddy 2.188.1、Gemini CLI 0.72.0、OpenCode 1.19.6、Qwen Code 0.29.4 的 `--help`，以及上游 `init --help`。后三个 CLI 用隔离临时目录取得发行包运行帮助，没有登录或调用模型；安装到用户环境时仍须重新核对当前版本。Qwen 0.29.4 的 `--prompt` 仍可用但标为 deprecated，移除后按新帮助更新参数，不能带旧参数硬跑。
+
+后三者当前在控制台目录仍为 `adapter: none`，认证、精确模型目录与持续会话保持 unknown；命令登记可用不等于 normal/design/scheduling 已接入。不伪造原生 `use: "gemini|opencode|qwen"` 插件。模型参数仅在当前帮助确认后沿用已有精确 ID（Gemini/Qwen 的 `--model`、OpenCode `run --model`）；不改角色主备、三档或已有模型。未核验的项目留在 doctor 报告里，不以本机网页可达宣告全链路完成。
 
 ### 1.2 安装依赖
 
@@ -119,23 +136,80 @@ CHECK() {
 
 本项目**不分发**上游内核（知识产权要求），只给地址：`https://github.com/KKKKhazix/agent-autoloop`。
 
-- **先验证再动作**：`test -e "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" && echo 已有内核`。已有就跳过下载，不需要问用户；`config.json` 也已存在时说明上游已初始化，直接到 1.5 做验证。
+- **先验证再动作**：`test -e "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" && echo 已有内核`。已有就跳过下载，不需要问用户。已有 `config.json` 只能说明曾开始配置，仍须核验规则、配置和服务状态。
 - **动作**：向用户说明「需要从上游作者的 GitHub 仓库下载内核到你的运行目录，下载后受上游许可约束；可以吗？」。得到同意后下载并初始化：
   ```bash
   test -e "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" || git clone https://github.com/KKKKhazix/agent-autoloop "$AGENT_AUTOLOOP_HOME/app"
-  test -e "$AGENT_AUTOLOOP_HOME/config.json" || AGENT_AUTOLOOP_HOME="$AGENT_AUTOLOOP_HOME" "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" init
   ```
+  然后用下面的初始化步骤：把代码块作为 `node --input-type=module - "$AGENT_AUTOLOOP_HOME" "<首选平台ID>" "<该CLI绝对路径>"` 的标准输入执行。脚本只执行帮助检查、首次 init、生成执行者的原生登记、规则 check 与 status；不发送模型请求。已有配置一律不重跑 init；仅当 `agent` 的 worker 和完整 command 与本步骤的 bootstrap 精确一致时才完成原生登记。已有其他执行者及主备、模型、provider 均不改；半初始化不覆盖凭据。
+
+<!-- installer:init-selected -->
+```js
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+const [root, id, executable] = process.argv.slice(2);
+let temporary;
+try {
+  const cli = path.join(root, 'app/bin/agent-autoloop.ts');
+  const configFile = path.join(root, 'config.json');
+  const rulesFile = path.join(root, 'rules.json');
+  const commands = { codex: ['exec'], claude: ['--print'], codebuddy: ['--print', '--permission-mode', 'default'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
+  if (!Object.hasOwn(commands, id)) throw new Error();
+  const command = [executable, ...commands[id], '{prompt}'];
+  const env = { ...process.env, AGENT_AUTOLOOP_HOME: root };
+  const run = (file, args) => execFileSync(file, args, { env, timeout: 60000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  fs.accessSync(cli, fs.constants.X_OK);
+  if (!fs.existsSync(configFile)) {
+    if (!path.isAbsolute(executable) || /["\r\n]/.test(executable)) throw new Error();
+    fs.accessSync(executable, fs.constants.X_OK);
+    const help = run(executable, ['--help']).toString();
+    const required = { codex: 'exec', claude: '--print', codebuddy: '--print', gemini: '--prompt', opencode: 'run', qwen: '--prompt' };
+    if (!help.includes(required[id])) throw new Error();
+    run(cli, ['init', '--command', [`"${executable}"`, ...commands[id], '{prompt}'].join(' ')]);
+  }
+  const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  if (!config.owner || !config.worker?.name || !config.worker?.key || !config.source?.key || !/^http:\/\/127\.0\.0\.1:\d+$/.test(config.url)) throw new Error();
+  if (['codex', 'claude'].includes(id)) {
+    const original = fs.readFileSync(rulesFile, 'utf8');
+    const rules = JSON.parse(original);
+    const bootstrap = rules.agents?.agent;
+    if (bootstrap?.use === 'command' && bootstrap.worker === config.worker.name
+      && JSON.stringify(bootstrap.command) === JSON.stringify(command)) {
+      const { command: unused, ...agent } = bootstrap;
+      const next = { ...rules, agents: { ...rules.agents, agent: { ...agent, use: id, program: executable } } };
+      const mode = fs.statSync(rulesFile).mode & 0o777;
+      temporary = `${rulesFile}.native-${process.pid}`;
+      fs.writeFileSync(temporary, JSON.stringify(next, null, 2) + '\n', { mode, flag: 'wx' });
+      run(cli, ['check', temporary]);
+      const backup = `${rulesFile}.before-native-registration`;
+      if (!fs.existsSync(backup)) fs.writeFileSync(backup, original, { mode, flag: 'wx' });
+      fs.renameSync(temporary, rulesFile);
+      temporary = undefined;
+    }
+  }
+  run(cli, ['check', rulesFile]);
+  run(cli, ['status']);
+  console.log('初始化及上游状态已核验，可继续 1.5');
+} catch {
+  console.error('初始化未完成：核对所选 CLI 帮助、上游文件与服务；已有配置按半初始化恢复，保留全部凭据');
+  process.exitCode = 1;
+} finally { if (temporary) fs.rmSync(temporary, { force: true }); }
+```
+
   **版本口径：一律装上游最新版本，不锁定具体版本号**（`git clone` 默认取 main 最新；上游会持续升级，按旧版本号安装会与新版冲突）。已有旧版内核要升级时：`git -C "$AGENT_AUTOLOOP_HOME/app" fetch --tags origin && git -C "$AGENT_AUTOLOOP_HOME/app" checkout <最新 tag>`（本地有未上游化的补丁先提交到本地分支再 rebase 到新 tag），然后跑上游 `npm run test:quick` 验证，再重启中台服务（macOS：`launchctl kickstart -k gui/$(id -u)/<上游服务 Label>`）并用 `agent-autoloop status` 确认在线。
   `init` 是上游的安装命令：注册本机 worker 名，生成宿主密钥（`owner`）等全部密钥，写好 `config.json`（含 `url`，默认 `http://127.0.0.1:3350`）和起步用的 `rules.json`，装上系统服务并等中台起来。`init` 发现 `config.json` 已存在会报「已经装过了」并退出，所以**在它之前不要手写 config.json**。`agent-autoloop up` 只负责启动（平时由系统服务调用），没 `init` 过直接 `up` 会提示先运行 `init`。其余细节以上游 README / INSTALL.md 为准，本文不复述。
 - **验证**：
   ```bash
-  test -x "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" && test -e "$AGENT_AUTOLOOP_HOME/config.json" && echo ok
+  test -x "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" && test -e "$AGENT_AUTOLOOP_HOME/config.json" && test -e "$AGENT_AUTOLOOP_HOME/rules.json" && "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" status
   ```
   （控制台直接执行这个文件做规则校验，所以它必须可执行。）
 - **失败修复**：
   - 用户拒绝 → 停在这里，告诉用户没有内核无法继续，随时可以回来接着装（重入后从本步开始）。
+  - 已有配置但规则或服务检查失败 → 按半初始化处理，保留所有现有文件和凭据，不删除配置、不覆盖密钥，也不盲目重跑 `init`；先查上游的恢复说明并验证恢复结果。
   - clone 失败（网络/目录已存在且非空）→ 目录非空时不要删，先 `git -C "$AGENT_AUTOLOOP_HOME/app" status` 看是不是已有的 clone，是就 `git pull`；否则换网络重试。
-  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 升级口径：请用户先安装并登录任一受支持的 Agent 工具。
+  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按六平台表用所选平台的绝对路径和 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
+  - 原生登记的规则 `check` 失败 → 原规则未替换、临时草稿已清理；修复校验原因后用同一平台和路径重入 1.4，不重跑 init、不删除凭据。`.before-native-registration` 保留转换前的规则；核对 `agents.agent.use` 为所选 `codex` / `claude`、`program` 为已验证的绝对路径，规则的 `to` 仍引用原 ID。
   - `init` 报端口被占（中台起不来）→ 先确认是不是本机已有另一份上游安装（回到「约定变量」的探测，改用那个目录）；确实不是时加 `--port <空闲端口>` 重跑 `init`。
   - 文件存在但不可执行 → 按上游 README 的安装方式处理（通常是 `chmod +x` 该文件并确保其解释器可用）。
 
@@ -161,6 +235,47 @@ CHECK() {
   - `config.json 读取或解析失败，未写入` / `config.json 格式不对，未写入` → config.json 已损坏：升级口径，告诉用户上游配置文件损坏，建议用上游 `agent-autoloop backup` / `restore` 恢复，不要自行删除或重写（里面还有其他密钥）。
   - `两次输入不一致，未写入` / `值为空，未写入` → 请用户重跑同一条命令。
   - 用户手里没有宿主密钥 → 请用户在**中台所在电脑**自己的终端运行上游 `agent-autoloop key new owner console` 为控制台新建一把（只显示这一次；用新名字 `console`，不要覆盖已有的 `owner`），再用上面的 secret-write 命令写入。
+
+#### 初始化后保存平台选择
+
+1.4 与本步验证都成功后，把下段作为 `node --input-type=module - "$AGENT_AUTOLOOP_HOME" '<所选平台JSON数组>'` 的标准输入执行，例如数组 `[{"id":"codex","model":""}]`。先校验再备份、原子合并；空模型保留原值，重复执行不写文件。不删除已有选择、主备、模型、项目或任何密钥；撤销平台另行明确处理。1.8 核实模型后以同一步回填精确 ID。
+
+<!-- installer:save-selection -->
+```js
+import fs from 'node:fs';
+import path from 'node:path';
+const [root, input] = process.argv.slice(2);
+let temporary;
+try {
+  const file = path.join(root, 'config.json');
+  const original = fs.readFileSync(file, 'utf8');
+  const config = JSON.parse(original);
+  const rules = JSON.parse(fs.readFileSync(path.join(root, 'rules.json'), 'utf8'));
+  if (!config.owner || !config.worker?.key || !config.source?.key || !config.url || !rules.agents || !Array.isArray(rules.rules)) throw new Error();
+  const selected = JSON.parse(input);
+  const ids = ['codex', 'claude', 'codebuddy', 'gemini', 'opencode', 'qwen'];
+  if (!Array.isArray(selected) || !selected.length || selected.some(item => !ids.includes(item?.id) || (item.model !== undefined && typeof item.model !== 'string'))) throw new Error();
+  const merged = new Map((config.selectedPlatforms || []).map(item => [typeof item === 'string' ? item : item.id, typeof item === 'string' ? { id: item, model: '' } : item]));
+  for (const item of selected) {
+    const old = merged.get(item.id) || {};
+    merged.set(item.id, { ...old, id: item.id, model: item.model || old.model || '' });
+  }
+  const next = [...merged.values()];
+  if (JSON.stringify(next) !== JSON.stringify(config.selectedPlatforms)) {
+    const mode = fs.statSync(file).mode & 0o777;
+    const backup = `${file}.before-platform-selection`;
+    if (!fs.existsSync(backup)) fs.writeFileSync(backup, original, { mode, flag: 'wx' });
+    temporary = `${file}.selection-${process.pid}`;
+    fs.writeFileSync(temporary, JSON.stringify({ ...config, selectedPlatforms: next }, null, 2) + '\n', { mode, flag: 'wx' });
+    fs.renameSync(temporary, file);
+    temporary = undefined;
+  }
+  console.log('平台选择已保存，模型与认证仍须分别核验');
+} catch {
+  console.error('未保存：先恢复完整初始化或修正平台选择；原配置与凭据保持不变');
+  process.exitCode = 1;
+} finally { if (temporary) fs.rmSync(temporary, { force: true }); }
+```
 
 ### 1.6 登记执行者与持久项目根目录
 
@@ -237,7 +352,7 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
   CHECK console-reachable
   curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/state"   # 期望 200
   ```
-  `/api/state` 返回 200 说明控制台连上了上游内核且宿主密钥有效。
+  `console-reachable` 同时核对 NoMoTo 页面标识、`/api/state` 的 200 JSON 及 Hub 状态结构；只有 HTTP 200 不够，302/401/404、登录页或其他产品页面均不算就绪。
 - **失败修复**（看 `$AGENT_AUTOLOOP_HOME/logs/console.log` 末尾）：
   - `请设置 AGENT_AUTOLOOP_HOME` / `读不到 …config.json` → 启动命令漏了环境变量，重启。
   - `缺少中台地址或本人密钥` → 回到 1.5。
@@ -316,13 +431,23 @@ CHECK scheduling-route
   ```bash
   test -s "$AGENT_AUTOLOOP_HOME/secrets/cloudflare-token" && echo ok
   ```
-- **使用方式（不让值进入命令行参数与输出）**：下面的 `cat` 只在命令替换里把值交给 shell 内建 `printf`，不会打印到屏幕；调 Cloudflare API 时用 `printf`（shell 内建，不产生子进程参数）把请求头从文件喂给 curl：
+- **使用方式（不让值进入命令行参数与输出）**：只在请求头内使用文件中的 token，禁止 `set -x` 或输出原始响应。用下列有超时的验证区分网络问题与明确认证拒绝：
   ```bash
-  curl -s https://api.cloudflare.com/client/v4/user/tokens/verify \
-    -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$AGENT_AUTOLOOP_HOME/secrets/cloudflare-token")") | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(r.success?"token 有效":"token 无效");process.exit(r.success?0:1)'
+  node --input-type=module <<'JS'
+  import fs from 'node:fs';
+  import path from 'node:path';
+  try {
+    const token = fs.readFileSync(path.join(process.env.AGENT_AUTOLOOP_HOME, 'secrets/cloudflare-token'), 'utf8').trim();
+    const response = await fetch('https://api.cloudflare.com/client/v4/user/tokens/verify', { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000), redirect: 'error' });
+    const result = await response.json().catch(() => null);
+    const ok = response.status === 200 && result?.success === true && result.result?.status === 'active';
+    console.log(ok ? 'token 已核实有效' : response.status === 401 ? '远端明确拒绝认证，需本人核实账号凭据' : response.status === 403 ? '远端拒绝权限，核对授权范围，不推断 token 过期' : '远端未能确认，请保留凭据并检查服务响应');
+    process.exitCode = ok ? 0 : 1;
+  } catch { console.error('文件或网络不可用，认证状态未知；不注销或轮换凭据'); process.exitCode = 1; }
+  JS
   ```
-  （需 bash 或 zsh。）不要 `set -x`，不要把 token 赋给会被打印的变量。
-- **失败修复**：secret-write 报错同 1.5；`token 无效` → 请用户在 Cloudflare 后台作废并重建，再重跑上面的写入命令（同名写入会原子覆盖旧值）。
+  需 bash 或 zsh。其他 Cloudflare API 请求也从文件构造请求头，不把凭据拼到进程参数或回显中。
+- **失败修复**：secret-write 报错同 1.5；网络、超时、限流、服务器错误、非 JSON 都保留 unknown，先修复连通性。只有远端明确认证拒绝才请本人核实登录或 token；作废/重建须本人另行授权，不自动轮换。
 
 ### 2.3 建 cloudflared 隧道【用户交互：浏览器授权 cloudflared（外部授权）】
 
@@ -334,8 +459,8 @@ CHECK scheduling-route
      cloudflared tunnel list | grep -q ' autoloop-console ' || cloudflared tunnel create autoloop-console
      cloudflared tunnel route dns autoloop-console "<publicHost>"
      ```
-  4. 以 [examples/cloudflared.example.yml](../../examples/cloudflared.example.yml) 为模板写 `$AGENT_AUTOLOOP_HOME/cloudflared.yml`：填隧道 ID、凭据文件路径、`hostname: <publicHost>`、本机控制台端口。doctor 按顺序查找 `$AGENT_AUTOLOOP_HOME/cloudflared.yml`、`~/.cloudflared/config.yml`、`/etc/cloudflared/config.yml`，用第一个存在的文件。**只保留这一份配置**：`~/.cloudflared/config.yml` 或 `/etc/cloudflared/config.yml` 已存在且不是本隧道用的，不要删（可能属于用户别的隧道），但要知道 doctor 只核对第一个找到的文件，也就是本文件。
-  5. 先前台试跑一次：`cloudflared tunnel --config "$AGENT_AUTOLOOP_HOME/cloudflared.yml" run`，看到 `Registered tunnel connection` 后 Ctrl-C 停掉。
+  4. 以 [examples/cloudflared.example.yml](../../examples/cloudflared.example.yml) 为模板准备两份配置：**首次启动的** `$AGENT_AUTOLOOP_HOME/cloudflared.yml` 把所有 ingress 的 `service` 都设为 `http_status:403`（含末尾兜底），绝不指向真实控制台；候选 `cloudflared.ready.yml` 才填真实控制台地址，暂不使用。已有隧道先核对服务来源和活动路由，不覆盖其他用途配置。doctor 按顺序查找 `$AGENT_AUTOLOOP_HOME/cloudflared.yml`、`~/.cloudflared/config.yml`、`/etc/cloudflared/config.yml`，用第一个存在的文件；不删除其他隧道配置。
+  5. 先完成 2.4 的 Access 应用和策略配置，再仅以前台拒绝配置启动隧道：`cloudflared tunnel --config "$AGENT_AUTOLOOP_HOME/cloudflared.yml" run`。在另一终端执行 2.4 的保护验证；策略未确认、网络失败或结果未知时保持拒绝配置，**不能启动真实控制台路由或常驻服务**。确认后才停止这个临时隧道，将已验证的候选配置切为活动配置，前台重启验证。整个中途失败过程最多暴露固定 403，不会暴露控制台。
   6. 设为常驻（开机/登录后自动起、崩溃自动拉起）。**不要用 `cloudflared service install`**：它不带 `--config`，只读默认位置 `~/.cloudflared/config.yml`（Linux 还要求 `/etc/cloudflared/`），读不到第 4 步写的配置，隧道起不来，而 doctor 的 `tunnel-config` 照样会通过。改用下面的包装，显式指定配置文件（已装好就跳过，可重入；运行目录路径不要含空格，systemd 的 `ExecStart` 不加引号）：
      - macOS（launchd，当前用户登录后运行）：
        ```bash
@@ -384,14 +509,47 @@ CHECK scheduling-route
 
 ### 2.4 配置 Cloudflare Access（访问控制）
 
-**这一步做完之前，不要告诉用户公网可以用了。** 隧道一通，未加 Access 的公网地址任何人都能打开控制台。
+**先完成 Access 策略，再验证保护，最后启用真实控制台路由。** 策略验证期间源站只返回固定 403，不能为了验证先暴露控制台。
 
 - **动作**（用 2.2 的 token 调 Cloudflare API，或请用户在 Zero Trust 后台按同样内容点选）：
-  1. 应用 A（拦住所有人）：类型 self-hosted，域名 `<publicHost>`，策略 `Allow`，规则 Include → Emails = 2.1 里用户给的邮箱，登录方式用邮箱验证码（One-time PIN）或 Google。
+  1. 应用 A（默认拒绝）：类型 self-hosted，覆盖域名 `<publicHost>` 的所有路径；唯一 Allow 的 Include → Emails 是 2.1 明确的邮箱，未匹配者默认拒绝。登录方式用邮箱验证码（One-time PIN）或 Google。通过 API GET 应用和策略列表（或后台回读）核对确切域名、邮箱、启用状态，无 Everyone Allow、根路径 Bypass 或其他宽泛放行；创建成功响应不等于已生效。
   2. 应用 B（放行手机 App）：域名 `<publicHost>/api/mobile`，策略 `Bypass` → Include Everyone。手机 App 没有浏览器登录态；这条路径由控制台自己的**设备令牌**鉴权（未绑定设备一律 401），且只在 HTTPS 下可用。需要在手机上预览产物时，同样为 `<publicHost>/mobile/preview` 加一条 Bypass（该路径只认一次性预览票据）。
   3. 可选：为 `<publicHost>/mobile/index.html` 加一条 Bypass。App 会定时请求这个页面，比较界面版本，有新版时提示「请更新安装包」。不加这一条时请求会被 Access 拦住，只是收不到这个提示，绑定和使用不受影响。这个页面是公开的静态界面，不含数据和密钥。
   4. 不要 Bypass 其他路径。
-- **验证**：`CHECK --public access-blocks-anonymous`：匿名请求 `/` 与 `/api/state` 必须被重定向（3xx）或拒绝（401/403），**任何 2xx 都算失败**。再请用户在手机浏览器打开 `https://<publicHost>`，应看到 Cloudflare 登录页，用自己邮箱登录后看到控制台。
+- **保护验证（启用真实路由前）**：先回读上述策略；再把下段作为 `node --input-type=module - "https://<publicHost>"` 的标准输入执行。拒绝源站运行期间，匿名 `/` 与 `/api/state` 都须明确跳转 Cloudflare Access 登录页。任意 200、普通 302、源站 401/403/404 或网络错误均不能证明 Access 生效；不读响应正文、不带任何登录凭据。本人用允许邮箱登录后应看到临时源站的固定 403；未允许邮箱不得通过登录保护。
+
+<!-- installer:access-gate -->
+```js
+import fs from 'node:fs';
+try {
+  const base = new URL(process.argv[2]);
+  const [active, candidate] = process.argv.slice(3);
+  if (Boolean(active) !== Boolean(candidate)) throw new Error();
+  for (const pathname of ['/', '/api/state']) {
+    const response = await fetch(new URL(pathname, base), { redirect: 'manual', signal: AbortSignal.timeout(8000) });
+    await response.body?.cancel();
+    const location = new URL(response.headers.get('location') || '/', base);
+    const access = location.protocol === 'https:' && location.hostname.endsWith('.cloudflareaccess.com') && /^\/(?:cdn-cgi\/access\/login|login)(?:\/|$)/.test(location.pathname);
+    if (![302, 303, 307, 308].includes(response.status) || !access) throw new Error();
+  }
+  if (active) {
+    const original = fs.readFileSync(active, 'utf8');
+    const services = [...original.matchAll(/^\s*(?:-\s*)?service:\s*(.*?)\s*$/gm)];
+    if (!services.length || services.some(match => match[1] !== 'http_status:403')) throw new Error();
+    const mode = fs.statSync(active).mode & 0o777;
+    const backup = `${active}.before-origin`;
+    if (!fs.existsSync(backup)) fs.writeFileSync(backup, original, { mode, flag: 'wx' });
+    fs.chmodSync(candidate, mode);
+    fs.renameSync(candidate, active);
+  }
+  console.log(active ? '保护重新核实，候选源站配置已原子启用，须前台重启验证' : '两条匿名路径均由 Access 拦截；策略回读与邮箱验证也完成后才可切换真实源站');
+} catch {
+  console.error('Access 保护未确认：保留 http_status:403，禁止启用真实控制台路由');
+  process.exitCode = 1;
+}
+```
+
+- **切换与验证**：以上三项（策略回读、匿名跳转、邮箱验证）全部确认后，以 `node --input-type=module - "https://<publicHost>" "$AGENT_AUTOLOOP_HOME/cloudflared.yml" "$AGENT_AUTOLOOP_HOME/cloudflared.ready.yml"` 再执行同一代码块。它重新验证保护后才备份拒绝配置并原子切换候选文件；中途失败保持活动配置不变。然后停止临时拒绝隧道，前台重启，重跑 `CHECK --public access-blocks-anonymous`，本人登录确认控制台后才执行 2.3 第 6 步常驻。失败恢复 `.before-origin` 的拒绝配置，不在未知保护下继续常驻。已有真实路由时不重做切换，以 doctor 和策略回读核实；doctor 不替代策略或真实登录验收。
 - **失败修复**：`匿名请求未被拦截` → 应用 A 没生效或域名写错，立刻修，修好前不进行下一步；用户登录后仍被拒 → 邮箱不在 Include 列表里。
 
 ### 2.5 阶段二总自检（不含手机）
@@ -404,7 +562,7 @@ CHECK scheduling-route
 本期 App 采用「手动填控制台地址（HTTPS）+ 扫码绑定」。二维码只含一次性绑定令牌，不含服务器地址。
 
 - **动作**：
-  1. 请用户从本项目发布页（获取本发布包的同一页面）下载 APK 附件，在 Android 手机上安装（需允许「安装未知来源应用」）。发布包里的 `manifest.json` 列出了 APK 附件的 sha256，可用于核对。
+  1. 从 [GitHub Releases](https://github.com/halfmoon82/multiagent-autoloop/releases) 分开定位：控制台安装包在正式 `v*` release，Android APK 在正式 `app-v*` release（排除 draft/prerelease），不假定同版号或同一页面有 APK，不用可能指向控制台的 `/releases/latest` 找 App。读取对应 App release 的实际附件名、下载链接和随附校验和；若该版未附 APK 或校验和，如实报告缺失，不编造路径或声称控制台 `manifest.json` 提供 APK 校验。请用户下载实际 APK 附件并在 Android 安装（需允许「安装未知来源应用」）。
   2. 用户在电脑浏览器打开 `https://<publicHost>` →「管理后台」→「设备授权管理」→「生成一次性二维码」（5 分钟内有效）。
   3. 用户在手机 App 的「设备绑定」页：「控制台地址」填 `https://<publicHost>`（必须 HTTPS），点「扫码绑定」扫电脑上的二维码，再点「绑定设备」。扫不了码时，可把二维码下方的备用绑定码复制到「绑定二维码内容」里。
 - **验证**（你做，不需要用户提供任何令牌）：

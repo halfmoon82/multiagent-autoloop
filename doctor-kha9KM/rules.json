@@ -1,0 +1,1 @@
+{"agents":{"a":{"name":"A"}},"rules":[{"name":"r","when":{"cron":"* * * * *"},"to":"a","cwd":"/tmp","prompt":"x"},{"name":"coord","when":{"source":"local","types":["scheduling.message"]},"to":"a","cwd":"/tmp","prompt":"x"}]}

@@ -4,12 +4,61 @@
 // 同一次卡住最多唤醒一次；错误变了或恢复后再卡，首次时间变化才会再唤醒。
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hubRequest } from './hub.mjs';
 import { createRunStore, isTerminal, ROOT_NODE } from './dag-run.mjs';
 
 export const STALL_THRESHOLD_MS = 10 * 60 * 1000;
 export const CLAIMED_STALL_THRESHOLD_MS = 30 * 60 * 1000; // claimed 是 worker 在跑，正常长任务可能超 10 分钟，阈值放宽到 30 分钟
+// worker 存活证据窗口（2026-12-04）：claimed 超时告警的本意是「worker 接单但不交付」，但重活节点正常就要
+// 30–60 分钟，只按时间判会反复误唤调度会话（当天同一条链 3 次，每次一整轮调度会话费用）。中台把「排队等
+// 执行」和「正在跑」都报成 claimed，控制器只看得到时间；本机中台把每个轮次的 worker 运行目录写在
+// <运行目录>/worker/runs/<轮次号>-<尝试>/，worker 在跑时输出文件持续刷新。因此用「该轮次 worker 目录里
+// 最新文件时间」当存活证据：还在写就不算卡住，停滞超过窗口才叫醒调度会话核实。
+// 跨机器部署（控制台与中台不同机）时找不到目录，一律按原口径上报，不把「看不到」当成「还活着」。
+export const WORKER_ACTIVITY_WINDOW_MS = 15 * 60 * 1000;
+
+export function createWorkerActivityProbe({ home, now = Date.now, windowMs = WORKER_ACTIVITY_WINDOW_MS, listingTtlMs = 60_000 } = {}) {
+  if (!home) return () => null;
+  const base = path.join(home, 'worker', 'runs');
+  let listing = null;      // { at, byRun: Map<number, string[]> }
+  const dirsFor = id => {
+    if (!listing || now() - listing.at > listingTtlMs) {
+      const byRun = new Map();
+      let names = [];
+      try { names = readdirSync(base); } catch { return null; }
+      for (const name of names) {
+        const hit = /^(\d+)-(\d+)$/.exec(name);
+        if (!hit) continue;
+        const key = Number(hit[1]);
+        const list = byRun.get(key);
+        if (list) list.push(name); else byRun.set(key, [name]);
+      }
+      listing = { at: now(), byRun };
+    }
+    return listing.byRun.get(id) || [];
+  };
+  // 返回 { active, at } —— at 是该轮次 worker 目录里最新文件时间；找不到任何记录返回 null（未知）。
+  return run => {
+    const id = run?.hub?.hubRun;
+    if (!Number.isInteger(id)) return null;
+    const dirs = dirsFor(id);
+    if (!dirs) return null;
+    if (!dirs.length) return { active: false, at: null };
+    let newest = 0;
+    for (const name of dirs) {
+      const dir = path.join(base, name);
+      try { const st = statSync(dir); if (st.mtimeMs > newest) newest = st.mtimeMs; } catch { /* 目录刚好被回收 */ }
+      let files = [];
+      try { files = readdirSync(dir); } catch { files = []; }
+      for (const file of files) {
+        try { const st = statSync(path.join(dir, file)); if (st.mtimeMs > newest) newest = st.mtimeMs; } catch { /* 忽略 */ }
+      }
+    }
+    if (!newest) return { active: false, at: null };
+    return { active: now() - newest < windowMs, at: newest };
+  };
+}
 export const BLOCKED_STALL_THRESHOLD_MS = 60 * 60 * 1000; // blocked 先由控制器证据复查自愈（秒级~分钟级），1 小时无人接手才是真孤儿
 const ERROR_LIMIT = 600;
 const SENT_LIMIT = 2000; // 已投递事件 ID 保留上限，超出丢弃最旧；防文件无界增长
@@ -112,7 +161,7 @@ export function findDagGated(runs, { now = Date.now(), thresholdMs = STALL_THRES
 // 不是失败（不 gate），但长期没人接手值得调度方知道。
 // since 用 updatedAt（claimed 迁移时间；中台排队期间控制器会刷新心跳，故也可能是最后心跳时间）；
 // 同一节点同一 since 只报一次（事件 id 含 since，中台按 id 去重）。
-export function findDagClaimedStalls(runs, { now = Date.now(), thresholdMs = CLAIMED_STALL_THRESHOLD_MS } = {}) {
+export function findDagClaimedStalls(runs, { now = Date.now(), thresholdMs = CLAIMED_STALL_THRESHOLD_MS, workerActivity = null } = {}) {
   const stalled = [];
   for (const run of runs || []) {
     if (!run || run.nodeId !== ROOT_NODE || isTerminal(run.status) || run.publish?.cancelRequested) continue;
@@ -128,11 +177,18 @@ export function findDagClaimedStalls(runs, { now = Date.now(), thresholdMs = CLA
       if (!Number.isFinite(since)) continue;
       if (now - since < thresholdMs) continue;
       const queuedStall = Number(latest.hub?.queuedSinceMs) > 0;
+      // 存活证据优先于时间：worker 还在写输出就是正常长任务，不叫醒调度会话（见 WORKER_ACTIVITY_WINDOW_MS）。
+      let activity = null;
+      if (typeof workerActivity === 'function') { try { activity = workerActivity(latest); } catch { activity = null; } }
+      if (activity?.active) continue;
+      const idleMinutes = activity && Number.isFinite(activity.at) ? Math.max(0, Math.round((now - activity.at) / 60000)) : null;
       stalled.push({ runId: run.runId, planId: run.planId, project: run.project, nodeId, state: node.state,
         since, count: 1, claimedStall: true, queuedStall,
         error: queuedStall
           ? `Hub run ${latest.runId} 排队 ${Math.round((now - since) / 60000)} 分钟仍未被 worker 接单（心跳上限已过；控制器不会自动重试，请核实 worker 是否存活/规则与队列是否正常，必要时换打法重派）`
-          : `Hub run ${latest.runId} 已 claimed ${Math.round((now - since) / 60000)} 分钟，worker 接单后未回执（控制器不会自动重试，请核实 worker 是否存活，必要时换打法重派）` });
+          : idleMinutes != null
+            ? `Hub run ${latest.runId} 已 claimed ${Math.round((now - since) / 60000)} 分钟，worker 最后一次输出在 ${idleMinutes} 分钟前（疑似挂住；控制器不会自动重试，请核实 worker 是否存活，必要时换打法重派）`
+            : `Hub run ${latest.runId} 已 claimed ${Math.round((now - since) / 60000)} 分钟，worker 接单后未回执（控制器不会自动重试，请核实 worker 是否存活，必要时换打法重派）` });
     }
   }
   return stalled;
@@ -302,7 +358,7 @@ export function buildStallEvent(stall, now = Date.now()) {
 
 // sent 记本进程已被中台收下的事件 ID，避免每轮重复投递；进程重启后由中台按事件 ID 去重兜底。
 export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.now(), thresholdMs = STALL_THRESHOLD_MS, directory = null,
-  cooldownMs = WAKE_COOLDOWN_MS, lastWoke = new Map() } = {}) {
+  cooldownMs = WAKE_COOLDOWN_MS, lastWoke = new Map(), workerActivity = null } = {}) {
   const result = { posted: [], errors: [] };
   // 冷却 + 合并：一轮巡检里同一条链只叫一次（多个节点/多种故障合并成第一条），且 30 分钟内不再叫第二次。
   // 代价是同一链的其他故障要等冷却过去才报；收益是正常抖动不会连环烧一轮调度会话。
@@ -325,7 +381,7 @@ export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.
     try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(stall.runId, now); }
     catch (error) { result.errors.push(`${stall.runId}/${stall.nodeId}：${error.message}`); }
   }
-  for (const node of findDagClaimedStalls(runs, { now, thresholdMs: CLAIMED_STALL_THRESHOLD_MS })) {
+  for (const node of findDagClaimedStalls(runs, { now, thresholdMs: CLAIMED_STALL_THRESHOLD_MS, workerActivity })) {
     const event = buildStallEvent(node, now);
     if (sent.has(event.id) || cooled(node.runId)) continue;
     try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
@@ -355,7 +411,9 @@ export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.
 // 周期巡检器：同 chain-closeout 模式，显式 start 才轮询，句柄 unref，单轮不重叠。
 export function createDagStallSweeper({ config, directory = path.join(config.root, 'dag-runs'), intervalMs = 5 * 60 * 1000,
   thresholdMs = STALL_THRESHOLD_MS, hub = hubRequest, log = console.log, setTimer = setInterval, clearTimer = clearInterval,
-  sent = null } = {}) {
+  sent = null, workerActivity = undefined } = {}) {
+  // worker 存活证据（本机中台才看得到）：默认读 <运行目录>/worker/runs/<轮次号>-*/ 的最新文件时间。
+  const workerProbe = workerActivity === undefined ? createWorkerActivityProbe({ home: config.root }) : workerActivity;
   const store = createRunStore({ directory });
   // sent 持久化到 dag-runs 旁的文件（wakeSentFile）；服务重启不重投已发过的卡住/恢复事件。可由调用方注入（共享给进度唤醒）。
   const sentStore = sent || createSentStore({ file: wakeSentFile(directory) });
@@ -367,7 +425,7 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
     if (running) return;
     running = true;
     try {
-      const result = await sweepDagStalls({ runs: store.listRuns(), post, sent: sentStore, thresholdMs, directory, lastWoke });
+      const result = await sweepDagStalls({ runs: store.listRuns(), post, sent: sentStore, thresholdMs, directory, lastWoke, workerActivity: workerProbe });
       for (const id of result.posted) log(`[dag-stall] 已唤醒调度会话：${id}`);
       if (result.errors.length) log(`[dag-stall] 投递失败（下轮重试）：${result.errors.join('；')}`);
     } catch (error) { log(`[dag-stall] 巡检失败：${error.message}`); }

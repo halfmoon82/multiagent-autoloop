@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { clearProbeCache, executableSearchDirs, probePlatform, resolveExecutable } from '../src/platform-probe.mjs';
+import { clearProbeCache, executableSearchDirs, probePlatform, probePlatformSync, resolveExecutable } from '../src/platform-probe.mjs';
 import { readPlatformModels, sessionPlatforms } from '../src/platform-models.mjs';
 import { discoverModelCatalog } from '../src/model-catalog.mjs';
 
@@ -12,6 +12,8 @@ import { discoverModelCatalog } from '../src/model-catalog.mjs';
 
 const lab = () => {
   const root = mkdtempSync(path.join(tmpdir(), 'platform-probe-'));
+  // Fixture executables use require(), even when TMPDIR is inside this ESM repository.
+  writeFileSync(path.join(root, 'package.json'), '{"type":"commonjs"}');
   const env = { HOME: path.join(root, 'home'), PATH: '/usr/bin:/bin', CODEX_HOME: path.join(root, 'home', '.codex') };
   mkdirSync(env.CODEX_HOME, { recursive: true });
   clearProbeCache();
@@ -153,20 +155,21 @@ exit 2
     process.env.HOME = env.HOME;
     process.env.PATH = env.PATH;
     const config = rulesConfig(root, { claude: { use: 'claude', program: claude, access: 'edit' } });
-    const platform = readPlatformModels(config, { catalog: { claude: () => ['haiku'] } }).platforms.find(item => item.id === 'claude');
+    const options = { catalog: { claude: () => ['haiku'] }, probe: agent => probePlatformSync(agent, { env }) };
+    const platform = readPlatformModels(config, options).platforms.find(item => item.id === 'claude');
     assert.equal(platform.availability, 'unknown');
     assert.equal(platform.sessionSelectable, true, 'unknown 不再禁用切换');
     assert.ok(platform.unavailableReason, 'unknown 必须带原因文案');
     assert.ok(platform.evidence.some(item => item.source === 'cli-status'), '证据透出到平台数据');
-    assert.deepEqual(sessionPlatforms(config, { catalog: { claude: () => ['haiku'] } }).map(item => item.id), ['claude']);
+    assert.deepEqual(sessionPlatforms(config, options).map(item => item.id), ['claude']);
 
     const broken = shellScript(path.join(root, 'bin', 'broken-wrapper'), 'exec /nonexistent/claude-501-dir/claude "$@"');
     const brokenConfig = rulesConfig(root, { claude: { use: 'claude', program: broken, access: 'edit' } });
-    const disabled = readPlatformModels(brokenConfig, { catalog: { claude: () => ['haiku'] } }).platforms.find(item => item.id === 'claude');
+    const disabled = readPlatformModels(brokenConfig, options).platforms.find(item => item.id === 'claude');
     assert.equal(disabled.availability, 'unavailable');
     assert.equal(disabled.sessionSelectable, false, 'broken 必须禁用切换');
     assert.match(disabled.unavailableReason, /无法启动|未找到|安装/);
-    assert.deepEqual(sessionPlatforms(brokenConfig, { catalog: { claude: () => ['haiku'] } }), []);
+    assert.deepEqual(sessionPlatforms(brokenConfig, options), []);
   } finally {
     if (prev.HOME === undefined) delete process.env.HOME; else process.env.HOME = prev.HOME;
     if (prev.PATH === undefined) delete process.env.PATH; else process.env.PATH = prev.PATH;

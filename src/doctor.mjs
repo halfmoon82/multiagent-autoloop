@@ -45,19 +45,45 @@ function checkLayout(home) {
     kernelMissing ? `git clone ${UPSTREAM_URL} "${path.join(home, 'app')}"，按上游 README 安装后确认 app/bin/agent-autoloop.ts 存在` : '按 docs/setup.md 第 1 节补齐缺失文件');
 }
 
-async function probe(fetchImpl, url, init = {}) {
+async function probe(fetchImpl, url, init = {}, readBody = false) {
   try {
     const res = await fetchImpl(url, { redirect: 'manual', signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), ...init });
-    try { await res.body?.cancel(); } catch { /* 不读取正文 */ }
-    return { status: res.status, location: res.headers?.get?.('location') || '' };
+    let text = '';
+    if (readBody && res.status === 200 && res.body) {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let size = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > 4 * 1024 * 1024) throw new Error('RESPONSE_TOO_LARGE');
+          chunks.push(Buffer.from(value));
+        }
+        text = Buffer.concat(chunks).toString('utf8');
+      } finally { await reader.cancel().catch(() => {}); }
+    } else { try { await res.body?.cancel(); } catch { /* Status-only probes discard the body. */ } }
+    return { status: res.status, location: res.headers?.get?.('location') || '', contentType: res.headers?.get?.('content-type') || '', text };
   } catch (error) { return { error: error?.cause?.code || error?.name || 'ERROR' }; }
 }
 
 async function checkConsole(fetchImpl, consoleUrl) {
-  const res = await probe(fetchImpl, consoleUrl);
+  const res = await probe(fetchImpl, consoleUrl, {}, true);
   if (res.error) return fail('console-reachable', `控制台不可达 ${consoleUrl}（${res.error}）`, '启动控制台：AGENT_AUTOLOOP_HOME=<运行目录> npm start；或用 AUTOLOOP_CONSOLE_URL 指向实际地址');
-  return res.status < 500 ? pass('console-reachable', `控制台可达 ${consoleUrl}（HTTP ${res.status}）`)
-    : fail('console-reachable', `控制台返回 HTTP ${res.status}`, '查看控制台进程日志并重启');
+  if (res.status !== 200 || !/text\/html/i.test(res.contentType)
+    || !/<title>\s*NoMoTo\s*<\/title>/i.test(res.text) || !/src=["']\/app\.mjs["']/.test(res.text)) {
+    return fail('console-reachable', `控制台产品页面未核实（HTTP ${res.status}）`, '确认该地址运行的是 NoMoTo 控制台；检查端口、重定向和访问控制');
+  }
+  const api = await probe(fetchImpl, new URL('/api/state', consoleUrl).href, {}, true);
+  let state;
+  try { state = JSON.parse(api.text); } catch { /* Never include response bodies in reports. */ }
+  if (api.error || api.status !== 200 || !/application\/json/i.test(api.contentType)
+    || typeof state?.now !== 'string' || !state?.totals || typeof state.totals !== 'object'
+    || !['lines', 'agents', 'runs', 'cards'].every(key => Array.isArray(state?.[key]))) {
+    return fail('console-reachable', `控制台 /api/state 与 Hub 就绪未核实（${api.error || `HTTP ${api.status}`}）`, '核对上游中台状态、控制台日志与宿主认证；网络失败不代表凭据过期');
+  }
+  return pass('console-reachable', `NoMoTo 产品页面及 /api/state 上游状态已核实 ${consoleUrl}`);
 }
 
 function checkRules(home) {
@@ -132,7 +158,12 @@ async function checkSelectedPlatforms(home, options) {
     const entry = PLATFORM_CATALOG.find(platform => platform.id === id);
     const checkId = `selected-platform-${id || index + 1}`;
     if (!entry) { checks.push(fail(checkId, '所选平台不在支持目录中', '从安装手册列出的平台中重新选择')); continue; }
-    const template = templates.find(platform => platform.use === id || (id === 'codebuddy' && ['acp', 'console-acp'].includes(platform.use)));
+    let template = templates.find(platform => platform.use === id || (id === 'codebuddy' && ['acp', 'console-acp'].includes(platform.use)));
+    if (!template && ['gemini', 'opencode', 'qwen'].includes(id)) {
+      const commands = Object.entries(agents).filter(([, agent]) => agent?.use === 'command'
+        && Array.isArray(agent.command) && path.basename(agent.command[0] || '') === entry.executable);
+      if (commands.length === 1) template = { id: commands[0][0] };
+    }
     if (!template) { checks.push(fail(checkId, `${entry.name} 尚未登记为执行端`, '先在运行规则中登记所选平台')); continue; }
     const executorId = template.id;
     const agent = agents[executorId];
@@ -182,6 +213,15 @@ function defaultTunnelPaths(home) {
   return [home && path.join(home, 'cloudflared.yml'), path.join(os.homedir(), '.cloudflared', 'config.yml'), '/etc/cloudflared/config.yml'].filter(Boolean);
 }
 
+function isAccessLogin(response, base) {
+  if (![302, 303, 307, 308].includes(response.status)) return false;
+  try {
+    const location = new URL(response.location, base);
+    return location.protocol === 'https:' && location.hostname.endsWith('.cloudflareaccess.com')
+      && /^\/(?:cdn-cgi\/access\/login|login)(?:\/|$)/.test(location.pathname);
+  } catch { return false; }
+}
+
 async function publicChecks({ home, fetchImpl, tunnelConfigPaths, deviceToken }) {
   const config = home ? readJson(path.join(home, 'config.json')).value : null;
   const host = config?.publicHost;
@@ -200,16 +240,16 @@ async function publicChecks({ home, fetchImpl, tunnelConfigPaths, deviceToken })
   const base = `https://${host}`;
   const root = await probe(fetchImpl, `${base}/`);
   out.push(root.error ? fail('public-reachable', `${base} 不可达（${root.error}）`, '检查 DNS 记录、cloudflared 进程与隧道状态')
-    : pass('public-reachable', `${base} 可达（HTTP ${root.status}）`));
+    : isAccessLogin(root, base) ? pass('public-reachable', `${base} 返回 Cloudflare Access 登录入口`)
+      : fail('public-reachable', `${base} 尚未核实为受保护的控制台入口（HTTP ${root.status}）`, '核对域名、Access 应用及策略；普通状态页不能证明公网就绪'));
 
   // 匿名探测：不带任何凭证头；只看状态码，不读取也不输出响应内容。
-  const anon = [root.error ? root : root, await probe(fetchImpl, `${base}/api/state`)];
+  const anon = [root, await probe(fetchImpl, `${base}/api/state`)];
   const failedProbe = anon.find(r => r.error);
   const leaked = anon.find(r => !r.error && r.status >= 200 && r.status < 300);
-  const blocked = r => r.status === 401 || r.status === 403 || (r.status >= 300 && r.status < 400);
   if (failedProbe) out.push(fail('access-blocks-anonymous', `无法确认匿名请求是否被拦截（${failedProbe.error}）`, '先解决公网可达性，再重新自检'));
-  else if (leaked || !anon.every(blocked)) out.push(fail('access-blocks-anonymous', `匿名请求未被拦截（HTTP ${anon.map(r => r.status).join('/')}）`, '在 Cloudflare Zero Trust 为该域名配置 Access 应用与登录策略，确保匿名请求被重定向或拒绝'));
-  else out.push(pass('access-blocks-anonymous', `匿名请求被拦截（HTTP ${anon.map(r => r.status).join('/')}）`));
+  else if (leaked || !anon.every(r => isAccessLogin(r, base))) out.push(fail('access-blocks-anonymous', `匿名请求未被拦截或 Access 身份未核实（HTTP ${anon.map(r => r.status).join('/')}）`, '核实 Access 应用和邮箱策略；任意重定向或源站拒绝状态不能证明保护已生效，保持拒绝源站'));
+  else out.push(pass('access-blocks-anonymous', '匿名页面与状态 API 均跳转 Cloudflare Access 登录；策略及邮箱仍须分别验证'));
 
   if (!deviceToken) out.push(skip('mobile-api', '未提供设备令牌（环境变量 AUTOLOOP_DEVICE_TOKEN），跳过；绑定 APK 后重跑以验证'));
   else {
