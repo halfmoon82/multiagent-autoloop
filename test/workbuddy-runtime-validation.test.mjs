@@ -75,6 +75,7 @@ test('Antigravity ACP selects tiered model through model and thought-level optio
   delete f.rules.agents.workbuddy;
   f.save();
   let thoughtLevel = 'xhigh';
+  let modeChanges = 0;
   f.next({ transformResponse(response, request) {
     if (request?.method === 'session/new') response.result.configOptions = [
       { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] },
@@ -82,6 +83,7 @@ test('Antigravity ACP selects tiered model through model and thought-level optio
     ];
     if (request?.method === 'session/set_config_option') {
       if (request.params.configId === 'thought_level') thoughtLevel = request.params.value;
+      if (request.params.configId === 'mode' && ++modeChanges > 1) thoughtLevel = 'xhigh';
       const model = request.params.configId === 'model' ? request.params.value : 'gemini-4-neon';
       response.result.configOptions = [
         { id: 'model', category: 'model', currentValue: model, options: [{ value: 'gemini-4-neon' }] },

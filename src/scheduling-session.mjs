@@ -1495,9 +1495,9 @@ ${manifest}`;
           record.modelConflict = new SchedulingSessionError('所选 Antigravity 思考档位与 ACP 报告不一致，未发送提示词', { status: 502 });
           throw record.modelConflict;
         }
-        record.reportedModel = record.model;
-        return true;
       }
+      record.reportedModel = record.model;
+      return true;
     }
     if (reports.length) record.reportedModel = record.model;
     return reports.length > 0;
