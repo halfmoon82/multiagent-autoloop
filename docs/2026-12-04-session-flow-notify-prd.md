@@ -138,7 +138,7 @@
 
 - 华为系统推送在 App 被杀时展示的通知，App 端能否按会话撤销（目前 `tag` 不含会话 id）。可能需要服务端在已读后下发撤销消息，Spec 阶段验证。
 - 调度链现有的审阅节点与普通会话 PR 的衔接方式。
-- 复现 S1 评分在主人真实首句上的分布（协议里的阈值为暂定，历史回放在 `tests/fixtures/v6_routing_replay/`），用于校准升级设计会话的比例。
+- 复现 S1 评分在主人真实首句上的分布（协议里的阈值为暂定，历史回放样例在 vibe guide 仓库 `halfmoon82/vibe-guide-automation` 的 `tests/fixtures/v6_routing_replay/`，本仓库没有），用于校准升级设计会话的比例。
 
 ## 8. 界面改动
 

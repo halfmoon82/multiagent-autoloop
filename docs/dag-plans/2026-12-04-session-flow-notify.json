@@ -47,7 +47,11 @@
      "public/views.mjs",
      "mobile/app/www/pages/sessions.mjs",
      "test/session-classify.test.mjs",
-     "test/session-upgrade.test.mjs"
+     "test/session-upgrade.test.mjs",
+     "src/mobile-write.mjs",
+     "test/session-classify-api.test.mjs",
+     "test/mobile-sessions.test.mjs",
+     "test/mobile-write-api.test.mjs"
     ],
     "design": {
      "surfaceIds": [

@@ -42,7 +42,7 @@
 - 验收：矩阵测试加三组——受信目录内写放行且审计无 `asked`；`..` 穿越与符号链接逃逸出卡；`/tmp` 仍出卡。
 
 ### session-type-first-turn（含界面）
-- 服务端：`src/server.mjs:697` 缺省 kind 改为 `normal`，不再调用 `classifySessionRequest`。`/api/session-classify` 保留接口但不再被新建页调用；`session-classify.mjs` 的关键词和 45 字规则删除，只留返回 `normal` 的最小实现，避免外部调用方崩溃。
+- 服务端：`src/server.mjs:697` 缺省 kind 改为 `normal`，不再调用 `classifySessionRequest`。`/api/session-classify` 保留接口但不再被新建页调用；App 端同一入口 `src/mobile-write.mjs` 的 `/api/mobile/session-classify` 同样处理，现有测试 `test/session-classify-api.test.mjs`、`test/mobile-sessions.test.mjs`、`test/mobile-write-api.test.mjs` 里断言「返回 design/scheduling」的用例随之改写；`session-classify.mjs` 的关键词和 45 字规则删除，只留返回 `normal` 的最小实现，避免外部调用方崩溃。
 - 提示词：把 `BRANCH_DISCIPLINE_PROMPT` 里模糊的「跨模块新能力」换成 S1 判断标准（五维 0–5 打分求和；总分 >15 且可并行节点 ≥3 且预计跨会话/跨天，三条都满足才建议开设计会话；拿不准不升级；主人说「走复杂流程」直接升级）。只在建议升级时输出 `S1：<总分>→建议设计会话（理由）`，日常请求不输出评分行。
 - 升级路径：主人确认后新建设计会话，并把当前会话的摘要作为首轮上下文带过去。**设计会话新建成功后自动关闭原普通会话**（主人 2026-12-04 选定）：新建失败不关；原会话正在运行一轮时不打断，等该轮结束后再关；关闭走现有关闭接口，转录保留在归档，可从归档续接。`continueSession` 增加可选 `kind` 参数（默认沿用原类型）；换类型时按新类型注入规则（设计提示词、权限矩阵）。
 - 界面：新建页去掉「推荐设计会话」文案，类型选择默认普通会话，手动选择始终优先。网页和 App 同口径。需要设计稿。
