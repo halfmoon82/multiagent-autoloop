@@ -87,28 +87,41 @@ CHECK() {
 
 ### 1.1a 选择 CLI 平台
 
-- **只读盘点**：分别用 `command -v <命令>` 与 `<命令> --version` 检查 Codex CLI、Claude Code、WorkBuddy/CodeBuddy、Gemini CLI、OpenCode、Qwen Code。版本命令限于 `--version`；不调用模型，不运行登录变更或提示词。登录状态若无法由已核实的非交互命令确认，记为「需本人核实登录」，不标成已登录。
+- **只读盘点**：分别用 `command -v <命令>` 与 `<命令> --version` 检查 Codex CLI、Claude Code、WorkBuddy/CodeBuddy、Antigravity CLI、Gemini CLI、OpenCode、Qwen Code。版本命令限于 `--version`；不调用模型，不运行登录变更或提示词。登录状态若无法由已核实的非交互命令确认，记为「需本人核实登录」，不标成已登录。
 - **WorkBuddy 身份判定（先于登记）**：WorkBuddy 桌面版、`@workbuddy/cli-vnext`（`workbuddy` 可执行，API/OAuth CLI）与 `@tencent-ai/codebuddy-code`（`codebuddy` 可执行，编码 CLI）是三个产品。本控制台登记的编码 CLI 是后者，命令为 `codebuddy --acp`；`npm install -g @tencent-ai/codebuddy-code` 安装。三者安装与登录互不通用：一个客户端的登录态过期不推断其他客户端也过期，逐个核实。不要把 `workbuddy` 登记为 `codebuddy`，不要对它套用 `--acp` 参数假设。
-- **选择与安装**：先把六类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
-- **登录**：由用户在该 CLI 自带的终端或官方界面完成登录。凭据不进入本仓库配置、命令参数、日志或聊天。若需要浏览器登录，沿用本轮实际已连接的浏览器入口；没有入口时交回用户登录，不改用另一个浏览器。
-- **暂存选择**：先在会话中记录所选平台，不创建或修改运行目录配置。完成 1.4 初始化并核验 1.5 后，再合并保存到已有 `config.json` 的 `selectedPlatforms`；ID 只允许 `codex`、`claude`、`codebuddy`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
-- **验证**：本机 doctor 为每个所选平台单独报告可执行文件、认证状态、会话适配器和模型清单。未知登录状态写「需本人核实登录」，不能声称已就绪。未选择的平台不阻塞本机安装。
+- **选择与安装**：先把七类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Antigravity](https://antigravity.google/docs/getting-started/)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
+- **Antigravity 安装与接入**：仅在用户选择 Antigravity 后，在 macOS/Linux 用户自己的终端复制执行下面整段。首次运行会进入 `agy` 交互入口并按提示打开浏览器登录。凭据和验证码由本人输入，不发给 Agent；登录完成后按 Ctrl+C 退出交互入口。此步骤不发送模型提示词。
+  ```bash
+  set -eu
+  if ! command -v agy >/dev/null 2>&1; then
+    curl -fsSL https://antigravity.google/cli/install.sh | bash
+    hash -r
+  fi
+  command -v agy
+  agy --version
+  agy
+  ```
+  若安装后终端仍找不到 `agy`，按[官方 troubleshooting](https://antigravity.google/docs/cli/overview)重新打开终端再执行；`agy install` 只配置 PATH/别名，不下载 CLI。控制台接入步骤见 1.8。ACP 启动不得使用 `--dangerously-skip-permissions`。
+- **登录**：由用户在所选 CLI 自带的终端或官方界面完成登录。凭据不进入本仓库配置、命令参数、日志或聊天。若需要浏览器登录，沿用本轮实际已连接的浏览器入口；没有入口时交回用户登录，不改用另一个浏览器。
+- **暂存选择**：先在会话中记录所选平台，不创建或修改运行目录配置。完成 1.4 初始化并核验 1.5 后，再合并保存到已有 `config.json` 的 `selectedPlatforms`；ID 只允许 `codex`、`claude`、`codebuddy`、`antigravity`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
+- **验证**：本机 doctor 为每个所选平台单独报告可执行文件、认证状态、会话适配器和模型清单；Antigravity 检查项为 `selected-platform-antigravity`。未知登录状态写「需本人核实登录」，不能声称已就绪。未选择的平台不阻塞本机安装。
 - **失败修复**：命令不存在时只给出所选平台的官方安装文档；控制台以有超时、缓存和进程树清理的 ACP `initialize` / `session/new` 读取模型元数据，不发送模型提示词。模型名、ID 与 CLI 上报积分分别保留；Claude 精确 ID 仅采用登记 CLI 的 SDK `supportedModels()` 返回的 `resolvedModel`，不从别名、标签或二进制字符串推断。发现不完整时保留已配置 ID，并标记支持情况未核实；目录失败仍可手填，不据此推断不支持。握手失败时不把该平台放进持续会话选择，也不在 `rules.json` 写控制台私有状态；无法安全验证登录时保留 unknown。
 
-#### 六平台 bootstrap 与正式登记
+#### 七平台 bootstrap 与正式登记
 
-上游 `init --agent` 只按名称自动发现 Claude/Codex，不保留传入的包装脚本或自定义路径。因此六类平台首次初始化都用 `--command` 传入已核实的绝对路径；**不要求为此安装未选的 Claude/Codex**。1.4 随后把本次生成的 Codex/Claude 执行者原子登记为原生 `use` + `program`，不会长期以通用命令替代原生适配器。先用当前所选 CLI 的 `--help` 核对下表，再把第一主选平台的 ID 和绝对可执行路径传给 1.4。多选时其余执行者在 1.6 增量登记；不从 bootstrap 推断主备、模型或登录状态。
+上游 `init --agent` 只按名称自动发现 Claude/Codex，不保留传入的包装脚本或自定义路径。因此首次初始化用 `--command` 传入已核实的绝对路径；**不要求为此安装未选的 Claude/Codex**。Antigravity bootstrap 仅用 `agy --print {prompt}` 满足上游单次命令入口；正式会话仍通过管理后台登记的 `agy acp`，不把 ACP 服务当成单次 prompt 命令。1.4 随后把本次生成的 Codex/Claude 执行者原子登记为原生 `use` + `program`，不会长期以通用命令替代原生适配器。先用当前所选 CLI 的 `--help` 核对下表，再把第一主选平台的 ID 和绝对可执行路径传给 1.4。多选时其余执行者在 1.6 增量登记；不从 bootstrap 推断主备、模型或登录状态。
 
 | 平台 ID | 帮助核对与 bootstrap 参数 | 1.6 正式接入 |
 | --- | --- | --- |
 | `codex` | `codex --help` 有 `exec`；`init --command '"<绝对路径>" exec {prompt}'` | 1.4 将生成的 `agent` 改为原生 `use: "codex"`、`program: "<绝对路径>"`；保留模型与 provider |
 | `claude` | `claude --help` 有 `--print`；`init --command '"<绝对路径>" --print {prompt}'` | 1.4 将生成的 `agent` 改为原生 `use: "claude"`、`program: "<绝对路径>"`；保留模型和用途 |
 | `codebuddy` | `codebuddy --help` 有 `--print`、`--permission-mode`、`--acp`；`init --command '"<绝对路径>" --print --permission-mode default {prompt}'` | bootstrap 的 `agent` 不承担正式开发；按下方工具以新 ID `workbuddy` 登记 `console-acp`/edit/default，审计用 acp/read/plan；不要把非 ACP 的 bootstrap ID 传给配置工具 |
+| `antigravity` | `agy --help` 有 `--print`；`init --command '"<绝对路径>" --print {prompt}'` | 管理后台以 `agy acp` 登记持续会话平台；bootstrap 的 `--print` 不代替 ACP |
 | `gemini` | `gemini --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令，不冒称有持续会话适配 |
 | `opencode` | `opencode --help` 有 `run`，再核对 `opencode run --help`；`init --command '"<绝对路径>" run {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "run", "{prompt}"]`；仅 Hub 单轮命令 |
 | `qwen` | `qwen --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令 |
 
-2026-12-04 帮助证据：实际执行了 Codex 0.153.4、Claude Code 2.1.327、CodeBuddy 2.188.1、Gemini CLI 0.72.0、OpenCode 1.19.6、Qwen Code 0.29.4 的 `--help`，以及上游 `init --help`。后三个 CLI 用隔离临时目录取得发行包运行帮助，没有登录或调用模型；安装到用户环境时仍须重新核对当前版本。Qwen 0.29.4 的 `--prompt` 仍可用但标为 deprecated，移除后按新帮助更新参数，不能带旧参数硬跑。
+2026-12-04 帮助证据：实际执行了 Codex 0.153.4、Claude Code 2.1.327、CodeBuddy 2.188.1、Antigravity CLI 1.5.24、Gemini CLI 0.72.0、OpenCode 1.19.6、Qwen Code 0.29.4 的 `--help`，以及上游 `init --help`。后三个 CLI 用隔离临时目录取得发行包运行帮助，没有登录或调用模型；安装到用户环境时仍须重新核对当前版本。Qwen 0.29.4 的 `--prompt` 仍可用但标为 deprecated，移除后按新帮助更新参数，不能带旧参数硬跑。
 
 后三者当前在控制台目录仍为 `adapter: none`，认证、精确模型目录与持续会话保持 unknown；命令登记可用不等于 normal/design/scheduling 已接入。不伪造原生 `use: "gemini|opencode|qwen"` 插件。模型参数仅在当前帮助确认后沿用已有精确 ID（Gemini/Qwen 的 `--model`、OpenCode `run --model`）；不改角色主备、三档或已有模型。未核验的项目留在 doctor 报告里，不以本机网页可达宣告全链路完成。
 
@@ -154,7 +167,7 @@ try {
   const cli = path.join(root, 'app/bin/agent-autoloop.ts');
   const configFile = path.join(root, 'config.json');
   const rulesFile = path.join(root, 'rules.json');
-  const commands = { codex: ['exec'], claude: ['--print'], codebuddy: ['--print', '--permission-mode', 'default'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
+  const commands = { codex: ['exec'], claude: ['--print'], codebuddy: ['--print', '--permission-mode', 'default'], antigravity: ['--print'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
   if (!Object.hasOwn(commands, id)) throw new Error();
   const command = [executable, ...commands[id], '{prompt}'];
   const env = { ...process.env, AGENT_AUTOLOOP_HOME: root };
@@ -164,7 +177,7 @@ try {
     if (!path.isAbsolute(executable) || /["\r\n]/.test(executable)) throw new Error();
     fs.accessSync(executable, fs.constants.X_OK);
     const help = run(executable, ['--help']).toString();
-    const required = { codex: 'exec', claude: '--print', codebuddy: '--print', gemini: '--prompt', opencode: 'run', qwen: '--prompt' };
+    const required = { codex: 'exec', claude: '--print', codebuddy: '--print', antigravity: '--print', gemini: '--prompt', opencode: 'run', qwen: '--prompt' };
     if (!help.includes(required[id])) throw new Error();
     run(cli, ['init', '--command', [`"${executable}"`, ...commands[id], '{prompt}'].join(' ')]);
   }
@@ -208,7 +221,7 @@ try {
   - 用户拒绝 → 停在这里，告诉用户没有内核无法继续，随时可以回来接着装（重入后从本步开始）。
   - 已有配置但规则或服务检查失败 → 按半初始化处理，保留所有现有文件和凭据，不删除配置、不覆盖密钥，也不盲目重跑 `init`；先查上游的恢复说明并验证恢复结果。
   - clone 失败（网络/目录已存在且非空）→ 目录非空时不要删，先 `git -C "$AGENT_AUTOLOOP_HOME/app" status` 看是不是已有的 clone，是就 `git pull`；否则换网络重试。
-  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按六平台表用所选平台的绝对路径和 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
+  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按七平台表用所选平台的绝对路径和 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
   - 原生登记的规则 `check` 失败 → 原规则未替换、临时草稿已清理；修复校验原因后用同一平台和路径重入 1.4，不重跑 init、不删除凭据。`.before-native-registration` 保留转换前的规则；核对 `agents.agent.use` 为所选 `codex` / `claude`、`program` 为已验证的绝对路径，规则的 `to` 仍引用原 ID。
   - `init` 报端口被占（中台起不来）→ 先确认是不是本机已有另一份上游安装（回到「约定变量」的探测，改用那个目录）；确实不是时加 `--port <空闲端口>` 重跑 `init`。
   - 文件存在但不可执行 → 按上游 README 的安装方式处理（通常是 `chmod +x` 该文件并确保其解释器可用）。
@@ -253,7 +266,7 @@ try {
   const rules = JSON.parse(fs.readFileSync(path.join(root, 'rules.json'), 'utf8'));
   if (!config.owner || !config.worker?.key || !config.source?.key || !config.url || !rules.agents || !Array.isArray(rules.rules)) throw new Error();
   const selected = JSON.parse(input);
-  const ids = ['codex', 'claude', 'codebuddy', 'gemini', 'opencode', 'qwen'];
+  const ids = ['codex', 'claude', 'codebuddy', 'antigravity', 'gemini', 'opencode', 'qwen'];
   if (!Array.isArray(selected) || !selected.length || selected.some(item => !ids.includes(item?.id) || (item.model !== undefined && typeof item.model !== 'string'))) throw new Error();
   const merged = new Map((config.selectedPlatforms || []).map(item => [typeof item === 'string' ? item : item.id, typeof item === 'string' ? { id: item, model: '' } : item]));
   for (const item of selected) {
@@ -360,6 +373,8 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
   - `/api/state` 返回 502 → 上游内核没在跑或 `url` 端口不对：用 `"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" status` 看中台是否在线，不在线就 `"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" service install`（或前台 `up`）拉起，再核对 config.json 的 `url`。返回 401/403 → 宿主密钥不对，按 1.5 动作 B 写入正确的值。
 
 ### 1.8 确认模型分档【用户交互 ④：确认模型分档】
+
+- **Antigravity 后台接入**（仅在已选择时）：此时控制台已在 1.7 启动。打开「管理后台 → 平台与模型」，确认 `agy acp` 握手和精确模型清单通过；失败时先修复，不保存为可用。符合下方分档条件时，设置模型档位、工作分配及普通/设计会话平台后保存。完全访问默认开启，可在 Antigravity 行关闭；该设置不能覆盖设计会话批准计划前的 `plan` 模式。完成 1.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才算通过。登录状态无法确认时保留「需本人核实登录」，不得报为已就绪。
 
 - **先判断平台数**（你做，不问用户）：
   ```bash

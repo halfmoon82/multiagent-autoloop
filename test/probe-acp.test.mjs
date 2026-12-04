@@ -20,6 +20,15 @@ function probe(command) {
     child.stdin.end(JSON.stringify(command));
   });
 }
+function probeMetadata(command) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [script], { timeout: 8000 }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(JSON.parse(stdout));
+    });
+    child.stdin.end(JSON.stringify({ command, metadata: true }));
+  });
+}
 const alive = pid => {
   try {
     process.kill(pid, 0);
@@ -36,6 +45,30 @@ test('ACP keeps input open until an asynchronous SDK initialize response arrives
     }).connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
     connection.closed.then(() => process.exit(0));`;
   assert.equal(await probe([process.execPath, '--input-type=module', '-e', code]), 'verified-acp');
+});
+
+test('ACP metadata reports explicit authentication-required separately from unknown and preserves exact IDs', async () => {
+  const secret = 'fixture-auth-secret-do-not-return';
+  const command = body => [process.execPath, '-e', `
+    let input = '';
+    process.stdin.on('data', chunk => {
+      input += chunk;
+      for (const line of input.split('\\n').slice(0, -1)) {
+        const request = JSON.parse(line);
+        if (request.method === 'initialize') process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:request.id,result:{protocolVersion:1}})+'\\n');
+        else if (request.method === 'session/new') { ${body} }
+      }
+    });
+    setInterval(() => {}, 1000);`];
+  const authenticated = await probeMetadata(command(`process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:request.id,result:{models:{availableModels:[{modelId:'antigravity-exact-1',name:'Exact'}]},configOptions:[{id:'mode',category:'mode',currentValue:'safe',options:[{value:'full-access',name:'Full Access'}]}]}})+'\\n');`));
+  assert.equal(authenticated.authStatus, 'authenticated');
+  assert.equal(authenticated.session.models.availableModels[0].modelId, 'antigravity-exact-1');
+  assert.equal(authenticated.session.configOptions[0].options[0].value, 'full-access');
+  const unauthenticated = await probeMetadata(command(`process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:request.id,error:{code:-32000,message:'Authentication required: ${secret}'}})+'\\n');`));
+  assert.equal(unauthenticated.authStatus, 'unauthenticated');
+  assert.equal(JSON.stringify(unauthenticated).includes(secret), false);
+  const unknown = await probeMetadata(command(`process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:request.id,error:{code:-1,message:'rejected'}})+'\\n');`));
+  assert.equal(unknown.authStatus, 'unknown');
 });
 
 for (const mode of ['success', 'timeout', 'metadata-success', 'metadata-timeout']) {

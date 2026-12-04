@@ -10,6 +10,7 @@ import { loadEnabledTiers } from '../src/dag-tier.mjs';
 import { resolveFallback, loadPolicy } from '../src/detour-policy.mjs';
 import { loadConsoleConfig, saveMaxSessions } from '../src/config.mjs';
 import { createConsoleServer } from '../src/server.mjs';
+import { initialDraft } from '../public/admin-platform-models.mjs';
 import { listen, close } from './helpers.mjs';
 
 const catalog = { acp: () => ['hy4flash-free', 'hy4std', 'deepseek-v4-pro'], codex: () => ['deepseek-v4.1-flash', 'kimi-for-coding', 'k3.1-pro'], claude: () => ['haiku', 'sonnet', 'opus'] };
@@ -68,7 +69,7 @@ test('平台自动发现：只列 AI 执行者，排除脚本与生成的分档�
   const raw = baseRules();
   raw.agents['workbuddy-tier-light'] = { ...raw.agents.workbuddy };
   raw.agents.gemini = { name: 'Gemini CLI', worker: 'w', use: 'gemini', access: 'full' };
-  const list = discoverPlatforms(raw, { catalog, probe: verifiedProbe });
+  const list = discoverPlatforms(raw, { catalog, probe: verifiedProbe, includeAntigravity: false });
   assert.deepEqual(list.map(p => p.id).sort(), ['claude', 'codex-full', 'gemini', 'workbuddy']);
   assert.deepEqual(list.find(p => p.id === 'claude').models, ['haiku', 'sonnet', 'opus', 'claude-sonnet-5-5'], '平台默认模型总在可选清单里');
   assert.equal(list.find(p => p.id === 'claude').defaultModel, 'claude-sonnet-5-5');
@@ -100,6 +101,46 @@ test('平台状态区分可用性、认证、会话能力与精确模型清单',
   assert.equal(gemini.availability, 'unavailable');
   assert.match(gemini.unavailableReason, /可执行文件/);
   assert.deepEqual(buddy.models, ['hy4flash-free', 'hy4std', 'deepseek-v4-pro']);
+});
+
+test('verified full-access platforms default on, saved false remains off, unsupported stays off', () => {
+  const config = setup(baseRules());
+  const fullAccessCapability = agent => agent.use === 'codex' ? { configId: 'mode', modeId: 'verified-full-access-mode' } : null;
+  const read = () => readPlatformModels(config, { catalog, probe: verifiedProbe, fullAccessCapability, includeAntigravity: false });
+  assert.equal(read().platforms.find(platform => platform.use === 'codex').fullAccess.enabled, true);
+  writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { 'codex-full': false } }));
+  assert.equal(read().platforms.find(platform => platform.use === 'codex').fullAccess.enabled, false);
+  const unsupported = discoverPlatforms(baseRules(), { catalog, probe: verifiedProbe, fullAccessCapability: () => null, includeAntigravity: false })
+    .find(platform => platform.use === 'codex');
+  assert.deepEqual(unsupported.fullAccess, { supported: false, enabled: false, modeId: null, configId: null });
+  rmSync(config.root, { recursive: true, force: true });
+});
+
+test('explicit platform save persists full-access false independently from tier selection', async () => {
+  const config = setup();
+  const fullAccessCapability = agent => agent.use === 'codex' ? { configId: 'mode', modeId: 'verified-full-access-mode' } : null;
+  await applyPlatformModels(config, settings({ fullAccessByPlatform: { 'codex-full': false } }), { ...opts, fullAccessCapability });
+  const saved = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'), 'utf8'));
+  assert.deepEqual(saved.fullAccessByPlatform, { 'codex-full': false });
+  const result = readPlatformModels(config, { catalog, probe: verifiedProbe, fullAccessCapability, includeAntigravity: false });
+  assert.equal(result.platforms.find(platform => platform.id === 'codex-full').fullAccess.enabled, false);
+  rmSync(config.root, { recursive: true, force: true });
+});
+
+test('saved full-access choice survives an unsupported probe and is restored when capability returns', async () => {
+  const config = setup();
+  const supported = agent => agent.use === 'codex' ? { configId: 'mode', modeId: 'verified-full-access-mode' } : null;
+  try {
+    await applyPlatformModels(config, settings({ fullAccessByPlatform: { 'codex-full': false } }), { ...opts, fullAccessCapability: supported });
+    const temporarilyUnsupported = readPlatformModels(config, { catalog, probe: verifiedProbe, fullAccessCapability: () => null, includeAntigravity: false });
+    assert.equal(temporarilyUnsupported.platforms.find(platform => platform.id === 'codex-full').fullAccess.supported, false);
+    const draft = initialDraft(temporarilyUnsupported);
+    assert.equal(draft.fullAccessByPlatform['codex-full'], false);
+    await applyPlatformModels(config, { ...settings(), ...draft }, { ...opts, fullAccessCapability: () => null });
+    assert.deepEqual(JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { 'codex-full': false });
+    const restored = readPlatformModels(config, { catalog, probe: verifiedProbe, fullAccessCapability: supported, includeAntigravity: false });
+    assert.deepEqual(restored.platforms.find(platform => platform.id === 'codex-full').fullAccess, { supported: true, enabled: false, configId: 'mode', modeId: 'verified-full-access-mode' });
+  } finally { rmSync(config.root, { recursive: true, force: true }); }
 });
 
 for (const args of [['--model', 'model-b'], ['-m', 'model-b'], ['--model=model-b'], ['-m=model-b']]) {
@@ -187,7 +228,22 @@ test('ACP 会话启动动态验证握手，不要求 rules.json 保存控制台�
     writeFileSync(config.rulesFile, JSON.stringify({ agents: { workbuddy: { use: 'acp', command: [command, '--acp', '--permission-mode', 'plan'], access: 'edit' } }, rules: [] }));
     writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ enabled: true, platforms: { workbuddy: { light: 'model-exact' } }, sessions: { normal: { platform: 'workbuddy', tier: 'light' } } }));
     const session = await sessionLaunch(config, 'normal');
-    assert.deepEqual(session, { platform: 'workbuddy', use: 'acp', tier: 'light', model: 'model-exact', label: 'workbuddy', command: [command, '--acp', '--permission-mode', 'plan'] });
+    assert.deepEqual(session, { platform: 'workbuddy', use: 'acp', tier: 'light', model: 'model-exact', label: 'workbuddy', command: [command, '--acp', '--permission-mode', 'plan'], fullAccess: { supported: false, enabled: false, modeId: null, configId: null } });
+  } finally { rmSync(config.root, { recursive: true, force: true }); }
+});
+
+test('sessionLaunch defaults verified Antigravity access on and preserves a saved off value', async () => {
+  const config = setup({ agents: {}, rules: [] });
+  const agy = path.join(config.root, 'agy');
+  try {
+    writeFileSync(agy, `#!${process.execPath}\nprocess.stdin.once('data', chunk => { const request = JSON.parse(chunk); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1 } }) + '\\n'); setInterval(() => {}, 1000); });\n`);
+    chmodSync(agy, 0o755);
+    writeFileSync(config.rulesFile, JSON.stringify({ agents: { antigravity: { name: 'Antigravity', use: 'acp', worker: 'w', access: 'edit', command: [agy, 'acp'], model: 'gemini-exact' } }, rules: [] }));
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ platforms: { antigravity: { light: 'gemini-exact' } }, sessions: { normal: { platform: 'antigravity', tier: 'light' } } }));
+    const probe = async () => ({ sessionAdapter: 'verified-acp', acpModes: [{ configId: 'mode', values: ['default', 'accept-edits', 'plan'] }] });
+    assert.deepEqual((await sessionLaunch(config, 'normal', 'antigravity', { probe })).fullAccess, { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' });
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { antigravity: false }, platforms: { antigravity: { light: 'gemini-exact' } }, sessions: { normal: { platform: 'antigravity', tier: 'light' } } }));
+    assert.equal((await sessionLaunch(config, 'normal', 'antigravity', { probe })).fullAccess.enabled, false);
   } finally { rmSync(config.root, { recursive: true, force: true }); }
 });
 
@@ -292,7 +348,7 @@ test('平台 = 宿主程序：同一程序上的多个执行者合并为一个�
   // 复现本机：Codex 程序上有只读 codex、项目专用 liuxue-heal、通用 codex-full 三个执行者，且前两个登记在前
   raw.agents = { codex: { name: 'Codex', worker: 'w', use: 'codex', access: 'read' }, 'liuxue-heal': { name: '留学辅导自愈', worker: 'w', use: 'codex', access: 'full' }, ...raw.agents };
   raw.agents.feishu = { name: '飞书通知', worker: 'w', use: 'feishu', access: 'read' };
-  const list = discoverPlatforms(raw, { catalog, preferred: ['codex-full', 'claude'], probe: verifiedProbe });
+  const list = discoverPlatforms(raw, { catalog, preferred: ['codex-full', 'claude'], probe: verifiedProbe, includeAntigravity: false });
   const codex = list.filter(p => p.use === 'codex');
   assert.equal(codex.length, 1, 'Codex 程序只算一个平台');
   assert.equal(codex[0].id, 'codex-full', '模板选工作分配在用的可写执行者');
@@ -300,10 +356,10 @@ test('平台 = 宿主程序：同一程序上的多个执行者合并为一个�
   assert.ok(!list.some(p => p.id === 'liuxue-heal' || p.name === '留学辅导自愈'));
   assert.ok(!list.some(p => p.use === 'feishu'), '通知渠道不是 AI 宿主平台');
   // 没有偏好时：可写优先，不选只读
-  assert.equal(discoverPlatforms(raw, { catalog, probe: verifiedProbe }).find(p => p.use === 'codex').access, 'full');
+  assert.equal(discoverPlatforms(raw, { catalog, probe: verifiedProbe, includeAntigravity: false }).find(p => p.use === 'codex').access, 'full');
   // 不同 ACP 程序是不同平台
   raw.agents.kimi = { name: 'Kimi CLI', worker: 'w', use: 'acp', command: ['/bin/kimi', '--acp'], access: 'full' };
-  assert.equal(discoverPlatforms(raw, { catalog, probe: verifiedProbe }).filter(p => p.use === 'acp').length, 2);
+  assert.equal(discoverPlatforms(raw, { catalog, probe: verifiedProbe, includeAntigravity: false }).filter(p => p.use === 'acp').length, 2);
 });
 
 test('分档执行者 id 只用小写字母数字横线，可反解', () => {
@@ -450,14 +506,14 @@ test('会话启动：按会话类型给出平台、模型与启动方式；未�
   writeFileSync(config.rulesFile, JSON.stringify(raw, null, 2));
   assert.equal(await sessionLaunch(config, 'design'), null);
   await applyPlatformModels(config, settings(), opts);
-  assert.deepEqual(await sessionLaunch(config, 'design'), { platform: 'codex-full', use: 'codex', tier: 'standard', model: 'kimi-for-coding', label: 'Codex', command: null });
-  assert.deepEqual(await sessionLaunch(config, 'normal'), { platform: 'codex-full', use: 'codex', tier: 'light', model: 'deepseek-v4.1-flash', label: 'Codex', command: null });
+  assert.deepEqual(await sessionLaunch(config, 'design'), { platform: 'codex-full', use: 'codex', tier: 'standard', model: 'kimi-for-coding', label: 'Codex', command: null, fullAccess: { supported: false, enabled: false, modeId: null, configId: null } });
+  assert.deepEqual(await sessionLaunch(config, 'normal'), { platform: 'codex-full', use: 'codex', tier: 'light', model: 'deepseek-v4.1-flash', label: 'Codex', command: null, fullAccess: { supported: false, enabled: false, modeId: null, configId: null } });
   // 新建会话时显式选平台：不依赖「已开启分档」；WorkBuddy 带上启动命令（去掉旧 --model），Claude Code 用别名模型
-  assert.deepEqual(await sessionLaunch(config, 'normal', 'workbuddy'), { platform: 'workbuddy', use: 'acp', tier: 'light', model: 'hy4flash-free', label: 'WorkBuddy AI', command: [codebuddy, '--acp'] });
+  assert.deepEqual(await sessionLaunch(config, 'normal', 'workbuddy'), { platform: 'workbuddy', use: 'acp', tier: 'light', model: 'hy4flash-free', label: 'WorkBuddy AI', command: [codebuddy, '--acp'], fullAccess: { supported: false, enabled: false, modeId: null, configId: null } });
   assert.equal((await sessionLaunch(config, 'normal', 'claude')).use, 'claude');
   assert.equal(await sessionLaunch(config, 'normal', 'scan'), null, '脚本类执行者不能开会话');
   assert.equal(await sessionLaunch(config, 'normal', 'workbuddy-tier-light'), null, '分档执行者不是平台');
-  assert.deepEqual(sessionPlatforms(config, { catalog, probe: verifiedProbe }).map(p => p.id).sort(), ['claude', 'codex-full', 'workbuddy']);
+  assert.deepEqual(sessionPlatforms(config, { catalog, probe: verifiedProbe, includeAntigravity: false }).map(p => p.id).sort(), ['claude', 'codex-full', 'workbuddy']);
   assert.equal(await sessionLaunch(config, 'scheduling'), null, '调度会话走中台规则，不在这里启动');
 });
 
@@ -466,13 +522,13 @@ test('读取接口：同一程序只出一行；工作分配映射到平台；�
   raw.agents = { codex: { name: 'Codex', worker: 'w', use: 'codex', access: 'read' }, 'liuxue-heal': { name: '留学辅导自愈', worker: 'w', use: 'codex', access: 'full' }, ...raw.agents };
   const config = setup(raw);
   writeFileSync(path.join(config.root, 'detour-policy.json'), JSON.stringify({ defaults: { review: { primary: 'claude', fallback: 'codex' } } }));
-  const data = readPlatformModels(config, { catalog });
+  const data = readPlatformModels(config, { catalog, includeAntigravity: false });
   assert.deepEqual(data.platforms.map(p => p.name).sort(), ['Claude Code', 'Codex', 'WorkBuddy AI']);
   assert.equal(data.roles.review.fallback, 'codex-full', '审阅备用记的是只读 codex 执行者 → 映射到 Codex 平台');
   assert.equal(data.roleExecutors.review.primary.id, 'claude', 'API reports the concrete registered executor for a role');
   assert.equal(data.roleExecutors.review.fallback.id, 'codex', 'Codex host alias remains one platform but reports the selected executor');
   await applyPlatformModels(config, settings(), opts);
-  const after = readPlatformModels(config, { catalog });
+  const after = readPlatformModels(config, { catalog, includeAntigravity: false });
   assert.equal(after.platforms.find(p => p.use === 'codex').id, 'codex-full');
   assert.deepEqual(after.platforms.find(p => p.use === 'codex').tiers, settings().platforms['codex-full']);
 });
@@ -496,6 +552,7 @@ test('建议值：按平台可选模型由便宜到贵挑三档，挑不到就�
   const s = suggestedSettings(platforms);
   assert.deepEqual(s.platforms.workbuddy, { light: 'hy3', standard: 'hy4std', heavy: 'deepseek-v4-pro' });
   assert.deepEqual(s.platforms.claude, { light: 'haiku', standard: 'claude-sonnet-5-5', heavy: 'opus' });
+  assert.deepEqual(suggestedSettings([{ id: 'partial', name: 'Partial', models: ['hy3', 'hy4std'] }]).platforms.partial, { light: '', standard: '', heavy: '' });
   assert.equal(s.sessions.design.tier, 'light');
 });
 

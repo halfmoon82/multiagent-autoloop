@@ -20,13 +20,16 @@ const clone = value => JSON.parse(JSON.stringify(value));
 export function initialDraft(data) {
   const saved = Boolean(data.lastSaved);
   const platforms = {};
+  const platformIds = new Set(data.platforms.map(platform => platform.id));
+  const fullAccessByPlatform = Object.fromEntries(Object.entries(data.fullAccessByPlatform || {}).filter(([id]) => platformIds.has(id)));
   for (const platform of data.platforms) {
     platforms[platform.id] = platform.tiers ? { ...platform.tiers } : saved ? { light: '', standard: '', heavy: '' } : { ...(data.suggested.platforms[platform.id] || { light: '', standard: '', heavy: '' }) };
+    if (platform.fullAccess?.supported) fullAccessByPlatform[platform.id] = platform.fullAccess.enabled === true;
   }
   const sessions = clone(data.sessions);
   for (const kind of ['design', 'normal']) if (!sessions[kind]?.platform) sessions[kind] = { ...data.suggested.sessions[kind] };
-  // 开关始终显示真实状态（首次进入为关闭）；表中预填建议值，人打开开关并保存才生效。
-  return { enabled: data.enabled === true, platforms, roles: clone(data.roles), sessions };
+  // 保留已保存的开关偏好；未验证能力的平台仍由服务端关闭实际模式。
+  return { enabled: data.enabled === true, platforms, roles: clone(data.roles), sessions, fullAccessByPlatform };
 }
 
 function select(options, value, { label, disabledValues = new Set(), onChange }) {
@@ -126,7 +129,7 @@ export function initAdmin({ api, toast }) {
     const panel = el('section', 'panel');
     panel.append(heading('平台分档模型', '平台列表来自运行环境中已登记的 AI 执行者，新平台自动出现'));
     const table = el('table', 'admin-grid'); const head = el('tr');
-    for (const text of ['平台', ...TIERS.map(([, label]) => label)]) head.append(el('th', '', text));
+    for (const text of ['平台', ...TIERS.map(([, label]) => label), '完全访问']) head.append(el('th', '', text));
     table.append(el('thead')); table.tHead.append(head);
     const body = el('tbody');
     for (const platform of data.platforms) {
@@ -156,9 +159,24 @@ export function initAdmin({ api, toast }) {
         if (platform.runtimeValidation) td.append(el('small', 'runtime-validation', runtimeValidationSummary(platform.runtimeValidation.models[value] || { requestedModel: value })));
         tr.append(td);
       }
+      const accessCell = el('td');
+      if (platform.fullAccess?.supported) {
+        const row = el('div', 'tier-switch');
+        const label = el('span', '', draft.fullAccessByPlatform[platform.id] ? '开启' : '关闭');
+        const toggle = el('button', `toggle${draft.fullAccessByPlatform[platform.id] ? ' on' : ''}`);
+        toggle.type = 'button'; toggle.setAttribute('role', 'switch');
+        toggle.setAttribute('aria-checked', String(draft.fullAccessByPlatform[platform.id]));
+        toggle.setAttribute('aria-label', `${platform.name}完全访问`);
+        toggle.addEventListener('click', () => change(d => { d.fullAccessByPlatform[platform.id] = !d.fullAccessByPlatform[platform.id]; }));
+        row.append(label, toggle); accessCell.append(row);
+      } else {
+        accessCell.append(el('small', 'dim', platform.sessionCapable ? '当前平台不支持可验证的完全访问模式' : '不适用于会话'));
+      }
+      tr.append(accessCell);
       body.append(tr);
     }
     table.append(body); labelColumns(table); panel.append(table);
+    panel.append(el('p', 'subtle admin-foot', '完全访问默认开启，可按平台关闭；仅影响之后新建的普通会话和计划获批后的设计会话。工具权限仍由控制台权限矩阵检查并记录。'));
     return panel;
   }
 
@@ -250,7 +268,7 @@ export function initAdmin({ api, toast }) {
     saving = true; error = ''; rerender();
     const platforms = Object.fromEntries(Object.entries(draft.platforms).filter(([, tiers]) => TIERS.some(([tier]) => String(tiers?.[tier] || '').trim())));
     try {
-      const result = await api('/api/admin/platform-models', { method: 'PUT', body: JSON.stringify({ ...draft, platforms }) });
+      const result = await api('/api/admin/platform-models', { method: 'PUT', body: JSON.stringify({ ...draft, platforms, fullAccessByPlatform: draft.fullAccessByPlatform }) });
       saving = false; toast(`已保存，备份 ${result.backup}`); await load();
     } catch (failure) { saving = false; error = failure.message; rerender(); }
   }
