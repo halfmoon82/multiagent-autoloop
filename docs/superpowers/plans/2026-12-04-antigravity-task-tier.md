@@ -43,6 +43,8 @@
 - [x] Correct the model wording: the configured tier identifier is the project-side combination of ACP base model and thought level; the ACP catalog reports the base model separately.
 - [x] Preserve the install-order assertion by retaining its existing `确认 \`agy acp\` 握手` anchor.
 - [x] Run `node --test test/install-e2e.test.mjs` and relevant model/worker tests.
-- [ ] Run a controlled Antigravity Hub task against the configured tier, verify expected output and reported model, and record only observed evidence.
+- [x] Run a controlled Antigravity Hub task against the configured tier, verify expected output and reported model, and record only observed evidence.
 - [x] Document the task verification gate and the console ACP model/permission behavior; update live evidence status only after the controlled task succeeds.
-- [ ] Run `git diff --check`, commit the scoped changes, open a PR, and resolve independent P0–P2 review findings before merging.
+- [x] Run `git diff --check`, commit the scoped changes, open a PR, and resolve independent P0–P2 review findings before merging.
+
+**Observed task evidence (2026-12-04):** Hub run `580` matched only `antigravity-tier-light` after the platform settings save. The task returned the expected read-only answer. ACP runtime validation recorded requested and reported model `gemini-4-neon-high`; management settings showed `fullAccess=true`. PR #668 merged at `4f87e6a`; the route cleanup needed to prevent duplicate legacy-tier dispatch merged in PR #671 at `95aa314`.
