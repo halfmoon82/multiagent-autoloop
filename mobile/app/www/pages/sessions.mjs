@@ -1959,8 +1959,9 @@ export function mount(ctx) {
   });
   newView.querySelector('.sessions-back').addEventListener('click', goList);
   newButton.addEventListener('click', () => {
+    // 草稿会保留（既有设计），所以重进新建页要按保留的文本重算预选，否则口令草稿会以普通会话提交。
     state.kindPicked = false;
-    state.selectedKind = null;
+    state.selectedKind = looksLikeDispatchPrompt(state.newPrompt) ? 'scheduling' : null;
     showView('new');
     renderNewForm();
     // 平台清单每次进入新建页刷新一次；读取失败保留「默认平台」，不阻断创建。

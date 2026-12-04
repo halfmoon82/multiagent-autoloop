@@ -43,3 +43,22 @@ test('两端新建页都接上预选：网页与 App 的输入处理引用同一
   assert.ok(web.includes("selectType(hit ? 'scheduling' : 'normal', false)"), '网页预选只在未手动选择时生效');
   assert.ok(app.includes('state.kindPicked'), 'App 手动点选后不再自动改类型');
 });
+
+test('public 顶层脚本与样式都在静态白名单里（漏登记会让整页脚本 404）', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const server = readFileSync(new URL('../src/server.mjs', import.meta.url), 'utf8');
+  const served = new Set([...server.matchAll(/\['\/([\w.-]+\.(?:mjs|css))',/g)].map(match => match[1]));
+  const missing = readdirSync(new URL('../public', import.meta.url))
+    .filter(name => /\.(mjs|css)$/.test(name))
+    .filter(name => !served.has(name));
+  assert.deepEqual(missing, [], `以下文件没有在 src/server.mjs 白名单登记：${missing.join('、')}`);
+  assert.ok(root);
+});
+
+test('App 重进新建页按草稿重算预选：口令草稿不会以普通会话提交', async () => {
+  const { readFileSync } = await import('node:fs');
+  const app = readFileSync(new URL('../mobile/app/www/pages/sessions.mjs', import.meta.url), 'utf8');
+  assert.ok(app.includes("state.selectedKind = looksLikeDispatchPrompt(state.newPrompt) ? 'scheduling' : null"), '重进新建页要按保留的草稿重算类型');
+});

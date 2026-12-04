@@ -422,15 +422,22 @@ try {
   assert.ok(!(await page.locator('#new-session-dialog').innerText()).includes('推荐'), 'no 推荐 suffix anywhere in the dialog');
   assert.ok((await page.locator('#classification-reason').innerText()).includes('会话里会建议你改开设计会话'), 'default hint explains in-session upgrade');
   assert.equal(await page.locator('#create-session').isEnabled(), true, 'create button must enable after a prompt is entered');
-  // 步骤2b 调度口令预选：命中结构化口令 → 预选调度会话并说明；手动改选优先，清空后回到普通会话
+  // 步骤2b 调度口令预选：命中结构化口令 → 预选调度会话并说明；清空回到普通；手动改选后不再被输入改写
   await page.locator('#new-session-request').fill('docs/dag-plans/2026-12-04-session-flow-notify.json 按这个计划派发');
   await page.waitForTimeout(100);
   assert.equal(await page.locator('#classification-title').innerText(), '调度会话', 'dispatch prompt must preselect 调度会话');
   assert.equal(await page.locator('[data-type-override="scheduling"]').getAttribute('aria-pressed'), 'true', 'scheduling chip must be selected');
   assert.ok((await page.locator('#classification-reason').innerText()).includes('识别到调度口令'), 'preselect must explain itself');
+  await page.locator('#new-session-request').fill('');
+  await page.waitForTimeout(100);
+  assert.equal(await page.locator('#classification-title').innerText(), '普通会话', 'clearing a dispatch prompt must fall back to 普通会话');
+  assert.equal(await page.locator('[data-type-override="normal"]').getAttribute('aria-pressed'), 'true', 'normal chip must be selected again');
+  await page.locator('#new-session-request').fill('docs/dag-plans/2026-12-04-session-flow-notify.json 按这个计划派发');
+  await page.waitForTimeout(100);
+  assert.equal(await page.locator('#classification-title').innerText(), '调度会话', 'dispatch prompt preselects again');
   await page.locator('[data-type-override="normal"]').click();
   assert.equal(await page.locator('#classification-title').innerText(), '普通会话 · 手动指定', 'manual pick must win over preselect');
-  await page.locator('#new-session-request').fill('docs/dag-plans/2026-12-04-session-flow-notify.json 按这个计划派发');
+  await page.locator('#new-session-request').fill('docs/dag-plans/2026-12-04-session-flow-notify.json 按这个计划派发，另加一句补充说明');
   await page.waitForTimeout(100);
   assert.equal(await page.locator('#classification-title').innerText(), '普通会话 · 手动指定', 'manual pick must not be overridden by later input');
   // 步骤3 手动选择：按钮态与标题、契约同步
