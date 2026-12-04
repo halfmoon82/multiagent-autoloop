@@ -8,7 +8,7 @@ import {
   MAX_REVIEW_ROUNDS, buildReviewReport, buildReviewRequest, parsePrCreate, parseReviewVerdict, reviewRequestId,
   reviewRoundsExhausted, splitStatements,
 } from '../src/pr-review-chain.mjs';
-import { SWEEP_STATE_FILE, createPrReviewSweeper, findCreatedPrs, readRecentAudit } from '../src/pr-review-sweep.mjs';
+import { SWEEP_STATE_FILE, createPrReviewSweeper, findCreatedPrs, readRecentAudit, registerPrForReview, reviewablePr } from '../src/pr-review-sweep.mjs';
 
 const T0 = Date.parse('2026-12-04T02:00:00Z');
 const audit = (command, over = {}) => ({ at: '2026-12-04T01:50:00Z', kind: 'normal', decision: 'allowed', toolKind: 'execute', session: 'sess-a', project: '/p', command, ...over });
@@ -245,4 +245,42 @@ test('只登记允许仓库的 PR：别的仓库（命令里 --repo 或 gh 查�
   assert.equal(g.posted.length, 0, '按分支查到的 PR 属于别的仓库');
   const h = fakeSweeper({ allowedRepos: ['o/r'] });
   assert.deepEqual((await h.sweeper.sweep()).requested, [42], '允许仓库照常登记');
+});
+
+// 后台/调度会话开的 PR 不进权限审计（普通会话才有），需要显式登记入口（2026-12-04 实证：#652 挂了 78 分钟没人审）。
+test('可登记判定：只接真实存在的开放 PR，草稿/已关/标 [skip-review] 的不投递', () => {
+  assert.deepEqual(reviewablePr({ number: 652, state: 'OPEN', title: 'fix: x' }), { ok: true, number: 652 });
+  assert.equal(reviewablePr({ number: 652, state: 'CLOSED', title: 'x' }).ok, false);
+  assert.match(reviewablePr({ number: 652, state: 'CLOSED', title: 'x' }).reason, /CLOSED/);
+  assert.equal(reviewablePr({ number: 652, state: 'OPEN', title: 'x', isDraft: true }).ok, false);
+  assert.equal(reviewablePr({ number: 652, state: 'OPEN', title: '[skip-review] docs' }).ok, false);
+  assert.equal(reviewablePr(null).ok, false, '查不到 PR 不投递');
+});
+
+test('登记待审阅：按 PR+head 生成事件投递，未开放/名单外/重复都如实返回', async () => {
+  const posted = [];
+  const lookupPr = async ({ pr }) => ({ number: Number(pr), state: 'OPEN', title: 'fix: x', headRefName: 'fix/x', headSha: 'a'.repeat(40) });
+  const postEvent = async event => { posted.push(event); return { duplicate: false }; };
+  const ok = await registerPrForReview({ repo: 'halfmoon82/multiagent-autoloop', pr: 652, allowedRepos: ['halfmoon82/multiagent-autoloop'], lookupPr, postEvent, project: '/p' });
+  assert.equal(ok.registered, true);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].subject, 'pr-652');
+  assert.equal(posted[0].type, 'chain.pr.review');
+  assert.equal(JSON.parse(posted[0].detail).headSha, 'a'.repeat(40));
+
+  const notAllowed = await registerPrForReview({ repo: 'evil/repo', pr: 1, allowedRepos: ['halfmoon82/multiagent-autoloop'], lookupPr, postEvent });
+  assert.equal(notAllowed.registered, false);
+  assert.match(notAllowed.reason, /不在审阅链名单/);
+  assert.equal(posted.length, 1, '名单外不投递');
+
+  const closed = await registerPrForReview({ repo: 'halfmoon82/multiagent-autoloop', pr: 652, allowedRepos: ['halfmoon82/multiagent-autoloop'],
+    lookupPr: async () => ({ number: 652, state: 'MERGED', title: 'x' }), postEvent });
+  assert.equal(closed.registered, false);
+  assert.match(closed.reason, /MERGED/);
+  assert.equal(posted.length, 1, '已合并的不投递');
+
+  const dup = await registerPrForReview({ repo: 'halfmoon82/multiagent-autoloop', pr: 652, allowedRepos: ['halfmoon82/multiagent-autoloop'],
+    lookupPr, postEvent: async event => { posted.push(event); return { duplicate: true }; } });
+  assert.equal(dup.registered, true);
+  assert.equal(dup.duplicate, true, '同 PR 同提交中台幂等去重，登记方如实知道是重复');
 });
