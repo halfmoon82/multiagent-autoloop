@@ -198,7 +198,9 @@ test('release 组装：两次结果一致、不含内核与运行状态；守门
   assert.equal(buildRelease({ sourceRoot: source, outDir: out1, tarball: true }).manifestSha256, a.manifestSha256, '同目录重跑可重入');
   const paths = a.manifest.files.map(f => f.path);
   assert.ok(paths.includes('README.md') && paths.includes('docs/install/playbook.md'));
-  assert.ok(!paths.some(p => /(^|\/)app\/|(^|\/)(config|rules)\.json$|node_modules/.test(p)));
+  // 移动端运行依赖要进包；上游内核（app/）仍不进包，唯一例外是 App 网页资源 mobile/app/www
+  assert.ok(paths.includes('mobile/src/index.mjs') && paths.includes('mobile/app/www/index.html'));
+  assert.ok(!paths.some(p => (/(^|\/)app\//.test(p) && !p.startsWith('mobile/app/www/')) || /(^|\/)(config|rules)\.json$|node_modules/.test(p)));
 
   // 源里混入密钥文件与密钥内容：构建失败并列出文件，不带值，不留半成品
   writeFileSync(path.join(source, 'src', 'leak.mjs'), `const t = "${'gh' + 'p_'}${'a'.repeat(30)}";\n`);

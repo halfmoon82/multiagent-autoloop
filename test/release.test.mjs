@@ -26,6 +26,10 @@ function fakeSource() {
   put(root, 'scripts/start.mjs', '#!/usr/bin/env node\n');
   put(root, 'examples/config.example.json', '{}\n');
   put(root, 'docs/install/playbook.md', '# playbook\n');
+  // 控制台运行时要用的移动端模块与 App 网页资源：发布包缺了它们，装出来的控制台起不来。
+  put(root, 'mobile/src/features/device-sync/index.mjs', 'export const ok = true;\n');
+  put(root, 'mobile/app/www/pages/sessions.mjs', 'export const page = true;\n');
+  put(root, 'mobile/app/www/index.html', '<html></html>\n');
   return root;
 }
 
@@ -72,6 +76,28 @@ test('正常源：产物含应有内容、排除运行状态与上游内核，�
   assert.match(manifest.files[0].sha256, /^[0-9a-f]{64}$/);
   assert.deepEqual(manifest.attachments, [{ kind: 'apk', name: 'NoMoTo.apk', status: 'pending', sha256: null, size: null }]);
   assert.ok(statSync(join(out, 'scripts/start.mjs')).isFile());
+});
+
+test('发布包带上控制台运行必需的移动端模块，但不带 android 工程与构建产物', () => {
+  const root = fakeSource();
+  put(root, 'mobile/app/android/app/build.gradle', 'android decl\n');
+  put(root, 'mobile/app/assets/public/app-version.json', '{"version":"1.0.0"}\n');
+  put(root, 'mobile/app/node_modules/dep/index.js', 'dep\n');
+  const out = join(workdir(), 'rel');
+  buildRelease({ sourceRoot: root, outDir: out, tarball: true });
+  const paths = JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8')).files.map((f) => f.path);
+  for (const want of ['mobile/src/features/device-sync/index.mjs', 'mobile/app/www/pages/sessions.mjs', 'mobile/app/www/index.html']) {
+    assert.ok(paths.includes(want), `缺 ${want}`);
+  }
+  for (const banned of ['mobile/app/android/app/build.gradle', 'mobile/app/assets/public/app-version.json', 'mobile/app/node_modules/dep/index.js']) {
+    assert.ok(!paths.includes(banned), `不应含 ${banned}`);
+  }
+});
+
+test('守门：App 网页资源里再嵌套 app/ 段仍按内核拦', () => {
+  const root = fakeSource();
+  put(root, 'mobile/app/www/app/kernel.mjs', 'upstream\n');
+  assertFails(root, /mobile\/app\/www\/app\/kernel\.mjs.*内核/);
 });
 
 test('APK 只进附件清单（记录 sha256），不拷进发布目录', () => {
