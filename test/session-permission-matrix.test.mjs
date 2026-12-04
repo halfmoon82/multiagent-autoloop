@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -321,4 +321,70 @@ test('adapter process exit clears pending decision cards (no stale buttons)', as
   await waitFor(() => r.manager.list()[0]?.pendingPermissions?.length === 0);
   assert.equal(r.manager.list()[0].pendingPermissions.length, 0);
   r.manager.dispose();
+});
+
+// ---- trusted-write-paths（Q1 2026-12-04）：只放知识库与 Claude 记忆目录的 edit，不含 /tmp ----
+// 默认受信目录按 HOME 解析：用例把 HOME 指到临时目录，结束后还原。
+function withTrustedHome(kind, build, opts = {}) {
+  const saved = process.env.HOME;
+  let trusted;
+  return runKind(kind, e => {
+    const home = path.join(e.root, 'fakehome');
+    trusted = { kb: path.join(home, 'Documents', 'knowledge-base'), memory: path.join(home, '.claude', 'projects', '-Volumes-x', 'memory') };
+    mkdirSync(trusted.kb, { recursive: true }); mkdirSync(trusted.memory, { recursive: true });
+    mkdirSync(path.join(home, '.claude', 'projects', '-Volumes-x', 'other'), { recursive: true });
+    process.env.HOME = home;
+    return build(e, trusted, home);
+  }, opts).finally(() => { if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved; });
+}
+for (const kind of ['normal', 'design']) {
+  test(`${kind}: edits inside trusted dirs (knowledge-base, claude memory) are auto-approved with no owner card`, async () => {
+    const r = await withTrustedHome(kind, (e, t) => [edit(path.join(t.kb, 'note.md')), edit(path.join(t.kb, 'new', 'deep.md')), edit(path.join(t.memory, 'MEMORY.md')), edit(path.join(t.kb, 'a.md')) ]);
+    for (let i = 0; i < 4; i++) assert.deepEqual(r.out(i), { outcome: 'selected', optionId: 'allow' }, `request ${i}`);
+    assert.equal(r.asked.length, 0);
+    assert.ok(r.audit.every(item => item.decision === 'allowed' && /受信目录内编辑/.test(item.reason)));
+  });
+  test(`${kind}: traversal, symlink escape, /tmp, sibling dirs and mixed paths still raise a card`, async () => {
+    const r = await withTrustedHome(kind, (e, t, home) => {
+      const outsideDir = path.join(e.root, 'secret'); mkdirSync(outsideDir);
+      const link = path.join(t.kb, 'escape'); symlinkSync(outsideDir, link);
+      const fileLink = path.join(t.memory, 'f.md'); symlinkSync(path.join(outsideDir, 'target.md'), fileLink);
+      return [
+        edit(path.join(t.kb, '..', 'elsewhere.md')),          // .. 穿越
+        edit(path.join(link, 'x.md')),                          // 目录符号链接逃逸
+        edit(fileLink),                                         // 文件符号链接
+        edit('/tmp/trusted-write-paths-probe.txt'),             // /tmp 不放行
+        edit(path.join(home, '.claude', 'projects', '-Volumes-x', 'other', 'x.md')), // 同级非 memory
+        { toolCall: { toolCallId: 'mix', kind: 'edit', status: 'pending', locations: [{ path: path.join(t.kb, 'ok.md') }, { path: '/tmp/no.md' }] }, options: ALLOW_ONCE }, // 混合路径
+      ];
+    });
+    for (let i = 0; i < 6; i++) assert.deepEqual(r.out(i), { outcome: 'selected', optionId: 'deny' }, `request ${i}`);
+    assert.equal(r.asked.length, 6, '全部出卡，不静默放行');
+  });
+  test(`${kind}: a missing trusted dir grants nothing`, async () => {
+    const r = await withTrustedHome(kind, (e, t, home) => {
+      const missing = path.join(home, 'Documents', 'knowledge-base');
+      rmSync(missing, { recursive: true });
+      return [edit(path.join(missing, 'note.md'))];
+    });
+    assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' });
+    assert.equal(r.asked.length, 1);
+  });
+}
+test('trusted dirs do not widen execute and leave scheduling sessions unchanged', async () => {
+  const r = await withTrustedHome('normal', (e, t) => [exec(`echo hi > ${path.join(t.kb, 'x.md')}`), exec('git push --force origin feat/x'), exec('git push origin --delete feat/x')]);
+  assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(r.out(2), { outcome: 'selected', optionId: 'deny' });
+  assert.ok(!r.audit.some(item => /受信目录/.test(item.reason || '')), 'execute 不借受信目录放行');
+  const s = await withTrustedHome('scheduling', (e, t) => [edit(path.join(t.kb, 'note.md')), edit(path.join(t.memory, 'MEMORY.md'))]);
+  assert.deepEqual(s.out(0), { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(s.out(1), { outcome: 'selected', optionId: 'deny' });
+});
+
+test('resolveTrustedWritePaths: default, override, empty list, invalid type', async () => {
+  const { resolveTrustedWritePaths } = await import('../src/config.mjs');
+  assert.deepEqual(resolveTrustedWritePaths(undefined, '/h'), ['/h/Documents/knowledge-base', '/h/.claude/projects/*/memory']);
+  assert.deepEqual(resolveTrustedWritePaths(['~/kb', '/abs/x', 'rel/y', 3], '/h'), ['/h/kb', '/abs/x']);
+  assert.deepEqual(resolveTrustedWritePaths([], '/h'), []);
+  assert.deepEqual(resolveTrustedWritePaths('nope', '/h'), ['/h/Documents/knowledge-base', '/h/.claude/projects/*/memory']);
 });
