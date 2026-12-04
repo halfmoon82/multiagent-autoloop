@@ -10,6 +10,7 @@ import { loadEnabledTiers } from '../src/dag-tier.mjs';
 import { resolveFallback, loadPolicy } from '../src/detour-policy.mjs';
 import { loadConsoleConfig, saveMaxSessions } from '../src/config.mjs';
 import { createConsoleServer } from '../src/server.mjs';
+import { initialDraft } from '../public/admin-platform-models.mjs';
 import { listen, close } from './helpers.mjs';
 
 const catalog = { acp: () => ['hy4flash-free', 'hy4std', 'deepseek-v4-pro'], codex: () => ['deepseek-v4.1-flash', 'kimi-for-coding', 'k3.1-pro'], claude: () => ['haiku', 'sonnet', 'opus'] };
@@ -124,6 +125,22 @@ test('explicit platform save persists full-access false independently from tier 
   const result = readPlatformModels(config, { catalog, probe: verifiedProbe, fullAccessCapability, includeAntigravity: false });
   assert.equal(result.platforms.find(platform => platform.id === 'codex-full').fullAccess.enabled, false);
   rmSync(config.root, { recursive: true, force: true });
+});
+
+test('saved full-access choice survives an unsupported probe and is restored when capability returns', async () => {
+  const config = setup();
+  const supported = agent => agent.use === 'codex' ? { configId: 'mode', modeId: 'verified-full-access-mode' } : null;
+  try {
+    await applyPlatformModels(config, settings({ fullAccessByPlatform: { 'codex-full': false } }), { ...opts, fullAccessCapability: supported });
+    const temporarilyUnsupported = readPlatformModels(config, { catalog, probe: verifiedProbe, fullAccessCapability: () => null, includeAntigravity: false });
+    assert.equal(temporarilyUnsupported.platforms.find(platform => platform.id === 'codex-full').fullAccess.supported, false);
+    const draft = initialDraft(temporarilyUnsupported);
+    assert.equal(draft.fullAccessByPlatform['codex-full'], false);
+    await applyPlatformModels(config, { ...settings(), ...draft }, { ...opts, fullAccessCapability: () => null });
+    assert.deepEqual(JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { 'codex-full': false });
+    const restored = readPlatformModels(config, { catalog, probe: verifiedProbe, fullAccessCapability: supported, includeAntigravity: false });
+    assert.deepEqual(restored.platforms.find(platform => platform.id === 'codex-full').fullAccess, { supported: true, enabled: false, configId: 'mode', modeId: 'verified-full-access-mode' });
+  } finally { rmSync(config.root, { recursive: true, force: true }); }
 });
 
 for (const args of [['--model', 'model-b'], ['-m', 'model-b'], ['--model=model-b'], ['-m=model-b']]) {

@@ -20,14 +20,15 @@ const clone = value => JSON.parse(JSON.stringify(value));
 export function initialDraft(data) {
   const saved = Boolean(data.lastSaved);
   const platforms = {};
-  const fullAccessByPlatform = {};
+  const platformIds = new Set(data.platforms.map(platform => platform.id));
+  const fullAccessByPlatform = Object.fromEntries(Object.entries(data.fullAccessByPlatform || {}).filter(([id]) => platformIds.has(id)));
   for (const platform of data.platforms) {
     platforms[platform.id] = platform.tiers ? { ...platform.tiers } : saved ? { light: '', standard: '', heavy: '' } : { ...(data.suggested.platforms[platform.id] || { light: '', standard: '', heavy: '' }) };
     if (platform.fullAccess?.supported) fullAccessByPlatform[platform.id] = platform.fullAccess.enabled === true;
   }
   const sessions = clone(data.sessions);
   for (const kind of ['design', 'normal']) if (!sessions[kind]?.platform) sessions[kind] = { ...data.suggested.sessions[kind] };
-  // 开关始终显示真实状态（首次进入为关闭）；表中预填建议值，人打开开关并保存才生效。
+  // 保留已保存的开关偏好；未验证能力的平台仍由服务端关闭实际模式。
   return { enabled: data.enabled === true, platforms, roles: clone(data.roles), sessions, fullAccessByPlatform };
 }
 

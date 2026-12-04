@@ -23,12 +23,13 @@ const PLAYBOOK = readFileSync(path.join(REPO, 'docs', 'install', 'playbook.md'),
 const cleanups = [];
 test.after(() => { for (const dir of cleanups) rmSync(dir, { recursive: true, force: true }); });
 
-test('playbook：先选择六类受支持 CLI，并保存项目 roots 与精确模型核验状态', () => {
-  for (const name of ['Codex CLI', 'Claude Code', 'WorkBuddy/CodeBuddy', 'Gemini CLI', 'OpenCode', 'Qwen Code']) assert.ok(PLAYBOOK.includes(name), name);
+test('playbook：先选择七类受支持 CLI，并保存项目 roots 与精确模型核验状态', () => {
+  for (const name of ['Codex CLI', 'Claude Code', 'WorkBuddy/CodeBuddy', 'Antigravity CLI', 'Gemini CLI', 'OpenCode', 'Qwen Code']) assert.ok(PLAYBOOK.includes(name), name);
   assert.match(PLAYBOOK, /selectedPlatforms/);
   assert.match(PLAYBOOK, /projectRoots/);
   assert.match(PLAYBOOK, /精确模型 ID/);
   assert.match(PLAYBOOK, /不调用模型|不运行模型请求/);
+  assert.match(PLAYBOOK, /完成下方「保存选择」后.*CHECK selected-platform-antigravity/);
 });
 
 function freshMachine() {

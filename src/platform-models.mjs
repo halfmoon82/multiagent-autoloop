@@ -326,7 +326,7 @@ function validate(input, platforms) {
     const platform = known.get(id);
     if (!platform) throw new PlatformModelsError(`不是已登记的平台：${id}`);
     if (typeof value !== 'boolean') throw new PlatformModelsError(`${platform.name} 的完全访问设置必须是 true 或 false`);
-    if (platform.fullAccess?.supported) fullAccessByPlatform[id] = value;
+    fullAccessByPlatform[id] = value;
   }
   const roles = {};
   for (const role of ROLES) {
