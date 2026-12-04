@@ -6,7 +6,13 @@ import android.os.Handler;
 import android.os.Looper;
 import android.webkit.JavascriptInterface;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
+
+import java.util.HashSet;
+import java.util.Set;
+
+import cool.autoloop.console.push.AutoLoopPushService;
 
 /**
  * window.AutoloopNotify 的原生实现。JS 侧传 JSON 字符串，@JavascriptInterface 方法
@@ -70,6 +76,83 @@ final class AutoloopNotifyBridge {
     main.post(() -> {
       NotificationManagerHolder.cancel(plugin.getContext(), id.hashCode());
     });
+  }
+
+  /**
+   * clearNotifications({kind, ids, origin})：撤销当前控制台指定会话/卡片的通知（notify-clear-on-read）。两路都撤：
+   * HMS 系统推送按 tag（服务端 kind:来源摘要+id 摘要）遍历本应用已展示通知 cancel(tag, id)；
+   * 存活期本地通知按 descriptor.id（kind:id）的 hashCode cancel。任何异常静默，不影响主流程。
+   */
+  @JavascriptInterface
+  public void clearNotifications(String options) {
+    main.post(() -> {
+      try {
+        JSONObject json = new JSONObject(options);
+        String kind = json.optString("kind", "");
+        String origin = json.optString("origin", "");
+        JSONArray ids = json.optJSONArray("ids");
+        if (kind.isEmpty() || ids == null) return;
+        android.app.NotificationManager nm = NotifyChannels.manager(plugin.getContext());
+        if (nm == null) return;
+        Set<String> tags = new HashSet<>();
+        for (int i = 0; i < ids.length(); i++) {
+          String id = ids.optString(i, "");
+          if (id.isEmpty()) continue;
+          tags.add(AutoLoopPushService.notifyTag(kind, id, origin));
+          nm.cancel((kind + ":" + id).hashCode());
+        }
+        cancelTagged(nm, tags, null, null, null);
+      } catch (Exception ignored) { /* 撤销失败不影响通知与角标主流程 */ }
+    });
+  }
+
+  /**
+   * pruneNotifications({keep: {kind: [仍开放的 id]}, origin})：回前台/启动时一次性清理——按 tag 撤销 keep 里列出类型中
+   * 已不在开放集合的推送通知（App 被杀期间处理过的项在此降级清理）。未列出的类型（如会话回复）不动。
+   * 只动 tag 前缀为 kind:<当前控制台摘要> 的通知：一部手机绑多台控制台时，其他控制台的通知不动；缺 origin 不清理。
+   */
+  @JavascriptInterface
+  public void pruneNotifications(String options) {
+    main.post(() -> {
+      try {
+        JSONObject json = new JSONObject(options);
+        JSONObject keep = json.optJSONObject("keep");
+        String origin = json.optString("origin", "");
+        if (keep == null) return;
+        if (origin.isEmpty()) return;
+        String source = AutoLoopPushService.sourceDigest(origin);
+        if (source.isEmpty()) return;
+        android.app.NotificationManager nm = NotifyChannels.manager(plugin.getContext());
+        if (nm == null) return;
+        Set<String> kinds = new HashSet<>();
+        Set<String> kept = new HashSet<>();
+        java.util.Iterator<String> it = keep.keys();
+        while (it.hasNext()) {
+          String kind = it.next();
+          JSONArray ids = keep.optJSONArray(kind);
+          if (ids == null) continue;
+          kinds.add(kind);
+          for (int i = 0; i < ids.length(); i++) kept.add(AutoLoopPushService.notifyTag(kind, ids.optString(i, ""), origin));
+        }
+        cancelTagged(nm, null, kinds, kept, source);
+      } catch (Exception ignored) { /* 清理失败不影响主流程 */ }
+    });
+  }
+
+  /** 遍历本应用已展示通知（API 23+）：tags 命中即撤，或 tag 以 kind:source 开头（kind 属于 kinds）且不在 kept 中即撤。 */
+  private static void cancelTagged(android.app.NotificationManager nm, Set<String> tags, Set<String> kinds, Set<String> kept, String source) {
+    if (android.os.Build.VERSION.SDK_INT < 23) return;
+    for (android.service.notification.StatusBarNotification item : nm.getActiveNotifications()) {
+      String tag = item.getTag();
+      if (tag == null) continue;
+      boolean hit = tags != null && tags.contains(tag);
+      if (!hit && kinds != null) {
+        int colon = tag.indexOf(':');
+        hit = colon > 0 && kinds.contains(tag.substring(0, colon))
+            && tag.startsWith(tag.substring(0, colon + 1) + source) && !kept.contains(tag);
+      }
+      if (hit) nm.cancel(tag, item.getId());
+    }
   }
 
   /** onReply(callbackName)：注册 JS 回调名；直复到达后由插件回拨，携带 cardId 与答案。 */
