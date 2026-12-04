@@ -470,6 +470,27 @@ test('重复保存幂等；改主平台后生成规则跟着改，不残留旧�
   assert.equal(raw.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'codex-full-tier-light');
 });
 
+test('切换任务主平台时清理旧版连字符分档规则，事件只派给新平台', async () => {
+  const raw = baseRules();
+  raw.agents.antigravity = { name: 'Antigravity', worker: 'w', use: 'acp', command: ['/bin/agy', 'acp'], access: 'edit' };
+  raw.agents['codex-full-tier-light'] = { name: 'Codex·light', worker: 'w', use: 'codex', access: 'full', model: 'old-model' };
+  raw.rules.push({ name: 'DAG自动开发-light', when: { source: 'local', types: ['dag.auto.dev.light'] }, to: 'codex-full-tier-light', cwd: '/p/auto', prompt: 'dev', parallel: 5, resume: false });
+  const config = setup(raw);
+  config.port = 50761;
+  const input = settings({
+    platforms: { ...settings().platforms, antigravity: { light: 'gemini-4-neon-high', standard: 'gemini-4-neon-xhigh', heavy: 'gemini-4-hydrogen-medium' } },
+    roles: { dev: { primary: 'antigravity', fallback: 'claude' }, review: { primary: 'antigravity', fallback: 'codex-full' }, coord: { primary: 'antigravity', fallback: 'claude' } },
+    sessions: { coord: { tier: 'light' }, design: { platform: 'antigravity', tier: 'light' }, normal: { platform: 'antigravity', tier: 'standard' } },
+  });
+  await applyPlatformModels(config, input, {
+    ...opts,
+    probePlatform: async agent => ({ ...verifiedProbe(agent), acpModes: [{ configId: 'mode', values: ['default', 'accept-edits'] }] }),
+  });
+  const matches = rulesOf(config).rules.filter(rule => rule.when.types?.includes('dag.auto.dev.light'));
+  assert.equal(matches.length, 1, 'the same task event must not retain a second legacy dispatch');
+  assert.equal(matches[0].to, 'antigravity-tier-light');
+});
+
 test('同名目录（basename 撞车）生成同事件类型时，分档规则只生成一次，不产生重复规则名', async () => {
   // 2026-12-02 线上实证：两个同名 checkout（Desktop 与 Storage 各一份 health-service-core）
   // 生成同一 dag.<basename>.dev 事件类型，基础规则被匹配两次，生成出 5 条重名分档规则，中台保存直接报「规则名重复」。
