@@ -1,20 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { discoverGitProjects, findProject } from '../src/projects.mjs';
+import { initSessionProject } from './session-project-fixture.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { listen, close } from './helpers.mjs';
 
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'projects-fixture-'));
-  mkdirSync(path.join(root, 'alpha', '.git'), { recursive: true });
+  initSessionProject(path.join(root, 'alpha'));
   mkdirSync(path.join(root, 'plain-dir'));
-  mkdirSync(path.join(root, '.hidden', '.git'), { recursive: true });
-  mkdirSync(path.join(root, 'node_modules', 'pkg', '.git'), { recursive: true });
-  mkdirSync(path.join(root, 'group', 'sub', 'beta', '.git'), { recursive: true });
-  mkdirSync(path.join(root, 'deep1', 'deep2', 'deep3', 'deep4', 'gamma', '.git'), { recursive: true });
+  initSessionProject(path.join(root, '.hidden'));
+  initSessionProject(path.join(root, 'node_modules', 'pkg'));
+  initSessionProject(path.join(root, 'group', 'sub', 'beta'));
+  initSessionProject(path.join(root, 'deep1', 'deep2', 'deep3', 'deep4', 'gamma'));
   return root;
 }
 
@@ -24,26 +26,30 @@ test('discovers git repos under roots up to depth 4, skipping hidden and node_mo
   const names = projects.map(project => project.name);
   assert.deepEqual(names, ['alpha', 'beta']);
   assert.ok(projects.every(project => project.path.startsWith(root)));
+  for (const project of projects) {
+    const gitRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: project.path, encoding: 'utf8' }).trim();
+    assert.equal(realpathSync.native(gitRoot), realpathSync.native(project.path));
+  }
 });
 
 test('allows repos whose path contains whitespace', () => {
   const root = fixture();
-  mkdirSync(path.join(root, 'my project', '.git'), { recursive: true });
+  initSessionProject(path.join(root, 'my project'));
   const projects = discoverGitProjects({ roots: [root] });
   assert.ok(projects.some(project => project.name === 'my project'));
 });
 
 test('skips transient probe, rehearsal and workflow-state directories', () => {
   const root = fixture();
-  for (const name of ['vibe-handoff-probe', 'vibe-rehearsal-r4', 'vga-fix-workflow-state', '旧库-待删-20261027']) mkdirSync(path.join(root, name, '.git'), { recursive: true });
+  for (const name of ['vibe-handoff-probe', 'vibe-rehearsal-r4', 'vga-fix-workflow-state', '旧库-待删-20261027']) initSessionProject(path.join(root, name));
   const projects = discoverGitProjects({ roots: [root] });
   for (const name of ['vibe-handoff-probe', 'vibe-rehearsal-r4', 'vga-fix-workflow-state', '旧库-待删-20261027']) assert.ok(!projects.some(project => project.name === name), name);
 });
 
 test('skips dated work directories and keeps distinct repos with the same name', () => {
   const root = fixture();
-  mkdirSync(path.join(root, '2026-08-17', 'an-z', 'work', 'stale', '.git'), { recursive: true });
-  mkdirSync(path.join(root, 'holder', 'alpha', '.git'), { recursive: true });
+  initSessionProject(path.join(root, '2026-08-17', 'an-z', 'work', 'stale'));
+  initSessionProject(path.join(root, 'holder', 'alpha'));
   const projects = discoverGitProjects({ roots: [root] });
   assert.ok(!projects.some(project => project.name === 'stale'));
   assert.deepEqual(projects.filter(project => project.name === 'alpha').map(project => project.path).sort(), [path.join(root, 'alpha'), path.join(root, 'holder', 'alpha')].sort());
@@ -53,8 +59,8 @@ test('keeps distinct Git repositories with the same basename and deduplicates ca
   const root = mkdtempSync(path.join(tmpdir(), 'projects-collisions-'));
   const first = path.join(root, 'one', 'repo');
   const second = path.join(root, 'two', 'repo');
-  mkdirSync(path.join(first, '.git'), { recursive: true });
-  mkdirSync(path.join(second, '.git'), { recursive: true });
+  initSessionProject(first);
+  initSessionProject(second);
   try {
     const projects = discoverGitProjects({ roots: [root, path.join(root, 'one')] });
     assert.deepEqual(projects.filter(project => project.name === 'repo').map(project => project.path).sort(), [first, second].sort());
@@ -69,7 +75,7 @@ test('merges rule workdirs that are git repos even without roots', () => {
 
 test('merges rule workdirs whose path contains whitespace', () => {
   const root = fixture();
-  mkdirSync(path.join(root, 'spaced rule', '.git'), { recursive: true });
+  initSessionProject(path.join(root, 'spaced rule'));
   const projects = discoverGitProjects({ roots: [], rules: [{ name: 'spaced', cwd: path.join(root, 'spaced rule') }] });
   assert.deepEqual(projects.map(project => project.name), ['spaced rule']);
 });
@@ -94,7 +100,7 @@ test('lists one project per real directory: symlinked or moved paths become alia
   const root = mkdtempSync(path.join(tmpdir(), 'projects-alias-'));
   try {
     const real = path.join(root, 'moved', 'app');
-    mkdirSync(path.join(real, '.git'), { recursive: true });
+    initSessionProject(real);
     const link = path.join(root, 'desk-app');
     symlinkSync(real, link, 'dir');
     const projects = discoverGitProjects({ roots: [root], rules: [{ name: 'r', cwd: link }] });
@@ -111,16 +117,16 @@ test('skips linked git worktrees, timestamped agent workspaces and the console r
   const root = mkdtempSync(path.join(tmpdir(), 'projects-worktree-'));
   try {
     const main = path.join(root, 'main-repo');
-    mkdirSync(path.join(main, '.git', 'worktrees', 'feature'), { recursive: true });
+    initSessionProject(main);
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'core.hooksPath=/dev/null', 'commit', '--quiet', '--allow-empty', '-m', 'fixture'], { cwd: main });
     const worktree = path.join(root, 'main-repo-feature');
-    mkdirSync(worktree);
-    writeFileSync(path.join(worktree, '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'feature')}\n`);
+    execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--quiet', '--detach', worktree], { cwd: main });
     const submodule = path.join(root, 'with-sub');
-    mkdirSync(submodule);
-    writeFileSync(path.join(submodule, '.git'), 'gitdir: ../other/.git/modules/with-sub\n');
-    mkdirSync(path.join(root, 'WorkBuddy AI', '2026-10-08-10-01-17', 'cloned', '.git'), { recursive: true });
+    mkdirSync(path.join(root, '.metadata'));
+    execFileSync('git', ['init', '--quiet', '--separate-git-dir', path.join(root, '.metadata', 'with-sub'), submodule]);
+    initSessionProject(path.join(root, 'WorkBuddy AI', '2026-10-08-10-01-17', 'cloned'));
     const home = path.join(root, 'runtime-home');
-    mkdirSync(path.join(home, 'app', '.git'), { recursive: true });
+    initSessionProject(path.join(home, 'app'));
     const projects = discoverGitProjects({ roots: [root], exclude: [home] });
     assert.deepEqual(projects.map(project => project.name), ['main-repo', 'with-sub']);
     const ruled = discoverGitProjects({ roots: [root], exclude: [home], rules: [{ name: 'r', cwd: worktree }] });
@@ -128,8 +134,7 @@ test('skips linked git worktrees, timestamped agent workspaces and the console r
     assert.ok(discoverGitProjects({ roots: [worktree] }).some(project => project.path === worktree), '显式根目录的 worktree 保留');
     const lonely = mkdtempSync(path.join(tmpdir(), 'projects-lonely-'));
     const lonelyTree = path.join(lonely, 'checkout');
-    mkdirSync(lonelyTree);
-    writeFileSync(path.join(lonelyTree, '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'feature')}\n`);
+    execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--quiet', '--detach', lonelyTree], { cwd: main });
     assert.ok(discoverGitProjects({ roots: [lonely] }).some(project => project.path === lonelyTree), '主仓库不在列表时 worktree 照常列出');
     rmSync(lonely, { recursive: true, force: true });
   } finally { rmSync(root, { recursive: true, force: true }); }
