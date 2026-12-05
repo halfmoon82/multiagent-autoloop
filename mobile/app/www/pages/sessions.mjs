@@ -810,14 +810,15 @@ export function mount(ctx) {
         void answerPermission(session, request.id, choice, card);
       });
       const allow = node('button', { type: 'button', className: 'sessions-design-btn primary', text: '允许一次', attrs: { 'data-action': 'permission-allow' } });
+      const always = request.canAlways ? node('button', { type: 'button', className: 'sessions-design-btn', text: '始终允许', attrs: { 'data-action': 'permission-always' } }) : null;
       const reject = node('button', { type: 'button', className: 'sessions-design-btn', text: '拒绝', attrs: { 'data-action': 'permission-reject' } });
       const card = node('div', { className: 'sessions-permission-card', attrs: { role: 'alert', 'data-permission': request.id } }, [
         node('strong', { className: 'sessions-permission-title', text: '需要您确认' }),
         node('p', { className: 'sessions-permission-reason', text: request.reason || '这个操作需要您决定' }),
         detail ? node('pre', { className: 'sessions-permission-detail', text: detail }) : null,
-        node('div', { className: 'sessions-permission-actions' }, [allow, reject]),
+        node('div', { className: 'sessions-permission-actions' }, [allow, always, reject].filter(Boolean)),
       ]);
-      reply(allow, 'allow'); reply(reject, 'reject');
+      reply(allow, 'allow'); if (always) reply(always, 'always'); reply(reject, 'reject');
       return card;
     });
   }

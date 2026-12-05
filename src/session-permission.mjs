@@ -164,11 +164,38 @@ function tokenize(command, onWriteRedirect = () => {}) {
 }
 
 // Conservative inspection subset for native hooks before design approval.
+// gh 只读子命令白名单：list/view/checks/diff 等不产生写操作；api/close/merge 等一律不算。
+const GH_READONLY = Object.freeze({
+  issue: new Set(['list', 'view']), pr: new Set(['list', 'view', 'checks', 'diff']),
+  run: new Set(['list', 'view']), release: new Set(['list', 'view']), workflow: new Set(['list', 'view']), repo: new Set(['view']),
+});
+function isGhReadOnly(tokens) {
+  const texts = tokens.map(token => token.text);
+  if (texts[0] !== 'gh') return false;
+  return Boolean(GH_READONLY[texts[1]]?.has(texts[2]));
+}
+// 元字符检查按引号语义：单引号内完全字面（整体剔除）；双引号内 ()[]{}| 字面但 $ ` 仍会展开（保留判定）；
+// 引号外一律按元字符拒绝。此前对原始串一刀切，rg 'a|(b)' 这类带正则的只读检索全被误判（2026-12-05 主人实证）。
+function hasUnquotedMeta(command) {
+  let rest = '';
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (ch === "'") { const end = command.indexOf("'", i + 1); if (end < 0) return true; i = end; rest += ' '; continue; }
+    if (ch === '"') {
+      let j = i + 1; let danger = false;
+      while (j < command.length && command[j] !== '"') { if (command[j] === '\\') { j += 2; continue; } if (command[j] === '$' || command[j] === '`') danger = true; j += 1; }
+      if (j >= command.length || danger) return true;
+      i = j; rest += ' '; continue;
+    }
+    rest += ch;
+  }
+  return /[$`<>()[\]{}]/.test(rest);
+}
 export function isReadOnlyInspectionCommand(command) {
-  if (typeof command !== 'string' || /[$`<>()[\]{}]/.test(command)) return false;
+  if (typeof command !== 'string' || hasUnquotedMeta(command)) return false;
   const segments = tokenize(command);
   const allowed = new Set(['cat', 'head', 'tail', 'pwd', 'ls', 'wc', 'grep', 'rg']);
-  return segments.length > 0 && segments.every(tokens => allowed.has(tokens[0]?.text)
+  return segments.length > 0 && segments.every(tokens => (allowed.has(tokens[0]?.text) || isGhReadOnly(tokens))
     && !tokens.some(token => /^--(?:pre|hostname-bin)(?:=|$)/.test(token.text)));
 }
 
@@ -426,7 +453,8 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
   const result = verdict => {
     // 批准路径必须有 allow_once 才回 selected；缺失即 fail closed（走拒绝路径，绝不回裸 selected）。
     if ((verdict.allow || verdict.ask) && !allowOnce) verdict = deny('批准路径没有 allow_once 选项（不选 allow_always）');
-    return { ...base, ...verdict, optionId: verdict.allow ? allowOnce.optionId : (rejectOnce?.optionId ?? null), allowOptionId: allowOnce?.optionId ?? null, rejectOptionId: rejectOnce?.optionId ?? null };
+    const allowAlways = (params?.options || []).find(option => option?.kind === 'allow_always');
+    return { ...base, ...verdict, optionId: verdict.allow ? allowOnce.optionId : (rejectOnce?.optionId ?? null), allowOptionId: allowOnce?.optionId ?? null, rejectOptionId: rejectOnce?.optionId ?? null, allowAlwaysOptionId: allowAlways?.optionId ?? null };
   };
   if (!allowOnce && !rejectOnce) return result(deny('请求没有 allow_once/reject_once 选项（不选 allow_always）'));
 

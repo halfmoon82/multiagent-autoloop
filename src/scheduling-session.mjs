@@ -332,7 +332,7 @@ function toPublicSession(record) {
     turnStartedAt: ['running', 'unknown'].includes(record.status) ? record.turnStartedAt || null : record.status === 'initializing' ? record.createdAt : null,
     activity: record.status === 'running' ? record.activity || '' : '',
     hasPendingPermissions: Boolean(record.pendingPermissions?.size),
-    pendingPermissions: [...(record.pendingPermissions?.values() || [])].map(item => ({ id: item.id, toolKind: item.toolKind, title: item.title, command: item.command, paths: item.paths, reason: item.reason, at: item.at })),
+    pendingPermissions: [...(record.pendingPermissions?.values() || [])].map(item => ({ id: item.id, toolKind: item.toolKind, title: item.title, command: item.command, paths: item.paths, reason: item.reason, canAlways: Boolean(item.allowAlwaysOptionId), at: item.at })),
     // 设计会话产品决策卡（设计稿 ⑨）：合格卡（待决/已选定）与退回记录（只有编号与原因，不展示卡片内容）。
     ...(() => { const view = publicDecisions(record.decisions); return { decisions: view.decisions, decisionRejects: view.rejected }; })(),
     // 「建议改开设计会话」卡（设计稿 ②）：只属于普通会话；null = 没有建议。
@@ -733,7 +733,10 @@ export class SchedulingSessionManager {
     let record;
     const nativeGuard = launch?.fullAccess?.guardedNative && launch.fullAccess.enabled && !workerReceiptRepair
       ? await NativePermissionBridge.create({ directory: path.join(this.codexHomeDir, 'permission-bridges'),
-        decide: params => record ? this.#decidePermission(params, record) : { outcome: 'cancelled' } }) : null;
+        decide: params => record ? this.#decidePermission(params, record) : { outcome: 'cancelled' },
+        audit: (params, key) => this.#auditPermission(record, params, { allow: true, toolKind: params?.toolCall?.kind ?? null,
+          title: params?.toolCall?.title || '', command: String(params?.toolCall?.rawInput?.command || '').slice(0, 400), paths: [],
+          reason: `始终允许命中（${key}）：主人在本会话已授权同类请求` }, 'policy') }) : null;
     if (nativeGuard && use === 'codex') {
       // Only our generated session hooks are trusted; no user-global hooks/config.
       env.CODEX_CONFIG = JSON.stringify({ hooks: nativeGuard.hooks, features: { hooks: true } });
@@ -1638,6 +1641,9 @@ ${manifest}`;
     try {
       decision = decideByKind({ kind, params, known: record?.knownCalls?.get(params?.toolCall?.toolCallId), workspace: record?.cwd, writableDir: this.writableDir });
       const inspection = decision.toolKind === 'execute' && isReadOnlyInspectionCommand(params?.toolCall?.rawInput?.command);
+      // 2026-12-05 主人定：完全访问下只读检查类命令（含 gh 只读子命令、带引号正则的 rg/grep，见
+      // isReadOnlyInspectionCommand 白名单）默认放行不再出卡；写入范围不可核实的命令仍出卡，
+      // 但卡片带「始终允许」（allow_always，主人显式点选后适配器在本会话内不再询问同类请求）。
       if (record?.nativeGuard && decision.allow && decision.toolKind === 'execute' && !inspection) {
         decision = { ...decision, allow: false, ask: true, optionId: decision.rejectOptionId, reason: '完全访问命令的写入范围无法核实，需要主人确认' };
       }
@@ -1679,13 +1685,15 @@ ${manifest}`;
         id, toolCallId: params?.toolCall?.toolCallId ?? null, toolKind: decision.toolKind, title: decision.title,
         command: decision.command, paths: decision.paths, reason: decision.reason,
         allowOptionId: decision.allowOptionId, rejectOptionId: decision.rejectOptionId,
+        allowAlwaysOptionId: decision.allowAlwaysOptionId ?? null,
         at: this.now().toISOString(), resolve, params, decision,
       });
       record.updatedAt = this.now().toISOString();
     });
   }
 
-  // 主人答复会话内决策卡：allow = 仅允许这一次（allow_once），reject = 拒绝（reject_once，没有则取消）。
+  // 主人答复会话内决策卡：allow = 仅允许这一次（allow_once），always = 始终允许（allow_always，
+  // 仅当上游提供了该选项才可用，适配器在本会话内对同类请求不再询问），reject = 拒绝（reject_once，没有则取消）。
   answerPermission(sessionId, requestId, choice) {
     let record = this.sessions.get(String(sessionId || ''));
     if (!record) throw new SchedulingSessionError('会话不存在或已关闭', { status: 404 });
@@ -1695,12 +1703,15 @@ ${manifest}`;
     }
     const pending = record.pendingPermissions?.get(String(requestId || ''));
     if (!pending) throw new SchedulingSessionError('这条授权请求已处理或已失效', { status: 409 });
-    if (choice !== 'allow' && choice !== 'reject') throw new SchedulingSessionError('答复必须是 allow 或 reject', { status: 400 });
+    if (choice !== 'allow' && choice !== 'always' && choice !== 'reject') throw new SchedulingSessionError('答复必须是 allow、always 或 reject', { status: 400 });
+    if (choice === 'always' && !pending.allowAlwaysOptionId) throw new SchedulingSessionError('这条授权请求没有「始终允许」选项', { status: 400 });
     record.pendingPermissions.delete(pending.id);
     record.updatedAt = this.now().toISOString();
-    const allowed = choice === 'allow' && pending.allowOptionId;
-    this.#auditPermission(record, pending.params, { ...pending.decision, allow: Boolean(allowed), reason: allowed ? '主人在会话内决策卡允许一次' : '主人在会话内决策卡拒绝' }, 'owner');
-    pending.resolve(allowed ? { outcome: 'selected', optionId: pending.allowOptionId }
+    const allowed = (choice === 'allow' && pending.allowOptionId) || (choice === 'always' && pending.allowAlwaysOptionId);
+    const optionId = choice === 'always' ? pending.allowAlwaysOptionId : pending.allowOptionId;
+    const reason = choice === 'always' ? '主人在会话内决策卡始终允许（本会话内同类请求不再询问）' : allowed ? '主人在会话内决策卡允许一次' : '主人在会话内决策卡拒绝';
+    this.#auditPermission(record, pending.params, { ...pending.decision, allow: Boolean(allowed), reason }, 'owner');
+    pending.resolve(allowed ? { outcome: 'selected', optionId }
       : pending.rejectOptionId ? { outcome: 'selected', optionId: pending.rejectOptionId } : { outcome: 'cancelled' });
     this.#persist(record);
     return toPublicSession(record);
