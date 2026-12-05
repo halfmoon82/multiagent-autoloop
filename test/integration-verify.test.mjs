@@ -1,3 +1,4 @@
+import { fixtureProject } from './session-project-fixture.mjs';
 // integration-verify 节点：十一个 wave-0 节点合并后的跨模块组合场景联调（只加测试，不改实现）。
 // 每个用例是一个「组合」，断言消息带上组合名与步骤，失败时能直接读出「哪个组合、哪一步」。
 // 全部走真实 createConsoleServer + 真实 SchedulingSessionManager（假 ACP）+ 假 Hub，
@@ -14,6 +15,7 @@ import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { DagServiceError } from '../src/dag-service.mjs';
+import { dagEventType } from '../src/dag-runtime.mjs';
 import { CardNotifier } from '../src/notifier.mjs';
 import { createConsoleRegistry } from '../mobile/app/www/shell.mjs';
 import { optimisticMessage, settleMessage } from '../mobile/src/features/composer-autogrow/index.mjs';
@@ -81,7 +83,9 @@ function bindDevice(root, name = '测试手机') {
 async function startConsole(t, { sessions, dagService, hubHandler } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'integration-verify-'));
   const rulesFile = path.join(root, 'rules.json');
-  writeFileSync(rulesFile, JSON.stringify({ rules: [], agents: {}, sources: {} }));
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ source: { name: 'fixture' } }));
+  writeFileSync(rulesFile, JSON.stringify({ agents: { fixture: { use: 'console-acp', access: 'edit' } }, sources: { fixture: {} },
+    rules: ['dev', 'review'].map(role => ({ name: role, when: { source: 'fixture', types: [dagEventType(WORKTREE, role)] }, to: 'fixture', emits: { source: 'fixture', types: ['dag.node.advance'] } })) }));
   const hub = await fakeHub(hubHandler || ((req, res) => json(res, { cards: [] })));
   const device = bindDevice(root);
   const server = createConsoleServer({
@@ -169,8 +173,8 @@ test('组合2 上限 6 并发：开满 6 个后第 7 个被拒；经移动端关
   assert.equal(manager.maxSessions, 6, '组合2/步骤0：默认上限 6');
 
   const ids = [];
-  for (let i = 0; i < 6; i += 1) ids.push((await manager.start({ project: `owner/p${i}`, prompt: `任务${i}` })).id);
-  await assert.rejects(manager.start({ project: 'owner/p7', prompt: '超额' }), /最多同时开启 6 个会话/, '组合2/步骤1：第 7 个必须被拒');
+  for (let i = 0; i < 6; i += 1) ids.push((await manager.start({ project: fixtureProject(`owner/p${i}`), prompt: `任务${i}` })).id);
+  await assert.rejects(manager.start({ project: fixtureProject('owner/p7'), prompt: '超额' }), /最多同时开启 6 个会话/, '组合2/步骤1：第 7 个必须被拒');
   const limit = await (await web(ctx.url, '/api/session-limit')).json();
   assert.equal(limit.maxSessions, 6, '组合2/步骤1：只读端点如实暴露上限');
 
@@ -181,7 +185,7 @@ test('组合2 上限 6 并发：开满 6 个后第 7 个被拒；经移动端关
   assert.equal(again.status, 200);
   assert.equal((await again.json()).alreadyClosed, true, '组合2/步骤2：重复关闭幂等');
 
-  const seventh = await manager.start({ project: 'owner/p7', prompt: '腾出名额后再开' });
+  const seventh = await manager.start({ project: fixtureProject('owner/p7'), prompt: '腾出名额后再开' });
   assert.ok(seventh.id, '组合2/步骤3：关闭一个后第 7 个应能开');
 });
 
@@ -223,7 +227,7 @@ test('组合3 乐观上屏 × 打断带文本：先本地上屏，经移动端 m
     hubScheduling: false, cwd: mkdtempSync(path.join(tmpdir(), 'iv-steer-')), adapterPath: '/a.js', spawnFn: () => acp.process, settleMs: 20,
   });
   const ctx = await startConsole(t, { sessions: manager });
-  const started = await manager.start({ project: 'owner/demo', prompt: '首轮任务' });
+  const started = await manager.start({ project: fixtureProject('owner/demo'), prompt: '首轮任务' });
   await waitFor('首轮 prompt 发出', () => acp.prompts.length === 1);
   t.after(async () => { await manager.close(started.id).catch(() => {}); });
 
@@ -322,7 +326,7 @@ test('组合4 设计授权全流程：放行落盘 → 出示执行范围 → �
 
 // ---------- 组合 5：产物列表与网页一致 ----------
 test('组合5 产物列表：移动端会话产物 = 网页同会话产物；全局聚合包含同一批文件；旧文档不混入', async t => {
-  const workspace = mkdtempSync(path.join(tmpdir(), 'iv-artifacts-'));
+  const workspace = fixtureProject('iv-artifacts');
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   mkdirSync(path.join(workspace, 'docs'), { recursive: true });
   writeFileSync(path.join(workspace, '旧文档.md'), '会话前就存在');
@@ -331,7 +335,7 @@ test('组合5 产物列表：移动端会话产物 = 网页同会话产物；全
 
   const acp = makeAcp('art');
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: workspace, adapterPath: '/a.js', spawnFn: () => acp.process, settleMs: 10 });
-  const started = await manager.start({ project: 'owner/demo', prompt: '产出看板' });
+  const started = await manager.start({ project: workspace, prompt: '产出看板' });
   t.after(async () => { await manager.close(started.id).catch(() => {}); });
   // 会话开始之后才产生的产物（mtime 显式拨到未来几秒，避免同毫秒 flaky）。
   const future = new Date(Date.now() + 5000);

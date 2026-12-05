@@ -21,6 +21,7 @@ import {
 import { renderAgentsMd } from '../src/agents-md-template.mjs';
 import { detectStall, replyBody } from '../src/closeout-stall.mjs';
 import { mkNode, setup } from './dag-fakes.mjs';
+import { fixtureProject } from './session-project-fixture.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -67,7 +68,7 @@ const newManager = (t, options) => {
   return manager;
 };
 const startWith = async (manager, options) => {
-  const started = await manager.start(options);
+  const started = await manager.start({ ...options, project: fixtureProject(options.project) });
   await waitFor(() => manager.__fake.requests.some(request => request.method === 'session/prompt'));
   const prompt = manager.__fake.requests.find(request => request.method === 'session/prompt');
   return { started, parts: prompt.params.prompt };
@@ -179,8 +180,9 @@ test('DAG 控制器 prompt()：dev 注 DEV_PROMPT、review 注 REVIEW_PROMPT，�
   const revPonyIdx = reviewPrompt.indexOf(PONYTAIL_REVIEW_PROMPT);
   const revReceiptIdx = reviewPrompt.indexOf('回执（写在最后一条消息的 agent-autoloop 代码块）');
   assert.ok(revReceiptIdx > revPonyIdx, 'REVIEW_PROMPT 应位于回执模板之前');
-  assert.match(reviewPrompt, /"outcome":"accepted"/, 'review accepted 模板不受影响');
-  assert.match(reviewPrompt, /"outcome":"rework"/, 'review rework 模板不受影响');
+  const outcomes = reviewPrompt.split("\n").filter(line => line.startsWith('{"events"'))
+    .map(line => JSON.parse(JSON.parse(line).events[0].detail).outcome);
+  assert.deepEqual(outcomes, ["accepted", "rework"], 'review 模板经真实传输格式解码后保持 accepted/rework');
 });
 
 test('格式兼容：风险尾注置于乔哈里标记之前时，末行标记完整且不触发收口太监误催', () => {

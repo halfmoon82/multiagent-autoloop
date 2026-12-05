@@ -5,7 +5,9 @@ import { createChainCloseoutSweeper } from '../src/chain-closeout.mjs';
 import { readRuleOptions } from '../src/rules.mjs';
 import { startDagControllers } from '../src/dag-runtime.mjs';
 import { createDagStallSweeper } from '../src/dag-stall.mjs';
+import { assertNoRuntimeMaintenance } from '../src/runtime-maintenance.mjs';
 const config = loadConsoleConfig();
+assertNoRuntimeMaintenance(config.root);
 const server = createConsoleServer(config);
 // 新出现的「待我处理」卡片发 macOS 系统通知；AUTOLOOP_NOTIFY=0 可关闭。
 // 仅在 listen 成功后启动：启动失败（如端口占用）时 error 路径要停掉轮询，避免定时器保活导致进程僵死。

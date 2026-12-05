@@ -58,7 +58,7 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
   const newest = out => [...(out?.runs || [])].sort((a, b) => b.run - a.run)[0] || null;
   return {
     async dispatch({ run, slot, worktree, branch, expectedAdvanceId, model, tier, prompt }) {
-      const build = text => JSON.stringify({ runId: run.runId, nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId, model: model ?? null, tier: tier ?? null, prompt: text });
+      const build = text => JSON.stringify({ project: project || run.project, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId, model: model ?? null, tier: tier ?? null, prompt: text });
       let detail = build(prompt);
       if (detail.length > 4000) {
         // 超限不截断：完整提示落盘，事件正文只放读取指引，worker 必须先读该文件（含节点契约与回执模板）。

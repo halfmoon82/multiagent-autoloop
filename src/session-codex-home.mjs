@@ -3,6 +3,7 @@
 // 做法：每次启动会话前重写 <home>/config.toml（不信任残留内容）：强制 approval_policy="on-request"，
 // 只从用户配置白名单继承模型/供应商段；hooks（notify）、MCP、项目信任、沙箱/审批相关项一律不继承。
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -105,15 +106,16 @@ export function prepareSessionCodexHome({ targetDir, userCodexHome = defaultUser
     '',
   ].join('\n');
   // 先写临时文件再原子替换，避免会话读到半截配置
-  const temp = path.join(target, `config.toml.${process.pid}.tmp`);
+  const temp = path.join(target, `config.toml.${randomUUID()}.tmp`);
   writeFileSync(temp, content, { mode: 0o600 });
   renameSync(temp, path.join(target, 'config.toml'));
   // 凭证沿用用户登录态：软链而非复制，避免复制出第二份密钥
   const authSource = path.join(userCodexHome, 'auth.json');
   const authLink = path.join(target, 'auth.json');
   if (existsSync(authSource)) {
-    try { lstatSync(authLink); rmSync(authLink, { force: true }); } catch { /* 不存在 */ }
-    symlinkSync(authSource, authLink);
+    const authTemp = `${authLink}.${randomUUID()}.tmp`;
+    try { symlinkSync(authSource, authTemp); renameSync(authTemp, authLink); }
+    finally { rmSync(authTemp, { force: true }); }
   }
   try { chmodSync(target, 0o700); } catch { /* 非致命 */ }
   return target;

@@ -3,6 +3,7 @@
 // 主人定死的默认值：开发 主 workbuddy 备 claude；审阅 主 claude 备 codex-full。
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { coordAgentId, sourceAgentId, isCoordAgent } from './session-execution.mjs';
 
 export class PolicyError extends Error {}
 
@@ -39,7 +40,7 @@ function validatePair(pair, label) {
   for (const key of ['primary', 'fallback']) {
     if (typeof pair[key] !== 'string' || !pair[key].trim()) throw new PolicyError(`${label}.${key} 要是非空字符串`);
   }
-  if (pair.primary.trim() === pair.fallback.trim()) throw new PolicyError(`${label} 的主/备 Agent 不能相同`);
+  // A single-platform installation explicitly has no alternate; resolveFallback never self-routes.
   return { primary: pair.primary.trim(), fallback: pair.fallback.trim() };
 }
 
@@ -97,9 +98,13 @@ export function effectivePolicy(policy, cwd) {
 /** 给定工作类型与被拦 Agent，算出政策表指定的备选；仅主 Agent 才改派，其余（含备选/第三 Agent）返回 null。 */
 export function resolveFallback(kind, blockedAgent, { policy, cwd } = {}) {
   if (!KINDS.includes(kind)) throw new PolicyError(`未知工作类型：${kind}`);
-  const agent = String(blockedAgent ?? '').trim();
+  const original = String(blockedAgent ?? '').trim();
+  const controlled = isCoordAgent(original);
+  const agent = controlled ? sourceAgentId(original) : original;
   if (!agent) throw new PolicyError('缺少被拦 Agent');
-  const rule = effectivePolicy(policy, cwd)[kind];
+  const selected = effectivePolicy(policy, cwd)[kind];
+  if (sourceAgentId(selected.primary) === sourceAgentId(selected.fallback)) return null;
+  const rule = { primary: sourceAgentId(selected.primary), fallback: controlled ? coordAgentId(sourceAgentId(selected.fallback)) : sourceAgentId(selected.fallback) };
   // 管理后台生成的分档执行者（<平台>-tier-<档>）：按平台判主备，绕到备用平台的同一档。
   const tiered = /^(.+)-tier-(light|standard|heavy)$/.exec(agent);
   if (tiered) return tiered[1] === rule.primary ? `${rule.fallback}-tier-${tiered[2]}` : null;

@@ -27,7 +27,7 @@ const ROOT_FILES = ['README.md', 'LICENSE', 'package.json', 'package-lock.json']
 // mobile/src 是服务端运行时依赖（会话/通知/同步模块），mobile/app/www 是 App 网页资源（/mobile/* 静态服务）：
 // 少了它们，装出来的控制台起不来（v1.6.0 发布包即因此不可全新安装）。android 工程与构建产物不入包。
 const ROOT_DIRS = ['src', 'public', 'scripts', 'examples', 'docs/install', 'mobile/src', 'mobile/app/www'];
-const REQUIRED = ['README.md', 'LICENSE', 'package.json', 'docs/install', 'src', 'public', 'examples', 'mobile/src', 'mobile/app/www'];
+const REQUIRED = ['README.md', 'LICENSE', 'package.json', 'docs/install', 'src', 'public', 'examples', 'mobile/src', 'mobile/app/www', 'docs/install/portable-agent-contract.md'];
 
 // 运行状态与依赖：在包含目录内遇到即排除（不是错误）
 const EXCLUDED_SEGMENTS = new Set(['node_modules', '.git', '.worktrees', 'state', 'work']);

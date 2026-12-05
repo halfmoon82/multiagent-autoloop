@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
@@ -89,7 +89,7 @@ for (const resolvedModel of ['claude-sonnet-5-5', 'claude-sonnet-4-6', null]) {
       claudeModelProbe: async (executable, { cwd }) => {
         probes++;
         assert.equal(executable, '/fixed/claude');
-        assert.equal(cwd, e.p);
+        assert.equal(cwd, realpathSync(e.p));
         return { session: { sdkModels: [{ value: 'sonnet', resolvedModel }] } };
       },
       spawnFn: () => fake.child,

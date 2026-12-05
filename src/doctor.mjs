@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbeAsync, parseTierAgent, readPlatformModels } from './platform-models.mjs';
 import { discoverModelCatalog } from './model-catalog.mjs';
+import { discoverGitProjects } from './projects.mjs';
+import { dagEventType } from './dag-runtime.mjs';
+import { resolveProjectsRoot } from './config.mjs';
 
 export const UPSTREAM_URL = 'https://github.com/KKKKhazix/agent-autoloop';
 export const MIN_NODE_MAJOR = 24;
@@ -116,8 +119,47 @@ function checkSchedulingRoute(home) {
   const matches = rules.rules.filter(rule => rule?.when?.source === source.name && Array.isArray(rule.when.types)
     && rule.when.types.some(type => typeof type === 'string' && (type === '*' || type === 'scheduling.message'
       || (type.endsWith('.*') && 'scheduling.message'.startsWith(type.slice(0, -1))))));
-  return matches.length ? pass(id, `存在 ${matches.length} 条接收调度消息的规则；实际派发及项目目录需另行核验`)
+  return matches.length === 1 && rules.agents?.[matches[0].to] ? pass(id, '存在唯一有效调度消息接收规则；实际派发及项目目录需另行核验')
+    : matches.length ? fail(id, `调度消息匹配 ${matches.length} 条规则或执行者未登记`, '按接线迁移教程消除交叉订阅并登记执行者，不自动删除用户规则')
     : fail(id, '没有接收调度会话消息的规则，消息不会派发', '配置调度消息接收规则并核实执行者及项目工作目录');
+}
+
+function checkWorkerCapacity(home) {
+  const capacity = home && readJson(path.join(home, 'config.json')).value?.worker?.capacity;
+  return Number.isSafeInteger(capacity) && capacity > 0
+    ? pass('worker-capacity', `已持久化 worker.capacity = ${capacity}；这是 worker 总容量，不是单会话并发轮次；在线采用值仍须验证`)
+    : fail('worker-capacity', 'worker.capacity 未显式配置或不是正安全整数', '运行接线迁移预览与应用：缺省写入 4，保留已有显式有效值；不要用规则 parallel 代替 worker 容量');
+}
+
+function checkDagRoutes(home) {
+  const id = 'dag-routes';
+  const config = home && readJson(path.join(home, 'config.json')).value;
+  const raw = home && readJson(path.join(home, 'rules.json')).value;
+  if (!config || !Array.isArray(raw?.rules)) return skip(id, '运行配置或规则不可用，无法核验 DAG 接收者');
+  const roots = [...(Array.isArray(config.projectRoots) ? config.projectRoots : []),
+    ...(process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/), resolveProjectsRoot(config.projectsRoot)].filter(value => typeof value === 'string' && value.trim());
+  const all = discoverGitProjects({ roots, rules: raw.rules, exclude: [home] });
+  if (!all.length) return pass(id, '尚无已发现项目；项目接入后必须补齐开发和独立审阅接收规则再创建 DAG');
+  const enabled = readJson(path.join(home, 'platform-models.json')).value?.enabled === true;
+  const source = config.source?.name;
+  const problems = [];
+  const seen = new Map();
+  for (const project of all) for (const role of ['dev', 'review']) {
+    for (const suffix of ['', ...(enabled ? (role === 'review' ? ['.standard', '.heavy'] : ['.light', '.standard', '.heavy']) : [])]) {
+      const type = dagEventType(project.path, role + suffix);
+      if (seen.has(type) && seen.get(type) !== project.path) problems.push(`${type} 被不同项目共用`);
+      seen.set(type, project.path);
+      const matches = raw.rules.filter(rule => rule.when?.source === source && Array.isArray(rule.when.types)
+        && rule.when.types.some(pattern => typeof pattern === 'string' && (pattern === type || pattern === '*'
+          || (pattern.endsWith('.*') && type.startsWith(pattern.slice(0, -1))))));
+      if (matches.length !== 1) problems.push(`${type} 匹配 ${matches.length} 个接收者`);
+      else if (!raw.agents?.[matches[0].to]) problems.push(`${type} 执行者未登记`);
+      else if (role === 'dev' && raw.agents[matches[0].to].access === 'read') problems.push(`${type} 开发执行者只读`);
+      else if (matches[0].emits?.source !== source || !matches[0].emits?.types?.includes('dag.node.advance')) problems.push(`${type} 缺少 dag.node.advance 回执出口`);
+    }
+  }
+  return problems.length ? fail(id, problems.slice(0, 12).join('；'), '按会话接线教程预览迁移；补齐项目 dev/review 与已启用档位，解决通配交叉订阅后重跑，不重复创建 DAG')
+    : pass(id, `${all.length} 个项目的开发、独立审阅${enabled ? '及三档' : ''}事件均有唯一已登记接收者；在线暂停/worker 与真实权限续接仍须另验`);
 }
 
 // 与管理后台共用 platform-probe 的实证探查（#501）：先取模型清单再探查，ACP 的「握手 + 模型清单」证据才算完整。
@@ -280,7 +322,7 @@ export async function runDoctor(options = {}) {
     checkRules(home),
   ];
   if (phase === 'local') {
-    checks.push(checkSchedulingRoute(home), ...await checkSelectedPlatforms(home, options), ...checkProjectRoots(home, options));
+    checks.push(checkSchedulingRoute(home), checkWorkerCapacity(home), checkDagRoutes(home), ...await checkSelectedPlatforms(home, options), ...checkProjectRoots(home, options));
   } else {
     checks.push(...await publicChecks({
       home, fetchImpl,

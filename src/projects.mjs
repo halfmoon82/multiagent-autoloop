@@ -23,6 +23,24 @@ function linkedWorktreeMain(dir) {
 }
 const inside = (dir, root) => dir === root || dir.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
+// Callers own project registration; resolve its current workspace without any fallback.
+export function resolveProjectWorkspace(project) {
+  try {
+    if (typeof project !== 'string' || !path.isAbsolute(project) || /[\x00-\x1f\x7f]/.test(project)) throw new Error('需要项目的绝对路径');
+    const cwd = realpathSync.native(project);
+    if (!statSync(cwd).isDirectory()) throw new Error('项目路径不是目录');
+    const marker = path.join(cwd, '.git');
+    const stat = statSync(marker);
+    if (!stat.isDirectory()) {
+      const match = stat.isFile() && readFileSync(marker, 'utf8').match(/^gitdir: ([^\r\n]+)\r?\n?$/);
+      if (!match || !statSync(path.resolve(cwd, match[1])).isDirectory()) throw new Error('Git 工作区标记无效');
+    }
+    return cwd;
+  } catch (error) {
+    throw new Error(`项目工作区不可用（${String(project)}）：${error.message}`);
+  }
+}
+
 // 全局一级项目筛选的「全部」哨兵（Spec §8.2）：不是任何真实项目，表示不过滤。
 // 与 mobile/src/features/project-filter 的视图模型共用同一常量值，由测试守门一致性。
 export const ALL_PROJECTS_ID = '全部';

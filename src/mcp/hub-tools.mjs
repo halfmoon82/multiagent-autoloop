@@ -115,7 +115,8 @@ const NAME_PROPERTY = {
 // read_console_doc：按白名单相对路径读取控制台仓库文档（AGENTS.md / README.md / docs/*.md）。
 // 会话提示词不再内联契约与架构全文，由本工具按需获取；白名单 + 根目录锚定防任意文件读取。
 const DOC_MAX_BYTES = 16 * 1024;
-const DOC_PATH_PATTERN = /^(?:AGENTS\.md|README\.md|docs\/[A-Za-z0-9._-]+\.md)$/;
+const DOC_FILE_MAX_BYTES = 1024 * 1024;
+const DOC_PATH_PATTERN = /^(?:AGENTS\.md|README\.md|docs\/[A-Za-z0-9._-]+\.md|docs\/install\/portable-agent-contract\.md)$/;
 
 export function resolveConsoleDoc(root, relPath) {
   const rel = String(relPath ?? '').trim().replace(/^\.\//, '');
@@ -127,6 +128,20 @@ export function resolveConsoleDoc(root, relPath) {
   if (!rel || path.isAbsolute(String(relPath ?? '')) || rel.split('/').includes('..') || !DOC_PATH_PATTERN.test(rel)) throw invalid();
   const abs = path.resolve(root, rel);
   if (abs !== root && !abs.startsWith(root + path.sep)) throw invalid();
+  const components = rel.split('/');
+  for (let i = 1; i < components.length; i++) {
+    let parent;
+    try { parent = lstatSync(path.join(root, ...components.slice(0, i))); } catch {
+      const error = new Error(`文档不存在：${rel}`);
+      error.code = -32602;
+      throw error;
+    }
+    if (!parent.isDirectory() || parent.isSymbolicLink()) {
+      const error = new Error(`文档父路径不是普通目录或是符号链接：${rel}`);
+      error.code = -32602;
+      throw error;
+    }
+  }
   let stat;
   try { stat = lstatSync(abs); } catch {
     const error = new Error(`文档不存在：${rel}`);
@@ -134,8 +149,8 @@ export function resolveConsoleDoc(root, relPath) {
     throw error;
   }
   // lstat 不跟随符号链接：链接文件 isFile() 为 false，拒绝仓库外借链读取。
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > DOC_MAX_BYTES) {
-    const error = new Error(`文档不存在、不是普通文件或超过上限（${DOC_MAX_BYTES} 字节）：${rel}`);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > DOC_FILE_MAX_BYTES) {
+    const error = new Error(`文档不是普通文件或超过上限（${DOC_FILE_MAX_BYTES} 字节）：${rel}`);
     error.code = -32602;
     throw error;
   }
@@ -143,9 +158,18 @@ export function resolveConsoleDoc(root, relPath) {
 }
 
 async function readConsoleDoc(args) {
-  const { absPath, rel } = resolveConsoleDoc(REPOSITORY_ROOT, args?.path);
-  const text = readFileSync(absPath, 'utf8');
-  return { doc: rel, bytes: Buffer.byteLength(text), content: text };
+  const requested = args?.path;
+  const { absPath, rel } = resolveConsoleDoc(REPOSITORY_ROOT, requested);
+  const data = readFileSync(absPath);
+  const offset = args?.offset ?? 0;
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > data.length || (offset < data.length && (data[offset] & 0xc0) === 0x80)) {
+    const error = new Error('offset 必须是文档内 UTF-8 字符边界的字节偏移');
+    error.code = -32602;
+    throw error;
+  }
+  let end = Math.min(offset + DOC_MAX_BYTES, data.length);
+  while (end < data.length && (data[end] & 0xc0) === 0x80) end--;
+  return { doc: rel, bytes: data.length, content: data.subarray(offset, end).toString('utf8'), nextOffset: end < data.length ? end : null };
 }
 
 const WRITE_TOOL_NAMES = ['resume_rule', 'pause_rule', 'run_rule'];
@@ -241,7 +265,7 @@ export const TOOLS = [
     description: '按白名单相对路径读取调度控制台文档全文（AGENTS.md、README.md、docs/*.md），用于按需获取调度契约/架构细节，代替在会话提示词里内联全文。只读。',
     inputSchema: {
       type: 'object',
-      properties: { path: { type: 'string', description: '必填。文档相对路径，如 docs/scheduling-contract.md。' } },
+      properties: { path: { type: 'string', description: '必填。文档相对路径，如 docs/scheduling-contract.md。' }, offset: { type: 'integer', minimum: 0, description: '字节偏移；继续读取时使用上页 nextOffset。' } },
       required: ['path'],
       additionalProperties: false,
     },

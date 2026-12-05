@@ -2,16 +2,21 @@
 // 唯一写入口 applyPlatformModels：在状态锁内原子改 rules.json（生成「平台×档位」执行者与分档规则）、
 // detour-policy.json（开发/审阅/调度主备，频限绕行共用）与 platform-models.json（开关、三档模型、会话设置）。
 // 不认识具体模型的好坏：成本排序与底线在 dag-tier.mjs；这里只把人选定的模型落到中台可执行的配置。
-import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { defaultModelOf, resolveSessionExecution, buildCoordExecutors, coordAgentId, sourceAgentId, isCoordAgent, withoutModelArguments } from './session-execution.mjs';
+import { fileURLToPath } from 'node:url';
 import { probeAcp } from './acp-probe.mjs';
 import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
-import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, resolveExecutable, codexHasCustomProvider } from './platform-probe.mjs';
+import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider } from './platform-probe.mjs';
 import { readDetours, updateDetoursUnlocked, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
+import { effectivePolicy } from './detour-policy.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
+import { consoleAcpPluginPath, workerPluginSource } from './console-acp-plugin.mjs';
+import { nativeFullAccessCapability } from './session-full-access.mjs';
 
 export class PlatformModelsError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 
@@ -22,6 +27,13 @@ const SESSION_KINDS = ['design', 'normal'];
 const TIER_RE = /^(.+)-tier-(light|standard|heavy)$/;
 const MODEL_RE = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
 const GENERATED_RULE = /·(light|standard|heavy)$/;
+const isLegacyGeneratedTierRule = rule => {
+  const tier = parseTierAgent(rule?.to)?.tier;
+  const types = rule?.when?.types;
+  return Boolean(tier && rule.name?.endsWith(`-${tier}`) && Array.isArray(types) && types.length === 1
+    && new RegExp(`^dag\\..+\\.(dev|review)\\.${tier}$`).test(types[0]));
+};
+const consoleWorkerScript = fileURLToPath(new URL('../scripts/console-acp-worker.mjs', import.meta.url));
 // 需要写权限的工作：开发与调度会话不能落到只读执行者上（审阅可以只读）。
 const WRITE_ROLES = new Set(['dev', 'coord']);
 // 会话能直接开的平台：Codex（内置 Codex ACP 适配器，带只读/工作区写沙箱）、Claude Code（claude-agent-acp）、
@@ -29,6 +41,7 @@ const WRITE_ROLES = new Set(['dev', 'coord']);
 // 设计会话固定 plan 模式、普通会话 default 模式，所有越出预授权范围的请求都出会话内决策卡由主人裁定。
 const SESSION_USES = new Set(['codex', 'claude', 'acp', 'console-acp']);
 const isAcp = agent => agent.use === 'acp' || agent.use === 'console-acp';
+const isAntigravity = agent => Array.isArray(agent?.command) && path.basename(agent.command[0] || '') === 'agy';
 
 export const tierAgentId = (platform, tier) => `${platform}-tier-${tier}`;
 export function parseTierAgent(id) {
@@ -50,35 +63,7 @@ export const defaultCatalog = {
   acp: cachedModelCatalog,
 };
 
-export function defaultModelOf(agent) {
-  let configModel = null;
-  if (Array.isArray(agent.command)) {
-    for (let i = 1; i < agent.command.length; i++) {
-      const arg = agent.command[i];
-      if ((arg === '--model' || arg === '-m') && agent.command[i + 1]) return agent.command[i + 1];
-      const explicit = /^(?:--model|-m)=(.+)$/.exec(arg);
-      if (explicit) return explicit[1];
-      if (agent.use !== 'codex') continue;
-      const override = arg === '-c' || arg === '--config' ? agent.command[++i] : /^(?:--config|-c)=(.*)$/.exec(arg)?.[1];
-      const match = /^\s*model\s*=\s*(.+?)\s*$/.exec(override || '');
-      if (!match) continue;
-      // Codex accepts TOML strings, falling back to the raw value; later -c entries win.
-      const value = match[1];
-      try { configModel = JSON.parse(value); }
-      catch { configModel = value.startsWith("'") && value.endsWith("'") ? value.slice(1, -1) : value; }
-    }
-  }
-  if (configModel !== null) return configModel;
-  if (agent.model) return agent.model;
-  if (agent.use === 'codex') {
-    try { return readFileSync(path.join(home(), '.codex', 'config.toml'), 'utf8').match(/^model\s*=\s*"([^"]+)"/m)?.[1] ?? null; } catch { return null; }
-  }
-  if (isAcp(agent)) {
-    const settings = readJson(path.join(home(), '.codebuddy', 'settings.json'));
-    return typeof settings?.model === 'string' ? settings.model : null;
-  }
-  return null;
-}
+export { defaultModelOf } from './session-execution.mjs';
 
 // 平台 = 宿主程序（Codex、Claude Code、某个 ACP 程序如 WorkBuddy…），不是执行者：
 // 同一程序上的多个执行者（如 codex、codex-full、项目专用的 liuxue-heal）合并为一个平台。
@@ -101,13 +86,13 @@ export { codexHasCustomProvider };
 export const defaultProbe = agent => probePlatformSync(agent);
 export const defaultProbeAsync = (agent, options = {}) => probePlatform(agent, options);
 
-async function asyncPlatformProbe(raw, { includeAntigravity = true, env = process.env } = {}) {
+async function asyncPlatformProbe(raw, { includeAntigravity = true, env = process.env, probePlatform = defaultProbeAsync } = {}) {
   const keyOf = agent => JSON.stringify([agent.use, agent.program, agent.command]);
-  const agents = new Map(Object.entries(raw.agents || {}).filter(([id, agent]) => !parseTierAgent(id) && !NON_AI_USES.has(agent.use)).map(([, agent]) => [keyOf(agent), agent]));
-  const worker = Object.entries(raw.agents || {}).find(([id, agent]) => agent.worker && !parseTierAgent(id) && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.[1]?.worker;
+  const agents = new Map(Object.entries(raw.agents || {}).filter(([id, agent]) => !parseTierAgent(id) && !isCoordAgent(id) && !NON_AI_USES.has(agent.use)).map(([, agent]) => [keyOf(agent), agent]));
+  const worker = Object.entries(raw.agents || {}).find(([id, agent]) => agent.worker && !parseTierAgent(id) && !isCoordAgent(id) && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.[1]?.worker;
   const virtual = includeAntigravity ? antigravityAgent({ worker, env }) : null;
   if (virtual && ![...agents.values()].some(agent => isAcp(agent) && JSON.stringify(agent.command) === JSON.stringify(virtual.command))) agents.set(keyOf(virtual), virtual);
-  const results = new Map(await Promise.all([...agents].map(async ([key, agent]) => [key, await defaultProbeAsync(agent, { env })])));
+  const results = new Map(await Promise.all([...agents].map(async ([key, agent]) => [key, await probePlatform(agent, { env })])));
   return agent => results.get(keyOf(agent)) || {};
 }
 export async function readPlatformModelsAsync(config, options = {}) {
@@ -135,7 +120,7 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
   if (virtual && !Object.values(sourceAgents).some(agent => isAcp(agent) && agent.command?.[0] === virtual.command[0] && agent.command?.[1] === 'acp')) agents.antigravity = virtual;
   const groups = new Map();
   for (const [id, agent] of Object.entries(agents)) {
-    if (!agent || !agent.use || NON_AI_USES.has(agent.use) || parseTierAgent(id)) continue;
+    if (!agent || !agent.use || NON_AI_USES.has(agent.use) || parseTierAgent(id) || isCoordAgent(id)) continue;
     const key = hostKey(agent);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push([id, agent]);
@@ -189,6 +174,8 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
 }
 
 const fullAccessCapabilityFor = (agent, probeResult) => {
+  const native = nativeFullAccessCapability(agent, probeResult);
+  if (native) return native;
   if (!isAcp(agent) || path.basename(agent.command?.[0] || '') !== 'agy') return null;
   const mode = (probeResult?.acpModes || []).find(item => item.configId === 'mode' && item.values?.includes('accept-edits'));
   return mode ? { configId: mode.configId, modeId: 'accept-edits' } : null;
@@ -240,11 +227,20 @@ const FALLBACK_ROLES = { dev: { primary: 'workbuddy', fallback: 'claude' }, revi
 function currentRoles(config, policy) {
   const effective = policy?.defaults || {};
   const doc = readPolicyDoc(config);
-  return Object.fromEntries(ROLES.map(role => [role, effective[role] || doc.defaults?.[role] || FALLBACK_ROLES[role]]));
+  return Object.fromEntries(ROLES.map(role => {
+    const pair = effective[role] || doc.defaults?.[role] || FALLBACK_ROLES[role];
+    return [role, Object.fromEntries(Object.entries(pair).map(([key, id]) => [key, sourceAgentId(id)]))];
+  }));
 }
 // 模板执行者偏好：当前工作分配在用的执行者优先（与契约文档一致，也防旧版按执行者保存的设置把项目专用执行者顶成模板），
 // 其次已保存设置里的平台 id（工作分配不涉及该程序时保持保存前后稳定）。
 const preferredIds = (saved, roles) => [...ROLES.flatMap(role => [roles[role]?.primary, roles[role]?.fallback]), ...Object.keys(saved?.platforms || {})].filter(Boolean);
+
+export function canonicalPlatformId(config, raw, agent) {
+  const platforms = discoverPlatforms(raw, { catalog: {}, probe: () => ({}), includeAntigravity: false,
+    preferred: preferredIds(loadSettings(config), currentRoles(config)) });
+  return platforms.find(platform => hostKey(raw.agents[platform.id]) === hostKey(agent))?.id;
+}
 // 工作分配里记的是执行者 id；页面按平台展示，把同一程序上的执行者映射到该平台 id。
 function rolesByPlatform(raw, platforms, roles) {
   const toPlatform = id => {
@@ -333,7 +329,7 @@ function validate(input, platforms) {
     const pair = input.roles?.[role];
     const primary = String(pair?.primary ?? '').trim(); const fallback = String(pair?.fallback ?? '').trim();
     if (!known.has(primary) || !known.has(fallback)) throw new PlatformModelsError(`${role} 的主/备平台必须是已登记的平台`);
-    if (primary === fallback) throw new PlatformModelsError(`${role} 的主平台和备用平台不能相同`);
+    if (primary === fallback && platforms.filter(p => !WRITE_ROLES.has(role) || p.access !== 'read').length > 1) throw new PlatformModelsError(`${role} 的主平台和备用平台不能相同`);
     for (const id of [primary, fallback]) {
       if (WRITE_ROLES.has(role) && known.get(id).access === 'read') throw new PlatformModelsError(`${known.get(id).name} 是只读执行者，不能承担${role === 'dev' ? '开发' : '调度会话'}`);
     }
@@ -357,30 +353,77 @@ function validate(input, platforms) {
 // ---- rules.json 生成 ----
 function tierAgent(base, tier, model) {
   const agent = { ...base, name: `${base.name || 'agent'}·${tier}` };
+  if (Array.isArray(base.command)) agent.command = withoutModelArguments(base.command, base.use);
   if (isAcp(base) && Array.isArray(base.command)) {
-    const command = [];
-    for (let i = 0; i < base.command.length; i++) {
-      if (base.command[i] === '--model' || base.command[i] === '-m') { i++; continue; }
-      if (/^(--model|-m)=/.test(base.command[i])) continue;
-      command.push(base.command[i]);
+    agent.command = [...agent.command, '--model', model];
+    if (isAntigravity(base)) {
+      agent.use = 'console-acp';
+      agent.model = model;
     }
-    agent.command = [...command, '--model', model];
-    delete agent.model;
+    else delete agent.model;
   } else agent.model = model;
   return agent;
 }
 
-function buildRules(raw, settings, { dagProjects }) {
+function ensureConsoleAcpPlugin(config, env) {
+  const file = consoleAcpPluginPath(config.root);
+  const port = Number(config.port) || Number(env.AUTOLOOP_CONSOLE_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PlatformModelsError('无法确定本机控制台监听端口，未启用 Antigravity 任务桥接', 500);
+  const source = workerPluginSource({ node: process.execPath, script: consoleWorkerScript, consoleUrl: `http://127.0.0.1:${port}` });
+  if (existsSync(file) && readFileSync(file, 'utf8') === source) return false;
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const draft = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(draft, source, { mode: 0o600 });
+    chmodSync(draft, 0o600);
+    renameSync(draft, file);
+  } finally { try { unlinkSync(draft); } catch {} }
+  return true;
+}
+
+export function refreshConsoleAcpPlugin(config, { env = process.env } = {}) {
+  if (typeof config?.root !== 'string' || !config.root) return false;
+  const settings = loadSettings(config);
+  if (settings?.enabled !== true || !settings.platforms?.antigravity) return false;
+  return ensureConsoleAcpPlugin(config, env);
+}
+
+export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], roleOverrides = {} } = {}) {
   const next = JSON.parse(JSON.stringify(raw));
   for (const id of Object.keys(next.agents)) if (parseTierAgent(id)) delete next.agents[id];
-  next.rules = next.rules.filter(rule => !(GENERATED_RULE.test(rule.name) && parseTierAgent(rule.to)));
+  next.rules = next.rules.filter(rule => !(parseTierAgent(rule.to) && (GENERATED_RULE.test(rule.name) || isLegacyGeneratedTierRule(rule))));
   const coordRules = next.rules.filter(rule => rule.when?.types?.includes('scheduling.message'));
   if (!settings.enabled) {
-    for (const rule of coordRules) { const parsed = parseTierAgent(rule.to); if (parsed) rule.to = parsed.platform; }
-    return next;
+    for (const rule of coordRules) { const parsed = parseTierAgent(sourceAgentId(rule.to)); if (parsed) rule.to = parsed.platform; }
   }
-  for (const [platform, tiers] of Object.entries(settings.platforms)) {
+  for (const [platform, tiers] of Object.entries(settings.enabled ? settings.platforms : {})) {
     for (const tier of TIERS) next.agents[tierAgentId(platform, tier)] = tierAgent(raw.agents[platform], tier, tiers[tier]);
+  }
+  const source = coordRules[0]?.when?.source || (Object.keys(raw.sources || {}).length === 1 ? Object.keys(raw.sources)[0] : null);
+  const matches = (rule, type) => rule.when?.source === source && rule.when.types?.some(pattern => pattern === '*' || pattern === type || (pattern.endsWith('.*') && type.startsWith(pattern.slice(0, -1))));
+  const dagRules = [];
+  const projectRoles = project => effectivePolicy({ defaults: settings.roles, projects: roleOverrides }, project);
+  const selectedRoles = new Map();
+  const projectTypes = new Map();
+  for (const project of new Set(dagProjects)) for (const role of ['dev', 'review']) {
+    if (!source) throw new PlatformModelsError('缺少调度事件来源，无法接入项目 DAG');
+    const type = dagEventType(project, role);
+    if (projectTypes.has(type)) continue; // 同名 checkout 共用既有事件路由，由受控 worker 核对实际项目。
+    projectTypes.set(type, project);
+    const receivers = next.rules.filter(rule => matches(rule, type));
+    if (receivers.length > 1 || (receivers.length && (receivers[0].when.types.length !== 1 || receivers[0].when.types[0] !== type))) throw new PlatformModelsError(`${type} 接收订阅冲突，请先修复项目路由`);
+    let base = receivers[0];
+    if (!base) {
+      const name = `DAG·${path.basename(project)}·${role}`;
+      if (next.rules.some(rule => rule.name === name)) throw new PlatformModelsError(`${name} 规则名称冲突`);
+      base = { name, when: { source, types: [type] }, to: settings.roles[role].primary, cwd: project, prompt: '完整读取事件 detail 中的任务与 worktree；在控制器分配的独立工作区执行，不回退共享 checkout；跨区写入由控制台允许卡处理。', parallel: 4, resume: false };
+      next.rules.push(base);
+    }
+    base.to = sourceAgentId(projectRoles(project)[role].primary);
+    selectedRoles.set(base.name, base.to);
+    if (base.emits && (base.emits.source !== source || !Array.isArray(base.emits.types))) throw new PlatformModelsError(`${type} 回执出口来源冲突`);
+    base.emits = { source, types: [...new Set([...(base.emits?.types || []), 'dag.node.advance'])] };
+    dagRules.push(base);
   }
   // 分档事件类型与派发方同一函数计算（含 64 字符截短），保证「生成的规则」=「派发的事件」。
   const generated = [];
@@ -393,19 +436,58 @@ function buildRules(raw, settings, { dagProjects }) {
       for (const rule of next.rules) {
         const types = rule.when?.types || [];
         if (types.length !== 1 || types[0] !== baseType || GENERATED_RULE.test(rule.name)) continue;
-        for (const tier of TIERS) {
+        for (const tier of settings.enabled ? TIERS : []) {
           if (role === 'review' && tier === 'light') continue; // 审阅底线 ≥ standard，便宜档审阅永不派发
           const name = `${rule.name}·${tier}`;
           if (generatedNames.has(name)) continue;
           generatedNames.add(name);
-          generated.push({ ...JSON.parse(JSON.stringify(rule)), name, when: { ...rule.when, types: [dagEventType(project, `${role}.${tier}`)] }, to: tierAgentId(settings.roles[role].primary, tier) });
+          const type = dagEventType(project, `${role}.${tier}`);
+          if (next.rules.some(candidate => matches(candidate, type))) throw new PlatformModelsError(`${type} 接收订阅冲突，请先修复分档路由`);
+          generated.push({ ...JSON.parse(JSON.stringify(rule)), name, when: { ...rule.when, types: [type] }, to: tierAgentId(selectedRoles.get(rule.name) || sourceAgentId(projectRoles(project)[role].primary), tier) });
         }
       }
     }
   }
   next.rules.push(...generated);
-  for (const rule of coordRules) rule.to = tierAgentId(settings.roles.coord.primary, settings.sessions.coord.tier);
-  return next;
+  const overridePairs = Object.values(roleOverrides).flatMap(section => ROLES.flatMap(role => section[role] ? [section[role]] : []));
+  // Unconfigured project reviewers retain their registered model and read adapter at every review tier.
+  if (settings.enabled) for (const pair of [settings.roles.review, ...Object.values(roleOverrides).map(section => section.review).filter(Boolean)]) {
+    for (const id of [pair.primary, pair.fallback].map(sourceAgentId)) if (next.agents[id]?.access === 'read' && !settings.platforms[id]) {
+      for (const tier of ['standard', 'heavy']) next.agents[tierAgentId(id, tier)] = { ...next.agents[id] };
+    }
+  }
+  const writableRoles = [settings.roles.dev, settings.roles.review, ...overridePairs].flatMap(pair => [pair.primary, pair.fallback]).map(sourceAgentId).filter(id => next.agents[id]?.access !== 'read');
+  const controlled = buildCoordExecutors(next, settings, { coordPairs: [...coordPairs, ...writableRoles.map(id => ({ primary: id, fallback: id }))] });
+  for (const rule of controlled.rules) if (dagRules.some(base => rule.name === base.name || (GENERATED_RULE.test(rule.name) && rule.name.startsWith(base.name + '·')))) {
+    // A deliberately read-only reviewer retains its read adapter; never widen it just to materialize a bridge.
+    if (controlled.agents[rule.to]?.access !== 'read') rule.to = coordAgentId(rule.to);
+  }
+  return controlled;
+}
+
+// Explicit project onboarding write path; GET discovery stays read-only. Uses saved choices without probing or changing models.
+export async function ensureProjectDagRoutes(config, project, { check } = {}) {
+  if (!config.root || !config.rulesFile || !existsSync(settingsPath(config))) return { changed: false, skipped: 'platform-settings-missing' };
+  if (typeof check !== 'function') throw new PlatformModelsError('缺少中台配置校验', 500);
+  return withStateLockAsync(config, async () => {
+    const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+    const settings = JSON.parse(readFileSync(settingsPath(config), 'utf8'));
+    const policy = readPolicyDoc(config);
+    const coordPairs = Object.values(policy.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
+    const projects = [...new Set([project, ...raw.rules.filter(rule => rule.when?.types?.some(type => type === dagEventType(rule.cwd, 'dev') || type === dagEventType(rule.cwd, 'review'))).map(rule => rule.cwd)])];
+    const routeNames = new Set(raw.rules.filter(rule => projects.some(cwd => rule.when?.types?.some(type => ['dev', 'review'].some(role => type === dagEventType(cwd, role) || TIERS.some(tier => type === dagEventType(cwd, `${role}.${tier}`)))))).map(rule => rule.name));
+    if (readDetours(config).some(item => item.status === 'detoured' && item.rules.some(rule => routeNames.has(rule.name)))) throw new PlatformModelsError('项目 DAG 路由有进行中的频限绕行，恢复后再接入', 409);
+    const next = buildRules(raw, settings, { dagProjects: projects, coordPairs, roleOverrides: policy.projects });
+    if (JSON.stringify(raw) === JSON.stringify(next)) return { changed: false };
+    const draft = `${config.rulesFile}.project-${process.pid}-${Date.now()}.json`;
+    try {
+      writeFileSync(draft, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+      await check(config, draft);
+      copyFileSync(config.rulesFile, `${config.rulesFile}.bak-${Date.now()}-project-wiring`);
+      renameSync(draft, config.rulesFile);
+      return { changed: true };
+    } finally { try { unlinkSync(draft); } catch {} }
+  });
 }
 
 // 进行中绕行与再生成规则的对账：绕行针对的是「被拦执行者当时的模型」。本次保存换掉该模型
@@ -452,35 +534,44 @@ function atomicWrite(file, data) {
 }
 const stamp = now => now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, '').replace('T', '-');
 
-export async function applyPlatformModels(config, input, { check, catalog = defaultCatalog, dagProjects = [], fullAccessCapability = fullAccessCapabilityFor, env = process.env, now = () => new Date() } = {}) {
+export async function applyPlatformModels(config, input, { check, catalog = defaultCatalog, dagProjects = [], fullAccessCapability = fullAccessCapabilityFor, env = process.env, now = () => new Date(), probePlatform = defaultProbeAsync } = {}) {
   if (typeof check !== 'function') throw new PlatformModelsError('缺少中台配置校验', 500);
   try {
     return await withStateLockAsync(config, async () => {
       const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
       // 与读取接口同一偏好算平台 id（已保存设置 → 当前工作分配），页面提交的 id 才对得上。
-      const probe = await asyncPlatformProbe(raw, { env });
+      const probe = await asyncPlatformProbe(raw, { env, probePlatform });
       const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe, fullAccessCapability });
       const settings = validate(input, platforms);
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
+
       const nextRaw = { ...raw, agents: { ...(raw.agents || {}) } };
       if (!nextRaw.agents.antigravity && (settings.sessions.design.platform === 'antigravity' || settings.sessions.normal.platform === 'antigravity' || Object.hasOwn(settings.fullAccessByPlatform, 'antigravity') || Object.hasOwn(settings.platforms, 'antigravity') || Object.values(settings.roles).some(pair => pair.primary === 'antigravity' || pair.fallback === 'antigravity'))) {
         const worker = Object.values(nextRaw.agents).find(agent => agent.worker && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.worker;
         const virtual = antigravityAgent({ worker, env });
         if (virtual) nextRaw.agents.antigravity = virtual;
       }
-      const next = buildRules(nextRaw, settings, { dagProjects });
+      const policyDoc = readPolicyDoc(config);
+      const coordPairs = Object.values(policyDoc.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
+      const next = buildRules(nextRaw, settings, { dagProjects, coordPairs, roleOverrides: policyDoc.projects });
       const at = now();
       const detours = readDetours(config);
       const detoursBefore = JSON.parse(JSON.stringify(detours));
       const reconciled = reconcileDetours(detours, { raw, next, coordNames, at: at.toISOString() });
-      const policyDoc = readPolicyDoc(config);
-      const nextPolicy = { ...policyDoc, defaults: { ...(policyDoc.defaults || {}), ...settings.roles } };
+      const controlledPair = pair => Object.fromEntries(Object.entries(pair).map(([key, id]) => {
+        const source = sourceAgentId(id); const bridge = coordAgentId(source);
+        return [key, next.agents[bridge] ? bridge : source];
+      }));
+      const nextPolicy = { ...policyDoc, defaults: { ...(policyDoc.defaults || {}), ...Object.fromEntries(Object.entries(settings.roles).map(([role, pair]) => [role, controlledPair(pair)])) },
+        ...(policyDoc.projects ? { projects: Object.fromEntries(Object.entries(policyDoc.projects).map(([project, section]) => [project,
+          Object.fromEntries(Object.entries(section).map(([role, pair]) => [role, controlledPair(pair)]))])) } : {}) };
       const backup = `rules.json.bak-${stamp(at)}-platform-models`;
       const directory = path.dirname(config.rulesFile);
       const draft = path.join(directory, `.console-pm-${process.pid}-${Date.now()}.json`);
       try {
         writeFileSync(draft, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
         await check(config, draft);
+        if (settings.enabled && settings.platforms.antigravity) ensureConsoleAcpPlugin(config, env);
         copyFileSync(config.rulesFile, path.join(directory, backup));
         renameSync(draft, config.rulesFile);
       } finally { try { unlinkSync(draft); } catch {} }
@@ -515,10 +606,10 @@ export async function sessionLaunch(config, kind, platformId = null, { env = pro
   const agent = raw.agents?.[id];
   if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') return null;
   const tier = item?.tier && TIERS.includes(item.tier) ? item.tier : 'light';
-  const model = saved?.platforms?.[id]?.[tier] || (agent.use === 'console-acp' ? defaultModelOf(agent) : platformId ? null : undefined);
+  const model = (saved?.enabled === true ? saved.platforms?.[id]?.[tier] : null) || (agent.use === 'console-acp' || platformId ? defaultModelOf(agent) : undefined);
   if (model === undefined) return null;
   let fullAccess = { supported: false, enabled: false, modeId: null, configId: null };
-  if (isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy') {
+  if (['codex', 'claude'].includes(agent.use) || (isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy')) {
     const capability = await probe(agent, { env });
     const mode = fullAccessCapability(agent, capability);
     if (mode) fullAccess = { supported: true, enabled: saved?.fullAccessByPlatform?.[id] !== false, ...mode };
@@ -528,19 +619,7 @@ export async function sessionLaunch(config, kind, platformId = null, { env = pro
     finishRuntimeValidation(beginRuntimeValidation(runtimeValidation), {});
     throw new PlatformModelsError('所选平台 ACP 握手失败，未启动会话', 502);
   }
-  let command = null;
-  if (isAcp(agent)) {
-    if (!Array.isArray(agent.command) || !agent.command.length) return null;
-    command = [];
-    for (let i = 0; i < agent.command.length; i++) {
-      if (model && (agent.command[i] === '--model' || agent.command[i] === '-m')) { i++; continue; }
-      if (model && /^(--model|-m)=/.test(agent.command[i])) continue;
-      command.push(agent.command[i]);
-    }
-  }
-  return { platform: id, use: isAcp(agent) ? 'acp' : agent.use, tier, model, label: HOST_NAMES[agent.use] || agent.name || id, command, fullAccess,
-    ...(agent.use === 'console-acp' ? { runtimeValidation } : {}),
-    ...(agent.use === 'claude' ? { program: agent.program || agent.command?.[0] || resolveExecutable('claude')?.path || 'claude' } : {}) };
+  return { ...resolveSessionExecution(config, id, agent, { tier, model }), fullAccess };
 }
 
 // 新建会话可选的平台清单（网页与 App 的平台选择共用）：只列可开会话的可写平台。

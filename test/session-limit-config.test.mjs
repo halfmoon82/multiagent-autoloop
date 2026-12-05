@@ -1,3 +1,4 @@
+import { fixtureProject } from './session-project-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
@@ -58,6 +59,34 @@ function fakeAdapter() {
   return proc;
 }
 
+test('Hub parents and internal workers have separate slot identities', async t => {
+  const manager = new SchedulingSessionManager({ maxSessions: 4, hubScheduling: false,
+    spawnFn: () => fakeAdapter(), settleMs: 1 });
+  t.after(() => manager.dispose());
+  const projects = Array.from({ length: 4 }, (_, i) => fixtureProject(`worker-slots-${i}`));
+  for (let i = 0; i < projects.length; i++) manager.sessions.set(`parent-${i}`, {
+    id: `parent-${i}`, kind: 'scheduling', project: projects[i], cwd: projects[i], status: 'idle',
+  });
+  const workerLaunch = { use: 'acp', platform: 'fixture', command: ['fixture-acp'] };
+  const workers = await Promise.all(projects.map((project, i) => manager.start({ kind: 'normal', project,
+    prompt: 'work', workerLaunch, workerParent: `parent-${i}` })));
+  assert.equal(workers.length, 4);
+  await assert.rejects(manager.start({ kind: 'normal', project: projects[0], prompt: 'duplicate', workerLaunch }), /已有进行中/);
+  await assert.rejects(manager.start({ kind: 'normal', project: fixtureProject('human-over-limit'), prompt: 'human' }), /最多同时开启 4/);
+});
+
+test('a normal human session does not block its scheduling worker at maxSessions=1', async t => {
+  const manager = new SchedulingSessionManager({ maxSessions: 1, hubScheduling: false,
+    spawnFn: () => fakeAdapter(), settleMs: 1 });
+  t.after(() => manager.dispose());
+  const project = fixtureProject('normal-with-worker');
+  await manager.start({ kind: 'normal', project, prompt: 'human' });
+  manager.sessions.set('hub-parent', { id: 'hub-parent', kind: 'scheduling', project, cwd: project, status: 'idle' });
+  const worker = await manager.start({ kind: 'normal', project, prompt: 'scheduled',
+    workerLaunch: { use: 'acp', platform: 'fixture', command: ['fixture-acp'] }, workerParent: 'hub-parent' });
+  assert.ok(worker.id);
+});
+
 test('maxSessions 缺失时回退默认 6 并告警', () => {
   assert.equal(DEFAULT_MAX_SESSIONS, 6);
   const { result: config, messages } = captureWarn(() => loadConsoleConfig(writeConfig()));
@@ -100,9 +129,9 @@ test('默认上限 6：并发开满 6 个后再开被拒，文案带当前上限
   });
   assert.equal(manager.maxSessions, 6);
   try {
-    for (let i = 0; i < 6; i += 1) await manager.start({ project: `owner/project-${i}`, prompt: `任务${i}` });
+    for (let i = 0; i < 6; i += 1) await manager.start({ project: fixtureProject(`owner/project-${i}`), prompt: `任务${i}` });
     assert.equal(manager.list().length, 6);
-    await assert.rejects(manager.start({ project: 'owner/project-7', prompt: '超额' }), error => {
+    await assert.rejects(manager.start({ project: fixtureProject('owner/project-7'), prompt: '超额' }), error => {
       assert.match(error.message, /最多同时开启 6 个会话/);
       return true;
     });

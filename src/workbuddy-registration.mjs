@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withStateLockAsync } from './detour.mjs';
 import { defaultCheck } from './rules.mjs';
-import { localConsoleUrl, workerPluginSource } from './console-acp-worker.mjs';
+import { consoleAcpPluginPath as pluginPathFor, localConsoleUrl, workerPluginSource } from './console-acp-plugin.mjs';
 
 const workerScript = fileURLToPath(new URL('../scripts/console-acp-worker.mjs', import.meta.url));
 function permissionMode(command, mode) {
@@ -41,7 +41,7 @@ export async function configureWorkBuddy({ root, rulesFile = path.join(root, 'ru
       entry.access = intent === 'dev' ? 'edit' : 'read';
       entry.command = permissionMode(command && id === agent ? command : entry.command, intent === 'dev' ? 'default' : 'plan');
     }
-    const plugin = path.join(root, 'plugins/console-acp/agent.ts');
+    const plugin = pluginPathFor(root);
     const pluginSource = workerPluginSource({ node: process.execPath, script: workerScript, consoleUrl: origin });
     const rulesChanged = JSON.stringify(raw) !== JSON.stringify(next);
     const pluginChanged = intent === 'dev' && (!existsSync(plugin) || readFileSync(plugin, 'utf8') !== pluginSource);

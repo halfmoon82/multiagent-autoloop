@@ -3,10 +3,27 @@
 > 读者：用户本地的 Agent（Claude Code、Codex 等）。用户只需对你说一句「读 docs/install/playbook.md，帮我装好」。
 > 你负责全部工程动作；只在本文标注【用户交互】的地方打扰用户。
 > 适用：macOS / Linux，Node.js 24+。不支持 Windows 引导。
+> **会话接线必读**：[正确接入会话与 DAG](session-wiring-guide.md) 定义输入来源、实际工作区绑定、受控执行链、容量及跨区允许后的续接；新装/升级均执行，不能只跑自检。
+> **v1.8 原生完全访问**：Codex / Claude 的后台开关经会话级执行前许可桥接入，跨区仍使用原会话允许卡。按接线教程 §3 的安装、保存、读回、实写和失败恢复顺序操作；不得用跳过权限参数替代。
 
 > **配套技能**：涉及平台身份判定（WorkBuddy 桌面版 / `workbuddy` / `codebuddy` 三者区别）、登录核实、精确模型 ID、账号受限模型、六处配置一致性，或内核升级与服务自启的判断题时，先按 [docs/install/skills/configuring-runtime/SKILL.md](skills/configuring-runtime/SKILL.md) 的口径做决定，再回到本手册执行对应步骤；本手册只保留步骤与命令，不复述技能里的判断规则。
 
 ## 0. 总规则（每一步都适用）
+
+### 执行顺序与完成标准
+
+不要把本机开发记录当成当前用户的配置或验收证据。所有路径、执行者 ID、服务名和模型均从当前安装发现；下文含占位符的命令先替换并核对，再运行。
+
+| 当前状态 | 必须执行的路径 | 完成证据 |
+| --- | --- | --- |
+| 全新安装 | 1.1–1.8 初始化、登记所选平台与项目，然后 1.9 完整迁移与真实验证 | 控制台与 Hub 在线；所选能力逐项核实；项目开发/审阅及调度消息/动作各有唯一消费者 |
+| 已有安装升级 | 先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务 | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留 |
+| 新增项目或修改平台设置 | 重新读取项目列表与平台设置，按 1.9 检查和补接线 | 新项目与历史项目遵守同一工作区契约；DAG 开发/审阅含启用的分档路由，无重复消费者 |
+| 只有单轮 CLI 能力的平台 | 按七平台表登记 command，并明确 adapter:none 的能力范围 | 单轮任务可用不计为普通/设计/调度持续会话通过；不为凑全链路安装用户未选的平台 |
+
+阶段一交付前执行接线教程 §3–6：可丢弃项目内写入、跨区允许/拒绝与原操作续接、未批准设计零写、实际 Hub 派发、容量并行验证。最小真实推理和试写须处于用户授权范围；未授权则单列待验，不能拿 doctor 或假服务替代。阶段二独立记录 HTTPS、设备绑定、手机实际收到通知和答同卡，未连接手机就报告未验。
+
+向用户交付当前安装的版本、稳定目录、监听来源、所选平台及支持范围、项目绑定、容量、事件消费者、真实许可和派发结果，以及尚未通过的项和恢复位置。不要只回复“安装成功”。
 
 1. **每步 = 动作 + 验证 + 失败修复。** 验证命令退出码 0 才进入下一步；非 0 按该步「失败修复」处理后重跑本步验证。
 2. **全程可重入。** 任何时候中断后重新开始，从第一步起逐步跑「验证」：已通过的步骤直接跳过，不重复动作、不覆盖用户已有文件。每步动作都写成「已存在就不动」。
@@ -16,7 +33,7 @@
    - **禁止**让用户把凭据贴进聊天；用户主动贴了也不要转写，告诉对方「这段已进聊天记录，请到原平台作废换新，再用 secret-write 写入新值」。
    - 你自己**不读取、不打印**凭据文件内容（不 `cat`、不 `echo`）。验证凭据存在只用本文给出的「只看有没有、不输出值」命令。
    - 你的命令工具通常没有交互终端，不能代用户跑 secret-write：把完整命令给用户，请对方在**自己的终端窗口**执行。
-5. **什么时候问用户。** 只在 [AGENTS.md](../../AGENTS.md) §4 第 3 条列出的六类门禁处提问：设计决策、业务含义、外部授权、凭据、部署目标、不可逆操作。其余（目录选择、端口、依赖安装、配置修复、脚本报错）都由你自己决定并处理，不要把工程选项丢给用户挑。
+5. **什么时候问用户。** 按包内[公开协作契约](portable-agent-contract.md)，只在设计决策、业务含义、外部授权、凭据、部署目标、不可逆操作这些门禁处提问。其余（目录选择、端口、依赖安装、配置修复、脚本报错）都由你自己决定并处理，不要把工程选项丢给用户挑。
 6. **升级口径。** 某步按「失败修复」处理 3 次仍不过，停下，用大白话告诉用户：卡在哪一步、已经试过什么、需要对方做什么（只限上面六类）。不要无限重试。
 
 ### 用户交互预算
@@ -63,7 +80,7 @@ CHECK() {
 
 | 阶段 | 检查项 id |
 | --- | --- |
-| local | `node-version`、`home-layout`、`console-reachable`、`rules-draft`、`scheduling-route`、`selected-platform-*`、`project-root-*`、`project-roots` |
+| local | `node-version`、`home-layout`、`console-reachable`、`rules-draft`、`scheduling-route`、`worker-capacity`、`dag-routes`、`selected-platform-*`、`project-root-*`、`project-roots` |
 | public（在 local 之后追加） | `public-host`、`tunnel-config`、`public-reachable`、`access-blocks-anonymous`、`mobile-api` |
 
 `skip` 不算失败（例如没给设备令牌时 `mobile-api` 为 skip）。`mobile-api` 正常安装时保持 skip，手机绑定改用 2.6 的验证命令确认。
@@ -374,14 +391,17 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 
 ### 1.8 确认模型分档【用户交互 ④：确认模型分档】
 
-- **Antigravity 后台接入**（仅在已选择时）：此时控制台已在 1.7 启动。打开「管理后台 → 平台与模型」，确认 `agy acp` 握手和精确模型清单通过；失败时先修复，不保存为可用。符合下方分档条件时，设置模型档位、工作分配及普通/设计会话平台后保存。完全访问默认开启，可在 Antigravity 行关闭；该设置不能覆盖设计会话批准计划前的 `plan` 模式。完成 1.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才算通过。登录状态无法确认时保留「需本人核实登录」，不得报为已就绪。
+- **Antigravity 后台接入**（仅在已选择时）：此时控制台已在 1.7 启动。打开「管理后台 → 平台与模型」，确认 `agy acp` 握手和精确模型清单通过；失败时先修复，不保存为可用。按下方分档条件选择普通/设计会话平台、模型档位和工作分配后保存。档位值是控制台使用的组合标识，不是 ACP 清单原样返回的完整模型名；例如 `gemini-4-neon-high` 表示 ACP 基础模型 `gemini-4-neon` 与 `thought_level=high`。启动 ACP 时不传 `--model`，会话通过 ACP `session/set_config_option` 分别设置并回读核验 `model` 与 `thought_level`。完全访问默认开启，可在 Antigravity 行关闭；该设置不能覆盖设计会话批准计划前的 `plan` 模式。完成 1.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才表示平台登记与探测通过，不等于真实会话或任务派发已验收。登录状态无法确认时保留「需本人核实登录」，不得报为已就绪。
+- **普通会话真机验收**：保存后，在控制台新建一条平台为 Antigravity 的普通会话，发送最小可辨认请求；必须收到预期回复，并在会话详情/状态中核对实际模型（示例 `gemini-4-neon-high`）。若显示 `acp closed`、无回复或实际模型不符，回到 ACP 启动命令、登录态和模型设置修复后重试；不得仅凭后台可选、保存成功或 doctor 通过报告普通会话已接通。2026-12-04 本机已按此步骤创建普通会话，收到预期文本，回读模型为 `gemini-4-neon-high`。
+- **Hub 任务派发与验收**：任务档位执行者通过本机 `console-acp` 桥接启动。模型档位标识随已登记执行器传递，在启动 `agy` 前剥除；桥接会通过 ACP 分别设置基础 `model` 与 `thought_level` 并回读核验，完全访问开关对应 ACP `accept-edits` 模式，关闭时使用 `default`。握手、普通会话成功或后台保存均不能代替任务验收：从已分配 Antigravity 的 DAG/Hub 路径派发一条低风险受控任务，确认任务返回预期结果，并在任务执行会话中核对实际模型档位；只有这项真机验证通过，才报告 Antigravity 任务平台已接通。若 ACP 选项或回读不符，桥接会在发送任务提示词前失败。
+  - **本机验收记录（2026-12-04）**：保存档位设置后，`dag.multiagent-autoloop.dev.light` 的 dry-run 仅匹配 `antigravity-tier-light`。Hub run `580` 完成只读核答；任务结果符合预期。ACP 运行时校验记录的 requested/reported model 均为 `gemini-4-neon-high`；管理后台当前 `fullAccess=true`。由此确认 Antigravity 任务档位通过本机 `console-acp` 桥接实际派发成功。
 
 - **先判断平台数**（你做，不问用户）：
   ```bash
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const w=r.platforms.filter(p=>p.access!=="read");console.log("可写平台数",w.length,w.map(p=>p.name).join("、"));process.exit(w.length>=2?0:1)'
   ```
   - 退出码 0（≥ 2 个已核实认证且可写平台）→ 走下面的动作。
-  - 退出码 1（平台不足）→ 跳过分档，不打扰用户；未核实认证的平台不能计入可写平台数。
+  - 退出码 1（平台不足）→ 跳过分档，不打扰用户；单平台新装在 1.9 完整迁移时沿用唯一登记平台建立不分档设置、无备用；未核实认证的平台不能计入可写平台数。
 - **动作**：请用户打开 `http://127.0.0.1:50761` →「管理后台」→「平台与模型」。核对每个平台展示的精确模型 ID 和状态；保留用户已有模型字符串。只从已发现目录选择模型，确认轻/标准/重档与工作分配后保存，并把用户确认的精确模型 ID 回填到 `config.json.selectedPlatforms`。
 - **验证**：
   ```bash
@@ -395,21 +415,21 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 
 #### 接通调度会话
 
-先在「管理后台 → 平台与模型」配置调度主平台与档位，并确认对应执行者已登记、接单程序在线。控制面目录必须是当前安装包的绝对目录。执行以下命令预览并安装；程序复用当前选择的执行者，不修改其权限，检查草稿后备份并原子替换规则：
+先在「管理后台 → 平台与模型」配置主备平台与档位，确认执行者登记和接单程序在线。在安装包根目录预览完整接线：
 
 ```bash
-node scripts/configure-scheduling.mjs --root "$AGENT_AUTOLOOP_HOME" --cwd "$(pwd -P)" --dry-run
-node scripts/configure-scheduling.mjs --root "$AGENT_AUTOLOOP_HOME" --cwd "$(pwd -P)"
-"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" check "$AGENT_AUTOLOOP_HOME/rules.json"
-"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" emit scheduling.message --dry-run
-CHECK scheduling-route
+export CONSOLE_DIR="$(pwd -P)"
+export CONSOLE_URL="http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT"
+node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-dir "$CONSOLE_DIR" --console-url "$CONSOLE_URL" --dry-run
 ```
 
-预演须显示匹配的调度规则，再到控制台创建新的调度会话，发送一条最小只读请求，核实产生 run 且回复对应项目。若命令提示执行者不存在，先完成平台与模型设置；若规则暂停，先用上游 `agent-autoloop resume <规则名>` 恢复。预演仅检查静态路由，不证明 worker 在线或实际运行成功。原生 Hub 的启动目录来自规则，目标项目来自事件资料；二者可能不同，执行者须显式核对目标项目路径。
+随后严格执行 [会话与 DAG 接线教程 §2](session-wiring-guide.md#2-执行链必须这样连) 的维护步骤：核实监听来源、私有备份及空闲状态，停止本安装的控制台、Hub、worker 与自启监管，再运行同一入口的 `--maintenance` 应用；按原方式重启服务并核验实际来源。迁移中断时保持停止，按教程执行 `--maintenance --recover`，再预览和应用。不要用旧 `configure-scheduling` 的局部安装替代本步骤。
+
+统一入口安装受控原生桥、调度消息/动作、项目 DAG 开发/审阅及档位消费者，并在容量缺失时持久化默认值 4，保留已有有效配置。继续完成教程 §3–6 的实际项目工作区、允许/拒绝续接、容量与 doctor 验证。不得以提示词“核对目标项目”替代 ACP 和进程的实际绑定；静态路由检查不证明执行成功，也不得恢复用户主动暂停的规则。
 
 - **验证**：`node scripts/doctor.mjs --phase local`，退出码 0、末行 `结果：全部通过`。
 - `scheduling-route` 检查缺少 `scheduling.message` 接收规则时，调度会话未接线，不得报告安装完成。上游 `init` 的试运行规则不包含本控制台的调度规则；规则存在也只证明静态匹配，需另核验是否暂停、执行者、项目工作目录与权限，再通过受控派发验证。
-- 上游规则的 `cwd` 固定，不能把事件里的项目路径当作进程启动目录；也不能为通过检查擅自改变执行者权限。现有安装不覆盖或删除原规则。
+- 原生 Hub 规则的静态 `cwd` 不是用户项目绑定；受控桥必须验证事件项目/节点 worktree 后作为实际会话工作区。不能为通过检查擅自改变执行者权限，现有自定义规则不覆盖或删除。
 - doctor 中出现「需本人核实登录」或「ACP 握手未验证」时，保留为未验收状态，不把它改写成平台可用；ACP `initialize` 仅核验协议适配，不代表认证或模型调用成功。只对用户实际选择的平台逐项检查。
 - **失败修复**：按每个 `✗` 项下的「修复：」处理，回到对应步骤，修好后重跑本步。
 - **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。有自己的域名和 Cloudflare 账号时，可以让我继续做阶段二，开通手机远程管理。」
