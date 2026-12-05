@@ -16,6 +16,7 @@ import { dagEventType } from './dag-runtime.mjs';
 import { effectivePolicy } from './detour-policy.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { consoleAcpPluginPath, workerPluginSource } from './console-acp-plugin.mjs';
+import { nativeFullAccessCapability } from './session-full-access.mjs';
 
 export class PlatformModelsError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 
@@ -173,6 +174,8 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
 }
 
 const fullAccessCapabilityFor = (agent, probeResult) => {
+  const native = nativeFullAccessCapability(agent, probeResult);
+  if (native) return native;
   if (!isAcp(agent) || path.basename(agent.command?.[0] || '') !== 'agy') return null;
   const mode = (probeResult?.acpModes || []).find(item => item.configId === 'mode' && item.values?.includes('accept-edits'));
   return mode ? { configId: mode.configId, modeId: 'accept-edits' } : null;
@@ -232,6 +235,12 @@ function currentRoles(config, policy) {
 // 模板执行者偏好：当前工作分配在用的执行者优先（与契约文档一致，也防旧版按执行者保存的设置把项目专用执行者顶成模板），
 // 其次已保存设置里的平台 id（工作分配不涉及该程序时保持保存前后稳定）。
 const preferredIds = (saved, roles) => [...ROLES.flatMap(role => [roles[role]?.primary, roles[role]?.fallback]), ...Object.keys(saved?.platforms || {})].filter(Boolean);
+
+export function canonicalPlatformId(config, raw, agent) {
+  const platforms = discoverPlatforms(raw, { catalog: {}, probe: () => ({}), includeAntigravity: false,
+    preferred: preferredIds(loadSettings(config), currentRoles(config)) });
+  return platforms.find(platform => hostKey(raw.agents[platform.id]) === hostKey(agent))?.id;
+}
 // 工作分配里记的是执行者 id；页面按平台展示，把同一程序上的执行者映射到该平台 id。
 function rolesByPlatform(raw, platforms, roles) {
   const toPlatform = id => {
@@ -559,7 +568,7 @@ export async function sessionLaunch(config, kind, platformId = null, { env = pro
   const model = (saved?.enabled === true ? saved.platforms?.[id]?.[tier] : null) || (agent.use === 'console-acp' || platformId ? defaultModelOf(agent) : undefined);
   if (model === undefined) return null;
   let fullAccess = { supported: false, enabled: false, modeId: null, configId: null };
-  if (isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy') {
+  if (['codex', 'claude'].includes(agent.use) || (isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy')) {
     const capability = await probe(agent, { env });
     const mode = fullAccessCapability(agent, capability);
     if (mode) fullAccess = { supported: true, enabled: saved?.fullAccessByPlatform?.[id] !== false, ...mode };
