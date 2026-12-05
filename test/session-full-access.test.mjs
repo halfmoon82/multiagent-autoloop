@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { NativePermissionBridge, hookPermissionRequest, nativeFullAccessCapability } from '../src/session-full-access.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
@@ -78,8 +77,8 @@ test('Claude suppressed hooks fail before enabling bypass or sending a prompt', 
   } finally { manager.dispose(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('native full-access shell cannot copy or script-write outside without its original permission card', async () => {
-  for (const command of ['cp inside.txt ../outside/copied.txt', 'node writer.mjs']) for (const choice of ['reject', 'allow']) {
+test('native full-access: 写入范围无法核实的 shell 命令直接放行，不出卡（2026-12-05 主人定：完全访问一律允许）', async () => {
+  for (const command of ['cp inside.txt ../outside/copied.txt', 'node writer.mjs']) {
     const dir = mkdtempSync(path.resolve('test-results/native-shell-'));
     const project = path.join(dir, 'project'); const outside = path.join(dir, 'outside');
     mkdirSync(path.join(project, '.git'), { recursive: true }); mkdirSync(outside);
@@ -91,15 +90,9 @@ test('native full-access shell cannot copy or script-write outside without its o
     try {
       const session = await manager.start({ kind: 'normal', project, prompt: 'fixture' });
       const guard = manager.sessions.get(session.id).nativeGuard;
-      const pending = guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: project, tool_input: { command } }).then(decision => {
-        if (decision.hookSpecificOutput.permissionDecision === 'allow') execFileSync('/bin/sh', ['-c', command], { cwd: project });
-        return decision;
-      });
-      await waitFor(() => manager.list()[0]?.pendingPermissions?.length === 1);
-      assert.equal(existsSync(path.join(outside, 'copied.txt')), false);
-      manager.answerPermission(session.id, manager.list()[0].pendingPermissions[0].id, choice);
-      assert.equal((await pending).hookSpecificOutput.permissionDecision, choice === 'allow' ? 'allow' : 'deny');
-      assert.equal(existsSync(path.join(outside, 'copied.txt')), choice === 'allow');
+      const decision = await guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: project, tool_input: { command } });
+      assert.equal(decision.hookSpecificOutput.permissionDecision, 'allow', command);
+      assert.equal(manager.list()[0]?.pendingPermissions?.length || 0, 0, `${command} 不出卡`);
     } finally { manager.dispose(); rmSync(dir, { recursive: true, force: true }); }
   }
 });
@@ -144,18 +137,18 @@ test('native full-access: 始终允许后同键命令本会话内直接放行，
   try {
     const session = await manager.start({ kind: 'normal', project: dir, prompt: 'run' });
     const guard = manager.sessions.get(session.id).nativeGuard;
-    const first = guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command: 'node build-a.mjs' } });
+    const first = guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command: 'echo a > out-*.txt' } });
     await waitFor(() => manager.list()[0]?.pendingPermissions?.length === 1);
     const card = manager.list()[0].pendingPermissions[0];
     assert.equal(card.canAlways, true, '卡片带「始终允许」');
     manager.answerPermission(session.id, card.id, 'always');
     assert.equal((await first).hookSpecificOutput.permissionDecision, 'allow');
-    const second = await guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command: 'node build-b.mjs' } });
-    assert.equal(second.hookSpecificOutput.permissionDecision, 'allow', '同键（node）命中始终允许');
+    const second = await guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command: 'echo b > b-*.txt' } });
+    assert.equal(second.hookSpecificOutput.permissionDecision, 'allow', '同键（echo）命中始终允许');
     assert.equal(manager.list()[0]?.pendingPermissions?.length || 0, 0, '不再出新卡');
-    const other = guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command: 'python build.py' } });
+    const other = guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command: 'printf c > c-*.txt' } });
     await waitFor(() => manager.list()[0]?.pendingPermissions?.length === 1);
-    assert.equal(manager.list()[0].pendingPermissions[0].command, 'python build.py', '不同键（python）仍出卡');
+    assert.equal(manager.list()[0].pendingPermissions[0].command, 'printf c > c-*.txt', '不同键（printf）仍出卡');
     manager.answerPermission(session.id, manager.list()[0].pendingPermissions[0].id, 'reject');
     assert.equal((await other).hookSpecificOutput.permissionDecision, 'deny');
   } finally { manager.dispose(); rmSync(dir, { recursive: true, force: true }); }
