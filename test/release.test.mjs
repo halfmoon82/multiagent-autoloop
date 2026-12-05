@@ -26,6 +26,7 @@ function fakeSource() {
   put(root, 'scripts/start.mjs', '#!/usr/bin/env node\n');
   put(root, 'examples/config.example.json', '{}\n');
   put(root, 'docs/install/playbook.md', '# playbook\n');
+  put(root, 'docs/install/portable-agent-contract.md', '# contract\n');
   // 控制台运行时要用的移动端模块与 App 网页资源：发布包缺了它们，装出来的控制台起不来。
   put(root, 'mobile/src/features/device-sync/index.mjs', 'export const ok = true;\n');
   put(root, 'mobile/app/www/pages/sessions.mjs', 'export const page = true;\n');

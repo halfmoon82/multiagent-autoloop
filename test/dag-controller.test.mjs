@@ -486,7 +486,11 @@ test('派发提示的回执模板逐字可被状态机接受（dev 与 review）
     // 通过与不通过两版模板都要逐字可解析（2026-11-22：只给通过模板时 worker 自造 outcome 词）。
     const lines = prompt.split('\n').filter(item => item.trim().startsWith('{"events"'));
     assert.ok(lines.length, '派发提示必须带逐字回执模板');
-    return lines.map(line => { const [event] = JSON.parse(line).events; return { event, receipt: event.detail }; });
+    return lines.map(line => {
+      const [event] = JSON.parse(line).events;
+      assert.equal(typeof event.detail, "string", "Hub transport requires detail text, not an object");
+      return { event, receipt: JSON.parse(event.detail) };
+    });
   };
   const templateOf = prompt => templatesOf(prompt)[0];
   const s = setup([mkNode('a')]);

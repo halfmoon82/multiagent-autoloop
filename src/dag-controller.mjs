@@ -2,7 +2,7 @@
 // 依赖全部注入（store/hub/rt/wip/publisher），便于离线测试。
 import { readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
-import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt } from './dag-run.mjs';
+import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
 import { nodeTier } from './dag-tier.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
@@ -169,7 +169,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     try { const s = throttle?.refresh?.(now()); mem = s?.enabled ? { ...s, limit: Math.max(1, Math.min(MAX_SLOTS, Number(s.limit) || MAX_SLOTS)) } : null; }
     catch (error) { mem = null; log(`[dag] 读取内存降级状态失败，按正常处理：${msg(error)}`); }
   };
-  const inflight = root => store.listRuns().filter(r => r.project === root.project && r.planId === root.planId && r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status)).length;
+  const instanceRuns = root => { const all = store.listRuns(); return all.filter(r => belongsToRoot(r, root, all)); };
+  const inflight = root => instanceRuns(root).filter(r => r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status)).length;
   const atLimit = root => Boolean(mem && inflight(root) >= mem.limit);
   const persistThrottle = root => {
     const saved = root.publish?.memThrottle;
@@ -177,8 +178,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (next && JSON.stringify(saved) !== JSON.stringify(next)) store.updateRun(root.runId, { publish: { memThrottle: next } });
   };
   const nodeList = root => (root.nodes || []).filter(node => node.id !== ROOT_NODE);
-  const latest = (root, nodeId, role) => store.listRuns()
-    .filter(r => r.project === root.project && r.planId === root.planId && r.nodeId === nodeId && r.role === role)
+  const latest = (root, nodeId, role) => instanceRuns(root)
+    .filter(r => r.nodeId === nodeId && r.role === role)
     .reduce((best, r) => !best || r.generation > best.generation || (r.generation === best.generation && r.attempt > best.attempt) ? r : best, null);
   // 空 tick 不重写 root：控制器每 15s 跑一轮，若无节点状态变化仍落盘会让 updatedAt 空转，
   // 使 /api/dag-runs 的「updatedAt 变化即失效」缓存永远命中不了。只在 publish 内容变化时写。
@@ -226,9 +227,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     // 长时等待回执（#455）：窗口未满/依赖未到期时如实报 waiting 并给到期时间——不计失败、到期自动复活；
     // 不要为此报 failed（会烧重试次数），也不要自造 DEV-BLOCKED 之外的词（历史写法会被归一到 waiting）。
     const receiptWait = '"outcome":"waiting","detail":{"dueAt":"<到期时间：ISO 或 YYYY-MM-DD>","reason":"<在等什么、为什么现在做不了>"}';
-    const receiptLine = detail => `{"events":[{"id":"${run.expectedAdvanceId}","type":"dag.node.advance","subject":"dag-${seg(id)}","summary":"一句话结论","detail":{"advanceId":"${run.expectedAdvanceId}","runId":"${run.runId}","nodeId":"${id}","role":"${run.role}","generation":${run.generation},"attempt":${run.attempt},${detail}}}]}`;
+    const receiptLine = detail => JSON.stringify({ events: [{ id: run.expectedAdvanceId, type: "dag.node.advance",
+      subject: `dag-${seg(id)}`, summary: "一句话结论", detail: JSON.stringify({ advanceId: run.expectedAdvanceId,
+        runId: run.runId, nodeId: id, role: run.role, generation: run.generation, attempt: run.attempt, ...JSON.parse(`{${detail}}`) }) }] });
     lines.push(
       `回执（写在最后一条消息的 agent-autoloop 代码块）：结构逐字照抄下方 JSON，尖括号占位符与数字计数必须换成真实值，字段不得省略或改名。达成照第一版；不通过/做不到照第二版${run.role === 'dev' ? '；长时等待（窗口未满/依赖未到期）照第三版' : ''}：`,
+      "起止围栏各自独立占一行；events[].detail 是 JSON 字符串（保持转义），不是直接嵌套对象。",
       receiptLine(receiptOk),
       receiptLine(receiptFail),
       ...(run.role === 'dev' ? [receiptLine(receiptWait)] : []),
@@ -801,7 +805,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       const live = ['dev', 'review'].map(role => latest(root, id, role)).filter(r => r && !isTerminal(r.status));
       if (!live.length && await releaseNodeSlot(root, st, id)) n.state = n.state === 'accepted' ? 'accepted' : 'cancelled';
     }
-    const left = store.listRuns().some(r => r.project === root.project && r.runId !== root.runId && r.slot != null && !isTerminal(r.status));
+    const left = instanceRuns(root).some(r => r.runId !== root.runId && r.slot != null && !isTerminal(r.status));
     if (!left && Object.values(st.nodes).every(n => n.slot == null)) store.finishRoot(root.runId, 'cancelled');
   }
 

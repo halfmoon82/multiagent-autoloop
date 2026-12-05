@@ -1,3 +1,4 @@
+import { fixtureProject } from './session-project-fixture.mjs';
 // session-steer：App「打断」按钮 = 打断当前轮并立即把输入框文字作为新一轮发出。
 // 服务端 send(id, text, { interrupt: true }) 过去有意忽略 text（网页版纯停止），
 // 本文件先 RED 复现「带文本被丢弃」，再覆盖 ACP / Hub 两条路径与纯停止不回退。
@@ -113,7 +114,7 @@ function hubManager(client) {
 test('ACP 打断带文本：cancel 当前轮后以该文本开新轮（复用 #runTurn），旧轮按 interrupted 收尾', async () => {
   const fake = makeAcp({ rejectOnCancel: true });
   const manager = acpManager(fake);
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
 
@@ -135,7 +136,7 @@ test('ACP 打断带文本：cancel 当前轮后以该文本开新轮（复用 #r
 test('ACP 打断带文本按队列/settle 纪律：插到已排队消息之前，且旧队列不丢', async () => {
   const fake = makeAcp({ rejectOnCancel: true });
   const manager = acpManager(fake);
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
 
@@ -156,7 +157,7 @@ test('ACP 打断带文本按队列/settle 纪律：插到已排队消息之前�
 test('ACP 纯停止（空文本）路径不变：只 cancel，不开新轮、不进队列', async () => {
   const fake = makeAcp({ rejectOnCancel: true });
   const manager = acpManager(fake);
-  const started = await manager.start({ prompt: '首轮调度', project: 'owner/demo' });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
 
@@ -174,7 +175,7 @@ test('ACP 纯停止（空文本）路径不变：只 cancel，不开新轮、不
 test('Hub 打断带文本：cancelRun 后把该文本 postTurn 为 turn+1，文本进转录', async () => {
   const client = makeHubClient();
   const manager = hubManager(client);
-  const started = await manager.start({ project: 'owner/demo', prompt: '首轮' });
+  const started = await manager.start({ project: fixtureProject('owner/demo'), prompt: '首轮' });
 
   const result = await manager.send(started.id, '打断后立刻发这条', { interrupt: true });
 
@@ -191,7 +192,7 @@ test('Hub 打断带文本：cancelRun 后把该文本 postTurn 为 turn+1，文�
 test('Hub 打断带文本：cancel 失败维持运行中并报错，不 post 新轮', async () => {
   const client = makeHubClient({ cancelError: new Error('cancel boom') });
   const manager = hubManager(client);
-  const started = await manager.start({ project: 'owner/demo', prompt: '首轮' });
+  const started = await manager.start({ project: fixtureProject('owner/demo'), prompt: '首轮' });
   const postedBefore = client.calls.filter(call => call[0] === 'postEvent').length;
 
   await assert.rejects(
@@ -205,7 +206,7 @@ test('Hub 打断带文本：cancel 失败维持运行中并报错，不 post 新
 test('Hub 打断带文本：新轮 post 失败不推进轮次，文本可用同一轮次重试', async () => {
   const client = makeHubClient({ failPostAt: 2 });
   const manager = hubManager(client);
-  const started = await manager.start({ project: 'owner/demo', prompt: '首轮' });
+  const started = await manager.start({ project: fixtureProject('owner/demo'), prompt: '首轮' });
 
   await assert.rejects(
     () => manager.send(started.id, '别丢了我', { interrupt: true }),
@@ -227,7 +228,7 @@ test('Hub 打断带文本：新轮 post 失败不推进轮次，文本可用同�
 test('Hub 纯停止（空文本）路径不变：只 cancelRun，不 post 新轮', async () => {
   const client = makeHubClient();
   const manager = hubManager(client);
-  const started = await manager.start({ project: 'owner/demo', prompt: '首轮' });
+  const started = await manager.start({ project: fixtureProject('owner/demo'), prompt: '首轮' });
 
   await manager.send(started.id, '', { interrupt: true });
 

@@ -1,10 +1,11 @@
 import { PassThrough } from 'node:stream';
+import { execFile } from 'node:child_process';
 
 const line = value => `${JSON.stringify(value)}\n`;
 
 // 最小假 ACP 适配器：首个 prompt 返回后依次下发 permissions 中的 session/request_permission，
 // 并按 id 收集控制台的裁决（outcomes[id]）。
-export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0, loadSession = false, waitForPermissions = false } = {}) {
+export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0, loadSession = false, waitForPermissions = false, sessionStartHook = false } = {}) {
   const requests = [];
   const outcomes = {};
   const stdin = new PassThrough(); const stdout = new PassThrough(); const stderr = new PassThrough();
@@ -25,8 +26,17 @@ export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0,
         if (initializeDelayMs) setTimeout(initialized, initializeDelayMs);
         else initialized();
       }
-      else if (message.method === 'session/new') respond(message, { sessionId: 'fake-session', ...(newModel ? { configOptions: [{ id: 'model', currentValue: newModel }] } : {}) });
+      else if (message.method === 'session/new') {
+        const complete = () => respond(message, { sessionId: 'fake-session', ...(newModel ? { configOptions: [{ id: 'model', currentValue: newModel }] } : {}) });
+        const command = sessionStartHook && message.params._meta?.claudeCode?.options?.settings?.hooks?.SessionStart?.[0]?.hooks?.[0]?.command;
+        if (command) {
+          const hook = execFile('/bin/sh', ['-c', command], complete);
+          hook.stdin.end(JSON.stringify({ hook_event_name: 'SessionStart' }));
+        } else complete();
+      }
       else if (message.method === 'session/load') respond(message, {});
+      else if (message.method === '_codex/hooks/list') respond(message, { hooks: [{ key: 'fixture:pre_tool_use', currentHash: 'fixture', enabled: true, command: JSON.parse(process.env.CODEX_CONFIG || '{}')?.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command }] });
+      else if (message.method === '_codex/hooks/trust') respond(message, { trusted: true });
       // 对齐 @agentclientprotocol/codex-acp@2.6.0 真实行为：set_mode 成功响应是空对象，configOptions 只在 set_config_option 响应里。
       else if (message.method === 'session/set_mode') {
         if (failSetMode) stdout.write(line({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'mode unavailable' } }));

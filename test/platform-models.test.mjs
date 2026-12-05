@@ -50,6 +50,22 @@ const settings = (over = {}) => ({
 });
 const opts = { check: async () => {}, catalog, dagProjects: ['/p/auto'] };
 
+test('native Codex and Claude expose guarded full access and retain an explicit off setting at launch', async () => {
+  const config = setup();
+  try {
+    const rows = discoverPlatforms(baseRules(), { catalog, probe: verifiedProbe, includeAntigravity: false });
+    for (const use of ['codex', 'claude']) {
+      const row = rows.find(item => item.use === use);
+      assert.equal(row.fullAccess.supported, true);
+      assert.equal(row.fullAccess.guardedNative, true);
+      const launch = await sessionLaunch(config, 'normal', row.id, { probe: verifiedProbe });
+      assert.equal(launch.fullAccess.enabled, true);
+      writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { [row.id]: false } }));
+      assert.equal((await sessionLaunch(config, 'normal', row.id, { probe: verifiedProbe })).fullAccess.enabled, false);
+    }
+  } finally { rmSync(config.root, { recursive: true, force: true }); }
+});
+
 test('console-backed ACP development tiers keep edit/default and model flags without private rule fields', async () => {
   const raw = baseRules();
   raw.agents.workbuddy = { name: 'WorkBuddy', worker: 'w', use: 'console-acp', access: 'edit', command: ['/bin/codebuddy', '--acp', '--permission-mode', 'default'] };
@@ -62,6 +78,75 @@ test('console-backed ACP development tiers keep edit/default and model flags wit
     assert.equal(agent.access, 'edit');
     assert.deepEqual(agent.command, ['/bin/codebuddy', '--acp', '--permission-mode', 'default', '--model', model]);
     assert.deepEqual(Object.keys(agent).sort(), ['access', 'command', 'name', 'use', 'worker']);
+  }
+});
+
+test('Antigravity task tier generation sends model markers through the console worker, never to agy', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-antigravity-tiers-'));
+  const agy = path.join(root, 'agy');
+  const raw = baseRules();
+  raw.agents.antigravity = { name: 'Antigravity', worker: 'w', use: 'acp', command: [agy, 'acp'], access: 'edit' };
+  const config = setup(raw);
+  config.port = 50761;
+  try {
+    writeFileSync(agy, `#!${process.execPath}\nif (process.argv[2] === '--version') { console.log('fixture agy'); process.exit(0); }\nprocess.stdin.on('data', chunk => { const request = JSON.parse(chunk.toString()); const result = request.id === 1 ? { protocolVersion: 1 } : { sessionId: 'fixture', configOptions: [{ id: 'mode', options: [{ value: 'default' }, { value: 'accept-edits' }] }] }; process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n'); });\n`);
+    chmodSync(agy, 0o755);
+    const input = settings({
+      platforms: { ...settings().platforms, antigravity: { light: 'gemini-4-neon-high', standard: 'gemini-4-neon-xhigh', heavy: 'gemini-4-hydrogen-medium' } },
+      roles: { dev: { primary: 'antigravity', fallback: 'claude' }, review: { primary: 'antigravity', fallback: 'codex-full' }, coord: { primary: 'antigravity', fallback: 'claude' } },
+      sessions: { coord: { tier: 'light' }, design: { platform: 'antigravity', tier: 'light' }, normal: { platform: 'antigravity', tier: 'standard' } },
+    });
+    await applyPlatformModels(config, input, {
+      ...opts,
+      env: { ...process.env, HOME: root },
+    });
+    const saved = rulesOf(config);
+    for (const [tier, model] of [['light', 'gemini-4-neon-high'], ['standard', 'gemini-4-neon-xhigh'], ['heavy', 'gemini-4-hydrogen-medium']]) {
+      const agent = saved.agents[`antigravity-tier-${tier}`];
+      assert.equal(agent.use, 'console-acp', 'task tiers must route through the console ACP worker');
+      assert.deepEqual(agent.command, [agy, 'acp', '--model', model], 'the model marker travels with the task command and is stripped before agy starts');
+      assert.equal(agent.model, model);
+    }
+    assert.ok(existsSync(path.join(config.root, 'plugins/console-acp/agent.ts')));
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(config.root, { recursive: true, force: true }); }
+});
+
+test('Antigravity worker plugin targets the console actual ephemeral listen port', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-antigravity-port-'));
+  const agy = path.join(root, 'agy');
+  const raw = baseRules();
+  raw.agents.antigravity = { name: 'Antigravity', worker: 'w', use: 'acp', command: [agy, 'acp'], access: 'edit' };
+  const config = setup(raw);
+  config.platformCheck = async () => {};
+  const server = createConsoleServer({ ...config, host: '127.0.0.1', port: 0, hubUrl: 'http://127.0.0.1:1', ownerKey: 'test-owner' });
+  let restartedServer;
+  try {
+    writeFileSync(agy, `#!${process.execPath}\nif (process.argv[2] === '--version') { console.log('fixture agy'); process.exit(0); }\nprocess.stdin.on('data', chunk => { const request = JSON.parse(chunk.toString()); const result = request.id === 1 ? { protocolVersion: 1 } : { sessionId: 'fixture', configOptions: [{ id: 'mode', options: [{ value: 'default' }, { value: 'accept-edits' }] }] }; process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n'); });\n`);
+    chmodSync(agy, 0o755);
+    const url = await listen(server);
+    const response = await fetch(`${url}/api/admin/platform-models`, {
+      method: 'PUT', headers: { origin: url, 'x-console-request': '1', 'content-type': 'application/json' },
+      body: JSON.stringify(settings({
+        platforms: { ...settings().platforms, antigravity: { light: 'gemini-4-neon-high', standard: 'gemini-4-neon-xhigh', heavy: 'gemini-4-hydrogen-medium' } },
+        roles: { dev: { primary: 'antigravity', fallback: 'claude' }, review: { primary: 'antigravity', fallback: 'codex-full' }, coord: { primary: 'antigravity', fallback: 'claude' } },
+        sessions: { coord: { tier: 'light' }, design: { platform: 'antigravity', tier: 'light' }, normal: { platform: 'antigravity', tier: 'standard' } },
+      })),
+    });
+    assert.equal(response.status, 200, await response.text());
+    const pluginPath = path.join(config.root, 'plugins/console-acp/agent.ts');
+    const plugin = readFileSync(pluginPath, 'utf8');
+    assert.ok(plugin.includes(url), `plugin must call the actual listener ${url}`);
+    restartedServer = createConsoleServer({ ...config, host: '127.0.0.1', port: 0, hubUrl: 'http://127.0.0.1:1', ownerKey: 'test-owner' });
+    const restartedUrl = await listen(restartedServer);
+    assert.notEqual(restartedUrl, url, 'restart should simulate a different random listening port');
+    const restartedPlugin = readFileSync(pluginPath, 'utf8');
+    assert.ok(restartedPlugin.includes(restartedUrl), `plugin must be refreshed to the restarted listener ${restartedUrl}`);
+    assert.ok(!restartedPlugin.includes(url), `plugin must not retain stale listener ${url}`);
+  } finally {
+    if (restartedServer?.listening) await close(restartedServer);
+    if (server.listening) await close(server);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(config.root, { recursive: true, force: true });
   }
 });
 
@@ -262,8 +347,8 @@ for (const args of [['--model', 'registered-exact'], ['--model=registered-exact'
           enabled: true, platforms: { buddy: { standard: tierModel } }, sessions: { normal: { platform: 'buddy', tier: 'standard' } },
         }));
         const launch = await sessionLaunch(config, 'normal', 'buddy');
-        assert.equal(launch.model, tierModel);
-        assert.deepEqual(launch.command, tierModel ? [executable, '--acp', '--permission-mode', 'plan'] : command);
+        assert.equal(launch.model, tierModel || 'registered-exact');
+        assert.deepEqual([...launch.command, '--model', launch.model], [executable, '--acp', '--permission-mode', 'plan', '--model', tierModel || 'registered-exact']);
         assert.deepEqual(rulesOf(config).agents.buddy, agent, 'registered command and access are not rewritten');
         writeFileSync(config.rulesFile, JSON.stringify({ agents: { buddy: { ...agent, access: 'read' } }, rules: [] }));
         assert.equal(await sessionLaunch(config, 'normal', 'buddy'), null, 'read/plan executors remain ineligible for writable sessions');
@@ -376,16 +461,16 @@ test('保存：生成平台×档位执行者、DAG 分档规则、调度会话�
   assert.equal(raw.agents['claude-tier-heavy'].model, 'opus');
   assert.equal(raw.agents['codex-full-tier-light'].model, 'deepseek-v4.1-flash');
   const byType = t => raw.rules.find(r => r.when.types?.includes(t));
-  assert.equal(byType('dag.auto.dev.light').to, 'workbuddy-tier-light');
-  assert.equal(byType('dag.auto.dev.heavy').to, 'workbuddy-tier-heavy');
+  assert.equal(byType('dag.auto.dev.light').to, 'coord-acp-workbuddy-tier-light');
+  assert.equal(byType('dag.auto.dev.heavy').to, 'coord-acp-workbuddy-tier-heavy');
   assert.equal(byType('dag.auto.dev.heavy').parallel, 5);
-  assert.equal(byType('dag.auto.review.heavy').to, 'claude-tier-heavy');
+  assert.equal(byType('dag.auto.review.heavy').to, 'coord-acp-claude-tier-heavy');
   assert.equal(byType('dag.auto.review.light'), undefined, '审阅不会用便宜档，不生成');
   assert.equal(byType('dag.node.dev.light'), undefined, '非已知项目的旧链不生成');
-  assert.equal(byType('dag.auto.dev').to, 'workbuddy', '原规则保留作兜底');
-  assert.equal(byType('scheduling.message').to, 'codex-full-tier-light');
+  assert.equal(byType('dag.auto.dev').to, 'coord-acp-workbuddy', '基础规则保留并走受控执行');
+  assert.equal(byType('scheduling.message').to, 'coord-acp-codex-full-tier-light');
   const policy = loadPolicy(config);
-  assert.deepEqual(policy.defaults.review, { primary: 'claude', fallback: 'codex-full' });
+  assert.deepEqual(policy.defaults.review, { primary: 'coord-acp-claude', fallback: 'coord-acp-codex-full' });
   assert.ok(readdirSync(config.root).some(f => /^rules\.json\.bak-.*platform-models$/.test(f)), '保存前自动备份');
   const saved = readPlatformModels(config, { catalog });
   assert.equal(saved.enabled, true);
@@ -398,7 +483,29 @@ test('重复保存幂等；改主平台后生成规则跟着改，不残留旧�
   await applyPlatformModels(config, settings({ roles: { ...settings().roles, dev: { primary: 'codex-full', fallback: 'claude' } } }), opts);
   const raw = rulesOf(config);
   assert.equal(raw.rules.filter(r => r.when.types?.includes('dag.auto.dev.light')).length, 1);
-  assert.equal(raw.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'codex-full-tier-light');
+  assert.equal(raw.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'coord-acp-codex-full-tier-light');
+});
+
+test('切换任务主平台时清理旧版连字符分档规则，事件只派给新平台', async () => {
+  const raw = baseRules();
+  raw.agents.antigravity = { name: 'Antigravity', worker: 'w', use: 'acp', command: ['/bin/agy', 'acp'], access: 'edit' };
+  raw.agents['codex-full-tier-light'] = { name: 'Codex·light', worker: 'w', use: 'codex', access: 'full', model: 'old-model' };
+  raw.rules.push({ name: 'DAG自动开发-light', when: { source: 'local', types: ['dag.auto.dev.light'] }, to: 'codex-full-tier-light', cwd: '/p/auto', prompt: 'dev', parallel: 5, resume: false });
+  const config = setup(raw);
+  config.port = 50761;
+  const input = settings({
+    platforms: { ...settings().platforms, antigravity: { light: 'gemini-4-neon-high', standard: 'gemini-4-neon-xhigh', heavy: 'gemini-4-hydrogen-medium' } },
+    roles: { dev: { primary: 'antigravity', fallback: 'claude' }, review: { primary: 'antigravity', fallback: 'codex-full' }, coord: { primary: 'antigravity', fallback: 'claude' } },
+    sessions: { coord: { tier: 'light' }, design: { platform: 'antigravity', tier: 'light' }, normal: { platform: 'antigravity', tier: 'standard' } },
+  });
+  await applyPlatformModels(config, input, {
+    ...opts,
+    probePlatform: async agent => ({ ...verifiedProbe(agent), acpModes: [{ configId: 'mode', values: ['default', 'accept-edits'] }] }),
+  });
+  const matches = rulesOf(config).rules.filter(rule => rule.when.types?.includes('dag.auto.dev.light'));
+  assert.equal(matches.length, 1, 'the same task event must not retain a second legacy dispatch');
+  assert.equal(matches[0].to, 'coord-acp-antigravity-tier-light');
+  assert.deepEqual(rulesOf(config).agents[matches[0].to].command, ['console-session', 'antigravity-tier-light']);
 });
 
 test('同名目录（basename 撞车）生成同事件类型时，分档规则只生成一次，不产生重复规则名', async () => {
@@ -429,7 +536,7 @@ test('关闭：清掉生成的执行者与规则，调度会话规则回到主�
   const raw = rulesOf(config);
   assert.ok(!Object.keys(raw.agents).some(id => parseTierAgent(id)));
   assert.ok(!raw.rules.some(r => parseTierAgent(r.to)));
-  assert.equal(raw.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full');
+  assert.equal(raw.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'coord-acp-codex-full');
   assert.deepEqual([...loadEnabledTiers(config.root)], []);
 });
 
@@ -506,8 +613,9 @@ test('会话启动：按会话类型给出平台、模型与启动方式；未�
   writeFileSync(config.rulesFile, JSON.stringify(raw, null, 2));
   assert.equal(await sessionLaunch(config, 'design'), null);
   await applyPlatformModels(config, settings(), opts);
-  assert.deepEqual(await sessionLaunch(config, 'design'), { platform: 'codex-full', use: 'codex', tier: 'standard', model: 'kimi-for-coding', label: 'Codex', command: null, fullAccess: { supported: false, enabled: false, modeId: null, configId: null } });
-  assert.deepEqual(await sessionLaunch(config, 'normal'), { platform: 'codex-full', use: 'codex', tier: 'light', model: 'deepseek-v4.1-flash', label: 'Codex', command: null, fullAccess: { supported: false, enabled: false, modeId: null, configId: null } });
+  const fullAccess = { supported: true, enabled: true, modeId: 'agent-full-access', configId: 'mode', guardedNative: true };
+  assert.deepEqual(await sessionLaunch(config, 'design'), { platform: 'codex-full', use: 'codex', tier: 'standard', model: 'kimi-for-coding', label: 'Codex', command: null, fullAccess });
+  assert.deepEqual(await sessionLaunch(config, 'normal'), { platform: 'codex-full', use: 'codex', tier: 'light', model: 'deepseek-v4.1-flash', label: 'Codex', command: null, fullAccess });
   // 新建会话时显式选平台：不依赖「已开启分档」；WorkBuddy 带上启动命令（去掉旧 --model），Claude Code 用别名模型
   assert.deepEqual(await sessionLaunch(config, 'normal', 'workbuddy'), { platform: 'workbuddy', use: 'acp', tier: 'light', model: 'hy4flash-free', label: 'WorkBuddy AI', command: [codebuddy, '--acp'], fullAccess: { supported: false, enabled: false, modeId: null, configId: null } });
   assert.equal((await sessionLaunch(config, 'normal', 'claude')).use, 'claude');
@@ -544,7 +652,7 @@ test('旧版保存过的设置（每个执行者一行、项目专用执行者�
   await applyPlatformModels(config, settings(), opts);
   const saved = rulesOf(config);
   assert.ok(!Object.keys(saved.agents).some(id => id.startsWith('liuxue-heal-tier-')), '不得从项目专用执行者复制分档执行者');
-  assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full-tier-light');
+  assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'coord-acp-codex-full-tier-light');
 });
 
 test('建议值：按平台可选模型由便宜到贵挑三档，挑不到就用平台默认模型', () => {

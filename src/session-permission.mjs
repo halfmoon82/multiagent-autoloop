@@ -114,7 +114,7 @@ export function expandTrustedRoots(patterns) {
 function isWithinTrusted(roots, target) { return roots.some(root => isWithin(root, target)); }
 
 // ---- shell 命令分析（普通会话）----
-function tokenize(command) {
+function tokenize(command, onWriteRedirect = () => {}) {
   const segments = [];
   let tokens = []; let text = ''; let quoted = false; let has = false; let quote = null;
   const endToken = () => { if (has) tokens.push({ text, quoted }); text = ''; quoted = false; has = false; };
@@ -132,16 +132,17 @@ function tokenize(command) {
     if (/\s/.test(ch) && ch !== '\n') { endToken(); continue; }
     if (';&|\n(){}'.includes(ch)) { endSegment(); continue; }
     if (ch === '>' || ch === '<') {
-      // 重定向不是命令参数：`2>&1`、`2>file`、`> file` 等整段丢弃——否则 `git push … 2>&1`
-      // 里的 `2>` 会被 push 分析误当 refspec，向主人弹「直推 2>」决策卡（2026-11-30 修复）。
+      // 重定向不作为 push refspec；写目标另交工作区裁定，不能随参数一起丢弃。
       if (/^[0-9]+$/.test(text)) { text = ''; has = false; } // fd 数字前缀（`2>` 的 2）不是参数
       let j = i + 1;
       while (j < command.length && command[j] === ch) j += 1; // >> / <<
-      if (command[j] === '&') { // >&1 / <&- ：fd 目标随操作符一起吃掉
+      if (command[j] === '&' && /^[0-9-]/.test(command[j + 1] || '')) { // >&1 / <&- ：fd 复制不是文件写入
         j += 1;
         while (j < command.length && /[0-9-]/.test(command[j])) j += 1;
       } else {
+        if (command[j] === '&' || command[j] === '|') j += 1; // >&file / >|file
         while (j < command.length && /\s/.test(command[j]) && command[j] !== '\n') j += 1;
+        const start = j;
         let fileQuote = null; // 目标文件名（可带引号/反斜杠）一并吃掉
         while (j < command.length) {
           const c = command[j];
@@ -151,6 +152,7 @@ function tokenize(command) {
           if (/\s/.test(c) || ';&|(){}'.includes(c)) break;
           j += 1;
         }
+        if (ch === '>') onWriteRedirect(command.slice(start, j));
       }
       i = j - 1;
       continue;
@@ -159,6 +161,45 @@ function tokenize(command) {
   }
   endSegment();
   return segments;
+}
+
+// Conservative inspection subset for native hooks before design approval.
+export function isReadOnlyInspectionCommand(command) {
+  if (typeof command !== 'string' || /[$`<>()[\]{}]/.test(command)) return false;
+  const segments = tokenize(command);
+  const allowed = new Set(['cat', 'head', 'tail', 'pwd', 'ls', 'wc', 'grep', 'rg']);
+  return segments.length > 0 && segments.every(tokens => allowed.has(tokens[0]?.text)
+    && !tokens.some(token => /^--(?:pre|hostname-bin)(?:=|$)/.test(token.text)));
+}
+
+// Shell output files are not represented by ACP edit locations. Resolve literal targets
+// with the same realpath boundary; expansions or changed shell scopes require a card.
+function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChanged = false) {
+  if (depth > 4) return ask('命令写入范围无法确定，需要主人确认');
+  const targets = [];
+  const segments = tokenize(command, target => targets.push(target));
+  const heads = segments.map(segmentHead).filter(Boolean);
+  const changed = directoryChanged || heads.some(head => ['cd', 'pushd', 'popd'].includes(head.name));
+  if (targets.length && changed) return ask('命令内切换目录后的写入范围需要主人确认');
+  for (const raw of targets) {
+    const parsed = tokenize(raw);
+    const target = parsed[0]?.[0]?.text;
+    if (!target || parsed.length !== 1 || parsed[0].length !== 1 || /[$`~*?\[\]{}]/.test(raw)) return ask('命令重定向写入范围无法确定，需要主人确认');
+    if (target !== '/dev/null' && !isWithin(workspace, path.resolve(cwd || workspace || '.', target))) return ask('命令重定向写入越出项目工作区，需要主人确认');
+  }
+  for (const head of heads) {
+    if (SHELLS.has(head.name)) {
+      const flag = head.args.findIndex(arg => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
+      if (flag >= 0 && head.args[flag + 1]) {
+        const verdict = commandWriteBoundary(head.args[flag + 1], workspace, cwd, depth + 1, changed);
+        if (verdict) return verdict;
+      }
+    } else if (head.name === 'eval') {
+      const verdict = commandWriteBoundary(head.args.join(' '), workspace, cwd, depth + 1, changed);
+      if (verdict) return verdict;
+    }
+  }
+  return null;
 }
 
 function analyzePush(args) {
@@ -374,8 +415,8 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
   const call = mergeCall(known, params?.toolCall);
   const toolKind = text(call.kind) || null;
   const paths = (Array.isArray(call.locations) ? call.locations : []).map(location => text(location?.path)).filter(Boolean);
-  const command = toolKind === 'execute' ? commandOf(call).slice(0, 400) : '';
-  const base = { toolKind, title: text(call.title).slice(0, 200), command, paths };
+  const command = toolKind === 'execute' ? commandOf(call) : '';
+  const base = { toolKind, title: text(call.title).slice(0, 200), command: command.slice(0, 400), paths };
   const allowOnce = (params?.options || []).find(option => option?.kind === 'allow_once');
   // 拒绝路径优先选 reject_once（没有再选 reject_always）：ACP 协议没有「拒绝」outcome，
   // 若不选 reject 就只能回 cancelled——而 cancelled 的协议语义是「用户打断了本轮」，
@@ -428,6 +469,9 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
     const cwd = cwdOf(call);
     if (cwd && !isWithin(workspace, cwd)) return result(ask('命令工作目录越出项目工作区，需要主人确认'));
     const analysis = analyzeCommand(command);
+    if (!analysis.allow && !analysis.ask) return result(analysis);
+    const boundary = commandWriteBoundary(command, workspace, cwd);
+    if (boundary) return result({ ...boundary, cwd: cwd || workspace || '' });
     // push 实际目录（命令内 cd 链）必须落在项目工作区内，且核验就用这个目录——证据仓库=推送仓库（审阅 P2-1）。
     if (analysis.pushTargets && analysis.pushCwd && !isWithin(workspace, analysis.pushCwd)) {
       const { pushTargets, pushCwd, ...rest } = analysis;

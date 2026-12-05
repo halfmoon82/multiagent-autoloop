@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -392,6 +392,10 @@ test('resolveConsoleDoc rejects symlinked docs to prevent reading outside the re
   writeFileSync(outside, 'top-secret');
   symlinkSync(outside, path.join(root, 'docs', 'evil.md'));
   assert.throws(() => resolveConsoleDoc(root, 'docs/evil.md'), /不是普通文件/);
+  const outsideDir = mkdtempSync(path.join(tmpdir(), 'autoloop-doc-dir-'));
+  writeFileSync(path.join(outsideDir, 'portable-agent-contract.md'), 'secret');
+  symlinkSync(outsideDir, path.join(root, 'docs', 'install'));
+  assert.throws(() => resolveConsoleDoc(root, 'docs/install/portable-agent-contract.md'), /符号链接|普通目录/);
 });
 
 test('resolveConsoleDoc validates against a given root: happy path, missing and oversized docs', async () => {
@@ -399,7 +403,7 @@ test('resolveConsoleDoc validates against a given root: happy path, missing and 
   const root = mkdtempSync(path.join(tmpdir(), 'autoloop-doc-root-'));
   mkdirSync(path.join(root, 'docs'), { recursive: true });
   writeFileSync(path.join(root, 'docs', 'scheduling-contract.md'), '# 调度契约\n事件链不变量');
-  writeFileSync(path.join(root, 'docs', 'fat.md'), 'x'.repeat(20 * 1024));
+  writeFileSync(path.join(root, 'docs', 'fat.md'), 'x'.repeat(1024 * 1024 + 1));
 
   const ok = resolveConsoleDoc(root, 'docs/scheduling-contract.md');
   assert.equal(ok.rel, 'docs/scheduling-contract.md');
@@ -407,4 +411,20 @@ test('resolveConsoleDoc validates against a given root: happy path, missing and 
 
   await assert.rejects(() => Promise.resolve().then(() => resolveConsoleDoc(root, 'docs/nope.md')), /文档不存在/);
   await assert.rejects(() => Promise.resolve().then(() => resolveConsoleDoc(root, 'docs/fat.md')), /超过上限/);
+});
+
+test('read_console_doc pages long UTF-8 documents without loss and rejects invalid offsets', async () => {
+  for (const doc of ['docs/scheduling-contract.md', 'docs/architecture.md']) {
+    const source = readFileSync(path.join(REPOSITORY_ROOT, doc), 'utf8');
+    let offset = 0;
+    let combined = '';
+    do {
+      const page = await handleToolCall('read_console_doc', { path: doc, offset });
+      assert.ok(Buffer.byteLength(page.content) <= 16 * 1024);
+      combined += page.content;
+      offset = page.nextOffset;
+    } while (offset !== null);
+    assert.equal(combined, source);
+  }
+  await assert.rejects(() => handleToolCall('read_console_doc', { path: 'README.md', offset: -1 }), /offset/);
 });

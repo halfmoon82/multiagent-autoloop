@@ -60,6 +60,38 @@ export function skipReview(pr) {
   return /^\[skip-review\]/i.test(String(pr?.title ?? ''));
 }
 
+/** 可被「PR独立审阅」链接管的 PR：真实存在、开放、非草稿、没标 [skip-review]。
+ *  与 skipReview 同一口径，判定集中在这里，登记入口与巡检不必各写一份。 */
+export function reviewablePr(pr) {
+  const number = Number(pr?.number);
+  if (!Number.isSafeInteger(number) || number <= 0) return { ok: false, reason: '没查到这个 PR' };
+  if (String(pr?.state ?? '').toUpperCase() !== 'OPEN') return { ok: false, reason: `PR 已是 ${pr?.state ?? '未知状态'}，无需审阅` };
+  if (pr?.isDraft) return { ok: false, reason: '草稿 PR 不投递' };
+  if (skipReview(pr)) return { ok: false, reason: '标题标了 [skip-review]，跳过' };
+  return { ok: true, number };
+}
+
+/**
+ * 后台/调度会话登记自己开的 PR 走审阅链（2026-12-04）：自动登记只读控制台权限审计里的
+ * 「普通会话 gh pr create」，调度会话 worker 里开的 PR 不在其中，曾出现 PR 开了一小时没人审
+ * （#652、#664 均为人工补登记）。这里提供同一个动作的最小可复用实现：
+ * 校验仓库在名单内 → 查 PR 是否可登记 → 用 buildReviewRequest 投 chain.pr.review（按 PR+head 幂等）。
+ * lookupPr({ repo, pr }) → { number, state, title, isDraft, headRefName, headSha }；postEvent(event) 投 Hub。
+ * 不写巡检状态文件：审阅结论仍由开 PR 的会话自己看（它本来就在跟这条 PR），避免两个写者改同一份状态。
+ */
+export async function registerPrForReview({ repo, pr, round = 1, session = null, project = null, allowedRepos = null, lookupPr, postEvent } = {}) {
+  if (allowedRepos && !allowedRepos.includes(repo)) return { registered: false, reason: `仓库 ${repo} 不在审阅链名单（${allowedRepos.join(', ')}）` };
+  if (typeof lookupPr !== 'function' || typeof postEvent !== 'function') throw new Error('登记待审阅需要注入 lookupPr 与 postEvent');
+  let found = null;
+  try { found = await lookupPr({ repo, pr: Number(pr) }); }
+  catch (error) { return { registered: false, reason: `查 PR 失败：${error.message}` }; }
+  const verdict = reviewablePr(found);
+  if (!verdict.ok) return { registered: false, reason: verdict.reason };
+  const event = buildReviewRequest({ repo, pr: verdict.number, branch: found.headRefName ?? null, headSha: found.headSha ?? '', session, project, round });
+  const res = await postEvent(event);
+  return { registered: true, number: verdict.number, event: event.id, duplicate: Boolean(res?.duplicate) };
+}
+
 /**
  * 巡检依赖全部可注入：
  * - readAudit()：审计记录；

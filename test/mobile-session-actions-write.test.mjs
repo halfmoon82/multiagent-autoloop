@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { DagServiceError } from '../src/dag-service.mjs';
+import { dagEventType } from '../src/dag-runtime.mjs';
 import { SchedulingSessionError } from '../src/scheduling-session.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
@@ -47,7 +48,9 @@ async function setup(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-session-actions-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const rulesFile = path.join(root, 'rules.json');
-  writeFileSync(rulesFile, JSON.stringify({ rules: [], agents: {}, sources: {} }));
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ source: { name: 'fixture' } }));
+  writeFileSync(rulesFile, JSON.stringify({ agents: { fixture: { use: 'console-acp', access: 'edit' } }, sources: { fixture: {} },
+    rules: ['dev', 'review'].map(role => ({ name: role, when: { source: 'fixture', types: [dagEventType(WORKTREE, role)] }, to: 'fixture', emits: { source: 'fixture', types: ['dag.node.advance'] } })) }));
   const hub = await fakeHub((req, res) => json(res, { cards: [] }));
   const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
   const bound = store.bindDevice({ token: store.createBinding().token, name: '测试手机', platform: 'Android' });

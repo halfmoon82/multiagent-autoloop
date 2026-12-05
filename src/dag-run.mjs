@@ -181,10 +181,49 @@ function detailMalformed(detail) {
   });
 }
 
-// waiting 不烧重试预算（#455）：同一 generation 内 outcome=waiting 的班从满次判定中扣除。
-// attempt 编号照常单调递增（可追溯），但「满 3 换打法 / gate」按有效失败次数判定。
+// Persisted rootRunId wins; historical retries can recover their identity through supersedes.
+export function rootIdentity(run, runs = []) {
+  if (!run) return null;
+  const seen = new Set();
+  let current = run;
+  while (current && !seen.has(current.runId)) {
+    seen.add(current.runId);
+    if (current.rootRunId) return current.rootRunId;
+    if (!current.supersedes) {
+      if (current.nodeId === ROOT_NODE) return current.runId;
+      break;
+    }
+    const previous = runs.find(item => item.runId === current.supersedes
+      && item.project === run.project && item.planId === run.planId);
+    if (!previous) return null;
+    if (seen.has(previous.runId)) return null;
+    current = previous;
+  }
+  // Legacy children have no root ID: retain compatibility only when attribution
+  // is unambiguous. Same-plan reruns must never inherit unknown legacy children.
+  const roots = runs.filter(item => item.nodeId === ROOT_NODE && !item.supersedes && item.project === run.project && item.planId === run.planId);
+  return roots.length === 1 ? (roots[0].rootRunId || roots[0].runId) : null;
+}
+
+export function belongsToRoot(run, root, runs = []) {
+  if (!run || !root || run.project !== root.project || run.planId !== root.planId) return false;
+  const id = rootIdentity(root, runs);
+  return Boolean(id && rootIdentity(run, runs) === id);
+}
+
+export function currentRootOf(run, runs = []) {
+  const identity = rootIdentity(run, runs);
+  if (!identity) return null;
+  return runs.filter(item => item.nodeId === ROOT_NODE && item.project === run.project && item.planId === run.planId && rootIdentity(item, runs) === identity)
+    .reduce((latest, item) => !latest || item.generation > latest.generation || (item.generation === latest.generation && item.attempt > latest.attempt) ? item : latest, null);
+}
+
+// waiting 不烧重试预算（#455），且只扣除本执行实例的 waiting 班。
 export function effectiveAttempt(runs, run) {
+  const identity = rootIdentity(run, runs);
+  const ambiguous = !identity && (runs || []).some(other => other.nodeId === ROOT_NODE && other.project === run.project && other.planId === run.planId);
   const waiting = (runs || []).filter(other => other.project === run.project && other.planId === run.planId
+    && !ambiguous && rootIdentity(other, runs) === identity
     && other.nodeId === run.nodeId && other.role === run.role && other.generation === run.generation
     && other.outcome === 'waiting').length;
   return Math.max(1, run.attempt - waiting);
@@ -339,8 +378,10 @@ export function createRunStore({ directory } = {}) {
       .map(name => loadFile(path.join(directory, name)));
   };
   const nodeKey = run => `${run.project}${run.planId}${run.nodeId}:${run.role}`;
-  const currentRunFor = (project, planId, nodeId, role) => {
-    const candidates = listRuns().filter(run => run.project === project && run.planId === planId && run.nodeId === nodeId && run.role === role);
+  const currentRunFor = (project, planId, nodeId, role, rootRunId = null) => {
+    const all = listRuns();
+    const candidates = all.filter(run => run.project === project && run.planId === planId && run.nodeId === nodeId && run.role === role
+      && rootIdentity(run, all) === rootRunId);
     if (!candidates.length) return null;
     return candidates.reduce((best, run) => (run.generation > best.generation || (run.generation === best.generation && run.attempt > best.attempt)) ? run : best);
   };
@@ -455,13 +496,22 @@ export function createRunStore({ directory } = {}) {
     createAttempt(prevRunId, { reason } = {}) {
       return withRunLock(prevRunId, () => {
         const prev = getRun(prevRunId);
-        const current = currentRunFor(prev.project, prev.planId, prev.nodeId, prev.role);
+        const all = listRuns();
+        const identity = rootIdentity(prev, all);
+        if (!identity && all.some(item => item.nodeId === ROOT_NODE && item.project === prev.project && item.planId === prev.planId)) {
+          throw new DagRunError('AMBIGUOUS_ROOT', `run ${prev.runId} 无法唯一归属 DAG 实例，不得派生 attempt`);
+        }
+        const current = currentRunFor(prev.project, prev.planId, prev.nodeId, prev.role, identity);
         if (current && current.runId !== prev.runId) {
           throw new DagRunError('STALE_RUN', `节点 ${prev.nodeId}:${prev.role} 已有更新的 run ${current.runId}，旧 run 不得再派生 attempt`);
         }
         // 已被用户/控制器取消的 run 不得再派生活跃 attempt；仅 attempts-exhausted 取消（换打法路径）可继续。
         if (prev.status === 'cancelled' && prev.cancelReason !== 'attempts-exhausted') {
           throw new DagRunError('RUN_CANCELLED', `run ${prev.runId} 已取消（${prev.cancelReason ?? '无原因'}），不得再派生 attempt`);
+        }
+        const owner = currentRootOf(prev, all);
+        if (prev.nodeId !== ROOT_NODE && owner && (isTerminal(owner.status) || owner.publish?.cancelRequested)) {
+          throw new DagRunError('DAG_TERMINAL', `DAG ${owner.runId} 已取消/终结，不得再派生子节点 attempt`);
         }
         // 2026-11-16 b7 教训入契约：blocked_unknown 复活必须注明原因。done 在此状态机语义是
         // 「本轮回合结束」（rework 回执同样落 done 并由调度方 createAttempt 重派），不得拦截；
@@ -482,6 +532,7 @@ export function createRunStore({ directory } = {}) {
         return saveRun({
           schema: 1, runId: newRunId(), project: prev.project, planId: prev.planId,
           planDigest: prev.planDigest, nodeId: prev.nodeId, role: prev.role,
+          ...(identity ? { rootRunId: identity } : {}),
           generation, attempt, status: 'queued', slot: null, expectedAdvanceId: null,
           failures: 0, outcome: null, prs: [], appliedAdvance: null, supersededBy: null,
           unknownSince: null, quarantine: false, nodes: prev.nodes,
@@ -503,7 +554,12 @@ export function createRunStore({ directory } = {}) {
         if (run.appliedAdvance && receipt && typeof receipt === 'object' && receipt.advanceId === run.appliedAdvance.advanceId) {
           return { verdict: 'duplicate', failures: run.failures, result: run.appliedAdvance.result };
         }
-        const current = currentRunFor(run.project, run.planId, run.nodeId, run.role);
+        const all = listRuns();
+        const identity = rootIdentity(run, all);
+        if (!identity && all.some(item => item.nodeId === ROOT_NODE && item.project === run.project && item.planId === run.planId)) {
+          return { verdict: 'stale', reason: 'ambiguous-root', failures: run.failures };
+        }
+        const current = currentRunFor(run.project, run.planId, run.nodeId, run.role, identity);
         if (current && current.runId !== run.runId) {
           return { verdict: 'stale', reason: 'superseded-run', failures: run.failures };
         }
@@ -532,15 +588,17 @@ export function createRunStore({ directory } = {}) {
     // 控制器为同一 DAG 的其他节点派生 run：继承根 run 的授权快照，不受“每项目一个活跃 DAG”限制。
     createNodeRun(rootRunId, { nodeId, role } = {}) {
       const root = getRun(rootRunId);
+      if (isTerminal(root.status) || root.publish?.cancelRequested) throw new DagRunError('DAG_TERMINAL', `DAG ${rootRunId} 已取消/终结，不得再创建子节点`);
+      const identity = rootIdentity(root, listRuns()) || root.runId;
       if (!text(nodeId)) throw new DagRunError('BAD_INPUT', '缺少 nodeId');
       if (!['dev', 'review'].includes(role)) throw new DagRunError('BAD_INPUT', `role 必须是 dev/review：${role}`);
-      if (currentRunFor(root.project, root.planId, nodeId, role)) throw new DagRunError('NODE_EXISTS', `节点 ${nodeId}:${role} 的 run 已存在`);
+      if (currentRunFor(root.project, root.planId, nodeId, role, identity)) throw new DagRunError('NODE_EXISTS', `节点 ${nodeId}:${role} 的 run 已存在`);
       return saveRun({
         schema: 1, runId: newRunId(), project: root.project, planId: root.planId,
         planDigest: root.planDigest, nodeId, role, generation: 1, attempt: 1, status: 'queued',
         slot: null, expectedAdvanceId: null, failures: 0, outcome: null, prs: [], appliedAdvance: null,
         supersededBy: null, unknownSince: null, quarantine: false, nodes: root.nodes,
-        authorizationSnapshot: root.authorizationSnapshot, designBaseline: root.designBaseline || null, remoteUrl: root.remoteUrl || null, mirrorPath: root.mirrorPath || null, baseBranch: root.baseBranch || null, baseCommit: root.baseCommit || null, rootRunId: root.rootRunId || root.runId,
+        authorizationSnapshot: root.authorizationSnapshot, designBaseline: root.designBaseline || null, remoteUrl: root.remoteUrl || null, mirrorPath: root.mirrorPath || null, baseBranch: root.baseBranch || null, baseCommit: root.baseCommit || null, rootRunId: identity,
         createdAt: iso(), updatedAt: iso(),
       });
     },

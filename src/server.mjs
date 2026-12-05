@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
 import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, ensureProjectDagRoutes, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
 import { ArchiveError, resumeArchivedSession } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
@@ -699,6 +699,8 @@ async function handleApi(config, req, res, url) {
     try {
       const created = body.retryRemote === true ? await retryProjectRemote(options) : await createProject(options);
       invalidateProjectDiscovery(config);
+      try { await ensureProjectDagRoutes(config, created.path, { check: config.platformCheck || defaultCheck }); }
+      catch (error) { throw new ProjectCreateError('local', 'wiring-failed', `项目已创建并保留，但 DAG 接线失败：${error.message}。修复原因后在平台与模型中重新保存以补接线，不要重新创建项目或远端。`, { status: 503, retryable: true, project: { name: created.name, path: created.path } }); }
       return jsonResponse(res, body.retryRemote === true ? 200 : 201, { project: { name: created.name, path: created.path }, remote: created.remote });
     } catch (error) {
       if (error instanceof ProjectCreateError && error.project) invalidateProjectDiscovery(config);
@@ -949,6 +951,14 @@ export function createConsoleServer(config, schedulingSessions) {
       }
     }
     return jsonResponse(res, 404, { error: '没有这个控制台地址' });
+  });
+  server.on('listening', () => {
+    const address = server.address();
+    if (address && typeof address === 'object') {
+      config.port = address.port;
+      try { refreshConsoleAcpPlugin(config); }
+      catch (error) { console.error(`[console] 刷新 Antigravity ACP 桥接地址失败：${error.message}`); }
+    }
   });
   // §6.3 重启后按 Hub 事项恢复调度会话视图；由启动脚本在 listen 后调用。失败只记录，不阻止控制台启动。
   server.restoreSchedulingSessions = () => schedulingSessions.restoreFromHub().catch(error => {

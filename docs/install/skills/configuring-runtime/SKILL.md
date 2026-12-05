@@ -11,6 +11,8 @@ description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude
 
 本技能是 [安装 Playbook](../../playbook.md) 的判断层：Playbook 给步骤与命令，本技能回答「证据算什么、配置必须怎么一致」。执行动作回到 Playbook 对应步骤。平台身份（WorkBuddy 三个产品）以 Playbook 1.1a 为准，下表只作速查。
 
+新装/升级还必须执行 [会话与 DAG 完整接线教程](../../session-wiring-guide.md)：该教程给出 `migrate-session-wiring.mjs` 的输入来源、零写预览、离线维护应用、中断恢复、预期文件及失败修复。`configure-scheduling` 只装消息/动作两条规则，不代表已接通项目开发/审阅事件或跨区许可。会话选定项目必须是实际进程/ACP/权限主工作区，不靠提示词要求 Agent 自行切目录。默认持久化 worker.capacity=4，保留已有显式有效容量；同一会话仍顺序处理。
+
 ## 何时使用 / 何时不用
 
 **使用**：

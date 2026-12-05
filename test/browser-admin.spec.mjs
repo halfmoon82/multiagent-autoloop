@@ -99,8 +99,8 @@ try {
   assert.deepEqual(platformNames.sort(), ['Antigravity', 'Claude Code', 'Codex', 'Gemini CLI', 'WorkBuddy AI']);
   const antigravitySwitch = page.getByRole('switch', { name: 'Antigravity完全访问' });
   assert.equal(await antigravitySwitch.getAttribute('aria-checked'), 'true', 'verified adapter defaults to full access');
-  assert.equal(await page.getByRole('switch', { name: 'Codex完全访问' }).count(), 0, 'unsupported adapters do not expose a toggle');
-  assert.match(await page.locator('tr[data-platform="codex-full"]').textContent(), /不支持可验证的完全访问模式/);
+  for (const name of ['Codex', 'Claude Code']) assert.equal(await page.getByRole('switch', { name: `${name}完全访问` }).getAttribute('aria-checked'), 'true');
+  assert.match(await page.locator('tr[data-platform="codex-full"]').textContent(), /执行前由控制台许可桥裁定/);
   await page.getByText('工具权限仍由控制台权限矩阵检查并记录', { exact: false }).waitFor();
   assert.equal(await page.locator('tr[data-platform="codex-full"]').count(), 1, 'Codex 平台以可写的 codex-full 为模板');
   assert.equal(await page.locator('tr[data-platform] .admin-name', { hasText: /留学辅导自愈|Codex 可写调度/ }).count(), 0, '执行者名不当平台显示');
@@ -190,11 +190,11 @@ try {
   assert.equal(saved.agents['claude-tier-standard'].model, 'claude-sonnet-5-5');
   assert.deepEqual(saved.agents['workbuddy-tier-light'].command, ['/bin/wb.sh', '--acp', '--permission-mode', 'plan', '--model', 'hy3']);
   assert.equal(saved.agents['workbuddy-tier-standard'].access, 'read');
-  assert.equal(saved.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'codex-full-tier-light');
+  assert.equal(saved.rules.find(r => r.when.types?.includes('dag.auto.dev.light')).to, 'coord-acp-codex-full-tier-light');
   assert.equal(saved.rules.find(r => r.when.types?.includes('dag.auto.review.standard')).to, 'workbuddy-tier-standard');
-  assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full-tier-heavy');
+  assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'coord-acp-codex-full-tier-heavy');
   assert.ok(readdirSync(root).some(f => /^rules\.json\.bak-.*platform-models$/.test(f)));
-  assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { antigravity: true });
+  assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { antigravity: true, 'codex-full': true, claude: true });
   // 已保存后，没配三档的 Gemini 标「新发现」
   await page.locator('tr[data-platform="gemini"] .pill', { hasText: '新发现' }).waitFor();
   await page.screenshot({ path: path.join(output, 'console-admin.png'), fullPage: true });
@@ -202,17 +202,20 @@ try {
   // 关闭开关 → 生成物清掉，调度会话回到主平台
   await page.getByRole('switch', { name: '按档位选模型' }).click();
   await page.getByRole('switch', { name: 'Antigravity完全访问' }).click();
+  await page.getByRole('switch', { name: 'Codex完全访问' }).click();
+  await page.getByRole('switch', { name: 'Claude Code完全访问' }).click();
   await page.locator('#admin-preview', { hasText: '分档已关闭' }).waitFor();
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await page.locator('.pill.off', { hasText: '已关闭' }).waitFor();
   await page.waitForFunction(() => document.querySelector('#admin-save')?.textContent === '保存');
   const off = JSON.parse(readFileSync(rulesFile, 'utf8'));
   assert.ok(!Object.keys(off.agents).some(id => /-tier-/.test(id)));
-  assert.equal(off.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'codex-full');
-  assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { antigravity: false });
+  assert.equal(off.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'coord-acp-codex-full');
+  assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { antigravity: false, 'codex-full': false, claude: false });
   await page.reload();
   await page.getByRole('button', { name: '管理后台', exact: true }).click();
   assert.equal(await page.getByRole('switch', { name: 'Antigravity完全访问' }).getAttribute('aria-checked'), 'false', 'explicit off survives reload');
+  for (const name of ['Codex', 'Claude Code']) assert.equal(await page.getByRole('switch', { name: `${name}完全访问` }).getAttribute('aria-checked'), 'false');
 
   interactiveBuddy = true;
   await page.reload();
