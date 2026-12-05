@@ -39,10 +39,10 @@ for d in plugins acp-runtime-validation; do [ -e "$AGENT_AUTOLOOP_HOME/$d" ] && 
 git -C "$KERNEL_APP" rev-parse HEAD > "$BK/app-commit.txt"      # 代码回滚目标
 # 先确认文件真实存在且非空，再校验：对不存在的路径 sqlite3 会新建一个空库并返回 ok，那是假通过
 [ -s "$BK/hub.db" ] && [ -s "$BK/master.key" ] || { echo "备份不完整：hub.db 或 master.key 缺失/为空，停止"; exit 1; }
-sqlite3 -readonly "$BK/hub.db" "PRAGMA quick_check; SELECT COUNT(*) FROM sqlite_master WHERE type='table';"   # 第一行须为 ok，第二行（表数）须大于 0
+sqlite3 "file:$BK/hub.db?immutable=1" "PRAGMA quick_check; SELECT COUNT(*) FROM sqlite_master WHERE type='table';"   # 第一行须为 ok，第二行（表数）须大于 0
 ```
 
-备份目录含密钥，保持私有，不进仓库、聊天或日志。`restore` 本身也会拒绝缺 `hub.db`/`master.key`、密钥格式损坏或零表的目录。
+这里的 immutable 仅用于官方命令已完成的静态备份，避免系统 SQLite 因快照的 WAL 标记尝试建立旁文件而报错；不要用它核验仍在写入的运行数据库。备份路径含 URI 特殊字符时先按 SQLite URI 规则转义。备份目录含密钥，保持私有，不进仓库、聊天或日志。`restore` 本身也会拒绝缺 `hub.db`/`master.key`、密钥格式损坏或零表的目录。
 
 ## 2. 内核升级
 
