@@ -621,12 +621,22 @@ export function mount(ctx) {
   // 此前用 getBoundingClientRect().top：键盘弹出时系统把页面滚动一段，键盘收起的 resize 触发时仍停在滚动后位置，
   // 量到错误的 top，详情区高度算错且不再重算——输入框悬空、顶部「回会话列表」滑不上去（2026-12-03 主人真机反馈）。
   const fitDetail = () => {
-    if (state.view !== 'detail') { detailView.style.height = ''; return; }
+    if (state.view !== 'detail') { detailView.style.height = ''; detailView.style.minHeight = ''; messageWindow.style.minHeight = ''; return; }
     const vv = window.visualViewport;
     const scroller = detailView.closest('.content');
-    if (!vv || !scroller) { detailView.style.height = ''; return; }
+    if (!vv || !scroller) { detailView.style.height = ''; detailView.style.minHeight = ''; messageWindow.style.minHeight = ''; return; }
     const offset = detailView.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
-    detailView.style.height = `${Math.max(240, Math.floor(scroller.clientHeight - Math.max(0, offset)))}px`;
+    // 可用高度是不变量：详情高不得超过滚动容器可用高度，否则外层出现溢出——系统为露出聚焦输入框
+    // 会把外层滚下去，顶部标题/产物被滚出视口，而消息窗（overscroll contain）与顶部区自身滚动吃掉
+    // 手势拉不回去；关键盘后也可能停在错误高度（2026-12-05 主人真机：键盘+排队消息+立即引导后卡死）。
+    // 此前 240px 下限在键盘上弹（典型可用 ~190px）时必然溢出；CSS min-height:15rem 同样压过内联
+    // height，拟合时一并清零。空间再小也让详情精确等于可用高度： cramped 但输入栏可达、外层零溢出。
+    detailView.style.minHeight = '0';
+    detailView.style.height = `${Math.max(0, Math.floor(scroller.clientHeight - Math.max(0, offset)))}px`;
+    // 设计基线给消息窗 min-height:12rem（大历史区）；键盘把可用高度压到放不下时它会顶爆视图，
+    // 把排队预览与输入栏挤出裁剪区。空间不足（拟合后仍溢出）时内联清零让它让位，恢复后还原。
+    messageWindow.style.minHeight = '';
+    if (detailView.scrollHeight > detailView.clientHeight + 1) messageWindow.style.minHeight = '0px';
   };
   // 键盘收起后系统给出的视口尺寸会分几次到位：复位滚动并在随后几帧内重新定高，直到稳定。
   let refitTimers = [];

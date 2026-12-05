@@ -131,7 +131,8 @@ test('录音器：无录音能力/权限拒绝 → 可降级；正常录音返�
 test('composer 悬浮布局 CSS：详情为 flex 列，消息窗唯一滚动，输入栏 flex:none', () => {
   const css = read('mobile/app/www/pages/sessions.css');
   assert.match(css, /\[data-view="detail"\]:not\(\[hidden\]\)\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column/);
-  assert.match(css, /\.sessions-message-window\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto/);
+  // shrink 999：键盘压缩空间时消息窗先让位，顶部区与输入栏保持可达（2026-12-05 真机卡死修复）。
+  assert.match(css, /\.sessions-message-window\s*\{[^}]*flex:\s*1 999 auto;[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto/);
   assert.match(css, /\.sessions-composer\s*\{[^}]*flex:\s*none/);
   assert.doesNotMatch(css, /resize:\s*vertical/, '移除手动 resize');
   assert.match(css, /resize:\s*none/);
