@@ -1641,12 +1641,8 @@ ${manifest}`;
     try {
       decision = decideByKind({ kind, params, known: record?.knownCalls?.get(params?.toolCall?.toolCallId), workspace: record?.cwd, writableDir: this.writableDir });
       const inspection = decision.toolKind === 'execute' && isReadOnlyInspectionCommand(params?.toolCall?.rawInput?.command);
-      // 2026-12-05 主人定：完全访问下只读检查类命令（含 gh 只读子命令、带引号正则的 rg/grep，见
-      // isReadOnlyInspectionCommand 白名单）默认放行不再出卡；写入范围不可核实的命令仍出卡，
-      // 但卡片带「始终允许」（allow_always，主人显式点选后适配器在本会话内不再询问同类请求）。
-      if (record?.nativeGuard && decision.allow && decision.toolKind === 'execute' && !inspection) {
-        decision = { ...decision, allow: false, ask: true, optionId: decision.rejectOptionId, reason: '完全访问命令的写入范围无法核实，需要主人确认' };
-      }
+      // 2026-12-05 主人定：开了完全访问即一律按权限矩阵放行，不再因「写入范围无法核实」额外出卡（v1.8 #674 引入的回退）；
+      // 矩阵本身判出的卡（受保护直推、跨项目写等）照常保留。
       if (record?.nativeGuard && record.kind === 'design' && !record.planApproved
         && !['read', 'search', 'think'].includes(decision.toolKind)
         && !inspection) {
