@@ -18,6 +18,7 @@ export const DEFAULTS = Object.freeze({
   enabled: false,
   throttleWorkers: true, // 严重级是否降并发（关掉只留告警）
   alerts: true, // 是否发提醒/严重/恢复通知
+  warnAlerts: false, // 提醒级（warn）是否推送；默认只推严重级，减少打扰（主人 2026-12-05 定）
   degradedLimit: 3, // 严重级并发上限（1–5）
   stepSamples: 1, // 恢复时每加 1 路之前需要的连续正常采样数
   staleMinutes: 25, // 状态文件超过该分钟数未更新视为过期（采样周期 10 分钟）
@@ -47,7 +48,7 @@ export function resolveThrottleConfig(raw) {
   if (src.stateFile !== undefined && stateFile !== src.stateFile) issues.push('stateFile 必须是绝对路径，使用默认');
   return {
     config: {
-      enabled: bool('enabled'), throttleWorkers: bool('throttleWorkers'), alerts: bool('alerts'),
+      enabled: bool('enabled'), throttleWorkers: bool('throttleWorkers'), alerts: bool('alerts'), warnAlerts: bool('warnAlerts'),
       degradedLimit: int('degradedLimit', 1, MAX_SLOTS), stepSamples: int('stepSamples', 1, 12),
       staleMinutes: int('staleMinutes', 1, 24 * 60), alertDedupMinutes: int('alertDedupMinutes', 1, 24 * 60), stateFile,
     },
@@ -207,7 +208,7 @@ export function topThree(monitorStateFile) {
 const gb = v => (Number.isFinite(v) ? (Math.round(v * 10) / 10).toFixed(1) : '未知');
 
 // 告警来源（供 CardNotifier 复用现有通知通道）：每次调用返回本轮要发的通知描述。
-// 提醒/严重按监控级别；同级别去重窗口内只发一次；回到 normal 发一条恢复通知。去重状态落盘，重启不刷屏。
+// 严重级推送；提醒级仅在 warnAlerts 开启时推送；同级别去重窗口内只发一次；回到 normal 时只有本轮真推过告警才发恢复通知。去重状态落盘，重启不刷屏。
 export function createMemAlertSource({ root, throttle = memThrottleFor(root), now = Date.now } = {}) {
   const file = path.join(root, ALERT_STATE_FILE);
   return () => {
@@ -222,15 +223,17 @@ export function createMemAlertSource({ root, throttle = memThrottleFor(root), no
     const push = (level, title, body) => out.push({ kind: 'mem-alert', key: `mem-alert:${level}:${at}`, title, body, level });
     if (monitor.level === 'normal') {
       if (st.active !== 'normal') {
+        const alerted = Object.keys(st.sent || {}).length > 0;
         const body = st.active === 'critical' && status.enabled && status.limit < MAX_SLOTS
           ? `本机内存压力已恢复：worker 并发正在分步加回（当前 ${status.limit} 路，逐步回到 ${MAX_SLOTS} 路）。`
           : '本机内存压力已恢复正常。';
-        push('recovered', 'Autoloop 内存已恢复', body);
+        if (alerted) push('recovered', 'Autoloop 内存已恢复', body);
         st.active = 'normal'; st.sent = {};
       }
     } else {
       const last = Number(st.sent?.[monitor.level]);
-      if (!(Number.isFinite(last) && at - last < cfg.alertDedupMinutes * 60000)) {
+      const silent = monitor.level === 'warn' && !cfg.warnAlerts;
+      if (!silent && !(Number.isFinite(last) && at - last < cfg.alertDedupMinutes * 60000)) {
         const top = topThree(cfg.stateFile);
         if (monitor.level === 'warn') {
           push('warn', 'Autoloop 本机内存紧张', `本机内存紧张：swap 已用 ${gb(monitor.swapUsedGB)} GB，前三位占用：${top.length ? top.join('、') : '未知'}。建议先回收按需服务。`);
