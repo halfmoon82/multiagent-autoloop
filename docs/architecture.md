@@ -68,6 +68,7 @@ Codex / WorkBuddy / Claude Code 等执行平台
 - 管理后台按平台保存完全访问设置。只有已验证且明确报告受支持模式的适配器才显示开关；缺省开启，显式关闭保存在 `platform-models.json`。当前 Antigravity 使用 ACP 报告的 `mode=accept-edits`，未验证时保持安全模式。
 - 设置只影响之后新建的普通会话和计划获批后的设计会话。未获批设计会话始终设置并核验 `plan`；完全访问不能覆盖该模式。每个 `session/request_permission` 仍经 `decideByKind` 和权限审计，未知请求 fail closed。不得用 `--dangerously-skip-permissions` 绕过控制台权限处理。
 - 完全访问设置不改变 Hub worker、定时规则或 `rules.json` 中执行者权限。
+- Codex / Claude 的原生完全访问分别使用 agent-full-access / bypassPermissions，常规审批会被原生模式跳过，故由 `session-full-access.mjs` 的每会话本机许可桥把 PreToolUse 转成既有权限请求；Codex 精确信任 SessionFlags hook，Claude 注入会话级 settings。缺省开启，关闭后新会话使用原安全模式。未批准设计的桥额外拒绝写操作；Hub 受控调度桥消费相同平台开关；未知工具出卡。能力文件 0600，关闭撤销，许可不传给其他请求。
 
 ### HTTP 服务 `src/server.mjs`
 
