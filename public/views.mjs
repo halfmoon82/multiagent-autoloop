@@ -369,7 +369,9 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     const detail = request.command || request.title || (request.paths || []).join('\n');
     if (detail) ask.append(el('pre', 'permission-detail', detail));
     const actions = el('div', 'actions');
-    actions.append(button('允许一次', 'session-permission', `${session.id}|${request.id}|allow`, 'primary'), button('拒绝', 'session-permission', `${session.id}|${request.id}|reject`, 'danger'));
+    actions.append(button('允许一次', 'session-permission', `${session.id}|${request.id}|allow`, 'primary'));
+    if (request.canAlways) actions.append(button('始终允许', 'session-permission', `${session.id}|${request.id}|always`));
+    actions.append(button('拒绝', 'session-permission', `${session.id}|${request.id}|reject`, 'danger'));
     ask.append(actions); card.append(ask);
   }
   card.append(...renderDecisionCards(session));

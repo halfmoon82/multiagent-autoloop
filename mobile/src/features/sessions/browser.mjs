@@ -275,11 +275,11 @@ export function createSessionsWrite(client, { fetchImpl } = {}) {
     classify(text) {
       return call('/api/mobile/session-classify', { text: String(text ?? '') });
     },
-    // 会话内决策卡：choice = allow（仅允许一次）| reject（拒绝）。
+    // 会话内决策卡：choice = allow（仅允许一次）| always（始终允许，需上游提供该选项）| reject（拒绝）。
     answerPermission(id, requestId, choice) {
       const sid = encodeURIComponent(String(id ?? '').trim()); const rid = encodeURIComponent(String(requestId ?? '').trim());
       if (!sid || !rid) throw new Error('这条授权请求已失效');
-      if (choice !== 'allow' && choice !== 'reject') throw new Error('答复必须是 allow 或 reject');
+      if (choice !== 'allow' && choice !== 'always' && choice !== 'reject') throw new Error('答复必须是 allow、always 或 reject');
       return call(`/api/mobile/sessions/${sid}/permissions/${rid}`, { choice });
     },
     // 可开会话的平台清单（Codex / Claude Code / WorkBuddy …），只读。

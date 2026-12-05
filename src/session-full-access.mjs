@@ -29,17 +29,29 @@ export function hookPermissionRequest(input) {
   else if (['WebFetch', 'WebSearch'].includes(name)) kind = 'fetch';
   return { sessionId: input.session_id, toolCall: { toolCallId: input.tool_use_id || randomUUID(), title: name, kind, locations,
     rawInput: kind === 'execute' ? { ...raw, command: raw.command || raw.cmd, cwd } : raw },
-  options: [{ optionId: 'allow', name: '允许一次', kind: 'allow_once' }, { optionId: 'deny', name: '拒绝', kind: 'reject_once' }] };
+  options: [{ optionId: 'allow', name: '允许一次', kind: 'allow_once' }, { optionId: 'always', name: '始终允许', kind: 'allow_always' }, { optionId: 'deny', name: '拒绝', kind: 'reject_once' }] };
+}
+
+// 「始终允许」的会话内记忆键：命令类按首个可执行词（gh、rg…），其余按工具名。
+// 主人在决策卡点过一次始终允许后，本会话内同键请求直接放行，不再出卡（2026-12-05 主人定）。
+export function alwaysAllowKey(params) {
+  const call = params?.toolCall || {};
+  if (call.kind === 'execute') {
+    const head = String(call.rawInput?.command || '').trim().split(/[\s;|&]+/)[0] || '';
+    return head ? `execute:${head}` : null;
+  }
+  return call.title ? `tool:${call.title}` : null;
 }
 
 const hookScript = fileURLToPath(new URL('../scripts/native-permission-hook.mjs', import.meta.url));
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 export class NativePermissionBridge {
-  static async create({ directory, decide }) {
+  static async create({ directory, decide, audit = null }) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const bridge = new NativePermissionBridge();
     bridge.token = randomBytes(32).toString('hex');
     bridge.closed = false;
+    bridge.alwaysAllowed = new Set();
     bridge.server = createServer(async (request, response) => {
       if (bridge.closed || request.method !== 'POST' || request.url !== '/permission'
         || request.headers.authorization !== `Bearer ${bridge.token}`) { response.writeHead(403).end(); return; }
@@ -49,10 +61,20 @@ export class NativePermissionBridge {
         const input = JSON.parse(text);
         if (input.hook_event_name === 'SessionStart') { bridge.ready = true; response.end(JSON.stringify({})); return; }
         if (input.hook_event_name !== 'PreToolUse') throw new Error('unsupported hook event');
-        const decision = await decide(hookPermissionRequest(input));
+        const params = hookPermissionRequest(input);
+        const key = alwaysAllowKey(params);
+        if (key && bridge.alwaysAllowed.has(key)) {
+          try { audit?.(params, key); } catch { /* 审计异常不拦放行 */ }
+          response.setHeader('content-type', 'application/json');
+          response.end(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: 'NoMoTo 控制台权限裁定（主人已始终允许）' } }));
+          return;
+        }
+        const decision = await decide(params);
+        const always = decision?.outcome === 'selected' && decision.optionId === 'always';
+        if (always && key) bridge.alwaysAllowed.add(key);
         response.setHeader('content-type', 'application/json');
         response.end(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision:
-          !bridge.closed && decision?.outcome === 'selected' && decision.optionId === 'allow' ? 'allow' : 'deny',
+          !bridge.closed && decision?.outcome === 'selected' && (decision.optionId === 'allow' || always) ? 'allow' : 'deny',
         permissionDecisionReason: 'NoMoTo 控制台权限裁定' } }));
       } catch { response.end(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'NoMoTo 许可桥不可用' } })); }
     });

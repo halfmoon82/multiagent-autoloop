@@ -136,3 +136,15 @@ test('a malformed adapter cannot finish a child while its permission is displaye
   assert.throws(() => requests.finish(id), /without a completed text response/);
   await f.manager.close(child.id); await f.manager.close(parent.id);
 });
+
+test('决策卡无 allow_always 选项时 canAlways=false，答 always 被拒且不消费卡片', async t => {
+  const f = fixture(t, { platform: 'acp', operation: 'absolute' });
+  const session = await f.manager.start({ kind: 'normal', project: f.project, prompt: 'perform one operation', workerLaunch: f.launch });
+  await waitFor(() => f.manager.list()[0]?.pendingPermissions.length === 1);
+  const card = f.manager.list()[0].pendingPermissions[0];
+  assert.equal(card.canAlways, false, '上游只给 allow_once 时没有「始终允许」');
+  assert.throws(() => f.manager.answerPermission(session.id, card.id, 'always'), /没有「始终允许」选项/);
+  assert.equal(f.manager.list()[0].pendingPermissions.length, 1, '卡片未被消费，仍可正常答复');
+  f.manager.answerPermission(session.id, card.id, 'reject');
+  await waitFor(() => f.fake.outcomes['perm-0']);
+});

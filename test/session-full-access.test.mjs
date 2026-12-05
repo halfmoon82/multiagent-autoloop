@@ -114,3 +114,49 @@ test('closed bridge returns explicit denial, and invalid hook input cannot becom
     assert.equal((await guard.invoke(input)).hookSpecificOutput.permissionDecision, 'deny');
   } finally { await guard.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('native full-access: read-only inspection commands (gh list, quoted-regex rg) allow without a card', async () => {
+  const dir = mkdtempSync(path.resolve('test-results/native-inspection-'));
+  mkdirSync(path.join(dir, '.git'));
+  const fake = fakeAcp({ sessionStartHook: true });
+  const manager = new SchedulingSessionManager({ cwd: dir, archiveRoot: path.join(dir, 'runtime'), hubScheduling: false, spawnFn: () => fake.child,
+    sessionLaunch: async () => ({ use: 'claude', platform: 'claude', label: 'Claude', fullAccess: { supported: true, enabled: true, ...nativeFullAccessCapability({ use: 'claude' }, { sessionAdapter: 'native' }) } }) });
+  try {
+    const session = await manager.start({ kind: 'normal', project: dir, prompt: 'inspect' });
+    const guard = manager.sessions.get(session.id).nativeGuard;
+    for (const command of [
+      "gh issue list --search '中央推送 OR 多APK' --state all --limit 100 --json number,title,state,url",
+      "rg -n -i 'central.push|中央推送|多.*(app|apk)|推送服务' docs/fix-ledger.jsonl docs/2026-12-04-central-push*",
+    ]) {
+      const decision = await guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command } });
+      assert.equal(decision.hookSpecificOutput.permissionDecision, 'allow', command);
+    }
+    assert.equal(manager.list()[0]?.pendingPermissions?.length || 0, 0, '只读检查类命令不再出卡（2026-12-05 主人定）');
+  } finally { manager.dispose(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('native full-access: 始终允许后同键命令本会话内直接放行，不再出卡', async () => {
+  const dir = mkdtempSync(path.resolve('test-results/native-always-'));
+  mkdirSync(path.join(dir, '.git'));
+  const fake = fakeAcp({ sessionStartHook: true });
+  const manager = new SchedulingSessionManager({ cwd: dir, archiveRoot: path.join(dir, 'runtime'), hubScheduling: false, spawnFn: () => fake.child,
+    sessionLaunch: async () => ({ use: 'claude', platform: 'claude', label: 'Claude', fullAccess: { supported: true, enabled: true, ...nativeFullAccessCapability({ use: 'claude' }, { sessionAdapter: 'native' }) } }) });
+  try {
+    const session = await manager.start({ kind: 'normal', project: dir, prompt: 'run' });
+    const guard = manager.sessions.get(session.id).nativeGuard;
+    const first = guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command: 'node build-a.mjs' } });
+    await waitFor(() => manager.list()[0]?.pendingPermissions?.length === 1);
+    const card = manager.list()[0].pendingPermissions[0];
+    assert.equal(card.canAlways, true, '卡片带「始终允许」');
+    manager.answerPermission(session.id, card.id, 'always');
+    assert.equal((await first).hookSpecificOutput.permissionDecision, 'allow');
+    const second = await guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command: 'node build-b.mjs' } });
+    assert.equal(second.hookSpecificOutput.permissionDecision, 'allow', '同键（node）命中始终允许');
+    assert.equal(manager.list()[0]?.pendingPermissions?.length || 0, 0, '不再出新卡');
+    const other = guard.invoke({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command: 'python build.py' } });
+    await waitFor(() => manager.list()[0]?.pendingPermissions?.length === 1);
+    assert.equal(manager.list()[0].pendingPermissions[0].command, 'python build.py', '不同键（python）仍出卡');
+    manager.answerPermission(session.id, manager.list()[0].pendingPermissions[0].id, 'reject');
+    assert.equal((await other).hookSpecificOutput.permissionDecision, 'deny');
+  } finally { manager.dispose(); rmSync(dir, { recursive: true, force: true }); }
+});

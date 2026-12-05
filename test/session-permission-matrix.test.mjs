@@ -459,3 +459,31 @@ test('resolveTrustedWritePaths: default, override, empty list, invalid type', as
   assert.deepEqual(resolveTrustedWritePaths([], '/h'), []);
   assert.deepEqual(resolveTrustedWritePaths('nope', '/h'), ['/h/Documents/knowledge-base', '/h/.claude/projects/*/memory']);
 });
+
+// ---- 只读检查类命令白名单（2026-12-05 主人实证：完全访问下 gh issue list / 带正则的 rg 反复出卡）----
+test('isReadOnlyInspectionCommand：引号内正则按字面处理，gh 只读子命令收录', async () => {
+  const { isReadOnlyInspectionCommand } = await import('../src/session-permission.mjs');
+  for (const ok of [
+    "rg -n -i 'central.push|中央推送|多.*(app|apk)|推送服务' docs/fix-ledger.jsonl docs/2026-12-04-central-push* docs/design/x",
+    "grep -rn 'a|(b)' src/",
+    "gh issue list --search '中央推送 OR 多APK' --state all --limit 100 --json number,title,state,url",
+    'gh pr view 675 --json state', 'gh run list --limit 5', 'gh pr checks 667',
+    'cat README.md', 'rg --files',
+  ]) assert.equal(isReadOnlyInspectionCommand(ok), true, ok);
+  for (const bad of [
+    'gh issue close 1', 'gh pr merge 1', 'gh api -X POST /x', 'gh release create v1',
+    'rg "x$(rm -rf ~)" src/', 'rg `id` src/', "rg 'a' src/; node w.mjs",
+    'cat f > out', 'rg --pre ./w x', 'node w.mjs',
+  ]) assert.equal(isReadOnlyInspectionCommand(bad), false, bad);
+});
+
+test('decideByKind：上游提供 allow_always 时透出 allowAlwaysOptionId，自动批准仍只走 allow_once', async () => {
+  const { decideByKind } = await import('../src/session-permission.mjs');
+  const decision = decideByKind({ kind: 'normal', workspace: '/tmp/w', params: {
+    toolCall: { toolCallId: 't1', kind: 'execute', status: 'pending', title: 'npm test', rawInput: { command: 'npm test' } },
+    options: [...ALLOW_ONCE, { optionId: 'always', name: '总是允许', kind: 'allow_always' }],
+  } });
+  assert.equal(decision.allow, true);
+  assert.equal(decision.optionId, 'allow', '控制台自动批准绝不选 allow_always');
+  assert.equal(decision.allowAlwaysOptionId, 'always', '透出给决策卡「始终允许」按钮');
+});
