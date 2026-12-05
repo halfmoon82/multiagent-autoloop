@@ -34,6 +34,17 @@ test('isCloseoutReportComplete：逐项已处理/不需要处理才算完成；�
   assert.equal(isCloseoutReportComplete('【收口汇报】\n- 某项：已处理\n- 另一项：待处理（等主人）'), false);
 });
 
+
+test('isCloseoutReportComplete：巡检项全绿但主任务行未完成 → 不算收口，不出关闭卡（2026-12-05 发布中途被问关闭实证）', () => {
+  const report = `【收口汇报】
+1. 回收 worktree：已处理（已 remove 并删分支）
+2. 补台账：已处理（两条 fix 条目已推 main）
+- 会话主任务：v1.9.0 发布未完成（还有 4 个 PR 在审阅链上）（未完成）
+
+发布流程继续。`;
+  assert.equal(isCloseoutReportComplete(report), false, '主任务行带「未完成」即拦下关闭卡');
+});
+
 test('汇报含未完成项不发卡；全部处理完发一张卡；卡待选时再汇报不重复', async () => {
   const e = env();
   const fake = fakeAcp({ updates: [reply(OPEN)] });
