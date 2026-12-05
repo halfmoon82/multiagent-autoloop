@@ -8,10 +8,10 @@
 | 节点 | 一句话 | 依赖 | 波次 | GitHub |
 | --- | --- | --- | --- | --- |
 | push-service-core | 绑定令牌、身份、幂等、限流封禁、偏好 | 无 | wave-0 | #634 |
-| push-service-delivery | 华为发送、重试、状态分层、24 小时清理、指标 | push-service-core | wave-1 | #634 |
-| console-push-client | 控制台改投集中服务、绑定令牌申请 | push-service-core | wave-1 | #634 |
-| app-push-registration | App Token 上报与点击路由 | push-service-core | wave-1 | #634 |
-| app-push-status-ui | 设置页推送状态行 | app-push-registration | wave-2 | #637 |
+| push-service-delivery | 华为发送、重试、状态分层、24 小时清理、指标 | push-service-core | wave-1 | #635 |
+| console-push-client | 控制台改投集中服务、绑定令牌申请 | push-service-core | wave-1 | #636 |
+| app-push-registration | App Token 上报与点击路由 | push-service-core | wave-1 | #637 |
+| app-push-status-ui | 设置页推送状态行 | app-push-registration | wave-2 | #638 |
 | app-push-bind-ui | 绑定页与明文处理说明 | app-push-registration、console-push-client | wave-2 | #639 |
 | app-push-manage-ui | 已绑定控制台管理与解绑 | app-push-registration、push-service-core | wave-2 | #640 |
 | push-e2e-acceptance | 阶段 A 联通验收清单 | 全部 | wave-3 | #641 |
