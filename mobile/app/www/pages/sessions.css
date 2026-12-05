@@ -83,9 +83,13 @@
   height: calc(100dvh - 12rem); min-height: 15rem; overflow: hidden;
 }
 .page.sessions-detail-open { padding-bottom: 0; }
-.sessions-detail-top { flex: none; max-height: 42%; overflow-y: auto; }
+/* 2026-12-05：flex:none 时子项自然高度之和可超过被键盘压缩的详情视图，输入栏被挤出裁剪区不可见；
+   允许收缩（min-height:0），顶部区自己内部滚动，保证输入栏始终贴在视图内。 */
+.sessions-detail-top { flex: 0 1 auto; min-height: 0; max-height: 42%; overflow-y: auto; }
 .sessions-message-window {
-  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  /* shrink 999：空间不足（键盘上弹）时消息窗先让位到 0，顶部区（标题/产物/队列）只在
+     消息窗归零后才收缩——保证输入栏与顶部区始终可达（2026-12-05 真机卡死修复）。 */
+  flex: 1 999 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   display: flex; flex-direction: column; gap: 0.6rem;
   padding: 0.6rem 0; border-top: 1px solid var(--line);
 }
@@ -266,6 +270,8 @@
 .sessions-message-window { min-height: 5rem; }
 
 /* 大历史区、按需详情与完整队列交互。 */
+/* min-height 是设计基线（大历史区），只在空间充足时生效：键盘压缩详情视图放不下时，
+   fitDetail 会内联清零让消息窗让位（2026-12-05 真机「拉不回去/悬空」修复），基线字面量不动。 */
 .sessions-message-window { min-height: 12rem; }
 .sessions-info-toggle, .sessions-queue-toggle { min-height: 34px; margin: 0; padding: 0.35rem 0.65rem; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--secondary); font-size: 0.66rem; }
 .sessions-info-toggle[aria-expanded="true"], .sessions-queue-toggle[aria-expanded="true"] { background: var(--brand-ink); color: #fff; }
