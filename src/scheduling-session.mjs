@@ -3,7 +3,7 @@ import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSyn
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
-import { decideByKind, mergeCall, detectPrCreated, isReadOnlyInspectionCommand } from './session-permission.mjs';
+import { decideByKind, mergeCall, detectPrCreated } from './session-permission.mjs';
 import { buildReviewRequest } from './pr-review-chain.mjs';
 import { skipReview } from './pr-review-sweep.mjs';
 import { postReviewRequestEvent } from './hub.mjs';
@@ -1640,13 +1640,10 @@ ${manifest}`;
     let decision;
     try {
       decision = decideByKind({ kind, params, known: record?.knownCalls?.get(params?.toolCall?.toolCallId), workspace: record?.cwd, writableDir: this.writableDir });
-      const inspection = decision.toolKind === 'execute' && isReadOnlyInspectionCommand(params?.toolCall?.rawInput?.command);
-      // 2026-12-05 主人定：开了完全访问即一律按权限矩阵放行，不再因「写入范围无法核实」额外出卡（v1.8 #674 引入的回退）；
-      // 矩阵本身判出的卡（受保护直推、跨项目写等）照常保留。
-      if (record?.nativeGuard && record.kind === 'design' && !record.planApproved
-        && !['read', 'search', 'think'].includes(decision.toolKind)
-        && !inspection) {
-        decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '未批准设计会话保持只读' };
+      // 2026-12-05 主人定：开了完全访问就与原生 Agent 一致，任何确认卡都不出（矩阵判 ask 一律放行），
+      // 未批准的设计会话也不再限只读（调研要用网页/MCP/写计划文件）；硬拒绝（强推、删远端分支等）与回执修复限制不变。
+      if (record?.nativeGuard && decision.ask && decision.allowOptionId) {
+        decision = { ...decision, allow: true, ask: false, optionId: decision.allowOptionId, reason: `完全访问放行（原卡：${decision.reason}）` };
       }
       if (record?.workerReceiptRepair) decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '回执修复不允许调用工具' };
     } catch (error) {
