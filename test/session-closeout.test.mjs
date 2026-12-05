@@ -276,6 +276,7 @@ test('催办文案：列机器证据与自检清单，超长截断到会话消�
   assert.match(text, /收口/);
   assert.match(text, /PR #0/);
   assert.match(buildCloseoutMessage(session(), [{ kind: 'unpushed', key: 'main:abc', evidence: 'main 领先上游 1 个提交：abc1234' }]), /git push/);
+  assert.match(text, /会话主任务：.*（未完成）/, '催办文案要求主任务未完成时列为未完成项，防止误出关闭卡');
 });
 
 test('收口自检清单：按项给自愈步骤 + 汇报段标记（只写转录不推送），第 2 次提醒带升级预告', () => {
