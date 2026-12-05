@@ -50,6 +50,22 @@ const settings = (over = {}) => ({
 });
 const opts = { check: async () => {}, catalog, dagProjects: ['/p/auto'] };
 
+test('native Codex and Claude expose guarded full access and retain an explicit off setting at launch', async () => {
+  const config = setup();
+  try {
+    const rows = discoverPlatforms(baseRules(), { catalog, probe: verifiedProbe, includeAntigravity: false });
+    for (const use of ['codex', 'claude']) {
+      const row = rows.find(item => item.use === use);
+      assert.equal(row.fullAccess.supported, true);
+      assert.equal(row.fullAccess.guardedNative, true);
+      const launch = await sessionLaunch(config, 'normal', row.id, { probe: verifiedProbe });
+      assert.equal(launch.fullAccess.enabled, true);
+      writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { [row.id]: false } }));
+      assert.equal((await sessionLaunch(config, 'normal', row.id, { probe: verifiedProbe })).fullAccess.enabled, false);
+    }
+  } finally { rmSync(config.root, { recursive: true, force: true }); }
+});
+
 test('console-backed ACP development tiers keep edit/default and model flags without private rule fields', async () => {
   const raw = baseRules();
   raw.agents.workbuddy = { name: 'WorkBuddy', worker: 'w', use: 'console-acp', access: 'edit', command: ['/bin/codebuddy', '--acp', '--permission-mode', 'default'] };
@@ -597,8 +613,9 @@ test('会话启动：按会话类型给出平台、模型与启动方式；未�
   writeFileSync(config.rulesFile, JSON.stringify(raw, null, 2));
   assert.equal(await sessionLaunch(config, 'design'), null);
   await applyPlatformModels(config, settings(), opts);
-  assert.deepEqual(await sessionLaunch(config, 'design'), { platform: 'codex-full', use: 'codex', tier: 'standard', model: 'kimi-for-coding', label: 'Codex', command: null, fullAccess: { supported: false, enabled: false, modeId: null, configId: null } });
-  assert.deepEqual(await sessionLaunch(config, 'normal'), { platform: 'codex-full', use: 'codex', tier: 'light', model: 'deepseek-v4.1-flash', label: 'Codex', command: null, fullAccess: { supported: false, enabled: false, modeId: null, configId: null } });
+  const fullAccess = { supported: true, enabled: true, modeId: 'agent-full-access', configId: 'mode', guardedNative: true };
+  assert.deepEqual(await sessionLaunch(config, 'design'), { platform: 'codex-full', use: 'codex', tier: 'standard', model: 'kimi-for-coding', label: 'Codex', command: null, fullAccess });
+  assert.deepEqual(await sessionLaunch(config, 'normal'), { platform: 'codex-full', use: 'codex', tier: 'light', model: 'deepseek-v4.1-flash', label: 'Codex', command: null, fullAccess });
   // 新建会话时显式选平台：不依赖「已开启分档」；WorkBuddy 带上启动命令（去掉旧 --model），Claude Code 用别名模型
   assert.deepEqual(await sessionLaunch(config, 'normal', 'workbuddy'), { platform: 'workbuddy', use: 'acp', tier: 'light', model: 'hy4flash-free', label: 'WorkBuddy AI', command: [codebuddy, '--acp'], fullAccess: { supported: false, enabled: false, modeId: null, configId: null } });
   assert.equal((await sessionLaunch(config, 'normal', 'claude')).use, 'claude');

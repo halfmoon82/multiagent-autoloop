@@ -7,6 +7,8 @@ import { localConsoleUrl, workerPluginSource } from './console-acp-plugin.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
 import { createRunStore, isTerminal, rootIdentity, currentRootOf } from './dag-run.mjs';
 import { assertNoRuntimeMaintenance } from './runtime-maintenance.mjs';
+import { nativeFullAccessCapability } from './session-full-access.mjs';
+import { canonicalPlatformId } from './platform-models.mjs';
 
 export function resolveDagWorkerContext(config, context) {
   if (!config.root || !context || typeof context.runId !== 'string') throw new Error('DAG 工作区资料缺失');
@@ -24,15 +26,17 @@ export function resolveDagWorkerContext(config, context) {
 
 export { localConsoleUrl, workerPluginSource };
 
-function workerFullAccess(config, id, command) {
-  const platform = id.replace(/-tier-(?:light|standard|heavy)$/, '');
-  if (platform !== 'antigravity' || path.basename(command[0] || '') !== 'agy') return null;
+function workerFullAccess(config, raw, id, agent) {
+  const native = nativeFullAccessCapability(agent, { sessionAdapter: 'native' });
+  if (!native && path.basename(agent.command?.[0] || '') !== 'agy') return null;
+  const platform = (config.root && canonicalPlatformId(config, raw, agent)) || id.replace(/-tier-(?:light|standard|heavy)$/, '');
+  if (!native && (platform !== 'antigravity' || path.basename(agent.command?.[0] || '') !== 'agy')) return null;
   let enabled = true;
   try {
     const saved = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'), 'utf8'));
     enabled = saved.fullAccessByPlatform?.[platform] !== false;
   } catch { /* Antigravity full access defaults on; ACP readback remains the runtime gate. */ }
-  return { supported: true, enabled, modeId: 'accept-edits', configId: 'mode' };
+  return { supported: true, enabled, ...(native || { modeId: 'accept-edits', configId: 'mode' }) };
 }
 
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
@@ -60,7 +64,7 @@ export function resolveWorkerLaunch(config, body) {
   const model = bridge ? agent.model || defaultModelOf(raw.agents[source]) : defaultModelOf(agent);
   const launchAgent = source ? raw.agents[source] : agent;
   return { project: cwd, launch: { ...resolveSessionExecution(config, source || id, launchAgent, { model }),
-    fullAccess: workerFullAccess(config, source || id, launchAgent.command || []) } };
+    fullAccess: workerFullAccess(config, raw, source || id, launchAgent) } };
 }
 
 const REPAIR_PREFIX = '你上一条消息的回执读不懂（';

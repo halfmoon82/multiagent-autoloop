@@ -19,4 +19,8 @@ test('完整会话接线教程随包分发，playbook 不再以静态 cwd 提示
   assert.doesNotMatch(playbook, /二者可能不同，执行者须显式核对目标项目路径/);
   for (const command of ['--dry-run', '--maintenance', '--maintenance --recover']) assert.ok(guide.includes(command));
   for (const topic of ['worker.capacity', 'sched.command', 'dag.create', '允许', '拒绝', 'worktree', 'provider', '202', 'recovery conflict']) assert.ok(guide.includes(topic), topic);
+  for (const topic of ['native-permission-hook.mjs', 'fullAccess.supported/enabled', 'SessionFlags', '显式关闭', '许可桥未加载', '计划未批准']) assert.ok(guide.includes(topic), topic);
+  assert.ok(shipped.has('scripts/native-permission-hook.mjs'));
+  for (const topic of ['全新安装', '已有安装升级', '新增项目或修改平台设置', 'changed=false', '原角色', '唯一消费者', '未连接手机']) assert.ok(playbook.includes(topic), topic);
+  assert.ok(guide.includes('SessionStart 认证回连'));
 });
