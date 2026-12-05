@@ -1,6 +1,6 @@
 {
   "name": "autoloop-mobile-shell",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "private": true,
   "type": "module",
   "description": "独立移动端前端壳与 Android APK 打包工程；真机打包、签名与安装需单独授权，不由 CI 或 PR 合并触发。",
