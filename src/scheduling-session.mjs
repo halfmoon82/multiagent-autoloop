@@ -3,7 +3,7 @@ import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSyn
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
-import { decideByKind, mergeCall, detectPrCreated } from './session-permission.mjs';
+import { decideByKind, mergeCall, detectPrCreated, isReadOnlyInspectionCommand } from './session-permission.mjs';
 import { buildReviewRequest } from './pr-review-chain.mjs';
 import { skipReview } from './pr-review-sweep.mjs';
 import { postReviewRequestEvent } from './hub.mjs';
@@ -26,6 +26,7 @@ import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
+import { NativePermissionBridge } from './session-full-access.mjs';
 
 // 带附件时用户正文额度（附件清单另计，见 send）。
 const ATTACHMENT_TEXT_LIMIT = 12000;
@@ -729,37 +730,48 @@ export class SchedulingSessionManager {
     if (platform && !launch) throw new SchedulingSessionError(`所选平台「${platform}」不可用于${SESSION_KIND_LABELS[sessionKind]}（未登记、只读或缺少启动命令）`, { status: 400 });
     const use = launch?.use || 'codex';
     const env = { ...process.env, NO_BROWSER: process.env.NO_BROWSER || '1' };
+    let record;
+    const nativeGuard = launch?.fullAccess?.guardedNative && launch.fullAccess.enabled && !workerReceiptRepair
+      ? await NativePermissionBridge.create({ directory: path.join(this.codexHomeDir, 'permission-bridges'),
+        decide: params => record ? this.#decidePermission(params, record) : { outcome: 'cancelled' } }) : null;
+    if (nativeGuard && use === 'codex') {
+      // Only our generated session hooks are trusted; no user-global hooks/config.
+      env.CODEX_CONFIG = JSON.stringify({ hooks: nativeGuard.hooks, features: { hooks: true } });
+      env.INITIAL_AGENT_MODE = 'read-only';
+    }
     let command;
-    if (use === 'codex') {
-      if (this.spawnFn === spawn && !existsSync(this.adapterPath)) throw new SchedulingSessionError('找不到 Codex ACP 适配器，请先运行 npm ci', { status: 500 });
-      // fail closed：专用 CODEX_HOME 准备失败就不启动，绝不回退到继承全局 approval_policy 的环境。
-      try {
-        if (existsSync(this.codexHomeDir) && lstatSync(this.codexHomeDir).isSymbolicLink()) throw new Error('会话专用 CODEX_HOME 不能是符号链接');
-        const targetDir = launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir;
-        env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: this.userCodexHome || defaultUserCodexHome(), model: launch?.model || null });
-      }
-      catch (error) { throw new SchedulingSessionError(`无法准备会话专用 CODEX_HOME：${safeMessage(error)}`, { status: 500 }); }
-      command = [process.execPath, this.adapterPath];
-      if (launch?.program) env.CODEX_PATH = prepareNativeLauncher(this.codexHomeDir, launch);
-    } else if (use === 'claude') {
-      if (this.spawnFn === spawn && !existsSync(this.claudeAdapterPath)) throw new SchedulingSessionError('找不到 Claude Code ACP 适配器，请先运行 npm ci', { status: 500 });
-      command = [process.execPath, this.claudeAdapterPath];
-      if (launch?.program) env.CLAUDE_CODE_EXECUTABLE = prepareNativeLauncher(this.codexHomeDir, launch);
-    } else if (use === 'acp') {
-      command = [...launch.command, ...(launch.model && !isAntigravityLaunch(launch) ? ['--model', launch.model] : [])];
-    } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
+    try {
+      if (use === 'codex') {
+        if (this.spawnFn === spawn && !existsSync(this.adapterPath)) throw new SchedulingSessionError('找不到 Codex ACP 适配器，请先运行 npm ci', { status: 500 });
+        // fail closed：专用 CODEX_HOME 准备失败就不启动，绝不回退到继承全局 approval_policy 的环境。
+        try {
+          if (existsSync(this.codexHomeDir) && lstatSync(this.codexHomeDir).isSymbolicLink()) throw new Error('会话专用 CODEX_HOME 不能是符号链接');
+          const targetDir = launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir;
+          env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: this.userCodexHome || defaultUserCodexHome(), model: launch?.model || null });
+        }
+        catch (error) { throw new SchedulingSessionError(`无法准备会话专用 CODEX_HOME：${safeMessage(error)}`, { status: 500 }); }
+        command = [process.execPath, this.adapterPath];
+        if (launch?.program) env.CODEX_PATH = prepareNativeLauncher(this.codexHomeDir, launch);
+      } else if (use === 'claude') {
+        if (this.spawnFn === spawn && !existsSync(this.claudeAdapterPath)) throw new SchedulingSessionError('找不到 Claude Code ACP 适配器，请先运行 npm ci', { status: 500 });
+        command = [process.execPath, this.claudeAdapterPath];
+        if (launch?.program) env.CLAUDE_CODE_EXECUTABLE = prepareNativeLauncher(this.codexHomeDir, launch);
+      } else if (use === 'acp') {
+        command = [...launch.command, ...(launch.model && !isAntigravityLaunch(launch) ? ['--model', launch.model] : [])];
+      } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
+    } catch (error) { await nativeGuard?.close(); throw error; }
     const runtimeValidation = beginRuntimeValidation(launch?.runtimeValidation, this.now());
-    const workerProcessGroup = Boolean(workerLaunch) && process.platform !== 'win32';
+    const workerProcessGroup = Boolean(workerLaunch || nativeGuard) && process.platform !== 'win32';
     let child;
     try {
       this.#checkWorkspace({ project: projectId, cwd: sessionCwd });
       child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
         ...(workerProcessGroup ? { detached: true } : {}) });
       if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
-    } catch (error) { finishRuntimeValidation(runtimeValidation, { at: this.now() }); throw error; }
+    } catch (error) { await nativeGuard?.close(); finishRuntimeValidation(runtimeValidation, { at: this.now() }); throw error; }
     let stderrTail = '';
 
-    const record = {
+    record = {
       id: randomUUID(),
       kind: sessionKind,
       sessionId: null,
@@ -773,6 +785,7 @@ export class SchedulingSessionManager {
       reportedModel: null,
       tier: launch?.tier || null,
       fullAccess: launch?.fullAccess || null,
+      nativeGuard,
       cwd: sessionCwd,
       status: 'initializing',
       project: projectId,
@@ -867,16 +880,26 @@ export class SchedulingSessionManager {
       this.#checkWorkspace(record);
       this.#saveWorkspace(record);
       const mcpServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling) ? [buildHubMcpServer(this.runtimeRoot || undefined)] : [];
+      const nativeMeta = nativeGuard && use === 'claude' ? { _meta: { claudeCode: { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } } } : {};
       if (workerResume) {
         if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
-        await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers });
+        await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers, ...nativeMeta });
         session = { sessionId: workerResume };
       } else session = await connection.agent.request(methods.agent.session.new, {
         cwd: sessionCwd,
         mcpServers,
+        ...nativeMeta,
       });
       if (!session?.sessionId) throw new SchedulingSessionError('Codex ACP 没有返回会话 ID', { status: 502 });
       record.sessionId = session.sessionId;
+      if (nativeGuard && use === 'claude' && !nativeGuard.ready) throw new Error('Claude 许可桥未加载，未启用完全访问或发送提示词');
+      if (nativeGuard && use === 'codex') {
+        const listed = await connection.agent.request('_codex/hooks/list', { cwd: record.cwd });
+        const hooks = listed?.hooks?.filter(hook => hook.command === nativeGuard.command || JSON.stringify(hook).includes(nativeGuard.command)) || [];
+        if (!hooks.some(hook => /pre.?tool.?use/i.test(JSON.stringify(hook))) || hooks.some(hook => hook.enabled === false)) throw new Error('Codex 未加载控制台许可桥，未发送提示词');
+        const trusted = await connection.agent.request('_codex/hooks/trust', { cwd: record.cwd, hooks: hooks.map(hook => ({ key: hook.key, currentHash: hook.currentHash })) });
+        if (trusted?.trusted !== true) throw new Error('Codex 许可桥未能核验，未发送提示词');
+      }
       if (use === 'acp' && launch?.model) {
         await this.#verifyAcpModel(record, session);
       }
@@ -905,7 +928,8 @@ export class SchedulingSessionManager {
       } else if (sessionKind === 'design') {
         if (record.planApproved) await this.#applyApprovedDesign(record);
         else await this.#applyDesignGuards(record);
-      } else await this.#applySandboxMode(record, sessionKind === 'normal' && !workerReceiptRepair ? 'workspace-write' : 'read-only');
+      } else await this.#applySandboxMode(record, sessionKind === 'normal' && !workerReceiptRepair
+        ? nativeGuard ? launch.fullAccess.modeId : 'workspace-write' : 'read-only');
       workerSignal?.throwIfAborted();
       record.status = 'idle';
 
@@ -1475,7 +1499,7 @@ ${manifest}`;
     const cleanupWarnings = [];
     try {
       if (record.sessionId) {
-        if (record.workerSession) {
+        if (record.workerSession || record.nativeGuard) {
           for (const method of [methods.agent.session.cancel, methods.agent.session.close]) {
             const warning = await workerCloseRequest(record.connection, method, record.sessionId);
             if (warning) cleanupWarnings.push(warning);
@@ -1578,7 +1602,7 @@ ${manifest}`;
       const fullAccess = record.fullAccess?.supported && record.fullAccess.enabled ? record.fullAccess : { configId: 'mode', modeId: 'default' };
       return this.#applyPlatformMode(record, fullAccess.modeId, fullAccess.configId);
     }
-    await this.#applySandboxMode(record, 'workspace-write');
+    await this.#applySandboxMode(record, record.nativeGuard ? record.fullAccess.modeId : 'workspace-write');
     const applied = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: 'collaboration_mode', value: 'default' });
     const options = Array.isArray(applied?.configOptions) ? applied.configOptions : [];
     if (!options.some(option => option.id === 'collaboration_mode' && option.currentValue === 'default')) throw new Error('无法将协作模式设置为 default');
@@ -1613,6 +1637,15 @@ ${manifest}`;
     let decision;
     try {
       decision = decideByKind({ kind, params, known: record?.knownCalls?.get(params?.toolCall?.toolCallId), workspace: record?.cwd, writableDir: this.writableDir });
+      const inspection = decision.toolKind === 'execute' && isReadOnlyInspectionCommand(params?.toolCall?.rawInput?.command);
+      if (record?.nativeGuard && decision.allow && decision.toolKind === 'execute' && !inspection) {
+        decision = { ...decision, allow: false, ask: true, optionId: decision.rejectOptionId, reason: '完全访问命令的写入范围无法核实，需要主人确认' };
+      }
+      if (record?.nativeGuard && record.kind === 'design' && !record.planApproved
+        && !['read', 'search', 'think'].includes(decision.toolKind)
+        && !inspection) {
+        decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '未批准设计会话保持只读' };
+      }
       if (record?.workerReceiptRepair) decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '回执修复不允许调用工具' };
     } catch (error) {
       decision = { allow: false, reason: `裁定异常：${safeMessage(error)}`, optionId: null, toolKind: null, command: '', paths: [], title: '' };
@@ -2083,8 +2116,9 @@ ${manifest}`;
     if (record.status === 'running' || record.status === 'initializing') this.#recordRuntimeValidation(record, false);
     record.closed = true;
     this.#cancelPendingPermissions(record);
+    record.nativeGuard?.close().catch(() => {});
     try { record.connection?.close(); } catch {}
-    if (record.workerSession) return record.termination ||= terminateWorkerChild(record.child, record.workerProcessGroup)
+    if (record.workerSession || record.nativeGuard) return record.termination ||= terminateWorkerChild(record.child, record.workerProcessGroup)
       .finally(() => this.sessions.delete(record.id));
     this.sessions.delete(record.id);
     try { record.child?.kill('SIGTERM'); } catch {}

@@ -37,11 +37,27 @@ function fixture(t) {
   ] };
   writeFileSync(config.rulesFile, JSON.stringify(raw));
   const tiers = prefix => Object.fromEntries(['light', 'standard', 'heavy'].map(tier => [tier, `${prefix}-${tier}`]));
-  const settings = { enabled: true, platforms: { codex: tiers('cx'), claude: tiers('cl') },
+  const settings = { enabled: true, fullAccessByPlatform: { codex: false, claude: false }, platforms: { codex: tiers('cx'), claude: tiers('cl') },
     roles: { dev: { primary: 'codex', fallback: 'claude' }, review: { primary: 'claude', fallback: 'codex' }, coord: { primary: 'codex', fallback: 'claude' } },
     sessions: { coord: { tier: 'standard' }, normal: { platform: 'codex', tier: 'light' }, design: { platform: 'claude', tier: 'light' } } };
   return { config, raw, settings, project, userHome, read: () => JSON.parse(readFileSync(config.rulesFile, 'utf8')) };
 }
+
+test('project aliases consume the canonical platform full-access switch', t => {
+  const f = fixture(t);
+  for (const use of ['codex', 'claude']) {
+    const canonical = `${use}-full`;
+    const alias = `project-${use}`;
+    const command = ['console-session', alias];
+    const agent = { use, worker: 'local', access: 'full' };
+    writeFileSync(f.config.rulesFile, JSON.stringify({ agents: {
+      [canonical]: agent, [alias]: agent,
+      bridge: { use: 'console-acp', access: 'edit', command },
+    }, rules: [] }));
+    writeFileSync(path.join(f.config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { [canonical]: false } }));
+    assert.equal(resolveWorkerLaunch(f.config, { cwd: f.project, command }).launch.fullAccess.enabled, false, use);
+  }
+});
 
 test('native tier models replace command model overrides while preserving provider arguments', t => {
   const f = fixture(t);
@@ -328,6 +344,7 @@ for (const platform of ['codex', 'claude']) {
   test(`${platform} registered bridge uses native controlled launch and project-bound resume`, async t => {
     const f = fixture(t);
     const raw = f.read();
+    writeFileSync(path.join(f.config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { codex: false, claude: false } }));
     const command = ['console-session', platform];
     raw.agents.bridge = { use: 'console-acp', access: 'edit', worker: 'local', command, model: `${platform}-exact` };
     writeFileSync(f.config.rulesFile, JSON.stringify(raw));

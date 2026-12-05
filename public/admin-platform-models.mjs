@@ -169,6 +169,7 @@ export function initAdmin({ api, toast }) {
         toggle.setAttribute('aria-label', `${platform.name}完全访问`);
         toggle.addEventListener('click', () => change(d => { d.fullAccessByPlatform[platform.id] = !d.fullAccessByPlatform[platform.id]; }));
         row.append(label, toggle); accessCell.append(row);
+        if (platform.fullAccess.guardedNative) accessCell.append(el('small', 'dim', '原生完全访问；执行前由控制台许可桥裁定，跨区仍需允许。'));
       } else {
         accessCell.append(el('small', 'dim', platform.sessionCapable ? '当前平台不支持可验证的完全访问模式' : '不适用于会话'));
       }

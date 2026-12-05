@@ -163,6 +163,15 @@ function tokenize(command, onWriteRedirect = () => {}) {
   return segments;
 }
 
+// Conservative inspection subset for native hooks before design approval.
+export function isReadOnlyInspectionCommand(command) {
+  if (typeof command !== 'string' || /[$`<>()[\]{}]/.test(command)) return false;
+  const segments = tokenize(command);
+  const allowed = new Set(['cat', 'head', 'tail', 'pwd', 'ls', 'wc', 'grep', 'rg']);
+  return segments.length > 0 && segments.every(tokens => allowed.has(tokens[0]?.text)
+    && !tokens.some(token => /^--(?:pre|hostname-bin)(?:=|$)/.test(token.text)));
+}
+
 // Shell output files are not represented by ACP edit locations. Resolve literal targets
 // with the same realpath boundary; expansions or changed shell scopes require a card.
 function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChanged = false) {
