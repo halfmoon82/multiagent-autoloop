@@ -111,6 +111,15 @@ export function quarantineCorruptDetours(config) {
   return true;
 }
 
+/** 持锁写路径专用：调用方已持有状态锁（如平台分档保存在同一把锁内改写 rules.json），
+ *  用 updater 原地改写绕行登记；本函数不取锁、不碰 rules.json。 */
+export function updateDetoursUnlocked(config, updater) {
+  const detours = readDetours(config);
+  const next = updater(detours) || detours;
+  writeDetours(config, next);
+  return next;
+}
+
 let detourPersister = null; // 测试注入：写 detours.json 的实现，用于验证回滚路径
 export function setDetourPersisterForTest(fn) { detourPersister = fn; }
 

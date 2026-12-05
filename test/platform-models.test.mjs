@@ -8,6 +8,7 @@ import {
 } from '../src/platform-models.mjs';
 import { loadEnabledTiers } from '../src/dag-tier.mjs';
 import { resolveFallback, loadPolicy } from '../src/detour-policy.mjs';
+import { recordDetour, markProbeResult, readDetours } from '../src/detour.mjs';
 import { loadConsoleConfig, saveMaxSessions } from '../src/config.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { initialDraft } from '../public/admin-platform-models.mjs';
@@ -580,10 +581,69 @@ test('超长项目名：分档事件类型按 64 字符截短，与派发方一�
   }
 });
 
-test('有进行中的频限绕行涉及分档规则或调度会话规则时拒绝保存', async () => {
+test('进行中绕行不挡保存：被拦分档模型已更换 → 绕行随保存关闭，规则指向新模型执行者', async () => {
   const config = setup();
-  writeFileSync(path.join(config.root, 'detours.json'), JSON.stringify({ detours: [{ id: 'x', status: 'detoured', blockedAt: '2026-11-19T00:00:00Z', blockedAgent: 'codex-full', evidence: 'e', fallbackAgent: 'claude', rules: [{ name: '调度会话执行', originalTo: 'codex-full' }], probe: { cooldownMinutes: 30 }, lastProbeAt: null, lastProbeOk: null, history: [] }] }));
-  await assert.rejects(() => applyPlatformModels(config, settings(), opts), /频限绕行/);
+  await applyPlatformModels(config, settings(), opts);
+  // 规则目标按再生成后的实际形态取（当前经受控桥 coord-acp-* 派发），不硬编码执行者 id。
+  const targetOf = name => rulesOf(config).rules.find(r => r.name === name).to;
+  const heavy = targetOf('DAG自动开发·heavy');
+  const fallbackHeavy = heavy.replace('workbuddy', 'claude');
+  recordDetour(config, { id: 'd1', blockedAgent: heavy, blockedModel: 'deepseek-v4-pro', evidence: '429', fallbackAgent: fallbackHeavy, ruleNames: ['DAG自动开发·heavy'] });
+  assert.equal(targetOf('DAG自动开发·heavy'), fallbackHeavy, '登记后已改派');
+  const changed = settings({ platforms: { ...settings().platforms, workbuddy: { light: 'hy4flash-free', standard: 'hy4std', heavy: 'hy5-pro' } } });
+  const result = await applyPlatformModels(config, changed, opts);
+  const saved = rulesOf(config);
+  assert.equal(saved.agents['workbuddy-tier-heavy'].command.at(-1), 'hy5-pro', '保存生效：新模型');
+  assert.equal(saved.rules.find(r => r.name === 'DAG自动开发·heavy').to, heavy, '模型已换，规则回到被拦执行者');
+  const [detour] = readDetours(config);
+  assert.equal(detour.status, 'reverted');
+  assert.match(detour.history.at(-1).note, /已更换/);
+  assert.deepEqual(result.detours.closed.map(item => item.id), ['d1']);
+});
+
+test('进行中绕行不挡保存：被拦模型未变 → 绕行保留，再生成规则重新改派，探测恢复后仍能回归', async () => {
+  const config = setup();
+  await applyPlatformModels(config, settings(), opts);
+  const targetOf = name => rulesOf(config).rules.find(r => r.name === name).to;
+  const heavy = targetOf('DAG自动开发·heavy');
+  const light = targetOf('DAG自动开发·light');
+  const fallbackHeavy = heavy.replace('workbuddy', 'claude');
+  recordDetour(config, { id: 'd2', blockedAgent: heavy, evidence: '429', fallbackAgent: fallbackHeavy, ruleNames: ['DAG自动开发·heavy'] });
+  const changed = settings({ sessions: { ...settings().sessions, normal: { platform: 'claude', tier: 'light' } } });
+  const result = await applyPlatformModels(config, changed, opts);
+  assert.equal(targetOf('DAG自动开发·heavy'), fallbackHeavy, '再生成后仍保持绕行改派');
+  assert.equal(targetOf('DAG自动开发·light'), light, '其余分档规则不受影响');
+  const [detour] = readDetours(config);
+  assert.equal(detour.status, 'detoured');
+  assert.deepEqual(detour.rules, [{ name: 'DAG自动开发·heavy', originalTo: heavy }]);
+  assert.deepEqual(result.detours.kept, ['d2']);
+  const revert = markProbeResult(config, 'd2', true);
+  assert.deepEqual(revert.reverted, ['DAG自动开发·heavy'], '核实恢复后照常回归');
+  assert.equal(targetOf('DAG自动开发·heavy'), heavy);
+});
+
+test('进行中绕行不挡保存：调度规则开启分档后不再经过被拦的平台级执行者 → 绕行随保存关闭', async () => {
+  const raw = baseRules();
+  raw.rules.find(r => r.name === '调度会话执行').to = 'claude'; // 绕行期间已改派
+  const config = setup(raw);
+  writeFileSync(path.join(config.root, 'detours.json'), JSON.stringify({ detours: [{ id: 'd3', status: 'detoured', blockedAt: '2026-11-19T00:00:00Z', blockedAgent: 'codex-full', evidence: 'e', fallbackAgent: 'claude', rules: [{ name: '调度会话执行', originalTo: 'codex-full' }], probe: { cooldownMinutes: 30 }, lastProbeAt: null, lastProbeOk: null, history: [] }] }));
+  const result = await applyPlatformModels(config, settings(), opts);
+  const coordTo = rulesOf(config).rules.find(r => r.name === '调度会话执行').to;
+  assert.ok(coordTo.includes('codex-full-tier-light'), `调度规则指向 codex-full light 档：${coordTo}`);
+  assert.equal(readDetours(config)[0].status, 'reverted');
+  assert.match(result.detours.closed[0].reason, /不再经过/);
+});
+
+test('与分档/调度无关的绕行不影响保存：登记原样保留，规则维持改派', async () => {
+  const raw = baseRules();
+  raw.rules.find(r => r.name === '旧链开发').to = 'claude';
+  const config = setup(raw);
+  writeFileSync(path.join(config.root, 'detours.json'), JSON.stringify({ detours: [{ id: 'd4', status: 'detoured', blockedAt: '2026-11-19T00:00:00Z', blockedAgent: 'workbuddy', evidence: 'e', fallbackAgent: 'claude', rules: [{ name: '旧链开发', originalTo: 'workbuddy' }], probe: { cooldownMinutes: 30 }, lastProbeAt: null, lastProbeOk: null, history: [] }] }));
+  const before = readFileSync(path.join(config.root, 'detours.json'), 'utf8');
+  const result = await applyPlatformModels(config, settings(), opts);
+  assert.equal(result.detours, undefined, '无关绕行不出现在保存结果里');
+  assert.equal(readFileSync(path.join(config.root, 'detours.json'), 'utf8'), before, '登记原样保留');
+  assert.equal(rulesOf(config).rules.find(r => r.name === '旧链开发').to, 'claude');
 });
 
 test('中台校验失败时 rules.json 不变、其它配置也不写', async () => {

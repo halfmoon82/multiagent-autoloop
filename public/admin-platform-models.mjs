@@ -270,7 +270,13 @@ export function initAdmin({ api, toast }) {
     const platforms = Object.fromEntries(Object.entries(draft.platforms).filter(([, tiers]) => TIERS.some(([tier]) => String(tiers?.[tier] || '').trim())));
     try {
       const result = await api('/api/admin/platform-models', { method: 'PUT', body: JSON.stringify({ ...draft, platforms, fullAccessByPlatform: draft.fullAccessByPlatform }) });
-      saving = false; toast(`已保存，备份 ${result.backup}`); await load();
+      saving = false;
+      const detourNotes = [
+        ...(result.detours?.closed || []).map(item => `绕行 ${item.id} 已关闭（${item.reason}）`),
+        ...(result.detours?.kept || []).map(id => `绕行 ${id} 继续生效`),
+      ];
+      toast(`已保存，备份 ${result.backup}${detourNotes.length ? `；${detourNotes.join('；')}` : ''}`);
+      await load();
     } catch (failure) { saving = false; error = failure.message; rerender(); }
   }
 
