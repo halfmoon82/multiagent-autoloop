@@ -80,20 +80,25 @@ function setup(ctx, doc, win, root, F) {
   // 资源错误会污染壳级「无脚本错误」断言与真机控制台（2026-11-24 回归实测）。
   const normalize = value => (Array.isArray(value) ? value : []);
   let initialStarted = false;
+  // 返回是否真正启动。会话入口已带数据（entry=session）时不得启动/不得覆盖：
+  // 2026-12-05 主人实证——首开先看到别会话产物、退出重进才正确，即懒加载把会话列表冲成全局聚合。
   function startInitialLoad() {
-    if (initialStarted) return;
+    if (initialStarted || browser.entry !== 'global') return false;
     initialStarted = true;
     const initial = typeof hooks.artifacts === 'function' ? hooks.artifacts() : [];
     browser = createArtifactBrowser({ ...browser, artifacts: normalize(initial) });
     if (initial && typeof initial.then === 'function') {
+      // 全局响应迟到时用户可能已进入会话入口：只在全球入口仍生效时落地，不冲掉会话产物。
       initial
-        .then(list => { browser = createArtifactBrowser({ ...browser, artifacts: normalize(list) }); render(); })
-        .catch(() => { browser = setError(browser, '产物列表加载失败，可重试'); render(); });
+        .then(list => { if (browser.entry !== 'global') return; browser = createArtifactBrowser({ ...browser, artifacts: normalize(list) }); render(); })
+        .catch(() => { if (browser.entry !== 'global') return; browser = setError(browser, '产物列表加载失败，可重试'); render(); });
     }
+    return true;
   }
   if (!root.hidden) startInitialLoad();
   else {
-    const visibilityObserver = new MutationObserver(() => { if (!root.hidden) { visibilityObserver.disconnect(); startInitialLoad(); } });
+    // 只有真正启动了全局装载才停止观察：会话入口首开时保留观察，回到全局页可见时再装载。
+    const visibilityObserver = new MutationObserver(() => { if (!root.hidden && startInitialLoad()) visibilityObserver.disconnect(); });
     visibilityObserver.observe(root, { attributes: true, attributeFilter: ['hidden'] });
   }
 

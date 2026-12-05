@@ -195,3 +195,39 @@ test('pages/artifacts.mjs 含三态字面量标记（设计 verifier 依赖）',
   const src = readFileSync(new URL('../mobile/app/www/pages/artifacts.mjs', import.meta.url), 'utf8');
   for (const m of ['download-start', 'download-success', 'download-failed']) assert.ok(src.includes(m), m);
 });
+
+// 2026-12-05 主人实证回归：App 从会话产物入口首次进入，先看到别会话/全局的产物，退出重进才正确。
+// 根因：首次可见时全局懒加载（hooks.artifacts）无条件覆盖 browser.artifacts——先清成 []，全局 Promise
+// 解析后再整表替换成全局聚合，把刚装载的会话产物冲掉；第二次进入时懒加载已消费，所以表现正常。
+const SESSION_ROW = { id: 's2:docs/session-b.md', name: 'session-b.md', path: 'docs/session-b.md', sessionId: 's2', taskLabel: '本会话任务', sizeText: '1KB', kindLabel: 'MD' };
+const GLOBAL_ROW = { id: 's1:docs/other-session.md', name: 'other-session.md', path: 'docs/other-session.md', sessionId: 's1', taskLabel: '别的会话', sizeText: '2KB', kindLabel: 'MD' };
+
+test('会话入口首开：全局懒加载不得覆盖会话产物列表', { skip }, async t => {
+  const page = await boot(t, { artifacts: [GLOBAL_ROW], artifactFile: {} });
+  await page.evaluate(row => {
+    const root = document.getElementById('page-artifacts');
+    root.hidden = true; // App 启动即挂载全部页面，产物页初始不可见
+    window.__mod.mount(window.__ctx, { feature: window.__F });
+    window.__ctx.hooks.openSessionArtifacts('s2', { artifacts: [row] }); // 会话入口进入（同步列表）
+    root.hidden = false; // selectTab 使页面可见 → 触发懒加载观察者
+  }, SESSION_ROW);
+  await page.waitForTimeout(80); // 等 MutationObserver 与全局 Promise 链跑完
+  const rows = await page.$$eval('.artifacts-row', nodes => nodes.map(n => n.textContent));
+  assert.equal(rows.length, 1, '只显示本会话产物');
+  assert.match(rows[0], /session-b\.md/);
+});
+
+test('全局装载进行中切到会话入口：迟到的全局响应不得冲掉会话产物', { skip }, async t => {
+  const page = await boot(t, { artifacts: [], artifactFile: {} });
+  await page.evaluate(row => {
+    const root = document.getElementById('page-artifacts');
+    window.__ctx.hooks.artifacts = () => new Promise(resolve => { window.__resolveGlobal = resolve; });
+    window.__mod.mount(window.__ctx, { feature: window.__F }); // root 可见：全局装载启动，Promise 悬挂
+    window.__ctx.hooks.openSessionArtifacts('s2', { artifacts: [row] });
+    window.__resolveGlobal([{ id: 's1:docs/other-session.md', name: 'other-session.md', path: 'docs/other-session.md', sessionId: 's1', taskLabel: '别的会话', sizeText: '2KB', kindLabel: 'MD' }]);
+  }, SESSION_ROW);
+  await page.waitForTimeout(80);
+  const rows = await page.$$eval('.artifacts-row', nodes => nodes.map(n => n.textContent));
+  assert.equal(rows.length, 1, '迟到的全局响应不得覆盖会话产物');
+  assert.match(rows[0], /session-b\.md/);
+});
