@@ -227,7 +227,7 @@ test('降级状态写进根 run（控制台 API 可见上限与原因），恢�
 // ── 告警 ──
 test('告警：提醒、严重文案按 PRD 8.2；同级别 30 分钟内只发一次；恢复发一条恢复通知', () => {
   let t = 100_000_000;
-  const f = fixture({ config: { enabled: true } });
+  const f = fixture({ config: { enabled: true, warnAlerts: true } });
   writeFileSync(path.join(f.monDir, 'samples-2026-12-03.jsonl'), JSON.stringify({ ts: t, topProcs: [
     { pid: 1, rssMB: 900, comm: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' }, { pid: 2, rssMB: 800, comm: 'node' }, { pid: 3, rssMB: 700, comm: 'java' }, { pid: 4, rssMB: 1, comm: 'x' },
   ] }) + '\n');
@@ -255,6 +255,24 @@ test('告警：提醒、严重文案按 PRD 8.2；同级别 30 分钟内只发�
   t += 10 * MIN; f.writeMonitor({ level: 'normal', updatedAt: t, pressure: 'normal', swapUsedGB: 5 });
   assert.equal(source().length, 0, '恢复通知只发一条');
   assert.equal(new Set([...warn, ...crit, ...rec].map(d => d.key)).size, 3, '每条通知去重键唯一');
+});
+
+test('告警：默认不推提醒级，只推严重级；只经历提醒级的回落不发恢复通知', () => {
+  let t = 100_000_000;
+  const f = fixture({ config: { enabled: true } });
+  const source = createMemAlertSource({ root: f.root, throttle: createMemThrottle({ root: f.root, log: () => {} }), now: () => t });
+  f.writeMonitor({ level: 'warn', updatedAt: t, pressure: 'warn', swapUsedGB: 4.3 });
+  assert.deepEqual(source(), [], '提醒级默认静默');
+  t += 10 * MIN; f.writeMonitor({ level: 'normal', updatedAt: t, pressure: 'normal', swapUsedGB: 4 });
+  assert.deepEqual(source(), [], '没推过告警就不发恢复');
+  t += 10 * MIN; f.writeMonitor({ level: 'warn', updatedAt: t, pressure: 'warn', swapUsedGB: 4.5 });
+  assert.deepEqual(source(), []);
+  t += 10 * MIN; f.writeMonitor({ level: 'critical', updatedAt: t, pressure: 'critical', swapUsedGB: 6.2 });
+  assert.deepEqual(source().map(d => d.level), ['critical']);
+  t += 10 * MIN; f.writeMonitor({ level: 'warn', updatedAt: t, pressure: 'warn', swapUsedGB: 5 });
+  assert.deepEqual(source(), [], '严重回落到提醒级也不推提醒');
+  t += 10 * MIN; f.writeMonitor({ level: 'normal', updatedAt: t, pressure: 'normal', swapUsedGB: 4 });
+  assert.deepEqual(source().map(d => d.level), ['recovered'], '推过严重级后回落发一条恢复');
 });
 
 test('告警：关闭或无配置时不产生任何通知', () => {
