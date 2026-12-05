@@ -122,7 +122,7 @@ function boot() {
     baseUrl: $('base-url'), bindName: $('bind-name'), bindPayload: $('bind-payload'), bindSubmit: $('bind-submit'), bindStatus: $('bind-status'),
     scanBind: $('scan-bind'), albumBind: $('album-bind'), scanCancel: $('scan-cancel'), scanVideo: $('scan-video'), scanStatus: $('scan-status'),
     unlock: $('unlock'), lockError: $('lock-error'),
-    deviceName: $('device-name'), connectionStatus: $('connection-status'),
+    deviceName: $('device-name'), consoleIndicator: $('console-indicator'), connectionStatus: $('connection-status'),
     connectionError: $('connection-error'), reconnect: $('reconnect'), rebind: $('rebind'),
   };
 
@@ -298,6 +298,9 @@ function boot() {
     renderViewState();
   }
   hooks.openSettings = openSettings;
+  els.consoleIndicator.addEventListener('click', () => openSettings());
+  // 切换/改名/添加控制台后即时刷新顶栏指示（consoleListeners 由 hooks.consoles 各动作触发）。
+  hooks.consoles.subscribe(() => render());
   for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab.dataset.tab));
 
   hooks.pushView = view => { stack.push(view); renderViewState(); };
@@ -699,6 +702,16 @@ function boot() {
     els.bindStatus.textContent = bindMessage;
     els.lockError.textContent = state.lockError || '';
     els.deviceName.textContent = state.device?.name || '未绑定设备';
+    // 当前控制台常显（2026-12-05 主人定，设计稿 docs/2026-12-05-app-header-console-indicator.md）：
+    // 与设置页「当前控制台」同一数据源，自定义名优先、缺省地址；未绑定不显示。
+    const currentConsole = (hooks.consoles?.list?.() || []).find(item => item.current) || null;
+    const consoleName = currentConsole ? String(currentConsole.name || currentConsole.origin || '') : '';
+    els.consoleIndicator.hidden = !consoleName;
+    if (consoleName) {
+      const label = `控制台：${consoleName}`;
+      if (els.consoleIndicator.textContent !== label) els.consoleIndicator.textContent = label;
+      els.consoleIndicator.title = String(currentConsole.origin || consoleName);
+    }
     els.connectionStatus.setAttribute('aria-label', connectionLabel());
     els.connectionStatus.title = connectionLabel();
     els.connectionStatus.dataset.state = state.connection;

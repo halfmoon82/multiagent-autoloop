@@ -60,7 +60,7 @@
     <!-- 主界面：仅生物识别通过后显示。各页面模块只改自己的容器，跨页互调走 ctx.hooks。 -->
     <main id="app-main" class="screen" hidden aria-label="控制台">
       <header class="app-header">
-        <div class="brand"><img class="brand-gem" src="./icon.svg" alt="" aria-hidden="true" width="40" height="40"><div><!-- design:brand-name-nomoto --><strong>NoMoTo</strong><small id="device-name">未绑定设备</small></div></div>
+        <div class="brand"><img class="brand-gem" src="./icon.svg" alt="" aria-hidden="true" width="40" height="40"><div><!-- design:brand-name-nomoto --><strong>NoMoTo</strong><small id="device-name">未绑定设备</small><button id="console-indicator" class="console-indicator" type="button" hidden aria-label="当前控制台，点按打开设备与偏好"></button></div></div>
         <div class="header-meta">
           <span id="connection-status" class="connection-dot" data-state="offline" role="img" aria-label="未连接" title="未连接"></span>
           <div id="project-filter-root" aria-label="全局项目筛选"></div>

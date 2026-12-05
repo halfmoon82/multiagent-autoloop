@@ -35,6 +35,9 @@ body {
 .brand { display: flex; align-items: center; gap: 0.6rem; margin: 0 0 1.2rem; }
 .brand strong { display: block; font-size: 1.15rem; letter-spacing: 0.01em; }
 .brand small { display: block; color: var(--ink-soft); font-size: 0.85rem; }
+/* 顶栏当前控制台指示（design:console-indicator）：设备名同层级小字，整行可点进设置，超长省略 */
+.console-indicator { display: block; max-width: 12rem; margin: 0; padding: 0; border: 0; background: none; color: var(--ink-soft); font-size: 0.72rem; line-height: 1.4; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 0; cursor: pointer; }
+.console-indicator[hidden] { display: none; }
 .brand-gem {
   display: block; width: 2.5rem; height: 2.5rem; flex: 0 0 auto;
   border-radius: 0.7rem; object-fit: cover; background: var(--ink);
