@@ -1,0 +1,88 @@
+{
+  "plan_id": "2026-12-06-service-restart",
+  "title": "管理后台控制台与 Hub 独立安全重启",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-06",
+  "decisionRef": "用户本轮确认两个独立重启入口并要求形成普通会话接力口",
+  "documents": {
+    "prd": "docs/2026-12-06-service-restart-prd.md",
+    "spec": "docs/2026-12-06-service-restart-spec.md",
+    "issues": "docs/2026-12-06-service-restart-issues.md",
+    "handoff": "docs/2026-12-06-service-restart-handoff.md"
+  },
+  "execution": "ordinary-session-sequential; no automatic run creation or real service mutation",
+  "nodes": [
+    {
+      "id": "restart-core",
+      "title": "安全重启共享内核、独立执行者与救援 CLI",
+      "depends_on": [],
+      "complexity": "heavy",
+      "status": "planned",
+      "contract": {
+        "input": "PRD AC2–AC7、AC9–AC10；Spec §1–§2；已核验现有监管与维护机制",
+        "output": "固定console/hub目标、独立接管、目标识别、忙闲与竞态保护、状态/互斥、CLI与平台适配",
+        "error_behavior": "无法核验身份/空闲/接管则零stop；失败有界恢复同服务并记录，不强停、不换版本",
+        "acceptance_example": "RED复现宿主退出导致后续启动丢失；GREEN在杀掉假宿主后独立执行者仍拉起；CLI不依赖console API；假监管下覆盖并发/故障/隔离",
+        "files": [
+          "src/service-restart.mjs",
+          "scripts/service-restart.mjs",
+          "test/service-restart.test.mjs",
+          "test/service-restart-lifecycle.test.mjs"
+        ]
+      },
+      "issue": 687,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/687"
+    },
+    {
+      "id": "restart-admin",
+      "title": "后台两按钮、受控 API 与重连反馈",
+      "depends_on": [
+        "restart-core"
+      ],
+      "complexity": "heavy",
+      "status": "planned",
+      "contract": {
+        "input": "restart-core合同；PRD AC1、AC4–AC6、AC8、AC10；Spec §3",
+        "output": "Web后台两独立确认入口、受控固定目标API、状态查询、禁重、有限重连与终端救援提示",
+        "error_behavior": "取消零副作用，未授权/非法输入拒绝，受理不报成功，断连/超时明确显示",
+        "acceptance_example": "API访问安全与固定目标测试；浏览器确认/取消/繁忙/成功重连/失败/刷新读回通过",
+        "files": [
+          "src/server.mjs",
+          "public/",
+          "test/browser-admin.spec.mjs",
+          "test/service-restart-api.test.mjs"
+        ]
+      },
+      "issue": 688,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/688"
+    },
+    {
+      "id": "restart-closeout",
+      "title": "统一重启教程、发布闭包与整合验收",
+      "depends_on": [
+        "restart-core",
+        "restart-admin"
+      ],
+      "complexity": "standard",
+      "status": "planned",
+      "contract": {
+        "input": "前两节点；PRD AC1–AC11；现有playbook/runbook/发布脚本",
+        "output": "统一操作与救援教程、发布包含依赖、完整验收矩阵与独立审阅交付记录",
+        "error_behavior": "缺依赖/测试失败不宣称完成；不实际发布、部署、重启或改真实配置",
+        "acceptance_example": "npm test及npm run test:browser通过，发布解包smoke可运行；独立审阅P0–P2清零，真机未验分列",
+        "files": [
+          "docs/install/playbook.md",
+          "docs/install/skills/configuring-runtime/runtime-lifecycle.md",
+          "scripts/release.mjs",
+          "test/release-runtime-smoke.test.mjs",
+          "docs/2026-12-06-service-restart-issues.md"
+        ]
+      },
+      "issue": 689,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/689"
+    }
+  ],
+  "epic_issue": 686,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/686",
+  "dispatch_status": "not-dispatch-ready: UI design baseline/approval must be prepared before native DAG creation; ordinary-session handoff only"
+}
