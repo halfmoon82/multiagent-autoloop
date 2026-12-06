@@ -4,6 +4,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { buildPrReviewWiring } from '../src/pr-review-wiring.mjs';
+import { createReviewClaims } from '../src/review-claim.mjs';
+import { parseArgs } from '../scripts/review-claim.mjs';
 
 const options = { source: 'local', worker: 'w', agent: 'reviewer', project: '/project', consoleDir: '/console', root: '/runtime', node: '/node' };
 const rules = () => ({ sources: { local: {} }, agents: { reviewer: { use: 'codex', worker: 'w', access: 'edit' } }, rules: [] });
@@ -29,6 +31,37 @@ function rulesWithExisting() {
   value.rules.push({ name: 'existing', when: { source: 'local', types: ['other'] }, to: 'reviewer' });
   return value;
 }
+
+test('CHANGES releases this run claim so a new review run can claim the reworked head', async () => {
+  const repo = 'owner/repo';
+  const prompt = buildPrReviewWiring(rules(), { ...options, repo }).rules.find(rule => rule.name === 'PR独立审阅').prompt;
+  const releaseCommand = /`(node scripts\/review-claim\.mjs release [^`]+)`/.exec(prompt)?.[1];
+  assert.ok(releaseCommand, 'review prompt must provide the release command before ending the run');
+  assert.match(prompt, /退出码 3 立即停止/);
+  assert.match(prompt, /释放成功后才.*VERDICT: CHANGES/);
+  assert.match(prompt, /BLOCKED.*释放/);
+
+  let head = 'aaa1111';
+  let time = Date.parse('2026-12-06T12:00:00Z');
+  const comments = [];
+  const claims = createReviewClaims({ now: () => time, runner: async (_command, args) => {
+    assert.ok(args.includes(repo), 'all claim operations must target the configured repository');
+    if (args[1] === 'view') return { stdout: JSON.stringify({ state: 'OPEN', headRefOid: head, comments }) };
+    assert.equal(args[1], 'comment');
+    comments.push({ body: args[args.indexOf('--body') + 1], createdAt: new Date(++time).toISOString() });
+    return { stdout: '' };
+  } });
+  const first = { pr: '699', repo, holder: 'hub-pr-review-first' };
+  const next = { ...first, holder: 'hub-pr-review-next' };
+  assert.equal((await claims.claim(first)).ok, true);
+  assert.deepEqual(await claims.claim(next), { ok: false, reason: 'held', holder: first.holder });
+  const releaseArgs = releaseCommand.replace('<PR号>', first.pr).replace('<本次holder>', first.holder).split(' ').slice(3);
+  assert.equal((await claims.release(parseArgs(releaseArgs))).ok, true);
+  time += 10 * 60_000;
+  head = 'bbb2222';
+  assert.deepEqual(await claims.claim(next), { ok: true, holder: next.holder, head });
+  assert.deepEqual(await claims.claim({ ...first, holder: 'hub-pr-review-concurrent' }), { ok: false, reason: 'held', holder: next.holder });
+});
 
 test('refuses overlapping subscriptions and existing custom names', () => {
   for (const conflict of [
