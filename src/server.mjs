@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { RestartError, createRestartManager, createSystemAdapter } from './service-restart.mjs';
 import { createReadStream } from 'node:fs';
 import { classifySessionRequest } from './session-classify.mjs';
 import { mkdirSync, readFileSync, readdirSync, lstatSync, realpathSync, statSync } from 'node:fs';
@@ -59,6 +60,7 @@ const FILES = new Map([
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']], ['/brand.css', ['brand.css', 'text/css; charset=utf-8']],
   ['/archive-view.mjs', ['archive-view.mjs', 'text/javascript; charset=utf-8']], ['/archive.css', ['archive.css', 'text/css; charset=utf-8']],
   ['/session-limit.mjs', ['session-limit.mjs', 'text/javascript; charset=utf-8']],
+  ['/service-restart.mjs', ['service-restart.mjs', 'text/javascript; charset=utf-8']],
   ['/dispatch-prompt.mjs', ['dispatch-prompt.mjs', 'text/javascript; charset=utf-8']],
   ['/voice-input.mjs', ['voice-input.mjs', 'text/javascript; charset=utf-8']], ['/voice-ui.mjs', ['voice-ui.mjs', 'text/javascript; charset=utf-8']], ['/voice-boot.mjs', ['voice-boot.mjs', 'text/javascript; charset=utf-8']],
   ['/update-check.mjs', ['update-check.mjs', 'text/javascript; charset=utf-8']],
@@ -479,6 +481,16 @@ async function mobileDesignConfirm(config, req, res, url, device) {
   audit('ok');
   return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
 }
+// 安全重启：端口取本次请求实际进入的监听端口；本机会话直接读内存管理器，不绕 HTTP 自查。
+function serviceRestart(config, req) {
+  if (config.serviceRestart !== undefined) return config.serviceRestart;
+  if (!config.root || !config.hubUrl) return null;
+  const adapter = createSystemAdapter({ root: config.root, config, consolePort: req.socket.localPort, readSessions: () => config.schedulingSessions.list() });
+  config.serviceRestart = adapter ? createRestartManager({ root: config.root, preflight: adapter.preflight, handoff: adapter.handoff }) : null;
+  return config.serviceRestart;
+}
+// 浏览器只看阶段与脱敏原因；进程号、监管单元、目录与接管证据留在私有记录里。
+const publicRestart = record => record && Object.fromEntries(['operationId', 'target', 'phase', 'stage', 'attempt', 'reason', 'detail', 'blocked', 'createdAt', 'finishedAt'].filter(key => record[key] !== undefined).map(key => [key, record[key]]));
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
     const state = await hubRequest(config, '/v1/state');
@@ -491,6 +503,14 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, { ...state, ...(spending ? { spending } : {}), runs });
   }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
+  if (req.method === 'GET' && url.pathname === '/api/admin/service-restart') {
+    const restart = serviceRestart(config, req);
+    if (!restart) return jsonResponse(res, 200, { supported: false, active: null });
+    const requestId = url.searchParams.get('requestId'); const operationId = url.searchParams.get('operationId');
+    if (requestId) return jsonResponse(res, 200, publicRestart(await restart.byRequest(requestId)));
+    if (operationId) return jsonResponse(res, 200, publicRestart(await restart.status(operationId)));
+    return jsonResponse(res, 200, { supported: true, active: publicRestart(await restart.active()) });
+  }
   if (req.method === 'GET' && url.pathname === '/api/admin/platform-models') {
     let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
     return jsonResponse(res, 200, await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy }));
@@ -787,6 +807,12 @@ async function handleApi(config, req, res, url) {
     try { return jsonResponse(res, 200, config.cardRouting.activate(body.version)); }
     catch (error) { if (error instanceof CardFilterError) throw new RequestError(error.code === 'VERSION_MISSING' ? 404 : 400, error.message); throw error; }
   }
+  if (req.method === 'POST' && url.pathname === '/api/admin/service-restart') {
+    const restart = serviceRestart(config, req);
+    if (!restart) throw new RequestError(501, '当前平台不支持安全重启（仅 macOS launchd / Linux 用户 systemd）');
+    const record = await restart.start({ target: String(body.target ?? ''), requestId: String(body.requestId ?? '') });
+    return jsonResponse(res, record.phase === 'blocked' ? 409 : 202, publicRestart(record));
+  }
   if (req.method === 'POST' && url.pathname === '/api/rules') return jsonResponse(res, 201, await saveRule(config, body, null));
   if (req.method === 'POST' && url.pathname === '/api/admin/platform-models/probe') return jsonResponse(res, 200, await runOneClickProbe(config));
   if (req.method === 'PUT' && url.pathname === '/api/admin/platform-models') {
@@ -940,8 +966,8 @@ export function createConsoleServer(config, schedulingSessions) {
     if (!isPublicHost && !['127.0.0.1', 'localhost'].includes(host)) return jsonResponse(res, 403, { error: '控制台只接受本机地址' });
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
-      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
-      return jsonResponse(res, status, { error: error.message, ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
+      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
+      return jsonResponse(res, status, { error: error.message, ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
     }
     const asset = FILES.get(url.pathname);
     if (asset && req.method === 'GET') {
