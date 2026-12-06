@@ -19,6 +19,9 @@ import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { readDetours, publicDetour } from './detour.mjs';
+import { probeAllPlatforms } from './model-probe.mjs';
+import { loadScores, ECI_ATTRIBUTION } from './eci-scores.mjs';
+import { recommendSettings, rateLimitStats } from './platform-recommend.mjs';
 import { loadChains, chainRuleNames } from './serial-progress.mjs';
 import { mergeDagProgress } from './overview-progress.mjs';
 import { aggregateProjectUsage } from './project-usage.mjs';
@@ -174,6 +177,23 @@ export function securityHeaders() {
 export function jsonResponse(res, status, value) { res.writeHead(status, { ...securityHeaders(), 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)); }
 class RequestError extends Error { constructor(status, message) { super(message); this.status = status; } }
 // Host 为 publicHost（公网入口，终结 HTTPS）时 Origin 只认 https://<publicHost>；否则沿用本机同源口径，并额外允许 https://<publicHost>。
+// 一键配置（设计稿 ①–⑤）：真实探测 + 第三方评分 + 建议，只读不保存；同一控制台同一时刻只跑一轮，重复点击复用进行中的那轮。
+const oneClickRuns = new WeakMap();
+function runOneClickProbe(config) {
+  if (oneClickRuns.has(config)) return oneClickRuns.get(config);
+  const run = (async () => {
+    let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
+    const data = await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy });
+    const [probes, scores] = await Promise.all([probeAllPlatforms(data.platforms, config.modelProbeOptions || {}), loadScores(config, config.scoreOptions || {})]);
+    let detours = []; try { detours = readDetours(config); } catch { detours = []; }
+    const current = { platforms: Object.fromEntries(data.platforms.map(platform => [platform.id, platform.tiers || { light: '', standard: '', heavy: '' }])), roles: data.roles, sessions: data.sessions };
+    const suggestion = recommendSettings({ platforms: data.platforms, probes, scores: scores.scores, current, stats: rateLimitStats(detours) });
+    return { probedAt: new Date().toISOString(), probes, scores: { source: scores.source, fetchedAt: scores.fetchedAt, ...(scores.error ? { error: scores.error } : {}), attribution: ECI_ATTRIBUTION }, suggestion };
+  })().finally(() => oneClickRuns.delete(config));
+  oneClickRuns.set(config, run);
+  return run;
+}
+
 function originAllowed(origin, host, publicHost) {
   const publicOrigin = publicHost ? `https://${publicHost}` : null;
   if (publicHost && host === publicHost) return origin === publicOrigin;
@@ -768,6 +788,7 @@ async function handleApi(config, req, res, url) {
     catch (error) { if (error instanceof CardFilterError) throw new RequestError(error.code === 'VERSION_MISSING' ? 404 : 400, error.message); throw error; }
   }
   if (req.method === 'POST' && url.pathname === '/api/rules') return jsonResponse(res, 201, await saveRule(config, body, null));
+  if (req.method === 'POST' && url.pathname === '/api/admin/platform-models/probe') return jsonResponse(res, 200, await runOneClickProbe(config));
   if (req.method === 'PUT' && url.pathname === '/api/admin/platform-models') {
     // DAG 分档规则只为控制台已发现的 Git 项目生成；事件类型由 dagEventType 统一计算（与派发方一致）。
     const dagProjects = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).map(item => item.path);

@@ -70,6 +70,8 @@ export function initAdmin({ api, toast }) {
   let data = null; let draft = null; let error = ''; let saving = false;
   // 最大会话数：与平台配置分开读写（/api/session-limit 同时是当前值、默认值与上下限的唯一来源）。
   let limit = null; let limitDraft = ''; let limitError = ''; let limitSaving = false;
+  // 一键配置（设计稿 ①–④）：status idle|probing|ready|applied；applied 时 marks 记下被建议改动的格子与理由，before 用于撤回。
+  let oneClick = { status: 'idle', result: null, error: '', marks: {}, before: null, run: 0, started: 0 };
 
   const rerender = () => { if (data) root.replaceChildren(...render()); };
   const change = mutate => { mutate(draft); error = ''; rerender(); };
@@ -157,6 +159,7 @@ export function initAdmin({ api, toast }) {
           input.addEventListener('change', () => setValue(input.value.trim())); td.append(input);
         }
         if (platform.runtimeValidation) td.append(el('small', 'runtime-validation', runtimeValidationSummary(platform.runtimeValidation.models[value] || { requestedModel: value })));
+        markCell(td, `platforms.${platform.id}.${tier}`);
         tr.append(td);
       }
       const accessCell = el('td');
@@ -211,12 +214,14 @@ export function initAdmin({ api, toast }) {
         const sessionOptions = data.platforms.map(p => [p.id, roleOptionLabel(p, row.key)]);
         const disabled = new Set(data.platforms.filter(p => assignmentReason(p, row.key, draft)).map(p => p.id));
         const cell = el('td'); cell.append(select(sessionOptions, draft.sessions[row.key].platform, { label: `${row.title}平台`, disabledValues: disabled, onChange: v => change(d => { d.sessions[row.key].platform = v; }) }));
+        markCell(cell, `sessions.${row.key}.platform`, platformName);
         tr.append(cell, el('td', 'dim', '不适用：会话中途不换平台'));
       } else {
         for (const side of ['primary', 'fallback']) {
           const roleOptions = data.platforms.map(p => { const reason = assignmentReason(p, row.key, draft); return [p.id, reason ? `${p.name}（${reason}）` : p.name]; });
           const disabledValues = new Set(data.platforms.filter(p => assignmentReason(p, row.key, draft)).map(p => p.id));
           const cell = el('td'); cell.append(select(roleOptions, draft.roles[row.key][side], { label: `${row.title}${side === 'primary' ? '主平台' : '备用平台'}`, disabledValues, onChange: v => change(d => { d.roles[row.key][side] = v; }) }));
+          markCell(cell, `roles.${row.key}.${side}`, platformName);
           tr.append(cell);
         }
       }
@@ -225,6 +230,7 @@ export function initAdmin({ api, toast }) {
       else {
         const target = row.key === 'coord' ? draft.sessions.coord : draft.sessions[row.key];
         tierCell.append(select(TIERS, target.tier, { label: `${row.title}档位`, onChange: v => change(d => { (row.key === 'coord' ? d.sessions.coord : d.sessions[row.key]).tier = v; }) }));
+        markCell(tierCell, `sessions.${row.key}.tier`, tier => TIER_LABEL[tier] || tier);
       }
       tr.append(tierCell); body.append(tr);
     }
@@ -258,8 +264,100 @@ export function initAdmin({ api, toast }) {
     wrap.append(restore, save); return wrap;
   }
 
+  // ---- 一键配置 ----
+  const platformName = id => data.platforms.find(p => p.id === id)?.name || id || '未选择';
+  // 被建议改动的格子标黄，附原值（划掉）与一行理由；保留未改的格子只在有理由时显示理由。
+  function markCell(cell, key, label = value => formatModel(value || '未配置')) {
+    const mark = oneClick.marks[key];
+    if (!mark) return;
+    if (mark.changed) { cell.classList.add('oneclick-changed'); cell.append(el('small', 'oneclick-was', `原：${label(mark.was)}`)); }
+    if (mark.why) cell.append(el('small', 'oneclick-why', mark.why));
+  }
+
+  async function startProbe() {
+    const run = oneClick.run + 1;
+    oneClick = { ...oneClick, status: 'probing', error: '', run, started: Date.now() }; rerender();
+    try {
+      const result = await api('/api/admin/platform-models/probe', { method: 'POST', body: '{}' });
+      if (oneClick.run !== run) return; // 已取消：丢弃这轮结果
+      oneClick = { ...oneClick, status: 'ready', result }; rerender();
+    } catch (failure) {
+      if (oneClick.run !== run) return;
+      oneClick = { ...oneClick, status: oneClick.result ? 'ready' : 'idle', error: `探测失败：${failure.message}` }; rerender();
+    }
+  }
+
+  function applySuggestion() {
+    const { settings, reasons } = oneClick.result.suggestion;
+    if (JSON.stringify(draft) !== JSON.stringify(initialDraft(data)) && !confirm('你有未保存的修改，填入建议会覆盖它们。继续？')) return;
+    const before = clone(draft);
+    const marks = suggestionChanges(draft, settings, reasons);
+    change(d => {
+      for (const [id, tiers] of Object.entries(settings.platforms)) if (d.platforms[id]) d.platforms[id] = { ...tiers };
+      for (const [role, pair] of Object.entries(settings.roles)) if (pair?.primary) d.roles[role] = { ...pair };
+      for (const [kind, value] of Object.entries(settings.sessions)) if (kind === 'coord' ? value?.tier : value?.platform) d.sessions[kind] = { ...d.sessions[kind], ...value };
+    });
+    oneClick = { ...oneClick, status: 'applied', marks, before }; rerender();
+  }
+
+  function oneClickPanel() {
+    const panel = el('section', 'panel'); panel.id = 'admin-oneclick';
+    panel.append(heading('一键配置', '探测每个平台每类模型的最新版是否真的能用，再按任务需要生成全套建议'));
+    const body = el('div', 'oneclick-body');
+    const { status, result } = oneClick;
+    if (status === 'probing') {
+      body.append(el('p', '', `探测中…已用 ${Math.round((Date.now() - oneClick.started) / 1000)} 秒（各模型并发，单个最多 40 秒）`));
+      const cancel = el('button', 'button secondary', '取消'); cancel.type = 'button';
+      cancel.addEventListener('click', () => { oneClick = { ...oneClick, status: oneClick.result ? 'ready' : 'idle', run: oneClick.run + 1 }; rerender(); });
+      body.append(cancel);
+      setTimeout(() => { if (oneClick.status === 'probing') rerender(); }, 1000);
+    } else {
+      body.append(el('p', 'subtle', '会给每个平台的每类模型（只探最新版）发一条最短请求，会消耗少量额度。结果只填进下面的草稿，点「保存」才生效。'));
+      const row = el('div', 'admin-actions');
+      const probe = el('button', `button ${result ? 'secondary' : 'primary'}`, result ? '重新探测' : '探测并生成建议'); probe.type = 'button'; probe.id = 'admin-oneclick-probe';
+      probe.addEventListener('click', () => { void startProbe(); });
+      row.append(probe);
+      if (result) row.append(el('span', 'subtle', `上次探测：${new Date(result.probedAt).toLocaleString('zh-CN', { hour12: false })} · ${result.probes.filter(p => p.status === 'ok').length} 可用 / ${result.probes.filter(p => p.status !== 'ok').length} 不可用 · 评分数据日期 ${String(result.scores.fetchedAt || '').slice(0, 10)}${result.scores.source === 'snapshot' ? '（内置快照）' : ''}`));
+      body.append(row);
+    }
+    if (oneClick.error) { const box = el('div', 'dialog-error', oneClick.error); box.setAttribute('role', 'alert'); body.append(box); }
+    if (result && status !== 'probing') {
+      const details = el('details', 'oneclick-results'); details.open = status === 'ready';
+      details.append(el('summary', '', '探测结果'));
+      const table = el('table', 'admin-grid'); const head = el('tr');
+      for (const text of ['平台', '类别', '探测的版本（最新）', '结果', '耗时']) head.append(el('th', '', text));
+      table.append(el('thead')); table.tHead.append(head);
+      const tbody = el('tbody');
+      for (const item of result.probes) {
+        const tr = el('tr');
+        const verdict = item.status === 'ok' ? el('span', 'oneclick-ok', '可用') : el('span', item.status === 'timeout' ? 'oneclick-warn' : 'oneclick-bad', `${item.status === 'timeout' ? '' : '不可用 · '}${item.reason}`);
+        tr.append(el('td', '', platformName(item.platformId)), el('td', '', item.family), el('td', '', item.model || '—'));
+        const cell = el('td'); cell.append(verdict); tr.append(cell, el('td', '', item.ms ? `${(item.ms / 1000).toFixed(1)}s` : '—'));
+        tbody.append(tr);
+      }
+      table.append(tbody); labelColumns(table); details.append(table); body.append(details);
+      if (!result.probes.some(item => item.status === 'ok')) body.append(el('div', 'dialog-error', '没有探测到可用的模型，建议不生成，当前配置保持不变。请先按结果表的原因处理（例如登录），再重新探测。'));
+      else if (status === 'ready') {
+        const changes = Object.values(suggestionChanges(draft, result.suggestion.settings, result.suggestion.reasons)).filter(mark => mark.changed).length;
+        body.append(el('p', 'oneclick-ready', changes ? `已生成建议：改动 ${changes} 项，其余与当前草稿一致。` : '已生成建议：与当前草稿一致，无需改动。'));
+        const fill = el('button', 'button primary', '填入建议'); fill.type = 'button'; fill.id = 'admin-oneclick-apply'; fill.disabled = !changes;
+        fill.addEventListener('click', applySuggestion);
+        body.append(fill);
+      } else if (status === 'applied') {
+        body.append(el('p', 'oneclick-ready', '草稿已按建议修改（标黄的格子），尚未保存。'));
+        const undo = el('button', 'button secondary', '撤回建议（恢复填入前）'); undo.type = 'button'; undo.id = 'admin-oneclick-undo';
+        undo.addEventListener('click', () => { draft = oneClick.before; oneClick = { ...oneClick, status: 'ready', marks: {}, before: null }; error = ''; rerender(); });
+        body.append(undo);
+      }
+      const credit = el('p', 'subtle admin-foot');
+      const link = el('a', '', result.scores.attribution.text); link.href = result.scores.attribution.url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+      credit.append(link); body.append(credit);
+    }
+    panel.append(body); return panel;
+  }
+
   function render() {
-    const nodes = [switchPanel(), sessionLimitPanel(), platformPanel(), rolesPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
+    const nodes = [switchPanel(), sessionLimitPanel(), oneClickPanel(), platformPanel(), rolesPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
     if (error) { const box = el('div', 'dialog-error', error); box.setAttribute('role', 'alert'); box.id = 'admin-error'; nodes.push(box); }
     nodes.push(actions());
     return nodes;
@@ -284,12 +382,25 @@ export function initAdmin({ api, toast }) {
     try {
       const [next, limitData] = await Promise.all([api('/api/admin/platform-models'), api('/api/session-limit').catch(() => null)]);
       data = next; limit = limitData; limitDraft = limitData ? String(limitData.maxSessions) : '';
-      draft = initialDraft(data); error = ''; limitError = limitData ? '' : '上限读取失败，请刷新重试'; rerender();
+      draft = initialDraft(data); oneClick = { ...oneClick, status: oneClick.result ? 'ready' : 'idle', marks: {}, before: null }; error = ''; limitError = limitData ? '' : '上限读取失败，请刷新重试'; rerender();
     }
     catch (failure) { root.replaceChildren(el('div', 'dialog-error', `读取失败：${failure.message}`)); }
   }
 
   return { load, loaded: () => Boolean(data) };
+}
+
+// 建议与当前草稿逐格对比：返回 { 'platforms.<id>.<tier>' | 'roles.<role>.<side>' | 'sessions.<kind>.<field>': { changed, was, why } }。
+export function suggestionChanges(draft, settings, reasons = {}) {
+  const marks = {};
+  const add = (key, was, next, why) => { if (next === undefined || next === null || next === '') return; marks[key] = { changed: (was || '') !== next, was: was || '', why: why || '' }; };
+  for (const [id, tiers] of Object.entries(settings.platforms || {})) {
+    if (!draft.platforms[id]) continue;
+    for (const [tier] of TIERS) add(`platforms.${id}.${tier}`, draft.platforms[id][tier], tiers[tier], reasons[`platforms.${id}.${tier}`] || reasons[`platforms.${id}`]);
+  }
+  for (const [role, pair] of Object.entries(settings.roles || {})) for (const side of ['primary', 'fallback']) add(`roles.${role}.${side}`, draft.roles[role]?.[side], pair?.[side], reasons[`roles.${role}.${side}`]);
+  for (const [kind, value] of Object.entries(settings.sessions || {})) for (const field of ['platform', 'tier']) add(`sessions.${kind}.${field}`, draft.sessions[kind]?.[field], value?.[field], reasons[`sessions.${kind}.${field}`]);
+  return marks;
 }
 
 function labelColumns(table) {

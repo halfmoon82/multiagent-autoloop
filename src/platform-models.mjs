@@ -161,6 +161,8 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
       id, name: HOST_NAMES[agent.use] || agent.name || adapter?.name || id, use: agent.use, access,
       sessionCapable, availability, authStatus, verdict,
       evidence, executablePath: capability.executablePath || null,
+      // 一键配置真实探测走与派活相同的 ACP 启动命令（去掉固定模型参数，探测时按类追加）。
+      acpCommand: isAcp(agent) && Array.isArray(agent.command) && agent.command.length ? withoutModelArguments(agent.command, agent.use) : null,
       defaultModel, models: models?.length ? models : null,
       modelOptions, modelCatalogComplete: false,
       modelStatus: catalogAvailable ? 'available' : 'catalog-unavailable',
@@ -208,9 +210,9 @@ export function suggestedSettings(platforms, roles = {}) {
   // 都不能开会话时才退回第一个可写的 Codex 类平台。
   const usable = platforms.filter(p => p.sessionCapable && p.access !== 'read');
   const assigned = ['coord', 'dev', 'review'].flatMap(role => [roles[role]?.primary, roles[role]?.fallback]).filter(Boolean);
-  // 默认优先 Codex（唯一带只读/工作区写沙箱的平台）；没有 Codex 才用其他可开会话的平台。
+  // 不偏向任何平台（主人 2026-12-05 定）：按工作分配里在用的通用平台顺序取第一个可开会话的平台。
   const candidates = [...assigned.map(id => usable.find(p => p.id === id)).filter(Boolean), ...usable];
-  const session = candidates.find(p => p.use === 'codex') || candidates[0] || platforms.find(p => p.sessionCapable);
+  const session = candidates[0] || platforms.find(p => p.sessionCapable);
   if (session) { out.sessions.design.platform = session.id; out.sessions.normal.platform = session.id; }
   return out;
 }
