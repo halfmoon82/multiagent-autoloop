@@ -298,11 +298,15 @@ async function waitFor(check, ms = 8000) {
   return null;
 }
 async function startFake(t, mode) {
-  const root = tempRoot(t);
+  // 先杀夹具进程组再删目录：after 钩子按注册顺序执行，分开注册会先删掉 service.pid 导致孤儿进程。
+  const root = mkdtempSync(path.resolve('test-results/restart-'));
   const port = await freePort();
   const child = spawn(process.execPath, [path.resolve('test/fixtures/service-restart/fake-service.mjs'), String(port), root, mode], { detached: true, stdio: 'ignore' });
   child.unref();
-  t.after(() => { try { process.kill(-Number(readFileSync(path.join(root, 'service.pid'), 'utf8')), 'SIGKILL'); } catch { /* gone */ } });
+  t.after(() => {
+    try { process.kill(-Number(readFileSync(path.join(root, 'service.pid'), 'utf8')), 'SIGKILL'); } catch { /* gone */ }
+    rmSync(root, { recursive: true, force: true });
+  });
   assert.ok(await waitFor(() => fetch(`http://127.0.0.1:${port}/`).then(r => r.ok, () => false)), 'fake service up');
   return { root, port, oldPid: Number(readFileSync(path.join(root, 'service.pid'), 'utf8')) };
 }
