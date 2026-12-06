@@ -15,7 +15,7 @@ import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
 import { effectivePolicy } from './detour-policy.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
-import { consoleAcpPluginPath, workerPluginSource } from './console-acp-plugin.mjs';
+import { consoleAcpPluginPath, workerPluginSource, hubAcpPluginPath, hubWorkerPluginSource } from './console-acp-plugin.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
 
 export class PlatformModelsError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
@@ -34,6 +34,7 @@ const isLegacyGeneratedTierRule = rule => {
     && new RegExp(`^dag\\..+\\.(dev|review)\\.${tier}$`).test(types[0]));
 };
 const consoleWorkerScript = fileURLToPath(new URL('../scripts/console-acp-worker.mjs', import.meta.url));
+const hubWorkerScript = fileURLToPath(new URL('../scripts/hub-acp-worker.mjs', import.meta.url));
 // 需要写权限的工作：开发与调度会话不能落到只读执行者上（审阅可以只读）。
 const WRITE_ROLES = new Set(['dev', 'coord']);
 // 会话能直接开的平台：Codex（内置 Codex ACP 适配器，带只读/工作区写沙箱）、Claude Code（claude-agent-acp）、
@@ -358,10 +359,8 @@ function tierAgent(base, tier, model) {
   if (Array.isArray(base.command)) agent.command = withoutModelArguments(base.command, base.use);
   if (isAcp(base) && Array.isArray(base.command)) {
     agent.command = [...agent.command, '--model', model];
-    if (isAntigravity(base)) {
-      agent.use = 'console-acp';
-      agent.model = model;
-    }
+    if (isAntigravity(base) || base.use === 'console-acp') agent.use = 'hub-acp';
+    if (isAntigravity(base)) agent.model = model;
     else delete agent.model;
   } else agent.model = model;
   return agent;
@@ -372,6 +371,20 @@ function ensureConsoleAcpPlugin(config, env) {
   const port = Number(config.port) || Number(env.AUTOLOOP_CONSOLE_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PlatformModelsError('无法确定本机控制台监听端口，未启用 Antigravity 任务桥接', 500);
   const source = workerPluginSource({ node: process.execPath, script: consoleWorkerScript, consoleUrl: `http://127.0.0.1:${port}` });
+  if (existsSync(file) && readFileSync(file, 'utf8') === source) return false;
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const draft = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(draft, source, { mode: 0o600 });
+    chmodSync(draft, 0o600);
+    renameSync(draft, file);
+  } finally { try { unlinkSync(draft); } catch {} }
+  return true;
+}
+
+function ensureHubAcpPlugin(config) {
+  const file = hubAcpPluginPath(config.root);
+  const source = hubWorkerPluginSource({ node: process.execPath, script: hubWorkerScript, root: config.root });
   if (existsSync(file) && readFileSync(file, 'utf8') === source) return false;
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const draft = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -573,6 +586,7 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       try {
         writeFileSync(draft, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
         await check(config, draft);
+        ensureHubAcpPlugin(config);
         if (settings.enabled && settings.platforms.antigravity) ensureConsoleAcpPlugin(config, env);
         copyFileSync(config.rulesFile, path.join(directory, backup));
         renameSync(draft, config.rulesFile);

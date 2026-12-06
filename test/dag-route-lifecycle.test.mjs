@@ -21,11 +21,11 @@ for (const enabled of [false, true]) test(`project routes are controlled and sta
     const rule = first.rules.find(r => r.when.types.includes(`dag.${project}.${role}`));
     assert.ok(rule, 'missing base receiver');
     assert.equal(rule.cwd, `/projects/${project}`);
-    assert.equal(first.agents[rule.to].use, 'console-acp');
-    assert.deepEqual(first.agents[rule.to].command, ['console-session', role === 'dev' ? 'codex' : 'claude']);
+    assert.equal(first.agents[rule.to].use, 'hub-acp');
+    assert.deepEqual(first.agents[rule.to].command, ['hub-session', role === 'dev' ? 'codex' : 'claude']);
     if (enabled) {
       const tier = first.rules.find(r => r.when.types.includes(`dag.${project}.${role}.standard`));
-      assert.deepEqual(first.agents[tier.to].command, ['console-session', `${role === 'dev' ? 'codex' : 'claude'}-tier-standard`]);
+      assert.deepEqual(first.agents[tier.to].command, ['hub-session', `${role === 'dev' ? 'codex' : 'claude'}-tier-standard`]);
     }
   }
   assert.deepEqual(first.agents.codex, source.agents.codex);
@@ -57,7 +57,7 @@ test('new project onboarding validates, persists controlled routes and reenters 
   assert.equal((await ensureProjectDagRoutes(config, '/projects/new', { check })).changed, false);
   assert.equal(checks, 1);
   const installed = JSON.parse(readFileSync(config.rulesFile));
-  assert.deepEqual(installed.agents[installed.rules.find(r => r.when.types.includes('dag.new.review.standard')).to].command, ['console-session', 'claude-tier-standard']);
+  assert.deepEqual(installed.agents[installed.rules.find(r => r.when.types.includes('dag.new.review.standard')).to].command, ['hub-session', 'claude-tier-standard']);
   const bytes = readFileSync(config.rulesFile, 'utf8');
   await assert.rejects(ensureProjectDagRoutes(config, '/projects/another', { check: async () => { throw new Error('upstream rejected'); } }), /upstream rejected/);
   assert.equal(readFileSync(config.rulesFile, 'utf8'), bytes);
@@ -106,7 +106,7 @@ test('POST new project installs DAG routes using saved settings before reporting
   for (const role of ['dev', 'review']) {
     const route = installed.rules.find(rule => rule.when.types.includes(`dag.fresh.${role}`));
     assert.ok(route); assert.equal(route.cwd, path.join(projectsRoot, 'fresh'));
-    assert.equal(installed.agents[route.to].use, 'console-acp');
+    assert.equal(installed.agents[route.to].use, 'hub-acp');
   }
   server.closeAllConnections();
 });

@@ -7,7 +7,7 @@ import { runtimeValidationContext } from './acp-runtime-validation.mjs';
 
 const home = () => process.env.HOME || os.homedir();
 const readJson = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
-const isAcp = agent => ['acp', 'console-acp'].includes(agent.use);
+const isAcp = agent => ['acp', 'console-acp', 'hub-acp'].includes(agent.use);
 export const COORD_PREFIX = 'coord-acp-';
 export const isCoordAgent = id => String(id).startsWith(COORD_PREFIX);
 export const coordAgentId = id => isCoordAgent(id) ? id : `${COORD_PREFIX}${id}`;
@@ -62,7 +62,7 @@ export function defaultModelOf(agent) {
 
 export function resolveSessionExecution(config, id, agent, { model = defaultModelOf(agent), tier = null } = {}) {
   if (!agent || (agent.access || 'edit') === 'read') throw new Error(`平台 ${id} 没有可写会话能力`);
-  if (!['codex', 'claude', 'acp', 'console-acp'].includes(agent.use)) throw new Error(`平台 ${id} 缺少受控 ACP 接线`);
+  if (!['codex', 'claude', 'acp', 'console-acp', 'hub-acp'].includes(agent.use)) throw new Error(`平台 ${id} 缺少受控 ACP 接线`);
   if (agent.command && (!Array.isArray(agent.command) || !agent.command.every(arg => typeof arg === 'string' && arg.length))) throw new Error(`平台 ${id} 启动命令无效`);
   if (agent.command?.some(arg => /bypass|dontAsk|dangerously|skip-permissions|approval_policy|sandbox_mode/i.test(arg) || ['--full-auto', '--yolo', '--sandbox', '-s', '--ask-for-approval', '-a'].includes(arg))) throw new Error(`平台 ${id} 不允许绕过权限回调的启动参数`);
   let command = null;
@@ -73,7 +73,7 @@ export function resolveSessionExecution(config, id, agent, { model = defaultMode
   }
   return { platform: id, use: isAcp(agent) ? 'acp' : agent.use, model, tier,
     label: ({ codex: 'Codex', claude: 'Claude Code' })[agent.use] || agent.name || id, command,
-    ...(agent.use === 'console-acp' ? { runtimeValidation: runtimeValidationContext(config, id, model) } : {}),
+    ...(['console-acp', 'hub-acp'].includes(agent.use) ? { runtimeValidation: runtimeValidationContext(config, id, model) } : {}),
     ...(!isAcp(agent) && (agent.use === 'claude' || agent.program || agent.command?.length) ? { program: agent.program || agent.command?.[0] || resolveExecutable(agent.use)?.path || agent.use, args: (model ? withoutModelArguments(agent.command || [], agent.use) : agent.command || []).slice(1) } : {}) };
 }
 
@@ -94,7 +94,7 @@ export function buildCoordExecutors(raw, settings, { coordPairs = [] } = {}) {
       resolveSessionExecution({}, launchSource, agent);
       const model = defaultModelOf(agent);
       next.agents[coordAgentId(source)] = { name: `${agent.name || source}·受控调度`, worker: agent.worker,
-        use: 'console-acp', access: 'edit', command: ['console-session', launchSource], ...(model ? { model } : {}) };
+        use: 'hub-acp', access: 'edit', command: ['hub-session', launchSource], ...(model ? { model } : {}) };
     }
   }
   const target = settings.enabled ? `${pair.primary}-tier-${settings.sessions.coord.tier}` : pair.primary;

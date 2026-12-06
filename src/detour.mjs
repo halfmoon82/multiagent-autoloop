@@ -195,10 +195,12 @@ export function recordDetour(config, input, now = new Date()) {
 
     const raw = readRules(config);
     const backup = JSON.parse(JSON.stringify(raw));
-    if (probeCommand?.[0] === 'console-session') {
+    const controlledAgent = agent => (agent?.use === 'console-acp' && agent.command?.[0] === 'console-session')
+      || (agent?.use === 'hub-acp' && agent.command?.[0] === 'hub-session');
+    if (['console-session', 'hub-session'].includes(probeCommand?.[0])) {
       const bridge = raw.agents[blockedAgent];
       const source = raw.agents[bridge?.command?.[1]];
-      if (!source || bridge.command[0] !== 'console-session') throw new DetourError('被拦调度平台缺少恢复探针接线');
+      if (!source || !controlledAgent(bridge)) throw new DetourError('被拦调度平台缺少恢复探针接线');
       probeCommand = recoveryProbeCommand({ ...source, model: bridge.model || defaultModelOf(source),
         ...(!source.program && !source.command && ['codex', 'claude'].includes(source.use) ? { program: source.use } : {}) });
       if (!probeCommand) throw new DetourError('被拦调度平台不支持恢复探针');
@@ -208,10 +210,10 @@ export function recordDetour(config, input, now = new Date()) {
       && rule.when?.types?.length === 1 && /^dag\.[^.]+\.review(?:\.(?:standard|heavy))?$/.test(rule.when.types[0]))) {
       const source = sourceAgentId(fallbackAgent);
       fallbackAgent = raw.agents[source]?.access === 'read' ? source : coordAgentId(source);
-      if (raw.agents[source]?.access !== 'read' && raw.agents[fallbackAgent]?.command?.[0] !== 'console-session') throw new DetourError('替代审阅平台缺少受控 ACP 接线');
+      if (raw.agents[source]?.access !== 'read' && !controlledAgent(raw.agents[fallbackAgent])) throw new DetourError('替代审阅平台缺少受控 ACP 接线');
     }
     const controlled = raw.rules.filter(rule => ruleNames.includes(rule.name)
-      && raw.agents[rule.to]?.command?.[0] === 'console-session');
+      && controlledAgent(raw.agents[rule.to]));
     if (controlled.length) {
       if (controlled.length !== ruleNames.length) throw new DetourError('受控调度与其他业务规则须分别登记绕行');
       const source = sourceAgentId(fallbackAgent);
@@ -219,7 +221,7 @@ export function recordDetour(config, input, now = new Date()) {
         rule.when?.types?.length === 1 && /^dag\.[^.]+\.review(?:\.(?:standard|heavy))?$/.test(rule.when.types[0]));
       fallbackAgent = readOnlyReview ? source : coordAgentId(fallbackAgent);
       const fallback = raw.agents[fallbackAgent];
-      if (!readOnlyReview && (fallback?.use !== 'console-acp' || fallback.command?.[0] !== 'console-session')) throw new DetourError('替代调度平台缺少受控 ACP 接线');
+      if (!readOnlyReview && !controlledAgent(fallback)) throw new DetourError('替代调度平台缺少受控 ACP 接线');
       if (blockedAgent === fallbackAgent) throw new DetourError('被拦 Agent 和替代 Agent 不能相同');
     }
     const snapshots = [];

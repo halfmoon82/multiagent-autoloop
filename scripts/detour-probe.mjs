@@ -27,7 +27,7 @@ const PING_ARGS = {
 /** 把 ping 和 --model 插进命令模板；console-acp 与 acp 共用 CLI 试活方式。 */
 export function probeCommand(agent) {
   if (!agent) return null;
-  const builder = PING_ARGS[agent.use === 'console-acp' ? 'acp' : agent.use];
+  const builder = PING_ARGS[['console-acp', 'hub-acp'].includes(agent.use) ? 'acp' : agent.use];
   if (!builder) return null;
   const base = Array.isArray(agent.command) && agent.command.length ? agent.command : agent.program ? [agent.program] : null;
   if (!base) return null;

@@ -26,7 +26,7 @@ test('planner preserves exact platform registration and defaults only absent wor
   assert.equal(p.config.worker.capacity, 4);
   assert.deepEqual(p.rules.agents.codex, f.raw.agents.codex);
   assert.equal(p.rules.rules.filter(r => r.when.types.includes('dag.project.dev')).length, 1);
-  assert.equal(p.rules.agents[p.rules.rules.find(r => r.when.types.includes('scheduling.message')).to].use, 'console-acp');
+  assert.equal(p.rules.agents[p.rules.rules.find(r => r.when.types.includes('scheduling.message')).to].use, 'hub-acp');
   const dev = p.rules.rules.find(r => r.when.types.includes('dag.project.dev'));
   assert.deepEqual(dev.emits, { source: 'console', types: ['dag.node.advance'] });
   const policy = JSON.parse(p.files['detour-policy.json']);
@@ -126,7 +126,7 @@ for (const writes of [1, 2, 4]) test(`SIGKILL after file ${writes} leaves a reco
     assert.deepEqual(readFileSync(path.join(f.root, name)), original.bytes);
     assert.equal(statSync(path.join(f.root, name)).mode & 0o777, original.mode);
   }
-  for (const name of ['detour-policy.json', 'plugins/console-acp/agent.ts', '.session-wiring-transaction.json', '.session-wiring-maintenance']) assert.equal(existsSync(path.join(f.root, name)), false, name);
+  for (const name of ['detour-policy.json', 'plugins/console-acp/agent.ts', 'plugins/hub-acp/agent.ts', '.session-wiring-transaction.json', '.session-wiring-maintenance']) assert.equal(existsSync(path.join(f.root, name)), false, name);
   const options = { root: f.root, consoleDir: f.consoleDir, projects: [f.project], maintenance: true, assertOffline: async () => {}, check: async () => {} };
   assert.equal((await migrateSessionWiring(options)).changed, true);
   assert.equal((await migrateSessionWiring(options)).changed, false);
@@ -164,7 +164,7 @@ test('project role overrides and read-only review policies remain executable aft
   const policy = JSON.parse(plan.files['detour-policy.json']);
   assert.equal(policy.defaults.review.primary, 'claude');
   assert.equal(policy.projects[f.project].dev.primary, 'coord-acp-special');
-  assert.equal(plan.rules.agents[policy.projects[f.project].dev.fallback].use, 'console-acp');
+  assert.equal(plan.rules.agents[policy.projects[f.project].dev.fallback].use, 'hub-acp');
 });
 
 test('active detours prevent preview and apply with zero config writes', async t => {
