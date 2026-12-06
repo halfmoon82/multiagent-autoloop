@@ -54,7 +54,10 @@ const antigravityModelConfig = model => {
 const isAntigravityLaunch = launch => launch?.use === 'acp' && (path.basename(launch.command?.[0] || '') === 'agy' || /^antigravity(?:-tier-(?:light|standard|heavy))?$/.test(launch.platform || ''));
 const authenticationFailure = message => /auth(?:entication|orization)?[ _:-]*(?:failed|failure|required|error)|unauthori[sz]ed|(?:invalid|expired|missing)[ _:-]*(?:credentials?|token|api.?key)|(?:credentials?|token).*(?:invalid|expir)|(?:log.?in|sign.?in)[ _:-]*(?:required|failed)|please (?:log.?in|sign.?in)|not (?:authenticated|logged in)|(?:登录|认证).*(?:失败|过期|失效)/i.test(message || '');
 
-async function workerCloseRequest(connection, method, sessionId) {
+// ACP cancel/close 请求必须带超时：对端（实证为 agy acp，2026-12-06 两个会话永久卡在
+// closing）可能永不应答，SDK 的 sendRequest 没有默认超时，裸 await 会把 close()/interrupt
+// 永久挂起、子进程杀不掉。超时后返回告警字符串，由调用方决定记录还是忽略。
+async function acpCloseRequest(connection, method, sessionId) {
   let timer;
   try {
     await Promise.race([
@@ -1285,7 +1288,7 @@ ${manifest}`;
       record.interruptRequested = true; // cancel 引发的 prompt 拒绝按中断收尾，不算错误
       record.updatedAt = this.now().toISOString();
       this.#cancelPendingPermissions(record);
-      try { await record.connection?.agent?.request(methods.agent.session.cancel, { sessionId: record.sessionId }); } catch { /* 连接断开时由 promptTurn 收尾 */ }
+      await acpCloseRequest(record.connection, methods.agent.session.cancel, record.sessionId); // 连接断开或对端静默时由 promptTurn 收尾
       return toPublicSession(record);
     }
     const message = this.#validatePrompt(enriched, promptLimit);
@@ -1536,12 +1539,12 @@ ${manifest}`;
       if (record.sessionId) {
         if (record.workerSession || record.nativeGuard) {
           for (const method of [methods.agent.session.cancel, methods.agent.session.close]) {
-            const warning = await workerCloseRequest(record.connection, method, record.sessionId);
+            const warning = await acpCloseRequest(record.connection, method, record.sessionId);
             if (warning) cleanupWarnings.push(warning);
           }
         } else {
-          try { await record.connection.agent.request(methods.agent.session.cancel, { sessionId: record.sessionId }); } catch {}
-          try { await record.connection.agent.request(methods.agent.session.close, { sessionId: record.sessionId }); } catch {}
+          await acpCloseRequest(record.connection, methods.agent.session.cancel, record.sessionId);
+          await acpCloseRequest(record.connection, methods.agent.session.close, record.sessionId);
         }
       }
     } finally {
