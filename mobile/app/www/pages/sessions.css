@@ -86,6 +86,8 @@
 /* 2026-12-05：flex:none 时子项自然高度之和可超过被键盘压缩的详情视图，输入栏被挤出裁剪区不可见；
    允许收缩（min-height:0），顶部区自己内部滚动，保证输入栏始终贴在视图内。 */
 .sessions-detail-top { flex: 0 1 auto; min-height: 0; max-height: 42%; overflow-y: auto; }
+/* 顶部区至少保留一个触控高度：#677 顶栏加高一行后，键盘上弹时顶部区被压成 0，标题/队列开关整块不可达（2026-12-06）。 */
+.sessions-detail-top:not(:empty) { min-height: 2.75rem; }
 /* 有待点的卡（决策/权限/放行）时顶部区放宽：42% 会把卡下半截压到消息窗底下，按钮点下去落在消息窗上（2026-12-06）。
    消息窗 shrink 999 先让位，输入栏不受影响。 */
 .sessions-detail-top:has(.sessions-detail-actions:not(:empty)) { max-height: 75%; }
