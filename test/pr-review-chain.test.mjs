@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   MAX_REVIEW_ROUNDS, buildReviewReport, buildReviewRequest, parsePrCreate, parseReviewVerdict, reviewRequestId,
-  reviewRoundsExhausted, splitStatements,
+  reviewRoundsExhausted, splitStatements, generatedPrRules, prChainEventType, prNumberFromSubject, repoFromRemote, resolvePrRoute,
 } from '../src/pr-review-chain.mjs';
 import { SWEEP_STATE_FILE, createPrReviewSweeper, findCreatedPrs, readRecentAudit, registerPrForReview, reviewablePr } from '../src/pr-review-sweep.mjs';
 
@@ -90,6 +90,12 @@ test('读审计尾部：丢掉被截断的第一行，坏行跳过，文件不�
 });
 
 // ---- 巡检：登记 + 回传 + 返工闭环 ----
+// 规则表：项目 /p（远端 o/r）沿用 chain.pr.review / chain.pr.rework 这对规则
+const RULES = [
+  { name: 'PR独立审阅', cwd: '/p', when: { source: 'local', types: ['chain.pr.review'] } },
+  { name: 'PR返工', cwd: '/p', when: { source: 'local', types: ['chain.pr.rework'] } },
+];
+const ROUTING = { readRules: async () => RULES, repoOf: async project => (project === '/p' ? 'o/r' : null) };
 function fakeSweeper(over = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'prchain-sweep-'));
   const posted = []; const woken = []; const logs = [];
@@ -102,6 +108,7 @@ function fakeSweeper(over = {}) {
     postEvent: async event => { posted.push(event); },
     readRuns: async () => world.runs,
     wake: async (id, text) => { woken.push({ id, text }); },
+    ...ROUTING,
     ...over,
   });
   return { root, sweeper, posted, woken, logs, world, clock };
@@ -117,7 +124,7 @@ test('登记：作者会话开 PR → 向 Hub 投一条审阅请求；重复巡�
   assert.equal(f.posted[0].subject, 'pr-42');
   await f.sweeper.sweep();
   assert.equal(f.posted.length, 1, '同一 PR 只投一次');
-  const again = createPrReviewSweeper({ root: f.root, now: () => f.clock.t, log: () => {}, readAudit: async () => f.world.audit, lookupPr: async () => f.world.prs['fix/x'], postEvent: async e => f.posted.push(e), readRuns: async () => [], wake: async () => {} });
+  const again = createPrReviewSweeper({ root: f.root, now: () => f.clock.t, log: () => {}, readAudit: async () => f.world.audit, lookupPr: async () => f.world.prs['fix/x'], postEvent: async e => f.posted.push(e), readRuns: async () => [], wake: async () => {}, ...ROUTING });
   await again.sweep();
   assert.equal(f.posted.length, 1, '重启后（状态落盘）也不重复投');
   assert.equal(JSON.parse(readFileSync(path.join(f.root, SWEEP_STATE_FILE), 'utf8')).prs['#fix/x'].number, 42);
@@ -234,17 +241,70 @@ test('缺 --head：回退结果按审计条目钉住，分支之后切换也不�
   assert.deepEqual(r.requested, [42], '仍按第一次解析的分支登记，不会登成别人的 #77');
 });
 
-test('只登记允许仓库的 PR：别的仓库（命令里 --repo 或 gh 查到的）一律不投', async () => {
-  const f = fakeSweeper({ allowedRepos: ['o/r'] });
+test('按项目路由：PR 仓库与会话项目远端不符、项目未接入审阅规则，一律不投且只记一次日志', async () => {
+  const f = fakeSweeper();
   f.world.audit = [audit('gh pr create --head fix/x --repo other/repo --title t')];
+  f.world.prs['fix/x'] = { number: 5, title: 't', headSha: 's', repo: 'other/repo' };
   await f.sweeper.sweep();
-  assert.equal(f.posted.length, 0, '命令显式指向别的仓库');
-  const g = fakeSweeper({ allowedRepos: ['o/r'] });
-  g.world.prs['fix/x'] = { number: 5, title: 't', headSha: 's', repo: 'ramanger/app' };
+  await f.sweeper.sweep();
+  assert.equal(f.posted.length, 0, 'PR 属于别的仓库（会话项目远端是 o/r）');
+  assert.equal(f.logs.filter(line => /未登记/.test(line)).length, 1, '同一 PR 只记一次');
+  const g = fakeSweeper({ readRules: async () => [] });
   await g.sweeper.sweep();
-  assert.equal(g.posted.length, 0, '按分支查到的 PR 属于别的仓库');
-  const h = fakeSweeper({ allowedRepos: ['o/r'] });
-  assert.deepEqual((await h.sweeper.sweep()).requested, [42], '允许仓库照常登记');
+  assert.equal(g.posted.length, 0, '项目还没有审阅规则');
+  assert.match(g.logs.join(), /尚未接入审阅规则/);
+});
+
+test('按项目路由：生成规则的项目投该项目的事件；自带闭环（留学辅导式）只转告结论、不插手返工', async () => {
+  const gen = generatedPrRules({ project: '/w/wealth', source: 'local', reviewTo: 'claude', reworkTo: 'claude' });
+  const selfLoop = [
+    { name: '留学辅导PR审阅', cwd: '/w/liuxue', when: { source: 'local', types: ['liuxue.pr.review'] }, emits: { source: 'local', types: ['liuxue.pr.rework'] } },
+    { name: '留学辅导PR返工', cwd: '/w/liuxue', when: { source: 'local', types: ['liuxue.pr.rework'] }, emits: { source: 'local', types: ['liuxue.pr.review'] } },
+  ];
+  const remotes = { '/w/wealth': 'o/wealth', '/w/liuxue': 'o/liuxue' };
+  const f = fakeSweeper({ readRules: async () => [...RULES, ...gen, ...selfLoop], repoOf: async p => remotes[p] ?? null });
+  f.world.audit = [
+    audit('gh pr create --head fix/a --title a', { project: '/w/wealth', session: 'sess-w' }),
+    audit('gh pr create --head fix/b --title b', { project: '/w/liuxue', session: 'sess-l', toolCallId: 'c2' }),
+  ];
+  // 两个仓库都是 #144：按仓库区分，不串号
+  f.world.prs = { 'fix/a': { number: 144, title: 'a', headSha: 's1', repo: 'o/wealth' }, 'fix/b': { number: 144, title: 'b', headSha: 's2', repo: 'o/liuxue' } };
+  await f.sweeper.sweep();
+  const byType = Object.fromEntries(f.posted.map(event => [event.type, event]));
+  assert.equal(byType[prChainEventType('/w/wealth', 'review')].subject, 'pr-144');
+  assert.equal(byType['liuxue.pr.review'].subject, 'liuxue-pr-144', '沿用专属规则自己的 subject 约定');
+  f.world.runs = [
+    { id: 1, rule: '留学辅导PR审阅', state: 'done', summary: 'VERDICT: CHANGES', events: [{ subject: 'liuxue-pr-144' }] },
+    { id: 2, rule: gen[0].name, state: 'done', summary: 'VERDICT: CHANGES', events: [{ subject: 'pr-144' }] },
+  ];
+  const before = f.posted.length;
+  await f.sweeper.sweep();
+  const reworks = f.posted.slice(before);
+  assert.deepEqual(reworks.map(event => event.type), [prChainEventType('/w/wealth', 'rework')], '只给生成规则的项目投返工；自带闭环的不插手');
+  assert.deepEqual(f.woken.map(item => item.id).sort(), ['sess-l', 'sess-w'], '两个作者会话各自收到结论');
+  assert.ok(f.woken.some(item => /o\/liuxue PR #144/.test(item.text)), '回传文案带仓库，避免同号混淆');
+});
+
+test('生成规则与路由契约：生成的事件类型 == 路由解析出的类型；项目已有专属规则时不再生成', () => {
+  const [review, rework] = generatedPrRules({ project: '/w/wealth', source: 'local', reviewTo: 'claude', reworkTo: 'codex' });
+  assert.equal(review.cwd, '/w/wealth');
+  assert.equal(review.to, 'claude');
+  assert.equal(rework.to, 'codex');
+  const route = resolvePrRoute([review, rework], '/w/wealth');
+  assert.equal(route.reviewType, prChainEventType('/w/wealth', 'review'));
+  assert.equal(route.reworkType, prChainEventType('/w/wealth', 'rework'));
+  assert.equal(route.reviewRule, review.name);
+  assert.equal(route.selfLoop, false);
+  assert.equal(resolvePrRoute([review, rework], '/w/other'), null);
+  assert.ok(prChainEventType('/w/' + 'x'.repeat(100), 'review').length <= 64, '事件类型截短到 64 字符');
+  assert.match(review.prompt, /--repo <detail\.repo>/, '合并命令按事件里的仓库，不写死');
+  assert.doesNotMatch(review.prompt, /--head <审过的完整提交> --delete-branch/, '合并命令不删远端分支');
+  assert.equal(prNumberFromSubject('liuxue-pr-12'), 12);
+  assert.equal(prNumberFromSubject('pr-7'), 7);
+  assert.equal(prNumberFromSubject('dag-x'), null);
+  assert.equal(repoFromRemote('git@github.com:halfmoon82/liuxue-agent.git'), 'halfmoon82/liuxue-agent');
+  assert.equal(repoFromRemote('https://github.com/o/r'), 'o/r');
+  assert.equal(repoFromRemote('https://gitlab.com/o/r.git'), null);
 });
 
 // 后台/调度会话开的 PR 不进权限审计（普通会话才有），需要显式登记入口（2026-12-04 实证：#652 挂了 78 分钟没人审）。
@@ -261,25 +321,26 @@ test('登记待审阅：按 PR+head 生成事件投递，未开放/名单外/重
   const posted = [];
   const lookupPr = async ({ pr }) => ({ number: Number(pr), state: 'OPEN', title: 'fix: x', headRefName: 'fix/x', headSha: 'a'.repeat(40) });
   const postEvent = async event => { posted.push(event); return { duplicate: false }; };
-  const ok = await registerPrForReview({ repo: 'halfmoon82/multiagent-autoloop', pr: 652, allowedRepos: ['halfmoon82/multiagent-autoloop'], lookupPr, postEvent, project: '/p' });
+  const route = { rules: [{ name: 'PR独立审阅', cwd: '/p', when: { types: ['chain.pr.review'] } }], repoOf: async () => 'halfmoon82/multiagent-autoloop', rootOf: async () => null, project: '/p' };
+  const ok = await registerPrForReview({ repo: 'halfmoon82/multiagent-autoloop', pr: 652, ...route, lookupPr, postEvent });
   assert.equal(ok.registered, true);
   assert.equal(posted.length, 1);
   assert.equal(posted[0].subject, 'pr-652');
   assert.equal(posted[0].type, 'chain.pr.review');
   assert.equal(JSON.parse(posted[0].detail).headSha, 'a'.repeat(40));
 
-  const notAllowed = await registerPrForReview({ repo: 'evil/repo', pr: 1, allowedRepos: ['halfmoon82/multiagent-autoloop'], lookupPr, postEvent });
+  const notAllowed = await registerPrForReview({ repo: 'evil/repo', pr: 1, ...route, lookupPr, postEvent });
   assert.equal(notAllowed.registered, false);
-  assert.match(notAllowed.reason, /不在审阅链名单/);
-  assert.equal(posted.length, 1, '名单外不投递');
+  assert.match(notAllowed.reason, /不是 evil\/repo/);
+  assert.equal(posted.length, 1, '项目远端不是该仓库不投递');
 
-  const closed = await registerPrForReview({ repo: 'halfmoon82/multiagent-autoloop', pr: 652, allowedRepos: ['halfmoon82/multiagent-autoloop'],
+  const closed = await registerPrForReview({ repo: 'halfmoon82/multiagent-autoloop', pr: 652, ...route,
     lookupPr: async () => ({ number: 652, state: 'MERGED', title: 'x' }), postEvent });
   assert.equal(closed.registered, false);
   assert.match(closed.reason, /MERGED/);
   assert.equal(posted.length, 1, '已合并的不投递');
 
-  const dup = await registerPrForReview({ repo: 'halfmoon82/multiagent-autoloop', pr: 652, allowedRepos: ['halfmoon82/multiagent-autoloop'],
+  const dup = await registerPrForReview({ repo: 'halfmoon82/multiagent-autoloop', pr: 652, ...route,
     lookupPr, postEvent: async event => { posted.push(event); return { duplicate: true }; } });
   assert.equal(dup.registered, true);
   assert.equal(dup.duplicate, true, '同 PR 同提交中台幂等去重，登记方如实知道是重复');
