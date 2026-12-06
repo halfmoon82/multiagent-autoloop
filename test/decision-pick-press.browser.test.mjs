@@ -47,16 +47,22 @@ async function setup(t) {
   return { url, browser, deviceAuth, picks, listCount: () => listCalls };
 }
 
+// 页面每 1–2 秒重建：定位与读取在同一个 page.evaluate 内完成（browser-atomic-lint）。
 // 不经 Playwright 自动滚动：按钮中心点必须真的命中按钮本身（没有被别的区域盖住）
-const hitsItself = locator => locator.evaluate(el => {
+const hitsItself = (page, selector, index) => page.evaluate(([sel, i]) => {
+  const el = document.querySelectorAll(sel)[i];
   const box = el.getBoundingClientRect();
   return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === el;
-});
+}, [selector, index]);
+const centerOf = (page, selector, index) => page.evaluate(([sel, i]) => {
+  const box = document.querySelectorAll(sel)[i].getBoundingClientRect();
+  return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+}, [selector, index]);
 
 // 按下 → 等至少一次后台刷新 → 松开：修复前网页重建卡片，click 丢失
-async function pressAcrossRefresh(page, locator, listCount, trigger) {
-  const box = await locator.boundingBox();
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+async function pressAcrossRefresh(page, selector, index, listCount, trigger) {
+  const { x, y } = await centerOf(page, selector, index);
+  await page.mouse.move(x, y);
   await page.mouse.down();
   const before = listCount();
   if (trigger) await trigger();
@@ -78,8 +84,8 @@ test('App 决策卡：推荐项按钮不撑宽，非推荐项不被消息窗盖�
   await page.locator('#unlock').click();
   await page.locator('[data-tab="sessions"]').click();
   await page.locator('.sessions-item').click();
-  const buttons = page.locator('.sessions-decision-option .sessions-design-btn');
-  await buttons.first().waitFor({ state: 'visible' });
+  const appButtons = '.sessions-decision-option .sessions-design-btn';
+  await page.locator(appButtons).first().waitFor({ state: 'visible' });
   const layout = await page.evaluate(() => [...document.querySelectorAll('.sessions-decision-option')].map(row => ({
     row: row.getBoundingClientRect().width,
     text: row.querySelector('.sessions-decision-text').getBoundingClientRect().width,
@@ -88,9 +94,9 @@ test('App 决策卡：推荐项按钮不撑宽，非推荐项不被消息窗盖�
   assert.equal(layout.length, 2);
   assert.ok(Math.abs(layout[0].button - layout[1].button) < 4, `推荐与非推荐按钮应同宽：${JSON.stringify(layout)}`);
   assert.ok(layout[0].text > layout[0].row * 0.55, `推荐项文字不应被挤窄：${JSON.stringify(layout)}`);
-  assert.ok(await hitsItself(buttons.nth(1)), '非推荐项按钮不得被消息窗盖住（不滚动即可点中）');
+  assert.ok(await hitsItself(page, appButtons, 1), '非推荐项按钮不得被消息窗盖住（不滚动即可点中）');
 
-  await pressAcrossRefresh(page, buttons.nth(1), listCount, () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))));
+  await pressAcrossRefresh(page, appButtons, 1, listCount, () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))));
   assert.deepEqual(picks, [['design-1', 'd1', '换 Postgres', 'app']], '按住跨过刷新后松开，必须选中非推荐项');
   assert.deepEqual(errors, []);
 });
@@ -102,11 +108,11 @@ test('网页决策卡：按住跨过轮询重建仍能选中非推荐项', { ski
   await page.goto(url);
   await page.locator('.nav-item[data-view="sessions"]').click();
   await page.locator('.session-kind-tabs [data-kind="design"]').click();
-  const button = page.locator('.decision-option button[data-action="pick-decision"]').nth(1);
-  await button.waitFor({ state: 'visible', timeout: 10000 });
-  await button.scrollIntoViewIfNeeded();
-  assert.ok(await hitsItself(button), '非推荐项按钮应可直接点中');
-  await pressAcrossRefresh(page, button, listCount); // 有进行中的轮次：网页每秒轮询重建
+  const webButtons = '.decision-option button[data-action="pick-decision"]';
+  await page.locator(webButtons).nth(1).waitFor({ state: 'visible', timeout: 10000 });
+  await page.evaluate(sel => document.querySelectorAll(sel)[1].scrollIntoView({ block: 'center' }), webButtons);
+  assert.ok(await hitsItself(page, webButtons, 1), '非推荐项按钮应可直接点中');
+  await pressAcrossRefresh(page, webButtons, 1, listCount); // 有进行中的轮次：网页每秒轮询重建
   assert.deepEqual(picks, [['design-1', 'd1', '换 Postgres', 'web']], '按住跨过轮询后松开，必须选中非推荐项');
   assert.deepEqual(errors, []);
 });

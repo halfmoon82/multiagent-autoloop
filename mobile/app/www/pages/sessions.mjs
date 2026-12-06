@@ -703,7 +703,12 @@ export function mount(ctx) {
   // ---- 列表 ----
   // 手指按下未松开时不重建：重建会把按下的按钮换成新节点，click 不触发（决策卡「选这个」点不中）；松开后补渲染。
   let detailPressed = false; let detailRenderDeferred = false;
-  detailActions.addEventListener('pointerdown', () => { detailPressed = true; });
+  detailActions.addEventListener('pointerdown', () => {
+    detailPressed = true;
+    // 按下时才挂一次性全局松手监听（同一函数重复挂会被浏览器去重），不随页面挂载累积
+    globalThis.addEventListener?.('pointerup', releaseDetailPress, { capture: true, once: true });
+    globalThis.addEventListener?.('pointercancel', releaseDetailPress, { capture: true, once: true });
+  });
   const releaseDetailPress = () => {
     if (!detailPressed) return;
     setTimeout(() => { // click 在 pointerup 之后派发，延后一拍再放行重建
@@ -711,8 +716,6 @@ export function mount(ctx) {
       if (detailRenderDeferred) { detailRenderDeferred = false; renderDetailActions(); }
     }, 0);
   };
-  globalThis.addEventListener?.('pointerup', releaseDetailPress, true);
-  globalThis.addEventListener?.('pointercancel', releaseDetailPress, true);
   function renderDetailActions() {
     if (detailPressed) { detailRenderDeferred = true; return; }
     const row = state.session ? designActionsRow(state.session) : null;
