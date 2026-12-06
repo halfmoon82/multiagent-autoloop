@@ -110,10 +110,13 @@ function syncProjectFilter() {
 // 钉住节点全程留在 DOM 里，只增删、移动它的兄弟节点。
 let pressedTarget = null;
 document.addEventListener('pointerdown', event => { pressedTarget = event.target; }, true);
-// 延后一拍清除：click 在 pointerup 之后派发，须等它跑完再允许重建
+// 松开后延一拍兜底清除（覆盖没有 click 的情况，如拖出按钮再松开）
 const releasePressed = () => { setTimeout(() => { pressedTarget = null; }, 0); };
 document.addEventListener('pointerup', releasePressed, true);
 document.addEventListener('pointercancel', releasePressed, true);
+// click 一旦派发，按下的按钮已命中，无需再钉住；必须在各 click 处理器同步 render 之前清掉，
+// 否则发送/打断后的乐观上屏被「按住」判定冻结（setTimeout 兜底只管没有 click 的情况）。
+document.addEventListener('click', () => { pressedTarget = null; }, true);
 function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
   const list = $(containerId);
   const active = document.activeElement;
