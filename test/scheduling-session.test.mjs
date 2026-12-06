@@ -576,7 +576,7 @@ const antigravityLaunch = async () => ({ use: 'acp', platform: 'antigravity', co
 
 test('antigravity steer in sends session/prompt into the live turn and the turn ends only after both prompts return', async () => {
   const fake = controlledAdapter();
-  const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, sessionLaunch: antigravityLaunch, steerAckMs: 30 });
+  const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, sessionLaunch: antigravityLaunch });
   const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
@@ -585,8 +585,8 @@ test('antigravity steer in sends session/prompt into the live turn and the turn 
   const listed = manager.list()[0];
   const steered = await manager.steerQueued(id, listed.queued[1].id);
   assert.equal(steered.steered, 'injected');
+  await waitFor(() => fake.prompts.length === 2, 2000); // 已立即上送（返回不等适配器确认）
   assert.equal(fake.steers.length, 0, 'agy acp has no _session/steering; must not call it');
-  assert.equal(fake.prompts.length, 2, 'steering an antigravity turn sends a concurrent session/prompt');
   assert.match(fake.prompts[1].params.prompt[0].text, /第二条/);
   assert.deepEqual(steered.queued.map(item => item.text), ['第一条']);
   fake.respond(fake.prompts[0], { stopReason: 'cancelled' }); // 原轮让位给引导 prompt
@@ -603,7 +603,7 @@ test('antigravity steer in sends session/prompt into the live turn and the turn 
 
 test('antigravity steer rejected by the adapter keeps the original queue id at the head', async () => {
   const fake = controlledAdapter({ rejectConcurrentPrompt: true });
-  const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, sessionLaunch: antigravityLaunch, steerAckMs: 200 });
+  const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, sessionLaunch: antigravityLaunch });
   const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
   await waitFor(() => fake.prompts.length === 1);
   const id = started.id;
@@ -611,10 +611,15 @@ test('antigravity steer rejected by the adapter keeps the original queue id at t
   await manager.send(id, '第二条');
   const target = manager.list()[0].queued[1];
   const steered = await manager.steerQueued(id, target.id);
-  assert.equal(steered.steered, 'queued');
-  assert.deepEqual(steered.queued.map(item => item.id), [target.id, manager.list()[0].queued[1].id], 'fallback must keep the original id so a repeated click is not 404');
-  assert.equal(steered.queued[0].text, '第二条');
-  assert.equal((await manager.steerQueued(id, target.id)).steered, 'queued', 'clicking again with the same id must still work');
+  assert.equal(steered.steered, 'injected', 'steer is sent immediately without waiting for the adapter');
+  assert.deepEqual(steered.queued.map(item => item.text), ['第一条']);
+  await waitFor(() => manager.list()[0].queued.length === 2, 2000);
+  const restored = manager.list()[0];
+  assert.deepEqual(restored.queued.map(item => item.id)[0], target.id, 'rejected steer returns to the queue head with its original id so a repeated click is not 404');
+  assert.equal(restored.queued[0].text, '第二条');
+  assert.ok(!restored.messages.some(message => message.role === 'user' && message.text === '第二条'), 'a rejected steer must be withdrawn from the transcript');
+  await manager.steerQueued(id, target.id); // 同一 id 再点仍可用
+  await waitFor(() => manager.list()[0].queued[0]?.id === target.id, 2000);
   fake.endTurn(fake.prompts[0]);
   await waitFor(() => fake.prompts.length === 2, 2000);
   assert.match(fake.prompts[1].params.prompt[0].text, /第二条/, 'the pinned message goes first after the turn ends');

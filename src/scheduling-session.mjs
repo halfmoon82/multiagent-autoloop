@@ -399,7 +399,7 @@ function defaultReviewDispatch(hubConfig) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, steerAckMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch } = {}) {
     this.cwd = path.resolve(cwd);
     this.writableDir = writableDir ? path.resolve(writableDir) : null;
     // 乔哈里注入文案可注入（测试模拟技能不可用）；生产用内联契约，纯文本不会失败。
@@ -431,7 +431,6 @@ export class SchedulingSessionManager {
     this.archiveWarned = false;
     // 打断后轮次收尾的等待窗口：cancel 是通知无回执，稍等再续跑队列，避开适配器取消中状态
     this.settleMs = settleMs;
-    this.steerAckMs = steerAckMs;
     this.bootMarked = false;
     // 会话专用 CODEX_HOME：默认放在运行目录 <archiveRoot>/codex-home；无运行目录时放系统临时目录。
     this.codexHomeDir = codexHomeDir ? path.resolve(codexHomeDir) : path.join(archiveRoot || path.join(tmpdir(), 'autoloop-console'), 'codex-home');
@@ -1361,8 +1360,8 @@ ${manifest}`;
     record.updatedAt = this.now().toISOString();
     // agy acp 不实现 _session/steering（-32601）；按官方 ACP 文档，运行中再发 session/prompt 即引导当前轮
     if (record.status === 'running' && record.connection?.agent && record.antigravity) {
-      if (await this.#steerAntigravity(record, item)) return { ...toPublicSession(record), steered: 'injected' };
-      return { ...toPublicSession(record), steered: record.queue.includes(item) ? 'queued' : 'started' }; // 被拒时已就地放回队首（原 id）
+      this.#steerAntigravity(record, item);
+      return { ...toPublicSession(record), steered: 'injected' };
     }
     // 原生 _session/steering（codex-acp 2.6）：运行中把消息注入当前轮，agent 立即看到，不打断、不新开轮
     if (record.status === 'running' && record.connection?.agent) {
@@ -1388,27 +1387,25 @@ ${manifest}`;
     return { ...toPublicSession(record), steered: record.queue.includes(item) ? 'queued' : 'started' };
   }
 
-  // 运行中追加 session/prompt：短窗口内被拒 = 未送达（返回 false 由调用方放回队列）；
-  // 窗口内成功或仍挂起 = 已被当前轮接收。挂起的请求登记到 steerPrompts，本轮收尾前一并等完。
-  async #steerAntigravity(record, item) {
-    const request = record.connection.agent.request(methods.agent.session.prompt, { sessionId: record.sessionId, prompt: [{ type: 'text', text: item.text }] });
-    let rejected = false;
-    // 被拒（无论早晚）就地放回队首：先于本轮收尾的 drain 执行，消息不丢
-    const settled = request.catch(error => {
-      rejected = true;
-      if (!record.closed && !record.queue.includes(item)) record.queue.unshift(item);
-      throw error;
-    });
-    settled.catch(() => {});
-    (record.steerPrompts ||= []).push(settled); // 立即登记：窗口内原轮结束也会等它返回
-    let timer;
-    await Promise.race([settled.catch(() => {}), new Promise(resolve => { timer = setTimeout(resolve, this.steerAckMs); })]);
-    clearTimeout(timer);
-    if (rejected) return false;
+  // 运行中追加 session/prompt：立即上送立即返回，不等确认（体验同原生 steering）。
+  // 请求登记到 steerPrompts，本轮收尾前一并等完；被拒（agy 不接收/连接断开）时撤回转录、原 id 放回队首。
+  #steerAntigravity(record, item) {
     this.#pushMessage(record, 'user', item.text);
-    record.updatedAt = this.now().toISOString();
-    this.#persist(record);
-    return true;
+    const message = record.messages.at(-1);
+    const settled = record.connection.agent.request(methods.agent.session.prompt, { sessionId: record.sessionId, prompt: [{ type: 'text', text: item.text }] })
+      .catch(error => {
+        // 同步执行于本轮收尾的 drain 之前：退回的消息排在队首，本轮结束后第一个发出
+        if (!record.closed) {
+          record.messages = record.messages.filter(entry => entry !== message);
+          if (!record.queue.includes(item)) record.queue.unshift(item);
+          record.updatedAt = this.now().toISOString();
+          this.#persist(record);
+        }
+        console.error(`[steer] Antigravity 未接收引导，已退回队列：${safeMessage(error)}`);
+        throw error;
+      });
+    settled.catch(() => {});
+    (record.steerPrompts ||= []).push(settled);
   }
 
   async listSessionArtifacts(id) {
