@@ -1,0 +1,112 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { chromium } from '@playwright/test';
+import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { fakeHub, json, listen, close } from './helpers.mjs';
+
+const skip = existsSync(chromium.executablePath()) ? false : '未安装 Playwright Chromium';
+
+// 回归（2026-12-06 主人反馈）：
+// ① App 推荐项绿色「选这个」被全局 button.primary{width:100%} 撑宽，挤窄选项文字；
+// ② App 详情顶部区封顶 42% 且自带滚动，决策卡下半截被消息窗盖住，非推荐项按钮点下去落在消息窗上；
+// ③ 网页每 1–2 秒重建会话卡，按下未松开的按钮被换成新节点，click 丢失。
+async function setup(t) {
+  const root = mkdtempSync(path.join(tmpdir(), 'decision-press-'));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+  const record = {
+    id: 'design-1', sessionId: 'design-1', kind: 'design', title: '决策卡验收', project: '/work/demo',
+    status: 'running', statusText: '运行中', agent: 'Codex', model: 'GPT', prompt: '设计',
+    messages: [{ role: 'agent', text: '请选择方案。', at: '2026-12-06T09:00:00Z' }],
+    queue: [], queued: [], queuedCount: 0, liveText: '', busy: true, turnStartedAt: '2026-12-06T09:00:00Z',
+    createdAt: '2026-12-06T09:00:00Z', updatedAt: '2026-12-06T09:00:00Z',
+    decisions: [{ id: 'd1', status: 'pending', question: '用哪种存储？', impact: '影响迁移成本', reason: '更稳',
+      options: [
+        { label: '沿用 SQLite', benefit: '零迁移，现有备份脚本直接可用，运维成本最低', cost: '并发写入受限，后续扩容需要再迁移', recommended: true },
+        { label: '换 Postgres', benefit: '并发写入能力强，生态成熟', cost: '需要迁移数据并新增运维', recommended: false },
+      ] }],
+    decisionRejects: [],
+  };
+  const picks = [];
+  let listCalls = 0;
+  const sessions = {
+    async list() { listCalls += 1; return [record]; },
+    async listArchived() { return []; },
+    async pickDecision(id, decisionId, option, meta) { picks.push([id, decisionId, option, meta?.source]); return { id: decisionId, status: 'chosen' }; },
+  };
+  const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards: [], lines: [], spending: {} } : { ok: true }));
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'secret', host: '127.0.0.1', root, rulesFile, deviceAuth, projectRoots: [] }, sessions);
+  const url = await listen(server);
+  const browser = await chromium.launch({ headless: true });
+  t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
+  return { url, browser, deviceAuth, picks, listCount: () => listCalls };
+}
+
+// 不经 Playwright 自动滚动：按钮中心点必须真的命中按钮本身（没有被别的区域盖住）
+const hitsItself = locator => locator.evaluate(el => {
+  const box = el.getBoundingClientRect();
+  return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === el;
+});
+
+// 按下 → 等至少一次后台刷新 → 松开：修复前网页重建卡片，click 丢失
+async function pressAcrossRefresh(page, locator, listCount, trigger) {
+  const box = await locator.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  const before = listCount();
+  if (trigger) await trigger();
+  for (let i = 0; i < 60 && listCount() === before; i += 1) await page.waitForTimeout(100);
+  assert.ok(listCount() > before, '按住期间应发生过后台刷新');
+  await page.waitForTimeout(150);
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+}
+
+test('App 决策卡：推荐项按钮不撑宽，非推荐项不被消息窗盖住，按住跨过刷新仍能选中', { skip }, async t => {
+  const { url, browser, deviceAuth, picks, listCount } = await setup(t);
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const errors = []; page.on('pageerror', e => errors.push(e.message));
+  await page.addInitScript(() => { let stored = null; window.AutoloopSecureStorage = { async get() { return stored; }, async set(v) { stored = v; }, async remove() { stored = null; } }; window.AutoloopBiometric = { async verify() { return true; } }; });
+  await page.goto(`${url}/mobile/`);
+  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-submit').click();
+  await page.locator('#unlock').click();
+  await page.locator('[data-tab="sessions"]').click();
+  await page.locator('.sessions-item').click();
+  const buttons = page.locator('.sessions-decision-option .sessions-design-btn');
+  await buttons.first().waitFor({ state: 'visible' });
+  const layout = await page.evaluate(() => [...document.querySelectorAll('.sessions-decision-option')].map(row => ({
+    row: row.getBoundingClientRect().width,
+    text: row.querySelector('.sessions-decision-text').getBoundingClientRect().width,
+    button: row.querySelector('.sessions-design-btn').getBoundingClientRect().width,
+  })));
+  assert.equal(layout.length, 2);
+  assert.ok(Math.abs(layout[0].button - layout[1].button) < 4, `推荐与非推荐按钮应同宽：${JSON.stringify(layout)}`);
+  assert.ok(layout[0].text > layout[0].row * 0.55, `推荐项文字不应被挤窄：${JSON.stringify(layout)}`);
+  assert.ok(await hitsItself(buttons.nth(1)), '非推荐项按钮不得被消息窗盖住（不滚动即可点中）');
+
+  await pressAcrossRefresh(page, buttons.nth(1), listCount, () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))));
+  assert.deepEqual(picks, [['design-1', 'd1', '换 Postgres', 'app']], '按住跨过刷新后松开，必须选中非推荐项');
+  assert.deepEqual(errors, []);
+});
+
+test('网页决策卡：按住跨过轮询重建仍能选中非推荐项', { skip }, async t => {
+  const { url, browser, picks, listCount } = await setup(t);
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const errors = []; page.on('pageerror', e => errors.push(e.message));
+  await page.goto(url);
+  await page.locator('.nav-item[data-view="sessions"]').click();
+  await page.locator('.session-kind-tabs [data-kind="design"]').click();
+  const button = page.locator('.decision-option button[data-action="pick-decision"]').nth(1);
+  await button.waitFor({ state: 'visible', timeout: 10000 });
+  await button.scrollIntoViewIfNeeded();
+  assert.ok(await hitsItself(button), '非推荐项按钮应可直接点中');
+  await pressAcrossRefresh(page, button, listCount); // 有进行中的轮次：网页每秒轮询重建
+  assert.deepEqual(picks, [['design-1', 'd1', '换 Postgres', 'web']], '按住跨过轮询后松开，必须选中非推荐项');
+  assert.deepEqual(errors, []);
+});

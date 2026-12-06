@@ -108,6 +108,12 @@ function syncProjectFilter() {
 // 注意：钉住 ≠ 复用。replaceChildren 会把子节点先全部摘除再插入，同一节点也会经历
 // remove+insert，输入法组词照样被杀（2026-11-15 实测验证）。所以这里做原地键控更新：
 // 钉住节点全程留在 DOM 里，只增删、移动它的兄弟节点。
+let pressedTarget = null;
+document.addEventListener('pointerdown', event => { pressedTarget = event.target; }, true);
+// 延后一拍清除：click 在 pointerup 之后派发，须等它跑完再允许重建
+const releasePressed = () => { setTimeout(() => { pressedTarget = null; }, 0); };
+document.addEventListener('pointerup', releasePressed, true);
+document.addEventListener('pointercancel', releasePressed, true);
 function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
   const list = $(containerId);
   const active = document.activeElement;
@@ -117,7 +123,12 @@ function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
   // （2026-11-15 事故：回车发送后消息"消失"，必须点按钮让输入框失焦才刷新）。
   // design:composer-queue-edit-stable —— 正在编辑排队消息时（即便已清空）同样钉住：刷新不得销毁聚焦中的编辑框（与 App 一致）。
   const editingQueue = active?.classList?.contains('queue-editor');
-  if (active && (active.value || active.isComposing || editingQueue) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
+  // 聚焦中的下拉框（如恢复会话的平台选择）也钉住：重建会把展开的原生下拉收起，导致选不中。
+  if (active?.tagName === 'SELECT' && list.contains(active)) {
+    const card = active.closest(`[data-${keyAttr}]`);
+    if (card && freshNodes.some(node => node.dataset?.[keyAttr] === card.dataset[keyAttr])) pinned = card;
+  }
+  if (!pinned && active && (active.value || active.isComposing || editingQueue) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
     const card = active.closest(`[data-${keyAttr}]`);
     if (card && card.dataset[keyAttr] === skipKey) {
       // 提交后本轮：跳过更新，让新消息/新状态立即呈现
@@ -143,6 +154,11 @@ function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
         if (key !== skipKey && freshNodes.some(node => node.dataset?.[keyAttr] === key)) pinned = card;
       }
     }
+  }
+  // 按下未松开（鼠标/手指）时同样钉住：重建会把按下的按钮换成新节点，click 不触发（决策卡「选这个」点不中）。
+  if (!pinned && pressedTarget && list.contains(pressedTarget)) {
+    const card = pressedTarget.closest?.(`[data-${keyAttr}]`);
+    if (card && card.dataset[keyAttr] !== skipKey && freshNodes.some(node => node.dataset?.[keyAttr] === card.dataset[keyAttr])) pinned = card;
   }
   if (!pinned) { list.replaceChildren(...freshNodes); return; }
   const pinnedKey = pinned.dataset[keyAttr];
