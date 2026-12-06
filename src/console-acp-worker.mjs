@@ -176,7 +176,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
   }
   if (schedulingEvents.length) {
     const projects = schedulingEvents.map(event => { try { return JSON.parse(event.detail).project; } catch { return null; } });
-    if (projects.some(project => typeof project !== 'string' || !path.isAbsolute(project) || project !== projects[0])) throw new Error('调度项目资料缺失或不一致');
+    if (projects.some(project => typeof project !== 'string' || !path.isAbsolute(project) || project !== projects[0])) throw new Error(`调度项目资料缺失或不一致（${schedulingEvents.map(event => event.subject || event.id).join('、')}）`);
     cwd = projects[0];
     scheduling = true;
     const subjects = [...new Set(schedulingEvents.map(event => event.subject).filter(Boolean))];
