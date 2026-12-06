@@ -703,7 +703,23 @@ export function mount(ctx) {
   };
 
   // ---- 列表 ----
+  // 手指按下未松开时不重建：重建会把按下的按钮换成新节点，click 不触发（决策卡「选这个」点不中）；松开后补渲染。
+  let detailPressed = false; let detailRenderDeferred = false;
+  detailActions.addEventListener('pointerdown', () => {
+    detailPressed = true;
+    // 按下时才挂一次性全局松手监听（同一函数重复挂会被浏览器去重），不随页面挂载累积
+    globalThis.addEventListener?.('pointerup', releaseDetailPress, { capture: true, once: true });
+    globalThis.addEventListener?.('pointercancel', releaseDetailPress, { capture: true, once: true });
+  });
+  const releaseDetailPress = () => {
+    if (!detailPressed) return;
+    setTimeout(() => { // click 在 pointerup 之后派发，延后一拍再放行重建
+      detailPressed = false;
+      if (detailRenderDeferred) { detailRenderDeferred = false; renderDetailActions(); }
+    }, 0);
+  };
   function renderDetailActions() {
+    if (detailPressed) { detailRenderDeferred = true; return; }
     const row = state.session ? designActionsRow(state.session) : null;
     const decisions = state.session ? decisionCardNodes(decisionsFor(state.session.id), (decisionId, option, button) => void pickDecision(state.session, decisionId, option, button)) : [];
     const upgrade = state.session ? upgradeCardNodes(decisionsFor(state.session.id).upgrade, choice => void chooseUpgrade(state.session, choice)) : [];
@@ -1781,10 +1797,16 @@ export function mount(ctx) {
     // 平台清单每次进入存档页刷新一次；读取失败保留「默认」，不阻断继续调度。
     if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; if (state.archiveRecord === record) renderResumePlatform(record); }).catch(() => {});
   }
+  let archivePlatformSignature = '';
   function renderResumePlatform(record) {
     const previous = archivePlatform.value;
     const view = resumePlatformOptions(state.platforms, record?.kind);
-    archivePlatform.replaceChildren(...view.options.map(item => node('option', { text: item.label, attrs: { value: item.id } })));
+    // 选项没变就不重建：重建会收起正在展开的下拉，导致选不中
+    const signature = JSON.stringify(view.options.map(item => [item.id, item.label]));
+    if (archivePlatformSignature !== signature) {
+      archivePlatform.replaceChildren(...view.options.map(item => node('option', { text: item.label, attrs: { value: item.id } })));
+      archivePlatformSignature = signature;
+    }
     archivePlatform.disabled = view.disabled;
     archivePlatform.title = view.hint;
     archivePlatform.value = view.options.some(item => item.id === previous) ? previous : '';
