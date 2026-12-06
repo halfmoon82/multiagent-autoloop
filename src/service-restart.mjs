@@ -273,7 +273,12 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     return { ok: true, identity: { target, kind, pid, unit: found.unit, cwd: await processCwd(pid) } };
   }
   async function sessionsIdle() {
-    if (readSessions) return judgeSessions(await readSessions().catch(() => null));
+    if (readSessions) {
+      // 真实会话管理器的 list() 是同步的；同步值、Promise 与同步抛错都要接住，读不到按未知处理。
+      let list = null;
+      try { list = await readSessions(); } catch { list = null; }
+      return judgeSessions(list);
+    }
     if (!ports.console || !(await listenerPid(ports.console))) return { idle: true, reason: '控制台未运行，无本机会话' };
     const response = await fetchImpl(`http://127.0.0.1:${ports.console}/api/scheduling-sessions`, { signal: AbortSignal.timeout(10000) }).catch(() => null);
     return judgeSessions(response?.ok ? await response.json().catch(() => null) : null);

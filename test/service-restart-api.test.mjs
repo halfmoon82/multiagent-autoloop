@@ -78,6 +78,48 @@ test('new session turns are refused while the restart gate is held', async t => 
   mkdirSync(path.join(root, 'service-restart', 'active'), { recursive: true });
   const manager = new SchedulingSessionManager({ archiveRoot: root, spawnFn: () => { throw new Error('must not spawn'); } });
   await assert.rejects(manager.start({ prompt: 'hi', project: root }), error => error.status === 503 && /安全重启/.test(error.message));
-  const { assertNoRuntimeMaintenance } = await import('../src/runtime-maintenance.mjs');
-  assert.throws(() => assertNoRuntimeMaintenance(root), /安全重启/);
+  const { assertNoDispatchMaintenance, assertNoRuntimeMaintenance } = await import('../src/runtime-maintenance.mjs');
+  assert.throws(() => assertNoDispatchMaintenance(root), /安全重启/);
+  assert.doesNotThrow(() => assertNoRuntimeMaintenance(root));
+});
+
+test('real session manager list shape (sync) passes preflight; sync throw fails closed', async t => {
+  const { SchedulingSessionManager } = await import('../src/scheduling-session.mjs');
+  const { createSystemAdapter } = await import('../src/service-restart.mjs');
+  const root = mkdtempSync(path.resolve('test-results/restart-wiring-'));
+  const home = path.join(root, 'home');
+  mkdirSync(path.join(home, 'Library', 'LaunchAgents'), { recursive: true });
+  writeFileSync(path.join(home, 'Library', 'LaunchAgents', 'svc.console.plist'), '');
+  const hub = await fakeHub((req, res) => json(res, { runs: [] }));
+  t.after(async () => { await close(hub.server); rmSync(root, { recursive: true, force: true }); });
+  const exec = (file, args, options, callback) => callback(null, {
+    lsof: args.includes('cwd') ? 'n/app\n' : '100\n', ps: '  1 0\n 100 1\n', launchctl: args[0] === 'print' ? '\tpid = 100\n' : '',
+  }[file] ?? '');
+  const manager = new SchedulingSessionManager({ archiveRoot: root });
+  assert.equal(Array.isArray(manager.list()), true, 'real list() is synchronous');
+  const make = readSessions => createSystemAdapter({ root, config: { hubUrl: hub.url, ownerKey: 'k' }, consolePort: 50761, platform: 'darwin', exec, uid: 501, home, readSessions });
+  const ok = await make(() => manager.list()).preflight('console');
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  const thrown = await make(() => { throw new Error('boom'); }).preflight('console');
+  assert.equal(thrown.ok, false);
+  assert.match(thrown.reason, /会话列表读不到/);
+  assert.equal((await make(async () => [{ status: 'running' }]).preflight('console')).ok, false);
+});
+
+test('the real console start entry boots while the restart gate is held', async t => {
+  const { spawn } = await import('node:child_process');
+  const net = await import('node:net');
+  const root = mkdtempSync(path.resolve('test-results/restart-start-'));
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:9', owner: 'k' }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [] }));
+  mkdirSync(path.join(root, 'service-restart', 'active'), { recursive: true });
+  const port = await new Promise(resolve => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+  const child = spawn(process.execPath, [path.resolve('scripts/start.mjs')], { env: { ...process.env, AGENT_AUTOLOOP_HOME: root, AUTOLOOP_CONSOLE_PORT: String(port), AUTOLOOP_NOTIFY: '0', AUTOLOOP_CLOSEOUT: '0', AUTOLOOP_DAG: '0' }, stdio: 'ignore' });
+  t.after(() => { child.kill('SIGKILL'); rmSync(root, { recursive: true, force: true }); });
+  let healthy = false;
+  for (let i = 0; i < 100 && !healthy && child.exitCode === null; i++) {
+    healthy = await fetch(`http://127.0.0.1:${port}/api/session-limit`).then(r => r.ok, () => false);
+    if (!healthy) await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(healthy, true, `start.mjs exited with ${child.exitCode}`);
 });
