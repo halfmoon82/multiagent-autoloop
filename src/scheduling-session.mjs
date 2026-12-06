@@ -54,7 +54,10 @@ const antigravityModelConfig = model => {
 const isAntigravityLaunch = launch => launch?.use === 'acp' && (path.basename(launch.command?.[0] || '') === 'agy' || /^antigravity(?:-tier-(?:light|standard|heavy))?$/.test(launch.platform || ''));
 const authenticationFailure = message => /auth(?:entication|orization)?[ _:-]*(?:failed|failure|required|error)|unauthori[sz]ed|(?:invalid|expired|missing)[ _:-]*(?:credentials?|token|api.?key)|(?:credentials?|token).*(?:invalid|expir)|(?:log.?in|sign.?in)[ _:-]*(?:required|failed)|please (?:log.?in|sign.?in)|not (?:authenticated|logged in)|(?:登录|认证).*(?:失败|过期|失效)/i.test(message || '');
 
-async function workerCloseRequest(connection, method, sessionId) {
+// ACP cancel/close 请求必须带超时：对端（实证为 agy acp，2026-12-06 两个会话永久卡在
+// closing）可能永不应答，SDK 的 sendRequest 没有默认超时，裸 await 会把 close()/interrupt
+// 永久挂起、子进程杀不掉。超时后返回告警字符串，由调用方决定记录还是忽略。
+async function acpCloseRequest(connection, method, sessionId) {
   let timer;
   try {
     await Promise.race([
@@ -1285,7 +1288,7 @@ ${manifest}`;
       record.interruptRequested = true; // cancel 引发的 prompt 拒绝按中断收尾，不算错误
       record.updatedAt = this.now().toISOString();
       this.#cancelPendingPermissions(record);
-      try { await record.connection?.agent?.request(methods.agent.session.cancel, { sessionId: record.sessionId }); } catch { /* 连接断开时由 promptTurn 收尾 */ }
+      await acpCloseRequest(record.connection, methods.agent.session.cancel, record.sessionId); // 连接断开或对端静默时由 promptTurn 收尾
       return toPublicSession(record);
     }
     const message = this.#validatePrompt(enriched, promptLimit);
@@ -1358,6 +1361,11 @@ ${manifest}`;
     this.#checkWorkspace(record);
     const [item] = record.queue.splice(index, 1);
     record.updatedAt = this.now().toISOString();
+    // agy acp 不实现 _session/steering（-32601）；按官方 ACP 文档，运行中再发 session/prompt 即引导当前轮
+    if (record.status === 'running' && record.connection?.agent && record.antigravity) {
+      this.#steerAntigravity(record, item);
+      return { ...toPublicSession(record), steered: 'injected' };
+    }
     // 原生 _session/steering（codex-acp 2.6）：运行中把消息注入当前轮，agent 立即看到，不打断、不新开轮
     if (record.status === 'running' && record.connection?.agent) {
       try {
@@ -1365,7 +1373,7 @@ ${manifest}`;
         // 与 drain 路径对齐：steered 消息进转录并写穿存档，会话界面与续跑留档不断档
         this.#pushMessage(record, 'user', item.text);
         this.#persist(record);
-        return toPublicSession(record);
+        return { ...toPublicSession(record), steered: 'injected' };
       } catch (error) {
         // 轮次恰好结束 / 适配器不支持 steering：退回队首路径，等当前轮收尾后自动续跑（finish 内 drain）
         if (!/no active turn to steer|method not found/i.test(String(error?.message || error))) {
@@ -1377,9 +1385,30 @@ ${manifest}`;
     }
     // settle 窗口内（打断后定时器未到期）steer 立即开轮是有意取舍：steer 的语义就是"马上送达"，
     // 残余风险（适配器仍在取消中）由 finish 的 error 分支兜底为用户可见的错误态
-    record.queue.unshift({ id: randomUUID(), text: item.text, at: this.now().toISOString() });
+    record.queue.unshift(item); // 保留原 id：运行中回退时前端旧 id 仍有效
     this.#drainQueue(record);
-    return toPublicSession(record);
+    return { ...toPublicSession(record), steered: record.queue.includes(item) ? 'queued' : 'started' };
+  }
+
+  // 运行中追加 session/prompt：立即上送立即返回，不等确认（体验同原生 steering）。
+  // 请求登记到 steerPrompts，本轮收尾前一并等完；被拒（agy 不接收/连接断开）时撤回转录、原 id 放回队首。
+  #steerAntigravity(record, item) {
+    this.#pushMessage(record, 'user', item.text);
+    const message = record.messages.at(-1);
+    const settled = record.connection.agent.request(methods.agent.session.prompt, { sessionId: record.sessionId, prompt: [{ type: 'text', text: item.text }] })
+      .catch(error => {
+        // 同步执行于本轮收尾的 drain 之前：退回的消息排在队首，本轮结束后第一个发出
+        if (!record.closed) {
+          record.messages = record.messages.filter(entry => entry !== message);
+          if (!record.queue.includes(item)) record.queue.unshift(item);
+          record.updatedAt = this.now().toISOString();
+          this.#persist(record);
+        }
+        console.error(`[steer] Antigravity 未接收引导，已退回队列：${safeMessage(error)}`);
+        throw error;
+      });
+    settled.catch(() => {});
+    (record.steerPrompts ||= []).push(settled);
   }
 
   async listSessionArtifacts(id) {
@@ -1510,12 +1539,12 @@ ${manifest}`;
       if (record.sessionId) {
         if (record.workerSession || record.nativeGuard) {
           for (const method of [methods.agent.session.cancel, methods.agent.session.close]) {
-            const warning = await workerCloseRequest(record.connection, method, record.sessionId);
+            const warning = await acpCloseRequest(record.connection, method, record.sessionId);
             if (warning) cleanupWarnings.push(warning);
           }
         } else {
-          try { await record.connection.agent.request(methods.agent.session.cancel, { sessionId: record.sessionId }); } catch {}
-          try { await record.connection.agent.request(methods.agent.session.close, { sessionId: record.sessionId }); } catch {}
+          await acpCloseRequest(record.connection, methods.agent.session.cancel, record.sessionId);
+          await acpCloseRequest(record.connection, methods.agent.session.close, record.sessionId);
         }
       }
     } finally {
@@ -2037,6 +2066,7 @@ ${manifest}`;
     record.liveText = '';
     record.activity = '';
     record.turnStartedAt = this.now().toISOString();
+    record.steerPrompts = [];
     record.status = 'running';
     record.updatedAt = this.now().toISOString();
     const recheckModel = record.promptStarted && record.use === 'acp' && record.model;
@@ -2045,10 +2075,18 @@ ${manifest}`;
       if (recheckModel) await this.#verifyAcpModel(record);
       if (record.closed || record.status === 'closing') throw new Error('ACP session closed before prompt');
       this.#checkWorkspace(record);
-      return record.connection.agent.request(methods.agent.session.prompt, {
+      let response = await record.connection.agent.request(methods.agent.session.prompt, {
         sessionId: record.sessionId,
         prompt: [{ type: 'text', text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
       });
+      // Antigravity 引导：原 prompt 可能先于引导 prompt 返回（甚至以 cancelled 让位），等全部返回才算本轮结束，
+      // 以最后一个成功返回的结果为准；全部失败则沿用原结果。
+      while (record.steerPrompts?.length) {
+        for (const result of await Promise.allSettled(record.steerPrompts.splice(0))) {
+          if (result.status === 'fulfilled') response = result.value;
+        }
+      }
+      return response;
     })();
     const finish = async (reply, stopReason, error) => {
       if (record.closed) return;

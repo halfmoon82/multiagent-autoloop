@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
@@ -401,8 +401,8 @@ document.addEventListener('click', async event => {
       // design:composer-steer-now —— 队列头「立即引导」：引导第一条排队消息；队列为空时按钮禁用，并就地提示（与 App 同文案）
       const first = (state.sessions || []).find(session => session.id === id)?.queued?.[0];
       if (!first) { showNotice(QUEUE_EMPTY_HINT); return; }
-      await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(first.id)}/steer`, { method: 'POST', body: JSON.stringify({}) });
-      showNotice('已立即引导：这条排队消息已送进当前轮。');
+      const steered = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(first.id)}/steer`, { method: 'POST', body: JSON.stringify({}) });
+      showNotice(steerNotice(steered));
       await refresh();
       return;
     }
@@ -412,8 +412,8 @@ document.addEventListener('click', async event => {
       const split = id.lastIndexOf(':');
       const sessionId = id.slice(0, split); const itemId = id.slice(split + 1);
       if (action === 'queue-steer') {
-        await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}/steer`, { method: 'POST', body: JSON.stringify({}) });
-        showNotice('已立即引导：这条排队消息已送进当前轮。');
+        const steered = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}/steer`, { method: 'POST', body: JSON.stringify({}) });
+        showNotice(steerNotice(steered));
       } else {
         await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`, { method: 'DELETE', body: JSON.stringify({}) });
         showNotice('已删除队列消息。');

@@ -397,7 +397,7 @@ test('scheduling prompt instructs native MCP tools first and keeps the console A
 });
 
 // 受控适配器：session/prompt 的响应由测试手动释放，用来覆盖运行中排队/打断语义。
-function controlledAdapter({ holdInitialize = false, rejectPromptOnCancel = false, failSteering = false } = {}) {
+function controlledAdapter({ holdInitialize = false, rejectPromptOnCancel = false, failSteering = false, rejectConcurrentPrompt = false } = {}) {
   const requests = [];
   const prompts = [];
   const steers = [];
@@ -423,7 +423,10 @@ function controlledAdapter({ holdInitialize = false, rejectPromptOnCancel = fals
       else if (request.method === 'session/new') respond(request, { sessionId: 'ctrl-session' });
       else if (request.method === 'session/set_mode') respond(request, {});
       else if (request.method === 'session/set_config_option') respond(request, { configOptions: [{ id: request.params.configId, currentValue: request.params.value }] });
-      else if (request.method === 'session/prompt') { prompts.push(request); turnActive = true; }
+      else if (request.method === 'session/prompt') {
+        if (rejectConcurrentPrompt && turnActive) stdout.write(jsonLine({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: 'a prompt is already running' } }));
+        else { prompts.push(request); turnActive = true; }
+      }
       else if (request.method === '_session/steering') {
         steers.push(request);
         if (failSteering) stdout.write(jsonLine({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: 'connection reset by peer' } }));
@@ -447,7 +450,7 @@ function controlledAdapter({ holdInitialize = false, rejectPromptOnCancel = fals
     respond(request, { stopReason: 'end_turn' });
   };
   const releaseInitialize = () => { for (const request of heldInitializes.splice(0)) respond(request, initializeResult(request)); };
-  return { process: proc, requests, prompts, steers, endTurn, releaseInitialize };
+  return { process: proc, requests, prompts, steers, endTurn, releaseInitialize, respond };
 }
 
 test('queues follow-up messages while the agent is running and flushes them in order after the turn', async () => {
@@ -566,6 +569,64 @@ test('a steering transport failure reports 502 and restores the message to the q
   await assert.rejects(() => manager.steerQueued(id, listed.queued[1].id), error => error.status === 502, 'a steering transport failure must be 502');
   const after = manager.list()[0];
   assert.deepEqual(after.queued.map(item => item.text), ['第二条', '第一条'], 'a failed steer must restore the message to the queue head');
+  await manager.close(id);
+});
+
+const antigravityLaunch = async () => ({ use: 'acp', platform: 'antigravity', command: ['/fixed/agy', 'acp'] });
+
+test('antigravity steer in sends session/prompt into the live turn and the turn ends only after both prompts return', async () => {
+  const fake = controlledAdapter();
+  const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, sessionLaunch: antigravityLaunch });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
+  await waitFor(() => fake.prompts.length === 1);
+  const id = started.id;
+  await manager.send(id, '第一条');
+  await manager.send(id, '第二条');
+  const listed = manager.list()[0];
+  const steered = await manager.steerQueued(id, listed.queued[1].id);
+  assert.equal(steered.steered, 'injected');
+  await waitFor(() => fake.prompts.length === 2, 2000); // 已立即上送（返回不等适配器确认）
+  assert.equal(fake.steers.length, 0, 'agy acp has no _session/steering; must not call it');
+  assert.match(fake.prompts[1].params.prompt[0].text, /第二条/);
+  assert.deepEqual(steered.queued.map(item => item.text), ['第一条']);
+  fake.respond(fake.prompts[0], { stopReason: 'cancelled' }); // 原轮让位给引导 prompt
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(manager.list()[0].status, 'running', 'the turn must stay running while the steering prompt is pending');
+  assert.equal(fake.prompts.length, 2, 'the queue must not drain while the steered turn is still running');
+  fake.endTurn(fake.prompts[1], '引导后回复');
+  await waitFor(() => fake.prompts.length === 3, 2000);
+  assert.match(fake.prompts[2].params.prompt[0].text, /第一条/, 'the remaining queue continues after the steered turn ends');
+  fake.endTurn(fake.prompts[2]);
+  await waitFor(() => manager.list()[0].status === 'idle', 2000);
+  await manager.close(id);
+});
+
+test('antigravity steer rejected by the adapter keeps the original queue id at the head', async () => {
+  const fake = controlledAdapter({ rejectConcurrentPrompt: true });
+  const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process, sessionLaunch: antigravityLaunch });
+  const started = await manager.start({ prompt: '首轮调度', project: fixtureProject('owner-alpha/demo') });
+  await waitFor(() => fake.prompts.length === 1);
+  const id = started.id;
+  await manager.send(id, '第一条');
+  await manager.send(id, '第二条');
+  const target = manager.list()[0].queued[1];
+  const steered = await manager.steerQueued(id, target.id);
+  assert.equal(steered.steered, 'injected', 'steer is sent immediately without waiting for the adapter');
+  assert.deepEqual(steered.queued.map(item => item.text), ['第一条']);
+  await waitFor(() => manager.list()[0].queued.length === 2, 2000);
+  const restored = manager.list()[0];
+  assert.deepEqual(restored.queued.map(item => item.id)[0], target.id, 'rejected steer returns to the queue head with its original id so a repeated click is not 404');
+  assert.equal(restored.queued[0].text, '第二条');
+  assert.ok(!restored.messages.some(message => message.role === 'user' && message.text === '第二条'), 'a rejected steer must be withdrawn from the transcript');
+  await manager.steerQueued(id, target.id); // 同一 id 再点仍可用
+  await waitFor(() => manager.list()[0].queued[0]?.id === target.id, 2000);
+  fake.endTurn(fake.prompts[0]);
+  await waitFor(() => fake.prompts.length === 2, 2000);
+  assert.match(fake.prompts[1].params.prompt[0].text, /第二条/, 'the pinned message goes first after the turn ends');
+  fake.endTurn(fake.prompts[1]);
+  await waitFor(() => fake.prompts.length === 3, 2000);
+  fake.endTurn(fake.prompts[2]);
+  await waitFor(() => manager.list()[0].status === 'idle', 2000);
   await manager.close(id);
 });
 

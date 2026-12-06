@@ -23,6 +23,8 @@ const loadNotifyModel = typeof window === 'undefined'
 const OPEN_SESSION_EVENT_NAME = 'autoloop:open-session';
 // 队列为空时「立即引导」不可用的提示（设计稿 ② E，与网页 public/views.mjs QUEUE_EMPTY_HINT 同文案）。
 export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
+// 「立即引导」退回队列时的提示（与网页 public/views.mjs steerNotice 同文案）；成功注入不弹提示，转录即可见。
+export const STEER_QUEUED_HINT = '当前平台暂不支持运行中引导，这条已置顶，本轮结束后第一个发出。';
 
 export { loadViewModel };
 
@@ -1312,16 +1314,24 @@ export function mount(ctx) {
     renderDetailMeta(current);
   }
 
+  const steeringIds = new Set();
   async function runQueueAction(action, item, payload = {}) {
     if (!write || !state.detailSessionId) return;
+    // 防连点：同一条的引导请求未回不再发，避免带旧 id 撞 404；其它队列操作不受影响
+    if (action === 'steerQueued' && steeringIds.has(item.id)) return;
+    if (action === 'steerQueued') steeringIds.add(item.id);
     try {
       showBanner('');
       const id = state.detailSessionId;
-      if (action === 'clearQueued') await write.clearQueued(id);
-      else await write[action](id, item.id, payload);
+      let result;
+      if (action === 'clearQueued') result = await write.clearQueued(id);
+      else result = await write[action](id, item.id, payload);
+      if (action === 'steerQueued' && result?.steered === 'queued') showBanner(STEER_QUEUED_HINT);
       await refreshSessionState();
     } catch (error) {
       showBanner(`队列操作失败：${error?.message || '请重试'}`);
+    } finally {
+      if (action === 'steerQueued') steeringIds.delete(item.id);
     }
   }
 

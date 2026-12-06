@@ -104,6 +104,10 @@ export function renderSessionAttachmentChips(sessionId, items = []) {
 }
 // 队列为空时「立即引导」不可用的就地提示（设计稿 ② E，与 App 同文案）。
 export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
+// 「立即引导」结果提示：按服务端 steered 区分送进当前轮 / 适配器暂不支持而置顶等待（与 App 同文案）。
+export const steerNotice = result => result?.steered === 'queued'
+  ? '当前平台暂不支持运行中引导，这条已置顶，本轮结束后第一个发出。'
+  : result?.steered === 'started' ? '已立即发送：会话空闲，这条已作为新一轮发出。' : '已立即引导：这条排队消息已送进当前轮。';
 // 状态行文字（设计稿 ② B，与 App buildRunStatus 同源字段）：最近活动 + 已运行时长；空闲返回空串（整行隐藏）。
 export function composerStatusText(session, now = Date.now()) {
   if (!session || !(session.busy === true || session.turnStartedAt)) return '';
