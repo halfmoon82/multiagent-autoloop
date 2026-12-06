@@ -1,4 +1,5 @@
 import { ChildProcess, spawn, execFile } from 'node:child_process';
+import { isRestartActive } from './service-restart.mjs';
 import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -658,8 +659,14 @@ export class SchedulingSessionManager {
     return { session, origin: toPublicSession(record), originClosed, closePending, closeError };
   }
 
+  // 安全重启维护门：检查空闲到停服之间不接新轮次，防止「查完空闲又派新活」。
+  #assertNotRestarting() {
+    if (isRestartActive(this.runtimeRoot)) throw new SchedulingSessionError('控制台或 Hub 正在安全重启，暂不接受新任务，请稍后再试', { status: 503 });
+  }
+
   async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false } = {}) {
     workerSignal?.throwIfAborted();
+    this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
     const sessionCwd = this.#projectCwd(projectId);
@@ -1212,6 +1219,7 @@ export class SchedulingSessionManager {
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     if (['closing', 'closed'].includes(record.status)) throw new SchedulingSessionError('会话已关闭，请开启新会话', { status: 409 });
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
+    this.#assertNotRestarting();
     const raw = String(text ?? '').trim();
     if (!interrupt || raw) this.#checkWorkspace(record);
     let enriched = raw;

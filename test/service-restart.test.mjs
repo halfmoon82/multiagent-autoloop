@@ -1,0 +1,327 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { createRestartManager, createSystemAdapter, isRestartActive, judgeHub, judgeSessions, readRecord, restartDir, runRestart } from '../src/service-restart.mjs';
+
+mkdirSync(path.resolve('test-results'), { recursive: true });
+const tempRoot = t => {
+  const root = mkdtempSync(path.resolve('test-results/restart-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+};
+const identity = { target: 'console', kind: 'launchd', pid: 100, unit: 'svc.console', cwd: '/app' };
+const idle = async () => ({ ok: true, identity });
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// —— 管理器：互斥、幂等、门禁 ——
+test('busy or unconfirmed state blocks before any handoff and releases the gate', async t => {
+  const root = tempRoot(t);
+  let handoffs = 0;
+  const manager = createRestartManager({ root, preflight: async () => ({ ok: false, reason: 'Hub 有 1 个 run 正在执行或排队' }), handoff: async () => { handoffs++; } });
+  const result = await manager.start({ target: 'hub', requestId: 'request-1' });
+  assert.equal(result.phase, 'blocked');
+  assert.match(result.reason, /run 正在执行/);
+  assert.equal(handoffs, 0);
+  assert.equal(isRestartActive(root), false);
+});
+
+test('the maintenance gate is held while the idle check runs', async t => {
+  const root = tempRoot(t);
+  let gated;
+  const manager = createRestartManager({ root, preflight: async () => { gated = isRestartActive(root); return { ok: false, reason: 'x' }; }, handoff: async () => {} });
+  await manager.start({ target: 'console', requestId: 'request-1' });
+  assert.equal(gated, true);
+});
+
+test('invalid targets and request ids are rejected', async t => {
+  const manager = createRestartManager({ root: tempRoot(t), preflight: idle, handoff: async () => {} });
+  for (const input of [{ target: 'worker', requestId: 'a' }, { target: 'console', requestId: '../x' }, { target: 'console; rm', requestId: 'a' }]) {
+    await assert.rejects(manager.start(input), error => error.status === 400);
+  }
+});
+
+test('concurrent requests conflict across targets and do not start a second handoff', async t => {
+  const root = tempRoot(t);
+  let handoffs = 0;
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const manager = createRestartManager({ root, preflight: idle, handoff: async () => { handoffs++; await waiting; } });
+  const first = manager.start({ target: 'console', requestId: 'request-1' });
+  await sleep(20);
+  await assert.rejects(manager.start({ target: 'hub', requestId: 'request-2' }), /busy/i);
+  release();
+  await first;
+  assert.equal(handoffs, 1);
+});
+
+test('a retry during an unconfirmed handoff is not reported as accepted', async t => {
+  const root = tempRoot(t);
+  let signal; let release;
+  const entered = new Promise(resolve => { signal = resolve; });
+  const waiting = new Promise(resolve => { release = resolve; });
+  const manager = createRestartManager({ root, preflight: idle, handoff: async () => { signal(); await waiting; } });
+  const first = manager.start({ target: 'console', requestId: 'request-1' });
+  await entered;
+  await assert.rejects(manager.start({ target: 'console', requestId: 'request-1' }), /handoff.*pending/i);
+  release();
+  await first;
+});
+
+test('an uncertain handoff keeps the gate, then expires to failed without a second restart', async t => {
+  const root = tempRoot(t);
+  let handoffs = 0;
+  const manager = createRestartManager({ root, preflight: idle, handoff: async () => { handoffs++; throw new Error('handoff response lost'); } });
+  await assert.rejects(manager.start({ target: 'console', requestId: 'request-1' }), /response lost/);
+  assert.equal(isRestartActive(root), true);
+  await assert.rejects(manager.start({ target: 'console', requestId: 'request-1' }), /handoff.*pending/i);
+  await assert.rejects(manager.start({ target: 'console', requestId: 'request-2' }), /busy/i);
+  const { operationId } = JSON.parse(readFileSync(path.join(restartDir(root), 'active', 'owner.json'), 'utf8'));
+  const file = path.join(restartDir(root), `${operationId}.json`);
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), createdAt: new Date(Date.now() - 60000).toISOString() }));
+  const expired = await manager.status(operationId);
+  assert.equal(expired.phase, 'failed');
+  assert.match(expired.reason, /未在时限内接管/);
+  assert.equal(isRestartActive(root), false);
+  assert.equal(handoffs, 1);
+  // 迟到的执行者不得再动手
+  let restarts = 0;
+  await runRestart({ root, operationId, deps: { escapeEvidence: async () => ({ ok: true }), preflight: idle, restart: async () => { restarts++; }, verify: async () => ({ ok: true }) } });
+  assert.equal(restarts, 0);
+});
+
+test('a repeated request returns the same operation and never hands off twice', async t => {
+  const root = tempRoot(t);
+  let handoffs = 0;
+  const manager = createRestartManager({ root, preflight: idle, handoff: async record => { handoffs++; await runRestart({ root, operationId: record.operationId, deps: deps() }); } });
+  const first = await manager.start({ target: 'console', requestId: 'request-1' });
+  assert.equal(first.phase, 'succeeded');
+  assert.equal((await manager.byRequest('request-1')).operationId, first.operationId);
+  const second = await manager.start({ target: 'console', requestId: 'request-1' });
+  assert.equal(second.operationId, first.operationId);
+  assert.equal(handoffs, 1);
+  await assert.rejects(manager.start({ target: 'hub', requestId: 'request-1' }), /另一个目标/);
+});
+
+// —— 执行者 ——
+async function handedOff(t, preflight = idle) {
+  const root = tempRoot(t);
+  const manager = createRestartManager({ root, preflight, handoff: async () => {} });
+  const record = await manager.start({ target: 'console', requestId: 'request-1' });
+  return { root, operationId: record.operationId, manager };
+}
+const deps = overrides => ({ graceMs: 0, escapeEvidence: async () => ({ ok: true, detail: 'job' }), preflight: idle, restart: async () => {}, verify: async () => ({ ok: true, pid: 200, detail: 'ok' }), ...overrides });
+
+test('no proof of escaping the target supervisor means zero stop', async t => {
+  const { root, operationId } = await handedOff(t);
+  let restarts = 0;
+  const done = await runRestart({ root, operationId, deps: deps({ escapeEvidence: async () => ({ ok: false, reason: 'same job' }), restart: async () => { restarts++; } }) });
+  assert.equal(done.phase, 'failed');
+  assert.equal(done.stage, 'handoff');
+  assert.equal(restarts, 0);
+  assert.equal(isRestartActive(root), false);
+});
+
+test('work that arrives after the first check blocks the stop', async t => {
+  const { root, operationId } = await handedOff(t);
+  let restarts = 0;
+  const done = await runRestart({ root, operationId, deps: deps({ preflight: async () => ({ ok: false, reason: '本机有 1 个会话正在执行' }), restart: async () => { restarts++; } }) });
+  assert.equal(done.phase, 'failed');
+  assert.equal(done.blocked, true);
+  assert.equal(restarts, 0);
+});
+
+test('a target identity change during handoff blocks the stop', async t => {
+  const { root, operationId } = await handedOff(t);
+  let restarts = 0;
+  const done = await runRestart({ root, operationId, deps: deps({ preflight: async () => ({ ok: true, identity: { ...identity, pid: 999 } }), restart: async () => { restarts++; } }) });
+  assert.match(done.reason, /发生变化/);
+  assert.equal(restarts, 0);
+});
+
+test('failed verification retries a bounded number of times and records the reason', async t => {
+  const { root, operationId } = await handedOff(t);
+  let restarts = 0;
+  const done = await runRestart({ root, operationId, deps: deps({ restart: async () => { restarts++; }, verify: async () => ({ ok: false, reason: '超时：未确认目标新进程与健康状态' }) }) });
+  assert.equal(done.phase, 'failed');
+  assert.equal(restarts, 3);
+  assert.match(done.reason, /3 次.*超时/);
+  assert.equal(isRestartActive(root), false);
+});
+
+test('success requires verification and records the new pid', async t => {
+  const { root, operationId, manager } = await handedOff(t);
+  const done = await runRestart({ root, operationId, deps: deps() });
+  assert.equal(done.phase, 'succeeded');
+  assert.equal(done.newPid, 200);
+  assert.equal((await manager.status(operationId)).phase, 'succeeded');
+  assert.equal(await manager.active(), null);
+});
+
+test('a crashed executor is detected and does not trigger a second restart', async t => {
+  const { root, operationId, manager } = await handedOff(t);
+  writeFileSync(path.join(restartDir(root), 'active', 'claim.json'), JSON.stringify({ pid: 2 ** 30 }));
+  const record = await manager.status(operationId);
+  assert.equal(record.phase, 'failed');
+  assert.match(record.reason, /意外退出/);
+  assert.equal(isRestartActive(root), false);
+});
+
+test('idle judges fail closed', () => {
+  assert.equal(judgeHub(null).idle, false);
+  assert.equal(judgeHub({ runs: [{ state: 'queued' }] }).idle, false);
+  assert.equal(judgeHub({ runs: [{ state: 'unknown' }] }).idle, false);
+  assert.equal(judgeHub({ runs: [{ state: 'done' }] }).idle, true);
+  assert.equal(judgeSessions({}).idle, false);
+  assert.equal(judgeSessions([{ status: 'idle', queuedCount: 1 }]).idle, false);
+  assert.equal(judgeSessions([{ status: 'weird' }]).idle, false);
+  assert.equal(judgeSessions([{ status: 'idle' }, { status: 'closed' }]).idle, true);
+});
+
+// —— 系统适配（假 exec，不触碰真实监管）——
+function fakeExec(handlers, calls) {
+  return (file, args, options, callback) => {
+    calls.push([file, ...args]);
+    const handler = handlers[file];
+    const out = typeof handler === 'function' ? handler(args) : handler;
+    if (out instanceof Error) callback(out); else callback(null, out ?? '');
+  };
+}
+function darwinAdapter(t, { handlers = {}, upPid, extra = {} } = {}) {
+  const root = tempRoot(t);
+  const home = path.join(root, 'home');
+  mkdirSync(path.join(home, 'Library', 'LaunchAgents'), { recursive: true });
+  for (const label of ['svc.console', 'svc.hub', 'other']) writeFileSync(path.join(home, 'Library', 'LaunchAgents', `${label}.plist`), '');
+  if (upPid) writeFileSync(path.join(root, 'up.pid'), String(upPid));
+  const calls = [];
+  const exec = fakeExec({
+    lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('-iTCP:3350') ? '300\n' : args.includes('cwd') ? 'p1\nn/app\n' : '',
+    ps: '  1 0\n 100 1\n 101 100\n 300 1\n 301 300\n',
+    launchctl: args => args[0] === 'print' ? (args[1].endsWith('svc.console') ? 'state = running\n\tpid = 100\n' : args[1].endsWith('svc.hub') ? '\tpid = 300\n' : '') : '',
+    ...handlers,
+  }, calls);
+  const adapter = createSystemAdapter({ root, config: { hubUrl: 'http://127.0.0.1:3350' }, consolePort: 50761, platform: 'darwin', exec, uid: 501, home, ...extra });
+  return { root, adapter, calls };
+}
+
+test('launchd identity binds the listener to exactly one LaunchAgent', async t => {
+  const { adapter } = darwinAdapter(t);
+  const found = await adapter.identify('console');
+  assert.deepEqual(found.identity, { target: 'console', kind: 'launchd', pid: 100, unit: 'svc.console', cwd: '/app' });
+});
+
+test('unknown supervision is refused instead of guessed', async t => {
+  const { adapter } = darwinAdapter(t, { handlers: { launchctl: () => '' } });
+  const found = await adapter.identify('console');
+  assert.equal(found.ok, false);
+  assert.match(found.reason, /未找到唯一/);
+});
+
+test('Hub restart is blocked when the worker shares its supervision unit', async t => {
+  assert.match((await darwinAdapter(t).adapter.identify('hub')).reason, /worker/);
+  const solo = darwinAdapter(t, { handlers: { ps: '  1 0\n 300 1\n' } });
+  assert.equal((await solo.adapter.identify('hub')).ok, true);
+  const sharedUp = darwinAdapter(t, { handlers: { ps: '  1 0\n 300 1\n' }, upPid: 300 });
+  assert.match((await sharedUp.adapter.identify('hub')).reason, /worker/);
+});
+
+test('a non-local Hub is never restarted from here', async t => {
+  const adapter = createSystemAdapter({ root: tempRoot(t), config: { hubUrl: 'https://hub.example.com' }, consolePort: 50761, platform: 'darwin', exec: fakeExec({}, []) });
+  assert.match((await adapter.identify('hub')).reason, /不是本机/);
+});
+
+test('restart uses kickstart -k / systemctl restart and never boots out the target', async t => {
+  const { adapter, calls } = darwinAdapter(t);
+  await adapter.restart(identity);
+  assert.deepEqual(calls.at(-1), ['launchctl', 'kickstart', '-k', 'gui/501/svc.console']);
+  const linuxCalls = [];
+  const linux = createSystemAdapter({ root: tempRoot(t), config: { hubUrl: 'http://127.0.0.1:3350' }, consolePort: 50761, platform: 'linux', exec: fakeExec({}, linuxCalls) });
+  await linux.restart({ ...identity, kind: 'systemd', unit: 'agent-autoloop-console.service' });
+  assert.deepEqual(linuxCalls.at(-1), ['systemctl', '--user', 'restart', 'agent-autoloop-console.service']);
+  assert.equal([...calls, ...linuxCalls].some(call => call.includes('bootout') && call.some(arg => String(arg).includes('svc.console'))), false);
+});
+
+test('handoff bootstraps a one-shot job and waits for the executor to claim it', async t => {
+  const holder = {};
+  const { root, adapter, calls } = darwinAdapter(t, { handlers: { launchctl: args => {
+    if (args[0] === 'bootstrap') holder.done = sleep(50).then(() => runRestart({ root: holder.root, operationId: holder.id, deps: deps() }));
+    return '';
+  } } });
+  const manager = createRestartManager({ root, preflight: idle, handoff: adapter.handoff });
+  holder.root = root;
+  const started = manager.start({ target: 'console', requestId: 'request-1' });
+  await sleep(20);
+  holder.id = JSON.parse(readFileSync(path.join(restartDir(root), 'active', 'owner.json'), 'utf8')).operationId;
+  const record = await started;
+  assert.notEqual(record.phase, 'handoff');
+  const bootstrap = calls.find(call => call[1] === 'bootstrap');
+  assert.equal(bootstrap[2], 'gui/501');
+  const plist = readFileSync(bootstrap[3], 'utf8');
+  assert.match(plist, /com\.agent-autoloop\.restart\./);
+  assert.match(plist, /<key>AbandonProcessGroup<\/key><true\/>/);
+  assert.match(plist, /<string>execute<\/string>/);
+  await holder.done;
+  assert.doesNotMatch(plist, /owner|secret|key<\/key><string>[a-z0-9]{20}/i);
+});
+
+test('systemd handoff runs the executor in a separate transient user unit', async t => {
+  const calls = [];
+  const root = tempRoot(t);
+  const adapter = createSystemAdapter({ root, config: { hubUrl: 'http://127.0.0.1:3350' }, consolePort: 50761, platform: 'linux', exec: fakeExec({}, calls) });
+  mkdirSync(restartDir(root), { recursive: true });
+  await assert.rejects(adapter.handoff({ operationId: '12345678-1234-1234-1234-123456789abc' }, { waitMs: 50 }), /未在时限内/);
+  assert.deepEqual(calls[0].slice(0, 4), ['systemd-run', '--user', '--collect', '--unit=agent-autoloop-restart-12345678']);
+});
+
+test('verify never reports success while the old process still answers', async t => {
+  const { adapter } = darwinAdapter(t, { extra: { verifyTimeoutMs: 50, fetchImpl: async () => ({ ok: true }) } });
+  const result = await adapter.verify('console', identity);
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /超时/);
+});
+
+test('verify rejects a new listener from a different supervision unit or directory', async t => {
+  const { adapter } = darwinAdapter(t, { extra: { fetchImpl: async () => ({ ok: true }) }, handlers: {
+    lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('cwd') ? 'n/elsewhere\n' : '',
+  } });
+  const result = await adapter.verify('console', { ...identity, pid: 99 });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /不符/);
+});
+
+// —— 集成：宿主所在进程组被整组杀掉（模拟 launchd 停 job）——
+const freePort = () => new Promise(resolve => { const server = net.createServer().listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => resolve(port)); }); });
+async function waitFor(check, ms = 8000) {
+  for (const deadline = Date.now() + ms; Date.now() < deadline; await sleep(50)) { const value = await check(); if (value) return value; }
+  return null;
+}
+async function startFake(t, mode) {
+  const root = tempRoot(t);
+  const port = await freePort();
+  const child = spawn(process.execPath, [path.resolve('test/fixtures/service-restart/fake-service.mjs'), String(port), root, mode], { detached: true, stdio: 'ignore' });
+  child.unref();
+  t.after(() => { try { process.kill(-Number(readFileSync(path.join(root, 'service.pid'), 'utf8')), 'SIGKILL'); } catch { /* gone */ } });
+  assert.ok(await waitFor(() => fetch(`http://127.0.0.1:${port}/`).then(r => r.ok, () => false)), 'fake service up');
+  return { root, port, oldPid: Number(readFileSync(path.join(root, 'service.pid'), 'utf8')) };
+}
+
+test('RED baseline: a sequential stop-then-start inside the host never reaches start', { skip: process.platform === 'win32' }, async t => {
+  const { port } = await startFake(t, 'naive');
+  await fetch(`http://127.0.0.1:${port}/restart`).catch(() => {});
+  await sleep(1000);
+  assert.equal(await fetch(`http://127.0.0.1:${port}/`).then(r => r.ok, () => false), false);
+});
+
+test('the detached executor completes the restart after the host and its group are killed', { skip: process.platform === 'win32' }, async t => {
+  const { root, port, oldPid } = await startFake(t, 'safe');
+  const accepted = await fetch(`http://127.0.0.1:${port}/restart`).then(r => r.json());
+  assert.ok(['accepted', 'restarting', 'verifying', 'succeeded'].includes(accepted.phase));
+  const done = await waitFor(async () => { const record = await readRecord(root, accepted.operationId); return ['succeeded', 'failed'].includes(record?.phase) && record; });
+  assert.equal(done?.phase, 'succeeded', JSON.stringify(done));
+  assert.notEqual(done.newPid, oldPid);
+  assert.throws(() => process.kill(oldPid, 0));
+  assert.equal(await fetch(`http://127.0.0.1:${port}/`).then(r => r.ok), true);
+  assert.equal(existsSync(path.join(restartDir(root), 'active')), false);
+});
