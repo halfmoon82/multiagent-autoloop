@@ -679,7 +679,8 @@ async function handleApi(config, req, res, url) {
   checkWrite(req, config.publicHost);
   // 网页会话消息可带 base64 附件（单个 5MB、合计 30MB，base64 膨胀约 4/3），与 App 端
   // session-message（mobile-write.mjs）共用 MAX_ATTACHMENT_REQUEST_BYTES；其余写路由仍为 64KB。
-  const messageBody = req.method === 'POST' && /^\/api\/scheduling-sessions\/[^/]+\/messages$/.test(url.pathname);
+  // 新建会话（POST /api/scheduling-sessions）也可随首轮带附件，同一上限。
+  const messageBody = req.method === 'POST' && /^\/api\/scheduling-sessions(\/[^/]+\/messages)?$/.test(url.pathname);
   const body = await readJson(req, messageBody ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
   // 管理后台「最大会话数」：校验通过才落盘（状态锁内原子替换 config.json），
   // 并即时更新运行中的会话管理器——只影响之后新建的会话，已在跑的会话不受影响。
@@ -731,7 +732,8 @@ async function handleApi(config, req, res, url) {
     if (explicit && !['normal', 'scheduling', 'design'].includes(explicit)) throw new RequestError(400, '会话类型必须是 normal、scheduling 或 design');
     const kind = explicit || 'normal';
     const platform = String(body.platform ?? '').trim() || null;
-    return jsonResponse(res, 201, await config.schedulingSessions.start({ kind, prompt, project: known.path, platform }));
+    const attachments = Array.isArray(body.attachments) && body.attachments.length ? body.attachments : undefined;
+    return jsonResponse(res, 201, await config.schedulingSessions.start({ kind, prompt, project: known.path, platform, ...(attachments ? { attachments } : {}) }));
   }
   if (req.method === 'POST' && url.pathname === '/api/dag-runs') {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');

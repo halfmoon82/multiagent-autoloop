@@ -2,7 +2,7 @@ import { openRuleForm } from './rule-form.mjs';
 import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
-import { el } from './views.mjs';
+import { el, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
 import { initDag } from './dag-app.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
@@ -703,8 +703,10 @@ function readAttachment(file) {
   });
 }
 // 附件芯片命令式刷新：卡片被草稿/选区钉住时 2s 刷新不会重建它，选完文件必须就地呈现（2026-11-15 钉住语义）。
+// 新建会话弹窗复用同一套附件状态与校验，键为 NEW_SESSION_KEY。
+const NEW_SESSION_KEY = 'new-session';
 function refreshSessionAttachmentChips(sessionId) {
-  const container = document.querySelector(`.session-card[data-session="${CSS.escape(sessionId)}"] .session-attachments`);
+  const container = sessionId === NEW_SESSION_KEY ? $('new-session-attachments') : document.querySelector(`.session-card[data-session="${CSS.escape(sessionId)}"] .session-attachments`);
   if (!container) return;
   container.replaceChildren(...renderSessionAttachmentChips(sessionId, state.attachments[sessionId] || []));
 }
@@ -750,6 +752,7 @@ const CLASS_META = {
   design: { icon: '▣', title: '设计会话', reason: '涉及跨模块新能力或产品取舍，需要先形成 PRD、Spec 与 DAG。', contract: '设计会话：原生 Plan Mode + read-only；内嵌 PRD 引导（五话题/设计稿门），落盘契约强制 UI 计划带 design 块。' },
 };
 const newSessionDialog = $('new-session-dialog');
+newSessionDialog.querySelector('.session-attachment-input').accept = SESSION_ATTACHMENT_ACCEPT;
 const overrideButtons = [...document.querySelectorAll('[data-type-override]')];
 // 两端同一套文案（设计稿 ①）：默认态提示升级由会话内建议；手动选了别的类型就按所选创建。
 const NEW_SESSION_DEFAULT_HINT = '默认普通会话。需要从完整 PRD 开始的大项目，会话里会建议你改开设计会话。';
@@ -798,6 +801,8 @@ function openNewSession(prefill = null) {
   if (prefill?.project) { const select = $('new-session-project'); if ([...select.options].some(option => option.value === prefill.project)) select.value = prefill.project; }
   if (prefill?.kind) selectType(prefill.kind, true);
   if (prefill?.prompt) $('new-session-request').value = prefill.prompt;
+  state.attachments[NEW_SESSION_KEY] = [];
+  refreshSessionAttachmentChips(NEW_SESSION_KEY);
   clearDialogFeedback();
   paintClassification();
   newSessionDialog.showModal();
@@ -834,7 +839,9 @@ async function createFromDialog() {
   const prompt = $('new-session-request').value.trim();
   const kind = typeOverride;
   const platform = $('new-session-platform').value || undefined;
-  const session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform }) });
+  const attachments = state.attachments[NEW_SESSION_KEY] || [];
+  const session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform, ...(attachments.length ? { attachments } : {}) }) });
+  state.attachments[NEW_SESSION_KEY] = [];
   showToast(`${KIND_NAMES[session.kind] || '会话'}已创建并进入${KIND_NAMES[session.kind] || '会话'}列表。`);
   state.projectFilter = session.project || '';
   state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; state.archivedView = ''; state.sessionQuery = '';
@@ -878,15 +885,20 @@ $('conflict-continue').addEventListener('click', async () => {
   if (!pendingConflict) return;
   const { sessionId, kind, project } = pendingConflict;
   const draft = $('new-session-request').value.trim();
+  const carried = state.attachments[NEW_SESSION_KEY] || [];
+  state.attachments[NEW_SESSION_KEY] = [];
   closeNewSession();
   state.projectFilter = project || ''; state.sessionTab = kind || 'scheduling'; state.selectedSession = sessionId; state.archivedView = ''; state.sessionQuery = '';
   $('session-search').value = '';
+  // 附件同草稿一样随到旧会话输入框（追加在其已有附件后），不自动发送；须在 refresh 渲染前放好。
+  if (carried.length) state.attachments[sessionId] = [...(state.attachments[sessionId] || []), ...carried];
   showView('sessions');
   await refresh();
+  refreshSessionAttachmentChips(sessionId);
   const input = document.querySelector(`form[data-action="session-message"][data-id="${CSS.escape(sessionId)}"] [name="message"]`);
   // 旧会话输入框里可能已有没发出的草稿：不覆盖，把刚写的内容追加在后面，两份都保留。
   if (input && draft) { input.value = input.value.trim() ? `${input.value.trimEnd()}\n\n${draft}` : draft; autoGrow(input); input.focus(); }
-  showToast('已切到旧会话，刚才写的内容放进了输入框，确认后点发送。');
+  showToast(carried.length ? '已切到旧会话，刚才写的内容和附件放进了输入框，确认后点发送。' : '已切到旧会话，刚才写的内容放进了输入框，确认后点发送。');
 });
 // 关闭旧会话并新建：先确认（会话进历史区，可恢复），关闭成功后再走正常创建与额度确认。
 $('conflict-replace').addEventListener('click', async event => {

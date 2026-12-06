@@ -1,0 +1,113 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>一键配置 + 新建会话附件 设计稿（待确认）</title>
+<style>
+:root{--mut:#68756f;--line:#dde4e0;--ac:#157a65;--soft:#e4f3ee;--bad:#b44141;--warn:#a55b12}
+body{font:14px/1.6 -apple-system,"PingFang SC",sans-serif;max-width:1000px;margin:20px auto;padding:0 14px;color:#1d2b26}
+h1{font-size:18px}h2{font-size:15px;border-top:2px solid #c9d1cd;padding-top:12px;margin-top:26px}
+.note{font-size:12px;color:var(--mut);max-width:880px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(440px,1fr));gap:12px}
+.st{border:1px dashed #b9c4be;border-radius:10px;padding:8px;background:#fafcfb}.st>i{display:block;font-style:normal;font-size:11px;color:var(--ac);font-weight:700;margin-bottom:6px}
+.panel{border:1px solid var(--line);border-radius:8px;background:#fff;padding:10px}
+.panel h3{font-size:14px;margin:0 0 4px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}.sp{flex:1}
+.bt{border:1px solid var(--line);background:#fff;border-radius:7px;padding:4px 10px;font-size:12px;display:inline-block}
+.pri{background:var(--ac);color:#fff;border-color:var(--ac)}.dis{opacity:.45}
+.ok{color:var(--ac);font-weight:600}.no{color:var(--bad);font-weight:600}.wt{color:var(--warn)}
+.ban{background:#fff3df;color:#74430e;border:1px solid #edd5ae;border-radius:8px;padding:7px 9px;font-size:12px;margin:6px 0 0}
+.ban.bad{background:#fbeaea;color:#7a2424;border-color:#efc4c4}.ban.good{background:var(--soft);color:#0f5a4a;border-color:#bfe2d7}
+.chg{background:#fff8d6;outline:1px solid #e9d27a;border-radius:4px;padding:0 4px}
+.was{font-size:11px;color:var(--mut);text-decoration:line-through;margin-left:4px}
+.why{display:block;font-size:11px;color:var(--mut)}
+table{border-collapse:collapse;font-size:12px;width:100%}td,th{border:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}th{background:#f0f3f2}
+.dlg{border:1px solid var(--line);border-radius:10px;background:#fff;padding:12px;max-width:440px}
+.ff{font-size:12px;color:var(--mut);margin-top:8px}.inp{border:1px solid var(--line);border-radius:6px;padding:6px;font-size:13px;color:#1d2b26;margin-top:2px}
+.ta{min-height:48px}
+.chip{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:14px;padding:2px 9px;font-size:12px;background:#f6f9f8;margin:4px 4px 0 0}.chip b{font-weight:400;color:var(--mut)}.chip .x{color:var(--mut)}
+.bar{height:6px;background:#eef2f0;border-radius:3px;overflow:hidden}.bar>span{display:block;height:100%;background:var(--ac)}
+</style>
+<h1>设计稿：平台与模型「一键配置」+ 新建会话附件</h1>
+<p class="note">待主人确认。虚线框是同一界面的不同状态，全部静态展开。需求见 <code>docs/2026-12-05-platform-oneclick-prd.md</code>（已确认：真实探测、每类只探最新版、建议覆盖三档模型 + 工作分配 + 会话平台）。</p>
+
+<h2>① 平台与模型页：顶部新增「一键配置」面板</h2>
+<p class="note">放在「总开关」下面、「平台分档」上面。现有的「恢复建议值」按钮保留（离线兜底，不花额度）。</p>
+<div class="grid">
+<div class="st"><i>A. 空闲（无需任何 key，客户零配置）</i><div class="panel"><h3>一键配置</h3><div class="note">给每个平台的每类模型（只探最新版）发一条最短请求，确认真的能用，再结合第三方能力评分生成全套建议。<b>会消耗少量额度</b>（本机约 9 次调用）。</div><div class="row"><span class="bt pri">探测并生成建议</span><span class="note">上次探测：12-05 21:40 · 7 可用 / 2 不可用 · 评分数据日期 12-06</span></div><div class="note" style="margin-top:6px">能力评分：<u>Epoch AI</u>（CC BY 4.0）</div></div></div>
+<div class="st"><i>B. 探测中（各模型并发，单个最多 15 秒）</i><div class="panel"><h3>一键配置</h3><div class="row" style="width:100%"><div class="bar" style="flex:1"><span style="width:55%"></span></div><span class="note">5 / 9</span><span class="bt">取消</span></div><div class="note">Claude Code：opus ✓ sonnet ✓ haiku … ｜ Codex：gpt-5.5 ✓ gpt-5.5-mini … ｜ WorkBuddy：…</div></div></div>
+</div>
+
+<h2>② 探测结果（面板内展开，可折叠）</h2>
+<div class="st"><i>C. 结果表：每行 = 一个平台的一类模型</i><div class="panel">
+<table>
+<tr><th>平台</th><th>类别</th><th>探测的版本（最新）</th><th>结果</th><th>耗时</th></tr>
+<tr><td rowspan="3">Claude Code</td><td>opus</td><td>claude-opus-5-1</td><td class="ok">可用</td><td>3.2s</td></tr>
+<tr><td>sonnet</td><td>claude-sonnet-5-5</td><td class="ok">可用</td><td>2.1s</td></tr>
+<tr><td>haiku</td><td>claude-haiku-5</td><td class="ok">可用</td><td>1.4s</td></tr>
+<tr><td rowspan="2">Codex</td><td>gpt</td><td>gpt-5.5</td><td class="ok">可用</td><td>4.0s</td></tr>
+<tr><td>gpt-mini</td><td>gpt-5.5-mini</td><td class="no">不可用 · 当前账号无权限</td><td>0.8s</td></tr>
+<tr><td>WorkBuddy</td><td>—</td><td>—</td><td class="no">不可用 · 未登录（在终端运行 codebuddy 登录后重试）</td><td>—</td></tr>
+<tr><td rowspan="2">Antigravity</td><td>gemini</td><td>gemini-4-neon</td><td class="ok">可用</td><td>3.6s</td></tr>
+<tr><td>gemini-flash</td><td>gemini-4-flash</td><td class="wt">超时（15 秒）· 本次不参与建议</td><td>15s</td></tr>
+</table>
+<div class="note">失败原因只分这几种：未登录、无权限/未开通、限流、超时、其他（附原始报错前 120 字）。平台本身没装的不出现在表里（和现在一样）。</div>
+</div></div>
+
+<h2>③ 建议：一键填入草稿，标出改动</h2>
+<p class="note">探测完成后面板出现两个按钮。点「填入建议」只改页面草稿，不写配置；被改的格子标黄，划掉的是原值，下面一行小字是理由。主人可以继续手改，最后点页面底部原有的「保存」（流程不变：先自动备份，再写配置）。</p>
+<div class="grid">
+<div class="st"><i>D. 建议就绪</i><div class="panel"><div class="ban good">已生成建议：改动 6 项（三档模型 3、工作分配 2、会话 1），其余与当前一致。</div><div class="row"><span class="bt pri">填入建议</span><span class="bt">只看不填</span></div></div></div>
+<div class="st"><i>E. 已填入（可撤回）</i><div class="panel"><div class="ban">草稿已按建议修改，<b>尚未保存</b>。</div><div class="row"><span class="bt">撤回建议（恢复填入前）</span><span class="sp"></span><span class="bt pri">保存</span></div></div></div>
+</div>
+<div class="st" style="margin-top:12px"><i>F. 填入后的平台分档表 / 工作分配表（示意）</i><div class="panel">
+<table>
+<tr><th>平台</th><th>轻</th><th>标准</th><th>重</th></tr>
+<tr><td>Claude Code</td><td><span class="chg">claude-haiku-5</span><span class="was">haiku</span><span class="why">haiku 类最新版可用</span></td><td>claude-sonnet-5-5</td><td><span class="chg">claude-opus-5-1</span><span class="was">opus</span><span class="why">opus 类最新版可用</span></td></tr>
+<tr><td>Codex</td><td><span class="chg">gpt-5.5</span><span class="was">gpt-5.5-mini</span><span class="why">gpt-mini 类不可用，轻档退到同平台最便宜的可用类</span></td><td>gpt-5.5</td><td>gpt-5.5</td></tr>
+</table>
+<table style="margin-top:8px">
+<tr><th>工作 / 会话</th><th>主平台</th><th>备用平台</th></tr>
+<tr><td>小节点开发</td><td><span class="chg">Codex · gpt-5.5</span><span class="was">WorkBuddy</span><span class="why">WorkBuddy 未登录；可写平台里评分 ÷ 单价第一，近 14 天成功率 96%</span></td><td>Claude Code</td></tr>
+<tr><td>重档审阅</td><td>Claude Code · claude-opus-5-1<span class="why">保留：与评分第一（gemini-4-neon）差 &lt;5%，且不是开发厂商</span></td><td><span class="chg">Antigravity · gemini-4-neon</span><span class="was">codex-full</span><span class="why">避开开发厂商（OpenAI）后评分第二</span></td></tr>
+<tr><td>调度会话</td><td>Codex</td><td>Claude Code<span class="why">保留：近 14 天 0 次限流，与第一名评分差 &lt;5%</span></td></tr>
+<tr><td>设计会话</td><td><span class="chg">Antigravity · gemini-4-neon</span><span class="was">Codex</span><span class="why">可开会话的平台里第三方评分最高（示例数字，以实际拉取为准）</span></td><td>—</td></tr>
+</table>
+</div></div>
+
+<h2>④ 边界状态</h2>
+<div class="grid">
+<div class="st"><i>G. 全部不可用</i><div class="ban bad">没有探测到可用的模型，建议不生成，当前配置保持不变。请先按结果表的原因处理（例如登录），再重新探测。</div></div>
+<div class="st"><i>H. 某平台没有可用模型</i><div class="ban">WorkBuddy 没有可用模型：建议里不会把任何工作分给它；它的分档保持原值不动（不清空），表格里标灰。</div></div>
+<div class="st"><i>I. 探测期间离开页面 / 点取消</i><div class="note">已发出的请求跑完即止，不再发新请求；已拿到的结果保留，但不生成建议（需重新探测）。</div></div>
+<div class="st"><i>J. 草稿里有未保存的手动修改时点「填入建议」</i><div class="ban">你有未保存的修改，填入建议会覆盖它们。<span class="bt">覆盖</span> <span class="bt">取消</span></div></div>
+</div>
+
+<h2>⑤ 建议规则：任务 → 最看重 → 证据</h2>
+<p class="note">不偏向任何平台。先过硬条件，再按任务最看重的指标排名；每条建议的理由列出用到的证据。</p>
+<table>
+<tr><th>任务</th><th>最看重</th><th>硬条件</th><th>挑法</th></tr>
+<tr><td>设计会话</td><td>推理能力</td><td>可开会话</td><td>第三方评分最高的可用模型</td></tr>
+<tr><td>重档审阅（资金/数据/安全）</td><td>推理能力 + 独立视角</td><td>与开发主平台不同厂商</td><td>评分最高，避开开发厂商</td></tr>
+<tr><td>普通审阅</td><td>独立视角</td><td>同上</td><td>中档评分，避开开发厂商</td></tr>
+<tr><td>调度会话</td><td>稳定</td><td>可写</td><td>近 14 天无限流、历史成功率高；中档评分</td></tr>
+<tr><td>普通会话</td><td>平衡</td><td>可写、可开会话</td><td>中档里成功率最高</td></tr>
+<tr><td>小节点开发</td><td>便宜、快</td><td>可写</td><td>评分 ÷ 单价最高，且成功率不低于门槛</td></tr>
+<tr><td>所有备用</td><td>不同时出事</td><td>与主平台不同厂商</td><td>同任务标准的第二名</td></tr>
+<tr><td>三档模型</td><td colspan="3">每个平台内：轻 = 评分 ÷ 单价最高的可用类，重 = 评分最高的可用类，标准 = 介于两者之间的类；缺档用相邻可用类补并写明。</td></tr>
+</table>
+<table style="margin-top:8px">
+<tr><th>证据</th><th>来源</th></tr>
+<tr><td>能不能用、多快</td><td>本次探测</td></tr>
+<tr><td>跨厂商能力强弱</td><td>Epoch AI 能力指数（ECI，CC BY 4.0，免 key）。每台控制台每天最多下载 1 次并缓存在本机；下载失败用缓存，没有缓存用版本内置快照。面板注明「能力评分：Epoch AI（CC BY 4.0）」并链接 epoch.ai，显示评分数据日期。</td></tr>
+<tr><td>单价</td><td>仓库现有官方单价表；表里没有的模型不参与「评分 ÷ 单价」排名，理由里写明。</td></tr>
+<tr><td>稳不稳</td><td>本机历史运行成功率 + 现有额度拒绝侦测（近 14 天限流次数）</td></tr>
+<tr><td>名字对不上榜单</td><td>标「无第三方评分」，只在同厂商内按类别排序，不参与跨厂商比较</td></tr>
+<tr><td>探测请求本身</td><td>每次只发「只回复 OK」，不带工具、不读写文件，在临时空目录运行；结果缓存 5 分钟，和现有平台检查共用</td></tr>
+</table>
+
+<h2>⑥ 新建会话弹窗：添加附件</h2>
+<p class="note">「＋ 添加附件」按钮放在提示词框下方、麦克风按钮左侧，和会话输入框的位置、规则完全一致：一次可多选，单个不超过 5MB，合计不超过 30MB。附件跟着首轮提示词一起发出，会话第一轮就能看到（文本附件内联正文，其他附件给保存路径）。</p>
+<div class="grid">
+<div class="st"><i>K. 未加附件</i><div class="dlg"><b>新建会话</b><div class="ff">您想做什么？</div><div class="inp ta">按这个需求文档做</div><div class="row"><span class="bt">＋ 添加附件</span><span class="bt" style="border-radius:50%;padding:4px 7px">🎤</span></div><div class="row"><span class="sp"></span><span class="bt">取消</span><span class="bt pri">创建会话</span></div></div></div>
+<div class="st"><i>L. 已加附件（可逐个移除）</i><div class="dlg"><b>新建会话</b><div class="ff">您想做什么？</div><div class="inp ta">按这个需求文档做</div><div class="row"><span class="bt">＋ 添加附件</span><span class="bt" style="border-radius:50%;padding:4px 7px">🎤</span></div><div><span class="chip">需求.md <b>12KB</b><span class="x">×</span></span><span class="chip">截图.png <b>840KB</b><span class="x">×</span></span></div><div class="row"><span class="sp"></span><span class="bt">取消</span><span class="bt pri">创建会话</span></div></div></div>
+<div class="st"><i>M. 某个文件超过 5MB</i><div class="ban bad">录屏.mov 超过 5MB，未添加；其他文件已添加。</div></div>
+<div class="st"><i>N. 创建失败（例如同项目已有进行中会话）</i><div class="note">附件保留在弹窗里，不丢；主人选「继续旧会话」时，附件和提示词一起移到旧会话的输入框（和现在一样不自动发送，确认后点发送）。只有关闭弹窗时附件才清空。</div></div>
+</div>
+<p class="note">没写提示词、只放附件时，「创建会话」仍然不可点（首轮必须有一句话说明要做什么）。</p>
