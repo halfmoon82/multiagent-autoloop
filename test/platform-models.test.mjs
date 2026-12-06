@@ -471,7 +471,10 @@ test('保存：生成平台×档位执行者、DAG 分档规则、调度会话�
   assert.equal(byType('dag.auto.dev').to, 'coord-acp-workbuddy', '基础规则保留并走受控执行');
   assert.equal(byType('scheduling.message').to, 'coord-acp-codex-full-tier-light');
   const policy = loadPolicy(config);
-  assert.deepEqual(policy.defaults.review, { primary: 'coord-acp-claude', fallback: 'coord-acp-codex-full' });
+  // 2026-12-06 起 loadPolicy 实时以后台 roles 为权威路线（平台 id 原文）；
+  // 受控执行者写法只出现在 resolveFallback 的输出侧。
+  assert.deepEqual(policy.defaults.review, { primary: 'claude', fallback: 'codex-full' });
+  assert.equal(resolveFallback('review', 'coord-acp-claude-tier-heavy', { policy }), 'coord-acp-codex-full-tier-heavy');
   assert.ok(readdirSync(config.root).some(f => /^rules\.json\.bak-.*platform-models$/.test(f)), '保存前自动备份');
   const saved = readPlatformModels(config, { catalog });
   assert.equal(saved.enabled, true);
