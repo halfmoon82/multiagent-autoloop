@@ -59,3 +59,23 @@ test('新建会话缺省恒为普通会话；classify 接口保留但恒返回 n
     assert.equal(invalid.status, 400, 'unknown session kinds must be rejected');
   } finally { await close(server); }
 });
+
+test('新建会话可随首轮带附件：大请求体放行并原样交给会话管理器，不带附件时不传该字段', async () => {
+  const calls = [];
+  const manager = { async list() { return []; }, async listArchived() { return []; }, async start(input) { calls.push(input); return { id: 'a1', kind: input.kind, project: input.project, status: 'idle' }; } };
+  const projectRoot = mkdtempSync(path.join(tmpdir(), 'attach-projects-'));
+  const repo = path.join(projectRoot, 'demo-repo');
+  mkdirSync(path.join(repo, '.git'), { recursive: true });
+  const rulesFile = path.join(projectRoot, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [], elsewhere: [] }));
+  const server = createConsoleServer({ ...config, projectRoots: [projectRoot], rulesFile }, manager);
+  const url = await listen(server);
+  try {
+    const post = body => fetch(`${url}/api/scheduling-sessions`, { method: 'POST', headers: writeHeaders, body: JSON.stringify(body) });
+    const attachments = [{ name: '截图.png', type: 'image/png', dataBase64: Buffer.alloc(200 * 1024, 7).toString('base64') }];
+    assert.equal((await post({ prompt: '按这个做', project: repo, attachments })).status, 201, '超过 64KB 的附件请求体不应被拒');
+    assert.deepEqual(calls.at(-1).attachments, attachments);
+    assert.equal((await post({ prompt: '无附件', project: repo })).status, 201);
+    assert.equal('attachments' in calls.at(-1), false);
+  } finally { await close(server); }
+});

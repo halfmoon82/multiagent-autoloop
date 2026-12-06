@@ -1170,3 +1170,24 @@ test('attachments are saved and included in the next agent prompt', async () => 
     rmSync(archiveRoot, { recursive: true, force: true });
   }
 });
+
+test('新建会话随首轮带附件：落盘并进首轮提示词；同项目冲突时不落盘', async () => {
+  const fake = fakeAdapter();
+  const archiveRoot = mkdtempSync(path.join(tmpdir(), 'session-attachments-start-'));
+  const manager = new SchedulingSessionManager({ hubScheduling: false, archiveRoot, adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
+  const attachments = [{ name: '需求.md', type: 'text/markdown', dataBase64: Buffer.from('首轮附件正文').toString('base64') }];
+  try {
+    const started = await manager.start({ kind: 'normal', prompt: '按这个做', project: fixtureProject('/workspace/demo'), attachments });
+    await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
+    const text = fake.requests.find(request => request.method === 'session/prompt').params.prompt[0].text;
+    assert.match(text, /^按这个做/);
+    assert.match(text, /首轮附件正文/);
+    assert.match(text, /session-attachments/);
+    const dirsBefore = readdirSync(path.join(archiveRoot, 'session-attachments')).length;
+    await assert.rejects(manager.start({ kind: 'normal', prompt: '再来', project: fixtureProject('/workspace/demo'), attachments }), /已有进行中/);
+    assert.equal(readdirSync(path.join(archiveRoot, 'session-attachments')).length, dirsBefore);
+    await manager.close(started.id);
+  } finally {
+    rmSync(archiveRoot, { recursive: true, force: true });
+  }
+});

@@ -77,7 +77,8 @@ test('网页消息路由放宽请求体上限到 20MB（与 App session-message 
     assert.equal(sendCalls[0].options.attachments[0].dataBase64.length, bigBase64.length, '附件必须原样透传，不得截断');
 
     // 其余写路由仍保持 64KB 上限，放宽不外溢。
-    const otherRoute = await fetch(`${url}/api/scheduling-sessions`, {
+    // 新建会话（POST /api/scheduling-sessions）也可随首轮带附件，已同口径放宽；这里用关闭会话路由验证放宽不外溢。
+    const otherRoute = await fetch(`${url}/api/scheduling-sessions/s1/close`, {
       method: 'POST', headers: writeHeaders, body: JSON.stringify({ project: 'x'.repeat(70 * 1024) }),
     });
     assert.equal(otherRoute.status, 413, '非消息写路由仍必须拒绝超过 64KB 的请求体');

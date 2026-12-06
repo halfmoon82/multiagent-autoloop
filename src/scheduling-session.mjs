@@ -659,7 +659,7 @@ export class SchedulingSessionManager {
     return { session, origin: toPublicSession(record), originClosed, closePending, closeError };
   }
 
-  async start({ kind = 'scheduling', prompt, project, continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false } = {}) {
+  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false } = {}) {
     workerSignal?.throwIfAborted();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
@@ -689,10 +689,10 @@ export class SchedulingSessionManager {
     // 追加而非前置：既有会话提示词/转录的起始内容与测试契约保持不变。
     const base = johariBlock ? (rawBase ? `${rawBase}\n\n${johariBlock}` : johariBlock) : rawBase;
     // normal：prompt 逐字等于用户输入，不组装任何额外提示词；其余 kind 在基础提示词后附用户说明。
-    const composed = sessionKind === 'normal'
-      ? String(prompt ?? '').trim()
-      : prompt ? `${base}\n\n【本次附加说明】\n${prompt}` : base;
-    const text = this.#validatePrompt(composed, 64000);
+    const compose = value => sessionKind === 'normal'
+      ? String(value ?? '').trim()
+      : value ? `${base}\n\n【本次附加说明】\n${value}` : base;
+    let text = this.#validatePrompt(compose(prompt), 64000);
     const checkSlot = () => {
       const duplicate = [...this.sessions.values()].find(session => {
         if (Boolean(session.workerSession) !== Boolean(workerLaunch) && (workerParent || session.workerParent)) return false;
@@ -706,6 +706,12 @@ export class SchedulingSessionManager {
       if (!workerLaunch && [...this.sessions.values()].filter(session => !session.workerSession).length >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
     };
     checkSlot();
+    // 新建会话随首轮带附件：冲突/上限校验通过后才落盘（目录用独立 id，会话 id 此时尚未生成），清单附在用户原话后。
+    if (Array.isArray(attachments) && attachments.length) {
+      if (!this.runtimeRoot) throw new SchedulingSessionError('会话附件存储不可用', { status: 500 });
+      prompt = `${String(prompt ?? '').trim()}\n\n${attachmentPrompt(saveSessionAttachments(this.runtimeRoot, `new-${randomUUID()}`, attachments))}`;
+      text = this.#validatePrompt(compose(prompt), 64000);
+    }
     workerSignal?.throwIfAborted();
     // §6：调度会话从首轮起进入 Hub，绝不派生私有 ACP 进程；normal/design 保持既有 ACP 语义。
     // Hub 路径：护栏/任务说明（base）进本轮资料文件，事件正文只放用户原话，避免 4000 码点预算截掉用户需求。
