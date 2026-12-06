@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { ConsoleWorkerRequests } from '../src/console-acp-worker.mjs';
-import { readPlatformModels, sessionLaunch, sessionPlatforms } from '../src/platform-models.mjs';
+import { applyPlatformModels, readPlatformModels, sessionLaunch, sessionPlatforms } from '../src/platform-models.mjs';
+import { runBackgroundWorker } from '../src/hub-acp-worker.mjs';
 import { assignmentReason, buildAdminPlatformPage } from '../mobile/src/core/admin.mjs';
 import { buildNewSessionForm } from '../mobile/src/features/sessions/index.mjs';
 import { createConsoleServer } from '../src/server.mjs';
@@ -216,6 +217,35 @@ test('successful text prompt records exact model with expiry; no whole-platform 
   assert.equal(statSync(directory).mode & 0o777, 0o700);
   for (const file of readdirSync(directory)) assert.equal(statSync(path.join(directory, file)).mode & 0o777, 0o600);
 });
+
+for (const [name, outcome] of [
+  ['successful', {}],
+  ['failed', { promptError: 'fixture server error' }],
+  ['model mismatch', { modelMismatch: true }],
+]) {
+  test(`generated hub-acp tier records ${name} runtime evidence visible in platform models`, async t => {
+    const f = fixture(t);
+    const saved = JSON.parse(readFileSync(path.join(f.root, 'platform-models.json'), 'utf8'));
+    saved.roles = Object.fromEntries(['dev', 'review', 'coord'].map(role => [role, { primary: 'workbuddy', fallback: 'workbuddy' }]));
+    saved.sessions.coord = { tier: 'light' };
+    await applyPlatformModels(f.config, saved, { check: async () => {}, catalog, probePlatform: async () => probe() });
+    const tier = JSON.parse(readFileSync(f.config.rulesFile, 'utf8')).agents['workbuddy-tier-light'];
+    assert.equal(tier.use, 'hub-acp');
+    const turn = { access: tier.access, command: tier.command, model: models[0], cwd: f.root, prompt: 'fixture prompt' };
+    const run = () => runBackgroundWorker(turn, { config: f.config, manager: f.manager, pollMs: 1, emit: () => {} });
+    await run();
+    const proof = () => f.data().platforms.find(platform => platform.id === 'workbuddy').runtimeValidation.models[models[0]];
+    assert.equal(proof().status, 'recent-success');
+    assert.equal(proof().reportedModel, models[0]);
+    assert.equal(f.data().platforms[0].runtimeValidation.models[models[1]].status, 'unverified');
+    if (name !== 'successful') {
+      f.next(outcome);
+      await assert.rejects(run());
+      assert.equal(proof().status, 'failed', 'a failed background task must invalidate earlier success');
+    }
+    assert.ok(readdirSync(path.join(f.root, 'acp-runtime-validation')).some(file => file.endsWith('.json')));
+  });
+}
 
 test('runtime success expires and remains eligible for explicit retry', async t => {
   const f = fixture(t); await f.done(await f.start());

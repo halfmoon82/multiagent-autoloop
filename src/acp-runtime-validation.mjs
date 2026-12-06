@@ -37,7 +37,7 @@ export function runtimeValidationContext(config, platformId, requestedModel) {
   if (!config.root || !requestedModel) return null;
   const platform = platformId.replace(/-tier-(light|standard|heavy)$/, '');
   const agents = read(config.rulesFile)?.agents || {};
-  if (agents[platformId]?.use !== 'console-acp') return null;
+  if (!['console-acp', 'hub-acp'].includes(agents[platformId]?.use)) return null;
   const family = Object.entries(agents).filter(([id]) => id === platform || ['light', 'standard', 'heavy'].some(tier => id === `${platform}-tier-${tier}`)).sort(([a], [b]) => a.localeCompare(b));
   const registrationDigest = digest(JSON.stringify(family));
   const executableDigest = digest(JSON.stringify(family.map(([, agent]) => commandIdentity(agent.command))));
@@ -48,7 +48,9 @@ export function runtimeValidationContext(config, platformId, requestedModel) {
     if (/^(--model|-m)=/.test(agent.command[i])) continue;
     command.push(agent.command[i]);
   }
-  const launchDigest = digest(JSON.stringify([agent.use, agent.access || 'edit', command]));
+  // Both transports run the same registered ACP launcher; tier proofs must also be readable via the base platform.
+  const use = agent.use === 'hub-acp' ? 'console-acp' : agent.use;
+  const launchDigest = digest(JSON.stringify([use, agent.access || 'edit', command]));
   const fingerprint = digest(JSON.stringify([registrationDigest, executableDigest, launchDigest, requestedModel]));
   const directory = path.join(config.root, 'acp-runtime-validation');
   return { config, platformId, platform, requestedModel, registrationDigest, executableDigest, launchDigest, fingerprint, directory,
