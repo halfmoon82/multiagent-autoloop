@@ -283,3 +283,11 @@ form.session-message .button{white-space:nowrap}
 .voice-hint[hidden]{display:none}
 .voice-hint.bad{background:#fbeaea;color:#7a2424;border-color:#efc4c4}
 .voice-hint-close{margin-left:auto;flex:none;border:0;background:transparent;color:inherit;text-decoration:underline;cursor:pointer;font-size:12px}
+/* 一键配置：建议改动的格子标黄，附原值与理由 */
+.oneclick-body{display:grid;gap:10px;padding:0 16px 14px}
+.oneclick-changed{background:#fff8d6}
+.oneclick-was{display:block;font-size:11px;color:var(--muted);text-decoration:line-through}
+.oneclick-why{display:block;font-size:11px;color:var(--muted);max-width:280px}
+.oneclick-ok{color:var(--accent-dark);font-weight:650}.oneclick-bad{color:#b44141;font-weight:650}.oneclick-warn{color:#a55b12;font-weight:650}
+.oneclick-results summary{cursor:pointer;font-size:13px;font-weight:650;margin-bottom:6px}
+.oneclick-ready{margin:0;font-size:13px}

@@ -733,10 +733,11 @@ test('会话预填平台：优先选工作分配里在用的通用平台，不�
   const s = suggestedSettings(platforms, roles);
   assert.equal(s.sessions.design.platform, 'codex-full');
   assert.equal(s.sessions.normal.platform, 'codex-full');
-  // 工作分配里没有 Codex 时：项目专用执行者也不会被当成平台，Codex 平台的模板仍是通用、可写、被规则引用更多的执行者
+  // 工作分配里没有 Codex 时：不再偏向 Codex（主人 2026-12-05 定），按工作分配顺序取第一个可开会话的平台；项目专用执行者仍不会被当成平台
   raw.agents = { codex: { name: 'Codex', worker: 'w', use: 'codex', access: 'read' }, ...raw.agents };
   const fallback = suggestedSettings(discoverPlatforms(raw, { catalog }), { dev: { primary: 'workbuddy', fallback: 'claude' }, review: { primary: 'claude', fallback: 'workbuddy' }, coord: { primary: 'workbuddy', fallback: 'claude' } });
-  assert.equal(fallback.sessions.design.platform, 'codex-full');
+  assert.equal(fallback.sessions.design.platform, 'claude');
+  assert.notEqual(fallback.sessions.design.platform, 'liuxue-heal');
 });
 
 test('读取接口：首次进入时会话预填跟随当前工作分配', () => {
