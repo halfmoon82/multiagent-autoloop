@@ -36,7 +36,7 @@ import { attachActualModels, resolveRunModel } from './run-model.mjs';
 import { attachOfficialCostToNodeRuns, attachOfficialCostToRuns } from './official-cost.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
-import { CardDelegateError, createCardDelegateStore, delegateOpenCard, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
+import { CardDelegateError, createCardDelegateStore, delegateOpenCard, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
 import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import { createPushDispatcher } from './push-dispatch.mjs';
@@ -859,6 +859,7 @@ async function handleApi(config, req, res, url) {
     const delegated = await delegateOpenCard({
       card,
       store: config.cardDelegateStore,
+      resolveProject: item => resolveProjectFromRunCwd(config.root, item),
       postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
       resolveCard: (cardId, reason) => hubRequest(config, `/v1/cards/${cardId}/resolve`, { method: 'POST', body: { reason } }),
     });

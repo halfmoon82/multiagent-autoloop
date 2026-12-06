@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   DELEGATE_REASON, CardDelegateError, createCardDelegateStore, delegateEventId, settleDelegations,
-  settleDelegationsByEvents, delegateOpenCard, delegateSubject, buildEscalationCard,
+  settleDelegationsByEvents, delegateOpenCard, delegateSubject, buildEscalationCard, resolveProjectFromRunCwd,
 } from '../src/card-delegate.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
@@ -294,4 +294,52 @@ test('GET /api/delegated-cards settles historical delegations via the recorded e
     assert.equal(record.settledByRun, 20202);
     assert.equal(record.settlementOutcome, 'completed');
   } finally { await close(server); await close(hub.server); }
+});
+
+test('卡上缺 project 时从源 run 的 cwd 兜底，DAG worktree 收拢到项目根', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'delegate-root-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'delegate-project-'));
+  const runDir = path.join(root, 'worker', 'runs', '30135-2');
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(path.join(runDir, 'command-1.sh'),
+    `exec node worker.mjs '{"prompt":"x","cwd":"${project}/.worktrees/dag-run-1-slot-1","model":"m"}'\n`);
+  const d = deps({ resolveProject: card => resolveProjectFromRunCwd(root, card) });
+  const card = openCard(31, { project: null, run_id: 30135 });
+  await delegateOpenCard({ card, ...d });
+  const detail = JSON.parse(d.calls[0][1].detail);
+  assert.equal(detail.project, project);
+  assert.equal(detail.projectSource, 'run-cwd');
+});
+
+test('兜底解析失败时 project 仍为 null 且来源为空，不猜路径', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'delegate-root-'));
+  const d = deps({ resolveProject: card => resolveProjectFromRunCwd(root, card) });
+  const card = openCard(32, { project: null, run_id: 99999 });
+  await delegateOpenCard({ card, ...d });
+  const detail = JSON.parse(d.calls[0][1].detail);
+  assert.equal(detail.project, null);
+  assert.equal(detail.projectSource, null);
+});
+
+test('卡上已带 project 时不走兜底', async () => {
+  const d = deps({ resolveProject: () => { throw new Error('不应被调用'); } });
+  await delegateOpenCard({ card: openCard(33), ...d });
+  const detail = JSON.parse(d.calls[0][1].detail);
+  assert.equal(detail.project, '/demo');
+  assert.equal(detail.projectSource, 'card');
+});
+
+test('resolveProjectFromRunCwd 取最高 attempt 且拒绝相对路径与不存在目录', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'delegate-root-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'delegate-project-'));
+  const runsDir = path.join(root, 'worker', 'runs');
+  for (const [attempt, cwd] of [[1, 'relative/path'], [2, path.join(root, 'gone')], [3, project]]) {
+    const dir = path.join(runsDir, `777-${attempt}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'command-1.sh'), `exec node worker.mjs '{"cwd":"${cwd}"}'\n`);
+  }
+  assert.equal(resolveProjectFromRunCwd(root, { run_id: 777 }), project);
+  assert.equal(resolveProjectFromRunCwd(root, { run_id: 778 }), null);
+  assert.equal(resolveProjectFromRunCwd(root, {}), null);
+  assert.equal(resolveProjectFromRunCwd(null, { run_id: 777 }), null);
 });

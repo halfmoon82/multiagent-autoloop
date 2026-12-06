@@ -2,7 +2,7 @@
 // 顺序：先落 Hub 调度事件，Hub 接受后才结案原卡；事件失败则原卡保持开放。
 // 幂等键用确定性的事件 ID（Hub 对重复事件 ID 不重复执行），进程内记录承担冷却与循环检测。
 import { validateCardQuality } from './card-quality.mjs';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 export const DELEGATE_REASON = '已退回调度处理';
@@ -24,6 +24,38 @@ export function delegateEventId(cardId, revision = 1) {
 
 export function delegateSubject(originId) {
   return `scheduling:card-delegate:${originId}`;
+}
+
+// 卡片缺 project 时的兜底：从源 run 的派发命令里取 cwd（DAG run 的 cwd 是 worktree，收拢到项目根）。
+// 只读 worker/runs 目录，解析失败一律回 null（维持原报错路径），绝不猜路径。
+export function resolveProjectFromRunCwd(root, card) {
+  const runId = Number(card?.run_id ?? card?.runId);
+  if (!root || !Number.isSafeInteger(runId) || runId <= 0) return null;
+  const runsDir = path.join(root, 'worker', 'runs');
+  let entries;
+  try { entries = readdirSync(runsDir); } catch { return null; }
+  const attempts = entries
+    .map(name => new RegExp(`^${runId}-(\\d+)$`).exec(name))
+    .filter(Boolean)
+    .map(match => ({ attempt: Number(match[1]), dir: path.join(runsDir, `${runId}-${match[1]}`) }))
+    .sort((a, b) => b.attempt - a.attempt);
+  for (const { dir } of attempts) {
+    let files;
+    try { files = readdirSync(dir); } catch { continue; }
+    const commandFile = files.filter(name => /^command-\d+\.sh$/.test(name)).sort().pop();
+    if (!commandFile) continue;
+    let text;
+    try { text = readFileSync(path.join(dir, commandFile), 'utf8'); } catch { continue; }
+    const match = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(text);
+    if (!match) continue;
+    let cwd;
+    try { cwd = JSON.parse(`"${match[1]}"`); } catch { continue; }
+    if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) continue;
+    const cut = cwd.indexOf('/.worktrees/');
+    const project = cut > 0 ? cwd.slice(0, cut) : cwd;
+    try { if (statSync(project).isDirectory()) return project; } catch { /* 目录已不在，试下一个 attempt */ }
+  }
+  return null;
 }
 
 export function createCardDelegateStore({ file = null } = {}) {
@@ -109,7 +141,7 @@ const defaultStore = createCardDelegateStore();
 export async function delegateOpenCard({
   card, postEvent, resolveCard, store = defaultStore,
   now = () => new Date(), cooldownMs = DEFAULT_COOLDOWN_MS,
-  maxDelegations = DEFAULT_MAX_DELEGATIONS,
+  maxDelegations = DEFAULT_MAX_DELEGATIONS, resolveProject = null,
 } = {}) {
   if (!card || card.id === undefined || card.id === null) throw new CardDelegateError(400, '卡片编号缺失', 'CARD_ID_MISSING');
   if (card.state !== 'open') throw new CardDelegateError(409, '卡片不是开放状态，不能退回', 'CARD_NOT_OPEN');
@@ -137,6 +169,10 @@ export async function delegateOpenCard({
 
   const at = new Date(now().getTime()).toISOString();
   const base = { cardId: card.id, originId, revision, at, eventId };
+  // 卡上没带 project（如 DAG worker 建的卡）时，从源 run 的 cwd 兜底，避免调度执行通道因缺项目资料空转。
+  const fallbackProject = !card.project && typeof resolveProject === 'function' ? await resolveProject(card) : null;
+  const project = card.project || fallbackProject || null;
+  const projectSource = card.project ? 'card' : (fallbackProject ? 'run-cwd' : null);
   const event = {
     id: eventId,
     subject: delegateSubject(originId),
@@ -147,7 +183,8 @@ export async function delegateOpenCard({
       cardId: card.id,
       originId,
       revision,
-      project: card.project || null,
+      project,
+      projectSource,
       title: card.title || '',
       text: card.text || '',
       options: Array.isArray(card.options) ? card.options : [],
