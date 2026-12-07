@@ -93,7 +93,34 @@ export async function registerPrForReview({ repo, pr, round = 1, session = null,
   const event = buildReviewRequest({ repo, pr: verdict.number, branch: found.headRefName ?? null, headSha: found.headSha ?? '', session, project, round,
     type: route.route.reviewType, subject: route.route.subject(verdict.number) });
   const res = await postEvent(event);
-  return { registered: true, number: verdict.number, event: event.id, rule: route.route.reviewRule, duplicate: Boolean(res?.duplicate) };
+  return { registered: true, number: verdict.number, branch: found.headRefName ?? null, event: event.id, rule: route.route.reviewRule, duplicate: Boolean(res?.duplicate) };
+}
+
+/**
+ * CLI 登记成功后把 PR 写进巡检跟踪表（与巡检自登记的条目同形）。
+ * 不写的话，审阅出 CHANGES 时巡检回传循环认不出这条 run（「不是本巡检登记的 PR，不插手」），
+ * 返工永远不会被串上——2026-12-07 PR #701 实证：round 1 CHANGES 后卡死一夜。
+ */
+export function recordRegisteredPr(root, { repo, pr, branch, session = null, project = null, round = 1, at = Date.now() } = {}) {
+  if (!root || !branch || !Number.isSafeInteger(Number(pr))) return false;
+  const stateFile = path.join(root, SWEEP_STATE_FILE);
+  const state = readJson(stateFile, { prs: {}, reported: {} });
+  state.prs ||= {};
+  const key = `${repo || ''}#${branch}`;
+  if (state.prs[key]?.number === Number(pr)) return true; // 幂等：同分支同 PR 重复登记不改动
+  state.prs[key] = { number: Number(pr), repo, session, project, branch, round, at };
+  writeJsonAtomic(stateFile, state);
+  return true;
+}
+
+/** 巡检落盘前合并运行期间外部（登记 CLI）写入的条目，避免整文件覆写把别人的登记抹掉。 */
+export function mergeExternalTables(state, onDisk) {
+  if (!onDisk || typeof onDisk !== 'object') return state;
+  for (const table of ['prs', 'reported']) {
+    state[table] ||= {};
+    for (const [key, value] of Object.entries(onDisk[table] || {})) if (!(key in state[table])) state[table][key] = value;
+  }
+  return state;
 }
 
 /** 项目目录 git remote origin → owner/name；读不到返回 null。 */
@@ -228,6 +255,8 @@ export function createPrReviewSweeper({
     } catch (error) {
       result.errors.push(`巡检失败：${error.message}`);
     }
+    // 巡检跑的这一小会儿里，登记 CLI 可能已把新 PR 写进状态文件；落盘前并回来，不整文件覆写抹掉。
+    try { mergeExternalTables(state, readJson(stateFile, null)); } catch { /* 读不到就按内存态落盘 */ }
     // 状态只保留最近的条目，防止无界增长。
     for (const table of ['prs', 'reported', 'resolved', 'unrouted']) {
       const keys = Object.keys(state[table]);
