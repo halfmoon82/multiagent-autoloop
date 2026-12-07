@@ -22,3 +22,8 @@ export function originalPromptText(value) {
   }
   return text;
 }
+
+export function initialTaskTitle(value) {
+  const original = originalPromptText(value).split(/[。！？\n]/, 1)[0].replace(/\s+/g, ' ').trim();
+  return Array.from(original).slice(0, 80).join('') || '会话';
+}

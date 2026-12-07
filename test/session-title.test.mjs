@@ -37,3 +37,9 @@ test('服务端摘要、归档搜索、网页端、App 端标题都用原任务�
   assert.equal(appSummary({ prompt, messages: [] }).title, '修复登录超时');
   assert.equal(sessionTitle({ id: 's1', prompt, messages: [] }), '修复登录超时');
 });
+
+test('已固定的原任务标题优先于续跑提示和后续回复', () => {
+  const session = { id: 's1', taskTitle: '多平台通知格式', prompt: wrap('aaaa1111', '其他包装'), messages: [{ role: 'agent', text: '本轮不同回复' }] };
+  assert.equal(mobileSessionSummaries([session])[0].title, '多平台通知格式');
+  assert.equal(archiveSearchSummary(session).title, '多平台通知格式');
+});

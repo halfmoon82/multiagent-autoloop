@@ -121,14 +121,22 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     const chars = value => Array.from(clean(value));
     const names = [sourceName(consoleOrigin, target.consoleName) || '控制台', descriptor.project || '未识别', descriptor.sessionTitle || descriptor.summary || '任务'];
     const detail = chars(descriptor.pushDetail || descriptor.detail || '');
-    const budget = 30 - chars(title).length - 6 - Math.min(3, detail.length);
-    const parts = names.map(chars);
-    while (parts.reduce((sum, part) => sum + part.length, 0) > budget) {
-      const longest = parts.reduce((best, part, index) => part.length > parts[best].length ? index : best, 0);
-      parts[longest].pop();
+    const values = [...names.map(chars), detail];
+    const limits = [6, 9, 6, 3];
+    const lengths = values.map((part, index) => Math.min(part.length, [1, 3, 3, 2][index]));
+    let remaining = 30 - chars(title).length - 4 - lengths.reduce((sum, length) => sum + length, 0);
+    for (const index of [1, 2, 0, 3]) {
+      const extra = Math.min(remaining, limits[index] - lengths[index], values[index].length - lengths[index]);
+      lengths[index] += extra;
+      remaining -= extra;
     }
-    const prefix = parts.map(part => `【${part.join('')}】`).join('');
-    const body = prefix + detail.slice(0, 30 - chars(title + prefix).length).join('');
+    for (const index of [2, 0, 1, 3]) {
+      const extra = Math.min(remaining, values[index].length - lengths[index]);
+      lengths[index] += extra;
+      remaining -= extra;
+    }
+    const parts = values.map((part, index) => part.slice(0, lengths[index]).join(''));
+    const body = `【${parts[0]}】【${parts[1]}】${parts[2]}${parts[3]}`;
     // 消息分类（2026-12-01 推送全灭事故；2026-12-02 更正层级）：缺 category 的消息被华为按资讯营销类频控
     // （每设备每日 2~5 条），超额异步丢弃且 REST 仍返回 80000000，表现为「API 成功但手机收不到」。
     // 主人已获批「工作事项提醒」自分类权益，本控制台全部通知均属工作事项/流程提醒场景，统一按官方云端取值 WORK 携带。

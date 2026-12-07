@@ -849,11 +849,13 @@ test('closed sessions archive as closed and continue starts a new session with t
   await manager.close(started.id);
   const archived = await manager.listArchived();
   assert.equal(archived[0].endStatus, 'closed');
+  assert.equal(archived[0].taskTitle, '首轮调度');
 
   const fake2 = fakeAdapter();
   const manager2 = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake2.process, archiveRoot: home });
   const continued = await manager2.continueSession(started.id);
   assert.equal(continued.continuedFrom, started.id, 'the new session records where it came from');
+  assert.equal(continued.title, '首轮调度');
   await waitFor(() => fake2.requests.some(message => message.method === 'session/prompt'));
   const sentPrompt = fake2.requests.find(message => message.method === 'session/prompt');
   assert.match(sentPrompt.params.prompt[0].text, /会话续跑/);
