@@ -152,7 +152,9 @@ test('canonical identity preserves registered command/model checks and raw reque
   await f.requests.cancel(f.body.requestId);
   const repair = { ...f.body, requestId: randomUUID(), resume: f.body.requestId,
     prompt: '你上一条消息的回执读不懂（fixture）。你做过的事不要重做，也不要调用任何工具，只把最后一条消息按格式重写一遍：第一行是结论，末尾一个标记为 agent-autoloop 的代码块，里面是合法的 JSON。' };
-  assert.throws(() => f.requests.start(f.config, { ...repair, cwd: `${f.root}/` }), /receipt repair/);
+  // #707/#708 起：resume 不再要求 cwd 逐字节一致——工作区以原请求档案为准（Hub 修复/投递轮带的是规则 cwd），
+  // 身份改由启动器/命令/模型比对兜底；同一 requestId 的重放按幂等返回同一会话。
+  await f.requests.start(f.config, { ...repair, cwd: `${f.root}/` });
   await f.requests.start(f.config, repair);
   assert.equal(f.fakes.length, 2);
   await waitFor(() => f.fakes[1].requests.some(item => item.method === 'session/prompt'));

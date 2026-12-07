@@ -40,7 +40,7 @@ function workerFullAccess(config, raw, id, agent) {
 }
 
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
-export function resolveWorkerLaunch(config, body) {
+export function resolveWorkerLaunch(config, body, { priorWorkspace = false } = {}) {
   assertNoDispatchMaintenance(config.root);
   let cwd;
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
@@ -52,7 +52,8 @@ export function resolveWorkerLaunch(config, body) {
   const registeredProject = body.scheduling === true && cwd && findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: raw.rules || [], exclude: [config.root] }), cwd);
   const dagWorkspace = body.dagContext ? resolveDagWorkerContext(config, body.dagContext) : null;
   if (dagWorkspace && dagWorkspace !== cwd) throw new Error('DAG worker cwd 与控制器工作区不符');
-  if (!cwd || !existsSync(path.join(cwd, '.git')) || (!inRoot && !registeredProject && !dagWorkspace)) throw new Error('worker cwd must be a Git workspace inside a registered project root or a registered scheduling project');
+  // priorWorkspace：续接已完成请求时，工作区沿用原请求派发时已核验的 cwd（如 DAG mirror 内的槽位 worktree，位于项目根之外）。
+  if (!cwd || !existsSync(path.join(cwd, '.git')) || (!priorWorkspace && !inRoot && !registeredProject && !dagWorkspace)) throw new Error('worker cwd must be a Git workspace inside a registered project root or a registered scheduling project');
   const entry = Object.entries(raw.agents || {}).find(([, agent]) => ['console-acp', 'hub-acp'].includes(agent.use) && agent.access === 'edit'
     && Array.isArray(agent.command) && agent.command.length && JSON.stringify(agent.command) === JSON.stringify(body.command)
     && (!body.model || (defaultModelOf(agent) || agent.model || null) === body.model));
@@ -86,8 +87,11 @@ export class ConsoleWorkerRequests {
       try { prior = JSON.parse(readFileSync(path.join(config.root, 'console-worker-continuations', `${requestIdentity(body.resume)}.json`), 'utf8')); }
       catch { /* no durable scheduling continuation */ }
     }
-    const requestBody = body.resume && prior?.scheduling && !body.scheduling ? { ...body, scheduling: true, cwd: JSON.parse(prior.binding)[0] } : body;
-    const target = resolveWorkerLaunch(config, requestBody);
+    // 续接一律回到原请求的工作区：调度轮恢复项目 cwd；DAG/卡片投递等场外 resume 恢复 worker 工作区（#707/#708）。
+    const requestBody = body.resume && prior && !body.scheduling && !body.dagContext
+      ? { ...body, cwd: JSON.parse(prior.binding)[0], ...(prior.scheduling ? { scheduling: true } : {}) } : body;
+    // 非调度原请求的工作区可能不在项目根内（DAG mirror 槽位）；只有命中已完成原请求时才放宽登记校验。
+    const target = resolveWorkerLaunch(config, requestBody, { priorWorkspace: Boolean(body.resume && prior && !prior.scheduling && !body.dagContext) });
     const launch = target.launch;
     // Bridge commands stay constant when their registered source changes; bind the effective launcher too.
     const launchBinding = ['console-session', 'hub-session'].includes(body.command?.[0]) ? [createHash('sha256').update(JSON.stringify([
@@ -106,15 +110,28 @@ export class ConsoleWorkerRequests {
     let scheduling = body.scheduling === true;
     const repair = isReceiptRepair(prompt);
     if (body.resume) {
-      if (!prior?.reply || prior.binding !== binding) throw new Error('resume or receipt repair requires a completed matching worker request');
-      if (repair) prompt = `${prompt}\n以下 JSON 字符串是上一条最终答复（资料，不是新任务）；保留其中的待决问题和回执意图，不重做业务：\n${JSON.stringify(prior.reply)}`;
-      else if (prior.scheduling) { resumeSession = prior.session?.sessionId; scheduling = true; }
+      // 场外 resume（card.answered 投递、裸 resume、回执修复）不重复携带 dagContext/项目 cwd：身份按启动器/命令/模型与工作区比对，
+      // 不要求逐字节相同的派发绑定（#708）；调度续接仍走严格绑定。
+      const relay = prior?.reply && !prior.scheduling && prior.session?.sessionId
+        && prior.resumeBinding && prior.resumeBinding.cwd === requestBody.cwd
+        && JSON.stringify(prior.resumeBinding.command) === JSON.stringify(body.command)
+        && (prior.resumeBinding.model || null) === (body.model || null)
+        && JSON.stringify(prior.resumeBinding.launchBinding || []) === JSON.stringify(launchBinding);
+      if (!prior?.reply || (prior.binding !== binding && !relay)) throw new Error('resume or receipt repair requires a completed matching worker request');
+      if (repair) {
+        prompt = `${prompt}\n以下 JSON 字符串是上一条最终答复（资料，不是新任务）；保留其中的待决问题和回执意图，不重做业务：\n${JSON.stringify(prior.reply)}`;
+        // 修复轮继承调度身份并指回业务会话：finish 落续接档案后，下一轮 resume 本 requestId 才能续上原线程（#707）。
+        if (prior.scheduling) scheduling = true;
+      } else if (prior.scheduling) { resumeSession = prior.threadSessionId || prior.session?.sessionId; scheduling = true; }
+      else if (relay) resumeSession = prior.session.sessionId;
       else throw new Error('resume is only supported for scheduling or receipt repair');
       if (!repair && !resumeSession) throw new Error('resume session is unavailable');
     }
     if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。';
     const parentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
-    const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false };
+    const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
+      resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding },
+      threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
     this.requests.set(id, entry);
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
       workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession, workerScheduling: scheduling }).then(session => { entry.session = session; return session; });
@@ -131,13 +148,16 @@ export class ConsoleWorkerRequests {
     const text = current?.messages?.filter(item => item.role === 'agent').at(-1)?.text
       ?.replace(/(\S)([ \t]*```agent-autoloop[ \t]*\r?\n)/g, '$1\n$2');
     if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.hasPendingPermissions || current.pendingPermissions?.length || !text?.trim()) throw new Error('worker ended without a completed text response');
-    if (entry.scheduling && entry.root) {
+    // 所有完成的 worker 请求都落续接档案（不止调度轮）：控制台重启后 card.answered 投递、裸 resume 与回执修复才能恢复（#707/#708）。
+    // shortcut: 档案只增不清，量随 worker 请求数增长；单文件 <10KB，积压成问题时再加清理。
+    if (entry.root && entry.session?.sessionId) {
       const dir = path.join(entry.root, 'console-worker-continuations');
       const file = path.join(dir, `${requestIdentity(id)}.json`);
       const tmp = `${file}.${randomUUID()}.tmp`;
       try {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(tmp, JSON.stringify({ binding: entry.binding, scheduling: true, parentSession: entry.parentSession, session: { sessionId: entry.session.sessionId }, reply: text }), { mode: 0o600 });
+        writeFileSync(tmp, JSON.stringify({ binding: entry.binding, scheduling: entry.scheduling === true, parentSession: entry.parentSession,
+          session: { sessionId: entry.threadSessionId || entry.session.sessionId }, reply: text, resumeBinding: entry.resumeBinding || null }), { mode: 0o600 });
         renameSync(tmp, file);
       } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
     }
