@@ -5,7 +5,7 @@ const line = value => `${JSON.stringify(value)}\n`;
 
 // 最小假 ACP 适配器：首个 prompt 返回后依次下发 permissions 中的 session/request_permission，
 // 并按 id 收集控制台的裁决（outcomes[id]）。
-export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0, loadSession = false, waitForPermissions = false, sessionStartHook = false } = {}) {
+export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0, loadSession = false, waitForPermissions = false, sessionStartHook = false, sessionId = 'fake-session' } = {}) {
   const requests = [];
   const outcomes = {};
   const stdin = new PassThrough(); const stdout = new PassThrough(); const stderr = new PassThrough();
@@ -27,7 +27,7 @@ export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0,
         else initialized();
       }
       else if (message.method === 'session/new') {
-        const complete = () => respond(message, { sessionId: 'fake-session', ...(newModel ? { configOptions: [{ id: 'model', currentValue: newModel }] } : {}) });
+        const complete = () => respond(message, { sessionId, ...(newModel ? { configOptions: [{ id: 'model', currentValue: newModel }] } : {}) });
         const command = sessionStartHook && message.params._meta?.claudeCode?.options?.settings?.hooks?.SessionStart?.[0]?.hooks?.[0]?.command;
         if (command) {
           const hook = execFile('/bin/sh', ['-c', command], complete);

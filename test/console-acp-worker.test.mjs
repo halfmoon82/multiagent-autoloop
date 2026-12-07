@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createConsoleServer } from '../src/server.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeAcp, ALLOW_ONCE, waitFor } from './fake-acp.mjs';
-import { runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
+import { resolveWorkerLaunch, runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
 
 function request(server, body, { headers = {}, remoteAddress = '127.0.0.1', url = '/api/worker-sessions', method = 'POST' } = {}) {
   const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
@@ -471,7 +471,7 @@ const brokenReply = '业务已完成，等待本人确认额度\n```agent-autolo
 const fixedReply = '业务已完成，等待本人确认额度\n```agent-autoloop\n{"ask":[{"title":"确认额度","text":"需要确认可用额度","options":["允许","暂停"],"recommend":0,"about":"只继续未验收部分","key":"quota"}]}\n```';
 
 async function receiptRoundtrip(prompt = repairPrompt('不是合法的 JSON')) {
-  const f = workerFixture(index => ({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: index ? fixedReply : brokenReply } }],
+  const f = workerFixture(index => ({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: index ? fixedReply : brokenReply } }],
     permissions: [{ toolCall: { toolCallId: 'edit', kind: 'edit', locations: [{ path: path.join(f.root, 'business.mjs') }] }, options: ALLOW_ONCE },
       { toolCall: { toolCallId: 'exec', kind: 'execute', rawInput: { command: 'npm test', cwd: f.root } }, options: ALLOW_ONCE }] }));
   const output = [];
@@ -489,9 +489,11 @@ async function receiptRoundtrip(prompt = repairPrompt('不是合法的 JSON')) {
     assert.equal(sent.length, 1, 'receipt repair must not carry business branch/edit instructions');
     assert.ok(sent[0].text.includes(JSON.stringify(brokenReply)), 'repair must receive the original final reply, including asks');
     assert.equal(f.manager.list().length, 0);
-    await assert.rejects(runConsoleWorker({ ...f.turn, resume: session, prompt: 'repeat the business' }, f.client), /receipt|回执|resume/);
+    // #708 起：身份匹配（requestId + 启动器/命令/模型一致）的场外 resume 合法——card.answered 投递依赖这条路径续接原会话。
+    assert.equal(await runConsoleWorker({ ...f.turn, resume: session, prompt: 'repeat the business' }, f.client), fixedReply);
+    assert.ok(f.fakes[2].requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session'));
     await assert.rejects(runConsoleWorker({ ...f.turn, resume: randomUUID(), prompt }, f.client), /receipt|回执|resume/);
-    assert.equal(f.fakes.length, 2, 'invalid resume must not run business');
+    assert.equal(f.fakes.length, 3, '未知 resume 不得启动新业务');
     return fixedReply;
   } finally { f.manager.dispose(); }
 }
@@ -508,4 +510,84 @@ test('receipt repair matches the installed upstream contract and preserves asks 
   const { result, problem } = contract.resultFrom(contract.readMessage(reply), {});
   assert.equal(problem, undefined);
   assert.equal(result.ask[0].key, 'quota');
+});
+
+test('回执修复轮继承调度身份落续接档案，重启后裸 resume 修复轮仍续接业务会话（#707）', async () => {
+  const f = workerFixture(index => ({ sessionId: `fake-session-${index}`, loadSession: true,
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: index === 1 ? fixedReply : brokenReply } }] }));
+  const project = mkdtempSync(path.join(tmpdir(), 'console-worker-registered-'));
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const rulesFile = path.join(f.root, 'rules.json');
+  const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  rules.rules.push({ name: '项目规则', cwd: project });
+  writeFileSync(rulesFile, JSON.stringify(rules));
+  const contextFile = path.join(f.root, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project }) }] }));
+  const output = [];
+  let next;
+  try {
+    await runConsoleWorker({ ...f.turn, contextFile }, { ...f.client, emit: value => output.push(value) });
+    const first = output.at(-1).session;
+    // 生产形态的修复轮：Hub 只发 resume + 修复提示词，不带调度事件、用规则 cwd（#707）。
+    await runConsoleWorker({ ...f.turn, resume: first, prompt: repairPrompt('不是合法的 JSON') }, { ...f.client, emit: value => output.push(value) });
+    const repair = output.at(-1).session;
+    const stored = JSON.parse(readFileSync(path.join(f.root, 'console-worker-continuations', `${repair}.json`), 'utf8'));
+    assert.equal(stored.scheduling, true, '修复轮必须落调度续接档案，下一轮 resume 才能命中');
+    assert.equal(stored.session.sessionId, 'fake-session-0', '档案必须指向业务会话，而不是修复用的一次性会话');
+    // 控制台重启：内存台账清空，只能从档案恢复。
+    f.manager.dispose();
+    const fake = fakeAcp({ sessionId: 'fake-session-2', loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+    next = new SchedulingSessionManager({ cwd: f.root, archiveRoot: f.root, hubScheduling: false, spawnFn: () => fake.child });
+    const server = createConsoleServer({ root: f.root, rulesFile, projectRoots: [f.root], hubUrl: 'http://127.0.0.1:1' }, next);
+    const fetchFn = async (url, init) => {
+      const response = await request(server, init.body ? JSON.parse(init.body) : undefined, { url: new URL(url).pathname, method: init.method });
+      return { ok: response.status < 400, json: async () => response.body };
+    };
+    // 重启后的裸 resume（无新事件、规则 cwd）：从档案恢复并续接业务会话。
+    await runConsoleWorker({ ...f.turn, resume: repair, prompt: '继续' }, { ...f.client, fetchFn });
+    assert.ok(fake.requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session-0'));
+  } finally { next?.dispose(); f.manager.dispose(); }
+});
+
+test('非调度 worker 请求落续接档案，重启后场外投递 resume 续接原会话；身份不符拒绝（#708）', async () => {
+  const f = workerFixture(index => ({ sessionId: `fake-session-${index}`, loadSession: true,
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: index ? '投递完成' : '等待卡片答复' } }] }));
+  const output = [];
+  let next;
+  try {
+    await runConsoleWorker(f.turn, { ...f.client, emit: value => output.push(value) });
+    const worker = output.at(-1).session;
+    const stored = JSON.parse(readFileSync(path.join(f.root, 'console-worker-continuations', `${worker}.json`), 'utf8'));
+    assert.equal(stored.scheduling, false);
+    assert.equal(stored.session.sessionId, 'fake-session-0');
+    // 登记第二个启动器，用于验证「命令不符的 resume 必须拒绝」。
+    const rulesFile = path.join(f.root, 'rules.json');
+    const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+    rules.agents.other = { use: 'console-acp', access: 'edit', command: ['/fixture/other', '--acp'] };
+    writeFileSync(rulesFile, JSON.stringify(rules));
+    f.manager.dispose();
+    const fake = fakeAcp({ sessionId: 'fake-session-1', loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '投递完成' } }] });
+    next = new SchedulingSessionManager({ cwd: f.root, archiveRoot: f.root, hubScheduling: false, spawnFn: () => fake.child });
+    const server = createConsoleServer({ root: f.root, rulesFile, projectRoots: [f.root], hubUrl: 'http://127.0.0.1:1' }, next);
+    const fetchFn = async (url, init) => {
+      const response = await request(server, init.body ? JSON.parse(init.body) : undefined, { url: new URL(url).pathname, method: init.method });
+      return { ok: response.status < 400, json: async () => response.body };
+    };
+    // card.answered 投递形态：resume + 答复文本，不带 dagContext/scheduling，用规则 cwd。
+    await runConsoleWorker({ ...f.turn, resume: worker, prompt: '主人已答复：允许' }, { ...f.client, fetchFn });
+    assert.ok(fake.requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session-0'));
+    await assert.rejects(runConsoleWorker({ ...f.turn, command: ['/fixture/other', '--acp'], resume: worker, prompt: '借档案续到别的启动器' }, { ...f.client, fetchFn }), /requires a completed matching worker request/);
+  } finally { next?.dispose(); f.manager.dispose(); }
+});
+
+test('续接已登记 worker 时放宽工作区登记校验（DAG mirror 在项目根之外），无 resume 不放宽（#708）', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-prior-'));
+  const outside = mkdtempSync(path.join(tmpdir(), 'console-worker-mirror-'));
+  execFileSync('git', ['init', outside], { stdio: 'ignore' });
+  const command = ['/fixture/codebuddy', '--acp'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { use: 'console-acp', access: 'edit', command } }, rules: [] }));
+  const config = { root, rulesFile, projectRoots: [root] };
+  assert.throws(() => resolveWorkerLaunch(config, { cwd: outside, command }), /registered project root|Git workspace/);
+  assert.equal(resolveWorkerLaunch(config, { cwd: outside, command }, { priorWorkspace: true }).project, realpathSync.native(outside));
 });
