@@ -344,12 +344,22 @@ function validate(input, platforms) {
   if (!isTier(coordTier)) throw new PlatformModelsError('调度会话档位不合法');
   const sessions = { coord: { tier: coordTier } };
   for (const kind of SESSION_KINDS) {
+    const label = kind === 'design' ? '设计' : '普通';
     const item = input.sessions?.[kind];
     const platform = known.get(String(item?.platform ?? ''));
-    if (!platform || !platform.sessionCapable) throw new PlatformModelsError(`${kind === 'design' ? '设计' : '普通'}会话的平台必须是可开会话的可写平台（Codex / Claude Code / WorkBuddy 等）`);
-    if (!isTier(item.tier)) throw new PlatformModelsError(`${kind === 'design' ? '设计' : '普通'}会话档位不合法`);
+    if (!platform || !platform.sessionCapable) throw new PlatformModelsError(`${label}会话的平台必须是可开会话的可写平台（Codex / Claude Code / WorkBuddy 等）`);
+    if (!isTier(item.tier)) throw new PlatformModelsError(`${label}会话档位不合法`);
     if (enabled && !tiersOf[platform.id]) throw new PlatformModelsError(`${platform.name} 还没配齐三档模型`);
     sessions[kind] = { platform: platform.id, tier: item.tier };
+    // 备用平台（2026-12-06 主人定）：主平台有在途频限绕行时，新建会话自动落到备用平台。
+    const fallbackId = String(item?.fallback ?? '').trim();
+    if (fallbackId) {
+      const fallback = known.get(fallbackId);
+      if (!fallback || !fallback.sessionCapable) throw new PlatformModelsError(`${label}会话的备用平台必须是可开会话的可写平台`);
+      if (fallback.id === platform.id) throw new PlatformModelsError(`${label}会话的主平台和备用平台不能相同`);
+      if (enabled && !tiersOf[fallback.id]) throw new PlatformModelsError(`${fallback.name} 还没配齐三档模型`);
+      sessions[kind].fallback = fallback.id;
+    }
   }
   return { enabled, platforms: tiersOf, roles, sessions, fullAccessByPlatform };
 }
@@ -628,12 +638,35 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
 
 // ---- 运行时读取：设计/普通会话启动参数 ----
 // platformId 缺省 = 管理后台设置的会话平台（需开启分档）；显式传入 = 用户在新建会话时选的平台。
+// 被拦执行者 id → 平台 id：剥掉受控调度前缀（coord-acp-）与分档后缀（-tier-*）。
+const platformOfBlockedAgent = (agent) => sourceAgentId(String(agent || '')).replace(/-tier-(light|standard|heavy)$/, '');
+
+/** 有在途绕行登记的平台集合；detours.json 读不到/损坏时返回空集（故障转移是便利机制，不因此拦会话创建）。 */
+export function activeDetourPlatforms(config) {
+  let detours;
+  try { detours = readDetours(config); } catch { return new Set(); }
+  const out = new Set();
+  for (const detour of detours) {
+    if (detour?.status !== 'detoured') continue;
+    const platform = platformOfBlockedAgent(detour.blockedAgent);
+    if (platform) out.add(platform);
+  }
+  return out;
+}
+
 export async function sessionLaunch(config, kind, platformId = null, { env = process.env, fullAccessCapability = fullAccessCapabilityFor, probe = defaultProbeAsync } = {}) {
   if (!SESSION_KINDS.includes(kind)) return null;
   const saved = loadSettings(config);
   const item = saved?.sessions?.[kind];
-  const id = platformId || (saved?.enabled === true ? item?.platform : null);
+  let id = platformId || (saved?.enabled === true ? item?.platform : null);
   if (!id) return null;
+  // 频限故障转移（2026-12-06 主人定，A 方案）：仅默认选路时生效——显式传入平台是用户手选，不转移；
+  // 备用平台也被拦或没配备用则维持主平台，不臆造第三次跳转；在途会话不迁移（ACP 上下文绑平台）。
+  let quotaDetour = null;
+  if (!platformId && saved?.enabled === true && item?.fallback) {
+    const blocked = activeDetourPlatforms(config);
+    if (blocked.has(id) && !blocked.has(item.fallback)) { quotaDetour = { from: id, to: item.fallback }; id = item.fallback; }
+  }
   let raw;
   try { raw = JSON.parse(readFileSync(config.rulesFile, 'utf8')); } catch { return null; }
   const agent = raw.agents?.[id];
@@ -652,7 +685,12 @@ export async function sessionLaunch(config, kind, platformId = null, { env = pro
     finishRuntimeValidation(beginRuntimeValidation(runtimeValidation), {});
     throw new PlatformModelsError('所选平台 ACP 握手失败，未启动会话', 502);
   }
-  return { ...resolveSessionExecution(config, id, agent, { tier, model }), fullAccess };
+  const launch = { ...resolveSessionExecution(config, id, agent, { tier, model }), fullAccess };
+  if (quotaDetour) {
+    launch.quotaDetour = quotaDetour;
+    launch.label = `${launch.label}（备用平台·主平台限额绕行中）`;
+  }
+  return launch;
 }
 
 // 新建会话可选的平台清单（网页与 App 的平台选择共用）：只列可开会话的可写平台。

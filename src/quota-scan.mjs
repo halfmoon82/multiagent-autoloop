@@ -41,6 +41,16 @@ export function matchesPattern(text, patterns) {
   return patterns.some((pattern) => runner(value, pattern));
 }
 
+// ACP 平台（实测 Antigravity）会把限额拒答当正常回复返回：Hub run 记 state=done、退出码 0，
+// 拒答原文落在 summary（2026-12-06 fa6bcd5d 两轮「Individual quota reached」漏检事故）。
+// done 轮次只在 summary 开头锚定命中拒答原文时才算失败——调度回合按结论格式叙述
+// 「没事可做：额度已用尽…」这类话不得误判，否则正常轮次会烧出假绕行。
+const DONE_REFUSAL_RE = /^(?:individual\s+quota\s+reached|quota\s+reached|you(?:'ve| have) (?:reached|hit)|please upgrade your subscription|额度已用尽|配额已用尽|余额不足|too many requests|429\b|rate.?limit)/i;
+export function isRefusalSummary(summary) {
+  const head = String(summary ?? '').replace(/^[\s⚠!！*#>·-]+/u, '').slice(0, 200);
+  return DONE_REFUSAL_RE.test(head);
+}
+
 function readJson(file) {
   try { return JSON.parse(readFileSync(file, 'utf8')); }
   catch { return null; }
@@ -152,10 +162,12 @@ export function readHubRunFailures({ dbFile, window = 200, patterns = DEFAULT_PA
   // 从新到旧返回；主流程与 worker 侧同口径：同 agent+model 连续命中累计，被成功打断的清零。
   return rows.reverse().map(row => {
     const errorText = [row.error, row.summary].filter(Boolean).join('\n');
-    const quota = matchesPattern(errorText, patterns);
-    // done/nothing 的回合是成功的，不算失败——summary 里即使出现"429"也只是叙述；
+    // done 的回合通常是成功的——summary 里叙述"429/额度"不算失败；但整段回复就是平台
+    // 拒答原文（isRefusalSummary 锚定开头）时按额度失败计。nothing 永远不算。
+    const doneRefusal = row.state === 'done' && isRefusalSummary(row.summary);
+    const quota = doneRefusal || matchesPattern(errorText, patterns);
     // queued/claimed 且命中模式的按失败算（还在排队重试）。
-    const failed = !['done', 'nothing'].includes(row.state) && quota;
+    const failed = ['done', 'nothing'].includes(row.state) ? doneRefusal : quota;
     return {
       id: String(row.id), run: Number(row.id), attempt: 1, agent: String(row.agent || ''), model: '',
       kind: classifyKind(row.rule), ruleName: String(row.rule || ''),

@@ -1,17 +1,19 @@
-// 额度绕行路由政策表：按工作类型（dev/review）定主/备 Agent，可按项目 cwd 覆盖。
-// 纯配置与裁定，不读写业务文件、不碰密钥。运行目录可选放 detour-policy.json 做项目覆盖。
-// 主人定死的默认值：开发 主 workbuddy 备 claude；审阅 主 claude 备 codex-full。
+// 额度绕行路由政策表：按工作类型（dev/review/coord）定主/备 Agent，可按项目 cwd 覆盖。
+// 纯配置与裁定，不读写业务文件、不碰密钥。
+// 路线权威来源（2026-12-06 主人定）：管理后台「平台与模型」的 roles（platform-models.json），
+// loadPolicy 实时读取；detour-policy.json 的 defaults 只是保存时的冗余快照与无后台设置时的运维覆盖，
+// projects 段保留为项目级覆盖（最优先）。DEFAULT_POLICY 是早期版本的装机兜底断言，勿在新代码里依赖。
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { coordAgentId, sourceAgentId, isCoordAgent } from './session-execution.mjs';
 
 export class PolicyError extends Error {}
 
+// 装机兜底（早期版本断言，已过期）：仅在 platform-models.json 与 detour-policy.json 都没有
+// 对应路线时使用；正常部署以管理后台 roles 为准（见文件头注释）。
 export const DEFAULT_POLICY = Object.freeze({
   dev: Object.freeze({ primary: 'workbuddy', fallback: 'claude' }),
   review: Object.freeze({ primary: 'claude', fallback: 'codex-full' }),
-  // coord（调度会话/协调/诊断）：主人定的主 codex-full 备 claude——与 dev/review 方向相反，
-  // 调度会话日常主力就是 codex-full，claude 是频限绕行时的备用执行者。
   coord: Object.freeze({ primary: 'codex-full', fallback: 'claude' }),
 });
 
@@ -54,7 +56,27 @@ function validateSection(section, label) {
   return out;
 }
 
-/** 读取政策：默认表 + 运行目录可选 detour-policy.json 的 defaults/projects 覆盖。 */
+// 管理后台「平台与模型」roles：enabled 时作为权威路线实时读取。文件缺失/未启用/损坏
+// 返回 null（退回 detour-policy.json / DEFAULT_POLICY），绝不因后台设置读不到而中断侦测。
+function readConsoleRoles(config) {
+  let doc;
+  try { doc = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'), 'utf8')); }
+  catch { return null; }
+  if (doc?.enabled !== true || !doc.roles || typeof doc.roles !== 'object' || Array.isArray(doc.roles)) return null;
+  const out = {};
+  for (const kind of KINDS) {
+    const pair = doc.roles[kind];
+    if (pair && typeof pair === 'object'
+      && typeof pair.primary === 'string' && pair.primary.trim()
+      && typeof pair.fallback === 'string' && pair.fallback.trim()) {
+      out[kind] = { primary: pair.primary.trim(), fallback: pair.fallback.trim() };
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/** 读取政策：DEFAULT_POLICY（装机兜底）< detour-policy.json defaults < 管理后台 roles（权威）；
+ * projects 段是项目级覆盖，在 effectivePolicy 里按最长前缀优先于以上全部。 */
 export function loadPolicy(config) {
   const defaults = {};
   for (const kind of KINDS) defaults[kind] = { ...DEFAULT_POLICY[kind] };
@@ -74,6 +96,8 @@ export function loadPolicy(config) {
       }
     }
   }
+  const consoleRoles = readConsoleRoles(config);
+  if (consoleRoles) Object.assign(defaults, consoleRoles);
   return { defaults, projects };
 }
 
