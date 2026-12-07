@@ -414,10 +414,17 @@ export function refreshConsoleAcpPlugin(config, { env = process.env } = {}) {
   return ensureConsoleAcpPlugin(config, env);
 }
 
+// 分档路由规则由生成器拥有：名称以 ·档 结尾且恰好订阅对应 dag.<slug>.<role>.<tier> 事件类型。
+// 执行者被手工/绕行改派（裸平台、自愈别名）不影响归属——保存即按配置重建、由 reconcileDetours 重放绕行；
+// 否则手改过的规则剥离不掉，保存被「接收订阅冲突」卡死（2026-12-07 事故）。真正的外部规则（别的名字）仍报冲突。
+const TIER_EVENT_TYPE = /^dag\..+\.(?:dev|review)\.(?:light|standard|heavy)$/;
+const isOwnedTierRule = rule => GENERATED_RULE.test(rule?.name) && Array.isArray(rule?.when?.types) && rule.when.types.length === 1 && TIER_EVENT_TYPE.test(rule.when.types[0]);
+const ownedTierRule = rule => isOwnedTierRule(rule) || (parseTierAgent(rule.to) && (GENERATED_RULE.test(rule.name) || isLegacyGeneratedTierRule(rule)));
+
 export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], roleOverrides = {} } = {}) {
   const next = JSON.parse(JSON.stringify(raw));
   for (const id of Object.keys(next.agents)) if (parseTierAgent(id)) delete next.agents[id];
-  next.rules = next.rules.filter(rule => !(parseTierAgent(rule.to) && (GENERATED_RULE.test(rule.name) || isLegacyGeneratedTierRule(rule))));
+  next.rules = next.rules.filter(rule => !ownedTierRule(rule));
   const coordRules = next.rules.filter(rule => rule.when?.types?.includes('scheduling.message'));
   if (!settings.enabled) {
     for (const rule of coordRules) { const parsed = parseTierAgent(sourceAgentId(rule.to)); if (parsed) rule.to = parsed.platform; }
@@ -556,9 +563,20 @@ function reconcileDetours(detours, { raw, next, coordNames, at }) {
       const rule = next.rules.find(item => item.name === snapshot.name);
       if (!rule) continue;
       if (rule.to === detour.fallbackAgent) { updated.push({ name: rule.name, originalTo: snapshot.originalTo }); continue; } // 非再生成规则，改派仍在
-      if (rule.to !== detour.blockedAgent || !next.agents?.[detour.fallbackAgent]) continue; // 新派发不再经过被拦执行者，或替代执行者已不存在
+      if (rule.to !== detour.blockedAgent) continue; // 新派发不再经过被拦执行者
+      // 分档规则的重放目标必须同档：fallback 是裸平台/基础执行者时映射到对应分档执行者（与 resolveFallback 同一约定），
+      // 不把裸平台名写到分档规则上——否则档位模型漂移，且下次保存无法识别规则归属（2026-12-07 保存被拒事故）。
+      let target = detour.fallbackAgent;
+      const tier = GENERATED_RULE.exec(rule.name)?.[1];
+      if (tier && !parseTierAgent(target)) {
+        const plain = tierAgentId(sourceAgentId(target), tier);
+        const coord = coordAgentId(plain);
+        target = (isCoordAgent(rule.to) ? [coord, plain] : [plain, coord]).find(id => next.agents?.[id]) || null;
+        if (!target) continue; // 映射不出同档执行者（如自愈别名）：不重放，下方按「不再经过」关闭
+      }
+      if (!next.agents?.[target]) continue; // 替代执行者已不存在
       updated.push({ name: rule.name, originalTo: rule.to });
-      rule.to = detour.fallbackAgent;
+      rule.to = target;
       reapplied += 1;
     }
     if (!updated.length) { close('再生成后的规则不再经过被拦执行者'); continue; }
