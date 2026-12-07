@@ -295,7 +295,7 @@
 .sessions-back-bottom { position: absolute; right: 0.35rem; bottom: 5.5rem; z-index: 3; margin: 0; box-shadow: 0 2px 8px rgba(15,61,46,0.14); }
 
 /* 真实附件选择与预览。 */
-.sessions-attach-btn { flex: none; display: inline-flex; align-items: center; gap: 0.2rem; min-height: 2.75rem; margin: 0; padding: 0.4rem 0.55rem; border: 0; border-radius: 999px; background: transparent; color: var(--ink-soft); font-size: 0.7rem; white-space: nowrap; }
+.sessions-attach-btn, .sessions-new-attach-btn { flex: none; display: inline-flex; align-items: center; gap: 0.2rem; min-height: 2.75rem; margin: 0; padding: 0.4rem 0.55rem; border: 0; border-radius: 999px; background: transparent; color: var(--ink-soft); font-size: 0.7rem; white-space: nowrap; }
 /* 待发附件：在输入框与工具行之间自动换行，多少个都完整可见（设计稿 ② D，不横向截断） */
 .sessions-attachments { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .sessions-attachments:empty { display: none; }

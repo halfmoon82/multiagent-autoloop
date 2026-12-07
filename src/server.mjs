@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { RestartError, createRestartManager, createSystemAdapter } from './service-restart.mjs';
+import { RestartError, consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
 import { createReadStream } from 'node:fs';
 import { classifySessionRequest } from './session-classify.mjs';
 import { mkdirSync, readFileSync, readdirSync, lstatSync, realpathSync, statSync } from 'node:fs';
@@ -482,15 +482,8 @@ async function mobileDesignConfirm(config, req, res, url, device) {
   return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
 }
 // 安全重启：端口取本次请求实际进入的监听端口；本机会话直接读内存管理器，不绕 HTTP 自查。
-function serviceRestart(config, req) {
-  if (config.serviceRestart !== undefined) return config.serviceRestart;
-  if (!config.root || !config.hubUrl) return null;
-  const adapter = createSystemAdapter({ root: config.root, config, consolePort: req.socket.localPort, readSessions: () => config.schedulingSessions.list() });
-  config.serviceRestart = adapter ? createRestartManager({ root: config.root, preflight: adapter.preflight, handoff: adapter.handoff }) : null;
-  return config.serviceRestart;
-}
-// 浏览器只看阶段与脱敏原因；进程号、监管单元、目录与接管证据留在私有记录里。
-const publicRestart = record => record && Object.fromEntries(['operationId', 'target', 'phase', 'stage', 'attempt', 'reason', 'detail', 'blocked', 'createdAt', 'finishedAt'].filter(key => record[key] !== undefined).map(key => [key, record[key]]));
+const serviceRestart = consoleRestartManager;
+const publicRestart = publicRestartRecord;
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
     const state = await hubRequest(config, '/v1/state');
@@ -810,7 +803,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/admin/service-restart') {
     const restart = serviceRestart(config, req);
     if (!restart) throw new RequestError(501, '当前平台不支持安全重启（仅 macOS launchd / Linux 用户 systemd）');
-    const record = await restart.start({ target: String(body.target ?? ''), requestId: String(body.requestId ?? '') });
+    const record = await restart.start({ target: String(body.target ?? ''), requestId: String(body.requestId ?? ''), force: body.force === true });
     return jsonResponse(res, record.phase === 'blocked' ? 409 : 202, publicRestart(record));
   }
   if (req.method === 'POST' && url.pathname === '/api/rules') return jsonResponse(res, 201, await saveRule(config, body, null));

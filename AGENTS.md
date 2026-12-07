@@ -46,7 +46,7 @@
 | `src/dag-mirror.mjs` | 控制器 owned mirror、可信 remote/base 快照与 remote URL 校验 | worker 可写项目 ref/config、任意 ext transport |
 | `src/design-verify.mjs` | 从精确 commit 建临时只读 worktree、校验 verifier sha256，在净化子进程执行并用专用 fd+nonce 回传有上限结果 | PRD 语义、执行授权、任意 shell 命令、控制器进程内导入项目代码 |
 | `src/design-publish.mjs` | product-spec 与设计摘要确认后在目标项目 `docs/<planId>` 分支提交 PRD、设计包并创建 PR（授权快照、幂等、临时 worktree） | HTTP 路由、merge、deploy/release、凭据 |
-| `src/service-restart.mjs` | 控制台 / Hub 安全重启内核：操作互斥与幂等、维护锁、两源空闲门禁、用户 launchd/systemd 身份绑定、独立执行者交接与脱离证明、kickstart/restart、新进程身份 + 健康验证与有界恢复 | 版本切换与 plist/单元改写、bootout 目标服务、强制跳过空闲、worker 单独重启 |
+| `src/service-restart.mjs` | 控制台 / Hub 安全重启内核：操作互斥与幂等、维护锁、两源空闲门禁、显式 `force` 强制重启（跳过空闲门禁、中断清单写入操作记录，2026-12-07 主人授权）、用户 launchd/systemd 身份绑定、独立执行者交接与脱离证明、kickstart/restart、新进程身份 + 健康验证与有界恢复 | 版本切换与 plist/单元改写、bootout 目标服务、worker 单独重启 |
 | `src/review-claim.mjs` | PR 审阅占位（PR 评论记录、服务器时间判先后、持有者校验与按审过提交合并） | 审阅结论判定、PR 创建、分级口径 |
 | `src/server.mjs` | 本机 HTTP API、静态资源、安全校验和路由允许列表 | 调度业务状态存储 |
 | `public/` | 状态展示、表单和交互 | 密钥、直接 Hub 访问、业务文件写入 |

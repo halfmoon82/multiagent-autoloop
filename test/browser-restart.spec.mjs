@@ -50,15 +50,27 @@ try {
   await page.waitForTimeout(200);
   assert.equal(script.posts.length, 0);
 
-  // 阻塞：显示具体原因，服务未停止。
-  script.post = [409, { operationId: null, target: 'hub', phase: 'blocked', reason: 'Hub 有 1 个 run 正在执行或排队' }];
+  // 阻塞 → 强制重启逃生口（2026-12-07 主人授权）：列出将被中断的工作；取消不再发请求。
+  script.post = [409, { operationId: null, target: 'hub', phase: 'blocked', reason: 'Hub 有 1 个 run 正在执行或排队', blockers: ['Hub run #30759（claimed）'] }];
   await page.click('#restart-hub');
   assert.match(await page.textContent('#restart-dialog-body'), /控制台不会重启.*worker/);
   await page.click('#restart-dialog-confirm');
-  await page.waitForFunction(() => document.getElementById('restart-status').textContent.includes('暂不能重启'));
-  assert.match(await page.textContent('#restart-status'), /1 个 run.*服务未停止/);
-  // 回归：状态框沿用 .update-result（默认 display:none），结果写进去也必须看得见。
-  assert.equal(await page.evaluate(() => getComputedStyle(document.getElementById('restart-status')).display), 'block');
+  await page.waitForFunction(() => document.getElementById('restart-dialog-title').textContent.includes('强制重启'));
+  assert.match(await page.textContent('#restart-dialog-body'), /跳过空闲检查立即重启.*不会自动恢复：Hub run #30759（claimed）/);
+  assert.equal(await page.textContent('#restart-dialog-confirm'), '强制重启');
+  await page.click('#restart-dialog-cancel');
+  await page.waitForTimeout(200);
+  assert.equal(script.posts.length, 1, '取消强制不发请求');
+  // 强制重启：同样先被门禁拦下，确认强制后带 force 重发并被受理。
+  await page.click('#restart-hub');
+  await page.click('#restart-dialog-confirm');
+  await page.waitForFunction(() => document.getElementById('restart-dialog-title').textContent.includes('强制重启'));
+  script.post = [202, { operationId: 'op-force', target: 'hub', phase: 'accepted' }];
+  script.reads = [{ operationId: 'op-force', target: 'hub', phase: 'succeeded', detail: 'Hub 连接正常' }];
+  await page.click('#restart-dialog-confirm');
+  await page.waitForFunction(() => document.getElementById('restart-status').textContent.includes('重启完成'));
+  assert.equal(script.posts.at(-1).force, true, '确认后带 force 重发');
+  assert.equal(script.posts.at(-1).target, 'hub');
   assert.deepEqual(Object.keys(script.posts[0]).sort(), ['requestId', 'target']);
   assert.equal(script.posts[0].target, 'hub');
 

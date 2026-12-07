@@ -81,7 +81,7 @@ async function recoverStale(root, now = Date.now()) {
 }
 
 export function createRestartManager({ root, preflight, handoff }) {
-  async function start({ target, requestId }) {
+  async function start({ target, requestId, force = false }) {
     if (!TARGETS.includes(target) || typeof requestId !== 'string' || !REQUEST_ID.test(requestId)) throw new RestartError(400, '重启请求无效：目标只能是 console 或 hub');
     if (typeof preflight !== 'function' || typeof handoff !== 'function') throw new RestartError(503, '重启通道不可用');
     await mkdir(restartDir(root), { recursive: true, mode: 0o700 });
@@ -104,9 +104,11 @@ export function createRestartManager({ root, preflight, handoff }) {
     try {
       await writeJson(path.join(lockDir(root), 'owner.json'), { operationId, createdAt: Date.now() });
       // 先上维护门、后查空闲：检查与交接之间不会有控制台侧新派发；执行者停服前还会再查一次。
-      const check = await preflight(target);
-      if (!check?.ok) return { operationId: null, target, phase: 'blocked', reason: clip(check?.reason || '无法确认安全状态') };
-      const record = { operationId, requestId, target, phase: 'handoff', createdAt: new Date().toISOString(), identity: check.identity };
+      // force（2026-12-07 主人授权）：跳过空闲门禁，把将被中断的会话/run 清单写进记录供审计与界面确认。
+      const check = await preflight(target, { force });
+      if (!check?.ok) return { operationId: null, target, phase: 'blocked', reason: clip(check?.reason || '无法确认安全状态'), blockers: (check?.items || []).slice(0, 5) };
+      const record = { operationId, requestId, target, phase: 'handoff', createdAt: new Date().toISOString(), identity: check.identity,
+        ...(force ? { force: true, interrupted: (check?.interrupted || []).slice(0, 10) } : {}) };
       await writeJson(recordFile(root, operationId), record);
       await writeJson(pointerFile(root, requestId), { operationId, target });
       handoffStarted = true;
@@ -137,6 +139,17 @@ export function createRestartManager({ root, preflight, handoff }) {
   return { start, status, active, byRequest };
 }
 
+// 控制台单例工厂：网页 /api/admin/service-restart 与移动端 /api/mobile/service-restart 共用同一管理器与端口口径。
+export function consoleRestartManager(config, req) {
+  if (config.serviceRestart !== undefined) return config.serviceRestart;
+  if (!config.root || !config.hubUrl) return null;
+  const adapter = createSystemAdapter({ root: config.root, config, consolePort: req.socket.localPort, readSessions: () => config.schedulingSessions.list() });
+  config.serviceRestart = adapter ? createRestartManager({ root: config.root, preflight: adapter.preflight, handoff: adapter.handoff }) : null;
+  return config.serviceRestart;
+}
+// 浏览器/手机只看阶段与脱敏原因；进程号、监管单元、目录与接管证据留在私有记录里。
+export const publicRestartRecord = record => record && Object.fromEntries(['operationId', 'target', 'phase', 'stage', 'attempt', 'reason', 'detail', 'blocked', 'blockers', 'force', 'interrupted', 'createdAt', 'finishedAt'].filter(key => record[key] !== undefined).map(key => [key, record[key]]));
+
 // 执行者：在独立监管任务里跑完「认领 → 证明脱离 → 复查空闲 → 重启 → 验证 → 有界恢复」。
 export async function runRestart({ root, operationId, deps }) {
   const record = await readRecord(root, operationId);
@@ -154,7 +167,7 @@ export async function runRestart({ root, operationId, deps }) {
     await updateRecord(root, operationId, { phase: 'accepted', executorPid: process.pid, evidence: clip(evidence.detail) });
     // 给发起请求留出返回「已受理」的时间：控制台重启时自己的 HTTP 响应也会被切断。
     await sleep(deps.graceMs ?? 1500);
-    const check = await deps.preflight(record.target);
+    const check = await deps.preflight(record.target, { force: record.force === true });
     if (!check?.ok) return finish('failed', { stage: 'checking', blocked: true, reason: clip(`停止前复查未通过，服务未停止：${check?.reason}`) });
     const { pid, unit } = check.identity || {};
     if (pid !== record.identity?.pid || unit !== record.identity?.unit) return finish('failed', { stage: 'checking', reason: '目标进程或监管单元在交接期间发生变化，服务未停止' });
@@ -180,22 +193,24 @@ const terminalRun = new Set(['done', 'completed', 'succeeded', 'nothing', 'faile
 const idleSession = new Set(['idle', 'error', 'closed']);
 const busySession = new Set(['running', 'initializing', 'closing']);
 export function judgeHub(state) {
-  if (!state || typeof state !== 'object' || !Array.isArray(state.runs)) return { idle: false, reason: 'Hub 状态读不到 run 列表' };
-  const busy = state.runs.filter(run => busyRun.has(run?.state)).length;
-  if (busy) return { idle: false, reason: `Hub 有 ${busy} 个 run 正在执行或排队` };
-  const unknown = state.runs.filter(run => !terminalRun.has(run?.state)).length;
-  return unknown ? { idle: false, reason: `Hub 有 ${unknown} 个 run 状态未确认终结` } : { idle: true };
+  if (!state || typeof state !== 'object' || !Array.isArray(state.runs)) return { idle: false, reason: 'Hub 状态读不到 run 列表', items: ['Hub 状态读不到（进程可能已挂死）'] };
+  const busyRuns = state.runs.filter(run => busyRun.has(run?.state));
+  if (busyRuns.length) return { idle: false, reason: `Hub 有 ${busyRuns.length} 个 run 正在执行或排队`,
+    items: busyRuns.slice(0, 5).map(run => `Hub run #${run.id ?? '?'}（${run.state}）`) };
+  const unknown = state.runs.filter(run => !terminalRun.has(run?.state));
+  return unknown.length ? { idle: false, reason: `Hub 有 ${unknown.length} 个 run 状态未确认终结`, items: unknown.slice(0, 5).map(run => `Hub run #${run.id ?? '?'}（状态未确认）`) } : { idle: true };
 }
 export function judgeSessions(list) {
-  if (!Array.isArray(list)) return { idle: false, reason: '本机会话列表读不到' };
-  let busy = 0; let unknown = 0;
+  if (!Array.isArray(list)) return { idle: false, reason: '本机会话列表读不到', items: ['本机会话列表读不到'] };
+  const busy = []; let unknown = 0;
   for (const s of list) {
     if (!s || typeof s !== 'object') unknown++;
-    else if (busySession.has(s.status) || (Array.isArray(s.pendingPermissions) && s.pendingPermissions.length) || s.queuedCount > 0) busy++;
+    else if (busySession.has(s.status) || (Array.isArray(s.pendingPermissions) && s.pendingPermissions.length) || s.queuedCount > 0) busy.push(s);
     else if (!idleSession.has(s.status)) unknown++;
   }
-  if (busy) return { idle: false, reason: `本机有 ${busy} 个会话正在执行或有待处理消息` };
-  return unknown ? { idle: false, reason: `本机有 ${unknown} 个会话状态未知` } : { idle: true };
+  if (busy.length) return { idle: false, reason: `本机有 ${busy.length} 个会话正在执行或有待处理消息`,
+    items: busy.slice(0, 5).map(s => `会话「${String(s.prompt || s.project || s.id || '').slice(0, 30)}」（${s.status}）`) };
+  return unknown ? { idle: false, reason: `本机有 ${unknown} 个会话状态未知`, items: [`${unknown} 个会话状态未知`] } : { idle: true };
 }
 
 // —— 系统适配 ——
@@ -281,13 +296,17 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     const response = await fetchImpl(`http://127.0.0.1:${ports.console}/api/scheduling-sessions`, { signal: AbortSignal.timeout(10000) }).catch(() => null);
     return judgeSessions(response?.ok ? await response.json().catch(() => null) : null);
   }
-  async function preflight(target) {
+  async function preflight(target, { force = false } = {}) {
     const found = await identify(target);
     if (!found.ok) return found;
     const hub = judgeHub(await hubRequest(config, '/v1/state', { cacheMs: 0 }).catch(() => null));
     const sessions = await sessionsIdle();
-    const blocker = [hub, sessions].find(item => !item.idle);
-    return blocker ? { ok: false, reason: blocker.reason } : found;
+    const blockers = [hub, sessions].filter(item => !item.idle);
+    if (!blockers.length) return found;
+    // force：空闲门禁整体跳过（含 Hub 挂死读不到状态），把将被中断的清单交回记录与界面。
+    if (force) return { ...found, interrupted: blockers.flatMap(item => item.items || [item.reason]) };
+    const blocker = blockers[0];
+    return { ok: false, reason: blocker.reason, items: blocker.items || [] };
   }
   const label = record => `com.agent-autoloop.restart.${record.operationId.slice(0, 8)}`;
   async function handoff(record, { waitMs = 20000 } = {}) {

@@ -335,3 +335,57 @@ test('the detached executor completes the restart after the host and its group a
   assert.equal(await fetch(`http://127.0.0.1:${port}/`).then(r => r.ok), true);
   assert.equal(existsSync(path.join(restartDir(root), 'active')), false);
 });
+
+// —— 强制重启（2026-12-07 主人授权）：force 跳过空闲门禁，中断清单写入记录 ——
+test('force 重启跳过空闲门禁：preflight 收到 force、记录带中断清单；非 force 照旧被拦', async t => {
+  const root = tempRoot(t);
+  const seen = [];
+  const preflight = async (target, { force } = {}) => {
+    seen.push(force);
+    if (!force) return { ok: false, reason: '本机有 1 个会话正在执行或有待处理消息', items: ['会话「修 bug」（running）'] };
+    return { ok: true, identity: { pid: 1, unit: 'u' }, interrupted: ['会话「修 bug」（running）'] };
+  };
+  const manager = createRestartManager({ root, preflight, handoff: async () => {} });
+  const blocked = await manager.start({ target: 'console', requestId: crypto.randomUUID() });
+  assert.equal(blocked.phase, 'blocked');
+  assert.deepEqual(blocked.blockers, ['会话「修 bug」（running）'], '阻止时带出具体忙碌项');
+  const forced = await manager.start({ target: 'console', requestId: crypto.randomUUID(), force: true });
+  assert.equal(forced.phase, 'handoff');
+  assert.equal(forced.force, true);
+  assert.deepEqual(forced.interrupted, ['会话「修 bug」（running）'], '中断清单写入操作记录');
+  assert.deepEqual(seen, [false, true], 'force 原样传给 preflight');
+});
+
+test('执行者停止前复查沿用记录的 force：强制操作复查不被空闲门禁拦回', async t => {
+  const root = tempRoot(t);
+  const operationId = crypto.randomUUID();
+  const { writeFile: wf, mkdir: mk } = await import('node:fs/promises');
+  await mk(path.join(root, 'service-restart', 'active'), { recursive: true }); // 执行者 claim 需要遗留锁目录在
+  await wf(path.join(root, 'service-restart', `${operationId}.json`), JSON.stringify({
+    operationId, requestId: crypto.randomUUID(), target: 'console', phase: 'handoff',
+    createdAt: new Date().toISOString(), identity: { pid: 1, unit: 'u' }, force: true, interrupted: ['x'],
+  }));
+  const seen = [];
+  let restarts = 0;
+  await runRestart({ root, operationId, deps: {
+    escapeEvidence: async () => ({ ok: true, detail: 'd' }),
+    preflight: async (target, { force } = {}) => { seen.push(force); return { ok: true, identity: { pid: 1, unit: 'u' } }; },
+    restart: async () => { restarts++; },
+    verify: async () => ({ ok: true, pid: 2, detail: 'healthy' }),
+    graceMs: 0,
+  } });
+  assert.deepEqual(seen, [true], '复查带上记录里的 force');
+  assert.equal(restarts, 1);
+});
+
+test('judge* 给出具体忙碌项：run 编号与会话标题进入 items', () => {
+  const hub = judgeHub({ runs: [{ id: 30759, state: 'claimed' }, { id: 30760, state: 'queued' }] });
+  assert.equal(hub.idle, false);
+  assert.deepEqual(hub.items, ['Hub run #30759（claimed）', 'Hub run #30760（queued）']);
+  const dead = judgeHub(null);
+  assert.equal(dead.idle, false);
+  assert.ok(dead.items[0].includes('挂死'), 'Hub 读不到状态时明示可能挂死（强制重启主场景）');
+  const sessions = judgeSessions([{ status: 'running', prompt: '修复登录页样式', id: 's1' }, { status: 'idle' }]);
+  assert.equal(sessions.idle, false);
+  assert.ok(sessions.items[0].includes('修复登录页样式'));
+});
