@@ -343,3 +343,19 @@ test('markCardAnswered：回答成功后本地把卡片标为已答，重建待�
   const group = cardsToQuestionGroup(markCardAnswered(cards, 8, { choice: 0 }), { sessionId: 's1' });
   assert.deepEqual(group.questions.map(q => q.id), ['9']);
 });
+
+// ---------------------------------------------------------------------------
+// RED 14（2026-12-07 真机回归：tjfund-ledger-scan 运行失败 notice 串进别的会话）：
+// 无 lane 且无 project 的全局通告卡（run:failing 类）不属于任何会话，只留待办页。
+// ---------------------------------------------------------------------------
+test('cardsForSession：无 lane 且无 project 的全局通告卡不进任何会话', () => {
+  const cards = [
+    { id: 20, kind: 'notice', state: 'open', title: 'tjfund-ledger-scan', rule: 'tjfund-ledger-scan' },
+    { id: 21, kind: 'notice', state: 'open', title: '规则写错', rule: 'some-rule' },
+    { id: 22, kind: 'ask', state: 'open', title: '项目公共决策', project: '/work/p' },
+  ];
+  const sessionA = { id: 'sess-a', project: '/work/p', hubSubject: 'scheduling:sess-a' };
+  const sessionNoProject = { id: 'sess-x', project: '' };
+  assert.deepEqual(cardsForSession(cards, sessionA).map(card => card.id), [22], '全局通告卡（无 lane 无 project）不属于任何会话');
+  assert.deepEqual(cardsForSession(cards, sessionNoProject).map(card => card.id), [], '无项目会话也不收养全局通告卡');
+});
