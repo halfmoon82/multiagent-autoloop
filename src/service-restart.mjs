@@ -265,11 +265,9 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     if (!pid) return { ok: false, reason: '目标没有在监听；若是监管任务被卸载，请按运行时 runbook 重新登记，不在这里猜测' };
     const found = await unitOf(pid);
     if (!found) return { ok: false, reason: `未找到唯一的${kind === 'launchd' ? '用户 LaunchAgent' : '用户 systemd 服务'}监管该进程（自定义或未支持的监管）` };
-    if (target === 'hub') {
-      const pids = await unitPids(found);
-      const upPid = Number(readFileSafe(path.join(root, 'up.pid'))?.trim());
-      if (pids.length !== 1 || pids.includes(upPid)) return { ok: false, reason: 'Hub 与 worker 在同一监管单元内，无法确认 worker 不受影响，已阻止' };
-    }
+    // Hub 与 worker 同进程（标准 `agent-autoloop up`）时随 Hub 一起重启，由两源空闲门禁保证 worker 手上无活（2026-12-07 主人定）；
+    // 单元内另有子进程时无法确认它们不是在途工作，仍阻止。
+    if (target === 'hub' && (await unitPids(found)).length !== 1) return { ok: false, reason: 'Hub 监管单元内还有其他进程（可能是在途 worker），无法确认不受影响，已阻止' };
     return { ok: true, identity: { target, kind, pid, unit: found.unit, cwd: await processCwd(pid) } };
   }
   async function sessionsIdle() {
