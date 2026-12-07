@@ -61,7 +61,7 @@ export function previewLines(data, draft) {
   return [
     `小节点开发 → ${pick(dev.primary, 'light')}　|　${name(dev.primary)} 被频限时 → ${pick(dev.fallback, 'light')}`,
     `普通审阅 → ${pick(review.primary, 'standard')}　|　资金/数据/安全节点审阅 → ${pick(review.primary, 'heavy')}`,
-    `调度会话 → ${pick(coord.primary, draft.sessions.coord.tier)}　|　新建设计会话 → ${pick(draft.sessions.design.platform, draft.sessions.design.tier)}　|　新建普通会话 → ${pick(draft.sessions.normal.platform, draft.sessions.normal.tier)}`,
+    `调度会话 → ${pick(coord.primary, draft.sessions.coord.tier)}　|　新建设计会话 → ${pick(draft.sessions.design.platform, draft.sessions.design.tier)}${draft.sessions.design.fallback ? `（限额时 → ${name(draft.sessions.design.fallback)}）` : ''}　|　新建普通会话 → ${pick(draft.sessions.normal.platform, draft.sessions.normal.tier)}${draft.sessions.normal.fallback ? `（限额时 → ${name(draft.sessions.normal.fallback)}）` : ''}`,
   ];
 }
 
@@ -215,7 +215,14 @@ export function initAdmin({ api, toast }) {
         const disabled = new Set(data.platforms.filter(p => assignmentReason(p, row.key, draft)).map(p => p.id));
         const cell = el('td'); cell.append(select(sessionOptions, draft.sessions[row.key].platform, { label: `${row.title}平台`, disabledValues: disabled, onChange: v => change(d => { d.sessions[row.key].platform = v; }) }));
         markCell(cell, `sessions.${row.key}.platform`, platformName);
-        tr.append(cell, el('td', 'dim', '不适用：会话中途不换平台'));
+        // 备用平台（2026-12-06 主人定）：主平台有在途频限绕行时新建会话自动落备用并标注；在途会话不迁移。
+        const fallbackOptions = [['', '不设备用'], ...sessionOptions];
+        const fallbackDisabled = new Set([draft.sessions[row.key].platform, ...disabled]);
+        const fallbackCell = el('td');
+        fallbackCell.append(select(fallbackOptions, draft.sessions[row.key].fallback || '', { label: `${row.title}备用平台`, disabledValues: fallbackDisabled, onChange: v => change(d => { if (v) d.sessions[row.key].fallback = v; else delete d.sessions[row.key].fallback; }) }));
+        fallbackCell.append(el('small', 'dim', '限额时新建会话自动切，在途会话不换'));
+        markCell(fallbackCell, `sessions.${row.key}.fallback`, platformName);
+        tr.append(cell, fallbackCell);
       } else {
         for (const side of ['primary', 'fallback']) {
           const roleOptions = data.platforms.map(p => { const reason = assignmentReason(p, row.key, draft); return [p.id, reason ? `${p.name}（${reason}）` : p.name]; });
@@ -235,7 +242,7 @@ export function initAdmin({ api, toast }) {
       tr.append(tierCell); body.append(tr);
     }
     table.append(body); labelColumns(table); panel.append(table);
-    panel.append(el('p', 'subtle admin-foot', '会话类改动只影响之后新建的会话，已打开的会话保持原平台和模型。新建会话时也可以临时改选平台。Codex 带只读/工作区写沙箱；Claude Code、WorkBuddy 没有沙箱，靠控制台权限矩阵把越权操作转成会话内决策卡，由您决定。'));
+    panel.append(el('p', 'subtle admin-foot', '会话类改动只影响之后新建的会话，已打开的会话保持原平台和模型；主平台有在途频限绕行登记时，新建会话自动落到备用平台并在会话卡片标注（在途会话不迁移）。新建会话时也可以临时改选平台。Codex 带只读/工作区写沙箱；Claude Code、WorkBuddy 没有沙箱，靠控制台权限矩阵把越权操作转成会话内决策卡，由您决定。'));
     return panel;
   }
 
