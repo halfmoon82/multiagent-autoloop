@@ -255,9 +255,12 @@ export function findDagWaitingNeedsReview(runs, { now = Date.now(), thresholdMs 
       if (node.waiting?.needsReview !== true) continue;
       const since = Number.isFinite(node.waiting?.at) ? node.waiting.at : null;
       if (!Number.isFinite(since) || now - since < thresholdMs) continue;
+      const farFuture = Number.isFinite(node.waiting?.dueAtMs) && node.waiting.dueAtMs > now;
       stalled.push({ runId: run.runId, planId: run.planId, project: run.project, nodeId, state: 'waiting',
         since, count: 1, waitingReview: true,
-        error: `等待报告的到期时间 ${node.waiting?.dueAt || '未知'} 在回执落地时已过去，阻塞条件需要重新核实（PR 是否已合并、外部窗口是否已到）` });
+        error: farFuture
+          ? `等待报告的到期时间 ${node.waiting?.dueAt || '未知'} 距今超过 4 小时（远期停靠），等待理由需要核实（是否真为可核验外部等待，还是 worker 自助动作误报）`
+          : `等待报告的到期时间 ${node.waiting?.dueAt || '未知'} 在回执落地时已过去，阻塞条件需要重新核实（PR 是否已合并、外部窗口是否已到）` });
     }
   }
   return stalled;
@@ -327,7 +330,7 @@ export function buildStallEvent(stall, now = Date.now()) {
       : stall.claimedStall
         ? `自 ${new Date(stall.since).toISOString()} 起 worker 已接单（claimed）超过 ${minutes} 分钟未回执，控制器不会自动重试。`
         : stall.waitingReview
-          ? `节点停在 waiting 已约 ${minutes} 分钟，且回执报告的到期时间在落地时就已经过去——阻塞条件可能已解除，控制器只会按冷却重试、不会自己判断。`
+          ? `节点停在 waiting 已约 ${minutes} 分钟，回执报告的到期时间已过去或距今超过 4 小时（远期停靠）——阻塞条件可能已解除或等待理由不成立，控制器不会自己判断。`
           : stall.waitingDormant
             ? `自 ${new Date(stall.since).toISOString()} 起节点停靠在 waiting 且无自动复活计划（约 ${minutes} 分钟），控制器不会自动重派。`
             : `自 ${new Date(stall.since).toISOString()} 起同一错误已连续出现 ${stall.count} 次（约 ${minutes} 分钟），控制器每轮自动重试但没有进展。`,
