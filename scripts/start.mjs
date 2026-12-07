@@ -5,6 +5,7 @@ import { createChainCloseoutSweeper } from '../src/chain-closeout.mjs';
 import { readRuleOptions } from '../src/rules.mjs';
 import { startDagControllers } from '../src/dag-runtime.mjs';
 import { createDagStallSweeper } from '../src/dag-stall.mjs';
+import { createCardCloseoutSweeper } from '../src/card-closeout.mjs';
 import { assertNoRuntimeMaintenance } from '../src/runtime-maintenance.mjs';
 const config = loadConsoleConfig();
 assertNoRuntimeMaintenance(config.root);
@@ -18,7 +19,9 @@ const closeout = process.env.AUTOLOOP_CLOSEOUT === '0' ? null : createChainClose
 let dagControllers = null;
 // DAG 卡住巡检（无模型）：节点同一错误持续 10 分钟即唤醒调度会话；AUTOLOOP_DAG_STALL=0 可关闭。
 const dagStall = process.env.AUTOLOOP_DAG === '0' || process.env.AUTOLOOP_DAG_STALL === '0' ? null : createDagStallSweeper({ config });
-const stopNotifier = () => { notifier?.stop(); closeout?.stop(); dagControllers?.stop(); dagStall?.stop(); };
+// 孤儿 decided 卡收口巡检（无模型）：投递终结/场外交接后卡片不无限期滞留；AUTOLOOP_CARD_CLOSEOUT=0 可关闭。
+const cardCloseout = process.env.AUTOLOOP_CARD_CLOSEOUT === '0' ? null : createCardCloseoutSweeper({ config });
+const stopNotifier = () => { notifier?.stop(); closeout?.stop(); dagControllers?.stop(); dagStall?.stop(); cardCloseout?.stop(); };
 server.on('close', stopNotifier);
 server.on('error', error => { console.error(`控制台启动失败：${error.message}`); stopNotifier(); process.exitCode = 1; });
 server.listen(config.port, config.host, () => {
@@ -27,6 +30,7 @@ server.listen(config.port, config.host, () => {
   server.restoreSchedulingSessions();
   if (process.env.AUTOLOOP_DAG !== '0') dagControllers = startDagControllers({ config });
   dagStall?.start();
+  cardCloseout?.start();
   console.log(`Autoloop 控制台：http://${config.host}:${server.address().port}`);
   console.log(`连接中台：${config.hubUrl}`);
   console.log('仅本机可访问；按 Ctrl+C 停止。');

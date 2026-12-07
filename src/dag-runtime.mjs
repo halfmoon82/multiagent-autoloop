@@ -157,7 +157,12 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
   const publisher = createPublisher({ store, rootRunId: rootRun.runId, rt, gh: adapter, runTests, verifyDesign, baseRef: `refs/heads/${rootRun.baseBranch}`, readToken });
   const hub = createHubAdapter({ config, request, project: rootRun.project });
   const baseRef = rootRun.baseBranch ? `refs/heads/${rootRun.baseBranch}` : 'origin/main';
-  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }) });
+  // 节点关联卡片结案通道（#713）：只读 /v1/state 卡片列表 + 按 id 结案，失败由控制器兜底不阻断 DAG。
+  const cards = {
+    list: async () => (await request(config, '/v1/state'))?.cards || [],
+    resolve: (id, reason) => request(config, `/v1/cards/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: { reason } }),
+  };
+  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards });
 }
 
 // 启动接线：发现全部未终结 DAG，逐个恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
