@@ -864,6 +864,47 @@ test('closed sessions archive as closed and continue starts a new session with t
   await manager2.close(continued.id);
 });
 
+test('long task intent survives creation, later replies, archive and continuation into a push', async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { buildSessionReplyNotification } = await import('../mobile/src/features/notifications/index.mjs');
+  const { createPushDispatcher } = await import('../src/push-dispatch.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'sess-title-push-'));
+  const fake = fakeAdapter();
+  const options = { hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', archiveRoot: home };
+  const manager = new SchedulingSessionManager({ ...options, spawnFn: () => fake.process });
+  const prompt = '请先仔细看看当前项目里面已有的实现方式和相关文档，然后帮我修复手机通知标题被截断后无法辨认原任务的问题';
+  const started = await manager.start({ prompt, project: fixtureProject('owner-alpha/demo') });
+  await waitFor(() => manager.list()[0].status === 'idle');
+  await manager.send(started.id, '接下来只检查登录页面');
+  await waitFor(() => manager.list()[0].status === 'idle');
+  await manager.close(started.id);
+  assert.equal((await manager.listArchived())[0].taskTitle, '修复手机通知标题被截断');
+
+  const resumed = new SchedulingSessionManager({ ...options, spawnFn: () => fakeAdapter().process });
+  const continued = await resumed.continueSession(started.id);
+  try {
+    await waitFor(() => resumed.list()[0].status === 'idle');
+    assert.equal(continued.title, '修复手机通知标题被截断');
+    const descriptor = buildSessionReplyNotification({ ...resumed.list()[0], project: '/p/multiagent-autoloop', messages: [{ role: 'agent', text: '已完成修复和测试', at: '2026-12-07T00:00:00Z' }] });
+    const sent = [];
+    const dispatcher = createPushDispatcher({
+      consoleName: '公司', huawei: { clientId: 'test', clientSecret: 'test', appId: 'test', tokenUrl: 'https://oauth.fake', apiBase: 'https://push.fake' },
+      listTargets: () => [{ id: 'device', pushToken: 'fake-token', origin: 'https://console.example' }],
+      fetchImpl: async (url, init) => {
+        if (url === 'https://oauth.fake') return { status: 200, json: async () => ({ access_token: 'fake-access', expires_in: 3600 }) };
+        sent.push(JSON.parse(init.body).message.notification);
+        return { status: 200, json: async () => ({ code: '80000000' }) };
+      },
+    });
+    assert.deepEqual(await dispatcher.dispatch(descriptor), ['device']);
+    assert.match(sent[0].body, /修复手机通知/);
+    assert.doesNotMatch(sent[0].body, /请先|登录/);
+    assert.ok([...sent[0].title + sent[0].body].length <= 30);
+  } finally { await resumed.close(continued.id); }
+});
+
 test('continueSession rejects unknown archives', async () => {
   const { mkdtempSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
