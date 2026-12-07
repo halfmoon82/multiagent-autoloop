@@ -66,9 +66,10 @@ Codex / WorkBuddy / Claude Code 等执行平台
 
 - Antigravity 通过本机 `agy acp` 加入平台发现；只解析可执行文件、ACP 握手、模型 ID 和模式元数据，不代替用户登录，也不读取凭据内容。发现结果保持虚拟，管理员保存引用该平台的配置后才写入 `rules.json`。
 - 管理后台按平台保存完全访问设置。只有已验证且明确报告受支持模式的适配器才显示开关；缺省开启，显式关闭保存在 `platform-models.json`。当前 Antigravity 使用 ACP 报告的 `mode=accept-edits`，未验证时保持安全模式。
-- 设置只影响之后新建的普通会话和计划获批后的设计会话。未获批设计会话始终设置并核验 `plan`；完全访问不能覆盖该模式。每个 `session/request_permission` 仍经 `decideByKind` 和权限审计，未知请求 fail closed。不得用 `--dangerously-skip-permissions` 绕过控制台权限处理。
-- 完全访问设置不改变 Hub worker、定时规则或 `rules.json` 中执行者权限。
+- 设置只影响之后新建的普通会话和计划获批后的设计会话。未获批设计会话始终设置并核验 `plan`；完全访问不能覆盖该模式。每个 `session/request_permission` 仍经 `decideByKind` 和权限审计；ACP 完全访问下无嵌入命令的 `other` 请求按已启用的模式放行，硬拒绝和命令检查继续生效。不得用 `--dangerously-skip-permissions` 绕过控制台权限处理。
+- 完全访问设置不改变 Hub worker、定时规则或 `rules.json` 中执行者权限字段；受控 ACP 轮次启动时读取平台开关。
 - Codex / Claude 的原生完全访问分别使用 agent-full-access / bypassPermissions，常规审批会被原生模式跳过，故由 `session-full-access.mjs` 的每会话本机许可桥把 PreToolUse 转成既有权限请求；Codex 精确信任 SessionFlags hook，Claude 注入会话级 settings。缺省开启，关闭后新会话使用原安全模式。未批准设计的桥额外拒绝写操作；Hub 受控调度桥消费相同平台开关；未知工具出卡。能力文件 0600，关闭撤销，许可不传给其他请求。
+- Hub 受控轮次使用 `hub-acp` 在后台进程启动 ACP，不在控制台注册普通会话；沿用执行者登记、工作区与模型回读校验、权限矩阵和回执格式。后台没有交互卡通道，权限需要用户裁定时拒绝并将轮次标记失败。旧安装的路由需经维护迁移，源码合并不会改运行规则。
 
 ### HTTP 服务 `src/server.mjs`
 

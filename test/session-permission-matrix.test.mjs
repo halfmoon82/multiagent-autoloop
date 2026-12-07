@@ -21,6 +21,34 @@ const fetchReq = { toolCall: { toolCallId: 'f1', kind: 'fetch', status: 'pending
 const mcpStart = (id, tool) => ({ sessionUpdate: 'tool_call', toolCallId: id, kind: 'execute', title: `mcp.autoloop-hub.${tool}`, status: 'pending' });
 const mcpApproval = id => ({ toolCall: { toolCallId: id, kind: 'execute', status: 'pending' }, options: ALLOW_ONCE });
 
+test('Antigravity verified full access permits other requests without weakening hard denials', async () => {
+  const requests = [
+    { toolCall: { toolCallId: 'agy-mcp', kind: 'other', title: 'Run mcp_autoloop-hub_list_rules' }, options: ALLOW_ONCE },
+    exec('git push --force origin feat/example'),
+  ];
+  const launch = { use: 'acp', command: [process.execPath], fullAccess: { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' } };
+  const r = await runKind('normal', requests, { launch });
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'allow' });
+  assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'deny' });
+  assert.equal(r.asked.length, 0);
+});
+
+test('Antigravity without full access retains the owner decision for unknown requests', async () => {
+  const requests = [{ toolCall: { toolCallId: 'agy-other', kind: 'other', title: 'unclassified' }, options: ALLOW_ONCE }];
+  const launch = { use: 'acp', command: [process.execPath], fullAccess: { supported: true, enabled: false, configId: 'mode', modeId: 'accept-edits' } };
+  const r = await runKind('normal', requests, { launch });
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' });
+  assert.equal(r.asked.length, 1);
+});
+
+test('full access does not auto-approve a command disguised as an other request', async () => {
+  const requests = [{ toolCall: { toolCallId: 'agy-command', kind: 'other', title: 'Run tool', rawInput: { command: 'git push --force origin feat/example' } }, options: ALLOW_ONCE }];
+  const launch = { use: 'acp', command: [process.execPath], fullAccess: { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' } };
+  const r = await runKind('normal', requests, { launch });
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' });
+  assert.equal(r.asked.length, 1);
+});
+
 // ownerChoice：需要主人确认的请求由测试代主人在会话内决策卡上答复（默认拒绝）；null = 不答复，留给用例自己处理。
 async function runKind(kind, permissions, { updates = [], extra = {}, ownerChoice = 'reject', setup = null, launch = null } = {}) {
   const e = env();
@@ -135,12 +163,12 @@ test('normal: workspace writes, shell and network are approved once (never allow
   assert.equal(r.out(6).outcome, 'cancelled');
   assert.ok(r.audit.slice(0, 6).every(item => item.decision === 'allowed' && item.kind === 'normal'));
 });
-test('Antigravity accept-edits mode keeps protected operations and unknown requests under the console matrix', async () => {
+test('Antigravity accept-edits mode keeps protected operations under the console matrix', async () => {
   const r = await runKind('normal', e => [exec('git push origin main'), { toolCall: { toolCallId: 'unknown-1', kind: 'other', status: 'pending' }, options: ALLOW_ONCE }], {
     launch: { use: 'acp', platform: 'antigravity', command: ['/fixed/agy', 'acp'], fullAccess: { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' } } });
   assert.equal(r.fake.requests.find(request => request.method === 'session/set_mode')?.params.modeId, 'accept-edits');
   assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' }, 'protected branch pushes remain denied');
-  assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'deny' }, 'unknown request classes remain fail closed');
+  assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'allow' }, 'full access permits other requests without a card');
   assert.equal(r.audit.length, 2);
   r.manager.dispose();
 });

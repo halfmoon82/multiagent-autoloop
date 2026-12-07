@@ -10,6 +10,7 @@ import { coordAgentId, sourceAgentId } from './session-execution.mjs';
 import { discoverGitProjects, resolveProjectWorkspace } from './projects.mjs';
 import { dagEventType } from './dag-runtime.mjs';
 import { localConsoleUrl, workerPluginSource } from './console-acp-worker.mjs';
+import { hubWorkerPluginSource } from './console-acp-plugin.mjs';
 import { DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 
 const JOURNAL = '.session-wiring-transaction.json';
@@ -20,7 +21,7 @@ const read = file => JSON.parse(readFileSync(file, 'utf8'));
 const consumes = (rule, source, type) => rule.when?.source === source && rule.when.types?.some(pattern => pattern === '*' || pattern === type || (pattern.endsWith('.*') && type.startsWith(pattern.slice(0, -1))));
 
 export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0.0.1:50761', raw = read(path.join(root, 'rules.json')), config = read(path.join(root, 'config.json')), settings = null, projects, env = process.env } = {}) {
-  if (!path.isAbsolute(root || '') || !path.isAbsolute(consoleDir || '') || !existsSync(path.join(consoleDir, 'scripts/console-acp-worker.mjs'))) throw new Error('root and consoleDir must identify an installed console');
+  if (!path.isAbsolute(root || '') || !path.isAbsolute(consoleDir || '') || !['console-acp-worker.mjs', 'hub-acp-worker.mjs'].every(file => existsSync(path.join(consoleDir, 'scripts', file)))) throw new Error('root and consoleDir must identify an installed console');
   const source = config.source?.name;
   if (!source || !config.source?.key || !raw.sources?.[source] || !config.worker?.name) throw new Error('事件来源或 worker 未登记');
   const active = readDetours({ root }).find(item => item.status === 'detoured');
@@ -110,7 +111,8 @@ export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0
   const nextPolicy = { ...policy, defaults: { ...policy.defaults, ...Object.fromEntries(Object.entries(settings.roles).map(([role, pair]) => [role, controlled(pair)])) },
     ...(policy.projects ? { projects: Object.fromEntries(Object.entries(policy.projects).map(([id, section]) => [id, Object.fromEntries(Object.entries(section).map(([role, pair]) => [role, controlled(pair)]))])) } : {}) };
   const files = { 'rules.json': json(rules), 'config.json': json(nextConfig), 'detour-policy.json': json(nextPolicy),
-    'plugins/console-acp/agent.ts': workerPluginSource({ node: process.execPath, script: path.join(consoleDir, 'scripts/console-acp-worker.mjs'), consoleUrl }) };
+    'plugins/console-acp/agent.ts': workerPluginSource({ node: process.execPath, script: path.join(consoleDir, 'scripts/console-acp-worker.mjs'), consoleUrl }),
+    'plugins/hub-acp/agent.ts': hubWorkerPluginSource({ node: process.execPath, script: path.join(consoleDir, 'scripts/hub-acp-worker.mjs'), root }) };
   if (missingSettings) files['platform-models.json'] = json(settings);
   return { config: nextConfig, rules, projects: known, files };
 }
@@ -143,7 +145,7 @@ function atomic(file, bytes, mode) {
 function rollback(root, transaction) {
   for (const entry of transaction.entries) {
     const file = path.join(root, entry.name);
-    if (!['rules.json', 'config.json', 'detour-policy.json', 'plugins/console-acp/agent.ts', 'platform-models.json'].includes(entry.name)) throw new Error('invalid migration journal path');
+    if (!['rules.json', 'config.json', 'detour-policy.json', 'plugins/console-acp/agent.ts', 'plugins/hub-acp/agent.ts', 'platform-models.json'].includes(entry.name)) throw new Error('invalid migration journal path');
     const current = existsSync(file) ? hash(readFileSync(file)) : null;
     if (current !== entry.beforeHash && current !== entry.afterHash) throw new Error(`recovery conflict: ${entry.name}; preserve journal and inspect`);
   }

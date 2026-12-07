@@ -30,14 +30,14 @@ export async function configureWorkBuddy({ root, rulesFile = path.join(root, 'ru
     const raw = JSON.parse(original);
     if (!raw.agents || typeof raw.agents !== 'object' || Array.isArray(raw.agents)) throw new Error('rules agents must be an object');
     if (!raw.agents[agent] && (!intent || !command || !worker)) throw new Error('new WorkBuddy registration requires intent, command and worker');
-    if (raw.agents[agent] && !['acp', 'console-acp'].includes(raw.agents[agent].use)) throw new Error('existing executor is not an ACP executor');
+    if (raw.agents[agent] && !['acp', 'console-acp', 'hub-acp'].includes(raw.agents[agent].use)) throw new Error('existing executor is not an ACP executor');
     if (!intent) return { changed: false, intent: raw.agents[agent].access === 'read' ? 'audit' : 'dev' };
     const next = structuredClone(raw);
     if (!next.agents[agent]) next.agents[agent] = { name: 'WorkBuddy / CodeBuddy', worker, use: 'acp', command };
     for (const [id, entry] of Object.entries(next.agents)) {
       if (id !== agent && !['light', 'standard', 'heavy'].some(tier => id === `${agent}-tier-${tier}`)) continue;
-      if (!['acp', 'console-acp'].includes(entry.use)) throw new Error('generated tier has a different adapter; refusing migration');
-      entry.use = intent === 'dev' ? 'console-acp' : 'acp';
+      if (!['acp', 'console-acp', 'hub-acp'].includes(entry.use)) throw new Error('generated tier has a different adapter; refusing migration');
+      entry.use = intent === 'dev' ? (entry.use === 'hub-acp' ? 'hub-acp' : 'console-acp') : 'acp';
       entry.access = intent === 'dev' ? 'edit' : 'read';
       entry.command = permissionMode(command && id === agent ? command : entry.command, intent === 'dev' ? 'default' : 'plan');
     }

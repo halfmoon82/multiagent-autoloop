@@ -35,7 +35,7 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-dir "$CONSOLE_DIR" --console-url "$CONSOLE_URL" --maintenance
 ```
 
-仍有活动频限绕行时预览和应用均拒绝，保持现有规则与绕行记录；按原冷却/核实流程恢复后再迁移，不为升级强行撤销绕行。程序在状态锁内检查上游规则草稿，保全原字节/模式并依次更新 `rules.json`、缺省容量、`detour-policy.json` 、`plugins/console-acp/agent.ts` 与首次缺失的 `platform-models.json`；不把多个 rename 说成单次原子事务。成功返回 `restartRequired: true` 时恢复原服务启动方式，让新插件和容量生效。成功重入应 `changed: false`，不重复生成规则或备份。刷新服务后核对监听来源，运行本教程 §6 doctor，再做 §3–5 的真实验证。
+仍有活动频限绕行时预览和应用均拒绝，保持现有规则与绕行记录；按原冷却/核实流程恢复后再迁移，不为升级强行撤销绕行。程序在状态锁内检查上游规则草稿，保全原字节/模式并依次更新 `rules.json`、缺省容量、`detour-policy.json`、`plugins/console-acp/agent.ts`、`plugins/hub-acp/agent.ts` 与首次缺失的 `platform-models.json`；不把多个 rename 说成单次原子事务。成功返回 `restartRequired: true` 时恢复原服务启动方式，让新插件和容量生效。成功重入应 `changed: false`，不重复生成规则或备份。刷新服务后核对监听来源，运行本教程 §6 doctor，再做 §3–5 的真实验证。
 
 如果中断留下 `.session-wiring-transaction.json` 或维护标记，保持服务停止，先恢复原文件：
 
@@ -56,7 +56,7 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 
 ### 预期配置与运行契约
 
-普通/设计会话直接使用所选项目；调度消息通过 Hub 生命周期接单，但执行端走控制台受控 ACP 会话桥。桥接引用已登记的原平台，不复制或重写 provider 配置。规则 `cwd` 即使是安装目录，也**不能**被当成会话项目：`scheduling.message` 的项目来自事件中已验证的 `project`，DAG 开发/审阅来自该次节点事件的独立 `worktree`。不允许用提示词里的“记得切目录”代替实际绑定。
+普通/设计会话直接使用所选项目；调度消息通过 Hub 生命周期接单，受控 ACP 执行器在 Hub 后台轮次中运行，不创建控制台普通会话。执行器引用已登记的原平台，不复制或重写 provider 配置。规则 `cwd` 即使是安装目录，也**不能**被当成会话项目：`scheduling.message` 的项目来自事件中已验证的 `project`，DAG 开发/审阅来自该次节点事件的独立 `worktree`。不允许用提示词里的“记得切目录”代替实际绑定。
 
 需要同时存在以下消费者：
 
@@ -67,7 +67,7 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 
 每个实际事件必须只有一个接收者。`dag.*` 与精确项目路由重叠会重复派发；不要为“补齐”直接叠加规则，也不要自动删除用户自定义规则。发现零/多接收者先修接线，不创建一个永远排队的 DAG。不同项目同 basename 的事件冲突同样要先解决。新增项目、后台保存平台/模型或切换分档后，重新验证本节。
 
-Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话项目、模型和许可请求传入；WorkBuddy/CodeBuddy 开发沿用 `console-acp` / edit / default，审计保留 acp / read / plan。Antigravity 沿用已验证的 `agy acp`。Gemini/OpenCode/Qwen 若本版目录仍标 `adapter: none`，只算 Hub 单轮命令能力，不能宣称持续会话已接好；bootstrap 路径按 playbook 七平台表执行。
+Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话项目、模型和许可请求传入；WorkBuddy/CodeBuddy 开发模板保留 edit/default，审计保留 acp/read/plan。新生成的受控轮次由 `hub-acp` 加载原平台，而不是复用控制台普通会话。Antigravity 沿用已验证的 `agy acp`。Gemini/OpenCode/Qwen 若本版目录仍标 `adapter: none`，只算 Hub 单轮命令能力，不能宣称持续会话已接好；bootstrap 路径按 playbook 七平台表执行。
 
 ## 3. 工作区与跨区许可怎么验
 

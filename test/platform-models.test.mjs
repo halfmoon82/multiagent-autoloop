@@ -67,7 +67,7 @@ test('native Codex and Claude expose guarded full access and retain an explicit 
   } finally { rmSync(config.root, { recursive: true, force: true }); }
 });
 
-test('console-backed ACP development tiers keep edit/default and model flags without private rule fields', async () => {
+test('background ACP development tiers keep edit/default and model flags without private rule fields', async () => {
   const raw = baseRules();
   raw.agents.workbuddy = { name: 'WorkBuddy', worker: 'w', use: 'console-acp', access: 'edit', command: ['/bin/codebuddy', '--acp', '--permission-mode', 'default'] };
   const config = setup(raw);
@@ -75,14 +75,14 @@ test('console-backed ACP development tiers keep edit/default and model flags wit
   const saved = rulesOf(config);
   for (const [tier, model] of [['light', 'hy4flash-free'], ['standard', 'hy4std'], ['heavy', 'deepseek-v4-pro']]) {
     const agent = saved.agents[`workbuddy-tier-${tier}`];
-    assert.equal(agent.use, 'console-acp');
+    assert.equal(agent.use, 'hub-acp');
     assert.equal(agent.access, 'edit');
     assert.deepEqual(agent.command, ['/bin/codebuddy', '--acp', '--permission-mode', 'default', '--model', model]);
     assert.deepEqual(Object.keys(agent).sort(), ['access', 'command', 'name', 'use', 'worker']);
   }
 });
 
-test('Antigravity task tier generation sends model markers through the console worker, never to agy', async () => {
+test('Antigravity task tiers send model markers through the Hub worker, never to agy', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'pm-antigravity-tiers-'));
   const agy = path.join(root, 'agy');
   const raw = baseRules();
@@ -104,7 +104,7 @@ test('Antigravity task tier generation sends model markers through the console w
     const saved = rulesOf(config);
     for (const [tier, model] of [['light', 'gemini-4-neon-high'], ['standard', 'gemini-4-neon-xhigh'], ['heavy', 'gemini-4-hydrogen-medium']]) {
       const agent = saved.agents[`antigravity-tier-${tier}`];
-      assert.equal(agent.use, 'console-acp', 'task tiers must route through the console ACP worker');
+      assert.equal(agent.use, 'hub-acp', 'task tiers must run in the Hub background');
       assert.deepEqual(agent.command, [agy, 'acp', '--model', model], 'the model marker travels with the task command and is stripped before agy starts');
       assert.equal(agent.model, model);
     }
@@ -506,7 +506,7 @@ test('切换任务主平台时清理旧版连字符分档规则，事件只派�
   const matches = rulesOf(config).rules.filter(rule => rule.when.types?.includes('dag.auto.dev.light'));
   assert.equal(matches.length, 1, 'the same task event must not retain a second legacy dispatch');
   assert.equal(matches[0].to, 'coord-acp-antigravity-tier-light');
-  assert.deepEqual(rulesOf(config).agents[matches[0].to].command, ['console-session', 'antigravity-tier-light']);
+  assert.deepEqual(rulesOf(config).agents[matches[0].to].command, ['hub-session', 'antigravity-tier-light']);
 });
 
 test('同名目录（basename 撞车）生成同事件类型时，分档规则只生成一次，不产生重复规则名', async () => {
