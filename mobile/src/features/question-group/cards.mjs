@@ -45,7 +45,8 @@ export function cardsForSession(cards, session) {
     if (!card || typeof card !== 'object' || Array.isArray(card)) return false;
     const lane = String(card.lane ?? '').trim();
     if (lane) return Boolean(subject) && lane === subject;
-    return !card.project || String(card.project).trim() === project;
+    // 无 lane 也无 project 的是全局通告卡（如 run:failing 运行失败提醒），不属于任何会话，只在待办页出现。
+    return Boolean(String(card.project ?? '').trim()) && String(card.project).trim() === project;
   });
 }
 
