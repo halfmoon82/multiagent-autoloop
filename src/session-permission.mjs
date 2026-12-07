@@ -443,7 +443,9 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
   const toolKind = text(call.kind) || null;
   const paths = (Array.isArray(call.locations) ? call.locations : []).map(location => text(location?.path)).filter(Boolean);
   const command = toolKind === 'execute' ? commandOf(call) : '';
-  const base = { toolKind, title: text(call.title).slice(0, 200), command: command.slice(0, 400), paths };
+  // command 供权限卡展示（400 截断）；auditCommand 供审计落盘（4000 截断）——PR 审阅链巡检靠审计里的
+  // 完整命令解析 gh pr create 的分支，400 截断曾让长命令开 PR 静默漏登记（2026-12-07 #714/#715/#719 事故）。
+  const base = { toolKind, title: text(call.title).slice(0, 200), command: command.slice(0, 400), auditCommand: command.slice(0, 4000), paths };
   const allowOnce = (params?.options || []).find(option => option?.kind === 'allow_once');
   // 拒绝路径优先选 reject_once（没有再选 reject_always）：ACP 协议没有「拒绝」outcome，
   // 若不选 reject 就只能回 cancelled——而 cancelled 的协议语义是「用户打断了本轮」，

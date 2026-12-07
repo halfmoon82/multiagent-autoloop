@@ -515,3 +515,17 @@ test('decideByKind：上游提供 allow_always 时透出 allowAlwaysOptionId，�
   assert.equal(decision.optionId, 'allow', '控制台自动批准绝不选 allow_always');
   assert.equal(decision.allowAlwaysOptionId, 'always', '透出给决策卡「始终允许」按钮');
 });
+
+// ---- 2026-12-07 #714/#715/#719：长 gh pr create 命令被审计 400 截断后 head 丢失，审阅链静默漏登记 ----
+test('normal: audit keeps long gh pr create commands parseable (auditCommand 4000, card display stays 400)', async () => {
+  const longBody = 'x'.repeat(600);
+  const command = `gh pr create --title "fix: something" --body "${longBody}" --head fix/long-command-pr`;
+  const r = await runKind('normal', [exec(command)]);
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'allow' });
+  assert.equal(r.audit.length, 1);
+  const entry = r.audit[0];
+  assert.ok(entry.command.length > 400, `审计必须保留完整命令（实际 ${entry.command.length}）`);
+  const { parsePrCreate } = await import('../src/pr-review-chain.mjs');
+  assert.equal(parsePrCreate(entry.command)?.head, 'fix/long-command-pr', '审阅链巡检能从审计解析出 head 分支');
+  assert.ok(r.asked.length === 0, 'gh pr create 属预授权放行，不出卡');
+});
