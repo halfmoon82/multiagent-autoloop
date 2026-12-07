@@ -511,6 +511,9 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     const id = str(cardId).trim();
     selectPage('todos'); // 先落到待我处理列表：后续任何一步失败都停在这里
     if (!id) return;
+    let refreshed = null;
+    try { win?.dispatchEvent?.(new win.CustomEvent('autoloop:tab-refresh', { detail: { tab: 'todos', source: 'push', track: promise => { refreshed = promise; } } })); } catch { /* 继续用当前数据定位 */ }
+    if (refreshed) await refreshed;
     let cards = null;
     try { cards = await apiList('state', 'cards'); } catch { cards = null; }
     if (cards === null) { try { const state = typeof ctx.client?.api === 'function' ? await ctx.client.api('state') : null; cards = Array.isArray(state?.cards) ? state.cards : null; } catch { cards = null; } }
@@ -528,6 +531,14 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   }
   const onNotifyOpen = event => { F.takeLaunchRoute?.(win); void locate(event?.detail); };
   win?.addEventListener?.('autoloop:notify-open', onNotifyOpen);
+  const onPushOpen = event => {
+    if (event?.detail?.page !== 'todos') return;
+    win.AutoloopPendingCard = null;
+    hooks.projectFilter?.selectAll?.();
+    void locate(event.detail);
+  };
+  win?.addEventListener?.('autoloop:push-open', onPushOpen);
+  if (win?.AutoloopPendingCard) onPushOpen({ detail: { page: 'todos', cardId: win.AutoloopPendingCard } });
   const launch = F.takeLaunchRoute?.(win);
   if (launch) void locate(launch);
   // 定时检查顺带：控制台集合变化（单控制台模式绑定后才出现）即重读；有暂存则补报。
@@ -544,5 +555,6 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     try { if (typeof unsubscribe === 'function') unsubscribe(); } catch { /* 退订失败不影响卸载 */ }
     controller.unregisterReply(win, REPLY_CALLBACK_NAME);
     win?.removeEventListener?.('autoloop:notify-open', onNotifyOpen);
+    win?.removeEventListener?.('autoloop:push-open', onPushOpen);
   };
 }

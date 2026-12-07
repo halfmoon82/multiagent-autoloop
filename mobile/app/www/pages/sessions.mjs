@@ -2210,11 +2210,20 @@ export function mount(ctx) {
     const nmodel = await notifyPromise;
     const id = nmodel?.takePendingSession?.(window);
     if (!id) return;
+    const permissionId = window.AutoloopPendingPermission;
+    window.AutoloopPendingPermission = null;
     const find = () => (state.snapshot?.sessions || []).find(item => item.id === id);
-    if (!find()) await load({ quiet: true });
+    await load({ quiet: true });
     const target = find();
-    if (target) await openSession(target);
-    else if (state.view !== 'list') showView('list'); // 会话已不在：停在列表
+    if (target) {
+      await openSession(target);
+      if (permissionId) {
+        const card = Array.from(detailActions.querySelectorAll('[data-permission]')).find(item => item.dataset.permission === permissionId);
+        if (card) card.scrollIntoView({ block: 'center' });
+        else showBanner('这条通知对应的权限请求已失效或已处理');
+      }
+    }
+    else { if (state.view !== 'list') showView('list'); showBanner('这条通知对应的会话已失效或已关闭'); }
   }
   pendingOpener = openPendingSession;
   window.addEventListener(OPEN_SESSION_EVENT_NAME, () => { void openPendingSession(); });

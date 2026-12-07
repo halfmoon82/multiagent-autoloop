@@ -56,6 +56,16 @@ test('四类事件 × 多设备：每台符合偏好的设备各收一条', asyn
   assert.equal(kinds.size, 4);
 });
 
+test('推送正文包含来源、项目、任务和回复开头且总长不超过30字', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  const descriptor = buildSessionReplyNotification({ id: 's', kind: 'normal', title: '修复登录', project: '/p/项目A', messages: [{ role: 'agent', text: '已完成测试并准备交付', at: '2026-12-07T00:00:00Z' }] });
+  await dispatcher.dispatch(descriptor);
+  const { title, body } = fake.calls.sends[0].body.message.notification;
+  assert.ok([...title + body].length <= 30);
+  for (const part of ['笔记本', '项目A', '修复登录', '已完成']) assert.ok(body.includes(part), part);
+});
+
 test('偏好过滤矩阵：全局关/本控制台关的设备不收推送，缺省开启', async () => {
   const fake = fakeHuawei();
   const devices = [device('on'), device('masterOff', { master: false }), device('consoleOff', { console: false }), { id: 'noprefs', pushToken: 'push-token-noprefs-xxxx', platform: 'hms', origin: ORIGIN }];
@@ -153,7 +163,7 @@ test('推送载荷（Spec §3）：data 含 kind/key/consoleOrigin/consoleName/t
   assert.equal(data.key, d.key);
   assert.equal(data.consoleOrigin, ORIGIN);
   assert.equal(data.consoleName, '笔记本');
-  assert.equal(data.title, d.title);
+  assert.equal(data.title, '节点已完成');
   assert.deepEqual(data.route, { page: d.click.page, runId: 'r1', ...(d.click.nodeId ? { nodeId: String(d.click.nodeId) } : {}) });
   assert.equal(byToken[other.pushToken].consoleOrigin, 'http://127.0.0.1:4100', '每台设备带它注册时访问本控制台的地址');
   const raw = JSON.stringify(fake.calls.sends.map(s => s.body.message.data));

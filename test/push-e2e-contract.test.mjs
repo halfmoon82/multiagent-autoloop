@@ -139,7 +139,7 @@ test('待我允许端到端：permission-request 经 N1 派发带角标与来源
   const data = deliveredData(send);
   assert.equal(data.kind, 'permission-request');
   assert.equal(data.consoleOrigin, B, '来源标识贯通');
-  assert.deepEqual(data.route, { page: 'session', sessionId: 's2' }, '点击直达会话决策卡');
+  assert.deepEqual(data.route, { page: 'session', sessionId: 's2', permissionId: 'p1' }, '点击直达会话决策卡');
   assert.equal(send.body.message.android.notification.badge.set_num, 2, '未决权限计入角标（描述符 badgeCount）');
   // N2 路由解析：与 session-reply 同路（page=session）。
   const route = parsePushRoute(JSON.stringify(data));

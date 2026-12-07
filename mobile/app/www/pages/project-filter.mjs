@@ -65,6 +65,7 @@ export function mount(ctx) {
 
   modelPromise.then(model => {
     controller = model.createProjectFilterController({ load: () => ctx.client.api('projects') });
+    hook.selectAll = () => controller.select(model.ALL_PROJECTS_ID);
     // 把建模前先订阅的页面接到真实控制器上，保证任何 mount 顺序都不丢广播。
     for (const listener of pending) controller.subscribe(listener);
     pending.clear();

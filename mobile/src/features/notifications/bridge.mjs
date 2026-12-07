@@ -220,6 +220,7 @@ export function openSessionFromNotification(win, click) {
   if (!sessionId) return false;
   try { win.AutoloopNav?.selectTab?.('sessions'); } catch { /* 导航失败不影响通知 */ }
   win.AutoloopPendingSession = sessionId;
+  win.AutoloopPendingPermission = str(click.permissionId).trim() || null;
   try {
     const Ctor = win.CustomEvent || globalThis.CustomEvent;
     if (Ctor && typeof win.dispatchEvent === 'function') win.dispatchEvent(new Ctor(OPEN_SESSION_EVENT, { detail: { sessionId } }));

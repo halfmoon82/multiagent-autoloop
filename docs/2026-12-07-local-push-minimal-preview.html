@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>本机推送最小改造确认稿</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f2f4f5;color:#1d272b;font:16px/1.65 system-ui,sans-serif}main{max-width:960px;margin:auto;padding:28px 20px}h1{font-size:26px;line-height:1.3}h2{font-size:20px;margin-top:32px}p{margin:10px 0}.note{border-left:4px solid #16836c;padding:4px 14px;background:#e4f2ed}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}.phone{background:#202a30;color:white;padding:18px;border-radius:8px;min-height:210px}.status{font-size:12px;color:#b8c5c8}.notice{margin-top:18px;background:#f9fbfb;color:#20292d;border-radius:8px;padding:14px}.notice strong{display:block;font-size:15px}.notice p{font-size:14px;line-height:1.45}.screen{background:white;border:1px solid #ced9d7;border-radius:8px;padding:16px;min-height:210px}.tag{color:#08725d;font-size:13px;font-weight:bold}.choice{border:1px solid #c5d4d0;border-radius:5px;padding:7px 10px;margin-top:8px}.primary{background:#137e69;color:white;border-color:#137e69}li{margin:5px 0}small{color:#536363}
+</style></head><body><main>
+<h1>本机推送与直达：最小改造确认稿</h1>
+<p class="note">状态：待确认。此前集中推送服务方案暂不作为本次实施依据；本稿仅针对你自己的控制台和已绑定手机。</p>
+<h2>问题与目标</h2><p>让本机控制台使用本机已有的华为推送配置，把各类通知发到已绑定的手机；通知能辨认来源和任务，点击后直接到对应内容或待选项。</p>
+<h2>通知长什么样</h2><p>标题和正文合计最多 30 字（按可见字符计，标点和空格也算）。通知正文依次包含控制台、项目、任务摘要；固定内容填充后，剩余空间尽量用相关具体信息填满，会话回复优先显示回复开头。信息不足时不凑字；名称过长时截短并保留各项，不拼入密钥等敏感信息。</p>
+<div class="grid"><div class="phone"><div class="status">系统通知示意</div><div class="notice"><strong>你有新会话回复</strong><p>【家中】【项目A】【修复登录】已完成测试</p></div></div><div class="phone"><div class="status">其他类型示意</div><div class="notice"><strong>有操作待允许</strong><p>【家中】【项目A】【修复登录】</p></div><div class="notice"><strong>有事项待决策</strong><p>【家中】【项目A】【发布方案】</p></div></div></div>
+<p><small>示例为样式示意；实际名称及回复来自事件。节点完成、整链完成沿用相同来源格式；缺少某项时显示可辨认的兜底名称。</small></p>
+<h2>点击后的效果</h2><div class="grid"><div class="screen"><span class="tag">新会话回复</span><h3>家中 · 项目A</h3><p>修复登录</p><p>最新回复已加载，打开对应会话。</p></div><div class="screen"><span class="tag">待允许 / 待决策</span><h3>家中 · 项目A</h3><p>定位到对应事项，展示其当前选项。</p><div class="choice primary">允许</div><div class="choice">拒绝</div></div></div>
+<p>若通知来自另一台已绑定控制台，只需点击一次通知：App 自动切换并刷新，再打开目标，无需再次选控制台或点击通知；App 在前台、后台或冷启动都应适用。设备或 App 要求解锁时仍须先解锁。点击本身不替用户选择或提交。来源不可用、事项失效或已处理时明确提示，不跳到其他控制台，也不误操作。</p>
+<h2>成功标准</h2><ul><li>本机凭据配置完成后，已绑定手机能收到本机各类通知；推送失败不阻塞会话和调度，并能识别失败。</li><li>各类通知都含控制台、项目和任务摘要；会话回复包含回复开头，标题加正文不超过 30 字。</li><li>点击准确打开来源控制台的指定会话或具体决策 / 权限选项；切换、恢复前台及刷新不显示另一台控制台的旧数据。</li><li>自动化测试覆盖通知格式、截断、切换、冷启动、刷新、失效和重复点击；真机覆盖后台、冷启动及多控制台。</li></ul>
+<h2>范围与非目标</h2><p>复用现有华为直连、绑定、偏好和事件类型。暂不建设集中推送服务、不扩展其他厂商或 iOS、不改变审批权限。华为凭据仅放在本机运行目录，使用已有安全边界。</p>
+<h2>用户场景</h2><p>手机当前停在办公室控制台时，家中控制台的项目会话产生回复或待允许事项：手机显示来源和摘要，点击后切到家中，加载指定内容或当前选项。</p>
+<h2>需要确认</h2><p>请确认以上五项需求及界面效果。确认后据此实现；如需调整，请直接指出。</p>
+</main></body></html>

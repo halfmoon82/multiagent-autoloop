@@ -2,7 +2,7 @@
 // 载荷口径见 src/push-dispatch.mjs：data = { kind, key, consoleOrigin, consoleName, title, body, route }。
 export const PENDING_PUSH_ROUTE_KEY = 'autoloop-pending-push-route';
 const STASH_TTL_MS = 120000;
-const ROUTE_FIELDS = ['page', 'sessionId', 'cardId', 'runId', 'nodeId'];
+const ROUTE_FIELDS = ['page', 'sessionId', 'permissionId', 'cardId', 'runId', 'nodeId'];
 export const MSG_UNBOUND = '这条通知来自已解绑的控制台，未跳转';
 export const MSG_STALE = '这条通知对应的事项已失效，未跳转';
 
@@ -29,7 +29,7 @@ export function parsePushRoute(raw) {
 const REQUIRED = {
   session: ['sessionId'],
   todos: ['cardId'],
-  'node-delivery': ['runId', 'nodeId'],
+  'node-delivery': ['runId'],
 };
 
 /** 决策：open（可带 switchTo）/ notice（来源已解绑或事项失效，只提示不跳）/ ignore。 */
@@ -43,7 +43,7 @@ export function resolvePushRoute({ route, consoles = [], current = null } = {}) 
 }
 
 export function stashPushRoute(storage, route, now = Date.now) {
-  try { storage?.setItem?.(PENDING_PUSH_ROUTE_KEY, JSON.stringify({ route, at: now() })); } catch { /* 存储不可用只丢暂存 */ }
+  try { if (!storage?.setItem) return false; storage.setItem(PENDING_PUSH_ROUTE_KEY, JSON.stringify({ route, at: now() })); return true; } catch { return false; }
 }
 
 /** 取走暂存路由（只取一次，过期丢弃），返回可再次交给 parsePushRoute 的对象。 */
@@ -71,7 +71,7 @@ export async function applyPushRoute({ raw, win, storage, consoles, current, swi
   if (decision.action === 'notice') { notice?.(decision.message); return true; }
   if (decision.action !== 'open') return true;
   if (decision.switchTo) {
-    stashPushRoute(storage, route);
+    if (!stashPushRoute(storage, route)) { notice?.('无法保存通知目标，请重试'); return true; }
     try { await switchConsole?.(decision.switchTo); }
     catch { takeStashedPushRoute(storage); notice?.(MSG_UNBOUND); }
     return true;
@@ -80,7 +80,7 @@ export async function applyPushRoute({ raw, win, storage, consoles, current, swi
     try { const Ctor = win?.CustomEvent || globalThis.CustomEvent; if (Ctor) win?.dispatchEvent?.(new Ctor(name, { detail })); } catch { /* 事件失败不影响导航 */ }
   };
   if (route.page === 'session') {
-    if (!openSession?.(win, { page: 'session', sessionId: route.sessionId })) notice?.(MSG_STALE);
+    if (!openSession?.(win, { page: 'session', sessionId: route.sessionId, ...(route.permissionId ? { permissionId: route.permissionId } : {}) })) notice?.(MSG_STALE);
   } else if (route.page === 'todos') {
     win.AutoloopPendingCard = route.cardId;
     try { win.AutoloopNav?.selectTab?.('todos'); } catch { /* 导航失败不影响通知 */ }

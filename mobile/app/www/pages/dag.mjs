@@ -51,16 +51,26 @@ export function mount(ctx) {
       pendingPick = { taskId: String(detail.taskId), nodeId: String(detail.nodeId || '') };
       applyPick();
     });
+    window.addEventListener('autoloop:push-open', event => {
+      if (event?.detail?.page !== 'node-delivery') return;
+      pendingPick = { runId: String(event.detail.runId || ''), nodeId: String(event.detail.nodeId || '') };
+      window.AutoloopPendingNode = null;
+      ctx.hooks?.projectFilter?.selectAll?.();
+      void reload();
+    });
+    if (window.AutoloopPendingNode) { pendingPick = { ...window.AutoloopPendingNode }; window.AutoloopPendingNode = null; }
   }
 
   Promise.all([modelPromise, filterPromise]).then(([model, filterModel]) => {
     let fullView = model.buildDagRingView({ available: {}, errors: {}, dagRuns: [] });
     applyPick = () => {
       if (!pendingPick) return;
-      const items = activeView?.rings?.items || [];
-      if (!items.some(item => item.taskId === pendingPick.taskId)) return;
-      selectedId = pendingPick.taskId;
+      const items = [...(activeView?.rings?.items || []), ...(activeView?.rings?.archived || [])];
+      const target = items.find(item => pendingPick.runId ? item.runId === pendingPick.runId : item.taskId === pendingPick.taskId);
+      if (!target) return;
+      selectedId = target.taskId;
       selectedNodeId = pendingPick.nodeId || null;
+      if ((activeView?.rings?.archived || []).includes(target)) archivedOpen = true;
       pendingPick = null;
       render();
     };
