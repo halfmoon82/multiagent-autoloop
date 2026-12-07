@@ -560,7 +560,13 @@ export function renderCards(snapshot, rules = [], sessions = []) {
       const answer = el('form', 'text-answer'); answer.dataset.action = 'answer-text'; answer.dataset.id = card.id;
       const input = el('textarea'); input.name = 'answer'; input.required = true; input.rows = 1; input.dataset.autogrow = ''; input.placeholder = '输入其他回答，回车发送，Alt/Shift+回车换行'; input.setAttribute('aria-label', `回答 ${card.title}`);
       const submit = button('发送回答', '', '', 'primary'); submit.type = 'submit'; answer.append(input, micButton(), submit); box.append(answer);
-    } else box.append(el('p', 'row-meta', `已选择：${card.choice ?? card.answer ?? '—'}，等待后续执行。`));
+    } else {
+      // 下标必须映射回选项文案（choice 0 曾是裸露的「已选择：0」）；decided 卡同样给人工结案逃生口（#713）。
+      const chosen = Number.isInteger(card.choice) && Array.isArray(card.options) && card.options[card.choice] !== undefined
+        ? card.options[card.choice] : (card.answer ?? card.choice ?? '—');
+      box.append(el('p', 'row-meta', `已选择：${chosen}，等待后续执行。`));
+      box.append(button('结案', 'resolve', String(card.id), 'secondary'));
+    }
     return box;
   })];
 }

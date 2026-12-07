@@ -161,7 +161,7 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
 // throttle：内存严重级并发降级（src/mem-throttle.mjs）。缺省取运行目录（dag-runs 的上级）共享实例；
 // 其配置缺省关闭，关闭时 limit 恒为 MAX_SLOTS 且不做任何额外检查，行为与接入前一致。
 const defaultThrottle = store => (store?.directory ? memThrottleFor(path.dirname(store.directory)) : null);
-export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store) } = {}) {
+export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), cards = null } = {}) {
   const loadRoot = () => store.getRun(rootRunId);
   // 本轮并发上限：tick 开头刷新一次；只限制「新开一路 worker」，已在跑的不打断，排队的单保留待办/pending。
   let mem = null;
@@ -397,6 +397,24 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       : typeof value === 'string' && value.trim() ? Date.parse(value) : NaN;
     return Number.isFinite(ms) ? { ms, iso: new Date(ms).toISOString() } : null;
   };
+
+  // 节点关联卡片结案（#713）：DAG worker 发的卡带 lane=dag-<nodeId>；节点验收/取消/被 revive 接手后，
+  // 同 lane 残留的 open/decided 卡必须结案，不得永久挂着「等待后续执行」误导主人。
+  // 项目归属双保险：card.project / card.rule 与原项目不符时不关（不同项目可能有同名节点）。
+  const laneCardsOf = (list, root, id) => {
+    const lane = `dag-${id}`;
+    const projectName = path.basename(root.project || '');
+    return (Array.isArray(list) ? list : []).filter(card => card?.lane === lane && ['open', 'decided'].includes(card?.state)
+      && (!card.project || !root.project || card.project === root.project)
+      && (!card.rule || !projectName || String(card.rule).includes(projectName)));
+  };
+  async function closeLaneCards(root, id, reason) {
+    if (!cards) return;
+    for (const card of laneCardsOf(await cards.list(), root, id)) {
+      await cards.resolve(card.id, reason);
+      log(`[dag] 节点 ${id} 关联卡片 #${card.id} 已结案（${reason}）`);
+    }
+  }
 
   // dev 回执 waiting（#455）：worker 如实报告「窗口未满/到期时间」，节点转 waiting——不计失败、
   // 不烧 attempt 预算、不 gate；槽位照常释放（releaseSlotWorktree 自带 WIP 保全，fail closed）。
@@ -824,7 +842,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     cancel() { store.updateRun(rootRunId, { publish: { cancelRequested: true } }); },
     // blocked 节点复活入口：阻塞源消失（Hub 证据/用户确认）后由调度方/控制台调用，下一 tick 以新 attempt 重派。
     revive(nodeId, reason, { evidence = '' } = {}) {
-      return reviveNode(store, loadRoot(), nodeId, reason, { evidence, at: now() });
+      const result = reviveNode(store, loadRoot(), nodeId, reason, { evidence, at: now() });
+      // 场外接手即旧 attempt 的卡片失效（#713）：best-effort 立即结案；失败由验收回路与孤儿卡巡检兜底。
+      if (cards) void closeLaneCards(loadRoot(), nodeId, `已由 dag.revive 接手（${reason}）`)
+        .catch(error => log(`[dag] 节点 ${nodeId} revive 结案关联卡片失败（验收/巡检兜底）：${msg(error)}`));
+      return result;
     },
     async releaseNode(nodeId) { const root = loadRoot(); const st = load(root); try { return await releaseNodeSlot(root, st, nodeId); } finally { persist(root, st); } },
     async tick() {
@@ -853,6 +875,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           try { await dispatchReady(root, st); } catch (error) { st.lastError = msg(error); }
           // 收尾要等槽位都还干净：最后一个节点验收时若补释放被拒，root 一终结就再没有 tick 来补。
           if (Object.values(st.nodes).length && Object.values(st.nodes).every(n => n.state === 'accepted' && n.slot == null)) store.finishRoot(root.runId, 'done');
+        }
+        // 已验收/已取消节点的同 lane 残留卡自动结案（#713）：主人在卡片上答复过、节点已由场外 revive
+        // 或合并收口时，卡片不得永久滞留。失败不阻断 DAG，留到下轮 tick 重试（laneCardsClosed 未置位）。
+        if (cards) for (const [id, n] of Object.entries(st.nodes)) {
+          if (!['accepted', 'cancelled'].includes(n.state) || n.laneCardsClosed) continue;
+          try { await closeLaneCards(root, id, n.state === 'accepted' ? '节点已验收合并' : 'DAG 已取消'); n.laneCardsClosed = true; }
+          catch (error) { n.lastError = msg(error); }
         }
         // 链终结（done 或 cancelled）后收掉遗留的非终态孤儿 run——派发中途失败、已被更新的
         // attempt 取代却永远停在 queued 的旧 run。只动被取代的，不碰活着的；否则占"每项目一条活跃 DAG"名额。
