@@ -49,7 +49,7 @@ function safeReason(error) {
   return /^[A-Za-z0-9_\-]{1,24}$/.test(code) ? code : 'error';
 }
 
-export function createPushDispatcher({ huawei, consoleName = null, listTargets, fetchImpl = globalThis.fetch, log = () => {}, now = Date.now, timeoutMs = 8000 } = {}) {
+export function createPushDispatcher({ huawei, consoleName = null, publicHost = null, listTargets, fetchImpl = globalThis.fetch, log = () => {}, now = Date.now, timeoutMs = 8000 } = {}) {
   const enabled = Boolean(huawei?.clientId && huawei?.clientSecret && typeof listTargets === 'function' && typeof fetchImpl === 'function');
   let cached = null; // { value, expiresAt }
   let inflight = null;
@@ -83,11 +83,15 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
     return inflight;
   }
 
-  // 来源控制台显示名：配置优先，否则取设备访问本控制台所用地址的主机名。
-  function sourceName(origin) {
-    const configured = clean(consoleName).slice(0, 60);
+  // 来源显示名按设备名称、服务端名称、公网域名、设备访问域名依次回退。
+  function sourceName(origin, deviceName) {
+    const configured = clean(deviceName || consoleName || publicHost).slice(0, 60);
     if (configured) return configured;
-    try { return origin ? new URL(origin).host.slice(0, 60) : ''; } catch { return ''; }
+    try {
+      const url = new URL(origin);
+      if (url.hostname === 'localhost' || url.hostname.endsWith('.local') || /^[\d.]+$/.test(url.hostname) || url.hostname.includes(':')) return '';
+      return url.host.slice(0, 60);
+    } catch { return ''; }
   }
 
   // 桌面角标（#450）：todo 与 permission-request 计入角标（口径=开放待办+未决权限会话）。
@@ -115,7 +119,7 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
     const titles = { todo: '有事项待决策', 'node-done': '节点已完成', 'chain-done': '任务已完成', 'session-reply': '你有新会话回复', 'permission-request': '有操作待允许' };
     const title = titles[descriptor.kind] || '有新通知';
     const chars = value => Array.from(clean(value));
-    const names = [sourceName(consoleOrigin) || '控制台', descriptor.project || '未识别', descriptor.sessionTitle || descriptor.summary || '任务'];
+    const names = [sourceName(consoleOrigin, target.consoleName) || '控制台', descriptor.project || '未识别', descriptor.sessionTitle || descriptor.summary || '任务'];
     const detail = chars(descriptor.pushDetail || descriptor.detail || '');
     const budget = 30 - chars(title).length - 6 - Math.min(3, detail.length);
     const parts = names.map(chars);
@@ -132,7 +136,7 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
     // 放进 notification 会被华为当未知字段静默忽略，消息仍按 MARKETING 频控（官方 https-send-api 文档）。
     const dataPayload = JSON.stringify({
       kind: String(descriptor.kind || ''), key: String(descriptor.key || '').slice(0, 200),
-      consoleOrigin, consoleName: sourceName(consoleOrigin), title, body, route,
+      consoleOrigin, consoleName: sourceName(consoleOrigin, target.consoleName), title, body, route,
     });
     // 杀 App 冷启动点击直达：HMS 的消息 data 点击透传仅 NC≥9.1.1 生效（官方自定义点击文档），
     // 可靠做法是把路由编进 intent URI 的 S.data extra——App 端 AutoLoopPush.captureLaunchRoute

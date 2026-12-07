@@ -3,7 +3,7 @@
 // （#page-devices / #notify-root / #font-touch-root），本模块只负责入口接线，不编辑那三个文件。
 // 「当前控制台」区块（console-hub）与首屏控制台列表共用同一数据源与切换逻辑：数据与动作都来自
 // ctx.hooks.consoles（app.mjs 装配的同一份 registry），渲染用本模块导出的 renderConsoleList。
-// 自定义名称（console-custom-name / #365）：添加时填名、就地改名、名称优先地址作副标题，只存本机安全存储。
+// 自定义名称：添加时填名、就地改名，名称优先地址作副标题，并同步给该控制台用于推送。
 import {
   stageConsoleName, parseConsoleName, renameConsoleFor, CONSOLE_NAME_UNSET_HINT,
 } from '../shell.mjs';
@@ -193,7 +193,7 @@ function mountConsoleSection(ctx) {
   };
   const switchConsole = origin => run(() => consoles().switchConsole(origin));
   const removeConsole = origin => run(() => consoles().removeConsole(origin));
-  const renameConsole = (origin, name) => run(() => renameConsoleFor(origin, name).then(render));
+  const renameConsole = (origin, name) => run(() => renameConsoleFor(origin, name).then(() => { consoles().changed?.(); render(); }));
   add.addEventListener('click', () => run(() => consoles().addConsole()));
 
   // 名称字段只注入一次；填名/改名都经 shell.mjs 的同一套校验口径。
