@@ -1779,7 +1779,7 @@ ${manifest}`;
     const entry = {
       via,
       at: this.now().toISOString(), kind: record?.kind || 'scheduling', project: record?.project, session: record?.id,
-      toolCallId: params?.toolCall?.toolCallId, toolKind: decision.toolKind, title: decision.title, command: decision.command,
+      toolCallId: params?.toolCall?.toolCallId, toolKind: decision.toolKind, title: decision.title, command: decision.auditCommand ?? decision.command,
       paths: decision.paths, decision: via === 'asked' ? 'asked' : decision.allow ? 'allowed' : 'denied', reason: decision.reason,
     };
     if (!decision.allow && via !== 'asked') console.error(`[permission] 拒绝 ${entry.kind}/${entry.toolKind || 'unknown'}：${entry.reason}`);
