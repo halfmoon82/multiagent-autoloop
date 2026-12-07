@@ -342,4 +342,9 @@ test('resolveProjectFromRunCwd 取最高 attempt 且拒绝相对路径与不存�
   assert.equal(resolveProjectFromRunCwd(root, { run_id: 778 }), null);
   assert.equal(resolveProjectFromRunCwd(root, {}), null);
   assert.equal(resolveProjectFromRunCwd(null, { run_id: 777 }), null);
+  // 内核代建的失败提醒卡（key=run:<id>:failing）不带 run_id，从 key 兜底（2026-12-07 卡 279 空转事故）
+  assert.equal(resolveProjectFromRunCwd(root, { key: 'run:777:failing' }), project);
+  assert.equal(resolveProjectFromRunCwd(root, { key: 'run:0:failing' }), null);
+  assert.equal(resolveProjectFromRunCwd(root, { key: 'run:abc:failing' }), null);
+  assert.equal(resolveProjectFromRunCwd(root, { key: 'run:777:failing', run_id: 778 }), null);
 });
