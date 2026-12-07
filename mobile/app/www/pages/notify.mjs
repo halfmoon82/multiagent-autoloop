@@ -286,7 +286,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     if (origin) native('pruneNotifications', { keep, origin });
   };
 
-  // 刷新 App 内状态：复用固定只读 API，按契约生成通知并同步角标；授权失效立即停服。
+  // 刷新 App 内状态和角标；通知由推送链展示，避免重复提醒。
   let lastRefresh = -Infinity;
   const refreshState = async ({ force = false } = {}) => {
     if (typeof ctx.client?.api !== 'function') return;
@@ -298,13 +298,10 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     lastRefresh = now();
     try {
       const state = await ctx.client.api('state');
-      // 会话新回复：来源失败不影响待办/节点完成通知；仅后台或不在该会话详情页时推送。
-      // null = 本轮没拿到会话列表：不推送、也不消耗首轮种子（否则恢复后会把历史回复当新回复）。
       let sessions = null;
       try { const list = await ctx.client.api('sessions'); sessions = Array.isArray(list) ? list : (Array.isArray(list?.sessions) ? list.sessions : null); } catch (error) { if (error?.status === 401) throw error; }
       if (Array.isArray(sessions)) { badgeSessions = sessions; try { renderDesignConfirm(sessions); } catch { /* 确认卡渲染失败不影响通知 */ } }
-      const visible = doc?.visibilityState !== 'hidden';
-      controller.syncCards(state?.cards, state?.nodeEvents, sessions, { appVisible: visible, activeSessionId: win?.AutoloopActiveSession || null });
+      controller.setBadge(F.badgeCount(state?.cards, sessions));
       try { clearHandled(state?.cards, sessions, { force }); clearActiveSession({ force: true }); } catch { /* 撤销失败不影响主流程 */ }
     } catch (error) {
       if (error?.status === 401) controller.handleUnauthorized();
@@ -405,8 +402,6 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     ...prev,
     setBadge: count => { try { prev.setBadge?.(count); } catch { /* 前序钩子失败不影响原生角标 */ } return setBadge(count); },
     refresh: options => { try { prev.refresh?.(); } catch { /* 同上 */ } return refreshState(options); },
-    publishCard: card => controller.publishCard(card),
-    publishNodeDone: event => controller.publishNodeDone(event),
     syncContext: () => syncContext(),
     handleUnauthorized: () => controller.handleUnauthorized(),
   };

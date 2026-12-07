@@ -378,17 +378,19 @@ test('mount 设置开关：点击切换偏好并同步直复上下文下发', as
   assert.deepEqual(bridge.payloads('setReplyContext').at(-1), { deviceToken: 'device-token', baseUrl: 'https://auto.example' }, '重开后恢复下发');
 });
 
-test('hooks.notify.refresh 拉取状态生成通知并同步角标', async () => {
+test('hooks.notify.refresh 不生成本地通知，仍同步待办和权限角标', async () => {
   const bridge = fakeBridge();
   const doc = fakeDoc(['notify-root']);
   const win = { AutoloopNotify: bridge, location: { origin: 'https://auto.example' } };
   const state = fakeState({ phase: 'unlocked', connection: 'online', needsBind: false });
   const hooks = { notify: {} };
+  let revision = 0;
   const ctx = {
     state, hooks,
     client: {
       tokenStore: { get: async () => 'device-token' },
       api: async key => {
+        if (key === 'sessions') return [{ id: 's1', kind: 'normal', messages: [{ role: 'assistant', content: `回复${revision}` }], pendingPermissions: [{ id: `p${revision}` }] }];
         assert.equal(key, 'state');
         return { cards: [card(1)], nodeEvents: [nodeDone()] };
       },
@@ -397,10 +399,11 @@ test('hooks.notify.refresh 拉取状态生成通知并同步角标', async () =>
   const timers = [];
   mountWith(ctx, win, doc, {}, timers);
   await hooks.notify.refresh();
-  assert.equal(bridge.of('notify').length, 2, '待办与节点完成各一条');
-  assert.deepEqual(bridge.of('setBadge').map(c => c[1]), [1]);
-  await hooks.notify.refresh();
-  assert.equal(bridge.of('notify').length, 2, '刷新不重复通知同一事项');
+  assert.equal(bridge.of('notify').length, 0, '页面刷新不生成本地通知');
+  assert.deepEqual(bridge.of('setBadge').map(c => c[1]), [2]);
+  revision += 1;
+  await hooks.notify.refresh({ force: true });
+  assert.equal(bridge.of('notify').length, 0, '后续刷新仍不生成本地通知');
 });
 
 test('hooks.notify.refresh 遇 401 时清除直复上下文，不把授权失效当普通断线', async () => {
@@ -419,7 +422,7 @@ test('hooks.notify.refresh 遇 401 时清除直复上下文，不把授权失效
   await hooks.notify.refresh();
   assert.deepEqual(bridge.payloads('setReplyContext').at(-1), { deviceToken: '', baseUrl: '' }, '401 清除原生直复上下文');
   assert.doesNotThrow(() => hooks.notify.setBadge(2));
-  assert.doesNotThrow(() => hooks.notify.publishCard(card(1)));
+  assert.equal(hooks.notify.publishCard, undefined);
 });
 
 test('mount 覆盖默认空操作钩子且桥缺失时仍可安全调用', async () => {
