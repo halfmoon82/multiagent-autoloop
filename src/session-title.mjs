@@ -22,3 +22,25 @@ export function originalPromptText(value) {
   }
   return text;
 }
+
+export function initialTaskTitle(value) {
+  const original = originalPromptText(value);
+  // 本地提取动作与对象，不调用模型：准备步骤、礼貌用语和问题的后续影响不占任务标题。
+  const clauses = original.split(/[。！？；;，,\n]|(?:然后|接下来|最后|再|并)(?=请|帮|修复|解决|新增|添加|实现|优化|调整|重构|排查)/u)
+    .map(clause => clause.replace(/\s+/g, ' ').trim().replace(/^(?:(?:请|麻烦|帮我|替我|给我|帮忙|先|再|然后|接下来|最后|仔细|认真|尽快|直接)\s*)+/u, '')
+      .replace(/^(?:please\s+|then\s+|could you\s+|can you\s+|help me\s+)+/i, '').trim())
+    .filter(Boolean);
+  const deliverable = /^(?:修复|解决|新增|添加|实现|优化|调整|重构|改造|创建|开发|更新|迁移|整理|编写|生成|设计|fix\b|add\b|implement\b|update\b|create\b|build\b|refactor\b)/i;
+  const investigation = /^(?:排查|分析|检查|核实|调查|研究|对比|review\b|investigate\b|analyze\b|check\b)/i;
+  const intent = clauses.find(clause => deliverable.test(clause))
+    || clauses.find(clause => investigation.test(clause)) || clauses[0] || '';
+  const phrase = intent.replace(/(?:之后|以后|后(?=无法|不能)|以便|从而|导致|\s+before\s+|\s+after\s+).*$/i, '')
+    .replace(/(?:的问题|这件事|这项任务)[。.]?$/u, '').replace(/[。.!?]+$/, '').trim();
+  // 按词收束，避免把英文单词或中文词语切成残片。
+  let title = '';
+  for (const { segment } of new Intl.Segmenter('zh', { granularity: 'word' }).segment(phrase)) {
+    if (Array.from(title + segment).length > 16) break;
+    title += segment;
+  }
+  return title.trim() || Array.from(phrase).slice(0, 16).join('') || '会话';
+}

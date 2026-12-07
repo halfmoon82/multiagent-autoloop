@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { originalPromptText } from '../src/session-title.mjs';
+import { originalPromptText, initialTaskTitle } from '../src/session-title.mjs';
 import { originalPromptText as webCopy, sessionTitle } from '../public/views.mjs';
 import { originalPromptText as appCopy, archiveSearchSummary as appSummary } from '../mobile/app/www/pages/sessions.mjs';
 import { archiveSearchSummary, SessionArchive } from '../src/session-archive.mjs';
@@ -10,6 +10,22 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const wrap = (id, prompt, transcript = '【主人】hi') => `【会话续跑】这是此前调度会话（${id}，项目 /p）的最近 1 条记录。\n\n请阅读本仓库 AGENTS.md 等资料后接着推进。\n\n【首轮调度说明】\n${prompt}\n\n【最近转录】\n${transcript}`;
+
+test('创建标题从长说明提取实际任务，忽略铺垫、背景及后续步骤', () => {
+  const cases = [
+    ['请先仔细看看当前项目里面已有的实现方式和相关文档，然后帮我修复手机通知标题被截断后无法辨认原任务的问题', '修复手机通知标题被截断'],
+    ['现在手机收到的消息很难分辨。请帮我修复通知标题，然后运行测试。', '修复通知标题'],
+    ['先阅读项目文档并分析现有实现，再新增设备离线提醒功能，最后汇报结果。', '新增设备离线提醒功能'],
+    ['不要删除历史消息。请修复会话搜索结果重复的问题。', '修复会话搜索结果重复'],
+    ['Please read the existing documentation first, then fix notification titles before running tests.', 'fix notification'],
+  ];
+  for (const [prompt, expected] of cases) {
+    assert.equal(initialTaskTitle(prompt), expected, prompt);
+    assert.equal(initialTaskTitle(wrap('original', prompt)), expected);
+  }
+  assert.equal(initialTaskTitle('修复登录超时'), '修复登录超时');
+  assert.equal(initialTaskTitle(''), '会话');
+});
 
 test('续跑包装被剥掉，三份实现口径一致', () => {
   const once = wrap('aaaa1111', '修复登录超时');
@@ -36,4 +52,10 @@ test('服务端摘要、归档搜索、网页端、App 端标题都用原任务�
   assert.equal(archiveSearchSummary({ prompt, messages: [] }).title, '修复登录超时');
   assert.equal(appSummary({ prompt, messages: [] }).title, '修复登录超时');
   assert.equal(sessionTitle({ id: 's1', prompt, messages: [] }), '修复登录超时');
+});
+
+test('已固定的原任务标题优先于续跑提示和后续回复', () => {
+  const session = { id: 's1', taskTitle: '多平台通知格式', prompt: wrap('aaaa1111', '其他包装'), messages: [{ role: 'agent', text: '本轮不同回复' }] };
+  assert.equal(mobileSessionSummaries([session])[0].title, '多平台通知格式');
+  assert.equal(archiveSearchSummary(session).title, '多平台通知格式');
 });

@@ -39,6 +39,7 @@ function normalizeRecord(input) {
     project: text(input.project, 500),
     agent: text(input.agent, 120) || 'Codex ACP',
     prompt: text(input.prompt, 4000),
+    taskTitle: text(input.taskTitle, 160),
     continuedFrom: ID_PATTERN.test(input.continuedFrom || '') ? input.continuedFrom : null,
     messages,
     createdAt: iso(input.createdAt) || new Date().toISOString(),
@@ -220,7 +221,7 @@ export function archiveSearchSummary(record) {
   const messages = Array.isArray(record?.messages) ? record.messages : [];
   const firstUser = messages.find(message => message?.role === 'user' && message.text);
   const lastAgent = [...messages].reverse().find(message => message?.role !== 'user' && message?.text);
-  const title = oneLine(originalPromptText(firstUser?.text || record?.prompt || '')).slice(0, 120);
+  const title = oneLine(record?.taskTitle || originalPromptText(firstUser?.text || record?.prompt || '')).slice(0, 120);
   const summary = oneLine(lastAgent?.text || '').slice(0, SUMMARY_MAX);
   return { title, summary };
 }

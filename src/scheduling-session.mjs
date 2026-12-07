@@ -34,7 +34,7 @@ const ATTACHMENT_TEXT_LIMIT = 12000;
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete } from './session-closeout.mjs';
-import { originalPromptText } from './session-title.mjs';
+import { originalPromptText, initialTaskTitle } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -111,6 +111,7 @@ const shortProjectLabel = value => {
   if (!text) return '';
   return text.split(/[/\\]/).filter(Boolean).pop() || text;
 };
+const archivedTaskTitle = record => record.taskTitle || initialTaskTitle(record.messages?.find(message => message.role === 'user' && message.text)?.text || record.prompt);
 
 export function mobileSessionSummaries(sessions = []) {
   return (Array.isArray(sessions) ? sessions : [])
@@ -123,7 +124,7 @@ export function mobileSessionSummaries(sessions = []) {
         id: session.id,
         kind,
         kindLabel: SESSION_KIND_LABELS[kind],
-        title: originalPromptText(session.prompt).slice(0, 120) || '会话',
+        title: session.taskTitle || originalPromptText(session.prompt).slice(0, 120) || '会话',
         project,
         projectLabel: shortProjectLabel(project),
         status: String(session.status ?? '').trim() || null,
@@ -323,6 +324,7 @@ function toPublicSession(record) {
     status: record.status,
     statusText: statusLabel(record.status),
     project: record.project,
+    title: record.taskTitle || originalPromptText(record.prompt).slice(0, 120) || '会话',
     writableDir: record.writableDir,
     continuedFrom: record.continuedFrom || null,
     planApproved: record.planApproved === true,
@@ -562,6 +564,7 @@ export class SchedulingSessionManager {
         writableDir: null,
         continuedFrom: item.continuedFrom || null,
         prompt: item.prompt || '',
+        taskTitle: archivedTaskTitle(item),
         queue: [],
         interruptRequested: false,
         stopReason: item.endStatus === 'interrupted' ? 'interrupted' : null,
@@ -671,10 +674,12 @@ export class SchedulingSessionManager {
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
     const sessionCwd = this.#projectCwd(projectId);
+    let taskTitle = initialTaskTitle(prompt);
     if (continuedFrom) {
       if (!this.archive) throw new SchedulingSessionError('会话存档不可用', { status: 503 });
       const prior = await this.archive.read(continuedFrom);
       if (this.#archivedWorkspace(prior) !== sessionCwd) throw new SchedulingSessionError('项目绑定不一致：续聊项目与原会话不同', { status: 409 });
+      taskTitle = archivedTaskTitle(prior);
     }
     if (workerParent) {
       const parent = this.sessions.get(workerParent) || this.#startingHubParent(workerParent);
@@ -733,7 +738,7 @@ export class SchedulingSessionManager {
       }
       const startup = { fingerprint };
       this.startingHubSessions.set(sessionCwd, startup);
-      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, guide: base, continuedFrom, startup });
+      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, guide: base, continuedFrom, taskTitle, startup });
       try { return await startup.promise; }
       finally { this.startingHubSessions.delete(sessionCwd); }
     }
@@ -807,6 +812,7 @@ export class SchedulingSessionManager {
       project: projectId,
       writableDir: this.writableDir,
       continuedFrom,
+      taskTitle,
       planApproved: sessionKind === 'design' && planApproved === true,
       prompt: text,
       queue: [],
@@ -1038,7 +1044,7 @@ export class SchedulingSessionManager {
     };
   }
 
-  async #startHubSession({ projectId, sessionCwd, text: rawText, guide = '', continuedFrom, startup }) {
+  async #startHubSession({ projectId, sessionCwd, text: rawText, guide = '', continuedFrom, taskTitle, startup }) {
     const file = this.runtimeRoot ? path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(projectId).digest('hex')}.json`) : null;
     let id = randomUUID();
     if (file) {
@@ -1078,6 +1084,7 @@ export class SchedulingSessionManager {
       project: projectId,
       writableDir: null,
       continuedFrom,
+      taskTitle,
       planApproved: false,
       prompt: text,
       queue: [],
@@ -1960,6 +1967,7 @@ ${manifest}`;
       project: record.project,
       agent: record.agent,
       prompt: record.prompt,
+      taskTitle: record.taskTitle,
       continuedFrom: record.continuedFrom,
       messages: record.messages,
       createdAt: record.createdAt,

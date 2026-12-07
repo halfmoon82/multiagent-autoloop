@@ -66,6 +66,19 @@ test('推送正文包含来源、项目、任务和回复开头且总长不超�
   for (const part of ['笔记本', '项目A', '修复登录', '已完成']) assert.ok(body.includes(part), part);
 });
 
+test('长项目名称优先保留可辨认前缀，同时保留任务和回复', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')], { consoleName: '公司' });
+  const descriptor = buildSessionReplyNotification({ id: 's', kind: 'normal', title: '多平台通知格式', project: '/p/multiagent-autoloop', messages: [{ role: 'agent', text: '已完成修复和测试', at: '2026-12-07T00:00:00Z' }] });
+  await dispatcher.dispatch(descriptor);
+  const { title, body } = fake.calls.sends[0].body.message.notification;
+  assert.ok([...title + body].length <= 30);
+  assert.ok(body.includes('【公司】'));
+  assert.ok(body.includes('multiage'));
+  assert.ok(body.includes('多平台通'));
+  assert.ok(body.includes('已完'));
+});
+
 test('偏好过滤矩阵：全局关/本控制台关的设备不收推送，缺省开启', async () => {
   const fake = fakeHuawei();
   const devices = [device('on'), device('masterOff', { master: false }), device('consoleOff', { console: false }), { id: 'noprefs', pushToken: 'push-token-noprefs-xxxx', platform: 'hms', origin: ORIGIN }];
