@@ -133,6 +133,21 @@ const REVIVE_REASONS = { blocked: ['blocked-resolved', 'change-approach'], gated
 export const QUEUE_HEARTBEAT_MAX_MS = 2 * 60 * 60 * 1000; // 排队心跳上限：超过 2 小时无人接单，停刷并按最后心跳告警
 export const WAIT_MIN_PARK_MS = 4 * 3600 * 1000;
 export const WAIT_STALL_LIMIT = 3;
+
+// waiting 锚点闸（#711）：waiting 仅限可核验外部等待，回执必须带 anchor 说明在等哪一类外部条件；
+// 缺 anchor 或理由自述的是 worker 自己该做的动作（推送/开 PR/补配置/权限）→ 不按 waiting 受理，
+// 降级 failed 烧 attempt 走重试/换打法——假等待不该静默停靠到远期 dueAt 无人发现（2026-12-07 tjfund 事故）。
+export const WAITING_ANCHORS = new Set(['time-window', 'quota-reset', 'upstream', 'owner-decision', 'external-event']);
+// 自助动作词只收「明确是 worker 自己交付步骤」的写法，避免误伤「等上游完成推送」类真外部等待；
+// owner-decision（等主人配置/授权）整体豁免。
+const WAITING_SELF_ACTION = /推送(远端|分支|到)|开\s?PR|创建\s?PR|git\s?push|提交(代码|并|后)|补(齐|上)?配置|缺少?配置|权限不足|缺少?权限/i;
+export function waitingAnchorProblem(detail) {
+  const anchor = String(detail?.anchor ?? '').trim();
+  if (!WAITING_ANCHORS.has(anchor)) return 'waiting 仅限可核验外部等待且必须带 anchor（time-window/quota-reset/upstream/owner-decision/external-event）；环境/权限/推送类问题请报 failed 并附错误原文';
+  const reason = String(detail?.reason ?? detail?.tests ?? '');
+  if (anchor !== 'owner-decision' && WAITING_SELF_ACTION.test(reason)) return `waiting 理由自述的是 worker 自助动作（${reason.slice(0, 80)}），不是外部等待；请直接执行，做不到就报 failed 附错误原文`;
+  return null;
+}
 const WAIT_HISTORY_LIMIT = 20; // 审计有界：长链多次等待不无限增长
 const pushWaitHistory = (n, entry) => {
   n.waitHistory ||= [];
@@ -224,9 +239,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const receiptFail = run.role === 'dev'
       ? '"outcome":"failed","detail":{"tests":"<失败原因与已跑测试结论>"}'
       : '"outcome":"rework","detail":{"pr":0,"head":"<审阅的真实提交 SHA>","p0":0,"p1":0,"p2":0,"p3":0,"tests":"<真实测试结论>"}';
-    // 长时等待回执（#455）：窗口未满/依赖未到期时如实报 waiting 并给到期时间——不计失败、到期自动复活；
+    // 长时等待回执（#455）：窗口未满/依赖未到期时如实报 waiting 并给到期时间与锚点——不计失败、到期自动复活；
     // 不要为此报 failed（会烧重试次数），也不要自造 DEV-BLOCKED 之外的词（历史写法会被归一到 waiting）。
-    const receiptWait = '"outcome":"waiting","detail":{"dueAt":"<到期时间：ISO 或 YYYY-MM-DD>","reason":"<在等什么、为什么现在做不了>"}';
+    // 锚点闸（#711）：waiting 仅限可核验外部等待；疑似缺配置/缺权限/要推送提交开 PR 等自己该做的动作一律报 failed 附错误原文，
+    // 缺 anchor 或理由自述自助动作的 waiting 会被降级 failed。
+    const receiptWait = '"outcome":"waiting","detail":{"anchor":"<time-window|quota-reset|upstream|owner-decision|external-event>","dueAt":"<到期时间：ISO 或 YYYY-MM-DD>","reason":"<在等什么可核验外部条件>"}';
     const receiptLine = detail => JSON.stringify({ events: [{ id: run.expectedAdvanceId, type: "dag.node.advance",
       subject: `dag-${seg(id)}`, summary: "一句话结论", detail: JSON.stringify({ advanceId: run.expectedAdvanceId,
         runId: run.runId, nodeId: id, role: run.role, generation: run.generation, attempt: run.attempt, ...JSON.parse(`{${detail}}`) }) }] });
@@ -415,10 +432,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const stallCount = unadvanced ? (prev.stallCount || 0) + 1 : 0;
     const escalated = Boolean(due) && stallCount >= WAIT_STALL_LIMIT;
     const dueAtMs = !due || escalated ? null : due.ms > at ? due.ms : at + WAIT_MIN_PARK_MS;
-    // 报告里写的到期时间在回执落地时已经过去：阻塞条件很可能已经解除（PR 已合并/窗口已到），
-    // 但控制器自己判断不了。标 needsReview，由 dag-stall 巡检 15 分钟后叫醒调度会话核实——
-    // 否则会像 2026-12-04 整合审阅那样静默冷却 4 小时，只能靠主人肉眼发现问题。
-    const needsReview = Boolean(due && due.ms <= at);
+    // 两种需要人核实的等待（控制器自己判断不了阻塞条件，靠 dag-stall 巡检 15 分钟后叫醒调度会话）：
+    // 1) 报告到期时间在回执落地时已经过去（2026-12-04 整合审阅事故：静默冷却 4 小时靠主人肉眼发现）；
+    // 2) 到期时间距今超过 WAIT_MIN_PARK_MS 的远期停靠（#711：远期 dueAt + 不可核验理由会静默拖住整条链）。
+    const needsReview = Boolean(due && (due.ms <= at || due.ms - at > WAIT_MIN_PARK_MS));
     n.state = 'waiting'; n.todo = null;
     n.blockedRole = null; n.blockedReason = null;
     n.waiting = {
@@ -463,7 +480,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         generation: run.generation, attempt: run.attempt, outcome: run.outcome, recordedAt: now(),
       };
     }
-    if (run.role === 'dev' && run.outcome === 'waiting') return parkWaiting(root, st, id, run);
+    if (run.role === 'dev' && run.outcome === 'waiting') {
+      const anchorProblem = waitingAnchorProblem(run.appliedAdvance?.result?.detail || {});
+      if (anchorProblem) return failure(root, st, id, run, `waiting-unverifiable:${anchorProblem}`);
+      return parkWaiting(root, st, id, run);
+    }
     if (!SUCCESS.has(run.outcome)) return failure(root, st, id, run.role === 'dev' ? run : latest(root, id, 'dev'), `outcome:${run.outcome}`);
     // producesPr:false（部署类节点）：交付物是线上状态而非提交，dev 完成回执不走 commitPr，直接进独立审阅核对部署证据。
     // 未声明的节点行为不变：无提交仍按 nothing-to-publish 失败重派。

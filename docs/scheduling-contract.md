@@ -366,9 +366,15 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 `no-valid-advance` 失败，满 3 次自动 gate 成 `outcome:failed`，总览误显示「等待人工决策」，
 实际没有任何事等用户决定（run dagrun-mx3c18v6 / n4-sampling-14d 实证）。
 
-- **回执契约**：dev 回执 `outcome` 增加 `waiting`，`detail` 带 `dueAt`（ISO 或 `YYYY-MM-DD`，也可 epoch 毫秒）
-  与 `reason`。仅 dev 角色开放；review 契约仍只有 accepted/rework，审阅写 waiting 按既有
+- **回执契约**：dev 回执 `outcome` 增加 `waiting`，`detail` 带 `anchor`、`dueAt`（ISO 或 `YYYY-MM-DD`，
+  也可 epoch 毫秒）与 `reason`。仅 dev 角色开放；review 契约仍只有 accepted/rework，审阅写 waiting 按既有
   无法识别 outcome 口径收敛。
+- **锚点闸（2026-12-07 #711）**：`anchor` 必填，枚举 `time-window`（窗口未到）/ `quota-reset`（配额重置）/
+  `upstream`（上游节点或外部服务）/ `owner-decision`（等主人卡片）/ `external-event`（其他可核验外部事件）。
+  缺 anchor，或理由自述的是 worker 自助动作（推送远端/分支、开 PR、git push、提交代码、补配置、权限不足等；
+  `owner-decision` 豁免）→ 不按 waiting 受理，降级 failed（原因 `waiting-unverifiable:<具体问题>`）烧 attempt
+  走重试/换打法——waiting 仅限可核验外部等待，环境/权限/推送类问题本就该报 failed 附错误原文。
+  背景：远期 dueAt + 不可核验理由的等待曾静默拖住整条链 24 小时，靠主人肉眼发现（tjfund 事故）。
 - **节点语义**：节点转 `waiting`（等待到期）——不计失败、不烧 attempt 预算、不触发 gate；槽位照常释放
   （WIP 保全 fail closed）。`waiting` 班从「满 3 换打法 / gate」判定中扣除（`effectiveAttempt`），
   attempt 编号仍单调递增可追溯。
@@ -390,6 +396,9 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
   故：① 过去的 dueAt 冷却到 `now + WAIT_MIN_PARK_MS`（4 小时）最小停靠；② 连续「dueAt 未推进」
   （报告到期时间不晚于上一次停靠）满 `WAIT_STALL_LIMIT`（3，与重试纪律同构）次 → 转调度会话接手，
   不再排自动复活（进 waiting 时唤醒 + dormant 兜底），dueAt 有推进则计数重置。waitHistory 审计有界（20 条）。
+- **远期停靠核实（2026-12-07 #711）**：到期时间距今超过 `WAIT_MIN_PARK_MS`（4 小时）的等待，即便受理也标
+  `needsReview`，由 dag-stall `findDagWaitingNeedsReview` 15 分钟后叫醒调度会话核实等待理由——把「已过期才
+  review」推广为「过期或远期都 review」；4 小时内到期的合法等待不打扰。
 - **静默停靠兜底（2026-12-01 复审 P2-2 加固）**：无自动复活计划的 waiting（缺 dueAt / 已转人工）唯一通知是
   进入时一次边沿唤醒，notifyProgress 失败或重启即丢。dag-stall 新增 `findDagWaitingDormant`：
   「waiting 且无 dueAtMs 且持续超 `WAITING_DORMANT_THRESHOLD_MS`（1 小时，与 blocked dormant 同口径）」
