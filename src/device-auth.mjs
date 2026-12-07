@@ -253,14 +253,15 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
 
     // 推送 token 注册（Spec §3：{ token, platform: 'hms' }）：绑定到调用设备自身，token 明文只落盘、不进公开结构与审计。
     // origin 为 App 访问本控制台所用的地址，推送载荷以它作 consoleOrigin，App 据此切到来源控制台。
-    setPushToken(token, { token: pushToken, platform } = {}, { origin = null } = {}) {
+    setPushToken(token, { token: pushToken, platform, consoleName } = {}, { origin = null } = {}) {
       const device = authorizedByToken(token);
       if (!device) throw new DeviceAuthError(403, '设备未授权或已解除授权', 'FORBIDDEN');
       if (!PUSH_PLATFORMS.includes(platform)) throw new DeviceAuthError(400, '不支持的推送通道', 'INVALID_INPUT');
       if (typeof pushToken !== 'string' || !PUSH_TOKEN_PATTERN.test(pushToken)) throw new DeviceAuthError(400, '推送 token 不合法', 'INVALID_INPUT');
       // 同一 token 只属于一台设备：重装/换绑后旧设备记录不再重复推送。
       for (const other of data.devices) if (other !== device && other?.push?.token === pushToken) delete other.push;
-      device.push = { token: pushToken, platform, origin: typeof origin === 'string' && origin ? origin : null, updatedAt: stamp() };
+      const name = typeof consoleName === 'string' ? Array.from(consoleName.replace(/[\x00-\x1f\x7f]/g, '').trim()).slice(0, 40).join('') : '';
+      device.push = { token: pushToken, platform, origin: typeof origin === 'string' && origin ? origin : null, consoleName: name || null, updatedAt: stamp() };
       record('push.register', { deviceId: device.id, platform }, 'device');
       flush();
       return publicDevice(device);
@@ -304,7 +305,7 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
     listPushTargets() {
       return data.devices
         .filter(item => item && item.status === 'authorized' && item.push?.token)
-        .map(item => ({ id: item.id, platform: item.push.platform || 'hms', pushToken: item.push.token, origin: item.push.origin || null, prefs: normalizePrefs(item.prefs) }));
+        .map(item => ({ id: item.id, platform: item.push.platform || 'hms', pushToken: item.push.token, origin: item.push.origin || null, consoleName: item.push.consoleName || null, prefs: normalizePrefs(item.prefs) }));
     },
 
     // 其他设备拉取最新一致状态；被解除授权的凭据无法读取。

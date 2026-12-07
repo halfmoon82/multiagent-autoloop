@@ -1011,7 +1011,7 @@ export function createConsoleServer(config, schedulingSessions) {
   server.listSessions = () => schedulingSessions.list();
   // 推送分发器：华为凭据未配置则 enabled=false（整体停用，轮询通知不受影响）；设备×偏好取自同一设备台账。
   server.pushDispatcher = createPushDispatcher({
-    huawei: config.huaweiPush, consoleName: config.consoleName || null, listTargets: () => deviceAuth.listPushTargets(), log: message => console.error(message),
+    huawei: config.huaweiPush, consoleName: config.consoleName || null, publicHost: config.publicHost || null, listTargets: () => deviceAuth.listPushTargets(), log: message => console.error(message),
   });
   server.on('close', () => schedulingSessions.dispose?.());
   return server;

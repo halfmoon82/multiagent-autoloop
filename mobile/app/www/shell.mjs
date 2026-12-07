@@ -542,8 +542,8 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
 export const CONSOLES_KEY = 'consoles';
 export const CURRENT_CONSOLE_KEY = 'current-console';
 
-// 自定义显示名（console-custom-name / issue #365）：名称只写在安全存储的控制台清单里，
-// 不上传、不进 URL、不写普通浏览器存储。名称为可选字段：空或超长（>40 字）按地址回落并给就地提示。
+// 自定义显示名保存在安全存储的控制台清单，推送登记时同步到对应控制台；不进 URL 或普通浏览器存储。
+// 名称为空或超长（>40 字）时按地址回落并给就地提示。
 export const CONSOLE_NAME_MAX_LENGTH = 40;
 export const CONSOLE_NAME_UNSET_HINT = '未命名（按地址显示）';
 

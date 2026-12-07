@@ -105,6 +105,12 @@ test('偏好与来源控制台随目标列表输出，供分发器过滤与标�
   assert.equal(target.origin, origin);
 });
 
+test('设备登记的控制台名称随推送目标保存', async t => {
+  const { store, call } = await setup(t);
+  assert.equal((await call('POST', '/api/mobile/push-token', { token: PUSH_TOKEN, platform: 'hms', consoleName: '书房' })).status, 200);
+  assert.equal(store.listPushTargets()[0].consoleName, '书房');
+});
+
 test('server 暴露 pushDispatcher：华为凭据未配置时停用', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'push-token-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -226,6 +226,7 @@ function boot() {
     switchConsole: origin => selectConsole(origin),
     removeConsole: origin => removeConsole(origin),
     addConsole: () => startAddConsole(),
+    changed: notifyConsoles,
     subscribe(fn) { consoleListeners.add(fn); return () => consoleListeners.delete(fn); },
   };
   // 原生桥缺省时保持空操作；注入后只覆盖对应钩子，不改其他节点的实现。

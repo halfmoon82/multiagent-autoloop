@@ -46,15 +46,20 @@ export function createPushRegistration({
     let failed = false;
     let entries = [];
     try { entries = listConsoles() || []; } catch { return; }
-    for (const { origin } of entries) {
-      if (!origin || uploaded.get(origin) === pushToken) continue;
+    for (const { origin, name } of entries) {
+      if (!origin) continue;
+      let fallback = '';
+      try { fallback = new URL(origin).host; } catch { continue; }
+      const consoleName = typeof name === 'string' && name.trim() !== fallback ? name.trim() : '';
+      const registrationKey = JSON.stringify([pushToken, consoleName]);
+      if (uploaded.get(origin) === registrationKey) continue;
       let deviceToken = null;
       try { deviceToken = await tokenFor(origin); } catch { failed = true; continue; }
       if (!deviceToken || rejected.get(origin) === deviceToken) continue; // 未绑定/已被拒：不发必然 401 的请求
       deviceTokens.set(origin, deviceToken);
       try {
-        const code = await call('POST', origin, deviceToken, { token: pushToken, platform: PUSH_PLATFORM });
-        if (code >= 200 && code < 300) uploaded.set(origin, pushToken);
+        const code = await call('POST', origin, deviceToken, { token: pushToken, platform: PUSH_PLATFORM, ...(consoleName ? { consoleName } : {}) });
+        if (code >= 200 && code < 300) uploaded.set(origin, registrationKey);
         else if (code === 401 || code === 403) {
           rejected.set(origin, deviceToken);
           try { onUnauthorized?.(origin); } catch { /* 同上 */ }

@@ -97,6 +97,20 @@ test('同一 token 已上传成功的控制台不重复上传；token 刷新后�
   assert.ok(s.fetchImpl.calls.slice(2).every(c => c.body.token === 'hms-token-0002'));
 });
 
+test('控制台名称变化时重新登记，未变化时不重复上传', async () => {
+  const consoles = [{ origin: A, name: '书房' }];
+  const s = setup({ consoles });
+  s.reg.start();
+  s.win.emit('autoloop:push-token', { token: 'hms-token-0001' });
+  await s.reg.idle();
+  assert.equal(s.fetchImpl.calls[0].body.consoleName, '书房');
+  consoles[0].name = '办公室';
+  await s.reg.sync();
+  assert.equal(s.fetchImpl.calls[1].body.consoleName, '办公室');
+  await s.reg.sync();
+  assert.equal(s.fetchImpl.calls.length, 2);
+});
+
 test('新增控制台后 sync 只补传新控制台', async () => {
   const consoles = [{ origin: A }];
   const tokens = { [A]: 'dev-a', [B]: 'dev-b' };

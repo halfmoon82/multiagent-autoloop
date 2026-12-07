@@ -177,6 +177,25 @@ test('consoleName 缺省取来源地址的主机名，并做清洗截断', async
   assert.equal(JSON.parse(fake.calls.sends[0].body.message.data).consoleName, 'laptop.example.com');
 });
 
+test('设备名称优先，未命名时用公网域名，不影响点击来源', async () => {
+  const fake = fakeHuawei();
+  const devices = [{ ...device('a'), origin: 'http://127.0.0.1:50761', consoleName: '书房' }, { ...device('b'), origin: 'http://127.0.0.1:50761' }];
+  const dispatcher = createPushDispatcher({ huawei, publicHost: 'public.example.com', listTargets: () => devices, fetchImpl: fake.fetchImpl, now: fake.now });
+  await dispatcher.dispatch(todo());
+  const payloads = fake.calls.sends.map(call => JSON.parse(call.body.message.data));
+  assert.deepEqual(payloads.map(data => data.consoleName), ['书房', 'public.example.com']);
+  assert.ok(payloads.every(data => data.consoleOrigin === 'http://127.0.0.1:50761'));
+});
+
+test('没有可用名称或公网域名时不把本机地址写进通知', async () => {
+  const fake = fakeHuawei();
+  const dispatcher = createPushDispatcher({ huawei, listTargets: () => [{ ...device('a'), origin: 'http://127.0.0.1:50761' }], fetchImpl: fake.fetchImpl, now: fake.now });
+  await dispatcher.dispatch(todo());
+  const message = fake.calls.sends[0].body.message;
+  assert.ok(message.notification.body.includes('【控制台】'));
+  assert.ok(!message.notification.body.includes('127.0.0.1'));
+});
+
 test('点击跳转拉起本仓库 App（包名取 capacitor appId），不是臆造包名', async () => {
   const { readFileSync } = await import('node:fs');
   const appId = JSON.parse(readFileSync(new URL('../mobile/app/capacitor.config.json', import.meta.url), 'utf8')).appId;
