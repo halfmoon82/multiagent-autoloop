@@ -302,6 +302,29 @@ test('网页浏览器：状态行一行小字无胶囊无圆点，空闲隐藏�
   assert.deepEqual(errors, []);
 });
 
+// 回归（PR #695 第 2 轮审阅）：按住钉卡（pressedTarget）在 pointerup 后延一拍才清，
+// click 处理器里同步触发的 render 不得被「按住」判定冻结——打断带内容必须立即上屏。
+// pointerdown→pointerup→click 在同一个任务里同步派发，排除 setTimeout 抢先清掉的偶然通过。
+test('网页浏览器：按下-松开-点击同拍派发时，打断带内容仍立即上屏（按住钉卡不冻结乐观上屏）', { skip: browserSkip }, async t => {
+  const record = webRecord({ status: 'running', statusText: '运行中', busy: true, turnStartedAt: new Date().toISOString() });
+  let release;
+  const { page, calls, errors } = await openWebSession(t, record, calls => ({
+    async send(id, text, options) { calls.push(['send', text, options]); await new Promise(resolve => { release = resolve; }); return { ...record }; },
+  }));
+  await page.getByLabel('发消息给会话 w1').fill('换个思路');
+  const shown = await page.evaluate(() => {
+    const button = [...document.querySelectorAll('button')].find(node => node.textContent.trim() === '打断');
+    for (const type of ['pointerdown', 'pointerup']) button.dispatchEvent(new PointerEvent(type, { bubbles: true, composed: true }));
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+    return document.querySelector('#session-workspace').innerText.includes('换个思路');
+  });
+  assert.equal(shown, true, 'click 同步渲染后乐观气泡必须已在页面上');
+  await page.waitForFunction(() => document.querySelector('#session-workspace').innerText.includes('换个思路'), null, { timeout: 3000 });
+  assert.deepEqual(calls.at(-1), ['send', '换个思路', { interrupt: true, attachments: [] }]);
+  release?.();
+  assert.deepEqual(errors, []);
+});
+
 test('网页浏览器：立即引导排队消息；编辑排队消息时轮询刷新不打断输入', { skip: browserSkip }, async t => {
   const record = webRecord({ status: 'running', statusText: '运行中', busy: true, turnStartedAt: new Date().toISOString(), queue: [{ id: 'q1', text: '改成两列', at: '' }, { id: 'q2', text: '再加一张图', at: '' }] });
   record.queued = record.queue; record.queuedCount = 2;

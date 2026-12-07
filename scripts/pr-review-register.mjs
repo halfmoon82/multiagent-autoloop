@@ -3,16 +3,17 @@
 //
 // 为什么需要：自动登记只读控制台权限审计里「普通会话」的 gh pr create；调度会话 worker 里开的 PR
 // 不在其中，会一直没人在链上审（2026-12-04 实证 #652 挂 78 分钟、#664 靠人工补登记）。
-// 用法：node scripts/pr-review-register.mjs --repo <owner/name> --pr <号> [--round 1]
+// 用法：在 PR 所在项目目录里运行 node <控制台>/scripts/pr-review-register.mjs --repo <owner/name> --pr <号> --session <作者会话 ID> [--round 1]
+// 审阅链要求事件带作者会话（结论回传与返工都按它找会话），缺 --session 不投递，免得投出必被 BLOCKED 的事件。
 // 退出码：0 已投递（含中台按 PR+head 去重的重复投递）；1 参数错误/查不到配置；2 未投递（PR 不可登记）。
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { loadConsoleConfig } from '../src/config.mjs';
 import { hubRequest } from '../src/hub.mjs';
 import { registerPrForReview } from '../src/pr-review-sweep.mjs';
 
 const execFileAsync = promisify(execFile);
-const ALLOWED_REPOS = (process.env.PR_REVIEW_CHAIN_REPOS || 'halfmoon82/multiagent-autoloop').split(',').map(item => item.trim()).filter(Boolean);
 
 function args(argv = process.argv.slice(2)) {
   const out = {};
@@ -27,7 +28,12 @@ const options = args();
 const repo = String(options.repo || '').trim();
 const pr = Number(options.pr);
 if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(repo) || !Number.isSafeInteger(pr) || pr <= 0) {
-  console.error('用法：node scripts/pr-review-register.mjs --repo <owner/name> --pr <号> [--round 1]');
+  console.error('用法：node scripts/pr-review-register.mjs --repo <owner/name> --pr <号> --session <作者会话 ID> [--round 1]');
+  process.exit(1);
+}
+const session = String(options.session === true ? '' : options.session || '').trim();
+if (!/^[A-Za-z0-9_-]{1,128}$/.test(session)) {
+  console.error('缺少 --session <作者会话 ID>：审阅链按作者会话回传结论，没有它审阅会被 BLOCKED');
   process.exit(1);
 }
 const round = Number.isSafeInteger(Number(options.round)) && Number(options.round) > 0 ? Number(options.round) : 1;
@@ -46,9 +52,9 @@ const lookupPr = async ({ repo: name, pr: number }) => {
 };
 
 const result = await registerPrForReview({
-  repo, pr, round,
-  project: process.cwd(),
-  allowedRepos: ALLOWED_REPOS,
+  repo, pr, round, session,
+  project: process.cwd(), // 按当前目录（PR 所在项目）找该项目的审阅规则
+  rules: JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules || [],
   lookupPr,
   postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
 });

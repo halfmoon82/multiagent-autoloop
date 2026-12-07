@@ -1,11 +1,12 @@
 import { ChildProcess, spawn, execFile } from 'node:child_process';
+import { isRestartActive } from './service-restart.mjs';
 import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
 import { decideByKind, mergeCall, detectPrCreated } from './session-permission.mjs';
 import { buildReviewRequest } from './pr-review-chain.mjs';
-import { skipReview } from './pr-review-sweep.mjs';
+import { prRouteFor, skipReview } from './pr-review-sweep.mjs';
 import { postReviewRequestEvent } from './hub.mjs';
 import { loadConsoleConfig } from './config.mjs';
 import { verifyDocsOnlyPush } from './protected-push.mjs';
@@ -379,12 +380,6 @@ function summarizeUpdate(update) {
   return '收到会话更新';
 }
 
-// review-via-chain 名单：「PR独立审阅」规则的工作目录与合并命令绑定单一仓库，别的仓库的 PR 不能交给它。
-// 与 scripts/pr-review-sweep.mjs 同口径：PR_REVIEW_CHAIN_REPOS（逗号分隔）整体覆盖默认。
-export function reviewChainRepos(env = process.env) {
-  return String(env.PR_REVIEW_CHAIN_REPOS || 'halfmoon82/multiagent-autoloop').split(',').map(item => item.trim()).filter(Boolean);
-}
-
 // 生产装配：在会话工作目录里用 gh 查 PR（target 是 PR 链接或分支；缺省取当前分支），用事件来源密钥投 Hub。
 function defaultReviewDispatch(hubConfig) {
   const lookupPr = ({ target, repo, cwd }) => new Promise((resolve, reject) => {
@@ -398,7 +393,9 @@ function defaultReviewDispatch(hubConfig) {
       } catch (parseError) { reject(parseError); }
     });
   });
-  return { lookupPr, post: event => postReviewRequestEvent(hubConfig(), event), repos: null };
+  // 规则表按 PR 所在项目找审阅路由（与巡检同口径）
+  const readRules = () => { const config = hubConfig(); return JSON.parse(readFileSync(config.rulesFile || path.join(config.root, 'rules.json'), 'utf8')).rules || []; };
+  return { lookupPr, post: event => postReviewRequestEvent(hubConfig(), event), readRules };
 }
 
 export class SchedulingSessionManager {
@@ -662,8 +659,14 @@ export class SchedulingSessionManager {
     return { session, origin: toPublicSession(record), originClosed, closePending, closeError };
   }
 
+  // 安全重启维护门：检查空闲到停服之间不接新轮次，防止「查完空闲又派新活」。
+  #assertNotRestarting() {
+    if (isRestartActive(this.runtimeRoot)) throw new SchedulingSessionError('控制台或 Hub 正在安全重启，暂不接受新任务，请稍后再试', { status: 503 });
+  }
+
   async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false } = {}) {
     workerSignal?.throwIfAborted();
+    this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     const projectId = this.#validateProject(project);
     const sessionCwd = this.#projectCwd(projectId);
@@ -1216,6 +1219,7 @@ export class SchedulingSessionManager {
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     if (['closing', 'closed'].includes(record.status)) throw new SchedulingSessionError('会话已关闭，请开启新会话', { status: 409 });
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
+    this.#assertNotRestarting();
     const raw = String(text ?? '').trim();
     if (!interrupt || raw) this.#checkWorkspace(record);
     let enriched = raw;
@@ -1860,13 +1864,16 @@ ${manifest}`;
       if (!pr?.number) throw new Error('没查到这个 PR');
     } catch (error) { return this.#reviewDispatchFailed(record, label, error); }
     const repo = pr.repo || found.repo;
-    const repos = Array.isArray(dispatch.repos) ? dispatch.repos : reviewChainRepos();
-    if (!repo || !repos.includes(repo) || skipReview(pr)) return; // 「PR独立审阅」规则只绑定名单里的仓库
+    if (!repo || skipReview(pr)) return;
+    let routed;
+    try { routed = await prRouteFor({ repo, project: record.cwd, rules: await dispatch.readRules(), ...(dispatch.repoOf ? { repoOf: dispatch.repoOf } : {}) }); }
+    catch (error) { return this.#reviewDispatchFailed(record, label, error); }
+    if (!routed.ok) { console.log(`[review-dispatch] 未登记 ${repo} PR #${pr.number}：${routed.reason}`); return; }
     const key = `${repo}#${pr.number}`;
     if (this.reviewPosted.has(key)) return;
     this.reviewPosted.add(key);
     try {
-      await dispatch.post(buildReviewRequest({ repo, pr: pr.number, branch: pr.headRefName || found.head, headSha: pr.headSha || '', session: record.id, project: record.project, round: 1 }));
+      await dispatch.post(buildReviewRequest({ repo, pr: pr.number, branch: pr.headRefName || found.head, headSha: pr.headSha || '', session: record.id, project: record.project, round: 1, type: routed.route.reviewType, subject: routed.route.subject(pr.number) }));
       console.log(`[review-dispatch] 已登记审阅：${repo} PR #${pr.number}（会话 ${record.id.slice(0, 8)}）`);
     } catch (error) {
       this.reviewPosted.delete(key); // 投递失败允许之后重试

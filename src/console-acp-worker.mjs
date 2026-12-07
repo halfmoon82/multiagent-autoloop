@@ -6,7 +6,7 @@ import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs
 import { localConsoleUrl, workerPluginSource } from './console-acp-plugin.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
 import { createRunStore, isTerminal, rootIdentity, currentRootOf } from './dag-run.mjs';
-import { assertNoRuntimeMaintenance } from './runtime-maintenance.mjs';
+import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
 import { canonicalPlatformId } from './platform-models.mjs';
 
@@ -41,7 +41,7 @@ function workerFullAccess(config, raw, id, agent) {
 
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
 export function resolveWorkerLaunch(config, body) {
-  assertNoRuntimeMaintenance(config.root);
+  assertNoDispatchMaintenance(config.root);
   let cwd;
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   // Native realpath follows symlinks before resolving subsequent '..' components.
@@ -176,7 +176,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
   }
   if (schedulingEvents.length) {
     const projects = schedulingEvents.map(event => { try { return JSON.parse(event.detail).project; } catch { return null; } });
-    if (projects.some(project => typeof project !== 'string' || !path.isAbsolute(project) || project !== projects[0])) throw new Error('调度项目资料缺失或不一致');
+    if (projects.some(project => typeof project !== 'string' || !path.isAbsolute(project) || project !== projects[0])) throw new Error(`调度项目资料缺失或不一致（${schedulingEvents.map(event => event.subject || event.id).join('、')}）`);
     cwd = projects[0];
     scheduling = true;
     const subjects = [...new Set(schedulingEvents.map(event => event.subject).filter(Boolean))];

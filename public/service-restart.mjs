@@ -1,0 +1,119 @@
+// 管理后台「服务重启」：两个独立入口，各自确认；受理后按操作编号/请求编号读回进度，断连有界退避重连。
+// 浏览器只发固定目标与请求编号，不持有密钥、不接触系统服务；文本一律 textContent。
+const RESCUE = target => `终端救援：在控制台安装目录执行 node scripts/service-restart.mjs restart --target ${target}（需 AGENT_AUTOLOOP_HOME）；日志在运行目录 service-restart/<操作编号>.log。`;
+export const RESTART_COPY = Object.freeze({
+  console: { title: '确认重启控制台？', body: '网页和本机会话将短暂断连。Hub 和 worker 不会因此重启。有进行中的工作或安全状态无法确认时，将阻止重启。', confirm: '确认重启控制台', name: '控制台' },
+  hub: { title: '确认重启 Hub 中台？', body: '中台连接将短暂中断，控制台不会重启。有进行中的工作，或无法确认 worker 不受影响时，将阻止重启。', confirm: '确认重启 Hub', name: 'Hub 中台' },
+});
+const PHASES = { handoff: '正在交接给独立执行者', accepted: '已受理，正在复查空闲', restarting: '正在重启', verifying: '正在验证新进程与健康状态' };
+const STAGES = { handoff: '交接', checking: '停止前复查', verifying: '验证', executor: '执行' };
+const PENDING_KEY = 'service-restart-pending';
+const TIMEOUT_MS = 3 * 60 * 1000;
+
+const panel = typeof document === 'undefined' ? null : document.getElementById('service-restart-panel');
+if (panel) {
+  const status = document.getElementById('restart-status');
+  const buttons = [...panel.querySelectorAll('[data-restart-target]')];
+  const dialog = document.getElementById('restart-dialog');
+  let polling = false;
+  let supported = true;
+
+  const show = (title, lines = [], tone = '') => {
+    const box = document.createElement('div');
+    box.className = `list-row${tone ? ` ${tone}` : ''}`;
+    const text = document.createElement('div');
+    const head = document.createElement('div');
+    head.className = 'row-title';
+    head.textContent = title;
+    text.append(head);
+    for (const line of lines.filter(Boolean)) {
+      const meta = document.createElement('div');
+      meta.className = 'row-meta';
+      meta.textContent = line;
+      text.append(meta);
+    }
+    box.append(text);
+    status.replaceChildren(box);
+  };
+  const lock = busy => { for (const button of buttons) button.disabled = busy || !supported; };
+  const remember = value => { try { value ? localStorage.setItem(PENDING_KEY, JSON.stringify(value)) : localStorage.removeItem(PENDING_KEY); } catch { /* 隐私模式 */ } };
+  const recall = () => { try { return JSON.parse(localStorage.getItem(PENDING_KEY) || 'null'); } catch { return null; } };
+
+  const finish = (record, target) => {
+    remember(null);
+    polling = false;
+    lock(false);
+    const name = RESTART_COPY[record?.target || target]?.name || '服务';
+    const id = record?.operationId ? `操作编号：${record.operationId}` : '';
+    if (record?.phase === 'succeeded') return show(`${name}重启完成`, ['已确认目标新进程与健康状态。', record.detail, id], 'good');
+    if (record?.blocked || record?.phase === 'blocked') return show('暂不能重启', [record.reason, '服务未停止。'], 'warn');
+    show('未能确认重启成功', [record?.stage ? `失败阶段：${STAGES[record.stage] || record.stage}` : '', record?.reason, id, RESCUE(record?.target || target)], 'bad');
+  };
+
+  async function follow({ requestId, operationId, target }) {
+    if (polling) return;
+    polling = true;
+    lock(true);
+    const query = operationId ? `operationId=${encodeURIComponent(operationId)}` : `requestId=${encodeURIComponent(requestId)}`;
+    const deadline = Date.now() + TIMEOUT_MS;
+    let delay = 1000;
+    let missing = 0;
+    while (Date.now() < deadline) {
+      let record = null;
+      try {
+        const response = await fetch(`/api/admin/service-restart?${query}`, { cache: 'no-store' });
+        if (response.status === 404 && ++missing > 5) return finish({ phase: 'failed', reason: '控制台没有收到这次重启请求，服务未停止。', target }, target);
+        record = response.ok ? await response.json() : null;
+      } catch { /* 控制台重启期间断连属预期，继续退避重连 */ }
+      if (record && ['succeeded', 'failed'].includes(record.phase)) return finish(record, target);
+      const name = RESTART_COPY[record?.target || target]?.name || '服务';
+      show(`${name}重启进行中`, [record ? PHASES[record.phase] || record.phase : '网页暂时断开，正在自动重连…', record?.operationId ? `操作编号：${record.operationId}` : '', '另一项重启暂不可操作，刷新页面后仍可查看结果。']);
+      delay = record ? 1000 : Math.min(delay * 1.5, 5000);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+    finish({ phase: 'failed', reason: '等待超时：未能在 3 分钟内确认结果。', target }, target);
+  }
+
+  async function submit(target) {
+    const requestId = crypto.randomUUID();
+    remember({ requestId, target });
+    lock(true);
+    show(`${RESTART_COPY[target].name}重启进行中`, ['正在提交…']);
+    let response;
+    try {
+      response = await fetch('/api/admin/service-restart', { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: JSON.stringify({ target, requestId }) });
+    } catch {
+      return follow({ requestId, target }); // 控制台可能在返回前就已重启：按请求编号读回
+    }
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 202) return follow({ requestId, operationId: data.operationId, target });
+    if (response.status === 409 && data.operationId && data.phase !== 'blocked') { remember(null); return follow({ operationId: data.operationId, target }); }
+    finish(response.status === 409 ? { ...data, blocked: true, reason: data.reason || data.error } : { phase: 'failed', reason: data.error || `请求失败（${response.status}）`, target }, target);
+  }
+
+  for (const button of buttons) button.addEventListener('click', () => {
+    const target = button.dataset.restartTarget;
+    const copy = RESTART_COPY[target];
+    document.getElementById('restart-dialog-title').textContent = copy.title;
+    document.getElementById('restart-dialog-body').textContent = copy.body;
+    document.getElementById('restart-dialog-confirm').textContent = copy.confirm;
+    dialog.dataset.target = target;
+    dialog.returnValue = '';
+    dialog.showModal();
+  });
+  dialog.addEventListener('close', () => {
+    if (dialog.returnValue === 'confirm' && RESTART_COPY[dialog.dataset.target]) void submit(dialog.dataset.target);
+  });
+
+  (async () => {
+    try {
+      const data = await fetch('/api/admin/service-restart', { cache: 'no-store' }).then(r => r.json());
+      supported = data.supported !== false;
+      if (!supported) show('当前平台不支持安全重启', ['仅支持 macOS launchd 与 Linux 用户 systemd 的受管安装。']);
+      if (data.active) return follow({ operationId: data.active.operationId, target: data.active.target });
+    } catch { /* 读不到时保持可操作，提交时由服务端判定 */ }
+    lock(false);
+    const pending = recall();
+    if (pending?.requestId) void follow(pending);
+  })();
+}
