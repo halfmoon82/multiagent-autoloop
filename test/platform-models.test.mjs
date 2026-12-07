@@ -875,3 +875,51 @@ test('Codex 自定义 model_provider：login status 未登录但 provider 配置
     return { root: rootDir, rulesFile };
   }
 });
+
+test('分档规则被执行者手改（绕行/自愈别名）不挡保存：按名称与订阅识别归属，重建后回到正规分档执行者（2026-12-07 保存被拒事故）', async () => {
+  const config = setup();
+  await applyPlatformModels(config, settings(), opts);
+  const targetOf = name => rulesOf(config).rules.find(r => r.name === name).to;
+  const light = targetOf('DAG自动开发·light');
+  const standard = targetOf('DAG自动开发·standard');
+  // 事故形态：自愈会话把 light 改到非分档别名执行者、standard 被绕行重放成裸平台 claude。
+  const doctored = rulesOf(config);
+  doctored.agents['coord-acp-claude-tier-light-r'] = { name: 'Claude Code·light·受控调度（自愈重开局）', worker: 'w', use: 'console-acp', access: 'edit', command: ['console-session', 'claude-tier-light'] };
+  doctored.rules.find(r => r.name === 'DAG自动开发·light').to = 'coord-acp-claude-tier-light-r';
+  doctored.rules.find(r => r.name === 'DAG自动开发·standard').to = 'claude';
+  writeFileSync(config.rulesFile, JSON.stringify(doctored, null, 2));
+  await applyPlatformModels(config, settings(), opts); // 修复前：throw /接收订阅冲突，请先修复分档路由/
+  assert.equal(targetOf('DAG自动开发·light'), light, 'light 重建回正规分档执行者');
+  assert.equal(targetOf('DAG自动开发·standard'), standard, 'standard 重建回正规分档执行者');
+});
+
+test('绕行重放落到同档执行者：fallback 是裸平台时映射到对应分档受控执行者，不写裸平台名（2026-12-07）', async () => {
+  const config = setup();
+  await applyPlatformModels(config, settings(), opts);
+  const targetOf = name => rulesOf(config).rules.find(r => r.name === name).to;
+  const standard = targetOf('DAG自动开发·standard');
+  recordDetour(config, { id: 'd-bare', blockedAgent: standard, evidence: '429', fallbackAgent: 'claude', ruleNames: ['DAG自动开发·standard'] });
+  const result = await applyPlatformModels(config, settings(), opts);
+  const replayed = targetOf('DAG自动开发·standard');
+  assert.equal(replayed, standard.replace('workbuddy', 'claude'), '重放映射到同档 claude 分档执行者');
+  assert.ok(parseTierAgent(replayed), '重放目标必须是可分档识别的执行者，下次保存才能剥离重建');
+  assert.deepEqual(result.detours.kept, ['d-bare']);
+  const [detour] = readDetours(config);
+  assert.equal(detour.status, 'detoured');
+  assert.deepEqual(detour.rules, [{ name: 'DAG自动开发·standard', originalTo: standard }], '回归仍回到被拦执行者');
+});
+
+test('绕行替代是映射不出同档执行者的自愈别名：重放跳过、绕行随保存关闭，别名不写回分档规则', async () => {
+  const config = setup();
+  await applyPlatformModels(config, settings(), opts);
+  const targetOf = name => rulesOf(config).rules.find(r => r.name === name).to;
+  const light = targetOf('DAG自动开发·light');
+  const withAlias = rulesOf(config);
+  withAlias.agents['coord-acp-claude-tier-light-r'] = { name: '自愈重开局别名', worker: 'w', use: 'console-acp', access: 'edit', command: ['console-session', 'claude-tier-light'] };
+  writeFileSync(config.rulesFile, JSON.stringify(withAlias, null, 2));
+  recordDetour(config, { id: 'd-alias', blockedAgent: light, evidence: 'session repair', fallbackAgent: 'coord-acp-claude-tier-light-r', ruleNames: ['DAG自动开发·light'] });
+  const result = await applyPlatformModels(config, settings(), opts);
+  assert.equal(targetOf('DAG自动开发·light'), light, '别名不重放，规则回到被拦执行者');
+  assert.equal(readDetours(config)[0].status, 'reverted');
+  assert.match(result.detours.closed[0].reason, /不再经过|不存在/);
+});
