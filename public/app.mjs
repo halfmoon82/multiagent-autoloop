@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
@@ -108,6 +108,15 @@ function syncProjectFilter() {
 // 注意：钉住 ≠ 复用。replaceChildren 会把子节点先全部摘除再插入，同一节点也会经历
 // remove+insert，输入法组词照样被杀（2026-11-15 实测验证）。所以这里做原地键控更新：
 // 钉住节点全程留在 DOM 里，只增删、移动它的兄弟节点。
+let pressedTarget = null;
+document.addEventListener('pointerdown', event => { pressedTarget = event.target; }, true);
+// 松开后延一拍兜底清除（覆盖没有 click 的情况，如拖出按钮再松开）
+const releasePressed = () => { setTimeout(() => { pressedTarget = null; }, 0); };
+document.addEventListener('pointerup', releasePressed, true);
+document.addEventListener('pointercancel', releasePressed, true);
+// click 一旦派发，按下的按钮已命中，无需再钉住；必须在各 click 处理器同步 render 之前清掉，
+// 否则发送/打断后的乐观上屏被「按住」判定冻结（setTimeout 兜底只管没有 click 的情况）。
+document.addEventListener('click', () => { pressedTarget = null; }, true);
 function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
   const list = $(containerId);
   const active = document.activeElement;
@@ -117,7 +126,12 @@ function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
   // （2026-11-15 事故：回车发送后消息"消失"，必须点按钮让输入框失焦才刷新）。
   // design:composer-queue-edit-stable —— 正在编辑排队消息时（即便已清空）同样钉住：刷新不得销毁聚焦中的编辑框（与 App 一致）。
   const editingQueue = active?.classList?.contains('queue-editor');
-  if (active && (active.value || active.isComposing || editingQueue) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
+  // 聚焦中的下拉框（如恢复会话的平台选择）也钉住：重建会把展开的原生下拉收起，导致选不中。
+  if (active?.tagName === 'SELECT' && list.contains(active)) {
+    const card = active.closest(`[data-${keyAttr}]`);
+    if (card && freshNodes.some(node => node.dataset?.[keyAttr] === card.dataset[keyAttr])) pinned = card;
+  }
+  if (!pinned && active && (active.value || active.isComposing || editingQueue) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
     const card = active.closest(`[data-${keyAttr}]`);
     if (card && card.dataset[keyAttr] === skipKey) {
       // 提交后本轮：跳过更新，让新消息/新状态立即呈现
@@ -143,6 +157,11 @@ function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
         if (key !== skipKey && freshNodes.some(node => node.dataset?.[keyAttr] === key)) pinned = card;
       }
     }
+  }
+  // 按下未松开（鼠标/手指）时同样钉住：重建会把按下的按钮换成新节点，click 不触发（决策卡「选这个」点不中）。
+  if (!pinned && pressedTarget && list.contains(pressedTarget)) {
+    const card = pressedTarget.closest?.(`[data-${keyAttr}]`);
+    if (card && card.dataset[keyAttr] !== skipKey && freshNodes.some(node => node.dataset?.[keyAttr] === card.dataset[keyAttr])) pinned = card;
   }
   if (!pinned) { list.replaceChildren(...freshNodes); return; }
   const pinnedKey = pinned.dataset[keyAttr];
@@ -385,8 +404,8 @@ document.addEventListener('click', async event => {
       // design:composer-steer-now —— 队列头「立即引导」：引导第一条排队消息；队列为空时按钮禁用，并就地提示（与 App 同文案）
       const first = (state.sessions || []).find(session => session.id === id)?.queued?.[0];
       if (!first) { showNotice(QUEUE_EMPTY_HINT); return; }
-      await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(first.id)}/steer`, { method: 'POST', body: JSON.stringify({}) });
-      showNotice('已立即引导：这条排队消息已送进当前轮。');
+      const steered = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(first.id)}/steer`, { method: 'POST', body: JSON.stringify({}) });
+      showNotice(steerNotice(steered));
       await refresh();
       return;
     }
@@ -396,8 +415,8 @@ document.addEventListener('click', async event => {
       const split = id.lastIndexOf(':');
       const sessionId = id.slice(0, split); const itemId = id.slice(split + 1);
       if (action === 'queue-steer') {
-        await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}/steer`, { method: 'POST', body: JSON.stringify({}) });
-        showNotice('已立即引导：这条排队消息已送进当前轮。');
+        const steered = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}/steer`, { method: 'POST', body: JSON.stringify({}) });
+        showNotice(steerNotice(steered));
       } else {
         await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`, { method: 'DELETE', body: JSON.stringify({}) });
         showNotice('已删除队列消息。');

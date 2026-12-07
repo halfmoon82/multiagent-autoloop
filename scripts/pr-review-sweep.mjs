@@ -2,11 +2,12 @@
 // PR 审阅事件链巡检 CLI（无模型）：跑一轮 src/pr-review-sweep.mjs 后退出。
 // 运行形态：Hub 规则「PR审阅链巡检」cron */5 调用本脚本（规则登记属运行目录，部署时按授权写入）。
 // 用法：AGENT_AUTOLOOP_HOME=<运行目录> node scripts/pr-review-sweep.mjs [--console http://127.0.0.1:50761] [--json]
-// 登记：读权限审计里普通会话成功的 gh pr create → 按分支查 PR 号 → 向中台投 chain.pr.review（触发「PR独立审阅」规则）。
+// 登记：读权限审计里普通会话成功的 gh pr create → 按分支查 PR 号 → 按会话项目投该项目审阅规则的事件。
 // 回传：读中台状态里审阅/返工 run 的结论 → 唤醒作者会话（控制台会话消息 API）→ CHANGES 串返工、返工完成串复审。
 // 单项失败只打印、退出码仍为 0（巡检不阻塞主流程，下轮重试）；读不到运行目录配置才以 1 退出。
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { loadConsoleConfig } from '../src/config.mjs';
 import { hubRequest } from '../src/hub.mjs';
@@ -75,7 +76,7 @@ const sweeper = createPrReviewSweeper({
   readAudit: () => readRecentAudit(path.join(config.root, 'permission-audit.jsonl')),
   lookupPr,
   resolveBranch,
-  allowedRepos: (process.env.PR_REVIEW_CHAIN_REPOS || 'halfmoon82/multiagent-autoloop').split(',').map(item => item.trim()).filter(Boolean),
+  readRules: () => JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules || [],
   postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
   readRuns: async () => (await hubRequest(config, '/v1/state'))?.runs || [],
   wake: (id, text) => consoleFetch(base, `/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: { text } }),

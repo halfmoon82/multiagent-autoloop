@@ -41,4 +41,12 @@ test('real tarball contains runtime dependencies, mobile assets and portable con
     server.close(); hub.close();
   `], { cwd: pkg, encoding: 'utf8', timeout: 15000 });
   assert.equal(smoke.status, 0, smoke.stderr);
+  // 安全重启救援 CLI 在解包后的发布物里可独立运行（依赖闭包完整；只跑只读 status，不碰任何服务）。
+  const home = join(dir, 'home');
+  spawnSync('mkdir', ['-p', home]);
+  spawnSync(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(join(home, 'config.json'))}, JSON.stringify({ url: 'http://127.0.0.1:9', owner: 'x' }))`]);
+  const rescue = spawnSync(process.execPath, ['scripts/service-restart.mjs', 'status', '--operation', '00000000-0000-0000-0000-000000000000'], { cwd: pkg, encoding: 'utf8', env: { ...process.env, AGENT_AUTOLOOP_HOME: home } });
+  assert.equal(rescue.status, 1, rescue.stderr);
+  assert.match(rescue.stderr, /没有这个重启操作/);
+  assert.ok(existsSync(join(pkg, 'public/service-restart.mjs')));
 });

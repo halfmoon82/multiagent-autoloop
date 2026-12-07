@@ -23,6 +23,8 @@ const loadNotifyModel = typeof window === 'undefined'
 const OPEN_SESSION_EVENT_NAME = 'autoloop:open-session';
 // 队列为空时「立即引导」不可用的提示（设计稿 ② E，与网页 public/views.mjs QUEUE_EMPTY_HINT 同文案）。
 export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
+// 「立即引导」退回队列时的提示（与网页 public/views.mjs steerNotice 同文案）；成功注入不弹提示，转录即可见。
+export const STEER_QUEUED_HINT = '当前平台暂不支持运行中引导，这条已置顶，本轮结束后第一个发出。';
 
 export { loadViewModel };
 
@@ -701,7 +703,23 @@ export function mount(ctx) {
   };
 
   // ---- 列表 ----
+  // 手指按下未松开时不重建：重建会把按下的按钮换成新节点，click 不触发（决策卡「选这个」点不中）；松开后补渲染。
+  let detailPressed = false; let detailRenderDeferred = false;
+  detailActions.addEventListener('pointerdown', () => {
+    detailPressed = true;
+    // 按下时才挂一次性全局松手监听（同一函数重复挂会被浏览器去重），不随页面挂载累积
+    globalThis.addEventListener?.('pointerup', releaseDetailPress, { capture: true, once: true });
+    globalThis.addEventListener?.('pointercancel', releaseDetailPress, { capture: true, once: true });
+  });
+  const releaseDetailPress = () => {
+    if (!detailPressed) return;
+    setTimeout(() => { // click 在 pointerup 之后派发，延后一拍再放行重建
+      detailPressed = false;
+      if (detailRenderDeferred) { detailRenderDeferred = false; renderDetailActions(); }
+    }, 0);
+  };
   function renderDetailActions() {
+    if (detailPressed) { detailRenderDeferred = true; return; }
     const row = state.session ? designActionsRow(state.session) : null;
     const decisions = state.session ? decisionCardNodes(decisionsFor(state.session.id), (decisionId, option, button) => void pickDecision(state.session, decisionId, option, button)) : [];
     const upgrade = state.session ? upgradeCardNodes(decisionsFor(state.session.id).upgrade, choice => void chooseUpgrade(state.session, choice)) : [];
@@ -1296,16 +1314,24 @@ export function mount(ctx) {
     renderDetailMeta(current);
   }
 
+  const steeringIds = new Set();
   async function runQueueAction(action, item, payload = {}) {
     if (!write || !state.detailSessionId) return;
+    // 防连点：同一条的引导请求未回不再发，避免带旧 id 撞 404；其它队列操作不受影响
+    if (action === 'steerQueued' && steeringIds.has(item.id)) return;
+    if (action === 'steerQueued') steeringIds.add(item.id);
     try {
       showBanner('');
       const id = state.detailSessionId;
-      if (action === 'clearQueued') await write.clearQueued(id);
-      else await write[action](id, item.id, payload);
+      let result;
+      if (action === 'clearQueued') result = await write.clearQueued(id);
+      else result = await write[action](id, item.id, payload);
+      if (action === 'steerQueued' && result?.steered === 'queued') showBanner(STEER_QUEUED_HINT);
       await refreshSessionState();
     } catch (error) {
       showBanner(`队列操作失败：${error?.message || '请重试'}`);
+    } finally {
+      if (action === 'steerQueued') steeringIds.delete(item.id);
     }
   }
 
@@ -1771,10 +1797,16 @@ export function mount(ctx) {
     // 平台清单每次进入存档页刷新一次；读取失败保留「默认」，不阻断继续调度。
     if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; if (state.archiveRecord === record) renderResumePlatform(record); }).catch(() => {});
   }
+  let archivePlatformSignature = '';
   function renderResumePlatform(record) {
     const previous = archivePlatform.value;
     const view = resumePlatformOptions(state.platforms, record?.kind);
-    archivePlatform.replaceChildren(...view.options.map(item => node('option', { text: item.label, attrs: { value: item.id } })));
+    // 选项没变就不重建：重建会收起正在展开的下拉，导致选不中
+    const signature = JSON.stringify(view.options.map(item => [item.id, item.label]));
+    if (archivePlatformSignature !== signature) {
+      archivePlatform.replaceChildren(...view.options.map(item => node('option', { text: item.label, attrs: { value: item.id } })));
+      archivePlatformSignature = signature;
+    }
     archivePlatform.disabled = view.disabled;
     archivePlatform.title = view.hint;
     archivePlatform.value = view.options.some(item => item.id === previous) ? previous : '';

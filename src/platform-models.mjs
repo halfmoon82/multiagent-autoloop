@@ -13,6 +13,7 @@ import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHas
 import { readDetours, updateDetoursUnlocked, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
+import { REVIEW_RULE, REWORK_RULE, generatedPrRules, resolvePrRoute } from './pr-review-chain.mjs';
 import { effectivePolicy } from './detour-policy.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { consoleAcpPluginPath, workerPluginSource, hubAcpPluginPath, hubWorkerPluginSource } from './console-acp-plugin.mjs';
@@ -463,6 +464,22 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
       }
     }
   }
+  // PR 审阅链按项目接入：每个项目一对审阅/返工规则；已有 <前缀>.pr.review 规则的项目沿用自己的。
+  // 执行者沿用本仓库「PR独立审阅/PR返工」的配置（审阅要跑测试、合并，必须是可写执行者）。
+  if (source) {
+    const legacyTo = name => next.rules.find(rule => rule.name === name)?.to;
+    const writable = (...ids) => ids.filter(Boolean).find(id => next.agents[id] && next.agents[id].access !== 'read') || ids.find(Boolean);
+    const reviewTo = writable(legacyTo(REVIEW_RULE), sourceAgentId(settings.roles.review.primary), sourceAgentId(settings.roles.dev.primary));
+    const reworkTo = writable(legacyTo(REWORK_RULE), sourceAgentId(settings.roles.dev.primary));
+    for (const project of new Set(dagProjects)) {
+      if (resolvePrRoute(next.rules, project)) continue;
+      const rules = generatedPrRules({ project, source, reviewTo, reworkTo });
+      // shortcut: 同名 checkout（basename 相同）共用一个事件类型，只接入先出现的那个；撞名的另一个需改目录名后接入
+      if (rules.some(rule => next.rules.some(existing => existing.name === rule.name || existing.when?.types?.includes(rule.when.types[0])))) continue;
+      next.rules.push(...rules);
+    }
+  }
+  // 分档规则每次重建都会被摘掉再追加，放在最后才能让重复保存的规则顺序不变
   next.rules.push(...generated);
   const overridePairs = Object.values(roleOverrides).flatMap(section => ROLES.flatMap(role => section[role] ? [section[role]] : []));
   // Unconfigured project reviewers retain their registered model and read adapter at every review tier.

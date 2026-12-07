@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>控制台 / Hub 安全重启 — 界面设计预览</title>
+  <style>
+    *{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#172231;font:15px/1.5 system-ui,-apple-system,sans-serif}header{background:#fff;border-bottom:1px solid #e0e5eb;padding:18px 24px;font-weight:700}main{max-width:1120px;margin:auto;padding:26px 18px 60px}h1{margin:0;font-size:26px}h2{margin:0;font-size:18px}h3{margin:0;font-size:15px}.subtle{color:#657282;font-size:13px}.tabs{display:flex;gap:16px;padding:14px 0;border-bottom:1px solid #dfe5eb;color:#526273}.active{color:#176c5b;font-weight:700}.layout{display:grid;grid-template-columns:170px 1fr;gap:18px;margin-top:20px}.nav,.panel,.example{background:#fff;border:1px solid #e0e5eb;border-radius:12px;padding:18px}.nav div{padding:8px}.nav .selected{background:#eaf5f0;color:#176c5b;border-radius:7px;font-weight:700}.stack{display:grid;gap:14px}.heading,.row,.actions{display:flex;justify-content:space-between;align-items:center;gap:14px}.heading{margin-bottom:12px}.row{padding:14px 0;border-top:1px solid #edf0f2}.row p{margin:3px 0 0}.button{border:1px solid #c8d2db;background:#fff;border-radius:7px;padding:8px 13px;font:inherit;white-space:nowrap;color:#243448}.primary{background:#176c5b;border-color:#176c5b;color:#fff}.disabled{opacity:.48}.state{border-radius:8px;padding:12px;background:#eef6f3;color:#1a594c}.warn{background:#fff6e6;color:#815515}.fail{background:#fff0ef;color:#9e3333}.examples{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:16px}.example p{margin:8px 0}.dialog{border:1px solid #ccd7df;border-radius:10px;padding:16px;background:white;box-shadow:0 6px 20px #24344814}.actions{justify-content:flex-end;margin-top:16px}.note{margin:24px 0 12px}.tag{font-size:12px;color:#176c5b;font-weight:700}.muted{color:#697786}@media(max-width:650px){.layout{grid-template-columns:1fr}.nav{display:flex;gap:4px;overflow:auto;padding:8px}.nav div{white-space:nowrap}.row{align-items:flex-start;flex-direction:column}.examples{grid-template-columns:1fr}.tabs{gap:10px;font-size:13px;overflow:auto;white-space:nowrap}}
+  </style>
+</head>
+<body>
+  <header>NoMoTo <span class="subtle">· 管理后台</span></header>
+  <main>
+    <p class="tag">设计预览 · 非实际操作界面</p>
+    <h1>控制台 / Hub 安全重启</h1>
+    <p class="subtle">沿用现有后台布局；此页面展示入口及各状态，不会执行任何操作。</p>
+    <div class="tabs"><span>总览</span><span>调度规则</span><span>会话管理</span><span>执行轮次</span><span>待我处理</span><span class="active">管理后台</span></div>
+    <div class="layout">
+      <nav class="nav" aria-label="后台分区示意"><div>平台与模型</div><div class="selected">运行环境</div><div>软件更新</div></nav>
+      <div class="stack">
+        <section class="panel"><div class="heading"><h2>运行环境</h2><span class="subtle">实时状态</span></div><p class="subtle">现有运行环境状态保持原样</p></section>
+        <section class="panel"><div class="heading"><div><h2>服务重启</h2><span class="subtle">分别操作；不会升级或切换版本</span></div></div>
+          <div class="row"><div><h3>控制台</h3><p class="subtle">网页和本机会话将短暂断连；不会重启 Hub 或 worker。</p></div><button class="button" type="button">重启控制台</button></div>
+          <div class="row"><div><h3>Hub 中台</h3><p class="subtle">中台连接将短暂中断；不会重启控制台。无法确认 worker 不受影响时会阻止操作。</p></div><button class="button" type="button">重启 Hub 中台</button></div>
+        </section>
+        <section class="panel"><div class="heading"><h2>调度会话上限</h2></div><p class="subtle">现有设置保持原样</p></section>
+      </div>
+    </div>
+    <h2 class="note">确认与反馈示意</h2><p class="subtle">每个按钮分别确认；取消不提交请求。以下是不同阶段的示意，不代表实际运行结果。</p>
+    <div class="examples">
+      <section class="example"><span class="tag">确认控制台</span><div class="dialog"><h3>确认重启控制台？</h3><p>网页和本机会话将短暂断连。Hub 和 worker 不会因此重启。有进行中的工作或安全状态无法确认时，将阻止重启。</p><div class="actions"><button class="button" type="button">取消</button><button class="button primary" type="button">确认重启控制台</button></div></div></section>
+      <section class="example"><span class="tag">确认 Hub</span><div class="dialog"><h3>确认重启 Hub 中台？</h3><p>中台连接将短暂中断，控制台不会重启。有进行中的工作，或无法确认 worker 不受影响时，将阻止重启。</p><div class="actions"><button class="button" type="button">取消</button><button class="button primary" type="button">确认重启 Hub</button></div></div></section>
+      <section class="example"><span class="tag">进行中 / 暂时断连</span><div class="state"><strong>控制台重启进行中</strong><p>操作已受理，正在等待服务恢复；网页暂时断开时会自动重连。操作编号：示例</p><p class="muted">另一项重启暂不可操作，刷新页面后仍可查看结果。</p></div><div class="actions"><button class="button disabled" type="button" disabled>重启控制台</button><button class="button disabled" type="button" disabled>重启 Hub 中台</button></div></section>
+      <section class="example"><span class="tag">忙碌或无法确认</span><div class="state warn"><strong>暂不能重启</strong><p>仍有进行中的工作，或无法确认安全状态。请查看具体阻塞原因；服务未停止。</p></div></section>
+      <section class="example"><span class="tag">已验证完成</span><div class="state"><strong>重启完成</strong><p>已确认目标新进程与健康状态。操作编号：示例</p></div></section>
+      <section class="example"><span class="tag">失败 / 重连超时</span><div class="state fail"><strong>未能确认重启成功</strong><p>显示失败阶段和不含敏感信息的原因；断线期间不会立即判定失败。</p><p>如控制台仍不可达，请在终端使用安装包提供的服务重启救援入口，并查看本机私有日志。实际命令和日志位置以实现及安装说明为准。</p></div></section>
+    </div>
+  </main>
+</body>
+</html>

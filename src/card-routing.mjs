@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'no
 import path from 'node:path';
 import { routeCardAsync, extractFeatures, DEFAULT_RULES } from './card-router.mjs';
 import { createCardFilterStore, CardFilterError } from './card-filter-store.mjs';
-import { delegateOpenCard, DEFAULT_COOLDOWN_MS } from './card-delegate.mjs';
+import { delegateOpenCard, resolveProjectFromRunCwd, DEFAULT_COOLDOWN_MS } from './card-delegate.mjs';
 import { hubRequest } from './hub.mjs';
 import { evaluate as defaultEvaluate } from '../scripts/card-filter-evaluate.mjs';
 
@@ -41,7 +41,7 @@ function saveSnapshot(file, snapshot) {
 
 export function createCardRouting({
   persistFile = null, store, postEvent, resolveCard, delegateStore, model, evaluate = defaultEvaluate,
-  now = () => Date.now(), retryAfterMs = DEFAULT_COOLDOWN_MS, onError = () => {},
+  now = () => Date.now(), retryAfterMs = DEFAULT_COOLDOWN_MS, onError = () => {}, resolveProject = null,
 } = {}) {
   store = store || createCardFilterStore(loadSnapshot(persistFile));
   // 决策去重：同一卡在同一版本/模式/路由下只记一条，避免每轮轮询刷审计。重启后由已存决策重建。
@@ -93,7 +93,7 @@ export function createCardRouting({
     const last = failedAt.get(card.id);
     if (last !== undefined && now() - last < retryAfterMs) return { cardId: card.id, applied: false, route: decision.route, backoff: true };
     try {
-      await delegateOpenCard({ card, postEvent, resolveCard, ...(delegateStore ? { store: delegateStore } : {}) });
+      await delegateOpenCard({ card, postEvent, resolveCard, ...(delegateStore ? { store: delegateStore } : {}), ...(resolveProject ? { resolveProject } : {}) });
       failedAt.delete(card.id);
       return { cardId: card.id, applied: true, route: decision.route };
     } catch (error) {
@@ -202,6 +202,7 @@ export function getCardRouting(config, overrides = {}) {
       postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
       resolveCard: (cardId, reason) => hubRequest(config, `/v1/cards/${cardId}/resolve`, { method: 'POST', body: { reason } }),
       delegateStore: config.cardDelegateStore,
+      resolveProject: card => resolveProjectFromRunCwd(key, card),
       onError: error => console.error(`[card-router] ${error.message}`),
       ...overrides,
     }));

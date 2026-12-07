@@ -2,13 +2,13 @@
 // 由调度链按现有「PR独立审阅」规则派发 reviewer；会话自己不派发审阅、不挂 Hub MCP。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SchedulingSessionManager, BRANCH_DISCIPLINE_PROMPT } from '../src/scheduling-session.mjs';
 import { detectPrCreated } from '../src/session-permission.mjs';
 import { postReviewRequestEvent } from '../src/hub.mjs';
-import { reviewRequestId } from '../src/pr-review-chain.mjs';
+import { generatedPrRules, prChainEventType, reviewRequestId } from '../src/pr-review-chain.mjs';
 import { fakeAcp, waitFor } from './fake-acp.mjs';
 
 const REPO = 'halfmoon82/multiagent-autoloop';
@@ -27,12 +27,14 @@ function env() {
   return { home, scripts, project, userCodex };
 }
 
-function harness({ updates, post, lookupPr, repos } = {}) {
+function harness({ updates, post, lookupPr, projectRepo = REPO, rules } = {}) {
   const e = env();
   const fake = fakeAcp({ updates: updates ?? [start('t1'), done('t1'), reply('PR 已开。')] });
   const posted = []; const lookups = [];
   const reviewDispatch = {
-    repos,
+    // 会话项目 e.project 的远端是 projectRepo，沿用本仓库的 chain.pr.review 规则
+    readRules: async () => rules || [{ name: 'PR独立审阅', cwd: e.project, when: { source: 'local', types: ['chain.pr.review'] } }],
+    repoOf: async project => (realpathSync(project) === realpathSync(e.project) ? projectRepo : null),
     lookupPr: lookupPr || (async query => { lookups.push(query); return { number: 77, headSha: 'abc123', headRefName: 'fix/x', title: 'fix x', repo: REPO }; }),
     post: post || (async event => { posted.push(event); return { duplicate: false }; }),
   };
@@ -100,7 +102,7 @@ test('查不到 PR 也只在会话内提示，不投事件', async () => {
   h.manager.dispose();
 });
 
-test('不登记：命令失败、仓库不在审阅链名单、[skip-review]、设计会话、派发 worker 会话', async () => {
+test('不登记：命令失败、PR 不是会话项目的仓库、[skip-review]、设计会话、派发 worker 会话', async () => {
   const failed = harness({ updates: [start('t1'), { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'failed' }, reply('失败')] });
   const a = await failed.manager.start({ kind: 'normal', project: failed.e.project, prompt: 'x' });
   await waitFor(() => view(failed.manager, a.id)?.status === 'idle');
@@ -112,8 +114,8 @@ test('不登记：命令失败、仓库不在审阅链名单、[skip-review]、�
   const b = await other.manager.start({ kind: 'normal', project: other.e.project, prompt: 'x' });
   await waitFor(() => view(other.manager, b.id)?.status === 'idle');
   await sleep(30);
-  assert.equal(other.posted.length, 0, '「PR独立审阅」规则只绑定本仓库，别的仓库不投');
-  assert.ok(!view(other.manager, b.id).messages.some(m => /审阅登记失败/.test(m.text)), '名单外不是失败，不提示');
+  assert.equal(other.posted.length, 0, 'PR 仓库与会话项目远端不符（防拿错仓库审阅），不投');
+  assert.ok(!view(other.manager, b.id).messages.some(m => /审阅登记失败/.test(m.text)), '不符不是失败，不提示');
   other.manager.dispose();
 
   const skip = harness({ lookupPr: async () => ({ number: 77, headSha: 's', headRefName: 'fix/x', title: '[skip-review] 补台账', repo: REPO }) });
@@ -138,11 +140,15 @@ test('不登记：命令失败、仓库不在审阅链名单、[skip-review]、�
   worker.manager.dispose();
 });
 
-test('名单可配：repos 覆盖默认名单', async () => {
-  const h = harness({ repos: ['ramanger/app'], updates: [start('t1'), done('t1', 'https://github.com/ramanger/app/pull/5\n'), reply('ok')], lookupPr: async () => ({ number: 5, headSha: 's', headRefName: 'fix/x', title: 't', repo: 'ramanger/app' }) });
-  const s = await h.manager.start({ kind: 'normal', project: h.e.project, prompt: 'x' });
+test('按项目路由：别的项目（如 ramanger）的 PR 投该项目自己的审阅事件', async () => {
+  const h = harness({ projectRepo: 'ramanger/app', rules: [], updates: [start('t1'), done('t1', 'https://github.com/ramanger/app/pull/5\n'), reply('ok')], lookupPr: async () => ({ number: 5, headSha: 's', headRefName: 'fix/x', title: 't', repo: 'ramanger/app' }) });
+  const generated = generatedPrRules({ project: h.e.project, source: 'local', reviewTo: 'claude', reworkTo: 'claude' });
+  h.manager.reviewDispatch.readRules = async () => generated;
+  await h.manager.start({ kind: 'normal', project: h.e.project, prompt: 'x' });
   await waitFor(() => h.posted.length === 1);
+  assert.equal(h.posted[0].type, prChainEventType(h.e.project, 'review'));
   assert.equal(h.posted[0].subject, 'pr-5');
+  assert.equal(JSON.parse(h.posted[0].detail).repo, 'ramanger/app');
   h.manager.dispose();
 });
 

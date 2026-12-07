@@ -59,7 +59,7 @@ git -C "$KERNEL_APP" checkout <最新tag>
 
 - **回滚**：`git -C "$KERNEL_APP" checkout "$OLD"` → 重跑 `npm run test:quick` → 恢复服务并如实汇报；数据库回滚须先停 Hub（过 §0 门禁），再用 `$BK` 里的备份文件覆盖，不用静默降级冒充成功。
 - 若上游提供官方 updater 命令，同样先过 §0.2 再执行（它可能立即重启服务）；否则按上面手工 checkout。
-- 重启中台服务（再跑一次 §0.2 的 check-idle.mjs，须退出 0；macOS：`launchctl kickstart -k "gui/$(id -u)/<服务 Label>"`，Linux：`systemctl --user restart <服务名>`）。
+- 重启中台服务：一律走 §4 的共用安全重启入口（`service-restart.mjs restart --target hub` 或管理后台「重启 Hub 中台」），它自带空闲门禁、身份核验和健康验证；不要在会话里手敲 kickstart。
 6. **升级后验证**：`agent-autoloop status` 在线；`node scripts/doctor.mjs --phase local` 退出码 0；`config.json`、`platform-models.json`、`detour-policy.json` 与备份逐字节一致（预期不变）；用户角色、三档、规则与项目根保持。CLI 升级使旧 `recent-success` 证明失效——按 SKILL.md 证据阶梯第 5 层对精确模型重做最小实跑（须有推理授权），过期状态只写「待重新验证」，不沿用旧绿灯。
 
 ## 3. 控制台登录自启（launchd / systemd）
@@ -99,7 +99,25 @@ cp "$AGENT_AUTOLOOP_HOME/staging/com.agent-autoloop.console.plist" "$HOME/Librar
 
 五段全过才算自启配置完成。
 
-## 4. 边界
+## 4. 安全重启控制台 / Hub（共用入口）
+
+配置未变的普通重启只用这一条路：管理后台「运行环境 → 服务重启」的两个按钮，或终端救援 CLI（控制台不可达时用），两者共用 `src/service-restart.mjs` 内核。
+
+```bash
+# 在控制台安装目录（CONSOLE_APP）执行；需 AGENT_AUTOLOOP_HOME，控制台端口取 --console-port 或 AUTOLOOP_CONSOLE_PORT
+node "$CONSOLE_APP/scripts/service-restart.mjs" restart --target console --console-port 50761
+node "$CONSOLE_APP/scripts/service-restart.mjs" restart --target hub --console-port 50761
+node "$CONSOLE_APP/scripts/service-restart.mjs" status --operation <操作编号>
+```
+
+- **它做什么**：上维护锁（期间控制台拒绝新会话轮次、DAG 与 console-acp 派发）→ 读 Hub run 与本机会话两源空闲（读不到即阻塞）→ 把监听进程绑定到唯一的用户 LaunchAgent / 用户 systemd 单元 → 交给一次性独立任务（macOS `launchctl bootstrap` 临时 job，Linux `systemd-run --user` 临时单元）→ 执行者证明已脱离目标监管后再复查空闲 → `launchctl kickstart -k` / `systemctl --user restart` → 以「新 PID + 同一监管单元与目录 + 健康响应」判定成功，失败有界重试 3 次。
+- **退出码**：0 成功；1 失败；2 参数错误；3 被阻塞或已有重启在进行。没有跳过空闲检查的强制选项。
+- **Hub 与 worker 同一监管单元**（例如 `up.pid` 指向的进程就是 Hub 监听进程）时，Hub 重启会被阻止：无法确认 worker 不受影响。
+- **状态与日志**：`$AGENT_AUTOLOOP_HOME/service-restart/<操作编号>.json`（0600）与同名 `.log`；不含环境值或 launchctl 全量输出。
+- **禁止**：在控制台承载的会话里裸执行 `launchctl bootout` 卸载控制台再等下一条命令拉起——宿主一卸载，后续命令就永远不会执行，KeepAlive 也不会复活被 bootout 的 job（2026-12-06 事故）。需要改 plist / 单元（换版本、换路径）时按 §3 在维护窗口由独立终端整体执行，不在控制台会话里分两轮做。
+- **不支持的情形**：目标未在监听（例如 job 已被卸载）、自定义监管、非本机 Hub —— 入口如实拒绝，按 §3 用独立终端恢复。
+
+## 5. 边界
 
 - 本 runbook 不触碰真实服务、不重启运行中的 worker、不修改真实调度规则；上述动作在维护窗口单独执行并逐项留证。
 - 阶段二（公网/手机）不在本文范围：见 [Playbook 阶段二](../../playbook.md)；设备令牌扫码绑定与浏览器侧 Access 邮箱认证是两条独立链路，升级/自启不得顺手改动任何一者。

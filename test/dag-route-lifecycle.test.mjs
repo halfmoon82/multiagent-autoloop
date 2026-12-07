@@ -9,6 +9,7 @@ import { buildRules, ensureProjectDagRoutes } from '../src/platform-models.mjs';
 import { recordDetour, revertDetour } from '../src/detour.mjs';
 import { loadPolicy, resolveFallback } from '../src/detour-policy.mjs';
 import { assertDagConsumers } from '../src/dag-wiring.mjs';
+import { prChainEventType, resolvePrRoute } from '../src/pr-review-chain.mjs';
 
 const pair = { primary: 'codex', fallback: 'claude' };
 const settings = enabled => ({ enabled, platforms: { codex: { light: 'c-light', standard: 'c-standard', heavy: 'c-heavy' }, claude: { light: 'a-light', standard: 'a-standard', heavy: 'a-heavy' } }, roles: { coord: pair, dev: pair, review: { primary: 'claude', fallback: 'codex' } }, sessions: { coord: { tier: 'standard' } } });
@@ -144,4 +145,23 @@ test('project read-only review override without tier choices retains its exact m
     assert.equal(result.agents[route.to]?.access, 'read');
     assert.equal(result.agents[route.to]?.model, 'review-exact');
   }
+});
+
+// 2026-12-06：PR 审阅链按项目接入——每个项目一对审阅/返工规则，已有专属 <前缀>.pr.review 的沿用，重复保存不变。
+test('project PR review routes: generated per project, existing project-owned chains kept, stable on resave', () => {
+  const source = raw();
+  source.rules.push(
+    { name: 'PR独立审阅', when: { source: 'console', types: ['chain.pr.review'] }, to: 'claude', cwd: '/control', resume: false },
+    { name: '留学辅导PR审阅', when: { source: 'console', types: ['liuxue.pr.review'] }, to: 'claude', cwd: '/projects/liuxue', resume: false },
+  );
+  const input = settings(true); input.roles.review = { primary: 'codex', fallback: 'claude' };
+  const first = buildRules(source, input, { dagProjects: ['/projects/old', '/projects/liuxue', '/control'] });
+  const review = resolvePrRoute(first.rules, '/projects/old');
+  assert.equal(review.reviewType, prChainEventType('/projects/old', 'review'));
+  assert.equal(review.reworkType, prChainEventType('/projects/old', 'rework'));
+  assert.equal(first.rules.find(rule => rule.name === review.reviewRule).to, 'claude', '执行者沿用本仓库「PR独立审阅」的配置');
+  assert.equal(resolvePrRoute(first.rules, '/projects/liuxue').reviewType, 'liuxue.pr.review', '专属规则沿用，不再生成');
+  assert.equal(resolvePrRoute(first.rules, '/control').reviewType, 'chain.pr.review');
+  assert.equal(first.rules.filter(rule => /^PR(独立审阅|返工)·/.test(rule.name)).length, 2, '只给没有审阅规则的 /projects/old 生成一对');
+  assert.deepEqual(buildRules(first, input, { dagProjects: ['/projects/old', '/projects/liuxue', '/control'] }), first, '重复保存不变');
 });

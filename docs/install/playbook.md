@@ -227,7 +227,7 @@ try {
 } finally { if (temporary) fs.rmSync(temporary, { force: true }); }
 ```
 
-  **版本口径：一律装上游最新版本，不锁定具体版本号**（`git clone` 默认取 main 最新；上游会持续升级，按旧版本号安装会与新版冲突）。已有旧版内核要升级时：`git -C "$AGENT_AUTOLOOP_HOME/app" fetch --tags origin && git -C "$AGENT_AUTOLOOP_HOME/app" checkout <最新 tag>`（本地有未上游化的补丁先提交到本地分支再 rebase 到新 tag），然后跑上游 `npm run test:quick` 验证，再重启中台服务（macOS：`launchctl kickstart -k gui/$(id -u)/<上游服务 Label>`）并用 `agent-autoloop status` 确认在线。
+  **版本口径：一律装上游最新版本，不锁定具体版本号**（`git clone` 默认取 main 最新；上游会持续升级，按旧版本号安装会与新版冲突）。已有旧版内核要升级时：`git -C "$AGENT_AUTOLOOP_HOME/app" fetch --tags origin && git -C "$AGENT_AUTOLOOP_HOME/app" checkout <最新 tag>`（本地有未上游化的补丁先提交到本地分支再 rebase 到新 tag），然后跑上游 `npm run test:quick` 验证，再用共用安全重启入口重启中台（管理后台「重启 Hub 中台」或 `node scripts/service-restart.mjs restart --target hub`，见 [runtime-lifecycle §4 安全重启](skills/configuring-runtime/runtime-lifecycle.md)）并用 `agent-autoloop status` 确认在线。
   `init` 是上游的安装命令：注册本机 worker 名，生成宿主密钥（`owner`）等全部密钥，写好 `config.json`（含 `url`，默认 `http://127.0.0.1:3350`）和起步用的 `rules.json`，装上系统服务并等中台起来。`init` 发现 `config.json` 已存在会报「已经装过了」并退出，所以**在它之前不要手写 config.json**。`agent-autoloop up` 只负责启动（平时由系统服务调用），没 `init` 过直接 `up` 会提示先运行 `init`。其余细节以上游 README / INSTALL.md 为准，本文不复述。
 - **验证**：
   ```bash
@@ -427,6 +427,19 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 
 统一入口安装受控原生桥、调度消息/动作、项目 DAG 开发/审阅及档位消费者，并在容量缺失时持久化默认值 4，保留已有有效配置。继续完成教程 §3–6 的实际项目工作区、允许/拒绝续接、容量与 doctor 验证。不得以提示词“核对目标项目”替代 ACP 和进程的实际绑定；静态路由检查不证明执行成功，也不得恢复用户主动暂停的规则。
 
+#### 接通普通会话 PR 审阅
+
+普通会话 PR 审阅与 DAG 节点审阅是两条独立链。完整接线迁移不安装前者；仅有开 PR 自动投事件的代码或 DAG 审阅规则不算接通。使用包含 `install-pr-review-wiring.mjs` 的安装包，在包根目录设置已登记的可写 Hub 原生 Codex/Claude 执行者、绝对项目路径和该项目的 GitHub 仓库：
+
+```bash
+node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir "$CONSOLE_DIR" --agent "$REVIEW_AGENT" --repo "$REVIEW_REPO"
+node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir "$CONSOLE_DIR" --agent "$REVIEW_AGENT" --repo "$REVIEW_REPO" --apply
+```
+
+先检查预览，再应用；安装器会校验完整规则、备份原文件并原子替换。已有同名规则或同来源的重叠事件订阅时停止，先核实冲突，不覆盖或删除自定义规则。重入应显示无需更改。审阅与返工规则固定在所选仓库执行，巡检白名单只包含该仓库；其他仓库需要自己的明确接线。安装器为审阅链创建独立的 `full` 后台执行者，因为 Codex 的 `edit` 沙箱不能访问 GitHub；这意味着该后台进程具有本机完整访问权限，应只用于受信的审阅与返工工作。审阅使用独立 worktree、审阅占位和 `review-claim.mjs merge`，不以普通会话替代后台轮次。
+
+在 Hub 状态核实 `chain.pr.review`、`chain.pr.rework` 各有一个未暂停接收者，且 `PR审阅链巡检` 每 5 分钟运行；再用已授权的真实 PR 验证事件实际路由到审阅 run、占位、结论回传和必要的返工复审。仅显示“已登记”或 Hub 收到事件不证明已派发；检查事件的 `routed` 和关联 run。原事件若在安装前已被 Hub 接收但未匹配规则，同一事件 ID 的重复投递不会自动补派，须先检查记录并按运行环境的补派流程处理，避免重复审阅。安装包更新或 PR 合并本身不改运行中的规则。
+
 - **验证**：`node scripts/doctor.mjs --phase local`，退出码 0、末行 `结果：全部通过`。
 - `scheduling-route` 检查缺少 `scheduling.message` 接收规则时，调度会话未接线，不得报告安装完成。上游 `init` 的试运行规则不包含本控制台的调度规则；规则存在也只证明静态匹配，需另核验是否暂停、执行者、项目工作目录与权限，再通过受控派发验证。
 - 原生 Hub 规则的静态 `cwd` 不是用户项目绑定；受控桥必须验证事件项目/节点 worktree 后作为实际会话工作区。不能为通过检查擅自改变执行者权限，现有自定义规则不覆盖或删除。
@@ -451,7 +464,7 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
     const c=JSON.parse(fs.readFileSync(f,"utf8"));c.publicHost=process.argv[1];
     fs.writeFileSync(t,JSON.stringify(c,null,2)+"\n",{mode:0o600});fs.renameSync(t,f);' "console.example.com"
   ```
-  `publicHost` 只能是**单个小写域名**：无 `https://`、无端口、无路径、无通配符。然后**重启控制台**（config.json 只在启动时读取），重启方式同 1.7。
+  `publicHost` 只能是**单个小写域名**：无 `https://`、无端口、无路径、无通配符。然后**重启控制台**（config.json 只在启动时读取）：用管理后台「重启控制台」或 `node scripts/service-restart.mjs restart --target console`（[runtime-lifecycle §4 安全重启](skills/configuring-runtime/runtime-lifecycle.md)）；不要在控制台会话里裸执行 bootout。
 - **验证**：`CHECK --public public-host`。
 - **失败修复**：`publicHost 不合法` → 改成纯小写域名重写。控制台日志出现 `[config] publicHost 非法…已忽略` → 同上，改好后再重启。
 

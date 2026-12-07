@@ -15,7 +15,7 @@ import { formatUsage, sumUsage } from '../public/dag-model.mjs';
 import { freezeDesignBaseline } from './design-baseline.mjs';
 import { smokeApprovedDesign as defaultSmokeApprovedDesign, verifyDesign as defaultVerifyDesign, createVerifierDepsCache } from './design-verify.mjs';
 import { assertDagConsumers } from './dag-wiring.mjs';
-import { assertNoRuntimeMaintenance } from './runtime-maintenance.mjs';
+import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
 
 export class DagServiceError extends Error {
   constructor(message, status = 400, { code = null, details = undefined } = {}) {
@@ -33,7 +33,7 @@ const PENDING = Symbol('pending');
 // 设计预检可能跑几十分钟：最多等 DAG_CREATE_WAIT_MS，仍未完成就回 202 + 进度，创建在后台继续。
 // 重复提交同一计划复用同一任务（不另起预检），进度也在 GET /api/dag-runs 的 creations 里。网页与 App 共用。
 export async function createDagBounded(config, body, project) {
-  assertNoRuntimeMaintenance(config.root);
+  assertNoDispatchMaintenance(config.root);
   if (config.rulesFile && config.sourceKey) {
     let runtime, tiers;
     try { runtime = JSON.parse(readFileSync(path.join(config.root, 'config.json'))); } catch { runtime = {}; }
