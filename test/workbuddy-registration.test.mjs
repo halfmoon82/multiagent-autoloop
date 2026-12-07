@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync, statSync, existsSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { discoverPlatforms } from '../src/platform-models.mjs';
+import { applyPlatformModels, discoverPlatforms } from '../src/platform-models.mjs';
 
 const fixture = () => {
   const root = mkdtempSync(path.join(tmpdir(), 'wb-register-'));
@@ -70,4 +70,43 @@ test('registration requires explicit intent for a new executor and rejects unsaf
   for (const patch of [{ agent: 'new-buddy' }, { intent: 'full' }, { intent: 'dev', consoleUrl: 'https://example.com' }]) {
     await assert.rejects(configureWorkBuddy({ ...f, agent: 'workbuddy', check: () => {}, ...patch }));
   }
+});
+
+test('saved Hub tiers can be reconfigured for development and switched to audit', async () => {
+  const { configureWorkBuddy } = await import('../src/workbuddy-registration.mjs');
+  const f = fixture();
+  const options = { ...f, intent: 'dev', check: async () => {} };
+  await configureWorkBuddy(options);
+  await applyPlatformModels(f, {
+    enabled: true,
+    platforms: { workbuddy: { light: 'light-model', standard: 'standard-model', heavy: 'heavy-model' }, other: { light: 'fallback-model', standard: 'fallback-model', heavy: 'fallback-model' } },
+    roles: Object.fromEntries(['dev', 'review', 'coord'].map(role => [role, { primary: 'workbuddy', fallback: 'other' }])),
+    sessions: { coord: { tier: 'light' }, normal: { platform: 'workbuddy', tier: 'light' }, design: { platform: 'workbuddy', tier: 'standard' } },
+  }, { check: async () => {}, catalog: { acp: () => ['light-model', 'standard-model', 'heavy-model'] },
+    probePlatform: async () => ({ executable: true, authStatus: 'unknown', sessionAdapter: 'verified-acp' }) });
+  const before = readFileSync(f.rulesFile, 'utf8');
+  assert.equal(JSON.parse(before).agents['workbuddy-tier-heavy'].use, 'hub-acp');
+  await configureWorkBuddy({ ...options, dryRun: true });
+  assert.equal(readFileSync(f.rulesFile, 'utf8'), before);
+  await configureWorkBuddy(options);
+  const dev = JSON.parse(readFileSync(f.rulesFile, 'utf8'));
+  assert.equal(dev.agents.workbuddy.use, 'console-acp');
+  for (const tier of ['light', 'standard', 'heavy']) {
+    const agent = dev.agents[`workbuddy-tier-${tier}`];
+    assert.equal(agent.use, 'hub-acp');
+    assert.equal(agent.access, 'edit');
+    assert.ok(agent.command.includes('default'));
+    assert.ok(agent.command.includes(`${tier}-model`));
+  }
+  await configureWorkBuddy({ ...options, intent: 'audit', dryRun: true });
+  assert.equal(readFileSync(f.rulesFile, 'utf8'), JSON.stringify(dev, null, 2) + '\n');
+  await configureWorkBuddy({ ...options, intent: 'audit' });
+  const audit = JSON.parse(readFileSync(f.rulesFile, 'utf8'));
+  for (const id of ['workbuddy', ...['light', 'standard', 'heavy'].map(tier => `workbuddy-tier-${tier}`)]) {
+    assert.equal(audit.agents[id].use, 'acp');
+    assert.equal(audit.agents[id].access, 'read');
+    assert.ok(audit.agents[id].command.includes('plan'));
+  }
+  assert.deepEqual(audit.rules, dev.rules);
+  assert.deepEqual(audit.agents.other, dev.agents.other);
 });

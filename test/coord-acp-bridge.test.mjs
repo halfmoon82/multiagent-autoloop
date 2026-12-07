@@ -108,7 +108,7 @@ test('per-project DAG primary and fallback aliases survive saves', t => {
   assert.equal(base.to, 'coord-acp-project-codex');
   const tier = next.rules.find(r => r.when.types.includes('dag.project.dev.heavy'));
   assert.equal(tier.to, 'coord-acp-project-codex-tier-heavy');
-  assert.deepEqual(next.agents[tier.to].command, ['console-session', 'project-codex']);
+  assert.deepEqual(next.agents[tier.to].command, ['hub-session', 'project-codex']);
   assert.equal(next.agents[tier.to].model, 'project-exact');
 });
 
@@ -171,7 +171,7 @@ test('manual native fallback cannot bypass a controlled scheduling rule', async 
   const before = f.read();
   const record = recordDetour(f.config, { id: 'manual', blockedAgent: before.rules[0].to,
     fallbackAgent: 'claude-tier-standard', evidence: 'fixture quota', ruleNames: [before.rules[0].name] });
-  assert.equal(f.read().agents[f.read().rules[0].to].use, 'console-acp');
+  assert.equal(f.read().agents[f.read().rules[0].to].use, 'hub-acp');
   assert.equal(record.fallbackAgent, 'coord-acp-claude-tier-standard');
   revertDetour(f.config, 'manual');
   assert.equal(f.read().rules[0].to, before.rules[0].to);
@@ -318,16 +318,16 @@ for (const primary of ['codex', 'claude']) {
       const raw = f.read();
       const rule = raw.rules[0];
       const agent = raw.agents[rule.to];
-      assert.equal(agent.use, 'console-acp');
+      assert.equal(agent.use, 'hub-acp');
       assert.equal(agent.access, 'edit');
-      assert.deepEqual(agent.command, ['console-session', enabled ? `${primary}-tier-standard` : primary]);
+      assert.deepEqual(agent.command, ['hub-session', enabled ? `${primary}-tier-standard` : primary]);
       assert.deepEqual(raw.rules[1], f.raw.rules[1]);
       assert.deepEqual(raw.agents[primary], f.raw.agents[primary]);
       assert.deepEqual(rule.emits, f.raw.rules[0].emits);
       assert.equal(rule.resume, true);
       const policy = loadPolicy(f.config);
       const backup = resolveFallback('coord', rule.to, { policy });
-      assert.equal(raw.agents[backup].use, 'console-acp');
+      assert.equal(raw.agents[backup].use, 'hub-acp');
       recordDetour(f.config, { id: `detour-${enabled}-${primary}`, blockedAgent: rule.to, fallbackAgent: backup, evidence: 'fixture quota', ruleNames: [rule.name] });
       assert.equal(f.read().rules[0].to, backup);
       revertDetour(f.config, `detour-${enabled}-${primary}`);
@@ -399,5 +399,5 @@ test('read-only primary review detours to a controlled writable fallback after s
   const rule = raw.rules.find(r => r.when.types.includes(`dag.${path.basename(f.project)}.review.standard`));
   const fallback = resolveFallback('review', rule.to, { policy: loadPolicy(f.config), cwd: f.project });
   recordDetour(f.config, { id: 'readonly-primary', blockedAgent: rule.to, fallbackAgent: fallback, evidence: 'fixture quota', ruleNames: [rule.name] });
-  assert.equal(f.read().agents[f.read().rules.find(r => r.name === rule.name).to].use, 'console-acp');
+  assert.equal(f.read().agents[f.read().rules.find(r => r.name === rule.name).to].use, 'hub-acp');
 });

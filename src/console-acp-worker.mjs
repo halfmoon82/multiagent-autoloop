@@ -53,14 +53,14 @@ export function resolveWorkerLaunch(config, body) {
   const dagWorkspace = body.dagContext ? resolveDagWorkerContext(config, body.dagContext) : null;
   if (dagWorkspace && dagWorkspace !== cwd) throw new Error('DAG worker cwd 与控制器工作区不符');
   if (!cwd || !existsSync(path.join(cwd, '.git')) || (!inRoot && !registeredProject && !dagWorkspace)) throw new Error('worker cwd must be a Git workspace inside a registered project root or a registered scheduling project');
-  const entry = Object.entries(raw.agents || {}).find(([, agent]) => agent.use === 'console-acp' && agent.access === 'edit'
+  const entry = Object.entries(raw.agents || {}).find(([, agent]) => ['console-acp', 'hub-acp'].includes(agent.use) && agent.access === 'edit'
     && Array.isArray(agent.command) && agent.command.length && JSON.stringify(agent.command) === JSON.stringify(body.command)
     && (!body.model || (defaultModelOf(agent) || agent.model || null) === body.model));
   if (!entry) throw new Error('worker command/model is not registered for console-acp edit access');
   const [id, agent] = entry;
-  const bridge = agent.command[0] === 'console-session';
+  const bridge = ['console-session', 'hub-session'].includes(agent.command[0]);
   const source = bridge ? agent.command[1] : null;
-  if (bridge && (agent.command.length !== 2 || !source || !raw.agents[source] || raw.agents[source].command?.[0] === 'console-session')) throw new Error('调度桥接平台登记缺失或循环');
+  if (bridge && (agent.command.length !== 2 || !source || !raw.agents[source] || ['console-session', 'hub-session'].includes(raw.agents[source].command?.[0]))) throw new Error('调度桥接平台登记缺失或循环');
   const model = bridge ? agent.model || defaultModelOf(raw.agents[source]) : defaultModelOf(agent);
   const launchAgent = source ? raw.agents[source] : agent;
   return { project: cwd, launch: { ...resolveSessionExecution(config, source || id, launchAgent, { model }),
@@ -90,7 +90,7 @@ export class ConsoleWorkerRequests {
     const target = resolveWorkerLaunch(config, requestBody);
     const launch = target.launch;
     // Bridge commands stay constant when their registered source changes; bind the effective launcher too.
-    const launchBinding = body.command?.[0] === 'console-session' ? [createHash('sha256').update(JSON.stringify([
+    const launchBinding = ['console-session', 'hub-session'].includes(body.command?.[0]) ? [createHash('sha256').update(JSON.stringify([
       launch.platform, launch.use, launch.command, launch.program || null, launch.args || [], launch.runtimeValidation?.fingerprint || null,
     ])).digest('hex')] : [];
     const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null, ...launchBinding, ...(body.dagContext ? [body.dagContext.runId, body.dagContext.expectedAdvanceId] : [])]);
@@ -158,8 +158,8 @@ export class ConsoleWorkerRequests {
   }
 }
 
-export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, pollMs = 500, timeoutMs = 30 * 60_000, requestTimeoutMs = 15000, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
-  const base = localConsoleUrl(consoleUrl);
+export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, timeoutMs = 30 * 60_000, requestTimeoutMs = 15000, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
+  const base = requestFn ? null : localConsoleUrl(consoleUrl);
   let scheduling = false;
   let cwd = turn.cwd;
   let parentSession = null;
@@ -186,6 +186,16 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, poll
   if (turn.access !== 'edit') throw new Error('console-acp requires explicit edit access');
   const requestId = randomUUID();
   const request = async (endpoint, body, requestSignal = signal) => {
+    if (requestFn) {
+      const deadline = requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(requestTimeoutMs)]) : AbortSignal.timeout(requestTimeoutMs);
+      return new Promise((resolve, reject) => {
+        if (deadline.aborted) return reject(deadline.reason);
+        const abort = () => reject(deadline.reason);
+        deadline.addEventListener('abort', abort, { once: true });
+        Promise.resolve().then(() => requestFn(endpoint, body, deadline)).then(resolve, reject)
+          .finally(() => deadline.removeEventListener('abort', abort));
+      });
+    }
     const response = await fetchFn(`${base}${endpoint}`, { method: body === undefined ? 'GET' : 'POST',
       headers: { 'content-type': 'application/json', 'x-console-request': '1' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(requestTimeoutMs)]) : AbortSignal.timeout(requestTimeoutMs) });

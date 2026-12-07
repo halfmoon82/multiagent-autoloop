@@ -399,7 +399,7 @@ function defaultReviewDispatch(hubConfig) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, backgroundWorker = false } = {}) {
     this.cwd = path.resolve(cwd);
     this.writableDir = writableDir ? path.resolve(writableDir) : null;
     // 乔哈里注入文案可注入（测试模拟技能不可用）；生产用内联契约，纯文本不会失败。
@@ -420,6 +420,7 @@ export class SchedulingSessionManager {
     this.spawnFn = spawnFn;
     // 调度会话全局上限：生产由 config.json maxSessions 装配（默认 6、允许 1–12）。
     this.maxSessions = maxSessions;
+    this.backgroundWorker = backgroundWorker;
     this.now = now;
     this.sessions = new Map();
     this.startingHubSessions = new Map();
@@ -1684,6 +1685,12 @@ ${manifest}`;
       if (record?.nativeGuard && decision.ask && decision.allowOptionId) {
         decision = { ...decision, allow: true, ask: false, optionId: decision.allowOptionId, reason: `完全访问放行（原卡：${decision.reason}）` };
       }
+      const input = mergeCall(record?.knownCalls?.get(params?.toolCall?.toolCallId), params?.toolCall);
+      const command = (input?.rawInput ?? input?.input)?.command;
+      if (record?.use === 'acp' && record.fullAccess?.supported && record.fullAccess.enabled
+        && decision.toolKind === 'other' && decision.ask && decision.allowOptionId && !command) {
+        decision = { ...decision, allow: true, ask: false, optionId: decision.allowOptionId, reason: `完全访问放行（原卡：${decision.reason}）` };
+      }
       if (record?.workerReceiptRepair) decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '回执修复不允许调用工具' };
     } catch (error) {
       decision = { allow: false, reason: `裁定异常：${safeMessage(error)}`, optionId: null, toolKind: null, command: '', paths: [], title: '' };
@@ -1698,6 +1705,10 @@ ${manifest}`;
       if (docsOnly) decision = { ...decision, allow: true, ask: false, optionId: decision.allowOptionId, reason: '文档级小修直推 main（§10 落盘口径：改动仅限 docs/ 与根 Markdown，预授权）' };
     }
     if (record?.closed || record?.workerAuthorizationClosed) return { outcome: 'cancelled' };
+    if (decision.ask && record && !record.closed && this.backgroundWorker) {
+      record.backgroundPermissionDenied = decision.reason;
+      decision = { ...decision, ask: false, allow: false, optionId: decision.rejectOptionId, reason: '后台执行未获权限，已拒绝并报告调度' };
+    }
     if (decision.ask && record && !record.closed) return this.#askOwner(record, params, decision);
     this.#auditPermission(record, params, decision);
     if (decision.allow) return { outcome: 'selected', optionId: decision.optionId };
@@ -1785,7 +1796,12 @@ ${manifest}`;
       // A lost Hub response leaves the validated binding and delivery identity for late workers.
       const binding = JSON.parse(readFileSync(path.join(this.archive.root, `${id}.workspace.json`), 'utf8'));
       const marker = path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(binding.project).digest('hex')}.json`);
-      if (JSON.parse(readFileSync(marker, 'utf8')).id !== id) return null;
+      let starting = false;
+      try { starting = JSON.parse(readFileSync(marker, 'utf8')).id === id; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (!starting && this.backgroundWorker) {
+        const hub = JSON.parse(readFileSync(path.join(this.archive.root, `${id}.hub.json`), 'utf8'));
+        if (hub.sessionId !== id || hub.subject !== `scheduling:${id}` || hub.closed === true || !Number.isSafeInteger(hub.lastEventId)) return null;
+      } else if (!starting) return null;
       return { id, kind: 'scheduling', ...binding };
     } catch (error) {
       if (error.code === 'ENOENT') return null;
@@ -1816,6 +1832,7 @@ ${manifest}`;
   }
 
   #saveWorkspace(record) {
+    if (this.backgroundWorker && record.workerSession) return;
     if (!this.archive?.root) return;
     this.#archivedWorkspace(record);
     const file = path.join(this.archive.root, `${record.id}.workspace.json`);
@@ -1933,6 +1950,7 @@ ${manifest}`;
   }
 
   #persist(record) {
+    if (this.backgroundWorker && record.workerSession) return;
     if (!this.archive) return;
     this.archive.save({
       id: record.id,
