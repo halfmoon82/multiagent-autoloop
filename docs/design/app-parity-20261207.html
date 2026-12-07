@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设计稿 · App 新建会话附件 + 管理后台服务重启（2026-12-07）</title>
+<style>
+  :root { --ink:#0f3d2e; --ink-soft:#2f6b53; --line:#d7e5de; --bg:#f4f8f6; --brand:#137c64; --brand-ink:#103f34; --secondary:#66766f; --warn:#b3541e; }
+  * { box-sizing: border-box; margin: 0; }
+  body { font-family: -apple-system, "PingFang SC", sans-serif; background: #e8efe b; background: #e8efeb; color: var(--ink); padding: 1.5rem 1rem 4rem; }
+  h1 { font-size: 1.15rem; margin-bottom: .3rem; }
+  .meta { color: var(--secondary); font-size: .78rem; margin-bottom: 1.2rem; }
+  .surfaces { display: flex; flex-wrap: wrap; gap: 2rem; align-items: flex-start; }
+  .surface { flex: none; }
+  .surface h2 { font-size: .92rem; margin-bottom: .5rem; }
+  .surface .note { font-size: .72rem; color: var(--secondary); max-width: 390px; margin-top: .6rem; line-height: 1.5; }
+  .phone { width: 390px; background: var(--bg); border: 1px solid var(--line); border-radius: 1.4rem; overflow: hidden; box-shadow: 0 6px 24px rgba(15,61,46,.08); }
+  .p-head { padding: .9rem 1rem .6rem; border-bottom: 1px solid var(--line); background: #fff; }
+  .p-head .t { font-weight: 700; font-size: .95rem; }
+  .p-head .s { font-size: .68rem; color: var(--ink-soft); margin-top: .15rem; }
+  .p-body { padding: .9rem 1rem 1.2rem; display: flex; flex-direction: column; gap: .8rem; }
+  .field label { display: block; font-size: .7rem; color: var(--ink-soft); margin-bottom: .25rem; }
+  .input, .select, textarea.input { width: 100%; border: 1px solid var(--line); border-radius: .7rem; background: #fff; padding: .55rem .7rem; font-size: .8rem; color: var(--ink); }
+  textarea.input { min-height: 4.2rem; resize: vertical; font-family: inherit; }
+  .chip-row { display: flex; gap: .4rem; }
+  .chip { border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: .35rem .8rem; font-size: .72rem; color: var(--ink); cursor: pointer; }
+  .chip.active { background: var(--brand); border-color: var(--brand); color: #fff; }
+  /* 会话 composer 同款附件组件（sessions-attach-btn / sessions-attachments / sessions-attachment-chip） */
+  .attachments { display: flex; flex-wrap: wrap; gap: .35rem; }
+  .attachments:empty { display: none; }
+  .att-chip { display: inline-flex; align-items: center; gap: .3rem; max-width: 100%; padding: .25rem .45rem; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--secondary); font-size: .64rem; }
+  .att-chip img { width: 1.6rem; height: 1.6rem; object-fit: cover; border-radius: 50%; }
+  .att-chip button { border: 0; background: transparent; color: var(--brand); font-size: .68rem; cursor: pointer; padding: .1rem .25rem; }
+  .attach-btn { display: inline-flex; align-items: center; gap: .25rem; border: 0; background: transparent; color: var(--ink-soft); font-size: .72rem; cursor: pointer; padding: .4rem .2rem; align-self: flex-start; }
+  .primary-btn { width: 100%; border: 0; border-radius: .8rem; background: var(--brand); color: #fff; font-size: .85rem; font-weight: 600; padding: .7rem; cursor: pointer; }
+  .primary-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .hint { font-size: .66rem; color: var(--secondary); }
+  .err { font-size: .68rem; color: var(--warn); min-height: 1em; }
+  /* 管理后台 */
+  .panel { background: #fff; border: 1px solid var(--line); border-radius: .9rem; padding: .8rem .9rem; }
+  .panel h3 { font-size: .82rem; margin-bottom: .1rem; }
+  .panel .sub { font-size: .64rem; color: var(--secondary); margin-bottom: .6rem; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: .8rem; padding: .55rem 0; border-top: 1px solid var(--line); }
+  .row:first-of-type { border-top: 0; }
+  .row .rt { font-size: .78rem; font-weight: 600; }
+  .row .rm { font-size: .64rem; color: var(--secondary); margin-top: .15rem; line-height: 1.45; }
+  .btn { flex: none; border: 1px solid var(--line); background: #fff; color: var(--brand-ink); border-radius: .6rem; font-size: .72rem; padding: .45rem .8rem; cursor: pointer; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .status { font-size: .66rem; color: var(--ink-soft); min-height: 1.1em; }
+  .env-item { display: flex; justify-content: space-between; font-size: .72rem; padding: .35rem 0; border-top: 1px solid var(--line); }
+  .env-item:first-of-type { border-top: 0; }
+  .ok { color: var(--brand); }
+  /* 对话框 */
+  dialog { border: 0; border-radius: 1rem; padding: 0; width: 320px; box-shadow: 0 12px 40px rgba(15,61,46,.25); }
+  dialog::backdrop { background: rgba(15,61,46,.35); }
+  .dlg { padding: 1rem; }
+  .dlg h4 { font-size: .88rem; margin-bottom: .4rem; }
+  .dlg p { font-size: .72rem; color: var(--secondary); line-height: 1.55; margin-bottom: .9rem; }
+  .dlg .acts { display: flex; justify-content: flex-end; gap: .5rem; }
+  .dlg .acts .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  .toolbar { margin: 1.4rem 0 .4rem; display: flex; gap: .5rem; flex-wrap: wrap; }
+  .toolbar .btn { font-size: .68rem; }
+  .accept { max-width: 820px; margin-top: 1.6rem; background: #fff; border: 1px solid var(--line); border-radius: .9rem; padding: 1rem 1.2rem; font-size: .76rem; line-height: 1.7; }
+  .accept h2 { font-size: .9rem; margin-bottom: .4rem; }
+  .accept code { background: var(--bg); padding: 0 .3rem; border-radius: .3rem; font-size: .7rem; }
+</style>
+</head>
+<body>
+<h1>设计稿：App 新建会话附件 ＋ 管理后台服务重启</h1>
+<p class="meta">2026-12-07 · 双端对齐（网页端为既定基线）· 状态：待主人确认 · 两个设计面均可点击交互</p>
+
+<div class="surfaces">
+  <!-- 设计面 A：新建会话附件 -->
+  <div class="surface">
+    <h2>A · 新建会话 — 添加附件（点「＋ 添加附件」试）</h2>
+    <div class="phone">
+      <div class="p-head"><div class="t">新建会话</div><div class="s">默认普通会话，您也可以手动选择类型。</div></div>
+      <div class="p-body">
+        <div class="field"><label>项目</label><select class="input"><option>auto调度</option><option>tjfund</option></select></div>
+        <div class="chip-row"><button class="chip active">普通</button><button class="chip">调度</button><button class="chip">设计</button></div>
+        <div class="field"><label>首轮提示词</label><textarea class="input" id="promptA">帮我分析这几份日志里的报错规律</textarea></div>
+        <!-- design:newsession-attach 复用会话内 composer 的附件组件与口径 -->
+        <div class="attachments" id="attsA"></div>
+        <button class="attach-btn" id="addA">＋ 添加附件</button>
+        <div class="err" id="errA"></div>
+        <div class="hint">可一次多选，单个文件不超过 5MB；超出只提示该文件，其余照常添加。</div>
+        <button class="primary-btn" id="submitA">创建会话</button>
+      </div>
+    </div>
+    <p class="note">附件芯片在输入框内、提交按钮之上自动换行，多少个都完整显示；图片附件显示圆形缩略图；✕ 单个移除；创建失败保留附件可重试，成功后清空。提交时附件随 <code>createSession</code> 一起走既有 <code>session-create</code> 写路由（服务端校验与网页同一口径，仅补透传）。</p>
+  </div>
+
+  <!-- 设计面 B：管理后台服务重启 -->
+  <div class="surface">
+    <h2>B · 管理后台 — 服务重启（点「重启控制台」试）</h2>
+    <div class="phone">
+      <div class="p-head"><div class="t">管理后台 · 运行环境</div><div class="s">实时状态</div></div>
+      <div class="p-body">
+        <div class="panel">
+          <h3>服务重启</h3>
+          <div class="sub">分别操作；不会升级或切换版本</div>
+          <div class="row">
+            <div><div class="rt">控制台</div><div class="rm">网页和本机会话将短暂断连；不会重启 Hub 或 worker。</div></div>
+            <button class="btn" id="rc">重启控制台</button>
+          </div>
+          <div class="row">
+            <div><div class="rt">Hub 中台</div><div class="rm">中台连接将短暂中断；不会重启控制台，与 Hub 同进程的 worker 会一起重启。有进行中的工作时会阻止操作。</div></div>
+            <button class="btn" id="rh">重启 Hub 中台</button>
+          </div>
+          <div class="status" id="stB"></div>
+        </div>
+        <div class="panel">
+          <h3>运行环境</h3>
+          <div class="sub">只读在线状态与待复查</div>
+          <div class="env-item"><span>Claude Code</span><span class="ok">在线</span></div>
+          <div class="env-item"><span>Antigravity</span><span class="ok">在线</span></div>
+          <div class="env-item"><span>WorkBuddy AI</span><span style="color:var(--warn)">频限冷却中</span></div>
+        </div>
+      </div>
+    </div>
+    <p class="note">确认对话框文案与网页逐字一致；确认后按钮置灰并显示阶段（交接独立执行者 → 已受理 → 正在重启 → 验证新进程与健康）；控制台重启导致断连时走 App 既有重连链路，恢复后自动刷新；<code>supported:false</code> 时整个面板显示不可用房态、不出按钮。链路：新增 <code>GET/POST /api/mobile/service-restart</code>（设备授权通道）中继既有管理 API，重启内核/互斥/空闲门禁零改动。</p>
+  </div>
+</div>
+
+<div class="toolbar">
+  <button class="btn" id="demoUnsupported">演示：运行环境不支持安全重启的房态</button>
+  <button class="btn" id="demoBusy">演示：有进行中工作被门禁阻止</button>
+</div>
+
+<div class="accept">
+  <h2>验收标准（真机）</h2>
+  A：新建页选 1~N 个附件 → 创建成功 → 会话首轮消息含全部附件；单文件 &gt;5MB 只提示该文件、其余照常；网页端既有行为不变。<br>
+  B：重启控制台 → 确认弹窗 → 阶段进度 → 断连重连后状态恢复；重启 Hub 同理；有进行中工作时按服务端门禁阻止并显示原因。<br>
+  测试：mobile-write 路由测试（附件透传 / 重启路由未授权拒绝 · target 校验 · requestId 幂等）＋ 页面 fake-dom 测试 ＋ <code>npm test</code> 全量。
+</div>
+
+<dialog id="dlg"><div class="dlg"><h4 id="dt"></h4><p id="db"></p><div class="acts"><button class="btn" id="dcancel">取消</button><button class="btn primary" id="dok"></button></div></div></dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+// ---- A：附件 ----
+const SAMPLES = [
+  { name: 'crash-log-1207.txt', size: '182 KB', img: false },
+  { name: 'screenshot-home.jpg', size: '540 KB', img: true },
+  { name: '需求说明.md', size: '12 KB', img: false },
+  { name: 'big-video.mp4（8.2MB）', size: '8.2 MB', img: false, tooBig: true },
+];
+let si = 0;
+const atts = [];
+function renderAtts() {
+  $('attsA').replaceChildren(...atts.map((a, i) => {
+    const chip = document.createElement('span'); chip.className = 'att-chip';
+    if (a.img) { const im = document.createElement('img'); im.alt = a.name; im.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#137c64"/><circle cx="16" cy="13" r="6" fill="#f4f8f6"/></svg>'); chip.append(im); }
+    const t = document.createElement('span'); t.textContent = `${a.name}（${a.size}）`; chip.append(t);
+    const x = document.createElement('button'); x.textContent = '✕'; x.setAttribute('aria-label', `移除附件 ${a.name}`);
+    x.onclick = () => { atts.splice(i, 1); renderAtts(); };
+    chip.append(x); return chip;
+  }));
+  $('submitA').disabled = !atts.length && !$('promptA').value.trim();
+}
+$('addA').onclick = () => {
+  const s = SAMPLES[si++ % SAMPLES.length];
+  if (s.tooBig) { $('errA').textContent = `「${s.name}」超过 5MB，未添加；其余文件不受影响。`; return; }
+  $('errA').textContent = '';
+  atts.push(s); renderAtts();
+};
+$('promptA').addEventListener('input', renderAtts);
+$('submitA').onclick = () => { $('errA').textContent = ''; $('submitA').textContent = '已创建（演示）· 附件随首轮提交'; setTimeout(() => { $('submitA').textContent = '创建会话'; }, 1600); };
+renderAtts();
+// ---- B：重启 ----
+const COPY = {
+  console: { title: '重启控制台', body: '网页和本机会话将短暂断连；不会重启 Hub 或 worker。确认后立即开始。', confirm: '重启控制台' },
+  hub: { title: '重启 Hub 中台', body: '中台连接将短暂中断；不会重启控制台，与 Hub 同进程的 worker 会一起重启。有进行中的工作时会阻止操作。', confirm: '重启 Hub 中台' },
+};
+const PHASES = ['正在交接给独立执行者…', '已受理，正在复查空闲…', '正在重启…', '正在验证新进程与健康状态…'];
+let busy = false, blocked = false, target = 'console';
+function openDlg(t) {
+  target = t;
+  $('dt').textContent = COPY[t].title; $('db').textContent = COPY[t].body; $('dok').textContent = COPY[t].confirm;
+  $('dlg').showModal();
+}
+$('rc').onclick = () => openDlg('console');
+$('rh').onclick = () => openDlg('hub');
+$('dcancel').onclick = () => $('dlg').close();
+$('dok').onclick = () => {
+  $('dlg').close();
+  if (blocked) { $('stB').textContent = '已阻止：有 2 个进行中会话 / 1 个在途 DAG 节点，空闲后重试。'; return; }
+  busy = true; $('rc').disabled = $('rh').disabled = true;
+  let i = 0;
+  const step = () => {
+    if (i < PHASES.length) { $('stB').textContent = PHASES[i++]; setTimeout(step, 900); }
+    else { $('stB').textContent = target === 'console' ? '完成：连接已恢复，状态已刷新（演示）。' : '完成：Hub 中台已重启并通过健康检查（演示）。'; $('rc').disabled = $('rh').disabled = false; busy = false; }
+  };
+  step();
+};
+$('demoUnsupported').onclick = () => {
+  const panel = $('rc').closest('.panel');
+  panel.querySelectorAll('.row').forEach(r => r.style.display = 'none');
+  $('stB').textContent = '当前运行环境不支持安全重启（缺少独立执行者登记），请用终端救援：node scripts/service-restart.mjs restart --target console';
+};
+$('demoBusy').onclick = () => { blocked = !blocked; $('demoBusy').textContent = blocked ? '演示：门禁阻止已开启（点重启看效果）' : '演示：有进行中工作被门禁阻止'; };
+</script>
+</body>
+</html>
