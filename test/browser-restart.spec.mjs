@@ -57,6 +57,8 @@ try {
   await page.click('#restart-dialog-confirm');
   await page.waitForFunction(() => document.getElementById('restart-status').textContent.includes('暂不能重启'));
   assert.match(await page.textContent('#restart-status'), /1 个 run.*服务未停止/);
+  // 回归：状态框沿用 .update-result（默认 display:none），结果写进去也必须看得见。
+  assert.equal(await page.evaluate(() => getComputedStyle(document.getElementById('restart-status')).display), 'block');
   assert.deepEqual(Object.keys(script.posts[0]).sort(), ['requestId', 'target']);
   assert.equal(script.posts[0].target, 'hub');
 

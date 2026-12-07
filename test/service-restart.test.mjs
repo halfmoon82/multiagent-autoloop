@@ -219,12 +219,18 @@ test('unknown supervision is refused instead of guessed', async t => {
   assert.match(found.reason, /未找到唯一/);
 });
 
-test('Hub restart is blocked when the worker shares its supervision unit', async t => {
+test('Hub restart is blocked while other processes run under its supervision unit', async t => {
   assert.match((await darwinAdapter(t).adapter.identify('hub')).reason, /worker/);
   const solo = darwinAdapter(t, { handlers: { ps: '  1 0\n 300 1\n' } });
   assert.equal((await solo.adapter.identify('hub')).ok, true);
+});
+
+// 2026-12-07 主人定：标准安装 `agent-autoloop up` 让 Hub 与 worker 同进程；空闲门禁通过即允许连同 worker 一起重启。
+test('Hub sharing one process with the worker (up.pid) is restartable', async t => {
   const sharedUp = darwinAdapter(t, { handlers: { ps: '  1 0\n 300 1\n' }, upPid: 300 });
-  assert.match((await sharedUp.adapter.identify('hub')).reason, /worker/);
+  const found = await sharedUp.adapter.identify('hub');
+  assert.equal(found.ok, true, found.reason);
+  assert.equal(found.identity.unit, 'svc.hub');
 });
 
 test('a non-local Hub is never restarted from here', async t => {

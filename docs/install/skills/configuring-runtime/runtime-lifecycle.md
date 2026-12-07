@@ -112,7 +112,7 @@ node "$CONSOLE_APP/scripts/service-restart.mjs" status --operation <操作编号
 
 - **它做什么**：上维护锁（期间控制台拒绝新会话轮次、DAG 与 console-acp 派发）→ 读 Hub run 与本机会话两源空闲（读不到即阻塞）→ 把监听进程绑定到唯一的用户 LaunchAgent / 用户 systemd 单元 → 交给一次性独立任务（macOS `launchctl bootstrap` 临时 job，Linux `systemd-run --user` 临时单元）→ 执行者证明已脱离目标监管后再复查空闲 → `launchctl kickstart -k` / `systemctl --user restart` → 以「新 PID + 同一监管单元与目录 + 健康响应」判定成功，失败有界重试 3 次。
 - **退出码**：0 成功；1 失败；2 参数错误；3 被阻塞或已有重启在进行。没有跳过空闲检查的强制选项。
-- **Hub 与 worker 同一监管单元**（例如 `up.pid` 指向的进程就是 Hub 监听进程）时，Hub 重启会被阻止：无法确认 worker 不受影响。
+- **Hub 与 worker 同进程**（标准 `agent-autoloop up`，`up.pid` 即 Hub 监听进程）时，两源空闲通过即连同 worker 一起重启（2026-12-07 主人定）；Hub 的监管单元内另有子进程时仍阻止，因为无法确认它们不是在途工作。
 - **状态与日志**：`$AGENT_AUTOLOOP_HOME/service-restart/<操作编号>.json`（0600）与同名 `.log`；不含环境值或 launchctl 全量输出。
 - **禁止**：在控制台承载的会话里裸执行 `launchctl bootout` 卸载控制台再等下一条命令拉起——宿主一卸载，后续命令就永远不会执行，KeepAlive 也不会复活被 bootout 的 job（2026-12-06 事故）。需要改 plist / 单元（换版本、换路径）时按 §3 在维护窗口由独立终端整体执行，不在控制台会话里分两轮做。
 - **不支持的情形**：目标未在监听（例如 job 已被卸载）、自定义监管、非本机 Hub —— 入口如实拒绝，按 §3 用独立终端恢复。
