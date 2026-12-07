@@ -58,9 +58,14 @@ async function cachedState(config, path, options) {
   catch (error) { if (stateCache.get(cacheKey) === entry) stateCache.delete(cacheKey); throw error; }
 }
 
+// /v1/state 是全量投影，缓存冷时首包随 runs 表增长（2026-12-07 实测冷读 ~6.5s、热读 ~0.45s）；
+// 沿用默认 5s 会把「中台活着但慢」误判成「连不上 Autoloop 中台」（chain-usage 一夜 680 次超时）。
+// 只放宽 /v1/state 的缺省超时；调用方显式传 timeout 仍以调用方为准。
+const STATE_DEFAULT_TIMEOUT_MS = 30000;
+
 export async function hubRequest(config, path, options = {}) {
   const { method = 'GET', auth = 'owner' } = options;
-  if (method === 'GET' && auth === 'owner' && (path === '/v1/state' || path.startsWith('/v1/state?'))) return cachedState(config, path, options);
+  if (method === 'GET' && auth === 'owner' && (path === '/v1/state' || path.startsWith('/v1/state?'))) return cachedState(config, path, { timeout: STATE_DEFAULT_TIMEOUT_MS, ...options });
   if (method !== 'GET') {
     // 写之前与写之后各推进一次代际：写进行中发起的读、写之前的在途读都不会在写之后被复用。
     generations.set(config.hubUrl, generationOf(config.hubUrl) + 1);
