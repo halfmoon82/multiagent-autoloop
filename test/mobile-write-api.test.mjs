@@ -625,3 +625,76 @@ test('预览实现文件满足设计门 open-preview 标记：保留 sendPreview
     'src/mobile-write.mjs 整文件不得出现 x-frame-options：通用安全头已由 CSP frame-ancestors none 覆盖，注释也不得重引该字面量'
   );
 });
+
+// ---------- 新建会话附件（design:newsession-attach，与网页 /api/scheduling-sessions 同一契约） ----------
+test('移动端创建会话透传附件：同一 sessions.start 收到 attachments，审计记数量', async t => {
+  const ctx = await setup(t);
+  const attachments = [{ name: 'log.txt', type: 'text/plain', size: 12, dataBase64: Buffer.from('hello-attachment').toString('base64') }];
+  const response = await mobileFetch(ctx.url, '/api/mobile/sessions', {
+    method: 'POST', token: ctx.deviceToken,
+    body: { project: WORKTREE, prompt: '带着日志分析', attachments },
+  });
+  assert.equal(response.status, 201);
+  const startCall = ctx.sessions.calls.find(call => call[0] === 'start');
+  assert.deepEqual(startCall[1].attachments, attachments, '附件原样交给网页同一条 sessions.start（服务端统一校验大小/类型）');
+});
+
+// ---------- 服务重启（App 管理后台）：与网页同一管理器，设备鉴权 + force 透传 ----------
+function fakeRestartManager(over = {}) {
+  const calls = [];
+  return {
+    calls,
+    async start(input) { calls.push(['start', input]); return over.start?.(input) || { operationId: 'op-1', target: input.target, phase: 'handoff', createdAt: 't', ...(input.force ? { force: true, interrupted: ['会话「x」（running）'] } : {}) }; },
+    async byRequest(requestId) { calls.push(['byRequest', requestId]); return { operationId: 'op-1', target: 'console', phase: 'verifying' }; },
+    async status(operationId) { calls.push(['status', operationId]); return { operationId, target: 'hub', phase: 'succeeded' }; },
+    async active() { calls.push(['active']); return null; },
+  };
+}
+
+test('移动端服务重启：GET 状态/进度、POST 受理与 force 透传、阻断 409 带忙碌清单', async t => {
+  const ctx = await setup(t);
+  const manager = fakeRestartManager({
+    start: input => input.target === 'blocked-target'
+      ? { operationId: null, target: input.target, phase: 'blocked', reason: '本机有 1 个会话正在执行或有待处理消息', blockers: ['会话「修 bug」（running）'] }
+      : { operationId: 'op-1', target: input.target, phase: 'handoff', createdAt: 't', ...(input.force ? { force: true, interrupted: ['会话「修 bug」（running）'] } : {}) },
+  });
+  // 注入假管理器：走 config.serviceRestart 注入点，绝不触碰真实 launchd/systemd。
+  const config = { hubUrl: ctx.hub.url, ownerKey: 'owner-key', sourceKey: 'source-key', host: '127.0.0.1', root: ctx.root, rulesFile: path.join(ctx.root, 'rules.json'), projectRoots: [WORKTREE], deviceAuth: ctx.store, platformCheck: async () => {}, serviceRestart: manager };
+  const server = createConsoleServer(config, ctx.sessions);
+  const url = await listen(server);
+  t.after(() => close(server));
+
+  const unbound = await mobileFetch(url, '/api/mobile/service-restart', { method: 'GET' });
+  assert.equal(unbound.status, 401, '未绑定设备全拒');
+
+  const statusResponse = await mobileFetch(url, '/api/mobile/service-restart', { token: ctx.deviceToken });
+  assert.equal(statusResponse.status, 200);
+  assert.deepEqual(await statusResponse.json(), { supported: true, active: null });
+
+  const progress = await mobileFetch(url, '/api/mobile/service-restart?requestId=req-1', { token: ctx.deviceToken });
+  assert.equal((await progress.json()).phase, 'verifying');
+
+  const blocked = await mobileFetch(url, '/api/mobile/service-restart', { method: 'POST', token: ctx.deviceToken, body: { target: 'blocked-target', requestId: crypto.randomUUID() } });
+  assert.equal(blocked.status, 409);
+  assert.deepEqual((await blocked.json()).blockers, ['会话「修 bug」（running）'], '阻断带出具体忙碌项供强制确认');
+
+  const forced = await mobileFetch(url, '/api/mobile/service-restart', { method: 'POST', token: ctx.deviceToken, body: { target: 'console', requestId: crypto.randomUUID(), force: true } });
+  assert.equal(forced.status, 202);
+  const forcedPayload = await forced.json();
+  assert.equal(forcedPayload.force, true);
+  assert.deepEqual(forcedPayload.interrupted, ['会话「修 bug」（running）']);
+  const startCall = manager.calls.filter(call => call[0] === 'start').at(-1);
+  assert.equal(startCall[1].force, true, 'force 原样传给重启管理器');
+});
+
+test('移动端服务重启：平台不支持时 GET supported:false、POST 501', async t => {
+  const ctx = await setup(t);
+  const config = { hubUrl: ctx.hub.url, ownerKey: 'owner-key', sourceKey: 'source-key', host: '127.0.0.1', root: ctx.root, rulesFile: path.join(ctx.root, 'rules.json'), projectRoots: [WORKTREE], deviceAuth: ctx.store, platformCheck: async () => {}, serviceRestart: null };
+  const server = createConsoleServer(config, ctx.sessions);
+  const url = await listen(server);
+  t.after(() => close(server));
+  const statusResponse = await mobileFetch(url, '/api/mobile/service-restart', { token: ctx.deviceToken });
+  assert.deepEqual(await statusResponse.json(), { supported: false, active: null });
+  const post = await mobileFetch(url, '/api/mobile/service-restart', { method: 'POST', token: ctx.deviceToken, body: { target: 'console', requestId: crypto.randomUUID() } });
+  assert.equal(post.status, 501);
+});

@@ -32,3 +32,13 @@
 .admin-update-actions { display: flex; gap: 0.5rem; margin: 0.5rem 0; }
 .admin-update-hint, .admin-update-state { margin: 0.4rem 0; font-size: 0.8rem; color: var(--ink-soft); }
 .admin-update-link { display: inline-block; margin-top: 0.3rem; }
+
+/* design:admin-restart 服务重启面板：确认对话框与状态行（复用 core-action/core-item） */
+.admin-restart-row { align-items: center; gap: 0.8rem; }
+.admin-restart-row .core-action { flex: none; }
+.admin-restart-status { min-height: 1.1em; }
+.admin-restart-dialog { border: 0; border-radius: 1rem; padding: 1rem; width: min(320px, 86vw); box-shadow: 0 12px 40px rgba(15,61,46,.25); }
+.admin-restart-dialog::backdrop { background: rgba(15,61,46,.35); }
+.admin-restart-dialog h4 { font-size: 0.9rem; margin: 0 0 0.4rem; }
+.admin-restart-dialog p { margin: 0 0 0.9rem; line-height: 1.55; }
+.admin-restart-acts { display: flex; justify-content: flex-end; gap: 0.5rem; }

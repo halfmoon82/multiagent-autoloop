@@ -159,6 +159,122 @@ async function loadUpdates(ctx, host) {
   check.addEventListener('click', () => { void run(); });
 }
 
+// design:admin-restart —— 与网页 public/service-restart.mjs 逐字一致的文案与阶段（移动端静态服务下无法互引）。
+export const RESTART_COPY = Object.freeze({
+  console: { title: '确认重启控制台？', body: '网页和本机会话将短暂断连。Hub 和 worker 不会因此重启。有进行中的工作或安全状态无法确认时，将阻止重启。', confirm: '确认重启控制台', name: '控制台' },
+  hub: { title: '确认重启 Hub 中台？', body: '中台连接将短暂中断，控制台不会重启；与 Hub 同进程的 worker 会一起重启。有进行中的工作，或 Hub 下还有无法确认的进程时，将阻止重启。', confirm: '确认重启 Hub', name: 'Hub 中台' },
+});
+const RESTART_PHASES = Object.freeze({ handoff: '正在交接给独立执行者', accepted: '已受理，正在复查空闲', restarting: '正在重启', verifying: '正在验证新进程与健康状态' });
+const RESTART_ROWS = Object.freeze([
+  ['console', '控制台', '网页和本机会话将短暂断连；不会重启 Hub 或 worker。'],
+  ['hub', 'Hub 中台', '中台连接将短暂中断；不会重启控制台，与 Hub 同进程的 worker 会一起重启。有进行中的工作时会阻止操作。'],
+]);
+const RESTART_TIMEOUT_MS = 3 * 60 * 1000;
+
+// 设备鉴权直连 /api/mobile/service-restart（与 session-limit 同一通道形态）；重启断连期间由轮询退避兜底。
+async function restartCall(ctx, method, body, query = '') {
+  let token;
+  try { token = await ctx.client.tokenStore.get(); } catch { token = null; }
+  if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+  const headers = { accept: 'application/json', 'x-console-request': '1', 'x-device-token': token };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const response = await globalThis.fetch(new URL(`/api/mobile/service-restart${query}`, ctx.client.origin).toString(), { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  let payload = {};
+  try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
+  return { status: response.status, payload };
+}
+
+function renderRestartPanel(ctx, host) {
+  const panel = el('section', 'card');
+  panel.dataset.restartPanel = '';
+  panel.append(el('h3', '', '服务重启'), el('p', 'hint', '分别操作；不会升级或切换版本'));
+  const status = el('p', 'hint admin-restart-status');
+  status.setAttribute('aria-live', 'polite');
+  const buttons = new Map();
+  let busy = false;
+  const lock = value => { busy = value; for (const button of buttons.values()) button.disabled = value; };
+  const show = lines => { status.textContent = lines.filter(Boolean).join('　'); };
+
+  const dialog = el('dialog', 'admin-restart-dialog');
+  const dlgTitle = el('h4'); const dlgBody = el('p', 'hint'); const dlgConfirm = el('button', 'core-action primary');
+  const dlgCancel = el('button', 'core-action', '取消');
+  dlgCancel.type = 'button';
+  const dlgActs = el('div', 'admin-restart-acts'); dlgActs.append(dlgCancel, dlgConfirm);
+  dialog.append(dlgTitle, dlgBody, dlgActs);
+  let onConfirm = null;
+  dlgCancel.addEventListener('click', () => dialog.close());
+  dlgConfirm.addEventListener('click', () => { dialog.close(); onConfirm?.(); });
+  const ask = (title, body, confirm, action) => { dlgTitle.textContent = title; dlgBody.textContent = body; dlgConfirm.textContent = confirm; onConfirm = action; dialog.showModal(); };
+
+  async function follow({ requestId, operationId, target }) {
+    const query = operationId ? `?operationId=${encodeURIComponent(operationId)}` : `?requestId=${encodeURIComponent(requestId)}`;
+    const deadline = Date.now() + RESTART_TIMEOUT_MS;
+    let delay = 1000;
+    while (Date.now() < deadline) {
+      let record = null;
+      try { record = (await restartCall(ctx, 'GET', undefined, query)).payload; } catch { /* 控制台重启期间断连属预期，继续退避重连 */ }
+      if (record && ['succeeded', 'failed'].includes(record.phase)) {
+        lock(false);
+        const name = RESTART_COPY[record.target || target]?.name || '服务';
+        if (record.phase === 'succeeded') return show([`${name}重启完成：已确认新进程与健康状态。`]);
+        return show([record.blocked ? `暂不能重启：${record.reason}，服务未停止。` : `未能确认重启成功：${record.reason || '请查看控制台日志。'}`]);
+      }
+      show([`${RESTART_COPY[record?.target || target]?.name || '服务'}重启进行中：${record ? RESTART_PHASES[record.phase] || record.phase : '连接中断，正在自动重连…'}`]);
+      await new Promise(resolve => setTimeout(resolve, delay));
+      delay = record ? 1000 : Math.min(delay * 1.5, 5000);
+    }
+    lock(false);
+    show(['等待超时：未能在 3 分钟内确认结果，请在控制台查看 service-restart 日志。']);
+  }
+
+  async function submit(target, force = false) {
+    const requestId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    lock(true);
+    show([`${RESTART_COPY[target].name}重启进行中：正在提交…`]);
+    let result;
+    try { result = await restartCall(ctx, 'POST', { target, requestId, ...(force ? { force: true } : {}) }); }
+    catch { return follow({ requestId, target }); } // 控制台可能在返回前就已重启：按请求编号读回
+    const { status: code, payload } = result;
+    if (code === 202) return follow({ requestId, operationId: payload.operationId, target });
+    if (code === 409 && payload.operationId && payload.phase !== 'blocked') return follow({ operationId: payload.operationId, target });
+    if (code === 409 && !force) {
+      lock(false);
+      // 空闲门禁阻止 → 强制重启逃生口（2026-12-07 主人授权）：列出将被中断的工作，确认后带 force 重发。
+      const items = Array.isArray(payload.blockers) && payload.blockers.length ? payload.blockers : [payload.reason || '安全状态无法确认'];
+      ask(`强制重启${RESTART_COPY[target].name}？`, `将跳过空闲检查立即重启，以下工作会被中断且不会自动恢复：${items.join('；')}。`, '强制重启', () => { void submit(target, true); });
+      show([`暂不能重启：${payload.reason || payload.error || '有进行中的工作'}，服务未停止。`]);
+      return;
+    }
+    lock(false);
+    show([`未能重启：${payload.error || payload.reason || `请求失败（${code}）`}`]);
+  }
+
+  for (const [target, title, meta] of RESTART_ROWS) {
+    const row = el('div', 'core-item admin-restart-row');
+    const text = el('div'); text.append(el('strong', '', title), el('div', 'core-meta', meta));
+    const button = el('button', 'core-action', `重启${target === 'hub' ? ' Hub 中台' : '控制台'}`);
+    button.type = 'button';
+    button.dataset.restartTarget = target;
+    button.addEventListener('click', () => {
+      const copy = RESTART_COPY[target];
+      ask(copy.title, copy.body, copy.confirm, () => { void submit(target); });
+    });
+    buttons.set(target, button);
+    row.append(text, button);
+    panel.append(row);
+  }
+  panel.append(status, dialog);
+  host.append(panel);
+  // 首屏：不支持则整面板改房态；有进行中操作则接管轮询。
+  void (async () => {
+    try {
+      const { payload } = await restartCall(ctx, 'GET');
+      if (payload.supported === false) { for (const button of buttons.values()) button.remove(); show(['当前运行环境不支持安全重启（仅 macOS launchd 与 Linux 用户 systemd 的受管安装）。']); return; }
+      if (payload.active) { lock(true); void follow({ operationId: payload.active.operationId, target: payload.active.target }); }
+    } catch { /* 读不到时保持可操作，提交时由服务端判定 */ }
+  })();
+}
+
 async function loadRuntime(ctx, model, host) {
   let snapshot;
   try {
@@ -178,7 +294,9 @@ async function loadRuntime(ctx, model, host) {
     row.append(el('strong', '', item.name), el('span', 'core-meta', `${item.kind} · ${item.statusLabel}`));
     env.append(row);
   }
-  host.replaceChildren(env);
+  host.replaceChildren();
+  renderRestartPanel(ctx, host);
+  host.append(env);
 }
 
 async function loadPlatform(ctx, model, host) {

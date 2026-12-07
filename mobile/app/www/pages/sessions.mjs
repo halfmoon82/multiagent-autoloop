@@ -290,6 +290,28 @@ const decisionKeyOf = entry => JSON.stringify([(entry?.decisions || []).map(item
   entry?.upgrade ? `${entry.upgrade.status}:${entry.upgrade.error || ''}` : '', entry?.closeoutAsk ? `${entry.closeoutAsk.status}:${entry.closeoutAsk.error || ''}` : '']);
 
 // 新建页默认态提示（设计稿 ①，与网页同文案）。
+// design:newsession-attach —— 新建会话与会话内 composer 共用的附件读取与多选口径（单个 5MB、合计 30MB，与网页一致）。
+export function readAttachmentFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`无法读取附件 ${file.name}`));
+    reader.onload = () => resolve({ name: file.name, type: file.type || 'application/octet-stream', size: file.size, dataBase64: String(reader.result).split(',')[1] || '' });
+    reader.readAsDataURL(file);
+  });
+}
+export async function collectAttachmentFiles({ files, pending, read = readAttachmentFile }) {
+  const problems = [];
+  let total = pending.reduce((sum, item) => sum + (item.size || 0), 0);
+  for (const file of files) {
+    if (file.size > 5 * 1024 * 1024) { problems.push(`${file.name} 超过 5MB，未添加；其他附件不受影响`); continue; }
+    // 合计上限与服务端 MAX_ATTACHMENT_TOTAL_BYTES 同口径（30MB）：只跳过让合计越界的这个文件。
+    if (total + file.size > 30 * 1024 * 1024) { problems.push(`${file.name} 加入后附件合计超过 30MB，未添加；其他附件不受影响`); continue; }
+    try { pending.push(await read(file)); total += file.size; }
+    catch (error) { problems.push(`${error?.message || `无法读取附件 ${file.name}`}，未添加；其他附件不受影响`); }
+  }
+  return problems;
+}
+
 export const NEW_SESSION_DEFAULT_HINT = '默认普通会话。需要从完整 PRD 开始的大项目，会话里会建议你改开设计会话。';
 
 // 「建议改开设计会话」卡（设计稿 ②，与网页同文案）。
@@ -557,6 +579,14 @@ export function mount(ctx) {
   const newKinds = node('div', { className: 'sessions-new-kinds' });
   const newPlatform = node('select', { className: 'sessions-project-select sessions-platform-select', attrs: { 'aria-label': '会话平台' } });
   const newRecommend = node('p', { className: 'hint sessions-recommend' });
+  // design:newsession-attach 新建会话附件：按钮 + 芯片列表，复用 composer 同款样式与多选口径。
+  // 独立 class（sessions-new-*）：与详情 composer 的同名控件区分，浏览器测试与样式互不干扰。
+  const newAttachmentInput = node('input', { className: 'sessions-new-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: 'image/*,text/*,.md,.json,.mjs,.js,.ts,.css,.html,.csv,.yaml,.yml,.xml,.log,.pdf' } });
+  const newAttachBtn = node('button', { type: 'button', className: 'sessions-new-attach-btn', attrs: { 'aria-label': '添加附件', title: '可一次多选，单个文件不超过 5MB' } }, [
+    node('span', { 'aria-hidden': 'true', text: '＋' }),
+    node('span', { className: 'sessions-attach-label', text: '添加附件' }),
+  ]);
+  const newAttachmentList = node('div', { className: 'sessions-new-attachments sessions-attachments' });
   const newSubmit = node('button', { type: 'button', className: 'primary sessions-new-submit', text: '创建并发送首轮' });
   const newView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'new', hidden: '' } }, [
     node('button', { type: 'button', className: 'sessions-back', text: '‹ 会话列表' }),
@@ -565,7 +595,7 @@ export function mount(ctx) {
       node('h1', { className: 'page-title', text: '您想做什么？' }),
       node('p', { className: 'page-subtitle', text: '默认普通会话，您也可以手动选择类型。' }),
     ]),
-    newProjects, newPlatform, newPromptRow, newRecommend, newKinds, newSubmit,
+    newProjects, newPlatform, newPromptRow, newAttachBtn, newAttachmentInput, newAttachmentList, newRecommend, newKinds, newSubmit,
   ]);
 
   // ---- 新建项目 bottom sheet（固定节点，仅更新内部文本，不整块重建） ----
@@ -1279,28 +1309,12 @@ export function mount(ctx) {
       return chip;
     }));
   }
-  function readAttachment(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onerror = () => reject(new Error(`无法读取附件 ${file.name}`));
-      reader.onload = () => resolve({ name: file.name, type: file.type || 'application/octet-stream', size: file.size, dataBase64: String(reader.result).split(',')[1] || '' });
-      reader.readAsDataURL(file);
-    });
-  }
   // design:composer-attach-multi —— 系统选择器一次多选、数量不设上限；单个 >5MB 只提示该文件，其余照常添加（与网页同口径）。
   attachmentInput.addEventListener('change', async () => {
     showBanner('');
     const files = [...(attachmentInput.files || [])];
     attachmentInput.value = '';
-    const problems = [];
-    let total = pendingAttachments.reduce((sum, item) => sum + (item.size || 0), 0);
-    for (const file of files) {
-      if (file.size > 5 * 1024 * 1024) { problems.push(`${file.name} 超过 5MB，未添加；其他附件不受影响`); continue; }
-      // 合计上限与服务端 MAX_ATTACHMENT_TOTAL_BYTES 同口径（30MB）：只跳过让合计越界的这个文件。
-      if (total + file.size > 30 * 1024 * 1024) { problems.push(`${file.name} 加入后附件合计超过 30MB，未添加；其他附件不受影响`); continue; }
-      try { pendingAttachments.push(await readAttachment(file)); total += file.size; }
-      catch (error) { problems.push(`${error?.message || `无法读取附件 ${file.name}`}，未添加；其他附件不受影响`); }
-    }
+    const problems = await collectAttachmentFiles({ files, pending: pendingAttachments });
     renderAttachments();
     if (problems.length) showBanner(problems.join('；'));
   });
@@ -1952,6 +1966,28 @@ export function mount(ctx) {
   pcSubmit.addEventListener('click', () => { void submitProjectCreate(); });
 
   // ---- 新建会话 ----
+  // design:newsession-attach 草稿式待发附件：与提示词草稿一样在新建页保留，创建成功才清空。
+  let pendingNewAttachments = [];
+  function renderNewAttachments() {
+    newAttachmentList.replaceChildren(...pendingNewAttachments.map((item, index) => {
+      const chip = node('span', { className: 'sessions-attachment-chip' });
+      if (item.type.startsWith('image/')) chip.appendChild(node('img', { className: 'sessions-attachment-image', attrs: { alt: `预览 ${item.name}`, src: `data:${item.type};base64,${item.dataBase64}` } }));
+      chip.appendChild(node('span', { text: `${item.name} · ${Math.ceil(item.size / 1024)}KB` }));
+      const remove = node('button', { type: 'button', text: '✕', attrs: { 'aria-label': `移除附件 ${item.name}` } });
+      remove.addEventListener('click', () => { pendingNewAttachments.splice(index, 1); renderNewAttachments(); });
+      chip.appendChild(remove);
+      return chip;
+    }));
+  }
+  newAttachBtn.addEventListener('click', () => { newAttachmentInput.click(); });
+  newAttachmentInput.addEventListener('change', async () => {
+    showBanner('');
+    const files = [...(newAttachmentInput.files || [])];
+    newAttachmentInput.value = '';
+    const problems = await collectAttachmentFiles({ files, pending: pendingNewAttachments });
+    renderNewAttachments();
+    if (problems.length) showBanner(problems.join('；'));
+  });
   newProjects.addEventListener('change', () => { state.activeProject = newProjects.value; });
   newPlatform.addEventListener('change', () => { state.selectedPlatform = newPlatform.value; });
   // design:newsession-default-normal 类型默认普通会话：输入不请求首句分类，类型不随输入变化。
@@ -2016,11 +2052,14 @@ export function mount(ctx) {
           prompt: state.newPrompt,
           kind: state.selectedKind || 'normal',
           platform: state.selectedPlatform || undefined,
+          attachments: pendingNewAttachments,
         });
         ctx.hooks?.haptic?.success?.();
         state.newPrompt = '';
         state.selectedKind = null;
         state.kindPicked = false;
+        pendingNewAttachments = [];
+        renderNewAttachments();
         showView('list');
         await reload();
       } catch (error) {

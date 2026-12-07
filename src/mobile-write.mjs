@@ -7,6 +7,7 @@
 import { createReadStream, readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
+import { consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
 import path from 'node:path';
 import { hubRequest, HubError } from './hub.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
@@ -106,6 +107,9 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-limit', method: 'GET', pattern: /^\/api\/mobile\/session-limit$/ },
   { key: 'session-limit', method: 'PUT', pattern: /^\/api\/mobile\/session-limit$/ },
   { key: 'update-check', method: 'GET', pattern: /^\/api\/mobile\/update-check$/ },
+  // 服务重启（App 管理后台）：与网页 /api/admin/service-restart 同一管理器与门禁；force 为主人授权的强制重启。
+  { key: 'service-restart', method: 'GET', pattern: /^\/api\/mobile\/service-restart$/ },
+  { key: 'service-restart', method: 'POST', pattern: /^\/api\/mobile\/service-restart$/ },
 ]);
 
 const NOT_IMPLEMENTED = Object.freeze({
@@ -532,6 +536,28 @@ async function adminPlatformModelsRoute(res, ctx, body, req) {
   jsonResponse(res, 200, { ...result, sourceDeviceId: device.id });
 }
 
+// 服务重启：与网页 /api/admin/service-restart 同一 consoleRestartManager（互斥/门禁/审计一致），
+// 设备授权通道；force 为主人授权的强制重启（跳过空闲门禁，中断清单写入操作记录）。
+async function serviceRestartRoute(res, url, ctx, body, req) {
+  const restart = consoleRestartManager(ctx.config, req);
+  if (!restart) {
+    if (req.method === 'GET') return jsonResponse(res, 200, { supported: false, active: null });
+    fail(501, '当前平台不支持安全重启（仅 macOS launchd / Linux 用户 systemd）');
+  }
+  if (req.method === 'GET') {
+    const requestId = url.searchParams.get('requestId'); const operationId = url.searchParams.get('operationId');
+    if (requestId) return jsonResponse(res, 200, publicRestartRecord(await restart.byRequest(requestId)));
+    if (operationId) return jsonResponse(res, 200, publicRestartRecord(await restart.status(operationId)));
+    return jsonResponse(res, 200, { supported: true, active: publicRestartRecord(await restart.active()) });
+  }
+  const fields = { target: String(body.target ?? ''), force: body.force === true, sourceDeviceId: ctx.device.id };
+  let record;
+  try { record = await restart.start({ target: fields.target, requestId: String(body.requestId ?? ''), force: fields.force }); }
+  catch (error) { auditFailure(ctx, req, 'admin.service.restart', fields); throw error; }
+  audit(ctx, req, 'admin.service.restart', { ...fields, phase: record.phase, operationId: record.operationId || null });
+  jsonResponse(res, record.phase === 'blocked' ? 409 : 202, publicRestartRecord(record));
+}
+
 async function sessionCreateRoute(res, body, ctx, req) {
   const sessions = ctx.config.schedulingSessions;
   if (!sessions || typeof sessions.start !== 'function') fail(503, '会话通道不可用');
@@ -545,10 +571,11 @@ async function sessionCreateRoute(res, body, ctx, req) {
   // 与网页同口径：kind 缺省恒为普通会话，不再按首句分类；显式 kind 是用户手动选择，始终优先。
   const kind = explicit || 'normal';
   const platform = String(body.platform ?? '').trim() || null;
-  const fields = { project: known.path, kind, platform, sourceDeviceId: ctx.device.id };
+  const attachments = Array.isArray(body.attachments) && body.attachments.length ? body.attachments : undefined;
+  const fields = { project: known.path, kind, platform, attachments: attachments?.length || 0, sourceDeviceId: ctx.device.id };
   let result;
   try {
-    result = await sessions.start({ kind, prompt, project: known.path, platform });
+    result = await sessions.start({ kind, prompt, project: known.path, platform, ...(attachments ? { attachments } : {}) });
   } catch (error) { auditFailure(ctx, req, 'session.create', fields); throw error; }
   audit(ctx, req, 'session.create', fields);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
@@ -767,7 +794,7 @@ async function syncRoute(req, res, url, ctx, body) {
 // 实际业务处理；由同步 handleMobileWrite 以 fire-and-forget 方式调用，自行捕获全部错误。
 async function executeWrite(route, req, res, url, ctx) {
   try {
-    const body = req.method === 'GET' ? {} : await readJson(req, route.key === 'session-message' ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
+    const body = req.method === 'GET' ? {} : await readJson(req, ['session-message', 'session-create'].includes(route.key) ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
     if (route.key === 'sync') return await syncRoute(req, res, url, ctx, body);
     if (route.key === 'card-answer' || route.key === 'card-authorize') return await cardWrite(route, req, res, url, ctx, body);
     if (route.key === 'card-resolve') return await cardResolveRoute(req, res, url, route, ctx, body);
@@ -787,6 +814,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
     if (route.key === 'session-limit') return await sessionLimitRoute(res, ctx, body, req);
     if (route.key === 'update-check') return await updateCheckRoute(res, url, ctx);
+    if (route.key === 'service-restart') return await serviceRestartRoute(res, url, ctx, body, req);
     if (route.key === 'dag-plan' || route.key === 'dag-preflight') return await dagReadRoute(route, res, url, ctx);
     if (route.key === 'session-message') return await sessionMessageRoute(res, url, route, ctx, body, req);
     if (route.key === 'artifacts') return await artifactsRoute(res, ctx);

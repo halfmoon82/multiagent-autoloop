@@ -75,20 +75,34 @@ if (panel) {
     finish({ phase: 'failed', reason: '等待超时：未能在 3 分钟内确认结果。', target }, target);
   }
 
-  async function submit(target) {
+  // 被空闲门禁阻止时给强制重启逃生口（2026-12-07 主人授权）：列出将被中断的工作，确认后带 force 重发。
+  function offerForce(target, record) {
+    const name = RESTART_COPY[target].name;
+    const items = Array.isArray(record.blockers) && record.blockers.length ? record.blockers : [record.reason || '安全状态无法确认'];
+    document.getElementById('restart-dialog-title').textContent = `强制重启${name}？`;
+    document.getElementById('restart-dialog-body').textContent = `将跳过空闲检查立即重启，以下工作会被中断且不会自动恢复：${items.join('；')}。`;
+    document.getElementById('restart-dialog-confirm').textContent = '强制重启';
+    dialog.dataset.target = target;
+    dialog.dataset.force = '1';
+    dialog.returnValue = '';
+    dialog.showModal();
+  }
+
+  async function submit(target, force = false) {
     const requestId = crypto.randomUUID();
     remember({ requestId, target });
     lock(true);
     show(`${RESTART_COPY[target].name}重启进行中`, ['正在提交…']);
     let response;
     try {
-      response = await fetch('/api/admin/service-restart', { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: JSON.stringify({ target, requestId }) });
+      response = await fetch('/api/admin/service-restart', { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: JSON.stringify({ target, requestId, ...(force ? { force: true } : {}) }) });
     } catch {
       return follow({ requestId, target }); // 控制台可能在返回前就已重启：按请求编号读回
     }
     const data = await response.json().catch(() => ({}));
     if (response.status === 202) return follow({ requestId, operationId: data.operationId, target });
     if (response.status === 409 && data.operationId && data.phase !== 'blocked') { remember(null); return follow({ operationId: data.operationId, target }); }
+    if (response.status === 409 && !force) { remember(null); lock(false); status.classList.remove('show'); return offerForce(target, data); }
     finish(response.status === 409 ? { ...data, blocked: true, reason: data.reason || data.error } : { phase: 'failed', reason: data.error || `请求失败（${response.status}）`, target }, target);
   }
 
@@ -103,7 +117,9 @@ if (panel) {
     dialog.showModal();
   });
   dialog.addEventListener('close', () => {
-    if (dialog.returnValue === 'confirm' && RESTART_COPY[dialog.dataset.target]) void submit(dialog.dataset.target);
+    const force = dialog.dataset.force === '1';
+    delete dialog.dataset.force;
+    if (dialog.returnValue === 'confirm' && RESTART_COPY[dialog.dataset.target]) void submit(dialog.dataset.target, force);
   });
 
   (async () => {

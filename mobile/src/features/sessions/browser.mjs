@@ -287,13 +287,15 @@ export function createSessionsWrite(client, { fetchImpl } = {}) {
       const result = await call('/api/mobile/session-platforms', undefined, 'GET');
       return Array.isArray(result?.platforms) ? result.platforms : [];
     },
-    createSession({ project, prompt, kind, platform } = {}) {
+    createSession({ project, prompt, kind, platform, attachments } = {}) {
       const value = String(project ?? '').trim();
       const firstTurn = String(prompt ?? '').trim();
       if (!value || !firstTurn) throw new Error('请选择项目并输入首轮提示词');
       const payload = { project: value, prompt: firstTurn };
       if (kind) payload.kind = String(kind);
       if (platform) payload.platform = String(platform);
+      // design:newsession-attach 附件随首轮一起提交，与网页 /api/scheduling-sessions 同一 attachments 契约。
+      if (Array.isArray(attachments) && attachments.length) payload.attachments = attachments;
       return call('/api/mobile/sessions', payload);
     },
   };
