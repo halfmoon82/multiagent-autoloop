@@ -99,14 +99,22 @@ public final class NotifyChannels {
   }
 
   /** 点击通知：拉起 App 并带上路由（页面/会话/卡片），由插件回拨给 H5 定位。 */
-  static android.app.PendingIntent openApp(Context ctx, String page, String sessionId, String cardId) {
+  static android.app.PendingIntent openApp(Context ctx, String page, String sessionId, String cardId, JSONObject descriptor) {
     Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
     if (launch == null) launch = new Intent();
     launch.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-    launch.putExtra(EXTRA_ROUTE_PAGE, page);
-    launch.putExtra(EXTRA_ROUTE_SESSION, sessionId);
-    launch.putExtra(EXTRA_ROUTE_CARD, cardId);
-    int code = (page + ":" + sessionId + ":" + cardId).hashCode();
+    String origin = descriptor.optString("consoleOrigin", "");
+    if (!origin.isEmpty()) {
+      JSONObject route = new JSONObject();
+      try { route.put("consoleOrigin", origin); route.put("route", descriptor.optJSONObject("click")); }
+      catch (org.json.JSONException ignored) { return null; }
+      launch.putExtra("data", route.toString());
+    } else {
+      launch.putExtra(EXTRA_ROUTE_PAGE, page);
+      launch.putExtra(EXTRA_ROUTE_SESSION, sessionId);
+      launch.putExtra(EXTRA_ROUTE_CARD, cardId);
+    }
+    int code = (origin + ":" + (descriptor.optJSONObject("click") == null ? "" : descriptor.optJSONObject("click").toString())).hashCode();
     return android.app.PendingIntent.getActivity(ctx, code, launch,
         android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
   }
@@ -154,7 +162,7 @@ public final class NotifyChannels {
 
     NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, channel)
         .setSmallIcon(R.drawable.ic_stat_autoloop)
-        .setContentIntent(openApp(ctx, page, sessionId, cardId))
+        .setContentIntent(openApp(ctx, page, sessionId, cardId, descriptor))
         .setContentTitle(descriptor.optString("title", "Autoloop 通知"))
         .setContentText(descriptor.optString("body", ""))
         .setAutoCancel(!todo); // 节点完成/会话/待允许点开即撤销；待办保留到直复处理

@@ -146,11 +146,11 @@ function latestAgentReply(session) {
     count += 1;
     last = message;
   }
-  return count ? { count, at: String(last?.at ?? '').trim() } : null;
+  return count ? { count, at: String(last?.at ?? '').trim(), text: clean(last?.text ?? '') } : null;
 }
 
 // 每次会话出现新的 agent 回复对应一条独立系统通知：去重键 = 会话 id + 回复序号 + 回复时间。
-// 只取白名单字段（id/类型/标题），不透传回复正文；点击回到该会话。普通/设计/调度全类型通用。
+// 回复开头经凭据清洗后供推送摘要使用；点击回到该会话。普通/设计/调度全类型通用。
 export function buildSessionReplyNotification(session) {
   if (!session || typeof session !== 'object' || Array.isArray(session)) return null;
   const sessionId = String(session.id ?? '').trim();
@@ -169,7 +169,7 @@ export function buildSessionReplyNotification(session) {
     body: `${title.slice(0, 80)} · 项目 ${project}`,
     project, sessionId, sessionType, sessionTitle: title,
     replyAt: reply.at, // 最新回复时间：事件源据此区分重启后恢复出来的历史回复与启动后的新回复
-    summary: title,
+    summary: title, pushDetail: reply.text,
     lockScreen: { project, summary: title, detail: '' },
     click: { page: 'session', sessionId, requiresBiometric: OPEN_APP_REQUIRES_BIOMETRIC },
     reply: null,
@@ -208,7 +208,7 @@ export function buildPermissionNotification(session) {
     toolKind, reason,
     summary,
     lockScreen: { project, summary, detail: reason },
-    click: { page: 'session', sessionId, requiresBiometric: OPEN_APP_REQUIRES_BIOMETRIC },
+    click: { page: 'session', sessionId, permissionId, requiresBiometric: OPEN_APP_REQUIRES_BIOMETRIC },
     reply: null,
     badgeKey: `permission:${sessionId}`, // 计入角标
   };

@@ -7,6 +7,22 @@ const A = 'https://a.example.com';
 const B = 'https://b.example.com';
 const consoles = [{ origin: A, name: 'A 控制台' }, { origin: B, name: 'B 控制台' }];
 
+test('权限请求的标识穿过推送路由并交给会话页面', async () => {
+  const route = parsePushRoute({ consoleOrigin: A, page: 'session', sessionId: 's1', permissionId: 'p1' });
+  assert.equal(route.permissionId, 'p1');
+  const h = harness();
+  let opened;
+  await applyPushRoute({ ...h.deps, openSession: (_win, click) => { opened = click; return true; }, raw: { consoleOrigin: A, ...route } });
+  assert.equal(opened.permissionId, 'p1');
+});
+
+test('整链完成只带运行 ID 时仍可打开 DAG', async () => {
+  const h = harness();
+  await applyPushRoute({ ...h.deps, raw: { consoleOrigin: A, page: 'node-delivery', runId: 'r1' } });
+  assert.deepEqual(h.log, [['tab', 'dag']]);
+  assert.deepEqual(h.win.AutoloopPendingNode, { runId: 'r1', nodeId: undefined });
+});
+
 test('parsePushRoute：接受原生展平的 detail 与 Spec §3 的 data 对象，字段只取白名单', () => {
   assert.deepEqual(parsePushRoute({ consoleOrigin: A, page: 'session', sessionId: 's1', evil: 'x' }), { origin: A, page: 'session', sessionId: 's1' });
   assert.deepEqual(parsePushRoute({ consoleOrigin: A, route: { page: 'todos', cardId: 'c1' } }), { origin: A, page: 'todos', cardId: 'c1' });
@@ -38,7 +54,7 @@ test('resolvePushRoute：未知页面或缺必要 id → 失效提示', () => {
     { consoleOrigin: A, page: 'weird' },
     { consoleOrigin: A, page: 'session' },
     { consoleOrigin: A, page: 'todos' },
-    { consoleOrigin: A, page: 'node-delivery', runId: 'r' },
+    { consoleOrigin: A, page: 'node-delivery' },
   ]) {
     const out = resolvePushRoute({ route: parsePushRoute(raw), consoles, current: A });
     assert.equal(out.action, 'notice', JSON.stringify(raw));
@@ -85,6 +101,13 @@ test('applyPushRoute：来源是另一台控制台 → 先暂存路由再切换�
   await applyPushRoute({ ...h.deps, raw: { consoleOrigin: B, page: 'session', sessionId: 's9' } });
   assert.deepEqual(h.log, [['switch', B]]);
   assert.ok(h.storage.getItem(PENDING_PUSH_ROUTE_KEY));
+});
+
+test('无法暂存跨控制台路由时提示失败，不切换后丢失目标', async () => {
+  const h = harness();
+  const storage = { setItem() { throw new Error('unavailable'); } };
+  await applyPushRoute({ ...h.deps, storage, raw: { consoleOrigin: B, page: 'session', sessionId: 's9' } });
+  assert.deepEqual(h.log.map(entry => entry[0]), ['notice']);
 });
 
 test('暂存路由在切换完成后只取一次，并按已进入的控制台再次解析', async () => {

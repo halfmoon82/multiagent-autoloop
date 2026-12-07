@@ -61,7 +61,7 @@ public class AutoLoopPushService extends HmsMessageService {
   private static JSONObject descriptor(JSONObject payload, String kind, JSONObject route) throws Exception {
     JSONObject click = new JSONObject();
     if (route != null) {
-      for (String field : new String[]{"page", "cardId", "sessionId", "runId", "nodeId"}) {
+      for (String field : new String[]{"page", "cardId", "sessionId", "permissionId", "runId", "nodeId"}) {
         if (route.has(field)) click.put(field, route.opt(field));
       }
     }
@@ -77,6 +77,7 @@ public class AutoLoopPushService extends HmsMessageService {
         .put("kind", kind)
         .put("title", payload.optString("title", "Autoloop 通知"))
         .put("body", payload.optString("body", ""))
+        .put("consoleOrigin", payload.optString("consoleOrigin", ""))
         .put("click", click);
     // 待办在存活场景保留文字直复（推送载荷不带选项，选项按钮仅 H5 转发路径有）。
     if ("todo".equals(kind)) {

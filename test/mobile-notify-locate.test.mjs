@@ -53,8 +53,19 @@ function setup({ cards = [], sessions = [], cardEls = [], apiFails = false } = {
   mount(ctx, { doc, win, feature: notifyIndex, initialRefresh: false, setTimer: () => 1, clearTimer() {} });
   const open = detail => listeners['autoloop:notify-open']({ detail });
   const hints = () => body.children.filter(c => c.className === 'notify-handled-hint');
-  return { open, tabs, hints, body };
+  const pushOpen = detail => listeners['autoloop:push-open']({ detail });
+  return { open, pushOpen, tabs, hints, body };
 }
+
+test('跨控制台推送落到待办后定位指定卡片', async () => {
+  const target = el('div', { 'data-card-id': 'c1' });
+  const t = setup({ cards: [{ id: 'c1', state: 'open' }], cardEls: [target] });
+  t.pushOpen({ page: 'todos', cardId: 'c1' });
+  await flush(20);
+  assert.deepEqual(t.tabs, ['todos']);
+  assert.equal(target.scrolled, 1);
+  assert.equal(target.classList.has('notify-highlight'), true);
+});
 
 test('待办通知：卡存在 → 切到待办、滚动到该卡并高亮，约 2 秒后撤销', async () => {
   const target = el('div', { 'data-card-id': 'c1' });

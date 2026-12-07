@@ -108,12 +108,23 @@ export function createPushDispatcher({ huawei, consoleName = null, listTargets, 
     const click = descriptor.click && typeof descriptor.click === 'object' ? descriptor.click : {};
     // 点击定位只带页面与对象 id，不带任何正文。
     const route = {};
-    for (const key of ['page', 'cardId', 'runId', 'nodeId', 'sessionId']) {
+    for (const key of ['page', 'cardId', 'runId', 'nodeId', 'sessionId', 'permissionId']) {
       if (click[key] !== undefined && click[key] !== null) route[key] = String(click[key]).slice(0, 120);
     }
-    const title = clean(descriptor.title).slice(0, 80);
-    const body = clean(descriptor.body).slice(0, 200);
     const consoleOrigin = typeof target.origin === 'string' ? target.origin.slice(0, 200) : '';
+    const titles = { todo: '有事项待决策', 'node-done': '节点已完成', 'chain-done': '任务已完成', 'session-reply': '你有新会话回复', 'permission-request': '有操作待允许' };
+    const title = titles[descriptor.kind] || '有新通知';
+    const chars = value => Array.from(clean(value));
+    const names = [sourceName(consoleOrigin) || '控制台', descriptor.project || '未识别', descriptor.sessionTitle || descriptor.summary || '任务'];
+    const detail = chars(descriptor.pushDetail || descriptor.detail || '');
+    const budget = 30 - chars(title).length - 6 - Math.min(3, detail.length);
+    const parts = names.map(chars);
+    while (parts.reduce((sum, part) => sum + part.length, 0) > budget) {
+      const longest = parts.reduce((best, part, index) => part.length > parts[best].length ? index : best, 0);
+      parts[longest].pop();
+    }
+    const prefix = parts.map(part => `【${part.join('')}】`).join('');
+    const body = prefix + detail.slice(0, 30 - chars(title + prefix).length).join('');
     // 消息分类（2026-12-01 推送全灭事故；2026-12-02 更正层级）：缺 category 的消息被华为按资讯营销类频控
     // （每设备每日 2~5 条），超额异步丢弃且 REST 仍返回 80000000，表现为「API 成功但手机收不到」。
     // 主人已获批「工作事项提醒」自分类权益，本控制台全部通知均属工作事项/流程提醒场景，统一按官方云端取值 WORK 携带。
