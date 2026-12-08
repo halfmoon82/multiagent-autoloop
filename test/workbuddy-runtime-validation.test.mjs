@@ -65,6 +65,34 @@ function fixture(t) {
   };
 }
 
+for (const hasOptions of [true, false]) test(`Antigravity resumed worker verifies its configured model when load ${hasOptions ? 'returns' : 'omits'} options`, async t => {
+  const f = fixture(t);
+  f.next({ loadSession: true, transformResponse(response, request) {
+    if (request?.method === 'session/load' && hasOptions) response.result.configOptions = [
+      { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] },
+      { id: 'thought_level', category: 'thought_level', currentValue: 'xhigh', options: [{ value: 'xhigh' }] },
+    ];
+    if (request?.method === 'session/set_config_option') response.result.configOptions = [
+      { id: request.params.configId, currentValue: request.params.value },
+    ];
+  } });
+  const launch = { use: 'acp', platform: 'antigravity', command: [process.execPath, f.cli], model: 'gemini-4-neon-xhigh' };
+  const session = await f.manager.start({ kind: 'normal', project: f.root, prompt: 'resume', workerLaunch: launch, workerResume: 'previous-acp' });
+  await f.done(session);
+  const calls = f.fakes[0].requests;
+  assert.ok(calls.some(r => r.method === 'session/load'));
+  assert.deepEqual(calls.filter(r => r.method === 'session/set_config_option').slice(0, 2).map(r => [r.params.configId, r.params.value]), [['model', 'gemini-4-neon'], ['thought_level', 'xhigh']]);
+  assert.ok(calls.some(r => r.method === 'session/prompt'));
+});
+
+test('Antigravity resumed worker never prompts when the selected model cannot be verified', async t => {
+  const f = fixture(t);
+  f.next({ loadSession: true, modelMismatch: true });
+  const launch = { use: 'acp', platform: 'antigravity', command: [process.execPath, f.cli], model: 'gemini-4-neon-xhigh' };
+  await assert.rejects(f.manager.start({ kind: 'normal', project: f.root, prompt: 'resume', workerLaunch: launch, workerResume: 'previous-acp' }), /启动中台执行任务失败.*未能核实所选基础模型/);
+  assert.equal(f.fakes[0].requests.some(r => r.method === 'session/prompt'), false);
+});
+
 test('Antigravity ACP selects tiered model through model and thought-level options without CLI model flags', async t => {
   const f = fixture(t);
   const configured = JSON.parse(readFileSync(path.join(f.root, 'platform-models.json'), 'utf8'));
