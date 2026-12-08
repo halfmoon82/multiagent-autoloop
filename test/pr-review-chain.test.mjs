@@ -345,3 +345,75 @@ test('登记待审阅：按 PR+head 生成事件投递，未开放/名单外/重
   assert.equal(dup.registered, true);
   assert.equal(dup.duplicate, true, '同 PR 同提交中台幂等去重，登记方如实知道是重复');
 });
+
+// ---- 自愈（2026-12-08 实证两个死锁：审阅中 head 前进无人重审；审阅通过等 CI 无人合并）----
+const reviewRun = (over = {}) => ({ id: 'rv1', rule: 'PR独立审阅', state: 'done', summary: 'VERDICT: CLEAN', finished_at: '2026-12-04T01:55:00Z', events: [{ type: 'chain.pr.review', subject: 'pr-42' }], ...over });
+const stateItem = root => Object.values(JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8')).prs)[0];
+
+test('登记时把审阅 head 记进跟踪表，供 head 前进自愈比对', async () => {
+  const f = fakeSweeper();
+  await f.sweeper.sweep();
+  assert.equal(stateItem(f.root).reviewHead, 'sha1');
+});
+
+test('自愈：审阅完成后 head 前进（旧结论合并不了）→ 对新 head 重派审阅，且同一 head 不重复', async () => {
+  const f = fakeSweeper();
+  await f.sweeper.sweep(); // 登记 reviewHead=sha1
+  f.world.runs = [reviewRun()]; // 旧 head 的审阅已完成
+  f.world.prs['fix/x'] = { ...f.world.prs['fix/x'], headSha: 'sha2' }; // 作者又推了新提交
+  f.clock.t += 16 * 60 * 1000;
+  const r = await f.sweeper.sweep();
+  assert.deepEqual(r.healed, [42]);
+  const again = f.posted.filter(e => e.id === reviewRequestId({ repo: 'o/r', pr: 42, head: 'sha2' }));
+  assert.equal(again.length, 1, '对新 head 投一条审阅请求');
+  assert.equal(stateItem(f.root).reviewHead, 'sha2');
+  f.clock.t += 16 * 60 * 1000;
+  const r2 = await f.sweeper.sweep();
+  assert.deepEqual(r2.healed, [], '同一 head 不重复重派（事件 ID 幂等 + 基线已更新）');
+});
+
+test('自愈：审阅通过但迟迟未合并 → 过宽限期重派合并审阅（重试 ID 后缀），宽限期内与有在途 run 时不动', async () => {
+  const f = fakeSweeper();
+  await f.sweeper.sweep();
+  f.world.runs = [reviewRun()];
+  f.clock.t += 5 * 60 * 1000; // 结论刚出 10 分钟内（finished 01:55，T0+5min=02:05）→ 还在宽限期
+  assert.deepEqual((await f.sweeper.sweep()).healed, []);
+  f.world.runs = [reviewRun(), { id: 'rv2', rule: 'PR独立审阅', state: 'claimed', events: [{ subject: 'pr-42' }] }];
+  f.clock.t += 30 * 60 * 1000;
+  assert.deepEqual((await f.sweeper.sweep()).healed, [], '有在途审阅 run 时不插手');
+  f.world.runs = [reviewRun()];
+  const r = await f.sweeper.sweep();
+  assert.deepEqual(r.healed, [42]);
+  assert.ok(f.posted.some(e => e.id.endsWith(':merge-retry-1')), '重派事件带重试后缀，避开同 head 幂等去重');
+  assert.deepEqual((await f.sweeper.sweep()).healed, [], '自愈动作之间的间隔内不重复');
+});
+
+test('自愈：合并重试满 3 次仍未合并 → 唤醒作者会话一次并停手', async () => {
+  const f = fakeSweeper();
+  await f.sweeper.sweep();
+  f.world.runs = [reviewRun()];
+  for (let i = 0; i < 3; i += 1) { f.clock.t += 16 * 60 * 1000; assert.deepEqual((await f.sweeper.sweep()).healed, [42]); }
+  f.clock.t += 16 * 60 * 1000;
+  assert.deepEqual((await f.sweeper.sweep()).healed, []);
+  assert.equal(f.woken.length, 1);
+  assert.match(f.woken[0].text, /PR #42.*停止自动重试/);
+  assert.equal(stateItem(f.root).stuck, true);
+  f.clock.t += 16 * 60 * 1000;
+  await f.sweeper.sweep();
+  assert.equal(f.woken.length, 1, '升级只发一次');
+});
+
+test('自愈：PR 已合并/关闭 → 标记 done 停止跟踪；merged 结论回传后同样 done', async () => {
+  const f = fakeSweeper();
+  await f.sweeper.sweep();
+  f.world.runs = [reviewRun({ summary: 'MERGED: #42' })];
+  await f.sweeper.sweep();
+  assert.equal(stateItem(f.root).done, true, 'merged 结论回传后即停止跟踪');
+  const g = fakeSweeper();
+  await g.sweeper.sweep();
+  g.world.prs['fix/x'] = null; // gh 查不到 open PR = 已合并或关闭
+  g.clock.t += 16 * 60 * 1000;
+  await g.sweeper.sweep();
+  assert.equal(stateItem(g.root).done, true);
+  assert.deepEqual(g.posted.filter(e => e.id.includes('merge-retry')), []);
+});

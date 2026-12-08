@@ -4,6 +4,7 @@
 // 用法：AGENT_AUTOLOOP_HOME=<运行目录> node scripts/pr-review-sweep.mjs [--console http://127.0.0.1:50761] [--json]
 // 登记：读权限审计里普通会话成功的 gh pr create → 按分支查 PR 号 → 按会话项目投该项目审阅规则的事件。
 // 回传：读中台状态里审阅/返工 run 的结论 → 唤醒作者会话（控制台会话消息 API）→ CHANGES 串返工、返工完成串复审。
+// 自愈：审阅中 head 前进自动重派审阅；审阅通过但过宽限未合并自动重派合并（满 3 次升级作者会话）。
 // 单项失败只打印、退出码仍为 0（巡检不阻塞主流程，下轮重试）；读不到运行目录配置才以 1 退出。
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -85,8 +86,8 @@ const sweeper = createPrReviewSweeper({
 
 const result = await sweeper.sweep();
 if (options.json === true) console.log(JSON.stringify(result, null, 2));
-else if (result.requested.length || result.reported.length || result.reworked.length) {
-  console.log(`PR 审阅链：登记审阅 ${result.requested.length}，回传结论 ${result.reported.length}，串返工/复审 ${result.reworked.length}。`);
+else if (result.requested.length || result.reported.length || result.reworked.length || (result.healed || []).length) {
+  console.log(`PR 审阅链：登记审阅 ${result.requested.length}，回传结论 ${result.reported.length}，串返工/复审 ${result.reworked.length}，卡住自愈 ${(result.healed || []).length}。`);
 } else console.log('没事可做：没有新开的 PR，也没有待回传的审阅结论。');
 for (const error of result.errors) console.error(`  ${error}`);
 process.exit(0);

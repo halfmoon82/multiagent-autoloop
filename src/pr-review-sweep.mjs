@@ -5,6 +5,8 @@
 //   回传：读 Hub 状态里「PR独立审阅 / PR返工」的已完成 run，取第一行结论与 subject=pr-<号>，
 //         向作者会话发唤醒消息（经控制台 /api/scheduling-sessions/:id/messages），同一结论只发一次。
 //   返工闭环：审阅结论是 CHANGES 且未满轮数时，投该项目的返工事件；返工完成（REWORK-DONE）时再投审阅事件。项目自带闭环的只转告。
+//   自愈：跟踪中的 PR 卡住时无模型重派（2026-12-08 实证两个死锁：审阅中 head 前进，旧结论合并不了、新 head 无人审；
+//         审阅通过但当时 CI 未跑完，审阅员收工后无人合并）。合并/关闭的 PR 标记 done 停止跟踪。
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -18,6 +20,12 @@ const AUDIT_FILE = 'permission-audit.jsonl';
 const MAX_AUDIT_BYTES = 4 * 1024 * 1024; // 只读审计文件末尾这么多字节：巡检看最近的，不扫全量
 const LOOKBACK_MS = 6 * 60 * 60 * 1000; // 只处理最近 6 小时内开的 PR：上线时不追溯旧 PR
 const STATE_LIMIT = 500;
+const HEAL_GRACE_MS = 15 * 60 * 1000; // 同一 PR 两次自愈动作的最小间隔（投出的事件变成 run 需要时间）
+const MERGE_GRACE_MS = 15 * 60 * 1000; // 审阅通过结论出来后，留给 CI 与审阅员合并的宽限
+const MAX_MERGE_RETRIES = 3;
+const TERMINAL_RUN_STATES = new Set(['done', 'cancelled', 'canceled', 'failed', 'nothing', 'error', 'timeout']);
+const runFinishedAt = run => Date.parse(run?.finished_at ?? run?.finishedAt ?? '') || null;
+const runPrNumber = run => (run?.events || []).map(event => prNumberFromSubject(event?.subject)).find(Boolean) || null;
 
 const execFileAsync = promisify(execFile);
 const readJson = (file, fallback) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; } };
@@ -171,7 +179,7 @@ export function createPrReviewSweeper({
   const stateFile = path.join(root, SWEEP_STATE_FILE);
 
   async function sweep() {
-    const result = { requested: [], reported: [], reworked: [], errors: [] };
+    const result = { requested: [], reported: [], reworked: [], healed: [], errors: [] };
     const state = readJson(stateFile, { prs: {}, reported: {} });
     state.prs ||= {}; state.reported ||= {}; state.resolved ||= {}; state.unrouted ||= {};
     const at = now();
@@ -207,7 +215,7 @@ export function createPrReviewSweeper({
         try {
           await postEvent(buildReviewRequest({ repo, pr: pr.number, branch: created.head, headSha: pr.headSha, session: created.session, project: created.project, round: 1, type: route.reviewType, subject: route.subject(pr.number) }));
         } catch (error) { result.errors.push(`${repo} PR #${pr.number}：投审阅请求失败：${error.message}`); continue; }
-        state.prs[key] = { number: pr.number, repo, session: created.session, project: created.project, branch: created.head, round: 1, at };
+        state.prs[key] = { number: pr.number, repo, session: created.session, project: created.project, branch: created.head, round: 1, at, reviewHead: pr.headSha || null };
         result.requested.push(pr.number);
         log(`[pr-review-chain] 已登记审阅：${repo} PR #${pr.number}（会话 ${String(created.session).slice(0, 8)}，规则 ${route.reviewRule}）`);
       }
@@ -221,7 +229,8 @@ export function createPrReviewSweeper({
         if (!route) continue;
         for (const name of [route.reviewRule, route.reworkRule].filter(Boolean)) tracked.set(`${name}#${item.number}`, { item, route, review: name === route.reviewRule });
       }
-      for (const run of (await readRuns()) || []) {
+      const runs = (await readRuns()) || [];
+      for (const run of runs) {
         if (run?.state !== 'done') continue;
         const number = (run.events || []).map(event => prNumberFromSubject(event?.subject)).find(Boolean);
         const hit = number ? tracked.get(`${run.rule}#${number}`) : null;
@@ -242,6 +251,9 @@ export function createPrReviewSweeper({
             const nextRound = round + 1;
             await postEvent(buildReviewRequest({ repo: item.repo, pr: number, branch: item.branch, headSha: `rework-${run.id}`, session: item.session, project: item.project, round: nextRound, type: route.reviewType, subject }));
             item.round = nextRound; // 投成功后才推进轮次，失败重试不会多算
+            // 返工后真实 head 已变：钉新基线，之后的 head 前进才能被自愈识别（查不到就置空，下轮自愈先补基线）
+            try { item.reviewHead = (await lookupPr({ repo: item.repo, head: item.branch, project: item.project }))?.headSha || null; }
+            catch { item.reviewHead = null; }
             result.reworked.push(number);
           }
           const text = review
@@ -249,8 +261,66 @@ export function createPrReviewSweeper({
             : (verdict.kind === 'blocked' ? buildReviewReport({ verdict, pr: number, round }) : null);
           if (text && item.session) { await wake(item.session, item.repo ? text.replace(`PR #${number}`, `${item.repo} PR #${number}`) : text); result.reported.push(number); }
           if (route.selfLoop && review) item.round = round + 1;
+          if (review && verdict.kind === 'merged') item.done = true; // 已合并：停止跟踪与自愈
           state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: verdict.kind };
         } catch (error) { result.errors.push(`${item.repo} PR #${number}：回传失败：${error.message}`); }
+      }
+
+      // 3. 自愈：跟踪中的 PR 卡住时无模型重派。两类死锁（2026-12-08 实证 #734/#742）：
+      //    a) 审阅期间作者又推了提交——旧 head 的结论被「审后有新提交」拒合，新 head 无人审；
+      //    b) 审阅通过但当时 CI 未跑完——审阅员收工，之后无人合并。
+      //    只在事件链空闲（无在途 run）且距上次自愈动作超过宽限时动手；合并/关闭的 PR 标 done 停止跟踪。
+      for (const item of Object.values(state.prs)) {
+        if (!item?.number || item.done || item.stuck) continue;
+        const route = resolvePrRoute(rules, item.project);
+        if (!route) continue;
+        if (item.lastHealAt && at - item.lastHealAt < HEAL_GRACE_MS) continue;
+        const busy = runs.some(run => (run.rule === route.reviewRule || run.rule === route.reworkRule)
+          && !TERMINAL_RUN_STATES.has(String(run.state ?? '')) && runPrNumber(run) === item.number);
+        if (busy) continue;
+        let pr = null;
+        try { pr = await lookupPr({ repo: item.repo, head: item.branch, project: item.project }); }
+        catch (error) { result.errors.push(`${item.repo} PR #${item.number}：自愈查 PR 失败：${error.message}`); continue; }
+        if (!pr?.number) { item.done = true; continue; } // gh 只查 open：查不到 = 已合并或关闭
+        const head = pr.headSha || null;
+        if (head && item.reviewHead && head !== item.reviewHead) {
+          // 死锁 a：head 前进。事件 ID 按 head 幂等，同一 head 不会重复派。
+          try {
+            await postEvent(buildReviewRequest({ repo: item.repo, pr: item.number, branch: item.branch, headSha: head, session: item.session, project: item.project, round: Number(item.round) || 1, type: route.reviewType, subject: route.subject(item.number) }));
+          } catch (error) { result.errors.push(`${item.repo} PR #${item.number}：新提交重派审阅失败：${error.message}`); continue; }
+          item.reviewHead = head; item.lastHealAt = at; item.reheadAt = at;
+          result.healed.push(item.number);
+          log(`[pr-review-chain] head 前进自愈：${item.repo} PR #${item.number} 对新提交 ${String(head).slice(0, 8)} 重派审阅`);
+          continue;
+        }
+        // 老条目/返工后基线未知：先钉住当前 head，之后的变动才能被识别（本轮不动作）。
+        if (head && !item.reviewHead) { item.reviewHead = head; continue; }
+        // 死锁 b：最新审阅结论 CLEAN 但过了宽限仍 open。
+        const latestReview = runs.filter(run => run.rule === route.reviewRule && run.state === 'done' && runPrNumber(run) === item.number)
+          .sort((a, b) => (runFinishedAt(b) || 0) - (runFinishedAt(a) || 0))[0];
+        if (!latestReview || parseReviewVerdict(latestReview.summary).kind !== 'clean') continue;
+        const finishedAt = runFinishedAt(latestReview);
+        // 结论先于最近一次 head 前进重派 → 它审的是旧 head，不能作为「当前 head 审过未合并」的依据
+        if (item.reheadAt && finishedAt && finishedAt <= item.reheadAt) continue;
+        if (!finishedAt || at - finishedAt < MERGE_GRACE_MS) continue;
+        const retries = Number(item.mergeRetry?.count) || 0;
+        if (retries >= MAX_MERGE_RETRIES) {
+          item.stuck = true;
+          if (item.session) {
+            try { await wake(item.session, `【PR 审阅链】${item.repo ? `${item.repo} ` : ''}PR #${item.number} 审阅通过但合并重试 ${retries} 次仍未完成，已停止自动重试，请人工查看（常见原因：CI 持续失败或审阅占位冲突）。`); }
+            catch (error) { result.errors.push(`${item.repo} PR #${item.number}：卡住升级唤醒失败：${error.message}`); }
+          }
+          log(`[pr-review-chain] 合并重试 ${retries} 次仍未完成：${item.repo} PR #${item.number} 停止自动重试，已升级作者会话`);
+          continue;
+        }
+        const event = buildReviewRequest({ repo: item.repo, pr: item.number, branch: item.branch, headSha: head || `merge-retry-${retries + 1}`, session: item.session, project: item.project, round: Number(item.round) || 1, type: route.reviewType, subject: route.subject(item.number) });
+        event.id = `${event.id}:merge-retry-${retries + 1}`; // 同 head 的原始 ID 已被 Hub 去重，重试要换新 ID
+        event.summary = `PR #${item.number} 审阅通过未合并，重派合并（第 ${retries + 1} 次）`;
+        try { await postEvent(event); }
+        catch (error) { result.errors.push(`${item.repo} PR #${item.number}：合并重试投递失败：${error.message}`); continue; }
+        item.mergeRetry = { count: retries + 1, at }; item.lastHealAt = at;
+        result.healed.push(item.number);
+        log(`[pr-review-chain] 合并未完成自愈：${item.repo} PR #${item.number} 重派合并审阅（第 ${retries + 1} 次）`);
       }
     } catch (error) {
       result.errors.push(`巡检失败：${error.message}`);
