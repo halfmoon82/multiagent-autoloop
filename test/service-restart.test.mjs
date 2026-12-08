@@ -186,12 +186,14 @@ function fakeExec(handlers, calls) {
     calls.push([file, ...args]);
     const handler = handlers[file];
     const out = typeof handler === 'function' ? handler(args) : handler;
-    if (out instanceof Error) callback(out); else callback(null, out ?? '');
+    if (out instanceof Error) callback(out, '', out.stderr ?? ''); else callback(null, out ?? '');
   };
 }
 function darwinAdapter(t, { handlers = {}, upPid, extra = {} } = {}) {
   const root = tempRoot(t);
   const home = path.join(root, 'home');
+  const tmpdir = path.join(root, 'tmp');
+  mkdirSync(tmpdir, { recursive: true });
   mkdirSync(path.join(home, 'Library', 'LaunchAgents'), { recursive: true });
   for (const label of ['svc.console', 'svc.hub', 'other']) writeFileSync(path.join(home, 'Library', 'LaunchAgents', `${label}.plist`), '');
   if (upPid) writeFileSync(path.join(root, 'up.pid'), String(upPid));
@@ -202,8 +204,8 @@ function darwinAdapter(t, { handlers = {}, upPid, extra = {} } = {}) {
     launchctl: args => args[0] === 'print' ? (args[1].endsWith('svc.console') ? 'state = running\n\tpid = 100\n' : args[1].endsWith('svc.hub') ? '\tpid = 300\n' : '') : '',
     ...handlers,
   }, calls);
-  const adapter = createSystemAdapter({ root, config: { hubUrl: 'http://127.0.0.1:3350' }, consolePort: 50761, platform: 'darwin', exec, uid: 501, home, ...extra });
-  return { root, adapter, calls };
+  const adapter = createSystemAdapter({ root, config: { hubUrl: 'http://127.0.0.1:3350' }, consolePort: 50761, platform: 'darwin', exec, uid: 501, home, tmpdir, ...extra });
+  return { root, home, tmpdir, adapter, calls };
 }
 
 test('launchd identity binds the listener to exactly one LaunchAgent', async t => {
@@ -251,12 +253,14 @@ test('restart uses kickstart -k / systemctl restart and never boots out the targ
 
 test('handoff bootstraps a one-shot job and waits for the executor to claim it', async t => {
   const holder = {};
-  const { root, adapter, calls } = darwinAdapter(t, { handlers: { launchctl: args => {
+  const { root, home, tmpdir, adapter, calls } = darwinAdapter(t, { handlers: { launchctl: args => {
     if (args[0] === 'bootstrap') holder.done = sleep(50).then(() => runRestart({ root: holder.root, operationId: holder.id, deps: deps() }));
     return '';
   } } });
   const manager = createRestartManager({ root, preflight: idle, handoff: adapter.handoff });
   holder.root = root;
+  holder.home = home;
+  holder.tmpdir = tmpdir;
   const started = manager.start({ target: 'console', requestId: 'request-1' });
   await sleep(20);
   holder.id = JSON.parse(readFileSync(path.join(restartDir(root), 'active', 'owner.json'), 'utf8')).operationId;
@@ -264,19 +268,71 @@ test('handoff bootstraps a one-shot job and waits for the executor to claim it',
   assert.notEqual(record.phase, 'handoff');
   const bootstrap = calls.find(call => call[1] === 'bootstrap');
   assert.equal(bootstrap[2], 'gui/501');
+  // 交接暂存必须避开运行目录（可能在 noowners 外置卷上，launchd 拒绝 bootstrap/写日志）：plist 进 ~/Library/LaunchAgents，日志进系统临时目录。
+  const operationId = holder.id;
+  assert.equal(bootstrap[3], path.join(holder.home, 'Library', 'LaunchAgents', `com.agent-autoloop.restart.${operationId.slice(0, 8)}.plist`));
   const plist = readFileSync(bootstrap[3], 'utf8');
   assert.match(plist, /com\.agent-autoloop\.restart\./);
   assert.match(plist, /<key>AbandonProcessGroup<\/key><true\/>/);
   assert.match(plist, /<string>execute<\/string>/);
+  const log = path.join(holder.tmpdir, `autoloop-restart-${operationId}.log`);
+  assert.ok(plist.includes(`<key>StandardOutPath</key><string>${log}</string>`), plist);
+  assert.ok(plist.includes(`<key>StandardErrorPath</key><string>${log}</string>`), plist);
+  assert.ok(!plist.includes(restartDir(holder.root)), 'plist 内容不得引用运行目录作为交接暂存');
   await holder.done;
   assert.doesNotMatch(plist, /owner|secret|key<\/key><string>[a-z0-9]{20}/i);
+});
+
+test('cleanup removes the staged executor plist from LaunchAgents and the legacy state dir', async t => {
+  const { root, home, adapter, calls } = darwinAdapter(t);
+  const operationId = '12345678-1234-1234-1234-123456789abc';
+  const staged = path.join(home, 'Library', 'LaunchAgents', 'com.agent-autoloop.restart.12345678.plist');
+  const legacy = path.join(restartDir(root), 'com.agent-autoloop.restart.12345678.plist');
+  mkdirSync(restartDir(root), { recursive: true });
+  writeFileSync(staged, '<plist/>');
+  writeFileSync(legacy, '<plist/>');
+  await adapter.cleanup({ operationId });
+  assert.equal(existsSync(staged), false);
+  assert.equal(existsSync(legacy), false);
+  assert.deepEqual(calls.at(-1), ['launchctl', 'bootout', 'gui/501/com.agent-autoloop.restart.12345678']);
+});
+
+// 2026-12-08 实证：bootstrap 失败时执行者永远不会来认领，记录却停在 handoff 等遗留锁超时，launchctl 的真实报错被吞掉。
+test('a failed executor bootstrap records the real reason immediately and frees the gate', async t => {
+  const { root, adapter } = darwinAdapter(t, { handlers: { launchctl: args => args[0] === 'bootstrap'
+    ? Object.assign(new Error('exit 5'), { stderr: 'Bootstrapping failed: 5: Input/output error' }) : '' } });
+  const manager = createRestartManager({ root, preflight: idle, handoff: adapter.handoff });
+  await assert.rejects(manager.start({ target: 'console', requestId: 'request-1' }), /Input\/output error/);
+  const record = await manager.byRequest('request-1');
+  assert.equal(record.phase, 'failed');
+  assert.equal(record.stage, 'handoff');
+  assert.match(record.reason, /Input\/output error/);
+  // 锁已随失败释放：再次发起不会被「另一项重启进行中」挡住（会再次走到 bootstrap 失败）。
+  await assert.rejects(manager.start({ target: 'console', requestId: 'request-2' }), /Input\/output error/);
+});
+
+// 同实证：bootstrap 成功但执行者未认领时，立刻附执行者任务诊断落失败并释放锁，迟到的执行者不会再动作。
+test('an unclaimed handoff fails fast with executor job diagnostics', async t => {
+  const { root, adapter } = darwinAdapter(t, { handlers: { launchctl: args => args[0] === 'print' && args[1].includes('restart.') ? 'state = not running\n\tlast exit code = 78\n' : '' } });
+  const operationId = '12345678-1234-1234-1234-123456789abc';
+  mkdirSync(path.join(restartDir(root), 'active'), { recursive: true });
+  writeFileSync(path.join(restartDir(root), `${operationId}.json`), JSON.stringify({ operationId, requestId: 'request-1', target: 'console', phase: 'handoff', createdAt: new Date().toISOString(), identity }));
+  await assert.rejects(adapter.handoff({ operationId, identity }, { waitMs: 50 }), /未在时限内/);
+  const record = await readRecord(root, operationId);
+  assert.equal(record.phase, 'failed');
+  assert.equal(record.stage, 'handoff');
+  assert.match(record.reason, /last exit code = 78/);
+  assert.equal(existsSync(path.join(restartDir(root), 'active')), false);
+  // 迟到的执行者看到记录已终结，直接返回，不会认领也不会重启。
+  const late = await runRestart({ root, operationId, deps: { graceMs: 0, escapeEvidence: async () => ({ ok: true }), preflight: idle, restart: async () => { throw new Error('不应重启'); }, verify: async () => ({ ok: true, pid: 1 }) } });
+  assert.equal(late.phase, 'failed');
 });
 
 test('systemd handoff runs the executor in a separate transient user unit', async t => {
   const calls = [];
   const root = tempRoot(t);
   const adapter = createSystemAdapter({ root, config: { hubUrl: 'http://127.0.0.1:3350' }, consolePort: 50761, platform: 'linux', exec: fakeExec({}, calls) });
-  mkdirSync(restartDir(root), { recursive: true });
+  mkdirSync(path.join(restartDir(root), 'active'), { recursive: true });
   await assert.rejects(adapter.handoff({ operationId: '12345678-1234-1234-1234-123456789abc' }, { waitMs: 50 }), /未在时限内/);
   assert.deepEqual(calls[0].slice(0, 4), ['systemd-run', '--user', '--collect', '--unit=agent-autoloop-restart-12345678']);
 });

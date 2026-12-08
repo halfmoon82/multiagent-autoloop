@@ -8,7 +8,7 @@
 // 退出码：0 成功/已受理；1 失败；2 参数错误；3 被阻塞或另一项重启进行中。不提供跳过空闲检查的强制选项。
 import { randomUUID } from 'node:crypto';
 import { loadConsoleConfig } from '../src/config.mjs';
-import { createRestartManager, createSystemAdapter, readRecord, runRestart } from '../src/service-restart.mjs';
+import { createRestartManager, createSystemAdapter, executorLogFile, readRecord, runRestart } from '../src/service-restart.mjs';
 
 const [command, ...rest] = process.argv.slice(2);
 const args = {};
@@ -62,5 +62,5 @@ for (let last = record.phase; !['succeeded', 'failed'].includes(record.phase);) 
   if (record.phase !== last) { print({ operationId: record.operationId, phase: record.phase, attempt: record.attempt }); last = record.phase; }
 }
 print(record);
-console.error(`日志：${root}/service-restart/${record.operationId}.log`);
+console.error(`日志：${executorLogFile(record.operationId)}`);
 exitFor(record);
