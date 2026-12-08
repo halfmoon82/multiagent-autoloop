@@ -565,7 +565,7 @@ async function handleApi(config, req, res, url) {
     const file = await config.schedulingSessions.readSessionArtifact(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || ''));
     return sendPreviewHtml(res, file.content);
   }
-  if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/download$/))) {
+  if (['GET', 'HEAD'].includes(req.method) && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/download$/))) {
     // 二进制交付物下载：只做 attachment 流式输出（nosniff，不内联渲染），路径校验同产物读取。
     const file = await config.schedulingSessions.resolveSessionDownload(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || ''));
     const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
@@ -575,6 +575,7 @@ async function handleApi(config, req, res, url) {
       'content-length': String(file.size),
       'content-disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
     });
+    if (req.method === 'HEAD') return res.end();
     await new Promise(resolve => {
       const stream = createReadStream(file.real);
       stream.on('error', () => { res.destroy(); resolve(); });

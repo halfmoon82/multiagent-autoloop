@@ -141,8 +141,7 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
     const kind = session.kind || 'scheduling';
     const item = el('article', `session-item${collapsed[session.id] ? ' collapsed' : ''}`);
     item.dataset.session = session.id; item.dataset.kind = kind; item.dataset.ws = `s:${session.id}`;
-    const lastUser = [...(session.messages || [])].reverse().find(message => message.role === 'user');
-    const title = originalPromptText(lastUser?.text || session.prompt || session.id).replace(/\s+/g, ' ');
+    const title = sessionTitle(session);
     const created = String(formatTime(session.createdAt)).split(' ')[0].replace('/', '-');
     const last = [...(session.messages || [])].reverse().find(message => message.text);
     const preview = String(last?.text || session.prompt || '').trim().replace(/\s+/g, ' ');
@@ -193,8 +192,7 @@ export function originalPromptText(value) {
 }
 function sourcesOf(fields, needle) { return fields.filter(([, text]) => flat(text).toLowerCase().includes(needle)).map(([label]) => label); }
 export function sessionTitle(session) {
-  const lastUser = [...(session.messages || [])].reverse().find(message => message.role === 'user');
-  return flat(originalPromptText(lastUser?.text || session.prompt || session.id));
+  return flat(session.title || session.taskTitle || originalPromptText(session.prompt || session.id));
 }
 export function searchSessions({ query = '', active = [], archived = [] } = {}) {
   const needle = flat(query).toLowerCase();
@@ -363,7 +361,8 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const title = el('div');
   const status = session.statusText || session.status || '未知';
   title.append(
-    el('div', 'run-name', `${session.agent || 'Codex ACP'}${session.model ? ` · ${formatModel(session.model)}` : ''} · ${session.id.slice(0, 8)}`),
+    el('div', 'run-name', sessionTitle(session)),
+    el('div', 'row-meta', `${session.agent || 'Codex ACP'}${session.model ? ` · ${formatModel(session.model)}` : ''} · ${session.id.slice(0, 8)}`),
     el('div', 'row-meta', `${SESSION_KIND_LABELS[session.kind] || '调度'}会话 · ACP · ${session.sessionId || '未识别'} · ${formatTime(session.createdAt)}${session.stopReason ? ` · ${session.stopReason}` : ''}`),
   );
   top.append(title, badge(status, session.status === 'error' ? 'bad' : session.status === 'idle' ? 'good' : ''));
@@ -498,15 +497,19 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     if (artifactsPanel && artifactsPanel.sessionId === session.id) {
       const panel = el('div', 'artifact-panel');
       panel.setAttribute('aria-label', '会话产物文件');
-      if (!artifactsPanel.files.length) panel.append(el('p', 'row-meta', '没有找到 md/html 产物文件。'));
+      if (!artifactsPanel.files.length) panel.append(el('p', 'row-meta', '没有找到会话产物文件。'));
       for (const file of artifactsPanel.files) {
-        const item = el('button', 'artifact-file', `${file.kind === 'file' ? '⬇ ' : ''}${file.path}`);
-        item.type = 'button';
-        item.dataset.action = file.kind === 'file' ? 'artifact-download' : 'artifact-view';
-        item.dataset.id = session.id;
-        item.dataset.path = file.path;
-        item.title = `${file.name} · ${file.size >= 1048576 ? `${Math.round(file.size / 1048576)}MB` : `${Math.max(1, Math.round(file.size / 1024))}KB`} · ${file.kind === 'file' ? '点击下载' : '点击打开查看'}`;
-        panel.append(item);
+        const row = el('div', 'artifact-row');
+        const item = el('span', 'artifact-name', file.path);
+        item.title = `${file.name} · ${file.size >= 1048576 ? `${Math.round(file.size / 1048576)}MB` : `${Math.max(1, Math.round(file.size / 1024))}KB`}`;
+        row.append(item);
+        for (const [label, action] of file.kind === 'file' ? [['下载', 'artifact-download']] : [['预览', 'artifact-view'], ['下载', 'artifact-download']]) {
+          const control = button(label, action, session.id, 'secondary');
+          control.dataset.path = file.path;
+          control.setAttribute('aria-label', `${label} ${file.path}`);
+          row.append(control);
+        }
+        panel.append(row);
       }
       card.append(panel);
     }

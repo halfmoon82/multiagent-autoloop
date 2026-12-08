@@ -86,8 +86,7 @@ form.session-message input,form.session-message textarea{width:100%;min-width:0}
 .queue-paused .queue-op{border:1px solid #e8cf9a;border-radius:6px;color:#74430e;font-weight:600}
 .queue-paused .queue-op:hover{background:#fbeed3;color:#5c350b}
 .artifact-panel{display:flex;flex-direction:column;gap:4px;margin-top:10px;border:1px solid var(--line);border-radius:8px;padding:10px;background:#fafbfa}
-.artifact-file{border:0;background:none;color:var(--accent-dark);font-size:12px;text-align:left;padding:3px 4px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.artifact-file:hover{background:var(--accent-soft);border-radius:5px}
+.artifact-row{display:flex;align-items:center;gap:8px;min-width:0}.artifact-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}.artifact-row .button{min-height:32px;padding:5px 9px}
 .artifact-dialog{border:0;border-radius:12px;padding:0;width:min(860px,calc(100vw - 40px));max-height:86vh;box-shadow:0 24px 80px rgba(0,0,0,.25)}
 .artifact-dialog::backdrop{background:rgba(15,28,23,.45)}
 .artifact-viewer{display:flex;flex-direction:column;max-height:86vh}

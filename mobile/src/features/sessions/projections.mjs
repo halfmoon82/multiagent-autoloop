@@ -60,7 +60,7 @@ export function mobileSessionSummaries(sessions = []) {
         id: session.id,
         kind,
         kindLabel: ({ normal: '普通会话', scheduling: '调度会话', design: '设计会话' })[kind],
-        title: compactSessionTitle(session.prompt),
+        title: session.title || session.taskTitle || compactSessionTitle(session.prompt),
         updatedLabel: shortStamp(session.updatedAt) || shortStamp(session.createdAt),
         // 详情视图要显示完整首轮提示词与在线转录；只放行 role/text/at 三个展示字段。
         prompt: String(session.prompt ?? '').trim(),

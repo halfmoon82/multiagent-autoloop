@@ -24,8 +24,8 @@ test('空关键词不产生搜索结果', () => {
 test('进行中按首轮提示词/最新标题/项目名/会话 ID 匹配并标注来源', () => {
   const byPrompt = searchSessions({ query: '登录', active, archived });
   assert.deepEqual(byPrompt.active.map(hit => hit.session.id), ['aaaa1111']);
-  assert.deepEqual(byPrompt.active[0].sources, ['首轮提示词']);
-  assert.deepEqual(searchSessions({ query: '支付', active, archived }).active[0].sources, ['标题']);
+  assert.deepEqual(byPrompt.active[0].sources, ['标题', '首轮提示词']);
+  assert.equal(searchSessions({ query: '支付', active, archived }).active.length, 0);
   assert.deepEqual(searchSessions({ query: 'beta', active, archived }).active[0].sources, ['项目名']);
   assert.deepEqual(searchSessions({ query: 'bbbb', active, archived }).active[0].sources, ['会话 ID']);
 });

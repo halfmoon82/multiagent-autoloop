@@ -5,6 +5,8 @@ import { originalPromptText as webCopy, sessionTitle } from '../public/views.mjs
 import { originalPromptText as appCopy, archiveSearchSummary as appSummary } from '../mobile/app/www/pages/sessions.mjs';
 import { archiveSearchSummary, SessionArchive } from '../src/session-archive.mjs';
 import { mobileSessionSummaries } from '../src/scheduling-session.mjs';
+import { mobileSessionSummaries as appSessionSummaries } from '../mobile/src/features/sessions/projections.mjs';
+import { buildSessionReplyNotification, buildPermissionNotification } from '../mobile/src/features/notifications/contract.mjs';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -58,4 +60,13 @@ test('已固定的原任务标题优先于续跑提示和后续回复', () => {
   const session = { id: 's1', taskTitle: '多平台通知格式', prompt: wrap('aaaa1111', '其他包装'), messages: [{ role: 'agent', text: '本轮不同回复' }] };
   assert.equal(mobileSessionSummaries([session])[0].title, '多平台通知格式');
   assert.equal(archiveSearchSummary(session).title, '多平台通知格式');
+});
+
+test('首轮任务摘要在网页、App、通知中固定使用，不随后续消息变化', () => {
+  const session = { id: 'fixed', title: '修复费用上报', prompt: '请排查并修复费用上报', messages: [{ role: 'user', text: '补充下载问题' }, { role: 'agent', text: '收到', at: '2026-12-09T00:00:00Z' }], pendingPermissions: [{ id: 'p', title: '授权操作' }] };
+  assert.equal(sessionTitle(session), '修复费用上报');
+  assert.equal(appSessionSummaries([session])[0].title, '修复费用上报');
+  assert.equal(buildSessionReplyNotification(session).sessionTitle, '修复费用上报');
+  assert.equal(buildPermissionNotification(session).sessionTitle, '修复费用上报');
+  assert.match(buildPermissionNotification(session).body, /修复费用上报/);
 });

@@ -513,6 +513,8 @@ document.addEventListener('click', async event => {
       const dialog = $('artifact-dialog');
       const body = $('artifact-body');
       body.replaceChildren();
+      $('artifact-dialog-download').dataset.id = id;
+      $('artifact-dialog-download').dataset.path = filePath;
       if (/\.html?$/i.test(filePath)) {
         // HTML 产物：A+ 沙箱展示——专用预览路由放宽 CSP 放行内联脚本（设计稿交互需要），
         // iframe sandbox="allow-scripts" 保持不透明源：脚本可运行、预览内跳转可用，
@@ -532,10 +534,12 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'artifact-download') {
-      // 二进制交付物走原生下载（attachment），不进查看器；URL 直链即可，同源校验由服务端路径白名单兜底。
       const filePath = button.dataset.path || '';
+      const url = `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}`;
+      const check = await fetch(url, { method: 'HEAD' });
+      if (!check.ok) throw new Error('产物不存在、无法读取或超过下载上限');
       const link = el('a');
-      link.href = `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}`;
+      link.href = url;
       link.download = '';
       document.body.append(link);
       link.click();
