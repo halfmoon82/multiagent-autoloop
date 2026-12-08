@@ -37,7 +37,7 @@ import { attachActualModels, resolveRunModel } from './run-model.mjs';
 import { attachOfficialCostToNodeRuns, attachOfficialCostToRuns } from './official-cost.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
-import { CardDelegateError, createCardDelegateStore, delegateOpenCard, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
+import { CardDelegateError, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
 import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import { createPushDispatcher } from './push-dispatch.mjs';
@@ -587,11 +587,28 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/delegated-cards') {
     // 先按记录里的 Hub 事件 ID 定向收口，旧记录再回退到最近状态页；读 Hub 失败只跳过收口，照常列出。
     if (config.cardDelegateStore?.listPending?.().length) {
-      try { await settleDelegationsByEvents(config.cardDelegateStore, eventId => readSchedulingEvent(config, eventId)); } catch { /* Hub 不可用：保留列表现状 */ }
+      // 取消的轮次（多为调度会话启动前失败）不当「处理完」静默收口：能确定项目就自动重派（有上限），
+      // 重派用尽或项目仍无法确定则标 failed，随响应浮出原因，不再无声消失（2026-12-08 主人定）。
+      const onCancelled = async (record, run) => {
+        const reason = String(run?.summary || run?.error || '调度轮次被取消').slice(0, 300);
+        if ((Number(record.retries) || 0) >= MAX_DELEGATE_RETRIES) return { fail: `${reason}（已自动重派 ${MAX_DELEGATE_RETRIES} 次仍被取消）` };
+        const event = buildDelegateRetryEvent(record, run, { resolveProject: card => resolveProjectFromRunCwd(config.root, card) });
+        if (!event) return { fail: reason };
+        if (!JSON.parse(event.detail).project) return { fail: `${reason}（项目资料仍无法确定，未重派）` };
+        const result = await hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' });
+        return { retry: { result } };
+      };
+      try { await settleDelegationsByEvents(config.cardDelegateStore, eventId => readSchedulingEvent(config, eventId), () => new Date(), { onCancelled }); } catch { /* Hub 不可用：保留列表现状 */ }
       try { settleDelegations(config.cardDelegateStore, await hubRequest(config, '/v1/state')); } catch { /* Hub 不可用：保留列表现状 */ }
     }
     const list = config.cardDelegateStore?.listPending?.() || [];
-    return jsonResponse(res, 200, { cards: list.map(record => ({ cardId: record.cardId, originId: record.originId, revision: record.revision, at: record.at, status: record.status })) });
+    // failed 浮出一周：给主人看到「退回未跑成」的原因；超期自动不再展示（台账记录仍保留）。
+    const failed = (config.cardDelegateStore?.listFailed?.() || [])
+      .filter(record => Date.now() - Date.parse(record.failedAt || 0) < 7 * 24 * 60 * 60 * 1000);
+    return jsonResponse(res, 200, {
+      cards: list.map(record => ({ cardId: record.cardId, originId: record.originId, revision: record.revision, at: record.at, status: record.status })),
+      failed: failed.map(record => ({ cardId: record.cardId, originId: record.originId, revision: record.revision, at: record.at, failed: true, error: record.error || '', failedAt: record.failedAt })),
+    });
   }
   if (req.method === 'GET' && url.pathname === '/api/serial-progress') {
     const rules = readRuleOptions(config).rules || [];

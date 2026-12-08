@@ -811,7 +811,13 @@ function delegatedCardItems(delegated = [], rules = []) {
     .slice()
     .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))
     .slice(0, 5)
-    .map((record) => ({
+    .map((record) => (record.failed ? {
+      id: `delegate-${record.cardId}-r${record.revision ?? 1}-failed`,
+      rule: '待代理决策',
+      status: '退回未跑成，需要处理',
+      agent: '调度会话', model: '—',
+      text: `卡片 #${record.cardId} 退回后调度未能处理：${record.error || '原因未上报'}。可在调度会话中让它重新处理这张卡。`,
+    } : {
       id: `delegate-${record.cardId}-r${record.revision ?? 1}`,
       rule: '待代理决策',
       status: '已退回调度，等待代理结论',

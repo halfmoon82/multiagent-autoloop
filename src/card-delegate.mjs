@@ -9,6 +9,8 @@ import path from 'node:path';
 export const DELEGATE_REASON = '已退回调度处理';
 export const DEFAULT_COOLDOWN_MS = 10 * 60 * 1000;
 export const DEFAULT_MAX_DELEGATIONS = 3;
+// 取消轮次的自动重派上限：重派 2 次仍被取消就标 failed 浮出，不再空转（重试纪律的换打法边界）。
+export const MAX_DELEGATE_RETRIES = 2;
 
 export class CardDelegateError extends Error {
   constructor(status, message, code) {
@@ -126,6 +128,7 @@ export function createCardDelegateStore({ file = null } = {}) {
     set(key, value) { const record = { ...value, key }; records.set(key, record); flush(); return record; },
     listByOrigin(originId) { return [...records.values()].filter(record => record.originId === originId); },
     listPending() { return [...records.values()].filter(record => record.status === 'delegated' || record.status === 'event_accepted'); },
+    listFailed() { return [...records.values()].filter(record => record.status === 'failed' && record.failedAt); },
   };
 }
 
@@ -157,7 +160,7 @@ const SETTLEMENT_OUTCOMES = { done: 'completed', nothing: 'no-action', cancelled
  * 不依赖 /v1/state 首页最近 60 条。读取失败或轮次未结束时保持 delegated，交给下次重试。
  * nothing 也算轮次结束，但结算结果标为 no-action，不与 done（completed）混同。
  */
-export async function settleDelegationsByEvents(store, readEvent, now = () => new Date()) {
+export async function settleDelegationsByEvents(store, readEvent, now = () => new Date(), { onCancelled = null } = {}) {
   if (typeof readEvent !== 'function') return [];
   const settled = [];
   for (const record of store.listPending()) {
@@ -169,6 +172,38 @@ export async function settleDelegationsByEvents(store, readEvent, now = () => ne
     const run = Array.isArray(payload?.runs) ? payload.runs[0] : null;
     if (!run || !FINISHED_RUN_STATES.has(run.state)) continue;
     if (Date.parse(run.finishedAt || run.createdAt || 0) < Date.parse(record.at || 0)) continue;
+    // 取消的轮次（多为调度会话启动前就失败）不能当「处理完」静默收口：
+    // 交给 onCancelled 决定重派（保持待办、改盯新事件）或标 failed 浮出；回调抛错保持待办下轮再试。
+    if (run.state === 'cancelled' && typeof onCancelled === 'function') {
+      let action;
+      try { action = await onCancelled(record, run); }
+      catch { continue; }
+      if (action?.retry) {
+        // at 同步推进到重派时间：旧式 settleDelegations 按 subject+finishedAt>=at 收口，
+        // 不推进的话同 subject 的旧取消轮次会把刚重派的记录立即收口（审阅 F1）。
+        store.set(record.key, {
+          ...record,
+          status: 'delegated',
+          at: now().toISOString(),
+          firstAt: record.firstAt || record.at,
+          retries: (Number(record.retries) || 0) + 1,
+          retryOf: eventId,
+          result: action.retry.result,
+          lastCancelReason: String(run.summary || run.error || '调度轮次被取消').slice(0, 300),
+        });
+        continue;
+      }
+      if (action?.fail) {
+        store.set(record.key, {
+          ...record,
+          status: 'failed',
+          failedAt: now().toISOString(),
+          failedByRun: run.run ?? run.id ?? null,
+          error: String(action.fail).slice(0, 300),
+        });
+        continue;
+      }
+    }
     settled.push(store.set(record.key, {
       ...record,
       status: 'settled',
@@ -252,6 +287,33 @@ export async function delegateOpenCard({
   catch (error) { throw new CardDelegateError(502, `调度事件已创建，但原卡结案失败：${error.message}；重试不会重复派发`, 'RESOLVE_FAILED'); }
   const record = store.set(eventId, { ...base, status: 'delegated', result, closed: true });
   return { ...record, ...(result && typeof result === 'object' ? result : {}), ok: true, idempotent: false };
+}
+
+/**
+ * 取消轮次的重派事件：复用原事件内容，换幂等键（:retryN），detail 写入重派原因供调度会话参考。
+ * 原事件缺项目时走 resolveProject 兜底（与首次退回同一套 run→rule→cwd 链）；仍无项目则保留 null，
+ * 由调用方决定不重派（必然同样失败，不空转）。没有原事件内容（旧记录）返回 null。
+ */
+export function buildDelegateRetryEvent(record, run, { resolveProject = null, now = () => new Date() } = {}) {
+  const original = record?.event;
+  if (!original || typeof original.id !== 'string' || typeof original.detail !== 'string') return null;
+  let detail;
+  try { detail = JSON.parse(original.detail); } catch { return null; }
+  const attempt = (Number(record.retries) || 0) + 1;
+  if (!detail.project && typeof resolveProject === 'function') {
+    const project = resolveProject({ id: record.cardId });
+    if (project) { detail.project = project; detail.projectSource = 'run-cwd'; }
+  }
+  const at = now().toISOString();
+  detail.retry = {
+    attempt,
+    previousEvent: Number(record.result?.event) || null,
+    previousRun: run?.run ?? run?.id ?? null,
+    previousError: String(run?.summary || run?.error || '调度轮次被取消').slice(0, 300),
+    retriedAt: at,
+  };
+  detail.requestedAt = at;
+  return { ...original, id: `${original.id}:retry${attempt}`, detail: JSON.stringify(detail) };
 }
 
 // 调度重新升级：生成 revision+1 的新卡，链接原卡并携带证据与产品语言内容，避免原样重发同一卡。

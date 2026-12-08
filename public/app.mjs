@@ -38,7 +38,7 @@ export async function refresh() {
   if (state.loading) return; state.loading = true;
   try {
     const [snapshot, ruleData, sessions, projectData, serial, archives, detourData, projectUsage, delegatedData] = await Promise.all([api('/api/state'), api('/api/rules'), api('/api/scheduling-sessions'), api('/api/projects'), api('/api/serial-progress').catch(() => null), api('/api/session-archives').catch(() => ({ sessions: [] })), api('/api/detours').catch(() => ({ detours: [] })), api('/api/project-usage').catch(() => null), api('/api/delegated-cards').catch(() => ({ cards: [] }))]);
-    state.delegatedCards = delegatedData?.cards || [];
+    state.delegatedCards = [...(delegatedData?.cards || []), ...(delegatedData?.failed || [])];
     // 加载失败保留最后成功数据，不把未知当完成（设计基线状态契约）
     state.projectUsage = projectUsage?.projects || [];
     state.projectUsageFailed = !projectUsage;

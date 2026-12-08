@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   DELEGATE_REASON, CardDelegateError, createCardDelegateStore, delegateEventId, settleDelegations,
-  settleDelegationsByEvents, delegateOpenCard, delegateSubject, buildEscalationCard, resolveProjectFromRunCwd,
+  settleDelegationsByEvents, delegateOpenCard, delegateSubject, buildEscalationCard, buildDelegateRetryEvent, resolveProjectFromRunCwd,
 } from '../src/card-delegate.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
@@ -402,4 +402,224 @@ test('resolveProjectFromRunCwd 没有 worker/runs 目录时仍走 hub.db rule �
     "insert into runs values (33101, 'PR返工');"]);
   writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [{ name: 'PR返工', cwd: project }] }));
   assert.equal(resolveProjectFromRunCwd(root, { id: 303 }), project);
+});
+
+const delegatedRecord = (cardId, extra = {}) => ({
+  cardId, originId: cardId, revision: 1, at: '2026-12-08T01:00:00Z', status: 'delegated',
+  result: { event: 30001 },
+  event: {
+    id: `console:card:${cardId}:delegate:r1`, subject: delegateSubject(cardId), type: 'scheduling.message',
+    summary: `卡片退回调度：卡 ${cardId}`,
+    detail: JSON.stringify({ kind: 'card.delegate', cardId, originId: cardId, revision: 1, project: '/demo', title: '标题', text: '正文', options: ['继续'] }),
+  },
+  ...extra,
+});
+
+test('settleDelegationsByEvents 取消的轮次经 onCancelled 重派后保持待办并改盯新事件', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:51:delegate:r1', delegatedRecord(51));
+  const readEvent = async () => ({ event: 30001, runs: [{ run: 40001, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: '调度项目资料缺失或不一致' }] });
+  const seen = [];
+  const onCancelled = async (record, run) => {
+    seen.push([record.cardId, run.run]);
+    return { retry: { result: { event: 30099 } } };
+  };
+  const settled = await settleDelegationsByEvents(store, readEvent, () => new Date('2026-12-08T02:00:00Z'), { onCancelled });
+  assert.deepEqual(settled, [], '重派不是收口');
+  assert.deepEqual(seen, [[51, 40001]]);
+  const record = store.get('console:card:51:delegate:r1');
+  assert.equal(record.status, 'delegated', '重派后仍是待代理决策，不静默消失');
+  assert.equal(record.retries, 1);
+  assert.equal(record.result.event, 30099, '后续收口改盯重派事件的轮次');
+  assert.equal(record.retryOf, 30001);
+  assert.match(record.lastCancelReason, /资料缺失/);
+  assert.deepEqual(store.listPending().map(r => r.cardId), [51]);
+});
+
+test('settleDelegationsByEvents 取消且 onCancelled 判失败时标 failed 浮出，不进 settled', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:52:delegate:r1', delegatedRecord(52, { retries: 2 }));
+  const readEvent = async () => ({ event: 30001, runs: [{ run: 40002, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: '调度项目资料缺失或不一致' }] });
+  const settled = await settleDelegationsByEvents(store, readEvent, () => new Date('2026-12-08T02:00:00Z'),
+    { onCancelled: async () => ({ fail: '调度项目资料缺失或不一致（已自动重派 2 次仍被取消）' }) });
+  assert.deepEqual(settled, []);
+  const record = store.get('console:card:52:delegate:r1');
+  assert.equal(record.status, 'failed');
+  assert.match(record.error, /重派 2 次仍被取消/);
+  assert.equal(record.failedByRun, 40002);
+  assert.deepEqual(store.listPending(), [], 'failed 不再挂在待办');
+  assert.deepEqual(store.listFailed().map(r => r.cardId), [52], 'failed 单独可查，供界面浮出');
+});
+
+test('settleDelegationsByEvents 不传 onCancelled 时取消轮次维持原收口行为', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:53:delegate:r1', delegatedRecord(53));
+  const readEvent = async () => ({ event: 30001, runs: [{ run: 40003, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: 'x' }] });
+  const settled = await settleDelegationsByEvents(store, readEvent, () => new Date('2026-12-08T02:00:00Z'));
+  assert.deepEqual(settled.map(r => r.cardId), [53]);
+  assert.equal(store.get('console:card:53:delegate:r1').settlementOutcome, 'cancelled');
+});
+
+test('settleDelegationsByEvents onCancelled 抛错时保持待办，下轮再试', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:54:delegate:r1', delegatedRecord(54));
+  const readEvent = async () => ({ event: 30001, runs: [{ run: 40004, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: 'x' }] });
+  const settled = await settleDelegationsByEvents(store, readEvent, () => new Date('2026-12-08T02:00:00Z'),
+    { onCancelled: async () => { throw new Error('hub down'); } });
+  assert.deepEqual(settled, []);
+  assert.equal(store.get('console:card:54:delegate:r1').status, 'delegated');
+});
+
+test('buildDelegateRetryEvent 复用原事件内容、换幂等键并写入重派原因', () => {
+  const record = delegatedRecord(55);
+  const event = buildDelegateRetryEvent(record, { run: 40005, summary: '调度项目资料缺失或不一致' },
+    { now: () => new Date('2026-12-08T02:00:00Z') });
+  assert.equal(event.id, 'console:card:55:delegate:r1:retry1');
+  assert.equal(event.subject, delegateSubject(55));
+  assert.equal(event.type, 'scheduling.message');
+  const detail = JSON.parse(event.detail);
+  assert.equal(detail.project, '/demo', '原事件已带项目时保留');
+  assert.equal(detail.retry.attempt, 1);
+  assert.equal(detail.retry.previousEvent, 30001);
+  assert.equal(detail.retry.previousRun, 40005);
+  assert.match(detail.retry.previousError, /资料缺失/);
+  // 第二次重派键位再换，不与第一次冲突
+  const second = buildDelegateRetryEvent({ ...record, retries: 1 }, { run: 40006, summary: 'x' }, { now: () => new Date('2026-12-08T03:00:00Z') });
+  assert.equal(second.id, 'console:card:55:delegate:r1:retry2');
+});
+
+test('buildDelegateRetryEvent 缺项目时走兜底解析，仍无项目则原样保留 null', () => {
+  const record = delegatedRecord(56, {
+    event: {
+      id: 'console:card:56:delegate:r1', subject: delegateSubject(56), type: 'scheduling.message', summary: 's',
+      detail: JSON.stringify({ kind: 'card.delegate', cardId: 56, project: null, title: 't', text: 'x', options: [] }),
+    },
+  });
+  const resolved = buildDelegateRetryEvent(record, { run: 1, summary: 'x' }, { resolveProject: card => (card.id === 56 ? '/resolved' : null) });
+  assert.equal(JSON.parse(resolved.detail).project, '/resolved');
+  assert.equal(JSON.parse(resolved.detail).projectSource, 'run-cwd');
+  const unresolved = buildDelegateRetryEvent(record, { run: 1, summary: 'x' }, { resolveProject: () => null });
+  assert.equal(JSON.parse(unresolved.detail).project, null, '解析不出不猜路径，由调用方决定不重派');
+});
+
+test('buildDelegateRetryEvent 没有原事件内容时返回 null', () => {
+  assert.equal(buildDelegateRetryEvent({ cardId: 57, result: { event: 1 } }, { run: 1 }, {}), null);
+  assert.equal(buildDelegateRetryEvent(delegatedRecord(58, { event: { id: 'x', detail: '不是JSON' } }), { run: 1 }, {}), null);
+});
+
+test('GET /api/delegated-cards 取消的轮次自动重派并继续挂在待代理决策', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:61:delegate:r1', delegatedRecord(61));
+  const posted = [];
+  const { hub, server, url } = await apiFixture((req, res, body) => {
+    if (req.url === '/v1/events/30001') return json(res, { event: 30001, runs: [{ run: 40001, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: '调度项目资料缺失或不一致' }] });
+    if (req.url === '/v1/events' && req.method === 'POST') { posted.push(JSON.parse(body)); return json(res, { event: 30099 }); }
+    if (req.url === '/v1/state') return json(res, { runs: [] });
+    return json(res, {}, 404);
+  }, store);
+  try {
+    const body = await (await fetch(`${url}/api/delegated-cards`)).json();
+    assert.equal(posted.length, 1, '取消后轮次自动重派一次');
+    assert.equal(posted[0].id, 'console:card:61:delegate:r1:retry1');
+    assert.equal(JSON.parse(posted[0].detail).project, '/demo');
+    assert.equal(body.cards.length, 1, '重派后仍挂在待代理决策');
+    assert.equal(body.failed?.length || 0, 0);
+    const record = store.get('console:card:61:delegate:r1');
+    assert.equal(record.status, 'delegated');
+    assert.equal(record.result.event, 30099);
+  } finally { await close(server); await close(hub.server); }
+});
+
+test('GET /api/delegated-cards 重派次数用尽后标 failed 并在响应里浮出原因', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:62:delegate:r1', delegatedRecord(62, { retries: 2 }));
+  const { hub, server, url } = await apiFixture((req, res) => {
+    if (req.url === '/v1/events/30001') return json(res, { event: 30001, runs: [{ run: 40002, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: '调度项目资料缺失或不一致' }] });
+    if (req.url === '/v1/state') return json(res, { runs: [] });
+    return json(res, {}, 404);
+  }, store);
+  try {
+    const body = await (await fetch(`${url}/api/delegated-cards`)).json();
+    assert.equal(body.cards.length, 0);
+    assert.equal(body.failed.length, 1);
+    assert.equal(body.failed[0].cardId, 62);
+    assert.equal(body.failed[0].failed, true);
+    assert.match(body.failed[0].error, /重派 2 次仍被取消/);
+  } finally { await close(server); await close(hub.server); }
+});
+
+test('GET /api/delegated-cards 项目仍解析不出时不重派，直接 failed 浮出', async () => {
+  const store = createCardDelegateStore();
+  const record = delegatedRecord(63, {
+    event: {
+      id: 'console:card:63:delegate:r1', subject: delegateSubject(63), type: 'scheduling.message', summary: 's',
+      detail: JSON.stringify({ kind: 'card.delegate', cardId: 63, project: null, title: 't', text: 'x', options: [] }),
+    },
+  });
+  store.set('console:card:63:delegate:r1', record);
+  const posted = [];
+  const { hub, server, url } = await apiFixture((req, res, body) => {
+    if (req.url === '/v1/events/30001') return json(res, { event: 30001, runs: [{ run: 40003, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: '调度项目资料缺失或不一致' }] });
+    if (req.url === '/v1/events' && req.method === 'POST') { posted.push(JSON.parse(body)); return json(res, { event: 30099 }); }
+    if (req.url === '/v1/state') return json(res, { runs: [] });
+    return json(res, {}, 404);
+  }, store);
+  try {
+    const body = await (await fetch(`${url}/api/delegated-cards`)).json();
+    assert.equal(posted.length, 0, '没有项目资料的重派必然同样失败，不空转');
+    assert.equal(body.failed.length, 1);
+    assert.match(body.failed[0].error, /项目资料仍无法确定/);
+  } finally { await close(server); await close(hub.server); }
+});
+
+test('renderAttention 把 failed 退回条目渲染成「退回未跑成」并带原因', async () => {
+  const dom = await import('./mobile-dag-ring-fake-dom.test.mjs');
+  dom.installFakeDom();
+  const { renderAttention } = await import('../public/views.mjs');
+  const text = renderAttention({ runs: [], cards: [] }, [], {}, [], [
+    { cardId: 62, revision: 1, at: '2026-12-08T01:00:00Z', failed: true, error: '调度项目资料缺失或不一致（已自动重派 2 次仍被取消）' },
+    { cardId: 61, revision: 1, at: '2026-12-08T02:00:00Z' },
+  ]).map(node => dom.textOf(node)).join('\n');
+  assert.match(text, /退回未跑成，需要处理/);
+  assert.match(text, /已自动重派 2 次仍被取消/);
+  assert.match(text, /已退回调度，等待代理结论/, '正常待办条目不受影响');
+});
+
+test('重派后旧式 settleDelegations 不被同 subject 的旧取消轮次收口（审阅 F1 回归）', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:71:delegate:r1', delegatedRecord(71));
+  const readEvent = async () => ({ event: 30001, runs: [{ run: 40001, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: '调度项目资料缺失或不一致' }] });
+  await settleDelegationsByEvents(store, readEvent, () => new Date('2026-12-08T02:00:00Z'),
+    { onCancelled: async () => ({ retry: { result: { event: 30099 } } }) });
+  const record = store.get('console:card:71:delegate:r1');
+  assert.equal(record.status, 'delegated');
+  assert.equal(record.at, '2026-12-08T02:00:00.000Z', '重派后 at 更新为重派时间，旧轮次不再满足 finishedAt >= at');
+  assert.equal(record.firstAt, '2026-12-08T01:00:00Z', '首次退回时间保留');
+  // 旧式收口路径：/v1/state 里同 subject 的旧 cancelled 轮次不得收口重派中的记录
+  const state = { runs: [{ id: 40001, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', events: [{ subject: delegateSubject(71) }] }] };
+  const settled = settleDelegations(store, state);
+  assert.deepEqual(settled, [], '重派中的记录不被旧取消轮次收口');
+  assert.equal(store.get('console:card:71:delegate:r1').status, 'delegated');
+  // 新轮次结束后（finishedAt 晚于重派时间）两条收口路径都能正常收口
+  const doneState = { runs: [{ id: 40099, state: 'done', finishedAt: '2026-12-08T02:30:00Z', events: [{ subject: delegateSubject(71) }] }] };
+  assert.deepEqual(settleDelegations(store, doneState).map(r => r.cardId), [71]);
+});
+
+test('GET /api/delegated-cards 重派后 /v1/state 含同 subject 旧取消轮次也不收口（审阅 F1 回归）', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:72:delegate:r1', delegatedRecord(72));
+  const posted = [];
+  const { hub, server, url } = await apiFixture((req, res, body) => {
+    if (req.url === '/v1/events/30001') return json(res, { event: 30001, runs: [{ run: 40001, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: '调度项目资料缺失或不一致' }] });
+    if (req.url === '/v1/events' && req.method === 'POST') { posted.push(JSON.parse(body)); return json(res, { event: 30099 }); }
+    if (req.url === '/v1/state') return json(res, { runs: [{ id: 40001, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', events: [{ subject: delegateSubject(72) }] }] });
+    return json(res, {}, 404);
+  }, store);
+  try {
+    const body = await (await fetch(`${url}/api/delegated-cards`)).json();
+    assert.equal(posted.length, 1);
+    assert.equal(body.cards.length, 1, '重派后记录仍挂在待代理决策，不被旧式收口覆盖');
+    assert.equal(body.failed?.length || 0, 0);
+    assert.equal(store.get('console:card:72:delegate:r1').status, 'delegated');
+  } finally { await close(server); await close(hub.server); }
 });
