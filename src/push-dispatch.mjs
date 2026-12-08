@@ -122,15 +122,15 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     const names = [sourceName(consoleOrigin, target.consoleName) || '控制台', descriptor.project || '未识别', descriptor.sessionTitle || descriptor.summary || '任务'];
     const detail = chars(descriptor.pushDetail || descriptor.detail || '');
     const values = [...names.map(chars), detail];
-    const limits = [6, 9, 6, 3];
-    const lengths = values.map((part, index) => Math.min(part.length, [1, 3, 3, 2][index]));
-    let remaining = 30 - chars(title).length - 4 - lengths.reduce((sum, length) => sum + length, 0);
-    for (const index of [1, 2, 0, 3]) {
-      const extra = Math.min(remaining, limits[index] - lengths[index], values[index].length - lengths[index]);
-      lengths[index] += extra;
-      remaining -= extra;
-    }
-    for (const index of [2, 0, 1, 3]) {
+    // 2026-12-08 主人定分配口径：标题+正文（含两对【】）满 30 字；任务摘要固定优先（≤12 字、给内容留 4 字底），
+    // 输出内容接在摘要后占满剩余；内容短时剩余回补摘要→项目→控制台（不截断优先），内容仍是最后的填充项。
+    const budget = 30 - chars(title).length - 4;
+    const lengths = [Math.min(values[0].length, 4), Math.min(values[1].length, 8), 0, 0];
+    const reserve = values[3].length ? 4 : 0;
+    lengths[2] = Math.min(values[2].length, 12, Math.max(0, budget - lengths[0] - lengths[1] - reserve));
+    lengths[3] = Math.min(values[3].length, Math.max(0, budget - lengths[0] - lengths[1] - lengths[2]));
+    let remaining = budget - lengths.reduce((sum, length) => sum + length, 0);
+    for (const index of [2, 1, 0]) {
       const extra = Math.min(remaining, values[index].length - lengths[index]);
       lengths[index] += extra;
       remaining -= extra;

@@ -79,6 +79,28 @@ test('长项目名称优先保留可辨认前缀，同时保留任务和回复',
   assert.ok(body.includes('已完'));
 });
 
+test('正文格式（2026-12-08 主人定）：任务摘要固定优先，输出内容接在后面填满30字', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  const descriptor = buildSessionReplyNotification({ id: 's', kind: 'normal', title: '修复推送通知格式与字数分配', project: '/p/demo', messages: [{ role: 'agent', text: '已经按部门分别汇总完成，请查收确认', at: '2026-12-08T00:00:00Z' }] });
+  await dispatcher.dispatch(descriptor);
+  const { title, body } = fake.calls.sends[0].body.message.notification;
+  assert.equal([...title + body].length, 30, '标题+正文满 30 字');
+  // 预算 19 字 = 控制台 3 + 项目 4 + 摘要 8（≤12 且给内容留 4 字底）+ 内容 4，标题+正文满 30。
+  assert.equal(body, '【笔记本】【demo】修复推送通知格式已经按部');
+});
+
+test('正文格式：短摘要时长内容自动占满剩余字数', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')]);
+  const descriptor = buildSessionReplyNotification({ id: 's', kind: 'normal', title: '修复登录', project: '/p/项目A', messages: [{ role: 'agent', text: '已完成测试并准备交付，请确认后合并', at: '2026-12-08T00:00:00Z' }] });
+  await dispatcher.dispatch(descriptor);
+  const { title, body } = fake.calls.sends[0].body.message.notification;
+  assert.equal([...title + body].length, 30, '标题+正文满 30 字');
+  assert.ok(body.includes('修复登录'), '短摘要完整保留');
+  assert.ok(body.endsWith('已完成测试并准备交'), '剩余字数全部给输出内容');
+});
+
 test('偏好过滤矩阵：全局关/本控制台关的设备不收推送，缺省开启', async () => {
   const fake = fakeHuawei();
   const devices = [device('on'), device('masterOff', { master: false }), device('consoleOff', { console: false }), { id: 'noprefs', pushToken: 'push-token-noprefs-xxxx', platform: 'hms', origin: ORIGIN }];
