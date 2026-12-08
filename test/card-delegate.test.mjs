@@ -584,3 +584,42 @@ test('renderAttention 把 failed 退回条目渲染成「退回未跑成」并�
   assert.match(text, /已自动重派 2 次仍被取消/);
   assert.match(text, /已退回调度，等待代理结论/, '正常待办条目不受影响');
 });
+
+test('重派后旧式 settleDelegations 不被同 subject 的旧取消轮次收口（审阅 F1 回归）', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:71:delegate:r1', delegatedRecord(71));
+  const readEvent = async () => ({ event: 30001, runs: [{ run: 40001, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: '调度项目资料缺失或不一致' }] });
+  await settleDelegationsByEvents(store, readEvent, () => new Date('2026-12-08T02:00:00Z'),
+    { onCancelled: async () => ({ retry: { result: { event: 30099 } } }) });
+  const record = store.get('console:card:71:delegate:r1');
+  assert.equal(record.status, 'delegated');
+  assert.equal(record.at, '2026-12-08T02:00:00.000Z', '重派后 at 更新为重派时间，旧轮次不再满足 finishedAt >= at');
+  assert.equal(record.firstAt, '2026-12-08T01:00:00Z', '首次退回时间保留');
+  // 旧式收口路径：/v1/state 里同 subject 的旧 cancelled 轮次不得收口重派中的记录
+  const state = { runs: [{ id: 40001, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', events: [{ subject: delegateSubject(71) }] }] };
+  const settled = settleDelegations(store, state);
+  assert.deepEqual(settled, [], '重派中的记录不被旧取消轮次收口');
+  assert.equal(store.get('console:card:71:delegate:r1').status, 'delegated');
+  // 新轮次结束后（finishedAt 晚于重派时间）两条收口路径都能正常收口
+  const doneState = { runs: [{ id: 40099, state: 'done', finishedAt: '2026-12-08T02:30:00Z', events: [{ subject: delegateSubject(71) }] }] };
+  assert.deepEqual(settleDelegations(store, doneState).map(r => r.cardId), [71]);
+});
+
+test('GET /api/delegated-cards 重派后 /v1/state 含同 subject 旧取消轮次也不收口（审阅 F1 回归）', async () => {
+  const store = createCardDelegateStore();
+  store.set('console:card:72:delegate:r1', delegatedRecord(72));
+  const posted = [];
+  const { hub, server, url } = await apiFixture((req, res, body) => {
+    if (req.url === '/v1/events/30001') return json(res, { event: 30001, runs: [{ run: 40001, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', summary: '调度项目资料缺失或不一致' }] });
+    if (req.url === '/v1/events' && req.method === 'POST') { posted.push(JSON.parse(body)); return json(res, { event: 30099 }); }
+    if (req.url === '/v1/state') return json(res, { runs: [{ id: 40001, state: 'cancelled', finishedAt: '2026-12-08T01:05:00Z', events: [{ subject: delegateSubject(72) }] }] });
+    return json(res, {}, 404);
+  }, store);
+  try {
+    const body = await (await fetch(`${url}/api/delegated-cards`)).json();
+    assert.equal(posted.length, 1);
+    assert.equal(body.cards.length, 1, '重派后记录仍挂在待代理决策，不被旧式收口覆盖');
+    assert.equal(body.failed?.length || 0, 0);
+    assert.equal(store.get('console:card:72:delegate:r1').status, 'delegated');
+  } finally { await close(server); await close(hub.server); }
+});

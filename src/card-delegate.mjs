@@ -179,9 +179,13 @@ export async function settleDelegationsByEvents(store, readEvent, now = () => ne
       try { action = await onCancelled(record, run); }
       catch { continue; }
       if (action?.retry) {
+        // at 同步推进到重派时间：旧式 settleDelegations 按 subject+finishedAt>=at 收口，
+        // 不推进的话同 subject 的旧取消轮次会把刚重派的记录立即收口（审阅 F1）。
         store.set(record.key, {
           ...record,
           status: 'delegated',
+          at: now().toISOString(),
+          firstAt: record.firstAt || record.at,
           retries: (Number(record.retries) || 0) + 1,
           retryOf: eventId,
           result: action.retry.result,
