@@ -370,3 +370,36 @@ test('resolveProjectFromRunCwd 从 hub.db 投影按卡号补 run_id（/v1/state 
   // run_id 在卡上时仍优先直取，不查库。
   assert.equal(resolveProjectFromRunCwd(root, { id: 300, run_id: 32853 }), project);
 });
+
+test('resolveProjectFromRunCwd 源 run 为 claude CLI（command 无 cwd JSON）时经 hub.db runs.rule + rules.json 兜底（卡 302 生产路径）', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'delegate-root-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'delegate-project-'));
+  const runDir = path.join(root, 'worker', 'runs', '33100-1');
+  mkdirSync(runDir, { recursive: true });
+  // claude CLI 派发：command 文件里没有 "cwd" JSON（#735 之前的兜底在此处断）。
+  writeFileSync(path.join(runDir, 'command-1.sh'), `unset AGENT_AUTOLOOP_COMMAND\nexec '/bin/claude' '-p' 'prompt text'\n`);
+  execFileSync('/usr/bin/sqlite3', [path.join(root, 'hub.db'),
+    "create table projections (collection text, data text);",
+    "create table runs (id integer, rule text);",
+    "insert into projections values ('cards', '{\"id\":302,\"run_id\":33100}');",
+    "insert into runs values (33100, 'PR返工');"]);
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify([{ name: 'PR返工', cwd: project }]));
+  assert.equal(resolveProjectFromRunCwd(root, { id: 302 }), project);
+  // rules.json 里规则缺失 / cwd 不是绝对路径 / 目录不存在：维持 null，不猜路径。
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify([{ name: 'PR返工', cwd: 'relative/path' }]));
+  assert.equal(resolveProjectFromRunCwd(root, { id: 302 }), null);
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify([{ name: '别的规则', cwd: project }]));
+  assert.equal(resolveProjectFromRunCwd(root, { id: 302 }), null);
+});
+
+test('resolveProjectFromRunCwd 没有 worker/runs 目录时仍走 hub.db rule 兜底', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'delegate-root-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'delegate-project-'));
+  execFileSync('/usr/bin/sqlite3', [path.join(root, 'hub.db'),
+    "create table projections (collection text, data text);",
+    "create table runs (id integer, rule text);",
+    "insert into projections values ('cards', '{\"id\":303,\"run_id\":33101}');",
+    "insert into runs values (33101, 'PR返工');"]);
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [{ name: 'PR返工', cwd: project }] }));
+  assert.equal(resolveProjectFromRunCwd(root, { id: 303 }), project);
+});

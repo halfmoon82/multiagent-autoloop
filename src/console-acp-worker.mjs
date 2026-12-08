@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isWithin } from './session-permission.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
 import { localConsoleUrl, workerPluginSource } from './console-acp-plugin.mjs';
+import { resolveProjectFromRunCwd } from './card-delegate.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
 import { createRunStore, isTerminal, rootIdentity, currentRootOf } from './dag-run.mjs';
 import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
@@ -196,8 +197,17 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   }
   if (schedulingEvents.length) {
     const projects = schedulingEvents.map(event => { try { return JSON.parse(event.detail).project; } catch { return null; } });
-    if (projects.some(project => typeof project !== 'string' || !path.isAbsolute(project) || project !== projects[0])) throw new Error(`调度项目资料缺失或不一致（${schedulingEvents.map(event => event.subject || event.id).join('、')}）`);
-    cwd = projects[0];
+    // 退回调度事件缺 project 时（如源 run 是 claude CLI 派发，卡片兜底无法从 command 取 cwd）按卡号只读解析，
+    // 与 card-delegate 同一套兜底（hub.db 卡→run→rule→rules.json cwd），解析不到才维持原报错。
+    const stateRoot = turn.contextFile ? path.resolve(path.dirname(turn.contextFile), '..', '..', '..') : null;
+    const resolved = projects.map((project, index) => {
+      if (typeof project === 'string' && path.isAbsolute(project)) return project;
+      const cardId = Number(/^scheduling:card-delegate:([0-9]+)$/.exec(schedulingEvents[index]?.subject || '')?.[1]);
+      if (!stateRoot || !Number.isSafeInteger(cardId) || cardId <= 0) return project;
+      return resolveProjectFromRunCwd(stateRoot, { id: cardId }) ?? project;
+    });
+    if (resolved.some(project => typeof project !== 'string' || !path.isAbsolute(project) || project !== resolved[0])) throw new Error(`调度项目资料缺失或不一致（${schedulingEvents.map(event => event.subject || event.id).join('、')}）`);
+    cwd = resolved[0];
     scheduling = true;
     const subjects = [...new Set(schedulingEvents.map(event => event.subject).filter(Boolean))];
     const match = subjects.length === 1 && /^scheduling:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(subjects[0]);

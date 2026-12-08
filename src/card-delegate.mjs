@@ -47,6 +47,29 @@ function readCardRunIdFromHubDb(root, cardId) {
   return Number.isSafeInteger(runId) && runId > 0 ? runId : null;
 }
 
+// 兜底第二级：源 run 的派发命令不是 node hub-acp-worker（如 claude CLI `-p`）时，
+// command 文件里没有 "cwd" JSON 可取（2026-12-08 实测卡 302/run-33100，#735 因此仍漏这一类）。
+// 改从 hub.db 只读源 run 的 rule，再对运行目录 rules.json 里该规则声明的 cwd。解析失败回 null，绝不猜路径。
+function resolveProjectFromRunRule(root, runId) {
+  if (!root || !Number.isSafeInteger(runId) || runId <= 0) return null;
+  const dbFile = path.join(root, 'hub.db');
+  if (!existsSync(dbFile)) return null;
+  let rule;
+  try {
+    const out = execFileSync('/usr/bin/sqlite3', ['-json', dbFile,
+      `select rule from runs where id=${runId} limit 1`],
+      { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1024 * 1024 }).toString();
+    rule = JSON.parse(out)?.[0]?.rule;
+  } catch { return null; }
+  if (typeof rule !== 'string' || !rule) return null;
+  let rules;
+  try { rules = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8')); } catch { return null; }
+  const list = Array.isArray(rules) ? rules : (Array.isArray(rules?.rules) ? rules.rules : []);
+  const cwd = list.find(item => item && item.name === rule && typeof item.cwd === 'string')?.cwd;
+  if (!cwd || !path.isAbsolute(cwd)) return null;
+  try { return statSync(cwd).isDirectory() ? cwd : null; } catch { return null; }
+}
+
 export function resolveProjectFromRunCwd(root, card) {
   const direct = Number(card?.run_id ?? card?.runId);
   const fromKey = /^run:([1-9][0-9]*):/.exec(String(card?.key ?? ''));
@@ -55,7 +78,7 @@ export function resolveProjectFromRunCwd(root, card) {
   if (!root || !Number.isSafeInteger(runId) || runId <= 0) return null;
   const runsDir = path.join(root, 'worker', 'runs');
   let entries;
-  try { entries = readdirSync(runsDir); } catch { return null; }
+  try { entries = readdirSync(runsDir); } catch { entries = []; }
   const attempts = entries
     .map(name => new RegExp(`^${runId}-(\\d+)$`).exec(name))
     .filter(Boolean)
@@ -77,7 +100,7 @@ export function resolveProjectFromRunCwd(root, card) {
     const project = cut > 0 ? cwd.slice(0, cut) : cwd;
     try { if (statSync(project).isDirectory()) return project; } catch { /* 目录已不在，试下一个 attempt */ }
   }
-  return null;
+  return resolveProjectFromRunRule(root, runId);
 }
 
 export function createCardDelegateStore({ file = null } = {}) {
