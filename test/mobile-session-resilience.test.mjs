@@ -109,3 +109,20 @@ test('自动重试：cancel 后不再触发回调', () => {
   timers.forEach(fn => fn());
   assert.equal(fired, 0);
 });
+
+test('横幅时间用本地时区格式化（审阅 P1-1：UTC 截串差 8 小时）', async () => {
+  const { formatCacheTime } = await import('../mobile/app/www/pages/sessions.mjs');
+  // POSIX 下运行时切 TZ 生效：东八区里 UTC 2026-12-09T00:30 必须显示 08:30；截 ISO 串的实现会得到 00:30。
+  const prev = process.env.TZ;
+  process.env.TZ = 'Asia/Shanghai';
+  try {
+    assert.equal(formatCacheTime('2026-12-09T00:30:00.000Z'), '08:30');
+  } finally { if (prev === undefined) delete process.env.TZ; else process.env.TZ = prev; }
+});
+
+test('横幅时间：无效日期返回空串，由调用方退回「显示上次的列表」', async () => {
+  const { formatCacheTime } = await import('../mobile/app/www/pages/sessions.mjs');
+  assert.equal(formatCacheTime('不是日期'), '');
+  assert.equal(formatCacheTime(''), '');
+  assert.equal(formatCacheTime(undefined), '');
+});

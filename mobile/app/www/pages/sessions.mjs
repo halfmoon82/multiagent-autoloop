@@ -72,6 +72,14 @@ export function clearSessionsCaches(storage) {
   } catch { /* 存储不可用时无可清 */ }
 }
 
+// 横幅时间用本地时区格式化：缓存 at 是 toISOString（UTC），直接截串在东八区会差 8 小时（审阅 P1-1）。
+// 无效日期返回空串，调用方退回「显示上次的列表」。
+export function formatCacheTime(at) {
+  const parsed = new Date(at);
+  if (Number.isNaN(parsed.getTime())) return '';
+  return `${String(parsed.getHours()).padStart(2, '0')}:${String(parsed.getMinutes()).padStart(2, '0')}`;
+}
+
 // 失败退避重试：3s 起步翻倍、封顶 30s；pending 期间不重复排期；成功复位。
 export function createLoadRetry({ setTimeoutFn = (fn, ms) => setTimeout(fn, ms), clearTimeoutFn = timer => clearTimeout(timer), baseMs = 3000, maxMs = 30000 } = {}) {
   let attempts = 0;
@@ -2229,7 +2237,7 @@ export function mount(ctx) {
       if (result.snapshot.sessions === null && lastGood) {
         state.snapshot = { ...lastGood.snapshot, sessionsError: result.snapshot.sessionsError };
         applyFilters();
-        const at = String(lastGood.at || '').slice(11, 16);
+        const at = formatCacheTime(lastGood.at);
         showConnBanner(`连接中断${at ? `，显示的是 ${at} 的列表` : '，显示上次的列表'}，会自动重试…`);
         scheduleLoadRetry();
         return;
