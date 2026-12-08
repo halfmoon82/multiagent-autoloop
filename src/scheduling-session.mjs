@@ -1694,8 +1694,10 @@ ${manifest}`;
       }
       const input = mergeCall(record?.knownCalls?.get(params?.toolCall?.toolCallId), params?.toolCall);
       const command = (input?.rawInput ?? input?.input)?.command;
+      // 2026-12-08 主人定「拉齐」：ACP 完全访问与原生 nativeGuard 口径一致——矩阵判 ask 一律自动放行，
+      // 不再只限 other 类；唯一保留的防御：伪装成 other 请求夹带的命令仍出卡；硬拒绝（无 allowOptionId）不变。
       if (record?.use === 'acp' && record.fullAccess?.supported && record.fullAccess.enabled
-        && decision.toolKind === 'other' && decision.ask && decision.allowOptionId && !command) {
+        && decision.ask && decision.allowOptionId && !(decision.toolKind === 'other' && command)) {
         decision = { ...decision, allow: true, ask: false, optionId: decision.allowOptionId, reason: `完全访问放行（原卡：${decision.reason}）` };
       }
       if (record?.workerReceiptRepair) decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '回执修复不允许调用工具' };
