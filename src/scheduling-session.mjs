@@ -905,8 +905,8 @@ export class SchedulingSessionManager {
       const nativeMeta = nativeGuard && use === 'claude' ? { _meta: { claudeCode: { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } } } : {};
       if (workerResume) {
         if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
-        await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers, ...nativeMeta });
-        session = { sessionId: workerResume };
+        const loaded = await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers, ...nativeMeta });
+        session = { ...loaded, sessionId: workerResume };
       } else session = await connection.agent.request(methods.agent.session.new, {
         cwd: sessionCwd,
         mcpServers,
@@ -923,7 +923,7 @@ export class SchedulingSessionManager {
         if (trusted?.trusted !== true) throw new Error('Codex 许可桥未能核验，未发送提示词');
       }
       if (use === 'acp' && launch?.model) {
-        await this.#verifyAcpModel(record, session);
+        await this.#verifyAcpModel(record, session, Boolean(workerResume));
       }
       // 设计会话：首个 prompt 前完成沙箱/协作模式核验，任一失败即创建失败，不降级。
       // 未放行：read-only + 原生 Plan Mode（只做规划）；已放行（主人确认计划）：workspace-write + 默认协作模式（AGENTS.md §10 落盘登记）。
@@ -967,7 +967,7 @@ export class SchedulingSessionManager {
       record.status = 'error';
       record.error = safeMessage(error);
       await this.#destroyRecord(record);
-      const openLabel = { normal: '开启普通会话失败', scheduling: '开启调度会话失败', design: '开启会话失败（设计会话，已按只读 + Plan Mode 要求关闭）' }[sessionKind] || '开启会话失败';
+      const openLabel = workerLaunch ? '启动中台执行任务失败' : { normal: '开启普通会话失败', scheduling: '开启调度会话失败', design: '开启会话失败（设计会话，已按只读 + Plan Mode 要求关闭）' }[sessionKind] || '开启会话失败';
       throw new SchedulingSessionError(`${openLabel}：${record.error}`, { status: 502 });
     } finally {
       workerSignal?.removeEventListener('abort', abortStartup);
@@ -1615,12 +1615,12 @@ ${manifest}`;
     return reports.length > 0;
   }
 
-  async #verifyAcpModel(record, metadata = {}) {
+  async #verifyAcpModel(record, metadata = {}, resumed = false) {
     if (record.antigravity) {
       const { model, thoughtLevel } = antigravityModelConfig(record.model);
       const options = Array.isArray(metadata.configOptions) ? metadata.configOptions : [];
       const modelOption = options.find(item => item.id === 'model' || item.category === 'model');
-      const modelOptionId = modelOption?.id || (record.antigravityModelVerified ? 'model' : null);
+      const modelOptionId = modelOption?.id || (record.antigravityModelVerified || resumed ? 'model' : null);
       if (!modelOptionId || (modelOption && !modelOption.options?.some(item => item.value === model))) throw new SchedulingSessionError('Antigravity ACP 未公布所选基础模型，未发送提示词', { status: 502 });
       const selectedModel = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: modelOptionId, value: model });
       const selectedModelValue = selectedModel?.configOptions?.find(item => item.id === modelOptionId)?.currentValue;
@@ -1628,7 +1628,7 @@ ${manifest}`;
       let selected = selectedModel;
       if (thoughtLevel) {
         const thoughtOption = options.find(item => item.id === 'thought_level' || item.category === 'thought_level');
-        const thoughtOptionId = thoughtOption?.id || (record.antigravityModelVerified ? 'thought_level' : null);
+        const thoughtOptionId = thoughtOption?.id || (record.antigravityModelVerified || resumed ? 'thought_level' : null);
         if (!thoughtOptionId || (thoughtOption && !thoughtOption.options?.some(item => item.value === thoughtLevel))) throw new SchedulingSessionError('Antigravity ACP 未公布所选思考档位，未发送提示词', { status: 502 });
         selected = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId: thoughtOptionId, value: thoughtLevel });
         const selectedThought = selected?.configOptions?.find(item => item.id === thoughtOptionId)?.currentValue;
