@@ -899,7 +899,7 @@ test('long task intent survives creation, later replies, archive and continuatio
       },
     });
     assert.deepEqual(await dispatcher.dispatch(descriptor), ['device']);
-    assert.match(sent[0].body, /修复手机通知/);
+    assert.match(sent[0].body, /修复手机通/, '任务摘要可辨认（2026-12-08 分配口径：项目占 8 字后摘要保 5 字、内容保 4 字）');
     assert.doesNotMatch(sent[0].body, /请先|登录/);
     assert.ok([...sent[0].title + sent[0].body].length <= 30);
   } finally { await resumed.close(continued.id); }
