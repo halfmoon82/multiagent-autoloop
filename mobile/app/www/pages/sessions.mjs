@@ -28,6 +28,69 @@ export const STEER_QUEUED_HINT = '当前平台暂不支持运行中引导，这�
 
 export { loadViewModel };
 
+// ---- 列表韧性（2026-12-09 主人：隧道抖动时 App 会话列表消失，要能自动恢复）----
+// 两件事：①最近一次成功快照存 localStorage，冷启动/读取失败先显示旧列表（附横幅如实标注），
+// 不整表变错误空态；②失败按 3s→30s 退避自动重试，成功复位。纯逻辑导出，Node 边界测试守门。
+export const SESSIONS_CACHE_PREFIX = 'autoloop:sessions-cache:v1:';
+export const sessionsCacheKey = origin => `${SESSIONS_CACHE_PREFIX}${String(origin || '')}`;
+
+export function readSessionsCache(storage, origin) {
+  try {
+    const raw = storage?.getItem?.(sessionsCacheKey(origin));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed?.snapshot?.sessions)) return null;
+    return { at: typeof parsed.at === 'string' ? parsed.at : '', snapshot: parsed.snapshot };
+  } catch { return null; }
+}
+
+// 只缓存摘要快照（sessions/archives 摘要数组很小）；失败态（sessions=null）绝不写入，避免旧缓存被空态覆盖。
+export function writeSessionsCache(storage, origin, snapshot, now = () => new Date()) {
+  if (typeof storage?.setItem !== 'function' || !Array.isArray(snapshot?.sessions)) return false;
+  try {
+    storage.setItem(sessionsCacheKey(origin), JSON.stringify({
+      at: now().toISOString(),
+      snapshot: {
+        sessions: snapshot.sessions,
+        archives: Array.isArray(snapshot.archives) ? snapshot.archives : [],
+        currentId: snapshot.currentId || null,
+      },
+    }));
+    return true;
+  } catch { return false; } // 隐私模式/配额：缓存只是加速与兜底，写不进不影响主流程
+}
+
+// 解除绑定/退出登录时清空全部控制台的会话缓存（标题属于设备授权期数据，授权失效即清）。
+export function clearSessionsCaches(storage) {
+  try {
+    const keys = [];
+    for (let i = 0; i < (storage?.length || 0); i += 1) {
+      const key = storage.key(i);
+      if (key && key.startsWith(SESSIONS_CACHE_PREFIX)) keys.push(key);
+    }
+    keys.forEach(key => storage.removeItem(key));
+  } catch { /* 存储不可用时无可清 */ }
+}
+
+// 失败退避重试：3s 起步翻倍、封顶 30s；pending 期间不重复排期；成功复位。
+export function createLoadRetry({ setTimeoutFn = (fn, ms) => setTimeout(fn, ms), clearTimeoutFn = timer => clearTimeout(timer), baseMs = 3000, maxMs = 30000 } = {}) {
+  let attempts = 0;
+  let timer = null;
+  return {
+    failure(retry) {
+      if (timer) return null;
+      const delay = Math.min(maxMs, baseMs * (2 ** attempts));
+      attempts += 1;
+      timer = setTimeoutFn(() => { timer = null; retry(); }, delay);
+      return delay;
+    },
+    success() { attempts = 0; if (timer) { clearTimeoutFn(timer); timer = null; } },
+    cancel() { if (timer) { clearTimeoutFn(timer); timer = null; } },
+    pending: () => timer !== null,
+    attempts: () => attempts,
+  };
+}
+
 // ---- 新建项目（app-project-create）：纯逻辑，便于脱离 DOM 测试 ----
 // 名称口径与服务端 src/project-create.mjs 的 isProjectName 一致（kebab-case，≤100）。
 export const PROJECT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -403,6 +466,19 @@ export function mount(ctx) {
   let reader = null;
   let write = null;
   let reload = () => {};
+  // 列表韧性：最近一次读取成功的快照（含冷启动时从本地缓存水合的），读取失败时顶上去显示；
+  // 失败按退避自动重试，成功复位。connBanner 只清自己挂的横幅，不动其他流程的提示。
+  let lastGood = null;
+  let connBanner = false;
+  const loadRetry = createLoadRetry();
+  const cacheStorage = (() => { try { return window.localStorage; } catch { return null; } })();
+  const showConnBanner = text => { connBanner = true; showBanner(text); };
+  const clearConnBanner = () => { if (connBanner) { connBanner = false; showBanner(''); } };
+  const scheduleLoadRetry = () => loadRetry.failure(() => {
+    // 与自动刷新同一 guard：左滑/手势进行中不整表重建，顺延到下一拍。
+    if (state.view === 'list' && typeof listInteractionBusy === 'function' && listInteractionBusy()) { scheduleLoadRetry(); return; }
+    void load({ quiet: true });
+  });
   let pendingOpener = null;
 
   const state = {
@@ -2134,13 +2210,51 @@ export function mount(ctx) {
       // 首屏三路读取同时发出（此前 projects → state → sessions/archives 串行，慢隧道下往返叠加）。
       // 会话列表只等 reader.load 就先渲染；projects/state 是旁路数据，到了再补，
       // 其中一路挂到超时也不拖住列表（审阅 P3-4：原先 Promise.all 让列表陪着等满 8s）。
+      // 冷启动水合：还没有任何快照时先展示本地缓存的上次列表，隧道抖动期不再面对空白页。
+      if (!state.snapshot && !lastGood) {
+        const cached = readSessionsCache(cacheStorage, ctx.client.origin);
+        if (cached) {
+          lastGood = cached;
+          state.snapshot = cached.snapshot;
+          state.rawArchives = [];
+          applyFilters();
+          showConnBanner('正在连接控制台，先显示上次的列表…');
+        }
+      }
       const projectsP = ctx.client.api('projects').catch(() => null);
       const stateP = ctx.client.api('state').catch(() => null);
       const result = await reader.load({ kind: state.kind, query: state.query });
+      // 活跃会话读取失败（sessions=null）但有最近成功数据：保留旧列表 + 如实横幅 + 自动重试，
+      // 不整表变错误空态（不伪装成「暂无会话」，也不让列表凭空消失）。
+      if (result.snapshot.sessions === null && lastGood) {
+        state.snapshot = { ...lastGood.snapshot, sessionsError: result.snapshot.sessionsError };
+        applyFilters();
+        const at = String(lastGood.at || '').slice(11, 16);
+        showConnBanner(`连接中断${at ? `，显示的是 ${at} 的列表` : '，显示上次的列表'}，会自动重试…`);
+        scheduleLoadRetry();
+        return;
+      }
+      // 无缓存可顶：按视图模型既有口径显示读取失败空态（不伪装成暂无会话），同样自动重试。
+      if (result.snapshot.sessions === null) {
+        state.lastResult = result;
+        state.snapshot = result.snapshot;
+        state.list = result.list;
+        state.rawArchives = result.rawArchives;
+        applyFilters();
+        showConnBanner(`读取失败${result.snapshot.sessionsError ? `：${result.snapshot.sessionsError}` : ''}，会自动重试…`);
+        scheduleLoadRetry();
+        return;
+      }
       state.lastResult = result;
       state.snapshot = result.snapshot;
       state.list = result.list;
       state.rawArchives = result.rawArchives;
+      if (Array.isArray(result.snapshot.sessions)) {
+        lastGood = { at: new Date().toISOString(), snapshot: result.snapshot };
+        writeSessionsCache(cacheStorage, ctx.client.origin, result.snapshot);
+        loadRetry.success();
+        clearConnBanner();
+      }
       applyFilters();
       if (!quiet) showBanner('');
 
@@ -2159,7 +2273,12 @@ export function mount(ctx) {
       if (!quiet && typeof pendingOpener === 'function') void pendingOpener();
       ctx.hooks?.notify?.refresh?.();
     } catch (error) {
-      if (!quiet) showBanner(`读取失败：${error?.message || error}（点「重试」再试）`);
+      if (lastGood) {
+        state.snapshot = { ...lastGood.snapshot, sessionsError: String(error?.message || error || '读取失败') };
+        applyFilters();
+      }
+      showConnBanner(`读取失败：${error?.message || error}，会自动重试…`);
+      scheduleLoadRetry();
     }
   }
   reload = load;
