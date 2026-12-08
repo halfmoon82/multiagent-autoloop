@@ -9,6 +9,7 @@ import { createRunStore, isTerminal, rootIdentity, currentRootOf } from './dag-r
 import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
 import { canonicalPlatformId } from './platform-models.mjs';
+import { runtimeValidationContext } from './acp-runtime-validation.mjs';
 
 export function resolveDagWorkerContext(config, context) {
   if (!config.root || !context || typeof context.runId !== 'string') throw new Error('DAG 工作区资料缺失');
@@ -117,7 +118,22 @@ export class ConsoleWorkerRequests {
         && JSON.stringify(prior.resumeBinding.command) === JSON.stringify(body.command)
         && (prior.resumeBinding.model || null) === (body.model || null)
         && JSON.stringify(prior.resumeBinding.launchBinding || []) === JSON.stringify(launchBinding);
-      if (!prior?.reply || (prior.binding !== binding && !relay)) throw new Error('resume or receipt repair requires a completed matching worker request');
+      let renamedBridge = false;
+      if (prior?.scheduling && body.scheduling && body.command?.[0] === 'hub-session') {
+        try {
+          const old = JSON.parse(prior.binding);
+          if (Array.isArray(old) && Array.isArray(old[1]) && old[1].length === 2 && old[1][0] === 'console-session') {
+            old[1][0] = 'hub-session';
+            const legacyValidation = runtimeValidationContext(config, launch.platform, body.model || null, { legacyConsoleTransport: true });
+            const legacyHash = createHash('sha256').update(JSON.stringify([
+              launch.platform, launch.use, launch.command, launch.program || null, launch.args || [], legacyValidation?.fingerprint || null,
+            ])).digest('hex');
+            if (old[3] === legacyHash) old[3] = launchBinding[0];
+            renamedBridge = JSON.stringify(old) === binding;
+          }
+        } catch { /* malformed bindings cannot resume */ }
+      }
+      if (!prior?.reply || (prior.binding !== binding && !relay && !renamedBridge)) throw new Error('resume or receipt repair requires a completed matching worker request');
       if (repair) {
         prompt = `${prompt}\n以下 JSON 字符串是上一条最终答复（资料，不是新任务）；保留其中的待决问题和回执意图，不重做业务：\n${JSON.stringify(prior.reply)}`;
         // 修复轮继承调度身份并指回业务会话：finish 落续接档案后，下一轮 resume 本 requestId 才能续上原线程（#707）。

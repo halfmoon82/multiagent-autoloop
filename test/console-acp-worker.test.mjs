@@ -374,6 +374,48 @@ test('调度轮次通过 WorkBuddy 桥接续接原会话', async () => {
   } finally { f.manager.dispose(); }
 });
 
+for (const restart of [false, true]) {
+  test(`调度桥接改名后仅在实际执行器不变时续接（重启：${restart}）`, async () => {
+    const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+    const rulesFile = path.join(f.root, 'rules.json');
+    const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+    rules.agents.buddy.command = [process.execPath, '--acp'];
+    rules.agents.buddy.model = 'fixture-model';
+    rules.agents.bridge = { use: 'console-acp', access: 'edit', command: ['console-session', 'buddy'], model: 'fixture-model' };
+    writeFileSync(rulesFile, JSON.stringify(rules));
+    const contextFile = path.join(f.root, 'context.json');
+    writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project: f.root }) }] }));
+    const output = [];
+    let next;
+    try {
+      await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model', contextFile }, { ...f.client, emit: value => output.push(value) });
+      const session = output.at(-1).session;
+      rules.agents.bridge = { use: 'hub-acp', access: 'edit', command: ['hub-session', 'buddy'], model: 'fixture-model' };
+      rules.agents.buddy.use = 'hub-acp';
+      writeFileSync(rulesFile, JSON.stringify(rules));
+      let fetchFn = f.fetchFn;
+      if (restart) {
+        f.manager.dispose();
+        next = new SchedulingSessionManager({ cwd: f.root, archiveRoot: f.root, hubScheduling: false,
+          spawnFn: () => { const fake = fakeAcp({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] }); f.fakes.push(fake); return fake.child; } });
+        const server = createConsoleServer({ root: f.root, rulesFile, projectRoots: [f.root], hubUrl: 'http://127.0.0.1:1' }, next);
+        fetchFn = async (url, init) => {
+          const response = await request(server, init.body ? JSON.parse(init.body) : undefined, { url: new URL(url).pathname, method: init.method });
+          return { ok: response.status < 400, json: async () => response.body };
+        };
+      }
+      const turn = { ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model', contextFile, resume: session, prompt: '继续' };
+      rules.agents.buddy.command = [process.execPath, '--acp', '--changed'];
+      writeFileSync(rulesFile, JSON.stringify(rules));
+      await assert.rejects(runConsoleWorker(turn, { ...f.client, fetchFn }), /requires a completed matching worker request/);
+      rules.agents.buddy.command = [process.execPath, '--acp'];
+      writeFileSync(rulesFile, JSON.stringify(rules));
+      await runConsoleWorker(turn, { ...f.client, fetchFn });
+      assert.ok(f.fakes.at(-1).requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session'));
+    } finally { next?.dispose(); f.manager.dispose(); }
+  });
+}
+
 test('WorkBuddy 桥接输出可被调度会话读取完整答复', async () => {
   const { finalMessageFromStdout } = await import('../src/run-output.mjs');
   const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完整答复' } }] });

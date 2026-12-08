@@ -33,12 +33,13 @@ function commandIdentity(command) {
 }
 
 // Only server-side registered launches construct this binding; HTTP payloads never supply it.
-export function runtimeValidationContext(config, platformId, requestedModel) {
+export function runtimeValidationContext(config, platformId, requestedModel, { legacyConsoleTransport = false } = {}) {
   if (!config.root || !requestedModel) return null;
   const platform = platformId.replace(/-tier-(light|standard|heavy)$/, '');
   const agents = read(config.rulesFile)?.agents || {};
   if (!['console-acp', 'hub-acp'].includes(agents[platformId]?.use)) return null;
-  const family = Object.entries(agents).filter(([id]) => id === platform || ['light', 'standard', 'heavy'].some(tier => id === `${platform}-tier-${tier}`)).sort(([a], [b]) => a.localeCompare(b));
+  const family = Object.entries(agents).filter(([id]) => id === platform || ['light', 'standard', 'heavy'].some(tier => id === `${platform}-tier-${tier}`)).sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, agent]) => [id, legacyConsoleTransport && agent.use === 'hub-acp' ? { ...agent, use: 'console-acp' } : agent]);
   const registrationDigest = digest(JSON.stringify(family));
   const executableDigest = digest(JSON.stringify(family.map(([, agent]) => commandIdentity(agent.command))));
   const agent = agents[platformId];
