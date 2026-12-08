@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -342,4 +343,30 @@ test('resolveProjectFromRunCwd 取最高 attempt 且拒绝相对路径与不存�
   assert.equal(resolveProjectFromRunCwd(root, { run_id: 778 }), null);
   assert.equal(resolveProjectFromRunCwd(root, {}), null);
   assert.equal(resolveProjectFromRunCwd(null, { run_id: 777 }), null);
+  // 内核代建的失败提醒卡（key=run:<id>:failing）不带 run_id，从 key 兜底（2026-12-07 卡 279 空转事故）
+  assert.equal(resolveProjectFromRunCwd(root, { key: 'run:777:failing' }), project);
+  assert.equal(resolveProjectFromRunCwd(root, { key: 'run:0:failing' }), null);
+  assert.equal(resolveProjectFromRunCwd(root, { key: 'run:abc:failing' }), null);
+  assert.equal(resolveProjectFromRunCwd(root, { key: 'run:777:failing', run_id: 778 }), null);
+});
+
+test('resolveProjectFromRunCwd 从 hub.db 投影按卡号补 run_id（/v1/state 卡片不带 run_id/key 的生产路径）', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'delegate-root-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'delegate-project-'));
+  const runDir = path.join(root, 'worker', 'runs', '32853-1');
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(path.join(runDir, 'command-1.sh'), `exec node worker.mjs '{"cwd":"${project}"}'\n`);
+  // 模拟 hub 投影：卡 299 只有 id + run_id（控制台 /v1/state 的 cardView 产物不含这两个字段之外的线索）。
+  execFileSync('/usr/bin/sqlite3', [path.join(root, 'hub.db'),
+    "create table projections (collection text, data text);",
+    "insert into projections values ('cards', '{\"id\":299,\"run_id\":32853}');",
+    "insert into projections values ('cards', '{\"id\":300,\"run_id\":null}');"]);
+  // 生产路径：卡片只有 id（cardView 输出），run_id/key 均缺 → hub.db 兜底命中。
+  assert.equal(resolveProjectFromRunCwd(root, { id: 299 }), project);
+  // run_id 为 null 的卡：兜底拿不到编号，维持 null。
+  assert.equal(resolveProjectFromRunCwd(root, { id: 300 }), null);
+  // 库里没这张卡：维持 null。
+  assert.equal(resolveProjectFromRunCwd(root, { id: 301 }), null);
+  // run_id 在卡上时仍优先直取，不查库。
+  assert.equal(resolveProjectFromRunCwd(root, { id: 300, run_id: 32853 }), project);
 });
