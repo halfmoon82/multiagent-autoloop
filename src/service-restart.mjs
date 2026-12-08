@@ -24,6 +24,8 @@ export class RestartError extends Error {
 }
 
 export const restartDir = root => path.join(root, 'service-restart');
+// 执行者（launchd 一次性任务）stdout/stderr 日志位置：必须在系统盘，不能随运行目录上外置卷。
+export const executorLogFile = (operationId, tmpdir = os.tmpdir()) => path.join(tmpdir, `autoloop-restart-${operationId}.log`);
 const lockDir = root => path.join(restartDir(root), 'active');
 const recordFile = (root, id) => path.join(restartDir(root), `${id}.json`);
 const pointerFile = (root, requestId) => path.join(restartDir(root), `request-${createHash('sha256').update(requestId).digest('hex')}.json`);
@@ -215,7 +217,11 @@ export function judgeSessions(list) {
 
 // —— 系统适配 ——
 const run = (exec, file, args, timeout = 10000) => new Promise((resolve, reject) => {
-  exec(file, args, { timeout, maxBuffer: 1 << 20 }, (error, stdout) => error ? reject(new Error(`${path.basename(file)} 退出异常`)) : resolve(String(stdout)));
+  exec(file, args, { timeout, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
+    if (!error) return resolve(String(stdout));
+    const detail = String(stderr ?? '').trim();
+    reject(new Error(`${path.basename(file)} 退出异常${detail ? `：${detail.slice(0, 200)}` : ''}`));
+  });
 });
 const loopbackPort = url => {
   const parsed = new URL(url);
@@ -224,7 +230,7 @@ const loopbackPort = url => {
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-export function createSystemAdapter({ root, config, consolePort, platform = process.platform, exec = execFile, uid = os.userInfo().uid, home = os.homedir(), readSessions, fetchImpl = fetch, verifyTimeoutMs = 60000 }) {
+export function createSystemAdapter({ root, config, consolePort, platform = process.platform, exec = execFile, uid = os.userInfo().uid, home = os.homedir(), tmpdir = os.tmpdir(), readSessions, fetchImpl = fetch, verifyTimeoutMs = 60000 }) {
   if (!['darwin', 'linux'].includes(platform)) return null;
   const kind = platform === 'darwin' ? 'launchd' : 'systemd';
   const ports = { console: Number(consolePort) || null, hub: loopbackPort(config.hubUrl) };
@@ -309,23 +315,43 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     return { ok: false, reason: blocker.reason, items: blocker.items || [] };
   }
   const label = record => `com.agent-autoloop.restart.${record.operationId.slice(0, 8)}`;
+  // 交接暂存必须避开运行目录：运行目录可能位于 noowners 外置卷，launchd 拒绝从这种卷 bootstrap（error 5），
+  // stdout 指向这种卷也会让执行者以 EX_CONFIG(78) 秒退且不生成日志（2026-12-07/08 三次同因失败实证）。
+  // plist 一律暂存 ~/Library/LaunchAgents，执行者日志一律落系统临时目录；两处都可由参数注入供测试隔离。
+  const executorPlist = record => path.join(home, 'Library', 'LaunchAgents', `${label(record)}.plist`);
   async function handoff(record, { waitMs = 20000 } = {}) {
     const env = { AGENT_AUTOLOOP_HOME: root, AUTOLOOP_CONSOLE_PORT: String(ports.console || '') };
     const argv = [process.execPath, EXECUTOR_SCRIPT, 'execute', '--operation', record.operationId];
+    // 执行者没启动或没认领时的统一收口：立刻落真实原因并释放锁，不留「交接中」假象等遗留锁超时（2026-12-07/08 三次失败实证）。
+    const failHandoff = async reason => {
+      await updateRecord(root, record.operationId, { phase: 'failed', stage: 'handoff', reason: clip(reason), finishedAt: new Date().toISOString() });
+      await rm(lockDir(root), { recursive: true, force: true });
+    };
     if (kind === 'launchd') {
       const xml = value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      const log = path.join(restartDir(root), `${record.operationId}.log`);
-      const plist = path.join(restartDir(root), `${label(record)}.plist`);
+      const log = executorLogFile(record.operationId, tmpdir);
+      const plist = executorPlist(record);
+      await mkdir(path.dirname(plist), { recursive: true });
       await writeFile(plist, `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>${xml(label(record))}</string><key>ProgramArguments</key><array>${argv.map(item => `<string>${xml(item)}</string>`).join('')}</array><key>EnvironmentVariables</key><dict>${Object.entries(env).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join('')}</dict><key>RunAtLoad</key><true/><key>KeepAlive</key><false/><key>AbandonProcessGroup</key><true/><key>StandardOutPath</key><string>${xml(log)}</string><key>StandardErrorPath</key><string>${xml(log)}</string></dict></plist>\n`, { mode: 0o600 });
-      await run(exec, 'launchctl', ['bootstrap', `gui/${uid}`, plist]);
+      await run(exec, 'launchctl', ['bootstrap', `gui/${uid}`, plist]).catch(async error => { await failHandoff(`独立执行者启动失败，服务未停止：${error.message}`); throw error; });
     } else {
-      await run(exec, 'systemd-run', ['--user', '--collect', `--unit=agent-autoloop-restart-${record.operationId.slice(0, 8)}`, ...Object.entries(env).map(([k, v]) => `--setenv=${k}=${v}`), ...argv]);
+      await run(exec, 'systemd-run', ['--user', '--collect', `--unit=agent-autoloop-restart-${record.operationId.slice(0, 8)}`, ...Object.entries(env).map(([k, v]) => `--setenv=${k}=${v}`), ...argv]).catch(async error => { await failHandoff(`独立执行者启动失败，服务未停止：${error.message}`); throw error; });
     }
-    // 只有执行者认领并写回阶段后才算受理；超时交给遗留锁识别，不在这里重试第二个执行者。
+    // 只有执行者认领并写回阶段后才算受理；超时按遗留锁同口径抢占认领位后立刻落失败（迟到的执行者会因记录已终结直接退出），不重试第二个执行者。
     for (const deadline = Date.now() + waitMs; Date.now() < deadline; await sleep(250)) {
       const current = await readRecord(root, record.operationId);
       if (current && current.phase !== 'handoff') return current;
     }
+    try { await writeFile(path.join(lockDir(root), 'claim.json'), JSON.stringify({ expired: true }), { flag: 'wx' }); }
+    catch (error) {
+      // EEXIST：执行者刚好认领或已被遗留锁处理，以盘上记录为准；ENOENT：锁已不在，操作已有归宿。
+      if (error.code === 'EEXIST' || error.code === 'ENOENT') return readRecord(root, record.operationId);
+      throw error;
+    }
+    const diag = kind === 'launchd'
+      ? await run(exec, 'launchctl', ['print', `gui/${uid}/${label(record)}`], 5000).then(out => `（执行者任务：${out.trim().split('\n').slice(0, 3).join('；') || '无输出'}）`, error => `（执行者任务查询失败：${error.message}）`)
+      : '';
+    await failHandoff(`独立执行者未在时限内接管，服务未停止${diag}`);
     throw new RestartError(504, '独立执行者未在时限内确认接管');
   }
   async function escapeEvidence(record) {
@@ -361,6 +387,8 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
   }
   async function cleanup(record) {
     if (kind !== 'launchd') return;
+    await rm(executorPlist(record), { force: true });
+    // 旧版把执行者 plist 暂存在运行目录，一并清掉，避免升级前的遗留文件永远残留。
     await rm(path.join(restartDir(root), `${label(record)}.plist`), { force: true });
     // 最后一步：卸载执行者自己的一次性任务（只会结束本执行者，结果已落盘）。
     await run(exec, 'launchctl', ['bootout', `gui/${uid}/${label(record)}`]).catch(() => {});

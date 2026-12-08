@@ -1,6 +1,6 @@
 // 管理后台「服务重启」：两个独立入口，各自确认；受理后按操作编号/请求编号读回进度，断连有界退避重连。
 // 浏览器只发固定目标与请求编号，不持有密钥、不接触系统服务；文本一律 textContent。
-const RESCUE = target => `终端救援：在控制台安装目录执行 node scripts/service-restart.mjs restart --target ${target}（需 AGENT_AUTOLOOP_HOME）；日志在运行目录 service-restart/<操作编号>.log。`;
+const RESCUE = target => `终端救援：在控制台安装目录执行 node scripts/service-restart.mjs restart --target ${target}（需 AGENT_AUTOLOOP_HOME）；执行日志在系统临时目录，文件名 autoloop-restart-<操作编号>.log。`;
 export const RESTART_COPY = Object.freeze({
   console: { title: '确认重启控制台？', body: '网页和本机会话将短暂断连。Hub 和 worker 不会因此重启。有进行中的工作或安全状态无法确认时，将阻止重启。', confirm: '确认重启控制台', name: '控制台' },
   hub: { title: '确认重启 Hub 中台？', body: '中台连接将短暂中断，控制台不会重启；与 Hub 同进程的 worker 会一起重启。有进行中的工作，或 Hub 下还有无法确认的进程时，将阻止重启。', confirm: '确认重启 Hub', name: 'Hub 中台' },
