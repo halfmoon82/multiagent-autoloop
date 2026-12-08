@@ -27,9 +27,12 @@ export function delegateSubject(originId) {
 }
 
 // 卡片缺 project 时的兜底：从源 run 的派发命令里取 cwd（DAG run 的 cwd 是 worktree，收拢到项目根）。
+// run 编号先看卡片 run_id/runId；内核代建的「连续没跑成」提醒卡（key=run:<id>:failing）不带 run_id，从 key 解析。
 // 只读 worker/runs 目录，解析失败一律回 null（维持原报错路径），绝不猜路径。
 export function resolveProjectFromRunCwd(root, card) {
-  const runId = Number(card?.run_id ?? card?.runId);
+  const direct = Number(card?.run_id ?? card?.runId);
+  const fromKey = /^run:([1-9][0-9]*):/.exec(String(card?.key ?? ''));
+  const runId = Number.isSafeInteger(direct) && direct > 0 ? direct : Number(fromKey?.[1]);
   if (!root || !Number.isSafeInteger(runId) || runId <= 0) return null;
   const runsDir = path.join(root, 'worker', 'runs');
   let entries;
