@@ -1472,7 +1472,7 @@ ${manifest}`;
   }
 
   // design:decision-writeback 点卡选定：记录所选、选择人、时间并回写设计会话；选后不可再改。
-  async pickDecision(id, decisionId, option, { by = '主人', source = 'web' } = {}) {
+  async pickDecision(id, decisionId, option, { by = '主人', source = 'web', other = false } = {}) {
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('会话不存在（已关闭的会话请先在已归档列表继续）', { status: 404 });
     if ((record.kind || 'scheduling') !== 'design' || !record.decisions) throw new SchedulingSessionError('只有设计会话有产品决策卡', { status: 400 });
@@ -1480,10 +1480,17 @@ ${manifest}`;
     // 异常会话发不出回写：先拒绝，避免记下一个设计会话永远收不到的选定。
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，选择没有记录；请关闭后在已归档列表继续该会话再选', { status: 409 });
     let card;
-    try { card = pickOption(record.decisions, decisionId, option, { by, source, now: this.now }); }
+    try { card = pickOption(record.decisions, decisionId, option, { by, source, other, now: this.now }); }
     catch (error) { throw error instanceof DecisionCardError ? new SchedulingSessionError(error.message, { status: error.status }) : error; }
+    if (this.archive?.root) {
+      try { writeDecisionState(this.archive.root, record.id, record.decisions); }
+      catch {
+        record.decisions.decisions[decisionId].status = 'pending';
+        record.decisions.decisions[decisionId].chosen = null;
+        throw new SchedulingSessionError('决策保存失败，请重试', { status: 500 });
+      }
+    }
     record.updatedAt = this.now().toISOString();
-    this.#saveDecisions(record);
     this.#sendSystemTurn(record, writebackText(card));
     this.#persist(record);
     return toPublicSession(record);

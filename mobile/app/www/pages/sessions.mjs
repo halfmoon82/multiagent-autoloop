@@ -250,7 +250,7 @@ const decisionStamp = value => {
   const d = new Date(time); const pad = n => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
-export function decisionCardNodes(session, onPick) {
+export function decisionCardNodes(session, onPick, drafts = new Map()) {
   const nodes = [];
   for (const decision of Array.isArray(session?.decisions) ? session.decisions : []) {
     if (!decision || typeof decision.id !== 'string') continue;
@@ -274,11 +274,17 @@ export function decisionCardNodes(session, onPick) {
         pick,
       ]);
     });
+    const input = node('textarea', { attrs: { placeholder: '写下你的决定', maxlength: '4000', 'aria-label': '我有其他想法' } });
+    input.value = drafts.get(decision.id) || '';
+    input.addEventListener('input', () => drafts.set(decision.id, input.value));
+    const submit = node('button', { type: 'button', className: 'sessions-design-btn primary', text: '提交想法' });
+    submit.addEventListener('click', event => { event?.stopPropagation?.(); const value = input.value.trim(); if (value) onPick?.(decision.id, value, submit, true); });
     nodes.push(node('div', { className: 'sessions-permission-card sessions-decision-card', attrs: { role: 'alert', 'data-decision': decision.id } }, [
       title,
       decision.impact ? node('p', { className: 'sessions-permission-reason', text: decision.impact }) : null,
       node('div', { className: 'sessions-decision-options' }, options),
       decision.reason ? node('p', { className: 'sessions-decision-reason', text: `推荐理由：${decision.reason}` }) : null,
+      node('div', { className: 'sessions-decision-other' }, [node('strong', { text: '我有其他想法' }), input, submit]),
     ]));
   }
   for (const reject of Array.isArray(session?.decisionRejects) ? session.decisionRejects : []) {
@@ -735,6 +741,8 @@ export function mount(ctx) {
   // ---- 列表 ----
   // 手指按下未松开时不重建：重建会把按下的按钮换成新节点，click 不触发（决策卡「选这个」点不中）；松开后补渲染。
   let detailPressed = false; let detailRenderDeferred = false;
+  const decisionDrafts = new Map();
+  let decisionSubmitting = false;
   detailActions.addEventListener('pointerdown', () => {
     detailPressed = true;
     // 按下时才挂一次性全局松手监听（同一函数重复挂会被浏览器去重），不随页面挂载累积
@@ -751,7 +759,9 @@ export function mount(ctx) {
   function renderDetailActions() {
     if (detailPressed) { detailRenderDeferred = true; return; }
     const row = state.session ? designActionsRow(state.session) : null;
-    const decisions = state.session ? decisionCardNodes(decisionsFor(state.session.id), (decisionId, option, button) => void pickDecision(state.session, decisionId, option, button)) : [];
+    const drafts = state.session ? (decisionDrafts.get(state.session.id) || new Map()) : new Map();
+    if (state.session) decisionDrafts.set(state.session.id, drafts);
+    const decisions = state.session ? decisionCardNodes(decisionsFor(state.session.id), (decisionId, option, button, other) => void pickDecision(state.session, decisionId, option, button, other), drafts) : [];
     const upgrade = state.session ? upgradeCardNodes(decisionsFor(state.session.id).upgrade, choice => void chooseUpgrade(state.session, choice)) : [];
     const closeoutAsk = state.session ? closeoutAskNodes(decisionsFor(state.session.id).closeoutAsk, choice => void chooseUpgrade(state.session, choice)) : [];
     detailActions.replaceChildren(...(row ? [row] : []), ...permissionCards(state.session), ...decisions, ...upgrade, ...closeoutAsk);
@@ -784,8 +794,9 @@ export function mount(ctx) {
   });
 
   // design:decision-pick-option App 点决策卡：与网页同一 pickDecision，来源记 App；选后不可再改。
-  async function pickDecision(session, decisionId, option, button) {
-    if (!ctx.client?.origin) return;
+  async function pickDecision(session, decisionId, option, button, other = false) {
+    if (!ctx.client?.origin || decisionSubmitting) return;
+    decisionSubmitting = true;
     detailActions.querySelectorAll?.('[data-action="decision-pick"]')?.forEach?.(item => { item.disabled = true; });
     if (button) button.disabled = true;
     try {
@@ -794,12 +805,13 @@ export function mount(ctx) {
       let response;
       try {
         response = await globalThis.fetch(new URL(`/api/mobile/sessions/${encodeURIComponent(session.id)}/decisions/${encodeURIComponent(decisionId)}`, ctx.client.origin).toString(), {
-          method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token }, body: JSON.stringify({ option }),
+          method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token }, body: JSON.stringify({ option, other }),
         });
       } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
       let payload = {};
       try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
       if (!response.ok) throw new Error(String(payload?.error || `操作失败（${response.status}），请重试`));
+      decisionDrafts.get(session.id)?.delete(decisionId);
       if (Array.isArray(payload?.decisions)) rawDecisions.set(session.id, { decisions: payload.decisions, decisionRejects: Array.isArray(payload.decisionRejects) ? payload.decisionRejects : [] });
       state.decisionKey = decisionKeyOf(decisionsFor(session.id));
       ctx.hooks?.haptic?.success?.();
@@ -808,7 +820,7 @@ export function mount(ctx) {
     } catch (error) {
       showBanner(`选择失败：${error?.message || '请重试'}`);
       renderDetailActions();
-    }
+    } finally { decisionSubmitting = false; }
   }
 
   // design:upgrade-open-design / design:upgrade-stay App 点「建议改开设计会话」卡：与网页同一 upgradeSession，来源记 App。

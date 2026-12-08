@@ -378,6 +378,9 @@
 .sessions-decision-text b { font-size: 0.82rem; }
 .sessions-decision-option .sessions-design-btn { flex: none; width: auto; } /* 盖掉全局 button.primary 的 width:100%，推荐项按钮不再挤窄选项文字 */
 .sessions-decision-reason { margin: 0.3rem 0 0; font-size: 0.76rem; line-height: 1.5; }
+.sessions-decision-other { display: grid; gap: 0.4rem; margin-top: 0.65rem; }
+.sessions-decision-other textarea { width: 100%; min-height: 5rem; }
+.sessions-decision-other .sessions-design-btn { justify-self: start; width: auto; }
 .sessions-decision-banner { margin-top: 0.5rem; padding: 0.5rem 0.6rem; border-radius: 0.5rem; font-size: 0.78rem; }
 .sessions-decision-banner.ok { background: #e4f3ee; color: #157a65; border: 1px solid #bfe0d4; }
 .sessions-decision-banner.bad { background: #fbeaea; color: #b44141; border: 1px solid #efc9c9; }

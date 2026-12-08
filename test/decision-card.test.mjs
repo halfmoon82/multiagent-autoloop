@@ -106,6 +106,18 @@ test('点选不在选项内的值被拒绝', () => {
   assert.equal(pendingDecisions(state).length, 1);
 });
 
+test('其他想法必须明确提交非空内容，完整记录并解除待决', () => {
+  const state = createDecisionState();
+  ingestReply(state, block([STAR]), { now });
+  assert.throws(() => pickOption(state, 'star-click', '  ', { other: true, now }), error => error.status === 400);
+  assert.equal(pendingDecisions(state).length, 1);
+  const idea = '我希望先讨论其他方案。\n'.repeat(20).trim();
+  const card = pickOption(state, 'star-click', idea, { other: true, now });
+  assert.equal(card.chosen.option, idea);
+  assert.equal(pendingDecisions(state).length, 0);
+  assert.ok(writebackText(card).includes(idea));
+});
+
 test('口头回答：会话里说选哪个等同点卡；含糊或否定不记录', () => {
   const state = createDecisionState();
   ingestReply(state, block([STAR]), { now });
@@ -230,6 +242,32 @@ test('设计会话：口头回答记录选定并随消息回写', async () => {
   m.dispose();
 });
 
+test('设计会话：其他想法完整存档并回写，卡片解除待决', async () => {
+  const e = env(); const fake = fakeAcp({ updates: [reply(block([STAR]))] }); const m = managerFor(e, fake);
+  const started = await m.start({ kind: 'design', project: e.project, prompt: '设计星标' });
+  await waitFor(() => m.list().find(s => s.id === started.id)?.status === 'idle' && m.list()[0].decisions?.length === 1);
+  const idea = '先试行\n然后复核';
+  const result = await m.pickDecision(started.id, 'star-click', idea, { source: 'app', other: true });
+  assert.equal(result.decisions[0].chosen.option, idea);
+  assert.equal(readDecisionState(m.archive.root, started.id).decisions['star-click'].chosen.option, idea);
+  await waitFor(() => prompts(fake).some(text => text.startsWith('【决策卡已选定】') && text.includes(idea)));
+  m.dispose();
+});
+
+test('设计会话：存档失败不记录决定', async () => {
+  const e = env(); const fake = fakeAcp({ updates: [reply(block([STAR]))] }); const m = managerFor(e, fake);
+  const started = await m.start({ kind: 'design', project: e.project, prompt: '设计星标' });
+  await waitFor(() => m.list().find(s => s.id === started.id)?.status === 'idle' && m.list()[0].decisions?.length === 1);
+  const originalRoot = m.archive.root;
+  m.archive.root = path.join(originalRoot, 'missing', 'file');
+  mkdirSync(path.dirname(m.archive.root), { recursive: true });
+  writeFileSync(m.archive.root, 'not a directory');
+  await assert.rejects(m.pickDecision(started.id, 'star-click', '其他想法', { other: true }), /保存失败/);
+  assert.equal(m.list().find(s => s.id === started.id).decisions[0].status, 'pending');
+  m.archive.root = originalRoot;
+  m.dispose();
+});
+
 test('设计会话：讨论句不记为选定，原样转给设计会话', async () => {
   const e = env(); const fake = fakeAcp({ updates: [reply(block([STAR]))] }); const m = managerFor(e, fake);
   const started = await m.start({ kind: 'design', project: e.project, prompt: '设计星标' });
@@ -340,12 +378,15 @@ test('网页点卡：POST /api/scheduling-sessions/:id/decisions/:did 记录来�
   const ok = await fetch(`${ctx.url}/api/scheduling-sessions/s1/decisions/star-click`, { method: 'POST', headers, body: JSON.stringify({ option: '打开仓库页' }) });
   assert.equal(ok.status, 200);
   assert.equal((await ok.json()).decisions[0].chosen.option, '打开仓库页');
-  assert.deepEqual(ctx.calls[0], ['s1', 'star-click', '打开仓库页', { by: '主人', source: 'web' }]);
+  assert.deepEqual(ctx.calls[0], ['s1', 'star-click', '打开仓库页', { by: '主人', source: 'web', other: false }]);
+  const other = await fetch(`${ctx.url}/api/scheduling-sessions/s1/decisions/star-click`, { method: 'POST', headers, body: JSON.stringify({ option: '其他想法', other: true }) });
+  assert.equal(other.status, 200);
+  assert.equal(ctx.calls[1][3].other, true);
   const again = await fetch(`${ctx.url}/api/scheduling-sessions/s1/decisions/done`, { method: 'POST', headers, body: JSON.stringify({ option: '打开仓库页' }) });
   assert.equal(again.status, 409);
   const noMarker = await fetch(`${ctx.url}/api/scheduling-sessions/s1/decisions/star-click`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   assert.equal(noMarker.status, 403);
-  assert.equal(ctx.calls.length, 2);
+  assert.equal(ctx.calls.length, 3);
 });
 
 test('App 点卡：POST /api/mobile/sessions/:id/decisions/:did 需设备凭据，来源记 app', async t => {
@@ -358,7 +399,10 @@ test('App 点卡：POST /api/mobile/sessions/:id/decisions/:did 需设备凭据�
   assert.equal(ctx.calls.length, 0, '鉴权失败不触达会话');
   const ok = await fetch(route, { method: 'POST', headers: headers(ctx.token), body: '{"option":"打开仓库页"}' });
   assert.equal(ok.status, 200);
-  assert.deepEqual(ctx.calls[0], ['s1', 'star-click', '打开仓库页', { by: '主人', source: 'app' }]);
+  assert.deepEqual(ctx.calls[0], ['s1', 'star-click', '打开仓库页', { by: '主人', source: 'app', other: false }]);
+  const other = await fetch(route, { method: 'POST', headers: headers(ctx.token), body: JSON.stringify({ option: '其他想法', other: true }) });
+  assert.equal(other.status, 200);
+  assert.equal(ctx.calls[1][3].other, true);
 });
 
 // ---- 两端渲染：待决 / 已选定 / 不合格卡（设计稿 ⑨ A/B/C） ----
@@ -383,6 +427,8 @@ test('网页决策卡：待决显示收益代价、推荐与理由、每个选�
   assert.equal(all.length, 2);
   assert.equal(all[0].dataset.id, 's1|star-click|打开仓库页');
   assert.equal(all[0].textContent, '选这个');
+  assert.ok(text.includes('我有其他想法'));
+  assert.ok(text.includes('提交想法'));
 });
 
 test('网页决策卡：已选定只显示所选·选择人·时间；不合格卡只显示退回提示', async () => {
@@ -405,13 +451,18 @@ test('App 决策卡：三态与网页同文案，点选回调带决策编号与�
   const { decisionCardNodes } = await import('../mobile/app/www/pages/sessions.mjs');
   const picks = [];
   const pending = pendingCard();
-  const [card] = decisionCardNodes({ decisions: pending.decisions, decisionRejects: [] }, (id, option) => picks.push([id, option]));
+  const [card] = decisionCardNodes({ decisions: pending.decisions, decisionRejects: [] }, (id, option, button, other) => picks.push([id, option, other]));
   const text = textOf(card);
   for (const clause of ['星标点击后怎么上星？', '打开仓库页（推荐）', '收益：一步完成。', '代价：要新增登录授权流程。', '推荐理由：']) assert.ok(text.includes(clause), clause);
   const buttons = (function collect(el, out = []) { if (el?.attrs?.['data-action'] === 'decision-pick') out.push(el); for (const c of el?.children || []) collect(c, out); return out; })(card);
   assert.equal(buttons.length, 2);
   buttons[1].click();
-  assert.deepEqual(picks, [['star-click', '使用者授权后一键上星']]);
+  assert.deepEqual(picks, [['star-click', '使用者授权后一键上星', undefined]]);
+  const find = (el, pred) => pred(el) ? el : (el.children || []).map(child => find(child, pred)).find(Boolean);
+  const input = find(card, el => el.tag === 'textarea');
+  const submit = find(card, el => el.textContent === '提交想法');
+  input.value = '其他决定'; submit.click();
+  assert.deepEqual(picks.at(-1), ['star-click', '其他决定', true]);
   const chosen = chosenCard();
   assert.match(textOf(decisionCardNodes({ decisions: chosen.decisions }, () => {})[0]), /已选：打开仓库页 · 主人 · /);
   const rejected = rejectedCard();
