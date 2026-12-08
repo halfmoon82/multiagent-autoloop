@@ -148,23 +148,30 @@ export class ConsoleWorkerRequests {
     const parentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
       resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding },
-      threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
+      threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null,
+      threadCostTotal: repair && Number.isFinite(prior?.costTotal) ? prior.costTotal : null };
     this.requests.set(id, entry);
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
-      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession, workerScheduling: scheduling }).then(session => { entry.session = session; return session; });
+      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession,
+      workerCostBaseline: resumeSession && Number.isFinite(prior?.costTotal) ? prior.costTotal : null, workerParent: parentSession, workerScheduling: scheduling }).then(session => { entry.session = session; return session; });
     return entry.promise;
   }
 
   finish(id) {
     const entry = this.requests.get(requestIdentity(id));
     if (!entry || entry.cancelled) throw new Error('worker request is unavailable or cancelled');
-    if (entry.reply) return { text: entry.reply };
+    if (entry.reply) return { text: entry.reply, ...(entry.usage ? { usage: entry.usage } : {}) };
     const current = this.manager.list().find(item => item.id === entry.session?.id);
     // ACP can concatenate commentary and final chunks without a message boundary.
     // Restore only the transport fence's line boundary; never rewrite its payload.
     const text = current?.messages?.filter(item => item.role === 'agent').at(-1)?.text
       ?.replace(/(\S)([ \t]*```agent-autoloop[ \t]*\r?\n)/g, '$1\n$2');
     if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.hasPendingPermissions || current.pendingPermissions?.length || !text?.trim()) throw new Error('worker ended without a completed text response');
+    const record = this.manager.sessions?.get(entry.session?.id);
+    const total = !record?.workerCostInvalid && Number.isFinite(record?.workerCost) ? record.workerCost : null;
+    const baseline = record?.workerResume ? record.workerCostBaseline : 0;
+    const usage = record?.workerSession && total !== null && Number.isFinite(baseline) && total >= baseline ? { cost: total - baseline } : undefined;
+    const continuationTotal = entry.threadSessionId ? entry.threadCostTotal : total;
     // 所有完成的 worker 请求都落续接档案（不止调度轮）：控制台重启后 card.answered 投递、裸 resume 与回执修复才能恢复（#707/#708）。
     // shortcut: 档案只增不清，量随 worker 请求数增长；单文件 <10KB，积压成问题时再加清理。
     if (entry.root && entry.session?.sessionId) {
@@ -174,12 +181,14 @@ export class ConsoleWorkerRequests {
       try {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         writeFileSync(tmp, JSON.stringify({ binding: entry.binding, scheduling: entry.scheduling === true, parentSession: entry.parentSession,
-          session: { sessionId: entry.threadSessionId || entry.session.sessionId }, reply: text, resumeBinding: entry.resumeBinding || null }), { mode: 0o600 });
+          session: { sessionId: entry.threadSessionId || entry.session.sessionId }, reply: text, resumeBinding: entry.resumeBinding || null, ...(continuationTotal !== null ? { costTotal: continuationTotal } : {}) }), { mode: 0o600 });
         renameSync(tmp, file);
       } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
     }
     entry.reply = text;
-    return { text };
+    entry.usage = usage;
+    entry.costTotal = continuationTotal;
+    return { text, ...(usage ? { usage } : {}) };
   }
 
   async cancel(id) {
@@ -271,7 +280,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         const text = current.messages?.filter(item => item.role === 'agent').at(-1)?.text;
         if (current.stopReason !== 'end_turn' || !text?.trim()) throw new Error('worker ended without a completed text response');
         const completed = await request(`/api/worker-sessions/${requestId}/finish`, {});
-        emit({ type: 'result', subtype: 'success', result: completed.text, session: requestId, text: completed.text, finished: true });
+        emit({ type: 'result', subtype: 'success', result: completed.text, session: requestId, text: completed.text, finished: true, ...(completed.usage ? { usage: completed.usage } : {}) });
         return completed.text;
       }
       if (Date.now() >= deadline) throw new Error('worker console session timed out');

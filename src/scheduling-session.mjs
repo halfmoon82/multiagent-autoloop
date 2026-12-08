@@ -668,7 +668,7 @@ export class SchedulingSessionManager {
     if (isRestartActive(this.runtimeRoot)) throw new SchedulingSessionError('控制台或 Hub 正在安全重启，暂不接受新任务，请稍后再试', { status: 503 });
   }
 
-  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false } = {}) {
+  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerCostBaseline = null, workerParent = null, workerScheduling = false } = {}) {
     workerSignal?.throwIfAborted();
     this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
@@ -831,6 +831,10 @@ export class SchedulingSessionManager {
       reviewCalls: new Set(),
       workerReceiptRepair,
       workerSession: Boolean(workerLaunch),
+      workerResume: Boolean(workerResume),
+      workerCostBaseline,
+      workerCost: null,
+      workerCostInvalid: false,
       workerParent: workerLaunch ? workerParent : null,
       workerProcessGroup,
       // 决策卡状态只属于设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
@@ -857,6 +861,11 @@ export class SchedulingSessionManager {
         const update = notification?.params?.update || {};
         touch(summarizeUpdate(update));
         { const activity = activityOf(update); if (activity) record.activity = activity; }
+        if (record.workerSession && update.sessionUpdate === 'usage_update' && Object.hasOwn(update, 'cost')) {
+          const cost = update.cost;
+          if (!cost || cost.currency !== 'USD' || !Number.isFinite(cost.amount) || cost.amount < 0 || (record.workerCost !== null && cost.amount < record.workerCost)) { record.workerCostInvalid = true; record.workerCost = null; }
+          else if (!record.workerCostInvalid) record.workerCost = cost.amount;
+        }
         if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && update.toolCallId) {
           record.knownCalls.set(update.toolCallId, mergeCall(record.knownCalls.get(update.toolCallId), update));
           if (record.knownCalls.size > 500) record.knownCalls.delete(record.knownCalls.keys().next().value);

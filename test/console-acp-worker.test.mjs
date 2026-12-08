@@ -670,3 +670,63 @@ test('退回调度事件缺 project 且兜底解析不到时仍报原错误', as
     await assert.rejects(runConsoleWorker({ ...f.turn, contextFile }, f.client), /调度项目资料缺失或不一致（scheduling:card-delegate:399）/);
   } finally { f.manager.dispose(); }
 });
+
+test('ACP 桥接传递已上报的美元累计费用给 Hub，重复快照不重复累加', async () => {
+  const f = workerFixture({ updates: [
+    { sessionUpdate: 'usage_update', used: 200, size: 1000, cost: { amount: 0.25, currency: 'USD' } },
+    { sessionUpdate: 'usage_update', used: 300, size: 1000, cost: { amount: 0.4, currency: 'USD' } },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } },
+  ] });
+  const output = [];
+  try {
+    await runConsoleWorker(f.turn, { ...f.client, emit: item => output.push(item) });
+    assert.deepEqual(output.find(item => item.finished)?.usage, { cost: 0.4 });
+  } finally { f.manager.dispose(); }
+});
+
+test('ACP 非美元和没有费用的上下文快照不伪造费用或 Token', async () => {
+  const f = workerFixture({ updates: [
+    { sessionUpdate: 'usage_update', used: 200, size: 1000, cost: { amount: 10, currency: 'credits' } },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } },
+  ] });
+  const output = [];
+  try {
+    await runConsoleWorker(f.turn, { ...f.client, emit: item => output.push(item) });
+    assert.equal(output.find(item => item.finished)?.usage, undefined);
+  } finally { f.manager.dispose(); }
+});
+
+test('ACP 累计费用倒退或续接缺少基线时保持未上报', async () => {
+  const f = workerFixture(index => ({ loadSession: true, updates: [
+    { sessionUpdate: 'usage_update', used: 20, size: 100, cost: { amount: index ? 0.8 : 0.5, currency: 'USD' } },
+    ...(index ? [] : [{ sessionUpdate: 'usage_update', used: 10, size: 100, cost: { amount: 0.4, currency: 'USD' } }]),
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } },
+  ] }));
+  const contextFile = path.join(f.root, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project: f.root }) }] }));
+  const first = []; const second = [];
+  try {
+    await runConsoleWorker({ ...f.turn, contextFile }, { ...f.client, emit: item => first.push(item) });
+    assert.equal(first.find(item => item.finished)?.usage, undefined);
+    const prior = first.find(item => item.finished).session;
+    await runConsoleWorker({ ...f.turn, contextFile, resume: prior, prompt: '继续' }, { ...f.client, emit: item => second.push(item) });
+    assert.equal(second.find(item => item.finished)?.usage, undefined);
+    assert.ok(f.fakes[1].requests.some(item => item.method === 'session/load'));
+  } finally { f.manager.dispose(); }
+});
+
+test('ACP 续接只上报本轮新增美元费用，基线从续接档案恢复', async () => {
+  const f = workerFixture(index => ({ loadSession: true, updates: [
+    { sessionUpdate: 'usage_update', used: 20, size: 100, cost: { amount: index ? 0.75 : 0.5, currency: 'USD' } },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } },
+  ] }));
+  const contextFile = path.join(f.root, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project: f.root }) }] }));
+  const first = []; const second = [];
+  try {
+    await runConsoleWorker({ ...f.turn, contextFile }, { ...f.client, emit: item => first.push(item) });
+    assert.deepEqual(first.find(item => item.finished).usage, { cost: 0.5 });
+    await runConsoleWorker({ ...f.turn, contextFile, resume: first.find(item => item.finished).session, prompt: '继续' }, { ...f.client, emit: item => second.push(item) });
+    assert.deepEqual(second.find(item => item.finished).usage, { cost: 0.25 });
+  } finally { f.manager.dispose(); }
+});
