@@ -324,6 +324,16 @@ test('normal session delivers branch discipline as a separate prompt block while
   manager.dispose();
 });
 
+for (const workerScheduling of [true, false]) test(`Hub ${workerScheduling ? 'scheduling' : 'task'} worker does not receive human session prompts`, async () => {
+  const e = env(); const fake = fakeAcp();
+  const manager = new SchedulingSessionManager({ cwd: e.project, adapterPath: '/fixed/acp.js', spawnFn: () => fake.child, archiveRoot: e.home, userCodexHome: e.userCodex, backgroundWorker: true });
+  await manager.start({ kind: 'normal', project: e.project, prompt: 'Hub task', workerLaunch: { use: 'codex' }, workerScheduling });
+  await waitFor(() => fake.requests.some(r => r.method === 'session/prompt'));
+  const blocks = fake.requests.find(r => r.method === 'session/prompt').params.prompt;
+  assert.deepEqual(blocks.map(block => block.text), ['Hub task']);
+  manager.dispose();
+});
+
 // ---- P1-1：MCP 标题不能旁路 shell 分析 ----
 const spoof = command => ({ toolCall: { toolCallId: `s-${command}`, kind: 'execute', status: 'pending', title: 'mcp.autoloop-hub.run_rule', rawInput: { command } }, options: ALLOW_ONCE });
 test('scheduling: execute carrying a command is denied even with an mcp.autoloop-hub title', async () => {

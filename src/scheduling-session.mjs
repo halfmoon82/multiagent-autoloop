@@ -957,7 +957,7 @@ export class SchedulingSessionManager {
 
       this.#pushMessage(record, 'user', text);
       // 普通会话的用户输入保持逐字：分支纪律仍是首轮第一块，Ponytail 紧随产物纪律之后，乔哈里留在末尾作为启动上下文。
-      const startupBlocks = sessionKind === 'normal' && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT, ARTIFACT_OUTPUT_PROMPT] : [];
+      const startupBlocks = sessionKind === 'normal' && !workerLaunch && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT, ARTIFACT_OUTPUT_PROMPT] : [];
       if (ponytailMode === 'dev') startupBlocks.push(PONYTAIL_DEV_PROMPT);
       if (johariBlock) startupBlocks.push(johariBlock);
       this.#runTurn(record, text, startupBlocks);
