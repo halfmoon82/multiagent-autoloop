@@ -3,6 +3,7 @@
 // 幂等键用确定性的事件 ID（Hub 对重复事件 ID 不重复执行），进程内记录承担冷却与循环检测。
 import { validateCardQuality } from './card-quality.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
 export const DELEGATE_REASON = '已退回调度处理';
@@ -27,12 +28,30 @@ export function delegateSubject(originId) {
 }
 
 // 卡片缺 project 时的兜底：从源 run 的派发命令里取 cwd（DAG run 的 cwd 是 worktree，收拢到项目根）。
-// run 编号先看卡片 run_id/runId；内核代建的「连续没跑成」提醒卡（key=run:<id>:failing）不带 run_id，从 key 解析。
-// 只读 worker/runs 目录，解析失败一律回 null（维持原报错路径），绝不猜路径。
+// run 编号三处来源（按序）：卡片 run_id/runId；内核代建「连续没跑成」提醒卡（key=run:<id>:failing）的 key 前缀；
+// 最后按卡号只读 hub.db 投影补查（2026-12-08 实测：/v1/state 的 cardView 不带 run_id/key，
+// 前两处在生产委派路径上恒为 undefined，#706/#726 因此从未真正生效，run-32884 空转事故）。
+// 只读 worker/runs 目录与 hub.db，解析失败一律回 null（维持原报错路径），绝不猜路径。
+function readCardRunIdFromHubDb(root, cardId) {
+  if (!root || !Number.isSafeInteger(cardId) || cardId <= 0) return null;
+  const dbFile = path.join(root, 'hub.db');
+  if (!existsSync(dbFile)) return null;
+  let rows;
+  try {
+    const out = execFileSync('/usr/bin/sqlite3', ['-json', dbFile,
+      `select json_extract(data,'$.run_id') as run_id from projections where collection='cards' and json_extract(data,'$.id')=${cardId} limit 1`],
+      { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1024 * 1024 }).toString();
+    rows = JSON.parse(out);
+  } catch { return null; }
+  const runId = Number(Array.isArray(rows) && rows[0]?.run_id);
+  return Number.isSafeInteger(runId) && runId > 0 ? runId : null;
+}
+
 export function resolveProjectFromRunCwd(root, card) {
   const direct = Number(card?.run_id ?? card?.runId);
   const fromKey = /^run:([1-9][0-9]*):/.exec(String(card?.key ?? ''));
-  const runId = Number.isSafeInteger(direct) && direct > 0 ? direct : Number(fromKey?.[1]);
+  let runId = Number.isSafeInteger(direct) && direct > 0 ? direct : Number(fromKey?.[1]);
+  if ((!Number.isSafeInteger(runId) || runId <= 0) && root) runId = readCardRunIdFromHubDb(root, Number(card?.id));
   if (!root || !Number.isSafeInteger(runId) || runId <= 0) return null;
   const runsDir = path.join(root, 'worker', 'runs');
   let entries;
