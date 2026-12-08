@@ -287,6 +287,12 @@ export function renderDecisionCards(session) {
     }
     card.append(list);
     if (decision.reason) card.append(el('p', 'decision-reason', `推荐理由：${decision.reason}`));
+    const form = el('form', 'decision-other'); form.dataset.action = 'decision-other'; form.dataset.id = `${session.id}|${decision.id}`;
+    const label = el('label', '', '我有其他想法');
+    const input = el('textarea'); input.name = 'answer'; input.placeholder = '写下你的决定'; input.required = true; input.maxLength = 4000;
+    label.append(input);
+    const submit = el('button', 'button primary', '提交想法'); submit.type = 'submit';
+    form.append(label, submit); card.append(form);
     nodes.push(card);
   }
   for (const reject of session?.decisionRejects || []) {

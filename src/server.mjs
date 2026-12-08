@@ -437,7 +437,7 @@ async function mobileDecision(config, req, res, url, device) {
   const fields = { sessionId: id, decisionId, sourceDeviceId: device?.id };
   const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.decision', fields, result); } catch { /* 审计失败不影响结果 */ } };
   let result;
-  try { result = await sessions.pickDecision(id, decisionId, String(body.option ?? ''), { by: '主人', source: 'app' }); }
+  try { result = await sessions.pickDecision(id, decisionId, String(body.option ?? ''), { by: '主人', source: 'app', other: body.other === true }); }
   catch (error) { audit('failed'); throw error; }
   audit('ok');
   return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
@@ -824,7 +824,7 @@ async function handleApi(config, req, res, url) {
   // design:confirm-by-click 网页点设计稿确认卡：确认 / 需要修改，来源记 web。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
   // design:decision-pick-option 网页点决策卡：记录所选并回写设计会话，选后不可再改。
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: 'web' }));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: 'web', other: body.other === true }));
   // design:upgrade-open-design / design:upgrade-stay 网页点「建议改开设计会话」卡：choice = design | stay，来源记 web。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/upgrade$/))) return jsonResponse(res, 200, await config.schedulingSessions.upgradeSession(decodeURIComponent(match[1]), String(body.choice ?? ''), { by: '主人', source: 'web' }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/)))return jsonResponse(res, 200, await config.schedulingSessions.approvePlan(decodeURIComponent(match[1])));

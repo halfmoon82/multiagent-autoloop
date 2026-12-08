@@ -135,12 +135,13 @@ export function pendingDecisions(state) {
 }
 
 // design:decision-writeback 记录所选、选择人、时间；选定后不可再改（要改需在会话里重新提出新的决策）。
-export function pickOption(state, id, option, { by = '主人', source = 'web', now = () => new Date() } = {}) {
+export function pickOption(state, id, option, { by = '主人', source = 'web', other = false, now = () => new Date() } = {}) {
   const card = state?.decisions?.[String(id ?? '')];
   if (!card) throw new DecisionCardError('这张决策卡不存在或已撤下', { status: 404 });
   if (card.status === 'chosen') throw new DecisionCardError(`这张决策卡已选定「${card.chosen.option}」，不能再改；要改请在会话里重新提出`, { status: 409 });
-  const label = text(option, 120);
-  if (!card.options.some(item => item.label === label)) throw new DecisionCardError('所选不在这张卡的选项里', { status: 400 });
+  const label = other ? String(option ?? '').trim() : text(option, 120);
+  if (other && (!label || label.length > 4000)) throw new DecisionCardError('请填写不超过 4000 字的想法', { status: 400 });
+  if (!other && !card.options.some(item => item.label === label)) throw new DecisionCardError('所选不在这张卡的选项里', { status: 400 });
   card.status = 'chosen';
   card.chosen = { option: label, by: text(by, 40) || '主人', source: SOURCE_LABELS[source] ? source : 'web', at: now().toISOString() };
   return cardView(card);

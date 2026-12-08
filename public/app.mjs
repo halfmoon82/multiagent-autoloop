@@ -204,6 +204,7 @@ function render() {
   const view = projectView();
   const draftAnswers = Object.fromEntries([...document.querySelectorAll('form[data-action="answer-text"]')].map(form => [form.dataset.id, form.elements.answer.value]));
   const draftMessages = Object.fromEntries([...document.querySelectorAll('form[data-action="session-message"]')].map(form => [form.dataset.id, form.elements.message.value]));
+  const draftDecisions = Object.fromEntries([...document.querySelectorAll('form[data-action="decision-other"]')].map(form => [form.dataset.id, form.elements.answer.value]));
   // 隐藏视图（display:none）的 scrollHeight/clientHeight 全为 0，会把 atBottom 误判为真并把 scrollTop 清零——跳过不采
   const chatScrolls = Object.fromEntries([...document.querySelectorAll('.session-card, .run-card.archived')].map(card => { const key = card.dataset.session || card.dataset.archive; if (!key) return null; const log = card.querySelector('.chat-log'); if (!log || !log.offsetHeight) return null; return [key, { top: log.scrollTop, atBottom: log.scrollHeight - log.scrollTop - log.clientHeight < 40 }]; }).filter(Boolean));
   const filter = state.projectFilter;
@@ -231,6 +232,7 @@ function render() {
   syncProjectFilter();
   document.querySelectorAll('form[data-action="answer-text"]').forEach(form => { if (draftAnswers[form.dataset.id] !== undefined && form.elements.answer.value !== draftAnswers[form.dataset.id]) { form.elements.answer.value = draftAnswers[form.dataset.id]; autoGrow(form.elements.answer); } });
   document.querySelectorAll('form[data-action="session-message"]').forEach(form => { if (draftMessages[form.dataset.id] !== undefined && form.elements.message.value !== draftMessages[form.dataset.id]) { form.elements.message.value = draftMessages[form.dataset.id]; autoGrow(form.elements.message); } });
+  document.querySelectorAll('form[data-action="decision-other"]').forEach(form => { if (draftDecisions[form.dataset.id] !== undefined) form.elements.answer.value = draftDecisions[form.dataset.id]; });
   document.querySelectorAll('.session-card, .run-card.archived').forEach(card => {
     const log = card.querySelector('.chat-log'); if (!log || !log.offsetHeight) return; // 隐藏视图不写 scrollTop（scrollHeight 为 0，写了就回到开头）
     const previous = chatScrolls[card.dataset.session || card.dataset.archive];
@@ -649,7 +651,23 @@ document.addEventListener('input', event => {
   const messageForm = event.target.closest?.('form[data-action="session-message"]');
   if (messageForm) state.sessionDrafts[messageForm.dataset.id] = event.target.value; // 切换会话后草稿仍保留
 });
+const decisionSubmissions = new Set();
 document.addEventListener('submit', async event => {
+  const decisionForm = event.target.closest('form[data-action="decision-other"]');
+  if (decisionForm) {
+    event.preventDefault();
+    const [sessionId, decisionId] = decisionForm.dataset.id.split('|');
+    const option = decisionForm.elements.answer.value.trim();
+    if (!option || decisionSubmissions.has(decisionForm.dataset.id)) return;
+    decisionSubmissions.add(decisionForm.dataset.id);
+    const submit = decisionForm.querySelector('button'); submit.disabled = true;
+    try {
+      await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/decisions/${encodeURIComponent(decisionId)}`, { method: 'POST', body: JSON.stringify({ option, other: true }) });
+      showNotice('已记录想法，已告知设计会话。'); await refresh();
+    } catch (error) { showNotice(error.message); }
+    finally { decisionSubmissions.delete(decisionForm.dataset.id); submit.disabled = false; }
+    return;
+  }
   const answerForm = event.target.closest('form[data-action="answer-text"]');
   if (answerForm) {
     event.preventDefault();
