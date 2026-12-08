@@ -633,3 +633,40 @@ test('续接已登记 worker 时放宽工作区登记校验（DAG mirror 在项�
   assert.throws(() => resolveWorkerLaunch(config, { cwd: outside, command }), /registered project root|Git workspace/);
   assert.equal(resolveWorkerLaunch(config, { cwd: outside, command }, { priorWorkspace: true }).project, realpathSync.native(outside));
 });
+
+test('退回调度事件缺 project 时按卡号只读兜底（claude CLI 源 run，卡 302/run-33112 生产路径）', async () => {
+  const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const root = f.root;
+  const project = path.join(root, 'proj');
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const contextFile = path.join(root, 'worker', 'runs', '33112-1', 'context.json');
+  mkdirSync(path.dirname(contextFile), { recursive: true });
+  // 源 run 33100 是 claude CLI 派发：command 文件没有 "cwd" JSON，卡片投影只有 run_id。
+  const runDir = path.join(root, 'worker', 'runs', '33100-1');
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(path.join(runDir, 'command-1.sh'), `unset AGENT_AUTOLOOP_COMMAND\nexec '/bin/claude' '-p' 'prompt'\n`);
+  execFileSync('/usr/bin/sqlite3', [path.join(root, 'hub.db'),
+    "create table projections (collection text, data text);",
+    "create table runs (id integer, rule text);",
+    "insert into projections values ('cards', '{\"id\":302,\"run_id\":33100}');",
+    "insert into runs values (33100, '项目规则');"]);
+  const rules = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8'));
+  rules.rules.push({ name: '项目规则', cwd: project });
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify(rules));
+  writeFileSync(contextFile, JSON.stringify({ events: [{ id: 'console:card:302:delegate:r1', type: 'scheduling.message', subject: 'scheduling:card-delegate:302', detail: JSON.stringify({ project: null, text: '复审' }) }] }));
+  try {
+    await runConsoleWorker({ ...f.turn, contextFile }, f.client);
+    assert.equal(f.fakes[0].requests.find(item => item.method === 'session/new').params.cwd, realpathSync(project));
+  } finally { f.manager.dispose(); }
+});
+
+test('退回调度事件缺 project 且兜底解析不到时仍报原错误', async () => {
+  const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const contextFile = path.join(f.root, 'worker', 'runs', '33113-1', 'context.json');
+  mkdirSync(path.dirname(contextFile), { recursive: true });
+  writeFileSync(contextFile, JSON.stringify({ events: [{ id: 'console:card:399:delegate:r1', type: 'scheduling.message', subject: 'scheduling:card-delegate:399', detail: JSON.stringify({ project: null }) }] }));
+  try {
+    await assert.rejects(runConsoleWorker({ ...f.turn, contextFile }, f.client), /调度项目资料缺失或不一致（scheduling:card-delegate:399）/);
+  } finally { f.manager.dispose(); }
+});
