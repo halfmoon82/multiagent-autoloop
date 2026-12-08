@@ -33,6 +33,22 @@ test('Antigravity verified full access permits other requests without weakening 
   assert.equal(r.asked.length, 0);
 });
 
+test('Antigravity full access aligns with native: execute/edit asks auto-allow, hard denials unchanged (2026-12-08 主人定：拉齐)', async () => {
+  const launch = { use: 'acp', command: [process.execPath], fullAccess: { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' } };
+  const r = await runKind('normal', e => [
+    exec(`cat a.txt > "${e.outside}"`),
+    edit(e.outside),
+    exec('git push origin main'),
+    exec('git push --force origin feat/x'),
+  ], { launch });
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'allow' }, '重定向越出工作区原出卡，拉齐后放行');
+  assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'allow' }, '编辑越出工作区原出卡，拉齐后放行');
+  assert.deepEqual(r.out(2), { outcome: 'selected', optionId: 'allow' }, '直推 main 原出卡，拉齐后放行');
+  assert.deepEqual(r.out(3), { outcome: 'selected', optionId: 'deny' }, '强推仍硬拒绝');
+  assert.equal(r.asked.length, 0, '完全访问会话一律不出卡');
+  assert.ok(r.audit.slice(0, 3).every(item => item.reason.includes('完全访问放行')));
+});
+
 test('Antigravity without full access retains the owner decision for unknown requests', async () => {
   const requests = [{ toolCall: { toolCallId: 'agy-other', kind: 'other', title: 'unclassified' }, options: ALLOW_ONCE }];
   const launch = { use: 'acp', command: [process.execPath], fullAccess: { supported: true, enabled: false, configId: 'mode', modeId: 'accept-edits' } };
@@ -163,13 +179,14 @@ test('normal: workspace writes, shell and network are approved once (never allow
   assert.equal(r.out(6).outcome, 'cancelled');
   assert.ok(r.audit.slice(0, 6).every(item => item.decision === 'allowed' && item.kind === 'normal'));
 });
-test('Antigravity accept-edits mode keeps protected operations under the console matrix', async () => {
-  const r = await runKind('normal', e => [exec('git push origin main'), { toolCall: { toolCallId: 'unknown-1', kind: 'other', status: 'pending' }, options: ALLOW_ONCE }], {
+test('Antigravity accept-edits mode aligns matrix asks with native full access while hard denials stay denied (2026-12-08 主人定：拉齐)', async () => {
+  const r = await runKind('normal', e => [exec('git push origin main'), exec('git push --force origin feat/x'), { toolCall: { toolCallId: 'unknown-1', kind: 'other', status: 'pending' }, options: ALLOW_ONCE }], {
     launch: { use: 'acp', platform: 'antigravity', command: ['/fixed/agy', 'acp'], fullAccess: { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' } } });
   assert.equal(r.fake.requests.find(request => request.method === 'session/set_mode')?.params.modeId, 'accept-edits');
-  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' }, 'protected branch pushes remain denied');
-  assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'allow' }, 'full access permits other requests without a card');
-  assert.equal(r.audit.length, 2);
+  assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'allow' }, '矩阵 ask（直推 main）拉齐后自动放行，与 nativeGuard 一致');
+  assert.deepEqual(r.out(1), { outcome: 'selected', optionId: 'deny' }, '硬拒绝（强推）仍拒绝');
+  assert.deepEqual(r.out(2), { outcome: 'selected', optionId: 'allow' }, 'full access permits other requests without a card');
+  assert.equal(r.audit.length, 3);
   r.manager.dispose();
 });
 test('unapproved Antigravity design sessions keep Plan Mode when full access is enabled', async () => {
