@@ -9,7 +9,7 @@ const TAG_RE = /^v\d+\.\d+\.\d+$/;
 /** 更新命令只由校验过的 tag 拼出，不含任何来自外部的自由文本。 */
 export function updateCommand(tag) {
   if (!TAG_RE.test(String(tag))) throw new TypeError(`不是合法的控制台 tag：${tag}`);
-  return `git fetch --tags && git checkout ${tag} && npm install`;
+  return `git fetch https://github.com/${UPDATE_REPO}.git --tags && git checkout ${tag} && npm install`;
 }
 
 /** 「交给会话处理」预填的首轮提示词：含目标版本、release 地址、更新命令与重启要求。 */
