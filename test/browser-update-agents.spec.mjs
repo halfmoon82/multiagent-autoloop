@@ -56,7 +56,7 @@ try {
   assert.equal(await page.getByRole('link', { name: '查看 release' }).getAttribute('href'), 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v999.0.0');
   await page.getByRole('button', { name: '复制更新命令' }).click();
   await page.getByRole('button', { name: '已复制' }).waitFor();
-  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /^git fetch --tags && git checkout v999\.0\.0 && npm install$/);
+  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /^git fetch https:\/\/github\.com\/halfmoon82\/multiagent-autoloop\.git --tags && git checkout v999\.0\.0 && npm install$/);
 
   // 交给会话处理：只打开新建会话对话框并预填，不创建会话
   const before = (await (await fetch(`${url}/api/scheduling-sessions`)).json());
