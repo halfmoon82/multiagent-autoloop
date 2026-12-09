@@ -4,15 +4,16 @@
 // 用法：AGENT_AUTOLOOP_HOME=<运行目录> node scripts/pr-review-sweep.mjs [--console http://127.0.0.1:50761] [--json]
 // 登记：读权限审计里普通会话成功的 gh pr create → 按分支查 PR 号 → 按会话项目投该项目审阅规则的事件。
 // 回传：读中台状态里审阅/返工 run 的结论 → 唤醒作者会话（控制台会话消息 API）→ CHANGES 串返工、返工完成串复审。
-// 自愈：审阅中 head 前进自动重派审阅；审阅通过但过宽限未合并自动重派合并（满 3 次升级作者会话）。
+// 自愈：审阅中 head 前进自动重派审阅；审阅轮次僵死（claimed 超 20 分钟无终态，PR_REVIEW_STUCK_MS 可调）自动取消并释放占位后按同 head 重投（满 2 次升级作者会话）；审阅通过但过宽限未合并自动重派合并（满 3 次升级作者会话）。
 // 单项失败只打印、退出码仍为 0（巡检不阻塞主流程，下轮重试）；读不到运行目录配置才以 1 退出。
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { loadConsoleConfig } from '../src/config.mjs';
 import { hubRequest } from '../src/hub.mjs';
 import { createPrReviewSweeper, readRecentAudit } from '../src/pr-review-sweep.mjs';
+import { createReviewClaims } from '../src/review-claim.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -53,11 +54,14 @@ catch (error) { console.error(`没跑成：${error.message}`); process.exit(1); 
 
 const base = localConsole(options.console || process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`);
 
+// gh 绝对路径：launchd 环境 PATH 不含 homebrew，裸 'gh' 会 ENOENT（2026-12-09 巡检实证），按 AGENTS §9 写绝对路径。
+const GH = process.env.AUTOLOOP_GH || (existsSync('/opt/homebrew/bin/gh') ? '/opt/homebrew/bin/gh' : (existsSync('/usr/local/bin/gh') ? '/usr/local/bin/gh' : 'gh'));
+
 // 按分支查 open PR：在会话项目目录里跑 gh（仓库由该目录的 git 远端决定，--repo 缺省时不猜）。
 async function lookupPr({ repo, head, project }) {
   const cwd = project && path.isAbsolute(project) ? project : process.cwd();
   const ghArgs = ['pr', 'list', '--state', 'open', '--head', head, '--limit', '5', '--json', 'number,title,headRefOid,url', ...(repo ? ['--repo', repo] : [])];
-  const { stdout } = await execFileAsync('gh', ghArgs, { cwd, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
+  const { stdout } = await execFileAsync(GH, ghArgs, { cwd, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
   const list = JSON.parse(stdout || '[]');
   const hit = Array.isArray(list) ? list[0] : null;
   if (!hit?.number) return null;
@@ -81,6 +85,13 @@ const sweeper = createPrReviewSweeper({
   postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
   readRuns: async () => (await hubRequest(config, '/v1/state'))?.runs || [],
   wake: (id, text) => consoleFetch(base, `/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: { text } }),
+  // 僵死审阅自愈（#790）：取消卡住的 run（owner 密钥）并释放占位（gh 评论）。
+  cancelRun: id => hubRequest(config, `/v1/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: {} }),
+  releaseClaim: async ({ repo, pr, holder }) => {
+    const claims = createReviewClaims({ gh: GH });
+    const released = await claims.release({ repo, pr, holder });
+    return released;
+  },
   log: line => console.error(line),
 });
 
