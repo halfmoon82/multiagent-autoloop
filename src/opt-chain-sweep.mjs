@@ -6,7 +6,7 @@ import { withStateLockAsync, readDetours } from './detour.mjs';
 import { defaultGit, parseStatusEntries } from './git-safe.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
 import { resolveExecutable } from './platform-probe.mjs';
-import { buildOptReport, buildOptStageEvent, isOptModelDetoured, nextOptStage, optKey, optPlatformId, optStageEventType, redactOptText, selectOptChainRoster, validateOptRequest } from './opt-chain.mjs';
+import { buildOptReport, buildOptStageEvent, isOptModelDetoured, nextOptStage, optKey, optStageAgentId, optStageEventType, redactOptText, selectOptChainRoster, validateOptRequest } from './opt-chain.mjs';
 
 export const OPT_STATE_FILE = 'opt-chain-state.json';
 const MAX_ATTEMPTS = 3;
@@ -46,23 +46,24 @@ export async function snapshotOptWorkspace(project, { git = defaultGit } = {}) {
   return hash.digest('hex');
 }
 
-export async function readOptEnvironment(root) {
+export async function readOptEnvironment(root, { probePlatform: probe } = {}) {
   const { discoverPlatforms } = await import('./platform-models.mjs');
-  const { probePlatform } = await import('./platform-probe.mjs');
+  const { probePlatform, verdictOf } = await import('./platform-probe.mjs');
   const raw = readJson(path.join(root, 'rules.json'), {});
   const settings = readJson(path.join(root, 'platform-models.json'), {});
   const policy = readJson(path.join(root, 'detour-policy.json'), {});
   if (!settings.roles) settings.roles = policy.defaults || {};
-  const preferred = [...new Set([settings.sessions?.design?.platform, ...Object.values(settings.roles || {}).flatMap(pair => [pair.primary, pair.fallback])].filter(Boolean).map(optPlatformId))];
-  const platforms = discoverPlatforms(raw, { catalog: {}, preferred, probe: () => ({}), includeAntigravity: false });
+  // Aliases of a host share discovery, but only the installed platform ID has a stage receiver.
+  const installed = Object.keys(raw.agents || {}).filter(id => raw.rules?.some(rule => rule.to === optStageAgentId(id) && rule.when?.types?.includes(optStageEventType(id))));
+  const platforms = discoverPlatforms({ ...raw, agents: Object.fromEntries(installed.map(id => [id, raw.agents[id]])) }, {
+    catalog: {}, probe: () => ({}), includeAntigravity: false,
+  });
   await Promise.all(platforms.map(async p => {
-    const capability = await probePlatform(raw.agents[p.id]);
-    const { verdictOf } = await import('./platform-probe.mjs');
+    const capability = await (probe || probePlatform)(raw.agents[p.id]);
     p.verdict = verdictOf(raw.agents[p.id], capability);
     p.availability = p.verdict === 'broken' ? 'unavailable' : 'unknown';
   }));
-  // Only installed receivers are selectable; a newly discovered platform needs the normal save/migration path.
-  return { platforms: platforms.filter(p => raw.rules?.some(rule => rule.when?.types?.includes(optStageEventType(p.id)))), settings, detours: readDetours({ root }), agents: raw.agents };
+  return { platforms, settings, detours: readDetours({ root }), agents: raw.agents };
 }
 
 export function createOptChainSweeper({ root, readEnvironment = () => readOptEnvironment(root), postEvent, readEvent, wake,

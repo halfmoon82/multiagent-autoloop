@@ -9,6 +9,7 @@ import { optStageEventType } from '../src/opt-chain.mjs';
 import { applyPlatformModels } from '../src/platform-models.mjs';
 import { planSessionWiring } from '../src/session-wiring-migration.mjs';
 import { createRuntimeOptChain } from '../scripts/opt-chain-sweep.mjs';
+import { readOptEnvironment } from '../src/opt-chain-sweep.mjs';
 
 const consoleDir = fileURLToPath(new URL('..', import.meta.url));
 function fixture(t) {
@@ -91,6 +92,27 @@ test('offline migration installs opt-chain wiring in its existing recoverable tr
   assert.ok(plan.rules.agents['opt-chain-sweep']);
   assert.ok(plan.rules.rules.some(r => r.when.types?.includes(optStageEventType('custom'))));
   assert.deepEqual(JSON.parse(plan.files['rules.json']), plan.rules);
+});
+
+test('runtime discovery preserves the wired platform when design uses another alias of the same host', async t => {
+  const f = fixture(t);
+  f.raw.agents.custom.program = path.join(f.root, 'uninstalled-cli');
+  f.raw.agents['design-alias'] = { ...f.raw.agents.custom };
+  f.settings.sessions.design.platform = 'design-alias';
+  const plan = planSessionWiring({ root: f.root, consoleDir, raw: f.raw, settings: f.settings, projects: [consoleDir], optPlatforms: f.platforms });
+  writeFileSync(path.join(f.root, 'rules.json'), JSON.stringify(plan.rules));
+  writeFileSync(path.join(f.root, 'platform-models.json'), JSON.stringify(f.settings));
+  const environment = await readOptEnvironment(f.root, {
+    probePlatform: async () => ({ executable: true, authStatus: 'authenticated', sessionAdapter: 'native' }),
+  });
+  assert.deepEqual(environment.platforms.map(p => p.id), ['custom']);
+  assert.equal(environment.platforms[0].verdict, 'verified');
+  plan.rules.agents['design-alias'].access = 'full';
+  writeFileSync(path.join(f.root, 'rules.json'), JSON.stringify(plan.rules));
+  const elevatedAlias = await readOptEnvironment(f.root, {
+    probePlatform: async () => ({ executable: true, authStatus: 'authenticated', sessionAdapter: 'native' }),
+  });
+  assert.deepEqual(elevatedAlias.platforms.map(p => p.id), ['custom']);
 });
 
 test('platform save installs opt-chain alongside tier rules under existing validation and backup', async t => {
