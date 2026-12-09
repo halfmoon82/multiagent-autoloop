@@ -551,3 +551,44 @@ test('旧台账里已把不需要模型的轮次记成缺费用时，自动重�
     assert.equal(usage.missingCostRounds, 0, '旧台账的 2 轮缺费用应被重算掉');
   } finally { await close(server); await close(hub.server); }
 });
+
+test('规则改名后旧台账归属不丢：仍计入原项目而不是「未识别」（#88）', async () => {
+  const { root, store, hub, server, url, chainUsageOf } = await setup();
+  try {
+    store.runs = [finished(2, 'V6串行推进', { input: 100, output: 20, cost: 2 })];
+    await chainUsageOf(); // 触发扫描，台账记下 V6串行推进 → /p/v6app
+    const ledger = readLedgerFile(root);
+    assert.equal(ledger.projects['V6串行推进'], '/p/v6app');
+
+    // 规则改名：现役规则不再有旧名字，只剩台账里的历史映射
+    const current = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8'));
+    current.rules = current.rules.map(rule => rule.name === 'V6串行推进' ? { ...rule, name: 'V6推进（改名）' } : rule);
+    writeFileSync(path.join(root, 'rules.json'), JSON.stringify(current));
+
+    const usage = await (await fetch(`${url}/api/project-usage`)).json();
+    const byProject = Object.fromEntries(usage.projects.map(item => [item.key, item]));
+    const v6 = Object.values(byProject).find(item => String(item.project || '').endsWith('v6app'));
+    assert.ok(v6, '旧规则累计必须仍归 v6app 项目');
+    assert.ok(v6.cumulative.tokens >= 120, `旧规则累计不得丢：${JSON.stringify(v6.cumulative)}`);
+    assert.ok(!Object.values(byProject).some(item => item.project === '未识别' && item.cumulative.tokens > 0), '不得落「未识别」');
+  } finally { await close(server); await close(hub.server); }
+});
+
+test('台账体积有界：计费 id 与 seen 按上限保留最近一段（#88）', async () => {
+  process.env.CHAIN_USAGE_COUNTED_MAX = '2';
+  process.env.CHAIN_USAGE_SEEN_MAX = '3';
+  const { root, store, hub, server, chainUsageOf } = await setup();
+  try {
+    store.runs = [finished(5, 'V6串行推进', { input: 1, output: 0 }), finished(4, 'V6串行推进', { input: 1, output: 0 }),
+      finished(3, 'V6串行推进', { input: 1, output: 0 }), finished(2, 'V6串行推进', { input: 1, output: 0 })];
+    const usage = await chainUsageOf();
+    assert.equal(usage.rounds, 4, '轮次仍完整计数');
+    const ledger = readLedgerFile(root);
+    assert.ok(ledger.rules['V6串行推进'].counted.length <= 2, `counted 必须封顶：${ledger.rules['V6串行推进'].counted.length}`);
+    assert.ok(ledger.seen.length <= 3, `seen 必须封顶：${ledger.seen.length}`);
+  } finally {
+    delete process.env.CHAIN_USAGE_COUNTED_MAX;
+    delete process.env.CHAIN_USAGE_SEEN_MAX;
+    await close(server); await close(hub.server);
+  }
+});
