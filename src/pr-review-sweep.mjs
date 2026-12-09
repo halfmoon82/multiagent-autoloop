@@ -26,6 +26,10 @@ const MAX_MERGE_RETRIES = 3;
 const TERMINAL_RUN_STATES = new Set(['done', 'cancelled', 'canceled', 'failed', 'nothing', 'error', 'timeout']);
 const runFinishedAt = run => Date.parse(run?.finished_at ?? run?.finishedAt ?? '') || null;
 const runPrNumber = run => (run?.events || []).map(event => prNumberFromSubject(event?.subject)).find(Boolean) || null;
+// 审阅轮次僵死自愈（#790，2026-12-09 PR #784 实证：claimed 50 分钟无输出、head 未变，巡检原逻辑不重派）。
+// 阈值可用环境变量覆盖；连续重试后仍僵死则停止自动重试并唤醒作者会话。
+const STUCK_REVIEW_MS = Number(process.env.PR_REVIEW_STUCK_MS) > 0 ? Number(process.env.PR_REVIEW_STUCK_MS) : 20 * 60_000;
+const MAX_STUCK_REVIEW_RETRIES = 2;
 
 const execFileAsync = promisify(execFile);
 const readJson = (file, fallback) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; } };
@@ -174,6 +178,8 @@ export async function gitMainCheckout(project) {
  */
 export function createPrReviewSweeper({
   root, readAudit, lookupPr, resolveBranch = async () => null, readRules, repoOf = gitRepoOf, postEvent, readRuns, wake, now = () => Date.now(), log = console.log,
+  // 僵死审阅轮次自愈（#790）：取消卡住的 run 并释放占位；未注入时该自愈整体关闭（测试与只读调用方不受影响）。
+  cancelRun = null, releaseClaim = null,
 } = {}) {
   if (!root) throw new Error('PR 审阅巡检需要运行目录');
   const stateFile = path.join(root, SWEEP_STATE_FILE);
@@ -275,8 +281,39 @@ export function createPrReviewSweeper({
         const route = resolvePrRoute(rules, item.project);
         if (!route) continue;
         if (item.lastHealAt && at - item.lastHealAt < HEAL_GRACE_MS) continue;
-        const busy = runs.some(run => (run.rule === route.reviewRule || run.rule === route.reworkRule)
+        const inflight = runs.filter(run => (run.rule === route.reviewRule || run.rule === route.reworkRule)
           && !TERMINAL_RUN_STATES.has(String(run.state ?? '')) && runPrNumber(run) === item.number);
+        // 僵死审阅自愈（#790）：审阅 run 接了单超阈值仍无终态 → 取消、释放占位、按同 head 重投（事件 ID 加后缀绕开去重）。
+        const stuck = inflight.find(run => run.rule === route.reviewRule && Date.parse(run.createdAt || run.created_at || '') && at - Date.parse(run.createdAt || run.created_at) >= STUCK_REVIEW_MS);
+        if (stuck) {
+          const retries = Number(item.stuckRetry?.count) || 0;
+          if (!cancelRun || !releaseClaim) { /* 未注入自愈依赖：保持原行为，只报错留痕 */ result.errors.push(`${item.repo} PR #${item.number}：审阅 run ${stuck.id} 疑似僵死，但自愈依赖未注入`); continue; }
+          if (retries >= MAX_STUCK_REVIEW_RETRIES) {
+            item.stuck = true;
+            if (item.session) {
+              try { await wake(item.session, `【PR 审阅链】${item.repo ? `${item.repo} ` : ''}PR #${item.number} 的审阅会话连续 ${retries} 次僵死（接单 ${Math.round((at - Date.parse(stuck.createdAt || stuck.created_at)) / 60000)} 分钟无结论），已停止自动重试，请人工查看。`); }
+              catch (error) { result.errors.push(`${item.repo} PR #${item.number}：僵死升级唤醒失败：${error.message}`); }
+            }
+            log(`[pr-review-chain] 审阅连续 ${retries} 次僵死：${item.repo} PR #${item.number} 停止自动重试，已升级作者会话`);
+            continue;
+          }
+          try { await cancelRun(stuck.id); }
+          catch (error) { result.errors.push(`${item.repo} PR #${item.number}：取消僵死审阅 run ${stuck.id} 失败：${error.message}`); continue; }
+          try { await releaseClaim({ repo: item.repo, pr: item.number, holder: `hub-pr-review-${item.number}` }); }
+          catch (error) { result.errors.push(`${item.repo} PR #${item.number}：释放僵死占位失败（继续重投，审阅会先试占位）：${error.message}`); }
+          let prHead = null;
+          try { prHead = (await lookupPr({ repo: item.repo, head: item.branch, project: item.project }))?.headSha || null; } catch { prHead = null; }
+          const event = buildReviewRequest({ repo: item.repo, pr: item.number, branch: item.branch, headSha: prHead || undefined, session: item.session, project: item.project, round: Number(item.round) || 1, type: route.reviewType, subject: route.subject(item.number) });
+          event.id = `${event.id}:stuck-retry-${retries + 1}`;
+          event.summary = `PR #${item.number} 审阅僵死已重投（第 ${retries + 1} 次）`;
+          try { await postEvent(event); }
+          catch (error) { result.errors.push(`${item.repo} PR #${item.number}：僵死重投失败：${error.message}`); continue; }
+          item.stuckRetry = { count: retries + 1, at }; item.lastHealAt = at;
+          result.healed.push(item.number);
+          log(`[pr-review-chain] 审阅僵死自愈：${item.repo} PR #${item.number} 取消 run ${stuck.id}，按同 head 重投（第 ${retries + 1} 次）`);
+          continue;
+        }
+        const busy = inflight.length > 0;
         if (busy) continue;
         let pr = null;
         try { pr = await lookupPr({ repo: item.repo, head: item.branch, project: item.project }); }
