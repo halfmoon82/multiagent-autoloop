@@ -17,7 +17,7 @@
 | 当前状态 | 必须执行的路径 | 完成证据 |
 | --- | --- | --- |
 | 全新安装 | 1.1–1.8 初始化、登记所选平台与项目，然后 1.9 完整迁移与真实验证 | 控制台与 Hub 在线；所选能力逐项核实；项目开发/审阅及调度消息/动作各有唯一消费者 |
-| 已有安装升级 | 先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务 | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留 |
+| 已有安装升级 | 先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务；v2.0.0 起还要在「平台与模型」设置计费方式并保存（见 [v2.0.0 升级说明](2026-12-09-v200-upgrade.md)） | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留；计费方式已保存、计费启动器已生成 |
 | 新增项目或修改平台设置 | 重新读取项目列表与平台设置，按 1.9 检查和补接线 | 新项目与历史项目遵守同一工作区契约；DAG 开发/审阅含启用的分档路由，无重复消费者 |
 | 只有单轮 CLI 能力的平台 | 按七平台表登记 command，并明确 adapter:none 的能力范围 | 单轮任务可用不计为普通/设计/调度持续会话通过；不为凑全链路安装用户未选的平台 |
 
@@ -402,10 +402,12 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
   ```
   - 退出码 0（≥ 2 个已核实认证且可写平台）→ 走下面的动作。
   - 退出码 1（平台不足）→ 跳过分档，不打扰用户；单平台新装在 1.9 完整迁移时沿用唯一登记平台建立不分档设置、无备用；未核实认证的平台不能计入可写平台数。
-- **动作**：请用户打开 `http://127.0.0.1:50761` →「管理后台」→「平台与模型」。核对每个平台展示的精确模型 ID 和状态；保留用户已有模型字符串。只从已发现目录选择模型，确认轻/标准/重档与工作分配后保存，并把用户确认的精确模型 ID 回填到 `config.json.selectedPlatforms`。
+- **动作**：请用户打开 `http://127.0.0.1:50761` →「管理后台」→「平台与模型」。核对每个平台展示的精确模型 ID 和状态；保留用户已有模型字符串。只从已发现目录选择模型，确认轻/标准/重档与工作分配后保存，并把用户确认的精确模型 ID 回填到 `config.json.selectedPlatforms`。同一页面「计费方式」区为每个平台选择「套餐」或「按量计费」（确实不确定可留「尚未设置」）：保存会为原生 Codex / Claude 安装计费采集启动器并生成 `billing-launchers/`，未设置计费方式的平台费用只会显示「计费方式未确定」。迁移脚本不装计费启动器，升级后必须在这里保存一次。
 - **验证**：
   ```bash
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const ok=Boolean(r.lastSaved)&&r.platforms.some(p=>p.tiers);console.log(ok?"ok":"分档尚未保存");process.exit(ok?0:1)'
+  # 计费方式：逐平台打印，unknown 表示尚未设置（允许，但费用只显示未确定）
+  curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(r.platforms.map(p=>p.id+"="+p.billingMode).join(" "))'
   ```
 - **失败修复**：页面提示「三档要么都填，要么都不填」或「模型名不合法」→ 按提示改后再保存；「主/备平台必须是已登记的平台」或「主平台和备用平台不能相同」→ 在「工作分配」里改选两个列表中实际存在的不同平台；「是只读执行者，不能承担…」→ 选可写平台；平台列表为空 → 回到 1.6 检查 `agents` 登记。
 - **配置一致性**：`config.json.selectedPlatforms[].model`、基础默认、三档、角色主备、会话平台与 `projectRoots` 六处如何互相咬合、基础默认被账号限制时怎么改（管理后台不编辑基础默认），按 [configuring-runtime 技能](skills/configuring-runtime/SKILL.md) 的「配置一致性」表执行；`selectedPlatforms` 回填的是模板执行者的基础默认精确 ID。
