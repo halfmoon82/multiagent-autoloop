@@ -169,6 +169,7 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
     workerCapacity: Number.isSafeInteger(config.worker?.capacity) && config.worker.capacity > 0 ? config.worker.capacity : null,
     // 事件 API 用 source 密钥认证；缺失时保持 null，由调用处 fail closed，绝不回退 owner 密钥。
     sourceKey: typeof config.source?.key === 'string' && config.source.key ? config.source.key : null,
+    sourceName: typeof config.source?.name === 'string' && config.source.name ? config.source.name : null,
     rulesFile: path.join(root, 'rules.json'),
     cliPath: path.join(root, 'app', 'bin', 'agent-autoloop.ts'),
     publicHost: resolvePublicHost(config.publicHost),

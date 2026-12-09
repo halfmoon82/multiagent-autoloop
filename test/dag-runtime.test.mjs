@@ -9,6 +9,10 @@ import { createController } from '../src/dag-controller.mjs';
 import { createBlockedEvidence, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, startDagControllers, MIN_POLL_MS } from '../src/dag-runtime.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ensureMirror } from '../src/dag-mirror.mjs';
+import { buildRules } from '../src/platform-models.mjs';
+import { createCrossPlatformApproachChooser } from '../src/dag-approach.mjs';
+import { resolveWorkerLaunch } from '../src/console-acp-worker.mjs';
+import { dagPlatformEventType } from '../src/dag-routing.mjs';
 import { makeRepo, sh } from './helpers-git.mjs';
 import { mkNode, setup } from './dag-fakes.mjs';
 
@@ -397,34 +401,91 @@ test('createDagRuntime：真实 publisher 使用控制器 mirror，不受 worker
   assert.equal(sh(mirror.mirrorPath, 'rev-parse', 'refs/heads/main'), mirror.baseCommit);
 });
 
-test('createDagRuntime defaults to the cross-platform approach chooser after three failures', async () => {
+for (const { label, available, target, noRoutes, detours, disabled, paused } of [
+  { label: '3 platforms', available: 3, target: 'second' },
+  { label: '3 platforms with preferred fallback detoured', available: 3, target: 'third', detours: ['second'] },
+  { label: '2 platforms, tiers disabled', available: 2, target: 'second', disabled: true },
+  { label: '2 platforms with preferred fallback detoured', available: 2, target: 'first', detours: ['second'] },
+  { label: '2 platforms without cross-platform rules', available: 2, target: 'first', noRoutes: true },
+  { label: '2 platforms with Hub pausing the alternate and losing the fallback response', available: 2, target: 'first', paused: true },
+  { label: '1 platform', available: 1, target: 'first' },
+  { label: '0 available platforms', available: 0, target: 'first' },
+]) test(`third failure routes and records the actual worker: ${label}`, async () => {
   const { project, remote } = makeRepo();
   const stateRoot = mkdtempSync(path.join(tmpdir(), 'dag-runtime-approach-'));
   const mirror = await ensureMirror({ root: stateRoot, remoteUrl: remote, baseBranch: 'main' });
   const store = createRunStore({ directory: path.join(stateRoot, 'dag-runs') });
   const root = store.createRun({ project, remoteUrl: remote, mirrorPath: mirror.mirrorPath, baseBranch: mirror.baseBranch, baseCommit: mirror.baseCommit,
     planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')] });
-  const config = { root: stateRoot, rulesFile: path.join(stateRoot, 'rules.json') };
-  writeFileSync(config.rulesFile, JSON.stringify({ agents: {
-    first: { use: 'acp', command: [process.execPath], access: 'edit', worker: 'local', model: 'first-fixture' },
-    second: { use: 'acp', command: ['/bin/sh'], access: 'edit', worker: 'local', model: 'second-fixture' },
-  }, rules: [{ to: 'first', when: { types: [dagEventType(project, 'dev')] } }] }));
-  writeFileSync(path.join(stateRoot, 'platform-models.json'), JSON.stringify({ enabled: false, platforms: {} }));
-  writeFileSync(path.join(stateRoot, 'detour-policy.json'), JSON.stringify({ defaults: { dev: { primary: 'first', fallback: 'second' } } }));
-  const dispatched = []; let event = 0;
+  const config = { root: stateRoot, rulesFile: path.join(stateRoot, 'rules.json'), sourceName: 'console' };
+  const ids = ['first', 'second', 'third'].slice(0, Math.max(1, available));
+  const agents = Object.fromEntries(ids.map(id => [id,
+    { use: 'acp', command: [path.join(stateRoot, id)], access: 'edit', worker: 'local', model: `${id}-default` }]));
+  const pair = { primary: 'first', fallback: ids[1] || 'first' };
+  const settings = { enabled: !disabled, roles: { dev: pair, review: pair, coord: pair }, sessions: { coord: { tier: 'standard' } },
+    platforms: Object.fromEntries(ids.map(id => [id, { light: `${id}-light`, standard: `${id}-standard`, heavy: `${id}-heavy` }])) };
+  const raw = buildRules({ agents, sources: { console: {} }, rules: [] }, settings, { dagProjects: [project] });
+  if (noRoutes) {
+    const ordinary = ['dev', 'dev.light', 'dev.standard', 'dev.heavy', 'review', 'review.standard', 'review.heavy'];
+    raw.rules = raw.rules.filter(rule => !rule.when.types[0].startsWith('dag.') || ordinary.some(role => rule.when.types[0] === dagEventType(project, role)));
+  }
+  writeFileSync(config.rulesFile, JSON.stringify(raw));
+  writeFileSync(path.join(stateRoot, 'platform-models.json'), JSON.stringify(settings));
+  writeFileSync(path.join(stateRoot, 'detour-policy.json'), JSON.stringify({ defaults: { dev: pair } }));
+  writeFileSync(path.join(stateRoot, 'detours.json'), JSON.stringify({ detours: (detours || []).map(id =>
+    ({ status: 'detoured', blockedAgent: `coord-acp-${id}-tier-light`, blockedModel: `${id}-light` })) }));
+  const dispatched = []; const rejected = []; const duplicates = [];
+  const acknowledged = new Map();
+  let event = 0;
   const request = async (config, p, opts = {}) => {
-    if (p === '/v1/events' && opts.method === 'POST') { dispatched.push(JSON.parse(opts.body.detail)); return { event: ++event }; }
+    if (p === '/v1/events' && opts.method === 'POST') {
+      if (acknowledged.has(opts.body.id)) {
+        duplicates.push(opts.body.id);
+        return acknowledged.get(opts.body.id);
+      }
+      const receivers = raw.rules.filter(rule => rule.when.source === 'console' && rule.when.types.includes(opts.body.type));
+      assert.equal(receivers.length, 1);
+      const receiver = receivers[0];
+      if (paused && opts.body.type === dagPlatformEventType(project, 'dev', 'standard', 'second')) {
+        rejected.push(opts.body.id);
+        return { event: ++event, routed: [], paused: [receiver.name] };
+      }
+      const agent = raw.agents[receiver.to];
+      const detail = JSON.parse(opts.body.detail);
+      const { launch } = resolveWorkerLaunch(config, { cwd: detail.worktree, dagContext: detail, command: agent.command, model: agent.model });
+      dispatched.push({ detail, launch });
+      const result = { event: ++event, routed: [receiver.name] };
+      acknowledged.set(opts.body.id, result);
+      if (paused && opts.body.id.endsWith(':fallback')) throw new Error('simulated lost Hub response');
+      return result;
+    }
     return { runs: [{ run: 1, state: 'done' }] };
   };
-  const ctl = await createDagRuntime({ rootRun: root, config, store, request, gh: {}, sharedDeps: null });
+  const chooseApproach = createCrossPlatformApproachChooser({ config, probe: () => ({ verdict: available ? 'unknown' : 'broken' }) });
+  const ctl = await createDagRuntime({ rootRun: root, config, store, request, gh: {}, sharedDeps: null, chooseApproach });
   await ctl.tick();
   for (let i = 0; i < 3; i++) {
     const run = store.listRuns().filter(run => run.nodeId === 'a' && run.role === 'dev').sort((a, b) => a.generation - b.generation || a.attempt - b.attempt).at(-1);
     store.advance(run.runId, { advanceId: run.expectedAdvanceId, runId: run.runId, nodeId: 'a', role: 'dev', generation: run.generation, attempt: run.attempt, outcome: 'failed' });
     await ctl.tick();
   }
-  assert.equal(dispatched.at(-1).model, 'second-fixture');
-  assert.match(ctl.snapshot().approachChanges[0].reason, /first.*second/);
+  if (paused) {
+    const restarted = await createDagRuntime({ rootRun: store.getRun(root.runId), config, store, request, gh: {}, sharedDeps: null, chooseApproach });
+    await restarted.tick();
+    assert.equal(rejected.length, 1);
+    assert.deepEqual(duplicates, [`${rejected[0]}:fallback`]);
+  }
+  assert.equal(dispatched.length, 4);
+  const { detail, launch } = dispatched.at(-1);
+  const model = `${target}-${disabled ? 'default' : 'standard'}`;
+  assert.equal(launch.platform, disabled ? target : `${target}-tier-standard`);
+  assert.equal(launch.model, model);
+  assert.equal(detail.model, model);
+  const { nodes, approachChanges } = ctl.snapshot();
+  assert.equal(nodes.a.model, model);
+  assert.equal(nodes.a.platform, target);
+  assert.equal(approachChanges[0].model, model);
+  assert.match(approachChanges[0].reason, target === 'first' ? /同平台升档（无跨平台路由）/ : new RegExp(`first.*${target}`));
 });
 
 test('defaultRunTests uses a sanitized environment without controller-only variables', async () => {
