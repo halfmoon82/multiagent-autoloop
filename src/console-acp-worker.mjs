@@ -186,7 +186,7 @@ export class ConsoleWorkerRequests {
   finish(id) {
     const entry = this.requests.get(requestIdentity(id));
     if (!entry || entry.cancelled) throw new Error('worker request is unavailable or cancelled');
-    if (entry.reply) return { text: entry.reply };
+    if (entry.reply) return { text: entry.reply, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}) };
     const current = this.manager.list().find(item => item.id === entry.session?.id);
     // ACP can concatenate commentary and final chunks without a message boundary.
     // Restore only the transport fence's line boundary; never rewrite its payload.
@@ -207,7 +207,8 @@ export class ConsoleWorkerRequests {
       } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
     }
     entry.reply = text;
-    return { text };
+    entry.billingUsage = current.billingUsage || null;
+    return { text, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}) };
   }
 
   async cancel(id) {
@@ -300,7 +301,8 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         const text = current.messages?.filter(item => item.role === 'agent').at(-1)?.text;
         if (current.stopReason !== 'end_turn' || !text?.trim()) throw new Error('worker ended without a completed text response');
         const completed = await request(`/api/worker-sessions/${requestId}/finish`, {});
-        emit({ type: 'result', subtype: 'success', result: completed.text, session: requestId, text: completed.text, finished: true });
+        emit({ type: 'result', subtype: 'success', result: completed.text, session: requestId, text: completed.text, finished: true,
+          ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) });
         return completed.text;
       }
       if (Date.now() >= deadline) throw new Error('worker console session timed out');

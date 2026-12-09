@@ -1,41 +1,16 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { resolveCodexThreadModel } from './run-model.mjs';
 import { readBillingSnapshot } from './billing-snapshot.mjs';
+import { calculateProviderCost, PRICE_DATE, OPENAI_PRICE_SOURCE, SHORT_CONTEXT_MAX_INPUT, tokenCount } from './provider-cost.mjs';
+import { ClaudeUsageCollector, nativeClaudeBillingUsage } from './provider-usage.mjs';
 
-export const OFFICIAL_COST_PRICE_DATE = '2026-12-04';
-export const OFFICIAL_COST_SOURCE = 'https://developers.openai.com/api/docs/pricing';
-
-const PRICES = Object.freeze({
-  'gpt-6.1-sol': Object.freeze({ input: 2, cachedInput: 0.1, output: 10 }),
-  'gpt-6.1-terra': Object.freeze({ input: 1, cachedInput: 0.05, output: 5 }),
-  'gpt-6-luna': Object.freeze({ input: 0.1, cachedInput: 0.01, output: 0.5 }),
-});
-const TOKENS_PER_MILLION = 1_000_000;
-const SHORT_CONTEXT_MAX_INPUT = 272_000;
+export const OFFICIAL_COST_PRICE_DATE = PRICE_DATE;
+export const OFFICIAL_COST_SOURCE = OPENAI_PRICE_SOURCE;
 const RESULT_TTL_MS = 15_000;
 const terminalCache = new Map();
 const runningCache = new Map();
 
-const tokenCount = value => Number.isSafeInteger(value) && value >= 0;
-
-export function calculateCodexOfficialCost({ model, usage } = {}) {
-  const rates = PRICES[String(model || '').trim()];
-  if (!rates || !usage || typeof usage !== 'object' || Array.isArray(usage)) return null;
-  const { input_tokens: input, cached_input_tokens: cached, cache_write_input_tokens: cacheWrite = 0, output_tokens: output } = usage;
-  if (![input, cached, cacheWrite, output].every(tokenCount) || cached > input || input > SHORT_CONTEXT_MAX_INPUT || cacheWrite > 0) return null;
-  const uncached = input - cached;
-  const amount = (uncached * rates.input + cached * rates.cachedInput + output * rates.output) / TOKENS_PER_MILLION;
-  return {
-    amount,
-    currency: 'USD',
-    source: 'openai-standard-api',
-    sourceUrl: OFFICIAL_COST_SOURCE,
-    priceDate: OFFICIAL_COST_PRICE_DATE,
-    coverage: 'text-tokens-standard-short-context',
-    model: String(model),
-  };
-}
+export const calculateCodexOfficialCost = options => calculateProviderCost({ ...options, provider: 'openai' });
 
 function runDirectories(root, runId) {
   const runsRoot = path.join(root, 'worker', 'runs');
@@ -50,6 +25,7 @@ function runDirectories(root, runId) {
 function completedUsageEvents(file) {
   const events = [];
   let threadId = null;
+  let claude = new ClaudeUsageCollector();
   let text;
   try { text = readFileSync(file, 'utf8'); } catch { return events; }
   for (const line of text.split(/\r?\n/)) {
@@ -57,13 +33,19 @@ function completedUsageEvents(file) {
     try { event = JSON.parse(line); } catch { continue; }
     if (event?.type === 'thread.started' && typeof event.thread_id === 'string') threadId = event.thread_id;
     else if (event?.type === 'turn.completed') events.push({ threadId, usage: event.usage });
+    else if (event?.type === 'turn.failed' || (event?.finished === true && event.error)) events.push({ providerResult: true, evidence: null });
+    else if (event?.type === 'assistant') claude.observe(event);
+    else if (event?.type === 'result') {
+      events.push({ evidence: event.billingUsage || nativeClaudeBillingUsage(event, claude), identity: event.session || event.uuid || null, providerResult: true });
+      claude = new ClaudeUsageCollector();
+    }
   }
   return events;
 }
 
 function priceAccumulatedTurn(homeDir, threadId, usage) {
   if (!/^[a-f0-9-]{36}$/i.test(threadId)) return null;
-  if (!['input_tokens', 'cached_input_tokens', 'output_tokens'].every(key => tokenCount(usage?.[key]))) return null;
+  if (!['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens'].every(key => tokenCount(usage?.[key]))) return null;
   const files = [];
   const base = path.join(homeDir, '.codex', 'sessions');
   try {
@@ -81,11 +63,16 @@ function priceAccumulatedTurn(homeDir, threadId, usage) {
   let previous = Object.fromEntries(keys.map(key => [key, 0]));
   let turn = null;
   const matches = [];
+  const knownModels = new Set();
+  let sawTurn = false;
   for (const line of lines) {
     let event;
     try { event = JSON.parse(line); } catch { continue; }
     const payload = event?.payload;
+    if (event.type === 'session_meta' && (payload?.model || event.model)) knownModels.add(payload?.model || event.model);
+    if (event.type === 'turn_context' && payload?.model) knownModels.add(payload.model);
     if (event.type === 'event_msg' && payload?.type === 'task_started') {
+      sawTurn = true;
       turn = { id: payload.turn_id, model: null, totals: Object.fromEntries(keys.map(key => [key, 0])), amount: 0, valid: true, requests: 0 };
     } else if (event.type === 'turn_context' && turn && payload?.turn_id === turn.id) {
       if (turn.model && turn.model !== payload.model) turn.valid = false;
@@ -94,12 +81,12 @@ function priceAccumulatedTurn(homeDir, threadId, usage) {
       const total = payload.info.total_token_usage;
       const last = payload.info.last_token_usage;
       const delta = Object.fromEntries(keys.map(key => [key, (total[key] ?? 0) - previous[key]]));
-      const valid = keys.slice(0, 3).every(key => tokenCount(total[key])) && keys.every(key => tokenCount(total[key] ?? 0) && tokenCount(delta[key]));
+      const valid = keys.every(key => tokenCount(total[key]) && tokenCount(delta[key]));
       if (!valid) { if (turn) turn.valid = false; continue; }
       previous = Object.fromEntries(keys.map(key => [key, total[key] ?? 0]));
       if (!turn || keys.every(key => delta[key] === 0)) continue;
-      if (!last || !keys.slice(0, 3).every(key => tokenCount(last[key])) || !keys.every(key => delta[key] === (last[key] ?? 0))) turn.valid = false;
-      const price = calculateCodexOfficialCost({ model: turn.model, usage: delta });
+      if (!last || !keys.every(key => tokenCount(last[key]) && delta[key] === last[key])) turn.valid = false;
+      const price = calculateCodexOfficialCost({ model: turn.model, usage: delta, perRequest: true });
       if (!price) turn.valid = false;
       else turn.amount += price.amount;
       for (const key of keys) turn.totals[key] += delta[key];
@@ -109,17 +96,24 @@ function priceAccumulatedTurn(homeDir, threadId, usage) {
       turn = null;
     }
   }
-  return matches.length === 1 ? { amount: matches[0].amount, model: matches[0].model } : null;
+  if (matches.length === 1) return { amount: matches[0].amount, model: matches[0].model,
+    source: 'openai-standard-api', sourceUrl: OPENAI_PRICE_SOURCE, priceDate: PRICE_DATE, coverage: 'text-tokens-standard-per-request' };
+  // Legacy single-model rollouts without turn accounting can still prove a
+  // short-context upper bound. A thread's latest model cannot price old turns.
+  return !sawTurn && knownModels.size === 1 ? calculateCodexOfficialCost({ model: [...knownModels][0], usage }) : null;
 }
 
 export function probeCodexRun({ root, homeDir = process.env.HOME, runId, terminal = true, now = () => Date.now() } = {}) {
   const id = Number(runId);
   if (!root || !Number.isSafeInteger(id) || id < 1 || !homeDir) return null;
   const key = `${path.resolve(root)}:${id}`;
+  const remember = result => {
+    (terminal ? terminalCache : runningCache).set(key, { at: now(), result });
+    return result;
+  };
   const terminalHit = terminalCache.get(key);
   if (terminalHit) {
-    if (terminalHit.result) return terminalHit.result;
-    if (now() - terminalHit.at < RESULT_TTL_MS) return null;
+    if (now() - terminalHit.at < RESULT_TTL_MS) return terminalHit.result;
     terminalCache.delete(key);
   }
   const cached = runningCache.get(key);
@@ -128,49 +122,74 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
   let amount = 0;
   const models = new Set();
   let completed = 0;
+  const sources = new Map();
+  const seen = new Map();
   const events = [];
   for (const dir of runDirectories(root, id)) {
+    const mode = readBillingSnapshot(dir)?.mode || 'unknown';
+    if (mode === 'subscription') continue;
+    if (mode !== 'pay-as-you-go') { events.push({ mode }); continue; }
     let files = [];
-    try { files = readdirSync(dir).filter(name => /^stdout-\d+\.log$/.test(name)).sort(); } catch { continue; }
+    try { files = readdirSync(dir).filter(name => /^stdout-\d+\.log$/.test(name)).sort(); }
+    catch { events.push({ mode: 'unknown' }); continue; }
     for (const name of files) {
-      const mode = readBillingSnapshot(dir)?.mode || 'unknown';
-      events.push(...completedUsageEvents(path.join(dir, name)).map(event => ({ ...event, mode })));
+      const found = completedUsageEvents(path.join(dir, name));
+      events.push(...(found.length ? found.map(event => ({ ...event, mode })) : [{ mode: 'unknown' }]));
     }
+    if (!files.length) events.push({ mode: 'unknown' });
   }
   for (const event of events) {
     if (event.mode === 'subscription') continue;
     if (event.mode !== 'pay-as-you-go') {
-      if (terminal) terminalCache.set(key, { at: now(), result: null });
-      else runningCache.set(key, { at: now(), result: null });
-      return null;
+      return remember(null);
     }
-    const model = event.threadId ? resolveCodexThreadModel(homeDir, event.threadId, { now }) : null;
+    if (event.providerResult) {
+      const evidence = event.evidence;
+      if (event.identity) {
+        const fingerprint = JSON.stringify([event.mode, evidence]);
+        if (seen.has(event.identity)) {
+          if (seen.get(event.identity) === fingerprint) continue;
+          return remember(null);
+        }
+        seen.set(event.identity, fingerprint);
+      }
+      if (evidence?.version !== 1 || !Array.isArray(evidence.rows) || !evidence.rows.length || evidence.rows.length > 4096) return remember(null);
+      for (const row of evidence.rows) {
+        const priced = calculateProviderCost({ provider: evidence.provider, model: row?.model, usage: row?.usage })
+          || (evidence.provider === 'openai' && row?.usage?.input_tokens > SHORT_CONTEXT_MAX_INPUT
+            ? priceAccumulatedTurn(homeDir, evidence.sessionId, row.usage) : null);
+        if (!priced) return remember(null);
+        if (evidence.provider === 'openai' && priced.model !== row.model) return remember(null);
+        amount += priced.amount; models.add(priced.model);
+        if (priced.source) sources.set(priced.source, { source: priced.source, sourceUrl: priced.sourceUrl, priceDate: priced.priceDate, coverage: priced.coverage });
+      }
+      completed++;
+      continue;
+    }
     const unique = events.filter(other => other.threadId === event.threadId &&
       ['input_tokens', 'cached_input_tokens', 'output_tokens', 'cache_write_input_tokens'].every(key => (other.usage?.[key] ?? 0) === (event.usage?.[key] ?? 0))).length === 1;
-    const priced = calculateCodexOfficialCost({ model, usage: event.usage }) ||
-      (unique && event.usage?.input_tokens > SHORT_CONTEXT_MAX_INPUT && event.threadId ? priceAccumulatedTurn(homeDir, event.threadId, event.usage) : null);
+    const priced = event.threadId && (unique || event.usage?.input_tokens <= SHORT_CONTEXT_MAX_INPUT)
+      ? priceAccumulatedTurn(homeDir, event.threadId, event.usage) : null;
     if (!priced) {
-      if (terminal) terminalCache.set(key, { at: now(), result: null });
-      else runningCache.set(key, { at: now(), result: null });
-      return null;
+      return remember(null);
     }
     amount += priced.amount;
-    models.add(priced.model || model);
+    models.add(priced.model);
+    sources.set('openai-standard-api', { source: 'openai-standard-api', sourceUrl: OFFICIAL_COST_SOURCE, priceDate: PRICE_DATE, coverage: 'text-tokens-standard-per-request-or-short-context' });
     completed += 1;
   }
   const result = completed ? {
     amount,
     currency: 'USD',
-    source: 'openai-standard-api',
-    sourceUrl: OFFICIAL_COST_SOURCE,
+    source: sources.size === 1 ? [...sources.keys()][0] : 'official-standard-api',
+    sourceUrl: sources.size === 1 ? [...sources.values()][0].sourceUrl : null,
+    sources: [...sources.values()],
     priceDate: OFFICIAL_COST_PRICE_DATE,
-    coverage: 'text-tokens-standard-short-context',
+    coverage: 'text-tokens-standard',
     models: [...models].sort(),
     completedTurns: completed,
   } : null;
-  if (terminal) terminalCache.set(key, { at: now(), result });
-  else runningCache.set(key, { at: now(), result });
-  return result;
+  return remember(result);
 }
 
 export function attachOfficialCostToRuns({ root, homeDir, runs = [] } = {}) {
