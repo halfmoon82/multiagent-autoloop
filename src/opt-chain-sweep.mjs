@@ -7,7 +7,7 @@ import { defaultGit, parseStatusEntries } from './git-safe.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
 import { resolveExecutable } from './platform-probe.mjs';
 import { localConsoleUrl } from './console-acp-plugin.mjs';
-import { buildOptReport, buildOptStageEvent, isOptModelDetoured, nextOptStage, optKey, optStageAgentId, optStageEventType, redactOptText, selectOptChainRoster, validateOptRequest } from './opt-chain.mjs';
+import { buildOptReport, buildOptStageEvent, buildOptStagePrompt, isOptModelDetoured, nextOptStage, optKey, optStageAgentId, optStageEventType, redactOptText, selectOptChainRoster, validateOptRequest } from './opt-chain.mjs';
 
 export const OPT_STATE_FILE = 'opt-chain-state.json';
 const MAX_ATTEMPTS = 3;
@@ -27,6 +27,15 @@ function readState(root) {
   const state = readJson(path.join(root, OPT_STATE_FILE), { chains: {} });
   if (!state?.chains || typeof state.chains !== 'object' || Array.isArray(state.chains)) throw new Error('opt-chain 状态格式无效');
   return state;
+}
+
+const resultPath = (root, eventId) => path.join(root, 'opt-chains', `${optKey(eventId)}.result.json`);
+function readStageResult(root, chain) {
+  const result = readJson(resultPath(root, chain.eventId), null);
+  const platform = chain.roster.stages[chain.stage];
+  if (result?.eventId !== chain.eventId || result.platform !== platform.id || result.model !== platform.model
+    || typeof result.summary !== 'string' || !result.summary.trim() || result.summary.length > 6000) throw new Error('优化棒次缺少匹配的完整结论；不能用 Hub 首行摘要代替源码证据');
+  return redactOptText(result.summary);
 }
 
 export async function snapshotOptWorkspace(project, { git = defaultGit } = {}) {
@@ -171,9 +180,9 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
             if (runs.length > 1) throw new Error('优化事件存在多个接收者，拒绝采信混合结果');
             const run = runs[0];
             if (await snapshot(chain.project) !== chain.baseline) terminal(chain, '只读护栏：目标工作区出现新增或变化的脏改动；保留已得证据并停止编排');
-            else if (run?.state === 'done' && run.summary?.trim()) {
+            else if (run?.state === 'done') {
               const p = chain.roster.stages[chain.stage];
-              const summary = redactOptText(run.summary);
+              const summary = readStageResult(root, chain);
               let next;
               try { next = nextOptStage({ ...chain, summary, mode: chain.roster.mode }); }
               catch (error) { failStage(chain, error.message); }
@@ -239,7 +248,7 @@ export async function runOptChainStage({ root, platform, events, manager, resolv
     owned = true;
   }
   try {
-    const session = await manager.start({ kind: 'design', project: realpathSync(chain.project), planApproved: false, prompt: detail.prompt,
+    const session = await manager.start({ kind: 'design', project: realpathSync(chain.project), planApproved: false, prompt: buildOptStagePrompt(chain),
       workerLaunch: { ...launch, readOnly: true, fullAccess: { enabled: false } }, workerSignal: signal });
     sessionId = session.id;
     const deadline = Date.now() + timeoutMs;
@@ -252,7 +261,10 @@ export async function runOptChainStage({ root, platform, events, manager, resolv
         if (view.stopReason && view.stopReason !== 'end_turn') throw new Error('优化核验未正常完成');
         const reply = view.messages?.filter(m => m.role === 'agent').at(-1)?.text;
         if (!reply?.trim()) throw new Error('优化核验没有返回结论');
-        return redactOptText(reply);
+        const summary = redactOptText(reply);
+        // Hub stores only the first stdout line; preserve complete evidence before reporting success.
+        atomic(resultPath(root, expected.id), { eventId: expected.id, platform, model: detail.model, summary });
+        return summary;
       }
       await delay(100, undefined, { signal });
     }

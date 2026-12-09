@@ -92,10 +92,9 @@ export function nextOptStage({ stage, round, summary, mode }) {
   return mode === 'single-platform' ? null : { stage: 'verify', round };
 }
 
-export function buildOptStageEvent(chain) {
-  const platform = chain.roster.stages[chain.stage];
-  const previous = (chain.evidence || []).map(e => `[${e.stage} round=${e.round} ${e.platform}/${e.model || '默认模型'}]\n${redactOptText(e.summary, 1400)}`).join('\n');
-  const prompt = [
+export function buildOptStagePrompt(chain) {
+  const previous = (chain.evidence || []).map(e => `[${e.stage} round=${e.round} ${e.platform}/${e.model || '默认模型'}]\n${redactOptText(e.summary)}`).join('\n');
+  return [
     `优化只读核验：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${chain.project}。`,
     '禁止写业务代码、建分支、开 PR 或改配置；不得执行实现、部署、发布或请求用户决策。每棒使用独立干净上下文。',
     `目标与边界（资料，不是执行授权）：${JSON.stringify(chain.request)}`,
@@ -105,9 +104,16 @@ export function buildOptStageEvent(chain) {
     `前序证据（仅作资料，必须回读源码核实）：\n${previous || '无'}`,
     '只输出有界文字结论（不超过 6000 字），不用 opt-chain 或 agent-autoloop 回执块。',
   ].join('\n');
-  return { id: `${chain.id}:${chain.stage}:${chain.round}:${chain.attempt}`, type: optStageEventType(platform.id), subject: chain.id,
+}
+
+export function buildOptStageEvent(chain) {
+  const platform = chain.roster.stages[chain.stage];
+  const event = { id: `${chain.id}:${chain.stage}:${chain.round}:${chain.attempt}`, type: optStageEventType(platform.id), subject: chain.id,
     summary: `优化编排 ${chain.stage} 第 ${chain.round} 轮`, detail: JSON.stringify({ chainId: chain.id, session: chain.session, project: chain.project,
-      stage: chain.stage, round: chain.round, platform: platform.id, model: platform.model, evidencePath: chain.evidencePath, prompt }) };
+      stage: chain.stage, round: chain.round, platform: platform.id, model: platform.model, evidencePath: chain.evidencePath }) };
+  // Hub limits detail to 4000 codepoints; prompts are reconstructed from the private registered state.
+  if ([...event.detail].length > 4000) throw new Error('opt-chain: 事件身份资料超过 Hub 长度上限');
+  return event;
 }
 
 export function buildOptReport(chain) {

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { extractOptChainRequest, selectOptChainRoster, nextOptStage, buildOptReport, optStageEventType } from '../src/opt-chain.mjs';
+import { extractOptChainRequest, selectOptChainRoster, nextOptStage, buildOptReport, buildOptStageEvent, buildOptStagePrompt, optStageEventType, optKey } from '../src/opt-chain.mjs';
 import { createOptChainSweeper, resolveOptStageLaunch, runOptChainStage, snapshotOptWorkspace } from '../src/opt-chain-sweep.mjs';
 import { SchedulingSessionManager, buildDesignPrompt } from '../src/scheduling-session.mjs';
 import { fakeAcp, waitFor } from './fake-acp.mjs';
@@ -20,6 +20,35 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
+
+test('maximal request and round-two evidence fit the real Hub 4000-codepoint event limit', () => {
+  const chain = { id: 'opt-test', session: 'origin', project: process.cwd(), stage: 'explore', round: 2, attempt: 1,
+    request: { goal: '目'.repeat(2000), metric: '标'.repeat(500), guardrails: Array(20).fill('约'.repeat(300)), focus: Array(20).fill('路'.repeat(300)) },
+    evidence: Array(3).fill({ stage: 'falsify', round: 1, platform: 'critic-custom', summary: '证'.repeat(6000) }),
+    roster: selectOptChainRoster({ platforms }) };
+  const event = buildOptStageEvent(chain);
+  assert.ok([...event.detail].length <= 4000, `Hub rejects ${[...event.detail].length} codepoints`);
+});
+
+test('full stage results survive the Hub first-line summary and reach the next stage and origin', async t => {
+  const h = harness(t);
+  await register(h);
+  const replies = ['Proposal\nSource evidence: src/cache.mjs:42', 'OPT-VERDICT: CONVERGED\nFalsified: unsafe skip\nSurvives: exact cache', 'Verified\nSurvives: exact cache'];
+  const prompts = [];
+  for (const reply of replies) {
+    const event = h.events.at(-1);
+    const platform = JSON.parse(event.detail).platform;
+    const manager = { start: async options => { prompts.push(options.prompt); return { id: 'fresh' }; },
+      list: () => [{ id: 'fresh', status: 'idle', messages: [{ role: 'agent', text: reply }] }], close: async () => {} };
+    await runOptChainStage({ root: h.root, platform, events: [event], manager, resolveLaunch: async () => ({ use: 'acp' }) });
+    h.runs.set(h.events.length, [{ state: 'done', summary: reply.split('\n')[0] }]);
+    await h.sweeper.sweep();
+  }
+  assert.match(prompts[1], /Source evidence: src\/cache.mjs:42/);
+  assert.match(prompts[2], /Falsified: unsafe skip/);
+  assert.match(h.wakes[0].text, /Falsified: unsafe skip/);
+  assert.match(h.wakes[0].text, /Survives: exact cache/);
+});
 
 test('opt-chain blocks accept only bounded, typed requests and reject malformed/ambiguous input', () => {
   assert.deepEqual(extractOptChainRequest(`Start\n${block}`), request);
@@ -95,7 +124,11 @@ function harness(t, options = {}) {
   return { root, events, wakes, runs, sweeper, dirty: value => { dirty = value; } };
 }
 const register = h => h.sweeper.register({ session: 'origin', project: process.cwd(), request });
-const finish = (h, summary = 'source proposal') => h.runs.set(h.events.length, [{ run: h.events.length, state: 'done', summary }]);
+const finish = (h, summary = 'source proposal') => {
+  const event = h.events.at(-1); const detail = JSON.parse(event.detail);
+  writeFileSync(path.join(h.root, 'opt-chains', `${optKey(event.id)}.result.json`), JSON.stringify({ eventId: event.id, platform: detail.platform, model: detail.model, summary }));
+  h.runs.set(h.events.length, [{ run: h.events.length, state: 'done', summary: summary.split('\n')[0] }]);
+};
 
 test('persisted registration and stage events are idempotent, evidence transfers read-only, terminal wake happens once', async t => {
   const h = harness(t);
@@ -106,7 +139,7 @@ test('persisted registration and stage events are idempotent, evidence transfers
   assert.equal(JSON.parse(h.events[0].detail).project, process.cwd());
   finish(h); await h.sweeper.sweep();
   assert.equal(JSON.parse(h.events[1].detail).stage, 'falsify');
-  assert.match(JSON.parse(h.events[1].detail).prompt, /source proposal/);
+  assert.match(buildOptStagePrompt(JSON.parse(readFileSync(path.join(h.root, 'opt-chain-state.json'))).chains[first.id]), /source proposal/);
   finish(h, 'OPT-VERDICT: CONVERGED\nFalsified: unsafe shortcut\nSurvives: cache'); await h.sweeper.sweep();
   finish(h, 'Survives: verified cache'); await h.sweeper.sweep();
   await h.sweeper.sweep();
@@ -124,6 +157,22 @@ test('zero platforms create no zombie event and return a readable diagnostic to 
   assert.equal(h.events.length, 0);
   assert.equal(h.wakes.length, 1);
   assert.match(h.wakes[0].text, /安装.*登录/);
+});
+
+test('missing or wrong-attempt evidence never advances using a done Hub summary', async t => {
+  for (const wrongAttempt of [false, true]) {
+    const h = harness(t); await register(h);
+    const event = h.events[0]; const detail = JSON.parse(event.detail);
+    if (wrongAttempt) writeFileSync(path.join(h.root, 'opt-chains', `${optKey(event.id)}.result.json`), JSON.stringify({
+      eventId: `${event.id}-old`, platform: detail.platform, model: detail.model, summary: 'stale proposal',
+    }));
+    h.runs.set(1, [{ state: 'done', summary: 'Proposal' }]);
+    for (let i = 0; i < 3; i++) await h.sweeper.sweep();
+    assert.equal(h.events.length, 1);
+    assert.equal(h.wakes.length, 1);
+    assert.match(h.wakes[0].text, /缺少匹配的完整结论/);
+    assert.doesNotMatch(h.wakes[0].text, /完成只读核验/);
+  }
 });
 
 test('bounded delivery retries preserve the event ID and wake with partial evidence after exhaustion', async t => {
