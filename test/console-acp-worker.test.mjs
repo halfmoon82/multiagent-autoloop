@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -10,7 +10,29 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createConsoleServer } from '../src/server.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeAcp, ALLOW_ONCE, waitFor } from './fake-acp.mjs';
-import { resolveWorkerLaunch, runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
+import { ConsoleWorkerRequests, resolveWorkerLaunch, runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
+
+test('后台 worker 启动模型前冻结该轮计费方式', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'worker-billing-snapshot-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const run = path.join(root, 'worker', 'runs', '42-1');
+  mkdirSync(run, { recursive: true });
+  const contextFile = path.join(run, 'context.json');
+  writeFileSync(contextFile, '{}');
+  const command = ['/fixture/codebuddy', '--acp'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { name: 'Buddy', worker: 'w', use: 'hub-acp', access: 'edit', command } }, rules: [] }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ billingByPlatform: { buddy: 'pay-as-you-go' } }));
+  const manager = { start: async () => {
+    assert.equal(JSON.parse(readFileSync(path.join(run, 'billing-snapshot.json'))).mode, 'pay-as-you-go');
+    return { id: 'fixture' };
+  } };
+  const requests = new ConsoleWorkerRequests(manager, { contextFile });
+  await requests.start({ root, rulesFile, projectRoots: [root] }, { requestId: randomUUID(), command, cwd: project, prompt: 'fixture' });
+});
 
 function request(server, body, { headers = {}, remoteAddress = '127.0.0.1', url = '/api/worker-sessions', method = 'POST' } = {}) {
   const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);

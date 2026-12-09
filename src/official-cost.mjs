@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { resolveCodexThreadModel } from './run-model.mjs';
+import { readBillingSnapshot } from './billing-snapshot.mjs';
 
 export const OFFICIAL_COST_PRICE_DATE = '2026-12-04';
 export const OFFICIAL_COST_SOURCE = 'https://developers.openai.com/api/docs/pricing';
@@ -21,7 +22,7 @@ const tokenCount = value => Number.isSafeInteger(value) && value >= 0;
 export function calculateCodexOfficialCost({ model, usage } = {}) {
   const rates = PRICES[String(model || '').trim()];
   if (!rates || !usage || typeof usage !== 'object' || Array.isArray(usage)) return null;
-  const { input_tokens: input, cached_input_tokens: cached = 0, cache_write_input_tokens: cacheWrite = 0, output_tokens: output } = usage;
+  const { input_tokens: input, cached_input_tokens: cached, cache_write_input_tokens: cacheWrite = 0, output_tokens: output } = usage;
   if (![input, cached, cacheWrite, output].every(tokenCount) || cached > input || input > SHORT_CONTEXT_MAX_INPUT || cacheWrite > 0) return null;
   const uncached = input - cached;
   const amount = (uncached * rates.input + cached * rates.cachedInput + output * rates.output) / TOKENS_PER_MILLION;
@@ -132,10 +133,17 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
     let files = [];
     try { files = readdirSync(dir).filter(name => /^stdout-\d+\.log$/.test(name)).sort(); } catch { continue; }
     for (const name of files) {
-      events.push(...completedUsageEvents(path.join(dir, name)));
+      const mode = readBillingSnapshot(dir)?.mode || 'unknown';
+      events.push(...completedUsageEvents(path.join(dir, name)).map(event => ({ ...event, mode })));
     }
   }
   for (const event of events) {
+    if (event.mode === 'subscription') continue;
+    if (event.mode !== 'pay-as-you-go') {
+      if (terminal) terminalCache.set(key, { at: now(), result: null });
+      else runningCache.set(key, { at: now(), result: null });
+      return null;
+    }
     const model = event.threadId ? resolveCodexThreadModel(homeDir, event.threadId, { now }) : null;
     const unique = events.filter(other => other.threadId === event.threadId &&
       ['input_tokens', 'cached_input_tokens', 'output_tokens', 'cache_write_input_tokens'].every(key => (other.usage?.[key] ?? 0) === (event.usage?.[key] ?? 0))).length === 1;

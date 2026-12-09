@@ -12,6 +12,7 @@ import { recordDetour, markProbeResult, readDetours } from '../src/detour.mjs';
 import { loadConsoleConfig, saveMaxSessions } from '../src/config.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { initialDraft } from '../public/admin-platform-models.mjs';
+import { initialAdminDraft } from '../mobile/src/core/admin.mjs';
 import { listen, close } from './helpers.mjs';
 
 const catalog = { acp: () => ['hy4flash-free', 'hy4std', 'deepseek-v4-pro'], codex: () => ['deepseek-v4.1-flash', 'kimi-for-coding', 'k3.1-pro'], claude: () => ['haiku', 'sonnet', 'opus'] };
@@ -50,6 +51,27 @@ const settings = (over = {}) => ({
   ...over,
 });
 const opts = { check: async () => {}, catalog, dagProjects: ['/p/auto'] };
+
+test('平台计费方式按本机保存，缺省未知，旧客户端保存不覆盖，非法值拒绝', async () => {
+  const first = setup();
+  const second = setup();
+  try {
+    const before = readPlatformModels(first, { catalog, probe: verifiedProbe });
+    assert.equal(before.platforms.find(item => item.id === 'workbuddy').billingMode, 'unknown');
+    await applyPlatformModels(first, settings({ billingByPlatform: { workbuddy: 'subscription', claude: 'pay-as-you-go' } }), opts);
+    let data = readPlatformModels(first, { catalog, probe: verifiedProbe });
+    assert.equal(data.platforms.find(item => item.id === 'workbuddy').billingMode, 'subscription');
+    assert.equal(data.platforms.find(item => item.id === 'claude').billingMode, 'pay-as-you-go');
+    assert.equal(initialDraft(data).billingByPlatform.claude, 'pay-as-you-go');
+    assert.equal(initialAdminDraft(data).billingByPlatform.workbuddy, 'subscription');
+    assert.equal(readPlatformModels(second, { catalog, probe: verifiedProbe }).platforms.find(item => item.id === 'claude').billingMode, 'unknown');
+    await applyPlatformModels(first, settings(), opts);
+    data = readPlatformModels(first, { catalog, probe: verifiedProbe });
+    assert.equal(data.platforms.find(item => item.id === 'claude').billingMode, 'pay-as-you-go');
+    await assert.rejects(applyPlatformModels(first, settings({ billingByPlatform: { claude: 'free' } }), opts), /计费方式/);
+    assert.equal(readPlatformModels(first, { catalog, probe: verifiedProbe }).platforms.find(item => item.id === 'claude').billingMode, 'pay-as-you-go');
+  } finally { rmSync(first.root, { recursive: true, force: true }); rmSync(second.root, { recursive: true, force: true }); }
+});
 
 test('native Codex and Claude expose guarded full access and retain an explicit off setting at launch', async () => {
   const config = setup();
