@@ -478,6 +478,14 @@ async function loadPlatform(ctx, model, host) {
     }
     nodes.push(plat);
 
+    const billing = el('section', 'card');
+    billing.append(el('h3', '', '平台计费方式'), el('p', 'hint', '按当前机器使用的账号选择'));
+    for (const platform of page.platforms) {
+      billing.append(field(platform.name, select([['unknown', '尚未设置'], ['subscription', '套餐'], ['pay-as-you-go', '按量计费']],
+        draft.billingByPlatform[platform.id], `${platform.name} 计费方式`, value => change(d => { d.billingByPlatform[platform.id] = value; }))));
+    }
+    nodes.push(billing);
+
     const roles = el('section', 'card');
     roles.append(el('h3', '', '工作分配'), el('p', 'hint', '主平台被频限拦住时自动切备用平台，档位不变'));
     for (const row of model.ADMIN_ROLE_ROWS) {

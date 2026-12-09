@@ -17,7 +17,6 @@ import { loadPolicy } from './detour-policy.mjs';
 import { reconcile, syncPrompt, createSyncState } from '../mobile/src/features/device-sync/index.mjs';
 import { classifySessionRequest } from './session-classify.mjs';
 import { SchedulingSessionError } from './scheduling-session.mjs';
-import { listSessionArtifacts } from './artifacts.mjs';
 import { DagServiceError, createDagBounded } from './dag-service.mjs';
 import { delegateOpenCard, resolveProjectFromRunCwd, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
@@ -386,41 +385,30 @@ async function previewTicketRoute(res, url, route, ctx) {
   jsonResponse(res, 200, { device: ctx.device, ticket, url: '/mobile/preview?ticket=' + ticket });
 }
 
-// 全局产物聚合：跨会话汇总，与网页同一份扫描逻辑（src/artifacts.mjs），按时间倒序并封顶。
+// 全局产物聚合：跨会话汇总，只取各会话自己的归属清单（主人 2026-12-09 定，不再扫共享目录）。
+// 图片标注 MIME/封顶在线查看，apk 等二进制交付物（kind='file'）同样进列表，点击走 session-download。
 async function artifactsRoute(res, ctx) {
   const sessions = await ctx.config.schedulingSessions.list();
   const views = Array.isArray(sessions) ? sessions : [];
   const taskOf = view => String(view?.prompt || '').split('\n')[0].trim().slice(0, 40);
-  // 文档：list() 返回对外视图（cwd/createdAt/prompt），聚合函数契约是内部形态 { id, task, cwd, startedAt }：
-  // 必须映射并用 createdAt 作 startedAt，否则 since=null 会把仓库历史文档全部当本会话产物（P1 修复）。
-  const docs = listSessionArtifacts(views.map(view => ({
-    id: view?.id,
-    cwd: view?.cwd,
-    startedAt: view?.createdAt || null,
-    task: taskOf(view),
-  })));
-  // 与网页版产物口径一致（issue #364 回归恢复）：图片标注 MIME/封顶在线查看，
-  // apk 等二进制交付物（kind='file'）同样进列表，点击走既有 session-download 路由下载。
-  const images = [];
-  const binaries = [];
+  const files = [];
   for (const view of views) {
     try {
       const found = await ctx.config.schedulingSessions.listSessionArtifacts(view?.id);
       for (const artifact of Array.isArray(found) ? found : []) {
-        if (mobileImageExt(artifact?.name || artifact?.path)) {
-          images.push(withImageMeta(artifact, view?.id, taskOf(view)));
-        } else if (artifact?.kind === 'file') {
-          binaries.push({ ...artifact, sessionId: String(view?.id ?? ''), task: taskOf(view) });
-        }
+        const entry = { ...artifact, sessionId: String(view?.id ?? ''), task: taskOf(view) };
+        files.push(mobileImageExt(artifact?.name || artifact?.path) ? withImageMeta(entry) : entry);
       }
     } catch { /* 单个会话不可读不影响全局聚合 */ }
   }
-  const files = [...docs, ...images, ...binaries]
-    .sort((a, b) => String(b?.at || '').localeCompare(String(a?.at || ''))
-      || String(a?.path || '').localeCompare(String(b?.path || ''))
-      || String(a?.sessionId || '').localeCompare(String(b?.sessionId || '')))
-    .slice(0, 50);
-  jsonResponse(res, 200, { device: ctx.device, files });
+  jsonResponse(res, 200, {
+    device: ctx.device,
+    files: files
+      .sort((a, b) => String(b?.at || '').localeCompare(String(a?.at || ''))
+        || String(a?.path || '').localeCompare(String(b?.path || ''))
+        || String(a?.sessionId || '').localeCompare(String(b?.sessionId || '')))
+      .slice(0, 50),
+  });
 }
 
 // 会话产物列表：与网页版会话产物面板同一口径（issue #364 回归恢复，#348 曾误把非图片

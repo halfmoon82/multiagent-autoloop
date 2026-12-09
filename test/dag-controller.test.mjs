@@ -102,7 +102,246 @@ test('同节点失败重派保留槽位与改动（不触发 release）', async 
 
 // ---- #54 重启恢复回归：控制器进程重建后只靠 run.json 恢复 ----
 import { createController } from '../src/dag-controller.mjs';
-const restart = s => createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher, now: () => s.clock.t });
+import { findDagStalls } from '../src/dag-stall.mjs';
+import { buildDagProgressView } from '../src/overview-progress.mjs';
+const restart = (s, extra = {}) => createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher, now: () => s.clock.t, ...extra });
+
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+test('slow verifies are bounded to two while reviewed nodes merge and ready nodes dispatch', async () => {
+  const s = setup([mkNode('slow'), mkNode('second'), mkNode('queued'), mkNode('fast'), mkNode('next', ['fast'])]);
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('fast', 'dev', 'done'); await s.ctl.tick();
+  const releases = []; const started = []; let cleaning = false;
+  s.publisher.verify = input => cleaning ? Promise.resolve({ ok: true }) : new Promise(resolve => { started.push(input.nodeId); releases.push(() => resolve({ ok: true })); });
+  for (const id of ['slow', 'second', 'queued']) s.receipt(id, 'dev', 'done');
+  s.receipt('fast', 'review', 'accepted');
+  let finished = false;
+  const tick = s.ctl.tick().then(() => { finished = true; });
+  try {
+    await turn();
+    assert.equal(finished, true, 'tick and heartbeat must not wait for verify');
+    assert.deepEqual(started, ['slow', 'second']);
+    assert.equal(s.ctl.snapshot().nodes.queued.state, 'dev');
+    assert.ok(s.ctl.snapshot().nodes.queued.verifying?.commit, 'queued verification persists verifying metadata');
+    const view = buildDagProgressView(s.store.getRun(s.root.runId));
+    assert.ok(view.nodes.every(node => node.status.kind !== 'unknown' && node.status.label !== '未知状态'), 'verifying nodes must not regress console/mobile view to unknown state');
+    assert.equal(s.ctl.snapshot().nodes.fast.state, 'accepted');
+    assert.ok(s.hub.last('next'), 'newly ready node dispatches in the same tick');
+    await s.ctl.tick();
+    assert.equal(started.length, 2, 'in-flight verification is not duplicated');
+    releases.shift()(); await turn(); await s.ctl.tick();
+    assert.deepEqual(started, ['slow', 'second', 'queued']);
+    assert.ok(s.hub.last('slow', 'review'));
+  } finally { cleaning = true; for (const release of releases) release(); await tick; }
+});
+
+test('critical memory limits verification to one; queued verification does not burn attempts', async () => {
+  const s = setup([mkNode('a'), mkNode('b'), mkNode('c')]);
+  let critical = true;
+  const ctl = createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher,
+    throttle: { refresh: () => ({ enabled: true, limit: 3, phase: critical ? 'degraded' : 'normal', monitor: { level: critical ? 'critical' : 'normal' } }) } });
+  await ctl.tick(); s.claimAll();
+  for (const id of ['a', 'b', 'c']) s.receipt(id, 'dev', 'done');
+  const releases = []; const started = []; let cleaning = false; let finished = false;
+  s.publisher.verify = input => cleaning ? Promise.resolve({ ok: true }) : new Promise(resolve => { started.push(input.nodeId); releases.push(() => resolve({ ok: true })); });
+  const tick = ctl.tick().then(() => { finished = true; });
+  try {
+    await turn();
+    assert.deepEqual(started, ['a']);
+    assert.equal(finished, true, 'critical memory queue must not block tick');
+    await ctl.tick();
+    assert.equal(s.runOf('b').attempt, 1);
+    assert.equal(s.runOf('b').failures, 0);
+    critical = false; await ctl.tick();
+    assert.deepEqual(started, ['a', 'b']);
+    critical = true; await ctl.tick();
+    releases.shift()(); await turn(); await ctl.tick();
+    assert.deepEqual(started, ['a', 'b'], 'existing verification stays alive, no new one starts');
+    releases.shift()(); await turn(); await ctl.tick();
+    assert.deepEqual(started, ['a', 'b', 'c']);
+  } finally { cleaning = true; for (const release of releases) release(); await tick; }
+});
+
+test('persisted verifying state recovers the exact SHA without republishing or retrying development', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  let release;
+  s.publisher.verify = () => new Promise(resolve => { release = resolve; });
+  const tick = s.ctl.tick();
+  try {
+    await turn();
+    const saved = s.store.getRun(s.root.runId).publish.nodes.a;
+    assert.equal(saved.state, 'dev');
+    assert.equal(saved.verifying?.commit, saved.commit);
+    assert.equal(typeof saved.verifying?.startedAt, 'number');
+    let input;
+    s.publisher.verify = async ctx => { input = ctx; return { ok: true, tests: { exitCode: 0 } }; };
+    const ctl = restart(s); await ctl.tick();
+    assert.equal(input.commit, saved.commit);
+    assert.equal(s.publisher.calls.filter(call => call[0] === 'commitPr').length, 1);
+    assert.equal(s.runOf('a').attempt, 1);
+    assert.ok(s.hub.last('a', 'review'));
+  } finally { release?.({ ok: true }); await tick; }
+});
+
+test('verify-failed retry includes bounded sanitized failure output, including secrets before the truncation edge', async () => {
+  const s = setup([mkNode('a')]);
+  const secrets = ['url-user-secret', 'url-query-secret', 'ghp_secret1234567890', 'sk-test-secret', 'bearer-secret', 'env-secret'];
+  s.publisher.verify = async () => ({ ok: false, tests: { exitCode: 1,
+    tail: `old-output-marker${'x'.repeat(5000)}\nhttps://url-user-secret:password@example.test/fail?token=url-query-secret\n${'ghp_secret1234567890'.repeat(200)}\nsk-test-secret\nAuthorization: Bearer bearer-secret\nAPI_KEY=env-secret\nAssertionError: expected 2, got 3` } });
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  const prompt = s.hub.last('a', 'dev').prompt;
+  assert.equal(s.runOf('a').attempt, 2);
+  assert.match(prompt, /AssertionError: expected 2, got 3/);
+  for (const secret of secrets) assert.ok(!prompt.includes(secret), secret);
+  assert.ok(prompt.split('最多 2000 字符）：\n')[1].length <= 2000, 'failure output must be bounded');
+  assert.ok(!prompt.includes('old-output-marker'));
+});
+
+test('cancel does not release a slot while its asynchronous verifier is using it', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  let release;
+  s.publisher.verify = () => new Promise(resolve => { release = resolve; });
+  const tick = s.ctl.tick(); await turn();
+  try {
+    s.ctl.cancel(); await s.ctl.tick();
+    assert.equal(s.wip.calls.filter(call => call[0] === 'release').length, 0);
+    assert.notEqual(s.ctl.snapshot().status, 'cancelled');
+    release({ ok: true }); await turn(); await s.ctl.tick();
+    assert.equal(s.ctl.snapshot().status, 'cancelled');
+    assert.equal(s.ctl.snapshot().nodes.a.verifying, undefined);
+    assert.equal(s.hub.last('a', 'review'), undefined, 'late completion cannot dispatch a reviewer');
+  } finally { release?.({ ok: true }); await tick; }
+});
+
+test('async infrastructure errors recover verification on the same attempt without republishing', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  let reject;
+  s.publisher.verify = () => new Promise((resolve, fail) => { reject = fail; });
+  const tick = s.ctl.tick(); await turn();
+  reject(new Error('verifier process unavailable')); await tick; await turn();
+  await s.ctl.tick();
+  assert.match(s.ctl.snapshot().nodes.a.lastError, /verifier process unavailable/);
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+  assert.ok(s.ctl.snapshot().nodes.a.verifying);
+  assert.equal(s.runOf('a').failures, 0);
+  s.publisher.verify = async () => ({ ok: true });
+  await s.ctl.tick();
+  assert.ok(s.hub.last('a', 'review'));
+  assert.equal(s.runOf('a').attempt, 1);
+  assert.equal(s.publisher.calls.filter(call => call[0] === 'commitPr').length, 1);
+});
+
+test('persistent async verification infrastructure errors accumulate errorCount and preserve errorSince for stall detection', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  s.publisher.verify = () => new Promise((_, reject) => setImmediate(() => reject(new Error('verifier process unavailable'))));
+  let ctl = s.ctl;
+  await ctl.tick(); await turn();
+  s.clock.t += 60_000;
+  await ctl.tick(); await turn();
+  const firstSince = ctl.snapshot().nodes.a.errorSince;
+  assert.ok(Number.isFinite(firstSince), 'first harvested verify failure sets errorSince');
+  assert.equal(ctl.snapshot().nodes.a.errorCount, 1);
+  for (let i = 0; i < 10; i++) {
+    if (i === 4) ctl = restart(s);
+    s.clock.t += 60_000;
+    await ctl.tick(); await turn();
+    const node = ctl.snapshot().nodes.a;
+    assert.match(node.lastError || '', /verifier process unavailable/, `tick ${i} must retain lastError while re-verifying`);
+    assert.equal(node.errorSince, firstSince, `tick ${i} must preserve original errorSince`);
+    assert.equal(node.errorCount, i + 2, `tick ${i} must increment errorCount`);
+  }
+  assert.equal(await ctl.releaseNode('a'), false, 'external releaseNode must not drop slot while verifying');
+  const stalls = findDagStalls(s.store.listRuns(), { now: s.clock.t });
+  assert.equal(stalls.length, 1);
+  assert.equal(stalls[0].nodeId, 'a');
+  assert.equal(stalls[0].since, firstSince);
+  assert.equal(stalls[0].count, 11);
+  s.publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 } });
+  s.clock.t += 60_000;
+  await ctl.tick();
+  const settled = ctl.snapshot().nodes.a;
+  assert.equal(settled.lastError, null);
+  assert.equal(settled.errorSince, undefined);
+  assert.equal(settled.errorCount, undefined);
+  assert.equal(settled.verifying, undefined);
+  assert.ok(s.hub.last('a', 'review'));
+});
+
+test('unstructured verification output is masked instead of serializing possible credentials', async () => {
+  const s = setup([mkNode('a')]);
+  s.publisher.verify = async () => ({ ok: false, tests: { exitCode: 1, tail: { token: 'private-fixture' } } });
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  const prompt = s.hub.last('a', 'dev').prompt;
+  assert.match(prompt, /failure output unavailable/);
+  assert.ok(!prompt.includes('private-fixture'));
+});
+
+test('verify-failed retry masks non-HTTP credential URLs and command-line secrets', async () => {
+  const s = setup([mkNode('a')]);
+  const secrets = ['ssh-user-secret', 'ssh-password-secret', 'ftp-query-secret', 'flag-token-secret', 'flag-password-secret'];
+  s.publisher.verify = async () => ({ ok: false, tests: { exitCode: 1,
+    tail: `${'-'.repeat(65000)}\nssh://ssh-user-secret:ssh-password-secret@example.test/repo\nftp://example.test/log?token=ftp-query-secret\nrunner --access-token flag-token-secret --password "flag-password-secret"\nAssertionError: missing fixture` } });
+  const t0 = Date.now();
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.ok(Date.now() - t0 < 300, 'verificationTail must stay linear on long dash runs');
+  const prompt = s.hub.last('a', 'dev').prompt;
+  assert.match(prompt, /AssertionError: missing fixture/);
+  for (const secret of secrets) assert.ok(!prompt.includes(secret), secret);
+});
+
+test('verification rejected without an Error recovers on the same attempt', async () => {
+  const s = setup([mkNode('a')]);
+  s.publisher.verify = async () => { throw undefined; };
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+  assert.ok(s.ctl.snapshot().nodes.a.verifying);
+  s.publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 } });
+  await s.ctl.tick();
+  assert.ok(s.hub.last('a', 'review'), 'failed mailbox must be cleared so verification can restart');
+  assert.equal(s.ctl.snapshot().nodes.a.verifying, undefined);
+  assert.equal(s.runOf('a').attempt, 1);
+  assert.equal(s.publisher.calls.filter(call => call[0] === 'commitPr').length, 1);
+});
+
+test('onVerifySettled fires when background verification finishes after tick returns', async () => {
+  const s = setup([mkNode('a')]);
+  const settled = [];
+  const ctl = restart(s, { onVerifySettled: info => settled.push(info) });
+  await ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  let release;
+  s.publisher.verify = () => new Promise(resolve => { release = resolve; });
+  await ctl.tick();
+  assert.equal(settled.length, 0);
+  release({ ok: true, tests: { exitCode: 0 } });
+  await turn();
+  assert.deepEqual(settled, [{ rootRunId: s.root.runId, nodeId: 'a' }]);
+  await ctl.tick();
+  assert.ok(s.hub.last('a', 'review'));
+});
+
+test('chooseApproach receives active tier/platform and persists cross-platform target on escalation', async () => {
+  const seen = [];
+  const s = setup([mkNode('a')], {
+    chooseApproach: async ({ run }) => {
+      seen.push({ tier: run.tier, platform: run.platform || null });
+      return { reason: 'auto-escalate-after-3-attempts: primary -> fallback', tierBump: 1, platform: 'fallback', agent: 'fallback-tier-standard', model: 'fallback-standard' };
+    },
+  });
+  await s.ctl.tick();
+  for (let i = 0; i < 3; i++) { s.claimAll(); s.receipt('a', 'dev', 'failed'); await s.ctl.tick(); }
+  assert.deepEqual(seen, [{ tier: 'light', platform: null }]);
+  assert.equal(s.ctl.snapshot().approachChanges[0].platform, 'fallback');
+  assert.equal(s.hub.last('a', 'dev').platform, 'fallback');
+  assert.equal(s.hub.last('a', 'dev').model, 'fallback-standard');
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.hub.last('a', 'review').platform, undefined, 'independent review must not inherit dev approach platform');
+  assert.equal(s.hub.last('a', 'review').model, null, 'independent review must not inherit dev approach model');
+});
 
 test('unknown 后控制器重启：仍隔离并换槽恢复，旧晚到回执不覆盖 successor', async () => {
   const s = setup([mkNode('a')]);

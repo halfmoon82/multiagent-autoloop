@@ -523,9 +523,9 @@ test('产物读取走设备鉴权移动网关：未绑定 401，绑定可读全�
   const global = await mobileFetch(ctx.url, '/api/mobile/artifacts', auth);
   assert.equal(global.status, 200);
   const globalBody = await global.json();
-  // P1 回归：list() 是对外视图（cwd/createdAt/prompt），聚合必须映射为内部形态并以 createdAt 作
-  // startedAt 时间界——只收会话后的新产物，任务标签取 prompt 首行；历史旧文档不得混入。
-  assert.deepEqual(globalBody.files.map(f => f.name), ['新产物.md']);
+  // 归属口径（2026-12-09）：全局汇总只取各会话自己的产物清单，不再扫共享目录；
+  // 工作区里后写入但不属于本会话的文件（新产物.md）不得混入，任务标签取 prompt 首行。
+  assert.deepEqual(globalBody.files.map(f => f.name), ['看板.html']);
   assert.equal(globalBody.files[0].sessionId, 'sess-live');
   assert.equal(globalBody.files[0].task, '首行任务摘要');
 

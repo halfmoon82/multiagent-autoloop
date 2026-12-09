@@ -517,6 +517,7 @@ document.addEventListener('click', async event => {
       body.replaceChildren();
       $('artifact-dialog-download').dataset.id = id;
       $('artifact-dialog-download').dataset.path = filePath;
+      const ext = (/\.([a-z0-9]+)$/i.exec(filePath) || [])[1]?.toLowerCase() || '';
       if (/\.html?$/i.test(filePath)) {
         // HTML 产物：A+ 沙箱展示——专用预览路由放宽 CSP 放行内联脚本（设计稿交互需要），
         // iframe sandbox="allow-scripts" 保持不透明源：脚本可运行、预览内跳转可用，
@@ -526,6 +527,19 @@ document.addEventListener('click', async event => {
         const frame = el('iframe', 'artifact-frame');
         frame.setAttribute('sandbox', 'allow-scripts');
         frame.src = `/api/scheduling-sessions/${encodeURIComponent(id)}/preview?path=${encodeURIComponent(filePath)}`;
+        body.append(frame);
+      } else if (['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(ext)) {
+        // 图片：同源内联流打开，和 App 端「在线查看」同一能力；点击仍可走对话框里的下载。
+        $('artifact-title').textContent = filePath.split('/').pop();
+        const img = el('img', 'artifact-image');
+        img.src = `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}&inline=1`;
+        img.alt = '产物图片预览';
+        body.append(img);
+      } else if (ext === 'pdf') {
+        // PDF：交给浏览器原生阅读器（同源内联流），不额外引入查看器依赖。
+        $('artifact-title').textContent = filePath.split('/').pop();
+        const frame = el('iframe', 'artifact-frame');
+        frame.src = `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}&inline=1`;
         body.append(frame);
       } else {
         const file = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}`);

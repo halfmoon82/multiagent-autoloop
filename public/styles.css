@@ -97,6 +97,7 @@ form.session-message input,form.session-message textarea{width:100%;min-width:0}
 .artifact-viewer-top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line)}
 .artifact-body{padding:18px 22px;overflow:auto;font-size:13px;line-height:1.7}
 .artifact-frame{width:100%;height:60vh;border:1px solid var(--line);border-radius:8px;background:#fff}
+.artifact-image{display:block;max-width:100%;height:auto;margin:0 auto;border-radius:8px}
 .md-view h1{font-size:20px;margin:14px 0 8px}.md-view h2{font-size:17px;margin:12px 0 7px}.md-view h3,.md-view h4{font-size:15px;margin:10px 0 6px}
 .md-view p{margin:7px 0}.md-view ul,.md-view ol{margin:6px 0 6px 22px}.md-view code{background:#eef2f0;border-radius:4px;padding:1px 5px;font-size:12px}
 .md-view pre.md-code{background:#172521;color:#e8f0ec;border-radius:8px;padding:12px 14px;overflow:auto;font-size:12px}

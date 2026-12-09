@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { listArtifacts, readArtifact } from '../src/artifacts.mjs';
+import { listArtifacts, readArtifact, snapshotArtifacts, diffArtifactSnapshots } from '../src/artifacts.mjs';
 
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'artifacts-'));
@@ -96,4 +96,21 @@ test('resolveDownload 返回真实路径与大小，拒绝越界、符号链接�
   assert.throws(() => resolveDownload(root, 'work/evil.apk'), /越界/);
   assert.throws(() => resolveDownload(root, 'work/apk/app.apk', { maxBytes: 3 }), /过大/);
   assert.ok(DOWNLOAD_EXTENSIONS.has('.apk') && MAX_DOWNLOAD_BYTES >= 100 * 1024 * 1024);
+});
+
+test('snapshotArtifacts 与 diffArtifactSnapshots 只报告快照后新增或改动的产物', () => {
+  const root = fixture();
+  const before = snapshotArtifacts(root);
+  writeFileSync(path.join(root, 'docs', 'new.md'), '# 新报告\n');
+  const touched = path.join(root, 'docs', 'report.md');
+  writeFileSync(touched, '# 报告（修改后）\n');
+  const later = new Date(Date.now() + 5000);
+  utimesSync(touched, later, later);
+  const after = snapshotArtifacts(root);
+  const changed = diffArtifactSnapshots(before, after);
+  assert.deepEqual(changed.map(file => file.path), ['docs/new.md', 'docs/report.md']);
+  assert.ok(changed.every(file => file.kind === 'doc' && typeof file.at === 'string'));
+  assert.deepEqual(diffArtifactSnapshots(after, after), [], '两次快照无变化时差异为空');
+  assert.equal(after.has('node_modules/pkg/readme.md'), false, '依赖目录不进快照');
+  assert.equal(after.has('.worktrees/w1/draft.md'), false, '工作区目录不进快照');
 });

@@ -29,7 +29,8 @@ export function initialDraft(data) {
   const sessions = clone(data.sessions);
   for (const kind of ['design', 'normal']) if (!sessions[kind]?.platform) sessions[kind] = { ...data.suggested.sessions[kind] };
   // 保留已保存的开关偏好；未验证能力的平台仍由服务端关闭实际模式。
-  return { enabled: data.enabled === true, platforms, roles: clone(data.roles), sessions, fullAccessByPlatform };
+  const billingByPlatform = Object.fromEntries(data.platforms.map(platform => [platform.id, platform.billingMode || 'unknown']));
+  return { enabled: data.enabled === true, platforms, roles: clone(data.roles), sessions, fullAccessByPlatform, billingByPlatform };
 }
 
 function select(options, value, { label, disabledValues = new Set(), onChange }) {
@@ -181,6 +182,22 @@ export function initAdmin({ api, toast }) {
     }
     table.append(body); labelColumns(table); panel.append(table);
     panel.append(el('p', 'subtle admin-foot', '完全访问默认开启，可按平台关闭；仅影响之后新建的普通会话和计划获批后的设计会话。工具权限仍由控制台权限矩阵检查并记录。'));
+    return panel;
+  }
+
+  function billingPanel() {
+    const panel = el('section', 'panel');
+    panel.append(heading('平台计费方式', '按当前机器使用的账号选择'));
+    const list = el('div', 'list');
+    for (const platform of data.platforms) {
+      const row = el('div', 'list-row');
+      row.append(el('div', 'row-title', platform.name));
+      row.append(select([['unknown', '尚未设置'], ['subscription', '套餐'], ['pay-as-you-go', '按量计费']], draft.billingByPlatform[platform.id], {
+        label: `${platform.name} 计费方式`, onChange: value => change(d => { d.billingByPlatform[platform.id] = value; }),
+      }));
+      list.append(row);
+    }
+    panel.append(list);
     return panel;
   }
 
@@ -364,7 +381,7 @@ export function initAdmin({ api, toast }) {
   }
 
   function render() {
-    const nodes = [switchPanel(), sessionLimitPanel(), oneClickPanel(), platformPanel(), rolesPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
+    const nodes = [switchPanel(), sessionLimitPanel(), oneClickPanel(), platformPanel(), billingPanel(), rolesPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
     if (error) { const box = el('div', 'dialog-error', error); box.setAttribute('role', 'alert'); box.id = 'admin-error'; nodes.push(box); }
     nodes.push(actions());
     return nodes;

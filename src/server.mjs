@@ -180,6 +180,8 @@ export function securityHeaders() {
   return { 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' };
 }
 export function jsonResponse(res, status, value) { res.writeHead(status, { ...securityHeaders(), 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)); }
+// 允许 inline 预览的类型（浏览器原生可渲染，无脚本执行面）。
+const INLINE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf' };
 class RequestError extends Error { constructor(status, message) { super(message); this.status = status; } }
 // Host 为 publicHost（公网入口，终结 HTTPS）时 Origin 只认 https://<publicHost>；否则沿用本机同源口径，并额外允许 https://<publicHost>。
 // 一键配置（设计稿 ①–⑤）：真实探测 + 第三方评分 + 建议，只读不保存；同一控制台同一时刻只跑一轮，重复点击复用进行中的那轮。
@@ -573,15 +575,23 @@ async function handleApi(config, req, res, url) {
     return sendPreviewHtml(res, file.content);
   }
   if (['GET', 'HEAD'].includes(req.method) && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/download$/))) {
-    // 二进制交付物下载：只做 attachment 流式输出（nosniff，不内联渲染），路径校验同产物读取。
+    // 二进制交付物下载：默认 attachment 流式输出（nosniff）。inline=1 只放行浏览器原生可渲染的图片/PDF，
+    // 供网页产物「预览」使用；其他类型即使带 inline=1 也退回 attachment，避免把任意文件当页面渲染。
     const file = await config.schedulingSessions.resolveSessionDownload(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || ''));
     const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
-    res.writeHead(200, {
+    const inlineType = url.searchParams.get('inline') === '1' ? INLINE_MIME[path.extname(file.name).toLowerCase()] : null;
+    const headers = {
       ...securityHeaders(),
-      'content-type': 'application/octet-stream',
+      'content-type': inlineType || 'application/octet-stream',
       'content-length': String(file.size),
-      'content-disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-    });
+      'content-disposition': `${inlineType ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+    };
+    // PDF 预览要放进同源 iframe：只对 PDF 内联放行 frame，其他响应维持 DENY/none（图片走 <img>，不需要）。
+    if (inlineType === 'application/pdf') {
+      headers['x-frame-options'] = 'SAMEORIGIN';
+      headers['content-security-policy'] = headers['content-security-policy'].replace("frame-ancestors 'none'", "frame-ancestors 'self'");
+    }
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') return res.end();
     await new Promise(resolve => {
       const stream = createReadStream(file.real);

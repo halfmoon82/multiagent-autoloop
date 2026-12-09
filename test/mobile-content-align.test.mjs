@@ -171,6 +171,7 @@ test('浏览器：管理后台分区切换、保存前确认、失败保留表�
 
   await page.locator('[data-tab="admin"]').click();
   await page.waitForFunction(() => document.querySelector('#admin-pane-platform [data-platform="claude"]'));
+  await page.evaluate(() => { const node = document.querySelector('[aria-label="Claude 计费方式"]'); node.value = 'pay-as-you-go'; node.dispatchEvent(new Event('change', { bubbles: true })); });
   assert.match(await page.locator('#admin-pane-platform').innerText(), /读不到模型清单，请手填/);
 
   // 改一个字段，点保存只出确认，不发请求。
@@ -193,6 +194,7 @@ test('浏览器：管理后台分区切换、保存前确认、失败保留表�
   await page.waitForFunction(() => document.querySelector('#admin-pane-platform [data-admin-notice]'));
   assert.match(await page.locator('#admin-pane-platform [data-admin-notice]').innerText(), /rules\.json\.bak-1/);
   assert.equal(JSON.parse(puts[1]).enabled, true);
+  assert.equal(JSON.parse(puts[1]).billingByPlatform.claude, 'pay-as-you-go');
 
   // 分区切换：运行环境只读展示在线状态，平台分区隐藏。
   await page.locator('[data-admin-pane="admin-pane-runtime"]').click();

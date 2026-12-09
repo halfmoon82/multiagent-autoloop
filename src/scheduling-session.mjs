@@ -4,10 +4,11 @@ import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSyn
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
-import { decideByKind, mergeCall, detectPrCreated } from './session-permission.mjs';
+import { decideByKind, mergeCall, detectPrCreated, isReadOnlyInspectionCommand } from './session-permission.mjs';
 import { buildReviewRequest } from './pr-review-chain.mjs';
 import { prRouteFor, skipReview } from './pr-review-sweep.mjs';
 import { postReviewRequestEvent } from './hub.mjs';
+import { extractOptChainRequest, redactOptText } from './opt-chain.mjs';
 import { loadConsoleConfig } from './config.mjs';
 import { verifyDocsOnlyPush } from './protected-push.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -15,7 +16,7 @@ import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { SessionArchive } from './session-archive.mjs';
-import { listArtifacts, readArtifact, resolveDownload, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
+import { listArtifacts, readArtifact, resolveDownload, snapshotArtifacts, diffArtifactSnapshots, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT } from './ponytail-guide.mjs';
@@ -27,6 +28,8 @@ import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
+import { captureSessionBillingSnapshot } from './billing-snapshot.mjs';
+import { ClaudeUsageCollector, promptBillingUsage } from './provider-usage.mjs';
 import { NativePermissionBridge } from './session-full-access.mjs';
 
 // 带附件时用户正文额度（附件清单另计，见 send）。
@@ -38,6 +41,8 @@ import { originalPromptText, initialTaskTitle } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+// 单会话产物清单上限：长期会话只保留最近改动，避免清单无限增长。
+const MAX_TRACKED_ARTIFACTS = 100;
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
 export const DEFAULT_ADAPTER_PATH = path.join(REPOSITORY_ROOT, 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js');
 export const DEFAULT_CLAUDE_ADAPTER_PATH = path.join(REPOSITORY_ROOT, 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js');
@@ -157,6 +162,7 @@ export function buildDesignPrompt({ project, ponytail = true } = {}) {
     `你是 ${project} 上的设计会话，负责把产品需求收敛为可评审的 PRD、Spec 与可并行执行的 DAG。`,
     '【协作方式】两阶段：规划阶段原生 Plan Mode + 只读沙箱，只读取代码与文档、提问和出方案；主人确认计划后控制台放行（退出 Plan Mode + 工作区可写）。',
     '【产出约定】需求闭合后以约定 JSON 块输出 product-spec（背景、成功标准、非目标、验收命令），控制台据此计算 specDigest；主人确认后再拆解 DAG 与执行范围；放行后立即按 AGENTS.md §10 落盘（PRD/spec/issues 文档 + docs/dag-plans/<plan>.json）并登记 GitHub Epic/issues，两项完成才算交付。',
+    '【系统优化编排】遇到系统优化、提速、降本或瘦身需求，在回复中输出一个 ```opt-chain JSON 围栏块 {"goal":"目标","metric":"极值标尺","guardrails":["不可削减的约束"],"focus":["关注路径"]} 后结束当轮。控制台按本机可用平台自动只读探索、独立挑刺与工程复核，最多两轮对质，结论会回到本会话；收到结论后继续原设计主线。简单明确的小修不触发。不得自行派发、虚构跨平台验证或把核验当成执行授权；相同目标不重复输出触发块。',
     PRD_GUIDE_PROMPT,
     ...(ponytail ? [PONYTAIL_DESIGN_PROMPT] : []),
     '【产品决策卡】需要主人做产品取舍时不要用一段文字提问：在回复里输出 ```json 代码块 {"decisions":[{"id","question","impact","options":[{"label","benefit","cost"}],"recommendation","recommendationReason"}]}，控制台据此在会话内出决策卡（网页与 App 一致）。question 是一句完整的决策问题，impact 写不决定的后果；至少两个选项，每个写收益与代价（含金钱、时间或风险）；recommendation 必须是某个选项的 label，并写推荐理由；全部用产品语言。不合格的卡会被退回让你重写、不展示给主人。主人点卡或在会话里口头选定后，你会收到【决策卡已选定】或【决策已记录】，把该条 decision 的 chosen 写为所选，之后不得再改；还有未决的决策卡期间不替主人选、不进入拆解。',
@@ -330,6 +336,7 @@ function toPublicSession(record) {
     planApproved: record.planApproved === true,
     prompt: record.prompt,
     stopReason: record.stopReason,
+    ...(record.billingUsage ? { billingUsage: structuredClone(record.billingUsage) } : {}),
     error: record.error,
     messages: record.messages.map(message => ({ ...message })),
     liveText: record.liveText,
@@ -401,7 +408,7 @@ function defaultReviewDispatch(hubConfig) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, backgroundWorker = false } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false } = {}) {
     this.cwd = path.resolve(cwd);
     // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
     this.workerCapacity = Number.isSafeInteger(workerCapacity) && workerCapacity > 0 ? workerCapacity : null;
@@ -450,6 +457,12 @@ export class SchedulingSessionManager {
       : reviewDispatch && typeof reviewDispatch.post === 'function' ? reviewDispatch
         : spawnFn === spawn && archiveRoot ? defaultReviewDispatch(() => this.hubScheduling?.hubConfig || loadConsoleConfig(archiveRoot)) : null;
     this.reviewPosted = new Set(); // `${repo}#${pr}`：同一 PR 只登记一次（跨会话、跨工具调用）
+    this.optChain = optChain === false ? null : optChain || (realAcpDefaults && archiveRoot && !backgroundWorker ? {
+      register: async input => {
+        const { createRuntimeOptChain } = await import('../scripts/opt-chain-sweep.mjs');
+        return createRuntimeOptChain(this.hubScheduling?.hubConfig || loadConsoleConfig(archiveRoot)).register(input);
+      },
+    } : null);
   }
 
   list() {
@@ -674,6 +687,7 @@ export class SchedulingSessionManager {
     workerSignal?.throwIfAborted();
     this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
+    if (workerLaunch?.readOnly && (sessionKind !== 'design' || planApproved)) throw new SchedulingSessionError('只读 worker 必须使用未批准的设计核验模式');
     const projectId = this.#validateProject(project);
     const sessionCwd = this.#projectCwd(projectId);
     let taskTitle = initialTaskTitle(prompt);
@@ -695,20 +709,21 @@ export class SchedulingSessionManager {
       catch (error) { console.warn(`[session] 乔哈里注入失败，降级为现状：${safeMessage(error)}`); }
     }
     const ponytailMode = shouldInjectPonytail({ kind: sessionKind, workerLaunch, workerReceiptRepair });
-    const rawBase = sessionKind === 'design'
+    const rawBase = sessionKind === 'design' && !workerLaunch?.readOnly
       ? buildDesignPrompt({ project: projectId, ponytail: ponytailMode === 'design' })
       : sessionKind === 'scheduling'
         ? buildSchedulingPrompt({ project: projectId, writableDir: this.writableDir, hub: Boolean(this.hubScheduling) })
         : '';
     // 追加而非前置：既有会话提示词/转录的起始内容与测试契约保持不变。
     const base = johariBlock ? (rawBase ? `${rawBase}\n\n${johariBlock}` : johariBlock) : rawBase;
-    // normal：prompt 逐字等于用户输入，不组装任何额外提示词；其余 kind 在基础提示词后附用户说明。
-    const compose = value => sessionKind === 'normal'
+    // normal 或无基础护栏的只读核验 worker：prompt 逐字使用调用方输入；其余 kind 在基础提示词后附用户说明。
+    const compose = value => sessionKind === 'normal' || !base
       ? String(value ?? '').trim()
       : value ? `${base}\n\n【本次附加说明】\n${value}` : base;
     let text = this.#validatePrompt(compose(prompt), 64000);
     const checkSlot = () => {
       const duplicate = [...this.sessions.values()].find(session => {
+        if (session.readOnlyWorker || workerLaunch?.readOnly) return false;
         if (Boolean(session.workerSession) !== Boolean(workerLaunch) && (workerParent || session.workerParent)) return false;
         if ((session.kind || 'scheduling') !== sessionKind) return false;
         if (session.project === projectId) return true;
@@ -785,9 +800,14 @@ export class SchedulingSessionManager {
     } catch (error) { await nativeGuard?.close(); throw error; }
     const runtimeValidation = beginRuntimeValidation(launch?.runtimeValidation, this.now());
     const workerProcessGroup = Boolean(workerLaunch || nativeGuard) && process.platform !== 'win32';
+    const sessionRecordId = randomUUID();
     let child;
     try {
       this.#checkWorkspace({ project: projectId, cwd: sessionCwd });
+      if (this.runtimeRoot && !workerLaunch) {
+        try { captureSessionBillingSnapshot({ root: this.runtimeRoot, sessionId: sessionRecordId, platform: launch?.platform || 'unknown' }); }
+        catch (error) { console.error(`[billing] 会话计费快照不可用：${error.message}`); }
+      }
       child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
         ...(workerProcessGroup ? { detached: true } : {}) });
       if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
@@ -795,7 +815,7 @@ export class SchedulingSessionManager {
     let stderrTail = '';
 
     record = {
-      id: randomUUID(),
+      id: sessionRecordId,
       kind: sessionKind,
       sessionId: null,
       agent: launch ? `${launch.label} ACP` : 'Codex ACP',
@@ -832,11 +852,12 @@ export class SchedulingSessionManager {
       knownCalls: new Map(),
       reviewCalls: new Set(),
       workerReceiptRepair,
+      readOnlyWorker: workerLaunch?.readOnly === true,
       workerSession: Boolean(workerLaunch),
       workerParent: workerLaunch ? workerParent : null,
       workerProcessGroup,
-      // 决策卡状态只属于设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
-      decisions: sessionKind === 'design' ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
+      // 决策卡状态只属于人类设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
+      decisions: sessionKind === 'design' && !workerLaunch ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
       upgrade: null,
       closeAfterTurn: false,
     };
@@ -851,6 +872,11 @@ export class SchedulingSessionManager {
 
     const touch = note => { record.updatedAt = this.now().toISOString(); return note; };
     const acpClient = client({ name: 'autoloop-console' })
+      .onNotification('_claude/sdkMessage', params => params, notification => {
+        if (record.use === 'claude' && record.status === 'running' && notification?.params?.sessionId === record.sessionId) {
+          record.claudeUsage?.observe(notification.params.message);
+        }
+      })
       .onRequest(methods.client.session.requestPermission, async request => {
         touch('permission');
         return { outcome: await this.#decidePermission(request?.params, record) };
@@ -904,7 +930,10 @@ export class SchedulingSessionManager {
       this.#checkWorkspace(record);
       this.#saveWorkspace(record);
       const mcpServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling) ? [buildHubMcpServer(this.runtimeRoot || undefined)] : [];
-      const nativeMeta = nativeGuard && use === 'claude' ? { _meta: { claudeCode: { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } } } : {};
+      const nativeMeta = use === 'claude' ? { _meta: { claudeCode: {
+        emitRawSDKMessages: [{ type: 'assistant' }],
+        ...(nativeGuard ? { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } : {}),
+      } } } : {};
       if (workerResume) {
         if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
         const loaded = await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers, ...nativeMeta });
@@ -1066,6 +1095,8 @@ export class SchedulingSessionManager {
     this.#checkWorkspace(workspace);
     this.#saveWorkspace(workspace);
     startup.workspace = { ...workspace, kind: 'scheduling' };
+    let artifactBaseline = null;
+    try { artifactBaseline = snapshotArtifacts(sessionCwd); } catch { artifactBaseline = null; }
     let result;
     try {
       result = await this.hubScheduling.postTurn({ sessionId: id, turn, project: projectId, text });
@@ -1111,6 +1142,7 @@ export class SchedulingSessionManager {
       },
     };
     this.sessions.set(record.id, record);
+    record.artifactTurn = artifactBaseline;
     // 先记用户消息再对账：worker 结论追加在用户消息之后，转录顺序才正确。
     this.#pushMessage(record, 'user', rawText);
     if (file) {
@@ -1162,6 +1194,7 @@ export class SchedulingSessionManager {
       let result;
       try {
         this.#checkWorkspace(record);
+        this.#beginArtifactTurn(record);
         result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
       } catch (error) {
         throw new SchedulingSessionError(`发送失败：${safeMessage(error)}（内容已保留，请重试）`, { status: error.status || 502 });
@@ -1186,6 +1219,7 @@ export class SchedulingSessionManager {
     let result;
     try {
       this.#checkWorkspace(record);
+      this.#beginArtifactTurn(record);
       result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
     } catch (error) {
       // 输入保留：不记入转录、不推进轮次，让调用方/界面保留草稿可重试。
@@ -1210,6 +1244,7 @@ export class SchedulingSessionManager {
       try {
         const queuedText = await this.#hubTurnText(record, queuedTurn, next.text, { hubState });
         this.#checkWorkspace(record);
+        this.#beginArtifactTurn(record);
         const queuedResult = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn: queuedTurn, project: record.project, text: queuedText });
         record.queue.shift();
         record.hub.turn = queuedTurn;
@@ -1231,6 +1266,9 @@ export class SchedulingSessionManager {
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
     this.#assertNotRestarting();
     const raw = String(text ?? '').trim();
+    // A lost HTTP response can make the sweeper resend an already accepted terminal report.
+    if (record.kind === 'design' && /(?:^|\n)opt-chain:opt-[a-f0-9]{24}(?:\n|$)/.test(raw)
+      && raw.includes('【跨平台优化编排结论】') && [...(record.messages || []), ...(record.queue || [])].some(message => message.text === raw)) return toPublicSession(record);
     if (!interrupt || raw) this.#checkWorkspace(record);
     let enriched = raw;
     // 附件清单不占用户正文额度：数量不限时清单随文件数增长（内联正文另有总预算），上限 = 正文额度 + 清单长度。
@@ -1429,11 +1467,57 @@ ${manifest}`;
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     try {
-      // 只列本会话开始后新建/修改的文件：同项目的会话共用一个工作目录，不按时间界会把整个仓库的旧文档当成本会话产物。
+      // 归属口径（主人 2026-12-09 定）：只列本会话亲手建/改的文件，不扫共享目录里的他人文件。
+      if (Array.isArray(record.artifacts)) {
+        const files = [];
+        for (const entry of record.artifacts) {
+          try {
+            const stat = statSync(path.join(record.cwd, entry.path));
+            if (!stat.isFile()) continue;
+            files.push({ path: entry.path, name: path.basename(entry.path), size: stat.size, at: entry.at, kind: entry.kind });
+          } catch { /* 已删除的不再列为产物 */ }
+        }
+        return files.sort((a, b) => b.at.localeCompare(a.at) || a.path.localeCompare(b.path));
+      }
+      // 旧会话在本版本前没有归属记录：沿用时间界兜底，跑完一轮后自动切到归属口径。
       return listArtifacts(record.cwd, { since: record.createdAt, includeFiles: true });
     } catch (error) {
       throw new SchedulingSessionError(`产物目录不可读：${safeMessage(error)}`, { status: 404 });
     }
+  }
+
+  // 每轮开始前拍快照（上一轮若未收尾先结掉），轮末用差异更新本会话产物清单。
+  // 同目录并行会话按「同一路径 + 同一修改时间」先收轮者认领，后来者跳过，避免一份文件挂到两个会话名下。
+  #beginArtifactTurn(record) {
+    if (!record?.cwd) return;
+    if (record.artifactTurn) this.#finishArtifactTurn(record);
+    try { record.artifactTurn = snapshotArtifacts(record.cwd); }
+    catch { record.artifactTurn = null; }
+  }
+
+  #finishArtifactTurn(record) {
+    const before = record?.artifactTurn;
+    record.artifactTurn = null;
+    if (!before || !record.cwd) return;
+    let after;
+    try { after = snapshotArtifacts(record.cwd); } catch { return; }
+    const tracked = new Map((Array.isArray(record.artifacts) ? record.artifacts : []).map(entry => [entry.path, entry]));
+    for (const change of diffArtifactSnapshots(before, after)) {
+      if (this.#claimedByOther(record, change)) continue;
+      tracked.set(change.path, { path: change.path, size: change.size, at: change.at, kind: change.kind });
+    }
+    record.artifacts = [...tracked.values()]
+      .filter(entry => after.has(entry.path))
+      .sort((a, b) => b.at.localeCompare(a.at))
+      .slice(0, MAX_TRACKED_ARTIFACTS);
+  }
+
+  #claimedByOther(record, change) {
+    for (const other of this.sessions.values()) {
+      if (other === record || other.cwd !== record.cwd || !Array.isArray(other.artifacts)) continue;
+      if (other.artifacts.some(entry => entry.path === change.path && entry.at === change.at)) return true;
+    }
+    return false;
   }
 
   // 下载：返回已校验的真实路径与元信息；调用方（server）流式输出，不整文件读入内存。
@@ -1710,6 +1794,11 @@ ${manifest}`;
         decision = { ...decision, allow: true, ask: false, optionId: decision.allowOptionId, reason: `完全访问放行（原卡：${decision.reason}）` };
       }
       if (record?.workerReceiptRepair) decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '回执修复不允许调用工具' };
+      if (record?.readOnlyWorker) {
+        const inspection = ['read', 'search', 'think'].includes(decision.toolKind) && !command && !/^mcp\./.test(input?.title || '')
+          || decision.toolKind === 'execute' && isReadOnlyInspectionCommand(command);
+        if (!inspection) decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '优化编排 worker 仅允许只读源码核验' };
+      }
     } catch (error) {
       decision = { allow: false, reason: `裁定异常：${safeMessage(error)}`, optionId: null, toolKind: null, command: '', paths: [], title: '' };
     }
@@ -1850,7 +1939,7 @@ ${manifest}`;
   }
 
   #saveWorkspace(record) {
-    if (this.backgroundWorker && record.workerSession) return;
+    if ((this.backgroundWorker || record.readOnlyWorker) && record.workerSession) return;
     if (!this.archive?.root) return;
     this.#archivedWorkspace(record);
     const file = path.join(this.archive.root, `${record.id}.workspace.json`);
@@ -1972,7 +2061,7 @@ ${manifest}`;
   }
 
   #persist(record) {
-    if (this.backgroundWorker && record.workerSession) return;
+    if ((this.backgroundWorker || record.readOnlyWorker) && record.workerSession) return;
     if (!this.archive) return;
     this.archive.save({
       id: record.id,
@@ -2089,7 +2178,7 @@ ${manifest}`;
       this.#persist(record);
       return run;
     }
-    if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; record.activity = ''; }
+    if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; record.activity = ''; this.#finishArtifactTurn(record); }
     if (run.runId) record.hub.runId = run.runId;
     record.hub.lastState = run.state ?? null;
     // 排队/启动失败重试的人话：只在 queued 时读一次 /v1/state（共享 1s 缓存），其余状态清空。
@@ -2107,12 +2196,16 @@ ${manifest}`;
   }
 
   #runTurn(record, text, extraBlocks = []) {
+    record.billingUsage = null;
+    record.claudeUsage = new ClaudeUsageCollector();
+    record.multiplePromptResponses = false;
     // Each attempt clears old green before a prompt can fail or the process can disappear.
     if (record.runtimeValidation) record.runtimeValidation = beginRuntimeValidation(record.runtimeValidation, this.now());
     // 收口催办触发的这一轮：回复若带【收口汇报】段，按收口汇报入转录（不推送）。
     record.closeoutRound = isCloseoutNudge(text);
     record.liveText = '';
     record.activity = '';
+    this.#beginArtifactTurn(record);
     record.turnStartedAt = this.now().toISOString();
     record.steerPrompts = [];
     record.status = 'running';
@@ -2130,6 +2223,7 @@ ${manifest}`;
       // Antigravity 引导：原 prompt 可能先于引导 prompt 返回（甚至以 cancelled 让位），等全部返回才算本轮结束，
       // 以最后一个成功返回的结果为准；全部失败则沿用原结果。
       while (record.steerPrompts?.length) {
+        record.multiplePromptResponses = true;
         for (const result of await Promise.allSettled(record.steerPrompts.splice(0))) {
           if (result.status === 'fulfilled') response = result.value;
         }
@@ -2150,6 +2244,7 @@ ${manifest}`;
       record.liveText = '';
       record.activity = '';
       record.turnStartedAt = null;
+      this.#finishArtifactTurn(record);
       record.interruptRequested = false;
       if (error && !(interrupted && !record.closed)) {
         record.status = 'error';
@@ -2158,6 +2253,17 @@ ${manifest}`;
         record.status = 'idle';
         record.stopReason = error ? 'interrupted' : stopReason;
         if (reply && !interrupted) this.#pushReply(record, reply);
+        if (reply && !interrupted && stopReason === 'end_turn' && record.kind === 'design' && !record.workerSession && this.optChain) {
+          try {
+            const request = extractOptChainRequest(reply);
+            if (request) {
+              record.status = 'running';
+              await this.optChain.register({ session: record.id, project: record.cwd, request });
+            }
+          } catch (optError) {
+            this.#pushMessage(record, 'agent', `优化编排登记失败：${redactOptText(optError.message, 500)}。原设计任务仍待完成，请核实后继续，不把未核验内容当成结论。`);
+          } finally { if (!record.closed) record.status = 'idle'; }
+        }
         // 设计会话回复里的 decisions[]：合格的出卡，不合格的退回设计会话重写（不展示）。
         if (reply && !interrupted && record.decisions) {
           const { added, rejects } = ingestReply(record.decisions, reply, { now: this.now });
@@ -2186,6 +2292,7 @@ ${manifest}`;
       } else this.#drainQueue(record);
     };
     record.promptTurn.then(response => {
+      record.billingUsage = record.multiplePromptResponses ? null : promptBillingUsage({ use: record.use, sessionId: record.sessionId, response, claude: record.claudeUsage });
       const interrupted = response?.stopReason && response.stopReason !== 'end_turn';
       return finish(interrupted ? '' : record.liveText.trim(), response?.stopReason, null);
     }).catch(error => finish('', null, error));

@@ -1,0 +1,171 @@
+{
+  "plan_id": "2026-12-09-cost-accounting-completion",
+  "title": "NoMoTo 多平台费用统计闭环",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-09",
+  "decisionRef": "2026-12-09 用户明确要求按项目调度契约在 NoMoTo 创建费用闭环 DAG；复用已确认的平台计费配置与 Token 官价设计",
+  "documents": {
+    "prd": "docs/2026-12-09-cost-accounting-completion-prd.md",
+    "spec": "docs/2026-12-09-cost-accounting-completion-spec.md",
+    "issues": "docs/2026-12-09-cost-accounting-completion-issues.md"
+  },
+  "design": {
+    "manifestPath": "docs/design/2026-12-09-cost-accounting/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-09-cost-accounting/design-approval.json"
+  },
+  "optionalHighRiskActions": [],
+  "nodes": [
+    {
+      "id": "complete-execution-snapshots",
+      "title": "吸收 #793 基础并补齐原生执行入口的计费快照",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "PR #793 当前 head aae171c502ff130b4098b6b3305342baffda3534（feature branch fix/codex-usage-cost）；PRD 与 Spec §边界；只读盘点实际注册的 Codex、Claude、Antigravity、WorkBuddy 及其 launcher。使用 DAG 独立分支合并 #793 已有基础，不在 #793 共享分支继续写。",
+        "output": "将 #793 的按机器/平台计费设置、Hub ACP 快照与 Codex 逐请求估算安全带入 DAG 自有 PR；补齐盘点确认的原生 Codex/Claude 等非 Hub ACP 启动入口，在真实启动前冻结 canonical platform 与 billing mode。记录入口→run→模型/用量证据矩阵；快照缺失、冲突、写入失败时保持 unknown。新 PR 独立 Review 并合入后才关闭 #793 为 superseded。",
+        "error_behavior": "不得把 usage_update 上下文占用当累计计费 Token；不能建立唯一 run 关联或不能写快照时不估算；PR #793 在替代 PR 未合入前保持可恢复，不得提前关闭；禁止修改运行机器的真实计费配置。",
+        "acceptance_example": "Red 证明原生 Codex/Claude 启动路径没有按执行时模式的快照；Green 证明套餐/按量/未设置在启动前冻结，后来改配置不改变历史，同一执行只建一个快照，缺失/冲突 fail closed。用启动入口测试验证，不以单测 helper 代替真实入口。CI 全绿且独立 Review P0–P2 清零后合并替代 PR，再关闭 #793。",
+        "files": [
+          "mobile/app/www/pages/admin.mjs",
+          "mobile/src/core/admin.mjs",
+          "public/admin-platform-models.mjs",
+          "src/billing-snapshot.mjs",
+          "src/console-acp-worker.mjs",
+          "src/hub-acp-worker.mjs",
+          "src/official-cost.mjs",
+          "src/platform-models.mjs",
+          "src/scheduling-session.mjs",
+          "src/session-execution.mjs",
+          "test/billing-snapshot.test.mjs",
+          "test/console-acp-worker.test.mjs",
+          "test/official-cost.test.mjs",
+          "test/platform-models.test.mjs",
+          "test/session-billing-snapshot.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "billing-settings"
+          ],
+          "viewports": [
+            "1440x900",
+            "390x844"
+          ],
+          "states": [
+            "unconfigured",
+            "subscription",
+            "payg"
+          ],
+          "interactions": [
+            "choose-billing-mode",
+            "save-billing-mode"
+          ]
+        }
+      },
+      "issue": 805,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/805"
+    },
+    {
+      "id": "provider-price-adapters",
+      "title": "接通各平台 Token 分类与官方价格适配",
+      "depends_on": [
+        "complete-execution-snapshots"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "complete-execution-snapshots 已合入 main；读取 PRD/Spec 与入口证据矩阵。覆盖本机已注册 Codex、Claude、Antigravity、WorkBuddy，并保持配置按机器/平台独立。",
+        "output": "为有可核验 Token 与官方 API 单价的平台/模型接上完整 Token 分类、模型映射、版本化价格、来源 URL 与价格日期；至少覆盖 Codex、Claude、Antigravity。WorkBuddy 以套餐状态处理，不计算按量官价。未验证模型逐项记录 unsupported/unknown。",
+        "error_behavior": "缺模型、必要 Token 类别、明确的缓存/写入价格或官方价格来源时返回无法估算；不将缺失类别补零，不将订阅折算成美元，不重复计算续接/重试/累计 usage，不读取真实账单或密钥。",
+        "acceptance_example": "每个支持的价格条目有官方来源与日期；独立样例重算 input/cached/output 等适用类别；重复 run/continuation 不重复计费；套餐、缺字段、未知模型均不产生官价金额。测试从真实费用探针入口进入。",
+        "files": [
+          "src/official-cost.mjs",
+          "src/run-model.mjs",
+          "test/official-cost.test.mjs",
+          "test/run-model.test.mjs"
+        ]
+      },
+      "issue": 806,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/806"
+    },
+    {
+      "id": "cost-view-parity",
+      "title": "统一网页与 App 的费用状态及汇总展示",
+      "depends_on": [
+        "provider-price-adapters"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "provider-price-adapters 已合入 main；批准设计基线 `docs/design/2026-12-09-cost-accounting/billing-mode-design.html` 与 PRD 成功标准。保持现有卡片布局，不扩展真实账单语义。",
+        "output": "网页/App 在总览、项目与运行费用、DAG/串行链及归档已有费用位置一致展示套餐、官价估算、按量但证据不足、计费方式未知；标出估算依据/价格日期，保留 raw cost 与 Token 口径。",
+        "error_behavior": "无法计算不得呈现为 $0、已上报或套餐；原有 raw usage 与实报费用不被估算覆盖；保存/读取失败显示未知并可重试。",
+        "acceptance_example": "按设计基线桌面与手机逐面验证四状态；浏览器回归断言状态文案、汇总值、历史 unknown 与保存失败；raw reported cost 与 official estimate 同时存在时分别显示且不相加重复。",
+        "files": [
+          "public/views.mjs",
+          "public/status-sections.mjs",
+          "mobile/src/features/dag-ring/progress.mjs",
+          "mobile/src/features/dag-ring/usage.mjs",
+          "test/browser.spec.mjs",
+          "test/mobile-dag-ring-parity.test.mjs",
+          "test/official-cost.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "cost-status"
+          ],
+          "viewports": [
+            "1440x900",
+            "390x844"
+          ],
+          "states": [
+            "unconfigured",
+            "subscription",
+            "payg-priced",
+            "payg-unavailable"
+          ],
+          "interactions": [
+            "read-cost-status"
+          ]
+        }
+      },
+      "issue": 807,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/807"
+    },
+    {
+      "id": "integration-review",
+      "title": "独立整链验收费用口径与多端回归",
+      "depends_on": [
+        "cost-view-parity"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "所有节点已合入的 PR、独立 Review、测试和入口/价格证据矩阵；PRD AC1–AC5。",
+        "output": "只读独立整合审阅；将每个平台和执行入口映射到快照、Token、模型、价格与展示证据；运行全量单测和浏览器回归；写入验收报告并更新 Epic/Issue/PR 关联。",
+        "error_behavior": "发现 P0–P2 时阻断收口并退回对应节点；缺乏官方依据的项保持 unknown 并列为未覆盖，不以通过的 mock 冒充真实平台证据；不部署、不发布。",
+        "acceptance_example": "`npm test` 与 `npm run test:browser` 通过；Codex/Claude/Antigravity/WorkBuddy 每项都有覆盖结果；无重复估算、无订阅金额、无 raw cost 覆盖；独立 Review P0–P2 为零。",
+        "files": [
+          "docs/2026-12-09-cost-accounting-completion-acceptance.md"
+        ]
+      },
+      "issue": 804,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/804"
+    }
+  ],
+  "github": {
+    "epic": 803,
+    "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/803"
+  },
+  "revision": 1
+}
