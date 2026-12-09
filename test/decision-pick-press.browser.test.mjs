@@ -8,7 +8,8 @@ import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
-const skip = existsSync(chromium.executablePath()) ? false : '未安装 Playwright Chromium';
+const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const skip = existsSync(chromium.executablePath()) || existsSync(chrome) ? false : '未安装 Playwright Chromium';
 
 // 回归（2026-12-06 主人反馈）：
 // ① App 推荐项绿色「选这个」被全局 button.primary{width:100%} 撑宽，挤窄选项文字；
@@ -42,9 +43,9 @@ async function setup(t) {
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'secret', host: '127.0.0.1', root, rulesFile, deviceAuth, projectRoots: [] }, sessions);
   const url = await listen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, ...(existsSync(chromium.executablePath()) ? {} : { executablePath: chrome }) });
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
-  return { url, browser, deviceAuth, picks, listCount: () => listCalls };
+  return { url, browser, deviceAuth, picks, record, listCount: () => listCalls };
 }
 
 // 页面每 1–2 秒重建：定位与读取在同一个 page.evaluate 内完成（browser-atomic-lint）。
@@ -115,4 +116,48 @@ test('网页决策卡：按住跨过轮询重建仍能选中非推荐项', { ski
   await pressAcrossRefresh(page, webButtons, 1, listCount); // 有进行中的轮次：网页每秒轮询重建
   assert.deepEqual(picks, [['design-1', 'd1', '换 Postgres', 'web']], '按住跨过轮询后松开，必须选中非推荐项');
   assert.deepEqual(errors, []);
+});
+
+
+test('App 已选择卡片默认折叠，长标题不挤占回复区，详情可展开', { skip }, async t => {
+  const { url, browser, deviceAuth, record } = await setup(t);
+  record.prompt = '很长的会话标题'.repeat(30);
+  record.title = record.prompt;
+  record.messages = [{ role: 'agent', text: '需要阅读的完整回复。'.repeat(80), at: '2026-12-06T09:00:00Z' }];
+  record.decisions = [{ id: 'd1', status: 'chosen', question: '已经选择的详细问题', chosen: { option: '方案一', by: '主人', at: '2026-12-06T09:00:00Z' } }];
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.addInitScript(() => { let stored = null; window.AutoloopSecureStorage = { async get() { return stored; }, async set(v) { stored = v; }, async remove() { stored = null; } }; window.AutoloopBiometric = { async verify() { return true; } }; });
+  await page.goto(`${url}/mobile/`);
+  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-submit').click(); await page.locator('#unlock').click();
+  await page.locator('[data-tab="sessions"]').click(); await page.locator('.sessions-item').click();
+  await page.locator('.sessions-decision-card.chosen').waitFor();
+  const geometry = await page.evaluate(() => ({ height: document.querySelector('.sessions-message-window').getBoundingClientRect().height, expanded: document.querySelector('.sessions-decision-card.chosen').open, titleHeight: document.querySelector('.sessions-detail-title').getBoundingClientRect().height }));
+  assert.equal(geometry.expanded, false);
+  assert.ok(geometry.height >= 160, `回复区过小：${geometry.height}px`);
+  assert.ok(geometry.titleHeight < 60, `长标题应保持紧凑：${geometry.titleHeight}px`);
+  await page.locator('.sessions-decision-card.chosen summary').click();
+  assert.match(await page.locator('.sessions-decision-card.chosen').innerText(), /已经选择的详细问题/);
+  record.decisions.push({ id: 'd2', status: 'chosen', question: '另一项决策', chosen: { option: '方案二', by: '主人', at: '2026-12-06T09:01:00Z' } });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForFunction(() => document.querySelector('[data-decision="d2"]'));
+  assert.equal(await page.evaluate(() => document.querySelector('[data-decision="d1"]').open), true, '刷新卡片时保留已展开的决策');
+  await page.locator('.sessions-detail-title').click();
+  assert.equal(await page.locator('.sessions-detail-title').getAttribute('aria-expanded'), 'true');
+  assert.ok(await page.evaluate(() => document.querySelector('.sessions-detail-title').scrollHeight > 60), '长标题展开后可阅读完整内容');
+  await page.locator('.sessions-detail-title').click();
+  await page.setViewportSize({ width: 320, height: 440 });
+  await page.waitForTimeout(450);
+  assert.ok(await page.evaluate(() => {
+    const input = document.querySelector('.sessions-composer-input').getBoundingClientRect();
+    return input.top >= 0 && input.bottom <= innerHeight;
+  }), '键盘压缩视口时输入框仍可达');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(450);
+  assert.ok(await page.evaluate(() => document.querySelector('.sessions-message-window').clientHeight >= 160), '恢复视口后阅读区恢复');
+  await page.evaluate(() => { document.querySelector('.sessions-message-window').scrollTop = 0; });
+  record.messages.push({ role: 'agent', text: '新增的回复。', at: '2026-12-06T09:01:00Z' });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForFunction(() => document.querySelector('.sessions-message-window')?.textContent.includes('新增的回复。'));
+  assert.equal(await page.evaluate(() => document.querySelector('.sessions-message-window').scrollTop), 0, '阅读历史时新回复不能强制滚到底');
 });

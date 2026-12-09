@@ -90,7 +90,7 @@
 .sessions-detail-top:not(:empty) { min-height: 2.75rem; }
 /* 有待点的卡（决策/权限/放行）时顶部区放宽：42% 会把卡下半截压到消息窗底下，按钮点下去落在消息窗上（2026-12-06）。
    消息窗 shrink 999 先让位，输入栏不受影响。 */
-.sessions-detail-top:has(.sessions-detail-actions:not(:empty)) { max-height: 75%; }
+.sessions-detail-top:has(.sessions-detail-actions > :not(.chosen)) { max-height: 75%; }
 .sessions-message-window {
   /* shrink 999：空间不足（键盘上弹）时消息窗先让位到 0，顶部区（标题/产物/队列）只在
      消息窗归零后才收缩——保证输入栏与顶部区始终可达（2026-12-05 真机卡死修复）。 */
@@ -384,3 +384,9 @@
 .sessions-decision-banner { margin-top: 0.5rem; padding: 0.5rem 0.6rem; border-radius: 0.5rem; font-size: 0.78rem; }
 .sessions-decision-banner.ok { background: #e4f3ee; color: #157a65; border: 1px solid #bfe0d4; }
 .sessions-decision-banner.bad { background: #fbeaea; color: #b44141; border: 1px solid #efc9c9; }
+
+/* 已处理决策默认收起；待处理卡片仍保留可操作空间。 */
+.sessions-decision-card.chosen summary { cursor: pointer; color: var(--brand-ink); font-size: 0.78rem; font-weight: 650; }
+.sessions-decision-card.chosen:not([open]) { padding: 0.45rem 0.65rem; }
+.sessions-detail-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; width: 100%; min-height: 0; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; font-weight: 700; }
+.sessions-detail-title[aria-expanded="true"] { display: block; overflow: visible; }

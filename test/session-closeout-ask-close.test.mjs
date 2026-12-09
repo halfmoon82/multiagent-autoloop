@@ -10,7 +10,7 @@ import { fakeAcp, waitFor } from './fake-acp.mjs';
 
 // closeout-ask-close：收口汇报全部处理完才发「收口已完成，是否关闭本会话」卡；关闭只由主人点；选保留同一轮不再问。
 const reply = text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
-const DONE = '【收口汇报】\n1. 未推送提交：已处理（已推送到 feat/x）\n2. 已合并 worktree：不需要处理（本会话没建过）';
+const DONE = '【收口汇报】\n- 会话主任务：已完成（所有需求已交付）\n1. 未推送提交：已处理（已推送到 feat/x）\n2. 已合并 worktree：不需要处理（本会话没建过）';
 const OPEN = '【收口汇报】\n1. 未推送提交：已处理（已推送）\n2. 已合并 worktree：未处理（还在等审阅）';
 
 function env() {
@@ -34,6 +34,50 @@ test('isCloseoutReportComplete：逐项已处理/不需要处理才算完成；�
   assert.equal(isCloseoutReportComplete('【收口汇报】\n- 某项：已处理\n- 另一项：待处理（等主人）'), false);
 });
 
+
+test('主线状态必须明确且唯一；缺失、未知、未完成或矛盾时不提议关闭', () => {
+  const items = '【收口汇报】\n- 工作区：已处理';
+  for (const state of ['', '\n- 会话主任务：未完成（费用还未实现）', '\n- 会话主任务：待核实', '\n- 会话主任务：已完成（仍有费用未完成）', '\n- 会话主任务：已完成（等待 PR 审阅）', '\n- 会话主任务：已完成（已交付）\n- 会话主任务：未完成（在途 PR）']) {
+    assert.equal(isCloseoutReportComplete(items + state), false, state || '主线状态缺失');
+  }
+  assert.equal(isCloseoutReportComplete(items + '\n- 会话主任务：已完成（已交付）'), true);
+  assert.equal(isCloseoutReportComplete(items + '\n- 会话主任务：已完成（已交付）\n仍有费用未实现'), false, '非列表正文中的未完成事项也不得忽略');
+});
+
+test('仅巡检项全绿但缺失主线状态时，真实会话不得显示关闭卡', async () => {
+  const e = env();
+  const fake = fakeAcp({ updates: [reply('【收口汇报】\n- 工作区：已处理')] });
+  const m = managerFor(e, fake);
+  const s = await m.start({ kind: 'normal', project: e.project, prompt: nudge });
+  await waitFor(() => view(m, s.id)?.status === 'idle');
+  assert.equal(view(m, s.id).closeoutAsk, null);
+  assert.match(view(m, s.id).messages.at(-1).text, /会话主任务：待核实/, '缺失主线状态时汇报必须如实显示待核实');
+  m.dispose();
+});
+
+test('已有新消息排队时，即使主线汇报已完成也不能提议关闭', async () => {
+  const e = env();
+  const fake = fakeAcp({ updates: [reply(DONE)], promptDelayMs: 80 });
+  const m = managerFor(e, fake);
+  const s = await m.start({ kind: 'normal', project: e.project, prompt: nudge });
+  await m.send(s.id, '费用问题尚未完成');
+  await waitFor(() => fake.requests.filter(r => r.method === 'session/prompt').length === 2);
+  assert.notEqual(view(m, s.id)?.closeoutAsk?.status, 'pending');
+  m.dispose();
+});
+
+test('主线重新推进后撤销先前的关闭卡，不能用过期结论关闭会话', async () => {
+  const e = env();
+  const fake = fakeAcp({ updates: [reply(DONE)] });
+  const m = managerFor(e, fake);
+  const s = await m.start({ kind: 'normal', project: e.project, prompt: nudge });
+  await waitFor(() => view(m, s.id)?.closeoutAsk?.status === 'pending');
+  await m.send(s.id, '继续处理还未完成的费用问题');
+  await waitFor(() => view(m, s.id)?.status === 'idle');
+  assert.notEqual(view(m, s.id)?.closeoutAsk?.status, 'pending');
+  await assert.rejects(() => m.upgradeSession(s.id, 'closeout-close'), error => error.status === 409 || error.status === 400);
+  m.dispose();
+});
 
 test('isCloseoutReportComplete：巡检项全绿但主任务行未完成 → 不算收口，不出关闭卡（2026-12-05 发布中途被问关闭实证）', () => {
   const report = `【收口汇报】

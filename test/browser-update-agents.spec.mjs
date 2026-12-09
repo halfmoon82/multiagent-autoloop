@@ -15,6 +15,10 @@ const remotes = tmp('upd-remote-');
 const profile = tmp('upd-profile-');
 writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [], agents: {}, sources: {} }));
 mkdirSync(path.join(projectsRoot, 'seed', '.git'), { recursive: true });
+const kernel = path.join(root, 'app'); mkdirSync(kernel);
+const kgit = (...args) => execFileSync('git', args, { cwd: kernel, stdio: 'ignore' });
+kgit('init'); kgit('config', 'user.name', 'Test'); kgit('config', 'user.email', 'test@example.test');
+writeFileSync(path.join(kernel, 'file'), 'test'); kgit('add', 'file'); kgit('commit', '-m', 'init'); kgit('tag', 'v1.0.0'); kgit('remote', 'add', 'origin', 'https://github.com/KKKKhazix/agent-autoloop.git');
 const snapshot = { seq: 1, totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 }, spending: { today: { rounds: 0, tokens: 0, cost: 0, missingCost: 0 } }, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [], hasMore: false };
 const hub = await fakeHub((req, res) => json(res, req.url.startsWith('/v1/state') ? snapshot : {}));
 const sessions = { async list() { return []; }, async listArchived() { return []; }, async restoreFromHub() {}, dispose() {} };
@@ -26,8 +30,9 @@ const fakeGh = async args => {
 };
 let mode = 'new';
 const rel = tag => ({ tag_name: tag, html_url: `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/${tag}`, body: '修复若干问题', draft: false, prerelease: false, assets: [] });
-const updateFetch = async () => {
+const updateFetch = async url => {
   if (mode === 'fail') throw new Error('offline');
+  if (String(url).includes('KKKKhazix')) return { ok: true, json: async () => [rel(mode === 'new' ? 'v2.0.0' : 'v1.0.0')] };
   return { ok: true, json: async () => (mode === 'new' ? [rel('v999.0.0'), rel('app-v999.0.0')] : [rel('v0.0.1')]) };
 };
 const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', rulesFile: path.join(root, 'rules.json'), root, projectRoots: [projectsRoot], projectsRoot, projectCreateGh: fakeGh, updateFetch }, sessions);
@@ -84,6 +89,22 @@ try {
   await page.locator('#update-result.err').waitFor();
   assert.equal(await page.locator('#update-badge').textContent(), '检查失败');
   assert.equal(await page.locator('#update-result').getByRole('button', { name: '重试' }).count(), 1);
+
+  // Hub 检查：只读，交给会话预填维护要求，不创建会话。
+  mode = 'new';
+  await page.locator('#hub-update-check').click();
+  await page.locator('#hub-update-result.new').waitFor();
+  assert.equal(await page.locator('#hub-update-badge').textContent(), '有新版本');
+  await page.locator('#hub-update-result').getByRole('button', { name: '交给会话处理' }).click();
+  await page.locator('#new-session-dialog[open]').waitFor();
+  const hubPrompt = await page.locator('#new-session-request').inputValue();
+  for (const text of ['v2.0.0', '接线', '备份', '回退', '活跃', '授权']) assert.ok(hubPrompt.includes(text), text);
+  assert.deepEqual(await (await fetch(`${url}/api/scheduling-sessions`)).json(), before);
+  await page.locator('#new-session-dialog .js-close-new-session').first().click();
+  await page.getByRole('button', { name: '管理后台', exact: true }).click();
+  await page.locator('.admin-subnav a[data-admin-pane="admin-updates"]').click();
+  mode = 'latest'; await page.locator('#hub-update-check').click(); await page.locator('#hub-update-result.ok').waitFor();
+  mode = 'fail'; await page.locator('#hub-update-check').click(); await page.locator('#hub-update-result.err').waitFor();
 
   // ---- 新建项目 · AGENTS.md ----
   await page.locator('#new-project-entry').click();

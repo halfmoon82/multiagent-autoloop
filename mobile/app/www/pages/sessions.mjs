@@ -327,7 +327,8 @@ export function decisionCardNodes(session, onPick, drafts = new Map()) {
     if (!decision || typeof decision.id !== 'string') continue;
     const title = node('strong', { className: 'sessions-permission-title', text: decision.question || '' });
     if (decision.status === 'chosen' && decision.chosen) {
-      nodes.push(node('div', { className: 'sessions-permission-card sessions-decision-card chosen', attrs: { 'data-decision': decision.id } }, [
+      nodes.push(node('details', { className: 'sessions-permission-card sessions-decision-card chosen', attrs: { 'data-decision': decision.id } }, [
+        node('summary', { text: '已选择 · 查看决策' }),
         title,
         node('div', { className: 'sessions-decision-banner ok', text: `已选：${decision.chosen.option} · ${decision.chosen.by || '主人'} · ${decisionStamp(decision.chosen.at)}` }),
       ]));
@@ -562,7 +563,10 @@ export function mount(ctx) {
     heading, newButton, searchRow, filters, currentBox, listBox, archivedToggle, archivedBox,
   ]);
 
-  const detailTitle = node('strong', { className: 'sessions-detail-title' });
+  const detailTitle = node('button', { className: 'sessions-detail-title', attrs: { type: 'button', 'aria-expanded': 'false' } });
+  detailTitle.addEventListener('click', () => {
+    detailTitle.setAttribute('aria-expanded', String(detailTitle.getAttribute('aria-expanded') !== 'true'));
+  });
   const detailMeta = node('span', { className: 'sessions-detail-meta' });
   const detailPrompt = node('button', { type: 'button', className: 'sessions-detail-prompt', attrs: { hidden: '' } });
   const artifactsBtn = node('button', { type: 'button', className: 'sessions-artifacts-btn' }, [
@@ -842,10 +846,12 @@ export function mount(ctx) {
   };
   function renderDetailActions() {
     if (detailPressed) { detailRenderDeferred = true; return; }
+    const openDecisions = new Set([...detailActions.querySelectorAll('details.chosen[open]')].map(item => item.dataset.decision));
     const row = state.session ? designActionsRow(state.session) : null;
     const drafts = state.session ? (decisionDrafts.get(state.session.id) || new Map()) : new Map();
     if (state.session) decisionDrafts.set(state.session.id, drafts);
     const decisions = state.session ? decisionCardNodes(decisionsFor(state.session.id), (decisionId, option, button, other) => void pickDecision(state.session, decisionId, option, button, other), drafts) : [];
+    for (const decision of decisions) if (decision.tagName === 'DETAILS' && openDecisions.has(decision.dataset.decision)) decision.open = true;
     const upgrade = state.session ? upgradeCardNodes(decisionsFor(state.session.id).upgrade, choice => void chooseUpgrade(state.session, choice)) : [];
     const closeoutAsk = state.session ? closeoutAskNodes(decisionsFor(state.session.id).closeoutAsk, choice => void chooseUpgrade(state.session, choice)) : [];
     detailActions.replaceChildren(...(row ? [row] : []), ...permissionCards(state.session), ...decisions, ...upgrade, ...closeoutAsk);
@@ -1263,6 +1269,8 @@ export function mount(ctx) {
   // ---- 会话详情与待回答组 ----
   async function openSession(session) {
     state.session = session;
+    detailTitle.setAttribute('aria-expanded', 'false');
+    detailActions.replaceChildren();
     state.messages = smodel ? smodel.buildDetailMessages(session) : mapMessages(session);
     renderPrompt(session);
     state.follow = true;
