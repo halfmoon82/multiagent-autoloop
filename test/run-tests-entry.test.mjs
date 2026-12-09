@@ -59,3 +59,43 @@ test('入口把 TMPDIR 注入子测试，退出后删除沙箱', () => {
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('入口区分 runner 选项和位置目标，目标只跑一次且失败也清理沙箱', async (t) => {
+  const repo = mkdtempSync(join(tmpdir(), 'entry-中文 空格-'));
+  try {
+    mkdirSync(join(repo, 'scripts/lib'), { recursive: true });
+    mkdirSync(join(repo, 'test'), { recursive: true });
+    copyFileSync(join(root, 'scripts/run-tests.mjs'), join(repo, 'scripts/run-tests.mjs'));
+    copyFileSync(join(root, 'scripts/lib/with-sandbox.mjs'), join(repo, 'scripts/lib/with-sandbox.mjs'));
+    const marker = join(repo, 'executions.jsonl');
+    for (const name of ['目标 空格', 'other']) {
+      writeFileSync(join(repo, `test/${name}.test.mjs`),
+        "import test from 'node:test';\nimport { appendFileSync } from 'node:fs';\n" +
+        `appendFileSync(${JSON.stringify(marker)}, JSON.stringify({ name: ${JSON.stringify(name)}, tmp: process.env.TMPDIR }) + '\\n');\n` +
+        "test('selected case', () => {});\ntest('excluded case', () => { throw new Error('pattern ignored'); });\n");
+    }
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    for (const [name, args, expected, success] of [
+      ['explicit single', ['--test-name-pattern', 'selected case', 'test/目标 空格.test.mjs'], ['目标 空格'], true],
+      ['options after target', ['test/目标 空格.test.mjs', '--test-name-pattern', 'selected case'], ['目标 空格'], true],
+      ['explicit multiple', ['--test-name-pattern=selected case', 'test/目标 空格.test.mjs', 'test/other.test.mjs'], ['other', '目标 空格'], true],
+      ['options only', ['--test-name-pattern', 'selected case'], ['other', '目标 空格'], true],
+      ['no arguments', [], ['other', '目标 空格'], false],
+      ['separator', ['--test-name-pattern=selected case', '--', 'test/目标 空格.test.mjs'], ['目标 空格'], true],
+      ['missing target', ['test/missing.test.mjs'], [], false],
+    ]) {
+      await t.test(name, () => {
+        rmSync(marker, { force: true });
+        const argsWithSandboxProbe = ['--import', `data:text/javascript,import { writeFileSync } from 'node:fs';writeFileSync(${JSON.stringify(join(repo, 'sandbox.txt'))}, process.env.TMPDIR);`, ...args];
+        const run = spawnSync(process.execPath, [join(repo, 'scripts/run-tests.mjs'), ...argsWithSandboxProbe], { encoding: 'utf8', env });
+        assert.equal(run.status === 0, success, `${run.stdout}\n${run.stderr}`);
+        const records = existsSync(marker) ? readFileSync(marker, 'utf8').trim().split('\n').map(JSON.parse) : [];
+        assert.deepEqual(records.map(record => record.name).sort(), expected);
+        const sandbox = readFileSync(join(repo, 'sandbox.txt'), 'utf8');
+        assert.match(sandbox, /autoloop-test-/);
+        assert.equal(existsSync(sandbox), false, '成功或失败后都要清理沙箱');
+      });
+    }
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});
