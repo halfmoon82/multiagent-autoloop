@@ -372,11 +372,12 @@ export function createDagService({ root, store: injected, storeDirectory, hubEvi
           // 不能吞掉错误回退 vibe 路径——否则用户看到的是「规划环境未初始化」等与真实原因无关的报错。
           const code = error?.code ? String(error.code) : '';
           if (error?.name === 'DesignCoverageError' || code.startsWith('DESIGN_')) {
+            const integrationMissing = code === 'INTEGRATION_REVIEW_MISSING';
             checks.push({
-              id: code === 'DESIGN_BASELINE_MISSING' ? 'design-baseline' : 'plan-source',
-              label: code === 'DESIGN_BASELINE_MISSING' ? 'UI 计划设计基线' : '计划来源',
+              id: code === 'DESIGN_BASELINE_MISSING' ? 'design-baseline' : integrationMissing ? 'integration-review' : 'plan-source',
+              label: code === 'DESIGN_BASELINE_MISSING' ? 'UI 计划设计基线' : integrationMissing ? '计划整合审阅节点' : '计划来源',
               ok: false,
-              message: `原生计划存在但设计门禁未通过（${code || 'DESIGN'}）：${error.message}`,
+              message: integrationMissing ? `原生计划存在但缺少整合审阅节点：${error.message}` : `原生计划存在但设计门禁未通过（${code || 'DESIGN'}）：${error.message}`,
             });
             return { project, planId: id, source: 'native', checks };
           }

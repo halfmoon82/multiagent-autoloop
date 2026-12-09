@@ -137,6 +137,7 @@ npm run test:browser
 设计会话（按 prd-guide 思路产出 PRD/spec 并拆解 DAG 的会话）中，**用户确认计划的那一刻，确认即同时授权「落盘」与「GitHub 登记」**。这两个动作是确认后的自动 follow-through，不得以任何门禁拦截或二次停等——包括但不限于：要求二次确认、能力登记/接入预检未完成、远端 Git 动作授权询问、设计稿门复核、对齐门隐藏区再次确认。此类动作在计划确认时即已获授权。**本豁免仅限落盘与登记两个动作，不覆盖后续实现代码的门禁（设计稿门等照常生效）。**
 
 1. **落盘（立即）**：PRD/spec/issues 文档与 `docs/dag-plans/<plan>.json` 写入，并按 §8 文档级小修口径提交推送（仅限本仓库文档与计划文件，不涉及代码与规则配置）；文档状态字段同步改为已确认，禁止留下与实际不符的「待确认」。
+   - **多节点计划必须含整合审阅节点**（2026-12-09 主人定）：业务节点 ≥2 的 DAG 必须带一个只读整合审阅节点（`id=integration-review` 或节点上 `integration_review: true`，`files` 为空、依赖全部业务节点）；单节点计划豁免。缺了会在控制台创建时被 `INTEGRATION_REVIEW_MISSING` 拒绝。
 2. **登记 GitHub 事项（立即）**：本仓库建 1 个 Epic Issue（正文链接 PRD/spec/issues 三文档与 DAG JSON）+ 每个 DAG 节点 1 个子 Issue（标题 `<节点id>：一句话`，正文含验收标准、依赖节点与 DAG JSON 链接）；节点交付后把 PR 号回写并关闭对应 Issue。
 
 - 两项完成前，设计会话不得宣告交付完成，也不得让调度会话接手；**调度会话只读已落盘的 `docs/dag-plans/*.json` 与 GitHub Epic/issues，不读聊天记录**。
