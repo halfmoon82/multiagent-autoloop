@@ -17,7 +17,12 @@ export function createRuntimeOptChain(config, { consoleUrl = config.port > 0 ? `
         method: 'POST', headers: { 'x-console-request': '1', 'content-type': 'application/json' },
         body: JSON.stringify({ text }), signal: AbortSignal.timeout(5000),
       });
-      if (!response.ok) throw new Error(`原设计会话回传失败（${response.status}）`);
+      if (response.ok) return;
+      let detail = '';
+      try { detail = (await response.json())?.error || ''; } catch {}
+      const error = new Error(`原设计会话回传失败（${response.status}${detail ? `：${detail}` : ''}）`);
+      if (response.status === 404 || response.status === 410 || (response.status === 409 && /已关闭|异常状态/.test(detail))) error.permanent = true;
+      throw error;
     }, ...dependencies });
   return { ...sweeper, register: input => sweeper.register({ ...input, consoleUrl: base }) };
 }
@@ -42,7 +47,10 @@ async function main(argv) {
     finally { process.off('SIGTERM', abort); process.off('SIGINT', abort); }
   } else {
     const result = await createRuntimeOptChain(config, { consoleUrl: options.console }).sweep();
-    console.log(options.json ? JSON.stringify(result) : `优化编排：推进 ${result.dispatched.length}，回传 ${result.reported.length}，异常 ${result.errors.length}。`);
+    if (options.json) console.log(JSON.stringify(result));
+    else if (result.dispatched.length || result.reported.length || result.errors.length) {
+      console.log(`优化编排：推进 ${result.dispatched.length}，回传 ${result.reported.length}，异常 ${result.errors.length}。`);
+    } else console.log('没事可做：没有在途或待回传的优化编排。');
     for (const error of result.errors) console.error(redactOptText(error, 500));
   }
 }

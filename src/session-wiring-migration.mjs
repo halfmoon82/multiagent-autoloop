@@ -101,7 +101,7 @@ export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0
   const projectCoordPairs = Object.values(policy.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
   const rules = buildOptChainWiring(buildRules(next, settings, { dagProjects: known, coordPairs: projectCoordPairs, roleOverrides: policy.projects }), {
     root, consoleDir, source, worker: config.worker.name,
-    platforms: optPlatforms || discoverPlatforms(next, { catalog: {}, includeAntigravity: false, env,
+    platforms: optPlatforms || discoverPlatforms(next, { catalog: {}, probe: () => ({}), includeAntigravity: false, env,
       preferred: Object.values(settings.roles).flatMap(pair => [pair.primary, pair.fallback]) }),
   });
   for (const baseType of eventProjects.keys()) {

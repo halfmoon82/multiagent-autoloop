@@ -177,3 +177,56 @@ test('platform save installs opt-chain alongside tier rules under existing valid
   assert.deepEqual(JSON.parse(readFileSync(config.rulesFile, 'utf8')), checked);
   assert.ok(checked.rules.some(r => r.when.types?.includes(optStageEventType('custom'))));
 });
+
+test('cron wiring omits empty types, offline migration wires uninstalled CLIs without host probe, and closed sessions retire wake', async t => {
+  const f = fixture(t);
+  const wired = buildOptChainWiring(f.raw, f.options);
+  assert.deepEqual(wired.rules.find(r => r.name === '优化编排巡检').when, { cron: '*/2 * * * *' });
+  assert.deepEqual(Object.keys(JSON.parse(JSON.stringify(wired)).rules.find(r => r.name === '优化编排巡检').when), ['cron']);
+
+  const idle = spawnSync(process.execPath, [path.join(consoleDir, 'scripts', 'opt-chain-sweep.mjs'), '--root', f.root], { cwd: f.root, env: { PATH: '', AGENT_AUTOLOOP_HOME: f.root }, encoding: 'utf8' });
+  assert.equal(idle.status, 0, idle.stderr);
+  assert.match(idle.stdout, /^没事可做：/);
+
+  f.raw.agents.custom.program = path.join(f.root, 'not-installed-yet');
+  const offlinePlan = planSessionWiring({ root: f.root, consoleDir, raw: f.raw, settings: f.settings, projects: [consoleDir], env: { PATH: '', HOME: f.root } });
+  assert.ok(offlinePlan.rules.rules.some(r => r.when.types?.includes(optStageEventType('custom'))));
+
+  const originalHome = process.env.HOME;
+  try {
+    process.env.HOME = f.root;
+    mkdirSync(path.join(f.root, '.codebuddy'), { recursive: true });
+    writeFileSync(path.join(f.root, '.codebuddy', 'settings.json'), JSON.stringify({ model: 'kimi-k3.1-pro' }));
+    const agyBin = path.join(f.root, 'agy');
+    writeFileSync(agyBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const agyRaw = { sources: { local: {} }, agents: { antigravity: { use: 'acp', worker: 'local-worker', command: [agyBin, 'acp'], access: 'edit' } }, rules: [] };
+    const agyWired = buildOptChainWiring(agyRaw, { ...f.options, platforms: [{ id: 'antigravity', use: 'acp', verdict: 'verified' }] });
+    writeFileSync(path.join(f.root, 'rules.json'), JSON.stringify(agyWired));
+    const envOut = await readOptEnvironment(f.root, { probePlatform: async () => ({ executable: true, authStatus: 'authenticated', sessionAdapter: 'verified-acp' }) });
+    assert.equal(envOut.platforms[0].defaultModel, null);
+    const { resolveOptStageLaunch } = await import('../src/opt-chain-sweep.mjs');
+    const launch = await resolveOptStageLaunch({ root: f.root, platform: 'antigravity', model: null });
+    assert.equal(launch.model, null);
+  } finally {
+    process.env.HOME = originalHome;
+  }
+
+  const statuses = [503, 404];
+  let messageCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).includes('/messages')) {
+      const status = statuses[Math.min(messageCalls++, statuses.length - 1)];
+      return new Response(JSON.stringify({ error: 'gone' }), { status });
+    }
+    return new Response('{}');
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const runtime = createRuntimeOptChain({ root: f.root, port: 50994 }, { readEnvironment: async () => ({ platforms: [] }) });
+  await runtime.register({ session: 'closed-origin', project: f.root, request: { goal: 'retire closed wake' } });
+  assert.equal(messageCalls, 1);
+  await runtime.sweep();
+  assert.equal(messageCalls, 2);
+  await runtime.sweep();
+  assert.equal(messageCalls, 2);
+});

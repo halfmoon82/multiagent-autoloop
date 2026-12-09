@@ -324,3 +324,44 @@ test('design closeout failures remain visible, and duplicate terminal HTTP messa
   assert.equal(manager.sessions.get(session.id).queue.length, 0);
   assert.equal(manager.sessions.get(session.id).messages.filter(m => m.role === 'user' && m.text === text).length, 1);
 });
+
+test('unconfigured default-model platforms infer vendor from host/use and match design/dev aliases', () => {
+  const bare = [
+    { id: 'codex-base', name: 'Codex', use: 'codex', defaultModel: null, verdict: 'verified' },
+    { id: 'claude-base', name: 'Claude', use: 'claude', defaultModel: null, verdict: 'verified' },
+    { id: 'agy-custom', name: 'Antigravity', use: 'acp', acpCommand: ['/opt/bin/agy', 'acp'], defaultModel: null, verdict: 'verified' },
+  ];
+  const tri = selectOptChainRoster({ platforms: bare });
+  assert.deepEqual([tri.stages.explore.id, tri.stages.falsify.id, tri.stages.verify.id], ['agy-custom', 'claude-base', 'codex-base']);
+  const agents = { 'claude-base': { use: 'claude' }, 'codex-base': { use: 'codex' }, 'codex-design-alias': { use: 'codex' } };
+  const dual = selectOptChainRoster({ platforms: [bare[1], bare[0]], settings: { sessions: { design: { platform: 'codex-design-alias' } } }, agents });
+  assert.equal(dual.stages.explore.id, 'codex-base');
+  assert.equal(dual.stages.falsify.id, 'claude-base');
+  assert.deepEqual(nextOptStage({ stage: 'falsify', round: 1, summary: '\nOPT-VERDICT: CONVERGED\nevidence', mode: 'tri-platform' }), { stage: 'verify', round: 1 });
+});
+
+test('stage worker isolates prompt from human design guidance, ignores decision cards, and coexists with open design session', async t => {
+  const root = fixture(t); const project = path.join(root, 'project'); mkdirSync(path.join(project, '.git'), { recursive: true });
+  const fakes = [];
+  const replyWithBadDecision = '\nOPT-VERDICT: CONVERGED\n```json\n{"decisions":[{"id":"d1","question":"bad?"}]}\n```\nSurvives: exact cache';
+  const manager = new SchedulingSessionManager({
+    cwd: project, archiveRoot: root, adapterPath: '/fixed/acp.js', userCodexHome: path.join(root, 'user'), optChain: false,
+    spawnFn: () => {
+      const isStage = fakes.length === 1;
+      const fake = fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: isStage ? replyWithBadDecision : 'origin ready' } }] });
+      fakes.push(fake);
+      return fake.child;
+    },
+  });
+  t.after(() => manager.dispose());
+  const origin = await manager.start({ kind: 'design', project, prompt: 'plan architecture' });
+  await waitFor(() => manager.list().find(s => s.id === origin.id)?.status === 'idle');
+  const h = harness(t);
+  await h.sweeper.register({ session: origin.id, project, request });
+  const out = await runOptChainStage({ root: h.root, platform: 'creative-custom', events: [h.events[0]], manager, resolveLaunch: async () => ({ use: 'codex' }) });
+  assert.match(out, /^OPT-VERDICT: CONVERGED/);
+  const stagePrompts = fakes[1].requests.filter(r => r.method === 'session/prompt');
+  assert.equal(stagePrompts.length, 1);
+  const promptText = stagePrompts[0].params.prompt.map(p => p.text).join('\n');
+  assert.doesNotMatch(promptText, /【产品决策卡】|product-spec/);
+});

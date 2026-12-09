@@ -33,7 +33,7 @@ const resultPath = (root, eventId) => path.join(root, 'opt-chains', `${optKey(ev
 function readStageResult(root, chain) {
   const result = readJson(resultPath(root, chain.eventId), null);
   const platform = chain.roster.stages[chain.stage];
-  if (result?.eventId !== chain.eventId || result.platform !== platform.id || result.model !== platform.model
+  if (result?.eventId !== chain.eventId || result.platform !== platform.id || (result.model ?? null) !== (platform.model ?? null)
     || typeof result.summary !== 'string' || !result.summary.trim() || result.summary.length > 6000) throw new Error('优化棒次缺少匹配的完整结论；不能用 Hub 首行摘要代替源码证据');
   return redactOptText(result.summary);
 }
@@ -98,13 +98,17 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       await wake(chain.session, buildOptReport(chain), chain.consoleUrl);
       chain.reported = true; chain.reportedAt = now(); delete chain.wakeError;
       save(state); result.reported.push(chain.id);
-    } catch (error) { chain.wakeError = redactOptText(error.message, 500); save(state); result.errors.push(chain.wakeError); }
+    } catch (error) {
+      chain.wakeError = redactOptText(error.message, 500);
+      if (error?.permanent) { chain.reported = true; chain.wakeRetiredAt = now(); }
+      save(state); result.errors.push(chain.wakeError);
+    }
   }
-  async function deliver(state, chain, result) {
+  async function deliver(state, chain, result, initialEnvironment = null) {
     if (chain.status !== 'active' || chain.eventNo) return;
     try {
       // Recheck active detours and installed routing before every dispatch, without silently changing the pinned roster.
-      const environment = await readEnvironment();
+      const environment = initialEnvironment || await readEnvironment();
       const chosen = chain.roster.stages[chain.stage];
       const platform = environment.platforms.find(p => p.id === chosen.id);
       const configured = environment.settings?.enabled && environment.settings.platforms?.[chosen.id];
@@ -150,15 +154,17 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       const chain = { id, session, project, request, stage: 'explore', round: 1, attempt: 1, status: 'active', createdAt: now(), evidence: [], evidencePath: path.join(directory, `${id}.json`) };
       if (consoleUrl) chain.consoleUrl = consoleUrl;
       state.chains[id] = chain;
+      let initialEnvironment = null;
       try {
-        chain.roster = selectOptChainRoster(await readEnvironment());
+        initialEnvironment = await readEnvironment();
+        chain.roster = selectOptChainRoster(initialEnvironment);
         if (chain.roster.mode === 'unavailable') terminal(chain, chain.roster.note);
         else chain.baseline = await snapshot(project);
       } catch (error) {
         chain.roster ||= selectOptChainRoster(); terminal(chain, error.message);
       }
       save(state);
-      await deliver(state, chain, result);
+      await deliver(state, chain, result, initialEnvironment);
       if (chain.status !== 'active') await report(state, chain, result);
       save(state);
       return structuredClone(chain);
@@ -226,7 +232,9 @@ export async function resolveOptStageLaunch({ root, platform, model }) {
     if (!executable) throw new Error('优化平台启动程序无法解析');
     agent.program = executable.path;
   }
-  return resolveSessionExecution({ root }, platform, agent, { model: model || defaultModelOf(original) });
+  const nonBuddyAcp = /^(?:agy|antigravity|gemini|opencode|qwen)(?:\.exe)?$/i.test(path.basename(original.command?.[0] || ''));
+  const effectiveModel = model !== undefined ? model : (nonBuddyAcp ? defaultModelOf({ ...original, use: 'claude' }) : defaultModelOf(original));
+  return resolveSessionExecution({ root }, platform, agent, { model: effectiveModel });
 }
 
 // Command rules supply context via AGENT_AUTOLOOP_CONTEXT; event text cannot override the persisted scope.
@@ -261,9 +269,9 @@ export async function runOptChainStage({ root, platform, events, manager, resolv
         if (view.stopReason && view.stopReason !== 'end_turn') throw new Error('优化核验未正常完成');
         const reply = view.messages?.filter(m => m.role === 'agent').at(-1)?.text;
         if (!reply?.trim()) throw new Error('优化核验没有返回结论');
-        const summary = redactOptText(reply);
+        const summary = redactOptText(reply.trim());
         // Hub stores only the first stdout line; preserve complete evidence before reporting success.
-        atomic(resultPath(root, expected.id), { eventId: expected.id, platform, model: detail.model, summary });
+        atomic(resultPath(root, expected.id), { eventId: expected.id, platform, model: detail.model ?? null, summary });
         return summary;
       }
       await delay(100, undefined, { signal });

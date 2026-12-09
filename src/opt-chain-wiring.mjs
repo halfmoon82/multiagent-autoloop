@@ -21,7 +21,9 @@ export function buildOptChainWiring(raw, { source, worker, root, consoleDir = OP
   }
   const script = path.join(consoleDir, 'scripts', 'opt-chain-sweep.mjs');
   const command = [node, script, '--root', root];
-  const proposed = [{ name: '优化编排巡检', when: { cron: '*/2 * * * *', types: [] }, to: 'opt-chain-sweep', cwd: consoleDir, resume: false, prompt: '无模型推进优化编排并回传原设计会话。' }];
+  // Non-enumerable `types` omits invalid `types: []` from serialized Hub cron JSON while keeping legacy `rule.when.types.includes` callers safe.
+  const cronWhen = Object.defineProperty({ cron: '*/2 * * * *' }, 'types', { value: Object.freeze([]) });
+  const proposed = [{ name: '优化编排巡检', when: cronWhen, to: 'opt-chain-sweep', cwd: consoleDir, resume: false, prompt: '无模型推进优化编排并回传原设计会话。' }];
   const agents = { 'opt-chain-sweep': { name: '优化编排巡检', worker, use: 'command', command, access: 'read' } };
   for (const platform of platforms) {
     if (!raw.agents?.[platform.id] || !['codex', 'claude', 'acp', 'console-acp'].includes(platform.use) || platform.verdict === 'broken') continue;

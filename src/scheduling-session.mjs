@@ -702,20 +702,21 @@ export class SchedulingSessionManager {
       catch (error) { console.warn(`[session] 乔哈里注入失败，降级为现状：${safeMessage(error)}`); }
     }
     const ponytailMode = shouldInjectPonytail({ kind: sessionKind, workerLaunch, workerReceiptRepair });
-    const rawBase = sessionKind === 'design'
+    const rawBase = sessionKind === 'design' && !workerLaunch?.readOnly
       ? buildDesignPrompt({ project: projectId, ponytail: ponytailMode === 'design' })
       : sessionKind === 'scheduling'
         ? buildSchedulingPrompt({ project: projectId, writableDir: this.writableDir, hub: Boolean(this.hubScheduling) })
         : '';
     // 追加而非前置：既有会话提示词/转录的起始内容与测试契约保持不变。
     const base = johariBlock ? (rawBase ? `${rawBase}\n\n${johariBlock}` : johariBlock) : rawBase;
-    // normal：prompt 逐字等于用户输入，不组装任何额外提示词；其余 kind 在基础提示词后附用户说明。
-    const compose = value => sessionKind === 'normal'
+    // normal 或无基础护栏的只读核验 worker：prompt 逐字使用调用方输入；其余 kind 在基础提示词后附用户说明。
+    const compose = value => sessionKind === 'normal' || !base
       ? String(value ?? '').trim()
       : value ? `${base}\n\n【本次附加说明】\n${value}` : base;
     let text = this.#validatePrompt(compose(prompt), 64000);
     const checkSlot = () => {
       const duplicate = [...this.sessions.values()].find(session => {
+        if (session.readOnlyWorker || workerLaunch?.readOnly) return false;
         if (Boolean(session.workerSession) !== Boolean(workerLaunch) && (workerParent || session.workerParent)) return false;
         if ((session.kind || 'scheduling') !== sessionKind) return false;
         if (session.project === projectId) return true;
@@ -843,8 +844,8 @@ export class SchedulingSessionManager {
       workerSession: Boolean(workerLaunch),
       workerParent: workerLaunch ? workerParent : null,
       workerProcessGroup,
-      // 决策卡状态只属于设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
-      decisions: sessionKind === 'design' ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
+      // 决策卡状态只属于人类设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
+      decisions: sessionKind === 'design' && !workerLaunch ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
       upgrade: null,
       closeAfterTurn: false,
     };
@@ -1866,7 +1867,7 @@ ${manifest}`;
   }
 
   #saveWorkspace(record) {
-    if (this.backgroundWorker && record.workerSession) return;
+    if ((this.backgroundWorker || record.readOnlyWorker) && record.workerSession) return;
     if (!this.archive?.root) return;
     this.#archivedWorkspace(record);
     const file = path.join(this.archive.root, `${record.id}.workspace.json`);
@@ -1988,7 +1989,7 @@ ${manifest}`;
   }
 
   #persist(record) {
-    if (this.backgroundWorker && record.workerSession) return;
+    if ((this.backgroundWorker || record.readOnlyWorker) && record.workerSession) return;
     if (!this.archive) return;
     this.archive.save({
       id: record.id,
