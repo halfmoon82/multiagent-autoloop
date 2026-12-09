@@ -33,7 +33,7 @@ import { NativePermissionBridge } from './session-full-access.mjs';
 const ATTACHMENT_TEXT_LIMIT = 12000;
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
-import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete } from './session-closeout.mjs';
+import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete, ensureCloseoutMission } from './session-closeout.mjs';
 import { originalPromptText, initialTaskTitle } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
 
@@ -1922,6 +1922,7 @@ ${manifest}`;
   }
 
   #pushMessage(record, role, text) {
+    if (role === 'user' && !isCloseoutNudge(text) && record.closeoutAsk?.status === 'pending') record.closeoutAsk = null;
     record.messages.push({ role, text, at: this.now().toISOString() });
     record.updatedAt = this.now().toISOString();
     this.#persist(record);
@@ -1932,11 +1933,14 @@ ${manifest}`;
   #pushReply(record, text) {
     const report = record.closeoutRound === true && isCloseoutReport(text);
     record.closeoutRound = false;
+    if (report) text = ensureCloseoutMission(text);
     this.#pushMessage(record, report ? 'closeout' : 'agent', text);
-    // design:closeout-ask-close-card 收口汇报逐项都已收口且没有未完成项：发一张「收口已完成，是否关闭本会话」卡。
+    // design:closeout-ask-close-card 主线有完成陈述且收口事项完成时才可发关闭卡。
     // 卡待选时不重发、不催（一直不点则一直在）；选保留后，只有下一次收口汇报再次全部完成才会再问。
-    if (report && isCloseoutReportComplete(text) && record.closeoutAsk?.status !== 'pending') {
-      record.closeoutAsk = { status: 'pending', askedAt: this.now().toISOString(), error: null };
+    if (report) {
+      const canClose = isCloseoutReportComplete(text) && !record.queue?.length;
+      if (!canClose && record.closeoutAsk?.status === 'pending') record.closeoutAsk = null;
+      if (canClose && record.closeoutAsk?.status !== 'pending') record.closeoutAsk = { status: 'pending', askedAt: this.now().toISOString(), error: null };
     }
   }
 

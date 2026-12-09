@@ -164,6 +164,43 @@ test('调度会话默认对应关系：别的项目、会话创建前、会话�
   assert.equal(readSessionDagRuns(path.join(root, 'missing'), s), null, '目录读不到返回 null');
 });
 
+test('调度会话接手先前的活跃 DAG：即使有其他已完成 DAG 也不得巡检', async () => {
+  const f = fake();
+  writeRun(f.root, realRoot({ runId: 'old-active', createdAt: '2026-12-04T09:00:00.000Z' }));
+  writeRun(f.root, realRoot({ runId: 'new-done', status: 'done' }));
+  await idleThenScan(f, 31 * MIN, schedSession());
+  assert.equal(f.sent.length, 0);
+  assert.equal(dagRunsComplete(readSessionDagRuns(f.root, { id: SID, ...schedSession() })), false);
+});
+
+test('大量节点记录不能挤掉未完成根 run', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'closeout-dagmap-'));
+  writeRun(root, realRoot({ runId: 'old-active' }));
+  for (let i = 0; i < 60; i++) writeRun(root, realRoot({ runId: `node-${i}`, nodeId: `node-${i}`, status: 'done' }));
+  writeRun(root, realRoot({ runId: 'new-done', status: 'done' }));
+  assert.equal(dagRunsComplete(readSessionDagRuns(root, { id: SID, ...schedSession() })), false);
+});
+
+test('调度会话接手其他会话创建的同项目活跃 DAG，别的项目与旧终态不干扰', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'closeout-dagmap-'));
+  writeRun(root, realRoot({ runId: 'done', status: 'done' }));
+  writeRun(root, realRoot({ runId: 'elsewhere', project: '/repo/else', sessionId: OTHER }));
+  writeRun(root, realRoot({ runId: 'cancelled', sessionId: OTHER, status: 'cancelled' }));
+  const s = { id: SID, ...schedSession() };
+  assert.equal(dagRunsComplete(readSessionDagRuns(root, s)), true);
+  writeRun(root, realRoot({ runId: 'adopted', sessionId: OTHER, createdAt: '2026-12-04T09:00:00.000Z' }));
+  assert.equal(dagRunsComplete(readSessionDagRuns(root, s)), false);
+});
+
+test('DAG 记录损坏时不能凭其他已完成记录认定调度主线已完成', async () => {
+  const f = fake();
+  writeRun(f.root, realRoot({ runId: 'done', status: 'done' }));
+  writeFileSync(path.join(f.root, 'dag-runs', 'broken.json'), '{');
+  await idleThenScan(f, 31 * MIN, schedSession());
+  assert.equal(f.sent.length, 0);
+  assert.equal(readSessionDagRuns(f.root, { id: SID, ...schedSession() }), null);
+});
+
 test('太监检测同口径：空闲不满 30 分钟不催，30 分整催', () => {
   assert.equal(STALL_GRACE_MS, 30 * MIN);
   const at = '2026-12-04T09:30:00Z';
