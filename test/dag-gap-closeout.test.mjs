@@ -49,6 +49,15 @@ test('链与规则关联：词干前缀仍在词边界命中，不误伤 V6x', (
   assert.deepEqual(chainRuleNames('v6x-serial.json', rules), []);
 });
 
+test('链与规则关联：规则声明的任务类型前缀即可认领链，无需手写 serial（生产零改动）', () => {
+  const byTypes = [
+    { name: '执行波串行推进', when: { cron: '*/15 * * * *' }, emits: { source: 'local', types: ['mtexec.dev', 'mtexec.review', 'mtexec.gate'] }, cwd: '/work/tjfund' },
+    ...rules.slice(1),
+  ];
+  assert.deepEqual(chainRuleNames('mtexec-serial.json', byTypes), ['执行波串行推进']);
+  assert.deepEqual(chainRuleNames('otherx-serial.json', byTypes), []);
+});
+
 test('链与规则关联：链文件显式声明规则名（精确匹配，忽略未知名）', () => {
   assert.deepEqual(chainRuleNames('mtexec-serial.json', rules, ['执行波串行推进', '不存在的规则']), ['执行波串行推进']);
   assert.deepEqual(chainRuleNames('unknown-serial.json', rules, ['Phase1串行推进']), ['Phase1串行推进']);
