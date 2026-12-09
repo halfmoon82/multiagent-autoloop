@@ -10,6 +10,7 @@ import {
   isChainDoneEvent, buildChainDoneNotification,
 } from '../mobile/src/features/notifications/index.mjs';
 import { createSyncState, reconcile, processedCardKeys, syncPrompt } from '../mobile/src/features/device-sync/index.mjs';
+import { createNotificationLog } from './notification-log.mjs';
 
 // macOS 桌面系统通知：文本做 AppleScript 安全清洗（去引号/反斜杠/控制字符并截断），
 // 通知失败绝不影响控制台主流程。移动端系统通知复用同一事件分发（见 CardNotifier），
@@ -47,7 +48,7 @@ export function createConsoleNotifier({ config, server, ...options } = {}) {
 // 普通失败、自动重试、调度自愈不通知：isNotifiableNodeEvent 只放行 done 回执；
 // 失败若形成待办，则只发该待办通知（卡片照常分发）。
 export class CardNotifier {
-  constructor({ config, intervalMs = 15000, notify = macosNotify, fetchState, setTimer = setInterval, clearTimer = clearInterval, routing, fetchNodeEvents, fetchSessions, fetchAlerts, setBadge, syncState = null, onSyncPrompt = null, now = Date.now } = {}) {
+  constructor({ config, intervalMs = 15000, notify = macosNotify, fetchState, setTimer = setInterval, clearTimer = clearInterval, routing, fetchNodeEvents, fetchSessions, fetchAlerts, setBadge, syncState = null, onSyncPrompt = null, now = Date.now, log = undefined } = {}) {
     // 路由装配复用本轮询周期；无数据目录（如纯通知测试）则不启用。
     this.routing = routing === undefined ? getCardRouting(config) : routing;
     this.intervalMs = intervalMs;
@@ -73,6 +74,9 @@ export class CardNotifier {
     this.syncStateProvider = typeof syncState === 'function' ? syncState : null;
     this.onSyncPrompt = typeof onSyncPrompt === 'function' ? onSyncPrompt : null;
     this.sharedSyncState = createSyncState();
+    // 通知链路落盘（#520/#465）：未显式注入时按数据目录写 logs/notifications.jsonl；无数据目录则整体关闭。
+    this.log = typeof log === 'function' ? log : (config?.root ? createNotificationLog(config.root) : null);
+    this.hubFailures = 0;
   }
 
   // 拉取并对账共享状态：远端缺失/更旧/同步失败时保留本地最新一致状态（不回退），
@@ -90,6 +94,7 @@ export class CardNotifier {
 
   start() {
     if (this.handle) return;
+    this.#writeLog({ type: 'start', intervalMs: this.intervalMs });
     this.poll();
     this.handle = this.setTimer(() => { this.poll(); }, this.intervalMs);
     this.handle?.unref?.(); // 通知轮询不得阻止进程退出
@@ -99,6 +104,7 @@ export class CardNotifier {
     if (!this.handle) return;
     this.clearTimer(this.handle);
     this.handle = null;
+    this.#writeLog({ type: 'stop' });
   }
 
   async nodeCompletionEvents(state) {
@@ -119,6 +125,32 @@ export class CardNotifier {
   markSessionSeen(session) {
     const id = session && typeof session === 'object' ? String(session.id ?? '').trim() : '';
     if (id) this.seenSessions.add(id);
+  }
+
+  // 单行落盘；日志自身失败不抛（通知主流程优先）。
+  #writeLog(record) {
+    if (!this.log) return;
+    try { this.log(record); } catch { /* 日志失败不影响主流程 */ }
+  }
+
+  // 发送快照：待办卡与未决权限会话（只留诊断字段，不含正文命令或凭据）。
+  #snapshot(open, sessions) {
+    return {
+      openCards: (open || []).slice(0, 10).map(card => ({ id: card?.id, title: card?.title })),
+      pendingSessions: (sessions || []).slice(0, 10).map(session => ({ sessionId: session?.id, title: session?.title, kind: session?.kind })),
+    };
+  }
+
+  // 发一条并对结果落盘：sent / error（error 带简短原因，供事后定位「发了没到」）。
+  #send(descriptor, snapshot) {
+    let result = 'sent';
+    let error = null;
+    try { this.notify(descriptor); } catch (caught) { result = 'error'; error = String(caught?.message ?? caught).slice(0, 200); }
+    this.#writeLog({
+      type: 'notification', kind: descriptor.kind, key: descriptor.key, title: descriptor.title, body: descriptor.body,
+      badgeCount: descriptor.badgeCount, result, ...(error ? { error } : {}), ...snapshot,
+    });
+    return result === 'sent';
   }
 
   // 首次出现的会话：最新回复早于启动（或时间缺失/无法解析）视为历史，只种子不推送。
@@ -143,14 +175,21 @@ export class CardNotifier {
     for (const descriptor of Array.isArray(list) ? list : []) {
       if (!descriptor?.key || this.notified.has(descriptor.key)) continue;
       this.notified.set(descriptor.key, true);
-      try { this.notify(descriptor); } catch { /* 通知失败不影响主流程 */ }
+      this.#send(descriptor, { openCards: [], pendingSessions: [] });
     }
   }
 
   async poll() {
     await this.sendAlerts();
     let state;
-    try { state = await this.fetchState(); } catch { return; } // 中台断线等下次轮询
+    try { state = await this.fetchState(); }
+    catch (error) {
+      // 中台断线等下次轮询；连续失败逐次落盘（#465：静默死亡事故后要求有可查信号）。
+      this.hubFailures += 1;
+      this.#writeLog({ type: 'poll', ok: false, error: String(error?.message ?? error).slice(0, 200), consecutive: this.hubFailures });
+      return;
+    }
+    this.hubFailures = 0;
 
     // 多设备同步：已被任意设备处理的卡片从本地待办/角标视图移除；失败时沿用上次一致状态。
     await this.loadSharedState();
@@ -177,11 +216,14 @@ export class CardNotifier {
         .map(descriptor => ({ ...descriptor, badgeCount: badge })),
     ];
 
+    const snapshot = this.#snapshot(open, sessions);
+    const summary = { type: 'poll', ok: true, openCards: open.length, pendingSessions: snapshot.pendingSessions.length, badge, nodeEvents: events.length, sessions: sessions.length };
     if (!this.seeded) {
       this.seeded = true;
       this.notified = new Map(descriptors.map(d => [d.key, true]));
       for (const session of sessions) this.markSessionSeen(session);
       this.syncBadge(open, sessions);
+      this.#writeLog({ ...summary, seeded: true });
       return;
     }
 
@@ -190,8 +232,9 @@ export class CardNotifier {
       this.notified.set(descriptor.key, true);
       // 「恢复出来的历史会话不补推」只适用会话回复；待我允许是待办性质，重启后未决仍要提醒。
       if (descriptor.kind === 'session-reply' && descriptor.sessionId && this.isRestoredHistory(descriptor)) continue;
-      try { this.notify(descriptor); } catch { /* 通知失败不影响主流程与后续轮询 */ }
+      this.#send(descriptor, snapshot);
     }
     this.syncBadge(open, sessions);
+    this.#writeLog({ ...summary, sent: descriptors.filter(d => this.notified.has(d.key)).length });
   }
 }
