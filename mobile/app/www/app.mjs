@@ -12,6 +12,7 @@ import {
 import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
 import { createNativeScanSession, nativeScanBridge } from './native-scan.mjs';
 import { pickBrowserImage } from './album.mjs';
+import { clearSessionsCaches } from './pages/sessions.mjs';
 
 export const MOBILE_PAGES = Object.freeze([
   'core', 'sessions', 'artifacts', 'dag', 'project-filter', 'notify', 'voice', 'font-touch', 'devices', 'admin', 'settings',
@@ -914,6 +915,8 @@ function boot() {
     void (async () => {
       cancelRetry();
       await tokenStore.clear();
+      // 解除绑定同时清掉会话列表本地缓存：标题等摘要属于授权期数据，授权失效即清。
+      try { clearSessionsCaches(window.localStorage); } catch { /* 存储不可用 */ }
       state.clearToken();
       state.lock();
       state.connection = 'offline';
