@@ -139,7 +139,9 @@ export class ConsoleWorkerRequests {
       // 旧档案全部续接失败，同一件事连续失败到发卡）。启动器指纹含登记表与模型，登记表随选型改写，无法按旧模型重算，
       // 故此处只比对线程身份（工作区 + 命令）；命令不同仍走上面的严格比对或桥接改名核对。
       const rotatedModel = (() => {
-        if (!prior?.scheduling || !body.scheduling) return false;
+        // 定时复查轮的调度标记来自原请求（prior.scheduling），事件本身只有 timer.due、body.scheduling 为 false；
+        // 这里必须以 scheduled 身份（prior.scheduling）为准，否则换模型后正是「定时复查续不上」这条路没被覆盖。
+        if (!prior?.scheduling) return false;
         try {
           const candidate = JSON.parse(prior.binding);
           if (!Array.isArray(candidate) || candidate.length < 3) return false;
