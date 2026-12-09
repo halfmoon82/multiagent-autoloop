@@ -9,6 +9,7 @@ import { buildRules, ensureProjectDagRoutes } from '../src/platform-models.mjs';
 import { recordDetour, revertDetour } from '../src/detour.mjs';
 import { loadPolicy, resolveFallback } from '../src/detour-policy.mjs';
 import { assertDagConsumers } from '../src/dag-wiring.mjs';
+import { dagPlatformEventType } from '../src/dag-runtime.mjs';
 import { prChainEventType, resolvePrRoute } from '../src/pr-review-chain.mjs';
 
 const pair = { primary: 'codex', fallback: 'claude' };
@@ -27,6 +28,14 @@ for (const enabled of [false, true]) test(`project routes are controlled and sta
     if (enabled) {
       const tier = first.rules.find(r => r.when.types.includes(`dag.${project}.${role}.standard`));
       assert.deepEqual(first.agents[tier.to].command, ['hub-session', `${role === 'dev' ? 'codex' : 'claude'}-tier-standard`]);
+      // 连败换打法路由：备用平台按档各一条，事件类型与派发方同一函数计算，执行者是备用平台的受控分档桥。
+      const fallback = role === 'dev' ? 'claude' : 'codex';
+      const via = first.rules.filter(r => r.when.types.includes(dagPlatformEventType(`/projects/${project}`, role, 'heavy', fallback)));
+      assert.equal(via.length, 1);
+      assert.deepEqual(first.agents[via[0].to].command, ['hub-session', `${fallback}-tier-heavy`]);
+      assert.deepEqual(via[0].emits, rule.emits);
+    } else {
+      assert.ok(first.rules.every(r => !r.when.types.some(type => type.includes('.via-'))));
     }
   }
   assert.deepEqual(first.agents.codex, source.agents.codex);

@@ -32,6 +32,12 @@ export function dagEventType(project, role) {
   if (slug.length > room) slug = `${slug.slice(0, room - 9)}-${createHash('sha1').update(slug).digest('hex').slice(0, 8)}`;
   return `dag.${slug}.${role}`;
 }
+// 跨平台换打法的分档路由：dag.<slug>.<role>.<tier>.via-<platform>，由 buildRules 为角色备用平台生成接收规则。
+// 后缀本身超长（平台名过长）时返回 null：不生成也不派发该路由，换打法回退同平台升档。
+export function dagPlatformEventType(project, role, tier, platform) {
+  const suffix = `${role}.${tier}.via-${seg(platform)}`;
+  return suffix.length > 40 ? null : dagEventType(project, suffix);
+}
 
 // Hub 适配：hubRunId 即 Hub 事件号；事件 id 由 runId 决定，重复派发由 Hub 按 id 去重（幂等，不重复执行）。
 // getRun 从事件结果推导状态：没有 run=queued；有多个 run 取最新；Hub 不可达抛错（由控制器本轮记 lastError，不改状态）。
@@ -72,7 +78,10 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
       }
       // 档位只在后台开关开启、且 rules.json 确有规则接收该分档事件时才进入事件类型；每次派发现读，改设置无需重启。
       const tiered = tier && loadEnabledTiers(config?.root).has(tier) ? dagEventType(project || run.project, `${run.role}.${tier}`) : null;
-      const type = tiered && rulesConsume(config?.rulesFile, tiered) ? tiered : dagEventType(project || run.project, run.role);
+      // 换打法选中的异构平台走它的专属路由；选择器只在该路由有接收者时才提出换平台，这里再现读一次防规则刚被改掉。
+      const via = platform && tiered ? dagPlatformEventType(project || run.project, run.role, tier, platform) : null;
+      const routed = via && rulesConsume(config?.rulesFile, via) ? via : null;
+      const type = routed || (tiered && rulesConsume(config?.rulesFile, tiered) ? tiered : dagEventType(project || run.project, run.role));
       const res = await request(config, '/v1/events', { method: 'POST', auth: 'source', body: {
         id: `dag:${run.runId}`, type, subject: `dag-${seg(run.nodeId)}`,
         summary: `DAG ${run.nodeId} ${run.role} g${run.generation}a${run.attempt}`.slice(0, 200), detail,

@@ -4,6 +4,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCrossPlatformApproachChooser } from '../src/dag-approach.mjs';
+import { dagPlatformEventType } from '../src/dag-runtime.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const fallback = { reason: 'auto-escalate-after-3-attempts', tierBump: 1 };
@@ -26,13 +27,17 @@ function setup(t, { enabled = true } = {}) {
   for (const [id, tiers] of Object.entries(settings.platforms)) {
     for (const [tier, model] of Object.entries(tiers)) agents[`${id}-tier-${tier}`] = { ...agents[id], model };
   }
-  const raw = { agents, rules: [] };
+  const project = path.join(repo, 'demo');
+  // 生产由 buildRules 生成：每个备用平台每档一条换打法路由；这里为全部平台预置，便于单测按平台筛选。
+  const via = ['engineer', 'critic', 'spare'].flatMap(id => ['dev', 'review'].flatMap(role => ['light', 'standard', 'heavy']
+    .map(tier => ({ to: `${id}-tier-${tier}`, when: { types: [dagPlatformEventType(project, role, tier, id)] } }))));
+  const raw = { agents, rules: via };
   const write = (file, value) => writeFileSync(path.join(root, file), JSON.stringify(value));
   const save = () => { write('rules.json', raw); write('platform-models.json', settings); };
   save();
   const choose = createCrossPlatformApproachChooser({ config, probe });
-  const run = { role: 'dev', attempt: 3, platform: 'engineer', tier: 'standard' };
-  return { config, raw, settings, write, save, choose, run };
+  const run = { role: 'dev', attempt: 3, platform: 'engineer', tier: 'standard', project };
+  return { config, raw, settings, write, save, choose, run, project };
 }
 
 test('prefers the configured heterogeneous fallback and preserves tier escalation', async t => {
@@ -100,12 +105,24 @@ test('same-host aliases are never advertised as a platform switch', async t => {
   assert.notEqual((await s.choose({ run: s.run })).platform, 'alias');
 });
 
-test('disabled tiers use the registered template model, not stale saved tier models', async t => {
+test('disabled tiers have no per-platform route, so escalation stays on the current platform', async t => {
   const s = setup(t, { enabled: false });
-  const out = await s.choose({ run: s.run });
-  assert.equal(out.platform, 'critic');
-  assert.equal(out.agent, 'critic');
-  assert.equal(out.model, 'claude-fixture');
+  assert.deepEqual(await s.choose({ run: s.run }), fallback);
+});
+
+test('a platform switch is proposed only when a rule consumes that platform route', async t => {
+  const s = setup(t);
+  const heavy = dagPlatformEventType(s.project, 'dev', 'heavy', 'critic');
+  s.raw.rules = s.raw.rules.filter(rule => rule.when.types[0] !== heavy);
+  s.save();
+  assert.equal((await s.choose({ run: s.run })).platform, 'spare', 'unroutable fallback is skipped');
+  s.raw.rules = s.raw.rules.filter(rule => !rule.when.types[0].includes('.dev.heavy.'));
+  s.save();
+  assert.deepEqual(await s.choose({ run: s.run }), fallback, 'no executable route keeps a truthful same-platform escalation');
+  s.raw.rules.push({ to: 'engineer-tier-heavy', when: { types: [heavy] } });
+  s.save();
+  assert.deepEqual(await s.choose({ run: s.run }), fallback, 'a route bound to another platform is not a switch');
+  assert.deepEqual(await s.choose({ run: { ...s.run, project: undefined } }), fallback, 'unknown project cannot be routed');
 });
 
 test('unconfigured or missing tier executors are excluded', async t => {

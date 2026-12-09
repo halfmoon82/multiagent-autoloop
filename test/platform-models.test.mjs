@@ -628,7 +628,9 @@ test('超长项目名：分档事件类型按 64 字符截短，与派发方一�
   rules.rules[0].when.types = [base];
   const config = setup(rules);
   await applyPlatformModels(config, settings(), { ...opts, dagProjects: [`/p/${slug}`] });
-  const generated = rulesOf(config).rules.filter(r => /·(light|standard|heavy)$/.test(r.name) && r.name.startsWith('DAG自动开发'));
+  const all = rulesOf(config).rules.filter(r => /·(light|standard|heavy)$/.test(r.name) && r.name.startsWith('DAG自动开发'));
+  for (const rule of all) assert.ok(rule.when.types[0].length <= 64, rule.when.types[0]);
+  const generated = all.filter(r => !r.name.includes('·via-'));
   assert.equal(generated.length, 3);
   for (const rule of generated) {
     assert.ok(rule.when.types[0].length <= 64, rule.when.types[0]);

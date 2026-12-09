@@ -5,7 +5,7 @@ import { readDetours } from './detour.mjs';
 import { effectivePolicy, loadPolicy } from './detour-policy.mjs';
 import { defaultModelOf, sourceAgentId } from './session-execution.mjs';
 import { nodeTier, TIERS } from './dag-tier.mjs';
-import { dagEventType } from './dag-runtime.mjs';
+import { dagEventType, dagPlatformEventType } from './dag-runtime.mjs';
 
 const defaultApproach = () => ({ reason: 'auto-escalate-after-3-attempts', tierBump: 1 });
 
@@ -61,6 +61,10 @@ export function createCrossPlatformApproachChooser({ config, probe = defaultProb
         const model = defaultModelOf(agent);
         if (settings.enabled === true && model !== tiers[tier]) continue;
         if (detours.some(detour => detour.status === 'detoured' && hostOf(detour.blockedAgent) === hostOf(platform.id))) continue;
+        // 只提出派发方真能执行的换平台：必须有规则接收该平台的换打法路由，否则不记一条没生效的「已换平台」。
+        const via = settings.enabled === true && run.project ? dagPlatformEventType(run.project, role, tier, platform.id) : null;
+        const route = via && (raw.rules || []).filter(rule => rule.when?.types?.includes(via));
+        if (!route || route.length !== 1 || hostOf(route[0].to) !== hostOf(platform.id)) continue;
         return { reason: `auto-escalate-after-3-attempts: ${current} -> ${platform.id}`, tierBump: 1, platform: platform.id, agent: agentId, model, tier };
       }
     } catch { /* Unavailable runtime evidence preserves the existing escalation path. */ }

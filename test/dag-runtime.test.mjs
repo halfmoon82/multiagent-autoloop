@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createController } from '../src/dag-controller.mjs';
-import { createBlockedEvidence, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, startDagControllers, MIN_POLL_MS } from '../src/dag-runtime.mjs';
+import { createBlockedEvidence, createHubAdapter, createDagRuntime, dagEventType, dagPlatformEventType, defaultRunTests, startDagControllers, MIN_POLL_MS } from '../src/dag-runtime.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ensureMirror } from '../src/dag-mirror.mjs';
 import { makeRepo, sh } from './helpers-git.mjs';
@@ -397,7 +397,7 @@ test('createDagRuntime：真实 publisher 使用控制器 mirror，不受 worker
   assert.equal(sh(mirror.mirrorPath, 'rev-parse', 'refs/heads/main'), mirror.baseCommit);
 });
 
-test('createDagRuntime defaults to the cross-platform approach chooser after three failures', async () => {
+test('createDagRuntime routes the cross-platform approach to the chosen platform executor after three failures', async () => {
   const { project, remote } = makeRepo();
   const stateRoot = mkdtempSync(path.join(tmpdir(), 'dag-runtime-approach-'));
   const mirror = await ensureMirror({ root: stateRoot, remoteUrl: remote, baseBranch: 'main' });
@@ -405,15 +405,22 @@ test('createDagRuntime defaults to the cross-platform approach chooser after thr
   const root = store.createRun({ project, remoteUrl: remote, mirrorPath: mirror.mirrorPath, baseBranch: mirror.baseBranch, baseCommit: mirror.baseCommit,
     planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')] });
   const config = { root: stateRoot, rulesFile: path.join(stateRoot, 'rules.json') };
-  writeFileSync(config.rulesFile, JSON.stringify({ agents: {
+  const tiers = ['light', 'standard', 'heavy'];
+  const agents = {
     first: { use: 'acp', command: [process.execPath], access: 'edit', worker: 'local', model: 'first-fixture' },
     second: { use: 'acp', command: ['/bin/sh'], access: 'edit', worker: 'local', model: 'second-fixture' },
-  }, rules: [{ to: 'first', when: { types: [dagEventType(project, 'dev')] } }] }));
-  writeFileSync(path.join(stateRoot, 'platform-models.json'), JSON.stringify({ enabled: false, platforms: {} }));
+  };
+  for (const id of ['first', 'second']) for (const tier of tiers) agents[`${id}-tier-${tier}`] = { ...agents[id], model: `${id}-${tier}` };
+  const rules = [{ to: 'first', when: { types: [dagEventType(project, 'dev')] } },
+    ...tiers.map(tier => ({ to: `first-tier-${tier}`, when: { types: [dagEventType(project, `dev.${tier}`)] } })),
+    ...tiers.map(tier => ({ to: `second-tier-${tier}`, when: { types: [dagPlatformEventType(project, 'dev', tier, 'second')] } }))];
+  writeFileSync(config.rulesFile, JSON.stringify({ agents, rules }));
+  writeFileSync(path.join(stateRoot, 'platform-models.json'), JSON.stringify({ enabled: true,
+    platforms: Object.fromEntries(['first', 'second'].map(id => [id, Object.fromEntries(tiers.map(tier => [tier, `${id}-${tier}`]))])) }));
   writeFileSync(path.join(stateRoot, 'detour-policy.json'), JSON.stringify({ defaults: { dev: { primary: 'first', fallback: 'second' } } }));
   const dispatched = []; let event = 0;
   const request = async (config, p, opts = {}) => {
-    if (p === '/v1/events' && opts.method === 'POST') { dispatched.push(JSON.parse(opts.body.detail)); return { event: ++event }; }
+    if (p === '/v1/events' && opts.method === 'POST') { dispatched.push({ type: opts.body.type, ...JSON.parse(opts.body.detail) }); return { event: ++event }; }
     return { runs: [{ run: 1, state: 'done' }] };
   };
   const ctl = await createDagRuntime({ rootRun: root, config, store, request, gh: {}, sharedDeps: null });
@@ -423,8 +430,13 @@ test('createDagRuntime defaults to the cross-platform approach chooser after thr
     store.advance(run.runId, { advanceId: run.expectedAdvanceId, runId: run.runId, nodeId: 'a', role: 'dev', generation: run.generation, attempt: run.attempt, outcome: 'failed' });
     await ctl.tick();
   }
-  assert.equal(dispatched.at(-1).model, 'second-fixture');
+  const last = dispatched.at(-1);
+  const consumer = rules.filter(rule => rule.when.types.includes(last.type));
+  assert.equal(consumer.length, 1, `exactly one rule consumes ${last.type}`);
+  assert.equal(consumer[0].to, `second-tier-${last.tier}`, 'the executor that actually receives the event is the chosen platform');
+  assert.equal(last.model, `second-${last.tier}`);
   assert.match(ctl.snapshot().approachChanges[0].reason, /first.*second/);
+  assert.match(dispatched[0].type, /\.dev\.(light|standard|heavy)$/, 'first attempts stay on the primary tier route');
 });
 
 test('defaultRunTests uses a sanitized environment without controller-only variables', async () => {

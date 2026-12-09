@@ -13,7 +13,7 @@ import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
 import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider, resolveExecutable } from './platform-probe.mjs';
 import { readDetours, updateDetoursUnlocked, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
-import { dagEventType } from './dag-runtime.mjs';
+import { dagEventType, dagPlatformEventType } from './dag-runtime.mjs';
 import { REVIEW_RULE, REWORK_RULE, generatedPrRules, resolvePrRoute } from './pr-review-chain.mjs';
 import { effectivePolicy } from './detour-policy.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
@@ -491,7 +491,16 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
           generatedNames.add(name);
           const type = dagEventType(project, `${role}.${tier}`);
           if (next.rules.some(candidate => matches(candidate, type))) throw new PlatformModelsError(`${type} 接收订阅冲突，请先修复分档路由`);
-          generated.push({ ...JSON.parse(JSON.stringify(rule)), name, when: { ...rule.when, types: [type] }, to: tierAgentId(selectedRoles.get(rule.name) || sourceAgentId(projectRoles(project)[role].primary), tier) });
+          const primary = selectedRoles.get(rule.name) || sourceAgentId(projectRoles(project)[role].primary);
+          generated.push({ ...JSON.parse(JSON.stringify(rule)), name, when: { ...rule.when, types: [type] }, to: tierAgentId(primary, tier) });
+          // 连败换打法的跨平台路由（AC3）：角色备用平台各档一条，派发方按换打法选中的平台投这个类型。
+          const fallback = sourceAgentId(projectRoles(project)[role].fallback || '');
+          const viaType = fallback && fallback !== sourceAgentId(primary) && next.agents[tierAgentId(fallback, tier)] ? dagPlatformEventType(project, role, tier, fallback) : null;
+          const viaName = `${rule.name}·via-${fallback}·${tier}`;
+          if (!viaType || generatedNames.has(viaName)) continue;
+          generatedNames.add(viaName);
+          if (next.rules.some(candidate => matches(candidate, viaType))) throw new PlatformModelsError(`${viaType} 接收订阅冲突，请先修复分档路由`);
+          generated.push({ ...JSON.parse(JSON.stringify(rule)), name: viaName, when: { ...rule.when, types: [viaType] }, to: tierAgentId(fallback, tier) });
         }
       }
     }
