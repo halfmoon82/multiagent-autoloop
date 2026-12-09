@@ -1214,20 +1214,44 @@ test('被取消的轮次如实写「本轮已停止」', async () => {
 });
 
 // 2026-12-03 7968e181 回归：发布轮次排队 55 分钟 + 两次「Operation not permitted」启动失败，界面看不到原因。
-test('queuedActivityText：启动失败重试说原因，worker 忙时说在等谁', () => {
-  const nowMs = Date.parse('2026-12-03T06:00:00Z');
+test('queuedActivityText：启动失败重试说原因', () => {
   const failed = { runId: 5, state: 'queued', attempts: 2, error: '/bin/sh: /x/bin/codex-pilot.sh: Operation not permitted\nmore' };
-  assert.equal(queuedActivityText({ run: failed, nowMs }), '启动失败，等待第 3 次重试：/bin/sh: /x/bin/codex-pilot.sh: Operation not permitted');
-  const state = { runs: [
-    { id: 1, rule: 'DAG自动开发·heavy', state: 'claimed', claimedAt: '2026-12-03T05:20:00Z' },
-    { id: 2, rule: 'DAG自动审阅·standard', state: 'claimed', claimedAt: '2026-12-03T05:50:00Z' },
-    { id: 3, rule: '等待远端推送', state: 'queued' },
-    { id: 5, rule: '调度会话执行', state: 'claimed', claimedAt: '2026-12-03T05:59:00Z' },
-  ] };
-  assert.equal(queuedActivityText({ run: { runId: 5, state: 'queued', attempts: 0, error: null }, state, nowMs }),
-    '排队中：本机 worker 正在执行 2 个任务（DAG自动开发·heavy 40 分钟、DAG自动审阅·standard 10 分钟），空出后接单');
-  assert.equal(queuedActivityText({ run: { runId: 5, state: 'queued', attempts: 0, error: null }, state: null, nowMs }), '排队中：等待本机 worker 接单');
-  assert.equal(queuedActivityText({ run: { runId: 5, state: 'claimed', attempts: 2, error: 'x' }, nowMs }), '', '已接单不再报排队');
+  assert.equal(queuedActivityText({ run: failed, nowMs: Date.parse('2026-12-03T06:00:00Z') }),
+    '启动失败，等待第 3 次重试：/bin/sh: /x/bin/codex-pilot.sh: Operation not permitted');
+  assert.equal(queuedActivityText({ run: { runId: 5, state: 'claimed', attempts: 2, error: 'x' } }), '', '已接单不再报排队');
+});
+
+// 2026-12-09 主人反馈：容量 5、只跑 2 个任务就排队，界面却说「worker 正在执行 2 个任务，空出后接单」，
+// 把「同一会话上一轮没结束」说成容量不足。排队原因按可证实的顺序说，讲不清就只说在等。
+test('queuedActivityText：容量够时按真实原因说排队，不把同会话串行说成容量不足', () => {
+  const nowMs = Date.parse('2026-12-09T03:13:30Z');
+  const sameSession = 'scheduling:e3b10ad3';
+  const own = { runId: 12, state: 'queued', attempts: 0, error: null };
+  assert.equal(queuedActivityText({ run: own, capacity: 5, nowMs, state: { runs: [
+    { id: 10, rule: '调度会话执行', state: 'claimed', claimedAt: '2026-12-09T03:07:13Z', events: [{ subject: sameSession }] },
+    { id: 11, rule: '部署健康服务到NAS', state: 'claimed', claimedAt: '2026-12-09T03:04:50Z', events: [{ subject: 'nas-deploy' }] },
+    { id: 12, rule: '调度会话执行', state: 'queued', events: [{ subject: sameSession }] },
+  ] } }), '排队中：这个会话的上一轮还在跑（已跑 6 分钟），跑完自动接');
+
+  const ruleBusy = { runId: 23, state: 'queued', attempts: 0, error: null };
+  assert.equal(queuedActivityText({ run: ruleBusy, capacity: 5, nowMs, state: { runs: [
+    { id: 21, rule: 'PR独立审阅', state: 'claimed', claimedAt: '2026-12-09T03:10:00Z', events: [{ subject: 'pr-779' }] },
+    { id: 23, rule: 'PR独立审阅', state: 'queued', events: [{ subject: 'pr-781' }] },
+  ] } }), '排队中：规则「PR独立审阅」正在跑另一条（已跑 3 分钟），跑完自动接');
+
+  const full = { runId: 31, state: 'queued', attempts: 0, error: null };
+  assert.equal(queuedActivityText({ run: full, capacity: 3, nowMs, state: { runs: [
+    { id: 30, rule: '规则甲', state: 'claimed', claimedAt: '2026-12-09T03:12:00Z' },
+    { id: 29, rule: '规则乙', state: 'claimed', claimedAt: '2026-12-09T03:09:00Z' },
+    { id: 28, rule: '规则丙', state: 'claimed', claimedAt: '2026-12-09T03:00:00Z' },
+    { id: 31, rule: '规则丁', state: 'queued' },
+  ] } }), '排队中：本机同时在跑 3 个任务（上限 3），等有空位');
+
+  assert.equal(queuedActivityText({ run: full, capacity: 5, nowMs, state: { runs: [
+    { id: 30, rule: '规则甲', state: 'claimed', claimedAt: '2026-12-09T03:12:00Z' },
+    { id: 31, rule: '规则丁', state: 'queued' },
+  ] } }), '排队中：等待本机 worker 接单');
+  assert.equal(queuedActivityText({ run: full, state: null, nowMs }), '排队中：等待本机 worker 接单');
 });
 
 test('readHubRun 带出 attempts 与 error（Hub /v1/events runs[0] 真实字段）', () => {

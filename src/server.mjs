@@ -963,7 +963,7 @@ export function createConsoleServer(config, schedulingSessions) {
       try { mkdirSync(allowedDir, { recursive: true }); }
       catch (error) { console.error(`[console] 脚本目录 ${allowedDir} 创建失败，会话按只读处理：${error.message}`); allowedDir = null; }
     }
-    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform) });
+    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform) });
   }
   // 设计稿确认卡服务（设计稿 ⑥）：状态存在会话旁车；口头确认挂在会话 send 上，网页与 App 的会话消息同一入口。
   const designConfirm = config.designConfirm || createDesignConfirmService({ root: config.root || null });

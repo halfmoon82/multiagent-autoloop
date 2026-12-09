@@ -401,8 +401,10 @@ function defaultReviewDispatch(hubConfig) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, backgroundWorker = false } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, backgroundWorker = false } = {}) {
     this.cwd = path.resolve(cwd);
+    // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
+    this.workerCapacity = Number.isSafeInteger(workerCapacity) && workerCapacity > 0 ? workerCapacity : null;
     this.writableDir = writableDir ? path.resolve(writableDir) : null;
     // 乔哈里注入文案可注入（测试模拟技能不可用）；生产用内联契约，纯文本不会失败。
     this.johariPrompt = typeof johariPrompt === 'function' ? johariPrompt : buildJohariStartupPrompt;
@@ -2091,7 +2093,7 @@ ${manifest}`;
     if (run.runId) record.hub.runId = run.runId;
     record.hub.lastState = run.state ?? null;
     // 排队/启动失败重试的人话：只在 queued 时读一次 /v1/state（共享 1s 缓存），其余状态清空。
-    record.hub.queuedText = run.state === 'queued' ? queuedActivityText({ run, state: await this.#readHubSnapshot() }) : '';
+    record.hub.queuedText = run.state === 'queued' ? queuedActivityText({ run, state: await this.#readHubSnapshot(), capacity: this.workerCapacity }) : '';
     record.status = mapHubStateToStatus(run.state);
     if (typeof record.error === 'string' && HUB_TRANSIENT_ERRORS.some(prefix => record.error.startsWith(prefix))) record.error = null;
     // 被停止的轮次如实写明，不让「已停止」混同于「出了问题」。

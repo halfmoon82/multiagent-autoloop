@@ -69,3 +69,15 @@ test('huaweiPush：config.json 内嵌优先；huawei-push.json 缺失或损坏�
   writeFileSync(path.join(broken, 'huawei-push.json'), 'not json');
   assert.equal(loadConsoleConfig(broken).huaweiPush, null);
 });
+
+test('worker.capacity 只用于把排队原因说准：正安全整数透出，缺失或非法给 null', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-config-'));
+  const file = path.join(root, 'config.json');
+  mkdirSync(path.join(root, 'app', 'bin'), { recursive: true });
+  try {
+    for (const [capacity, expected] of [[5, 5], [4, 4], [undefined, null], [0, null], [-1, null], [1.5, null], ['4', null]]) {
+      writeFileSync(file, JSON.stringify({ url: 'http://127.0.0.1:3350', owner: 'key', worker: capacity === undefined ? {} : { capacity } }));
+      assert.equal(loadConsoleConfig(root).workerCapacity, expected, `capacity=${capacity}`);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
