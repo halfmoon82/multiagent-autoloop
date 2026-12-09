@@ -133,8 +133,13 @@ test('单设备失败静默隔离：其他设备照推，失败设备下次可�
   const fake = fakeHuawei({ failTokens: new Set([bad.pushToken]) });
   const { dispatcher, logs } = make(fake, [bad, device('good')]);
   assert.deepEqual(await dispatcher.dispatch(todo()), ['good']);
-  assert.equal(logs.length, 1);
-  const text = logs.join('\n');
+  // #520：失败与成功设备各落一条结构化投递记录（此前只有失败一条）。
+  assert.equal(logs.length, 2);
+  const failures = logs.filter(record => record.type === 'push' && !record.ok);
+  const successes = logs.filter(record => record.type === 'push' && record.ok);
+  assert.equal(failures.length, 1);
+  assert.equal(successes.length, 1);
+  const text = JSON.stringify(logs);
   assert.ok(!text.includes(SECRET) && !text.includes(bad.pushToken) && !text.includes('access-'), '日志不含凭据/token');
   fake.calls.sends.length = 0;
   await dispatcher.dispatch(todo());

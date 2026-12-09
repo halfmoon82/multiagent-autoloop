@@ -80,6 +80,28 @@
       },
       "issue": 689,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/689"
+    },
+    {
+      "id": "integration-review",
+      "title": "整链整合审阅：AC1–AC11 逐条验收 + 全量回归",
+      "depends_on": [
+        "restart-core",
+        "restart-admin",
+        "restart-closeout"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "integration_review": true,
+      "read_only": true,
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "全部节点合并结果、PR、PRD AC1–AC11、验收矩阵。",
+        "output": "只读整合审阅报告：npm test 与 npm run test:browser 全绿；AC1–AC11 逐条核对；真机/部署未验项分列。",
+        "error_behavior": "发现 P0–P2 即回到对应节点返工；整合审阅不得直接改代码，不触发真实重启。",
+        "acceptance_example": "全量测试绿且无 P0–P2 遗留；每条 AC 有证据或如实标注未验证。",
+        "files": []
+      }
     }
   ],
   "epic_issue": 686,

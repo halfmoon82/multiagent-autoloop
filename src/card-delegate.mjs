@@ -41,12 +41,15 @@ function readCardRunIdFromHubDb(root, cardId) {
   let rows;
   try {
     const out = execFileSync('/usr/bin/sqlite3', ['-json', dbFile,
-      `select json_extract(data,'$.run_id') as run_id from projections where collection='cards' and json_extract(data,'$.id')=${cardId} limit 1`],
+      `select json_extract(data,'$.run_id') as run_id, json_extract(data,'$.key') as key from projections where collection='cards' and json_extract(data,'$.id')=${cardId} limit 1`],
       { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1024 * 1024 }).toString();
     rows = JSON.parse(out);
   } catch { return null; }
   const runId = Number(Array.isArray(rows) && rows[0]?.run_id);
-  return Number.isSafeInteger(runId) && runId > 0 ? runId : null;
+  if (Number.isSafeInteger(runId) && runId > 0) return runId;
+  // run_id 为空的内核代建提醒卡（key=run:<id>:failing）：与卡片对象上的 key 前缀同一口径，从投影 key 补（2026-12-09 卡 311/run-34667 空转）。
+  const fromKey = /^run:([1-9][0-9]*):/.exec(String(Array.isArray(rows) && rows[0]?.key || ''));
+  return fromKey ? Number(fromKey[1]) : null;
 }
 
 // 兜底第二级：源 run 的派发命令不是 node hub-acp-worker（如 claude CLI `-p`）时，

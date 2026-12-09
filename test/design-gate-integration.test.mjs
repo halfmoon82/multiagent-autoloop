@@ -125,6 +125,11 @@ async function runVerifier(fixture, behaviorOptions = {}) {
 function writePlan(fixture, plan) {
   writeFileSync(path.join(fixture.root, 'docs/dag-plans', `${PLAN_ID}.json`), JSON.stringify(plan));
 }
+const integrationReviewNode = (dependsOn = []) => ({
+  id: 'integration-review', depends_on: dependsOn, status: 'pending', integration_review: true, read_only: true,
+  contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] },
+});
+
 
 const controllerBaseline = () => ({
   designDigest: 'a'.repeat(64), manifestPath: 'docs/design/demo/design-manifest.json',
@@ -156,6 +161,7 @@ test('fault-injection：UI 覆盖漏项与重复归属双向拒绝，且不创�
 
   const duplicate = makeProject();
   duplicate.plan.nodes.push({ id: 'other-ui', depends_on: [], status: 'pending', contract: contract('src/pages/other.js', uiDesign(['overview'])) });
+  duplicate.plan.nodes.push(integrationReviewNode(duplicate.plan.nodes.map(node => node.id)));
   writePlan(duplicate, duplicate.plan);
   await expectCreationRejection(duplicate, 'DESIGN_COVERAGE_DUPLICATE');
 });
@@ -324,6 +330,7 @@ test('integration：纯后端创建与审阅保持零设计设施影响', async 
   fixture.plan = { plan_id: PLAN_ID, title: 'backend only', nodes: [
     { id: 'server', depends_on: [], status: 'pending', contract: contract('src/server.ts') },
     { id: 'api', depends_on: ['server'], status: 'pending', contract: contract('src/pages/api/users.ts') },
+    integrationReviewNode(['server', 'api']),
   ] };
   writePlan(fixture, fixture.plan);
   let designCalls = 0;

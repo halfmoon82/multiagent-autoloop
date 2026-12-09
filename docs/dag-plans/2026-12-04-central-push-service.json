@@ -254,6 +254,35 @@
           "docs/2026-12-04-central-push-device-acceptance.md"
         ]
       }
+    },
+    {
+      "id": "integration-review",
+      "title": "整链整合审阅：全量回归 + PRD 成功标准逐条核对",
+      "depends_on": [
+        "push-service-core",
+        "push-service-delivery",
+        "console-push-client",
+        "app-push-registration",
+        "app-push-status-ui",
+        "app-push-bind-ui",
+        "app-push-manage-ui",
+        "push-e2e-acceptance"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "integration_review": true,
+      "read_only": true,
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "全部节点合并结果、PR、自动化测试与 PRD 成功标准（草案 §9、阶段 A 清单）。",
+        "output": "只读整合审阅报告：npm test、npm run test:browser、push-service 测试全绿；PRD 成功标准逐条核对；剩余问题清单（含真机未覆盖项）。",
+        "error_behavior": "发现 P0–P2 即回到对应节点返工；整合审阅不得直接改代码。",
+        "acceptance_example": "全量测试与双端浏览器回归通过；每条成功标准有证据或如实标注未验证。",
+        "files": []
+      },
+      "issue": 776,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/776"
     }
   ]
 }

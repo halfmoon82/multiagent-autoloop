@@ -360,11 +360,17 @@ test('resolveProjectFromRunCwd 从 hub.db 投影按卡号补 run_id（/v1/state 
   execFileSync('/usr/bin/sqlite3', [path.join(root, 'hub.db'),
     "create table projections (collection text, data text);",
     "insert into projections values ('cards', '{\"id\":299,\"run_id\":32853}');",
-    "insert into projections values ('cards', '{\"id\":300,\"run_id\":null}');"]);
+    "insert into projections values ('cards', '{\"id\":300,\"run_id\":null}');",
+    "insert into projections values ('cards', '{\"id\":304,\"run_id\":null,\"key\":\"run:32853:failing\"}');",
+    "insert into projections values ('cards', '{\"id\":305,\"run_id\":null,\"key\":\"run:0:failing\"}');"]);
   // 生产路径：卡片只有 id（cardView 输出），run_id/key 均缺 → hub.db 兜底命中。
   assert.equal(resolveProjectFromRunCwd(root, { id: 299 }), project);
   // run_id 为 null 的卡：兜底拿不到编号，维持 null。
   assert.equal(resolveProjectFromRunCwd(root, { id: 300 }), null);
+  // run_id 为 null 但投影 key 带 run:<id>: 前缀（内核代建提醒卡的生产形态，2026-12-09 卡 311/run-34667）：从 key 补。
+  assert.equal(resolveProjectFromRunCwd(root, { id: 304 }), project);
+  // key 前缀编号非法（run:0:）：维持 null。
+  assert.equal(resolveProjectFromRunCwd(root, { id: 305 }), null);
   // 库里没这张卡：维持 null。
   assert.equal(resolveProjectFromRunCwd(root, { id: 301 }), null);
   // run_id 在卡上时仍优先直取，不查库。

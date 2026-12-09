@@ -15,6 +15,7 @@
 | app-push-bind-ui | 绑定页与明文处理说明 | app-push-registration、console-push-client | wave-2 | #639 |
 | app-push-manage-ui | 已绑定控制台管理与解绑 | app-push-registration、push-service-core | wave-2 | #640 |
 | push-e2e-acceptance | 阶段 A 联通验收清单 | 全部 | wave-3 | #641 |
+| integration-review | 整链整合审阅：全量回归 + PRD 成功标准逐条核对（只读，2026-12-09 按多节点强制整合审阅口径补入） | 全部 | 终审 | #776 |
 
 ## 登记约定
 
