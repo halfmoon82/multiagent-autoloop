@@ -91,5 +91,6 @@ App ── 绑定令牌 / Token 注册 / 偏好 / 解绑 ─┘
 | wave-1 | push-service-delivery、console-push-client、app-push-registration | push-service-core |
 | wave-2 | app-push-status-ui、app-push-bind-ui、app-push-manage-ui | 见计划 JSON |
 | wave-3 | push-e2e-acceptance | 全部 |
+| 终审 | integration-review | 全部（只读整合审阅，无写范围） |
 
 UI 节点写范围命中 `mobile/app/www/`，计划已带 design 块，三个界面各归属一个 UI 节点，设计覆盖检查通过（23 项）。

@@ -3,6 +3,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { validateDag } from './dag.mjs';
+import { isIntegrationReview } from './dag-tier.mjs';
 import { loadDesignBaseline, assertNodeDesignSnapshot } from './design-baseline.mjs';
 
 const PLAN_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -130,6 +131,12 @@ export function loadNativePlan({ projectRoot, planId }) {
       assertNodeDesignSnapshot(rootSnapshot, node);
     }
 
+  }
+  // 多节点计划必须含整合审阅节点：单节点无“整合”可言予以豁免；vibe 路径仅对 complex 强制（vibe-plan.mjs），
+  // 原生路径曾无任何检查，2026-12-04 集中推送服务 8 节点计划漏配整合审阅（2026-12-09 主人定默认口径）。
+  const businessNodes = nodes.filter(node => !isIntegrationReview(node));
+  if (businessNodes.length >= 2 && businessNodes.length === nodes.length) {
+    coverageFail('INTEGRATION_REVIEW_MISSING', `多节点计划必须含整合审阅节点（id=integration-review 或 integration_review: true，只读、files 为空）：当前 ${businessNodes.length} 个业务节点（${businessNodes.map(node => node.id).join('、')}）都没有整合审阅`, { nodes: businessNodes.map(node => node.id) });
   }
   return { planId, plan, nodes, productSpec: {}, optionalHighRiskActions: declared, designBaseline };
 }

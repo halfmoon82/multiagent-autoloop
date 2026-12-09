@@ -23,6 +23,10 @@ const simpleNodes = [
   { id: 'beta', depends_on: ['alpha'], contract: contract('src/beta.mjs') },
 ];
 
+const reviewContract = { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] };
+const reviewNode = (dependsOn = []) => ({ id: 'integration-review', depends_on: dependsOn, integration_review: true, read_only: true, contract: { ...reviewContract } });
+const reviewedNodes = [...simpleNodes, reviewNode(['alpha', 'beta'])];
+
 function nativeProject(planId, data) {
   const root = mkdtempSync(path.join(tmpdir(), 'dag-native-'));
   const dir = path.join(root, 'docs', 'dag-plans');
@@ -32,25 +36,25 @@ function nativeProject(planId, data) {
 }
 
 test('loads a native plan with no .vibe and returns native metadata and empty productSpec', () => {
-  const root = nativeProject('native-demo', simpleNodes);
+  const root = nativeProject('native-demo', reviewedNodes);
   const loaded = loadNativePlan({ projectRoot: root, planId: 'native-demo' });
   assert.equal(loaded.planId, 'native-demo');
   assert.deepEqual(loaded.plan, { plan_id: 'native-demo', title: 'native-demo', source: 'native' });
   assert.deepEqual(loaded.productSpec, {});
-  assert.deepEqual(loaded.nodes, simpleNodes);
+  assert.deepEqual(loaded.nodes, reviewedNodes);
   assert.ok(!readFileSync(path.join(root, 'docs', 'dag-plans', 'native-demo.json'), 'utf8').includes('vibe'));
 });
 
 test('native plan digest is deterministic with productSpec {} and native plan metadata', () => {
-  const root = nativeProject('native-demo', simpleNodes);
+  const root = nativeProject('native-demo', reviewedNodes);
   const loaded = loadNativePlan({ projectRoot: root, planId: 'native-demo' });
   const expected = createPlanDigest({
     productSpec: {},
     plan: { plan_id: 'native-demo', title: 'native-demo', source: 'native' },
-    nodes: simpleNodes,
+    nodes: reviewedNodes,
     authorizationSnapshot: null,
   });
-  assert.equal(expected, '6e9c92fd39ca1b09ab9172cb564ac48f9c7ae52846ff56519ce1f5df339f3d5d');
+  assert.equal(expected, 'cdb1f9d5a7baf726e5985c3c7c9d121ba7f80facfa8ded9c4dd73cdca88f93ca');
   assert.equal(createPlanDigest({ ...loaded, authorizationSnapshot: null }), expected);
   assert.equal(createPlanDigest({ ...loaded, authorizationSnapshot: null }), expected);
 });
@@ -74,6 +78,25 @@ test('rejects a native plan that fails validateDag (overlapping write scopes wit
   assert.throws(() => loadNativePlan({ projectRoot: root, planId: 'native-demo' }), /DAG 校验失败/);
 });
 
+test('rejects a multi-node native plan without an integration review node', () => {
+  const root = nativeProject('native-demo', simpleNodes);
+  assert.throws(() => loadNativePlan({ projectRoot: root, planId: 'native-demo' }), error => {
+    assert.equal(error.code, 'INTEGRATION_REVIEW_MISSING');
+    assert.match(error.message, /整合审阅/);
+    return true;
+  });
+});
+
+test('single-node native plans are exempt from the integration review requirement', () => {
+  const root = nativeProject('native-demo', [{ id: 'solo', contract: contract('src/solo.mjs') }]);
+  assert.equal(loadNativePlan({ projectRoot: root, planId: 'native-demo' }).nodes.length, 1);
+});
+
+test('integration_review flag on a non-canonical node id satisfies the gate', () => {
+  const nodes = [...simpleNodes, { id: 'final-audit', depends_on: ['alpha', 'beta'], integration_review: true, contract: { ...reviewContract } }];
+  assert.equal(loadNativePlan({ projectRoot: nativeProject('native-demo', nodes), planId: 'native-demo' }).nodes.length, 3);
+});
+
 test('rejects path traversal planId and empty inputs', () => {
   assert.throws(() => loadNativePlan({ projectRoot: '.', planId: '../native-demo' }), /planId/);
   assert.throws(() => loadNativePlan({ projectRoot: '', planId: 'native-demo' }), /projectRoot/);
@@ -92,16 +115,16 @@ test('loads the committed bootstrap plan with six nodes and parallel waves', () 
 // ---- #67 execution-grants：原生计划声明可选高风险动作 ----
 
 test('native plan object form carries declared optional high-risk actions and keeps digest stable for array form', () => {
-  const root = nativeProject('native-demo', { plan_id: 'native-demo', title: '带授权', nodes: simpleNodes, optionalHighRiskActions: ['deploy', 'release'] });
+  const root = nativeProject('native-demo', { plan_id: 'native-demo', title: '带授权', nodes: reviewedNodes, optionalHighRiskActions: ['deploy', 'release'] });
   const loaded = loadNativePlan({ projectRoot: root, planId: 'native-demo' });
   assert.deepEqual(loaded.optionalHighRiskActions, ['deploy', 'release']);
   assert.equal(loaded.plan.title, '带授权');
   // array form has no declared optional actions → default []
-  const root2 = nativeProject('native-demo', simpleNodes);
+  const root2 = nativeProject('native-demo', reviewedNodes);
   const loaded2 = loadNativePlan({ projectRoot: root2, planId: 'native-demo' });
   assert.deepEqual(loaded2.optionalHighRiskActions, []);
   assert.equal(createPlanDigest({ ...loaded2, authorizationSnapshot: null }), createPlanDigest({
-    productSpec: {}, plan: { plan_id: 'native-demo', title: 'native-demo', source: 'native' }, nodes: simpleNodes, authorizationSnapshot: null,
+    productSpec: {}, plan: { plan_id: 'native-demo', title: 'native-demo', source: 'native' }, nodes: reviewedNodes, authorizationSnapshot: null,
   }), 'array 形态 digest 口径不变');
 });
 
@@ -151,7 +174,7 @@ test('native UI plan binds the approved design baseline into planDigest', async 
 
 test('native plans without UI contracts do not load design facilities', () => {
   const root = nativeProject('native-backend', {
-    plan_id: 'native-backend', nodes: simpleNodes,
+    plan_id: 'native-backend', nodes: reviewedNodes,
     design: { manifestPath: 'docs/missing/design-manifest.json', approvalPath: 'docs/missing/approval.json' },
   });
   const loaded = loadNativePlan({ projectRoot: root, planId: 'native-backend' });
@@ -214,8 +237,9 @@ function coverageProject({ nodes, surfaces, fallback = true } = {}) {
     { id: 'overview-ui', contract: { ...contract('public/overview.mjs'), design: { surfaceIds: ['overview'] } } },
     { id: 'sessions-ui', contract: { ...contract('mobile/app/www/pages/sessions.mjs'), design: { surfaceIds: ['sessions'] } } },
   ];
+  const planNodes = nodes || defaultNodes;
   writeFileSync(path.join(root, 'docs', 'dag-plans', 'native-coverage.json'), JSON.stringify({
-    plan_id: 'native-coverage', title: 'coverage', nodes: nodes || defaultNodes,
+    plan_id: 'native-coverage', title: 'coverage', nodes: [...planNodes, reviewNode(planNodes.map(node => node.id))],
     design: { manifestPath, approvalPath },
   }));
   return { root, manifest, manifestPath, approvalPath };
