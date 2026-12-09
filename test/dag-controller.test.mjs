@@ -102,6 +102,7 @@ test('同节点失败重派保留槽位与改动（不触发 release）', async 
 
 // ---- #54 重启恢复回归：控制器进程重建后只靠 run.json 恢复 ----
 import { createController } from '../src/dag-controller.mjs';
+import { findDagStalls } from '../src/dag-stall.mjs';
 import { buildDagProgressView } from '../src/overview-progress.mjs';
 const restart = (s, extra = {}) => createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher, now: () => s.clock.t, ...extra });
 
@@ -234,6 +235,43 @@ test('async infrastructure errors recover verification on the same attempt witho
   assert.equal(s.publisher.calls.filter(call => call[0] === 'commitPr').length, 1);
 });
 
+test('persistent async verification infrastructure errors accumulate errorCount and preserve errorSince for stall detection', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  s.publisher.verify = () => new Promise((_, reject) => setImmediate(() => reject(new Error('verifier process unavailable'))));
+  let ctl = s.ctl;
+  await ctl.tick(); await turn();
+  s.clock.t += 60_000;
+  await ctl.tick(); await turn();
+  const firstSince = ctl.snapshot().nodes.a.errorSince;
+  assert.ok(Number.isFinite(firstSince), 'first harvested verify failure sets errorSince');
+  assert.equal(ctl.snapshot().nodes.a.errorCount, 1);
+  for (let i = 0; i < 10; i++) {
+    if (i === 4) ctl = restart(s);
+    s.clock.t += 60_000;
+    await ctl.tick(); await turn();
+    const node = ctl.snapshot().nodes.a;
+    assert.match(node.lastError || '', /verifier process unavailable/, `tick ${i} must retain lastError while re-verifying`);
+    assert.equal(node.errorSince, firstSince, `tick ${i} must preserve original errorSince`);
+    assert.equal(node.errorCount, i + 2, `tick ${i} must increment errorCount`);
+  }
+  assert.equal(await ctl.releaseNode('a'), false, 'external releaseNode must not drop slot while verifying');
+  const stalls = findDagStalls(s.store.listRuns(), { now: s.clock.t });
+  assert.equal(stalls.length, 1);
+  assert.equal(stalls[0].nodeId, 'a');
+  assert.equal(stalls[0].since, firstSince);
+  assert.equal(stalls[0].count, 11);
+  s.publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 } });
+  s.clock.t += 60_000;
+  await ctl.tick();
+  const settled = ctl.snapshot().nodes.a;
+  assert.equal(settled.lastError, null);
+  assert.equal(settled.errorSince, undefined);
+  assert.equal(settled.errorCount, undefined);
+  assert.equal(settled.verifying, undefined);
+  assert.ok(s.hub.last('a', 'review'));
+});
+
 test('unstructured verification output is masked instead of serializing possible credentials', async () => {
   const s = setup([mkNode('a')]);
   s.publisher.verify = async () => ({ ok: false, tests: { exitCode: 1, tail: { token: 'private-fixture' } } });
@@ -247,8 +285,10 @@ test('verify-failed retry masks non-HTTP credential URLs and command-line secret
   const s = setup([mkNode('a')]);
   const secrets = ['ssh-user-secret', 'ssh-password-secret', 'ftp-query-secret', 'flag-token-secret', 'flag-password-secret'];
   s.publisher.verify = async () => ({ ok: false, tests: { exitCode: 1,
-    tail: 'ssh://ssh-user-secret:ssh-password-secret@example.test/repo\nftp://example.test/log?token=ftp-query-secret\nrunner --access-token flag-token-secret --password "flag-password-secret"\nAssertionError: missing fixture' } });
+    tail: `${'-'.repeat(65000)}\nssh://ssh-user-secret:ssh-password-secret@example.test/repo\nftp://example.test/log?token=ftp-query-secret\nrunner --access-token flag-token-secret --password "flag-password-secret"\nAssertionError: missing fixture` } });
+  const t0 = Date.now();
   await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.ok(Date.now() - t0 < 300, 'verificationTail must stay linear on long dash runs');
   const prompt = s.hub.last('a', 'dev').prompt;
   assert.match(prompt, /AssertionError: missing fixture/);
   for (const secret of secrets) assert.ok(!prompt.includes(secret), secret);
@@ -298,6 +338,9 @@ test('chooseApproach receives active tier/platform and persists cross-platform t
   assert.equal(s.ctl.snapshot().approachChanges[0].platform, 'fallback');
   assert.equal(s.hub.last('a', 'dev').platform, 'fallback');
   assert.equal(s.hub.last('a', 'dev').model, 'fallback-standard');
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.hub.last('a', 'review').platform, undefined, 'independent review must not inherit dev approach platform');
+  assert.equal(s.hub.last('a', 'review').model, null, 'independent review must not inherit dev approach model');
 });
 
 test('unknown 后控制器重启：仍隔离并换槽恢复，旧晚到回执不覆盖 successor', async () => {
