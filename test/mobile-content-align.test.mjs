@@ -124,6 +124,7 @@ test('管理后台写：只走既有 /api/mobile/admin/platform-models，失败�
 });
 
 const browserSkip = (() => {
+  if (process.env.TEST_BROWSER_CHANNEL === 'chrome') return false;
   try { return existsSync(chromium.executablePath()) ? false : 'npm test 阶段未安装 Playwright Chromium，跳过浏览器回归'; } catch { return '无法探测 Playwright Chromium，跳过浏览器回归'; }
 })();
 
@@ -136,7 +137,7 @@ test('浏览器：管理后台分区切换、保存前确认、失败保留表�
   let browser;
   t.after(async () => { if (browser) await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
   const qr = deviceAuth.createBinding();
-  browser = await chromium.launch({ headless: true });
+  browser = await chromium.launch({ headless: true, ...(process.env.TEST_BROWSER_CHANNEL === 'chrome' ? { channel: 'chrome' } : {}) });
   const page = await (await browser.newContext()).newPage();
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
@@ -169,6 +170,7 @@ test('浏览器：管理后台分区切换、保存前确认、失败保留表�
 
   await page.locator('[data-tab="admin"]').click();
   await page.waitForFunction(() => document.querySelector('#admin-pane-platform [data-platform="claude"]'));
+  await page.evaluate(() => { const node = document.querySelector('[aria-label="Claude 计费方式"]'); node.value = 'pay-as-you-go'; node.dispatchEvent(new Event('change', { bubbles: true })); });
   assert.match(await page.locator('#admin-pane-platform').innerText(), /读不到模型清单，请手填/);
 
   // 改一个字段，点保存只出确认，不发请求。
@@ -191,6 +193,7 @@ test('浏览器：管理后台分区切换、保存前确认、失败保留表�
   await page.waitForFunction(() => document.querySelector('#admin-pane-platform [data-admin-notice]'));
   assert.match(await page.locator('#admin-pane-platform [data-admin-notice]').innerText(), /rules\.json\.bak-1/);
   assert.equal(JSON.parse(puts[1]).enabled, true);
+  assert.equal(JSON.parse(puts[1]).billingByPlatform.claude, 'pay-as-you-go');
 
   // 分区切换：运行环境只读展示在线状态，平台分区隐藏。
   await page.locator('[data-admin-pane="admin-pane-runtime"]').click();

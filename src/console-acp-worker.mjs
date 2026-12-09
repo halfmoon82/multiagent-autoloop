@@ -11,6 +11,7 @@ import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
 import { canonicalPlatformId } from './platform-models.mjs';
 import { runtimeValidationContext } from './acp-runtime-validation.mjs';
+import { captureBillingSnapshot } from './billing-snapshot.mjs';
 
 export function resolveDagWorkerContext(config, context) {
   if (!config.root || !context || typeof context.runId !== 'string') throw new Error('DAG 工作区资料缺失');
@@ -80,7 +81,7 @@ const requestIdentity = id => {
 
 // Private to one console lifetime: no transcript is accepted from a client or exposed as a resume API.
 export class ConsoleWorkerRequests {
-  constructor(manager) { this.manager = manager; this.requests = new Map(); }
+  constructor(manager, { contextFile = null } = {}) { this.manager = manager; this.contextFile = contextFile; this.requests = new Map(); }
 
   start(config, body) {
     const id = requestIdentity(body.requestId);
@@ -165,6 +166,16 @@ export class ConsoleWorkerRequests {
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
       resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding },
       threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
+    if (this.contextFile) {
+      try {
+        const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+        const platform = canonicalPlatformId(config, raw, raw.agents?.[launch.platform]);
+        if (platform) captureBillingSnapshot({ root: config.root, contextFile: this.contextFile, platform });
+      } catch (error) {
+        if (error.code === 'BILLING_SNAPSHOT_UNSAFE') throw error;
+        console.error(`[billing] 执行计费快照不可用：${error.message}`);
+      }
+    }
     this.requests.set(id, entry);
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
       workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession, workerScheduling: scheduling }).then(session => { entry.session = session; return session; });
