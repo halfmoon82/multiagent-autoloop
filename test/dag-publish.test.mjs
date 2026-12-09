@@ -150,6 +150,27 @@ test('verify：损坏、SHA 错配或非零退出缓存 fail closed 重跑', asy
   await verify(); assert.equal(t.tests.length, 4, '修复缓存后可复用');
 });
 
+test('verify：缓存路径结构损坏时仍实跑测试', async (testContext) => {
+  for (const mode of ['record-directory', 'parent-file']) {
+    await testContext.test(mode, async () => {
+      const t = await boot();
+      t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+      const verify = () => t.pub.verify({ ...t.ctx, commit: pr.commit });
+      await verify();
+      const directory = path.join(t.store.directory, 'test-results', t.root.runId, 'a');
+      const cache = path.join(directory, `${pr.commit}.json`);
+      if (mode === 'record-directory') {
+        rmSync(cache); mkdirSync(cache);
+      } else {
+        rmSync(directory, { recursive: true }); writeFileSync(directory, 'broken cache path');
+      }
+      assert.equal((await verify()).ok, true);
+      assert.equal((await verify()).ok, true);
+      assert.equal(t.tests.length, 3, '损坏缓存不能阻止实跑或被复用');
+    });
+  }
+});
+
 test('verify：已有成功缓存后，强制实跑失败必须使旧成功记录失效', async () => {
   let exitCode = 0;
   const t = await boot({ testRunner: async () => ({ exitCode }) });

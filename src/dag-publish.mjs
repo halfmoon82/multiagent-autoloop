@@ -319,7 +319,13 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       const cacheable = await cleanTestCommit(worktree, commit, before);
       const cachedTests = cacheable ? readTestCache(root, nodeId, commit) : null;
       // 强制实跑前淘汰旧通过记录，失败或中断后不能回到过时的成功结果。
-      if (!cachedTests && COMMIT_SHA.test(commit || '')) rmSync(testCacheFile(root, nodeId, commit), { force: true });
+      if (!cachedTests && COMMIT_SHA.test(commit || '')) {
+        try { rmSync(testCacheFile(root, nodeId, commit), { force: true }); }
+        catch (error) {
+          // 路径结构损坏本就无法命中缓存；保留损坏路径，仍执行测试。
+          if (!['ERR_FS_EISDIR', 'EISDIR', 'ENOTDIR'].includes(error.code)) throw error;
+        }
+      }
       const tests = cachedTests ?? await runTests(worktree);
       if (!cachedTests && cacheable && tests.exitCode === 0
         && await cleanTestCommit(worktree, commit, (await changed(worktree)).join('\n'))) {
