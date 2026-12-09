@@ -62,6 +62,15 @@ const schedulingSessions = {
       { path: 'work/apk/app.apk', name: 'app.apk', size: 524288, at: '2026-11-16T00:00:00Z', kind: 'file' },
     ];
   },
+  async resolveSessionDownload(id, relPath) {
+    const session = this.records.find(item => item.id === id);
+    if (!session) { const error = new Error('调度会话不存在'); error.status = 404; throw error; }
+    const files = { 'docs/调度报告.md': '下载文档正文', 'docs/看板.html': '<h1>看板</h1>', 'work/apk/app.apk': 'apk' };
+    if (!(relPath in files)) { const error = new Error('产物不存在'); error.status = 404; throw error; }
+    const target = path.join(root, path.basename(relPath));
+    writeFileSync(target, files[relPath]);
+    return { real: target, name: path.basename(relPath), size: Buffer.byteLength(files[relPath]) };
+  },
   async readSessionArtifact(id, relPath) {
     const session = this.records.find(item => item.id === id);
     if (!session) { const error = new Error('调度会话不存在'); error.status = 404; throw error; }
@@ -920,11 +929,15 @@ try {
 
   // 会话产物：md/html 直接在会话界面打开查看
   await page.getByRole('button', { name: '产物', exact: true }).click();
-  await page.getByRole('button', { name: /调度报告\.md/ }).waitFor({ timeout: 5000 });
-  await page.getByRole('button', { name: /看板\.html/ }).waitFor({ timeout: 5000 });
-  await page.getByRole('button', { name: /调度报告\.md/ }).click(); // md → 客户端渲染
+  await page.getByRole('button', { name: '预览 docs/调度报告.md' }).waitFor({ timeout: 5000 });
+  await page.getByRole('button', { name: '预览 docs/看板.html' }).waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('[data-action="artifact-download"][data-path="docs/调度报告.md"]').count(), 1, 'Markdown must have a download action');
+  await page.getByRole('button', { name: '预览 docs/调度报告.md' }).click(); // md → 客户端渲染
   await page.locator('#artifact-dialog').waitFor({ state: 'visible', timeout: 5000 });
   assert.equal(await page.locator('#artifact-title').innerText(), '调度报告.md');
+  const [docDownload] = await Promise.all([page.waitForEvent('download'), page.locator('#artifact-dialog-download').click()]);
+  assert.equal(docDownload.suggestedFilename(), '调度报告.md');
+  assert.equal((await (await docDownload.createReadStream()).toArray()).map(chunk => chunk.toString()).join(''), '下载文档正文');
   assert.equal(await page.locator('.md-view h1').innerText(), '调度报告');
   assert.equal(await page.locator('.md-view li strong').innerText(), '事项一');
   assert.equal(await page.locator('.md-view a[href^="javascript:"]').count(), 0, 'javascript: links in artifacts must be neutralized to text');
@@ -932,11 +945,11 @@ try {
   await page.getByRole('button', { name: '关闭', exact: true }).click();
   await page.locator('#artifact-dialog').waitFor({ state: 'hidden', timeout: 5000 });
   // 二进制产物：点的是下载链接而不是查看器
-  const apkButton = page.getByRole('button', { name: /app\.apk/ });
+  const apkButton = page.getByRole('button', { name: '下载 work/apk/app.apk' });
   await apkButton.waitFor({ timeout: 5000 });
   const [download] = await Promise.all([page.waitForEvent('download', { timeout: 5000 }).catch(() => null), apkButton.click()]);
   assert.equal(await page.evaluate(() => document.getElementById('artifact-dialog').open), false, 'binary artifacts must download, not open the viewer');
-  await page.getByRole('button', { name: /看板\.html/ }).click(); // html → A+ sandbox iframe（专用预览路由）
+  await page.getByRole('button', { name: '预览 docs/看板.html' }).click(); // html → A+ sandbox iframe（专用预览路由）
   await page.locator('#artifact-dialog').waitFor({ state: 'visible', timeout: 5000 });
   const frame = page.locator('.artifact-frame');
   assert.match((await frame.getAttribute('src')) || '', /\/preview\?path=/, 'HTML artifacts stream via the preview route (CSP loosened only there)');

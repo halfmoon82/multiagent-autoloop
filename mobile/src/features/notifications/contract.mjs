@@ -203,7 +203,7 @@ export function buildPermissionNotification(session) {
     id: `permission-request:${sessionId}`,
     key: notificationKey(NOTIFICATION_KINDS.PERMISSION, sessionId, permissionId),
     title: `Autoloop ${label}有待您允许的操作`,
-    body: `${summary} · ${toolKind}${reason ? ` · ${reason}` : ''} · 项目 ${project}`,
+    body: `${title} · ${summary} · ${toolKind}${reason ? ` · ${reason}` : ''} · 项目 ${project}`,
     project, sessionId, sessionType, sessionTitle: title,
     toolKind, reason,
     summary,
