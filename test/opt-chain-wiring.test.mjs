@@ -10,6 +10,7 @@ import { applyPlatformModels } from '../src/platform-models.mjs';
 import { planSessionWiring } from '../src/session-wiring-migration.mjs';
 import { createRuntimeOptChain } from '../scripts/opt-chain-sweep.mjs';
 import { readOptEnvironment } from '../src/opt-chain-sweep.mjs';
+import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 
 const consoleDir = fileURLToPath(new URL('..', import.meta.url));
 function fixture(t) {
@@ -84,6 +85,55 @@ test('runtime bridge uses source-authenticated Hub events and the local protecte
   assert.equal(message.options.headers['x-console-request'], '1');
   assert.equal(message.options.headers['content-type'], 'application/json');
   assert.match(JSON.parse(message.options.body).text, /worker failed/);
+});
+
+test('terminal reports retain the origin listening port across standalone sweeper restarts', async t => {
+  const f = fixture(t);
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return new Response('{}');
+  };
+  t.after(() => { globalThis.fetch = original; });
+  const config = { root: f.root, port: 50997 };
+  const runtime = createRuntimeOptChain(config, {
+    readEnvironment: async () => ({ platforms: [] }),
+    wake: async () => { throw new Error('origin temporarily unavailable'); },
+  });
+  await runtime.register({ session: 'origin-port', project: f.root, request: { goal: 'reduce cost' } });
+  const restarted = createRuntimeOptChain({ root: f.root }, { consoleUrl: 'http://127.0.0.1:50998' });
+  await restarted.sweep();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'http://127.0.0.1:50997/api/scheduling-sessions/origin-port/messages');
+  await restarted.sweep();
+  assert.equal(calls.length, 1);
+});
+
+test('a runtime bridge uses the actual listening port for immediate diagnostics', async t => {
+  const f = fixture(t);
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async url => { calls.push(url); return new Response('{}'); };
+  t.after(() => { globalThis.fetch = original; });
+  const runtime = createRuntimeOptChain({ root: f.root, port: 50996 }, { readEnvironment: async () => ({ platforms: [] }) });
+  await runtime.register({ session: 'diagnostic-port', project: f.root, request: { goal: 'reduce cost' } });
+  assert.deepEqual(calls, ['http://127.0.0.1:50996/api/scheduling-sessions/diagnostic-port/messages']);
+});
+
+test('default design registration reads the shared config after the server binds its port', async t => {
+  const f = fixture(t);
+  const config = { root: f.root, port: 0 };
+  const manager = new SchedulingSessionManager({ cwd: f.root, archiveRoot: f.root,
+    hubScheduling: { hubConfig: config, postTurn() {} }, reviewDispatch: false });
+  t.after(() => manager.dispose());
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async url => { calls.push(url); return new Response('{}'); };
+  t.after(() => { globalThis.fetch = original; });
+  config.port = 50995;
+  await manager.optChain.register({ session: 'bound-port', project: f.root, request: { goal: 'reduce cost' } });
+  assert.deepEqual(calls, ['http://127.0.0.1:50995/api/scheduling-sessions/bound-port/messages']);
 });
 
 test('offline migration installs opt-chain wiring in its existing recoverable transaction', t => {

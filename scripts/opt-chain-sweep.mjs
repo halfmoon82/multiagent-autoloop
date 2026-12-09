@@ -7,18 +7,19 @@ import { createOptChainSweeper, runOptChainStage } from '../src/opt-chain-sweep.
 import { localConsoleUrl } from '../src/console-acp-plugin.mjs';
 import { redactOptText } from '../src/opt-chain.mjs';
 
-export function createRuntimeOptChain(config, { consoleUrl = process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`, ...dependencies } = {}) {
+export function createRuntimeOptChain(config, { consoleUrl = config.port > 0 ? `http://127.0.0.1:${config.port}` : process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`, ...dependencies } = {}) {
   const base = localConsoleUrl(consoleUrl);
-  return createOptChainSweeper({ root: config.root,
+  const sweeper = createOptChainSweeper({ root: config.root,
     postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
     readEvent: event => hubRequest(config, `/v1/events/${event}`, { auth: 'source' }),
-    wake: async (id, text) => {
-      const response = await fetch(`${base}/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, {
+    wake: async (id, text, origin) => {
+      const response = await fetch(`${localConsoleUrl(origin || base)}/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, {
         method: 'POST', headers: { 'x-console-request': '1', 'content-type': 'application/json' },
         body: JSON.stringify({ text }), signal: AbortSignal.timeout(5000),
       });
       if (!response.ok) throw new Error(`原设计会话回传失败（${response.status}）`);
     }, ...dependencies });
+  return { ...sweeper, register: input => sweeper.register({ ...input, consoleUrl: base }) };
 }
 
 async function main(argv) {

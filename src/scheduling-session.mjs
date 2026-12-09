@@ -453,7 +453,7 @@ export class SchedulingSessionManager {
     this.optChain = optChain === false ? null : optChain || (realAcpDefaults && archiveRoot && !backgroundWorker ? {
       register: async input => {
         const { createRuntimeOptChain } = await import('../scripts/opt-chain-sweep.mjs');
-        return createRuntimeOptChain(loadConsoleConfig(archiveRoot)).register(input);
+        return createRuntimeOptChain(this.hubScheduling?.hubConfig || loadConsoleConfig(archiveRoot)).register(input);
       },
     } : null);
   }

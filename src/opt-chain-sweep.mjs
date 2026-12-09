@@ -6,6 +6,7 @@ import { withStateLockAsync, readDetours } from './detour.mjs';
 import { defaultGit, parseStatusEntries } from './git-safe.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
 import { resolveExecutable } from './platform-probe.mjs';
+import { localConsoleUrl } from './console-acp-plugin.mjs';
 import { buildOptReport, buildOptStageEvent, isOptModelDetoured, nextOptStage, optKey, optStageAgentId, optStageEventType, redactOptText, selectOptChainRoster, validateOptRequest } from './opt-chain.mjs';
 
 export const OPT_STATE_FILE = 'opt-chain-state.json';
@@ -85,7 +86,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     if (chain.reported) return;
     evidence(chain); save(state);
     try {
-      await wake(chain.session, buildOptReport(chain));
+      await wake(chain.session, buildOptReport(chain), chain.consoleUrl);
       chain.reported = true; chain.reportedAt = now(); delete chain.wakeError;
       save(state); result.reported.push(chain.id);
     } catch (error) { chain.wakeError = redactOptText(error.message, 500); save(state); result.errors.push(chain.wakeError); }
@@ -122,9 +123,10 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     if (chain.attempt >= MAX_ATTEMPTS) terminal(chain, `单棒异常重试达到上限：${reason}`);
     else { chain.attempt++; chain.eventNo = null; chain.eventId = null; chain.readFailures = 0; chain.deliveryFailures = 0; }
   }
-  async function register({ session, project, request }) {
+  async function register({ session, project, request, consoleUrl }) {
     if (typeof session !== 'string' || !session || session.length > 200 || !path.isAbsolute(project || '')) throw new Error('opt-chain 缺少原设计会话或目标工作区');
     request = validateOptRequest(request);
+    if (consoleUrl !== undefined) consoleUrl = localConsoleUrl(consoleUrl);
     return locked(async () => {
       const state = readState(root);
       const id = `opt-${optKey(JSON.stringify([session, project, request]))}`;
@@ -137,6 +139,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         delete state.chains[oldest.id];
       }
       const chain = { id, session, project, request, stage: 'explore', round: 1, attempt: 1, status: 'active', createdAt: now(), evidence: [], evidencePath: path.join(directory, `${id}.json`) };
+      if (consoleUrl) chain.consoleUrl = consoleUrl;
       state.chains[id] = chain;
       try {
         chain.roster = selectOptChainRoster(await readEnvironment());
