@@ -179,6 +179,10 @@ test('verify 缓存路径损坏时仍返回实际失败结果', async () => {
   mkdirSync(path.join(t.store.directory, 'test-cache', `${commit}.json`), { recursive: true });
   assert.equal((await t.pub.verify({ ...t.ctx, commit })).tests.exitCode, 1);
   assert.equal(t.tests.length, 1);
+  rmSync(path.join(t.store.directory, 'test-cache'), { recursive: true });
+  writeFileSync(path.join(t.store.directory, 'test-cache'), 'broken cache directory');
+  assert.equal((await t.pub.verify({ ...t.ctx, commit })).tests.exitCode, 1);
+  assert.equal(t.tests.length, 2, '缓存父目录损坏时仍实跑并返回测试失败');
 });
 
 test('merge：远端 PR head 与已审 SHA 不一致拒绝；一致则合并，快照未授权 squash-merge 拒绝', async () => {

@@ -316,7 +316,7 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
         tests = await runTests(worktree);
         if (cacheFile && tests.exitCode !== 0) {
           try { rmSync(cacheFile, { force: true }); }
-          catch (error) { if (error.code !== 'ERR_FS_EISDIR' && error.code !== 'EISDIR') throw error; }
+          catch (error) { if (!['ERR_FS_EISDIR', 'EISDIR', 'ENOTDIR'].includes(error.code)) throw error; }
         }
         if (cleanBefore && tests.exitCode === 0 && await cleanAtCommit()) {
           try {
