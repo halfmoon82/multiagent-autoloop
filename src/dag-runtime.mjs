@@ -4,7 +4,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createController, HUB_TERMINAL } from './dag-controller.mjs';
 import { createGhAdapter } from './dag-gh.mjs';
@@ -104,14 +104,26 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
   };
 }
 
+// 验证命令按项目类型探测（#448）：此前固定 npm test，非 Node 项目（tjfund 等 Python DAG）无法配置自己的验证。
+// 判据是项目根的确切构建文件，不做启发式猜测；都找不到时回退 npm test，保持既有行为。
+export function detectVerifyCommand(cwd) {
+  const has = name => existsSync(path.join(cwd, name));
+  if (has('package.json')) return { command: 'npm', args: ['test'], label: 'npm test' };
+  if (has('pyproject.toml') || has('pytest.ini') || has('tox.ini') || has('setup.cfg')) return { command: 'python3', args: ['-m', 'pytest', '-q'], label: 'python3 -m pytest -q' };
+  if (has('go.mod')) return { command: 'go', args: ['test', './...'], label: 'go test ./...' };
+  if (has('Cargo.toml')) return { command: 'cargo', args: ['test', '-q'], label: 'cargo test -q' };
+  return { command: 'npm', args: ['test'], label: 'npm test' };
+}
+
 export const defaultRunTests = cwd => new Promise(resolve => {
   const home = mkdtempSync(path.join(tmpdir(), 'dag-test-home-'));
-  execFile('npm', ['test'], {
+  const { command, args, label } = detectVerifyCommand(cwd);
+  execFile(command, args, {
     cwd, timeout: 20 * 60 * 1000, maxBuffer: 32 * 1024 * 1024,
     env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME: home, TMPDIR: tmpdir(), NODE_OPTIONS: '' },
   }, (error, stdout) => {
     rmSync(home, { recursive: true, force: true });
-    resolve({ exitCode: error ? (typeof error.code === 'number' ? error.code : 1) : 0, tail: String(stdout).slice(-2000) });
+    resolve({ exitCode: error ? (typeof error.code === 'number' ? error.code : 1) : 0, tail: `[verify] ${label}\n${String(stdout).slice(-2000)}` });
   });
 });
 
