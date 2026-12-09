@@ -303,8 +303,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     return {
       ...run,
       tier: run.tier || tierOf(root, id, role, n),
-      ...(target.platform && !run.platform ? { platform: target.platform } : {}),
-      ...(target.agent && !run.agent ? { agent: target.agent } : {}),
+      platform: run.hub?.dispatchTarget?.platform || run.platform || target.platform,
+      agent: run.hub?.dispatchTarget?.agent || run.agent || target.agent,
     };
   };
   // 换打法留痕：记录本次换打法后该角色将使用的档位与可选跨平台目标（按角色隔离，避免作者模型泄漏给独立审阅）。
@@ -325,13 +325,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     }
     n.tierBump = (n.tierBump || 0) + Math.max(0, Number(approach.tierBump) || 0);
     st.approachChanges.push({
-      nodeId: id, generation, reason: approach.reason, model: approach.model ?? null, tier: tierOf(root, id, role, n),
+      nodeId: id, generation, role, reason: approach.reason, model: approach.model ?? null, tier: tierOf(root, id, role, n),
       ...(approach.platform ? { platform: approach.platform } : {}),
       ...(approach.agent ? { agent: approach.agent } : {}),
     });
   };
 
-  async function send(root, id, run, n) {
+  async function send(root, st, id, run) {
+    const n = st.nodes[id];
     n.tier = tierOf(root, id, run.role, n);
     const target = roleTarget(n, run.role);
     const res = await hub.dispatch({
@@ -340,8 +341,21 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       ...(target.platform ? { platform: target.platform } : {}),
       ...(target.agent ? { agent: target.agent } : {}),
       prompt: prompt(root, id, run, n),
+      saveRoute: dispatchRoute => store.updateRun(run.runId, { hub: { dispatchRoute } }),
     });
-    store.updateRun(run.runId, { hub: { hubRunId: res.hubRunId } });
+    if (run.attemptReason === 'change-approach' || target.platform) {
+      const actual = res.target || (res.reason ? { platform: null, agent: null, model: null } : null);
+      if (actual) {
+        const change = st.approachChanges.findLast(change => change.nodeId === id
+          && change.generation === run.generation && (!change.role || change.role === run.role));
+        const reason = res.reason || change?.reason;
+        if (run.role === 'dev') Object.assign(n, actual, { approachReason: reason });
+        n.roleTargets = { ...n.roleTargets, [run.role]: res.reason ? {} : actual };
+        if (change && run.attemptReason === 'change-approach') Object.assign(change, actual, { reason });
+        persist(root, st);
+      }
+    }
+    store.updateRun(run.runId, { hub: { hubRunId: res.hubRunId, ...(res.target ? { dispatchTarget: res.target } : {}) } });
   }
   async function start(root, st, id, run, slot, { prepare }) {
     assertNodeDesignSnapshot(root, root.nodes.find(node => node.id === id));
@@ -356,7 +370,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       n.codeReviewAccepted = false; n.codeReviewStatus = 'pending';
       n.codeReviewEvidence = { source: 'independent-review', runId: claimed.runId, commit: n.commit, generation: claimed.generation, attempt: claimed.attempt, status: 'pending' };
     }
-    await send(root, id, claimed, n);
+    await send(root, st, id, claimed);
   }
 
   async function releaseNodeSlot(root, st, id) {
@@ -392,7 +406,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const attempt = effectiveAttempt(store.listRuns(), run);
     if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason);
     if (attempt >= MAX_ATTEMPTS) {
-      const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, run, n) });
+      const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, run, n),
+        nextTier: tierOf(root, id, run.role, { tierBump: (n.tierBump || 0) + 1 }) });
       if (n.slot != null) await wip.saveWip(rt, { slot: n.slot, nodeId: id, attempt: run.attempt });
       applyApproach(root, st, id, approach, run.generation + 1);
       n.todo = { kind: 'retry', reason: 'change-approach', newSlot };
@@ -735,13 +750,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           const prepared = await rt.prepare({ slot: n.slot, nodeId: id, branch: n.branch, base: n.prepareBase || baseRef });
           n.prepareBase = prepared.baseCommit; // queued 补发也冻结实际 SHA，不再传符号 ref 给 commitPr
           persist(root, st);
-          return send(root, id, store.claim(run.runId, { slot: n.slot }), n);
+          return send(root, st, id, store.claim(run.runId, { slot: n.slot }));
         }
         if (!n.prepareBase) {
           n.lastError = 'claimed run 缺少服务端冻结 prepare base，拒绝补发';
           return;
         }
-        return send(root, id, run, n);
+        return send(root, st, id, run);
       }
       const h = await hub.getRun(run.hub.hubRunId);
       // 记下 Hub 轮次号：/v1/events 不带执行者与用量，界面要按轮次号到 /v1/state 查执行 Agent 与 Token/费用。
@@ -813,7 +828,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const prepared = await rt.prepare({ slot, nodeId: id, branch: prepBranch, base: n.prepareBase || baseRef });
     if (role === 'dev') n.prepareBase = prepared.baseCommit;
     persist(root, st);
-    await send(root, id, store.claim(run.runId, { slot }), n);
+    await send(root, st, id, store.claim(run.runId, { slot }));
     return true;
   }
 
@@ -860,7 +875,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (todo.kind === 'revive') {
       const prev = latest(root, id, role);
       if (todo.reason === 'change-approach') {
-        const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, prev, n) });
+        const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, prev, n),
+          nextTier: tierOf(root, id, role, { tierBump: (n.tierBump || 0) + 1 }) });
         applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(store.listRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role);
       }
       await reattempt(root, st, id, role, todo.reason, true); return;

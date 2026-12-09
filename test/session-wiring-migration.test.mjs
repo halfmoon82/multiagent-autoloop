@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { migrateSessionWiring, planSessionWiring } from '../src/session-wiring-migration.mjs';
 import { resolveFallback } from '../src/detour-policy.mjs';
+import { dagPlatformEventType } from '../src/dag-routing.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(path.resolve('.wiring-test-'));
@@ -29,6 +30,10 @@ test('planner preserves exact platform registration and defaults only absent wor
   assert.equal(p.rules.agents[p.rules.rules.find(r => r.when.types.includes('scheduling.message')).to].use, 'hub-acp');
   const dev = p.rules.rules.find(r => r.when.types.includes('dag.project.dev'));
   assert.deepEqual(dev.emits, { source: 'console', types: ['dag.node.advance'] });
+  const alternate = p.rules.rules.find(rule => rule.when.types.includes(dagPlatformEventType(f.project, 'dev', null, 'claude')));
+  assert.equal(alternate.cwd, f.project);
+  assert.deepEqual(alternate.emits, dev.emits);
+  assert.deepEqual(p.rules.agents[alternate.to].command, ['hub-session', 'claude']);
   const policy = JSON.parse(p.files['detour-policy.json']);
   assert.equal(resolveFallback('dev', dev.to, { policy, cwd: f.project }), 'coord-acp-claude');
   f.config.worker.capacity = 7;

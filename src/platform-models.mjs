@@ -13,7 +13,7 @@ import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
 import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider, resolveExecutable } from './platform-probe.mjs';
 import { readDetours, updateDetoursUnlocked, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
-import { dagEventType } from './dag-runtime.mjs';
+import { consumes, dagEventType, dagPlatformEventType, dagPlatformRuleName, isDagPlatformRule } from './dag-routing.mjs';
 import { REVIEW_RULE, REWORK_RULE, generatedPrRules, resolvePrRoute } from './pr-review-chain.mjs';
 import { effectivePolicy } from './detour-policy.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
@@ -439,7 +439,7 @@ const ownedTierRule = rule => isOwnedTierRule(rule) || (parseTierAgent(rule.to) 
 export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], roleOverrides = {} } = {}) {
   const next = JSON.parse(JSON.stringify(raw));
   for (const id of Object.keys(next.agents)) if (parseTierAgent(id)) delete next.agents[id];
-  next.rules = next.rules.filter(rule => !ownedTierRule(rule));
+  next.rules = next.rules.filter(rule => !ownedTierRule(rule) && !isDagPlatformRule(rule));
   const coordRules = next.rules.filter(rule => rule.when?.types?.includes('scheduling.message'));
   if (!settings.enabled) {
     for (const rule of coordRules) { const parsed = parseTierAgent(sourceAgentId(rule.to)); if (parsed) rule.to = parsed.platform; }
@@ -448,7 +448,7 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
     for (const tier of TIERS) next.agents[tierAgentId(platform, tier)] = tierAgent(raw.agents[platform], tier, tiers[tier]);
   }
   const source = coordRules[0]?.when?.source || (Object.keys(raw.sources || {}).length === 1 ? Object.keys(raw.sources)[0] : null);
-  const matches = (rule, type) => rule.when?.source === source && rule.when.types?.some(pattern => pattern === '*' || pattern === type || (pattern.endsWith('.*') && type.startsWith(pattern.slice(0, -1))));
+  const matches = (rule, type) => consumes(rule, source, type);
   const dagRules = [];
   const projectRoles = project => effectivePolicy({ defaults: settings.roles, projects: roleOverrides }, project);
   const selectedRoles = new Map();
@@ -521,10 +521,30 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
     }
   }
   const writableRoles = [settings.roles.dev, settings.roles.review, ...overridePairs].flatMap(pair => [pair.primary, pair.fallback]).map(sourceAgentId).filter(id => next.agents[id]?.access !== 'read');
-  const controlled = buildCoordExecutors(next, settings, { coordPairs: [...coordPairs, ...writableRoles.map(id => ({ primary: id, fallback: id }))] });
+  const approachPlatforms = (settings.enabled ? Object.keys(settings.platforms) : Object.keys(next.agents)).filter(id => {
+    const agent = next.agents[id];
+    if (!dagRules.length || isCoordAgent(id) || !agent?.worker || !['edit', 'full'].includes(agent.access || 'edit')
+      || ['hub-session', 'console-session'].includes(agent.command?.[0])) return false;
+    try { resolveSessionExecution({}, id, agent); return true; } catch { return false; }
+  });
+  const bridgePlatforms = [...writableRoles, ...approachPlatforms];
+  const controlled = buildCoordExecutors(next, settings, { coordPairs: [...coordPairs, ...bridgePlatforms.map(id => ({ primary: id, fallback: id }))] });
   for (const rule of controlled.rules) if (dagRules.some(base => rule.name === base.name || (GENERATED_RULE.test(rule.name) && rule.name.startsWith(base.name + '·')))) {
     // A deliberately read-only reviewer retains its read adapter; never widen it just to materialize a bridge.
     if (controlled.agents[rule.to]?.access !== 'read') rule.to = coordAgentId(rule.to);
+  }
+  for (const base of dagRules) {
+    const baseType = base.when.types[0];
+    const project = projectTypes.get(baseType);
+    const role = baseType.endsWith('.review') ? 'review' : 'dev';
+    const tiers = settings.enabled ? TIERS.filter(tier => role !== 'review' || tier !== 'light') : [null];
+    for (const platform of approachPlatforms) for (const tier of tiers) {
+      const type = dagPlatformEventType(project, role, tier, platform);
+      const name = dagPlatformRuleName(type);
+      if (controlled.rules.some(rule => matches(rule, type) || rule.name === name)) throw new PlatformModelsError(`${type} 接收订阅冲突，请先修复换打法路由`);
+      const to = coordAgentId(tier ? tierAgentId(platform, tier) : platform);
+      controlled.rules.push({ ...base, name, when: { source, types: [type] }, to, resume: false });
+    }
   }
   return controlled;
 }
@@ -539,7 +559,7 @@ export async function ensureProjectDagRoutes(config, project, { check } = {}) {
     const policy = readPolicyDoc(config);
     const coordPairs = Object.values(policy.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
     const projects = [...new Set([project, ...raw.rules.filter(rule => rule.when?.types?.some(type => type === dagEventType(rule.cwd, 'dev') || type === dagEventType(rule.cwd, 'review'))).map(rule => rule.cwd)])];
-    const routeNames = new Set(raw.rules.filter(rule => projects.some(cwd => rule.when?.types?.some(type => ['dev', 'review'].some(role => type === dagEventType(cwd, role) || TIERS.some(tier => type === dagEventType(cwd, `${role}.${tier}`)))))).map(rule => rule.name));
+    const routeNames = new Set(raw.rules.filter(rule => isDagPlatformRule(rule) || projects.some(cwd => rule.when?.types?.some(type => ['dev', 'review'].some(role => type === dagEventType(cwd, role) || TIERS.some(tier => type === dagEventType(cwd, `${role}.${tier}`)))))).map(rule => rule.name));
     if (readDetours(config).some(item => item.status === 'detoured' && item.rules.some(rule => routeNames.has(rule.name)))) throw new PlatformModelsError('项目 DAG 路由有进行中的频限绕行，恢复后再接入', 409);
     const next = buildRules(raw, settings, { dagProjects: projects, coordPairs, roleOverrides: policy.projects });
     if (JSON.stringify(raw) === JSON.stringify(next)) return { changed: false };
@@ -562,7 +582,8 @@ function reconcileDetours(detours, { raw, next, coordNames, at }) {
   const kept = [];
   for (const detour of detours) {
     if (detour.status !== 'detoured') continue;
-    if (!(parseTierAgent(detour.blockedAgent) || (detour.rules || []).some(rule => GENERATED_RULE.test(rule.name) || coordNames.has(rule.name)))) continue;
+    if (!(parseTierAgent(detour.blockedAgent) || (detour.rules || []).some(rule => GENERATED_RULE.test(rule.name) || coordNames.has(rule.name)
+      || raw.rules.some(previous => previous.name === rule.name && isDagPlatformRule(previous))))) continue;
     const close = (reason) => {
       detour.status = 'reverted';
       detour.revertedAt = at;

@@ -49,20 +49,11 @@ export function nodeTier(node, role, { bump = 0 } = {}) {
 
 // 分档开关：管理后台「平台与模型」保存的 platform-models.json（enabled=true 即三档全开）。
 // 缺失/损坏/未开启一律视为未启用，派发回落原事件类型（fail closed 到旧行为）。
-// 是否真有规则接这个分档事件由派发方（dag-runtime）再核一次，避免派往不存在的规则。
+// 派发时再核实是否有规则接收分档事件。
 export function loadEnabledTiers(root) {
   if (!root) return new Set();
   try {
     const data = JSON.parse(readFileSync(path.join(String(root), TIER_FILE), 'utf8'));
     return data?.enabled === true ? new Set(TIERS) : new Set();
   } catch { return new Set(); }
-}
-
-// rules.json 里是否有规则接收该事件类型（只读，每次派发现读；读不到按没有处理）。
-export function rulesConsume(rulesFile, type) {
-  if (!rulesFile) return false;
-  try {
-    const raw = JSON.parse(readFileSync(String(rulesFile), 'utf8'));
-    return (raw.rules || []).some(rule => (rule.when?.types || []).includes(type));
-  } catch { return false; }
 }

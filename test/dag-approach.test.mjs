@@ -4,14 +4,16 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCrossPlatformApproachChooser } from '../src/dag-approach.mjs';
+import { dagPlatformEventType } from '../src/dag-routing.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
-const fallback = { reason: 'auto-escalate-after-3-attempts', tierBump: 1 };
+const fallback = { reason: '同平台升档（无跨平台路由）', tierBump: 1 };
+const project = path.join(repo, 'demo');
 const probe = agent => ({ verdict: agent.model === 'broken-model' ? 'broken' : 'unknown', executable: true });
 function setup(t, { enabled = true } = {}) {
   const root = mkdtempSync(path.join(repo, '.approach-中文 空格-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const config = { root, rulesFile: path.join(root, 'rules.json') };
+  const config = { root, rulesFile: path.join(root, 'rules.json'), sourceName: 'console' };
   const agents = {
     engineer: { use: 'codex', worker: 'local', access: 'edit', model: 'gpt-fixture' },
     critic: { use: 'claude', worker: 'local', access: 'edit', model: 'claude-fixture' },
@@ -27,6 +29,13 @@ function setup(t, { enabled = true } = {}) {
     for (const [tier, model] of Object.entries(tiers)) agents[`${id}-tier-${tier}`] = { ...agents[id], model };
   }
   const raw = { agents, rules: [] };
+  for (const platform of ['engineer', 'critic', 'spare']) for (const tier of ['standard', 'heavy']) {
+    const source = `${platform}-tier-${tier}`;
+    const to = `coord-acp-${source}`;
+    agents[to] = { use: 'hub-acp', command: ['hub-session', source], access: 'edit', worker: 'local', model: agents[source].model };
+    raw.rules.push({ to, when: { source: 'console', types: [dagPlatformEventType(project, 'dev', tier, platform)] },
+      emits: { source: 'console', types: ['dag.node.advance'] } });
+  }
   const write = (file, value) => writeFileSync(path.join(root, file), JSON.stringify(value));
   const save = () => { write('rules.json', raw); write('platform-models.json', settings); };
   save();
@@ -51,7 +60,7 @@ test('uses policy defaults and discovers the current executor from the DAG route
   const s = setup(t);
   delete s.settings.roles;
   s.write('detour-policy.json', { defaults: { dev: { primary: 'engineer', fallback: 'spare' } } });
-  s.raw.rules.push({ to: 'engineer-tier-standard', when: { types: ['dag.demo.dev.standard'] } });
+  s.raw.rules.push({ to: 'engineer-tier-standard', when: { source: 'console', types: ['dag.demo.dev.standard'] } });
   s.save();
   const out = await s.choose({ nodeId: 'repair', run: { role: 'dev', project: path.join(repo, 'demo'), tier: 'standard', attempt: 3 } });
   assert.equal(out.platform, 'spare');
@@ -148,7 +157,7 @@ test('missing or corrupt runtime files and probe failures do not throw', async t
 
 test('derives the failing route and bumped tier from the node contract when run.tier is absent', async t => {
   const s = setup(t);
-  s.raw.rules.push({ to: 'critic-tier-light', when: { types: ['dag.demo.dev.light'] } });
+  s.raw.rules.push({ to: 'critic-tier-light', when: { source: 'console', types: ['dag.demo.dev.light'] } });
   s.save();
   const run = { role: 'dev', project: path.join(repo, 'demo'), attempt: 3,
     nodes: [{ id: 'repair', complexity: 'light', contract: { files: ['src/view.mjs'] } }] };
@@ -177,8 +186,8 @@ test('controlled tier aliases in detour records exclude the same platform', asyn
 test('ambiguous actual routes preserve the default escalation instead of guessing a failed platform', async t => {
   const s = setup(t);
   s.raw.rules.push(
-    { to: 'engineer-tier-standard', when: { types: ['dag.demo.dev.standard'] } },
-    { to: 'critic-tier-standard', when: { types: ['dag.demo.dev.standard'] } },
+    { to: 'engineer-tier-standard', when: { source: 'console', types: ['dag.demo.dev.standard'] } },
+    { to: 'critic-tier-standard', when: { source: 'console', types: ['dag.demo.dev.standard'] } },
   );
   s.save();
   assert.deepEqual(await s.choose({ nodeId: 'repair', run: { role: 'dev', project: path.join(repo, 'demo'), tier: 'standard' } }), fallback);
