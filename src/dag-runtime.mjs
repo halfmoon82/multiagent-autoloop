@@ -58,8 +58,8 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
   const outcome = eventNo => request(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' });
   const newest = out => [...(out?.runs || [])].sort((a, b) => b.run - a.run)[0] || null;
   return {
-    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, model, tier, prompt }) {
-      const build = text => JSON.stringify({ project: project || run.project, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId, model: model ?? null, tier: tier ?? null, prompt: text });
+    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, model, tier, platform, agent, prompt }) {
+      const build = text => JSON.stringify({ project: project || run.project, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId, model: model ?? null, tier: tier ?? null, ...(platform ? { platform } : {}), ...(agent ? { agent } : {}), prompt: text });
       let detail = build(prompt);
       if (detail.length > 4000) {
         // 超限不截断：完整提示落盘，事件正文只放读取指引，worker 必须先读该文件（含节点契约与回执模板）。
@@ -162,7 +162,7 @@ export function sharedDepsFor(root, options = {}) {
   return sharedDepsByRoot.get(root);
 }
 
-export async function createDagRuntime({ rootRun, config, store, request = hubRequest, gh, runTests = defaultRunTests, verifyDesign = defaultVerifyDesign, readToken, git, now = Date.now, chooseApproach = createCrossPlatformApproachChooser({ config }), sharedDeps = sharedDepsFor(config?.root) } = {}) {
+export async function createDagRuntime({ rootRun, config, store, request = hubRequest, gh, runTests = defaultRunTests, verifyDesign = defaultVerifyDesign, readToken, git, now = Date.now, chooseApproach = createCrossPlatformApproachChooser({ config }), sharedDeps = sharedDepsFor(config?.root), onVerifySettled = null } = {}) {
   if (!rootRun.mirrorPath || !rootRun.baseCommit) throw new Error('DAG run 缺少控制器 mirror/base 快照，拒绝在 worker 可写仓库执行');
   const rt = createSlotRuntime({ project: rootRun.mirrorPath, gitDir: rootRun.mirrorPath, runId: rootRun.runId, ...(git ? { git } : {}), ...(sharedDeps ? { depsSource: sharedDeps.resolve } : {}) });
   await rt.ensureSlots();
@@ -175,7 +175,7 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
     list: async () => (await request(config, '/v1/state'))?.cards || [],
     resolve: (id, reason) => request(config, `/v1/cards/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: { reason } }),
   };
-  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards });
+  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled });
 }
 
 // 启动接线：发现全部未终结 DAG，逐个恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
@@ -193,7 +193,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
     controllers.set(rootRun.runId, { pending: true });
     const lock = acquireControllerLock({ directory: runStore.directory || directory, runId: rootRun.runId });
     if (!lock.acquired) { controllers.delete(rootRun.runId); return; }
-    try { controllers.set(rootRun.runId, { lock, ctl: await build({ rootRun, config, store: runStore, request, ...rest }) }); }
+    try { controllers.set(rootRun.runId, { lock, ctl: await build({ rootRun, config, store: runStore, request, onVerifySettled: () => { void tickOnce(); }, ...rest }) }); }
     catch (error) { lock.release(); controllers.delete(rootRun.runId); log(`[dag] 恢复控制器失败 ${rootRun.runId}：${msg(error)}`); }
   }
 

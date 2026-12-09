@@ -60,14 +60,16 @@ const msg = error => String(error?.message || error).replace(/[\r\n]+/g, ' ');
 function verificationTail(tail) {
   try {
     if (typeof tail !== 'string') return '[failure output unavailable]';
-    // Sanitize before slicing so the boundary cannot expose half of a credential.
-    return tail.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    // Bound pre-sanitization window at a clean newline far ahead of -2000 so boundary tokens stay whole and huge logs stay O(1).
+    const cut = tail.length > 65536 ? tail.lastIndexOf('\n', tail.length - 32768) : -1;
+    const window = tail.length > 65536 ? tail.slice(cut >= 0 ? cut + 1 : tail.length - 65536) : tail;
+    return window.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
       .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']*/gi, '[URL redacted]')
-      .replace(/\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]+/g, '***')
+      .replace(/\b(?:gh[pousr]_|github_pat_|glpat-|npm_|xox[baprs]-|sk-)[A-Za-z0-9_-]+|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, '***')
       .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
       .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer ***')
-      .replace(/(--[\w-]*(?:token|password|secret|api[_-]?key)[\w-]*(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
-      .replace(/(\b[\w-]*(?:token|password|secret|api[_-]?key)[\w-]*["']?\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+      .replace(/(--[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:=| +))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+      .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
       .slice(-2000);
   } catch { return '[failure output redacted]'; }
 }
@@ -191,7 +193,7 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
 // throttle：内存严重级并发降级（src/mem-throttle.mjs）。缺省取运行目录（dag-runs 的上级）共享实例；
 // 其配置缺省关闭，关闭时 limit 恒为 MAX_SLOTS 且不做任何额外检查，行为与接入前一致。
 const defaultThrottle = store => (store?.directory ? memThrottleFor(path.dirname(store.directory)) : null);
-export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), cards = null } = {}) {
+export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), cards = null, onVerifySettled = null } = {}) {
   const loadRoot = () => store.getRun(rootRunId);
   const verifications = new Map();
   // 本轮并发上限：tick 开头刷新一次；只限制「新开一路 worker」，已在跑的不打断，排队的单保留待办/pending。
@@ -294,17 +296,35 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   };
 
   const tierOf = (root, id, role, n) => nodeTier(root.nodes.find(x => x.id === id) || {}, role, { bump: n.tierBump || 0 });
-  // 换打法留痕：记录本次换打法后该角色将使用的档位。
+  const approachRun = (run, n) => ({
+    ...run,
+    ...(n.tier && !run.tier ? { tier: n.tier } : {}),
+    ...(n.platform && !run.platform ? { platform: n.platform } : {}),
+    ...(n.agent && !run.agent ? { agent: n.agent } : {}),
+  });
+  // 换打法留痕：记录本次换打法后该角色将使用的档位与可选跨平台目标。
   const applyApproach = (root, st, id, approach, generation, role = 'dev') => {
     const n = st.nodes[id];
     n.model = approach.model ?? n.model;
+    if (approach.platform) n.platform = approach.platform;
+    if (approach.agent) n.agent = approach.agent;
     n.tierBump = (n.tierBump || 0) + Math.max(0, Number(approach.tierBump) || 0);
-    st.approachChanges.push({ nodeId: id, generation, reason: approach.reason, model: approach.model ?? null, tier: tierOf(root, id, role, n) });
+    st.approachChanges.push({
+      nodeId: id, generation, reason: approach.reason, model: approach.model ?? null, tier: tierOf(root, id, role, n),
+      ...(approach.platform ? { platform: approach.platform } : {}),
+      ...(approach.agent ? { agent: approach.agent } : {}),
+    });
   };
 
   async function send(root, id, run, n) {
     n.tier = tierOf(root, id, run.role, n);
-    const res = await hub.dispatch({ run, slot: n.slot, worktree: rt.slotPath(n.slot), branch: n.branch, expectedAdvanceId: run.expectedAdvanceId, model: n.model, tier: n.tier, prompt: prompt(root, id, run, n) });
+    const res = await hub.dispatch({
+      run, slot: n.slot, worktree: rt.slotPath(n.slot), branch: n.branch,
+      expectedAdvanceId: run.expectedAdvanceId, model: n.model, tier: n.tier,
+      ...(n.platform ? { platform: n.platform } : {}),
+      ...(n.agent ? { agent: n.agent } : {}),
+      prompt: prompt(root, id, run, n),
+    });
     store.updateRun(run.runId, { hub: { hubRunId: res.hubRunId } });
   }
   async function start(root, st, id, run, slot, { prepare }) {
@@ -356,7 +376,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const attempt = effectiveAttempt(store.listRuns(), run);
     if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason);
     if (attempt >= MAX_ATTEMPTS) {
-      const approach = await chooseApproach({ nodeId: id, run });
+      const approach = await chooseApproach({ nodeId: id, run: approachRun(run, n) });
       if (n.slot != null) await wip.saveWip(rt, { slot: n.slot, nodeId: id, attempt: run.attempt });
       applyApproach(root, st, id, approach, run.generation + 1);
       n.todo = { kind: 'retry', reason: 'change-approach', newSlot };
@@ -406,21 +426,25 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   };
 
   async function advanceVerification(root, st, id) {
-    const n = st.nodes[id]; const verification = n.verification;
+    const n = st.nodes[id]; const verifying = n.verifying;
+    if (!verifying) return;
     let task = verifications.get(id);
     if (!task) {
       const limit = mem?.monitor?.level === 'critical' || mem?.phase === 'degraded' ? 1 : 2;
       if ([...verifications.values()].filter(item => !item.done).length >= limit) return;
-      task = { done: false }; verifications.set(id, task);
+      task = { done: false, notify: false }; verifications.set(id, task);
       // Background work only fills this mailbox; persisted node state has one writer (tick).
       void (async () => {
-        try { task.result = await publisher.verify({ nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, base: n.prepareBase, commit: verification.commit }); }
+        try { task.result = await publisher.verify({ nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, base: n.prepareBase, commit: verifying.commit }); }
         catch (error) { task.failed = true; task.error = error; }
-        finally { task.done = true; }
+        finally {
+          task.done = true;
+          if (task.notify) { try { onVerifySettled?.({ rootRunId: root.runId, nodeId: id }); } catch { /* 唤醒回调失败由轮询兜底 */ } }
+        }
       })();
     }
     await Promise.resolve();
-    if (!task.done) return;
+    if (!task.done) { task.notify = true; return; }
     if (task.failed) { verifications.delete(id); throw task.error ?? new Error('验证设施失败（未提供错误信息）'); }
     const ver = task.result;
     applyVerification(root, id, n, ver);
@@ -428,20 +452,21 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'verify-changed-slot';
       await releaseNodeSlot(root, st, id);
     } else if (!ver.ok) {
-      await failure(root, st, id, store.getRun(verification.runId), 'verify-failed');
+      await failure(root, st, id, (verifying.runId && store.getRun(verifying.runId)) || latest(root, id, 'dev'), 'verify-failed');
       delete n.rebasedTo;
     } else {
-      n.state = 'review'; n.todo = verification.after === 'merge' ? null : { kind: 'review' };
-      if (verification.after === 'merge') delete n.rebasedTo;
+      n.state = 'review'; n.todo = verifying.after === 'merge' ? null : { kind: 'review' };
+      if (verifying.after === 'merge') delete n.rebasedTo;
     }
-    delete n.verification; verifications.delete(id);
-    if (ver.ok && !ver.slotStateChanged && verification.after === 'merge') return onDone(root, st, id, latest(root, id, 'review'));
+    delete n.verifying; verifications.delete(id);
+    if (ver.ok && !ver.slotStateChanged && verifying.after === 'merge') return onDone(root, st, id, latest(root, id, 'review'));
   }
 
+  // 保持 n.state 为既有枚举（dev/review），避免未改前端/移动端把未知 state 渲染为「未知状态」；靠持久化 n.verifying 标记与重启恢复。
   async function verifyNode(root, st, id, run, after = 'review') {
     const n = st.nodes[id];
-    n.state = 'verifying'; n.todo = null;
-    n.verification = { runId: run.runId, commit: n.commit, after };
+    n.todo = null;
+    n.verifying = { runId: run.runId, commit: n.commit, after, startedAt: now() };
     persist(root, st);
     return advanceVerification(root, st, id);
   }
@@ -675,7 +700,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   async function advanceNode(root, st, id, replayed = false) {
     const n = st.nodes[id];
-    if (n.state === 'verifying') return advanceVerification(root, st, id);
+    if (n.verifying) return advanceVerification(root, st, id);
     if (!['dev', 'review'].includes(n.state) || n.todo) return;
     const run = latest(root, id, n.state); if (!run) return;
     if (run.status === 'queued' || run.status === 'claimed') {
@@ -811,7 +836,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (todo.kind === 'revive') {
       const prev = latest(root, id, role);
       if (todo.reason === 'change-approach') {
-        const approach = await chooseApproach({ nodeId: id, run: prev });
+        const approach = await chooseApproach({ nodeId: id, run: approachRun(prev, n) });
         applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(store.listRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role);
       }
       await reattempt(root, st, id, role, todo.reason, true); return;
@@ -888,7 +913,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         store.cancel(run.runId, { reason: 'dag-cancel' });
       }
       const live = ['dev', 'review'].map(role => latest(root, id, role)).filter(r => r && !isTerminal(r.status));
-      if (!live.length && await releaseNodeSlot(root, st, id)) n.state = n.state === 'accepted' ? 'accepted' : 'cancelled';
+      if (!live.length && await releaseNodeSlot(root, st, id)) {
+        delete n.verifying; verifications.delete(id);
+        n.state = n.state === 'accepted' ? 'accepted' : 'cancelled';
+      }
     }
     const left = instanceRuns(root).some(r => r.runId !== root.runId && r.slot != null && !isTerminal(r.status));
     if (!left && Object.values(st.nodes).every(n => n.slot == null)) store.finishRoot(root.runId, 'cancelled');

@@ -102,7 +102,8 @@ test('同节点失败重派保留槽位与改动（不触发 release）', async 
 
 // ---- #54 重启恢复回归：控制器进程重建后只靠 run.json 恢复 ----
 import { createController } from '../src/dag-controller.mjs';
-const restart = s => createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher, now: () => s.clock.t });
+import { buildDagProgressView } from '../src/overview-progress.mjs';
+const restart = (s, extra = {}) => createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher, now: () => s.clock.t, ...extra });
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
@@ -120,7 +121,10 @@ test('slow verifies are bounded to two while reviewed nodes merge and ready node
     await turn();
     assert.equal(finished, true, 'tick and heartbeat must not wait for verify');
     assert.deepEqual(started, ['slow', 'second']);
-    assert.equal(s.ctl.snapshot().nodes.queued.state, 'verifying');
+    assert.equal(s.ctl.snapshot().nodes.queued.state, 'dev');
+    assert.ok(s.ctl.snapshot().nodes.queued.verifying?.commit, 'queued verification persists verifying metadata');
+    const view = buildDagProgressView(s.store.getRun(s.root.runId));
+    assert.ok(view.nodes.every(node => node.status.kind !== 'unknown' && node.status.label !== '未知状态'), 'verifying nodes must not regress console/mobile view to unknown state');
     assert.equal(s.ctl.snapshot().nodes.fast.state, 'accepted');
     assert.ok(s.hub.last('next'), 'newly ready node dispatches in the same tick');
     await s.ctl.tick();
@@ -167,7 +171,9 @@ test('persisted verifying state recovers the exact SHA without republishing or r
   try {
     await turn();
     const saved = s.store.getRun(s.root.runId).publish.nodes.a;
-    assert.equal(saved.state, 'verifying');
+    assert.equal(saved.state, 'dev');
+    assert.equal(saved.verifying?.commit, saved.commit);
+    assert.equal(typeof saved.verifying?.startedAt, 'number');
     let input;
     s.publisher.verify = async ctx => { input = ctx; return { ok: true, tests: { exitCode: 0 } }; };
     const ctl = restart(s); await ctl.tick();
@@ -204,6 +210,7 @@ test('cancel does not release a slot while its asynchronous verifier is using it
     assert.notEqual(s.ctl.snapshot().status, 'cancelled');
     release({ ok: true }); await turn(); await s.ctl.tick();
     assert.equal(s.ctl.snapshot().status, 'cancelled');
+    assert.equal(s.ctl.snapshot().nodes.a.verifying, undefined);
     assert.equal(s.hub.last('a', 'review'), undefined, 'late completion cannot dispatch a reviewer');
   } finally { release?.({ ok: true }); await tick; }
 });
@@ -217,7 +224,8 @@ test('async infrastructure errors recover verification on the same attempt witho
   reject(new Error('verifier process unavailable')); await tick; await turn();
   await s.ctl.tick();
   assert.match(s.ctl.snapshot().nodes.a.lastError, /verifier process unavailable/);
-  assert.equal(s.ctl.snapshot().nodes.a.state, 'verifying');
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+  assert.ok(s.ctl.snapshot().nodes.a.verifying);
   assert.equal(s.runOf('a').failures, 0);
   s.publisher.verify = async () => ({ ok: true });
   await s.ctl.tick();
@@ -250,12 +258,46 @@ test('verification rejected without an Error recovers on the same attempt', asyn
   const s = setup([mkNode('a')]);
   s.publisher.verify = async () => { throw undefined; };
   await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
-  assert.equal(s.ctl.snapshot().nodes.a.state, 'verifying');
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+  assert.ok(s.ctl.snapshot().nodes.a.verifying);
   s.publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 } });
   await s.ctl.tick();
   assert.ok(s.hub.last('a', 'review'), 'failed mailbox must be cleared so verification can restart');
+  assert.equal(s.ctl.snapshot().nodes.a.verifying, undefined);
   assert.equal(s.runOf('a').attempt, 1);
   assert.equal(s.publisher.calls.filter(call => call[0] === 'commitPr').length, 1);
+});
+
+test('onVerifySettled fires when background verification finishes after tick returns', async () => {
+  const s = setup([mkNode('a')]);
+  const settled = [];
+  const ctl = restart(s, { onVerifySettled: info => settled.push(info) });
+  await ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  let release;
+  s.publisher.verify = () => new Promise(resolve => { release = resolve; });
+  await ctl.tick();
+  assert.equal(settled.length, 0);
+  release({ ok: true, tests: { exitCode: 0 } });
+  await turn();
+  assert.deepEqual(settled, [{ rootRunId: s.root.runId, nodeId: 'a' }]);
+  await ctl.tick();
+  assert.ok(s.hub.last('a', 'review'));
+});
+
+test('chooseApproach receives active tier/platform and persists cross-platform target on escalation', async () => {
+  const seen = [];
+  const s = setup([mkNode('a')], {
+    chooseApproach: async ({ run }) => {
+      seen.push({ tier: run.tier, platform: run.platform || null });
+      return { reason: 'auto-escalate-after-3-attempts: primary -> fallback', tierBump: 1, platform: 'fallback', agent: 'fallback-tier-standard', model: 'fallback-standard' };
+    },
+  });
+  await s.ctl.tick();
+  for (let i = 0; i < 3; i++) { s.claimAll(); s.receipt('a', 'dev', 'failed'); await s.ctl.tick(); }
+  assert.deepEqual(seen, [{ tier: 'light', platform: null }]);
+  assert.equal(s.ctl.snapshot().approachChanges[0].platform, 'fallback');
+  assert.equal(s.hub.last('a', 'dev').platform, 'fallback');
+  assert.equal(s.hub.last('a', 'dev').model, 'fallback-standard');
 });
 
 test('unknown 后控制器重启：仍隔离并换槽恢复，旧晚到回执不覆盖 successor', async () => {

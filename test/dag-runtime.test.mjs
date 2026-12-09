@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, wri
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
+import { createController } from '../src/dag-controller.mjs';
 import { createBlockedEvidence, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, startDagControllers, MIN_POLL_MS } from '../src/dag-runtime.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ensureMirror } from '../src/dag-mirror.mjs';
@@ -196,8 +197,34 @@ test('runtime heartbeat refreshes while publisher verification is still in fligh
     utimesSync(lock, new Date(1000), new Date(1000));
     await mgr.tickOnce();
     assert.ok(statSync(lock).mtimeMs > 1000);
-    assert.equal(s.ctl.snapshot().nodes.a.state, 'verifying');
+    assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+    assert.ok(s.ctl.snapshot().nodes.a.verifying);
   } finally { release?.({ ok: true }); await tick; mgr.stop(); }
+});
+
+test('startDagControllers wakes tickOnce automatically when async verification settles', async () => {
+  const s = setup([mkNode('a')]);
+  let release;
+  s.publisher.verify = () => new Promise(resolve => { release = resolve; });
+  const mgr = startDagControllers({
+    config: { root: s.directory }, store: s.store, request: async () => ({}),
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+    build: async ({ onVerifySettled }) => createController({
+      store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip,
+      publisher: s.publisher, now: () => s.clock.t, onVerifySettled,
+    }),
+  });
+  try {
+    await mgr.tickOnce();
+    s.claimAll(); s.receipt('a', 'dev', 'done');
+    await mgr.tickOnce();
+    assert.ok(s.store.getRun(s.root.runId).publish.nodes.a.verifying);
+    assert.equal(s.hub.last('a', 'review'), undefined);
+    release({ ok: true, tests: { exitCode: 0 } });
+    for (let i = 0; i < 50 && !s.hub.last('a', 'review'); i++) await new Promise(resolve => setImmediate(resolve));
+    assert.ok(s.hub.last('a', 'review'), 'verify settlement must wake tickOnce without waiting for poll timer');
+    assert.equal(s.store.getRun(s.root.runId).publish.nodes.a.verifying, undefined);
+  } finally { release?.({ ok: true }); mgr.stop(); }
 });
 
 test('overlapping tickOnce calls coalesce into a trailing run, including calls during that rerun', async t => {
@@ -357,8 +384,9 @@ test('createDagRuntime：真实 publisher 使用控制器 mirror，不受 worker
   const slotDir = path.join(mirror.mirrorPath, '.worktrees', `dag-${root.runId}-slot-1`);
   mkdirSync(path.join(slotDir, 'src'), { recursive: true }); writeFileSync(path.join(slotDir, 'src', 'a.mjs'), 'export const a = 1;\n');
   await ctl.tick();
-  assert.equal(ctl.snapshot().nodes.a.state, 'verifying');
-  for (let i = 0; i < 200 && ctl.snapshot().nodes.a.state === 'verifying'; i++) {
+  assert.equal(ctl.snapshot().nodes.a.state, 'dev');
+  assert.ok(ctl.snapshot().nodes.a.verifying);
+  for (let i = 0; i < 200 && ctl.snapshot().nodes.a.verifying; i++) {
     await new Promise(resolve => setTimeout(resolve, 10));
     await ctl.tick();
   }
