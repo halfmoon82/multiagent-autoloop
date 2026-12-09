@@ -33,6 +33,7 @@ function completedUsageEvents(file) {
     try { event = JSON.parse(line); } catch { continue; }
     if (event?.type === 'thread.started' && typeof event.thread_id === 'string') threadId = event.thread_id;
     else if (event?.type === 'turn.completed') events.push({ threadId, usage: event.usage });
+    else if (event?.type === 'turn.failed' || (event?.finished === true && event.error)) events.push({ providerResult: true, evidence: null });
     else if (event?.type === 'assistant') claude.observe(event);
     else if (event?.type === 'result') {
       events.push({ evidence: event.billingUsage || nativeClaudeBillingUsage(event, claude), identity: event.session || event.uuid || null, providerResult: true });
@@ -131,13 +132,11 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
     let files = [];
     try { files = readdirSync(dir).filter(name => /^stdout-\d+\.log$/.test(name)).sort(); }
     catch { events.push({ mode: 'unknown' }); continue; }
-    let attemptEvents = 0;
     for (const name of files) {
       const found = completedUsageEvents(path.join(dir, name));
-      attemptEvents += found.length;
-      events.push(...found.map(event => ({ ...event, mode })));
+      events.push(...(found.length ? found.map(event => ({ ...event, mode })) : [{ mode: 'unknown' }]));
     }
-    if (!attemptEvents) events.push({ mode: 'unknown' });
+    if (!files.length) events.push({ mode: 'unknown' });
   }
   for (const event of events) {
     if (event.mode === 'subscription') continue;

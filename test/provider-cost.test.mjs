@@ -104,6 +104,27 @@ test('原生 Claude 探针核对完整模型分账，续接累计无法分解时
   assert.equal(probeCodexRun({ root, runId: 106 }), null);
 });
 
+test('付费业务轮成功但修复轮用量不完整时，不把部分金额当成整轮估算', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'cost-incomplete-repair-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const event = { type: 'result', session: 'business-request', billingUsage: promptBillingUsage({ use: 'codex',
+    response: { _meta: { quota: { model_usage: [{ model: 'gpt-6.2-sol', token_count: codexCount }] } } } }) };
+  const failures = ['', JSON.stringify({ finished: true, error: 'worker console session timed out' }),
+    JSON.stringify({ type: 'turn.failed', error: { message: 'timeout' } })];
+  for (const [index, failure] of failures.entries()) {
+    const id = 120 + index;
+    const dir = path.join(root, 'worker', 'runs', `${id}-1`); mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
+    writeFileSync(path.join(dir, 'stdout-1.log'), JSON.stringify(event));
+    writeFileSync(path.join(dir, 'stdout-2.log'), failure);
+    assert.equal(probeCodexRun({ root, runId: id }), null, `unaccounted repair ${index}`);
+  }
+  const dir = path.join(root, 'worker', 'runs', '123-1'); mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir, 'stdout-1.log'), [JSON.stringify(event), failures[2]].join('\n'));
+  assert.equal(probeCodexRun({ root, runId: 123 }), null, 'failed turn in the same stdout also invalidates partial evidence');
+});
+
 test('同一 Codex 线程换模型后，旧轮次按自己的 turn_context 计价', t => {
   const root = mkdtempSync(path.join(tmpdir(), 'cost-model-rotation-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

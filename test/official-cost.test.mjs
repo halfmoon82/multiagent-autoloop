@@ -101,7 +101,6 @@ test('probeCodexRun resolves each attempt thread model and sums only completed p
   ].join('\n'));
   writeFileSync(path.join(runs, '51-2', 'stdout-1.log'), [
     JSON.stringify({ type: 'thread.started', thread_id: threadB }),
-    JSON.stringify({ type: 'turn.failed', error: { message: 'retry' } }),
     JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }),
   ].join('\n'));
   const sessionDir = path.join(home, '.codex', 'sessions', '2026', '12', '04');
