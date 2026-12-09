@@ -1,0 +1,259 @@
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { withStateLockAsync, readDetours } from './detour.mjs';
+import { defaultGit, parseStatusEntries } from './git-safe.mjs';
+import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
+import { resolveExecutable } from './platform-probe.mjs';
+import { buildOptReport, buildOptStageEvent, isOptModelDetoured, nextOptStage, optKey, optPlatformId, optStageEventType, redactOptText, selectOptChainRoster, validateOptRequest } from './opt-chain.mjs';
+
+export const OPT_STATE_FILE = 'opt-chain-state.json';
+const MAX_ATTEMPTS = 3;
+const STATE_LIMIT = 200;
+const STAGE_TIMEOUT_MS = 30 * 60_000;
+function readJson(file, fallback) {
+  if (!existsSync(file)) return fallback;
+  try { return JSON.parse(readFileSync(file, 'utf8')); }
+  catch { throw new Error(`opt-chain 状态无法读取：${path.basename(file)}`); }
+}
+function atomic(file, value) {
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try { writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flag: 'wx' }); chmodSync(tmp, 0o600); renameSync(tmp, file); }
+  finally { if (existsSync(tmp)) unlinkSync(tmp); }
+}
+function readState(root) {
+  const state = readJson(path.join(root, OPT_STATE_FILE), { chains: {} });
+  if (!state?.chains || typeof state.chains !== 'object' || Array.isArray(state.chains)) throw new Error('opt-chain 状态格式无效');
+  return state;
+}
+
+export async function snapshotOptWorkspace(project, { git = defaultGit } = {}) {
+  const head = await git(project, ['rev-parse', 'HEAD']);
+  const status = await git(project, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  const diff = await git(project, ['diff', '--binary', 'HEAD', '--']);
+  const hash = createHash('sha256').update(head).update(status).update(diff);
+  for (const entry of parseStatusEntries(status)) {
+    if (entry.deleted) continue;
+    const file = path.join(project, entry.file);
+    const stat = lstatSync(file);
+    if (stat.isSymbolicLink()) hash.update(readlinkSync(file));
+    else if (stat.isFile()) {
+      if (stat.size > 16 * 1024 * 1024) throw new Error('只读核验无法为超大脏文件建立基线');
+      hash.update(readFileSync(file));
+    }
+  }
+  return hash.digest('hex');
+}
+
+export async function readOptEnvironment(root) {
+  const { discoverPlatforms } = await import('./platform-models.mjs');
+  const { probePlatform } = await import('./platform-probe.mjs');
+  const raw = readJson(path.join(root, 'rules.json'), {});
+  const settings = readJson(path.join(root, 'platform-models.json'), {});
+  const policy = readJson(path.join(root, 'detour-policy.json'), {});
+  if (!settings.roles) settings.roles = policy.defaults || {};
+  const preferred = [...new Set([settings.sessions?.design?.platform, ...Object.values(settings.roles || {}).flatMap(pair => [pair.primary, pair.fallback])].filter(Boolean).map(optPlatformId))];
+  const platforms = discoverPlatforms(raw, { catalog: {}, preferred, probe: () => ({}), includeAntigravity: false });
+  await Promise.all(platforms.map(async p => {
+    const capability = await probePlatform(raw.agents[p.id]);
+    const { verdictOf } = await import('./platform-probe.mjs');
+    p.verdict = verdictOf(raw.agents[p.id], capability);
+    p.availability = p.verdict === 'broken' ? 'unavailable' : 'unknown';
+  }));
+  // Only installed receivers are selectable; a newly discovered platform needs the normal save/migration path.
+  return { platforms: platforms.filter(p => raw.rules?.some(rule => rule.when?.types?.includes(optStageEventType(p.id)))), settings, detours: readDetours({ root }), agents: raw.agents };
+}
+
+export function createOptChainSweeper({ root, readEnvironment = () => readOptEnvironment(root), postEvent, readEvent, wake,
+  snapshot = snapshotOptWorkspace, now = Date.now, stageTimeoutMs = STAGE_TIMEOUT_MS } = {}) {
+  if (!path.isAbsolute(root || '') || ![postEvent, readEvent, wake].every(fn => typeof fn === 'function')) throw new Error('opt-chain 需要运行目录和 Hub/会话接口');
+  const directory = path.join(root, 'opt-chains');
+  const save = state => atomic(path.join(root, OPT_STATE_FILE), state);
+  const evidence = chain => atomic(chain.evidencePath, { id: chain.id, project: chain.project, request: chain.request, roster: chain.roster, status: chain.status, evidence: chain.evidence, failures: chain.failures || [], error: chain.error });
+  const locked = fn => {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    chmodSync(directory, 0o700);
+    return withStateLockAsync({ root: directory }, fn, { staleMs: 15 * 60_000 });
+  };
+  function terminal(chain, error = null) {
+    chain.status = error ? 'failed' : 'done';
+    chain.error = error ? redactOptText(error, 1000) : null;
+  }
+  async function report(state, chain, result) {
+    if (chain.reported) return;
+    evidence(chain); save(state);
+    try {
+      await wake(chain.session, buildOptReport(chain));
+      chain.reported = true; chain.reportedAt = now(); delete chain.wakeError;
+      save(state); result.reported.push(chain.id);
+    } catch (error) { chain.wakeError = redactOptText(error.message, 500); save(state); result.errors.push(chain.wakeError); }
+  }
+  async function deliver(state, chain, result) {
+    if (chain.status !== 'active' || chain.eventNo) return;
+    try {
+      // Recheck active detours and installed routing before every dispatch, without silently changing the pinned roster.
+      const environment = await readEnvironment();
+      const chosen = chain.roster.stages[chain.stage];
+      const platform = environment.platforms.find(p => p.id === chosen.id);
+      const configured = environment.settings?.enabled && environment.settings.platforms?.[chosen.id];
+      const models = configured ? [configured.heavy, configured.standard] : [platform?.defaultModel || null];
+      const available = selectOptChainRoster({ ...environment, settings: { enabled: false }, platforms: platform ? [{ ...platform, defaultModel: chosen.model }] : [] });
+      if (available.mode === 'unavailable' || !models.includes(chosen.model)) throw new Error(`平台 ${chosen.name} 当前不可用或模型已变更，请重新核验编排阵容`);
+      if (await snapshot(chain.project) !== chain.baseline) { terminal(chain, '只读护栏：目标工作区相对登记基线发生改动，停止后续派发'); return; }
+      evidence(chain);
+      const event = buildOptStageEvent(chain);
+      chain.eventId = event.id; save(state);
+      const posted = await postEvent(event);
+      if (!Number.isSafeInteger(posted?.event) || posted.event <= 0) throw new Error('Hub 投递未返回有效事件编号');
+      chain.eventNo = posted.event; chain.dispatchedAt = now(); chain.deliveryFailures = 0;
+      delete chain.error; save(state); result.dispatched.push(chain.id);
+    } catch (error) {
+      chain.deliveryFailures = (chain.deliveryFailures || 0) + 1;
+      chain.error = redactOptText(error.message, 1000);
+      if (chain.deliveryFailures >= MAX_ATTEMPTS) terminal(chain, `Hub 派发连续失败：${chain.error}`);
+      save(state); result.errors.push(chain.error);
+    }
+  }
+  function failStage(chain, reason) {
+    chain.failures ||= [];
+    chain.failures.push({ stage: chain.stage, round: chain.round, attempt: chain.attempt, reason: redactOptText(reason, 500) });
+    if (chain.attempt >= MAX_ATTEMPTS) terminal(chain, `单棒异常重试达到上限：${reason}`);
+    else { chain.attempt++; chain.eventNo = null; chain.eventId = null; chain.readFailures = 0; chain.deliveryFailures = 0; }
+  }
+  async function register({ session, project, request }) {
+    if (typeof session !== 'string' || !session || session.length > 200 || !path.isAbsolute(project || '')) throw new Error('opt-chain 缺少原设计会话或目标工作区');
+    request = validateOptRequest(request);
+    return locked(async () => {
+      const state = readState(root);
+      const id = `opt-${optKey(JSON.stringify([session, project, request]))}`;
+      const result = { dispatched: [], reported: [], errors: [] };
+      if (state.chains[id]) return structuredClone(state.chains[id]);
+      const entries = Object.values(state.chains);
+      if (entries.length >= STATE_LIMIT) {
+        const oldest = entries.filter(c => c.reported).sort((a, b) => a.createdAt - b.createdAt)[0];
+        if (!oldest) throw new Error('opt-chain 在途状态达到 200 条上限，请先处理已有编排');
+        delete state.chains[oldest.id];
+      }
+      const chain = { id, session, project, request, stage: 'explore', round: 1, attempt: 1, status: 'active', createdAt: now(), evidence: [], evidencePath: path.join(directory, `${id}.json`) };
+      state.chains[id] = chain;
+      try {
+        chain.roster = selectOptChainRoster(await readEnvironment());
+        if (chain.roster.mode === 'unavailable') terminal(chain, chain.roster.note);
+        else chain.baseline = await snapshot(project);
+      } catch (error) {
+        chain.roster ||= selectOptChainRoster(); terminal(chain, error.message);
+      }
+      save(state);
+      await deliver(state, chain, result);
+      if (chain.status !== 'active') await report(state, chain, result);
+      save(state);
+      return structuredClone(chain);
+    });
+  }
+  async function sweep() {
+    return locked(async () => {
+      const state = readState(root);
+      const result = { dispatched: [], reported: [], errors: [] };
+      const started = now();
+      for (const chain of Object.values(state.chains).sort((a, b) => (a.checkedAt || 0) - (b.checkedAt || 0))) {
+        if (now() - started > 20_000) break;
+        if (chain.reported) continue;
+        chain.checkedAt = now();
+        if (chain.status === 'active' && chain.eventNo) {
+          try {
+            const payload = await readEvent(chain.eventNo);
+            const runs = payload?.runs || [];
+            if (runs.length > 1) throw new Error('优化事件存在多个接收者，拒绝采信混合结果');
+            const run = runs[0];
+            if (await snapshot(chain.project) !== chain.baseline) terminal(chain, '只读护栏：目标工作区出现新增或变化的脏改动；保留已得证据并停止编排');
+            else if (run?.state === 'done' && run.summary?.trim()) {
+              const p = chain.roster.stages[chain.stage];
+              const summary = redactOptText(run.summary);
+              let next;
+              try { next = nextOptStage({ ...chain, summary, mode: chain.roster.mode }); }
+              catch (error) { failStage(chain, error.message); }
+              if (next !== undefined) {
+                chain.evidence.push({ stage: chain.stage, round: chain.round, platform: p.id, name: p.name, model: p.model, summary, run: run.run ?? null });
+                if (next) Object.assign(chain, next, { attempt: 1, eventNo: null, eventId: null, deliveryFailures: 0 });
+                else terminal(chain);
+              }
+            } else if (run && ['failed', 'error', 'cancelled', 'canceled', 'nothing', 'timeout', 'done'].includes(run.state)) failStage(chain, run.error || run.summary || '未返回可核验结论');
+            else if (now() - chain.dispatchedAt >= stageTimeoutMs) terminal(chain, '单棒等待超过上限；未完成的执行不再重派，保留已有证据');
+            chain.readFailures = 0;
+          } catch (error) {
+            chain.readFailures = (chain.readFailures || 0) + 1;
+            chain.error = redactOptText(error.message, 1000); result.errors.push(chain.error);
+            if (chain.readFailures >= MAX_ATTEMPTS) terminal(chain, `单棒读取或核验连续失败：${chain.error}`);
+          }
+          save(state);
+        }
+        await deliver(state, chain, result);
+        if (chain.status !== 'active') await report(state, chain, result);
+        save(state);
+      }
+      return result;
+    });
+  }
+  return { register, sweep };
+}
+
+export async function resolveOptStageLaunch({ root, platform, model }) {
+  const raw = readJson(path.join(root, 'rules.json'), {});
+  const original = raw.agents?.[platform];
+  if (!original || !['codex', 'claude', 'acp', 'console-acp'].includes(original.use)) throw new Error('优化核验平台未登记');
+  if (isOptModelDetoured(platform, model, readDetours({ root }), raw.agents)) throw new Error('优化核验平台当前处于频限绕行');
+  const agent = { ...original, access: 'edit' };
+  if (Array.isArray(agent.command)) {
+    const executable = resolveExecutable(agent.command[0]);
+    if (!executable) throw new Error('优化平台启动程序无法解析');
+    agent.command = [executable.path, ...agent.command.slice(1)];
+  } else {
+    const executable = resolveExecutable(agent.program || agent.use);
+    if (!executable) throw new Error('优化平台启动程序无法解析');
+    agent.program = executable.path;
+  }
+  return resolveSessionExecution({ root }, platform, agent, { model: model || defaultModelOf(original) });
+}
+
+// Command rules supply context via AGENT_AUTOLOOP_CONTEXT; event text cannot override the persisted scope.
+export async function runOptChainStage({ root, platform, events, manager, resolveLaunch = resolveOptStageLaunch, signal, timeoutMs = 10 * 60_000 } = {}) {
+  const matches = (events || []).filter(event => event.type === optStageEventType(platform));
+  if (matches.length !== 1) throw new Error('优化平台棒次事件缺失或混合');
+  const event = matches[0];
+  const detail = typeof event.detail === 'string' ? JSON.parse(event.detail) : event.detail;
+  const chain = readState(root).chains[detail?.chainId];
+  if (!chain || chain.status !== 'active' || chain.reported || detail.platform !== platform || chain.roster.stages[chain.stage]?.id !== platform) throw new Error('优化平台或链状态不符');
+  const expected = buildOptStageEvent(chain);
+  if (event.id !== expected.id || event.detail !== expected.detail || chain.eventId !== expected.id) throw new Error('优化事件已过期或与登记合同不符');
+  const launch = await resolveLaunch({ root, platform, model: detail.model });
+  let owned = false;
+  let sessionId;
+  if (!manager) {
+    const { SchedulingSessionManager } = await import('./scheduling-session.mjs');
+    manager = new SchedulingSessionManager({ cwd: chain.project, archiveRoot: root, hubScheduling: false, reviewDispatch: false, optChain: false, backgroundWorker: true });
+    owned = true;
+  }
+  try {
+    const session = await manager.start({ kind: 'design', project: realpathSync(chain.project), planApproved: false, prompt: detail.prompt,
+      workerLaunch: { ...launch, readOnly: true, fullAccess: { enabled: false } }, workerSignal: signal });
+    sessionId = session.id;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      signal?.throwIfAborted();
+      if (Date.now() >= deadline) throw new Error('优化只读核验超时');
+      const view = manager.list().find(s => s.id === session.id);
+      if (!view || ['error', 'closed', 'closing'].includes(view.status)) throw new Error(view?.error || '优化核验会话提前结束');
+      if (view.status === 'idle') {
+        if (view.stopReason && view.stopReason !== 'end_turn') throw new Error('优化核验未正常完成');
+        const reply = view.messages?.filter(m => m.role === 'agent').at(-1)?.text;
+        if (!reply?.trim()) throw new Error('优化核验没有返回结论');
+        return redactOptText(reply);
+      }
+      await delay(100, undefined, { signal });
+    }
+  } finally {
+    try { if (sessionId && typeof manager.close === 'function') await manager.close(sessionId); }
+    finally { if (owned) manager.dispose(); }
+  }
+}

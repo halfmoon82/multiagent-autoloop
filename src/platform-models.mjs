@@ -18,6 +18,7 @@ import { effectivePolicy } from './detour-policy.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { consoleAcpPluginPath, workerPluginSource, hubAcpPluginPath, hubWorkerPluginSource } from './console-acp-plugin.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
+import { buildOptChainWiring } from './opt-chain-wiring.mjs';
 
 export class PlatformModelsError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 
@@ -613,7 +614,14 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       }
       const policyDoc = readPolicyDoc(config);
       const coordPairs = Object.values(policyDoc.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
-      const next = buildRules(nextRaw, settings, { dagProjects, coordPairs, roleOverrides: policyDoc.projects });
+      const installed = readJson(path.join(config.root, 'config.json'));
+      const source = installed?.source?.name || raw.rules.find(rule => rule.when?.types?.includes('scheduling.message'))?.when?.source
+        || (Object.keys(raw.sources || {}).length === 1 ? Object.keys(raw.sources)[0] : null);
+      const worker = installed?.worker?.name || Object.values(nextRaw.agents).find(agent => agent.worker && SESSION_USES.has(agent.use))?.worker;
+      const generated = buildRules(nextRaw, settings, { dagProjects, coordPairs, roleOverrides: policyDoc.projects });
+      const next = source && worker && raw.sources?.[source] ? buildOptChainWiring(generated, {
+        root: config.root, source, worker, platforms: platforms.filter(p => nextRaw.agents[p.id]),
+      }) : generated;
       const at = now();
       const detours = readDetours(config);
       const detoursBefore = JSON.parse(JSON.stringify(detours));

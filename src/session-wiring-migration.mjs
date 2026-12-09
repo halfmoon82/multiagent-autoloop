@@ -5,7 +5,8 @@ import net from 'node:net';
 import path from 'node:path';
 import { withStateLockAsync, readDetours } from './detour.mjs';
 import { defaultCheck } from './rules.mjs';
-import { buildRules } from './platform-models.mjs';
+import { buildRules, discoverPlatforms } from './platform-models.mjs';
+import { buildOptChainWiring } from './opt-chain-wiring.mjs';
 import { coordAgentId, sourceAgentId } from './session-execution.mjs';
 import { discoverGitProjects, resolveProjectWorkspace } from './projects.mjs';
 import { dagEventType } from './dag-runtime.mjs';
@@ -20,7 +21,7 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
 const consumes = (rule, source, type) => rule.when?.source === source && rule.when.types?.some(pattern => pattern === '*' || pattern === type || (pattern.endsWith('.*') && type.startsWith(pattern.slice(0, -1))));
 
-export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0.0.1:50761', raw = read(path.join(root, 'rules.json')), config = read(path.join(root, 'config.json')), settings = null, projects, env = process.env } = {}) {
+export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0.0.1:50761', raw = read(path.join(root, 'rules.json')), config = read(path.join(root, 'config.json')), settings = null, projects, optPlatforms, env = process.env } = {}) {
   if (!path.isAbsolute(root || '') || !path.isAbsolute(consoleDir || '') || !['console-acp-worker.mjs', 'hub-acp-worker.mjs'].every(file => existsSync(path.join(consoleDir, 'scripts', file)))) throw new Error('root and consoleDir must identify an installed console');
   const source = config.source?.name;
   if (!source || !config.source?.key || !raw.sources?.[source] || !config.worker?.name) throw new Error('事件来源或 worker 未登记');
@@ -98,7 +99,11 @@ export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0
   const policyFile = path.join(root, 'detour-policy.json');
   const policy = existsSync(policyFile) ? read(policyFile) : {};
   const projectCoordPairs = Object.values(policy.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
-  const rules = buildRules(next, settings, { dagProjects: known, coordPairs: projectCoordPairs, roleOverrides: policy.projects });
+  const rules = buildOptChainWiring(buildRules(next, settings, { dagProjects: known, coordPairs: projectCoordPairs, roleOverrides: policy.projects }), {
+    root, consoleDir, source, worker: config.worker.name,
+    platforms: optPlatforms || discoverPlatforms(next, { catalog: {}, includeAntigravity: false, env,
+      preferred: Object.values(settings.roles).flatMap(pair => [pair.primary, pair.fallback]) }),
+  });
   for (const baseType of eventProjects.keys()) {
     const role = baseType.endsWith('.review') ? 'review' : 'dev';
     const types = [baseType, ...(settings.enabled ? (role === 'review' ? ['standard', 'heavy'] : ['light', 'standard', 'heavy']).map(tier => dagEventType(eventProjects.get(baseType), `${role}.${tier}`)) : [])];

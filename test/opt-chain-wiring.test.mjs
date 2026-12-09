@@ -1,0 +1,107 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { buildOptChainWiring } from '../src/opt-chain-wiring.mjs';
+import { optStageEventType } from '../src/opt-chain.mjs';
+import { applyPlatformModels } from '../src/platform-models.mjs';
+import { planSessionWiring } from '../src/session-wiring-migration.mjs';
+import { createRuntimeOptChain } from '../scripts/opt-chain-sweep.mjs';
+
+const consoleDir = fileURLToPath(new URL('..', import.meta.url));
+function fixture(t) {
+  const root = mkdtempSync(path.resolve('.opt-wiring-中文 space-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const raw = { sources: { local: {} }, agents: { custom: { use: 'codex', worker: 'local-worker', model: 'gpt-large', access: 'edit' } }, rules: [] };
+  const pair = { primary: 'custom', fallback: 'custom' };
+  const settings = { enabled: false, platforms: {}, roles: { dev: pair, review: pair, coord: pair }, sessions: { coord: { tier: 'standard' }, design: { platform: 'custom', tier: 'standard' }, normal: { platform: 'custom', tier: 'standard' } } };
+  const config = { source: { name: 'local', key: 'test-source' }, worker: { name: 'local-worker' }, url: 'http://127.0.0.1:1', owner: 'test-owner', projectRoots: [consoleDir] };
+  for (const [name, data] of Object.entries({ 'rules.json': raw, 'config.json': config, 'platform-models.json': settings })) writeFileSync(path.join(root, name), JSON.stringify(data));
+  const platforms = [{ id: 'custom', use: 'codex', defaultModel: 'gpt-large', verdict: 'verified' }];
+  return { root, raw, settings, config, platforms, options: { root, source: 'local', worker: 'local-worker', consoleDir, platforms, settings } };
+}
+
+test('wiring is idempotent, uses current absolute node/script/root argv, read-only isolated stages and custom IDs', t => {
+  const f = fixture(t);
+  const wired = buildOptChainWiring(f.raw, f.options);
+  assert.deepEqual(buildOptChainWiring(wired, f.options), wired);
+  assert.deepEqual(wired.agents.custom, f.raw.agents.custom);
+  const rule = wired.rules.find(r => r.when.types?.includes(optStageEventType('custom')));
+  assert.equal(rule.resume, false);
+  assert.equal(wired.agents[rule.to].access, 'read');
+  assert.match(rule.prompt, /只读/);
+  assert.match(rule.prompt, /禁止.*业务代码.*分支.*PR.*配置/);
+  const command = wired.agents['opt-chain-sweep'].command;
+  assert.deepEqual(command.slice(0, 2), [process.execPath, path.join(consoleDir, 'scripts', 'opt-chain-sweep.mjs')]);
+  assert.equal(command[command.indexOf('--root') + 1], f.root);
+  const child = spawnSync(command[0], [...command.slice(1), '--help'], { cwd: f.root, env: { PATH: '', AGENT_AUTOLOOP_HOME: f.root }, encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stdout, /opt-chain/);
+});
+
+test('owned wiring refreshes paths/platforms and rejects overlapping custom subscriptions without mutation', t => {
+  const f = fixture(t);
+  const wired = buildOptChainWiring(f.raw, f.options);
+  const updated = buildOptChainWiring(wired, { ...f.options, node: path.resolve('different node'), platforms: [] });
+  assert.equal(updated.rules.filter(r => r.when.types?.some(type => type.startsWith('chain.opt.run.'))).length, 0);
+  assert.equal(updated.agents['opt-chain-sweep'].command[0], path.resolve('different node'));
+  f.raw.rules.push({ name: 'custom listener', when: { source: 'local', types: ['chain.opt.*'] }, to: 'custom' });
+  const before = structuredClone(f.raw);
+  assert.throws(() => buildOptChainWiring(f.raw, f.options), /冲突/);
+  assert.deepEqual(f.raw, before);
+});
+
+test('a Chinese/space installation symlink executes the script with no interactive PATH', t => {
+  const f = fixture(t); const alias = path.join(f.root, '控制台 install');
+  symlinkSync(consoleDir, alias, 'dir');
+  const wired = buildOptChainWiring(f.raw, { ...f.options, consoleDir: alias });
+  const command = wired.agents['opt-chain-sweep'].command;
+  const child = spawnSync(command[0], [...command.slice(1), '--help'], { cwd: f.root, env: { PATH: '' }, encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr); assert.match(child.stdout, /opt-chain/);
+});
+
+test('runtime bridge uses source-authenticated Hub events and the local protected session-message endpoint', async t => {
+  const f = fixture(t); const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    if (url === 'http://hub.test/v1/events') return new Response(JSON.stringify({ event: 77 }));
+    if (url === 'http://hub.test/v1/events/77') return new Response(JSON.stringify({ runs: [{ state: 'failed', error: 'worker failed' }] }));
+    return new Response('{}');
+  };
+  t.after(() => { globalThis.fetch = original; });
+  const runtime = createRuntimeOptChain({ root: f.root, hubUrl: 'http://hub.test', ownerKey: 'test-owner', sourceKey: 'test-source' }, {
+    consoleUrl: 'http://127.0.0.1:50999', readEnvironment: async () => ({ platforms: f.platforms }), snapshot: async () => 'baseline',
+  });
+  await runtime.register({ session: 'design-origin', project: f.root, request: { goal: 'reduce cost' } });
+  for (let i = 0; i < 3; i++) await runtime.sweep();
+  assert.equal(calls[0].options.headers.authorization, 'Bearer test-source');
+  const message = calls.find(call => call.url.includes('/messages'));
+  assert.equal(message.url, 'http://127.0.0.1:50999/api/scheduling-sessions/design-origin/messages');
+  assert.equal(message.options.headers['x-console-request'], '1');
+  assert.equal(message.options.headers['content-type'], 'application/json');
+  assert.match(JSON.parse(message.options.body).text, /worker failed/);
+});
+
+test('offline migration installs opt-chain wiring in its existing recoverable transaction', t => {
+  const f = fixture(t);
+  const plan = planSessionWiring({ root: f.root, consoleDir, projects: [consoleDir], optPlatforms: f.platforms });
+  assert.ok(plan.rules.agents['opt-chain-sweep']);
+  assert.ok(plan.rules.rules.some(r => r.when.types?.includes(optStageEventType('custom'))));
+  assert.deepEqual(JSON.parse(plan.files['rules.json']), plan.rules);
+});
+
+test('platform save installs opt-chain alongside tier rules under existing validation and backup', async t => {
+  const f = fixture(t);
+  f.raw.agents['other-custom'] = { use: 'claude', worker: 'local-worker', model: 'claude-large', access: 'edit' };
+  for (const pair of Object.values(f.settings.roles)) pair.fallback = 'other-custom';
+  writeFileSync(path.join(f.root, 'rules.json'), JSON.stringify(f.raw));
+  const config = { root: f.root, rulesFile: path.join(f.root, 'rules.json') };
+  let checked;
+  await applyPlatformModels(config, f.settings, { catalog: {}, env: { PATH: '', HOME: f.root }, probePlatform: async () => ({ executable: true, authStatus: 'authenticated', sessionAdapter: 'native' }), check: async (_, draft) => { checked = JSON.parse(readFileSync(draft, 'utf8')); } });
+  assert.ok(checked.agents['opt-chain-sweep']);
+  assert.deepEqual(JSON.parse(readFileSync(config.rulesFile, 'utf8')), checked);
+  assert.ok(checked.rules.some(r => r.when.types?.includes(optStageEventType('custom'))));
+});

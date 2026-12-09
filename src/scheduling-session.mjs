@@ -4,10 +4,11 @@ import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSyn
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendFileSync } from 'node:fs';
-import { decideByKind, mergeCall, detectPrCreated } from './session-permission.mjs';
+import { decideByKind, mergeCall, detectPrCreated, isReadOnlyInspectionCommand } from './session-permission.mjs';
 import { buildReviewRequest } from './pr-review-chain.mjs';
 import { prRouteFor, skipReview } from './pr-review-sweep.mjs';
 import { postReviewRequestEvent } from './hub.mjs';
+import { extractOptChainRequest, redactOptText } from './opt-chain.mjs';
 import { loadConsoleConfig } from './config.mjs';
 import { verifyDocsOnlyPush } from './protected-push.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -157,6 +158,7 @@ export function buildDesignPrompt({ project, ponytail = true } = {}) {
     `你是 ${project} 上的设计会话，负责把产品需求收敛为可评审的 PRD、Spec 与可并行执行的 DAG。`,
     '【协作方式】两阶段：规划阶段原生 Plan Mode + 只读沙箱，只读取代码与文档、提问和出方案；主人确认计划后控制台放行（退出 Plan Mode + 工作区可写）。',
     '【产出约定】需求闭合后以约定 JSON 块输出 product-spec（背景、成功标准、非目标、验收命令），控制台据此计算 specDigest；主人确认后再拆解 DAG 与执行范围；放行后立即按 AGENTS.md §10 落盘（PRD/spec/issues 文档 + docs/dag-plans/<plan>.json）并登记 GitHub Epic/issues，两项完成才算交付。',
+    '【系统优化编排】遇到系统优化、提速、降本或瘦身需求，在回复中输出一个 ```opt-chain JSON 围栏块 {"goal":"目标","metric":"极值标尺","guardrails":["不可削减的约束"],"focus":["关注路径"]} 后结束当轮。控制台按本机可用平台自动只读探索、独立挑刺与工程复核，最多两轮对质，结论会回到本会话；收到结论后继续原设计主线。简单明确的小修不触发。不得自行派发、虚构跨平台验证或把核验当成执行授权；相同目标不重复输出触发块。',
     PRD_GUIDE_PROMPT,
     ...(ponytail ? [PONYTAIL_DESIGN_PROMPT] : []),
     '【产品决策卡】需要主人做产品取舍时不要用一段文字提问：在回复里输出 ```json 代码块 {"decisions":[{"id","question","impact","options":[{"label","benefit","cost"}],"recommendation","recommendationReason"}]}，控制台据此在会话内出决策卡（网页与 App 一致）。question 是一句完整的决策问题，impact 写不决定的后果；至少两个选项，每个写收益与代价（含金钱、时间或风险）；recommendation 必须是某个选项的 label，并写推荐理由；全部用产品语言。不合格的卡会被退回让你重写、不展示给主人。主人点卡或在会话里口头选定后，你会收到【决策卡已选定】或【决策已记录】，把该条 decision 的 chosen 写为所选，之后不得再改；还有未决的决策卡期间不替主人选、不进入拆解。',
@@ -401,7 +403,7 @@ function defaultReviewDispatch(hubConfig) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, backgroundWorker = false } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false } = {}) {
     this.cwd = path.resolve(cwd);
     this.writableDir = writableDir ? path.resolve(writableDir) : null;
     // 乔哈里注入文案可注入（测试模拟技能不可用）；生产用内联契约，纯文本不会失败。
@@ -448,6 +450,12 @@ export class SchedulingSessionManager {
       : reviewDispatch && typeof reviewDispatch.post === 'function' ? reviewDispatch
         : spawnFn === spawn && archiveRoot ? defaultReviewDispatch(() => this.hubScheduling?.hubConfig || loadConsoleConfig(archiveRoot)) : null;
     this.reviewPosted = new Set(); // `${repo}#${pr}`：同一 PR 只登记一次（跨会话、跨工具调用）
+    this.optChain = optChain === false ? null : optChain || (realAcpDefaults && archiveRoot && !backgroundWorker ? {
+      register: async input => {
+        const { createRuntimeOptChain } = await import('../scripts/opt-chain-sweep.mjs');
+        return createRuntimeOptChain(loadConsoleConfig(archiveRoot)).register(input);
+      },
+    } : null);
   }
 
   list() {
@@ -672,6 +680,7 @@ export class SchedulingSessionManager {
     workerSignal?.throwIfAborted();
     this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
+    if (workerLaunch?.readOnly && (sessionKind !== 'design' || planApproved)) throw new SchedulingSessionError('只读 worker 必须使用未批准的设计核验模式');
     const projectId = this.#validateProject(project);
     const sessionCwd = this.#projectCwd(projectId);
     let taskTitle = initialTaskTitle(prompt);
@@ -830,6 +839,7 @@ export class SchedulingSessionManager {
       knownCalls: new Map(),
       reviewCalls: new Set(),
       workerReceiptRepair,
+      readOnlyWorker: workerLaunch?.readOnly === true,
       workerSession: Boolean(workerLaunch),
       workerParent: workerLaunch ? workerParent : null,
       workerProcessGroup,
@@ -1229,6 +1239,9 @@ export class SchedulingSessionManager {
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
     this.#assertNotRestarting();
     const raw = String(text ?? '').trim();
+    // A lost HTTP response can make the sweeper resend an already accepted terminal report.
+    if (record.kind === 'design' && /(?:^|\n)opt-chain:opt-[a-f0-9]{24}(?:\n|$)/.test(raw)
+      && raw.includes('【跨平台优化编排结论】') && [...(record.messages || []), ...(record.queue || [])].some(message => message.text === raw)) return toPublicSession(record);
     if (!interrupt || raw) this.#checkWorkspace(record);
     let enriched = raw;
     // 附件清单不占用户正文额度：数量不限时清单随文件数增长（内联正文另有总预算），上限 = 正文额度 + 清单长度。
@@ -1708,6 +1721,11 @@ ${manifest}`;
         decision = { ...decision, allow: true, ask: false, optionId: decision.allowOptionId, reason: `完全访问放行（原卡：${decision.reason}）` };
       }
       if (record?.workerReceiptRepair) decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '回执修复不允许调用工具' };
+      if (record?.readOnlyWorker) {
+        const inspection = ['read', 'search', 'think'].includes(decision.toolKind) && !command && !/^mcp\./.test(input?.title || '')
+          || decision.toolKind === 'execute' && isReadOnlyInspectionCommand(command);
+        if (!inspection) decision = { ...decision, allow: false, ask: false, optionId: decision.rejectOptionId, reason: '优化编排 worker 仅允许只读源码核验' };
+      }
     } catch (error) {
       decision = { allow: false, reason: `裁定异常：${safeMessage(error)}`, optionId: null, toolKind: null, command: '', paths: [], title: '' };
     }
@@ -2156,6 +2174,17 @@ ${manifest}`;
         record.status = 'idle';
         record.stopReason = error ? 'interrupted' : stopReason;
         if (reply && !interrupted) this.#pushReply(record, reply);
+        if (reply && !interrupted && stopReason === 'end_turn' && record.kind === 'design' && !record.workerSession && this.optChain) {
+          try {
+            const request = extractOptChainRequest(reply);
+            if (request) {
+              record.status = 'running';
+              await this.optChain.register({ session: record.id, project: record.cwd, request });
+            }
+          } catch (optError) {
+            this.#pushMessage(record, 'agent', `优化编排登记失败：${redactOptText(optError.message, 500)}。原设计任务仍待完成，请核实后继续，不把未核验内容当成结论。`);
+          } finally { if (!record.closed) record.status = 'idle'; }
+        }
         // 设计会话回复里的 decisions[]：合格的出卡，不合格的退回设计会话重写（不展示）。
         if (reply && !interrupted && record.decisions) {
           const { added, rejects } = ingestReply(record.decisions, reply, { now: this.now });
