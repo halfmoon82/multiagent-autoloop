@@ -184,6 +184,12 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     throw new PushError('send failed', code || `http-${status}`);
   }
 
+  // 结构化推送结果（#520）：成功/失败各一行，写进 notifications.jsonl；不含 token、正文或凭据。
+  const pushLog = (target, descriptor, ok, reason) => safeLog({
+    type: 'push', deviceId: String(target.id ?? ''), kind: String(descriptor.kind ?? ''), key: String(descriptor.key ?? '').slice(0, 200), ok,
+    ...(ok ? {} : { reason: safeReason(reason) }),
+  });
+
   async function sendToDevice(target, descriptor) {
     try {
       try { await sendOnce(target, descriptor, false); }
@@ -191,9 +197,10 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
         if (error?.code !== 'token-rejected') throw error;
         await sendOnce(target, descriptor, true); // access token 过期：刷新后重试一次
       }
+      pushLog(target, descriptor, true);
       return true;
     } catch (error) {
-      safeLog(`[push] 设备 ${target.id} 推送失败：${safeReason(error)}`);
+      pushLog(target, descriptor, false, error);
       return false;
     }
   }

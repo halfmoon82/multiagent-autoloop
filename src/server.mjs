@@ -41,6 +41,7 @@ import { CardDelegateError, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, creat
 import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import { createPushDispatcher } from './push-dispatch.mjs';
+import { createNotificationLog } from './notification-log.mjs';
 import { checkForUpdate, readConsoleVersion } from './update-check.mjs';
 import { checkHubUpdate } from './hub-update-check.mjs';
 import { handleMobileWrite, redeemPreviewTicket, sendPreviewHtml } from './mobile-write.mjs';
@@ -1032,8 +1033,11 @@ export function createConsoleServer(config, schedulingSessions) {
   // 会话新回复通知的事件源：启动脚本手里只有原始 config，会话管理器只在这里装配，故由 server 暴露只读列表。
   server.listSessions = () => schedulingSessions.list();
   // 推送分发器：华为凭据未配置则 enabled=false（整体停用，轮询通知不受影响）；设备×偏好取自同一设备台账。
+  // 推送投递结果与通知轮询共享同一份 logs/notifications.jsonl（#520），控制台日志仍同步输出一行。
+  const notifyLog = config.root ? createNotificationLog(config.root) : () => {};
   server.pushDispatcher = createPushDispatcher({
-    huawei: config.huaweiPush, consoleName: config.consoleName || null, publicHost: config.publicHost || null, listTargets: () => deviceAuth.listPushTargets(), log: message => console.error(message),
+    huawei: config.huaweiPush, consoleName: config.consoleName || null, publicHost: config.publicHost || null, listTargets: () => deviceAuth.listPushTargets(),
+    log: record => { try { console.error(JSON.stringify(record)); } catch { /* 忽略编码异常 */ } notifyLog(record); },
   });
   server.on('close', () => schedulingSessions.dispose?.());
   return server;
