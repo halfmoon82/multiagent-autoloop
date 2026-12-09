@@ -81,7 +81,7 @@ export async function sweepChainCloseouts({ root, rules = [], config, now = Date
       const myStem = stemOf(chain.sourceFile);
       // 其他未收口的链文件词干若也认领某规则，该规则即共享，绝不暂停。
       const rivalStems = filesOnDisk.filter(name => name !== chain.sourceFile && !closing.has(name)).map(stemOf);
-      const cronRules = chainRuleNames(chain.sourceFile, rules)
+      const cronRules = chainRuleNames(chain.sourceFile, rules, chain.declaredRules)
         .filter(name => !rivalStems.some(stem => claimedByStem(stem, name)))
         .map(name => rules.find(rule => rule.name === name))
         .filter(rule => rule?.when && typeof rule.when.cron === 'string');
