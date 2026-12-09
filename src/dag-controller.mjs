@@ -57,6 +57,20 @@ export const HUB_TERMINAL = new Set(['done', 'cancelled', 'failed', 'nothing']);
 const SUCCESS = new Set(['done', 'accepted', 'merged']);
 const msg = error => String(error?.message || error).replace(/[\r\n]+/g, ' ');
 
+function verificationTail(tail) {
+  try {
+    if (typeof tail !== 'string') return '[failure output unavailable]';
+    // Sanitize before slicing so the boundary cannot expose half of a credential.
+    return tail.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+      .replace(/https?:\/\/[^\s<>"']*/gi, '[URL redacted]')
+      .replace(/\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]+/g, '***')
+      .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
+      .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer ***')
+      .replace(/(\b[\w-]*(?:token|password|secret|api[_-]?key)[\w-]*["']?\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+      .slice(-2000);
+  } catch { return '[failure output redacted]'; }
+}
+
 // 持续报错记账：一轮内可能先清空再写入 lastError，所以只在轮末与上一轮比较。
 // 同一错误保留首次时间、累计次数；换了错误重新计时；没有错误就清掉。卡住巡检（dag-stall.mjs）只读这两个字段。
 function trackPersistentErrors(st, before, at) {
@@ -178,6 +192,7 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
 const defaultThrottle = store => (store?.directory ? memThrottleFor(path.dirname(store.directory)) : null);
 export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), cards = null } = {}) {
   const loadRoot = () => store.getRun(rootRunId);
+  const verifications = new Map();
   // 本轮并发上限：tick 开头刷新一次；只限制「新开一路 worker」，已在跑的不打断，排队的单保留待办/pending。
   let mem = null;
   const refreshThrottle = () => {
@@ -268,6 +283,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (design && run.role === 'review') lines.push(`设计验证证据：${JSON.stringify(n.designEvidence ? { commit: n.designEvidence.commit, designDigest: n.designEvidence.designDigest, contractDigest: n.designEvidence.contractDigest, checks: n.designEvidence.checks, captures: n.designEvidence.captures || n.designEvidence.artifacts || [], visualDiffs: n.designEvidence.visualDiffs || [], knownDeviations: n.designEvidence.knownDeviations || [] } : null)}`);
     if (run.role === 'dev' && run.attemptReason === 'design-deviation' && n.reworkRecords?.length) lines.push(`设计偏差返工记录：${JSON.stringify(n.reworkRecords.at(-1))}`);
     if (run.attemptReason) lines.push(`本次重派原因：${run.attemptReason}`);
+    if (run.role === 'dev' && n.tests?.exitCode !== 0 && n.tests?.tail != null) lines.push(`上次验证失败输出（已脱敏，最多 2000 字符）：\n${verificationTail(n.tests.tail)}`);
     if (run.role === 'dev' && declaredArtifacts(node).length) lines.push(
       `产物落盘（强制）：本节点交付产物 ${declaredArtifacts(node).join('、')} 必须落在主 checkout（${root.project}）的同名相对路径，而不是 worktree。worktree 内构建的要拷回主 checkout 并核验存在；有 .sha256 的必须一致。`,
       '交付证据（产物路径/大小/sha256）写进 PR 描述，并在回执 detail 里加 "artifacts":[产物相对路径]。收口会核验主 checkout，缺失或校验和不一致则不收口。',
@@ -308,6 +324,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   async function releaseNodeSlot(root, st, id) {
     const n = st.nodes[id]; if (n.slot == null) return true;
+    if (verifications.has(id) && !verifications.get(id).done) return false;
     for (const role of ['dev', 'review']) {
       const run = latest(root, id, role);
       if (!run || run.slot !== n.slot) continue;
@@ -386,6 +403,47 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     }
     if (ver.designEvidenceWarning) n.warnings = { ...(n.warnings || {}), designEvidence: ver.designEvidenceWarning };
   };
+
+  async function advanceVerification(root, st, id) {
+    const n = st.nodes[id]; const verification = n.verification;
+    let task = verifications.get(id);
+    if (!task) {
+      const limit = mem?.monitor?.level === 'critical' || mem?.phase === 'degraded' ? 1 : 2;
+      if ([...verifications.values()].filter(item => !item.done).length >= limit) return;
+      task = { done: false }; verifications.set(id, task);
+      // Background work only fills this mailbox; persisted node state has one writer (tick).
+      void (async () => {
+        try { task.result = await publisher.verify({ nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, base: n.prepareBase, commit: verification.commit }); }
+        catch (error) { task.error = error; }
+        finally { task.done = true; }
+      })();
+    }
+    await Promise.resolve();
+    if (!task.done) return;
+    if (task.error) { verifications.delete(id); throw task.error; }
+    const ver = task.result;
+    applyVerification(root, id, n, ver);
+    if (ver.slotStateChanged) {
+      n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'verify-changed-slot';
+      await releaseNodeSlot(root, st, id);
+    } else if (!ver.ok) {
+      await failure(root, st, id, store.getRun(verification.runId), 'verify-failed');
+      delete n.rebasedTo;
+    } else {
+      n.state = 'review'; n.todo = verification.after === 'merge' ? null : { kind: 'review' };
+      if (verification.after === 'merge') delete n.rebasedTo;
+    }
+    delete n.verification; verifications.delete(id);
+    if (ver.ok && !ver.slotStateChanged && verification.after === 'merge') return onDone(root, st, id, latest(root, id, 'review'));
+  }
+
+  async function verifyNode(root, st, id, run, after = 'review') {
+    const n = st.nodes[id];
+    n.state = 'verifying'; n.todo = null;
+    n.verification = { runId: run.runId, commit: n.commit, after };
+    persist(root, st);
+    return advanceVerification(root, st, id);
+  }
 
   const recordDesignRework = (id, n, reviewRun) => {
     const evidence = n.designEvidence || {};
@@ -538,11 +596,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       }
       n.commit = pr.commit;
       if (pr.outOfScope?.length) n.warnings = { ...(n.warnings || {}), outOfScope: pr.outOfScope };
-      const ver = await publisher.verify({ ...ctx, commit: pr.commit });
-      applyVerification(root, id, n, ver);
-      if (ver.slotStateChanged) { n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'verify-changed-slot'; await releaseNodeSlot(root, st, id); return; }
-      if (!ver.ok) return failure(root, st, id, run, 'verify-failed');
-      n.state = 'review'; n.todo = { kind: 'review' }; return;
+      return verifyNode(root, st, id, run);
     }
     if (run.slotStateChanged) { n.state = 'blocked'; n.blockedRole = 'review'; n.blockedReason = 'review-changed-slot'; await releaseNodeSlot(root, st, id); return; }
     if (noPr) {
@@ -555,12 +609,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (!designEvidenceCurrent(root, id, n)) {
       // 同 SHA 证据丢失/失效：自动补验，并重新创建独立 review；不直接 merge，也不重新确认设计。
       const dev = latest(root, id, 'dev');
-      const ctx = { nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, commit: n.commit };
-      const ver = await publisher.verify(ctx);
-      applyVerification(root, id, n, ver);
-      if (ver.slotStateChanged) { n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'verify-changed-slot'; await releaseNodeSlot(root, st, id); return; }
-      if (!ver.ok) return failure(root, st, id, dev, 'verify-failed');
-      n.todo = { kind: 'review' }; return;
+      return verifyNode(root, st, id, dev);
     }
     if (designDeviation(root, id, n)) {
       // 设计未通过是正常实现返工，不是异常门禁。即使 reviewer 误判 accepted 也不能合并。
@@ -575,12 +624,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     // PR 在审阅后被变基/强推：审阅基准已不等于远端 head。绝不合并未审提交——
     // 在新 head 上补跑测试，下一阶段以新 attempt 重派独立审阅，通过后再合并同一 SHA。
     if (n.rebasedTo && n.rebasedTo === n.commit) {
-      const ctx = { nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, commit: n.commit };
-      const ver = await publisher.verify({ ...ctx, commit: n.commit });
-      applyVerification(root, id, n, ver);
-      if (ver.slotStateChanged) { n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'verify-changed-slot'; await releaseNodeSlot(root, st, id); return; }
-      if (!ver.ok) { delete n.rebasedTo; return failure(root, st, id, latest(root, id, 'dev'), 'verify-failed'); }
-      delete n.rebasedTo;
+      return verifyNode(root, st, id, latest(root, id, 'dev'), 'merge');
     }
     // 产物落盘核验：合并（收口）前主 checkout 必须真有产物；缺失/不一致不收口、叫调度会话重做交付步骤。
     {
@@ -630,6 +674,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   async function advanceNode(root, st, id, replayed = false) {
     const n = st.nodes[id];
+    if (n.state === 'verifying') return advanceVerification(root, st, id);
     if (!['dev', 'review'].includes(n.state) || n.todo) return;
     const run = latest(root, id, n.state); if (!run) return;
     if (run.status === 'queued' || run.status === 'claimed') {

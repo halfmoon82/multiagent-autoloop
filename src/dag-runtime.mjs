@@ -19,6 +19,7 @@ import { hubRequest } from './hub.mjs';
 import { verifyDesign as defaultVerifyDesign } from './design-verify.mjs';
 import { ensureMirror } from './dag-mirror.mjs';
 import { loadEnabledTiers, rulesConsume } from './dag-tier.mjs';
+import { createCrossPlatformApproachChooser } from './dag-approach.mjs';
 
 export const MIN_POLL_MS = 5000;
 const HUB_STATES = new Set(['queued', 'claimed', 'unknown', 'done', 'nothing', 'cancelled']);
@@ -161,7 +162,7 @@ export function sharedDepsFor(root, options = {}) {
   return sharedDepsByRoot.get(root);
 }
 
-export async function createDagRuntime({ rootRun, config, store, request = hubRequest, gh, runTests = defaultRunTests, verifyDesign = defaultVerifyDesign, readToken, git, now = Date.now, chooseApproach, sharedDeps = sharedDepsFor(config?.root) } = {}) {
+export async function createDagRuntime({ rootRun, config, store, request = hubRequest, gh, runTests = defaultRunTests, verifyDesign = defaultVerifyDesign, readToken, git, now = Date.now, chooseApproach = createCrossPlatformApproachChooser({ config }), sharedDeps = sharedDepsFor(config?.root) } = {}) {
   if (!rootRun.mirrorPath || !rootRun.baseCommit) throw new Error('DAG run 缺少控制器 mirror/base 快照，拒绝在 worker 可写仓库执行');
   const rt = createSlotRuntime({ project: rootRun.mirrorPath, gitDir: rootRun.mirrorPath, runId: rootRun.runId, ...(git ? { git } : {}), ...(sharedDeps ? { depsSource: sharedDeps.resolve } : {}) });
   await rt.ensureSlots();
@@ -181,7 +182,7 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
 export function startDagControllers({ config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000, log = console.error, build = createDagRuntime, request = hubRequest, setIntervalFn = setInterval, clearIntervalFn = clearInterval, ...rest } = {}) {
   const runStore = store || createRunStore({ directory });
   const controllers = new Map(); // rootRunId → { ctl, lock } | { pending:true }
-  let inflight = null; let stopped = false;
+  let inflight = null; let stopped = false; let pendingRerun = false;
   const every = Math.max(MIN_POLL_MS, Number(intervalMs) || MIN_POLL_MS);
   // sent 持久化：重启后同批状态变化不重复投递。与卡住巡检共用同一去重表文件。
   const progressSent = rest.progressSent || createSentStore({ file: wakeSentFile(runStore.directory || directory) });
@@ -208,8 +209,16 @@ export function startDagControllers({ config, store, directory = path.join(confi
     } catch (error) { log(`[dag] 回收槽位失败 ${rootRun.runId}：${msg(error)}`); }
   }
 
-  // 同一时刻只跑一轮；重叠的调用复用在途那一轮（单写入者，重复 tick 幂等）。
-  const tickOnce = () => (stopped ? Promise.resolve() : (inflight ||= runOnce().finally(() => { inflight = null; })));
+  // Coalesce overlapping wakeups, but do not lose one received during an in-flight tick.
+  const tickOnce = () => {
+    if (stopped) return Promise.resolve();
+    if (inflight) { pendingRerun = true; return inflight; }
+    inflight = (async () => {
+      try { do { pendingRerun = false; await runOnce(); } while (pendingRerun && !stopped); }
+      finally { inflight = null; }
+    })();
+    return inflight;
+  };
   async function runOnce() {
     try {
       let roots;
