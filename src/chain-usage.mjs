@@ -98,7 +98,7 @@ function validNodes(value) {
 export function readLedger(root) {
   // nodes：{ [规则]: { [节点 id]: { id, agent, state, usage } } }——串行节点自己的最近一轮（触发事件 subject = 节点 id）。
   // nodesTracked：台账从建账起就在记节点；老台账（建账时还没这个字段）需要额外补翻一遍历史，nodesCursor 是补翻断点。
-  const blank = { version: LEDGER_VERSION, seen: [], rules: {}, complete: false, backfillCursor: null, updatedAt: null, nodes: {}, nodesTracked: true, nodesCursor: null };
+  const blank = { version: LEDGER_VERSION, seen: [], rules: {}, projects: {}, complete: false, backfillCursor: null, updatedAt: null, nodes: {}, nodesTracked: true, nodesCursor: null };
   if (!root) return blank;
   let data;
   try { data = JSON.parse(readFileSync(ledgerPath(root), 'utf8')); }
@@ -108,6 +108,12 @@ export function readLedger(root) {
   if (data.version !== LEDGER_VERSION && Object.values(data.rules || {}).some(entry => Array.isArray(entry?.counted) && entry.counted.length)) return blank;
   const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : null;
   const seen = new Set(idList(data.seen));
+  // 规则名→项目 的历史映射（#88）：规则改名/删除后，旧条目的历史仍能归到原项目，不再落「未识别」。
+  const projects = {};
+  for (const [name, project] of Object.entries(data.projects && typeof data.projects === 'object' ? data.projects : {})) {
+    const key = cleaned(name); const value = cleaned(project);
+    if (key && value) projects[key] = value;
+  }
   const rules = {};
   let droppedEntry = false;
   for (const [name, entry] of Object.entries(data.rules || {})) {
@@ -137,6 +143,7 @@ export function readLedger(root) {
   return {
     ...blank,
     seen: [...seen].sort((a, b) => a - b),
+    projects,
     rules,
     complete: droppedEntry ? false : (data.version === LEDGER_VERSION ? data.complete === true : false),
     backfillCursor: isNum(data.backfillCursor) ? data.backfillCursor : null,
@@ -217,7 +224,7 @@ const resultCache = new WeakMap();  // config → { signature, result }
 const nextScanAt = new WeakMap();   // config → 下一次允许真实扫描的时刻（只由真实扫描推进）
 const inFlight = new WeakMap();     // config → { promise, signature }
 
-function buildResult({ rules, chains, entries, backfillPending, nodes = {}, noModelAgents = new Set() }) {
+function buildResult({ rules, chains, entries, projects = {}, backfillPending, nodes = {}, noModelAgents = new Set() }) {
   const byRule = new Map();
   for (const name of Object.keys(entries)) byRule.set(name, totalsOf(entries[name], backfillPending, noModelAgents));
   const byChain = new Map();
@@ -239,7 +246,9 @@ function buildResult({ rules, chains, entries, backfillPending, nodes = {}, noMo
     nodesByChain.set(chain.sourceFile, out);
   }
   const byProject = new Map();
-  const projectOf = new Map(rules.map(rule => [rule.name, baseName(rule?.cwd)]));
+  // 历史映射在前、现役规则覆盖在后：改名后旧名仍归原项目，新名按当前归属。
+  const projectOf = new Map(Object.entries(projects || {}).map(([name, cwd]) => [name, baseName(cwd)]));
+  for (const rule of rules) projectOf.set(rule.name, baseName(rule?.cwd));
   const groups = new Map();
   for (const name of Object.keys(entries)) {
     const key = projectOf.get(name) || '未识别';
@@ -247,7 +256,7 @@ function buildResult({ rules, chains, entries, backfillPending, nodes = {}, noMo
     groups.get(key).push(entries[name]);
   }
   for (const [key, list] of groups) byProject.set(key, sumEntries(list, backfillPending, noModelAgents));
-  return { byRule, byChain, byProject, nodesByChain };
+  return { byRule, byChain, byProject, nodesByChain, projects: projects || {} };
 }
 
 // 当前规则里不跑模型的执行者（按通道类型）；规则读不到时按空集处理，宁可多标「未上报」也不吞掉缺口。
@@ -259,7 +268,7 @@ function noModelAgentsOf(config) {
 // 本地按台账重建当前签名下的结果：不打中台，也不推进扫描调度。
 function rebuildFromLedger({ config, rules, chains, signature }) {
   const ledger = readLedger(config.root);
-  const result = buildResult({ rules, chains, entries: ledger.rules, backfillPending: !ledger.complete, nodes: ledger.nodes, noModelAgents: noModelAgentsOf(config) });
+  const result = buildResult({ rules, chains, entries: ledger.rules, projects: ledger.projects, backfillPending: !ledger.complete, nodes: ledger.nodes, noModelAgents: noModelAgentsOf(config) });
   resultCache.set(config, { signature, result });
   return result;
 }
@@ -299,6 +308,9 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
   const now = Date.now();
   let pruned = false;
   const unsettledMax = numEnv('CHAIN_USAGE_UNSETTLED_MAX', UNSETTLED_MAX);
+  // 台账体积上限（#88）：去重集合与每规则计费 id 只保留最近一段，避免线性增长（可经环境变量覆盖）。
+  const countedMax = numEnv('CHAIN_USAGE_COUNTED_MAX', 5000);
+  const seenMax = numEnv('CHAIN_USAGE_SEEN_MAX', 20000);
   for (const entry of Object.values(ledger.rules)) {
     // 超时未完成轮次不再阻塞前沿：转入不阻塞的 unsettled；溢出只累计计数，不静默丢账。
     const fresh = [];
@@ -338,6 +350,14 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
   const entries = ledger.rules;
   let dirty = false;   // 本轮是否有需要落盘的变化（入账、在册增删、断点推进）
   let wroteSinceChange = false;
+  // 每次扫描把现役规则的项目归属记进台账（只增不删）：规则将来改名/删除后历史不丢归属（#88）。
+  ledger.projects = ledger.projects && typeof ledger.projects === 'object' ? ledger.projects : {};
+  for (const rule of rules) {
+    const name = cleaned(rule?.name); const cwd = cleaned(rule?.cwd);
+    if (!name || !cwd) continue;
+    if (ledger.projects[name] !== cwd) { ledger.projects[name] = cwd; dirty = true; wroteSinceChange = false; }
+  }
+
   const views = new Map();
   const viewFor = name => {
     let view = views.get(name);
@@ -381,6 +401,7 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
   const flush = () => {
     if (!dirty || wroteSinceChange) return;   // 稳态零写入：没有新入账就不重抄整本台账
     ledger.seen = [...seen].sort((a, b) => a - b);
+    if (ledger.seen.length > seenMax) ledger.seen = ledger.seen.slice(-seenMax);
     ledger.complete = false;
     ledger.backfillCursor = resumeCursor;
     persistLedger(config.root, ledger);
@@ -441,6 +462,9 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
       settle(view, id);
       view.counted.add(id);
       view.entry.counted.push(id);
+      // 去重 id 只保留最近一段：shortcut 上限 5000 条，中台序号回退导致回读更早历史时可能重复计数；
+      // 出现该场景再升级为「计数 + 前沿游标」结构（升级前账面会如实偏高，不会静默漏账）。
+      if (view.entry.counted.length > countedMax) view.entry.counted.splice(0, view.entry.counted.length - countedMax);
       view.entry.rounds += 1;
       dirty = true; wroteSinceChange = false;
       if (usage) {
@@ -529,10 +553,11 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
   const stateChanged = ledger.complete !== (reachedBottom || (alreadyComplete && frontierStopped))
     || (isNum(ledger.backfillCursor) ? ledger.backfillCursor : null) !== (reachedBottom || (alreadyComplete && frontierStopped) ? null : resumeCursor);
   ledger.seen = [...seen].sort((a, b) => a - b);
+  if (ledger.seen.length > seenMax) { ledger.seen = ledger.seen.slice(-seenMax); dirty = true; wroteSinceChange = false; }
   // 稳态（已到底 + 前沿正常停止）保持到底；只有真的到底或本来就是到底态才不降级。
   ledger.complete = reachedBottom || (alreadyComplete && frontierStopped);
   ledger.backfillCursor = ledger.complete ? null : resumeCursor;
-  const result = buildResult({ rules, chains, entries, backfillPending: !ledger.complete, nodes: ledger.nodes, noModelAgents: noModelAgentsOf(config) });
+  const result = buildResult({ rules, chains, entries, projects: ledger.projects, backfillPending: !ledger.complete, nodes: ledger.nodes, noModelAgents: noModelAgentsOf(config) });
   if (dirty || stateChanged) try {
     await withStateLockAsync(config, async () => { persistLedger(config.root, ledger); });
   } catch (error) {

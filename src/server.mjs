@@ -670,7 +670,7 @@ async function handleApi(config, req, res, url) {
     const usage = await refreshUsage({ config, rules, chains: [] });
     const state = await hubRequest(config, '/v1/state');
     state.runs = attachOfficialCostToRuns({ root: config.root, runs: state?.runs });
-    return jsonResponse(res, 200, aggregateProjectUsage({ state, rules, cumulativeByRule: usage?.byRule }));
+    return jsonResponse(res, 200, aggregateProjectUsage({ state, rules, cumulativeByRule: usage?.byRule, historicalProjects: usage?.projects }));
   }
   if (req.method === 'GET' && url.pathname === '/api/closeouts') return jsonResponse(res, 200, { closeouts: readCloseouts(config.root) });
   if (req.method === 'GET' && url.pathname === '/api/devices') {
