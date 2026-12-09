@@ -58,7 +58,7 @@ const addTotals = (acc, totals) => {
 
 // 输入 Hub state 与规则表，输出按项目分组的 { today, cumulative } 用量。
 // cumulativeByRule：chain-usage.mjs 台账的按规则累计（Map），优先于规则行今日窗口。
-export function aggregateProjectUsage({ state = {}, rules = [], now = new Date(), cumulativeByRule = null } = {}) {
+export function aggregateProjectUsage({ state = {}, rules = [], now = new Date(), cumulativeByRule = null, historicalProjects = null } = {}) {
   const buckets = new Map();
   const ensure = (key, representative) => {
     let bucket = buckets.get(key);
@@ -78,12 +78,18 @@ export function aggregateProjectUsage({ state = {}, rules = [], now = new Date()
     if (name) ruleByName.set(name, { key: projectKey(cwd), cwd });
     ensure(projectKey(cwd), cwd);
   }
+  // 历史规则→项目映射（#88，台账只增不删）：规则改名/删除后，旧名累计仍归原项目，不落「未识别」。
+  const historicalByName = new Map();
+  for (const [name, cwd] of Object.entries(historicalProjects && typeof historicalProjects === 'object' ? historicalProjects : {})) {
+    const path = cleaned(cwd); if (!path || !cleaned(name)) continue;
+    historicalByName.set(cleaned(name), { key: projectKey(path), cwd: path });
+  }
 
   // 累计：有台账时直接按规则累计（全量翻页结果，不依赖 lines 是否存在）；
   // 台账缺失时回退 Hub 规则行 usage（今日窗口，如实低于真累计）。
   if (isUsageMap(cumulativeByRule)) {
     for (const [name, totals] of cumulativeByRule) {
-      const rule = ruleByName.get(cleaned(name));
+      const rule = ruleByName.get(cleaned(name)) || historicalByName.get(cleaned(name));
       if (!rule) continue;
       addTotals(ensure(rule.key, rule.cwd).cumulative, totals);
     }

@@ -178,6 +178,40 @@ test('platform save installs opt-chain alongside tier rules under existing valid
   assert.ok(checked.rules.some(r => r.when.types?.includes(optStageEventType('custom'))));
 });
 
+test('opt-chain wiring coexists with native billing snapshots and legacy settings saves', { skip: process.platform === 'win32' }, async t => {
+  const f = fixture(t);
+  f.raw.agents.custom.program = process.execPath;
+  f.raw.agents['other-custom'] = { use: 'claude', worker: 'local-worker', model: 'claude-large', access: 'edit' };
+  for (const pair of Object.values(f.settings.roles)) pair.fallback = 'other-custom';
+  writeFileSync(path.join(f.root, 'rules.json'), JSON.stringify(f.raw));
+  const config = { root: f.root, rulesFile: path.join(f.root, 'rules.json') };
+  const options = { catalog: {}, env: { PATH: '', HOME: f.root }, check: async () => {},
+    probePlatform: async () => ({ executable: true, authStatus: 'authenticated', sessionAdapter: 'native' }) };
+  await applyPlatformModels(config, { ...f.settings, billingByPlatform: { custom: 'pay-as-you-go' } }, options);
+  await applyPlatformModels(config, f.settings, options);
+  const saved = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+  assert.ok(saved.rules.some(r => r.when.types?.includes(optStageEventType('custom'))));
+  const run = path.join(f.root, 'worker', 'runs', '1-1');
+  mkdirSync(run, { recursive: true });
+  const contextFile = path.join(run, 'context.json');
+  writeFileSync(contextFile, '{}');
+  const code = "const fs=require('node:fs'),path=require('node:path');const f=path.join(path.dirname(process.env.AGENT_AUTOLOOP_CONTEXT),'billing-snapshot.json');console.log(fs.existsSync(f)?fs.readFileSync(f,'utf8'):'null')";
+  const child = spawnSync(saved.agents.custom.program, ['-e', code], {
+    cwd: f.root, encoding: 'utf8', env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextFile },
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { platform: 'custom', mode: 'pay-as-you-go' });
+});
+
+test('session manager retains worker capacity alongside an injected opt-chain', () => {
+  const optChain = { register() {} };
+  const manager = new SchedulingSessionManager({ workerCapacity: 4, optChain, reviewDispatch: false });
+  try {
+    assert.equal(manager.workerCapacity, 4);
+    assert.equal(manager.optChain, optChain);
+  } finally { manager.dispose(); }
+});
+
 test('cron wiring omits empty types, offline migration wires uninstalled CLIs without host probe, and closed sessions retire wake', async t => {
   const f = fixture(t);
   const wired = buildOptChainWiring(f.raw, f.options);

@@ -16,7 +16,7 @@ import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { SessionArchive } from './session-archive.mjs';
-import { listArtifacts, readArtifact, resolveDownload, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
+import { listArtifacts, readArtifact, resolveDownload, snapshotArtifacts, diffArtifactSnapshots, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT } from './ponytail-guide.mjs';
@@ -28,6 +28,8 @@ import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
+import { captureSessionBillingSnapshot } from './billing-snapshot.mjs';
+import { ClaudeUsageCollector, promptBillingUsage } from './provider-usage.mjs';
 import { NativePermissionBridge } from './session-full-access.mjs';
 
 // 带附件时用户正文额度（附件清单另计，见 send）。
@@ -39,6 +41,8 @@ import { originalPromptText, initialTaskTitle } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+// 单会话产物清单上限：长期会话只保留最近改动，避免清单无限增长。
+const MAX_TRACKED_ARTIFACTS = 100;
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
 export const DEFAULT_ADAPTER_PATH = path.join(REPOSITORY_ROOT, 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js');
 export const DEFAULT_CLAUDE_ADAPTER_PATH = path.join(REPOSITORY_ROOT, 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js');
@@ -332,6 +336,7 @@ function toPublicSession(record) {
     planApproved: record.planApproved === true,
     prompt: record.prompt,
     stopReason: record.stopReason,
+    ...(record.billingUsage ? { billingUsage: structuredClone(record.billingUsage) } : {}),
     error: record.error,
     messages: record.messages.map(message => ({ ...message })),
     liveText: record.liveText,
@@ -403,8 +408,10 @@ function defaultReviewDispatch(hubConfig) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false } = {}) {
     this.cwd = path.resolve(cwd);
+    // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
+    this.workerCapacity = Number.isSafeInteger(workerCapacity) && workerCapacity > 0 ? workerCapacity : null;
     this.writableDir = writableDir ? path.resolve(writableDir) : null;
     // 乔哈里注入文案可注入（测试模拟技能不可用）；生产用内联契约，纯文本不会失败。
     this.johariPrompt = typeof johariPrompt === 'function' ? johariPrompt : buildJohariStartupPrompt;
@@ -793,9 +800,14 @@ export class SchedulingSessionManager {
     } catch (error) { await nativeGuard?.close(); throw error; }
     const runtimeValidation = beginRuntimeValidation(launch?.runtimeValidation, this.now());
     const workerProcessGroup = Boolean(workerLaunch || nativeGuard) && process.platform !== 'win32';
+    const sessionRecordId = randomUUID();
     let child;
     try {
       this.#checkWorkspace({ project: projectId, cwd: sessionCwd });
+      if (this.runtimeRoot && !workerLaunch) {
+        try { captureSessionBillingSnapshot({ root: this.runtimeRoot, sessionId: sessionRecordId, platform: launch?.platform || 'unknown' }); }
+        catch (error) { console.error(`[billing] 会话计费快照不可用：${error.message}`); }
+      }
       child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
         ...(workerProcessGroup ? { detached: true } : {}) });
       if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
@@ -803,7 +815,7 @@ export class SchedulingSessionManager {
     let stderrTail = '';
 
     record = {
-      id: randomUUID(),
+      id: sessionRecordId,
       kind: sessionKind,
       sessionId: null,
       agent: launch ? `${launch.label} ACP` : 'Codex ACP',
@@ -860,6 +872,11 @@ export class SchedulingSessionManager {
 
     const touch = note => { record.updatedAt = this.now().toISOString(); return note; };
     const acpClient = client({ name: 'autoloop-console' })
+      .onNotification('_claude/sdkMessage', params => params, notification => {
+        if (record.use === 'claude' && record.status === 'running' && notification?.params?.sessionId === record.sessionId) {
+          record.claudeUsage?.observe(notification.params.message);
+        }
+      })
       .onRequest(methods.client.session.requestPermission, async request => {
         touch('permission');
         return { outcome: await this.#decidePermission(request?.params, record) };
@@ -913,7 +930,10 @@ export class SchedulingSessionManager {
       this.#checkWorkspace(record);
       this.#saveWorkspace(record);
       const mcpServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling) ? [buildHubMcpServer(this.runtimeRoot || undefined)] : [];
-      const nativeMeta = nativeGuard && use === 'claude' ? { _meta: { claudeCode: { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } } } : {};
+      const nativeMeta = use === 'claude' ? { _meta: { claudeCode: {
+        emitRawSDKMessages: [{ type: 'assistant' }],
+        ...(nativeGuard ? { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } : {}),
+      } } } : {};
       if (workerResume) {
         if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
         const loaded = await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers, ...nativeMeta });
@@ -1075,6 +1095,8 @@ export class SchedulingSessionManager {
     this.#checkWorkspace(workspace);
     this.#saveWorkspace(workspace);
     startup.workspace = { ...workspace, kind: 'scheduling' };
+    let artifactBaseline = null;
+    try { artifactBaseline = snapshotArtifacts(sessionCwd); } catch { artifactBaseline = null; }
     let result;
     try {
       result = await this.hubScheduling.postTurn({ sessionId: id, turn, project: projectId, text });
@@ -1120,6 +1142,7 @@ export class SchedulingSessionManager {
       },
     };
     this.sessions.set(record.id, record);
+    record.artifactTurn = artifactBaseline;
     // 先记用户消息再对账：worker 结论追加在用户消息之后，转录顺序才正确。
     this.#pushMessage(record, 'user', rawText);
     if (file) {
@@ -1171,6 +1194,7 @@ export class SchedulingSessionManager {
       let result;
       try {
         this.#checkWorkspace(record);
+        this.#beginArtifactTurn(record);
         result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
       } catch (error) {
         throw new SchedulingSessionError(`发送失败：${safeMessage(error)}（内容已保留，请重试）`, { status: error.status || 502 });
@@ -1195,6 +1219,7 @@ export class SchedulingSessionManager {
     let result;
     try {
       this.#checkWorkspace(record);
+      this.#beginArtifactTurn(record);
       result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
     } catch (error) {
       // 输入保留：不记入转录、不推进轮次，让调用方/界面保留草稿可重试。
@@ -1219,6 +1244,7 @@ export class SchedulingSessionManager {
       try {
         const queuedText = await this.#hubTurnText(record, queuedTurn, next.text, { hubState });
         this.#checkWorkspace(record);
+        this.#beginArtifactTurn(record);
         const queuedResult = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn: queuedTurn, project: record.project, text: queuedText });
         record.queue.shift();
         record.hub.turn = queuedTurn;
@@ -1441,11 +1467,57 @@ ${manifest}`;
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     try {
-      // 只列本会话开始后新建/修改的文件：同项目的会话共用一个工作目录，不按时间界会把整个仓库的旧文档当成本会话产物。
+      // 归属口径（主人 2026-12-09 定）：只列本会话亲手建/改的文件，不扫共享目录里的他人文件。
+      if (Array.isArray(record.artifacts)) {
+        const files = [];
+        for (const entry of record.artifacts) {
+          try {
+            const stat = statSync(path.join(record.cwd, entry.path));
+            if (!stat.isFile()) continue;
+            files.push({ path: entry.path, name: path.basename(entry.path), size: stat.size, at: entry.at, kind: entry.kind });
+          } catch { /* 已删除的不再列为产物 */ }
+        }
+        return files.sort((a, b) => b.at.localeCompare(a.at) || a.path.localeCompare(b.path));
+      }
+      // 旧会话在本版本前没有归属记录：沿用时间界兜底，跑完一轮后自动切到归属口径。
       return listArtifacts(record.cwd, { since: record.createdAt, includeFiles: true });
     } catch (error) {
       throw new SchedulingSessionError(`产物目录不可读：${safeMessage(error)}`, { status: 404 });
     }
+  }
+
+  // 每轮开始前拍快照（上一轮若未收尾先结掉），轮末用差异更新本会话产物清单。
+  // 同目录并行会话按「同一路径 + 同一修改时间」先收轮者认领，后来者跳过，避免一份文件挂到两个会话名下。
+  #beginArtifactTurn(record) {
+    if (!record?.cwd) return;
+    if (record.artifactTurn) this.#finishArtifactTurn(record);
+    try { record.artifactTurn = snapshotArtifacts(record.cwd); }
+    catch { record.artifactTurn = null; }
+  }
+
+  #finishArtifactTurn(record) {
+    const before = record?.artifactTurn;
+    record.artifactTurn = null;
+    if (!before || !record.cwd) return;
+    let after;
+    try { after = snapshotArtifacts(record.cwd); } catch { return; }
+    const tracked = new Map((Array.isArray(record.artifacts) ? record.artifacts : []).map(entry => [entry.path, entry]));
+    for (const change of diffArtifactSnapshots(before, after)) {
+      if (this.#claimedByOther(record, change)) continue;
+      tracked.set(change.path, { path: change.path, size: change.size, at: change.at, kind: change.kind });
+    }
+    record.artifacts = [...tracked.values()]
+      .filter(entry => after.has(entry.path))
+      .sort((a, b) => b.at.localeCompare(a.at))
+      .slice(0, MAX_TRACKED_ARTIFACTS);
+  }
+
+  #claimedByOther(record, change) {
+    for (const other of this.sessions.values()) {
+      if (other === record || other.cwd !== record.cwd || !Array.isArray(other.artifacts)) continue;
+      if (other.artifacts.some(entry => entry.path === change.path && entry.at === change.at)) return true;
+    }
+    return false;
   }
 
   // 下载：返回已校验的真实路径与元信息；调用方（server）流式输出，不整文件读入内存。
@@ -2106,11 +2178,11 @@ ${manifest}`;
       this.#persist(record);
       return run;
     }
-    if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; record.activity = ''; }
+    if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; record.activity = ''; this.#finishArtifactTurn(record); }
     if (run.runId) record.hub.runId = run.runId;
     record.hub.lastState = run.state ?? null;
     // 排队/启动失败重试的人话：只在 queued 时读一次 /v1/state（共享 1s 缓存），其余状态清空。
-    record.hub.queuedText = run.state === 'queued' ? queuedActivityText({ run, state: await this.#readHubSnapshot() }) : '';
+    record.hub.queuedText = run.state === 'queued' ? queuedActivityText({ run, state: await this.#readHubSnapshot(), capacity: this.workerCapacity }) : '';
     record.status = mapHubStateToStatus(run.state);
     if (typeof record.error === 'string' && HUB_TRANSIENT_ERRORS.some(prefix => record.error.startsWith(prefix))) record.error = null;
     // 被停止的轮次如实写明，不让「已停止」混同于「出了问题」。
@@ -2124,12 +2196,16 @@ ${manifest}`;
   }
 
   #runTurn(record, text, extraBlocks = []) {
+    record.billingUsage = null;
+    record.claudeUsage = new ClaudeUsageCollector();
+    record.multiplePromptResponses = false;
     // Each attempt clears old green before a prompt can fail or the process can disappear.
     if (record.runtimeValidation) record.runtimeValidation = beginRuntimeValidation(record.runtimeValidation, this.now());
     // 收口催办触发的这一轮：回复若带【收口汇报】段，按收口汇报入转录（不推送）。
     record.closeoutRound = isCloseoutNudge(text);
     record.liveText = '';
     record.activity = '';
+    this.#beginArtifactTurn(record);
     record.turnStartedAt = this.now().toISOString();
     record.steerPrompts = [];
     record.status = 'running';
@@ -2147,6 +2223,7 @@ ${manifest}`;
       // Antigravity 引导：原 prompt 可能先于引导 prompt 返回（甚至以 cancelled 让位），等全部返回才算本轮结束，
       // 以最后一个成功返回的结果为准；全部失败则沿用原结果。
       while (record.steerPrompts?.length) {
+        record.multiplePromptResponses = true;
         for (const result of await Promise.allSettled(record.steerPrompts.splice(0))) {
           if (result.status === 'fulfilled') response = result.value;
         }
@@ -2167,6 +2244,7 @@ ${manifest}`;
       record.liveText = '';
       record.activity = '';
       record.turnStartedAt = null;
+      this.#finishArtifactTurn(record);
       record.interruptRequested = false;
       if (error && !(interrupted && !record.closed)) {
         record.status = 'error';
@@ -2214,6 +2292,7 @@ ${manifest}`;
       } else this.#drainQueue(record);
     };
     record.promptTurn.then(response => {
+      record.billingUsage = record.multiplePromptResponses ? null : promptBillingUsage({ use: record.use, sessionId: record.sessionId, response, claude: record.claudeUsage });
       const interrupted = response?.stopReason && response.stopReason !== 'end_turn';
       return finish(interrupted ? '' : record.liveText.trim(), response?.stopReason, null);
     }).catch(error => finish('', null, error));

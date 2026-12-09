@@ -8,8 +8,9 @@ import path from 'node:path';
 import { defaultModelOf, resolveSessionExecution, buildCoordExecutors, coordAgentId, sourceAgentId, isCoordAgent, withoutModelArguments } from './session-execution.mjs';
 import { fileURLToPath } from 'node:url';
 import { probeAcp } from './acp-probe.mjs';
+import { prepareNativeBillingLauncher } from './native-billing-launcher.mjs';
 import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
-import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider } from './platform-probe.mjs';
+import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider, resolveExecutable } from './platform-probe.mjs';
 import { readDetours, updateDetoursUnlocked, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
@@ -112,7 +113,8 @@ export async function sessionPlatformsAsync(config, options = {}) {
   const data = await readPlatformModelsAsync(config, options);
   return sessionPlatformChoices(config, data);
 }
-const hostKey = agent => (isAcp(agent) && Array.isArray(agent.command) && agent.command[0] ? `acp:${agent.command[0]}` : agent.use);
+// Generated Hub ACP tiers retain the source executable's platform identity.
+const hostKey = agent => ((isAcp(agent) || agent.use === 'hub-acp') && Array.isArray(agent.command) && agent.command[0] ? `acp:${agent.command[0]}` : agent.use);
 const accessRank = agent => ({ full: 0, edit: 1, read: 2 }[agent.access || 'edit'] ?? 1);
 
 export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [], probe = defaultProbe, fullAccessCapability = fullAccessCapabilityFor, includeAntigravity = true, env = process.env } = {}) {
@@ -292,6 +294,7 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
     fullAccessByPlatform: saved?.fullAccessByPlatform || {},
     platforms: platforms.map(platform => ({
       ...platform,
+      billingMode: ['subscription', 'pay-as-you-go'].includes(saved?.billingByPlatform?.[platform.id]) ? saved.billingByPlatform[platform.id] : 'unknown',
       fullAccess: platform.fullAccess.supported
         ? { ...platform.fullAccess, enabled: typeof saved?.fullAccessByPlatform?.[platform.id] === 'boolean' ? saved.fullAccessByPlatform[platform.id] : true }
         : platform.fullAccess,
@@ -307,7 +310,7 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
 
 // ---- 校验 ----
 const isTier = value => TIERS.includes(value);
-function validate(input, platforms) {
+function validate(input, platforms, saved = null) {
   if (!input || typeof input !== 'object') throw new PlatformModelsError('请求体要是对象');
   const known = new Map(platforms.map(p => [p.id, p]));
   const tiersOf = {};
@@ -324,6 +327,15 @@ function validate(input, platforms) {
     }
   }
   const enabled = input.enabled === true;
+  const billingByPlatform = { ...(saved?.billingByPlatform || {}) };
+  if (input.billingByPlatform !== undefined) {
+    if (!input.billingByPlatform || typeof input.billingByPlatform !== 'object' || Array.isArray(input.billingByPlatform)) throw new PlatformModelsError('平台计费方式格式不合法');
+    for (const [id, mode] of Object.entries(input.billingByPlatform)) {
+      if (!known.has(id)) throw new PlatformModelsError(`不是已登记的平台：${id}`);
+      if (!['unknown', 'subscription', 'pay-as-you-go'].includes(mode)) throw new PlatformModelsError(`${known.get(id).name} 的计费方式不合法`);
+      billingByPlatform[id] = mode;
+    }
+  }
   const fullAccessByPlatform = {};
   for (const [id, value] of Object.entries(input.fullAccessByPlatform || {})) {
     const platform = known.get(id);
@@ -364,7 +376,7 @@ function validate(input, platforms) {
       sessions[kind].fallback = fallback.id;
     }
   }
-  return { enabled, platforms: tiersOf, roles, sessions, fullAccessByPlatform };
+  return { enabled, platforms: tiersOf, roles, sessions, fullAccessByPlatform, billingByPlatform };
 }
 
 // ---- rules.json 生成 ----
@@ -605,7 +617,7 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       // 与读取接口同一偏好算平台 id（已保存设置 → 当前工作分配），页面提交的 id 才对得上。
       const probe = await asyncPlatformProbe(raw, { env, probePlatform });
       const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe, fullAccessCapability, env });
-      const settings = validate(input, platforms);
+      const settings = validate(input, platforms, loadSettings(config));
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
 
       const nextRaw = { ...raw, agents: { ...(raw.agents || {}) } };
@@ -624,6 +636,15 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       const next = source && worker && raw.sources?.[source] ? buildOptChainWiring(generated, {
         root: config.root, source, worker, platforms: platforms.filter(p => nextRaw.agents[p.id]),
       }) : generated;
+      // Native Hub adapters bypass ConsoleWorkerRequests. Retain their use/model/
+      // permissions and wrap only the executable; no upstream kernel edits.
+      for (const agent of Object.values(next.agents)) {
+        if (!['codex', 'claude'].includes(agent.use)) continue;
+        const platform = platforms.find(item => item.use === agent.use)?.id;
+        if (!platform || !Object.hasOwn(settings.billingByPlatform, platform)) continue;
+        const program = agent.program || resolveExecutable(agent.use)?.path;
+        if (program) agent.program = prepareNativeBillingLauncher(config.root, { platform, program });
+      }
       const at = now();
       const detours = readDetours(config);
       const detoursBefore = JSON.parse(JSON.stringify(detours));

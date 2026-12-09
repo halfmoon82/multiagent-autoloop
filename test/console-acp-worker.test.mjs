@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -10,7 +10,55 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createConsoleServer } from '../src/server.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeAcp, ALLOW_ONCE, waitFor } from './fake-acp.mjs';
-import { resolveWorkerLaunch, runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
+import { ConsoleWorkerRequests, resolveWorkerLaunch, runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
+
+test('后台 worker 启动模型前冻结该轮计费方式', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'worker-billing-snapshot-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const run = path.join(root, 'worker', 'runs', '42-1');
+  mkdirSync(run, { recursive: true });
+  const contextFile = path.join(run, 'context.json');
+  writeFileSync(contextFile, '{}');
+  const command = ['/fixture/codebuddy', '--acp'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { name: 'Buddy', worker: 'w', use: 'hub-acp', access: 'edit', command } }, rules: [] }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ billingByPlatform: { buddy: 'pay-as-you-go' } }));
+  const manager = { start: async () => {
+    assert.equal(JSON.parse(readFileSync(path.join(run, 'billing-snapshot.json'))).mode, 'pay-as-you-go');
+    return { id: 'fixture' };
+  } };
+  const requests = new ConsoleWorkerRequests(manager, { contextFile });
+  await requests.start({ root, rulesFile, projectRoots: [root] }, { requestId: randomUUID(), command, cwd: project, prompt: 'fixture' });
+});
+
+test('Hub 桥接分档 ACP 在启动前冻结原平台计费方式', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'worker-tier-billing-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const run = path.join(root, 'worker', 'runs', '43-1');
+  mkdirSync(run, { recursive: true });
+  const contextFile = path.join(run, 'context.json');
+  writeFileSync(contextFile, '{}');
+  const command = ['hub-session', 'antigravity-tier-light'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: {
+    antigravity: { worker: 'w', use: 'acp', access: 'edit', command: [process.execPath, 'acp'] },
+    'antigravity-tier-light': { worker: 'w', use: 'hub-acp', access: 'edit', command: [process.execPath, 'acp', '--model', 'fixture-model'], model: 'fixture-model' },
+    'coord-acp-antigravity-tier-light': { worker: 'w', use: 'hub-acp', access: 'edit', command, model: 'fixture-model' },
+  }, rules: [] }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ billingByPlatform: { antigravity: 'pay-as-you-go' } }));
+  const manager = { start: async () => {
+    assert.deepEqual(JSON.parse(readFileSync(path.join(run, 'billing-snapshot.json'))), { platform: 'antigravity', mode: 'pay-as-you-go' });
+    return { id: 'fixture' };
+  } };
+  await new ConsoleWorkerRequests(manager, { contextFile }).start({ root, rulesFile, projectRoots: [root] }, {
+    requestId: randomUUID(), command, model: 'fixture-model', cwd: project, prompt: 'fixture',
+  });
+});
 
 function request(server, body, { headers = {}, remoteAddress = '127.0.0.1', url = '/api/worker-sessions', method = 'POST' } = {}) {
   const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
@@ -38,6 +86,34 @@ test('worker plugin roundtrip consumes the actual console transcript and closes 
     assert.equal(await runConsoleWorker({ access: 'edit', command, cwd: root, prompt: 'fixture' }, { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {} }), 'actual ACP final reply');
     assert.equal(manager.list().length, 0);
   } finally { manager.dispose(); }
+});
+
+test('HTTP worker 传递执行上下文并在 ACP spawn 前冻结快照', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-http-billing-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', root], { stdio: 'ignore' });
+  const run = path.join(root, 'worker', 'runs', '44-1');
+  mkdirSync(run, { recursive: true });
+  const contextFile = path.join(run, 'context.json');
+  writeFileSync(contextFile, '{}');
+  const command = ['/fixture/codebuddy', '--acp'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { worker: 'w', use: 'console-acp', access: 'edit', command } }, rules: [] }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ billingByPlatform: { buddy: 'subscription' } }));
+  const fake = fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'completed' } }] });
+  const manager = new SchedulingSessionManager({ cwd: root, archiveRoot: root, hubScheduling: false, spawnFn: () => {
+    assert.deepEqual(JSON.parse(readFileSync(path.join(run, 'billing-snapshot.json'))), { platform: 'buddy', mode: 'subscription' });
+    return fake.child;
+  } });
+  t.after(() => manager.dispose());
+  const server = createConsoleServer({ root, rulesFile, projectRoots: [root], hubUrl: 'http://127.0.0.1:1' }, manager);
+  const fetchFn = async (url, options) => {
+    const response = await request(server, options.body ? JSON.parse(options.body) : undefined, { url: new URL(url).pathname, method: options.method });
+    return { ok: response.status < 400, json: async () => response.body };
+  };
+  assert.equal(await runConsoleWorker({ access: 'edit', command, cwd: root, prompt: 'fixture', contextFile }, {
+    consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {},
+  }), 'completed');
 });
 
 test('调度 worker 接受由现有规则明确登记的项目，即使不在项目根目录下', async () => {
@@ -415,6 +491,60 @@ for (const restart of [false, true]) {
     } finally { next?.dispose(); f.manager.dispose(); }
   });
 }
+
+test('调度续接在模型轮换后仍续接原会话（卡 323 / run-35241）', async () => {
+  // 2026-12-09：平台模型从 kimi-for-coding 换到 deepseek-v4.1-flash 后，旧续接档案的绑定里模型名过期，
+  // 调度轮 resume 全部被拒（"resume or receipt repair requires a completed matching worker request"），
+  // 同一件事连续失败到发卡。模型由当前配置轮换，不应改变线程身份；工作区/启动器不变时按续接处理。
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const rulesFile = path.join(f.root, 'rules.json');
+  const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  rules.agents.buddy.command = [process.execPath, '--acp'];
+  rules.agents.buddy.model = 'fixture-model';
+  rules.agents.bridge = { use: 'console-acp', access: 'edit', command: ['console-session', 'buddy'], model: 'fixture-model' };
+  writeFileSync(rulesFile, JSON.stringify(rules));
+  const contextFile = path.join(f.root, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project: f.root, text: '检查' }) }] }));
+  const output = [];
+  try {
+    await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model', contextFile }, { ...f.client, emit: value => output.push(value) });
+    const session = output.at(-1).session;
+    rules.agents.bridge.model = 'fixture-model-2';
+    rules.agents.buddy.model = 'fixture-model-2';
+    writeFileSync(rulesFile, JSON.stringify(rules));
+    await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model-2', contextFile, resume: session, prompt: '继续' }, f.client);
+    assert.ok(f.fakes[1].requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session'), '模型轮换后必须续上原线程，而不是报续接失败');
+    assert.ok(!f.fakes[1].requests.some(item => item.method === 'session/new'));
+  } finally { f.manager.dispose(); }
+});
+
+test('模型轮换后定时复查轮同样接回原会话（timer.due，卡 323 / run-35241 实况路径）', async () => {
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const rulesFile = path.join(f.root, 'rules.json');
+  const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  rules.agents.buddy.command = [process.execPath, '--acp'];
+  rules.agents.buddy.model = 'fixture-model';
+  rules.agents.bridge = { use: 'hub-acp', access: 'edit', command: ['hub-session', 'buddy'], model: 'fixture-model' };
+  writeFileSync(rulesFile, JSON.stringify(rules));
+  const project = path.join(f.root, 'target'); mkdirSync(project); execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const first = path.join(f.root, 'context-scheduling.json');
+  writeFileSync(first, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project, text: '检查' }) }] }));
+  const timer = path.join(f.root, 'context-timer.json');
+  writeFileSync(timer, JSON.stringify({ events: [{ type: 'timer.due', subject: 'scheduling:card-delegate:312' }] }));
+  const output = [];
+  try {
+    await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model', contextFile: first }, { ...f.client, emit: value => output.push(value) });
+    const session = output.at(-1).session;
+    rules.agents.bridge.model = 'fixture-model-2';
+    rules.agents.buddy.model = 'fixture-model-2';
+    writeFileSync(rulesFile, JSON.stringify(rules));
+    const text = await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model-2', contextFile: timer, resume: session, prompt: '复查' }, f.client);
+    assert.equal(text, '完成');
+    const next = f.fakes.at(-1);
+    assert.ok(next.requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session'), '定时复查轮回原项目续接，而不是报续接失败');
+    assert.equal(next.requests.find(item => item.method === 'session/new'), undefined);
+  } finally { f.manager.dispose(); }
+});
 
 test('WorkBuddy 桥接输出可被调度会话读取完整答复', async () => {
   const { finalMessageFromStdout } = await import('../src/run-output.mjs');

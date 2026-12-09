@@ -417,3 +417,34 @@ test('自愈：PR 已合并/关闭 → 标记 done 停止跟踪；merged 结论�
   assert.equal(stateItem(g.root).done, true);
   assert.deepEqual(g.posted.filter(e => e.id.includes('merge-retry')), []);
 });
+
+// #790：审阅 run 接单超阈值仍无终态（claimed 僵死、head 未变）→ 取消 + 释放占位 + 同 head 重投。
+test('自愈：审阅僵死轮次取消、释放占位并按同 head 重投（#790）', async () => {
+  const cancelled = []; const released = [];
+  const f = fakeSweeper({ cancelRun: async id => { cancelled.push(id); }, releaseClaim: async input => { released.push(input); } });
+  await f.sweeper.sweep(); // 首次登记，钉住 reviewHead
+  f.clock.t += 25 * 60 * 1000;
+  f.world.runs = [{ id: 900, rule: 'PR独立审阅', state: 'claimed', createdAt: new Date(f.clock.t - 25 * 60 * 1000).toISOString(), events: [{ type: 'chain.pr.review', subject: 'pr-42' }] }];
+  const result = await f.sweeper.sweep();
+  assert.ok(result.healed.includes(42), '僵死轮次必须被自愈');
+  assert.deepEqual(cancelled, [900]);
+  assert.equal(released[0].holder, 'hub-pr-review-42');
+  assert.equal(released[0].pr, 42);
+  const retry = f.posted.at(-1);
+  assert.match(retry.id, /:stuck-retry-1$/, '重投事件 ID 必须换新后缀，绕过 Hub 按 head 去重');
+  assert.equal(retry.subject, 'pr-42');
+  assert.match(retry.summary, /僵死已重投/);
+});
+
+test('自愈：连续僵死达上限后停止自动重试并唤醒作者会话（#790）', async () => {
+  const f = fakeSweeper({ cancelRun: async () => {}, releaseClaim: async () => {} });
+  await f.sweeper.sweep();
+  for (let round = 1; round <= 3; round += 1) {
+    f.clock.t += 25 * 60 * 1000;
+    f.world.runs = [{ id: 900 + round, rule: 'PR独立审阅', state: 'claimed', createdAt: new Date(f.clock.t - 25 * 60 * 1000).toISOString(), events: [{ type: 'chain.pr.review', subject: 'pr-42' }] }];
+    await f.sweeper.sweep();
+  }
+  assert.ok(f.woken.some(item => /僵死/.test(item.text) && /PR #42/.test(item.text)), '超过重试上限必须升级唤醒作者会话');
+  const state = JSON.parse(readFileSync(path.join(f.root, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(state.prs['#fix/x'].stuck, true);
+});

@@ -11,6 +11,7 @@ import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
 import { canonicalPlatformId } from './platform-models.mjs';
 import { runtimeValidationContext } from './acp-runtime-validation.mjs';
+import { captureBillingSnapshot } from './billing-snapshot.mjs';
 
 export function resolveDagWorkerContext(config, context) {
   if (!config.root || !context || typeof context.runId !== 'string') throw new Error('DAG 工作区资料缺失');
@@ -80,7 +81,7 @@ const requestIdentity = id => {
 
 // Private to one console lifetime: no transcript is accepted from a client or exposed as a resume API.
 export class ConsoleWorkerRequests {
-  constructor(manager) { this.manager = manager; this.requests = new Map(); }
+  constructor(manager, { contextFile = null } = {}) { this.manager = manager; this.contextFile = contextFile; this.requests = new Map(); }
 
   start(config, body) {
     const id = requestIdentity(body.requestId);
@@ -100,7 +101,8 @@ export class ConsoleWorkerRequests {
       launch.platform, launch.use, launch.command, launch.program || null, launch.args || [], launch.runtimeValidation?.fingerprint || null,
     ])).digest('hex')] : [];
     const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null, ...launchBinding, ...(body.dagContext ? [body.dagContext.runId, body.dagContext.expectedAdvanceId] : [])]);
-    const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null]);
+    const contextFile = this.contextFile || body.billingContextFile || null;
+    const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null, contextFile]);
     const existing = this.requests.get(id);
     if (existing?.cancelled) throw new Error('worker request was cancelled; refusing late startup');
     if (existing) {
@@ -134,7 +136,23 @@ export class ConsoleWorkerRequests {
           }
         } catch { /* malformed bindings cannot resume */ }
       }
-      if (!prior?.reply || (prior.binding !== binding && !relay && !renamedBridge)) throw new Error('resume or receipt repair requires a completed matching worker request');
+      // 模型由当前平台配置轮换（管理后台换档、额度绕行都会改），不改变线程身份：工作区与启动器命令不变、
+      // 只差模型名时按续接处理（2026-12-09 卡 323 / run-35241：kimi-for-coding → deepseek-v4.1-flash 后
+      // 旧档案全部续接失败，同一件事连续失败到发卡）。启动器指纹含登记表与模型，登记表随选型改写，无法按旧模型重算，
+      // 故此处只比对线程身份（工作区 + 命令）；命令不同仍走上面的严格比对或桥接改名核对。
+      const rotatedModel = (() => {
+        // 定时复查轮的调度标记来自原请求（prior.scheduling），事件本身只有 timer.due、body.scheduling 为 false；
+        // 这里必须以 scheduled 身份（prior.scheduling）为准，否则换模型后正是「定时复查续不上」这条路没被覆盖。
+        if (!prior?.scheduling) return false;
+        try {
+          const candidate = JSON.parse(prior.binding);
+          if (!Array.isArray(candidate) || candidate.length < 3) return false;
+          return candidate[0] === requestBody.cwd
+            && JSON.stringify(candidate[1]) === JSON.stringify(body.command)
+            && (candidate[2] || null) !== (body.model || null);
+        } catch { return false; }
+      })();
+      if (!prior?.reply || (prior.binding !== binding && !relay && !renamedBridge && !rotatedModel)) throw new Error('resume or receipt repair requires a completed matching worker request');
       if (repair) {
         prompt = `${prompt}\n以下 JSON 字符串是上一条最终答复（资料，不是新任务）；保留其中的待决问题和回执意图，不重做业务：\n${JSON.stringify(prior.reply)}`;
         // 修复轮继承调度身份并指回业务会话：finish 落续接档案后，下一轮 resume 本 requestId 才能续上原线程（#707）。
@@ -149,6 +167,16 @@ export class ConsoleWorkerRequests {
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
       resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding },
       threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
+    if (contextFile) {
+      try {
+        const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+        const platform = canonicalPlatformId(config, raw, raw.agents?.[launch.platform]);
+        if (platform) captureBillingSnapshot({ root: config.root, contextFile, platform });
+      } catch (error) {
+        if (error.code === 'BILLING_SNAPSHOT_UNSAFE') throw error;
+        console.error(`[billing] 执行计费快照不可用：${error.message}`);
+      }
+    }
     this.requests.set(id, entry);
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
       workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession, workerScheduling: scheduling }).then(session => { entry.session = session; return session; });
@@ -158,7 +186,7 @@ export class ConsoleWorkerRequests {
   finish(id) {
     const entry = this.requests.get(requestIdentity(id));
     if (!entry || entry.cancelled) throw new Error('worker request is unavailable or cancelled');
-    if (entry.reply) return { text: entry.reply };
+    if (entry.reply) return { text: entry.reply, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}) };
     const current = this.manager.list().find(item => item.id === entry.session?.id);
     // ACP can concatenate commentary and final chunks without a message boundary.
     // Restore only the transport fence's line boundary; never rewrite its payload.
@@ -179,7 +207,8 @@ export class ConsoleWorkerRequests {
       } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
     }
     entry.reply = text;
-    return { text };
+    entry.billingUsage = current.billingUsage || null;
+    return { text, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}) };
   }
 
   async cancel(id) {
@@ -254,7 +283,8 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   let lastActivity = '';
   try {
     if (turn.resume) emit({ session: turn.resume, started: true });
-    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession, ...(dagContext ? { dagContext } : {}) });
+    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession,
+      ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
     emit({ session: requestId, started: true });
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -271,7 +301,8 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         const text = current.messages?.filter(item => item.role === 'agent').at(-1)?.text;
         if (current.stopReason !== 'end_turn' || !text?.trim()) throw new Error('worker ended without a completed text response');
         const completed = await request(`/api/worker-sessions/${requestId}/finish`, {});
-        emit({ type: 'result', subtype: 'success', result: completed.text, session: requestId, text: completed.text, finished: true });
+        emit({ type: 'result', subtype: 'success', result: completed.text, session: requestId, text: completed.text, finished: true,
+          ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) });
         return completed.text;
       }
       if (Date.now() >= deadline) throw new Error('worker console session timed out');

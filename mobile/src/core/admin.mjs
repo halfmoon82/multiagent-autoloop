@@ -67,7 +67,8 @@ export function initialAdminDraft(data) {
   }
   const sessions = clone(object(data.sessions));
   for (const kind of ['design', 'normal']) if (!sessions[kind]?.platform) sessions[kind] = { ...object(object(data.suggested).sessions)[kind] };
-  return { enabled: data.enabled === true, platforms, roles: clone(object(data.roles)), sessions };
+  const billingByPlatform = Object.fromEntries(array(data.platforms).map(platform => [platform.id, platform.billingMode || 'unknown']));
+  return { enabled: data.enabled === true, platforms, roles: clone(object(data.roles)), sessions, billingByPlatform };
 }
 
 export function adminPreviewLines(data, draft) {

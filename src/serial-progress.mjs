@@ -30,13 +30,32 @@ const text = (value, max = 300) => String(value ?? '').slice(0, max);
 
 // 链文件词干认领的规则名（词边界前缀），与 public/status-sections.mjs 同一条边界规则：
 // 'v6' 命中 'V6串行推进'，但不命中 'V6x串行推进'。chain-closeout.mjs 复用本实现。
-export function chainRuleNames(sourceFile, rules = []) {
+// 链与规则的关联有三条确定来源（#447）：
+// 1) 链文件显式声明（rules/meta.chainRules，精确规则名）；2) 规则带 serial 标记（规则名可与词干无关，
+//    如「执行波串行推进」配 serial: "mtexec"）；3) 规则名以词干开头（历史约定，V6/Phase1 等）。
+// 词干匹配必须在词边界处命中：'v6' 匹配 'V6串行推进' 但不匹配 'V6x串行推进'。
+export function chainRuleNames(sourceFile, rules = [], declared = []) {
   const stem = String(sourceFile || '').replace(/-serial\.json$/i, '').toLowerCase();
-  if (!stem) return [];
-  return rules.filter(item => {
-    const name = text(item?.name).toLowerCase();
-    return name.startsWith(stem) && !/^[a-z0-9]/.test(name.slice(stem.length));
-  }).map(item => item.name);
+  const byName = new Map((Array.isArray(rules) ? rules : []).filter(item => item?.name).map(item => [String(item.name), item]));
+  const names = [];
+  for (const raw of Array.isArray(declared) ? declared : []) {
+    const name = text(raw).trim();
+    if (name && byName.has(name) && !names.includes(name)) names.push(name);
+  }
+  if (!stem) return names;
+  for (const item of byName.values()) {
+    const name = String(item.name);
+    if (names.includes(name)) continue;
+    const serial = text(item?.serial).toLowerCase();
+    const prefixHit = name.toLowerCase().startsWith(stem) && !/^[a-z0-9]/.test(name.toLowerCase().slice(stem.length));
+    // 规则自己声明的任务类型前缀也认亲：「执行波串行推进」发出 mtexec.* 事件，即可认领 mtexec-serial 链，
+    // 不必给真实规则手写 serial 标记（2026-12-09 主人问询后改用此口径）。
+    const types = [...(Array.isArray(item?.when?.types) ? item.when.types : []), ...(Array.isArray(item?.emits?.types) ? item.emits.types : [])]
+      .map(type => text(type).toLowerCase()).filter(Boolean);
+    const typeHit = types.some(type => type.startsWith(`${stem}.`));
+    if (serial === stem || prefixHit || typeHit) names.push(name);
+  }
+  return names;
 }
 const isoOrNull = value => { const raw = text(value, 40).trim(); if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw; const time = Date.parse(raw); return raw && Number.isFinite(time) ? new Date(time).toISOString() : null; };
 const validPercent = value => Number.isInteger(value) && value >= 0 && value <= 100 ? value : null;
@@ -79,20 +98,23 @@ export function computeChainProgress(chain) {
   return { percent, currentId: lastNode };
 }
 
+function declaredRuleNames(data) {
+  for (const raw of [data?.rules, data?.meta?.chainRules, data?.chainRules]) {
+    if (!Array.isArray(raw)) continue;
+    const names = raw.map(item => text(item).trim()).filter(Boolean);
+    if (names.length) return names;
+  }
+  return [];
+}
+
 export function mapChainProject(fileName, data, rules = []) {
   const direct = text(data?.project, 500).trim();
   if (direct) return direct;
   const meta = text(data?.meta?.project, 500).trim();
   if (meta) return meta;
-  const stem = fileName.replace(/-serial\.json$/i, '').toLowerCase();
-  if (stem) {
-    // 前缀必须在词边界处匹配：'v6' 命中 'V6串行推进' 但不能命中 'V6x串行推进'（stem 后不能紧跟 ascii 字母数字）
-    const rule = rules.find(item => {
-      const name = text(item?.name).toLowerCase();
-      return name.startsWith(stem) && !/^[a-z0-9]/.test(name.slice(stem.length));
-    });
-    if (rule) return text(rule.cwd, 500).trim() || '未识别';
-  }
+  const names = chainRuleNames(fileName, rules, declaredRuleNames(data));
+  const rule = names.length ? rules.find(item => item?.name === names[0]) : null;
+  if (rule) return text(rule.cwd, 500).trim() || '未识别';
   return '未识别';
 }
 
@@ -132,6 +154,7 @@ export function parseChainFile(raw, sourceFile, rules = []) {
   return {
     sourceFile,
     project: mapChainProject(sourceFile, data, rules),
+    declaredRules: declaredRuleNames(data),
     nodes,
     order: chainNodeOrder(normalized),
     percent,

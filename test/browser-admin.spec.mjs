@@ -93,6 +93,9 @@ try {
   await page.getByRole('button', { name: '管理后台', exact: true }).click();
   await page.getByRole('heading', { name: '管理后台' }).waitFor();
   await page.getByRole('heading', { name: '平台分档模型' }).waitFor();
+  await page.getByRole('heading', { name: '平台计费方式' }).waitFor();
+  assert.equal(await page.getByLabel('Claude Code 计费方式').inputValue(), 'unknown');
+  await page.evaluate(() => { const node = document.querySelector('[aria-label="Claude Code 计费方式"]'); node.value = 'pay-as-you-go'; node.dispatchEvent(new Event('change', { bubbles: true })); });
 
   // 平台 = 宿主程序：Codex 上三个执行者只算一个「Codex」平台；脚本不算平台；读不到清单的 Gemini 改手填
   const platformNames = await page.locator('tr[data-platform] .admin-name').evaluateAll(nodes => nodes.map(n => n.firstChild.textContent.trim()));
@@ -195,6 +198,7 @@ try {
   assert.equal(saved.rules.find(r => r.when.types?.includes('scheduling.message')).to, 'coord-acp-codex-full-tier-heavy');
   assert.ok(readdirSync(root).some(f => /^rules\.json\.bak-.*platform-models$/.test(f)));
   assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'platform-models.json'), 'utf8')).fullAccessByPlatform, { antigravity: true, 'codex-full': true, claude: true });
+  assert.equal(JSON.parse(readFileSync(path.join(root, 'platform-models.json'), 'utf8')).billingByPlatform.claude, 'pay-as-you-go');
   // 已保存后，没配三档的 Gemini 标「新发现」
   await page.locator('tr[data-platform="gemini"] .pill', { hasText: '新发现' }).waitFor();
   await page.screenshot({ path: path.join(output, 'console-admin.png'), fullPage: true });

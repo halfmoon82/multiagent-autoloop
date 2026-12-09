@@ -333,3 +333,15 @@ test('matchesProject treats a project alias path as the same project', async () 
   assert.equal(matchesProject('/moved/app', '/a/app', projects), true);
   assert.equal(matchesProject('/other/app', '/a/app', projects), false);
 });
+
+// #88 第三条：环形总进度视图与 chip 同口径标注（链累计缺费用/历史回填中）——用规格断言固化。
+test('chainUsageText：缺费用与回填中在环形详情同口径标注（#88）', async () => {
+  const { chainUsageText } = await import('../public/views.mjs');
+  const missingCost = chainUsageText({ tokens: 1234, backfillPending: false, missingCostRounds: 2 });
+  assert.match(missingCost, /费用未上报/);
+  assert.match(missingCost, /2 轮未上报费用/);
+  const backfilling = chainUsageText({ tokens: 10, backfillPending: true, missingCostRounds: 0 });
+  assert.match(backfilling, /历史补全中/);
+  const empty = chainUsageText({ tokens: 0, backfillPending: false, missingCostRounds: 0 });
+  assert.match(empty, /暂无用量/);
+});

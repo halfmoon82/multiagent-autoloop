@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "designId": "cost-accounting-mode-and-statuses-20261209",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-09-billing-mode-design.html",
+      "sha256": "f5025100ae3be3590c4df4dd973651331303fed97da084d01d3e46838805897c"
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "billing-settings",
+      "route": "管理后台→平台与模型",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "unconfigured",
+        "subscription",
+        "payg"
+      ],
+      "interactions": [
+        "choose-billing-mode",
+        "save-billing-mode"
+      ],
+      "referencePaths": [
+        "docs/2026-12-09-billing-mode-design.html"
+      ]
+    },
+    {
+      "id": "cost-status",
+      "route": "总览、项目、DAG/串行链与归档中的现有费用位置",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "unconfigured",
+        "subscription",
+        "payg-priced",
+        "payg-unavailable"
+      ],
+      "interactions": [
+        "read-cost-status"
+      ],
+      "referencePaths": [
+        "docs/2026-12-09-billing-mode-design.html"
+      ]
+    }
+  ]
+}

@@ -11,9 +11,23 @@ const text = value => String(value ?? '').trim();
 
 export function nodeDoneEventsFromRoot(root) {
   if (!root || typeof root !== 'object' || Array.isArray(root)) return [];
-  if (root.nodeId !== ROOT_NODE || !Array.isArray(root.prs)) return [];
+  if (root.nodeId !== ROOT_NODE) return [];
   const runId = text(root.runId);
   if (!runId) return [];
+  // 整链完成（#446）：根 run 进入 done 即产出 dag.chain.complete 事件——事件生产者由控制器状态派生，
+  // 不再依赖调度会话按提示词手工投递（此前生产里没有任何代码发出该类型事件）。
+  const chainDone = text(root.status) === 'done' ? [{
+    type: 'dag.chain.complete',
+    id: `dag.chain.complete:${runId}`,
+    runId,
+    planId: text(root.planId) || null,
+    project: root.project ?? null,
+    summary: `整条链已完成：${text(root.planId) || runId}`,
+    detail: { nodes: (Array.isArray(root.nodes) ? root.nodes : []).filter(node => node?.state === 'accepted').length, prs: (Array.isArray(root.prs) ? root.prs : []).filter(pr => pr?.state === 'merged').length },
+    completedAt: text(root.finishedAt) || text(root.updatedAt) || null,
+    at: text(root.finishedAt) || text(root.updatedAt) || null,
+  }] : [];
+  if (!Array.isArray(root.prs)) return chainDone;
   const titles = new Map((Array.isArray(root.nodes) ? root.nodes : []).map(node => [text(node?.id), text(node?.title)]));
   const events = [];
   for (const pr of root.prs) {
@@ -36,7 +50,7 @@ export function nodeDoneEventsFromRoot(root) {
       at: pr.mergedAt ?? null,
     });
   }
-  return events;
+  return [...events, ...chainDone];
 }
 
 export function createNodeEventSource({ directory } = {}) {
