@@ -242,6 +242,69 @@ test('startDagControllers：启动恢复未终结 DAG、有界频率、重复 ti
   mgr.stop();
 });
 
+test('a synchronous wake at tick startup stays single-flight and runs once afterward', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-sync-wake-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') }); mkRoot(store);
+  let hold = false; let active = 0; let maxActive = 0; let ticks = 0;
+  const releases = [];
+  const mgr = startDagControllers({ config: { root: dir }, store, request: async () => ({}),
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+    build: async () => ({ async tick() {
+      ticks++; active++; maxActive = Math.max(maxActive, active);
+      if (hold) await new Promise(resolve => releases.push(resolve));
+      active--;
+    } }) });
+  await mgr.tickOnce();
+  const before = ticks; hold = true;
+  const listRuns = store.listRuns.bind(store); let wake = true;
+  store.listRuns = () => {
+    if (wake) { wake = false; mgr.tickOnce(); }
+    return listRuns();
+  };
+  const tick = mgr.tickOnce();
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    await turn();
+    assert.equal(maxActive, 1, 'guard must be set before runOnce can synchronously trigger a wake');
+    assert.equal(ticks, before + 1);
+    releases.shift()(); await turn();
+    assert.equal(ticks, before + 2, 'synchronous wake schedules exactly one trailing tick');
+    releases.shift()(); await tick;
+  } finally {
+    mgr.stop(); for (const release of releases) release(); await tick;
+  }
+});
+
+test('stop before the scheduled startup tick prevents adoption and leaves no controller lock', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-stop-startup-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') }); const root = mkRoot(store);
+  let built = 0;
+  const mgr = startDagControllers({ config: { root: dir }, store, request: async () => ({}),
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+    build: async () => { built++; return { async tick() {} }; } });
+  const tick = mgr.tickOnce(); mgr.stop(); await tick;
+  assert.equal(built, 0);
+  assert.throws(() => statSync(path.join(store.directory, `${root.runId}.controller.lock`)), { code: 'ENOENT' });
+});
+
+test('wake before the first tick microtask still schedules a trailing tick', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-early-wake-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') }); mkRoot(store);
+  let ticks = 0;
+  const mgr = startDagControllers({ config: { root: dir }, store, request: async () => ({}),
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+    build: async () => ({ async tick() { ticks++; } }) });
+  t.after(() => mgr.stop());
+  await mgr.tickOnce(); const before = ticks;
+  const first = mgr.tickOnce(); const second = mgr.tickOnce();
+  assert.equal(first, second, 'overlapping callers share one completion promise');
+  await first;
+  assert.equal(ticks, before + 2, 'wake before runOnce begins must survive');
+});
+
 test('startDagControllers：另一进程持锁时不接管；装配失败只记日志不影响其它', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dag-rt-'));
   const directory = path.join(dir, 'dag-runs');

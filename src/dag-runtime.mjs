@@ -213,10 +213,14 @@ export function startDagControllers({ config, store, directory = path.join(confi
   const tickOnce = () => {
     if (stopped) return Promise.resolve();
     if (inflight) { pendingRerun = true; return inflight; }
-    inflight = (async () => {
-      try { do { pendingRerun = false; await runOnce(); } while (pendingRerun && !stopped); }
+    pendingRerun = false;
+    // Install the guard before runOnce invokes synchronous hooks that may wake us again.
+    inflight = Promise.resolve().then(async () => {
+      try {
+        while (!stopped) { await runOnce(); if (!pendingRerun) break; pendingRerun = false; }
+      }
       finally { inflight = null; }
-    })();
+    });
     return inflight;
   };
   async function runOnce() {

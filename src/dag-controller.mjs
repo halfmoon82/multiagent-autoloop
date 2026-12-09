@@ -62,10 +62,11 @@ function verificationTail(tail) {
     if (typeof tail !== 'string') return '[failure output unavailable]';
     // Sanitize before slicing so the boundary cannot expose half of a credential.
     return tail.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-      .replace(/https?:\/\/[^\s<>"']*/gi, '[URL redacted]')
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']*/gi, '[URL redacted]')
       .replace(/\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]+/g, '***')
       .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
       .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer ***')
+      .replace(/(--[\w-]*(?:token|password|secret|api[_-]?key)[\w-]*(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
       .replace(/(\b[\w-]*(?:token|password|secret|api[_-]?key)[\w-]*["']?\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
       .slice(-2000);
   } catch { return '[failure output redacted]'; }
@@ -414,13 +415,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       // Background work only fills this mailbox; persisted node state has one writer (tick).
       void (async () => {
         try { task.result = await publisher.verify({ nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, base: n.prepareBase, commit: verification.commit }); }
-        catch (error) { task.error = error; }
+        catch (error) { task.failed = true; task.error = error; }
         finally { task.done = true; }
       })();
     }
     await Promise.resolve();
     if (!task.done) return;
-    if (task.error) { verifications.delete(id); throw task.error; }
+    if (task.failed) { verifications.delete(id); throw task.error ?? new Error('验证设施失败（未提供错误信息）'); }
     const ver = task.result;
     applyVerification(root, id, n, ver);
     if (ver.slotStateChanged) {

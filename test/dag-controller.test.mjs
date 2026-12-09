@@ -235,6 +235,29 @@ test('unstructured verification output is masked instead of serializing possible
   assert.ok(!prompt.includes('private-fixture'));
 });
 
+test('verify-failed retry masks non-HTTP credential URLs and command-line secrets', async () => {
+  const s = setup([mkNode('a')]);
+  const secrets = ['ssh-user-secret', 'ssh-password-secret', 'ftp-query-secret', 'flag-token-secret', 'flag-password-secret'];
+  s.publisher.verify = async () => ({ ok: false, tests: { exitCode: 1,
+    tail: 'ssh://ssh-user-secret:ssh-password-secret@example.test/repo\nftp://example.test/log?token=ftp-query-secret\nrunner --access-token flag-token-secret --password "flag-password-secret"\nAssertionError: missing fixture' } });
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  const prompt = s.hub.last('a', 'dev').prompt;
+  assert.match(prompt, /AssertionError: missing fixture/);
+  for (const secret of secrets) assert.ok(!prompt.includes(secret), secret);
+});
+
+test('verification rejected without an Error recovers on the same attempt', async () => {
+  const s = setup([mkNode('a')]);
+  s.publisher.verify = async () => { throw undefined; };
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'verifying');
+  s.publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 } });
+  await s.ctl.tick();
+  assert.ok(s.hub.last('a', 'review'), 'failed mailbox must be cleared so verification can restart');
+  assert.equal(s.runOf('a').attempt, 1);
+  assert.equal(s.publisher.calls.filter(call => call[0] === 'commitPr').length, 1);
+});
+
 test('unknown 后控制器重启：仍隔离并换槽恢复，旧晚到回执不覆盖 successor', async () => {
   const s = setup([mkNode('a')]);
   await s.ctl.tick(); s.claimAll();
