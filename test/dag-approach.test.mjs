@@ -76,6 +76,46 @@ test('saved platform remains selectable when discovery favors a more privileged 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('availability is checked on the selected executor rather than a same-host alias', async () => {
+  const root = mkdtempSync(path.resolve('test/approach-probe-alias-'));
+  const put = (name, data) => writeFileSync(path.join(root, name), JSON.stringify(data));
+  try {
+    put('rules.json', { agents: {
+      a: { use: 'codex', access: 'edit' },
+      b: { use: 'claude', access: 'edit', program: 'candidate-cli' },
+      alias: { use: 'claude', access: 'full', program: 'alias-cli' },
+    } });
+    put('platform-models.json', { enabled: true, platforms: {
+      a: { light: 'a', standard: 'a', heavy: 'a' },
+      b: { light: 'b', standard: 'b', heavy: 'b' },
+    }, roles: { dev: { primary: 'a', fallback: 'b' } } });
+    const run = { role: 'dev', agent: 'a' };
+    const brokenCandidate = createCrossPlatformApproachChooser({ config: { root },
+      probe: agent => ({ executable: agent.program !== 'candidate-cli' }) });
+    assert.equal((await brokenCandidate({ run })).platform, undefined, 'a healthy alias cannot mask a broken candidate');
+    const healthyCandidate = createCrossPlatformApproachChooser({ config: { root },
+      probe: agent => ({ executable: agent.program !== 'alias-cli' }) });
+    assert.equal((await healthyCandidate({ run })).platform, 'b', 'a broken alias cannot hide a healthy candidate');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an unrelated executor probe failure does not prevent choosing a healthy fallback', async () => {
+  const root = mkdtempSync(path.resolve('test/approach-probe-unrelated-'));
+  const put = (name, data) => writeFileSync(path.join(root, name), JSON.stringify(data));
+  try {
+    put('rules.json', { agents: { a: { use: 'codex' }, b: { use: 'claude' }, unrelated: { use: 'acp', command: ['other-cli'] } } });
+    put('platform-models.json', { enabled: true, platforms: {
+      a: { light: 'a', standard: 'a', heavy: 'a' },
+      b: { light: 'b', standard: 'b', heavy: 'b' },
+    }, roles: { dev: { primary: 'a', fallback: 'b' } } });
+    const choose = createCrossPlatformApproachChooser({ config: { root }, probe: agent => {
+      if (agent.use === 'acp') throw new Error('unrelated probe failed');
+      return {};
+    } });
+    assert.equal((await choose({ run: { role: 'dev', agent: 'a' } })).platform, 'b');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('single-platform and missing or corrupt runtime state return tier escalation', async () => {
   const root = mkdtempSync(path.resolve('test/approach-fallback-'));
   const put = (name, data) => writeFileSync(path.join(root, name), JSON.stringify(data));

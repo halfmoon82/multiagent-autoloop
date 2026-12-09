@@ -26,14 +26,15 @@ export function createCrossPlatformApproachChooser({ config, probe } = {}) {
       const blocked = new Set(readDetours(config).filter(item => item?.status === 'detoured').map(item => platformId(item.blockedAgent)));
       const order = [settings.roles?.[role]?.fallback, ...Object.keys(settings.platforms)].filter(Boolean).map(platformId);
       const blockedHosts = new Set([...blocked].map(id => raw.agents[id]).filter(Boolean).map(host));
-      const platforms = discoverPlatforms(raw, { ...(probe ? { probe } : {}), catalog: {}, includeAntigravity: false, preferred: order });
       for (const id of new Set(order)) {
         const agent = raw.agents[id];
-        const platform = agent && platforms.find(item => host(raw.agents[item.id]) === host(agent));
         const tiers = settings.platforms[id];
         const allowedAccess = role === 'review' ? ['read', 'edit', 'full'] : ['edit', 'full'];
-        if (id === current || !agent || host(agent) === currentHost || !platform || platform.verdict === 'broken' || blocked.has(id) || blockedHosts.has(host(agent)) || !allowedAccess.includes(agent.access ?? 'edit')) continue;
+        if (id === current || !agent || host(agent) === currentHost || blocked.has(id) || blockedHosts.has(host(agent)) || !allowedAccess.includes(agent.access ?? 'edit')) continue;
         if (!['light', 'standard', 'heavy'].every(tier => typeof tiers?.[tier] === 'string' && tiers[tier].trim())) continue;
+        // Probe the selected executor: same-host aliases may use different programs or providers.
+        const [platform] = discoverPlatforms({ agents: { [id]: agent } }, { ...(probe ? { probe } : {}), catalog: {}, includeAntigravity: false });
+        if (!platform || platform.verdict === 'broken') continue;
         const tier = run?.tier || parseTierAgent(sourceAgentId(String(run?.agent || '')))?.tier || 'standard';
         const model = tiers[bumpTier(tier, 1)];
         return { reason: `cross-platform: ${current} -> ${id}`, tierBump: 1, platform: id, model };
