@@ -1,6 +1,12 @@
+import { billingLabel } from '../mobile/src/core/billing.mjs';
 import { statusLabel, projectName , modelDisplay } from './format.mjs';
 export function billingText(run) {
   const usage = run.usage || {};
+  if (run?.usageNoModel) return '不需要模型';
+  if (usage.billing) {
+    const tokens = Number.isFinite(usage.input) || Number.isFinite(usage.output) ? ((usage.input || 0) + (usage.output || 0)).toLocaleString('en-US') + ' Token' : '';
+    return [billingLabel(usage), tokens].filter(Boolean).join(' · ');
+  }
   if (typeof usage.cost === 'number') return `$${usage.cost.toFixed(2)}${typeof usage.officialCost?.amount === 'number' ? ` · 官价估算 $${usage.officialCost.amount.toFixed(2)}` : ''}`;
   if (typeof usage.officialCost?.amount === 'number') return `官价估算 $${usage.officialCost.amount.toFixed(2)}`;
   if (typeof usage.input === 'number' || typeof usage.output === 'number') return `${(usage.input || 0) + (usage.output || 0)} Token · 费用未上报`;
@@ -11,11 +17,11 @@ export function billingText(run) {
 export function projectUsageText(label, usage) {
   // 如实标注必须在任何分支都跟着走：既无费用又无 Token 时也要交代"补全中/未上报/长期未完成"。
   const notes = usageNotes(usage);
-  if (!usage || !usage.reported) return `${label} · 暂无用量${notes}`;
+  if (!usage || (!usage.reported && !usage.billing)) return `${label} · 暂无用量${notes}`;
   const fmt = value => Number(value || 0).toLocaleString('en-US');
   const tokens = fmt(usage.tokens);
   const split = (usage.input > 0 || usage.output > 0) ? `（入 ${fmt(usage.input)} / 出 ${fmt(usage.output)}）` : '';
-  const cost = [typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : null, typeof usage.officialCost === 'number' ? `官价估算 $${usage.officialCost.toFixed(2)}` : null].filter(Boolean).join(' · ') || null;
+  const cost = billingLabel(usage) || [typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : null, typeof usage.officialCost === 'number' ? `官价估算 $${usage.officialCost.toFixed(2)}` : null].filter(Boolean).join(' · ') || null;
   const token = usage.tokens > 0 ? `Token ${tokens}${split}` : null;
   if (cost && token) return `${label} · ${cost} · ${token}${notes}`;
   if (cost) return `${label} · ${cost}${notes}`;

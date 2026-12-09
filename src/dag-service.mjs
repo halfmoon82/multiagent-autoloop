@@ -145,8 +145,8 @@ export function withHubUsage(detail, hubRuns = [], models = {}, adapters = {}) {
       const usage = hubRun.usage && typeof hubRun.usage === 'object' && !Array.isArray(hubRun.usage) ? hubRun.usage : null;
       const adapter = String(adapters[agent] || '');
       const unreportable = !usage && UNREPORTABLE_USAGE_ADAPTERS.has(adapter);
-      const noModel = !usage && !unreportable && NO_MODEL_ADAPTERS.has(adapter);
-      return { ...nodeRun, agent, model: models[agent] || '未配置', ...(usage ? { usage } : {}), ...(unreportable ? { usageUnreportable: true } : {}), ...(noModel ? { usageNoModel: true } : {}) };
+      const noModel = NO_MODEL_ADAPTERS.has(adapter);
+      return { ...nodeRun, ...(Number.isSafeInteger(hubRun?.attempts) ? { hubAttempts: hubRun.attempts } : {}), agent, model: models[agent] || '未配置', ...(usage ? { usage } : {}), ...(unreportable ? { usageUnreportable: true } : {}), ...(noModel ? { usageNoModel: true } : {}) };
     }),
   };
 }

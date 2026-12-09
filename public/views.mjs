@@ -1,5 +1,6 @@
+import { billingLabel } from '../mobile/src/core/billing.mjs';
 import { formatState, formatTime, formatDateTime, formatElapsed, statusLabel, scheduleLabel, projectName, ruleLineStatus , formatModel } from './format.mjs';
-import { splitRunSections, projectForRun, projectForCard, projectActivity, matchesProject, latestChainsByProject, ruleProject, chainUsage, chainNodeExecutors, projectUsageText, usageNotes } from './status-sections.mjs';
+import { billingText, splitRunSections, projectForRun, projectForCard, projectActivity, matchesProject, latestChainsByProject, ruleProject, chainUsage, chainNodeExecutors, projectUsageText, usageNotes } from './status-sections.mjs';
 import { buildSerialView, progressOverview } from './progress-view.mjs';
 import { splitPassphrases } from '../mobile/src/features/passphrase/index.mjs';
 export function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
@@ -61,6 +62,7 @@ export function renderRuns(snapshot, rules = []) {
     const project = projectForRun(run, rules);
     const summary = el('p', `run-summary${run.error ? ' run-error' : ''}`, `${run.error || run.summary || '这一轮还没有结论。'}`);
     card.append(top, projectChip(project), summary);
+    if (run.usage?.billing || run.usageNoModel) card.append(el('div', 'row-meta', billingText(run)));
     if (run.link && /^(https?:|codex:|claude:)/.test(run.link)) { const link = el('a', 'text-button', '打开原会话'); link.href = run.link; link.rel = 'noreferrer'; card.append(link); }
     if (['claimed', 'queued'].includes(run.state)) { const actions = el('div', 'actions'); actions.append(button('停止这一轮', 'cancel', String(run.id), 'danger')); card.append(actions); }
     return card;
@@ -703,7 +705,7 @@ function countsChips(activity, cardsHere, today) {
     el('span', 'chip', `等待重试 ${activity.waiting}`),
     el('span', 'chip', `今日完成 ${activity.doneToday}`),
     el('span', 'chip', `待您处理 ${cardsHere} 张`),
-    el('span', 'chip', `今日费用 ${cost}${official}`),
+    el('span', 'chip', `今日费用 ${billingLabel(today) || cost + official}`),
   );
   return chips;
 }
@@ -715,6 +717,7 @@ export function chainUsageText(usage) {
   const tokens = (usage.tokens || 0).toLocaleString('en-US');
   // 台账还没翻到底（历史回填中）与未上报轮次都要如实标注，不把部分覆盖冒充全量。
   const notes = usageNotes(usage);
+  if (usage.billing) return `链累计 · ${tokens} Token · ${billingLabel(usage)}${notes}`;
   if (typeof usage.cost === 'number') return `链累计 · ${tokens} Token · $${usage.cost.toFixed(2)}${typeof usage.officialCost === 'number' ? ` · 官价估算 $${usage.officialCost.toFixed(2)}` : ''}${notes}`;
   if (typeof usage.officialCost === 'number') return `链累计 · ${tokens} Token · 官价估算 $${usage.officialCost.toFixed(2)}${notes}`;
   if (usage.tokens > 0) return `链累计 · ${tokens} Token · 费用未上报${notes}`;

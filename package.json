@@ -10,7 +10,7 @@
     "test": "node scripts/run-tests.mjs",
     "release": "node scripts/release.mjs",
     "start": "node scripts/start.mjs",
-    "test:browser": "node test/browser.spec.mjs && node test/browser-dag.spec.mjs && node test/browser-archive.spec.mjs && node test/browser-design-verify.spec.mjs && node test/browser-admin.spec.mjs && node test/browser-update-agents.spec.mjs && node test/browser-restart.spec.mjs"
+    "test:browser": "node test/browser.spec.mjs && node test/browser-dag.spec.mjs && node test/browser-archive.spec.mjs && node test/browser-design-verify.spec.mjs && node test/browser-admin.spec.mjs && node test/browser-update-agents.spec.mjs && node test/browser-restart.spec.mjs && node test/browser-cost-view.spec.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.0"

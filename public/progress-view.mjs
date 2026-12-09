@@ -34,7 +34,7 @@ const UNKNOWN_USAGE = '费用未上报 · Token 未上报';
 
 // 串行链 → 统一视图模型。usageText 由调用方按整条链的真实 Hub 计费口径提供，不编造节点级费用。
 // executors：{ [nodeId]: { agent, model, usage, running } }，每个节点自己最近一轮的实际执行者与自报用量（见 chainNodeExecutors）。
-const reported = usage => usage && ['input', 'output', 'cost'].some(key => typeof usage[key] === 'number' && Number.isFinite(usage[key]));
+const reported = usage => usage?.billing || usage && ['input', 'output', 'cost'].some(key => typeof usage[key] === 'number' && Number.isFinite(usage[key]));
 function serialNodeUsage(round) {
   if (round && reported(round.usage)) return `${round.running ? '本轮' : '最近一轮'} · ${formatUsage(sumUsage([{ usage: round.usage }]))}`;
   if (round?.running) return '本轮进行中 · 费用未上报 · Token 未上报';

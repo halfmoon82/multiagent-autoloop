@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { readBillingSnapshot } from './billing-snapshot.mjs';
 import { calculateProviderCost, PRICE_DATE, OPENAI_PRICE_SOURCE, SHORT_CONTEXT_MAX_INPUT, tokenCount } from './provider-cost.mjs';
@@ -6,21 +6,7 @@ import { ClaudeUsageCollector, nativeClaudeBillingUsage } from './provider-usage
 
 export const OFFICIAL_COST_PRICE_DATE = PRICE_DATE;
 export const OFFICIAL_COST_SOURCE = OPENAI_PRICE_SOURCE;
-const RESULT_TTL_MS = 15_000;
-const terminalCache = new Map();
-const runningCache = new Map();
-
 export const calculateCodexOfficialCost = options => calculateProviderCost({ ...options, provider: 'openai' });
-
-function runDirectories(root, runId) {
-  const runsRoot = path.join(root, 'worker', 'runs');
-  try {
-    return readdirSync(runsRoot)
-      .filter(name => new RegExp(`^${Number(runId)}-[0-9]+$`).test(name))
-      .sort((a, b) => Number(a.slice(a.lastIndexOf('-') + 1)) - Number(b.slice(b.lastIndexOf('-') + 1)))
-      .map(name => path.join(runsRoot, name));
-  } catch { return []; }
-}
 
 function completedUsageEvents(file) {
   const events = [];
@@ -103,35 +89,16 @@ function priceAccumulatedTurn(homeDir, threadId, usage) {
   return !sawTurn && knownModels.size === 1 ? calculateCodexOfficialCost({ model: [...knownModels][0], usage }) : null;
 }
 
-export function probeCodexRun({ root, homeDir = process.env.HOME, runId, terminal = true, now = () => Date.now() } = {}) {
-  const id = Number(runId);
-  if (!root || !Number.isSafeInteger(id) || id < 1 || !homeDir) return null;
-  const key = `${path.resolve(root)}:${id}`;
-  const remember = result => {
-    (terminal ? terminalCache : runningCache).set(key, { at: now(), result });
-    return result;
-  };
-  const terminalHit = terminalCache.get(key);
-  if (terminalHit) {
-    if (now() - terminalHit.at < RESULT_TTL_MS) return terminalHit.result;
-    terminalCache.delete(key);
-  }
-  const cached = runningCache.get(key);
-  if (!terminal && cached && now() - cached.at < RESULT_TTL_MS) return cached.result;
-
+function priceAttempts(attempts, homeDir) {
   let amount = 0;
   const models = new Set();
   let completed = 0;
   const sources = new Map();
   const seen = new Map();
   const events = [];
-  for (const dir of runDirectories(root, id)) {
-    const mode = readBillingSnapshot(dir)?.mode || 'unknown';
+  for (const { dir, mode, files } of attempts) {
     if (mode === 'subscription') continue;
     if (mode !== 'pay-as-you-go') { events.push({ mode }); continue; }
-    let files = [];
-    try { files = readdirSync(dir).filter(name => /^stdout-\d+\.log$/.test(name)).sort(); }
-    catch { events.push({ mode: 'unknown' }); continue; }
     for (const name of files) {
       const found = completedUsageEvents(path.join(dir, name));
       events.push(...(found.length ? found.map(event => ({ ...event, mode })) : [{ mode: 'unknown' }]));
@@ -141,7 +108,7 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
   for (const event of events) {
     if (event.mode === 'subscription') continue;
     if (event.mode !== 'pay-as-you-go') {
-      return remember(null);
+      return null;
     }
     if (event.providerResult) {
       const evidence = event.evidence;
@@ -149,17 +116,17 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
         const fingerprint = JSON.stringify([event.mode, evidence]);
         if (seen.has(event.identity)) {
           if (seen.get(event.identity) === fingerprint) continue;
-          return remember(null);
+          return null;
         }
         seen.set(event.identity, fingerprint);
       }
-      if (evidence?.version !== 1 || !Array.isArray(evidence.rows) || !evidence.rows.length || evidence.rows.length > 4096) return remember(null);
+      if (evidence?.version !== 1 || !Array.isArray(evidence.rows) || !evidence.rows.length || evidence.rows.length > 4096) return null;
       for (const row of evidence.rows) {
         const priced = calculateProviderCost({ provider: evidence.provider, model: row?.model, usage: row?.usage })
           || (evidence.provider === 'openai' && row?.usage?.input_tokens > SHORT_CONTEXT_MAX_INPUT
             ? priceAccumulatedTurn(homeDir, evidence.sessionId, row.usage) : null);
-        if (!priced) return remember(null);
-        if (evidence.provider === 'openai' && priced.model !== row.model) return remember(null);
+        if (!priced) return null;
+        if (evidence.provider === 'openai' && priced.model !== row.model) return null;
         amount += priced.amount; models.add(priced.model);
         if (priced.source) sources.set(priced.source, { source: priced.source, sourceUrl: priced.sourceUrl, priceDate: priced.priceDate, coverage: priced.coverage });
       }
@@ -171,7 +138,7 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
     const priced = event.threadId && (unique || event.usage?.input_tokens <= SHORT_CONTEXT_MAX_INPUT)
       ? priceAccumulatedTurn(homeDir, event.threadId, event.usage) : null;
     if (!priced) {
-      return remember(null);
+      return null;
     }
     amount += priced.amount;
     models.add(priced.model);
@@ -189,24 +156,101 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
     models: [...models].sort(),
     completedTurns: completed,
   } : null;
-  return remember(result);
+  return result;
 }
 
-export function attachOfficialCostToRuns({ root, homeDir, runs = [] } = {}) {
+// Build the directory index once per Hub page, not once per historical run.
+export function attemptIndex(root) {
+  const index = new Map();
+  if (!root) return index;
+  const base = path.join(root, 'worker', 'runs');
+  let names;
+  try { names = readdirSync(base); } catch { return index; }
+  for (const name of names) {
+    const match = /^(\d+)-(\d+)$/.exec(name);
+    if (!match) continue;
+    const id = Number(match[1]);
+    if (!index.has(id)) index.set(id, []);
+    index.get(id).push({ number: Number(match[2]), dir: path.join(base, name) });
+  }
+  return index;
+}
+
+// Polls may repeatedly project the same run into several views. File metadata and
+// immutable modes invalidate immediately; the TTL also refreshes external rollout evidence.
+const priceCache = new Map();
+function cachedPrice(attempts, homeDir, key, at) {
+  const signature = [];
+  for (const attempt of attempts) {
+    if (attempt.mode !== 'pay-as-you-go') continue;
+    try {
+      attempt.files = readdirSync(attempt.dir).filter(name => /^stdout-\d+\.log$/.test(name)).sort();
+      if (!attempt.files.length) return null;
+      for (const file of attempt.files) {
+        const stat = statSync(path.join(attempt.dir, file));
+        signature.push([attempt.dir, file, stat.size, stat.ctimeMs]);
+      }
+    } catch { return null; }
+  }
+  const stamp = JSON.stringify(signature);
+  const cached = priceCache.get(key);
+  if (cached?.stamp === stamp && at - cached.at < 15_000) return cached.result;
+  const result = priceAttempts(attempts, homeDir);
+  priceCache.set(key, { stamp, at, result });
+  if (priceCache.size > 1024) priceCache.delete(priceCache.keys().next().value);
+  return result;
+}
+
+export function runBilling({ root, homeDir = process.env.HOME, runId, attempts: expected, index = attemptIndex(root), now = Date.now }) {
+  const dirs = index.get(Number(runId)) || [];
+  const attempts = dirs.map(({ dir }) => ({ dir, mode: readBillingSnapshot(dir)?.mode || 'unknown' }));
+  const billing = {};
+  const observed = new Set(dirs.map(d => d.number));
+  const last = Math.max(1, Number.isSafeInteger(expected) ? expected : 0, ...observed);
+  const missing = last - observed.size;
+  if (missing > 0) billing.unknown = missing;
+  for (const { mode } of attempts) {
+    const state = mode === 'pay-as-you-go' ? 'unavailable' : mode;
+    billing[state] = (billing[state] || 0) + 1;
+  }
+  // Unknown attempts or incomplete paid evidence invalidate the whole estimate.
+  const officialCost = !billing.unknown && billing.unavailable && homeDir ? cachedPrice(attempts, homeDir, JSON.stringify([root, homeDir, runId]), now()) : null;
+  if (officialCost) {
+    billing.priced = billing.unavailable;
+    delete billing.unavailable;
+  }
+  return { billing, ...(officialCost ? { officialCost } : {}) };
+}
+
+export function probeCodexRun(options = {}) {
+  return runBilling(options).officialCost || null;
+}
+
+function withBilling(run, fields) {
+  const { officialCost, billing, ...raw } = run.usage || {};
+  return { ...run, usage: { ...raw, ...fields } };
+}
+
+export function hasBillingSnapshot(index, id) {
+  return (index.get(Number(id)) || []).some(({ dir }) => readBillingSnapshot(dir) !== null);
+}
+
+export function attachOfficialCostToRuns({ root, homeDir, runs = [], noModelAgents = new Set(), index = attemptIndex(root) } = {}) {
   return (runs || []).map(run => {
-    const usage = run?.usage && typeof run.usage === 'object' && !Array.isArray(run.usage) ? run.usage : {};
-    if (!run?.finishedAt && !['done', 'nothing'].includes(String(run?.state || ''))) return run;
-    const estimate = probeCodexRun({ root, homeDir, runId: run?.id });
-    return estimate ? { ...run, usage: { ...usage, officialCost: estimate } } : run;
+    if (!run?.finishedAt && !['done', 'nothing'].includes(run?.state)) return run;
+    if (!run.usage && !run.claimedAt && !['done', 'nothing'].includes(run.state)) return run;
+    if (run.usageNoModel || (noModelAgents.has(run.agent) && !hasBillingSnapshot(index, run.id))) return { ...run, usageNoModel: true };
+    return withBilling(run, runBilling({ root, homeDir, runId: run.id, attempts: run.attempts, index }));
   });
 }
 
 export function attachOfficialCostToNodeRuns({ root, homeDir, nodeRuns = [] } = {}) {
+  const index = attemptIndex(root);
   return (nodeRuns || []).map(run => {
-    const usage = run?.usage && typeof run.usage === 'object' && !Array.isArray(run.usage) ? run.usage : {};
-    const hubRun = run?.hub?.hubRun;
-    if (!Number.isSafeInteger(hubRun) || ['queued', 'claimed', 'running'].includes(String(run?.status || ''))) return run;
-    const estimate = probeCodexRun({ root, homeDir, runId: hubRun });
-    return estimate ? { ...run, usage: { ...usage, officialCost: estimate } } : run;
+    const runId = run?.hub?.hubRun;
+    if (!Number.isSafeInteger(runId) || ['queued', 'claimed', 'running'].includes(run.status)) return run;
+    if (run.usageNoModel && !hasBillingSnapshot(index, runId)) return run;
+    const { usageNoModel, ...modelRun } = run;
+    return withBilling(modelRun, runBilling({ root, homeDir, runId, attempts: run.hubAttempts, index }));
   });
 }

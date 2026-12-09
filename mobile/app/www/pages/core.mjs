@@ -442,8 +442,10 @@ export function filterSnapshotByProject(fullSnapshot, filter, filterModel) {
   const lines = fullSnapshot.state
     ? byProject(fullSnapshot.state.lines || [], filter, item => projectByRule.get(item?.name) || '')
     : [];
+  const projectToday = byProject(fullSnapshot.projectUsage?.projects || [], filter, item => item?.project)[0]?.today;
   const state = fullSnapshot.state ? {
     ...fullSnapshot.state,
+    ...(projectToday?.billing ? { spending: { today: projectToday } } : {}),
     runs: byProject(fullSnapshot.state.runs || [], filter, item => item?.project || item?.cwd),
     cards: byProject(fullSnapshot.state.cards || [], filter, item => item?.project || item?.cwd),
     lines,
