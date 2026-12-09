@@ -28,7 +28,7 @@ test('Claude 的输入不包含缓存，按两种写入时长分别计费', () =
     const result = calculateProviderCost({ provider: 'anthropic', model, usage: claudeUsage });
     assert.ok(Math.abs(result.amount - expected) < 1e-12);
     assert.equal(result.priceDate, '2026-12-09');
-    assert.match(result.sourceUrl, /platform.claude.com/);
+    assert.equal(new URL(result.sourceUrl).hostname, 'platform.claude.com');
   }
   assert.equal(calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, cache_creation: undefined } }), null);
   assert.equal(calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, cache_creation_input_tokens: undefined } }), null);
