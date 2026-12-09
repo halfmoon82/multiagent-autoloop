@@ -28,6 +28,7 @@ import { saveSessionAttachments, attachmentPrompt } from './session-attachments.
 import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
 import { captureSessionBillingSnapshot } from './billing-snapshot.mjs';
+import { ClaudeUsageCollector, promptBillingUsage } from './provider-usage.mjs';
 import { NativePermissionBridge } from './session-full-access.mjs';
 
 // 带附件时用户正文额度（附件清单另计，见 send）。
@@ -333,6 +334,7 @@ function toPublicSession(record) {
     planApproved: record.planApproved === true,
     prompt: record.prompt,
     stopReason: record.stopReason,
+    ...(record.billingUsage ? { billingUsage: structuredClone(record.billingUsage) } : {}),
     error: record.error,
     messages: record.messages.map(message => ({ ...message })),
     liveText: record.liveText,
@@ -859,6 +861,11 @@ export class SchedulingSessionManager {
 
     const touch = note => { record.updatedAt = this.now().toISOString(); return note; };
     const acpClient = client({ name: 'autoloop-console' })
+      .onNotification('_claude/sdkMessage', params => params, notification => {
+        if (record.use === 'claude' && record.status === 'running' && notification?.params?.sessionId === record.sessionId) {
+          record.claudeUsage?.observe(notification.params.message);
+        }
+      })
       .onRequest(methods.client.session.requestPermission, async request => {
         touch('permission');
         return { outcome: await this.#decidePermission(request?.params, record) };
@@ -912,7 +919,10 @@ export class SchedulingSessionManager {
       this.#checkWorkspace(record);
       this.#saveWorkspace(record);
       const mcpServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling) ? [buildHubMcpServer(this.runtimeRoot || undefined)] : [];
-      const nativeMeta = nativeGuard && use === 'claude' ? { _meta: { claudeCode: { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } } } : {};
+      const nativeMeta = use === 'claude' ? { _meta: { claudeCode: {
+        emitRawSDKMessages: [{ type: 'assistant' }],
+        ...(nativeGuard ? { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } : {}),
+      } } } : {};
       if (workerResume) {
         if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
         const loaded = await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers, ...nativeMeta });
@@ -2167,6 +2177,9 @@ ${manifest}`;
   }
 
   #runTurn(record, text, extraBlocks = []) {
+    record.billingUsage = null;
+    record.claudeUsage = new ClaudeUsageCollector();
+    record.multiplePromptResponses = false;
     // Each attempt clears old green before a prompt can fail or the process can disappear.
     if (record.runtimeValidation) record.runtimeValidation = beginRuntimeValidation(record.runtimeValidation, this.now());
     // 收口催办触发的这一轮：回复若带【收口汇报】段，按收口汇报入转录（不推送）。
@@ -2191,6 +2204,7 @@ ${manifest}`;
       // Antigravity 引导：原 prompt 可能先于引导 prompt 返回（甚至以 cancelled 让位），等全部返回才算本轮结束，
       // 以最后一个成功返回的结果为准；全部失败则沿用原结果。
       while (record.steerPrompts?.length) {
+        record.multiplePromptResponses = true;
         for (const result of await Promise.allSettled(record.steerPrompts.splice(0))) {
           if (result.status === 'fulfilled') response = result.value;
         }
@@ -2248,6 +2262,7 @@ ${manifest}`;
       } else this.#drainQueue(record);
     };
     record.promptTurn.then(response => {
+      record.billingUsage = record.multiplePromptResponses ? null : promptBillingUsage({ use: record.use, sessionId: record.sessionId, response, claude: record.claudeUsage });
       const interrupted = response?.stopReason && response.stopReason !== 'end_turn';
       return finish(interrupted ? '' : record.liveText.trim(), response?.stopReason, null);
     }).catch(error => finish('', null, error));

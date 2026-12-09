@@ -51,7 +51,7 @@ test('probe prices an accumulated turn only when per-request rollout evidence ma
   const dir = path.join(root, 'worker', 'runs', '555-1');
   mkdirSync(dir, { recursive: true });
   payg(dir);
-  const usage = { input_tokens: 300_000, cached_input_tokens: 100_000, output_tokens: 2_000 };
+  const usage = { input_tokens: 300_000, cached_input_tokens: 100_000, cache_write_input_tokens: 0, output_tokens: 2_000 };
   writeFileSync(path.join(dir, 'stdout-1.log'), [
     { type: 'thread.started', thread_id: threadId }, { type: 'turn.completed', usage },
   ].map(JSON.stringify).join('\n'));
@@ -97,12 +97,12 @@ test('probeCodexRun resolves each attempt thread model and sums only completed p
   payg(path.join(runs, '51-2'));
   writeFileSync(path.join(runs, '51-1', 'stdout-1.log'), [
     JSON.stringify({ type: 'thread.started', thread_id: threadA }),
-    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, output_tokens: 10_000 } }),
+    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }),
   ].join('\n'));
   writeFileSync(path.join(runs, '51-2', 'stdout-1.log'), [
     JSON.stringify({ type: 'thread.started', thread_id: threadB }),
     JSON.stringify({ type: 'turn.failed', error: { message: 'retry' } }),
-    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, output_tokens: 10_000 } }),
+    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }),
   ].join('\n'));
   const sessionDir = path.join(home, '.codex', 'sessions', '2026', '12', '04');
   mkdirSync(sessionDir, { recursive: true });
@@ -138,7 +138,7 @@ test('probeCodexRun retries a terminal miss after rollout model evidence arrives
   const dir = path.join(root, 'worker', 'runs', '54-1');
   mkdirSync(dir, { recursive: true });
   payg(dir);
-  writeFileSync(path.join(dir, 'stdout-1.log'), `${JSON.stringify({ type: 'thread.started', thread_id: threadId })}\n${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10 } })}\n`);
+  writeFileSync(path.join(dir, 'stdout-1.log'), `${JSON.stringify({ type: 'thread.started', thread_id: threadId })}\n${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 10 } })}\n`);
   assert.equal(probeCodexRun({ root, homeDir: home, runId: 54, now: () => 0 }), null);
 
   const sessionDir = path.join(home, '.codex', 'sessions', '2026', '12', '04');
@@ -156,7 +156,7 @@ test('attachOfficialCostToRuns preserves Hub cost and annotates only completed C
   const dir = path.join(root, 'worker', 'runs', '53-1');
   mkdirSync(dir, { recursive: true });
   payg(dir);
-  writeFileSync(path.join(dir, 'stdout-1.log'), `${JSON.stringify({ type: 'thread.started', thread_id: threadId })}\n${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10 } })}\n`);
+  writeFileSync(path.join(dir, 'stdout-1.log'), `${JSON.stringify({ type: 'thread.started', thread_id: threadId })}\n${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 10 } })}\n`);
   const sessionDir = path.join(home, '.codex', 'sessions', '2026', '12', '04');
   mkdirSync(sessionDir, { recursive: true });
   writeFileSync(path.join(sessionDir, `rollout-${threadId}.jsonl`), '{"type":"session_meta","model":"gpt-6-luna"}\n');

@@ -5,7 +5,7 @@ const line = value => `${JSON.stringify(value)}\n`;
 
 // 最小假 ACP 适配器：首个 prompt 返回后依次下发 permissions 中的 session/request_permission，
 // 并按 id 收集控制台的裁决（outcomes[id]）。
-export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0, loadSession = false, waitForPermissions = false, sessionStartHook = false, sessionId = 'fake-session' } = {}) {
+export function fakeAcp({ permissions = [], updates = [], sdkMessages = [], promptResponse = {}, initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0, loadSession = false, waitForPermissions = false, sessionStartHook = false, sessionId = 'fake-session' } = {}) {
   const requests = [];
   const outcomes = {};
   const stdin = new PassThrough(); const stdout = new PassThrough(); const stderr = new PassThrough();
@@ -46,10 +46,11 @@ export function fakeAcp({ permissions = [], updates = [], initializeDelayMs = 0,
       else if (message.method === 'session/prompt') {
         setTimeout(() => {
           updates.forEach(update => stdout.write(line({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session', update } })));
+          sdkMessages.forEach(message => stdout.write(line({ jsonrpc: '2.0', method: '_claude/sdkMessage', params: { sessionId, message } })));
           if (waitForPermissions && permissions.length) pendingPrompt = message;
           permissions.forEach((params, i) => stdout.write(line({ jsonrpc: '2.0', id: `perm-${i}`, method: 'session/request_permission', params: { sessionId: 'fake-session', ...params } })));
           if (promptError) stdout.write(line({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: promptError } }));
-          else if (!pendingPrompt) respond(message, { stopReason });
+          else if (!pendingPrompt) respond(message, { stopReason, ...promptResponse });
         }, promptDelayMs);
       } else if (message.method === 'session/close' || message.method === 'session/cancel') respond(message, {});
     }
