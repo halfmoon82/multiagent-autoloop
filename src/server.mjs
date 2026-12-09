@@ -42,6 +42,7 @@ import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import { createPushDispatcher } from './push-dispatch.mjs';
 import { checkForUpdate, readConsoleVersion } from './update-check.mjs';
+import { checkHubUpdate } from './hub-update-check.mjs';
 import { handleMobileWrite, redeemPreviewTicket, sendPreviewHtml } from './mobile-write.mjs';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { createWhisperTranscriber, audioExtension, parseMultipartAudio, WhisperError, MAX_AUDIO_BYTES } from './whisper-transcribe.mjs';
@@ -514,6 +515,9 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, sessionLimitPayload(config));
   // 管理后台「检查更新」：服务端读 GitHub Releases（只读公开 API，不带令牌），按 v* tag 与根 package.json 版本比较。
   // 网络注入点 config.updateFetch 仅供测试；失败如实返回 status:'error'，不抛 5xx。
+  if (req.method === 'GET' && url.pathname === '/api/hub-update-check') {
+    return jsonResponse(res, 200, await checkHubUpdate({ root: config.root, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) }));
+  }
   if (req.method === 'GET' && url.pathname === '/api/update-check') {
     const current = readConsoleVersion();
     if (!current) return jsonResponse(res, 200, { status: 'error', kind: 'console', current: null, error: 'unknown-version', message: '无法读取本地版本号，不能比较。' });

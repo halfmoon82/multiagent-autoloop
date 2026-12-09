@@ -6,7 +6,7 @@ import { el, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
 import { initDag } from './dag-app.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
-import { mountUpdateCheck, handoffPrompt, pickConsoleProject } from './update-check.mjs';
+import { mountUpdateCheck, handoffPrompt, pickConsoleProject, mountHubUpdateCheck, hubHandoffPrompt } from './update-check.mjs';
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {} };
@@ -325,6 +325,8 @@ document.querySelectorAll('.admin-subnav a[data-admin-pane]').forEach(link => li
   });
 }));
 // 软件更新：「交给会话处理」预选本控制台仓库项目 + 普通会话，预填 GitHub 地址与更新命令；不自动创建。
+mountHubUpdateCheck({ api, host: $('hub-update-result'), button: $('hub-update-check'), badge: $('hub-update-badge'),
+  onHandoff: info => openNewSession({ kind: 'normal', prompt: hubHandoffPrompt(info) }) });
 mountUpdateCheck({
   api, host: $('update-result'), button: $('update-check'), badge: $('update-badge'),
   onHandoff: info => openNewSession({ project: pickConsoleProject(state.projects, info.repoPath), kind: 'normal', prompt: handoffPrompt(info) }),
