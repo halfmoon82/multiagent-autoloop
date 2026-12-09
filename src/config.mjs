@@ -164,6 +164,9 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
     // 调度会话全局上限（1–12）：越界回退 6 + 告警；告警原因透出给控制台如实展示。
     maxSessions: resolveMaxSessions(config.maxSessions, maxSessionsIssueText),
     maxSessionsWarning: maxSessionsIssueText,
+    // 本机 worker 的并发容量：只用于把排队原因说准（容量满 / 同一会话或规则串行），不参与调度裁定。
+    // 与中台 worker 同读 config.json.worker.capacity；缺失或非法给 null，界面不编造数字。
+    workerCapacity: Number.isSafeInteger(config.worker?.capacity) && config.worker.capacity > 0 ? config.worker.capacity : null,
     // 事件 API 用 source 密钥认证；缺失时保持 null，由调用处 fail closed，绝不回退 owner 密钥。
     sourceKey: typeof config.source?.key === 'string' && config.source.key ? config.source.key : null,
     rulesFile: path.join(root, 'rules.json'),
