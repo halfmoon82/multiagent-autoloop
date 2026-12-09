@@ -6,20 +6,34 @@ import { globSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { withSandbox } from './lib/with-sandbox.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
 
-const files = globSync('test/*.test.mjs', { cwd: root })
+const extra = process.argv.slice(2);
+// Node 24 的带值测试选项；值（如名称正则、reporter 路径）不能被当成测试目标。
+const stringOptions = [
+  'test-concurrency', 'test-coverage-branches', 'test-coverage-exclude',
+  'test-coverage-functions', 'test-coverage-include', 'test-coverage-lines',
+  'test-global-setup', 'test-isolation', 'experimental-test-isolation',
+  'test-name-pattern', 'test-reporter', 'test-reporter-destination',
+  'test-rerun-failures', 'test-shard', 'test-skip-pattern', 'test-timeout',
+  'import', 'require', 'loader', 'experimental-loader', 'conditions',
+];
+const { positionals, tokens } = parseArgs({ args: extra, strict: false, allowPositionals: true, tokens: true,
+  options: { ...Object.fromEntries(stringOptions.map(name => [name, { type: 'string', multiple: true }])),
+    require: { type: 'string', short: 'r', multiple: true }, conditions: { type: 'string', short: 'C', multiple: true } },
+});
+const targetIndexes = new Set(tokens.filter(token => token.kind !== 'option').map(token => token.index));
+const options = extra.filter((_, index) => !targetIndexes.has(index));
+const files = positionals.length ? positionals : globSync('test/*.test.mjs', { cwd: root })
   .sort()
   .map((f) => join(root, f));
 
-// 额外参数原样透传给 node --test（例如 --test-name-pattern=…）
-const extra = process.argv.slice(2);
-
 const code = await withSandbox(async (tmp) => {
-  const child = spawn(process.execPath, ['--test', ...extra, ...files], {
+  const child = spawn(process.execPath, ['--test', ...options, '--', ...files], {
     stdio: 'inherit',
     cwd: root,
     env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
