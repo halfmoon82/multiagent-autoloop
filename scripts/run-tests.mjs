@@ -11,12 +11,23 @@ import { withSandbox } from './lib/with-sandbox.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
 
-const files = globSync('test/*.test.mjs', { cwd: root })
-  .sort()
-  .map((f) => join(root, f));
-
-// 额外参数原样透传给 node --test（例如 --test-name-pattern=…）
+// Node 24 的带值测试选项不能被当成位置目标；参数仍原样透传。
 const extra = process.argv.slice(2);
+const valueOptions = new Set([
+  '--test-name-pattern', '--test-skip-pattern', '--test-concurrency', '--test-reporter',
+  '--test-reporter-destination', '--test-shard', '--test-timeout', '--test-isolation',
+  '--experimental-test-isolation', '--test-coverage-branches', '--test-coverage-functions',
+  '--test-coverage-lines', '--test-coverage-exclude', '--test-coverage-include',
+  '--test-global-setup', '--test-rerun-failures', '--require', '-r', '--import', '--conditions', '-C',
+]);
+let hasTarget = false;
+for (let i = 0; i < extra.length; i++) {
+  const arg = extra[i];
+  if (arg === '--') { hasTarget = i + 1 < extra.length; break; }
+  if (valueOptions.has(arg)) { i++; continue; }
+  if (!arg.startsWith('-')) { hasTarget = true; break; }
+}
+const files = hasTarget ? [] : globSync('test/*.test.mjs', { cwd: root }).sort().map((f) => join(root, f));
 
 const code = await withSandbox(async (tmp) => {
   const child = spawn(process.execPath, ['--test', ...extra, ...files], {

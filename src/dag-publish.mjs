@@ -2,7 +2,7 @@
 // 永远不做 deploy/release/凭据/对外通信。gh 与测试执行器由调用方注入（CI 离线用假实现）。
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { normalizeProjectPath } from './dag.mjs';
@@ -288,7 +288,48 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
     async verify({ nodeId, worktree, commit }) {
       const root = need(['run-tests'], 'verify');
       const before = (await changed(worktree)).sort().join('\n');
-      const tests = await runTests(worktree);
+      const cacheFile = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(String(commit ?? ''))
+        ? path.join(store.directory, 'test-cache', `${commit}.json`) : null;
+      const cleanAtCommit = async () => {
+        try {
+          const head = String(await rt.git(worktree, ['rev-parse', 'HEAD'])).trim();
+          // status 会执行项目 clean filter；只比较 index，再做无过滤器内容与执行位检查。
+          const staged = String(await rt.git(worktree, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--raw', '-z', 'HEAD']));
+          if (head !== commit || staged || (await changed(worktree)).length) return false;
+          const entries = String(await rt.git(worktree, ['ls-files', '--stage', '-z'])).split('\0').filter(Boolean);
+          return entries.every(entry => {
+            const file = entry.slice(entry.indexOf('\t') + 1);
+            const mode = lstatSync(path.join(worktree, file)).mode & 0o111 ? '100755' : '100644';
+            return entry.slice(0, 6) === mode;
+          });
+        } catch { return false; }
+      };
+      let tests = null;
+      const cleanBefore = cacheFile && !before && await cleanAtCommit();
+      if (cleanBefore) {
+        try {
+          const cached = JSON.parse(readFileSync(cacheFile, 'utf8'));
+          if (cached.commit === commit && cached.tests?.exitCode === 0) tests = cached.tests;
+        } catch { /* 损坏或缺失的缓存一律实跑 */ }
+      }
+      if (!tests) {
+        tests = await runTests(worktree);
+        if (cacheFile && tests.exitCode !== 0) {
+          try { rmSync(cacheFile, { force: true }); }
+          catch (error) { if (error.code !== 'ERR_FS_EISDIR' && error.code !== 'EISDIR') throw error; }
+        }
+        if (cleanBefore && tests.exitCode === 0 && await cleanAtCommit()) {
+          try {
+            mkdirSync(path.dirname(cacheFile), { recursive: true });
+            const temporary = `${cacheFile}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+            try {
+              writeFileSync(temporary, `${JSON.stringify({ commit, tests })}\n`, { mode: 0o600 });
+              renameSync(temporary, cacheFile);
+            }
+            finally { rmSync(temporary, { force: true }); }
+          } catch { /* 缓存不可写不影响测试结果 */ }
+        }
+      }
       const node = nodeOf(root, nodeId);
       const design = assertNodeDesignSnapshot(root, node).design;
       if (!design || tests.exitCode !== 0) {
