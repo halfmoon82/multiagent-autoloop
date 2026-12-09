@@ -100,3 +100,47 @@ export function mountUpdateCheck({ api, host, button, badge, onHandoff, copy = t
   button.addEventListener('click', () => { void run(); });
   return { run };
 }
+
+export function hubHandoffPrompt({ current, tag } = {}) {
+  const version = /^\d+\.\d+\.\d+$/.test(String(current || '')) ? `v${current}` : '未确定';
+  const target = TAG_RE.test(String(tag || '')) ? tag : '待核实';
+  return [
+    `请检查并处理 Hub 中台更新。本机版本：${version}；上游目标：${target}。`,
+    '先核对安装来源、本地修改和上游变更，检查控制台插件、规则与所有现有接线的兼容性。',
+    '更新前核实无活跃任务，建立并验证备份与回退点；无法确认时停止。',
+    '遵守既有维护流程，真实服务更新和重启须有独立授权。更新后验证中台、规则与接线；失败按回退方案处理并汇报。',
+  ].join('\n');
+}
+
+export function mountHubUpdateCheck({ api, host, button, badge, onHandoff } = {}) {
+  let busy = false;
+  async function run() {
+    if (busy) return; busy = true; button.disabled = true; button.textContent = '检查中…';
+    let result;
+    try { result = await api('/api/hub-update-check'); }
+    catch { result = { status: 'error', message: '无法连接控制台，请稍后重试。' }; }
+    const isNew = result.status === 'update-available';
+    const isLatest = result.status === 'up-to-date';
+    const unknown = result.status === 'unknown';
+    const tone = isNew ? 'new' : isLatest ? 'ok' : 'err';
+    badge.className = `status ${tone}`; badge.textContent = isNew ? '有新版本' : isLatest ? '已是最新' : unknown ? '无法确定' : '检查失败';
+    host.className = `update-result show ${tone}`;
+    const title = isNew ? `发现 Hub 新版本 ${result.tag}（当前 v${result.current}）。` : isLatest ? `当前 v${result.current} 已是最新。` : result.message || '检查失败，请重试。';
+    const nodes = [make('p', 'update-title', title)];
+    if (isNew || unknown) {
+      if (isNew && result.notes) nodes.push(make('pre', 'update-notes', result.notes));
+      const actions = make('div', 'update-actions');
+      const handoff = make('button', 'button primary', isNew ? '交给会话处理' : '交给会话检查');
+      handoff.type = 'button'; handoff.addEventListener('click', () => onHandoff?.(result)); actions.append(handoff);
+      if (isNew && /^v\d+\.\d+\.\d+$/.test(String(result.tag))) {
+        const link = make('a', 'button secondary', '查看上游发布');
+        link.href = `https://github.com/KKKKhazix/agent-autoloop/releases/tag/${result.tag}`; link.target = '_blank'; link.rel = 'noopener noreferrer'; actions.append(link);
+      }
+      nodes.push(actions, make('p', 'subtle', '打开新建会话并预填说明；创建会话后才开始处理。'));
+    } else if (!isLatest) {
+      const retry = make('button', 'button secondary', '重试'); retry.type = 'button'; retry.addEventListener('click', () => { void run(); }); nodes.push(retry);
+    }
+    host.replaceChildren(...nodes); busy = false; button.disabled = false; button.textContent = '检查更新';
+  }
+  button.addEventListener('click', () => { void run(); }); return { run };
+}
