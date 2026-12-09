@@ -21,6 +21,44 @@ test('calculateCodexOfficialCost fails closed for unknown models or cache write 
   assert.equal(calculateCodexOfficialCost({ model: 'gpt-6-luna', usage: { ...usage, input_tokens: 272_001 } }), null);
 });
 
+test('probe prices an accumulated turn only when per-request rollout evidence matches', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-long-turn-'));
+  const home = mkdtempSync(path.join(tmpdir(), 'official-cost-long-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(home, { recursive: true, force: true }); });
+  const threadId = 'ffff1111-2222-3333-4444-555566667777';
+  const dir = path.join(root, 'worker', 'runs', '555-1');
+  mkdirSync(dir, { recursive: true });
+  const usage = { input_tokens: 300_000, cached_input_tokens: 100_000, output_tokens: 2_000 };
+  writeFileSync(path.join(dir, 'stdout-1.log'), [
+    { type: 'thread.started', thread_id: threadId }, { type: 'turn.completed', usage },
+  ].map(JSON.stringify).join('\n'));
+  const sessionDir = path.join(home, '.codex', 'sessions', '2026', '12', '04');
+  mkdirSync(sessionDir, { recursive: true });
+  const request = { input_tokens: 150_000, cached_input_tokens: 50_000, output_tokens: 1_000, cache_write_input_tokens: 0 };
+  const total = { input_tokens: 300_000, cached_input_tokens: 100_000, output_tokens: 2_000, cache_write_input_tokens: 0 };
+  const rollout = [
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+    { type: 'turn_context', payload: { turn_id: 'turn-1', model: 'gpt-6-luna' } },
+    { type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: request, last_token_usage: request } } },
+    { type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: total, last_token_usage: request } } },
+    { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+  ];
+  writeFileSync(path.join(sessionDir, `rollout-${threadId}.jsonl`), rollout.map(JSON.stringify).join('\n'));
+  assert.equal(probeCodexRun({ root, homeDir: home, runId: 555 })?.amount, 0.022);
+  mkdirSync(path.join(root, 'worker', 'runs', '557-1'), { recursive: true });
+  writeFileSync(path.join(root, 'worker', 'runs', '557-1', 'stdout-1.log'), [
+    { type: 'thread.started', thread_id: threadId }, { type: 'turn.completed', usage }, { type: 'turn.completed', usage },
+  ].map(JSON.stringify).join('\n'));
+  assert.equal(probeCodexRun({ root, homeDir: home, runId: 557 }), null);
+  rollout[3].payload.info.last_token_usage = { ...request, input_tokens: 300_000 };
+  writeFileSync(path.join(sessionDir, `rollout-${threadId}.jsonl`), rollout.map(JSON.stringify).join('\n'));
+  mkdirSync(path.join(root, 'worker', 'runs', '556-1'), { recursive: true });
+  writeFileSync(path.join(root, 'worker', 'runs', '556-1', 'stdout-1.log'), [
+    { type: 'thread.started', thread_id: threadId }, { type: 'turn.completed', usage },
+  ].map(JSON.stringify).join('\n'));
+  assert.equal(probeCodexRun({ root, homeDir: home, runId: 556 }), null);
+});
+
 test('probeCodexRun resolves each attempt thread model and sums only completed priced turns', t => {
   const root = mkdtempSync(path.join(tmpdir(), 'official-cost-run-'));
   const home = mkdtempSync(path.join(tmpdir(), 'official-cost-home-'));
