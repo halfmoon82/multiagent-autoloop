@@ -1,5 +1,6 @@
 // 底部「已归档的任务环」区：只读展示，跟随顶部统一的项目筛选。
 // 自包含挂载（#archive-section），不依赖 app.mjs 的渲染循环，避免与环形视图互相打断。
+import { billingLabel } from '../mobile/src/core/billing.mjs';
 import { projectName, formatDateTime, formatNumber } from './format.mjs';
 
 const REFRESH_MS = 10000;
@@ -23,8 +24,9 @@ export function archiveUsageText(usage) {
   if (!usage) return '用量未上报';
   const tokens = Number(usage.tokens) || 0;
   const tokenText = tokens > 0 ? `Token ${formatNumber(tokens)}（入 ${formatNumber(usage.input)} / 出 ${formatNumber(usage.output)}）` : 'Token 未上报';
-  const costText = [typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : null, typeof usage.officialCost === 'number' ? `官价估算 $${usage.officialCost.toFixed(2)}` : null].filter(Boolean).join(' · ') || '费用未上报';
-  const partial = Number(usage.missingCostRounds) > 0 && typeof usage.cost === 'number' ? `（${formatNumber(usage.missingCostRounds)} 轮未上报费用，实际更高）` : '';
+  if (usage.noModel && !usage.billing) return '不需要模型';
+  const costText = billingLabel(usage) || [typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : null, typeof usage.officialCost === 'number' ? `官价估算 $${usage.officialCost.toFixed(2)}` : null].filter(Boolean).join(' · ') || '费用未上报';
+  const partial = !usage.billing && Number(usage.missingCostRounds) > 0 && typeof usage.cost === 'number' ? `（${formatNumber(usage.missingCostRounds)} 轮未上报费用，实际更高）` : '';
   return `${costText}${partial} · ${tokenText}`;
 }
 

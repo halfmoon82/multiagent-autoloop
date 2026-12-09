@@ -29,11 +29,12 @@ import { aggregateProjectUsage } from './project-usage.mjs';
 import { readArchive } from './archive.mjs';
 import { archiveSearchSummary } from './session-archive.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
-import { refreshUsage } from './chain-usage.mjs';
+import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns } from './dag-service.mjs';
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
+import { addBilling } from '../mobile/src/core/billing.mjs';
 import { attachOfficialCostToNodeRuns, attachOfficialCostToRuns } from './official-cost.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
@@ -491,12 +492,14 @@ const publicRestart = publicRestartRecord;
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
     const state = await hubRequest(config, '/v1/state');
-    const runs = attachOfficialCostToRuns({ root: config.root, runs: attachActualModels({ root: config.root, runs: state?.runs }) });
+    const runs = attachOfficialCostToRuns({ root: config.root, noModelAgents: noModelAgentsOf(config), runs: attachActualModels({ root: config.root, runs: state?.runs }) });
     const today = new Date();
     const todayRuns = runs.filter(run => ['done', 'nothing'].includes(run?.state) && new Date(run.finishedAt || run.createdAt || '').toDateString() === today.toDateString());
     const officialCost = todayRuns.reduce((sum, run) => sum + (Number(run?.usage?.officialCost?.amount) || 0), 0);
     const officialCostRounds = todayRuns.filter(run => typeof run?.usage?.officialCost?.amount === 'number').length;
-    const spending = officialCostRounds ? { ...state?.spending, today: { ...state?.spending?.today, officialCost, officialCostRounds } } : state?.spending;
+    const summary = {};
+    for (const run of todayRuns) addBilling(summary, run.usage?.billing);
+    const spending = summary.billing ? { ...state.spending, today: { ...state.spending?.today, ...summary, ...(officialCostRounds ? { officialCost, officialCostRounds } : {}) } } : state.spending;
     return jsonResponse(res, 200, { ...state, ...(spending ? { spending } : {}), runs });
   }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
@@ -651,8 +654,10 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/archive') {
     // 只读：规则文件缺失/损坏时退回只用项目根发现，不影响归档读取。
-    let rules = [];
-    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    let options = {};
+    try { options = readRuleOptions(config); } catch { /* 缺规则时仍可读取归档 */ }
+    const rules = options.rules || [];
+    const adapters = Object.fromEntries((options.agents || []).map(agent => [agent.id, agent.adapter]));
     let projects = [];
     try { projects = discoverGitProjects({ roots: config.projectRoots || [], rules }).map(item => item.path); } catch { projects = []; }
     const archive = readArchive({ root: config.root, projects });
@@ -670,7 +675,7 @@ async function handleApi(config, req, res, url) {
         const hubRuns = wanted.length ? await collectHubRuns(before => hubStatePage(config, before), wanted) : [];
         // 取不全（Hub 不可达/翻页上限）就不缓存也不给数：宁可写未上报，不给偏低的"最终值"。
         if (wanted.length && !wanted.every(id => hubRuns.some(run => Number(run?.id) === id))) return null;
-        return sumRunUsage(withNodeActualModels(config, withHubUsage(detail, hubRuns).nodeRuns));
+        return sumRunUsage(withNodeActualModels(config, withHubUsage(detail, hubRuns, {}, adapters).nodeRuns));
       },
     });
     return jsonResponse(res, 200, { archived });
@@ -679,8 +684,8 @@ async function handleApi(config, req, res, url) {
     const rules = readRuleOptions(config).rules || [];
     const usage = await refreshUsage({ config, rules, chains: [] });
     const state = await hubRequest(config, '/v1/state');
-    state.runs = attachOfficialCostToRuns({ root: config.root, runs: state?.runs });
-    return jsonResponse(res, 200, aggregateProjectUsage({ state, rules, cumulativeByRule: usage?.byRule, historicalProjects: usage?.projects }));
+    const runs = attachOfficialCostToRuns({ root: config.root, noModelAgents: noModelAgentsOf(config), runs: state?.runs });
+    return jsonResponse(res, 200, aggregateProjectUsage({ state: { ...state, runs }, rules, cumulativeByRule: usage?.byRule, historicalProjects: usage?.projects }));
   }
   if (req.method === 'GET' && url.pathname === '/api/closeouts') return jsonResponse(res, 200, { closeouts: readCloseouts(config.root) });
   if (req.method === 'GET' && url.pathname === '/api/devices') {

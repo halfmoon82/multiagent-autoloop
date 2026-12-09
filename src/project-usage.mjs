@@ -3,6 +3,7 @@
 // 累计优先用 chain-usage.mjs 台账（runs 全量翻页累加，真·自首次运行）——
 // Hub 规则行 usage 只是当日窗口，不能当累计；台账缺失时回退规则行并如实标注。
 // 缺失即如实标注未上报，不返回零费用冒充上报。
+import { addBilling } from '../mobile/src/core/billing.mjs';
 import { basename } from 'node:path';
 
 const isNum = value => typeof value === 'number' && Number.isFinite(value);
@@ -22,6 +23,7 @@ const sameLocalDay = (iso, now) => {
 const emptyAcc = () => ({ cost: null, officialCost: null, input: 0, output: 0, tokenReported: false, missingCostRounds: 0, unresolvedRounds: 0, backfillPending: false });
 function addUsage(acc, usage) {
   if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return;
+  addBilling(acc, usage.billing);
   if (isNum(usage.cost)) acc.cost = (acc.cost ?? 0) + usage.cost;
   if (isNum(usage.officialCost?.amount)) acc.officialCost = (acc.officialCost ?? 0) + usage.officialCost.amount;
   if (isNum(usage.input) || isNum(usage.output)) {
@@ -36,7 +38,8 @@ const finish = acc => ({
   input: acc.input,
   output: acc.output,
   tokens: acc.input + acc.output,
-  reported: acc.cost !== null || acc.officialCost !== null || acc.tokenReported,
+  ...(acc.billing ? { billing: acc.billing } : {}),
+  reported: Boolean(acc.billing) || acc.cost !== null || acc.officialCost !== null || acc.tokenReported,
   missingCostRounds: acc.missingCostRounds,
   unresolvedRounds: acc.unresolvedRounds,
   ...(acc.backfillPending ? { backfillPending: true } : {}),
@@ -44,6 +47,7 @@ const finish = acc => ({
 
 const isUsageMap = value => value && typeof value.get === 'function';
 const addTotals = (acc, totals) => {
+  addBilling(acc, totals.billing);
   acc.input += totals.input || 0;
   acc.output += totals.output || 0;
   if (isNum(totals.cost)) acc.cost = (acc.cost ?? 0) + totals.cost;

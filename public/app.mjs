@@ -209,7 +209,8 @@ function render() {
   const chatScrolls = Object.fromEntries([...document.querySelectorAll('.session-card, .run-card.archived')].map(card => { const key = card.dataset.session || card.dataset.archive; if (!key) return null; const log = card.querySelector('.chat-log'); if (!log || !log.offsetHeight) return null; return [key, { top: log.scrollTop, atBottom: log.scrollHeight - log.scrollTop - log.clientHeight < 40 }]; }).filter(Boolean));
   const filter = state.projectFilter;
   const scoped = scopedTotals(view.snapshot, view.rules, filter);
-  const spending = scopedSpending(view.snapshot, view.rules, filter);
+  const projectToday = filter && state.projectUsage?.find(item => matchesProject(item.project, filter))?.today;
+  const spending = projectToday?.billing ? projectToday : scopedSpending(view.snapshot, view.rules, filter);
   const summarySnapshot = scoped ? { ...view.snapshot, totals: scoped, spending: { today: spending } } : state.snapshot;
   replace('summary', renderSummary(summarySnapshot));
   // 总览项目进度：#progress-list 只放串行链；同一活跃 DAG run 的唯一渲染入口是下方 #dag-overview-list

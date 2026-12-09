@@ -4,6 +4,8 @@
 // 数据缺失一律用 emptyState / collection 明确标注，不编造状态、模型、费用或进度。
 // 上游文本全程是纯字符串，由调用方用 textContent 之类安全方式渲染。
 
+import { billingLabel } from './billing.mjs';
+
 export const MOBILE_PAGE_IDS = Object.freeze(['overview', 'rules', 'runs', 'todos', 'authorize']);
 export const MOBILE_PAGE_TITLES = Object.freeze({
   overview: '总览', rules: '调度规则', runs: '执行轮次', todos: '待我处理', authorize: '执行授权',
@@ -66,6 +68,11 @@ export const formatTokens = value => Number(value || 0).toLocaleString('en-US');
 // 计费口径与 public/status-sections.mjs billingText 一致：只信 Hub 自报值，缺失如实标注。
 export function billingText(run) {
   const usage = run?.usage && typeof run.usage === 'object' && !Array.isArray(run.usage) ? run.usage : {};
+  if (run?.usageNoModel) return '不需要模型';
+  if (usage.billing) {
+    const tokens = Number.isFinite(usage.input) || Number.isFinite(usage.output) ? ((usage.input || 0) + (usage.output || 0)).toLocaleString('en-US') + ' Token' : '';
+    return [billingLabel(usage), tokens].filter(Boolean).join(' · ');
+  }
   if (typeof usage.cost === 'number') return `$${usage.cost.toFixed(2)}${typeof usage.officialCost?.amount === 'number' ? ` · 官价估算 $${usage.officialCost.amount.toFixed(2)}` : ''}`;
   if (typeof usage.officialCost?.amount === 'number') return `官价估算 $${usage.officialCost.amount.toFixed(2)}`;
   if (typeof usage.input === 'number' || typeof usage.output === 'number') {
@@ -139,6 +146,8 @@ export function archiveUsageLabel(usage) {
   const hasCost = typeof usage.cost === 'number' && Number.isFinite(usage.cost);
   const officialCost = typeof usage.officialCost === 'number' && Number.isFinite(usage.officialCost) ? usage.officialCost : null;
   const tokenText = tokens > 0 ? `Token ${formatTokens(tokens)}` : null;
+  if (usage.noModel && !usage.billing) return '不需要模型';
+  if (usage.billing) return [billingLabel(usage), tokenText].filter(Boolean).join(' · ');
   if (hasCost && tokenText) return `费用 $${usage.cost.toFixed(2)}${officialCost !== null ? ` · 官价估算 $${officialCost.toFixed(2)}` : ''} · ${tokenText}`;
   if (hasCost) return `费用 $${usage.cost.toFixed(2)}${officialCost !== null ? ` · 官价估算 $${officialCost.toFixed(2)}` : ''} · Token 未上报`;
   if (officialCost !== null) return `官价估算 $${officialCost.toFixed(2)}${tokenText ? ` · ${tokenText}` : ''}`;

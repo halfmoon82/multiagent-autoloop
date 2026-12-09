@@ -1,3 +1,4 @@
+import { billingLabel, addBilling } from '../mobile/src/core/billing.mjs';
 import { modelDisplay } from './format.mjs';
 // DAG 前端数据模型：纯函数，输入 GET /api/dag-runs/:id 的详情，输出节点/波次/分段环/用量。
 // 缺失的 Agent、模型、费用一律如实标注，不编造。
@@ -17,20 +18,22 @@ const isNum = value => typeof value === 'number' && Number.isFinite(value);
 
 export function sumUsage(items = []) {
   let cost = null; let officialCost = null; let input = 0; let output = 0; let tokenReported = false;
+  const summary = {};
   for (const item of items) {
     const usage = item?.usage; if (!usage) continue;
+    addBilling(summary, usage.billing);
     if (isNum(usage.cost)) cost = (cost || 0) + usage.cost;
     if (isNum(usage.officialCost?.amount)) officialCost = (officialCost ?? 0) + usage.officialCost.amount;
     if (isNum(usage.input) || isNum(usage.output)) { tokenReported = true; input += usage.input || 0; output += usage.output || 0; }
   }
-  return { cost, ...(officialCost !== null ? { officialCost } : {}), input, output, tokens: input + output, reported: cost !== null || officialCost !== null || tokenReported };
+  return { ...summary, cost, ...(officialCost !== null ? { officialCost } : {}), input, output, tokens: input + output, reported: Boolean(summary.billing) || cost !== null || officialCost !== null || tokenReported };
 }
 export function formatUsage(usage) {
   const number = new Intl.NumberFormat('zh-CN');
   const tokenReported = usage.input > 0 || usage.output > 0 || usage.tokens > 0;
-  if (usage.unreportable && usage.cost === null && !tokenReported) return '该执行者不上报用量';
-  if (usage.noModel && usage.cost === null && !tokenReported) return '不需要模型';
-  const costText = [
+  if (!usage.billing && usage.unreportable && usage.cost === null && !tokenReported) return '该执行者不上报用量';
+  if (!usage.billing && usage.noModel && usage.cost === null && !tokenReported) return '不需要模型';
+  const costText = billingLabel(usage) || [
     isNum(usage.cost) ? `费用 $${usage.cost.toFixed(2)}` : null,
     isNum(usage.officialCost) ? `官价估算 $${usage.officialCost.toFixed(2)}` : null,
   ].filter(Boolean).join(' · ') || '费用未上报';
