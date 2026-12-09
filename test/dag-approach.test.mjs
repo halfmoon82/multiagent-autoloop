@@ -57,14 +57,14 @@ test('uses policy defaults and discovers the current executor from the DAG route
   assert.equal(out.platform, 'spare');
 });
 
-test('active quota detours exclude matching agent/model, including same-host aliases', async t => {
+test('active quota detours exclude the blocked platform, including other models and same-host aliases', async t => {
   const s = setup(t);
   s.raw.agents['critic-alias'] = { ...s.raw.agents.critic };
   s.save();
   s.write('detours.json', { detours: [{ status: 'detoured', blockedAgent: 'critic-alias', blockedModel: 'critic-heavy' }] });
   assert.equal((await s.choose({ run: s.run })).platform, 'spare');
   s.write('detours.json', { detours: [{ status: 'detoured', blockedAgent: 'critic-tier-light', blockedModel: 'critic-light' }] });
-  assert.equal((await s.choose({ run: s.run })).platform, 'critic');
+  assert.equal((await s.choose({ run: s.run })).platform, 'spare');
   s.write('detours.json', { detours: [{ status: 'reverted', blockedAgent: 'critic-tier-heavy' }] });
   assert.equal((await s.choose({ run: s.run })).platform, 'critic');
 });
@@ -144,4 +144,42 @@ test('missing or corrupt runtime files and probe failures do not throw', async t
   s.save();
   const brokenProbe = createCrossPlatformApproachChooser({ config: s.config, probe: () => { throw new Error('probe unavailable'); } });
   assert.deepEqual(await brokenProbe({ run: s.run }), fallback);
+});
+
+test('derives the failing route and bumped tier from the node contract when run.tier is absent', async t => {
+  const s = setup(t);
+  s.raw.rules.push({ to: 'critic-tier-light', when: { types: ['dag.demo.dev.light'] } });
+  s.save();
+  const run = { role: 'dev', project: path.join(repo, 'demo'), attempt: 3,
+    nodes: [{ id: 'repair', complexity: 'light', contract: { files: ['src/view.mjs'] } }] };
+  const out = await s.choose({ nodeId: 'repair', run });
+  assert.notEqual(out.platform, 'critic');
+  assert.equal(out.tier, 'standard');
+  assert.equal(out.model, `${out.platform}-standard`);
+});
+
+test('review escalation respects the sensitive-node heavy floor even with a stale light tier', async t => {
+  const s = setup(t);
+  const out = await s.choose({ nodeId: 'repair', run: { ...s.run, role: 'review', tier: 'light',
+    nodes: [{ id: 'repair', complexity: 'light', risk: ['security'] }] } });
+  assert.equal(out.tier, 'heavy');
+  assert.equal(out.model, 'critic-heavy');
+});
+
+test('controlled tier aliases in detour records exclude the same platform', async t => {
+  const s = setup(t);
+  s.raw.agents['critic-alias'] = { ...s.raw.agents.critic };
+  s.save();
+  s.write('detours.json', { detours: [{ status: 'detoured', blockedAgent: 'coord-acp-critic-alias-tier-light', blockedModel: 'old-model' }] });
+  assert.equal((await s.choose({ run: s.run })).platform, 'spare');
+});
+
+test('ambiguous actual routes preserve the default escalation instead of guessing a failed platform', async t => {
+  const s = setup(t);
+  s.raw.rules.push(
+    { to: 'engineer-tier-standard', when: { types: ['dag.demo.dev.standard'] } },
+    { to: 'critic-tier-standard', when: { types: ['dag.demo.dev.standard'] } },
+  );
+  s.save();
+  assert.deepEqual(await s.choose({ nodeId: 'repair', run: { role: 'dev', project: path.join(repo, 'demo'), tier: 'standard' } }), fallback);
 });

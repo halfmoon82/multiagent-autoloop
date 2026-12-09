@@ -4,14 +4,14 @@ import { discoverPlatforms, defaultProbe, parseTierAgent, tierAgentId } from './
 import { readDetours } from './detour.mjs';
 import { effectivePolicy, loadPolicy } from './detour-policy.mjs';
 import { defaultModelOf, sourceAgentId } from './session-execution.mjs';
-import { bumpTier, TIERS } from './dag-tier.mjs';
+import { nodeTier, TIERS } from './dag-tier.mjs';
 import { dagEventType } from './dag-runtime.mjs';
 
 const defaultApproach = () => ({ reason: 'auto-escalate-after-3-attempts', tierBump: 1 });
 
 // Returns a proposal for the runtime to dispatch; never edits routing or quota state.
 export function createCrossPlatformApproachChooser({ config, probe = defaultProbe } = {}) {
-  return async function chooseApproach({ run = {} } = {}) {
+  return async function chooseApproach({ nodeId, run = {} } = {}) {
     try {
       if (!config?.root) return defaultApproach();
       const raw = JSON.parse(readFileSync(config.rulesFile || path.join(config.root, 'rules.json'), 'utf8'));
@@ -19,6 +19,8 @@ export function createCrossPlatformApproachChooser({ config, probe = defaultProb
       const detours = readDetours(config);
       const roles = effectivePolicy(loadPolicy(config), run.project);
       const role = run.role || 'dev';
+      const node = run.nodes?.find(node => node.id === (nodeId || run.nodeId)) || { complexity: 'standard' };
+      const currentTier = TIERS.includes(run.tier) ? run.tier : nodeTier(node, role);
       const pair = roles[role] || {};
       const preferred = [...Object.values(roles).flatMap(pair => [pair.primary, pair.fallback]), ...Object.keys(settings.platforms || {})].filter(Boolean);
       const platforms = discoverPlatforms(raw, { catalog: {}, preferred, probe, includeAntigravity: false });
@@ -37,14 +39,16 @@ export function createCrossPlatformApproachChooser({ config, probe = defaultProb
       let current = run.platform || run.agent?.id || run.agent;
       if (!current && run.project) {
         const base = dagEventType(run.project, role);
-        const tiered = settings.enabled === true && TIERS.includes(run.tier) ? `${base}.${run.tier}` : base;
-        current = raw.rules?.find(rule => rule.when?.types?.includes(tiered))?.to
-          || raw.rules?.find(rule => rule.when?.types?.includes(base))?.to;
+        const tiered = settings.enabled === true ? `${base}.${currentTier}` : base;
+        let routes = (raw.rules || []).filter(rule => rule.when?.types?.includes(tiered));
+        if (!routes.length) routes = (raw.rules || []).filter(rule => rule.when?.types?.includes(base));
+        if (routes.length > 1) return defaultApproach();
+        current = routes[0]?.to;
       }
       current ||= pair.primary;
       const currentHost = hostOf(current);
       if (!currentHost || !platforms.some(platform => hostOf(platform.id) === currentHost)) return defaultApproach();
-      const tier = bumpTier(run.tier || parseTierAgent(sourceAgentId(current))?.tier || 'standard', 1);
+      const tier = nodeTier({ ...node, complexity: run.tier || parseTierAgent(sourceAgentId(current))?.tier || currentTier }, role, { bump: 1 });
       const candidates = platforms.filter(platform => platform.verdict !== 'broken' && hostOf(platform.id) !== currentHost)
         .sort((a, b) => Number(hostOf(b.id) === hostOf(pair.fallback)) - Number(hostOf(a.id) === hostOf(pair.fallback)));
       for (const platform of candidates) {
@@ -56,8 +60,7 @@ export function createCrossPlatformApproachChooser({ config, probe = defaultProb
         if (role !== 'review' && ((platform.access || 'edit') === 'read' || (agent.access || 'edit') === 'read')) continue;
         const model = defaultModelOf(agent);
         if (settings.enabled === true && model !== tiers[tier]) continue;
-        if (detours.some(detour => detour.status === 'detoured' && hostOf(detour.blockedAgent) === hostOf(platform.id)
-          && (!detour.blockedModel || detour.blockedModel === model))) continue;
+        if (detours.some(detour => detour.status === 'detoured' && hostOf(detour.blockedAgent) === hostOf(platform.id))) continue;
         return { reason: `auto-escalate-after-3-attempts: ${current} -> ${platform.id}`, tierBump: 1, platform: platform.id, agent: agentId, model, tier };
       }
     } catch { /* Unavailable runtime evidence preserves the existing escalation path. */ }
