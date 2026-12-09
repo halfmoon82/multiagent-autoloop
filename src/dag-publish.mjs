@@ -46,6 +46,7 @@ export function mapKnownDeviations({ root, node, evidence } = {}) {
 
 const execFileAsync = promisify(execFile);
 const TOKEN_UNAVAILABLE = '无法读取发布凭据（gh 登录 token）：push 已取消';
+const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 // 默认凭据源：gh CLI 已登录态。只取 token 字符串，任何失败/输出都不带进错误信息，避免泄露。
 export const defaultGhToken = async () => {
   let stdout;
@@ -98,6 +99,33 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
     return [...(node.contract?.files || []), ...(node.files || [])].map(normalizeProjectPath);
   };
   const changed = async cwd => worktreeChanges({ git: rt.git, cwd });
+  const cleanTestCommit = async (cwd, commit, changes) => {
+    if (changes || !COMMIT_SHA.test(commit || '')) return false;
+    try {
+      // status 还覆盖仅 index / 文件模式的变化，不能只比较工作文件字节。
+      if (String(await rt.git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']))) return false;
+      return String(await rt.git(cwd, ['rev-parse', 'HEAD'])).trim() === commit;
+    } catch { return false; }
+  };
+  const testCacheFile = (root, nodeId, commit) => path.join(store.directory, 'test-results', root.runId, nodeId, `${commit}.json`);
+  const readTestCache = (root, nodeId, commit) => {
+    try {
+      const cached = JSON.parse(readFileSync(testCacheFile(root, nodeId, commit), 'utf8'));
+      return cached?.commit === commit && cached.tests?.exitCode === 0 ? cached.tests : null;
+    } catch { return null; }
+  };
+  const writeTestCache = (root, nodeId, commit, tests) => {
+    const file = testCacheFile(root, nodeId, commit);
+    let temporary;
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      temporary = mkdtempSync(path.join(path.dirname(file), '.pending-'));
+      const record = path.join(temporary, 'result.json');
+      writeFileSync(record, `${JSON.stringify({ commit, tests })}\n`, { mode: 0o600 });
+      renameSync(record, file);
+    } catch { /* 缓存不可用时下次实跑，不影响本次测试结果。 */ }
+    finally { if (temporary) rmSync(temporary, { recursive: true, force: true }); }
+  };
   // worker 可能先 git commit：scope 必须同时覆盖未提交状态和 base..HEAD 已提交差异。
   const committed = async (cwd, base) => String(await rt.git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', base, 'HEAD']) ?? '').split('\0').filter(Boolean);
   const nodeOf = (root, nodeId) => {
@@ -288,7 +316,15 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
     async verify({ nodeId, worktree, commit }) {
       const root = need(['run-tests'], 'verify');
       const before = (await changed(worktree)).sort().join('\n');
-      const tests = await runTests(worktree);
+      const cacheable = await cleanTestCommit(worktree, commit, before);
+      const cachedTests = cacheable ? readTestCache(root, nodeId, commit) : null;
+      // 强制实跑前淘汰旧通过记录，失败或中断后不能回到过时的成功结果。
+      if (!cachedTests && COMMIT_SHA.test(commit || '')) rmSync(testCacheFile(root, nodeId, commit), { force: true });
+      const tests = cachedTests ?? await runTests(worktree);
+      if (!cachedTests && cacheable && tests.exitCode === 0
+        && await cleanTestCommit(worktree, commit, (await changed(worktree)).join('\n'))) {
+        writeTestCache(root, nodeId, commit, tests);
+      }
       const node = nodeOf(root, nodeId);
       const design = assertNodeDesignSnapshot(root, node).design;
       if (!design || tests.exitCode !== 0) {

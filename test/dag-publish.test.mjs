@@ -16,7 +16,7 @@ import { verifyDesign as verifyDesignModule } from '../src/design-verify.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const node = (id, files) => ({ id, depends_on: [], contract: { files } });
-async function boot({ actions = ALLOWED_ACTIONS, designBaseline = null, designInScope = false, verifyDesign, ui = false, aFiles = null, readToken = async () => 'test-gh-token', approvedVerifiers = null } = {}) {
+async function boot({ actions = ALLOWED_ACTIONS, designBaseline = null, designInScope = false, verifyDesign, ui = false, aFiles = null, readToken = async () => 'test-gh-token', approvedVerifiers = null, testRunner = async () => ({ exitCode: 0, summary: '1 passed' }) } = {}) {
   const { project, remote } = makeRepo();
   if (approvedVerifiers) {
     const primaryPath = 'docs/design/demo/verify.mjs'; const fallbackPath = 'docs/design/demo/fallback.mjs';
@@ -43,12 +43,13 @@ async function boot({ actions = ALLOWED_ACTIONS, designBaseline = null, designIn
     async findPr(a) { return [...this.prs].find(([, p]) => p.head === a.branch)?.[0] ?? null; },
     async prHead(url) { return this.prs.get(url).sha; }, async mergePr(url) { this.merged.push(url); return {}; },
     closed: [], async closePr(url, a) { this.closed.push([url, a.comment]); } };
-  const tests = []; const runTests = async (cwd) => { tests.push(cwd); return { exitCode: 0, summary: '1 passed' }; };
-  const pub = createPublisher({ store, rootRunId: root.runId, rt, gh, runTests, verifyDesign, baseRef: 'refs/heads/main', readToken });
+  const tests = []; const runTests = async (cwd) => { tests.push(cwd); return testRunner(cwd); };
+  const publisherOptions = { store, rootRunId: root.runId, rt, gh, runTests, verifyDesign, baseRef: 'refs/heads/main', readToken };
+  const pub = createPublisher(publisherOptions);
   const ctx = { nodeId: 'a', slot: 1, branch: 'feat/a', worktree: rt.slotPath(1), runId: root.runId, base: prepared.baseCommit };
   const write = (rel, c) => { mkdirSync(path.dirname(path.join(ctx.worktree, rel)), { recursive: true }); writeFileSync(path.join(ctx.worktree, rel), c); };
   const evidenceDir = path.join(storeDirectory, 'design-evidence', root.runId, 'a');
-  return { project, remote, store, root, rt, gh, pub, ctx, write, tests, mirror, evidenceDir };
+  return { project, remote, store, root, rt, gh, pub, ctx, write, tests, mirror, evidenceDir, publisherOptions };
 }
 
 test('commitPr：只提交文件范围内改动，推送分支，创建 PR 并回传 SHA；重复调用幂等', async () => {
@@ -77,6 +78,89 @@ test('verify：在槽位跑离线测试并回传证据；前后槽位状态变�
   const ver = await t.pub.verify({ ...t.ctx, commit: 'whatever' });
   assert.equal(ver.ok, true); assert.equal(t.tests[0], t.ctx.worktree);
   assert.equal(ver.tests.exitCode, 0);
+});
+
+test('verify：干净精确 SHA 的成功测试持久缓存，新 publisher 命中，不同 SHA 重跑', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'first\n'); const firstPr = await t.pub.commitPr(t.ctx);
+  const first = await t.pub.verify({ ...t.ctx, commit: firstPr.commit });
+  const cached = await createPublisher(t.publisherOptions).verify({ ...t.ctx, commit: firstPr.commit });
+  assert.equal(t.tests.length, 1, '相同干净 SHA 不得再调用 runTests');
+  assert.deepEqual(cached.tests, first.tests);
+  assert.equal(cached.slotStateChanged, false);
+  t.write('src/a.mjs', 'second\n'); const secondPr = await t.pub.commitPr(t.ctx);
+  await t.pub.verify({ ...t.ctx, commit: secondPr.commit });
+  assert.equal(t.tests.length, 2, '新 SHA 必须实跑');
+  await t.pub.verify({ ...t.ctx, commit: firstPr.commit });
+  assert.equal(t.tests.length, 3, 'HEAD 与 commit 不同，即使有旧缓存也必须实跑');
+});
+
+test('verify：未暂存、未跟踪、仅 index 变化与文件模式变化均不复用缓存', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  const verify = () => t.pub.verify({ ...t.ctx, commit: pr.commit });
+  await verify();
+  t.write('src/a.mjs', 'dirty\n'); await verify();
+  t.write('src/a.mjs', 'clean\n');
+  t.write('untracked.txt', 'new\n'); await verify();
+  rmSync(path.join(t.ctx.worktree, 'untracked.txt'));
+  t.write('src/a.mjs', 'staged\n'); sh(t.ctx.worktree, 'add', 'src/a.mjs');
+  t.write('src/a.mjs', 'clean\n'); await verify();
+  sh(t.ctx.worktree, 'reset', '-q', 'HEAD', '--', 'src/a.mjs');
+  sh(t.ctx.worktree, 'update-index', '--chmod=+x', 'src/a.mjs'); await verify();
+  assert.equal(t.tests.length, 5, '任何未提交状态都要实跑');
+});
+
+test('verify：失败、测试写脏工作区或测试切换 HEAD 均不产生成功缓存', async (testContext) => {
+  for (const mode of ['failure', 'dirty', 'head-change']) {
+    await testContext.test(mode, async () => {
+      let once = true;
+      const t = await boot({ testRunner: async cwd => {
+        if (once) {
+          once = false;
+          if (mode === 'failure') return { exitCode: 1, summary: 'failed' };
+          if (mode === 'dirty') writeFileSync(path.join(cwd, 'generated.txt'), 'test output');
+          if (mode === 'head-change') sh(cwd, 'checkout', '-q', 'HEAD^');
+        }
+        return { exitCode: 0, summary: 'passed' };
+      } });
+      t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+      await t.pub.verify({ ...t.ctx, commit: pr.commit });
+      if (mode === 'dirty') rmSync(path.join(t.ctx.worktree, 'generated.txt'));
+      if (mode === 'head-change') sh(t.ctx.worktree, 'checkout', '-q', pr.commit);
+      await t.pub.verify({ ...t.ctx, commit: pr.commit });
+      await t.pub.verify({ ...t.ctx, commit: pr.commit });
+      assert.equal(t.tests.length, 2, '无效首次结果必须重跑，之后才可缓存');
+    });
+  }
+});
+
+test('verify：损坏、SHA 错配或非零退出缓存 fail closed 重跑', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  const cache = path.join(t.store.directory, 'test-results', t.root.runId, 'a', `${pr.commit}.json`);
+  const verify = () => t.pub.verify({ ...t.ctx, commit: pr.commit });
+  await verify();
+  assert.ok(existsSync(cache), '通过结果应原子写到运行目录');
+  const valid = JSON.parse(readFileSync(cache, 'utf8'));
+  for (const contents of ['{broken', JSON.stringify({ ...valid, commit: 'b'.repeat(40) }), JSON.stringify({ ...valid, tests: { exitCode: 1 } })]) {
+    writeFileSync(cache, contents); await verify();
+  }
+  assert.equal(t.tests.length, 4);
+  await verify(); assert.equal(t.tests.length, 4, '修复缓存后可复用');
+});
+
+test('verify：已有成功缓存后，强制实跑失败必须使旧成功记录失效', async () => {
+  let exitCode = 0;
+  const t = await boot({ testRunner: async () => ({ exitCode }) });
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  const verify = () => t.pub.verify({ ...t.ctx, commit: pr.commit });
+  await verify();
+  t.write('untracked.txt', 'dirty\n'); exitCode = 1;
+  assert.equal((await verify()).ok, false);
+  rmSync(path.join(t.ctx.worktree, 'untracked.txt'));
+  exitCode = 0; await verify();
+  assert.equal(t.tests.length, 3, '恢复干净后不得复用失败前的旧成功缓存');
 });
 
 test('merge：远端 PR head 与已审 SHA 不一致拒绝；一致则合并，快照未授权 squash-merge 拒绝', async () => {
