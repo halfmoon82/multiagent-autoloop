@@ -588,6 +588,17 @@ test('预览票据：设备鉴权签发，兑换一次性，HTML 流仅预览放
 });
 
 // App 管理后台「最大会话数」：隧道只放行 /api/mobile/*，故走设备鉴权的专用路径，与网页同一份数据与校验。
+test('App 会话收口自检开关需设备认证，读写同一配置', async t => {
+  const ctx = await setup(t);
+  const auth = { token: ctx.deviceToken };
+  writeFileSync(path.join(ctx.root, 'config.json'), JSON.stringify({ keep: 'me' }));
+  assert.ok([401, 403].includes((await mobileFetch(ctx.url, '/api/mobile/session-closeout-setting')).status));
+  assert.equal((await (await mobileFetch(ctx.url, '/api/mobile/session-closeout-setting', auth)).json()).enabled, true);
+  assert.equal((await mobileFetch(ctx.url, '/api/mobile/session-closeout-setting', { method: 'PUT', body: { enabled: false }, ...auth })).status, 200);
+  assert.equal(JSON.parse(readFileSync(path.join(ctx.root, 'config.json'))).sessionCloseoutEnabled, false);
+  assert.equal((await mobileFetch(ctx.url, '/api/mobile/session-closeout-setting', { method: 'PUT', body: { enabled: 'false' }, ...auth })).status, 400);
+});
+
 test('App 最大会话数：未绑定设备拒绝；绑定设备可读、可写，非法值 400 且原值不变', async t => {
   const ctx = await setup(t);
   const auth = { token: ctx.deviceToken };

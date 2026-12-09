@@ -297,6 +297,47 @@ async function loadRuntime(ctx, model, host) {
   host.replaceChildren();
   renderRestartPanel(ctx, host);
   host.append(env);
+  const section = el('section', 'card');
+  section.append(el('h3', '', '会话收口自检'), el('p', 'hint', '自动检查会话的收尾事项'));
+  const status = el('p', 'hint');
+  status.setAttribute('aria-live', 'polite');
+  const toggle = el('button', 'session-closeout-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('role', 'switch');
+  toggle.setAttribute('aria-label', '会话收口自检');
+  const retry = el('button', 'core-action', '重试');
+  retry.type = 'button';
+  let enabled = null;
+  const render = (message = '') => {
+    toggle.disabled = enabled === null;
+    toggle.setAttribute('aria-checked', String(enabled === true));
+    status.textContent = message || (enabled === null ? '状态未知' : enabled ? '已开启' : '已关闭');
+    retry.hidden = enabled !== null;
+  };
+  const call = async (method, body) => {
+    const token = await ctx.client.tokenStore.get();
+    if (!token) throw new Error('尚未绑定设备');
+    const headers = { accept: 'application/json', 'x-console-request': '1', 'x-device-token': token };
+    if (body) headers['content-type'] = 'application/json';
+    const response = await fetch(new URL('/api/mobile/session-closeout-setting', ctx.client.origin), { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const data = await response.json();
+    if (!response.ok || typeof data.enabled !== 'boolean') throw new Error(data?.error || '读取失败');
+    return data.enabled;
+  };
+  const load = async () => {
+    try { enabled = await call('GET'); render(); }
+    catch { enabled = null; render('无法读取设置，请重试'); }
+  };
+  retry.addEventListener('click', () => { void load(); });
+  toggle.addEventListener('click', async () => {
+    toggle.disabled = true;
+    try { enabled = await call('PUT', { enabled: !enabled }); render(); }
+    catch { enabled = null; render('无法确认保存结果，请重试读取'); }
+  });
+  section.append(toggle, status, retry);
+  host.append(section);
+  render('正在读取设置');
+  await load();
 }
 
 async function loadPlatform(ctx, model, host) {

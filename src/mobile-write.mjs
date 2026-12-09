@@ -22,7 +22,7 @@ import { DagServiceError, createDagBounded } from './dag-service.mjs';
 import { delegateOpenCard, resolveProjectFromRunCwd, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { checkForUpdate } from './update-check.mjs';
-import { saveMaxSessions, sessionLimitPayload, parseMaxSessionsValue } from './config.mjs';
+import { saveMaxSessions, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
 
 function securityHeaders() {
   // 帧隔离只依赖 CSP 的 frame-ancestors 'none'：它与旧式 DENY 帧头等价、现代浏览器均支持，
@@ -106,6 +106,8 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'project-create', method: 'POST', pattern: /^\/api\/mobile\/projects$/ },
   { key: 'session-limit', method: 'GET', pattern: /^\/api\/mobile\/session-limit$/ },
   { key: 'session-limit', method: 'PUT', pattern: /^\/api\/mobile\/session-limit$/ },
+  { key: 'session-closeout-setting', method: 'GET', pattern: /^\/api\/mobile\/session-closeout-setting$/ },
+  { key: 'session-closeout-setting', method: 'PUT', pattern: /^\/api\/mobile\/session-closeout-setting$/ },
   { key: 'update-check', method: 'GET', pattern: /^\/api\/mobile\/update-check$/ },
   // 服务重启（App 管理后台）：与网页 /api/admin/service-restart 同一管理器与门禁；force 为主人授权的强制重启。
   { key: 'service-restart', method: 'GET', pattern: /^\/api\/mobile\/service-restart$/ },
@@ -729,6 +731,18 @@ async function sessionLimitRoute(res, ctx, body, req) {
   jsonResponse(res, 200, sessionLimitPayload(config));
 }
 
+async function sessionCloseoutSettingRoute(res, ctx, body, req) {
+  if (req.method === 'GET') return jsonResponse(res, 200, { enabled: readSessionCloseoutSetting(ctx.config.root) });
+  try {
+    const enabled = await saveSessionCloseoutSetting(ctx.config, body.enabled);
+    audit(ctx, req, 'admin.session.closeout', { sourceDeviceId: ctx.device.id });
+    return jsonResponse(res, 200, { enabled });
+  } catch (error) {
+    auditFailure(ctx, req, 'admin.session.closeout', { sourceDeviceId: ctx.device.id });
+    fail(Number.isInteger(error?.status) ? error.status : 500, error?.message);
+  }
+}
+
 // App 检查更新：服务端读 GitHub Releases（只读公开 API，不带令牌），按 app-v* tag 与 App 上报的版本比较。
 // current 只接受严格 x.y.z；其余一律 400，不把任意字符串带进比较或响应。
 async function updateCheckRoute(res, url, ctx) {
@@ -813,6 +827,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);
     if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
     if (route.key === 'session-limit') return await sessionLimitRoute(res, ctx, body, req);
+    if (route.key === 'session-closeout-setting') return await sessionCloseoutSettingRoute(res, ctx, body, req);
     if (route.key === 'update-check') return await updateCheckRoute(res, url, ctx);
     if (route.key === 'service-restart') return await serviceRestartRoute(res, url, ctx, body, req);
     if (route.key === 'dag-plan' || route.key === 'dag-preflight') return await dagReadRoute(route, res, url, ctx);
