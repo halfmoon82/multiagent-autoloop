@@ -60,6 +60,57 @@ function completedUsageEvents(file) {
   return events;
 }
 
+function priceAccumulatedTurn(homeDir, threadId, usage) {
+  if (!/^[a-f0-9-]{36}$/i.test(threadId)) return null;
+  if (!['input_tokens', 'cached_input_tokens', 'output_tokens'].every(key => tokenCount(usage?.[key]))) return null;
+  const files = [];
+  const base = path.join(homeDir, '.codex', 'sessions');
+  try {
+    for (const year of readdirSync(base)) for (const month of readdirSync(path.join(base, year))) {
+      for (const day of readdirSync(path.join(base, year, month))) {
+        const dir = path.join(base, year, month, day);
+        for (const name of readdirSync(dir)) if (name.includes(threadId) && name.endsWith('.jsonl')) files.push(path.join(dir, name));
+      }
+    }
+  } catch { return null; }
+  if (files.length !== 1) return null;
+  let lines;
+  try { lines = readFileSync(files[0], 'utf8').split(/\r?\n/); } catch { return null; }
+  const keys = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'cache_write_input_tokens'];
+  let previous = Object.fromEntries(keys.map(key => [key, 0]));
+  let turn = null;
+  const matches = [];
+  for (const line of lines) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    const payload = event?.payload;
+    if (event.type === 'event_msg' && payload?.type === 'task_started') {
+      turn = { id: payload.turn_id, model: null, totals: Object.fromEntries(keys.map(key => [key, 0])), amount: 0, valid: true, requests: 0 };
+    } else if (event.type === 'turn_context' && turn && payload?.turn_id === turn.id) {
+      if (turn.model && turn.model !== payload.model) turn.valid = false;
+      turn.model = payload.model;
+    } else if (event.type === 'event_msg' && payload?.type === 'token_count' && payload.info?.total_token_usage) {
+      const total = payload.info.total_token_usage;
+      const last = payload.info.last_token_usage;
+      const delta = Object.fromEntries(keys.map(key => [key, (total[key] ?? 0) - previous[key]]));
+      const valid = keys.slice(0, 3).every(key => tokenCount(total[key])) && keys.every(key => tokenCount(total[key] ?? 0) && tokenCount(delta[key]));
+      if (!valid) { if (turn) turn.valid = false; continue; }
+      previous = Object.fromEntries(keys.map(key => [key, total[key] ?? 0]));
+      if (!turn || keys.every(key => delta[key] === 0)) continue;
+      if (!last || !keys.slice(0, 3).every(key => tokenCount(last[key])) || !keys.every(key => delta[key] === (last[key] ?? 0))) turn.valid = false;
+      const price = calculateCodexOfficialCost({ model: turn.model, usage: delta });
+      if (!price) turn.valid = false;
+      else turn.amount += price.amount;
+      for (const key of keys) turn.totals[key] += delta[key];
+      turn.requests += 1;
+    } else if (event.type === 'event_msg' && payload?.type === 'task_complete' && turn && payload.turn_id === turn.id) {
+      if (turn.valid && turn.requests && keys.every(key => turn.totals[key] === (usage[key] ?? 0))) matches.push(turn);
+      turn = null;
+    }
+  }
+  return matches.length === 1 ? { amount: matches[0].amount, model: matches[0].model } : null;
+}
+
 export function probeCodexRun({ root, homeDir = process.env.HOME, runId, terminal = true, now = () => Date.now() } = {}) {
   const id = Number(runId);
   if (!root || !Number.isSafeInteger(id) || id < 1 || !homeDir) return null;
@@ -76,23 +127,28 @@ export function probeCodexRun({ root, homeDir = process.env.HOME, runId, termina
   let amount = 0;
   const models = new Set();
   let completed = 0;
+  const events = [];
   for (const dir of runDirectories(root, id)) {
     let files = [];
     try { files = readdirSync(dir).filter(name => /^stdout-\d+\.log$/.test(name)).sort(); } catch { continue; }
     for (const name of files) {
-      for (const event of completedUsageEvents(path.join(dir, name))) {
-        const model = event.threadId ? resolveCodexThreadModel(homeDir, event.threadId, { now }) : null;
-        const priced = calculateCodexOfficialCost({ model, usage: event.usage });
-        if (!priced) {
-          if (terminal) terminalCache.set(key, { at: now(), result: null });
-          else runningCache.set(key, { at: now(), result: null });
-          return null;
-        }
-        amount += priced.amount;
-        models.add(model);
-        completed += 1;
-      }
+      events.push(...completedUsageEvents(path.join(dir, name)));
     }
+  }
+  for (const event of events) {
+    const model = event.threadId ? resolveCodexThreadModel(homeDir, event.threadId, { now }) : null;
+    const unique = events.filter(other => other.threadId === event.threadId &&
+      ['input_tokens', 'cached_input_tokens', 'output_tokens', 'cache_write_input_tokens'].every(key => (other.usage?.[key] ?? 0) === (event.usage?.[key] ?? 0))).length === 1;
+    const priced = calculateCodexOfficialCost({ model, usage: event.usage }) ||
+      (unique && event.usage?.input_tokens > SHORT_CONTEXT_MAX_INPUT && event.threadId ? priceAccumulatedTurn(homeDir, event.threadId, event.usage) : null);
+    if (!priced) {
+      if (terminal) terminalCache.set(key, { at: now(), result: null });
+      else runningCache.set(key, { at: now(), result: null });
+      return null;
+    }
+    amount += priced.amount;
+    models.add(priced.model || model);
+    completed += 1;
   }
   const result = completed ? {
     amount,
