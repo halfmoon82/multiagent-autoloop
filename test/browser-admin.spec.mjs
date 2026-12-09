@@ -9,6 +9,7 @@ import { createConsoleServer } from '../src/server.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const root = mkdtempSync(path.join(tmpdir(), 'console-admin-data-'));
+writeFileSync(path.join(root, 'config.json'), JSON.stringify({ keep: true }));
 const repo = path.join(root, 'auto'); mkdirSync(path.join(repo, '.git'), { recursive: true });
 const cliBin = path.join(root, 'bin'); mkdirSync(cliBin);
 const previousPath = process.env.PATH;
@@ -93,6 +94,14 @@ try {
   await page.getByRole('button', { name: '管理后台', exact: true }).click();
   await page.getByRole('heading', { name: '管理后台' }).waitFor();
   await page.getByRole('heading', { name: '平台分档模型' }).waitFor();
+  await page.locator('[data-admin-pane="admin-environment"]').click();
+  const closeoutSwitch = page.getByRole('switch', { name: '会话收口自检' });
+  await closeoutSwitch.waitFor();
+  await page.waitForFunction(() => document.querySelector('[aria-label="会话收口自检"]')?.getAttribute('aria-checked') === 'true');
+  await closeoutSwitch.click();
+  await page.waitForFunction(() => document.querySelector('[aria-label="会话收口自检"]')?.getAttribute('aria-checked') === 'false');
+  assert.equal(JSON.parse(readFileSync(path.join(root, 'config.json'), 'utf8')).sessionCloseoutEnabled, false);
+  await page.locator('[data-admin-pane="admin-platform-models"]').click();
   await page.getByRole('heading', { name: '平台计费方式' }).waitFor();
   assert.equal(await page.getByLabel('Claude Code 计费方式').inputValue(), 'unknown');
   await page.evaluate(() => { const node = document.querySelector('[aria-label="Claude Code 计费方式"]'); node.value = 'pay-as-you-go'; node.dispatchEvent(new Event('change', { bubbles: true })); });

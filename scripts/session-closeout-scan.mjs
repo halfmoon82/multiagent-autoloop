@@ -4,7 +4,7 @@
 // 用法：AGENT_AUTOLOOP_HOME=<运行目录> node scripts/session-closeout-scan.mjs [--console http://127.0.0.1:50761] [--json]
 // 会话列表与直达唤醒走本机控制台 API；session.closeout 审计事件走中台 POST /v1/events（source 密钥）。
 // 单项失败只打印、退出码仍为 0（巡检不阻塞主流程，下轮重试）；读不到运行目录配置才以 1 退出。
-import { loadConsoleConfig } from '../src/config.mjs';
+import { loadConsoleConfig, readSessionCloseoutSetting } from '../src/config.mjs';
 import { hubRequest } from '../src/hub.mjs';
 import { createSessionCloseoutScanner } from '../src/session-closeout.mjs';
 
@@ -42,6 +42,13 @@ let config;
 const options = args();
 try { config = loadConsoleConfig(); }
 catch (error) { console.error(`没跑成：${error.message}`); process.exit(1); }
+
+try {
+  if (!readSessionCloseoutSetting(config.root)) {
+    console.log(options.json === true ? JSON.stringify({ disabled: true }) : '会话收口自检已关闭。');
+    process.exit(0);
+  }
+} catch (error) { console.error(`没跑成：${error.message}`); process.exit(1); }
 
 const base = localConsole(options.console || process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`);
 const scanner = createSessionCloseoutScanner({

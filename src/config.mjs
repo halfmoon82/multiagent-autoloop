@@ -14,6 +14,35 @@ export class ConfigWriteError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
 }
 
+export function readSessionCloseoutSetting(root) {
+  const file = path.join(root, 'config.json');
+  let parsed;
+  try { parsed = JSON.parse(readFileSync(file, 'utf8')); }
+  catch (error) { throw new ConfigWriteError(`读不到 ${file}：${error.message}`, 500); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new ConfigWriteError(`${file} 内容不是对象`, 500);
+  if (parsed.sessionCloseoutEnabled === undefined) return true;
+  if (typeof parsed.sessionCloseoutEnabled !== 'boolean') throw new ConfigWriteError('会话收口自检配置无效', 500);
+  return parsed.sessionCloseoutEnabled;
+}
+
+export async function saveSessionCloseoutSetting(config, value) {
+  if (typeof value !== 'boolean') throw new ConfigWriteError('会话收口自检设置必须为布尔值');
+  const file = path.join(config.root, 'config.json');
+  const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  return withStateLockAsync(config, async () => {
+    let parsed;
+    try { parsed = JSON.parse(readFileSync(file, 'utf8')); }
+    catch (error) { throw new ConfigWriteError(`读不到 ${file}：${error.message}`, 500); }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new ConfigWriteError(`${file} 内容不是对象`, 500);
+    try {
+      writeFileSync(temp, JSON.stringify({ ...parsed, sessionCloseoutEnabled: value }, null, 2) + '\n', { mode: 0o600 });
+      renameSync(temp, file);
+    } catch (error) { throw new ConfigWriteError(`保存会话收口自检设置失败：${error.message}`, 500); }
+    finally { try { unlinkSync(temp); } catch { /* 临时文件已替换或不存在 */ } }
+    return value;
+  });
+}
+
 export function maxSessionsIssue(value) {
   if (value === undefined || value === null || value === '') return '未配置，使用默认值';
   if (typeof value !== 'number' || !Number.isInteger(value)) return '不是整数';

@@ -15,7 +15,7 @@ import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
 import { createDesignConfirmService, DesignConfirmError, isSpokenConfirm } from './design-confirm.mjs';
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
-import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue } from './config.mjs';
+import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
 import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
@@ -63,6 +63,7 @@ const FILES = new Map([
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']], ['/brand.css', ['brand.css', 'text/css; charset=utf-8']],
   ['/archive-view.mjs', ['archive-view.mjs', 'text/javascript; charset=utf-8']], ['/archive.css', ['archive.css', 'text/css; charset=utf-8']],
   ['/session-limit.mjs', ['session-limit.mjs', 'text/javascript; charset=utf-8']],
+  ['/session-closeout-setting.mjs', ['session-closeout-setting.mjs', 'text/javascript; charset=utf-8']],
   ['/service-restart.mjs', ['service-restart.mjs', 'text/javascript; charset=utf-8']],
   ['/dispatch-prompt.mjs', ['dispatch-prompt.mjs', 'text/javascript; charset=utf-8']],
   ['/voice-input.mjs', ['voice-input.mjs', 'text/javascript; charset=utf-8']], ['/voice-ui.mjs', ['voice-ui.mjs', 'text/javascript; charset=utf-8']], ['/voice-boot.mjs', ['voice-boot.mjs', 'text/javascript; charset=utf-8']],
@@ -519,6 +520,7 @@ async function handleApi(config, req, res, url) {
   // 设计会话附带 designConfirm（设计稿确认卡状态）；非设计会话与无设计稿的设计会话原样返回。
   if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') { const list = await config.schedulingSessions.list(); return jsonResponse(res, 200, config.designConfirm ? config.designConfirm.annotate(list) : list); }
   if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, sessionLimitPayload(config));
+  if (req.method === 'GET' && url.pathname === '/api/session-closeout-setting') return jsonResponse(res, 200, { enabled: readSessionCloseoutSetting(config.root) });
   // 管理后台「检查更新」：服务端读 GitHub Releases（只读公开 API，不带令牌），按 v* tag 与根 package.json 版本比较。
   // 网络注入点 config.updateFetch 仅供测试；失败如实返回 status:'error'，不抛 5xx。
   if (req.method === 'GET' && url.pathname === '/api/hub-update-check') {
@@ -753,6 +755,10 @@ async function handleApi(config, req, res, url) {
   // 新建会话（POST /api/scheduling-sessions）也可随首轮带附件，同一上限。
   const messageBody = req.method === 'POST' && /^\/api\/scheduling-sessions(\/[^/]+\/messages)?$/.test(url.pathname);
   const body = await readJson(req, messageBody ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
+  if (req.method === 'PUT' && url.pathname === '/api/session-closeout-setting') {
+    const enabled = await saveSessionCloseoutSetting(config, body.enabled);
+    return jsonResponse(res, 200, { enabled });
+  }
   // 管理后台「最大会话数」：校验通过才落盘（状态锁内原子替换 config.json），
   // 并即时更新运行中的会话管理器——只影响之后新建的会话，已在跑的会话不受影响。
   if (req.method === 'PUT' && url.pathname === '/api/session-limit') {
