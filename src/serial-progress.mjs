@@ -48,7 +48,12 @@ export function chainRuleNames(sourceFile, rules = [], declared = []) {
     if (names.includes(name)) continue;
     const serial = text(item?.serial).toLowerCase();
     const prefixHit = name.toLowerCase().startsWith(stem) && !/^[a-z0-9]/.test(name.toLowerCase().slice(stem.length));
-    if (serial === stem || prefixHit) names.push(name);
+    // 规则自己声明的任务类型前缀也认亲：「执行波串行推进」发出 mtexec.* 事件，即可认领 mtexec-serial 链，
+    // 不必给真实规则手写 serial 标记（2026-12-09 主人问询后改用此口径）。
+    const types = [...(Array.isArray(item?.when?.types) ? item.when.types : []), ...(Array.isArray(item?.emits?.types) ? item.emits.types : [])]
+      .map(type => text(type).toLowerCase()).filter(Boolean);
+    const typeHit = types.some(type => type.startsWith(`${stem}.`));
+    if (serial === stem || prefixHit || typeHit) names.push(name);
   }
   return names;
 }
