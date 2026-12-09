@@ -76,6 +76,32 @@ async function waitFor(predicate, timeout = 500) {
   }
 }
 
+for (const use of ['codex', 'claude', 'acp']) {
+  test(`直接 ${use} 会话也在进程启动前冻结计费方式`, async t => {
+    const root = mkdtempSync(path.join(tmpdir(), 'session-billing-'));
+    const fake = fakeAdapter();
+    const platform = use === 'acp' ? 'buddy' : use;
+    writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ billingByPlatform: { [platform]: 'subscription' } }));
+    const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+      sessionLaunch: async () => ({ use, platform, command: ['/fixture/acp'], model: null }),
+      spawnFn: () => {
+        const dir = path.join(root, 'console-billing');
+        const ids = existsSync(dir) ? readdirSync(dir) : [];
+        assert.equal(ids.length, 1, 'launch snapshot must precede spawn');
+        const snapshot = JSON.parse(readFileSync(path.join(dir, ids[0], 'billing-snapshot.json')));
+        assert.deepEqual(snapshot, { platform, mode: 'subscription' });
+        return fake.process;
+      },
+    });
+    t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+    const session = await manager.start({ kind: 'normal', project: fixtureProject('/workspace/billing'), prompt: 'fixture' });
+    const file = path.join(root, 'console-billing', session.id, 'billing-snapshot.json');
+    writeFileSync(path.join(root, 'platform-models.json'), '{}');
+    assert.deepEqual(JSON.parse(readFileSync(file)), { platform, mode: 'subscription' });
+    await manager.close(session.id);
+  });
+}
+
 test('starts a Codex ACP scheduling session in the configured project and closes it cleanly', async () => {
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false,

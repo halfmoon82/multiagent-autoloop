@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   defaultProbeAsync, discoverPlatforms, readPlatformModels, applyPlatformModels, suggestedSettings, sessionLaunch, sessionPlatforms, tierAgentId, parseTierAgent, PlatformModelsError,
 } from '../src/platform-models.mjs';
@@ -51,6 +52,36 @@ const settings = (over = {}) => ({
   ...over,
 });
 const opts = { check: async () => {}, catalog, dagProjects: ['/p/auto'] };
+
+test('保存计费设置接通原生执行入口：启动前冻结，重试不重写，重存不嵌套包装', { skip: process.platform === 'win32' }, async t => {
+  const raw = baseRules();
+  raw.agents.claude.program = process.execPath;
+  raw.agents['codex-full'].program = process.execPath;
+  const config = setup(raw);
+  t.after(() => rmSync(config.root, { recursive: true, force: true }));
+  const input = settings({ billingByPlatform: { claude: 'subscription', 'codex-full': 'pay-as-you-go' } });
+  await applyPlatformModels(config, input, { ...opts, probePlatform: async agent => verifiedProbe(agent) });
+  const saved = rulesOf(config);
+  for (const [id, want] of [['codex-full', 'pay-as-you-go'], ['claude', 'subscription']]) {
+    const dir = path.join(config.root, 'worker', 'runs', id === 'claude' ? '43-1' : '42-1');
+    mkdirSync(dir, { recursive: true });
+    const contextFile = path.join(dir, 'context.json');
+    writeFileSync(contextFile, '{}');
+    // A real child reads the snapshot as its first action. Without the launcher this returns null.
+    const code = "const fs=require('node:fs'),path=require('node:path');const f=path.join(path.dirname(process.env.AGENT_AUTOLOOP_CONTEXT),'billing-snapshot.json');console.log(fs.existsSync(f)?fs.readFileSync(f,'utf8'):'null')";
+    const run = () => JSON.parse(execFileSync(saved.agents[id].program, ['-e', code], {
+      encoding: 'utf8', env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextFile },
+    }));
+    assert.deepEqual(run(), { platform: id, mode: want });
+    const changed = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json')));
+    changed.billingByPlatform[id] = 'unknown';
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify(changed));
+    assert.deepEqual(run(), { platform: id, mode: want });
+    assert.equal(saved.agents[`${id}-tier-standard`].program, saved.agents[id].program);
+  }
+  await applyPlatformModels(config, input, { ...opts, probePlatform: async agent => verifiedProbe(agent) });
+  assert.equal(rulesOf(config).agents.claude.program, saved.agents.claude.program);
+});
 
 test('平台计费方式按本机保存，缺省未知，旧客户端保存不覆盖，非法值拒绝', async () => {
   const first = setup();

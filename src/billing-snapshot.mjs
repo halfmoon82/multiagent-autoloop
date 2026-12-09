@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const MODES = new Set(['unknown', 'subscription', 'pay-as-you-go']);
@@ -18,7 +18,19 @@ export function captureBillingSnapshot({ root, contextFile, platform }) {
   const context = realpathSync(contextFile);
   const relative = path.relative(runs, context);
   if (!/^[0-9]+-[0-9]+[\\/]context\.json$/.test(relative)) throw new Error('计费快照路径不属于 Hub 运行目录');
-  const dir = path.dirname(context);
+  return captureAt(root, path.dirname(context), platform);
+}
+
+// Direct normal/design ACP processes have no Hub run. Keep an independent,
+// immutable launch snapshot under the console session UUID; never invent a run.
+export function captureSessionBillingSnapshot({ root, sessionId, platform }) {
+  if (!/^[a-f0-9-]{36}$/i.test(sessionId) || typeof platform !== 'string' || !platform) throw new Error('计费快照会话身份无效');
+  const dir = path.join(realpathSync(root), 'console-billing', sessionId);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return captureAt(root, dir, platform);
+}
+
+function captureAt(root, dir, platform) {
   const file = path.join(dir, 'billing-snapshot.json');
   let mode = 'unknown';
   try {
