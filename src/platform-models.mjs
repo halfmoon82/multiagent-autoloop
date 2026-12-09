@@ -110,7 +110,8 @@ export async function sessionPlatformsAsync(config, options = {}) {
   const data = await readPlatformModelsAsync(config, options);
   return sessionPlatformChoices(config, data);
 }
-const hostKey = agent => (isAcp(agent) && Array.isArray(agent.command) && agent.command[0] ? `acp:${agent.command[0]}` : agent.use);
+// Generated Hub ACP tiers retain the source executable's platform identity.
+const hostKey = agent => ((isAcp(agent) || agent.use === 'hub-acp') && Array.isArray(agent.command) && agent.command[0] ? `acp:${agent.command[0]}` : agent.use);
 const accessRank = agent => ({ full: 0, edit: 1, read: 2 }[agent.access || 'edit'] ?? 1);
 
 export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [], probe = defaultProbe, fullAccessCapability = fullAccessCapabilityFor, includeAntigravity = true, env = process.env } = {}) {

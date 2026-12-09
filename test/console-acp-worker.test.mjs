@@ -34,6 +34,32 @@ test('后台 worker 启动模型前冻结该轮计费方式', async t => {
   await requests.start({ root, rulesFile, projectRoots: [root] }, { requestId: randomUUID(), command, cwd: project, prompt: 'fixture' });
 });
 
+test('Hub 桥接分档 ACP 在启动前冻结原平台计费方式', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'worker-tier-billing-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const run = path.join(root, 'worker', 'runs', '43-1');
+  mkdirSync(run, { recursive: true });
+  const contextFile = path.join(run, 'context.json');
+  writeFileSync(contextFile, '{}');
+  const command = ['hub-session', 'antigravity-tier-light'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: {
+    antigravity: { worker: 'w', use: 'acp', access: 'edit', command: [process.execPath, 'acp'] },
+    'antigravity-tier-light': { worker: 'w', use: 'hub-acp', access: 'edit', command: [process.execPath, 'acp', '--model', 'fixture-model'], model: 'fixture-model' },
+    'coord-acp-antigravity-tier-light': { worker: 'w', use: 'hub-acp', access: 'edit', command, model: 'fixture-model' },
+  }, rules: [] }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ billingByPlatform: { antigravity: 'pay-as-you-go' } }));
+  const manager = { start: async () => {
+    assert.deepEqual(JSON.parse(readFileSync(path.join(run, 'billing-snapshot.json'))), { platform: 'antigravity', mode: 'pay-as-you-go' });
+    return { id: 'fixture' };
+  } };
+  await new ConsoleWorkerRequests(manager, { contextFile }).start({ root, rulesFile, projectRoots: [root] }, {
+    requestId: randomUUID(), command, model: 'fixture-model', cwd: project, prompt: 'fixture',
+  });
+});
+
 function request(server, body, { headers = {}, remoteAddress = '127.0.0.1', url = '/api/worker-sessions', method = 'POST' } = {}) {
   const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
   Object.assign(req, { url, method, headers: { host: '127.0.0.1', 'content-type': 'application/json', 'x-console-request': '1', ...headers }, socket: { remoteAddress } });
@@ -60,6 +86,34 @@ test('worker plugin roundtrip consumes the actual console transcript and closes 
     assert.equal(await runConsoleWorker({ access: 'edit', command, cwd: root, prompt: 'fixture' }, { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {} }), 'actual ACP final reply');
     assert.equal(manager.list().length, 0);
   } finally { manager.dispose(); }
+});
+
+test('HTTP worker 传递执行上下文并在 ACP spawn 前冻结快照', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-http-billing-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', root], { stdio: 'ignore' });
+  const run = path.join(root, 'worker', 'runs', '44-1');
+  mkdirSync(run, { recursive: true });
+  const contextFile = path.join(run, 'context.json');
+  writeFileSync(contextFile, '{}');
+  const command = ['/fixture/codebuddy', '--acp'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { worker: 'w', use: 'console-acp', access: 'edit', command } }, rules: [] }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ billingByPlatform: { buddy: 'subscription' } }));
+  const fake = fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'completed' } }] });
+  const manager = new SchedulingSessionManager({ cwd: root, archiveRoot: root, hubScheduling: false, spawnFn: () => {
+    assert.deepEqual(JSON.parse(readFileSync(path.join(run, 'billing-snapshot.json'))), { platform: 'buddy', mode: 'subscription' });
+    return fake.child;
+  } });
+  t.after(() => manager.dispose());
+  const server = createConsoleServer({ root, rulesFile, projectRoots: [root], hubUrl: 'http://127.0.0.1:1' }, manager);
+  const fetchFn = async (url, options) => {
+    const response = await request(server, options.body ? JSON.parse(options.body) : undefined, { url: new URL(url).pathname, method: options.method });
+    return { ok: response.status < 400, json: async () => response.body };
+  };
+  assert.equal(await runConsoleWorker({ access: 'edit', command, cwd: root, prompt: 'fixture', contextFile }, {
+    consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {},
+  }), 'completed');
 });
 
 test('调度 worker 接受由现有规则明确登记的项目，即使不在项目根目录下', async () => {

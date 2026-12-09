@@ -5,7 +5,7 @@
 | 入口 | 启动前快照 | 模型与 Token 证据 | 本节点结论 |
 | --- | --- | --- | --- |
 | Hub 原生 Codex / Claude | 平台设置保存时为原生 program 安装包装入口；按 Hub 提供的 `AGENT_AUTOLOOP_CONTEXT` 定位 attempt，先写 `billing-snapshot.json` 再启动原 CLI | 保持原 adapter 与 stdout；Codex thread/逐请求 rollout，Claude stream-json | Unix 原生入口已覆盖；包装不改变模型、权限、argv、退出码与 stdio |
-| Hub ACP / console ACP / 受控调度 | `ConsoleWorkerRequests.start` 在 manager 启动前冻结 canonical platform 与模式 | 目前 ACP 的上下文 `usage_update` 不能作为计费 Token；不足时 unknown | 快照已覆盖，计价证据适配属 #806 |
+| Hub ACP / console ACP / 受控调度 | `ConsoleWorkerRequests.start` 在 manager 启动前冻结 canonical platform 与模式；HTTP worker 传递受运行根目录限制的 context，Hub ACP 分档与原平台共享身份 | 目前 ACP 的上下文 `usage_update` 不能作为计费 Token；不足时 unknown | 快照已覆盖，计价证据适配属 #806 |
 | 直接 normal/design ACP（Codex、Claude、其他 ACP） | `SchedulingSessionManager.start` 在进程启动前写 `console-billing/<session UUID>/billing-snapshot.json` | 当前没有可靠的逐请求 Token 与 Hub run 关联 | 保留独立会话启动快照；不伪造 Hub run，不据此直接计价 |
 | Windows 原生 Hub CLI | 本次 Unix 可执行包装不适用；保留原 program | 没有启动快照 | 明确 unknown；后续需要 Windows 原生 shim，不能声称覆盖 |
 | 历史执行 / 未配置平台 / 不可写或冲突快照 | 不补写、不按当前配置回填历史；冲突标记失效 | 即使用量存在也不能推断当时模式 | unknown |

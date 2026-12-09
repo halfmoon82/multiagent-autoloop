@@ -101,7 +101,8 @@ export class ConsoleWorkerRequests {
       launch.platform, launch.use, launch.command, launch.program || null, launch.args || [], launch.runtimeValidation?.fingerprint || null,
     ])).digest('hex')] : [];
     const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null, ...launchBinding, ...(body.dagContext ? [body.dagContext.runId, body.dagContext.expectedAdvanceId] : [])]);
-    const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null]);
+    const contextFile = this.contextFile || body.billingContextFile || null;
+    const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null, contextFile]);
     const existing = this.requests.get(id);
     if (existing?.cancelled) throw new Error('worker request was cancelled; refusing late startup');
     if (existing) {
@@ -166,11 +167,11 @@ export class ConsoleWorkerRequests {
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
       resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding },
       threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
-    if (this.contextFile) {
+    if (contextFile) {
       try {
         const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
         const platform = canonicalPlatformId(config, raw, raw.agents?.[launch.platform]);
-        if (platform) captureBillingSnapshot({ root: config.root, contextFile: this.contextFile, platform });
+        if (platform) captureBillingSnapshot({ root: config.root, contextFile, platform });
       } catch (error) {
         if (error.code === 'BILLING_SNAPSHOT_UNSAFE') throw error;
         console.error(`[billing] 执行计费快照不可用：${error.message}`);
@@ -281,7 +282,8 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   let lastActivity = '';
   try {
     if (turn.resume) emit({ session: turn.resume, started: true });
-    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession, ...(dagContext ? { dagContext } : {}) });
+    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession,
+      ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
     emit({ session: requestId, started: true });
     const deadline = Date.now() + timeoutMs;
     for (;;) {
