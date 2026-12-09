@@ -19,6 +19,7 @@ import { hubRequest } from './hub.mjs';
 import { verifyDesign as defaultVerifyDesign } from './design-verify.mjs';
 import { ensureMirror } from './dag-mirror.mjs';
 import { loadEnabledTiers, rulesConsume } from './dag-tier.mjs';
+import { createCrossPlatformApproachChooser } from './dag-approach.mjs';
 
 export const MIN_POLL_MS = 5000;
 const HUB_STATES = new Set(['queued', 'claimed', 'unknown', 'done', 'nothing', 'cancelled']);
@@ -57,8 +58,8 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
   const outcome = eventNo => request(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' });
   const newest = out => [...(out?.runs || [])].sort((a, b) => b.run - a.run)[0] || null;
   return {
-    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, model, tier, prompt }) {
-      const build = text => JSON.stringify({ project: project || run.project, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId, model: model ?? null, tier: tier ?? null, prompt: text });
+    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, model, tier, platform, agent, prompt }) {
+      const build = text => JSON.stringify({ project: project || run.project, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId, model: model ?? null, tier: tier ?? null, ...(platform ? { platform } : {}), ...(agent ? { agent } : {}), prompt: text });
       let detail = build(prompt);
       if (detail.length > 4000) {
         // 超限不截断：完整提示落盘，事件正文只放读取指引，worker 必须先读该文件（含节点契约与回执模板）。
@@ -161,7 +162,7 @@ export function sharedDepsFor(root, options = {}) {
   return sharedDepsByRoot.get(root);
 }
 
-export async function createDagRuntime({ rootRun, config, store, request = hubRequest, gh, runTests = defaultRunTests, verifyDesign = defaultVerifyDesign, readToken, git, now = Date.now, chooseApproach, sharedDeps = sharedDepsFor(config?.root) } = {}) {
+export async function createDagRuntime({ rootRun, config, store, request = hubRequest, gh, runTests = defaultRunTests, verifyDesign = defaultVerifyDesign, readToken, git, now = Date.now, chooseApproach = createCrossPlatformApproachChooser({ config }), sharedDeps = sharedDepsFor(config?.root), onVerifySettled = null } = {}) {
   if (!rootRun.mirrorPath || !rootRun.baseCommit) throw new Error('DAG run 缺少控制器 mirror/base 快照，拒绝在 worker 可写仓库执行');
   const rt = createSlotRuntime({ project: rootRun.mirrorPath, gitDir: rootRun.mirrorPath, runId: rootRun.runId, ...(git ? { git } : {}), ...(sharedDeps ? { depsSource: sharedDeps.resolve } : {}) });
   await rt.ensureSlots();
@@ -174,14 +175,14 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
     list: async () => (await request(config, '/v1/state'))?.cards || [],
     resolve: (id, reason) => request(config, `/v1/cards/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: { reason } }),
   };
-  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards });
+  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled });
 }
 
 // 启动接线：发现全部未终结 DAG，逐个恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
 export function startDagControllers({ config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000, log = console.error, build = createDagRuntime, request = hubRequest, setIntervalFn = setInterval, clearIntervalFn = clearInterval, ...rest } = {}) {
   const runStore = store || createRunStore({ directory });
   const controllers = new Map(); // rootRunId → { ctl, lock } | { pending:true }
-  let inflight = null; let stopped = false;
+  let inflight = null; let stopped = false; let pendingRerun = false;
   const every = Math.max(MIN_POLL_MS, Number(intervalMs) || MIN_POLL_MS);
   // sent 持久化：重启后同批状态变化不重复投递。与卡住巡检共用同一去重表文件。
   const progressSent = rest.progressSent || createSentStore({ file: wakeSentFile(runStore.directory || directory) });
@@ -192,7 +193,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
     controllers.set(rootRun.runId, { pending: true });
     const lock = acquireControllerLock({ directory: runStore.directory || directory, runId: rootRun.runId });
     if (!lock.acquired) { controllers.delete(rootRun.runId); return; }
-    try { controllers.set(rootRun.runId, { lock, ctl: await build({ rootRun, config, store: runStore, request, ...rest }) }); }
+    try { controllers.set(rootRun.runId, { lock, ctl: await build({ rootRun, config, store: runStore, request, onVerifySettled: () => { void tickOnce(); }, ...rest }) }); }
     catch (error) { lock.release(); controllers.delete(rootRun.runId); log(`[dag] 恢复控制器失败 ${rootRun.runId}：${msg(error)}`); }
   }
 
@@ -208,8 +209,20 @@ export function startDagControllers({ config, store, directory = path.join(confi
     } catch (error) { log(`[dag] 回收槽位失败 ${rootRun.runId}：${msg(error)}`); }
   }
 
-  // 同一时刻只跑一轮；重叠的调用复用在途那一轮（单写入者，重复 tick 幂等）。
-  const tickOnce = () => (stopped ? Promise.resolve() : (inflight ||= runOnce().finally(() => { inflight = null; })));
+  // Coalesce overlapping wakeups, but do not lose one received during an in-flight tick.
+  const tickOnce = () => {
+    if (stopped) return Promise.resolve();
+    if (inflight) { pendingRerun = true; return inflight; }
+    pendingRerun = false;
+    // Install the guard before runOnce invokes synchronous hooks that may wake us again.
+    inflight = Promise.resolve().then(async () => {
+      try {
+        while (!stopped) { await runOnce(); if (!pendingRerun) break; pendingRerun = false; }
+      }
+      finally { inflight = null; }
+    });
+    return inflight;
+  };
   async function runOnce() {
     try {
       let roots;
