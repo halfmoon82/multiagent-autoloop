@@ -15,7 +15,7 @@ import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { SessionArchive } from './session-archive.mjs';
-import { listArtifacts, readArtifact, resolveDownload, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
+import { listArtifacts, readArtifact, resolveDownload, snapshotArtifacts, diffArtifactSnapshots, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT } from './ponytail-guide.mjs';
@@ -38,6 +38,8 @@ import { originalPromptText, initialTaskTitle } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+// 单会话产物清单上限：长期会话只保留最近改动，避免清单无限增长。
+const MAX_TRACKED_ARTIFACTS = 100;
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
 export const DEFAULT_ADAPTER_PATH = path.join(REPOSITORY_ROOT, 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js');
 export const DEFAULT_CLAUDE_ADAPTER_PATH = path.join(REPOSITORY_ROOT, 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js');
@@ -1066,6 +1068,8 @@ export class SchedulingSessionManager {
     this.#checkWorkspace(workspace);
     this.#saveWorkspace(workspace);
     startup.workspace = { ...workspace, kind: 'scheduling' };
+    let artifactBaseline = null;
+    try { artifactBaseline = snapshotArtifacts(sessionCwd); } catch { artifactBaseline = null; }
     let result;
     try {
       result = await this.hubScheduling.postTurn({ sessionId: id, turn, project: projectId, text });
@@ -1111,6 +1115,7 @@ export class SchedulingSessionManager {
       },
     };
     this.sessions.set(record.id, record);
+    record.artifactTurn = artifactBaseline;
     // 先记用户消息再对账：worker 结论追加在用户消息之后，转录顺序才正确。
     this.#pushMessage(record, 'user', rawText);
     if (file) {
@@ -1162,6 +1167,7 @@ export class SchedulingSessionManager {
       let result;
       try {
         this.#checkWorkspace(record);
+        this.#beginArtifactTurn(record);
         result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
       } catch (error) {
         throw new SchedulingSessionError(`发送失败：${safeMessage(error)}（内容已保留，请重试）`, { status: error.status || 502 });
@@ -1186,6 +1192,7 @@ export class SchedulingSessionManager {
     let result;
     try {
       this.#checkWorkspace(record);
+      this.#beginArtifactTurn(record);
       result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
     } catch (error) {
       // 输入保留：不记入转录、不推进轮次，让调用方/界面保留草稿可重试。
@@ -1210,6 +1217,7 @@ export class SchedulingSessionManager {
       try {
         const queuedText = await this.#hubTurnText(record, queuedTurn, next.text, { hubState });
         this.#checkWorkspace(record);
+        this.#beginArtifactTurn(record);
         const queuedResult = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn: queuedTurn, project: record.project, text: queuedText });
         record.queue.shift();
         record.hub.turn = queuedTurn;
@@ -1429,11 +1437,57 @@ ${manifest}`;
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     try {
-      // 只列本会话开始后新建/修改的文件：同项目的会话共用一个工作目录，不按时间界会把整个仓库的旧文档当成本会话产物。
+      // 归属口径（主人 2026-12-09 定）：只列本会话亲手建/改的文件，不扫共享目录里的他人文件。
+      if (Array.isArray(record.artifacts)) {
+        const files = [];
+        for (const entry of record.artifacts) {
+          try {
+            const stat = statSync(path.join(record.cwd, entry.path));
+            if (!stat.isFile()) continue;
+            files.push({ path: entry.path, name: path.basename(entry.path), size: stat.size, at: entry.at, kind: entry.kind });
+          } catch { /* 已删除的不再列为产物 */ }
+        }
+        return files.sort((a, b) => b.at.localeCompare(a.at) || a.path.localeCompare(b.path));
+      }
+      // 旧会话在本版本前没有归属记录：沿用时间界兜底，跑完一轮后自动切到归属口径。
       return listArtifacts(record.cwd, { since: record.createdAt, includeFiles: true });
     } catch (error) {
       throw new SchedulingSessionError(`产物目录不可读：${safeMessage(error)}`, { status: 404 });
     }
+  }
+
+  // 每轮开始前拍快照（上一轮若未收尾先结掉），轮末用差异更新本会话产物清单。
+  // 同目录并行会话按「同一路径 + 同一修改时间」先收轮者认领，后来者跳过，避免一份文件挂到两个会话名下。
+  #beginArtifactTurn(record) {
+    if (!record?.cwd) return;
+    if (record.artifactTurn) this.#finishArtifactTurn(record);
+    try { record.artifactTurn = snapshotArtifacts(record.cwd); }
+    catch { record.artifactTurn = null; }
+  }
+
+  #finishArtifactTurn(record) {
+    const before = record?.artifactTurn;
+    record.artifactTurn = null;
+    if (!before || !record.cwd) return;
+    let after;
+    try { after = snapshotArtifacts(record.cwd); } catch { return; }
+    const tracked = new Map((Array.isArray(record.artifacts) ? record.artifacts : []).map(entry => [entry.path, entry]));
+    for (const change of diffArtifactSnapshots(before, after)) {
+      if (this.#claimedByOther(record, change)) continue;
+      tracked.set(change.path, { path: change.path, size: change.size, at: change.at, kind: change.kind });
+    }
+    record.artifacts = [...tracked.values()]
+      .filter(entry => after.has(entry.path))
+      .sort((a, b) => b.at.localeCompare(a.at))
+      .slice(0, MAX_TRACKED_ARTIFACTS);
+  }
+
+  #claimedByOther(record, change) {
+    for (const other of this.sessions.values()) {
+      if (other === record || other.cwd !== record.cwd || !Array.isArray(other.artifacts)) continue;
+      if (other.artifacts.some(entry => entry.path === change.path && entry.at === change.at)) return true;
+    }
+    return false;
   }
 
   // 下载：返回已校验的真实路径与元信息；调用方（server）流式输出，不整文件读入内存。
@@ -2089,7 +2143,7 @@ ${manifest}`;
       this.#persist(record);
       return run;
     }
-    if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; record.activity = ''; }
+    if (terminal) { record.hub.lastAgent = agent; record.turnStartedAt = null; record.liveText = ''; record.activity = ''; this.#finishArtifactTurn(record); }
     if (run.runId) record.hub.runId = run.runId;
     record.hub.lastState = run.state ?? null;
     // 排队/启动失败重试的人话：只在 queued 时读一次 /v1/state（共享 1s 缓存），其余状态清空。
@@ -2113,6 +2167,7 @@ ${manifest}`;
     record.closeoutRound = isCloseoutNudge(text);
     record.liveText = '';
     record.activity = '';
+    this.#beginArtifactTurn(record);
     record.turnStartedAt = this.now().toISOString();
     record.steerPrompts = [];
     record.status = 'running';
@@ -2150,6 +2205,7 @@ ${manifest}`;
       record.liveText = '';
       record.activity = '';
       record.turnStartedAt = null;
+      this.#finishArtifactTurn(record);
       record.interruptRequested = false;
       if (error && !(interrupted && !record.closed)) {
         record.status = 'error';
