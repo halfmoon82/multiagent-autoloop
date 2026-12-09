@@ -47,6 +47,10 @@ progress.progress-bar::-moz-progress-bar{background:var(--accent);border-radius:
 .bubble{max-width:82%;border-radius:12px;padding:9px 12px;font-size:13px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
 .bubble-text{margin:0}
 .bubble-time{font-size:10px;color:var(--muted);margin-top:4px}
+.bubble-text .passphrase{white-space:nowrap}
+.copy-phrase{margin-left:4px;padding:0 6px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--accent);font-size:10px;line-height:18px;cursor:pointer;vertical-align:baseline}
+.copy-phrase:hover{background:rgba(0,0,0,0.04)}
+.copy-phrase:active{transform:scale(0.96)}
 .bubble.user{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:4px}
 .bubble.user .bubble-time{color:#d7ece6}
 .bubble.agent{align-self:flex-start;background:#eef2f0;border:1px solid var(--line);border-bottom-left-radius:4px}

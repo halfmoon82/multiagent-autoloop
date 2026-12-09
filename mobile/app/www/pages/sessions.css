@@ -255,6 +255,9 @@
 .sessions-message { display: flex; flex-direction: column; gap: 0.2rem; }
 .sessions-message .sessions-role, .sessions-message .sessions-time { font-size: 0.64rem; color: var(--tertiary); }
 .sessions-message .sessions-bubble { max-width: 88%; margin: 0; padding: 0.7rem 0.8rem; border-radius: 1rem; font-size: 0.78rem; line-height: 1.55; }
+.sessions-bubble .passphrase{white-space:nowrap}
+.copy-phrase{margin-left:4px;padding:0 6px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--accent);font-size:10px;line-height:18px;vertical-align:baseline}
+.copy-phrase:active{transform:scale(0.96)}
 .sessions-message:not(.user) .sessions-bubble { background: #fff; border: 1px solid var(--line); color: var(--ink); }
 .sessions-message.user .sessions-bubble { background: var(--brand-ink); border: 1px solid var(--brand-ink); color: #fff; }
 .sessions-composer {

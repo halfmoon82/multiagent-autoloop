@@ -1,6 +1,7 @@
 import { formatState, formatTime, formatDateTime, formatElapsed, statusLabel, scheduleLabel, projectName, ruleLineStatus , formatModel } from './format.mjs';
 import { splitRunSections, projectForRun, projectForCard, projectActivity, matchesProject, latestChainsByProject, ruleProject, chainUsage, chainNodeExecutors, projectUsageText, usageNotes } from './status-sections.mjs';
 import { buildSerialView, progressOverview } from './progress-view.mjs';
+import { splitPassphrases } from '../mobile/src/features/passphrase/index.mjs';
 export function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
 function empty(container, text) { container.replaceChildren(el('div', 'empty', text)); }
 function badge(text, kind = '') { return el('span', `status ${kind}`, text); }
@@ -65,9 +66,38 @@ export function renderRuns(snapshot, rules = []) {
     return card;
   });
 }
+// 口令复制：回复里「」/『』括起的口令段附「复制」按钮，点一下复制内文（不含引号）。
+async function copyPassphrase(value) {
+  try { await navigator.clipboard.writeText(value); return true; } catch { /* 降级 execCommand */ }
+  try {
+    const area = document.createElement('textarea');
+    area.value = value; area.setAttribute('readonly', ''); area.style.position = 'fixed'; area.style.opacity = '0';
+    document.body.append(area); area.select();
+    const ok = document.execCommand('copy'); area.remove(); return ok;
+  } catch { return false; }
+}
+
+function passphraseNode(value) {
+  const wrap = el('span', 'passphrase');
+  wrap.append(`「${value}」`);
+  const button = el('button', 'copy-phrase', '复制');
+  button.type = 'button';
+  button.title = '复制这句口令（不含引号）';
+  button.addEventListener('click', async () => {
+    const ok = await copyPassphrase(value);
+    button.textContent = ok ? '已复制' : '复制失败';
+    setTimeout(() => { button.textContent = '复制'; }, 1200);
+  });
+  wrap.append(button);
+  return wrap;
+}
+
 function chatBubble(message) {
   const bubble = el('div', `bubble ${message.role === 'user' ? 'user' : 'agent'}`);
-  bubble.append(el('div', 'bubble-text', message.text), el('div', 'bubble-time', formatTime(message.at)));
+  const text = el('div', 'bubble-text');
+  if (message.role === 'user') text.textContent = message.text ?? '';
+  else for (const part of splitPassphrases(message.text)) text.append(part.type === 'passphrase' ? passphraseNode(part.value) : document.createTextNode(part.text));
+  bubble.append(text, el('div', 'bubble-time', formatTime(message.at)));
   return bubble;
 }
 // 乐观上屏气泡（对齐 App composer-ux）：已点发送、服务端尚未确认的消息；失败回滚为「发送失败」并保留原文可重试。
