@@ -138,3 +138,45 @@ export function readableArtifactError(error) {
   if (/过大|too large/i.test(message)) return '产物文件过大，无法在手机上预览';
   return '读取产物失败，请稍后重试';
 }
+
+// ---- 会话产物归属：按轮次快照差异记录「本会话亲手建/改的文件」----
+// 旧口径只按 mtime >= 会话创建时间扫共享目录，同项目会话会互相看到对方的文件（主人 2026-12-09 反馈）。
+// 现在每轮开始拍快照、轮末对比：新增或 size/mtime 变化的文件才算本轮产物，空闲期间别人写的文件不进来。
+// 与 listArtifacts 同一套扩展名、深度与排除规则；这里不做数量封顶，快照需要完整索引。
+
+export function snapshotArtifacts(cwd, { maxDepth = MAX_DEPTH } = {}) {
+  const snapshot = new Map();
+  if (!cwd) return snapshot;
+  const root = realpathSync(cwd);
+  const walk = (dir, depth) => {
+    if (depth >= maxDepth) return;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || EXCLUDED_DIRS.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { walk(full, depth + 1); continue; }
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      const kind = ARTIFACT_EXTENSIONS.has(ext) ? 'doc' : DOWNLOAD_EXTENSIONS.has(ext) ? 'file' : null;
+      if (!kind) continue;
+      try {
+        const stat = statSync(full);
+        snapshot.set(path.relative(root, full), { size: stat.size, mtimeMs: stat.mtimeMs, at: stat.mtime.toISOString(), kind });
+      } catch { /* 读取失败跳过 */ }
+    }
+  };
+  walk(root, 0);
+  return snapshot;
+}
+
+// 差异 = 快照后新增或内容指纹（size+mtime）变化的文件；删除的文件不在 after 里，天然不返回。
+export function diffArtifactSnapshots(before, after) {
+  if (!(after instanceof Map)) return [];
+  const changed = [];
+  for (const [relPath, info] of after) {
+    const prev = before instanceof Map ? before.get(relPath) : null;
+    if (!prev || prev.mtimeMs !== info.mtimeMs || prev.size !== info.size) changed.push({ path: relPath, ...info });
+  }
+  return changed.sort((a, b) => a.path.localeCompare(b.path));
+}
