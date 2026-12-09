@@ -11,6 +11,7 @@ import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
 import { canonicalPlatformId } from './platform-models.mjs';
 import { runtimeValidationContext } from './acp-runtime-validation.mjs';
+import { captureBillingSnapshot } from './billing-snapshot.mjs';
 
 export function resolveDagWorkerContext(config, context) {
   if (!config.root || !context || typeof context.runId !== 'string') throw new Error('DAG 工作区资料缺失');
@@ -80,7 +81,7 @@ const requestIdentity = id => {
 
 // Private to one console lifetime: no transcript is accepted from a client or exposed as a resume API.
 export class ConsoleWorkerRequests {
-  constructor(manager) { this.manager = manager; this.requests = new Map(); }
+  constructor(manager, { contextFile = null } = {}) { this.manager = manager; this.contextFile = contextFile; this.requests = new Map(); }
 
   start(config, body) {
     const id = requestIdentity(body.requestId);
@@ -100,7 +101,8 @@ export class ConsoleWorkerRequests {
       launch.platform, launch.use, launch.command, launch.program || null, launch.args || [], launch.runtimeValidation?.fingerprint || null,
     ])).digest('hex')] : [];
     const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null, ...launchBinding, ...(body.dagContext ? [body.dagContext.runId, body.dagContext.expectedAdvanceId] : [])]);
-    const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null]);
+    const contextFile = this.contextFile || body.billingContextFile || null;
+    const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null, contextFile]);
     const existing = this.requests.get(id);
     if (existing?.cancelled) throw new Error('worker request was cancelled; refusing late startup');
     if (existing) {
@@ -165,6 +167,16 @@ export class ConsoleWorkerRequests {
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
       resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding },
       threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
+    if (contextFile) {
+      try {
+        const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+        const platform = canonicalPlatformId(config, raw, raw.agents?.[launch.platform]);
+        if (platform) captureBillingSnapshot({ root: config.root, contextFile, platform });
+      } catch (error) {
+        if (error.code === 'BILLING_SNAPSHOT_UNSAFE') throw error;
+        console.error(`[billing] 执行计费快照不可用：${error.message}`);
+      }
+    }
     this.requests.set(id, entry);
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
       workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession, workerScheduling: scheduling }).then(session => { entry.session = session; return session; });
@@ -270,7 +282,8 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   let lastActivity = '';
   try {
     if (turn.resume) emit({ session: turn.resume, started: true });
-    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession, ...(dagContext ? { dagContext } : {}) });
+    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession,
+      ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
     emit({ session: requestId, started: true });
     const deadline = Date.now() + timeoutMs;
     for (;;) {

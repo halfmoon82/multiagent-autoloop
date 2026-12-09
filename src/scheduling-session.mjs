@@ -27,6 +27,7 @@ import { ROOT_NODE } from './dag-run.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
+import { captureSessionBillingSnapshot } from './billing-snapshot.mjs';
 import { NativePermissionBridge } from './session-full-access.mjs';
 
 // 带附件时用户正文额度（附件清单另计，见 send）。
@@ -787,9 +788,14 @@ export class SchedulingSessionManager {
     } catch (error) { await nativeGuard?.close(); throw error; }
     const runtimeValidation = beginRuntimeValidation(launch?.runtimeValidation, this.now());
     const workerProcessGroup = Boolean(workerLaunch || nativeGuard) && process.platform !== 'win32';
+    const sessionRecordId = randomUUID();
     let child;
     try {
       this.#checkWorkspace({ project: projectId, cwd: sessionCwd });
+      if (this.runtimeRoot && !workerLaunch) {
+        try { captureSessionBillingSnapshot({ root: this.runtimeRoot, sessionId: sessionRecordId, platform: launch?.platform || 'unknown' }); }
+        catch (error) { console.error(`[billing] 会话计费快照不可用：${error.message}`); }
+      }
       child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
         ...(workerProcessGroup ? { detached: true } : {}) });
       if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
@@ -797,7 +803,7 @@ export class SchedulingSessionManager {
     let stderrTail = '';
 
     record = {
-      id: randomUUID(),
+      id: sessionRecordId,
       kind: sessionKind,
       sessionId: null,
       agent: launch ? `${launch.label} ACP` : 'Codex ACP',

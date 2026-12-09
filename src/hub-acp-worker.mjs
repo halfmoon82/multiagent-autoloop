@@ -6,7 +6,7 @@ export async function runBackgroundWorker(turn, { config = loadConsoleConfig(), 
   const localManager = manager || new SchedulingSessionManager({
     archiveRoot: config.root, hubScheduling: false, reviewDispatch: false, backgroundWorker: true,
   });
-  const requests = new ConsoleWorkerRequests(localManager);
+  const requests = new ConsoleWorkerRequests(localManager, { contextFile: turn.contextFile });
   const requestFn = async (endpoint, body) => {
     if (endpoint === '/api/worker-sessions') return requests.start(config, body);
     if (endpoint === '/api/scheduling-sessions') return localManager.list().map(session => {
