@@ -578,12 +578,18 @@ async function handleApi(config, req, res, url) {
     const file = await config.schedulingSessions.resolveSessionDownload(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || ''));
     const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
     const inlineType = url.searchParams.get('inline') === '1' ? INLINE_MIME[path.extname(file.name).toLowerCase()] : null;
-    res.writeHead(200, {
+    const headers = {
       ...securityHeaders(),
       'content-type': inlineType || 'application/octet-stream',
       'content-length': String(file.size),
       'content-disposition': `${inlineType ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-    });
+    };
+    // PDF 预览要放进同源 iframe：只对 PDF 内联放行 frame，其他响应维持 DENY/none（图片走 <img>，不需要）。
+    if (inlineType === 'application/pdf') {
+      headers['x-frame-options'] = 'SAMEORIGIN';
+      headers['content-security-policy'] = headers['content-security-policy'].replace("frame-ancestors 'none'", "frame-ancestors 'self'");
+    }
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') return res.end();
     await new Promise(resolve => {
       const stream = createReadStream(file.real);

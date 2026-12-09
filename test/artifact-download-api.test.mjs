@@ -74,8 +74,18 @@ test('GET /download?inline=1 只对图片/PDF 内联渲染，apk 即使带 inlin
     const pdf = await fetch(`${url}/api/scheduling-sessions/one/download?path=${encodeURIComponent('work/方案.pdf')}&inline=1`);
     assert.equal(pdf.headers.get('content-type'), 'application/pdf');
     assert.match(pdf.headers.get('content-disposition'), /^inline;/);
+    assert.equal(pdf.headers.get('x-frame-options'), 'SAMEORIGIN', 'PDF 预览要能放进同源 iframe');
+    assert.match(pdf.headers.get('content-security-policy'), /frame-ancestors 'self'/);
+    assert.equal(image.headers.get('x-frame-options'), 'DENY');
+    // PDF 预览要放进同源 iframe：只有 PDF 放行 frame，否则会被 X-Frame-Options/CSP 拦成空白。
+    assert.equal(pdf.headers.get('x-frame-options'), 'SAMEORIGIN');
+    assert.match(pdf.headers.get('content-security-policy'), /frame-ancestors 'self'/);
     const apk = await fetch(`${url}/api/scheduling-sessions/one/download?path=${encodeURIComponent('work/app.apk')}&inline=1`);
     assert.equal(apk.headers.get('content-type'), 'application/octet-stream');
     assert.match(apk.headers.get('content-disposition'), /^attachment;/, '不可渲染类型不允许内联');
+    assert.equal(apk.headers.get('x-frame-options'), 'DENY');
+    const pdfDownload = await fetch(`${url}/api/scheduling-sessions/one/download?path=${encodeURIComponent('work/方案.pdf')}`);
+    assert.equal(pdfDownload.headers.get('x-frame-options'), 'DENY', '未带 inline 的 PDF 仍禁止嵌入');
+    assert.equal(apk.headers.get('x-frame-options'), 'DENY', '非 PDF 不得放宽 frame 限制');
   } finally { await close(server); }
 });
