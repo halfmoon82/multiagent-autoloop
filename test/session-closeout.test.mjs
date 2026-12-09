@@ -276,7 +276,8 @@ test('催办文案：列机器证据与自检清单，超长截断到会话消�
   assert.match(text, /收口/);
   assert.match(text, /PR #0/);
   assert.match(buildCloseoutMessage(session(), [{ kind: 'unpushed', key: 'main:abc', evidence: 'main 领先上游 1 个提交：abc1234' }]), /git push/);
-  assert.match(text, /会话主任务：.*（未完成）/, '催办文案要求主任务未完成时列为未完成项，防止误出关闭卡');
+  assert.match(text, /会话主任务：未完成（还缺什么）/, '催办文案要求主任务未完成时列出缺口');
+  assert.match(text, /每次.*会话主任务.*已完成.*未完成.*待核实/, '所有收口汇报必须先汇报主线状态');
 });
 
 test('收口自检清单：按项给自愈步骤 + 汇报段标记（只写转录不推送），第 2 次提醒带升级预告', () => {
@@ -403,6 +404,8 @@ test('收口催办这一轮的【收口汇报】只写转录、不推送；普�
   assert.equal(view.messages.filter(message => message.role === 'agent').length, 0, '首轮结论未回显，转录里只有收口汇报');
   assert.equal(last.role, 'closeout', '收口汇报按 closeout 角色落转录');
   assert.match(last.text, /已 git push/);
+  assert.match(last.text, /会话主任务：待核实/, 'Hub 回复遗漏主线状态时补充未知而非假设完成');
+  assert.equal(view.closeoutAsk, null, 'Hub 回复缺失主线状态不得出关闭卡');
   assert.equal(buildSessionReplyNotification(view), null, '收口汇报不产生「会话新回复」推送');
 
   const b = await hubManager('这一轮普通结论');

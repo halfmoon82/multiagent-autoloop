@@ -16,11 +16,12 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { defaultGit } from './git-safe.mjs';
 import { LEDGER_RELATIVE_PATH, readLedger } from './fix-ledger.mjs';
 import { detectStall } from './closeout-stall.mjs';
 import { parsePrCreate, splitStatements } from './pr-review-chain.mjs';
+import { isTerminal } from './dag-run.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -31,7 +32,6 @@ export const CLOSEOUT_QUIET_MS = 30 * 60 * 1000;
 export const AUDIT_FILE = 'permission-audit.jsonl';
 const MAX_AUDIT_BYTES = 8 * 1024 * 1024; // 只读审计文件末尾这么多字节
 const DAG_RUNS_DIR = 'dag-runs';
-const DAG_RUNS_SCAN_LIMIT = 50; // 只看最近修改的这么多份 run 记录
 const ROOT_NODE = '__root__';
 export const MAX_MESSAGE_CHARS = 3800; // 会话消息上限 4000，留余量
 export const STATE_FILE = 'session-closeout-state.json';
@@ -78,10 +78,22 @@ export function isCloseoutReport(text) {
 const REPORT_ITEM = /^\s*(?:[-*•]|\d+[.)、])\s*(.+)$/;
 const ITEM_DONE = /已处理|不需要处理/;
 const ITEM_OPEN = /未处理|未完成|待处理|没处理|没完成|尚未|暂未|仍未/;
+const MISSION = /^会话主任务\s*[：:]\s*(.*)$/;
+const MISSION_DONE = /^已完成\s*[（(][^）)\n]+[）)]\s*$/;
+const MISSION_OPEN = /未|尚|待|等待|正在|在途|进行中|继续|未知|不确定/;
+
+export function ensureCloseoutMission(text) {
+  const value = String(text ?? '');
+  const at = value.lastIndexOf(CLOSEOUT_REPORT_MARKER);
+  if (at < 0) return value;
+  const tail = value.slice(at + CLOSEOUT_REPORT_MARKER.length);
+  const missions = tail.split('\n').map(line => line.match(REPORT_ITEM)?.[1]).filter(item => item && MISSION.test(item));
+  return missions.length ? value : value.slice(0, at + CLOSEOUT_REPORT_MARKER.length) + '\n- 会话主任务：待核实（收口汇报未说明主线状态）' + tail;
+}
 
 /**
  * design:closeout-ask-close-card 收口汇报是否「全部收口」：至少一项，且逐项都是「已处理」或「不需要处理」、没有未完成项。
- * 只看【收口汇报】之后的段落；没有逐项条目（无法确认）一律按未完成处理，不出卡。
+ * 必须有唯一的明确完成主线及至少一个已处理巡检项；缺失或不确定不出卡。
  * design:closeout-ask-close-no-auto 巡检与汇报判定只决定「出不出卡」，从不自动关闭会话；关闭只由主人点卡触发。
  * design:closeout-ask-close-keep 选保留后同一轮不再问，下一次收口汇报再次全部完成才重新出卡（状态在会话的 closeoutAsk）。
  */
@@ -89,8 +101,14 @@ export function isCloseoutReportComplete(text) {
   const source = String(text ?? '');
   const at = source.lastIndexOf(CLOSEOUT_REPORT_MARKER);
   if (at < 0) return false;
-  const items = source.slice(at + CLOSEOUT_REPORT_MARKER.length).split('\n').map(line => line.match(REPORT_ITEM)?.[1]).filter(Boolean);
-  return items.length > 0 && items.every(item => ITEM_DONE.test(item) && !ITEM_OPEN.test(item));
+  const lines = source.slice(at + CLOSEOUT_REPORT_MARKER.length).split('\n');
+  const items = lines.map(line => line.match(REPORT_ITEM)?.[1]).filter(Boolean);
+  const mission = items.filter(item => MISSION.test(item));
+  const checks = items.filter(item => !MISSION.test(item));
+  // shortcut: 完成状态依赖会话对主线的陈述而非语义证明，接入可靠任务台账时升级为证据核验。
+  return mission.length === 1 && MISSION_DONE.test(mission[0].match(MISSION)[1]) && !MISSION_OPEN.test(mission[0])
+    && !lines.some(line => !REPORT_ITEM.test(line) && MISSION_OPEN.test(line))
+    && checks.length > 0 && checks.every(item => ITEM_DONE.test(item) && !ITEM_OPEN.test(item));
 }
 
 /**
@@ -286,11 +304,12 @@ const timeOf = value => { const t = Date.parse(value ?? ''); return Number.isFin
 const sameProject = (a, b) => !!a && !!b && (a === b || tryRealpath(a) === tryRealpath(b));
 
 /**
- * 调度会话派发的 DAG run：读运行目录 dag-runs/ 下最近的根 run 记录，按以下任一条件对应到本会话：
+ * 调度会话关联的 DAG run：读取全部根 run，按以下任一条件对应到本会话：
  * - 记录写明派发会话 id（sessionId / createdBy.sessionId）是本会话；
  * - 记录没写派发会话 id（现有创建链路都不写），但与会话同项目（realpath 比较），且创建时间落在
- *   [会话 createdAt, 会话 closedAt（没有则不设上限）] 内。写明别的会话 id 的记录不算。
- * 会话缺项目或创建时间时只认显式 id。目录读不到、或没有任何记录对应上，返回 null（调用方不核查，宁可少催）。
+ *   [会话 createdAt, 会话 closedAt（没有则不设上限）] 内；同项目在会话创建前仍活跃的根 run 也视为可能接手。
+ * 同项目未终结的根 run 即使写了其他会话 id 也可能被接手，保守阻止巡检。
+ * 会话缺项目或创建时间时只认显式 id。读取或解析失败、没有任何记录对应上均返回 null（调用方不核查）。
  * 第二个参数可传会话对象或会话 id（只传 id 时只认显式 id）。
  */
 export function readSessionDagRuns(root, sessionOrId) {
@@ -302,25 +321,28 @@ export function readSessionDagRuns(root, sessionOrId) {
   const dir = path.join(root, DAG_RUNS_DIR);
   let names;
   try {
-    names = readdirSync(dir).filter(name => name.endsWith('.json'))
-      .map(name => { try { return { name, at: statSync(path.join(dir, name)).mtimeMs }; } catch { return null; } })
-      .filter(Boolean).sort((a, b) => b.at - a.at).slice(0, DAG_RUNS_SCAN_LIMIT).map(item => item.name);
+    names = readdirSync(dir).filter(name => name.endsWith('.json'));
   } catch { return null; }
   const runs = [];
   for (const name of names) {
     try {
       const raw = JSON.parse(readFileSync(path.join(dir, name), 'utf8'));
-      if (raw?.nodeId !== ROOT_NODE || !raw.runId) continue;
+      if (!raw || typeof raw !== 'object' || typeof raw.nodeId !== 'string' || !raw.runId) return null;
+      if (raw.nodeId !== ROOT_NODE) continue;
       const owner = raw.sessionId || raw.createdBy?.sessionId || null;
       if (owner) {
         if (sessionId && owner === sessionId) runs.push({ runId: raw.runId, status: raw.status });
+        else if (sameProject(project, raw.project) && !isTerminal(raw.status)) runs.push({ runId: raw.runId, status: raw.status });
         continue;
       }
+      if (!raw.project) return null;
       const created = timeOf(raw.createdAt);
-      if (from == null || created == null || !sameProject(project, raw.project)) continue;
-      if (created < from || (until != null && created > until)) continue;
+      if (!sameProject(project, raw.project)) continue;
+      if (from == null || created == null || typeof raw.status !== 'string') return null;
+      if (until != null && created > until) continue;
+      if (created < from && isTerminal(raw.status)) continue;
       runs.push({ runId: raw.runId, status: raw.status });
-    } catch { /* 单条损坏不影响其余 */ }
+    } catch { return null; }
   }
   return runs.length ? runs : null;
 }
@@ -537,7 +559,7 @@ export function buildCloseoutMessage(session, items, { nudge = 1 } = {}) {
     '收口自检清单（逐项处理，工程类自行处理、不请示）：',
     ...kinds.map((kind, index) => `${index + 1}. ${NEXT_STEP[kind] || '处理上述事项'}`),
     `处理完在本会话回复一段以「${CLOSEOUT_REPORT_MARKER}」开头的汇报：逐项写「已处理（做了什么）」或「不需要处理（原因）」；`,
-    '若本会话的主任务尚未完成（有在途 PR/待发布/等待外部结果等），汇报里必须另加一行「- 会话主任务：<还缺什么>（未完成）」——全部条目都「已处理」会被视为会话使命完成，向主人出「是否关闭本会话」卡（2026-12-05 实证：发布中途被问是否关闭会话）。',
+    '每次收口汇报第一项必须写「- 会话主任务：已完成（交付及验证证据）」或「- 会话主任务：未完成（还缺什么）」或「- 会话主任务：待核实（原因）」；有在途 PR、待发布或未核实结果时不得写已完成。缺状态、未完成或待核实均不得提议关闭。',
     '这段汇报只写进本会话转录，不推送、不另发通知。只有需要主人决定的产品、资金、隐私、对外影响事项才升级，工程类问题自己处理。',
   ].join('\n');
   const lines = [];
