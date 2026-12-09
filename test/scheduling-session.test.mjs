@@ -13,7 +13,7 @@ function jsonLine(value) {
   return `${JSON.stringify(value)}\n`;
 }
 
-function fakeAdapter({ askPermission = false, failInitialize = false, stderrBytes = 0 } = {}) {
+function fakeAdapter({ askPermission = false, failInitialize = false, stderrBytes = 0, onPrompt = null } = {}) {
   const requests = [];
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -51,6 +51,7 @@ function fakeAdapter({ askPermission = false, failInitialize = false, stderrByte
         respond(request, { configOptions: [{ id: request.params.configId, currentValue: request.params.value }] });
       } else if (request.method === 'session/prompt') {
         if (stderrBytes > 0) stderr.write('x'.repeat(stderrBytes));
+        if (onPrompt) { try { onPrompt(request.params.prompt[0].text); } catch { /* 测试回调失败不影响 ACP 响应 */ } }
         if (askPermission) setTimeout(requestPermission, 0);
         const reply = `收到：${request.params.prompt[0].text.slice(0, 12)}`;
         setTimeout(() => {
@@ -1293,5 +1294,42 @@ test('新建会话随首轮带附件：落盘并进首轮提示词；同项目�
     await manager.close(started.id);
   } finally {
     rmSync(archiveRoot, { recursive: true, force: true });
+  }
+});
+
+test('会话产物只列本会话亲手建/改的文件：空闲期间别人写的文件不混入，也不列历史文件', async () => {
+  const project = fixtureProject('artifact-ownership-demo');
+  mkdirSync(path.join(project, 'docs'), { recursive: true });
+  writeFileSync(path.join(project, 'docs', 'old.md'), '# 历史文档\n');
+  let prompts = 0;
+  const fake = fakeAdapter({ onPrompt: () => {
+    prompts += 1;
+    writeFileSync(path.join(project, 'docs', `turn-${prompts}.md`), `# 第 ${prompts} 轮产物\n`);
+  } });
+  const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: project, adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
+  const waitIdle = async id => {
+    const startedAt = Date.now();
+    for (;;) {
+      const list = await manager.list();
+      const current = list.find(item => item.id === id);
+      if (current && current.status === 'idle') return;
+      if (Date.now() - startedAt > 3000) throw new Error('会话未在预期时间内回到待命');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  const started = await manager.start({ prompt: '写第一轮报告', project });
+  try {
+    await waitIdle(started.id);
+    const first = await manager.listSessionArtifacts(started.id);
+    assert.deepEqual(first.map(file => file.path), ['docs/turn-1.md'], '只列本轮新建的产物，历史文档不列');
+    // 空闲期间别的会话在同一目录写文件：不得出现在本会话产物里
+    writeFileSync(path.join(project, 'docs', 'other-session.md'), '# 别的会话\n');
+    assert.deepEqual((await manager.listSessionArtifacts(started.id)).map(file => file.path), ['docs/turn-1.md']);
+    await manager.send(started.id, '写第二轮报告');
+    await waitIdle(started.id);
+    const third = (await manager.listSessionArtifacts(started.id)).map(file => file.path).sort();
+    assert.deepEqual(third, ['docs/turn-1.md', 'docs/turn-2.md'], '两轮产物都在，空窗期他人文件仍不混入');
+  } finally {
+    await manager.close(started.id).catch(() => {});
   }
 });
