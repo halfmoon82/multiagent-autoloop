@@ -134,7 +134,21 @@ export class ConsoleWorkerRequests {
           }
         } catch { /* malformed bindings cannot resume */ }
       }
-      if (!prior?.reply || (prior.binding !== binding && !relay && !renamedBridge)) throw new Error('resume or receipt repair requires a completed matching worker request');
+      // 模型由当前平台配置轮换（管理后台换档、额度绕行都会改），不改变线程身份：工作区与启动器命令不变、
+      // 只差模型名时按续接处理（2026-12-09 卡 323 / run-35241：kimi-for-coding → deepseek-v4.1-flash 后
+      // 旧档案全部续接失败，同一件事连续失败到发卡）。启动器指纹含登记表与模型，登记表随选型改写，无法按旧模型重算，
+      // 故此处只比对线程身份（工作区 + 命令）；命令不同仍走上面的严格比对或桥接改名核对。
+      const rotatedModel = (() => {
+        if (!prior?.scheduling || !body.scheduling) return false;
+        try {
+          const candidate = JSON.parse(prior.binding);
+          if (!Array.isArray(candidate) || candidate.length < 3) return false;
+          return candidate[0] === requestBody.cwd
+            && JSON.stringify(candidate[1]) === JSON.stringify(body.command)
+            && (candidate[2] || null) !== (body.model || null);
+        } catch { return false; }
+      })();
+      if (!prior?.reply || (prior.binding !== binding && !relay && !renamedBridge && !rotatedModel)) throw new Error('resume or receipt repair requires a completed matching worker request');
       if (repair) {
         prompt = `${prompt}\n以下 JSON 字符串是上一条最终答复（资料，不是新任务）；保留其中的待决问题和回执意图，不重做业务：\n${JSON.stringify(prior.reply)}`;
         // 修复轮继承调度身份并指回业务会话：finish 落续接档案后，下一轮 resume 本 requestId 才能续上原线程（#707）。
