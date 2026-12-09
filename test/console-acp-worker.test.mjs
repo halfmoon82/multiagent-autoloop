@@ -416,6 +416,32 @@ for (const restart of [false, true]) {
   });
 }
 
+test('调度续接在模型轮换后仍续接原会话（卡 323 / run-35241）', async () => {
+  // 2026-12-09：平台模型从 kimi-for-coding 换到 deepseek-v4.1-flash 后，旧续接档案的绑定里模型名过期，
+  // 调度轮 resume 全部被拒（"resume or receipt repair requires a completed matching worker request"），
+  // 同一件事连续失败到发卡。模型由当前配置轮换，不应改变线程身份；工作区/启动器不变时按续接处理。
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const rulesFile = path.join(f.root, 'rules.json');
+  const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  rules.agents.buddy.command = [process.execPath, '--acp'];
+  rules.agents.buddy.model = 'fixture-model';
+  rules.agents.bridge = { use: 'console-acp', access: 'edit', command: ['console-session', 'buddy'], model: 'fixture-model' };
+  writeFileSync(rulesFile, JSON.stringify(rules));
+  const contextFile = path.join(f.root, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project: f.root, text: '检查' }) }] }));
+  const output = [];
+  try {
+    await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model', contextFile }, { ...f.client, emit: value => output.push(value) });
+    const session = output.at(-1).session;
+    rules.agents.bridge.model = 'fixture-model-2';
+    rules.agents.buddy.model = 'fixture-model-2';
+    writeFileSync(rulesFile, JSON.stringify(rules));
+    await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model-2', contextFile, resume: session, prompt: '继续' }, f.client);
+    assert.ok(f.fakes[1].requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session'), '模型轮换后必须续上原线程，而不是报续接失败');
+    assert.ok(!f.fakes[1].requests.some(item => item.method === 'session/new'));
+  } finally { f.manager.dispose(); }
+});
+
 test('WorkBuddy 桥接输出可被调度会话读取完整答复', async () => {
   const { finalMessageFromStdout } = await import('../src/run-output.mjs');
   const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完整答复' } }] });
