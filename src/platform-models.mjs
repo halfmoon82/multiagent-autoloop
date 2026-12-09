@@ -19,6 +19,7 @@ import { effectivePolicy } from './detour-policy.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { consoleAcpPluginPath, workerPluginSource, hubAcpPluginPath, hubWorkerPluginSource } from './console-acp-plugin.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
+import { buildOptChainWiring } from './opt-chain-wiring.mjs';
 
 export class PlatformModelsError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 
@@ -44,7 +45,9 @@ const WRITE_ROLES = new Set(['dev', 'coord']);
 // 设计会话固定 plan 模式、普通会话 default 模式，所有越出预授权范围的请求都出会话内决策卡由主人裁定。
 const SESSION_USES = new Set(['codex', 'claude', 'acp', 'console-acp']);
 const isAcp = agent => agent.use === 'acp' || agent.use === 'console-acp';
-const isAntigravity = agent => Array.isArray(agent?.command) && path.basename(agent.command[0] || '') === 'agy';
+const isAntigravity = agent => Array.isArray(agent?.command) && /^agy(?:\.exe)?$/i.test(path.basename(agent.command[0] || ''));
+const isNonBuddyAcp = agent => isAcp(agent) && /^(?:agy|antigravity|gemini|opencode|qwen)(?:\.exe)?$/i.test(path.basename(agent?.command?.[0] || ''));
+const platformDefaultModel = agent => isNonBuddyAcp(agent) ? defaultModelOf({ ...agent, use: 'claude' }) : defaultModelOf(agent);
 
 export const tierAgentId = (platform, tier) => `${platform}-tier-${tier}`;
 export function parseTierAgent(id) {
@@ -136,10 +139,10 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
     const [id, agent] = [...members].sort((a, b) => accessRank(a[1]) - accessRank(b[1]) || order(a[0]) - order(b[0]) || (b[0] === b[1].use) - (a[0] === a[1].use) || uses(b[0]) - uses(a[0]))[0];
     let models = null;
     try { models = catalog[isAcp(agent) ? 'acp' : agent.use]?.(agent) || null; } catch { models = null; }
-    const defaultModel = defaultModelOf(agent);
+    const defaultModel = platformDefaultModel(agent);
     const catalogAvailable = Boolean(models?.length);
     const modelOptions = (models || []).map(model => typeof model === 'string' ? { id: model, label: model, support: 'reported' } : model);
-    const configured = members.map(([, member]) => defaultModelOf(member)).filter(Boolean);
+    const configured = members.map(([, member]) => platformDefaultModel(member)).filter(Boolean);
     for (const model of configured) if (!modelOptions.some(item => item.id === model)) modelOptions.push({ id: model, label: model, support: 'unknown' });
     models = modelOptions.map(model => model.id);
     const capability = probe(agent) || {};
@@ -568,7 +571,7 @@ function reconcileDetours(detours, { raw, next, coordNames, at }) {
     };
     const before = raw.agents?.[detour.blockedAgent];
     const after = next.agents?.[detour.blockedAgent];
-    if (!before || !after || defaultModelOf(before) !== defaultModelOf(after)) { close(after ? '被拦模型已更换，绕行前提不再存在' : '被拦执行者已不存在'); continue; }
+    if (!before || !after || platformDefaultModel(before) !== platformDefaultModel(after)) { close(after ? '被拦模型已更换，绕行前提不再存在' : '被拦执行者已不存在'); continue; }
     const updated = [];
     let reapplied = 0;
     for (const snapshot of detour.rules || []) {
@@ -613,7 +616,7 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
       // 与读取接口同一偏好算平台 id（已保存设置 → 当前工作分配），页面提交的 id 才对得上。
       const probe = await asyncPlatformProbe(raw, { env, probePlatform });
-      const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe, fullAccessCapability });
+      const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe, fullAccessCapability, env });
       const settings = validate(input, platforms, loadSettings(config));
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
 
@@ -625,7 +628,14 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       }
       const policyDoc = readPolicyDoc(config);
       const coordPairs = Object.values(policyDoc.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
-      const next = buildRules(nextRaw, settings, { dagProjects, coordPairs, roleOverrides: policyDoc.projects });
+      const installed = readJson(path.join(config.root, 'config.json'));
+      const source = installed?.source?.name || raw.rules.find(rule => rule.when?.types?.includes('scheduling.message'))?.when?.source
+        || (Object.keys(raw.sources || {}).length === 1 ? Object.keys(raw.sources)[0] : null);
+      const worker = installed?.worker?.name || Object.values(nextRaw.agents).find(agent => agent.worker && SESSION_USES.has(agent.use))?.worker;
+      const generated = buildRules(nextRaw, settings, { dagProjects, coordPairs, roleOverrides: policyDoc.projects });
+      const next = source && worker && raw.sources?.[source] ? buildOptChainWiring(generated, {
+        root: config.root, source, worker, platforms: platforms.filter(p => nextRaw.agents[p.id]),
+      }) : generated;
       // Native Hub adapters bypass ConsoleWorkerRequests. Retain their use/model/
       // permissions and wrap only the executable; no upstream kernel edits.
       for (const agent of Object.values(next.agents)) {
@@ -711,7 +721,7 @@ export async function sessionLaunch(config, kind, platformId = null, { env = pro
   const agent = raw.agents?.[id];
   if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') return null;
   const tier = item?.tier && TIERS.includes(item.tier) ? item.tier : 'light';
-  const model = (saved?.enabled === true ? saved.platforms?.[id]?.[tier] : null) || (agent.use === 'console-acp' || platformId ? defaultModelOf(agent) : undefined);
+  const model = (saved?.enabled === true ? saved.platforms?.[id]?.[tier] : null) || (agent.use === 'console-acp' || platformId ? platformDefaultModel(agent) : undefined);
   if (model === undefined) return null;
   let fullAccess = { supported: false, enabled: false, modeId: null, configId: null };
   if (['codex', 'claude'].includes(agent.use) || (isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy')) {
