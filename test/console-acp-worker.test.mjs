@@ -442,6 +442,34 @@ test('调度续接在模型轮换后仍续接原会话（卡 323 / run-35241）'
   } finally { f.manager.dispose(); }
 });
 
+test('模型轮换后定时复查轮同样接回原会话（timer.due，卡 323 / run-35241 实况路径）', async () => {
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const rulesFile = path.join(f.root, 'rules.json');
+  const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  rules.agents.buddy.command = [process.execPath, '--acp'];
+  rules.agents.buddy.model = 'fixture-model';
+  rules.agents.bridge = { use: 'hub-acp', access: 'edit', command: ['hub-session', 'buddy'], model: 'fixture-model' };
+  writeFileSync(rulesFile, JSON.stringify(rules));
+  const project = path.join(f.root, 'target'); mkdirSync(project); execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const first = path.join(f.root, 'context-scheduling.json');
+  writeFileSync(first, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project, text: '检查' }) }] }));
+  const timer = path.join(f.root, 'context-timer.json');
+  writeFileSync(timer, JSON.stringify({ events: [{ type: 'timer.due', subject: 'scheduling:card-delegate:312' }] }));
+  const output = [];
+  try {
+    await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model', contextFile: first }, { ...f.client, emit: value => output.push(value) });
+    const session = output.at(-1).session;
+    rules.agents.bridge.model = 'fixture-model-2';
+    rules.agents.buddy.model = 'fixture-model-2';
+    writeFileSync(rulesFile, JSON.stringify(rules));
+    const text = await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model-2', contextFile: timer, resume: session, prompt: '复查' }, f.client);
+    assert.equal(text, '完成');
+    const next = f.fakes.at(-1);
+    assert.ok(next.requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session'), '定时复查轮回原项目续接，而不是报续接失败');
+    assert.equal(next.requests.find(item => item.method === 'session/new'), undefined);
+  } finally { f.manager.dispose(); }
+});
+
 test('WorkBuddy 桥接输出可被调度会话读取完整答复', async () => {
   const { finalMessageFromStdout } = await import('../src/run-output.mjs');
   const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完整答复' } }] });
