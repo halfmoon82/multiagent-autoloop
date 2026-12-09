@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
-  defaultProbeAsync, discoverPlatforms, readPlatformModels, applyPlatformModels, suggestedSettings, sessionLaunch, sessionPlatforms, tierAgentId, parseTierAgent, PlatformModelsError,
+  defaultProbeAsync, discoverPlatforms, readPlatformModels, applyPlatformModels, buildRules, suggestedSettings, sessionLaunch, sessionPlatforms, tierAgentId, parseTierAgent, PlatformModelsError,
 } from '../src/platform-models.mjs';
 import { loadEnabledTiers } from '../src/dag-tier.mjs';
 import { resolveFallback, loadPolicy } from '../src/detour-policy.mjs';
@@ -946,6 +946,50 @@ test('分档规则被执行者手改（绕行/自愈别名）不挡保存：按�
   await applyPlatformModels(config, settings(), opts); // 修复前：throw /接收订阅冲突，请先修复分档路由/
   assert.equal(targetOf('DAG自动开发·light'), light, 'light 重建回正规分档执行者');
   assert.equal(targetOf('DAG自动开发·standard'), standard, 'standard 重建回正规分档执行者');
+});
+
+test('via routes remain unique and stable across repeated saves', () => {
+  const installed = buildRules(baseRules(), settings(), opts);
+  const routes = installed.rules.filter(rule => rule.name.includes('·via-'));
+  assert.equal(routes.length, 5, 'three dev tiers and two review tiers');
+  assert.deepEqual(buildRules(installed, settings(), opts), installed);
+});
+
+test('via routes rebuild after self-healing alias or bare-platform reassignment', () => {
+  const installed = buildRules(baseRules(), settings(), opts);
+  for (const target of ['coord-acp-claude-tier-light-r', 'claude']) {
+    const changed = structuredClone(installed);
+    changed.agents[target] ||= { ...changed.agents.claude };
+    for (const rule of changed.rules.filter(rule => rule.name.includes('·via-'))) rule.to = target;
+    const rebuilt = buildRules(changed, settings(), opts);
+    for (const original of installed.rules.filter(rule => rule.name.includes('·via-'))) {
+      const matches = rebuilt.rules.filter(rule => rule.when.types.includes(original.when.types[0]));
+      assert.equal(matches.length, 1, original.name);
+      assert.deepEqual(matches[0], original);
+    }
+  }
+});
+
+test('disabling tiers removes via routes after self-healing reassignment', () => {
+  const installed = buildRules(baseRules(), settings(), opts);
+  const alias = 'coord-acp-claude-tier-light-r';
+  installed.agents[alias] = { ...installed.agents.claude };
+  const viaTypes = installed.rules.filter(rule => rule.name.includes('·via-')).map(rule => {
+    rule.to = alias;
+    return rule.when.types[0];
+  });
+  assert.equal(viaTypes.length, 5);
+  const disabled = buildRules(installed, settings({ enabled: false }), opts);
+  assert.ok(!disabled.rules.some(rule => rule.when.types.some(type => viaTypes.includes(type))));
+});
+
+test('external via subscriptions still block generation and survive disabling tiers', () => {
+  const installed = buildRules(baseRules(), settings(), opts);
+  const external = { ...installed.rules.find(rule => rule.name.includes('·via-')), name: 'external-via-route', to: 'claude' };
+  installed.rules.push(external);
+  assert.throws(() => buildRules(installed, settings(), opts), /接收订阅冲突/);
+  const disabled = buildRules(installed, settings({ enabled: false }), opts);
+  assert.deepEqual(disabled.rules.find(rule => rule.name === external.name), external);
 });
 
 test('绕行重放落到同档执行者：fallback 是裸平台时映射到对应分档受控执行者，不写裸平台名（2026-12-07）', async () => {

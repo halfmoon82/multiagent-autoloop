@@ -429,10 +429,10 @@ export function refreshConsoleAcpPlugin(config, { env = process.env } = {}) {
   return ensureConsoleAcpPlugin(config, env);
 }
 
-// 分档路由规则由生成器拥有：名称以 ·档 结尾且恰好订阅对应 dag.<slug>.<role>.<tier> 事件类型。
+// 分档路由规则由生成器拥有：名称以 ·档 结尾且恰好订阅对应 dag.<slug>.<role>.<tier>（含 .via-<platform>）事件类型。
 // 执行者被手工/绕行改派（裸平台、自愈别名）不影响归属——保存即按配置重建、由 reconcileDetours 重放绕行；
 // 否则手改过的规则剥离不掉，保存被「接收订阅冲突」卡死（2026-12-07 事故）。真正的外部规则（别的名字）仍报冲突。
-const TIER_EVENT_TYPE = /^dag\..+\.(?:dev|review)\.(?:light|standard|heavy)$/;
+const TIER_EVENT_TYPE = /^dag\..+\.(?:dev|review)\.(?:light|standard|heavy)(?:\.via-[a-z0-9-]+)?$/;
 const isOwnedTierRule = rule => GENERATED_RULE.test(rule?.name) && Array.isArray(rule?.when?.types) && rule.when.types.length === 1 && TIER_EVENT_TYPE.test(rule.when.types[0]);
 const ownedTierRule = rule => isOwnedTierRule(rule) || (parseTierAgent(rule.to) && (GENERATED_RULE.test(rule.name) || isLegacyGeneratedTierRule(rule)));
 
