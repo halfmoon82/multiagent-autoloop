@@ -122,6 +122,7 @@ test('网页决策卡：按住跨过轮询重建仍能选中非推荐项', { ski
 test('App 已选择卡片默认折叠，长标题不挤占回复区，详情可展开', { skip }, async t => {
   const { url, browser, deviceAuth, record } = await setup(t);
   record.prompt = '很长的会话标题'.repeat(30);
+  record.title = record.prompt;
   record.messages = [{ role: 'agent', text: '需要阅读的完整回复。'.repeat(80), at: '2026-12-06T09:00:00Z' }];
   record.decisions = [{ id: 'd1', status: 'chosen', question: '已经选择的详细问题', chosen: { option: '方案一', by: '主人', at: '2026-12-06T09:00:00Z' } }];
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
