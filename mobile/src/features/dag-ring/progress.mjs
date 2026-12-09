@@ -4,6 +4,7 @@
 // 只有窄屏布局不同。串行链与活跃并行 DAG 统一成同一种「环」视图：扇区 = 节点、中心总进度、
 // 点扇区切换节点详情、底部费用汇总条；已归档任务同样画环，折叠在「已归档的任务环」里。
 // 纯函数：不碰 DOM、不依赖 Node 内置模块；所有上游文本由调用方 textContent 渲染。缺失如实标注，不编造。
+import { billingLabel } from '../../core/billing.mjs';
 import { projectName } from '../../core/contract.mjs';
 import {
   matchesProject, projectForCard, projectActivity, projectUsageText, chainNodeExecutors, chainUsage,
@@ -35,7 +36,7 @@ const waveHue = wave => Math.round((168 + (Math.max(1, Math.round(wave || 1)) - 
 export const segmentColor = (kind, wave) => `hsl(${waveHue(wave)}, 52%, ${Math.round(72 - 45 * completionOf(kind))}%)`;
 
 const UNKNOWN_USAGE = '费用未上报 · Token 未上报';
-const reported = usage => usage && ['input', 'output', 'cost'].some(key => typeof usage[key] === 'number' && Number.isFinite(usage[key]));
+const reported = usage => usage?.billing || usage && ['input', 'output', 'cost'].some(key => typeof usage[key] === 'number' && Number.isFinite(usage[key]));
 function serialNodeUsage(round) {
   if (round && reported(round.usage)) return `${round.running ? '本轮' : '最近一轮'} · ${formatUsage(sumUsage([{ usage: round.usage }]))}`;
   if (round?.running) return '本轮进行中 · 费用未上报 · Token 未上报';
@@ -208,7 +209,7 @@ function countsChips(project, { rules, lines, cards, projectUsage }) {
     { id: 'waiting', text: `等待重试 ${activity.waiting}` },
     { id: 'done-today', text: `今日完成 ${activity.doneToday}` },
     { id: 'cards', text: `待您处理 ${cardsHere} 张` },
-    { id: 'cost-today', text: `今日费用 ${cost}${official}` },
+    { id: 'cost-today', text: `今日费用 ${billingLabel(found?.today) || cost + official}` },
   ];
 }
 

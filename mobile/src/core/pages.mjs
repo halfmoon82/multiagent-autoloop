@@ -2,6 +2,7 @@
 // 纯逻辑：输入是 assembleSnapshot 归一后的后端响应，输出是可安全渲染的普通对象。
 // 每个列表都是 collection（空时带明确 reason）；任何状态、模型、费用、进度都只取真实字段。
 
+import { billingLabel, addBilling } from './billing.mjs';
 import {
   MOBILE_PAGE_TITLES, MOBILE_NAVIGATION, statusLabel, dagStatusLabel, cardStateLabel,
   billingText, projectName, scheduleLabel, ruleStatus, collection, titleOf, formatTokens,
@@ -26,6 +27,7 @@ export const CARD_QUICK_ACTIONS = Object.freeze([
 function usageText(state, runs, available, error) {
   if (!available) return `状态数据缺失，用量未上报（${error || '未读取到控制台状态'}）`;
   const today = object(state.spending?.today);
+  const summary = { billing: today.billing };
   let tokens = 0;
   let cost = null;
   let officialCost = typeof today.officialCost === 'number' ? today.officialCost : null;
@@ -35,12 +37,17 @@ function usageText(state, runs, available, error) {
   } else {
     for (const run of runs) {
       const usage = object(run?.usage);
+      addBilling(summary, usage.billing);
       tokens += (Number(usage.input) || 0) + (Number(usage.output) || 0);
       if (typeof usage.cost === 'number') cost = (cost ?? 0) + usage.cost;
       if (typeof usage.officialCost?.amount === 'number') officialCost = (officialCost ?? 0) + usage.officialCost.amount;
     }
   }
   const tokenText = tokens > 0 ? `Token ${formatTokens(tokens)}` : null;
+  if (summary.billing) {
+    const raw = today.rounds && today.missingCost === today.rounds ? null : cost;
+    return [billingLabel({ ...summary, officialCost }, raw), tokenText].filter(Boolean).join(' · ');
+  }
   if (cost !== null && tokenText) return `费用 $${cost.toFixed(2)}${officialCost !== null ? ` · 官价估算 $${officialCost.toFixed(2)}` : ''} · ${tokenText}`;
   if (cost !== null) return `费用 $${cost.toFixed(2)}${officialCost !== null ? ` · 官价估算 $${officialCost.toFixed(2)}` : ''}`;
   if (officialCost !== null) return `官价估算 $${officialCost.toFixed(2)}${tokenText ? ` · ${tokenText}` : ''}`;

@@ -15,7 +15,7 @@ import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
 import { createDesignConfirmService, DesignConfirmError, isSpokenConfirm } from './design-confirm.mjs';
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
-import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue } from './config.mjs';
+import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
 import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
@@ -29,11 +29,12 @@ import { aggregateProjectUsage } from './project-usage.mjs';
 import { readArchive } from './archive.mjs';
 import { archiveSearchSummary } from './session-archive.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
-import { refreshUsage } from './chain-usage.mjs';
+import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns } from './dag-service.mjs';
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
+import { addBilling } from '../mobile/src/core/billing.mjs';
 import { attachOfficialCostToNodeRuns, attachOfficialCostToRuns } from './official-cost.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
@@ -62,6 +63,7 @@ const FILES = new Map([
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']], ['/brand.css', ['brand.css', 'text/css; charset=utf-8']],
   ['/archive-view.mjs', ['archive-view.mjs', 'text/javascript; charset=utf-8']], ['/archive.css', ['archive.css', 'text/css; charset=utf-8']],
   ['/session-limit.mjs', ['session-limit.mjs', 'text/javascript; charset=utf-8']],
+  ['/session-closeout-setting.mjs', ['session-closeout-setting.mjs', 'text/javascript; charset=utf-8']],
   ['/service-restart.mjs', ['service-restart.mjs', 'text/javascript; charset=utf-8']],
   ['/dispatch-prompt.mjs', ['dispatch-prompt.mjs', 'text/javascript; charset=utf-8']],
   ['/voice-input.mjs', ['voice-input.mjs', 'text/javascript; charset=utf-8']], ['/voice-ui.mjs', ['voice-ui.mjs', 'text/javascript; charset=utf-8']], ['/voice-boot.mjs', ['voice-boot.mjs', 'text/javascript; charset=utf-8']],
@@ -491,12 +493,14 @@ const publicRestart = publicRestartRecord;
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
     const state = await hubRequest(config, '/v1/state');
-    const runs = attachOfficialCostToRuns({ root: config.root, runs: attachActualModels({ root: config.root, runs: state?.runs }) });
+    const runs = attachOfficialCostToRuns({ root: config.root, noModelAgents: noModelAgentsOf(config), runs: attachActualModels({ root: config.root, runs: state?.runs }) });
     const today = new Date();
     const todayRuns = runs.filter(run => ['done', 'nothing'].includes(run?.state) && new Date(run.finishedAt || run.createdAt || '').toDateString() === today.toDateString());
     const officialCost = todayRuns.reduce((sum, run) => sum + (Number(run?.usage?.officialCost?.amount) || 0), 0);
     const officialCostRounds = todayRuns.filter(run => typeof run?.usage?.officialCost?.amount === 'number').length;
-    const spending = officialCostRounds ? { ...state?.spending, today: { ...state?.spending?.today, officialCost, officialCostRounds } } : state?.spending;
+    const summary = {};
+    for (const run of todayRuns) addBilling(summary, run.usage?.billing);
+    const spending = summary.billing ? { ...state.spending, today: { ...state.spending?.today, ...summary, ...(officialCostRounds ? { officialCost, officialCostRounds } : {}) } } : state.spending;
     return jsonResponse(res, 200, { ...state, ...(spending ? { spending } : {}), runs });
   }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
@@ -516,6 +520,7 @@ async function handleApi(config, req, res, url) {
   // 设计会话附带 designConfirm（设计稿确认卡状态）；非设计会话与无设计稿的设计会话原样返回。
   if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') { const list = await config.schedulingSessions.list(); return jsonResponse(res, 200, config.designConfirm ? config.designConfirm.annotate(list) : list); }
   if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, sessionLimitPayload(config));
+  if (req.method === 'GET' && url.pathname === '/api/session-closeout-setting') return jsonResponse(res, 200, { enabled: readSessionCloseoutSetting(config.root) });
   // 管理后台「检查更新」：服务端读 GitHub Releases（只读公开 API，不带令牌），按 v* tag 与根 package.json 版本比较。
   // 网络注入点 config.updateFetch 仅供测试；失败如实返回 status:'error'，不抛 5xx。
   if (req.method === 'GET' && url.pathname === '/api/hub-update-check') {
@@ -651,8 +656,10 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/archive') {
     // 只读：规则文件缺失/损坏时退回只用项目根发现，不影响归档读取。
-    let rules = [];
-    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    let options = {};
+    try { options = readRuleOptions(config); } catch { /* 缺规则时仍可读取归档 */ }
+    const rules = options.rules || [];
+    const adapters = Object.fromEntries((options.agents || []).map(agent => [agent.id, agent.adapter]));
     let projects = [];
     try { projects = discoverGitProjects({ roots: config.projectRoots || [], rules }).map(item => item.path); } catch { projects = []; }
     const archive = readArchive({ root: config.root, projects });
@@ -670,7 +677,7 @@ async function handleApi(config, req, res, url) {
         const hubRuns = wanted.length ? await collectHubRuns(before => hubStatePage(config, before), wanted) : [];
         // 取不全（Hub 不可达/翻页上限）就不缓存也不给数：宁可写未上报，不给偏低的"最终值"。
         if (wanted.length && !wanted.every(id => hubRuns.some(run => Number(run?.id) === id))) return null;
-        return sumRunUsage(withNodeActualModels(config, withHubUsage(detail, hubRuns).nodeRuns));
+        return sumRunUsage(withNodeActualModels(config, withHubUsage(detail, hubRuns, {}, adapters).nodeRuns));
       },
     });
     return jsonResponse(res, 200, { archived });
@@ -679,8 +686,8 @@ async function handleApi(config, req, res, url) {
     const rules = readRuleOptions(config).rules || [];
     const usage = await refreshUsage({ config, rules, chains: [] });
     const state = await hubRequest(config, '/v1/state');
-    state.runs = attachOfficialCostToRuns({ root: config.root, runs: state?.runs });
-    return jsonResponse(res, 200, aggregateProjectUsage({ state, rules, cumulativeByRule: usage?.byRule, historicalProjects: usage?.projects }));
+    const runs = attachOfficialCostToRuns({ root: config.root, noModelAgents: noModelAgentsOf(config), runs: state?.runs });
+    return jsonResponse(res, 200, aggregateProjectUsage({ state: { ...state, runs }, rules, cumulativeByRule: usage?.byRule, historicalProjects: usage?.projects }));
   }
   if (req.method === 'GET' && url.pathname === '/api/closeouts') return jsonResponse(res, 200, { closeouts: readCloseouts(config.root) });
   if (req.method === 'GET' && url.pathname === '/api/devices') {
@@ -748,6 +755,10 @@ async function handleApi(config, req, res, url) {
   // 新建会话（POST /api/scheduling-sessions）也可随首轮带附件，同一上限。
   const messageBody = req.method === 'POST' && /^\/api\/scheduling-sessions(\/[^/]+\/messages)?$/.test(url.pathname);
   const body = await readJson(req, messageBody ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
+  if (req.method === 'PUT' && url.pathname === '/api/session-closeout-setting') {
+    const enabled = await saveSessionCloseoutSetting(config, body.enabled);
+    return jsonResponse(res, 200, { enabled });
+  }
   // 管理后台「最大会话数」：校验通过才落盘（状态锁内原子替换 config.json），
   // 并即时更新运行中的会话管理器——只影响之后新建的会话，已在跑的会话不受影响。
   if (req.method === 'PUT' && url.pathname === '/api/session-limit') {

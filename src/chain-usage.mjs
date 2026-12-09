@@ -25,11 +25,12 @@ import { chainRuleNames } from './serial-progress.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
 import { readRuleOptions } from './rules.mjs';
 import { NO_MODEL_ADAPTERS } from './dag-service.mjs';
-import { probeCodexRun } from './official-cost.mjs';
+import { addBilling } from '../mobile/src/core/billing.mjs';
+import { attemptIndex, attachOfficialCostToRuns, hasBillingSnapshot, runBilling } from './official-cost.mjs';
 
 export const LEDGER_FILE = 'chain-usage.json';
-const LEDGER_VERSION = 3;
-const LEGACY_VERSIONS = new Set([1, 2]);
+const LEDGER_VERSION = 4;
+const LEGACY_VERSIONS = new Set([1, 2, 3]);
 const REFRESH_TTL_MS = 30000;
 const BACKFILL_STEP_MS = 5000;   // 未到底时两次深翻之间的最小间隔
 const MAX_PAGES_PER_REFRESH = 100;
@@ -60,7 +61,7 @@ const numEnv = (name, fallback, { allowZero = false } = {}) => {
   return fallback;
 };
 
-const emptyEntry = () => ({ counted: [], pending: [], unsettled: [], unresolved: 0, input: 0, output: 0, cost: 0, costReported: false, officialCost: 0, officialCostReported: false, officialCostByRun: {}, rounds: 0, missingCostRounds: 0, missingByAgent: {} });
+const emptyEntry = () => ({ counted: [], pending: [], unsettled: [], unresolved: 0, input: 0, output: 0, cost: 0, costReported: false, officialCost: 0, officialCostReported: false, officialCostByRun: {}, billing: {}, billingByRun: {}, rounds: 0, missingCostRounds: 0, missingByAgent: {} });
 
 export function ledgerPath(root) { return path.join(root, LEDGER_FILE); }
 
@@ -105,7 +106,12 @@ export function readLedger(root) {
   catch { return blank; }
   if (!data || typeof data !== 'object') return blank;
   if (data.version !== LEDGER_VERSION && !LEGACY_VERSIONS.has(data.version)) return blank;
-  if (data.version !== LEDGER_VERSION && Object.values(data.rules || {}).some(entry => Array.isArray(entry?.counted) && entry.counted.length)) return blank;
+  if (data.version < 3 && Object.values(data.rules || {}).some(entry => Array.isArray(entry?.counted) && entry.counted.length)) return blank;
+  // V3 has no per-round contributions outside its bounded dedupe list. A delta
+  // migration there could double-count raw charges; replay only those ledgers.
+  if (data.version === 3 && Object.values(data.rules || {}).some(entry => entry?.rounds > entry?.counted?.length)) {
+    return { ...blank, projects: data.projects || {} };
+  }
   const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : null;
   const seen = new Set(idList(data.seen));
   // 规则名→项目 的历史映射（#88）：规则改名/删除后，旧条目的历史仍能归到原项目，不再落「未识别」。
@@ -132,6 +138,9 @@ export function readLedger(root) {
     rules[cleaned(name)] = {
       ...emptyEntry(),
       ...entry,
+      // Older aggregates cannot establish billing mode. Preserve their raw totals;
+      // replace one unknown per historical round as its Hub evidence is revisited.
+      ...(data.version < 4 ? { billing: { unknown: entry.rounds || 0 }, officialCost: 0, officialCostReported: false } : {}),
       counted: idList(entry.counted),
       pending: pendingList(entry.pending, updatedAt),
       unsettled: idList(entry.unsettled),
@@ -145,12 +154,12 @@ export function readLedger(root) {
     seen: [...seen].sort((a, b) => a - b),
     projects,
     rules,
-    complete: droppedEntry ? false : (data.version === LEDGER_VERSION ? data.complete === true : false),
+    complete: droppedEntry ? false : (data.version >= 3 && data.complete === true),
     backfillCursor: isNum(data.backfillCursor) ? data.backfillCursor : null,
     updatedAt,
     nodes: validNodes(data.nodes),
-    nodesTracked: data.nodesTracked === true,
-    nodesCursor: isNum(data.nodesCursor) ? data.nodesCursor : null,
+    nodesTracked: data.version >= 4 && data.nodesTracked === true,
+    nodesCursor: data.version >= 4 && isNum(data.nodesCursor) ? data.nodesCursor : null,
   };
 }
 
@@ -194,6 +203,7 @@ const missingOf = (acc, noModelAgents) => {
 
 const totalsOf = (acc, backfillPending, noModelAgents = new Set()) => {
   const totals = {
+    ...(Object.values(acc.billing).some(Boolean) ? { billing: { ...acc.billing } } : {}),
     input: acc.input,
     output: acc.output,
     tokens: acc.input + acc.output,
@@ -209,6 +219,7 @@ const totalsOf = (acc, backfillPending, noModelAgents = new Set()) => {
 const sumEntries = (entries, backfillPending, noModelAgents) => {
   const acc = emptyEntry();
   for (const entry of entries) {
+    addBilling(acc, entry.billing);
     acc.input += entry.input; acc.output += entry.output; acc.cost += entry.cost;
     acc.costReported = acc.costReported || entry.costReported;
     acc.officialCost += entry.officialCost;
@@ -260,7 +271,7 @@ function buildResult({ rules, chains, entries, projects = {}, backfillPending, n
 }
 
 // 当前规则里不跑模型的执行者（按通道类型）；规则读不到时按空集处理，宁可多标「未上报」也不吞掉缺口。
-function noModelAgentsOf(config) {
+export function noModelAgentsOf(config) {
   try { return new Set(readRuleOptions(config).agents.filter(agent => NO_MODEL_ADAPTERS.has(agent.adapter)).map(agent => agent.id)); }
   catch { return new Set(); }
 }
@@ -268,7 +279,7 @@ function noModelAgentsOf(config) {
 // 本地按台账重建当前签名下的结果：不打中台，也不推进扫描调度。
 function rebuildFromLedger({ config, rules, chains, signature }) {
   const ledger = readLedger(config.root);
-  const result = buildResult({ rules, chains, entries: ledger.rules, projects: ledger.projects, backfillPending: !ledger.complete, nodes: ledger.nodes, noModelAgents: noModelAgentsOf(config) });
+  const result = buildResult({ rules, chains, entries: ledger.rules, projects: ledger.projects, backfillPending: !ledger.complete || !ledger.nodesTracked, nodes: ledger.nodes, noModelAgents: noModelAgentsOf(config) });
   resultCache.set(config, { signature, result });
   return result;
 }
@@ -305,6 +316,8 @@ export function refreshUsage({ config, rules = [], chains = [], ttlMs = numEnv('
 
 async function scanOnce({ config, rules, chains, signature, ttlMs }) {
   const ledger = readLedger(config.root);
+  const index = attemptIndex(config.root);
+  const noModelAgents = noModelAgentsOf(config);
   const now = Date.now();
   let pruned = false;
   const unsettledMax = numEnv('CHAIN_USAGE_UNSETTLED_MAX', UNSETTLED_MAX);
@@ -324,7 +337,7 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
     if (fresh.length !== entry.pending.length) { pruned = true; entry.pending = fresh; }
     else entry.pending = fresh;
   }
-  const known = new Set(rules.map(rule => cleaned(rule?.name)).filter(Boolean));
+  const known = new Set([...Object.keys(ledger.rules), ...rules.map(rule => cleaned(rule?.name)).filter(Boolean)]);
   // 已知规则的轮次按触发事件 subject 逐个记"最近一轮"；展示时再按链规则与节点 id 过滤（buildResult），
   // 这样不依赖扫描时链是否已加载（项目用量路由不带链）、链文件晚于轮次出现或节点后加，都不用重翻历史。
   // 每条规则只留轮次号最大的 NODE_SUBJECTS_MAX 个 subject，台账体积有上限。
@@ -382,11 +395,34 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
     if (cleared) { dirty = true; wroteSinceChange = false; }
   };
 
-  const noteMissing = (entry, run) => {
-    entry.missingCostRounds += 1;
-    const agent = cleaned(run.agent);
-    if (agent) { entry.missingByAgent ||= {}; entry.missingByAgent[agent] = (entry.missingByAgent[agent] || 0) + 1; }
-  };
+  const checkedBilling = new Set();
+  function recordBilling(entry, id, fields, rawCost, attempts, agent, counted) {
+    const billing = fields?.billing || {};
+    const amount = fields?.officialCost?.amount ?? null;
+    const missing = !rawCost && Boolean(billing.unknown || billing.unavailable);
+    const next = { billing, amount, missing, rawCost, attempts, agent };
+    let previous = entry.billingByRun[id];
+    if (!previous && counted) {
+      // Version 3 contribution: raw totals already include this execution.
+      previous = { billing: { unknown: 1 }, missing: !rawCost && !isNum(entry.officialCostByRun[id]) };
+    }
+    checkedBilling.add(id);
+    if (JSON.stringify(previous) === JSON.stringify(next)) return;
+    for (const [key, n] of Object.entries(previous?.billing || {})) {
+      entry.billing[key] = Math.max(0, (entry.billing[key] || 0) - n);
+      if (!entry.billing[key]) delete entry.billing[key];
+    }
+    addBilling(entry, billing);
+    entry.officialCost += (amount ?? 0) - (previous?.amount ?? 0);
+    entry.officialCostReported = Boolean(entry.billing.priced);
+    if (!entry.officialCostReported) entry.officialCost = 0;
+    delete entry.officialCostByRun[id];
+    const delta = Number(missing) - Number(previous?.missing || false);
+    entry.missingCostRounds = Math.max(0, entry.missingCostRounds + delta);
+    if (agent && delta) entry.missingByAgent[agent] = Math.max(0, (entry.missingByAgent[agent] || 0) + delta);
+    entry.billingByRun[id] = next;
+    dirty = true; wroteSinceChange = false;
+  }
   const fetchState = before => hubRequest(config, '/v1/state' + (before == null ? '' : `?before=${before}`), { cacheMs: 0 });
   const nextCursor = state => (Number.isSafeInteger(state?.nextBefore) && state.nextBefore > 0 ? state.nextBefore : null);
   const alreadyComplete = ledger.complete === true;
@@ -427,24 +463,15 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
       const name = cleaned(run.rule);
       if (!known.has(name)) continue;
       const usage = run.usage && typeof run.usage === 'object' ? run.usage : null;
-      const officialCost = run.finishedAt ? probeCodexRun({ root: config.root, runId: id }) : null;
-      const nodeUsage = officialCost ? { ...(usage || {}), officialCost } : usage;
+      const [projected] = attachOfficialCostToRuns({ root: config.root, runs: [run], noModelAgents, index });
+      noteNode(name, id, run, projected.usage);
       const view = viewFor(name);
-      const previousOfficialCost = view.entry.officialCostByRun[String(id)];
-      if (!officialCost) {
-        if (isNum(previousOfficialCost)) {
-          view.entry.officialCost -= previousOfficialCost;
-          delete view.entry.officialCostByRun[String(id)];
-          view.entry.officialCostReported = Object.keys(view.entry.officialCostByRun).length > 0;
-          dirty = true; wroteSinceChange = false;
-        }
-      } else if (officialCost && previousOfficialCost !== officialCost.amount) {
-        view.entry.officialCost += (officialCost.amount - (isNum(previousOfficialCost) ? previousOfficialCost : 0));
-        view.entry.officialCostReported = true;
-        view.entry.officialCostByRun[String(id)] = officialCost.amount;
-        dirty = true; wroteSinceChange = false;
+      const entry = view.entry;
+      if (run.finishedAt && (run.claimedAt || usage)) {
+        const counted = view.counted.has(id) || Object.hasOwn(entry.billingByRun, id);
+        recordBilling(entry, id, projected.usage, isNum(usage?.cost), run.attempts || 1, cleaned(run.agent), counted);
+        if (counted) continue;
       }
-      noteNode(name, id, run, nodeUsage);
       if (view.counted.has(id)) continue;
       if (!run.finishedAt) {
         if (!view.pending.has(id) && !view.unsettled.has(id)) {
@@ -471,9 +498,6 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
         if (isNum(usage.input)) view.entry.input += usage.input;
         if (isNum(usage.output)) view.entry.output += usage.output;
         if (isNum(usage.cost)) { view.entry.cost += usage.cost; view.entry.costReported = true; }
-        else if (!officialCost) noteMissing(view.entry, run);
-      } else {
-        if (!officialCost) noteMissing(view.entry, run);
       }
     }
     return { unseenFinished, pageMin };
@@ -550,6 +574,24 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
     }
   }
 
+  // Historical attempts may acquire a retry/stdout or lose evidence after leaving
+  // the Hub front page. Reconcile from local snapshots without refetching Hub history.
+  for (const [name, entry] of Object.entries(entries)) {
+    for (const [key, prev] of Object.entries(entry.billingByRun)) {
+      const id = Number(key);
+      if (checkedBilling.has(id)) continue;
+      if (!Object.keys(prev.billing).length && !hasBillingSnapshot(index, id)) continue;
+      if (!index.has(id) && !prev.billing.priced && !prev.billing.subscription && !prev.billing.unavailable) continue;
+      const fields = runBilling({ root: config.root, runId: id, index, attempts: prev.attempts });
+      recordBilling(entry, id, fields, prev.rawCost, prev.attempts, prev.agent, true);
+      for (const round of Object.values(ledger.nodes[name] || {})) {
+        if (round.id !== id) continue;
+        const { billing, officialCost, ...raw } = round.usage || {};
+        round.usage = { ...raw, ...fields };
+      }
+    }
+  }
+
   const stateChanged = ledger.complete !== (reachedBottom || (alreadyComplete && frontierStopped))
     || (isNum(ledger.backfillCursor) ? ledger.backfillCursor : null) !== (reachedBottom || (alreadyComplete && frontierStopped) ? null : resumeCursor);
   ledger.seen = [...seen].sort((a, b) => a - b);
@@ -557,7 +599,7 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
   // 稳态（已到底 + 前沿正常停止）保持到底；只有真的到底或本来就是到底态才不降级。
   ledger.complete = reachedBottom || (alreadyComplete && frontierStopped);
   ledger.backfillCursor = ledger.complete ? null : resumeCursor;
-  const result = buildResult({ rules, chains, entries, projects: ledger.projects, backfillPending: !ledger.complete, nodes: ledger.nodes, noModelAgents: noModelAgentsOf(config) });
+  const result = buildResult({ rules, chains, entries, projects: ledger.projects, backfillPending: !ledger.complete || !ledger.nodesTracked, nodes: ledger.nodes, noModelAgents: noModelAgentsOf(config) });
   if (dirty || stateChanged) try {
     await withStateLockAsync(config, async () => { persistLedger(config.root, ledger); });
   } catch (error) {

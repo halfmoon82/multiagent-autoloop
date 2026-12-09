@@ -1,8 +1,7 @@
 // DAG 生产装配（Spec §7）：把无模型控制器接到真实的槽位 worktree、Hub 事件/run 与 gh。
-// 控制台不嵌套创建 ACP worker：节点工作只经 Hub 事件（dag.<slug>.<role>）派发，由 Hub 规则/worker 执行。
+// 节点工作经 Hub DAG 事件派发，由对应规则绑定的 worker 执行。
 // 只装配、不放权：publish/merge/close 等动作仍由授权快照在 dag-publish 层逐项门禁。
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,20 +17,16 @@ import * as wip from './dag-wip.mjs';
 import { hubRequest } from './hub.mjs';
 import { verifyDesign as defaultVerifyDesign } from './design-verify.mjs';
 import { ensureMirror } from './dag-mirror.mjs';
-import { loadEnabledTiers, rulesConsume } from './dag-tier.mjs';
-import { createCrossPlatformApproachChooser } from './dag-approach.mjs';
+import { loadEnabledTiers } from './dag-tier.mjs';
+import { createCrossPlatformApproachChooser, NO_CROSS_PLATFORM_ROUTE } from './dag-approach.mjs';
+import { dagAgentHost, dagEventType, dagPlatformRoute, dagRoute, dagRouteTarget, dagSource, isDagHostDetoured, readDagRules } from './dag-routing.mjs';
+import { readDetours } from './detour.mjs';
+
+export { dagEventType } from './dag-routing.mjs';
 
 export const MIN_POLL_MS = 5000;
 const HUB_STATES = new Set(['queued', 'claimed', 'unknown', 'done', 'nothing', 'cancelled']);
 const msg = error => String(error?.message || error).replace(/[\r\n]+/g, ' ');
-
-// Hub 事件类型上限 64 字符：dag.<slug>.<role>；slug 超长时稳定哈希截短。
-export function dagEventType(project, role) {
-  let slug = seg(path.basename(String(project)));
-  const room = 64 - `dag..${role}`.length;
-  if (slug.length > room) slug = `${slug.slice(0, room - 9)}-${createHash('sha1').update(slug).digest('hex').slice(0, 8)}`;
-  return `dag.${slug}.${role}`;
-}
 
 // Hub 适配：hubRunId 即 Hub 事件号；事件 id 由 runId 决定，重复派发由 Hub 按 id 去重（幂等，不重复执行）。
 // getRun 从事件结果推导状态：没有 run=queued；有多个 run 取最新；Hub 不可达抛错（由控制器本轮记 lastError，不改状态）。
@@ -58,27 +53,59 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
   const outcome = eventNo => request(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' });
   const newest = out => [...(out?.runs || [])].sort((a, b) => b.run - a.run)[0] || null;
   return {
-    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, model, tier, platform, agent, prompt }) {
-      const build = text => JSON.stringify({ project: project || run.project, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId, model: model ?? null, tier: tier ?? null, ...(platform ? { platform } : {}), ...(agent ? { agent } : {}), prompt: text });
-      let detail = build(prompt);
-      if (detail.length > 4000) {
-        // 超限不截断：完整提示落盘，事件正文只放读取指引，worker 必须先读该文件（含节点契约与回执模板）。
-        const dir = path.join(config?.root || tmpdir(), 'dag-prompts');
-        mkdirSync(dir, { recursive: true });
-        const file = path.join(dir, `${seg(run.runId)}.md`);
-        writeFileSync(file, `${prompt}\n`, 'utf8');
-        detail = build(`提示全文过长，未放进事件。先完整阅读此文件再动手（含节点契约与回执模板，回执以其为准）：${file}`);
-        if (detail.length > 4000) throw new Error('派发事件正文超过 4000 字符，拒绝截断派发');
+    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, tier, platform, prompt, saveRoute }) {
+      const cwd = project || run.project;
+      const raw = readDagRules(config);
+      const source = dagSource(config, raw);
+      const enabledTier = tier && loadEnabledTiers(config?.root).has(tier) ? tier : null;
+      const base = dagEventType(cwd, run.role);
+      const tiered = enabledTier && dagEventType(cwd, `${run.role}.${enabledTier}`);
+      const ordinary = () => {
+        const tierRule = tiered && dagRoute(raw, source, tiered);
+        const useTier = tierRule?.when.types.includes(tiered);
+        const type = useTier ? tiered : base;
+        const target = dagRouteTarget(raw, useTier ? tierRule : dagRoute(raw, source, type));
+        return { type, target };
+      };
+      let selected = run.hub?.dispatchRoute;
+      if (!selected && platform) {
+        try {
+          const candidate = dagPlatformRoute(raw, source, { project: cwd, role: run.role, tier: enabledTier, platform });
+          if (candidate && !isDagHostDetoured(raw, readDetours(config), dagAgentHost(raw, platform))) selected = candidate;
+        } catch { /* Without current quota evidence, keep the ordinary Hub route. */ }
       }
-      // 档位只在后台开关开启、且 rules.json 确有规则接收该分档事件时才进入事件类型；每次派发现读，改设置无需重启。
-      const tiered = tier && loadEnabledTiers(config?.root).has(tier) ? dagEventType(project || run.project, `${run.role}.${tier}`) : null;
-      const type = tiered && rulesConsume(config?.rulesFile, tiered) ? tiered : dagEventType(project || run.project, run.role);
-      const res = await request(config, '/v1/events', { method: 'POST', auth: 'source', body: {
-        id: `dag:${run.runId}`, type, subject: `dag-${seg(run.nodeId)}`,
-        summary: `DAG ${run.nodeId} ${run.role} g${run.generation}a${run.attempt}`.slice(0, 200), detail,
-      } });
-      if (!res || !Number.isInteger(res.event)) throw new Error('Hub 未返回事件号，派发未确认');
-      return { hubRunId: res.event };
+      const escalation = run.attemptReason === 'change-approach';
+      const route = selected || { ...ordinary(), ...(platform || escalation ? { reason: NO_CROSS_PLATFORM_ROUTE } : {}) };
+
+      const post = async ({ type, target, fallback }) => {
+        const build = text => JSON.stringify({ project: cwd, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId, model: target?.model ?? null, tier: tier ?? null, ...(target ? { platform: target.platform, agent: target.agent } : {}), prompt: text });
+        let detail = build(prompt);
+        if (detail.length > 4000) {
+          // 超限不截断：完整提示落盘，事件正文只放读取指引。
+          const dir = path.join(config?.root || tmpdir(), 'dag-prompts');
+          mkdirSync(dir, { recursive: true });
+          const file = path.join(dir, `${seg(run.runId)}.md`);
+          writeFileSync(file, `${prompt}\n`, 'utf8');
+          detail = build(`提示全文过长，未放进事件。先完整阅读此文件再动手（含节点契约与回执模板，回执以其为准）：${file}`);
+          if (detail.length > 4000) throw new Error('派发事件正文超过 4000 字符，拒绝截断派发');
+        }
+        const res = await request(config, '/v1/events', { method: 'POST', auth: 'source', body: {
+          id: `dag:${run.runId}${fallback ? ':fallback' : ''}`, type, subject: `dag-${seg(run.nodeId)}`,
+          summary: `DAG ${run.nodeId} ${run.role} g${run.generation}a${run.attempt}`.slice(0, 200), detail,
+        } });
+        if (!res || !Number.isInteger(res.event)) throw new Error('Hub 未返回事件号，派发未确认');
+        return res;
+      };
+      if (!run.hub?.dispatchRoute && (platform || escalation)) saveRoute?.(route);
+      let actual = route;
+      let res = await post(route);
+      if (selected && !route.reason && Array.isArray(res.routed) && !res.routed.length) {
+        // Hub can pause a configured rule. Retry only after it confirms the first event started no run.
+        actual = { ...ordinary(), fallback: true, reason: NO_CROSS_PLATFORM_ROUTE };
+        saveRoute?.(actual);
+        res = await post(actual);
+      }
+      return { hubRunId: res.event, ...(actual.target || actual.reason ? { target: actual.target, reason: actual.reason } : {}) };
     },
     async getRun(eventNo) {
       let out;

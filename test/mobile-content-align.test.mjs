@@ -2,7 +2,7 @@
 // 费用三态、项目 DAG 入口、管理后台两分区、保存确认流）。不调用真实模型、不操作真实规则。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
@@ -130,6 +130,7 @@ const browserSkip = (() => {
 
 test('浏览器：管理后台分区切换、保存前确认、失败保留表单、成功后回显备份', { skip: browserSkip }, async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-align-'));
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ keep: true }));
   const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards: [], lines: [], agents: [{ id: 'a', name: 'Codex', worker: 'acp', online: true }], channels: [], timers: [] } : { ok: true }));
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), deviceAuth, projectRoots: [root] });
@@ -199,6 +200,10 @@ test('浏览器：管理后台分区切换、保存前确认、失败保留表�
   await page.locator('[data-admin-pane="admin-pane-runtime"]').click();
   await page.waitForFunction(() => document.querySelector('#admin-pane-runtime [data-env="Codex"]'));
   assert.match(await page.locator('#admin-pane-runtime').innerText(), /在线/);
+  await page.waitForFunction(() => document.querySelector('#admin-pane-runtime [aria-label="会话收口自检"]')?.getAttribute('aria-checked') === 'true');
+  await page.getByRole('switch', { name: '会话收口自检' }).click();
+  await page.waitForFunction(() => document.querySelector('#admin-pane-runtime [aria-label="会话收口自检"]')?.getAttribute('aria-checked') === 'false');
+  assert.equal(JSON.parse(readFileSync(path.join(root, 'config.json'), 'utf8')).sessionCloseoutEnabled, false);
   assert.equal(await page.locator('#admin-pane-platform').isHidden(), true);
   assert.deepEqual(pageErrors, []);
 });

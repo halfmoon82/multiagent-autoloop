@@ -3,7 +3,7 @@
 // 幂等不重复计费，翻页预算截断必须有持久化断点续翻（不得静默封顶）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, statSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
@@ -88,11 +88,58 @@ test('v2 费用台账迁移为可重建状态，以便历史轮次补算官价�
   try {
     writeFileSync(path.join(root, 'chain-usage.json'), JSON.stringify({ version: 2, seen: [9], complete: true, rules: { 'V6开发': { counted: [9], cost: 1, input: 10, output: 2, rounds: 1, missingCostRounds: 0 } } }));
     const ledger = readLedger(root);
-    assert.equal(ledger.version, 3);
+    assert.equal(ledger.version, 4);
     assert.deepEqual(ledger.seen, []);
     assert.deepEqual(ledger.rules, {});
     assert.equal(ledger.complete, false);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('轮次、今日、项目与串行台账使用相同快照；重新扫描替换状态不重计', async t => {
+  const { root, store, hub, server, url, progress } = await setup();
+  t.after(async () => { await close(server); await close(hub.server); });
+  const dir = path.join(root, 'worker', 'runs', '1-1');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'subscription' }));
+  store.runs = [{ ...withSubject(finished(1, 'V6开发', null), 'n1'), finishedAt: isoToday() }];
+  const state = await (await fetch(url + '/api/state')).json();
+  assert.deepEqual(state.runs[0].usage.billing, { subscription: 1 });
+  assert.deepEqual(state.spending.today.billing, { subscription: 1 });
+  const projects = await (await fetch(url + '/api/project-usage')).json();
+  const project = projects.projects.find(p => p.key === 'v6app');
+  for (const usage of [project.today, project.cumulative]) assert.deepEqual(usage.billing, { subscription: 1 });
+  const chain = async () => (await progress()).chains.find(item => item.sourceFile === 'v6-serial.json');
+  assert.equal((await chain()).cumulativeUsage.missingCostRounds, 0);
+  writeFileSync(path.join(dir, 'billing-snapshot-invalid'), '');
+  for (let i = 0; i < 2; i++) {
+    const { cumulativeUsage, nodeRounds } = await chain();
+    assert.deepEqual(cumulativeUsage.billing, { unknown: 1 });
+    assert.deepEqual(nodeRounds.n1.usage.billing, { unknown: 1 });
+    assert.equal(cumulativeUsage.rounds, 1);
+    assert.equal(cumulativeUsage.missingCostRounds, 1);
+  }
+});
+
+test('v3 迁移重新验证深页快照；被撤回的深页估算不能永远留在累计里', async t => {
+  const { root, store, hub, server, chainUsageOf } = await setup();
+  t.after(async () => { await close(server); await close(hub.server); });
+  const name = 'V6开发';
+  store.runs = [5, 4, 3, 2, 1].map(id => finished(id, name, { cost: 1 }));
+  const dir = path.join(root, 'worker', 'runs', '1-1');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir, 'stdout-1.log'), JSON.stringify({ type: 'result', billingUsage: { version: 1, provider: 'openai', rows: [{ model: 'gpt-6.1-sol', usage: { input_tokens: 100000, cached_input_tokens: 25000, cache_write_input_tokens: 0, output_tokens: 10000 } }] } }));
+  writeFileSync(path.join(root, 'chain-usage.json'), JSON.stringify({ version: 3, seen: [1, 2, 3, 4, 5], complete: true, nodesTracked: true,
+    rules: { [name]: { counted: [4, 5], rounds: 5, costReported: true, cost: 5, officialCostByRun: { 1: 0.25 }, officialCost: 0.25, officialCostReported: true } } }));
+  const first = await chainUsageOf();
+  assert.deepEqual(first.billing, { unknown: 4, priced: 1 });
+  assert.equal(first.officialCost, 0.2525);
+  writeFileSync(path.join(dir, 'billing-snapshot-invalid'), '');
+  const updated = await chainUsageOf();
+  assert.deepEqual(updated.billing, { unknown: 5 });
+  assert.equal(updated.officialCost, null);
+  assert.equal(updated.rounds, 5);
+  assert.equal(updated.cost, 5);
 });
 
 test('链累计翻遍 Hub 全部历史轮次，只算链规则已开始且完成的轮次', async () => {
@@ -203,7 +250,7 @@ test('陈旧 pending 转入不阻塞记账：不再全量深翻，完成后靠�
   try {
     // 预置台账（旧形态：pending 是纯 id 数组 + 陈旧 updatedAt）：10/9/8 已计，run 7 三天前就看到还没完成。
     writeFileSync(path.join(root, 'chain-usage.json'), JSON.stringify({
-      version: 3, complete: true, updatedAt: isoDaysAgo(3), nodesTracked: true,   // 本例只测陈旧 pending，不触发老台账节点补翻
+      version: 4, complete: true, updatedAt: isoDaysAgo(3), nodesTracked: true,   // 本例只测陈旧 pending，历史迁移另有专项
       seen: [8, 9, 10],
       rules: {
         'V6串行推进': { counted: [10, 9, 8], pending: [7], input: 3, output: 3, cost: 3, costReported: true, officialCost: 0, officialCostReported: false, officialCostByRun: {}, rounds: 3, missingCostRounds: 0 },
@@ -477,11 +524,11 @@ test('节点最近一轮：只认触发事件 subject=节点 id 的轮次，取�
       withSubject(finished(2, 'V6开发', { input: 1, output: 1, cost: 1 }), 'n1'),
     ];
     const ofNode = async () => (await progress()).chains.find(item => item.sourceFile === 'v6-serial.json').nodeRounds;
-    assert.deepEqual(await ofNode(), { n1: { id: 3, agent: 'workbuddy', state: 'done', usage: { input: 5, output: 7, cost: 0.02 } } });
+    assert.deepEqual(await ofNode(), { n1: { id: 3, agent: 'workbuddy', state: 'done', usage: { input: 5, output: 7, cost: 0.02, billing: { unknown: 1 } } } });
     store.runs.unshift(withSubject(open(6, 'V6开发'), 'n1'));
     assert.deepEqual((await ofNode()).n1, { id: 6, agent: 'claude', state: 'claimed', usage: null }, '新派发的轮次立即成为该节点最近一轮');
     store.runs[0] = withSubject(finished(6, 'V6开发', { input: 2, output: 3, cost: 0.5 }), 'n1');
-    assert.deepEqual((await ofNode()).n1, { id: 6, agent: 'claude', state: 'done', usage: { input: 2, output: 3, cost: 0.5 } }, '跑完后补上自报用量');
+    assert.deepEqual((await ofNode()).n1, { id: 6, agent: 'claude', state: 'done', usage: { input: 2, output: 3, cost: 0.5, billing: { unknown: 1 } } }, '跑完后补上自报用量');
     assert.equal((await progress()).chains[0].cumulativeUsage.cost, 2.52, '节点记录不影响费用累计（5+3+2+6 四轮，Other 规则不计）');
     assert.ok(hub.requests.length > 0);
   } finally { await close(server); await close(hub.server); }
