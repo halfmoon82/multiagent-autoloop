@@ -533,10 +533,14 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
         const item = el('span', 'artifact-name', file.path);
         item.title = `${file.name} · ${file.size >= 1048576 ? `${Math.round(file.size / 1048576)}MB` : `${Math.max(1, Math.round(file.size / 1024))}KB`}`;
         row.append(item);
-        for (const [label, action] of file.kind === 'file' ? [['下载', 'artifact-download']] : [['预览', 'artifact-view'], ['下载', 'artifact-download']]) {
+        // 所有产物都可下载；文档、图片、PDF 额外给「预览」（浏览器能渲染的类型），与 App 端能力对齐。
+        // apk/zip/office 等二进制无法在网页内预览，只给下载并在悬停说明，不假装能看。
+        const previewable = /\.(md|markdown|html?|png|jpe?g|gif|webp|pdf)$/i.test(file.path);
+        for (const [label, action] of previewable ? [['预览', 'artifact-view'], ['下载', 'artifact-download']] : [['下载', 'artifact-download']]) {
           const control = button(label, action, session.id, 'secondary');
           control.dataset.path = file.path;
           control.setAttribute('aria-label', `${label} ${file.path}`);
+          if (!previewable) control.title = '该类型无法在线预览，下载后用本机应用打开';
           row.append(control);
         }
         panel.append(row);
