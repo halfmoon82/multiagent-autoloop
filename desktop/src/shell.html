@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' mediastream:; connect-src 'none';">
+  <title>NoMoTo Mac 桌面端</title>
+  <link rel="stylesheet" href="./shell.css">
+</head>
+<body>
+  <header id="tabbar" class="mac-tabbar" aria-label="控制台标签栏">
+    <div class="traffic-spacer" aria-hidden="true"></div>
+    <span class="icon-slot tabbar-brand" title="NoMoTo Mac 桌面端">
+      <img id="tabbar-logo" alt="NoMoTo 官方图标">
+    </span>
+    <div id="tabs-list" class="tabs-list" role="tablist"></div>
+    <button id="btn-go-bind" class="add-tab" type="button">＋ 添加 / 打开控制台</button>
+  </header>
+
+  <div id="notify-perm-banner" class="banner warn shell-banner" role="status" hidden>
+    <span><strong>权限关闭时的可恢复提示：</strong>Mac 通知权限已关闭，无法弹窗提醒。</span>
+    <button id="btn-open-notify-settings" class="btn-sm" type="button">前往系统设置开启</button>
+  </div>
+
+  <div id="offline-banner" class="banner err shell-banner" role="alert" hidden>
+    <span id="offline-banner-text"></span>
+    <button id="btn-retry-tab" class="btn-sm" type="button">立即重试</button>
+  </div>
+
+  <main id="shell-stage" class="shell-stage">
+    <!-- 状态 A：首次启动 / 未绑定门禁（对标手机 App 绑定页，严格区分网页端发码页） -->
+    <section id="view-bind-first" class="bind-shell" aria-label="首次绑定控制台">
+      <div class="bind-brand">
+        <span class="icon-slot"><img id="first-bind-logo" alt="NoMoTo"></span>
+        <div>
+          <strong class="brand-title">NoMoTo</strong>
+          <div class="brand-sub">Mac 桌面端 · 控制台绑定</div>
+        </div>
+      </div>
+      <h1 class="bind-heading">绑定控制台</h1>
+      <p class="subtle">在目标控制台网页端「设备授权管理」生成一次性二维码或绑定码：可在下方直接粘贴绑定码、拖入/选择二维码截图识别，或调用本机摄像头扫码。绑定成功后可在标签页同时打开多台控制台。</p>
+      <form id="first-bind-form" class="bind-form" novalidate>
+        <div class="field">
+          <label for="first-device-name">设备名称（显示在目标控制台的已授权设备列表）</label>
+          <input id="first-device-name" type="text" maxlength="80" placeholder="我的 MacBook Pro" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="first-bind-code">绑定二维码内容 / 一次性绑定码（推荐，含控制台地址与配对凭证）</label>
+          <input id="first-bind-code" type="text" placeholder="粘贴目标控制台生成的完整绑定码，或点击下方识别二维码" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="first-fallback-origin">控制台地址（旧版绑定码或直连本机备用）</label>
+          <input id="first-fallback-origin" type="url" placeholder="https://console.example.com 或 http://127.0.0.1:50761" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="first-console-name">控制台别名（可选，显示在标签栏与通知副标题）</label>
+          <input id="first-console-name" type="text" maxlength="40" placeholder="例如：公司主力机 / 家里 Mac Studio" autocomplete="off">
+        </div>
+        <div class="bind-actions">
+          <button id="first-pick-qr" class="btn-sm" type="button">🖼 从图片 / 截图识别二维码</button>
+          <button id="first-scan-qr" class="btn-sm" type="button">📷 摄像头扫码</button>
+          <button id="first-bind-submit" class="btn-sm primary push-right" type="submit">绑定控制台</button>
+        </div>
+      </form>
+      <div id="first-scan-box" class="scan-box" hidden>
+        <video id="first-scan-video" class="scan-video" playsinline muted></video>
+        <div class="scan-foot">
+          <span id="first-scan-status" class="subtle-inline">请将绑定二维码对准摄像头…</span>
+          <button id="first-scan-cancel" class="btn-sm" type="button">取消扫码</button>
+        </div>
+      </div>
+      <div id="first-bind-status" class="status-line" role="status"></div>
+      <div class="hint-foot">
+        🔒 安全边界：每台控制台的设备令牌独立保存在本机 macOS 钥匙串（safeStorage）中，绝不泄露控制台主密钥；不同控制台存储与 Cookie 完全隔离，解绑后立即撤销本机访问并停止该台通知。
+      </div>
+    </section>
+
+    <!-- 状态 B：已绑定多台 · 管理与新增控制台 -->
+    <section id="view-bind-multi" class="manage-wrap" aria-label="多控制台管理与新增绑定" hidden>
+      <div class="grid2">
+        <div class="box-inner">
+          <h2 id="multi-console-heading">已绑定控制台</h2>
+          <p class="subtle">支持同时在不同标签页打开多台控制台，切换标签不重载、完整保留会话与草稿；关闭标签保留绑定与后台菜单栏收通知，解绑立即撤销访问并停止该台通知。</p>
+          <div id="console-list" class="p-list"></div>
+        </div>
+        <div class="box-inner">
+          <h2>＋ 绑定新控制台</h2>
+          <p class="subtle">在目标控制台网页端「设备授权管理」生成一次性二维码或绑定码后粘贴于此：</p>
+          <form id="multi-bind-form" class="bind-form" novalidate>
+            <div class="field">
+              <label for="multi-device-name">设备名称</label>
+              <input id="multi-device-name" type="text" maxlength="80" placeholder="我的 MacBook Pro" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="multi-bind-code">绑定二维码内容 / 绑定码</label>
+              <input id="multi-bind-code" type="text" placeholder="粘贴绑定码或选择二维码截图" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="multi-fallback-origin">备用控制台地址（旧版绑定码时填写）</label>
+              <input id="multi-fallback-origin" type="url" placeholder="https://console.example.com 或 http://127.0.0.1:50761" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="multi-console-name">控制台别名（可选）</label>
+              <input id="multi-console-name" type="text" maxlength="40" placeholder="例如：测试控制台" autocomplete="off">
+            </div>
+            <div class="bind-actions">
+              <button id="multi-pick-qr" class="btn-sm" type="button">🖼 选截图识别</button>
+              <button id="multi-scan-qr" class="btn-sm" type="button">📷 摄像头扫码</button>
+              <button id="multi-bind-submit" class="btn-sm primary push-right" type="submit">绑定并在新标签打开</button>
+            </div>
+          </form>
+          <div id="multi-scan-box" class="scan-box" hidden>
+            <video id="multi-scan-video" class="scan-video" playsinline muted></video>
+            <div class="scan-foot">
+              <span id="multi-scan-status" class="subtle-inline">请将绑定二维码对准摄像头…</span>
+              <button id="multi-scan-cancel" class="btn-sm" type="button">取消扫码</button>
+            </div>
+          </div>
+          <div id="multi-bind-status" class="status-line" role="status"></div>
+        </div>
+      </div>
+
+      <footer class="menubar-bar">
+        <div class="menubar-meta">
+          <img id="tray-preview-logo" class="tray-icon" alt="NoMoTo 菜单栏图标">
+          <span>关闭窗口后自动常驻顶部菜单栏持续收通知；彻底退出 NoMoTo（Cmd+Q）后不再弹窗。</span>
+        </div>
+        <div class="menubar-controls">
+          <label class="toggle-login">
+            <input id="chk-launch-login" type="checkbox">
+            <span>开机自动启动</span>
+          </label>
+          <button id="btn-quit-app" class="btn-sm danger-text" type="button">彻底退出（Cmd+Q）</button>
+        </div>
+      </footer>
+    </section>
+  </main>
+
+  <script type="module" src="./shell.mjs"></script>
+</body>
+</html>
