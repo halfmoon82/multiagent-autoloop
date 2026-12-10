@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "designDigest": "f2465a1656bfcdee41cf35276d07022f0a945387d7072d8f6d1ba3d036375358",
-  "confirmedAt": "2026-12-10T09:34:42.000Z",
-  "decisionRef": "conversation:9d8f02ad-9cc3-4e92-ab61-eb8155b76d83 主人于 2026-12-10 确认并放行 docs/2026-12-10-macos-plugin-notify-design.html 与四项产品决策"
+  "designDigest": "56e1ddfd7b5fe4b44083d1a2f9f1610ac20b301008af4ed4b247c257a2e33fe2",
+  "confirmedAt": "2026-12-10T12:23:44.255Z",
+  "decisionRef": "card:141 主人于 2026-12-10 确认新设计摘要（六屏设计与四项产品决策不变，仅新增主/备 verifier）；沿用 conversation:9d8f02ad-9cc3-4e92-ab61-eb8155b76d83 的原设计确认"
 }
