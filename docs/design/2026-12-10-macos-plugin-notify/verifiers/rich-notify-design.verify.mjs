@@ -10,7 +10,11 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 
 // ---------- 静态 DOM 工具 ----------
-const decode = value => String(value ?? '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
+// 单次扫描反转义：每个实体只替换一次，避免 `&amp;lt;` 被二次反转义成 `<`。
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"' };
+const decode = value => String(value ?? '').replace(/&(amp|lt|gt|quot);/g, (_, name) => ENTITIES[name]);
+// 正则字面量转义：含反斜杠在内的全部元字符一次性转义。
+const escapeRegExp = value => String(value).replace(/[\\^$.*+?()[\]{}|\-\/]/g, '\\$&');
 
 function parseElements(html) {
   const elements = [];
@@ -44,7 +48,7 @@ function scopeOf(doc, objectName) {
 function templateOf(doc, objectName, key) {
   const scope = scopeOf(doc, objectName);
   if (!scope) return null;
-  const head = new RegExp(`(?:^|[\\s,{])['"]?${key.replace(/[-]/g, '\\-')}['"]?:\\s*\``).exec(scope);
+  const head = new RegExp(`(?:^|[\\s,{])['"]?${escapeRegExp(key)}['"]?:\\s*\``).exec(scope);
   if (!head) return null;
   const from = head.index + head[0].length;
   const to = scope.indexOf('`', from);
@@ -54,7 +58,7 @@ function templateOf(doc, objectName, key) {
 function objectBodyOf(doc, objectName, key) {
   const scope = scopeOf(doc, objectName);
   if (!scope) return null;
-  const head = new RegExp(`(?:^|[\\s,{])['"]?${key.replace(/[-]/g, '\\-')}['"]?:\\s*\\{`).exec(scope);
+  const head = new RegExp(`(?:^|[\\s,{])['"]?${escapeRegExp(key)}['"]?:\\s*\\{`).exec(scope);
   if (!head) return null;
   const from = head.index + head[0].length;
   const to = scope.indexOf('\n  }', from);
@@ -99,7 +103,7 @@ const inObject = (objectName, key, ...needles) => doc => {
 // 长文通知：对应类型与展开/折叠文案必须存在，且长度突破现网 30 字硬上限。
 const notifBody = (kind, mode) => doc => {
   const body = objectBodyOf(doc, 'NOTIF', kind);
-  const match = body && new RegExp(`\\b${mode}:\\s*'([^']*)'`).exec(body);
+  const match = body && new RegExp(`\\b${escapeRegExp(mode)}:\\s*'([^']*)'`).exec(body);
   const length = match ? [...match[1]].length : 0;
   return { ok: length > 30, detail: match ? `NOTIF.${kind}.${mode} 文案 ${length} 字（需 >30）` : `缺少 NOTIF.${kind}.${mode}`, excerpt: match ? excerpt(match[1]) : '' };
 };

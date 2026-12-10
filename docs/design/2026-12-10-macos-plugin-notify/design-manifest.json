@@ -8,7 +8,7 @@
     },
     {
       "path": "docs/design/2026-12-10-macos-plugin-notify/verifiers/rich-notify-design.verify.mjs",
-      "sha256": "62448ab1bfc20f5c069e55fac1f3d3b4120f5669fa01bdf0a0837a9e27bdf046"
+      "sha256": "42f11fcf38ed6b41c19048e7b20b3591046f7119cc0fed7307a8a21202a2b1cc"
     },
     {
       "path": "docs/design/2026-12-10-macos-plugin-notify/verifiers/rich-notify-design-fallback.mjs",
