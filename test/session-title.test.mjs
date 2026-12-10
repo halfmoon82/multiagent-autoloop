@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { originalPromptText, initialTaskTitle } from '../src/session-title.mjs';
+import { originalPromptText, initialTaskTitle, summarizeLightTaskTitle, taskTitleSource } from '../src/session-title.mjs';
 import { originalPromptText as webCopy, sessionTitle } from '../public/views.mjs';
 import { originalPromptText as appCopy, archiveSearchSummary as appSummary } from '../mobile/app/www/pages/sessions.mjs';
 import { archiveSearchSummary, SessionArchive } from '../src/session-archive.mjs';
 import { mobileSessionSummaries } from '../src/scheduling-session.mjs';
 import { mobileSessionSummaries as appSessionSummaries } from '../mobile/src/features/sessions/projections.mjs';
 import { buildSessionReplyNotification, buildPermissionNotification } from '../mobile/src/features/notifications/contract.mjs';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -27,6 +27,32 @@ test('创建标题从长说明提取实际任务，忽略铺垫、背景及后�
   }
   assert.equal(initialTaskTitle('修复登录超时'), '修复登录超时');
   assert.equal(initialTaskTitle(''), '会话');
+});
+
+test('升级与续跑包装只取原任务，凭据不进入占位标题', () => {
+  const upgrade = '【由普通会话升级】请读摘要。\n\n【原会话最近转录】\n【主人】修复登录页面\n附带截图。\n【普通会话】好\n【主人】后续事项';
+  assert.equal(originalPromptText(wrap('upgrade', upgrade)), '修复登录页面\n附带截图。');
+  assert.equal(initialTaskTitle('修复 token=example-credential'), '修复 token=[已隐藏]');
+  assert.equal(initialTaskTitle('ghp_examplecredential'), '会话');
+  assert.doesNotMatch(taskTitleSource('{"refresh_token":"fixture secret"}'), /fixture|secret/);
+});
+
+test('light 档摘要子进程只接收脱敏输入且禁用工具和项目配置', async t => {
+  if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
+  const root = mkdtempSync(path.join(tmpdir(), 'title-cli-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const program = path.join(root, 'fixture-claude');
+  writeFileSync(program, `#!/bin/sh
+printf '%s\\n' "$PWD" "$@"
+cat
+`, { mode: 0o700 });
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ enabled: true, platforms: { local: { light: 'fixture-light' } } }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: { local: { use: 'claude', program, command: [program, '--ignored-fixture-option'] } } }));
+  const output = await summarizeLightTaskTitle(root, taskTitleSource('继续修复登录\npassword=fixture-password'));
+  assert.equal(output.split('\n')[0], path.parse(root).root);
+  assert.match(output, /--bare\n--print\n--model\nfixture-light\n--tools\n\n--strict-mcp-config\n--disable-slash-commands\n--no-session-persistence\n/u);
+  assert.match(output, /继续修复登录/u);
+  assert.doesNotMatch(output, /fixture-password|ignored-fixture-option/u);
 });
 
 test('续跑包装被剥掉，三份实现口径一致', () => {

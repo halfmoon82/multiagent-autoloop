@@ -37,7 +37,7 @@ const ATTACHMENT_TEXT_LIMIT = 12000;
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete, ensureCloseoutMission } from './session-closeout.mjs';
-import { originalPromptText, initialTaskTitle } from './session-title.mjs';
+import { archivedTaskTitleText, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -116,7 +116,8 @@ const shortProjectLabel = value => {
   if (!text) return '';
   return text.split(/[/\\]/).filter(Boolean).pop() || text;
 };
-const archivedTaskTitle = record => record.taskTitle || initialTaskTitle(record.messages?.find(message => message.role === 'user' && message.text)?.text || record.prompt);
+const archivedTaskTitle = record => archivedTaskTitleText(record.taskTitle || record.title)
+  || initialTaskTitle(record.messages?.find(message => message.role === 'user' && message.text)?.text || record.prompt);
 
 export function mobileSessionSummaries(sessions = []) {
   return (Array.isArray(sessions) ? sessions : [])
@@ -129,7 +130,7 @@ export function mobileSessionSummaries(sessions = []) {
         id: session.id,
         kind,
         kindLabel: SESSION_KIND_LABELS[kind],
-        title: session.taskTitle || originalPromptText(session.prompt).slice(0, 120) || '会话',
+        title: archivedTaskTitleText(session.taskTitle || session.title) || taskTitleSource(session.prompt).slice(0, 120) || '会话',
         project,
         projectLabel: shortProjectLabel(project),
         status: String(session.status ?? '').trim() || null,
@@ -330,7 +331,8 @@ function toPublicSession(record) {
     status: record.status,
     statusText: statusLabel(record.status),
     project: record.project,
-    title: record.taskTitle || originalPromptText(record.prompt).slice(0, 120) || '会话',
+    title: archivedTaskTitle(record),
+    taskTitleLocked: Boolean(record.taskTitleLocked),
     writableDir: record.writableDir,
     continuedFrom: record.continuedFrom || null,
     planApproved: record.planApproved === true,
@@ -408,7 +410,7 @@ function defaultReviewDispatch(hubConfig) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000 } = {}) {
     this.cwd = path.resolve(cwd);
     // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
     this.workerCapacity = Number.isSafeInteger(workerCapacity) && workerCapacity > 0 ? workerCapacity : null;
@@ -440,6 +442,9 @@ export class SchedulingSessionManager {
     // 运行目录（AGENT_AUTOLOOP_HOME）：资料文件、dag-runs、rules.json、worker/runs 都在这里；
     // 不同于存档目录 archive.root（= <运行目录>/console-sessions，只放会话存档与旁车）。
     this.runtimeRoot = archiveRoot ? path.resolve(archiveRoot) : null;
+    this.summarizeTitle = summarizeTitle || (realAcpDefaults && this.runtimeRoot && !backgroundWorker
+      ? (text, options) => summarizeLightTaskTitle(this.runtimeRoot, text, options) : null);
+    this.titleTimeoutMs = titleTimeoutMs;
     this.archiveWarned = false;
     // 打断后轮次收尾的等待窗口：cancel 是通知无回执，稍等再续跑队列，避开适配器取消中状态
     this.settleMs = settleMs;
@@ -580,6 +585,7 @@ export class SchedulingSessionManager {
         continuedFrom: item.continuedFrom || null,
         prompt: item.prompt || '',
         taskTitle: archivedTaskTitle(item),
+        taskTitleLocked: true,
         queue: [],
         interruptRequested: false,
         stopReason: item.endStatus === 'interrupted' ? 'interrupted' : null,
@@ -690,12 +696,15 @@ export class SchedulingSessionManager {
     if (workerLaunch?.readOnly && (sessionKind !== 'design' || planApproved)) throw new SchedulingSessionError('只读 worker 必须使用未批准的设计核验模式');
     const projectId = this.#validateProject(project);
     const sessionCwd = this.#projectCwd(projectId);
-    let taskTitle = initialTaskTitle(prompt);
+    const titleInput = prompt;
+    let taskTitle = initialTaskTitle(titleInput);
     if (continuedFrom) {
       if (!this.archive) throw new SchedulingSessionError('会话存档不可用', { status: 503 });
       const prior = await this.archive.read(continuedFrom);
       if (this.#archivedWorkspace(prior) !== sessionCwd) throw new SchedulingSessionError('项目绑定不一致：续聊项目与原会话不同', { status: 409 });
-      taskTitle = archivedTaskTitle(prior);
+      const live = this.sessions.get(continuedFrom);
+      if (live) this.#lockTaskTitle(live);
+      taskTitle = archivedTaskTitle(live || prior);
     }
     if (workerParent) {
       const parent = this.sessions.get(workerParent) || this.#startingHubParent(workerParent);
@@ -755,7 +764,7 @@ export class SchedulingSessionManager {
       }
       const startup = { fingerprint };
       this.startingHubSessions.set(sessionCwd, startup);
-      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, guide: base, continuedFrom, taskTitle, startup });
+      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, guide: base, continuedFrom, taskTitle, titleInput, startup });
       try { return await startup.promise; }
       finally { this.startingHubSessions.delete(sessionCwd); }
     }
@@ -835,6 +844,7 @@ export class SchedulingSessionManager {
       writableDir: this.writableDir,
       continuedFrom,
       taskTitle,
+      taskTitleLocked: Boolean(continuedFrom || workerLaunch),
       planApproved: sessionKind === 'design' && planApproved === true,
       prompt: text,
       queue: [],
@@ -883,6 +893,13 @@ export class SchedulingSessionManager {
       })
       .onNotification(methods.client.session.update, notification => {
         const update = notification?.params?.update || {};
+        if (update.sessionUpdate === 'session_info_update' && notification?.params?.sessionId === record.sessionId) {
+          if (record.titleFromHost && !record.closed) {
+            const title = semanticTaskTitle(update.title);
+            if (title) this.#lockTaskTitle(record, title);
+          }
+          return;
+        }
         touch(summarizeUpdate(update));
         { const activity = activityOf(update); if (activity) record.activity = activity; }
         if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && update.toolCallId) {
@@ -986,6 +1003,7 @@ export class SchedulingSessionManager {
       workerSignal?.throwIfAborted();
       record.status = 'idle';
 
+      this.#startTaskTitle(record, titleInput);
       this.#pushMessage(record, 'user', text);
       // 普通会话的用户输入保持逐字：分支纪律仍是首轮第一块，Ponytail 紧随产物纪律之后，乔哈里留在末尾作为启动上下文。
       const startupBlocks = sessionKind === 'normal' && !workerLaunch && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT, ARTIFACT_OUTPUT_PROMPT] : [];
@@ -1075,7 +1093,7 @@ export class SchedulingSessionManager {
     };
   }
 
-  async #startHubSession({ projectId, sessionCwd, text: rawText, guide = '', continuedFrom, taskTitle, startup }) {
+  async #startHubSession({ projectId, sessionCwd, text: rawText, guide = '', continuedFrom, taskTitle, titleInput, startup }) {
     const file = this.runtimeRoot ? path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(projectId).digest('hex')}.json`) : null;
     let id = randomUUID();
     if (file) {
@@ -1118,6 +1136,7 @@ export class SchedulingSessionManager {
       writableDir: null,
       continuedFrom,
       taskTitle,
+      taskTitleLocked: Boolean(continuedFrom),
       planApproved: false,
       prompt: text,
       queue: [],
@@ -1155,6 +1174,7 @@ export class SchedulingSessionManager {
         throw new SchedulingSessionError(`会话已投递但无法保存存档，请重试原消息：${safeMessage(error)}`, { status: 503 });
       }
     }
+    this.#startTaskTitle(record, titleInput);
     await this.#reconcileHubRun(record, eventId);
     return toPublicSession(record);
   }
@@ -1208,6 +1228,7 @@ export class SchedulingSessionManager {
       record.status = 'unknown';
       record.turnStartedAt = this.now().toISOString();
       record.stopReason = null;
+      this.#startTaskTitle(record, steerText);
       this.#pushMessage(record, 'user', steerText);
       await this.#reconcileHubRun(record, record.hub.lastEventId);
       return toPublicSession(record);
@@ -1236,6 +1257,7 @@ export class SchedulingSessionManager {
     record.stopReason = null;
     // 收口催办触发的这一轮：回复若带【收口汇报】段，按收口汇报入转录（不推送）。
     record.closeoutRound = isCloseoutNudge(message);
+    if (!record.closeoutRound) this.#startTaskTitle(record, message);
     this.#pushMessage(record, 'user', message);
     // 队列项各成一条 Hub 事件；投递失败则留回队首，不丢消息。
     while (record.queue.length) {
@@ -1323,6 +1345,7 @@ ${manifest}`;
     }
     if (record.status === 'idle') {
       const message = this.#validatePrompt(enriched, promptLimit);
+      if (!isCloseoutNudge(raw)) this.#startTaskTitle(record, raw);
       this.#pushMessage(record, 'user', message);
       this.#runTurn(record, message);
       return toPublicSession(record);
@@ -1630,6 +1653,7 @@ ${manifest}`;
       this.#invalidateWorkerPermissions(record);
       record.status = 'closed';
       record.updatedAt = this.now().toISOString();
+      this.#lockTaskTitle(record);
       this.#persist(record);
       this.sessions.delete(record.id);
       return toPublicSession(record);
@@ -1637,6 +1661,7 @@ ${manifest}`;
     record.status = 'closing';
     if (record.promptTurn && record.turnStartedAt) this.#recordRuntimeValidation(record, false);
     record.closed = true;
+    this.#lockTaskTitle(record);
     record.updatedAt = this.now().toISOString();
     this.#cancelPendingPermissions(record); // 先回「取消」再关连接，适配器才收得到
     const cleanupWarnings = [];
@@ -2019,6 +2044,50 @@ ${manifest}`;
     this.#persist(record);
   }
 
+  #startTaskTitle(record, input) {
+    if (record.taskTitleLocked || record.titleAttempt) return;
+    const source = taskTitleSource(input);
+    if (!source) return;
+    record.taskTitle = initialTaskTitle(input);
+    record.titleFromHost = !record.hub;
+    const controller = new AbortController();
+    const finish = (title, reason) => {
+      if (controller.signal.aborted || this.sessions.get(record.id) !== record) return;
+      if (reason) console.warn(`[session-title] ${record.id.slice(0, 8)} 摘要${reason}，使用本地标题`);
+      this.#lockTaskTitle(record, title || record.taskTitle);
+    };
+    const timer = setTimeout(() => {
+      const result = record.titleResult || { reason: this.summarizeTitle ? '超时' : '' };
+      finish(result.title, result.reason);
+    }, this.titleTimeoutMs);
+    timer.unref();
+    controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    record.titleAttempt = controller;
+    if (!this.summarizeTitle) return;
+    const saveResult = result => {
+      if (controller.signal.aborted) return;
+      if (record.titleFromHost) record.titleResult = result;
+      else finish(result.title, result.reason);
+    };
+    Promise.resolve().then(() => {
+      controller.signal.throwIfAborted();
+      return this.summarizeTitle(source, { signal: controller.signal });
+    }).then(value => {
+      const title = semanticTaskTitle(value);
+      saveResult({ title, reason: title || value == null ? '' : '结果无效' });
+    }, () => saveResult({ reason: '失败' }));
+  }
+
+  #lockTaskTitle(record, title = record.taskTitle) {
+    if (record.taskTitleLocked || this.sessions.get(record.id) !== record) return;
+    record.taskTitle = title;
+    record.taskTitleLocked = true;
+    record.titleFromHost = false;
+    record.titleAttempt?.abort();
+    delete record.titleResult;
+    this.#persist(record);
+  }
+
   // 本轮回复入转录：收口催办（【会话收口自检】）触发的这一轮，若回复带【收口汇报】段，按 closeout 角色落转录——
   // 会话新回复推送只认 agent 角色，收口汇报因此不推送（spec §1 口径：只写转录不推送）；其余回复照旧按 agent。
   #pushReply(record, text) {
@@ -2072,6 +2141,7 @@ ${manifest}`;
       agent: record.agent,
       prompt: record.prompt,
       taskTitle: record.taskTitle,
+      taskTitleLocked: record.taskTitleLocked,
       continuedFrom: record.continuedFrom,
       messages: record.messages,
       createdAt: record.createdAt,
@@ -2232,6 +2302,14 @@ ${manifest}`;
     })();
     const finish = async (reply, stopReason, error) => {
       if (record.closed) return;
+      if (record.titleFromHost) {
+        record.titleFromHost = false;
+        if (!this.summarizeTitle || record.titleResult) {
+          const { title, reason } = record.titleResult || {};
+          if (reason) console.warn(`[session-title] ${record.id.slice(0, 8)} 摘要${reason}，使用本地标题`);
+          this.#lockTaskTitle(record, title || record.taskTitle);
+        }
+      }
       if ((record.kind || 'scheduling') === 'design' && !error && !record.interruptRequested) {
         record.designGuard = record.planApproved ? this.#applyApprovedDesign(record) : this.#applyDesignGuards(record);
         try { await record.designGuard; }
@@ -2302,7 +2380,10 @@ ${manifest}`;
     // 队列项恒为对象（null 纯打断标记随"打断=纯停止"语义已退役，不再入队）
     while (record.status === 'idle' && record.queue.length) {
       const next = record.queue.shift();
-      if (!next.system) this.#pushMessage(record, 'user', next.text);
+      if (!next.system) {
+        if (!isCloseoutNudge(next.text)) this.#startTaskTitle(record, next.text);
+        this.#pushMessage(record, 'user', next.text);
+      }
       this.#runTurn(record, next.text);
       break;
     }
@@ -2318,6 +2399,7 @@ ${manifest}`;
   #destroyRecord(record) {
     if (record.status === 'running' || record.status === 'initializing') this.#recordRuntimeValidation(record, false);
     record.closed = true;
+    record.titleAttempt?.abort();
     this.#cancelPendingPermissions(record);
     record.nativeGuard?.close().catch(() => {});
     try { record.connection?.close(); } catch {}
