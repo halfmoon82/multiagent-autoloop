@@ -246,7 +246,8 @@ export function archiveSearchSummary(record) {
   const messages = Array.isArray(record?.messages) ? record.messages : [];
   const firstUser = messages.find(message => message?.role === 'user' && message.text);
   const lastAgent = [...messages].reverse().find(message => message?.role !== 'user' && message?.text);
-  const title = flatText(originalPromptText(firstUser?.text || record?.prompt || '')).slice(0, 120);
+  const title = (flatText(record?.searchSummary?.title) || flatText(record?.taskTitle)
+    || flatText(originalPromptText(firstUser?.text || record?.prompt || ''))).slice(0, 120);
   const summary = flatText(lastAgent?.text || '').slice(0, SUMMARY_MAX);
   return { title, summary };
 }

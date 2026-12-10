@@ -76,6 +76,68 @@ async function waitFor(predicate, timeout = 500) {
   }
 }
 
+test('异步首轮摘要使用脱敏输入，锁定后写穿存档并沿用到续跑', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-semantic-title-'));
+  const prepared = Promise.withResolvers();
+  const inputs = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false,
+    spawnFn: () => fakeAdapter().process, summarizeTitle: text => { inputs.push(text); return prepared.promise; } });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id, title } = await manager.start({ kind: 'normal', project: fixtureProject('semantic/title'),
+    prompt: '从上次升级之后用户就会被踢掉，我希望登录完成后切换标签页还能留在应用。\napi_key=fixture-secret-value' });
+  await waitFor(() => inputs.length === 1);
+  assert.doesNotMatch(inputs[0], /fixture-secret-value/);
+  const semantic = '修复切换标签页后登录失效';
+  assert.notEqual(title, semantic);
+  prepared.resolve(semantic);
+  await waitFor(() => manager.list()[0]?.title === semantic && manager.list()[0]?.status === 'idle');
+  await manager.send(id, '再检查通知权限');
+  await waitFor(() => manager.list()[0]?.status === 'idle');
+  await manager.close(id);
+  const archived = await manager.archive.read(id);
+  assert.equal(archived.taskTitle, semantic);
+  assert.equal(archived.taskTitleLocked, true);
+  const continued = await manager.continueSession(id);
+  assert.equal(continued.title, semantic);
+  assert.equal(inputs.length, 1);
+});
+
+test('首轮宿主标题优先，拒绝外来会话和后续改名', async t => {
+  const fake = fakeAdapter();
+  const prepared = Promise.withResolvers();
+  const manager = new SchedulingSessionManager({ hubScheduling: false, spawnFn: () => fake.process,
+    summarizeTitle: () => prepared.promise });
+  t.after(() => manager.dispose());
+  const { id, title } = await manager.start({ kind: 'normal', project: fixtureProject('semantic/host'), prompt: '排查桌面端断线' });
+  const sendTitle = (sessionId, title) => fake.process.stdout.write(jsonLine({ jsonrpc: '2.0', method: 'session/update',
+    params: { sessionId, update: { sessionUpdate: 'session_info_update', title } } }));
+  sendTitle('other-session', '不属于这次会话的标题');
+  sendTitle('fake-session', '排查桌面控制台重连失败');
+  sendTitle('fake-session', '同一轮的后续修改');
+  prepared.resolve('摘要模型给出不同标题');
+  await waitFor(() => manager.list()[0]?.status === 'idle');
+  assert.notEqual(title, '排查桌面控制台重连失败');
+  assert.equal(manager.list()[0].title, '排查桌面控制台重连失败');
+  await manager.close(id);
+});
+
+for (const [name, summarizeTitle] of [
+  ['超时', () => new Promise(() => {})],
+  ['失败', async () => { throw new Error('fixture failure containing a secret'); }],
+  ['凭据', async () => 'token=fixture-secret-value'],
+]) {
+  test(`首轮摘要${name}时锁定本地标题，会话照常运行`, async t => {
+    const root = mkdtempSync(path.join(tmpdir(), 'session-title-fallback-'));
+    const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false,
+      spawnFn: () => fakeAdapter().process, summarizeTitle, titleTimeoutMs: 35 });
+    t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+    const { id, title } = await manager.start({ kind: 'normal', project: fixtureProject('semantic/fallback'), prompt: '修复通知权限' });
+    await waitFor(() => manager.list()[0]?.status === 'idle' && manager.list()[0]?.taskTitleLocked);
+    assert.equal((await manager.archive.read(id)).taskTitle, title);
+    await manager.close(id);
+  });
+}
+
 for (const use of ['codex', 'claude', 'acp']) {
   test(`直接 ${use} 会话也在进程启动前冻结计费方式`, async t => {
     const root = mkdtempSync(path.join(tmpdir(), 'session-billing-'));

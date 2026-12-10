@@ -104,7 +104,7 @@ export function mobileArchiveSummaries(records = []) {
     return {
       id: record.id,
       shortId: record.id.slice(0, 8),
-      title: compactSessionTitle(record.prompt),
+      title: String(record.taskTitle ?? '').trim() || compactSessionTitle(record.prompt),
       kind: SESSION_KINDS.includes(record.kind) ? record.kind : 'scheduling',
       kindLabel: ({ normal: '普通会话', scheduling: '调度会话', design: '设计会话' })[record.kind] || '调度会话',
       project,
