@@ -149,23 +149,39 @@ public final class NotifyChannels {
     return ("todo:" + cardId).hashCode();
   }
 
+  private static String optText(JSONObject obj, String key, String fallback) {
+    return obj == null || obj.isNull(key) ? fallback : obj.optString(key, fallback);
+  }
+
   /** 由 JS descriptor 构建并发布一条系统通知；待办带选项按钮 + 文字输入的 RemoteInput 直复。 */
   public static void postDescriptor(Context ctx, JSONObject descriptor, String kind) {
     boolean todo = CHANNEL_TODO.equals(kind);
     boolean session = CHANNEL_SESSION.equals(kind);
     String channel = todo ? CHANNEL_TODO : session ? CHANNEL_SESSION : CHANNEL_NODE_DONE;
-    String id = descriptor.optString("id", "notify");
+    String id = optText(descriptor, "id", "notify");
     JSONObject click = descriptor.optJSONObject("click");
-    String page = click != null ? click.optString("page", "") : "";
-    String sessionId = click != null ? click.optString("sessionId", "") : "";
-    String cardId = click != null && click.has("cardId") ? String.valueOf(click.opt("cardId")) : "";
+    String page = optText(click, "page", "");
+    String sessionId = optText(click, "sessionId", "");
+    String cardId = click != null && click.has("cardId") && !click.isNull("cardId") ? String.valueOf(click.opt("cardId")) : "";
+
+    String title = optText(descriptor, "title", "Autoloop 通知");
+    String fallbackBody = optText(descriptor, "body", "");
+    String shortBody = optText(descriptor, "shortBody", "");
+    String contentText = !shortBody.isEmpty() ? shortBody : fallbackBody;
+    String longBody = optText(descriptor, "longBody", "");
+    String bigText = !longBody.isEmpty() ? longBody : contentText;
+    String subtitle = optText(descriptor, "subtitle", "");
 
     NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, channel)
         .setSmallIcon(R.drawable.ic_stat_autoloop)
         .setContentIntent(openApp(ctx, page, sessionId, cardId, descriptor))
-        .setContentTitle(descriptor.optString("title", "Autoloop 通知"))
-        .setContentText(descriptor.optString("body", ""))
+        .setContentTitle(title)
+        .setContentText(contentText)
+        .setStyle(new NotificationCompat.BigTextStyle()
+            .setBigContentTitle(title)
+            .bigText(bigText))
         .setAutoCancel(!todo); // 节点完成/会话/待允许点开即撤销；待办保留到直复处理
+    if (!subtitle.isEmpty()) b.setSubText(subtitle);
 
     if (todo) addReplyActions(ctx, b, descriptor);
 

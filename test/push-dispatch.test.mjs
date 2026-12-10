@@ -56,49 +56,51 @@ test('四类事件 × 多设备：每台符合偏好的设备各收一条', asyn
   assert.equal(kinds.size, 4);
 });
 
-test('推送正文包含来源、项目、任务和回复开头且总长不超过30字', async () => {
+test('取消 30 字上限并启用华为 BigText（style=1）：完整展示来源、项目、固定任务摘要与长文正文', async () => {
   const fake = fakeHuawei();
-  const { dispatcher } = make(fake, [device('a')]);
-  const descriptor = buildSessionReplyNotification({ id: 's', kind: 'normal', title: '修复登录', project: '/p/项目A', messages: [{ role: 'agent', text: '已完成测试并准备交付', at: '2026-12-07T00:00:00Z' }] });
+  const { dispatcher } = make(fake, [device('a')], { consoleName: '公司主力机' });
+  const replyText = '已完成两套结算卡片对比，推荐方案 B（增大主按钮间距至 14px，显著降低移动端误触，并保留金额明细一屏可见）。\n\n交互设计稿已生成并放入「产物」页，确认后立刻推进拆解与落盘。';
+  const descriptor = buildSessionReplyNotification({
+    id: 's',
+    kind: 'design',
+    title: '优化结算页视觉方案',
+    project: '/p/multiagent-autoloop',
+    messages: [{ role: 'agent', text: replyText, at: '2026-12-10T00:00:00Z' }],
+  });
   await dispatcher.dispatch(descriptor);
-  const { title, body } = fake.calls.sends[0].body.message.notification;
-  assert.ok([...title + body].length <= 30);
-  for (const part of ['笔记本', '项目A', '修复登录', '已完成']) assert.ok(body.includes(part), part);
+  const msg = fake.calls.sends[0].body.message;
+  const { title, body } = msg.notification;
+  const androidNotif = msg.android.notification;
+  assert.equal(title, '你有新会话回复');
+  assert.ok([...title + body].length > 30, '彻底取消 30 字总预算限制');
+  for (const part of ['【公司主力机】', '【multiagent-autoloop】', '优化结算页视觉方案', '已完成两套结算卡片对比']) {
+    assert.ok(body.includes(part), `折叠摘要应完整包含 ${part}`);
+  }
+  assert.equal(androidNotif.style, 1, '启用华为推送大文本样式 style=1');
+  assert.equal(androidNotif.big_title, title);
+  assert.ok(androidNotif.big_body.includes('【公司主力机】【multiagent-autoloop】优化结算页视觉方案'));
+  assert.ok(androidNotif.big_body.includes('\n\n'), 'big_body 保留多行段落');
+  assert.ok(androidNotif.big_body.includes('确认后立刻推进拆解与落盘'));
 });
 
-test('长项目名称优先保留可辨认前缀，同时保留任务和回复', async () => {
+test('待办长文推送：big_body 包含待办背景与选项列表，且严守 4096B 上限', async () => {
   const fake = fakeHuawei();
-  const { dispatcher } = make(fake, [device('a')], { consoleName: '公司' });
-  const descriptor = buildSessionReplyNotification({ id: 's', kind: 'normal', title: '多平台通知格式', project: '/p/multiagent-autoloop', messages: [{ role: 'agent', text: '已完成修复和测试', at: '2026-12-07T00:00:00Z' }] });
-  await dispatcher.dispatch(descriptor);
-  const { title, body } = fake.calls.sends[0].body.message.notification;
-  assert.ok([...title + body].length <= 30);
-  assert.ok(body.includes('【公司】'));
-  assert.ok(body.includes('multiage'));
-  assert.ok(body.includes('多平台通'));
-  assert.ok(body.includes('已完'));
-});
-
-test('正文格式（2026-12-08 主人定）：任务摘要固定优先，输出内容接在后面填满30字', async () => {
-  const fake = fakeHuawei();
-  const { dispatcher } = make(fake, [device('a')]);
-  const descriptor = buildSessionReplyNotification({ id: 's', kind: 'normal', title: '修复推送通知格式与字数分配', project: '/p/demo', messages: [{ role: 'agent', text: '已经按部门分别汇总完成，请查收确认', at: '2026-12-08T00:00:00Z' }] });
-  await dispatcher.dispatch(descriptor);
-  const { title, body } = fake.calls.sends[0].body.message.notification;
-  assert.equal([...title + body].length, 30, '标题+正文满 30 字');
-  // 预算 19 字 = 控制台 3 + 项目 4 + 摘要 8（≤12 且给内容留 4 字底）+ 内容 4，标题+正文满 30。
-  assert.equal(body, '【笔记本】【demo】修复推送通知格式已经按部');
-});
-
-test('正文格式：短摘要时长内容自动占满剩余字数', async () => {
-  const fake = fakeHuawei();
-  const { dispatcher } = make(fake, [device('a')]);
-  const descriptor = buildSessionReplyNotification({ id: 's', kind: 'normal', title: '修复登录', project: '/p/项目A', messages: [{ role: 'agent', text: '已完成测试并准备交付，请确认后合并', at: '2026-12-08T00:00:00Z' }] });
-  await dispatcher.dispatch(descriptor);
-  const { title, body } = fake.calls.sends[0].body.message.notification;
-  assert.equal([...title + body].length, 30, '标题+正文满 30 字');
-  assert.ok(body.includes('修复登录'), '短摘要完整保留');
-  assert.ok(body.endsWith('已完成测试并准备交'), '剩余字数全部给输出内容');
+  const { dispatcher } = make(fake, [device('a')], { consoleName: '公司主力机' });
+  const card = buildTodoNotification({
+    id: 312,
+    createdAt: '2026-12-10T00:00:00Z',
+    project: '/p/multiagent-autoloop',
+    title: 'Mac 桌面版关闭窗口或彻底退出后，系统通知应怎样送达？',
+    text: '影响：决定是否需要付费苹果开发者账号与云端转发服务。',
+    options: ['关窗口常驻菜单栏持续收通知', '彻底退出也走远程推送'],
+    recommend: 0,
+  });
+  await dispatcher.dispatch(card);
+  const msg = fake.calls.sends[0].body.message;
+  assert.equal(msg.android.notification.style, 1);
+  assert.match(msg.android.notification.big_body, /影响：决定是否需要付费苹果开发者账号/);
+  assert.match(msg.android.notification.big_body, /选项 1（推荐）：关窗口常驻菜单栏持续收通知/);
+  assert.match(msg.android.notification.big_body, /选项 2：彻底退出也走远程推送/);
 });
 
 test('偏好过滤矩阵：全局关/本控制台关的设备不收推送，缺省开启', async () => {
@@ -181,16 +183,18 @@ test('OAuth 不可达：dispatch 不抛出、日志脱敏', async () => {
   assert.ok(!logs.join('\n').includes(SECRET));
 });
 
-test('推送内容只含白名单清洗后的字段：凭据值与正文不进载荷', async () => {
+test('推送内容只含白名单清洗后的字段：长文脱敏展示，凭据值与 route 外泄不进载荷', async () => {
   const fake = fakeHuawei();
   const { dispatcher } = make(fake, [device('a')]);
-  await dispatcher.dispatch(buildTodoNotification({ id: 9, title: 'deploy token=sk-abcdef123456 now', text: '长正文 password=hunter2', createdAt: 't', project: '/p/demo' }));
+  await dispatcher.dispatch(buildTodoNotification({ id: 9, title: 'deploy token=sk-abcdef123456 now', text: '长正文说明 password=hunter2', createdAt: 't', project: '/p/demo', rawSecret: 'MUST_NOT_LEAK_FIELD' }));
   const raw = JSON.stringify(fake.calls.sends[0].body);
-  assert.ok(!raw.includes('sk-abcdef123456') && !raw.includes('hunter2') && !raw.includes('长正文'));
-  assert.equal(JSON.parse(fake.calls.sends[0].body.message.data).route.cardId, '9');
+  assert.ok(!raw.includes('sk-abcdef123456') && !raw.includes('hunter2') && !raw.includes('MUST_NOT_LEAK_FIELD'));
+  assert.ok(raw.includes('长正文说明'), '脱敏后的待办背景正文进入长文通知');
+  const parsedData = JSON.parse(fake.calls.sends[0].body.message.data);
+  assert.deepEqual(parsedData.route, { page: 'todos', cardId: '9' }, 'route 只带定位 id，不带正文');
 });
 
-test('推送载荷（Spec §3）：data 含 kind/key/consoleOrigin/consoleName/title/body/route，不含 token/凭据', async () => {
+test('推送载荷（Spec §3 & §2.2）：data 含 kind/key/consoleOrigin/consoleName/title/body/longBody/route，不含 token/凭据', async () => {
   const fake = fakeHuawei();
   const other = { ...device('b'), origin: 'http://127.0.0.1:4100' };
   const { dispatcher } = make(fake, [device('a'), other]);
@@ -198,7 +202,7 @@ test('推送载荷（Spec §3）：data 含 kind/key/consoleOrigin/consoleName/t
   await dispatcher.dispatch(d);
   const byToken = Object.fromEntries(fake.calls.sends.map(s => [s.token, JSON.parse(s.body.message.data)]));
   const data = byToken[device('a').pushToken];
-  assert.deepEqual(Object.keys(data).sort(), ['body', 'consoleName', 'consoleOrigin', 'key', 'kind', 'route', 'title']);
+  assert.deepEqual(Object.keys(data).sort(), ['body', 'consoleName', 'consoleOrigin', 'key', 'kind', 'longBody', 'route', 'title']);
   assert.equal(data.kind, d.kind);
   assert.equal(data.key, d.key);
   assert.equal(data.consoleOrigin, ORIGIN);
@@ -260,18 +264,33 @@ test('点击跳转拉起本仓库 App（包名取 capacitor appId），不是臆
 
 // 华为 Push Kit 消息体硬上限 4096B（不含 token）：最长中文正文（title 80 字 + body 200 字截断上限）
 // 也不许超限——超限时 REST 直接拒收，表现为「API 报错、手机收不到」（复审 P2-1 的确定性回归护栏）。
-test('消息体大小护栏：最长中文正文不触华为 4096B 上限', async () => {
+test('消息体大小护栏：超长中文、Emoji 簇、双重 JSON 转义与孤立代理项均严守华为 4096B 上限且不产生非法 UTF-16', async () => {
   const fake = fakeHuawei();
-  const { dispatcher } = make(fake, [device('a')]);
-  const zh = n => '决'.repeat(n);
-  await dispatcher.dispatch({
-    kind: 'permission-request', key: 'permission-request:s1:p1',
-    title: zh(80), body: `${zh(60)} · execute · ${zh(120)} · 项目 demo`,
-    click: { page: 'session', sessionId: 's1' }, badgeCount: 1,
-  });
-  assert.equal(fake.calls.sends.length, 1);
-  const bytes = Buffer.byteLength(JSON.stringify(fake.calls.sends[0].body), 'utf8');
-  assert.ok(bytes < 4096, `消息体 ${bytes}B 触达华为 4096B 上限，推送会被拒收`);
+  const { dispatcher } = make(fake, [device('a')], { consoleName: '公司主力控制台名称较长测试' });
+  const cases = [
+    { key: 'zh-5000', text: '决'.repeat(5000) },
+    { key: 'emoji-zwj', text: '告警🚀👨‍👩‍👧‍👦🇨🇳✨'.repeat(800) },
+    { key: 'json-escape', text: '第1行 "引用" \\反斜杠\\\n第2行\t内容 '.repeat(600) },
+    { key: 'lone-surrogate', text: `起始\uD83D孤立\uDE80${'超长正文'.repeat(1200)}` },
+  ];
+  for (const item of cases) {
+    const d = buildSessionReplyNotification({
+      id: `s-${item.key}`,
+      kind: 'normal',
+      title: '长文边界压测任务标题'.repeat(4),
+      project: '/p/multiagent-autoloop-enterprise',
+      messages: [{ role: 'agent', text: item.text, at: '2026-12-10T01:00:00Z' }],
+    });
+    await dispatcher.dispatch(d);
+    const sent = fake.calls.sends.at(-1).body;
+    const serialized = JSON.stringify(sent);
+    const bytes = Buffer.byteLength(serialized, 'utf8');
+    assert.ok(bytes < 4096, `${item.key} 消息体 ${bytes}B 超过华为 4096B 上限`);
+    assert.equal(serialized.isWellFormed(), true, `${item.key} 序列化 JSON 不得含非法 UTF-16`);
+    assert.equal(sent.message.notification.body.isWellFormed(), true);
+    assert.equal(sent.message.android.notification.big_body.isWellFormed(), true);
+    assert.ok(sent.message.android.notification.big_body.length > 100, `${item.key} 应在安全预算内尽量保留长文`);
+  }
 });
 
 // ---- 桌面角标（#450）：Push Kit badge 字段，todo 与 permission-request 携带 ----
@@ -368,4 +387,49 @@ test('全部通知种类携带华为消息分类 category=WORK（自分类权益
     assert.equal(send.body.message.android.notification.category, undefined,
       'category 放在 android.notification 里会被华为当作未知字段忽略（2026-12-02 三次全灭事故根因）');
   }
+});
+
+test('标题或摘要以【开头时，推送正文与 big_body 仍保留【控制台】【项目】来源前缀', async () => {
+  const fake = fakeHuawei();
+  const { dispatcher } = make(fake, [device('a')], { consoleName: '公司主力机' });
+  const card = buildTodoNotification({
+    id: 404,
+    createdAt: '2026-12-10T03:00:00Z',
+    project: '/p/multiagent-autoloop',
+    title: '【紧急】是否回滚结算配置？',
+    text: '【背景】线上监控发现异常波动。',
+    options: ['立即回滚', '继续观察'],
+    recommend: 0,
+  });
+  await dispatcher.dispatch(card);
+  const msg = fake.calls.sends[0].body.message;
+  assert.ok(msg.notification.body.startsWith('【公司主力机】【multiagent-autoloop】【紧急】是否回滚结算配置'),
+    `折叠正文丢失来源前缀：${msg.notification.body}`);
+  assert.ok(msg.android.notification.big_body.startsWith('【公司主力机】【multiagent-autoloop】【紧急】是否回滚结算配置'),
+    `展开正文丢失来源前缀：${msg.android.notification.big_body}`);
+});
+
+test('字段边界与极端多中文字段：consoleName/route 跨代理对截断不产生非法 UTF-16，且极端元字段仍严守 4096B', async () => {
+  const fake = fakeHuawei();
+  const emojiBoundaryDevice = {
+    ...device('emoji-dev'),
+    consoleName: `${'A'.repeat(59)}🚀尾部`,
+    origin: `https://console.example.com/${'p'.repeat(190)}🚀`,
+  };
+  const { dispatcher } = make(fake, [emojiBoundaryDevice]);
+  await dispatcher.dispatch({
+    kind: 'custom-alert',
+    key: `${'键'.repeat(199)}🚀`,
+    title: `${'标'.repeat(75)}🚀`,
+    project: `${'项'.repeat(75)}🚀`,
+    shortBody: `${'摘'.repeat(240)}🚀`,
+    longBody: `${'长'.repeat(2000)}🚀`,
+    click: { page: 'node-delivery', runId: `${'跑'.repeat(119)}🚀`, nodeId: `${'节'.repeat(119)}🚀` },
+  });
+  const sent = fake.calls.sends[0].body;
+  const serialized = JSON.stringify(sent);
+  const bytes = Buffer.byteLength(serialized, 'utf8');
+  assert.ok(bytes < 4096, `极端多中文字段消息体 ${bytes}B 超过华为 4096B 上限`);
+  assert.equal(serialized.isWellFormed(), true, '任何元字段截断均不得拆裂 UTF-16 代理对');
+  assert.equal(JSON.parse(sent.message.data).consoleName.isWellFormed(), true);
 });

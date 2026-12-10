@@ -6,10 +6,12 @@
 // - OAuth client token 缓存，到期前提前刷新，被拒（过期）时刷新后重试一次；
 // - 凭据（clientId/secret）、推送 token、access token 不进日志。
 import { createHash } from 'node:crypto';
-import { clean } from '../mobile/src/features/notifications/index.mjs';
+import { clean, cleanMultiline, splitGraphemes, toWellFormedText, truncateGraphemes } from '../mobile/src/features/notifications/index.mjs';
 
 // 点击拉起的 App：与 mobile/app/capacitor.config.json 的 appId、MainActivity 包名一致（测试锁定）。
 export const APP_PACKAGE = 'cool.autoloop.console';
+// 华为 Push Kit 消息体硬上限 4096B；预留 96B 安全裕量，按实际序列化 JSON UTF-8 字节预算动态截断。
+const SAFE_HUAWEI_MESSAGE_BYTES = 4000;
 const REFRESH_MARGIN_MS = 60 * 1000;
 const MAX_PUSHED_KEYS = 2000;
 const SUCCESS_CODE = '80000000';
@@ -85,12 +87,12 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
 
   // 来源显示名按设备名称、服务端名称、公网域名、设备访问域名依次回退。
   function sourceName(origin, deviceName) {
-    const configured = clean(deviceName || consoleName || publicHost).slice(0, 60);
+    const configured = fitUtf8Bytes(clean(deviceName || consoleName || publicHost), 120);
     if (configured) return configured;
     try {
       const url = new URL(origin);
       if (url.hostname === 'localhost' || url.hostname.endsWith('.local') || /^[\d.]+$/.test(url.hostname) || url.hostname.includes(':')) return '';
-      return url.host.slice(0, 60);
+      return fitUtf8Bytes(url.host, 120);
     } catch { return ''; }
   }
 
@@ -107,68 +109,112 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     return badge;
   }
 
-  // Spec §3 冻结载荷：data = { kind, key, consoleOrigin, consoleName, title, body, route }；不含密钥/token。
+  // 在给定字节上限内按字素簇二分截断，永不拆坏 UTF-8 多字节、UTF-16 代理对或 Emoji 组合簇。
+  function fitTextToEnvelopeBudget(rawText, maxEnvelopeBytes, measureBytes, ellipsis = '…') {
+    const safe = toWellFormedText(rawText);
+    if (measureBytes(safe) <= maxEnvelopeBytes) return safe;
+    const units = splitGraphemes(safe);
+    let low = 0;
+    let high = units.length;
+    let best = '';
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      const candidate = mid === units.length ? safe : (mid > 0 ? `${units.slice(0, mid).join('')}${ellipsis}` : '');
+      if (measureBytes(candidate) <= maxEnvelopeBytes) {
+        best = candidate;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return best;
+  }
+
+  function fitUtf8Bytes(value, maxBytes, ellipsis = '') {
+    return fitTextToEnvelopeBudget(value, maxBytes, candidate => Buffer.byteLength(candidate, 'utf8'), ellipsis);
+  }
+
+  // Spec §3 & §2.2 载荷：取消 30 字硬上限，启用华为 style=1 大文本展开，并严守 4096B 字节上限；不含密钥/token。
   function buildMessage(descriptor, target) {
     const click = descriptor.click && typeof descriptor.click === 'object' ? descriptor.click : {};
-    // 点击定位只带页面与对象 id，不带任何正文。
+    // 点击定位只带页面与对象 id，不带任何正文；按 UTF-8 字节预算安全截断，杜绝拆裂代理对或撑爆 intent。
     const route = {};
     for (const key of ['page', 'cardId', 'runId', 'nodeId', 'sessionId', 'permissionId']) {
-      if (click[key] !== undefined && click[key] !== null) route[key] = String(click[key]).slice(0, 120);
+      if (click[key] !== undefined && click[key] !== null) route[key] = fitUtf8Bytes(click[key], 120);
     }
-    const consoleOrigin = typeof target.origin === 'string' ? target.origin.slice(0, 200) : '';
+    const consoleOrigin = typeof target.origin === 'string' ? fitUtf8Bytes(target.origin, 200) : '';
+    const resolvedConsoleName = sourceName(consoleOrigin, target.consoleName);
     const titles = { todo: '有事项待决策', 'node-done': '节点已完成', 'chain-done': '任务已完成', 'session-reply': '你有新会话回复', 'permission-request': '有操作待允许' };
-    const title = titles[descriptor.kind] || '有新通知';
-    const chars = value => Array.from(clean(value));
-    const names = [sourceName(consoleOrigin, target.consoleName) || '控制台', descriptor.project || '未识别', descriptor.sessionTitle || descriptor.summary || '任务'];
-    const detail = chars(descriptor.pushDetail || descriptor.detail || '');
-    const values = [...names.map(chars), detail];
-    // 2026-12-08 主人定分配口径：标题+正文（含两对【】）满 30 字；任务摘要固定优先（≤12 字、给内容留 4 字底），
-    // 输出内容接在摘要后占满剩余；内容短时剩余回补摘要→项目→控制台（不截断优先），内容仍是最后的填充项。
-    const budget = 30 - chars(title).length - 4;
-    const lengths = [Math.min(values[0].length, 4), Math.min(values[1].length, 8), 0, 0];
-    const reserve = values[3].length ? 4 : 0;
-    lengths[2] = Math.min(values[2].length, 12, Math.max(0, budget - lengths[0] - lengths[1] - reserve));
-    lengths[3] = Math.min(values[3].length, Math.max(0, budget - lengths[0] - lengths[1] - lengths[2]));
-    let remaining = budget - lengths.reduce((sum, length) => sum + length, 0);
-    for (const index of [2, 1, 0]) {
-      const extra = Math.min(remaining, values[index].length - lengths[index]);
-      lengths[index] += extra;
-      remaining -= extra;
-    }
-    const parts = values.map((part, index) => part.slice(0, lengths[index]).join(''));
-    const body = `【${parts[0]}】【${parts[1]}】${parts[2]}${parts[3]}`;
-    // 消息分类（2026-12-01 推送全灭事故；2026-12-02 更正层级）：缺 category 的消息被华为按资讯营销类频控
-    // （每设备每日 2~5 条），超额异步丢弃且 REST 仍返回 80000000，表现为「API 成功但手机收不到」。
-    // 主人已获批「工作事项提醒」自分类权益，本控制台全部通知均属工作事项/流程提醒场景，统一按官方云端取值 WORK 携带。
-    // 注意：category 是 AndroidConfig（android 层级）字段；AndroidNotification 结构体没有 category，
-    // 放进 notification 会被华为当未知字段静默忽略，消息仍按 MARKETING 频控（官方 https-send-api 文档）。
-    const dataPayload = JSON.stringify({
-      kind: String(descriptor.kind || ''), key: String(descriptor.key || '').slice(0, 200),
-      consoleOrigin, consoleName: sourceName(consoleOrigin, target.consoleName), title, body, route,
-    });
-    // 杀 App 冷启动点击直达：HMS 的消息 data 点击透传仅 NC≥9.1.1 生效（官方自定义点击文档），
-    // 可靠做法是把路由编进 intent URI 的 S.data extra——App 端 AutoLoopPush.captureLaunchRoute
-    // 读 intent.getStringExtra("data") 还原路由；launchFlags=0x04000000（CLEAR_TOP）为官方要求，
-    // 配合 MainActivity singleTask 热启动走 onNewIntent，不重复建 Activity。
-    // S.data 只带 consoleOrigin+route（App 端 parsePushRoute 仅消费这两个字段）：全量复制 data 会让
-    // 最长中文正文的消息体超华为 4096B 硬上限被确定性拒收（复审 P2-1）。
+    const title = titles[descriptor.kind] || fitUtf8Bytes(truncateGraphemes(clean(descriptor.title), 60, '…'), 120, '…') || '有新通知';
+    const consoleLabel = resolvedConsoleName || '控制台';
+    const project = fitUtf8Bytes(truncateGraphemes(clean(descriptor.project), 60, '…'), 120, '…') || '未识别';
+    const prefix = `【${consoleLabel}】【${project}】`;
+
+    const fallbackHeading = truncateGraphemes(clean(descriptor.sessionTitle || descriptor.summary || ''), 120, '…');
+    const fallbackSingleExtra = truncateGraphemes(clean(descriptor.pushDetail || descriptor.detail || ''), 200, '…');
+    const shortCore = descriptor.shortBody
+      ? truncateGraphemes(clean(descriptor.shortBody), 200, '…')
+      : (fallbackHeading && fallbackSingleExtra && fallbackSingleExtra !== fallbackHeading
+        ? `${fallbackHeading}：${fallbackSingleExtra}`
+        : (fallbackHeading || fallbackSingleExtra || truncateGraphemes(clean(descriptor.body), 200, '…') || '新通知'));
+    const fallbackMultiExtra = cleanMultiline(descriptor.pushDetail || descriptor.detail || descriptor.report || '', 1600);
+    const longCore = descriptor.longBody
+      ? cleanMultiline(descriptor.longBody, 1600)
+      : (fallbackHeading && fallbackMultiExtra && fallbackMultiExtra !== fallbackHeading
+        ? `${fallbackHeading}\n\n${fallbackMultiExtra}`
+        : (fallbackMultiExtra || cleanMultiline(descriptor.body || shortCore, 1600)));
+
+    const rawShort = truncateGraphemes(shortCore.startsWith(prefix) ? shortCore : `${prefix}${shortCore}`, 220, '…');
+    const rawLong = cleanMultiline(longCore.startsWith(prefix) ? longCore : `${prefix}${longCore}`, 1800);
+
+    // 消息分类（2026-12-01 推送全灭事故；2026-12-02 更正层级）：category 置于 AndroidConfig（message.android）层级。
+    // 杀 App 冷启动点击直达：S.data 只带 consoleOrigin+route，不复制正文。
     const intentRoute = JSON.stringify({ consoleOrigin, route });
     const intent = `#Intent;compo=${APP_PACKAGE}/.MainActivity;S.data=${encodeURIComponent(intentRoute)};launchFlags=0x04000000;end`;
-    const androidNotification = {
-      click_action: { type: 1, intent },
-      tag: notifyTag(descriptor, consoleOrigin),
-    };
+    const tag = notifyTag(descriptor, consoleOrigin);
     const badge = badgeField(descriptor);
-    if (badge) androidNotification.badge = badge;
-    return {
-      validate_only: false,
-      message: {
-        notification: { title, body },
-        android: { category: 'WORK', notification: androidNotification },
-        data: dataPayload,
-        token: [target.pushToken],
-      },
+    const key = fitUtf8Bytes(descriptor.key || '', 200);
+
+    const assemble = (shortText, longText) => {
+      const dataPayload = JSON.stringify({
+        kind: String(descriptor.kind || ''),
+        key,
+        consoleOrigin,
+        consoleName: resolvedConsoleName,
+        title,
+        body: shortText,
+        longBody: longText,
+        route,
+      });
+      const androidNotification = {
+        style: 1,
+        big_title: title,
+        big_body: longText,
+        click_action: { type: 1, intent },
+        tag,
+        ...(badge ? { badge } : {}),
+      };
+      return {
+        validate_only: false,
+        message: {
+          notification: { title, body: shortText },
+          android: { category: 'WORK', notification: androidNotification },
+          data: dataPayload,
+          token: [target.pushToken],
+        },
+      };
     };
+
+    const envelopeBytes = (shortText, longText) => Buffer.byteLength(JSON.stringify(assemble(shortText, longText)), 'utf8');
+    if (envelopeBytes(rawShort, rawLong) <= SAFE_HUAWEI_MESSAGE_BYTES) {
+      return assemble(rawShort, rawLong);
+    }
+    const baseBytes = envelopeBytes('', '');
+    const remaining = Math.max(0, SAFE_HUAWEI_MESSAGE_BYTES - baseBytes);
+    const shortBudget = baseBytes + Math.min(720, Math.max(120, Math.floor(remaining * 0.28)));
+    const shortBody = fitTextToEnvelopeBudget(rawShort, shortBudget, candidate => envelopeBytes(candidate, ''));
+    const longBody = fitTextToEnvelopeBudget(rawLong, SAFE_HUAWEI_MESSAGE_BYTES, candidate => envelopeBytes(shortBody, candidate));
+    return assemble(shortBody, longBody);
   }
 
   async function sendOnce(target, descriptor, force) {
@@ -186,7 +232,7 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
 
   // 结构化推送结果（#520）：成功/失败各一行，写进 notifications.jsonl；不含 token、正文或凭据。
   const pushLog = (target, descriptor, ok, reason) => safeLog({
-    type: 'push', deviceId: String(target.id ?? ''), kind: String(descriptor.kind ?? ''), key: String(descriptor.key ?? '').slice(0, 200), ok,
+    type: 'push', deviceId: truncateGraphemes(toWellFormedText(target.id ?? ''), 120, ''), kind: truncateGraphemes(toWellFormedText(descriptor.kind ?? ''), 80, ''), key: truncateGraphemes(clean(descriptor.key ?? ''), 200, ''), ok,
     ...(ok ? {} : { reason: safeReason(reason) }),
   });
 
