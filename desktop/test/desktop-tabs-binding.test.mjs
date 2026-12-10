@@ -1,0 +1,859 @@
+// Mac 桌面客户端自动化测试（RED -> GREEN）：
+// 覆盖未绑定门禁、双控制台真实绑定、safeStorage/Keychain 令牌隔离、多标签保活与分区隔离、
+// 关闭标签 vs 解绑、单台断线隔离、五类长文通知在三态下的送达与点击路由、关窗常驻与 Cmd+Q 停推、
+// 权限关闭可恢复提示、官方原图标解析与设计基线 verifier 核验。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createDeviceStore } from '../../src/device-auth.mjs';
+import { loadDesignManifest } from '../../src/design-baseline.mjs';
+import {
+  createBindingStore,
+  normalizeConsoleOrigin,
+  parseBindCode,
+  partitionForConsole,
+} from '../src/binding-store.mjs';
+import {
+  createDesktopApp,
+  createDesktopNotificationCenter,
+  createTabManager,
+  resolveOfficialIcons,
+} from '../src/main.mjs';
+import { createPreloadApi } from '../src/preload.mjs';
+import {
+  createShellController,
+  decodeQrFromTextList,
+} from '../src/shell.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '../..');
+
+function makeTempDir(prefix = 'nomoto-desktop-test-') {
+  return mkdtempSync(path.join(tmpdir(), prefix));
+}
+
+function createFakeSafeStorage({ available = true } = {}) {
+  return {
+    isEncryptionAvailable: () => available,
+    encryptString: text => Buffer.from(`enc:${Buffer.from(String(text), 'utf8').toString('base64')}`, 'utf8'),
+    decryptString: buf => {
+      const raw = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf);
+      if (!raw.startsWith('enc:')) throw new Error('corrupt ciphertext');
+      return Buffer.from(raw.slice(4), 'base64').toString('utf8');
+    },
+  };
+}
+
+// 轻量假控制台 HTTP 服务：使用真实 createDeviceStore 验证绑定、会话、API 鉴权、撤销与离线模拟。
+async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
+  const deviceAuth = createDeviceStore();
+  let offline = false;
+  let statePayload = { cards: [], nodeEvents: [], runs: [] };
+  let sessionsPayload = { sessions: [] };
+  const observedRequests = [];
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    observedRequests.push({
+      method: req.method,
+      path: url.pathname,
+      deviceToken: req.headers['x-device-token'] || null,
+      ownerKey: req.headers['x-autoloop-owner-key'] || req.headers.authorization || null,
+    });
+    if (offline) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: '控制台离线' }));
+      return;
+    }
+    const readJson = async () => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    };
+    const send = (status, body) => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      if (req.method === 'POST' && url.pathname === '/api/mobile/bind') {
+        const body = await readJson();
+        return send(201, deviceAuth.bindDevice(body));
+      }
+      if (url.pathname.startsWith('/api/mobile/')) {
+        const token = req.headers['x-device-token'];
+        if (!token || !deviceAuth.isAuthorizedToken(token)) {
+          return send(401, { error: '设备未授权或授权已失效，请重新绑定' });
+        }
+        const device = deviceAuth.touch(token);
+        if (req.method === 'GET' && url.pathname === '/api/mobile/session') {
+          return send(200, { device, consoleName: name, secure: true });
+        }
+        if (req.method === 'DELETE' && url.pathname === '/api/mobile/push-token') {
+          return send(200, { device: deviceAuth.clearPushToken(token) });
+        }
+        if (req.method === 'GET' && url.pathname === '/api/mobile/api/state') {
+          return send(200, statePayload);
+        }
+        if (req.method === 'GET' && url.pathname === '/api/mobile/api/sessions') {
+          return send(200, sessionsPayload);
+        }
+        return send(404, { error: 'not found' });
+      }
+      if (url.pathname === '/') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><title>${name}</title><body>${name}</body>`);
+        return;
+      }
+      send(404, { error: 'not found' });
+    } catch (error) {
+      send(error.status || 500, { error: error.message || 'internal error' });
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const origin = `http://127.0.0.1:${port}`;
+  return {
+    origin,
+    deviceAuth,
+    observedRequests,
+    setOffline: value => { offline = Boolean(value); },
+    setState: next => { statePayload = next; },
+    setSessions: next => { sessionsPayload = next; },
+    createBinding: (opts = {}) => deviceAuth.createBinding('admin', { origin, ...opts }),
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
+}
+
+// 假 Electron 运行时：模拟 BrowserWindow、WebContentsView、session.fromPartition、Tray、Notification、Menu、shell。
+function createFakeElectron() {
+  const partitions = new Map();
+  const views = [];
+  const notifications = [];
+  const openedExternalUrls = [];
+  const appListeners = new Map();
+  let trayInstance = null;
+  let loginItemSettings = { openAtLogin: false };
+  let quitCalled = false;
+
+  const ensurePartition = name => {
+    if (!partitions.has(name)) {
+      const state = {
+        name,
+        clearedStorageCount: 0,
+        clearedCacheCount: 0,
+        beforeSendHeadersHandlers: [],
+        session: {
+          partition: name,
+          webRequest: {
+            onBeforeSendHeaders(filter, handler) {
+              state.beforeSendHeadersHandlers.push({ filter, handler });
+            },
+          },
+          async clearStorageData() { state.clearedStorageCount += 1; },
+          async clearCache() { state.clearedCacheCount += 1; },
+          async clearAuthCache() {},
+        },
+      };
+      partitions.set(name, state);
+    }
+    return partitions.get(name);
+  };
+
+  class FakeWebContentsView {
+    constructor(options = {}) {
+      this.options = options;
+      this.partition = options?.webPreferences?.partition || '';
+      this.visible = true;
+      this.bounds = { x: 0, y: 0, width: 0, height: 0 };
+      this.destroyed = false;
+      this.loadedUrls = [];
+      this.executedScripts = [];
+      this.listeners = new Map();
+      // 模拟标签内保留的草稿与滚动位置：重载时会被清空，仅切换可见性时完整保留。
+      this.pageState = { draft: '', scrollY: 0, activeSessionId: null };
+      this.webContents = {
+        id: views.length + 1,
+        session: ensurePartition(this.partition).session,
+        loadURL: async url => {
+          this.loadedUrls.push(url);
+          this.pageState = { draft: '', scrollY: 0, activeSessionId: null };
+        },
+        executeJavaScript: async code => {
+          this.executedScripts.push(code);
+          return true;
+        },
+        on: (event, fn) => {
+          if (!this.listeners.has(event)) this.listeners.set(event, []);
+          this.listeners.get(event).push(fn);
+        },
+        emit: (event, ...args) => {
+          for (const fn of this.listeners.get(event) || []) fn(...args);
+        },
+        setWindowOpenHandler: fn => { this.windowOpenHandler = fn; },
+        isDestroyed: () => this.destroyed,
+        destroy: () => { this.destroyed = true; },
+      };
+      views.push(this);
+    }
+    setBounds(rect) { this.bounds = { ...rect }; }
+    setVisible(v) { this.visible = Boolean(v); }
+  }
+
+  class FakeBrowserWindow {
+    constructor(options = {}) {
+      this.options = options;
+      this.visible = true;
+      this.focused = true;
+      this.destroyed = false;
+      this.listeners = new Map();
+      this.childViews = [];
+      this.sentMessages = [];
+      this.contentView = {
+        addChildView: v => { if (!this.childViews.includes(v)) this.childViews.push(v); },
+        removeChildView: v => { this.childViews = this.childViews.filter(x => x !== v); },
+      };
+      this.webContents = {
+        send: (channel, payload) => { this.sentMessages.push({ channel, payload }); },
+        isDestroyed: () => this.destroyed,
+      };
+    }
+    on(event, fn) {
+      if (!this.listeners.has(event)) this.listeners.set(event, []);
+      this.listeners.get(event).push(fn);
+    }
+    emit(event, ...args) {
+      for (const fn of this.listeners.get(event) || []) fn(...args);
+    }
+    getContentBounds() { return { x: 0, y: 0, width: 1280, height: 840 }; }
+    isVisible() { return this.visible; }
+    isFocused() { return this.visible && this.focused; }
+    isMinimized() { return false; }
+    isDestroyed() { return this.destroyed; }
+    show() { this.visible = true; }
+    hide() { this.visible = false; this.focused = false; }
+    focus() { this.focused = true; }
+    blur() { this.focused = false; }
+    restore() { this.visible = true; }
+    loadFile(file) { this.loadedFile = file; }
+    close() {
+      let prevented = false;
+      const ev = { preventDefault: () => { prevented = true; } };
+      this.emit('close', ev);
+      if (!prevented) {
+        this.destroyed = true;
+        this.emit('closed');
+      }
+      return !prevented;
+    }
+  }
+
+  class FakeTray {
+    constructor(icon) {
+      this.icon = icon;
+      this.title = '';
+      this.tooltip = '';
+      this.menu = null;
+      this.destroyed = false;
+      trayInstance = this;
+    }
+    setTitle(t) { this.title = String(t); }
+    setToolTip(t) { this.tooltip = String(t); }
+    setContextMenu(m) { this.menu = m; }
+    on() {}
+    destroy() { this.destroyed = true; }
+  }
+
+  class FakeNotification {
+    static supported = true;
+    static isSupported() { return FakeNotification.supported; }
+    constructor(options = {}) {
+      this.options = options;
+      this.shown = false;
+      this.listeners = new Map();
+      notifications.push(this);
+    }
+    on(event, fn) {
+      if (!this.listeners.has(event)) this.listeners.set(event, []);
+      this.listeners.get(event).push(fn);
+    }
+    show() { this.shown = true; }
+    click() {
+      for (const fn of this.listeners.get('click') || []) fn();
+    }
+  }
+
+  const electron = {
+    BrowserWindow: FakeBrowserWindow,
+    WebContentsView: FakeWebContentsView,
+    Tray: FakeTray,
+    Notification: FakeNotification,
+    Menu: { buildFromTemplate: template => ({ template }) },
+    nativeImage: {
+      createFromPath: p => ({
+        path: p,
+        isTemplate: false,
+        setTemplateImage(flag) { this.isTemplate = Boolean(flag); },
+        isEmpty: () => !p || !existsSync(p),
+      }),
+    },
+    session: {
+      fromPartition: name => ensurePartition(name).session,
+    },
+    shell: {
+      openExternal: async url => { openedExternalUrls.push(url); },
+    },
+    app: {
+      on: (event, fn) => {
+        if (!appListeners.has(event)) appListeners.set(event, []);
+        appListeners.get(event).push(fn);
+      },
+      emit: (event, ...args) => {
+        for (const fn of appListeners.get(event) || []) fn(...args);
+      },
+      quit: () => {
+        quitCalled = true;
+        electron.app.emit('before-quit');
+        electron.app.emit('will-quit');
+      },
+      setLoginItemSettings: settings => { loginItemSettings = { ...loginItemSettings, ...settings }; },
+      getLoginItemSettings: () => ({ ...loginItemSettings }),
+    },
+  };
+
+  return {
+    electron,
+    partitions,
+    views,
+    notifications,
+    openedExternalUrls,
+    getTray: () => trayInstance,
+    isQuitCalled: () => quitCalled,
+    setNotificationSupported: val => { FakeNotification.supported = Boolean(val); },
+  };
+}
+
+test('官方原图标资产解析正确且满幅样式无白底双框', () => {
+  const icons = resolveOfficialIcons();
+  assert.ok(existsSync(icons.appIconPath), 'appIconPath 必须存在');
+  assert.ok(existsSync(icons.trayIconPath), 'trayIconPath 必须存在');
+  assert.ok(icons.appIconPath.endsWith('old-o-.png'));
+  assert.ok(icons.trayIconPath.endsWith('old-Tr.png'));
+  assert.ok(icons.appIconDataUrl.startsWith('data:image/png;base64,'));
+  assert.ok(icons.trayIconDataUrl.startsWith('data:image/png;base64,'));
+
+  const css = readFileSync(path.resolve(__dirname, '../src/shell.css'), 'utf8');
+  assert.match(css, /\.icon-slot\s*\{[^}]*background:\s*none/);
+  assert.match(css, /\.icon-slot\s+img\s*\{[^}]*object-fit:\s*cover/);
+});
+
+test('绑定码解析与地址校验：支持三类格式、拒绝非 HTTPS 远程地址且报错不泄露令牌', () => {
+  const token = 'a'.repeat(64);
+  assert.deepEqual(
+    parseBindCode(`https://work.example.com/mobile/#bind=${token}`),
+    { origin: 'https://work.example.com', token },
+  );
+  assert.deepEqual(
+    parseBindCode(`autoloop://bind?token=${token}`),
+    { origin: null, token },
+  );
+  assert.deepEqual(parseBindCode(token), { origin: null, token });
+
+  assert.equal(normalizeConsoleOrigin('http://127.0.0.1:50761/'), 'http://127.0.0.1:50761');
+  assert.throws(() => normalizeConsoleOrigin('http://remote.example.com'), /HTTPS/);
+  assert.throws(() => normalizeConsoleOrigin('https://user:pass@remote.example.com'), /账号密码/);
+
+  const badSecret = 'secret-token-xyz-12345';
+  assert.throws(
+    () => parseBindCode(badSecret),
+    err => !String(err.message).includes(badSecret),
+  );
+
+  // 多二维码截图歧义检测
+  assert.deepEqual(
+    decodeQrFromTextList([`https://a.example.com/mobile/#bind=${'1'.repeat(64)}`]),
+    { ok: true, bindCode: `https://a.example.com/mobile/#bind=${'1'.repeat(64)}` },
+  );
+  assert.equal(
+    decodeQrFromTextList([
+      `https://a.example.com/mobile/#bind=${'1'.repeat(64)}`,
+      `https://b.example.com/mobile/#bind=${'2'.repeat(64)}`,
+    ]).error,
+    'AMBIGUOUS',
+  );
+});
+
+test('未绑定设备无法进入主界面；双控制台绑定与 safeStorage 隔离、绝不泄露主密钥与明文令牌', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const serverA = await startFakeConsoleServer({ name: '公司主力机' });
+  const serverB = await startFakeConsoleServer({ name: '家里 Mac Studio' });
+  t.after(async () => { await serverA.close(); await serverB.close(); });
+
+  const safeStorage = createFakeSafeStorage();
+  const bindingStore = createBindingStore({ dir, safeStorage });
+  await bindingStore.load();
+  const fake = createFakeElectron();
+  const tabManager = createTabManager({ bindingStore, electron: fake.electron });
+
+  // 未绑定状态：不能进入主界面或打开任意控制台标签
+  assert.equal(bindingStore.hasAnyBinding(), false);
+  assert.equal(tabManager.getUiMode(), 'bind-first');
+  assert.throws(() => tabManager.openTab('con_fake'), /未绑定/);
+
+  // 绑定控制台 A（完整二维码绑定码）与控制台 B（旧版 autoloop:// 绑定码 + 备用地址）
+  const bindA = serverA.createBinding();
+  const bindB = serverB.createBinding({ origin: null });
+  const resA = await bindingStore.bindConsole({
+    bindCode: bindA.qrPayload,
+    deviceName: '我的 MacBook Pro',
+    consoleName: '公司主力机',
+  });
+  const resB = await bindingStore.bindConsole({
+    bindCode: bindB.qrPayload,
+    fallbackOrigin: serverB.origin,
+    deviceName: '我的 MacBook Pro',
+    consoleName: '家里 Mac Studio',
+  });
+
+  assert.equal(bindingStore.listConsoles().length, 2);
+  assert.notEqual(resA.console.id, resB.console.id);
+  assert.equal(resA.console.partition, partitionForConsole(resA.console.id));
+  assert.equal(resB.console.partition, partitionForConsole(resB.console.id));
+  assert.notEqual(resA.console.partition, resB.console.partition);
+
+  // 公开元数据、磁盘 bindings.json 与 tokens.enc.json 均不得出现明文令牌或 ownerKey
+  const tokenA = bindingStore.getDeviceToken(resA.console.id);
+  const tokenB = bindingStore.getDeviceToken(resB.console.id);
+  assert.ok(tokenA && tokenB && tokenA !== tokenB);
+  assert.equal(resA.console.deviceToken, undefined);
+  assert.equal(JSON.stringify(bindingStore.listConsoles()).includes(tokenA), false);
+  const bindingsRaw = readFileSync(path.join(dir, 'bindings.json'), 'utf8');
+  const tokensRaw = readFileSync(path.join(dir, 'tokens.enc.json'), 'utf8');
+  assert.equal(bindingsRaw.includes(tokenA), false);
+  assert.equal(bindingsRaw.includes(tokenB), false);
+  assert.equal(tokensRaw.includes(tokenA), false);
+  assert.equal(tokensRaw.includes(tokenB), false);
+  assert.equal(bindingsRaw.includes('ownerKey'), false);
+
+  // 重新加载新实例验证持久化恢复
+  const reloaded = createBindingStore({ dir, safeStorage });
+  await reloaded.load();
+  assert.equal(reloaded.listConsoles().length, 2);
+  assert.equal(reloaded.getDeviceToken(resA.console.id), tokenA);
+  assert.equal(reloaded.getDeviceToken(resB.console.id), tokenB);
+});
+
+test('多控制台并行保活标签切换不重载、存储与请求头令牌严格隔离、单台断线隔离', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const serverA = await startFakeConsoleServer({ name: '公司主力机' });
+  const serverB = await startFakeConsoleServer({ name: '家里 Mac Studio' });
+  t.after(async () => { await serverA.close(); await serverB.close(); });
+
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: conA } = await bindingStore.bindConsole({ bindCode: serverA.createBinding().qrPayload, deviceName: 'Mac', consoleName: '公司主力机' });
+  const { console: conB } = await bindingStore.bindConsole({ bindCode: serverB.createBinding().qrPayload, deviceName: 'Mac', consoleName: '家里 Mac Studio' });
+
+  const fake = createFakeElectron();
+  const win = new fake.electron.BrowserWindow();
+  const tabManager = createTabManager({ bindingStore, electron: fake.electron, mainWindow: win });
+
+  const tabA = tabManager.openTab(conA.id);
+  const tabB = tabManager.openTab(conB.id);
+  assert.equal(tabA.view.loadedUrls.length, 1);
+  assert.equal(tabB.view.loadedUrls.length, 1);
+  assert.notEqual(tabA.partition, tabB.partition);
+
+  // 在两个标签分别写入草稿与滚动位置，切换标签不应触发重载，状态完整保留
+  tabA.view.pageState.draft = '公司台未发送草稿';
+  tabA.view.pageState.scrollY = 420;
+  tabB.view.pageState.draft = '家里台未发送草稿';
+  tabB.view.pageState.scrollY = 880;
+
+  tabManager.switchTab(conA.id);
+  assert.equal(tabManager.getActiveConsoleId(), conA.id);
+  assert.equal(tabA.view.visible, true);
+  assert.equal(tabB.view.visible, false);
+
+  tabManager.switchTab(conB.id);
+  assert.equal(tabManager.getActiveConsoleId(), conB.id);
+  assert.equal(tabA.view.visible, false);
+  assert.equal(tabB.view.visible, true);
+
+  tabManager.switchTab(conA.id);
+  assert.equal(tabA.view.loadedUrls.length, 1, '切换标签不得重载 A');
+  assert.equal(tabB.view.loadedUrls.length, 1, '切换标签不得重载 B');
+  assert.equal(tabA.view.pageState.draft, '公司台未发送草稿');
+  assert.equal(tabA.view.pageState.scrollY, 420);
+  assert.equal(tabB.view.pageState.draft, '家里台未发送草稿');
+  assert.equal(tabB.view.pageState.scrollY, 880);
+
+  // 分区请求头拦截：A 的分区只向 A 的 origin 注入 A 的令牌，绝不向 B 或第三方域名串权
+  const partA = fake.partitions.get(conA.partition);
+  const handlerA = partA.beforeSendHeadersHandlers[0].handler;
+  let injectedA = null;
+  handlerA({ url: `${serverA.origin}/api/state`, requestHeaders: {} }, res => { injectedA = res.requestHeaders; });
+  assert.equal(injectedA['x-device-token'], bindingStore.getDeviceToken(conA.id));
+
+  let injectedCross = null;
+  handlerA({ url: `${serverB.origin}/api/state`, requestHeaders: {} }, res => { injectedCross = res.requestHeaders; });
+  assert.equal(injectedCross['x-device-token'], undefined, 'A 分区绝不能向 B 发送令牌');
+
+  let injectedThirdParty = null;
+  handlerA({ url: 'https://evil.example.com/steal', requestHeaders: {} }, res => { injectedThirdParty = res.requestHeaders; });
+  assert.equal(injectedThirdParty['x-device-token'], undefined, '绝不能向第三方站点泄露令牌');
+
+  // 单台离线隔离：控制台 B 断线时仅 B 进入 offline，A 保持 online 不受影响
+  serverB.setOffline(true);
+  await tabManager.probeTab(conA.id);
+  await tabManager.probeTab(conB.id);
+  assert.equal(tabManager.getTab(conA.id).status, 'online');
+  assert.equal(tabManager.getTab(conB.id).status, 'offline');
+  assert.equal(tabA.view.pageState.draft, '公司台未发送草稿');
+
+  // B 恢复在线后点击重连恢复
+  serverB.setOffline(false);
+  await tabManager.reconnectTab(conB.id);
+  assert.equal(tabManager.getTab(conB.id).status, 'online');
+});
+
+test('关闭标签保留绑定与通知 vs 解绑立即撤销访问、清除分区存储并停发通知', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const serverA = await startFakeConsoleServer({ name: '公司主力机' });
+  const serverB = await startFakeConsoleServer({ name: '家里 Mac Studio' });
+  t.after(async () => { await serverA.close(); await serverB.close(); });
+
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: conA } = await bindingStore.bindConsole({ bindCode: serverA.createBinding().qrPayload, deviceName: 'Mac', consoleName: '公司主力机' });
+  const { console: conB } = await bindingStore.bindConsole({ bindCode: serverB.createBinding().qrPayload, deviceName: 'Mac', consoleName: '家里 Mac Studio' });
+
+  const fake = createFakeElectron();
+  const win = new fake.electron.BrowserWindow();
+  const tabManager = createTabManager({ bindingStore, electron: fake.electron, mainWindow: win });
+  const notifier = createDesktopNotificationCenter({
+    bindingStore,
+    tabManager,
+    electron: fake.electron,
+    mainWindow: win,
+    pollIntervalMs: 0,
+  });
+
+  tabManager.openTab(conA.id);
+  tabManager.openTab(conB.id);
+  await notifier.pollAll(); // 首轮种子
+
+  // 关闭 A 的标签：视图关闭，但绑定仍在，且 A 仍可继续收到后台通知并点击重新打开标签
+  tabManager.closeTab(conA.id);
+  assert.equal(tabManager.getTab(conA.id), null);
+  assert.equal(bindingStore.isBound(conA.id), true);
+
+  serverA.setState({
+    cards: [{ id: 101, state: 'open', title: '确认灰度放量比例', text: '准备将新版本灰度放量从 10% 提到 50%，请确认是否现在放行并记录回滚预案。', options: ['立即放量', '保持观察'], recommend: 0, project: 'demo-app', createdAt: '2026-12-11T04:01:00Z' }],
+    nodeEvents: [],
+  });
+  await notifier.pollConsole(conA.id);
+  assert.equal(fake.notifications.length, 1);
+  assert.match(fake.notifications[0].options.subtitle, /公司主力机/);
+
+  // 解绑 B：立即停发通知、关闭标签、清空分区存储与令牌，且无法再次打开或点击路由
+  const partB = fake.partitions.get(conB.partition);
+  await notifier.unbindAndCleanup(conB.id);
+  assert.equal(bindingStore.isBound(conB.id), false);
+  assert.equal(bindingStore.getDeviceToken(conB.id), null);
+  assert.equal(tabManager.getTab(conB.id), null);
+  assert.ok(partB.clearedStorageCount >= 1, '解绑必须清空独立分区存储');
+  assert.throws(() => tabManager.openTab(conB.id), /未绑定/);
+
+  // 即使 B 服务端有新待办，已解绑来源也不得再发通知
+  serverB.setState({
+    cards: [{ id: 202, state: 'open', title: '已解绑不应弹窗', text: '这条消息绝不能出现在 Mac 通知中心', project: 'secret-proj', createdAt: '2026-12-11T04:02:00Z' }],
+    nodeEvents: [],
+  });
+  await notifier.pollConsole(conB.id);
+  assert.equal(fake.notifications.length, 1, '已解绑来源必须立即停发通知');
+
+  // 解绑最后一台 A：强制回到首次绑定页门禁
+  await notifier.unbindAndCleanup(conA.id);
+  assert.equal(bindingStore.hasAnyBinding(), false);
+  assert.equal(tabManager.getUiMode(), 'bind-first');
+});
+
+test('五类多行长文通知：前台/后台/关窗常驻菜单栏三态送达、点击路由到对应控制台与事项、Cmd+Q 彻底退出停推与权限恢复', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const serverA = await startFakeConsoleServer({ name: '公司主力机' });
+  const serverB = await startFakeConsoleServer({ name: '家里 Mac Studio' });
+  t.after(async () => { await serverA.close(); await serverB.close(); });
+
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: conA } = await bindingStore.bindConsole({ bindCode: serverA.createBinding().qrPayload, deviceName: 'Mac', consoleName: '公司主力机' });
+  const { console: conB } = await bindingStore.bindConsole({ bindCode: serverB.createBinding().qrPayload, deviceName: 'Mac', consoleName: '家里 Mac Studio' });
+
+  const fake = createFakeElectron();
+  const desktopApp = createDesktopApp({
+    bindingStore,
+    electron: fake.electron,
+    pollIntervalMs: 0,
+  });
+  await desktopApp.start();
+  const win = desktopApp.mainWindow;
+  const tray = fake.getTray();
+  assert.ok(tray, '必须创建顶部菜单栏 Tray');
+  assert.equal(tray.icon.isTemplate, true, '菜单栏图标必须设为透明单色模板图');
+
+  await desktopApp.notifier.pollAll(); // 首轮种子
+
+  // 状态 1：前台（窗口可见且聚焦）→ 发出待我决策(todo) + 待我允许(permission-request)
+  assert.equal(desktopApp.getWindowLifecycleState(), 'foreground');
+  serverA.setState({
+    cards: [{
+      id: 312,
+      state: 'open',
+      title: '发布前是否开启灰度开关并携带 token=ghp_secret1234567890',
+      text: '已完成两套方案压测，方案 A 延迟更低但需同步迁移配置；方案 B 零迁移且可直接回滚。',
+      options: ['先开 10% 灰度（推荐）', '暂缓至明早发布'],
+      recommend: 0,
+      project: '/work/multiagent-autoloop',
+      createdAt: '2026-12-11T04:10:00Z',
+    }],
+    nodeEvents: [],
+  });
+  serverA.setSessions({
+    sessions: [{
+      id: 'sess-perm-1',
+      kind: 'design',
+      title: '结算页视觉方案',
+      cwd: '/work/multiagent-autoloop',
+      pendingPermissions: [{
+        id: 'perm-88',
+        toolKind: 'edit',
+        title: '写入设计基线文档',
+        reason: '需要把已确认的交互设计基线落盘到 docs/design 目录并登记验收清单。',
+      }],
+      messages: [],
+    }],
+  });
+  await desktopApp.notifier.pollAll();
+  assert.equal(fake.notifications.length, 2);
+  const todoNotif = fake.notifications.find(n => n.options.subtitle.includes('待办 #312'));
+  const permNotif = fake.notifications.find(n => n.options.title.includes('待您允许'));
+  assert.ok(todoNotif && permNotif);
+  assert.ok(todoNotif.options.body.length > 30, '待办通知必须是长文（突破 30 字上限）');
+  assert.equal(todoNotif.options.body.includes('ghp_secret1234567890'), false, '疑似凭据必须脱敏');
+  assert.match(todoNotif.options.body, /\[已隐藏\]/);
+  assert.ok(permNotif.options.body.length > 30);
+
+  // 状态 2：后台（窗口失焦）→ 发出会话新回复(session-reply) + 节点完成(node-done)
+  win.blur();
+  assert.equal(desktopApp.getWindowLifecycleState(), 'background');
+  serverB.setSessions({
+    sessions: [{
+      id: 'sess-reply-2',
+      kind: 'normal',
+      title: '本地脚本整理',
+      cwd: '/home/multiagent-autoloop',
+      messages: [{
+        role: 'agent',
+        at: '2026-12-11T04:11:00Z',
+        text: '已完成两套结算卡片对比，推荐方案 B（增大主按钮间距至 14px，显著降低移动端误触，并保留金额明细一屏可见），结果已整理完毕请查看。',
+      }],
+    }],
+  });
+  serverB.setState({
+    cards: [],
+    nodeEvents: [{
+      type: 'dag.node.advance',
+      outcome: 'done',
+      runId: 'dagrun-99',
+      nodeId: 'rich-notifications-dual',
+      advanceId: 'adv-1',
+      project: '/home/multiagent-autoloop',
+      title: '双端长文本通知升级完成',
+      summary: '已移除 30 字硬上限并启用 BigTextStyle 与 Mac 多行副标题通知。',
+      detail: { prUrl: 'https://github.com/example/repo/pull/846', commit: '4bc2d60', tests: '120/120 通过' },
+    }],
+  });
+  await desktopApp.notifier.pollAll();
+  assert.equal(fake.notifications.length, 4);
+  const replyNotif = fake.notifications.find(n => n.options.title.includes('新回复'));
+  const nodeNotif = fake.notifications.find(n => n.options.title.includes('节点已完成'));
+  assert.ok(replyNotif && nodeNotif);
+  assert.match(replyNotif.options.subtitle, /家里 Mac Studio/);
+  assert.ok(replyNotif.options.body.length > 30);
+  assert.ok(nodeNotif.options.body.includes('4bc2d60'));
+
+  // 状态 3：关闭窗口 → 自动隐藏并常驻菜单栏（不退出），发出整链完成(chain-done)
+  const destroyedOnClose = win.close();
+  assert.equal(destroyedOnClose, false, '点窗口关闭按钮应隐藏到菜单栏，不得销毁退出');
+  assert.equal(win.isVisible(), false);
+  assert.equal(desktopApp.getWindowLifecycleState(), 'window-closed');
+
+  serverA.setState({
+    cards: [],
+    nodeEvents: [{
+      type: 'dag.chain.complete',
+      runId: 'dagrun-99',
+      planId: '2026-12-10-macos-plugin-rich-notify-challenge',
+      planName: 'Mac 客户端与长文通知迭代',
+      project: '/work/multiagent-autoloop',
+      completedAt: '2026-12-11T04:12:00Z',
+      summary: '全部 6 个业务节点与整合审阅均已交付通过。',
+      nodes: [{ nodeId: 'macos-desktop-client', prUrl: 'https://github.com/example/repo/pull/847', tests: 'pass' }],
+    }],
+  });
+  await desktopApp.notifier.pollConsole(conA.id);
+  assert.equal(fake.notifications.length, 5, '关窗常驻菜单栏期间仍应送达第 5 类整链完成通知');
+  const chainNotif = fake.notifications[4];
+  assert.match(chainNotif.options.title, /整条链已完成/);
+  assert.ok(chainNotif.options.body.length > 30);
+
+  // 点击通知：从关窗态唤醒主窗口、切到对应控制台标签并向页面派发定位事件
+  replyNotif.click();
+  assert.equal(win.isVisible(), true, '点击通知必须唤醒已隐藏的窗口');
+  assert.equal(desktopApp.tabManager.getActiveConsoleId(), conB.id, '点击家里台通知必须切到家里台标签');
+  const tabBView = desktopApp.tabManager.getTab(conB.id).view;
+  assert.ok(
+    tabBView.executedScripts.some(code => code.includes('nomoto:notification-click') && code.includes('sess-reply-2')),
+    '点击会话回复通知必须把 sessionId 路由进对应控制台标签',
+  );
+
+  // 点击公司台待办通知：切回公司台并派发 cardId=312
+  todoNotif.click();
+  assert.equal(desktopApp.tabManager.getActiveConsoleId(), conA.id);
+  const tabAView = desktopApp.tabManager.getTab(conA.id).view;
+  assert.ok(
+    tabAView.executedScripts.some(code => code.includes('nomoto:notification-click') && code.includes('312')),
+    '点击待办通知必须把 cardId 路由进公司台标签',
+  );
+
+  // 权限关闭可恢复提示与跳转系统设置
+  desktopApp.notifier.setNotificationPermission('denied');
+  assert.equal(desktopApp.getStateSnapshot().notificationPermission, 'denied');
+  await desktopApp.openNotificationSettings();
+  assert.ok(fake.openedExternalUrls.some(u => u.startsWith('x-apple.systempreferences:com.apple.Notifications-Settings')));
+
+  // 彻底退出（Cmd+Q）：停止后台监听、不再弹窗
+  desktopApp.notifier.setNotificationPermission('granted');
+  desktopApp.quit();
+  assert.equal(desktopApp.isQuitting(), true);
+  assert.equal(tray.destroyed, true);
+  serverA.setState({
+    cards: [{ id: 999, state: 'open', title: '退出后不应弹窗', text: 'Cmd+Q 后绝对禁止再弹窗', project: 'demo', createdAt: '2026-12-11T04:15:00Z' }],
+    nodeEvents: [],
+  });
+  await desktopApp.notifier.pollAll();
+  assert.equal(fake.notifications.length, 5, 'Cmd+Q 彻底退出后不得再发送任何通知');
+});
+
+test('Preload 信任边界与 Shell 控制器：控制台页拿不到壳管理能力与设备令牌', () => {
+  const invoked = [];
+  const ipcRenderer = {
+    invoke: async (ch, arg) => { invoked.push({ ch, arg }); return { ok: true }; },
+    on: () => {},
+    removeListener: () => {},
+  };
+
+  // 控制台 WebContentsView 仅暴露 nomotoDesktop（无绑定/无令牌/无跨台控制）
+  const consoleApi = createPreloadApi({ ipcRenderer, isShell: false });
+  assert.equal(consoleApi.nomotoShell, undefined);
+  assert.equal(typeof consoleApi.nomotoDesktop.getNotificationPermission, 'function');
+  assert.equal(typeof consoleApi.nomotoDesktop.openNotificationSettings, 'function');
+  assert.equal(consoleApi.nomotoDesktop.getDeviceToken, undefined);
+
+  // 桌面壳自身暴露 nomotoShell，同样不暴露明文设备令牌
+  const shellApi = createPreloadApi({ ipcRenderer, isShell: true });
+  assert.equal(typeof shellApi.nomotoShell.bindConsole, 'function');
+  assert.equal(typeof shellApi.nomotoShell.openTab, 'function');
+  assert.equal(typeof shellApi.nomotoShell.closeTab, 'function');
+  assert.equal(typeof shellApi.nomotoShell.unbindConsole, 'function');
+  assert.equal(shellApi.nomotoShell.getDeviceToken, undefined);
+
+  // Preload 信任边界与 Shell 控制器：控制台页拿不到壳管理能力与设备令牌
+  const controller = createShellController({ api: shellApi.nomotoShell });
+  assert.equal(typeof controller.submitBind, 'function');
+});
+
+test('安全边界补充：safeStorage 不可用 fail-closed、服务端撤销(401)自动清理且已解绑通知点击不得打开受限历史', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const serverA = await startFakeConsoleServer({ name: '公司主力机' });
+  const serverB = await startFakeConsoleServer({ name: '家里 Mac Studio' });
+  t.after(async () => { await serverA.close(); await serverB.close(); });
+
+  // 1) safeStorage 不可用时 fail-closed，绝不明文落盘令牌
+  const brokenStore = createBindingStore({ dir: path.join(dir, 'no-keychain'), safeStorage: createFakeSafeStorage({ available: false }) });
+  await brokenStore.load();
+  await assert.rejects(
+    () => brokenStore.bindConsole({ bindCode: serverA.createBinding().qrPayload, deviceName: 'Mac' }),
+    /钥匙串/,
+  );
+  assert.equal(existsSync(path.join(dir, 'no-keychain', 'tokens.enc.json')), false);
+
+  // 2) 服务端主动撤销 B（401）后：自动清理 B 的令牌/分区/标签，A 不受影响；点击 B 的旧通知不得打开 B 标签
+  const store = createBindingStore({ dir: path.join(dir, 'live'), safeStorage: createFakeSafeStorage() });
+  await store.load();
+  const { console: conA } = await store.bindConsole({ bindCode: serverA.createBinding().qrPayload, deviceName: 'Mac', consoleName: '公司主力机' });
+  const { console: conB } = await store.bindConsole({ bindCode: serverB.createBinding().qrPayload, deviceName: 'Mac', consoleName: '家里 Mac Studio' });
+
+  const fake = createFakeElectron();
+  const desktopApp = createDesktopApp({ bindingStore: store, electron: fake.electron, pollIntervalMs: 0 });
+  await desktopApp.start();
+  desktopApp.tabManager.openTab(conB.id);
+  await desktopApp.notifier.pollAll();
+
+  // 先让 B 发出一条通知
+  serverB.setState({
+    cards: [{ id: 501, state: 'open', title: '解绑前的敏感待办', text: '仅授权设备可见的业务背景详情。', project: 'priv', createdAt: '2026-12-11T04:20:00Z' }],
+    nodeEvents: [],
+  });
+  await desktopApp.notifier.pollConsole(conB.id);
+  assert.equal(fake.notifications.length, 1);
+  const staleNotifB = fake.notifications[0];
+
+  // 控制台 B 网页后台撤销该 Mac 设备授权
+  const devB = serverB.deviceAuth.listDevices()[0];
+  serverB.deviceAuth.revokeDevice(devB.id, { type: 'admin' });
+  await desktopApp.notifier.pollConsole(conB.id);
+
+  assert.equal(store.isBound(conB.id), false, '服务端 401 后必须自动清除本机 B 绑定');
+  assert.equal(desktopApp.tabManager.getTab(conB.id), null, '服务端 401 后必须关闭 B 标签');
+  assert.equal(store.isBound(conA.id), true, 'B 被撤销绝不能影响 A');
+
+  // 点击已撤销来源的旧通知：绝不可重新打开 B 标签或访问受限历史
+  staleNotifB.click();
+  assert.equal(desktopApp.tabManager.getTab(conB.id), null, '已解绑来源点击旧通知不得打开受限历史');
+  assert.notEqual(desktopApp.tabManager.getActiveConsoleId(), conB.id);
+
+  // 3) 跨站 will-navigate 拦截：A 标签页试图跳转到 B 或外部地址必须被阻止
+  const tabA = desktopApp.tabManager.openTab(conA.id);
+  let preventedCross = false;
+  tabA.view.webContents.emit('will-navigate', { preventDefault: () => { preventedCross = true; } }, `${serverB.origin}/#cards`);
+  assert.equal(preventedCross, true, '控制台视图不得跨 origin 导航到其他控制台');
+});
+
+test('设计基线主 verifier 对 mac-binding-and-dmg 与 mac-console-tabs 实现核对全绿', async t => {
+  const evidenceDir = makeTempDir('nomoto-design-verify-');
+  t.after(() => rmSync(evidenceDir, { recursive: true, force: true }));
+  const { manifest } = loadDesignManifest({
+    projectRoot: repoRoot,
+    manifestPath: 'docs/design/2026-12-10-macos-plugin-notify/design-manifest.json',
+  });
+  const { verify } = await import(pathToFileURL(path.join(repoRoot, manifest.verifierPath)).href);
+  const result = await verify({
+    contract: { surfaceIds: ['mac-binding-and-dmg', 'mac-console-tabs'] },
+    designBaseline: { manifest },
+    evidenceDir,
+    worktree: repoRoot,
+    mode: 'implementation',
+    commit: 'test',
+    approvedSamples: [],
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.checks.filter(c => !c.ok), null, 2));
+});

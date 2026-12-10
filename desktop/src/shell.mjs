@@ -1,0 +1,496 @@
+// NoMoTo Mac 桌面壳前端交互（零 innerHTML，全程 createElement + textContent）：
+// - 首次未绑定门禁页（粘贴绑定码、选择/拖入二维码截图识别、摄像头扫码、设备名、备用地址）
+// - 类浏览器多控制台保活标签栏、单台断线隔离重试条、权限关闭恢复提示条与多台绑定管理页
+
+const BIND_SCHEME_RE = /^autoloop:\/\/bind\?token=([0-9a-f]{64})$/;
+const BIND_BARE_RE = /^([0-9a-f]{64})$/;
+
+export function isValidBindCodeText(raw) {
+  if (typeof raw !== 'string') return false;
+  const value = raw.trim();
+  if (BIND_SCHEME_RE.test(value) || BIND_BARE_RE.test(value)) return true;
+  try {
+    const url = new URL(value);
+    const hashMatch = /^#bind=([0-9a-f]{64})$/.exec(url.hash);
+    return Boolean(hashMatch && !url.username && !url.password && value === `${url.origin}/mobile/${url.hash}`);
+  } catch {
+    return false;
+  }
+}
+
+// 从一张截图或相机帧识别出的全部二维码文本中提取唯一合法的 NoMoTo 绑定码；多码歧义直接拒绝。
+export function decodeQrFromTextList(rawTexts = []) {
+  const list = Array.isArray(rawTexts) ? rawTexts.filter(item => typeof item === 'string' && item.trim()) : [];
+  if (!list.length) return { ok: false, error: 'NO_QR', message: '未在图片中识别到二维码，请换一张清晰截图或手工粘贴绑定码' };
+  const valid = new Set();
+  for (const item of list) {
+    const trimmed = item.trim();
+    if (isValidBindCodeText(trimmed)) valid.add(trimmed);
+  }
+  if (valid.size === 0) return { ok: false, error: 'INVALID_BIND', message: '识别到的二维码不是有效的 NoMoTo 绑定码' };
+  if (valid.size > 1) return { ok: false, error: 'AMBIGUOUS', message: '图片中包含多个绑定二维码，请只保留单个目标控制台的二维码截图' };
+  return { ok: true, bindCode: [...valid][0] };
+}
+
+async function detectQrTextsFromBitmap(source) {
+  if (typeof globalThis.BarcodeDetector === 'function') {
+    const detector = new globalThis.BarcodeDetector({ formats: ['qr_code'] });
+    const barcodes = await detector.detect(source);
+    return (Array.isArray(barcodes) ? barcodes : []).map(item => String(item?.rawValue || '')).filter(Boolean);
+  }
+  throw new Error('BARCODE_UNSUPPORTED');
+}
+
+export function createShellController({
+  api,
+  decodeBitmap = detectQrTextsFromBitmap,
+} = {}) {
+  if (!api) throw new TypeError('createShellController 需要 nomotoShell API');
+
+  return {
+    async submitBind({ bindCode, fallbackOrigin = '', deviceName = '', consoleName = '' } = {}) {
+      const code = String(bindCode || '').trim();
+      if (!code) throw new Error('请先粘贴绑定码或识别二维码');
+      if (!isValidBindCodeText(code)) throw new Error('绑定码格式无效，请在目标控制台网页端重新生成');
+      return api.bindConsole({
+        bindCode: code,
+        fallbackOrigin: String(fallbackOrigin || '').trim(),
+        deviceName: String(deviceName || '').trim(),
+        consoleName: String(consoleName || '').trim(),
+      });
+    },
+
+    async decodeQrBlob(blob) {
+      if (!blob) return { ok: false, message: '未读取到图片文件' };
+      if (blob.size > 24 * 1024 * 1024) {
+        return { ok: false, message: '图片体积超过 24MB，请选择单张二维码截图' };
+      }
+      let bitmap = null;
+      try {
+        bitmap = await createImageBitmap(blob);
+        const texts = await decodeBitmap(bitmap);
+        return decodeQrFromTextList(texts);
+      } catch (error) {
+        if (error?.message === 'BARCODE_UNSUPPORTED') {
+          return { ok: false, message: '当前系统不支持本地图片扫码，请直接粘贴绑定码' };
+        }
+        return { ok: false, message: '二维码图片识别失败，请重试或手工粘贴绑定码' };
+      } finally {
+        bitmap?.close?.();
+      }
+    },
+
+    async pickAndDecodeQrImage() {
+      const picked = await api.pickQrImage();
+      if (!picked || picked.cancelled) return { cancelled: true };
+      if (picked.error === 'IMAGE_TOO_LARGE') {
+        return { ok: false, message: '图片体积超过 24MB，请选择单张二维码截图' };
+      }
+      if (!picked.base64) return { ok: false, message: '读取图片失败，请重试或手工粘贴绑定码' };
+      const bin = atob(picked.base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: picked.mimeType || 'image/png' });
+      return this.decodeQrBlob(blob);
+    },
+
+    openTab: consoleId => api.openTab(consoleId),
+    switchTab: consoleId => api.switchTab(consoleId),
+    closeTab: consoleId => api.closeTab(consoleId),
+    unbindConsole: consoleId => api.unbindConsole(consoleId),
+    reconnectTab: consoleId => api.reconnectTab(consoleId),
+    showManageView: () => api.showManageView(),
+    openNotificationSettings: () => api.openNotificationSettings(),
+    setLaunchAtLogin: enabled => api.setLaunchAtLogin(enabled),
+    quitApp: () => api.quitApp(),
+  };
+}
+
+function mountShellUi() {
+  const api = window.nomotoShell;
+  if (!api) return;
+  const controller = createShellController({ api });
+
+  const $ = id => document.getElementById(id);
+  const els = {
+    tabbar: $('tabbar'),
+    tabbarLogo: $('tabbar-logo'),
+    tabsList: $('tabs-list'),
+    btnGoBind: $('btn-go-bind'),
+    notifyBanner: $('notify-perm-banner'),
+    btnOpenNotifySettings: $('btn-open-notify-settings'),
+    offlineBanner: $('offline-banner'),
+    offlineBannerText: $('offline-banner-text'),
+    btnRetryTab: $('btn-retry-tab'),
+    stage: $('shell-stage'),
+    viewFirst: $('view-bind-first'),
+    firstLogo: $('first-bind-logo'),
+    firstForm: $('first-bind-form'),
+    firstDeviceName: $('first-device-name'),
+    firstBindCode: $('first-bind-code'),
+    firstOrigin: $('first-fallback-origin'),
+    firstConsoleName: $('first-console-name'),
+    firstPickQr: $('first-pick-qr'),
+    firstScanQr: $('first-scan-qr'),
+    firstSubmit: $('first-bind-submit'),
+    firstScanBox: $('first-scan-box'),
+    firstScanVideo: $('first-scan-video'),
+    firstScanStatus: $('first-scan-status'),
+    firstScanCancel: $('first-scan-cancel'),
+    firstStatus: $('first-bind-status'),
+    viewMulti: $('view-bind-multi'),
+    multiHeading: $('multi-console-heading'),
+    consoleList: $('console-list'),
+    multiForm: $('multi-bind-form'),
+    multiDeviceName: $('multi-device-name'),
+    multiBindCode: $('multi-bind-code'),
+    multiOrigin: $('multi-fallback-origin'),
+    multiConsoleName: $('multi-console-name'),
+    multiPickQr: $('multi-pick-qr'),
+    multiScanQr: $('multi-scan-qr'),
+    multiSubmit: $('multi-bind-submit'),
+    multiScanBox: $('multi-scan-box'),
+    multiScanVideo: $('multi-scan-video'),
+    multiScanStatus: $('multi-scan-status'),
+    multiScanCancel: $('multi-scan-cancel'),
+    multiStatus: $('multi-bind-status'),
+    trayLogo: $('tray-preview-logo'),
+    chkLaunchLogin: $('chk-launch-login'),
+    btnQuitApp: $('btn-quit-app'),
+  };
+
+  let currentState = null;
+  let activeScanStop = null;
+
+  function setStatus(el, text, isError = false) {
+    el.textContent = text || '';
+    el.classList.toggle('error', Boolean(isError));
+  }
+
+  function stopCameraScan() {
+    if (typeof activeScanStop === 'function') {
+      const fn = activeScanStop;
+      activeScanStop = null;
+      fn();
+    }
+  }
+
+  async function startCameraScan({ box, video, statusEl, inputEl, onRecognized }) {
+    stopCameraScan();
+    if (!navigator.mediaDevices?.getUserMedia || typeof globalThis.BarcodeDetector !== 'function') {
+      setStatus(statusEl, '当前环境不支持摄像头扫码，请改用截图识别或直接粘贴绑定码', true);
+      return;
+    }
+    box.hidden = false;
+    statusEl.textContent = '正在打开摄像头…';
+    let stream = null;
+    let timer = null;
+    let stopped = false;
+
+    const cleanup = () => {
+      if (stopped) return;
+      stopped = true;
+      if (timer) { clearInterval(timer); timer = null; }
+      if (stream) {
+        for (const track of stream.getTracks()) track.stop();
+        stream = null;
+      }
+      video.srcObject = null;
+      box.hidden = true;
+    };
+    activeScanStop = cleanup;
+
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+      if (stopped) { for (const t of stream.getTracks()) t.stop(); return; }
+      video.srcObject = stream;
+      await video.play();
+      statusEl.textContent = '请将目标控制台的绑定二维码对准摄像头…';
+      const detector = new globalThis.BarcodeDetector({ formats: ['qr_code'] });
+      timer = setInterval(async () => {
+        if (stopped || !video.videoWidth) return;
+        try {
+          const codes = await detector.detect(video);
+          const texts = (Array.isArray(codes) ? codes : []).map(c => String(c?.rawValue || '')).filter(Boolean);
+          if (!texts.length) return;
+          const decoded = decodeQrFromTextList(texts);
+          if (decoded.ok) {
+            cleanup();
+            inputEl.value = decoded.bindCode;
+            onRecognized(decoded.bindCode);
+          } else if (decoded.error === 'INVALID_BIND' || decoded.error === 'AMBIGUOUS') {
+            statusEl.textContent = decoded.message;
+          }
+        } catch { /* 单帧识别失败继续下一帧 */ }
+      }, 220);
+    } catch {
+      cleanup();
+      setStatus(statusEl, '无法访问摄像头，请在系统设置开启相机权限，或改用截图识别/粘贴绑定码', true);
+    }
+  }
+
+  function renderTabs(state) {
+    els.tabsList.textContent = '';
+    for (const tab of state.tabs || []) {
+      const tabEl = document.createElement('div');
+      tabEl.className = `ctab${tab.active ? ' active' : ''}`;
+      tabEl.setAttribute('role', 'tab');
+      tabEl.setAttribute('aria-selected', String(Boolean(tab.active)));
+      tabEl.dataset.console = tab.consoleId;
+
+      const dot = document.createElement('span');
+      dot.className = `dot ${tab.status === 'offline' ? 'err' : 'ok'}`;
+      tabEl.appendChild(dot);
+
+      const label = document.createElement('span');
+      label.textContent = tab.status === 'offline' ? `${tab.name}（离线）` : tab.name;
+      tabEl.appendChild(label);
+
+      if (tab.unreadCount > 0) {
+        const cnt = document.createElement('span');
+        cnt.className = 'cnt';
+        cnt.textContent = String(tab.unreadCount);
+        tabEl.appendChild(cnt);
+      }
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'x';
+      closeBtn.title = '关闭标签（保留绑定）';
+      closeBtn.textContent = '×';
+      closeBtn.addEventListener('click', event => {
+        event.stopPropagation();
+        void controller.closeTab(tab.consoleId);
+      });
+      tabEl.appendChild(closeBtn);
+
+      tabEl.addEventListener('click', () => {
+        void controller.switchTab(tab.consoleId);
+      });
+      els.tabsList.appendChild(tabEl);
+    }
+  }
+
+  function renderConsoleList(state) {
+    const consoles = state.consoles || [];
+    els.multiHeading.textContent = `已绑定控制台（${consoles.length} 台）`;
+    els.consoleList.textContent = '';
+
+    for (const item of consoles) {
+      const row = document.createElement('div');
+      row.className = 'p-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'p-meta';
+
+      const titleLine = document.createElement('div');
+      titleLine.className = 'p-title-line';
+
+      const dot = document.createElement('span');
+      dot.className = `dot ${item.status === 'offline' ? 'err' : item.tabOpen ? 'ok' : 'warn'}`;
+      titleLine.appendChild(dot);
+
+      const strong = document.createElement('strong');
+      strong.textContent = item.name;
+      titleLine.appendChild(strong);
+
+      const badge = document.createElement('span');
+      badge.className = `badge ${item.status === 'offline' ? 'err' : item.tabOpen ? 'ok' : 'muted'}`;
+      badge.textContent = item.status === 'offline' ? '离线' : (item.tabOpen ? '已开标签' : '未开标签');
+      titleLine.appendChild(badge);
+      meta.appendChild(titleLine);
+
+      const sub = document.createElement('div');
+      sub.className = 'p-sub';
+      sub.textContent = `${item.origin}${item.unreadCount > 0 ? ` · ${item.unreadCount} 项待处理` : ''}`;
+      meta.appendChild(sub);
+
+      const actions = document.createElement('div');
+      actions.className = 'p-actions';
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = item.tabOpen ? 'btn-sm' : 'btn-sm primary';
+      openBtn.textContent = item.tabOpen ? '切到标签' : '新标签打开';
+      openBtn.addEventListener('click', () => {
+        void controller.openTab(item.id);
+      });
+      actions.appendChild(openBtn);
+
+      const unbindBtn = document.createElement('button');
+      unbindBtn.type = 'button';
+      unbindBtn.className = 'btn-sm danger-text';
+      unbindBtn.textContent = '解绑';
+      unbindBtn.addEventListener('click', () => {
+        void controller.unbindConsole(item.id);
+      });
+      actions.appendChild(unbindBtn);
+
+      row.appendChild(meta);
+      row.appendChild(actions);
+      els.consoleList.appendChild(row);
+    }
+  }
+
+  function render(state) {
+    if (!state) return;
+    currentState = state;
+
+    if (state.icons?.app) {
+      els.tabbarLogo.src = state.icons.app;
+      els.firstLogo.src = state.icons.app;
+    }
+    if (state.icons?.tray) {
+      els.trayLogo.src = state.icons.tray;
+    }
+
+    const defaultDev = state.settings?.defaultDeviceName || '我的 MacBook Pro';
+    if (!els.firstDeviceName.value) els.firstDeviceName.value = defaultDev;
+    if (!els.multiDeviceName.value) els.multiDeviceName.value = defaultDev;
+    els.chkLaunchLogin.checked = Boolean(state.settings?.launchAtLogin);
+
+    const hasBindings = (state.consoles || []).length > 0;
+    els.btnGoBind.hidden = !hasBindings;
+    renderTabs(state);
+
+    els.notifyBanner.hidden = state.notificationPermission !== 'denied';
+
+    const activeTab = (state.tabs || []).find(t => t.active) || null;
+    const showOffline = state.uiMode === 'tabs' && activeTab && activeTab.status === 'offline';
+    els.offlineBanner.hidden = !showOffline;
+    if (showOffline) {
+      els.offlineBannerText.textContent = `无法连接「${activeTab.name}」：${activeTab.lastError || '网络超时，正在自动重连'}。其他标签页不受影响。`;
+    }
+
+    els.viewFirst.hidden = state.uiMode !== 'bind-first';
+    els.viewMulti.hidden = state.uiMode !== 'manage';
+    els.stage.hidden = state.uiMode === 'tabs';
+    if (state.uiMode === 'manage') renderConsoleList(state);
+    if (state.uiMode === 'tabs') stopCameraScan();
+  }
+
+  function wireBindForm({ form, deviceInput, codeInput, originInput, nameInput, pickBtn, scanBtn, submitBtn, scanBox, scanVideo, scanStatus, scanCancel, statusEl }) {
+    const doSubmit = async () => {
+      submitBtn.disabled = true;
+      setStatus(statusEl, '正在绑定控制台…');
+      try {
+        await controller.submitBind({
+          bindCode: codeInput.value,
+          fallbackOrigin: originInput.value,
+          deviceName: deviceInput.value,
+          consoleName: nameInput.value,
+        });
+        codeInput.value = '';
+        originInput.value = '';
+        nameInput.value = '';
+        setStatus(statusEl, '绑定成功，已在新标签打开控制台');
+      } catch (error) {
+        setStatus(statusEl, error?.message || '绑定失败，请检查绑定码是否有效', true);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    };
+
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      void doSubmit();
+    });
+
+    // 支持直接拖入二维码截图文件识别并绑定
+    form.addEventListener('dragover', event => { event.preventDefault(); });
+    form.addEventListener('drop', async event => {
+      event.preventDefault();
+      const file = event.dataTransfer?.files?.[0];
+      if (!file || !String(file.type || '').startsWith('image/')) return;
+      setStatus(statusEl, '正在识别拖入的二维码图片…');
+      const res = await controller.decodeQrBlob(file);
+      if (res?.ok && res.bindCode) {
+        codeInput.value = res.bindCode;
+        setStatus(statusEl, '已识别绑定二维码，正在绑定…');
+        await doSubmit();
+      } else {
+        setStatus(statusEl, res?.message || '二维码识别失败，请手工粘贴绑定码', true);
+      }
+    });
+
+    pickBtn.addEventListener('click', async () => {
+      setStatus(statusEl, '正在识别二维码图片…');
+      const res = await controller.pickAndDecodeQrImage();
+      if (res?.cancelled) { setStatus(statusEl, ''); return; }
+      if (res?.ok && res.bindCode) {
+        codeInput.value = res.bindCode;
+        setStatus(statusEl, '已识别绑定二维码，正在绑定…');
+        await doSubmit();
+      } else {
+        setStatus(statusEl, res?.message || '二维码识别失败，请手工粘贴绑定码', true);
+      }
+    });
+
+    scanBtn.addEventListener('click', () => {
+      void startCameraScan({
+        box: scanBox,
+        video: scanVideo,
+        statusEl: scanStatus,
+        inputEl: codeInput,
+        onRecognized: () => {
+          setStatus(statusEl, '摄像头已识别二维码，正在绑定…');
+          void doSubmit();
+        },
+      });
+    });
+
+    scanCancel.addEventListener('click', () => {
+      stopCameraScan();
+      setStatus(statusEl, '已取消扫码');
+    });
+  }
+
+  wireBindForm({
+    form: els.firstForm,
+    deviceInput: els.firstDeviceName,
+    codeInput: els.firstBindCode,
+    originInput: els.firstOrigin,
+    nameInput: els.firstConsoleName,
+    pickBtn: els.firstPickQr,
+    scanBtn: els.firstScanQr,
+    submitBtn: els.firstSubmit,
+    scanBox: els.firstScanBox,
+    scanVideo: els.firstScanVideo,
+    scanStatus: els.firstScanStatus,
+    scanCancel: els.firstScanCancel,
+    statusEl: els.firstStatus,
+  });
+
+  wireBindForm({
+    form: els.multiForm,
+    deviceInput: els.multiDeviceName,
+    codeInput: els.multiBindCode,
+    originInput: els.multiOrigin,
+    nameInput: els.multiConsoleName,
+    pickBtn: els.multiPickQr,
+    scanBtn: els.multiScanQr,
+    submitBtn: els.multiSubmit,
+    scanBox: els.multiScanBox,
+    scanVideo: els.multiScanVideo,
+    scanStatus: els.multiScanStatus,
+    scanCancel: els.multiScanCancel,
+    statusEl: els.multiStatus,
+  });
+
+  els.btnGoBind.addEventListener('click', () => { void controller.showManageView(); });
+  els.btnOpenNotifySettings.addEventListener('click', () => { void controller.openNotificationSettings(); });
+  els.btnRetryTab.addEventListener('click', () => {
+    if (currentState?.activeConsoleId) void controller.reconnectTab(currentState.activeConsoleId);
+  });
+  els.chkLaunchLogin.addEventListener('change', () => {
+    void controller.setLaunchAtLogin(els.chkLaunchLogin.checked);
+  });
+  els.btnQuitApp.addEventListener('click', () => { void controller.quitApp(); });
+
+  api.onStateChange(render);
+  void api.getState().then(render);
+}
+
+if (typeof document !== 'undefined' && typeof window !== 'undefined' && window.nomotoShell) {
+  mountShellUi();
+}
