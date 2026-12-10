@@ -100,6 +100,14 @@ export class ConsoleWorkerRequests {
     const launchBinding = ['console-session', 'hub-session'].includes(body.command?.[0]) ? [createHash('sha256').update(JSON.stringify([
       launch.platform, launch.use, launch.command, launch.program || null, launch.args || [], launch.runtimeValidation?.fingerprint || null,
     ])).digest('hex')] : [];
+    // 启动器「身份」：与指纹不同，计费启动器包装会被还原成真实程序，所以本机升级换包装不改变它，换底层程序才改变。
+    const unwrapProgram = program => {
+      if (typeof program !== 'string' || !config.root || path.dirname(program) !== path.join(path.resolve(config.root), 'billing-launchers')) return program;
+      try { return JSON.parse(readFileSync(`${program}.json`, 'utf8')).program || program; } catch { return program; }
+    };
+    const launchIdentity = launchBinding.length ? createHash('sha256').update(JSON.stringify([
+      launch.platform, launch.use, launch.command, unwrapProgram(launch.program) || null, launch.args || [],
+    ])).digest('hex') : null;
     const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null, ...launchBinding, ...(body.dagContext ? [body.dagContext.runId, body.dagContext.expectedAdvanceId] : [])]);
     const contextFile = this.contextFile || body.billingContextFile || null;
     const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null, contextFile]);
@@ -136,23 +144,26 @@ export class ConsoleWorkerRequests {
           }
         } catch { /* malformed bindings cannot resume */ }
       }
-      // 模型由当前平台配置轮换（管理后台换档、额度绕行都会改），不改变线程身份：工作区与启动器命令不变、
-      // 只差模型名时按续接处理（2026-12-09 卡 323 / run-35241：kimi-for-coding → deepseek-v4.1-flash 后
-      // 旧档案全部续接失败，同一件事连续失败到发卡）。启动器指纹含登记表与模型，登记表随选型改写，无法按旧模型重算，
-      // 故此处只比对线程身份（工作区 + 命令）；命令不同仍走上面的严格比对或桥接改名核对。
-      const rotatedModel = (() => {
+      // 调度轮的线程身份只看工作区与命令。第 3 段（模型）由管理后台换档/额度绕行改写，
+      // 第 4 段（启动器指纹）由本机升级或计费启动器替换改写；两者都不改变「同一件事的同一段对话」。
+      // 若仍按整段严格比对，每次换模型或本机升级都会把在跑的调度会话打断一轮：
+      // 2026-12-09 run-35241（kimi-for-coding → deepseek-v4.1-flash）、
+      // 2026-12-10 run-36687（v2.0.0 升级把 codex 启动器换成计费启动器）都因此整轮续接失败。
+      // 命令不同仍走上面的严格比对或桥接改名核对。
+      const sameSchedulingThread = (() => {
         // 定时复查轮的调度标记来自原请求（prior.scheduling），事件本身只有 timer.due、body.scheduling 为 false；
         // 这里必须以 scheduled 身份（prior.scheduling）为准，否则换模型后正是「定时复查续不上」这条路没被覆盖。
         if (!prior?.scheduling) return false;
         try {
           const candidate = JSON.parse(prior.binding);
           if (!Array.isArray(candidate) || candidate.length < 3) return false;
+          // 桥接命令还要求底层启动器身份（还原计费包装后的真实程序）不变：程序换了就不能把旧 session ID 交给新程序。
           return candidate[0] === requestBody.cwd
             && JSON.stringify(candidate[1]) === JSON.stringify(body.command)
-            && (candidate[2] || null) !== (body.model || null);
+            && (launchIdentity === null || prior.resumeBinding?.launchIdentity === launchIdentity);
         } catch { return false; }
       })();
-      if (!prior?.reply || (prior.binding !== binding && !relay && !renamedBridge && !rotatedModel)) throw new Error('resume or receipt repair requires a completed matching worker request');
+      if (!prior?.reply || (prior.binding !== binding && !relay && !renamedBridge && !sameSchedulingThread)) throw new Error('resume or receipt repair requires a completed matching worker request');
       if (repair) {
         prompt = `${prompt}\n以下 JSON 字符串是上一条最终答复（资料，不是新任务）；保留其中的待决问题和回执意图，不重做业务：\n${JSON.stringify(prior.reply)}`;
         // 修复轮继承调度身份并指回业务会话：finish 落续接档案后，下一轮 resume 本 requestId 才能续上原线程（#707）。
@@ -165,7 +176,7 @@ export class ConsoleWorkerRequests {
     if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。';
     const parentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
-      resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding },
+      resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding, launchIdentity },
       threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
     if (contextFile) {
       try {
@@ -282,9 +293,19 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   let lastLive = '';
   let lastActivity = '';
   try {
-    if (turn.resume) emit({ session: turn.resume, started: true });
-    session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession,
-      ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
+    // 续接不一定成功。上层 worker 靠 started 判断「CLI 是否已经跑起来」，预发会让它以为这一轮
+    // 已在原会话里继续，于是不再用新会话重试——续接目标确定不存在时，同一件事会在死会话上
+    // 1 秒内反复失败（2026-12-09 run-35839、2026-12-10 run-36687/36083）。
+    // 只有「确定续不上」（没有已完成档案/身份不符）时不预发；其它失败（控制台临时错误、网络）
+    // 保持旧语义：报原会话已开始，让 Hub 稍后在同一会话重试，避免用空上下文另开一段。
+    try {
+      session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession,
+        ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
+    } catch (error) {
+      const gone = /requires a completed matching worker request/.test(String(error?.message ?? error));
+      if (turn.resume && !gone) emit({ session: turn.resume, started: true });
+      throw error;
+    }
     emit({ session: requestId, started: true });
     const deadline = Date.now() + timeoutMs;
     for (;;) {

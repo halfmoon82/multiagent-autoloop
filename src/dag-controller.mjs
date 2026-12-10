@@ -649,6 +649,15 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
             if (!redo.ok) return blockForArtifacts(root, st, id, redo.problems);
             n.state = 'review'; n.todo = { kind: 'review' }; return;
           }
+          // 只读整合审阅节点：复核通过且零改动是正常收口，不是实现失败。它是链上最后一道独立复核，
+          // 没有 PR、也不再派第二道审阅；直接验收（2026-12-09 dagrun-mxfvl2jd：复核通过但工作区与 main 零差异，
+          // 被按 nothing-to-publish 无限重派）。
+          const spec = root.nodes.find(x => x.id === id);
+          if (spec?.integration_review || id === 'integration-review') {
+            n.state = 'accepted'; n.lastError = null;
+            await releaseNodeSlot(root, st, id);
+            return;
+          }
           return failure(root, st, id, run, 'nothing-to-publish');
         }
         throw error;

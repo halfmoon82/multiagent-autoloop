@@ -45,3 +45,20 @@ test('未声明 producesPr：dev done 无提交仍按 nothing-to-publish 失败�
   assert.equal(commitPrCalls(s), 1);
   assert.notEqual(s.ctl.snapshot().nodes.n1.state, 'review');
 });
+
+test('integration_review：复核通过但零改动（无提交可发布）→ 直接验收，不按失败重派', async () => {
+  // 2026-12-09 dagrun-mxfvl2jd：只读整合审阅通过、没有代码改动，controller 仍去开 PR，
+  // 报 No commits between main and branch 并被按 nothing-to-publish 无限重派。
+  const s = setup([{ ...mkNode('integration-review'), integration_review: true }]); nothing(s);
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('integration-review', 'dev', 'done', { detail: { tests: '四项复核通过，未改代码' } });
+  const n = (await s.ctl.tick()).nodes['integration-review'];
+  assert.equal(n.state, 'accepted');
+  assert.equal(n.slot, null);
+  assert.ok(!n.lastError);
+  assert.equal(s.runOf('integration-review').failures, 0);
+  assert.equal(commitPrCalls(s), 1);
+  assert.equal(s.publisher.calls.filter(c => c[0] === 'merge').length, 0, '没有 PR 不合并');
+  assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'integration-review' && d.run.role === 'review').length, 0, '整合审阅不再派第二道审阅');
+  assert.equal(s.store.getRun(s.root.runId).status, 'done');
+});

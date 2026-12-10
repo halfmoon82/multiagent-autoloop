@@ -263,7 +263,11 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
         await rt.git(worktree, ['update-ref', `refs/heads/${branch}`, commit]);
         await rt.git(worktree, ['read-tree', commit]);
       } else commit = String(await rt.git(worktree, ['rev-parse', 'HEAD'])).trim();
-      if (commit === baseCommit) throw new PublishError(`节点 ${nodeId} 没有任何提交可发 PR`, 'NOTHING_TO_PUBLISH');
+      // 相对 PR 目标零提交也要判「没有可发布」：只读节点（如整合审阅）复核通过且未改代码时，
+      // worker 可能把工作区切到最新 main——HEAD 不等于冻结 base，但与 main 完全一致，
+      // push 出来的分支没有独立提交，gh pr create 会报 No commits between main and branch，
+      // 而该异常不带 code，控制器会每个 tick 重抛一次（2026-12-09 dagrun-mxfvl2jd）。
+      if (commit === baseCommit || commit === diffBase.base) throw new PublishError(`节点 ${nodeId} 没有任何提交可发 PR`, 'NOTHING_TO_PUBLISH');
       if (!root.remoteUrl) throw new PublishError('根 run 未冻结可信 remote URL，拒绝 push', 'REMOTE_NOT_FROZEN');
       // push 凭据只经内存 token + 0700 临时 askpass 脚本传给 git：
       // token 不写仓库/worktree/git config，也不进任何错误文本或日志。

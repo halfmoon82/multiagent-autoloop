@@ -65,6 +65,20 @@ test('commitPr：只提交文件范围内改动，推送分支，创建 PR 并�
 
 
 
+test('commitPr：工作区切到最新 main、相对 main 零提交 → NOTHING_TO_PUBLISH，不建 PR', async () => {
+  // 2026-12-09 dagrun-mxfvl2jd：只读复核把工作区切到最新 main 后，HEAD 不等于冻结 base 却与 main 零差异，
+  // 控制器把「分支无独立提交」当成可发布，gh pr create 报 No commits between main and branch 并每 tick 重抛。
+  const t = await boot();
+  writeFileSync(path.join(t.project, 'moved.txt'), 'main moved\n');
+  sh(t.project, 'add', 'moved.txt');
+  sh(t.project, 'commit', '-qm', 'main moved');
+  sh(t.project, 'push', '-q', 'origin', 'main');
+  sh(t.rt.slotPath(1), 'fetch', '-q', t.remote, 'main');
+  sh(t.rt.slotPath(1), 'reset', '--hard', 'FETCH_HEAD');
+  await assert.rejects(t.pub.commitPr(t.ctx), /没有任何提交/);
+  assert.equal(t.gh.prs.size, 0, '相对 main 零提交时不应创建 PR');
+});
+
 test('commitPr：快照未授权 push-branch/create-pr 时拒绝', async () => {
   const t = await boot({ actions: ['worktree', 'run-tests'] });
   t.write('src/a.mjs', 'x\n');
