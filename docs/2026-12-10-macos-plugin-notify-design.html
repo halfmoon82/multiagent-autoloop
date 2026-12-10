@@ -1,0 +1,869 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NoMoTo 迭代设计基线（已确认）· 官方图标、Mac 绑定与标签、插件面板、长文通知、设计挑战与源码体检</title>
+<style>
+:root{
+  --bg:#f4f6f8;--surface:#fff;--ink:#172521;--muted:#607068;--line:#dce4e0;
+  --accent:#157a65;--accent-dark:#0c5c4b;--accent-soft:#e6f4ef;
+  --warn:#a55b12;--warn-bg:#fff5e4;--warn-line:#edd4ab;
+  --danger:#b44141;--danger-bg:#fdf0f0;--danger-line:#f0caca;
+  --mac-bar:#eaeeec;--shadow:0 8px 24px rgba(20,40,32,.07);
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI",sans-serif;
+  color:var(--ink);background:var(--bg);
+}
+*{box-sizing:border-box}
+body{margin:0;line-height:1.6}
+button,input{font:inherit}
+button{cursor:pointer}
+header{background:var(--surface);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:20}
+.head-inner{max-width:1200px;margin:auto;padding:15px 22px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px}
+.brand{display:flex;align-items:center;gap:11px}
+.icon-slot{overflow:hidden;display:inline-block;flex:none;background:none}
+.icon-slot img{width:100%;height:100%;display:block;object-fit:cover;transform:scale(1.16)}
+.brand-img{width:36px;height:36px;border-radius:9px}
+.brand h1{font-size:17px;margin:0;line-height:1.25}
+.brand p{font-size:12px;color:var(--muted);margin:2px 0 0}
+.nav-tabs{display:flex;gap:7px;flex-wrap:wrap}
+.nav-tab{border:1px solid var(--line);background:var(--surface);color:var(--muted);border-radius:9px;padding:7px 12px;font-size:12.5px;font-weight:600;transition:.15s}
+.nav-tab[aria-selected="true"]{background:var(--accent);border-color:var(--accent);color:#fff}
+main{max-width:1200px;margin:auto;padding:22px 22px 64px}
+.pill-bar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 18px}
+.pill{background:var(--accent-soft);color:var(--accent-dark);font-size:12px;font-weight:600;padding:4px 10px;border-radius:99px}
+.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.section{display:none}
+.section.active{display:block}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:var(--shadow);margin-bottom:18px}
+.card h2{font-size:17px;margin:0 0 6px}
+.subtle{font-size:13px;color:var(--muted);margin:0 0 14px}
+.ctrl-row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;align-items:center}
+.chip-btn{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;padding:6px 11px;font-size:12px;font-weight:600}
+.chip-btn.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-dark)}
+.badge{display:inline-flex;align-items:center;gap:5px;border-radius:99px;padding:2px 8px;font-size:11px;font-weight:650}
+.badge.ok{background:var(--accent-soft);color:var(--accent-dark)}
+.badge.warn{background:var(--warn-bg);color:var(--warn)}
+.badge.err{background:var(--danger-bg);color:var(--danger)}
+.badge.muted{background:#eef2f0;color:var(--muted)}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block}
+.dot.ok{background:#169c77}.dot.warn{background:#d18723}.dot.err{background:#c64343}
+.btn-sm{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;padding:6px 11px;font-size:12.5px;font-weight:600}
+.btn-sm.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn-sm.green{background:#15803d;border-color:#15803d;color:#fff}
+.btn-sm.disabled{background:#e7ece9;border-color:#d4dcd8;color:#7c8a83;cursor:not-allowed}
+
+/* Mac Window + Tabs */
+.mac-frame{border:1px solid #cad3ce;border-radius:14px;overflow:hidden;background:#fff;box-shadow:0 16px 40px rgba(15,32,26,.12)}
+.mac-tabbar{background:var(--mac-bar);padding:9px 12px 0;display:flex;align-items:flex-end;gap:8px;border-bottom:1px solid var(--line);overflow-x:auto}
+.traffic{display:flex;gap:6px;padding:0 8px 11px 4px;flex:none}
+.traffic span{width:11px;height:11px;border-radius:50%;display:block}
+.t-r{background:#ff5f57}.t-y{background:#febc2e}.t-g{background:#28c840}
+.ctab{display:flex;align-items:center;gap:7px;padding:8px 12px;border-radius:10px 10px 0 0;font-size:12.5px;font-weight:600;color:var(--muted);background:#dfe5e2;border:1px solid transparent;border-bottom:0;white-space:nowrap;cursor:pointer;position:relative;top:1px}
+.ctab.active{background:#fff;color:var(--ink);border-color:var(--line);z-index:2}
+.ctab .cnt{background:var(--danger);color:#fff;font-size:10px;border-radius:99px;padding:0 6px;line-height:1.6}
+.ctab .x{border:0;background:none;color:var(--muted);font-size:13px;padding:0 2px;line-height:1}
+.add-tab{margin-bottom:6px;border:1px dashed #b5c3bc;background:transparent;color:var(--accent-dark);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;white-space:nowrap}
+.mac-body{padding:18px;background:#f8faf9}
+.web-top{background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px 14px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px}
+.web-nav{display:flex;gap:14px;font-size:13px;color:var(--muted);font-weight:600}
+.web-nav span.cur{color:var(--accent);border-bottom:2px solid var(--accent);padding-bottom:3px}
+.grid2{display:grid;grid-template-columns:1.15fr .85fr;gap:16px}
+.grid-eq{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.box-inner{background:#fff;border:1px solid var(--line);border-radius:11px;padding:16px}
+.box-inner h3{font-size:14.5px;margin:0 0 8px}
+.draft-box{background:#f3f7f5;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12.5px;margin-top:8px}
+.banner{border-radius:10px;padding:11px 14px;font-size:13px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.banner.err{background:var(--danger-bg);border:1px solid var(--danger-line);color:#842828}
+.banner.warn{background:var(--warn-bg);border:1px solid var(--warn-line);color:#75420c}
+.banner.ok{background:var(--accent-soft);border:1px solid #bfe3d5;color:var(--accent-dark)}
+.menubar-demo{background:#1b2421;color:#edf3f0;border-radius:12px;padding:12px 14px;margin-top:14px}
+.menubar-strip{display:flex;justify-content:space-between;align-items:center;font-size:12px;padding-bottom:10px;border-bottom:1px solid rgba(255,255,255,.12);margin-bottom:10px;gap:10px;flex-wrap:wrap}
+.tray-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 6px}
+.tray-icon{width:16px;height:16px;display:block;object-fit:contain}
+.popover{background:#26322e;border:1px solid rgba(255,255,255,.14);border-radius:10px;padding:10px;max-width:350px;margin-left:auto;font-size:12.5px}
+.pop-item{display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border-radius:6px}
+.pop-sep{height:1px;background:rgba(255,255,255,.12);margin:6px 0}
+
+/* Mac Binding Page (App-style) */
+.bind-shell{max-width:520px;margin:0 auto;background:#fff;border:1px solid var(--line);border-radius:14px;padding:22px;box-shadow:var(--shadow)}
+.bind-brand{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+.bind-brand .icon-slot{width:44px;height:44px;border-radius:11px}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:12.5px;font-weight:650;margin-bottom:5px;color:var(--ink)}
+.field input{width:100%;border:1px solid var(--line);border-radius:8px;padding:9px 11px;font-size:13px;background:#fbfdfc}
+.bind-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px}
+.hint-foot{font-size:12px;color:var(--muted);background:#f5f8f6;border-radius:8px;padding:10px 12px;margin-top:12px}
+
+/* Session + Plugin Split */
+.split-shell{display:grid;grid-template-columns:1.05fr .95fr;gap:14px;min-height:420px}
+.chat-pane,.plugin-pane{background:#fff;border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;overflow:hidden}
+.pane-head{padding:11px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px;background:#fafcfb;flex-wrap:wrap}
+.pane-head strong{font-size:14px}
+.chat-stream{flex:1;padding:14px;background:#f7f9f8;display:flex;flex-direction:column;gap:10px}
+.msg{background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:13px}
+.msg.user{background:var(--accent-soft);border-color:#c6e4d9;align-self:flex-end;max-width:86%}
+.tool-pill{display:inline-flex;align-items:center;gap:6px;background:#f0f4f2;border:1px solid var(--line);border-radius:7px;padding:4px 8px;font-size:11.5px;margin-top:6px}
+.composer{padding:10px 12px;border-top:1px solid var(--line);background:#fff}
+.composer-input{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12.5px;color:var(--ink);background:#fbfdfc;margin-bottom:8px}
+.composer-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.sandbox-bar{background:#eef5f2;padding:7px 12px;font-size:11.5px;color:var(--accent-dark);display:flex;justify-content:space-between;border-bottom:1px solid #d5e5de}
+.plugin-body{padding:14px;flex:1;background:#fcfdfd}
+.canvas-mock{border:1px dashed #a9c6bc;border-radius:10px;padding:14px;background:#fff}
+.p-list{display:flex;flex-direction:column;gap:9px}
+.p-row{border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:10px;background:#fff}
+
+/* Rich Notifications */
+.phone-shell{background:#182433;color:#f4f8ff;border-radius:20px;padding:16px}
+.mac-shell{background:linear-gradient(135deg,#dce6e2,#eef3f1);border:1px solid #c9d5d0;border-radius:20px;padding:16px}
+.ncard{background:#fff;color:var(--ink);border-radius:14px;padding:13px 14px;margin-top:10px;box-shadow:0 6px 18px rgba(0,0,0,.14)}
+.ncard.old{background:#f3f4f6;opacity:.88;border:1px dashed #c8cfd8}
+.ncard .ntop{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);margin-bottom:4px}
+.ncard .ntitle{font-size:14px;font-weight:700;margin-bottom:3px}
+.ncard .nsub{font-size:12px;color:var(--accent-dark);font-weight:600;margin-bottom:5px}
+.ncard .nbody{font-size:13px;line-height:1.58;white-space:pre-line}
+.ncard .nfoot{margin-top:9px;padding-top:8px;border-top:1px solid #eaeeec;display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);flex-wrap:wrap;gap:6px}
+
+/* DMG Install */
+.dmg-win{border:1px solid #c7d1cc;border-radius:14px;overflow:hidden;background:#f7faf8}
+.dmg-stage{padding:26px 20px;display:flex;align-items:center;justify-content:center;gap:24px;flex-wrap:wrap}
+.app-icon-slot{width:80px;height:80px;border-radius:18px;margin:auto;overflow:hidden;background:none;display:block}
+.app-icon-slot img{width:100%;height:100%;display:block;object-fit:cover;transform:scale(1.16)}
+.folder-icon{width:80px;height:80px;border-radius:18px;background:#dce9f8;color:#275a94;display:grid;place-items:center;font-weight:700;font-size:24px;margin:auto;border:1px solid #bfd7f2}
+.step-list{margin:0;padding-left:18px;font-size:13px}
+.step-list li{margin:7px 0}
+
+/* Surface 5: Design Challenge Button */
+.session-action-bar{display:flex;flex-wrap:wrap;gap:9px;align-items:center;padding:12px 14px;background:#fff;border:1px solid var(--line);border-radius:11px;margin-bottom:12px}
+.progress-strip{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.pstep{flex:1;min-width:120px;border:1px solid var(--line);border-radius:9px;padding:8px 10px;font-size:12px;background:#fafcfb}
+.pstep.done{background:var(--accent-soft);border-color:#b6dfd0;color:var(--accent-dark)}
+.pstep.now{background:#fff8eb;border-color:#e9c98b;color:#7c470c;font-weight:650}
+.mobile-mock{max-width:360px;margin:0 auto;border:1px solid #c7d2cc;border-radius:22px;overflow:hidden;background:#f4f7f5;box-shadow:0 10px 24px rgba(20,40,32,.1)}
+.mobile-head{padding:11px 14px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:9px}
+.mobile-head .icon-slot{width:28px;height:28px;border-radius:7px}
+.mobile-actions{padding:10px 12px;display:grid;grid-template-columns:1fr 1fr;gap:8px;background:#fff;border-bottom:1px solid var(--line)}
+
+@media(max-width:920px){
+  .grid2,.grid-eq,.split-shell{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<script>
+// 官方 NoMoTo Logo（直接复用 mobile/app/www/icon.svg 同源图像，网页/App/Mac 客户端完全一致）
+const NOMOTO_ICON = "data:image/png;base64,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";
+const NOMOTO_TRAY_ICON = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAQAAABLCVATAAAAxUlEQVRIx2NgGAWjYDgCRhQeP4MOAyuROn8zXGH4iF3KmOEDw38S4AcGY4RmJiSDYhn4SfINP0MsdoM4SQ4YhA4FFizSCUQYsQCFp8CwH5k7E+p3YgBE5UyoMfcZ/jNRHO8KDPsZFFDDiAJjKDVIHmYMAwMLRQa5Y49+isCoQTjAWYav1DLIC2YUpV47BDOK8jCCGoUtQTqQYdQ2bAbtJ8dVyF77Q7IBCB2HkA3aTmRZhCiTtuOqRYwZdEgw6ArD2RFR0wIAmL4+emDBbhEAAAAASUVORK5CYII=";
+</script>
+
+<header>
+  <div class="head-inner">
+    <div class="brand">
+      <span class="icon-slot brand-img"><img data-nomoto-icon alt="NoMoTo 官方图标"></span>
+      <div>
+        <h1>NoMoTo 迭代设计稿（已确认 · 2026-12-10）</h1>
+        <p>官方统一图标 · Mac 绑定页与多控制台标签 · 行业标准插件面板 · 双端长文通知 · 设计挑战一键按钮</p>
+      </div>
+    </div>
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-tab" role="tab" data-tab="bind" aria-selected="true">① Mac 绑定与 DMG 安装</button>
+      <button class="nav-tab" role="tab" data-tab="tabs" aria-selected="false">② Mac 多控制台标签与菜单栏</button>
+      <button class="nav-tab" role="tab" data-tab="plugins" aria-selected="false">③ 会话插件与隔离面板</button>
+      <button class="nav-tab" role="tab" data-tab="notify" aria-selected="false">④ 双端长文本系统通知</button>
+      <button class="nav-tab" role="tab" data-tab="challenge" aria-selected="false">⑤ 设计挑战按钮（灰/绿）</button>
+      <button class="nav-tab" role="tab" data-tab="audit" aria-selected="false">⑥ 项目后台源码体检</button>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="pill-bar">
+    <span class="pill">✓ 图标：严格沿用 NoMoTo App 官方 Logo Icon</span>
+    <span class="pill">✓ 插件：行业通用标准（MCP / MCP Apps）+ 一键导入本机配置</span>
+    <span class="pill">✓ Mac 通知：关窗常驻菜单栏收通知，彻底退出不再弹窗</span>
+    <span class="pill">✓ DMG：Apple Silicon 自用/小范围版（不走付费公证）</span>
+    <span class="pill">✓ 编排拆分：设计会话一键设计挑战 ＋ 源码优化走项目级后台体检（确认卡后自动建 DAG）</span>
+  </div>
+
+  <!-- Surface 1: Mac App-style Binding Page + DMG Install -->
+  <section id="sec-bind" class="section active">
+    <div class="card">
+      <h2>界面 ①：Mac 客户端绑定页（对标 App 端绑定逻辑）与 DMG 安装</h2>
+      <p class="subtle">区分角色：<strong>网页端控制台「设备授权管理」</strong>负责生成一次性二维码与绑定码（提供方）；<strong>Mac 桌面客户端（DMG 安装）</strong>与手机 App 一样作为消费方，通过本页面把 Mac 绑定到一台或多台真正的控制台。切换下方查看「首次未绑定」与「已绑定后继续新增控制台」两种状态。</p>
+      <div class="ctrl-row">
+        <button class="chip-btn active" data-bmode="first">状态 A：首次启动 · 绑定首台控制台（对标 App 绑定页）</button>
+        <button class="chip-btn" data-bmode="multi">状态 B：已绑定多台 · 管理与新增控制台</button>
+        <button class="chip-btn" data-bmode="dmg">状态 C：DMG 拖拽安装与首次打开指引（官方图标）</button>
+      </div>
+      <div id="bind-stage"></div>
+    </div>
+  </section>
+
+  <!-- Surface 2: Mac Multi-Console Tabs + Menu Bar -->
+  <section id="sec-tabs" class="section">
+    <div class="card">
+      <h2>界面 ②：Mac 桌面端多控制台并行标签页 &amp; 菜单栏常驻</h2>
+      <p class="subtle">点击顶部标签切换已绑定控制台：各标签独立保活网页控制台界面、设备令牌、输入框草稿与滚动位置；点「＋」直接回到界面 ① 的多控制台管理/新增绑定页。</p>
+
+      <div class="mac-frame">
+        <div class="mac-tabbar">
+          <div class="traffic" title="点击红色关闭按钮隐藏窗口到菜单栏，通知继续送达">
+            <span class="t-r"></span><span class="t-y"></span><span class="t-g"></span>
+          </div>
+          <div class="ctab active" data-console="work">
+            <span class="dot ok"></span>公司主力机 <span class="cnt">2</span>
+            <button class="x" type="button" title="关闭标签（保留绑定）">×</button>
+          </div>
+          <div class="ctab" data-console="home">
+            <span class="dot ok"></span>家里 Mac Studio <span class="cnt">1</span>
+            <button class="x" type="button" title="关闭标签（保留绑定）">×</button>
+          </div>
+          <div class="ctab" data-console="lab">
+            <span class="dot err"></span>测试控制台（离线）
+            <button class="x" type="button" title="关闭标签（保留绑定）">×</button>
+          </div>
+          <button class="add-tab" type="button" id="btn-go-bind">＋ 添加 / 打开控制台</button>
+        </div>
+        <div class="mac-body" id="mac-body"></div>
+      </div>
+
+      <div class="menubar-demo">
+        <div class="menubar-strip">
+          <span>macOS 顶部菜单栏示意 · 沿用官方 NoMoTo 图标；点击红色按钮关闭窗口后仍常驻收通知</span>
+          <span style="display:inline-flex;align-items:center;gap:8px">
+            <span>Wi-Fi · 94%</span>
+            <span class="tray-pill"><img class="tray-icon" data-nomoto-tray alt="NoMoTo"><strong>● 3</strong></span>
+            <span>周四 16:02</span>
+          </span>
+        </div>
+        <div class="popover">
+          <div class="pop-item"><span style="display:flex;align-items:center;gap:7px"><img class="tray-icon" data-nomoto-tray alt=""><strong>NoMoTo 桌面端</strong></span><span class="badge ok">通知已开启</span></div>
+          <div class="pop-sep"></div>
+          <div class="pop-item"><span>● 公司主力机（2 项待处理）</span><span style="color:#8cd7bf">打开标签</span></div>
+          <div class="pop-item"><span>● 家里 Mac Studio（1 条新回复）</span><span style="color:#8cd7bf">打开标签</span></div>
+          <div class="pop-item"><span>● 测试控制台（断线重连中）</span><span style="color:#f5b4b4">重连</span></div>
+          <div class="pop-sep"></div>
+          <div class="pop-item"><span>开机自动启动</span><span>✓ 已开启</span></div>
+          <div class="pop-item"><span>彻底退出 NoMoTo（Cmd+Q）</span><span style="color:#a8b8b2;font-size:11px">退出后不再弹窗</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Surface 3: Session Plugins + Isolated Panel -->
+  <section id="sec-plugins" class="section">
+    <div class="card">
+      <h2>界面 ③：会话管理 · 行业标准插件入口、隔离面板与一键导入</h2>
+      <p class="subtle">网页版与 Mac 版共享同一交互。切换下方状态查看「打开隔离面板」「插件列表与无面板标示」「一键导入本机已有配置」「插件失败保留草稿」。</p>
+      <div class="ctrl-row">
+        <button class="chip-btn active" data-pmode="panel">状态 A：打开隔离面板（分栏）</button>
+        <button class="chip-btn" data-pmode="list">状态 B：插件列表（含无面板标识）</button>
+        <button class="chip-btn" data-pmode="import">状态 C：一键导入本机已有配置</button>
+        <button class="chip-btn" data-pmode="error">状态 D：插件断线/失败（草稿不丢）</button>
+      </div>
+
+      <div class="split-shell">
+        <div class="chat-pane">
+          <div class="pane-head">
+            <div>
+              <strong>普通会话 · 优化结算页视觉方案</strong>
+              <div style="font-size:11.5px;color:var(--muted)">底层平台：Claude Code（切到 Codex / Antigravity 插件通用）</div>
+            </div>
+            <span class="badge ok">已启用 3 个插件</span>
+          </div>
+          <div class="chat-stream">
+            <div class="msg user">请先拉取最新设计稿里的结算卡片，同时在右侧面板打开画布让我直接对照确认。</div>
+            <div class="msg">
+              已调用 <strong>设计画布插件（行业标准 MCP Apps）</strong> 拉取最新卡片并打开右侧交互面板；选好后告诉我即可继续。
+              <div class="tool-pill">🔌 已调用：design-canvas · 沿用控制台审批规则 · 凭据隔离</div>
+            </div>
+          </div>
+          <div class="composer">
+            <div class="composer-input">草稿（切换或关闭右侧面板时始终保留）：第 2 版按钮间距更好，先把第 2 版导出……</div>
+            <div class="composer-bar">
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn-sm primary" type="button">🔌 插件（3）</button>
+                <button class="btn-sm" type="button">＋ 附件</button>
+              </div>
+              <button class="btn-sm primary" type="button">发送</button>
+            </div>
+          </div>
+        </div>
+        <div class="plugin-pane" id="plugin-pane"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Surface 4: Rich Notifications -->
+  <section id="sec-notify" class="section">
+    <div class="card">
+      <h2>界面 ④：双端长文本系统通知（取消 30 字上限，用足系统容量）</h2>
+      <p class="subtle">切换五类通知与折叠/展开态，对比现网 30 字截断与升级后的大文本展示效果。</p>
+      <div class="ctrl-row">
+        <button class="chip-btn active" data-nkind="reply">会话新回复</button>
+        <button class="chip-btn" data-nkind="todo">待我决策</button>
+        <button class="chip-btn" data-nkind="perm">待我允许</button>
+        <button class="chip-btn" data-nkind="node">节点完成</button>
+        <button class="chip-btn" data-nkind="chain">整链完成</button>
+        <span style="margin-left:auto;display:flex;gap:6px">
+          <button class="chip-btn active" data-nexp="expanded">展开态（完整长文）</button>
+          <button class="chip-btn" data-nexp="collapsed">折叠态（首屏摘要）</button>
+        </span>
+      </div>
+      <div class="grid-eq">
+        <div class="phone-shell">
+          <div style="display:flex;justify-content:space-between;font-size:12px;opacity:.82">
+            <span>Android 手机端（华为推送 + 本地大文本样式）</span>
+            <span>4096B 安全预算内用足容量</span>
+          </div>
+          <div class="ncard old" id="phone-old"></div>
+          <div class="ncard" id="phone-new"></div>
+        </div>
+        <div class="mac-shell">
+          <div style="display:flex;justify-content:space-between;font-size:12px;color:#41544d;font-weight:600">
+            <span>macOS 原生通知中心（官方图标 + 副标题 + 多行长文）</span>
+            <span>点击直达对应控制台标签</span>
+          </div>
+          <div class="ncard" id="mac-new"></div>
+          <div class="banner warn" style="margin-top:12px;margin-bottom:0">
+            <span><strong>权限关闭时的可恢复提示：</strong>Mac 通知权限已关闭，无法弹窗提醒。</span>
+            <button class="btn-sm" type="button">前往系统设置开启</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Surface 5: Design Challenge One-Click Button (Grey/Green Readiness) -->
+  <section id="sec-challenge" class="section">
+    <div class="card">
+      <h2>界面 ⑤：设计会话「启动设计挑战」一键按钮（与「确认计划·放行落盘」并列，系统判断灰/绿）</h2>
+      <p class="subtle">在设计会话中把多平台挑战显式做成一键按钮，让用户一眼看到可用；系统自动判断是否已具备发起挑战的条件——暂不适合时呈灰色并说明原因，就绪后自动变绿。切换下方 4 种状态查看网页/Mac 端与手机 App 端的同步表现。</p>
+      <div class="ctrl-row">
+        <button class="chip-btn active" data-cmode="ready">状态 A：绿色 · 系统判断适合开启</button>
+        <button class="chip-btn" data-cmode="grey-draft">状态 B：灰色 · 方案未成型 / 有未决决策卡</button>
+        <button class="chip-btn" data-cmode="running">状态 C：运行中 · 异构挑战三棒进度</button>
+        <button class="chip-btn" data-cmode="done">状态 D：已完成 · 结论回传（本版不再重复亮绿）</button>
+      </div>
+      <div id="challenge-stage"></div>
+    </div>
+  </section>
+
+  <!-- Surface 6: Project-level Background Source-Code Optimization Audit -->
+  <section id="sec-audit" class="section">
+    <div class="card">
+      <h2>界面 ⑥：后台「源码优化体检」总入口（就在「总览 › 项目任务进度」面板右上角）</h2>
+      <p class="subtle">无需新增顶层导航，也无需手动开会话：<strong>网页版、Mac 版、手机 App 的统一总入口都在默认首页「总览 › 项目任务进度」右上角，紧挨着「新建 DAG（执行授权）」</strong>，并联动顶栏项目筛选。进度留在「项目任务进度」，高价值存活项自动落进「待我处理」发确认卡，点批准即自动建 DAG 落地。</p>
+      <div class="ctrl-row">
+        <button class="chip-btn active" data-amode="entry">步骤 1：总入口位置（总览 › 项目任务进度）与发起弹窗</button>
+        <button class="chip-btn" data-amode="running">步骤 2：后台运行进度（显示在项目任务进度，无需开会话）</button>
+        <button class="chip-btn" data-amode="card">步骤 3：筛出高价值项 → 「待我处理」确认卡（点批准自动建 DAG）</button>
+        <button class="chip-btn" data-amode="silent">步骤 4：无高价值发现 → 静默归档不打扰</button>
+      </div>
+      <div id="audit-stage"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+// Apply official NoMoTo icon everywhere
+function hydrateIcons(root = document) {
+  root.querySelectorAll('[data-nomoto-icon]').forEach(img => { img.src = NOMOTO_ICON; });
+  root.querySelectorAll('[data-nomoto-tray]').forEach(img => { img.src = NOMOTO_TRAY_ICON; });
+}
+hydrateIcons();
+
+// Top tabs
+function switchMainTab(id) {
+  document.querySelectorAll('.nav-tab').forEach(b => b.setAttribute('aria-selected', String(b.dataset.tab === id)));
+  document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+  document.getElementById('sec-' + id).classList.add('active');
+}
+document.querySelectorAll('.nav-tab').forEach(btn => btn.addEventListener('click', () => switchMainTab(btn.dataset.tab)));
+
+// Surface 1: Mac Binding (App-style) + DMG
+const BIND_VIEWS = {
+  first: `
+    <div class="bind-shell">
+      <div class="bind-brand">
+        <span class="icon-slot"><img data-nomoto-icon alt="NoMoTo"></span>
+        <div>
+          <strong style="font-size:17px">NoMoTo</strong>
+          <div style="font-size:12px;color:var(--muted)">Mac 桌面端 · 控制台绑定</div>
+        </div>
+      </div>
+      <h3 style="margin:0 0 6px;font-size:15.5px">绑定控制台</h3>
+      <p class="subtle" style="margin-bottom:14px">在目标控制台网页端「设备授权管理」生成一次性二维码或绑定码：可在下方直接粘贴绑定码、拖入/选择二维码截图识别，或调用本机摄像头扫码。绑定成功后可在标签页同时打开多台控制台。</p>
+      <div class="field">
+        <label>设备名称（显示在目标控制台的已授权设备列表）</label>
+        <input type="text" value="我的 MacBook Pro" readonly>
+      </div>
+      <div class="field">
+        <label>绑定二维码内容 / 一次性绑定码（推荐，含控制台地址与配对凭证）</label>
+        <input type="text" placeholder="粘贴目标控制台生成的完整绑定码，或点击下方识别二维码" readonly>
+      </div>
+      <div class="field">
+        <label>控制台地址（旧版绑定码或直连本机备用）</label>
+        <input type="url" placeholder="https://console.example.com 或 http://127.0.0.1:50761" readonly>
+      </div>
+      <div class="bind-actions">
+        <button class="btn-sm" type="button">🖼 从图片 / 截图识别二维码</button>
+        <button class="btn-sm" type="button">📷 摄像头扫码</button>
+        <button class="btn-sm primary" type="button" style="margin-left:auto">绑定控制台</button>
+      </div>
+      <div class="hint-foot">
+        🔒 安全边界：每台控制台的设备令牌独立保存在本机 macOS 钥匙串中，不会泄露控制台主密钥；支持本机、局域网和公网 HTTPS 控制台，解绑后立即撤销本机访问并停止该台通知。
+      </div>
+    </div>`,
+  multi: `
+    <div class="grid2">
+      <div class="box-inner">
+        <h3>已绑定控制台（3 台）</h3>
+        <p class="subtle" style="margin-bottom:10px">支持同时在不同标签页打开多台控制台，关闭标签不影响绑定与后台菜单栏收通知。</p>
+        <div class="p-list">
+          <div class="p-row">
+            <div><strong><span class="dot ok"></span> 公司主力机</strong> <span class="badge ok">已开标签</span><div style="font-size:12px;color:var(--muted)">https://work.example.internal · 2 项待办</div></div>
+            <div style="display:flex;gap:6px"><button class="btn-sm" type="button" onclick="switchMainTab('tabs')">切到标签</button><button class="btn-sm" style="color:var(--danger)" type="button">解绑</button></div>
+          </div>
+          <div class="p-row">
+            <div><strong><span class="dot ok"></span> 家里 Mac Studio</strong> <span class="badge ok">已开标签</span><div style="font-size:12px;color:var(--muted)">http://127.0.0.1:50761 · 1 条新回复</div></div>
+            <div style="display:flex;gap:6px"><button class="btn-sm" type="button" onclick="switchMainTab('tabs')">切到标签</button><button class="btn-sm" style="color:var(--danger)" type="button">解绑</button></div>
+          </div>
+          <div class="p-row">
+            <div><strong><span class="dot warn"></span> 备用演示台</strong> <span class="badge muted">未开标签</span><div style="font-size:12px;color:var(--muted)">https://demo.example.internal · 在线</div></div>
+            <div style="display:flex;gap:6px"><button class="btn-sm primary" type="button" onclick="switchMainTab('tabs')">新标签打开</button><button class="btn-sm" style="color:var(--danger)" type="button">解绑</button></div>
+          </div>
+        </div>
+      </div>
+      <div class="box-inner">
+        <h3>＋ 绑定新控制台</h3>
+        <p class="subtle" style="margin-bottom:10px">在目标控制台网页端「设备授权管理」生成一次性二维码或绑定码后粘贴于此：</p>
+        <div class="field"><label>设备名称</label><input type="text" value="我的 MacBook Pro" readonly></div>
+        <div class="field"><label>绑定二维码内容 / 绑定码</label><input type="text" placeholder="粘贴绑定码或选择二维码截图" readonly></div>
+        <div class="bind-actions" style="margin-bottom:0">
+          <button class="btn-sm" type="button">🖼 选截图识别</button>
+          <button class="btn-sm primary" type="button" style="margin-left:auto">绑定并在新标签打开</button>
+        </div>
+      </div>
+    </div>`,
+  dmg: `
+    <div class="grid-eq">
+      <div class="dmg-win">
+        <div class="mac-tabbar" style="padding:10px 12px;align-items:center">
+          <div class="traffic" style="padding:0"><span class="t-r"></span><span class="t-y"></span><span class="t-g"></span></div>
+          <strong style="font-size:12.5px;margin-left:8px">NoMoTo-macOS-arm64.dmg</strong>
+        </div>
+        <div class="dmg-stage">
+          <div style="text-align:center">
+            <span class="app-icon-slot"><img data-nomoto-icon alt="NoMoTo App Icon"></span>
+            <div style="font-size:12.5px;font-weight:650;margin-top:8px">NoMoTo.app</div>
+          </div>
+          <div style="font-size:24px;color:var(--accent)">➔</div>
+          <div style="text-align:center">
+            <div class="folder-icon">App</div>
+            <div style="font-size:12.5px;font-weight:650;margin-top:8px">应用程序</div>
+          </div>
+        </div>
+        <div style="padding:0 18px 16px;font-size:12.5px;color:var(--muted)">
+          应用图标与手机 App、网页顶栏严格同源；不包含运行目录、规则或密钥，卸载不影响既有控制台服务。
+        </div>
+      </div>
+      <div class="box-inner">
+        <h3>自用 / 小范围 Apple Silicon 版首次打开指引</h3>
+        <ol class="step-list">
+          <li>校验 <code>NoMoTo-macOS-arm64.dmg.sha256</code> 一致后挂载，将 <strong>NoMoTo.app</strong> 拖入「应用程序」。</li>
+          <li>因首版不走付费苹果公证，首次打开若弹出系统安全提示，点「完成」后到 <strong>系统设置 → 隐私与安全性</strong> 点「仍要打开」（或在图标上右键选「打开」）。</li>
+          <li>打开后进入左侧「绑定控制台」页面，填入目标控制台网页端「设备授权管理」生成的绑定码或二维码截图即可连接。</li>
+          <li>允许通知权限后，关掉主窗口仍驻留顶部菜单栏持续收通知；按 <code>Cmd+Q</code> 彻底退出后不再弹窗。</li>
+        </ol>
+      </div>
+    </div>`
+};
+function renderBind(mode) {
+  document.querySelectorAll('[data-bmode]').forEach(b => b.classList.toggle('active', b.dataset.bmode === mode));
+  const stage = document.getElementById('bind-stage');
+  stage.innerHTML = BIND_VIEWS[mode];
+  hydrateIcons(stage);
+}
+document.querySelectorAll('[data-bmode]').forEach(b => b.addEventListener('click', () => renderBind(b.dataset.bmode)));
+renderBind('first');
+
+// Surface 2: Multi-console tabs
+const CONSOLES = {
+  work: {
+    name: '公司主力机', origin: 'https://work.example.internal', status: 'ok', statusText: '在线 · 延迟 18ms',
+    draft: '草稿已保留：请先对比两个结算页布局的转化路径，再出方案……',
+    items: ['[待办 #312] 发布前是否开启灰度开关？', '[待办 #315] 确认导出账单字段范围'],
+    sessions: '进行中：设计会话 · 结算改版（滚动位置：第 14 条消息）'
+  },
+  home: {
+    name: '家里 Mac Studio', origin: 'http://127.0.0.1:50761', status: 'ok', statusText: '本机在线 · 延迟 2ms',
+    draft: '草稿已保留：把刚刚的 Mac 通知长文用例补一条超长中文测试……',
+    items: ['[新回复] 普通会话 · 本地脚本整理已完成，请查看结果'],
+    sessions: '进行中：普通会话 · 本地脚本整理（滚动位置：底部最新）'
+  },
+  lab: {
+    name: '测试控制台', origin: 'https://lab.example.internal', status: 'err', statusText: '连接已断开 · 自动重连中',
+    draft: '草稿已保留（断线不清空）：等测试台恢复后再发这条验证指令',
+    items: ['仅当前标签离线，另外两台已打开的控制台继续正常收发与提醒。'],
+    sessions: '最后成功同步时间：3 分钟前'
+  }
+};
+let activeConsole = 'work';
+function renderConsole() {
+  const c = CONSOLES[activeConsole];
+  document.querySelectorAll('.ctab').forEach(el => el.classList.toggle('active', el.dataset.console === activeConsole));
+  const errBanner = c.status === 'err'
+    ? `<div class="banner err"><span><strong>无法连接「${c.name}」</strong>：网络超时，正在自动重连。其他标签页不受影响。</span><button class="btn-sm" type="button">立即重试</button></div>` : '';
+  document.getElementById('mac-body').innerHTML = `
+    ${errBanner}
+    <div class="web-top">
+      <div style="display:flex;align-items:center;gap:10px">
+        <span class="icon-slot" style="width:24px;height:24px;border-radius:6px"><img data-nomoto-icon alt=""></span>
+        <strong style="font-size:14px">${c.name}</strong>
+        <span class="badge ${c.status === 'ok' ? 'ok' : 'err'}">${c.statusText}</span>
+        <span style="font-size:11.5px;color:var(--muted)">${c.origin}</span>
+      </div>
+      <div class="web-nav"><span class="cur">总览</span><span>规则</span><span>会话管理</span><span>轮次</span><span>待办</span><span>管理后台</span></div>
+    </div>
+    <div class="grid2">
+      <div class="box-inner">
+        <h3>与网页版完全一致的主控制台视图（标签独立保活）</h3>
+        <div style="font-size:13px;color:var(--muted);margin-bottom:8px">${c.sessions}</div>
+        ${c.items.map(i => `<div style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:7px;font-size:13px">${i}</div>`).join('')}
+        <div class="draft-box">${c.draft}</div>
+      </div>
+      <div class="box-inner">
+        <h3>当前标签隔离边界</h3>
+        <ul style="margin:0;padding-left:18px;font-size:12.5px;color:var(--muted)">
+          <li>独立设备令牌与存储隔离，不与其他控制台互通</li>
+          <li>切换标签不重载页面，保留会话滚动与输入草稿</li>
+          <li>点标签「×」仅关闭标签，控制台仍留在已绑定列表</li>
+          <li>执行「解绑」将撤销本机访问、关闭标签并停止该台通知</li>
+        </ul>
+      </div>
+    </div>`;
+  hydrateIcons(document.getElementById('mac-body'));
+}
+document.querySelectorAll('.ctab').forEach(el => el.addEventListener('click', e => {
+  if (e.target.classList.contains('x')) return;
+  activeConsole = el.dataset.console;
+  renderConsole();
+}));
+document.getElementById('btn-go-bind').addEventListener('click', () => { switchMainTab('bind'); renderBind('multi'); });
+renderConsole();
+
+// Surface 3: Plugins
+const PLUGIN_VIEWS = {
+  panel: `
+    <div class="pane-head">
+      <div><strong>面板 · 设计画布插件（MCP Apps）</strong></div>
+      <div style="display:flex;gap:6px"><button class="btn-sm" type="button">刷新</button><button class="btn-sm" type="button">收起</button></div>
+    </div>
+    <div class="sandbox-bar"><span>🔒 隔离沙箱面板 · 无法读取控制台密钥</span><span>行业标准 MCP Apps</span></div>
+    <div class="plugin-body">
+      <div class="canvas-mock">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <strong>结算卡片对比（交互画布示意）</strong><span class="badge ok">已连接插件</span>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px">
+          <div style="border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12px"><strong>方案 A · 紧凑版</strong><div style="color:var(--muted);margin-top:4px">按钮间距 8px · 首屏展示更多条目</div></div>
+          <div style="border:2px solid var(--accent);border-radius:8px;padding:10px;font-size:12px;background:var(--accent-soft)"><strong>方案 B · 清晰版（已选中）</strong><div style="color:var(--accent-dark);margin-top:4px">按钮间距 14px · 降低误触</div></div>
+        </div>
+        <button class="btn-sm primary" type="button">将选中结果回传当前会话</button>
+      </div>
+    </div>`,
+  list: `
+    <div class="pane-head"><strong>已配置插件（跨全部宿主通用）</strong><button class="btn-sm primary" type="button">＋ 添加 / 导入</button></div>
+    <div class="plugin-body"><div class="p-list">
+      <div class="p-row"><div><strong>设计画布（MCP Apps）</strong> <span class="badge ok">带面板</span><div style="font-size:12px;color:var(--muted)">可在会话右侧直接打开交互画布</div></div><button class="btn-sm primary" type="button">打开面板</button></div>
+      <div class="p-row"><div><strong>GitHub 工具箱（MCP）</strong> <span class="badge muted">无面板 · 仅对话调用</span><div style="font-size:12px;color:var(--muted)">会话里的 AI 可直接调用工具，无可视化界面</div></div><span class="badge ok">已启用</span></div>
+      <div class="p-row"><div><strong>本地文档检索（MCP）</strong> <span class="badge muted">无面板 · 仅对话调用</span><div style="font-size:12px;color:var(--muted)">当前已关闭，不注入会话</div></div><span class="badge muted">已停用</span></div>
+    </div></div>`,
+  import: `
+    <div class="pane-head"><strong>一键导入本机已有行业标准插件</strong><span class="badge ok">只读扫描 · 不改原配置</span></div>
+    <div class="plugin-body">
+      <p class="subtle" style="margin-bottom:10px">扫描本机 Codex / Claude Code / Antigravity 中已配好的标准插件（MCP），勾选导入即可跨所有宿主通用：</p>
+      <div class="p-list">
+        <label class="p-row"><span><input type="checkbox" checked> <strong>figma-canvas</strong>（来自 Antigravity · 带标准面板）</span><span class="badge ok">可导入</span></label>
+        <label class="p-row"><span><input type="checkbox" checked> <strong>playwright-browser</strong>（来自 Claude Code · 仅工具）</span><span class="badge ok">可导入</span></label>
+        <label class="p-row" style="opacity:.65"><span><input type="checkbox" disabled> <strong>github-mcp</strong>（来自 Codex）</span><span class="badge muted">已存在，自动跳过</span></label>
+      </div>
+      <div style="margin-top:12px;display:flex;justify-content:flex-end;gap:8px"><button class="btn-sm" type="button">取消</button><button class="btn-sm primary" type="button">导入选中的 2 个插件</button></div>
+    </div>`,
+  error: `
+    <div class="pane-head"><strong>面板 · 设计画布插件</strong><span class="badge err">连接中断</span></div>
+    <div class="plugin-body">
+      <div class="banner err" style="display:block"><strong>插件进程意外退出（退出码 1）</strong><div style="margin-top:4px;font-size:12.5px">左侧会话对话、历史记录和输入框草稿均完整保留，不受插件故障影响。</div></div>
+      <div style="display:flex;gap:8px"><button class="btn-sm primary" type="button">重新连接插件</button><button class="btn-sm" type="button">关闭面板，仅继续文字会话</button></div>
+    </div>`
+};
+function renderPlugin(mode) {
+  document.querySelectorAll('[data-pmode]').forEach(b => b.classList.toggle('active', b.dataset.pmode === mode));
+  document.getElementById('plugin-pane').innerHTML = PLUGIN_VIEWS[mode];
+}
+document.querySelectorAll('[data-pmode]').forEach(b => b.addEventListener('click', () => renderPlugin(b.dataset.pmode)));
+renderPlugin('panel');
+
+// Surface 4: Rich Notifications
+const NOTIF = {
+  reply: {
+    title: '你有新会话回复', sub: '公司主力机 · multiagent-autoloop · 设计会话',
+    oldBody: '【公司主力】【multiage】优化结算页视觉…已完',
+    collapsed: '【公司主力机】【multiagent-autoloop】优化结算页视觉方案：已完成两套方案对比，推荐方案 B（按钮间距 14px 降低误触），设计稿已放入产物页等你确认……',
+    expanded: '【公司主力机】【multiagent-autoloop】优化结算页视觉方案\n\n已完成两套结算卡片对比，推荐方案 B（增大主按钮间距至 14px，显著降低移动端误触，并保留金额明细一屏可见）。交互设计稿已生成并放入「产物」页，打开即可点选状态对比；确认后我将立刻推进下一步拆解与落盘。',
+    route: '点击直达：公司主力机 → 会话「优化结算页视觉方案」'
+  },
+  todo: {
+    title: '有事项待决策', sub: '公司主力机 · multiagent-autoloop · 待办 #312',
+    oldBody: '【公司主力】【multiage】Mac通知策略…关窗',
+    collapsed: '【公司主力机】【multiagent-autoloop】Mac 桌面版关窗或退出后的通知送达策略（推荐：关窗常驻菜单栏持续收通知）……',
+    expanded: '【公司主力机】【multiagent-autoloop】Mac 桌面版关闭窗口或彻底退出后，系统通知应怎样送达？\n\n影响：决定是否需要付费苹果开发者账号与云端转发服务。\n选项 1（推荐）：关窗口后常驻顶部菜单栏持续收通知，彻底退出不再弹窗——零额外账号费用、支持局域网。\n选项 2：彻底退出也靠苹果远程推送触达——需每年 99 美元开发者账号。',
+    route: '点击直达：公司主力机 → 待办 #312（手机端支持锁屏直复）'
+  },
+  perm: {
+    title: '有操作待允许', sub: '家里 Mac Studio · billing-service · 普通会话',
+    oldBody: '【家里Ma】【billing-】执行推送…直推',
+    collapsed: '【家里 Mac Studio】【billing-service】执行外部命令待允许：本次推送目标不是功能分支，需要你确认后再执行……',
+    expanded: '【家里 Mac Studio】【billing-service】会话「修复账单导出」有待允许操作\n\n操作类型：命令执行（已自动隐藏敏感令牌）\n触发原因：命令包含向受保护主干分支推送的动作，超出自动预授权范围；请打开会话核对改动清单后选择「允许一次」或「拒绝」。',
+    route: '点击直达：家里 Mac Studio → 会话「修复账单导出」权限卡'
+  },
+  node: {
+    title: '节点已完成', sub: '公司主力机 · multiagent-autoloop · 节点 rich-notify',
+    oldBody: '【公司主力】【multiage】长文通知升级…PR',
+    collapsed: '【公司主力机】【multiagent-autoloop】节点「双端长文通知升级」已通过独立审阅并合并（PR #834，测试全绿）……',
+    expanded: '【公司主力机】【multiagent-autoloop】节点「双端长文通知升级」已完成\n\n交付摘要：取消 30 字总预算限制，补齐 Android 本地与华为推送大文本展开样式及 Mac 原生副标题/长正文；凭据脱敏与去重规则回归全绿。\n关联 PR：#834 · 提交：a94f2c1 · 自动化测试：全部通过。',
+    route: '点击直达：公司主力机 → 节点交付详情'
+  },
+  chain: {
+    title: '任务已完成', sub: '公司主力机 · multiagent-autoloop · 整链完成',
+    oldBody: '【公司主力】【multiage】Mac与插件迭代…5/',
+    collapsed: '【公司主力机】【multiagent-autoloop】整条任务链「Mac 客户端与插件面板」全部节点已完成并验收通过……',
+    expanded: '【公司主力机】【multiagent-autoloop】整条任务链「Mac 客户端与插件面板」全部完成\n\n全部节点已交付并通过整合回归，Apple Silicon DMG 安装包与 SHA-256 校验文件已放入产物页，等待你真机验收。',
+    route: '点击直达：公司主力机 → 任务链总览'
+  }
+};
+let nkind = 'reply', nexp = 'expanded';
+function renderNotif() {
+  document.querySelectorAll('[data-nkind]').forEach(b => b.classList.toggle('active', b.dataset.nkind === nkind));
+  document.querySelectorAll('[data-nexp]').forEach(b => b.classList.toggle('active', b.dataset.nexp === nexp));
+  const d = NOTIF[nkind];
+  const body = nexp === 'expanded' ? d.expanded : d.collapsed;
+  document.getElementById('phone-old').innerHTML = `<div class="ntop"><span>改造前（现网 30 字硬上限）</span><span>信息严重截断</span></div><div class="ntitle">${d.title}</div><div class="nbody">${d.oldBody}</div>`;
+  document.getElementById('phone-new').innerHTML = `<div class="ntop"><span>改造后 · ${nexp === 'expanded' ? '下拉展开（BigText 大文本样式）' : '折叠首屏'}</span><span>刚刚</span></div><div class="ntitle">${d.title}</div><div class="nbody">${body}</div><div class="nfoot"><span>${d.route}</span><span>已脱敏 · 保留去重与已读撤销</span></div>`;
+  document.getElementById('mac-new').innerHTML = `<div class="ntop"><span style="display:flex;align-items:center;gap:6px"><span class="icon-slot" style="width:16px;height:16px;border-radius:4px"><img data-nomoto-icon alt=""></span>NoMoTo · macOS 原生通知</span><span>刚刚</span></div><div class="ntitle">${d.title}</div><div class="nsub">${d.sub}</div><div class="nbody">${body}</div><div class="nfoot"><span>${d.route}</span><span>自动唤起并切至对应标签</span></div>`;
+  hydrateIcons(document.getElementById('mac-new'));
+}
+document.querySelectorAll('[data-nkind]').forEach(b => b.addEventListener('click', () => { nkind = b.dataset.nkind; renderNotif(); }));
+document.querySelectorAll('[data-nexp]').forEach(b => b.addEventListener('click', () => { nexp = b.dataset.nexp; renderNotif(); }));
+renderNotif();
+
+// Surface 5: Design Challenge One-Click Button
+const CHALLENGE_VIEWS = {
+  ready: {
+    btnClass: 'green', btnText: '⚡ 启动设计挑战（就绪）', btnDisabled: false,
+    reason: '系统判断：已产出 PRD 与设计稿、无未决决策卡、本机有 3 个可用异构平台 → 适合立即做一轮跨平台设计挑战，再决定是否放行落盘。',
+    bannerKind: 'ok',
+    progress: ''
+  },
+  'grey-draft': {
+    btnClass: 'disabled', btnText: '启动设计挑战（暂不可用）', btnDisabled: true,
+    reason: '系统判断为灰色（暂不适合开启）：当前仍有 1 张待拍板的产品决策卡（或尚未产出 PRD / 设计稿草案）。待决策收齐、方案成型后按钮将自动变绿。',
+    bannerKind: 'warn',
+    progress: ''
+  },
+  running: {
+    btnClass: 'disabled', btnText: '设计挑战运行中（第 1/2 轮）…', btnDisabled: true,
+    reason: '异构多平台正在独立只读挑战当前 PRD、设计稿与拆解方案，不会改动任何代码或自动放行；完成后将自动回传结论到本会话。',
+    bannerKind: 'warn',
+    progress: `
+      <div class="progress-strip">
+        <div class="pstep done">✓ 第 1 棒 · 破框质疑<div style="font-size:11px">已完成 · 提出 4 条精简与漏项</div></div>
+        <div class="pstep now">● 第 2 棒 · 异构挑刺<div style="font-size:11px">核对现网源码与约束中…</div></div>
+        <div class="pstep">○ 第 3 棒 · 拆解复核<div style="font-size:11px">等待上棒完成</div></div>
+      </div>`
+  },
+  done: {
+    btnClass: 'disabled', btnText: '本版方案已挑战（修改后可再开）', btnDisabled: true,
+    reason: '本版方案已完成跨平台设计挑战并回传结论（发现 2 条高价值补漏、砍掉 1 处过度设计）。确认调整后可直接点「确认计划 · 放行落盘」；若大幅修改方案，按钮会自动重新变绿。',
+    bannerKind: 'ok',
+    progress: `
+      <div class="progress-strip">
+        <div class="pstep done">✓ 破框质疑</div>
+        <div class="pstep done">✓ 异构挑刺（第 1 轮收敛）</div>
+        <div class="pstep done">✓ 工程边界与拆解复核 · 已回传会话</div>
+      </div>`
+  }
+};
+function renderChallenge(mode) {
+  document.querySelectorAll('[data-cmode]').forEach(b => b.classList.toggle('active', b.dataset.cmode === mode));
+  const v = CHALLENGE_VIEWS[mode];
+  const stage = document.getElementById('challenge-stage');
+  stage.innerHTML = `
+    <div class="grid2">
+      <div class="box-inner">
+        <h3>网页版 &amp; Mac 桌面端 · 设计会话顶栏</h3>
+        <div class="session-action-bar">
+          <div style="margin-right:auto">
+            <strong>设计会话 · 插件面板、Mac 客户端与长文通知</strong>
+            <div style="font-size:11.5px;color:var(--muted)">阶段：方案评审中 · 未放行落盘</div>
+          </div>
+          <button class="btn-sm ${v.btnClass}" type="button" ${v.btnDisabled ? 'disabled' : ''}>${v.btnText}</button>
+          <button class="btn-sm primary" type="button">确认计划 · 放行落盘</button>
+        </div>
+        <div class="banner ${v.bannerKind}" style="margin-bottom:8px"><span>${v.reason}</span></div>
+        ${v.progress}
+        <div style="margin-top:12px;font-size:12.5px;color:var(--muted)">
+          <strong>系统灰 / 绿判断规则（透明展示，不黑箱）：</strong>
+          <ul style="margin:6px 0 0;padding-left:18px">
+            <li><strong>变绿条件（全部满足）</strong>：本会话已有成型 PRD / 设计稿或规格摘要 + 无未决产品决策卡 + 尚未放行落盘 + 无运行中挑战 + 本版方案未挑战过 + 本机至少 1 个可用平台。</li>
+            <li><strong>变灰原因（任一触发即灰并说明原因）</strong>：刚开聊还没方案 / 仍有未决决策卡 / 挑战运行中 / 本版方案已挑战未改动 / 已放行落盘 / 无可用平台。</li>
+            <li><strong>只读与安全</strong>：挑战过程只读核验、绝不写代码、绝不替主人放行计划。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="box-inner">
+        <h3>手机 App 端 · 设计会话同步并列按钮</h3>
+        <div class="mobile-mock">
+          <div class="mobile-head">
+            <span class="icon-slot"><img data-nomoto-icon alt="NoMoTo"></span>
+            <div style="flex:1;min-width:0"><strong style="font-size:13px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">插件面板、Mac 端与长文通知</strong><span style="font-size:11px;color:var(--muted)">设计会话 · 待确认</span></div>
+            <span class="badge muted">产物</span>
+          </div>
+          <div class="mobile-actions">
+            <button class="btn-sm ${v.btnClass}" type="button" ${v.btnDisabled ? 'disabled' : ''} style="font-size:11.5px;padding:8px 6px">${v.btnText}</button>
+            <button class="btn-sm primary" type="button" style="font-size:11.5px;padding:8px 6px">确认计划 · 放行落盘</button>
+          </div>
+          <div style="padding:10px 12px;font-size:12px;color:var(--muted)">
+            <div style="background:#fff;border:1px solid var(--line);border-radius:9px;padding:9px;margin-bottom:8px;color:var(--ink)">${v.reason}</div>
+            <div style="background:#fff;border:1px solid var(--line);border-radius:9px;padding:9px">下方保持完整会话阅读空间，不被按钮挤占。</div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  hydrateIcons(stage);
+}
+document.querySelectorAll('[data-cmode]').forEach(b => b.addEventListener('click', () => renderChallenge(b.dataset.cmode)));
+renderChallenge('ready');
+
+// Surface 6: Project-level Background Source Audit (anchored in real NoMoTo Overview)
+const AUDIT_NAV = `
+  <div class="web-top" style="margin-bottom:12px">
+    <div style="display:flex;align-items:center;gap:10px">
+      <span class="icon-slot" style="width:24px;height:24px;border-radius:6px"><img data-nomoto-icon alt=""></span>
+      <strong style="font-size:14px">NoMoTo</strong>
+      <div class="web-nav" style="margin-left:8px"><span class="cur">总览</span><span>调度规则</span><span>会话管理</span><span>执行轮次</span><span>待我处理 <span class="badge err" style="padding:0 6px">1</span></span><span>管理后台</span></div>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)">
+      <span>项目筛选：</span><span class="badge ok">multiagent-autoloop ▾</span>
+      <button class="btn-sm primary" type="button">＋ 新建会话</button>
+    </div>
+  </div>`;
+
+const AUDIT_VIEWS = {
+  entry: `
+    ${AUDIT_NAV}
+    <div class="grid2">
+      <div class="box-inner">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px solid var(--line);margin-bottom:12px">
+          <div>
+            <h3 style="margin:0">项目任务进度</h3>
+            <div style="font-size:12px;color:var(--muted)">串行链、并行 DAG 与后台源码体检统一在此汇总</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn-sm green" type="button">🔍 源码优化体检</button>
+            <button class="btn-sm" type="button">新建 DAG（执行授权）</button>
+          </div>
+        </div>
+        <div class="banner ok" style="margin-bottom:10px"><span><strong>总入口位置明确：</strong>就在默认首页「总览 › 项目任务进度」右上角，与「新建 DAG（执行授权）」并列（网页、Mac、手机 App 位置一致）。</span></div>
+        <div style="font-size:12.5px;color:var(--muted)">
+          当前在途任务：0 条 · <a href="#" onclick="return false" style="color:var(--accent)">查看最近源码体检历史（已归档）</a>
+        </div>
+      </div>
+      <div class="box-inner" style="border:2px solid var(--accent)">
+        <h3>点「源码优化体检」后的发起弹窗（免开会话）</h3>
+        <div class="field">
+          <label>目标项目（默认跟随顶栏当前项目）</label>
+          <input type="text" value="multiagent-autoloop（可下拉切换本机任意托管项目）" readonly>
+        </div>
+        <div class="field">
+          <label>优化方向（可多选）</label>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <span class="badge ok">✓ 提速</span>
+            <span class="badge ok">✓ 降本（省额度）</span>
+            <span class="badge ok">✓ 代码瘦身</span>
+            <span class="badge muted">架构瓶颈全面排查</span>
+          </div>
+        </div>
+        <div class="field">
+          <label>补充说明（可选，留空即按全量代码体检）</label>
+          <input type="text" placeholder="例如：重点查调度轮询耗时与测试重复跑的问题…" readonly>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px">
+          <span style="font-size:12px;color:var(--muted)">全程只读，有高价值项才发确认卡</span>
+          <button class="btn-sm primary" type="button">启动后台体检</button>
+        </div>
+      </div>
+    </div>`,
+  running: `
+    ${AUDIT_NAV}
+    <div class="box-inner">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        <div>
+          <h3 style="margin:0">项目任务进度 · 后台源码优化体检进行中</h3>
+          <div style="font-size:12px;color:var(--muted)">项目：multiagent-autoloop · 无需打开或守着任何会话，Hub 后台自动推进</div>
+        </div>
+        <span class="badge warn">后台只读体检中 · 第 1/2 轮</span>
+      </div>
+      <div class="progress-strip">
+        <div class="pstep done">✓ 第 1 棒 · 破框扫描<div style="font-size:11px">定位 5 处高耗时/高消耗候选</div></div>
+        <div class="pstep now">● 第 2 棒 · 异构源码挑刺<div style="font-size:11px">对照源码与单测证伪中…</div></div>
+        <div class="pstep">○ 第 3 棒 · 工程边界复核<div style="font-size:11px">整理存活清单与 DAG 方案</div></div>
+      </div>
+      <div style="margin-top:10px;font-size:12px;color:var(--muted)">兼容入口：如果在任意会话里口头提出源码性能/成本体检，系统同样转入此后台任务并在本面板呈现进度。</div>
+    </div>`,
+  card: `
+    ${AUDIT_NAV}
+    <div class="box-inner" style="border-left:4px solid var(--accent)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+        <strong style="font-size:15px">「待我处理」页 · 源码体检发现 2 项高价值优化，是否自动建 DAG 落地？</strong>
+        <span class="badge ok">已同步推送手机 &amp; Mac 长文通知</span>
+      </div>
+      <p class="subtle" style="margin-bottom:10px">本次对 <strong>multiagent-autoloop</strong> 的后台只读体检已筛掉 3 项易误伤假设，以下 2 项通过异构源码反证与回归边界复核（完整报告可点开查阅）：</p>
+      <div class="p-list" style="margin-bottom:14px">
+        <div class="p-row">
+          <div><strong>1. 按干净提交缓存已通过的测试结果</strong><div style="font-size:12px;color:var(--muted)">预期收益：重复验测耗时下降约 70% · 风险：低（仅命中完全一致的干净快照，零漏测）</div></div>
+          <span class="badge ok">存活</span>
+        </div>
+        <div class="p-row">
+          <div><strong>2. 轮询热点改为增量游标读取</strong><div style="font-size:12px;color:var(--muted)">预期收益：后台 I/O 与模型上下文体积减半 · 风险：低（保留全量回退路径）</div></div>
+          <span class="badge ok">存活</span>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn-sm primary" type="button">✓ 批准并自动建 DAG 执行（开发 + 独立审阅）</button>
+        <button class="btn-sm" type="button">暂不改动（仅归档体检报告）</button>
+      </div>
+    </div>`,
+  silent: `
+    ${AUDIT_NAV}
+    <div class="box-inner">
+      <h3>无高价值发现 · 静默归档到「项目任务进度 › 体检历史」</h3>
+      <div class="banner ok" style="margin-bottom:10px"><span><strong>本次后台源码体检未发现高性价比存活项</strong>：全部候选在异构挑刺阶段均被证伪或收益低于改动风险。</span></div>
+      <ul class="step-list">
+        <li><strong>不进「待我处理」、不发系统弹窗打扰主人</strong>，也不消耗后续开发与审阅模型额度。</li>
+        <li>完整只读体检报告自动沉淀在「项目任务进度 › 体检历史（已归档）」，随时可回查每条证伪依据。</li>
+      </ul>
+    </div>`
+};
+function renderAudit(mode) {
+  document.querySelectorAll('[data-amode]').forEach(b => b.classList.toggle('active', b.dataset.amode === mode));
+  const stage = document.getElementById('audit-stage');
+  stage.innerHTML = AUDIT_VIEWS[mode];
+  hydrateIcons(stage);
+}
+document.querySelectorAll('[data-amode]').forEach(b => b.addEventListener('click', () => renderAudit(b.dataset.amode)));
+renderAudit('entry');
+</script>
+</body>
+</html>

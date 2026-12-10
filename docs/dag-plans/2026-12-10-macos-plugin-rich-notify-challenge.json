@@ -1,0 +1,278 @@
+{
+  "plan_id": "2026-12-10-macos-plugin-rich-notify-challenge",
+  "title": "NoMoTo 行业标准插件面板、Mac 多控制台客户端、双端长文通知、双模式挑战编排与会话智能标题",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-10",
+  "decisionRef": "conversation:9d8f02ad-9cc3-4e92-ab61-eb8155b76d83 主人确认并放行 PRD、6 屏设计稿及 d-plugin-route-v2 / d-mac-notify-lifecycle / d-dmg-distribution / d-opt-chain-split-v2",
+  "documents": {
+    "prd": "docs/2026-12-10-macos-plugin-notify-prd.md",
+    "spec": "docs/2026-12-10-macos-plugin-notify-spec.md",
+    "issues": "docs/2026-12-10-macos-plugin-notify-issues.md"
+  },
+  "design": {
+    "manifestPath": "docs/design/2026-12-10-macos-plugin-notify/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-10-macos-plugin-notify/design-approval.json"
+  },
+  "optionalHighRiskActions": [],
+  "nodes": [
+    {
+      "id": "session-semantic-title",
+      "title": "修复会话首轮智能摘要标题（参考 Codex 异步语义提炼并锁定）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "已确认 PRD 与 Spec §2.1；现网 src/session-title.mjs 仅按标点切句并截断前 16 字，未做语义提炼。",
+        "output": "在 src/session-title.mjs 与 src/scheduling-session.mjs 实现参考 Codex 的首轮语义摘要标题机制：剥除续跑与升级包装并脱敏后，会话创建即时落占位标题不阻塞首轮响应，同时异步优先采纳宿主结构化标题事件或调用低成本 light 档无工具只读摘要生成 8–24 字准确任务标题；生成后设置 taskTitleLocked 永久锁定并写穿归档，同步用于网页/Mac/App 列表、顶栏与系统通知。",
+        "error_behavior": "轻量摘要调用失败、超时、频限或返回空/疑似凭据文本时，记录脱敏诊断并安全回退本地提取，绝不阻塞会话创建与对话；续跑会话沿用已锁定标题不改名。",
+        "acceptance_example": "单测覆盖长背景口语首句、普通升设计会话包装、多轮对话后标题不变、续跑沿用锁定标题、摘要超时/失败兜底及凭据脱敏；npm test 相关套件全绿。",
+        "files": [
+          "src/session-title.mjs",
+          "src/scheduling-session.mjs",
+          "test/session-title.test.mjs",
+          "test/scheduling-session.test.mjs"
+        ]
+      },
+      "issue": 833,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/833"
+    },
+    {
+      "id": "rich-notifications-dual",
+      "title": "取消 30 字上限，升级手机端与 Mac 端双端长文本系统通知",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "已确认 PRD、Spec §2.2 与设计基线 surface rich-notifications；现网 src/push-dispatch.mjs 硬压 30 字总预算且 Android 未启用大文本展开。",
+        "output": "更新 mobile/src/features/notifications/contract.mjs 为 5 类通知构建 title/subtitle/shortBody/longBody（保留 redactSecrets 脱敏、去重键、角标与路由）；移除 src/push-dispatch.mjs 30 字上限，按 4096B 安全字节预算动态截断（不拆坏多字节/代理对字符）并启用华为推送 style=1 big_title/big_body；在 Android NotifyChannels.java 启用 NotificationCompat.BigTextStyle；更新 src/notifier.mjs 与界面权限恢复提示支持 Mac 原生副标题与多行长正文。",
+        "error_behavior": "任何超长中文/Emoji 载荷不得超过华为 4096B 上限导致拒收，也不得截断成非法 UTF-16；敏感凭据必须保持脱敏；通知发送失败绝不阻塞控制台主流程。",
+        "acceptance_example": "覆盖 5 类通知折叠与展开文案、4096B 边界中文/Emoji 截断、BigTextStyle 构造、凭据脱敏与去重/已读撤销回归测试；npm test 与浏览器回归通过。",
+        "files": [
+          "mobile/src/features/notifications/contract.mjs",
+          "src/push-dispatch.mjs",
+          "src/notifier.mjs",
+          "mobile/app/native/java/cool/autoloop/console/notify/NotifyChannels.java",
+          "mobile/app/native/java/cool/autoloop/console/push/AutoLoopPushService.java",
+          "public/notify-banner.mjs",
+          "test/notifications.test.mjs",
+          "test/push-dispatch.test.mjs",
+          "test/notifier.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "rich-notifications"
+          ],
+          "viewports": [
+            "1440x900",
+            "390x844"
+          ],
+          "states": [
+            "reply-expanded",
+            "reply-collapsed",
+            "todo-expanded",
+            "permission-expanded",
+            "node-done-expanded",
+            "chain-done-expanded",
+            "permission-denied-hint"
+          ],
+          "interactions": [
+            "expand-long-notification",
+            "click-route-to-target"
+          ]
+        }
+      },
+      "issue": 834,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/834"
+    },
+    {
+      "id": "session-mcp-plugins",
+      "title": "会话管理接入行业标准插件（MCP / MCP Apps 隔离面板）与一键导入本机配置",
+      "depends_on": [
+        "session-semantic-title"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "heavy",
+      "risk": [
+        "security"
+      ],
+      "contract": {
+        "input": "已确认 PRD（d-plugin-route-v2）、Spec §2.3 与设计基线 surface session-plugin-panel。",
+        "output": "新增 src/session-plugins.mjs 管理 AGENT_AUTOLOOP_HOME/plugins.json（0600 原子写入）、只读扫描本机 Codex/Claude Code/Antigravity 标准 MCP 配置一键导入（绝不改写原宿主配置）、受控 MCP Apps 面板代理；在 src/server.mjs 暴露受同源与写边界保护的插件路由；在 src/scheduling-session.mjs 跨宿主向 ACP 会话注入已启用 MCP 服务并沿用权限审批；在 public/session-plugins.mjs、public/app.mjs、public/styles.css 实现会话插件入口、列表（标明有/无面板）、一键导入弹窗与严格沙箱隔离面板（sandbox=allow-scripts、禁止同源访问控制台密钥）。",
+        "error_behavior": "插件进程崩溃、超时或面板加载失败时在面板区给出错误与重试入口，左侧对话流与输入框草稿完好保留；导入遇到重复项自动跳过、非法配置拒绝入库；前端永不回显凭据明文。",
+        "acceptance_example": "以真实标准 MCP Apps 插件（含测试夹具覆盖无面板与失败路径）完成发现、调用、沙箱面板交互、一键导入只读核验、断线保草稿与凭据隔离单测及浏览器回归。",
+        "files": [
+          "src/session-plugins.mjs",
+          "src/server.mjs",
+          "src/scheduling-session.mjs",
+          "public/session-plugins.mjs",
+          "public/app.mjs",
+          "public/styles.css",
+          "test/session-plugins.test.mjs",
+          "test/browser-session-plugins.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "session-plugin-panel"
+          ],
+          "viewports": [
+            "1440x900",
+            "390x844"
+          ],
+          "states": [
+            "panel-open",
+            "plugin-list",
+            "local-import",
+            "plugin-error"
+          ],
+          "interactions": [
+            "toggle-plugin",
+            "open-sandbox-panel",
+            "import-local-mcp",
+            "retry-after-error"
+          ]
+        }
+      },
+      "issue": 835,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/835"
+    },
+    {
+      "id": "challenge-and-source-audit",
+      "title": "拆分为设计会话「启动设计挑战」灰/绿一键按钮与「总览」后台源码优化体检总入口",
+      "depends_on": [
+        "session-mcp-plugins"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-3",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "已确认 PRD（d-opt-chain-split-v2）、Spec §2.4 与设计基线 surfaces design-challenge-button、project-source-audit；复用现有 src/opt-chain.mjs 与 src/opt-chain-sweep.mjs。",
+        "output": "扩展 src/opt-chain.mjs 与 src/opt-chain-sweep.mjs 拆分 design-challenge 与 source-audit 双模式：新增纯函数 evaluateDesignChallengeReadiness 精确判定灰/绿状态与原因；网页与手机 App 设计会话顶部与「确认计划·放行落盘」并列渲染「启动设计挑战」按钮及三棒进度条；在默认首页「总览 › 项目任务进度」右上角紧挨「新建 DAG（执行授权）」新增「源码优化体检」总入口与发起弹窗（免开会话、联动项目筛选、兼容会话口头触发），在途进度直显于项目任务进度，发现高价值存活项自动在「待我处理」发确认卡且主人点批准后自动建 DAG 启动，无高价值发现静默归档到体检历史。",
+        "error_behavior": "方案未成型、有未决决策卡、挑战运行中、本版方案已挑战未改、已放行或本机无可用平台时按钮必须呈灰色并明示原因；设计挑战绝不写代码或自动放行；后台源码体检未经主人点击确认卡绝不擅自建 DAG 改代码。",
+        "acceptance_example": "单测覆盖全部灰/绿条件矩阵、双模式提示词边界、高价值存活发卡+批准建 DAG 与无发现静默归档；网页与移动端浏览器回归覆盖总入口、弹窗与并列按钮状态。",
+        "files": [
+          "src/opt-chain.mjs",
+          "src/opt-chain-sweep.mjs",
+          "src/server.mjs",
+          "public/index.html",
+          "public/views.mjs",
+          "public/app.mjs",
+          "public/styles.css",
+          "mobile/src/features/sessions/views.mjs",
+          "mobile/app/www/pages/sessions.mjs",
+          "mobile/app/www/pages/core.mjs",
+          "mobile/src/core/pages.mjs",
+          "test/opt-chain-split.test.mjs",
+          "test/browser-challenge-audit.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "design-challenge-button",
+            "project-source-audit"
+          ]
+        }
+      },
+      "issue": 836,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/836"
+    },
+    {
+      "id": "macos-desktop-client",
+      "title": "构建 Mac 桌面端：官方满幅图标、App 式绑定页、多控制台并行标签与菜单栏常驻通知",
+      "depends_on": [
+        "rich-notifications-dual"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "heavy",
+      "risk": [
+        "security"
+      ],
+      "contract": {
+        "input": "rich-notifications-dual 已合入；PRD（d-mac-notify-lifecycle）、Spec §2.5 与设计基线 surfaces mac-binding-and-dmg、mac-console-tabs；官方原图标资产 docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons/。",
+        "output": "在独立目录 desktop/ 实现 macOS 客户端（Electron）：① 对标 App 端的「绑定控制台」页（粘贴绑定码、选二维码截图识别、摄像头扫码、设备名、备用地址及多台管理），严格区分网页端发码页；② 类浏览器多控制台并行保活标签栏，每个控制台独立 WebContentsView 与 partition 隔离存储，设备令牌存于 safeStorage/Keychain；切换标签不重载、保留会话与草稿，关闭标签保留绑定，解绑撤销访问并关闭标签，单台断线隔离；③ 关窗口自动常驻顶部菜单栏（官方透明单色图标），前台/后台/关窗三态发送 5 类多行原生通知并点击定位对应控制台标签与事项，彻底退出（Cmd+Q）停止弹窗，权限关闭可恢复提示。",
+        "error_behavior": "不得泄露控制台主密钥；不同控制台 Cookie/存储/令牌严禁串权；已解绑来源立即停发通知且不可打开受限历史；未绑设备无法进入主界面。",
+        "acceptance_example": "自动化测试覆盖双控制台绑定、标签切换保活与隔离、关闭标签 vs 解绑、单台离线隔离、五类长文通知点击路由、关窗常驻与彻底退出停推。",
+        "files": [
+          "desktop/package.json",
+          "desktop/src/main.mjs",
+          "desktop/src/preload.mjs",
+          "desktop/src/binding-store.mjs",
+          "desktop/src/shell.html",
+          "desktop/src/shell.css",
+          "desktop/src/shell.mjs",
+          "desktop/test/desktop-tabs-binding.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "mac-binding-and-dmg",
+            "mac-console-tabs"
+          ]
+        }
+      },
+      "issue": 837,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/837"
+    },
+    {
+      "id": "macos-dmg-packaging",
+      "title": "Apple Silicon DMG 打包脚本、官方满幅图标生成、SHA-256 校验与首次打开指引",
+      "depends_on": [
+        "macos-desktop-client"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-3",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "macos-desktop-client 已合入；PRD（d-dmg-distribution）与 Spec §2.6；官方图标素材 old-o-.png 与 old-Tr.png。",
+        "output": "新增 desktop/scripts/gen-mac-icons.mjs（从官方图标裁去透明外留白生成满幅无白底 .icns 及透明单色菜单栏模板图）、desktop/scripts/build-dmg.mjs（构建 Apple Silicon arm64 DMG、校验体积 < 300MB、校验不含运行目录/rules.json/密钥、产出同名 .sha256）以及 docs/install/macos-dmg-guide.md（含 SHA-256 校验、拖拽安装、未公证首次打开 Gatekeeper 放行与卸载回退说明）。",
+        "error_behavior": "DMG 超 300MB、缺失或混入真实运行目录/密钥、SHA-256 校验不一致或图标带双层白底时构建必须失败退出，禁止静默产出坏包。",
+        "acceptance_example": "desktop/test/dmg-build.test.mjs 覆盖图标满幅生成、体积上限守门、敏感文件拦截与 SHA-256 一致性；Apple Silicon 本机构建出可挂载的 .dmg 与 .sha256。",
+        "files": [
+          "desktop/scripts/gen-mac-icons.mjs",
+          "desktop/scripts/build-dmg.mjs",
+          "docs/install/macos-dmg-guide.md",
+          "desktop/test/dmg-build.test.mjs"
+        ]
+      },
+      "issue": 838,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/838"
+    },
+    {
+      "id": "integration-review",
+      "title": "独立整链整合审阅与多端/真机验收汇总",
+      "depends_on": [
+        "challenge-and-source-audit",
+        "macos-dmg-packaging"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "全部 6 个业务节点已合入 PR、独立 Review、设计基线 6 屏清单与 PRD 成功标准。",
+        "output": "只读独立整合审阅：核对 6 屏设计基线全覆盖、官方满幅无白底图标、Mac 绑定与双控制台切换、真实 MCP Apps 插件面板、双端 5 类长文通知、设计挑战灰/绿按钮、总览后台源码体检与会话智能标题；运行全量单测与浏览器回归，输出 docs/2026-12-10-macos-plugin-notify-acceptance.md 并记录 Apple Silicon 真机验收项与未覆盖边界。",
+        "error_behavior": "发现 P0–P2 阻断收口并退回对应节点；未做真机实测的项如实标明待真机验收，绝不以 mock 冒充真机结果；不部署、不改真实规则。",
+        "acceptance_example": "npm test、npm run test:browser 与桌面端测试全绿；6 屏设计面全部核验；独立 Review P0–P2 清零。",
+        "files": [
+          "docs/2026-12-10-macos-plugin-notify-acceptance.md"
+        ]
+      },
+      "issue": 839,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/839"
+    }
+  ],
+  "github": {
+    "epic": 832,
+    "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/832"
+  },
+  "revision": 1
+}
