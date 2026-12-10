@@ -1,0 +1,1242 @@
+// 会话标准插件（MCP / MCP Apps）控制面服务：
+// - 原子持久化 AGENT_AUTOLOOP_HOME/plugins.json（0600 权限，共用状态锁）
+// - 只读扫描本机 Codex / Claude Code / Antigravity 标准 MCP 配置并一键导入（绝不改写原宿主配置）
+// - 真实标准 MCP（stdio / Streamable HTTP）发现、工具调用代理与 MCP Apps ui:// 面板资源读取
+// - 凭据隔离：明文密钥绝不入库或回显前端，仅按显式环境变量引用（envRefs / headerRefs）管理；
+//   ownerKey 绝不注入插件子进程环境或面板内容。
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { withStateLockAsync } from './detour.mjs';
+import { redactSecrets } from '../mobile/src/features/notifications/contract.mjs';
+
+export const PLUGINS_FILE_NAME = 'plugins.json';
+const PLUGINS_SCHEMA = 1;
+const MCP_PROTOCOL_VERSION = '2025-06-18';
+const DEFAULT_TIMEOUT_MS = 10000;
+const MAX_PANEL_HTML_BYTES = 1024 * 1024;
+const MAX_FRAME_TICKETS = 50;
+const FRAME_TICKET_TTL_MS = 60 * 1000;
+
+const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
+const UI_URI_RE = /^ui:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/;
+const RESERVED_IDS = new Set(['autoloop-hub']);
+const FORBIDDEN_ENV_REFS = new Set([
+  'AGENT_AUTOLOOP_OWNER_KEY',
+  'AUTOLOOP_OWNER_KEY',
+  'OWNER_KEY',
+]);
+const SAFE_CHILD_ENV_KEYS = [
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TERM',
+  'TMPDIR', 'TEMP', 'TMP', 'SHELL', 'NODE_ENV', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS',
+];
+const SECRET_KEY_RE = /(?:token|secret|key|pass(?:word)?|auth(?:orization)?|cookie|cred(?:ential)?|bearer|private|pat|session[-_]?id)/i;
+const SECRET_VALUE_RE = /^(?:sk-|pk_|ghp_|gho_|ghu_|ghs_|figd_|xox[baprs]-|AIza|Bearer\s+\S+)/i;
+
+export class SessionPluginError extends Error {
+  constructor(message, { status = 400, code = 'PLUGIN_ERROR' } = {}) {
+    super(message);
+    this.name = 'SessionPluginError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function isSecretKey(name) {
+  return SECRET_KEY_RE.test(String(name || ''));
+}
+
+export function looksLikeSecretValue(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return false;
+  return SECRET_VALUE_RE.test(text) || redactSecrets(text) !== text;
+}
+
+function normalizePluginId(raw) {
+  const value = String(raw || '').trim().toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!value || !PLUGIN_ID_RE.test(value)) {
+    throw new SessionPluginError('插件 ID 不合法（仅支持小写字母、数字、点、下划线、中划线，最长 64 字符）');
+  }
+  if (RESERVED_IDS.has(value)) {
+    throw new SessionPluginError(`插件 ID「${value}」为控制台保留名称，不能覆盖`);
+  }
+  return value;
+}
+
+function validateEnvRefName(name) {
+  const key = String(name || '').trim();
+  if (!ENV_NAME_RE.test(key)) throw new SessionPluginError(`环境变量引用名不合法：${key || '(空)'}`);
+  if (FORBIDDEN_ENV_REFS.has(key.toUpperCase())) {
+    throw new SessionPluginError(`禁止插件引用控制台敏感密钥环境变量：${key}`);
+  }
+  return key;
+}
+
+function extractEnvRef(value) {
+  const text = String(value ?? '').trim();
+  const brace = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(text);
+  if (brace) return brace[1];
+  const bare = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(text);
+  if (bare) return bare[1];
+  return null;
+}
+
+function sanitizeEnvInputs({ env = {}, envRefs = [] } = {}) {
+  const refSet = new Set();
+  const plainEnv = {};
+  for (const item of Array.isArray(envRefs) ? envRefs : []) {
+    refSet.add(validateEnvRefName(item));
+  }
+  if (env && typeof env === 'object' && !Array.isArray(env)) {
+    for (const [rawKey, rawVal] of Object.entries(env)) {
+      const key = String(rawKey || '').trim();
+      if (!ENV_NAME_RE.test(key)) throw new SessionPluginError(`环境变量名不合法：${key || '(空)'}`);
+      if (FORBIDDEN_ENV_REFS.has(key.toUpperCase())) {
+        throw new SessionPluginError(`禁止插件配置控制台敏感密钥环境变量：${key}`);
+      }
+      const val = String(rawVal ?? '');
+      const ref = extractEnvRef(val);
+      if (ref) {
+        refSet.add(validateEnvRefName(ref));
+      } else if (isSecretKey(key) || looksLikeSecretValue(val)) {
+        // 凭据类环境变量绝不落盘或回显明文，转为按同名环境变量显式引用
+        refSet.add(key);
+      } else {
+        plainEnv[key] = val;
+      }
+    }
+  }
+  return { plainEnv, envRefs: [...refSet].sort() };
+}
+
+function sanitizeHeaderInputs({ headers = {}, headerRefs = {} } = {}) {
+  const cleanRefs = {};
+  const plainHeaders = {};
+  if (headerRefs && typeof headerRefs === 'object' && !Array.isArray(headerRefs)) {
+    for (const [rawName, rawEnv] of Object.entries(headerRefs)) {
+      const name = String(rawName || '').trim();
+      if (!HEADER_NAME_RE.test(name)) throw new SessionPluginError(`HTTP 请求头名称不合法：${name || '(空)'}`);
+      cleanRefs[name] = validateEnvRefName(rawEnv);
+    }
+  }
+  if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+    for (const [rawName, rawVal] of Object.entries(headers)) {
+      const name = String(rawName || '').trim();
+      if (!HEADER_NAME_RE.test(name)) throw new SessionPluginError(`HTTP 请求头名称不合法：${name || '(空)'}`);
+      const val = String(rawVal ?? '');
+      const ref = extractEnvRef(val);
+      if (ref) {
+        cleanRefs[name] = validateEnvRefName(ref);
+      } else if (isSecretKey(name) || looksLikeSecretValue(val)) {
+        // 敏感 HTTP 请求头不保存明文；若未指定引用则由用户在运行环境配置对应引用
+        const envGuess = `MCP_${name.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`;
+        if (!cleanRefs[name] && !FORBIDDEN_ENV_REFS.has(envGuess)) cleanRefs[name] = envGuess;
+      } else {
+        plainHeaders[name] = val;
+      }
+    }
+  }
+  return { plainHeaders, headerRefs: cleanRefs };
+}
+
+function validateHttpUrl(raw) {
+  const text = String(raw || '').trim();
+  if (!text) throw new SessionPluginError('HTTP 插件必须提供合法的 http/https 地址');
+  let parsed;
+  try { parsed = new URL(text); } catch {
+    throw new SessionPluginError(`HTTP 插件地址格式不合法：${text}`);
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new SessionPluginError(`HTTP 插件仅允许 http/https 协议，拒绝：${parsed.protocol}`);
+  }
+  return parsed.toString();
+}
+
+function validatePanelUri(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const text = String(raw).trim();
+  if (!UI_URI_RE.test(text)) {
+    throw new SessionPluginError(`面板资源 URI 必须使用标准 MCP Apps ui:// 协议：${text}`);
+  }
+  return text;
+}
+
+function normalizePluginInput(input, { existing = null, now = new Date().toISOString() } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new SessionPluginError('插件配置必须是 JSON 对象');
+  }
+  const id = existing ? existing.id : normalizePluginId(input.id || input.name);
+  const name = String(input.name ?? existing?.name ?? id).trim();
+  if (!name || name.length > 100) throw new SessionPluginError('插件名称不能为空且不超过 100 字');
+  const description = String(input.description ?? existing?.description ?? '').trim().slice(0, 300);
+  const transport = String(input.transport ?? existing?.transport ?? '').trim().toLowerCase();
+  if (!['stdio', 'http'].includes(transport)) {
+    throw new SessionPluginError('插件传输方式仅支持 stdio 或 http');
+  }
+
+  let command = null;
+  let args = [];
+  let url = null;
+  let plainEnv = existing?.plainEnv ? { ...existing.plainEnv } : {};
+  let envRefs = existing?.envRefs ? [...existing.envRefs] : [];
+  let plainHeaders = existing?.plainHeaders ? { ...existing.plainHeaders } : {};
+  let headerRefs = existing?.headerRefs ? { ...existing.headerRefs } : {};
+
+  if (transport === 'stdio') {
+    command = String(input.command ?? existing?.command ?? '').trim();
+    if (!command || /[\0\r\n]/.test(command)) {
+      throw new SessionPluginError('stdio 插件必须提供合法的启动命令（command）');
+    }
+    const rawArgs = input.args !== undefined ? input.args : (existing?.args || []);
+    if (!Array.isArray(rawArgs) || rawArgs.length > 64) {
+      throw new SessionPluginError('stdio 插件参数（args）必须是长度不超过 64 的字符串数组');
+    }
+    args = rawArgs.map(arg => {
+      const value = String(arg ?? '');
+      if (/[\0]/.test(value)) throw new SessionPluginError('插件启动参数不能包含空字节');
+      return value;
+    });
+    if (input.env !== undefined || input.plainEnv !== undefined || input.envRefs !== undefined || !existing) {
+      const sanitized = sanitizeEnvInputs({
+        env: input.env ?? input.plainEnv ?? (existing ? existing.plainEnv : {}),
+        envRefs: input.envRefs ?? (existing ? existing.envRefs : []),
+      });
+      plainEnv = sanitized.plainEnv;
+      envRefs = sanitized.envRefs;
+    }
+    plainHeaders = {};
+    headerRefs = {};
+  } else {
+    url = validateHttpUrl(input.url ?? existing?.url ?? '');
+    if (input.headers !== undefined || input.plainHeaders !== undefined || input.headerRefs !== undefined || !existing) {
+      const sanitized = sanitizeHeaderInputs({
+        headers: input.headers ?? input.plainHeaders ?? (existing ? existing.plainHeaders : {}),
+        headerRefs: input.headerRefs ?? (existing ? existing.headerRefs : {}),
+      });
+      plainHeaders = sanitized.plainHeaders;
+      headerRefs = sanitized.headerRefs;
+    }
+    plainEnv = {};
+    envRefs = [];
+  }
+
+  const panelUri = input.panelUri !== undefined ? validatePanelUri(input.panelUri) : (existing?.panelUri || null);
+  const hasPanel = input.hasPanel !== undefined ? Boolean(input.hasPanel) : (panelUri ? true : Boolean(existing?.hasPanel));
+  const enabled = input.enabled !== undefined ? Boolean(input.enabled) : (existing ? Boolean(existing.enabled) : true);
+  const source = input.source && typeof input.source === 'object'
+    ? {
+        kind: input.source.kind === 'imported' ? 'imported' : 'manual',
+        host: ['codex', 'claude', 'antigravity'].includes(input.source.host) ? input.source.host : null,
+      }
+    : (existing?.source || { kind: 'manual', host: null });
+
+  return {
+    id,
+    name,
+    description,
+    transport,
+    ...(transport === 'stdio' ? { command, args, plainEnv, envRefs } : { url, plainHeaders, headerRefs }),
+    enabled,
+    hasPanel: Boolean(hasPanel || panelUri),
+    panelUri,
+    source,
+    toolsCount: Number.isInteger(input.toolsCount) ? input.toolsCount : (existing?.toolsCount ?? null),
+    lastDiscoveredAt: input.lastDiscoveredAt ?? existing?.lastDiscoveredAt ?? null,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+}
+
+function toPublicPlugin(plugin) {
+  return {
+    id: plugin.id,
+    name: plugin.name,
+    description: plugin.description || '',
+    transport: plugin.transport,
+    ...(plugin.transport === 'stdio'
+      ? {
+          command: plugin.command,
+          args: [...(plugin.args || [])],
+          plainEnv: { ...(plugin.plainEnv || {}) },
+          envRefs: [...(plugin.envRefs || [])],
+        }
+      : {
+          url: plugin.url,
+          plainHeaders: { ...(plugin.plainHeaders || {}) },
+          headerRefs: { ...(plugin.headerRefs || {}) },
+        }),
+    enabled: Boolean(plugin.enabled),
+    hasPanel: Boolean(plugin.hasPanel),
+    panelUri: plugin.panelUri || null,
+    source: plugin.source || { kind: 'manual', host: null },
+    toolsCount: plugin.toolsCount ?? null,
+    lastDiscoveredAt: plugin.lastDiscoveredAt || null,
+    createdAt: plugin.createdAt,
+    updatedAt: plugin.updatedAt,
+  };
+}
+
+function transportSignature(plugin) {
+  if (plugin.transport === 'stdio') {
+    return `stdio:${plugin.command}\0${(plugin.args || []).join('\0')}`;
+  }
+  return `http:${plugin.url}`;
+}
+
+// ---------- 只读 TOML 解析（仅针对 Codex config.toml 的 [mcp_servers.*] 段） ----------
+function stripTomlComment(line) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDouble) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else {
+      if (ch === '"') inDouble = true;
+      else if (ch === "'") inSingle = true;
+      else if (ch === '#') return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parseTomlValue(raw) {
+  const text = raw.trim();
+  if (!text) return '';
+  if (text === 'true') return true;
+  if (text === 'false') return false;
+  if (/^-?\d+(?:\.\d+)?$/.test(text)) return Number(text);
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+    if (text.startsWith("'")) return text.slice(1, -1);
+    try { return JSON.parse(text); } catch { return text.slice(1, -1); }
+  }
+  if (text.startsWith('[') && text.endsWith(']')) {
+    const inner = text.slice(1, -1).trim();
+    if (!inner) return [];
+    const items = [];
+    let cur = '';
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (inDouble) {
+        cur += ch;
+        if (escaped) { escaped = false; continue; }
+        if (ch === '\\') { escaped = true; continue; }
+        if (ch === '"') inDouble = false;
+      } else if (inSingle) {
+        cur += ch;
+        if (ch === "'") inSingle = false;
+      } else if (ch === ',') {
+        if (cur.trim()) items.push(parseTomlValue(cur));
+        cur = '';
+      } else {
+        if (ch === '"') inDouble = true;
+        else if (ch === "'") inSingle = true;
+        cur += ch;
+      }
+    }
+    if (cur.trim()) items.push(parseTomlValue(cur));
+    return items;
+  }
+  if (text.startsWith('{') && text.endsWith('}')) {
+    const inner = text.slice(1, -1).trim();
+    const obj = {};
+    if (!inner) return obj;
+    for (const pair of inner.split(',')) {
+      const eq = pair.indexOf('=');
+      if (eq < 0) continue;
+      const k = pair.slice(0, eq).trim().replace(/^["']|["']$/g, '');
+      const v = parseTomlValue(pair.slice(eq + 1));
+      if (k) obj[k] = v;
+    }
+    return obj;
+  }
+  return text;
+}
+
+function splitSectionPath(header) {
+  const parts = [];
+  let cur = '';
+  let inQuote = null;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i];
+    if (inQuote) {
+      if (ch === inQuote) inQuote = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      inQuote = ch;
+    } else if (ch === '.') {
+      parts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+export function parseCodexMcpToml(text) {
+  const servers = {};
+  let section = null;
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+    const head = /^\[([^\[\]]+)\]$/.exec(line);
+    if (head) {
+      const parts = splitSectionPath(head[1].trim());
+      if (parts[0] === 'mcp_servers' && parts[1]) {
+        const id = parts[1];
+        const sub = parts[2] || null;
+        servers[id] ||= {};
+        section = { id, sub };
+      } else {
+        section = null;
+      }
+      continue;
+    }
+    if (!section) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim().replace(/^["']|["']$/g, '');
+    const value = parseTomlValue(line.slice(eq + 1));
+    if (!key) continue;
+    if (section.sub) {
+      servers[section.id][section.sub] ||= {};
+      servers[section.id][section.sub][key] = value;
+    } else {
+      servers[section.id][key] = value;
+    }
+  }
+  return servers;
+}
+
+const HOST_LABELS = Object.freeze({
+  codex: 'Codex',
+  claude: 'Claude Code',
+  antigravity: 'Antigravity',
+});
+
+function parseHostEntry(host, originFile, rawKey, rawEntry, existingList) {
+  const candidateKey = `${host}:${rawKey}`;
+  const entry = rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry) ? rawEntry : null;
+  const fallbackId = String(rawKey || '').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'unknown';
+  if (!entry) {
+    return {
+      candidateKey,
+      id: fallbackId,
+      name: String(rawKey || ''),
+      host,
+      hostLabel: HOST_LABELS[host],
+      originFile: path.basename(originFile),
+      transport: 'unknown',
+      hasPanel: false,
+      panelUri: null,
+      envRefs: [],
+      duplicate: false,
+      duplicateOf: null,
+      invalid: true,
+      invalidReason: '配置项不是合法对象',
+    };
+  }
+  const hasUrl = Boolean(entry.url || entry.serverUrl || entry.httpUrl);
+  const transport = hasUrl && !entry.command ? 'http' : 'stdio';
+  const rawPanelUri = entry.panelUri || entry._meta?.ui?.resourceUri || entry._meta?.['ui/resourceUri'] || null;
+  const payload = {
+    id: rawKey,
+    name: String(entry.name || rawKey),
+    description: String(entry.description || ''),
+    transport,
+    ...(transport === 'stdio'
+      ? {
+          command: entry.command,
+          args: Array.isArray(entry.args) ? entry.args : [],
+          env: entry.env && typeof entry.env === 'object' ? entry.env : {},
+        }
+      : {
+          url: entry.url || entry.serverUrl || entry.httpUrl,
+          headers: (entry.headers || entry.http_headers) && typeof (entry.headers || entry.http_headers) === 'object'
+            ? (entry.headers || entry.http_headers) : {},
+        }),
+    ...(rawPanelUri ? { panelUri: rawPanelUri, hasPanel: true } : { hasPanel: Boolean(entry.hasPanel) }),
+    source: { kind: 'imported', host },
+  };
+
+  try {
+    const normalized = normalizePluginInput(payload);
+    const sig = transportSignature(normalized);
+    const dup = existingList.find(item => item.id === normalized.id || transportSignature(item) === sig) || null;
+    return {
+      candidateKey,
+      id: normalized.id,
+      name: normalized.name,
+      description: normalized.description,
+      host,
+      hostLabel: HOST_LABELS[host],
+      originFile: path.basename(originFile),
+      transport: normalized.transport,
+      hasPanel: normalized.hasPanel,
+      panelUri: normalized.panelUri,
+      envRefs: normalized.envRefs || [],
+      headerRefs: normalized.headerRefs || {},
+      duplicate: Boolean(dup),
+      duplicateOf: dup ? dup.id : null,
+      invalid: false,
+      invalidReason: null,
+      _normalized: normalized,
+    };
+  } catch (error) {
+    return {
+      candidateKey,
+      id: fallbackId,
+      name: String(entry.name || rawKey),
+      host,
+      hostLabel: HOST_LABELS[host],
+      originFile: path.basename(originFile),
+      transport,
+      hasPanel: false,
+      panelUri: null,
+      envRefs: [],
+      duplicate: false,
+      duplicateOf: null,
+      invalid: true,
+      invalidReason: error.message,
+    };
+  }
+}
+
+function readJsonQuiet(file) {
+  if (!existsSync(file)) return null;
+  try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+function readTextQuiet(file) {
+  if (!existsSync(file)) return null;
+  try { return readFileSync(file, 'utf8'); } catch { return null; }
+}
+
+export function scanLocalMcpConfigs({ home = homedir(), codexHome = null, env = process.env, existingPlugins = [] } = {}) {
+  const candidates = [];
+  const seenKeys = new Set();
+  const push = item => {
+    if (seenKeys.has(item.candidateKey)) return;
+    seenKeys.add(item.candidateKey);
+    candidates.push(item);
+  };
+
+  // 1. Codex（只读 config.toml）
+  const resolvedCodexHome = codexHome || env.CODEX_HOME || path.join(home, '.codex');
+  const codexToml = path.join(resolvedCodexHome, 'config.toml');
+  const tomlText = readTextQuiet(codexToml);
+  if (tomlText) {
+    const parsed = parseCodexMcpToml(tomlText);
+    for (const [key, entry] of Object.entries(parsed)) {
+      push(parseHostEntry('codex', codexToml, key, entry, existingPlugins));
+    }
+  }
+
+  // 2. Claude Code（只读 ~/.claude.json、~/.claude/settings.json、~/.claude/mcp.json）
+  for (const file of [
+    path.join(home, '.claude.json'),
+    path.join(home, '.claude', 'settings.json'),
+    path.join(home, '.claude', 'mcp.json'),
+  ]) {
+    const data = readJsonQuiet(file);
+    const map = data?.mcpServers;
+    if (map && typeof map === 'object' && !Array.isArray(map)) {
+      for (const [key, entry] of Object.entries(map)) {
+        push(parseHostEntry('claude', file, key, entry, existingPlugins));
+      }
+    }
+  }
+
+  // 3. Antigravity（只读 ~/.gemini/antigravity/mcp_config.json、~/.gemini/antigravity-cli/mcp_config.json、~/.gemini/settings.json）
+  for (const file of [
+    path.join(home, '.gemini', 'antigravity', 'mcp_config.json'),
+    path.join(home, '.gemini', 'antigravity-cli', 'mcp_config.json'),
+    path.join(home, '.gemini', 'settings.json'),
+  ]) {
+    const data = readJsonQuiet(file);
+    const map = data?.mcpServers;
+    if (map && typeof map === 'object' && !Array.isArray(map)) {
+      for (const [key, entry] of Object.entries(map)) {
+        push(parseHostEntry('antigravity', file, key, entry, existingPlugins));
+      }
+    }
+  }
+
+  return candidates;
+}
+
+function publicCandidate(item) {
+  const { _normalized, ...pub } = item;
+  return pub;
+}
+
+// ---------- 运行时凭据与环境解析（绝不泄露控制台 ownerKey） ----------
+function resolveChildEnv(plugin, hostEnv) {
+  const childEnv = {};
+  for (const key of SAFE_CHILD_ENV_KEYS) {
+    if (hostEnv[key] !== undefined && !FORBIDDEN_ENV_REFS.has(key.toUpperCase())) {
+      childEnv[key] = String(hostEnv[key]);
+    }
+  }
+  for (const [key, value] of Object.entries(plugin.plainEnv || {})) {
+    if (!FORBIDDEN_ENV_REFS.has(key.toUpperCase())) childEnv[key] = String(value);
+  }
+  for (const ref of plugin.envRefs || []) {
+    if (!FORBIDDEN_ENV_REFS.has(ref.toUpperCase()) && hostEnv[ref] !== undefined) {
+      childEnv[ref] = String(hostEnv[ref]);
+    }
+  }
+  return childEnv;
+}
+
+function resolveAcpEnvArray(plugin, hostEnv) {
+  const map = new Map();
+  for (const [key, value] of Object.entries(plugin.plainEnv || {})) {
+    if (!FORBIDDEN_ENV_REFS.has(key.toUpperCase())) map.set(key, String(value));
+  }
+  for (const ref of plugin.envRefs || []) {
+    if (!FORBIDDEN_ENV_REFS.has(ref.toUpperCase()) && hostEnv[ref] !== undefined) {
+      map.set(ref, String(hostEnv[ref]));
+    }
+  }
+  return [...map.entries()].map(([name, value]) => ({ name, value }));
+}
+
+function resolveHttpHeadersMap(plugin, hostEnv) {
+  const headers = {};
+  for (const [name, value] of Object.entries(plugin.plainHeaders || {})) {
+    headers[name] = String(value);
+  }
+  for (const [name, envName] of Object.entries(plugin.headerRefs || {})) {
+    if (!FORBIDDEN_ENV_REFS.has(envName.toUpperCase()) && hostEnv[envName] !== undefined) {
+      headers[name] = String(hostEnv[envName]);
+    }
+  }
+  return headers;
+}
+
+function toAcpMcpServers(plugins, { env = process.env, capabilities = null } = {}) {
+  const httpSupported = capabilities?.mcpCapabilities?.http !== false;
+  const out = [];
+  for (const plugin of plugins) {
+    if (!plugin?.enabled || RESERVED_IDS.has(plugin.id)) continue;
+    if (plugin.transport === 'stdio') {
+      out.push({
+        name: plugin.id,
+        command: plugin.command,
+        args: [...(plugin.args || [])],
+        env: resolveAcpEnvArray(plugin, env),
+      });
+    } else if (plugin.transport === 'http' && httpSupported) {
+      const headersMap = resolveHttpHeadersMap(plugin, env);
+      out.push({
+        type: 'http',
+        name: plugin.id,
+        url: plugin.url,
+        headers: Object.entries(headersMap).map(([name, value]) => ({ name, value })),
+      });
+    }
+  }
+  return out;
+}
+
+// ---------- 标准 MCP 运行时客户端（stdio + Streamable HTTP） ----------
+class StdioMcpClient {
+  constructor(plugin, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, onClose = () => {} } = {}) {
+    this.plugin = plugin;
+    this.env = env;
+    this.timeoutMs = timeoutMs;
+    this.onClose = onClose;
+    this.proc = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.buffer = '';
+    this.stderrTail = '';
+    this.initialized = false;
+    this.closed = false;
+  }
+
+  async ensureConnected() {
+    if (this.initialized && this.proc && !this.closed && this.proc.exitCode === null) return;
+    this.close();
+    this.closed = false;
+    this.stderrTail = '';
+    const childEnv = resolveChildEnv(this.plugin, this.env);
+    let proc;
+    try {
+      proc = spawn(this.plugin.command, this.plugin.args || [], {
+        env: childEnv,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      throw new SessionPluginError(`插件进程启动失败：${redactSecrets(error.message)}`, { status: 502, code: 'PLUGIN_SPAWN_FAILED' });
+    }
+    this.proc = proc;
+    proc.stderr?.on('data', chunk => {
+      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-2048);
+    });
+    proc.stdout?.on('data', chunk => {
+      this.buffer += chunk.toString('utf8');
+      let idx;
+      while ((idx = this.buffer.indexOf('\n')) >= 0) {
+        const line = this.buffer.slice(0, idx).trim();
+        this.buffer = this.buffer.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id === undefined || msg.id === null) continue;
+        const waiter = this.pending.get(msg.id);
+        if (!waiter) continue;
+        this.pending.delete(msg.id);
+        clearTimeout(waiter.timer);
+        if (msg.error) {
+          const err = new SessionPluginError(`插件返回错误：${redactSecrets(msg.error.message || '未知错误')}`, {
+            status: 502,
+            code: `MCP_${msg.error.code ?? 'ERROR'}`,
+          });
+          err.rpcCode = msg.error.code;
+          waiter.reject(err);
+        } else {
+          waiter.resolve(msg.result);
+        }
+      }
+    });
+    const failAll = reason => {
+      this.closed = true;
+      this.initialized = false;
+      const err = new SessionPluginError(reason, { status: 502, code: 'PLUGIN_CRASHED' });
+      for (const [, waiter] of this.pending) {
+        clearTimeout(waiter.timer);
+        waiter.reject(err);
+      }
+      this.pending.clear();
+      this.onClose();
+    };
+    proc.on('error', error => failAll(`插件进程启动或通信异常：${redactSecrets(error.message)}`));
+    proc.on('exit', (code, signal) => {
+      if (this.closed) return;
+      const suffix = signal ? `信号 ${signal}` : `退出码 ${code ?? '未知'}`;
+      failAll(`插件进程意外退出（${suffix}）`);
+    });
+
+    await this.requestRaw('initialize', {
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: 'nomoto-console', version: '2.0.0' },
+    });
+    try {
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    } catch { /* ignore */ }
+    this.initialized = true;
+  }
+
+  requestRaw(method, params) {
+    return new Promise((resolve, reject) => {
+      if (!this.proc || this.closed || this.proc.exitCode !== null) {
+        reject(new SessionPluginError('插件进程未连接或已退出', { status: 502, code: 'PLUGIN_CRASHED' }));
+        return;
+      }
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        this.close();
+        reject(new SessionPluginError(`插件响应超时（>${this.timeoutMs}ms）`, { status: 504, code: 'PLUGIN_TIMEOUT' }));
+      }, this.timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) })}\n`);
+      } catch (error) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(new SessionPluginError(`写入插件进程失败：${redactSecrets(error.message)}`, { status: 502, code: 'PLUGIN_WRITE_FAILED' }));
+      }
+    });
+  }
+
+  async request(method, params) {
+    await this.ensureConnected();
+    return this.requestRaw(method, params);
+  }
+
+  close() {
+    this.closed = true;
+    this.initialized = false;
+    for (const [, waiter] of this.pending) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new SessionPluginError('插件连接已关闭', { status: 502, code: 'PLUGIN_CLOSED' }));
+    }
+    this.pending.clear();
+    if (this.proc) {
+      try { this.proc.stdin?.end(); } catch { /* ignore */ }
+      try { if (this.proc.exitCode === null) this.proc.kill('SIGTERM'); } catch { /* ignore */ }
+      this.proc = null;
+    }
+  }
+}
+
+class HttpMcpClient {
+  constructor(plugin, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = globalThis.fetch } = {}) {
+    this.plugin = plugin;
+    this.env = env;
+    this.timeoutMs = timeoutMs;
+    this.fetchImpl = fetchImpl;
+    this.nextId = 1;
+    this.sessionId = null;
+    this.initialized = false;
+  }
+
+  async postRpc(payload) {
+    const headers = {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      ...resolveHttpHeadersMap(this.plugin, this.env),
+      ...(this.sessionId ? { 'mcp-session-id': this.sessionId } : {}),
+    };
+    let response;
+    try {
+      response = await this.fetchImpl(this.plugin.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      const timeout = error?.name === 'TimeoutError' || /timeout|abort/i.test(String(error?.message || ''));
+      throw new SessionPluginError(
+        timeout ? `HTTP 插件响应超时（>${this.timeoutMs}ms）` : `无法连接 HTTP 插件：${redactSecrets(error.message)}`,
+        { status: timeout ? 504 : 502, code: timeout ? 'PLUGIN_TIMEOUT' : 'PLUGIN_NETWORK_ERROR' },
+      );
+    }
+    const sid = response.headers?.get?.('mcp-session-id');
+    if (sid) this.sessionId = sid;
+    if (!response.ok) {
+      throw new SessionPluginError(`HTTP 插件返回异常状态（HTTP ${response.status}）`, { status: 502, code: 'PLUGIN_HTTP_ERROR' });
+    }
+    if (payload.id === undefined) return null;
+    const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+    const text = await response.text();
+    let msg = null;
+    if (contentType.includes('text/event-stream')) {
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed.id === payload.id || parsed.result !== undefined || parsed.error !== undefined) {
+            msg = parsed;
+            break;
+          }
+        } catch { /* ignore non-JSON SSE chunks */ }
+      }
+    } else {
+      try { msg = JSON.parse(text); } catch { msg = null; }
+    }
+    if (!msg) throw new SessionPluginError('HTTP 插件返回了无法解析的响应', { status: 502, code: 'PLUGIN_BAD_RESPONSE' });
+    if (msg.error) {
+      const err = new SessionPluginError(`插件返回错误：${redactSecrets(msg.error.message || '未知错误')}`, { status: 502, code: `MCP_${msg.error.code ?? 'ERROR'}` });
+      err.rpcCode = msg.error.code;
+      throw err;
+    }
+    return msg.result;
+  }
+
+  async ensureConnected() {
+    if (this.initialized) return;
+    await this.postRpc({
+      jsonrpc: '2.0',
+      id: this.nextId++,
+      method: 'initialize',
+      params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'nomoto-console', version: '2.0.0' } },
+    });
+    try { await this.postRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }); } catch { /* optional */ }
+    this.initialized = true;
+  }
+
+  async request(method, params) {
+    await this.ensureConnected();
+    return this.postRpc({ jsonrpc: '2.0', id: this.nextId++, method, ...(params !== undefined ? { params } : {}) });
+  }
+
+  close() {
+    this.initialized = false;
+    this.sessionId = null;
+  }
+}
+
+// ---------- plugins.json 持久化读写 ----------
+function readPluginsFile(file) {
+  if (!file || !existsSync(file)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    const list = Array.isArray(parsed?.plugins) ? parsed.plugins : [];
+    const valid = [];
+    for (const item of list) {
+      try { valid.push(normalizePluginInput(item, { existing: null, now: item.createdAt || new Date().toISOString() })); }
+      catch { /* 跳过损坏条目，避免单条损坏阻断控制台 */ }
+    }
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+function writePluginsFileAtomic(file, plugins) {
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const payload = JSON.stringify({ schema: PLUGINS_SCHEMA, plugins }, null, 2) + '\n';
+  try {
+    writeFileSync(tmp, payload, { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, file);
+  } finally {
+    try { unlinkSync(tmp); } catch { /* 临时文件已替换或不存在 */ }
+  }
+}
+
+export function loadEnabledAcpMcpServers(root, { env = process.env, capabilities = null } = {}) {
+  if (!root) return [];
+  const file = path.join(root, PLUGINS_FILE_NAME);
+  return toAcpMcpServers(readPluginsFile(file), { env, capabilities });
+}
+
+function detectPanelUri(tools, resources, fallback = null) {
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    const uri = tool?._meta?.ui?.resourceUri || tool?._meta?.['ui/resourceUri'];
+    if (typeof uri === 'string' && UI_URI_RE.test(uri.trim())) return uri.trim();
+  }
+  for (const resource of Array.isArray(resources) ? resources : []) {
+    const uri = String(resource?.uri || '').trim();
+    const mime = String(resource?.mimeType || '').toLowerCase();
+    if (UI_URI_RE.test(uri) && (!mime || mime.includes('html') || mime.includes('mcp-app'))) return uri;
+  }
+  return fallback && UI_URI_RE.test(fallback) ? fallback : null;
+}
+
+export function createSessionPluginService({
+  root = null,
+  home = homedir(),
+  codexHome = null,
+  env = process.env,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const file = root ? path.join(root, PLUGINS_FILE_NAME) : null;
+  let memoryPlugins = file ? readPluginsFile(file) : [];
+  const clients = new Map();
+  const discoveredCache = new Map(); // pluginId -> { tools, resources }
+  const frameTickets = new Map(); // token -> { pluginId, uri, mimeType, html, exp }
+
+  const loadAll = () => {
+    if (file) memoryPlugins = readPluginsFile(file);
+    return memoryPlugins;
+  };
+
+  const withLock = async fn => {
+    if (!root) return fn();
+    return withStateLockAsync({ root }, fn);
+  };
+
+  const persistAll = plugins => {
+    memoryPlugins = plugins;
+    if (file) writePluginsFileAtomic(file, plugins);
+  };
+
+  const closeClient = id => {
+    const client = clients.get(id);
+    if (client) {
+      client.close();
+      clients.delete(id);
+    }
+  };
+
+  const getClient = plugin => {
+    let client = clients.get(plugin.id);
+    if (!client) {
+      client = plugin.transport === 'stdio'
+        ? new StdioMcpClient(plugin, { env, timeoutMs, onClose: () => { if (clients.get(plugin.id) === client) clients.delete(plugin.id); } })
+        : new HttpMcpClient(plugin, { env, timeoutMs, fetchImpl });
+      clients.set(plugin.id, client);
+    }
+    return client;
+  };
+
+  const findPlugin = id => {
+    const list = loadAll();
+    const found = list.find(item => item.id === id);
+    if (!found) throw new SessionPluginError(`插件不存在：${id}`, { status: 404, code: 'PLUGIN_NOT_FOUND' });
+    return found;
+  };
+
+  function pruneTickets() {
+    const now = Date.now();
+    for (const [key, entry] of frameTickets) {
+      if (entry.exp <= now) frameTickets.delete(key);
+    }
+    while (frameTickets.size >= MAX_FRAME_TICKETS) {
+      const oldest = frameTickets.keys().next().value;
+      frameTickets.delete(oldest);
+    }
+  }
+
+  return {
+    list() {
+      return loadAll().map(toPublicPlugin);
+    },
+
+    get(id) {
+      return toPublicPlugin(findPlugin(id));
+    },
+
+    enabledAcpMcpServers({ capabilities = null } = {}) {
+      return toAcpMcpServers(loadAll(), { env, capabilities });
+    },
+
+    async addPlugin(input) {
+      return withLock(async () => {
+        const current = loadAll();
+        const normalized = normalizePluginInput(input);
+        if (current.some(item => item.id === normalized.id)) {
+          throw new SessionPluginError(`插件「${normalized.id}」已存在`, { status: 409, code: 'PLUGIN_DUPLICATE' });
+        }
+        persistAll([...current, normalized]);
+        return toPublicPlugin(normalized);
+      });
+    },
+
+    async updatePlugin(id, patch) {
+      return withLock(async () => {
+        const current = loadAll();
+        const index = current.findIndex(item => item.id === id);
+        if (index < 0) throw new SessionPluginError(`插件不存在：${id}`, { status: 404, code: 'PLUGIN_NOT_FOUND' });
+        const updated = normalizePluginInput(patch, { existing: current[index] });
+        const next = [...current];
+        next[index] = updated;
+        persistAll(next);
+        closeClient(id);
+        return toPublicPlugin(updated);
+      });
+    },
+
+    async setPluginEnabled(id, enabled) {
+      return this.updatePlugin(id, { enabled: Boolean(enabled) });
+    },
+
+    async removePlugin(id) {
+      return withLock(async () => {
+        const current = loadAll();
+        const next = current.filter(item => item.id !== id);
+        if (next.length === current.length) {
+          throw new SessionPluginError(`插件不存在：${id}`, { status: 404, code: 'PLUGIN_NOT_FOUND' });
+        }
+        closeClient(id);
+        discoveredCache.delete(id);
+        persistAll(next);
+        return { removed: true, id };
+      });
+    },
+
+    scanLocal() {
+      const existing = loadAll();
+      return scanLocalMcpConfigs({ home, codexHome, env, existingPlugins: existing }).map(publicCandidate);
+    },
+
+    async importLocal({ candidateKeys = null, ids = null } = {}) {
+      return withLock(async () => {
+        const current = loadAll();
+        const scanned = scanLocalMcpConfigs({ home, codexHome, env, existingPlugins: current });
+        const selectedKeys = Array.isArray(candidateKeys) ? new Set(candidateKeys.map(String)) : null;
+        const selectedIds = Array.isArray(ids) ? new Set(ids.map(String)) : null;
+        const targets = scanned.filter(item => {
+          if (selectedKeys) return selectedKeys.has(item.candidateKey);
+          if (selectedIds) return selectedIds.has(item.id);
+          return true;
+        });
+
+        const next = [...current];
+        const imported = [];
+        const skipped = [];
+        const rejected = [];
+
+        for (const candidate of targets) {
+          if (candidate.invalid || !candidate._normalized) {
+            rejected.push({ candidateKey: candidate.candidateKey, id: candidate.id, host: candidate.host, reason: candidate.invalidReason || '非法配置' });
+            continue;
+          }
+          const sig = transportSignature(candidate._normalized);
+          const dup = next.find(item => item.id === candidate._normalized.id || transportSignature(item) === sig);
+          if (dup) {
+            skipped.push({ candidateKey: candidate.candidateKey, id: candidate.id, host: candidate.host, reason: `与已有插件「${dup.id}」重复，已自动跳过` });
+            continue;
+          }
+          next.push(candidate._normalized);
+          imported.push(toPublicPlugin(candidate._normalized));
+        }
+
+        if (imported.length) persistAll(next);
+        return {
+          imported,
+          skipped,
+          rejected,
+          plugins: next.map(toPublicPlugin),
+        };
+      });
+    },
+
+    async discoverPlugin(id) {
+      const plugin = findPlugin(id);
+      const client = getClient(plugin);
+      const toolsResult = await client.request('tools/list', {});
+      const tools = Array.isArray(toolsResult?.tools) ? toolsResult.tools : [];
+      let resources = [];
+      try {
+        const resResult = await client.request('resources/list', {});
+        resources = Array.isArray(resResult?.resources) ? resResult.resources : [];
+      } catch (error) {
+        // 无面板 MCP server 可能不实现 resources/list（JSON-RPC -32601）
+        if (error?.rpcCode !== -32601) throw error;
+      }
+
+      const panelUri = detectPanelUri(tools, resources, plugin.panelUri);
+      const hasPanel = Boolean(panelUri);
+      discoveredCache.set(id, { tools, resources });
+
+      const updated = await withLock(async () => {
+        const current = loadAll();
+        const index = current.findIndex(item => item.id === id);
+        if (index < 0) return plugin;
+        const nextItem = {
+          ...current[index],
+          hasPanel,
+          panelUri,
+          toolsCount: tools.length,
+          lastDiscoveredAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        const next = [...current];
+        next[index] = nextItem;
+        persistAll(next);
+        return nextItem;
+      });
+
+      return {
+        plugin: toPublicPlugin(updated),
+        tools: tools.map(tool => ({
+          name: String(tool?.name || ''),
+          description: String(tool?.description || ''),
+          panelUri: tool?._meta?.ui?.resourceUri || tool?._meta?.['ui/resourceUri'] || null,
+        })),
+        resources: resources.map(res => ({
+          uri: String(res?.uri || ''),
+          name: String(res?.name || ''),
+          mimeType: String(res?.mimeType || ''),
+        })),
+      };
+    },
+
+    async loadPanel(id, { uri = null } = {}) {
+      let plugin = findPlugin(id);
+      if (!plugin.enabled) {
+        throw new SessionPluginError(`插件「${plugin.name}」当前已停用，请先启用后再打开面板`, { status: 400, code: 'PLUGIN_DISABLED' });
+      }
+      let targetUri = uri ? validatePanelUri(uri) : plugin.panelUri;
+      if (!targetUri) {
+        const discovered = await this.discoverPlugin(id);
+        plugin = findPlugin(id);
+        targetUri = discovered.plugin.panelUri;
+      }
+      if (!targetUri) {
+        throw new SessionPluginError(`插件「${plugin.name}」无可视化面板（仅支持对话调用工具）`, { status: 404, code: 'NO_PANEL' });
+      }
+      const client = getClient(plugin);
+      const readResult = await client.request('resources/read', { uri: targetUri });
+      const contents = Array.isArray(readResult?.contents) ? readResult.contents : [];
+      const first = contents[0];
+      const html = typeof first?.text === 'string' ? first.text : '';
+      if (!html) {
+        throw new SessionPluginError('插件未返回可展示的面板 HTML 内容', { status: 502, code: 'EMPTY_PANEL' });
+      }
+      if (Buffer.byteLength(html, 'utf8') > MAX_PANEL_HTML_BYTES) {
+        throw new SessionPluginError('插件面板内容超过 1MB 安全上限，已拒绝加载', { status: 502, code: 'PANEL_TOO_LARGE' });
+      }
+      const mimeType = String(first?.mimeType || 'text/html;profile=mcp-app');
+      const cached = discoveredCache.get(id);
+      return {
+        plugin: toPublicPlugin(plugin),
+        uri: targetUri,
+        mimeType,
+        html,
+        tools: (cached?.tools || []).map(t => ({ name: String(t?.name || ''), description: String(t?.description || '') })),
+      };
+    },
+
+    createPanelFrameTicket(pluginId, { uri, mimeType, html }) {
+      pruneTickets();
+      const token = randomBytes(24).toString('hex');
+      frameTickets.set(token, {
+        pluginId,
+        uri,
+        mimeType,
+        html,
+        exp: Date.now() + FRAME_TICKET_TTL_MS,
+      });
+      return {
+        token,
+        frameUrl: `/api/session-plugins/${encodeURIComponent(pluginId)}/panel-frame?token=${encodeURIComponent(token)}`,
+      };
+    },
+
+    redeemPanelFrameTicket(pluginId, token) {
+      const key = String(token || '').trim();
+      if (!key) return null;
+      const entry = frameTickets.get(key) || null;
+      frameTickets.delete(key);
+      if (!entry || entry.pluginId !== pluginId || entry.exp <= Date.now()) return null;
+      return entry;
+    },
+
+    async callTool(id, { name, arguments: args = {} } = {}) {
+      const plugin = findPlugin(id);
+      if (!plugin.enabled) {
+        throw new SessionPluginError(`插件「${plugin.name}」当前已停用`, { status: 400, code: 'PLUGIN_DISABLED' });
+      }
+      const toolName = String(name || '').trim();
+      if (!toolName || toolName.length > 200) {
+        throw new SessionPluginError('缺少有效的工具名称（name）');
+      }
+      if (args !== null && args !== undefined && (typeof args !== 'object' || Array.isArray(args))) {
+        throw new SessionPluginError('工具参数（arguments）必须是 JSON 对象');
+      }
+      const client = getClient(plugin);
+      const result = await client.request('tools/call', { name: toolName, arguments: args || {} });
+      return result;
+    },
+
+    async reconnectPlugin(id) {
+      findPlugin(id);
+      closeClient(id);
+      return this.discoverPlugin(id);
+    },
+
+    dispose() {
+      for (const id of [...clients.keys()]) closeClient(id);
+      frameTickets.clear();
+    },
+  };
+}

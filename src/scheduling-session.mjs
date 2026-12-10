@@ -39,6 +39,7 @@ import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-v
 import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete, ensureCloseoutMission } from './session-closeout.mjs';
 import { archivedTaskTitleText, diagnoseTaskTitleResult, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
+import { loadEnabledAcpMcpServers } from './session-plugins.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 // 单会话产物清单上限：长期会话只保留最近改动，避免清单无限增长。
@@ -410,7 +411,7 @@ function defaultReviewDispatch(hubConfig) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000 } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null } = {}) {
     this.cwd = path.resolve(cwd);
     // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
     this.workerCapacity = Number.isSafeInteger(workerCapacity) && workerCapacity > 0 ? workerCapacity : null;
@@ -454,6 +455,7 @@ export class SchedulingSessionManager {
     this.userCodexHome = userCodexHome;
     // 管理后台「平台与模型」：kind → { model, tier, label } | null（null = 沿用用户默认模型）。
     this.sessionLaunch = typeof sessionLaunch === 'function' ? sessionLaunch : null;
+    this.sessionPlugins = sessionPlugins;
     this.auditFile = archiveRoot ? path.join(archiveRoot, 'permission-audit.jsonl') : null;
     this.auditWarned = false;
     // review-via-chain：普通会话成功开 PR 后登记「待审阅 PR」事件。显式注入（测试）优先；false 关闭；
@@ -468,6 +470,14 @@ export class SchedulingSessionManager {
         return createRuntimeOptChain(this.hubScheduling?.hubConfig || loadConsoleConfig(archiveRoot)).register(input);
       },
     } : null);
+  }
+
+  #resolvePluginMcpServers(capabilities) {
+    if (this.sessionPlugins === false) return [];
+    if (this.sessionPlugins && typeof this.sessionPlugins.enabledAcpMcpServers === 'function') {
+      return this.sessionPlugins.enabledAcpMcpServers({ capabilities });
+    }
+    return this.runtimeRoot ? loadEnabledAcpMcpServers(this.runtimeRoot, { capabilities }) : [];
   }
 
   list() {
@@ -947,7 +957,9 @@ export class SchedulingSessionManager {
       let session;
       this.#checkWorkspace(record);
       this.#saveWorkspace(record);
-      const mcpServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling) ? [buildHubMcpServer(this.runtimeRoot || undefined)] : [];
+      const hubServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling) ? [buildHubMcpServer(this.runtimeRoot || undefined)] : [];
+      const pluginServers = !workerLaunch ? this.#resolvePluginMcpServers(initialized.agentCapabilities) : [];
+      const mcpServers = [...hubServers, ...pluginServers.filter(server => !hubServers.some(hub => hub.name === server.name))];
       const nativeMeta = use === 'claude' ? { _meta: { claudeCode: {
         emitRawSDKMessages: [{ type: 'assistant' }],
         ...(nativeGuard ? { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } : {}),

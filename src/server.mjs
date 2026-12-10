@@ -48,6 +48,7 @@ import { checkHubUpdate } from './hub-update-check.mjs';
 import { handleMobileWrite, redeemPreviewTicket, sendPreviewHtml } from './mobile-write.mjs';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { createWhisperTranscriber, audioExtension, parseMultipartAudio, WhisperError, MAX_AUDIO_BYTES } from './whisper-transcribe.mjs';
+import { createSessionPluginService, SessionPluginError } from './session-plugins.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(MODULE_DIR, '..', 'public');
@@ -67,6 +68,7 @@ const FILES = new Map([
   ['/service-restart.mjs', ['service-restart.mjs', 'text/javascript; charset=utf-8']],
   ['/dispatch-prompt.mjs', ['dispatch-prompt.mjs', 'text/javascript; charset=utf-8']],
   ['/voice-input.mjs', ['voice-input.mjs', 'text/javascript; charset=utf-8']], ['/voice-ui.mjs', ['voice-ui.mjs', 'text/javascript; charset=utf-8']], ['/voice-boot.mjs', ['voice-boot.mjs', 'text/javascript; charset=utf-8']],
+  ['/session-plugins.mjs', ['session-plugins.mjs', 'text/javascript; charset=utf-8']],
   ['/update-check.mjs', ['update-check.mjs', 'text/javascript; charset=utf-8']],
 ]);
 // 移动端壳资源（独立前端，不与 public/ 网页控制台混用）：固定白名单，不读取任意路径。
@@ -181,6 +183,18 @@ export function securityHeaders() {
   return { 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' };
 }
 export function jsonResponse(res, status, value) { res.writeHead(status, { ...securityHeaders(), 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)); }
+// 插件隔离沙箱面板响应头：配合 <iframe sandbox="allow-scripts">（无 allow-same-origin）的不透明源承载 MCP Apps；
+// 禁外连（connect-src 'none'）、仅同源控制台可嵌（frame-ancestors 'self'），与服务端通信只能经受控 postMessage 桥。
+function sendPluginSandboxHtml(res, html) {
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'cache-control': 'no-store',
+  });
+  res.end(String(html ?? ''));
+}
 // 允许 inline 预览的类型（浏览器原生可渲染，无脚本执行面）。
 const INLINE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf' };
 class RequestError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -521,6 +535,22 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') { const list = await config.schedulingSessions.list(); return jsonResponse(res, 200, config.designConfirm ? config.designConfirm.annotate(list) : list); }
   if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, sessionLimitPayload(config));
   if (req.method === 'GET' && url.pathname === '/api/session-closeout-setting') return jsonResponse(res, 200, { enabled: readSessionCloseoutSetting(config.root) });
+  // 会话标准插件（MCP / MCP Apps）：读取清单、只读扫描本机三宿主配置、一次性票据兑换隔离沙箱面板 HTML。
+  if (req.method === 'GET' && url.pathname === '/api/session-plugins') {
+    return jsonResponse(res, 200, { plugins: config.sessionPlugins ? config.sessionPlugins.list() : [] });
+  }
+  if (req.method === 'GET' && url.pathname === '/api/session-plugins/scan-local') {
+    if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
+    return jsonResponse(res, 200, { candidates: config.sessionPlugins.scanLocal(), scannedAt: new Date().toISOString() });
+  }
+  let pluginFrameMatch;
+  if (req.method === 'GET' && (pluginFrameMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/panel-frame$/))) {
+    if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
+    const entry = config.sessionPlugins.redeemPanelFrameTicket(decodeURIComponent(pluginFrameMatch[1]), url.searchParams.get('token'));
+    if (!entry) return jsonResponse(res, 404, { error: '插件面板凭证无效或已过期，请刷新面板' });
+    sendPluginSandboxHtml(res, entry.html);
+    return true;
+  }
   // 管理后台「检查更新」：服务端读 GitHub Releases（只读公开 API，不带令牌），按 v* tag 与根 package.json 版本比较。
   // 网络注入点 config.updateFetch 仅供测试；失败如实返回 status:'error'，不抛 5xx。
   if (req.method === 'GET' && url.pathname === '/api/hub-update-check') {
@@ -759,6 +789,42 @@ async function handleApi(config, req, res, url) {
     const enabled = await saveSessionCloseoutSetting(config, body.enabled);
     return jsonResponse(res, 200, { enabled });
   }
+  // 会话标准插件写边界（同源 + x-console-request + JSON，已由上方 checkWrite 校验）。
+  if (url.pathname === '/api/session-plugins' || url.pathname.startsWith('/api/session-plugins/')) {
+    if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
+    if (req.method === 'POST' && url.pathname === '/api/session-plugins') {
+      return jsonResponse(res, 201, { plugin: await config.sessionPlugins.addPlugin(body) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/session-plugins/import-local') {
+      return jsonResponse(res, 200, await config.sessionPlugins.importLocal({
+        candidateKeys: Array.isArray(body.candidateKeys) ? body.candidateKeys : null,
+        ids: Array.isArray(body.ids) ? body.ids : null,
+      }));
+    }
+    let pluginMatch;
+    if (req.method === 'PUT' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)$/))) {
+      return jsonResponse(res, 200, { plugin: await config.sessionPlugins.updatePlugin(decodeURIComponent(pluginMatch[1]), body) });
+    }
+    if (req.method === 'DELETE' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)$/))) {
+      return jsonResponse(res, 200, await config.sessionPlugins.removePlugin(decodeURIComponent(pluginMatch[1])));
+    }
+    if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/discover$/))) {
+      return jsonResponse(res, 200, await config.sessionPlugins.discoverPlugin(decodeURIComponent(pluginMatch[1])));
+    }
+    if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/panel$/))) {
+      const pluginId = decodeURIComponent(pluginMatch[1]);
+      const loaded = await config.sessionPlugins.loadPanel(pluginId, { uri: body.uri ? String(body.uri) : null });
+      const { frameUrl } = config.sessionPlugins.createPanelFrameTicket(pluginId, loaded);
+      return jsonResponse(res, 200, { plugin: loaded.plugin, uri: loaded.uri, mimeType: loaded.mimeType, frameUrl, tools: loaded.tools });
+    }
+    if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/call$/))) {
+      const result = await config.sessionPlugins.callTool(decodeURIComponent(pluginMatch[1]), { name: body.name, arguments: body.arguments || {} });
+      return jsonResponse(res, 200, { result });
+    }
+    if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/reconnect$/))) {
+      return jsonResponse(res, 200, await config.sessionPlugins.reconnectPlugin(decodeURIComponent(pluginMatch[1])));
+    }
+  }
   // 管理后台「最大会话数」：校验通过才落盘（状态锁内原子替换 config.json），
   // 并即时更新运行中的会话管理器——只影响之后新建的会话，已在跑的会话不受影响。
   if (req.method === 'PUT' && url.pathname === '/api/session-limit') {
@@ -974,6 +1040,12 @@ function wrapSpokenConfirm(sessions, service) {
 }
 
 export function createConsoleServer(config, schedulingSessions) {
+  const sessionPlugins = config.sessionPlugins || createSessionPluginService({
+    root: config.root || null,
+    ...(config.pluginScanHome ? { home: config.pluginScanHome } : {}),
+    ...(config.pluginScanCodexHome ? { codexHome: config.pluginScanCodexHome } : {}),
+    ...(config.pluginEnv ? { env: config.pluginEnv } : {}),
+  });
   // schedulingSessions === false 为显式关闭会话：用 NULL_SESSIONS，不装配真实管理器。
   // undefined/null 走默认装配；其余对象按注入件使用。
   if (schedulingSessions === false) schedulingSessions = NULL_SESSIONS;
@@ -984,7 +1056,7 @@ export function createConsoleServer(config, schedulingSessions) {
       try { mkdirSync(allowedDir, { recursive: true }); }
       catch (error) { console.error(`[console] 脚本目录 ${allowedDir} 创建失败，会话按只读处理：${error.message}`); allowedDir = null; }
     }
-    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform) });
+    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform), sessionPlugins });
   }
   // 设计稿确认卡服务（设计稿 ⑥）：状态存在会话旁车；口头确认挂在会话 send 上，网页与 App 的会话消息同一入口。
   const designConfirm = config.designConfirm || createDesignConfirmService({ root: config.root || null });
@@ -996,7 +1068,7 @@ export function createConsoleServer(config, schedulingSessions) {
   const whisperTranscriber = config.whisperTranscriber || createWhisperTranscriber(config.whisper || {});
   const dagEnrichCache = config.dagEnrichCache || createDagEnrichCache({ ttlMs: config.dagEnrichCacheMs ?? DAG_ENRICH_CACHE_MS, now: config.dagEnrichNow });
   const dagHubRunCache = config.dagHubRunCache || createDagHubRunCache({ now: config.dagEnrichNow });
-  config = { ...config, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config), dagEnrichCache, dagHubRunCache };
+  config = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config), dagEnrichCache, dagHubRunCache };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const host = req.headers.host?.split(':')[0]?.toLowerCase();
@@ -1004,8 +1076,8 @@ export function createConsoleServer(config, schedulingSessions) {
     if (!isPublicHost && !['127.0.0.1', 'localhost'].includes(host)) return jsonResponse(res, 403, { error: '控制台只接受本机地址' });
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
-      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
-      return jsonResponse(res, status, { error: error.message, ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
+      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
+      return jsonResponse(res, status, { error: error.message, ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
     }
     const asset = FILES.get(url.pathname);
     if (asset && req.method === 'GET') {
@@ -1060,6 +1132,6 @@ export function createConsoleServer(config, schedulingSessions) {
     huawei: config.huaweiPush, consoleName: config.consoleName || null, publicHost: config.publicHost || null, listTargets: () => deviceAuth.listPushTargets(),
     log: record => { try { console.error(JSON.stringify(record)); } catch { /* 忽略编码异常 */ } notifyLog(record); },
   });
-  server.on('close', () => schedulingSessions.dispose?.());
+  server.on('close', () => { schedulingSessions.dispose?.(); sessionPlugins.dispose?.(); });
   return server;
 }
