@@ -6,6 +6,7 @@ import path from 'node:path';
 import { withStateLockAsync, readDetours } from './detour.mjs';
 import { defaultCheck } from './rules.mjs';
 import { buildRules, discoverPlatforms } from './platform-models.mjs';
+import { installNativeBillingLauncher, planNativeBillingLaunchers } from './native-billing-launcher.mjs';
 import { buildOptChainWiring } from './opt-chain-wiring.mjs';
 import { coordAgentId, sourceAgentId } from './session-execution.mjs';
 import { discoverGitProjects, resolveProjectWorkspace } from './projects.mjs';
@@ -99,11 +100,13 @@ export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0
   const policyFile = path.join(root, 'detour-policy.json');
   const policy = existsSync(policyFile) ? read(policyFile) : {};
   const projectCoordPairs = Object.values(policy.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
+  const platforms = discoverPlatforms(next, { catalog: {}, probe: () => ({}), includeAntigravity: false, env,
+    preferred: [...Object.values(settings.roles).flatMap(pair => [pair.primary, pair.fallback]), ...Object.keys(settings.platforms || {})] });
   const rules = buildOptChainWiring(buildRules(next, settings, { dagProjects: known, coordPairs: projectCoordPairs, roleOverrides: policy.projects }), {
     root, consoleDir, source, worker: config.worker.name,
-    platforms: optPlatforms || discoverPlatforms(next, { catalog: {}, probe: () => ({}), includeAntigravity: false, env,
-      preferred: Object.values(settings.roles).flatMap(pair => [pair.primary, pair.fallback]) }),
+    platforms: optPlatforms || platforms,
   });
+  const billing = planNativeBillingLaunchers(root, rules, platforms, settings.billingByPlatform, { env });
   for (const baseType of eventProjects.keys()) {
     const role = baseType.endsWith('.review') ? 'review' : 'dev';
     const types = [baseType, ...(settings.enabled ? (role === 'review' ? ['standard', 'heavy'] : ['light', 'standard', 'heavy']).map(tier => dagEventType(eventProjects.get(baseType), `${role}.${tier}`)) : [])];
@@ -119,7 +122,7 @@ export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0
     'plugins/console-acp/agent.ts': workerPluginSource({ node: process.execPath, script: path.join(consoleDir, 'scripts/console-acp-worker.mjs'), consoleUrl }),
     'plugins/hub-acp/agent.ts': hubWorkerPluginSource({ node: process.execPath, script: path.join(consoleDir, 'scripts/hub-acp-worker.mjs'), root }) };
   if (missingSettings) files['platform-models.json'] = json(settings);
-  return { config: nextConfig, rules, projects: known, files };
+  return { config: nextConfig, rules, projects: known, files, ...billing };
 }
 
 const portOpen = url => new Promise((resolve, reject) => {
@@ -168,7 +171,8 @@ export async function migrateSessionWiring(options = {}) {
   if (dryRun) {
     if (existsSync(journal)) return { changed: false, recoveryRequired: true };
     const plan = planSessionWiring(options);
-    return { changed: Object.entries(plan.files).some(([name, bytes]) => !existsSync(path.join(root, name)) || readFileSync(path.join(root, name), 'utf8') !== bytes), projects: plan.projects, capacity: plan.config.worker.capacity };
+    const changed = plan.billingLaunchers.install.length > 0 || Object.entries(plan.files).some(([name, bytes]) => !existsSync(path.join(root, name)) || readFileSync(path.join(root, name), 'utf8') !== bytes);
+    return { changed, projects: plan.projects, capacity: plan.config.worker.capacity, billingLaunchers: plan.billingLaunchers };
   }
   if (!maintenance) throw new Error('--maintenance required: stop console, Hub and worker first');
   return withStateLockAsync({ root }, async () => {
@@ -192,20 +196,25 @@ export async function migrateSessionWiring(options = {}) {
       if (before?.equals(Buffer.from(bytes))) return [];
       return [{ name, before: before?.toString('base64') ?? null, beforeHash: before ? hash(before) : null, after: Buffer.from(bytes).toString('base64'), afterHash: hash(bytes), mode: before ? statSync(file).mode & 0o777 : 0o600 }];
     });
-    if (!entries.length) return { changed: false };
+    const { billingLaunchers } = plan;
+    if (!entries.length && !billingLaunchers.install.length) return { changed: false, billingLaunchers };
     atomic(marker, 'Session wiring maintenance; do not start services until transaction is recovered.\n', 0o600);
     const draft = path.join(root, `.wiring-check-${randomUUID()}.json`);
     try {
+      // These immutable files can be reused after rollback. Publish them before any rule can reference them.
+      for (const launcher of plan.launchers.values()) installNativeBillingLauncher(launcher);
       atomic(draft, plan.files['rules.json'], 0o600);
       await check({ root, rulesFile: path.join(root, 'rules.json'), cliPath: path.join(root, 'app/bin/agent-autoloop.ts') }, draft);
-      const transaction = { schema: 1, entries };
-      atomic(journal, json(transaction), 0o600);
-      try {
-        for (const entry of entries) { atomic(path.join(root, entry.name), Buffer.from(entry.after, 'base64'), entry.mode); await afterWrite(entry.name); }
-      } catch (error) { rollback(root, transaction); throw error; }
-      // Retain a private rollback snapshot; never print its contents (config may contain secrets).
-      renameSync(journal, path.join(root, `.session-wiring-backup-${randomUUID()}.json`));
-      return { changed: true, projects: plan.projects, capacity: plan.config.worker.capacity, restartRequired: true };
+      if (entries.length) {
+        const transaction = { schema: 1, entries };
+        atomic(journal, json(transaction), 0o600);
+        try {
+          for (const entry of entries) { atomic(path.join(root, entry.name), Buffer.from(entry.after, 'base64'), entry.mode); await afterWrite(entry.name); }
+        } catch (error) { rollback(root, transaction); throw error; }
+        // Retain a private rollback snapshot; never print its contents (config may contain secrets).
+        renameSync(journal, path.join(root, `.session-wiring-backup-${randomUUID()}.json`));
+      }
+      return { changed: true, projects: plan.projects, capacity: plan.config.worker.capacity, restartRequired: true, billingLaunchers };
     } finally {
       if (existsSync(draft)) unlinkSync(draft);
       if (!existsSync(journal) && existsSync(marker)) unlinkSync(marker);

@@ -8,9 +8,9 @@ import path from 'node:path';
 import { defaultModelOf, resolveSessionExecution, buildCoordExecutors, coordAgentId, sourceAgentId, isCoordAgent, withoutModelArguments } from './session-execution.mjs';
 import { fileURLToPath } from 'node:url';
 import { probeAcp } from './acp-probe.mjs';
-import { prepareNativeBillingLauncher } from './native-billing-launcher.mjs';
+import { installNativeBillingLauncher, planNativeBillingLaunchers } from './native-billing-launcher.mjs';
 import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
-import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider, resolveExecutable } from './platform-probe.mjs';
+import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider } from './platform-probe.mjs';
 import { readDetours, updateDetoursUnlocked, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { consumes, dagEventType, dagPlatformEventType, dagPlatformRuleName, isDagPlatformRule } from './dag-routing.mjs';
@@ -657,15 +657,8 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       const next = source && worker && raw.sources?.[source] ? buildOptChainWiring(generated, {
         root: config.root, source, worker, platforms: platforms.filter(p => nextRaw.agents[p.id]),
       }) : generated;
-      // Native Hub adapters bypass ConsoleWorkerRequests. Retain their use/model/
-      // permissions and wrap only the executable; no upstream kernel edits.
-      for (const agent of Object.values(next.agents)) {
-        if (!['codex', 'claude'].includes(agent.use)) continue;
-        const platform = platforms.find(item => item.use === agent.use)?.id;
-        if (!platform || !Object.hasOwn(settings.billingByPlatform, platform)) continue;
-        const program = agent.program || resolveExecutable(agent.use)?.path;
-        if (program) agent.program = prepareNativeBillingLauncher(config.root, { platform, program });
-      }
+      const billing = planNativeBillingLaunchers(config.root, next, platforms, settings.billingByPlatform, { env });
+      for (const launcher of billing.launchers.values()) installNativeBillingLauncher(launcher);
       const at = now();
       const detours = readDetours(config);
       const detoursBefore = JSON.parse(JSON.stringify(detours));
