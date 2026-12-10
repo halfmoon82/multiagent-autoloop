@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
@@ -10,7 +10,7 @@ import { mountUpdateCheck, handoffPrompt, pickConsoleProject, mountHubUpdateChec
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 import { initSessionPlugins } from './session-plugins.mjs';
-const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {} };
+const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
 const $ = id => document.getElementById(id);
 // 非键控列表统一走稳定替换：容器内有选区/聚焦输入/指针按下时冻结本轮，
 // 交互结束后下一轮轮询自动补齐（键控列表见下方 replaceKeyedPreserving）
@@ -39,7 +39,8 @@ export async function api(path, options = {}) {
 export async function refresh() {
   if (state.loading) return; state.loading = true;
   try {
-    const [snapshot, ruleData, sessions, projectData, serial, archives, detourData, projectUsage, delegatedData] = await Promise.all([api('/api/state'), api('/api/rules'), api('/api/scheduling-sessions'), api('/api/projects'), api('/api/serial-progress').catch(() => null), api('/api/session-archives').catch(() => ({ sessions: [] })), api('/api/detours').catch(() => ({ detours: [] })), api('/api/project-usage').catch(() => null), api('/api/delegated-cards').catch(() => ({ cards: [] }))]);
+    const [snapshot, ruleData, sessions, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state'), api('/api/rules'), api('/api/scheduling-sessions'), api('/api/projects'), api('/api/serial-progress').catch(() => null), api('/api/session-archives').catch(() => ({ sessions: [] })), api('/api/detours').catch(() => ({ detours: [] })), api('/api/project-usage').catch(() => null), api('/api/delegated-cards').catch(() => ({ cards: [] })), api('/api/source-audits').catch(() => null)]);
+    if (sourceAuditData) state.sourceAudits = { active: sourceAuditData.active || [], pendingCards: sourceAuditData.pendingCards || [], history: sourceAuditData.history || [] };
     state.delegatedCards = [...(delegatedData?.cards || []), ...(delegatedData?.failed || [])];
     // 加载失败保留最后成功数据，不把未知当完成（设计基线状态契约）
     state.projectUsage = projectUsage?.projects || [];
@@ -221,8 +222,14 @@ function render() {
   // （DAG 数据有自己的 #dag-state 横幅）。
   const scopedChains = (state.serial?.chains || []).filter(chain => matchesProject(chain.project, filter));
   const activeDagCount = (state.serial?.dagRuns || []).filter(run => matchesProject(run.project, filter)).length;
+  const scopedAudits = {
+    active: (state.sourceAudits?.active || []).filter(item => matchesProject(item.project, filter, state.projects)),
+    pendingCards: (state.sourceAudits?.pendingCards || []).filter(item => matchesProject(item.project, filter, state.projects)),
+    history: (state.sourceAudits?.history || []).filter(item => matchesProject(item.project, filter, state.projects)),
+  };
+  replace('source-audit-progress', renderSourceAuditProgress(scopedAudits));
   const chainRows = renderProjectProgress({ chains: scopedChains, sessions: view.sessions, rules: view.rules, snapshot: view.snapshot, loadError: !!state.serialFailed, projectUsage: state.projectUsage || [], usageLoadError: !!state.projectUsageFailed, agentNames: agentNameMap(), agentAdapters: agentAdapterMap() });
-  replace('progress-list', !scopedChains.length && activeDagCount ? [] : chainRows);
+  replace('progress-list', !scopedChains.length && (activeDagCount || scopedAudits.active.length) ? [] : chainRows);
   const progressState = $('progress-state');
   const progressStateText = state.serialFailed ? '加载失败：节点进度读取失败，已保留最后成功数据，请点击顶部“刷新”重试。'
     : !state.serial ? '加载中：正在读取节点进度…' : '';
@@ -231,7 +238,7 @@ function render() {
   progressState.className = `state-banner ${state.serialFailed ? 'error' : 'loading'}`;
   const work = renderWorkSections(view.snapshot, view.rules, agentNameMap(), state.detours || [], state.delegatedCards || []);
   replace('running-list', work.running); replace('retrying-list', work.retrying); replace('done-list', work.doneToday); replace('attention-list', work.attention); replace('environment-list', renderEnvironment(state.snapshot)); replace('timer-list', renderTimers({ ...state.snapshot, timers: timersForProject(state.snapshot.timers || [], state.rules, filter) }));
-  replace('rules-list', renderRules(view.snapshot, view.rules, state.models)); renderSessionsChrome(view.sessions); replace('runs-list', renderRuns(view.snapshot, view.rules)); replaceKeyedPreserving('cards-list', renderCards(view.snapshot, view.rules, view.sessions), 'card', state.skipPinOnce); state.skipPinOnce = null;
+  replace('rules-list', renderRules(view.snapshot, view.rules, state.models)); renderSessionsChrome(view.sessions); replace('runs-list', renderRuns(view.snapshot, view.rules)); replaceKeyedPreserving('cards-list', renderCards(view.snapshot, view.rules, view.sessions, scopedAudits), 'card', state.skipPinOnce); state.skipPinOnce = null;
   syncProjectFilter();
   document.querySelectorAll('form[data-action="answer-text"]').forEach(form => { if (draftAnswers[form.dataset.id] !== undefined && form.elements.answer.value !== draftAnswers[form.dataset.id]) { form.elements.answer.value = draftAnswers[form.dataset.id]; autoGrow(form.elements.answer); } });
   document.querySelectorAll('form[data-action="session-message"]').forEach(form => { if (draftMessages[form.dataset.id] !== undefined && form.elements.message.value !== draftMessages[form.dataset.id]) { form.elements.message.value = draftMessages[form.dataset.id]; autoGrow(form.elements.message); } });
@@ -242,7 +249,7 @@ function render() {
     if (!previous || previous.atBottom) { log.scrollTop = log.scrollHeight; return; }
     log.scrollTop = Math.min(previous.top, Math.max(log.scrollHeight - log.clientHeight, 0));
   });
-  const count = (state.snapshot.cards?.filter(card => card.state === 'open').length || 0) + designConfirmSessions(state.sessions).filter(session => session.designConfirm.status !== 'confirmed').length; $('card-count').textContent = String(count); $('card-count').hidden = !count;
+  const count = (state.snapshot.cards?.filter(card => card.state === 'open').length || 0) + designConfirmSessions(state.sessions).filter(session => session.designConfirm.status !== 'confirmed').length + (state.sourceAudits?.pendingCards?.length || 0); $('card-count').textContent = String(count); $('card-count').hidden = !count;
   const sessionCount = state.sessions.length; $('session-nav-count').textContent = String(sessionCount); $('session-nav-count').hidden = !sessionCount;
   restoreFocus(focus);
 }
@@ -488,6 +495,21 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'view-archive') { if (!state.sessionPlatforms.length) await loadSessionPlatforms(); state.archivedView = id; state.selectedSession = ''; render(); return; }
+    if (action === 'design-challenge') {
+      const started = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/design-challenge`, { method: 'POST', body: JSON.stringify({}) });
+      showToast(`已启动只读设计挑战（${started.chain?.id?.slice(0, 12) || '进行中'}），完成后将自动回传本会话。`);
+      await refresh();
+      return;
+    }
+    if (action === 'source-audit-approve' || action === 'source-audit-dismiss') {
+      const op = action === 'source-audit-approve' ? 'approve' : 'dismiss';
+      const decided = await api(`/api/source-audits/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify({ action: op }) });
+      showNotice(op === 'approve'
+        ? `已批准并自动创建优化 DAG（${decided.dagRun?.runId || decided.dagRun?.planId || '已启动'}）。`
+        : '已归档体检报告，未改动代码。');
+      await refresh();
+      return;
+    }
     if (action === 'approve-plan') {
       if (!confirm('确认计划已定稿？放行后该设计会话将退出 Plan Mode 并获得本仓库工作区写权限，立即落盘计划文档并登记 GitHub 事项（AGENTS.md §10）。')) return;
       const released = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/approve-plan`, { method: 'POST', body: JSON.stringify({}) });
@@ -1032,8 +1054,56 @@ $('conflict-replace').addEventListener('click', async event => {
   }
   finally { button.disabled = false; }
 });
-// 总览常驻入口：无论当前有没有运行中的 DAG，都能进入执行授权页新建 DAG。
+// 总览常驻入口：无论当前有没有运行中的 DAG，都能进入执行授权页新建 DAG，或免会话启动后台源码优化体检。
 $('overview-dag-new').addEventListener('click', () => showView('authorize'));
+const sourceAuditDialog = $('source-audit-dialog');
+const sourceAuditProject = $('source-audit-project');
+const sourceAuditNote = $('source-audit-note');
+const sourceAuditError = $('source-audit-error');
+const sourceAuditSubmit = $('source-audit-submit');
+function openSourceAuditModal() {
+  const projects = state.projects || [];
+  sourceAuditProject.replaceChildren();
+  if (!projects.length) {
+    const emptyOpt = el('option', '', '未发现可用的 Git 项目');
+    emptyOpt.value = '';
+    sourceAuditProject.append(emptyOpt);
+  } else {
+    for (const p of projects) {
+      const opt = el('option', '', p.label || p.name || p.path);
+      opt.value = p.path;
+      sourceAuditProject.append(opt);
+    }
+    const preferred = state.projectFilter && projects.some(p => p.path === state.projectFilter) ? state.projectFilter : projects[0].path;
+    sourceAuditProject.value = preferred;
+  }
+  sourceAuditNote.value = '';
+  sourceAuditError.hidden = true;
+  sourceAuditError.textContent = '';
+  sourceAuditSubmit.disabled = !projects.length;
+  sourceAuditDialog.showModal();
+}
+$('overview-source-audit').addEventListener('click', openSourceAuditModal);
+sourceAuditDialog.querySelectorAll('.js-close-source-audit').forEach(btn => btn.addEventListener('click', () => sourceAuditDialog.close()));
+sourceAuditSubmit.addEventListener('click', async () => {
+  const project = sourceAuditProject.value;
+  if (!project) return;
+  const directions = [...sourceAuditDialog.querySelectorAll('input[name="audit-direction"]:checked')].map(input => input.value);
+  const note = sourceAuditNote.value.trim();
+  sourceAuditSubmit.disabled = true;
+  sourceAuditError.hidden = true;
+  try {
+    await api('/api/source-audits', { method: 'POST', body: JSON.stringify({ project, directions, note }) });
+    sourceAuditDialog.close();
+    showToast('已启动后台源码优化体检，进度将直接显示在「项目任务进度」。');
+    await refresh();
+  } catch (error) {
+    sourceAuditError.textContent = error.message || '启动后台体检失败';
+    sourceAuditError.hidden = false;
+  } finally {
+    sourceAuditSubmit.disabled = !sourceAuditProject.value;
+  }
+});
 // 输入、项目或类型一变，之前的冲突/错误就过时了。
 $('new-session-request').addEventListener('input', clearDialogFeedback);
 $('new-session-project').addEventListener('change', clearDialogFeedback);

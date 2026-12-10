@@ -2,13 +2,13 @@ import http from 'node:http';
 import { RestartError, consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
 import { createReadStream } from 'node:fs';
 import { classifySessionRequest } from './session-classify.mjs';
-import { mkdirSync, readFileSync, readdirSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, lstatSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
 import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, ensureProjectDagRoutes, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, ensureProjectDagRoutes, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
 import { ArchiveError, resumeArchivedSession } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
@@ -49,6 +49,18 @@ import { handleMobileWrite, redeemPreviewTicket, sendPreviewHtml } from './mobil
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { createWhisperTranscriber, audioExtension, parseMultipartAudio, WhisperError, MAX_AUDIO_BYTES } from './whisper-transcribe.mjs';
 import { createSessionPluginService, SessionPluginError } from './session-plugins.mjs';
+import {
+  evaluateDesignChallengeReadiness,
+  extractSpokenAuditDirections,
+  isSpokenSourceAuditTrigger,
+  normalizeAuditDirections,
+  optStageAgentId,
+  optStageEventType,
+  redactOptText,
+  SOURCE_AUDIT_DIRECTIONS,
+  summarizeOptChainProgress,
+} from './opt-chain.mjs';
+import { createOptChainSweeper, readOptChainState } from './opt-chain-sweep.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(MODULE_DIR, '..', 'public');
@@ -139,6 +151,7 @@ const MOBILE_API_ALLOWLIST = new Map([
   ['dag-runs', '/api/dag-runs'], ['archive', '/api/archive'], ['closeouts', '/api/closeouts'],
   ['sessions', '/api/scheduling-sessions'], ['session-archives', '/api/session-archives'],
   ['detours', '/api/detours'], ['serial-progress', '/api/serial-progress'], ['project-usage', '/api/project-usage'],
+  ['source-audits', '/api/source-audits'],
 ]);
 // 移动端静态资源内容 hash 长缓存：版本 = 全部移动端文件内容的 sha256 前 16 位。
 // 入口文档仍 no-store，并把本地 css/mjs 引用与模块 import 改写成带 ?v=<版本>；URL 版本与当前内容一致才发 immutable，
@@ -488,6 +501,245 @@ async function designConfirmAction(config, id, body, { source }) {
   }
 }
 const MOBILE_DESIGN_CONFIRM = /^\/api\/mobile\/sessions\/([^/]+)\/design-confirm$/;
+const MOBILE_DESIGN_CHALLENGE = /^\/api\/mobile\/sessions\/([^/]+)\/design-challenge$/;
+const MOBILE_SOURCE_AUDITS = '/api/mobile/source-audits';
+const MOBILE_SOURCE_AUDIT_DECISION = /^\/api\/mobile\/source-audits\/([^/]+)\/decision$/;
+
+function checkMobilePostHeaders(req) {
+  const origin = req.headers.origin;
+  const tunneled = typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].length > 0;
+  if (origin && !tunneled && origin !== `http://${req.headers.host}` && origin !== `https://${req.headers.host}`) throw new RequestError(403, '拒绝跨站操作');
+  if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) throw new RequestError(403, '拒绝跨站操作');
+  if (req.headers['x-console-request'] !== '1') throw new RequestError(403, '缺少控制台请求标记');
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '操作内容必须是 JSON');
+}
+
+function getOptChainSweeper(config) {
+  if (config.optChainSweeper) return config.optChainSweeper;
+  if (!config.root) return null;
+  if (!config._optChainSweeper) {
+    config._optChainSweeper = createOptChainSweeper({
+      root: config.root,
+      postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
+      readEvent: event => hubRequest(config, `/v1/events/${event}`, { auth: 'source' }),
+      wake: async (id, text) => {
+        if (typeof config.schedulingSessions?.send === 'function') await config.schedulingSessions.send(id, text);
+      },
+    });
+  }
+  return config._optChainSweeper;
+}
+
+function listOptChainsOf(config) {
+  if (config.optChainSweeper && typeof config.optChainSweeper.list === 'function') return config.optChainSweeper.list();
+  return Object.values(readOptChainState(config.root).chains);
+}
+
+async function readFastOptEnvironment(config) {
+  if (typeof config.optEnvironment === 'function') return await config.optEnvironment();
+  if (config.optEnvironment && typeof config.optEnvironment === 'object') return config.optEnvironment;
+  if (!config.root) return { platforms: [], settings: {}, detours: [], agents: {} };
+  const readLocalJson = (file, fallback) => {
+    try { return JSON.parse(readFileSync(file, 'utf8')); }
+    catch { return fallback; }
+  };
+  const raw = readLocalJson(config.rulesFile || path.join(config.root, 'rules.json'), {});
+  const settings = readLocalJson(path.join(config.root, SETTINGS_FILE), {});
+  const policy = readLocalJson(path.join(config.root, 'detour-policy.json'), {});
+  if (!settings.roles) settings.roles = policy.defaults || {};
+  const agents = raw.agents && typeof raw.agents === 'object' ? raw.agents : {};
+  const installed = Object.keys(agents).filter(id => raw.rules?.some(rule => rule.to === optStageAgentId(id) && rule.when?.types?.includes(optStageEventType(id))));
+  const selectedAgents = Object.fromEntries(installed.map(id => [id, agents[id]]));
+  let platforms = [];
+  try {
+    platforms = discoverPlatforms({ ...raw, agents: selectedAgents }, {
+      catalog: config.platformCatalog || {},
+      probe: () => ({}),
+      includeAntigravity: false,
+    });
+  } catch { platforms = []; }
+  let detours = [];
+  try { detours = readDetours(config); } catch { detours = []; }
+  return { platforms, settings, detours, agents };
+}
+
+async function annotateDesignChallenges(config, list) {
+  if (!Array.isArray(list) || !list.some(item => (item?.kind || 'scheduling') === 'design')) return list;
+  const chains = listOptChainsOf(config);
+  const env = await readFastOptEnvironment(config);
+  return list.map(session => ((session?.kind || 'scheduling') === 'design'
+    ? { ...session, designChallenge: evaluateDesignChallengeReadiness(session, { ...env, chains }) }
+    : session));
+}
+
+function listSourceAuditsPayload(config) {
+  const chains = listOptChainsOf(config)
+    .filter(item => item && (item.mode === 'source-audit' && (item.backgroundAudit || !item.session || item.triggerSource)))
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const active = [];
+  const pendingCards = [];
+  const history = [];
+  for (const chain of chains) {
+    const view = summarizeOptChainProgress(chain);
+    if (chain.status === 'active') active.push(view);
+    else if (chain.status === 'done' && chain.approvalState === 'pending' && chain.auditOutcome?.hasHighValue) pendingCards.push(view);
+    else history.push(view);
+  }
+  return { active, pendingCards, history };
+}
+
+async function triggerDesignChallengeAction(config, sessionId, { source }) {
+  const sessions = config.schedulingSessions;
+  if (!sessions || typeof sessions.list !== 'function') throw new RequestError(503, '会话通道不可用');
+  const rawSession = (await sessions.list()).find(item => item?.id === sessionId);
+  if (!rawSession) throw new RequestError(404, '会话不存在（已关闭的会话请先在已归档列表继续）');
+  const session = config.designConfirm ? config.designConfirm.annotate([rawSession])[0] : rawSession;
+  if ((session.kind || 'scheduling') !== 'design') throw new RequestError(400, '只有设计会话支持启动设计挑战');
+  const env = await readFastOptEnvironment(config);
+  const chains = listOptChainsOf(config);
+  const readiness = evaluateDesignChallengeReadiness(session, { ...env, chains });
+  if (!readiness.ready) throw new RequestError(409, readiness.reason || '当前暂不适合启动设计挑战');
+  const sweeper = getOptChainSweeper(config);
+  if (!sweeper) throw new RequestError(503, '设计挑战通道不可用（未配置运行目录）');
+  const project = session.project || session.cwd;
+  if (!project || !path.isAbsolute(project)) throw new RequestError(400, '设计会话缺少有效项目工作区');
+  const chain = await sweeper.register({
+    session: session.id,
+    project,
+    mode: 'design-challenge',
+    planDigest: readiness.digest,
+    triggerSource: `design-button-${source}`,
+    request: {
+      mode: 'design-challenge',
+      goal: redactOptText(`对设计会话「${session.title || session.id.slice(0, 8)}」的当前方案做只读设计挑战：核查需求边界、交互漏项、与现网源码/台账约束冲突、拆解粒度与可测试性`, 2000),
+      digest: readiness.digest,
+      guardrails: ['全程只读核验', '绝不写业务代码', '绝不自动放行计划'],
+    },
+  });
+  if (chain.status === 'failed') {
+    throw new RequestError(chain.roster?.mode === 'unavailable' ? 409 : 502, chain.error || '启动设计挑战失败');
+  }
+  const updatedChains = listOptChainsOf(config);
+  return {
+    chain: summarizeOptChainProgress(chain),
+    designChallenge: evaluateDesignChallengeReadiness(session, { ...env, chains: updatedChains }),
+  };
+}
+
+async function startSourceAuditAction(config, body, { source }) {
+  const projectRaw = String(body?.project || '').trim();
+  const known = findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), projectRaw);
+  if (!projectRaw || !known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
+  const sweeper = getOptChainSweeper(config);
+  if (!sweeper) throw new RequestError(503, '源码优化体检通道不可用（未配置运行目录）');
+  const directions = normalizeAuditDirections(body?.directions);
+  const note = redactOptText(String(body?.note || '').trim(), 1000);
+  const dirLabels = directions.map(d => SOURCE_AUDIT_DIRECTIONS[d] || d).join('、');
+  const goal = note
+    ? `项目级后台源码优化体检（${dirLabels}）：${note}`
+    : `项目级后台源码优化体检：围绕「${dirLabels}」对项目全量源码执行只读扫描与异构证伪`;
+  const chain = await sweeper.register({
+    session: body?.sessionId ? String(body.sessionId) : null,
+    project: known.path,
+    mode: 'source-audit',
+    backgroundAudit: true,
+    directions,
+    triggerSource: body?.triggerSource ? String(body.triggerSource) : source,
+    request: {
+      mode: 'source-audit',
+      goal: redactOptText(goal, 2000),
+      directions,
+      guardrails: ['全程只读体检', '未经主人点击确认卡绝不擅自建 DAG 或改动代码'],
+    },
+  });
+  if (chain.status === 'failed') {
+    throw new RequestError(chain.roster?.mode === 'unavailable' ? 409 : 502, chain.error || '启动后台源码优化体检失败');
+  }
+  return { audit: summarizeOptChainProgress(chain) };
+}
+
+async function decideSourceAuditAction(config, chainId, body, { source }) {
+  const action = String(body?.action || '').trim();
+  if (!['approve', 'dismiss'].includes(action)) throw new RequestError(400, '操作必须是 approve 或 dismiss');
+  const sweeper = getOptChainSweeper(config);
+  if (!sweeper || typeof sweeper.approveSourceAudit !== 'function') throw new RequestError(503, '源码优化体检通道不可用');
+  const createDag = async (chain, plan) => {
+    if (typeof config.sourceAuditCreateDag === 'function') return await config.sourceAuditCreateDag(chain, plan);
+    if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
+    const planDir = path.join(chain.project, 'docs', 'dag-plans');
+    const planFile = path.join(planDir, `${plan.plan_id}.json`);
+    const existed = existsSync(planFile);
+    mkdirSync(planDir, { recursive: true });
+    writeFileSync(planFile, `${JSON.stringify(plan, null, 2)}\n`);
+    try {
+      const preview = await config.dagService.preview(chain.project, plan.plan_id);
+      const created = await createDagBounded(config, {
+        project: chain.project,
+        planId: plan.plan_id,
+        planDigest: preview.planDigest,
+        remoteUrl: preview.remoteUrl,
+        confirm: true,
+        confirmedActionIds: preview.allowedActions,
+        selectedOptionalActions: [],
+      }, chain.project);
+      if (created.status >= 400) throw new RequestError(created.status, created.body?.error || '自动创建 DAG 失败');
+      return created.body;
+    } catch (error) {
+      if (!existed) { try { unlinkSync(planFile); } catch { /* ignore cleanup failure */ } }
+      throw error;
+    }
+  };
+  let updated;
+  try {
+    updated = await sweeper.approveSourceAudit(chainId, { approve: action === 'approve', by: '主人', source, createDag });
+  } catch (error) {
+    if (error instanceof RequestError || error instanceof DagServiceError) throw error;
+    throw new RequestError(400, error.message);
+  }
+  return {
+    audit: summarizeOptChainProgress(updated),
+    dagRun: updated.dagRunId ? { runId: updated.dagRunId, planId: updated.candidatePlan?.plan_id || null } : null,
+  };
+}
+
+async function mobileDesignChallenge(config, req, res, url, device) {
+  checkMobilePostHeaders(req);
+  await readJson(req);
+  const id = decodeURIComponent(url.pathname.match(MOBILE_DESIGN_CHALLENGE)[1]);
+  const fields = { sessionId: id, sourceDeviceId: device?.id };
+  const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.design.challenge', fields, result); } catch { /* 审计失败不影响结果 */ } };
+  let result;
+  try { result = await triggerDesignChallengeAction(config, id, { source: 'app' }); }
+  catch (error) { audit('failed'); throw error; }
+  audit('ok');
+  return jsonResponse(res, 201, { ...result, sourceDeviceId: device?.id });
+}
+
+async function mobileStartSourceAudit(config, req, res, device) {
+  checkMobilePostHeaders(req);
+  const body = await readJson(req);
+  const fields = { project: String(body?.project || ''), sourceDeviceId: device?.id };
+  const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'source.audit.start', fields, result); } catch { /* 审计失败不影响结果 */ } };
+  let result;
+  try { result = await startSourceAuditAction(config, body, { source: 'overview-app' }); }
+  catch (error) { audit('failed'); throw error; }
+  audit('ok');
+  return jsonResponse(res, 201, { ...result, sourceDeviceId: device?.id });
+}
+
+async function mobileDecideSourceAudit(config, req, res, url, device) {
+  checkMobilePostHeaders(req);
+  const body = await readJson(req);
+  const id = decodeURIComponent(url.pathname.match(MOBILE_SOURCE_AUDIT_DECISION)[1]);
+  const fields = { chainId: id, action: String(body?.action || ''), sourceDeviceId: device?.id };
+  const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'source.audit.decision', fields, result); } catch { /* 审计失败不影响结果 */ } };
+  let result;
+  try { result = await decideSourceAuditAction(config, id, body, { source: 'app' }); }
+  catch (error) { audit('failed'); throw error; }
+  audit('ok');
+  return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
+}
+
 async function mobileDesignConfirm(config, req, res, url, device) {
   const origin = req.headers.origin;
   const tunneled = typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].length > 0;
@@ -535,8 +787,15 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy }));
   }
   if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config, config.platformCatalog ? { catalog: config.platformCatalog } : {}) });
-  // 设计会话附带 designConfirm（设计稿确认卡状态）；非设计会话与无设计稿的设计会话原样返回。
-  if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') { const list = await config.schedulingSessions.list(); return jsonResponse(res, 200, config.designConfirm ? config.designConfirm.annotate(list) : list); }
+  // 设计会话附带 designConfirm（设计稿确认卡状态）与 designChallenge（灰/绿设计挑战就绪状态）。
+  if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') {
+    const list = await config.schedulingSessions.list();
+    const withConfirm = config.designConfirm ? config.designConfirm.annotate(list) : list;
+    return jsonResponse(res, 200, await annotateDesignChallenges(config, withConfirm));
+  }
+  if (req.method === 'GET' && url.pathname === '/api/source-audits') {
+    return jsonResponse(res, 200, listSourceAuditsPayload(config));
+  }
   if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, sessionLimitPayload(config));
   if (req.method === 'GET' && url.pathname === '/api/session-closeout-setting') return jsonResponse(res, 200, { enabled: readSessionCloseoutSetting(config.root) });
   // 会话标准插件（MCP / MCP Apps）：读取清单、只读扫描本机三宿主配置、一次性票据兑换隔离沙箱面板 HTML。
@@ -752,6 +1011,9 @@ async function handleApi(config, req, res, url) {
     if (req.method === 'POST' && MOBILE_CONTINUE.test(url.pathname)) return mobileContinue(config, req, res, url, device);
     if (req.method === 'POST' && MOBILE_DECISION.test(url.pathname)) return mobileDecision(config, req, res, url, device);
     if (req.method === 'POST' && MOBILE_DESIGN_CONFIRM.test(url.pathname)) return mobileDesignConfirm(config, req, res, url, device);
+    if (req.method === 'POST' && MOBILE_DESIGN_CHALLENGE.test(url.pathname)) return mobileDesignChallenge(config, req, res, url, device);
+    if (req.method === 'POST' && url.pathname === MOBILE_SOURCE_AUDITS) return mobileStartSourceAudit(config, req, res, device);
+    if (req.method === 'POST' && MOBILE_SOURCE_AUDIT_DECISION.test(url.pathname)) return mobileDecideSourceAudit(config, req, res, url, device);
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
     if (handleMobileWrite(req, res, url, { device, config })) return true;
     // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。
@@ -938,6 +1200,11 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/permissions\/([^/]+)$/))) return jsonResponse(res, 200, config.schedulingSessions.answerPermission(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.choice || '')));
   // design:confirm-by-click 网页点设计稿确认卡：确认 / 需要修改，来源记 web。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
+  // design-challenge-button 网页/Mac 点「启动设计挑战」：仅在系统判断为绿色就绪时启动只读挑战，绝不写代码或自动放行。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-challenge$/))) return jsonResponse(res, 201, await triggerDesignChallengeAction(config, decodeURIComponent(match[1]), { source: 'web' }));
+  // project-source-audit 总览发起后台源码优化体检与「待我处理」确认卡批准/归档。
+  if (req.method === 'POST' && url.pathname === '/api/source-audits') return jsonResponse(res, 201, await startSourceAuditAction(config, body, { source: 'overview-web' }));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/source-audits\/([^/]+)\/decision$/))) return jsonResponse(res, 200, await decideSourceAuditAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
   // design:decision-pick-option 网页点决策卡：记录所选并回写设计会话，选后不可再改。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: 'web', other: body.other === true }));
   // design:upgrade-open-design / design:upgrade-stay 网页点「建议改开设计会话」卡：choice = design | stay，来源记 web。
@@ -1044,6 +1311,34 @@ function wrapSpokenConfirm(sessions, service) {
   Object.defineProperty(sessions, SPOKEN_WRAPPED, { value: true });
 }
 
+const SPOKEN_AUDIT_WRAPPED = Symbol.for('autoloop.sourceAudit.spoken');
+function wrapSpokenSourceAudit(sessions, configRef) {
+  if (!sessions || typeof sessions.send !== 'function' || typeof sessions.list !== 'function' || sessions[SPOKEN_AUDIT_WRAPPED]) return;
+  const send = sessions.send.bind(sessions);
+  sessions.send = async (id, text, options = {}) => {
+    if (!options?.interrupt && isSpokenSourceAuditTrigger(text)) {
+      try {
+        const session = (await sessions.list()).find(item => item?.id === id);
+        const project = session?.project || session?.cwd;
+        if (session && project) {
+          const directions = extractSpokenAuditDirections(text);
+          const started = await startSourceAuditAction(configRef.current, {
+            project,
+            directions,
+            note: redactOptText(String(text || '').trim(), 500),
+            sessionId: session.id,
+            triggerSource: 'session-verbal',
+          }, { source: 'session-verbal' });
+          const dirText = directions.map(d => SOURCE_AUDIT_DIRECTIONS[d] || d).join('、');
+          return send(id, `${String(text)}\n\n【已转入项目级后台源码优化体检】已启动后台只读体检（${started.audit.id}，方向：${dirText}），进度直显于「总览 › 项目任务进度」；筛出高价值存活项将发「待我处理」确认卡，无高价值发现将静默归档。`, options);
+        }
+      } catch { /* 启动失败按普通消息发送 */ }
+    }
+    return send(id, text, options);
+  };
+  Object.defineProperty(sessions, SPOKEN_AUDIT_WRAPPED, { value: true });
+}
+
 export function createConsoleServer(config, schedulingSessions) {
   const sessionPlugins = config.sessionPlugins === false ? null : (config.sessionPlugins || createSessionPluginService({
     root: config.root || null,
@@ -1074,7 +1369,10 @@ export function createConsoleServer(config, schedulingSessions) {
   const whisperTranscriber = config.whisperTranscriber || createWhisperTranscriber(config.whisper || {});
   const dagEnrichCache = config.dagEnrichCache || createDagEnrichCache({ ttlMs: config.dagEnrichCacheMs ?? DAG_ENRICH_CACHE_MS, now: config.dagEnrichNow });
   const dagHubRunCache = config.dagHubRunCache || createDagHubRunCache({ now: config.dagEnrichNow });
+  const configRef = { current: null };
+  wrapSpokenSourceAudit(schedulingSessions, configRef);
   config = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config), dagEnrichCache, dagHubRunCache };
+  configRef.current = config;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const host = req.headers.host?.split(':')[0]?.toLowerCase();

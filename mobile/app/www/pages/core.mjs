@@ -460,6 +460,11 @@ export function filterSnapshotByProject(fullSnapshot, filter, filterModel) {
     dagRuns: byProject(fullSnapshot.dagRuns || [], filter),
     serial: fullSnapshot.serial ? { ...fullSnapshot.serial, chains: byProject(fullSnapshot.serial.chains || [], filter), ...(Array.isArray(fullSnapshot.serial.dagRuns) ? { dagRuns: byProject(fullSnapshot.serial.dagRuns, filter) } : {}) } : fullSnapshot.serial,
     archive: Array.isArray(fullSnapshot.archive) ? byProject(fullSnapshot.archive, filter) : fullSnapshot.archive,
+    sourceAudits: fullSnapshot.sourceAudits ? {
+      active: byProject(fullSnapshot.sourceAudits.active || [], filter, item => item?.project),
+      pendingCards: byProject(fullSnapshot.sourceAudits.pendingCards || [], filter, item => item?.project),
+      history: byProject(fullSnapshot.sourceAudits.history || [], filter, item => item?.project),
+    } : fullSnapshot.sourceAudits,
   };
 }
 
@@ -591,6 +596,31 @@ export function mount(ctx) {
 
   // 总览区块按网页顺序创建（四类计数 → 项目进度 → 四类概览 → 待复查），App 独有区块置末尾。
   Object.assign(refs, mountOverviewSections(overviewEl));
+  // 项目任务进度右上角「源码优化体检」总入口（project-source-audit）：与网页端位置一致，联动顶栏项目筛选。
+  const projectsSection = overviewEl.querySelector?.('[data-core-section="projects"]');
+  const projectsHeading = projectsSection?.querySelector?.('h3');
+  const auditModalHost = node('div', { className: 'source-audit-modal-host', attrs: { 'data-source-audit-modal': '', hidden: '' } });
+  if (projectsSection && projectsHeading) {
+    const headRow = node('div', { className: 'projects-section-head' });
+    headRow.style.display = 'flex';
+    headRow.style.alignItems = 'center';
+    headRow.style.justifyContent = 'space-between';
+    headRow.style.gap = '8px';
+    headRow.style.flexWrap = 'wrap';
+    const auditBtn = node('button', {
+      type: 'button',
+      className: 'core-action primary source-audit-entry',
+      attrs: { 'data-action': 'open-source-audit' },
+      text: '🔍 源码优化体检',
+    });
+    auditBtn.style.background = '#12805c';
+    auditBtn.style.borderColor = '#0e6a4c';
+    auditBtn.style.color = '#fff';
+    auditBtn.addEventListener('click', () => { openAuditSheet(); });
+    projectsSection.insertBefore(headRow, projectsHeading);
+    headRow.append(projectsHeading, auditBtn);
+    projectsSection.insertBefore(auditModalHost, refs.projects);
+  }
   refs.rules = makeSection(rulesEl, 'rules', '调度规则');
   refs.runs = makeSection(runsEl, 'runs', '执行轮次');
   refs.todos = makeSection(todosEl, 'todos', '待我处理');
@@ -700,13 +730,97 @@ export function mount(ctx) {
     window.dispatchEvent(new CustomEvent('autoloop:dag-pick', { detail }));
   }
 
-  function renderProjects(progress) {
+  let auditClient = null;
+  const getAuditClient = () => {
+    if (!auditClient && coreModel && typeof coreModel.createSourceAuditClient === 'function') {
+      auditClient = coreModel.createSourceAuditClient(ctx.client);
+    }
+    return auditClient;
+  };
+
+  function openAuditSheet() {
+    auditModalHost.replaceChildren();
+    const projects = Array.isArray(fullSnapshot?.projects) ? fullSnapshot.projects : [];
+    const box = node('div', { className: 'core-card source-audit-sheet', attrs: { 'data-audit-sheet': '' } });
+    box.style.margin = '10px 0';
+    box.style.border = '1px solid #12805c';
+    box.appendChild(node('strong', { text: '发起后台源码优化体检（免开会话）' }));
+    const select = node('select', { className: 'audit-project-select', attrs: { 'aria-label': '目标项目', 'data-audit-project': '' } });
+    select.style.width = '100%';
+    select.style.margin = '8px 0';
+    for (const p of projects) {
+      const val = p.path || p.id || '';
+      if (!val) continue;
+      const opt = node('option', { text: p.name || p.label || val, attrs: { value: val } });
+      select.appendChild(opt);
+    }
+    const preferred = activeFilter && !activeFilter.isAll ? (activeFilter.selectedId || '') : '';
+    if (preferred && projects.some(p => (p.path || p.id) === preferred)) select.value = preferred;
+    const dirsWrap = node('div', { className: 'audit-dirs' });
+    dirsWrap.style.display = 'flex';
+    dirsWrap.style.flexWrap = 'wrap';
+    dirsWrap.style.gap = '6px';
+    dirsWrap.style.margin = '6px 0';
+    const dirInputs = [];
+    for (const [val, label, checked] of [['speed', '提速', true], ['cost', '降本（省额度）', true], ['slim', '代码瘦身', true], ['architecture', '架构瓶颈全面排查', false]]) {
+      const cb = node('input', { attrs: { type: 'checkbox', value: val } });
+      cb.checked = checked;
+      dirInputs.push(cb);
+      const chip = node('label', {}, [cb, document.createTextNode(` ${label}`)]);
+      chip.style.fontSize = '12px';
+      dirsWrap.appendChild(chip);
+    }
+    const noteInput = node('input', { attrs: { type: 'text', placeholder: '补充说明（可选）', 'data-audit-note': '' } });
+    noteInput.style.width = '100%';
+    noteInput.style.margin = '6px 0';
+    const errNode = node('p', { className: 'status error', attrs: { hidden: '' } });
+    const actions = node('div', { className: 'core-actions' });
+    const cancelBtn = node('button', { type: 'button', className: 'core-action', text: '取消' });
+    cancelBtn.addEventListener('click', () => { auditModalHost.hidden = true; });
+    const startBtn = node('button', { type: 'button', className: 'core-action primary', attrs: { 'data-action': 'start-source-audit' }, text: '启动后台体检' });
+    startBtn.disabled = !projects.length;
+    startBtn.addEventListener('click', async () => {
+      startBtn.disabled = true;
+      errNode.hidden = true;
+      try {
+        const client = getAuditClient();
+        if (!client) throw new Error('体检通道未就绪，请刷新后重试');
+        const directions = dirInputs.filter(cb => cb.checked).map(cb => cb.value);
+        await client.start({ project: select.value, directions, note: noteInput.value.trim() });
+        auditModalHost.hidden = true;
+        await reload();
+      } catch (error) {
+        errNode.textContent = String(error?.message || '启动失败');
+        errNode.hidden = false;
+        startBtn.disabled = false;
+      }
+    });
+    actions.append(cancelBtn, startBtn);
+    box.append(select, dirsWrap, noteInput, errNode, actions);
+    auditModalHost.appendChild(box);
+    auditModalHost.hidden = false;
+  }
+
+  function renderProjects(progress, sourceAudits = { active: [], pendingCards: [], history: [] }) {
     refs.projects.replaceChildren();
     if (!progress) {
       refs.projects.appendChild(node('p', { className: 'hint', text: '正在读取项目任务进度…' }));
       return;
     }
-    if (progress.empty) refs.projects.appendChild(node('p', { className: 'hint', attrs: { 'data-ring-empty': '' }, text: progress.reason }));
+    const activeAudits = Array.isArray(sourceAudits?.active) ? sourceAudits.active : [];
+    const historyAudits = Array.isArray(sourceAudits?.history) ? sourceAudits.history : [];
+    for (const audit of activeAudits) {
+      const card = node('div', { className: 'core-card source-audit-card', attrs: { 'data-source-audit': audit.id, 'data-audit-status': 'active' } }, [
+        node('strong', { text: `后台源码优化体检 · ${audit.projectLabel || audit.project || ''}` }),
+        node('p', { className: 'core-meta', text: `后台只读体检中 · 第 ${audit.round || 1}/${audit.maxRounds || 2} 轮` }),
+      ]);
+      for (const step of audit.steps || []) {
+        const icon = step.state === 'done' ? '✓' : step.state === 'now' ? '●' : '○';
+        card.appendChild(node('p', { className: 'hint', text: `${icon} ${step.label}${step.detail ? ` · ${step.detail}` : ''}` }));
+      }
+      refs.projects.appendChild(card);
+    }
+    if (progress.empty && !activeAudits.length) refs.projects.appendChild(node('p', { className: 'hint', attrs: { 'data-ring-empty': '' }, text: progress.reason }));
     for (const card of progress.cards) {
       refs.projects.appendChild(buildProjectRingCard(card, {
         selectedId: ringSelection.get(card.key) || '',
@@ -714,6 +828,22 @@ export function mount(ctx) {
         onPick: id => { ringSelection.set(card.key, id); renderCurrent(); },
         onDagDetail: openDagDetail,
       }));
+    }
+    if (historyAudits.length) {
+      const details = node('details', { className: 'source-audit-history', attrs: { 'data-source-audit-history': '' } }, [
+        node('summary', { text: `查看最近源码体检历史（已归档） · ${historyAudits.length} 条` }),
+      ]);
+      for (const item of historyAudits) {
+        const label = item.archivedSilent || item.approvalState === 'archived-silent'
+          ? '静默归档（无高价值发现，不进待办）'
+          : item.approvalState === 'approved'
+            ? `已批准建 DAG（${item.dagRunId || item.planId || '已启动'}）`
+            : item.approvalState === 'dismissed'
+              ? '已归档（暂不改动）'
+              : `异常：${item.error || '未完成'}`;
+        details.appendChild(node('p', { className: 'hint', attrs: { 'data-audit-history-id': item.id }, text: `${item.projectLabel || item.project || ''} · ${label}` }));
+      }
+      refs.projects.appendChild(details);
     }
     if (!progress.archived.hidden) {
       refs.projects.appendChild(buildArchivedRingSection(progress.archived, {
@@ -729,8 +859,8 @@ export function mount(ctx) {
   function renderOverview(page, snapshot) {
     // 计数与面板必须用同一份（筛选后的）快照：传全局快照会让选了项目的用户看到全局数字。
     renderOverviewSections(refs, page, snapshot);
-    // 项目任务进度：串行链 + 活跃并行 DAG 同面板成环（fix6，与网页版同内容同口径）；视图模型未就绪时如实提示。
-    renderProjects(page.projectProgress);
+    // 项目任务进度：串行链 + 活跃并行 DAG + 后台源码体检同面板呈现；视图模型未就绪时如实提示。
+    renderProjects(page.projectProgress, page.sourceAudits);
   }
 
   function renderRules(page) {
@@ -774,6 +904,7 @@ export function mount(ctx) {
   }
 
   function renderTodos(page) {
+    const auditCards = Array.isArray(page?.sourceAuditCards) ? page.sourceAuditCards : [];
     renderCollection(refs.todos, page.items, item => {
       const box = node('div', { className: 'core-card', attrs: { 'data-card-id': item.id ?? '' } }, [
         node('strong', { text: item.title }),
@@ -838,6 +969,40 @@ export function mount(ctx) {
       if (quick.childElementCount) box.appendChild(quick);
       return box;
     });
+    if (auditCards.length) {
+      if (page?.items?.empty) refs.todos.replaceChildren();
+      for (const item of [...auditCards].reverse()) {
+        const box = node('div', { className: 'core-card source-audit-approval-card', attrs: { 'data-source-audit-card': item.id } }, [
+          node('strong', { text: item.card?.title || `源码优化体检发现 ${(item.findings || []).length} 项高价值优化` }),
+          node('p', { className: 'core-card-text', text: item.card?.text || '' }),
+        ]);
+        for (const finding of item.findings || []) {
+          box.appendChild(node('p', { className: 'core-meta', text: `存活 · ${finding.title}（${finding.benefit || '—'}）` }));
+        }
+        const errNode = node('p', { className: 'status error', attrs: { hidden: '' } });
+        const actions = node('div', { className: 'core-actions' });
+        const approveBtn = node('button', { type: 'button', className: 'core-action primary', attrs: { 'data-source-audit-action': 'approve', 'data-audit-id': item.id }, text: '✓ 批准并自动建 DAG 执行' });
+        const dismissBtn = node('button', { type: 'button', className: 'core-action', attrs: { 'data-source-audit-action': 'dismiss', 'data-audit-id': item.id }, text: '暂不改动（仅归档体检报告）' });
+        const decide = async (action, btn) => {
+          approveBtn.disabled = true; dismissBtn.disabled = true; errNode.hidden = true;
+          try {
+            const client = getAuditClient();
+            if (!client) throw new Error('体检通道未就绪，请刷新后重试');
+            await client.decide(item.id, action);
+            await reload();
+          } catch (error) {
+            errNode.textContent = String(error?.message || '提交失败');
+            errNode.hidden = false;
+            approveBtn.disabled = false; dismissBtn.disabled = false;
+          }
+        };
+        approveBtn.addEventListener('click', () => { void decide('approve', approveBtn); });
+        dismissBtn.addEventListener('click', () => { void decide('dismiss', dismissBtn); });
+        actions.append(approveBtn, dismissBtn);
+        box.append(actions, errNode);
+        refs.todos.prepend(box);
+      }
+    }
   }
 
   function renderAuthorize(page) {
@@ -889,7 +1054,7 @@ export function mount(ctx) {
     renderRuns(pages.runs);
     renderTodos(pages.todos);
     renderAuthorize(pages.authorize);
-    const open = (pages.todos?.items?.items || []).filter(item => item.state === 'open').length;
+    const open = (pages.todos?.items?.items || []).filter(item => item.state === 'open').length + (pages.todos?.sourceAuditCards?.length || 0);
     // 通知钩子把开放待办与最近未决权限会话合并后调用原生 setBadge，统一走 badgeCount 口径。
     ctx.hooks?.notify?.setBadge?.(open);
     // 待办 Tab 角标（issue #452）：与通知角标同一个 open 计数（badgeCount(open) 口径），不建第二套计数。
@@ -920,11 +1085,19 @@ export function mount(ctx) {
         const data = await ctx.client.api('project-usage');
         if (data && Array.isArray(data.projects)) projectUsage = data;
       } catch { projectUsage = null; }
+      let sourceAudits = null;
+      try {
+        sourceAudits = await getAuditClient()?.list?.() || null;
+        if (!sourceAudits && typeof ctx.client?.api === 'function') {
+          const data = await ctx.client.api('source-audits');
+          if (data && typeof data === 'object') sourceAudits = data;
+        }
+      } catch { sourceAudits = null; }
       fullSnapshot = {
         ...snapshot,
         available: { ...snapshot.available, archive: archive !== null, 'project-usage': projectUsage !== null },
         errors: archiveError ? { ...snapshot.errors, archive: archiveError } : snapshot.errors,
-        archive, projectUsage,
+        archive, projectUsage, sourceAudits,
       };
       renderCurrent();
       // 数据加载完成（含答卡后的 reload）后强制校准一次桌面角标，避免首轮连接竞态被节流跳过。
