@@ -5,8 +5,18 @@
     {
       "path": "docs/2026-12-10-macos-plugin-notify-design.html",
       "sha256": "79a233200a1da5c5f45e1d7c362e7e7e3d1b18eb9ad5d11a688ba252fba34e26"
+    },
+    {
+      "path": "docs/design/2026-12-10-macos-plugin-notify/verifiers/rich-notify-design.verify.mjs",
+      "sha256": "62448ab1bfc20f5c069e55fac1f3d3b4120f5669fa01bdf0a0837a9e27bdf046"
+    },
+    {
+      "path": "docs/design/2026-12-10-macos-plugin-notify/verifiers/rich-notify-design-fallback.mjs",
+      "sha256": "87378c42ac10b2c64e4bf140bf6fba9b604a5a142961c7d0926dad6fd7afbd4b"
     }
   ],
+  "verifierPath": "docs/design/2026-12-10-macos-plugin-notify/verifiers/rich-notify-design.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-10-macos-plugin-notify/verifiers/rich-notify-design-fallback.mjs",
   "surfaces": [
     {
       "id": "mac-binding-and-dmg",
