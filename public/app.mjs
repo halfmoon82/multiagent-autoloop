@@ -336,7 +336,7 @@ const sessionPlugins = initSessionPlugins({
   getSelectedSession: activeWorkspaceSession,
   onPluginMessage: text => {
     const selected = activeWorkspaceSession();
-    if (!selected) return;
+    if (!selected) return false;
     const input = liveFormInput('session-message', selected.id, 'message');
     const prev = input ? input.value : (state.sessionDrafts[selected.id] || '');
     const next = prev.trim() ? `${prev.trimEnd()}\n${text}` : text;
@@ -345,6 +345,7 @@ const sessionPlugins = initSessionPlugins({
       input.value = next;
       autoGrow(input);
     }
+    return true;
   },
 });
 // 管理后台分区切换：平台与模型 / 运行环境（运行环境由 render 随快照刷新，这里只切显隐）

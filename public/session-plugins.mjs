@@ -49,10 +49,27 @@ export function initSessionPlugins({
 
   let paneEl = null;
   let iframeEl = null;
+  let frameRevoked = false;
   let headerEntryBtn = null;
   let importDialog = null;
   let addDialog = null;
   let panelOpSeq = 0;
+  let busyOpSeq = 0;
+
+  function beginBusy(id) {
+    const token = ++busyOpSeq;
+    state.busyId = id;
+    return token;
+  }
+
+  function endBusy(token) {
+    if (token === busyOpSeq) state.busyId = null;
+  }
+
+  function clearAllBusy() {
+    busyOpSeq++;
+    state.busyId = null;
+  }
 
   const enabledCount = () => state.plugins.filter(plugin => plugin.enabled).length;
   const triggerLabel = () => {
@@ -137,8 +154,10 @@ export function initSessionPlugins({
 
   function closePane() {
     panelOpSeq++;
+    clearAllBusy();
     state.open = false;
     iframeEl = null;
+    frameRevoked = false;
     const host = ensurePaneHost();
     if (host) host.replaceChildren();
     syncTriggerButtons();
@@ -160,10 +179,12 @@ export function initSessionPlugins({
 
   async function openList() {
     panelOpSeq++;
+    clearAllBusy();
     state.open = true;
     state.mode = 'list';
     state.panelError = null;
     iframeEl = null;
+    frameRevoked = false;
     renderPane();
     syncTriggerButtons();
     await loadPlugins({ silent: false });
@@ -171,7 +192,7 @@ export function initSessionPlugins({
   }
 
   async function togglePlugin(id, enabled) {
-    state.busyId = id;
+    const busyToken = beginBusy(id);
     renderPane();
     try {
       const res = await api(`/api/session-plugins/${encodeURIComponent(id)}`, {
@@ -186,18 +207,19 @@ export function initSessionPlugins({
         state.mode = 'list';
         state.panelData = null;
         iframeEl = null;
+        frameRevoked = false;
       }
     } catch (error) {
       notify(`切换插件状态失败：${error.message}`);
     } finally {
-      state.busyId = null;
+      endBusy(busyToken);
       syncTriggerButtons();
       renderPane();
     }
   }
 
   async function discoverPlugin(id) {
-    state.busyId = id;
+    const busyToken = beginBusy(id);
     renderPane();
     try {
       const res = await api(`/api/session-plugins/${encodeURIComponent(id)}/discover`, {
@@ -213,7 +235,7 @@ export function initSessionPlugins({
     } catch (error) {
       notify(`探测插件失败：${error.message}`);
     } finally {
-      state.busyId = null;
+      endBusy(busyToken);
       syncTriggerButtons();
       renderPane();
     }
@@ -223,7 +245,7 @@ export function initSessionPlugins({
     const plugin = state.plugins.find(item => item.id === id);
     if (!plugin) return;
     if (!confirm(`确定删除插件「${plugin.name}」？不会修改原宿主配置文件。`)) return;
-    state.busyId = id;
+    const busyToken = beginBusy(id);
     renderPane();
     try {
       await api(`/api/session-plugins/${encodeURIComponent(id)}`, {
@@ -238,12 +260,13 @@ export function initSessionPlugins({
         state.panelError = null;
         state.mode = 'list';
         iframeEl = null;
+        frameRevoked = false;
       }
       toast(`已删除插件「${plugin.name}」`);
     } catch (error) {
       notify(`删除插件失败：${error.message}`);
     } finally {
-      state.busyId = null;
+      endBusy(busyToken);
       syncTriggerButtons();
       renderPane();
     }
@@ -251,10 +274,10 @@ export function initSessionPlugins({
 
   async function openSandboxPanel(id) {
     const seq = ++panelOpSeq;
+    const busyToken = beginBusy(id);
     const plugin = state.plugins.find(item => item.id === id);
     state.open = true;
     state.activePluginId = id;
-    state.busyId = id;
     state.panelError = null;
     syncTriggerButtons();
     renderPane();
@@ -269,11 +292,13 @@ export function initSessionPlugins({
       }
       state.panelData = data;
       state.mode = 'panel';
+      frameRevoked = false;
       return true;
     } catch (error) {
       if (seq !== panelOpSeq || !state.open || state.activePluginId !== id) return false;
       state.panelData = null;
       iframeEl = null;
+      frameRevoked = false;
       state.mode = 'error';
       state.panelError = {
         pluginId: id,
@@ -283,8 +308,8 @@ export function initSessionPlugins({
       };
       return false;
     } finally {
+      endBusy(busyToken);
       if (seq === panelOpSeq) {
-        state.busyId = null;
         syncTriggerButtons();
         renderPane();
       }
@@ -293,21 +318,25 @@ export function initSessionPlugins({
 
   async function retryPlugin(id) {
     const seq = ++panelOpSeq;
+    const busyToken = beginBusy(id);
     const plugin = state.plugins.find(item => item.id === id);
-    state.busyId = id;
     renderPane();
     try {
       const reconnected = await api(`/api/session-plugins/${encodeURIComponent(id)}/reconnect`, {
         method: 'POST',
         body: JSON.stringify({}),
       });
-      if (seq !== panelOpSeq || !state.open) return;
+      if (seq !== panelOpSeq || !state.open) {
+        endBusy(busyToken);
+        return;
+      }
       if (reconnected.plugin) {
         state.plugins = state.plugins.map(item => (item.id === id ? reconnected.plugin : item));
       }
       const opened = await openSandboxPanel(id);
       if (opened) toast(`插件「${plugin?.name || id}」已重新连接`);
     } catch (error) {
+      endBusy(busyToken);
       if (seq !== panelOpSeq || !state.open) return;
       state.mode = 'error';
       state.panelError = {
@@ -316,7 +345,6 @@ export function initSessionPlugins({
         message: error.message || '重新连接插件失败',
         code: error.code || 'PLUGIN_RECONNECT_FAILED',
       };
-      state.busyId = null;
       renderPane();
     }
   }
@@ -329,7 +357,7 @@ export function initSessionPlugins({
   }
 
   async function handleSandboxMessage(event) {
-    if (!iframeEl || !iframeEl.contentWindow || event.source !== iframeEl.contentWindow) return;
+    if (frameRevoked || !iframeEl || !iframeEl.contentWindow || event.source !== iframeEl.contentWindow) return;
     // 强制确认消息来自不透明沙箱源（禁止同源 iframe 混用）
     if (event.origin !== 'null') return;
     const msg = event.data;
@@ -384,11 +412,12 @@ export function initSessionPlugins({
           ? params.content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
           : '';
       const text = rawText.trim().slice(0, 4000);
+      let accepted = false;
       if (text) {
-        onPluginMessage(text);
-        toast('已将插件选中结果填入当前会话输入框');
+        accepted = onPluginMessage(text) !== false;
+        toast(accepted ? '已将插件选中结果填入当前会话输入框' : '当前没有可写入的活动会话，请先选择一个会话');
       }
-      if (validId !== undefined) postToFrame({ jsonrpc: '2.0', id: validId, result: { accepted: Boolean(text) } });
+      if (validId !== undefined) postToFrame({ jsonrpc: '2.0', id: validId, result: { accepted } });
       return;
     }
 
@@ -439,8 +468,17 @@ export function initSessionPlugins({
     if (!host || !state.open) return;
 
     if (state.mode === 'panel' && state.panelData) {
-      host.dataset.pluginState = 'panel-open';
       const plugin = state.panelData.plugin || state.plugins.find(item => item.id === state.activePluginId) || { id: state.activePluginId, name: state.activePluginId };
+      // 同一一次性票据对应的活动沙箱 iframe 不重建（避免点击刷新时在等待新票据期间把旧过期 URL 重新加载成 404）。
+      if (host.dataset.pluginState === 'panel-open' && iframeEl && iframeEl.isConnected && iframeEl.dataset.frameUrl === state.panelData.frameUrl) {
+        const existingReload = host.querySelector('[data-plugin-reload]');
+        if (existingReload) {
+          existingReload.disabled = state.busyId === plugin.id;
+          existingReload.textContent = state.busyId === plugin.id ? '刷新中…' : '刷新';
+        }
+        return;
+      }
+      host.dataset.pluginState = 'panel-open';
       const head = el('div', 'plugin-pane-head');
       const titleBox = el('div', 'plugin-pane-title');
       titleBox.append(el('strong', '', `面板 · ${plugin.name}（MCP Apps）`));
@@ -448,8 +486,9 @@ export function initSessionPlugins({
       const listBtn = el('button', 'button secondary plugin-btn-sm', '列表');
       listBtn.type = 'button';
       listBtn.addEventListener('click', () => openList());
-      const reloadBtn = el('button', 'button secondary plugin-btn-sm', '刷新');
+      const reloadBtn = el('button', 'button secondary plugin-btn-sm', state.busyId === plugin.id ? '刷新中…' : '刷新');
       reloadBtn.type = 'button';
+      reloadBtn.dataset.pluginReload = plugin.id;
       reloadBtn.disabled = state.busyId === plugin.id;
       reloadBtn.addEventListener('click', () => openSandboxPanel(plugin.id));
       const closeBtn = el('button', 'button secondary plugin-btn-sm', '收起');
@@ -469,8 +508,28 @@ export function initSessionPlugins({
       frame.setAttribute('sandbox', 'allow-scripts');
       frame.setAttribute('referrerpolicy', 'no-referrer');
       frame.title = `插件隔离沙箱面板 · ${plugin.name}`;
+      frame.dataset.frameUrl = state.panelData.frameUrl;
+      let loadCount = 0;
+      frame.addEventListener('load', () => {
+        loadCount++;
+        // 沙箱 iframe 若尝试二次导航离开初始面板文档，立即切断桥接以防外部页面冒充插件发 tools/call。
+        if (loadCount > 1 && iframeEl === frame) {
+          frameRevoked = true;
+          iframeEl = null;
+          state.panelData = null;
+          state.mode = 'error';
+          state.panelError = {
+            pluginId: plugin.id,
+            pluginName: plugin.name,
+            message: '插件面板尝试离开初始沙箱文档，已出于安全原因断开连接',
+            code: 'PLUGIN_SANDBOX_NAVIGATION_BLOCKED',
+          };
+          renderPane();
+        }
+      });
       frame.src = state.panelData.frameUrl;
       iframeEl = frame;
+      frameRevoked = false;
       body.append(frame);
 
       host.replaceChildren(head, sandboxBar, body);

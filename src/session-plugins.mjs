@@ -41,8 +41,11 @@ const SAFE_CHILD_ENV_KEYS = [
   'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TERM',
   'TMPDIR', 'TEMP', 'TMP', 'SHELL', 'NODE_ENV', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS',
 ];
-const SECRET_KEY_RE = /(?:token|secret|key|pass(?:word)?|auth(?:orization)?|cookie|cred(?:ential)?|bearer|private|pat|session[-_]?id)/i;
-const SECRET_VALUE_RE = /^(?:sk-|pk_|ghp_|gho_|ghu_|ghs_|figd_|xox[baprs]-|AIza|Bearer\s+\S+)/i;
+// 长词按子串匹配；key/pat/pass/auth 等短词只按完整单词匹配，避免 PATH、PYTHONPATH、--path、KEYBOARD 被误判为凭据。
+const SECRET_KEY_RE = /(?:token|secret|passw(?:or)?d|credential|cookie|bearer|authorization|apikey|privatekey|accesskey|session[-_]?id)/i;
+const SECRET_KEY_WORDS = new Set(['key', 'pat', 'pass', 'pwd', 'auth', 'cred', 'creds', 'private']);
+const SECRET_VALUE_RE = /^(?:sk-|pk_|ghp_|gho_|ghu_|ghs_|github_pat_|glpat-|npm_|figd_|xox[baprs]-|AIza|(?:Bearer|Basic|Token)\s+\S+)/i;
+const FORBIDDEN_HTTP_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'content-type', 'mcp-session-id']);
 
 function isForbiddenEnvRef(name) {
   const upper = String(name || '').trim().toUpperCase();
@@ -63,6 +66,26 @@ function scrubText(text, secretValues = []) {
   return out;
 }
 
+function scrubKnownSecretsOnly(text, secretValues = []) {
+  let out = String(text ?? '');
+  for (const secret of secretValues) {
+    if (out.includes(secret)) out = out.split(secret).join('[REDACTED]');
+  }
+  return out;
+}
+
+function scrubKnownSecretsDeep(value, secretValues = []) {
+  if (!secretValues.length || value === null || value === undefined) return value;
+  if (typeof value === 'string') return scrubKnownSecretsOnly(value, secretValues);
+  if (Array.isArray(value)) return value.map(item => scrubKnownSecretsDeep(item, secretValues));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = scrubKnownSecretsDeep(v, secretValues);
+    return out;
+  }
+  return value;
+}
+
 export class SessionPluginError extends Error {
   constructor(message, { status = 400, code = 'PLUGIN_ERROR' } = {}) {
     super(message);
@@ -73,7 +96,9 @@ export class SessionPluginError extends Error {
 }
 
 export function isSecretKey(name) {
-  return SECRET_KEY_RE.test(String(name || ''));
+  const text = String(name || '');
+  if (SECRET_KEY_RE.test(text)) return true;
+  return text.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).some(word => SECRET_KEY_WORDS.has(word));
 }
 
 export function looksLikeSecretValue(value, secretValues = []) {
@@ -83,10 +108,13 @@ export function looksLikeSecretValue(value, secretValues = []) {
   return SECRET_VALUE_RE.test(text) || redactSecrets(text) !== text;
 }
 
-function normalizePluginId(raw) {
+function normalizePluginId(raw, { allowAutoFallback = false } = {}) {
   const value = String(raw || '').trim().toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '');
+  if (!value && allowAutoFallback) {
+    return `plugin-${randomBytes(4).toString('hex')}`;
+  }
   if (!value || !PLUGIN_ID_RE.test(value)) {
     throw new SessionPluginError('插件 ID 不合法（仅支持小写字母、数字、点、下划线、中划线，最长 64 字符）');
   }
@@ -146,6 +174,7 @@ function sanitizeEnvInputs({ env = {}, envRefs = [], envRefMap = {} } = {}, secr
         throw new SessionPluginError(`禁止插件配置控制台敏感密钥环境变量：${key}`);
       }
       const val = String(rawVal ?? '');
+      if (/\0/.test(val)) throw new SessionPluginError(`环境变量「${key}」不能包含空字节`);
       const ref = extractEnvRef(val);
       if (ref) {
         const validRef = validateEnvRefName(ref);
@@ -170,6 +199,7 @@ function sanitizeHeaderInputs({ headers = {}, headerRefs = {}, headerPrefixes = 
     for (const [rawName, rawEnv] of Object.entries(headerRefs)) {
       const name = String(rawName || '').trim();
       if (!HEADER_NAME_RE.test(name)) throw new SessionPluginError(`HTTP 请求头名称不合法：${name || '(空)'}`);
+      if (FORBIDDEN_HTTP_HEADERS.has(name.toLowerCase())) throw new SessionPluginError(`禁止插件覆盖受控 HTTP 请求头：${name}`);
       cleanRefs[name] = validateEnvRefName(rawEnv);
     }
   }
@@ -185,7 +215,9 @@ function sanitizeHeaderInputs({ headers = {}, headerRefs = {}, headerPrefixes = 
     for (const [rawName, rawVal] of Object.entries(headers)) {
       const name = String(rawName || '').trim();
       if (!HEADER_NAME_RE.test(name)) throw new SessionPluginError(`HTTP 请求头名称不合法：${name || '(空)'}`);
+      if (FORBIDDEN_HTTP_HEADERS.has(name.toLowerCase())) throw new SessionPluginError(`禁止插件覆盖受控 HTTP 请求头：${name}`);
       const val = String(rawVal ?? '');
+      if (/[\r\n\0]/.test(val)) throw new SessionPluginError(`HTTP 请求头「${name}」不能包含换行或空字节`);
       const refInfo = extractHeaderEnvRef(val);
       if (refInfo) {
         cleanRefs[name] = validateEnvRefName(refInfo.ref);
@@ -228,7 +260,10 @@ function validateStdioArgs(rawArgs, secretValues = []) {
     throw new SessionPluginError('stdio 插件参数（args）必须是长度不超过 64 的字符串数组');
   }
   const args = rawArgs.map(arg => {
-    const value = String(arg ?? '');
+    if (typeof arg !== 'string') {
+      throw new SessionPluginError('stdio 插件参数（args）的每一项必须是字符串');
+    }
+    const value = arg;
     if (/[\0]/.test(value)) throw new SessionPluginError('插件启动参数不能包含空字节');
     if (looksLikeSecretValue(value, secretValues)) {
       throw new SessionPluginError('stdio 插件启动参数包含疑似明文凭据，请改用环境变量引用（envRefs）');
@@ -264,7 +299,10 @@ function normalizePluginInput(input, { existing = null, now = new Date().toISOSt
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new SessionPluginError('插件配置必须是 JSON 对象');
   }
-  const id = existing ? existing.id : normalizePluginId(input.id || input.name);
+  const hasExplicitId = input.id !== undefined && input.id !== null && String(input.id).trim() !== '';
+  const id = existing
+    ? existing.id
+    : normalizePluginId(hasExplicitId ? input.id : input.name, { allowAutoFallback: !hasExplicitId && Boolean(String(input.name || '').trim()) });
   const name = String(input.name ?? existing?.name ?? id).trim();
   if (!name || name.length > 100) throw new SessionPluginError('插件名称不能为空且不超过 100 字');
   const description = String(input.description ?? existing?.description ?? '').trim().slice(0, 300);
@@ -291,10 +329,11 @@ function normalizePluginInput(input, { existing = null, now = new Date().toISOSt
     const rawArgs = input.args !== undefined ? input.args : (existing?.args || []);
     args = validateStdioArgs(rawArgs, secretValues);
     if (input.env !== undefined || input.plainEnv !== undefined || input.envRefs !== undefined || input.envRefMap !== undefined || !existing) {
+      const inheritEnvMap = input.envRefMap === undefined && input.envRefs === undefined && input.env === undefined && input.plainEnv === undefined;
       const sanitized = sanitizeEnvInputs({
         env: input.env ?? input.plainEnv ?? (existing ? existing.plainEnv : {}),
         envRefs: input.envRefs ?? (existing ? existing.envRefs : []),
-        envRefMap: input.envRefMap ?? (existing ? existing.envRefMap : {}),
+        envRefMap: input.envRefMap ?? (inheritEnvMap && existing ? existing.envRefMap : {}),
       }, secretValues);
       plainEnv = sanitized.plainEnv;
       envRefs = sanitized.envRefs;
@@ -306,10 +345,11 @@ function normalizePluginInput(input, { existing = null, now = new Date().toISOSt
   } else {
     url = validateHttpUrl(input.url ?? existing?.url ?? '', secretValues);
     if (input.headers !== undefined || input.plainHeaders !== undefined || input.headerRefs !== undefined || input.headerPrefixes !== undefined || !existing) {
+      const inheritPrefixes = input.headerPrefixes === undefined && input.headerRefs === undefined && input.headers === undefined && input.plainHeaders === undefined;
       const sanitized = sanitizeHeaderInputs({
         headers: input.headers ?? input.plainHeaders ?? (existing ? existing.plainHeaders : {}),
         headerRefs: input.headerRefs ?? (existing ? existing.headerRefs : {}),
-        headerPrefixes: input.headerPrefixes ?? (existing ? existing.headerPrefixes : {}),
+        headerPrefixes: input.headerPrefixes ?? (inheritPrefixes && existing ? existing.headerPrefixes : {}),
       }, secretValues);
       plainHeaders = sanitized.plainHeaders;
       headerRefs = sanitized.headerRefs;
@@ -546,6 +586,10 @@ export function parseCodexMcpToml(text) {
       }
       continue;
     }
+    if (/^\[\[.*\]\]$/.test(line)) {
+      section = null;
+      continue;
+    }
     const head = /^\[([^\[\]]+)\]$/.exec(line);
     if (head) {
       const parts = splitSectionPath(head[1].trim());
@@ -611,10 +655,44 @@ function parseHostEntry(host, originFile, rawKey, rawEntry, existingList, secret
   const rawPanelUri = entry.panelUri || entry._meta?.ui?.resourceUri || entry._meta?.['ui/resourceUri'] || null;
   const importedHeaderRefs = {};
   const importedHeaderPrefixes = {};
-  if (entry.env_http_headers && typeof entry.env_http_headers === 'object' && !Array.isArray(entry.env_http_headers)) {
-    for (const [hdr, envVar] of Object.entries(entry.env_http_headers)) {
-      importedHeaderRefs[hdr] = String(envVar || '').trim();
+  let malformedReason = null;
+  if (entry.env_http_headers !== undefined) {
+    if (!entry.env_http_headers || typeof entry.env_http_headers !== 'object' || Array.isArray(entry.env_http_headers)) {
+      malformedReason = 'env_http_headers 必须是对象';
+    } else {
+      for (const [hdr, envVar] of Object.entries(entry.env_http_headers)) {
+        importedHeaderRefs[hdr] = String(envVar || '').trim();
+      }
     }
+  }
+  if (transport === 'stdio' && entry.env !== undefined && (!entry.env || typeof entry.env !== 'object' || Array.isArray(entry.env))) {
+    malformedReason = 'stdio 插件 env 必须是对象';
+  }
+  if (transport === 'stdio' && entry.env_vars !== undefined && !Array.isArray(entry.env_vars)) {
+    malformedReason = 'stdio 插件 env_vars 必须是数组';
+  }
+  const rawHeaders = entry.headers !== undefined ? entry.headers : entry.http_headers;
+  if (transport === 'http' && rawHeaders !== undefined && (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders))) {
+    malformedReason = 'HTTP 插件 headers 必须是对象';
+  }
+  if (malformedReason) {
+    return {
+      candidateKey,
+      id: fallbackId,
+      name: String(entry.name || rawKey),
+      host,
+      hostLabel: HOST_LABELS[host],
+      originFile: path.basename(originFile),
+      transport,
+      hasPanel: false,
+      panelUri: null,
+      envRefs: [],
+      headerRefs: {},
+      duplicate: false,
+      duplicateOf: null,
+      invalid: true,
+      invalidReason: malformedReason,
+    };
   }
   if (typeof entry.bearer_token_env_var === 'string' && entry.bearer_token_env_var.trim()) {
     importedHeaderRefs.Authorization = entry.bearer_token_env_var.trim();
@@ -630,14 +708,13 @@ function parseHostEntry(host, originFile, rawKey, rawEntry, existingList, secret
     ...(transport === 'stdio'
       ? {
           command: entry.command,
-          args: Array.isArray(entry.args) ? entry.args : [],
-          env: entry.env && typeof entry.env === 'object' ? entry.env : {},
-          envRefs: Array.isArray(entry.env_vars) ? entry.env_vars : [],
+          args: entry.args !== undefined ? entry.args : [],
+          env: entry.env || {},
+          envRefs: entry.env_vars || [],
         }
       : {
           url: entry.url || entry.serverUrl || entry.httpUrl,
-          headers: (entry.headers || entry.http_headers) && typeof (entry.headers || entry.http_headers) === 'object'
-            ? (entry.headers || entry.http_headers) : {},
+          headers: rawHeaders || {},
           headerRefs: importedHeaderRefs,
           headerPrefixes: importedHeaderPrefixes,
         }),
@@ -890,6 +967,7 @@ class StdioMcpClient {
     this.initialized = false;
     this.closed = false;
     this.connectPromise = null;
+    this.serverCapabilities = null;
   }
 
   async ensureConnected() {
@@ -904,6 +982,7 @@ class StdioMcpClient {
     this.closed = false;
     this.stderrTail = '';
     this.buffer = '';
+    this.serverCapabilities = null;
     const childEnv = resolveChildEnv(this.plugin, this.env);
     let proc;
     try {
@@ -916,6 +995,7 @@ class StdioMcpClient {
     }
     this.proc = proc;
     const failAll = (reason, code = 'PLUGIN_CRASHED') => {
+      if (this.proc !== proc) return;
       this.closed = true;
       this.initialized = false;
       const err = new SessionPluginError(reason, { status: 502, code });
@@ -926,23 +1006,26 @@ class StdioMcpClient {
       this.pending.clear();
       this.onClose();
     };
-    // 子进程意外退出时 stdin 可能异步抛 EPIPE，必须吞掉或转入 failAll，绝不能让未处理 error 击落控制台进程。
+    // 子进程意外退出时 stdin 可能异步抛 EPIPE，必须吞掉或转入 failAll，绝不能让未处理 error 击落控制台进程；
+    // 所有事件回调均校验 this.proc === proc，避免旧进程延迟 exit 误杀新重连进程。
     proc.stdin?.on('error', () => {
-      if (!this.closed) failAll('插件进程写入管道断开');
+      if (this.proc === proc && !this.closed) failAll('插件进程写入管道断开');
     });
     proc.stdout?.on('error', () => {
-      if (!this.closed) failAll('插件进程输出管道异常');
+      if (this.proc === proc && !this.closed) failAll('插件进程输出管道异常');
     });
     proc.stderr?.on('error', () => {});
     proc.stderr?.on('data', chunk => {
+      if (this.proc !== proc) return;
       this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-2048);
     });
     proc.stdout?.on('data', chunk => {
+      if (this.proc !== proc) return;
       this.buffer += chunk.toString('utf8');
       if (Buffer.byteLength(this.buffer, 'utf8') > MAX_RPC_PAYLOAD_BYTES) {
         this.buffer = '';
-        this.close();
         failAll('插件响应超过 2MB 安全上限，已断开连接', 'PLUGIN_PAYLOAD_TOO_LARGE');
+        this.close({ notify: false });
         return;
       }
       let idx;
@@ -969,18 +1052,31 @@ class StdioMcpClient {
         }
       }
     });
-    proc.on('error', error => failAll(`插件进程启动或通信异常：${scrubText(error.message, this.secretValues)}`));
+    proc.on('error', error => {
+      if (this.proc !== proc) return;
+      failAll(`插件进程启动或通信异常：${scrubText(error.message, this.secretValues)}`);
+    });
     proc.on('exit', (code, signal) => {
-      if (this.closed) return;
+      if (this.proc !== proc || this.closed) return;
       const suffix = signal ? `信号 ${signal}` : `退出码 ${code ?? '未知'}`;
       failAll(`插件进程意外退出（${suffix}）`);
     });
 
-    await this.requestRaw('initialize', {
-      protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: 'nomoto-console', version: '2.0.0' },
-    });
+    let initResult;
+    try {
+      initResult = await this.requestRaw('initialize', {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: 'nomoto-console', version: '2.0.0' },
+      });
+    } catch (error) {
+      if (this.proc === proc) this.close();
+      throw error;
+    }
+    if (this.closed || this.proc !== proc) {
+      throw new SessionPluginError('插件连接已关闭', { status: 502, code: 'PLUGIN_CLOSED' });
+    }
+    this.serverCapabilities = initResult?.capabilities || null;
     try {
       if (proc.stdin && !proc.stdin.destroyed) {
         proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
@@ -1055,15 +1151,19 @@ class HttpMcpClient {
     this.sessionId = null;
     this.initialized = false;
     this.connectPromise = null;
+    this.serverCapabilities = null;
+    this.inFlight = new Set();
   }
 
   async postRpc(payload) {
     const headers = {
+      ...resolveHttpHeadersMap(this.plugin, this.env),
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
-      ...resolveHttpHeadersMap(this.plugin, this.env),
       ...(this.sessionId ? { 'mcp-session-id': this.sessionId } : {}),
     };
+    const controller = new AbortController();
+    this.inFlight.add(controller);
     let response;
     try {
       response = await this.fetchImpl(this.plugin.url, {
@@ -1071,14 +1171,19 @@ class HttpMcpClient {
         headers,
         body: JSON.stringify(payload),
         redirect: 'manual',
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: AbortSignal.any([AbortSignal.timeout(this.timeoutMs), controller.signal]),
       });
     } catch (error) {
+      if (controller.signal.aborted) {
+        throw new SessionPluginError('插件连接已关闭', { status: 502, code: 'PLUGIN_CLOSED' });
+      }
       const timeout = error?.name === 'TimeoutError' || /timeout|abort/i.test(String(error?.message || ''));
       throw new SessionPluginError(
         timeout ? `HTTP 插件响应超时（>${this.timeoutMs}ms）` : `无法连接 HTTP 插件：${scrubText(error.message, this.secretValues)}`,
         { status: timeout ? 504 : 502, code: timeout ? 'PLUGIN_TIMEOUT' : 'PLUGIN_NETWORK_ERROR' },
       );
+    } finally {
+      this.inFlight.delete(controller);
     }
     if (response.status >= 300 && response.status < 400) {
       try { await response.body?.cancel?.(); } catch { /* ignore */ }
@@ -1103,18 +1208,27 @@ class HttpMcpClient {
     const text = await readResponseTextBounded(response, MAX_RPC_PAYLOAD_BYTES);
     let msg = null;
     if (contentType.includes('text/event-stream')) {
-      for (const line of text.split(/\r?\n/)) {
-        if (!line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
+      const blocks = text.split(/\r?\n\r?\n/);
+      let fallbackMsg = null;
+      for (const block of blocks) {
+        const dataLines = [];
+        for (const line of block.split(/\r?\n/)) {
+          if (!line.startsWith('data:')) continue;
+          dataLines.push(line.slice(5).trimStart());
+        }
+        const data = dataLines.join('\n').trim();
         if (!data || data === '[DONE]') continue;
         try {
           const parsed = JSON.parse(data);
-          if (parsed.id === payload.id || parsed.result !== undefined || parsed.error !== undefined) {
-            msg = parsed;
-            break;
+          if (parsed && typeof parsed === 'object') {
+            if (parsed.id === payload.id) { msg = parsed; break; }
+            if (!fallbackMsg && parsed.id === undefined && (parsed.result !== undefined || parsed.error !== undefined)) {
+              fallbackMsg = parsed;
+            }
           }
         } catch { /* ignore non-JSON SSE chunks */ }
       }
+      if (!msg) msg = fallbackMsg;
     } else {
       try { msg = JSON.parse(text); } catch { msg = null; }
     }
@@ -1131,12 +1245,13 @@ class HttpMcpClient {
     if (this.initialized) return;
     if (this.connectPromise) return this.connectPromise;
     this.connectPromise = (async () => {
-      await this.postRpc({
+      const initResult = await this.postRpc({
         jsonrpc: '2.0',
         id: this.nextId++,
         method: 'initialize',
         params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'nomoto-console', version: '2.0.0' } },
       });
+      this.serverCapabilities = initResult?.capabilities || null;
       try { await this.postRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }); } catch { /* optional */ }
       this.initialized = true;
     })().finally(() => { this.connectPromise = null; });
@@ -1151,6 +1266,11 @@ class HttpMcpClient {
   close() {
     this.initialized = false;
     this.sessionId = null;
+    this.serverCapabilities = null;
+    for (const controller of this.inFlight) {
+      try { controller.abort(); } catch { /* ignore */ }
+    }
+    this.inFlight.clear();
   }
 }
 
@@ -1256,6 +1376,10 @@ export function createSessionPluginService({
 
   const getClient = plugin => {
     let client = clients.get(plugin.id);
+    if (client && client.plugin?.updatedAt !== plugin.updatedAt) {
+      closeClient(plugin.id);
+      client = null;
+    }
     if (!client) {
       client = plugin.transport === 'stdio'
         ? new StdioMcpClient(plugin, { env, timeoutMs, secretValues: secrets, onClose: () => { if (clients.get(plugin.id) === client) clients.delete(plugin.id); } })
@@ -1399,8 +1523,9 @@ export function createSessionPluginService({
         const resResult = await client.request('resources/list', {});
         resources = Array.isArray(resResult?.resources) ? resResult.resources : [];
       } catch (error) {
-        // 无面板 MCP server 可能不实现 resources/list（JSON-RPC -32601）
-        if (error?.rpcCode !== -32601) throw error;
+        // 无面板或未声明 resources 能力的 MCP server 可能拒绝 resources/list（-32601 或其他 RPC 错误）
+        const unsupported = error?.rpcCode === -32601 || (error?.rpcCode !== undefined && client.serverCapabilities && !client.serverCapabilities.resources);
+        if (!unsupported) throw error;
       }
 
       const panelUri = detectPanelUri(tools, resources, plugin.panelUri);
@@ -1458,13 +1583,22 @@ export function createSessionPluginService({
       const readResult = await client.request('resources/read', { uri: targetUri });
       const contents = Array.isArray(readResult?.contents) ? readResult.contents : [];
       const first = contents[0];
-      const html = typeof first?.text === 'string' ? first.text : '';
-      if (!html) {
+      let rawHtml = '';
+      if (typeof first?.text === 'string') {
+        rawHtml = first.text;
+      } else if (typeof first?.blob === 'string') {
+        if (first.blob.length > Math.ceil(MAX_PANEL_HTML_BYTES * 4 / 3) + 16) {
+          throw new SessionPluginError('插件面板内容超过 1MB 安全上限，已拒绝加载', { status: 502, code: 'PANEL_TOO_LARGE' });
+        }
+        rawHtml = Buffer.from(first.blob, 'base64').toString('utf8');
+      }
+      if (!rawHtml) {
         throw new SessionPluginError('插件未返回可展示的面板 HTML 内容', { status: 502, code: 'EMPTY_PANEL' });
       }
-      if (Buffer.byteLength(html, 'utf8') > MAX_PANEL_HTML_BYTES) {
+      if (Buffer.byteLength(rawHtml, 'utf8') > MAX_PANEL_HTML_BYTES) {
         throw new SessionPluginError('插件面板内容超过 1MB 安全上限，已拒绝加载', { status: 502, code: 'PANEL_TOO_LARGE' });
       }
+      const html = scrubKnownSecretsOnly(rawHtml, secrets);
       const mimeType = String(first?.mimeType || 'text/html;profile=mcp-app');
       const baseMime = mimeType.split(';')[0].trim().toLowerCase();
       if (baseMime !== 'text/html') {
@@ -1481,13 +1615,17 @@ export function createSessionPluginService({
     },
 
     createPanelFrameTicket(pluginId, { uri, mimeType, html }) {
+      const latest = findPlugin(pluginId);
+      if (!latest.enabled) {
+        throw new SessionPluginError(`插件「${latest.name}」当前已停用，无法签发面板凭证`, { status: 400, code: 'PLUGIN_DISABLED' });
+      }
       pruneTickets();
       const token = randomBytes(24).toString('hex');
       frameTickets.set(token, {
         pluginId,
         uri,
         mimeType,
-        html,
+        html: scrubKnownSecretsOnly(html, secrets),
         exp: Date.now() + FRAME_TICKET_TTL_MS,
       });
       return {
@@ -1519,7 +1657,7 @@ export function createSessionPluginService({
       }
       const client = getClient(plugin);
       const result = await client.request('tools/call', { name: toolName, arguments: args || {} });
-      return result;
+      return scrubKnownSecretsDeep(result, secrets);
     },
 
     async reconnectPlugin(id) {

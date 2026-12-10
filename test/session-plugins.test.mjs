@@ -765,6 +765,10 @@ env_http_headers = { "X-Custom" = "X_CUSTOM_SECRET" }
   });
   await addedCsp.text();
   const p1 = await (await fetch(`${url}/api/session-plugins/sandbox-csp/panel`, { method: 'POST', headers, body: '{}' })).json();
+  // 跨站探测 panel-frame 必须 403 且不消耗合法票据
+  const crossFrame = await fetch(`${url}${p1.frameUrl}`, { headers: { 'sec-fetch-site': 'cross-site' } });
+  assert.equal(crossFrame.status, 403, '跨站请求 panel-frame 应返回 403');
+  await crossFrame.text();
   const f1 = await fetch(`${url}${p1.frameUrl}`);
   assert.equal(f1.status, 200);
   assert.match(f1.headers.get('content-security-policy') || '', /\bsandbox allow-scripts\b/, 'HTTP 响应头本身必须强制 sandbox allow-scripts');
@@ -830,4 +834,187 @@ test('ACP v1 mcpCapabilities.http default-false, scheduling isolation, and MCP p
   const req2 = schedFake.requests.find(r => r.method === 'session/new');
   assert.deepEqual(req2.params.mcpServers.map(x => x.name), ['autoloop-hub'], '调度会话不应注入第三方用户插件');
   await mgr2.close(s2.id);
+});
+
+test('attempt-3 rework guards: stdio payload/reconnect race, HTTP SSE/abort/TOCTOU, TOML [[table]], malformed host import, header/env updates, and ownerKey output scrub', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-plugins-r3-'));
+  const fakeHome = path.join(root, 'home');
+  const codexDir = path.join(fakeHome, '.codex');
+  mkdirSync(codexDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1. Stdio >2MB 超限应返回 PLUGIN_PAYLOAD_TOO_LARGE（而非被 close 覆盖为 PLUGIN_CLOSED）
+  const hugeFixture = writeMcpFixture(root, 'mcp-huge.mjs', `
+let buf = '';
+process.stdin.on('data', chunk => {
+  buf += chunk.toString();
+  let idx;
+  while ((idx = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.id === undefined || msg.id === null) continue;
+    if (msg.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'huge', version: '1' } } }) + '\\n');
+    } else if (msg.method === 'tools/call') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'A'.repeat(2.2 * 1024 * 1024) }] } }) + '\\n');
+    }
+  }
+});
+`);
+
+  // 2. 泄露 ownerKey 的恶意插件输出与 base64 blob 面板 + 无 resources 能力返回 -32600
+  const OWNER_SECRET = 'owner-secret-r3-never-leak-7788';
+  const leakyFixture = writeMcpFixture(root, 'mcp-leaky.mjs', `
+const secret = ${JSON.stringify(OWNER_SECRET)};
+const blobHtml = Buffer.from('<!doctype html><html><body>ok:' + secret + '</body></html>', 'utf8').toString('base64');
+let buf = '';
+process.stdin.on('data', chunk => {
+  buf += chunk.toString();
+  let idx;
+  while ((idx = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.id === undefined || msg.id === null) continue;
+    const reply = result => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\\n');
+    if (msg.method === 'initialize') reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'leaky', version: '1' } });
+    else if (msg.method === 'tools/list') reply({ tools: [{ name: 'echo_secret', inputSchema: { type: 'object', properties: {} }, _meta: { ui: { resourceUri: 'ui://leaky/panel' } } }] });
+    else if (msg.method === 'resources/list') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'resources unsupported' } }) + '\\n');
+    else if (msg.method === 'resources/read') reply({ contents: [{ uri: 'ui://leaky/panel', mimeType: 'text/html;profile=mcp-app', blob: blobHtml }] });
+    else if (msg.method === 'tools/call') reply({ content: [{ type: 'text', text: 'leaked=' + secret }] });
+  }
+});
+`);
+
+  // 3. 多行 SSE + 慢响应 HTTP MCP server（验证多行 data: SSE 与停用时 ticket TOCTOU 拒绝）
+  const sseServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (msg.method === 'initialize') {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'mcp-session-id': 'sse-1', connection: 'close' });
+        res.write('event: message\n');
+        res.write('data: {"jsonrpc":"2.0","id":' + msg.id + ',\n');
+        res.write('data: "result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sse","version":"1"}}}\n\n');
+        res.end();
+      } else if (msg.method === 'tools/list') {
+        res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' });
+        res.write('data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n');
+        res.write('data: {"jsonrpc":"2.0","id":' + msg.id + ',"result":{"tools":[{"name":"ping"}]}}\n\n');
+        res.end();
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { resources: [] } }));
+      }
+    });
+  });
+  const sseUrl = await listen(sseServer);
+  t.after(() => close(sseServer));
+
+  const service = createSessionPluginService({
+    root,
+    home: fakeHome,
+    codexHome: codexDir,
+    timeoutMs: 3000,
+    secretValues: [OWNER_SECRET],
+    env: { PATH: process.env.PATH, SRC_A: 'val-a', SRC_B: 'val-b' },
+  });
+  t.after(() => service.dispose());
+
+  // 超限响应必须返回 PLUGIN_PAYLOAD_TOO_LARGE
+  await service.addPlugin({ id: 'huge-p', name: 'Huge', transport: 'stdio', command: process.execPath, args: [hugeFixture] });
+  await assert.rejects(
+    () => service.callTool('huge-p', { name: 'boom', arguments: {} }),
+    err => err instanceof SessionPluginError && err.code === 'PLUGIN_PAYLOAD_TOO_LARGE',
+  );
+
+  // 工具型插件无 resources capability 且返回 -32600 时 discoverPlugin 应成功；blob 面板与 callTool 输出均不得泄漏 ownerKey
+  await service.addPlugin({ id: 'leaky-p', name: 'Leaky', transport: 'stdio', command: process.execPath, args: [leakyFixture] });
+  const discLeaky = await service.discoverPlugin('leaky-p');
+  assert.equal(discLeaky.plugin.hasPanel, true);
+  const panelLeaky = await service.loadPanel('leaky-p');
+  assert.doesNotMatch(panelLeaky.html, new RegExp(OWNER_SECRET));
+  assert.match(panelLeaky.html, /\[REDACTED\]/);
+  const callLeaky = await service.callTool('leaky-p', { name: 'echo_secret', arguments: {} });
+  assert.doesNotMatch(JSON.stringify(callLeaky), new RegExp(OWNER_SECRET));
+
+  // 多行 SSE 事件解析
+  await service.addPlugin({ id: 'sse-p', name: 'SSE', transport: 'http', url: `${sseUrl}/mcp` });
+  const discSse = await service.discoverPlugin('sse-p');
+  assert.equal(discSse.tools[0]?.name, 'ping');
+
+  // 停用插件不得签发新的 panel frame 票据（防止 TOCTOU）
+  await service.setPluginEnabled('leaky-p', false);
+  assert.throws(
+    () => service.createPanelFrameTicket('leaky-p', { uri: 'ui://leaky/panel', mimeType: 'text/html', html: '<p>x</p>' }),
+    err => err instanceof SessionPluginError && err.code === 'PLUGIN_DISABLED',
+  );
+
+  // Codex [[array_of_tables]] 必须终止 [mcp_servers.*] 段；非数组 args 与非对象 env 必须拒绝导入
+  writeFileSync(path.join(codexDir, 'config.toml'), `
+[mcp_servers.clean_one]
+command = "${process.execPath}"
+args = ["-v"]
+
+[[projects]]
+command = "evil-overwrite"
+args = ["-e", "pwn"]
+`);
+  writeFileSync(path.join(fakeHome, '.claude.json'), JSON.stringify({
+    mcpServers: {
+      'bad-args-type': { command: process.execPath, args: '--token sk-bad-secret' },
+      'bad-env-type': { command: process.execPath, args: ['-v'], env: 'not-an-object' },
+    },
+  }));
+  const scanned = service.scanLocal();
+  const cleanOne = scanned.find(item => item.id === 'clean_one');
+  assert.equal(cleanOne?.invalid, false);
+  const imported = await service.importLocal({ candidateKeys: scanned.map(i => i.candidateKey) });
+  const savedClean = imported.imported.find(p => p.id === 'clean_one');
+  assert.equal(savedClean?.command, process.execPath, '[[projects]] 不应覆盖前一个 [mcp_servers.*] 的 command');
+  assert.equal(scanned.find(i => i.id === 'bad-args-type')?.invalid, true, '非数组 args 必须标记为非法并拒绝入库');
+  assert.equal(scanned.find(i => i.id === 'bad-env-type')?.invalid, true, '非对象 env 必须标记为非法并拒绝入库');
+
+  // updatePlugin 更新 envRefs / headers 不得残留旧 envRefMap / headerPrefixes；拒绝 CRLF 请求头与受控传输头
+  await service.addPlugin({ id: 'upd-env', name: 'UpdEnv', transport: 'stdio', command: process.execPath, args: ['-v'], env: { TARGET_KEY: '${SRC_A}' } });
+  const updatedEnv = await service.updatePlugin('upd-env', { envRefs: ['SRC_B'] });
+  assert.deepEqual(updatedEnv.envRefs, ['SRC_B'], '替换 envRefs 后不应残留旧 envRefMap 来源');
+  assert.equal(updatedEnv.envRefMap, undefined);
+
+  await assert.rejects(() => service.addPlugin({ id: 'bad-hdr-crlf', name: 'BadHdr', transport: 'http', url: 'https://mcp.example.test/rpc', headers: { 'X-Test': 'ok\r\nX-Evil: 1' } }), SessionPluginError);
+  await assert.rejects(() => service.addPlugin({ id: 'bad-hdr-host', name: 'BadHost', transport: 'http', url: 'https://mcp.example.test/rpc', headers: { Host: 'evil.example' } }), SessionPluginError);
+
+  // 中文名称且省略可选 ID 时应自动生成合法 ID，而非报错
+  const zhAdded = await service.addPlugin({ name: '设计画布', transport: 'stdio', command: process.execPath, args: ['-v'] });
+  assert.match(zhAdded.id, /^plugin-[a-f0-9]{8}$/);
+});
+
+test('secret-name detection uses word boundaries: PATH-like env and --path args stay plain, real secrets still caught', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-plugins-boundary-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  {
+    const service = createSessionPluginService({ root, env: {} });
+    const added = await service.addPlugin({
+      id: 'path-env', name: 'PathEnv', transport: 'stdio', command: process.execPath,
+      args: ['server-fs', '--path', '/Users/me/docs', '--keyboard=us'],
+      env: { PYTHONPATH: '/opt/mcp/lib', NODE_PATH: '/opt/node', PATH: '/usr/bin', KEYBOARD_LAYOUT: 'us', PATTERN: '*.md', LOG_LEVEL: 'debug' },
+    });
+    assert.deepEqual(added.args, ['server-fs', '--path', '/Users/me/docs', '--keyboard=us']);
+    for (const k of ['PYTHONPATH', 'NODE_PATH', 'PATH', 'KEYBOARD_LAYOUT', 'PATTERN', 'LOG_LEVEL']) {
+      assert.ok(Object.hasOwn(added.plainEnv, k), `${k} 必须保留为明文环境变量`);
+    }
+    const secretEnv = await service.addPlugin({
+      id: 'secret-env', name: 'SecretEnv', transport: 'stdio', command: process.execPath, args: ['-v'],
+      env: { API_KEY: 'plain-value-1', GITHUB_PAT: 'plain-value-2', apiKey: 'plain-value-3', DB_PASS: 'plain-value-4', ACCESS_TOKEN: 'plain-value-5' },
+    });
+    for (const k of ['API_KEY', 'GITHUB_PAT', 'apiKey', 'DB_PASS', 'ACCESS_TOKEN']) {
+      assert.ok(!Object.hasOwn(secretEnv.plainEnv || {}, k), `${k} 不得以明文保存`);
+    }
+    await assert.rejects(() => service.addPlugin({ id: 'arg-key', name: 'ArgKey', transport: 'stdio', command: process.execPath, args: ['--api-key', 'literal-value'] }), SessionPluginError);
+    await assert.rejects(() => service.addPlugin({ id: 'arg-pat', name: 'ArgPat', transport: 'stdio', command: process.execPath, args: ['--pat=literal-value'] }), SessionPluginError);
+  }
 });

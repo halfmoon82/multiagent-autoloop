@@ -549,6 +549,7 @@ async function handleApi(config, req, res, url) {
   }
   let pluginFrameMatch;
   if (req.method === 'GET' && (pluginFrameMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/panel-frame$/))) {
+    if (req.headers['sec-fetch-site'] === 'cross-site') throw new RequestError(403, '拒绝跨站访问插件面板');
     if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
     const entry = config.sessionPlugins.redeemPanelFrameTicket(decodePluginId(pluginFrameMatch[1]), url.searchParams.get('token'));
     if (!entry) return jsonResponse(res, 404, { error: '插件面板凭证无效或已过期，请刷新面板' });

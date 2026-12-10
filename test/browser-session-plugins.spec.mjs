@@ -357,6 +357,16 @@ try {
     return val.includes(expected) && val.includes('已选定方案 B（清晰版）');
   }, initialDraft);
 
+  // 点击面板「刷新」：新一次性票据应重新握手成功，不会把已兑换的旧票据重放成 404
+  const prevFrameSrc = sandboxAttrs.src;
+  await page.locator('[data-plugin-reload="design-canvas"]').click();
+  await page.waitForFunction(oldSrc => {
+    const iframe = document.querySelector('#session-plugin-pane iframe.plugin-sandbox-frame');
+    return Boolean(iframe && iframe.getAttribute('src') && iframe.getAttribute('src') !== oldSrc);
+  }, prevFrameSrc);
+  await frame.locator('#iso-check', { hasText: 'SANDBOX_ISOLATED_OK' }).waitFor();
+  await frame.locator('#init-check', { hasText: 'HANDSHAKE_OK:design-canvas' }).waitFor();
+
   // 4. 视口布局验证：1440x900 分栏无溢出 & 390x844 单栏折叠无溢出
   for (const [width, height] of [[1440, 900], [390, 844]]) {
     await page.setViewportSize({ width, height });
