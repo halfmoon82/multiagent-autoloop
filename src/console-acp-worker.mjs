@@ -100,6 +100,14 @@ export class ConsoleWorkerRequests {
     const launchBinding = ['console-session', 'hub-session'].includes(body.command?.[0]) ? [createHash('sha256').update(JSON.stringify([
       launch.platform, launch.use, launch.command, launch.program || null, launch.args || [], launch.runtimeValidation?.fingerprint || null,
     ])).digest('hex')] : [];
+    // 启动器「身份」：与指纹不同，计费启动器包装会被还原成真实程序，所以本机升级换包装不改变它，换底层程序才改变。
+    const unwrapProgram = program => {
+      if (typeof program !== 'string' || !config.root || path.dirname(program) !== path.join(path.resolve(config.root), 'billing-launchers')) return program;
+      try { return JSON.parse(readFileSync(`${program}.json`, 'utf8')).program || program; } catch { return program; }
+    };
+    const launchIdentity = launchBinding.length ? createHash('sha256').update(JSON.stringify([
+      launch.platform, launch.use, launch.command, unwrapProgram(launch.program) || null, launch.args || [],
+    ])).digest('hex') : null;
     const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null, ...launchBinding, ...(body.dagContext ? [body.dagContext.runId, body.dagContext.expectedAdvanceId] : [])]);
     const contextFile = this.contextFile || body.billingContextFile || null;
     const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null, contextFile]);
@@ -149,8 +157,10 @@ export class ConsoleWorkerRequests {
         try {
           const candidate = JSON.parse(prior.binding);
           if (!Array.isArray(candidate) || candidate.length < 3) return false;
+          // 桥接命令还要求底层启动器身份（还原计费包装后的真实程序）不变：程序换了就不能把旧 session ID 交给新程序。
           return candidate[0] === requestBody.cwd
-            && JSON.stringify(candidate[1]) === JSON.stringify(body.command);
+            && JSON.stringify(candidate[1]) === JSON.stringify(body.command)
+            && (launchIdentity === null || prior.resumeBinding?.launchIdentity === launchIdentity);
         } catch { return false; }
       })();
       if (!prior?.reply || (prior.binding !== binding && !relay && !renamedBridge && !sameSchedulingThread)) throw new Error('resume or receipt repair requires a completed matching worker request');
@@ -166,7 +176,7 @@ export class ConsoleWorkerRequests {
     if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。';
     const parentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
-      resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding },
+      resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding, launchIdentity },
       threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
     if (contextFile) {
       try {
