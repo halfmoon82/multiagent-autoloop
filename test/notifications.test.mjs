@@ -6,8 +6,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   NOTIFICATION_KINDS, NODE_DONE_OUTCOMES,
-  sanitizeText, redactSecrets, projectLabel,
-  buildTodoNotification, buildNodeDoneNotification,
+  sanitizeText, sanitizeMultilineText, toWellFormedText, redactSecrets, projectLabel,
+  buildTodoNotification, buildNodeDoneNotification, buildChainDoneNotification,
+  buildSessionReplyNotification, buildPermissionNotification,
   isNotifiableNodeEvent, badgeCount, notificationKey,
   createReplyDraft, canSubmitReply, markReplySubmitted, applyReplyFailure, submitReply,
 } from '../mobile/src/features/notifications/index.mjs';
@@ -300,4 +301,113 @@ test('notify 载荷保留 title/body 向后兼容桌面系统通知', async () =
   assert.match(notes[0].title, /待/);
   assert.match(notes[0].body, /是否上线新定价/);
   assert.match(notes[0].body, /熟小麦/);
+});
+
+// ---------------------------------------------------------------------------
+// 双端长文通知契约（Spec §2.2.1）：5 类通知 title / subtitle / shortBody / longBody、脱敏与 UTF-16 安全截断
+// ---------------------------------------------------------------------------
+test('5 类通知统一产出 title/subtitle/shortBody/longBody，展开长文突破 30 字与 240 字旧上限且脱敏', () => {
+  const longReply = `${'已完成两套结算卡片对比，推荐方案 B（增大主按钮间距至 14px，显著降低移动端误触）。'.repeat(6)}\n\n交互设计稿已放入产物页，token=sk-replySecret123456 等你确认。`;
+  const reply = buildSessionReplyNotification({
+    id: 'sess-1',
+    kind: 'design',
+    consoleName: '公司主力机',
+    title: '优化结算页视觉方案',
+    project: '/work/multiagent-autoloop',
+    messages: [{ role: 'agent', text: longReply, at: '2026-12-10T01:00:00Z' }],
+  });
+  assert.equal(reply.subtitle, '公司主力机 · multiagent-autoloop · 设计会话');
+  assert.ok(reply.shortBody.includes('优化结算页视觉方案') && reply.shortBody.length > 30);
+  assert.ok(reply.longBody.includes('\n\n') && reply.longBody.length > 260, '会话回复长文保留段落换行并突破旧 240 字截断');
+  assert.ok(!JSON.stringify(reply).includes('sk-replySecret123456'));
+
+  const todo = buildTodoNotification({
+    id: 312,
+    consoleName: '公司主力机',
+    project: '/work/multiagent-autoloop',
+    title: 'Mac 桌面版关闭窗口或彻底退出后，系统通知应怎样送达？',
+    text: '影响：决定是否需要付费苹果开发者账号与云端转发服务。\napi_key=todoSecret999',
+    options: [
+      '关窗口后常驻顶部菜单栏持续收通知，彻底退出不再弹窗——零额外账号费用',
+      '彻底退出也靠苹果远程推送触达——需每年 99 美元开发者账号',
+    ],
+    recommend: 0,
+    createdAt: '2026-12-10T01:00:00Z',
+  });
+  assert.equal(todo.subtitle, '公司主力机 · multiagent-autoloop · 待办 #312');
+  assert.ok(todo.shortBody.length > 30);
+  assert.match(todo.longBody, /选项 1（推荐）：关窗口后常驻顶部菜单栏/);
+  assert.match(todo.longBody, /选项 2：彻底退出也靠苹果远程推送/);
+  assert.ok(!JSON.stringify(todo).includes('todoSecret999'));
+
+  const perm = buildPermissionNotification({
+    id: 'sess-perm',
+    kind: 'normal',
+    consoleName: '家里 Mac Studio',
+    title: '修复账单导出',
+    project: '/work/billing-service',
+    pendingPermissions: [{
+      id: 'perm-1',
+      toolKind: 'shell',
+      title: '命令执行',
+      command: 'git push origin main --token=sk-mustNotAppearCmd',
+      reason: '命令包含向受保护主干分支推送的动作，password=permSecret888 请确认。',
+    }],
+  });
+  assert.equal(perm.subtitle, '家里 Mac Studio · billing-service · 普通会话');
+  assert.ok(perm.shortBody.length > 30);
+  assert.match(perm.longBody, /修复账单导出/);
+  assert.match(perm.longBody, /操作类型：shell/);
+  assert.match(perm.longBody, /触发原因：命令包含向受保护主干分支推送的动作/);
+  assert.ok(!JSON.stringify(perm).includes('sk-mustNotAppearCmd') && !JSON.stringify(perm).includes('git push origin main'));
+  assert.ok(!JSON.stringify(perm).includes('permSecret888'));
+
+  const node = buildNodeDoneNotification({
+    runId: 'dagrun-1',
+    nodeId: 'rich-notify',
+    advanceId: 'adv-834',
+    outcome: 'done',
+    consoleName: '公司主力机',
+    project: '/work/multiagent-autoloop',
+    title: '节点「双端长文通知升级」已完成',
+    summary: '取消 30 字总预算限制，补齐 Android 与 Mac 长文通知',
+    detail: {
+      prUrl: 'https://github.com/halfmoon82/multiagent-autoloop/pull/834',
+      commit: 'a94f2c1',
+      tests: 'npm test 与浏览器回归全部通过',
+      secretToken: 'RAW_NODE_SECRET',
+    },
+  });
+  assert.equal(node.subtitle, '公司主力机 · multiagent-autoloop · 节点 rich-notify');
+  assert.ok(node.shortBody.length > 30);
+  assert.match(node.longBody, /pull\/834/);
+  assert.match(node.longBody, /a94f2c1/);
+  assert.match(node.longBody, /全部通过/);
+  assert.ok(!JSON.stringify(node).includes('RAW_NODE_SECRET'));
+
+  const chain = buildChainDoneNotification({
+    type: 'dag.chain.complete',
+    runId: 'dagrun-chain-1',
+    planName: 'Mac 客户端与插件面板',
+    consoleName: '公司主力机',
+    project: '/work/multiagent-autoloop',
+    summary: '全部节点已交付并通过整合回归，DMG 与校验文件已就绪',
+    nodes: [{ nodeId: 'rich-notifications-dual', prUrl: '#834', tests: '全绿' }],
+  });
+  assert.equal(chain.kind, NOTIFICATION_KINDS.CHAIN_DONE);
+  assert.equal(chain.subtitle, '公司主力机 · multiagent-autoloop · 整链完成');
+  assert.ok(chain.shortBody.length > 30);
+  assert.match(chain.longBody, /Mac 客户端与插件面板/);
+  assert.match(chain.longBody, /rich-notifications-dual/);
+});
+
+test('Unicode / Emoji / 孤立代理项截断安全：永不拆坏 UTF-16 代理对或 Emoji 簇', () => {
+  const emojiBurst = '通知🚀👨‍👩‍👧‍👦🇨🇳'.repeat(80);
+  const single = sanitizeText(emojiBurst, 25);
+  const multi = sanitizeMultilineText(`第一段\n\n${emojiBurst}`, 45);
+  assert.equal(single.isWellFormed(), true, '单行截断必须是合法 UTF-16');
+  assert.equal(multi.isWellFormed(), true, '多行截断必须是合法 UTF-16');
+  const dirtySurrogates = '前缀\uD83D孤立高代理\uDE80孤立低代理';
+  assert.equal(toWellFormedText(dirtySurrogates).isWellFormed(), true);
+  assert.equal(sanitizeText(dirtySurrogates, 10).isWellFormed(), true);
 });

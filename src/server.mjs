@@ -70,6 +70,7 @@ const FILES = new Map([
   ['/voice-input.mjs', ['voice-input.mjs', 'text/javascript; charset=utf-8']], ['/voice-ui.mjs', ['voice-ui.mjs', 'text/javascript; charset=utf-8']], ['/voice-boot.mjs', ['voice-boot.mjs', 'text/javascript; charset=utf-8']],
   ['/session-plugins.mjs', ['session-plugins.mjs', 'text/javascript; charset=utf-8']],
   ['/update-check.mjs', ['update-check.mjs', 'text/javascript; charset=utf-8']],
+  ['/notify-banner.mjs', ['notify-banner.mjs', 'text/javascript; charset=utf-8']],
 ]);
 // 移动端壳资源（独立前端，不与 public/ 网页控制台混用）：固定白名单，不读取任意路径。
 const MOBILE = path.join(MODULE_DIR, '..', 'mobile', 'app', 'www');

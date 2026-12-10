@@ -57,27 +57,37 @@ public class AutoLoopPushService extends HmsMessageService {
     } catch (Exception ignored) { /* 载荷非法则不发通知，系统通知路径不受影响 */ }
   }
 
+  private static String optText(JSONObject obj, String key, String fallback) {
+    return obj == null || obj.isNull(key) ? fallback : obj.optString(key, fallback);
+  }
+
   /** data 载荷 → 本地通知描述符：id 与 H5 契约同形（直复撤销按 "todo:"+cardId 定位）。 */
   private static JSONObject descriptor(JSONObject payload, String kind, JSONObject route) throws Exception {
     JSONObject click = new JSONObject();
     if (route != null) {
       for (String field : new String[]{"page", "cardId", "sessionId", "permissionId", "runId", "nodeId"}) {
-        if (route.has(field)) click.put(field, route.opt(field));
+        if (route.has(field) && !route.isNull(field)) click.put(field, route.opt(field));
       }
     }
-    String cardId = click.optString("cardId", "");
-    String sessionId = click.optString("sessionId", "");
+    String cardId = optText(click, "cardId", "");
+    String sessionId = optText(click, "sessionId", "");
     String id = "todo".equals(kind) && !cardId.isEmpty() ? "todo:" + cardId
         : "session-reply".equals(kind) && !sessionId.isEmpty() ? "session-reply:" + sessionId
         : "permission-request".equals(kind) && !sessionId.isEmpty() ? "permission-request:" + sessionId
-        : payload.optString("key", "notify");
+        : optText(payload, "key", "notify");
+    String body = optText(payload, "body", "");
+    String shortBody = optText(payload, "shortBody", body);
+    String longBody = optText(payload, "longBody", body);
     JSONObject descriptor = new JSONObject();
     descriptor.put("id", id)
-        .put("key", payload.optString("key", ""))
+        .put("key", optText(payload, "key", ""))
         .put("kind", kind)
-        .put("title", payload.optString("title", "Autoloop 通知"))
-        .put("body", payload.optString("body", ""))
-        .put("consoleOrigin", payload.optString("consoleOrigin", ""))
+        .put("title", optText(payload, "title", "Autoloop 通知"))
+        .put("subtitle", optText(payload, "subtitle", ""))
+        .put("body", body)
+        .put("shortBody", shortBody)
+        .put("longBody", longBody)
+        .put("consoleOrigin", optText(payload, "consoleOrigin", ""))
         .put("click", click);
     // 待办在存活场景保留文字直复（推送载荷不带选项，选项按钮仅 H5 转发路径有）。
     if ("todo".equals(kind)) {

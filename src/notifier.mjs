@@ -7,22 +7,69 @@ import { getCardRouting } from './card-routing.mjs';
 import { createMemAlertSource } from './mem-throttle.mjs';
 import {
   buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, buildPermissionNotification, isNotifiableNodeEvent, badgeCount,
-  isChainDoneEvent, buildChainDoneNotification,
+  isChainDoneEvent, buildChainDoneNotification, clean, cleanMultiline, formatNotificationSubtitle, toWellFormedText, truncateGraphemes,
 } from '../mobile/src/features/notifications/index.mjs';
 import { createSyncState, reconcile, processedCardKeys, syncPrompt } from '../mobile/src/features/device-sync/index.mjs';
 import { createNotificationLog } from './notification-log.mjs';
 
-// macOS 桌面系统通知：文本做 AppleScript 安全清洗（去引号/反斜杠/控制字符并截断），
-// 通知失败绝不影响控制台主流程。移动端系统通知复用同一事件分发（见 CardNotifier），
-// 通知内容/去重/角标由 mobile/src/features/notifications 提供，不新建第二套通知状态。
-const sanitize = value => String(value || '').replace(/["\\\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+const MAX_RECENT_EVENTS = 100;
 
-export function macosNotify({ title, body }) {
-  if (process.platform !== 'darwin') return;
-  const script = `display notification ${JSON.stringify(sanitize(body))} with title ${JSON.stringify(sanitize(title))} sound name "Glass"`;
+function routeForDescriptor(descriptor = {}, consoleOrigin = '') {
+  const click = descriptor?.click && typeof descriptor.click === 'object' ? descriptor.click : {};
+  const route = {};
+  for (const key of ['page', 'cardId', 'runId', 'nodeId', 'sessionId', 'permissionId']) {
+    if (click[key] !== undefined && click[key] !== null) route[key] = truncateGraphemes(toWellFormedText(click[key]), 120, '');
+  }
+  const hash = route.page === 'todos' ? '#cards' : route.page === 'session' ? '#sessions' : '#overview';
+  route.view = hash.slice(1);
+  const origin = truncateGraphemes(toWellFormedText(consoleOrigin || '').trim().replace(/\/+$/, ''), 200, '');
+  const targetUrl = origin ? `${origin}/${hash}` : `/${hash}`;
+  return { route, targetUrl };
+}
+
+// 统一结构化通知事件：供 Mac 桌面客户端多控制台监听、权限恢复引导与点击直达路由消费。
+export function toNotificationEvent(descriptor = {}, { consoleName = null, consoleOrigin = '', now = Date.now } = {}) {
+  const resolvedConsole = clean(descriptor.consoleName || consoleName || '') || '本机控制台';
+  const subtitle = descriptor.consoleName && descriptor.subtitle
+    ? clean(descriptor.subtitle)
+    : formatNotificationSubtitle({ ...descriptor, consoleName: resolvedConsole }, resolvedConsole);
+  const title = truncateGraphemes(clean(descriptor.title || 'NoMoTo 通知'), 120, '…') || 'NoMoTo 通知';
+  const shortBody = truncateGraphemes(clean(descriptor.shortBody || descriptor.body || ''), 240, '…');
+  const longBody = cleanMultiline(descriptor.longBody || descriptor.shortBody || descriptor.body || '', 1600);
+  const { route, targetUrl } = routeForDescriptor(descriptor, consoleOrigin);
+  const ts = Number(typeof now === 'function' ? now() : now);
+  return {
+    kind: String(descriptor.kind || ''),
+    id: String(descriptor.id || ''),
+    key: String(descriptor.key || ''),
+    title,
+    subtitle,
+    shortBody,
+    longBody,
+    body: clean(descriptor.body || shortBody),
+    project: clean(descriptor.project || '') || '未识别',
+    consoleName: resolvedConsole,
+    consoleOrigin: truncateGraphemes(toWellFormedText(consoleOrigin || ''), 200, ''),
+    route,
+    targetUrl,
+    badgeCount: Number.isFinite(Number(descriptor.badgeCount)) ? Number(descriptor.badgeCount) : null,
+    at: Number.isFinite(ts) ? new Date(ts).toISOString() : new Date().toISOString(),
+  };
+}
+
+// macOS 原生系统通知：通过 osascript on run argv 传参（防引号/换行注入），支持副标题与多行长正文。
+export function macosNotify(descriptor = {}, { platform = process.platform, spawnImpl = spawn } = {}) {
+  if (platform !== 'darwin') return;
+  const title = truncateGraphemes(clean(descriptor?.title || 'NoMoTo 通知'), 120, '…') || 'NoMoTo 通知';
+  const subtitle = truncateGraphemes(clean(descriptor?.subtitle || ''), 160, '…');
+  const body = cleanMultiline(descriptor?.longBody || descriptor?.shortBody || descriptor?.body || '', 1600);
+  const scriptLines = subtitle
+    ? ['on run argv', 'display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv) sound name "Glass"', 'end run']
+    : ['on run argv', 'display notification (item 1 of argv) with title (item 2 of argv) sound name "Glass"', 'end run'];
+  const args = [...scriptLines.flatMap(line => ['-e', line]), '--', body, title, ...(subtitle ? [subtitle] : [])];
   try {
-    const child = spawn('osascript', ['-e', script], { stdio: 'ignore' });
-    child.on('error', () => { /* 通知不可用则静默跳过 */ });
+    const child = spawnImpl('osascript', args, { stdio: 'ignore' });
+    child?.on?.('error', () => { /* 通知不可用则静默跳过 */ });
   } catch { /* 同上 */ }
 }
 
@@ -48,8 +95,12 @@ export function createConsoleNotifier({ config, server, ...options } = {}) {
 // 普通失败、自动重试、调度自愈不通知：isNotifiableNodeEvent 只放行 done 回执；
 // 失败若形成待办，则只发该待办通知（卡片照常分发）。
 export class CardNotifier {
-  constructor({ config, intervalMs = 15000, notify = macosNotify, fetchState, setTimer = setInterval, clearTimer = clearInterval, routing, fetchNodeEvents, fetchSessions, fetchAlerts, setBadge, syncState = null, onSyncPrompt = null, now = Date.now, log = undefined } = {}) {
+  constructor({ config, intervalMs = 15000, notify = macosNotify, fetchState, setTimer = setInterval, clearTimer = clearInterval, routing, fetchNodeEvents, fetchSessions, fetchAlerts, setBadge, syncState = null, onSyncPrompt = null, onEvent = null, now = Date.now, log = undefined } = {}) {
     // 路由装配复用本轮询周期；无数据目录（如纯通知测试）则不启用。
+    this.config = config || null;
+    this.now = now;
+    this.consoleName = clean(config?.consoleName || config?.publicHost || '') || null;
+    this.consoleOrigin = config?.publicHost ? `https://${String(config.publicHost).trim()}` : '';
     this.routing = routing === undefined ? getCardRouting(config) : routing;
     this.intervalMs = intervalMs;
     this.notify = notify;
@@ -64,6 +115,9 @@ export class CardNotifier {
     this.clearTimer = clearTimer;
     this.seeded = false;
     this.notified = new Map();
+    this.subscribers = new Set();
+    if (typeof onEvent === 'function') this.subscribers.add(onEvent);
+    this.eventBuffer = [];
     // 会话按自身首次出现种子：重启时调度会话是在首轮轮询之后逐个恢复的，
     // 首次出现的会话只有最新回复晚于本进程启动才算新回复，否则只记为已读（重启不刷屏）。
     this.startedAt = Number(now()) || 0;
@@ -133,22 +187,46 @@ export class CardNotifier {
     try { this.log(record); } catch { /* 日志失败不影响主流程 */ }
   }
 
-  // 发送快照：待办卡与未决权限会话（只留诊断字段，不含正文命令或凭据）。
+  // 发送快照：待办卡与未决权限会话（只留脱敏后的诊断字段，不含正文命令或凭据）。
   #snapshot(open, sessions) {
     return {
-      openCards: (open || []).slice(0, 10).map(card => ({ id: card?.id, title: card?.title })),
-      pendingSessions: (sessions || []).slice(0, 10).map(session => ({ sessionId: session?.id, title: session?.title, kind: session?.kind })),
+      openCards: (open || []).slice(0, 10).map(card => ({ id: card?.id, title: clean(card?.title) })),
+      pendingSessions: (sessions || []).slice(0, 10).map(session => ({ sessionId: session?.id, title: clean(session?.title), kind: session?.kind })),
     };
   }
 
-  // 发一条并对结果落盘：sent / error（error 带简短原因，供事后定位「发了没到」）。
+  subscribe(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.subscribers.add(listener);
+    return () => { this.subscribers.delete(listener); };
+  }
+
+  recentEvents(limit = 50) {
+    const count = Math.max(0, Math.min(MAX_RECENT_EVENTS, Math.floor(Number(limit) || 50)));
+    return this.eventBuffer.slice(-count);
+  }
+
+  // 发一条并对结果落盘：sent / error（error 带简短原因，供事后定位「发了没到」）；同时推送结构化事件流。
   #send(descriptor, snapshot) {
+    const event = toNotificationEvent(descriptor, {
+      consoleName: this.consoleName,
+      consoleOrigin: this.consoleOrigin,
+      now: this.now,
+    });
+    const outbound = !descriptor.consoleName && this.consoleName
+      ? { ...descriptor, consoleName: this.consoleName, subtitle: event.subtitle }
+      : descriptor;
     let result = 'sent';
     let error = null;
-    try { this.notify(descriptor); } catch (caught) { result = 'error'; error = String(caught?.message ?? caught).slice(0, 200); }
+    try { this.notify(outbound); } catch (caught) { result = 'error'; error = clean(caught?.message ?? caught); }
+    this.eventBuffer.push(event);
+    if (this.eventBuffer.length > MAX_RECENT_EVENTS) this.eventBuffer.shift();
+    for (const listener of this.subscribers) {
+      try { listener(event); } catch { /* 订阅方异常不影响通知主流程 */ }
+    }
     this.#writeLog({
-      type: 'notification', kind: descriptor.kind, key: descriptor.key, title: descriptor.title, body: descriptor.body,
-      badgeCount: descriptor.badgeCount, result, ...(error ? { error } : {}), ...snapshot,
+      type: 'notification', kind: event.kind, key: clean(descriptor.key), title: event.title, subtitle: event.subtitle,
+      body: event.body, shortBody: event.shortBody, badgeCount: descriptor.badgeCount, result, ...(error ? { error } : {}), ...snapshot,
     });
     return result === 'sent';
   }

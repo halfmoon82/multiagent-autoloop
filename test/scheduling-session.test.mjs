@@ -1054,14 +1054,17 @@ test('long task intent survives creation, later replies, archive and continuatio
       listTargets: () => [{ id: 'device', pushToken: 'fake-token', origin: 'https://console.example' }],
       fetchImpl: async (url, init) => {
         if (url === 'https://oauth.fake') return { status: 200, json: async () => ({ access_token: 'fake-access', expires_in: 3600 }) };
-        sent.push(JSON.parse(init.body).message.notification);
+        sent.push(JSON.parse(init.body));
         return { status: 200, json: async () => ({ code: '80000000' }) };
       },
     });
     assert.deepEqual(await dispatcher.dispatch(descriptor), ['device']);
-    assert.match(sent[0].body, /修复手机通/, '任务摘要可辨认（2026-12-08 分配口径：项目占 8 字后摘要保 5 字、内容保 4 字）');
-    assert.doesNotMatch(sent[0].body, /请先|登录/);
-    assert.ok([...sent[0].title + sent[0].body].length <= 30);
+    const notif = sent[0].message.notification;
+    assert.match(notif.body, /修复手机通知标题被截断/, '取消 30 字上限后完整保留原任务摘要');
+    assert.match(notif.body, /已完成修复和测试/, '完整保留回复正文');
+    assert.doesNotMatch(notif.body, /请先|登录/);
+    assert.equal(sent[0].message.android.notification.style, 1);
+    assert.ok(Buffer.byteLength(JSON.stringify(sent[0]), 'utf8') < 4096);
   } finally { await resumed.close(continued.id); }
 });
 
