@@ -1,0 +1,144 @@
+{
+  "schema": 1,
+  "designId": "macos-plugin-rich-notify-challenge-20261210",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-10-macos-plugin-notify-design.html",
+      "sha256": "79a233200a1da5c5f45e1d7c362e7e7e3d1b18eb9ad5d11a688ba252fba34e26"
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "mac-binding-and-dmg",
+      "route": "Mac 客户端首次绑定页 / 多控制台绑定管理 / Apple Silicon DMG 安装指引",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "first-bind",
+        "multi-console-manage",
+        "dmg-first-open-guide"
+      ],
+      "interactions": [
+        "paste-bind-code",
+        "pick-qr-screenshot",
+        "open-new-console-tab",
+        "unbind-console"
+      ],
+      "referencePaths": [
+        "docs/2026-12-10-macos-plugin-notify-design.html"
+      ]
+    },
+    {
+      "id": "mac-console-tabs",
+      "route": "Mac 桌面客户端主窗口标签栏与顶部菜单栏常驻",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "multi-tabs-active",
+        "single-tab-offline",
+        "menubar-resident"
+      ],
+      "interactions": [
+        "switch-console-tab",
+        "close-tab-keep-binding",
+        "open-from-menubar",
+        "quit-stops-notifications"
+      ],
+      "referencePaths": [
+        "docs/2026-12-10-macos-plugin-notify-design.html"
+      ]
+    },
+    {
+      "id": "session-plugin-panel",
+      "route": "会话管理 → 会话工作区插件入口、隔离沙箱面板与一键导入",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "panel-open",
+        "plugin-list",
+        "local-import",
+        "plugin-error"
+      ],
+      "interactions": [
+        "toggle-plugin",
+        "open-sandbox-panel",
+        "import-local-mcp",
+        "retry-after-error"
+      ],
+      "referencePaths": [
+        "docs/2026-12-10-macos-plugin-notify-design.html"
+      ]
+    },
+    {
+      "id": "rich-notifications",
+      "route": "Android 手机端（推送+本地大文本）与 macOS 原生通知中心及权限恢复提示",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "reply-expanded",
+        "reply-collapsed",
+        "todo-expanded",
+        "permission-expanded",
+        "node-done-expanded",
+        "chain-done-expanded",
+        "permission-denied-hint"
+      ],
+      "interactions": [
+        "expand-long-notification",
+        "click-route-to-target"
+      ],
+      "referencePaths": [
+        "docs/2026-12-10-macos-plugin-notify-design.html"
+      ]
+    },
+    {
+      "id": "design-challenge-button",
+      "route": "设计会话顶栏（网页/Mac/App）：启动设计挑战一键按钮（灰/绿系统判断）",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "ready-green",
+        "blocked-grey",
+        "running",
+        "completed"
+      ],
+      "interactions": [
+        "trigger-design-challenge",
+        "view-readiness-reason"
+      ],
+      "referencePaths": [
+        "docs/2026-12-10-macos-plugin-notify-design.html"
+      ]
+    },
+    {
+      "id": "project-source-audit",
+      "route": "默认首页总览 → 项目任务进度右上角「源码优化体检」总入口与待我处理确认卡",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "overview-entry",
+        "audit-running",
+        "approval-card",
+        "silent-archive"
+      ],
+      "interactions": [
+        "open-audit-modal",
+        "start-background-audit",
+        "approve-and-create-dag"
+      ],
+      "referencePaths": [
+        "docs/2026-12-10-macos-plugin-notify-design.html"
+      ]
+    }
+  ]
+}
