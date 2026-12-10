@@ -18,10 +18,12 @@ import {
   partitionForConsole,
 } from '../src/binding-store.mjs';
 import {
+  buildDesktopNotificationsFromPoll,
   createDesktopApp,
   createDesktopNotificationCenter,
   createTabManager,
   resolveOfficialIcons,
+  shouldAutoStartElectronMain,
 } from '../src/main.mjs';
 import { createPreloadApi } from '../src/preload.mjs';
 import {
@@ -856,4 +858,261 @@ test('设计基线主 verifier 对 mac-binding-and-dmg 与 mac-console-tabs 实�
     approvedSamples: [],
   });
   assert.equal(result.ok, true, JSON.stringify(result.checks.filter(c => !c.ok), null, 2));
+});
+
+test('P1 回归：shouldAutoStartElectronMain 兼容 electron .、打包 .app 与主脚本直启，Node 单测不自启', () => {
+  const desktopDir = path.resolve(repoRoot, 'desktop');
+  const mainUrl = pathToFileURL(path.join(desktopDir, 'src/main.mjs')).href;
+
+  // Node 单测进程绝不自动启动
+  assert.equal(shouldAutoStartElectronMain({ proc: { versions: {}, type: undefined, argv: ['node', 'test.mjs'] }, metaUrl: mainUrl, cwd: desktopDir }), false);
+  // Electron 渲染进程不启动主进程入口
+  assert.equal(shouldAutoStartElectronMain({ proc: { versions: { electron: '35.0.0' }, type: 'renderer', defaultApp: false, argv: ['NoMoTo'] }, metaUrl: mainUrl, cwd: desktopDir }), false);
+  // 打包后的 macOS .app（无 defaultApp，argv 无脚本路径）必须启动
+  assert.equal(shouldAutoStartElectronMain({
+    proc: { versions: { electron: '35.0.0' }, type: 'browser', defaultApp: false, argv: ['/Applications/NoMoTo.app/Contents/MacOS/NoMoTo'] },
+    metaUrl: mainUrl,
+    cwd: '/',
+  }), true);
+  // 开发期 npm start（electron .）必须启动
+  assert.equal(shouldAutoStartElectronMain({
+    proc: { versions: { electron: '35.0.0' }, type: 'browser', defaultApp: true, argv: ['/path/to/Electron', '.'] },
+    metaUrl: mainUrl,
+    cwd: desktopDir,
+  }), true);
+  // 仓库根执行 electron ./desktop 或带参数 electron --inspect . 必须启动
+  assert.equal(shouldAutoStartElectronMain({
+    proc: { versions: { electron: '35.0.0' }, type: 'browser', defaultApp: true, argv: ['/path/to/Electron', './desktop'] },
+    metaUrl: mainUrl,
+    cwd: repoRoot,
+  }), true);
+  assert.equal(shouldAutoStartElectronMain({
+    proc: { versions: { electron: '35.0.0' }, type: 'browser', defaultApp: true, argv: ['/path/to/Electron', '--inspect', '.'] },
+    metaUrl: mainUrl,
+    cwd: desktopDir,
+  }), true);
+  // 直接指定主脚本 electron src/main.mjs 必须启动
+  assert.equal(shouldAutoStartElectronMain({
+    proc: { versions: { electron: '35.0.0' }, type: 'browser', defaultApp: true, argv: ['/path/to/Electron', 'src/main.mjs'] },
+    metaUrl: mainUrl,
+    cwd: desktopDir,
+  }), true);
+  // 其他 Electron 脚本 import main.mjs 或显式禁用自启时不得启动
+  assert.equal(shouldAutoStartElectronMain({
+    proc: { versions: { electron: '35.0.0' }, type: 'browser', defaultApp: true, argv: ['/path/to/Electron', 'other-entry.mjs'] },
+    metaUrl: mainUrl,
+    cwd: desktopDir,
+  }), false);
+  assert.equal(shouldAutoStartElectronMain({
+    proc: { versions: { electron: '35.0.0' }, type: 'browser', defaultApp: false, argv: ['/Applications/NoMoTo.app/Contents/MacOS/NoMoTo'], env: { NOMOTO_DESKTOP_NO_AUTOSTART: '1' } },
+    metaUrl: mainUrl,
+    cwd: desktopDir,
+  }), false);
+});
+
+test('P2 回归：reconnectTab 不依赖测试替身专有属性，真实视图加载失败后重连会重载且健康页保活不重载', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '真实视图测试台' });
+  t.after(async () => { await server.close(); });
+
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '真实视图测试台',
+  });
+
+  // 故意不提供 loadedUrls 属性，仅提供真实 Electron WebContentsView API
+  let loadCalls = 0;
+  let currentUrl = '';
+  const listeners = new Map();
+  const executedScripts = [];
+  const fakeWin = {
+    getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+    contentView: { addChildView() {}, removeChildView() {} },
+  };
+  const minimalElectron = {
+    WebContentsView: class RealisticView {
+      constructor() {
+        this.webContents = {
+          loadURL: async url => {
+            loadCalls += 1;
+            if (serverOfflineForView) {
+              currentUrl = 'chrome-error://chromewebdata/';
+              for (const fn of listeners.get('did-fail-load') || []) {
+                fn({}, -102, 'ERR_CONNECTION_REFUSED', url, true);
+              }
+              return;
+            }
+            currentUrl = url;
+            for (const fn of listeners.get('did-finish-load') || []) fn();
+          },
+          getURL: () => currentUrl,
+          on: (ev, fn) => {
+            if (!listeners.has(ev)) listeners.set(ev, []);
+            listeners.get(ev).push(fn);
+          },
+          executeJavaScript: async code => { executedScripts.push(code); return true; },
+          setWindowOpenHandler() {},
+          isDestroyed: () => false,
+          destroy() {},
+        };
+      }
+      setVisible() {}
+      setBounds() {}
+    },
+    session: {
+      fromPartition: () => ({
+        webRequest: { onBeforeSendHeaders() {} },
+        async clearStorageData() {},
+        async clearCache() {},
+        async clearAuthCache() {},
+      }),
+    },
+  };
+
+  const tabManager = createTabManager({ bindingStore, electron: minimalElectron, mainWindow: fakeWin });
+
+  // 1) 首次打开时服务端离线 → 视图加载失败进入 offline
+  let serverOfflineForView = true;
+  server.setOffline(true);
+  const tab = tabManager.openTab(con.id);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(loadCalls, 1);
+  assert.equal(tab.status, 'offline');
+
+  // 2) 服务端恢复在线 → 点击重连必须重新调用 loadURL 加载真实页面
+  serverOfflineForView = false;
+  server.setOffline(false);
+  const rec = await tabManager.reconnectTab(con.id);
+  assert.equal(rec.ok, true);
+  assert.equal(loadCalls, 2, '加载失败过的真实视图重连后必须重新 loadURL');
+  assert.equal(tab.status, 'online');
+  assert.equal(currentUrl, `${server.origin}/`);
+
+  // 3) 子帧加载失败（isMainFrame=false）与 ERR_ABORTED(-3) 不应误判控制台离线
+  for (const fn of listeners.get('did-fail-load') || []) fn({}, -102, 'ERR_CONNECTION_REFUSED', 'https://sub.example', false);
+  for (const fn of listeners.get('did-fail-load') || []) fn({}, -3, 'ERR_ABORTED', `${server.origin}/`, true);
+  assert.equal(tab.status, 'online');
+
+  // 4) 已正常加载的标签仅因轮询抖动离线后重连，不得重新 loadURL（保留草稿）
+  server.setOffline(true);
+  await tabManager.probeTab(con.id);
+  assert.equal(tab.status, 'offline');
+  server.setOffline(false);
+  await tabManager.reconnectTab(con.id);
+  assert.equal(tab.status, 'online');
+  assert.equal(loadCalls, 2, '已正常加载的视图仅轮询抖动恢复时不应重载');
+
+  // 5) 视图再次加载失败后点击通知路由：应自动重载并在 did-finish-load 后派发定位事件
+  for (const fn of listeners.get('did-fail-load') || []) fn({}, -105, 'ERR_NAME_NOT_RESOLVED', `${server.origin}/`, true);
+  assert.equal(tab.status, 'offline');
+  await tabManager.dispatchNotificationRoute(con.id, { route: { page: 'todos', cardId: 77 } });
+  assert.equal(loadCalls, 3, '加载失败的视图收到通知点击时应重新加载');
+  assert.ok(executedScripts.some(s => s.includes('nomoto:notification-click') && s.includes('77')));
+});
+
+test('P3 与 CodeQL 回归：通知 failed 事件自动触发权限提示并支持设置返回恢复；超长斜杠输入线性耗时', async t => {
+  // 1) 超长重复斜杠输入（防止多项式回溯 ReDoS）
+  const started = Date.now();
+  const res = buildDesktopNotificationsFromPoll({
+    consoleInfo: { name: '测试台', origin: `https://console.example.com${'/'.repeat(40000)}` },
+    state: {
+      cards: [{
+        id: 1,
+        state: 'open',
+        title: '长路径校验',
+        cwd: `${'/'.repeat(40000)}proj-demo///`,
+        createdAt: '2026-12-11T04:20:00Z',
+      }],
+    },
+  });
+  const elapsedMs = Date.now() - started;
+  assert.ok(elapsedMs < 200, `线性处理耗时应 <200ms，实测 ${elapsedMs}ms`);
+  assert.equal(res.descriptors[0].targetUrl, 'https://console.example.com/#cards');
+  assert.match(res.descriptors[0].subtitle, /proj-demo/);
+
+  // 2) Notification failed 事件触发权限关闭提示；前往系统设置并切回焦点后可按探针恢复
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '权限探测台' });
+  t.after(async () => { await server.close(); });
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '权限探测台',
+  });
+
+  const fake = createFakeElectron();
+  let probedPerm = 'granted';
+  const desktopApp = createDesktopApp({
+    bindingStore,
+    electron: fake.electron,
+    pollIntervalMs: 0,
+    checkNotificationPermission: () => probedPerm,
+  });
+  await desktopApp.start();
+  await desktopApp.notifier.pollAll(); // 种子
+
+  server.setState({
+    cards: [{ id: 801, state: 'open', title: '触发系统通知拒绝', text: '模拟 macOS 系统设置关闭通知后的失败回执。', project: 'demo', createdAt: '2026-12-11T04:25:00Z' }],
+    nodeEvents: [],
+  });
+  await desktopApp.notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 1);
+
+  // 模拟 Electron Notification 触发 failed 事件
+  probedPerm = 'denied';
+  for (const fn of fake.notifications[0].listeners.get('failed') || []) fn({}, 'notification denied');
+  assert.equal(desktopApp.getStateSnapshot().notificationPermission, 'denied');
+
+  // 用户点前往系统设置开启并切回窗口：若系统仍关闭保持 denied，开启后焦点回来即恢复 granted
+  await desktopApp.openNotificationSettings();
+  desktopApp.mainWindow.emit('focus');
+  assert.equal(desktopApp.getStateSnapshot().notificationPermission, 'denied');
+
+  probedPerm = 'granted';
+  await desktopApp.openNotificationSettings();
+  desktopApp.mainWindow.emit('focus');
+  assert.equal(desktopApp.getStateSnapshot().notificationPermission, 'granted');
+});
+
+test('主进程 IPC 发送者隔离：控制台 WebContentsView 不得调用壳管理 IPC，但可打开通知设置', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+
+  const handlers = new Map();
+  const fake = createFakeElectron();
+  fake.electron.ipcMain = {
+    handle(channel, fn) { handlers.set(channel, fn); },
+  };
+  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  await desktopApp.start();
+
+  const shellSender = desktopApp.mainWindow.webContents;
+  const rogueConsoleSender = { id: 999 };
+
+  // 壳主窗口正常调用 desktop:get-state
+  const state = await handlers.get('desktop:get-state')({ sender: shellSender });
+  assert.equal(state.uiMode, 'bind-first');
+
+  // 非主窗口（控制台 WebContentsView）调用壳管理 IPC 必须被拒绝
+  assert.throws(
+    () => handlers.get('desktop:get-state')({ sender: rogueConsoleSender }),
+    /仅桌面壳主窗口/,
+  );
+  assert.throws(
+    () => handlers.get('desktop:unbind-console')({ sender: rogueConsoleSender }, 'con_0000000000000000'),
+    /仅桌面壳主窗口/,
+  );
+
+  // 打开系统通知设置允许控制台页调用
+  const opened = await handlers.get('desktop:open-notification-settings')({ sender: rogueConsoleSender });
+  assert.equal(opened.ok, true);
 });

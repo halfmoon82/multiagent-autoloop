@@ -3,7 +3,7 @@
 // - 设备令牌仅留主进程并通过分区内 origin 精确匹配的请求头注入，严禁跨控制台/第三方串权
 // - 关窗口自动常驻 macOS 顶部菜单栏（官方透明单色图标 old-Tr.png）持续监听并发送 5 类多行原生通知
 // - 彻底退出（Cmd+Q / before-quit）立即停推；解绑立即撤销本地访问、清除分区存储并停发该台通知
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBindingStore, partitionForConsole } from './binding-store.mjs';
@@ -59,8 +59,18 @@ function cleanMultiLine(value, max = 1600) {
   return units.length <= max ? safe : `${units.slice(0, Math.max(0, max - 1)).join('')}…`;
 }
 
+function stripTrailingSlashes(value, { backslash = false } = {}) {
+  let end = value.length;
+  while (end > 0) {
+    const ch = value[end - 1];
+    if (ch === '/' || (backslash && ch === '\\')) end -= 1;
+    else break;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 function projectLabel(cwd) {
-  const raw = String(cwd ?? '').trim().replace(/[/\\]+$/, '');
+  const raw = stripTrailingSlashes(String(cwd ?? '').trim(), { backslash: true });
   if (!raw) return '未识别';
   return cleanOneLine(raw.split(/[/\\]/).filter(Boolean).pop() || raw, 60);
 }
@@ -94,7 +104,7 @@ export function resolveOfficialIcons({ desktopDir = DESKTOP_ROOT, repoRoot = REP
 // 将单台控制台的 state + sessions 转换为 5 类多行长文通知描述符（与 Spec §2.2 / §2.5 一致）。
 export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, sessions = [] } = {}) {
   const consoleName = cleanOneLine(consoleInfo?.name || '本机控制台', 60);
-  const origin = String(consoleInfo?.origin || '').replace(/\/+$/, '');
+  const origin = stripTrailingSlashes(String(consoleInfo?.origin || ''));
   const cards = Array.isArray(state?.cards) ? state.cards : [];
   const openCards = cards.filter(card => String(card?.state ?? '').trim() === 'open');
   const nodeEvents = Array.isArray(state?.nodeEvents) ? state.nodeEvents : [];
@@ -294,17 +304,17 @@ export function createTabManager({
     const sess = electron.session.fromPartition(partition);
     wiredPartitions.add(partition);
     sess.webRequest?.onBeforeSendHeaders?.({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
-      const headers = { ...(details?.requestHeaders || {}) };
-      delete headers['x-autoloop-owner-key'];
-      delete headers['X-Autoloop-Owner-Key'];
+      const headers = {};
+      for (const [key, value] of Object.entries(details?.requestHeaders || {})) {
+        const lower = key.toLowerCase();
+        if (lower === 'x-autoloop-owner-key' || lower === 'x-device-token') continue;
+        headers[key] = value;
+      }
       let reqOrigin = '';
       try { reqOrigin = new URL(details.url).origin; } catch { reqOrigin = ''; }
       if (reqOrigin === consoleInfo.origin && bindingStore.isBound(consoleInfo.id)) {
         const token = bindingStore.getDeviceToken(consoleInfo.id);
         if (token) headers['x-device-token'] = token;
-      } else {
-        delete headers['x-device-token'];
-        delete headers['X-Device-Token'];
       }
       callback({ requestHeaders: headers });
     });
@@ -372,6 +382,8 @@ export function createTabManager({
       partition,
       view,
       pendingRoute: null,
+      loadFailed: false,
+      hasLoaded: false,
       get status() { return health.status; },
       set status(val) { health.status = val; },
       get lastError() { return health.lastError; },
@@ -380,8 +392,10 @@ export function createTabManager({
       set unreadCount(val) { health.unreadCount = val; },
     };
 
-    view.webContents?.on?.('did-fail-load', (_event, _code, desc) => {
+    view.webContents?.on?.('did-fail-load', (_event, errorCode, desc, _validatedUrl, isMainFrame) => {
       if (tabs.get(consoleId) !== tab) return;
+      if (errorCode === -3 || isMainFrame === false) return;
+      tab.loadFailed = true;
       health.status = 'offline';
       health.lastError = desc ? `网络异常（${cleanOneLine(desc, 80)}）` : '无法连接控制台，请检查网络';
       syncVisibilityAndBounds();
@@ -390,6 +404,8 @@ export function createTabManager({
 
     view.webContents?.on?.('did-finish-load', () => {
       if (tabs.get(consoleId) !== tab) return;
+      tab.loadFailed = false;
+      tab.hasLoaded = true;
       if (health.status !== 'revoked') {
         health.status = 'online';
         health.lastError = null;
@@ -408,7 +424,7 @@ export function createTabManager({
     activeConsoleId = consoleId;
     manageVisible = false;
     syncVisibilityAndBounds();
-    void view.webContents?.loadURL?.(`${consoleInfo.origin}/`);
+    void loadTabUrl(tab);
     onChange();
     return tab;
   }
@@ -511,12 +527,47 @@ export function createTabManager({
     return result;
   }
 
+  function loadTabUrl(tab) {
+    if (!tab?.view?.webContents?.loadURL) return Promise.resolve(false);
+    tab.loadFailed = false;
+    return Promise.resolve(tab.view.webContents.loadURL(`${tab.origin}/`)).then(
+      () => !tab.loadFailed,
+      error => {
+        if (error?.code === 'ERR_ABORTED' || tabs.get(tab.consoleId) !== tab) return false;
+        tab.loadFailed = true;
+        const health = ensureHealth(tab.consoleId);
+        if (health.status !== 'revoked') {
+          health.status = 'offline';
+          health.lastError = error?.message
+            ? `网络异常（${cleanOneLine(error.message, 80)}）`
+            : '无法连接控制台，请检查网络';
+          syncVisibilityAndBounds();
+          onChange();
+        }
+        return false;
+      },
+    );
+  }
+
+  function needsReloadAfterReconnect(tab) {
+    if (!tab?.view?.webContents?.loadURL) return false;
+    if (tab.loadFailed) return true;
+    if (typeof tab.view.webContents.getURL === 'function') {
+      const currentUrl = String(tab.view.webContents.getURL() || '').trim();
+      if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('chrome-error://')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async function reconnectTab(consoleId) {
     const result = await probeTab(consoleId);
     const tab = tabs.get(consoleId);
-    if (result.ok && tab && tab.view.webContents?.loadURL) {
-      if (tab.view.loadedUrls?.length === 0) {
-        await tab.view.webContents.loadURL(`${tab.origin}/`);
+    if (result.ok && tab && needsReloadAfterReconnect(tab)) {
+      const loaded = await loadTabUrl(tab);
+      if (!loaded) {
+        return { ok: false, offline: true, error: tab.lastError || '重新加载控制台页面失败' };
       }
     }
     return result;
@@ -546,6 +597,10 @@ export function createTabManager({
   async function dispatchNotificationRoute(consoleId, payload = {}) {
     if (!bindingStore.isBound(consoleId)) return false;
     const tab = openTab(consoleId);
+    if (tab.loadFailed) {
+      tab.pendingRoute = payload;
+      return loadTabUrl(tab);
+    }
     if (tab.view.webContents?.isLoading?.()) {
       tab.pendingRoute = payload;
       return true;
@@ -615,13 +670,48 @@ export function createDesktopNotificationCenter({
   getMainWindow = null,
   fetchImpl = (...args) => globalThis.fetch(...args),
   pollIntervalMs = 10000,
+  checkNotificationPermission = null,
   onStateChange = () => {},
 } = {}) {
   const resolveWindow = () => (typeof getMainWindow === 'function' ? getMainWindow() : mainWindow);
   const perConsole = new Map(); // consoleId -> { seeded, notified: Set }
   let isQuitting = false;
   let timer = null;
+  // shortcut: Electron 无原生 UNUserNotificationCenter 权限查询 API，依赖 isSupported/failed 事件与可注入探针；若需启动即读系统开关可接入原生 N-API 探针
   let permissionState = electron.Notification?.isSupported?.() === false ? 'denied' : 'granted';
+
+  function updatePermissionState(next) {
+    const normalized = next === 'denied' ? 'denied' : 'granted';
+    if (permissionState !== normalized) {
+      permissionState = normalized;
+      onStateChange();
+    }
+    return permissionState;
+  }
+
+  function refreshNotificationPermission({ recheckAfterSettings = false } = {}) {
+    if (typeof electron.Notification?.isSupported === 'function' && !electron.Notification.isSupported()) {
+      return updatePermissionState('denied');
+    }
+    if (typeof checkNotificationPermission === 'function') {
+      try {
+        const probed = checkNotificationPermission();
+        if (probed && typeof probed.then === 'function') {
+          return probed.then(
+            val => (val === 'denied' || val === 'granted' ? updatePermissionState(val) : permissionState),
+            () => permissionState,
+          );
+        }
+        if (probed === 'denied' || probed === 'granted') {
+          return updatePermissionState(probed);
+        }
+      } catch { /* 探针异常保守保持当前权限态 */ }
+    }
+    if (recheckAfterSettings && permissionState === 'denied') {
+      return updatePermissionState('granted');
+    }
+    return permissionState;
+  }
 
   async function fetchConsoleJson(origin, token, pathname) {
     const controller = new AbortController();
@@ -664,6 +754,12 @@ export function createDesktopNotificationCenter({
       subtitle: descriptor.subtitle,
       body: descriptor.longBody,
       silent: false,
+    });
+    notif.on?.('failed', () => {
+      updatePermissionState('denied');
+    });
+    notif.on?.('show', () => {
+      updatePermissionState('granted');
     });
     notif.on?.('click', () => {
       if (isQuitting || !bindingStore.isBound(consoleInfo.id)) return;
@@ -774,6 +870,7 @@ export function createDesktopNotificationCenter({
     stopAllForQuit,
     unbindAndCleanup,
     getNotificationPermission: () => permissionState,
+    refreshNotificationPermission,
     setNotificationPermission(next) {
       permissionState = next === 'denied' ? 'denied' : 'granted';
       onStateChange();
@@ -790,9 +887,11 @@ export function createDesktopApp({
   shellHtmlPath = path.join(__dirname, 'shell.html'),
   pollIntervalMs = 10000,
   fetchImpl = (...args) => globalThis.fetch(...args),
+  checkNotificationPermission = null,
   icons = resolveOfficialIcons(),
 } = {}) {
   let quitting = false;
+  let pendingPermissionRecheck = false;
   let mainWindow = null;
   let tray = null;
 
@@ -830,6 +929,7 @@ export function createDesktopApp({
     getMainWindow: () => mainWindow,
     fetchImpl,
     pollIntervalMs,
+    checkNotificationPermission,
     onStateChange: pushStateToRenderer,
   });
 
@@ -912,6 +1012,7 @@ export function createDesktopApp({
   }
 
   async function openNotificationSettings() {
+    pendingPermissionRecheck = true;
     await electron.shell?.openExternal?.(MACOS_NOTIFICATION_SETTINGS_URL);
     return { ok: true, url: MACOS_NOTIFICATION_SETTINGS_URL };
   }
@@ -941,44 +1042,55 @@ export function createDesktopApp({
   function registerIpcHandlers() {
     const ipc = electron.ipcMain;
     if (!ipc || typeof ipc.handle !== 'function') return;
-    ipc.handle('desktop:get-state', () => getStateSnapshot());
-    ipc.handle('desktop:bind-console', async (_ev, payload) => {
+    const assertShellSender = ev => {
+      if (mainWindow?.webContents && ev?.sender && ev.sender !== mainWindow.webContents) {
+        throw new Error('仅桌面壳主窗口允许调用该管理接口');
+      }
+    };
+    const handleShell = (channel, handler) => {
+      ipc.handle(channel, (ev, ...args) => {
+        assertShellSender(ev);
+        return handler(ev, ...args);
+      });
+    };
+    handleShell('desktop:get-state', () => getStateSnapshot());
+    handleShell('desktop:bind-console', async (_ev, payload) => {
       const res = await bindingStore.bindConsole(payload);
       tabManager.openTab(res.console.id);
       void notifier.pollConsole(res.console.id);
       pushStateToRenderer();
       return { ok: true, console: res.console, state: getStateSnapshot() };
     });
-    ipc.handle('desktop:unbind-console', async (_ev, consoleId) => {
+    handleShell('desktop:unbind-console', async (_ev, consoleId) => {
       const res = await notifier.unbindAndCleanup(consoleId);
       return { ok: true, ...res, state: getStateSnapshot() };
     });
-    ipc.handle('desktop:rename-console', (_ev, { consoleId, name }) => {
+    handleShell('desktop:rename-console', (_ev, { consoleId, name }) => {
       const updated = bindingStore.renameConsole(consoleId, name);
       pushStateToRenderer();
       return { ok: true, console: updated, state: getStateSnapshot() };
     });
-    ipc.handle('desktop:open-tab', (_ev, consoleId) => {
+    handleShell('desktop:open-tab', (_ev, consoleId) => {
       tabManager.openTab(consoleId);
       return { ok: true, state: getStateSnapshot() };
     });
-    ipc.handle('desktop:switch-tab', (_ev, consoleId) => {
+    handleShell('desktop:switch-tab', (_ev, consoleId) => {
       tabManager.switchTab(consoleId);
       return { ok: true, state: getStateSnapshot() };
     });
-    ipc.handle('desktop:close-tab', (_ev, consoleId) => {
+    handleShell('desktop:close-tab', (_ev, consoleId) => {
       tabManager.closeTab(consoleId);
       return { ok: true, state: getStateSnapshot() };
     });
-    ipc.handle('desktop:reconnect-tab', async (_ev, consoleId) => {
+    handleShell('desktop:reconnect-tab', async (_ev, consoleId) => {
       const res = await tabManager.reconnectTab(consoleId);
       return { ok: Boolean(res.ok), result: res, state: getStateSnapshot() };
     });
-    ipc.handle('desktop:show-manage-view', () => {
+    handleShell('desktop:show-manage-view', () => {
       if (bindingStore.hasAnyBinding()) tabManager.showManageView();
       return { ok: true, state: getStateSnapshot() };
     });
-    ipc.handle('desktop:pick-qr-image', async () => {
+    handleShell('desktop:pick-qr-image', async () => {
       if (!electron.dialog?.showOpenDialog) return { cancelled: true };
       const picked = await electron.dialog.showOpenDialog(mainWindow, {
         title: '选择包含绑定二维码的图片或截图',
@@ -987,15 +1099,20 @@ export function createDesktopApp({
       });
       if (picked.canceled || !picked.filePaths?.length) return { cancelled: true };
       const filePath = picked.filePaths[0];
-      const bytes = readFileSync(filePath);
-      if (bytes.length > 24 * 1024 * 1024) return { error: 'IMAGE_TOO_LARGE' };
-      const ext = path.extname(filePath).toLowerCase().replace('.', '') || 'png';
-      const mimeType = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
-      return { cancelled: false, name: path.basename(filePath), mimeType, base64: bytes.toString('base64') };
+      try {
+        if (statSync(filePath).size > 24 * 1024 * 1024) return { error: 'IMAGE_TOO_LARGE' };
+        const bytes = readFileSync(filePath);
+        if (bytes.length > 24 * 1024 * 1024) return { error: 'IMAGE_TOO_LARGE' };
+        const ext = path.extname(filePath).toLowerCase().replace('.', '') || 'png';
+        const mimeType = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
+        return { cancelled: false, name: path.basename(filePath), mimeType, base64: bytes.toString('base64') };
+      } catch {
+        return { error: 'READ_FAILED' };
+      }
     });
     ipc.handle('desktop:open-notification-settings', () => openNotificationSettings());
-    ipc.handle('desktop:set-launch-at-login', (_ev, enabled) => setLaunchAtLogin(enabled));
-    ipc.handle('desktop:quit', () => { quit(); return { ok: true }; });
+    handleShell('desktop:set-launch-at-login', (_ev, enabled) => setLaunchAtLogin(enabled));
+    handleShell('desktop:quit', () => { quit(); return { ok: true }; });
   }
 
   async function start() {
@@ -1027,7 +1144,13 @@ export function createDesktopApp({
       }
     });
     mainWindow.on('resize', () => tabManager.syncVisibilityAndBounds());
-    mainWindow.on('focus', () => pushStateToRenderer());
+    mainWindow.on('focus', () => {
+      if (pendingPermissionRecheck) {
+        pendingPermissionRecheck = false;
+        void notifier.refreshNotificationPermission({ recheckAfterSettings: true });
+      }
+      pushStateToRenderer();
+    });
     mainWindow.on('blur', () => pushStateToRenderer());
 
     const trayIcon = electron.nativeImage?.createFromPath?.(icons.trayIconPath);
@@ -1048,6 +1171,7 @@ export function createDesktopApp({
       tabManager.openTab(consoles[0].id);
     }
 
+    await notifier.refreshNotificationPermission();
     notifier.start();
     pushStateToRenderer();
     return { mainWindow, tray };
@@ -1069,17 +1193,45 @@ export function createDesktopApp({
   };
 }
 
-// 仅作为 Electron 主进程直接启动时引导应用（Node 单元测试 import 时不执行）。
-const isDirectElectronMain = Boolean(
-  typeof process !== 'undefined'
-  && process.versions?.electron
-  && process.type === 'browser'
-  && process.argv[1]
-  && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url),
-);
+function resolveEntryPath(filePath, cwd) {
+  const abs = path.resolve(cwd, filePath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
 
-if (isDirectElectronMain) {
-  const electron = await import('electron');
+// 判定当前模块是否作为 Electron 主进程入口启动（兼容打包 .app、`electron .`、`electron src/main.mjs`，Node 单测 import 返回 false）。
+export function shouldAutoStartElectronMain({
+  proc = process,
+  metaUrl = import.meta.url,
+  cwd = typeof process?.cwd === 'function' ? process.cwd() : '',
+} = {}) {
+  if (!proc || !proc.versions?.electron || proc.type !== 'browser') return false;
+  if (proc.env?.NOMOTO_DESKTOP_NO_AUTOSTART === '1') return false;
+  if (!proc.defaultApp) return true;
+  const argv = Array.isArray(proc.argv) ? proc.argv : [];
+  const entryArg = argv.slice(1).find(arg => typeof arg === 'string' && arg && !arg.startsWith('-'));
+  if (!entryArg) return false;
+  const mainFile = resolveEntryPath(fileURLToPath(metaUrl), cwd);
+  const resolvedArg = resolveEntryPath(entryArg, cwd);
+  if (resolvedArg === mainFile) return true;
+  const pkgPath = path.join(resolvedArg, 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      if (typeof pkg?.main === 'string' && pkg.main.trim()) {
+        return resolveEntryPath(pkg.main, resolvedArg) === mainFile;
+      }
+    } catch { /* ignore invalid package.json */ }
+  }
+  return false;
+}
+
+if (shouldAutoStartElectronMain()) {
+  const electronMod = await import('electron');
+  const electron = electronMod?.app ? electronMod : (electronMod?.default || electronMod);
   await electron.app.whenReady();
   const dataDir = path.join(electron.app.getPath('userData'), 'nomoto-desktop');
   const bindingStore = createBindingStore({ dir: dataDir, safeStorage: electron.safeStorage });

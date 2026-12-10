@@ -63,7 +63,8 @@ export function createPreloadApi({ ipcRenderer, isShell = false, getPermission =
 
 // Electron 渲染进程自动装配（在 Node 单元测试环境下静默跳过）
 if (typeof process !== 'undefined' && process.versions?.electron && typeof window !== 'undefined') {
-  const electron = await import('electron');
+  const electronMod = await import('electron');
+  const electron = electronMod?.ipcRenderer ? electronMod : (electronMod?.default || electronMod);
   const href = String(window.location?.href || '');
   const isShell = href.startsWith('file:') && /\/shell\.html(?:[?#]|$)/.test(href);
   const api = createPreloadApi({ ipcRenderer: electron.ipcRenderer, isShell });
