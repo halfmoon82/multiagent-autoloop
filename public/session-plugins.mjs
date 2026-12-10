@@ -1,0 +1,988 @@
+// 会话管理 · 行业标准插件（MCP / MCP Apps）前端交互模块：
+// - 插件入口按钮、跨宿主插件列表（清晰标明「带面板」/「无面板 · 仅对话调用」与启停开关）
+// - 一键只读扫描导入本机 Codex / Claude Code / Antigravity MCP 配置弹窗（重复自动跳过、非法拦截、绝不回显明文凭据）
+// - 严格隔离沙箱面板（<iframe sandbox="allow-scripts">，禁止 allow-same-origin 访问控制台 Cookie/DOM/密钥）
+// - 白名单 postMessage 桥（ui/initialize、tools/call、ui/message、ui/notifications/size-changed）
+// - 插件崩溃/超时在面板区报错并提供重试，完全不影响左侧会话流与输入框草稿。
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+const HOST_LABELS = Object.freeze({
+  codex: 'Codex',
+  claude: 'Claude Code',
+  antigravity: 'Antigravity',
+});
+
+const ALLOWED_BRIDGE_METHODS = new Set([
+  'ui/initialize',
+  'ui/notifications/initialized',
+  'ui/notifications/size-changed',
+  'tools/call',
+  'ui/message',
+]);
+
+export function initSessionPlugins({
+  api,
+  toast = () => {},
+  notify = () => {},
+  getSelectedSession = () => null,
+  onPluginMessage = () => {},
+} = {}) {
+  const state = {
+    plugins: [],
+    loaded: false,
+    open: false,
+    mode: 'list', // 'list' | 'panel' | 'error'
+    activePluginId: null,
+    panelData: null,
+    panelError: null,
+    busyId: null,
+    scanCandidates: [],
+    scanLoading: false,
+    scanError: '',
+  };
+
+  let paneEl = null;
+  let iframeEl = null;
+  let frameRevoked = false;
+  let headerEntryBtn = null;
+  let importDialog = null;
+  let addDialog = null;
+  let panelOpSeq = 0;
+  let busyOpSeq = 0;
+
+  function beginBusy(id) {
+    const token = ++busyOpSeq;
+    state.busyId = id;
+    return token;
+  }
+
+  function endBusy(token) {
+    if (token === busyOpSeq) state.busyId = null;
+  }
+
+  function clearAllBusy() {
+    busyOpSeq++;
+    state.busyId = null;
+  }
+
+  const enabledCount = () => state.plugins.filter(plugin => plugin.enabled).length;
+  const triggerLabel = () => {
+    const count = enabledCount();
+    return count > 0 ? `🔌 插件（${count}）` : '🔌 插件';
+  };
+
+  function ensureHeaderEntry() {
+    if (headerEntryBtn && headerEntryBtn.isConnected) {
+      headerEntryBtn.textContent = triggerLabel();
+      headerEntryBtn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
+      return;
+    }
+    const heading = document.querySelector('#view-sessions .session-page-heading');
+    if (!heading) return;
+    let actions = heading.querySelector('.session-heading-actions');
+    const newBtn = heading.querySelector('#session-new');
+    if (!actions) {
+      actions = el('div', 'session-heading-actions');
+      if (newBtn) {
+        newBtn.before(actions);
+        actions.append(newBtn);
+      } else {
+        heading.append(actions);
+      }
+    }
+    headerEntryBtn = el('button', 'button secondary session-plugins-entry', triggerLabel());
+    headerEntryBtn.id = 'session-plugins-entry';
+    headerEntryBtn.type = 'button';
+    headerEntryBtn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
+    headerEntryBtn.addEventListener('click', () => {
+      if (state.open && state.mode === 'list') closePane();
+      else openList();
+    });
+    actions.prepend(headerEntryBtn);
+  }
+
+  function ensurePaneHost() {
+    const workspace = document.getElementById('session-workspace');
+    if (!workspace) return null;
+    if (!paneEl || !paneEl.isConnected) {
+      paneEl = document.getElementById('session-plugin-pane');
+      if (!paneEl) {
+        paneEl = el('aside', 'session-plugin-pane');
+        paneEl.id = 'session-plugin-pane';
+        paneEl.setAttribute('aria-label', '会话插件与隔离沙箱面板');
+        paneEl.hidden = true;
+        workspace.append(paneEl);
+      }
+    }
+    workspace.classList.toggle('has-plugin-pane', state.open);
+    paneEl.hidden = !state.open;
+    return paneEl;
+  }
+
+  function syncTriggerButtons() {
+    ensureHeaderEntry();
+    const label = triggerLabel();
+    document.querySelectorAll('#session-workspace-body .session-plugin-trigger').forEach(btn => {
+      if (btn.textContent !== label) btn.textContent = label;
+      btn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
+      btn.classList.toggle('active', state.open);
+    });
+  }
+
+  function attachComposerButton(card, session) {
+    if (!card || !session) return;
+    const tools = card.querySelector('.session-composer-tools');
+    if (!tools || tools.querySelector('.session-plugin-trigger')) return;
+    const btn = el('button', `button secondary session-plugin-trigger${state.open ? ' active' : ''}`, triggerLabel());
+    btn.type = 'button';
+    btn.dataset.pluginTrigger = session.id;
+    btn.setAttribute('aria-label', '会话插件与隔离面板');
+    btn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
+    btn.title = '查看已配置标准插件、一键导入或打开隔离沙箱面板';
+    btn.addEventListener('click', () => {
+      if (state.open) closePane();
+      else openList();
+    });
+    tools.prepend(btn);
+  }
+
+  function closePane() {
+    panelOpSeq++;
+    clearAllBusy();
+    state.open = false;
+    iframeEl = null;
+    frameRevoked = false;
+    const host = ensurePaneHost();
+    if (host) host.replaceChildren();
+    syncTriggerButtons();
+  }
+
+  async function loadPlugins({ silent = true } = {}) {
+    try {
+      const data = await api('/api/session-plugins');
+      state.plugins = Array.isArray(data?.plugins) ? data.plugins : [];
+      state.loaded = true;
+      syncTriggerButtons();
+      if (state.open && state.mode === 'list') renderPane();
+      return state.plugins;
+    } catch (error) {
+      if (!silent) notify(`读取插件列表失败：${error.message}`);
+      return state.plugins;
+    }
+  }
+
+  async function openList() {
+    panelOpSeq++;
+    clearAllBusy();
+    state.open = true;
+    state.mode = 'list';
+    state.panelError = null;
+    iframeEl = null;
+    frameRevoked = false;
+    renderPane();
+    syncTriggerButtons();
+    await loadPlugins({ silent: false });
+    if (state.open && state.mode === 'list') renderPane();
+  }
+
+  async function togglePlugin(id, enabled) {
+    const busyToken = beginBusy(id);
+    renderPane();
+    try {
+      const res = await api(`/api/session-plugins/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ enabled: Boolean(enabled) }),
+      });
+      const updated = res.plugin;
+      state.plugins = state.plugins.map(item => (item.id === id ? updated : item));
+      toast(updated.enabled ? `已启用插件「${updated.name}」（新建会话自动注入）` : `已停用插件「${updated.name}」`);
+      if (!updated.enabled && state.activePluginId === id && state.mode === 'panel') {
+        panelOpSeq++;
+        state.mode = 'list';
+        state.panelData = null;
+        iframeEl = null;
+        frameRevoked = false;
+      }
+    } catch (error) {
+      notify(`切换插件状态失败：${error.message}`);
+    } finally {
+      endBusy(busyToken);
+      syncTriggerButtons();
+      renderPane();
+    }
+  }
+
+  async function discoverPlugin(id) {
+    const busyToken = beginBusy(id);
+    renderPane();
+    try {
+      const res = await api(`/api/session-plugins/${encodeURIComponent(id)}/discover`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res.plugin) {
+        state.plugins = state.plugins.map(item => (item.id === id ? res.plugin : item));
+      }
+      toast(res.plugin?.hasPanel
+        ? `已发现 ${res.tools?.length || 0} 个工具（带 MCP Apps 面板）`
+        : `已发现 ${res.tools?.length || 0} 个工具（无面板 · 仅对话调用）`);
+    } catch (error) {
+      notify(`探测插件失败：${error.message}`);
+    } finally {
+      endBusy(busyToken);
+      syncTriggerButtons();
+      renderPane();
+    }
+  }
+
+  async function removePlugin(id) {
+    const plugin = state.plugins.find(item => item.id === id);
+    if (!plugin) return;
+    if (!confirm(`确定删除插件「${plugin.name}」？不会修改原宿主配置文件。`)) return;
+    const busyToken = beginBusy(id);
+    renderPane();
+    try {
+      await api(`/api/session-plugins/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        body: JSON.stringify({}),
+      });
+      state.plugins = state.plugins.filter(item => item.id !== id);
+      if (state.activePluginId === id) {
+        panelOpSeq++;
+        state.activePluginId = null;
+        state.panelData = null;
+        state.panelError = null;
+        state.mode = 'list';
+        iframeEl = null;
+        frameRevoked = false;
+      }
+      toast(`已删除插件「${plugin.name}」`);
+    } catch (error) {
+      notify(`删除插件失败：${error.message}`);
+    } finally {
+      endBusy(busyToken);
+      syncTriggerButtons();
+      renderPane();
+    }
+  }
+
+  async function openSandboxPanel(id) {
+    const seq = ++panelOpSeq;
+    const busyToken = beginBusy(id);
+    const plugin = state.plugins.find(item => item.id === id);
+    state.open = true;
+    state.activePluginId = id;
+    state.panelError = null;
+    syncTriggerButtons();
+    renderPane();
+    try {
+      const data = await api(`/api/session-plugins/${encodeURIComponent(id)}/panel`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (seq !== panelOpSeq || !state.open || state.activePluginId !== id) return false;
+      if (data.plugin) {
+        state.plugins = state.plugins.map(item => (item.id === id ? data.plugin : item));
+      }
+      state.panelData = data;
+      state.mode = 'panel';
+      frameRevoked = false;
+      return true;
+    } catch (error) {
+      if (seq !== panelOpSeq || !state.open || state.activePluginId !== id) return false;
+      state.panelData = null;
+      iframeEl = null;
+      frameRevoked = false;
+      state.mode = 'error';
+      state.panelError = {
+        pluginId: id,
+        pluginName: plugin?.name || id,
+        message: error.message || '插件面板加载失败',
+        code: error.code || 'PLUGIN_ERROR',
+      };
+      return false;
+    } finally {
+      endBusy(busyToken);
+      if (seq === panelOpSeq) {
+        syncTriggerButtons();
+        renderPane();
+      }
+    }
+  }
+
+  async function retryPlugin(id) {
+    const seq = ++panelOpSeq;
+    const busyToken = beginBusy(id);
+    const plugin = state.plugins.find(item => item.id === id);
+    renderPane();
+    try {
+      const reconnected = await api(`/api/session-plugins/${encodeURIComponent(id)}/reconnect`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (seq !== panelOpSeq || !state.open) {
+        endBusy(busyToken);
+        return;
+      }
+      if (reconnected.plugin) {
+        state.plugins = state.plugins.map(item => (item.id === id ? reconnected.plugin : item));
+      }
+      const opened = await openSandboxPanel(id);
+      if (opened) toast(`插件「${plugin?.name || id}」已重新连接`);
+    } catch (error) {
+      endBusy(busyToken);
+      if (seq !== panelOpSeq || !state.open) return;
+      state.mode = 'error';
+      state.panelError = {
+        pluginId: id,
+        pluginName: plugin?.name || id,
+        message: error.message || '重新连接插件失败',
+        code: error.code || 'PLUGIN_RECONNECT_FAILED',
+      };
+      renderPane();
+    }
+  }
+
+  // ---------- 严格白名单 postMessage 沙箱桥 ----------
+  function postToFrame(payload) {
+    if (!iframeEl || !iframeEl.contentWindow) return;
+    // 沙箱 iframe 无 allow-same-origin，origin 为 opaque "null"，只能使用 "*" 定向发送到已验证的 contentWindow。
+    iframeEl.contentWindow.postMessage(payload, '*');
+  }
+
+  async function handleSandboxMessage(event) {
+    if (frameRevoked || !iframeEl || !iframeEl.contentWindow || event.source !== iframeEl.contentWindow) return;
+    // 强制确认消息来自不透明沙箱源（禁止同源 iframe 混用）
+    if (event.origin !== 'null') return;
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') return;
+    const { id, method, params } = msg;
+    const validId = typeof id === 'string' || typeof id === 'number' ? id : undefined;
+
+    if (!ALLOWED_BRIDGE_METHODS.has(method)) {
+      if (validId !== undefined) {
+        postToFrame({ jsonrpc: '2.0', id: validId, error: { code: -32601, message: '沙箱桥不允许的方法' } });
+      }
+      return;
+    }
+
+    if (method === 'ui/initialize') {
+      const selected = getSelectedSession();
+      if (validId !== undefined) {
+        postToFrame({
+          jsonrpc: '2.0',
+          id: validId,
+          result: {
+            protocolVersion: '2026-01-26',
+            hostInfo: { name: 'NoMoTo', version: '2.0.0' },
+            hostCapabilities: { tools: { call: true }, message: { send: true } },
+            hostContext: {
+              theme: 'light',
+              displayMode: 'inline',
+              pluginId: state.activePluginId,
+              sessionId: selected?.id || null,
+            },
+          },
+        });
+      }
+      return;
+    }
+
+    if (method === 'ui/notifications/initialized') return;
+
+    if (method === 'ui/notifications/size-changed') {
+      const nextHeight = Number(params?.height);
+      if (Number.isFinite(nextHeight) && iframeEl) {
+        const clamped = Math.max(240, Math.min(960, Math.round(nextHeight)));
+        iframeEl.style.height = `${clamped}px`;
+      }
+      return;
+    }
+
+    if (method === 'ui/message') {
+      const rawText = typeof params?.text === 'string'
+        ? params.text
+        : Array.isArray(params?.content)
+          ? params.content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
+          : '';
+      const text = rawText.trim().slice(0, 4000);
+      let accepted = false;
+      if (text) {
+        accepted = onPluginMessage(text) !== false;
+        toast(accepted ? '已将插件选中结果填入当前会话输入框' : '当前没有可写入的活动会话，请先选择一个会话');
+      }
+      if (validId !== undefined) postToFrame({ jsonrpc: '2.0', id: validId, result: { accepted } });
+      return;
+    }
+
+    if (method === 'tools/call') {
+      const pluginId = state.activePluginId;
+      const sourceFrame = iframeEl;
+      if (!pluginId || !sourceFrame) return;
+      try {
+        const safeArgs = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+          ? params.arguments : {};
+        const res = await api(`/api/session-plugins/${encodeURIComponent(pluginId)}/call`, {
+          method: 'POST',
+          body: JSON.stringify({
+            name: String(params?.name || ''),
+            arguments: safeArgs,
+          }),
+        });
+        // 若异步调用期间面板已关闭或已切换插件，丢弃过期回执，绝不跨插件投递。
+        if (iframeEl !== sourceFrame || !state.open || state.activePluginId !== pluginId) return;
+        if (validId !== undefined) postToFrame({ jsonrpc: '2.0', id: validId, result: res.result });
+      } catch (error) {
+        if (iframeEl !== sourceFrame || !state.open || state.activePluginId !== pluginId) return;
+        if (validId !== undefined) {
+          postToFrame({ jsonrpc: '2.0', id: validId, error: { code: -32000, message: error.message || '工具调用失败' } });
+        }
+        if ((error.status || 0) >= 500) {
+          const plugin = state.plugins.find(item => item.id === pluginId);
+          iframeEl = null;
+          state.panelData = null;
+          state.mode = 'error';
+          state.panelError = {
+            pluginId,
+            pluginName: plugin?.name || pluginId,
+            message: error.message || '插件连接中断',
+            code: error.code || 'PLUGIN_CRASHED',
+          };
+          renderPane();
+        }
+      }
+    }
+  }
+
+  window.addEventListener('message', handleSandboxMessage);
+
+  // ---------- 渲染右侧面板（列表 / 隔离沙箱面板 / 故障重试） ----------
+  function renderPane() {
+    const host = ensurePaneHost();
+    if (!host || !state.open) return;
+
+    if (state.mode === 'panel' && state.panelData) {
+      const plugin = state.panelData.plugin || state.plugins.find(item => item.id === state.activePluginId) || { id: state.activePluginId, name: state.activePluginId };
+      // 同一一次性票据对应的活动沙箱 iframe 不重建（避免点击刷新时在等待新票据期间把旧过期 URL 重新加载成 404）。
+      if (host.dataset.pluginState === 'panel-open' && iframeEl && iframeEl.isConnected && iframeEl.dataset.frameUrl === state.panelData.frameUrl) {
+        const existingReload = host.querySelector('[data-plugin-reload]');
+        if (existingReload) {
+          existingReload.disabled = state.busyId === plugin.id;
+          existingReload.textContent = state.busyId === plugin.id ? '刷新中…' : '刷新';
+        }
+        return;
+      }
+      host.dataset.pluginState = 'panel-open';
+      const head = el('div', 'plugin-pane-head');
+      const titleBox = el('div', 'plugin-pane-title');
+      titleBox.append(el('strong', '', `面板 · ${plugin.name}（MCP Apps）`));
+      const headActions = el('div', 'plugin-pane-actions');
+      const listBtn = el('button', 'button secondary plugin-btn-sm', '列表');
+      listBtn.type = 'button';
+      listBtn.addEventListener('click', () => openList());
+      const reloadBtn = el('button', 'button secondary plugin-btn-sm', state.busyId === plugin.id ? '刷新中…' : '刷新');
+      reloadBtn.type = 'button';
+      reloadBtn.dataset.pluginReload = plugin.id;
+      reloadBtn.disabled = state.busyId === plugin.id;
+      reloadBtn.addEventListener('click', () => openSandboxPanel(plugin.id));
+      const closeBtn = el('button', 'button secondary plugin-btn-sm', '收起');
+      closeBtn.type = 'button';
+      closeBtn.addEventListener('click', () => closePane());
+      headActions.append(listBtn, reloadBtn, closeBtn);
+      head.append(titleBox, headActions);
+
+      const sandboxBar = el('div', 'plugin-sandbox-bar');
+      sandboxBar.append(
+        el('span', '', '🔒 隔离沙箱面板 · 无法读取控制台密钥'),
+        el('span', '', '行业标准 MCP Apps'),
+      );
+
+      const body = el('div', 'plugin-pane-body plugin-frame-wrap');
+      const frame = el('iframe', 'plugin-sandbox-frame');
+      frame.setAttribute('sandbox', 'allow-scripts');
+      frame.setAttribute('referrerpolicy', 'no-referrer');
+      frame.title = `插件隔离沙箱面板 · ${plugin.name}`;
+      frame.dataset.frameUrl = state.panelData.frameUrl;
+      let loadCount = 0;
+      frame.addEventListener('load', () => {
+        loadCount++;
+        // 沙箱 iframe 若尝试二次导航离开初始面板文档，立即切断桥接以防外部页面冒充插件发 tools/call。
+        if (loadCount > 1 && iframeEl === frame) {
+          frameRevoked = true;
+          iframeEl = null;
+          state.panelData = null;
+          state.mode = 'error';
+          state.panelError = {
+            pluginId: plugin.id,
+            pluginName: plugin.name,
+            message: '插件面板尝试离开初始沙箱文档，已出于安全原因断开连接',
+            code: 'PLUGIN_SANDBOX_NAVIGATION_BLOCKED',
+          };
+          renderPane();
+        }
+      });
+      frame.src = state.panelData.frameUrl;
+      iframeEl = frame;
+      frameRevoked = false;
+      body.append(frame);
+
+      host.replaceChildren(head, sandboxBar, body);
+      return;
+    }
+
+    if (state.mode === 'error' && state.panelError) {
+      host.dataset.pluginState = 'plugin-error';
+      iframeEl = null;
+      const err = state.panelError;
+      const head = el('div', 'plugin-pane-head');
+      head.append(
+        el('strong', '', `面板 · ${err.pluginName}`),
+        el('span', 'status bad', '连接中断'),
+      );
+
+      const body = el('div', 'plugin-pane-body plugin-error-body');
+      const banner = el('div', 'plugin-error-banner');
+      banner.setAttribute('role', 'alert');
+      banner.append(
+        el('strong', '', err.message || '插件连接中断'),
+        el('p', 'plugin-error-note', '左侧会话对话、历史记录和输入框草稿均完整保留，不受插件故障影响。'),
+      );
+
+      const actions = el('div', 'plugin-error-actions');
+      const retryBtn = el('button', 'button primary plugin-btn-sm', state.busyId === err.pluginId ? '正在重连…' : '重新连接插件');
+      retryBtn.type = 'button';
+      retryBtn.dataset.pluginRetry = err.pluginId;
+      retryBtn.disabled = state.busyId === err.pluginId;
+      retryBtn.addEventListener('click', () => retryPlugin(err.pluginId));
+
+      const closeBtn = el('button', 'button secondary plugin-btn-sm', '关闭面板，仅继续文字会话');
+      closeBtn.type = 'button';
+      closeBtn.addEventListener('click', () => closePane());
+
+      const listBtn = el('button', 'button secondary plugin-btn-sm', '返回列表');
+      listBtn.type = 'button';
+      listBtn.addEventListener('click', () => openList());
+
+      actions.append(retryBtn, closeBtn, listBtn);
+      body.append(banner, actions);
+      host.replaceChildren(head, body);
+      return;
+    }
+
+    // 默认态：plugin-list
+    host.dataset.pluginState = 'plugin-list';
+    iframeEl = null;
+    const head = el('div', 'plugin-pane-head');
+    head.append(el('strong', '', '已配置插件（跨全部宿主通用）'));
+    const headActions = el('div', 'plugin-pane-actions');
+    const importBtn = el('button', 'button primary plugin-btn-sm', '一键导入');
+    importBtn.type = 'button';
+    importBtn.dataset.pluginImportOpen = '1';
+    importBtn.addEventListener('click', () => openImportDialog());
+
+    const addBtn = el('button', 'button secondary plugin-btn-sm', '＋ 手动添加');
+    addBtn.type = 'button';
+    addBtn.dataset.pluginAddOpen = '1';
+    addBtn.addEventListener('click', () => openAddDialog());
+
+    const closeBtn = el('button', 'button secondary plugin-btn-sm', '收起');
+    closeBtn.type = 'button';
+    closeBtn.addEventListener('click', () => closePane());
+
+    headActions.append(importBtn, addBtn, closeBtn);
+    head.append(headActions);
+
+    const body = el('div', 'plugin-pane-body');
+    if (!state.plugins.length) {
+      const emptyBox = el('div', 'plugin-empty');
+      emptyBox.append(
+        el('p', 'subtle', '还没有配置标准插件。支持一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'),
+      );
+      const cta = el('button', 'button primary plugin-btn-sm', '一键导入本机配置');
+      cta.type = 'button';
+      cta.addEventListener('click', () => openImportDialog());
+      emptyBox.append(cta);
+      body.append(emptyBox);
+    } else {
+      const list = el('div', 'plugin-list');
+      for (const plugin of state.plugins) {
+        const row = el('div', 'plugin-row');
+        row.dataset.pluginId = plugin.id;
+
+        const info = el('div', 'plugin-row-info');
+        const nameLine = el('div', 'plugin-row-title');
+        nameLine.append(
+          el('strong', '', plugin.name),
+          el('span', plugin.hasPanel ? 'status good' : 'status', plugin.hasPanel ? '带面板' : '无面板 · 仅对话调用'),
+        );
+        const sourceText = plugin.source?.kind === 'imported' && plugin.source?.host
+          ? `导入自 ${HOST_LABELS[plugin.source.host] || plugin.source.host}`
+          : '手动配置';
+        const metaParts = [plugin.transport.toUpperCase(), sourceText];
+        if (plugin.toolsCount !== null && plugin.toolsCount !== undefined) metaParts.push(`${plugin.toolsCount} 个工具`);
+        const refNames = [
+          ...(plugin.envRefs || []),
+          ...Object.values(plugin.headerRefs || {}),
+        ];
+        if (refNames.length) metaParts.push(`凭据引用：${refNames.join(', ')}（不回显明文）`);
+        const desc = plugin.description || (plugin.hasPanel ? '可在会话右侧打开隔离沙箱交互面板' : '会话里的 AI 可直接调用工具，无可视化界面');
+        info.append(
+          nameLine,
+          el('div', 'plugin-row-desc', desc),
+          el('div', 'plugin-row-meta', metaParts.join(' · ')),
+        );
+
+        const controls = el('div', 'plugin-row-controls');
+        const toggleBtn = el('button', `button secondary plugin-btn-sm plugin-toggle${plugin.enabled ? ' on' : ''}`, plugin.enabled ? '已启用' : '已停用');
+        toggleBtn.type = 'button';
+        toggleBtn.setAttribute('role', 'switch');
+        toggleBtn.setAttribute('aria-checked', plugin.enabled ? 'true' : 'false');
+        toggleBtn.setAttribute('aria-label', `${plugin.name} 启用开关`);
+        toggleBtn.dataset.pluginToggle = plugin.id;
+        toggleBtn.disabled = state.busyId === plugin.id;
+        toggleBtn.addEventListener('click', () => togglePlugin(plugin.id, !plugin.enabled));
+        controls.append(toggleBtn);
+
+        if (plugin.hasPanel) {
+          const openBtn = el('button', 'button primary plugin-btn-sm', state.busyId === plugin.id ? '加载中…' : '打开面板');
+          openBtn.type = 'button';
+          openBtn.dataset.pluginOpen = plugin.id;
+          openBtn.disabled = !plugin.enabled || state.busyId === plugin.id;
+          openBtn.addEventListener('click', () => openSandboxPanel(plugin.id));
+          controls.append(openBtn);
+        }
+
+        const discoverBtn = el('button', 'button secondary plugin-btn-sm', '检测');
+        discoverBtn.type = 'button';
+        discoverBtn.dataset.pluginDiscover = plugin.id;
+        discoverBtn.disabled = state.busyId === plugin.id;
+        discoverBtn.addEventListener('click', () => discoverPlugin(plugin.id));
+        controls.append(discoverBtn);
+
+        const delBtn = el('button', 'button danger plugin-btn-sm', '删除');
+        delBtn.type = 'button';
+        delBtn.dataset.pluginRemove = plugin.id;
+        delBtn.disabled = state.busyId === plugin.id;
+        delBtn.addEventListener('click', () => removePlugin(plugin.id));
+        controls.append(delBtn);
+
+        row.append(info, controls);
+        list.append(row);
+      }
+      body.append(list);
+    }
+
+    host.replaceChildren(head, body);
+  }
+
+  // ---------- 一键只读导入本机配置弹窗（local-import） ----------
+  function ensureImportDialog() {
+    if (importDialog && importDialog.isConnected) return importDialog;
+    importDialog = el('dialog', 'new-session-dialog plugin-import-dialog');
+    importDialog.id = 'session-plugin-import-dialog';
+    importDialog.dataset.pluginState = 'local-import';
+    importDialog.setAttribute('aria-labelledby', 'plugin-import-title');
+    document.body.append(importDialog);
+    return importDialog;
+  }
+
+  function renderImportDialog() {
+    const dialog = ensureImportDialog();
+    const heading = el('div', 'dialog-heading');
+    const headingText = el('div');
+    const title = el('h2', '', '一键导入本机已有行业标准插件');
+    title.id = 'plugin-import-title';
+    headingText.append(
+      el('p', 'eyebrow', 'MCP LOCAL IMPORT'),
+      title,
+      el('p', 'subtle', '只读扫描本机 Codex / Claude Code / Antigravity 标准 MCP 配置，绝不改写原宿主文件；凭据按环境变量引用，不回显明文。'),
+    );
+    const closeX = el('button', 'icon-button', '×');
+    closeX.type = 'button';
+    closeX.setAttribute('aria-label', '关闭');
+    closeX.addEventListener('click', () => dialog.close());
+    heading.append(headingText, el('span', 'status good', '只读扫描 · 不改原配置'), closeX);
+
+    const body = el('div', 'plugin-import-body');
+    if (state.scanLoading) {
+      body.append(el('p', 'subtle', '正在只读扫描本机 Codex / Claude Code / Antigravity 配置…'));
+    } else if (state.scanError) {
+      body.append(el('div', 'dialog-error', state.scanError));
+    } else if (!state.scanCandidates.length) {
+      body.append(el('p', 'subtle', '未在本机 Codex / Claude Code / Antigravity 配置文件中发现可导入的标准 MCP 服务。'));
+    } else {
+      const list = el('div', 'plugin-import-list');
+      for (const candidate of state.scanCandidates) {
+        const selectable = !candidate.duplicate && !candidate.invalid;
+        const label = el('label', `plugin-import-row${selectable ? '' : ' disabled'}`);
+        label.dataset.candidateKey = candidate.candidateKey;
+        const left = el('div', 'plugin-import-left');
+        const checkbox = el('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = candidate.candidateKey;
+        checkbox.checked = selectable;
+        checkbox.disabled = !selectable;
+        checkbox.addEventListener('change', () => updateImportSubmitLabel());
+        const detail = el('div', 'plugin-import-detail');
+        const nameText = `${candidate.name}（来自 ${candidate.hostLabel} · ${candidate.hasPanel ? '带标准面板' : '仅工具'}）`;
+        detail.append(el('strong', '', nameText));
+        const notes = [candidate.transport.toUpperCase()];
+        const refNames = [
+          ...(candidate.envRefs || []),
+          ...Object.values(candidate.headerRefs || {}),
+        ];
+        if (refNames.length) notes.push(`凭据按环境变量引用：${refNames.join(', ')}`);
+        if (candidate.invalidReason) notes.push(`原因：${candidate.invalidReason}`);
+        detail.append(el('div', 'plugin-row-meta', notes.join(' · ')));
+        left.append(checkbox, detail);
+
+        const badge = candidate.invalid
+          ? el('span', 'status bad', '配置非法，已拒绝')
+          : candidate.duplicate
+            ? el('span', 'status', '已存在，自动跳过')
+            : el('span', 'status good', '可导入');
+        label.append(left, badge);
+        list.append(label);
+      }
+      body.append(list);
+    }
+
+    const actions = el('div', 'dialog-actions');
+    const rescanBtn = el('button', 'button secondary', '重新扫描');
+    rescanBtn.type = 'button';
+    rescanBtn.disabled = state.scanLoading;
+    rescanBtn.addEventListener('click', () => scanLocalCandidates());
+
+    const cancelBtn = el('button', 'button secondary', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', () => dialog.close());
+
+    const submitBtn = el('button', 'button primary', '导入选中的 0 个插件');
+    submitBtn.type = 'button';
+    submitBtn.id = 'plugin-import-submit';
+    submitBtn.addEventListener('click', () => importSelectedPlugins());
+
+    actions.append(rescanBtn, cancelBtn, submitBtn);
+    dialog.replaceChildren(heading, body, actions);
+    updateImportSubmitLabel();
+  }
+
+  function selectedImportKeys() {
+    if (!importDialog) return [];
+    return [...importDialog.querySelectorAll('input[type="checkbox"]:checked:not(:disabled)')].map(input => input.value);
+  }
+
+  function updateImportSubmitLabel() {
+    const submitBtn = importDialog?.querySelector('#plugin-import-submit');
+    if (!submitBtn) return;
+    const count = selectedImportKeys().length;
+    submitBtn.textContent = `导入选中的 ${count} 个插件`;
+    submitBtn.disabled = state.scanLoading || count === 0;
+  }
+
+  async function scanLocalCandidates() {
+    state.scanLoading = true;
+    state.scanError = '';
+    renderImportDialog();
+    try {
+      const data = await api('/api/session-plugins/scan-local');
+      state.scanCandidates = Array.isArray(data?.candidates) ? data.candidates : [];
+    } catch (error) {
+      state.scanError = `扫描失败：${error.message}`;
+    } finally {
+      state.scanLoading = false;
+      renderImportDialog();
+    }
+  }
+
+  async function openImportDialog() {
+    const dialog = ensureImportDialog();
+    if (!dialog.open) dialog.showModal();
+    await scanLocalCandidates();
+  }
+
+  async function importSelectedPlugins() {
+    const candidateKeys = selectedImportKeys();
+    if (!candidateKeys.length) return;
+    const submitBtn = importDialog?.querySelector('#plugin-import-submit');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const res = await api('/api/session-plugins/import-local', {
+        method: 'POST',
+        body: JSON.stringify({ candidateKeys }),
+      });
+      if (Array.isArray(res.plugins)) state.plugins = res.plugins;
+      const parts = [`已导入 ${res.imported?.length || 0} 个标准插件`];
+      if (res.skipped?.length) parts.push(`跳过重复 ${res.skipped.length} 个`);
+      if (res.rejected?.length) parts.push(`拒绝非法 ${res.rejected.length} 个`);
+      toast(parts.join(' · '));
+      importDialog?.close();
+      state.open = true;
+      state.mode = 'list';
+      syncTriggerButtons();
+      renderPane();
+    } catch (error) {
+      state.scanError = `导入失败：${error.message}`;
+      renderImportDialog();
+    }
+  }
+
+  // ---------- 手动添加插件弹窗 ----------
+  function ensureAddDialog() {
+    if (addDialog && addDialog.isConnected) return addDialog;
+    addDialog = el('dialog', 'new-session-dialog plugin-add-dialog');
+    addDialog.id = 'session-plugin-add-dialog';
+    addDialog.setAttribute('aria-labelledby', 'plugin-add-title');
+    document.body.append(addDialog);
+    return addDialog;
+  }
+
+  function openAddDialog() {
+    const dialog = ensureAddDialog();
+    const heading = el('div', 'dialog-heading');
+    const title = el('h2', '', '添加标准 MCP 插件');
+    title.id = 'plugin-add-title';
+    const headingText = el('div');
+    headingText.append(
+      el('p', 'eyebrow', 'ADD MCP PLUGIN'),
+      title,
+      el('p', 'subtle', '支持 stdio 本地进程与 Streamable HTTP；敏感凭据仅填环境变量名（引用），不保存明文。'),
+    );
+    const closeX = el('button', 'icon-button', '×');
+    closeX.type = 'button';
+    closeX.setAttribute('aria-label', '关闭');
+    closeX.addEventListener('click', () => dialog.close());
+    heading.append(headingText, closeX);
+
+    const form = el('form', 'plugin-add-form');
+    const makeField = (labelText, inputEl) => {
+      const wrap = el('label', 'form-field', labelText);
+      wrap.append(inputEl);
+      return wrap;
+    };
+    const nameInput = el('input'); nameInput.name = 'name'; nameInput.placeholder = '例如 设计画布'; nameInput.required = true;
+    const idInput = el('input'); idInput.name = 'id'; idInput.placeholder = '例如 design-canvas（可选）';
+    const transportSelect = el('select'); transportSelect.name = 'transport';
+    transportSelect.append(new Option('stdio（本机命令）', 'stdio'), new Option('http（Streamable HTTP）', 'http'));
+    const commandInput = el('input'); commandInput.name = 'command'; commandInput.placeholder = '例如 npx 或 /usr/local/bin/node';
+    const argsInput = el('input'); argsInput.name = 'args'; argsInput.placeholder = '参数，空格分隔（可选）';
+    const urlInput = el('input'); urlInput.name = 'url'; urlInput.placeholder = 'https://mcp.example.com/rpc';
+    const panelUriInput = el('input'); panelUriInput.name = 'panelUri'; panelUriInput.placeholder = 'ui://plugin-name/panel（可选，带 MCP Apps 面板时填写）';
+    const envRefsInput = el('input'); envRefsInput.name = 'envRefs'; envRefsInput.placeholder = '环境变量引用名，逗号分隔，如 FIGMA_TOKEN（可选）';
+
+    const cmdField = makeField('启动命令（stdio）', commandInput);
+    const argsField = makeField('启动参数（stdio）', argsInput);
+    const urlField = makeField('服务地址（http/https）', urlInput);
+    urlField.hidden = true;
+
+    transportSelect.addEventListener('change', () => {
+      const isHttp = transportSelect.value === 'http';
+      cmdField.hidden = isHttp;
+      argsField.hidden = isHttp;
+      urlField.hidden = !isHttp;
+      envRefsInput.placeholder = isHttp
+        ? '请求头凭据引用，如 GITHUB_TOKEN 或 X-Api-Key=API_KEY（可选）'
+        : '环境变量引用名，逗号分隔，如 FIGMA_TOKEN（可选）';
+    });
+
+    const errBox = el('div', 'dialog-error');
+    errBox.hidden = true;
+
+    const actions = el('div', 'dialog-actions');
+    const cancelBtn = el('button', 'button secondary', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', () => dialog.close());
+    const saveBtn = el('button', 'button primary', '保存插件');
+    saveBtn.type = 'submit';
+    actions.append(cancelBtn, saveBtn);
+
+    form.append(
+      makeField('插件名称', nameInput),
+      makeField('插件 ID', idInput),
+      makeField('传输方式', transportSelect),
+      cmdField,
+      argsField,
+      urlField,
+      makeField('MCP Apps 面板 URI（可选）', panelUriInput),
+      makeField('凭据环境变量引用（不保存明文）', envRefsInput),
+      errBox,
+      actions,
+    );
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      errBox.hidden = true;
+      saveBtn.disabled = true;
+      try {
+        const transport = transportSelect.value;
+        const refItems = envRefsInput.value.split(',').map(s => s.trim()).filter(Boolean);
+        let httpAuth = {};
+        if (transport === 'http' && refItems.length) {
+          const headerRefs = {};
+          const headerPrefixes = {};
+          for (const item of refItems) {
+            const eq = item.indexOf('=');
+            if (eq > 0) {
+              headerRefs[item.slice(0, eq).trim()] = item.slice(eq + 1).trim();
+            } else {
+              headerRefs.Authorization = item;
+              headerPrefixes.Authorization = 'Bearer ';
+            }
+          }
+          httpAuth = { headerRefs, ...(Object.keys(headerPrefixes).length ? { headerPrefixes } : {}) };
+        }
+        const payload = {
+          name: nameInput.value.trim(),
+          ...(idInput.value.trim() ? { id: idInput.value.trim() } : {}),
+          transport,
+          ...(transport === 'stdio'
+            ? { command: commandInput.value.trim(), args: argsInput.value.trim() ? argsInput.value.trim().split(/\s+/) : [], envRefs: refItems }
+            : { url: urlInput.value.trim(), ...httpAuth }),
+          ...(panelUriInput.value.trim() ? { panelUri: panelUriInput.value.trim(), hasPanel: true } : {}),
+        };
+        const res = await api('/api/session-plugins', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        state.plugins = [...state.plugins, res.plugin];
+        toast(`已添加插件「${res.plugin.name}」`);
+        dialog.close();
+        state.open = true;
+        state.mode = 'list';
+        syncTriggerButtons();
+        renderPane();
+      } catch (error) {
+        errBox.textContent = error.message;
+        errBox.hidden = false;
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    dialog.replaceChildren(heading, form);
+    if (!dialog.open) dialog.showModal();
+    nameInput.focus();
+  }
+
+  return {
+    load: loadPlugins,
+    attachComposerButton,
+    syncWorkspace() {
+      ensureHeaderEntry();
+      ensurePaneHost();
+      syncTriggerButtons();
+    },
+    openList,
+    openImportDialog,
+    openSandboxPanel,
+    togglePlugin,
+    retryPlugin,
+    closePane,
+  };
+}

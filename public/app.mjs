@@ -9,6 +9,7 @@ import { initDevices } from './device.mjs';
 import { mountUpdateCheck, handoffPrompt, pickConsoleProject, mountHubUpdateCheck, hubHandoffPrompt } from './update-check.mjs';
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
+import { initSessionPlugins } from './session-plugins.mjs';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {} };
 const $ = id => document.getElementById(id);
 // 非键控列表统一走稳定替换：容器内有选区/聚焦输入/指针按下时冻结本轮，
@@ -28,6 +29,7 @@ export async function api(path, options = {}) {
   if (!response.ok) {
     const error = new Error(data.error || `请求失败（${response.status}）`);
     error.status = response.status;
+    if (data.code) error.code = data.code;
     if (data.conflict) error.conflict = data.conflict; // 同项目同类型已有会话：界面据此给出继续/替换
     if (data.kind) { error.kind = data.kind; error.code = data.code; error.retryable = data.retryable === true; error.project = data.project || null; } // 新建项目：本地/远端分类与重试入口
     throw error;
@@ -275,12 +277,15 @@ function renderSessionsChrome(sessions) {
   if (archive) {
     workspaceNodes = renderArchivedSessions([archive], state.projects, state.sessionPlatforms, state.resumePlatformChoice);
   } else if (selected) {
-    workspaceNodes = [renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: state.artifactsPanel, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [] })];
+    const card = renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: state.artifactsPanel, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [] });
+    sessionPlugins.attachComposerButton(card, selected);
+    workspaceNodes = [card];
   } else {
     workspaceNodes = [el('div', 'workspace-empty', '从左侧选择一个会话，或输入首轮提示词新建会话。')];
   }
   replaceKeyedPreserving('session-workspace-body', workspaceNodes, 'ws', state.skipPinOnce ? `s:${state.skipPinOnce}` : null);
   if (selected && !archive) syncComposerStatusLine(selected);
+  sessionPlugins.syncWorkspace();
 }
 // design:composer-status-line —— 状态行只剩一行变化的小字（最近活动 + 已运行时长），无胶囊无圆点；空闲整行隐藏。
 // 卡片被输入草稿/排队编辑钉住时不重建，这里就地只改这一行文字，输入与编辑不受打扰。
@@ -304,6 +309,7 @@ let devices;
 function showView(name) {
   state.view = name;
   if (name === 'admin' && !admin.loaded()) admin.load();
+  if (name === 'sessions') sessionPlugins.load();
   document.querySelectorAll('.view').forEach(view => { view.hidden = view.id !== `view-${name}`; });
   if (name === 'devices' && devices) devices.onShow();
   // 回到某个视图时把可见聊天框停到最新消息（隐藏期间的刷新不碰滚动位置，见 render 里的 offsetHeight 守卫）
@@ -315,6 +321,33 @@ const dag = initDag({ api, notify: showNotice, showView, getProjects: () => stat
   // DAG 卡片的项目计数/用量行与串行链同源：直接复用总览本轮已拉取的数据，不另发请求
   getOverviewContext: () => (state.snapshot ? { rules: state.rules || [], snapshot: state.snapshot, projectUsage: state.projectUsage || [], usageLoadError: !!state.projectUsageFailed } : null) });
 const admin = initAdmin({ api, toast: showToast });
+function activeWorkspaceSession() {
+  if (state.archivedView) return null;
+  const scoped = state.projectFilter
+    ? (state.sessions || []).filter(session => matchesProject(session.project, state.projectFilter, state.projects))
+    : (state.sessions || []);
+  const tabList = scoped.filter(session => (session.kind || 'scheduling') === state.sessionTab);
+  return tabList.find(session => session.id === state.selectedSession) || tabList[0] || null;
+}
+const sessionPlugins = initSessionPlugins({
+  api,
+  toast: showToast,
+  notify: showActionError,
+  getSelectedSession: activeWorkspaceSession,
+  onPluginMessage: text => {
+    const selected = activeWorkspaceSession();
+    if (!selected) return false;
+    const input = liveFormInput('session-message', selected.id, 'message');
+    const prev = input ? input.value : (state.sessionDrafts[selected.id] || '');
+    const next = prev.trim() ? `${prev.trimEnd()}\n${text}` : text;
+    state.sessionDrafts[selected.id] = next;
+    if (input) {
+      input.value = next;
+      autoGrow(input);
+    }
+    return true;
+  },
+});
 // 管理后台分区切换：平台与模型 / 运行环境（运行环境由 render 随快照刷新，这里只切显隐）
 document.querySelectorAll('.admin-subnav a[data-admin-pane]').forEach(link => link.addEventListener('click', event => {
   event.preventDefault();
@@ -1078,4 +1111,5 @@ setInterval(() => {
   const inFlight = (state.sessions || []).some(session => session.turnStartedAt);
   if (inFlight || pollTick % 2 === 0) refresh();
 }, 1000);
+sessionPlugins.load();
 refresh();
