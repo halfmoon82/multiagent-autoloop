@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { originalPromptText, initialTaskTitle, summarizeLightTaskTitle, taskTitleSource } from '../src/session-title.mjs';
+import { originalPromptText, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from '../src/session-title.mjs';
 import { originalPromptText as webCopy, sessionTitle } from '../public/views.mjs';
 import { originalPromptText as appCopy, archiveSearchSummary as appSummary } from '../mobile/app/www/pages/sessions.mjs';
 import { archiveSearchSummary, SessionArchive } from '../src/session-archive.mjs';
@@ -19,6 +19,8 @@ test('创建标题从长说明提取实际任务，忽略铺垫、背景及后�
     ['现在手机收到的消息很难分辨。请帮我修复通知标题，然后运行测试。', '修复通知标题'],
     ['先阅读项目文档并分析现有实现，再新增设备离线提醒功能，最后汇报结果。', '新增设备离线提醒功能'],
     ['不要删除历史消息。请修复会话搜索结果重复的问题。', '修复会话搜索结果重复'],
+    ['最近线上经常超时而且日志特别多，能不能帮我排查数据库连接池泄漏的问题？', '排查数据库连接池泄漏'],
+    ['这几天切换控制台总是丢草稿，可以帮我接入插件隔离面板吗？', '接入插件隔离面板'],
     ['Please read the existing documentation first, then fix notification titles before running tests.', 'fix notification'],
   ];
   for (const [prompt, expected] of cases) {
@@ -32,6 +34,8 @@ test('创建标题从长说明提取实际任务，忽略铺垫、背景及后�
 test('升级与续跑包装只取原任务，凭据不进入占位标题', () => {
   const upgrade = '【由普通会话升级】请读摘要。\n\n【原会话最近转录】\n【主人】修复登录页面\n附带截图。\n【普通会话】好\n【主人】后续事项';
   assert.equal(originalPromptText(wrap('upgrade', upgrade)), '修复登录页面\n附带截图。');
+  const upgradeContinued = `【由普通会话升级】请读摘要。\n\n【原会话最近转录】\n【主人】${wrap('cont', '排查数据库连接池泄漏')}\n【普通会话】S1：18→建议设计会话`;
+  assert.equal(originalPromptText(`你是 /p 上的设计会话，负责收敛 PRD。\n\n【本次附加说明】\n${upgradeContinued}`), '排查数据库连接池泄漏');
   assert.equal(initialTaskTitle('修复 token=example-credential'), '修复 token=[已隐藏]');
   assert.equal(initialTaskTitle('ghp_examplecredential'), '会话');
   assert.doesNotMatch(taskTitleSource('{"refresh_token":"fixture secret"}'), /fixture|secret/);
@@ -53,6 +57,33 @@ cat
   assert.match(output, /--bare\n--print\n--model\nfixture-light\n--tools\n\n--strict-mcp-config\n--disable-slash-commands\n--no-session-persistence\n/u);
   assert.match(output, /继续修复登录/u);
   assert.doesNotMatch(output, /fixture-password|ignored-fixture-option/u);
+
+  const missingRulesRoot = mkdtempSync(path.join(tmpdir(), 'title-no-rules-'));
+  t.after(() => rmSync(missingRulesRoot, { recursive: true, force: true }));
+  writeFileSync(path.join(missingRulesRoot, 'platform-models.json'), JSON.stringify({ enabled: true, platforms: { local: { light: 'fixture-light' } } }));
+  assert.equal(await summarizeLightTaskTitle(missingRulesRoot, '继续修复登录'), null);
+
+  const launcherDir = path.join(root, 'billing-launchers');
+  const launcher = path.join(launcherDir, 'wrapped-claude.mjs');
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: { local: { use: 'claude', program: launcher } } }));
+  await import('node:fs').then(({ mkdirSync }) => mkdirSync(launcherDir, { recursive: true }));
+  writeFileSync(`${launcher}.json`, JSON.stringify({ platform: 'local', program }));
+  writeFileSync(launcher, '#!/bin/sh\nexit 99\n', { mode: 0o700 });
+  const unwrapped = await summarizeLightTaskTitle(root, '修复通知截断');
+  assert.match(unwrapped, /修复通知截断/u);
+});
+
+test('semanticTaskTitle 规范化格式与 8–24 字长度，且拒绝含凭据或过短文本', () => {
+  assert.equal(semanticTaskTitle('标题：「修复切换标签页后登录失效。」\n补充解释'), '修复切换标签页后登录失效');
+  assert.equal(semanticTaskTitle('**"接入 MCP 插件面板与隔离沙箱"**'), '接入 MCP 插件面板与隔离沙箱');
+  const normalizedEn = semanticTaskTitle('Fix login session invalidation when switching browser tabs');
+  assert.ok(normalizedEn && normalizedEn.length >= 8 && normalizedEn.length <= 24, normalizedEn);
+  assert.equal(normalizedEn, 'Fix login session');
+  const normalizedZh = semanticTaskTitle('修复切换标签页后用户登录会话意外失效并退回首页的问题');
+  assert.ok(normalizedZh && Array.from(normalizedZh).length >= 8 && Array.from(normalizedZh).length <= 24, normalizedZh);
+  assert.equal(semanticTaskTitle('修复切换标签页后用户登录会话意外失效 token=fixture-secret'), null);
+  assert.equal(semanticTaskTitle('修复切换标签页后登录失效\napi_key=fixture-secret'), null);
+  assert.equal(semanticTaskTitle('短标题'), null);
 });
 
 test('续跑包装被剥掉，三份实现口径一致', () => {

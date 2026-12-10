@@ -8,6 +8,7 @@ import { SchedulingSessionManager, SchedulingSessionError } from '../src/schedul
 import { HubSchedulingSessionAdapter, HUB_SCHEDULING_AGENT_LABEL } from '../src/hub-scheduling-session.mjs';
 
 import { fixtureProject } from './session-project-fixture.mjs';
+import { fakeAcp } from './fake-acp.mjs';
 
 function jsonLine(value) {
   return `${JSON.stringify(value)}\n`;
@@ -121,22 +122,92 @@ test('首轮宿主标题优先，拒绝外来会话和后续改名', async t => 
   await manager.close(id);
 });
 
-for (const [name, summarizeTitle] of [
-  ['超时', () => new Promise(() => {})],
-  ['失败', async () => { throw new Error('fixture failure containing a secret'); }],
-  ['凭据', async () => 'token=fixture-secret-value'],
+for (const [name, summarizeTitle, expectedReason] of [
+  ['超时', () => new Promise(() => {}), '超时'],
+  ['失败', async () => { throw new Error('fixture failure containing a secret'); }, '失败'],
+  ['频限', async () => { throw new Error('HTTP 429 rate_limit token=fixture-secret-value'); }, '频限'],
+  ['返回空', async () => '   \n  ', '返回空'],
+  ['凭据', async () => '修复通知权限 token=fixture-secret-value', '疑似凭据'],
 ]) {
-  test(`首轮摘要${name}时锁定本地标题，会话照常运行`, async t => {
+  test(`首轮摘要${name}时记录脱敏诊断并锁定本地标题，会话照常运行`, async t => {
     const root = mkdtempSync(path.join(tmpdir(), 'session-title-fallback-'));
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
     const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false,
       spawnFn: () => fakeAdapter().process, summarizeTitle, titleTimeoutMs: 35 });
-    t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+    t.after(() => { console.warn = originalWarn; manager.dispose(); rmSync(root, { recursive: true, force: true }); });
     const { id, title } = await manager.start({ kind: 'normal', project: fixtureProject('semantic/fallback'), prompt: '修复通知权限' });
     await waitFor(() => manager.list()[0]?.status === 'idle' && manager.list()[0]?.taskTitleLocked);
     assert.equal((await manager.archive.read(id)).taskTitle, title);
+    const joined = warnings.join('\n');
+    assert.match(joined, new RegExp(`\\[session-title\\].*摘要${expectedReason}`));
+    assert.doesNotMatch(joined, /fixture-secret-value|containing a secret/);
     await manager.close(id);
   });
 }
+
+test('普通会话升设计会话：首轮摘要未完成时由新设计会话剥包装锁定语义标题，已锁定时直接沿用', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-upgrade-title-'));
+  const suggest = '需要拆多节点推进。\nS1：18→建议设计会话（跨多模块）';
+  const replyChunk = text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+  const pendingFirst = Promise.withResolvers();
+  const calls = [];
+  const fakes = [
+    fakeAcp({ updates: [replyChunk(suggest)] }),
+    fakeAcp({ updates: [replyChunk('先对齐 PRD。')] }),
+    fakeAcp({ updates: [replyChunk(suggest)] }),
+    fakeAcp({ updates: [replyChunk('继续设计。')] }),
+  ];
+  const manager = new SchedulingSessionManager({
+    archiveRoot: root,
+    hubScheduling: false,
+    adapterPath: '/fixed/acp.js',
+    userCodexHome: mkdtempSync(path.join(root, 'codex-')),
+    spawnFn: () => fakes.shift().child,
+    summarizeTitle: async text => {
+      calls.push(text);
+      if (calls.length === 1) return pendingFirst.promise;
+      return '构建多控制台桌面端与插件面板';
+    },
+  });
+  t.after(() => { pendingFirst.resolve(null); manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+
+  const projectA = fixtureProject('semantic/upgrade-pending');
+  const normalA = await manager.start({
+    kind: 'normal',
+    project: projectA,
+    prompt: '最近几个窗口来回切换老是丢草稿，我想做一套支持多控制台标签页和标准插件隔离面板的桌面方案\napi_key=fixture-secret-value',
+  });
+  await waitFor(() => manager.list().find(s => s.id === normalA.id)?.upgrade?.status === 'pending'
+    && manager.list().find(s => s.id === normalA.id)?.status === 'idle');
+  const upgradedA = await manager.upgradeSession(normalA.id, 'design');
+  await waitFor(() => {
+    const live = manager.list().find(s => s.id === upgradedA.session.id);
+    return live?.status === 'idle' && live?.taskTitleLocked && live?.title === '构建多控制台桌面端与插件面板';
+  });
+  assert.doesNotMatch(calls[1], /【由普通会话升级】|fixture-secret-value/);
+  assert.equal((await manager.archive.read(upgradedA.session.id)).taskTitle, '构建多控制台桌面端与插件面板');
+  await manager.close(upgradedA.session.id);
+
+  const projectB = fixtureProject('semantic/upgrade-locked');
+  const normalB = await manager.start({
+    kind: 'normal',
+    project: projectB,
+    prompt: '请帮我把桌面端多标签保活与菜单栏通知设计清楚',
+  });
+  await waitFor(() => {
+    const live = manager.list().find(s => s.id === normalB.id);
+    return live?.upgrade?.status === 'pending' && live?.status === 'idle' && live?.taskTitleLocked;
+  });
+  const countBeforeUpgrade = calls.length;
+  const upgradedB = await manager.upgradeSession(normalB.id, 'design');
+  assert.equal(upgradedB.session.title, '构建多控制台桌面端与插件面板');
+  assert.equal(upgradedB.session.taskTitleLocked, true);
+  await waitFor(() => manager.list().find(s => s.id === upgradedB.session.id)?.status === 'idle');
+  assert.equal(calls.length, countBeforeUpgrade);
+  await manager.close(upgradedB.session.id);
+});
 
 for (const use of ['codex', 'claude', 'acp']) {
   test(`直接 ${use} 会话也在进程启动前冻结计费方式`, async t => {

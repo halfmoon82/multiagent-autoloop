@@ -37,7 +37,7 @@ const ATTACHMENT_TEXT_LIMIT = 12000;
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete, ensureCloseoutMission } from './session-closeout.mjs';
-import { archivedTaskTitleText, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from './session-title.mjs';
+import { archivedTaskTitleText, diagnoseTaskTitleResult, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -585,7 +585,7 @@ export class SchedulingSessionManager {
         continuedFrom: item.continuedFrom || null,
         prompt: item.prompt || '',
         taskTitle: archivedTaskTitle(item),
-        taskTitleLocked: true,
+        taskTitleLocked: item.taskTitleLocked !== false,
         queue: [],
         interruptRequested: false,
         stopReason: item.endStatus === 'interrupted' ? 'interrupted' : null,
@@ -698,13 +698,14 @@ export class SchedulingSessionManager {
     const sessionCwd = this.#projectCwd(projectId);
     const titleInput = prompt;
     let taskTitle = initialTaskTitle(titleInput);
+    let inheritedTitleLocked = false;
     if (continuedFrom) {
       if (!this.archive) throw new SchedulingSessionError('会话存档不可用', { status: 503 });
       const prior = await this.archive.read(continuedFrom);
       if (this.#archivedWorkspace(prior) !== sessionCwd) throw new SchedulingSessionError('项目绑定不一致：续聊项目与原会话不同', { status: 409 });
-      const live = this.sessions.get(continuedFrom);
-      if (live) this.#lockTaskTitle(live);
-      taskTitle = archivedTaskTitle(live || prior);
+      const origin = this.sessions.get(continuedFrom) || prior;
+      inheritedTitleLocked = Boolean(origin.taskTitleLocked);
+      taskTitle = archivedTaskTitle(origin);
     }
     if (workerParent) {
       const parent = this.sessions.get(workerParent) || this.#startingHubParent(workerParent);
@@ -764,7 +765,7 @@ export class SchedulingSessionManager {
       }
       const startup = { fingerprint };
       this.startingHubSessions.set(sessionCwd, startup);
-      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, guide: base, continuedFrom, taskTitle, titleInput, startup });
+      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, guide: base, continuedFrom, taskTitle, taskTitleLocked: inheritedTitleLocked, titleInput, startup });
       try { return await startup.promise; }
       finally { this.startingHubSessions.delete(sessionCwd); }
     }
@@ -844,7 +845,7 @@ export class SchedulingSessionManager {
       writableDir: this.writableDir,
       continuedFrom,
       taskTitle,
-      taskTitleLocked: Boolean(continuedFrom || workerLaunch),
+      taskTitleLocked: Boolean(inheritedTitleLocked || workerLaunch),
       planApproved: sessionKind === 'design' && planApproved === true,
       prompt: text,
       queue: [],
@@ -1093,7 +1094,7 @@ export class SchedulingSessionManager {
     };
   }
 
-  async #startHubSession({ projectId, sessionCwd, text: rawText, guide = '', continuedFrom, taskTitle, titleInput, startup }) {
+  async #startHubSession({ projectId, sessionCwd, text: rawText, guide = '', continuedFrom, taskTitle, taskTitleLocked = Boolean(continuedFrom), titleInput, startup }) {
     const file = this.runtimeRoot ? path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(projectId).digest('hex')}.json`) : null;
     let id = randomUUID();
     if (file) {
@@ -1136,7 +1137,7 @@ export class SchedulingSessionManager {
       writableDir: null,
       continuedFrom,
       taskTitle,
-      taskTitleLocked: Boolean(continuedFrom),
+      taskTitleLocked: Boolean(taskTitleLocked),
       planApproved: false,
       prompt: text,
       queue: [],
@@ -2050,6 +2051,10 @@ ${manifest}`;
     if (!source) return;
     record.taskTitle = initialTaskTitle(input);
     record.titleFromHost = !record.hub;
+    if (!record.titleFromHost && !this.summarizeTitle) {
+      this.#lockTaskTitle(record);
+      return;
+    }
     const controller = new AbortController();
     const finish = (title, reason) => {
       if (controller.signal.aborted || this.sessions.get(record.id) !== record) return;
@@ -2072,10 +2077,10 @@ ${manifest}`;
     Promise.resolve().then(() => {
       controller.signal.throwIfAborted();
       return this.summarizeTitle(source, { signal: controller.signal });
-    }).then(value => {
-      const title = semanticTaskTitle(value);
-      saveResult({ title, reason: title || value == null ? '' : '结果无效' });
-    }, () => saveResult({ reason: '失败' }));
+    }).then(
+      value => saveResult(diagnoseTaskTitleResult({ value })),
+      error => saveResult(diagnoseTaskTitleResult({ error })),
+    );
   }
 
   #lockTaskTitle(record, title = record.taskTitle) {
