@@ -518,6 +518,48 @@ test('调度续接在模型轮换后仍续接原会话（卡 323 / run-35241）'
   } finally { f.manager.dispose(); }
 });
 
+test('调度续接：只有启动器指纹漂移时仍续接原会话（2026-12-10 v2.0.0 升级，run-36687）', async () => {
+  // 本机升级把 codex 启动器换成计费启动器后，续接档案的 binding 只有第 4 段（启动器指纹）变化，
+  // 工作区/命令/模型完全相同。按整段严格比对会拒绝续接，把全部在跑的调度会话打断一轮。
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const rulesFile = path.join(f.root, 'rules.json');
+  const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  rules.agents.buddy.command = [process.execPath, '--acp'];
+  rules.agents.buddy.model = 'fixture-model';
+  rules.agents.bridge = { use: 'console-acp', access: 'edit', command: ['console-session', 'buddy'], model: 'fixture-model' };
+  writeFileSync(rulesFile, JSON.stringify(rules));
+  const contextFile = path.join(f.root, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project: f.root, text: '检查' }) }] }));
+  const output = [];
+  try {
+    await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model', contextFile }, { ...f.client, emit: value => output.push(value) });
+    const session = output.at(-1).session;
+    const file = path.join(f.root, 'console-worker-continuations', `${session}.json`);
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    const binding = JSON.parse(saved.binding);
+    binding[3] = 'f'.repeat(64);
+    saved.binding = JSON.stringify(binding);
+    writeFileSync(file, JSON.stringify(saved));
+    await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model', contextFile, resume: session, prompt: '继续' }, f.client);
+    assert.ok(f.fakes[1].requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session'), '启动器换代后必须续上原线程');
+    assert.ok(!f.fakes[1].requests.some(item => item.method === 'session/new'));
+  } finally { f.manager.dispose(); }
+});
+
+test('调度续接没有已完成档案时不预发 started（上层才能改开新会话重试，run-35839）', async () => {
+  // 超时轮没有 continuation：resume 必被拒。此时若先报 started，上层会以为已在原会话继续，
+  // 「新开会话」的兜底失效，同一件事每次重试都在 1 秒内失败。
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const contextFile = path.join(f.root, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project: f.root, text: '检查' }) }] }));
+  const output = [];
+  try {
+    await assert.rejects(runConsoleWorker({ ...f.turn, contextFile, resume: randomUUID(), prompt: '继续' },
+      { ...f.client, emit: value => output.push(value) }), /requires a completed matching worker request/);
+    assert.ok(!output.some(value => value.started === true), '调度轮续接失败不得报 started');
+  } finally { f.manager.dispose(); }
+});
+
 test('模型轮换后定时复查轮同样接回原会话（timer.due，卡 323 / run-35241 实况路径）', async () => {
   const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
   const rulesFile = path.join(f.root, 'rules.json');
