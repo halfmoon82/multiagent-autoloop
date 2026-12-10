@@ -1,0 +1,167 @@
+{
+ "plan_id": "2026-12-11-rich-notify-integration-fixes",
+ "title": "整合审阅阻断修复：长文通知、Mac 客户端、源码体检与会话标题（5 项 P1、2 项 P2）",
+ "status": "confirmed",
+ "confirmed_on": "2026-12-11",
+ "decisionRef": "card:160 主人确认「同意，新建修复计划并重走整合审阅」（2026-12-10）",
+ "parentPlan": "2026-12-10-macos-plugin-rich-notify-challenge",
+ "documents": {
+  "prd": "docs/2026-12-10-macos-plugin-notify-prd.md",
+  "spec": "docs/2026-12-10-macos-plugin-notify-spec.md",
+  "issues": "docs/2026-12-10-macos-plugin-notify-issues.md"
+ },
+ "design": {
+  "manifestPath": "docs/design/2026-12-10-macos-plugin-notify/design-manifest.json",
+  "approvalPath": "docs/design/2026-12-10-macos-plugin-notify/design-approval.json"
+ },
+ "optionalHighRiskActions": [],
+ "nodes": [
+  {
+   "id": "fix-title-oauth-and-gates",
+   "title": "修复会话标题 OAuth 与测试入口漏接（P1-1、P2-2）",
+   "depends_on": [],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "整合审阅报告（DAG dagrun-mxhje9r3-c1c0c7f9 的 integration-review 节点 waiting.reason，基线 0d850e3，PR #844–#849）：src/session-title.mjs 向 claude 传入 --bare，该标志禁用 OAuth/Keychain，标准 claude login 环境语义标题恒失败；desktop/package.json 漏接 dmg-build.test.mjs，根 package.json 的 test:browser 漏接 browser-session-plugins.spec.mjs 与 browser-challenge-audit.spec.mjs。",
+    "output": "移除 --bare 并改用不禁用登录态的等价无工具只读参数；把三项漏接测试接入对应脚本。",
+    "error_behavior": "摘要失败仍回退本地 16 字标题且不阻塞首轮；不得读取或打印凭据。",
+    "acceptance_example": "session-title 回归测试断言 spawn 参数不含 --bare；npm test 与 npm run test:browser 实际执行新接入的三个文件。",
+    "files": [
+     "src/session-title.mjs",
+     "test/session-title.test.mjs",
+     "package.json",
+     "desktop/package.json"
+    ]
+   }
+  },
+  {
+   "id": "fix-device-token-revoke",
+   "title": "修复 Mac 解绑后服务端令牌仍有效（P1-3）",
+   "depends_on": [
+    "fix-title-oauth-and-gates"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "整合审阅报告（DAG dagrun-mxhje9r3-c1c0c7f9 的 integration-review 节点 waiting.reason，基线 0d850e3，PR #844–#849）：desktop/src/binding-store.mjs 解绑只调 DELETE /api/mobile/push-token（仅删 device.push），src/server.mjs 无设备自撤销路由，解绑后原设备令牌服务端仍有效。",
+    "output": "新增仅限本设备令牌自撤销的服务端路由（沿用 Host/Origin、自定义头、JSON、路由允许列表校验），解绑流程先撤销服务端令牌再清本地绑定。",
+    "error_behavior": "撤销失败时本地绑定保留并提示重试，不得宣称已解绑；不得影响其他设备令牌。",
+    "acceptance_example": "新增测试：解绑后原令牌访问受保护路由返回 401；撤销失败路径保留绑定；他设备令牌不受影响。",
+    "files": [
+     "desktop/src/binding-store.mjs",
+     "src/server.mjs",
+     "desktop/test/desktop-tabs-binding.test.mjs",
+     "test/device-token-self-revoke.test.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "mac-binding-and-dmg"
+     ]
+    }
+   }
+  },
+  {
+   "id": "fix-notify-click-routing",
+   "title": "修复通知点击路由丢非激活类型与冷开标签（P1-2）",
+   "depends_on": [
+    "fix-device-token-revoke"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "contract": {
+    "input": "整合审阅报告（DAG dagrun-mxhje9r3-c1c0c7f9 的 integration-review 节点 waiting.reason，基线 0d850e3，PR #844–#849）：desktop/src/main.mjs、public/notify-banner.mjs 与 public/app.mjs 在目标会话属非激活类型（normal/design vs 初始 scheduling）及关闭标签后点击通知冷开重连时，无法定位目标会话或卡片。",
+    "output": "点击通知按载荷中的会话类型与卡片 ID 切到对应类型再定位；标签已关闭时重新打开该控制台标签并在加载完成后定位。",
+    "error_behavior": "目标已不存在时落到总览并提示，不得白屏或静默无反应。",
+    "acceptance_example": "新增测试：非激活类型与冷开标签两类点击均定位到目标；目标缺失走降级提示。",
+    "files": [
+     "desktop/src/main.mjs",
+     "public/notify-banner.mjs",
+     "public/app.mjs",
+     "test/notifier.test.mjs",
+     "desktop/test/desktop-tabs-binding.test.mjs",
+     "test/browser-notify-routing.spec.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "rich-notifications",
+      "mac-console-tabs"
+     ]
+    }
+   }
+  },
+  {
+   "id": "fix-source-audit-notify-and-approve",
+   "title": "修复源码体检确认卡零通知、角标清零与批准建 DAG 失败（P1-4、P1-5、P2-1）",
+   "depends_on": [
+    "fix-notify-click-routing"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "heavy",
+   "contract": {
+    "input": "整合审阅报告（DAG dagrun-mxhje9r3-c1c0c7f9 的 integration-review 节点 waiting.reason，基线 0d850e3，PR #844–#849）：后台源码体检确认卡零手机/Mac 通知（scripts/opt-chain-sweep.mjs 与 src/server.mjs 未接线 postCard，CardNotifier 与 desktop/src/main.mjs 未消费 source-audits），Android 端 core.mjs 设置角标后被 notify.mjs 覆写回 0；批准并建 DAG 在尾斜杠目录重叠（含默认 src/）或涉及 UI 文件时真实 createDagService 必报 400（单测只用了假 createDag）；createDagBounded 返回 202（慢速镜像同步）被误标 approved 且 dagRunId=null 并锁死重试。",
+    "output": "确认卡创建即走 postCard 并被 CardNotifier、Mac 端消费；角标由统一来源计算不被覆写；批准路径对目录范围归一化并正确携带 UI 节点设计合同或明确拒绝并提示；202 视为待定，保留可重试且不标 approved。",
+    "error_behavior": "建 DAG 失败或待定时确认卡保持待批准并给出可读原因，不丢卡、不重复建 DAG（按幂等键）。",
+    "acceptance_example": "新增测试用真实 createDagService：尾斜杠与 UI 文件两类批准成功或给出明确可读拒绝；202 路径不标 approved 且可重试；确认卡产生一次通知；角标计数不被覆写为 0。",
+    "files": [
+     "src/opt-chain.mjs",
+     "src/opt-chain-sweep.mjs",
+     "scripts/opt-chain-sweep.mjs",
+     "src/server.mjs",
+     "src/notifier.mjs",
+     "desktop/src/main.mjs",
+     "mobile/app/www/pages/core.mjs",
+     "mobile/app/www/pages/notify.mjs",
+     "test/opt-chain-split.test.mjs",
+     "test/opt-chain-wiring.test.mjs",
+     "test/browser-challenge-audit.spec.mjs"
+    ],
+    "design": {
+     "surfaceIds": [
+      "project-source-audit",
+      "design-challenge-button",
+      "session-plugin-panel"
+     ]
+    }
+   }
+  },
+  {
+   "id": "integration-review",
+   "title": "整合复审：核对 7 项 P1/P2 修复并重跑全量验证",
+   "depends_on": [
+    "fix-title-oauth-and-gates",
+    "fix-device-token-revoke",
+    "fix-notify-click-routing",
+    "fix-source-audit-notify-and-approve"
+   ],
+   "integration_after": [],
+   "parallel_group": null,
+   "status": "planned",
+   "complexity": "standard",
+   "integration_review": true,
+   "read_only": true,
+   "contract": {
+    "input": "4 个修复节点已合入 main；上一轮整合审阅 5 项 P1 与 2 项 P2 清单。",
+    "output": "只读复审：逐项核对 P1-1…P2-2 已修复；运行 npm test、npm run test:browser 与桌面端测试；更新 docs/2026-12-10-macos-plugin-notify-acceptance.md 并保留 Apple Silicon 真机验收清单。",
+    "error_behavior": "发现 P0–P2 阻断收口并退回对应节点；未做真机实测的项如实标明待真机验收，绝不以 mock 冒充真机结果；不部署、不改真实规则。",
+    "acceptance_example": "7 项阻断清零，全量测试全绿，独立 Review P0–P2 清零。",
+    "files": [
+     "docs/2026-12-10-macos-plugin-notify-acceptance.md"
+    ]
+   }
+  }
+ ],
+ "github": {
+  "epic": 832,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/832"
+ },
+ "revision": 1
+}
