@@ -13,6 +13,7 @@ import {
   SEARCH_SCOPE_TEXT, archiveSearchSummary, highlightParts, searchSessionList,
 } from '../mobile/app/www/pages/sessions.mjs';
 import { createConsoleServer } from '../src/server.mjs';
+import { mobileArchiveSummaries } from '../mobile/src/features/sessions/projections.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
@@ -102,6 +103,20 @@ test('归档摘要口径与服务端 archiveSearchSummary 一致', async () => {
   for (const sample of samples) assert.deepEqual(archiveSearchSummary(sample), server(sample));
 });
 
+test('App 归档列表显示语义标题，搜索该标题和首轮原文都能命中', async () => {
+  const { archiveSearchSummary: server } = await import('../src/session-archive.mjs');
+  const taskTitle = '修复切换标签页后登录失效';
+  const prompt = '升级后切换页面时用户会被踢掉';
+  const raw = { id: ID(3), kind: 'normal', prompt, taskTitle, taskTitleLocked: true,
+    messages: [{ role: 'user', text: prompt }, { role: 'agent', text: '收到，开始排查。' }] };
+  const projected = mobileArchiveSummaries([raw]);
+  assert.deepEqual(archiveSearchSummary(raw), server(raw));
+  assert.equal(projected[0].title, taskTitle);
+  const options = { archives: projected, rawArchives: [raw] };
+  assert.deepEqual(searchSessionList({ ...options, query: taskTitle }).archived[0]?.sources, ['标题']);
+  assert.deepEqual(searchSessionList({ ...options, query: '被踢掉' }).archived[0]?.sources, ['首轮提示词']);
+});
+
 test('高亮切片：命中段与普通段，大小写不敏感，无关键词整段普通', () => {
   assert.deepEqual(highlightParts('防回退机制与回退', '回退'), [
     { text: '防', hit: false }, { text: '回退', hit: true }, { text: '机制与', hit: false }, { text: '回退', hit: true },
@@ -174,7 +189,7 @@ test('浏览器：分组/条数/命中来源/高亮 → 空结果 → 点归档�
     { id: 'sess-b', kind: 'normal', status: 'idle', project: '/work/other', prompt: '无关会话', messages: [], updatedAt: '2026-11-29T01:00:00Z' },
   ];
   const archivesPayload = [
-    { id: ID(1), kind: 'design', project: '/work/auto调度', prompt: 'fix11 移除入口', endStatus: 'closed', closedAt: '2026-11-27T01:00:00Z', messages: [{ role: 'user', text: 'fix11 移除入口' }, { role: 'agent', text: '主人决定移除，防止范围回退与误授权' }] },
+    { id: ID(1), kind: 'design', project: '/work/auto调度', prompt: 'fix11 移除入口', taskTitle: '清理过时的确认操作', endStatus: 'closed', closedAt: '2026-11-27T01:00:00Z', messages: [{ role: 'user', text: 'fix11 移除入口' }, { role: 'agent', text: '主人决定移除，防止范围回退与误授权' }] },
     { id: ID(2), kind: 'scheduling', project: '/work/auto调度', prompt: 'fix9 落盘去掉按钮', endStatus: 'closed', closedAt: '2026-11-26T01:00:00Z', messages: [] },
   ];
   const { page, pageErrors } = await open(t, { sessions, archivesPayload });
@@ -193,6 +208,12 @@ test('浏览器：分组/条数/命中来源/高亮 → 空结果 → 点归档�
   assert.ok(activeHit.marks.length >= 1);
   assert.match(archivedHit.source, /命中：归档摘要/);
   assert.ok(archivedHit.marks.includes('回退'), '归档摘要片段里的关键词高亮');
+
+  await type(page, '清理过时的确认操作');
+  result = await snapshotResults(page);
+  assert.deepEqual(result.hits.map(hit => hit.id), [ID(1)]);
+  assert.match(result.hits[0].source, /命中：标题/);
+  assert.ok(result.hits[0].marks.includes('清理过时的确认操作'));
 
   // 摘要缺失的归档：按标题命中并标注降级
   await type(page, 'fix9');
