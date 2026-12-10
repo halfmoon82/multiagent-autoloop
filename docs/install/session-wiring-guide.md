@@ -10,7 +10,8 @@
 | --- | --- | --- |
 | 运行目录与 Hub 地址 | 已运行进程、既有 `config.json` | 沿用，不复制密钥，不把 Hub 当控制台 |
 | 项目路径 | `/api/projects` 发现列表、用户选定项目 | 历史扫描项目与新建项目同一契约；失效即报工程错误，不回退安装包目录 |
-| 原生 CLI、provider 与 argv | `rules.json.agents` 和用户已有 CLI 配置 | 保留 program/command/provider；不擅自安装另一平台 |
+| 原生 CLI、provider 与 argv | `rules.json.agents` 和用户已有 CLI 配置 | 保留原 CLI 与参数；计费启动器包装原执行程序 |
+| 平台计费方式 | `platform-models.json` 中的 `billingByPlatform` | 沿用已保存的套餐或按量计费设置 |
 | 主备、模型、三档、会话平台 | `platform-models.json` 与 `detour-policy.json` | 复用现有选择；不靠名称猜模型，不改为单平台 |
 | 事件来源与 worker | 上游 init 生成的 `config.json`、`rules.json` | 复用来源与 worker，不重新生成凭据 |
 | 并发容量 | `config.json.worker.capacity` | 缺省持久化 4；已有显式有效正整数保持原值 |
@@ -29,7 +30,9 @@ export CONSOLE_URL="http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT"
 node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-dir "$CONSOLE_DIR" --console-url "$CONSOLE_URL" --dry-run
 ```
 
-默认自动发现 `projectRoots`、`projectsRoot` 和已有规则指向的 Git 项目。只为诊断特定项目时可追加 `--project "<已验证项目绝对路径>"`；此参数限定本次项目清单，不能代替全项目升级。预览输出 JSON 的 `changed`、`projects`、`capacity`；`recoveryRequired: true` 表示先恢复未完成迁移。预览零写入，不生成锁、插件、备份或模型调用记录。
+默认自动发现 `projectRoots`、`projectsRoot` 和已有规则指向的 Git 项目。只为诊断特定项目时可追加 `--project "<已验证项目绝对路径>"`；此参数限定本次项目清单，不能代替全项目升级。预览输出 JSON 的 `changed`、`projects`、`capacity` 和 `billingLaunchers`；`recoveryRequired: true` 表示先恢复未完成迁移。预览全程零写入。
+
+`billingLaunchers.install` 列出待补装的平台。`billingLaunchers.skipped` 列出找不到可执行文件的执行者（`executable-not-found`）或 Windows 上跳过的平台（`unsupported-platform`）。修复 CLI 路径或安装后可再次预览。尚未设置计费方式的平台需在「平台与模型」选择并保存。
 
 应用前按 [维护 runbook](skills/configuring-runtime/runtime-lifecycle.md) 核验控制台与内核的监听 PID/cwd，完成私有备份和两源空闲检查；然后在已授权的维护窗口停止本安装的控制台、Hub 及 worker/自启监管。**不是只看到当前空闲就在线改配置**。保留暂停状态，停止方式从本机既有 launchd/systemd 单元取值，不猜服务名。确认无旧 worker 能继续接单后执行：
 
@@ -38,6 +41,8 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 ```
 
 仍有活动频限绕行时预览和应用均拒绝，保持现有规则与绕行记录；按原冷却/核实流程恢复后再迁移，不为升级强行撤销绕行。程序在状态锁内检查上游规则草稿，保全原字节/模式并依次更新 `rules.json`、缺省容量、`detour-policy.json`、`plugins/console-acp/agent.ts`、`plugins/hub-acp/agent.ts` 与首次缺失的 `platform-models.json`；不把多个 rename 说成单次原子事务。成功返回 `restartRequired: true` 时恢复原服务启动方式，让新插件和容量生效。成功重入应 `changed: false`，不重复生成规则或备份。刷新服务后核对监听来源，运行本教程 §6 doctor，再做 §3–5 的真实验证。
+
+应用会为已有计费设置、能找到 CLI 的原生 Codex / Claude 补装启动器，并更新规则中的执行程序。已有计费方式保持原值。回滚规则后，无引用的启动器文件留在运行目录中，重试时可复用。
 
 如果中断留下 `.session-wiring-transaction.json` 或维护标记，保持服务停止，先恢复原文件：
 
