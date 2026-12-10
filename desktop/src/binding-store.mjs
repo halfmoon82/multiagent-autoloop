@@ -286,18 +286,27 @@ export function createBindingStore({
 
     isBound(consoleId) {
       const entry = findEntry(consoleId);
-      return Boolean(entry && vault.has(entry.id) && vault.get(entry.id));
+      if (!entry || !vault.has(entry.id)) return false;
+      try {
+        return Boolean(vault.get(entry.id));
+      } catch {
+        return false;
+      }
     },
 
     hasAnyBinding() {
-      return state.consoles.some(entry => vault.has(entry.id));
+      return state.consoles.some(entry => this.isBound(entry.id));
     },
 
     // 仅限主进程使用：返回指定控制台的设备令牌，绝不透传给渲染层或跨控制台共享。
     getDeviceToken(consoleId) {
       const entry = findEntry(consoleId);
       if (!entry) return null;
-      return vault.get(entry.id);
+      try {
+        return vault.get(entry.id);
+      } catch {
+        return null;
+      }
     },
 
     getSettings() {
@@ -439,7 +448,8 @@ export function createBindingStore({
     async unbindConsole(consoleId) {
       const entry = findEntry(consoleId);
       if (!entry) return { removed: false, id: consoleId, origin: null, partition: null };
-      const token = vault.get(entry.id);
+      let token = null;
+      try { token = vault.get(entry.id); } catch { token = null; }
       const partition = partitionForConsole(entry.id);
 
       state.consoles = state.consoles.filter(item => item.id !== entry.id);

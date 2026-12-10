@@ -101,16 +101,75 @@ export function resolveOfficialIcons({ desktopDir = DESKTOP_ROOT, repoRoot = REP
   };
 }
 
-// 将单台控制台的 state + sessions 转换为 5 类多行长文通知描述符（与 Spec §2.2 / §2.5 一致）。
-export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, sessions = [] } = {}) {
+// 从真实控制台 /api/mobile/api/dag-runs 根 run 派生节点完成（PR merged）与整链完成事件（与 src/node-events.mjs 同口径）。
+export function deriveNodeEventsFromDagRuns(dagRuns) {
+  const runs = Array.isArray(dagRuns) ? dagRuns : (Array.isArray(dagRuns?.runs) ? dagRuns.runs : []);
+  const events = [];
+  for (const run of runs) {
+    if (!run || typeof run !== 'object' || Array.isArray(run)) continue;
+    if (run.nodeId && run.nodeId !== '__root__') continue;
+    const runId = String(run.runId ?? '').trim();
+    if (!runId) continue;
+    const planId = String(run.planId ?? '').trim() || null;
+    const mergedPrs = (Array.isArray(run.prs) ? run.prs : []).filter(pr => pr && typeof pr === 'object' && pr.state === 'merged');
+    for (const pr of mergedPrs) {
+      const nodeId = String(pr.nodeId ?? '').trim();
+      const prUrl = String(pr.prUrl ?? '').trim();
+      if (!nodeId || !prUrl) continue;
+      const commit = String(pr.mergeCommit ?? '').trim();
+      const advanceId = `${runId}:${nodeId}:accepted:${commit || prUrl}`;
+      events.push({
+        type: 'dag.node.advance',
+        id: advanceId,
+        advanceId,
+        runId,
+        nodeId,
+        project: run.project ?? null,
+        outcome: 'done',
+        summary: `节点 ${nodeId} 已完成`,
+        detail: { prUrl, commit },
+        at: pr.mergedAt ?? null,
+      });
+    }
+    if (String(run.status ?? '').trim() === 'done') {
+      events.push({
+        type: 'dag.chain.complete',
+        id: `dag.chain.complete:${runId}`,
+        runId,
+        planId,
+        project: run.project ?? null,
+        summary: `整条链已完成：${planId || runId}`,
+        completedAt: String(run.finishedAt ?? '').trim() || null,
+        nodes: mergedPrs.map(pr => ({
+          nodeId: String(pr.nodeId ?? '').trim() || '节点',
+          prUrl: String(pr.prUrl ?? '').trim() || '未知',
+          tests: '已合入',
+        })),
+      });
+    }
+  }
+  return events;
+}
+
+// 将单台控制台的 state + sessions + dagRuns 转换为 5 类多行长文通知描述符（与 Spec §2.2 / §2.5 一致）。
+export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, sessions = [], dagRuns = null } = {}) {
   const consoleName = cleanOneLine(consoleInfo?.name || '本机控制台', 60);
   const origin = stripTrailingSlashes(String(consoleInfo?.origin || ''));
   const cards = Array.isArray(state?.cards) ? state.cards : [];
   const openCards = cards.filter(card => String(card?.state ?? '').trim() === 'open');
-  const nodeEvents = Array.isArray(state?.nodeEvents) ? state.nodeEvents : [];
+  const nodeEvents = [
+    ...(Array.isArray(state?.nodeEvents) ? state.nodeEvents : []),
+    ...deriveNodeEventsFromDagRuns(dagRuns),
+  ];
   const sessionList = Array.isArray(sessions) ? sessions : (Array.isArray(sessions?.sessions) ? sessions.sessions : []);
 
   const descriptors = [];
+  const seenKeys = new Set();
+  const pushDescriptor = item => {
+    if (!item?.key || seenKeys.has(item.key)) return;
+    seenKeys.add(item.key);
+    descriptors.push(item);
+  };
 
   // 1. 待我决策（todo）
   for (const card of openCards) {
@@ -124,7 +183,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
     const optLines = options.map((opt, idx) => `选项 ${idx + 1}${idx === rec && !opt.includes('推荐') ? '（推荐）' : ''}：${opt}`);
     const bodyBlock = [detailMulti, optLines.join('\n')].filter(Boolean).join('\n');
     const longBody = bodyBlock ? cleanMultiLine(`${summary}\n\n${bodyBlock}`, 1600) : `${summary} · 项目 ${project}`;
-    descriptors.push({
+    pushDescriptor({
       kind: 'todo',
       key: `todo:${id}:${rev}`,
       title: 'Autoloop 有待您决策的事项',
@@ -147,7 +206,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       const nodes = Array.isArray(ev.nodes) ? ev.nodes : [];
       const nodeLines = nodes.map(n => `- ${cleanOneLine(n?.nodeId || '节点', 60)} · PR ${cleanOneLine(n?.prUrl || '未知', 160)} · 测试 ${cleanOneLine(n?.tests || '未知', 120)}`);
       const longBody = cleanMultiLine([`整条任务链「${planName}」全部完成`, summaryMulti, nodeLines.length ? `节点与 PR：\n${nodeLines.join('\n')}` : ''].filter(Boolean).join('\n\n'), 1600);
-      descriptors.push({
+      pushDescriptor({
         kind: 'chain-done',
         key: `chain-done:${runId}:${String(ev.completedAt ?? ev.id ?? '').trim()}`,
         title: 'Autoloop 整条链已完成',
@@ -172,7 +231,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
         detail.tests ? `自动化测试：${cleanOneLine(detail.tests, 300)}` : '',
       ].filter(Boolean).join(' · ');
       const parts = summaryLine && summaryLine !== titleLine ? [titleLine, `交付摘要：${summaryLine}`, meta] : [titleLine, meta];
-      descriptors.push({
+      pushDescriptor({
         kind: 'node-done',
         key: `node-done:${runId}:${nodeId}:${advanceId}`,
         title: 'Autoloop 节点已完成',
@@ -205,7 +264,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
     if (agentCount > 0 && lastAgent) {
       const replyAt = String(lastAgent.at ?? '').trim();
       const fullText = cleanMultiLine(lastAgent.text ?? '', 1400);
-      descriptors.push({
+      pushDescriptor({
         kind: 'session-reply',
         key: `session-reply:${sessionId}:${agentCount}@${replyAt}`,
         title: `Autoloop ${typeLabel}有新回复`,
@@ -227,7 +286,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       const reason = cleanMultiLine(first.reason ?? '', 1000);
       const opLine = `操作类型：${toolKind}${summary !== `${toolKind} 待允许` ? `（${summary}）` : ''}`;
       const reasonLine = reason ? `触发原因：${reason}` : '触发原因：请打开会话核对后选择允许或拒绝。';
-      descriptors.push({
+      pushDescriptor({
         kind: 'permission-request',
         key: `permission-request:${sessionId}:${permissionId}`,
         title: `Autoloop ${typeLabel}有待您允许的操作`,
@@ -255,6 +314,7 @@ export function createTabManager({
   onChange = () => {},
   onRevoked = null,
   getTopOffset = null,
+  getNotificationPermission = null,
 } = {}) {
   const resolveWindow = () => (typeof getMainWindow === 'function' ? getMainWindow() : mainWindow);
   const tabs = new Map(); // consoleId -> tab state
@@ -352,7 +412,20 @@ export function createTabManager({
     view.webContents?.setWindowOpenHandler?.(({ url }) => {
       try {
         const parsed = new URL(url);
-        if (parsed.origin === consoleInfo.origin) return { action: 'allow' };
+        if (parsed.origin === consoleInfo.origin) {
+          return {
+            action: 'allow',
+            overrideBrowserWindowOptions: {
+              webPreferences: {
+                partition,
+                contextIsolation: true,
+                nodeIntegration: false,
+                sandbox: false,
+                preload: preloadPath,
+              },
+            },
+          };
+        }
         if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
           void electron.shell?.openExternal?.(url);
         }
@@ -404,8 +477,17 @@ export function createTabManager({
 
     view.webContents?.on?.('did-finish-load', () => {
       if (tabs.get(consoleId) !== tab) return;
+      if (typeof tab.view.webContents?.getURL === 'function') {
+        const currentUrl = String(tab.view.webContents.getURL() || '').trim();
+        if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('chrome-error://')) {
+          return;
+        }
+      }
       tab.loadFailed = false;
       tab.hasLoaded = true;
+      if (typeof getNotificationPermission === 'function' && !tab.view.webContents?.isDestroyed?.()) {
+        tab.view.webContents?.send?.('desktop:notification-permission', getNotificationPermission());
+      }
       if (health.status !== 'revoked') {
         health.status = 'online';
         health.lastError = null;
@@ -601,7 +683,10 @@ export function createTabManager({
       tab.pendingRoute = payload;
       return loadTabUrl(tab);
     }
-    if (tab.view.webContents?.isLoading?.()) {
+    if (tab.view.webContents?.isLoading?.()
+      || (typeof tab.view.webContents?.getURL === 'function'
+        && !tab.hasLoaded
+        && !String(tab.view.webContents.getURL() || '').startsWith(tab.origin))) {
       tab.pendingRoute = payload;
       return true;
     }
@@ -675,6 +760,7 @@ export function createDesktopNotificationCenter({
 } = {}) {
   const resolveWindow = () => (typeof getMainWindow === 'function' ? getMainWindow() : mainWindow);
   const perConsole = new Map(); // consoleId -> { seeded, notified: Set }
+  const inFlight = new Set(); // consoleId 并发防重入
   let isQuitting = false;
   let timer = null;
   // shortcut: Electron 无原生 UNUserNotificationCenter 权限查询 API，依赖 isSupported/failed 事件与可注入探针；若需启动即读系统开关可接入原生 N-API 探针
@@ -769,6 +855,7 @@ export function createDesktopNotificationCenter({
         win.show?.();
         win.focus?.();
       }
+      electron.app?.focus?.({ steal: true });
       void tabManager.dispatchNotificationRoute(consoleInfo.id, {
         consoleId: consoleInfo.id,
         consoleOrigin: consoleInfo.origin,
@@ -791,55 +878,62 @@ export function createDesktopNotificationCenter({
   }
 
   async function pollConsole(consoleId) {
-    if (isQuitting || !bindingStore.isBound(consoleId)) return;
+    if (isQuitting || !bindingStore.isBound(consoleId) || inFlight.has(consoleId)) return;
     const consoleInfo = bindingStore.getConsole(consoleId);
     const token = bindingStore.getDeviceToken(consoleId);
     if (!consoleInfo || !token) return;
 
-    const [stateRes, sessionsRes] = await Promise.all([
-      fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/state'),
-      fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/sessions'),
-    ]);
+    inFlight.add(consoleId);
+    try {
+      const [stateRes, sessionsRes, dagRunsRes] = await Promise.all([
+        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/state'),
+        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/sessions'),
+        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/dag-runs'),
+      ]);
 
-    // 异步拉取期间若已解绑或已触发彻底退出，立刻中止，严禁补发滞留通知。
-    if (isQuitting || !bindingStore.isBound(consoleId)) return;
+      // 异步拉取期间若已解绑或已触发彻底退出，立刻中止，严禁补发滞留通知。
+      if (isQuitting || !bindingStore.isBound(consoleId)) return;
 
-    if (stateRes.revoked || sessionsRes.revoked) {
-      await unbindAndCleanup(consoleId);
-      return;
-    }
-    if (!stateRes.ok && !sessionsRes.ok) {
-      tabManager.markOffline(consoleId, '无法连接控制台，正在自动重连');
-      return;
-    }
+      if (stateRes.revoked || sessionsRes.revoked || dagRunsRes.revoked) {
+        await unbindAndCleanup(consoleId);
+        return;
+      }
+      if (!stateRes.ok && !sessionsRes.ok) {
+        tabManager.markOffline(consoleId, '无法连接控制台，正在自动重连');
+        return;
+      }
 
-    tabManager.markOnline(consoleId);
-    const { descriptors, unreadCount } = buildDesktopNotificationsFromPoll({
-      consoleInfo,
-      state: stateRes.ok ? stateRes.data : {},
-      sessions: sessionsRes.ok ? sessionsRes.data : [],
-    });
-    tabManager.setUnreadCount(consoleId, unreadCount);
+      tabManager.markOnline(consoleId);
+      const { descriptors, unreadCount } = buildDesktopNotificationsFromPoll({
+        consoleInfo,
+        state: stateRes.ok ? stateRes.data : {},
+        sessions: sessionsRes.ok ? sessionsRes.data : [],
+        dagRuns: dagRunsRes.ok ? dagRunsRes.data : null,
+      });
+      tabManager.setUnreadCount(consoleId, unreadCount);
 
-    let tracker = perConsole.get(consoleId);
-    if (!tracker) {
-      tracker = { seeded: false, notified: new Set() };
-      perConsole.set(consoleId, tracker);
-    }
-    if (!tracker.seeded) {
-      tracker.seeded = true;
-      for (const d of descriptors) tracker.notified.add(d.key);
+      let tracker = perConsole.get(consoleId);
+      if (!tracker) {
+        tracker = { seeded: false, notified: new Set() };
+        perConsole.set(consoleId, tracker);
+      }
+      if (!tracker.seeded) {
+        tracker.seeded = true;
+        for (const d of descriptors) tracker.notified.add(d.key);
+        onStateChange();
+        return;
+      }
+
+      for (const descriptor of descriptors) {
+        if (isQuitting || !bindingStore.isBound(consoleId)) break;
+        if (tracker.notified.has(descriptor.key)) continue;
+        tracker.notified.add(descriptor.key);
+        showNativeNotification(consoleInfo, descriptor);
+      }
       onStateChange();
-      return;
+    } finally {
+      inFlight.delete(consoleId);
     }
-
-    for (const descriptor of descriptors) {
-      if (isQuitting || !bindingStore.isBound(consoleId)) break;
-      if (tracker.notified.has(descriptor.key)) continue;
-      tracker.notified.add(descriptor.key);
-      showNativeNotification(consoleInfo, descriptor);
-    }
-    onStateChange();
   }
 
   async function pollAll() {
@@ -850,6 +944,7 @@ export function createDesktopNotificationCenter({
 
   function start() {
     if (timer || !pollIntervalMs || pollIntervalMs <= 0) return;
+    void pollAll();
     timer = setInterval(() => { void pollAll(); }, pollIntervalMs);
     timer.unref?.();
   }
@@ -920,6 +1015,7 @@ export function createDesktopApp({
       if (activeTab && activeTab.status === 'offline') y += BANNER_HEIGHT;
       return y;
     },
+    getNotificationPermission: () => notifier?.getNotificationPermission?.() || 'granted',
   });
 
   notifier = createDesktopNotificationCenter({
@@ -930,7 +1026,10 @@ export function createDesktopApp({
     fetchImpl,
     pollIntervalMs,
     checkNotificationPermission,
-    onStateChange: pushStateToRenderer,
+    onStateChange: () => {
+      tabManager.syncVisibilityAndBounds();
+      pushStateToRenderer();
+    },
   });
 
   function getWindowLifecycleState() {
@@ -986,9 +1085,10 @@ export function createDesktopApp({
       ? snapshot.consoles.map(item => ({
           label: `${item.status === 'offline' ? '○' : '●'} ${item.name}${item.unreadCount > 0 ? `（${item.unreadCount} 项待处理）` : item.status === 'offline' ? '（断线重连中）' : ''}`,
           click: () => {
+            if (!bindingStore.isBound(item.id)) return;
             revealWindow();
-            if (item.status === 'offline') void tabManager.reconnectTab(item.id);
             tabManager.openTab(item.id);
+            if (item.status === 'offline') void tabManager.reconnectTab(item.id);
           },
         }))
       : [{ label: '尚未绑定控制台（点击绑定）', click: () => { revealWindow(); } }];
@@ -1043,7 +1143,7 @@ export function createDesktopApp({
     const ipc = electron.ipcMain;
     if (!ipc || typeof ipc.handle !== 'function') return;
     const assertShellSender = ev => {
-      if (mainWindow?.webContents && ev?.sender && ev.sender !== mainWindow.webContents) {
+      if (!mainWindow?.webContents || !ev?.sender || ev.sender !== mainWindow.webContents) {
         throw new Error('仅桌面壳主窗口允许调用该管理接口');
       }
     };
@@ -1065,7 +1165,8 @@ export function createDesktopApp({
       const res = await notifier.unbindAndCleanup(consoleId);
       return { ok: true, ...res, state: getStateSnapshot() };
     });
-    handleShell('desktop:rename-console', (_ev, { consoleId, name }) => {
+    handleShell('desktop:rename-console', (_ev, payload = {}) => {
+      const { consoleId, name } = payload || {};
       const updated = bindingStore.renameConsole(consoleId, name);
       pushStateToRenderer();
       return { ok: true, console: updated, state: getStateSnapshot() };
@@ -1119,6 +1220,9 @@ export function createDesktopApp({
     await bindingStore.load();
 
     const appIcon = electron.nativeImage?.createFromPath?.(icons.appIconPath);
+    if (appIcon && !appIcon.isEmpty?.()) {
+      electron.app?.dock?.setIcon?.(appIcon);
+    }
     mainWindow = new electron.BrowserWindow({
       width: 1360,
       height: 860,
@@ -1133,6 +1237,10 @@ export function createDesktopApp({
         sandbox: false,
         preload: preloadPath,
       },
+    });
+    mainWindow.webContents?.setWindowOpenHandler?.(() => ({ action: 'deny' }));
+    mainWindow.webContents?.on?.('will-navigate', event => {
+      event?.preventDefault?.();
     });
 
     // 关闭窗口自动隐藏并常驻顶部菜单栏（d-mac-notify-lifecycle），仅 Cmd+Q 彻底退出。
@@ -1153,7 +1261,10 @@ export function createDesktopApp({
     });
     mainWindow.on('blur', () => pushStateToRenderer());
 
-    const trayIcon = electron.nativeImage?.createFromPath?.(icons.trayIconPath);
+    const rawTrayIcon = electron.nativeImage?.createFromPath?.(icons.trayIconPath);
+    const trayIcon = typeof rawTrayIcon?.resize === 'function'
+      ? rawTrayIcon.resize({ width: 18, height: 18 })
+      : rawTrayIcon;
     trayIcon?.setTemplateImage?.(true);
     tray = new electron.Tray(trayIcon);
     tray.on?.('click', () => revealWindow());

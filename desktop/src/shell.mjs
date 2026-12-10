@@ -175,17 +175,20 @@ function mountShellUi() {
     }
   }
 
-  async function startCameraScan({ box, video, statusEl, inputEl, onRecognized }) {
+  async function startCameraScan({ box, video, statusEl, formStatusEl, inputEl, onRecognized }) {
     stopCameraScan();
+    const visibleStatusEl = formStatusEl || statusEl;
     if (!navigator.mediaDevices?.getUserMedia || typeof globalThis.BarcodeDetector !== 'function') {
-      setStatus(statusEl, '当前环境不支持摄像头扫码，请改用截图识别或直接粘贴绑定码', true);
+      setStatus(visibleStatusEl, '当前环境不支持摄像头扫码，请改用截图识别或直接粘贴绑定码', true);
       return;
     }
+    setStatus(visibleStatusEl, '');
     box.hidden = false;
     statusEl.textContent = '正在打开摄像头…';
     let stream = null;
     let timer = null;
     let stopped = false;
+    let detecting = false;
 
     const cleanup = () => {
       if (stopped) return;
@@ -208,7 +211,8 @@ function mountShellUi() {
       statusEl.textContent = '请将目标控制台的绑定二维码对准摄像头…';
       const detector = new globalThis.BarcodeDetector({ formats: ['qr_code'] });
       timer = setInterval(async () => {
-        if (stopped || !video.videoWidth) return;
+        if (stopped || detecting || !video.videoWidth) return;
+        detecting = true;
         try {
           const codes = await detector.detect(video);
           const texts = (Array.isArray(codes) ? codes : []).map(c => String(c?.rawValue || '')).filter(Boolean);
@@ -222,10 +226,13 @@ function mountShellUi() {
             statusEl.textContent = decoded.message;
           }
         } catch { /* 单帧识别失败继续下一帧 */ }
+        finally {
+          detecting = false;
+        }
       }, 220);
     } catch {
       cleanup();
-      setStatus(statusEl, '无法访问摄像头，请在系统设置开启相机权限，或改用截图识别/粘贴绑定码', true);
+      setStatus(visibleStatusEl, '无法访问摄像头，请在系统设置开启相机权限，或改用截图识别/粘贴绑定码', true);
     }
   }
 
@@ -401,7 +408,8 @@ function mountShellUi() {
     form.addEventListener('drop', async event => {
       event.preventDefault();
       const file = event.dataTransfer?.files?.[0];
-      if (!file || !String(file.type || '').startsWith('image/')) return;
+      const isImage = file && (String(file.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(String(file.name || '')));
+      if (!isImage) return;
       setStatus(statusEl, '正在识别拖入的二维码图片…');
       const res = await controller.decodeQrBlob(file);
       if (res?.ok && res.bindCode) {
@@ -431,6 +439,7 @@ function mountShellUi() {
         box: scanBox,
         video: scanVideo,
         statusEl: scanStatus,
+        formStatusEl: statusEl,
         inputEl: codeInput,
         onRecognized: () => {
           setStatus(statusEl, '摄像头已识别二维码，正在绑定…');
@@ -486,6 +495,10 @@ function mountShellUi() {
     void controller.setLaunchAtLogin(els.chkLaunchLogin.checked);
   });
   els.btnQuitApp.addEventListener('click', () => { void controller.quitApp(); });
+
+  // 阻止拖放文件落到表单外导致 Electron 壳窗口导航丢失界面
+  window.addEventListener('dragover', event => { event.preventDefault(); });
+  window.addEventListener('drop', event => { event.preventDefault(); });
 
   api.onStateChange(render);
   void api.getState().then(render);

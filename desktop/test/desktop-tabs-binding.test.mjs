@@ -22,10 +22,11 @@ import {
   createDesktopApp,
   createDesktopNotificationCenter,
   createTabManager,
+  deriveNodeEventsFromDagRuns,
   resolveOfficialIcons,
   shouldAutoStartElectronMain,
 } from '../src/main.mjs';
-import { createPreloadApi } from '../src/preload.mjs';
+import { createPreloadApi, isShellLocation } from '../src/preload.mjs';
 import {
   createShellController,
   decodeQrFromTextList,
@@ -56,6 +57,7 @@ async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
   let offline = false;
   let statePayload = { cards: [], nodeEvents: [], runs: [] };
   let sessionsPayload = { sessions: [] };
+  let dagRunsPayload = { runs: [], creations: [] };
   const observedRequests = [];
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -102,6 +104,9 @@ async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
         if (req.method === 'GET' && url.pathname === '/api/mobile/api/sessions') {
           return send(200, sessionsPayload);
         }
+        if (req.method === 'GET' && url.pathname === '/api/mobile/api/dag-runs') {
+          return send(200, dagRunsPayload);
+        }
         return send(404, { error: 'not found' });
       }
       if (url.pathname === '/') {
@@ -124,6 +129,7 @@ async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
     setOffline: value => { offline = Boolean(value); },
     setState: next => { statePayload = next; },
     setSessions: next => { sessionsPayload = next; },
+    setDagRuns: next => { dagRunsPayload = next; },
     createBinding: (opts = {}) => deviceAuth.createBinding('admin', { origin, ...opts }),
     close: () => new Promise(resolve => server.close(resolve)),
   };
@@ -1115,4 +1121,245 @@ test('主进程 IPC 发送者隔离：控制台 WebContentsView 不得调用壳�
   // 打开系统通知设置允许控制台页调用
   const opened = await handlers.get('desktop:open-notification-settings')({ sender: rogueConsoleSender });
   assert.equal(opened.ok, true);
+});
+
+test('Rework P1 回归：真实服务端无 state.nodeEvents 时从 /api/mobile/api/dag-runs 派生节点与整链完成通知且不重复推送', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '真实口径控制台' });
+  t.after(async () => { await server.close(); });
+
+  // 真实 src/server.mjs 的 /api/state 不含 nodeEvents
+  server.setState({ cards: [], runs: [] });
+  server.setDagRuns({ runs: [], creations: [] });
+
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '真实口径控制台',
+  });
+
+  const fake = createFakeElectron();
+  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  await desktopApp.start();
+  await desktopApp.notifier.pollAll(); // 首轮种子
+
+  // 1) DAG 某节点 PR 合并 → 应触发 node-done 长文通知
+  server.setDagRuns({
+    runs: [{
+      runId: 'dagrun-real-1',
+      nodeId: '__root__',
+      planId: 'plan-real-notify',
+      project: '/work/multiagent-autoloop',
+      status: 'running',
+      updatedAt: '2026-12-11T05:00:00Z',
+      prs: [{
+        nodeId: 'macos-desktop-client',
+        prUrl: 'https://github.com/halfmoon82/multiagent-autoloop/pull/847',
+        state: 'merged',
+        mergeCommit: 'deadbeef1234',
+        mergedAt: '2026-12-11T05:00:00Z',
+      }],
+    }],
+    creations: [],
+  });
+  await desktopApp.notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 1);
+  assert.match(fake.notifications[0].options.title, /节点已完成/);
+  assert.match(fake.notifications[0].options.body, /deadbeef1234/);
+  assert.match(fake.notifications[0].options.body, /pull\/847/);
+
+  // 2) 整条 DAG 进入 done → 应触发 chain-done 长文通知
+  server.setDagRuns({
+    runs: [{
+      runId: 'dagrun-real-1',
+      nodeId: '__root__',
+      planId: 'plan-real-notify',
+      project: '/work/multiagent-autoloop',
+      status: 'done',
+      updatedAt: '2026-12-11T05:05:00Z',
+      prs: [{
+        nodeId: 'macos-desktop-client',
+        prUrl: 'https://github.com/halfmoon82/multiagent-autoloop/pull/847',
+        state: 'merged',
+        mergeCommit: 'deadbeef1234',
+        mergedAt: '2026-12-11T05:00:00Z',
+      }],
+    }],
+    creations: [],
+  });
+  await desktopApp.notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 2);
+  assert.match(fake.notifications[1].options.title, /整条链已完成/);
+  assert.match(fake.notifications[1].options.body, /plan-real-notify/);
+
+  // 3) 即使已完结 run 的 updatedAt 再次变动，也不得重复弹同一条整链通知
+  server.setDagRuns({
+    runs: [{
+      runId: 'dagrun-real-1',
+      nodeId: '__root__',
+      planId: 'plan-real-notify',
+      project: '/work/multiagent-autoloop',
+      status: 'done',
+      updatedAt: '2026-12-11T05:09:00Z',
+      prs: [{
+        nodeId: 'macos-desktop-client',
+        prUrl: 'https://github.com/halfmoon82/multiagent-autoloop/pull/847',
+        state: 'merged',
+        mergeCommit: 'deadbeef1234',
+        mergedAt: '2026-12-11T05:00:00Z',
+      }],
+    }],
+    creations: [],
+  });
+  await desktopApp.notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 2, '同一 runId 的整链完成通知不得因 updatedAt 变化重复弹窗');
+
+  // 直接校验纯派生函数忽略非根 run 与未合并 PR
+  const derived = deriveNodeEventsFromDagRuns({
+    runs: [
+      { runId: 'r-child', nodeId: 'n1', status: 'done', prs: [] },
+      { runId: 'r-root', nodeId: '__root__', status: 'running', prs: [{ nodeId: 'n1', prUrl: 'https://x/1', state: 'open' }] },
+    ],
+  });
+  assert.equal(derived.length, 0);
+});
+
+test('Rework P1 回归：Preload 同步加载避免竞态且严格校验 shell.html 同路径', () => {
+  const preloadSrc = readFileSync(path.resolve(__dirname, '../src/preload.mjs'), 'utf8');
+  assert.equal(/await\s+import\(['"]electron['"]\)/.test(preloadSrc), false, 'preload 不得用顶层 await import("electron") 以免与 shell.mjs 竞态');
+
+  const preloadUrl = pathToFileURL(path.resolve(__dirname, '../src/preload.mjs')).href;
+  const realShellUrl = pathToFileURL(path.resolve(__dirname, '../src/shell.html')).href;
+  assert.equal(isShellLocation(realShellUrl, preloadUrl), true);
+  assert.equal(isShellLocation(`${realShellUrl}?v=1#top`, preloadUrl), true);
+  assert.equal(isShellLocation('file:///tmp/evil/shell.html', preloadUrl), false);
+  assert.equal(isShellLocation('http://127.0.0.1:50761/shell.html', preloadUrl), false);
+});
+
+test('Rework P1 回归：Chromium 加载失败后的 chrome-error did-finish-load 不得误置 online；通知权限变更必须重算视图 y 偏移防遮挡横幅', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '离线与横幅测试台' });
+  t.after(async () => { await server.close(); });
+
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '离线与横幅测试台',
+  });
+
+  const fake = createFakeElectron();
+  const permEvents = [];
+  let simulatedUrl = `${server.origin}/`;
+  const OrigView = fake.electron.WebContentsView;
+  fake.electron.WebContentsView = class extends OrigView {
+    constructor(opts) {
+      super(opts);
+      this.webContents.getURL = () => simulatedUrl;
+      this.webContents.send = (ch, val) => { permEvents.push({ ch, val }); };
+    }
+  };
+
+  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  await desktopApp.start();
+  const tab = desktopApp.tabManager.getTab(con.id);
+  assert.equal(tab.view.bounds.y, 48, '无横幅时视图应紧贴 48px 标签栏');
+
+  // 1) 模拟 Chromium 加载失败后先发 did-fail-load，再为 chrome-error:// 发 did-finish-load
+  simulatedUrl = 'chrome-error://chromewebdata/';
+  tab.view.webContents.emit('did-fail-load', {}, -102, 'ERR_CONNECTION_REFUSED', `${server.origin}/`, true);
+  tab.view.webContents.emit('did-finish-load');
+  assert.equal(tab.status, 'offline', 'chrome-error 页的 did-finish-load 绝不可把离线状态覆盖回 online');
+  assert.equal(tab.loadFailed, true);
+  assert.equal(tab.view.bounds.y, 92, '离线横幅出现时视图必须下移 44px 不遮挡重连条');
+
+  // 2) 恢复正常页面后，通知权限变为 denied 时视图必须立即下移 44px 露出「前往系统设置开启」横幅
+  simulatedUrl = `${server.origin}/`;
+  tab.view.webContents.emit('did-finish-load');
+  assert.equal(tab.status, 'online');
+  assert.equal(tab.view.bounds.y, 48);
+
+  desktopApp.notifier.setNotificationPermission('denied');
+  assert.equal(tab.view.bounds.y, 92, '通知权限关闭横幅出现时视图必须下移防遮挡');
+
+  // 3) 权限为 denied 时页面完成加载也应同步收到当前 denied 权限态
+  permEvents.length = 0;
+  tab.view.webContents.emit('did-finish-load');
+  assert.ok(permEvents.some(e => e.ch === 'desktop:notification-permission' && e.val === 'denied'));
+
+  desktopApp.notifier.setNotificationPermission('granted');
+  assert.equal(tab.view.bounds.y, 48, '权限恢复后视图应复位回 48px');
+});
+
+test('Rework P2 回归：IPC fail-closed、弹窗分区锁定、钥匙串失活安全降级可解绑与摄像头错误可见提示', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '安全收口台' });
+  t.after(async () => { await server.close(); });
+
+  let keychainAvailable = true;
+  const dynamicSafeStorage = {
+    isEncryptionAvailable: () => keychainAvailable,
+    encryptString: text => Buffer.from(`enc:${Buffer.from(String(text), 'utf8').toString('base64')}`, 'utf8'),
+    decryptString: buf => Buffer.from(Buffer.from(buf).toString('utf8').slice(4), 'base64').toString('utf8'),
+  };
+
+  const bindingStore = createBindingStore({ dir, safeStorage: dynamicSafeStorage });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '安全收口台',
+  });
+
+  const handlers = new Map();
+  const fake = createFakeElectron();
+  fake.electron.ipcMain = { handle(ch, fn) { handlers.set(ch, fn); } };
+  fake.electron.nativeImage.createFromPath = p => ({
+    path: p,
+    isTemplate: false,
+    resized: null,
+    resize(opts) {
+      return { ...this, resized: opts, setTemplateImage(flag) { this.isTemplate = Boolean(flag); } };
+    },
+    setTemplateImage(flag) { this.isTemplate = Boolean(flag); },
+    isEmpty: () => !p || !existsSync(p),
+  });
+
+  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  await desktopApp.start();
+
+  // 1) 菜单栏图标按 18x18pt 缩放并设为模板图
+  assert.deepEqual(fake.getTray().icon.resized, { width: 18, height: 18 });
+  assert.equal(fake.getTray().icon.isTemplate, true);
+
+  // 2) IPC fail-closed：缺 sender 或空事件对象必须拒绝
+  assert.throws(() => handlers.get('desktop:get-state')({}), /仅桌面壳主窗口/);
+  assert.throws(() => handlers.get('desktop:get-state')(undefined), /仅桌面壳主窗口/);
+
+  // 3) 控制台同源 window.open 必须锁定相同 partition 与 contextIsolation
+  const tab = desktopApp.tabManager.getTab(con.id);
+  const openRes = tab.view.windowOpenHandler({ url: `${server.origin}/#sessions` });
+  assert.equal(openRes.action, 'allow');
+  assert.equal(openRes.overrideBrowserWindowOptions?.webPreferences?.partition, con.partition);
+  assert.equal(openRes.overrideBrowserWindowOptions?.webPreferences?.contextIsolation, true);
+  assert.equal(openRes.overrideBrowserWindowOptions?.webPreferences?.nodeIntegration, false);
+
+  // 4) 钥匙串运行中临时不可用时：isBound/hasAnyBinding/getDeviceToken 必须 fail-closed 不抛错，且仍可解绑
+  keychainAvailable = false;
+  assert.equal(bindingStore.isBound(con.id), false);
+  assert.equal(bindingStore.hasAnyBinding(), false);
+  assert.equal(bindingStore.getDeviceToken(con.id), null);
+  const unbindRes = await bindingStore.unbindConsole(con.id);
+  assert.equal(unbindRes.removed, true);
+  assert.equal(bindingStore.listConsoles().length, 0);
+
+  // 5) shell.mjs 摄像头错误必须写到可见表单状态行而非隐藏 scan-box 内
+  const shellSrc = readFileSync(path.resolve(__dirname, '../src/shell.mjs'), 'utf8');
+  assert.match(shellSrc, /formStatusEl/);
 });

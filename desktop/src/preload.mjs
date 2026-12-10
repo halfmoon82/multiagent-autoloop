@@ -1,6 +1,14 @@
 // Electron Preload 桥接：严格按加载来源隔离权限。
 // - 桌面壳页面（shell.html）仅获得受白名单约束的 window.nomotoShell，绝不暴露明文设备令牌或原生 fs/ipcRenderer。
 // - 各控制台 WebContentsView 页面仅获得最小 window.nomotoDesktop（通知权限状态与打开系统设置），无法访问壳状态或其他控制台。
+import { createRequire } from 'node:module';
+
+export function isShellLocation(href, moduleUrl = import.meta.url) {
+  const raw = String(href || '').trim();
+  if (!raw.startsWith('file:')) return false;
+  const expected = new URL('./shell.html', moduleUrl).href;
+  return raw.split(/[?#]/)[0] === expected;
+}
 
 export function createPreloadApi({ ipcRenderer, isShell = false, getPermission = null } = {}) {
   if (!ipcRenderer || typeof ipcRenderer.invoke !== 'function') {
@@ -61,12 +69,11 @@ export function createPreloadApi({ ipcRenderer, isShell = false, getPermission =
   return { nomotoDesktop, nomotoShell };
 }
 
-// Electron 渲染进程自动装配（在 Node 单元测试环境下静默跳过）
+// Electron 渲染进程同步装配（避免顶层 await 与 shell.mjs 竞态；Node 单元测试环境下静默跳过）
 if (typeof process !== 'undefined' && process.versions?.electron && typeof window !== 'undefined') {
-  const electronMod = await import('electron');
-  const electron = electronMod?.ipcRenderer ? electronMod : (electronMod?.default || electronMod);
-  const href = String(window.location?.href || '');
-  const isShell = href.startsWith('file:') && /\/shell\.html(?:[?#]|$)/.test(href);
+  const require = createRequire(import.meta.url);
+  const electron = require('electron');
+  const isShell = isShellLocation(window.location?.href, import.meta.url);
   const api = createPreloadApi({ ipcRenderer: electron.ipcRenderer, isShell });
   electron.contextBridge.exposeInMainWorld('nomotoDesktop', api.nomotoDesktop);
   if (api.nomotoShell) {
