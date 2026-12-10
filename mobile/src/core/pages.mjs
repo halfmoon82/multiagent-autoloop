@@ -196,12 +196,21 @@ export function buildOverview(snapshot, { now, hiddenIds, projectScope = '' } = 
     at: String(run?.finishedAt || run?.createdAt || '').trim() || null,
   })), '暂无最近动态');
 
+  const sourceAudits = snapshot?.sourceAudits && typeof snapshot.sourceAudits === 'object'
+    ? {
+        active: array(snapshot.sourceAudits.active),
+        pendingCards: array(snapshot.sourceAudits.pendingCards),
+        history: array(snapshot.sourceAudits.history),
+      }
+    : { active: [], pendingCards: [], history: [] };
+
   return page('overview', {
     ready: available, error,
-    openTodoCount: openCards.length,
+    openTodoCount: openCards.length + sourceAudits.pendingCards.length,
     metrics, scheduler, usage: usageText(state, runs, available, error), projects, serialNote, activity,
     // 项目任务进度（fix6）：与网页版同口径的环卡片（今日费用 / 链累计 / 创建于）+ 已归档的任务环。
     projectProgress: buildProjectProgress(snapshot, { filter: projectScope }),
+    sourceAudits,
   });
 }
 
@@ -335,7 +344,8 @@ export function buildTodos(snapshot, { hiddenIds } = {}) {
       ...(sourceLabel ? { sourceLabel } : {}),
     };
   });
-  return page('todos', { items: collection(items, '没有等待您处理的事项。') });
+  const sourceAuditCards = array(snapshot?.sourceAudits?.pendingCards);
+  return page('todos', { items: collection(items, '没有等待您处理的事项。'), sourceAuditCards });
 }
 
 // 仍待处理的卡：state=open 且不在本机刚答过的隐藏集合里。待办列表与角标共用同一口径。
@@ -413,6 +423,44 @@ export function buildAuthorization(snapshot) {
   }).filter(item => item.runId);
 
   return page('authorize', { items: collection(items, '尚无执行授权记录') });
+}
+
+// 项目级后台「源码优化体检」移动端读写助手（project-source-audit）：统一走设备令牌与受限路由，页面层不直接调 fetch。
+export function createSourceAuditClient(client, { fetchImpl = globalThis.fetch } = {}) {
+  const authed = async (pathname, { method = 'GET', body } = {}) => {
+    if (!client?.origin || typeof fetchImpl !== 'function') throw new Error('控制台未连接');
+    const token = await client.tokenStore?.get?.();
+    if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+    const headers = { 'x-device-token': token };
+    if (method !== 'GET') {
+      headers['content-type'] = 'application/json';
+      headers['x-console-request'] = '1';
+    }
+    const response = await fetchImpl(new URL(pathname, client.origin).toString(), {
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `请求失败（${response.status}）`);
+    return data;
+  };
+  return {
+    async list() {
+      try {
+        const data = await authed('/api/mobile/api/source-audits');
+        return data && typeof data === 'object' ? data : null;
+      } catch {
+        return null;
+      }
+    },
+    start(payload) {
+      return authed('/api/mobile/source-audits', { method: 'POST', body: payload });
+    },
+    decide(id, action) {
+      return authed(`/api/mobile/source-audits/${encodeURIComponent(id)}/decision`, { method: 'POST', body: { action } });
+    },
+  };
 }
 
 export function buildPages(snapshot, options = {}) {

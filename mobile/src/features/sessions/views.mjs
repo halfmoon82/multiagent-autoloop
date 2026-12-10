@@ -227,10 +227,59 @@ export function applyCloseResult(sessionCollection, id, result = {}) {
   };
 }
 
-// 设计会话卡片的操作按钮：「确认计划·放行落盘」仅未放行时出现；旧的范围确认入口已随 issue #355 移除。
+// 设计会话「启动设计挑战」按钮视图模型（design-challenge-button）：与网页端同一灰/绿判定与三棒进度。
+export function formatDesignChallengeAction(challenge) {
+  if (!challenge || typeof challenge !== 'object') return null;
+  if (challenge.ready && challenge.color === 'green') {
+    return {
+      id: 'design-challenge',
+      label: '⚡ 启动设计挑战（就绪）',
+      color: 'green',
+      status: 'ready',
+      disabled: false,
+      reason: String(challenge.reason || ''),
+      steps: [],
+    };
+  }
+  if (challenge.status === 'running') {
+    return {
+      id: 'design-challenge',
+      label: `设计挑战运行中（第 ${challenge.round || 1}/${challenge.maxRounds || 2} 轮）…`,
+      color: 'grey',
+      status: 'running',
+      disabled: true,
+      reason: String(challenge.reason || ''),
+      steps: Array.isArray(challenge.steps) ? challenge.steps : [],
+    };
+  }
+  if (challenge.status === 'done') {
+    return {
+      id: 'design-challenge',
+      label: '本版方案已挑战（修改后可再开）',
+      color: 'grey',
+      status: 'done',
+      disabled: true,
+      reason: String(challenge.reason || ''),
+      steps: Array.isArray(challenge.steps) ? challenge.steps : [],
+    };
+  }
+  return {
+    id: 'design-challenge',
+    label: '启动设计挑战（暂不可用）',
+    color: 'grey',
+    status: 'blocked',
+    disabled: true,
+    reason: String(challenge.reason || '当前暂不适合启动设计挑战。'),
+    steps: [],
+  };
+}
+
+// 设计会话卡片的操作按钮：「启动设计挑战」（服务端带 designChallenge 时并列展示）与「确认计划·放行落盘」（仅未放行时出现）。
 export function designSessionActions(session = null) {
   if (!session || session.kind !== 'design') return [];
   const actions = [];
+  const challenge = formatDesignChallengeAction(session.designChallenge);
+  if (challenge) actions.push(challenge);
   if (session.planApproved !== true) actions.push({ id: 'approve-plan', label: '确认计划 · 放行落盘', primary: true });
   return actions;
 }

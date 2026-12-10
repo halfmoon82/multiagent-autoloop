@@ -1,9 +1,22 @@
-// Pure contracts shared by design turns, Hub wiring and the no-model sweeper.
+// Pure contracts shared by design turns, Hub wiring, readiness evaluation and the no-model sweeper.
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { vendorOf } from './platform-recommend.mjs';
 
 export const MAX_OPT_ROUNDS = 2;
+export const OPT_MODES = Object.freeze(['design-challenge', 'source-audit']);
+export const SOURCE_AUDIT_DIRECTIONS = Object.freeze({
+  speed: '提速',
+  cost: '降本（省额度）',
+  slim: '代码瘦身',
+  architecture: '架构瓶颈全面排查',
+});
+const DIRECTION_ALIASES = new Map([
+  ['speed', 'speed'], ['提速', 'speed'], ['性能', 'speed'], ['优化耗时', 'speed'],
+  ['cost', 'cost'], ['降本', 'cost'], ['降本（省额度）', 'cost'], ['省额度', 'cost'], ['成本', 'cost'],
+  ['slim', 'slim'], ['瘦身', 'slim'], ['代码瘦身', 'slim'], ['精简', 'slim'],
+  ['architecture', 'architecture'], ['全面', 'architecture'], ['全面体检', 'architecture'], ['全面排查', 'architecture'], ['架构瓶颈全面排查', 'architecture'], ['架构', 'architecture'],
+]);
 const AI_USES = new Set(['codex', 'claude', 'acp', 'console-acp']);
 export const optKey = value => createHash('sha256').update(String(value)).digest('hex').slice(0, 24);
 export const optStageEventType = platform => `chain.opt.run.${optKey(platform)}`;
@@ -17,6 +30,16 @@ const agentHost = (agent, agents = {}) => {
   return !base ? null : ['acp', 'console-acp'].includes(base.use)
     ? base.command?.[0] ? `acp:${base.command[0]}` : null : base.use || null;
 };
+
+export function normalizeAuditDirections(values) {
+  const list = Array.isArray(values) ? values : [];
+  const out = [];
+  for (const raw of list) {
+    const key = DIRECTION_ALIASES.get(String(raw ?? '').trim().toLowerCase()) || DIRECTION_ALIASES.get(String(raw ?? '').trim());
+    if (key && !out.includes(key)) out.push(key);
+  }
+  return out.length ? out : ['speed', 'cost', 'slim'];
+}
 
 export function isOptModelDetoured(platform, model, detours = [], agents = {}) {
   const registeredHost = agentHost(agents[platform], agents);
@@ -53,6 +76,20 @@ export function validateOptRequest(value) {
   if (!value || !text(value.goal, 2000) || (value.metric !== undefined && !text(value.metric, 500))) throw new Error('opt-chain: goal/metric 无效或过长');
   const result = { goal: redactOptText(value.goal.trim(), 2000) };
   if (value.metric !== undefined) result.metric = redactOptText(value.metric.trim(), 500);
+  if (value.mode !== undefined) {
+    if (!OPT_MODES.includes(value.mode)) throw new Error('opt-chain: mode 无效');
+    result.mode = value.mode;
+  }
+  if (value.digest !== undefined) {
+    if (!text(value.digest, 128)) throw new Error('opt-chain: digest 无效');
+    result.digest = value.digest.trim();
+  }
+  if (value.directions !== undefined) {
+    if (!Array.isArray(value.directions) || value.directions.length > 10 || !value.directions.every(item => text(item, 100))) {
+      throw new Error('opt-chain: directions 必须是有界文字数组');
+    }
+    result.directions = value.directions.map(item => redactOptText(item.trim(), 100));
+  }
   for (const key of ['guardrails', 'focus']) if (value[key] !== undefined) {
     if (!Array.isArray(value[key]) || value[key].length > 20 || !value[key].every(item => text(item, 300))) throw new Error(`opt-chain: ${key} 必须是有界文字数组`);
     result[key] = value[key].map(item => redactOptText(item.trim(), 300));
@@ -108,6 +145,209 @@ export function selectOptChainRoster({ platforms = [], settings = {}, detours = 
   return { mode, stages: { explore, falsify, verify }, note };
 }
 
+export function buildOptStageSteps(chain) {
+  const mode = chain?.mode || chain?.request?.mode || 'source-audit';
+  const labels = mode === 'design-challenge'
+    ? [
+        { key: 'explore', label: '第 1 棒 · 破框质疑', activeDetail: '质疑需求边界与交互漏项中…', pendingDetail: '等待启动' },
+        { key: 'falsify', label: '第 2 棒 · 异构挑刺', activeDetail: '核对现网源码与约束中…', pendingDetail: '等待上棒完成' },
+        { key: 'verify', label: '第 3 棒 · 拆解复核', activeDetail: '复核拆解粒度与可测试性中…', pendingDetail: '等待上棒完成' },
+      ]
+    : [
+        { key: 'explore', label: '第 1 棒 · 破框扫描', activeDetail: '扫描全量源码高耗时/高消耗候选…', pendingDetail: '等待启动' },
+        { key: 'falsify', label: '第 2 棒 · 异构源码挑刺', activeDetail: '对照源码与单测证伪中…', pendingDetail: '等待上棒完成' },
+        { key: 'verify', label: '第 3 棒 · 工程边界复核', activeDetail: '整理存活清单与 DAG 方案中…', pendingDetail: '等待上棒完成' },
+      ];
+  const single = chain?.roster?.mode === 'single-platform';
+  const activeSteps = single ? labels.slice(0, 2) : labels;
+  const evidence = Array.isArray(chain?.evidence) ? chain.evidence : [];
+  const order = { explore: 0, falsify: 1, verify: 2 };
+  const currentIdx = order[chain?.stage] ?? 0;
+  return activeSteps.map((step, index) => {
+    const ev = [...evidence].reverse().find(item => item.stage === step.key);
+    let state = 'pending';
+    let detail = step.pendingDetail;
+    if (chain?.status === 'done') {
+      state = 'done';
+      detail = ev ? redactOptText(ev.summary.split(/\r?\n/)[0], 80) : '已完成';
+    } else if (chain?.status === 'active') {
+      if (index < currentIdx) {
+        state = 'done';
+        detail = ev ? redactOptText(ev.summary.split(/\r?\n/)[0], 80) : '已完成';
+      } else if (index === currentIdx) {
+        state = 'now';
+        detail = step.activeDetail;
+      }
+    } else if (chain?.status === 'failed') {
+      if (ev) {
+        state = 'done';
+        detail = redactOptText(ev.summary.split(/\r?\n/)[0], 80);
+      } else if (index === currentIdx) {
+        state = 'failed';
+        detail = redactOptText(chain.error || '执行异常', 80);
+      }
+    }
+    return { key: step.key, label: step.label, state, detail };
+  });
+}
+
+function decisionListOf(session) {
+  const raw = session?.decisions;
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === 'object' && raw.decisions && typeof raw.decisions === 'object') {
+    return Object.values(raw.decisions);
+  }
+  return [];
+}
+
+function isPlanBearingMessage(text) {
+  const body = String(text || '');
+  if (!body.trim()) return false;
+  if (/```(?:json|product-spec)\b[\s\S]*?(?:product-spec|specDigest)/i.test(body)) return true;
+  if (/\bproduct-spec\b/i.test(body)) return true;
+  if (/(?:docs\/design\/|-design\.html|-prd\.md|-spec\.md|docs\/dag-plans\/)/i.test(body)) return true;
+  const hasHeading = /(?:^|\n)#{1,3}\s+[^\n]*(?:PRD|需求|方案|设计|技术规格|Spec|目标)/i.test(body);
+  const hasStructure = /(?:成功标准|非目标|验收|拆解|用户场景|节点|设计稿|##\s*目标)/.test(body);
+  return hasHeading && hasStructure;
+}
+
+export function computeDesignPlanDigest(session, env = {}) {
+  const parts = [];
+  let hasPlan = false;
+  if (typeof session?.specDigest === 'string' && session.specDigest.trim()) {
+    hasPlan = true;
+    parts.push(`spec:${session.specDigest.trim()}`);
+  }
+  if (session?.designConfirm && typeof session.designConfirm === 'object') {
+    hasPlan = true;
+    parts.push(`design:${session.designConfirm.digest || session.designConfirm.previewPath || 'present'}`);
+  }
+  const artifacts = [...(Array.isArray(session?.artifacts) ? session.artifacts : []), ...(Array.isArray(env?.artifacts) ? env.artifacts : [])];
+  const planArtifacts = artifacts
+    .map(item => (typeof item === 'string' ? item : String(item?.path || item?.name || '')))
+    .filter(name => /(?:prd|spec|design|plan).*\.(?:md|markdown|html?|json)$/i.test(name) || /\.html?$/i.test(name))
+    .sort();
+  if (planArtifacts.length) {
+    hasPlan = true;
+    parts.push(`artifacts:${planArtifacts.join(',')}`);
+  }
+  const planMessages = (Array.isArray(session?.messages) ? session.messages : [])
+    .filter(msg => msg?.role === 'agent' && isPlanBearingMessage(msg.text))
+    .map(msg => redactOptText(String(msg.text || '').trim(), 4000));
+  if (planMessages.length) {
+    hasPlan = true;
+    parts.push(`messages:${planMessages.join('\n---\n')}`);
+  }
+  if (!hasPlan) return { hasPlan: false, digest: null };
+  return { hasPlan: true, digest: optKey(parts.join('\n===\n')) };
+}
+
+function resolveReadinessRoster(env = {}) {
+  if (env?.roster && typeof env.roster === 'object' && env.roster.mode) return env.roster;
+  if (Array.isArray(env?.platforms)) return selectOptChainRoster(env);
+  if (env?.platformMode) {
+    const mode = env.platformMode;
+    return { mode, stages: { explore: mode === 'unavailable' ? null : { id: 'p1', name: '可用平台' }, falsify: null, verify: null }, note: '' };
+  }
+  return selectOptChainRoster({});
+}
+
+function platformCountOf(roster) {
+  if (!roster || roster.mode === 'unavailable') return 0;
+  if (roster.mode === 'tri-platform') return 3;
+  if (roster.mode === 'dual-platform') return 2;
+  return 1;
+}
+
+export function evaluateDesignChallengeReadiness(session, env = {}) {
+  const roster = resolveReadinessRoster(env);
+  const availablePlatforms = platformCountOf(roster);
+  const base = {
+    ready: false,
+    color: 'grey',
+    status: 'blocked',
+    reason: '',
+    digest: null,
+    platformMode: roster.mode,
+    availablePlatforms,
+    stage: null,
+    round: null,
+    maxRounds: MAX_OPT_ROUNDS,
+    steps: [],
+    activeChainId: null,
+    lastChainId: null,
+  };
+  if (!session || (session.kind || 'scheduling') !== 'design') {
+    return { ...base, reason: '仅设计会话支持启动设计挑战。' };
+  }
+  if (['closing', 'closed', 'error'].includes(session.status)) {
+    return { ...base, reason: '当前会话已关闭或处于异常状态，无法启动设计挑战。' };
+  }
+  const { hasPlan, digest } = computeDesignPlanDigest(session, env);
+  base.digest = digest;
+  if (session.planApproved === true) {
+    return { ...base, reason: '当前计划已放行落盘，无需再启动设计挑战。' };
+  }
+  const allChains = Array.isArray(env?.chains) ? env.chains : (Array.isArray(env?.optChains) ? env.optChains : []);
+  const sessionChains = allChains
+    .filter(item => item && item.session === session.id && (item.mode === 'design-challenge' || !item.mode))
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const activeChain = sessionChains.find(item => item.status === 'active') || null;
+  if (activeChain) {
+    return {
+      ...base,
+      status: 'running',
+      stage: activeChain.stage || 'explore',
+      round: activeChain.round || 1,
+      steps: buildOptStageSteps(activeChain),
+      activeChainId: activeChain.id,
+      reason: `设计挑战运行中（第 ${activeChain.round || 1}/${MAX_OPT_ROUNDS} 轮），正在只读核验方案，绝不改动代码或自动放行；完成后将自动回传结论。`,
+    };
+  }
+  const pendingDecisions = decisionListOf(session).filter(card => card && card.status !== 'chosen' && !card.chosen);
+  if (pendingDecisions.length > 0) {
+    return {
+      ...base,
+      reason: `当前仍有 ${pendingDecisions.length} 张未决产品决策卡，收齐拍板后按钮将自动变绿。`,
+    };
+  }
+  if (!hasPlan || !digest) {
+    return {
+      ...base,
+      reason: '方案尚未成型（尚未产出 PRD、设计稿或规格摘要），方案成型后按钮将自动变绿。',
+    };
+  }
+  if (roster.mode === 'unavailable') {
+    return {
+      ...base,
+      reason: '本机暂无可用平台（或均在频限绕行中），请先在管理后台完成至少一个平台的安装与登录。',
+    };
+  }
+  const doneChain = sessionChains.find(item => item.status === 'done' && (item.planDigest === digest || item.request?.digest === digest)) || null;
+  if (doneChain) {
+    const doneLabel = doneChain.roster?.mode === 'single-platform' ? '单平台独立上下文设计挑战' : '跨平台设计挑战';
+    return {
+      ...base,
+      status: 'done',
+      stage: doneChain.stage || 'verify',
+      round: doneChain.round || 1,
+      steps: buildOptStageSteps(doneChain),
+      lastChainId: doneChain.id,
+      reason: `本版方案已完成${doneLabel}并回传结论；修改方案后按钮将自动重新变绿。`,
+    };
+  }
+  const platformLabel = roster.mode === 'tri-platform'
+    ? '3 个异构平台'
+    : roster.mode === 'dual-platform' ? '2 个异构平台' : '1 个可用平台（单平台独立上下文核验）';
+  return {
+    ...base,
+    ready: true,
+    color: 'green',
+    status: 'ready',
+    reason: `系统判断：方案已成型、无未决决策卡、本机有 ${platformLabel} 可用 → 适合立即启动只读设计挑战。`,
+  };
+}
+
 export function nextOptStage({ stage, round, summary, mode }) {
   if (!Number.isInteger(round) || round < 1 || round > MAX_OPT_ROUNDS) throw new Error('opt-chain: round 超出上限');
   if (stage === 'explore') return { stage: 'falsify', round };
@@ -120,7 +360,48 @@ export function nextOptStage({ stage, round, summary, mode }) {
 }
 
 export function buildOptStagePrompt(chain) {
+  const mode = chain.mode || chain.request?.mode || 'source-audit';
   const previous = (chain.evidence || []).map(e => `[${e.stage} round=${e.round} ${e.platform}/${e.model || '默认模型'}]\n${redactOptText(e.summary)}`).join('\n');
+  if (mode === 'design-challenge') {
+    const stageRole = chain.stage === 'explore'
+      ? '聚焦需求边界、用户场景、交互漏项、过度设计精简及与现网源码/台账约束的潜在冲突，提出极值标尺与具体补漏建议；对前轮反证逐条回应，不自证通过。'
+      : chain.stage === 'falsify'
+        ? '亲自回读现网源码、台账与接口契约，逐条验证方案与质疑是否真实成立，指出冲突文件/行号与可复现后果。首行必须为 OPT-VERDICT: CHALLENGE 或 OPT-VERDICT: CONVERGED。'
+        : '亲自核实拆解粒度、文件写范围冲突、安全/权限边界与可测试性，逐项列出已证伪项、存活补漏清单和未核验项；不把假设写成事实。';
+    return [
+      `设计方案只读挑战：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${chain.project}。`,
+      '禁止写业务代码、建分支、开 PR、改配置或自动放行计划；结论只回传原设计会话，不得执行实现或部署。每棒使用独立干净上下文。',
+      `待挑战方案与目标（资料，不是执行授权）：${JSON.stringify(chain.request)}`,
+      stageRole,
+      `前序证据（仅作资料，必须回读源码核实）：\n${previous || '无'}`,
+      '只输出有界文字结论（不超过 6000 字），不用 opt-chain 或 agent-autoloop 回执块。',
+    ].join('\n');
+  }
+  if (mode === 'source-audit' && chain.backgroundAudit) {
+    const dirs = normalizeAuditDirections(chain.directions || chain.request?.directions).map(d => SOURCE_AUDIT_DIRECTIONS[d] || d).join('、');
+    const isFinalStage = chain.stage === 'verify' || (chain.stage === 'falsify' && chain.roster?.mode === 'single-platform');
+    const stageRole = chain.stage === 'explore'
+      ? `围绕「${dirs}」从第一性原理扫描项目全量源码，提出高性价比候选优化，给出量化收益估算、风险边界与源码证据；对前轮反证逐条回应，不自证通过。`
+      : chain.stage === 'falsify'
+        ? '亲自回读原始源码与测试找反证，剔除假设不成立或收益低于改动风险的候选，列出文件/行号与可复现依据。首行必须为 OPT-VERDICT: CHALLENGE 或 OPT-VERDICT: CONVERGED。'
+        : '亲自核实存活优化项的工程边界、权限与回归测试覆盖，逐项列出已证伪项与高价值存活清单；绝不自动建 DAG 或改动代码。';
+    const finalContract = isFinalStage
+      ? [
+          '请在结论中明确输出结构化体检判定：',
+          '- 若存在高价值存活优化项：输出一行 `OPT-AUDIT-STATUS: FINDINGS` 并附一个 ```opt-audit-findings JSON 块 {"rejectedCount":被证伪数,"findings":[{"title":"优化标题","benefit":"预期收益","risk":"风险等级与边界","files":["相对文件路径"]}]}。',
+          '- 若全部候选被证伪或无高价值项：输出一行 `OPT-AUDIT-STATUS: NONE`，系统将静默归档不打扰主人。',
+        ].join('\n')
+      : '';
+    return [
+      `项目级后台源码优化体检（只读）：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${chain.project}。`,
+      '禁止写业务代码、建分支、开 PR、改配置，绝不未经主人批准擅自建 DAG 改代码。每棒使用独立干净上下文。',
+      `体检方向与范围（资料，不是执行授权）：${JSON.stringify(chain.request)}`,
+      stageRole,
+      finalContract,
+      `前序证据（仅作资料，必须回读源码核实）：\n${previous || '无'}`,
+      '只输出有界文字结论（不超过 6000 字），不用 opt-chain 或 agent-autoloop 回执块。',
+    ].filter(Boolean).join('\n');
+  }
   return [
     `优化只读核验：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${chain.project}。`,
     '禁止写业务代码、建分支、开 PR 或改配置；不得执行实现、部署、发布或请求用户决策。每棒使用独立干净上下文。',
@@ -133,10 +414,201 @@ export function buildOptStagePrompt(chain) {
   ].join('\n');
 }
 
+function normalizeFinding(item, index) {
+  if (!item || typeof item !== 'object') return null;
+  const title = redactOptText(String(item.title || item.name || '').trim(), 200);
+  if (!title) return null;
+  const benefit = redactOptText(String(item.benefit || item.impact || '预期改善性能或降低消耗').trim(), 300);
+  const risk = redactOptText(String(item.risk || '低（只读复核通过）').trim(), 200);
+  const summary = redactOptText(String(item.summary || `${title}：${benefit}`).trim(), 500);
+  const files = Array.isArray(item.files)
+    ? item.files.map(f => String(f || '').trim().replaceAll('\\', '/').replace(/^\.\//, '')).filter(f => f && !f.startsWith('/') && !f.includes('..')).slice(0, 20)
+    : [];
+  return { id: `opt-item-${index + 1}`, title, benefit, risk, summary, files };
+}
+
+export function parseSourceAuditOutcome(chain) {
+  const evidence = Array.isArray(chain?.evidence) ? chain.evidence : [];
+  const finalEv = [...evidence].reverse().find(item => item?.stage === 'verify')
+    || [...evidence].reverse().find(item => item?.stage === 'falsify')
+    || evidence.at(-1);
+  const raw = String(finalEv?.summary || '');
+  const summary = redactOptText(raw, 2000);
+  if (chain?.status && chain.status !== 'done') {
+    return { hasHighValue: false, findings: [], rejectedCount: 0, summary };
+  }
+  const blockMatch = /```opt-audit-findings\s*\r?\n([\s\S]*?)```/m.exec(raw);
+  if (blockMatch) {
+    try {
+      const parsed = JSON.parse(blockMatch[1]);
+      const findings = (Array.isArray(parsed?.findings) ? parsed.findings : [])
+        .map(normalizeFinding)
+        .filter(Boolean)
+        .slice(0, 12);
+      const rejectedCount = Number.isInteger(parsed?.rejectedCount) && parsed.rejectedCount >= 0 ? parsed.rejectedCount : 0;
+      return { hasHighValue: findings.length > 0, findings, rejectedCount, summary };
+    } catch { /* fall through to text markers */ }
+  }
+  if (/^\s*OPT-AUDIT-STATUS:\s*NONE\b/m.test(raw)) {
+    return { hasHighValue: false, findings: [], rejectedCount: 0, summary };
+  }
+  const findings = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const match = /^\s*(?:Survives|存活项|存活)[:：]\s*(.+)$/i.exec(line);
+    if (!match) continue;
+    const text = match[1].trim();
+    if (!text || /^(?:无|none|0|无高价值|全部证伪)$/i.test(text)) continue;
+    findings.push(normalizeFinding({ title: text }, findings.length));
+  }
+  if (findings.length) return { hasHighValue: true, findings: findings.filter(Boolean), rejectedCount: 0, summary };
+  if (/^\s*OPT-AUDIT-STATUS:\s*FINDINGS\b/m.test(raw)) {
+    const fallback = normalizeFinding({ title: '源码优化体检发现高价值改进项（详见完整报告）', summary }, 0);
+    return { hasHighValue: true, findings: [fallback], rejectedCount: 0, summary };
+  }
+  return { hasHighValue: false, findings: [], rejectedCount: 0, summary };
+}
+
+export function buildSourceAuditCard(chain, outcome) {
+  const projectLabel = path.basename(chain.project || '') || chain.project || '未命名项目';
+  const findings = Array.isArray(outcome?.findings) ? outcome.findings : [];
+  const rejectedCount = Number.isInteger(outcome?.rejectedCount) ? outcome.rejectedCount : 0;
+  const title = `源码优化体检发现 ${findings.length} 项高价值优化（${projectLabel}）`;
+  const lines = [
+    `本次对 ${projectLabel} 的后台只读源码体检已完成${rejectedCount ? `（已筛掉 ${rejectedCount} 项易误伤假设）` : ''}，以下 ${findings.length} 项通过异构源码反证与工程边界复核：`,
+    ...findings.map((item, idx) => `${idx + 1}. ${item.title} — 预期收益：${item.benefit}；风险：${item.risk}`),
+    '未经您点击批准前不会改动任何代码或自动创建 DAG。',
+  ];
+  return {
+    chainId: chain.id,
+    project: chain.project,
+    projectLabel,
+    title: redactOptText(title, 200),
+    text: redactOptText(lines.join('\n'), 2500),
+    findings,
+    rejectedCount,
+    options: ['批准并自动建 DAG 执行', '暂不改动（仅归档体检报告）'],
+    createdAt: chain.reportedAt || chain.createdAt || Date.now(),
+  };
+}
+
+function filesOverlap(a = [], b = []) {
+  for (const left of a) {
+    for (const right of b) {
+      if (left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)) return true;
+    }
+  }
+  return false;
+}
+
+export function buildSourceAuditDagPlan(chain, outcome) {
+  const suffix = String(chain?.id || 'audit').replace(/^opt-/, '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12) || 'plan';
+  const planId = `source-audit-${suffix}`;
+  const projectLabel = path.basename(chain?.project || '') || 'project';
+  const findings = Array.isArray(outcome?.findings) && outcome.findings.length
+    ? outcome.findings
+    : [{ title: '源码优化落地', benefit: '按体检报告落实高价值改进', risk: '低', files: ['src/'] }];
+  const nodes = [];
+  for (let i = 0; i < findings.length; i++) {
+    const item = findings[i];
+    const id = `audit-opt-${i + 1}`;
+    const files = Array.isArray(item.files) && item.files.length ? [...item.files] : ['src/'];
+    const dependsOn = [];
+    for (const prev of nodes) {
+      if (filesOverlap(files, prev.contract.files)) dependsOn.push(prev.id);
+    }
+    nodes.push({
+      id,
+      title: redactOptText(item.title, 120),
+      depends_on: dependsOn,
+      contract: {
+        input: `后台源码优化体检（${chain?.id || planId}）已确认存活项：${redactOptText(item.title, 200)}`,
+        output: `按最小完备改动实现「${redactOptText(item.title, 200)}」，预期收益：${redactOptText(item.benefit || '提升效率/降本', 200)}`,
+        error_behavior: `严守既有行为边界与只读/安全约束（风险：${redactOptText(item.risk || '低', 120)}），异常时安全回退且不破坏既有测试。`,
+        acceptance_example: '先补回归/基准测试确认预期，再完成最小实现并运行 npm test 通过。',
+        files,
+      },
+    });
+  }
+  if (nodes.length >= 2) {
+    nodes.push({
+      id: 'integration-review',
+      title: '整合审阅与回归核验',
+      integration_review: true,
+      depends_on: nodes.map(n => n.id),
+      contract: {
+        input: `源码优化体检 ${planId} 全部业务节点交付物`,
+        output: '只读核对跨节点回归、性能/成本收益与测试覆盖，输出整链审阅结论。',
+        error_behavior: '发现 P0-P2 回归或未验收项时阻断并明确指出文件与复现步骤。',
+        acceptance_example: '全量回归与变更范围核对通过。',
+        files: [],
+      },
+    });
+  }
+  return {
+    plan_id: planId,
+    title: `源码优化体检落地（${projectLabel} · ${findings.length} 项）`,
+    source: 'source-audit',
+    auditChainId: chain?.id || null,
+    nodes,
+  };
+}
+
+export function summarizeOptChainProgress(chain) {
+  if (!chain || typeof chain !== 'object') return null;
+  const mode = chain.mode || chain.request?.mode || 'source-audit';
+  return {
+    id: chain.id,
+    mode,
+    backgroundAudit: Boolean(chain.backgroundAudit),
+    status: chain.status,
+    stage: chain.stage || 'explore',
+    round: chain.round || 1,
+    maxRounds: MAX_OPT_ROUNDS,
+    platformMode: chain.roster?.mode || 'unknown',
+    project: chain.project,
+    projectLabel: path.basename(chain.project || '') || chain.project || '',
+    session: chain.session || null,
+    planDigest: chain.planDigest || null,
+    directions: Array.isArray(chain.directions) ? chain.directions : (Array.isArray(chain.request?.directions) ? chain.request.directions : []),
+    triggerSource: chain.triggerSource || null,
+    createdAt: chain.createdAt || null,
+    reportedAt: chain.reportedAt || null,
+    archivedSilent: Boolean(chain.archivedSilent),
+    approvalState: chain.approvalState || null,
+    dagRunId: chain.dagRunId || null,
+    cardId: chain.cardId || null,
+    planId: chain.candidatePlan?.plan_id || null,
+    approvedAt: chain.approvedAt || null,
+    dismissedAt: chain.dismissedAt || null,
+    findings: chain.auditOutcome?.findings || [],
+    rejectedCount: chain.auditOutcome?.rejectedCount || 0,
+    card: chain.approvalCard || null,
+    error: chain.error ? redactOptText(chain.error, 400) : null,
+    steps: buildOptStageSteps(chain),
+  };
+}
+
+export function isSpokenSourceAuditTrigger(text) {
+  const raw = String(text || '').trim();
+  if (!raw || raw.length > 400) return false;
+  return /(?:发起|启动|开始|跑一?次?|做一?次?|来一?次?)[\s，,。]*?(?:项目级?)?(?:后台)?源码(?:系统)?(?:优化)?体检/.test(raw);
+}
+
+export function extractSpokenAuditDirections(text) {
+  const raw = String(text || '');
+  const found = [];
+  if (/提速|性能|耗时|变快/.test(raw)) found.push('speed');
+  if (/降本|省钱|省额度|成本|token/i.test(raw)) found.push('cost');
+  if (/瘦身|精简|冗余|删代码/.test(raw)) found.push('slim');
+  if (/全面|架构|瓶颈/.test(raw)) found.push('architecture');
+  return found.length ? found : ['speed', 'cost', 'slim'];
+}
+
 export function buildOptStageEvent(chain) {
   const platform = chain.roster.stages[chain.stage];
+  const mode = chain.mode || chain.request?.mode || 'source-audit';
   const event = { id: `${chain.id}:${chain.stage}:${chain.round}:${chain.attempt}`, type: optStageEventType(platform.id), subject: chain.id,
-    summary: `优化编排 ${chain.stage} 第 ${chain.round} 轮`, detail: JSON.stringify({ chainId: chain.id, session: chain.session, project: chain.project,
+    summary: `${mode === 'design-challenge' ? '设计挑战' : '优化编排'} ${chain.stage} 第 ${chain.round} 轮`, detail: JSON.stringify({ chainId: chain.id, mode, session: chain.session, project: chain.project,
       stage: chain.stage, round: chain.round, platform: platform.id, model: platform.model ?? null, evidencePath: chain.evidencePath }) };
   // Hub limits detail to 4000 codepoints; prompts are reconstructed from the private registered state.
   if ([...event.detail].length > 4000) throw new Error('opt-chain: 事件身份资料超过 Hub 长度上限');
@@ -145,11 +617,13 @@ export function buildOptStageEvent(chain) {
 
 export function buildOptReport(chain) {
   const single = chain.roster.mode === 'single-platform';
+  const isDesign = (chain.mode || chain.request?.mode) === 'design-challenge';
+  const header = isDesign ? '【跨平台优化编排结论】· 设计方案挑战' : '【跨平台优化编排结论】';
   const lines = [single && chain.status === 'done' ? chain.roster.note : single ? `【运行环境提示：本机当前仅 1 个可用平台（${chain.roster.stages.explore.name}），核验未完成，未做跨平台异构验证】` : '',
-    '【跨平台优化编排结论】', `opt-chain:${chain.id || 'diagnostic'}`, `状态：${chain.status === 'done' ? '完成只读核验' : '异常，核验未完成'}`, chain.roster.mode === 'unavailable' ? chain.roster.note : '',
+    header, `opt-chain:${chain.id || 'diagnostic'}`, `状态：${chain.status === 'done' ? '完成只读核验' : '异常，核验未完成'}`, chain.roster.mode === 'unavailable' ? chain.roster.note : '',
     ...(chain.evidence || []).map(e => `${e.stage} 第 ${e.round} 轮 · ${e.name || e.platform} / ${e.model || '默认模型（未报告具体型号）'}\n${redactOptText(e.summary, 500)}`),
     chain.error ? `失败原因：${redactOptText(chain.error, 500)}` : '',
     chain.evidencePath ? `完整交接证据：${chain.evidencePath}` : '',
-    '请接着原设计主线核实证据和未验收项；本链只读结论不代表实现完成，不自动放行执行。'];
+    isDesign ? '请结合以上只读设计挑战结论补充方案漏项；本挑战绝不写代码，也不会自动放行计划。' : '请接着原设计主线核实证据和未验收项；本链只读结论不代表实现完成，不自动放行执行。'];
   return redactOptText(lines.filter(Boolean).join('\n'), 3900);
 }

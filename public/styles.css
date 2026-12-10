@@ -335,4 +335,38 @@ form.session-message .button{white-space:nowrap}
 .plugin-add-form .dialog-actions{padding:13px 22px;border-top:1px solid var(--line)}
 .plugin-import-dialog .dialog-actions{padding:13px 22px;border-top:1px solid var(--line)}
 @media(max-width:900px){#session-workspace.has-plugin-pane{grid-template-columns:minmax(0,1fr)}.plugin-sandbox-frame{height:340px}}
+/* 双模式挑战编排：设计会话「启动设计挑战」灰/绿按钮与三棒进度、总览「源码优化体检」总入口与确认卡 */
+.panel-heading-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.challenge-btn.green{background:#12805c;border-color:#0e6a4c;color:#fff}
+.challenge-btn.green:hover{background:#0e6a4c}
+.challenge-btn.disabled,.challenge-btn:disabled{background:#eef2f0;border-color:var(--line);color:#7b8882;cursor:not-allowed;opacity:1}
+.session-action-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#f7faf8}
+.session-action-bar-info{min-width:0}
+.session-action-bar-info strong{font-size:13px}
+.session-action-bar-buttons{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.challenge-banner{padding:9px 12px;border-radius:8px;font-size:12px;line-height:1.55}
+.challenge-banner.ok{background:var(--accent-soft);color:var(--accent-dark);border:1px solid #bfe0d4}
+.challenge-banner.warn{background:#fff3df;color:#74430e;border:1px solid #edd5ae}
+.progress-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.pstep{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fafcfb;font-size:12px;min-width:0}
+.pstep.done{background:var(--accent-soft);border-color:#bfe0d4;color:var(--accent-dark)}
+.pstep.now{background:#fff8ec;border-color:#e6c07b;color:#74430e}
+.pstep.failed{background:#fbeaea;border-color:#e8caca;color:var(--danger)}
+.pstep-title{font-weight:650;font-size:12px}
+.pstep-detail{font-size:11px;color:var(--muted);margin-top:3px;overflow-wrap:anywhere}
+.pstep.done .pstep-detail{color:var(--accent-dark)}
+.source-audit-section{display:flex;flex-direction:column;gap:10px}
+.source-audit-section:empty{display:none}
+.source-audit-card{margin:12px 20px 0;padding:14px 16px;border:1px solid #d5e5de;border-radius:10px;background:#f8fbfa;display:flex;flex-direction:column;gap:10px}
+.source-audit-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.source-audit-history{margin:8px 20px 12px;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:#fafcfb;font-size:12px}
+.source-audit-history-summary{cursor:pointer;font-weight:600;color:var(--accent-dark)}
+.source-audit-history-list{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.source-audit-history-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;flex-wrap:wrap}
+.audit-direction-grid{display:flex;flex-wrap:wrap;gap:8px;margin-top:2px}
+.audit-dir-chip{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:#fafcfb;font-size:12px;font-weight:550;color:var(--ink);cursor:pointer}
+.audit-dialog-hint{margin-right:auto;font-size:12px;color:var(--muted)}
+.audit-findings-list{display:flex;flex-direction:column;gap:8px;margin:10px 0 12px}
+.audit-finding-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:#fafcfb}
+@media(max-width:600px){.progress-strip{grid-template-columns:1fr}.session-action-bar{flex-direction:column;align-items:stretch}.session-action-bar-buttons{width:100%}.session-action-bar-buttons .button{flex:1 1 auto}.source-audit-card,.source-audit-history{margin-left:12px;margin-right:12px}}
 @media(max-width:600px){.plugin-import-body{padding:12px 16px}.plugin-import-dialog .dialog-actions,.plugin-add-form .dialog-actions{padding:12px 16px}}

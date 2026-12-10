@@ -7,7 +7,24 @@ import { defaultGit, parseStatusEntries } from './git-safe.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
 import { resolveExecutable } from './platform-probe.mjs';
 import { localConsoleUrl } from './console-acp-plugin.mjs';
-import { buildOptReport, buildOptStageEvent, buildOptStagePrompt, isOptModelDetoured, nextOptStage, optKey, optStageAgentId, optStageEventType, redactOptText, selectOptChainRoster, validateOptRequest } from './opt-chain.mjs';
+import {
+  buildOptReport,
+  buildOptStageEvent,
+  buildOptStagePrompt,
+  buildSourceAuditCard,
+  buildSourceAuditDagPlan,
+  isOptModelDetoured,
+  nextOptStage,
+  normalizeAuditDirections,
+  OPT_MODES,
+  optKey,
+  optStageAgentId,
+  optStageEventType,
+  parseSourceAuditOutcome,
+  redactOptText,
+  selectOptChainRoster,
+  validateOptRequest,
+} from './opt-chain.mjs';
 
 export const OPT_STATE_FILE = 'opt-chain-state.json';
 const MAX_ATTEMPTS = 3;
@@ -27,6 +44,12 @@ function readState(root) {
   const state = readJson(path.join(root, OPT_STATE_FILE), { chains: {} });
   if (!state?.chains || typeof state.chains !== 'object' || Array.isArray(state.chains)) throw new Error('opt-chain 状态格式无效');
   return state;
+}
+
+export function readOptChainState(root) {
+  if (!root || !path.isAbsolute(root)) return { chains: {} };
+  try { return readState(root); }
+  catch { return { chains: {} }; }
 }
 
 const resultPath = (root, eventId) => path.join(root, 'opt-chains', `${optKey(eventId)}.result.json`);
@@ -76,12 +99,20 @@ export async function readOptEnvironment(root, { probePlatform: probe } = {}) {
   return { platforms, settings, detours: readDetours({ root }), agents: raw.agents };
 }
 
-export function createOptChainSweeper({ root, readEnvironment = () => readOptEnvironment(root), postEvent, readEvent, wake,
+export function createOptChainSweeper({ root, readEnvironment = () => readOptEnvironment(root), postEvent, readEvent, wake, postCard = null,
   snapshot = snapshotOptWorkspace, now = Date.now, stageTimeoutMs = STAGE_TIMEOUT_MS } = {}) {
   if (!path.isAbsolute(root || '') || ![postEvent, readEvent, wake].every(fn => typeof fn === 'function')) throw new Error('opt-chain 需要运行目录和 Hub/会话接口');
   const directory = path.join(root, 'opt-chains');
   const save = state => atomic(path.join(root, OPT_STATE_FILE), state);
-  const evidence = chain => atomic(chain.evidencePath, { id: chain.id, project: chain.project, request: chain.request, roster: chain.roster, status: chain.status, evidence: chain.evidence, failures: chain.failures || [], error: chain.error });
+  const evidence = chain => atomic(chain.evidencePath, {
+    id: chain.id, mode: chain.mode || 'source-audit', backgroundAudit: Boolean(chain.backgroundAudit),
+    project: chain.project, session: chain.session ?? null, planDigest: chain.planDigest ?? null,
+    directions: chain.directions || [], request: chain.request, roster: chain.roster,
+    status: chain.status, evidence: chain.evidence, failures: chain.failures || [], error: chain.error,
+    auditOutcome: chain.auditOutcome || null, approvalState: chain.approvalState || null,
+    archivedSilent: Boolean(chain.archivedSilent), candidatePlan: chain.candidatePlan || null,
+    dagRunId: chain.dagRunId || null,
+  });
   const locked = fn => {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     chmodSync(directory, 0o700);
@@ -93,6 +124,45 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
   }
   async function report(state, chain, result) {
     if (chain.reported) return;
+    const isBackgroundAudit = chain.mode === 'source-audit' && (chain.backgroundAudit || !chain.session);
+    if (isBackgroundAudit) {
+      const outcome = parseSourceAuditOutcome(chain);
+      chain.auditOutcome = outcome;
+      if (chain.status === 'done' && outcome.hasHighValue) {
+        chain.candidatePlan = buildSourceAuditDagPlan(chain, outcome);
+        chain.approvalCard = buildSourceAuditCard(chain, outcome);
+        chain.approvalState = 'pending';
+        chain.archivedSilent = false;
+        evidence(chain); save(state);
+        try {
+          if (typeof postCard === 'function') {
+            const posted = await postCard(chain.approvalCard, chain);
+            if (posted?.id !== undefined) chain.cardId = posted.id;
+          }
+          if (chain.session) {
+            try { await wake(chain.session, `【后台源码优化体检完成】发现 ${outcome.findings.length} 项高价值存活优化，已在「待我处理」生成确认卡；点批准后才会自动建 DAG 执行。`, chain.consoleUrl); }
+            catch { /* 后台体检以确认卡为主，原会话唤醒失败不阻断发卡 */ }
+          }
+          chain.reported = true; chain.reportedAt = now(); delete chain.wakeError;
+          save(state); result.reported.push(chain.id);
+        } catch (error) {
+          chain.wakeError = redactOptText(error.message, 500);
+          save(state); result.errors.push(chain.wakeError);
+        }
+        return;
+      }
+      if (chain.status === 'done' && !outcome.hasHighValue) {
+        // 无高价值存活发现：静默归档到体检历史，不发待办卡、不打扰主人。
+        chain.archivedSilent = true;
+        chain.approvalState = 'archived-silent';
+      } else {
+        chain.archivedSilent = false;
+        chain.approvalState = 'failed';
+      }
+      chain.reported = true; chain.reportedAt = now();
+      evidence(chain); save(state); result.reported.push(chain.id);
+      return;
+    }
     evidence(chain); save(state);
     try {
       await wake(chain.session, buildOptReport(chain), chain.consoleUrl);
@@ -136,22 +206,63 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     if (chain.attempt >= MAX_ATTEMPTS) terminal(chain, `单棒异常重试达到上限：${reason}`);
     else { chain.attempt++; chain.eventNo = null; chain.eventId = null; chain.readFailures = 0; chain.deliveryFailures = 0; }
   }
-  async function register({ session, project, request, consoleUrl }) {
-    if (typeof session !== 'string' || !session || session.length > 200 || !path.isAbsolute(project || '')) throw new Error('opt-chain 缺少原设计会话或目标工作区');
+  async function register({ session = null, project, request, consoleUrl, mode, backgroundAudit = false, planDigest = null, directions, triggerSource = null }) {
+    const effectiveMode = mode || request?.mode || 'source-audit';
+    if (!OPT_MODES.includes(effectiveMode)) throw new Error('opt-chain: mode 无效');
+    const isBackgroundAudit = effectiveMode === 'source-audit' && (backgroundAudit === true || !session);
+    if (!isBackgroundAudit && (typeof session !== 'string' || !session || session.length > 200)) throw new Error('opt-chain 缺少原设计会话或目标工作区');
+    if (session !== null && session !== undefined && (typeof session !== 'string' || session.length > 200)) throw new Error('opt-chain 会话标识无效');
+    if (!path.isAbsolute(project || '')) throw new Error('opt-chain 缺少原设计会话或目标工作区');
     request = validateOptRequest(request);
     if (consoleUrl !== undefined) consoleUrl = localConsoleUrl(consoleUrl);
     return locked(async () => {
       const state = readState(root);
-      const id = `opt-${optKey(JSON.stringify([session, project, request]))}`;
       const result = { dispatched: [], reported: [], errors: [] };
-      if (state.chains[id]) return structuredClone(state.chains[id]);
       const entries = Object.values(state.chains);
+      // 同一项目同时只跑一条活跃后台源码体检，避免重复消耗额度；已完结后允许发起新一轮。
+      if (isBackgroundAudit) {
+        const running = entries.find(c => c.mode === 'source-audit' && c.backgroundAudit && c.project === project && c.status === 'active');
+        if (running) return structuredClone(running);
+      }
+      // 同一设计会话同一方案版本：活跃或已完成时幂等复用；先前失败允许重新发起新尝试。
+      const effectiveDigest = planDigest || request.digest || null;
+      if (effectiveMode === 'design-challenge' && effectiveDigest) {
+        const existing = entries.find(c => c.mode === 'design-challenge' && c.session === session && c.project === project
+          && (c.planDigest === effectiveDigest || c.request?.digest === effectiveDigest)
+          && (c.status === 'active' || c.status === 'done'));
+        if (existing) return structuredClone(existing);
+      }
+      const createdAt = now();
+      const idSource = isBackgroundAudit
+        ? JSON.stringify(['source-audit', project, request, createdAt, randomUUID()])
+        : effectiveMode === 'design-challenge'
+          ? JSON.stringify(['design-challenge', session, project, effectiveDigest || request, createdAt, randomUUID()])
+          : JSON.stringify([session, project, request]);
+      const id = `opt-${optKey(idSource)}`;
+      if (state.chains[id]) return structuredClone(state.chains[id]);
       if (entries.length >= STATE_LIMIT) {
-        const oldest = entries.filter(c => c.reported).sort((a, b) => a.createdAt - b.createdAt)[0];
+        const oldest = entries.filter(c => c.reported && c.approvalState !== 'pending').sort((a, b) => a.createdAt - b.createdAt)[0];
         if (!oldest) throw new Error('opt-chain 在途状态达到 200 条上限，请先处理已有编排');
         delete state.chains[oldest.id];
       }
-      const chain = { id, session, project, request, stage: 'explore', round: 1, attempt: 1, status: 'active', createdAt: now(), evidence: [], evidencePath: path.join(directory, `${id}.json`) };
+      const chain = {
+        id,
+        mode: effectiveMode,
+        backgroundAudit: isBackgroundAudit,
+        session: session || null,
+        project,
+        request,
+        stage: 'explore',
+        round: 1,
+        attempt: 1,
+        status: 'active',
+        createdAt,
+        evidence: [],
+        evidencePath: path.join(directory, `${id}.json`),
+      };
+      if (planDigest) chain.planDigest = String(planDigest);
+      if (isBackgroundAudit) chain.directions = normalizeAuditDirections(directions || request.directions);
+      if (triggerSource) chain.triggerSource = String(triggerSource);
       if (consoleUrl) chain.consoleUrl = consoleUrl;
       state.chains[id] = chain;
       let initialEnvironment = null;
@@ -169,6 +280,39 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       save(state);
       return structuredClone(chain);
     });
+  }
+  async function approveSourceAudit(chainId, { approve = true, by = '主人', source = 'web', createDag } = {}) {
+    return locked(async () => {
+      const state = readState(root);
+      const chain = state.chains[String(chainId || '')];
+      if (!chain || chain.mode !== 'source-audit') throw new Error('源码体检记录不存在');
+      if (chain.status !== 'done' || !chain.auditOutcome?.hasHighValue) throw new Error('该体检没有等待确认的高价值存活项');
+      if (chain.approvalState === 'approved' || chain.approvalState === 'dismissed') {
+        return structuredClone(chain);
+      }
+      if (!approve) {
+        chain.approvalState = 'dismissed';
+        chain.dismissedAt = now();
+        chain.dismissedBy = by;
+        chain.dismissedSource = source;
+        evidence(chain); save(state);
+        return structuredClone(chain);
+      }
+      if (typeof createDag !== 'function') throw new Error('缺少 DAG 创建通道，无法自动建 DAG 执行');
+      const plan = chain.candidatePlan || buildSourceAuditDagPlan(chain, chain.auditOutcome);
+      chain.candidatePlan = plan;
+      const created = await createDag(structuredClone(chain), structuredClone(plan));
+      chain.approvalState = 'approved';
+      chain.dagRunId = created?.runId || null;
+      chain.approvedAt = now();
+      chain.approvedBy = by;
+      chain.approvedSource = source;
+      evidence(chain); save(state);
+      return structuredClone(chain);
+    });
+  }
+  function list() {
+    return Object.values(readOptChainState(root).chains).map(chain => structuredClone(chain));
   }
   async function sweep() {
     return locked(async () => {
@@ -214,7 +358,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       return result;
     });
   }
-  return { register, sweep };
+  return { register, sweep, approveSourceAudit, list };
 }
 
 export async function resolveOptStageLaunch({ root, platform, model }) {

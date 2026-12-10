@@ -386,6 +386,37 @@ export function renderCloseoutAskCard(session) {
 }
 
 // 右侧会话工作区：单张会话卡（沿用 Codex App 会话布局：转录 + 排队芯片 + 输入框 + 操作）。
+function renderChallengeSteps(steps = []) {
+  const strip = el('div', 'progress-strip');
+  for (const step of steps) {
+    const cls = step.state === 'done' ? 'pstep done' : step.state === 'now' ? 'pstep now' : step.state === 'failed' ? 'pstep failed' : 'pstep';
+    const icon = step.state === 'done' ? '✓' : step.state === 'now' ? '●' : step.state === 'failed' ? '✗' : '○';
+    const box = el('div', cls);
+    box.dataset.step = step.key || '';
+    box.dataset.stepState = step.state || 'pending';
+    box.append(el('div', 'pstep-title', `${icon} ${step.label || ''}`));
+    if (step.detail) box.append(el('div', 'pstep-detail', step.detail));
+    strip.append(box);
+  }
+  return strip;
+}
+
+function designChallengeButtonSpec(challenge) {
+  if (!challenge || typeof challenge !== 'object') {
+    return { text: '启动设计挑战（暂不可用）', cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'blocked', reason: '正在评估设计挑战就绪条件…', steps: [] };
+  }
+  if (challenge.ready && challenge.color === 'green') {
+    return { text: '⚡ 启动设计挑战（就绪）', cls: 'challenge-btn green', disabled: false, color: 'green', status: 'ready', reason: challenge.reason || '', steps: [] };
+  }
+  if (challenge.status === 'running') {
+    return { text: `设计挑战运行中（第 ${challenge.round || 1}/${challenge.maxRounds || 2} 轮）…`, cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'running', reason: challenge.reason || '', steps: challenge.steps || [] };
+  }
+  if (challenge.status === 'done') {
+    return { text: '本版方案已挑战（修改后可再开）', cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'done', reason: challenge.reason || '', steps: challenge.steps || [] };
+  }
+  return { text: '启动设计挑战（暂不可用）', cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'blocked', reason: challenge.reason || '当前暂不适合启动设计挑战。', steps: [] };
+}
+
 export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [] } = {}) {
   const card = el('article', 'run-card session-card');
   card.dataset.session = session.id; card.dataset.ws = `s:${session.id}`;
@@ -420,6 +451,33 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   card.append(...renderCloseoutAskCard(session));
 
   const closed = ['closing', 'closed'].includes(session.status);
+  // 设计会话顶栏操作区（design-challenge-button）：与「确认计划 · 放行落盘」并列，系统判断灰/绿并展示原因与三棒进度。
+  if ((session.kind || 'scheduling') === 'design' && !closed) {
+    const spec = designChallengeButtonSpec(session.designChallenge);
+    const bar = el('div', 'session-action-bar');
+    bar.dataset.challengeBar = session.id;
+    const stageInfo = el('div', 'session-action-bar-info');
+    stageInfo.append(
+      el('strong', '', '设计方案把关'),
+      el('div', 'row-meta', session.planApproved ? '阶段：已放行落盘' : '阶段：方案评审中 · 未放行落盘'),
+    );
+    const barButtons = el('div', 'session-action-bar-buttons');
+    const challengeBtn = button(spec.text, 'design-challenge', session.id, spec.cls);
+    challengeBtn.disabled = spec.disabled;
+    challengeBtn.dataset.challengeColor = spec.color;
+    challengeBtn.dataset.challengeStatus = spec.status;
+    if (spec.reason) challengeBtn.title = spec.reason;
+    barButtons.append(challengeBtn);
+    if (!session.planApproved) barButtons.append(button('确认计划 · 放行落盘', 'approve-plan', session.id, 'primary'));
+    bar.append(stageInfo, barButtons);
+    card.append(bar);
+    if (spec.reason) {
+      const reasonBanner = el('div', `challenge-banner ${spec.status === 'ready' || spec.status === 'done' ? 'ok' : 'warn'}`, spec.reason);
+      reasonBanner.dataset.challengeReason = session.id;
+      card.append(reasonBanner);
+    }
+    if (spec.steps.length) card.append(renderChallengeSteps(spec.steps));
+  }
   const log = el('div', 'chat-log');
   for (const message of session.messages || []) log.append(chatBubble(message));
   for (const item of pending) log.append(pendingMessageBubble(session.id, item));
@@ -551,7 +609,6 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     }
     const actions = el('div', 'actions');
     actions.append(button('产物', 'artifact-list', session.id, 'secondary'));
-    if ((session.kind || 'scheduling') === 'design' && !session.planApproved) actions.append(button('确认计划 · 放行落盘', 'approve-plan', session.id, 'primary'));
     if ((session.kind || 'scheduling') === 'design') actions.append(button('确认执行范围 →', 'design-authorize', session.id, 'secondary'));
     actions.append(button('关闭会话', 'close-session', session.id, 'danger'));
     card.append(actions);
@@ -589,11 +646,98 @@ export function renderDesignConfirmCards(sessions = []) {
   });
 }
 
-export function renderCards(snapshot, rules = [], sessions = []) {
+export function renderSourceAuditCards(pendingCards = []) {
+  return (pendingCards || []).map(item => {
+    const box = el('article', 'decision-card source-audit-approval-card');
+    box.dataset.card = `audit-${item.id}`;
+    box.dataset.sourceAuditCard = item.id;
+    const top = el('div', 'run-top');
+    const title = item.card?.title || `源码优化体检发现 ${(item.findings || []).length} 项高价值优化（${item.projectLabel || projectName(item.project || '')}）`;
+    top.append(el('div', 'run-name', title), badge('待确认', 'warn'));
+    box.append(top, projectChip(item.project || ''), el('p', 'decision-text', item.card?.text || '后台只读源码体检筛出高价值存活项，批准后将自动建 DAG 执行开发与独立审阅。'));
+    if (Array.isArray(item.findings) && item.findings.length) {
+      const list = el('div', 'audit-findings-list');
+      item.findings.forEach((finding, index) => {
+        const row = el('div', 'audit-finding-row');
+        const info = el('div');
+        info.append(
+          el('strong', '', `${index + 1}. ${finding.title}`),
+          el('div', 'row-meta', `预期收益：${finding.benefit || '—'} · 风险：${finding.risk || '低'}`),
+        );
+        row.append(info, badge('存活', 'good'));
+        list.append(row);
+      });
+      box.append(list);
+    }
+    const actions = el('div', 'actions');
+    actions.append(
+      button('✓ 批准并自动建 DAG 执行', 'source-audit-approve', item.id, 'primary'),
+      button('暂不改动（仅归档体检报告）', 'source-audit-dismiss', item.id, 'secondary'),
+    );
+    box.append(actions);
+    return box;
+  });
+}
+
+export function renderSourceAuditProgress(sourceAudits = { active: [], pendingCards: [], history: [] }) {
+  const active = Array.isArray(sourceAudits?.active) ? sourceAudits.active : [];
+  const history = Array.isArray(sourceAudits?.history) ? sourceAudits.history : [];
+  const nodes = [];
+  for (const audit of active) {
+    const card = el('div', 'source-audit-card');
+    card.dataset.sourceAudit = audit.id;
+    card.dataset.auditStatus = 'active';
+    const top = el('div', 'source-audit-head');
+    const titleBox = el('div');
+    titleBox.append(
+      el('strong', '', `后台源码优化体检 · ${audit.projectLabel || projectName(audit.project || '')}`),
+      el('div', 'row-meta', '无需打开或守着任何会话，Hub 后台自动只读推进'),
+    );
+    top.append(titleBox, badge(`后台只读体检中 · 第 ${audit.round || 1}/${audit.maxRounds || 2} 轮`, 'warn'));
+    card.append(top, renderChallengeSteps(audit.steps || []));
+    nodes.push(card);
+  }
+  if (history.length) {
+    const details = el('details', 'source-audit-history');
+    details.dataset.sourceAuditHistory = '';
+    details.append(el('summary', 'source-audit-history-summary', `查看最近源码体检历史（已归档） · ${history.length} 条`));
+    const list = el('div', 'source-audit-history-list');
+    for (const item of history) {
+      const row = el('div', 'source-audit-history-row');
+      row.dataset.auditHistoryId = item.id;
+      row.dataset.auditState = item.approvalState || item.status || '';
+      const info = el('div');
+      info.append(el('strong', '', `${item.projectLabel || projectName(item.project || '')} · ${formatTime(item.reportedAt || item.createdAt)}`));
+      const note = item.archivedSilent || item.approvalState === 'archived-silent'
+        ? '无高价值存活项，已静默归档（不进「待我处理」、不打扰）'
+        : item.approvalState === 'approved'
+          ? `主人已批准并自动建 DAG 执行（${item.dagRunId || item.planId || '已启动'}）`
+          : item.approvalState === 'dismissed'
+            ? '主人选择暂不改动，仅归档体检报告'
+            : `体检未完成：${item.error || '异常停止'}`;
+      info.append(el('div', 'row-meta', note));
+      const tag = item.archivedSilent || item.approvalState === 'archived-silent'
+        ? badge('静默归档', 'good')
+        : item.approvalState === 'approved'
+          ? badge('已建 DAG', 'good')
+          : item.approvalState === 'dismissed'
+            ? badge('已归档', '')
+            : badge('异常', 'bad');
+      row.append(info, tag);
+      list.append(row);
+    }
+    details.append(list);
+    nodes.push(details);
+  }
+  return nodes;
+}
+
+export function renderCards(snapshot, rules = [], sessions = [], sourceAudits = null) {
   const cards = (snapshot.cards || []).filter(card => ['open', 'decided'].includes(card.state));
   const designCards = renderDesignConfirmCards(sessions);
-  if (!cards.length && !designCards.length) return [el('div', 'empty', '没有等待您回答的卡片。')];
-  return [...designCards, ...cards.map(card => {
+  const auditCards = renderSourceAuditCards(sourceAudits?.pendingCards || []);
+  if (!cards.length && !designCards.length && !auditCards.length) return [el('div', 'empty', '没有等待您回答的卡片。')];
+  return [...auditCards, ...designCards, ...cards.map(card => {
     const box = el('article', 'decision-card'); box.dataset.card = String(card.id); const top = el('div', 'run-top'); top.append(el('div', 'run-name', card.title), badge(statusLabel(card.state), card.state === 'open' ? 'warn' : 'good'));
     const meta = el('div', 'row-meta', `规则 · ${card.rule || '未关联'} · ${formatTime(card.createdAt)}`);
     box.append(top, projectChip(projectForCard(card, rules)), meta, el('p', 'decision-text', card.text || ''));
