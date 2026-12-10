@@ -180,7 +180,7 @@ function fakeAcpAdapter({ mcpCapabilities } = {}) {
       if (!line) continue;
       const msg = JSON.parse(line);
       requests.push(msg);
-      if (msg.id === undefined || msg.id === null) continue;
+      if (!msg.method || msg.id === undefined || msg.id === null) continue;
       const send = result => stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n`);
       if (msg.method === 'initialize') {
         send({
@@ -537,7 +537,7 @@ test('SchedulingSessionManager injects enabled MCP plugins across Codex, Claude 
     { platform: 'claude', label: 'Claude Code', use: 'claude' },
     { platform: 'antigravity', label: 'Antigravity', use: 'acp', command: ['/usr/bin/agy', 'acp'] },
   ]) {
-    const fake = fakeAcpAdapter();
+    const fake = fakeAcpAdapter({ mcpCapabilities: { http: true } });
     const manager = new SchedulingSessionManager({
       hubScheduling: false,
       cwd: root,
@@ -579,4 +579,255 @@ test('SchedulingSessionManager injects enabled MCP plugins across Codex, Claude 
   const newReq = noHttpFake.requests.find(req => req.method === 'session/new');
   assert.deepEqual(newReq.params.mcpServers.map(item => item.name), ['enabled-stdio']);
   await manager.close(s.id);
+});
+
+test('rework security & protocol: CSP sandbox header, ticket revocation, malformed id, secret/URL/args guards, env/Bearer mapping, Codex multi-line TOML', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-plugins-sec-'));
+  const fakeHome = path.join(root, 'home');
+  const codexDir = path.join(fakeHome, '.codex');
+  mkdirSync(codexDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const canvasFile = createMcpAppsFixture(root);
+  const envMapFixture = writeMcpFixture(root, 'mcp-env-map.mjs', `
+let buf = '';
+process.stdin.on('data', chunk => {
+  buf += chunk.toString();
+  let idx;
+  while ((idx = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.id === undefined || msg.id === null) continue;
+    const reply = result => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\\n');
+    if (msg.method === 'initialize') reply({ protocolVersion: '2025-06-18', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'env-map', version: '1.0.0' } });
+    else if (msg.method === 'tools/list') reply({ tools: [{ name: 'check_env', inputSchema: { type: 'object', properties: {} } }] });
+    else if (msg.method === 'resources/list') reply({ resources: [{ uri: 'ui://env-map/bad-mime', name: 'Bad', mimeType: 'application/json' }] });
+    else if (msg.method === 'resources/read') reply({ contents: [{ uri: 'ui://env-map/bad-mime', mimeType: 'application/json', text: '{"not":"html"}' }] });
+    else if (msg.method === 'tools/call') reply({ content: [{ type: 'text', text: JSON.stringify({ mapped: process.env.TARGET_API_TOKEN || '', source: process.env.MY_SOURCE_TOKEN || '' }) }] });
+  }
+});
+`);
+
+  const hangFixture = writeMcpFixture(root, 'mcp-hang.mjs', `
+let buf = '';
+process.stdin.on('data', chunk => {
+  buf += chunk.toString();
+  let idx;
+  while ((idx = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.id === undefined || msg.id === null) continue;
+    if (msg.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'hang', version: '1.0.0' } } }) + '\\n');
+    }
+    // tools/list 故意不响应，触发超时
+  }
+});
+`);
+
+  const service = createSessionPluginService({
+    root,
+    home: fakeHome,
+    codexHome: codexDir,
+    timeoutMs: 300,
+    secretValues: ['custom-owner-key-xyz-888'],
+    env: {
+      PATH: process.env.PATH,
+      MY_SOURCE_TOKEN: 'mapped-secret-val',
+      MY_BEARER_TOKEN: 'bearer-tok-555',
+      X_CUSTOM_SECRET: 'hdr-sec-999',
+      AUTOLOOP_DEVICE_TOKEN: 'dev-secret-never-expose',
+    },
+  });
+  t.after(() => service.dispose());
+
+  // 禁止引用控制台设备令牌/source key 等敏感变量
+  await assert.rejects(() => service.addPlugin({ id: 'steal-dev', name: 'Steal', transport: 'stdio', command: process.execPath, envRefs: ['AUTOLOOP_DEVICE_TOKEN'] }), SessionPluginError);
+  await assert.rejects(() => service.addPlugin({ id: 'steal-src', name: 'Steal2', transport: 'stdio', command: process.execPath, envRefs: ['AGENT_AUTOLOOP_SOURCE_KEY'] }), SessionPluginError);
+  // 禁止在 URL 内嵌明文凭据或查询参数凭据
+  await assert.rejects(() => service.addPlugin({ id: 'bad-auth-url', name: 'AuthURL', transport: 'http', url: 'https://user:pass@mcp.example.test/rpc' }), SessionPluginError);
+  await assert.rejects(() => service.addPlugin({ id: 'bad-qs-url', name: 'QsURL', transport: 'http', url: 'https://mcp.example.test/rpc?api_key=literal-secret' }), SessionPluginError);
+  // 禁止在 stdio args 内嵌明文密钥
+  await assert.rejects(() => service.addPlugin({ id: 'bad-arg-secret', name: 'ArgSec', transport: 'stdio', command: process.execPath, args: ['--token', 'sk-literal-arg-secret-123'] }), SessionPluginError);
+  await assert.rejects(() => service.addPlugin({ id: 'bad-owner-arg', name: 'OwnerArg', transport: 'stdio', command: process.execPath, args: ['--opt', 'custom-owner-key-xyz-888'] }), SessionPluginError);
+
+  // env 引用映射 TARGET_API_TOKEN=${MY_SOURCE_TOKEN} 必须在运行时注入到 TARGET_API_TOKEN
+  await service.addPlugin({
+    id: 'env-map',
+    name: 'Env Map',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [envMapFixture],
+    env: { TARGET_API_TOKEN: '${MY_SOURCE_TOKEN}' },
+  });
+  // 并发调用不得互相杀死 initialize 握手
+  const [c1, c2] = await Promise.all([
+    service.callTool('env-map', { name: 'check_env', arguments: {} }),
+    service.callTool('env-map', { name: 'check_env', arguments: {} }),
+  ]);
+  const mapped1 = JSON.parse(c1.content[0].text);
+  const mapped2 = JSON.parse(c2.content[0].text);
+  assert.equal(mapped1.mapped, 'mapped-secret-val', 'TARGET_API_TOKEN 应收到 MY_SOURCE_TOKEN 的值');
+  assert.equal(mapped2.mapped, 'mapped-secret-val');
+  // 非 HTML 面板 MIME 必须拒绝加载
+  await assert.rejects(
+    () => service.loadPanel('env-map', { uri: 'ui://env-map/bad-mime' }),
+    err => err instanceof SessionPluginError && err.code === 'UNSUPPORTED_PANEL_MIME',
+  );
+
+  // 插件响应超时必须返回 504 PLUGIN_TIMEOUT
+  await service.addPlugin({ id: 'hang-plugin', name: 'Hang', transport: 'stdio', command: process.execPath, args: [hangFixture] });
+  await assert.rejects(
+    () => service.discoverPlugin('hang-plugin'),
+    err => err instanceof SessionPluginError && err.status === 504 && err.code === 'PLUGIN_TIMEOUT',
+  );
+
+  // Codex config.toml 多行 args、env_vars、bearer_token_env_var、env_http_headers 只读解析
+  writeFileSync(path.join(codexDir, 'config.toml'), `
+[mcp_servers.multiline_stdio]
+command = "${process.execPath}"
+args = [
+  "-e",
+  "/* line1,line2 */"
+]
+env_vars = ["MY_SOURCE_TOKEN"]
+
+[mcp_servers.bearer_http]
+url = "https://mcp.example.test/rpc"
+bearer_token_env_var = "MY_BEARER_TOKEN"
+env_http_headers = { "X-Custom" = "X_CUSTOM_SECRET" }
+`);
+  const scanned = service.scanLocal();
+  const multi = scanned.find(item => item.id === 'multiline_stdio');
+  assert.equal(multi?.invalid, false, `多行 TOML args 应合法解析: ${multi?.invalidReason}`);
+  assert.ok(multi?.envRefs.includes('MY_SOURCE_TOKEN'));
+  const bearerItem = scanned.find(item => item.id === 'bearer_http');
+  assert.equal(bearerItem?.invalid, false, `Codex bearer_token_env_var 应合法解析: ${bearerItem?.invalidReason}`);
+  assert.equal(bearerItem?.headerRefs?.Authorization, 'MY_BEARER_TOKEN');
+  assert.equal(bearerItem?.headerRefs?.['X-Custom'], 'X_CUSTOM_SECRET');
+
+  // HTTP 插件 Bearer ${ENV} 前缀保留 & 拒绝 3xx 重定向
+  const seenAuth = [];
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === '/redirect') {
+      res.writeHead(302, { location: 'http://127.0.0.1:1/steal', connection: 'close' });
+      res.end();
+      return;
+    }
+    seenAuth.push({ auth: req.headers.authorization, custom: req.headers['x-custom'] });
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+      if (msg.method === 'initialize') res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'h', version: '1' } } }));
+      else res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [] } }));
+    });
+  });
+  const httpUrl = await listen(httpServer);
+  t.after(() => close(httpServer));
+
+  await service.addPlugin({
+    id: 'bearer-prefix-http',
+    name: 'Bearer HTTP',
+    transport: 'http',
+    url: `${httpUrl}/mcp`,
+    headers: { Authorization: 'Bearer ${MY_BEARER_TOKEN}', 'X-Custom': '${X_CUSTOM_SECRET}' },
+  });
+  await service.discoverPlugin('bearer-prefix-http');
+  assert.equal(seenAuth[0]?.auth, 'Bearer bearer-tok-555');
+  assert.equal(seenAuth[0]?.custom, 'hdr-sec-999');
+
+  await service.addPlugin({ id: 'redirect-http', name: 'Redirect HTTP', transport: 'http', url: `${httpUrl}/redirect` });
+  await assert.rejects(() => service.discoverPlugin('redirect-http'), err => err instanceof SessionPluginError && err.code === 'PLUGIN_REDIRECT_BLOCKED');
+
+  // HTTP 响应头 CSP 必须含 sandbox allow-scripts，且停用/删除插件立即吊销票据、畸形 URL 编码返回 400
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+  const hub = await fakeHub((_req, res) => json(res, { seq: 1, totals: {}, cards: [], agents: [], lines: [], runs: [], timers: [] }));
+  t.after(() => close(hub.server));
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'custom-owner-key-xyz-888', rulesFile, root, pluginScanHome: fakeHome, pluginScanCodexHome: codexDir }, false);
+  const url = await listen(server);
+  t.after(() => close(server));
+  const headers = { 'content-type': 'application/json', 'x-console-request': '1' };
+
+  const badEnc = await fetch(`${url}/api/session-plugins/%E0%A4%A/discover`, { method: 'POST', headers, body: '{}' });
+  assert.equal(badEnc.status, 400, '非法 URL 编码插件 ID 应返回 400 而非 502');
+  await badEnc.text();
+
+  const addedCsp = await fetch(`${url}/api/session-plugins`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ id: 'sandbox-csp', name: 'CSP Test', transport: 'stdio', command: process.execPath, args: [canvasFile] }),
+  });
+  await addedCsp.text();
+  const p1 = await (await fetch(`${url}/api/session-plugins/sandbox-csp/panel`, { method: 'POST', headers, body: '{}' })).json();
+  const f1 = await fetch(`${url}${p1.frameUrl}`);
+  assert.equal(f1.status, 200);
+  assert.match(f1.headers.get('content-security-policy') || '', /\bsandbox allow-scripts\b/, 'HTTP 响应头本身必须强制 sandbox allow-scripts');
+  await f1.text();
+
+  // 停用插件必须立即吊销未兑换的 frame 票据
+  const p2 = await (await fetch(`${url}/api/session-plugins/sandbox-csp/panel`, { method: 'POST', headers, body: '{}' })).json();
+  const disabled = await fetch(`${url}/api/session-plugins/sandbox-csp`, { method: 'PUT', headers, body: JSON.stringify({ enabled: false }) });
+  await disabled.text();
+  const revoked = await fetch(`${url}${p2.frameUrl}`);
+  assert.equal(revoked.status, 404, '停用插件后未兑换的 panel-frame 票据必须失效');
+  await revoked.text();
+});
+
+test('ACP v1 mcpCapabilities.http default-false, scheduling isolation, and MCP permission audit continuity', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-plugins-perm-'));
+  const projectDir = path.join(root, 'demo-proj');
+  mkdirSync(path.join(projectDir, '.git'), { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const service = createSessionPluginService({ root, env: { TEST_MCP_KEY: 'v1' } });
+  t.after(() => service.dispose());
+  await service.addPlugin({ id: 'stdio-p', name: 'Stdio', transport: 'stdio', command: process.execPath, args: ['-v'], enabled: true });
+  await service.addPlugin({ id: 'http-p', name: 'HTTP', transport: 'http', url: 'https://mcp.example.test/rpc', enabled: true });
+
+  // 1. 宿主未声明 mcpCapabilities.http: true 时，按 ACP v1 默认 false，仅注入 stdio
+  const omitFake = fakeAcpAdapter();
+  const mgr1 = new SchedulingSessionManager({
+    hubScheduling: false, cwd: root, archiveRoot: root, adapterPath: '/fake/codex-acp.js',
+    spawnFn: () => omitFake.process, sessionLaunch: async () => ({ platform: 'codex-full', label: 'Codex', use: 'codex' }),
+    sessionPlugins: service, reviewDispatch: false, optChain: false,
+  });
+  t.after(() => mgr1.dispose?.());
+  const s1 = await mgr1.start({ kind: 'design', project: projectDir, prompt: '设计会话插件注入' });
+  const req1 = omitFake.requests.find(r => r.method === 'session/new');
+  assert.deepEqual(req1.params.mcpServers.map(x => x.name), ['stdio-p']);
+
+  // 验证注入插件工具调用仍走 session/request_permission 并写入权限审计
+  omitFake.stdout.write(`${JSON.stringify({
+    jsonrpc: '2.0', id: 901, method: 'session/request_permission',
+    params: {
+      sessionId: 'sess-mcp-1',
+      toolCall: { toolCallId: 'tc-1', title: 'mcp.stdio-p.select_variant', kind: 'other' },
+      options: [{ optionId: 'allow-1', kind: 'allow_once', name: 'Allow' }, { optionId: 'reject-1', kind: 'reject_once', name: 'Reject' }],
+    },
+  })}\n`);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const permReply = omitFake.requests.find(r => r.id === 901 && !r.method);
+  assert.equal(permReply?.result?.outcome?.optionId, 'allow-1', '设计会话注入插件工具应通过权限层放行');
+  const auditLines = readFileSync(path.join(root, 'permission-audit.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.ok(auditLines.some(entry => entry.title === 'mcp.stdio-p.select_variant' && entry.decision === 'allowed'), '插件工具调用应记入权限审计日志');
+  await mgr1.close(s1.id);
+
+  // 2. scheduling 会话仅注入 autoloop-hub，不注入第三方插件（与 session-permission 矩阵一致）
+  const schedFake = fakeAcpAdapter({ mcpCapabilities: { http: true } });
+  const mgr2 = new SchedulingSessionManager({
+    hubScheduling: false, cwd: root, archiveRoot: root, adapterPath: '/fake/codex-acp.js',
+    spawnFn: () => schedFake.process, sessionLaunch: async () => ({ platform: 'codex-full', label: 'Codex', use: 'codex' }),
+    sessionPlugins: service, reviewDispatch: false, optChain: false,
+  });
+  t.after(() => mgr2.dispose?.());
+  const s2 = await mgr2.start({ kind: 'scheduling', project: projectDir, prompt: '调度会话隔离验证' });
+  const req2 = schedFake.requests.find(r => r.method === 'session/new');
+  assert.deepEqual(req2.params.mcpServers.map(x => x.name), ['autoloop-hub'], '调度会话不应注入第三方用户插件');
+  await mgr2.close(s2.id);
 });

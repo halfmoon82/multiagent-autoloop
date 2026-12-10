@@ -183,17 +183,21 @@ export function securityHeaders() {
   return { 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' };
 }
 export function jsonResponse(res, status, value) { res.writeHead(status, { ...securityHeaders(), 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)); }
-// 插件隔离沙箱面板响应头：配合 <iframe sandbox="allow-scripts">（无 allow-same-origin）的不透明源承载 MCP Apps；
-// 禁外连（connect-src 'none'）、仅同源控制台可嵌（frame-ancestors 'self'），与服务端通信只能经受控 postMessage 桥。
+// 插件隔离沙箱面板响应头：HTTP 层本身强制 sandbox allow-scripts（配合 <iframe sandbox="allow-scripts"> 双重隔离，
+// 即使直接顶层访问也处于 opaque null 源），禁外连（connect-src 'none'）、仅同源控制台可嵌（frame-ancestors 'self'）。
 function sendPluginSandboxHtml(res, html) {
   res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8',
-    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+    'content-security-policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
     'cache-control': 'no-store',
   });
   res.end(String(html ?? ''));
+}
+function decodePluginId(raw) {
+  try { return decodeURIComponent(raw); }
+  catch { throw new RequestError(400, '插件 ID 编码不合法'); }
 }
 // 允许 inline 预览的类型（浏览器原生可渲染，无脚本执行面）。
 const INLINE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf' };
@@ -546,7 +550,7 @@ async function handleApi(config, req, res, url) {
   let pluginFrameMatch;
   if (req.method === 'GET' && (pluginFrameMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/panel-frame$/))) {
     if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
-    const entry = config.sessionPlugins.redeemPanelFrameTicket(decodeURIComponent(pluginFrameMatch[1]), url.searchParams.get('token'));
+    const entry = config.sessionPlugins.redeemPanelFrameTicket(decodePluginId(pluginFrameMatch[1]), url.searchParams.get('token'));
     if (!entry) return jsonResponse(res, 404, { error: '插件面板凭证无效或已过期，请刷新面板' });
     sendPluginSandboxHtml(res, entry.html);
     return true;
@@ -803,26 +807,26 @@ async function handleApi(config, req, res, url) {
     }
     let pluginMatch;
     if (req.method === 'PUT' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)$/))) {
-      return jsonResponse(res, 200, { plugin: await config.sessionPlugins.updatePlugin(decodeURIComponent(pluginMatch[1]), body) });
+      return jsonResponse(res, 200, { plugin: await config.sessionPlugins.updatePlugin(decodePluginId(pluginMatch[1]), body) });
     }
     if (req.method === 'DELETE' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)$/))) {
-      return jsonResponse(res, 200, await config.sessionPlugins.removePlugin(decodeURIComponent(pluginMatch[1])));
+      return jsonResponse(res, 200, await config.sessionPlugins.removePlugin(decodePluginId(pluginMatch[1])));
     }
     if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/discover$/))) {
-      return jsonResponse(res, 200, await config.sessionPlugins.discoverPlugin(decodeURIComponent(pluginMatch[1])));
+      return jsonResponse(res, 200, await config.sessionPlugins.discoverPlugin(decodePluginId(pluginMatch[1])));
     }
     if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/panel$/))) {
-      const pluginId = decodeURIComponent(pluginMatch[1]);
+      const pluginId = decodePluginId(pluginMatch[1]);
       const loaded = await config.sessionPlugins.loadPanel(pluginId, { uri: body.uri ? String(body.uri) : null });
       const { frameUrl } = config.sessionPlugins.createPanelFrameTicket(pluginId, loaded);
       return jsonResponse(res, 200, { plugin: loaded.plugin, uri: loaded.uri, mimeType: loaded.mimeType, frameUrl, tools: loaded.tools });
     }
     if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/call$/))) {
-      const result = await config.sessionPlugins.callTool(decodeURIComponent(pluginMatch[1]), { name: body.name, arguments: body.arguments || {} });
+      const result = await config.sessionPlugins.callTool(decodePluginId(pluginMatch[1]), { name: body.name, arguments: body.arguments ?? {} });
       return jsonResponse(res, 200, { result });
     }
     if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/reconnect$/))) {
-      return jsonResponse(res, 200, await config.sessionPlugins.reconnectPlugin(decodeURIComponent(pluginMatch[1])));
+      return jsonResponse(res, 200, await config.sessionPlugins.reconnectPlugin(decodePluginId(pluginMatch[1])));
     }
   }
   // 管理后台「最大会话数」：校验通过才落盘（状态锁内原子替换 config.json），
@@ -1040,12 +1044,13 @@ function wrapSpokenConfirm(sessions, service) {
 }
 
 export function createConsoleServer(config, schedulingSessions) {
-  const sessionPlugins = config.sessionPlugins || createSessionPluginService({
+  const sessionPlugins = config.sessionPlugins === false ? null : (config.sessionPlugins || createSessionPluginService({
     root: config.root || null,
     ...(config.pluginScanHome ? { home: config.pluginScanHome } : {}),
     ...(config.pluginScanCodexHome ? { codexHome: config.pluginScanCodexHome } : {}),
     ...(config.pluginEnv ? { env: config.pluginEnv } : {}),
-  });
+    ...(config.ownerKey ? { secretValues: [config.ownerKey] } : {}),
+  }));
   // schedulingSessions === false 为显式关闭会话：用 NULL_SESSIONS，不装配真实管理器。
   // undefined/null 走默认装配；其余对象按注入件使用。
   if (schedulingSessions === false) schedulingSessions = NULL_SESSIONS;
@@ -1132,6 +1137,6 @@ export function createConsoleServer(config, schedulingSessions) {
     huawei: config.huaweiPush, consoleName: config.consoleName || null, publicHost: config.publicHost || null, listTargets: () => deviceAuth.listPushTargets(),
     log: record => { try { console.error(JSON.stringify(record)); } catch { /* 忽略编码异常 */ } notifyLog(record); },
   });
-  server.on('close', () => { schedulingSessions.dispose?.(); sessionPlugins.dispose?.(); });
+  server.on('close', () => { schedulingSessions.dispose?.(); sessionPlugins?.dispose?.(); });
   return server;
 }

@@ -208,8 +208,15 @@ const fakeSession = {
   updatedAt: '2026-12-10T10:00:05Z',
 };
 
+const fakeSchedulingSession = {
+  ...fakeSession,
+  id: 'sess-scheduling-first',
+  kind: 'scheduling',
+  title: '调度会话（排在首位，不应误收普通会话插件消息）',
+};
+
 const sessions = {
-  async list() { return [fakeSession]; },
+  async list() { return [fakeSchedulingSession, fakeSession]; },
   async listArchived() { return []; },
   async restoreFromHub() {},
   dispose() {},
@@ -401,6 +408,26 @@ try {
   // 重连成功后草稿仍完好保留
   const draftAfterRecover = await page.evaluate(() => document.querySelector('form[data-action="session-message"] textarea[name="message"]')?.value || '');
   assert.ok(draftAfterRecover.includes(initialDraft), '重连恢复后左侧草稿仍应完好保留');
+
+  // 6. 验证 HTTP 响应头 CSP sandbox allow-scripts：即使在顶层新标签直接打开 panel-frame，也处于 opaque null 源、无法读存储/Cookie
+  const directPanelRes = await fetch(`${url}/api/session-plugins/design-canvas/panel`, {
+    method: 'POST', headers: writeHeaders, body: '{}',
+  });
+  const directPanel = await directPanelRes.json();
+  const directPage = await context.newPage();
+  await directPage.goto(`${url}${directPanel.frameUrl}`);
+  // atomic-ok: 独立顶层沙箱页面的 page-level evaluate，不涉及定时重建元素
+  const directIso = await directPage.evaluate(() => {
+    let storageBlocked = false;
+    let cookieBlocked = false;
+    try { void window.localStorage.getItem('x'); } catch { storageBlocked = true; }
+    try { void document.cookie; } catch { cookieBlocked = true; }
+    return { origin: window.origin, storageBlocked, cookieBlocked };
+  });
+  await directPage.close();
+  assert.equal(directIso.origin, 'null', '顶层直开 panel-frame 必须由 HTTP CSP sandbox 隔离为 opaque null 源');
+  assert.equal(directIso.storageBlocked, true, '顶层直开 panel-frame 必须禁止访问控制台 localStorage');
+  assert.equal(directIso.cookieBlocked, true, '顶层直开 panel-frame 必须禁止访问控制台 cookie');
 
   assert.deepEqual(pageErrors, [], `页面不应出现未捕获异常：${pageErrors.join('; ')}`);
   console.log('browser-session-plugins.spec.mjs: ALL PASSED');

@@ -52,6 +52,7 @@ export function initSessionPlugins({
   let headerEntryBtn = null;
   let importDialog = null;
   let addDialog = null;
+  let panelOpSeq = 0;
 
   const enabledCount = () => state.plugins.filter(plugin => plugin.enabled).length;
   const triggerLabel = () => {
@@ -135,6 +136,7 @@ export function initSessionPlugins({
   }
 
   function closePane() {
+    panelOpSeq++;
     state.open = false;
     iframeEl = null;
     const host = ensurePaneHost();
@@ -157,6 +159,7 @@ export function initSessionPlugins({
   }
 
   async function openList() {
+    panelOpSeq++;
     state.open = true;
     state.mode = 'list';
     state.panelError = null;
@@ -179,6 +182,7 @@ export function initSessionPlugins({
       state.plugins = state.plugins.map(item => (item.id === id ? updated : item));
       toast(updated.enabled ? `已启用插件「${updated.name}」（新建会话自动注入）` : `已停用插件「${updated.name}」`);
       if (!updated.enabled && state.activePluginId === id && state.mode === 'panel') {
+        panelOpSeq++;
         state.mode = 'list';
         state.panelData = null;
         iframeEl = null;
@@ -228,6 +232,7 @@ export function initSessionPlugins({
       });
       state.plugins = state.plugins.filter(item => item.id !== id);
       if (state.activePluginId === id) {
+        panelOpSeq++;
         state.activePluginId = null;
         state.panelData = null;
         state.panelError = null;
@@ -245,6 +250,7 @@ export function initSessionPlugins({
   }
 
   async function openSandboxPanel(id) {
+    const seq = ++panelOpSeq;
     const plugin = state.plugins.find(item => item.id === id);
     state.open = true;
     state.activePluginId = id;
@@ -257,12 +263,15 @@ export function initSessionPlugins({
         method: 'POST',
         body: JSON.stringify({}),
       });
+      if (seq !== panelOpSeq || !state.open || state.activePluginId !== id) return false;
       if (data.plugin) {
         state.plugins = state.plugins.map(item => (item.id === id ? data.plugin : item));
       }
       state.panelData = data;
       state.mode = 'panel';
+      return true;
     } catch (error) {
+      if (seq !== panelOpSeq || !state.open || state.activePluginId !== id) return false;
       state.panelData = null;
       iframeEl = null;
       state.mode = 'error';
@@ -272,14 +281,18 @@ export function initSessionPlugins({
         message: error.message || '插件面板加载失败',
         code: error.code || 'PLUGIN_ERROR',
       };
+      return false;
     } finally {
-      state.busyId = null;
-      syncTriggerButtons();
-      renderPane();
+      if (seq === panelOpSeq) {
+        state.busyId = null;
+        syncTriggerButtons();
+        renderPane();
+      }
     }
   }
 
   async function retryPlugin(id) {
+    const seq = ++panelOpSeq;
     const plugin = state.plugins.find(item => item.id === id);
     state.busyId = id;
     renderPane();
@@ -288,12 +301,14 @@ export function initSessionPlugins({
         method: 'POST',
         body: JSON.stringify({}),
       });
+      if (seq !== panelOpSeq || !state.open) return;
       if (reconnected.plugin) {
         state.plugins = state.plugins.map(item => (item.id === id ? reconnected.plugin : item));
       }
-      await openSandboxPanel(id);
-      toast(`插件「${plugin?.name || id}」已重新连接`);
+      const opened = await openSandboxPanel(id);
+      if (opened) toast(`插件「${plugin?.name || id}」已重新连接`);
     } catch (error) {
+      if (seq !== panelOpSeq || !state.open) return;
       state.mode = 'error';
       state.panelError = {
         pluginId: id,
@@ -320,31 +335,34 @@ export function initSessionPlugins({
     const msg = event.data;
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') return;
     const { id, method, params } = msg;
+    const validId = typeof id === 'string' || typeof id === 'number' ? id : undefined;
 
     if (!ALLOWED_BRIDGE_METHODS.has(method)) {
-      if (id !== undefined) {
-        postToFrame({ jsonrpc: '2.0', id, error: { code: -32601, message: '沙箱桥不允许的方法' } });
+      if (validId !== undefined) {
+        postToFrame({ jsonrpc: '2.0', id: validId, error: { code: -32601, message: '沙箱桥不允许的方法' } });
       }
       return;
     }
 
     if (method === 'ui/initialize') {
       const selected = getSelectedSession();
-      postToFrame({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: '2026-01-26',
-          hostInfo: { name: 'NoMoTo', version: '2.0.0' },
-          hostCapabilities: { tools: { call: true }, message: { send: true } },
-          hostContext: {
-            theme: 'light',
-            displayMode: 'inline',
-            pluginId: state.activePluginId,
-            sessionId: selected?.id || null,
+      if (validId !== undefined) {
+        postToFrame({
+          jsonrpc: '2.0',
+          id: validId,
+          result: {
+            protocolVersion: '2026-01-26',
+            hostInfo: { name: 'NoMoTo', version: '2.0.0' },
+            hostCapabilities: { tools: { call: true }, message: { send: true } },
+            hostContext: {
+              theme: 'light',
+              displayMode: 'inline',
+              pluginId: state.activePluginId,
+              sessionId: selected?.id || null,
+            },
           },
-        },
-      });
+        });
+      }
       return;
     }
 
@@ -370,25 +388,31 @@ export function initSessionPlugins({
         onPluginMessage(text);
         toast('已将插件选中结果填入当前会话输入框');
       }
-      if (id !== undefined) postToFrame({ jsonrpc: '2.0', id, result: { accepted: Boolean(text) } });
+      if (validId !== undefined) postToFrame({ jsonrpc: '2.0', id: validId, result: { accepted: Boolean(text) } });
       return;
     }
 
     if (method === 'tools/call') {
       const pluginId = state.activePluginId;
-      if (!pluginId) return;
+      const sourceFrame = iframeEl;
+      if (!pluginId || !sourceFrame) return;
       try {
+        const safeArgs = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+          ? params.arguments : {};
         const res = await api(`/api/session-plugins/${encodeURIComponent(pluginId)}/call`, {
           method: 'POST',
           body: JSON.stringify({
             name: String(params?.name || ''),
-            arguments: params?.arguments && typeof params.arguments === 'object' ? params.arguments : {},
+            arguments: safeArgs,
           }),
         });
-        if (id !== undefined) postToFrame({ jsonrpc: '2.0', id, result: res.result });
+        // 若异步调用期间面板已关闭或已切换插件，丢弃过期回执，绝不跨插件投递。
+        if (iframeEl !== sourceFrame || !state.open || state.activePluginId !== pluginId) return;
+        if (validId !== undefined) postToFrame({ jsonrpc: '2.0', id: validId, result: res.result });
       } catch (error) {
-        if (id !== undefined) {
-          postToFrame({ jsonrpc: '2.0', id, error: { code: -32000, message: error.message || '工具调用失败' } });
+        if (iframeEl !== sourceFrame || !state.open || state.activePluginId !== pluginId) return;
+        if (validId !== undefined) {
+          postToFrame({ jsonrpc: '2.0', id: validId, error: { code: -32000, message: error.message || '工具调用失败' } });
         }
         if ((error.status || 0) >= 500) {
           const plugin = state.plugins.find(item => item.id === pluginId);
@@ -650,7 +674,11 @@ export function initSessionPlugins({
         const nameText = `${candidate.name}（来自 ${candidate.hostLabel} · ${candidate.hasPanel ? '带标准面板' : '仅工具'}）`;
         detail.append(el('strong', '', nameText));
         const notes = [candidate.transport.toUpperCase()];
-        if (candidate.envRefs?.length) notes.push(`凭据按环境变量引用：${candidate.envRefs.join(', ')}`);
+        const refNames = [
+          ...(candidate.envRefs || []),
+          ...Object.values(candidate.headerRefs || {}),
+        ];
+        if (refNames.length) notes.push(`凭据按环境变量引用：${refNames.join(', ')}`);
         if (candidate.invalidReason) notes.push(`原因：${candidate.invalidReason}`);
         detail.append(el('div', 'plugin-row-meta', notes.join(' · ')));
         left.append(checkbox, detail);
@@ -799,6 +827,9 @@ export function initSessionPlugins({
       cmdField.hidden = isHttp;
       argsField.hidden = isHttp;
       urlField.hidden = !isHttp;
+      envRefsInput.placeholder = isHttp
+        ? '请求头凭据引用，如 GITHUB_TOKEN 或 X-Api-Key=API_KEY（可选）'
+        : '环境变量引用名，逗号分隔，如 FIGMA_TOKEN（可选）';
     });
 
     const errBox = el('div', 'dialog-error');
@@ -831,14 +862,29 @@ export function initSessionPlugins({
       saveBtn.disabled = true;
       try {
         const transport = transportSelect.value;
-        const envRefs = envRefsInput.value.split(',').map(s => s.trim()).filter(Boolean);
+        const refItems = envRefsInput.value.split(',').map(s => s.trim()).filter(Boolean);
+        let httpAuth = {};
+        if (transport === 'http' && refItems.length) {
+          const headerRefs = {};
+          const headerPrefixes = {};
+          for (const item of refItems) {
+            const eq = item.indexOf('=');
+            if (eq > 0) {
+              headerRefs[item.slice(0, eq).trim()] = item.slice(eq + 1).trim();
+            } else {
+              headerRefs.Authorization = item;
+              headerPrefixes.Authorization = 'Bearer ';
+            }
+          }
+          httpAuth = { headerRefs, ...(Object.keys(headerPrefixes).length ? { headerPrefixes } : {}) };
+        }
         const payload = {
           name: nameInput.value.trim(),
           ...(idInput.value.trim() ? { id: idInput.value.trim() } : {}),
           transport,
           ...(transport === 'stdio'
-            ? { command: commandInput.value.trim(), args: argsInput.value.trim() ? argsInput.value.trim().split(/\s+/) : [], envRefs }
-            : { url: urlInput.value.trim() }),
+            ? { command: commandInput.value.trim(), args: argsInput.value.trim() ? argsInput.value.trim().split(/\s+/) : [], envRefs: refItems }
+            : { url: urlInput.value.trim(), ...httpAuth }),
           ...(panelUriInput.value.trim() ? { panelUri: panelUriInput.value.trim(), hasPanel: true } : {}),
         };
         const res = await api('/api/session-plugins', {

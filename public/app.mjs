@@ -29,6 +29,7 @@ export async function api(path, options = {}) {
   if (!response.ok) {
     const error = new Error(data.error || `请求失败（${response.status}）`);
     error.status = response.status;
+    if (data.code) error.code = data.code;
     if (data.conflict) error.conflict = data.conflict; // 同项目同类型已有会话：界面据此给出继续/替换
     if (data.kind) { error.kind = data.kind; error.code = data.code; error.retryable = data.retryable === true; error.project = data.project || null; } // 新建项目：本地/远端分类与重试入口
     throw error;
@@ -320,16 +321,21 @@ const dag = initDag({ api, notify: showNotice, showView, getProjects: () => stat
   // DAG 卡片的项目计数/用量行与串行链同源：直接复用总览本轮已拉取的数据，不另发请求
   getOverviewContext: () => (state.snapshot ? { rules: state.rules || [], snapshot: state.snapshot, projectUsage: state.projectUsage || [], usageLoadError: !!state.projectUsageFailed } : null) });
 const admin = initAdmin({ api, toast: showToast });
+function activeWorkspaceSession() {
+  if (state.archivedView) return null;
+  const scoped = state.projectFilter
+    ? (state.sessions || []).filter(session => matchesProject(session.project, state.projectFilter, state.projects))
+    : (state.sessions || []);
+  const tabList = scoped.filter(session => (session.kind || 'scheduling') === state.sessionTab);
+  return tabList.find(session => session.id === state.selectedSession) || tabList[0] || null;
+}
 const sessionPlugins = initSessionPlugins({
   api,
   toast: showToast,
   notify: showActionError,
-  getSelectedSession: () => {
-    const list = state.sessions || [];
-    return list.find(item => item.id === state.selectedSession) || list[0] || null;
-  },
+  getSelectedSession: activeWorkspaceSession,
   onPluginMessage: text => {
-    const selected = (state.sessions || []).find(item => item.id === state.selectedSession) || (state.sessions || [])[0] || null;
+    const selected = activeWorkspaceSession();
     if (!selected) return;
     const input = liveFormInput('session-message', selected.id, 'message');
     const prev = input ? input.value : (state.sessionDrafts[selected.id] || '');

@@ -17,6 +17,7 @@ const PLUGINS_SCHEMA = 1;
 const MCP_PROTOCOL_VERSION = '2025-06-18';
 const DEFAULT_TIMEOUT_MS = 10000;
 const MAX_PANEL_HTML_BYTES = 1024 * 1024;
+const MAX_RPC_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_FRAME_TICKETS = 50;
 const FRAME_TICKET_TTL_MS = 60 * 1000;
 
@@ -29,13 +30,38 @@ const FORBIDDEN_ENV_REFS = new Set([
   'AGENT_AUTOLOOP_OWNER_KEY',
   'AUTOLOOP_OWNER_KEY',
   'OWNER_KEY',
+  'AGENT_AUTOLOOP_SOURCE_KEY',
+  'AUTOLOOP_SOURCE_KEY',
+  'AGENT_AUTOLOOP_DEVICE_TOKEN',
+  'AUTOLOOP_DEVICE_TOKEN',
+  'AGENT_AUTOLOOP_HOME',
 ]);
+const FORBIDDEN_ENV_RE = /^(?:AGENT_)?AUTOLOOP_(?:.*(?:KEY|TOKEN|SECRET|AUTH|CRED)|HOME)$/i;
 const SAFE_CHILD_ENV_KEYS = [
   'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TERM',
   'TMPDIR', 'TEMP', 'TMP', 'SHELL', 'NODE_ENV', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS',
 ];
 const SECRET_KEY_RE = /(?:token|secret|key|pass(?:word)?|auth(?:orization)?|cookie|cred(?:ential)?|bearer|private|pat|session[-_]?id)/i;
 const SECRET_VALUE_RE = /^(?:sk-|pk_|ghp_|gho_|ghu_|ghs_|figd_|xox[baprs]-|AIza|Bearer\s+\S+)/i;
+
+function isForbiddenEnvRef(name) {
+  const upper = String(name || '').trim().toUpperCase();
+  return FORBIDDEN_ENV_REFS.has(upper) || FORBIDDEN_ENV_RE.test(upper);
+}
+
+function normalizeSecretValues(secretValues) {
+  return [...new Set((Array.isArray(secretValues) ? secretValues : [])
+    .map(item => String(item ?? '').trim())
+    .filter(item => item.length >= 6))];
+}
+
+function scrubText(text, secretValues = []) {
+  let out = redactSecrets(String(text ?? ''));
+  for (const secret of secretValues) {
+    if (out.includes(secret)) out = out.split(secret).join('[REDACTED]');
+  }
+  return out;
+}
 
 export class SessionPluginError extends Error {
   constructor(message, { status = 400, code = 'PLUGIN_ERROR' } = {}) {
@@ -50,9 +76,10 @@ export function isSecretKey(name) {
   return SECRET_KEY_RE.test(String(name || ''));
 }
 
-export function looksLikeSecretValue(value) {
+export function looksLikeSecretValue(value, secretValues = []) {
   const text = String(value ?? '').trim();
   if (!text) return false;
+  if (secretValues.some(secret => text.includes(secret))) return true;
   return SECRET_VALUE_RE.test(text) || redactSecrets(text) !== text;
 }
 
@@ -72,7 +99,7 @@ function normalizePluginId(raw) {
 function validateEnvRefName(name) {
   const key = String(name || '').trim();
   if (!ENV_NAME_RE.test(key)) throw new SessionPluginError(`环境变量引用名不合法：${key || '(空)'}`);
-  if (FORBIDDEN_ENV_REFS.has(key.toUpperCase())) {
+  if (isForbiddenEnvRef(key)) {
     throw new SessionPluginError(`禁止插件引用控制台敏感密钥环境变量：${key}`);
   }
   return key;
@@ -87,24 +114,44 @@ function extractEnvRef(value) {
   return null;
 }
 
-function sanitizeEnvInputs({ env = {}, envRefs = [] } = {}) {
+function extractHeaderEnvRef(value) {
+  const text = String(value ?? '').trim();
+  const direct = extractEnvRef(text);
+  if (direct) return { ref: direct, prefix: '' };
+  const prefixed = /^((?:Bearer|Token|Basic)\s+)(?:\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*))$/i.exec(text);
+  if (prefixed) return { ref: prefixed[2] || prefixed[3], prefix: prefixed[1] };
+  return null;
+}
+
+function sanitizeEnvInputs({ env = {}, envRefs = [], envRefMap = {} } = {}, secretValues = []) {
   const refSet = new Set();
+  const cleanMap = {};
   const plainEnv = {};
   for (const item of Array.isArray(envRefs) ? envRefs : []) {
     refSet.add(validateEnvRefName(item));
+  }
+  if (envRefMap && typeof envRefMap === 'object' && !Array.isArray(envRefMap)) {
+    for (const [rawTarget, rawSource] of Object.entries(envRefMap)) {
+      const target = validateEnvRefName(rawTarget);
+      const source = validateEnvRefName(rawSource);
+      cleanMap[target] = source;
+      refSet.add(source);
+    }
   }
   if (env && typeof env === 'object' && !Array.isArray(env)) {
     for (const [rawKey, rawVal] of Object.entries(env)) {
       const key = String(rawKey || '').trim();
       if (!ENV_NAME_RE.test(key)) throw new SessionPluginError(`环境变量名不合法：${key || '(空)'}`);
-      if (FORBIDDEN_ENV_REFS.has(key.toUpperCase())) {
+      if (isForbiddenEnvRef(key)) {
         throw new SessionPluginError(`禁止插件配置控制台敏感密钥环境变量：${key}`);
       }
       const val = String(rawVal ?? '');
       const ref = extractEnvRef(val);
       if (ref) {
-        refSet.add(validateEnvRefName(ref));
-      } else if (isSecretKey(key) || looksLikeSecretValue(val)) {
+        const validRef = validateEnvRefName(ref);
+        refSet.add(validRef);
+        if (validRef !== key) cleanMap[key] = validRef;
+      } else if (isSecretKey(key) || looksLikeSecretValue(val, secretValues)) {
         // 凭据类环境变量绝不落盘或回显明文，转为按同名环境变量显式引用
         refSet.add(key);
       } else {
@@ -112,11 +159,12 @@ function sanitizeEnvInputs({ env = {}, envRefs = [] } = {}) {
       }
     }
   }
-  return { plainEnv, envRefs: [...refSet].sort() };
+  return { plainEnv, envRefs: [...refSet].sort(), envRefMap: cleanMap };
 }
 
-function sanitizeHeaderInputs({ headers = {}, headerRefs = {} } = {}) {
+function sanitizeHeaderInputs({ headers = {}, headerRefs = {}, headerPrefixes = {} } = {}, secretValues = []) {
   const cleanRefs = {};
+  const cleanPrefixes = {};
   const plainHeaders = {};
   if (headerRefs && typeof headerRefs === 'object' && !Array.isArray(headerRefs)) {
     for (const [rawName, rawEnv] of Object.entries(headerRefs)) {
@@ -125,37 +173,82 @@ function sanitizeHeaderInputs({ headers = {}, headerRefs = {} } = {}) {
       cleanRefs[name] = validateEnvRefName(rawEnv);
     }
   }
+  if (headerPrefixes && typeof headerPrefixes === 'object' && !Array.isArray(headerPrefixes)) {
+    for (const [rawName, rawPrefix] of Object.entries(headerPrefixes)) {
+      const name = String(rawName || '').trim();
+      if (!HEADER_NAME_RE.test(name) || !cleanRefs[name]) continue;
+      const prefix = String(rawPrefix ?? '');
+      if (/^(?:Bearer|Token|Basic)\s+$/i.test(prefix)) cleanPrefixes[name] = prefix;
+    }
+  }
   if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
     for (const [rawName, rawVal] of Object.entries(headers)) {
       const name = String(rawName || '').trim();
       if (!HEADER_NAME_RE.test(name)) throw new SessionPluginError(`HTTP 请求头名称不合法：${name || '(空)'}`);
       const val = String(rawVal ?? '');
-      const ref = extractEnvRef(val);
-      if (ref) {
-        cleanRefs[name] = validateEnvRefName(ref);
-      } else if (isSecretKey(name) || looksLikeSecretValue(val)) {
+      const refInfo = extractHeaderEnvRef(val);
+      if (refInfo) {
+        cleanRefs[name] = validateEnvRefName(refInfo.ref);
+        if (refInfo.prefix) cleanPrefixes[name] = refInfo.prefix;
+      } else if (isSecretKey(name) || looksLikeSecretValue(val, secretValues)) {
         // 敏感 HTTP 请求头不保存明文；若未指定引用则由用户在运行环境配置对应引用
         const envGuess = `MCP_${name.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`;
-        if (!cleanRefs[name] && !FORBIDDEN_ENV_REFS.has(envGuess)) cleanRefs[name] = envGuess;
+        if (!cleanRefs[name] && !isForbiddenEnvRef(envGuess)) cleanRefs[name] = envGuess;
       } else {
         plainHeaders[name] = val;
       }
     }
   }
-  return { plainHeaders, headerRefs: cleanRefs };
+  return { plainHeaders, headerRefs: cleanRefs, headerPrefixes: cleanPrefixes };
 }
 
-function validateHttpUrl(raw) {
+function validateHttpUrl(raw, secretValues = []) {
   const text = String(raw || '').trim();
   if (!text) throw new SessionPluginError('HTTP 插件必须提供合法的 http/https 地址');
   let parsed;
   try { parsed = new URL(text); } catch {
-    throw new SessionPluginError(`HTTP 插件地址格式不合法：${text}`);
+    throw new SessionPluginError(`HTTP 插件地址格式不合法：${scrubText(text, secretValues)}`);
   }
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     throw new SessionPluginError(`HTTP 插件仅允许 http/https 协议，拒绝：${parsed.protocol}`);
   }
+  if (parsed.username || parsed.password) {
+    throw new SessionPluginError('HTTP 插件地址不能内嵌明文用户名或密码，请改用请求头环境变量引用');
+  }
+  for (const [paramKey, paramVal] of parsed.searchParams.entries()) {
+    if ((isSecretKey(paramKey) && paramVal && !extractEnvRef(paramVal)) || looksLikeSecretValue(paramVal, secretValues)) {
+      throw new SessionPluginError(`HTTP 插件地址查询参数「${paramKey}」包含明文凭据，请改用请求头环境变量引用`);
+    }
+  }
   return parsed.toString();
+}
+
+function validateStdioArgs(rawArgs, secretValues = []) {
+  if (!Array.isArray(rawArgs) || rawArgs.length > 64) {
+    throw new SessionPluginError('stdio 插件参数（args）必须是长度不超过 64 的字符串数组');
+  }
+  const args = rawArgs.map(arg => {
+    const value = String(arg ?? '');
+    if (/[\0]/.test(value)) throw new SessionPluginError('插件启动参数不能包含空字节');
+    if (looksLikeSecretValue(value, secretValues)) {
+      throw new SessionPluginError('stdio 插件启动参数包含疑似明文凭据，请改用环境变量引用（envRefs）');
+    }
+    const flagEq = /^--?([A-Za-z0-9._-]+)=(.+)$/.exec(value);
+    if (flagEq && isSecretKey(flagEq[1]) && !extractEnvRef(flagEq[2])) {
+      throw new SessionPluginError(`stdio 插件启动参数「${flagEq[1]}」包含明文凭据，请改用环境变量引用（envRefs）`);
+    }
+    return value;
+  });
+  for (let i = 0; i < args.length - 1; i++) {
+    const flag = /^--?([A-Za-z0-9._-]+)$/.exec(args[i]);
+    if (flag && isSecretKey(flag[1])) {
+      const next = args[i + 1];
+      if (next && !next.startsWith('-') && !extractEnvRef(next)) {
+        throw new SessionPluginError(`stdio 插件启动参数「${flag[1]}」后附明文凭据，请改用环境变量引用（envRefs）`);
+      }
+    }
+  }
+  return args;
 }
 
 function validatePanelUri(raw) {
@@ -167,7 +260,7 @@ function validatePanelUri(raw) {
   return text;
 }
 
-function normalizePluginInput(input, { existing = null, now = new Date().toISOString() } = {}) {
+function normalizePluginInput(input, { existing = null, now = new Date().toISOString(), secretValues = [], preserveUpdatedAt = false } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new SessionPluginError('插件配置必须是 JSON 对象');
   }
@@ -185,8 +278,10 @@ function normalizePluginInput(input, { existing = null, now = new Date().toISOSt
   let url = null;
   let plainEnv = existing?.plainEnv ? { ...existing.plainEnv } : {};
   let envRefs = existing?.envRefs ? [...existing.envRefs] : [];
+  let envRefMap = existing?.envRefMap ? { ...existing.envRefMap } : {};
   let plainHeaders = existing?.plainHeaders ? { ...existing.plainHeaders } : {};
   let headerRefs = existing?.headerRefs ? { ...existing.headerRefs } : {};
+  let headerPrefixes = existing?.headerPrefixes ? { ...existing.headerPrefixes } : {};
 
   if (transport === 'stdio') {
     command = String(input.command ?? existing?.command ?? '').trim();
@@ -194,36 +289,35 @@ function normalizePluginInput(input, { existing = null, now = new Date().toISOSt
       throw new SessionPluginError('stdio 插件必须提供合法的启动命令（command）');
     }
     const rawArgs = input.args !== undefined ? input.args : (existing?.args || []);
-    if (!Array.isArray(rawArgs) || rawArgs.length > 64) {
-      throw new SessionPluginError('stdio 插件参数（args）必须是长度不超过 64 的字符串数组');
-    }
-    args = rawArgs.map(arg => {
-      const value = String(arg ?? '');
-      if (/[\0]/.test(value)) throw new SessionPluginError('插件启动参数不能包含空字节');
-      return value;
-    });
-    if (input.env !== undefined || input.plainEnv !== undefined || input.envRefs !== undefined || !existing) {
+    args = validateStdioArgs(rawArgs, secretValues);
+    if (input.env !== undefined || input.plainEnv !== undefined || input.envRefs !== undefined || input.envRefMap !== undefined || !existing) {
       const sanitized = sanitizeEnvInputs({
         env: input.env ?? input.plainEnv ?? (existing ? existing.plainEnv : {}),
         envRefs: input.envRefs ?? (existing ? existing.envRefs : []),
-      });
+        envRefMap: input.envRefMap ?? (existing ? existing.envRefMap : {}),
+      }, secretValues);
       plainEnv = sanitized.plainEnv;
       envRefs = sanitized.envRefs;
+      envRefMap = sanitized.envRefMap;
     }
     plainHeaders = {};
     headerRefs = {};
+    headerPrefixes = {};
   } else {
-    url = validateHttpUrl(input.url ?? existing?.url ?? '');
-    if (input.headers !== undefined || input.plainHeaders !== undefined || input.headerRefs !== undefined || !existing) {
+    url = validateHttpUrl(input.url ?? existing?.url ?? '', secretValues);
+    if (input.headers !== undefined || input.plainHeaders !== undefined || input.headerRefs !== undefined || input.headerPrefixes !== undefined || !existing) {
       const sanitized = sanitizeHeaderInputs({
         headers: input.headers ?? input.plainHeaders ?? (existing ? existing.plainHeaders : {}),
         headerRefs: input.headerRefs ?? (existing ? existing.headerRefs : {}),
-      });
+        headerPrefixes: input.headerPrefixes ?? (existing ? existing.headerPrefixes : {}),
+      }, secretValues);
       plainHeaders = sanitized.plainHeaders;
       headerRefs = sanitized.headerRefs;
+      headerPrefixes = sanitized.headerPrefixes;
     }
     plainEnv = {};
     envRefs = [];
+    envRefMap = {};
   }
 
   const panelUri = input.panelUri !== undefined ? validatePanelUri(input.panelUri) : (existing?.panelUri || null);
@@ -241,15 +335,17 @@ function normalizePluginInput(input, { existing = null, now = new Date().toISOSt
     name,
     description,
     transport,
-    ...(transport === 'stdio' ? { command, args, plainEnv, envRefs } : { url, plainHeaders, headerRefs }),
+    ...(transport === 'stdio'
+      ? { command, args, plainEnv, envRefs, ...(Object.keys(envRefMap).length ? { envRefMap } : {}) }
+      : { url, plainHeaders, headerRefs, ...(Object.keys(headerPrefixes).length ? { headerPrefixes } : {}) }),
     enabled,
     hasPanel: Boolean(hasPanel || panelUri),
     panelUri,
     source,
     toolsCount: Number.isInteger(input.toolsCount) ? input.toolsCount : (existing?.toolsCount ?? null),
     lastDiscoveredAt: input.lastDiscoveredAt ?? existing?.lastDiscoveredAt ?? null,
-    createdAt: existing?.createdAt || now,
-    updatedAt: now,
+    createdAt: existing?.createdAt || input.createdAt || now,
+    updatedAt: preserveUpdatedAt ? (input.updatedAt || input.createdAt || now) : now,
   };
 }
 
@@ -265,11 +361,13 @@ function toPublicPlugin(plugin) {
           args: [...(plugin.args || [])],
           plainEnv: { ...(plugin.plainEnv || {}) },
           envRefs: [...(plugin.envRefs || [])],
+          ...(plugin.envRefMap && Object.keys(plugin.envRefMap).length ? { envRefMap: { ...plugin.envRefMap } } : {}),
         }
       : {
           url: plugin.url,
           plainHeaders: { ...(plugin.plainHeaders || {}) },
           headerRefs: { ...(plugin.headerRefs || {}) },
+          ...(plugin.headerPrefixes && Object.keys(plugin.headerPrefixes).length ? { headerPrefixes: { ...plugin.headerPrefixes } } : {}),
         }),
     enabled: Boolean(plugin.enabled),
     hasPanel: Boolean(plugin.hasPanel),
@@ -311,6 +409,59 @@ function stripTomlComment(line) {
   return line;
 }
 
+function splitTomlTopLevel(inner) {
+  const parts = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let depth = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (inDouble) {
+      cur += ch;
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      cur += ch;
+      if (ch === "'") inSingle = false;
+    } else if (ch === ',' && depth === 0) {
+      if (cur.trim()) parts.push(cur);
+      cur = '';
+    } else {
+      if (ch === '"') inDouble = true;
+      else if (ch === "'") inSingle = true;
+      else if (ch === '[' || ch === '{') depth++;
+      else if (ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur);
+  return parts;
+}
+
+function tomlBracketDelta(text) {
+  let delta = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inDouble) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === '[' || ch === '{') delta++;
+    else if (ch === ']' || ch === '}') delta--;
+  }
+  return delta;
+}
+
 function parseTomlValue(raw) {
   const text = raw.trim();
   if (!text) return '';
@@ -324,38 +475,13 @@ function parseTomlValue(raw) {
   if (text.startsWith('[') && text.endsWith(']')) {
     const inner = text.slice(1, -1).trim();
     if (!inner) return [];
-    const items = [];
-    let cur = '';
-    let inSingle = false;
-    let inDouble = false;
-    let escaped = false;
-    for (let i = 0; i < inner.length; i++) {
-      const ch = inner[i];
-      if (inDouble) {
-        cur += ch;
-        if (escaped) { escaped = false; continue; }
-        if (ch === '\\') { escaped = true; continue; }
-        if (ch === '"') inDouble = false;
-      } else if (inSingle) {
-        cur += ch;
-        if (ch === "'") inSingle = false;
-      } else if (ch === ',') {
-        if (cur.trim()) items.push(parseTomlValue(cur));
-        cur = '';
-      } else {
-        if (ch === '"') inDouble = true;
-        else if (ch === "'") inSingle = true;
-        cur += ch;
-      }
-    }
-    if (cur.trim()) items.push(parseTomlValue(cur));
-    return items;
+    return splitTomlTopLevel(inner).map(item => parseTomlValue(item));
   }
   if (text.startsWith('{') && text.endsWith('}')) {
     const inner = text.slice(1, -1).trim();
     const obj = {};
     if (!inner) return obj;
-    for (const pair of inner.split(',')) {
+    for (const pair of splitTomlTopLevel(inner)) {
       const eq = pair.indexOf('=');
       if (eq < 0) continue;
       const k = pair.slice(0, eq).trim().replace(/^["']|["']$/g, '');
@@ -392,9 +518,34 @@ function splitSectionPath(header) {
 export function parseCodexMcpToml(text) {
   const servers = {};
   let section = null;
+  let pendingKey = null;
+  let pendingValue = '';
+  let pendingDepth = 0;
+
+  const commit = (key, rawVal) => {
+    const value = parseTomlValue(rawVal);
+    if (section.sub) {
+      servers[section.id][section.sub] ||= {};
+      servers[section.id][section.sub][key] = value;
+    } else {
+      servers[section.id][key] = value;
+    }
+  };
+
   for (const rawLine of String(text || '').split(/\r?\n/)) {
     const line = stripTomlComment(rawLine).trim();
     if (!line) continue;
+    if (pendingKey && section) {
+      pendingValue += ` ${line}`;
+      pendingDepth += tomlBracketDelta(line);
+      if (pendingDepth <= 0) {
+        commit(pendingKey, pendingValue);
+        pendingKey = null;
+        pendingValue = '';
+        pendingDepth = 0;
+      }
+      continue;
+    }
     const head = /^\[([^\[\]]+)\]$/.exec(line);
     if (head) {
       const parts = splitSectionPath(head[1].trim());
@@ -412,13 +563,15 @@ export function parseCodexMcpToml(text) {
     const eq = line.indexOf('=');
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim().replace(/^["']|["']$/g, '');
-    const value = parseTomlValue(line.slice(eq + 1));
     if (!key) continue;
-    if (section.sub) {
-      servers[section.id][section.sub] ||= {};
-      servers[section.id][section.sub][key] = value;
+    const rhs = line.slice(eq + 1).trim();
+    const delta = tomlBracketDelta(rhs);
+    if (delta > 0) {
+      pendingKey = key;
+      pendingValue = rhs;
+      pendingDepth = delta;
     } else {
-      servers[section.id][key] = value;
+      commit(key, rhs);
     }
   }
   return servers;
@@ -430,7 +583,7 @@ const HOST_LABELS = Object.freeze({
   antigravity: 'Antigravity',
 });
 
-function parseHostEntry(host, originFile, rawKey, rawEntry, existingList) {
+function parseHostEntry(host, originFile, rawKey, rawEntry, existingList, secretValues = []) {
   const candidateKey = `${host}:${rawKey}`;
   const entry = rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry) ? rawEntry : null;
   const fallbackId = String(rawKey || '').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'unknown';
@@ -446,6 +599,7 @@ function parseHostEntry(host, originFile, rawKey, rawEntry, existingList) {
       hasPanel: false,
       panelUri: null,
       envRefs: [],
+      headerRefs: {},
       duplicate: false,
       duplicateOf: null,
       invalid: true,
@@ -455,28 +609,44 @@ function parseHostEntry(host, originFile, rawKey, rawEntry, existingList) {
   const hasUrl = Boolean(entry.url || entry.serverUrl || entry.httpUrl);
   const transport = hasUrl && !entry.command ? 'http' : 'stdio';
   const rawPanelUri = entry.panelUri || entry._meta?.ui?.resourceUri || entry._meta?.['ui/resourceUri'] || null;
+  const importedHeaderRefs = {};
+  const importedHeaderPrefixes = {};
+  if (entry.env_http_headers && typeof entry.env_http_headers === 'object' && !Array.isArray(entry.env_http_headers)) {
+    for (const [hdr, envVar] of Object.entries(entry.env_http_headers)) {
+      importedHeaderRefs[hdr] = String(envVar || '').trim();
+    }
+  }
+  if (typeof entry.bearer_token_env_var === 'string' && entry.bearer_token_env_var.trim()) {
+    importedHeaderRefs.Authorization = entry.bearer_token_env_var.trim();
+    importedHeaderPrefixes.Authorization = 'Bearer ';
+  }
+  const importedEnabled = entry.disabled === true || entry.enabled === false ? false : true;
   const payload = {
     id: rawKey,
     name: String(entry.name || rawKey),
     description: String(entry.description || ''),
     transport,
+    enabled: importedEnabled,
     ...(transport === 'stdio'
       ? {
           command: entry.command,
           args: Array.isArray(entry.args) ? entry.args : [],
           env: entry.env && typeof entry.env === 'object' ? entry.env : {},
+          envRefs: Array.isArray(entry.env_vars) ? entry.env_vars : [],
         }
       : {
           url: entry.url || entry.serverUrl || entry.httpUrl,
           headers: (entry.headers || entry.http_headers) && typeof (entry.headers || entry.http_headers) === 'object'
             ? (entry.headers || entry.http_headers) : {},
+          headerRefs: importedHeaderRefs,
+          headerPrefixes: importedHeaderPrefixes,
         }),
     ...(rawPanelUri ? { panelUri: rawPanelUri, hasPanel: true } : { hasPanel: Boolean(entry.hasPanel) }),
     source: { kind: 'imported', host },
   };
 
   try {
-    const normalized = normalizePluginInput(payload);
+    const normalized = normalizePluginInput(payload, { secretValues });
     const sig = transportSignature(normalized);
     const dup = existingList.find(item => item.id === normalized.id || transportSignature(item) === sig) || null;
     return {
@@ -510,10 +680,11 @@ function parseHostEntry(host, originFile, rawKey, rawEntry, existingList) {
       hasPanel: false,
       panelUri: null,
       envRefs: [],
+      headerRefs: {},
       duplicate: false,
       duplicateOf: null,
       invalid: true,
-      invalidReason: error.message,
+      invalidReason: scrubText(error.message, secretValues),
     };
   }
 }
@@ -528,7 +699,7 @@ function readTextQuiet(file) {
   try { return readFileSync(file, 'utf8'); } catch { return null; }
 }
 
-export function scanLocalMcpConfigs({ home = homedir(), codexHome = null, env = process.env, existingPlugins = [] } = {}) {
+export function scanLocalMcpConfigs({ home = homedir(), codexHome = null, env = process.env, existingPlugins = [], secretValues = [] } = {}) {
   const candidates = [];
   const seenKeys = new Set();
   const push = item => {
@@ -544,7 +715,7 @@ export function scanLocalMcpConfigs({ home = homedir(), codexHome = null, env = 
   if (tomlText) {
     const parsed = parseCodexMcpToml(tomlText);
     for (const [key, entry] of Object.entries(parsed)) {
-      push(parseHostEntry('codex', codexToml, key, entry, existingPlugins));
+      push(parseHostEntry('codex', codexToml, key, entry, existingPlugins, secretValues));
     }
   }
 
@@ -558,7 +729,7 @@ export function scanLocalMcpConfigs({ home = homedir(), codexHome = null, env = 
     const map = data?.mcpServers;
     if (map && typeof map === 'object' && !Array.isArray(map)) {
       for (const [key, entry] of Object.entries(map)) {
-        push(parseHostEntry('claude', file, key, entry, existingPlugins));
+        push(parseHostEntry('claude', file, key, entry, existingPlugins, secretValues));
       }
     }
   }
@@ -573,7 +744,7 @@ export function scanLocalMcpConfigs({ home = homedir(), codexHome = null, env = 
     const map = data?.mcpServers;
     if (map && typeof map === 'object' && !Array.isArray(map)) {
       for (const [key, entry] of Object.entries(map)) {
-        push(parseHostEntry('antigravity', file, key, entry, existingPlugins));
+        push(parseHostEntry('antigravity', file, key, entry, existingPlugins, secretValues));
       }
     }
   }
@@ -590,15 +761,23 @@ function publicCandidate(item) {
 function resolveChildEnv(plugin, hostEnv) {
   const childEnv = {};
   for (const key of SAFE_CHILD_ENV_KEYS) {
-    if (hostEnv[key] !== undefined && !FORBIDDEN_ENV_REFS.has(key.toUpperCase())) {
+    if (hostEnv[key] !== undefined && !isForbiddenEnvRef(key)) {
       childEnv[key] = String(hostEnv[key]);
     }
   }
   for (const [key, value] of Object.entries(plugin.plainEnv || {})) {
-    if (!FORBIDDEN_ENV_REFS.has(key.toUpperCase())) childEnv[key] = String(value);
+    if (!isForbiddenEnvRef(key)) childEnv[key] = String(value);
+  }
+  const mappedSources = new Set();
+  for (const [targetKey, sourceRef] of Object.entries(plugin.envRefMap || {})) {
+    if (!isForbiddenEnvRef(targetKey) && !isForbiddenEnvRef(sourceRef) && hostEnv[sourceRef] !== undefined) {
+      childEnv[targetKey] = String(hostEnv[sourceRef]);
+      mappedSources.add(sourceRef);
+    }
   }
   for (const ref of plugin.envRefs || []) {
-    if (!FORBIDDEN_ENV_REFS.has(ref.toUpperCase()) && hostEnv[ref] !== undefined) {
+    if (mappedSources.has(ref)) continue;
+    if (!isForbiddenEnvRef(ref) && hostEnv[ref] !== undefined) {
       childEnv[ref] = String(hostEnv[ref]);
     }
   }
@@ -608,10 +787,18 @@ function resolveChildEnv(plugin, hostEnv) {
 function resolveAcpEnvArray(plugin, hostEnv) {
   const map = new Map();
   for (const [key, value] of Object.entries(plugin.plainEnv || {})) {
-    if (!FORBIDDEN_ENV_REFS.has(key.toUpperCase())) map.set(key, String(value));
+    if (!isForbiddenEnvRef(key)) map.set(key, String(value));
+  }
+  const mappedSources = new Set();
+  for (const [targetKey, sourceRef] of Object.entries(plugin.envRefMap || {})) {
+    if (!isForbiddenEnvRef(targetKey) && !isForbiddenEnvRef(sourceRef) && hostEnv[sourceRef] !== undefined) {
+      map.set(targetKey, String(hostEnv[sourceRef]));
+      mappedSources.add(sourceRef);
+    }
   }
   for (const ref of plugin.envRefs || []) {
-    if (!FORBIDDEN_ENV_REFS.has(ref.toUpperCase()) && hostEnv[ref] !== undefined) {
+    if (mappedSources.has(ref)) continue;
+    if (!isForbiddenEnvRef(ref) && hostEnv[ref] !== undefined) {
       map.set(ref, String(hostEnv[ref]));
     }
   }
@@ -623,16 +810,19 @@ function resolveHttpHeadersMap(plugin, hostEnv) {
   for (const [name, value] of Object.entries(plugin.plainHeaders || {})) {
     headers[name] = String(value);
   }
+  const prefixes = plugin.headerPrefixes || {};
   for (const [name, envName] of Object.entries(plugin.headerRefs || {})) {
-    if (!FORBIDDEN_ENV_REFS.has(envName.toUpperCase()) && hostEnv[envName] !== undefined) {
-      headers[name] = String(hostEnv[envName]);
+    if (!isForbiddenEnvRef(envName) && hostEnv[envName] !== undefined) {
+      const prefix = typeof prefixes[name] === 'string' ? prefixes[name] : '';
+      headers[name] = `${prefix}${String(hostEnv[envName])}`;
     }
   }
   return headers;
 }
 
 function toAcpMcpServers(plugins, { env = process.env, capabilities = null } = {}) {
-  const httpSupported = capabilities?.mcpCapabilities?.http !== false;
+  // ACP v1 规范：mcpCapabilities.http 默认为 false，只有宿主显式声明 true 时才注入 HTTP MCP 服务。
+  const httpSupported = capabilities?.mcpCapabilities?.http === true;
   const out = [];
   for (const plugin of plugins) {
     if (!plugin?.enabled || RESERVED_IDS.has(plugin.id)) continue;
@@ -656,12 +846,41 @@ function toAcpMcpServers(plugins, { env = process.env, capabilities = null } = {
   return out;
 }
 
+async function readResponseTextBounded(response, maxBytes) {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new SessionPluginError('HTTP 插件响应超过安全体积上限', { status: 502, code: 'PLUGIN_PAYLOAD_TOO_LARGE' });
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        throw new SessionPluginError('HTTP 插件响应超过安全体积上限', { status: 502, code: 'PLUGIN_PAYLOAD_TOO_LARGE' });
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
 // ---------- 标准 MCP 运行时客户端（stdio + Streamable HTTP） ----------
 class StdioMcpClient {
-  constructor(plugin, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, onClose = () => {} } = {}) {
+  constructor(plugin, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, secretValues = [], onClose = () => {} } = {}) {
     this.plugin = plugin;
     this.env = env;
     this.timeoutMs = timeoutMs;
+    this.secretValues = secretValues;
     this.onClose = onClose;
     this.proc = null;
     this.nextId = 1;
@@ -670,13 +889,21 @@ class StdioMcpClient {
     this.stderrTail = '';
     this.initialized = false;
     this.closed = false;
+    this.connectPromise = null;
   }
 
   async ensureConnected() {
     if (this.initialized && this.proc && !this.closed && this.proc.exitCode === null) return;
-    this.close();
+    if (this.connectPromise) return this.connectPromise;
+    this.connectPromise = this.#connectInternal().finally(() => { this.connectPromise = null; });
+    return this.connectPromise;
+  }
+
+  async #connectInternal() {
+    this.close({ notify: false });
     this.closed = false;
     this.stderrTail = '';
+    this.buffer = '';
     const childEnv = resolveChildEnv(this.plugin, this.env);
     let proc;
     try {
@@ -685,14 +912,39 @@ class StdioMcpClient {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
-      throw new SessionPluginError(`插件进程启动失败：${redactSecrets(error.message)}`, { status: 502, code: 'PLUGIN_SPAWN_FAILED' });
+      throw new SessionPluginError(`插件进程启动失败：${scrubText(error.message, this.secretValues)}`, { status: 502, code: 'PLUGIN_SPAWN_FAILED' });
     }
     this.proc = proc;
+    const failAll = (reason, code = 'PLUGIN_CRASHED') => {
+      this.closed = true;
+      this.initialized = false;
+      const err = new SessionPluginError(reason, { status: 502, code });
+      for (const [, waiter] of this.pending) {
+        clearTimeout(waiter.timer);
+        waiter.reject(err);
+      }
+      this.pending.clear();
+      this.onClose();
+    };
+    // 子进程意外退出时 stdin 可能异步抛 EPIPE，必须吞掉或转入 failAll，绝不能让未处理 error 击落控制台进程。
+    proc.stdin?.on('error', () => {
+      if (!this.closed) failAll('插件进程写入管道断开');
+    });
+    proc.stdout?.on('error', () => {
+      if (!this.closed) failAll('插件进程输出管道异常');
+    });
+    proc.stderr?.on('error', () => {});
     proc.stderr?.on('data', chunk => {
       this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-2048);
     });
     proc.stdout?.on('data', chunk => {
       this.buffer += chunk.toString('utf8');
+      if (Buffer.byteLength(this.buffer, 'utf8') > MAX_RPC_PAYLOAD_BYTES) {
+        this.buffer = '';
+        this.close();
+        failAll('插件响应超过 2MB 安全上限，已断开连接', 'PLUGIN_PAYLOAD_TOO_LARGE');
+        return;
+      }
       let idx;
       while ((idx = this.buffer.indexOf('\n')) >= 0) {
         const line = this.buffer.slice(0, idx).trim();
@@ -706,7 +958,7 @@ class StdioMcpClient {
         this.pending.delete(msg.id);
         clearTimeout(waiter.timer);
         if (msg.error) {
-          const err = new SessionPluginError(`插件返回错误：${redactSecrets(msg.error.message || '未知错误')}`, {
+          const err = new SessionPluginError(`插件返回错误：${scrubText(msg.error.message || '未知错误', this.secretValues)}`, {
             status: 502,
             code: `MCP_${msg.error.code ?? 'ERROR'}`,
           });
@@ -717,18 +969,7 @@ class StdioMcpClient {
         }
       }
     });
-    const failAll = reason => {
-      this.closed = true;
-      this.initialized = false;
-      const err = new SessionPluginError(reason, { status: 502, code: 'PLUGIN_CRASHED' });
-      for (const [, waiter] of this.pending) {
-        clearTimeout(waiter.timer);
-        waiter.reject(err);
-      }
-      this.pending.clear();
-      this.onClose();
-    };
-    proc.on('error', error => failAll(`插件进程启动或通信异常：${redactSecrets(error.message)}`));
+    proc.on('error', error => failAll(`插件进程启动或通信异常：${scrubText(error.message, this.secretValues)}`));
     proc.on('exit', (code, signal) => {
       if (this.closed) return;
       const suffix = signal ? `信号 ${signal}` : `退出码 ${code ?? '未知'}`;
@@ -741,7 +982,9 @@ class StdioMcpClient {
       clientInfo: { name: 'nomoto-console', version: '2.0.0' },
     });
     try {
-      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+      if (proc.stdin && !proc.stdin.destroyed) {
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+      }
     } catch { /* ignore */ }
     this.initialized = true;
   }
@@ -764,7 +1007,7 @@ class StdioMcpClient {
       } catch (error) {
         this.pending.delete(id);
         clearTimeout(timer);
-        reject(new SessionPluginError(`写入插件进程失败：${redactSecrets(error.message)}`, { status: 502, code: 'PLUGIN_WRITE_FAILED' }));
+        reject(new SessionPluginError(`写入插件进程失败：${scrubText(error.message, this.secretValues)}`, { status: 502, code: 'PLUGIN_WRITE_FAILED' }));
       }
     });
   }
@@ -774,31 +1017,44 @@ class StdioMcpClient {
     return this.requestRaw(method, params);
   }
 
-  close() {
+  close({ notify = true } = {}) {
     this.closed = true;
     this.initialized = false;
+    this.buffer = '';
     for (const [, waiter] of this.pending) {
       clearTimeout(waiter.timer);
       waiter.reject(new SessionPluginError('插件连接已关闭', { status: 502, code: 'PLUGIN_CLOSED' }));
     }
     this.pending.clear();
     if (this.proc) {
-      try { this.proc.stdin?.end(); } catch { /* ignore */ }
-      try { if (this.proc.exitCode === null) this.proc.kill('SIGTERM'); } catch { /* ignore */ }
+      const child = this.proc;
       this.proc = null;
+      try { child.stdin?.end(); } catch { /* ignore */ }
+      try {
+        if (child.exitCode === null) {
+          child.kill('SIGTERM');
+          const killTimer = setTimeout(() => {
+            try { if (child.exitCode === null) child.kill('SIGKILL'); } catch { /* ignore */ }
+          }, 500);
+          killTimer.unref?.();
+        }
+      } catch { /* ignore */ }
     }
+    if (notify) this.onClose();
   }
 }
 
 class HttpMcpClient {
-  constructor(plugin, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = globalThis.fetch } = {}) {
+  constructor(plugin, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, secretValues = [], fetchImpl = globalThis.fetch } = {}) {
     this.plugin = plugin;
     this.env = env;
     this.timeoutMs = timeoutMs;
+    this.secretValues = secretValues;
     this.fetchImpl = fetchImpl;
     this.nextId = 1;
     this.sessionId = null;
     this.initialized = false;
+    this.connectPromise = null;
   }
 
   async postRpc(payload) {
@@ -814,23 +1070,37 @@ class HttpMcpClient {
         method: 'POST',
         headers,
         body: JSON.stringify(payload),
+        redirect: 'manual',
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (error) {
       const timeout = error?.name === 'TimeoutError' || /timeout|abort/i.test(String(error?.message || ''));
       throw new SessionPluginError(
-        timeout ? `HTTP 插件响应超时（>${this.timeoutMs}ms）` : `无法连接 HTTP 插件：${redactSecrets(error.message)}`,
+        timeout ? `HTTP 插件响应超时（>${this.timeoutMs}ms）` : `无法连接 HTTP 插件：${scrubText(error.message, this.secretValues)}`,
         { status: timeout ? 504 : 502, code: timeout ? 'PLUGIN_TIMEOUT' : 'PLUGIN_NETWORK_ERROR' },
       );
+    }
+    if (response.status >= 300 && response.status < 400) {
+      try { await response.body?.cancel?.(); } catch { /* ignore */ }
+      this.close();
+      throw new SessionPluginError(`HTTP 插件返回重定向（HTTP ${response.status}），为防止凭据泄漏已拒绝跟随`, {
+        status: 502,
+        code: 'PLUGIN_REDIRECT_BLOCKED',
+      });
     }
     const sid = response.headers?.get?.('mcp-session-id');
     if (sid) this.sessionId = sid;
     if (!response.ok) {
+      try { await response.body?.cancel?.(); } catch { /* ignore */ }
+      if ([401, 404].includes(response.status) || response.status >= 500) this.close();
       throw new SessionPluginError(`HTTP 插件返回异常状态（HTTP ${response.status}）`, { status: 502, code: 'PLUGIN_HTTP_ERROR' });
     }
-    if (payload.id === undefined) return null;
+    if (payload.id === undefined) {
+      try { await response.body?.cancel?.(); } catch { /* ignore */ }
+      return null;
+    }
     const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
-    const text = await response.text();
+    const text = await readResponseTextBounded(response, MAX_RPC_PAYLOAD_BYTES);
     let msg = null;
     if (contentType.includes('text/event-stream')) {
       for (const line of text.split(/\r?\n/)) {
@@ -850,7 +1120,7 @@ class HttpMcpClient {
     }
     if (!msg) throw new SessionPluginError('HTTP 插件返回了无法解析的响应', { status: 502, code: 'PLUGIN_BAD_RESPONSE' });
     if (msg.error) {
-      const err = new SessionPluginError(`插件返回错误：${redactSecrets(msg.error.message || '未知错误')}`, { status: 502, code: `MCP_${msg.error.code ?? 'ERROR'}` });
+      const err = new SessionPluginError(`插件返回错误：${scrubText(msg.error.message || '未知错误', this.secretValues)}`, { status: 502, code: `MCP_${msg.error.code ?? 'ERROR'}` });
       err.rpcCode = msg.error.code;
       throw err;
     }
@@ -859,14 +1129,18 @@ class HttpMcpClient {
 
   async ensureConnected() {
     if (this.initialized) return;
-    await this.postRpc({
-      jsonrpc: '2.0',
-      id: this.nextId++,
-      method: 'initialize',
-      params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'nomoto-console', version: '2.0.0' } },
-    });
-    try { await this.postRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }); } catch { /* optional */ }
-    this.initialized = true;
+    if (this.connectPromise) return this.connectPromise;
+    this.connectPromise = (async () => {
+      await this.postRpc({
+        jsonrpc: '2.0',
+        id: this.nextId++,
+        method: 'initialize',
+        params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'nomoto-console', version: '2.0.0' } },
+      });
+      try { await this.postRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }); } catch { /* optional */ }
+      this.initialized = true;
+    })().finally(() => { this.connectPromise = null; });
+    return this.connectPromise;
   }
 
   async request(method, params) {
@@ -881,15 +1155,21 @@ class HttpMcpClient {
 }
 
 // ---------- plugins.json 持久化读写 ----------
-function readPluginsFile(file) {
+function readPluginsFile(file, secretValues = []) {
   if (!file || !existsSync(file)) return [];
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'));
     const list = Array.isArray(parsed?.plugins) ? parsed.plugins : [];
     const valid = [];
     for (const item of list) {
-      try { valid.push(normalizePluginInput(item, { existing: null, now: item.createdAt || new Date().toISOString() })); }
-      catch { /* 跳过损坏条目，避免单条损坏阻断控制台 */ }
+      try {
+        valid.push(normalizePluginInput(item, {
+          existing: null,
+          now: item.createdAt || new Date().toISOString(),
+          secretValues,
+          preserveUpdatedAt: true,
+        }));
+      } catch { /* 跳过损坏条目，避免单条损坏阻断控制台 */ }
     }
     return valid;
   } catch {
@@ -935,16 +1215,18 @@ export function createSessionPluginService({
   codexHome = null,
   env = process.env,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  secretValues = [],
   fetchImpl = globalThis.fetch,
 } = {}) {
+  const secrets = normalizeSecretValues(secretValues);
   const file = root ? path.join(root, PLUGINS_FILE_NAME) : null;
-  let memoryPlugins = file ? readPluginsFile(file) : [];
+  let memoryPlugins = file ? readPluginsFile(file, secrets) : [];
   const clients = new Map();
   const discoveredCache = new Map(); // pluginId -> { tools, resources }
   const frameTickets = new Map(); // token -> { pluginId, uri, mimeType, html, exp }
 
   const loadAll = () => {
-    if (file) memoryPlugins = readPluginsFile(file);
+    if (file) memoryPlugins = readPluginsFile(file, secrets);
     return memoryPlugins;
   };
 
@@ -958,11 +1240,17 @@ export function createSessionPluginService({
     if (file) writePluginsFileAtomic(file, plugins);
   };
 
+  const revokeFrameTickets = id => {
+    for (const [token, entry] of frameTickets) {
+      if (entry.pluginId === id) frameTickets.delete(token);
+    }
+  };
+
   const closeClient = id => {
     const client = clients.get(id);
     if (client) {
-      client.close();
       clients.delete(id);
+      client.close();
     }
   };
 
@@ -970,8 +1258,8 @@ export function createSessionPluginService({
     let client = clients.get(plugin.id);
     if (!client) {
       client = plugin.transport === 'stdio'
-        ? new StdioMcpClient(plugin, { env, timeoutMs, onClose: () => { if (clients.get(plugin.id) === client) clients.delete(plugin.id); } })
-        : new HttpMcpClient(plugin, { env, timeoutMs, fetchImpl });
+        ? new StdioMcpClient(plugin, { env, timeoutMs, secretValues: secrets, onClose: () => { if (clients.get(plugin.id) === client) clients.delete(plugin.id); } })
+        : new HttpMcpClient(plugin, { env, timeoutMs, secretValues: secrets, fetchImpl });
       clients.set(plugin.id, client);
     }
     return client;
@@ -1011,7 +1299,7 @@ export function createSessionPluginService({
     async addPlugin(input) {
       return withLock(async () => {
         const current = loadAll();
-        const normalized = normalizePluginInput(input);
+        const normalized = normalizePluginInput(input, { secretValues: secrets });
         if (current.some(item => item.id === normalized.id)) {
           throw new SessionPluginError(`插件「${normalized.id}」已存在`, { status: 409, code: 'PLUGIN_DUPLICATE' });
         }
@@ -1025,11 +1313,12 @@ export function createSessionPluginService({
         const current = loadAll();
         const index = current.findIndex(item => item.id === id);
         if (index < 0) throw new SessionPluginError(`插件不存在：${id}`, { status: 404, code: 'PLUGIN_NOT_FOUND' });
-        const updated = normalizePluginInput(patch, { existing: current[index] });
+        const updated = normalizePluginInput(patch, { existing: current[index], secretValues: secrets });
         const next = [...current];
         next[index] = updated;
         persistAll(next);
         closeClient(id);
+        revokeFrameTickets(id);
         return toPublicPlugin(updated);
       });
     },
@@ -1046,6 +1335,7 @@ export function createSessionPluginService({
           throw new SessionPluginError(`插件不存在：${id}`, { status: 404, code: 'PLUGIN_NOT_FOUND' });
         }
         closeClient(id);
+        revokeFrameTickets(id);
         discoveredCache.delete(id);
         persistAll(next);
         return { removed: true, id };
@@ -1054,13 +1344,13 @@ export function createSessionPluginService({
 
     scanLocal() {
       const existing = loadAll();
-      return scanLocalMcpConfigs({ home, codexHome, env, existingPlugins: existing }).map(publicCandidate);
+      return scanLocalMcpConfigs({ home, codexHome, env, existingPlugins: existing, secretValues: secrets }).map(publicCandidate);
     },
 
     async importLocal({ candidateKeys = null, ids = null } = {}) {
       return withLock(async () => {
         const current = loadAll();
-        const scanned = scanLocalMcpConfigs({ home, codexHome, env, existingPlugins: current });
+        const scanned = scanLocalMcpConfigs({ home, codexHome, env, existingPlugins: current, secretValues: secrets });
         const selectedKeys = Array.isArray(candidateKeys) ? new Set(candidateKeys.map(String)) : null;
         const selectedIds = Array.isArray(ids) ? new Set(ids.map(String)) : null;
         const targets = scanned.filter(item => {
@@ -1176,6 +1466,10 @@ export function createSessionPluginService({
         throw new SessionPluginError('插件面板内容超过 1MB 安全上限，已拒绝加载', { status: 502, code: 'PANEL_TOO_LARGE' });
       }
       const mimeType = String(first?.mimeType || 'text/html;profile=mcp-app');
+      const baseMime = mimeType.split(';')[0].trim().toLowerCase();
+      if (baseMime !== 'text/html') {
+        throw new SessionPluginError(`插件面板仅支持 text/html 类型，拒绝：${mimeType}`, { status: 502, code: 'UNSUPPORTED_PANEL_MIME' });
+      }
       const cached = discoveredCache.get(id);
       return {
         plugin: toPublicPlugin(plugin),

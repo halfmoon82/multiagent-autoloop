@@ -958,7 +958,8 @@ export class SchedulingSessionManager {
       this.#checkWorkspace(record);
       this.#saveWorkspace(record);
       const hubServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling) ? [buildHubMcpServer(this.runtimeRoot || undefined)] : [];
-      const pluginServers = !workerLaunch ? this.#resolvePluginMcpServers(initialized.agentCapabilities) : [];
+      // 调度会话仅保留 autoloop-hub（与 session-permission 矩阵一致），普通/设计会话跨宿主注入已启用用户插件。
+      const pluginServers = !workerLaunch && sessionKind !== 'scheduling' ? this.#resolvePluginMcpServers(initialized.agentCapabilities) : [];
       const mcpServers = [...hubServers, ...pluginServers.filter(server => !hubServers.some(hub => hub.name === server.name))];
       const nativeMeta = use === 'claude' ? { _meta: { claudeCode: {
         emitRawSDKMessages: [{ type: 'assistant' }],
