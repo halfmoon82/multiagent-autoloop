@@ -283,16 +283,17 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   let lastLive = '';
   let lastActivity = '';
   try {
-    // 续接不一定成功（续接目标没有已完成档案、身份不符等）。上层 worker 靠 started 判断
-    // 「CLI 是否已经跑起来」，预发会让它以为这一轮已在原会话里继续，于是不再用新会话重试——
-    // 调度轮会因此在死会话上 1 秒内反复判失败（2026-12-09 run-35839 / 2026-12-10 run-36687）。
-    // 但非调度续接（卡片答复投递、回执修复）不能丢上下文：失败时仍报「原会话已开始」，
-    // 让 Hub 稍后在同一会话重试，而不是用空上下文另开一段。
+    // 续接不一定成功。上层 worker 靠 started 判断「CLI 是否已经跑起来」，预发会让它以为这一轮
+    // 已在原会话里继续，于是不再用新会话重试——续接目标确定不存在时，同一件事会在死会话上
+    // 1 秒内反复失败（2026-12-09 run-35839、2026-12-10 run-36687/36083）。
+    // 只有「确定续不上」（没有已完成档案/身份不符）时不预发；其它失败（控制台临时错误、网络）
+    // 保持旧语义：报原会话已开始，让 Hub 稍后在同一会话重试，避免用空上下文另开一段。
     try {
       session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession,
         ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
     } catch (error) {
-      if (turn.resume && !scheduling) emit({ session: turn.resume, started: true });
+      const gone = /requires a completed matching worker request/.test(String(error?.message ?? error));
+      if (turn.resume && !gone) emit({ session: turn.resume, started: true });
       throw error;
     }
     emit({ session: requestId, started: true });
