@@ -558,3 +558,209 @@ test('端到端 hub-acp 链路：Antigravity 与 WorkBuddy 经真实 manager、f
   assert.equal(diag.byPlatform.workbuddy.protocolUnreportedRounds, 1);
   assert.equal(diag.byPlatform.workbuddy.unexpectedMissingTokenRounds, 0);
 });
+
+test('回归：OpenAI reasoningOutputTokens 与 total_tokens 语义、非法混合缓存字段及非 USD 裸 cost 防误算', () => {
+  // OpenAI reasoningOutputTokens 恒在 outputTokens 内部：totalTokens=1700 必须唯一解出 input=1200, output=500（绝不把 reasoning 加进 output）
+  const codexReasoning = normalizeTokenUsage({
+    inputTokens: 1_000, cachedInputTokens: 200, cacheWriteInputTokens: 0,
+    outputTokens: 500, reasoningOutputTokens: 200, totalTokens: 1_700,
+  }, { provider: 'openai' });
+  assert.deepEqual(codexReasoning, { input: 1_200, output: 500, cached: 200 });
+
+  // OpenAI input_tokens_details.cached_tokens 已含在 input_tokens 内，不二次累加
+  const openAiDetails = normalizeTokenUsage({
+    input_tokens: 10_000, output_tokens: 1_000, input_tokens_details: { cached_tokens: 3_000 },
+  }, { provider: 'openai' });
+  assert.deepEqual(openAiDetails, { input: 10_000, output: 1_000, cached: 3_000 });
+
+  // snake_case 带 total_tokens 时按 total_tokens 防缓存重复累加（如 WorkBuddy cache_read 已含在 input_tokens）
+  const wbInclusiveTotal = normalizeTokenUsage({
+    input_tokens: 1_000, cache_read_input_tokens: 400, output_tokens: 100, total_tokens: 1_100,
+  }, { provider: 'workbuddy' });
+  assert.deepEqual(wbInclusiveTotal, { input: 1_000, output: 100, cached: 400 });
+
+  // 矛盾的混合缓存字段、Hub 缓存之和超过 input 必须 fail-closed
+  assert.equal(normalizeTokenUsage({
+    input_tokens: 1_000, cached_input_tokens: 100, cache_read_input_tokens: 100, output_tokens: 10,
+  }), null);
+  assert.equal(normalizeTokenUsage({ input: 100, output: 10, cached: 60, cacheWrite: 60 }), null);
+
+  // 原始 provider usage 上无币种或非 USD 的裸 cost 绝不当美元采信
+  const rawCredits = extractProviderUsage({
+    platform: 'workbuddy',
+    event: { type: 'usage_update', usage: { input_tokens: 1_000, output_tokens: 100, cost: 12, currency: 'credits' } },
+  });
+  assert.equal(rawCredits.input, 1_000);
+  assert.equal(rawCredits.cost, undefined);
+  const rawBareCost = extractProviderUsage({
+    platform: 'workbuddy',
+    event: { type: 'usage_update', usage: { input_tokens: 1_000, output_tokens: 100, cost: 12 } },
+  });
+  assert.equal(rawBareCost.cost, undefined);
+
+  // buildHubAcpResultEvent / extractProviderUsage 能从带真实 Token 的 updates 提取用量（仍拒绝上下文占用帧）
+  const fromUpdates = buildHubAcpResultEvent(
+    { type: 'result', subtype: 'success', session: 'req-u', text: 'ok', finished: true },
+    {
+      platform: 'workbuddy', use: 'acp', response: { stopReason: 'end_turn' },
+      updates: [
+        { sessionUpdate: 'usage_update', used: 50_000, size: 200_000 },
+        { sessionUpdate: 'usage_update', usage: { input_tokens: 4_000, cached_input_tokens: 1_000, output_tokens: 500 } },
+      ],
+    },
+  );
+  assert.deepEqual(fromUpdates.usage, { input: 4_000, output: 500, cached: 1_000 });
+});
+
+test('回归：多轮/多尝试回执合并、纯费用 result 不丢 Token、冲突 identity 闭环与 Gemini CLI 多行 JSON 解析', t => {
+  const root = makeRoot(t);
+
+  // 1) usage_update 带 Token + result 仅带 total_cost_usd：Token 与实报费用必须同时保留
+  const merged = readHubAcpReceipt([
+    JSON.stringify({ type: 'usage_update', usage: { input_tokens: 4_000, cached_input_tokens: 1_000, output_tokens: 500 } }),
+    JSON.stringify({ type: 'result', subtype: 'success', finished: true, total_cost_usd: 0.12 }),
+  ].join('\n'), { platform: 'workbuddy', channel: 'native' });
+  assert.deepEqual(merged.usage, { input: 4_000, output: 500, cached: 1_000, cost: 0.12 });
+
+  // 2) 跨 attempt 的 context usage_update USD 费用必须逐次累加，不因首次置位丢弃后续 attempt 费用
+  writeAttempt(root, 501, 1, {
+    platform: 'antigravity', mode: 'pay-as-you-go',
+    stdout: [
+      { sessionUpdate: 'usage_update', used: 100, size: 1000, cost: { amount: 0.05, currency: 'USD' } },
+      { type: 'result', session: 'req-501-1', finished: true },
+    ],
+  });
+  writeAttempt(root, 501, 2, {
+    platform: 'antigravity', mode: 'pay-as-you-go',
+    stdout: [
+      { sessionUpdate: 'usage_update', used: 200, size: 1000, cost: { amount: 0.07, currency: 'USD' } },
+      { type: 'result', session: 'req-501-2', finished: true },
+    ],
+  });
+  const multiCost = extractRunUsageFromLogs({ root, runId: 501 });
+  assert.ok(Math.abs(multiCost.usage.cost - 0.12) < 1e-12);
+
+  // 3) 同一 session 出现冲突 result（不同用量或第二个为空 billingUsage）必须 fail-closed
+  const conflicted = readHubAcpReceipt([
+    JSON.stringify({ type: 'result', session: 'req-dup', usage: { input: 1_000, output: 100 } }),
+    JSON.stringify({ type: 'result', session: 'req-dup', usage: { input: 9_999, output: 999 } }),
+  ].join('\n'), { platform: 'antigravity', channel: 'hub-acp' });
+  assert.equal(conflicted.reported, false);
+  assert.equal(conflicted.usage, null);
+  assert.equal(conflicted.conflicted, true);
+
+  const conflictedEmptyBilling = readHubAcpReceipt([
+    JSON.stringify({ type: 'result', session: 'req-dup-2', billingUsage: { version: 1, provider: 'openai', rows: [{ model: 'gpt-6.2-sol', usage: { input_tokens: 1_000, cached_input_tokens: 200, cache_write_input_tokens: 0, output_tokens: 100 } }] } }),
+    JSON.stringify({ type: 'result', session: 'req-dup-2', billingUsage: { version: 1, provider: 'openai', rows: [] } }),
+  ].join('\n'), { platform: 'codex', channel: 'hub-acp' });
+  assert.equal(conflictedEmptyBilling.reported, false);
+  assert.equal(conflictedEmptyBilling.usage, null);
+  assert.equal(conflictedEmptyBilling.conflicted, true);
+
+  // 3b) promptBillingUsage 保留显式 USD 实报费用，且无 quota 时对标准 ACP usage 转发 hubUsage（rows=[] 不编造官价）
+  const codexWithCost = promptBillingUsage({
+    use: 'codex', sessionId: 's-cost',
+    response: {
+      total_cost_usd: 0.31,
+      _meta: { quota: { model_usage: [{ model: 'gpt-6.2-sol', token_count: { inputTokens: 800, cachedInputTokens: 200, cacheWriteInputTokens: 0, outputTokens: 100, reasoningOutputTokens: 0, totalTokens: 1_100 } }] } },
+    },
+  });
+  assert.deepEqual(billingUsageToHubUsage(codexWithCost), { input: 1_000, output: 100, cached: 200, cost: 0.31 });
+  const claudeStdAcp = promptBillingUsage({
+    use: 'claude', sessionId: 's-claude-acp',
+    response: { stopReason: 'end_turn', usage: { inputTokens: 1_000, cachedReadTokens: 300, outputTokens: 200 } },
+  });
+  assert.deepEqual(claudeStdAcp.rows, []);
+  assert.deepEqual(billingUsageToHubUsage(claudeStdAcp), { input: 1_300, output: 200, cached: 300 });
+
+  // 4) Gemini / Antigravity CLI 格式化多行 JSON 输出（无 type:result，带 stats.models）正确提取且不重复计 cached
+  const geminiCliPretty = JSON.stringify({
+    response: 'done',
+    stats: {
+      models: {
+        'gemini-4-neon': {
+          tokens: { prompt: 12_000, cached: 3_000, candidates: 800, thoughts: 200, total: 13_000 },
+        },
+      },
+    },
+  }, null, 2);
+  const geminiPrettyReceipt = readHubAcpReceipt(geminiCliPretty, { platform: 'antigravity', channel: 'native' });
+  assert.deepEqual(geminiPrettyReceipt.usage, { input: 12_000, output: 1_000, cached: 3_000 });
+
+  // 5) parseHubAcpPluginOutput 多 turn 保留汇总（不被最后一行覆盖）、保留顶层 total_cost_usd、不泄漏上下文 usage
+  const multiTurnOut = parseHubAcpPluginOutput([
+    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50_000, cached_input_tokens: 10_000, output_tokens: 2_000 } }),
+    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 30_000, cached_input_tokens: 5_000, output_tokens: 1_000 } }),
+    JSON.stringify({ type: 'result', finished: true, text: 'ok', total_cost_usd: 0.25 }),
+  ].join('\n'), 0, '', { platform: 'codex' });
+  assert.deepEqual(multiTurnOut.usage, { input: 80_000, output: 3_000, cached: 15_000, cost: 0.25 });
+
+  const ctxLeakOut = parseHubAcpPluginOutput([
+    JSON.stringify({ type: 'result', finished: true, text: 'ok', usage: { used: 900_000, size: 1_000_000 } }),
+  ].join('\n'), 0, '', { platform: 'workbuddy' });
+  assert.equal(ctxLeakOut.usage, undefined);
+});
+
+test('回归：诊断不把 Claude/Codex 真实漏采或中途崩溃误标为协议不上报，且按 attempt 快照优先判定平台', t => {
+  const root = makeRoot(t);
+  const now = new Date().toISOString();
+  const agents = {
+    'coord-acp-claude-tier-standard': { use: 'hub-acp', command: ['hub-session', 'claude-tier-standard'] },
+    'claude-tier-standard': { use: 'claude', command: ['claude'] },
+    'coord-acp-workbuddy-tier-standard': { use: 'hub-acp', command: ['hub-session', 'workbuddy-tier-standard'] },
+    'workbuddy-tier-standard': { use: 'acp', command: ['C:\\Tools\\codebuddy.exe', '--acp'] },
+  };
+
+  // Run 601：Claude hub-acp 有完整 stdout 日志但缺用量 -> 必须算真实漏采，绝不能误标为协议不上报
+  writeAttempt(root, 601, 1, {
+    platform: 'claude', mode: 'pay-as-you-go',
+    stdout: [
+      { session: 'req-601', started: true },
+      { type: 'result', subtype: 'success', session: 'req-601', text: 'ok', finished: true },
+    ],
+  });
+
+  // Run 602：WorkBuddy hub-acp 只发了 started 就崩溃（未完成轮次）-> 不能标为协议不上报
+  writeAttempt(root, 602, 1, {
+    platform: 'workbuddy', mode: 'subscription',
+    stdout: [{ session: 'req-602', started: true }],
+  });
+
+  // Run 603：单轮跨 attempt 换平台（attempt 1 codex，attempt 2 claude），per-attempt snapshot 优先于调用方 fallback platform
+  writeAttempt(root, 603, 1, {
+    platform: 'codex', mode: 'pay-as-you-go',
+    stdout: [{ type: 'turn.completed', usage: { input_tokens: 1_000, cached_input_tokens: 200, output_tokens: 100 } }],
+  });
+  writeAttempt(root, 603, 2, {
+    platform: 'claude', mode: 'pay-as-you-go',
+    stdout: [{ type: 'result', uuid: 'u-603', usage: { input_tokens: 1_000, cache_read_input_tokens: 200, cache_creation_input_tokens: 0, output_tokens: 100 } }],
+  });
+  const switched = extractRunUsageFromLogs({ root, runId: 603, platform: 'codex' });
+  assert.deepEqual(switched.usage, { input: 2_200, output: 200, cached: 400 });
+
+  const diag = diagnoseUsageReceipts({
+    runs: [
+      { id: 601, agent: 'coord-acp-claude-tier-standard', state: 'done', finishedAt: now, claimedAt: now, usage: { billing: { unavailable: 1 } } },
+      { id: 602, agent: 'coord-acp-workbuddy-tier-standard', state: 'failed', finishedAt: now, claimedAt: now, usage: { billing: { subscription: 1 } } },
+    ],
+    agents,
+    root,
+  });
+  assert.equal(diag.byPlatform.claude.protocolUnreportedRounds, 0);
+  assert.equal(diag.byPlatform.claude.unexpectedMissingTokenRounds, 1);
+  assert.equal(diag.byPlatform.workbuddy.protocolUnreportedRounds, 0);
+  assert.equal(diag.byPlatform.workbuddy.unexpectedMissingTokenRounds, 1);
+
+  // Run 604：无 billing-snapshot.json 的历史轮次通过 run.agent 推导平台兜底，正确归一化 Claude 独立缓存语义
+  writeAttempt(root, 604, 1, {
+    stdout: [{ type: 'result', uuid: 'u-604', usage: { inputTokens: 1_000, cachedReadTokens: 300, outputTokens: 200 } }],
+  });
+  const [histClaude] = attachOfficialCostToRuns({
+    root,
+    runs: [{ id: 604, agent: 'coord-acp-claude-tier-standard', state: 'done', finishedAt: now, claimedAt: now, usage: null }],
+  });
+  assert.equal(histClaude.usage.input, 1_300);
+  assert.equal(histClaude.usage.output, 200);
+  assert.equal(histClaude.usage.cached, 300);
+  assert.equal(histClaude.usage.officialCost, undefined);
+});

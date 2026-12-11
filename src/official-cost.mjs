@@ -3,7 +3,7 @@ import path from 'node:path';
 import { readBillingSnapshot } from './billing-snapshot.mjs';
 import { calculateProviderCost, PRICE_DATE, OPENAI_PRICE_SOURCE, SHORT_CONTEXT_MAX_INPUT, tokenCount } from './provider-cost.mjs';
 import { ClaudeUsageCollector, nativeClaudeBillingUsage, nativeGoogleBillingUsage } from './provider-usage.mjs';
-import { extractRunUsageFromLogs } from './hub-acp-usage.mjs';
+import { canonicalPlatformFromHint, extractRunUsageFromLogs } from './hub-acp-usage.mjs';
 
 export const OFFICIAL_COST_PRICE_DATE = PRICE_DATE;
 export const OFFICIAL_COST_SOURCE = OPENAI_PRICE_SOURCE;
@@ -253,9 +253,11 @@ function withBilling(run, fields, observed = null) {
   return { ...run, usage: { ...hydrateObservedUsage(raw, observed), ...fields } };
 }
 
-function safeRunLogUsage(root, runId, index) {
+function safeRunLogUsage(root, runId, index, agent = null) {
   if (!root || !Number.isSafeInteger(Number(runId))) return null;
-  try { return extractRunUsageFromLogs({ root, runId, index }); } catch { return null; }
+  const fallbackPlatform = agent ? canonicalPlatformFromHint(agent) : null;
+  const platform = fallbackPlatform && fallbackPlatform !== 'unknown' ? fallbackPlatform : null;
+  try { return extractRunUsageFromLogs({ root, runId, index, platform }); } catch { return null; }
 }
 
 export function hasBillingSnapshot(index, id) {
@@ -268,7 +270,7 @@ export function attachOfficialCostToRuns({ root, homeDir, runs = [], noModelAgen
     if (!run.usage && !run.claimedAt && !['done', 'nothing'].includes(run.state)) return run;
     if (run.usageNoModel || (noModelAgents.has(run.agent) && !hasBillingSnapshot(index, run.id))) return { ...run, usageNoModel: true };
     const fields = runBilling({ root, homeDir, runId: run.id, attempts: run.attempts, index });
-    return withBilling(run, fields, safeRunLogUsage(root, run.id, index));
+    return withBilling(run, fields, safeRunLogUsage(root, run.id, index, run.agent));
   });
 }
 
@@ -280,6 +282,6 @@ export function attachOfficialCostToNodeRuns({ root, homeDir, nodeRuns = [] } = 
     if (run.usageNoModel && !hasBillingSnapshot(index, runId)) return run;
     const { usageNoModel, ...modelRun } = run;
     const fields = runBilling({ root, homeDir, runId, attempts: run.hubAttempts, index });
-    return withBilling(modelRun, fields, safeRunLogUsage(root, runId, index));
+    return withBilling(modelRun, fields, safeRunLogUsage(root, runId, index, run.agent));
   });
 }

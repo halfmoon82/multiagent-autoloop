@@ -63,67 +63,90 @@ function isContextOnlyUpdate(event) {
   return ('used' in event || 'size' in event) && !isObj(event.usage) && !('input_tokens' in event) && !('inputTokens' in event);
 }
 
+const KNOWN_USAGE_REPORTING_PLATFORMS = new Set(['codex', 'claude']);
+
+function isProtocolUnreported({ reported, conflicted, platform, sawCompletedTurn, sawContextOnlyUpdate }) {
+  if (reported || conflicted) return false;
+  if (!sawCompletedTurn && !sawContextOnlyUpdate) return false;
+  const canonical = platform ? canonicalPlatformFromHint(platform) : null;
+  if (canonical && KNOWN_USAGE_REPORTING_PLATFORMS.has(canonical)) return false;
+  return true;
+}
+
+function parseEventsFromStdout(stdout, state) {
+  const events = [];
+  let lineParseErrors = 0;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let parsed;
+    try { parsed = JSON.parse(trimmed); } catch { lineParseErrors += 1; continue; }
+    if (isObj(parsed)) events.push(parsed);
+  }
+  if (!events.length && lineParseErrors > 0) {
+    try {
+      const whole = JSON.parse(stdout.trim());
+      if (isObj(whole)) {
+        events.push(whole);
+        lineParseErrors = 0;
+      }
+    } catch { /* keep line parse error count */ }
+  }
+  state.parseErrors += lineParseErrors;
+  return events;
+}
+
 function parseNdjsonInto(stdout, state, { platform = null } = {}) {
   if (typeof stdout !== 'string' || !stdout) return;
   const pendingAssistant = new Map();
   const pendingKeyedUpdates = new Map();
   let pendingCumulativeUpdate = null;
-  let latestUpdateUsdCost = null;
+  let turnUpdateUsdCost = null;
 
-  const flushPending = () => {
-    let flushed = false;
+  const takePending = () => {
+    const acc = emptyAcc();
     if (pendingKeyedUpdates.size) {
-      for (const item of pendingKeyedUpdates.values()) { addToAcc(state.acc, item); flushed = true; }
-      pendingKeyedUpdates.clear();
-      pendingCumulativeUpdate = null;
-      pendingAssistant.clear();
-      return flushed;
+      for (const item of pendingKeyedUpdates.values()) addToAcc(acc, item);
+    } else if (pendingCumulativeUpdate) {
+      addToAcc(acc, pendingCumulativeUpdate);
+    } else if (pendingAssistant.size) {
+      for (const item of pendingAssistant.values()) addToAcc(acc, item);
     }
-    if (pendingCumulativeUpdate) {
-      addToAcc(state.acc, pendingCumulativeUpdate);
-      pendingCumulativeUpdate = null;
-      pendingAssistant.clear();
-      return true;
-    }
-    if (pendingAssistant.size) {
-      for (const item of pendingAssistant.values()) { addToAcc(state.acc, item); flushed = true; }
-      pendingAssistant.clear();
-      return flushed;
-    }
-    return false;
+    pendingAssistant.clear();
+    pendingKeyedUpdates.clear();
+    pendingCumulativeUpdate = null;
+    return finalizeAcc(acc);
   };
 
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    let event;
-    try { event = JSON.parse(trimmed); } catch { state.parseErrors += 1; continue; }
-    if (!isObj(event)) continue;
+  const clearPending = () => {
+    pendingAssistant.clear();
+    pendingKeyedUpdates.clear();
+    pendingCumulativeUpdate = null;
+  };
 
-    if (event.started === true || event.finished === true || event.type === 'result'
-      || event.type === 'turn.completed' || event.type === 'assistant'
-      || event.type === 'usage_update' || event.sessionUpdate === 'usage_update') {
-      state.sawTurnSignal = true;
-    }
-
+  const events = parseEventsFromStdout(stdout, state);
+  for (const event of events) {
     if (isContextOnlyUpdate(event)) {
+      state.sawContextOnlyUpdate = true;
       const usd = extractReportedCostUsd(event);
-      if (usd != null) latestUpdateUsdCost = usd;
+      if (usd != null) turnUpdateUsdCost = usd;
       continue;
     }
 
     if (event.type === 'turn.completed') {
+      state.sawCompletedTurn = true;
       const extracted = extractProviderUsage({ platform: platform || 'codex', event });
       if (extracted) {
-        addToAcc(state.acc, extracted);
+        const clean = cleanUsage(extracted);
+        if (clean && !finiteNonNeg(clean.cost) && turnUpdateUsdCost != null) clean.cost = turnUpdateUsdCost;
+        addToAcc(state.acc, clean);
         state.turns += 1;
         for (const m of extracted.models || []) state.models.add(m);
       } else if (isObj(event.usage)) {
         state.parseErrors += 1;
       }
-      pendingAssistant.clear();
-      pendingKeyedUpdates.clear();
-      pendingCumulativeUpdate = null;
+      clearPending();
+      turnUpdateUsdCost = null;
       continue;
     }
 
@@ -141,7 +164,7 @@ function parseNdjsonInto(stdout, state, { platform = null } = {}) {
 
     if (event.type === 'usage_update' || event.sessionUpdate === 'usage_update') {
       const usd = extractReportedCostUsd(event);
-      if (usd != null) latestUpdateUsdCost = usd;
+      if (usd != null) turnUpdateUsdCost = usd;
       const extracted = extractProviderUsage({ platform, event });
       if (extracted) {
         const key = typeof event.id === 'string' && event.id ? event.id
@@ -153,40 +176,70 @@ function parseNdjsonInto(stdout, state, { platform = null } = {}) {
       continue;
     }
 
-    if (event.type === 'result' || event.finished === true) {
+    const isStandaloneStats = !event.type && !event.finished && (isObj(event.stats?.models) || isObj(event.usageMetadata));
+    if (event.type === 'result' || event.finished === true || isStandaloneStats) {
+      state.sawCompletedTurn = true;
       const extracted = extractProviderUsage({ platform, event });
+      const rawClean = cleanUsage(extracted);
       const identity = typeof event.session === 'string' && event.session ? `session:${event.session}`
         : typeof event.uuid === 'string' && event.uuid ? `uuid:${event.uuid}` : null;
-      if (extracted) {
-        const clean = cleanUsage(extracted);
-        if (identity) {
-          const fingerprint = JSON.stringify(clean);
-          if (state.seenIdentities.has(identity)) {
-            if (state.seenIdentities.get(identity) !== fingerprint) state.parseErrors += 1;
-            pendingAssistant.clear();
-            pendingKeyedUpdates.clear();
-            pendingCumulativeUpdate = null;
-            continue;
+      const hasUsageCarrier = Boolean(rawClean) || event.billingUsage !== undefined || event.usage !== undefined;
+
+      if (identity && hasUsageCarrier) {
+        const fingerprint = JSON.stringify(rawClean || null);
+        if (state.seenIdentities.has(identity)) {
+          if (state.seenIdentities.get(identity) !== fingerprint) {
+            state.conflicted = true;
+            state.parseErrors += 1;
           }
-          state.seenIdentities.set(identity, fingerprint);
+          clearPending();
+          turnUpdateUsdCost = null;
+          continue;
         }
-        addToAcc(state.acc, clean);
-        state.turns += 1;
-        for (const m of extracted.models || []) state.models.add(m);
-        pendingAssistant.clear();
-        pendingKeyedUpdates.clear();
-        pendingCumulativeUpdate = null;
-      } else {
-        if (flushPending()) state.turns += 1;
+        state.seenIdentities.set(identity, fingerprint);
       }
+
+      const pending = takePending();
+      let merged = null;
+      if (rawClean) {
+        const cleanHasTokens = finiteNonNeg(rawClean.input) && finiteNonNeg(rawClean.output);
+        if (!cleanHasTokens && pending) {
+          merged = {
+            ...pending,
+            ...(finiteNonNeg(rawClean.cost) ? { cost: rawClean.cost } : {}),
+          };
+        } else {
+          merged = { ...rawClean };
+        }
+      } else if (pending) {
+        merged = { ...pending };
+      }
+
+      if (!merged && turnUpdateUsdCost != null) {
+        merged = { cost: turnUpdateUsdCost };
+      } else if (merged && !finiteNonNeg(merged.cost) && turnUpdateUsdCost != null) {
+        merged.cost = turnUpdateUsdCost;
+      }
+
+      if (merged) {
+        addToAcc(state.acc, merged);
+        state.turns += 1;
+        for (const m of extracted?.models || []) state.models.add(m);
+      }
+      turnUpdateUsdCost = null;
     }
   }
 
   // Mid-turn cancellation or failure without a final result frame: preserve real tokens already spent.
-  if (flushPending()) state.turns += 1;
-  if (!state.acc.hasCost && latestUpdateUsdCost != null) {
-    state.acc.hasCost = true;
-    state.acc.cost = latestUpdateUsdCost;
+  const trailing = takePending();
+  if (trailing) {
+    if (!finiteNonNeg(trailing.cost) && turnUpdateUsdCost != null) trailing.cost = turnUpdateUsdCost;
+    addToAcc(state.acc, trailing);
+    state.turns += 1;
+    turnUpdateUsdCost = null;
+  } else if (turnUpdateUsdCost != null) {
+    addToAcc(state.acc, { cost: turnUpdateUsdCost });
+    turnUpdateUsdCost = null;
   }
 }
 
@@ -197,14 +250,16 @@ export function readHubAcpReceipt(stdout, { platform = null, channel = 'unknown'
     models: new Set(),
     turns: 0,
     parseErrors: 0,
-    sawTurnSignal: false,
+    conflicted: false,
+    sawCompletedTurn: false,
+    sawContextOnlyUpdate: false,
   };
   try {
     parseNdjsonInto(stdout, state, { platform });
   } catch {
     state.parseErrors += 1;
   }
-  const usage = finalizeAcc(state.acc);
+  const usage = state.conflicted ? null : finalizeAcc(state.acc);
   const tokenReported = Boolean(usage && finiteNonNeg(usage.input) && finiteNonNeg(usage.output));
   const costReported = Boolean(usage && finiteNonNeg(usage.cost));
   const reported = tokenReported || costReported;
@@ -213,7 +268,14 @@ export function readHubAcpReceipt(stdout, { platform = null, channel = 'unknown'
     reported,
     tokenReported,
     costReported,
-    protocolUnreported: !reported && state.sawTurnSignal,
+    conflicted: state.conflicted,
+    protocolUnreported: isProtocolUnreported({
+      reported,
+      conflicted: state.conflicted,
+      platform,
+      sawCompletedTurn: state.sawCompletedTurn,
+      sawContextOnlyUpdate: state.sawContextOnlyUpdate,
+    }),
     platform: platform || null,
     channel: channel || 'unknown',
     models: [...state.models].sort(),
@@ -246,12 +308,25 @@ export function parseHubAcpPluginOutput(stdout, code, stderr, { platform = null,
   const result = {};
   if (typeof stdout === 'string') {
     for (const line of stdout.trim().split('\n')) {
-      try { Object.assign(result, JSON.parse(line)); } catch { /* ignore non-JSON lines */ }
+      try {
+        const parsed = JSON.parse(line);
+        if (isObj(parsed)) Object.assign(result, parsed);
+      } catch { /* ignore non-JSON lines */ }
     }
   }
   const receipt = readHubAcpReceipt(typeof stdout === 'string' ? stdout : '', { platform, channel });
-  const existing = cleanUsage(normalizeTokenUsage(result.usage) ? { ...normalizeTokenUsage(result.usage), ...(finiteNonNeg(result.usage?.cost) ? { cost: result.usage.cost } : {}) } : result.usage);
-  const usage = existing || receipt.usage;
+  let fallback = null;
+  if (!receipt.reported && !receipt.conflicted && isObj(result.usage)) {
+    const normalized = normalizeTokenUsage(result.usage, { provider: platform });
+    const cost = extractReportedCostUsd(result) ?? (
+      'input' in result.usage && 'output' in result.usage && !('input_tokens' in result.usage) && !('inputTokens' in result.usage)
+      && (result.usage.currency == null || (typeof result.usage.currency === 'string' && result.usage.currency.trim().toUpperCase() === 'USD'))
+      && finiteNonNeg(result.usage.cost) ? result.usage.cost : null
+    );
+    fallback = cleanUsage({ ...(normalized || {}), ...(cost != null ? { cost } : {}) });
+  }
+  const usage = receipt.conflicted ? null : (receipt.usage || fallback);
+  const { usage: _rawUsage, ...rest } = result;
   if (code !== null && (code !== 0 || !result.finished || result.error)) {
     return {
       session: result.session,
@@ -260,7 +335,7 @@ export function parseHubAcpPluginOutput(stdout, code, stderr, { platform = null,
       ...(usage ? { usage } : {}),
     };
   }
-  return usage ? { ...result, usage } : result;
+  return usage ? { ...rest, usage } : rest;
 }
 
 function localAttemptDirs(root, runId, index) {
@@ -288,6 +363,7 @@ export function extractRunUsageFromLogs({ root, runId, index = null, platform = 
     reported: false,
     tokenReported: false,
     costReported: false,
+    conflicted: false,
     protocolUnreported: false,
     platform: platform || null,
     channel: channel || 'unknown',
@@ -310,8 +386,9 @@ export function extractRunUsageFromLogs({ root, runId, index = null, platform = 
       const full = path.join(dir, file);
       let stat;
       try { stat = statSync(full); } catch { continue; }
-      signature.push([full, stat.size, stat.ctimeMs, snapshot?.platform || null]);
-      entries.push({ full, platform: platform || snapshot?.platform || null });
+      const entryPlatform = snapshot?.platform || platform || null;
+      signature.push([full, stat.size, stat.ctimeMs, stat.mtimeMs, entryPlatform]);
+      entries.push({ full, platform: entryPlatform });
     }
   }
   if (!entries.length) return { ...empty, attempts: dirs.length };
@@ -328,16 +405,19 @@ export function extractRunUsageFromLogs({ root, runId, index = null, platform = 
     models: new Set(),
     turns: 0,
     parseErrors: 0,
-    sawTurnSignal: false,
+    conflicted: false,
+    sawCompletedTurn: false,
+    sawContextOnlyUpdate: false,
   };
-  let resolvedPlatform = platform || null;
+  let resolvedPlatform = null;
   for (const entry of entries) {
     if (!resolvedPlatform && entry.platform) resolvedPlatform = entry.platform;
     let text;
     try { text = readFileSync(entry.full, 'utf8'); } catch { continue; }
     parseNdjsonInto(text, state, { platform: entry.platform });
   }
-  const usage = finalizeAcc(state.acc);
+  resolvedPlatform = resolvedPlatform || platform || null;
+  const usage = state.conflicted ? null : finalizeAcc(state.acc);
   const tokenReported = Boolean(usage && finiteNonNeg(usage.input) && finiteNonNeg(usage.output));
   const costReported = Boolean(usage && finiteNonNeg(usage.cost));
   const reported = tokenReported || costReported;
@@ -346,7 +426,14 @@ export function extractRunUsageFromLogs({ root, runId, index = null, platform = 
     reported,
     tokenReported,
     costReported,
-    protocolUnreported: !reported && state.sawTurnSignal,
+    conflicted: state.conflicted,
+    protocolUnreported: isProtocolUnreported({
+      reported,
+      conflicted: state.conflicted,
+      platform: resolvedPlatform,
+      sawCompletedTurn: state.sawCompletedTurn,
+      sawContextOnlyUpdate: state.sawContextOnlyUpdate,
+    }),
     platform: resolvedPlatform,
     channel: channel || 'unknown',
     models: [...state.models].sort(),
@@ -359,7 +446,7 @@ export function extractRunUsageFromLogs({ root, runId, index = null, platform = 
   return result;
 }
 
-function canonicalPlatformFromHint(id, agent, agents = {}, seen = new Set()) {
+export function canonicalPlatformFromHint(id, agent, agents = {}, seen = new Set()) {
   if (id) {
     if (seen.has(id)) return 'unknown';
     seen.add(id);
@@ -370,7 +457,8 @@ function canonicalPlatformFromHint(id, agent, agents = {}, seen = new Set()) {
   }
   const use = String(agent?.use || '').trim().toLowerCase();
   if (use === 'codex' || use === 'claude') return use;
-  const executable = path.basename(String(agent?.command?.[0] || agent?.program || '')).toLowerCase();
+  const rawCmd = String(agent?.command?.[0] || agent?.program || '');
+  const executable = rawCmd.split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
   if (executable === 'agy' || executable === 'antigravity') return 'antigravity';
   if (executable === 'codebuddy' || executable === 'workbuddy') return 'workbuddy';
   if (executable === 'codex') return 'codex';
@@ -378,10 +466,10 @@ function canonicalPlatformFromHint(id, agent, agents = {}, seen = new Set()) {
   const stripped = String(id || '').trim().toLowerCase()
     .replace(/^coord-acp-/, '')
     .replace(/-tier-(?:light|standard|heavy)$/, '');
-  if (stripped.includes('antigravity') || stripped.includes('gemini') || stripped === 'agy') return 'antigravity';
+  if (stripped === 'openai' || stripped.includes('codex')) return 'codex';
+  if (stripped === 'anthropic' || stripped.includes('claude')) return 'claude';
+  if (stripped === 'google' || stripped.includes('antigravity') || stripped.includes('gemini') || stripped === 'agy') return 'antigravity';
   if (stripped.includes('workbuddy') || stripped.includes('codebuddy')) return 'workbuddy';
-  if (stripped.includes('claude')) return 'claude';
-  if (stripped.includes('codex')) return 'codex';
   return stripped || 'unknown';
 }
 
@@ -484,15 +572,14 @@ export function diagnoseUsageReceipts({ runs = [], agents = {}, root = null, ind
       const dirs = localAttemptDirs(root, run.id, index);
       for (const { dir } of dirs) {
         const snap = readBillingSnapshot(dir);
-        if (snap?.platform) { snapshotPlatform = snap.platform; break; }
-      }
-      if (!hasTokens && !protocolUnreported) {
-        const logReceipt = extractRunUsageFromLogs({ root, runId: run.id, index, platform: snapshotPlatform, channel });
-        if (logReceipt.protocolUnreported) protocolUnreported = true;
+        if (snap?.platform) { snapshotPlatform = canonicalPlatformFromHint(snap.platform); break; }
       }
     }
-
     const platform = snapshotPlatform || canonicalPlatformFromHint(agentId, agent, agents);
+    if (root && Number.isSafeInteger(Number(run.id)) && !hasTokens && !protocolUnreported) {
+      const logReceipt = extractRunUsageFromLogs({ root, runId: run.id, index, platform, channel });
+      if (logReceipt.protocolUnreported) protocolUnreported = true;
+    }
     const observation = { hasTokens, hasReportedCost, hasOfficialCost, hasBillingState, protocolUnreported };
     recordBucket(totals, observation);
     recordBucket(ensure(byPlatform, platform), observation);

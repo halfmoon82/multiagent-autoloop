@@ -127,8 +127,9 @@ export function normalizeTokenUsage(raw, { provider = null, cacheIncludedInInput
       if (!tokenCount(raw.input) || !tokenCount(raw.output)) return null;
       const cached = raw.cached;
       const cacheWrite = raw.cacheWrite;
-      if (cached != null && (!tokenCount(cached) || cached > raw.input)) return null;
-      if (cacheWrite != null && (!tokenCount(cacheWrite) || cacheWrite > raw.input)) return null;
+      if (cached != null && !tokenCount(cached)) return null;
+      if (cacheWrite != null && !tokenCount(cacheWrite)) return null;
+      if ((cached ?? 0) + (cacheWrite ?? 0) > raw.input) return null;
       return {
         input: raw.input,
         output: raw.output,
@@ -140,18 +141,36 @@ export function normalizeTokenUsage(raw, { provider = null, cacheIncludedInInput
     // 4) Snake_case usage (OpenAI/Codex native, Anthropic/Claude native, WorkBuddy native).
     if ('input_tokens' in raw && 'output_tokens' in raw) {
       if (!tokenCount(raw.input_tokens) || !tokenCount(raw.output_tokens)) return null;
+      const detailsCached = isObj(raw.input_tokens_details) ? raw.input_tokens_details.cached_tokens : null;
       const hasAnthropicCache = raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null;
-      const hasOpenAiCache = raw.cached_input_tokens != null || raw.cache_write_input_tokens != null;
-      const exclusive = cacheIncludedInInput === false
-        || (cacheIncludedInInput !== true && (hasAnthropicCache || (!hasOpenAiCache && canonical === 'anthropic')));
-      const cachedRaw = hasAnthropicCache ? raw.cache_read_input_tokens : raw.cached_input_tokens;
+      const hasOpenAiCache = raw.cached_input_tokens != null || raw.cache_write_input_tokens != null || detailsCached != null;
+      if (hasAnthropicCache && hasOpenAiCache) return null;
+      if (raw.cached_input_tokens != null && detailsCached != null && raw.cached_input_tokens !== detailsCached) return null;
+      const cachedRaw = hasAnthropicCache ? raw.cache_read_input_tokens : (raw.cached_input_tokens ?? detailsCached);
       const cacheWriteRaw = hasAnthropicCache ? raw.cache_creation_input_tokens : raw.cache_write_input_tokens;
+      const total = raw.total_tokens ?? null;
       if (cachedRaw != null && !tokenCount(cachedRaw)) return null;
       if (cacheWriteRaw != null && !tokenCount(cacheWriteRaw)) return null;
+      if (total != null && !tokenCount(total)) return null;
       const cached = cachedRaw ?? 0;
       const cacheWrite = cacheWriteRaw ?? 0;
-      if (!exclusive && cached + cacheWrite > raw.input_tokens) return null;
-      const input = exclusive ? raw.input_tokens + cached + cacheWrite : raw.input_tokens;
+      const preferExclusive = cacheIncludedInInput === false
+        || (cacheIncludedInInput !== true && (hasAnthropicCache || (!hasOpenAiCache && canonical === 'anthropic')));
+      let input;
+      if (total != null) {
+        const matches = [];
+        if (cached + cacheWrite <= raw.input_tokens && total === raw.input_tokens + raw.output_tokens) {
+          matches.push({ exclusive: false, input: raw.input_tokens });
+        }
+        if (total === raw.input_tokens + cached + cacheWrite + raw.output_tokens) {
+          matches.push({ exclusive: true, input: raw.input_tokens + cached + cacheWrite });
+        }
+        if (!matches.length) return null;
+        input = (matches.find(m => m.exclusive === preferExclusive) || matches[0]).input;
+      } else {
+        if (!preferExclusive && cached + cacheWrite > raw.input_tokens) return null;
+        input = preferExclusive ? raw.input_tokens + cached + cacheWrite : raw.input_tokens;
+      }
       return {
         input,
         output: raw.output_tokens,
@@ -163,17 +182,24 @@ export function normalizeTokenUsage(raw, { provider = null, cacheIncludedInInput
     // 5) CamelCase ACP Usage / token_count / Claude modelUsage ({ inputTokens, outputTokens, ... }).
     if ('inputTokens' in raw && 'outputTokens' in raw) {
       if (!tokenCount(raw.inputTokens) || !tokenCount(raw.outputTokens)) return null;
-      const cachedRaw = raw.cachedReadTokens ?? raw.cachedInputTokens ?? raw.cacheReadInputTokens ?? null;
-      const cacheWriteRaw = raw.cachedWriteTokens ?? raw.cacheWriteInputTokens ?? raw.cacheCreationInputTokens ?? null;
-      const thoughtsRaw = raw.thoughtTokens ?? raw.reasoningOutputTokens ?? null;
+      const cachedVals = [raw.cachedReadTokens, raw.cachedInputTokens, raw.cacheReadInputTokens].filter(v => v != null);
+      const writeVals = [raw.cachedWriteTokens, raw.cacheWriteInputTokens, raw.cacheCreationInputTokens].filter(v => v != null);
+      if (cachedVals.length > 1 && new Set(cachedVals).size > 1) return null;
+      if (writeVals.length > 1 && new Set(writeVals).size > 1) return null;
+      const cachedRaw = cachedVals[0] ?? null;
+      const cacheWriteRaw = writeVals[0] ?? null;
+      // reasoningOutputTokens (OpenAI/Codex) is always a subset of outputTokens; thoughtTokens (ACP/Gemini) may be additive.
+      const thoughtRaw = raw.thoughtTokens ?? null;
+      const reasoningRaw = raw.reasoningOutputTokens ?? null;
       const total = raw.totalTokens ?? null;
       if (cachedRaw != null && !tokenCount(cachedRaw)) return null;
       if (cacheWriteRaw != null && !tokenCount(cacheWriteRaw)) return null;
-      if (thoughtsRaw != null && !tokenCount(thoughtsRaw)) return null;
+      if (thoughtRaw != null && !tokenCount(thoughtRaw)) return null;
+      if (reasoningRaw != null && (!tokenCount(reasoningRaw) || reasoningRaw > raw.outputTokens)) return null;
       if (total != null && !tokenCount(total)) return null;
       const cached = cachedRaw ?? 0;
       const cacheWrite = cacheWriteRaw ?? 0;
-      const thoughts = thoughtsRaw ?? 0;
+      const thoughts = thoughtRaw ?? 0;
       const preferExclusive = cacheIncludedInInput === false
         || (cacheIncludedInInput !== true && (raw.cacheReadInputTokens != null || raw.cacheCreationInputTokens != null || canonical === 'anthropic'));
 
@@ -186,13 +212,13 @@ export function normalizeTokenUsage(raw, { provider = null, cacheIncludedInInput
         if (inclusiveOk && thoughtsInOutputOk && total === raw.inputTokens + raw.outputTokens) {
           matches.push({ exclusive: false, input: raw.inputTokens, output: raw.outputTokens });
         }
-        if (inclusiveOk && thoughts > 0 && total === raw.inputTokens + raw.outputTokens + thoughts) {
+        if (inclusiveOk && thoughtRaw != null && thoughts > 0 && total === raw.inputTokens + raw.outputTokens + thoughts) {
           matches.push({ exclusive: false, input: raw.inputTokens, output: raw.outputTokens + thoughts });
         }
         if (thoughtsInOutputOk && total === raw.inputTokens + cached + cacheWrite + raw.outputTokens) {
           matches.push({ exclusive: true, input: raw.inputTokens + cached + cacheWrite, output: raw.outputTokens });
         }
-        if (thoughts > 0 && total === raw.inputTokens + cached + cacheWrite + raw.outputTokens + thoughts) {
+        if (thoughtRaw != null && thoughts > 0 && total === raw.inputTokens + cached + cacheWrite + raw.outputTokens + thoughts) {
           matches.push({ exclusive: true, input: raw.inputTokens + cached + cacheWrite, output: raw.outputTokens + thoughts });
         }
         if (!matches.length) return null;
@@ -202,7 +228,7 @@ export function normalizeTokenUsage(raw, { provider = null, cacheIncludedInInput
       } else {
         if (!preferExclusive && cached + cacheWrite > raw.inputTokens) return null;
         input = preferExclusive ? raw.inputTokens + cached + cacheWrite : raw.inputTokens;
-        output = ('thoughtTokens' in raw && thoughts > 0) ? raw.outputTokens + thoughts : raw.outputTokens;
+        output = (thoughtRaw != null && thoughts > 0) ? raw.outputTokens + thoughts : raw.outputTokens;
       }
       return {
         input,
@@ -291,17 +317,32 @@ function googlePromptRows(response) {
   return null;
 }
 
+function hubUsageFallback(use, sessionId, response) {
+  const extracted = extractProviderUsage({ use, response });
+  if (!extracted) return null;
+  const hubUsage = {
+    ...(extracted.input != null ? { input: extracted.input, output: extracted.output } : {}),
+    ...(extracted.cached != null ? { cached: extracted.cached } : {}),
+    ...(extracted.cacheWrite != null && extracted.cacheWrite > 0 ? { cacheWrite: extracted.cacheWrite } : {}),
+    ...(extracted.cost != null ? { cost: extracted.cost } : {}),
+  };
+  return Object.keys(hubUsage).length ? { version: 1, provider: 'acp', sessionId, rows: [], hubUsage } : null;
+}
+
 export function promptBillingUsage({ use, sessionId = null, response, claude } = {}) {
   try {
     if (!isObj(response)) return null;
+    const reportedCost = extractReportedCostUsd(response);
     if (use === 'claude') {
       const expected = rowsOf(response);
+      if (expected == null) return hubUsageFallback(use, sessionId, response);
       if (!validRows(expected)) return null;
       const rows = claude?.finish(expected);
-      return rows ? { version: 1, provider: 'anthropic', sessionId, rows } : null;
+      return rows ? { version: 1, provider: 'anthropic', sessionId, rows, ...(reportedCost != null ? { total_cost_usd: reportedCost } : {}) } : null;
     }
     if (use === 'codex') {
       const expected = rowsOf(response);
+      if (expected == null) return hubUsageFallback(use, sessionId, response);
       if (!validRows(expected)) return null;
       const rows = [];
       for (const row of expected) {
@@ -326,22 +367,14 @@ export function promptBillingUsage({ use, sessionId = null, response, claude } =
           },
         });
       }
-      return { version: 1, provider: 'openai', sessionId, rows };
+      return { version: 1, provider: 'openai', sessionId, rows, ...(reportedCost != null ? { total_cost_usd: reportedCost } : {}) };
     }
     if (use === 'acp' || use === 'antigravity' || use === 'workbuddy' || use === 'google') {
       const googleRows = googlePromptRows(response);
-      if (googleRows) return { version: 1, provider: 'google', sessionId, rows: googleRows };
+      if (googleRows) return { version: 1, provider: 'google', sessionId, rows: googleRows, ...(reportedCost != null ? { total_cost_usd: reportedCost } : {}) };
       // Non-priceable ACP responses (e.g. Antigravity display aliases or WorkBuddy ACP carrying
       // standard ACP Usage) still forward normalized Hub tokens without fabricating pricing rows.
-      const extracted = extractProviderUsage({ use, response });
-      if (!extracted) return null;
-      const hubUsage = {
-        ...(extracted.input != null ? { input: extracted.input, output: extracted.output } : {}),
-        ...(extracted.cached != null ? { cached: extracted.cached } : {}),
-        ...(extracted.cacheWrite != null && extracted.cacheWrite > 0 ? { cacheWrite: extracted.cacheWrite } : {}),
-        ...(extracted.cost != null ? { cost: extracted.cost } : {}),
-      };
-      return { version: 1, provider: 'acp', sessionId, rows: [], hubUsage };
+      return hubUsageFallback(use, sessionId, response);
     }
     return null;
   } catch { return null; }
@@ -415,6 +448,34 @@ function extractQuotaRows(rows, provider) {
   return tokens ? { ...tokens, models } : null;
 }
 
+function extractTokensFromUpdates(updates, provider) {
+  if (!Array.isArray(updates) || !updates.length) return null;
+  const keyed = new Map();
+  let latest = null;
+  const models = new Set();
+  for (const update of updates) {
+    if (!isObj(update)) continue;
+    const rawUsage = isObj(update.usage) ? update.usage
+      : isObj(update.usageMetadata) ? update.usageMetadata
+      : isObj(update._meta?.usage) ? update._meta.usage : null;
+    if (!rawUsage) continue;
+    const tokens = normalizeTokenUsage(rawUsage, { provider });
+    if (!tokens) continue;
+    if (validModel(update.model)) models.add(update.model);
+    const key = typeof update.id === 'string' && update.id ? update.id
+      : typeof update.messageId === 'string' && update.messageId ? update.messageId : null;
+    if (key) keyed.set(key, tokens);
+    else latest = tokens;
+  }
+  if (keyed.size) {
+    const acc = { hasTokens: false, input: 0, output: 0, hasCached: false, cached: 0, hasCacheWrite: false, cacheWrite: 0 };
+    for (const part of keyed.values()) addNormalized(acc, part);
+    const tokens = finalizeTokens(acc);
+    return tokens ? { ...tokens, models: [...models] } : null;
+  }
+  return latest ? { ...latest, models: [...models] } : null;
+}
+
 export function extractProviderUsage({ platform = null, use = null, event = null, response = null, billingUsage = null, updates = null } = {}) {
   try {
     const provider = normalizeProvider(platform || use || billingUsage?.provider);
@@ -438,6 +499,8 @@ export function extractProviderUsage({ platform = null, use = null, event = null
 
     const source = isObj(response) ? response : isObj(event) ? event : null;
     if (!source) {
+      const fromUpdates = extractTokensFromUpdates(updates, provider);
+      if (fromUpdates) return { ...fromUpdates, ...(updateUsdCost != null ? { cost: updateUsdCost } : {}), provider };
       return updateUsdCost != null ? { cost: updateUsdCost, provider, models: [] } : null;
     }
 
@@ -465,7 +528,10 @@ export function extractProviderUsage({ platform = null, use = null, event = null
     if (rawUsage) {
       const tokens = normalizeTokenUsage(rawUsage, { provider });
       if (tokens) {
-        const cost = reportedCost ?? (finiteNonNeg(rawUsage.cost) ? rawUsage.cost : null);
+        // Only accept bare numeric `usage.cost` on already-normalized Hub usage (absent or USD currency).
+        const isNormalizedHub = 'input' in rawUsage && 'output' in rawUsage && !('input_tokens' in rawUsage) && !('inputTokens' in rawUsage);
+        const currencyOk = rawUsage.currency == null || (typeof rawUsage.currency === 'string' && rawUsage.currency.trim().toUpperCase() === 'USD');
+        const cost = reportedCost ?? (isNormalizedHub && currencyOk && finiteNonNeg(rawUsage.cost) ? rawUsage.cost : null);
         return { ...tokens, ...(cost != null ? { cost } : {}), provider, models };
       }
     }
@@ -486,6 +552,12 @@ export function extractProviderUsage({ platform = null, use = null, event = null
         const cost = reportedCost ?? mapped.cost ?? null;
         return { ...mapped, ...(cost != null ? { cost } : {}), provider: 'google' };
       }
+    }
+
+    // 6) Token-bearing updates fallback (never accepts context-only { used, size }).
+    const fromUpdates = extractTokensFromUpdates(updates, provider);
+    if (fromUpdates) {
+      return { ...fromUpdates, ...(reportedCost != null ? { cost: reportedCost } : {}), provider };
     }
 
     if (reportedCost != null) return { cost: reportedCost, provider, models };
