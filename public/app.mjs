@@ -2,7 +2,7 @@ import { openRuleForm } from './rule-form.mjs';
 import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
-import { el, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
+import { el, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
 import { initDag } from './dag-app.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
@@ -37,6 +37,8 @@ export async function api(path, options = {}) {
   return data;
 }
 let refreshPromise = null;
+const decisionSubmissions = new Set();
+const decisionReceipts = new Map();
 let dagRefreshPromise = null;
 let lastRefreshAt = 0;
 function refreshDagTracked() {
@@ -60,9 +62,15 @@ export function refresh() {
       if (serial) state.serial = serial;
       else if (!state.serial) state.serial = { chains: [] };
       state.archived = archives?.sessions || [];
+      // 已在途的列表请求可能比决策提交回执旧。
+      for (const session of sessions || []) {
+        if (!session.decisions) continue;
+        session.decisions = session.decisions.map(decision =>
+          decision.status === 'pending' ? decisionReceipts.get(`${session.id}|${decision.id}`) || decision : decision);
+      }
       state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.sessions = sessions || []; state.projects = labelProjects(projectData.projects || []); state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; lastRefreshAt = Date.now(); setConnection(true, '已连接'); if (noticeError) { noticeError = false; showNotice(''); } render(); void refreshDagTracked();
     } catch (error) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
-    finally { state.loading = false; refreshPromise = null; }
+    finally { decisionReceipts.clear(); state.loading = false; refreshPromise = null; }
   })();
   return refreshPromise;
 }
@@ -231,8 +239,7 @@ function render() {
   replace('summary', renderSummary(summarySnapshot));
   // 总览项目进度：#progress-list 只放串行链；同一活跃 DAG run 的唯一渲染入口是下方 #dag-overview-list
   // （renderDagOverview，信息更全：真实执行 Agent/模型 + 右上角「查看运行详情 →」），不再重复渲染 DAG 行（2026-11-30 主人定）。
-  // serial-progress 的 dagRuns 只用于空态判断：没有串行链但有在途 DAG 时不显示「还没有节点计划」空态；其降级也不在这里提示
-  // （DAG 数据有自己的 #dag-state 横幅）。
+  // 聚合 DAG 进度用于判断空态，也在旧设备网关缺少详情接口时交给 DAG 卡片使用。
   const scopedChains = (state.serial?.chains || []).filter(chain => matchesProject(chain.project, filter));
   const activeDagCount = (state.serial?.dagRuns || []).filter(run => matchesProject(run.project, filter)).length;
   const scopedAudits = {
@@ -306,7 +313,12 @@ function renderSessionsChrome(sessions) {
     workspaceNodes = [el('div', 'workspace-empty', '从左侧选择一个会话，或输入首轮提示词新建会话。')];
   }
   replaceKeyedPreserving('session-workspace-body', workspaceNodes, 'ws', state.skipPinOnce ? `s:${state.skipPinOnce}` : null);
-  if (selected && !archive) syncComposerStatusLine(selected);
+  if (selected && !archive) {
+    syncComposerStatusLine(selected);
+    for (const decisionCard of $('session-workspace-body').querySelectorAll('.decision-card.pending[data-decision]')) {
+      if (decisionSubmissions.has(`${selected.id}|${decisionCard.dataset.decision}`)) setDecisionBusy(decisionCard, true);
+    }
+  }
   sessionPlugins.syncWorkspace();
 }
 // design:composer-status-line —— 状态行只剩一行变化的小字（最近活动 + 已运行时长），无胶囊无圆点；空闲整行隐藏。
@@ -328,6 +340,7 @@ function syncComposerStatusLine(session) {
 }
 
 let devices;
+const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
 function showView(name) {
   state.view = name;
   if (name === 'admin' && !admin.loaded()) admin.load();
@@ -340,6 +353,7 @@ function showView(name) {
 }
 document.querySelectorAll('.nav-item').forEach(item => item.addEventListener('click', () => showView(item.dataset.view)));
 const dag = initDag({ api, notify: showNotice, showView, getProjects: () => state.projects,
+  getDagProgress: () => state.serial?.dagRuns || [],
   // DAG 卡片的项目计数/用量行与串行链同源：直接复用总览本轮已拉取的数据，不另发请求
   getOverviewContext: () => (state.snapshot ? { rules: state.rules || [], snapshot: state.snapshot, projectUsage: state.projectUsage || [], usageLoadError: !!state.projectUsageFailed } : null) });
 const admin = initAdmin({ api, toast: showToast });
@@ -353,6 +367,7 @@ function activeWorkspaceSession() {
 }
 const sessionPlugins = initSessionPlugins({
   api,
+  deviceMode: isMacDevice,
   toast: showToast,
   notify: showActionError,
   getSelectedSession: activeWorkspaceSession,
@@ -387,7 +402,12 @@ mountUpdateCheck({
   api, host: $('update-result'), button: $('update-check'), badge: $('update-badge'),
   onHandoff: info => openNewSession({ project: pickConsoleProject(state.projects, info.repoPath), kind: 'normal', prompt: handoffPrompt(info) }),
 });
-devices = initDevices({ api, notify: showNotice, showView });
+if (isMacDevice) {
+  document.querySelector('[data-go="devices"]')?.remove();
+  $('view-devices')?.remove();
+} else {
+  devices = initDevices({ api, notify: showNotice, showView });
+}
 document.querySelectorAll('[data-go]').forEach(item => item.addEventListener('click', () => showView(item.dataset.go)));
 async function perform(action, id, body = {}) {
   const paths = { resolve: `/api/cards/${id}/resolve`, run: `/api/rules/${encodeURIComponent(id)}/run`, pause: `/api/rules/${encodeURIComponent(id)}/pause`, resume: `/api/rules/${encodeURIComponent(id)}/resume`, cancel: `/api/runs/${id}/cancel`, 'close-session': `/api/scheduling-sessions/${encodeURIComponent(id)}/close` };
@@ -416,6 +436,41 @@ document.addEventListener('click', event => {
   const executors = chainNodeExecutors(chain, state.rules, state.snapshot?.runs || [], state.serial?.chains || [], state.models || {}, agentNameMap(), agentAdapterMap());
   dag.openSerialDetail(chain, hit.dataset.serialNode, usage, executors);
 });
+function setDecisionBusy(card, busy) {
+  if (!card) return;
+  card.setAttribute('aria-busy', String(busy));
+  card.querySelectorAll('button').forEach(button => { button.disabled = busy; });
+}
+
+async function submitDecision(sessionId, decisionId, option, { other = false } = {}) {
+  const key = `${sessionId}|${decisionId}`;
+  if (!option || decisionSubmissions.has(key)) return;
+  const findCard = () => document.querySelector(
+    `#session-workspace-body [data-session="${CSS.escape(sessionId)}"] .decision-card.pending[data-decision="${CSS.escape(decisionId)}"]`,
+  );
+  decisionSubmissions.add(key);
+  setDecisionBusy(findCard(), true);
+  try {
+    const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/decisions/${encodeURIComponent(decisionId)}`, {
+      method: 'POST', body: JSON.stringify({ option, ...(other ? { other: true } : {}) }),
+    });
+    const chosen = result.decisions?.find(decision => decision.id === decisionId && decision.status === 'chosen' && decision.chosen);
+    if (chosen) {
+      const session = state.sessions.find(item => item.id === sessionId);
+      if (session?.decisions) session.decisions = session.decisions.map(decision => decision.id === decisionId ? chosen : decision);
+      if (refreshPromise) decisionReceipts.set(key, chosen);
+      findCard()?.replaceWith(...renderDecisionCards({ id: sessionId, decisions: [chosen] }));
+    }
+    showNotice(other ? '已记录想法，已告知设计会话。' : `已选定「${option}」，已告知设计会话。`);
+    void refresh();
+  } catch (error) {
+    showActionError(error.message);
+  } finally {
+    decisionSubmissions.delete(key);
+    setDecisionBusy(findCard(), false);
+  }
+}
+
 document.addEventListener('click', async event => {
   const button = event.target.closest('button[data-action]'); if (!button) return;
   const { action, id } = button.dataset;
@@ -437,8 +492,7 @@ document.addEventListener('click', async event => {
     // design:decision-pick-option 网页点决策卡：id = 会话|决策编号|选项（选项名可能含 |，取前两段之后的全部）。
     if (action === 'pick-decision') {
       const [sessionId, decisionId, ...rest] = id.split('|'); const option = rest.join('|');
-      await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/decisions/${encodeURIComponent(decisionId)}`, { method: 'POST', body: JSON.stringify({ option }) });
-      showNotice(`已选定「${option}」，已告知设计会话。`); await refresh(); return;
+      await submitDecision(sessionId, decisionId, option); return;
     }
     // design:upgrade-open-design / design:upgrade-stay 网页点「建议改开设计会话」卡：id = 会话|design 或 stay。
     // 失败（含 409）由 showActionError 如实显示原因；服务端同时把原因记在卡上，刷新后卡仍可再选。
@@ -742,21 +796,12 @@ document.addEventListener('input', event => {
   const messageForm = event.target.closest?.('form[data-action="session-message"]');
   if (messageForm) state.sessionDrafts[messageForm.dataset.id] = event.target.value; // 切换会话后草稿仍保留
 });
-const decisionSubmissions = new Set();
 document.addEventListener('submit', async event => {
   const decisionForm = event.target.closest('form[data-action="decision-other"]');
   if (decisionForm) {
     event.preventDefault();
     const [sessionId, decisionId] = decisionForm.dataset.id.split('|');
-    const option = decisionForm.elements.answer.value.trim();
-    if (!option || decisionSubmissions.has(decisionForm.dataset.id)) return;
-    decisionSubmissions.add(decisionForm.dataset.id);
-    const submit = decisionForm.querySelector('button'); submit.disabled = true;
-    try {
-      await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/decisions/${encodeURIComponent(decisionId)}`, { method: 'POST', body: JSON.stringify({ option, other: true }) });
-      showNotice('已记录想法，已告知设计会话。'); await refresh();
-    } catch (error) { showNotice(error.message); }
-    finally { decisionSubmissions.delete(decisionForm.dataset.id); submit.disabled = false; }
+    await submitDecision(sessionId, decisionId, decisionForm.elements.answer.value.trim(), { other: true });
     return;
   }
   const answerForm = event.target.closest('form[data-action="answer-text"]');

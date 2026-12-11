@@ -7,6 +7,7 @@ import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
+import { createDeviceView } from '../desktop/src/device-view.mjs';
 
 const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const skip = existsSync(chromium.executablePath()) || existsSync(chrome) ? false : '未安装 Playwright Chromium';
@@ -116,6 +117,57 @@ test('网页决策卡：按住跨过轮询重建仍能选中非推荐项', { ski
   await pressAcrossRefresh(page, webButtons, 1, listCount); // 有进行中的轮次：网页每秒轮询重建
   assert.deepEqual(picks, [['design-1', 'd1', '换 Postgres', 'web']], '按住跨过轮询后松开，必须选中非推荐项');
   assert.deepEqual(errors, []);
+});
+
+test('Mac 决策卡在慢刷新期间只提交一次，收到回执立即显示已选', { skip }, async t => {
+  const { url, browser, deviceAuth, record } = await setup(t);
+  const { deviceToken } = deviceAuth.bindDevice({
+    token: deviceAuth.createBinding().token, name: '测试 Mac', platform: 'macOS',
+  });
+  const requestArrived = Promise.withResolvers();
+  const decisionReply = Promise.withResolvers();
+  const refreshReply = Promise.withResolvers();
+  t.after(() => { decisionReply.resolve(); refreshReply.resolve(); });
+  let holdRefresh = false;
+  let writes = 0;
+  const proxy = createDeviceView({
+    consoleId: 'test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: url }), getDeviceToken: () => deviceToken },
+    fetchImpl: async (target, options) => {
+      if (target.pathname.endsWith('/sessions/design-1/decisions/d1')) {
+        writes += 1;
+        requestArrived.resolve();
+        await decisionReply.promise;
+        return Response.json({ ...record, decisions: [{
+          ...record.decisions[0], status: 'chosen',
+          chosen: { option: '沿用 SQLite', by: '主人', at: '2026-12-06T09:00:00Z' },
+        }] });
+      }
+      if (holdRefresh && target.pathname.endsWith('/api/state')) await refreshReply.promise;
+      return fetch(target, options);
+    },
+  });
+  const page = await browser.newPage();
+  await page.route('http://device.test/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const response = await proxy(new Request(`nomoto://console${url.pathname}${url.search}`, {
+      method: request.method(), headers: request.headers(), body: request.postDataBuffer(),
+    }));
+    await route.fulfill({ status: response.status, headers: Object.fromEntries(response.headers), body: Buffer.from(await response.arrayBuffer()) });
+  });
+  await page.goto('http://device.test/');
+  await page.locator('.nav-item[data-view="sessions"]').click();
+  await page.locator('.session-kind-tabs [data-kind="design"]').click();
+  const buttons = page.locator('[data-decision="d1"] button[data-action="pick-decision"]');
+  await buttons.first().click();
+  await requestArrived.promise;
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-decision="d1"] button')].every(button => button.disabled), null, { timeout: 3500 });
+  holdRefresh = true;
+  decisionReply.resolve();
+  await page.locator('[data-decision="d1"].chosen .decision-banner').waitFor({ timeout: 3500 });
+  assert.match(await page.locator('[data-decision="d1"] .decision-banner').innerText(), /沿用 SQLite/);
+  assert.equal(writes, 1);
 });
 
 

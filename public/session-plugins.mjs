@@ -28,6 +28,7 @@ const ALLOWED_BRIDGE_METHODS = new Set([
 
 export function initSessionPlugins({
   api,
+  deviceMode = false,
   toast = () => {},
   notify = () => {},
   getSelectedSession = () => null,
@@ -36,6 +37,7 @@ export function initSessionPlugins({
   const state = {
     plugins: [],
     loaded: false,
+    listError: '',
     open: false,
     mode: 'list', // 'list' | 'panel' | 'error'
     activePluginId: null,
@@ -55,6 +57,7 @@ export function initSessionPlugins({
   let addDialog = null;
   let panelOpSeq = 0;
   let busyOpSeq = 0;
+  let listOpSeq = 0;
 
   function beginBusy(id) {
     const token = ++busyOpSeq;
@@ -144,7 +147,7 @@ export function initSessionPlugins({
     btn.dataset.pluginTrigger = session.id;
     btn.setAttribute('aria-label', '会话插件与隔离面板');
     btn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
-    btn.title = '查看已配置标准插件、一键导入或打开隔离沙箱面板';
+    btn.title = deviceMode ? '查看控制台插件或打开面板' : '查看已配置标准插件、一键导入或打开隔离沙箱面板';
     btn.addEventListener('click', () => {
       if (state.open) closePane();
       else openList();
@@ -164,17 +167,21 @@ export function initSessionPlugins({
   }
 
   async function loadPlugins({ silent = true } = {}) {
+    const seq = ++listOpSeq;
     try {
       const data = await api('/api/session-plugins');
+      if (seq !== listOpSeq) return state.plugins;
       state.plugins = Array.isArray(data?.plugins) ? data.plugins : [];
       state.loaded = true;
-      syncTriggerButtons();
-      if (state.open && state.mode === 'list') renderPane();
-      return state.plugins;
+      state.listError = '';
     } catch (error) {
-      if (!silent) notify(`读取插件列表失败：${error.message}`);
-      return state.plugins;
+      if (seq !== listOpSeq) return state.plugins;
+      state.listError = error.message;
+      if (!silent && !deviceMode) notify(`读取插件列表失败：${error.message}`);
     }
+    syncTriggerButtons();
+    if (state.open && state.mode === 'list') renderPane();
+    return state.plugins;
   }
 
   async function openList() {
@@ -317,6 +324,7 @@ export function initSessionPlugins({
   }
 
   async function retryPlugin(id) {
+    if (deviceMode) return openSandboxPanel(id);
     const seq = ++panelOpSeq;
     const busyToken = beginBusy(id);
     const plugin = state.plugins.find(item => item.id === id);
@@ -579,27 +587,41 @@ export function initSessionPlugins({
     host.dataset.pluginState = 'plugin-list';
     iframeEl = null;
     const head = el('div', 'plugin-pane-head');
-    head.append(el('strong', '', '已配置插件（跨全部宿主通用）'));
+    head.append(el('strong', '', deviceMode ? '当前控制台的插件' : '已配置插件（跨全部宿主通用）'));
     const headActions = el('div', 'plugin-pane-actions');
-    const importBtn = el('button', 'button primary plugin-btn-sm', '一键导入');
-    importBtn.type = 'button';
-    importBtn.dataset.pluginImportOpen = '1';
-    importBtn.addEventListener('click', () => openImportDialog());
+    if (deviceMode) {
+      const refreshBtn = el('button', 'button secondary plugin-btn-sm', '刷新列表');
+      refreshBtn.type = 'button';
+      refreshBtn.addEventListener('click', () => openList());
+      headActions.append(refreshBtn);
+    } else {
+      const importBtn = el('button', 'button primary plugin-btn-sm', '一键导入');
+      importBtn.type = 'button';
+      importBtn.dataset.pluginImportOpen = '1';
+      importBtn.addEventListener('click', () => openImportDialog());
 
-    const addBtn = el('button', 'button secondary plugin-btn-sm', '＋ 手动添加');
-    addBtn.type = 'button';
-    addBtn.dataset.pluginAddOpen = '1';
-    addBtn.addEventListener('click', () => openAddDialog());
+      const addBtn = el('button', 'button secondary plugin-btn-sm', '＋ 手动添加');
+      addBtn.type = 'button';
+      addBtn.dataset.pluginAddOpen = '1';
+      addBtn.addEventListener('click', () => openAddDialog());
+      headActions.append(importBtn, addBtn);
+    }
 
     const closeBtn = el('button', 'button secondary plugin-btn-sm', '收起');
     closeBtn.type = 'button';
     closeBtn.addEventListener('click', () => closePane());
 
-    headActions.append(importBtn, addBtn, closeBtn);
+    headActions.append(closeBtn);
     head.append(headActions);
 
     const body = el('div', 'plugin-pane-body');
-    if (!state.plugins.length) {
+    if (deviceMode && state.listError) {
+      const error = el('p', 'plugin-empty', `无法读取插件列表，${state.listError}`);
+      error.setAttribute('role', 'alert');
+      body.append(error);
+    } else if (deviceMode && !state.plugins.length) {
+      body.append(el('p', 'plugin-empty', state.loaded ? '当前控制台没有已启用的插件。' : '正在读取插件列表…'));
+    } else if (!state.plugins.length) {
       const emptyBox = el('div', 'plugin-empty');
       emptyBox.append(
         el('p', 'subtle', '还没有配置标准插件。支持一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'),
@@ -624,7 +646,7 @@ export function initSessionPlugins({
         const sourceText = plugin.source?.kind === 'imported' && plugin.source?.host
           ? `导入自 ${HOST_LABELS[plugin.source.host] || plugin.source.host}`
           : '手动配置';
-        const metaParts = [plugin.transport.toUpperCase(), sourceText];
+        const metaParts = deviceMode ? [] : [plugin.transport.toUpperCase(), sourceText];
         if (plugin.toolsCount !== null && plugin.toolsCount !== undefined) metaParts.push(`${plugin.toolsCount} 个工具`);
         const refNames = [
           ...(plugin.envRefs || []),
@@ -632,22 +654,21 @@ export function initSessionPlugins({
         ];
         if (refNames.length) metaParts.push(`凭据引用：${refNames.join(', ')}（不回显明文）`);
         const desc = plugin.description || (plugin.hasPanel ? '可在会话右侧打开隔离沙箱交互面板' : '会话里的 AI 可直接调用工具，无可视化界面');
-        info.append(
-          nameLine,
-          el('div', 'plugin-row-desc', desc),
-          el('div', 'plugin-row-meta', metaParts.join(' · ')),
-        );
+        info.append(nameLine, el('div', 'plugin-row-desc', desc));
+        if (metaParts.length) info.append(el('div', 'plugin-row-meta', metaParts.join(' · ')));
 
         const controls = el('div', 'plugin-row-controls');
-        const toggleBtn = el('button', `button secondary plugin-btn-sm plugin-toggle${plugin.enabled ? ' on' : ''}`, plugin.enabled ? '已启用' : '已停用');
-        toggleBtn.type = 'button';
-        toggleBtn.setAttribute('role', 'switch');
-        toggleBtn.setAttribute('aria-checked', plugin.enabled ? 'true' : 'false');
-        toggleBtn.setAttribute('aria-label', `${plugin.name} 启用开关`);
-        toggleBtn.dataset.pluginToggle = plugin.id;
-        toggleBtn.disabled = state.busyId === plugin.id;
-        toggleBtn.addEventListener('click', () => togglePlugin(plugin.id, !plugin.enabled));
-        controls.append(toggleBtn);
+        if (!deviceMode) {
+          const toggleBtn = el('button', `button secondary plugin-btn-sm plugin-toggle${plugin.enabled ? ' on' : ''}`, plugin.enabled ? '已启用' : '已停用');
+          toggleBtn.type = 'button';
+          toggleBtn.setAttribute('role', 'switch');
+          toggleBtn.setAttribute('aria-checked', plugin.enabled ? 'true' : 'false');
+          toggleBtn.setAttribute('aria-label', `${plugin.name} 启用开关`);
+          toggleBtn.dataset.pluginToggle = plugin.id;
+          toggleBtn.disabled = state.busyId === plugin.id;
+          toggleBtn.addEventListener('click', () => togglePlugin(plugin.id, !plugin.enabled));
+          controls.append(toggleBtn);
+        }
 
         if (plugin.hasPanel) {
           const openBtn = el('button', 'button primary plugin-btn-sm', state.busyId === plugin.id ? '加载中…' : '打开面板');
@@ -658,19 +679,20 @@ export function initSessionPlugins({
           controls.append(openBtn);
         }
 
-        const discoverBtn = el('button', 'button secondary plugin-btn-sm', '检测');
-        discoverBtn.type = 'button';
-        discoverBtn.dataset.pluginDiscover = plugin.id;
-        discoverBtn.disabled = state.busyId === plugin.id;
-        discoverBtn.addEventListener('click', () => discoverPlugin(plugin.id));
-        controls.append(discoverBtn);
+        if (!deviceMode) {
+          const discoverBtn = el('button', 'button secondary plugin-btn-sm', '检测');
+          discoverBtn.type = 'button';
+          discoverBtn.dataset.pluginDiscover = plugin.id;
+          discoverBtn.disabled = state.busyId === plugin.id;
+          discoverBtn.addEventListener('click', () => discoverPlugin(plugin.id));
 
-        const delBtn = el('button', 'button danger plugin-btn-sm', '删除');
-        delBtn.type = 'button';
-        delBtn.dataset.pluginRemove = plugin.id;
-        delBtn.disabled = state.busyId === plugin.id;
-        delBtn.addEventListener('click', () => removePlugin(plugin.id));
-        controls.append(delBtn);
+          const delBtn = el('button', 'button danger plugin-btn-sm', '删除');
+          delBtn.type = 'button';
+          delBtn.dataset.pluginRemove = plugin.id;
+          delBtn.disabled = state.busyId === plugin.id;
+          delBtn.addEventListener('click', () => removePlugin(plugin.id));
+          controls.append(discoverBtn, delBtn);
+        }
 
         row.append(info, controls);
         list.append(row);

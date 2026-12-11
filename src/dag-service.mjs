@@ -578,6 +578,7 @@ export function withHubUsage(detail, hubRuns = [], models = {}, adapters = {}) {
 export function mobileDagSummaries(runs = [], nodeRuns = []) {
   const list = Array.isArray(runs) ? runs : [];
   const allNodeRuns = Array.isArray(nodeRuns) ? nodeRuns : [];
+  const related = [...list, ...allNodeRuns];
   return list.map(run => {
     const raw = run && typeof run === 'object' && !Array.isArray(run) ? run : {};
     const grant = raw.authorizationSnapshot && typeof raw.authorizationSnapshot === 'object' && !Array.isArray(raw.authorizationSnapshot)
@@ -585,11 +586,12 @@ export function mobileDagSummaries(runs = [], nodeRuns = []) {
     const nodes = Array.isArray(raw.nodes) ? raw.nodes : [];
     const runId = String(raw.runId ?? '').trim();
     if (!runId) return null;
+    const rootId = rootIdentity(raw, related);
     const mine = allNodeRuns.filter(item => {
       if (!item || item.nodeId === ROOT_NODE) return false;
       if (item.project && item.project !== raw.project || item.planId && item.planId !== raw.planId) return false;
-      const identity = rootIdentity({ ...item, project: item.project || raw.project, planId: item.planId || raw.planId }, [...list, ...allNodeRuns]);
-      if (identity) return identity === rootIdentity(raw, [...list, ...allNodeRuns]);
+      const identity = rootIdentity({ ...item, project: item.project || raw.project, planId: item.planId || raw.planId }, related);
+      if (identity) return identity === rootId;
       const candidates = list.filter(root => (!item.project || item.project === root.project) && (!item.planId || item.planId === root.planId));
       return candidates.length === 1 && candidates[0] === run;
     });
@@ -697,8 +699,8 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
   let lazy = injected || null;
   const storeProxy = new Proxy({}, { get: (_, key) => { lazy ||= createRunStore({ directory: storeDirectory }); const value = lazy[key]; return typeof value === 'function' ? value.bind(lazy) : value; } });
   const store = storeProxy;
-  const getRoot = id => {
-    const run = wrap(() => store.listRuns()).find(item => item.runId === String(id));
+  const getRoot = (id, all = wrap(() => store.listRuns())) => {
+    const run = all.find(item => item.runId === String(id));
     if (!run || run.nodeId !== ROOT_NODE) throw new DagServiceError('DAG run 不存在', 404);
     return run;
   };
@@ -735,28 +737,30 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     }
     return created;
   }
+  // 列表裁剪仅详情使用的大字段，保留授权快照和 App 进度摘要。
+  const list = all => {
+    const runs = all.filter(run => run.nodeId === ROOT_NODE);
+    const summaries = new Map(mobileDagSummaries(runs, all).map(summary => [summary.runId, summary]));
+    return runs.map(run => ({
+      schema: run.schema, runId: run.runId, project: run.project, planId: run.planId,
+      nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt,
+      status: run.status, slot: run.slot, failures: run.failures, outcome: run.outcome,
+      prs: run.prs, createdAt: run.createdAt, updatedAt: run.updatedAt,
+      remoteUrl: run.remoteUrl, planDigest: run.planDigest,
+      authorizationSnapshot: run.authorizationSnapshot,
+      mobileSummary: summaries.get(String(run.runId)) || null,
+    }));
+  };
+  const get = (id, all) => {
+    const run = getRoot(id, all);
+    return { run, nodeRuns: all.filter(r => r.nodeId !== ROOT_NODE && belongsToRoot(r, run, all)) };
+  };
   return {
-    // 列表只返回页面真正消费的字段：网页只用 runId 再拉详情，App 只用 mobileSummary（含 ring）。
-    // 根 run 的 nodes[].contract、publish、designBaseline 等大字段只在 GET /api/dag-runs/:id
-    // 详情接口返回；authorizationSnapshot 既有摘要契约在用，保留。避免列表响应被历史 run 撑到 MB 级。
-    list: () => {
-      const all = store.listRuns();
-      const runs = all.filter(run => run.nodeId === ROOT_NODE);
-      const summaries = new Map(mobileDagSummaries(runs, all).map(summary => [summary.runId, summary]));
-      return runs.map(run => ({
-        schema: run.schema, runId: run.runId, project: run.project, planId: run.planId,
-        nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt,
-        status: run.status, slot: run.slot, failures: run.failures, outcome: run.outcome,
-        prs: run.prs, createdAt: run.createdAt, updatedAt: run.updatedAt,
-        remoteUrl: run.remoteUrl, planDigest: run.planDigest,
-        authorizationSnapshot: run.authorizationSnapshot,
-        mobileSummary: summaries.get(String(run.runId)) || null,
-      }));
-    },
-    get(id) {
-      const run = getRoot(id);
-      const all = store.listRuns();
-      return { run, nodeRuns: all.filter(r => r.nodeId !== ROOT_NODE && belongsToRoot(r, run, all)) };
+    list: () => list(store.listRuns()),
+    get: id => get(id, wrap(() => store.listRuns())),
+    async readSnapshot() {
+      const all = typeof store.readRuns === 'function' ? await store.readRuns() : store.listRuns();
+      return { list: () => list(all), get: id => get(id, all) };
     },
     // 授权确认页数据源：只读加载已发布计划；planDigest 与 create() 同口径，确认页直接回传。
     async preview(project, planId) {
