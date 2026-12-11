@@ -373,17 +373,26 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     return Boolean(response?.ok);
   }
   async function verify(target, old) {
+    // 重启后的一两秒里，launchd 的 pid 登记与 lsof 的 cwd 可能还读不到：这只是「还没就绪」，
+    // 不是「新进程不是同一个服务」。取不到就继续等到截止再判，不能当场判死——2026-12-10 事故：
+    // verify 立即返回「不符」，外部重试据此把控制台反复重启约 3 小时；3 秒后手工核对完全一致。
+    let mismatch = null;
     for (const deadline = Date.now() + verifyTimeoutMs; Date.now() < deadline; await sleep(1000)) {
       const pid = await listenerPid(ports[target]);
       if (!pid || pid === -1 || pid === old.pid) continue;
       const found = await unitOf(pid);
-      if (found?.unit !== old.unit || await processCwd(pid) !== old.cwd) return { ok: false, reason: '新监听进程的监管单元或目录与原服务不符' };
+      const cwd = await processCwd(pid);
+      if (found?.unit !== old.unit || cwd !== old.cwd) {
+        mismatch = `新监听进程的监管单元或目录与原服务不符（单元 ${found?.unit ?? '未登记'}，目录 ${cwd ?? '未取到'}）`;
+        continue;
+      }
+      mismatch = null;
       if (!(await healthy(target))) continue;
       // 控制台按约定报告 Hub 连接；Hub 直接验证自身后再看控制台能否重连（不经已知不可达的代理判定 Hub）。
       const other = target === 'console' ? await healthy('hub') : await fetchImpl(`http://127.0.0.1:${ports.console}/api/state`, { signal: AbortSignal.timeout(5000) }).then(r => r.ok, () => false);
       return { ok: true, pid, detail: target === 'console' ? `Hub 连接${other ? '正常' : '暂不可用'}` : `控制台重连${other ? '正常' : '暂未确认'}` };
     }
-    return { ok: false, reason: '超时：未确认目标新进程与健康状态' };
+    return { ok: false, reason: mismatch ? `超时：${mismatch}` : '超时：未确认目标新进程与健康状态' };
   }
   async function cleanup(record) {
     if (kind !== 'launchd') return;
