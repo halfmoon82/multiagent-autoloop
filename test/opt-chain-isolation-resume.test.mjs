@@ -102,8 +102,17 @@ test('.gitignore 忽略 .review-artifacts/ 与 .release-staging/，且启动挑�
   assert.equal(reusedDesign.id, designChain.id);
   assert.equal(sweepPaused, false, '幂等复用在途挑战时若巡检处于暂停态，同样必须自动恢复');
 
-  // 2. 启动后台源码体检同样自动恢复暂停的「优化编排巡检」
+  // 2. 启动后台源码体检同样自动恢复暂停的「优化编排巡检」（含首次 Hub 投递临时失败、链仍 active 待巡检补投的场景）
   sweepPaused = true;
+  let failNextEventPost = true;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    if (failNextEventPost && String(url).endsWith('/v1/events')) {
+      failNextEventPost = false;
+      return new Response(JSON.stringify({ error: 'temporary hub busy' }), { status: 503 });
+    }
+    return prevFetch(url, options);
+  };
   const auditChain = await runtime.register({
     project,
     mode: 'source-audit',
@@ -111,7 +120,8 @@ test('.gitignore 忽略 .review-artifacts/ 与 .release-staging/，且启动挑�
     request: { mode: 'source-audit', goal: '后台源码优化体检', directions: ['speed'] },
   });
   assert.equal(auditChain.status, 'active');
-  assert.equal(sweepPaused, false, '启动后台源码体检时同样必须自动恢复优化编排巡检');
+  assert.equal(auditChain.eventNo ?? null, null);
+  assert.equal(sweepPaused, false, '首次投递临时失败但链仍 active 时，同样必须自动恢复优化编排巡检以便下一周期补投');
 });
 
 test('同仓物理隔离与 ≤300MB 流式基线：隔壁会话往 docs/、apk/、.review-artifacts/、.release-staging/ 写产物绝不中断挑战，篡改本会话锁定焦点文件仍拦截', async t => {

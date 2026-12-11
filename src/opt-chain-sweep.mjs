@@ -270,7 +270,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         && (effectiveDigest
           ? (c.planDigest === effectiveDigest || c.request?.digest === effectiveDigest)
           : JSON.stringify(c.request) === JSON.stringify(request)))
-      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      .sort((a, b) => ((b.createdAt || 0) - (a.createdAt || 0)) || ((b.evidence?.length || 0) - (a.evidence?.length || 0)));
     for (const prev of candidates) {
       if (prev.baseline && baseline && prev.baseline !== baseline) {
         if (Array.isArray(prev.lockedFiles)) {
@@ -582,7 +582,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       state.chains[id] = chain;
       save(state);
       await deliver(state, chain, result, initialEnvironment);
-      if (chain.status === 'active' && chain.eventNo) {
+      if (chain.status === 'active') {
         await ensureSweepRuleResumed();
       }
       if (chain.status !== 'active') await report(state, chain, result);

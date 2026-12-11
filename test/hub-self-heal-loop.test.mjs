@@ -13,6 +13,7 @@ import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import {
   buildMinimalSelfHealEvent,
   createDagStallSweeper,
+  findDagWaitingNeedsReview,
   readSelfHealState,
   sweepDagSelfHeal,
 } from '../src/dag-stall.mjs';
@@ -641,4 +642,85 @@ test('Pass 2 守卫：跳过 gated 与 attempts-exhausted 节点（3 轮 0 次�
   });
   assert.equal(resHubDone.freshRevives.length, 1, '默认 createBlockedEvidence 在 Hub run 终态后以 blocked-resolved 复活');
   assert.equal(resHubDone.freshRevives[0].reason, 'blocked-resolved');
+
+  // 4. blocked（blocked_unknown）节点因冲突动作转入 waiting 后到期：不得让控制器 reviewWaiting 触发 REVIVE_REASON_REQUIRED 空转，到期由自愈巡检以合规原因复活
+  const sBlkWait = setup([mkNode('bw')]);
+  t.after(() => rmSync(sBlkWait.directory, { recursive: true, force: true }));
+  // 控制器与自愈巡检共用同一时钟，否则控制器永远到不了 dueAt，测不出 waiting-due 空转。
+  const blkClock = () => sBlkWait.clock.t;
+  await sBlkWait.ctl.tick();
+  sBlkWait.claimAll();
+  await sBlkWait.blockNow('bw', 'dev');
+  await sBlkWait.ctl.tick();
+  assert.equal(sBlkWait.ctl.snapshot().nodes.bw.state, 'blocked');
+  assert.equal(sBlkWait.runOf('bw').status, 'blocked_unknown');
+
+  const resBlkParked = await sweepDagSelfHeal({
+    store: sBlkWait.store,
+    directory: sBlkWait.directory,
+    now: blkClock(),
+    actionOutcomes: [{
+      key: 'act-blk-conflict-1',
+      action: 'dag.revive',
+      ok: false,
+      params: { runId: sBlkWait.root.runId, nodeId: 'bw', reason: 'change-approach' },
+      result: { ok: false, conflict: true, error: 'upstream quota window conflict' },
+    }],
+  });
+  assert.equal(resBlkParked.waitingParked.length, 1);
+  assert.equal(sBlkWait.ctl.snapshot().nodes.bw.state, 'waiting');
+  assert.equal(sBlkWait.store.getRun(sBlkWait.root.runId).publish.nodes.bw.blockedRole ?? null, null);
+  const parkedWaiting = sBlkWait.store.getRun(sBlkWait.root.runId).publish.nodes.bw.waiting;
+  assert.equal(parkedWaiting.dueAtMs, null, '控制器不得按 waiting-due 自行复活 blocked_unknown');
+  assert.equal(parkedWaiting.selfHealDueAtMs, blkClock() + 30 * 60 * 1000);
+  // 自愈巡检 30 分钟会自己复活，15 分钟的 needsReview 唤醒既多花一轮调度又误报「到期时间已过」。
+  assert.deepEqual(findDagWaitingNeedsReview(sBlkWait.store.listRuns(), { now: blkClock() + 16 * 60 * 1000 }), []);
+
+  sBlkWait.clock.t += 31 * 60 * 1000;
+  await sBlkWait.ctl.tick();
+  assert.equal(sBlkWait.ctl.snapshot().nodes.bw.lastError, null, 'blocked_unknown 转 waiting 到期后控制器 tick 不得抛 REVIVE_REASON_REQUIRED');
+  const resBlkDue = await sweepDagSelfHeal({
+    store: sBlkWait.store,
+    directory: sBlkWait.directory,
+    now: blkClock(),
+  });
+  assert.equal(resBlkDue.freshRevives.length, 1);
+  await sBlkWait.ctl.tick();
+  assert.equal(sBlkWait.ctl.snapshot().nodes.bw.lastError, null);
+  assert.equal(sBlkWait.runOf('bw').attempt, 2);
+
+  // 5. 同代 dev 已 done、review 为 blocked_unknown：是否延后到自愈巡检必须按等待角色的子轮判断，不能被同代 dev 轮误导
+  const sRole = setup([mkNode('rv')]);
+  t.after(() => rmSync(sRole.directory, { recursive: true, force: true }));
+  await sRole.ctl.tick();
+  sRole.claimAll();
+  sRole.receipt('rv', 'dev', 'done');
+  for (let i = 0; i < 6 && sRole.ctl.snapshot().nodes.rv.state !== 'review'; i++) await sRole.ctl.tick();
+  assert.equal(sRole.ctl.snapshot().nodes.rv.state, 'review');
+  await sRole.ctl.tick();
+  sRole.claimAll();
+  await sRole.blockNow('rv', 'review');
+  await sRole.ctl.tick();
+  assert.equal(sRole.ctl.snapshot().nodes.rv.state, 'blocked');
+  // 让同代 dev 轮排在列表最前，复现 listRuns 顺序决定 latestChild 的情形
+  const origList = sRole.store.listRuns.bind(sRole.store);
+  sRole.store.listRuns = () => origList().sort((a, b) => (a.role === 'dev' ? -1 : 0) - (b.role === 'dev' ? -1 : 0));
+  await sweepDagSelfHeal({
+    store: sRole.store,
+    directory: sRole.directory,
+    now: sRole.clock.t,
+    actionOutcomes: [{
+      key: 'act-role-conflict-1',
+      action: 'dag.revive',
+      ok: false,
+      params: { runId: sRole.root.runId, nodeId: 'rv', reason: 'change-approach' },
+      result: { ok: false, conflict: true, error: 'upstream quota window conflict' },
+    }],
+  });
+  const roleWaiting = sRole.store.getRun(sRole.root.runId).publish.nodes.rv.waiting;
+  assert.equal(roleWaiting.role, 'review');
+  assert.equal(roleWaiting.dueAtMs, null, 'review 子轮为 blocked_unknown 时同样交自愈巡检复活');
+  sRole.clock.t += 31 * 60 * 1000;
+  await sRole.ctl.tick();
+  assert.equal(sRole.ctl.snapshot().nodes.rv.lastError, null);
 });

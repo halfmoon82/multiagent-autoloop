@@ -677,21 +677,27 @@ function appendRootSelfHeal(store, rootRun, entry) {
   store.updateRun(rootRun.runId, { publish: { selfHeals } });
 }
 
-function parkNodeWaiting(store, rootRun, nodeId, { reason, now = Date.now(), role = 'dev' }) {
+function parkNodeWaiting(store, rootRun, nodeId, { reason, now = Date.now(), role = 'dev', childStatus = null }) {
   const fresh = store.getRun(rootRun.runId);
   const nodes = structuredClone(fresh.publish?.nodes || {});
   const cur = nodes[nodeId] || {};
   const anchor = /quota|额度|频限/i.test(reason) ? 'quota-reset' : 'upstream';
   const dueAtMs = now + SELF_HEAL_WAIT_MS;
   const dueAt = new Date(dueAtMs).toISOString();
+  // blocked_unknown 子轮不能由控制器 reviewWaiting 以 waiting-due 派生（状态机强制要求 blocked-resolved/change-approach），改由自愈巡检到期复活。
+  const deferToSelfHeal = childStatus === 'blocked_unknown';
   nodes[nodeId] = {
     ...cur,
     state: 'waiting',
     todo: null,
+    blockedRole: null,
+    blockedReason: null,
     waiting: {
       anchor,
       dueAt,
-      dueAtMs,
+      dueAtMs: deferToSelfHeal ? null : dueAtMs,
+      // 不设 needsReview：15 分钟唤醒会抢在 30 分钟自愈复活前误报；自愈也失败时由 waiting dormant（无 dueAtMs 满 1 小时）兜底叫醒。
+      ...(deferToSelfHeal ? { selfHealDueAtMs: dueAtMs } : {}),
       reason: redactError(reason),
       at: now,
       role: cur.gatedRole || cur.blockedRole || cur.waiting?.role || role,
@@ -832,10 +838,16 @@ export async function sweepDagSelfHeal({
     }
 
     if (effectiveStore) {
+      // 是否延后到自愈巡检按等待角色的最新子轮判断：同代 dev/review 并存时 latestChild 可能是另一角色。
+      const waitRole = node.gatedRole || node.blockedRole || node.waiting?.role || latestChild?.role || 'dev';
+      const roleChild = effectiveStore.listRuns()
+        .filter(r => belongsToRoot(r, freshRoot, allRuns) && r.nodeId === nodeId && r.role === waitRole)
+        .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0] || null;
       const waiting = parkNodeWaiting(effectiveStore, freshRoot, nodeId, {
         reason: recoveryFailure.reason,
         now,
-        role: latestChild?.role || 'dev',
+        role: waitRole,
+        childStatus: roleChild?.status || null,
       });
       summary.waitingParked.push({ runId: freshRoot.runId, nodeId, waiting });
       appendRootSelfHeal(effectiveStore, freshRoot, {
@@ -848,6 +860,40 @@ export async function sweepDagSelfHeal({
         ok: true,
         result: `未恢复，已转入可核验 waiting（anchor=${waiting.anchor}, dueAt=${waiting.dueAt}）`,
       });
+    }
+  }
+
+  // Pass 1b：blocked_unknown 转入的 selfHeal waiting 到期复活（使用状态机允许的 blocked-resolved / change-approach）
+  {
+    const currentRuns = effectiveStore ? effectiveStore.listRuns() : allRuns;
+    for (const rootRun of activeRoots) {
+      const freshRoot = effectiveStore ? effectiveStore.getRun(rootRun.runId) : rootRun;
+      if (!freshRoot || isTerminal(freshRoot.status) || freshRoot.publish?.cancelRequested) continue;
+      for (const [nodeId, node] of Object.entries(freshRoot.publish?.nodes || {})) {
+        if (node?.state !== 'waiting' || node.todo || node.waiting?.selfHeal !== true) continue;
+        if (!Number.isFinite(node.waiting?.selfHealDueAtMs) || now < node.waiting.selfHealDueAtMs) continue;
+        const role = node.waiting.role || 'dev';
+        const latestChild = currentRuns
+          .filter(r => belongsToRoot(r, freshRoot, currentRuns) && r.nodeId === nodeId && r.role === role)
+          .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0] || null;
+        const reviveReason = latestChild && effectiveAttempt(currentRuns, latestChild) >= MAX_ATTEMPTS
+          ? 'change-approach'
+          : 'blocked-resolved';
+        const revived = await runRevive(freshRoot, nodeId, reviveReason, `self-heal: 等待到期自动复活（dueAt ${node.waiting.dueAt}）`);
+        if (revived.ok) {
+          summary.freshRevives.push({ runId: freshRoot.runId, nodeId, reason: reviveReason });
+          appendRootSelfHeal(effectiveStore, freshRoot, {
+            at: new Date(now).toISOString(),
+            nodeId,
+            trigger: 'self-heal-waiting-due',
+            initialFailure: state.incidents[`${freshRoot.runId}:${nodeId}`]?.initialFailure || null,
+            recoveryFailure: state.incidents[`${freshRoot.runId}:${nodeId}`]?.recoveryFailure || null,
+            action: `waiting-due:${reviveReason}`,
+            ok: true,
+            result: `等待窗口到期，已按 ${reviveReason} 自动排队恢复`,
+          });
+        }
+      }
     }
   }
 

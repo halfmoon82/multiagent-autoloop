@@ -130,7 +130,7 @@ function resolveEffectiveWorkerParent(manager, root, parentSession, targetProjec
     if (live) {
       const liveCwd = normalize(live.cwd || live.project);
       if (liveCwd && expectedProject && liveCwd !== expectedProject) return parentSession;
-      if (live.closed || live.status === 'closed') return null;
+      if (live.closed || ['closed', 'closing'].includes(live.status)) return null;
       return parentSession;
     }
     const starting = [...(manager.startingHubSessions?.values() || [])].find(item => item.workspace?.id === parentSession);
