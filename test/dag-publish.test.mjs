@@ -631,8 +631,9 @@ test('baseline：把远端 main 推进同步到控制器 mirror（后续节点�
   sh(b.project, 'push', '-q', 'origin', 'main');
   const tip = sh(b.project, 'rev-parse', 'HEAD');
   assert.notEqual(sh(b.mirror.mirrorPath, 'rev-parse', 'refs/heads/main'), tip, '前置：mirror 仍是旧 main');
-  await b.pub.baseline({ nodeId: 'a', mergeCommit: tip });
+  const synced = await b.pub.baseline({ nodeId: 'a', mergeCommit: tip });
   assert.equal(sh(b.mirror.mirrorPath, 'rev-parse', 'refs/heads/main'), tip, 'baseline 后 mirror main 跟上远端');
+  assert.equal(synced.head, tip, '回报同步后的主干 head（整合审阅等补丁据此判断补丁已合入，#857）');
 });
 
 
