@@ -234,6 +234,35 @@
 
 /* 设计基线：会话详情、问题组与 composer。 */
 .sessions-detail-hero { display: flex; align-items: center; gap: 0.65rem; margin-bottom: 0.55rem; }
+.sessions-plugin-track, .sessions-chat-page { display: contents; }
+.sessions-plugin-entry { flex: none; width: 2.75rem; min-height: 2.75rem; border: 0; background: transparent; color: inherit; }
+.sessions-plugin-pages[hidden], .sessions-plugin-panel[hidden], .sessions-plugin-entry[hidden], .sessions-plugin-dialog:not([open]) { display: none; }
+.sessions-plugin-pages {
+  display: flex; align-self: center; gap: 0.25rem; padding: 0.25rem; margin-bottom: 0.4rem;
+  border: 1px solid var(--line); border-radius: 999px; touch-action: pan-y pinch-zoom;
+}
+.sessions-plugin-pages button {
+  min-height: 2.75rem; padding: 0.35rem 0.95rem; border: 0; border-radius: 999px; background: transparent; color: var(--ink);
+}
+.sessions-plugin-pages button[aria-pressed="true"] { background: var(--mint); color: var(--brand-ink); }
+.has-session-plugin .sessions-plugin-track { display: flex; flex: 1 1 auto; min-height: 0; transition: transform 180ms ease-out; }
+.has-session-plugin[data-plugin-page="plugin"] .sessions-plugin-track { transform: translateX(-100%); }
+.has-session-plugin .sessions-chat-page, .has-session-plugin .sessions-plugin-panel {
+  display: flex; flex-direction: column; flex: 0 0 100%; min-width: 0; min-height: 0;
+}
+.has-session-plugin .sessions-chat-page, .has-session-plugin .sessions-message-window { touch-action: pan-y pinch-zoom; }
+.sessions-plugin-panel { overflow: hidden; }
+.sessions-plugin-panel iframe { width: 100%; flex: 1 1 auto; min-height: 0; border: 0; }
+.sessions-plugin-dialog {
+  width: min(26rem, calc(100% - 2rem)); max-height: 80dvh; padding: 1rem; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--card); color: var(--ink);
+}
+.sessions-plugin-dialog::backdrop { background: rgb(0 0 0 / 36%); }
+.sessions-plugin-row, .sessions-plugin-row label { display: flex; align-items: center; gap: 0.5rem; }
+.sessions-plugin-row { min-height: 2.75rem; justify-content: space-between; border-bottom: 1px solid var(--line); }
+.sessions-plugin-row label { min-width: 0; overflow-wrap: anywhere; }
+.sessions-plugin-dialog button, .sessions-plugin-panel button { min-height: 2.75rem; }
+@media (prefers-reduced-motion: reduce) { .has-session-plugin .sessions-plugin-track { transition: none; } }
 .sessions-detail-title-block { flex: 1 1 auto; min-width: 0; }
 .sessions-detail-title { display: block; font-size: 1rem; line-height: 1.35; overflow-wrap: anywhere; }
 .sessions-detail-meta { display: block; margin-top: 0.2rem; color: var(--secondary); font-size: 0.68rem; }

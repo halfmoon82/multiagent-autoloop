@@ -102,6 +102,7 @@ export function initSessionPlugins({
     headerEntryBtn = el('button', 'button secondary session-plugins-entry', triggerLabel());
     headerEntryBtn.id = 'session-plugins-entry';
     headerEntryBtn.type = 'button';
+    headerEntryBtn.setAttribute('aria-controls', 'session-plugin-pane');
     headerEntryBtn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
     headerEntryBtn.addEventListener('click', () => {
       if (state.open && state.mode === 'list') closePane();
@@ -145,6 +146,7 @@ export function initSessionPlugins({
     const btn = el('button', `button secondary session-plugin-trigger${state.open ? ' active' : ''}`, triggerLabel());
     btn.type = 'button';
     btn.dataset.pluginTrigger = session.id;
+    btn.setAttribute('aria-controls', 'session-plugin-pane');
     btn.setAttribute('aria-label', '会话插件与隔离面板');
     btn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
     btn.title = deviceMode ? '查看控制台插件或打开面板' : '查看已配置标准插件、一键导入或打开隔离沙箱面板';
