@@ -128,7 +128,7 @@
     },
     {
       "id": "hub-self-heal-and-opt-isolation",
-      "title": "Hub 后台自愈回查、挑战自动恢复巡检与同仓隔离断点续棒（#813, #865）",
+      "title": "Hub 后台自愈回查、挑战自动恢复巡检、同仓隔离断点续棒与单棒失败换平台不空等（#813, #865）",
       "depends_on": [
         "passphrase-and-dispatch-guard"
       ],
@@ -137,10 +137,10 @@
       "status": "planned",
       "complexity": "heavy",
       "contract": {
-        "input": "已确认 PRD R2 与 Spec §2.2；关闭用户会话后续接被拒与动作轮返回 ok:false 未闭环，以及设计挑战因巡检暂停断棒、被同仓隔壁会话写产物误熔断且不支持断点续棒。",
-        "output": "Hub 后台独立闭环自愈（双轨记录首轮与恢复错误，核对 worktree/PR 后零模型补回执或最小资料短轮接续，动作轮 done 后强制核查 ok:false 继续换处置）；启动设计挑战或源码体检时若优化编排巡检暂停则自动恢复；.gitignore 忽略 .review-artifacts/ 与 .release-staging/，只读挑战基线采用 ≤300MB 流式哈希且与同仓其他会话产物写入物理隔离；中断重跑自动采信已落盘 .result.json 从下一未完成棒次断点续跑。",
-        "error_behavior": "严禁沿同一失效续接 ID 死循环重试；挑刺棒若篡改本会话锁定焦点文件仍正常拦截，但隔壁会话往 docs/ 或 apk/ 写无关产物绝不误杀。",
-        "acceptance_example": "node --test test/hub-self-heal-loop.test.mjs test/opt-chain-isolation-resume.test.mjs 全绿：关闭会话下 ok:false 自动换打法恢复；暂停的巡检在挑战启动时自动恢复；同仓新增无关 docs 产物不中断挑战；第 2 棒中断重跑直接复用第 1 棒证据从第 2 棒续跑。",
+        "input": "已确认 PRD R2 与 Spec §2.2；关闭用户会话后续接被拒与动作轮返回 ok:false 未闭环，以及设计挑战因巡检暂停断棒、被同仓隔壁会话写产物误熔断且不支持断点续棒。；另含 2026-12-11 实证根因（Antigravity 设计会话 01161297 发起的挑战 opt-f0208fef）：第 1 棒执行方首个动作是只读权限层不认的平台自带工具，被拒后整轮无文字结论退出，Hub 按退避静默重试 3 次，巡检只认终态，空等满 30 分钟后判「单棒等待超过上限」整链失败，且从未换平台。",
+        "output": "Hub 后台独立闭环自愈（双轨记录首轮与恢复错误，核对 worktree/PR 后零模型补回执或最小资料短轮接续，动作轮 done 后强制核查 ok:false 继续换处置）；启动设计挑战或源码体检时若优化编排巡检暂停则自动恢复；.gitignore 忽略 .review-artifacts/ 与 .release-staging/，只读挑战基线采用 ≤300MB 流式哈希且与同仓其他会话产物写入物理隔离；中断重跑自动采信已落盘 .result.json 从下一未完成棒次断点续跑。；单棒不空等：棒次提示词写明只可用原生读取/搜索与只读检查命令且必须以文字结论收尾，工具被拒后未出结论时在同一会话追问一次要求给出结论；仍无结论或启动失败属确定性失败，当棒立即记失败并按名册换下一个可用平台重跑同一棒（每棒最多换一次），不交给 Hub 原样退避重试；巡检读取 Hub 轮次的尝试次数与错误，重试中报错即判失败并换平台，不再只等终态。",
+        "error_behavior": "严禁沿同一失效续接 ID 死循环重试；挑刺棒若篡改本会话锁定焦点文件仍正常拦截，但隔壁会话往 docs/ 或 apk/ 写无关产物绝不误杀。；同一平台同一原因不原样重试，换平台后仍失败才判整链失败，失败原因写明各棒平台与真实报错（不再只写「单棒等待超过上限」）。",
+        "acceptance_example": "node --test test/hub-self-heal-loop.test.mjs test/opt-chain-isolation-resume.test.mjs 全绿：关闭会话下 ok:false 自动换打法恢复；暂停的巡检在挑战启动时自动恢复；同仓新增无关 docs 产物不中断挑战；第 2 棒中断重跑直接复用第 1 棒证据从第 2 棒续跑；重放「第 1 棒首个工具被拒、无文字结论」：同会话追问后补出结论，或在 2 分钟巡检周期内换平台重跑第 1 棒，假平台下三棒全部跑完并回传。",
         "files": [
           "src/dag-stall.mjs",
           "src/console-acp-worker.mjs",
@@ -215,7 +215,7 @@
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/884"
     }
   ],
-  "revision": 1,
+  "revision": 2,
   "epic_issue": 877,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/877"
 }
