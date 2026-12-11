@@ -207,8 +207,9 @@ export async function dagRegisterPatch({
     });
     if (headSha === undefined && foundPr?.headSha) headSha = foundPr.headSha;
     reviewRegistration = { event: reg.event, rule: reg.rule, session: sessionId, duplicate: reg.duplicate };
-  } else if (lookupPr && repo && (headSha === undefined || mergeCommit === undefined)) {
-    const foundPr = await Promise.resolve(lookupPr({ repo, pr: preview.patch.prNumber })).catch(() => null);
+  } else if (repo && (headSha === undefined || mergeCommit === undefined)) {
+    const prLookup = lookupPr || (dagRoot.mirrorPath && existsSync(dagRoot.mirrorPath) ? defaultLookupPr : null);
+    const foundPr = prLookup ? await Promise.resolve(prLookup({ repo, pr: preview.patch.prNumber })).catch(() => null) : null;
     if (headSha === undefined && foundPr?.headSha) headSha = foundPr.headSha;
     if (mergeCommit === undefined && foundPr?.mergeCommit) mergeCommit = foundPr.mergeCommit;
   }

@@ -198,14 +198,33 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
   return { nodeId: String(nodeId), reason };
 }
 
-function extractApprovedShaFromComments(comments, headSha) {
+const REVIEW_CLAIM_MARK = /<!-- review-claim:v1 (\{[^\n]*?\}) -->/;
+
+export function extractApprovedShaFromComments(comments, headSha, { merged = false, mergedAt = null } = {}) {
   const target = String(headSha || '').trim();
   if (!target) return null;
+  const targetLower = target.toLowerCase();
+  const mergeMs = merged && mergedAt ? Date.parse(String(mergedAt)) : NaN;
   let approved = false;
   for (const item of Array.isArray(comments) ? comments : []) {
     const body = String(item?.body ?? '');
+    if (merged && Number.isFinite(mergeMs)) {
+      const claimHit = REVIEW_CLAIM_MARK.exec(body);
+      if (claimHit) {
+        try {
+          const parsed = JSON.parse(claimHit[1]);
+          const claimHead = String(parsed?.head || '').trim().toLowerCase();
+          const claimAt = Date.parse(String(item?.createdAt || ''));
+          // review-claim.mjs merge 先执行 gh pr merge 再写 state=released 评论（createdAt >= mergedAt）
+          if (parsed?.state === 'released' && /^[0-9a-f]{7,64}$/.test(claimHead)
+            && targetLower.startsWith(claimHead) && Number.isFinite(claimAt) && claimAt >= mergeMs - 5000) {
+            approved = true;
+          }
+        } catch { /* 非法占位标记忽略 */ }
+      }
+    }
     const shaHit = body.match(/(?:独立审阅提交|VERDICT:\s*(?:CLEAN|APPROVE|PASS))[^0-9a-f]{0,24}`?([0-9a-f]{7,64})`?/i)?.[1];
-    const matchesTarget = !shaHit || target.startsWith(shaHit.toLowerCase());
+    const matchesTarget = !shaHit || targetLower.startsWith(shaHit.toLowerCase());
     if (/\bVERDICT:\s*CHANGES\b/.test(body) && matchesTarget) approved = false;
     else if (/\bVERDICT:\s*(?:CLEAN|APPROVE|PASS)\b/.test(body) && !/PENDING-CONFIRM/.test(body) && matchesTarget && shaHit) approved = true;
   }
@@ -671,7 +690,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   }
 
   async function defaultInspectPatch(patch, { root }) {
-    if (patch.state === 'merged' || !root.remoteUrl || !root.mirrorPath || !existsSync(root.mirrorPath)) {
+    if (!root.remoteUrl || !root.mirrorPath || !existsSync(root.mirrorPath)) {
       return {
         state: patch.state || 'open',
         merged: patch.state === 'merged',
@@ -680,18 +699,22 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         mergeCommit: patch.mergeCommit || null,
       };
     }
+    const repo = patch.repo || /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?(?:[/?#]|$)/.exec(String(root.remoteUrl || ''))?.[1] || '';
     const target = patch.prUrl || String(patch.prNumber);
-    const { stdout } = await execFileAsync('gh', ['pr', 'view', target, '--json', 'state,headRefOid,mergeCommit,comments'], {
-      timeout: 30_000, maxBuffer: 1024 * 1024, ...(root.project ? { cwd: root.project } : {}),
+    const args = ['pr', 'view', target, ...(!patch.prUrl && repo ? ['-R', repo] : []), '--json', 'state,headRefOid,mergeCommit,mergedAt,comments'];
+    const cwd = root.project && existsSync(root.project) ? root.project : root.mirrorPath;
+    const { stdout } = await execFileAsync('gh', args, {
+      timeout: 30_000, maxBuffer: 1024 * 1024, ...(cwd ? { cwd } : {}),
     });
     const data = JSON.parse(stdout || '{}');
     const remoteState = String(data.state || '').toUpperCase();
+    const merged = remoteState === 'MERGED';
     const headSha = String(data.headRefOid || '').trim() || patch.headSha || null;
-    const reviewedHeadSha = patch.reviewedHeadSha || extractApprovedShaFromComments(data.comments, headSha);
+    const reviewedHeadSha = patch.reviewedHeadSha || extractApprovedShaFromComments(data.comments, headSha, { merged, mergedAt: data.mergedAt });
     const mergeCommit = String(data.mergeCommit?.oid ?? data.mergeCommit ?? '').trim() || patch.mergeCommit || null;
     return {
-      state: remoteState === 'MERGED' ? 'merged' : remoteState === 'CLOSED' ? 'closed' : (patch.state || 'open'),
-      merged: remoteState === 'MERGED',
+      state: merged ? 'merged' : remoteState === 'CLOSED' ? 'closed' : (patch.state || 'open'),
+      merged,
       headSha,
       reviewedHeadSha,
       mergeCommit,
@@ -815,7 +838,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       const spec = root.nodes.find(x => x.id === id);
       const anchor = String(detail.anchor ?? '').trim();
       const hasBlockers = ['p0', 'p1', 'p2'].some(key => Number(detail[key]) > 0);
-      if (isIntegrationReview(spec) && (!anchor || anchor === 'upstream') && (detail.patchWait === true || hasBlockers)) {
+      const explicitClean = ['p0', 'p1', 'p2'].every(key => detail[key] !== undefined && Number(detail[key]) === 0);
+      const hasDue = Boolean(parseDueAt(detail.dueAt));
+      if (isIntegrationReview(spec) && (!anchor || anchor === 'upstream') && (detail.patchWait === true || hasBlockers || (!hasDue && !explicitClean))) {
         return parkWaiting(root, st, id, run, { patchWait: true });
       }
       const anchorProblem = waitingAnchorProblem(detail);
@@ -850,6 +875,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           // 被按 nothing-to-publish 无限重派）。
           const spec = root.nodes.find(x => x.id === id);
           if (spec?.integration_review || id === 'integration-review') {
+            const detail = run.appliedAdvance?.result?.detail || {};
+            if (detail.patchWait === true || ['p0', 'p1', 'p2'].some(key => Number(detail[key]) > 0)) {
+              return parkWaiting(root, st, id, run, { patchWait: true });
+            }
             n.state = 'accepted'; n.lastError = null;
             await releaseNodeSlot(root, st, id);
             return;

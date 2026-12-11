@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mkNode, setup } from './dag-fakes.mjs';
 import { ROOT_NODE } from '../src/dag-run.mjs';
-import { INTEGRATION_PATCH_POLL_MS } from '../src/dag-controller.mjs';
+import { INTEGRATION_PATCH_POLL_MS, extractApprovedShaFromComments } from '../src/dag-controller.mjs';
+import { claimMarker } from '../src/review-claim.mjs';
 import { SessionArchive } from '../src/session-archive.mjs';
 import { generatedPrRules } from '../src/pr-review-chain.mjs';
 import { SWEEP_STATE_FILE } from '../src/pr-review-sweep.mjs';
@@ -565,5 +566,53 @@ test('仅有 P3 发现：integration-review 回报 done 直接验收收口，不
   await s.ctl.tick();
   assert.equal(s.ctl.snapshot().nodes[IR].state, 'accepted');
   assert.equal(s.store.getRun(s.root.runId).status, 'done');
+});
+
+test('审阅占位合并取证与阻断护栏：识别 review-claim 合并后释放证据、拦截审阅释放后私自合并，且 done 误带 P0–P2 时拒绝提前验收', async () => {
+  const head = 'dddd1111dddd1111dddd1111dddd1111dddd1111';
+  // 1. review-claim.mjs merge：先合并（mergedAt），后写 state=released 占位释放评论 → 提取受审 SHA
+  const mergedComments = [
+    { body: claimMarker({ holder: 'hub-pr-review-1', head, state: 'active' }), createdAt: '2026-12-11T10:00:00.000Z' },
+    { body: claimMarker({ holder: 'hub-pr-review-1', head, state: 'released' }), createdAt: '2026-12-11T10:05:02.000Z' },
+  ];
+  assert.equal(
+    extractApprovedShaFromComments(mergedComments, head, { merged: true, mergedAt: '2026-12-11T10:05:00.000Z' }),
+    head,
+    'review-claim merge 在合并后写入的同 head released 评论应识别为受审合入证据',
+  );
+
+  // 2. 审阅发现问题先 release（10:01），之后有人在 10:10 未经复审私自合并 → 不得认作受审合入
+  const unreviewedMergeComments = [
+    { body: claimMarker({ holder: 'hub-pr-review-2', head, state: 'active' }), createdAt: '2026-12-11T10:00:00.000Z' },
+    { body: 'P1: missing validation', createdAt: '2026-12-11T10:00:30.000Z' },
+    { body: claimMarker({ holder: 'hub-pr-review-2', head, state: 'released' }), createdAt: '2026-12-11T10:01:00.000Z' },
+  ];
+  assert.equal(
+    extractApprovedShaFromComments(unreviewedMergeComments, head, { merged: true, mergedAt: '2026-12-11T10:10:00.000Z' }),
+    null,
+    '合并前已释放的占位不得误判为 review-claim 受审合入',
+  );
+
+  // 3. integration-review 误报 outcome=done 但 detail 含 p1>0 时，不得误判 accepted，必须转入补丁等待
+  const s = rig();
+  await mergeBusinessNodes(s);
+  s.receipt(IR, 'dev', 'done', {
+    detail: { head: s.main, p0: 0, p1: 1, p2: 0, p3: 0, reason: 'P1：节点 a 漏校验' },
+  });
+  const snap = await s.ctl.tick();
+  assert.equal(snap.nodes[IR].state, 'waiting', '带 P0–P2 阻断项的 done 回执必须转入补丁等待，严禁直接 accepted');
+  assert.equal(snap.nodes[IR].waiting?.patchWait, true);
+  assert.deepEqual(snap.nodes[IR].waiting?.patches, []);
+  assert.notEqual(s.store.getRun(s.root.runId).status, 'done');
+
+  // 4. integration-review 报 waiting(anchor=upstream, 无 dueAt) 且漏写 p0..p2 数值字段、理由含“开 PR”时，亦进入补丁等待而非降级 failed
+  const s2 = rig();
+  await mergeBusinessNodes(s2);
+  s2.receipt(IR, 'dev', 'waiting', {
+    detail: { anchor: 'upstream', head: s2.main, reason: 'P2：节点 b 字段缺失，需在隔离 worktree 开 PR 修复' },
+  });
+  const snap2 = await s2.ctl.tick();
+  assert.equal(snap2.nodes[IR].state, 'waiting');
+  assert.equal(snap2.nodes[IR].waiting?.patchWait, true);
 });
 
