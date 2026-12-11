@@ -2,7 +2,8 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { readBillingSnapshot } from './billing-snapshot.mjs';
 import { calculateProviderCost, PRICE_DATE, OPENAI_PRICE_SOURCE, SHORT_CONTEXT_MAX_INPUT, tokenCount } from './provider-cost.mjs';
-import { ClaudeUsageCollector, nativeClaudeBillingUsage } from './provider-usage.mjs';
+import { ClaudeUsageCollector, nativeClaudeBillingUsage, nativeGoogleBillingUsage } from './provider-usage.mjs';
+import { extractRunUsageFromLogs } from './hub-acp-usage.mjs';
 
 export const OFFICIAL_COST_PRICE_DATE = PRICE_DATE;
 export const OFFICIAL_COST_SOURCE = OPENAI_PRICE_SOURCE;
@@ -22,7 +23,7 @@ function completedUsageEvents(file) {
     else if (event?.type === 'turn.failed' || (event?.finished === true && event.error)) events.push({ providerResult: true, evidence: null });
     else if (event?.type === 'assistant') claude.observe(event);
     else if (event?.type === 'result') {
-      events.push({ evidence: event.billingUsage || nativeClaudeBillingUsage(event, claude), identity: event.session || event.uuid || null, providerResult: true });
+      events.push({ evidence: event.billingUsage || nativeClaudeBillingUsage(event, claude) || nativeGoogleBillingUsage(event), identity: event.session || event.uuid || null, providerResult: true });
       claude = new ClaudeUsageCollector();
     }
   }
@@ -226,9 +227,35 @@ export function probeCodexRun(options = {}) {
   return runBilling(options).officialCost || null;
 }
 
-function withBilling(run, fields) {
+const finiteNonNeg = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+function hydrateObservedUsage(raw, observed) {
+  if (!observed?.usage) return raw;
+  const next = { ...raw };
+  const hubHasTokens = finiteNonNeg(raw.input) || finiteNonNeg(raw.output);
+  if (!hubHasTokens && observed.tokenReported && finiteNonNeg(observed.usage.input) && finiteNonNeg(observed.usage.output)) {
+    next.input = observed.usage.input;
+    next.output = observed.usage.output;
+    if (finiteNonNeg(observed.usage.cached)) next.cached = observed.usage.cached;
+  } else if (hubHasTokens && raw.cached == null && finiteNonNeg(observed.usage.cached)
+    && observed.usage.input === raw.input && observed.usage.output === raw.output) {
+    next.cached = observed.usage.cached;
+  }
+  // Never overwrite Hub-reported cost and never copy officialCost estimates into usage.cost.
+  if (!finiteNonNeg(raw.cost) && observed.costReported && finiteNonNeg(observed.usage.cost)) {
+    next.cost = observed.usage.cost;
+  }
+  return next;
+}
+
+function withBilling(run, fields, observed = null) {
   const { officialCost, billing, ...raw } = run.usage || {};
-  return { ...run, usage: { ...raw, ...fields } };
+  return { ...run, usage: { ...hydrateObservedUsage(raw, observed), ...fields } };
+}
+
+function safeRunLogUsage(root, runId, index) {
+  if (!root || !Number.isSafeInteger(Number(runId))) return null;
+  try { return extractRunUsageFromLogs({ root, runId, index }); } catch { return null; }
 }
 
 export function hasBillingSnapshot(index, id) {
@@ -240,7 +267,8 @@ export function attachOfficialCostToRuns({ root, homeDir, runs = [], noModelAgen
     if (!run?.finishedAt && !['done', 'nothing'].includes(run?.state)) return run;
     if (!run.usage && !run.claimedAt && !['done', 'nothing'].includes(run.state)) return run;
     if (run.usageNoModel || (noModelAgents.has(run.agent) && !hasBillingSnapshot(index, run.id))) return { ...run, usageNoModel: true };
-    return withBilling(run, runBilling({ root, homeDir, runId: run.id, attempts: run.attempts, index }));
+    const fields = runBilling({ root, homeDir, runId: run.id, attempts: run.attempts, index });
+    return withBilling(run, fields, safeRunLogUsage(root, run.id, index));
   });
 }
 
@@ -251,6 +279,7 @@ export function attachOfficialCostToNodeRuns({ root, homeDir, nodeRuns = [] } = 
     if (!Number.isSafeInteger(runId) || ['queued', 'claimed', 'running'].includes(run.status)) return run;
     if (run.usageNoModel && !hasBillingSnapshot(index, runId)) return run;
     const { usageNoModel, ...modelRun } = run;
-    return withBilling(modelRun, runBilling({ root, homeDir, runId, attempts: run.hubAttempts, index }));
+    const fields = runBilling({ root, homeDir, runId, attempts: run.hubAttempts, index });
+    return withBilling(modelRun, fields, safeRunLogUsage(root, runId, index));
   });
 }
