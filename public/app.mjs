@@ -36,22 +36,35 @@ export async function api(path, options = {}) {
   }
   return data;
 }
-export async function refresh() {
-  if (state.loading) return; state.loading = true;
-  try {
-    const [snapshot, ruleData, sessions, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state'), api('/api/rules'), api('/api/scheduling-sessions'), api('/api/projects'), api('/api/serial-progress').catch(() => null), api('/api/session-archives').catch(() => ({ sessions: [] })), api('/api/detours').catch(() => ({ detours: [] })), api('/api/project-usage').catch(() => null), api('/api/delegated-cards').catch(() => ({ cards: [] })), api('/api/source-audits').catch(() => null)]);
-    if (sourceAuditData) state.sourceAudits = { active: sourceAuditData.active || [], pendingCards: sourceAuditData.pendingCards || [], history: sourceAuditData.history || [] };
-    state.delegatedCards = [...(delegatedData?.cards || []), ...(delegatedData?.failed || [])];
-    // 加载失败保留最后成功数据，不把未知当完成（设计基线状态契约）
-    state.projectUsage = projectUsage?.projects || [];
-    state.projectUsageFailed = !projectUsage;
-    state.serialFailed = !serial;
-    if (serial) state.serial = serial;
-    else if (!state.serial) state.serial = { chains: [] };
-    state.archived = archives?.sessions || [];
-    state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.sessions = sessions || []; state.projects = labelProjects(projectData.projects || []); state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; setConnection(true, '已连接'); if (noticeError) { noticeError = false; showNotice(''); } render(); dag.refreshDag();
-  } catch (error) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
-  finally { state.loading = false; }
+let refreshPromise = null;
+let dagRefreshPromise = null;
+let lastRefreshAt = 0;
+function refreshDagTracked() {
+  if (!dagRefreshPromise) {
+    dagRefreshPromise = Promise.resolve(dag.refreshDag()).finally(() => { dagRefreshPromise = null; });
+  }
+  return dagRefreshPromise;
+}
+export function refresh() {
+  if (refreshPromise) return refreshPromise;
+  state.loading = true;
+  refreshPromise = (async () => {
+    try {
+      const [snapshot, ruleData, sessions, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state'), api('/api/rules'), api('/api/scheduling-sessions'), api('/api/projects'), api('/api/serial-progress').catch(() => null), api('/api/session-archives').catch(() => ({ sessions: [] })), api('/api/detours').catch(() => ({ detours: [] })), api('/api/project-usage').catch(() => null), api('/api/delegated-cards').catch(() => ({ cards: [] })), api('/api/source-audits').catch(() => null)]);
+      if (sourceAuditData) state.sourceAudits = { active: sourceAuditData.active || [], pendingCards: sourceAuditData.pendingCards || [], history: sourceAuditData.history || [] };
+      state.delegatedCards = [...(delegatedData?.cards || []), ...(delegatedData?.failed || [])];
+      // 加载失败保留最后成功数据，不把未知当完成（设计基线状态契约）
+      state.projectUsage = projectUsage?.projects || [];
+      state.projectUsageFailed = !projectUsage;
+      state.serialFailed = !serial;
+      if (serial) state.serial = serial;
+      else if (!state.serial) state.serial = { chains: [] };
+      state.archived = archives?.sessions || [];
+      state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.sessions = sessions || []; state.projects = labelProjects(projectData.projects || []); state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; lastRefreshAt = Date.now(); setConnection(true, '已连接'); if (noticeError) { noticeError = false; showNotice(''); } render(); void refreshDagTracked();
+    } catch (error) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
+    finally { state.loading = false; refreshPromise = null; }
+  })();
+  return refreshPromise;
 }
 function projectView() {
   const filter = state.projectFilter;
@@ -268,7 +281,9 @@ function renderSessionsChrome(sessions) {
   const archivedAll = (state.archived || []).filter(item => matchesProject(item.project, state.projectFilter, state.projects));
   const search = searchSessions({ query: state.sessionQuery, active: sessions, archived: archivedAll });
   const visibleList = search ? search.active.map(hit => hit.session) : tabList;
-  replace('session-items', search ? renderSessionSearchResults(search) : renderSessionItems(tabList, { collapsed: state.collapsedSessions || {} }));
+  const forceItems = state.renderedSessionTab !== state.sessionTab;
+  state.renderedSessionTab = state.sessionTab;
+  stableReplace('session-items', search ? renderSessionSearchResults(search) : renderSessionItems(tabList, { collapsed: state.collapsedSessions || {} }), { force: forceItems });
   const activeId = state.selectedSession || visibleList[0]?.id || '';
   const activeItem = [...document.querySelectorAll('#session-items .session-item')].find(item => item.dataset.session === activeId || (state.archivedView && item.dataset.archive === state.archivedView));
   if (activeItem) activeItem.classList.add('active');
@@ -1173,6 +1188,166 @@ projectCreateRetry.addEventListener('click', () => submitProjectCreate(true));
 $('project-filter').addEventListener('change', event => { state.projectFilter = event.target.value; render(); });
 $('clear-project-filter').addEventListener('click', () => { state.projectFilter = ''; render(); });
 $('refresh').addEventListener('click', refresh);
+
+// 通知点击直达路由：支持非激活会话类型（normal / design vs 默认 scheduling）、冷开标签首轮快照等待，
+// 以及目标会话/卡片已不存在时安全落回总览并展示降级提示。
+let notifyRouteSeq = 0;
+let notifyFallbackNotice = '';
+function clearNotifyFallbackNotice() {
+  if (!notifyFallbackNotice) return;
+  if ($('notice')?.textContent === notifyFallbackNotice) showNotice('');
+  notifyFallbackNotice = '';
+}
+function showNotifyFallbackNotice(text) {
+  notifyFallbackNotice = text;
+  showNotice(text);
+}
+function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = false } = {}) {
+  if (view === 'sessions') {
+    if (!route.sessionId) {
+      if (['normal', 'scheduling', 'design'].includes(route.sessionType)) state.sessionTab = route.sessionType;
+      state.archivedView = '';
+      showView('sessions');
+      render();
+      return { found: true, located: true, fallback: false, view: 'sessions' };
+    }
+    const target = (state.sessions || []).find(item => String(item?.id) === String(route.sessionId));
+    if (!target) {
+      return { found: false, reason: '该通知对应的会话已结束或不存在，已返回总览。' };
+    }
+    if (route.permissionId && !afterRefresh) {
+      const hasPerm = (target.pendingPermissions || []).some(item => String(item?.id) === String(route.permissionId));
+      if (!hasPerm) return { found: false, needsRefresh: true };
+    }
+    const kind = ['normal', 'scheduling', 'design'].includes(target.kind)
+      ? target.kind
+      : (['normal', 'scheduling', 'design'].includes(route.sessionType) ? route.sessionType : 'scheduling');
+    if (state.projectFilter && !matchesProject(target.project, state.projectFilter, state.projects)) {
+      state.projectFilter = '';
+    }
+    state.sessionTab = kind;
+    state.selectedSession = target.id;
+    state.archivedView = '';
+    state.sessionQuery = '';
+    if ($('session-search')) $('session-search').value = '';
+    if (route.permissionId && document.activeElement && !document.activeElement.isComposing) {
+      document.activeElement.blur?.();
+    }
+    showView('sessions');
+    render();
+    const sid = CSS.escape(String(target.id));
+    document.querySelector(`#session-items .session-item[data-session="${sid}"]`)?.scrollIntoView?.({ block: 'nearest' });
+    if (route.permissionId) {
+      const pid = CSS.escape(String(route.permissionId));
+      const permEl = document.querySelector(`#session-workspace-body .session-card[data-session="${sid}"] .permission-card[data-permission="${pid}"]`);
+      if (permEl) permEl.scrollIntoView?.({ block: 'nearest' });
+      else showNotice('该待允许操作已处理，已为您打开对应会话。');
+    }
+    return { found: true, located: true, fallback: false, view: 'sessions', sessionId: target.id, sessionType: kind };
+  }
+
+  if (view === 'cards') {
+    if (!route.cardId) {
+      showView('cards');
+      render();
+      return { found: true, located: true, fallback: false, view: 'cards' };
+    }
+    const cidRaw = String(route.cardId);
+    const hubCard = (state.snapshot?.cards || []).find(c => ['open', 'decided'].includes(c?.state) && String(c?.id) === cidRaw);
+    const designSession = designConfirmSessions(state.sessions || []).find(s => `design-${s.id}` === cidRaw);
+    const auditCard = (state.sourceAudits?.pendingCards || []).find(a => String(a?.id) === cidRaw || `audit-${a?.id}` === cidRaw);
+    if (!hubCard && !designSession && !auditCard) {
+      return { found: false, reason: '该通知对应的待处理事项已处理或不存在，已返回总览。' };
+    }
+    const cardProject = hubCard ? projectForCard(hubCard, state.rules) : (designSession?.project || auditCard?.project || '');
+    if (state.projectFilter && cardProject && !matchesProject(cardProject, state.projectFilter, state.projects)) {
+      state.projectFilter = '';
+    }
+    showView('cards');
+    render();
+    const resolvedCardId = auditCard ? `audit-${auditCard.id}` : cidRaw;
+    document.querySelector(`#cards-list .decision-card[data-card="${CSS.escape(resolvedCardId)}"]`)?.scrollIntoView?.({ block: 'nearest' });
+    return { found: true, located: true, fallback: false, view: 'cards', cardId: resolvedCardId };
+  }
+
+  if (!route.runId) {
+    showView('overview');
+    return { found: true, located: true, fallback: false, view: 'overview' };
+  }
+  if (dagRefreshPromise && !afterRefresh) {
+    return { found: false, needsDagRefresh: true };
+  }
+  const rid = CSS.escape(String(route.runId));
+  const overviewRunEl = document.querySelector(`#view-overview [data-dag-run="${rid}"]`);
+  if (overviewRunEl) {
+    showView('overview');
+    const nodeEl = route.nodeId
+      ? document.querySelector(`#view-overview [data-dag-run="${rid}"][data-dag-node="${CSS.escape(String(route.nodeId))}"]`)
+      : null;
+    (nodeEl || overviewRunEl)?.scrollIntoView?.({ block: 'nearest' });
+    return { found: true, located: true, fallback: false, view: 'overview', runId: route.runId };
+  }
+  const openBtn = document.querySelector(`[data-dag-open="${rid}"]`);
+  if (openBtn) {
+    openBtn.click();
+    if (route.nodeId) {
+      document.querySelector(`#view-dag [data-dag-node="${CSS.escape(String(route.nodeId))}"]`)?.click?.();
+    }
+    return { found: true, located: true, fallback: false, view: state.view, runId: route.runId };
+  }
+  return { found: false, reason: '该通知对应的任务记录已归档或不存在，已返回总览。' };
+}
+
+window.__nomotoRouteNotification = ({ view, route } = {}) => {
+  const seq = ++notifyRouteSeq;
+  if (state.snapshot) {
+    const immediate = tryApplyLoadedNotificationRoute(view, route, { afterRefresh: false });
+    if (immediate.found) {
+      clearNotifyFallbackNotice();
+      if (!refreshPromise && Date.now() - lastRefreshAt > 1000) void refresh();
+      return immediate;
+    }
+  }
+  const hadSnapshotBefore = Boolean(state.snapshot);
+  const promise = (async () => {
+    if (refreshPromise) {
+      await refreshPromise;
+      if (seq !== notifyRouteSeq) return { view: state.view, superseded: true };
+      if (hadSnapshotBefore && state.snapshot) {
+        if (view === 'overview' && route?.runId && dagRefreshPromise) await dagRefreshPromise;
+        if (seq !== notifyRouteSeq) return { view: state.view, superseded: true };
+        const afterInFlight = tryApplyLoadedNotificationRoute(view, route, { afterRefresh: false });
+        if (afterInFlight.found) {
+          clearNotifyFallbackNotice();
+          return afterInFlight;
+        }
+        await refresh();
+      }
+    } else {
+      await refresh();
+    }
+    if (seq !== notifyRouteSeq) return { view: state.view, superseded: true };
+    if (!state.snapshot) {
+      showView('overview');
+      return { located: false, fallback: true, view: 'overview', offline: true };
+    }
+    if (view === 'overview' && route?.runId) {
+      if (dagRefreshPromise) await dagRefreshPromise;
+      else await refreshDagTracked();
+      if (seq !== notifyRouteSeq) return { view: state.view, superseded: true };
+    }
+    const retried = tryApplyLoadedNotificationRoute(view, route, { afterRefresh: true });
+    if (retried.found) {
+      clearNotifyFallbackNotice();
+      return retried;
+    }
+    showView('overview');
+    showNotifyFallbackNotice(retried.reason || '该通知对应的目标已不存在，已返回总览。');
+    return { located: false, fallback: true, view: 'overview', reason: retried.reason };
+  })();
+  return { view, pending: true, promise };
+};
+
 // 常规 2 秒；有会话本轮在进行（turnStartedAt 有值）时每秒刷新，让「已运行时长」与实时输出及时可见。
 let pollTick = 0;
 setInterval(() => {

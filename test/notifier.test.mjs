@@ -328,3 +328,135 @@ test('通知落盘快照与自定义告警强制脱敏，重复挂载权限横�
   assert.equal(routeFromNotificationClick({ ...win, document: routeDoc }, { route: { page: 'session', sessionId: 'sess-42' } }), true);
   assert.deepEqual(clicked, ['view:sessions', 'kind:design', 'select:sess-42']);
 });
+
+test('P1-2 回归：routeFromNotificationClick 按载荷 sessionType 切换到非激活类型（normal/design）后再定位，目标缺失落回总览并提示', () => {
+  // 模拟真实控制台：初始激活 scheduling，非激活类型的条目在切换 tab 前并不在 #session-items DOM 中
+  let activeKind = 'scheduling';
+  let currentView = 'overview';
+  const actions = [];
+  const noticeBox = {
+    hidden: true,
+    textContent: '',
+    classList: { remove: cls => actions.push(`notice-remove:${cls}`) },
+  };
+  const sessionsByKind = {
+    scheduling: ['sess-sched-1'],
+    normal: ['sess-normal-7'],
+    design: ['sess-design-9'],
+  };
+  const doc = {
+    getElementById: id => (id === 'notice' ? noticeBox : null),
+    querySelector: sel => {
+      const viewMatch = /^\[data-view="([^"]+)"\]$/.exec(sel);
+      if (viewMatch) {
+        return {
+          click: () => {
+            currentView = viewMatch[1];
+            actions.push(`view:${currentView}`);
+          },
+        };
+      }
+      const kindMatch = /^\.session-kind-tabs \[data-kind="([^"]+)"\]$/.exec(sel);
+      if (kindMatch) {
+        return {
+          dataset: { kind: kindMatch[1] },
+          click: () => {
+            activeKind = kindMatch[1];
+            actions.push(`kind:${activeKind}`);
+          },
+        };
+      }
+      const itemMatch = /^\.session-item\[data-session="([^"]+)"\]$/.exec(sel);
+      if (itemMatch) {
+        const id = itemMatch[1];
+        return (sessionsByKind[activeKind] || []).includes(id) ? { dataset: { kind: activeKind, session: id } } : null;
+      }
+      const selectMatch = /^\[data-action="select-session"\]\[data-id="([^"]+)"\]$/.exec(sel);
+      if (selectMatch) {
+        const id = selectMatch[1];
+        return (sessionsByKind[activeKind] || []).includes(id)
+          ? { click: () => actions.push(`select:${id}`) }
+          : null;
+      }
+      if (sel === '.permission-card[data-permission="perm-5"]') {
+        return activeKind === 'normal' ? { scrollIntoView: () => actions.push('scroll-perm:perm-5') } : null;
+      }
+      if (sel === '#session-items' || sel === '#cards-list') return { id: sel.slice(1) };
+      if (sel === '.decision-card[data-card="312"]') {
+        return { scrollIntoView: () => actions.push('scroll-card:312') };
+      }
+      return null;
+    },
+    querySelectorAll: sel => {
+      if (sel === '.session-kind-tabs [data-kind]') {
+        return ['normal', 'scheduling', 'design'].map(k => ({
+          dataset: { kind: k },
+          click: () => {
+            activeKind = k;
+            actions.push(`kind:${k}`);
+          },
+        }));
+      }
+      return [];
+    },
+  };
+  const events = [];
+  const win = {
+    document: doc,
+    location: { hash: '#overview' },
+    dispatchEvent: ev => events.push(ev),
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+  };
+
+  // 1) 携带 sessionType: 'normal'（初始在 scheduling，DOM 中尚无 sess-normal-7）→ 先切 normal tab 再选中并滚到权限卡
+  assert.equal(routeFromNotificationClick(win, {
+    route: { page: 'session', sessionId: 'sess-normal-7', sessionType: 'normal', permissionId: 'perm-5' },
+  }), true);
+  assert.equal(currentView, 'sessions');
+  assert.equal(activeKind, 'normal');
+  assert.ok(actions.includes('kind:normal'));
+  assert.ok(actions.includes('select:sess-normal-7'));
+  assert.ok(actions.includes('scroll-perm:perm-5'));
+  assert.equal(win.location.hash, '#sessions');
+
+  // 2) 未带 sessionType 的旧载荷及过期 sessionType（如普通会话已升级为设计会话）→ 扫描类型标签定位到 sess-design-9
+  actions.length = 0;
+  assert.equal(routeFromNotificationClick(win, {
+    route: { page: 'session', sessionId: 'sess-design-9' },
+  }), true);
+  assert.equal(activeKind, 'design');
+  assert.ok(actions.includes('select:sess-design-9'));
+  activeKind = 'scheduling';
+  actions.length = 0;
+  assert.equal(routeFromNotificationClick(win, {
+    route: { page: 'session', sessionId: 'sess-design-9', sessionType: 'normal' },
+  }), true);
+  assert.equal(activeKind, 'design');
+  assert.ok(actions.includes('select:sess-design-9'));
+
+  // 3) 目标会话已不存在 → 落回总览并展示降级提示，不得静默无反应
+  actions.length = 0;
+  events.length = 0;
+  assert.equal(routeFromNotificationClick(win, {
+    route: { page: 'session', sessionId: 'sess-missing-404', sessionType: 'design' },
+  }), true);
+  assert.equal(currentView, 'overview');
+  assert.equal(win.location.hash, '#overview');
+  assert.equal(noticeBox.hidden, false);
+  assert.match(noticeBox.textContent, /总览/);
+  assert.equal(events.at(-1)?.detail?.fallback, true);
+  assert.equal(events.at(-1)?.detail?.view, 'overview');
+
+  // 4) 目标卡片已不存在 → 同样落回总览并提示
+  currentView = 'sessions';
+  win.location.hash = '#sessions';
+  noticeBox.hidden = true;
+  noticeBox.textContent = '';
+  assert.equal(routeFromNotificationClick(win, {
+    route: { page: 'todos', cardId: 9999 },
+  }), true);
+  assert.equal(currentView, 'overview');
+  assert.equal(win.location.hash, '#overview');
+  assert.equal(noticeBox.hidden, false);
+  assert.match(noticeBox.textContent, /总览/);
+});

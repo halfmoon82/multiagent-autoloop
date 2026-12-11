@@ -270,7 +270,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
         title: `Autoloop ${typeLabel}有新回复`,
         subtitle: `${consoleName} · ${project} · ${typeLabel}`,
         longBody: fullText ? cleanMultiLine(`${title}\n\n${fullText}`, 1600) : `${title}（${typeLabel}有新回复 · 项目 ${project}）`,
-        route: { page: 'session', view: 'sessions', sessionId },
+        route: { page: 'session', view: 'sessions', sessionId, sessionType },
         targetUrl: `${origin}/#sessions`,
       });
     }
@@ -292,7 +292,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
         title: `Autoloop ${typeLabel}有待您允许的操作`,
         subtitle: `${consoleName} · ${project} · ${typeLabel}`,
         longBody: cleanMultiLine(`会话「${title}」有待允许操作\n\n${opLine}\n${reasonLine}`, 1600),
-        route: { page: 'session', view: 'sessions', sessionId, permissionId },
+        route: { page: 'session', view: 'sessions', sessionId, sessionType, permissionId },
         targetUrl: `${origin}/#sessions`,
       });
     }
@@ -381,7 +381,7 @@ export function createTabManager({
     return sess;
   }
 
-  function openTab(consoleId) {
+  function openTab(consoleId, options = {}) {
     if (!bindingStore.isBound(consoleId)) {
       throw new Error('该控制台未绑定或授权已失效，无法进入主界面');
     }
@@ -454,7 +454,8 @@ export function createTabManager({
       name: consoleInfo.name,
       partition,
       view,
-      pendingRoute: null,
+      pendingRoute: options?.pendingRoute || null,
+      loading: false,
       loadFailed: false,
       hasLoaded: false,
       get status() { return health.status; },
@@ -468,6 +469,7 @@ export function createTabManager({
     view.webContents?.on?.('did-fail-load', (_event, errorCode, desc, _validatedUrl, isMainFrame) => {
       if (tabs.get(consoleId) !== tab) return;
       if (errorCode === -3 || isMainFrame === false) return;
+      tab.loading = false;
       tab.loadFailed = true;
       health.status = 'offline';
       health.lastError = desc ? `网络异常（${cleanOneLine(desc, 80)}）` : '无法连接控制台，请检查网络';
@@ -483,6 +485,7 @@ export function createTabManager({
           return;
         }
       }
+      tab.loading = false;
       tab.loadFailed = false;
       tab.hasLoaded = true;
       if (typeof getNotificationPermission === 'function' && !tab.view.webContents?.isDestroyed?.()) {
@@ -612,9 +615,14 @@ export function createTabManager({
   function loadTabUrl(tab) {
     if (!tab?.view?.webContents?.loadURL) return Promise.resolve(false);
     tab.loadFailed = false;
+    tab.loading = true;
     return Promise.resolve(tab.view.webContents.loadURL(`${tab.origin}/`)).then(
-      () => !tab.loadFailed,
+      () => {
+        tab.loading = false;
+        return !tab.loadFailed;
+      },
       error => {
+        tab.loading = false;
         if (error?.code === 'ERR_ABORTED' || tabs.get(tab.consoleId) !== tab) return false;
         tab.loadFailed = true;
         const health = ensureHealth(tab.consoleId);
@@ -665,9 +673,17 @@ export function createTabManager({
     }
   }
 
+  function supportsLoadLifecycle(view) {
+    const wc = view?.webContents;
+    return typeof wc?.isLoading === 'function' || typeof wc?.getURL === 'function';
+  }
+
   async function executeRouteInView(view, payload) {
     const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
-    const script = `window.dispatchEvent(new CustomEvent('nomoto:notification-click', { detail: ${serialized} }));`;
+    const script = [
+      `window.__nomotoPendingNotificationRoute = ${serialized};`,
+      `window.dispatchEvent(new CustomEvent('nomoto:notification-click', { detail: ${serialized} }));`,
+    ].join(' ');
     try {
       await view.webContents?.executeJavaScript?.(script);
       return true;
@@ -678,17 +694,22 @@ export function createTabManager({
 
   async function dispatchNotificationRoute(consoleId, payload = {}) {
     if (!bindingStore.isBound(consoleId)) return false;
-    const tab = openTab(consoleId);
-    if (tab.loadFailed) {
-      tab.pendingRoute = payload;
-      return loadTabUrl(tab);
+    const wasOpen = tabs.has(consoleId);
+    const tab = wasOpen ? openTab(consoleId) : openTab(consoleId, { pendingRoute: payload });
+    if (!wasOpen) {
+      // 冷开已关闭标签：具生命周期能力的真实视图必须等 did-finish-load 后再派发，防止在导航完成前丢失事件。
+      if (!tab.pendingRoute) return true;
+      if (supportsLoadLifecycle(tab.view)) return true;
+      tab.pendingRoute = null;
+      return executeRouteInView(tab.view, payload);
     }
-    if (tab.view.webContents?.isLoading?.()
-      || (typeof tab.view.webContents?.getURL === 'function'
-        && !tab.hasLoaded
-        && !String(tab.view.webContents.getURL() || '').startsWith(tab.origin))) {
+    if (tab.loading || tab.view.webContents?.isLoading?.()) {
       tab.pendingRoute = payload;
       return true;
+    }
+    if (tab.loadFailed || needsReloadAfterReconnect(tab)) {
+      tab.pendingRoute = payload;
+      return loadTabUrl(tab);
     }
     return executeRouteInView(tab.view, payload);
   }

@@ -24,43 +24,165 @@ export function evaluateNotifyPermissionState({ permission, bridgePermission = n
   };
 }
 
+const VALID_SESSION_KINDS = new Set(['normal', 'scheduling', 'design']);
+
 function escapeAttrValue(win, value) {
   const esc = win?.CSS?.escape || globalThis.CSS?.escape;
   return typeof esc === 'function' ? esc(String(value)) : String(value).replace(/["\\]/g, '\\$&');
 }
 
-export function routeFromNotificationClick(win, payload = {}) {
-  if (!win || typeof win !== 'object') return false;
-  const route = (payload && typeof payload === 'object' && (payload.route || payload.click)) || payload;
-  if (!route || typeof route !== 'object') return false;
-  const page = String(route.page || route.view || '').trim();
+export function normalizeNotificationRoute(payload = {}) {
+  if (!payload || typeof payload !== 'object') return null;
+  const raw = (payload.route && typeof payload.route === 'object' && payload.route)
+    || (payload.click && typeof payload.click === 'object' && payload.click)
+    || payload;
+  if (!raw || typeof raw !== 'object') return null;
+  const page = String(raw.page || raw.view || '').trim();
   const view = page === 'todos' || page === 'cards'
     ? 'cards'
     : (page === 'session' || page === 'sessions' ? 'sessions' : (page ? 'overview' : ''));
-  if (!view) return false;
-  const targetUrl = String(payload?.targetUrl || payload?.deepLink || `#${view}`);
+  if (!view) return null;
+  const rawKind = String(
+    raw.sessionType ?? raw.sessionKind ?? raw.kind ?? payload.sessionType ?? payload.sessionKind ?? '',
+  ).trim();
+  const sessionType = VALID_SESSION_KINDS.has(rawKind) ? rawKind : '';
+  const cleanId = val => (val !== undefined && val !== null && String(val).trim() !== '' ? String(val).trim() : '');
+  const sessionId = cleanId(raw.sessionId ?? payload.sessionId);
+  const permissionId = cleanId(raw.permissionId ?? payload.permissionId);
+  const cardId = cleanId(raw.cardId ?? payload.cardId);
+  const runId = cleanId(raw.runId ?? payload.runId);
+  const nodeId = cleanId(raw.nodeId ?? payload.nodeId);
+  const targetUrl = String(payload.targetUrl || payload.deepLink || `#${view}`);
+  return {
+    view,
+    targetUrl,
+    route: {
+      ...raw,
+      view,
+      ...(sessionId ? { sessionId } : {}),
+      ...(sessionType ? { sessionType } : {}),
+      ...(permissionId ? { permissionId } : {}),
+      ...(cardId ? { cardId } : {}),
+      ...(runId ? { runId } : {}),
+      ...(nodeId ? { nodeId } : {}),
+    },
+  };
+}
+
+function parseNotificationRouteFromHash(rawHash = '') {
+  const hash = String(rawHash || '').trim();
+  const qIndex = hash.indexOf('?');
+  if (!hash.startsWith('#') || qIndex <= 1) return null;
+  const viewPart = hash.slice(1, qIndex).trim();
+  const params = new URLSearchParams(hash.slice(qIndex + 1));
+  if (!['sessionId', 'cardId', 'runId', 'nodeId', 'permissionId', 'sessionType'].some(k => params.has(k))) {
+    return null;
+  }
+  return {
+    route: {
+      page: params.get('page') || viewPart,
+      view: viewPart,
+      sessionId: params.get('sessionId') ?? undefined,
+      sessionType: params.get('sessionType') ?? undefined,
+      permissionId: params.get('permissionId') ?? undefined,
+      cardId: params.get('cardId') ?? undefined,
+      runId: params.get('runId') ?? undefined,
+      nodeId: params.get('nodeId') ?? undefined,
+    },
+    targetUrl: `#${viewPart}`,
+  };
+}
+
+function showFallbackNotice(doc, text) {
+  const box = doc?.getElementById?.('notice') || doc?.querySelector?.('#notice');
+  if (!box) return;
+  box.classList?.remove?.('error');
+  box.textContent = text;
+  box.hidden = false;
+}
+
+function finalizeRouteEvent(win, finalView, route, targetUrl, extra = {}) {
+  if (win.location && typeof win.location === 'object') {
+    if (extra.fallback || (route?.view && finalView !== route.view)) {
+      win.location.hash = `#${extra.fallback ? 'overview' : finalView}`;
+    } else {
+      const hashIndex = targetUrl.indexOf('#');
+      win.location.hash = hashIndex >= 0 ? targetUrl.slice(hashIndex) : `#${finalView}`;
+    }
+  }
+  const Ctor = win.CustomEvent || globalThis.CustomEvent;
+  if (Ctor && typeof win.dispatchEvent === 'function') {
+    win.dispatchEvent(new Ctor(NOTIFY_ROUTE_EVENT, {
+      detail: { view: finalView, route, targetUrl, ...extra },
+    }));
+  }
+}
+
+export function routeFromNotificationClick(win, payload = {}) {
+  if (!win || typeof win !== 'object') return false;
+  if ('__nomotoPendingNotificationRoute' in win) win.__nomotoPendingNotificationRoute = null;
+  const normalized = normalizeNotificationRoute(payload);
+  if (!normalized) return false;
+  const { view, route, targetUrl } = normalized;
   try {
+    if (typeof win.__nomotoRouteNotification === 'function') {
+      const outcome = win.__nomotoRouteNotification({ view, route, targetUrl, payload });
+      if (outcome && outcome.pending && typeof outcome.promise?.then === 'function') {
+        outcome.promise.then(
+          res => {
+            if (!res?.superseded) finalizeRouteEvent(win, res?.view || view, route, targetUrl, res || {});
+          },
+          () => finalizeRouteEvent(win, 'overview', route, targetUrl, { located: false, fallback: true }),
+        );
+      } else if (!outcome?.superseded) {
+        finalizeRouteEvent(win, outcome?.view || view, route, targetUrl, outcome || {});
+      }
+      return true;
+    }
+
     const doc = win.document;
     const navBtn = doc?.querySelector?.(`[data-view="${view}"]`);
     if (navBtn && typeof navBtn.click === 'function') navBtn.click();
+    let finalView = view;
+    let fallback = false;
     if (view === 'sessions' && route.sessionId && doc?.querySelector) {
       const sid = escapeAttrValue(win, route.sessionId);
-      const item = doc.querySelector(`.session-item[data-session="${sid}"]`);
-      const kind = item?.dataset?.kind;
+      const kind = route.sessionType || doc.querySelector(`.session-item[data-session="${sid}"]`)?.dataset?.kind || '';
       if (kind) doc.querySelector(`.session-kind-tabs [data-kind="${escapeAttrValue(win, kind)}"]`)?.click?.();
-      doc.querySelector(`[data-action="select-session"][data-id="${sid}"]`)?.click?.();
-    } else if (view === 'cards' && route.cardId !== undefined && route.cardId !== null && doc?.querySelector) {
+      let selectBtn = doc.querySelector(`[data-action="select-session"][data-id="${sid}"]`);
+      if (!selectBtn && typeof doc.querySelectorAll === 'function') {
+        for (const tabBtn of doc.querySelectorAll('.session-kind-tabs [data-kind]') || []) {
+          if (kind && tabBtn?.dataset?.kind === kind) continue;
+          tabBtn?.click?.();
+          selectBtn = doc.querySelector(`[data-action="select-session"][data-id="${sid}"]`);
+          if (selectBtn) break;
+        }
+      }
+      if (selectBtn) {
+        selectBtn.click?.();
+        if (route.permissionId) {
+          const pid = escapeAttrValue(win, route.permissionId);
+          doc.querySelector(`.permission-card[data-permission="${pid}"]`)?.scrollIntoView?.({ block: 'nearest' });
+        }
+      } else if (doc.querySelector('#session-items')) {
+        finalView = 'overview';
+        fallback = true;
+        doc.querySelector('[data-view="overview"]')?.click?.();
+        showFallbackNotice(doc, '该通知对应的会话已结束或不存在，已返回总览。');
+      }
+    } else if (view === 'cards' && route.cardId && doc?.querySelector) {
       const cid = escapeAttrValue(win, route.cardId);
-      doc.querySelector(`.decision-card[data-card="${cid}"]`)?.scrollIntoView?.({ block: 'nearest' });
+      const cardEl = doc.querySelector(`.decision-card[data-card="${cid}"]`);
+      if (cardEl) {
+        cardEl.scrollIntoView?.({ block: 'nearest' });
+      } else if (doc.querySelector('#cards-list')) {
+        finalView = 'overview';
+        fallback = true;
+        doc.querySelector('[data-view="overview"]')?.click?.();
+        showFallbackNotice(doc, '该通知对应的待处理事项已处理或不存在，已返回总览。');
+      }
     }
-    if (win.location && typeof win.location === 'object') {
-      const hashIndex = targetUrl.indexOf('#');
-      win.location.hash = hashIndex >= 0 ? targetUrl.slice(hashIndex) : `#${view}`;
-    }
-    const Ctor = win.CustomEvent || globalThis.CustomEvent;
-    if (Ctor && typeof win.dispatchEvent === 'function') {
-      win.dispatchEvent(new Ctor(NOTIFY_ROUTE_EVENT, { detail: { view, route, targetUrl } }));
-    }
+    finalizeRouteEvent(win, finalView, route, targetUrl, { located: !fallback, fallback });
   } catch {
     return false;
   }
@@ -157,5 +279,13 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const controller = mountNotifyPermissionBanner();
     window.addEventListener?.('focus', () => controller?.refresh());
     window.addEventListener?.('nomoto:notification-click', event => routeFromNotificationClick(window, event?.detail || {}));
+    if (window.__nomotoPendingNotificationRoute) {
+      const pending = window.__nomotoPendingNotificationRoute;
+      window.__nomotoPendingNotificationRoute = null;
+      routeFromNotificationClick(window, pending);
+    } else {
+      const hashRoute = parseNotificationRouteFromHash(window.location?.hash);
+      if (hashRoute) routeFromNotificationClick(window, hashRoute);
+    }
   } catch { /* 浏览器自动挂载降级不阻断控制台 */ }
 }
