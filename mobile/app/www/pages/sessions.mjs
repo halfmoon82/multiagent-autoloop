@@ -26,6 +26,9 @@ const loadAutogrow = typeof window === 'undefined'
 const loadNotifyModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
   : () => import('../src/features/notifications/index.mjs');
+const loadSessionPluginsModel = typeof window === 'undefined'
+  ? () => Promise.resolve(null)
+  : () => import('../src/features/session-plugins/index.mjs');
 const OPEN_SESSION_EVENT_NAME = 'autoloop:open-session';
 // 队列为空时「立即引导」不可用的提示（设计稿 ② E，与网页 public/views.mjs QUEUE_EMPTY_HINT 同文案）。
 export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
@@ -461,6 +464,7 @@ export function mount(ctx) {
 
   const modelPromise = Promise.all([loadViewModel(), loadQuestionModel()]);
   const notifyPromise = loadNotifyModel().catch(() => null);
+  const pluginsModelPromise = loadSessionPluginsModel().catch(() => null);
   // 正在看的会话：只有会话页可见且停在详情时才算，其余一律清空（切 Tab、返回列表、进设置页）。
   const syncActiveSession = () => {
     const id = !host.hidden && state.view === 'detail' ? state.detailSessionId : null;
@@ -580,6 +584,15 @@ export function mount(ctx) {
     node('span', { attrs: { 'data-icon': 'file', 'aria-hidden': 'true' } }),
     node('span', { text: '产物' }),
   ]);
+  const pluginsCountBadge = node('span', { className: 'sessions-plugins-count', text: '' });
+  const pluginsBtn = node('button', {
+    type: 'button',
+    className: 'sessions-plugins-btn',
+    attrs: { 'aria-label': '会话插件', 'aria-expanded': 'false', 'data-loaded': 'false', title: '管理会话插件与切换面板' },
+  }, [
+    node('span', { className: 'sessions-plugins-icon', text: '🔌', attrs: { 'aria-hidden': 'true' } }),
+    pluginsCountBadge,
+  ]);
   const detailBack = node('button', { type: 'button', className: 'sessions-back icon-btn', attrs: { 'aria-label': '返回会话列表' } }, [
     node('span', { attrs: { 'data-icon': 'back', 'aria-hidden': 'true' } }),
   ]);
@@ -587,6 +600,7 @@ export function mount(ctx) {
     detailBack,
     node('div', { className: 'sessions-detail-title-block' }, [detailTitle, detailMeta]),
     artifactsBtn,
+    pluginsBtn,
   ]);
   const detailContext = node('div', { className: 'sessions-context-bar' });
   const infoToggle = node('button', { type: 'button', className: 'sessions-info-toggle', text: '会话详情', attrs: { 'aria-expanded': 'false' } });
@@ -654,10 +668,69 @@ export function mount(ctx) {
   const queuePreview = node('div', { className: 'sessions-queue-preview', attrs: { hidden: '' } });
   const detailActions = node('div', { className: 'sessions-detail-actions' });
   const detailTop = node('div', { className: 'sessions-detail-top' }, [
-    detailHero, detailActions, detailContext, sessionTools, infoPanel, queuePanel, pendingStrip, cardNoticeEl,
+    detailActions, detailContext, sessionTools, infoPanel, queuePanel, pendingStrip, cardNoticeEl,
   ]);
-  const detailView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'detail', hidden: '' } }, [
+  // R10 手机端「对话 ↔ 插件面板」双页横滑容器：无已启用带面板插件时胶囊隐藏、不武装横滑，保持纯单页对话；
+  // 一旦有已启用带面板插件，开启左右横滑并在面板上方固定双页指示胶囊，防画板沙箱吞掉返回手势。
+  const capsuleChatBtn = node('button', {
+    type: 'button',
+    className: 'sessions-capsule-pill active',
+    text: '● 对话',
+    attrs: { role: 'tab', 'data-detail-page': 'chat', 'aria-selected': 'true' },
+  });
+  const capsulePanelBtn = node('button', {
+    type: 'button',
+    className: 'sessions-capsule-pill',
+    text: '○ 🔌 插件',
+    attrs: { role: 'tab', 'data-detail-page': 'panel', 'aria-selected': 'false' },
+  });
+  const pluginCapsule = node('div', {
+    className: 'sessions-plugin-capsule',
+    attrs: { role: 'tablist', 'aria-label': '切换对话与插件面板', hidden: '' },
+  }, [capsuleChatBtn, capsulePanelBtn]);
+
+  const chatPane = node('div', { className: 'sessions-detail-pane sessions-chat-pane', attrs: { 'data-pane': 'chat' } }, [
     detailTop, messageWindow, backBottom, queuePreview, attachmentInput, composerNote, composerRow,
+  ]);
+  const pluginPaneTitle = node('strong', { className: 'sessions-plugin-pane-title', text: '插件面板' });
+  const pluginPaneSelect = node('select', { className: 'sessions-plugin-select', attrs: { 'aria-label': '切换当前插件面板', hidden: '' } });
+  const pluginPaneReload = node('button', { type: 'button', className: 'sessions-plugin-action', text: '刷新' });
+  const pluginPaneBackChat = node('button', { type: 'button', className: 'sessions-plugin-action', text: '对话' });
+  const pluginPaneHead = node('div', { className: 'sessions-plugin-pane-head' }, [
+    pluginPaneTitle,
+    pluginPaneSelect,
+    node('span', { className: 'sessions-plugin-sandbox-tag', text: '🔒 沙箱隔离' }),
+    pluginPaneReload,
+    pluginPaneBackChat,
+  ]);
+  const pluginPaneBody = node('div', { className: 'sessions-plugin-pane-body' });
+  const pluginPane = node('div', {
+    className: 'sessions-detail-pane sessions-plugin-pane',
+    attrs: { 'data-pane': 'panel', 'data-plugin-state': 'idle', hidden: '' },
+  }, [pluginPaneHead, pluginPaneBody]);
+  const detailTrack = node('div', { className: 'sessions-detail-track' }, [chatPane, pluginPane]);
+  const detailPager = node('div', {
+    className: 'sessions-detail-pager',
+    attrs: { 'data-swipe-enabled': 'false', 'data-active-page': 'chat' },
+  }, [detailTrack]);
+  const detailSwipeHost = node('div', { className: 'sessions-detail-swipe-host' }, [pluginCapsule, detailPager]);
+  const detailView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'detail', hidden: '' } }, [
+    detailHero, detailSwipeHost,
+  ]);
+
+  // 手机端插件管理 bottom sheet（查看、启停、探测或切换当前展示的带面板插件）
+  const pluginSheetMask = node('div', { className: 'sessions-plugin-mask', attrs: { hidden: '' } });
+  const pluginSheetClose = node('button', { type: 'button', className: 'sessions-plugin-sheet-close', text: '关闭' });
+  const pluginSheetBody = node('div', { className: 'sessions-plugin-sheet-body' });
+  const pluginSheet = node('div', {
+    className: 'sessions-plugin-sheet',
+    attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '会话插件管理', hidden: '' },
+  }, [
+    node('div', { className: 'sessions-plugin-sheet-head' }, [
+      node('h2', { className: 'sessions-plugin-sheet-title', text: '会话插件（跨宿主通用）' }),
+      pluginSheetClose,
+    ]),
+    pluginSheetBody,
   ]);
 
   const archiveBody = node('div', { className: 'sessions-archive-body' });
@@ -735,7 +808,7 @@ export function mount(ctx) {
 
   const menuCopy = node('button', { type: 'button', text: '复制' });
   const menu = node('div', { className: 'sessions-menu', attrs: { hidden: '' } }, [menuCopy]);
-  host.replaceChildren(banner, listView, detailView, archiveView, newView, menu, pcMask, pcSheet);
+  host.replaceChildren(banner, listView, detailView, archiveView, newView, menu, pcMask, pcSheet, pluginSheetMask, pluginSheet);
   renderIcons(host);
 
   const views = { list: listView, detail: detailView, archive: archiveView, new: newView };
@@ -769,7 +842,7 @@ export function mount(ctx) {
     // 设计基线给消息窗 min-height:12rem（大历史区）；键盘把可用高度压到放不下时它会顶爆视图，
     // 把排队预览与输入栏挤出裁剪区。空间不足（拟合后仍溢出）时内联清零让它让位，恢复后还原。
     messageWindow.style.minHeight = '';
-    if (detailView.scrollHeight > detailView.clientHeight + 1) messageWindow.style.minHeight = '0px';
+    if (detailView.scrollHeight > detailView.clientHeight + 1 || chatPane.scrollHeight > chatPane.clientHeight + 1) messageWindow.style.minHeight = '0px';
   };
   // 键盘收起后系统给出的视口尺寸会分几次到位：复位滚动并在随后几帧内重新定高，直到稳定。
   let refitTimers = [];
@@ -802,16 +875,513 @@ export function mount(ctx) {
   const showView = (name, { navId = null } = {}) => {
     syncNavStack(name, navId);
     state.view = name;
-    if (name !== 'detail') stopDetailPolling();
+    if (name !== 'detail') {
+      stopDetailPolling();
+      closePluginSheet();
+      resetDetailPluginPage();
+    }
     // 详情轮询只更新快照不重绘隐藏的列表；回到列表时按当前类型/搜索/项目筛选重建一次，不显示旧状态。
     if (name === 'list' && state.listStale) { state.listStale = false; applyFilters(); }
     if (name !== 'detail') syncActiveSession();
     for (const [key, el] of Object.entries(views)) el.hidden = key !== name;
     host.classList.toggle('sessions-detail-open', name === 'detail'); // 详情页自己按视口定高，去掉页面底部留白
-    if (name === 'detail') { window.scrollTo(0, 0); fitDetail(); }
+    if (name === 'detail') { window.scrollTo(0, 0); fitDetail(); syncPluginUi(); }
     if (name === 'detail' && state.follow) scrollToBottom();
     regrow();
   };
+
+  // ---- 手机端会话插件通道、隔离沙箱面板与「对话 ↔ 插件」左右横滑 ----
+  let pmodel = null;
+  let pluginsClient = null;
+  let pluginSwipeCtl = null;
+  let pluginFrameEl = null;
+  let pluginFrameRevoked = false;
+  let pluginPanelSeq = 0;
+  let pluginBusySeq = 0;
+  const pluginState = {
+    plugins: [],
+    loaded: false,
+    page: 'chat', // 'chat' | 'panel'
+    activeId: null,
+    mode: 'idle', // 'idle' | 'loading' | 'panel' | 'error'
+    panelData: null,
+    panelError: null,
+    busyId: null,
+    sheetOpen: false,
+  };
+  const enabledPanelList = () => (pmodel ? pmodel.enabledPanelPlugins(pluginState.plugins) : []);
+  const swipeAvailable = () => state.view === 'detail' && enabledPanelList().length > 0;
+  const ensurePluginsClient = async () => {
+    if (!pmodel) pmodel = await pluginsModelPromise;
+    if (!pmodel) return null;
+    if (!pluginsClient && ctx.client) pluginsClient = pmodel.createMobileSessionPluginsClient(ctx.client);
+    if (!pluginSwipeCtl) {
+      pluginSwipeCtl = pmodel.attachSessionPluginSwipe({
+        surface: detailSwipeHost,
+        track: detailTrack,
+        getPage: () => pluginState.page,
+        isEnabled: () => swipeAvailable(),
+        onPageChange: next => { void setDetailPage(next); },
+        isBlocked: target => Boolean(target?.closest?.('textarea, input, select, .sessions-swipe-row')),
+      });
+    }
+    return pluginsClient;
+  };
+  function closePluginSheet() {
+    pluginState.sheetOpen = false;
+    pluginSheetMask.hidden = true;
+    pluginSheet.hidden = true;
+    pluginsBtn.setAttribute('aria-expanded', 'false');
+  }
+  function openPluginSheet() {
+    pluginState.sheetOpen = true;
+    pluginSheetMask.hidden = false;
+    pluginSheet.hidden = false;
+    pluginsBtn.setAttribute('aria-expanded', 'true');
+    renderPluginSheet();
+    void loadSessionPlugins({ quiet: false });
+  }
+  function resetDetailPluginPage() {
+    pluginState.page = 'chat';
+    detailPager.dataset.activePage = 'chat';
+    pluginSwipeCtl?.syncPosition?.(false, 0);
+  }
+  function syncPluginUi() {
+    const enabledPanels = enabledPanelList();
+    const hasPanel = enabledPanels.length > 0;
+    const enabledTotal = pluginState.plugins.filter(item => item && item.enabled).length;
+    pluginsCountBadge.textContent = enabledTotal > 0 ? String(enabledTotal) : '';
+    pluginsBtn.dataset.loaded = pluginState.loaded ? 'true' : 'false';
+    pluginsBtn.classList.toggle('has-plugins', enabledTotal > 0);
+    const active = pmodel ? pmodel.resolveActivePanelPlugin(pluginState.plugins, pluginState.activeId) : null;
+    if (active && pluginState.activeId !== active.id) {
+      pluginState.activeId = active.id;
+      pluginState.panelData = null;
+      pluginState.panelError = null;
+      pluginState.mode = 'idle';
+      pluginFrameEl = null;
+      pluginFrameRevoked = false;
+    } else if (!active) {
+      pluginState.activeId = null;
+      pluginState.panelData = null;
+      pluginState.panelError = null;
+      pluginState.mode = 'idle';
+      pluginFrameEl = null;
+      pluginFrameRevoked = false;
+      if (pluginState.page !== 'chat') {
+        if (ctx.hooks?.currentView?.()?.view === 'detail-plugin') ctx.hooks?.popView?.();
+        pluginState.page = 'chat';
+      }
+    }
+    pluginCapsule.hidden = !hasPanel;
+    pluginPane.hidden = !hasPanel;
+    detailPager.dataset.swipeEnabled = hasPanel ? 'true' : 'false';
+    detailPager.dataset.activePage = pluginState.page;
+    const onPanel = hasPanel && pluginState.page === 'panel';
+    capsuleChatBtn.classList.toggle('active', !onPanel);
+    capsuleChatBtn.setAttribute('aria-selected', String(!onPanel));
+    capsuleChatBtn.textContent = onPanel ? '右滑 → ○ 对话' : '● 对话';
+    capsulePanelBtn.classList.toggle('active', onPanel);
+    capsulePanelBtn.setAttribute('aria-selected', String(onPanel));
+    const panelName = active?.name || '插件面板';
+    capsulePanelBtn.textContent = onPanel ? `● 🔌 ${panelName}` : `○ 🔌 ${panelName}`;
+
+    pluginPaneTitle.textContent = panelName;
+    if (enabledPanels.length > 1) {
+      pluginPaneSelect.hidden = false;
+      pluginPaneTitle.hidden = true;
+      pluginPaneSelect.replaceChildren(...enabledPanels.map(item => node('option', {
+        text: item.name,
+        attrs: { value: item.id, ...(item.id === active?.id ? { selected: '' } : {}) },
+      })));
+      pluginPaneSelect.value = active?.id || '';
+    } else {
+      pluginPaneSelect.hidden = true;
+      pluginPaneTitle.hidden = false;
+    }
+    pluginSwipeCtl?.syncPosition?.(false, 0);
+    if (pluginState.sheetOpen) renderPluginSheet();
+  }
+  async function setDetailPage(next, { fromPop = false } = {}) {
+    const target = next === 'panel' && swipeAvailable() ? 'panel' : 'chat';
+    if (pluginState.page === target) {
+      syncPluginUi();
+      return;
+    }
+    pluginState.page = target;
+    if (target === 'panel') {
+      composerInput.blur?.();
+      if (ctx.hooks?.currentView?.()?.view !== 'detail-plugin') {
+        ctx.hooks?.pushView?.({ type: 'sessions', view: 'detail-plugin', id: state.session?.id });
+      }
+      syncPluginUi();
+      if (pluginState.activeId && (pluginState.mode === 'idle' || pluginState.panelData?.plugin?.id !== pluginState.activeId)) {
+        await loadMobilePluginPanel(pluginState.activeId);
+      } else {
+        renderMobilePluginPane();
+      }
+    } else {
+      if (!fromPop && ctx.hooks?.currentView?.()?.view === 'detail-plugin') {
+        ctx.hooks?.popView?.();
+      }
+      syncPluginUi();
+      fitDetail();
+      regrow();
+    }
+  }
+  function postToMobileFrame(payload) {
+    if (!pluginFrameEl || !pluginFrameEl.contentWindow) return;
+    pluginFrameEl.contentWindow.postMessage(payload, '*');
+  }
+  async function handleMobilePluginMessage(event) {
+    if (pluginFrameRevoked || !pluginFrameEl || !pluginFrameEl.contentWindow || event.source !== pluginFrameEl.contentWindow) return;
+    if (event.origin !== 'null') return;
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') return;
+    const { id, method, params } = msg;
+    const validId = typeof id === 'string' || typeof id === 'number' ? id : undefined;
+    if (!pmodel?.ALLOWED_MOBILE_BRIDGE_METHODS?.has(method)) {
+      if (validId !== undefined) postToMobileFrame({ jsonrpc: '2.0', id: validId, error: { code: -32601, message: '沙箱桥不允许的方法' } });
+      return;
+    }
+    if (method === 'ui/initialize') {
+      if (validId !== undefined) {
+        postToMobileFrame({
+          jsonrpc: '2.0',
+          id: validId,
+          result: {
+            protocolVersion: '2026-01-26',
+            hostInfo: { name: 'NoMoTo', version: '2.0.0' },
+            hostCapabilities: { tools: { call: true }, message: { send: true } },
+            hostContext: {
+              theme: 'light',
+              displayMode: 'fullscreen',
+              pluginId: pluginState.activeId,
+              sessionId: state.session?.id || null,
+            },
+          },
+        });
+      }
+      return;
+    }
+    if (method === 'ui/notifications/initialized' || method === 'ui/notifications/size-changed') return;
+    if (method === 'ui/message') {
+      const rawText = typeof params?.text === 'string'
+        ? params.text
+        : Array.isArray(params?.content)
+          ? params.content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
+          : '';
+      const text = rawText.trim().slice(0, 4000);
+      let accepted = false;
+      if (text && state.session) {
+        const prev = composerInput.value || '';
+        const next = prev.trim() ? `${prev.trimEnd()}\n${text}` : text;
+        composerInput.value = next;
+        state.drafts.composer = next;
+        composerInput.dispatchEvent(new Event('input', { bubbles: true }));
+        flashComposerNote('已将插件选中结果填入输入框');
+        accepted = true;
+      }
+      if (validId !== undefined) postToMobileFrame({ jsonrpc: '2.0', id: validId, result: { accepted } });
+      return;
+    }
+    if (method === 'tools/call') {
+      const pluginId = pluginState.activeId;
+      const sourceFrame = pluginFrameEl;
+      const clientApi = await ensurePluginsClient();
+      if (!pluginId || !sourceFrame || !clientApi) return;
+      try {
+        const safeArgs = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments : {};
+        const res = await clientApi.callTool(pluginId, { name: String(params?.name || ''), arguments: safeArgs });
+        if (pluginFrameEl !== sourceFrame || pluginState.activeId !== pluginId) return;
+        if (validId !== undefined) postToMobileFrame({ jsonrpc: '2.0', id: validId, result: res.result });
+      } catch (error) {
+        if (pluginFrameEl !== sourceFrame || pluginState.activeId !== pluginId) return;
+        if (validId !== undefined) postToMobileFrame({ jsonrpc: '2.0', id: validId, error: { code: -32000, message: error.message || '工具调用失败' } });
+        if ((error.status || 0) >= 500) {
+          const current = pluginState.plugins.find(item => item.id === pluginId);
+          pluginFrameEl = null;
+          pluginState.panelData = null;
+          pluginState.mode = 'error';
+          pluginState.panelError = { pluginId, pluginName: current?.name || pluginId, message: error.message || '插件连接中断' };
+          renderMobilePluginPane();
+        }
+      }
+    }
+  }
+  window.addEventListener('message', handleMobilePluginMessage);
+
+  function renderMobilePluginPane() {
+    pluginPane.dataset.pluginState = pluginState.mode;
+    pluginPaneReload.disabled = Boolean(pluginState.activeId && pluginState.busyId === pluginState.activeId);
+    if (pluginState.mode === 'loading') {
+      pluginFrameEl = null;
+      pluginPaneBody.replaceChildren(node('p', { className: 'hint sessions-plugin-loading', text: '正在加载隔离沙箱插件面板…' }));
+      return;
+    }
+    if (pluginState.mode === 'error' && pluginState.panelError) {
+      pluginFrameEl = null;
+      const err = pluginState.panelError;
+      const retryBtn = node('button', {
+        type: 'button',
+        className: 'primary sessions-plugin-retry',
+        text: pluginState.busyId === err.pluginId ? '正在重连…' : '重新连接插件',
+        attrs: { 'data-mobile-plugin-retry': err.pluginId, ...(pluginState.busyId === err.pluginId ? { disabled: '' } : {}) },
+      });
+      retryBtn.addEventListener('click', () => { void reconnectMobilePlugin(err.pluginId); });
+      const backBtn = node('button', { type: 'button', className: 'sessions-plugin-back-btn', text: '回到对话继续聊天' });
+      backBtn.addEventListener('click', () => { void setDetailPage('chat'); });
+      pluginPaneBody.replaceChildren(node('div', { className: 'sessions-plugin-error', attrs: { role: 'alert' } }, [
+        node('strong', { text: err.message || '插件连接中断' }),
+        node('p', { className: 'hint', text: '对话记录与输入框草稿均完整保留，不受插件故障影响。' }),
+        node('div', { className: 'sessions-plugin-error-actions' }, [retryBtn, backBtn]),
+      ]));
+      return;
+    }
+    if (pluginState.mode === 'panel' && pluginState.panelData) {
+      const plugin = pluginState.panelData.plugin || pluginState.plugins.find(item => item.id === pluginState.activeId) || { id: pluginState.activeId, name: pluginState.activeId };
+      const stamp = `${plugin.id}:${pluginState.panelData.loadedAt || ''}`;
+      if (pluginFrameEl && pluginFrameEl.isConnected && pluginFrameEl.dataset.panelStamp === stamp) return;
+      const frame = node('iframe', {
+        className: 'sessions-plugin-frame',
+        attrs: {
+          sandbox: 'allow-scripts',
+          referrerpolicy: 'no-referrer',
+          title: `插件隔离沙箱面板 · ${plugin.name}`,
+        },
+      });
+      frame.dataset.panelStamp = stamp;
+      let loadCount = 0;
+      frame.addEventListener('load', () => {
+        loadCount++;
+        if (loadCount > 1 && pluginFrameEl === frame) {
+          pluginFrameRevoked = true;
+          pluginFrameEl = null;
+          pluginState.panelData = null;
+          pluginState.mode = 'error';
+          pluginState.panelError = { pluginId: plugin.id, pluginName: plugin.name, message: '插件面板尝试离开初始沙箱文档，已出于安全原因断开连接' };
+          renderMobilePluginPane();
+        }
+      });
+      const resolved = pmodel?.resolveMobileFrameMode
+        ? pmodel.resolveMobileFrameMode({
+            pageOrigin: typeof window !== 'undefined' ? window.location?.origin || '' : '',
+            apiOrigin: ctx.client?.origin || '',
+            frameUrl: pluginState.panelData.frameUrl || '',
+            html: pluginState.panelData.html || '',
+          })
+        : { mode: 'srcdoc', value: String(pluginState.panelData.html || '') };
+      frame.dataset.frameMode = resolved.mode;
+      if (resolved.mode === 'src') {
+        frame.src = resolved.value;
+      } else {
+        frame.setAttribute('srcdoc', resolved.value);
+      }
+      pluginFrameEl = frame;
+      pluginFrameRevoked = false;
+      pluginPaneBody.replaceChildren(frame);
+      return;
+    }
+    pluginFrameEl = null;
+    pluginPaneBody.replaceChildren(node('p', { className: 'hint sessions-plugin-loading', text: '选择已启用的带面板插件即可在此查看。' }));
+  }
+
+  async function loadSessionPlugins({ quiet = true } = {}) {
+    const clientApi = await ensurePluginsClient();
+    if (!clientApi) return [];
+    try {
+      const data = await clientApi.list();
+      pluginState.plugins = Array.isArray(data?.plugins) ? data.plugins : [];
+      pluginState.loaded = true;
+      syncPluginUi();
+      return pluginState.plugins;
+    } catch (error) {
+      pluginState.loaded = true;
+      syncPluginUi();
+      if (!quiet) showBanner(`读取插件列表失败：${error.message || error}`);
+      return pluginState.plugins;
+    }
+  }
+
+  async function loadMobilePluginPanel(pluginId) {
+    const clientApi = await ensurePluginsClient();
+    if (!clientApi || !pluginId) return false;
+    const seq = ++pluginPanelSeq;
+    const busyToken = ++pluginBusySeq;
+    pluginState.busyId = pluginId;
+    pluginState.activeId = pluginId;
+    pluginState.mode = 'loading';
+    pluginState.panelError = null;
+    renderMobilePluginPane();
+    try {
+      const data = await clientApi.loadPanel(pluginId);
+      if (seq !== pluginPanelSeq || pluginState.activeId !== pluginId) return false;
+      if (data.plugin) pluginState.plugins = pluginState.plugins.map(item => (item.id === pluginId ? data.plugin : item));
+      pluginState.panelData = { ...data, loadedAt: Date.now() };
+      pluginState.mode = 'panel';
+      pluginFrameRevoked = false;
+      return true;
+    } catch (error) {
+      if (seq !== pluginPanelSeq || pluginState.activeId !== pluginId) return false;
+      const plugin = pluginState.plugins.find(item => item.id === pluginId);
+      pluginFrameEl = null;
+      pluginState.panelData = null;
+      pluginState.mode = 'error';
+      pluginState.panelError = { pluginId, pluginName: plugin?.name || pluginId, message: error.message || '插件面板加载失败' };
+      return false;
+    } finally {
+      if (busyToken === pluginBusySeq) pluginState.busyId = null;
+      if (seq === pluginPanelSeq) {
+        syncPluginUi();
+        renderMobilePluginPane();
+      }
+    }
+  }
+
+  async function reconnectMobilePlugin(pluginId) {
+    const clientApi = await ensurePluginsClient();
+    if (!clientApi || !pluginId) return;
+    const busyToken = ++pluginBusySeq;
+    pluginState.busyId = pluginId;
+    renderMobilePluginPane();
+    try {
+      const res = await clientApi.reconnect(pluginId);
+      if (res.plugin) pluginState.plugins = pluginState.plugins.map(item => (item.id === pluginId ? res.plugin : item));
+      if (busyToken === pluginBusySeq) pluginState.busyId = null;
+      await loadMobilePluginPanel(pluginId);
+    } catch (error) {
+      if (busyToken === pluginBusySeq) pluginState.busyId = null;
+      const plugin = pluginState.plugins.find(item => item.id === pluginId);
+      pluginState.mode = 'error';
+      pluginState.panelError = { pluginId, pluginName: plugin?.name || pluginId, message: error.message || '重新连接插件失败' };
+      renderMobilePluginPane();
+    }
+  }
+
+  async function toggleMobilePlugin(pluginId, enabled) {
+    const clientApi = await ensurePluginsClient();
+    if (!clientApi) return;
+    const busyToken = ++pluginBusySeq;
+    pluginState.busyId = pluginId;
+    renderPluginSheet();
+    try {
+      const res = await clientApi.setEnabled(pluginId, enabled);
+      if (res.plugin) {
+        pluginState.plugins = pluginState.plugins.map(item => (item.id === pluginId ? res.plugin : item));
+      }
+      if (!enabled && pluginState.activeId === pluginId) {
+        pluginState.panelData = null;
+        pluginState.panelError = null;
+        pluginState.mode = 'idle';
+        pluginFrameEl = null;
+      }
+    } catch (error) {
+      showBanner(`切换插件失败：${error.message || error}`);
+    } finally {
+      if (busyToken === pluginBusySeq) pluginState.busyId = null;
+      syncPluginUi();
+      renderMobilePluginPane();
+      if (pluginState.sheetOpen) renderPluginSheet();
+    }
+  }
+
+  async function discoverMobilePlugin(pluginId) {
+    const clientApi = await ensurePluginsClient();
+    if (!clientApi) return;
+    const busyToken = ++pluginBusySeq;
+    pluginState.busyId = pluginId;
+    renderPluginSheet();
+    try {
+      const res = await clientApi.discover(pluginId);
+      if (res.plugin) pluginState.plugins = pluginState.plugins.map(item => (item.id === pluginId ? res.plugin : item));
+    } catch (error) {
+      showBanner(`探测插件失败：${error.message || error}`);
+    } finally {
+      if (busyToken === pluginBusySeq) pluginState.busyId = null;
+      syncPluginUi();
+      if (pluginState.sheetOpen) renderPluginSheet();
+    }
+  }
+
+  function renderPluginSheet() {
+    if (!pluginState.plugins.length) {
+      pluginSheetBody.replaceChildren(node('p', { className: 'hint', text: '暂未配置插件。可在网页端或 Mac 端一键导入本机 Codex / Claude Code / Antigravity 标准 MCP 插件。' }));
+      return;
+    }
+    const rows = pluginState.plugins.map(plugin => {
+      const busy = pluginState.busyId === plugin.id;
+      const toggleBtn = node('button', {
+        type: 'button',
+        className: `sessions-plugin-toggle${plugin.enabled ? ' on' : ''}`,
+        text: plugin.enabled ? '已启用' : '已停用',
+        attrs: {
+          role: 'switch',
+          'aria-checked': plugin.enabled ? 'true' : 'false',
+          'data-mobile-plugin-toggle': plugin.id,
+          ...(busy ? { disabled: '' } : {}),
+        },
+      });
+      toggleBtn.addEventListener('click', () => { void toggleMobilePlugin(plugin.id, !plugin.enabled); });
+
+      const actions = [toggleBtn];
+      if (plugin.hasPanel) {
+        const openBtn = node('button', {
+          type: 'button',
+          className: 'primary sessions-plugin-open',
+          text: pluginState.activeId === plugin.id && pluginState.page === 'panel' ? '查看中' : '打开面板',
+          attrs: {
+            'data-mobile-plugin-open': plugin.id,
+            ...(!plugin.enabled || busy ? { disabled: '' } : {}),
+          },
+        });
+        openBtn.addEventListener('click', () => {
+          pluginState.activeId = plugin.id;
+          pluginState.panelData = null;
+          pluginState.mode = 'idle';
+          closePluginSheet();
+          void setDetailPage('panel');
+        });
+        actions.push(openBtn);
+      }
+      const discoverBtn = node('button', {
+        type: 'button',
+        className: 'sessions-plugin-discover',
+        text: '检测',
+        attrs: { 'data-mobile-plugin-discover': plugin.id, ...(busy ? { disabled: '' } : {}) },
+      });
+      discoverBtn.addEventListener('click', () => { void discoverMobilePlugin(plugin.id); });
+      actions.push(discoverBtn);
+
+      return node('div', { className: 'sessions-plugin-row', attrs: { 'data-mobile-plugin-id': plugin.id } }, [
+        node('div', { className: 'sessions-plugin-row-info' }, [
+          node('strong', { text: plugin.name }),
+          node('span', { className: `status-chip${plugin.hasPanel ? ' has-panel' : ''}`, text: plugin.hasPanel ? '带面板 · 可左右滑' : '无面板 · 仅对话调用' }),
+        ]),
+        node('div', { className: 'sessions-plugin-row-actions' }, actions),
+      ]);
+    });
+    pluginSheetBody.replaceChildren(...rows);
+  }
+
+  pluginsBtn.addEventListener('click', () => {
+    if (pluginState.sheetOpen) closePluginSheet();
+    else openPluginSheet();
+  });
+  pluginSheetMask.addEventListener('click', closePluginSheet);
+  pluginSheetClose.addEventListener('click', closePluginSheet);
+  capsuleChatBtn.addEventListener('click', () => { void setDetailPage('chat'); });
+  capsulePanelBtn.addEventListener('click', () => { void setDetailPage('panel'); });
+  pluginPaneBackChat.addEventListener('click', () => { void setDetailPage('chat'); });
+  pluginPaneReload.addEventListener('click', () => { if (pluginState.activeId) void loadMobilePluginPanel(pluginState.activeId); });
+  pluginPaneSelect.addEventListener('change', () => {
+    const nextId = pluginPaneSelect.value;
+    if (!nextId) return;
+    pluginState.activeId = nextId;
+    pluginState.panelData = null;
+    pluginState.mode = 'idle';
+    syncPluginUi();
+    void loadMobilePluginPanel(nextId);
+  });
 
   const showBanner = text => {
     banner.querySelector('.sessions-banner-text').textContent = String(text || '');
@@ -1417,6 +1987,7 @@ export function mount(ctx) {
     state.detailSessionId = session.id;
     syncActiveSession();
     startDetailPolling();
+    void loadSessionPlugins({ quiet: true });
     saveContext();
   }
 
@@ -2488,6 +3059,10 @@ export function mount(ctx) {
     saveContext();
   });
   window.addEventListener('autoloop:view-popped', event => {
+    if (event.detail?.type === 'sessions' && event.detail?.view === 'detail-plugin') {
+      void setDetailPage('chat', { fromPop: true });
+      return;
+    }
     if (event.detail?.type === 'sessions') showView('list');
   });
   // 点击通知打开对应会话：事件可能早于首轮加载到达，所以加载完成后再取一次待开会话。

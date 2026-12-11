@@ -393,3 +393,92 @@
 .sessions-decision-card.chosen:not([open]) { padding: 0.45rem 0.65rem; }
 .sessions-detail-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; width: 100%; min-height: 0; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; font-weight: 700; }
 .sessions-detail-title[aria-expanded="true"] { display: block; overflow: visible; }
+
+/* R10：手机端会话插件按钮、顶部双页指示胶囊、双页横滑容器与沙箱面板 */
+.sessions-detail-hero { flex: none; }
+.sessions-plugins-btn {
+  flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 0.2rem;
+  min-width: 2.4rem; min-height: 2.5rem; margin: 0; padding: 0.35rem 0.5rem;
+  border: 1px solid var(--line); border-radius: 0.65rem; background: #fff; color: var(--ink); font-size: 0.78rem;
+}
+.sessions-plugins-btn.has-plugins { background: var(--mint); border-color: #afd4c6; color: var(--brand-ink); }
+.sessions-plugins-count { font-size: 0.72rem; font-weight: 700; }
+.sessions-plugins-count:empty { display: none; }
+
+.sessions-detail-swipe-host {
+  flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+}
+.sessions-plugin-capsule {
+  flex: none; display: flex; justify-content: center; align-items: center; gap: 0.35rem;
+  margin: 0 0 0.4rem; padding: 0.22rem 0.3rem; border-radius: 999px;
+  background: #eef3f0; border: 1px solid var(--line); touch-action: pan-y;
+}
+.sessions-plugin-capsule[hidden] { display: none; }
+.sessions-capsule-pill {
+  flex: 1 1 0; min-height: 30px; margin: 0; padding: 0.2rem 0.6rem;
+  border: 0; border-radius: 999px; background: transparent; color: var(--secondary);
+  font-size: 0.74rem; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sessions-capsule-pill.active { background: var(--brand); color: #fff; }
+
+.sessions-detail-pager { flex: 1 1 0; min-height: 0; width: 100%; overflow: hidden; position: relative; }
+.sessions-detail-track { display: flex; width: 100%; height: 100%; min-height: 0; will-change: transform; }
+.sessions-detail-pager[data-swipe-enabled="true"] .sessions-detail-track { width: 200%; }
+.sessions-detail-pane {
+  flex: 0 0 100%; width: 100%; height: 100%; min-height: 0; min-width: 0;
+  display: flex; flex-direction: column; position: relative; overflow: hidden;
+}
+.sessions-detail-pager[data-swipe-enabled="true"] .sessions-detail-pane { flex: 0 0 50%; width: 50%; }
+.sessions-plugin-pane[hidden] { display: none; }
+
+.sessions-plugin-pane-head {
+  flex: none; display: flex; align-items: center; gap: 0.4rem; flex-wrap: nowrap;
+  padding: 0.4rem 0.55rem; border: 1px solid var(--line); border-bottom: 0;
+  border-radius: 0.75rem 0.75rem 0 0; background: #fafcfb; touch-action: pan-y;
+}
+.sessions-plugin-pane-title { flex: 1 1 auto; min-width: 0; font-size: 0.82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sessions-plugin-select {
+  flex: 1 1 auto; min-width: 0; min-height: 32px; padding: 0.2rem 0.45rem;
+  border: 1px solid var(--line); border-radius: 0.5rem; background: #fff; font-size: 0.78rem;
+}
+.sessions-plugin-sandbox-tag {
+  flex: none; padding: 0.16rem 0.45rem; border-radius: 999px;
+  background: var(--mint); color: var(--brand-ink); font-size: 0.66rem; font-weight: 650; white-space: nowrap;
+}
+.sessions-plugin-action {
+  flex: none; min-height: 30px; margin: 0; padding: 0.2rem 0.55rem;
+  border: 1px solid var(--line); border-radius: 0.5rem; background: #fff; color: var(--ink); font-size: 0.72rem;
+}
+.sessions-plugin-pane-body {
+  flex: 1 1 0; min-height: 0; display: flex; flex-direction: column;
+  border: 1px solid var(--line); border-radius: 0 0 0.75rem 0.75rem; background: #fff; overflow: hidden;
+}
+.sessions-plugin-frame { width: 100%; flex: 1 1 0; min-height: 0; border: 0; background: #fff; display: block; }
+.sessions-plugin-loading { margin: 1.5rem auto; padding: 0 1rem; text-align: center; }
+.sessions-plugin-error { padding: 1rem; display: flex; flex-direction: column; gap: 0.65rem; color: var(--danger); }
+.sessions-plugin-error-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.sessions-plugin-error-actions button { min-height: 38px; margin: 0; padding: 0.35rem 0.8rem; font-size: 0.8rem; }
+
+.sessions-plugin-mask { position: fixed; inset: 0; z-index: 42; background: rgba(16, 63, 52, 0.4); }
+.sessions-plugin-mask[hidden], .sessions-plugin-sheet[hidden] { display: none; }
+.sessions-plugin-sheet {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 43; max-height: 82dvh; overflow-y: auto;
+  padding: 1rem 1rem calc(1.4rem + env(safe-area-inset-bottom, 0px));
+  background: #fff; border-top: 1px solid var(--line); border-radius: 1rem 1rem 0 0;
+  box-shadow: 0 -8px 28px rgba(16, 63, 52, 0.18);
+}
+.sessions-plugin-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.75rem; }
+.sessions-plugin-sheet-title { margin: 0; font-size: 0.95rem; }
+.sessions-plugin-sheet-close { min-height: 34px; margin: 0; padding: 0.25rem 0.65rem; font-size: 0.78rem; }
+.sessions-plugin-sheet-body { display: flex; flex-direction: column; gap: 0.55rem; }
+.sessions-plugin-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap;
+  padding: 0.65rem 0.75rem; border: 1px solid var(--line); border-radius: 0.75rem; background: #fafcfb;
+}
+.sessions-plugin-row-info { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; flex: 1 1 8rem; }
+.sessions-plugin-row-info strong { font-size: 0.86rem; overflow-wrap: anywhere; }
+.sessions-plugin-row-info .status-chip { align-self: flex-start; }
+.sessions-plugin-row-info .status-chip.has-panel { background: var(--mint); color: var(--brand-ink); }
+.sessions-plugin-row-actions { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+.sessions-plugin-row-actions button { min-height: 34px; margin: 0; padding: 0.25rem 0.6rem; font-size: 0.74rem; }
+.sessions-plugin-toggle.on { background: var(--mint); border-color: #afd4c6; color: var(--brand-ink); font-weight: 650; }

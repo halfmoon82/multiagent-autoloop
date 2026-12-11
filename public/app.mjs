@@ -10,7 +10,14 @@ import { mountUpdateCheck, handoffPrompt, pickConsoleProject, mountHubUpdateChec
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 import { initSessionPlugins } from './session-plugins.mjs';
-const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
+const SESSION_SIDEBAR_COLLAPSED_KEY = 'nomoto:session-sidebar-collapsed:v1';
+function readSessionSidebarCollapsed() {
+  try { return localStorage.getItem(SESSION_SIDEBAR_COLLAPSED_KEY) === '1'; } catch { return false; }
+}
+function writeSessionSidebarCollapsed(collapsed) {
+  try { localStorage.setItem(SESSION_SIDEBAR_COLLAPSED_KEY, collapsed ? '1' : '0'); } catch { /* 隐私模式或存储不可用时退化为当前会话态 */ }
+}
+const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, sidebarCollapsed: readSessionSidebarCollapsed(), archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
 const $ = id => document.getElementById(id);
 // 非键控列表统一走稳定替换：容器内有选区/聚焦输入/指针按下时冻结本轮，
 // 交互结束后下一轮轮询自动补齐（键控列表见下方 replaceKeyedPreserving）
@@ -268,7 +275,40 @@ function render() {
 }
 // 会话管理屏（设计基线 screen-design）：左侧类型 tab + 会话条目 + 默认折叠的已归档与历史；
 // 右侧工作区放选中的会话卡（沿用 Codex App 会话布局）或归档只读视图。工作区按 data-ws 键控替换，钉住输入中的卡片。
+function syncSessionSidebar(sessions = []) {
+  const layout = document.querySelector('#view-sessions .session-layout');
+  const sidebar = $('session-sidebar');
+  const rail = $('session-sidebar-rail');
+  const toggle = $('session-sidebar-toggle');
+  const collapsed = Boolean(state.sidebarCollapsed);
+  if (layout) layout.classList.toggle('is-sidebar-collapsed', collapsed);
+  if (sidebar) sidebar.hidden = collapsed;
+  if (rail) {
+    rail.hidden = !collapsed;
+    rail.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  }
+  if (toggle) toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  const list = Array.isArray(sessions) ? sessions : [];
+  const railCount = $('session-sidebar-rail-count');
+  if (railCount) railCount.textContent = String(list.length);
+  const attentionCount = list.filter(item => item && (item.busy === true || item.status === 'running' || (item.pendingPermissions?.length || 0) > 0 || (item.decisions || []).some(d => d && d.status !== 'decided'))).length;
+  const railAlert = $('session-sidebar-rail-alert');
+  if (railAlert) {
+    railAlert.textContent = String(attentionCount);
+    railAlert.hidden = attentionCount === 0;
+    railAlert.title = attentionCount ? `运行中或待拍板会话 ${attentionCount} 个` : '';
+  }
+}
+function setSessionSidebarCollapsed(collapsed) {
+  state.sidebarCollapsed = Boolean(collapsed);
+  writeSessionSidebarCollapsed(state.sidebarCollapsed);
+  const scoped = state.projectFilter
+    ? (state.sessions || []).filter(session => matchesProject(session.project, state.projectFilter, state.projects))
+    : (state.sessions || []);
+  syncSessionSidebar(scoped);
+}
 function renderSessionsChrome(sessions) {
+  syncSessionSidebar(sessions);
   const byKind = { normal: [], scheduling: [], design: [] };
   for (const session of sessions) { const kind = session.kind || 'scheduling'; (byKind[kind] ||= []).push(session); }
   for (const [kind, list] of Object.entries(byKind)) {
@@ -885,6 +925,9 @@ document.addEventListener('change', async event => {
 $('new-rule').addEventListener('click', () => openRuleForm({ agents: state.agents, sources: state.sources, projects: state.projects, api, onSaved: refresh }));
 $('authorize-back').addEventListener('click', () => showView('sessions'));
 $('archived-toggle').addEventListener('click', () => { state.archivedOpen = !state.archivedOpen; render(); });
+$('session-sidebar-toggle')?.addEventListener('click', () => setSessionSidebarCollapsed(true));
+$('session-sidebar-rail')?.addEventListener('click', () => setSessionSidebarCollapsed(false));
+syncSessionSidebar([]);
 document.querySelectorAll('.session-kind-tabs [data-kind]').forEach(tab => tab.addEventListener('click', () => { state.sessionTab = tab.dataset.kind; state.selectedSession = ''; state.sessionQuery = ''; $('session-search').value = ''; render(); }));
 $('session-search').addEventListener('input', event => { state.sessionQuery = event.target.value; render(); });
 
