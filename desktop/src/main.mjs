@@ -597,9 +597,12 @@ export function createTabManager({
   }
 
   async function probeTab(consoleId) {
+    const previousName = bindingStore.getConsole(consoleId)?.name;
+    const wasOnline = ensureHealth(consoleId).status === 'online';
     const result = await bindingStore.verifyConsoleSession(consoleId);
     if (result.ok) {
       markOnline(consoleId);
+      if (wasOnline && result.consoleName !== previousName) onChange();
       return result;
     }
     if (result.revoked) {
@@ -909,7 +912,9 @@ export function createDesktopNotificationCenter({
 
     inFlight.add(consoleId);
     try {
-      const refreshName = !perConsole.has(consoleId) || tabManager.getConsoleHealth(consoleId).status === 'offline';
+      const lastVerifiedAt = Date.parse(consoleInfo.lastActiveAt) || 0;
+      const refreshName = !perConsole.has(consoleId) || tabManager.getConsoleHealth(consoleId).status === 'offline'
+        || Date.now() - lastVerifiedAt >= 60_000;
       const [stateRes, sessionsRes, dagRunsRes, sourceAuditsRes, sessionRes] = await Promise.all([
         fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/state'),
         fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/sessions'),

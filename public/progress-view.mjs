@@ -522,7 +522,7 @@ export function renderProgressDetail(view, opts = {}) {
   wavesPanel.append(wh, progressGroups(view, { cls: 'dag-node', key: view.kind === 'dag' ? 'dagNode' : 'serialNode', runId: view.id, selectedNode, selectedRun: view.id }));
   const side = el('aside', 'dag-sidebar'); side.append(nodeDetailPanel(view, view.nodes.find(node => node.id === selectedNode)));
 
-  if (view.kind === 'dag') {
+  if (view.kind === 'dag' && view.extra?.sum) {
     const quarantined = view.extra?.sum?.quarantined || [];
     const quarantine = el('section', 'panel side-card'); const qh = el('div', 'panel-heading');
     qh.append(el('h3', '', '隔离槽位'), badge(`${quarantined.length} 个`, quarantined.length ? 'warn' : '')); quarantine.append(qh);

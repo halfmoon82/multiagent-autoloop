@@ -12,6 +12,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createSessionPluginService, SessionPluginError } from '../src/session-plugins.mjs';
 import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { createDeviceView } from '../desktop/src/device-view.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
@@ -24,6 +26,73 @@ function writeMcpFixture(dir, name, source) {
   writeFileSync(file, source, 'utf8');
   return file;
 }
+
+test('Mac device view uses only enabled panels on its bound console', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'desktop-plugins-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fixture = createMcpAppsFixture(root);
+  const hosts = [];
+  for (const name of ['公司', '家里']) {
+    const deviceAuth = createDeviceStore();
+    const bind = () => deviceAuth.bindDevice({
+      token: deviceAuth.createBinding('admin').token, name: 'Test Mac', platform: 'macOS',
+    });
+    const sessionPlugins = createSessionPluginService();
+    await sessionPlugins.addPlugin({
+      id: 'canvas.v1', name, transport: 'stdio', command: process.execPath, args: [fixture],
+      hasPanel: true, panelUri: 'ui://design-canvas/panel',
+    });
+    await sessionPlugins.addPlugin({
+      id: 'disabled', name: 'Disabled', transport: 'stdio', command: process.execPath, enabled: false,
+    });
+    const server = createConsoleServer({ root, consoleName: name, deviceAuth, sessionPlugins }, false);
+    const origin = await listen(server);
+    t.after(() => close(server));
+    const { deviceToken: token } = bind();
+    const { deviceToken: otherToken } = bind();
+    hosts.push({ origin, token, otherToken, name });
+  }
+  const view = (host, token = host.token) => createDeviceView({
+    bindingStore: { getConsole: () => host, getDeviceToken: () => token },
+    consoleId: host.name, canAccess: () => true,
+  });
+  const call = (handler, route, body) => handler(new Request(`nomoto://console${route}`, body === undefined ? {} : {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }));
+  const [office, home] = hosts;
+  const workView = view(office);
+  const homeView = view(home);
+  const base = '/api/session-plugins';
+  for (const [handler, host] of [[workView, office], [homeView, home]]) {
+    const response = await call(handler, base);
+    assert.equal(response.status, 200);
+    const { plugins } = await response.json();
+    assert.deepEqual(plugins.map(plugin => plugin.name), [host.name]);
+    for (const key of ['command', 'args', 'url', 'env', 'headers', 'envRefs', 'headerRefs']) {
+      assert.ok(!Object.hasOwn(plugins[0], key), key);
+    }
+  }
+  assert.equal((await call(view(home, office.token), base)).status, 401);
+  assert.equal((await call(workView, base + '/scan-local')).status, 403);
+  assert.equal((await call(workView, base + '/disabled/panel', {})).status, 400);
+  assert.equal((await call(workView, base + '/canvas.v1/panel', { uri: 'ui://other/resource' })).status, 400);
+  const panelResponse = await call(workView, base + '/canvas.v1/panel', {});
+  assert.equal(panelResponse.status, 200);
+  const { frameUrl } = await panelResponse.json();
+  assert.equal((await call(view(office, office.otherToken), frameUrl)).status, 404);
+  assert.equal((await call(homeView, frameUrl)).status, 404);
+  const frame = await call(workView, frameUrl);
+  assert.equal(frame.status, 200);
+  assert.match(frame.headers.get('content-security-policy'), /sandbox allow-scripts.*connect-src 'none'/);
+  assert.match(await frame.text(), /设计画布/);
+  assert.equal((await call(workView, frameUrl)).status, 404);
+  assert.equal((await call(workView, base + '/canvas.v1/call', { name: 'not-advertised' })).status, 403);
+  const result = await call(workView, base + '/canvas.v1/call', {
+    name: 'select_variant', arguments: { variant: 'B' },
+  });
+  assert.equal(result.status, 200);
+  assert.match((await result.json()).result.content[0].text, /"selected":"B"/);
+});
 
 // 真实标准 MCP Apps stdio 插件夹具（含 ui:// 交互面板资源与工具，同时可检出环境变量是否泄漏 ownerKey）
 function createMcpAppsFixture(dir) {

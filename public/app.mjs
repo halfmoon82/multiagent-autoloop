@@ -231,8 +231,7 @@ function render() {
   replace('summary', renderSummary(summarySnapshot));
   // 总览项目进度：#progress-list 只放串行链；同一活跃 DAG run 的唯一渲染入口是下方 #dag-overview-list
   // （renderDagOverview，信息更全：真实执行 Agent/模型 + 右上角「查看运行详情 →」），不再重复渲染 DAG 行（2026-11-30 主人定）。
-  // serial-progress 的 dagRuns 只用于空态判断：没有串行链但有在途 DAG 时不显示「还没有节点计划」空态；其降级也不在这里提示
-  // （DAG 数据有自己的 #dag-state 横幅）。
+  // 聚合 DAG 进度用于判断空态，也在旧设备网关缺少详情接口时交给 DAG 卡片使用。
   const scopedChains = (state.serial?.chains || []).filter(chain => matchesProject(chain.project, filter));
   const activeDagCount = (state.serial?.dagRuns || []).filter(run => matchesProject(run.project, filter)).length;
   const scopedAudits = {
@@ -328,6 +327,7 @@ function syncComposerStatusLine(session) {
 }
 
 let devices;
+const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
 function showView(name) {
   state.view = name;
   if (name === 'admin' && !admin.loaded()) admin.load();
@@ -340,6 +340,7 @@ function showView(name) {
 }
 document.querySelectorAll('.nav-item').forEach(item => item.addEventListener('click', () => showView(item.dataset.view)));
 const dag = initDag({ api, notify: showNotice, showView, getProjects: () => state.projects,
+  getDagProgress: () => state.serial?.dagRuns || [],
   // DAG 卡片的项目计数/用量行与串行链同源：直接复用总览本轮已拉取的数据，不另发请求
   getOverviewContext: () => (state.snapshot ? { rules: state.rules || [], snapshot: state.snapshot, projectUsage: state.projectUsage || [], usageLoadError: !!state.projectUsageFailed } : null) });
 const admin = initAdmin({ api, toast: showToast });
@@ -353,6 +354,7 @@ function activeWorkspaceSession() {
 }
 const sessionPlugins = initSessionPlugins({
   api,
+  deviceMode: isMacDevice,
   toast: showToast,
   notify: showActionError,
   getSelectedSession: activeWorkspaceSession,
@@ -387,7 +389,12 @@ mountUpdateCheck({
   api, host: $('update-result'), button: $('update-check'), badge: $('update-badge'),
   onHandoff: info => openNewSession({ project: pickConsoleProject(state.projects, info.repoPath), kind: 'normal', prompt: handoffPrompt(info) }),
 });
-devices = initDevices({ api, notify: showNotice, showView });
+if (isMacDevice) {
+  document.querySelector('[data-go="devices"]')?.remove();
+  $('view-devices')?.remove();
+} else {
+  devices = initDevices({ api, notify: showNotice, showView });
+}
 document.querySelectorAll('[data-go]').forEach(item => item.addEventListener('click', () => showView(item.dataset.go)));
 async function perform(action, id, body = {}) {
   const paths = { resolve: `/api/cards/${id}/resolve`, run: `/api/rules/${encodeURIComponent(id)}/run`, pause: `/api/rules/${encodeURIComponent(id)}/pause`, resume: `/api/rules/${encodeURIComponent(id)}/resume`, cancel: `/api/runs/${id}/cancel`, 'close-session': `/api/scheduling-sessions/${encodeURIComponent(id)}/close` };

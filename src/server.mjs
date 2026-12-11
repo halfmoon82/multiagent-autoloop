@@ -217,6 +217,43 @@ function decodePluginId(raw) {
   try { return decodeURIComponent(raw); }
   catch { throw new RequestError(400, '插件 ID 编码不合法'); }
 }
+
+function desktopPluginSummary({ id, name, enabled, description, hasPanel, toolsCount }) {
+  return { id, name, enabled, description, hasPanel, toolsCount };
+}
+
+const DESKTOP_PLUGINS = '/api/mobile/desktop-plugins';
+async function desktopPlugins(config, req, res, url, device) {
+  const service = config.sessionPlugins;
+  const route = url.pathname.slice(DESKTOP_PLUGINS.length);
+  if (req.method === 'GET' && route === '') {
+    return jsonResponse(res, 200, { plugins: (service?.list() ?? []).filter(plugin => plugin.enabled).map(desktopPluginSummary) });
+  }
+  const match = /^\/([a-z0-9][a-z0-9._-]{0,63})\/(panel|panel-frame|call)$/.exec(route);
+  if (!match) throw new RequestError(404, '没有这个插件操作');
+  const [, pluginId, action] = match;
+  if (!service) throw new RequestError(503, '会话插件通道不可用');
+
+  if (action === 'panel-frame' && req.method === 'GET') {
+    if (req.headers['sec-fetch-site'] === 'cross-site') throw new RequestError(403, '拒绝跨站访问插件面板');
+    const entry = service.redeemPanelFrameTicket(pluginId, url.searchParams.get('token'), device.id);
+    if (!entry) throw new RequestError(404, '插件面板凭证无效或已过期，请刷新面板');
+    return sendPluginSandboxHtml(res, entry.html);
+  }
+
+  if (req.method !== 'POST' || action === 'panel-frame') throw new RequestError(404, '没有这个插件操作');
+  checkWrite(req, config.publicHost);
+  const body = await readJson(req);
+  if (action === 'panel') {
+    if (body.uri !== undefined) throw new RequestError(400, '设备只能打开已登记的插件面板');
+    const loaded = await service.loadPanel(pluginId);
+    const { token } = service.createPanelFrameTicket(pluginId, loaded, device.id);
+    const frameUrl = `/api/session-plugins/${pluginId}/panel-frame?token=${token}`;
+    return jsonResponse(res, 200, { plugin: desktopPluginSummary(loaded.plugin), frameUrl });
+  }
+  const result = await service.callTool(pluginId, { name: body.name, arguments: body.arguments ?? {} }, { panelOnly: true });
+  return jsonResponse(res, 200, { result });
+}
 // 允许 inline 预览的类型（浏览器原生可渲染，无脚本执行面）。
 const INLINE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf' };
 class RequestError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -1214,6 +1251,9 @@ async function handleApi(config, req, res, url) {
       });
     }
     const device = requireMobileDevice(req, config);
+    if (url.pathname === DESKTOP_PLUGINS || url.pathname.startsWith(DESKTOP_PLUGINS + '/')) {
+      return desktopPlugins(config, req, res, url, device);
+    }
     if (req.method === 'POST' && MOBILE_CONTINUE.test(url.pathname)) return mobileContinue(config, req, res, url, device);
     if (req.method === 'POST' && MOBILE_DECISION.test(url.pathname)) return mobileDecision(config, req, res, url, device);
     if (req.method === 'POST' && MOBILE_DESIGN_CONFIRM.test(url.pathname)) return mobileDesignConfirm(config, req, res, url, device);

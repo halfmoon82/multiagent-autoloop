@@ -1614,7 +1614,7 @@ export function createSessionPluginService({
       };
     },
 
-    createPanelFrameTicket(pluginId, { uri, mimeType, html }) {
+    createPanelFrameTicket(pluginId, { uri, mimeType, html }, deviceId = null) {
       const latest = findPlugin(pluginId);
       if (!latest.enabled) {
         throw new SessionPluginError(`插件「${latest.name}」当前已停用，无法签发面板凭证`, { status: 400, code: 'PLUGIN_DISABLED' });
@@ -1623,6 +1623,7 @@ export function createSessionPluginService({
       const token = randomBytes(24).toString('hex');
       frameTickets.set(token, {
         pluginId,
+        deviceId,
         uri,
         mimeType,
         html: scrubKnownSecretsOnly(html, secrets),
@@ -1634,16 +1635,17 @@ export function createSessionPluginService({
       };
     },
 
-    redeemPanelFrameTicket(pluginId, token) {
+    redeemPanelFrameTicket(pluginId, token, deviceId = null) {
       const key = String(token || '').trim();
       if (!key) return null;
       const entry = frameTickets.get(key) || null;
+      if (!entry || entry.deviceId !== deviceId) return null;
       frameTickets.delete(key);
-      if (!entry || entry.pluginId !== pluginId || entry.exp <= Date.now()) return null;
+      if (entry.pluginId !== pluginId || entry.exp <= Date.now()) return null;
       return entry;
     },
 
-    async callTool(id, { name, arguments: args = {} } = {}) {
+    async callTool(id, { name, arguments: args = {} } = {}, { panelOnly = false } = {}) {
       const plugin = findPlugin(id);
       if (!plugin.enabled) {
         throw new SessionPluginError(`插件「${plugin.name}」当前已停用`, { status: 400, code: 'PLUGIN_DISABLED' });
@@ -1655,7 +1657,23 @@ export function createSessionPluginService({
       if (args !== null && args !== undefined && (typeof args !== 'object' || Array.isArray(args))) {
         throw new SessionPluginError('工具参数（arguments）必须是 JSON 对象');
       }
+      if (panelOnly && !plugin.panelUri) {
+        throw new SessionPluginError('此插件没有可用面板', { status: 403, code: 'NO_PANEL' });
+      }
       const client = getClient(plugin);
+      if (panelOnly) {
+        const { tools } = await client.request('tools/list', {});
+        const allowed = Array.isArray(tools) && tools.some(tool => {
+          const ui = tool?._meta?.ui;
+          const uri = ui?.resourceUri ?? tool?._meta?.['ui/resourceUri'];
+          return tool?.name === toolName && (!uri || uri === plugin.panelUri)
+            && (!Array.isArray(ui?.visibility) || ui.visibility.includes('app'));
+        });
+        const latest = findPlugin(id);
+        if (!allowed || !latest.enabled || latest.updatedAt !== plugin.updatedAt) {
+          throw new SessionPluginError('工具未授权给此插件面板', { status: 403, code: 'PLUGIN_TOOL_NOT_ALLOWED' });
+        }
+      }
       const result = await client.request('tools/call', { name: toolName, arguments: args || {} });
       return scrubKnownSecretsDeep(result, secrets);
     },
