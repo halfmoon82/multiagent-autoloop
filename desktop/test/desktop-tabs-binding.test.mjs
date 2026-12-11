@@ -95,6 +95,21 @@ async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
         if (req.method === 'GET' && url.pathname === '/api/mobile/session') {
           return send(200, { device, consoleName: name, secure: true });
         }
+        if (req.method === 'POST' && url.pathname === '/api/mobile/revoke') {
+          if (req.headers['x-console-request'] !== '1') {
+            return send(403, { error: '缺少控制台请求标记' });
+          }
+          if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
+            return send(415, { error: '操作内容必须是 JSON' });
+          }
+          const body = await readJson();
+          if ((body.deviceId !== undefined && body.deviceId !== device.id)
+            || (body.id !== undefined && body.id !== device.id)
+            || body.token !== undefined) {
+            return send(403, { error: '设备令牌只能撤销本设备自身' });
+          }
+          return send(200, { device: deviceAuth.revokeDevice(device.id, { type: 'device', deviceId: device.id, token }) });
+        }
         if (req.method === 'DELETE' && url.pathname === '/api/mobile/push-token') {
           return send(200, { device: deviceAuth.clearPushToken(token) });
         }
@@ -1362,4 +1377,70 @@ test('Rework P2 回归：IPC fail-closed、弹窗分区锁定、钥匙串失活�
   // 5) shell.mjs 摄像头错误必须写到可见表单状态行而非隐藏 scan-box 内
   const shellSrc = readFileSync(path.resolve(__dirname, '../src/shell.mjs'), 'utf8');
   assert.match(shellSrc, /formStatusEl/);
+});
+
+test('P1-3 回归：Mac 解绑先撤销服务端令牌（原令牌立即 401、他设备不受影响）；撤销失败保留绑定与标签并提示重试', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '主力控制台' });
+  t.after(async () => { await server.close(); });
+
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: macCon } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'MacBook Pro',
+    consoleName: '主力控制台',
+  });
+  const otherDevice = server.deviceAuth.bindDevice({
+    token: server.createBinding().token,
+    name: 'iPhone',
+    platform: 'iOS',
+  });
+
+  const macToken = bindingStore.getDeviceToken(macCon.id);
+  assert.ok(macToken);
+
+  const handlers = new Map();
+  const fake = createFakeElectron();
+  fake.electron.ipcMain = { handle(ch, fn) { handlers.set(ch, fn); } };
+  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  await desktopApp.start();
+  const shellSender = desktopApp.mainWindow.webContents;
+  const part = fake.partitions.get(macCon.partition);
+
+  // 1) 服务端离线（503）导致撤销失败：不得宣称已解绑，必须保留本地绑定、已开标签与分区数据并提示重试
+  server.setOffline(true);
+  await assert.rejects(
+    () => handlers.get('desktop:unbind-console')({ sender: shellSender }, macCon.id),
+    err => /本地绑定已保留/.test(err.message) && /重试/.test(err.message),
+  );
+  assert.equal(bindingStore.isBound(macCon.id), true);
+  assert.equal(bindingStore.getDeviceToken(macCon.id), macToken);
+  assert.notEqual(desktopApp.tabManager.getTab(macCon.id), null, '撤销失败不得销毁控制台标签');
+  assert.equal(part.clearedStorageCount, 0, '撤销失败不得清空分区存储');
+
+  // 2) 服务端恢复在线后重试解绑：先撤销服务端令牌再清本地绑定，原令牌访问受保护路由立即 401，他设备不受影响
+  server.setOffline(false);
+  const res = await handlers.get('desktop:unbind-console')({ sender: shellSender }, macCon.id);
+  assert.equal(res.ok, true);
+  assert.equal(res.removed, true);
+  assert.equal(bindingStore.isBound(macCon.id), false);
+  assert.equal(bindingStore.getDeviceToken(macCon.id), null);
+  assert.equal(desktopApp.tabManager.getTab(macCon.id), null);
+  assert.ok(part.clearedStorageCount >= 1);
+
+  const revokedSessionRes = await fetch(`${server.origin}/api/mobile/session`, {
+    headers: { 'x-device-token': macToken },
+  });
+  assert.equal(revokedSessionRes.status, 401, '解绑后原设备令牌访问 /api/mobile/session 必须返回 401');
+  const revokedStateRes = await fetch(`${server.origin}/api/mobile/api/state`, {
+    headers: { 'x-device-token': macToken },
+  });
+  assert.equal(revokedStateRes.status, 401, '解绑后原设备令牌访问受保护数据路由必须返回 401');
+
+  const otherSessionRes = await fetch(`${server.origin}/api/mobile/session`, {
+    headers: { 'x-device-token': otherDevice.deviceToken },
+  });
+  assert.equal(otherSessionRes.status, 200, '他设备令牌不得受本设备解绑影响');
 });
