@@ -535,7 +535,8 @@ export function inspectNodeDelivery({ rootRun, nodeRun, node } = {}) {
   let hasCommitAhead = false;
   let hasDirtyChanges = false;
   let dirtySummary = '';
-  const expectedBase = node?.commit || node?.prepareBase || rootRun?.baseCommit || null;
+  // 新槽位重派时 node.commit 是上一代交付，本轮基线以控制器冻结的 prepareBase 为准。
+  const expectedBase = node?.prepareBase || node?.commit || rootRun?.baseCommit || null;
   if (worktreeExists) {
     try {
       headCommit = execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 5000 }).trim();
@@ -770,10 +771,19 @@ export async function sweepDagSelfHeal({
   // Pass 1：动作轮（sched.command）done 后真实返回回查（ok:false / conflict 时禁止停留在“命令已发出”）
   for (const failed of failedActions) {
     if (state.handledActions.includes(failed.key)) continue;
-    const targetRoot = failed.runId
-      ? activeRoots.find(r => r.runId === failed.runId)
-      : (activeRoots.find(r => failed.nodeId && ['blocked', 'gated', 'waiting'].includes(r.publish?.nodes?.[failed.nodeId]?.state))
-        || activeRoots.find(r => Boolean(failed.nodeId && r.publish?.nodes?.[failed.nodeId])));
+    let targetRoot = null;
+    if (failed.runId) {
+      targetRoot = activeRoots.find(r => r.runId === failed.runId);
+    } else if (failed.nodeId) {
+      // 审计无 runId 时只按 nodeId 唯一归属认领：多条在途链同名节点（跨项目）一律不猜，避免误改别的 DAG。
+      const candidates = activeRoots.filter(r => r.publish?.nodes?.[failed.nodeId]);
+      if (candidates.length > 1) { state.handledActions.push(failed.key); continue; }
+      targetRoot = candidates[0] || null;
+      // 早于该链创建的历史审计（首次部署回放最近 5 个 jsonl）不属于本链。
+      const atMs = Date.parse(failed.at || '');
+      const createdMs = Date.parse(targetRoot?.createdAt || '');
+      if (targetRoot && Number.isFinite(atMs) && Number.isFinite(createdMs) && atMs < createdMs) targetRoot = null;
+    }
     if (!targetRoot) continue;
     const nodeId = failed.nodeId || Object.keys(targetRoot.publish?.nodes || {}).find(id => failed.error.includes(id));
     if (!nodeId || !targetRoot.publish?.nodes?.[nodeId]) continue;

@@ -14,6 +14,7 @@ import {
   buildMinimalSelfHealEvent,
   createDagStallSweeper,
   findDagWaitingNeedsReview,
+  inspectNodeDelivery,
   readSelfHealState,
   sweepDagSelfHeal,
 } from '../src/dag-stall.mjs';
@@ -429,14 +430,14 @@ test('关闭会话下动作轮 done 后强制核查 ok:false：自动换打法�
   writeFileSync(
     path.join(schedActionsDir, '2026-12-11.jsonl'),
     `${readFileSync(path.join(schedActionsDir, '2026-12-11.jsonl'), 'utf8')}${JSON.stringify({
-      at: '2026-12-11T16:05:00.000Z',
+      at: new Date(Date.now() + 1000).toISOString(),
       action: 'dag.revive',
       key: 'act-revive-2-no-params',
       ok: false,
       permanent: true,
       result: { error: '节点 e2e-verify 当前状态 gated，upstream quota window locked' },
     })}\n${JSON.stringify({
-      at: '2026-12-11T16:05:01.000Z',
+      at: new Date(Date.now() + 2000).toISOString(),
       action: 'dag.revive',
       key: 'act-revive-running-dev',
       ok: false,
@@ -455,7 +456,7 @@ test('关闭会话下动作轮 done 后强制核查 ok:false：自动换打法�
   writeFileSync(
     path.join(schedActionsDir, '2026-12-11.jsonl'),
     `${readFileSync(path.join(schedActionsDir, '2026-12-11.jsonl'), 'utf8')}${JSON.stringify({
-      at: '2026-12-11T16:05:02.000Z',
+      at: new Date(Date.now() + 3000).toISOString(),
       action: 'dag.revive',
       key: 'act-revive-active-dev-node',
       ok: false,
@@ -477,6 +478,59 @@ test('关闭会话下动作轮 done 后强制核查 ok:false：自动换打法�
   assert.ok(parkedNode.waiting?.anchor, '未恢复时必须写入合法 waiting.anchor');
   assert.ok(parkedNode.waiting?.dueAt && Number.isFinite(parkedNode.waiting?.dueAtMs), '必须写入明确时间边界 dueAt');
   assert.match(String(parkedNode.waiting?.reason || ''), /quota/);
+});
+
+test('审阅 P2 回归：无 runId 的失败动作审计在多条在途链同名节点时不猜归属，早于链创建的历史审计不回放', async t => {
+  const base = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'hub-self-heal-xproj-')));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const runtimeRoot = path.join(base, 'runtime');
+  const runsDir = path.join(runtimeRoot, 'dag-runs');
+  mkdirSync(runsDir, { recursive: true });
+  const store = createRunStore({ directory: runsDir });
+  const projA = initGitRepo(path.join(base, 'proj-a'));
+  const projB = initGitRepo(path.join(base, 'proj-b'));
+  const commitOf = dir => execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const { root: rootA } = createRootAndChild(store, { project: projA, baseCommit: commitOf(projA), nodeId: 'integration-review', nodeState: 'gated' });
+  const { root: rootB } = createRootAndChild(store, { project: projB, baseCommit: commitOf(projB), nodeId: 'integration-review', nodeState: 'gated' });
+  const schedActionsDir = path.join(runtimeRoot, 'sched-actions');
+  mkdirSync(schedActionsDir, { recursive: true });
+  const line = (key, at) => `${JSON.stringify({ at, action: 'dag.revive', key, ok: false, result: { error: '节点 integration-review 当前状态 gated，revive reason 只能是：gated-resolved、change-approach' } })}\n`;
+  writeFileSync(path.join(schedActionsDir, '2026-12-11.jsonl'), line('ambiguous', new Date(Date.now() + 1000).toISOString()));
+  await sweepDagSelfHeal({ store, directory: runsDir, home: runtimeRoot });
+  for (const r of [rootA, rootB]) {
+    const n = store.getRun(r.runId).publish.nodes['integration-review'];
+    assert.equal(n.state, 'gated', '同名节点跨链时不得按 nodeId 猜归属');
+    assert.equal(n.todo ?? null, null);
+  }
+  // B 结束后，A 唯一；但早于 A 创建的历史审计不得回放，已判为歧义的条目也不再复活处理
+  store.updateRun(rootB.runId, { publish: { cancelRequested: true } });
+  writeFileSync(path.join(schedActionsDir, '2026-12-11.jsonl'), line('ambiguous', new Date(Date.now() + 1000).toISOString()) + line('stale-history', '2020-01-01T00:00:00.000Z'));
+  await sweepDagSelfHeal({ store, directory: runsDir, home: runtimeRoot });
+  const nA = store.getRun(rootA.runId).publish.nodes['integration-review'];
+  assert.equal(nA.state, 'gated');
+  assert.equal(nA.todo ?? null, null);
+  // 唯一且晚于链创建的新审计照常自愈
+  writeFileSync(path.join(schedActionsDir, '2026-12-12.jsonl'), line('fresh-unique', new Date(Date.now() + 2000).toISOString()));
+  await sweepDagSelfHeal({ store, directory: runsDir, home: runtimeRoot });
+  assert.equal(store.getRun(rootA.runId).publish.nodes['integration-review'].todo?.reason, 'change-approach');
+});
+
+test('审阅 P3 回归：dev 新槽位重派以 prepareBase 为基线，上一代 node.commit 不被误判为已交付', () => {
+  const base = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'hub-self-heal-prepbase-')));
+  try {
+    const project = initGitRepo(path.join(base, 'proj'));
+    const prevCommit = execFileSync('git', ['-C', project, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const rootRun = { runId: 'dagrun-x-1', project, mirrorPath: project, prs: [] };
+    const slot = path.join(project, '.worktrees', 'dag-dagrun-x-1-slot-2');
+    writeFileSync(path.join(project, 'next.txt'), 'n\n');
+    execFileSync('git', ['-C', project, 'add', 'next.txt']);
+    execFileSync('git', ['-C', project, '-c', 'user.name=F', '-c', 'user.email=f@example.com', 'commit', '-q', '-m', 'main moved']);
+    const freshBase = execFileSync('git', ['-C', project, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    execFileSync('git', ['-C', project, 'worktree', 'add', '-q', '--detach', slot, freshBase]);
+    const out = inspectNodeDelivery({ rootRun, nodeRun: { nodeId: 'n', role: 'dev', slot: 2 }, node: { commit: prevCommit, prepareBase: freshBase, slot: 2 } });
+    assert.equal(out.delivered, false, '新槽位未有新提交时不得零模型补 done 回执');
+    assert.equal(out.status, 'unstarted');
+  } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
 test('Pass 2 守卫：跳过 gated 与 attempts-exhausted 节点（3 轮 0 次误触发 change-approach），blocked 节点复用控制器 blockedEvidence 校验', async t => {
