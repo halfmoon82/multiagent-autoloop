@@ -304,7 +304,7 @@ test('调度重新升级卡（sourceCardId/reescalated/换打法报错）绝不�
   });
 
   // 先退回普通工程卡 801，建立活跃同因 leader
-  const c1 = engCard(801, { project: '/w/app', rule: 'dag-build', title: '修复构建报错' });
+  const c1 = engCard(801, { project: '/w/app', rule: 'dag-build', rootCauseKey: 'build-broken', title: '修复构建报错' });
   assert.deepEqual(await routing.routeOpenCards([c1]), [801]);
   assert.equal(events.length, 1);
 
@@ -312,6 +312,7 @@ test('调度重新升级卡（sourceCardId/reescalated/换打法报错）绝不�
   const reescalated = engCard(802, {
     project: '/w/app',
     rule: 'dag-build',
+    rootCauseKey: 'build-broken',
     title: '修复构建报错',
     originId: 801,
     sourceCardId: 801,
@@ -331,4 +332,26 @@ test('调度重新升级卡（sourceCardId/reescalated/换打法报错）绝不�
     const rec = decisions.find(d => d.cardId === id);
     assert.equal(rec?.route, 'human', `卡 #${id} 应落入 human 门禁`);
   }
+});
+
+test('无显式根因键的卡绝不按标题相似合并：标题仅编号不同的两张工程卡各自投递', async () => {
+  const events = [];
+  const resolves = [];
+  const routing = createCardRouting({
+    defaultActive: true,
+    delegateStore: createCardDelegateStore(),
+    postEvent: async ev => { events.push(ev); return { event: events.length }; },
+    resolveCard: async (id, reason) => { resolves.push({ id, reason }); },
+    onError: () => {},
+  });
+  // 同项目同规则、标题只差编号（两个不同 PR 的独立故障）、key/run 各异：是两件事，必须各发一条调度事件
+  const a = engCard(901, { project: '/w/app', rule: 'dag-build', key: 'ci-pr-101', runId: 'run-a', title: '修复 PR 101 构建报错' });
+  const b = engCard(902, { project: '/w/app', rule: 'dag-build', key: 'ci-pr-102', runId: 'run-b', title: '修复 PR 102 构建报错' });
+  // 标题完全相同但没有显式根因键：同样不得合并（正文/运行不同即可能是两件事）
+  const c = engCard(903, { project: '/w/app', rule: 'dag-build', nodeId: 'n-build', title: '修复构建报错' });
+  const d = engCard(904, { project: '/w/app', rule: 'dag-build', nodeId: 'n-build', title: '修复构建报错' });
+  assert.deepEqual(await routing.routeOpenCards([a, b, c, d]), [901, 902, 903, 904]);
+  assert.equal(events.length, 4, '每张卡都要有自己的调度事件，不能未投递就结案');
+  assert.ok(resolves.every(r => !/合并/.test(r.reason)), '无显式根因键不得出现合并结案');
+  assert.equal(routing.status().mergedIncidents.length, 0);
 });

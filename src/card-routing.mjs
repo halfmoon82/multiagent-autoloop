@@ -64,23 +64,15 @@ function normalizeScope(card = {}) {
   return raw ? raw.slice(0, 80) : 'default';
 }
 
-function deriveRootCauseHash(card = {}, features = {}) {
-  const explicit = String(card.rootCauseKey ?? card.errorKey ?? card.causeKey ?? '').trim();
-  if (explicit) return `cause:${sha16(`explicit:${explicit.toLowerCase()}`)}`;
-  const tags = Array.isArray(features?.tags) ? [...features.tags].sort().join('+') : '';
-  const normalizedTitle = String(card.title || '').toLowerCase().replace(/[0-9a-f]{7,}/g, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
-  return `cause:${sha16(`derived:${tags}|${normalizedTitle}`)}`;
-}
-
-function buildIncidentIdentity(card = {}, project = null, features = {}) {
-  const hasExplicitScope = Boolean(String(card.nodeId || card.node || card.rule || card.lane || '').trim());
-  const hasExplicitCause = Boolean(String(card.rootCauseKey ?? card.errorKey ?? card.causeKey ?? '').trim());
+// 只认卡片自带的显式根因键：按标题/标签推断会把「只差编号」的两件独立故障并成一件，第二张未投递即结案（丢卡）。
+// 没有显式键的卡一律各自退回——多派一次可由调度去重，少派一次无人知晓。
+function buildIncidentIdentity(card = {}, project = null) {
+  const explicit = String(card.rootCauseKey ?? card.errorKey ?? card.causeKey ?? '').trim().toLowerCase();
   const projectKey = project ? (path.isAbsolute(String(project)) ? path.resolve(String(project)) : String(project).trim()) : 'unknown';
   const scope = normalizeScope(card);
-  const rootCauseKey = deriveRootCauseHash(card, features);
+  const rootCauseKey = explicit ? `cause:${sha16(`explicit:${explicit}`)}` : '';
   const incidentKey = sha16(`${projectKey}\0${scope}\0${rootCauseKey}`);
-  const coalescable = Boolean(project) || hasExplicitCause || hasExplicitScope;
-  return { incidentKey, scope, rootCauseKey, coalescable };
+  return { incidentKey, scope, rootCauseKey, coalescable: Boolean(explicit) };
 }
 
 function sanitizeIncidentEntry(entry) {
@@ -265,7 +257,7 @@ export function createCardRouting({
     if (!resolvedProject && typeof resolveProject === 'function') {
       try { resolvedProject = await resolveProject(card); } catch { resolvedProject = null; }
     }
-    const { incidentKey, scope, rootCauseKey, coalescable } = buildIncidentIdentity(card, resolvedProject, features);
+    const { incidentKey, scope, rootCauseKey, coalescable } = buildIncidentIdentity(card, resolvedProject);
     pruneIncidents(ts);
     const leader = coalescable ? incidents.get(incidentKey) : null;
     if (leader && ts - leader.delegatedAt < coalesceWindowMs && String(leader.primaryCardId) !== String(card.id)) {
