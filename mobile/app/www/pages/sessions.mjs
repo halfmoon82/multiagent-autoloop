@@ -991,14 +991,8 @@ export function mount(ctx) {
           renderPluginPane();
         }
       });
-      const sameOrigin = Boolean(ctx.client?.origin && window.location?.origin === ctx.client.origin);
-      // 同源移动网页用一次性票据 URL 独立加载（自带 HTTP sandbox CSP，不被外层 script-src 'self' 继承拦截）；
-      // 随包 Android WebView（跨源壳）用注入了严格 CSP 的 srcdoc，两路均严禁 allow-same-origin。
-      if (sameOrigin && state.pluginPanel.frameUrl) {
-        frame.src = new URL(state.pluginPanel.frameUrl, ctx.client.origin).toString();
-      } else {
-        frame.srcdoc = state.pluginPanel.html;
-      }
+      // 一律用注入严格 CSP 的 srcdoc（设备通道不签发可无设备头兑换的帧地址），严禁 allow-same-origin。
+      frame.srcdoc = state.pluginPanel.html;
       pluginFrame = frame;
       pluginFrameRevoked = false;
       pluginPaneBody.replaceChildren(frame);
@@ -1108,7 +1102,7 @@ export function mount(ctx) {
       const data = await pluginClient.loadPanel(pluginId);
       if (seq !== pluginOpSeq || state.view !== 'detail' || state.detailPage !== 'plugin') return;
       if (data?.plugin) state.plugins = state.plugins.map(item => (item.id === pluginId ? data.plugin : item));
-      state.pluginPanel = { pluginId, html: data.html, frameUrl: data.frameUrl || '', uri: data.uri, loadedAt: Date.now() };
+      state.pluginPanel = { pluginId, html: data.html, loadedAt: Date.now() };
       state.pluginError = null;
     } catch (error) {
       if (seq !== pluginOpSeq || state.view !== 'detail') return;

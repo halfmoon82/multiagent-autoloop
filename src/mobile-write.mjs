@@ -824,10 +824,17 @@ function decodeMobilePluginId(raw) {
   catch { fail(400, '插件 ID 编码不合法'); }
 }
 
+// 设备通道与 #898 Mac 插件通道同口径：只回摘要（绝不回 command/args/env/url/headers），
+// 面板只开已登记 panelUri（拒绝自带 uri），工具调用按 panelOnly 限定在面板可见工具内。
+function mobilePluginSummary({ id, name, enabled, description, hasPanel, toolsCount }) {
+  return { id, name, enabled, description, hasPanel, toolsCount };
+}
+
 async function sessionPluginsRoute(route, req, res, url, ctx, body) {
   const svc = ctx.config.sessionPlugins;
   if (route.key === 'session-plugins-list') {
-    return jsonResponse(res, 200, { plugins: svc ? svc.list() : [] });
+    // 列出全部插件摘要（含已停用）：Spec §2.6 要求手机端可启停。
+    return jsonResponse(res, 200, { plugins: (svc ? svc.list() : []).map(mobilePluginSummary) });
   }
   if (!svc) fail(503, '会话插件通道不可用');
   const match = url.pathname.match(route.pattern);
@@ -838,34 +845,33 @@ async function sessionPluginsRoute(route, req, res, url, ctx, body) {
     try { plugin = await svc.setPluginEnabled(pluginId, body.enabled); }
     catch (error) { auditFailure(ctx, req, 'session.plugin.toggle', { pluginId }); throw error; }
     audit(ctx, req, 'session.plugin.toggle', { pluginId, enabled: plugin.enabled });
-    return jsonResponse(res, 200, { plugin });
+    return jsonResponse(res, 200, { plugin: mobilePluginSummary(plugin) });
   }
   if (route.key === 'session-plugin-discover') {
-    return jsonResponse(res, 200, await svc.discoverPlugin(pluginId));
+    const { plugin } = await svc.discoverPlugin(pluginId);
+    return jsonResponse(res, 200, { plugin: mobilePluginSummary(plugin) });
   }
   if (route.key === 'session-plugin-panel') {
-    const loaded = await svc.loadPanel(pluginId, { uri: body.uri ? String(body.uri) : null });
-    const { frameUrl } = svc.createPanelFrameTicket(pluginId, loaded);
+    if (body.uri !== undefined) fail(400, '设备只能打开已登记的插件面板');
+    const loaded = await svc.loadPanel(pluginId);
+    // 不签发面板凭证：手机端一律走注入严格 CSP 的 srcdoc，无需可被无设备头兑换的帧地址。
     return jsonResponse(res, 200, {
-      plugin: loaded.plugin,
-      uri: loaded.uri,
-      mimeType: loaded.mimeType,
-      frameUrl,
+      plugin: mobilePluginSummary(loaded.plugin),
       html: injectMobilePluginSandboxCsp(loaded.html),
       csp: MOBILE_PLUGIN_SANDBOX_CSP,
-      tools: loaded.tools,
     });
   }
   if (route.key === 'session-plugin-call') {
     const toolName = String(body.name || '');
     let result;
-    try { result = await svc.callTool(pluginId, { name: toolName, arguments: body.arguments ?? {} }); }
+    try { result = await svc.callTool(pluginId, { name: toolName, arguments: body.arguments ?? {} }, { panelOnly: true }); }
     catch (error) { auditFailure(ctx, req, 'session.plugin.call', { pluginId, tool: toolName }); throw error; }
     audit(ctx, req, 'session.plugin.call', { pluginId, tool: toolName });
     return jsonResponse(res, 200, { result });
   }
   if (route.key === 'session-plugin-reconnect') {
-    return jsonResponse(res, 200, await svc.reconnectPlugin(pluginId));
+    const { plugin } = await svc.reconnectPlugin(pluginId);
+    return jsonResponse(res, 200, { plugin: mobilePluginSummary(plugin) });
   }
   fail(404);
 }

@@ -76,8 +76,8 @@ export function createMobileSessionPluginsClient(client, { fetchImpl } = {}) {
     discover(id) {
       return request('POST', `/api/mobile/session-plugins/${encodeURIComponent(String(id))}/discover`, {});
     },
-    loadPanel(id, { uri = null } = {}) {
-      return request('POST', `/api/mobile/session-plugins/${encodeURIComponent(String(id))}/panel`, uri ? { uri } : {});
+    loadPanel(id) {
+      return request('POST', `/api/mobile/session-plugins/${encodeURIComponent(String(id))}/panel`, {});
     },
     callTool(id, { name, arguments: args = {} } = {}) {
       return request('POST', `/api/mobile/session-plugins/${encodeURIComponent(String(id))}/call`, {

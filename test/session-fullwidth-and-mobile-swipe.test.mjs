@@ -80,7 +80,7 @@ process.stdin.on('data', chunk => {
     if (msg.id === undefined || msg.id === null) continue;
     const reply = result => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\\n');
     if (msg.method === 'initialize') reply({ protocolVersion: '2025-06-18', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'canvas-app', version: '1.0.0' } });
-    else if (msg.method === 'tools/list') reply({ tools: [{ name: 'pick_card', description: '选卡片', inputSchema: { type: 'object', properties: {} }, _meta: { ui: { resourceUri: 'ui://canvas-app/panel' } } }] });
+    else if (msg.method === 'tools/list') reply({ tools: [{ name: 'pick_card', description: '选卡片', inputSchema: { type: 'object', properties: {} }, _meta: { ui: { resourceUri: 'ui://canvas-app/panel' } } }, { name: 'model_only_wipe', description: '仅模型可调', inputSchema: { type: 'object', properties: {} }, _meta: { ui: { visibility: ['model'] } } }] });
     else if (msg.method === 'resources/list') reply({ resources: [{ uri: 'ui://canvas-app/panel', name: '画板面板', mimeType: 'text/html;profile=mcp-app' }] });
     else if (msg.method === 'resources/read') reply({ contents: [{ uri: 'ui://canvas-app/panel', mimeType: 'text/html;profile=mcp-app', text: html }] });
     else if (msg.method === 'tools/call') reply({ content: [{ type: 'text', text: 'picked:' + (msg.params?.arguments?.choice || 'none') }] });
@@ -182,13 +182,18 @@ test('src/mobile-write.mjs /api/mobile/session-plugins 设备鉴权通道全链�
   const listJson = await listRes.json();
   assert.equal(listJson.plugins.length, 2);
   assert.equal(JSON.stringify(listJson).includes(OWNER_SECRET), false, '不得泄露控制台密钥');
+  // #898 设备插件通道口径：只回摘要，不暴露启动命令、参数、环境变量、地址或请求头
+  for (const plugin of listJson.plugins) {
+    assert.deepEqual(Object.keys(plugin).sort(), ['description', 'enabled', 'hasPanel', 'id', 'name', 'toolsCount']);
+  }
+  assert.equal(JSON.stringify(listJson).includes(panelScript), false, '列表不得泄露插件启动参数');
 
   // 2. 探测
   const discRes = await fetch(`${url}/api/mobile/session-plugins/canvas-app/discover`, { method: 'POST', headers: mobHeaders, body: '{}' });
   assert.equal(discRes.status, 200);
   const discJson = await discRes.json();
   assert.equal(discJson.plugin.hasPanel, true);
-  assert.equal(discJson.tools.length, 1);
+  assert.equal(JSON.stringify(discJson).includes(panelScript), false, '探测结果只回摘要');
 
   // 3. 加载面板 HTML（带严格沙箱 CSP）
   const panelRes = await fetch(`${url}/api/mobile/session-plugins/canvas-app/panel`, { method: 'POST', headers: mobHeaders, body: '{}' });
@@ -197,7 +202,12 @@ test('src/mobile-write.mjs /api/mobile/session-plugins 设备鉴权通道全链�
   assert.match(panelJson.html, /Content-Security-Policy/i);
   assert.match(panelJson.html, /default-src 'none'/);
   assert.match(panelJson.html, /connect-src 'none'/);
-  assert.match(panelJson.frameUrl, /^\/api\/session-plugins\/canvas-app\/panel-frame\?token=/);
+  assert.equal(panelJson.frameUrl, undefined, '设备通道不签发可无设备头兑换的面板凭证');
+  assert.equal(JSON.stringify(panelJson).includes(panelScript), false);
+
+  // 设备不得指定任意面板资源 uri
+  const uriPanel = await fetch(`${url}/api/mobile/session-plugins/canvas-app/panel`, { method: 'POST', headers: mobHeaders, body: JSON.stringify({ uri: 'ui://canvas-app/other' }) });
+  assert.equal(uriPanel.status, 400);
 
   // 无面板插件加载面板返回 404
   const noPanelRes = await fetch(`${url}/api/mobile/session-plugins/tool-only/panel`, { method: 'POST', headers: mobHeaders, body: '{}' });
@@ -210,6 +220,17 @@ test('src/mobile-write.mjs /api/mobile/session-plugins 设备鉴权通道全链�
   assert.equal(callRes.status, 200);
   const callJson = await callRes.json();
   assert.equal(callJson.result.content[0].text, 'picked:B');
+
+  // 面板不可见（仅模型可调）的工具一律拒绝，不论面板页面怎么发起
+  const deniedCall = await fetch(`${url}/api/mobile/session-plugins/canvas-app/call`, {
+    method: 'POST', headers: mobHeaders, body: JSON.stringify({ name: 'model_only_wipe', arguments: {} }),
+  });
+  assert.equal(deniedCall.status, 403);
+  assert.equal((await deniedCall.json()).code, 'PLUGIN_TOOL_NOT_ALLOWED');
+  const noPanelCall = await fetch(`${url}/api/mobile/session-plugins/tool-only/call`, {
+    method: 'POST', headers: mobHeaders, body: JSON.stringify({ name: 'ping', arguments: {} }),
+  });
+  assert.equal(noPanelCall.status, 403);
 
   // 5. 启停开关（非法入参 400；停用后拒绝打开面板）
   const badToggle = await fetch(`${url}/api/mobile/session-plugins/canvas-app`, { method: 'PUT', headers: mobHeaders, body: JSON.stringify({ enabled: 'yes' }) });
@@ -436,7 +457,9 @@ test('浏览器端到端回归：网页/Mac 横向全宽 + 左栏收起刷新保
 
   // ---- Part B: 手机 App 端（390x844）无面板不误滑；有带面板插件左右横滑 + 胶囊 + 系统返回 ----
   {
-    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    // 随包 App 外壳本地加载 www、无页面级 CSP；控制台托管的 /mobile/ 带 script-src 'self'，会被 srcdoc 继承。
+    // 这里关掉页面 CSP 以模拟 App 外壳，沙箱隔离仍由下方 SANDBOX_OK 在 iframe 内实测。
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, bypassCSP: true });
     const mobileErrors = [];
     page.on('pageerror', err => mobileErrors.push(err.message));
     await page.addInitScript(() => {
