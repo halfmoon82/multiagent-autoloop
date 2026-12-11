@@ -41,35 +41,33 @@ function creationsTableFor(injected, storeDirectory, root) {
   return table;
 }
 
-const DISPATCH_COMMAND = /(?:(?:调度|派发|执行|开工)口令|建链|派发(?:计划|节点|任务|执行)?(?!审阅)|创建\s*DAG|启动\s*(?:DAG|计划)|运行\s*DAG|实施(?:已确认|原生|该|此|这个|本)?\s*计划|执行(?:已确认|原生|该|此|这个|本)?\s*计划|按(?:\s*(?:这个|此|该|本|已确认|原生|修订\d*))?\s*(?:计划|DAG|docs\/dag-plans\/|\d{4}-\d{2}-\d{2}-)|(?<!正在|还在|已在|在)(?:请\s*推进|开始推进|继续推进|推进(?:\s*(?:这个|此|该|本|已确认|原生))?\s*(?:计划|DAG|docs\/dag-plans\/|\d{4}-\d{2}-\d{2}-))|请开始|开始执行)/i;
-const SUBCLAUSE_NEGATION = /(?:不要|禁止|切勿|勿|别|先别|暂别|暂不|先不|暂缓|暂停|停止|取消|终止|不用|无需|不必|不能|不可|不得|不准|不是(?:让你|要)?|不)\s*(?!重复|再次|二次|另建|多次|反复|自己|自行|让我)(?:按|派发|建链|创建|启动|运行|推进|实施|执行|开始)/i;
+// 口令语法（白名单）：首句必须整句是「[作为…调度方，][请]按/实施/执行/启动/派发/推进 [已确认][计划] <计划引用>[（备注）] [建链/派发/启动 DAG…]」。
+// 整句锚定匹配，延后/条件/提问/名词性提及（「明天再建链」「如果…就建链」「…的派发顺序」）都落在白名单之外；只出现计划关键词不构成执行授权。
 const HIGH_RISK_ENABLE_VERB = '(?:开启|勾选|附加授权|请求(?:开启|授权)|允许(?:开启|勾选|执行)|一并(?:开启|执行)|同时(?:开启|执行))';
+const PLAN_ID = '[a-z0-9]+(?:-[a-z0-9]+)*';
+const PLAN_REF = '[\x60\'"「『《]?(?:(?:\\/[^\\s，,；;（()）\x60\'"「」『』]+\\/)?docs\\/dag-plans\\/' + PLAN_ID + '\\.json|\\d{4}-\\d{2}-\\d{2}-' + PLAN_ID + ')[\x60\'"」』》]?';
+const PLAN_QUALIFIER = '(?:(?:已确认|原生)的?\\s*)?(?:DAG\\s*)?(?:计划\\s*)?';
+const PLAN_NOTE = '(?:\\s*[（(][^（()）]{0,120}[）)])*';
+const DISPATCH_TAIL = '(?:建链并?派发|创建并派发|建链|派发|(?:启动|创建|运行)\\s*DAG|执行|实施|推进|开工)';
+const DISPATCH_DIRECTIVE = new RegExp('^'
+  + '(?:(?:项目(?:路径|目录)?|project|仓库|repo)\\s*[:=：]\\s*\\S+\\s+)*'
+  + '(?:作为[^，,。\\s]{0,12}调度(?:方|会话|员|Agent)[，,]\\s*)?'
+  + '(?:请\\s*)?(?:'
+  + '(?:按照?|依照)\\s*' + PLAN_QUALIFIER + PLAN_REF + PLAN_NOTE + '\\s*' + DISPATCH_TAIL
+  + '|(?:实施|执行|启动|派发|推进)\\s*' + PLAN_QUALIFIER + PLAN_REF + PLAN_NOTE + '(?:\\s*' + DISPATCH_TAIL + ')?'
+  + ')'
+  // 同句夹带「并开启高风险动作 …」仍算口令候选，交给后面的高风险门禁给出明确拒绝原因
+  + '(?<highRisk>(?:[，,]\\s*(?:并且?|同时|且)?\\s*' + HIGH_RISK_ENABLE_VERB + '[^，,]{0,40}(?:高风险|' + HIGH_RISK_ACTIONS.join('|') + ')[^，,]{0,40})*)'
+  + '\\s*\\.?$', 'i');
+// 首句之后的补充说明里出现撤回/暂缓，同样不建链。
+const DISPATCH_HOLD = /(?:先别|先不要|先不|暂时不要|暂不|暂缓|暂停)\s*(?:动|开始|开工|处理|继续)|等我(?:确认|通知|回复|同意|批准|说|消息)|等通知|(?:稍后|晚点|明天|以后|回头|过后|之后)再/;
+
 const HIGH_RISK_NEGATION = /(?:不(?:开启|允许|勾选|包含|含|授权|在授权|自动触发)|未(?:批准|授权|勾选|开启)|禁止|严禁|勿|不含|无高风险|高风险动作\s*(?:为空|为\s*0)|各自授权边界|独立授权|另行授权)/i;
 
 function isGlobalDispatchVeto(sentence) {
   return /(?:不要|禁止|切勿|勿|别|先别|暂别|暂不|先不|暂缓|不用|无需|不必|不能|不可|不得|不准|不是(?:让你|要)?|不)\s*按(?:\s*(?:这个|此|该|本|已确认|上述|原生|修订\d*))?\s*(?:计划|DAG|docs\/dag-plans\/|\d{4}-\d{2}-\d{2}-)/i.test(sentence)
     || /(?:不要|禁止|切勿|勿|别|先别|暂别|暂不|先不|暂缓|不用|无需|不必)\s*按\b[^。！？!?；;\n\r]{0,120}?(?:派发|建链|推进|启动|创建\s*DAG|运行\s*DAG|执行|实施)/i.test(sentence)
     || /(?:不要|禁止|切勿|勿|别|先别|暂别|暂不|先不|暂缓|暂停|停止|取消|终止|不用|无需|不必|不能|不可|不得|不准|不是(?:让你|要))\s*(?!重复|再次|二次|另建|多次|反复|自己|自行|让我)(?:(?:去|再)?(?:建链|派发(?!审阅)|创建\s*DAG|启动\s*(?:DAG|计划)|运行\s*DAG|实施(?:该|此|这个|本|已确认|原生)?\s*计划|执行(?:该|此|这个|本|已确认|原生)?\s*计划|推进|开工|开始执行))/i.test(sentence);
-}
-
-function isChainFailureInquiry(sentence) {
-  return /(?:为什么|为何|怎么|询问|排查|查一下|看看)[^。！？!?；;\n\r]{0,60}(?:建链|派发|创建\s*DAG|启动\s*(?:DAG|计划)|预检)[^。！？!?；;\n\r]{0,24}(?:失败|报错|被拒|未通过|停|卡|409|400|403)|(?:为什么|为何)[^。！？!?；;\n\r]{0,60}(?:建链|派发|创建\s*DAG|启动\s*(?:DAG|计划)|预检)|(?:建链|派发|创建\s*DAG|启动\s*(?:DAG|计划)|预检)[^。！？!?；;\n\r]{0,24}(?:为什么|为何|怎么|失败原因)/i.test(sentence);
-}
-
-function isQuestionSentence(sentence) {
-  return /[?？]\s*[」』”’"'）)]*$/.test(sentence)
-    || /(?:吗|呢|么|否|没有|没)\s*[。！!?.？…」』”’"'）)]*$/.test(sentence)
-    || /(?:为什么|为何|怎么(?:回事|了|样|没|不|会|还|办|失败|报错|停|卡)|如何(?:处理|解决|恢复)|推进到哪|执行到哪|进行到哪|跑到哪|到哪(?:里|儿|一步)?了|什么(?:进度|进展|状态|情况|原因|问题)|进展(?:如何|怎样)|进度(?:如何|怎样)|是否|能否|可否|能不能|可不可以|要不要|该不该|是不是|有没有)/.test(sentence)
-    || /(?:建链|派发|创建\s*DAG|启动\s*(?:DAG|计划)|预检)[^，,。！？!?；;\n\r]{0,16}(?:失败|报错|被拒|未通过|卡住|停了|异常|409|400|403)/.test(sentence);
-}
-
-function isAffirmativeDispatchSentence(sentence) {
-  if (isGlobalDispatchVeto(sentence) || isQuestionSentence(sentence)) return false;
-  if (/^(?:刚才|之前|上次)(?:发了|输入|提交|试了)/.test(sentence)) return false;
-  return sentence.split(/[，,]+/).some(clause => {
-    const seg = clause.trim();
-    return Boolean(seg) && !SUBCLAUSE_NEGATION.test(seg) && DISPATCH_COMMAND.test(seg);
-  });
 }
 
 function extractRequestedHighRiskActions(raw) {
@@ -119,19 +117,17 @@ export function parseDispatchPassphrase(text) {
   const planIdsFromPath = pathMatches.map(m => m[2].toLowerCase());
   const explicitIds = [...raw.matchAll(/(?:plan[_\s-]*id|计划(?:编号|ID)?)\s*[:=：]\s*[`'"「『《]?([a-z0-9]+(?:-[a-z0-9]+)*)[`'"」』》]?/gi)].map(m => m[1].toLowerCase());
   const datedPlanIds = [...raw.matchAll(/(?:已确认|原生)?计划(?:\s+|[`'"「『《])(\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*)[`'"」』》]?(?![./])/gi)].map(m => m[1].toLowerCase());
-  const planIds = [...new Set([...planIdsFromPath, ...explicitIds, ...datedPlanIds])];
-
-  const sentences = (raw.match(/[^。！？!?；;\n\r]+[。！？!?；;]?/g) || []).map(s => s.trim()).filter(Boolean);
-  const hasVeto = sentences.some(isGlobalDispatchVeto);
-  const hasFailureInquiry = sentences.some(isChainFailureInquiry);
-  const hasAffirmative = !hasVeto && !hasFailureInquiry && sentences.some(isAffirmativeDispatchSentence);
-
-  if (!planIds.length || !hasAffirmative) {
+  const first = raw.match(/^([^。！？!?；;\n\r]*)([。！？!?；;]?)/);
+  const directive = /[?？]/.test(first[2]) ? null : first[1].trim().replace(/^[「『“"'`]+|[」』”"']+$/g, '').match(DISPATCH_DIRECTIVE);
+  const directiveIds = [...(directive?.[0] || '').matchAll(/\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*/gi)].map(m => m[0].toLowerCase());
+  const planIds = [...new Set([...planIdsFromPath, ...explicitIds, ...datedPlanIds, ...directiveIds])];
+  const rest = (raw.slice(first[0].length).match(/[^。！？!?；;\n\r]+/g) || []).map(x => x.trim()).filter(Boolean);
+  if (!directive || !planIds.length || rest.some(x => isGlobalDispatchVeto(x) || DISPATCH_HOLD.test(x))) {
     return {
       ok: false,
       isPassphraseCandidate: false,
       code: 'INVALID_PASSPHRASE',
-      reason: '非明确口令文本（需指向已确认原生计划 docs/dag-plans/<planId>.json 并带明确建链/派发指令），不构成自动建链执行授权',
+      reason: '非明确口令文本（首句需是「按已确认计划 docs/dag-plans/<planId>.json 建链派发」这类明确指令，且后文没有撤回或暂缓），不构成自动建链执行授权',
     };
   }
   if (planIds.length > 1) {
@@ -157,6 +153,7 @@ export function parseDispatchPassphrase(text) {
   const digestMatch = raw.match(/(?:planDigest|计划摘要)\s*[:=：]\s*[`'"]?([A-Za-z0-9_-]{6,128})[`'"]?/i);
   const planDigest = digestMatch ? digestMatch[1] : null;
   const requestedHighRisk = extractRequestedHighRiskActions(raw);
+  if (directive.groups.highRisk && !requestedHighRisk.length) requestedHighRisk.push('optionalHighRiskActions');
 
   return {
     ok: true,

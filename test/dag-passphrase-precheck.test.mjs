@@ -449,7 +449,30 @@ test('越界拦截：错项目、planDigest 变更、未确认计划、请求高
     '为什么按计划 docs/dag-plans/2026-12-11-draft-plan.json 建链失败？',
     '询问 docs/dag-plans/2026-12-11-draft-plan.json 为何建链失败',
     '能不能按 docs/dag-plans/2026-12-11-demo-plan.json 派发？',
+    // 第二轮审阅 P1 反例：延后、条件、名词性提及与首句之后撤回，都不在白名单指令语法内
+    'docs/dag-plans/2026-12-11-demo-plan.json 先别动，等我确认再执行计划',
+    'docs/dag-plans/2026-12-11-demo-plan.json 明天再建链',
+    '等第一条完成后再派发 docs/dag-plans/2026-12-11-demo-plan.json',
+    '如果 docs/dag-plans/2026-12-11-demo-plan.json 通过审阅就建链，现在先审阅',
+    '总结一下 docs/dag-plans/2026-12-11-demo-plan.json，按计划里的节点列个表',
+    'docs/dag-plans/2026-12-11-demo-plan.json 的派发顺序给我讲讲',
+    '派发 docs/dag-plans/2026-12-11-demo-plan.json 的审阅',
+    '按 docs/dag-plans/2026-12-11-demo-plan.json',
+    '按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发的话会怎样',
+    '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发，明天再开始',
+    '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发。先别动，等我确认。',
+    '帮我检查按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发是否安全',
+    '你好。请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
   ];
+  // 白名单内的明确指令形态（含带引号粘贴、动词起首、完整路径）仍识别为有效口令
+  for (const sample of [
+    '「请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发」',
+    '执行已确认计划 2026-12-11-demo-plan。',
+    `派发计划 ${env.projectA}/docs/dag-plans/2026-12-11-demo-plan.json`,
+    '作为本项目调度方，实施已确认计划 2026-12-11-demo-plan（合同修订3）。\n禁止重复创建 DAG，不要执行 npm ci。',
+  ]) {
+    assert.equal(parseDispatchPassphrase(sample).ok, true, `应判为有效口令：${sample}`);
+  }
   for (const sample of nonPassphraseCases) {
     const res = parseDispatchPassphrase(sample);
     assert.equal(res.ok, false, `不应判为有效口令：${sample}`);
