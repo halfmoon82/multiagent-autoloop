@@ -1444,3 +1444,127 @@ test('P1-3 回归：Mac 解绑先撤销服务端令牌（原令牌立即 401、�
   });
   assert.equal(otherSessionRes.status, 200, '他设备令牌不得受本设备解绑影响');
 });
+
+test('P1-2 回归：会话通知携带真实 sessionType（normal/design），且关闭标签后点击通知冷开重连须等 did-finish-load 后再派发路由', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '冷开路由测试台' });
+  t.after(async () => { await server.close(); });
+
+  // 1) buildDesktopNotificationsFromPoll 必须在 session-reply 与 permission-request 路由载荷中携带 sessionType
+  const pollBuilt = buildDesktopNotificationsFromPoll({
+    consoleInfo: { name: '冷开路由测试台', origin: server.origin },
+    state: { cards: [], nodeEvents: [] },
+    sessions: [
+      {
+        id: 'sess-norm-1',
+        kind: 'normal',
+        title: '普通排查会话',
+        cwd: '/repo/demo',
+        messages: [{ role: 'agent', at: '2026-12-11T05:00:00Z', text: '普通会话回复正文超过三十字以验证长文本通知与路由载荷' }],
+      },
+      {
+        id: 'sess-design-2',
+        kind: 'design',
+        title: '设计评审会话',
+        cwd: '/repo/demo',
+        pendingPermissions: [{ id: 'perm-9', toolKind: 'edit', title: '写入设计稿', reason: '保存已批准基线' }],
+        messages: [],
+      },
+    ],
+  });
+  const replyDesc = pollBuilt.descriptors.find(d => d.kind === 'session-reply');
+  const permDesc = pollBuilt.descriptors.find(d => d.kind === 'permission-request');
+  assert.equal(replyDesc?.route?.sessionType, 'normal', 'session-reply 通知路由必须携带 sessionType=normal');
+  assert.equal(permDesc?.route?.sessionType, 'design', 'permission-request 通知路由必须携带 sessionType=design');
+
+  // 2) 关闭标签后冷开点击通知：真实异步加载期间（即使 getURL 已提交为目标 origin、isLoading 在间隙为 false）
+  // 也不得在 did-finish-load 前提前 executeJavaScript 丢失事件，必须在加载完成后注入待消费载荷并派发点击事件
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '冷开路由测试台',
+  });
+
+  const fake = createFakeElectron();
+  let latestView = null;
+  const OrigView = fake.electron.WebContentsView;
+  fake.electron.WebContentsView = class AsyncColdOpenView extends OrigView {
+    constructor(opts) {
+      super(opts);
+      this.currentUrl = 'about:blank';
+      this.loading = false;
+      this.pendingFinish = null;
+      this.webContents.getURL = () => this.currentUrl;
+      this.webContents.isLoading = () => this.loading;
+      this.webContents.loadURL = url => {
+        this.loadedUrls.push(url);
+        // 模拟真实 Chromium：导航刚提交时 getURL 已变为目标 origin，但文档与模块尚未 did-finish-load，
+        // 且模拟 openTab 返回时尚未完成加载（通过手动 finish 完成加载）
+        this.currentUrl = url;
+        this.loading = false;
+        return new Promise(resolve => {
+          this.pendingFinish = () => {
+            this.webContents.emit('did-finish-load');
+            resolve();
+          };
+        });
+      };
+      latestView = this;
+    }
+  };
+
+  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  await desktopApp.start();
+  latestView.pendingFinish();
+
+  await desktopApp.notifier.pollAll(); // 首轮种子
+
+  // 关闭唯一标签页（进入 manage 页，仅保留后台通知监听）
+  desktopApp.tabManager.closeTab(con.id);
+  assert.equal(desktopApp.tabManager.getTab(con.id), null);
+  assert.equal(desktopApp.tabManager.getUiMode(), 'manage');
+
+  // 后台产生新的 design 会话通知
+  server.setSessions({
+    sessions: [{
+      id: 'sess-cold-design',
+      kind: 'design',
+      title: '冷开设计会话',
+      cwd: '/repo/demo',
+      messages: [{ role: 'agent', at: '2026-12-11T05:10:00Z', text: '设计稿评审通过，请点击通知冷开标签并直达设计会话。' }],
+    }],
+  });
+  await desktopApp.notifier.pollAll();
+  assert.equal(fake.notifications.length, 1);
+
+  // 点击通知：重新打开该控制台标签并切回 tabs 模式，但在 did-finish-load 前不得提前执行路由脚本
+  fake.notifications[0].click();
+  const reopenedTab = desktopApp.tabManager.getTab(con.id);
+  assert.ok(reopenedTab, '点击已关闭标签的通知必须重新打开该控制台标签');
+  assert.equal(desktopApp.tabManager.getUiMode(), 'tabs');
+  assert.equal(desktopApp.tabManager.getActiveConsoleId(), con.id);
+  assert.equal(reopenedTab.view.loadedUrls.length, 1);
+  assert.equal(reopenedTab.view.executedScripts.length, 0, '冷开标签在 did-finish-load 前不得提前派发路由脚本');
+
+  // 冷开加载尚未完成期间若再次收到新点击路由，应只更新 pendingRoute，不得中断在途加载重复调用 loadURL
+  await desktopApp.tabManager.dispatchNotificationRoute(con.id, {
+    consoleId: con.id,
+    consoleOrigin: con.origin,
+    route: { page: 'session', view: 'sessions', sessionId: 'sess-cold-design', sessionType: 'design' },
+    targetUrl: `${con.origin}/#sessions`,
+  });
+  assert.equal(reopenedTab.view.loadedUrls.length, 1, '在途冷开加载期间不得重复调用 loadURL 打断导航');
+  assert.equal(reopenedTab.view.executedScripts.length, 0);
+
+  // 页面加载完成（did-finish-load）后立即派发一次路由，包含 sessionType 与冷开待消费载荷
+  reopenedTab.view.pendingFinish();
+  assert.equal(reopenedTab.view.executedScripts.length, 1, 'did-finish-load 后必须派发一次路由脚本');
+  const script = reopenedTab.view.executedScripts[0];
+  assert.match(script, /__nomotoPendingNotificationRoute/);
+  assert.match(script, /nomoto:notification-click/);
+  assert.match(script, /"sessionId":"sess-cold-design"/);
+  assert.match(script, /"sessionType":"design"/);
+});
