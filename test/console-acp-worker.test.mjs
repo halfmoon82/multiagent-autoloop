@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -491,6 +491,30 @@ for (const restart of [false, true]) {
     } finally { next?.dispose(); f.manager.dispose(); }
   });
 }
+
+test('续接档案的工作区已被回收时判为「续不上」，不在已删除目录上重派（run-39241）', async t => {
+  // 2026-12-11：DAG 收尾清空 mirror 槽位 worktree 后，续接档案仍指向它；定时复查轮 resume 时把已删除
+  // 路径当 cwd 交给启动校验，三次重试全撞同一句错误，被 Hub 当成临时失败反复重试。
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-gone-cwd-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', root], { stdio: 'ignore' });
+  const command = [process.execPath, '--acp'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { name: 'Buddy', worker: 'w', use: 'hub-acp', access: 'edit', command } }, rules: [] }));
+  const resume = randomUUID();
+  const gone = path.join(root, 'dag-mirrors', 'slot-gone');
+  mkdirSync(path.join(root, 'console-worker-continuations'), { recursive: true, mode: 0o700 });
+  writeFileSync(path.join(root, 'console-worker-continuations', `${resume}.json`), JSON.stringify({
+    binding: JSON.stringify([gone, command, null]), scheduling: false, parentSession: null,
+    session: { sessionId: 'fake-session' }, reply: '上一轮答复', resumeBinding: null,
+  }));
+  let started = 0;
+  const manager = { start: async () => { started += 1; return { id: 'fixture', sessionId: 'fake-session' }; } };
+  const requests = new ConsoleWorkerRequests(manager);
+  assert.throws(() => requests.start({ root, rulesFile, projectRoots: [root] },
+    { requestId: randomUUID(), command, cwd: root, prompt: '继续', resume }), /requires a completed matching worker request/);
+  assert.equal(started, 0, '不得在已删除的工作区上启动任何一轮');
+});
 
 test('调度续接在模型轮换后仍续接原会话（卡 323 / run-35241）', async () => {
   // 2026-12-09：平台模型从 kimi-for-coding 换到 deepseek-v4.1-flash 后，旧续接档案的绑定里模型名过期，

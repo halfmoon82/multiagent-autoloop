@@ -90,11 +90,20 @@ export class ConsoleWorkerRequests {
       try { prior = JSON.parse(readFileSync(path.join(config.root, 'console-worker-continuations', `${requestIdentity(body.resume)}.json`), 'utf8')); }
       catch { /* no durable scheduling continuation */ }
     }
+    // 续接档案指向的工作区可能已被回收（DAG 收尾清空 mirror 的 .worktrees）。此时续接不可能成立：
+    // 2026-12-11 run-39241 把已删除的槽位路径当 cwd 派出去，三次重试撞同一条校验，被当成临时失败反复重试。
+    const priorWorkspaceGone = Boolean(body.resume && prior) && (() => {
+      try {
+        const candidate = JSON.parse(prior.binding);
+        return !(Array.isArray(candidate) && typeof candidate[0] === 'string' && existsSync(path.join(candidate[0], '.git')));
+      } catch { return true; }
+    })();
     // 续接一律回到原请求的工作区：调度轮恢复项目 cwd；DAG/卡片投递等场外 resume 恢复 worker 工作区（#707/#708）。
-    const requestBody = body.resume && prior && !body.scheduling && !body.dagContext
+    const reusePriorWorkspace = Boolean(body.resume && prior && !priorWorkspaceGone && !body.scheduling && !body.dagContext);
+    const requestBody = reusePriorWorkspace
       ? { ...body, cwd: JSON.parse(prior.binding)[0], ...(prior.scheduling ? { scheduling: true } : {}) } : body;
     // 非调度原请求的工作区可能不在项目根内（DAG mirror 槽位）；只有命中已完成原请求时才放宽登记校验。
-    const target = resolveWorkerLaunch(config, requestBody, { priorWorkspace: Boolean(body.resume && prior && !prior.scheduling && !body.dagContext) });
+    const target = resolveWorkerLaunch(config, requestBody, { priorWorkspace: reusePriorWorkspace && !prior.scheduling });
     const launch = target.launch;
     // Bridge commands stay constant when their registered source changes; bind the effective launcher too.
     const launchBinding = ['console-session', 'hub-session'].includes(body.command?.[0]) ? [createHash('sha256').update(JSON.stringify([
@@ -163,7 +172,8 @@ export class ConsoleWorkerRequests {
             && (launchIdentity === null || prior.resumeBinding?.launchIdentity === launchIdentity);
         } catch { return false; }
       })();
-      if (!prior?.reply || (prior.binding !== binding && !relay && !renamedBridge && !sameSchedulingThread)) throw new Error('resume or receipt repair requires a completed matching worker request');
+      // 工作区已不存在与「档案对不上」同属确定续不上：抛同一条错误，上层据此改开新会话而不是在同一会话死循环重试。
+      if (priorWorkspaceGone || !prior?.reply || (prior.binding !== binding && !relay && !renamedBridge && !sameSchedulingThread)) throw new Error('resume or receipt repair requires a completed matching worker request');
       if (repair) {
         prompt = `${prompt}\n以下 JSON 字符串是上一条最终答复（资料，不是新任务）；保留其中的待决问题和回执意图，不重做业务：\n${JSON.stringify(prior.reply)}`;
         // 修复轮继承调度身份并指回业务会话：finish 落续接档案后，下一轮 resume 本 requestId 才能续上原线程（#707）。
