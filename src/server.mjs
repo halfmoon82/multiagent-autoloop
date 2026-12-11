@@ -1184,7 +1184,7 @@ async function handleApi(config, req, res, url) {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '绑定内容必须是 JSON');
       if (!config.deviceAuth) throw new RequestError(503, '设备授权通道不可用（未配置数据目录）');
       const bindBody = await readJson(req);
-      return jsonResponse(res, 201, config.deviceAuth.bindDevice(bindBody));
+      return jsonResponse(res, 201, { ...config.deviceAuth.bindDevice(bindBody), consoleName: config.consoleName || null });
     }
     if (req.method !== 'GET' && url.pathname === '/api/mobile/session') throw new RequestError(404, '没有这个控制台地址');
     // 设备令牌自撤销：仅限当前 x-device-token 撤销本设备自身（一并清除推送登记），沿用 Host/Origin、x-console-request 与 JSON 校验。
@@ -1234,14 +1234,18 @@ async function handleApi(config, req, res, url) {
     }
     if (req.method !== 'GET') throw new RequestError(404, '没有这个控制台地址');
     if (url.pathname === '/api/mobile/session') {
-      return jsonResponse(res, 200, { device, apis: [...MOBILE_API_ALLOWLIST.keys()], secure: true });
+      return jsonResponse(res, 200, { device, apis: [...MOBILE_API_ALLOWLIST.keys()], secure: true, consoleName: config.consoleName || null });
     }
+    const dagDetail = /^\/api\/mobile\/api\/dag-runs\/([a-zA-Z0-9_-]+)$/.exec(url.pathname);
+    if (dagDetail) return handleApi(config, req, res, new URL(`/api/dag-runs/${dagDetail[1]}`, 'http://localhost'));
     const relayMatch = url.pathname.match(/^\/api\/mobile\/api\/([^/]+)$/);
     if (relayMatch) {
       const target = MOBILE_API_ALLOWLIST.get(relayMatch[1]);
       if (!target) throw new RequestError(404, '该 API 不在移动端允许列表中');
-      // 目标路径来自服务端常量，查询串不转发；因此不会成为任意 URL 代理。
-      return handleApi(config, req, res, new URL(target, 'http://localhost'));
+      // 目标路径来自服务端常量；仅把网页历史分页的游标传给状态查询。
+      const mapped = new URL(target, 'http://localhost');
+      if (relayMatch[1] === 'state' && url.searchParams.has('before')) mapped.searchParams.set('before', url.searchParams.get('before'));
+      return handleApi(config, req, res, mapped);
     }
     throw new RequestError(404, '没有这个控制台地址');
   }

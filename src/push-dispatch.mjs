@@ -85,9 +85,9 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     return inflight;
   }
 
-  // 来源显示名按设备名称、服务端名称、公网域名、设备访问域名依次回退。
+  // 主机配置的正式名称优先于旧版设备缓存。
   function sourceName(origin, deviceName) {
-    const configured = fitUtf8Bytes(clean(deviceName || consoleName || publicHost), 120);
+    const configured = fitUtf8Bytes(clean(consoleName || deviceName || publicHost), 120);
     if (configured) return configured;
     try {
       const url = new URL(origin);

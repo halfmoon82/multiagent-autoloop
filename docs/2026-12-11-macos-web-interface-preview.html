@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NoMoTo Mac 桌面界面预览</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 22px clamp(12px, 3vw, 36px); background: #f5f7f8; color: #182331; font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; }
+    .preview, .spec { max-width: 1440px; margin-inline: auto; }
+    .preview > h1 { margin: 0 0 3px; font-size: 22px; }
+    .caption { margin: 0 0 14px; color: #516071; }
+    .swipe { display: none; }
+    .viewport { overflow-x: auto; border: 1px solid #d4dce3; border-radius: 8px; background: #f1f4f5; }
+    .window { min-width: 1020px; }
+    .tabs, .toolbar, .nav { display: flex; align-items: center; gap: 16px; padding-inline: 18px; border-bottom: 1px solid #d4dce3; }
+    .tabs { height: 43px; align-items: end; background: #e8edf0; }
+    .tab { display: flex; align-items: center; gap: 8px; padding: 7px 16px; background: #fff; border: 1px solid #d4dce3; border-bottom: 0; border-radius: 8px 8px 0 0; font-weight: 700; }
+    .dot { display: inline-block; width: 7px; height: 7px; margin-right: 4px; border-radius: 50%; background: #168268; vertical-align: middle; }
+    .add { margin: 0 0 7px auto; color: #215f54; font-size: 12px; }
+    .toolbar { justify-content: space-between; min-height: 57px; background: #fff; }
+    .brand { font-size: 19px; font-weight: 740; }
+    .actions { display: flex; align-items: center; gap: 13px; color: #455469; }
+    .nav { gap: 0; background: #fff; }
+    .nav span { padding: 12px 16px; color: #455469; font-weight: 650; }
+    .nav [aria-current] { color: #0f6b56; box-shadow: inset 0 -2px #0f6b56; }
+    .workspace { padding: 24px 26px 30px; }
+    .heading, .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .heading { margin-bottom: 17px; }
+    h2, h3, p { margin: 0; }
+    .heading h2 { font-size: 26px; }
+    .command { display: inline-block; padding: 6px 10px; border: 1px solid #cfd8df; border-radius: 6px; background: #fff; color: #203040; white-space: nowrap; font-weight: 650; }
+    .primary { color: #fff; background: #116e5b; border-color: #116e5b; }
+    .metrics, .activity { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .metric, .activity section, .panel { border: 1px solid #dbe2e7; border-radius: 8px; background: #fff; }
+    .metric { padding: 10px 14px; color: #4d5c6b; }
+    .metric strong { display: block; color: #182331; font-size: 22px; }
+    .panel { margin-block: 13px; }
+    .panel-head { padding: 13px 14px; border-bottom: 1px solid #e0e7eb; }
+    .panel h3, .activity h3 { font-size: 15px; }
+    .project { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; color: #4d5c6b; }
+    .project strong { color: #182331; }
+    .activity section { padding: 12px 14px; }
+    .activity p { margin-top: 7px; color: #4d5c6b; }
+    .spec { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; padding-top: 17px; }
+    .spec h2 { margin-bottom: 4px; font-size: 15px; }
+    .spec p { color: #455469; }
+    @media (max-width: 1040px) { .swipe { display: inline; } }
+    @media (max-width: 620px) { .spec { grid-template-columns: 1fr; gap: 12px; } }
+  </style>
+</head>
+<body>
+  <section class="preview" aria-labelledby="preview-title">
+    <h1 id="preview-title">NoMoTo Mac · 解锁后</h1>
+    <p class="caption">桌面网页版布局 · 示例数据。<span class="swipe">左右滑动可查看整个窗口。</span></p>
+    <div class="viewport" tabindex="0" role="region" aria-label="Mac 桌面窗口预览">
+      <div class="window">
+        <div class="tabs" aria-label="Mac 控制台标签栏">
+          <span class="tab"><span class="dot"></span>公司</span>
+          <span class="add">＋ 添加 / 打开控制台</span>
+        </div>
+        <div class="toolbar">
+          <span class="brand">NoMoTo</span>
+          <div class="actions"><span>项目　全部</span><span><span class="dot"></span>已连接</span><span class="command">设备授权</span><span class="command">刷新</span></div>
+        </div>
+        <nav class="nav" aria-label="桌面网页版导航">
+          <span aria-current="page">总览</span><span>调度规则</span><span>会话管理</span><span>执行轮次</span><span>待我处理</span><span>管理后台</span>
+        </nav>
+        <main class="workspace">
+          <div class="heading"><h2>今天的自动化</h2><span class="command primary">＋ 新建会话</span></div>
+          <div class="metrics">
+            <div class="metric">正在运行<strong>1</strong></div><div class="metric">等待重试<strong>1</strong></div><div class="metric">今日完成<strong>2</strong></div><div class="metric">待调度处理<strong>0</strong></div>
+          </div>
+          <section class="panel">
+            <div class="panel-head"><h3>项目任务进度</h3><div><span class="command">源码优化体检</span> <span class="command">新建 DAG（执行授权）</span></div></div>
+            <div class="project"><strong>控制台维护</strong><span>已完成 2 / 3 节点</span></div>
+          </section>
+          <div class="activity">
+            <section><h3>正在运行</h3><p>桌面客户端回归</p></section><section><h3>等待重试</h3><p>定时巡检</p></section><section><h3>今日完成</h3><p>会话归档检查</p></section><section><h3>待调度处理</h3><p>暂无事项</p></section>
+          </div>
+        </main>
+      </div>
+    </div>
+  </section>
+  <section class="spec" aria-label="设计确认项">
+    <div><h2>Mac 登录</h2><p>使用 Touch ID 或 Mac 登录密码解锁。覆盖安装沿用已有绑定。</p></div>
+    <div><h2>桌面操作</h2><p>使用现有网页版的总览、调度规则、会话管理、执行轮次、待我处理和管理后台。</p></div>
+    <div><h2>控制台名称</h2><p>这台主机本地保存「公司」。Mac、手机和其他绑定设备从这台主机读取名称。</p></div>
+  </section>
+</body>
+</html>

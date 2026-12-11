@@ -569,6 +569,10 @@ export function parseConsoleName(raw, origin) {
   return { name: value, note: '', overlong: false };
 }
 
+function normalizeHostName(value) {
+  return typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60) : '';
+}
+
 // 添加流程的名称在用户填「自定义名称」时暂存：settings.mjs 写、registry.addConsole 读一次即清。
 // 模块级变量安全：app.mjs 与 settings.mjs 共用同一 shell.mjs 模块实例；不写浏览器存储、不进 URL。
 let stagedConsoleName = null;
@@ -630,7 +634,7 @@ export function createConsoleRegistry({ storage }) {
   let loaded = false;
 
   const persist = async () => {
-    await storage.set(CONSOLES_KEY, JSON.stringify(consoles.map(({ origin, name }) => ({ origin, name }))));
+    await storage.set(CONSOLES_KEY, JSON.stringify(consoles));
     if (current) await storage.set(CURRENT_CONSOLE_KEY, current);
     else await storage.remove(CURRENT_CONSOLE_KEY);
   };
@@ -647,7 +651,8 @@ export function createConsoleRegistry({ storage }) {
         try {
           const origin = normalizeBaseUrl(item?.origin);
           if (!consoles.some(entry => sameConsole(entry.origin, origin))) {
-            consoles.push({ origin, name: parseConsoleName(item?.name, origin).name });
+            const hostName = item?.nameFromHost === true ? normalizeHostName(item?.name) : null;
+            consoles.push({ origin, name: hostName || parseConsoleName(item?.name, origin).name, ...(hostName ? { nameFromHost: true } : {}) });
           }
         } catch { /* 非法条目丢弃，不让一条坏数据挡住其他控制台 */ }
       }
@@ -680,8 +685,9 @@ export function createConsoleRegistry({ storage }) {
       const existingBefore = consoles.find(entry => entry.origin === origin);
       // 重绑已有控制台：先记下原凭证，清单写失败时恢复它，而不是把已在用的控制台变成无凭证。
       const previousToken = existingBefore ? await tokenStore.get() : null;
+      let binding;
       try {
-        await bind(origin, tokenStore);
+        binding = await bind(origin, tokenStore);
       } catch (error) {
         if (error instanceof MobileShellError && error.code === 'NETWORK') {
           throw new MobileShellError('ADD_UNREACHABLE', '地址不可达：无法连接该控制台，未加入列表');
@@ -691,11 +697,13 @@ export function createConsoleRegistry({ storage }) {
       // 显式 name 优先；否则取 settings.mjs 暂存的自定义名称；都没有则按地址回落。
       // 两种来源都消费暂存，避免上一次的名称残留到下一次添加。
       const staged = takeStagedConsoleName();
-      const label = parseConsoleName(name !== undefined ? name : staged, origin).name;
+      const hostName = normalizeHostName(binding?.consoleName);
+      const label = hostName || parseConsoleName(name !== undefined ? name : staged, origin).name;
       const snapshot = { consoles: consoles.map(entry => ({ ...entry })), current };
       const existing = consoles.find(entry => entry.origin === origin);
-      if (existing) existing.name = label;
-      else consoles.push({ origin, name: label });
+      const next = { origin, name: label, ...(hostName ? { nameFromHost: true } : {}) };
+      if (existing) consoles[consoles.indexOf(existing)] = next;
+      else consoles.push(next);
       current = origin;
       try { await persist(); }
       catch (error) {
@@ -707,6 +715,21 @@ export function createConsoleRegistry({ storage }) {
         throw error instanceof MobileShellError ? error : new MobileShellError('STORAGE_FAILED', '安全存储读写失败，请重新添加控制台');
       }
       return registry.list();
+    },
+    async syncConsoleName(origin, value) {
+      const target = consoles.find(entry => entry.origin === origin);
+      if (!target || value === undefined) return;
+      const name = normalizeHostName(value);
+      if (!name && !target.nameFromHost) return;
+      const next = { origin, name: name || consoleNameFallback(origin), ...(name ? { nameFromHost: true } : {}) };
+      if (target.name === next.name && target.nameFromHost === next.nameFromHost) return;
+      const index = consoles.indexOf(target);
+      consoles[index] = next;
+      try { await storage.set(CONSOLES_KEY, JSON.stringify(consoles)); }
+      catch (error) {
+        if (consoles[index] === next) consoles[index] = target;
+        throw error;
+      }
     },
     /** 点选切换：只改「当前控制台」指针；连接上下文由壳整页重建。 */
     async selectConsole(origin) {
@@ -722,6 +745,7 @@ export function createConsoleRegistry({ storage }) {
     async renameConsole(origin, name) {
       if (!registry.has(origin)) throw new MobileShellError('CONSOLE_UNKNOWN', '该控制台不在列表中');
       const target = consoles.find(entry => entry.origin === origin);
+      if (target.nameFromHost) return registry.list();
       const label = parseConsoleName(name, origin).name;
       if (target.name === label) return registry.list();
       const snapshot = consoles.map(entry => ({ ...entry }));

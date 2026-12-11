@@ -7,9 +7,46 @@ const desktopRoot = fileURLToPath(new URL('../', import.meta.url));
 const mime = new Map([
   ['.html', 'text/html'], ['.mjs', 'text/javascript'], ['.css', 'text/css'], ['.svg', 'image/svg+xml'],
 ]);
-const methods = new Set(['GET', 'HEAD', 'POST', 'PUT', 'DELETE']);
+const deviceApi = '/api/mobile';
+const publicReads = new Set(['state', 'projects', 'rules', 'dag-runs', 'archive', 'closeouts',
+  'session-archives', 'detours', 'serial-progress', 'project-usage', 'source-audits']);
+const operation = [
+  ['GET', /^\/(session-platforms|session-limit|session-closeout-setting|update-check|dag-plan|dag-preflight)$/, '/$1'],
+  ['PUT', /^\/(session-limit|session-closeout-setting)$/, '/$1'],
+  ['GET', /^\/admin\/(platform-models)$/, '/admin/$1'],
+  ['GET', /^\/admin\/(service-restart)$/, '/$1'],
+  ['PUT', /^\/admin\/(platform-models)$/, '/admin/$1'],
+  ['POST', /^\/admin\/(service-restart)$/, '/$1'],
+  ['POST', /^\/(dag-runs|projects|source-audits|session-classify)$/, '/$1'],
+  ['POST', /^\/source-audits\/([^/]+)\/decision$/, '/source-audits/$1/decision'],
+  ['POST', /^\/cards\/([^/]+)\/(answer|authorize|resolve|delegate)$/, '/cards/$1/$2'],
+  ['POST', /^\/rules\/([^/]+)\/(run|pause|resume)$/, '/rules/$1/$2'],
+  ['POST', /^\/scheduling-sessions$/, '/sessions'],
+  ['GET', /^\/scheduling-sessions\/([^/]+)\/(artifacts|download|file)$/, '/sessions/$1/$2'],
+  ['HEAD', /^\/scheduling-sessions\/([^/]+)\/download$/, '/sessions/$1/download'],
+  ['POST', /^\/scheduling-sessions\/([^/]+)\/(continue|close|approve-plan|messages|upgrade|design-confirm|design-challenge)$/, '/sessions/$1/$2'],
+  ['POST', /^\/scheduling-sessions\/([^/]+)\/(permissions|decisions)\/([^/]+)$/, '/sessions/$1/$2/$3'],
+  ['POST', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/(move|steer)$/, '/sessions/$1/queue/$2/$3'],
+  ['POST', /^\/scheduling-sessions\/([^/]+)\/queue\/clear$/, '/sessions/$1/queue/clear'],
+  ['PUT', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/, '/sessions/$1/queue/$2'],
+  ['DELETE', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/, '/sessions/$1/queue/$2'],
+];
 
-export function createDeviceView({ bindingStore, consoleId, canAccess = () => false, assetsRoot, fetchImpl = fetch }) {
+export function desktopDevicePath(method, pathname) {
+  if (!pathname.startsWith('/api/') || /%2f|%5c|%25/i.test(pathname)) return null;
+  const route = pathname.slice(4);
+  if (method === 'GET' && publicReads.has(route.slice(1))) return `${deviceApi}/api${route}`;
+  if (method === 'GET' && route === '/scheduling-sessions') return `${deviceApi}/api/sessions`;
+  if (method === 'GET' && /^\/dag-runs\/[a-zA-Z0-9_-]+$/.test(route)) return `${deviceApi}/api${route}`;
+  const match = operation.find(([verb, pattern]) => verb === method && pattern.test(route));
+  return match ? deviceApi + route.replace(match[1], match[2]) : null;
+}
+
+const csp = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
+const inlineTypes = new Map([['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'],
+  ['.gif', 'image/gif'], ['.webp', 'image/webp'], ['.pdf', 'application/pdf']]);
+
+export function createDeviceView({ bindingStore, consoleId, canAccess = () => false, fetchImpl = fetch }) {
   return async request => {
     const url = new URL(request.url);
     const fail = (status, error) => Response.json({ error }, { status });
@@ -19,37 +56,57 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
     if (!console || !token) return fail(401, '设备授权已失效，请重新绑定');
 
     const { pathname, search } = url;
-    const isDownload = /^\/api\/mobile\/sessions\/[^/]+\/download$/.test(pathname);
-    const isPreview = pathname === '/mobile/preview';
-    if (pathname.startsWith('/api/mobile/') || isPreview) {
-      if (!methods.has(request.method) || (isPreview && request.method !== 'GET')
-          || ['/api/mobile/bind', '/api/mobile/revoke'].includes(pathname)
-          || /%2f|%5c|%25/i.test(pathname)) return fail(404, '设备接口不可用');
+    if (pathname.startsWith('/api/')) {
+      const preview = request.method === 'GET' && /^\/api\/scheduling-sessions\/([\w-]+)\/preview$/.exec(pathname);
+      if (preview) {
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)]);
+        const headers = { 'x-device-token': token, 'x-console-request': '1', 'content-type': 'application/json' };
+        try {
+          const issued = await fetchImpl(new URL(`${deviceApi}/sessions/${preview[1]}/preview-ticket`, console.origin), {
+            method: 'POST', headers, redirect: 'error', signal, body: JSON.stringify({ path: url.searchParams.get('path') }),
+          });
+          if (!issued.ok) return fail(issued.status, '预览内容不可用');
+          const { ticket } = await issued.json();
+          if (typeof ticket !== 'string' || !ticket) return fail(502, '缺少预览凭证');
+          const target = new URL('/mobile/preview', console.origin);
+          target.searchParams.set('ticket', ticket);
+          const html = await fetchImpl(target, { redirect: 'error', signal });
+          if (!html.ok) return fail(html.status, '预览内容不可用');
+          return new Response(html.body, { headers: {
+            'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+            'content-security-policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:",
+          } });
+        } catch { return fail(502, '无法读取控制台预览'); }
+      }
+      const remote = desktopDevicePath(request.method, pathname);
+      if (!remote) return fail(403, '此操作需要在控制台浏览器中完成');
       const headers = { 'x-device-token': token, 'x-console-request': '1' };
       const contentType = request.headers.get('content-type');
       if (contentType) headers['content-type'] = contentType;
-      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(isDownload ? 120000 : 30000)]);
+      const download = remote.endsWith('/download');
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(download ? 120000 : 30000)]);
       try {
         const body = request.body ? { body: request.body, duplex: 'half' } : {};
-        const response = await fetchImpl(new URL(pathname + search, console.origin), {
-          method: request.method, headers, redirect: 'error', signal, ...body,
+        const response = await fetchImpl(new URL(remote + search, console.origin), {
+          method: request.method === 'HEAD' ? 'GET' : request.method, headers, redirect: 'error', signal, ...body,
         });
-        const upstreamType = response.headers.get('content-type') || '';
-        const isJson = /^application\/json(?:;|$)/i.test(upstreamType);
-        const binary = isDownload && response.ok;
-        const preview = isPreview && response.ok && /^text\/html(?:;|$)/i.test(upstreamType);
-        if (!isJson && !binary && !preview) {
+        if (request.method === 'HEAD') {
+          await response.body?.cancel();
+          return new Response(null, { status: response.status });
+        }
+        const type = response.headers.get('content-type') || '';
+        const binary = download && response.ok;
+        const inlineType = binary && url.searchParams.get('inline') === '1'
+          ? inlineTypes.get(path.extname(url.searchParams.get('path') || '').toLowerCase()) : null;
+        if (!binary && !/^application\/json(?:;|$)/i.test(type)) {
           await response.body?.cancel();
           return fail(502, '控制台没有返回设备接口响应');
         }
-        const outHeaders = {
-          'content-type': binary ? 'application/octet-stream' : preview ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8',
-          'x-content-type-options': 'nosniff',
-          'cache-control': 'no-store',
-        };
-        if (preview) outHeaders['content-security-policy'] = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:";
-        if (binary) outHeaders['content-disposition'] = 'attachment';
-        return new Response(response.body, { status: response.status, headers: outHeaders });
+        return new Response(response.body, { status: response.status, headers: {
+          'content-type': inlineType || (binary ? 'application/octet-stream' : 'application/json; charset=utf-8'),
+          'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
+          ...(binary && !inlineType ? { 'content-disposition': response.headers.get('content-disposition') || 'attachment' } : {}),
+        } });
       } catch {
         return fail(502, '无法连接控制台设备接口');
       }
@@ -58,24 +115,15 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
     const relative = pathname === '/' ? 'index.html' : pathname.slice(1);
     const type = mime.get(path.extname(relative));
     if (request.method !== 'GET' || !type || !/^(?:[\w-]+\/)*[\w.-]+$/.test(relative)) return fail(404, '资源不存在');
-    const root = assetsRoot || path.join(desktopRoot, 'device-ui');
-    const fromRepo = relative.startsWith('src/')
-      ? path.join(desktopRoot, '../mobile', relative)
-      : path.join(desktopRoot, '../mobile/app/www', relative);
+    const source = relative === 'mobile/icon.svg' ? 'mobile/app/www/icon.svg'
+      : relative.startsWith('mobile/src/') ? relative : `public/${relative}`;
     try {
-      const desktopFile = relative === 'device-ui.mjs' ? new URL('./device-ui.mjs', import.meta.url) : null;
-      let body = await readFile(desktopFile || path.join(root, relative)).catch(error => {
-        if (error.code !== 'ENOENT' || assetsRoot || desktopFile) throw error;
-        return readFile(fromRepo);
+      const body = await readFile(path.join(desktopRoot, 'device-ui', source)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return readFile(path.join(desktopRoot, '..', source));
       });
-      if (relative === 'index.html') {
-        body = body.toString('utf8').replace('<script type="module" src="./app.mjs"></script>',
-          '<script type="module" src="/device-ui.mjs"></script>');
-      }
       return new Response(body, { headers: {
-        'content-type': type + '; charset=utf-8',
-        'x-content-type-options': 'nosniff',
-        'content-security-policy': "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'",
+        'content-type': type + '; charset=utf-8', 'x-content-type-options': 'nosniff', 'content-security-policy': csp,
       } });
     } catch {
       return fail(404, '资源不存在');

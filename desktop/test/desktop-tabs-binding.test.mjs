@@ -547,11 +547,15 @@ test('多控制台并行保活标签切换不重载、存储与请求头令牌�
   const request = url => new Request(url, { headers: { 'x-device-token': 'renderer-input' } });
   const handlerA = fake.partitions.get(conA.partition).nomoto;
   const handlerB = fake.partitions.get(conB.partition).nomoto;
-  const sessionA = await handlerA(request('nomoto://console/api/mobile/session'));
-  const sessionB = await handlerB(request('nomoto://console/api/mobile/session'));
-  assert.equal((await sessionA.json()).device.id, conA.deviceId);
-  assert.equal((await sessionB.json()).device.id, conB.deviceId);
-  assert.equal((await handlerA(request('nomoto://console/api/state'))).status, 404);
+  serverA.setState({ seq: 1 });
+  serverB.setState({ seq: 2 });
+  assert.equal((await (await handlerA(request('nomoto://console/api/state'))).json()).seq, 1);
+  assert.equal((await (await handlerB(request('nomoto://console/api/state'))).json()).seq, 2);
+  const page = await (await handlerA(request('nomoto://console/'))).text();
+  assert.match(page, /data-view="sessions">会话管理/);
+  assert.match(page, /data-view="admin">管理后台/);
+  assert.equal((await handlerA(request('nomoto://console/api/devices'))).status, 403);
+  assert.equal((await handlerA(request('nomoto://console/api/mobile/session'))).status, 403);
   assert.equal((await handlerA(request('https://evil.example/'))).status, 403);
 
   // 单台离线隔离：控制台 B 断线时仅 B 进入 offline，A 保持 online 不受影响
