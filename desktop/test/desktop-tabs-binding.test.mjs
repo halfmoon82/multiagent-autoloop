@@ -142,6 +142,7 @@ async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
     origin,
     deviceAuth,
     observedRequests,
+    setName: value => { name = value; },
     setOffline: value => { offline = Boolean(value); },
     setState: next => { statePayload = next; },
     setSessions: next => { sessionsPayload = next; },
@@ -849,7 +850,10 @@ test('安全边界补充：safeStorage 不可用 fail-closed、服务端撤销(4
   assert.equal(existsSync(path.join(dir, 'no-keychain', 'tokens.enc.json')), false);
 
   // 2) 服务端主动撤销 B（401）后：自动清理 B 的令牌/分区/标签，A 不受影响；点击 B 的旧通知不得打开 B 标签
-  const store = createBindingStore({ dir: path.join(dir, 'live'), safeStorage: createFakeSafeStorage() });
+  let verifiedAt = new Date();
+  const store = createBindingStore({
+    dir: path.join(dir, 'live'), safeStorage: createFakeSafeStorage(), now: () => verifiedAt,
+  });
   await store.load();
   const { console: conA } = await store.bindConsole({ bindCode: serverA.createBinding().qrPayload, deviceName: 'Mac', consoleName: '公司主力机' });
   const { console: conB } = await store.bindConsole({ bindCode: serverB.createBinding().qrPayload, deviceName: 'Mac', consoleName: '家里 Mac Studio' });
@@ -860,6 +864,16 @@ test('安全边界补充：safeStorage 不可用 fail-closed、服务端撤销(4
   await desktopApp.unlock();
   desktopApp.tabManager.openTab(conB.id);
   await desktopApp.notifier.pollAll();
+
+  const originalA = store.getDeviceToken(conA.id);
+  assert.equal(store.getConsole(conA.id).name, '公司主力机');
+  verifiedAt = new Date(Date.now() - 61_000);
+  await desktopApp.tabManager.probeTab(conA.id);
+  verifiedAt = new Date();
+  serverA.setName('公司');
+  await desktopApp.notifier.pollConsole(conA.id);
+  assert.equal(desktopApp.tabManager.listTabs().find(tab => tab.consoleId === conA.id).name, '公司');
+  assert.equal(store.getDeviceToken(conA.id), originalA);
 
   // 先让 B 发出一条通知
   serverB.setState({
@@ -1069,6 +1083,14 @@ test('P2 回归：reconnectTab 不依赖测试替身专有属性，真实视图�
   assert.equal(loadCalls, 2, '加载失败过的真实视图重连后必须重新 loadURL');
   assert.equal(tab.status, 'online');
   assert.equal(currentUrl, 'nomoto://console/');
+
+  const deviceToken = bindingStore.getDeviceToken(con.id);
+  server.setName('公司');
+  await tabManager.reconnectTab(con.id);
+  assert.equal(tabManager.listTabs()[0].name, '公司');
+  assert.equal(bindingStore.getConsole(con.id).name, '公司');
+  assert.equal(bindingStore.getDeviceToken(con.id), deviceToken);
+  assert.equal(loadCalls, 2);
 
   // 3) 子帧加载失败（isMainFrame=false）与 ERR_ABORTED(-3) 不应误判控制台离线
   for (const fn of listeners.get('did-fail-load') || []) fn({}, -102, 'ERR_CONNECTION_REFUSED', 'https://sub.example', false);

@@ -58,11 +58,36 @@ export function nodeCard(node, { selected = false, cls = 'dag-node', runId = '' 
   return progressNodeCard({ ...node, usageText: formatUsage(node.usage) }, { selected, cls, runId, key: 'dagNode' });
 }
 
+function dagView(detail) {
+  if (!detail.progress) return buildDagView(detail);
+  const progress = detail.progress;
+  const nodes = progress.nodes.map(node => ({
+    ...node, agent: '未上报', model: '未上报', usageText: '未上报',
+    prUrl: safeHref(node.prUrl), summary: node.summary || '暂无任务摘要',
+  }));
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  return {
+    ...progress, nodes, segmentNote: '颜色 = 波次 · 深浅 = 完成度',
+    groups: progress.groups.map(group => ({ ...group, nodes: group.nodes.map(id => byId.get(id)).filter(Boolean) })),
+    usageText: '本次运行 · 费用与 Token 未上报',
+    metrics: [
+      ['当前波次', `${progress.extra.currentWave} / ${progress.extra.totalWaves}`],
+      ['已完成', `${progress.extra.doneCount} / ${progress.extra.nodeCount}`],
+    ],
+    detailFacts: node => [
+      ['槽位', node.slot != null ? `dag-slot-${node.slot}` : '未占用'],
+      ['分支', node.branch || '未创建'],
+      ['证据', node.prUrl ? '查看 PR' : '暂无 PR', node.prUrl],
+    ],
+    detailContracts: node => [{ title: '当前任务摘要', lines: [node.summary] }],
+  };
+}
+
 // 总览：每个活跃 DAG 一张卡；环形 + 分组四栏节点卡片，与串行链同构。
 // context（可选）：总览已加载的 rules/snapshot/projectUsage，用于补上与串行链一致的项目计数与用量行。
 export function renderDagOverview(details = [], context = null) {
   return details.filter(detail => isDagActive(detail.run)).map(detail => {
-    const view = buildDagView(detail);
+    const view = dagView(detail);
     const card = el('article', 'project-progress dag-project'); card.dataset.dagRun = detail.run.runId;
     const head = el('div', 'project-heading-row'); const title = el('div'); const line = el('div', 'title-with-badge');
     line.append(el('h3', '', projectName(detail.run.project)), badge('并行 DAG', 'good'));
@@ -72,22 +97,22 @@ export function renderDagOverview(details = [], context = null) {
     const usage = el('div', 'dag-usage', view.usageText);
     const visual = progressOverview(view, { runId: detail.run.runId });
     const sum = view.extra.sum;
-    const note = el('div', 'capacity-note', `${sum.slotsUsed}/5 路占用${sum.quarantined.length ? `（另有 ${sum.quarantined.length} 个隔离槽位仍占名额）` : ''} · 只有 PR 合并后下游才启动。`);
     card.append(head, usage, visual);
     if (context) card.append(...projectStatusChips(detail.run.project, context));
-    card.append(note);
+    if (sum) card.append(el('div', 'capacity-note', `${sum.slotsUsed}/5 路占用${sum.quarantined.length ? `（另有 ${sum.quarantined.length} 个隔离槽位仍占名额）` : ''} · 只有 PR 合并后下游才启动。`));
     return card;
   });
 }
 
 // 运行详情：与串行链共用 renderProgressDetail，只是数据来自 DAG 详情与波次。
 export function renderDagDetail(detail, { selectedNode = '', slotNote = {} } = {}) {
-  const view = buildDagView(detail);
+  const view = dagView(detail);
   const run = detail.run;
   const active = isDagActive(run);
   const cancelRequested = Boolean(run.publish?.cancelRequested);
   return renderProgressDetail(view, {
-    selectedNode, slotNote, active, cancelRequested, titleOverride: planTitle(detail), extraSide: renderGrantRecord(run.authorizationSnapshot),
+    selectedNode, slotNote, active: active && !detail.progress, cancelRequested, titleOverride: planTitle(detail),
+    extraSide: detail.progress ? null : renderGrantRecord(run.authorizationSnapshot),
     statusText: cancelRequested ? '取消中' : active ? '运行中' : run.status,
     statusKind: cancelRequested ? 'warn' : active ? 'good' : '',
   });

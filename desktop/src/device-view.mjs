@@ -11,6 +11,9 @@ const deviceApi = '/api/mobile';
 const publicReads = new Set(['state', 'projects', 'rules', 'dag-runs', 'archive', 'closeouts',
   'session-archives', 'detours', 'serial-progress', 'project-usage', 'source-audits']);
 const operation = [
+  ['GET', /^\/session-plugins$/, '/desktop-plugins'],
+  ['GET', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/panel-frame$/, '/desktop-plugins/$1/panel-frame'],
+  ['POST', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(panel|call)$/, '/desktop-plugins/$1/$2'],
   ['GET', /^\/(session-platforms|session-limit|session-closeout-setting|update-check|dag-plan|dag-preflight)$/, '/$1'],
   ['PUT', /^\/(session-limit|session-closeout-setting)$/, '/$1'],
   ['GET', /^\/admin\/(platform-models)$/, '/admin/$1'],
@@ -87,6 +90,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       const contentType = request.headers.get('content-type');
       if (contentType) headers['content-type'] = contentType;
       const download = remote.endsWith('/download');
+      const pluginFrame = remote.startsWith(`${deviceApi}/desktop-plugins/`) && remote.endsWith('/panel-frame');
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(download ? 120000 : 30000)]);
       try {
         const body = request.body ? { body: request.body, duplex: 'half' } : {};
@@ -98,12 +102,27 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           return new Response(null, { status: response.status });
         }
         const type = response.headers.get('content-type') || '';
+        if (pluginFrame && response.ok) {
+          if (!/^text\/html(?:;|$)/i.test(type)) {
+            await response.body?.cancel();
+            return fail(502, '插件没有返回 HTML 面板');
+          }
+          return new Response(response.body, { headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'content-security-policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'",
+            'x-content-type-options': 'nosniff', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+          } });
+        }
         const binary = download && response.ok;
         const inlineType = binary && url.searchParams.get('inline') === '1'
           ? inlineTypes.get(path.extname(url.searchParams.get('path') || '').toLowerCase()) : null;
         if (!binary && !/^application\/json(?:;|$)/i.test(type)) {
           await response.body?.cancel();
           return fail(502, '控制台没有返回设备接口响应');
+        }
+        if (remote === `${deviceApi}/desktop-plugins` && response.status === 404) {
+          await response.body?.cancel();
+          return fail(404, '当前控制台版本尚未提供 Mac 插件接口，请更新控制台服务');
         }
         return new Response(response.body, { status: response.status, headers: {
           'content-type': inlineType || (binary ? 'application/octet-stream' : 'application/json; charset=utf-8'),
