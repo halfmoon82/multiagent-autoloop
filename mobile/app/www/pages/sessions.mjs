@@ -580,13 +580,14 @@ export function mount(ctx) {
     node('span', { attrs: { 'data-icon': 'file', 'aria-hidden': 'true' } }),
     node('span', { text: '产物' }),
   ]);
+  const pluginEntry = node('button', { className: 'sessions-plugin-entry', text: '🔌', attrs: { type: 'button', 'aria-label': '会话插件', title: '会话插件', hidden: '' } });
   const detailBack = node('button', { type: 'button', className: 'sessions-back icon-btn', attrs: { 'aria-label': '返回会话列表' } }, [
     node('span', { attrs: { 'data-icon': 'back', 'aria-hidden': 'true' } }),
   ]);
   const detailHero = node('div', { className: 'sessions-detail-hero' }, [
     detailBack,
     node('div', { className: 'sessions-detail-title-block' }, [detailTitle, detailMeta]),
-    artifactsBtn,
+    artifactsBtn, pluginEntry,
   ]);
   const detailContext = node('div', { className: 'sessions-context-bar' });
   const infoToggle = node('button', { type: 'button', className: 'sessions-info-toggle', text: '会话详情', attrs: { 'aria-expanded': 'false' } });
@@ -654,10 +655,20 @@ export function mount(ctx) {
   const queuePreview = node('div', { className: 'sessions-queue-preview', attrs: { hidden: '' } });
   const detailActions = node('div', { className: 'sessions-detail-actions' });
   const detailTop = node('div', { className: 'sessions-detail-top' }, [
-    detailHero, detailActions, detailContext, sessionTools, infoPanel, queuePanel, pendingStrip, cardNoticeEl,
+    detailActions, detailContext, sessionTools, infoPanel, queuePanel, pendingStrip, cardNoticeEl,
   ]);
-  const detailView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'detail', hidden: '' } }, [
+  const pluginTabs = {
+    chat: node('button', { text: '对话', attrs: { type: 'button', 'aria-pressed': 'true' } }),
+    plugin: node('button', { text: '插件', attrs: { type: 'button', 'aria-pressed': 'false' } }),
+  };
+  const pluginPager = node('div', { className: 'sessions-plugin-pages', attrs: { role: 'group', 'aria-label': '会话页面', hidden: '' } }, Object.values(pluginTabs));
+  const chatPage = node('div', { className: 'sessions-chat-page' }, [
     detailTop, messageWindow, backBottom, queuePreview, attachmentInput, composerNote, composerRow,
+  ]);
+  const pluginPanel = node('section', { className: 'sessions-plugin-panel', attrs: { 'aria-label': '插件面板', hidden: '' } });
+  const pluginTrack = node('div', { className: 'sessions-plugin-track' }, [chatPage, pluginPanel]);
+  const detailView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'detail', hidden: '' } }, [
+    detailHero, pluginPager, pluginTrack,
   ]);
 
   const archiveBody = node('div', { className: 'sessions-archive-body' });
@@ -802,6 +813,7 @@ export function mount(ctx) {
   const showView = (name, { navId = null } = {}) => {
     syncNavStack(name, navId);
     state.view = name;
+    sessionPlugins?.enter(name === 'detail' ? navId : null);
     if (name !== 'detail') stopDetailPolling();
     // 详情轮询只更新快照不重绘隐藏的列表；回到列表时按当前类型/搜索/项目筛选重建一次，不显示旧状态。
     if (name === 'list' && state.listStale) { state.listStale = false; applyFilters(); }
@@ -832,6 +844,21 @@ export function mount(ctx) {
     showView('list');
     saveContext();
   };
+
+  let sessionPlugins;
+  void import('../src/features/session-plugins/index.mjs').then(({ mountSessionPlugins }) => {
+    sessionPlugins = mountSessionPlugins({
+      node, view: detailView, chat: chatPage, pager: pluginPager, tabs: pluginTabs, panel: pluginPanel,
+      entry: pluginEntry, getClient: () => ctx.client, isActive: () => !host.hidden && state.view === 'detail',
+      onPage: page => {
+        detailBack.setAttribute('aria-label', page === 'plugin' ? '返回对话' : '返回会话列表');
+        fitDetail();
+        if (page === 'chat') regrow();
+      },
+      fetchJson: fetchWithTimeout(),
+    });
+    if (state.view === 'detail') sessionPlugins.enter(state.detailSessionId);
+  }).catch(() => { /* 插件模块不可用时继续使用会话 */ });
 
   // ---- 列表 ----
   // 手指按下未松开时不重建：重建会把按下的按钮换成新节点，click 不触发（决策卡「选这个」点不中）；松开后补渲染。
@@ -2026,7 +2053,7 @@ export function mount(ctx) {
     renderPrompt(state.session);
     saveContext();
   });
-  detailBack.addEventListener('click', goList);
+  detailBack.addEventListener('click', () => { if (!sessionPlugins?.back()) goList(); });
   artifactsBtn.addEventListener('click', () => { ctx.hooks?.openSessionArtifacts?.(state.session?.id); });
 
   // ---- 归档只读与恢复 ----
@@ -2488,7 +2515,12 @@ export function mount(ctx) {
     saveContext();
   });
   window.addEventListener('autoloop:view-popped', event => {
-    if (event.detail?.type === 'sessions') showView('list');
+    if (event.detail?.type !== 'sessions') return;
+    if (state.view === 'detail' && sessionPlugins?.back()) {
+      syncNavStack('detail', state.detailSessionId);
+      return;
+    }
+    showView('list');
   });
   // 点击通知打开对应会话：事件可能早于首轮加载到达，所以加载完成后再取一次待开会话。
   async function openPendingSession() {

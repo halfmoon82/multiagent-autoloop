@@ -17,6 +17,7 @@ import { loadPolicy } from './detour-policy.mjs';
 import { reconcile, syncPrompt, createSyncState } from '../mobile/src/features/device-sync/index.mjs';
 import { classifySessionRequest } from './session-classify.mjs';
 import { SchedulingSessionError } from './scheduling-session.mjs';
+import { SessionPluginError } from './session-plugins.mjs';
 import { DagServiceError, createDagBounded } from './dag-service.mjs';
 import { delegateOpenCard, resolveProjectFromRunCwd, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
@@ -70,6 +71,8 @@ function withImageMeta(artifact, sessionId, task) {
 
 // 路由表：method + 路径模式 + 稳定 key。后续节点按 key 覆盖实现，不改这张表。
 export const MOBILE_WRITE_ROUTES = Object.freeze([
+  { key: 'session-plugins', method: 'GET', pattern: /^\/api\/mobile\/session-plugins$/ },
+  { key: 'session-plugins', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(enabled|discover|panel|call|reconnect)$/ },
   { key: 'card-answer', method: 'POST', pattern: /^\/api\/mobile\/cards\/([^/]+)\/answer$/ },
   { key: 'card-authorize', method: 'POST', pattern: /^\/api\/mobile\/cards\/([^/]+)\/authorize$/ },
   { key: 'card-resolve', method: 'POST', pattern: /^\/api\/mobile\/cards\/([^/]+)\/resolve$/ },
@@ -793,10 +796,66 @@ async function syncRoute(req, res, url, ctx, body) {
   jsonResponse(res, 200, { device, state, conflict, prompt: syncPrompt(state) });
 }
 
+function pluginSummary({ id, name, enabled, hasPanel, description, toolsCount }) {
+  return { id, name, enabled, hasPanel, description, toolsCount };
+}
+
+const PLUGIN_PANEL_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'"><meta name="referrer" content="no-referrer">`;
+const PLUGIN_PANEL_LIFECYCLE = '<script>addEventListener("pagehide",()=>parent.postMessage({method:"ui/panel-unloaded"},"*"),{once:true})</script>';
+
+async function sessionPluginsRoute(req, res, url, route, ctx, body) {
+  const service = ctx.config.sessionPlugins;
+  if (req.method === 'GET') return jsonResponse(res, 200, { plugins: (service?.list() ?? []).map(pluginSummary) });
+  if (!service) fail(503, '会话插件通道不可用');
+  const [, id, action] = url.pathname.match(route.pattern);
+  const plugin = service.list().find(item => item.id === id);
+  if (!plugin) fail(404, '插件不存在');
+  const fields = {
+    enabled: ['enabled'], panel: ['format'], call: ['name', 'arguments'], discover: [], reconnect: [],
+  }[action];
+  if (Object.keys(body).some(key => !fields.includes(key))) fail(400);
+  if (action !== 'enabled' && !plugin.enabled) fail(403, '请先启用插件');
+  if (['panel', 'call'].includes(action) && plugin.hasPanel !== true) fail(403, '插件没有已登记的面板');
+  try {
+    if (action === 'enabled') {
+      if (typeof body.enabled !== 'boolean') fail(400);
+      const updated = await service.setPluginEnabled(id, body.enabled);
+      audit(ctx, req, 'session.plugin.enabled', { pluginId: id, enabled: body.enabled });
+      return jsonResponse(res, 200, { plugin: pluginSummary(updated) });
+    }
+    if (action === 'discover' || action === 'reconnect') {
+      const result = action === 'discover' ? await service.discoverPlugin(id) : await service.reconnectPlugin(id);
+      return jsonResponse(res, 200, { plugin: pluginSummary(result.plugin) });
+    }
+    if (action === 'call') {
+      const args = body.arguments ?? {};
+      if (typeof body.name !== 'string' || typeof args !== 'object' || Array.isArray(args)) fail(400);
+      const result = await service.callTool(id, { name: body.name, arguments: args }, { panelOnly: true });
+      return jsonResponse(res, 200, { result });
+    }
+    if (body.format !== undefined && body.format !== 'frame') fail(400);
+    // 移动网页继承外层 script-src 'self'，由现有一次性同源帧响应独立执行面板脚本。
+    if (body.format === 'frame' && req.headers['sec-fetch-site'] !== 'same-origin') fail(403);
+    const loaded = await service.loadPanel(id);
+    const content = loaded.html.replace(/^\s*<!doctype[^>]*>/i, '');
+    if (body.format === 'frame') {
+      const { frameUrl } = service.createPanelFrameTicket(id, {
+        ...loaded, html: `<!doctype html>${PLUGIN_PANEL_LIFECYCLE}${content}`,
+      });
+      return jsonResponse(res, 200, { frameUrl });
+    }
+    return jsonResponse(res, 200, { html: `<!doctype html>${PLUGIN_PANEL_META}${PLUGIN_PANEL_LIFECYCLE}${content}` });
+  } catch (error) {
+    if (error instanceof SessionPluginError) fail(error.status, SAFE_ERRORS[error.status] || '插件操作失败，请重新连接');
+    throw error;
+  }
+}
+
 // 实际业务处理；由同步 handleMobileWrite 以 fire-and-forget 方式调用，自行捕获全部错误。
 async function executeWrite(route, req, res, url, ctx) {
   try {
     const body = req.method === 'GET' ? {} : await readJson(req, ['session-message', 'session-create'].includes(route.key) ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
+    if (route.key === 'session-plugins') return await sessionPluginsRoute(req, res, url, route, ctx, body);
     if (route.key === 'sync') return await syncRoute(req, res, url, ctx, body);
     if (route.key === 'card-answer' || route.key === 'card-authorize') return await cardWrite(route, req, res, url, ctx, body);
     if (route.key === 'card-resolve') return await cardResolveRoute(req, res, url, route, ctx, body);

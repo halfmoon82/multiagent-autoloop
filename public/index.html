@@ -53,6 +53,7 @@
       <div class="page-heading session-page-heading"><div><p class="eyebrow">SESSIONS</p><h1 id="sessions-title">会话管理</h1><p class="subtle">普通对话、调度协调与 PRD 设计，在同一个项目工作区里各就其位。</p></div><button id="session-new" class="button primary" type="button"><span class="button-icon">＋</span>新建会话</button></div>
       <div class="session-layout panel">
         <aside id="session-sidebar" class="session-sidebar" aria-label="会话列表">
+          <div class="session-sidebar-heading"><strong>会话管理</strong><button id="session-sidebar-toggle" class="text-button" type="button" aria-controls="session-sidebar" aria-expanded="true">⇤ 收起</button></div>
           <div class="session-search"><input id="session-search" type="search" placeholder="搜索会话" aria-label="搜索会话"></div>
           <div class="session-kind-tabs" role="tablist" aria-label="按类型筛选会话">
             <button role="tab" data-kind="normal" aria-selected="false">普通 <span class="kind-count" data-kind-count="normal">0</span></button>
@@ -65,6 +66,9 @@
             <div id="archived-entries" hidden></div>
           </div>
         </aside>
+        <button id="session-sidebar-rail" type="button" aria-controls="session-sidebar" aria-expanded="false" aria-label="展开会话管理栏" hidden>
+          <span aria-hidden="true">⇥</span><span class="session-sidebar-rail-label">会话栏</span><span id="session-sidebar-count" class="count info" hidden></span>
+        </button>
         <section id="session-workspace" aria-label="会话工作区"><div id="session-workspace-body"></div></section>
       </div>
     </section>

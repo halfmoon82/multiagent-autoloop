@@ -12,6 +12,23 @@ import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-pro
 import { initSessionPlugins } from './session-plugins.mjs';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
 const $ = id => document.getElementById(id);
+const sidebar = $('session-sidebar');
+const sidebarToggle = $('session-sidebar-toggle');
+const sidebarRail = $('session-sidebar-rail');
+const sidebarPreference = 'autoloop:session-sidebar-collapsed';
+function setSidebarCollapsed(collapsed, focus = false) {
+  sidebar.closest('.session-layout').classList.toggle('is-sidebar-collapsed', collapsed);
+  sidebar.hidden = collapsed;
+  sidebarRail.hidden = !collapsed;
+  for (const button of [sidebarToggle, sidebarRail]) button.setAttribute('aria-expanded', String(!collapsed));
+  if (focus) {
+    (collapsed ? sidebarRail : sidebarToggle).focus();
+    try { localStorage.setItem(sidebarPreference, String(collapsed)); } catch { /* 存储不可用，保留本页状态 */ }
+  }
+}
+try { setSidebarCollapsed(localStorage.getItem(sidebarPreference) === 'true'); } catch { /* 存储不可用，沿用默认展开 */ }
+sidebarToggle.addEventListener('click', () => setSidebarCollapsed(true, true));
+sidebarRail.addEventListener('click', () => setSidebarCollapsed(false, true));
 // 非键控列表统一走稳定替换：容器内有选区/聚焦输入/指针按下时冻结本轮，
 // 交互结束后下一轮轮询自动补齐（键控列表见下方 replaceKeyedPreserving）
 function replace(id, nodes) { stableReplace(id, nodes); }
@@ -276,6 +293,13 @@ function render() {
 // 会话管理屏（设计基线 screen-design）：左侧类型 tab + 会话条目 + 默认折叠的已归档与历史；
 // 右侧工作区放选中的会话卡（沿用 Codex App 会话布局）或归档只读视图。工作区按 data-ws 键控替换，钉住输入中的卡片。
 function renderSessionsChrome(sessions) {
+  const attention = sessions.filter(session => session.busy || session.pendingPermissions?.length
+    || session.decisions?.some(decision => decision.status === 'pending')
+    || (session.designConfirm && session.designConfirm.status !== 'confirmed')).length;
+  const badge = $('session-sidebar-count');
+  badge.textContent = String(attention);
+  badge.hidden = attention === 0;
+  sidebarRail.setAttribute('aria-label', attention ? `展开会话管理栏，${attention} 个运行中或待确认会话` : '展开会话管理栏');
   const byKind = { normal: [], scheduling: [], design: [] };
   for (const session of sessions) { const kind = session.kind || 'scheduling'; (byKind[kind] ||= []).push(session); }
   for (const [kind, list] of Object.entries(byKind)) {
