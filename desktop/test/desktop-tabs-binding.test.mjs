@@ -4,6 +4,7 @@
 // 权限关闭可恢复提示、官方原图标解析与设计基线 verifier 核验。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import http from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -929,6 +930,33 @@ test('P1 回归：shouldAutoStartElectronMain 兼容 electron .、打包 .app �
     metaUrl: mainUrl,
     cwd: desktopDir,
   }), false);
+});
+
+test('Electron 主模块先完成加载，随后才启动 ready 回调', () => {
+  const mainUrl = new URL('../src/main.mjs', import.meta.url).href;
+  const electronStub = `export const app = {
+    whenReady() {
+      globalThis.waitsForReady = true;
+      return new Promise(() => {});
+    },
+  };`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+    import assert from 'node:assert/strict';
+    import { registerHooks } from 'node:module';
+
+    process.versions.electron = '35.7.5';
+    process.type = 'browser';
+    delete process.env.NOMOTO_DESKTOP_NO_AUTOSTART;
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const stub = ${JSON.stringify(`data:text/javascript,${encodeURIComponent(electronStub)}`)};
+        return nextResolve(specifier === 'electron' ? stub : specifier, context);
+      },
+    });
+    await import(${JSON.stringify(mainUrl)});
+    assert.equal(globalThis.waitsForReady, true);
+  `], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
 });
 
 test('P2 回归：reconnectTab 不依赖测试替身专有属性，真实视图加载失败后重连会重载且健康页保活不重载', async t => {
