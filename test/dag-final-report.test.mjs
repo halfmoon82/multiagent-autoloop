@@ -24,6 +24,7 @@ import {
 } from '../src/dag-runtime.mjs';
 import { nodeDoneEventsFromRoot, terminalReportEventFromRoot } from '../src/node-events.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
+import { reviveNode } from '../src/dag-controller.mjs';
 import { SessionArchive } from '../src/session-archive.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { createConsoleServer } from '../src/server.mjs';
@@ -869,6 +870,35 @@ test('P2b 回归：无显式 sessionId 时优先按 runId/planId 精确归属，
   assert.equal(capturedBody?.authorizationBasis?.sessionId, activeSid, 'POST /api/dag-runs 应记录活跃调度会话 ID');
 });
 
+test('补丁等待手工换打法后取消：终态报告只记复活请求，不虚报合入或复审执行', t => {
+  const { runtimeRoot, project } = makeWorkspace(t);
+  const store = createRunStore({ directory: path.join(runtimeRoot, 'dag-runs') });
+  const root = seedRootRun(store, project, {
+    status: 'running',
+    nodes: [{ id: 'integration-review', title: '整合审阅', integration_review: true }],
+    prs: [],
+    publish: {
+      nodes: {
+        'integration-review': {
+          state: 'waiting',
+          waiting: { patchWait: true, role: 'review', runId: 'ir-1', patches: [], reason: 'P1 findings' },
+        },
+      },
+      approachChanges: [],
+    },
+  });
+  reviveNode(store, root, 'integration-review', 'change-approach');
+  const cancelled = { ...store.getRun(root.runId), status: 'cancelled' };
+  assert.equal(cancelled.publish.nodes['integration-review'].todo.kind, 'revive');
+  assert.deepEqual(cancelled.prs, []);
+  const data = collectFinalReportData({ rootRun: cancelled });
+  const action = data.selfHealActions.find(a => a.nodeId === 'integration-review');
+  assert.equal(action.action, '请求手工复活补丁等待节点并复审');
+  assert.equal(action.result, '已记录复活请求，未记录补丁合入或复审执行结果');
+  const md = renderFinalReportMarkdown(data);
+  assert.doesNotMatch(md, /修复 PR 已合入|节点复活复审|派发返工补丁并手工复审/);
+});
+
 test('整合审阅 P1 回归：终态报告补采 publish.selfHeals 后台自愈、rework-patch 返工补丁 PR 与 patchWait 复审留痕', () => {
   const rootRun = {
     runId: 'dagrun-rework-1',
@@ -916,7 +946,7 @@ test('整合审阅 P1 回归：终态报告补采 publish.selfHeals 后台自愈
   ]);
 
   // 返工补丁 PR 与 patchWait 复审证据进入动作留痕
-  assert.ok(data.selfHealActions.some(a => a.nodeId === 'node-a' && a.action.includes('https://github.com/o/r/pull/12')), '返工补丁 PR 必须进入动作留痕');
+  assert.ok(data.selfHealActions.some(a => a.nodeId === 'node-a' && a.action === '返工补丁 PR https://github.com/o/r/pull/12（受审 SHA ccc333）'), '返工补丁 PR 必须进入动作留痕');
   assert.ok(data.selfHealActions.some(a => a.nodeId === 'integration-review' && a.result.includes('#12@ccc333')), 'patchWait 复审证据必须进入动作留痕');
   assert.ok(!data.selfHealActions.some(a => a.trigger === '等待额度恢复'), '非 patchWait 的普通等待不计入返工留痕');
 

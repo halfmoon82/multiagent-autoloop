@@ -489,15 +489,15 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
         at: rec.at || null,
       });
     }
-    // 整合审阅补丁等待（#903）：复审复活时 waitHistory 记 patchWait 条目，evidence 写明已按受审 SHA 合入的修复 PR。
+    // patchWait 历史也可能只是手工换打法的复活请求；合入结果只引用已有 evidence。
     for (const entry of Array.isArray(pub?.waitHistory) ? pub.waitHistory : []) {
       if (!entry?.patchWait) continue;
       const findings = ['p0', 'p1', 'p2'].map(key => (Number(entry[key]) > 0 ? `${key.toUpperCase()}×${Number(entry[key])}` : null)).filter(Boolean).join('、');
       addAction({
         nodeId,
         trigger: entry.reason || (findings ? `整合审阅发现 ${findings} 触发返工` : '整合审阅发现问题触发返工'),
-        action: `在原根 run 内派发返工补丁并${entry.auto ? '自动' : '手工'}复审`,
-        result: entry.evidence || '修复 PR 已合入，节点复活复审',
+        action: `请求${entry.auto ? '自动' : '手工'}复活补丁等待节点并复审`,
+        result: entry.evidence || '已记录复活请求，未记录补丁合入或复审执行结果',
         at: Number.isFinite(entry.revivedAt) ? new Date(entry.revivedAt).toISOString() : (entry.revivedAt || null),
       });
     }
