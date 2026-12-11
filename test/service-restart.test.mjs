@@ -344,13 +344,26 @@ test('verify never reports success while the old process still answers', async t
   assert.match(result.reason, /超时/);
 });
 
-test('verify rejects a new listener from a different supervision unit or directory', async t => {
-  const { adapter } = darwinAdapter(t, { extra: { fetchImpl: async () => ({ ok: true }) }, handlers: {
+test('verify rejects a new listener that stays under a different supervision unit or directory', async t => {
+  const { adapter } = darwinAdapter(t, { extra: { verifyTimeoutMs: 300, fetchImpl: async () => ({ ok: true }) }, handlers: {
     lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('cwd') ? 'n/elsewhere\n' : '',
   } });
   const result = await adapter.verify('console', { ...identity, pid: 99 });
   assert.equal(result.ok, false);
-  assert.match(result.reason, /不符/);
+  assert.match(result.reason, /超时.*不符/);
+});
+
+test('verify waits out a listener still registering with launchd/lsof (2026-12-10 事故)', async t => {
+  // 重启后第一秒：pid 已换、launchctl 能查到单元，但 lsof 的 cwd 还读不到/仍是旧值；
+  // 旧实现当场返回「不符」，外部重试遂反复重启（约 3 小时）。现在应继续等到一致再判成功。
+  let cwdQueries = 0;
+  const { adapter } = darwinAdapter(t, { extra: { verifyTimeoutMs: 4000, fetchImpl: async () => ({ ok: true }) }, handlers: {
+    lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('cwd') ? (++cwdQueries === 1 ? 'p1\nn/elsewhere\n' : 'p1\nn/app\n') : '',
+  } });
+  const result = await adapter.verify('console', { ...identity, pid: 99 });
+  assert.equal(result.ok, true, result.reason);
+  assert.equal(result.pid, 100);
+  assert.ok(cwdQueries >= 2, '应至少再查一次而不是首次不符就判死');
 });
 
 // —— 集成：宿主所在进程组被整组杀掉（模拟 launchd 停 job）——
