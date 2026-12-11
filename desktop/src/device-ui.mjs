@@ -1,4 +1,5 @@
 import { openSessionFromNotification } from '/src/features/notifications/index.mjs';
+import { applyPushRoute } from '/src/features/push-registration/routing.mjs';
 
 const proxy = 'nomoto://console';
 const virtualOrigin = 'https://nomoto.invalid';
@@ -41,8 +42,12 @@ function routeNotification(payload) {
     });
   }
   if (route?.page === 'node-delivery') {
-    window.AutoloopNav?.selectTab('dag');
-    window.dispatchEvent(new CustomEvent('autoloop:dag-pick', { detail: route }));
+    return applyPushRoute({
+      raw: { consoleOrigin: virtualOrigin, route },
+      win: window,
+      consoles: [{ origin: virtualOrigin }],
+      current: virtualOrigin,
+    });
   }
 }
 

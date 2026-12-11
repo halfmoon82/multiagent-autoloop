@@ -53,9 +53,9 @@ export function mount(ctx) {
     });
     window.addEventListener('autoloop:push-open', event => {
       if (event?.detail?.page !== 'node-delivery') return;
-      pendingPick = { runId: String(event.detail.runId || ''), nodeId: String(event.detail.nodeId || '') };
       window.AutoloopPendingNode = null;
       ctx.hooks?.projectFilter?.selectAll?.();
+      pendingPick = { runId: String(event.detail.runId || ''), nodeId: String(event.detail.nodeId || '') };
       void reload();
     });
     if (window.AutoloopPendingNode) { pendingPick = { ...window.AutoloopPendingNode }; window.AutoloopPendingNode = null; }
