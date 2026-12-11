@@ -8,6 +8,7 @@ import { createConsoleServer } from '../src/server.mjs';
 import { aggregateProjectUsage } from '../src/project-usage.mjs';
 import { resolveChainRules } from '../src/chain-usage.mjs';
 import { attachArchiveUsage, sumRunUsage } from '../src/archive-usage.mjs';
+import { settleTodayHubRuns } from '../src/usage-settlement.mjs';
 import { createDagService } from '../src/dag-service.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createPlanDigest } from '../src/vibe-plan.mjs';
@@ -641,6 +642,194 @@ test('回归：首页并入旧在途轮次不掩盖中间翻页缺口、深处�
   const dagSum = sumUsage(dagDetail.nodeRuns);
   assert.equal(dagSum.tokens, 1000, `共用 hubRun 在 claimed+done 并存时必须保留终态已水合的 1000 Token（且不二次累加 cached 300）：${JSON.stringify(dagSum)}`);
   assert.deepEqual(dagSum.billing, { subscription: 1 });
+});
+
+test('真机规模 P1 回归：PAGE=60 × 12 天 6300 轮首次扫描在昨日终态页即停且稳态零翻页；单日超 maxPages 保留已入账结果并断点续翻到底，跨零点在途轮次不丢账', async t => {
+  process.env.CHAIN_USAGE_TTL_MS = '0';
+  process.env.HUB_STATE_CACHE_MS = '0';
+  const root = mkdtempSync(path.join(tmpdir(), 'settlement-scale-'));
+  t.after(() => {
+    delete process.env.CHAIN_USAGE_TTL_MS;
+    delete process.env.HUB_STATE_CACHE_MS;
+    delete process.env.USAGE_SETTLEMENT_MAX_PAGES;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const project = path.join(root, 'workspace', 'nomoto-live');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: { claude: { name: 'Claude', use: 'claude', model: 'claude-sonnet-4-6' } },
+    rules: [{ name: 'live-dev', cwd: project, to: 'claude', when: { cron: '*/5 * * * *' }, prompt: 'dev' }],
+  }));
+
+  // 12 days × 525 runs/day = 6,300 runs (105 pages at pageSize=60 > DEFAULT_MAX_PAGES=100).
+  // Day 0 (today: 2026-12-12 Asia/Shanghai) has 525 runs (9 pages) × $0.01 = $5.25, 52,500 tokens.
+  let currentNow = new Date('2026-12-12T10:00:00Z'); // 18:00 Asia/Shanghai
+  const baseTodayMs = Date.parse('2026-12-12T08:00:00Z'); // 16:00 Asia/Shanghai
+  const { store: hubStore, handler } = makePagedHub({ pageSize: 60 });
+  let beforeRequests = 0;
+  const countedHandler = (req, res) => {
+    if (req.url.includes('before=')) beforeRequests += 1;
+    return handler(req, res);
+  };
+
+  let nextId = 1;
+  for (let dayOffset = 11; dayOffset >= 0; dayOffset -= 1) {
+    const dayBaseMs = baseTodayMs - dayOffset * 24 * 60 * 60 * 1000;
+    for (let i = 0; i < 525; i += 1) {
+      const ts = new Date(dayBaseMs + i * 1000).toISOString();
+      hubStore.runs.push({
+        id: nextId++,
+        rule: 'live-dev',
+        agent: 'claude',
+        state: 'done',
+        attempts: 1,
+        createdAt: ts,
+        claimedAt: ts,
+        finishedAt: ts,
+        usage: { input: 80, output: 20, cost: 0.01 },
+      });
+    }
+  }
+
+  const hub = await fakeHub(countedHandler);
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'secret-owner',
+    host: '127.0.0.1',
+    root,
+    rulesFile,
+    projectRoots: [path.dirname(project)],
+    usageNow: () => currentNow,
+    timeZone: 'Asia/Shanghai',
+  }, { async list() { return []; }, async listArchived() { return []; }, dispose() {} });
+  const url = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); });
+
+  // Part A: Cold start on 6,300-run (105-page) Hub must stop on the first full yesterday page (~9 before= pages, << 100).
+  const firstState = await fetch(`${url}/api/state`).then(r => r.json());
+  assert.equal(firstState.spending.today.rounds, 525, `首次扫描必须精准结清今日 525 轮而非卡在 0/未上报：${JSON.stringify(firstState.spending.today)}`);
+  assert.ok(Math.abs(firstState.spending.today.cost - 5.25) < 1e-6);
+  assert.equal(firstState.spending.today.tokens, 52500);
+  assert.equal(firstState.spending.today.incomplete, undefined);
+  assert.equal(firstState.spending.today.backfillPending, undefined);
+  assert.ok(beforeRequests <= 12, `今日仅 9 页时首次回扫不得翻穿 100 页，实测 before= 请求数：${beforeRequests}`);
+
+  // Second poll: steady state must do ZERO ?before= requests!
+  beforeRequests = 0;
+  const [secondState, secondProj] = await Promise.all([
+    fetch(`${url}/api/state`).then(r => r.json()),
+    fetch(`${url}/api/project-usage`).then(r => r.json()),
+  ]);
+  // Note: /api/project-usage also triggers chain-usage historical scan, so check /api/state solo for 0 before= requests too.
+  assert.equal(secondState.spending.today.rounds, 525);
+  const liveProj = secondProj.projects.find(p => p.name === 'nomoto-live');
+  assert.ok(Math.abs(liveProj.today.cost - 5.25) < 1e-6);
+  beforeRequests = 0;
+  const thirdState = await fetch(`${url}/api/state`).then(r => r.json());
+  assert.equal(beforeRequests, 0, '已到底的今日稳态轮询 /api/state 必须零 before= 翻页请求');
+  assert.equal(thirdState.spending.today.rounds, 525);
+
+  // Part B: Cross-midnight deep active run rollover (#5700 sits 10 pages behind 2026-12-12 boundary!)
+  // + single-day > maxPages progressive convergence without discarding already-absorbed runs.
+  const deepCarryRun = hubStore.runs.find(r => r.id === 5700);
+  Object.assign(deepCarryRun, { state: 'running', finishedAt: null, usage: null });
+  await fetch(`${url}/api/state`).then(r => r.json());
+
+  // Advance clock to 2026-12-13 Asia/Shanghai! #5700 finishes at 00:05 on 2026-12-13 ($1.00),
+  // AND 300 new runs (5 pages at pageSize=60, $0.01 each = $3.00) finish on 2026-12-13 while USAGE_SETTLEMENT_MAX_PAGES=2!
+  process.env.USAGE_SETTLEMENT_MAX_PAGES = '2';
+  currentNow = new Date('2026-12-13T04:00:00Z'); // 12:00 Asia/Shanghai on 2026-12-13
+  const afterMidnightEarly = '2026-12-12T16:05:00Z'; // 00:05 Asia/Shanghai on 2026-12-13
+  Object.assign(deepCarryRun, { state: 'done', finishedAt: afterMidnightEarly, usage: { input: 800, output: 200, cost: 1.00 } });
+  const nextDayBaseMs = Date.parse('2026-12-13T01:00:00Z');
+  for (let i = 0; i < 300; i += 1) {
+    const ts = new Date(nextDayBaseMs + i * 1000).toISOString();
+    hubStore.runs.push({
+      id: nextId++,
+      rule: 'live-dev',
+      agent: 'claude',
+      state: 'done',
+      attempts: 1,
+      createdAt: ts,
+      claimedAt: ts,
+      finishedAt: ts,
+      usage: { input: 80, output: 20, cost: 0.01 },
+    });
+  }
+
+  // Call 1 on new day with maxPages=2: absorbs front page (60) + 2 backward pages (120) = 180 runs ($1.80) and keeps them (not 0/未上报!), marking backfillPending=true.
+  beforeRequests = 0;
+  const [burstCall1, burstProj1] = await Promise.all([
+    fetch(`${url}/api/state`).then(r => r.json()),
+    fetch(`${url}/api/project-usage`).then(r => r.json()),
+  ]);
+  assert.equal(burstCall1.spending.today.rounds, 180, `超页上限未报错时不得丢弃已吸收的 180 轮：${JSON.stringify(burstCall1.spending.today)}`);
+  assert.ok(Math.abs(burstCall1.spending.today.cost - 1.80) < 1e-6);
+  assert.equal(burstCall1.spending.today.backfillPending, true);
+  const burstLiveProj1 = burstProj1.projects.find(p => p.name === 'nomoto-live');
+  assert.ok(Math.abs(burstLiveProj1.today.cost - 1.80) < 1e-6);
+  assert.equal(burstLiveProj1.today.backfillPending, true);
+
+  // Call 2 resumes from backfillCursor (absorbs remaining 120 new runs); Call 3 hits yesterday boundary in 1 page + probes #5700 in 1 page!
+  const burstCall2 = await fetch(`${url}/api/state`).then(r => r.json());
+  assert.equal(burstCall2.spending.today.rounds, 300);
+  assert.equal(burstCall2.spending.today.backfillPending, true);
+  const [burstCall3, burstProj3] = await Promise.all([
+    fetch(`${url}/api/state`).then(r => r.json()),
+    fetch(`${url}/api/project-usage`).then(r => r.json()),
+  ]);
+  assert.equal(burstCall3.spending.today.rounds, 301, `断点续翻完成后必须包含 300 轮新任务 + 跨零点深处在途完结 #5700：${JSON.stringify(burstCall3.spending.today)}`);
+  assert.ok(Math.abs(burstCall3.spending.today.cost - 4.00) < 1e-6);
+  assert.equal(burstCall3.spending.today.backfillPending, undefined);
+  const burstLiveProj3 = burstProj3.projects.find(p => p.name === 'nomoto-live');
+  assert.ok(Math.abs(burstLiveProj3.today.cost - 4.00) < 1e-6);
+  assert.equal(burstLiveProj3.today.backfillPending, undefined);
+
+  // Part C: Direct settleTodayHubRuns with default maxPages=100 & PAGE=60 × 6,300 SAME-DAY runs (105 pages all today).
+  delete process.env.USAGE_SETTLEMENT_MAX_PAGES;
+  const sameDayRoot = mkdtempSync(path.join(tmpdir(), 'settlement-6300-today-'));
+  t.after(() => rmSync(sameDayRoot, { recursive: true, force: true }));
+  const sameDayHub = makePagedHub({ pageSize: 60 });
+  const sameDayIso = '2026-12-12T04:00:00Z';
+  const sameDayNow = new Date('2026-12-12T10:00:00Z');
+  for (let id = 1; id <= 6300; id += 1) {
+    sameDayHub.store.runs.push({
+      id,
+      rule: 'live-dev',
+      agent: 'claude',
+      state: 'done',
+      attempts: 1,
+      createdAt: sameDayIso,
+      claimedAt: sameDayIso,
+      finishedAt: sameDayIso,
+      usage: { input: 10, output: 5, cost: 0.01 },
+    });
+  }
+  let hubReqs = 0;
+  const hub6300 = await fakeHub((req, res) => { hubReqs += 1; return sameDayHub.handler(req, res); });
+  t.after(async () => { await close(hub6300.server); });
+  const cfg6300 = { hubUrl: hub6300.url, root: sameDayRoot, timeZone: 'Asia/Shanghai' };
+
+  const c1 = await settleTodayHubRuns({ config: cfg6300, now: sameDayNow });
+  assert.equal(c1.incomplete, false, '单日 6300 轮第 1 次触达 100 页上限不得判为故障丢失');
+  assert.equal(c1.backfillPending, true);
+  assert.equal(c1.todayRuns.length, 6060);
+  assert.equal(hubReqs, 101);
+
+  hubReqs = 0;
+  const c2 = await settleTodayHubRuns({ config: cfg6300, now: sameDayNow });
+  assert.equal(c2.incomplete, false);
+  assert.equal(c2.backfillPending, false);
+  assert.equal(c2.todayRuns.length, 6300);
+  assert.equal(hubReqs, 5, '第 2 次必须从 backfillCursor 续翻仅剩 4 页（1 首页 + 4 历史页），不得重扫 100 页');
+
+  hubReqs = 0;
+  const c3 = await settleTodayHubRuns({ config: cfg6300, now: sameDayNow });
+  assert.equal(c3.todayRuns.length, 6300);
+  assert.equal(hubReqs, 1, '到底后稳态仅请求 1 次首页');
 });
 
 test('零前端界面改动守卫：public/ 与 mobile/ 没有任何文件被改动', () => {

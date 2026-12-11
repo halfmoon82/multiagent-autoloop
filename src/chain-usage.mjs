@@ -473,6 +473,7 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
       const entry = view.entry;
       const stateName = cleaned(run.state).toLowerCase();
       const completedState = ['done', 'completed', 'succeeded', 'nothing'].includes(stateName);
+      // 与 Spec §3.2 / isSettledUsageRun 同口径：失败或取消轮次仅在产生实测用量时计入累计，避免与今日对账冲突。
       const eligibleFinished = Boolean(run.finishedAt)
         && (completedState ? Boolean(run.claimedAt || hasMeasuredUsage(projectedUsage)) : (!projected?.usageNoModel && hasMeasuredUsage(projectedUsage)));
       if (eligibleFinished) {

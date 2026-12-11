@@ -72,6 +72,7 @@ export function aggregateProjectUsage({
   historicalProjects = null,
   todayRuns = null,
   todayIncomplete = false,
+  todayBackfillPending = false,
 } = {}) {
   const tz = resolveUsageTimeZone(timeZone);
   const explicitRoots = new Set();
@@ -131,6 +132,9 @@ export function aggregateProjectUsage({
   if (todayIncomplete) {
     for (const bucket of buckets.values()) bucket.today.backfillPending = true;
   } else {
+    if (todayBackfillPending) {
+      for (const bucket of buckets.values()) bucket.today.backfillPending = true;
+    }
     const candidateRuns = dedupeHubRuns(Array.isArray(todayRuns) ? todayRuns : (state?.runs || []));
     for (const run of candidateRuns) {
       if (!isSettledUsageRun(run)) continue;

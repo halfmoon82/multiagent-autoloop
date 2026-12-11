@@ -993,7 +993,11 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
     const noModelAgents = noModelAgentsOf(config);
     const settled = await settleTodayHubRuns({ config, noModelAgents });
-    const spending = summarizeTodaySpending(settled.state, settled.todayRuns, { incomplete: settled.incomplete, noModelAgents });
+    const spending = summarizeTodaySpending(settled.state, settled.todayRuns, {
+      incomplete: settled.incomplete,
+      backfillPending: settled.backfillPending,
+      noModelAgents,
+    });
     return jsonResponse(res, 200, { ...settled.state, ...(spending ? { spending } : {}), runs: settled.frontRuns });
   }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
@@ -1229,6 +1233,7 @@ async function handleApi(config, req, res, url) {
       historicalProjects: usage?.projects,
       todayRuns: settled.todayRuns,
       todayIncomplete: settled.incomplete,
+      todayBackfillPending: settled.backfillPending,
     }));
   }
   if (req.method === 'GET' && url.pathname === '/api/closeouts') return jsonResponse(res, 200, { closeouts: readCloseouts(config.root) });
