@@ -328,7 +328,7 @@ function renderSessionsChrome(sessions) {
   const selected = tabList.find(session => session.id === state.selectedSession) || tabList[0] || null;
   let workspaceNodes;
   if (archive) {
-    workspaceNodes = renderArchivedSessions([archive], state.projects, state.sessionPlatforms, state.resumePlatformChoice);
+    workspaceNodes = renderArchivedSessions([archive], state.projects, state.sessionPlatforms, state.resumePlatformChoice, state.artifactsPanel);
   } else if (selected) {
     const card = renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: state.artifactsPanel, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [] });
     sessionPlugins.attachComposerButton(card, selected);

@@ -412,7 +412,15 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
       const nodeId = String(node.id || '').trim();
       const pub = pubNodes[nodeId] || {};
       const nodePrs = prs.filter(pr => pr && pr.nodeId === nodeId);
-      const pr = nodePrs.find(item => item.state === 'merged') || nodePrs.at(-1) || null;
+      // 主 PR 优先取节点自身已合并 PR（返工补丁 PR 由整合审阅登记，不顶替原交付 PR）；全部已合并 PR 另列 prs。
+      const pr = nodePrs.find(item => item.state === 'merged' && item.kind !== 'rework-patch')
+        || nodePrs.find(item => item.state === 'merged') || nodePrs.at(-1) || null;
+      const mergedPrs = nodePrs.filter(item => item.state === 'merged').map(item => ({
+        prUrl: item.prUrl,
+        kind: String(item.kind || 'dev'),
+        state: item.state,
+        mergeCommit: item.mergeCommit || null,
+      }));
       const devRun = latestOf(nodeId, 'dev');
       const revRun = latestOf(nodeId, 'review');
       const devDetail = devRun?.appliedAdvance?.result?.detail || {};
@@ -437,6 +445,7 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
         prUrl: pr?.prUrl || devDetail.prUrl || null,
         prState: pr?.state || null,
         mergeCommit: pr?.mergeCommit || null,
+        prs: mergedPrs,
         reviewSha,
         reviewStatus,
         tests,
@@ -457,7 +466,7 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
     seenAction.add(key);
     actions.push({ nodeId, trigger, action, result, at: entry.at || null });
   };
-  for (const item of [...(Array.isArray(selfHealActions) ? selfHealActions : []), ...(Array.isArray(rootRun?.publish?.selfHealActions) ? rootRun.publish.selfHealActions : []), ...(Array.isArray(rootRun?.publish?.autoActions) ? rootRun.publish.autoActions : [])]) {
+  for (const item of [...(Array.isArray(selfHealActions) ? selfHealActions : []), ...(Array.isArray(rootRun?.publish?.selfHealActions) ? rootRun.publish.selfHealActions : []), ...(Array.isArray(rootRun?.publish?.autoActions) ? rootRun.publish.autoActions : []), ...(Array.isArray(rootRun?.publish?.selfHeals) ? rootRun.publish.selfHeals : [])]) {
     addAction(item);
   }
   for (const change of Array.isArray(rootRun?.publish?.approachChanges) ? rootRun.publish.approachChanges : []) {
@@ -480,6 +489,28 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
         at: rec.at || null,
       });
     }
+    // 整合审阅补丁等待（#903）：复审复活时 waitHistory 记 patchWait 条目，evidence 写明已按受审 SHA 合入的修复 PR。
+    for (const entry of Array.isArray(pub?.waitHistory) ? pub.waitHistory : []) {
+      if (!entry?.patchWait) continue;
+      const findings = ['p0', 'p1', 'p2'].map(key => (Number(entry[key]) > 0 ? `${key.toUpperCase()}×${Number(entry[key])}` : null)).filter(Boolean).join('、');
+      addAction({
+        nodeId,
+        trigger: entry.reason || (findings ? `整合审阅发现 ${findings} 触发返工` : '整合审阅发现问题触发返工'),
+        action: `在原根 run 内派发返工补丁并${entry.auto ? '自动' : '手工'}复审`,
+        result: entry.evidence || '修复 PR 已合入，节点复活复审',
+        at: Number.isFinite(entry.revivedAt) ? new Date(entry.revivedAt).toISOString() : (entry.revivedAt || null),
+      });
+    }
+  }
+  for (const pr of prs) {
+    if (pr?.kind !== 'rework-patch') continue;
+    addAction({
+      nodeId: pr.nodeId || pr.targetNodeId,
+      trigger: '整合审阅发现问题，登记返工补丁 PR',
+      action: `返工补丁 PR ${pr.prUrl}${pr.reviewedHeadSha ? `（受审 SHA ${String(pr.reviewedHeadSha).slice(0, 12)}）` : ''}`,
+      result: pr.state === 'merged' ? `已合入${pr.mergeCommit ? `（${pr.mergeCommit}）` : ''}` : `当前状态：${pr.state || '未知'}`,
+      at: pr.mergedAt || pr.updatedAt || null,
+    });
   }
   for (const run of childRuns) {
     if (!run?.revivedFrom) continue;
@@ -541,7 +572,9 @@ export function renderFinalReportMarkdown(data, { reportPath = null, reportSha25
   ];
   if (data.nodes.length) {
     for (const node of data.nodes) {
-      const prText = node.prUrl ? `${node.prUrl}${node.prState ? `（${node.prState}）` : ''}` : '无 PR';
+      const prText = Array.isArray(node.prs) && node.prs.length > 1
+        ? node.prs.map(item => `${item.prUrl}（${item.kind} · ${item.state}）`).join('、')
+        : node.prUrl ? `${node.prUrl}${node.prState ? `（${node.prState}）` : ''}` : '无 PR';
       const revText = `${node.reviewStatus}${node.reviewSha ? ` @ \`${node.reviewSha}\`` : ''}`;
       lines.push(`- **\`${node.nodeId}\`**（${node.title}）· 状态：\`${node.state}\` · PR：${prText} · 审阅：${revText} · 验证：${node.tests}`);
     }

@@ -271,6 +271,7 @@
   width: 2.75rem; min-height: 2.75rem; margin: 0; padding: 0.55rem; border: 0; background: transparent; color: var(--ink);
 }
 .sessions-artifacts-btn { width: auto; font-size: 0.72rem; }
+.sessions-archive-artifacts[hidden] { display: none; }
 .sessions-context-bar { padding: 0.55rem 0.7rem; border: 1px solid var(--line); border-radius: 0.75rem; background: #fff; color: var(--secondary); font-size: 0.7rem; }
 .sessions-tools { display: flex; gap: 0.45rem; margin: 0.55rem 0; }
 .sessions-tools > * { padding: 0.35rem 0.65rem; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--secondary); font-size: 0.66rem; }

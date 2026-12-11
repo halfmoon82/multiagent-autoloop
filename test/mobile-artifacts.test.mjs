@@ -899,3 +899,43 @@ test('mount md 超封顶给明确提示与下载备选；加载失败就地重�
   assert.match(textNode.textContent, /重试成功正文/, '重试成功后就地渲染正文');
   assert.equal(buttonsNamed(root, '重试').length, 0, '重试成功后撤掉失败提示');
 });
+
+test('整合审阅 P1 回归：全局产物聚合包含已关闭归档会话的显式登记产物（终态报告），不扫共享目录', async t => {
+  const { SessionArchive } = await import('../src/session-archive.mjs');
+  const { SchedulingSessionManager } = await import('../src/scheduling-session.mjs');
+  const { registerSessionArtifact } = await import('../src/artifacts.mjs');
+  const { rmSync } = await import('node:fs');
+  const base = mkdtempSync(path.join(tmpdir(), 'mobile-archived-artifacts-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const runtimeRoot = path.join(base, 'runtime');
+  const project = path.join(base, 'project');
+  mkdirSync(path.join(project, 'docs'), { recursive: true });
+  writeFileSync(path.join(project, 'docs', 'dag-final-report.md'), '# 终态报告\n');
+  writeFileSync(path.join(project, 'docs', 'unrelated.md'), '# 共享目录里的其他文件\n');
+
+  const closedId = '99999999-9999-4999-8999-999999999999';
+  const archive = new SessionArchive(runtimeRoot);
+  await archive.save({
+    id: closedId, kind: 'scheduling', project, prompt: '已关闭调度会话\n细节',
+    messages: [{ role: 'user', text: '旧任务', at: '2026-12-11T04:00:00.000Z' }],
+    createdAt: '2026-12-11T04:00:00.000Z', updatedAt: '2026-12-11T04:05:00.000Z',
+    closedAt: '2026-12-11T04:05:00.000Z', endStatus: 'closed',
+  });
+  registerSessionArtifact({ root: runtimeRoot, sessionId: closedId, cwd: project, path: 'docs/dag-final-report.md', source: 'dag-final-report', runId: 'dagrun-x' });
+  const manager = new SchedulingSessionManager({ cwd: project, archiveRoot: runtimeRoot, hubScheduling: false, reviewDispatch: false, optChain: false });
+
+  const ctx = { config: { schedulingSessions: manager }, device: { id: 'dev' } };
+  const req = { method: 'GET', headers: { origin: 'https://auto.example', host: 'auto.example', 'x-console-request': '1', 'x-device-token': 'dev' } };
+  const res = {
+    status: null, body: null,
+    writeHead(status, headers) { this.status = status; this.headers = headers; },
+    end(body) { this.body = body; },
+  };
+  assert.equal(handleMobileWrite(req, res, new URL('https://auto.example/api/mobile/artifacts'), ctx), true);
+  for (let i = 0; i < 50 && res.body === null; i += 1) await new Promise(r => setTimeout(r, 5));
+  assert.equal(res.status, 200);
+  const files = JSON.parse(String(res.body)).files;
+  assert.deepEqual(files.map(f => [f.sessionId, f.path]), [[closedId, 'docs/dag-final-report.md']], '只列归档会话显式登记产物，不混入共享目录文件');
+  assert.equal(files[0].task, '已关闭调度会话');
+  assert.equal(files[0].archived, true);
+});

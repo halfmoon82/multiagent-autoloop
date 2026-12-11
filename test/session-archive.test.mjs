@@ -346,7 +346,7 @@ test('web resume: app.mjs 把下拉改选记进 state，重建时传回，继续
   const { readFile } = await import('node:fs/promises');
   const source = await readFile(new URL('../public/app.mjs', import.meta.url), 'utf8');
   assert.match(source, /resumePlatformChoice\s*:\s*\{\}/, 'state 里有每个存档的平台选择');
-  assert.match(source, /renderArchivedSessions\(\[archive\], state\.projects, state\.sessionPlatforms, state\.resumePlatformChoice\)/);
+  assert.match(source, /renderArchivedSessions\(\[archive\], state\.projects, state\.sessionPlatforms, state\.resumePlatformChoice, state\.artifactsPanel\)/);
   assert.match(source, /dataset\.resumePlatform[\s\S]{0,300}state\.resumePlatformChoice\[[^\]]+\]\s*=/, 'change 事件写回 state');
   assert.match(source, /const platform = state\.resumePlatformChoice\[id\] \|\| undefined/, '继续调度只认 state 里的选择');
 });
