@@ -17,6 +17,7 @@ import {
   sweepDagSelfHeal,
 } from '../src/dag-stall.mjs';
 import { fakeAcp } from './fake-acp.mjs';
+import { mkNode, setup } from './dag-fakes.mjs';
 
 function initGitRepo(dir) {
   mkdirSync(dir, { recursive: true });
@@ -475,4 +476,169 @@ test('关闭会话下动作轮 done 后强制核查 ok:false：自动换打法�
   assert.ok(parkedNode.waiting?.anchor, '未恢复时必须写入合法 waiting.anchor');
   assert.ok(parkedNode.waiting?.dueAt && Number.isFinite(parkedNode.waiting?.dueAtMs), '必须写入明确时间边界 dueAt');
   assert.match(String(parkedNode.waiting?.reason || ''), /quota/);
+});
+
+test('Pass 2 守卫：跳过 gated 与 attempts-exhausted 节点（3 轮 0 次误触发 change-approach），blocked 节点复用控制器 blockedEvidence 校验', async t => {
+  // 1. 复现审阅 P1：节点连续失败满预算进入 gated 后，Pass 2 在连续 3 轮巡检中均不得将其设为 change-approach
+  const s = setup([mkNode('a')]);
+  t.after(() => rmSync(s.directory, { recursive: true, force: true }));
+  for (let i = 0; i < 6; i++) {
+    await s.ctl.tick();
+    s.claimAll();
+    const cur = s.runOf('a');
+    s.hub.set(cur.hub.hubRunId, { status: 'failed' });
+    await s.ctl.tick();
+  }
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'gated');
+  assert.equal(s.runOf('a').generation, 2);
+  assert.equal(s.runOf('a').attempt, 3);
+
+  let changeApproachCycles = 0;
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const res = await sweepDagSelfHeal({
+      store: s.store,
+      directory: s.directory,
+      readHubEvent: async eventNo => ({
+        runs: [{ run: 900 + Number(eventNo), state: 'failed', error: 'worker failed without advance', events: [] }],
+      }),
+    });
+    const snapNode = s.store.getRun(s.root.runId).publish?.nodes?.a;
+    if (snapNode?.todo?.reason === 'change-approach' || res.freshRevives.some(item => item.reason === 'change-approach')) {
+      changeApproachCycles++;
+    }
+    // 即使控制器接着 tick，也不得因 Pass 2 误写待办而派生第 3/4/5 代
+    await s.ctl.tick();
+    const latest = s.runOf('a');
+    if (latest.status !== 'cancelled') {
+      for (let k = 0; k < 3 && s.ctl.snapshot().nodes.a.state !== 'gated'; k++) {
+        s.claimAll();
+        s.hub.set(s.runOf('a').hub.hubRunId, { status: 'failed' });
+        await s.ctl.tick();
+      }
+    }
+  }
+  assert.equal(changeApproachCycles, 0, 'gated 节点在 3 轮 Pass 2 巡检中 change-approach 触发次数必须为 0');
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'gated');
+  assert.equal(s.runOf('a').generation, 2);
+
+  // 2. attempts-exhausted（attempt 满 3 次）节点：Pass 2 跳过，交由控制器既有换打法/升级 gate 阶梯处理
+  const sExhausted = setup([mkNode('ex')]);
+  t.after(() => rmSync(sExhausted.directory, { recursive: true, force: true }));
+  for (let i = 0; i < 2; i++) {
+    await sExhausted.ctl.tick();
+    sExhausted.claimAll();
+    sExhausted.receipt('ex', 'dev', 'failed');
+    await sExhausted.ctl.tick();
+  }
+  sExhausted.claimAll();
+  await sExhausted.blockNow('ex', 'dev');
+  await sExhausted.ctl.tick();
+  assert.equal(sExhausted.ctl.snapshot().nodes.ex.state, 'blocked');
+  assert.equal(sExhausted.runOf('ex').attempt, 3);
+
+  const resExhausted = await sweepDagSelfHeal({
+    store: sExhausted.store,
+    directory: sExhausted.directory,
+    blockedEvidence: async () => ({ blocked: false, detail: '证据已消失但尝试次数已满' }),
+    readHubEvent: async () => ({ runs: [{ run: 999, state: 'failed', events: [] }] }),
+  });
+  assert.equal(resExhausted.freshRevives.length, 0, '尝试满 3 次的节点在 Pass 2 必须跳过');
+  assert.equal(sExhausted.store.getRun(sExhausted.root.runId).publish.nodes.ex.todo ?? null, null);
+
+  // 3. blocked 节点复用控制器 blockedEvidence 校验，且恢复使用 blocked-resolved（不误升档 change-approach，后续 tick 不触发 RUN_CANCELLED）
+  let evidence = { blocked: true, detail: 'Hub 阻塞证据仍在' };
+  const sBlocked = setup([mkNode('b')], { blockedEvidence: async () => evidence });
+  t.after(() => rmSync(sBlocked.directory, { recursive: true, force: true }));
+  await sBlocked.ctl.tick();
+  sBlocked.claimAll();
+  await sBlocked.blockNow('b', 'dev');
+  await sBlocked.ctl.tick();
+  assert.equal(sBlocked.ctl.snapshot().nodes.b.state, 'blocked');
+
+  const stillBlocked = await sweepDagSelfHeal({
+    store: sBlocked.store,
+    directory: sBlocked.directory,
+    blockedEvidence: async () => evidence,
+    readHubEvent: async () => ({ runs: [{ run: 910, state: 'failed', error: 'worker failed', events: [] }] }),
+  });
+  assert.equal(stillBlocked.freshRevives.length, 0, 'blockedEvidence 判定仍阻塞时不得在 Pass 2 偷跑复活');
+  assert.equal(sBlocked.store.getRun(sBlocked.root.runId).publish.nodes.b.todo ?? null, null);
+
+  // 产物缺失等控制器后置阻塞（latestChild 已 done）也不得被 Pass 2 误复活
+  const sArtifact = setup([mkNode('art')]);
+  t.after(() => rmSync(sArtifact.directory, { recursive: true, force: true }));
+  await sArtifact.ctl.tick();
+  sArtifact.claimAll();
+  sArtifact.receipt('art', 'dev', 'done');
+  sArtifact.store.updateRun(sArtifact.root.runId, {
+    publish: {
+      nodes: {
+        art: { state: 'blocked', blockedRole: 'dev', blockedReason: 'artifact-missing', slot: null, todo: null },
+      },
+    },
+  });
+  const resArtifact = await sweepDagSelfHeal({
+    store: sArtifact.store,
+    directory: sArtifact.directory,
+    readHubEvent: async () => ({ runs: [{ run: 911, state: 'failed', events: [] }] }),
+  });
+  assert.equal(resArtifact.freshRevives.length, 0, '后置产物缺失阻塞节点不得被 Pass 2 自动复活');
+
+  // 阻塞证据消失后：Pass 2 以 blocked-resolved 恢复（而非因槽位已释放误用 change-approach），且控制器 tick 正常派生 attempt 2
+  evidence = { blocked: false, detail: 'Hub run 910 已终态，自动复活' };
+  const resolvedRes = await sweepDagSelfHeal({
+    store: sBlocked.store,
+    directory: sBlocked.directory,
+    blockedEvidence: async () => evidence,
+    readHubEvent: async () => ({ runs: [{ run: 910, state: 'failed', error: 'worker failed', events: [] }] }),
+  });
+  assert.equal(resolvedRes.freshRevives.length, 1);
+  assert.equal(resolvedRes.freshRevives[0].reason, 'blocked-resolved');
+  assert.equal(sBlocked.store.getRun(sBlocked.root.runId).publish.nodes.b.todo?.reason, 'blocked-resolved');
+  await sBlocked.ctl.tick();
+  assert.equal(sBlocked.runOf('b').generation, 1);
+  assert.equal(sBlocked.runOf('b').attempt, 2);
+  assert.equal(sBlocked.runOf('b').attemptReason, 'blocked-resolved');
+
+  // claimed 态死续接取消后，控制器 tick 同样能顺畅派生 attempt 2（不抛 RUN_CANCELLED）
+  const sClaimed = setup([mkNode('c')]);
+  t.after(() => rmSync(sClaimed.directory, { recursive: true, force: true }));
+  await sClaimed.ctl.tick();
+  sClaimed.claimAll();
+  const resClaimed = await sweepDagSelfHeal({
+    store: sClaimed.store,
+    directory: sClaimed.directory,
+    readHubEvent: async () => ({
+      runs: [{ run: 912, state: 'failed', resume: 'dead-resume-c', error: 'resume or receipt repair requires a completed matching worker request', events: [] }],
+    }),
+  });
+  assert.equal(resClaimed.freshRevives.length, 1);
+  assert.equal(resClaimed.freshRevives[0].reason, 'blocked-resolved');
+  await sClaimed.ctl.tick();
+  assert.equal(sClaimed.ctl.snapshot().nodes.c.lastError, null);
+  assert.equal(sClaimed.runOf('c').generation, 1);
+  assert.equal(sClaimed.runOf('c').attempt, 2);
+
+  // 默认未显式传入 blockedEvidence 时，自动复用 createBlockedEvidence（Hub run 仍在 claimed 维持阻塞，终态才复活）
+  const sDefaultBlocked = setup([mkNode('d')]);
+  t.after(() => rmSync(sDefaultBlocked.directory, { recursive: true, force: true }));
+  await sDefaultBlocked.ctl.tick();
+  sDefaultBlocked.claimAll();
+  await sDefaultBlocked.blockNow('d', 'dev');
+  await sDefaultBlocked.ctl.tick();
+  let hubRunState = 'claimed';
+  const resStillClaimed = await sweepDagSelfHeal({
+    store: sDefaultBlocked.store,
+    directory: sDefaultBlocked.directory,
+    readHubEvent: async () => ({ runs: [{ run: 913, state: hubRunState, events: [] }] }),
+  });
+  assert.equal(resStillClaimed.freshRevives.length, 0, '默认 createBlockedEvidence 在 Hub run 仍 claimed 时必须维持阻塞');
+  hubRunState = 'done';
+  const resHubDone = await sweepDagSelfHeal({
+    store: sDefaultBlocked.store,
+    directory: sDefaultBlocked.directory,
+    readHubEvent: async () => ({ runs: [{ run: 913, state: hubRunState, events: [] }] }),
+  });
+  assert.equal(resHubDone.freshRevives.length, 1, '默认 createBlockedEvidence 在 Hub run 终态后以 blocked-resolved 复活');
+  assert.equal(resHubDone.freshRevives[0].reason, 'blocked-resolved');
 });

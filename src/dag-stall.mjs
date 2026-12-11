@@ -7,8 +7,9 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { hubRequest } from './hub.mjs';
-import { createRunStore, isTerminal, ROOT_NODE, belongsToRoot, rootIdentity } from './dag-run.mjs';
+import { createRunStore, isTerminal, ROOT_NODE, MAX_ATTEMPTS, belongsToRoot, effectiveAttempt, rootIdentity } from './dag-run.mjs';
 import { reviveNode } from './dag-controller.mjs';
+import { createBlockedEvidence } from './dag-runtime.mjs';
 
 export const STALL_THRESHOLD_MS = 10 * 60 * 1000;
 export const CLAIMED_STALL_THRESHOLD_MS = 30 * 60 * 1000; // claimed 是 worker 在跑，正常长任务可能超 10 分钟，阈值放宽到 30 分钟
@@ -416,7 +417,8 @@ export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.
 // 周期巡检器：同 chain-closeout 模式，显式 start 才轮询，句柄 unref，单轮不重叠。
 export function createDagStallSweeper({ config, directory = path.join(config.root, 'dag-runs'), intervalMs = 5 * 60 * 1000,
   thresholdMs = STALL_THRESHOLD_MS, hub = hubRequest, log = console.log, setTimer = setInterval, clearTimer = clearInterval,
-  sent = null, workerActivity = undefined, selfHeal = true, inspectDelivery = inspectNodeDelivery, revive = null } = {}) {
+  sent = null, workerActivity = undefined, selfHeal = true, inspectDelivery = inspectNodeDelivery, revive = null,
+  blockedEvidence = null } = {}) {
   // worker 存活证据（本机中台才看得到）：默认读 <运行目录>/worker/runs/<轮次号>-*/ 的最新文件时间。
   const workerProbe = workerActivity === undefined ? createWorkerActivityProbe({ home: config.root }) : workerActivity;
   const store = createRunStore({ directory });
@@ -445,6 +447,7 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
             readHubState,
             inspectDelivery,
             revive,
+            blockedEvidence,
             log,
           });
         } catch (error) { log(`[dag-self-heal] 后台自愈巡检异常：${error.message}`); }
@@ -465,6 +468,7 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
 const SELF_HEAL_HISTORY_LIMIT = 50;
 const SELF_HEAL_HANDLED_LIMIT = 1000;
 const SELF_HEAL_WAIT_MS = 30 * 60 * 1000;
+const NON_HUB_BLOCKED_REASONS = new Set(['verify-changed-slot', 'artifact-missing', 'review-changed-slot']);
 
 export function selfHealStateFile(directory) {
   return path.join(path.dirname(directory), `${path.basename(directory)}-self-heal.json`);
@@ -709,6 +713,7 @@ export async function sweepDagSelfHeal({
   readHubState = null,
   inspectDelivery = inspectNodeDelivery,
   revive = null,
+  blockedEvidence = null,
   actionOutcomes = null,
   now = Date.now(),
   log = () => {},
@@ -846,50 +851,107 @@ export async function sweepDagSelfHeal({
     }
   }
 
-  // Pass 2：续接被拒 / 终态缺回执的零模型核对（已交付补回执、未开始开新会话、半截改动发最小资料短轮）
-  if (typeof readHubEvent === 'function') {
+  // Pass 2：续接被拒 / 终态缺回执的零模型核对（跳过 gated 与满次尝试节点；blocked 复用控制器阻塞证据复查）
+  const hubEventCache = new Map();
+  const loadHubEvent = typeof readHubEvent === 'function'
+    ? async eventNo => {
+      const key = String(eventNo);
+      if (hubEventCache.has(key)) return hubEventCache.get(key);
+      const out = await readHubEvent(eventNo);
+      hubEventCache.set(key, out);
+      return out;
+    }
+    : null;
+  const checkBlockedEvidence = typeof blockedEvidence === 'function'
+    ? blockedEvidence
+    : (loadHubEvent || typeof readHubState === 'function')
+      ? createBlockedEvidence({
+        config: {},
+        request: async (_cfg, url) => {
+          if (url === '/v1/state') {
+            if (typeof readHubState !== 'function') throw new Error('缺少 readHubState');
+            return readHubState();
+          }
+          if (typeof url === 'string' && url.startsWith('/v1/events/')) {
+            if (!loadHubEvent) throw new Error('缺少 readHubEvent');
+            const rawId = decodeURIComponent(url.slice('/v1/events/'.length));
+            const id = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
+            const out = await loadHubEvent(id);
+            return {
+              ...(out || {}),
+              runs: Array.isArray(out?.runs)
+                ? out.runs.map(r => r && typeof r === 'object'
+                  ? { ...r, state: r.state === 'error' ? 'failed' : r.state === 'canceled' ? 'cancelled' : r.state }
+                  : r)
+                : [],
+            };
+          }
+          throw new Error(`不支持的阻塞探测路径：${url}`);
+        },
+      })
+      : null;
+
+  if (loadHubEvent || checkBlockedEvidence) {
     const currentRuns = effectiveStore ? effectiveStore.listRuns() : allRuns;
     for (const rootRun of activeRoots) {
       const freshRoot = effectiveStore ? effectiveStore.getRun(rootRun.runId) : rootRun;
       if (!freshRoot || isTerminal(freshRoot.status) || freshRoot.publish?.cancelRequested) continue;
       for (const [nodeId, node] of Object.entries(freshRoot.publish?.nodes || {})) {
-        if (!node || node.state === 'accepted' || node.todo) continue;
-        const role = node.state === 'review' ? 'review' : (node.blockedRole || node.gatedRole || 'dev');
+        if (!node || !['dev', 'review', 'blocked'].includes(node.state) || node.todo || node.verifying) continue;
+        const isBlocked = node.state === 'blocked';
+        if (isBlocked && NON_HUB_BLOCKED_REASONS.has(node.blockedReason)) continue;
+        const role = node.state === 'review' ? 'review' : (isBlocked ? (node.blockedRole || 'dev') : 'dev');
         const latestChild = currentRuns
           .filter(r => belongsToRoot(r, freshRoot, currentRuns) && r.nodeId === nodeId && r.role === role)
           .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0];
-        if (!latestChild?.hub?.hubRunId) continue;
-        if (latestChild.status === 'done' && !['blocked', 'gated'].includes(node.state)) continue;
+        if (!latestChild) continue;
+        if (latestChild.cancelReason === 'attempts-exhausted' || effectiveAttempt(currentRuns, latestChild) >= MAX_ATTEMPTS) continue;
+        if (!isBlocked && latestChild.status !== 'claimed') continue;
+        if (isBlocked && !['blocked_unknown', 'claimed', 'queued'].includes(latestChild.status)) continue;
 
-        let hubOut;
-        try { hubOut = await readHubEvent(latestChild.hub.hubRunId); }
-        catch { continue; }
-        const hubRun = [...(hubOut?.runs || [])].sort((a, b) => (b.run || 0) - (a.run || 0))[0];
-        if (!hubRun) continue;
-        const hasAdvanceEvent = (hubRun.events || []).some(e => /\.advance$/.test(e?.type || ''));
-        const hubFailed = ['failed', 'error', 'cancelled', 'canceled'].includes(hubRun.state);
-        const hubDoneWithoutReceipt = ['done', 'nothing'].includes(hubRun.state) && !hasAdvanceEvent && latestChild.status === 'claimed';
-        if (!hubFailed && !hubDoneWithoutReceipt) continue;
+        let evidenceDetail = '';
+        if (isBlocked) {
+          if (!checkBlockedEvidence) continue;
+          let decision;
+          try { decision = await checkBlockedEvidence({ root: freshRoot, nodeId, run: latestChild, node }); }
+          catch { continue; }
+          const stillBlocked = typeof decision === 'boolean' ? decision : decision?.blocked;
+          if (stillBlocked !== false) continue;
+          evidenceDetail = typeof decision === 'object' && decision ? String(decision.detail ?? decision.evidence ?? '').trim() : '';
+        }
 
-        const runHandleKey = `${latestChild.runId}:${hubRun.run ?? 0}:${hubRun.state}`;
+        let hubOut = null;
+        if (latestChild.hub?.hubRunId && loadHubEvent) {
+          try { hubOut = await loadHubEvent(latestChild.hub.hubRunId); }
+          catch { if (!isBlocked) continue; }
+        } else if (!isBlocked) {
+          continue;
+        }
+        const hubRun = [...(hubOut?.runs || [])].sort((a, b) => (b.run || 0) - (a.run || 0))[0] || null;
+        const hasAdvanceEvent = Boolean(hubRun && (hubRun.events || []).some(e => /\.advance$/.test(e?.type || '')));
+        const hubFailed = Boolean(hubRun && ['failed', 'error', 'cancelled', 'canceled'].includes(hubRun.state));
+        const hubDoneWithoutReceipt = Boolean(hubRun && ['done', 'nothing'].includes(hubRun.state) && !hasAdvanceEvent && latestChild.status === 'claimed');
+        if (!isBlocked && !hubFailed && !hubDoneWithoutReceipt) continue;
+
+        const runHandleKey = `${latestChild.runId}:${hubRun ? `${hubRun.run ?? 0}:${hubRun.state}` : 'blocked-resolved'}`;
         if (state.handledRuns.includes(runHandleKey)) continue;
         state.handledRuns.push(runHandleKey);
 
-        const errMsg = redactError(hubRun.error || hubRun.summary || (hubDoneWithoutReceipt ? 'worker 终态缺少 advance 回执' : 'worker 执行失败'));
+        const errMsg = redactError(hubRun?.error || hubRun?.summary || evidenceDetail || (hubDoneWithoutReceipt ? 'worker 终态缺少 advance 回执' : 'worker 执行失败'));
         const isResumeRejected = /requires a completed matching worker request|resume session is unavailable|resume is only supported/.test(errMsg);
         const incidentKey = `${freshRoot.runId}:${nodeId}`;
         const prevIncident = state.incidents[incidentKey] || {};
         const initialFailure = prevIncident.initialFailure || latestChild.hub?.initialFailure || {
           reason: redactError(node.lastError || node.gateReason || (isResumeRejected ? '首轮未留下可续接完成档案' : errMsg)),
           runId: latestChild.runId,
-          hubRun: hubRun.run ?? null,
+          hubRun: hubRun?.run ?? null,
           at: new Date(now).toISOString(),
         };
         const recoveryFailure = isResumeRejected || prevIncident.initialFailure
           ? { action: isResumeRejected ? 'worker-resume' : 'hub-turn', ok: false, reason: errMsg, at: new Date(now).toISOString() }
           : null;
         state.incidents[incidentKey] = { initialFailure, recoveryFailure, updatedAt: new Date(now).toISOString() };
-        if (hubRun.resume && isResumeRejected) {
+        if (hubRun?.resume && isResumeRejected) {
           state.deadResumeIds.push(String(hubRun.resume));
           invalidateDeadContinuation(home, String(hubRun.resume), { initialFailure, recoveryFailure });
         }
@@ -931,7 +993,7 @@ export async function sweepDagSelfHeal({
           };
           await post(advanceEvent);
           if (effectiveStore) effectiveStore.advance(latestChild.runId, receiptPayload);
-          if (node.state === 'blocked') await runRevive(freshRoot, nodeId, 'blocked-resolved', 'self-heal: 已核对既有交付并补齐回执');
+          if (isBlocked) await runRevive(freshRoot, nodeId, 'blocked-resolved', 'self-heal: 已核对既有交付并补齐回执');
           summary.receiptsSynthesized.push({ runId: freshRoot.runId, nodeId, childRunId: latestChild.runId, commit: delivery.commit, prUrl: delivery.prUrl });
           appendRootSelfHeal(effectiveStore, freshRoot, {
             at: new Date(now).toISOString(),
@@ -945,10 +1007,30 @@ export async function sweepDagSelfHeal({
           });
         } else if (delivery.status === 'unstarted') {
           if (effectiveStore && latestChild.status === 'claimed') {
-            try { effectiveStore.cancel(latestChild.runId, { reason: 'self-heal-unstarted-or-resume-rejected' }); } catch { /* ignore */ }
+            try { effectiveStore.cancel(latestChild.runId, { reason: 'attempts-exhausted' }); } catch { /* ignore */ }
           }
-          const reviveReason = delivery.worktreeGone || node.state === 'gated' ? 'change-approach' : 'blocked-resolved';
-          const revived = await runRevive(freshRoot, nodeId, reviveReason, `self-heal: 确认未开始或槽位已回收（${errMsg}），零模型改开新会话`, { fromTerminalClaimed: true });
+          const reviveReason = 'blocked-resolved';
+          const reviveEvidence = isBlocked && evidenceDetail
+            ? `self-heal: ${evidenceDetail}`
+            : `self-heal: 确认未开始或槽位已回收（${errMsg}），零模型改开新会话`;
+          let revived = { ok: false };
+          if (isBlocked || typeof revive === 'function') {
+            revived = await runRevive(freshRoot, nodeId, reviveReason, reviveEvidence, { fromTerminalClaimed: !isBlocked });
+          } else if (effectiveStore) {
+            const latestRoot = effectiveStore.getRun(freshRoot.runId);
+            const nodes = structuredClone(latestRoot.publish?.nodes || {});
+            const curNode = nodes[nodeId];
+            if (curNode) {
+              nodes[nodeId] = {
+                ...curNode,
+                todo: role === 'review'
+                  ? { kind: 'review' }
+                  : { kind: 'retry', reason: reviveReason, newSlot: false, role: 'dev' },
+              };
+              effectiveStore.updateRun(latestRoot.runId, { publish: { nodes } });
+              revived = { ok: true };
+            }
+          }
           if (revived.ok) {
             summary.freshRevives.push({ runId: freshRoot.runId, nodeId, reason: reviveReason });
             appendRootSelfHeal(effectiveStore, freshRoot, {
