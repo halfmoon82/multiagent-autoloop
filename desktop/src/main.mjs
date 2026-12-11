@@ -151,12 +151,38 @@ export function deriveNodeEventsFromDagRuns(dagRuns) {
   return events;
 }
 
-// 将单台控制台的 state + sessions + dagRuns 转换为 5 类多行长文通知描述符（与 Spec §2.2 / §2.5 一致）。
-export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, sessions = [], dagRuns = null } = {}) {
+// 将单台控制台的 state + sessions + dagRuns + sourceAudits 转换为 5 类多行长文通知描述符（与 Spec §2.2 / §2.5 一致）。
+export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, sessions = [], dagRuns = null, sourceAudits = null } = {}) {
   const consoleName = cleanOneLine(consoleInfo?.name || '本机控制台', 60);
   const origin = stripTrailingSlashes(String(consoleInfo?.origin || ''));
   const cards = Array.isArray(state?.cards) ? state.cards : [];
-  const openCards = cards.filter(card => String(card?.state ?? '').trim() === 'open');
+  const hubOpenCards = cards.filter(card => String(card?.state ?? '').trim() === 'open');
+  const hubOpenIds = new Set(hubOpenCards.map(card => String(card?.id ?? card?.cardId ?? '').trim()).filter(Boolean));
+  const rawPendingAudits = Array.isArray(sourceAudits?.pendingCards)
+    ? sourceAudits.pendingCards
+    : (Array.isArray(state?.sourceAudits?.pendingCards) ? state.sourceAudits.pendingCards : []);
+  const auditOpenCards = rawPendingAudits
+    .filter(item => item && typeof item === 'object' && (!item.approvalState || item.approvalState === 'pending'))
+    .map(item => {
+      const rawCard = item.card && typeof item.card === 'object' ? item.card : {};
+      const chainId = String(item.id || rawCard.chainId || '').trim();
+      const id = String(item.cardId || rawCard.id || (chainId ? `audit-${chainId}` : '')).trim();
+      if (!id || hubOpenIds.has(id)) return null;
+      const findings = Array.isArray(item.findings) ? item.findings : (Array.isArray(rawCard.findings) ? rawCard.findings : []);
+      return {
+        id,
+        state: 'open',
+        project: item.project || rawCard.project || '',
+        title: rawCard.title || `源码优化体检发现 ${findings.length} 项高价值优化`,
+        text: item.rawCardText || rawCard.text || '',
+        options: Array.isArray(rawCard.options) && rawCard.options.length
+          ? rawCard.options
+          : ['批准并自动建 DAG 执行', '暂不改动（仅归档体检报告）'],
+        createdAt: rawCard.createdAt ?? item.createdAt ?? item.reportedAt ?? '',
+      };
+    })
+    .filter(Boolean);
+  const openCards = [...hubOpenCards, ...auditOpenCards];
   const nodeEvents = [
     ...(Array.isArray(state?.nodeEvents) ? state.nodeEvents : []),
     ...deriveNodeEventsFromDagRuns(dagRuns),
@@ -906,16 +932,17 @@ export function createDesktopNotificationCenter({
 
     inFlight.add(consoleId);
     try {
-      const [stateRes, sessionsRes, dagRunsRes] = await Promise.all([
+      const [stateRes, sessionsRes, dagRunsRes, sourceAuditsRes] = await Promise.all([
         fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/state'),
         fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/sessions'),
         fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/dag-runs'),
+        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/source-audits'),
       ]);
 
       // 异步拉取期间若已解绑或已触发彻底退出，立刻中止，严禁补发滞留通知。
       if (isQuitting || !bindingStore.isBound(consoleId)) return;
 
-      if (stateRes.revoked || sessionsRes.revoked || dagRunsRes.revoked) {
+      if (stateRes.revoked || sessionsRes.revoked || dagRunsRes.revoked || sourceAuditsRes.revoked) {
         await unbindAndCleanup(consoleId);
         return;
       }
@@ -930,6 +957,7 @@ export function createDesktopNotificationCenter({
         state: stateRes.ok ? stateRes.data : {},
         sessions: sessionsRes.ok ? sessionsRes.data : [],
         dagRuns: dagRunsRes.ok ? dagRunsRes.data : null,
+        sourceAudits: sourceAuditsRes.ok ? sourceAuditsRes.data : null,
       });
       tabManager.setUnreadCount(consoleId, unreadCount);
 

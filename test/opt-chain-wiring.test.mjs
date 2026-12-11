@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { buildOptChainWiring } from '../src/opt-chain-wiring.mjs';
-import { optStageEventType } from '../src/opt-chain.mjs';
+import { optKey, optStageEventType } from '../src/opt-chain.mjs';
 import { applyPlatformModels } from '../src/platform-models.mjs';
 import { planSessionWiring } from '../src/session-wiring-migration.mjs';
 import { createRuntimeOptChain } from '../scripts/opt-chain-sweep.mjs';
@@ -263,4 +263,86 @@ test('cron wiring omits empty types, offline migration wires uninstalled CLIs wi
   assert.equal(messageCalls, 2);
   await runtime.sweep();
   assert.equal(messageCalls, 2);
+});
+
+test('createRuntimeOptChain wires postCard for background source-audit and delivers confirmation card to local console once', async t => {
+  const f = fixture(t);
+  const calls = [];
+  let hubEventNo = 0;
+  const postedEvents = [];
+  const hubRuns = new Map();
+  const originalFetch = globalThis.fetch;
+  let failCardOnce = true;
+  globalThis.fetch = async (url, options) => {
+    const href = String(url);
+    calls.push({ url: href, options });
+    if (href === 'http://hub.test/v1/events') {
+      postedEvents.push(JSON.parse(options.body));
+      hubEventNo += 1;
+      return new Response(JSON.stringify({ event: hubEventNo }));
+    }
+    const evMatch = /^http:\/\/hub\.test\/v1\/events\/(\d+)$/.exec(href);
+    if (evMatch) {
+      return new Response(JSON.stringify({ runs: hubRuns.get(Number(evMatch[1])) || [] }));
+    }
+    if (href.includes('/api/source-audits/') && href.endsWith('/card')) {
+      if (failCardOnce) {
+        failCardOnce = false;
+        return new Response(JSON.stringify({ error: 'console restarting' }), { status: 503 });
+      }
+      const chainId = decodeURIComponent(href.split('/api/source-audits/')[1].split('/card')[0]);
+      return new Response(JSON.stringify({ ok: true, id: `audit-${chainId}` }), { status: 200 });
+    }
+    return new Response('{}');
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const runtime = createRuntimeOptChain(
+    { root: f.root, hubUrl: 'http://hub.test', ownerKey: 'test-owner', sourceKey: 'test-source' },
+    {
+      consoleUrl: 'http://127.0.0.1:50993',
+      readEnvironment: async () => ({ platforms: f.platforms }),
+      snapshot: async () => 'clean-baseline',
+    },
+  );
+  const chain = await runtime.register({
+    session: null,
+    project: f.root,
+    mode: 'source-audit',
+    backgroundAudit: true,
+    request: { mode: 'source-audit', goal: '后台源码提速体检', directions: ['speed'] },
+  });
+
+  // Single-platform mode: explore -> falsify -> done with findings
+  for (const summary of [
+    '发现轮询冗余扫描',
+    'OPT-VERDICT: CONVERGED\nOPT-AUDIT-STATUS: FINDINGS\n```opt-audit-findings\n{"rejectedCount":0,"findings":[{"title":"增量扫描","benefit":"耗时减半","risk":"低","files":["src/scan.mjs"]}]}\n```',
+  ]) {
+    const ev = postedEvents.at(-1);
+    const det = JSON.parse(ev.detail);
+    mkdirSync(path.join(f.root, 'opt-chains'), { recursive: true });
+    writeFileSync(
+      path.join(f.root, 'opt-chains', `${optKey(ev.id)}.result.json`),
+      JSON.stringify({ eventId: ev.id, platform: det.platform, model: det.model, summary }),
+    );
+    hubRuns.set(postedEvents.length, [{ run: postedEvents.length, state: 'done', summary: summary.split('\n')[0] }]);
+    await runtime.sweep();
+  }
+
+  // First postCard attempt hit 503 -> chain kept pending & unreported; next sweep retries postCard and succeeds!
+  const cardCallsAfterFail = calls.filter(c => c.url.endsWith('/card'));
+  assert.equal(cardCallsAfterFail.length, 1);
+  assert.equal(cardCallsAfterFail[0].url, `http://127.0.0.1:50993/api/source-audits/${encodeURIComponent(chain.id)}/card`);
+  assert.equal(cardCallsAfterFail[0].options.headers['x-console-request'], '1');
+
+  await runtime.sweep();
+  const cardCallsAfterRetry = calls.filter(c => c.url.endsWith('/card'));
+  assert.equal(cardCallsAfterRetry.length, 2, 'must retry postCard after transient console failure');
+
+  // Once reported, further sweeps must NOT re-post the card
+  await runtime.sweep();
+  assert.equal(calls.filter(c => c.url.endsWith('/card')).length, 2, 'must not re-post confirmation card once reported');
+  const finalChain = runtime.list().find(c => c.id === chain.id);
+  assert.equal(finalChain.reported, true);
+  assert.equal(finalChain.cardId, `audit-${chain.id}`);
 });

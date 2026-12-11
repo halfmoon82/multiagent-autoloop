@@ -17,6 +17,14 @@ import { createOptChainSweeper } from '../src/opt-chain-sweep.mjs';
 import { validateDag } from '../src/dag.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
+import { createDagService } from '../src/dag-service.mjs';
+import { createConsoleNotifier } from '../src/notifier.mjs';
+import { createBindingStore } from '../desktop/src/binding-store.mjs';
+import { createDesktopNotificationCenter, createTabManager } from '../desktop/src/main.mjs';
+import * as mobileNotifyFeature from '../mobile/src/features/notifications/index.mjs';
+import { mount as mountMobileNotify } from '../mobile/app/www/pages/notify.mjs';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const PLATFORMS = [
@@ -747,4 +755,566 @@ test('server design-challenge aligns designConfirm digest, rejects unwired platf
   assert.ok(failApprove.status >= 400);
   const planSuffix = auditId.replace(/^opt-/, '').slice(0, 12);
   assert.equal(existsSync(path.join(repo, 'docs', 'dag-plans', `source-audit-${planSuffix}.json`)), false, 'failed DAG creation must clean up newly written plan file');
+});
+
+function initGitRepo(repoDir) {
+  mkdirSync(repoDir, { recursive: true });
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+  };
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repoDir, env: gitEnv });
+  writeFileSync(path.join(repoDir, 'README.md'), '# demo\n');
+  execFileSync('git', ['add', '.'], { cwd: repoDir, env: gitEnv });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoDir, env: gitEnv });
+  return gitEnv;
+}
+
+function commitApprovedDesignFixture(repoDir, gitEnv) {
+  const sha = buf => createHash('sha256').update(buf).digest('hex');
+  const designHtmlRel = 'docs/demo-design.html';
+  const verifierRel = 'docs/design/demo-ui/verifiers/primary.verify.mjs';
+  const fallbackRel = 'docs/design/demo-ui/verifiers/fallback.verify.mjs';
+  const manifestRel = 'docs/design/demo-ui/design-manifest.json';
+  const approvalRel = 'docs/design/demo-ui/design-approval.json';
+
+  mkdirSync(path.join(repoDir, 'docs', 'design', 'demo-ui', 'verifiers'), { recursive: true });
+  mkdirSync(path.join(repoDir, 'public'), { recursive: true });
+  writeFileSync(path.join(repoDir, 'public', 'app.mjs'), 'export const app = 1;\n');
+  const htmlContent = '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><h1>Demo UI</h1></body></html>\n';
+  const makeVerifierSource = tag => [
+    "import { mkdirSync, writeFileSync } from 'node:fs';",
+    "import path from 'node:path';",
+    'function run(payload) {',
+    '  mkdirSync(payload.evidenceDir, { recursive: true });',
+    '  const checks = [];',
+    '  const captures = [];',
+    '  for (const sid of payload.contract?.surfaceIds || []) {',
+    '    const surface = payload.designBaseline.manifest.surfaces.find(s => s.id === sid);',
+    '    if (!surface) continue;',
+    '    for (const ix of surface.interactions) checks.push({ ok: true, surfaceId: sid, kind: "interaction", id: ix, detail: "' + tag + '" });',
+    '    for (const vp of surface.viewports) for (const st of surface.states) {',
+    '      const target = path.join(payload.evidenceDir, `${sid}__${vp}__${st}.txt`);',
+    '      writeFileSync(target, `${sid}/${vp}/${st}\n`);',
+    '      captures.push({ path: target, surfaceId: sid, viewport: vp, state: st });',
+    '    }',
+    '  }',
+    '  if (!checks.length) checks.push({ ok: true, surfaceId: "s1", kind: "surface", id: "present", detail: "ok" });',
+    '  return { ok: true, checks, captures };',
+    '}',
+    'export async function smoke(payload) { return run(payload); }',
+    'export async function verify(payload) { return run(payload); }',
+    '',
+  ].join('\n');
+
+  const primarySrc = makeVerifierSource('primary');
+  const fallbackSrc = makeVerifierSource('fallback');
+  writeFileSync(path.join(repoDir, designHtmlRel), htmlContent);
+  writeFileSync(path.join(repoDir, verifierRel), primarySrc);
+  writeFileSync(path.join(repoDir, fallbackRel), fallbackSrc);
+
+  const manifest = {
+    schema: 1,
+    designId: 'demo-ui-20261211',
+    artifacts: [
+      { path: designHtmlRel, sha256: sha(Buffer.from(htmlContent)) },
+      { path: verifierRel, sha256: sha(Buffer.from(primarySrc)) },
+      { path: fallbackRel, sha256: sha(Buffer.from(fallbackSrc)) },
+    ],
+    verifierPath: verifierRel,
+    fallbackVerifierPath: fallbackRel,
+    surfaces: [
+      {
+        id: 'surface-a',
+        route: '首页主视图',
+        viewports: ['1440x900'],
+        states: ['default'],
+        interactions: ['open-panel'],
+        referencePaths: [designHtmlRel],
+      },
+      {
+        id: 'surface-b',
+        route: '移动端抽屉',
+        viewports: ['390x844'],
+        states: ['open'],
+        interactions: ['submit-action'],
+        referencePaths: [designHtmlRel],
+      },
+    ],
+  };
+  const canonical = value => {
+    if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+    if (value && typeof value === 'object') {
+      return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
+    }
+    return JSON.stringify(value) ?? 'null';
+  };
+  const designDigest = sha(canonical(manifest));
+  const approval = {
+    schema: 1,
+    designDigest,
+    confirmedBy: '主人',
+    confirmedAt: '2026-12-11T00:00:00.000Z',
+  };
+  writeFileSync(path.join(repoDir, manifestRel), `${JSON.stringify(manifest, null, 2)}\n`);
+  writeFileSync(path.join(repoDir, approvalRel), `${JSON.stringify(approval, null, 2)}\n`);
+  execFileSync('git', ['add', '.'], { cwd: repoDir, env: gitEnv });
+  execFileSync('git', ['commit', '-q', '-m', 'add approved design baseline'], { cwd: repoDir, env: gitEnv });
+}
+
+test('P1-4: default server sweeper wires postCard -> CardNotifier & Mac desktop client emit 1 notification each, and Android notify.mjs never resets badge to 0', async t => {
+  const root = fixture(t);
+  const repo = path.join(root, 'notify-repo');
+  initGitRepo(repo);
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {},
+    rules: [{ name: 'demo-rule', cwd: repo, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' }],
+  }));
+
+  let hubEvents = 0;
+  const hubRuns = new Map();
+  const postedEvents = [];
+  const hub = await fakeHub((req, res, body) => {
+    if (req.method === 'POST' && req.url === '/v1/events') {
+      const parsed = JSON.parse(body);
+      postedEvents.push(parsed);
+      hubEvents += 1;
+      return json(res, { event: hubEvents });
+    }
+    const evMatch = /^\/v1\/events\/(\d+)$/.exec(req.url);
+    if (evMatch) return json(res, { runs: hubRuns.get(Number(evMatch[1])) || [] });
+    return json(res, {
+      seq: 1, totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 },
+      spending: { today: { rounds: 0, tokens: 0, cost: 0, missingCost: 0 } },
+      cards: [], agents: [], channels: [], lines: [], runs: [], timers: [], hasMore: false,
+    });
+  });
+  t.after(async () => { await close(hub.server); });
+
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const serverConfig = {
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    sourceKey: 'source-secret',
+    root,
+    rulesFile,
+    projectRoots: [root],
+    deviceAuth,
+    optEnvironment: () => ({ platforms: PLATFORMS, settings: {}, detours: [] }),
+  };
+  // Deliberately do NOT inject optChainSweeper: verify server.mjs's own getOptChainSweeper wires postCard!
+  const server = createConsoleServer(serverConfig, false);
+  const baseUrl = await listen(server);
+  t.after(async () => { await close(server); });
+
+  const consoleNotifications = [];
+  const consoleBadges = [];
+  const consoleNotifier = createConsoleNotifier({
+    config: serverConfig,
+    server,
+    routing: null,
+    notify: descriptor => consoleNotifications.push(descriptor),
+    setBadge: count => consoleBadges.push(count),
+  });
+  await consoleNotifier.poll(); // seed initial empty state
+  assert.equal(consoleNotifications.length, 0);
+  assert.equal(consoleBadges.at(-1), 0);
+
+  // Set up Mac Desktop Notification Center bound to this console
+  const macBindingCode = deviceAuth.createBinding('admin', { origin: baseUrl });
+  const androidBindingCode = deviceAuth.createBinding('admin', { origin: baseUrl });
+  const macBound = deviceAuth.bindDevice({ token: androidBindingCode.token, name: 'Test Android', platform: 'android' });
+  const macDir = path.join(root, 'mac-desktop');
+  mkdirSync(macDir, { recursive: true });
+  const bindingStore = createBindingStore({
+    dir: macDir,
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: s => Buffer.from(s, 'utf8'),
+      decryptString: b => Buffer.from(b).toString('utf8'),
+    },
+  });
+  await bindingStore.bindConsole({
+    bindCode: macBindingCode.qrPayload,
+    deviceName: 'Test Mac',
+    consoleName: '本机控制台',
+  });
+  const macNotifications = [];
+  const fakeElectron = {
+    Notification: class FakeNotification {
+      static isSupported() { return true; }
+      constructor(opts) { this.opts = opts; }
+      on() {}
+      show() { macNotifications.push(this.opts); }
+    },
+    session: { fromPartition: () => ({ webRequest: { onBeforeSendHeaders() {} } }) },
+    WebContentsView: class { constructor() { this.webContents = { on() {}, loadURL: async () => {} }; } },
+  };
+  const tabManager = createTabManager({ bindingStore, electron: fakeElectron });
+  const macCenter = createDesktopNotificationCenter({
+    bindingStore,
+    tabManager,
+    electron: fakeElectron,
+    pollIntervalMs: 0,
+  });
+  await macCenter.pollAll(); // seed Mac initial state
+  assert.equal(macNotifications.length, 0);
+
+  // Start background source audit via POST /api/source-audits
+  const webHeaders = { 'content-type': 'application/json', 'x-console-request': '1' };
+  const startRes = await fetch(`${baseUrl}/api/source-audits`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ project: repo, directions: ['speed'] }),
+  });
+  assert.equal(startRes.status, 201);
+  const { audit } = await startRes.json();
+
+  // Drive server's internal sweeper through all 3 stages
+  for (const summary of [
+    '候选：减少重复文件哈希扫描',
+    'OPT-VERDICT: CONVERGED\n存活 1 项',
+    'OPT-AUDIT-STATUS: FINDINGS\n```opt-audit-findings\n{"rejectedCount":1,"findings":[{"title":"按 mtime 缓存哈希","benefit":"冷读耗时下降 60%","risk":"低","files":["src/hash.mjs"]}]}\n```',
+  ]) {
+    const ev = postedEvents.at(-1);
+    const det = JSON.parse(ev.detail);
+    writeFileSync(
+      path.join(root, 'opt-chains', `${optKey(ev.id)}.result.json`),
+      JSON.stringify({ eventId: ev.id, platform: det.platform, model: det.model, summary }),
+    );
+    hubRuns.set(postedEvents.length, [{ run: postedEvents.length, state: 'done', summary: summary.split('\n')[0] }]);
+    await server.sweepOptChains();
+  }
+
+  // 1) Server postCard + CardNotifier must emit 1 notification IMMEDIATELY upon card creation (before next timer poll)
+  assert.equal(consoleNotifications.length, 1, 'postCard must immediately trigger CardNotifier exactly once');
+  assert.equal(consoleNotifications[0].kind, 'todo');
+  assert.equal(consoleNotifications[0].click.cardId, `audit-${audit.id}`);
+  assert.equal(consoleNotifications[0].badgeCount, 1);
+  assert.match(consoleNotifications[0].longBody, /按 mtime 缓存哈希/);
+  assert.equal(consoleBadges.at(-1), 1);
+
+  // Subsequent polls must NOT re-notify
+  await consoleNotifier.poll();
+  assert.equal(consoleNotifications.length, 1, 'subsequent CardNotifier polls must not duplicate notification');
+
+  // 2) Mac Desktop client polling /api/mobile/api/source-audits emits 1 native notification & updates unreadCount=1
+  await macCenter.pollAll();
+  assert.equal(macNotifications.length, 1, 'Mac desktop client must emit 1 notification for source-audit card');
+  assert.match(macNotifications[0].body, /按 mtime 缓存哈希/);
+  const macConsoleId = bindingStore.listConsoles()[0].id;
+  assert.equal(tabManager.getConsoleHealth(macConsoleId).unreadCount, 1);
+  await macCenter.pollAll();
+  assert.equal(macNotifications.length, 1, 'Mac desktop client must not duplicate notification');
+
+  // 3) Android mobile core.mjs + notify.mjs unified badge: notify.refresh must NOT overwrite badge 1 back to 0!
+  const androidBadges = [];
+  const androidPrunes = [];
+  const fakeDoc = {
+    visibilityState: 'visible',
+    body: { appendChild() {} },
+    getElementById: id => (id === 'notify-root' ? { replaceChildren() {} } : null),
+    createElement: () => ({
+      attrs: {}, classList: { add() {}, remove() {} },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      addEventListener() {}, appendChild() {}, replaceChildren() {},
+    }),
+    querySelectorAll: () => [],
+  };
+  const fakeWin = {
+    AutoloopConsoleBase: baseUrl,
+    location: { origin: baseUrl },
+    AutoloopNotify: {
+      notify() {},
+      setBadge: n => androidBadges.push(n),
+      takeLaunchRoute: () => '',
+      clearNotifications() {},
+      pruneNotifications: raw => androidPrunes.push(JSON.parse(raw)),
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const mobileCtx = {
+    state: { connection: 'online', needsBind: false, canShowMain: () => true },
+    hooks: { notify: {} },
+    client: {
+      origin: baseUrl,
+      tokenStore: { get: async () => macBound.deviceToken },
+      api: async key => {
+        const r = await fetch(`${baseUrl}/api/mobile/api/${key}`, { headers: { 'x-device-token': macBound.deviceToken } });
+        return r.json();
+      },
+    },
+  };
+  const detachMobile = mountMobileNotify(mobileCtx, {
+    doc: fakeDoc,
+    win: fakeWin,
+    feature: mobileNotifyFeature,
+    initialRefresh: false,
+    setTimer: () => 1,
+    clearTimer() {},
+  });
+  t.after(() => detachMobile());
+
+  // Simulate core.mjs setting badge(1) from open + sourceAuditCards, immediately followed by notify.refresh({ force: true })
+  mobileCtx.hooks.notify.setBadge(1);
+  assert.equal(androidBadges.at(-1), 1);
+  await mobileCtx.hooks.notify.refresh({ force: true });
+  assert.equal(androidBadges.at(-1), 1, 'notify.mjs refresh must NOT overwrite source-audit badge back to 0');
+  assert.ok(androidPrunes.at(-1)?.keep?.todo?.includes(`audit-${audit.id}`), 'pruneNotifications must preserve pending source-audit todo tag');
+});
+
+test('P1-5 & P2-1: real createDagService handles trailing-slash overlap, UI files (reject without baseline / succeed with baseline), and 202 pending retry without locking or duplicating', async t => {
+  const root = fixture(t);
+  const repoNoDesign = path.join(root, 'repo-no-design');
+  initGitRepo(repoNoDesign);
+
+  const repoWithDesign = path.join(root, 'repo-with-design');
+  const gitEnv = initGitRepo(repoWithDesign);
+  commitApprovedDesignFixture(repoWithDesign, gitEnv);
+
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {},
+    rules: [
+      { name: 'r1', cwd: repoNoDesign, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+      { name: 'r2', cwd: repoWithDesign, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+    ],
+  }));
+
+  const hub = await fakeHub((_req, res) => json(res, {
+    seq: 1, totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 },
+    spending: { today: { rounds: 0, tokens: 0, cost: 0, missingCost: 0 } },
+    cards: [], agents: [], channels: [], lines: [], runs: [], timers: [], hasMore: false,
+  }));
+  t.after(async () => { await close(hub.server); });
+
+  const events = [];
+  const runs = new Map();
+  const sweeper = createOptChainSweeper({
+    root,
+    readEnvironment: async () => ({ platforms: PLATFORMS, settings: {}, detours: [] }),
+    snapshot: async () => 'clean-hash',
+    postEvent: async event => { events.push(event); return { event: events.length }; },
+    readEvent: async id => ({ runs: runs.get(id) || [] }),
+    wake: async () => {},
+  });
+
+  // Use REAL createDagService (no sourceAuditCreateDag mock!)
+  let slowCommitDelayMs = 0;
+  let failSlowCommit = false;
+  const realDagService = createDagService({
+    root,
+    storeDirectory: path.join(root, 'dag-runs'),
+    resolveDesignCommit: async project => {
+      if (slowCommitDelayMs > 0) await new Promise(r => setTimeout(r, slowCommitDelayMs));
+      if (failSlowCommit) throw new Error('模拟慢速预检或远端同步失败');
+      return String(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: project })).trim();
+    },
+  });
+
+  const serverConfig = {
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    root,
+    rulesFile,
+    projectRoots: [root],
+    optChainSweeper: sweeper,
+    optEnvironment: () => ({ platforms: PLATFORMS, settings: {}, detours: [] }),
+    dagService: realDagService,
+  };
+  const server = createConsoleServer(serverConfig, false);
+  const baseUrl = await listen(server);
+  t.after(async () => { await close(server); });
+  const webHeaders = { 'content-type': 'application/json', 'x-console-request': '1' };
+
+  async function runAuditWithFindings(project, findings) {
+    const res = await fetch(`${baseUrl}/api/source-audits`, {
+      method: 'POST',
+      headers: webHeaders,
+      body: JSON.stringify({ project, directions: ['speed', 'slim'] }),
+    });
+    assert.equal(res.status, 201);
+    const { audit } = await res.json();
+    for (const summary of [
+      '扫描候选',
+      'OPT-VERDICT: CONVERGED\n完成挑刺',
+      `OPT-AUDIT-STATUS: FINDINGS\n\`\`\`opt-audit-findings\n${JSON.stringify({ rejectedCount: 0, findings })}\n\`\`\``,
+    ]) {
+      const ev = events.at(-1);
+      const det = JSON.parse(ev.detail);
+      writeFileSync(
+        path.join(root, 'opt-chains', `${optKey(ev.id)}.result.json`),
+        JSON.stringify({ eventId: ev.id, platform: det.platform, model: det.model, summary }),
+      );
+      runs.set(events.length, [{ run: events.length, state: 'done', summary: summary.split('\n')[0] }]);
+      await sweeper.sweep();
+    }
+    return audit.id;
+  }
+
+  // Case 1: Trailing-slash directory overlap (default [] -> src/ AND explicit 'src/' vs 'src/worker.mjs')
+  const slashAuditId = await runAuditWithFindings(repoNoDesign, [
+    { title: '全局源码公共路径精简', benefit: '减少冗余模块加载', risk: '低', files: [] },
+    { title: '热路径轮询器优化', benefit: 'CPU 降 40%', risk: '低', files: ['src/worker.mjs'] },
+    { title: '子目录尾斜杠归一化', benefit: 'I/O 减半', risk: '低', files: ['src/sub/'] },
+  ]);
+  const slashApprove = await fetch(`${baseUrl}/api/source-audits/${encodeURIComponent(slashAuditId)}/decision`, {
+    method: 'POST', headers: webHeaders, body: JSON.stringify({ action: 'approve' }),
+  });
+  const slashBody = await slashApprove.json();
+  assert.equal(slashApprove.status, 200, `trailing-slash overlap must succeed with real createDagService, got: ${JSON.stringify(slashBody)}`);
+  assert.equal(slashBody.audit.approvalState, 'approved');
+  assert.ok(slashBody.dagRun?.runId, 'must return real created dagRun.runId');
+  // Cancel this active DAG on repoNoDesign so subsequent tests on repoNoDesign are not blocked by active-run limit
+  realDagService.cancel(slashBody.dagRun.runId);
+  // Wait/mark terminal or use separate repo for UI rejection test:
+  const repoUiNoBaseline = path.join(root, 'repo-ui-no-baseline');
+  initGitRepo(repoUiNoBaseline);
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {},
+    rules: [
+      { name: 'r1', cwd: repoNoDesign, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+      { name: 'r2', cwd: repoWithDesign, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+      { name: 'r3', cwd: repoUiNoBaseline, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+    ],
+  }));
+
+  // Case 2a: UI file on repo WITHOUT approved design baseline -> explicit readable rejection, card stays pending!
+  const uiRejectId = await runAuditWithFindings(repoUiNoBaseline, [
+    { title: '前端首屏虚拟列表优化', benefit: '渲染提速 50%', risk: '低', files: ['public/app.mjs'] },
+  ]);
+  const uiRejectRes = await fetch(`${baseUrl}/api/source-audits/${encodeURIComponent(uiRejectId)}/decision`, {
+    method: 'POST', headers: webHeaders, body: JSON.stringify({ action: 'approve' }),
+  });
+  const uiRejectBody = await uiRejectRes.json();
+  assert.equal(uiRejectRes.status, 400);
+  assert.match(uiRejectBody.error, /UI|设计基线/);
+  const afterRejectAudits = await (await fetch(`${baseUrl}/api/source-audits`)).json();
+  const stillPending = afterRejectAudits.pendingCards.find(item => item.id === uiRejectId);
+  assert.ok(stillPending, 'rejected UI approval must NOT lose the confirmation card');
+  assert.equal(stillPending.approvalState, 'pending');
+  assert.match(stillPending.approvalReason || '', /UI|设计基线/);
+
+  // Case 2b & Case 3: UI files on repo WITH committed approved design baseline + 202 slow path + failed retry + idempotent success!
+  // Also tests 3 UI findings across 2 manifest surfaces (coalescing + full disjoint surface coverage)!
+  const uiSlowId = await runAuditWithFindings(repoWithDesign, [
+    { title: '桌面视图首屏渲染瘦身', benefit: 'FCP 降 30%', risk: '低', files: ['public/app.mjs'] },
+    { title: '样式表冗余规则清理', benefit: 'CSS 体积减 25%', risk: '低', files: ['public/styles.css'] },
+    { title: '移动端待办页重绘节流', benefit: '帧率稳定 60fps', risk: '低', files: ['mobile/app/www/pages/core.mjs'] },
+  ]);
+
+  // Step 3a: Slow creation exceeds dagCreateWaitMs (30ms) AND fails in background -> returns 202, stays pending, retryable!
+  const slowUiServer = createConsoleServer({ ...serverConfig, dagCreateWaitMs: 30 }, false);
+  const slowUiUrl = await listen(slowUiServer);
+  t.after(async () => { await close(slowUiServer); });
+
+  slowCommitDelayMs = 150;
+  failSlowCommit = true;
+  const pendingFailRes = await fetch(`${slowUiUrl}/api/source-audits/${encodeURIComponent(uiSlowId)}/decision`, {
+    method: 'POST', headers: webHeaders, body: JSON.stringify({ action: 'approve' }),
+  });
+  const pendingFailBody = await pendingFailRes.json();
+  assert.equal(pendingFailRes.status, 202, `expected 202 on slow creation, got ${pendingFailRes.status}: ${JSON.stringify(pendingFailBody)}`);
+  assert.equal(pendingFailBody.audit.approvalState, 'pending', '202 must NOT mark approvalState as approved');
+  assert.equal(pendingFailBody.audit.dagRunId, null);
+
+  // Wait for the background failure to settle
+  await new Promise(r => setTimeout(r, 220));
+  const afterBgFail = await (await fetch(`${slowUiUrl}/api/source-audits`)).json();
+  const pendingAfterBgFail = afterBgFail.pendingCards.find(item => item.id === uiSlowId);
+  assert.ok(pendingAfterBgFail, 'card must remain pending and retryable after 202 background failure');
+
+  // Step 3b: Fix failure, keep slow delay -> first retry returns 202 (still pending), background succeeds, next retry adopts runId idempotently!
+  failSlowCommit = false;
+  slowCommitDelayMs = 150;
+  const pendingOkRes = await fetch(`${slowUiUrl}/api/source-audits/${encodeURIComponent(uiSlowId)}/decision`, {
+    method: 'POST', headers: webHeaders, body: JSON.stringify({ action: 'approve' }),
+  });
+  const pendingOkBody = await pendingOkRes.json();
+  assert.equal(pendingOkRes.status, 202);
+  assert.equal(pendingOkBody.audit.approvalState, 'pending');
+
+  // Wait for real design preflight (smoke + fallback subprocesses) & run creation to complete in background
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const c = realDagService.creationOf(repoWithDesign);
+    if (c?.finishedAt) break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  const finishedJob = realDagService.creationOf(repoWithDesign);
+  assert.equal(finishedJob?.stage, 'created', `real UI DAG preflight & creation must succeed, got: ${JSON.stringify(finishedJob)}`);
+
+  // Retry approve -> must adopt the already-created DAG run by idempotency key without creating a duplicate DAG!
+  slowCommitDelayMs = 0;
+  const finalApproveRes = await fetch(`${baseUrl}/api/source-audits/${encodeURIComponent(uiSlowId)}/decision`, {
+    method: 'POST', headers: webHeaders, body: JSON.stringify({ action: 'approve' }),
+  });
+  const finalApproveBody = await finalApproveRes.json();
+  assert.equal(finalApproveRes.status, 200, `retry after 202 completion must succeed, got: ${JSON.stringify(finalApproveBody)}`);
+  assert.equal(finalApproveBody.audit.approvalState, 'approved');
+  assert.equal(finalApproveBody.dagRun?.runId, finishedJob.runId);
+  const designRepoRuns = realDagService.list().filter(r => r.project === repoWithDesign);
+  assert.equal(designRepoRuns.length, 1, 'idempotent retry must NOT create duplicate DAG runs');
+
+  // Case 4: Pure backend repo with slow remote mirror sync (stage: 'mirror' -> createDagBounded returns 202 -> retry adopts run)
+  const bareRemote = path.join(root, 'remote-mirror.git');
+  mkdirSync(bareRemote, { recursive: true });
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main'], { cwd: bareRemote, env: gitEnv });
+  const repoMirrorSlow = path.join(root, 'repo-mirror-slow');
+  initGitRepo(repoMirrorSlow);
+  execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: repoMirrorSlow, env: gitEnv });
+  execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: repoMirrorSlow, env: gitEnv });
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {},
+    rules: [
+      { name: 'r1', cwd: repoNoDesign, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+      { name: 'r2', cwd: repoWithDesign, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+      { name: 'r3', cwd: repoUiNoBaseline, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+      { name: 'r4', cwd: repoMirrorSlow, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+    ],
+  }));
+
+  serverConfig.dagCreateWaitMs = 0; // force createDagBounded to timeout during ensureMirror git fetch
+  const mirrorSlowServer = createConsoleServer(serverConfig, false);
+  const mirrorSlowUrl = await listen(mirrorSlowServer);
+  t.after(async () => { await close(mirrorSlowServer); });
+
+  const mirrorAuditId = await runAuditWithFindings(repoMirrorSlow, [
+    { title: '轮询批处理合并', benefit: '请求减半', risk: '低', files: ['src/batch.mjs'] },
+  ]);
+  const mirror202Res = await fetch(`${mirrorSlowUrl}/api/source-audits/${encodeURIComponent(mirrorAuditId)}/decision`, {
+    method: 'POST', headers: webHeaders, body: JSON.stringify({ action: 'approve' }),
+  });
+  const mirror202Body = await mirror202Res.json();
+  assert.equal(mirror202Res.status, 202, 'slow mirror sync must return 202');
+  assert.equal(mirror202Body.audit.approvalState, 'pending', 'slow mirror sync 202 must keep card pending');
+  assert.equal(mirror202Body.audit.dagRunId, null);
+
+  const mirrorDeadline = Date.now() + 10_000;
+  while (Date.now() < mirrorDeadline) {
+    if (realDagService.creationOf(repoMirrorSlow)?.finishedAt) break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(realDagService.creationOf(repoMirrorSlow)?.stage, 'created');
+
+  const mirrorRetryRes = await fetch(`${mirrorSlowUrl}/api/source-audits/${encodeURIComponent(mirrorAuditId)}/decision`, {
+    method: 'POST', headers: webHeaders, body: JSON.stringify({ action: 'approve' }),
+  });
+  const mirrorRetryBody = await mirrorRetryRes.json();
+  assert.equal(mirrorRetryRes.status, 200);
+  assert.equal(mirrorRetryBody.audit.approvalState, 'approved');
+  assert.ok(mirrorRetryBody.dagRun?.runId);
+  assert.equal(realDagService.list().filter(r => r.project === repoMirrorSlow).length, 1);
 });

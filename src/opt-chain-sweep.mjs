@@ -110,8 +110,10 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     directions: chain.directions || [], request: chain.request, roster: chain.roster,
     status: chain.status, evidence: chain.evidence, failures: chain.failures || [], error: chain.error,
     auditOutcome: chain.auditOutcome || null, approvalState: chain.approvalState || null,
+    approvalPending: Boolean(chain.approvalPending), approvalReason: chain.approvalReason || null,
+    approvalError: chain.approvalError || null, approvalIdempotencyKey: chain.approvalIdempotencyKey || null,
     archivedSilent: Boolean(chain.archivedSilent), candidatePlan: chain.candidatePlan || null,
-    dagRunId: chain.dagRunId || null,
+    cardId: chain.cardId || null, dagRunId: chain.dagRunId || null,
   });
   const locked = fn => {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -129,22 +131,26 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       const outcome = parseSourceAuditOutcome(chain);
       chain.auditOutcome = outcome;
       if (chain.status === 'done' && outcome.hasHighValue) {
-        chain.candidatePlan = buildSourceAuditDagPlan(chain, outcome);
-        chain.approvalCard = buildSourceAuditCard(chain, outcome);
+        chain.candidatePlan = chain.candidatePlan || buildSourceAuditDagPlan(chain, outcome);
+        chain.approvalCard = chain.approvalCard || buildSourceAuditCard(chain, outcome);
+        chain.cardId = chain.cardId || chain.approvalCard.id;
         chain.approvalState = 'pending';
         chain.archivedSilent = false;
         evidence(chain); save(state);
         try {
           if (typeof postCard === 'function') {
             const posted = await postCard(chain.approvalCard, chain);
-            if (posted?.id !== undefined) chain.cardId = posted.id;
+            if (posted?.id !== undefined) {
+              chain.cardId = posted.id;
+              chain.approvalCard = { ...chain.approvalCard, id: posted.id };
+            }
           }
           if (chain.session) {
             try { await wake(chain.session, `【后台源码优化体检完成】发现 ${outcome.findings.length} 项高价值存活优化，已在「待我处理」生成确认卡；点批准后才会自动建 DAG 执行。`, chain.consoleUrl); }
             catch { /* 后台体检以确认卡为主，原会话唤醒失败不阻断发卡 */ }
           }
           chain.reported = true; chain.reportedAt = now(); delete chain.wakeError;
-          save(state); result.reported.push(chain.id);
+          evidence(chain); save(state); result.reported.push(chain.id);
         } catch (error) {
           chain.wakeError = redactOptText(error.message, 500);
           save(state); result.errors.push(chain.wakeError);
@@ -281,7 +287,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       return structuredClone(chain);
     });
   }
-  async function approveSourceAudit(chainId, { approve = true, by = '主人', source = 'web', createDag } = {}) {
+  async function approveSourceAudit(chainId, { approve = true, by = '主人', source = 'web', createDag, plan: overridePlan } = {}) {
     return locked(async () => {
       const state = readState(root);
       const chain = state.chains[String(chainId || '')];
@@ -292,6 +298,9 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       }
       if (!approve) {
         chain.approvalState = 'dismissed';
+        chain.approvalPending = false;
+        delete chain.approvalError;
+        delete chain.approvalReason;
         chain.dismissedAt = now();
         chain.dismissedBy = by;
         chain.dismissedSource = source;
@@ -299,16 +308,44 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         return structuredClone(chain);
       }
       if (typeof createDag !== 'function') throw new Error('缺少 DAG 创建通道，无法自动建 DAG 执行');
-      const plan = chain.candidatePlan || buildSourceAuditDagPlan(chain, chain.auditOutcome);
+      const plan = overridePlan || chain.candidatePlan || buildSourceAuditDagPlan(chain, chain.auditOutcome);
+      const idempotencyKey = `${chain.id}:${plan.plan_id}`;
       chain.candidatePlan = plan;
-      const created = await createDag(structuredClone(chain), structuredClone(plan));
-      chain.approvalState = 'approved';
-      chain.dagRunId = created?.runId || null;
-      chain.approvedAt = now();
-      chain.approvedBy = by;
-      chain.approvedSource = source;
-      evidence(chain); save(state);
-      return structuredClone(chain);
+      chain.approvalIdempotencyKey = idempotencyKey;
+      try {
+        const created = await createDag(structuredClone(chain), structuredClone(plan), { idempotencyKey });
+        if (created?.status === 202 || created?.pending === true || created?.creating === true) {
+          chain.approvalState = 'pending';
+          chain.dagRunId = null;
+          chain.approvalPending = true;
+          delete chain.approvalError;
+          chain.approvalReason = redactOptText(
+            created?.message || created?.creation?.text || 'DAG 正在后台创建（镜像同步或设计预检进行中），请稍后重试确认结果，不会重复创建。',
+            400,
+          );
+          evidence(chain); save(state);
+          return structuredClone(chain);
+        }
+        const runId = typeof created?.runId === 'string' && created.runId.trim() ? created.runId.trim() : null;
+        if (!runId) throw new Error(created?.error || '自动创建 DAG 未返回有效运行编号');
+        chain.approvalState = 'approved';
+        chain.dagRunId = runId;
+        chain.approvalPending = false;
+        delete chain.approvalError;
+        delete chain.approvalReason;
+        chain.approvedAt = now();
+        chain.approvedBy = by;
+        chain.approvedSource = source;
+        evidence(chain); save(state);
+        return structuredClone(chain);
+      } catch (error) {
+        chain.approvalState = 'pending';
+        chain.approvalPending = false;
+        chain.approvalError = redactOptText(error?.message || '自动创建 DAG 失败', 400);
+        chain.approvalReason = chain.approvalError;
+        evidence(chain); save(state);
+        throw error;
+      }
     });
   }
   function list() {
