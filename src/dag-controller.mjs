@@ -4,15 +4,20 @@ import { readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
 import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
-import { nodeTier } from './dag-tier.mjs';
+import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
+import { repoFromRemote } from './pr-review-chain.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
 import { buildLedgerInjection } from './scheduling-context.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_REVIEW_PROMPT } from './ponytail-guide.mjs';
 import { memThrottleFor } from './mem-throttle.mjs';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 // ── 产物落盘保证（2026-11-29 主人拍板：APK 落在已回收 worktree、主 checkout 缺失却宣称交付）──
 // 产物契约：节点 contract.artifacts（显式）、contract.files 中的产物类文件、开发回执 detail.artifacts（数组）
@@ -165,6 +170,15 @@ export function waitingAnchorProblem(detail) {
   if (anchor !== 'owner-decision' && WAITING_SELF_ACTION.test(reason)) return `waiting 理由自述的是 worker 自助动作（${reason.slice(0, 80)}），不是外部等待；请直接执行，做不到就报 failed 附错误原文`;
   return null;
 }
+// 整合审阅补丁等待轮询间隔（#857）：两阶段 patches[] 未更新时按此间隔核查远端 PR 与主干，不按时间盲目复审。
+export const INTEGRATION_PATCH_POLL_MS = 5 * 60 * 1000;
+export function patchRegisterGuidance(runId = '<runId>') {
+  const id = String(runId || '<runId>').trim() || '<runId>';
+  return `请在 .worktrees/rework-${id}-<targetNodeId> 开修复 PR，用 sched.command 的 dag.register_patch（runId/targetNodeId/prNumber/prUrl/worktree；改派带 assignedDeveloper/reassignedReason）登记到 patches[]，按 reviewedHeadSha 合入后自动复审`;
+}
+const patchActive = p => Boolean(p) && !['closed', 'superseded'].includes(p.state);
+// 只认本轮补丁等待（waitRunId 对上停靠的那一班 waiting.runId）登记的修复 PR：上一轮返工的旧登记不带进下一轮。
+const registeredPatches = (root, nodeId, waiting) => structuredClone((root.publish?.reworkPatches?.[nodeId] || []).filter(p => p && p.waitRunId === waiting?.runId));
 const WAIT_HISTORY_LIMIT = 20; // 审计有界：长链多次等待不无限增长
 const pushWaitHistory = (n, entry) => {
   n.waitHistory ||= [];
@@ -183,17 +197,60 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
   // gated 节点尝试必已满次，只有换打法才能出新 attempt；外部传的 gated-resolved 语义等价于换打法，内部统一记 change-approach。
   const effectiveReason = n.state === 'gated' ? 'change-approach' : reason;
   const role = n.state === 'gated' ? (n.gatedRole || 'dev') : n.state === 'waiting' ? (n.waiting?.role || 'dev') : (n.blockedRole || 'dev');
-  // 手工复活 waiting 节点：与到期自动复活同口径留审计（auto:false 可区分），到期自动复活由控制器 reviewWaiting 写入。
-  if (n.state === 'waiting') pushWaitHistory(n, { ...(n.waiting || {}), revivedAt: at, auto: false, evidence: String(evidence).slice(0, 500) });
+  if (n.state === 'waiting' && n.waiting?.patchWait && effectiveReason !== 'change-approach') {
+    // 无活跃修复 PR 时同步报错并给登记指引：不写会被 runTodo 静默清掉的待办（复审 P2）。
+    const patches = registeredPatches(root, nodeId, n.waiting);
+    if (!patches.some(patchActive)) {
+      const prefix = patches.length ? '已登记修复 PR 均已关闭或废弃，当前无活跃修复 PR' : '尚未登记修复 PR（patches 为空）';
+      throw new DagRunError('PATCH_REGISTRATION_REQUIRED', `节点 ${nodeId} 处于补丁等待，${prefix}：${patchRegisterGuidance(root.runId)}`);
+    }
+  }
+  // 手工复活 waiting 节点：普通等待与换打法立即留审计；patchWait 的非换打法复活须由 runTodo 核验全部活跃补丁按受审 SHA 合入后才真正生效。
+  if (n.state === 'waiting' && (!n.waiting?.patchWait || effectiveReason === 'change-approach')) {
+    pushWaitHistory(n, { ...(n.waiting || {}), revivedAt: at, auto: false, evidence: String(evidence).slice(0, 500) });
+  }
   n.todo = { kind: 'revive', reason: effectiveReason, role, evidence: String(evidence).slice(0, 500), at };
   store.updateRun(root.runId, { publish: { nodes: st.nodes, approachChanges: st.approachChanges } });
   return { nodeId: String(nodeId), reason };
 }
 
+const REVIEW_CLAIM_MARK = /<!-- review-claim:v1 (\{[^\n]*?\}) -->/;
+
+export function extractApprovedShaFromComments(comments, headSha, { merged = false, mergedAt = null } = {}) {
+  const target = String(headSha || '').trim();
+  if (!target) return null;
+  const targetLower = target.toLowerCase();
+  const mergeMs = merged && mergedAt ? Date.parse(String(mergedAt)) : NaN;
+  let approved = false;
+  for (const item of Array.isArray(comments) ? comments : []) {
+    const body = String(item?.body ?? '');
+    if (merged && Number.isFinite(mergeMs)) {
+      const claimHit = REVIEW_CLAIM_MARK.exec(body);
+      if (claimHit) {
+        try {
+          const parsed = JSON.parse(claimHit[1]);
+          const claimHead = String(parsed?.head || '').trim().toLowerCase();
+          const claimAt = Date.parse(String(item?.createdAt || ''));
+          // review-claim.mjs merge 先执行 gh pr merge 再写 state=released 评论（createdAt >= mergedAt）
+          if (parsed?.state === 'released' && claimHead === targetLower
+            && Number.isFinite(claimAt) && claimAt >= mergeMs) {
+            approved = true;
+          }
+        } catch { /* 非法占位标记忽略 */ }
+      }
+    }
+    const shaHit = body.match(/(?:独立审阅提交|VERDICT:\s*(?:CLEAN|APPROVE|PASS))[^0-9a-f]{0,24}`?([0-9a-f]{7,64})`?/i)?.[1];
+    const matchesTarget = !shaHit || targetLower.startsWith(shaHit.toLowerCase());
+    if (/\bVERDICT:\s*CHANGES\b/.test(body) && matchesTarget) approved = false;
+    else if (/\bVERDICT:\s*(?:CLEAN|APPROVE|PASS)\b/.test(body) && !/PENDING-CONFIRM/.test(body) && matchesTarget && shaHit) approved = true;
+  }
+  return approved ? target : null;
+}
+
 // throttle：内存严重级并发降级（src/mem-throttle.mjs）。缺省取运行目录（dag-runs 的上级）共享实例；
 // 其配置缺省关闭，关闭时 limit 恒为 MAX_SLOTS 且不做任何额外检查，行为与接入前一致。
 const defaultThrottle = store => (store?.directory ? memThrottleFor(path.dirname(store.directory)) : null);
-export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), cards = null, onVerifySettled = null } = {}) {
+export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), cards = null, onVerifySettled = null, inspectPatch = null } = {}) {
   const loadRoot = () => store.getRun(rootRunId);
   const verifications = new Map();
   // 本轮并发上限：tick 开头刷新一次；只限制「新开一路 worker」，已在跑的不打断，排队的单保留待办/pending。
@@ -221,6 +278,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const current = { nodes: root.publish?.nodes || {}, approachChanges: root.publish?.approachChanges || [] };
     if (JSON.stringify(current) === JSON.stringify(next)) return root;
     return store.updateRun(root.runId, { publish: next });
+  };
+  // 补丁登记册 publish.reworkPatches 只由 store.registerReworkPatch 加锁写（调度动作在另一进程）；控制器只读，
+  // 每次取磁盘最新值镜像进 waiting.patches，persist 仍只写 nodes/approachChanges，两边互不覆盖。
+  const syncPatches = (id, n) => {
+    const disk = registeredPatches(loadRoot(), id, n.waiting);
+    const changed = JSON.stringify(disk) !== JSON.stringify(n.waiting.patches || []);
+    if (changed) n.waiting.patches = disk;
+    return changed;
   };
 
   const load = root => loadNodeStates(root);
@@ -285,6 +350,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (warnings) lines.push(`本节点已上报警示（只作参考，不阻断）：${warnings}`);
     if (design && run.role === 'review') lines.push(`设计验证证据：${JSON.stringify(n.designEvidence ? { commit: n.designEvidence.commit, designDigest: n.designEvidence.designDigest, contractDigest: n.designEvidence.contractDigest, checks: n.designEvidence.checks, captures: n.designEvidence.captures || n.designEvidence.artifacts || [], visualDiffs: n.designEvidence.visualDiffs || [], knownDeviations: n.designEvidence.knownDeviations || [] } : null)}`);
     if (run.role === 'dev' && run.attemptReason === 'design-deviation' && n.reworkRecords?.length) lines.push(`设计偏差返工记录：${JSON.stringify(n.reworkRecords.at(-1))}`);
+    if (run.role === 'dev' && isIntegrationReview(node)) lines.push(
+      '整合审阅返工口径（#857）：你只核对与复审，不写代码。发现 P0–P2：逐条写明问题、复现证据与责任节点，回执用第三版 waiting——anchor 填 upstream，reason 写阻断项摘要与责任节点，detail 另带 head（本次审阅的主干提交 SHA）与 p0/p1/p2/p3 计数（至少一项 p0..p2 > 0），dueAt 不填；调度会话在原 run 内于隔离 .worktrees/rework-<runId>-<nodeId> 派修复 PR 并经 dag.register_patch 登记到 patches[]，全部活跃补丁按受审 reviewedHeadSha 合入主干后控制器自动在本节点复审。不要报 failed（会烧重试次数并对同一提交重复审阅）。若仅等待当前同一提交远端 CI 转绿（p0..p2 全为 0），填 anchor=upstream 与具体 dueAt，到期按普通等待自动恢复。仅有 P3：登记为已知后续，P3 不阻塞收口，按第一版 done 回执（detail 带 head 与计数，零改动时 prUrl/commit 可留空）。',
+    );
     if (run.attemptReason) lines.push(`本次重派原因：${run.attemptReason}`);
     if (run.role === 'dev' && n.tests?.exitCode !== 0 && n.tests?.tail != null) lines.push(`上次验证失败输出（已脱敏，最多 2000 字符）：\n${verificationTail(n.tests.tail)}`);
     if (run.role === 'dev' && declaredArtifacts(node).length) lines.push(
@@ -559,11 +627,33 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   // dev 回执 waiting（#455）：worker 如实报告「窗口未满/到期时间」，节点转 waiting——不计失败、
   // 不烧 attempt 预算、不 gate；槽位照常释放（releaseSlotWorktree 自带 WIP 保全，fail closed）。
   // 到期由 reviewWaiting 自动复活；缺 dueAt 的等待不自动复活，靠进度唤醒交给调度会话接手。
-  async function parkWaiting(root, st, id, run) {
+  async function parkWaiting(root, st, id, run, { patchWait = false } = {}) {
     const n = st.nodes[id];
     const detail = run.appliedAdvance?.result?.detail || {};
-    const due = parseDueAt(detail.dueAt);
     const at = now();
+    if (patchWait) {
+      const count = key => (Number.isFinite(Number(detail[key])) ? Number(detail[key]) : 0);
+      const reviewedBase = n.prepareBase || (detail.head ? String(detail.head).slice(0, 80) : null);
+      n.state = 'waiting'; n.todo = null;
+      n.blockedRole = null; n.blockedReason = null;
+      n.waiting = {
+        role: run.role, runId: run.runId, generation: run.generation, attempt: run.attempt,
+        anchor: 'upstream',
+        reviewedBase,
+        head: detail.head ? String(detail.head).slice(0, 80) : reviewedBase,
+        patches: [],
+        patchWait: true,
+        checkedAt: at,
+        p0: count('p0'), p1: count('p1'), p2: count('p2'), p3: count('p3'),
+        statusReason: `尚未登记修复 PR（patches 为空）：${patchRegisterGuidance(root.runId)}`,
+        dueAt: null, reportedDueAtMs: null, dueAtMs: null, needsReview: false, stallCount: 0, escalated: false,
+        reason: String(detail.reason ?? detail.tests ?? '').slice(0, 300) || null, at,
+      };
+      log(`[dag] 整合审阅节点 ${id} 进入补丁等待（审阅基线 ${reviewedBase || '未知'}，patches:[]）：${n.waiting.statusReason}`);
+      await releaseNodeSlot(root, st, id);
+      return;
+    }
+    const due = parseDueAt(detail.dueAt);
     // 复审 P2-1 两道闸（常数见模块顶部注释）：
     // 1) 过去的 dueAt 冷却到 now+WAIT_MIN_PARK_MS，不同 tick 立即复活；
     // 2) 「dueAt 未推进」（报告到期时间不晚于上一次停靠）连续满 WAIT_STALL_LIMIT 次 → 转调度会话接手，
@@ -591,11 +681,119 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     await releaseNodeSlot(root, st, id);
   }
 
+  async function defaultInspectPatch(patch, { root }) {
+    if (!root.remoteUrl || !root.mirrorPath || !existsSync(root.mirrorPath)) {
+      throw new Error('缺少可信远端或镜像，无法核实修复 PR 的合入状态');
+    }
+    const repo = repoFromRemote(root.remoteUrl);
+    if (!repo || repo.toLowerCase() !== patch.repo?.toLowerCase()) throw new Error('修复 PR 与根 run 的仓库不一致');
+    const args = ['pr', 'view', String(patch.prNumber), '-R', repo, '--json', 'state,headRefOid,baseRefName,mergeCommit,mergedAt,comments'];
+    const { stdout } = await execFileAsync('gh', args, {
+      timeout: 30_000, maxBuffer: 1024 * 1024, cwd: root.mirrorPath,
+    });
+    const data = JSON.parse(stdout || '{}');
+    const remoteState = String(data.state || '').toUpperCase();
+    const merged = remoteState === 'MERGED';
+    if (data.baseRefName !== root.baseBranch) throw new Error(`修复 PR #${patch.prNumber} 的目标分支不是 ${root.baseBranch}`);
+    const headSha = String(data.headRefOid || '').trim();
+    const mergeCommit = data.mergeCommit?.oid || null;
+    if (!headSha || (merged && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(mergeCommit))) throw new Error('远端修复 PR 提交证据不完整');
+    const reviewedHeadSha = extractApprovedShaFromComments(data.comments, headSha, { merged, mergedAt: data.mergedAt });
+    return {
+      state: merged ? 'merged' : remoteState === 'CLOSED' ? 'closed' : (patch.state || 'open'),
+      merged,
+      headSha,
+      reviewedHeadSha,
+      mergeCommit,
+    };
+  }
+
+  async function syncMainHead(id) {
+    const synced = (await publisher.baseline({ nodeId: id })) || {};
+    let head = String(synced.head || '').trim();
+    if (!head && typeof rt?.git === 'function' && rt.project) {
+      head = String(await rt.git(rt.project, ['rev-parse', baseRef]).catch(() => '') || '').trim();
+    }
+    return head || null;
+  }
+
+  async function evaluatePatchWait(root, st, id, n) {
+    syncPatches(id, n);
+    const patches = n.waiting.patches;
+    if (!patches.length) return { ready: false, reason: `尚未登记修复 PR（patches 为空）：${patchRegisterGuidance(root.runId)}` };
+    const active = patches.filter(patchActive);
+    if (!active.length) return { ready: false, reason: `已登记修复 PR 均已关闭或废弃，当前无活跃修复 PR：${patchRegisterGuidance(root.runId)}` };
+    const probe = inspectPatch || publisher?.inspectPatch || defaultInspectPatch;
+    const verified = [];
+    for (const p of active) {
+      const info = (await probe(p, { root, nodeId: id, reviewedBase: n.waiting.reviewedBase })) || {};
+      const reviewedHeadSha = String(info.reviewedHeadSha || '').trim() || null;
+      const headSha = String(info.headSha || '').trim() || null;
+      const mergeCommit = String(info.mergeCommit ?? p.mergeCommit ?? '').trim() || null;
+      if (info.state === 'closed' && !info.merged) {
+        return { ready: false, reason: `修复 PR #${p.prNumber}（目标节点 ${p.targetNodeId}）已关闭未合入，保持等待；请经 sched.command 执行 dag.register_patch 标为 closed/superseded 并登记替代修复 PR` };
+      }
+      if (!reviewedHeadSha) {
+        return { ready: false, reason: `修复 PR #${p.prNumber}（目标节点 ${p.targetNodeId}）尚未完成独立审阅（缺少 reviewedHeadSha）` };
+      }
+      if (!headSha || headSha !== reviewedHeadSha) {
+        return { ready: false, reason: `修复 PR #${p.prNumber}（目标节点 ${p.targetNodeId}）提交 SHA 不匹配：实际 ${headSha} 与受审 reviewedHeadSha ${reviewedHeadSha} 不一致；待新提交过审后经 dag.register_patch 更新 reviewedHeadSha` };
+      }
+      if (!info.merged) {
+        return { ready: false, reason: `等待修复 PR #${p.prNumber}（目标节点 ${p.targetNodeId}）按受审提交 ${reviewedHeadSha} 合入主干` };
+      }
+      verified.push({ ...p, headSha: headSha || reviewedHeadSha, reviewedHeadSha, mergeCommit, state: 'merged' });
+    }
+    const mainHead = await syncMainHead(id);
+    if (n.waiting.reviewedBase && mainHead && mainHead === n.waiting.reviewedBase) {
+      return { ready: false, reason: `修复 PR 已标记合入，但远端主干仍为审阅基线 ${mainHead}，等待主干同步` };
+    }
+    if (typeof rt?.git === 'function' && rt.project) {
+      for (const v of verified) {
+        if (v.mergeCommit && /^[0-9a-f]{40,64}$/i.test(v.mergeCommit)) {
+          try { await rt.git(rt.project, ['merge-base', '--is-ancestor', v.mergeCommit, baseRef]); }
+          catch { return { ready: false, reason: `修复 PR #${v.prNumber} 合并提交 ${v.mergeCommit} 尚未进入主干基线` }; }
+        }
+      }
+    }
+    return { ready: true, mainHead, verified };
+  }
+
+  function commitMergedPatches(root, id, n, verified, mainHead, { auto }) {
+    const mergedByPr = new Map(verified.map(v => [v.prNumber, { ...v, mergeCommit: v.mergeCommit || mainHead || null, state: 'merged', updatedAt: new Date(now()).toISOString() }]));
+    if (!store.commitReworkPatches(root.runId, id, n.waiting, mergedByPr.values())) {
+      n.waiting.statusReason = '补丁登记清单在核验期间发生变化，等待重新核对全部活跃修复 PR';
+      return null;
+    }
+    n.waiting.patches = (n.waiting.patches || []).map(p => mergedByPr.get(p?.prNumber) || p);
+    n.waiting.statusReason = null;
+    const summary = [...mergedByPr.values()].map(v => `#${v.prNumber}@${String(v.reviewedHeadSha).slice(0, 12)}`).join('、');
+    const evidence = `全部活跃修复 PR（${summary}）已按受审 SHA 合入主干${mainHead ? `（${mainHead}）` : ''}`;
+    pushWaitHistory(n, { ...n.waiting, revivedAt: now(), auto, evidence });
+    return evidence;
+  }
+
   // waiting 到期自动复活（#455）：等价调度会话手工 dag.revive——写 revive 待办，由 runTodo 以新 attempt 重派；
   // 复活动作写 waitHistory 审计并 log。到期前不动；无 dueAt 的等待不自动复活（进 waiting 时已唤醒调度会话）。
   async function reviewWaiting(root, st) {
     for (const [id, n] of Object.entries(st.nodes)) {
       if (n.state !== 'waiting' || n.todo) continue;
+      if (n.waiting?.patchWait) {
+        if (!syncPatches(id, n) && now() - (n.waiting.checkedAt || 0) < INTEGRATION_PATCH_POLL_MS) continue;
+        n.waiting.checkedAt = now();
+        let check;
+        try { check = await evaluatePatchWait(root, st, id, n); }
+        catch (error) { n.waiting.statusReason = n.lastError = `核对整合审阅返工补丁失败（下个间隔重试）：${msg(error)}`; continue; }
+        if (!check.ready) {
+          n.waiting.statusReason = check.reason;
+          continue;
+        }
+        const evidence = commitMergedPatches(root, id, n, check.verified, check.mainHead, { auto: true });
+        if (!evidence) continue;
+        n.todo = { kind: 'revive', reason: 'patch-merged', role: n.waiting.role || 'dev', evidence, at: now(), auto: true };
+        log(`[dag] 整合审阅节点 ${id} ${evidence}，在原根 run 自动复审`);
+        continue;
+      }
       if (!Number.isFinite(n.waiting?.dueAtMs) || now() < n.waiting.dueAtMs) continue;
       pushWaitHistory(n, { ...n.waiting, revivedAt: now(), auto: true });
       n.todo = { kind: 'revive', reason: 'waiting-due', role: n.waiting?.role || 'dev', evidence: `等待到期自动复活（dueAt ${n.waiting.dueAt}）`, at: now(), auto: true };
@@ -622,7 +820,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       };
     }
     if (run.role === 'dev' && run.outcome === 'waiting') {
-      const anchorProblem = waitingAnchorProblem(run.appliedAdvance?.result?.detail || {});
+      const detail = run.appliedAdvance?.result?.detail || {};
+      const spec = root.nodes.find(x => x.id === id);
+      const anchor = String(detail.anchor ?? '').trim();
+      const hasBlockers = ['p0', 'p1', 'p2'].some(key => Number(detail[key]) > 0);
+      const explicitClean = ['p0', 'p1', 'p2'].every(key => detail[key] !== undefined && Number(detail[key]) === 0);
+      const hasDue = Boolean(parseDueAt(detail.dueAt));
+      if (isIntegrationReview(spec) && (!anchor || anchor === 'upstream') && (detail.patchWait === true || hasBlockers || (!hasDue && !explicitClean))) {
+        return parkWaiting(root, st, id, run, { patchWait: true });
+      }
+      const anchorProblem = waitingAnchorProblem(detail);
       if (anchorProblem) return failure(root, st, id, run, `waiting-unverifiable:${anchorProblem}`);
       return parkWaiting(root, st, id, run);
     }
@@ -654,6 +861,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           // 被按 nothing-to-publish 无限重派）。
           const spec = root.nodes.find(x => x.id === id);
           if (spec?.integration_review || id === 'integration-review') {
+            const detail = run.appliedAdvance?.result?.detail || {};
+            if (detail.patchWait === true || ['p0', 'p1', 'p2'].some(key => Number(detail[key]) > 0)) {
+              return parkWaiting(root, st, id, run, { patchWait: true });
+            }
             n.state = 'accepted'; n.lastError = null;
             await releaseNodeSlot(root, st, id);
             return;
@@ -882,6 +1093,22 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     }
     const role = todo.role || 'dev';
     if (todo.kind === 'revive') {
+      if (n.state === 'waiting' && n.waiting?.patchWait && !['patch-merged', 'change-approach'].includes(todo.reason)) {
+        n.waiting.checkedAt = now();
+        // 核对失败（gh/网络）也清待办：不让手工 revive 每 tick 重试，后续由 reviewWaiting 按间隔自动核对。
+        const check = await evaluatePatchWait(root, st, id, n).catch(error => ({ ready: false, reason: `核对修复 PR 失败：${msg(error)}` }));
+        if (!check.ready) {
+          n.todo = null;
+          n.waiting.statusReason = check.reason;
+          log(`[dag] 整合审阅节点 ${id} 手工 revive 未满足补丁合入条件（${check.reason}），保持等待`);
+          return;
+        }
+        if (!commitMergedPatches(root, id, n, check.verified, check.mainHead, { auto: false })) {
+          n.todo = null;
+          return;
+        }
+        todo.reason = 'patch-merged';
+      }
       const prev = latest(root, id, role);
       if (todo.reason === 'change-approach') {
         const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, prev, n),
@@ -977,7 +1204,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   const PROGRESS_WAKE = new Set(['blocked', 'gated']);
   const snapshot = (root = loadRoot(), progress = []) => {
     const st = load(root); const slots = {};
-    for (const [id, n] of Object.entries(st.nodes)) if (n.slot != null) slots[n.slot] = id;
+    for (const [id, n] of Object.entries(st.nodes)) {
+      if (n.slot != null) slots[n.slot] = id;
+      // 刚登记的修复 PR 立即可见，不必等下一 tick 镜像；已排复审待办的保留核验后的合入态。
+      if (n.state === 'waiting' && n.waiting?.patchWait && !n.todo) n.waiting.patches = registeredPatches(root, id, n.waiting);
+    }
     return { runId: root.runId, status: root.status, nodes: st.nodes, slots, approachChanges: st.approachChanges, capacity: mem ? mem.limit : MAX_SLOTS, ...(mem ? { memThrottle: mem } : {}), progress };
   };
 
@@ -992,6 +1223,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         .catch(error => log(`[dag] 节点 ${nodeId} revive 结案关联卡片失败（验收/巡检兜底）：${msg(error)}`));
       return result;
     },
+    registerPatch(input) { return store.registerReworkPatch(rootRunId, input); },
     async releaseNode(nodeId) { const root = loadRoot(); const st = load(root); if (st.nodes[nodeId]?.verifying) return false; try { return await releaseNodeSlot(root, st, nodeId); } finally { persist(root, st); } },
     async tick() {
       const root = loadRoot(); if (isTerminal(root.status)) return snapshot(root);

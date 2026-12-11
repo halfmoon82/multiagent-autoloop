@@ -4,6 +4,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
+import { withStateLock } from './detour.mjs';
+import { repoFromRemote } from './pr-review-chain.mjs';
 import path from 'node:path';
 
 export const ALLOWED_ACTIONS = Object.freeze([
@@ -333,6 +335,111 @@ const text = value => String(value ?? '').trim();
 const iso = () => new Date().toISOString();
 const newRunId = () => `dagrun-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
 
+export const PATCH_STATES = Object.freeze(['open', 'reviewed', 'merged', 'closed', 'superseded']);
+const isIntegrationNode = node => Boolean(node && (node.id === 'integration-review' || node.integration_review));
+
+export function resolveOriginalDeveloper(runs, root, targetNodeId) {
+  const id = text(targetNodeId);
+  if (!root || !id) return null;
+  const devRun = (Array.isArray(runs) ? runs : [])
+    .filter(r => belongsToRoot(r, root, runs) && r.nodeId === id && r.role === 'dev')
+    .sort((a, b) => (a.generation - b.generation) || (a.attempt - b.attempt))
+    .at(-1);
+  const saved = root.publish?.nodes?.[id] || {};
+  return text(
+    devRun?.hub?.dispatchTarget?.agent
+      || devRun?.hub?.dispatchRoute?.target?.agent
+      || devRun?.agent
+      || saved.agent
+      || devRun?.hub?.dispatchTarget?.platform
+      || devRun?.platform
+      || saved.platform
+      || (devRun ? `dev:${devRun.runId}` : ''),
+  ) || null;
+}
+
+export function normalizeReworkPatch(root, runs, input = {}) {
+  if (!root || root.nodeId !== ROOT_NODE) throw new DagRunError('NOT_ROOT', `${root?.runId || '未知'} 不是 DAG 根 run`);
+  if (isTerminal(root.status) || root.publish?.cancelRequested) {
+    throw new DagRunError('DAG_TERMINAL', `DAG ${root.runId} 已取消/终结，不得登记返工补丁`);
+  }
+  const irSpec = (root.nodes || []).find(n => n.id !== ROOT_NODE && (input.reviewNodeId ? n.id === input.reviewNodeId : isIntegrationNode(n)));
+  if (!irSpec) throw new DagRunError('NO_INTEGRATION_REVIEW', `DAG ${root.runId} 不含整合审阅节点`);
+  const irSaved = root.publish?.nodes?.[irSpec.id];
+  if (irSaved?.state !== 'waiting' || !irSaved?.waiting?.patchWait) {
+    throw new DagRunError('NOT_WAITING_FOR_PATCH', `整合审阅节点 ${irSpec.id} 当前未处于补丁等待状态（当前 ${irSaved?.state || 'pending'}）`);
+  }
+  if (root.prs?.some(pr => pr.kind === 'rework-patch' && pr.waitRunId === irSaved.waiting.runId)) {
+    throw new DagRunError('PATCH_WAIT_COMPLETE', '这一轮补丁已全部核验并提交复审');
+  }
+  const targetNodeId = text(input.targetNodeId ?? input.nodeId);
+  const targetSpec = (root.nodes || []).find(n => n.id !== ROOT_NODE && n.id === targetNodeId && !isIntegrationNode(n));
+  if (!targetNodeId || !targetSpec) {
+    throw new DagRunError('BAD_TARGET_NODE', `返工补丁必须关联本 DAG 已定义的上游业务节点：${targetNodeId || '空'}`);
+  }
+  const targetSaved = root.publish?.nodes?.[targetNodeId];
+  if (targetSaved?.state !== 'accepted') {
+    throw new DagRunError('TARGET_NOT_ACCEPTED', `目标业务节点 ${targetNodeId} 当前状态为 ${targetSaved?.state || 'pending'}，仅已 accepted 业务节点走跨 PR 补丁登记`);
+  }
+  const link = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/pull\/(\d+)\/?$/i.exec(text(input.prUrl));
+  const prNumber = Number(input.prNumber ?? input.pr ?? link?.[2]);
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+    throw new DagRunError('BAD_PATCH_PR', '缺少有效的修复 PR 编号 prNumber');
+  }
+  const repo = repoFromRemote(root.remoteUrl) || text(input.repo) || link?.[1];
+  if (!repo || (input.repo && text(input.repo).toLowerCase() !== repo.toLowerCase()) ||
+      (input.prUrl && (link?.[1].toLowerCase() !== repo.toLowerCase() || Number(link[2]) !== prNumber))) {
+    throw new DagRunError('BAD_PATCH_PR', '修复 PR 链接、项目仓库与编号必须一致');
+  }
+  const prUrl = `https://github.com/${repo}/pull/${prNumber}`;
+
+  const existing = (root.publish?.reworkPatches?.[irSpec.id] || [])
+    .find(p => p?.waitRunId === irSaved.waiting.runId && Number(p.prNumber) === prNumber) || null;
+  const discovered = resolveOriginalDeveloper(runs, root, targetNodeId);
+  const originalDeveloper = text(input.originalDeveloper) || existing?.originalDeveloper || discovered || `${targetNodeId}-dev`;
+  const assignedDeveloper = text(input.assignedDeveloper) || existing?.assignedDeveloper || originalDeveloper;
+  const reassignedReason = input.reassignedReason !== undefined
+    ? (text(input.reassignedReason) || null)
+    : (existing?.reassignedReason ?? null);
+  if (assignedDeveloper !== originalDeveloper && !reassignedReason) {
+    throw new DagRunError('REASSIGN_REASON_REQUIRED', `修复 PR #${prNumber} 改派给 ${assignedDeveloper}（原开发者 ${originalDeveloper}）时必须填写 reassignedReason`);
+  }
+  const worktree = text(input.worktree) || existing?.worktree || `.worktrees/rework-${root.runId}-${targetNodeId}`;
+  if (!path.resolve(root.project, worktree).startsWith(path.resolve(root.project, '.worktrees') + path.sep)) {
+    throw new DagRunError('SHARED_CHECKOUT_FORBIDDEN', `返工补丁必须在隔离 .worktrees/ 工作区执行，禁止使用主工作区：${worktree}`);
+  }
+  const state = text(input.state) || existing?.state || 'open';
+  if (!PATCH_STATES.includes(state)) throw new DagRunError('BAD_PATCH_STATE', `不支持的补丁状态：${state}`);
+  const reviewedHeadSha = input.reviewedHeadSha !== undefined ? (text(input.reviewedHeadSha) || null) : (existing?.reviewedHeadSha ?? null);
+  const headSha = input.headSha !== undefined
+    ? (text(input.headSha) || null)
+    : (input.reviewedHeadSha !== undefined ? reviewedHeadSha : (existing?.headSha ?? reviewedHeadSha ?? null));
+  const mergeCommit = input.mergeCommit !== undefined ? (text(input.mergeCommit) || null) : (existing?.mergeCommit ?? null);
+  const sessionId = text(input.sessionId ?? input.session) || existing?.sessionId || null;
+  const nowIso = iso();
+  return {
+    irNodeId: irSpec.id,
+    patch: {
+      targetNodeId,
+      prNumber,
+      prUrl,
+      ...(repo ? { repo } : {}),
+      originalDeveloper,
+      assignedDeveloper,
+      reassignedReason,
+      worktree,
+      headSha,
+      reviewedHeadSha,
+      mergeCommit,
+      state,
+      ...(sessionId ? { sessionId } : {}),
+      waitRunId: irSaved.waiting.runId,
+      registeredAt: existing?.registeredAt || nowIso,
+      updatedAt: nowIso,
+    },
+  };
+}
+
 export class DagRunError extends Error {
   constructor(code, message) { super(message); this.name = 'DagRunError'; this.code = code; }
 }
@@ -351,6 +458,8 @@ export function createRunStore({ directory } = {}) {
     locked.add(runId);
     try { return fn(); } finally { locked.delete(runId); }
   };
+  // 调度 CLI 与控制器都可能更新同一根 run；读、比对和原子替换共用磁盘锁。
+  const withPublishLock = (runId, fn) => withRunLock(runId, () => withStateLock({ root: directory }, fn));
 
   const unreadable = error => new DagRunError('CORRUPT_STATE', `run 状态文件损坏（blocked_unknown 语义）：${error.message}`);
   const parseRun = contents => {
@@ -630,7 +739,7 @@ export function createRunStore({ directory } = {}) {
 
     // 只允许写 publish 子对象（提交/测试/PR/WIP 引用等运行记录），状态与授权字段不可经此修改。
     updateRun(runId, patch = {}) {
-      return withRunLock(runId, () => {
+      return withPublishLock(runId, () => {
         const bad = Object.keys(patch).filter(key => !['publish', 'hub'].includes(key));
         if (bad.length) throw new DagRunError('FIELD_NOT_ALLOWED', `updateRun 不允许修改字段：${bad.join(',')}`);
         const run = getRun(runId);
@@ -680,6 +789,42 @@ export function createRunStore({ directory } = {}) {
         if (existing) return existing; // 幂等登记
         const pr = { prUrl, nodeId, state: 'open', registeredAt: iso() };
         return saveRun({ ...run, prs: [...(run.prs || []), pr] }).prs.find(entry => entry.prUrl === prUrl);
+      });
+    },
+
+    validateReworkPatch(runId, input = {}) {
+      return normalizeReworkPatch(getRun(runId), listRuns(), input);
+    },
+
+    // 登记册单独放 publish.reworkPatches（不进 publish.nodes）：控制器 tick 只整体写 nodes/approachChanges，
+    // 另一进程的调度动作写这里才不会被进行中的 tick 覆盖，控制器也无需与磁盘做合并。
+    registerReworkPatch(runId, input = {}) {
+      return withPublishLock(runId, () => {
+        const run = getRun(runId);
+        const { irNodeId, patch } = normalizeReworkPatch(run, listRuns(), input);
+        // 上一轮补丁等待（waitRunId 不同）的旧登记随本次写入清掉。
+        const prev = (run.publish?.reworkPatches?.[irNodeId] || []).filter(p => p && p.waitRunId === patch.waitRunId);
+        const idx = prev.findIndex(p => Number(p.prNumber) === patch.prNumber || p.prUrl === patch.prUrl);
+        const patches = idx >= 0 ? prev.map((p, i) => (i === idx ? patch : p)) : [...prev, patch];
+        saveRun({ ...run, publish: { ...(run.publish || {}), reworkPatches: { ...(run.publish?.reworkPatches || {}), [irNodeId]: patches } } });
+        return { nodeId: irNodeId, patch, patches };
+      });
+    },
+
+    commitReworkPatches(runId, nodeId, waiting, mergedPatches) {
+      return withPublishLock(runId, () => {
+        const run = getRun(runId);
+        const saved = run.publish?.nodes?.[nodeId]?.waiting;
+        const patches = (run.publish?.reworkPatches?.[nodeId] || []).filter(p => p.waitRunId === waiting.runId);
+        if (isTerminal(run.status) || run.publish.cancelRequested || !saved?.patchWait ||
+            saved.runId !== waiting.runId || JSON.stringify(patches) !== JSON.stringify(waiting.patches)) return false;
+        const prs = new Map((run.prs || []).map(pr => [pr.prUrl, pr]));
+        for (const patch of mergedPatches) {
+          prs.set(patch.prUrl, { ...patch, nodeId: patch.targetNodeId, kind: 'rework-patch',
+            mergedAt: prs.get(patch.prUrl)?.mergedAt || iso() });
+        }
+        saveRun({ ...run, prs: [...prs.values()] });
+        return true;
       });
     },
 
