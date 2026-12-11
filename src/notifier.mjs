@@ -15,6 +15,7 @@ import { sourceAuditTodoCards } from './opt-chain.mjs';
 import { readOptChainState } from './opt-chain-sweep.mjs';
 
 const MAX_RECENT_EVENTS = 100;
+const HAS_KIND_BADGE_RE = /【(?:普通|设计|调度)】/;
 
 function routeForDescriptor(descriptor = {}, consoleOrigin = '') {
   const click = descriptor?.click && typeof descriptor.click === 'object' ? descriptor.click : {};
@@ -22,7 +23,9 @@ function routeForDescriptor(descriptor = {}, consoleOrigin = '') {
   for (const key of ['page', 'cardId', 'runId', 'nodeId', 'sessionId', 'permissionId', 'sessionType']) {
     if (click[key] !== undefined && click[key] !== null) route[key] = truncateGraphemes(toWellFormedText(click[key]), 120, '');
   }
-  if (!route.sessionType && (descriptor?.kind === 'session-reply' || descriptor?.kind === 'permission-request') && descriptor?.sessionType) {
+  if (descriptor?.kind === 'session-reply') {
+    route.sessionType = normalizeSessionType(route.sessionType || descriptor?.sessionType || descriptor?.sessionKind, 'normal');
+  } else if (!route.sessionType && descriptor?.kind === 'permission-request' && descriptor?.sessionType) {
     route.sessionType = truncateGraphemes(toWellFormedText(descriptor.sessionType), 40, '');
   }
   const hash = route.page === 'todos' ? '#cards' : route.page === 'session' ? '#sessions' : '#overview';
@@ -35,16 +38,16 @@ function routeForDescriptor(descriptor = {}, consoleOrigin = '') {
 // 统一结构化通知事件：供 Mac 桌面客户端多控制台监听、权限恢复引导与点击直达路由消费。
 export function toNotificationEvent(descriptor = {}, { consoleName = null, consoleOrigin = '', now = Date.now } = {}) {
   const resolvedConsole = clean(descriptor.consoleName || consoleName || '') || '本机控制台';
-  const subtitle = descriptor.consoleName && descriptor.subtitle
+  const isReply = String(descriptor.kind || '') === 'session-reply';
+  const replyType = isReply ? normalizeSessionType(descriptor.sessionType ?? descriptor.sessionKind ?? descriptor.click?.sessionType, 'normal') : null;
+  const subtitle = descriptor.consoleName && descriptor.subtitle && (!isReply || HAS_KIND_BADGE_RE.test(descriptor.subtitle))
     ? clean(descriptor.subtitle)
-    : formatNotificationSubtitle({ ...descriptor, consoleName: resolvedConsole }, resolvedConsole);
+    : formatNotificationSubtitle({ ...descriptor, ...(isReply ? { sessionType: replyType } : {}), consoleName: resolvedConsole }, resolvedConsole);
   const title = truncateGraphemes(clean(descriptor.title || 'NoMoTo 通知'), 120, '…') || 'NoMoTo 通知';
   const shortBody = truncateGraphemes(clean(descriptor.shortBody || descriptor.body || ''), 240, '…');
   const longBody = cleanMultiline(descriptor.longBody || descriptor.shortBody || descriptor.body || '', 1600);
   const { route, targetUrl } = routeForDescriptor(descriptor, consoleOrigin);
   const ts = Number(typeof now === 'function' ? now() : now);
-  const isReply = String(descriptor.kind || '') === 'session-reply';
-  const replyType = isReply ? normalizeSessionType(descriptor.sessionType ?? descriptor.sessionKind, 'normal') : null;
   return {
     kind: String(descriptor.kind || ''),
     id: String(descriptor.id || ''),
@@ -69,7 +72,11 @@ export function toNotificationEvent(descriptor = {}, { consoleName = null, conso
 export function macosNotify(descriptor = {}, { platform = process.platform, spawnImpl = spawn } = {}) {
   if (platform !== 'darwin') return;
   const title = truncateGraphemes(clean(descriptor?.title || 'NoMoTo 通知'), 120, '…') || 'NoMoTo 通知';
-  const subtitle = truncateGraphemes(clean(descriptor?.subtitle || (descriptor?.kind === 'session-reply' ? formatNotificationSubtitle(descriptor) : '')), 160, '…');
+  const rawSubtitle = String(descriptor?.subtitle || '');
+  const resolvedSubtitle = descriptor?.kind === 'session-reply' && !HAS_KIND_BADGE_RE.test(rawSubtitle)
+    ? formatNotificationSubtitle(descriptor)
+    : rawSubtitle;
+  const subtitle = truncateGraphemes(clean(resolvedSubtitle), 160, '…');
   const body = cleanMultiline(descriptor?.longBody || descriptor?.shortBody || descriptor?.body || '', 1600);
   const scriptLines = subtitle
     ? ['on run argv', 'display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv) sound name "Glass"', 'end run']
@@ -239,8 +246,10 @@ export class CardNotifier {
       consoleOrigin: this.consoleOrigin,
       now: this.now,
     });
-    const outbound = (!descriptor.consoleName && this.consoleName) || (!descriptor.subtitle && event.subtitle)
-      ? { ...descriptor, ...(!descriptor.consoleName && this.consoleName ? { consoleName: this.consoleName } : {}), subtitle: event.subtitle }
+    const needsConsole = !descriptor.consoleName && this.consoleName;
+    const needsSubtitle = Boolean(event.subtitle) && event.subtitle !== descriptor.subtitle;
+    const outbound = needsConsole || needsSubtitle
+      ? { ...descriptor, ...(needsConsole ? { consoleName: this.consoleName } : {}), ...(needsSubtitle ? { subtitle: event.subtitle } : {}) }
       : descriptor;
     let result = 'sent';
     let error = null;

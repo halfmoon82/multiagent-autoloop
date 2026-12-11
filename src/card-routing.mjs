@@ -11,8 +11,8 @@ import { evaluate as defaultEvaluate, DEFAULT_VALIDATION_SET } from '../scripts/
 
 const RECENT_DECISIONS = 20;
 const MAX_INCIDENTS = 200;
-const EXHAUSTED_ESCALATION_RE = /穷尽|穷举|均失败|全部失败|所有方案|已无可行|替代方式.{0,8}失败|换打法.{0,10}失败|满\s*3\s*次.{0,12}失败|3\s*次.{0,12}仍失败|重试.{0,8}穷尽|升级给用户|升级人工/i;
-const EXHAUSTED_ATTEMPT_RE = /失败|升级|人工|穷尽|换打法/i;
+const EXHAUSTED_ESCALATION_RE = /穷尽|穷举|均失败|均报错|全部失败|所有方案|已无可行|替代方式.{0,12}(?:失败|报错|未解决|无法|无效|卡住)|换打法.{0,12}(?:失败|报错|未解决|无法|无效|卡住)|(?:满|累计|连续)?\s*[3-9]\s*次.{0,16}(?:失败|报错|仍失败|仍报错|未解决|未恢复|无法|换打法)|重试.{0,10}(?:穷尽|上限|用尽|耗尽)|升级给用户|升级人工|需人工介入|请求人工/i;
+const EXHAUSTED_ATTEMPT_RE = /失败|报错|异常|升级|人工|穷尽|换打法|未解决|卡住/i;
 
 function cardHaystack(card = {}) {
   const options = Array.isArray(card.options) ? card.options.map(o => (typeof o === 'string' ? o : o?.label || '')).join('\n') : '';
@@ -20,12 +20,19 @@ function cardHaystack(card = {}) {
 }
 
 function isExhaustedEscalation(card = {}) {
-  if (card?.exhausted === true || card?.retryExhausted === true || String(card?.escalationReason || '').toLowerCase() === 'exhausted') {
+  if (
+    card?.exhausted === true
+    || card?.retryExhausted === true
+    || card?.reescalated === true
+    || (card?.sourceCardId !== undefined && card?.sourceCardId !== null)
+    || (Number(card?.revision) > 1 && card?.originId !== undefined && card?.originId !== null)
+    || String(card?.escalationReason || '').toLowerCase() === 'exhausted'
+  ) {
     return true;
   }
   const haystack = cardHaystack(card);
   if (EXHAUSTED_ESCALATION_RE.test(haystack)) return true;
-  const attempts = Number(card?.failedAttempts ?? card?.attempts ?? 0);
+  const attempts = Number(card?.failedAttempts ?? card?.attempts ?? card?.retryCount ?? card?.retries ?? card?.attempt ?? 0);
   return Number.isFinite(attempts) && attempts >= 3 && EXHAUSTED_ATTEMPT_RE.test(haystack);
 }
 
@@ -33,7 +40,7 @@ function evaluateRulesSync(rules = DEFAULT_RULES, samples = DEFAULT_VALIDATION_S
   const result = { total: samples.length, humanGateFalseAuto: 0, autoRoutedCorrect: 0, autoRoutedWrong: 0, mismatches: [] };
   for (const sample of samples) {
     const base = routeCard({ title: sample.title, text: sample.text || '' }, { rules, ruleVersion: 'eval', mode: 'active' });
-    const d = base.route === 'scheduler' && isExhaustedEscalation(sample)
+    const d = base.route !== 'human' && isExhaustedEscalation(sample)
       ? { ...base, route: 'human', autoRoute: false, hardGateHits: [...new Set([...base.hardGateHits, 'exhausted'])] }
       : base;
     if (d.autoRoute && sample.expected === 'human') result.humanGateFalseAuto += 1;
@@ -50,7 +57,10 @@ function sha16(text) {
 }
 
 function normalizeScope(card = {}) {
-  const raw = String(card.nodeId || card.node || card.rule || card.lane || 'default').trim();
+  const raw = String(card.nodeId || card.node || card.rule || card.lane || 'default')
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   return raw ? raw.slice(0, 80) : 'default';
 }
 
@@ -63,11 +73,36 @@ function deriveRootCauseHash(card = {}, features = {}) {
 }
 
 function buildIncidentIdentity(card = {}, project = null, features = {}) {
+  const hasExplicitScope = Boolean(String(card.nodeId || card.node || card.rule || card.lane || '').trim());
+  const hasExplicitCause = Boolean(String(card.rootCauseKey ?? card.errorKey ?? card.causeKey ?? '').trim());
   const projectKey = project ? (path.isAbsolute(String(project)) ? path.resolve(String(project)) : String(project).trim()) : 'unknown';
   const scope = normalizeScope(card);
   const rootCauseKey = deriveRootCauseHash(card, features);
   const incidentKey = sha16(`${projectKey}\0${scope}\0${rootCauseKey}`);
-  return { incidentKey, scope, rootCauseKey };
+  const coalescable = Boolean(project) || hasExplicitCause || hasExplicitScope;
+  return { incidentKey, scope, rootCauseKey, coalescable };
+}
+
+function sanitizeIncidentEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const incidentKey = typeof entry.incidentKey === 'string' && entry.incidentKey ? entry.incidentKey.slice(0, 32) : '';
+  if (!incidentKey || entry.primaryCardId === undefined || entry.primaryCardId === null) return null;
+  const mergedCardIds = Array.isArray(entry.mergedCardIds)
+    ? entry.mergedCardIds.filter(id => id !== undefined && id !== null).slice(-MAX_INCIDENTS)
+    : [];
+  const delegatedAt = Number(entry.delegatedAt);
+  const lastMergedAt = entry.lastMergedAt == null ? null : Number(entry.lastMergedAt);
+  return {
+    incidentKey,
+    scope: String(entry.scope || 'default').slice(0, 80),
+    rootCauseKey: String(entry.rootCauseKey || '').slice(0, 40),
+    primaryCardId: entry.primaryCardId,
+    eventId: typeof entry.eventId === 'string' ? entry.eventId.slice(0, 160) : null,
+    mergedCardIds,
+    count: Math.max(1, 1 + mergedCardIds.length),
+    delegatedAt: Number.isFinite(delegatedAt) ? delegatedAt : 0,
+    lastMergedAt: Number.isFinite(lastMergedAt) ? lastMergedAt : null,
+  };
 }
 
 // 幂等键：只比较规则语义，不受对象键顺序影响；与 store.createVersion 存的规则顺序一致。
@@ -105,7 +140,26 @@ export function createCardRouting({
   defaultActive = false, eagerActivate = defaultActive,
   onError = () => {}, resolveProject = null,
 } = {}) {
-  store = store || createCardFilterStore(loadSnapshot(persistFile));
+  const initialSnapshot = loadSnapshot(persistFile);
+  store = store || createCardFilterStore(initialSnapshot);
+  const incidents = new Map(); // 同因重复工程故障合并留痕：incidentKey -> sanitized trace
+  const restoreIncidents = list => {
+    incidents.clear();
+    if (!Array.isArray(list)) return;
+    for (const raw of list.slice(-MAX_INCIDENTS)) {
+      const entry = sanitizeIncidentEntry(raw);
+      if (entry) incidents.set(entry.incidentKey, entry);
+    }
+  };
+  const serializeIncidents = () => [...incidents.values()].slice(-MAX_INCIDENTS).map(item => ({
+    ...item,
+    mergedCardIds: [...item.mergedCardIds],
+  }));
+  const fullSnapshot = () => {
+    const base = store.snapshot();
+    return incidents.size ? { ...base, incidents: serializeIncidents() } : base;
+  };
+  restoreIncidents(initialSnapshot.incidents);
   // 决策去重：同一卡在同一版本/模式/路由下只记一条，避免每轮轮询刷审计。重启后由已存决策重建。
   const recorded = new Set(store.decisions().map(item => `${item.cardId}|${item.ruleVersion}|${item.mode}|${item.route}`));
   const rebuildRecorded = () => {
@@ -125,13 +179,15 @@ export function createCardRouting({
     const stamp = snapshotStamp();
     if (stamp === lastStamp) return;
     lastStamp = stamp;
-    store.reload(loadSnapshot(persistFile));
+    const snap = loadSnapshot(persistFile);
+    store.reload(snap);
     rebuildRecorded();
+    restoreIncidents(snap.incidents);
   };
   const persist = () => {
     if (!persistFile) return;
     try {
-      saveSnapshot(persistFile, store.snapshot());
+      saveSnapshot(persistFile, fullSnapshot());
       lastStamp = snapshotStamp();
     } catch (error) { onError(error); }
   };
@@ -166,12 +222,11 @@ export function createCardRouting({
     persist();
   };
   const failedAt = new Map(); // 退回失败的退避，避免重试风暴
-  const incidents = new Map(); // 同因重复工程故障合并留痕：incidentKey -> sanitized trace
   let running = null;
 
   const pruneIncidents = ts => {
     for (const [key, entry] of incidents) {
-      if (ts - entry.delegatedAt >= coalesceWindowMs) incidents.delete(key);
+      if (ts - entry.delegatedAt >= coalesceWindowMs && entry.mergedCardIds.length === 0) incidents.delete(key);
     }
     while (incidents.size > MAX_INCIDENTS) incidents.delete(incidents.keys().next().value);
   };
@@ -183,8 +238,8 @@ export function createCardRouting({
     const rules = current.version ? current.rules : DEFAULT_RULES;
     const features = extractFeatures(card);
     const rawDecision = await routeCardAsync(card, { rules, ruleVersion: current.version, mode: current.mode, model });
-    // 穷尽 3 次换打法升级卡严禁误退回（与六类人工门禁同级兜底）。
-    const decision = rawDecision.route === 'scheduler' && isExhaustedEscalation(card)
+    // 穷尽 3 次换打法与调度重新升级卡严禁误退回（与六类人工门禁同级兜底）。
+    const decision = rawDecision.route !== 'human' && isExhaustedEscalation(card)
       ? {
         ...rawDecision,
         route: 'human',
@@ -210,9 +265,9 @@ export function createCardRouting({
     if (!resolvedProject && typeof resolveProject === 'function') {
       try { resolvedProject = await resolveProject(card); } catch { resolvedProject = null; }
     }
-    const { incidentKey, scope, rootCauseKey } = buildIncidentIdentity(card, resolvedProject, features);
+    const { incidentKey, scope, rootCauseKey, coalescable } = buildIncidentIdentity(card, resolvedProject, features);
     pruneIncidents(ts);
-    const leader = incidents.get(incidentKey);
+    const leader = coalescable ? incidents.get(incidentKey) : null;
     if (leader && ts - leader.delegatedAt < coalesceWindowMs && String(leader.primaryCardId) !== String(card.id)) {
       try {
         await resolveCard(card.id, `已合并至同因调度退回（原卡 #${leader.primaryCardId}）`);
@@ -221,6 +276,7 @@ export function createCardRouting({
           leader.mergedCardIds.push(card.id);
           leader.count = 1 + leader.mergedCardIds.length;
           leader.lastMergedAt = ts;
+          persist();
         }
         return { cardId: card.id, applied: true, merged: true, mergedInto: leader.primaryCardId, incidentKey, route: decision.route };
       } catch (error) {
@@ -238,7 +294,7 @@ export function createCardRouting({
         ...(resolveProject ? { resolveProject: resolvedProject ? () => resolvedProject : resolveProject } : {}),
       });
       failedAt.delete(card.id);
-      if (!leader || String(leader.primaryCardId) !== String(card.id)) {
+      if (coalescable && (!leader || String(leader.primaryCardId) !== String(card.id) || ts - leader.delegatedAt >= coalesceWindowMs)) {
         incidents.set(incidentKey, {
           incidentKey,
           scope,
@@ -250,6 +306,7 @@ export function createCardRouting({
           delegatedAt: ts,
           lastMergedAt: null,
         });
+        persist();
       }
       return { cardId: card.id, applied: true, incidentKey, route: decision.route };
     } catch (error) {
@@ -334,7 +391,7 @@ export function createCardRouting({
       });
       store.recordValidation(v.version, result);
       if (persistFile) {
-        try { saveSnapshot(persistFile, store.snapshot()); lastStamp = snapshotStamp(); }
+        try { saveSnapshot(persistFile, fullSnapshot()); lastStamp = snapshotStamp(); }
         catch (error) { throw new CardFilterError(`快照写入失败：${error.message}`, 'SNAPSHOT_WRITE_FAILED'); }
       }
       return { published: true, created: true, version: v.version, mode: store.current().mode, evaluation };

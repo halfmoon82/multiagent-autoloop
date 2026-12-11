@@ -34,11 +34,34 @@ const WEB_SECRET_PATTERNS = Object.freeze([
   [/\bBearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer [已隐藏]'],
 ]);
 
+const WEB_GRAPHEME_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('zh', { granularity: 'grapheme' })
+  : null;
+
+function toWellFormedWebText(value) {
+  const raw = String(value ?? '');
+  if (typeof raw.toWellFormed === 'function') return raw.toWellFormed();
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = raw.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { out += raw[i] + raw[i + 1]; i += 1; continue; }
+      out += '\ufffd';
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\ufffd';
+    } else out += raw[i];
+  }
+  return out;
+}
+
 function cleanWebText(value, max = 240) {
-  let text = String(value ?? '');
+  let text = toWellFormedWebText(value);
   for (const [pattern, replacement] of WEB_SECRET_PATTERNS) text = text.replace(pattern, replacement);
   text = text.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
-  const units = Array.from(text);
+  const units = WEB_GRAPHEME_SEGMENTER
+    ? Array.from(WEB_GRAPHEME_SEGMENTER.segment(text), item => item.segment)
+    : Array.from(text);
   return units.length <= max ? text : units.slice(0, max).join('');
 }
 
@@ -48,7 +71,7 @@ export function formatWebNotificationSubtitle(event = {}, fallbackConsole = '本
   const rawProject = String(src.project ?? src.cwd ?? '').trim().replace(/[/\\]+$/, '');
   const project = cleanWebText(rawProject ? (rawProject.split(/[/\\]/).filter(Boolean).pop() || rawProject) : '', 60) || '未识别';
   if (String(src.kind || '') === 'session-reply') {
-    const rawKind = String(src.sessionType ?? src.sessionKind ?? src.route?.sessionType ?? '').trim();
+    const rawKind = String(src.sessionType ?? src.sessionKind ?? src.route?.sessionType ?? src.click?.sessionType ?? '').trim();
     const badge = SESSION_KIND_BADGES[VALID_SESSION_KINDS.has(rawKind) ? rawKind : 'normal'];
     return `${consoleLabel} · ${project} · ${badge}`;
   }
@@ -60,7 +83,7 @@ export function renderNotificationBanner(doc, event = {}, { onClick = null, win 
   if (!doc || typeof doc.createElement !== 'function') return null;
   const src = event && typeof event === 'object' ? event : {};
   const isReply = String(src.kind || '') === 'session-reply';
-  const rawKind = String(src.sessionType ?? src.sessionKind ?? src.route?.sessionType ?? '').trim();
+  const rawKind = String(src.sessionType ?? src.sessionKind ?? src.route?.sessionType ?? src.click?.sessionType ?? '').trim();
   const badge = isReply ? SESSION_KIND_BADGES[VALID_SESSION_KINDS.has(rawKind) ? rawKind : 'normal'] : '';
   const banner = doc.createElement('div');
   banner.className = 'notice notify-live-banner';
@@ -341,9 +364,47 @@ export function mountNotifyPermissionBanner({
   return { element: banner, refresh };
 }
 
+export function mountLiveNotificationBanner({
+  doc = typeof document !== 'undefined' ? document : null,
+  win = typeof window !== 'undefined' ? window : null,
+  container = null,
+  onClick = null,
+} = {}) {
+  if (!doc || !win) return null;
+  const host = container || doc.querySelector?.('main');
+  if (!host) return null;
+  let current = null;
+  const clear = () => {
+    if (current) { current.remove?.(); current = null; }
+  };
+  const show = event => {
+    clear();
+    const banner = renderNotificationBanner(doc, event, { onClick, win });
+    if (!banner) return null;
+    if (typeof host.insertBefore === 'function' && host.children?.length) {
+      host.insertBefore(banner, host.children[0]);
+    } else {
+      host.appendChild(banner);
+    }
+    current = banner;
+    return banner;
+  };
+  const onNotify = ev => show(ev?.detail || {});
+  win.addEventListener?.('nomoto:notification', onNotify);
+  return {
+    show,
+    clear,
+    dispose: () => {
+      win.removeEventListener?.('nomoto:notification', onNotify);
+      clear();
+    },
+  };
+}
+
 if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   try {
     const controller = mountNotifyPermissionBanner();
+    mountLiveNotificationBanner();
     window.addEventListener?.('focus', () => controller?.refresh());
     window.addEventListener?.('nomoto:notification-click', event => routeFromNotificationClick(window, event?.detail || {}));
     if (window.__nomotoPendingNotificationRoute) {

@@ -296,3 +296,116 @@ test('设计基线 verifier（session-reply-kind-badge）实现核对全部通�
   });
   assert.equal(result.ok, true, JSON.stringify(result.checks.filter(c => !c.ok)));
 });
+
+test('边界回归：缺省 sessionType 的 session-reply 路由仍补齐 normal，旧副标题被升级为小标题，网页横幅字素截断且响应实时通知事件', async () => {
+  // 1. toNotificationEvent 与 macosNotify：手造缺 sessionType 或带旧式「设计会话」副标题的 session-reply 仍输出规范小标题
+  const evFallback = toNotificationEvent(
+    {
+      kind: 'session-reply',
+      id: 'session-reply:s-missing-kind',
+      key: 'session-reply:s-missing-kind:1@t1',
+      title: 'Autoloop 普通会话有新回复',
+      project: 'nomoto',
+      click: { page: 'session', sessionId: 's-missing-kind' },
+      shortBody: '完成检查',
+    },
+    { consoleName: '书房控制台' },
+  );
+  assert.equal(evFallback.subtitle, '书房控制台 · nomoto · 【普通】');
+  assert.equal(evFallback.route.sessionType, 'normal', '缺省 sessionType 的 session-reply 路由应兜底为 normal');
+
+  const evLegacySub = toNotificationEvent(
+    {
+      kind: 'session-reply',
+      id: 'session-reply:s-legacy',
+      key: 'session-reply:s-legacy:1@t1',
+      title: 'Autoloop 设计会话有新回复',
+      consoleName: '书房控制台',
+      subtitle: '书房控制台 · nomoto · 设计会话',
+      project: 'nomoto',
+      sessionType: 'design',
+      click: { page: 'session', sessionId: 's-legacy' },
+      shortBody: '稿件就绪',
+    },
+    { consoleName: '书房控制台' },
+  );
+  assert.equal(evLegacySub.subtitle, '书房控制台 · nomoto · 【设计】', '旧格式副标题应升级为【设计】小标题');
+
+  const spawned = [];
+  macosNotify(
+    {
+      kind: 'session-reply',
+      title: 'Autoloop 调度会话有新回复',
+      consoleName: '书房控制台',
+      subtitle: '书房控制台 · nomoto · 调度会话',
+      project: 'nomoto',
+      sessionType: 'scheduling',
+      shortBody: '节点推进',
+    },
+    { platform: 'darwin', spawnImpl: (cmd, args) => { spawned.push({ cmd, args }); return { on() {} }; } },
+  );
+  const macSub = spawned[0].args.slice(spawned[0].args.indexOf('--') + 1)[2];
+  assert.equal(macSub, '书房控制台 · nomoto · 【调度】', 'macosNotify 应对缺少【】小标题的 session-reply 自动补齐规范副标题');
+
+  // 2. notify-banner：click.sessionType 兜底、孤立代理项/Emoji 字素安全截断、实时通知事件挂载横幅
+  assert.equal(
+    formatWebNotificationSubtitle({
+      kind: 'session-reply',
+      consoleName: '书房控制台',
+      project: 'nomoto',
+      click: { page: 'session', sessionId: 's1', sessionType: 'scheduling' },
+    }),
+    '书房控制台 · nomoto · 【调度】',
+  );
+  const emojiSub = formatWebNotificationSubtitle({
+    kind: 'session-reply',
+    consoleName: `A\uD83D${'👨‍👩‍👧‍👦'.repeat(70)}`,
+    project: 'nomoto',
+    sessionType: 'design',
+  });
+  assert.equal(emojiSub.isWellFormed(), true, '网页横幅副标题不得产生非法 UTF-16 代理对');
+  assert.ok(emojiSub.endsWith(' · nomoto · 【设计】'));
+
+  const { mountLiveNotificationBanner } = await import('../public/notify-banner.mjs');
+  const makeEl = tag => ({
+    tag,
+    className: '',
+    textContent: '',
+    attrs: {},
+    children: [],
+    listeners: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    appendChild(child) { this.children.push(child); return child; },
+    insertBefore(child, ref) {
+      const idx = this.children.indexOf(ref);
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.unshift(child);
+      return child;
+    },
+    remove() { this.removed = true; },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    click() { for (const fn of this.listeners.click || []) fn(); },
+  });
+  const main = makeEl('main');
+  const winListeners = {};
+  const doc = {
+    createElement: tag => makeEl(tag),
+    querySelector: sel => (sel === 'main' ? main : null),
+  };
+  const win = {
+    document: doc,
+    addEventListener: (type, fn) => { (winListeners[type] ||= []).push(fn); },
+    removeEventListener: (type, fn) => {
+      if (winListeners[type]) winListeners[type] = winListeners[type].filter(f => f !== fn);
+    },
+  };
+  const live = mountLiveNotificationBanner({ doc, win, container: main });
+  assert.ok(live && typeof live.show === 'function' && typeof live.dispose === 'function');
+  for (const fn of winListeners['nomoto:notification'] || []) {
+    fn({ detail: { kind: 'session-reply', title: '新回复', consoleName: '书房控制台', project: 'nomoto', sessionType: 'scheduling', shortBody: '任务已完成' } });
+  }
+  assert.equal(main.children.length, 1);
+  const subEl = main.children[0].children.find(el => el.className.includes('notify-banner-subtitle'));
+  assert.equal(subEl?.textContent, '书房控制台 · nomoto · 【调度】');
+  live.dispose();
+});

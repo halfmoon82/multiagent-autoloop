@@ -245,3 +245,90 @@ test('六类人工门禁、未知/冲突及穷尽 3 次换打法升级卡评测�
   assert.equal(notes.length, 1, '只有穷尽升级卡通知用户，普通工程卡静默退回');
   assert.equal(notes[0].click.cardId, 501);
 });
+
+test('同因合并留痕重启持久保留，且未知项目无显式根因不跨项目误合并', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'card-routing-incident-persist-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'card-router', 'store.json');
+  let clock = 1_700_000_000_000;
+  const events = [];
+  const resolves = [];
+  const make = () => createCardRouting({
+    persistFile: file,
+    defaultActive: true,
+    delegateStore: createCardDelegateStore(),
+    postEvent: async ev => { events.push(ev); return { event: events.length }; },
+    resolveCard: async (id, reason) => { resolves.push({ id, reason }); },
+    now: () => clock,
+    onError: () => {},
+  });
+
+  const first = make();
+  const c1 = engCard(601, { project: '/w/app', rule: 'dag-build', rootCauseKey: 'tsc-missing-export' });
+  assert.deepEqual(await first.routeOpenCards([c1]), [601]);
+  assert.equal(events.length, 1);
+
+  // 模拟控制台重启（仍在合并窗口内）：同因重复卡 602 必须继续合并至 601，不重复发事件
+  clock += 60_000;
+  const restarted = make();
+  const c2 = engCard(602, { project: '/w/app', rule: 'dag-build', rootCauseKey: 'tsc-missing-export' });
+  assert.deepEqual(await restarted.routeOpenCards([c2]), [602]);
+  assert.equal(events.length, 1, '重启后同因重复卡不得重复派发调度事件');
+  assert.equal(resolves.length, 2);
+  assert.match(resolves[1].reason, /601/);
+
+  // 再重启一次：status().mergedIncidents 仍保留合并留痕
+  const restartedAgain = make();
+  const merged = restartedAgain.status().mergedIncidents;
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].primaryCardId, 601);
+  assert.deepEqual(merged[0].mergedCardIds, [602]);
+  assert.equal(merged[0].count, 2);
+
+  // 未知项目且无 rule/node/rootCauseKey 的两张通用卡不得跨项目误合并
+  const u1 = { id: 701, state: 'open', title: '修复构建报错', text: '编译报错' };
+  const u2 = { id: 702, state: 'open', title: '修复构建报错', text: '编译报错' };
+  assert.deepEqual(await restartedAgain.routeOpenCards([u1, u2]), [701, 702]);
+  assert.equal(events.length, 3, '未知项目无显式根因的两张卡应各自独立退回，禁止误合并丢卡');
+});
+
+test('调度重新升级卡（sourceCardId/reescalated/换打法报错）绝不误退回或被同因合并吞掉', async () => {
+  const events = [];
+  const resolves = [];
+  const routing = createCardRouting({
+    defaultActive: true,
+    delegateStore: createCardDelegateStore(),
+    postEvent: async ev => { events.push(ev); return { event: events.length }; },
+    resolveCard: async (id, reason) => { resolves.push({ id, reason }); },
+    onError: () => {},
+  });
+
+  // 先退回普通工程卡 801，建立活跃同因 leader
+  const c1 = engCard(801, { project: '/w/app', rule: 'dag-build', title: '修复构建报错' });
+  assert.deepEqual(await routing.routeOpenCards([c1]), [801]);
+  assert.equal(events.length, 1);
+
+  // 调度处理失败后重新升级（buildEscalationCard 形态：同 rootCauseKey + sourceCardId + revision=2 + originId），严禁再自动退回或被合并结案
+  const reescalated = engCard(802, {
+    project: '/w/app',
+    rule: 'dag-build',
+    title: '修复构建报错',
+    originId: 801,
+    sourceCardId: 801,
+    revision: 2,
+    text: '单元测试失败，出现堆栈报错；无法自动判断回退边界，请确认',
+  });
+  const phraseVariants = [
+    reescalated,
+    { id: 803, state: 'open', project: '/w/app', rule: 'dag-build', title: '构建报错 3 次换打法仍报错', text: '已更换模型仍未解决' },
+    { id: 804, state: 'open', project: '/w/app', rule: 'dag-build', title: '测试报错待确认', text: '已重试 3 次均报错', retryCount: 3 },
+  ];
+  assert.deepEqual(await routing.routeOpenCards(phraseVariants), [], '重新升级卡与 3 次换打法报错卡严禁误退回或吞并');
+  assert.equal(events.length, 1);
+  assert.equal(resolves.length, 1);
+  const decisions = routing.store.decisions();
+  for (const id of [802, 803, 804]) {
+    const rec = decisions.find(d => d.cardId === id);
+    assert.equal(rec?.route, 'human', `卡 #${id} 应落入 human 门禁`);
+  }
+});
