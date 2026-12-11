@@ -41,6 +41,7 @@ export function createPreloadApi({ ipcRenderer, isShell = false, getPermission =
 
   const nomotoShell = Object.freeze({
     getState: () => ipcRenderer.invoke('desktop:get-state'),
+    unlock: () => ipcRenderer.invoke('desktop:unlock'),
     onStateChange(listener) {
       if (typeof listener !== 'function' || typeof ipcRenderer.on !== 'function') return () => {};
       const wrapped = (_event, state) => listener(state);
