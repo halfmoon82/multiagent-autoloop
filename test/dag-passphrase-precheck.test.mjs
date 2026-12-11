@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDagService, createDagFromPassphrase, parseDispatchPassphrase } from '../src/dag-service.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
+import { resumeArchivedSession } from '../src/session-archive.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { loadNativePlan } from '../src/dag-plan.mjs';
 import { createPlanDigest } from '../src/vibe-plan.mjs';
@@ -306,55 +307,112 @@ test('UI 计划设计预检超过等待阈值时返回 202 进度，且在途重
   assert.equal(env.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 1);
 });
 
-test('越界拦截：错项目、planDigest 变更、未确认计划、请求高风险动作、缺消费者规则、非调度会话与非明确口令一律拒绝建链', async t => {
+test('越界拦截：错项目、planDigest 变更、未确认计划、请求高风险动作、缺消费者规则、非调度会话与非明确口令一律不建链并保留会话消息可达', async t => {
   const env = setupEnv(t);
   const loaded = loadNativePlan({ projectRoot: env.projectA, planId: '2026-12-11-demo-plan' });
   const actualDigest = createPlanDigest({ ...loaded, authorizationSnapshot: null });
+  const cfg = env.manager.hubScheduling.hubConfig;
 
-  // 1. 错项目（口令指向 alpha-app 或在 beta-app 上提交只存在于 alpha-app 的口令）
+  // 0. 伪项目根（控制台安装目录/运行目录）作为会话绑定项目本身：入队前直接拦截，0 Hub 事件投递
   await assert.rejects(
     env.manager.start({
       kind: 'scheduling',
-      project: env.projectB,
-      prompt: `项目：${env.projectA} 请按 docs/dag-plans/2026-12-11-demo-plan.json 建链派发`,
+      project: env.consoleDir,
+      prompt: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
+    }),
+    /控制台|业务项目/,
+  );
+  assert.equal(env.hubPosts.length, 0, '伪项目根入队前拦截，零 Hub 事件投递');
+
+  // 1. 错项目：服务端 createDagFromPassphrase 明确抛错；会话发送消息时不建链、不 409 拒发消息，并回传可读原因供调度解释/处理
+  await assert.rejects(
+    createDagFromPassphrase(cfg, {
+      sessionKind: 'scheduling',
+      sessionProject: env.projectB,
+      text: `项目：${env.projectA} 请按 docs/dag-plans/2026-12-11-demo-plan.json 建链派发`,
     }),
     /错项目|项目不匹配|不一致/,
   );
   await assert.rejects(
-    env.manager.start({
-      kind: 'scheduling',
-      project: env.projectB,
-      prompt: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
+    createDagFromPassphrase(cfg, {
+      sessionKind: 'scheduling',
+      sessionProject: env.projectB,
+      text: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
     }),
     /未找到|项目/,
   );
-  assert.equal(env.hubPosts.length, 0, '入队前拦截错项目，零 Hub 事件投递');
+  const wrongProjSession = await env.manager.start({
+    kind: 'scheduling',
+    project: env.projectB,
+    prompt: `项目：${env.projectA} 请按 docs/dag-plans/2026-12-11-demo-plan.json 建链派发`,
+  });
+  assert.equal(wrongProjSession.passphraseDag?.ok, false);
+  assert.equal(wrongProjSession.passphraseDag?.created, false);
+  assert.equal(wrongProjSession.passphraseDag?.code, 'WRONG_PROJECT');
+  assert.match(wrongProjSession.passphraseDag?.reason || '', /错项目|不一致/);
 
   // 2. planDigest 不符 / 变更
+  assert.notEqual(actualDigest, 'f'.repeat(64));
   await assert.rejects(
-    env.manager.start({
-      kind: 'scheduling',
-      project: env.projectA,
-      prompt: `请按 docs/dag-plans/2026-12-11-demo-plan.json（planDigest: ${'f'.repeat(64)}）建链派发`,
+    createDagFromPassphrase(cfg, {
+      sessionKind: 'scheduling',
+      sessionProject: env.projectA,
+      text: `请按 docs/dag-plans/2026-12-11-demo-plan.json（planDigest: ${'f'.repeat(64)}）建链派发`,
     }),
     /planDigest|摘要/,
   );
-  assert.notEqual(actualDigest, 'f'.repeat(64));
 
-  // 3. 未确认计划（status !== 'confirmed'）
+  // 3. 未确认计划（status !== 'confirmed'）：服务端拒绝建链；HTTP 会话发消息不报 409 拒发（P2-1）
   writeConfirmedPlan(env.projectA, '2026-12-11-draft-plan', { status: 'draft' });
   await assert.rejects(
-    env.manager.start({
+    createDagFromPassphrase(cfg, {
+      sessionKind: 'scheduling',
+      sessionProject: env.projectA,
+      text: '请按计划 docs/dag-plans/2026-12-11-draft-plan.json 建链派发',
+    }),
+    /confirmed|未确认|已确认/,
+  );
+  const server = createConsoleServer({
+    hubUrl: 'http://127.0.0.1:1',
+    ownerKey: 'k',
+    sourceKey: 'src-secret',
+    sourceName: 'local',
+    host: '127.0.0.1',
+    root: env.root,
+    rulesFile: env.rulesFile,
+    projectRoots: [env.projectsRoot],
+    consoleDir: env.consoleDir,
+    dagService: env.dagService,
+  }, env.manager);
+  const baseUrl = await listen(server);
+  t.after(() => close(server));
+
+  const draftStartRes = await fetch(`${baseUrl}/api/scheduling-sessions`, {
+    method: 'POST',
+    headers: HEADERS,
+    body: JSON.stringify({
       kind: 'scheduling',
       project: env.projectA,
       prompt: '请按计划 docs/dag-plans/2026-12-11-draft-plan.json 建链派发',
     }),
-    /confirmed|未确认|已确认/,
-  );
+  });
+  assert.equal(draftStartRes.status, 201, '预检失败不得以 409 拒发整条会话消息');
+  const draftSession = await draftStartRes.json();
+  assert.equal(draftSession.passphraseDag?.ok, false);
+  assert.equal(draftSession.passphraseDag?.code, 'PLAN_NOT_CONFIRMED');
+  assert.match(draftSession.passphraseDag?.reason || '', /confirmed|已确认/);
+
+  // 询问 draft 计划为何建链失败：属于诊断提问而非口令，正常发送且不触发口令建链（P2-1）
+  const askWhyRes = await fetch(`${baseUrl}/api/scheduling-sessions/${draftSession.id}/messages`, {
+    method: 'POST',
+    headers: HEADERS,
+    body: JSON.stringify({ text: '为什么按计划 docs/dag-plans/2026-12-11-draft-plan.json 建链失败了？' }),
+  });
+  assert.equal(askWhyRes.status, 200);
 
   // 4. 请求未批准高风险动作（代码参数或口令文本夹带 deploy/release 等高风险动作）
   await assert.rejects(
-    createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+    createDagFromPassphrase(cfg, {
       sessionKind: 'scheduling',
       sessionProject: env.projectA,
       text: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
@@ -362,18 +420,17 @@ test('越界拦截：错项目、planDigest 变更、未确认计划、请求高
     }),
     /高风险动作|deploy/,
   );
-  await assert.rejects(
-    env.manager.start({
-      kind: 'scheduling',
-      project: env.projectA,
-      prompt: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发，并开启高风险动作 deploy 与 release',
-    }),
-    /高风险动作|deploy|release/,
+  const highRiskSend = await env.manager.send(
+    draftSession.id,
+    '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发，并开启高风险动作 deploy 与 release',
   );
+  assert.equal(highRiskSend.passphraseDag?.ok, false);
+  assert.equal(highRiskSend.passphraseDag?.code, 'HIGH_RISK_ACTION_DENIED');
+  assert.match(highRiskSend.passphraseDag?.reason || '', /高风险动作|deploy|release/);
 
   // 5. 非调度会话（normal / design）一律拒绝口令建链
   await assert.rejects(
-    createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+    createDagFromPassphrase(cfg, {
       sessionKind: 'normal',
       sessionProject: env.projectA,
       text: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
@@ -381,10 +438,26 @@ test('越界拦截：错项目、planDigest 变更、未确认计划、请求高
     /非调度会话|普通会话/,
   );
 
-  // 6. 非明确口令文本（仅出现计划/DAG 关键词或反问句）不建链
-  assert.equal(parseDispatchPassphrase('帮我看看 DAG 计划为什么停了').isPassphraseCandidate, false);
+  // 6. 非明确口令文本（否定句、暂缓指令、进度提问、失败诊断提问）一律不判为口令、不建链（P1）
+  const nonPassphraseCases = [
+    '帮我看看 DAG 计划为什么停了',
+    '不要按 docs/dag-plans/2026-12-11-demo-plan.json 派发',
+    '先别推进 docs/dag-plans/2026-12-11-demo-plan.json',
+    '先别按计划 2026-12-11-demo-plan 推进',
+    'docs/dag-plans/2026-12-11-demo-plan.json 推进到哪了？',
+    '计划 2026-12-11-demo-plan 推进到哪了',
+    '为什么按计划 docs/dag-plans/2026-12-11-draft-plan.json 建链失败？',
+    '询问 docs/dag-plans/2026-12-11-draft-plan.json 为何建链失败',
+    '能不能按 docs/dag-plans/2026-12-11-demo-plan.json 派发？',
+  ];
+  for (const sample of nonPassphraseCases) {
+    const res = parseDispatchPassphrase(sample);
+    assert.equal(res.ok, false, `不应判为有效口令：${sample}`);
+    assert.equal(res.isPassphraseCandidate, false, `不应判为候选口令：${sample}`);
+    await env.manager.send(draftSession.id, sample);
+  }
   await assert.rejects(
-    createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+    createDagFromPassphrase(cfg, {
       sessionKind: 'scheduling',
       sessionProject: env.projectA,
       text: '只是随口提一句计划与 DAG 关键词，不要建链',
@@ -392,19 +465,30 @@ test('越界拦截：错项目、planDigest 变更、未确认计划、请求高
     /口令|授权/,
   );
 
-  // 7. 缺 DAG 消费者规则（assertDagConsumers 预检拦截）
+  // 7. 缺 DAG 消费者规则（assertDagConsumers 预检拦截建链，同时保留调度会话接收消息以自愈接线）
   const unroutedProject = makeGitRepo(path.join(env.projectsRoot, 'gamma-app'));
   writeConfirmedPlan(unroutedProject, '2026-12-11-demo-plan');
   await assert.rejects(
-    env.manager.start({
-      kind: 'scheduling',
-      project: unroutedProject,
-      prompt: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
+    createDagFromPassphrase(cfg, {
+      sessionKind: 'scheduling',
+      sessionProject: unroutedProject,
+      text: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
     }),
     /接收者|接线/,
   );
+  const unroutedSession = await env.manager.start({
+    kind: 'scheduling',
+    project: unroutedProject,
+    prompt: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
+  });
+  assert.equal(unroutedSession.passphraseDag?.ok, false);
+  assert.equal(unroutedSession.passphraseDag?.code, 'DAG_WIRING_REQUIRED');
+  const contextDir = path.join(env.root, 'scheduling-context');
+  const unroutedCtx = readdirSync(contextDir).find(name => name.startsWith(`${unroutedSession.id}-turn1-`));
+  assert.ok(unroutedCtx, '预检未通过时仍应落盘调度资料供调度会话自愈');
+  assert.match(readFileSync(path.join(contextDir, unroutedCtx), 'utf8'), /未自动建链|DAG_WIRING_REQUIRED/);
 
-      assert.equal(env.store.listRuns().length, 0, '所有越界与失败场景零根 run 落盘');
+  assert.equal(env.store.listRuns().length, 0, '所有越界、否定、问句与预检未通过场景零根 run 落盘');
 });
 
 test('无 .json 路径的日期型已确认计划口令、打断带口令及普通会话 start/send 口令处理', async t => {
@@ -486,7 +570,6 @@ test('多段真实交接口令（含不要执行 npm ci、高风险边界否定�
     },
     verifyDesign: async () => ({ ok: true, evidence: { collector: 'fallback' } }),
   });
-  env.manager.hubScheduling.hubConfig.dagCreateWaitMs = 40;
 
   // 1. 卡片标题带计划路径但用户答复「不同意」时，notifyCardAnswered 绝不能把卡面标题误当用户口令建链
   const idleSched = await env.manager.start({
@@ -538,6 +621,7 @@ test('多段真实交接口令（含不要执行 npm ci、高风险边界否定�
   symlinkSync(env.projectB, aliasB);
 
   const slowPassphrase = '请按已确认计划 docs/dag-plans/2026-12-11-alias-slow.json 建链派发';
+  env.manager.hubScheduling.hubConfig.dagCreateWaitMs = 40;
   const first202 = await createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
     sessionKind: 'scheduling',
     sessionProject: env.projectB,
@@ -556,4 +640,38 @@ test('多段真实交接口令（含不要执行 npm ci、高风险边界否定�
   for (let i = 0; i < 40 && env.store.listRuns().filter(r => r.nodeId === ROOT_NODE && r.planId === '2026-12-11-alias-slow').length === 0; i += 1) {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
+});
+
+test('会话续跑（continueSession / resumeArchivedSession）不把历史转录当新口令解析：含多计划不拒续跑，原 run 已取消不重新建链', async t => {
+  const env = setupEnv(t);
+  writeConfirmedPlan(env.projectA, '2026-12-11-second-plan');
+
+  // 1. 首轮口令建链后原根 run 被取消、会话归档关闭；续跑该会话时不得根据历史首轮口令重新建链（P2-2）
+  const origin = await env.manager.start({
+    kind: 'scheduling',
+    project: env.projectA,
+    prompt: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
+  });
+  const roots1 = env.store.listRuns().filter(r => r.nodeId === ROOT_NODE);
+  assert.equal(roots1.length, 1);
+  env.store.finishRoot(roots1[0].runId, 'cancelled');
+  await env.manager.close(origin.id);
+
+  const continued1 = await env.manager.continueSession(origin.id);
+  assert.equal(continued1.continuedFrom, origin.id);
+  assert.equal(continued1.passphraseDag, undefined, '续跑转录不是新提交口令，不应附带 passphraseDag');
+  assert.equal(
+    env.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length,
+    1,
+    '原 run 已终结（cancelled）时续跑归档会话不得自动重新建链',
+  );
+
+  // 2. 转录中讨论过两个不同计划路径，归档后通过 resumeArchivedSession 续跑：不得因 AMBIGUOUS_PASSPHRASE 拒绝续跑（P2-2）
+  await env.manager.send(continued1.id, '请记录后续待排期的 docs/dag-plans/2026-12-11-second-plan.json，暂不建链');
+  await env.manager.close(continued1.id);
+
+  const continued2 = await resumeArchivedSession(env.manager, continued1.id);
+  assert.equal(continued2.continuedFrom, continued1.id);
+  assert.equal(continued2.passphraseDag, undefined);
+  assert.equal(env.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 1);
 });

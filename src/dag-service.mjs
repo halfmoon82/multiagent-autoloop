@@ -1,5 +1,5 @@
 // 控制台 DAG 服务：创建/列表/详情/取消/slot-release。服务端生成授权快照；证据缺失 fail closed。
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, DENIED_ACTIONS, HIGH_RISK_ACTIONS, HIGH_RISK_ACTION_INFO, MAX_SLOTS, ROOT_NODE, createRunStore, isTerminal, belongsToRoot, rootIdentity } from './dag-run.mjs';
 import { reviveNode, declaredArtifacts } from './dag-controller.mjs';
@@ -41,12 +41,36 @@ function creationsTableFor(injected, storeDirectory, root) {
   return table;
 }
 
-const DISPATCH_INTENT = /(?:派发|建链|创建\s*DAG|启动\s*DAG|启动计划|推进|运行\s*DAG|实施(?:已确认)?计划|按(?:这个|此|该|已确认|修订\d*\s*)?(?:计划|DAG)|执行(?:已确认)?计划|请开始|开始执行|(?:调度|执行)?口令)/i;
-const NEGATED_DISPATCH = /(?:不要|禁止|切勿|勿|别|暂不|先不|暂停|停止|取消)\s*(?!重复|再次|二次|另建|自行)(?:派发(?:计划)?|建链|创建\s*DAG|启动\s*(?:DAG|计划)|执行(?:该|此|这个|已确认)?计划)/i;
-const QUESTION_ONLY = /(?:为什么|怎么回事|报错|失败原因|停了|卡住)/;
-const AFFIRMATIVE_COMMAND = /(?:调度口令|执行口令|请按|按(?:这个|此|该|已确认)?计划|实施(?:已确认)?计划|建链|派发计划|按\s*DAG\b[^\n]{0,20}(?:执行|派发)|创建\s*DAG|启动\s*DAG)/i;
+const DISPATCH_COMMAND = /(?:(?:调度|派发|执行|开工)口令|建链|派发(?:计划|节点|任务|执行)?(?!审阅)|创建\s*DAG|启动\s*(?:DAG|计划)|运行\s*DAG|实施(?:已确认|原生|该|此|这个|本)?\s*计划|执行(?:已确认|原生|该|此|这个|本)?\s*计划|按(?:\s*(?:这个|此|该|本|已确认|原生|修订\d*))?\s*(?:计划|DAG|docs\/dag-plans\/|\d{4}-\d{2}-\d{2}-)|(?<!正在|还在|已在|在)(?:请\s*推进|开始推进|继续推进|推进(?:\s*(?:这个|此|该|本|已确认|原生))?\s*(?:计划|DAG|docs\/dag-plans\/|\d{4}-\d{2}-\d{2}-))|请开始|开始执行)/i;
+const SUBCLAUSE_NEGATION = /(?:不要|禁止|切勿|勿|别|先别|暂别|暂不|先不|暂缓|暂停|停止|取消|终止|不用|无需|不必|不能|不可|不得|不准|不是(?:让你|要)?|不)\s*(?!重复|再次|二次|另建|多次|反复|自己|自行|让我)(?:按|派发|建链|创建|启动|运行|推进|实施|执行|开始)/i;
 const HIGH_RISK_ENABLE_VERB = '(?:开启|勾选|附加授权|请求(?:开启|授权)|允许(?:开启|勾选|执行)|一并(?:开启|执行)|同时(?:开启|执行))';
 const HIGH_RISK_NEGATION = /(?:不(?:开启|允许|勾选|包含|含|授权|在授权|自动触发)|未(?:批准|授权|勾选|开启)|禁止|严禁|勿|不含|无高风险|高风险动作\s*(?:为空|为\s*0)|各自授权边界|独立授权|另行授权)/i;
+
+function isGlobalDispatchVeto(sentence) {
+  return /(?:不要|禁止|切勿|勿|别|先别|暂别|暂不|先不|暂缓|不用|无需|不必|不能|不可|不得|不准|不是(?:让你|要)?|不)\s*按(?:\s*(?:这个|此|该|本|已确认|上述|原生|修订\d*))?\s*(?:计划|DAG|docs\/dag-plans\/|\d{4}-\d{2}-\d{2}-)/i.test(sentence)
+    || /(?:不要|禁止|切勿|勿|别|先别|暂别|暂不|先不|暂缓|不用|无需|不必)\s*按\b[^。！？!?；;\n\r]{0,120}?(?:派发|建链|推进|启动|创建\s*DAG|运行\s*DAG|执行|实施)/i.test(sentence)
+    || /(?:不要|禁止|切勿|勿|别|先别|暂别|暂不|先不|暂缓|暂停|停止|取消|终止|不用|无需|不必|不能|不可|不得|不准|不是(?:让你|要))\s*(?!重复|再次|二次|另建|多次|反复|自己|自行|让我)(?:(?:去|再)?(?:建链|派发(?!审阅)|创建\s*DAG|启动\s*(?:DAG|计划)|运行\s*DAG|实施(?:该|此|这个|本|已确认|原生)?\s*计划|执行(?:该|此|这个|本|已确认|原生)?\s*计划|推进|开工|开始执行))/i.test(sentence);
+}
+
+function isChainFailureInquiry(sentence) {
+  return /(?:为什么|为何|怎么|询问|排查|查一下|看看)[^。！？!?；;\n\r]{0,60}(?:建链|派发|创建\s*DAG|启动\s*(?:DAG|计划)|预检)[^。！？!?；;\n\r]{0,24}(?:失败|报错|被拒|未通过|停|卡|409|400|403)|(?:为什么|为何)[^。！？!?；;\n\r]{0,60}(?:建链|派发|创建\s*DAG|启动\s*(?:DAG|计划)|预检)|(?:建链|派发|创建\s*DAG|启动\s*(?:DAG|计划)|预检)[^。！？!?；;\n\r]{0,24}(?:为什么|为何|怎么|失败原因)/i.test(sentence);
+}
+
+function isQuestionSentence(sentence) {
+  return /[?？]\s*[」』”’"'）)]*$/.test(sentence)
+    || /(?:吗|呢|么|否|没有|没)\s*[。！!?.？…」』”’"'）)]*$/.test(sentence)
+    || /(?:为什么|为何|怎么(?:回事|了|样|没|不|会|还|办|失败|报错|停|卡)|如何(?:处理|解决|恢复)|推进到哪|执行到哪|进行到哪|跑到哪|到哪(?:里|儿|一步)?了|什么(?:进度|进展|状态|情况|原因|问题)|进展(?:如何|怎样)|进度(?:如何|怎样)|是否|能否|可否|能不能|可不可以|要不要|该不该|是不是|有没有)/.test(sentence)
+    || /(?:建链|派发|创建\s*DAG|启动\s*(?:DAG|计划)|预检)[^，,。！？!?；;\n\r]{0,16}(?:失败|报错|被拒|未通过|卡住|停了|异常|409|400|403)/.test(sentence);
+}
+
+function isAffirmativeDispatchSentence(sentence) {
+  if (isGlobalDispatchVeto(sentence) || isQuestionSentence(sentence)) return false;
+  if (/^(?:刚才|之前|上次)(?:发了|输入|提交|试了)/.test(sentence)) return false;
+  return sentence.split(/[，,]+/).some(clause => {
+    const seg = clause.trim();
+    return Boolean(seg) && !SUBCLAUSE_NEGATION.test(seg) && DISPATCH_COMMAND.test(seg);
+  });
+}
 
 function extractRequestedHighRiskActions(raw) {
   const requested = new Set();
@@ -82,18 +106,27 @@ function extractRequestedHighRiskActions(raw) {
 export function parseDispatchPassphrase(text) {
   const raw = String(text ?? '').trim();
   if (!raw) return { ok: false, isPassphraseCandidate: false, code: 'EMPTY_PASSPHRASE', reason: '口令内容为空' };
+  if (/^【会话续跑】/.test(raw) || /(?:^|\n)opt-chain:opt-[a-f0-9]{24}(?:\n|$)/.test(raw)) {
+    return {
+      ok: false,
+      isPassphraseCandidate: false,
+      code: 'INVALID_PASSPHRASE',
+      reason: '会话续跑转录或系统回传文本不构成口令执行授权',
+    };
+  }
 
   const pathMatches = [...raw.matchAll(/(?:(\/[^\s，,；;（()）`'"「」『』]+)\/)?docs\/dag-plans\/([a-z0-9]+(?:-[a-z0-9]+)*)\.json\b/gi)];
   const planIdsFromPath = pathMatches.map(m => m[2].toLowerCase());
-  const explicitIds = [...raw.matchAll(/(?:plan[_\s-]*id|计划(?:编号|ID)?)\s*[:=：]\s*[`'"]?([a-z0-9]+(?:-[a-z0-9]+)*)[`'"]?/gi)].map(m => m[1].toLowerCase());
-  const datedPlanIds = [...raw.matchAll(/(?:已确认|原生)?计划\s+[`'"]?(\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*)[`'"]?(?![./])/gi)].map(m => m[1].toLowerCase());
+  const explicitIds = [...raw.matchAll(/(?:plan[_\s-]*id|计划(?:编号|ID)?)\s*[:=：]\s*[`'"「『《]?([a-z0-9]+(?:-[a-z0-9]+)*)[`'"」』》]?/gi)].map(m => m[1].toLowerCase());
+  const datedPlanIds = [...raw.matchAll(/(?:已确认|原生)?计划(?:\s+|[`'"「『《])(\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*)[`'"」』》]?(?![./])/gi)].map(m => m[1].toLowerCase());
   const planIds = [...new Set([...planIdsFromPath, ...explicitIds, ...datedPlanIds])];
 
-  const negated = NEGATED_DISPATCH.test(raw);
-  const hasIntent = !negated && DISPATCH_INTENT.test(raw);
-  const questionWithoutCommand = QUESTION_ONLY.test(raw) && !AFFIRMATIVE_COMMAND.test(raw);
+  const sentences = (raw.match(/[^。！？!?；;\n\r]+[。！？!?；;]?/g) || []).map(s => s.trim()).filter(Boolean);
+  const hasVeto = sentences.some(isGlobalDispatchVeto);
+  const hasFailureInquiry = sentences.some(isChainFailureInquiry);
+  const hasAffirmative = !hasVeto && !hasFailureInquiry && sentences.some(isAffirmativeDispatchSentence);
 
-  if (!planIds.length || !hasIntent || questionWithoutCommand) {
+  if (!planIds.length || !hasAffirmative) {
     return {
       ok: false,
       isPassphraseCandidate: false,
@@ -367,7 +400,13 @@ export async function createDagFromPassphrase(config = {}, {
   const active = allRoots.find(run => sameBoundProject(run.project) && !isTerminal(run.status));
   if (active) {
     if (active.planId === loaded.planId && active.planDigest === actualDigest) {
-      return { status: 200, reused: true, creating: false, planId: loaded.planId, planDigest: actualDigest, body: dagService.get(active.runId).run };
+      const fullActive = dagService.get(active.runId).run;
+      if (fullActive.publish?.cancelRequested) {
+        throw new DagServiceError(`计划 ${loaded.planId} 的上一轮 run ${active.runId} 正在取消收尾中，请等取消完成后再重新建链`, 409, {
+          code: 'CONFLICT',
+        });
+      }
+      return { status: 200, reused: true, creating: false, planId: loaded.planId, planDigest: actualDigest, body: fullActive };
     }
     if (active.planId === loaded.planId) {
       throw new DagServiceError(`计划 ${loaded.planId} 的 planDigest 已变更（当前活跃 run ${active.runId}），请重新确认范围`, 409, {
@@ -379,7 +418,10 @@ export async function createDagFromPassphrase(config = {}, {
     });
   }
 
-  const inflight = dagService.creationOf?.(boundKey) || dagService.creationOf?.(realProject) || null;
+  const inflight = dagService.creationOf?.(boundKey)
+    || dagService.creationOf?.(realProject)
+    || dagService.creations?.().find(job => !job.finishedAt && sameBoundProject(job.project))
+    || null;
   const inflightActive = Boolean(inflight && !inflight.finishedAt);
   if (inflightActive && (inflight.planId !== loaded.planId || inflight.planDigest !== actualDigest)) {
     const code = inflight.planId === loaded.planId ? 'PLAN_DIGEST_MISMATCH' : 'CREATE_IN_PROGRESS';
@@ -393,9 +435,12 @@ export async function createDagFromPassphrase(config = {}, {
   }
 
   if (!inflightActive) {
-    const completedSame = allRoots.find(run => sameBoundProject(run.project) && run.status === 'done' && run.planId === loaded.planId && run.planDigest === actualDigest);
-    if (completedSame) {
-      return { status: 200, reused: true, creating: false, planId: loaded.planId, planDigest: actualDigest, body: dagService.get(completedSame.runId).run };
+    const samePlanRoots = allRoots
+      .filter(run => sameBoundProject(run.project) && run.planId === loaded.planId)
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const latestSamePlan = samePlanRoots[0] || null;
+    if (latestSamePlan && latestSamePlan.status === 'done' && latestSamePlan.planDigest === actualDigest) {
+      return { status: 200, reused: true, creating: false, planId: loaded.planId, planDigest: actualDigest, body: dagService.get(latestSamePlan.runId).run };
     }
   }
 
@@ -784,9 +829,12 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
         const code = loaded.designBaseline ? 'DESIGN_DIGEST_MISMATCH' : 'PLAN_DIGEST_MISMATCH';
         throw new DagServiceError(`${code}：planDigest 与服务端计划不一致，计划已变化需重新确认`, 400, { code });
       }
-      const active = wrap(() => store.listRuns()).find(run => run.project === project && run.nodeId === ROOT_NODE && !isTerminal(run.status));
+      const canon = value => { try { return realpathSync.native(String(value)); } catch { return path.resolve(String(value)); } };
+      const targetProject = canon(project);
+      const sameProj = candidate => Boolean(candidate) && (candidate === project || canon(candidate) === targetProject);
+      const active = wrap(() => store.listRuns()).find(run => sameProj(run.project) && run.nodeId === ROOT_NODE && !isTerminal(run.status));
       if (active) throw new DagServiceError(`项目 ${project} 已存在活跃 run ${active.runId}（planId ${active.planId}，状态 ${active.status}），每项目最多一个活跃 DAG`, 409, { code: 'CONFLICT' });
-      const inflight = creations.get(project);
+      const inflight = creations.get(project) || [...creations.values()].find(item => !item.finishedAt && sameProj(item.project));
       if (inflight && !inflight.finishedAt) {
         if (inflight.planId === loaded.planId && inflight.planDigest === body.planDigest) return inflight.promise;
         throw new DagServiceError(`项目 ${project} 正在创建另一个 DAG（planId ${inflight.planId}，${progressText(inflight)}），等它结束再提交`, 409, { code: 'CREATE_IN_PROGRESS' });

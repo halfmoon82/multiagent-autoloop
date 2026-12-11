@@ -462,7 +462,13 @@ export function assertWorkerStartWorkspace(targetPath, {
         });
       }
     }
-    const realWorktree = resolveProjectWorkspace(targetPath);
+    let realWorktree;
+    try { realWorktree = resolveProjectWorkspace(targetPath); }
+    catch (error) {
+      throw new DispatchWorkspaceError(`[worker 启动时·${FLOW_LABELS[kind]}] 隔离 worktree 不可用：${error.message}`, {
+        code: workerResume ? 'STALE_WORKSPACE' : 'INVALID_WORKTREE', stage: 'worker-start', kind,
+      });
+    }
     const realBase = realOf(parentBase);
     const wtGitMeta = linkedWorktreeGitDir(realWorktree);
     if (wtGitMeta && !inside(wtGitMeta, path.join(realBase, 'worktrees')) && !inside(wtGitMeta, path.join(realBase, '.git', 'worktrees'))) {
@@ -486,7 +492,13 @@ export function assertWorkerStartWorkspace(targetPath, {
       code: 'CONSOLE_INSTALL_DIR_REJECTED', stage: 'worker-start', kind,
     });
   }
-  const resolved = resolveProjectWorkspace(targetPath);
+  let resolved;
+  try { resolved = resolveProjectWorkspace(targetPath); }
+  catch (error) {
+    throw new DispatchWorkspaceError(`[worker 启动时·${FLOW_LABELS[kind]}] ${error.message}`, {
+      code: 'INVALID_PROJECT_ROOT', stage: 'worker-start', kind,
+    });
+  }
   return { ok: true, stage: 'worker-start', kind, projectRoot: resolved, ruleCwd: null, worktree: null, queued: false, queueReason: null };
 }
 

@@ -320,7 +320,10 @@ const sameProject = (left, right) => {
 };
 
 function passphraseContextNote(outcome) {
-  if (!outcome?.ok) return '';
+  if (!outcome) return '';
+  if (!outcome.ok) {
+    return `\n\n【控制台口令预检未自动建链（${outcome.code || 'PRECHECK_REJECTED'}）】服务端口令预检已拒绝免卡自动建链：${outcome.reason || '未通过预检'}。本轮未创建任何 DAG run：若属规则/配置等工程预检缺口，请先在调度侧定位并自愈修复；若属未确认计划、错项目、planDigest 变更或高风险动作，请按既有授权门禁向用户如实说明或走独立授权，严禁绕过门禁强行建链。`;
+  }
   if (outcome.creating) {
     return `\n\n【控制台口令预检已受理后台建链（HTTP 202）】服务端已完成口令与项目绑定预检并在后台创建唯一根 run（planId=${outcome.planId}，planDigest=${outcome.planDigest}，当前进度：${outcome.creation?.text || '处理中'}）。同范围零重复授权卡：严禁再次向用户索要执行授权卡（ask）或重复提交 dag.create；直接向用户汇报后台进度并结束本轮。`;
   }
@@ -785,8 +788,9 @@ export class SchedulingSessionManager {
     workerSignal?.throwIfAborted();
     // §6：调度会话从首轮起进入 Hub，绝不派生私有 ACP 进程；normal/design 保持既有 ACP 语义。
     // Hub 路径：护栏/任务说明（base）进本轮资料文件，事件正文只放用户原话，避免 4000 码点预算截掉用户需求。
+    const allowPassphrase = !workerLaunch && !workerReceiptRepair && !continuedFrom;
     let nonSchedulingPassphrase = null;
-    if (!workerLaunch && sessionKind !== 'scheduling') {
+    if (allowPassphrase && sessionKind !== 'scheduling') {
       const candidate = parseDispatchPassphrase(titleInput);
       if (candidate.isPassphraseCandidate) {
         nonSchedulingPassphrase = {
@@ -798,12 +802,15 @@ export class SchedulingSessionManager {
       }
     }
     let acpSchedulingPassphrase = null;
-    if (!workerLaunch && sessionKind === 'scheduling' && !this.hubScheduling) {
+    if (allowPassphrase && sessionKind === 'scheduling' && !this.hubScheduling) {
       acpSchedulingPassphrase = await this.#maybeCreateDagFromPassphrase({
         sessionId: null,
         project: projectId,
         text: titleInput,
       });
+      if (acpSchedulingPassphrase) {
+        text = `${text}${passphraseContextNote(acpSchedulingPassphrase)}`;
+      }
     }
     if (sessionKind === 'scheduling' && this.hubScheduling) {
       const userText = String(prompt ?? '').trim() || '按调度会话护栏开局：读 open 事项并汇报处理清单。';
@@ -816,7 +823,7 @@ export class SchedulingSessionManager {
       }
       const startup = { fingerprint };
       this.startingHubSessions.set(sessionCwd, startup);
-      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, rawPassphraseInput: titleInput, guide: base, continuedFrom, taskTitle, taskTitleLocked: inheritedTitleLocked, titleInput, startup });
+      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, rawPassphraseInput: allowPassphrase ? titleInput : null, guide: base, continuedFrom, taskTitle, taskTitleLocked: inheritedTitleLocked, titleInput, startup });
       try { return await startup.promise; }
       finally { this.startingHubSessions.delete(sessionCwd); }
     }
@@ -1165,11 +1172,11 @@ export class SchedulingSessionManager {
         if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(savedId)) candidateId = savedId;
       } catch { /* let delivery write surface any corruption below */ }
     }
-    const passphraseDag = await this.#maybeCreateDagFromPassphrase({
+    const passphraseDag = rawPassphraseInput ? await this.#maybeCreateDagFromPassphrase({
       sessionId: candidateId,
       project: projectId,
-      text: rawPassphraseInput ?? rawText,
-    });
+      text: rawPassphraseInput,
+    }) : null;
     let id = candidateId;
     if (file) {
       try {
@@ -1263,11 +1270,6 @@ export class SchedulingSessionManager {
       // session-steer：带文本打断在 cancelRun 成功后以 turn+1 把文本 postTurn 出去；
       // 空文本保持网页版纯停止语义（只取消 run，不 post 新事件）。
       const steerText = raw ? this.#validatePrompt(raw, maxPrompt) : null;
-      const passphraseDag = steerText && rawPassphrase ? await this.#maybeCreateDagFromPassphrase({
-        sessionId: record.id,
-        project: record.project,
-        text: rawPassphrase,
-      }) : null;
       record.interruptRequested = true;
       try {
         let runId = record.hub.runId;
@@ -1290,7 +1292,13 @@ export class SchedulingSessionManager {
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
       if (!steerText) return toPublicSession(record);
+      const passphraseDag = rawPassphrase ? await this.#maybeCreateDagFromPassphrase({
+        sessionId: record.id,
+        project: record.project,
+        text: rawPassphrase,
+      }) : null;
       if (passphraseDag) record.passphraseDag = passphraseDag;
+      else if (record.passphraseDag && !record.passphraseDag.ok) delete record.passphraseDag;
       // 新轮失败不记入转录、不推进轮次：文本留在客户端草稿可重试，不丢消息。
       const turn = record.hub.turn + 1;
       const hubState = await this.#readHubSnapshot();
@@ -1327,6 +1335,7 @@ export class SchedulingSessionManager {
       text: rawPassphrase,
     }) : null;
     if (passphraseDag) record.passphraseDag = passphraseDag;
+    else if (record.passphraseDag && !record.passphraseDag.ok) delete record.passphraseDag;
     const turn = record.hub.turn + 1;
     const hubState = await this.#readHubSnapshot();
     const turnRecord = passphraseDag
@@ -1440,7 +1449,8 @@ ${manifest}`;
       try { return await this.#sendToHub(record, enriched, { interrupt, maxPrompt: promptLimit, passphraseInput: candidatePassphrase }); }
       finally { record.hubSending = false; }
     }
-    if (!record.workerSession && candidatePassphrase) {
+    const applyNonHubPassphrase = async () => {
+      if (record.workerSession || !candidatePassphrase) return null;
       const recordKind = record.kind || 'scheduling';
       if (recordKind === 'scheduling') {
         const passphraseDag = await this.#maybeCreateDagFromPassphrase({
@@ -1449,20 +1459,39 @@ ${manifest}`;
           text: candidatePassphrase,
         });
         if (passphraseDag) record.passphraseDag = passphraseDag;
-      } else if (parseDispatchPassphrase(candidatePassphrase).isPassphraseCandidate) {
+        else if (record.passphraseDag && !record.passphraseDag.ok) delete record.passphraseDag;
+        return passphraseDag;
+      }
+      if (parseDispatchPassphrase(candidatePassphrase).isPassphraseCandidate) {
         record.passphraseDag = {
           ok: false,
           created: false,
           code: 'NON_SCHEDULING_SESSION',
           reason: `非调度会话（${SESSION_KIND_LABELS[recordKind]}）不构成口令执行授权，未自动创建 DAG`,
         };
+      } else if (record.passphraseDag && !record.passphraseDag.ok) {
+        delete record.passphraseDag;
       }
+      return null;
+    };
+    if (interrupt && record.status === 'initializing') {
+      throw new SchedulingSessionError('会话初始化中，请稍候再试（打断只在运行中可用）', { status: 409 });
     }
+    const precheckedText = interrupt && record.status !== 'idle'
+      ? (raw ? this.#validatePrompt(raw) : null)
+      : this.#validatePrompt(enriched, promptLimit);
+    if (record.status !== 'idle' && precheckedText && record.queue.length >= 10) {
+      throw new SchedulingSessionError('排队消息过多（最多 10 条），请等本轮结束', { status: 429 });
+    }
+    const passphraseDag = precheckedText ? await applyNonHubPassphrase() : null;
+    if (['closing', 'closed'].includes(record.status)) throw new SchedulingSessionError('会话已关闭，请开启新会话', { status: 409 });
+    if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
     if (record.status === 'idle') {
       const message = this.#validatePrompt(enriched, promptLimit);
+      const turnMessage = passphraseDag ? `${message}${passphraseContextNote(passphraseDag)}` : message;
       if (!isCloseoutNudge(raw)) this.#startTaskTitle(record, raw);
       this.#pushMessage(record, 'user', message);
-      this.#runTurn(record, message);
+      this.#runTurn(record, turnMessage);
       return toPublicSession(record);
     }
     // 运行中/初始化中：与 Codex 输入体验一致——默认排队跟进，interrupt 取消当前轮。
@@ -1474,7 +1503,8 @@ ${manifest}`;
       // 空文本保持网页版纯停止语义：不读取文本（草稿留在客户端），不动队列。
       const steerText = raw ? this.#validatePrompt(raw) : null;
       if (steerText && record.queue.length >= 10) throw new SchedulingSessionError('排队消息过多（最多 10 条），请等本轮结束', { status: 429 });
-      if (steerText) record.queue.unshift({ id: randomUUID(), text: steerText, at: this.now().toISOString() });
+      const promptNote = passphraseDag ? passphraseContextNote(passphraseDag) : '';
+      if (steerText) record.queue.unshift({ id: randomUUID(), text: steerText, ...(promptNote ? { promptNote } : {}), at: this.now().toISOString() });
       record.interruptRequested = true; // cancel 引发的 prompt 拒绝按中断收尾，不算错误
       record.updatedAt = this.now().toISOString();
       this.#cancelPendingPermissions(record);
@@ -1484,7 +1514,8 @@ ${manifest}`;
     const message = this.#validatePrompt(enriched, promptLimit);
     const pendingMessages = record.queue.length;
     if (pendingMessages >= 10) throw new SchedulingSessionError('排队消息过多（最多 10 条），请等本轮结束', { status: 429 });
-    record.queue.push({ id: randomUUID(), text: message, at: this.now().toISOString() });
+    const promptNote = passphraseDag ? passphraseContextNote(passphraseDag) : '';
+    record.queue.push({ id: randomUUID(), text: message, ...(promptNote ? { promptNote } : {}), at: this.now().toISOString() });
     record.updatedAt = this.now().toISOString();
     return toPublicSession(record);
   }
@@ -2095,11 +2126,18 @@ ${manifest}`;
   }
 
   async #maybeCreateDagFromPassphrase({ sessionId, project, text }) {
+    if (!text || isCloseoutNudge(text)) return null;
     const parsed = parseDispatchPassphrase(text);
     if (!parsed.isPassphraseCandidate) return null;
     const cfg = this.#dagRuntimeConfig();
     if (!cfg.dagService && !cfg.root) {
-      throw new SchedulingSessionError('DAG 运行目录未配置，无法执行口令预检建链', { status: 503 });
+      return {
+        ok: false,
+        created: false,
+        status: 503,
+        code: 'DAG_SERVICE_UNAVAILABLE',
+        reason: 'DAG 运行目录未配置，未自动执行口令预检建链',
+      };
     }
     try {
       const outcome = await createDagFromPassphrase(cfg, {
@@ -2110,6 +2148,7 @@ ${manifest}`;
       });
       return {
         ok: true,
+        created: !outcome.reused,
         status: outcome.status,
         reused: Boolean(outcome.reused),
         creating: Boolean(outcome.creating),
@@ -2119,7 +2158,13 @@ ${manifest}`;
         creation: outcome.body?.creation || null,
       };
     } catch (error) {
-      throw new SchedulingSessionError(error.message, { status: error.status || 409 });
+      return {
+        ok: false,
+        created: false,
+        status: error.status || 409,
+        code: error.code || 'PASSPHRASE_PRECHECK_FAILED',
+        reason: safeMessage(error),
+      };
     }
   }
 
@@ -2612,7 +2657,7 @@ ${manifest}`;
         if (!isCloseoutNudge(next.text)) this.#startTaskTitle(record, next.text);
         this.#pushMessage(record, 'user', next.text);
       }
-      this.#runTurn(record, next.text);
+      this.#runTurn(record, next.promptNote ? `${next.text}${next.promptNote}` : next.text);
       break;
     }
   }
