@@ -1392,9 +1392,14 @@ export function shouldAutoStartElectronMain({
 if (shouldAutoStartElectronMain()) {
   const electronMod = await import('electron');
   const electron = electronMod?.app ? electronMod : (electronMod?.default || electronMod);
-  await electron.app.whenReady();
-  const dataDir = path.join(electron.app.getPath('userData'), 'nomoto-desktop');
-  const bindingStore = createBindingStore({ dir: dataDir, safeStorage: electron.safeStorage });
-  const desktopApp = createDesktopApp({ bindingStore, electron });
-  await desktopApp.start();
+  // Electron emits ready only after evaluating the main module.
+  void electron.app.whenReady().then(() => {
+    const dataDir = path.join(electron.app.getPath('userData'), 'nomoto-desktop');
+    const bindingStore = createBindingStore({ dir: dataDir, safeStorage: electron.safeStorage });
+    const desktopApp = createDesktopApp({ bindingStore, electron });
+    return desktopApp.start();
+  }).catch(error => {
+    console.error('NoMoTo desktop startup failed:', error);
+    electron.app.exit(1);
+  });
 }
