@@ -383,7 +383,7 @@ async function hubRunsForDetail(config, detail) {
   return [...byId.values()];
 }
 
-async function enrichActiveDagSummaries(config, runs = []) {
+async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dagService) {
   const active = runs.filter(run => run?.mobileSummary?.ring && !isTerminal(run.status));
   if (!active.length) return runs;
   let agentMeta = [];
@@ -393,7 +393,7 @@ async function enrichActiveDagSummaries(config, runs = []) {
   const cache = config.dagEnrichCache;
   const enriched = new Map();
   const enrichOne = async run => {
-    const detail = config.dagService.get(run.runId);
+    const detail = snapshot.get(run.runId);
     const hubRuns = await hubRunsForDetail(config, detail);
     const full = withHubUsage(detail, hubRuns, models, adapters);
     return buildDagRing(full.run, withNodeActualModels(config, full.nodeRuns));
@@ -1021,10 +1021,13 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, config.cardRouting.status());
   }
   let dagMatch;
-  if (req.method === 'GET' && url.pathname === '/api/dag-runs') return jsonResponse(res, 200, {
-    runs: config.dagService ? await enrichActiveDagSummaries(config, config.dagService.list()) : [],
-    creations: config.dagService?.creations?.() || [],
-  });
+  if (req.method === 'GET' && url.pathname === '/api/dag-runs') {
+    const snapshot = await config.dagService?.readSnapshot?.() || config.dagService;
+    return jsonResponse(res, 200, {
+      runs: snapshot ? await enrichActiveDagSummaries(config, snapshot.list(), snapshot) : [],
+      creations: config.dagService?.creations?.() || [],
+    });
+  }
   if (req.method === 'GET' && (url.pathname === '/api/dag-plan' || url.pathname === '/api/dag-preflight')) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
     const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
@@ -1033,7 +1036,8 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)$/))) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const detail = config.dagService.get(decodeURIComponent(dagMatch[1]));
+    const snapshot = await config.dagService.readSnapshot?.() || config.dagService;
+    const detail = snapshot.get(decodeURIComponent(dagMatch[1]));
     // 节点执行 Agent / Token / 费用只在 Hub 轮次上：首页只有最近一小段，已完成节点的轮次要按轮次号定向取回；
     // 读不到 Hub 时原样返回，界面如实写未上报，不让详情页 502。
     const hubRuns = await hubRunsForDetail(config, detail);
@@ -1141,12 +1145,14 @@ async function handleApi(config, req, res, url) {
     const pseudoChains = archive.archived.filter(item => item.kind === 'serial').map(item => ({ sourceFile: `${item.source}-serial.json`, project: item.project }));
     let byChain = new Map();
     if (pseudoChains.length) { try { byChain = (await refreshUsage({ config, rules, chains: pseudoChains }))?.byChain || new Map(); } catch { byChain = new Map(); } }
+    let dagSnapshot;
     const archived = await attachArchiveUsage(archive.archived, {
       // 链词干没有认领任何规则时不用项目回退（归档链没有活跃链做排除，会把整个项目的用量算给它）。
       chainUsageFor: item => (chainRuleNames(`${item.source}-serial.json`, rules).length ? byChain.get(`${item.source}-serial.json`) : null),
       dagUsageFor: async item => {
         if (!config.dagService) return null;
-        const detail = config.dagService.get(item.runId);
+        dagSnapshot ??= config.dagService.readSnapshot?.() || Promise.resolve(config.dagService);
+        const detail = (await dagSnapshot).get(item.runId);
         const wanted = detail.nodeRuns.map(run => run?.hub?.hubRun).filter(Number.isInteger);
         const hubRuns = wanted.length ? await collectHubRuns(before => hubStatePage(config, before), wanted) : [];
         // 取不全（Hub 不可达/翻页上限）就不缓存也不给数：宁可写未上报，不给偏低的"最终值"。
