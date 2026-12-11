@@ -1,6 +1,6 @@
 // 调度会话产物：会话工作目录（目标项目仓库）下由会话生成的 md/html 文件只读发现与读取。
 // 硬边界：只读、禁止越界（realpath 前缀校验 + 符号链接逃逸拒绝）、容量与深度封顶。
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 export const ARTIFACT_EXTENSIONS = new Set(['.md', '.markdown', '.html', '.htm']);
@@ -12,6 +12,8 @@ export const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.worktrees', 'dis
 export const MAX_DEPTH = 3;
 export const MAX_FILES = 50;
 export const MAX_BYTES = 500 * 1024;
+export const SESSION_ARTIFACTS_DIR = 'session-artifacts';
+const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function insideRoot(root, target) {
   return target === root || target.startsWith(root + path.sep);
@@ -95,14 +97,17 @@ export function resolveDownload(cwd, relPath, { maxBytes = MAX_DOWNLOAD_BYTES } 
 // sessions 来自控制台自身状态（受信任）：[{ id, task, cwd, startedAt }]。
 // 每个会话仍按自己的 cwd 走 listArtifacts 的越界/排除边界；这里只做汇总、标记与封顶。
 
-export function listSessionArtifacts(sessions, { maxDepth = MAX_DEPTH, maxFiles = MAX_FILES } = {}) {
+export function listSessionArtifacts(sessions, { maxDepth = MAX_DEPTH, maxFiles = MAX_FILES, root = null, registryDir = null, includeFiles = false } = {}) {
   if (!Array.isArray(sessions)) return [];
   const files = [];
   for (const session of sessions) {
     if (!session || typeof session !== 'object' || !session.cwd) continue;
     let found;
     try {
-      found = listArtifacts(session.cwd, { maxDepth, maxFiles, since: session.startedAt || null });
+      const useResolved = Boolean(root || registryDir || Array.isArray(session.artifacts) || Array.isArray(session.explicitArtifacts));
+      found = useResolved
+        ? resolveSessionArtifacts({ session, root, directory: registryDir, maxDepth, maxFiles, includeFiles })
+        : listArtifacts(session.cwd, { maxDepth, maxFiles, since: session.startedAt || null, includeFiles });
     } catch { continue; }
     for (const artifact of found) {
       files.push({
@@ -179,4 +184,225 @@ export function diffArtifactSnapshots(before, after) {
     if (!prev || prev.mtimeMs !== info.mtimeMs || prev.size !== info.size) changed.push({ path: relPath, ...info });
   }
   return changed.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+// ---- 显式会话产物登记通道（R5 · #864）----
+// 后台终态报告与约定交付物不依赖交互轮次快照差：按 sessionId 显式登记到 <root>/session-artifacts/<sessionId>.json，
+// 与轮次快照差并集去重，使闲置或已关闭的绑定调度会话打开「产物」页即可直接预览，且不污染其他会话。
+
+const normalizeRelPath = value => String(value ?? '').replace(/\\/g, '/');
+
+function validateSessionId(sessionId) {
+  const sid = String(sessionId ?? '').trim();
+  if (!sid || sid.includes('..') || !SAFE_SESSION_ID.test(sid)) {
+    throw new Error(`会话 ID 非法：${sid || '空'}`);
+  }
+  return sid;
+}
+
+function registryDirectory(root, directory) {
+  if (directory) return String(directory);
+  if (root) return path.join(String(root), SESSION_ARTIFACTS_DIR);
+  return null;
+}
+
+// 严格校验显式产物路径：项目内相对路径、3 层深度上限、排除目录与隐藏段拒绝、逐段拒绝符号链接逃逸、白名单扩展名。
+export function validateArtifactPath(cwd, relPath, { maxDepth = MAX_DEPTH, includeFiles = true } = {}) {
+  if (!cwd) throw new Error('会话没有工作目录');
+  const raw = String(relPath ?? '');
+  if (!raw || raw.includes('\0') || path.isAbsolute(raw) || /^[A-Za-z]:/.test(raw) || raw.startsWith('/') || raw.startsWith('\\')) {
+    throw new Error('路径越界：只允许会话工作目录内的相对路径');
+  }
+  const normalized = normalizeRelPath(raw);
+  const segments = normalized.split('/');
+  if (!segments.length || segments.some(seg => !seg || seg === '.' || seg === '..')) {
+    throw new Error('路径越界：只允许会话工作目录内的相对路径');
+  }
+  if (segments.length > maxDepth) {
+    throw new Error(`路径超过 ${maxDepth} 层深度上限：${normalized}`);
+  }
+  if (segments.some(seg => seg.startsWith('.'))) {
+    throw new Error(`不允许登记隐藏路径：${normalized}`);
+  }
+  if (segments.some(seg => EXCLUDED_DIRS.has(seg))) {
+    throw new Error(`路径位于排除目录内，不允许登记：${normalized}`);
+  }
+  const rootReal = realpathSync(cwd);
+  let cursor = rootReal;
+  for (const segment of segments) {
+    cursor = path.join(cursor, segment);
+    let lst;
+    try { lst = lstatSync(cursor); } catch { throw new Error(`产物文件不存在：${normalized}`); }
+    if (lst.isSymbolicLink()) {
+      throw new Error('路径越界：显式产物路径不允许符号链接逃逸');
+    }
+  }
+  const target = path.resolve(rootReal, normalized);
+  if (!insideRoot(rootReal, target)) throw new Error('路径越界：只允许会话工作目录内的相对路径');
+  let real;
+  try { real = realpathSync(target); } catch { throw new Error(`产物文件不存在：${normalized}`); }
+  if (!insideRoot(rootReal, real)) throw new Error('路径越界：符号链接不能指向工作目录之外');
+  const stat = statSync(real);
+  if (!stat.isFile()) throw new Error(`产物文件不存在：${normalized}`);
+  const ext = path.extname(normalized).toLowerCase();
+  const kind = ARTIFACT_EXTENSIONS.has(ext) ? 'doc' : includeFiles && DOWNLOAD_EXTENSIONS.has(ext) ? 'file' : null;
+  if (!kind) throw new Error(`不支持的产物类型：${ext || '(无扩展名)'}`);
+  return { path: normalized, real, name: path.basename(normalized), size: stat.size, at: stat.mtime.toISOString(), kind };
+}
+
+function readRegistryRaw(file) {
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return Array.isArray(parsed) ? parsed.filter(item => item && typeof item === 'object' && typeof item.path === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function registerSessionArtifact({
+  root = null,
+  directory = null,
+  sessionId,
+  cwd,
+  path: relPath,
+  source = 'explicit',
+  runId = null,
+  planId = null,
+  label = null,
+  sha256 = null,
+  at = null,
+  maxDepth = MAX_DEPTH,
+  maxFiles = MAX_FILES,
+} = {}) {
+  const sid = validateSessionId(sessionId);
+  const dir = registryDirectory(root, directory);
+  if (!dir) throw new Error('缺少显式产物登记目录');
+  const info = validateArtifactPath(cwd, relPath, { maxDepth, includeFiles: true });
+  const file = path.join(dir, `${sid}.json`);
+  const existing = readRegistryRaw(file);
+  const entry = {
+    path: info.path,
+    name: info.name,
+    size: info.size,
+    at: typeof at === 'string' && !Number.isNaN(Date.parse(at)) ? at : info.at,
+    kind: info.kind,
+    explicit: true,
+    source: String(source || 'explicit'),
+    ...(runId ? { runId: String(runId) } : {}),
+    ...(planId ? { planId: String(planId) } : {}),
+    ...(label ? { label: String(label) } : {}),
+    ...(sha256 ? { sha256: String(sha256) } : {}),
+  };
+  const merged = mergeSessionArtifacts(existing, [entry], { maxFiles });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmp, JSON.stringify(merged, null, 2), { mode: 0o600 });
+  renameSync(tmp, file);
+  return entry;
+}
+
+export function listExplicitSessionArtifacts({
+  root = null,
+  directory = null,
+  sessionId,
+  cwd = null,
+  includeFiles = true,
+  maxDepth = MAX_DEPTH,
+  maxFiles = MAX_FILES,
+} = {}) {
+  let sid;
+  try { sid = validateSessionId(sessionId); } catch { return []; }
+  const dir = registryDirectory(root, directory);
+  if (!dir) return [];
+  const entries = readRegistryRaw(path.join(dir, `${sid}.json`));
+  const valid = [];
+  for (const entry of entries) {
+    if (cwd) {
+      try {
+        const info = validateArtifactPath(cwd, entry.path, { maxDepth, includeFiles });
+        valid.push({
+          ...entry,
+          path: info.path,
+          name: info.name,
+          size: info.size,
+          at: typeof entry.at === 'string' && !Number.isNaN(Date.parse(entry.at)) ? entry.at : info.at,
+          kind: info.kind,
+          explicit: true,
+        });
+      } catch { /* 已删除或不再满足安全边界的登记项自动跳过 */ }
+    } else if (includeFiles || entry.kind === 'doc') {
+      valid.push({ ...entry, explicit: true });
+    }
+  }
+  return valid
+    .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')) || String(a.path || '').localeCompare(String(b.path || '')))
+    .slice(0, maxFiles);
+}
+
+export function mergeSessionArtifacts(tracked = [], explicit = [], { maxFiles = MAX_FILES } = {}) {
+  const byPath = new Map();
+  const put = (item, preferMeta) => {
+    if (!item || typeof item !== 'object' || typeof item.path !== 'string' || !item.path.trim()) return;
+    const key = normalizeRelPath(item.path.trim());
+    const prev = byPath.get(key);
+    if (!prev) {
+      byPath.set(key, { ...item, path: key, name: item.name || path.basename(key) });
+      return;
+    }
+    const newestAt = String(item.at || '') >= String(prev.at || '') ? (item.at || prev.at) : prev.at;
+    byPath.set(key, preferMeta
+      ? { ...prev, ...item, path: key, name: item.name || prev.name || path.basename(key), at: newestAt }
+      : { ...item, ...prev, path: key, name: prev.name || item.name || path.basename(key), at: newestAt });
+  };
+  for (const item of Array.isArray(tracked) ? tracked : []) put(item, false);
+  for (const item of Array.isArray(explicit) ? explicit : []) put({ ...item, explicit: true }, true);
+  return [...byPath.values()]
+    .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')) || String(a.path || '').localeCompare(String(b.path || '')))
+    .slice(0, maxFiles);
+}
+
+// 单会话产物完整解析：合并轮次快照差（或旧会话时间界扫描）与按会话 ID 显式登记的产物清单。
+// 适用于活跃、闲置及已关闭/归档调度会话；仅归属本 sessionId，不污染同项目其他会话。
+export function resolveSessionArtifacts({
+  session,
+  root = null,
+  directory = null,
+  includeFiles = true,
+  maxDepth = MAX_DEPTH,
+  maxFiles = MAX_FILES,
+} = {}) {
+  if (!session || typeof session !== 'object' || !session.cwd) return [];
+  let tracked = [];
+  if (Array.isArray(session.artifacts)) {
+    for (const entry of session.artifacts) {
+      if (!entry || typeof entry !== 'object' || !entry.path) continue;
+      try {
+        const info = validateArtifactPath(session.cwd, entry.path, { maxDepth, includeFiles });
+        tracked.push({
+          ...entry,
+          path: info.path,
+          name: info.name,
+          size: info.size,
+          at: typeof entry.at === 'string' && !Number.isNaN(Date.parse(entry.at)) ? entry.at : info.at,
+          kind: info.kind,
+        });
+      } catch { /* 已删除或越界项跳过 */ }
+    }
+  } else {
+    try {
+      tracked = listArtifacts(session.cwd, { maxDepth, maxFiles, since: session.startedAt || session.createdAt || null, includeFiles });
+    } catch { tracked = []; }
+  }
+  const explicitFromDisk = session.id
+    ? listExplicitSessionArtifacts({ root, directory, sessionId: session.id, cwd: session.cwd, includeFiles, maxDepth, maxFiles })
+    : [];
+  const inlineExplicit = [];
+  for (const entry of Array.isArray(session.explicitArtifacts) ? session.explicitArtifacts : []) {
+    if (!entry || typeof entry !== 'object' || !entry.path) continue;
+    try {
+      const info = validateArtifactPath(session.cwd, entry.path, { maxDepth, includeFiles });
+      inlineExplicit.push({ ...entry, path: info.path, name: info.name, size: info.size, at: entry.at || info.at, kind: info.kind, explicit: true });
+    } catch { /* 无效项跳过 */ }
+  }
+  return mergeSessionArtifacts(tracked, [...explicitFromDisk, ...inlineExplicit], { maxFiles });
 }

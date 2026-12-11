@@ -1399,7 +1399,25 @@ async function handleApi(config, req, res, url) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
     const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === path.resolve(String(body.project || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
-    const { status, body: result } = await createDagBounded(config, body, known.path);
+    let createBody = body;
+    if (!body.authorizationBasis) {
+      const explicitSid = String(body.sessionId || '').trim();
+      let boundSid = explicitSid || null;
+      if (!boundSid && typeof config.schedulingSessions?.list === 'function') {
+        const realOf = p => { try { return realpathSync(p); } catch { return path.resolve(String(p)); } };
+        const target = realOf(known.path);
+        const active = (await config.schedulingSessions.list() || []).filter(item =>
+          item && (item.kind || 'scheduling') === 'scheduling'
+          && !['closing', 'closed'].includes(item.status)
+          && item.project && realOf(item.project) === target,
+        );
+        if (active.length === 1 && active[0].id) boundSid = String(active[0].id);
+      }
+      if (boundSid) {
+        createBody = { ...body, authorizationBasis: { mode: 'console-api', sessionKind: 'scheduling', sessionId: boundSid, project: known.path } };
+      }
+    }
+    const { status, body: result } = await createDagBounded(config, createBody, known.path);
     return jsonResponse(res, status, result);
   }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)\/cancel$/))) {
@@ -1682,6 +1700,7 @@ export function createConsoleServer(config, schedulingSessions) {
     console.error(`[console] 恢复 Hub 调度会话失败：${error.message}`);
   });
   // 会话新回复与后台源码体检确认卡的事件源：启动脚本手里只有原始 config，故由 server 暴露只读列表与通知器绑定。
+  server.schedulingSessions = schedulingSessions;
   server.listSessions = () => schedulingSessions.list();
   server.listSourceAudits = () => listSourceAuditsPayload(config);
   server.attachNotifier = notifier => { config._notifier = notifier; };
