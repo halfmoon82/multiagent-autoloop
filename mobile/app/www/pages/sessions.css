@@ -393,3 +393,78 @@
 .sessions-decision-card.chosen:not([open]) { padding: 0.45rem 0.65rem; }
 .sessions-detail-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; width: 100%; min-height: 0; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; font-weight: 700; }
 .sessions-detail-title[aria-expanded="true"] { display: block; overflow: visible; }
+
+/* R10：手机端顶栏插件入口、双页指示胶囊、隔离沙箱面板与插件管理抽屉 */
+.sessions-plugins-btn {
+  flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 0.2rem;
+  min-width: 2.5rem; min-height: 2.5rem; margin: 0; padding: 0.35rem 0.55rem;
+  border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--ink); font-size: 0.78rem;
+}
+.sessions-plugins-count { font-size: 0.7rem; font-weight: 650; color: var(--brand-ink); }
+.sessions-plugins-count:empty { display: none; }
+.sessions-page-capsule {
+  flex: none; display: flex; justify-content: center; gap: 0.3rem;
+  margin: 0 0 0.4rem; padding: 0.2rem; border-radius: 999px;
+  background: #eef3f0; border: 1px solid var(--line); touch-action: pan-y;
+}
+.sessions-page-capsule[hidden] { display: none; }
+.sessions-capsule-tab {
+  flex: 1 1 0; min-height: 32px; margin: 0; padding: 0.2rem 0.6rem; border: 0; border-radius: 999px;
+  background: transparent; color: var(--secondary); font-size: 0.72rem; font-weight: 650;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sessions-capsule-tab.active { background: var(--brand); color: #fff; }
+.sessions-view.is-plugin-page .sessions-detail-top > :not(.sessions-detail-hero) { display: none; }
+.sessions-view.is-plugin-page > .sessions-message-window,
+.sessions-view.is-plugin-page > .sessions-back-bottom,
+.sessions-view.is-plugin-page > .sessions-queue-preview,
+.sessions-view.is-plugin-page > .sessions-composer-note,
+.sessions-view.is-plugin-page > .sessions-composer { display: none; }
+.sessions-plugin-pane {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+  border: 1px solid var(--line); border-radius: 0.85rem; background: #fff; overflow: hidden;
+}
+.sessions-plugin-pane[hidden] { display: none; }
+.sessions-plugin-pane-bar {
+  flex: none; display: flex; align-items: center; gap: 0.4rem;
+  padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--line); background: #f4f8f6; font-size: 0.74rem;
+}
+.sessions-plugin-pane-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sessions-plugin-select {
+  flex: 1 1 auto; min-width: 0; min-height: 32px; padding: 0.2rem 0.45rem;
+  border: 1px solid var(--line); border-radius: 0.5rem; background: #fff; color: var(--ink); font-size: 0.75rem;
+}
+.sessions-plugin-sandbox-tag {
+  flex: none; padding: 0.15rem 0.45rem; border-radius: 999px;
+  background: var(--mint); color: var(--brand-ink); font-size: 0.66rem; font-weight: 600;
+}
+.sessions-plugin-pane-reload { flex: none; min-height: 30px; margin: 0; padding: 0.2rem 0.55rem; font-size: 0.7rem; }
+.sessions-plugin-pane-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; position: relative; }
+.sessions-plugin-frame { flex: 1 1 auto; width: 100%; height: 100%; min-height: 240px; border: 0; background: #fff; display: block; }
+.sessions-plugin-status { padding: 1.5rem 1rem; text-align: center; }
+.sessions-plugin-error { margin: 0.8rem; padding: 0.85rem; border: 1px solid #e8caca; border-radius: 0.75rem; background: #fbeaea; color: var(--danger); }
+.sessions-plugin-error-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.7rem; }
+.sessions-plugin-error-actions button { min-height: 38px; margin: 0; }
+.sessions-plugin-mask { position: fixed; inset: 0; z-index: 42; background: rgba(16, 63, 52, 0.4); }
+.sessions-plugin-mask[hidden], .sessions-plugin-sheet[hidden] { display: none; }
+.sessions-plugin-sheet {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 43; max-height: 82dvh; overflow-y: auto;
+  padding: 1rem 1rem calc(1.4rem + env(safe-area-inset-bottom, 0px));
+  background: #fff; border-top: 1px solid var(--line); border-radius: 1rem 1rem 0 0;
+  box-shadow: 0 -8px 28px rgba(16, 63, 52, 0.18);
+}
+.sessions-plugin-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; }
+.sessions-plugin-sheet-head-actions { display: flex; gap: 0.4rem; }
+.sessions-plugin-sheet-head-actions button { min-height: 34px; margin: 0; padding: 0.25rem 0.65rem; font-size: 0.75rem; }
+.sessions-plugin-sheet-hint { margin: 0 0 0.75rem; }
+.sessions-plugin-sheet-list { display: flex; flex-direction: column; gap: 0.55rem; }
+.sessions-plugin-row {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem;
+  padding: 0.65rem 0.75rem; border: 1px solid var(--line); border-radius: 0.75rem; background: #fafcfb;
+}
+.sessions-plugin-row-info { display: flex; flex-direction: column; gap: 0.2rem; min-width: 0; flex: 1 1 8rem; }
+.sessions-plugin-badge { align-self: flex-start; padding: 0.12rem 0.45rem; border-radius: 999px; background: #eef1ef; color: var(--secondary); font-size: 0.66rem; }
+.sessions-plugin-badge.has-panel { background: var(--mint); color: var(--brand-ink); }
+.sessions-plugin-row-controls { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+.sessions-plugin-row-controls button { min-height: 34px; margin: 0; padding: 0.25rem 0.6rem; font-size: 0.74rem; }
+.sessions-plugin-toggle.on { background: var(--mint); border-color: var(--brand); color: var(--brand-ink); font-weight: 650; }

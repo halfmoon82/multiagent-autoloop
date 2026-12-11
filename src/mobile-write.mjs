@@ -22,6 +22,7 @@ import { delegateOpenCard, resolveProjectFromRunCwd, CardDelegateError } from '.
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { checkForUpdate } from './update-check.mjs';
 import { saveMaxSessions, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
+import { SessionPluginError } from './session-plugins.mjs';
 
 function securityHeaders() {
   // 帧隔离只依赖 CSP 的 frame-ancestors 'none'：它与旧式 DENY 帧头等价、现代浏览器均支持，
@@ -111,6 +112,13 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   // 服务重启（App 管理后台）：与网页 /api/admin/service-restart 同一管理器与门禁；force 为主人授权的强制重启。
   { key: 'service-restart', method: 'GET', pattern: /^\/api\/mobile\/service-restart$/ },
   { key: 'service-restart', method: 'POST', pattern: /^\/api\/mobile\/service-restart$/ },
+  // 会话标准插件（R10）：设备鉴权列表、启停、探测、沙箱面板 HTML 注入、白名单工具调用与重连。
+  { key: 'session-plugins-list', method: 'GET', pattern: /^\/api\/mobile\/session-plugins$/ },
+  { key: 'session-plugin-update', method: 'PUT', pattern: /^\/api\/mobile\/session-plugins\/([^/]+)$/ },
+  { key: 'session-plugin-discover', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/([^/]+)\/discover$/ },
+  { key: 'session-plugin-panel', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/([^/]+)\/panel$/ },
+  { key: 'session-plugin-call', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/([^/]+)\/call$/ },
+  { key: 'session-plugin-reconnect', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/([^/]+)\/reconnect$/ },
 ]);
 
 const NOT_IMPLEMENTED = Object.freeze({
@@ -193,9 +201,10 @@ async function readJson(req, maxBytes = 65536) {
 function writeError(res, error) {
   if (res.writableEnded) return;
   const status = error instanceof WriteError ? error.status
-    : error instanceof HubError && error.status >= 400 && error.status < 500 ? error.status
-      : error?.status >= 400 && error?.status < 500 ? error.status
-        : 502;
+    : error instanceof SessionPluginError && error.status >= 400 && error.status < 600 ? error.status
+      : error instanceof HubError && error.status >= 400 && error.status < 500 ? error.status
+        : error?.status >= 400 && error?.status < 500 ? error.status
+          : 502;
   // 本地会话态错误（已关闭/异常等）的 message 本就是给用户看的中文文案，与网页端同口径透传；
   // 其余非 WriteError 一律回落固定文案，不回显 Hub 错误体或内部细节。
   // PlatformModelsError 与网页端同口径：校验文案（如「三档要么都填，要么都不填」）直接给人看，不吞成「请求无效」。
@@ -205,11 +214,15 @@ function writeError(res, error) {
     || (error instanceof CardDelegateError && status >= 400 && status < 600)
     // 新建项目的文案（名称不合法/同名已存在/gh 未登录等）就是给人看的，与网页端同口径透传。
     || (error instanceof ProjectCreateError && status >= 400 && status < 600)
+    // 插件错误文案已由 session-plugins.mjs 脱敏，透传给手机端面板报错与重连。
+    || (error instanceof SessionPluginError && status >= 400 && status < 600)
   ) ? error.message : null;
   // 新建项目失败与网页 /api/projects 同口径：kind/code/retryable/project 供 App 分类展示（远端失败保留本地可重试）。
   const projectFields = error instanceof ProjectCreateError
     ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) }
-    : {};
+    : error instanceof SessionPluginError && error.code
+      ? { code: error.code }
+      : {};
   jsonResponse(res, status, { error: error instanceof WriteError ? error.message : passthrough || (SAFE_ERRORS[status] || '操作暂时不可用，请稍后重试'), ...projectFields });
 }
 
@@ -793,6 +806,70 @@ async function syncRoute(req, res, url, ctx, body) {
   jsonResponse(res, 200, { device, state, conflict, prompt: syncPrompt(state) });
 }
 
+// 手机端隔离沙箱面板 CSP：配合 <iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="...">，
+// 禁外连（connect-src 'none'）、禁顶层与表单劫持、绝不放宽外层 CSP 或触碰控制台令牌。
+export const MOBILE_PLUGIN_SANDBOX_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
+
+export function injectMobilePluginSandboxCsp(rawHtml) {
+  const html = String(rawHtml ?? '');
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${MOBILE_PLUGIN_SANDBOX_CSP}">`;
+  if (/<head\b[^>]*>/i.test(html)) return html.replace(/<head\b[^>]*>/i, match => `${match}${meta}`);
+  if (/<html\b[^>]*>/i.test(html)) return html.replace(/<html\b[^>]*>/i, match => `${match}<head>${meta}</head>`);
+  if (/^\s*<!doctype\b[^>]*>/i.test(html)) return html.replace(/^\s*<!doctype\b[^>]*>/i, match => `${match}\n${meta}`);
+  return `${meta}${html}`;
+}
+
+function decodeMobilePluginId(raw) {
+  try { return decodeURIComponent(raw); }
+  catch { fail(400, '插件 ID 编码不合法'); }
+}
+
+async function sessionPluginsRoute(route, req, res, url, ctx, body) {
+  const svc = ctx.config.sessionPlugins;
+  if (route.key === 'session-plugins-list') {
+    return jsonResponse(res, 200, { plugins: svc ? svc.list() : [] });
+  }
+  if (!svc) fail(503, '会话插件通道不可用');
+  const match = url.pathname.match(route.pattern);
+  const pluginId = decodeMobilePluginId(match[1]);
+  if (route.key === 'session-plugin-update') {
+    if (typeof body.enabled !== 'boolean') fail(400, '缺少有效的启用开关（enabled）');
+    let plugin;
+    try { plugin = await svc.setPluginEnabled(pluginId, body.enabled); }
+    catch (error) { auditFailure(ctx, req, 'session.plugin.toggle', { pluginId }); throw error; }
+    audit(ctx, req, 'session.plugin.toggle', { pluginId, enabled: plugin.enabled });
+    return jsonResponse(res, 200, { plugin });
+  }
+  if (route.key === 'session-plugin-discover') {
+    return jsonResponse(res, 200, await svc.discoverPlugin(pluginId));
+  }
+  if (route.key === 'session-plugin-panel') {
+    const loaded = await svc.loadPanel(pluginId, { uri: body.uri ? String(body.uri) : null });
+    const { frameUrl } = svc.createPanelFrameTicket(pluginId, loaded);
+    return jsonResponse(res, 200, {
+      plugin: loaded.plugin,
+      uri: loaded.uri,
+      mimeType: loaded.mimeType,
+      frameUrl,
+      html: injectMobilePluginSandboxCsp(loaded.html),
+      csp: MOBILE_PLUGIN_SANDBOX_CSP,
+      tools: loaded.tools,
+    });
+  }
+  if (route.key === 'session-plugin-call') {
+    const toolName = String(body.name || '');
+    let result;
+    try { result = await svc.callTool(pluginId, { name: toolName, arguments: body.arguments ?? {} }); }
+    catch (error) { auditFailure(ctx, req, 'session.plugin.call', { pluginId, tool: toolName }); throw error; }
+    audit(ctx, req, 'session.plugin.call', { pluginId, tool: toolName });
+    return jsonResponse(res, 200, { result });
+  }
+  if (route.key === 'session-plugin-reconnect') {
+    return jsonResponse(res, 200, await svc.reconnectPlugin(pluginId));
+  }
+  fail(404);
+}
+
 // 实际业务处理；由同步 handleMobileWrite 以 fire-and-forget 方式调用，自行捕获全部错误。
 async function executeWrite(route, req, res, url, ctx) {
   try {
@@ -824,6 +901,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-artifacts') return await sessionArtifactsRoute(res, url, route, ctx);
     if (route.key === 'session-artifact-file') return await sessionArtifactFileRoute(res, url, route, ctx);
     if (route.key === 'preview-ticket') return await previewTicketRoute(res, url, route, ctx);
+    if (route.key === 'session-plugins-list' || route.key.startsWith('session-plugin-')) return await sessionPluginsRoute(route, req, res, url, ctx, body);
     if (route.key.startsWith('session-queue-')) return await sessionQueueRoute(res, url, route, ctx, body, req);
     jsonResponse(res, 501, { error: '该写操作尚未实现', route: route.key, declared: true });
   } catch (error) {
