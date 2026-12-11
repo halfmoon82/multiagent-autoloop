@@ -1,12 +1,14 @@
 // NoMoTo macOS 桌面客户端主进程（Electron）：
 // - 多控制台并行保活标签（每台独立 WebContentsView + session.fromPartition('persist:console-<id>')）
-// - 设备令牌仅留主进程并通过分区内 origin 精确匹配的请求头注入，严禁跨控制台/第三方串权
+// - 每个分区加载随包设备界面，设备令牌只在主进程转发给绑定的控制台
+import { execFile } from 'node:child_process';
 // - 关窗口自动常驻 macOS 顶部菜单栏（官方透明单色图标 old-Tr.png）持续监听并发送 5 类多行原生通知
 // - 彻底退出（Cmd+Q / before-quit）立即停推；解绑立即撤销本地访问、清除分区存储并停发该台通知
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBindingStore, partitionForConsole } from './binding-store.mjs';
+import { createDeviceView, DEVICE_VIEW } from './device-view.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(__dirname, '..');
@@ -341,6 +343,7 @@ export function createTabManager({
   onRevoked = null,
   getTopOffset = null,
   getNotificationPermission = null,
+  canAccess = () => true,
 } = {}) {
   const resolveWindow = () => (typeof getMainWindow === 'function' ? getMainWindow() : mainWindow);
   const tabs = new Map(); // consoleId -> tab state
@@ -383,31 +386,17 @@ export function createTabManager({
     }
   }
 
-  // 分区级请求头隔离：仅向对应控制台精确 origin 注入该台设备令牌，绝不串权给其他控制台或第三方域名。
   function wirePartitionIsolation(consoleInfo) {
     const partition = consoleInfo.partition || partitionForConsole(consoleInfo.id);
     if (wiredPartitions.has(partition)) return electron.session.fromPartition(partition);
     const sess = electron.session.fromPartition(partition);
     wiredPartitions.add(partition);
-    sess.webRequest?.onBeforeSendHeaders?.({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
-      const headers = {};
-      for (const [key, value] of Object.entries(details?.requestHeaders || {})) {
-        const lower = key.toLowerCase();
-        if (lower === 'x-autoloop-owner-key' || lower === 'x-device-token') continue;
-        headers[key] = value;
-      }
-      let reqOrigin = '';
-      try { reqOrigin = new URL(details.url).origin; } catch { reqOrigin = ''; }
-      if (reqOrigin === consoleInfo.origin && bindingStore.isBound(consoleInfo.id)) {
-        const token = bindingStore.getDeviceToken(consoleInfo.id);
-        if (token) headers['x-device-token'] = token;
-      }
-      callback({ requestHeaders: headers });
-    });
+    sess.protocol?.handle('nomoto', createDeviceView({ bindingStore, consoleId: consoleInfo.id, canAccess }));
     return sess;
   }
 
   function openTab(consoleId, options = {}) {
+    if (!canAccess()) throw new Error('请先解锁 NoMoTo');
     if (!bindingStore.isBound(consoleId)) {
       throw new Error('该控制台未绑定或授权已失效，无法进入主界面');
     }
@@ -438,20 +427,6 @@ export function createTabManager({
     view.webContents?.setWindowOpenHandler?.(({ url }) => {
       try {
         const parsed = new URL(url);
-        if (parsed.origin === consoleInfo.origin) {
-          return {
-            action: 'allow',
-            overrideBrowserWindowOptions: {
-              webPreferences: {
-                partition,
-                contextIsolation: true,
-                nodeIntegration: false,
-                sandbox: false,
-                preload: preloadPath,
-              },
-            },
-          };
-        }
         if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
           void electron.shell?.openExternal?.(url);
         }
@@ -463,7 +438,7 @@ export function createTabManager({
     view.webContents?.on?.('will-navigate', (event, targetUrl) => {
       try {
         const parsed = new URL(targetUrl);
-        if (parsed.origin === consoleInfo.origin) return;
+        if (parsed.protocol === 'nomoto:' && parsed.host === 'console') return;
         event?.preventDefault?.();
         if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
           void electron.shell?.openExternal?.(targetUrl);
@@ -473,6 +448,7 @@ export function createTabManager({
       }
     });
 
+    view.webContents?.on?.('will-redirect', event => event.preventDefault());
     const health = ensureHealth(consoleId);
     const tab = {
       consoleId,
@@ -642,7 +618,7 @@ export function createTabManager({
     if (!tab?.view?.webContents?.loadURL) return Promise.resolve(false);
     tab.loadFailed = false;
     tab.loading = true;
-    return Promise.resolve(tab.view.webContents.loadURL(`${tab.origin}/`)).then(
+    return Promise.resolve(tab.view.webContents.loadURL(DEVICE_VIEW)).then(
       () => {
         tab.loading = false;
         return !tab.loadFailed;
@@ -719,7 +695,7 @@ export function createTabManager({
   }
 
   async function dispatchNotificationRoute(consoleId, payload = {}) {
-    if (!bindingStore.isBound(consoleId)) return false;
+    if (!canAccess() || !bindingStore.isBound(consoleId)) return false;
     const wasOpen = tabs.has(consoleId);
     const tab = wasOpen ? openTab(consoleId) : openTab(consoleId, { pendingRoute: payload });
     if (!wasOpen) {
@@ -750,6 +726,7 @@ export function createTabManager({
 
   function getUiMode() {
     if (!bindingStore.hasAnyBinding()) return 'bind-first';
+    if (!canAccess()) return 'locked';
     if (manageVisible || !activeConsoleId) return 'manage';
     return 'tabs';
   }
@@ -1033,8 +1010,13 @@ export function createDesktopApp({
   fetchImpl = (...args) => globalThis.fetch(...args),
   checkNotificationPermission = null,
   icons = resolveOfficialIcons(),
+  authenticate = () => new Promise(resolve => {
+    execFile(path.join(DESKTOP_ROOT, 'device-unlock'), { timeout: 120000 }, error => resolve(!error));
+  }),
 } = {}) {
   let quitting = false;
+  let unlocked = false;
+  let unlockPending = null;
   let pendingPermissionRecheck = false;
   let mainWindow = null;
   let tray = null;
@@ -1054,6 +1036,7 @@ export function createDesktopApp({
     electron,
     getMainWindow: () => mainWindow,
     preloadPath,
+    canAccess: () => unlocked && !quitting,
     onChange: pushStateToRenderer,
     onRevoked: async consoleId => {
       if (notifier) await notifier.unbindAndCleanup(consoleId);
@@ -1130,7 +1113,9 @@ export function createDesktopApp({
     tray.setTitle?.(snapshot.totalUnread > 0 ? `● ${snapshot.totalUnread}` : '');
     tray.setToolTip?.('NoMoTo 桌面端 · 关闭窗口后仍常驻菜单栏持续收通知');
     const permDenied = snapshot.notificationPermission === 'denied';
-    const consoleItems = snapshot.consoles.length
+    const consoleItems = snapshot.uiMode === 'locked'
+      ? [{ label: '解锁 NoMoTo', click: () => { revealWindow(); void unlock(); } }]
+      : snapshot.consoles.length
       ? snapshot.consoles.map(item => ({
           label: `${item.status === 'offline' ? '○' : '●'} ${item.name}${item.unreadCount > 0 ? `（${item.unreadCount} 项待处理）` : item.status === 'offline' ? '（断线重连中）' : ''}`,
           click: () => {
@@ -1147,7 +1132,7 @@ export function createDesktopApp({
       { type: 'separator' },
       ...consoleItems,
       { type: 'separator' },
-      { label: '管理与绑定控制台', click: () => { revealWindow(); if (bindingStore.hasAnyBinding()) tabManager.showManageView(); } },
+      { label: '管理与绑定控制台', click: () => { revealWindow(); if (unlocked && bindingStore.hasAnyBinding()) tabManager.showManageView(); } },
       {
         label: '开机自动启动',
         type: 'checkbox',
@@ -1188,6 +1173,20 @@ export function createDesktopApp({
     electron.app?.quit?.();
   }
 
+  function unlock() {
+    if (unlocked) return Promise.resolve(true);
+    unlockPending ??= Promise.resolve().then(authenticate).then(ok => {
+      if (!ok || quitting) return false;
+      unlocked = true;
+      const first = bindingStore.listConsoles().find(item => bindingStore.isBound(item.id));
+      if (first) tabManager.openTab(first.id);
+      notifier.start();
+      pushStateToRenderer();
+      return true;
+    }).catch(() => false).finally(() => { unlockPending = null; });
+    return unlockPending;
+  }
+
   function registerIpcHandlers() {
     const ipc = electron.ipcMain;
     if (!ipc || typeof ipc.handle !== 'function') return;
@@ -1199,14 +1198,21 @@ export function createDesktopApp({
     const handleShell = (channel, handler) => {
       ipc.handle(channel, (ev, ...args) => {
         assertShellSender(ev);
+        if (!unlocked && bindingStore.hasAnyBinding()
+            && !['desktop:get-state', 'desktop:unlock', 'desktop:quit'].includes(channel)) {
+          throw new Error('请先解锁 NoMoTo');
+        }
         return handler(ev, ...args);
       });
     };
     handleShell('desktop:get-state', () => getStateSnapshot());
+    handleShell('desktop:unlock', async () => ({ ok: await unlock() }));
     handleShell('desktop:bind-console', async (_ev, payload) => {
       const res = await bindingStore.bindConsole(payload);
-      tabManager.openTab(res.console.id);
-      void notifier.pollConsole(res.console.id);
+      if (unlocked) {
+        tabManager.openTab(res.console.id);
+        void notifier.pollConsole(res.console.id);
+      }
       pushStateToRenderer();
       return { ok: true, console: res.console, state: getStateSnapshot() };
     });
@@ -1325,20 +1331,14 @@ export function createDesktopApp({
     registerIpcHandlers();
     mainWindow.loadFile?.(shellHtmlPath);
 
-    // 若已绑定控制台，默认打开首台标签；未绑定则留在 App 式绑定页门禁。
-    const consoles = bindingStore.listConsoles();
-    if (consoles.length > 0) {
-      tabManager.openTab(consoles[0].id);
-    }
-
     await notifier.refreshNotificationPermission();
-    notifier.start();
     pushStateToRenderer();
     return { mainWindow, tray };
   }
 
   return {
     start,
+    unlock,
     quit,
     revealWindow,
     openNotificationSettings,
@@ -1392,6 +1392,10 @@ export function shouldAutoStartElectronMain({
 if (shouldAutoStartElectronMain()) {
   const electronMod = await import('electron');
   const electron = electronMod?.app ? electronMod : (electronMod?.default || electronMod);
+  electron.protocol?.registerSchemesAsPrivileged([{
+    scheme: 'nomoto',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+  }]);
   // Electron emits ready only after evaluating the main module.
   void electron.app.whenReady().then(() => {
     const dataDir = path.join(electron.app.getPath('userData'), 'nomoto-desktop');

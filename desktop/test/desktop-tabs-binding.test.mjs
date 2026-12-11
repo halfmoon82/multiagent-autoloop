@@ -168,13 +168,10 @@ function createFakeElectron() {
         name,
         clearedStorageCount: 0,
         clearedCacheCount: 0,
-        beforeSendHeadersHandlers: [],
         session: {
           partition: name,
-          webRequest: {
-            onBeforeSendHeaders(filter, handler) {
-              state.beforeSendHeadersHandlers.push({ filter, handler });
-            },
+          protocol: {
+            handle(scheme, handler) { state[scheme] = handler; },
           },
           async clearStorageData() { state.clearedStorageCount += 1; },
           async clearCache() { state.clearedCacheCount += 1; },
@@ -470,6 +467,36 @@ test('未绑定设备无法进入主界面；双控制台绑定与 safeStorage �
   assert.equal(reloaded.getDeviceToken(resB.console.id), tokenB);
 });
 
+test('覆盖安装沿用已存绑定，系统验证失败保持锁定，成功后进入设备界面', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const consoleServer = await startFakeConsoleServer({ name: '升级前绑定' });
+  t.after(() => consoleServer.close());
+  const safeStorage = createFakeSafeStorage();
+  const previous = createBindingStore({ dir, safeStorage });
+  await previous.load();
+  const { console: original } = await previous.bindConsole({ bindCode: consoleServer.createBinding().qrPayload });
+  const storedToken = previous.getDeviceToken(original.id);
+
+  const bindingStore = createBindingStore({ dir, safeStorage });
+  const fake = createFakeElectron();
+  let approved = false;
+  const app = createDesktopApp({
+    bindingStore, electron: fake.electron, pollIntervalMs: 0, authenticate: async () => approved,
+  });
+  await app.start();
+  assert.equal(app.getStateSnapshot().uiMode, 'locked');
+  assert.equal(fake.views.length, 0);
+  assert.equal(await app.unlock(), false);
+  assert.throws(() => app.tabManager.openTab(original.id), /解锁/);
+  approved = true;
+  assert.equal(await app.unlock(), true);
+  assert.equal(app.tabManager.getActiveConsoleId(), original.id);
+  assert.deepEqual(fake.views[0].loadedUrls, ['nomoto://console/']);
+  assert.equal(bindingStore.getDeviceToken(original.id), storedToken);
+  assert.equal(consoleServer.deviceAuth.listDevices().length, 1);
+});
+
 test('多控制台并行保活标签切换不重载、存储与请求头令牌严格隔离、单台断线隔离', async t => {
   const dir = makeTempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -489,6 +516,7 @@ test('多控制台并行保活标签切换不重载、存储与请求头令牌�
   const tabA = tabManager.openTab(conA.id);
   const tabB = tabManager.openTab(conB.id);
   assert.equal(tabA.view.loadedUrls.length, 1);
+  assert.equal(tabA.view.loadedUrls[0], 'nomoto://console/');
   assert.equal(tabB.view.loadedUrls.length, 1);
   assert.notEqual(tabA.partition, tabB.partition);
 
@@ -516,20 +544,15 @@ test('多控制台并行保活标签切换不重载、存储与请求头令牌�
   assert.equal(tabB.view.pageState.draft, '家里台未发送草稿');
   assert.equal(tabB.view.pageState.scrollY, 880);
 
-  // 分区请求头拦截：A 的分区只向 A 的 origin 注入 A 的令牌，绝不向 B 或第三方域名串权
-  const partA = fake.partitions.get(conA.partition);
-  const handlerA = partA.beforeSendHeadersHandlers[0].handler;
-  let injectedA = null;
-  handlerA({ url: `${serverA.origin}/api/state`, requestHeaders: {} }, res => { injectedA = res.requestHeaders; });
-  assert.equal(injectedA['x-device-token'], bindingStore.getDeviceToken(conA.id));
-
-  let injectedCross = null;
-  handlerA({ url: `${serverB.origin}/api/state`, requestHeaders: {} }, res => { injectedCross = res.requestHeaders; });
-  assert.equal(injectedCross['x-device-token'], undefined, 'A 分区绝不能向 B 发送令牌');
-
-  let injectedThirdParty = null;
-  handlerA({ url: 'https://evil.example.com/steal', requestHeaders: {} }, res => { injectedThirdParty = res.requestHeaders; });
-  assert.equal(injectedThirdParty['x-device-token'], undefined, '绝不能向第三方站点泄露令牌');
+  const request = url => new Request(url, { headers: { 'x-device-token': 'renderer-input' } });
+  const handlerA = fake.partitions.get(conA.partition).nomoto;
+  const handlerB = fake.partitions.get(conB.partition).nomoto;
+  const sessionA = await handlerA(request('nomoto://console/api/mobile/session'));
+  const sessionB = await handlerB(request('nomoto://console/api/mobile/session'));
+  assert.equal((await sessionA.json()).device.id, conA.deviceId);
+  assert.equal((await sessionB.json()).device.id, conB.deviceId);
+  assert.equal((await handlerA(request('nomoto://console/api/state'))).status, 404);
+  assert.equal((await handlerA(request('https://evil.example/'))).status, 403);
 
   // 单台离线隔离：控制台 B 断线时仅 B 进入 offline，A 保持 online 不受影响
   serverB.setOffline(true);
@@ -622,11 +645,12 @@ test('五类多行长文通知：前台/后台/关窗常驻菜单栏三态送达
 
   const fake = createFakeElectron();
   const desktopApp = createDesktopApp({
-    bindingStore,
+    authenticate: async () => true, bindingStore,
     electron: fake.electron,
     pollIntervalMs: 0,
   });
   await desktopApp.start();
+  await desktopApp.unlock();
   const win = desktopApp.mainWindow;
   const tray = fake.getTray();
   assert.ok(tray, '必须创建顶部菜单栏 Tray');
@@ -827,8 +851,9 @@ test('安全边界补充：safeStorage 不可用 fail-closed、服务端撤销(4
   const { console: conB } = await store.bindConsole({ bindCode: serverB.createBinding().qrPayload, deviceName: 'Mac', consoleName: '家里 Mac Studio' });
 
   const fake = createFakeElectron();
-  const desktopApp = createDesktopApp({ bindingStore: store, electron: fake.electron, pollIntervalMs: 0 });
+  const desktopApp = createDesktopApp({ authenticate: async () => true, bindingStore: store, electron: fake.electron, pollIntervalMs: 0 });
   await desktopApp.start();
+  await desktopApp.unlock();
   desktopApp.tabManager.openTab(conB.id);
   await desktopApp.notifier.pollAll();
 
@@ -1039,7 +1064,7 @@ test('P2 回归：reconnectTab 不依赖测试替身专有属性，真实视图�
   assert.equal(rec.ok, true);
   assert.equal(loadCalls, 2, '加载失败过的真实视图重连后必须重新 loadURL');
   assert.equal(tab.status, 'online');
-  assert.equal(currentUrl, `${server.origin}/`);
+  assert.equal(currentUrl, 'nomoto://console/');
 
   // 3) 子帧加载失败（isMainFrame=false）与 ERR_ABORTED(-3) 不应误判控制台离线
   for (const fn of listeners.get('did-fail-load') || []) fn({}, -102, 'ERR_CONNECTION_REFUSED', 'https://sub.example', false);
@@ -1099,12 +1124,13 @@ test('P3 与 CodeQL 回归：通知 failed 事件自动触发权限提示并支�
   const fake = createFakeElectron();
   let probedPerm = 'granted';
   const desktopApp = createDesktopApp({
-    bindingStore,
+    authenticate: async () => true, bindingStore,
     electron: fake.electron,
     pollIntervalMs: 0,
     checkNotificationPermission: () => probedPerm,
   });
   await desktopApp.start();
+  await desktopApp.unlock();
   await desktopApp.notifier.pollAll(); // 种子
 
   server.setState({
@@ -1141,8 +1167,9 @@ test('主进程 IPC 发送者隔离：控制台 WebContentsView 不得调用壳�
   fake.electron.ipcMain = {
     handle(channel, fn) { handlers.set(channel, fn); },
   };
-  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  const desktopApp = createDesktopApp({ authenticate: async () => true, bindingStore, electron: fake.electron, pollIntervalMs: 0 });
   await desktopApp.start();
+  await desktopApp.unlock();
 
   const shellSender = desktopApp.mainWindow.webContents;
   const rogueConsoleSender = { id: 999 };
@@ -1185,8 +1212,9 @@ test('Rework P1 回归：真实服务端无 state.nodeEvents 时从 /api/mobile/
   });
 
   const fake = createFakeElectron();
-  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  const desktopApp = createDesktopApp({ authenticate: async () => true, bindingStore, electron: fake.electron, pollIntervalMs: 0 });
   await desktopApp.start();
+  await desktopApp.unlock();
   await desktopApp.notifier.pollAll(); // 首轮种子
 
   // 1) DAG 某节点 PR 合并 → 应触发 node-done 长文通知
@@ -1308,8 +1336,9 @@ test('Rework P1 回归：Chromium 加载失败后的 chrome-error did-finish-loa
     }
   };
 
-  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  const desktopApp = createDesktopApp({ authenticate: async () => true, bindingStore, electron: fake.electron, pollIntervalMs: 0 });
   await desktopApp.start();
+  await desktopApp.unlock();
   const tab = desktopApp.tabManager.getTab(con.id);
   assert.equal(tab.view.bounds.y, 48, '无横幅时视图应紧贴 48px 标签栏');
 
@@ -1374,8 +1403,9 @@ test('Rework P2 回归：IPC fail-closed、弹窗分区锁定、钥匙串失活�
     isEmpty: () => !p || !existsSync(p),
   });
 
-  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  const desktopApp = createDesktopApp({ authenticate: async () => true, bindingStore, electron: fake.electron, pollIntervalMs: 0 });
   await desktopApp.start();
+  await desktopApp.unlock();
 
   // 1) 菜单栏图标按 18x18pt 缩放并设为模板图
   assert.deepEqual(fake.getTray().icon.resized, { width: 18, height: 18 });
@@ -1385,13 +1415,14 @@ test('Rework P2 回归：IPC fail-closed、弹窗分区锁定、钥匙串失活�
   assert.throws(() => handlers.get('desktop:get-state')({}), /仅桌面壳主窗口/);
   assert.throws(() => handlers.get('desktop:get-state')(undefined), /仅桌面壳主窗口/);
 
-  // 3) 控制台同源 window.open 必须锁定相同 partition 与 contextIsolation
+  // 3) 远程页面在系统浏览器打开，不继承设备页面的分区
   const tab = desktopApp.tabManager.getTab(con.id);
   const openRes = tab.view.windowOpenHandler({ url: `${server.origin}/#sessions` });
-  assert.equal(openRes.action, 'allow');
-  assert.equal(openRes.overrideBrowserWindowOptions?.webPreferences?.partition, con.partition);
-  assert.equal(openRes.overrideBrowserWindowOptions?.webPreferences?.contextIsolation, true);
-  assert.equal(openRes.overrideBrowserWindowOptions?.webPreferences?.nodeIntegration, false);
+  assert.equal(openRes.action, 'deny');
+  assert.ok(fake.openedExternalUrls.includes(`${server.origin}/#sessions`));
+  assert.equal(tab.view.options.webPreferences.partition, con.partition);
+  assert.equal(tab.view.options.webPreferences.contextIsolation, true);
+  assert.equal(tab.view.options.webPreferences.nodeIntegration, false);
 
   // 4) 钥匙串运行中临时不可用时：isBound/hasAnyBinding/getDeviceToken 必须 fail-closed 不抛错，且仍可解绑
   keychainAvailable = false;
@@ -1432,8 +1463,9 @@ test('P1-3 回归：Mac 解绑先撤销服务端令牌（原令牌立即 401、�
   const handlers = new Map();
   const fake = createFakeElectron();
   fake.electron.ipcMain = { handle(ch, fn) { handlers.set(ch, fn); } };
-  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  const desktopApp = createDesktopApp({ authenticate: async () => true, bindingStore, electron: fake.electron, pollIntervalMs: 0 });
   await desktopApp.start();
+  await desktopApp.unlock();
   const shellSender = desktopApp.mainWindow.webContents;
   const part = fake.partitions.get(macCon.partition);
 
@@ -1544,8 +1576,9 @@ test('P1-2 回归：会话通知携带真实 sessionType（normal/design），�
     }
   };
 
-  const desktopApp = createDesktopApp({ bindingStore, electron: fake.electron, pollIntervalMs: 0 });
+  const desktopApp = createDesktopApp({ authenticate: async () => true, bindingStore, electron: fake.electron, pollIntervalMs: 0 });
   await desktopApp.start();
+  await desktopApp.unlock();
   latestView.pendingFinish();
 
   await desktopApp.notifier.pollAll(); // 首轮种子
