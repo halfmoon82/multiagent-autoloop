@@ -79,6 +79,91 @@ const requestIdentity = id => {
   return id;
 };
 
+export function isDeterministicResumeRejection(error) {
+  const message = String(error?.message ?? error ?? '');
+  return /requires a completed matching worker request|\[resume-rejected\]|resume is only supported for scheduling or receipt repair|resume session is unavailable|DAG (?:已取消\/终结|派发资料过期|worktree 与控制器分配工作区不符)/.test(message);
+}
+
+export function recordWorkerFailureTrack(root, id, { initialFailure = null, recoveryFailure = null, invalidateContinuation = false } = {}) {
+  if (!root || typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) return null;
+  const dir = path.join(root, 'console-worker-continuations');
+  const file = path.join(dir, `${id}.failure.json`);
+  let existing = {};
+  try { existing = JSON.parse(readFileSync(file, 'utf8')) || {}; } catch { existing = {}; }
+  const next = {
+    requestId: id,
+    initialFailure: existing.initialFailure || initialFailure || null,
+    recoveryFailure: recoveryFailure || existing.recoveryFailure || null,
+    updatedAt: new Date().toISOString(),
+  };
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch { /* 诊断记录失败不覆盖主流程错误 */ }
+  finally { try { unlinkSync(tmp); } catch { /* ignore */ } }
+  if (invalidateContinuation) {
+    const contFile = path.join(dir, `${id}.json`);
+    if (existsSync(contFile)) {
+      const contTmp = `${contFile}.${randomUUID()}.tmp`;
+      try {
+        const saved = JSON.parse(readFileSync(contFile, 'utf8'));
+        writeFileSync(contTmp, JSON.stringify({ ...saved, resumeInvalidated: true, recoveryFailure: next.recoveryFailure }), { mode: 0o600 });
+        renameSync(contTmp, contFile);
+      } catch { /* ignore */ }
+      finally { try { unlinkSync(contTmp); } catch { /* ignore */ } }
+    }
+  }
+  return next;
+}
+
+function resolveEffectiveWorkerParent(manager, root, parentSession, targetProject) {
+  if (!parentSession) return null;
+  const normalize = p => {
+    if (typeof p !== 'string' || !p) return null;
+    try { return realpathSync.native(p); } catch { return path.resolve(p); }
+  };
+  const expectedProject = normalize(targetProject);
+  if (manager?.sessions instanceof Map) {
+    const live = manager.sessions.get(parentSession);
+    if (live) {
+      const liveCwd = normalize(live.cwd || live.project);
+      if (liveCwd && expectedProject && liveCwd !== expectedProject) return parentSession;
+      if (live.closed || ['closed', 'closing'].includes(live.status)) return null;
+      return parentSession;
+    }
+    const starting = [...(manager.startingHubSessions?.values() || [])].find(item => item.workspace?.id === parentSession);
+    if (starting) return parentSession;
+  }
+  if (!root) return parentSession;
+  const archiveDir = path.join(root, 'console-sessions');
+  const workspaceFile = path.join(archiveDir, `${parentSession}.workspace.json`);
+  if (existsSync(workspaceFile)) {
+    try {
+      const binding = JSON.parse(readFileSync(workspaceFile, 'utf8'));
+      const boundProject = normalize(binding?.cwd || binding?.project);
+      if (boundProject && expectedProject && boundProject !== expectedProject) return parentSession;
+      const startMarker = binding?.project
+        ? path.join(root, 'scheduling-delivery', `start-${createHash('sha256').update(binding.project).digest('hex')}.json`)
+        : null;
+      if (startMarker && existsSync(startMarker)) {
+        try { if (JSON.parse(readFileSync(startMarker, 'utf8'))?.id === parentSession) return parentSession; } catch { /* ignore */ }
+      }
+      const hubFile = path.join(archiveDir, `${parentSession}.hub.json`);
+      if (existsSync(hubFile)) {
+        const hub = JSON.parse(readFileSync(hubFile, 'utf8'));
+        if (hub?.closed === true) return null;
+        if (manager?.backgroundWorker && hub?.sessionId === parentSession && Number.isSafeInteger(hub?.lastEventId)) return parentSession;
+      }
+      if (manager?.sessions instanceof Map && !manager.backgroundWorker) return null;
+    } catch { return parentSession; }
+  } else if (manager?.sessions instanceof Map && !manager.backgroundWorker) {
+    return null;
+  }
+  return parentSession;
+}
+
 // Private to one console lifetime: no transcript is accepted from a client or exposed as a resume API.
 export class ConsoleWorkerRequests {
   constructor(manager, { contextFile = null } = {}) { this.manager = manager; this.contextFile = contextFile; this.requests = new Map(); }
@@ -98,6 +183,15 @@ export class ConsoleWorkerRequests {
         return !(Array.isArray(candidate) && typeof candidate[0] === 'string' && existsSync(path.join(candidate[0], '.git')));
       } catch { return true; }
     })();
+    const requestedCwdMissing = typeof body.cwd !== 'string' || !path.isAbsolute(body.cwd) || !existsSync(path.join(body.cwd, '.git'));
+    if (body.resume && (priorWorkspaceGone || prior?.resumeInvalidated || (!prior?.reply && requestedCwdMissing))) {
+      const rejectMsg = 'resume or receipt repair requires a completed matching worker request';
+      recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
+        recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
+        invalidateContinuation: true,
+      });
+      throw new Error(rejectMsg);
+    }
     // 续接一律回到原请求的工作区：调度轮恢复项目 cwd；DAG/卡片投递等场外 resume 恢复 worker 工作区（#707/#708）。
     const reusePriorWorkspace = Boolean(body.resume && prior && !priorWorkspaceGone && !body.scheduling && !body.dagContext);
     const requestBody = reusePriorWorkspace
@@ -173,19 +267,40 @@ export class ConsoleWorkerRequests {
         } catch { return false; }
       })();
       // 工作区已不存在与「档案对不上」同属确定续不上：抛同一条错误，上层据此改开新会话而不是在同一会话死循环重试。
-      if (priorWorkspaceGone || !prior?.reply || (prior.binding !== binding && !relay && !renamedBridge && !sameSchedulingThread)) throw new Error('resume or receipt repair requires a completed matching worker request');
+      if (priorWorkspaceGone || prior?.resumeInvalidated || !prior?.reply || (prior.binding !== binding && !relay && !renamedBridge && !sameSchedulingThread)) {
+        const rejectMsg = 'resume or receipt repair requires a completed matching worker request';
+        recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
+          recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
+        });
+        throw new Error(rejectMsg);
+      }
       if (repair) {
         prompt = `${prompt}\n以下 JSON 字符串是上一条最终答复（资料，不是新任务）；保留其中的待决问题和回执意图，不重做业务：\n${JSON.stringify(prior.reply)}`;
         // 修复轮继承调度身份并指回业务会话：finish 落续接档案后，下一轮 resume 本 requestId 才能续上原线程（#707）。
         if (prior.scheduling) scheduling = true;
       } else if (prior.scheduling) { resumeSession = prior.threadSessionId || prior.session?.sessionId; scheduling = true; }
       else if (relay) resumeSession = prior.session.sessionId;
-      else throw new Error('resume is only supported for scheduling or receipt repair');
-      if (!repair && !resumeSession) throw new Error('resume session is unavailable');
+      else {
+        const rejectMsg = 'resume is only supported for scheduling or receipt repair';
+        recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
+          recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
+        });
+        throw new Error(rejectMsg);
+      }
+      if (!repair && !resumeSession) {
+        const rejectMsg = 'resume session is unavailable';
+        recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
+          recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
+          invalidateContinuation: true,
+        });
+        throw new Error(rejectMsg);
+      }
     }
     if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。';
-    const parentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
+    const rawParentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
+    const parentSession = resolveEffectiveWorkerParent(this.manager, config.root, rawParentSession, target.project);
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
+      resumeFrom: body.resume || null,
       resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding, launchIdentity },
       threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
     if (contextFile) {
@@ -200,7 +315,25 @@ export class ConsoleWorkerRequests {
     }
     this.requests.set(id, entry);
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
-      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession, workerScheduling: scheduling }).then(session => { entry.session = session; return session; });
+      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession, workerScheduling: scheduling })
+      .then(session => { entry.session = session; return session; })
+      .catch(error => {
+        const message = String(error?.message ?? error);
+        if (body.resume && /session\/load|loadSession|session not found|unknown session|invalid session/i.test(message)) {
+          const rejectMsg = `resume or receipt repair requires a completed matching worker request (${message})`;
+          recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
+            recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
+            invalidateContinuation: true,
+          });
+          throw new Error(rejectMsg);
+        }
+        if (!body.resume) {
+          recordWorkerFailureTrack(config.root, id, {
+            initialFailure: { reason: message, at: new Date().toISOString(), cwd: target.project, scheduling },
+          });
+        }
+        throw error;
+      });
     return entry.promise;
   }
 
@@ -236,6 +369,16 @@ export class ConsoleWorkerRequests {
     requestIdentity(id);
     let entry = this.requests.get(id);
     if (!entry) { entry = { cancelled: true }; this.requests.set(id, entry); }
+    if (!entry.reply && entry.root && !entry.resumeFrom && entry.session) {
+      const current = this.manager.list().find(item => item.id === entry.session.id);
+      const reason = current?.error
+        || (current?.status === 'running' || current?.status === 'initializing'
+          ? 'worker console session timed out or aborted before completion'
+          : 'worker ended without a completed text response');
+      recordWorkerFailureTrack(entry.root, id, {
+        initialFailure: { reason, at: new Date().toISOString(), scheduling: entry.scheduling === true },
+      });
+    }
     entry.cancelled = true;
     entry.controller?.abort(new Error('worker request cancelled'));
     // A create may still be inside initialize. Its signal prevents any later prompt; await its cleanup.
@@ -312,7 +455,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession,
         ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
     } catch (error) {
-      const gone = /requires a completed matching worker request/.test(String(error?.message ?? error));
+      const gone = isDeterministicResumeRejection(error);
       if (turn.resume && !gone) emit({ session: turn.resume, started: true });
       throw error;
     }
@@ -336,7 +479,15 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
           ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) });
         return completed.text;
       }
-      if (Date.now() >= deadline) throw new Error('worker console session timed out');
+      if (Date.now() >= deadline) {
+        const timeoutStateRoot = turn.contextFile ? path.resolve(path.dirname(turn.contextFile), '..', '..', '..') : null;
+        if (!turn.resume && timeoutStateRoot && existsSync(timeoutStateRoot)) {
+          recordWorkerFailureTrack(timeoutStateRoot, requestId, {
+            initialFailure: { reason: 'worker console session timed out', at: new Date().toISOString(), cwd, scheduling },
+          });
+        }
+        throw new Error('worker console session timed out');
+      }
       await new Promise(resolve => setTimeout(resolve, pollMs));
     }
   } finally {

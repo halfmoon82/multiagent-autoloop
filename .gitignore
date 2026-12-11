@@ -32,6 +32,8 @@ work/
 outputs/
 .worktrees/
 worktrees/
+.review-artifacts/
+.release-staging/
 
 # OS and editor files
 .DS_Store
