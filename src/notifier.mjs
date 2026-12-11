@@ -7,7 +7,7 @@ import { getCardRouting } from './card-routing.mjs';
 import { createMemAlertSource } from './mem-throttle.mjs';
 import {
   buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, buildPermissionNotification, isNotifiableNodeEvent, badgeCount,
-  isChainDoneEvent, buildChainDoneNotification, clean, cleanMultiline, formatNotificationSubtitle, toWellFormedText, truncateGraphemes,
+  isChainDoneEvent, buildChainDoneNotification, clean, cleanMultiline, formatNotificationSubtitle, normalizeSessionType, sessionKindBadge, toWellFormedText, truncateGraphemes,
 } from '../mobile/src/features/notifications/index.mjs';
 import { createSyncState, reconcile, processedCardKeys, syncPrompt } from '../mobile/src/features/device-sync/index.mjs';
 import { createNotificationLog } from './notification-log.mjs';
@@ -19,8 +19,11 @@ const MAX_RECENT_EVENTS = 100;
 function routeForDescriptor(descriptor = {}, consoleOrigin = '') {
   const click = descriptor?.click && typeof descriptor.click === 'object' ? descriptor.click : {};
   const route = {};
-  for (const key of ['page', 'cardId', 'runId', 'nodeId', 'sessionId', 'permissionId']) {
+  for (const key of ['page', 'cardId', 'runId', 'nodeId', 'sessionId', 'permissionId', 'sessionType']) {
     if (click[key] !== undefined && click[key] !== null) route[key] = truncateGraphemes(toWellFormedText(click[key]), 120, '');
+  }
+  if (!route.sessionType && (descriptor?.kind === 'session-reply' || descriptor?.kind === 'permission-request') && descriptor?.sessionType) {
+    route.sessionType = truncateGraphemes(toWellFormedText(descriptor.sessionType), 40, '');
   }
   const hash = route.page === 'todos' ? '#cards' : route.page === 'session' ? '#sessions' : '#overview';
   route.view = hash.slice(1);
@@ -40,6 +43,8 @@ export function toNotificationEvent(descriptor = {}, { consoleName = null, conso
   const longBody = cleanMultiline(descriptor.longBody || descriptor.shortBody || descriptor.body || '', 1600);
   const { route, targetUrl } = routeForDescriptor(descriptor, consoleOrigin);
   const ts = Number(typeof now === 'function' ? now() : now);
+  const isReply = String(descriptor.kind || '') === 'session-reply';
+  const replyType = isReply ? normalizeSessionType(descriptor.sessionType ?? descriptor.sessionKind, 'normal') : null;
   return {
     kind: String(descriptor.kind || ''),
     id: String(descriptor.id || ''),
@@ -52,6 +57,7 @@ export function toNotificationEvent(descriptor = {}, { consoleName = null, conso
     project: clean(descriptor.project || '') || '未识别',
     consoleName: resolvedConsole,
     consoleOrigin: truncateGraphemes(toWellFormedText(consoleOrigin || ''), 200, ''),
+    ...(isReply ? { sessionType: replyType, sessionKindBadge: sessionKindBadge(replyType) } : {}),
     route,
     targetUrl,
     badgeCount: Number.isFinite(Number(descriptor.badgeCount)) ? Number(descriptor.badgeCount) : null,
@@ -63,7 +69,7 @@ export function toNotificationEvent(descriptor = {}, { consoleName = null, conso
 export function macosNotify(descriptor = {}, { platform = process.platform, spawnImpl = spawn } = {}) {
   if (platform !== 'darwin') return;
   const title = truncateGraphemes(clean(descriptor?.title || 'NoMoTo 通知'), 120, '…') || 'NoMoTo 通知';
-  const subtitle = truncateGraphemes(clean(descriptor?.subtitle || ''), 160, '…');
+  const subtitle = truncateGraphemes(clean(descriptor?.subtitle || (descriptor?.kind === 'session-reply' ? formatNotificationSubtitle(descriptor) : '')), 160, '…');
   const body = cleanMultiline(descriptor?.longBody || descriptor?.shortBody || descriptor?.body || '', 1600);
   const scriptLines = subtitle
     ? ['on run argv', 'display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv) sound name "Glass"', 'end run']
@@ -233,8 +239,8 @@ export class CardNotifier {
       consoleOrigin: this.consoleOrigin,
       now: this.now,
     });
-    const outbound = !descriptor.consoleName && this.consoleName
-      ? { ...descriptor, consoleName: this.consoleName, subtitle: event.subtitle }
+    const outbound = (!descriptor.consoleName && this.consoleName) || (!descriptor.subtitle && event.subtitle)
+      ? { ...descriptor, ...(!descriptor.consoleName && this.consoleName ? { consoleName: this.consoleName } : {}), subtitle: event.subtitle }
       : descriptor;
     let result = 'sent';
     let error = null;
