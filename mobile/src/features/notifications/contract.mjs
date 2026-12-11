@@ -128,6 +128,17 @@ export function badgeCount(cards, sessions = null) {
 
 const SESSION_TYPES = Object.freeze(['normal', 'scheduling', 'design']);
 const SESSION_TYPE_LABELS = Object.freeze({ normal: '普通会话', scheduling: '调度会话', design: '设计会话' });
+export const SESSION_KIND_SHORT_LABELS = Object.freeze({ normal: '普通', design: '设计', scheduling: '调度' });
+export const SESSION_KIND_BADGES = Object.freeze({ normal: '【普通】', design: '【设计】', scheduling: '【调度】' });
+
+export function normalizeSessionType(kind, fallback = 'normal') {
+  const value = String(kind ?? '').trim();
+  return SESSION_TYPES.includes(value) ? value : fallback;
+}
+
+export function sessionKindBadge(kind) {
+  return SESSION_KIND_BADGES[normalizeSessionType(kind, 'normal')];
+}
 
 function subtitleScope(descriptor = {}) {
   const kind = String(descriptor.kind ?? '');
@@ -137,7 +148,10 @@ function subtitleScope(descriptor = {}) {
       ? `待办 #${cleanLimit(cardId, 40)}`
       : '待办决策';
   }
-  if (kind === NOTIFICATION_KINDS.SESSION_REPLY || kind === NOTIFICATION_KINDS.PERMISSION) {
+  if (kind === NOTIFICATION_KINDS.SESSION_REPLY) {
+    return sessionKindBadge(descriptor.sessionType ?? descriptor.sessionKind ?? descriptor.click?.sessionType);
+  }
+  if (kind === NOTIFICATION_KINDS.PERMISSION) {
     const sessionType = SESSION_TYPES.includes(descriptor.sessionType) ? descriptor.sessionType : 'scheduling';
     return SESSION_TYPE_LABELS[sessionType];
   }
@@ -342,11 +356,12 @@ export function buildSessionReplyNotification(session) {
   if (!sessionId) return null;
   const reply = latestAgentReply(session);
   if (!reply) return null;
-  const sessionType = SESSION_TYPES.includes(session.kind) ? session.kind : 'scheduling';
+  const sessionType = normalizeSessionType(session.kind ?? session.sessionType, 'normal');
   const title = clean(session.title ?? session.prompt ?? '') || '会话';
   const project = projectLabel(session.project ?? session.cwd);
   const consoleName = cleanLimit(session.consoleName, 60);
   const label = SESSION_TYPE_LABELS[sessionType];
+  const kindBadge = sessionKindBadge(sessionType);
   const shortBody = reply.text
     ? truncateGraphemes(`${title}：${reply.text}`, 200, '…')
     : `${title}（${label}有新回复 · 项目 ${project}）`;
@@ -364,7 +379,7 @@ export function buildSessionReplyNotification(session) {
     longBody,
     body: `${truncateGraphemes(title, 80, '')} · 项目 ${project}`,
     ...(consoleName ? { consoleName } : {}),
-    project, sessionId, sessionType, sessionTitle: title,
+    project, sessionId, sessionType, sessionKindBadge: kindBadge, sessionTitle: title,
     replyAt: reply.at,
     summary: title, pushDetail: reply.text,
     lockScreen: { project, summary: title, detail: '' },

@@ -118,7 +118,7 @@ test('macosNotify 支持原生 subtitle 与多行长正文（取消 180 字截�
   assert.ok(bodyArg.length > 220 && bodyArg.includes('\n\n'), '保留多行长正文并取消 180 字上限');
   assert.ok(!bodyArg.includes('sk-macSecret12345'), 'macOS 通知正文强制脱敏');
   assert.match(titleArg, /回复/);
-  assert.equal(subtitleArg, '公司主力机 · multiagent-autoloop · 设计会话');
+  assert.equal(subtitleArg, '公司主力机 · multiagent-autoloop · 【设计】');
 
   // 非 darwin 平台静默跳过；spawn 抛错不阻塞控制台主流程
   macosNotify(descriptor, { platform: 'linux', spawnImpl: () => assert.fail('linux should skip osascript') });

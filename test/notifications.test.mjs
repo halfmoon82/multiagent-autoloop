@@ -316,7 +316,7 @@ test('5 类通知统一产出 title/subtitle/shortBody/longBody，展开长文�
     project: '/work/multiagent-autoloop',
     messages: [{ role: 'agent', text: longReply, at: '2026-12-10T01:00:00Z' }],
   });
-  assert.equal(reply.subtitle, '公司主力机 · multiagent-autoloop · 设计会话');
+  assert.equal(reply.subtitle, '公司主力机 · multiagent-autoloop · 【设计】');
   assert.ok(reply.shortBody.includes('优化结算页视觉方案') && reply.shortBody.length > 30);
   assert.ok(reply.longBody.includes('\n\n') && reply.longBody.length > 260, '会话回复长文保留段落换行并突破旧 240 字截断');
   assert.ok(!JSON.stringify(reply).includes('sk-replySecret123456'));
