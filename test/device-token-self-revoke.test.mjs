@@ -66,6 +66,24 @@ async function setupServer(t, extraConfig = {}) {
   return { root, store, bindDevice, server, url };
 }
 
+test('绑定和已授权会话返回同一个主机配置名称，与设备名无关', async t => {
+  const { store, url } = await setupServer(t, { consoleName: '公司' });
+  for (const [name, platform] of [['工作 Mac', 'macOS'], ['手机', 'Android']]) {
+    const binding = store.createBinding();
+    const response = await fetch(`${url}/api/mobile/bind`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: binding.token, name, platform }),
+    });
+    assert.equal(response.status, 201);
+    const device = await response.json();
+    assert.equal(device.consoleName, '公司');
+    assert.equal(device.device.name, name);
+    const session = await fetch(`${url}/api/mobile/session`, { headers: { 'x-device-token': device.deviceToken } });
+    assert.equal(session.status, 200);
+    assert.equal((await session.json()).consoleName, '公司');
+  }
+});
+
 test('POST /api/mobile/revoke 仅撤销本设备令牌并清推送登记；撤销后原令牌访问受保护路由均返回 401，他设备令牌不受影响', async t => {
   const { store, bindDevice, url } = await setupServer(t);
   const devA = bindDevice('我的 MacBook Pro', 'macOS');

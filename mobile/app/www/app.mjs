@@ -996,7 +996,12 @@ function boot() {
 
   const reconnector = createReconnectController({
     state,
-    probe: () => startup.span('connect-probe', () => getClient().session()),
+    probe: () => startup.span('connect-probe', async () => {
+      const client = getClient();
+      const result = await client.session();
+      if (hub.enabled) await hub.registry.syncConsoleName(client.origin, result?.consoleName).catch(() => {});
+      return result;
+    }),
     // 控制器给的是「已结算」的前后连接态（attempt 内部的 connecting 中间态不算）：
     // 从 error/offline 真正连回来时让各页重取数据，否则界面停在失败时的旧画面，只能杀 App 重来。
     onChange: (previous, next) => {

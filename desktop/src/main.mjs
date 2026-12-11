@@ -903,23 +903,25 @@ export function createDesktopNotificationCenter({
 
   async function pollConsole(consoleId) {
     if (isQuitting || !bindingStore.isBound(consoleId) || inFlight.has(consoleId)) return;
-    const consoleInfo = bindingStore.getConsole(consoleId);
+    let consoleInfo = bindingStore.getConsole(consoleId);
     const token = bindingStore.getDeviceToken(consoleId);
     if (!consoleInfo || !token) return;
 
     inFlight.add(consoleId);
     try {
-      const [stateRes, sessionsRes, dagRunsRes, sourceAuditsRes] = await Promise.all([
+      const refreshName = !perConsole.has(consoleId) || tabManager.getConsoleHealth(consoleId).status === 'offline';
+      const [stateRes, sessionsRes, dagRunsRes, sourceAuditsRes, sessionRes] = await Promise.all([
         fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/state'),
         fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/sessions'),
         fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/dag-runs'),
         fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/source-audits'),
+        refreshName ? bindingStore.verifyConsoleSession(consoleId) : null,
       ]);
 
       // 异步拉取期间若已解绑或已触发彻底退出，立刻中止，严禁补发滞留通知。
-      if (isQuitting || !bindingStore.isBound(consoleId)) return;
+      if (isQuitting || !bindingStore.isBound(consoleId) || bindingStore.getDeviceToken(consoleId) !== token) return;
 
-      if (stateRes.revoked || sessionsRes.revoked || dagRunsRes.revoked || sourceAuditsRes.revoked) {
+      if (stateRes.revoked || sessionsRes.revoked || dagRunsRes.revoked || sourceAuditsRes.revoked || sessionRes?.revoked) {
         await unbindAndCleanup(consoleId);
         return;
       }
@@ -929,6 +931,7 @@ export function createDesktopNotificationCenter({
       }
 
       tabManager.markOnline(consoleId);
+      consoleInfo = bindingStore.getConsole(consoleId);
       const { descriptors, unreadCount } = buildDesktopNotificationsFromPoll({
         consoleInfo,
         state: stateRes.ok ? stateRes.data : {},

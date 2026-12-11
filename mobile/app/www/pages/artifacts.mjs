@@ -119,7 +119,7 @@ function setup(ctx, doc, win, root, F) {
       const client = typeof ctx.client === 'object' && ctx.client ? ctx.client : null;
       if (!client || typeof client.sessionPreviewTicket !== 'function') throw new Error('no client');
       const issued = await client.sessionPreviewTicket(selected.sessionId, selected.path);
-      const origin = win?.AutoloopPreviewOrigin || baseUrl() || String(win?.location?.origin || '');
+      const origin = baseUrl() || String(win?.location?.origin || '');
       frame.src = origin + String(issued?.url || '');
       frame.dataset.loadedFor = selected.id;
       previewBox.hidden = false;

@@ -536,8 +536,10 @@ export function buildDmg({
     const nativeUnlock = path.join(resolvedSource, 'native/device-unlock.swift');
     if (existsSync(nativeUnlock)) {
       const deviceUi = path.join(payloadDir, 'device-ui');
-      cpSync(path.join(REPO_ROOT, 'mobile/app/www'), deviceUi, { recursive: true });
-      cpSync(path.join(REPO_ROOT, 'mobile/src'), path.join(deviceUi, 'src'), { recursive: true });
+      cpSync(path.join(REPO_ROOT, 'public'), path.join(deviceUi, 'public'), { recursive: true });
+      cpSync(path.join(REPO_ROOT, 'mobile/src'), path.join(deviceUi, 'mobile/src'), { recursive: true });
+      mkdirSync(path.join(deviceUi, 'mobile/app/www'), { recursive: true });
+      copyFileSync(path.join(REPO_ROOT, 'mobile/app/www/icon.svg'), path.join(deviceUi, 'mobile/app/www/icon.svg'));
       if (!dryRun) {
         const helper = path.join(payloadDir, 'device-unlock');
         runTool('/usr/bin/xcrun', ['swiftc', '-target', 'arm64-apple-macos13.0', nativeUnlock, '-o', helper], '构建 macOS 系统解锁组件');
