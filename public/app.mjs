@@ -10,7 +10,14 @@ import { mountUpdateCheck, handoffPrompt, pickConsoleProject, mountHubUpdateChec
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 import { initSessionPlugins } from './session-plugins.mjs';
-const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
+const SIDEBAR_COLLAPSED_KEY = 'nomoto:session-sidebar-collapsed';
+function readSidebarCollapsed() {
+  try { return window.localStorage?.getItem(SIDEBAR_COLLAPSED_KEY) === '1'; } catch { return false; }
+}
+function writeSidebarCollapsed(collapsed) {
+  try { window.localStorage?.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? '1' : '0'); } catch { /* 隐私模式忽略 */ }
+}
+const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, sidebarCollapsed: readSidebarCollapsed(), archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
 const $ = id => document.getElementById(id);
 // 非键控列表统一走稳定替换：容器内有选区/聚焦输入/指针按下时冻结本轮，
 // 交互结束后下一轮轮询自动补齐（键控列表见下方 replaceKeyedPreserving）
@@ -273,9 +280,46 @@ function render() {
   const sessionCount = state.sessions.length; $('session-nav-count').textContent = String(sessionCount); $('session-nav-count').hidden = !sessionCount;
   restoreFocus(focus);
 }
+function syncSessionSidebar(sessions = state.sessions || []) {
+  const layout = document.querySelector('#view-sessions .session-layout');
+  const sidebar = $('session-sidebar');
+  const rail = $('session-sidebar-rail');
+  const toggle = $('session-sidebar-toggle');
+  const countEl = $('session-sidebar-rail-count');
+  const collapsed = state.sidebarCollapsed === true;
+  if (layout) layout.classList.toggle('is-sidebar-collapsed', collapsed);
+  if (sidebar) sidebar.hidden = collapsed;
+  if (rail) {
+    rail.hidden = !collapsed;
+    rail.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  }
+  if (toggle) toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  const list = Array.isArray(sessions) ? sessions : [];
+  const pending = list.filter(item => (item?.pendingPermissions?.length || 0) > 0
+    || (item?.decisions || []).some(d => d && d.status === 'pending')
+    || item?.designConfirm?.status === 'pending').length;
+  if (countEl) {
+    countEl.textContent = pending > 0 ? `${list.length}·${pending}` : String(list.length);
+    countEl.classList.toggle('has-pending', pending > 0);
+  }
+  if (rail) {
+    const detail = pending > 0 ? `（当前 ${list.length} 个会话，${pending} 个待决）` : `（当前 ${list.length} 个会话）`;
+    rail.title = `点击展开左侧会话管理栏${detail}`;
+    rail.setAttribute('aria-label', `展开左侧会话管理栏${detail}`);
+  }
+}
+function setSidebarCollapsed(collapsed) {
+  state.sidebarCollapsed = Boolean(collapsed);
+  writeSidebarCollapsed(state.sidebarCollapsed);
+  syncSessionSidebar();
+}
+$('session-sidebar-toggle')?.addEventListener('click', () => setSidebarCollapsed(true));
+$('session-sidebar-rail')?.addEventListener('click', () => setSidebarCollapsed(false));
+syncSessionSidebar();
 // 会话管理屏（设计基线 screen-design）：左侧类型 tab + 会话条目 + 默认折叠的已归档与历史；
 // 右侧工作区放选中的会话卡（沿用 Codex App 会话布局）或归档只读视图。工作区按 data-ws 键控替换，钉住输入中的卡片。
 function renderSessionsChrome(sessions) {
+  syncSessionSidebar(sessions);
   const byKind = { normal: [], scheduling: [], design: [] };
   for (const session of sessions) { const kind = session.kind || 'scheduling'; (byKind[kind] ||= []).push(session); }
   for (const [kind, list] of Object.entries(byKind)) {

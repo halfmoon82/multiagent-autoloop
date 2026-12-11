@@ -499,7 +499,7 @@ export function initSessionPlugins({
       reloadBtn.dataset.pluginReload = plugin.id;
       reloadBtn.disabled = state.busyId === plugin.id;
       reloadBtn.addEventListener('click', () => openSandboxPanel(plugin.id));
-      const closeBtn = el('button', 'button secondary plugin-btn-sm', '收起');
+      const closeBtn = el('button', 'button secondary plugin-btn-sm', '收起 ⇥');
       closeBtn.type = 'button';
       closeBtn.addEventListener('click', () => closePane());
       headActions.append(listBtn, reloadBtn, closeBtn);
@@ -607,7 +607,7 @@ export function initSessionPlugins({
       headActions.append(importBtn, addBtn);
     }
 
-    const closeBtn = el('button', 'button secondary plugin-btn-sm', '收起');
+    const closeBtn = el('button', 'button secondary plugin-btn-sm', '收起 ⇥');
     closeBtn.type = 'button';
     closeBtn.addEventListener('click', () => closePane());
 
