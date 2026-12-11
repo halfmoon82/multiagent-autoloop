@@ -1,0 +1,118 @@
+{
+  "plan_id": "2026-12-11-nomoto-dual-release-landing",
+  "title": "NoMoTo 双端流式发布、三端自有双源更新（保留交给会话处理）与十段式 GEO/SEO 公开落地页（R7–R8）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-11",
+  "decisionRef": "conversation:c48ac214-4fca-4a34-89d1-60fe8e9e420b 主人确认保留网页后端交给会话处理入口、十段式脱敏 GEO/SEO 公开页原型与迭代计划并放行落盘（2026-12-11）",
+  "documents": {
+    "prd": "docs/2026-12-11-nomoto-scheduling-reliability-prd.md",
+    "spec": "docs/2026-12-11-nomoto-scheduling-reliability-spec.md",
+    "issues": "docs/2026-12-11-nomoto-scheduling-reliability-issues.md"
+  },
+  "design": {
+    "manifestPath": "docs/design/2026-12-11-dual-release-landing/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-11-dual-release-landing/design-approval.json"
+  },
+  "optionalHighRiskActions": [],
+  "nodes": [
+    {
+      "id": "oss-mirror-and-geo-landing",
+      "title": "单版本流式双端镜像、零明文 IP 全站下载去重统计与十段式 GEO/SEO 公开落地页（R7, R8）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "已确认 PRD R7/R8、Spec §4.1、镜像分支 feat/oss-release-mirror（8feb001）基础及批准设计面 public-landing-summary（docs/2026-12-11-nomoto-public-overview.html）。",
+        "output": "改为按单版本流式校验增量同步至 GitHub Releases 与 https://nomoto.socialmore.net/（支持 v/app-v/desktop-v，单包上限 300MB，单端失败幂等补发，两端 SHA-256 与新增/修复说明一致才原子切稳定入口）；SQLite 使用 HMAC-SHA256(32B-0600-secret, 'global\\0'+ip) 维护不随单版封存删除的 global_sources 全站去重表（零明文 IP 落盘）并解析日志起止时间窗、静态回写 index.html；固化含 JSON-LD（SoftwareApplication + 8 问 FAQPage）、十段式脱敏正文、OSS 同源主下载直链与 GitHub 打星按钮的公开落地页。",
+        "error_behavior": "任一端校验不符或发布说明缺失均拒绝切换稳定下载入口；未接入日志时如实显示暂未接入；合并不自动触发线上发布或 DNS 切换。",
+        "acceptance_example": "node --test test/oss-release-mirror.test.mjs test/oss-download-stats.test.mjs test/nomoto-public-overview.test.mjs 全绿：跨版本/跨平台同出口 IP 全站仅计 1 次且 SQLite 零明文 IP，禁 JS 与三视口下 JSON-LD 与十段式内容完整且脱敏扫描 0 敏感项。",
+        "files": [
+          "scripts/oss-release-mirror.mjs",
+          "scripts/lib/oss-release-mirror.mjs",
+          "scripts/lib/oss-download-stats.mjs",
+          "scripts/lib/nomoto-site/index.html",
+          "scripts/release.mjs",
+          "test/oss-release-mirror.test.mjs",
+          "test/oss-download-stats.test.mjs",
+          "test/nomoto-public-overview.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "public-landing-summary"
+          ]
+        }
+      },
+      "issue": 888,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/888"
+    },
+    {
+      "id": "repo-rename-and-tri-update",
+      "title": "仓库双向等价归一、遵循严格 CSP 的三端双源更新与保留交给会话处理（R7）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "已确认 PRD R7、Spec §4.2 与批准设计面 tri-client-update-panel；现网缺少 desktop-v 前缀、前端严格 CSP 拦截浏览器外域直连、存量 <=2.0.0 Android 写死 github.com 前缀且网页后台需保留交给会话处理入口。",
+        "output": "建立 halfmoon82/multiagent-autoloop ⇄ halfmoon82/nomoto 大小写不敏感双向等价归一防在途 PR 审阅 BLOCKED；保持前端 connect-src 'self'/'none' 不放宽，分别由服务端 Node、Android 原生层（URI.getHost 精确主机白名单）与 Mac Electron 主进程（desktop/src/shell.html #view-bind-multi + 顶部菜单）做 ≤1.5s 自有双源探活（国内默认 OSS、故障互备并显式展示实际来源）；存量 <=2.0.0 Android 协商返回 GitHub APK 地址防 UPDATE_BAD_URL 并将 releaseUrl 指向 OSS 下载区提供浏览器高速逃生门；网页管理后台完整保留去 && 串链、保持主工作区常驻 main 的「交给会话处理」升级入口。",
+        "error_behavior": "SHA-256 或签名不符一律阻断安装；非白名单域名（含前缀伪造后缀域名）一律拒绝；合并不执行真实 GitHub 仓库线上改名。",
+        "acceptance_example": "node --test test/tri-client-update-check.test.mjs 与 npm --prefix desktop test 全绿：旧版 App 请求返回 GitHub APK 地址且 0 UPDATE_BAD_URL，新版三端国内命中 OSS / 超时回退 GitHub，网页交给会话处理预填无串链命令且不切游离 HEAD。",
+        "files": [
+          "src/update-check.mjs",
+          "src/server.mjs",
+          "src/pr-review-sweep.mjs",
+          "src/pr-review-chain.mjs",
+          "src/review-claim.mjs",
+          "scripts/pr-review-register.mjs",
+          "public/update-check.mjs",
+          "mobile/app/www/update.mjs",
+          "mobile/app/native/java/cool/autoloop/console/update/UpdateVerifier.java",
+          "mobile/app/native/java/cool/autoloop/console/update/AutoloopUpdate.java",
+          "desktop/src/main.mjs",
+          "desktop/src/preload.mjs",
+          "desktop/src/shell.html",
+          "desktop/src/shell.mjs",
+          "docs/install/playbook.md",
+          "test/tri-client-update-check.test.mjs",
+          "desktop/test/desktop-update-check.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "tri-client-update-panel"
+          ]
+        }
+      },
+      "issue": 889,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/889"
+    },
+    {
+      "id": "integration-review",
+      "title": "DAG 3 只读整合审阅：核验双端发布、CSP 安全策略、三端更新与 GEO/SEO 落地页",
+      "depends_on": [
+        "oss-mirror-and-geo-landing",
+        "repo-rename-and-tri-update"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "heavy",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "DAG 3 两个业务节点已合入 main，对照 PRD R7–R8、Spec §4 与设计基线。",
+        "output": "只读跨模块复审：核验双端流式镜像同字节校验、SQLite 零明文 IP 全站去重、CSP 未放宽、存量 Android 兼容、网页后台保留交给会话处理、仓库双向等价归一与十段式 GEO/SEO 落地页脱敏完整性；实跑 npm test、npm run test:browser、npm --prefix desktop test 全绿。",
+        "error_behavior": "发现 P0–P2 问题阻断收口并在原 run 返工；不执行线上仓库改名、生产 DNS/OSS 切换或正式打 tag。",
+        "acceptance_example": "三套验收命令全绿，独立整合审阅 P0–P2 为 0。",
+        "files": []
+      },
+      "issue": 890,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/890"
+    }
+  ],
+  "revision": 1,
+  "epic_issue": 877,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/877"
+}

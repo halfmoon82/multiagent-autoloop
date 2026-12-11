@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "designId": "nomoto-dual-release-landing-20261211",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-11-nomoto-reliability-ui-design.html",
+      "sha256": "3c6823f1a6ec3b2e96983781b9fae28258386fae997fcedaed907d35f16f706b"
+    },
+    {
+      "path": "docs/2026-12-11-nomoto-public-overview.html",
+      "sha256": "d5093d1371ee066a3beca40b097ba8b5e439cde2db53fe9cec99847884cef646"
+    },
+    {
+      "path": "docs/design/2026-12-11-dual-release-landing/verifiers/dual-release-landing.verify.mjs",
+      "sha256": "b43a029bd9e5cdcbc6ac777e83050811c800e088365c02a0be118fa7cace8988"
+    },
+    {
+      "path": "docs/design/2026-12-11-dual-release-landing/verifiers/dual-release-landing-fallback.mjs",
+      "sha256": "f6711dd9068a4458ecb33819e2db5349cdf738fb4316507b2f7493b0022d52df"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-11-dual-release-landing/verifiers/dual-release-landing.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-11-dual-release-landing/verifiers/dual-release-landing-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "tri-client-update-panel",
+      "route": "网页管理后台（保留交给会话处理）、Android App 管理后台与 macOS 桌面壳多控制台管理页软件更新双源界面",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "web-console-handoff-oss-default",
+        "android-app-oss-and-legacy-compat",
+        "macos-dmg-update-fallback"
+      ],
+      "interactions": [
+        "handoff-console-update-to-session",
+        "switch-update-source"
+      ],
+      "referencePaths": [
+        "docs/2026-12-11-nomoto-reliability-ui-design.html"
+      ]
+    },
+    {
+      "id": "public-landing-summary",
+      "route": "https://nomoto.socialmore.net/ 十段式 GEO/SEO 公开产品说明、独立出口 IP 下载统计与正式版本下载落地页",
+      "viewports": [
+        "1440x900",
+        "768x1024",
+        "390x844"
+      ],
+      "states": [
+        "geo-seo-ten-sections",
+        "oss-download-and-ip-stats"
+      ],
+      "interactions": [
+        "download-oss-release-asset",
+        "star-on-github"
+      ],
+      "referencePaths": [
+        "docs/2026-12-11-nomoto-public-overview.html"
+      ]
+    }
+  ]
+}
