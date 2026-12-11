@@ -444,7 +444,8 @@ export function createBindingStore({
       return toPublicConsole(entry);
     },
 
-    // 解绑：立即撤销本地访问凭证并删除绑定记录，同时尽力通知服务端清理推送登记。
+    // 解绑：先向服务端自撤销本设备令牌，确认服务端已撤销（或已返回 401 失效）后再清除本地绑定与钥匙串凭证；
+    // 撤销失败时保留本地绑定并提示重试，绝不提前宣称已解绑。
     async unbindConsole(consoleId) {
       const entry = findEntry(consoleId);
       if (!entry) return { removed: false, id: consoleId, origin: null, partition: null };
@@ -452,27 +453,54 @@ export function createBindingStore({
       try { token = vault.get(entry.id); } catch { token = null; }
       const partition = partitionForConsole(entry.id);
 
-      state.consoles = state.consoles.filter(item => item.id !== entry.id);
-      flushMeta();
-      vault.remove(entry.id);
-
       if (token) {
+        let response;
+        let data;
         try {
-          await fetchJsonWithTimeout(
+          ({ response, data } = await fetchJsonWithTimeout(
             fetchImpl,
-            new URL('/api/mobile/push-token', entry.origin).toString(),
+            new URL('/api/mobile/revoke', entry.origin).toString(),
             {
-              method: 'DELETE',
+              method: 'POST',
               headers: {
                 accept: 'application/json',
+                'content-type': 'application/json',
                 'x-console-request': '1',
                 'x-device-token': token,
               },
+              body: JSON.stringify({}),
             },
-            2500,
+            timeoutMs,
+          ));
+        } catch {
+          throw new DesktopBindingError(
+            'REVOKE_FAILED',
+            '解绑失败：无法连接控制台撤销设备授权，本地绑定已保留，请检查网络后重试',
           );
-        } catch { /* 远端离线或已撤销不影响本机立即失效 */ }
+        }
+        const confirmedRevoked = (
+          response.ok
+          && data?.device?.status === 'revoked'
+          && (!entry.deviceId || data.device.id === entry.deviceId)
+        ) || response.status === 401;
+        if (!confirmedRevoked) {
+          throw new DesktopBindingError(
+            'REVOKE_FAILED',
+            `解绑失败：服务端未能撤销设备授权（${response.status}），本地绑定已保留，请稍后重试`,
+            response.status,
+          );
+        }
       }
+
+      const snapshotConsoles = state.consoles;
+      state.consoles = state.consoles.filter(item => item.id !== entry.id);
+      try {
+        flushMeta();
+      } catch (error) {
+        state.consoles = snapshotConsoles;
+        throw error;
+      }
+      vault.remove(entry.id);
       return { removed: true, id: entry.id, origin: entry.origin, partition };
     },
   };

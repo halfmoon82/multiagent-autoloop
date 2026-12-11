@@ -1008,6 +1008,26 @@ async function handleApi(config, req, res, url) {
       return jsonResponse(res, 201, config.deviceAuth.bindDevice(bindBody));
     }
     if (req.method !== 'GET' && url.pathname === '/api/mobile/session') throw new RequestError(404, '没有这个控制台地址');
+    // 设备令牌自撤销：仅限当前 x-device-token 撤销本设备自身（一并清除推送登记），沿用 Host/Origin、x-console-request 与 JSON 校验。
+    if (url.pathname === '/api/mobile/revoke') {
+      if (req.method !== 'POST') throw new RequestError(404, '没有这个控制台地址');
+      if (!config.deviceAuth) throw new RequestError(503, '设备授权通道不可用（未配置数据目录）');
+      const deviceToken = req.headers['x-device-token'];
+      if (typeof deviceToken !== 'string' || !config.deviceAuth.isAuthorizedToken(deviceToken)) {
+        throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
+      }
+      checkWrite(req, config.publicHost);
+      const revokeBody = await readJson(req);
+      const selfDevice = requireMobileDevice(req, config);
+      if ((revokeBody.deviceId !== undefined && revokeBody.deviceId !== selfDevice.id)
+        || (revokeBody.id !== undefined && revokeBody.id !== selfDevice.id)
+        || revokeBody.token !== undefined) {
+        throw new RequestError(403, '设备令牌只能撤销本设备自身');
+      }
+      return jsonResponse(res, 200, {
+        device: config.deviceAuth.revokeDevice(selfDevice.id, { type: 'device', deviceId: selfDevice.id, token: deviceToken }),
+      });
+    }
     const device = requireMobileDevice(req, config);
     if (req.method === 'POST' && MOBILE_CONTINUE.test(url.pathname)) return mobileContinue(config, req, res, url, device);
     if (req.method === 'POST' && MOBILE_DECISION.test(url.pathname)) return mobileDecision(config, req, res, url, device);
