@@ -1,0 +1,474 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createConsoleServer } from '../src/server.mjs';
+import { createDagService, createDagFromPassphrase, parseDispatchPassphrase } from '../src/dag-service.mjs';
+import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
+import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
+import { loadNativePlan } from '../src/dag-plan.mjs';
+import { createPlanDigest } from '../src/vibe-plan.mjs';
+import { dagEventType } from '../src/dag-runtime.mjs';
+import { listen, close } from './helpers.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HEADERS = { 'content-type': 'application/json', 'x-console-request': '1' };
+
+function makeGitRepo(dir) {
+  mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['init', '-q', '-b', 'main', dir]);
+  writeFileSync(path.join(dir, 'README.md'), '# fixture\n');
+  execFileSync('git', ['-C', dir, 'add', 'README.md']);
+  execFileSync('git', ['-C', dir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '-m', 'init']);
+  return realpathSync.native(dir);
+}
+
+function writeConfirmedPlan(project, planId = '2026-12-11-demo-plan', overrides = {}) {
+  const dir = path.join(project, 'docs', 'dag-plans');
+  mkdirSync(dir, { recursive: true });
+  const plan = {
+    plan_id: planId,
+    title: '口令免卡自动建链夹具计划',
+    status: 'confirmed',
+    confirmed_on: '2026-12-11',
+    decisionRef: 'conversation:fixture-confirmed',
+    optionalHighRiskActions: [],
+    github: { epic: 877 },
+    nodes: [
+      {
+        id: 'backend-node',
+        title: '后端业务节点',
+        depends_on: [],
+        complexity: 'standard',
+        issue: 878,
+        contract: {
+          input: '已确认规格',
+          output: '最小实现',
+          error_behavior: '可读拒绝',
+          acceptance_example: 'node --test 全绿',
+          files: ['src/feature.mjs', 'test/feature.test.mjs'],
+        },
+      },
+    ],
+    ...overrides,
+  };
+  writeFileSync(path.join(dir, `${planId}.json`), `${JSON.stringify(plan, null, 2)}\n`);
+  return plan;
+}
+
+function writeDagRules(root, projects, { source = 'local', consoleDir = root } = {}) {
+  const rulesFile = path.join(root, 'rules.json');
+  const rules = [
+    {
+      name: '调度会话执行',
+      when: { source, types: ['scheduling.message'] },
+      to: 'coord-acp',
+      cwd: consoleDir,
+      resume: true,
+      emits: { source, types: ['sched.command'] },
+    },
+  ];
+  for (const project of projects) {
+    for (const role of ['dev', 'review']) {
+      const type = dagEventType(project, role);
+      rules.push({
+        name: `DAG·${path.basename(project)}·${role}`,
+        when: { source, types: [type] },
+        to: role === 'dev' ? 'dev-acp' : 'review-acp',
+        cwd: project,
+        emits: { source, types: ['dag.node.advance'] },
+      });
+    }
+  }
+  const raw = {
+    sources: { [source]: {} },
+    agents: {
+      'coord-acp': { use: 'hub-acp', access: 'edit', worker: 'local', command: ['hub-session', 'codex'] },
+      'dev-acp': { use: 'hub-acp', access: 'edit', worker: 'local', command: ['hub-session', 'codex'] },
+      'review-acp': { use: 'claude', access: 'read', worker: 'local', model: 'claude-sonnet' },
+      codex: { use: 'codex', access: 'edit', worker: 'local', model: 'gpt-5' },
+    },
+    rules,
+  };
+  writeFileSync(rulesFile, `${JSON.stringify(raw, null, 2)}\n`);
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ source: { name: source, key: 'src-secret' }, worker: { name: 'local', capacity: 4 } }));
+  return rulesFile;
+}
+
+function setupEnv(t, extraDag = {}) {
+  const temp = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'passphrase-precheck-')));
+  const root = path.join(temp, 'runtime-home');
+  const consoleDir = path.join(temp, 'console-install');
+  const projectsRoot = path.join(temp, 'projects');
+  mkdirSync(root, { recursive: true });
+  mkdirSync(consoleDir, { recursive: true });
+  mkdirSync(projectsRoot, { recursive: true });
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+
+  const projectA = makeGitRepo(path.join(projectsRoot, 'alpha-app'));
+  const projectB = makeGitRepo(path.join(projectsRoot, 'beta-app'));
+  writeConfirmedPlan(projectA, '2026-12-11-demo-plan');
+  const rulesFile = writeDagRules(root, [projectA, projectB], { consoleDir });
+  const store = createRunStore({ directory: path.join(root, 'dag-runs') });
+  const dagService = createDagService({ root, store, ...extraDag });
+
+  const hubPosts = [];
+  const cards = [];
+  const hubAdapter = {
+    hubConfig: { root, rulesFile, sourceKey: 'src-secret', sourceName: 'local', projectRoots: [projectsRoot], consoleDir, dagService },
+    async postTurn(turn) {
+      hubPosts.push(turn);
+      return { event: 100 + hubPosts.length, duplicate: false, routed: ['调度会话执行'], paused: [] };
+    },
+    async readStatus({ eventId }) {
+      return { event: eventId, routed: ['调度会话执行'], paused: [], runs: [{ run: 500 + eventId, rule: '调度会话执行', state: 'claimed', attempts: 1, error: null }] };
+    },
+    async readState() {
+      return { runs: [], cards, lines: [] };
+    },
+    async cancelRun() {},
+  };
+
+  const manager = new SchedulingSessionManager({
+    cwd: consoleDir,
+    archiveRoot: root,
+    hubScheduling: hubAdapter,
+    spawnFn: () => { throw new Error('scheduling session must not spawn private ACP'); },
+  });
+  t.after(() => manager.dispose());
+
+  return { temp, root, consoleDir, projectsRoot, projectA, projectB, rulesFile, store, dagService, manager, hubPosts, cards };
+}
+
+test('有效口令在绑定项目的调度会话自动预检并幂等创建唯一根 run，重复口令 0 重复授权卡', async t => {
+  const env = setupEnv(t);
+  const passphrase = '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json（Epic #877）建链派发';
+
+  const session = await env.manager.start({
+    kind: 'scheduling',
+    project: env.projectA,
+    prompt: passphrase,
+  });
+
+  const rootsAfterStart = env.store.listRuns().filter(r => r.nodeId === ROOT_NODE);
+  assert.equal(rootsAfterStart.length, 1, '首轮有效口令必须直接创建唯一根 run');
+  const createdRoot = rootsAfterStart[0];
+  assert.equal(createdRoot.project, env.projectA);
+  assert.equal(createdRoot.planId, '2026-12-11-demo-plan');
+  assert.deepEqual(createdRoot.authorizationSnapshot.allowedActions, [...ALLOWED_ACTIONS].sort());
+  assert.deepEqual(createdRoot.authorizationSnapshot.optionalGrants, []);
+  assert.equal(createdRoot.publish?.authorizationBasis?.mode, 'passphrase');
+  assert.equal(createdRoot.publish?.authorizationBasis?.sessionId, session.id);
+  assert.equal(session.passphraseDag?.ok, true);
+  assert.equal(session.passphraseDag?.runId, createdRoot.runId);
+  assert.equal(session.passphraseDag?.reused, false);
+  assert.equal(env.cards.length, 0, '同范围口令零执行授权卡');
+
+  // 传给 Hub 调度轮的资料必须写明服务端已完成建链，禁止调度轮再弹同范围授权卡或重复 dag.create
+  const contextDir = path.join(env.root, 'scheduling-context');
+  const turn1File = readdirSync(contextDir).find(name => name.startsWith(`${session.id}-turn1-`));
+  assert.ok(turn1File, '首轮必须落盘调度上下文资料');
+  const contextFiles = readFileSync(path.join(contextDir, turn1File), 'utf8');
+  assert.match(contextFiles, new RegExp(createdRoot.runId));
+  assert.match(contextFiles, /零重复授权卡|不要.*授权卡|严禁.*授权卡/);
+
+  // 同一会话内重复发送相同口令：幂等复用同一根 run，不新建第二个 run，也不产生授权卡
+  const afterReplay = await env.manager.send(session.id, passphrase);
+  assert.equal(afterReplay.passphraseDag?.ok, true);
+  assert.equal(afterReplay.passphraseDag?.reused, true);
+  assert.equal(afterReplay.passphraseDag?.runId, createdRoot.runId);
+  assert.equal(env.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 1, '重复口令仍只有 1 个根 run');
+  assert.equal(env.cards.length, 0);
+
+  // 直接重放服务端 createDagFromPassphrase（含终态 done 后重放同摘要口令）：同样幂等复用
+  const directReplay = await createDagFromPassphrase(env.hubPosts.length ? env.manager.hubScheduling.hubConfig : {}, {
+    sessionId: session.id,
+    sessionKind: 'scheduling',
+    sessionProject: env.projectA,
+    text: passphrase,
+  });
+  assert.equal(directReplay.reused, true);
+  assert.equal(directReplay.body.runId, createdRoot.runId);
+
+  env.store.finishRoot(createdRoot.runId, 'done');
+  const doneReplay = await createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+    sessionId: session.id,
+    sessionKind: 'scheduling',
+    sessionProject: env.projectA,
+    text: passphrase,
+  });
+  assert.equal(doneReplay.reused, true);
+  assert.equal(doneReplay.body.runId, createdRoot.runId);
+  assert.equal(env.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 1);
+
+  // 并发口令重放（另一项目 beta-app 上 Promise.all 双发同口令）：只建 1 个根 run
+  writeConfirmedPlan(env.projectB, '2026-12-11-beta-plan');
+  const betaPassphrase = '「请按已确认计划 docs/dag-plans/2026-12-11-beta-plan.json 建链派发」';
+  const [c1, c2] = await Promise.all([
+    createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+      sessionKind: 'scheduling',
+      sessionProject: env.projectB,
+      text: betaPassphrase,
+    }),
+    createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+      sessionKind: 'scheduling',
+      sessionProject: env.projectB,
+      text: betaPassphrase,
+    }),
+  ]);
+  assert.equal(c1.body.runId, c2.body.runId);
+  assert.equal(env.store.listRuns().filter(r => r.nodeId === ROOT_NODE && r.project === env.projectB).length, 1);
+});
+
+test('UI 计划设计预检超过等待阈值时返回 202 进度，且在途重复口令复用同一创建任务', async t => {
+  let releaseSmoke;
+  let smokeCalls = 0;
+  const smokeGate = new Promise(resolve => { releaseSmoke = resolve; });
+  const env = setupEnv(t, {
+    resolveDesignCommit: async () => 'a'.repeat(40),
+    smokeApprovedDesign: async () => {
+      smokeCalls += 1;
+      await smokeGate;
+      return { ok: true, status: 'pass' };
+    },
+    verifyDesign: async () => ({ ok: true, evidence: { collector: 'fallback' } }),
+  });
+  env.manager.hubScheduling.hubConfig.dagCreateWaitMs = 40;
+
+  // 拷入仓库真实已批准 UI 设计基线夹具以通过 loadNativePlan + assertDesignCoverage + freezeDesignBaseline
+  const designRel = 'docs/design/2026-12-11-scheduling-reliability';
+  cpSync(path.join(REPO_ROOT, designRel), path.join(env.projectA, designRel), { recursive: true });
+  for (const rel of [
+    'docs/2026-12-11-nomoto-reliability-ui-design.html',
+  ]) {
+    if (readFileSync(path.join(REPO_ROOT, designRel, 'design-manifest.json'), 'utf8').includes(rel)) {
+      cpSync(path.join(REPO_ROOT, rel), path.join(env.projectA, rel));
+    }
+  }
+  const realPlan = JSON.parse(readFileSync(path.join(REPO_ROOT, 'docs/dag-plans/2026-12-11-nomoto-scheduling-reliability.json'), 'utf8'));
+  writeFileSync(path.join(env.projectA, 'docs/dag-plans/2026-12-11-ui-slow.json'), JSON.stringify({
+    ...realPlan,
+    plan_id: '2026-12-11-ui-slow',
+    status: 'confirmed',
+  }, null, 2));
+
+  const server = createConsoleServer({
+    hubUrl: 'http://127.0.0.1:1',
+    ownerKey: 'k',
+    sourceKey: 'src-secret',
+    sourceName: 'local',
+    host: '127.0.0.1',
+    root: env.root,
+    rulesFile: env.rulesFile,
+    projectRoots: [env.projectsRoot],
+    consoleDir: env.consoleDir,
+    dagCreateWaitMs: 40,
+    dagService: env.dagService,
+  }, env.manager);
+  const baseUrl = await listen(server);
+  t.after(() => close(server));
+
+  const passphrase = '按已确认计划 docs/dag-plans/2026-12-11-ui-slow.json 启动 DAG';
+  const createRes = await fetch(`${baseUrl}/api/scheduling-sessions`, {
+    method: 'POST',
+    headers: HEADERS,
+    body: JSON.stringify({ kind: 'scheduling', project: env.projectA, prompt: passphrase }),
+  });
+  assert.equal(createRes.status, 201);
+  const createdSession = await createRes.json();
+  assert.equal(createdSession.passphraseDag?.status, 202);
+  assert.equal(createdSession.passphraseDag?.creating, true);
+  assert.equal(createdSession.passphraseDag?.creation?.planId, '2026-12-11-ui-slow');
+
+  // GET /api/dag-runs 能实时看到同一份在途 202 创建进度
+  const listWhileCreating = await (await fetch(`${baseUrl}/api/dag-runs`)).json();
+  assert.equal(listWhileCreating.creations.length, 1);
+  assert.equal(listWhileCreating.creations[0].planId, '2026-12-11-ui-slow');
+
+  // 在途重放同一口令：复用同一任务，不触发第二次设计预检
+  const replay = await createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+    sessionId: createdSession.id,
+    sessionKind: 'scheduling',
+    sessionProject: env.projectA,
+    text: passphrase,
+  });
+  assert.equal(replay.status, 202);
+  assert.equal(replay.reused, true);
+  assert.equal(smokeCalls, 1, '在途重复口令不得并发启动第二次设计预检');
+
+  releaseSmoke();
+  for (let i = 0; i < 40 && env.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length === 0; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(env.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 1);
+});
+
+test('越界拦截：错项目、planDigest 变更、未确认计划、请求高风险动作、缺消费者规则、非调度会话与非明确口令一律拒绝建链', async t => {
+  const env = setupEnv(t);
+  const loaded = loadNativePlan({ projectRoot: env.projectA, planId: '2026-12-11-demo-plan' });
+  const actualDigest = createPlanDigest({ ...loaded, authorizationSnapshot: null });
+
+  // 1. 错项目（口令指向 alpha-app 或在 beta-app 上提交只存在于 alpha-app 的口令）
+  await assert.rejects(
+    env.manager.start({
+      kind: 'scheduling',
+      project: env.projectB,
+      prompt: `项目：${env.projectA} 请按 docs/dag-plans/2026-12-11-demo-plan.json 建链派发`,
+    }),
+    /错项目|项目不匹配|不一致/,
+  );
+  await assert.rejects(
+    env.manager.start({
+      kind: 'scheduling',
+      project: env.projectB,
+      prompt: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
+    }),
+    /未找到|项目/,
+  );
+  assert.equal(env.hubPosts.length, 0, '入队前拦截错项目，零 Hub 事件投递');
+
+  // 2. planDigest 不符 / 变更
+  await assert.rejects(
+    env.manager.start({
+      kind: 'scheduling',
+      project: env.projectA,
+      prompt: `请按 docs/dag-plans/2026-12-11-demo-plan.json（planDigest: ${'f'.repeat(64)}）建链派发`,
+    }),
+    /planDigest|摘要/,
+  );
+  assert.notEqual(actualDigest, 'f'.repeat(64));
+
+  // 3. 未确认计划（status !== 'confirmed'）
+  writeConfirmedPlan(env.projectA, '2026-12-11-draft-plan', { status: 'draft' });
+  await assert.rejects(
+    env.manager.start({
+      kind: 'scheduling',
+      project: env.projectA,
+      prompt: '请按计划 docs/dag-plans/2026-12-11-draft-plan.json 建链派发',
+    }),
+    /confirmed|未确认|已确认/,
+  );
+
+  // 4. 请求未批准高风险动作（代码参数或口令文本夹带 deploy/release 等高风险动作）
+  await assert.rejects(
+    createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+      sessionKind: 'scheduling',
+      sessionProject: env.projectA,
+      text: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
+      selectedOptionalActions: ['deploy'],
+    }),
+    /高风险动作|deploy/,
+  );
+  await assert.rejects(
+    env.manager.start({
+      kind: 'scheduling',
+      project: env.projectA,
+      prompt: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发，并开启高风险动作 deploy 与 release',
+    }),
+    /高风险动作|deploy|release/,
+  );
+
+  // 5. 非调度会话（normal / design）一律拒绝口令建链
+  await assert.rejects(
+    createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+      sessionKind: 'normal',
+      sessionProject: env.projectA,
+      text: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
+    }),
+    /非调度会话|普通会话/,
+  );
+
+  // 6. 非明确口令文本（仅出现计划/DAG 关键词或反问句）不建链
+  assert.equal(parseDispatchPassphrase('帮我看看 DAG 计划为什么停了').isPassphraseCandidate, false);
+  await assert.rejects(
+    createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+      sessionKind: 'scheduling',
+      sessionProject: env.projectA,
+      text: '只是随口提一句计划与 DAG 关键词，不要建链',
+    }),
+    /口令|授权/,
+  );
+
+  // 7. 缺 DAG 消费者规则（assertDagConsumers 预检拦截）
+  const unroutedProject = makeGitRepo(path.join(env.projectsRoot, 'gamma-app'));
+  writeConfirmedPlan(unroutedProject, '2026-12-11-demo-plan');
+  await assert.rejects(
+    env.manager.start({
+      kind: 'scheduling',
+      project: unroutedProject,
+      prompt: '请按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发',
+    }),
+    /接收者|接线/,
+  );
+
+      assert.equal(env.store.listRuns().length, 0, '所有越界与失败场景零根 run 落盘');
+});
+
+test('无 .json 路径的日期型已确认计划口令、打断带口令及普通会话 start/send 口令处理', async t => {
+  const env = setupEnv(t);
+  const spawned = [];
+  const acpManager = new SchedulingSessionManager({
+    cwd: env.consoleDir,
+    archiveRoot: env.root,
+    projectRoots: [env.projectsRoot],
+    rulesFile: env.rulesFile,
+    hubScheduling: false,
+    sessionLaunch: () => ({ use: 'acp', command: ['fixture-acp'], label: 'Fixture' }),
+    spawnFn: () => {
+      spawned.push(true);
+      const { PassThrough } = process.getBuiltinModule('node:stream');
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const child = { stdin, stdout, stderr: new PassThrough(), kill() { stdout.end(); } };
+      let buf = '';
+      stdin.on('data', chunk => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const req = JSON.parse(buf.slice(0, idx));
+          buf = buf.slice(idx + 1);
+          if (!req.method || req.id === undefined) continue;
+          const result = req.method === 'initialize'
+            ? { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'f', version: '1' } }
+            : req.method === 'session/new' ? { sessionId: 's1' }
+              : req.method === 'session/set_config_option' ? { configOptions: [{ id: req.params.configId, currentValue: req.params.value }] }
+                : req.method === 'session/prompt' ? { stopReason: 'end_turn' } : {};
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result })}\n`);
+        }
+      });
+      return child;
+    },
+  });
+  t.after(() => acpManager.dispose());
+
+  // 1. 普通会话 start 与 send 输入口令：一律不建链，且返回可读 NON_SCHEDULING_SESSION 原因
+  const passphrase = '请按已确认计划 2026-12-11-demo-plan 建链派发';
+  const normalSession = await acpManager.start({
+    kind: 'normal',
+    project: env.projectA,
+    prompt: '先开一个普通会话',
+  });
+  for (let i = 0; i < 40 && acpManager.list().find(s => s.id === normalSession.id)?.status !== 'idle'; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  const afterNormalSend = await acpManager.send(normalSession.id, passphrase);
+  assert.equal(afterNormalSend.passphraseDag?.ok, false);
+  assert.equal(afterNormalSend.passphraseDag?.code, 'NON_SCHEDULING_SESSION');
+  assert.match(afterNormalSend.passphraseDag?.reason || '', /非调度会话|普通会话/);
+  assert.equal(env.store.listRuns().length, 0, '普通会话发送口令不得创建根 run');
+
+  // 2. 调度会话发送无 .json 后缀的日期型已确认计划口令，以及运行中 interrupt steer 发送幂等重放口令
+  const sched = await env.manager.start({
+    kind: 'scheduling',
+    project: env.projectA,
+    prompt: '巡检当前项目待办',
+  });
+  assert.equal(env.store.listRuns().length, 0);
+  const steered = await env.manager.send(sched.id, passphrase, { interrupt: true });
+  assert.equal(steered.passphraseDag?.ok, true);
+  assert.equal(steered.passphraseDag?.reused, false);
+  assert.equal(env.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 1);
+});

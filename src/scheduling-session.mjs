@@ -25,6 +25,8 @@ import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_L
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
 import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
 import { ROOT_NODE } from './dag-run.mjs';
+import { createDagService, createDagFromPassphrase, parseDispatchPassphrase } from './dag-service.mjs';
+import { assertDispatchWorkspace, assertWorkerStartWorkspace } from './dag-wiring.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
@@ -282,7 +284,7 @@ export function buildSchedulingPrompt({ project, writableDir, hub = false } = {}
     ARTIFACT_OUTPUT_PROMPT,
     `【控制台入口】${CONSOLE_DAG_ENTRY_TEXT}`,
     `【工具】autoloop-hub MCP 工具：list_rules（规则与暂停状态）、list_runs（最近轮次与失败原因）、list_cards（待处理卡片）、resume_rule / pause_rule / run_rule（受控写：自愈恢复与重触发；run_rule 同规则 10 分钟冷却）；read_console_doc（按白名单路径读取控制台文档全文）。`,
-    `【调度动作】回执事件里可写 sched.command：dag.revive（复活阻塞节点）、dag.create（创建 DAG 执行授权）、run_rule / pause_rule（规则重触发/暂停）。dag.create 是默认创建方式，手工控制台入口仅作兜底；用它之前必须先：读计划 → 把执行范围（节点、授权动作、收益/代价）用用户话在会话里出示 → 用户在本会话明确同意 → 然后提交 {action:'dag.create', project, planId, planDigest, remoteUrl, confirmedActionIds}（planDigest 与 confirmedActionIds 必须来自 GET /api/dag-plan 的真实读取，服务端会校验；可选高风险动作不得代选，需要时请用户走手工确认页；未先出示执行范围一律不提交）。`,
+    `【调度动作】回执事件里可写 sched.command：dag.revive（复活阻塞节点）、dag.create（创建 DAG 执行授权）、run_rule / pause_rule（规则重触发/暂停）。用户在绑定项目的调度会话输入已确认计划（status=confirmed）有效口令时，服务端已在入队前自动完成预检并幂等建链（或返回 202 后台创建进度），同范围严禁再发 ask 执行授权卡或重复提交 dag.create（保持零重复授权卡）。非口令建链、未确认计划或范围变更时，dag.create 仍是默认创建方式（手工控制台入口仅作兜底），用它之前必须先：读计划 → 把执行范围（节点、授权动作、收益/代价）用用户话在会话里出示 → 用户在本会话明确同意 → 然后提交 {action:'dag.create', project, planId, planDigest, remoteUrl, confirmedActionIds}（planDigest 与 confirmedActionIds 必须来自 GET /api/dag-plan 的真实读取，服务端会校验；可选高风险动作不得代选，需要时请用户走手工确认页；未先出示执行范围一律不提交）。`,
     `【长等待先报状态】任何预计超过 1 分钟的等待（dag.create 设计预检常要几十分钟、CI、部署、轮询某状态）：先用一句话告诉主人在等什么、预计多久、如何查看进度，然后结束本轮，不要在本轮里 sleep 轮询干等——主人看不到命令，只看得到你写的话，长时间无文字会被当成卡死而关会话重开。dag.create 返回 202（creating:true）表示控制台已在后台创建，进度在 GET /api/dag-runs 的 creations[]；不要重复提交。`,
     `【控制台文档索引】需要调度契约/架构细节时用 read_console_doc 按需读取（提示词不内联全文，以工具读到的磁盘内容为准）：`,
     `- docs/install/portable-agent-contract.md —— 随发行包提供的完整公开协作契约，派发前必读；分页时用 nextOffset 继续读取，直到 nextOffset 为 null`,
@@ -317,10 +319,19 @@ const sameProject = (left, right) => {
   try { return realpathSync.native(left) === realpathSync.native(right); } catch { return false; }
 };
 
+function passphraseContextNote(outcome) {
+  if (!outcome?.ok) return '';
+  if (outcome.creating) {
+    return `\n\n【控制台口令预检已受理后台建链（HTTP 202）】服务端已完成口令与项目绑定预检并在后台创建唯一根 run（planId=${outcome.planId}，planDigest=${outcome.planDigest}，当前进度：${outcome.creation?.text || '处理中'}）。同范围零重复授权卡：严禁再次向用户索要执行授权卡（ask）或重复提交 dag.create；直接向用户汇报后台进度并结束本轮。`;
+  }
+  return `\n\n【控制台口令预检已自动建链】服务端已完成口令与项目绑定预检并${outcome.reused ? '幂等复用' : '创建'}唯一根 run ${outcome.runId}（planId=${outcome.planId}，planDigest=${outcome.planDigest}）。同范围零重复授权卡：严禁再次向用户索要执行授权卡（ask）或重复提交 dag.create；直接核对节点派发进展并汇报。`;
+}
+
 function toPublicSession(record) {
   const view = {
     id: record.id,
     kind: record.kind || 'scheduling',
+    ...(record.passphraseDag ? { passphraseDag: record.passphraseDag } : {}),
     sessionId: record.sessionId,
     agent: record.agent,
     model: record.model || null,
@@ -411,7 +422,7 @@ function defaultReviewDispatch(hubConfig) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined } = {}) {
     this.cwd = path.resolve(cwd);
     // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
     this.workerCapacity = Number.isSafeInteger(workerCapacity) && workerCapacity > 0 ? workerCapacity : null;
@@ -456,6 +467,11 @@ export class SchedulingSessionManager {
     // 管理后台「平台与模型」：kind → { model, tier, label } | null（null = 沿用用户默认模型）。
     this.sessionLaunch = typeof sessionLaunch === 'function' ? sessionLaunch : null;
     this.sessionPlugins = sessionPlugins;
+    this.dagService = dagService;
+    this.consoleDir = consoleDir;
+    this.projectRoots = projectRoots;
+    this.rulesFile = rulesFile;
+    this.dagCreateWaitMs = dagCreateWaitMs;
     this.auditFile = archiveRoot ? path.join(archiveRoot, 'permission-audit.jsonl') : null;
     this.auditWarned = false;
     // review-via-chain：普通会话成功开 PR 后登记「待审阅 PR」事件。显式注入（测试）优先；false 关闭；
@@ -705,7 +721,12 @@ export class SchedulingSessionManager {
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
     if (workerLaunch?.readOnly && (sessionKind !== 'design' || planApproved)) throw new SchedulingSessionError('只读 worker 必须使用未批准的设计核验模式');
     const projectId = this.#validateProject(project);
-    const sessionCwd = this.#projectCwd(projectId);
+    const sessionCwd = this.#projectCwd(projectId, {
+      stage: workerLaunch ? 'worker-start' : 'pre-enqueue',
+      kind: continuedFrom || workerResume ? 'continue' : 'dispatch',
+      workerLaunch: Boolean(workerLaunch),
+      workerScheduling,
+    });
     const titleInput = prompt;
     let taskTitle = initialTaskTitle(titleInput);
     let inheritedTitleLocked = false;
@@ -764,6 +785,26 @@ export class SchedulingSessionManager {
     workerSignal?.throwIfAborted();
     // §6：调度会话从首轮起进入 Hub，绝不派生私有 ACP 进程；normal/design 保持既有 ACP 语义。
     // Hub 路径：护栏/任务说明（base）进本轮资料文件，事件正文只放用户原话，避免 4000 码点预算截掉用户需求。
+    let nonSchedulingPassphrase = null;
+    if (!workerLaunch && sessionKind !== 'scheduling') {
+      const candidate = parseDispatchPassphrase(titleInput);
+      if (candidate.isPassphraseCandidate) {
+        nonSchedulingPassphrase = {
+          ok: false,
+          created: false,
+          code: 'NON_SCHEDULING_SESSION',
+          reason: `非调度会话（${SESSION_KIND_LABELS[sessionKind]}）不构成口令执行授权，未自动创建 DAG`,
+        };
+      }
+    }
+    let acpSchedulingPassphrase = null;
+    if (!workerLaunch && sessionKind === 'scheduling' && !this.hubScheduling) {
+      acpSchedulingPassphrase = await this.#maybeCreateDagFromPassphrase({
+        sessionId: null,
+        project: projectId,
+        text: titleInput,
+      });
+    }
     if (sessionKind === 'scheduling' && this.hubScheduling) {
       const userText = String(prompt ?? '').trim() || '按调度会话护栏开局：读 open 事项并汇报处理清单。';
       const text = this.#validatePrompt(userText, 64000);
@@ -775,7 +816,7 @@ export class SchedulingSessionManager {
       }
       const startup = { fingerprint };
       this.startingHubSessions.set(sessionCwd, startup);
-      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, guide: base, continuedFrom, taskTitle, taskTitleLocked: inheritedTitleLocked, titleInput, startup });
+      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, rawPassphraseInput: titleInput, guide: base, continuedFrom, taskTitle, taskTitleLocked: inheritedTitleLocked, titleInput, startup });
       try { return await startup.promise; }
       finally { this.startingHubSessions.delete(sessionCwd); }
     }
@@ -823,7 +864,13 @@ export class SchedulingSessionManager {
     const sessionRecordId = randomUUID();
     let child;
     try {
-      this.#checkWorkspace({ project: projectId, cwd: sessionCwd });
+      this.#checkWorkspace({
+        project: projectId,
+        cwd: sessionCwd,
+        workerSession: Boolean(workerLaunch),
+        workerParent: workerLaunch ? workerParent : null,
+        workerScheduling: Boolean(workerLaunch && workerScheduling),
+      });
       if (this.runtimeRoot && !workerLaunch) {
         try { captureSessionBillingSnapshot({ root: this.runtimeRoot, sessionId: sessionRecordId, platform: launch?.platform || 'unknown' }); }
         catch (error) { console.error(`[billing] 会话计费快照不可用：${error.message}`); }
@@ -876,11 +923,13 @@ export class SchedulingSessionManager {
       readOnlyWorker: workerLaunch?.readOnly === true,
       workerSession: Boolean(workerLaunch),
       workerParent: workerLaunch ? workerParent : null,
+      workerScheduling: Boolean(workerLaunch && workerScheduling),
       workerProcessGroup,
       // 决策卡状态只属于人类设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
       decisions: sessionKind === 'design' && !workerLaunch ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
       upgrade: null,
       closeAfterTurn: false,
+      ...((nonSchedulingPassphrase || acpSchedulingPassphrase) ? { passphraseDag: nonSchedulingPassphrase || acpSchedulingPassphrase } : {}),
     };
     this.sessions.set(record.id, record);
     // 续跑接上的决策卡立刻写到新会话名下：下一次续跑读的是本会话的旁车，不能等到出新卡或选定才落盘。
@@ -1107,9 +1156,21 @@ export class SchedulingSessionManager {
     };
   }
 
-  async #startHubSession({ projectId, sessionCwd, text: rawText, guide = '', continuedFrom, taskTitle, taskTitleLocked = Boolean(continuedFrom), titleInput, startup }) {
+  async #startHubSession({ projectId, sessionCwd, text: rawText, rawPassphraseInput = rawText, guide = '', continuedFrom, taskTitle, taskTitleLocked = Boolean(continuedFrom), titleInput, startup }) {
     const file = this.runtimeRoot ? path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(projectId).digest('hex')}.json`) : null;
-    let id = randomUUID();
+    let candidateId = randomUUID();
+    if (file && existsSync(file)) {
+      try {
+        const savedId = JSON.parse(readFileSync(file, 'utf8')).id;
+        if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(savedId)) candidateId = savedId;
+      } catch { /* let delivery write surface any corruption below */ }
+    }
+    const passphraseDag = await this.#maybeCreateDagFromPassphrase({
+      sessionId: candidateId,
+      project: projectId,
+      text: rawPassphraseInput ?? rawText,
+    });
+    let id = candidateId;
     if (file) {
       try {
         mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -1122,7 +1183,8 @@ export class SchedulingSessionManager {
       }
     }
     const turn = 1;
-    const text = await this.#hubTurnText({ id, project: projectId, messages: [], guide }, turn, rawText);
+    const effectiveGuide = passphraseDag ? `${guide}${passphraseContextNote(passphraseDag)}` : guide;
+    const text = await this.#hubTurnText({ id, project: projectId, messages: [], guide: effectiveGuide }, turn, rawText);
     const workspace = { id, project: projectId, cwd: sessionCwd };
     this.#checkWorkspace(workspace);
     this.#saveWorkspace(workspace);
@@ -1164,6 +1226,7 @@ export class SchedulingSessionManager {
       child: null,
       connection: null,
       closed: false,
+      ...(passphraseDag ? { passphraseDag } : {}),
       hub: {
         sessionId: id,
         subject,
@@ -1199,6 +1262,11 @@ export class SchedulingSessionManager {
       // session-steer：带文本打断在 cancelRun 成功后以 turn+1 把文本 postTurn 出去；
       // 空文本保持网页版纯停止语义（只取消 run，不 post 新事件）。
       const steerText = raw ? this.#validatePrompt(raw) : null;
+      const passphraseDag = steerText ? await this.#maybeCreateDagFromPassphrase({
+        sessionId: record.id,
+        project: record.project,
+        text: steerText,
+      }) : null;
       record.interruptRequested = true;
       try {
         let runId = record.hub.runId;
@@ -1221,10 +1289,14 @@ export class SchedulingSessionManager {
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
       if (!steerText) return toPublicSession(record);
+      if (passphraseDag) record.passphraseDag = passphraseDag;
       // 新轮失败不记入转录、不推进轮次：文本留在客户端草稿可重试，不丢消息。
       const turn = record.hub.turn + 1;
       const hubState = await this.#readHubSnapshot();
-      const messageText = await this.#hubTurnText(record, turn, steerText, { hubState });
+      const steerRecord = passphraseDag
+        ? { ...record, guide: `${record.guide || buildSchedulingPrompt({ project: record.project, writableDir: this.writableDir, hub: true })}${passphraseContextNote(passphraseDag)}` }
+        : record;
+      const messageText = await this.#hubTurnText(steerRecord, turn, steerText, { hubState });
       let result;
       try {
         this.#checkWorkspace(record);
@@ -1248,9 +1320,18 @@ export class SchedulingSessionManager {
       return toPublicSession(record);
     }
     const message = this.#validatePrompt(raw, maxPrompt);
+    const passphraseDag = await this.#maybeCreateDagFromPassphrase({
+      sessionId: record.id,
+      project: record.project,
+      text: message,
+    });
+    if (passphraseDag) record.passphraseDag = passphraseDag;
     const turn = record.hub.turn + 1;
     const hubState = await this.#readHubSnapshot();
-    const messageText = await this.#hubTurnText(record, turn, message, { hubState });
+    const turnRecord = passphraseDag
+      ? { ...record, guide: `${record.guide || buildSchedulingPrompt({ project: record.project, writableDir: this.writableDir, hub: true })}${passphraseContextNote(passphraseDag)}` }
+      : record;
+    const messageText = await this.#hubTurnText(turnRecord, turn, message, { hubState });
     let result;
     try {
       this.#checkWorkspace(record);
@@ -1356,6 +1437,24 @@ ${manifest}`;
       record.hubSending = true;
       try { return await this.#sendToHub(record, enriched, { interrupt, maxPrompt: promptLimit }); }
       finally { record.hubSending = false; }
+    }
+    if (!record.workerSession && raw) {
+      const recordKind = record.kind || 'scheduling';
+      if (recordKind === 'scheduling') {
+        const passphraseDag = await this.#maybeCreateDagFromPassphrase({
+          sessionId: record.id,
+          project: record.project,
+          text: raw,
+        });
+        if (passphraseDag) record.passphraseDag = passphraseDag;
+      } else if (parseDispatchPassphrase(raw).isPassphraseCandidate) {
+        record.passphraseDag = {
+          ok: false,
+          created: false,
+          code: 'NON_SCHEDULING_SESSION',
+          reason: `非调度会话（${SESSION_KIND_LABELS[recordKind]}）不构成口令执行授权，未自动创建 DAG`,
+        };
+      }
     }
     if (record.status === 'idle') {
       const message = this.#validatePrompt(enriched, promptLimit);
@@ -1587,6 +1686,12 @@ ${manifest}`;
     const target = [...this.sessions.values()]
       .find(session => session.hub && session.hub.subject === lane && !['closing', 'closed'].includes(session.status));
     if (!target) return null;
+    this.validateDispatch({
+      stage: 'pre-enqueue',
+      kind: 'card-answer',
+      project: target.project,
+      expectedProject: card?.project || null,
+    });
     const answer = String(answerText ?? '').trim();
     const cardId = Number.isSafeInteger(Number(card.id)) ? Number(card.id) : String(card.id ?? '');
     const title = String(card.title || '').trim() || `卡片 ${cardId}`;
@@ -1955,17 +2060,120 @@ ${manifest}`;
     }
   }
 
-  #projectCwd(project) {
-    try { return resolveProjectWorkspace(project); }
-    catch (error) { throw new SchedulingSessionError(error.message, { status: 409 }); }
+  #runtimeGuardOptions() {
+    const hubCfg = this.hubScheduling?.hubConfig || null;
+    return {
+      runtimeRoot: this.runtimeRoot || hubCfg?.root || null,
+      consoleDir: this.consoleDir || hubCfg?.consoleDir || null,
+      rulesFile: this.rulesFile || hubCfg?.rulesFile || (this.runtimeRoot && existsSync(path.join(this.runtimeRoot, 'rules.json')) ? path.join(this.runtimeRoot, 'rules.json') : null),
+      projectRoots: this.projectRoots || hubCfg?.projectRoots || null,
+    };
   }
 
-  #checkWorkspace(record) {
-    if (this.#projectCwd(record.project) !== record.cwd) throw new SchedulingSessionError(`项目绑定不一致：${record.project} 的真实目录已改变`, { status: 409 });
+  #dagRuntimeConfig() {
+    const hubCfg = this.hubScheduling?.hubConfig || {};
+    const guard = this.#runtimeGuardOptions();
+    const root = guard.runtimeRoot;
+    const dagService = this.dagService || hubCfg.dagService || (root ? createDagService({
+      root,
+      consoleDir: guard.consoleDir,
+      rulesFile: guard.rulesFile,
+      projectRoots: guard.projectRoots,
+      storeDirectory: path.join(root, 'dag-runs'),
+    }) : null);
+    return {
+      ...hubCfg,
+      root,
+      consoleDir: guard.consoleDir,
+      rulesFile: guard.rulesFile,
+      projectRoots: guard.projectRoots,
+      dagService,
+      ...(this.dagCreateWaitMs !== undefined ? { dagCreateWaitMs: this.dagCreateWaitMs } : {}),
+    };
+  }
+
+  async #maybeCreateDagFromPassphrase({ sessionId, project, text }) {
+    const parsed = parseDispatchPassphrase(text);
+    if (!parsed.isPassphraseCandidate) return null;
+    const cfg = this.#dagRuntimeConfig();
+    if (!cfg.dagService && !cfg.root) {
+      throw new SchedulingSessionError('DAG 运行目录未配置，无法执行口令预检建链', { status: 503 });
+    }
+    try {
+      const outcome = await createDagFromPassphrase(cfg, {
+        sessionId,
+        sessionKind: 'scheduling',
+        sessionProject: project,
+        text,
+      });
+      return {
+        ok: true,
+        status: outcome.status,
+        reused: Boolean(outcome.reused),
+        creating: Boolean(outcome.creating),
+        planId: outcome.planId,
+        planDigest: outcome.planDigest,
+        runId: outcome.body?.runId || outcome.body?.creation?.runId || null,
+        creation: outcome.body?.creation || null,
+      };
+    } catch (error) {
+      throw new SchedulingSessionError(error.message, { status: error.status || 409 });
+    }
+  }
+
+  validateDispatch({ stage = 'pre-enqueue', kind = 'dispatch', project, ...rest } = {}) {
+    try {
+      return assertDispatchWorkspace({
+        stage,
+        kind,
+        project,
+        capacity: this.workerCapacity,
+        ...this.#runtimeGuardOptions(),
+        ...rest,
+      });
+    } catch (error) {
+      throw new SchedulingSessionError(error.message, { status: error.status || 409 });
+    }
+  }
+
+  #projectCwd(project, { stage = 'pre-enqueue', kind = 'dispatch', workerLaunch = false, workerScheduling = false } = {}) {
+    try {
+      if (workerLaunch) {
+        const checked = assertWorkerStartWorkspace(project, {
+          ...this.#runtimeGuardOptions(),
+          workerScheduling,
+          workerResume: kind === 'continue' ? 'resume' : null,
+        });
+        return checked.worktree || checked.projectRoot || resolveProjectWorkspace(project);
+      }
+      return assertDispatchWorkspace({
+        stage,
+        kind,
+        project,
+        ...this.#runtimeGuardOptions(),
+      }).projectRoot;
+    } catch (error) {
+      throw new SchedulingSessionError(error.message, { status: error.status || 409 });
+    }
+  }
+
+  #checkWorkspace(record, { kind = 'dispatch' } = {}) {
+    const current = this.#projectCwd(record.project, {
+      stage: record.workerSession ? 'worker-start' : 'pre-enqueue',
+      kind,
+      workerLaunch: Boolean(record.workerSession),
+      workerScheduling: Boolean(record.workerScheduling || record.workerParent),
+    });
+    if (current !== record.cwd) throw new SchedulingSessionError(`项目绑定不一致：${record.project} 的真实目录已改变`, { status: 409 });
   }
 
   #archivedWorkspace(record) {
-    const cwd = this.#projectCwd(record.project);
+    const cwd = this.#projectCwd(record.project, {
+      stage: record.workerSession ? 'worker-start' : 'pre-enqueue',
+      kind: 'continue',
+      workerLaunch: Boolean(record.workerSession),
+      workerScheduling: Boolean(record.workerScheduling || record.workerParent),
+    });
     const file = path.join(this.archive.root, `${record.id}.workspace.json`);
     try {
       const binding = JSON.parse(readFileSync(file, 'utf8'));

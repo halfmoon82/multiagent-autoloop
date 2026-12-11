@@ -1,5 +1,5 @@
 // 控制台 DAG 服务：创建/列表/详情/取消/slot-release。服务端生成授权快照；证据缺失 fail closed。
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, DENIED_ACTIONS, HIGH_RISK_ACTIONS, HIGH_RISK_ACTION_INFO, MAX_SLOTS, ROOT_NODE, createRunStore, isTerminal, belongsToRoot, rootIdentity } from './dag-run.mjs';
 import { reviveNode, declaredArtifacts } from './dag-controller.mjs';
@@ -14,7 +14,7 @@ import { buildDagRing } from './dag-model.mjs';
 import { formatUsage, sumUsage } from '../public/dag-model.mjs';
 import { freezeDesignBaseline } from './design-baseline.mjs';
 import { smokeApprovedDesign as defaultSmokeApprovedDesign, verifyDesign as defaultVerifyDesign, createVerifierDepsCache } from './design-verify.mjs';
-import { assertDagConsumers } from './dag-wiring.mjs';
+import { DispatchWorkspaceError, assertDagConsumers, assertDispatchWorkspace } from './dag-wiring.mjs';
 import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
 
 export class DagServiceError extends Error {
@@ -29,29 +29,383 @@ const CREATION_RESULT_TTL_MS = 10 * 60 * 1000;
 // POST /api/dag-runs 同步等待上限：小计划照旧 201 直接返回；超过就 202，创建在后台继续（sched-action 客户端超时 90s）。
 const DAG_CREATE_WAIT_MS = 20_000;
 const PENDING = Symbol('pending');
+// 同一个 dag-runs 目录在 server 与会话管理器之间共享在途创建表，使口令 202 后台预检对 GET /api/dag-runs 立即可见且幂等去重。
+const SHARED_CREATIONS = new Map();
+function creationsTableFor(injected, storeDirectory, root) {
+  if (injected && !injected.directory) return new Map();
+  const dir = injected?.directory || storeDirectory || (root ? path.join(root, 'dag-runs') : null);
+  if (!dir) return new Map();
+  const key = path.resolve(dir);
+  let table = SHARED_CREATIONS.get(key);
+  if (!table) { table = new Map(); SHARED_CREATIONS.set(key, table); }
+  return table;
+}
+
+const DISPATCH_INTENT = /(?:派发|建链|创建\s*DAG|启动\s*DAG|启动计划|推进|运行\s*DAG|按(?:这个|此|该|已确认)?计划|执行(?:已确认)?计划|请开始|开始执行|(?:调度|执行)?口令)/i;
+const NEGATED_DISPATCH = /(?:不要|禁止|切勿|勿|别|暂停|停止|取消)\s*(?:派发|建链|创建\s*DAG|执行|启动)/i;
+const QUESTION_ONLY = /(?:为什么|怎么回事|报错|失败原因|停了|卡住)/;
+
+export function parseDispatchPassphrase(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return { ok: false, isPassphraseCandidate: false, code: 'EMPTY_PASSPHRASE', reason: '口令内容为空' };
+
+  const pathMatches = [...raw.matchAll(/(?:(\/[^\s，,；;（()）`'"「」『』]+)\/)?docs\/dag-plans\/([a-z0-9]+(?:-[a-z0-9]+)*)\.json\b/gi)];
+  const planIdsFromPath = pathMatches.map(m => m[2].toLowerCase());
+  const explicitIds = [...raw.matchAll(/(?:plan[_\s-]*id|计划(?:编号|ID)?)\s*[:=：]\s*[`'"]?([a-z0-9]+(?:-[a-z0-9]+)*)[`'"]?/gi)].map(m => m[1].toLowerCase());
+  const datedPlanIds = [...raw.matchAll(/(?:已确认|原生)?计划\s+[`'"]?(\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*)[`'"]?(?![./])/gi)].map(m => m[1].toLowerCase());
+  const planIds = [...new Set([...planIdsFromPath, ...explicitIds, ...datedPlanIds])];
+
+  const negated = NEGATED_DISPATCH.test(raw);
+  const hasIntent = !negated && DISPATCH_INTENT.test(raw);
+  const questionWithoutCommand = QUESTION_ONLY.test(raw) && !/(?:调度口令|执行口令|请按|按已确认计划|建链派发|创建\s*DAG)/i.test(raw);
+
+  if (!planIds.length || !hasIntent || questionWithoutCommand) {
+    return {
+      ok: false,
+      isPassphraseCandidate: false,
+      code: 'INVALID_PASSPHRASE',
+      reason: '非明确口令文本（需指向已确认原生计划 docs/dag-plans/<planId>.json 并带明确建链/派发指令），不构成自动建链执行授权',
+    };
+  }
+  if (planIds.length > 1) {
+    return {
+      ok: false,
+      isPassphraseCandidate: true,
+      code: 'AMBIGUOUS_PASSPHRASE',
+      reason: `口令同时包含多个不同计划（${planIds.join('、')}），拒绝猜测建链`,
+    };
+  }
+
+  const planId = planIds[0];
+  let projectPathHint = null;
+  const prefixPath = pathMatches.find(m => m[1] && m[1].startsWith('/'))?.[1] || null;
+  const explicitProject = raw.match(/(?:^|[\s，,；;（(])(?:project|项目(?:路径|目录)?)\s*[:=：]\s*[`'"]?([^\s，,；;）)`'"]+)[`'"]?/i)?.[1] || null;
+  let projectNameHint = null;
+  if (prefixPath) projectPathHint = prefixPath;
+  else if (explicitProject) {
+    if (path.isAbsolute(explicitProject)) projectPathHint = explicitProject;
+    else projectNameHint = explicitProject;
+  }
+  const repoHint = raw.match(/(?:^|[\s，,；;（(])repo\s*[:=：]\s*[`'"]?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)[`'"]?/i)?.[1] || null;
+  const digestMatch = raw.match(/(?:planDigest|计划摘要)\s*[:=：]\s*[`'"]?([A-Za-z0-9_-]{6,128})[`'"]?/i);
+  const planDigest = digestMatch ? digestMatch[1] : null;
+
+  const requestedHighRisk = [];
+  for (const action of HIGH_RISK_ACTIONS) {
+    const escaped = action.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?:selectedOptionalActions|optionalHighRiskActions|高风险动作|附加授权|开启|允许|勾选|包含|执行)[^\\n]{0,40}\\b${escaped}\\b`, 'i').test(raw)
+      || new RegExp(`\\b${escaped}\\b[^\\n]{0,20}(?:高风险|授权|开启|勾选)`, 'i').test(raw)) {
+      requestedHighRisk.push(action);
+    }
+  }
+  if (/(?:开启|允许|勾选|请求|附加)\s*(?:可选)?高风险动作/.test(raw) && !requestedHighRisk.length) {
+    requestedHighRisk.push('optionalHighRiskActions');
+  }
+
+  return {
+    ok: true,
+    isPassphraseCandidate: true,
+    planId,
+    planPath: `docs/dag-plans/${planId}.json`,
+    projectPathHint,
+    projectNameHint,
+    repoHint,
+    planDigest,
+    requestedHighRiskActions: [...new Set(requestedHighRisk)],
+  };
+}
+
+function assertConsumerWiringForConfig(config, project, { verifyWorkspace = false } = {}) {
+  const rulesFile = config.rulesFile || (config.root && existsSync(path.join(config.root, 'rules.json')) ? path.join(config.root, 'rules.json') : null);
+  if (!rulesFile) return;
+  let runtime = {};
+  let tiers = false;
+  let raw = null;
+  if (config.root) {
+    try { runtime = JSON.parse(readFileSync(path.join(config.root, 'config.json'), 'utf8')); } catch { runtime = {}; }
+    try { tiers = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'), 'utf8')).enabled === true; } catch { tiers = false; }
+  }
+  try { raw = JSON.parse(readFileSync(rulesFile, 'utf8')); }
+  catch (error) { throw new DagServiceError(`无法读取 DAG 规则配置：${error.message}`, 409, { code: 'DAG_WIRING_REQUIRED' }); }
+  const source = config.sourceName || runtime.source?.name
+    || (Object.keys(raw?.sources || {}).length === 1 ? Object.keys(raw.sources)[0] : null);
+  try {
+    assertDagConsumers({
+      rulesFile,
+      rules: raw,
+      source,
+      project,
+      tiers,
+      controlRoot: config.root || null,
+      consoleDir: config.consoleDir || null,
+      projectRoots: config.projectRoots || null,
+      verifyWorkspace,
+    });
+  } catch (error) {
+    throw new DagServiceError(error.message, 409, { code: 'DAG_WIRING_REQUIRED' });
+  }
+}
+
+async function raceDagCreation(creating, dagService, project, waitMs, extra = {}) {
+  let timer;
+  const pending = new Promise(resolve => { timer = setTimeout(() => resolve(PENDING), waitMs); });
+  try {
+    const result = await Promise.race([creating, pending]);
+    if (result !== PENDING) return { status: extra.reused ? 200 : 201, reused: Boolean(extra.reused), creating: false, body: result };
+  } finally { clearTimeout(timer); }
+  creating.catch(() => {}); // 后台失败写进 creations，不在这里冒成未处理拒绝
+  const creation = dagService.creationOf?.(project) || null;
+  return {
+    status: 202,
+    reused: Boolean(extra.reused),
+    creating: true,
+    body: {
+      creating: true,
+      reused: Boolean(extra.reused),
+      creation,
+      ...(extra.authorizationBasis ? { authorizationBasis: extra.authorizationBasis } : {}),
+      message: `DAG 正在后台创建：${creation?.text || '处理中'}。不要重复提交，刷新即可看到进度。`,
+    },
+  };
+}
 
 // 设计预检可能跑几十分钟：最多等 DAG_CREATE_WAIT_MS，仍未完成就回 202 + 进度，创建在后台继续。
 // 重复提交同一计划复用同一任务（不另起预检），进度也在 GET /api/dag-runs 的 creations 里。网页与 App 共用。
 export async function createDagBounded(config, body, project) {
   assertNoDispatchMaintenance(config.root);
+  try {
+    assertDispatchWorkspace({
+      stage: 'pre-enqueue',
+      kind: 'dispatch',
+      project,
+      runtimeRoot: config.root || null,
+      consoleDir: config.consoleDir || null,
+      rulesFile: config.rulesFile || null,
+      projectRoots: config.projectRoots || null,
+    });
+  } catch (error) {
+    if (error instanceof DispatchWorkspaceError) throw new DagServiceError(error.message, error.status || 409, { code: error.code });
+    throw error;
+  }
   if (config.rulesFile && config.sourceKey) {
-    let runtime, tiers;
-    try { runtime = JSON.parse(readFileSync(path.join(config.root, 'config.json'))); } catch { runtime = {}; }
-    try { tiers = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'))).enabled === true; } catch { tiers = false; }
-    try { assertDagConsumers({ rulesFile: config.rulesFile, source: runtime.source?.name, project, tiers }); }
-    catch (error) { throw new DagServiceError(error.message, 409, { code: 'DAG_WIRING_REQUIRED' }); }
+    assertConsumerWiringForConfig(config, project, { verifyWorkspace: true });
   }
   const creating = config.dagService.create(body, project);
   const waitMs = Number.isFinite(config.dagCreateWaitMs) ? config.dagCreateWaitMs : DAG_CREATE_WAIT_MS;
-  let timer;
-  const pending = new Promise(resolve => { timer = setTimeout(() => resolve(PENDING), waitMs); });
+  const out = await raceDagCreation(creating, config.dagService, project, waitMs);
+  return { status: out.status, body: out.body };
+}
+
+// 绑定已知项目的调度会话提交已确认原生计划口令：一次完成项目根、confirmed 落盘计划、planDigest、UI 设计基线、
+// DAG 消费者规则及在途 run/creations 核验；同 (project, planId, planDigest) 幂等复用在途/已建根 run，零重复授权卡。
+export async function createDagFromPassphrase(config = {}, {
+  sessionId = null,
+  sessionKind = 'scheduling',
+  sessionProject,
+  project = null,
+  text,
+  planDigest: expectedDigestOption = null,
+  selectedOptionalActions = [],
+  remoteUrl = '',
+} = {}) {
+  if (sessionKind !== 'scheduling') {
+    throw new DagServiceError(`非调度会话（当前会话类型：${sessionKind || '未知'}）不构成口令执行授权，拒绝自动建链`, 403, {
+      code: 'NON_SCHEDULING_SESSION',
+    });
+  }
+  const parsed = parseDispatchPassphrase(text);
+  if (!parsed.ok) {
+    throw new DagServiceError(parsed.reason, 400, { code: parsed.code || 'INVALID_PASSPHRASE' });
+  }
+  const requestedOptional = [
+    ...(Array.isArray(selectedOptionalActions) ? selectedOptionalActions : []),
+    ...(parsed.requestedHighRiskActions || []),
+  ].filter(Boolean);
+  if (requestedOptional.length) {
+    throw new DagServiceError(
+      `口令建链仅授权已确认计划的常规开发与审阅动作，拒绝未批准的高风险动作（${[...new Set(requestedOptional)].join('、')}）；如需高风险动作请在控制台执行授权页逐项确认`,
+      403,
+      { code: 'HIGH_RISK_ACTION_DENIED', details: { requestedOptional: [...new Set(requestedOptional)] } },
+    );
+  }
+  if (config.root) assertNoDispatchMaintenance(config.root);
+
+  let workspace;
   try {
-    const result = await Promise.race([creating, pending]);
-    if (result !== PENDING) return { status: 201, body: result };
-  } finally { clearTimeout(timer); }
-  creating.catch(() => {}); // 后台失败写进 creations，不在这里冒成未处理拒绝
-  const creation = config.dagService.creationOf?.(project) || null;
-  return { status: 202, body: { creating: true, creation, message: `DAG 正在后台创建：${creation?.text || '处理中'}。不要重复提交，刷新即可看到进度。` } };
+    workspace = assertDispatchWorkspace({
+      stage: 'pre-enqueue',
+      kind: 'dispatch',
+      project: sessionProject,
+      expectedProject: project || parsed.projectPathHint || null,
+      runtimeRoot: config.root || null,
+      consoleDir: config.consoleDir || null,
+      rulesFile: config.rulesFile || null,
+      projectRoots: config.projectRoots || null,
+    });
+  } catch (error) {
+    if (error instanceof DispatchWorkspaceError) {
+      throw new DagServiceError(error.message, error.status || 409, { code: error.code });
+    }
+    throw error;
+  }
+
+  const boundKey = String(sessionProject).trim();
+  const realProject = workspace.projectRoot;
+  if (parsed.projectNameHint) {
+    const names = new Set([path.basename(boundKey), path.basename(realProject)].map(s => s.toLowerCase()));
+    if (!names.has(parsed.projectNameHint.toLowerCase())) {
+      throw new DagServiceError(`错项目：口令指向项目「${parsed.projectNameHint}」，与当前调度会话绑定项目「${path.basename(boundKey)}」不一致`, 409, {
+        code: 'WRONG_PROJECT',
+      });
+    }
+  }
+  if (parsed.repoHint) {
+    let originUrl = '';
+    try { originUrl = String(await defaultGit(realProject, ['remote', 'get-url', 'origin'])).trim(); } catch { originUrl = ''; }
+    if (originUrl && !originUrl.toLowerCase().includes(parsed.repoHint.toLowerCase())) {
+      throw new DagServiceError(`错项目：口令指向仓库 ${parsed.repoHint}，与当前绑定项目远端 ${originUrl} 不一致`, 409, {
+        code: 'WRONG_PROJECT',
+      });
+    }
+  }
+
+  const planFile = path.join(realProject, 'docs', 'dag-plans', `${parsed.planId}.json`);
+  if (!existsSync(planFile)) {
+    throw new DagServiceError(`当前绑定项目（${boundKey}）未找到原生计划 docs/dag-plans/${parsed.planId}.json，请核对是否选错了项目`, 400, {
+      code: 'WRONG_PROJECT_OR_PLAN_MISSING',
+    });
+  }
+  let rawPlan;
+  try { rawPlan = JSON.parse(readFileSync(planFile, 'utf8')); }
+  catch (error) {
+    throw new DagServiceError(`原生计划 ${parsed.planId}.json 不是合法 JSON：${error.message}`, 400, { code: 'PLAN_LOAD_FAILED' });
+  }
+  if (!rawPlan || Array.isArray(rawPlan) || rawPlan.status !== 'confirmed') {
+    throw new DagServiceError(
+      `计划 ${parsed.planId} 尚未处于已确认状态（当前 status=${rawPlan && !Array.isArray(rawPlan) ? String(rawPlan.status ?? '未填写') : '未填写'}，必须为 confirmed），拒绝免卡自动建链`,
+      409,
+      { code: 'PLAN_NOT_CONFIRMED' },
+    );
+  }
+  if (typeof rawPlan.project === 'string' && rawPlan.project.trim() && path.isAbsolute(rawPlan.project.trim())) {
+    try {
+      assertDispatchWorkspace({
+        stage: 'pre-enqueue',
+        kind: 'dispatch',
+        project: sessionProject,
+        expectedProject: rawPlan.project.trim(),
+        runtimeRoot: config.root || null,
+      });
+    } catch (error) {
+      throw new DagServiceError(error.message, 409, { code: 'WRONG_PROJECT' });
+    }
+  }
+
+  let loaded;
+  try { loaded = loadNativePlan({ projectRoot: realProject, planId: parsed.planId }); }
+  catch (error) {
+    throw new DagServiceError(`计划预检未通过（${error.code || 'PLAN_INVALID'}）：${error.message}`, 400, {
+      code: error.code || 'PLAN_INVALID',
+      details: error.details,
+    });
+  }
+  if (loaded.designBaseline) {
+    try { assertDesignCoverage({ designBaseline: loaded.designBaseline, nodes: loaded.nodes }); }
+    catch (error) {
+      throw new DagServiceError(error.message, 400, { code: error.code || 'DESIGN_COVERAGE_INVALID', details: error.details });
+    }
+    if (!loaded.designBaseline.manifest.fallbackVerifierPath
+      || loaded.designBaseline.manifest.fallbackVerifierPath === loaded.designBaseline.manifest.verifierPath) {
+      throw new DagServiceError('DESIGN_FALLBACK_MISSING：UI 计划必须声明独立、hash-covered 备用采集 verifier', 400, {
+        code: 'DESIGN_FALLBACK_MISSING',
+      });
+    }
+  }
+
+  const actualDigest = createPlanDigest({ ...loaded, authorizationSnapshot: null });
+  const expectedDigest = expectedDigestOption || parsed.planDigest || null;
+  if (expectedDigest && expectedDigest !== actualDigest) {
+    const code = loaded.designBaseline ? 'DESIGN_DIGEST_MISMATCH' : 'PLAN_DIGEST_MISMATCH';
+    throw new DagServiceError(`${code}：口令携带的 planDigest 与服务端已落盘计划不一致，计划已变更需重新确认`, 409, { code });
+  }
+
+  assertConsumerWiringForConfig(config, boundKey, { verifyWorkspace: true });
+
+  const dagService = config.dagService || (config.root ? createDagService({ root: config.root, storeDirectory: path.join(config.root, 'dag-runs') }) : null);
+  if (!dagService) throw new DagServiceError('DAG 服务未配置运行目录，无法建链', 503, { code: 'DAG_SERVICE_UNAVAILABLE' });
+
+  const sameBoundProject = candidate => {
+    if (!candidate) return false;
+    if (candidate === boundKey || candidate === realProject) return true;
+    try { return assertDispatchWorkspace({ project: candidate }).projectRoot === realProject; } catch { return false; }
+  };
+
+  const allRoots = dagService.list();
+  const active = allRoots.find(run => sameBoundProject(run.project) && !isTerminal(run.status));
+  if (active) {
+    if (active.planId === loaded.planId && active.planDigest === actualDigest) {
+      return { status: 200, reused: true, creating: false, planId: loaded.planId, planDigest: actualDigest, body: dagService.get(active.runId).run };
+    }
+    if (active.planId === loaded.planId) {
+      throw new DagServiceError(`计划 ${loaded.planId} 的 planDigest 已变更（当前活跃 run ${active.runId}），请重新确认范围`, 409, {
+        code: 'PLAN_DIGEST_MISMATCH',
+      });
+    }
+    throw new DagServiceError(`项目 ${boundKey} 已存在活跃 DAG ${active.runId}（planId=${active.planId}），每项目最多一个活跃 DAG`, 409, {
+      code: 'CONFLICT',
+    });
+  }
+
+  const inflight = dagService.creationOf?.(boundKey) || dagService.creationOf?.(realProject) || null;
+  const inflightActive = Boolean(inflight && !inflight.finishedAt);
+  if (inflightActive && (inflight.planId !== loaded.planId || inflight.planDigest !== actualDigest)) {
+    const code = inflight.planId === loaded.planId ? 'PLAN_DIGEST_MISMATCH' : 'CREATE_IN_PROGRESS';
+    throw new DagServiceError(
+      code === 'PLAN_DIGEST_MISMATCH'
+        ? `计划 ${loaded.planId} 正在按旧摘要后台创建，当前摘要已变更，请待其结束或重新确认`
+        : `项目 ${boundKey} 正在后台创建另一个计划（${inflight.planId}：${inflight.text}），请等其结束后再提交`,
+      409,
+      { code },
+    );
+  }
+
+  if (!inflightActive) {
+    const completedSame = allRoots.find(run => sameBoundProject(run.project) && run.status === 'done' && run.planId === loaded.planId && run.planDigest === actualDigest);
+    if (completedSame) {
+      return { status: 200, reused: true, creating: false, planId: loaded.planId, planDigest: actualDigest, body: dagService.get(completedSame.runId).run };
+    }
+  }
+
+  const authorizationBasis = {
+    mode: 'passphrase',
+    sessionKind: 'scheduling',
+    sessionId: sessionId || null,
+    project: boundKey,
+    projectRoot: realProject,
+    planId: loaded.planId,
+    planDigest: actualDigest,
+    designDigest: loaded.designBaseline?.designDigest || null,
+    confirmedOn: rawPlan.confirmed_on || null,
+    decisionRef: rawPlan.decisionRef || null,
+    epic: rawPlan.github?.epic || null,
+    authorizedAt: new Date().toISOString(),
+  };
+
+  const creating = dagService.create({
+    planId: loaded.planId,
+    planDigest: actualDigest,
+    remoteUrl,
+    confirm: true,
+    confirmedActionIds: [...ALLOWED_ACTIONS],
+    selectedOptionalActions: [],
+    authorizationBasis,
+  }, boundKey);
+  const waitMs = Number.isFinite(config.dagCreateWaitMs) ? config.dagCreateWaitMs : DAG_CREATE_WAIT_MS;
+  const raced = await raceDagCreation(creating, dagService, boundKey, waitMs, {
+    reused: inflightActive,
+    authorizationBasis,
+  });
+  return { ...raced, planId: loaded.planId, planDigest: actualDigest, authorizationBasis };
 }
 
 // 创建进度的人话：界面横幅、409 文案与调度会话共用。
@@ -268,7 +622,7 @@ async function preflightDesignRun({ loaded, project, store, resolveDesignCommit,
 }
 
 // hubEvidence({ run }) → { workerOnline?, offlineSince? }：来自 Hub“接单程序没连上”卡片；默认无证据即 fail closed。
-export function createDagService({ root, store: injected, storeDirectory, hubEvidence = async () => ({}), now = Date.now,
+export function createDagService({ root, consoleDir = null, rulesFile = null, projectRoots = null, store: injected, storeDirectory, hubEvidence = async () => ({}), now = Date.now,
   log = console.error, writeAudit = (dir, name, content) => writeFileSync(path.join(dir, name), content),
   smokeApprovedDesign = defaultSmokeApprovedDesign, verifyDesign = defaultVerifyDesign,
   resolveDesignCommit = async project => String(await defaultGit(project, ['rev-parse', 'HEAD'])).trim(),
@@ -282,7 +636,7 @@ export function createDagService({ root, store: injected, storeDirectory, hubEvi
     if (!run || run.nodeId !== ROOT_NODE) throw new DagServiceError('DAG run 不存在', 404);
     return run;
   };
-  const creations = new Map(); // project → 创建任务（见 create）
+  const creations = creationsTableFor(injected, storeDirectory, root); // project → 创建任务（见 create）
   async function createNow({ body, project, loaded, job }) {
     const designNodes = loaded.nodes.filter(item => item.contract?.design != null).length;
     Object.assign(job, { stage: designNodes ? 'design-preflight' : 'mirror', total: designNodes });
@@ -305,11 +659,15 @@ export function createDagService({ root, store: injected, storeDirectory, hubEvi
     }
     let mirror = null;
     if (remoteUrl) mirror = await ensureMirror({ root, remoteUrl, baseBranch: 'main' });
-    return wrap(() => store.createRun({
+    const created = wrap(() => store.createRun({
       project, planId: loaded.planId, planDigest: body.planDigest, confirmedActionIds: body.confirmedActionIds,
       selectedOptionalActions: body.selectedOptionalActions ?? [], planOptionalActions,
       confirm: body.confirm, nodeId: ROOT_NODE, role: 'dev', nodes: loaded.nodes, designBaseline: frozenDesign, remoteUrl: mirror?.remoteUrl ?? remoteUrl, mirrorPath: mirror?.mirrorPath ?? null, baseBranch: mirror?.baseBranch ?? null, baseCommit: mirror?.baseCommit ?? null,
     }));
+    if (body.authorizationBasis && typeof body.authorizationBasis === 'object') {
+      return wrap(() => store.updateRun(created.runId, { publish: { authorizationBasis: body.authorizationBasis } }));
+    }
+    return created;
   }
   return {
     // 列表只返回页面真正消费的字段：网页只用 runId 再拉详情，App 只用 mobileSummary（含 ring）。
@@ -427,8 +785,25 @@ export function createDagService({ root, store: injected, storeDirectory, hubEvi
     },
     // blocked 复活入口：只写节点待办（授权快照由 createAttempt 逐字继承），控制器下一 tick 执行；
     // evidence 同时写入待办与审计命令文件，便于事后核实谁、以何依据复活了哪个节点。
+    createFromPassphrase(options = {}, extraConfig = {}) {
+      return createDagFromPassphrase({ root, ...extraConfig, dagService: this }, options);
+    },
     revive(id, nodeId, body = {}) {
       const dagRun = getRoot(id);
+      try {
+        assertDispatchWorkspace({
+          stage: 'pre-enqueue',
+          kind: 'redispatch',
+          project: dagRun.project,
+          runtimeRoot: root || null,
+          consoleDir,
+          rulesFile,
+          projectRoots,
+        });
+      } catch (error) {
+        if (error instanceof DispatchWorkspaceError) throw new DagServiceError(error.message, error.status || 409, { code: error.code });
+        throw error;
+      }
       const evidence = String(body.evidence ?? body.detail ?? '').slice(0, 500);
       const result = wrap(() => reviveNode(store, dagRun, nodeId, body.reason, { evidence, at: now() }));
       const dir = path.join(root, 'dag-commands');
