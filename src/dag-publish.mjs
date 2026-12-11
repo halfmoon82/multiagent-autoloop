@@ -422,10 +422,12 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
     },
 
     // 下游基线推进：fetch 更新后，后续 prepare 从合并后的基线建分支。
+    // 回报同步后的主干 head：整合审阅等补丁时据此判断补丁是否已合入（#857）。
     async baseline() {
       const root = store.getRun(rootRunId);
       await rt.git(rt.project, ['fetch', '-q', root.remoteUrl, '+refs/heads/main:refs/heads/main']);
-      return {};
+      const head = String(await rt.git(rt.project, ['rev-parse', 'refs/heads/main']) ?? '').trim();
+      return /^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(head) ? { head } : {};
     },
   };
 }

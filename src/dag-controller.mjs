@@ -4,7 +4,7 @@ import { readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
 import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
-import { nodeTier } from './dag-tier.mjs';
+import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
 import { buildLedgerInjection } from './scheduling-context.mjs';
@@ -165,6 +165,10 @@ export function waitingAnchorProblem(detail) {
   if (anchor !== 'owner-decision' && WAITING_SELF_ACTION.test(reason)) return `waiting 理由自述的是 worker 自助动作（${reason.slice(0, 80)}），不是外部等待；请直接执行，做不到就报 failed 附错误原文`;
   return null;
 }
+// 整合审阅返工（#857）：整合审阅发现 P0–P2 回执 waiting(anchor=upstream) 即「等待补丁合入」。
+// 证据是审阅所用的主干提交：主干未变不复审、不按时间自动复活、不烧失败次数；控制器按此间隔取回主干，
+// 主干前进（补丁合入）即在原 run 的原节点复审。调度会话在原 run 内派修复 PR，不取消、不另建 run。
+export const INTEGRATION_PATCH_POLL_MS = 5 * 60 * 1000;
 const WAIT_HISTORY_LIMIT = 20; // 审计有界：长链多次等待不无限增长
 const pushWaitHistory = (n, entry) => {
   n.waitHistory ||= [];
@@ -285,6 +289,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (warnings) lines.push(`本节点已上报警示（只作参考，不阻断）：${warnings}`);
     if (design && run.role === 'review') lines.push(`设计验证证据：${JSON.stringify(n.designEvidence ? { commit: n.designEvidence.commit, designDigest: n.designEvidence.designDigest, contractDigest: n.designEvidence.contractDigest, checks: n.designEvidence.checks, captures: n.designEvidence.captures || n.designEvidence.artifacts || [], visualDiffs: n.designEvidence.visualDiffs || [], knownDeviations: n.designEvidence.knownDeviations || [] } : null)}`);
     if (run.role === 'dev' && run.attemptReason === 'design-deviation' && n.reworkRecords?.length) lines.push(`设计偏差返工记录：${JSON.stringify(n.reworkRecords.at(-1))}`);
+    if (run.role === 'dev' && isIntegrationReview(node)) lines.push(
+      '整合审阅返工口径（#857）：你只核对与复审，不写代码。发现 P0–P2：逐条写问题、复现证据与责任节点，回执用第三版 waiting——anchor 填 upstream，reason 写阻断项摘要与责任节点，detail 另带 head（本次审阅的主干提交 SHA）与 p0/p1/p2/p3 计数，dueAt 可不填；调度会话在原 run 内派修复 PR，补丁合入主干后控制器自动在本节点复审。不要报 failed（会烧重试次数并对同一提交重复审阅）。仅有 P3：登记为已知后续，P3 不阻塞收口，按第一版 done 回执（detail 带 head 与计数，零改动时 prUrl/commit 可留空）。',
+    );
     if (run.attemptReason) lines.push(`本次重派原因：${run.attemptReason}`);
     if (run.role === 'dev' && n.tests?.exitCode !== 0 && n.tests?.tail != null) lines.push(`上次验证失败输出（已脱敏，最多 2000 字符）：\n${verificationTail(n.tests.tail)}`);
     if (run.role === 'dev' && declaredArtifacts(node).length) lines.push(
@@ -559,11 +566,26 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   // dev 回执 waiting（#455）：worker 如实报告「窗口未满/到期时间」，节点转 waiting——不计失败、
   // 不烧 attempt 预算、不 gate；槽位照常释放（releaseSlotWorktree 自带 WIP 保全，fail closed）。
   // 到期由 reviewWaiting 自动复活；缺 dueAt 的等待不自动复活，靠进度唤醒交给调度会话接手。
-  async function parkWaiting(root, st, id, run) {
+  async function parkWaiting(root, st, id, run, { patchWait = false } = {}) {
     const n = st.nodes[id];
     const detail = run.appliedAdvance?.result?.detail || {};
-    const due = parseDueAt(detail.dueAt);
     const at = now();
+    if (patchWait) {
+      // 整合审阅等补丁（#857）：不排时间复活、不标 needsReview；进入时按「无 dueAt 的等待」叫醒调度会话组织返工。
+      const count = key => (Number.isFinite(Number(detail[key])) ? Number(detail[key]) : null);
+      n.state = 'waiting'; n.todo = null; n.blockedRole = null; n.blockedReason = null;
+      n.waiting = {
+        role: run.role, runId: run.runId, generation: run.generation, attempt: run.attempt,
+        dueAt: null, reportedDueAtMs: null, dueAtMs: null, needsReview: false, stallCount: 0, escalated: false,
+        reason: String(detail.reason ?? detail.tests ?? '').slice(0, 300) || null, at,
+        patchWait: { reviewedBase: n.prepareBase || null, head: detail.head ? String(detail.head).slice(0, 80) : null,
+          p0: count('p0'), p1: count('p1'), p2: count('p2'), p3: count('p3'), checkedAt: at },
+      };
+      log(`[dag] 整合审阅节点 ${id} 等待补丁合入（审阅主干 ${n.prepareBase || '未知'}）：主干前进后在原节点自动复审${n.waiting.reason ? `（${n.waiting.reason}）` : ''}`);
+      await releaseNodeSlot(root, st, id);
+      return;
+    }
+    const due = parseDueAt(detail.dueAt);
     // 复审 P2-1 两道闸（常数见模块顶部注释）：
     // 1) 过去的 dueAt 冷却到 now+WAIT_MIN_PARK_MS，不同 tick 立即复活；
     // 2) 「dueAt 未推进」（报告到期时间不晚于上一次停靠）连续满 WAIT_STALL_LIMIT 次 → 转调度会话接手，
@@ -591,11 +613,31 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     await releaseNodeSlot(root, st, id);
   }
 
+  // 取回远端主干（复用合并后的 baseline 同步），与整合审阅所用主干比对；取不到 head 时 fail closed 视为未变化。
+  async function mainMoved(n) {
+    const head = String((await publisher.baseline({}))?.head || '');
+    const base = n.waiting?.patchWait?.reviewedBase;
+    return { head, moved: Boolean(head && base && head !== base) };
+  }
+
   // waiting 到期自动复活（#455）：等价调度会话手工 dag.revive——写 revive 待办，由 runTodo 以新 attempt 重派；
   // 复活动作写 waitHistory 审计并 log。到期前不动；无 dueAt 的等待不自动复活（进 waiting 时已唤醒调度会话）。
   async function reviewWaiting(root, st) {
     for (const [id, n] of Object.entries(st.nodes)) {
       if (n.state !== 'waiting' || n.todo) continue;
+      if (n.waiting?.patchWait) {
+        // 整合审阅等补丁：按间隔取回主干，主干前进才复审；未变化保持等待（不重复审旧提交）。
+        if (now() - (n.waiting.patchWait.checkedAt || 0) < INTEGRATION_PATCH_POLL_MS) continue;
+        n.waiting.patchWait.checkedAt = now(); // 先记时：取回失败也按间隔退避，不每轮打远端
+        let head, moved;
+        try { ({ head, moved } = await mainMoved(n)); }
+        catch (error) { n.lastError = `取回主干核对补丁失败（下个间隔重试）：${msg(error)}`; continue; }
+        if (!moved) continue;
+        pushWaitHistory(n, { ...n.waiting, revivedAt: now(), auto: true, evidence: `主干 ${n.waiting.patchWait.reviewedBase} → ${head}` });
+        n.todo = { kind: 'revive', reason: 'patch-merged', role: n.waiting.role || 'dev', evidence: `补丁合入，主干前进至 ${head}`, at: now(), auto: true };
+        log(`[dag] 整合审阅节点 ${id} 主干已前进（${n.waiting.patchWait.reviewedBase} → ${head}），在原节点复审`);
+        continue;
+      }
       if (!Number.isFinite(n.waiting?.dueAtMs) || now() < n.waiting.dueAtMs) continue;
       pushWaitHistory(n, { ...n.waiting, revivedAt: now(), auto: true });
       n.todo = { kind: 'revive', reason: 'waiting-due', role: n.waiting?.role || 'dev', evidence: `等待到期自动复活（dueAt ${n.waiting.dueAt}）`, at: now(), auto: true };
@@ -622,7 +664,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       };
     }
     if (run.role === 'dev' && run.outcome === 'waiting') {
-      const anchorProblem = waitingAnchorProblem(run.appliedAdvance?.result?.detail || {});
+      const detail = run.appliedAdvance?.result?.detail || {};
+      // 整合审阅发现阻断项（#857）：waiting 带 anchor=upstream 或 P0–P2 计数 >0 即「等待补丁合入」——不烧失败次数、
+      // 不对同一主干提交重复派审。理由里写到提交/PR 是在描述修复者的动作，不按自助动作降级。
+      const blockers = ['p0', 'p1', 'p2'].some(key => Number(detail[key]) > 0);
+      if (isIntegrationReview(root.nodes.find(x => x.id === id)) && (blockers || String(detail.anchor ?? '').trim() === 'upstream')) return parkWaiting(root, st, id, run, { patchWait: true });
+      const anchorProblem = waitingAnchorProblem(detail);
       if (anchorProblem) return failure(root, st, id, run, `waiting-unverifiable:${anchorProblem}`);
       return parkWaiting(root, st, id, run);
     }
@@ -882,6 +929,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     }
     const role = todo.role || 'dev';
     if (todo.kind === 'revive') {
+      // 整合审阅等补丁时的手工 revive：主干未变（补丁未合入）不对同一提交复审，保持等待；换打法不拦。
+      if (n.state === 'waiting' && n.waiting?.patchWait && !['patch-merged', 'change-approach'].includes(todo.reason)) {
+        const { moved } = await mainMoved(n);
+        n.waiting.patchWait.checkedAt = now();
+        if (!moved) { n.todo = null; log(`[dag] 整合审阅节点 ${id} 主干未含新补丁（仍为 ${n.waiting.patchWait.reviewedBase}），不复审旧提交，保持等待`); return; }
+      }
       const prev = latest(root, id, role);
       if (todo.reason === 'change-approach') {
         const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, prev, n),
