@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -24,6 +25,8 @@ import {
 import { nodeDoneEventsFromRoot, terminalReportEventFromRoot } from '../src/node-events.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { SessionArchive } from '../src/session-archive.mjs';
+import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
+import { createConsoleServer } from '../src/server.mjs';
 import { formatCompletionReport } from '../mobile/src/features/notifications/index.mjs';
 
 const sha256Of = value => createHash('sha256').update(value).digest('hex');
@@ -396,7 +399,7 @@ test('startDagControllers 在根 run 进入终态后自动生成报告、登记�
   const { runtimeRoot, project } = makeWorkspace(t);
   const store = createRunStore({ directory: path.join(runtimeRoot, 'dag-runs') });
   const sessionId = '66666666-6666-4666-8666-666666666666';
-  const rootRun = seedRootRun(store, project, { sessionId, status: 'done' });
+  const rootRun = seedRootRun(store, project, { sessionId, status: 'queued' });
 
   let calls = 0;
   const msgs = [];
@@ -408,6 +411,17 @@ test('startDagControllers 在根 run 进入终态后自动生成报告、登记�
     request: async () => ({}),
     setIntervalFn: () => ({ unref() {} }),
     clearIntervalFn() {},
+    build: async ({ rootRun: activeRoot }) => ({
+      async tick() {
+        const file = path.join(store.directory, `${activeRoot.runId}.json`);
+        const raw = JSON.parse(readFileSync(file, 'utf8'));
+        raw.status = 'done';
+        raw.finishedAt = new Date().toISOString();
+        raw.updatedAt = raw.finishedAt;
+        writeFileSync(file, JSON.stringify(raw, null, 2));
+        return { progress: [{ nodeId: ROOT_NODE, from: 'queued', to: 'done' }] };
+      },
+    }),
     deliverMessage: async payload => {
       calls += 1;
       if (calls === 1) {
@@ -579,4 +593,278 @@ test('安全边界：按项目自动回退绑定调度会话、拒绝越界交�
     () => deliverDagFinalReport({ rootRun: evilRun, store, config: { root: runtimeRoot } }),
     /符号链接|越界/,
   );
+});
+
+test('P1 回归：SchedulingSessionManager 读取显式产物清单（含闲置与已关闭会话）且实时收口不被后续 persist 覆盖', async t => {
+  const { runtimeRoot, project } = makeWorkspace(t);
+  const store = createRunStore({ directory: path.join(runtimeRoot, 'dag-runs') });
+  const archive = new SessionArchive(runtimeRoot);
+  const manager = new SchedulingSessionManager({
+    cwd: project,
+    archiveRoot: runtimeRoot,
+    hubScheduling: false,
+    reviewDispatch: false,
+    optChain: false,
+  });
+  const liveSessionId = '88888888-8888-4888-8888-888888888888';
+  const closedSessionId = '99999999-9999-4999-8999-999999999999';
+
+  writeFileSync(path.join(project, 'docs', 'turn-1.md'), '# 首轮产物\n');
+  // 模拟一个已在内存运行过一轮（record.artifacts 已为数组）的闲置调度会话
+  const liveRecord = {
+    id: liveSessionId,
+    kind: 'scheduling',
+    sessionId: liveSessionId,
+    agent: 'Hub 调度会话',
+    cwd: project,
+    status: 'idle',
+    project,
+    writableDir: null,
+    continuedFrom: null,
+    prompt: '执行本轮调度',
+    taskTitle: '执行本轮调度',
+    taskTitleLocked: true,
+    queue: [],
+    interruptRequested: false,
+    stopReason: null,
+    error: null,
+    messages: [{ role: 'user', text: '启动', at: '2026-12-11T05:00:00.000Z' }],
+    liveText: '',
+    createdAt: '2026-12-11T05:00:00.000Z',
+    updatedAt: '2026-12-11T05:05:00.000Z',
+    artifacts: [{ path: 'docs/turn-1.md', size: 14, at: '2026-12-11T05:04:00.000Z', kind: 'doc' }],
+    closed: false,
+  };
+  manager.sessions.set(liveSessionId, liveRecord);
+  await archive.save({
+    id: liveSessionId,
+    kind: 'scheduling',
+    project,
+    prompt: liveRecord.prompt,
+    messages: liveRecord.messages,
+    createdAt: liveRecord.createdAt,
+    updatedAt: liveRecord.updatedAt,
+    endStatus: 'active',
+  });
+
+  // 模拟一个已关闭归档（不在 manager.sessions 中）的调度会话
+  await archive.save({
+    id: closedSessionId,
+    kind: 'scheduling',
+    project,
+    prompt: '已关闭调度会话',
+    messages: [{ role: 'user', text: '旧任务', at: '2026-12-11T04:00:00.000Z' }],
+    createdAt: '2026-12-11T04:00:00.000Z',
+    updatedAt: '2026-12-11T04:05:00.000Z',
+    closedAt: '2026-12-11T04:05:00.000Z',
+    endStatus: 'closed',
+  });
+
+  const liveRun = seedRootRun(store, project, { sessionId: liveSessionId, status: 'done' });
+  const liveDelivered = await deliverDagFinalReport({
+    rootRun: liveRun,
+    store,
+    config: { root: runtimeRoot },
+    schedulingSessions: manager,
+  });
+  assert.equal(liveDelivered.ok, true);
+
+  // 1) 闲置会话 listSessionArtifacts 必须合并显式登记的终态报告与原有轮次产物
+  const liveArtifacts = await manager.listSessionArtifacts(liveSessionId);
+  assert.ok(liveArtifacts.some(f => f.path === liveDelivered.reportPath && f.explicit === true), '闲置会话产物页必须列出显式登记的终态报告');
+  assert.ok(liveArtifacts.some(f => f.path === 'docs/turn-1.md'), '原有轮次产物必须保留');
+
+  // 2) 实时会话内存消息立即收到收口卡片，且后续关闭/持久化不得覆盖丢失
+  const liveView = manager.list().find(item => item.id === liveSessionId);
+  assert.ok(liveView.messages.some(m => m.text.includes(liveRun.runId) && m.text.includes(liveDelivered.reportPath)), '实时会话视图必须包含收口消息');
+  await manager.close(liveSessionId);
+  const archivedAfterClose = await archive.read(liveSessionId);
+  assert.ok(archivedAfterClose.messages.some(m => m.text.includes(liveRun.runId) && m.text.includes(liveDelivered.reportPath)), '会话关闭再次 persist 后收口消息不得被覆盖丢失');
+
+  // 3) 已关闭归档会话仍可通过 listSessionArtifacts / readSessionArtifact / resolveSessionDownload 查看和下载终态报告
+  const closedRun = seedRootRun(store, project, { sessionId: closedSessionId, status: 'done' });
+  const closedDelivered = await deliverDagFinalReport({
+    rootRun: closedRun,
+    store,
+    config: { root: runtimeRoot },
+    schedulingSessions: manager,
+  });
+  assert.equal(closedDelivered.ok, true);
+  const closedArtifacts = await manager.listSessionArtifacts(closedSessionId);
+  assert.deepEqual(closedArtifacts.map(f => f.path), [closedDelivered.reportPath], '已关闭会话只列本会话显式登记产物，不混入共享目录文件');
+  const closedRead = await manager.readSessionArtifact(closedSessionId, closedDelivered.reportPath);
+  assert.ok(closedRead.content.includes(closedRun.runId));
+  const closedDl = await manager.resolveSessionDownload(closedSessionId, closedDelivered.reportPath);
+  assert.equal(closedDl.name, path.basename(closedDelivered.reportPath));
+
+  // 4) createConsoleServer 暴露 schedulingSessions 且 scripts/start.mjs 将其接入 startDagControllers
+  const server = createConsoleServer({ root: runtimeRoot, host: '127.0.0.1', port: 0, hubUrl: 'http://127.0.0.1:1', ownerKey: 'k' }, manager);
+  t.after(() => server.close());
+  assert.equal(server.schedulingSessions, manager, 'server 必须暴露 schedulingSessions 供启动脚本传给 startDagControllers');
+  const startSrc = readFileSync(new URL('../scripts/start.mjs', import.meta.url), 'utf8');
+  assert.match(startSrc, /startDagControllers\(\{[^}]*schedulingSessions:\s*server\.schedulingSessions/, 'scripts/start.mjs 必须将 server.schedulingSessions 传入 startDagControllers');
+});
+
+test('P2a 回归：首次启动截断不回填历史已终结根 run，但实时转终态与中断补投正常交付', async t => {
+  const { runtimeRoot, project } = makeWorkspace(t);
+  const store = createRunStore({ directory: path.join(runtimeRoot, 'dag-runs') });
+  const historicalSession = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const liveSession = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const interruptedSession = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+
+  // 历史已终结根 run（部署前早已结束、从未生成过终态报告）
+  const historical = seedRootRun(store, project, { sessionId: historicalSession, status: 'done' });
+
+  // 已中断半途交付的根 run（已有 sidecar 状态 reportWritten=true, messageDelivered=false）
+  const interrupted = seedRootRun(store, project, { sessionId: interruptedSession, status: 'done' });
+  const partialRes = await deliverDagFinalReport({
+    rootRun: interrupted,
+    store,
+    config: { root: runtimeRoot },
+    deliverMessage: async () => { throw new Error('interrupted before restart'); },
+  });
+  assert.equal(partialRes.partial, true);
+
+  // 在途非终态根 run（将在本次 tick 内转为终态）
+  const live = seedRootRun(store, project, { sessionId: liveSession, status: 'queued' });
+
+  const deliveredRunIds = [];
+  const mgr = startDagControllers({
+    config: { root: runtimeRoot },
+    store,
+    request: async () => ({}),
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+    build: async ({ rootRun }) => ({
+      async tick() {
+        const file = path.join(store.directory, `${rootRun.runId}.json`);
+        const raw = JSON.parse(readFileSync(file, 'utf8'));
+        raw.status = 'done';
+        raw.finishedAt = new Date().toISOString();
+        raw.updatedAt = raw.finishedAt;
+        writeFileSync(file, JSON.stringify(raw, null, 2));
+        return { progress: [{ nodeId: ROOT_NODE, from: 'queued', to: 'done' }] };
+      },
+    }),
+    deliverMessage: async payload => {
+      deliveredRunIds.push(payload.rootRun.runId);
+    },
+  });
+  t.after(() => mgr.stop());
+
+  await mgr.tickOnce();
+  // 历史已终结根 run 绝不回填
+  assert.ok(!deliveredRunIds.includes(historical.runId), '历史已终结根 run 不得在部署首轮被回填');
+  assert.equal(listExplicitSessionArtifacts({ root: runtimeRoot, sessionId: historicalSession, cwd: project }).length, 0, '历史根 run 不得登记产物');
+  // 中断半途交付与实时转终态都必须完成交付
+  assert.ok(deliveredRunIds.includes(interrupted.runId), '中断半途的终态报告必须补投完成');
+  assert.ok(deliveredRunIds.includes(live.runId), '部署后实时转终态的根 run 必须立即生成并投递报告');
+});
+
+test('P2b 回归：无显式 sessionId 时优先按 runId/planId 精确归属，多无关历史会话不误投错会话', async t => {
+  const { runtimeRoot, project } = makeWorkspace(t);
+  const store = createRunStore({ directory: path.join(runtimeRoot, 'dag-runs') });
+  const archive = new SessionArchive(runtimeRoot);
+  const ownerSession = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const newerUnrelatedSession = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const planId = '2026-12-11-exact-owner-plan';
+
+  const rootWithPlan = seedRootRun(store, project, {
+    planId,
+    sessionId: null,
+    status: 'done',
+    publish: { authorizationBasis: { mode: 'console-api', sessionKind: 'scheduling', project } },
+  });
+
+  // 真正的发起会话较早更新，但转录包含 planId
+  await archive.save({
+    id: ownerSession,
+    kind: 'scheduling',
+    project,
+    prompt: `按计划 ${planId} 启动调度`,
+    messages: [{ role: 'user', text: `请执行 ${planId}`, at: '2026-12-11T05:05:00.000Z' }],
+    createdAt: '2026-12-11T05:05:00.000Z',
+    updatedAt: '2026-12-11T05:12:00.000Z',
+    closedAt: '2026-12-11T05:20:00.000Z',
+    endStatus: 'closed',
+  });
+  // 另一个更晚更新的无关调度会话（同项目，但不含本计划或本 runId）
+  await archive.save({
+    id: newerUnrelatedSession,
+    kind: 'scheduling',
+    project,
+    prompt: '处理别的线上告警',
+    messages: [{ role: 'user', text: '看下别的问题', at: '2026-12-11T06:30:00.000Z' }],
+    createdAt: '2026-12-11T06:30:00.000Z',
+    updatedAt: '2026-12-11T06:40:00.000Z',
+    closedAt: '2026-12-11T06:45:00.000Z',
+    endStatus: 'closed',
+  });
+
+  const matched = await deliverDagFinalReport({ rootRun: rootWithPlan, store, config: { root: runtimeRoot } });
+  assert.equal(matched.ok, true);
+  assert.equal(matched.sessionId, ownerSession, '必须优先投递给含 planId/runId 证据的会话，而非更晚更新的无关会话');
+
+  // 当存在多个同项目已关闭无关会话且无任何 runId/planId/时间重叠证据时，不盲投错会话
+  const ambiguousRoot = seedRootRun(store, project, {
+    planId: '2026-12-11-unmatched-plan',
+    sessionId: null,
+    status: 'done',
+    publish: { authorizationBasis: { mode: 'console-api', sessionKind: 'scheduling', project } },
+  });
+  // 将两条会话都放到更晚时间，均不重叠也不提及该计划
+  await archive.save({
+    id: ownerSession,
+    kind: 'scheduling',
+    project,
+    prompt: '无关会话一',
+    messages: [],
+    createdAt: '2026-12-11T07:00:00.000Z',
+    updatedAt: '2026-12-11T07:05:00.000Z',
+    closedAt: '2026-12-11T07:05:00.000Z',
+    endStatus: 'closed',
+  });
+  const ambiguousRes = await deliverDagFinalReport({ rootRun: ambiguousRoot, store, config: { root: runtimeRoot } });
+  assert.equal(ambiguousRes.ok, true);
+  assert.equal(ambiguousRes.sessionId, null, '无法唯一归属时不误投给无关会话，报告照常落盘');
+  assert.ok(existsSync(path.join(project, ambiguousRes.reportPath)));
+
+  // POST /api/dag-runs 在存在唯一活跃调度会话时自动在 authorizationBasis 记录 sessionId
+  execFileSync('git', ['init', '-q'], { cwd: project });
+  const rulesFile = path.join(runtimeRoot, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ rules: [] }));
+  let capturedBody = null;
+  const activeSid = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const stubSessions = {
+    list: async () => [{ id: activeSid, kind: 'scheduling', status: 'idle', project }],
+    dispose() {},
+  };
+  const stubDagService = {
+    create: async body => { capturedBody = body; return { runId: 'dagrun-api-bound', status: 'queued' }; },
+    creations: () => [],
+  };
+  const server = createConsoleServer({
+    root: runtimeRoot,
+    rulesFile,
+    host: '127.0.0.1',
+    port: 0,
+    hubUrl: 'http://127.0.0.1:1',
+    ownerKey: 'k',
+    projectRoots: [path.dirname(project)],
+    dagService: stubDagService,
+  }, stubSessions);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+  const resp = await fetch(`http://127.0.0.1:${port}/api/dag-runs`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-console-request': '1',
+      origin: `http://127.0.0.1:${port}`,
+    },
+    body: JSON.stringify({ project, planId: 'p1', confirm: true }),
+  });
+  assert.equal(resp.status, 201);
+  assert.equal(capturedBody?.authorizationBasis?.sessionId, activeSid, 'POST /api/dag-runs 应记录活跃调度会话 ID');
 });

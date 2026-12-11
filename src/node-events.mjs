@@ -8,7 +8,7 @@ import path from 'node:path';
 import { ROOT_NODE, isTerminal } from './dag-run.mjs';
 
 const text = value => String(value ?? '').trim();
-const STATUS_LABELS = Object.freeze({
+export const TERMINAL_STATUS_LABELS = Object.freeze({
   done: '已完成',
   cancelled: '已取消',
   abandoned: '已终止',
@@ -81,7 +81,7 @@ function buildTerminalReportPayload(root) {
     planName: text(fr?.planTitle || root.planTitle) || planId || runId,
     project: root.project ?? null,
     status,
-    statusLabel: STATUS_LABELS[status] || status,
+    statusLabel: TERMINAL_STATUS_LABELS[status] || status,
     startedAt: text(fr?.startedAt || root.createdAt) || null,
     finishedAt: completedAt,
     completedAt,

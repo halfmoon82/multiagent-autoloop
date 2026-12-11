@@ -11,6 +11,7 @@ import { createGhAdapter } from './dag-gh.mjs';
 import { acquireControllerLock } from './dag-lock.mjs';
 import { createPublisher } from './dag-publish.mjs';
 import { ROOT_NODE, belongsToRoot, createRunStore, isTerminal } from './dag-run.mjs';
+import { TERMINAL_STATUS_LABELS } from './node-events.mjs';
 import { registerSessionArtifact, validateArtifactPath } from './artifacts.mjs';
 import { SessionArchive } from './session-archive.mjs';
 import { createProgressNotifier, createSentStore, wakeSentFile } from './dag-stall.mjs';
@@ -209,12 +210,6 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
 }
 
 // ---- DAG 终态完整报告生成、显式产物登记与幂等收口交付（R5 · #864）----
-const REPORT_STATUS_LABELS = Object.freeze({
-  done: '已完成',
-  cancelled: '已取消',
-  abandoned: '已终止',
-  blocked_unknown: '阻塞待处理',
-});
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function formatShanghaiDate(value, fallbackMs = Date.now()) {
@@ -399,7 +394,7 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
   const planId = String(rootRun?.planId || '').trim() || runId;
   const planTitle = String(rootRun?.planTitle || rootRun?.publish?.planTitle || planId).trim();
   const status = String(rootRun?.status || '').trim();
-  const statusLabel = REPORT_STATUS_LABELS[status] || status || '未知';
+  const statusLabel = TERMINAL_STATUS_LABELS[status] || status || '未知';
   const startedAt = rootRun?.createdAt || null;
   const finishedAt = rootRun?.finishedAt || rootRun?.publish?.finalReport?.finishedAt || rootRun?.updatedAt || new Date(now()).toISOString();
   const durationText = formatDuration(startedAt, finishedAt);
@@ -633,25 +628,98 @@ function normalizeProjectKey(project) {
   try { return realpathSync(raw); } catch { return path.resolve(raw); }
 }
 
-function resolveBoundSessionId({ rootRun, runtimeRoot, explicitSessionId = null } = {}) {
+function sessionMentions(rec, needle) {
+  const token = String(needle || '').trim();
+  if (!token) return false;
+  if (typeof rec?.prompt === 'string' && rec.prompt.includes(token)) return true;
+  if (Array.isArray(rec?.messages)) {
+    return rec.messages.some(item => typeof item?.text === 'string' && item.text.includes(token));
+  }
+  return false;
+}
+
+function resolveBoundSessionId({ rootRun, runtimeRoot, explicitSessionId = null, schedulingSessions = null } = {}) {
   const direct = String(explicitSessionId || rootRun?.publish?.authorizationBasis?.sessionId || rootRun?.sessionId || '').trim();
   if (direct) return direct;
-  if (!runtimeRoot || !rootRun?.project) return null;
+  if (!rootRun?.project) return null;
   const target = normalizeProjectKey(rootRun.project);
-  const sessionsDir = path.join(runtimeRoot, 'console-sessions');
-  let names;
-  try { names = readdirSync(sessionsDir).filter(name => name.endsWith('.json') && SESSION_UUID_RE.test(name.replace(/\.json$/, ''))); }
-  catch { return null; }
-  let best = null;
-  for (const name of names) {
-    try {
-      const rec = JSON.parse(readFileSync(path.join(sessionsDir, name), 'utf8'));
-      if (!rec || rec.kind !== 'scheduling') continue;
-      if (normalizeProjectKey(rec.project) !== target) continue;
-      if (!best || String(rec.updatedAt || '') > String(best.updatedAt || '')) best = rec;
-    } catch { /* 损坏存档跳过 */ }
+  const byId = new Map();
+
+  // 合并磁盘存档与内存活跃会话（内存优先，避免刚创建尚未写盘或最新消息未落盘的盲区）
+  if (runtimeRoot) {
+    const sessionsDir = path.join(runtimeRoot, 'console-sessions');
+    let names = [];
+    try { names = readdirSync(sessionsDir).filter(name => name.endsWith('.json') && SESSION_UUID_RE.test(name.replace(/\.json$/, ''))); }
+    catch { names = []; }
+    for (const name of names) {
+      try {
+        const rec = JSON.parse(readFileSync(path.join(sessionsDir, name), 'utf8'));
+        if (!rec || rec.kind !== 'scheduling') continue;
+        if (normalizeProjectKey(rec.project) !== target) continue;
+        byId.set(rec.id, {
+          ...rec,
+          isActive: rec.endStatus === 'active',
+        });
+      } catch { /* 损坏存档跳过 */ }
+    }
   }
-  return best?.id || null;
+  if (schedulingSessions?.sessions && typeof schedulingSessions.sessions.values === 'function') {
+    for (const rec of schedulingSessions.sessions.values()) {
+      if (!rec || (rec.kind || 'scheduling') !== 'scheduling') continue;
+      if (normalizeProjectKey(rec.project) !== target) continue;
+      byId.set(rec.id, {
+        ...rec,
+        isActive: !['closing', 'closed'].includes(rec.status),
+      });
+    }
+  }
+
+  const candidates = [...byId.values()];
+  if (!candidates.length) return null;
+
+  const byUpdatedDesc = (a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+  const byActiveThenUpdated = (a, b) => (Number(b.isActive) - Number(a.isActive)) || byUpdatedDesc(a, b);
+  const runCreatedMs = Date.parse(String(rootRun.createdAt || ''));
+  const runFinishedMs = Date.parse(String(rootRun.finishedAt || rootRun.updatedAt || ''));
+  const createdBeforeEnd = rec => {
+    if (!Number.isFinite(runFinishedMs)) return true;
+    const ms = Date.parse(String(rec.createdAt || ''));
+    return !Number.isFinite(ms) || ms <= runFinishedMs;
+  };
+
+  // 1) 最强证据：会话转录或首轮提示直接提及本 rootRun.runId
+  const byRunId = candidates.filter(rec => sessionMentions(rec, rootRun.runId));
+  if (byRunId.length) return byRunId.sort(byActiveThenUpdated)[0].id;
+
+  // 2) 次强证据：会话提及本 rootRun.planId（优先创建于终态之前的会话，再优先活跃与最近更新）
+  const byPlanId = rootRun.planId ? candidates.filter(rec => sessionMentions(rec, rootRun.planId)) : [];
+  if (byPlanId.length) {
+    const timely = byPlanId.filter(createdBeforeEnd);
+    return (timely.length ? timely : byPlanId).sort(byActiveThenUpdated)[0].id;
+  }
+
+  // 3) 唯一活跃调度会话：同项目当前仅有一个在途调度会话时直接绑定，不误投给其他会话
+  const active = candidates.filter(rec => rec.isActive);
+  if (active.length === 1) return active[0].id;
+  if (active.length > 1) {
+    const timelyActive = active.filter(createdBeforeEnd);
+    return timelyActive.length === 1 ? timelyActive[0].id : null;
+  }
+
+  // 4) 仅剩已关闭/归档会话且无 runId/planId 文本证据：只在其生命周期与本 run 唯一重叠或唯一早于终态时归属，禁止盲投最新无关会话
+  if (Number.isFinite(runCreatedMs) && Number.isFinite(runFinishedMs)) {
+    const overlapping = candidates.filter(rec => {
+      const cMs = Date.parse(String(rec.createdAt || ''));
+      const endMs = Date.parse(String(rec.closedAt || ''));
+      if (Number.isFinite(cMs) && cMs > runFinishedMs) return false;
+      if (Number.isFinite(endMs) && endMs < runCreatedMs) return false;
+      return true;
+    });
+    if (overlapping.length === 1) return overlapping[0].id;
+    if (overlapping.length > 1) return null;
+  }
+  const beforeEnd = candidates.filter(createdBeforeEnd);
+  return beforeEnd.length === 1 ? beforeEnd[0].id : null;
 }
 
 function finalReportStateFile({ store, config, runId }) {
@@ -797,7 +865,7 @@ export async function deliverDagFinalReport({
   }
 
   // 阶段 2：经显式会话产物登记通道挂入绑定调度会话「产物」页（不依赖交互轮次快照差，会话闲置或已关闭照常落盘）
-  const boundSessionId = state.sessionId || resolveBoundSessionId({ rootRun, runtimeRoot: config?.root, explicitSessionId: sessionId });
+  const boundSessionId = state.sessionId || resolveBoundSessionId({ rootRun, runtimeRoot: config?.root, explicitSessionId: sessionId, schedulingSessions });
   if (!state.artifactsRegistered) {
     const registeredPaths = [];
     if (boundSessionId && config?.root) {
@@ -860,22 +928,34 @@ export async function deliverDagFinalReport({
           reportSha256: state.reportSha256,
           data,
         });
-      } else {
-        if (state.sessionId && config?.root) {
-          await appendCloseoutToArchive({
-            runtimeRoot: config.root,
-            sessionId: state.sessionId,
-            message,
+      } else if (state.sessionId) {
+        // 优先经实时 SchedulingSessionManager 投递（同步更新内存消息并持久化存档，避免下次 #persist 覆盖收口消息）；
+        // 会话已关闭不在内存时回落直接追加到会话存档。
+        let deliveredLive = false;
+        if (typeof schedulingSessions?.deliverCloseoutMessage === 'function') {
+          const liveRes = await schedulingSessions.deliverCloseoutMessage(state.sessionId, message, {
             runId: rootRun.runId,
             reportPath: state.reportPath,
           });
+          deliveredLive = Boolean(liveRes?.delivered);
         }
-        const live = state.sessionId ? schedulingSessions?.sessions?.get?.(state.sessionId) : null;
-        if (live && Array.isArray(live.messages)) {
-          const exists = live.messages.some(item => typeof item?.text === 'string' && item.text.includes(rootRun.runId) && item.text.includes(state.reportPath));
-          if (!exists) {
-            live.messages.push(message);
-            live.updatedAt = message.at;
+        if (!deliveredLive) {
+          if (config?.root) {
+            await appendCloseoutToArchive({
+              runtimeRoot: config.root,
+              sessionId: state.sessionId,
+              message,
+              runId: rootRun.runId,
+              reportPath: state.reportPath,
+            });
+          }
+          const live = schedulingSessions?.sessions?.get?.(state.sessionId);
+          if (live && Array.isArray(live.messages)) {
+            const exists = live.messages.some(item => typeof item?.text === 'string' && item.text.includes(rootRun.runId) && item.text.includes(state.reportPath));
+            if (!exists) {
+              live.messages.push(message);
+              live.updatedAt = message.at;
+            }
           }
         }
       }
@@ -894,8 +974,58 @@ export async function deliverDagFinalReport({
   return { ok: true, idempotent: false, ...state };
 }
 
+function hasExistingFinalReportProgress(rootRun, store, config) {
+  const state = loadFinalReportState(finalReportStateFile({ store, config, runId: rootRun.runId }), rootRun);
+  return Boolean(state.reportWritten || state.artifactsRegistered || (Number(state.deliveryAttempts) || 0) > 0);
+}
+
+// 终态报告历史截断（P2a）：首次部署启用时记录既有已终结根 run 与激活时间，
+// 防止重启首轮把历史已完结根 run 批量回填写入各项目主工作区并补发陈旧收口消息；
+// 既有半途中断交付（hasExistingFinalReportProgress）与部署后新转终态的 run 照常交付。
+function loadOrInitFinalReportCutoff({ mode = 'auto', baseDir, roots, store, config, now = Date.now }) {
+  if (mode === null || mode === false || mode === 0) {
+    return { activatedAtMs: null, skippedRunIds: new Set() };
+  }
+  if (mode !== 'auto') {
+    const parsed = typeof mode === 'number' ? mode : Date.parse(String(mode));
+    return { activatedAtMs: Number.isFinite(parsed) ? parsed : null, skippedRunIds: new Set() };
+  }
+  const file = baseDir ? path.join(baseDir, '.final-reports', '_cutoff.json') : null;
+  if (file) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      const activatedAtMs = Date.parse(String(parsed?.activatedAt || ''));
+      if (Number.isFinite(activatedAtMs)) {
+        return {
+          activatedAtMs,
+          skippedRunIds: new Set(Array.isArray(parsed?.skippedRunIds) ? parsed.skippedRunIds.map(String) : []),
+        };
+      }
+    } catch { /* 首次部署尚未落盘截断基线 */ }
+  }
+  const activatedAtMs = Number(now()) || Date.now();
+  const skippedRunIds = new Set();
+  for (const root of Array.isArray(roots) ? roots : []) {
+    if (!root || !isTerminal(root.status)) continue;
+    if (hasExistingFinalReportProgress(root, store, config)) continue;
+    skippedRunIds.add(root.runId);
+  }
+  if (file && baseDir && existsSync(baseDir)) {
+    try {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmp, JSON.stringify({
+        activatedAt: new Date(activatedAtMs).toISOString(),
+        skippedRunIds: [...skippedRunIds],
+      }, null, 2), { mode: 0o600 });
+      renameSync(tmp, file);
+    } catch { /* 截断文件写失败仍保持内存截断，不回填历史 */ }
+  }
+  return { activatedAtMs, skippedRunIds };
+}
+
 // 启动接线：发现全部未终结 DAG，逐个恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
-export function startDagControllers({ config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000, log = console.error, build = createDagRuntime, request = hubRequest, setIntervalFn = setInterval, clearIntervalFn = clearInterval, deliverFinalReport = deliverDagFinalReport, deliverMessage = null, schedulingSessions = null, ...rest } = {}) {
+export function startDagControllers({ config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000, log = console.error, build = createDagRuntime, request = hubRequest, setIntervalFn = setInterval, clearIntervalFn = clearInterval, deliverFinalReport = deliverDagFinalReport, deliverMessage = null, schedulingSessions = null, finalReportCutoff = 'auto', ...rest } = {}) {
   const runStore = store || createRunStore({ directory });
   const controllers = new Map(); // rootRunId → { ctl, lock } | { pending:true }
   let inflight = null; let stopped = false; let pendingRerun = false;
@@ -925,10 +1055,18 @@ export function startDagControllers({ config, store, directory = path.join(confi
     } catch (error) { log(`[dag] 回收槽位失败 ${rootRun.runId}：${msg(error)}`); }
   }
 
-  async function ensureFinalReport(rootRun) {
+  let cutoff = null;
+  async function ensureFinalReport(rootRun, { liveTransition = false } = {}) {
     if (!rootRun || !isTerminal(rootRun.status)) return;
     const done = rootRun.publish?.finalReport;
     if (done?.reportWritten && done?.artifactsRegistered && done?.messageDelivered) return;
+    if (!liveTransition && !hasExistingFinalReportProgress(rootRun, runStore, config)) {
+      if (cutoff?.skippedRunIds?.has(rootRun.runId)) return;
+      if (Number.isFinite(cutoff?.activatedAtMs)) {
+        const terminalMs = Date.parse(String(rootRun.finishedAt || rootRun.updatedAt || rootRun.createdAt || ''));
+        if (Number.isFinite(terminalMs) && terminalMs < cutoff.activatedAtMs) return;
+      }
+    }
     if (!rootRun.project || !existsSync(rootRun.project)) return;
     try {
       await deliverFinalReport({ rootRun, store: runStore, config, deliverMessage, schedulingSessions, log });
@@ -956,6 +1094,16 @@ export function startDagControllers({ config, store, directory = path.join(confi
       let roots;
       try { roots = runStore.listRuns().filter(run => run.nodeId === ROOT_NODE); }
       catch (error) { log(`[dag] 读取 dag-runs 失败（fail closed，本轮不推进）：${msg(error)}`); return; }
+      if (!cutoff) {
+        cutoff = loadOrInitFinalReportCutoff({
+          mode: finalReportCutoff,
+          baseDir: runStore.directory || directory,
+          roots,
+          store: runStore,
+          config,
+          now: rest.now || Date.now,
+        });
+      }
       for (const rootRun of roots) {
         if (isTerminal(rootRun.status)) {
           const held = controllers.get(rootRun.runId); held?.lock?.release(); controllers.delete(rootRun.runId);
@@ -980,7 +1128,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
           let latestRoot = null;
           try { latestRoot = runStore.getRun(rootRun.runId); } catch { latestRoot = null; }
           if (latestRoot && isTerminal(latestRoot.status)) {
-            await ensureFinalReport(latestRoot);
+            await ensureFinalReport(latestRoot, { liveTransition: true });
           }
         } catch (error) { log(`[dag] tick 失败 ${rootRun.runId}：${msg(error)}`); }
       }

@@ -16,7 +16,7 @@ import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { SessionArchive } from './session-archive.mjs';
-import { listArtifacts, readArtifact, resolveDownload, snapshotArtifacts, diffArtifactSnapshots, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
+import { readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT } from './ponytail-guide.mjs';
@@ -1632,27 +1632,94 @@ ${manifest}`;
     (record.steerPrompts ||= []).push(settled);
   }
 
-  async listSessionArtifacts(id) {
-    const record = this.sessions.get(String(id || ''));
-    if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
-    try {
-      // 归属口径（主人 2026-12-09 定）：只列本会话亲手建/改的文件，不扫共享目录里的他人文件。
-      if (Array.isArray(record.artifacts)) {
-        const files = [];
-        for (const entry of record.artifacts) {
-          try {
-            const stat = statSync(path.join(record.cwd, entry.path));
-            if (!stat.isFile()) continue;
-            files.push({ path: entry.path, name: path.basename(entry.path), size: stat.size, at: entry.at, kind: entry.kind });
-          } catch { /* 已删除的不再列为产物 */ }
+  // 产物查询兼容实时活跃会话与已关闭归档会话：已关闭会话只暴露其显式登记产物（artifacts=[] 不扫共享目录）。
+  async #resolveArtifactSession(id) {
+    const sid = String(id || '');
+    const live = this.sessions.get(sid);
+    if (live) return live;
+    if (!this.archive) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
+    let archived;
+    try { archived = await this.archive.read(sid); }
+    catch { throw new SchedulingSessionError('调度会话不存在', { status: 404 }); }
+    let cwd = null;
+    if (this.archive.root) {
+      try {
+        const binding = JSON.parse(readFileSync(path.join(this.archive.root, `${archived.id}.workspace.json`), 'utf8'));
+        if (binding?.cwd && binding.project === archived.project && statSync(binding.cwd).isDirectory()) {
+          cwd = realpathSync(binding.cwd);
         }
-        return files.sort((a, b) => b.at.localeCompare(a.at) || a.path.localeCompare(b.path));
-      }
-      // 旧会话在本版本前没有归属记录：沿用时间界兜底，跑完一轮后自动切到归属口径。
-      return listArtifacts(record.cwd, { since: record.createdAt, includeFiles: true });
+      } catch { /* 无绑定旁车或不可读时退回 archived.project */ }
+    }
+    if (!cwd && archived.project && path.isAbsolute(archived.project)) {
+      try {
+        if (statSync(archived.project).isDirectory()) cwd = realpathSync(archived.project);
+      } catch { cwd = null; }
+    }
+    if (!cwd) throw new SchedulingSessionError('产物目录不可读：已归档会话工作目录不可用', { status: 404 });
+    return { id: archived.id, cwd, createdAt: archived.createdAt, startedAt: archived.createdAt, artifacts: [] };
+  }
+
+  async listSessionArtifacts(id) {
+    const record = await this.#resolveArtifactSession(id);
+    try {
+      if (!record.cwd || !statSync(record.cwd).isDirectory()) throw new Error('工作目录不存在');
+      // 归属口径（主人 2026-12-09 定 + #864 显式登记通道）：合并本会话轮次快照差与按 sessionId 显式登记的产物。
+      return resolveSessionArtifacts({ session: record, root: this.runtimeRoot, includeFiles: true });
     } catch (error) {
       throw new SchedulingSessionError(`产物目录不可读：${safeMessage(error)}`, { status: 404 });
     }
+  }
+
+  // 实时调度会话接收后台终态收口消息：原子同步更新内存消息并持久化存档，避免下次 #persist 覆盖丢失。
+  async deliverCloseoutMessage(id, message, { runId = null, reportPath = null } = {}) {
+    const sid = String(id || '').trim();
+    const record = this.sessions.get(sid);
+    if (!record) return { delivered: false, live: false, idempotent: false };
+    const text = String(message?.text || '');
+    if (!text) return { delivered: false, live: true, idempotent: false };
+    const deliveryKey = message?.deliveryKey ? String(message.deliveryKey) : null;
+    const already = (record.messages || []).some(item => (
+      (deliveryKey && item?.deliveryKey === deliveryKey)
+      || (runId && reportPath && typeof item?.text === 'string' && item.text.includes(runId) && item.text.includes(reportPath))
+    ));
+    if (already) return { delivered: true, live: true, idempotent: true };
+    const at = typeof message?.at === 'string' && !Number.isNaN(Date.parse(message.at)) ? message.at : this.now().toISOString();
+    const entry = {
+      role: 'agent',
+      text,
+      at,
+      ...(deliveryKey ? { deliveryKey } : {}),
+      ...(message?.finalReport ? { finalReport: message.finalReport } : {}),
+    };
+    const prevUpdatedAt = record.updatedAt;
+    record.messages.push(entry);
+    record.updatedAt = at;
+    if (this.archive && !((this.backgroundWorker || record.readOnlyWorker) && record.workerSession)) {
+      try {
+        await this.archive.save({
+          id: record.id,
+          kind: record.kind || 'scheduling',
+          planApproved: record.planApproved === true,
+          platform: record.platform || null,
+          project: record.project,
+          agent: record.agent,
+          prompt: record.prompt,
+          taskTitle: record.taskTitle,
+          taskTitleLocked: record.taskTitleLocked,
+          continuedFrom: record.continuedFrom,
+          messages: record.messages,
+          createdAt: record.createdAt,
+          updatedAt: record.updatedAt,
+          closedAt: ['closing', 'closed'].includes(record.status) ? record.updatedAt : null,
+          endStatus: ['closing', 'closed'].includes(record.status) ? 'closed' : record.status === 'error' ? 'error' : 'active',
+        });
+      } catch (error) {
+        record.messages.pop();
+        record.updatedAt = prevUpdatedAt;
+        throw error;
+      }
+    }
+    return { delivered: true, live: true, idempotent: false };
   }
 
   // 每轮开始前拍快照（上一轮若未收尾先结掉），轮末用差异更新本会话产物清单。
@@ -1691,8 +1758,7 @@ ${manifest}`;
 
   // 下载：返回已校验的真实路径与元信息；调用方（server）流式输出，不整文件读入内存。
   async resolveSessionDownload(id, relPath) {
-    const record = this.sessions.get(String(id || ''));
-    if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
+    const record = await this.#resolveArtifactSession(id);
     try {
       return resolveDownload(record.cwd, relPath);
     } catch (error) {
@@ -1701,8 +1767,7 @@ ${manifest}`;
   }
 
   async readSessionArtifact(id, relPath) {
-    const record = this.sessions.get(String(id || ''));
-    if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
+    const record = await this.#resolveArtifactSession(id);
     try {
       return readArtifact(record.cwd, relPath);
     } catch (error) {
