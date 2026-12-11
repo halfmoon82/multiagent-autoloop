@@ -1,6 +1,7 @@
 // Pure contracts shared by design turns, Hub wiring, readiness evaluation and the no-model sweeper.
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { normalizeProjectPath, writeScopeOverlap } from './dag.mjs';
 import { vendorOf } from './platform-recommend.mjs';
 
 export const MAX_OPT_ROUNDS = 2;
@@ -414,6 +415,38 @@ export function buildOptStagePrompt(chain) {
   ].join('\n');
 }
 
+export function normalizeAuditFiles(rawFiles, { fallback = ['src'] } = {}) {
+  const list = Array.isArray(rawFiles) ? rawFiles : [];
+  const out = [];
+  for (const raw of list) {
+    try {
+      const normalized = normalizeProjectPath(raw);
+      if (!out.includes(normalized)) out.push(normalized);
+    } catch { /* 过滤越界或非法相对路径 */ }
+    if (out.length >= 20) break;
+  }
+  return out.length ? out : [...fallback];
+}
+
+export function isSourceAuditUiFile(file) {
+  let name;
+  try { name = normalizeProjectPath(file); }
+  catch { name = String(file || '').replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, ''); }
+  if (!name) return false;
+  if (name === 'public' || name.startsWith('public/') || name === 'mobile/app/www' || name.startsWith('mobile/app/www/')) return true;
+  if (/\.(?:html|css|jsx|tsx|vue|svelte)$/i.test(name)) return true;
+  if (!/\.(?:js|ts|mjs|mts|cjs|cts)$/i.test(name)) return false;
+  if (/(?:^|\/)pages\/api\//i.test(name)) return false;
+  return /(?:^|\/)App\.(?:js|ts)$/.test(name)
+    || /(?:^|\/)(?:components|pages|views|layouts|hooks|contexts|client|frontend|web)(?:\/|$)/i.test(name);
+}
+
+export function isSourceAuditUiNode(node) {
+  if (node?.contract?.design != null) return true;
+  const files = [...(Array.isArray(node?.contract?.files) ? node.contract.files : []), ...(Array.isArray(node?.files) ? node.files : [])];
+  return files.some(isSourceAuditUiFile);
+}
+
 function normalizeFinding(item, index) {
   if (!item || typeof item !== 'object') return null;
   const title = redactOptText(String(item.title || item.name || '').trim(), 200);
@@ -421,9 +454,7 @@ function normalizeFinding(item, index) {
   const benefit = redactOptText(String(item.benefit || item.impact || '预期改善性能或降低消耗').trim(), 300);
   const risk = redactOptText(String(item.risk || '低（只读复核通过）').trim(), 200);
   const summary = redactOptText(String(item.summary || `${title}：${benefit}`).trim(), 500);
-  const files = Array.isArray(item.files)
-    ? item.files.map(f => String(f || '').trim().replaceAll('\\', '/').replace(/^\.\//, '')).filter(f => f && !f.startsWith('/') && !f.includes('..')).slice(0, 20)
-    : [];
+  const files = normalizeAuditFiles(item.files, { fallback: [] });
   return { id: `opt-item-${index + 1}`, title, benefit, risk, summary, files };
 }
 
@@ -478,8 +509,11 @@ export function buildSourceAuditCard(chain, outcome) {
     ...findings.map((item, idx) => `${idx + 1}. ${item.title} — 预期收益：${item.benefit}；风险：${item.risk}`),
     '未经您点击批准前不会改动任何代码或自动创建 DAG。',
   ];
+  const cardId = String(chain.cardId || chain.approvalCard?.id || `audit-${chain.id}`);
   return {
+    id: cardId,
     chainId: chain.id,
+    state: 'open',
     project: chain.project,
     projectLabel,
     title: redactOptText(title, 200),
@@ -487,45 +521,137 @@ export function buildSourceAuditCard(chain, outcome) {
     findings,
     rejectedCount,
     options: ['批准并自动建 DAG 执行', '暂不改动（仅归档体检报告）'],
-    createdAt: chain.reportedAt || chain.createdAt || Date.now(),
+    createdAt: chain.approvalCard?.createdAt ?? chain.createdAt ?? chain.reportedAt ?? Date.now(),
   };
 }
 
-function filesOverlap(a = [], b = []) {
-  for (const left of a) {
-    for (const right of b) {
-      if (left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)) return true;
-    }
+export function sourceAuditTodoCards(input) {
+  const list = Array.isArray(input)
+    ? input
+    : Array.isArray(input?.pendingCards)
+      ? input.pendingCards
+      : (input?.chains && typeof input.chains === 'object' ? Object.values(input.chains) : []);
+  const cards = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.mode && item.mode !== 'source-audit') continue;
+    if (item.status && item.status !== 'done') continue;
+    if (item.approvalState !== 'pending') continue;
+    const hasHighValue = Boolean(
+      item.auditOutcome?.hasHighValue
+      || (Array.isArray(item.findings) && item.findings.length > 0)
+      || item.card
+      || item.approvalCard,
+    );
+    if (!hasHighValue) continue;
+    const rawCard = item.approvalCard || item.card || {};
+    const chainId = String(item.id || rawCard.chainId || '').trim();
+    const id = String(item.cardId || rawCard.id || (chainId ? `audit-${chainId}` : '')).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const findings = Array.isArray(item.findings)
+      ? item.findings
+      : (Array.isArray(item.auditOutcome?.findings) ? item.auditOutcome.findings : (Array.isArray(rawCard.findings) ? rawCard.findings : []));
+    const project = item.project || rawCard.project || '';
+    const projectLabel = item.projectLabel || rawCard.projectLabel || path.basename(project) || project || '未命名项目';
+    cards.push({
+      id,
+      chainId: chainId || id.replace(/^audit-/, ''),
+      state: 'open',
+      project,
+      projectLabel,
+      title: rawCard.title || `源码优化体检发现 ${findings.length} 项高价值优化（${projectLabel}）`,
+      text: item.rawCardText || rawCard.text || '',
+      options: Array.isArray(rawCard.options) && rawCard.options.length
+        ? rawCard.options
+        : ['批准并自动建 DAG 执行', '暂不改动（仅归档体检报告）'],
+      createdAt: rawCard.createdAt ?? item.createdAt ?? item.reportedAt ?? '',
+    });
   }
-  return false;
+  return cards;
 }
 
-export function buildSourceAuditDagPlan(chain, outcome) {
+function filesOverlap(a = [], b = []) {
+  return a.some(left => b.some(right => writeScopeOverlap(left, right)));
+}
+
+export function buildSourceAuditDagPlan(chain, outcome, { designBaseline = null } = {}) {
   const suffix = String(chain?.id || 'audit').replace(/^opt-/, '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12) || 'plan';
   const planId = `source-audit-${suffix}`;
   const projectLabel = path.basename(chain?.project || '') || 'project';
-  const findings = Array.isArray(outcome?.findings) && outcome.findings.length
+  const rawFindings = Array.isArray(outcome?.findings) && outcome.findings.length
     ? outcome.findings
-    : [{ title: '源码优化落地', benefit: '按体检报告落实高价值改进', risk: '低', files: ['src/'] }];
+    : [{ title: '源码优化落地', benefit: '按体检报告落实高价值改进', risk: '低', files: ['src'] }];
+  let entries = rawFindings.map(item => {
+    const files = normalizeAuditFiles(item?.files);
+    return {
+      title: String(item?.title || '源码优化落地'),
+      benefit: String(item?.benefit || '提升效率/降本'),
+      risk: String(item?.risk || '低'),
+      files,
+      isUi: files.some(isSourceAuditUiFile),
+    };
+  });
+
+  const surfaceIds = Array.isArray(designBaseline?.surfaceIds) ? designBaseline.surfaceIds.filter(Boolean) : [];
+  const hasValidDesign = Boolean(designBaseline?.manifestPath && designBaseline?.approvalPath && surfaceIds.length > 0);
+  const uiIndices = entries.map((e, idx) => (e.isUi ? idx : -1)).filter(idx => idx >= 0);
+
+  // assertDesignCoverage 要求批准 manifest 的全部 surface 必须且只能归属唯一一个 UI 节点（且每节点 surfaceIds 非空）。
+  // 当 UI 候选节点数超过 surface 总数时，将超出的 UI 候选合并到最后一个 UI 槽位，避免空 surfaceIds 或重复归属。
+  if (hasValidDesign && uiIndices.length > surfaceIds.length) {
+    const keepUi = uiIndices.slice(0, surfaceIds.length);
+    const mergeIntoIdx = keepUi.at(-1);
+    const overflowSet = new Set(uiIndices.slice(surfaceIds.length));
+    const target = { ...entries[mergeIntoIdx], files: [...entries[mergeIntoIdx].files] };
+    const mergedTitles = [target.title];
+    const mergedBenefits = [target.benefit];
+    for (const idx of overflowSet) {
+      const extra = entries[idx];
+      mergedTitles.push(extra.title);
+      mergedBenefits.push(extra.benefit);
+      for (const f of extra.files) if (!target.files.includes(f)) target.files.push(f);
+    }
+    target.title = mergedTitles.join('；');
+    target.benefit = mergedBenefits.join('；');
+    entries = entries
+      .map((entry, idx) => (idx === mergeIntoIdx ? target : (overflowSet.has(idx) ? null : entry)))
+      .filter(Boolean);
+  }
+
+  const finalUiIndices = entries.map((e, idx) => (e.isUi ? idx : -1)).filter(idx => idx >= 0);
+  const assignedSurfaces = new Map();
+  if (hasValidDesign && finalUiIndices.length > 0) {
+    finalUiIndices.forEach((entryIdx, pos) => {
+      const slice = pos === finalUiIndices.length - 1
+        ? surfaceIds.slice(pos)
+        : [surfaceIds[pos]];
+      assignedSurfaces.set(entryIdx, slice);
+    });
+  }
+
   const nodes = [];
-  for (let i = 0; i < findings.length; i++) {
-    const item = findings[i];
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
     const id = `audit-opt-${i + 1}`;
-    const files = Array.isArray(item.files) && item.files.length ? [...item.files] : ['src/'];
+    const files = item.files;
     const dependsOn = [];
     for (const prev of nodes) {
       if (filesOverlap(files, prev.contract.files)) dependsOn.push(prev.id);
     }
+    const nodeSurfaceIds = assignedSurfaces.get(i);
     nodes.push({
       id,
       title: redactOptText(item.title, 120),
       depends_on: dependsOn,
       contract: {
         input: `后台源码优化体检（${chain?.id || planId}）已确认存活项：${redactOptText(item.title, 200)}`,
-        output: `按最小完备改动实现「${redactOptText(item.title, 200)}」，预期收益：${redactOptText(item.benefit || '提升效率/降本', 200)}`,
-        error_behavior: `严守既有行为边界与只读/安全约束（风险：${redactOptText(item.risk || '低', 120)}），异常时安全回退且不破坏既有测试。`,
+        output: `按最小完备改动实现「${redactOptText(item.title, 200)}」，预期收益：${redactOptText(item.benefit, 200)}`,
+        error_behavior: `严守既有行为边界与只读/安全约束（风险：${redactOptText(item.risk, 120)}），异常时安全回退且不破坏既有测试。`,
         acceptance_example: '先补回归/基准测试确认预期，再完成最小实现并运行 npm test 通过。',
         files,
+        ...(nodeSurfaceIds ? { design: { surfaceIds: nodeSurfaceIds } } : {}),
       },
     });
   }
@@ -546,9 +672,12 @@ export function buildSourceAuditDagPlan(chain, outcome) {
   }
   return {
     plan_id: planId,
-    title: `源码优化体检落地（${projectLabel} · ${findings.length} 项）`,
+    title: `源码优化体检落地（${projectLabel} · ${rawFindings.length} 项）`,
     source: 'source-audit',
     auditChainId: chain?.id || null,
+    ...(hasValidDesign && finalUiIndices.length > 0
+      ? { design: { manifestPath: designBaseline.manifestPath, approvalPath: designBaseline.approvalPath } }
+      : {}),
     nodes,
   };
 }
@@ -556,6 +685,17 @@ export function buildSourceAuditDagPlan(chain, outcome) {
 export function summarizeOptChainProgress(chain) {
   if (!chain || typeof chain !== 'object') return null;
   const mode = chain.mode || chain.request?.mode || 'source-audit';
+  const rawCard = chain.approvalCard || null;
+  const approvalReason = chain.approvalReason ? redactOptText(chain.approvalReason, 400) : null;
+  const card = rawCard
+    ? {
+        ...rawCard,
+        id: String(chain.cardId || rawCard.id || `audit-${chain.id}`),
+        ...(chain.approvalState === 'pending' && approvalReason
+          ? { text: redactOptText(`${rawCard.text}\n\n【建 DAG 状态】${approvalReason}`, 2900) }
+          : {}),
+      }
+    : null;
   return {
     id: chain.id,
     mode,
@@ -575,14 +715,19 @@ export function summarizeOptChainProgress(chain) {
     reportedAt: chain.reportedAt || null,
     archivedSilent: Boolean(chain.archivedSilent),
     approvalState: chain.approvalState || null,
+    approvalPending: Boolean(chain.approvalPending),
+    approvalReason,
+    approvalError: chain.approvalError ? redactOptText(chain.approvalError, 400) : null,
+    idempotencyKey: chain.approvalIdempotencyKey || (chain.candidatePlan?.plan_id ? `${chain.id}:${chain.candidatePlan.plan_id}` : null),
     dagRunId: chain.dagRunId || null,
-    cardId: chain.cardId || null,
+    cardId: chain.cardId || rawCard?.id || null,
     planId: chain.candidatePlan?.plan_id || null,
     approvedAt: chain.approvedAt || null,
     dismissedAt: chain.dismissedAt || null,
     findings: chain.auditOutcome?.findings || [],
     rejectedCount: chain.auditOutcome?.rejectedCount || 0,
-    card: chain.approvalCard || null,
+    rawCardText: rawCard?.text || null,
+    card,
     error: chain.error ? redactOptText(chain.error, 400) : null,
     steps: buildOptStageSteps(chain),
   };

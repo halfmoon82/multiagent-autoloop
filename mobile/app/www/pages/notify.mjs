@@ -212,8 +212,29 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   };
   void preference.get().then(value => { enabled = value !== false; render(); }).catch(() => {});
 
-  // 最近一次成功读取的会话列表：core 页只推开放卡集合，桌面角标需要叠加有未决权限的会话。
+  // 最近一次成功读取的会话列表与源码体检列表：桌面角标统一由开放待办（含源码体检确认卡）+ 未决权限会话同源计算。
   let badgeSessions = null;
+  let badgeSourceAudits = null;
+
+  const mergeOpenTodoCards = (cards, sourceAudits) => {
+    const hidden = hooks.todos?.hiddenIds?.() instanceof Set ? hooks.todos.hiddenIds() : new Set();
+    const base = Array.isArray(cards)
+      ? cards.filter(card => !hidden.has(str(card?.id ?? card?.cardId).trim()))
+      : [];
+    const seen = new Set(base.map(card => str(card?.id ?? card?.cardId).trim()).filter(Boolean));
+    const pending = Array.isArray(sourceAudits?.pendingCards) ? sourceAudits.pendingCards : [];
+    const extra = [];
+    for (const item of pending) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.approvalState && item.approvalState !== 'pending') continue;
+      const chainId = str(item.id || item.card?.chainId).trim();
+      const id = str(item.cardId || item.card?.id || (chainId ? `audit-${chainId}` : '')).trim();
+      if (!id || seen.has(id) || hidden.has(id) || (chainId && hidden.has(chainId))) continue;
+      seen.add(id);
+      extra.push({ id, state: 'open' });
+    }
+    return [...base, ...extra];
+  };
 
   // 解锁且安全连上才把直复上下文（设备令牌+基址）下发原生；断线/未解锁保持现状（上下文保留，直复仍可用），
   // 授权失效（401/重绑）无条件清除。推送过滤在控制台侧按偏好执行，这里只管直复回写所需的凭据下发。
@@ -288,7 +309,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
 
   // 刷新 App 内状态和角标；通知由推送链展示，避免重复提醒。
   let lastRefresh = -Infinity;
-  const refreshState = async ({ force = false } = {}) => {
+  const refreshState = async ({ force = false, sourceAudits: providedAudits } = {}) => {
     if (typeof ctx.client?.api !== 'function') return;
     if (!force && now() - lastRefresh < REFRESH_MIN_MS) return;
     // 未解锁或授权已失效时不再发请求，避免对已撤销的设备再打一次 401。
@@ -300,9 +321,22 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
       const state = await ctx.client.api('state');
       let sessions = null;
       try { const list = await ctx.client.api('sessions'); sessions = Array.isArray(list) ? list : (Array.isArray(list?.sessions) ? list.sessions : null); } catch (error) { if (error?.status === 401) throw error; }
+      if (providedAudits && typeof providedAudits === 'object') {
+        badgeSourceAudits = providedAudits;
+      } else {
+        let fetchedAudits = null;
+        try {
+          const data = await ctx.client.api('source-audits');
+          if (data && Array.isArray(data.pendingCards)) fetchedAudits = data;
+        } catch (error) {
+          if (error?.status === 401) throw error;
+        }
+        badgeSourceAudits = fetchedAudits || hooks.todos?.sourceAudits?.() || badgeSourceAudits;
+      }
       if (Array.isArray(sessions)) { badgeSessions = sessions; try { renderDesignConfirm(sessions); } catch { /* 确认卡渲染失败不影响通知 */ } }
-      controller.setBadge(F.badgeCount(state?.cards, sessions));
-      try { clearHandled(state?.cards, sessions, { force }); clearActiveSession({ force: true }); } catch { /* 撤销失败不影响主流程 */ }
+      const mergedCards = Array.isArray(state?.cards) ? mergeOpenTodoCards(state.cards, badgeSourceAudits) : state?.cards;
+      controller.setBadge(F.badgeCount(mergedCards, sessions));
+      try { clearHandled(mergedCards, sessions, { force }); clearActiveSession({ force: true }); } catch { /* 撤销失败不影响主流程 */ }
     } catch (error) {
       if (error?.status === 401) controller.handleUnauthorized();
     }
@@ -512,6 +546,14 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     let cards = null;
     try { cards = await apiList('state', 'cards'); } catch { cards = null; }
     if (cards === null) { try { const state = typeof ctx.client?.api === 'function' ? await ctx.client.api('state') : null; cards = Array.isArray(state?.cards) ? state.cards : null; } catch { cards = null; } }
+    if (cards) {
+      let audits = hooks.todos?.sourceAudits?.() || badgeSourceAudits;
+      try {
+        const data = typeof ctx.client?.api === 'function' ? await ctx.client.api('source-audits') : null;
+        if (data && Array.isArray(data.pendingCards)) audits = data;
+      } catch { /* 维持已有快照 */ }
+      cards = mergeOpenTodoCards(cards, audits);
+    }
     if (cards && !cards.some(card => str(card?.id ?? card?.cardId) === id && (card?.state ?? 'open') === 'open')) { showHint(); return; }
     for (let i = 0; i < LOCATE_TRIES; i++) {
       const el = findCardEl(id);

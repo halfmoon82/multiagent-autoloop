@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { execFileSync } from 'node:child_process';
 import { RestartError, consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
 import { createReadStream } from 'node:fs';
 import { classifySessionRequest } from './session-classify.mjs';
@@ -49,9 +50,12 @@ import { handleMobileWrite, redeemPreviewTicket, sendPreviewHtml } from './mobil
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { createWhisperTranscriber, audioExtension, parseMultipartAudio, WhisperError, MAX_AUDIO_BYTES } from './whisper-transcribe.mjs';
 import { createSessionPluginService, SessionPluginError } from './session-plugins.mjs';
+import { loadDesignBaseline } from './design-baseline.mjs';
 import {
+  buildSourceAuditDagPlan,
   evaluateDesignChallengeReadiness,
   extractSpokenAuditDirections,
+  isSourceAuditUiNode,
   isSpokenSourceAuditTrigger,
   normalizeAuditDirections,
   optStageAgentId,
@@ -515,17 +519,36 @@ function checkMobilePostHeaders(req) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '操作内容必须是 JSON');
 }
 
+async function publishSourceAuditCard(config, card, chainOrId) {
+  const chainId = typeof chainOrId === 'string'
+    ? chainOrId.trim()
+    : String(chainOrId?.id || card?.chainId || '').trim();
+  if (!chainId) throw new RequestError(400, '缺少源码体检编排标识');
+  const chain = (typeof chainOrId === 'object' && chainOrId?.id === chainId ? chainOrId : null)
+    || listOptChainsOf(config).find(item => item?.id === chainId);
+  if (!chain || chain.mode !== 'source-audit' || chain.status !== 'done' || !chain.auditOutcome?.hasHighValue) {
+    throw new RequestError(404, '未找到待发卡的高价值源码体检记录');
+  }
+  const id = String(chain.cardId || card?.id || `audit-${chainId}`).trim();
+  if (config._notifier?.seeded) {
+    try { await config._notifier.poll(); } catch { /* 通知即时触发失败由轮询兜底，不阻断发卡 */ }
+  }
+  return { ok: true, id };
+}
+
 function getOptChainSweeper(config) {
   if (config.optChainSweeper) return config.optChainSweeper;
   if (!config.root) return null;
   if (!config._optChainSweeper) {
     config._optChainSweeper = createOptChainSweeper({
       root: config.root,
+      ...(config.optEnvironment ? { readEnvironment: () => readFastOptEnvironment(config) } : {}),
       postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
       readEvent: event => hubRequest(config, `/v1/events/${event}`, { auth: 'source' }),
       wake: async (id, text) => {
         if (typeof config.schedulingSessions?.send === 'function') await config.schedulingSessions.send(id, text);
       },
+      postCard: (card, chain) => publishSourceAuditCard(config, card, chain),
     });
   }
   return config._optChainSweeper;
@@ -583,8 +606,29 @@ function listSourceAuditsPayload(config) {
   for (const chain of chains) {
     const view = summarizeOptChainProgress(chain);
     if (chain.status === 'active') active.push(view);
-    else if (chain.status === 'done' && chain.approvalState === 'pending' && chain.auditOutcome?.hasHighValue) pendingCards.push(view);
-    else history.push(view);
+    else if (chain.status === 'done' && chain.approvalState === 'pending' && chain.auditOutcome?.hasHighValue) {
+      if (chain.approvalPending && typeof config.dagService?.creationOf === 'function') {
+        const creation = config.dagService.creationOf(chain.project);
+        if (creation && (!view.planId || creation.planId === view.planId)) {
+          if (creation.stage === 'failed' && creation.error) {
+            const reason = redactOptText(`创建失败：${creation.error}`, 400);
+            view.approvalPending = false;
+            view.approvalError = redactOptText(creation.error, 400);
+            view.approvalReason = reason;
+            if (view.card && view.rawCardText) view.card = { ...view.card, text: redactOptText(`${view.rawCardText}\n\n【建 DAG 状态】${reason}`, 2900) };
+          } else if (creation.stage === 'created' && creation.runId) {
+            const reason = redactOptText(`后台 DAG 已创建完成（${creation.runId}），再次点「批准」即可确认收口（不会重复创建）。`, 400);
+            view.approvalReason = reason;
+            if (view.card && view.rawCardText) view.card = { ...view.card, text: redactOptText(`${view.rawCardText}\n\n【建 DAG 状态】${reason}`, 2900) };
+          } else if (!creation.finishedAt && creation.text) {
+            const reason = redactOptText(creation.text, 400);
+            view.approvalReason = reason;
+            if (view.card && view.rawCardText) view.card = { ...view.card, text: redactOptText(`${view.rawCardText}\n\n【建 DAG 状态】${reason}`, 2900) };
+          }
+        }
+      }
+      pendingCards.push(view);
+    } else history.push(view);
   }
   return { active, pendingCards, history };
 }
@@ -659,17 +703,124 @@ async function startSourceAuditAction(config, body, { source }) {
   return { audit: summarizeOptChainProgress(chain) };
 }
 
+function resolveProjectDesignBaseline(projectRoot, explicit = null) {
+  if (!projectRoot || !path.isAbsolute(projectRoot)) return null;
+  const candidates = [];
+  if (explicit && typeof explicit === 'object' && explicit.manifestPath && explicit.approvalPath) {
+    candidates.push({ manifestPath: String(explicit.manifestPath), approvalPath: String(explicit.approvalPath) });
+  }
+  const plansDir = path.join(projectRoot, 'docs', 'dag-plans');
+  if (existsSync(plansDir)) {
+    try {
+      for (const name of readdirSync(plansDir).filter(f => f.endsWith('.json')).sort().reverse()) {
+        try {
+          const data = JSON.parse(readFileSync(path.join(plansDir, name), 'utf8'));
+          if (data?.source === 'source-audit') continue;
+          if (data?.design?.manifestPath && data?.design?.approvalPath) {
+            candidates.push({ manifestPath: String(data.design.manifestPath), approvalPath: String(data.design.approvalPath) });
+          }
+        } catch { /* ignore unreadable plan */ }
+      }
+    } catch { /* ignore */ }
+  }
+  const designsDir = path.join(projectRoot, 'docs', 'design');
+  if (existsSync(designsDir)) {
+    try {
+      for (const entry of readdirSync(designsDir, { withFileTypes: true }).filter(d => d.isDirectory()).sort((a, b) => (b.name > a.name ? 1 : -1))) {
+        const manifestRel = `docs/design/${entry.name}/design-manifest.json`;
+        const approvalRel = `docs/design/${entry.name}/design-approval.json`;
+        if (existsSync(path.join(projectRoot, manifestRel)) && existsSync(path.join(projectRoot, approvalRel))) {
+          candidates.push({ manifestPath: manifestRel, approvalPath: approvalRel });
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  let hasHead = false;
+  try {
+    execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: projectRoot, stdio: 'ignore' });
+    hasHead = true;
+  } catch { hasHead = false; }
+
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const key = `${candidate.manifestPath}\0${candidate.approvalPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      const baseline = loadDesignBaseline({ projectRoot, manifestPath: candidate.manifestPath, approvalPath: candidate.approvalPath });
+      const manifest = baseline?.manifest;
+      if (!manifest?.fallbackVerifierPath || manifest.fallbackVerifierPath === manifest.verifierPath) continue;
+      const surfaceIds = Array.isArray(manifest.surfaces) ? manifest.surfaces.map(s => s?.id).filter(Boolean) : [];
+      if (!surfaceIds.length) continue;
+      if (hasHead) {
+        const committed = (baseline.readOnlyPaths || []).every(rel => {
+          try { execFileSync('git', ['cat-file', '-e', `HEAD:${rel}`], { cwd: projectRoot, stdio: 'ignore' }); return true; }
+          catch { return false; }
+        });
+        if (!committed) continue;
+      }
+      return { manifestPath: baseline.manifestPath, approvalPath: baseline.approvalPath, surfaceIds };
+    } catch { /* try next candidate */ }
+  }
+  return null;
+}
+
+function isChainOwnedPlanFile(planFile, chainId) {
+  if (!existsSync(planFile)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(planFile, 'utf8'));
+    return parsed?.source === 'source-audit' && (!chainId || parsed?.auditChainId === chainId);
+  } catch {
+    return false;
+  }
+}
+
 async function decideSourceAuditAction(config, chainId, body, { source }) {
   const action = String(body?.action || '').trim();
   if (!['approve', 'dismiss'].includes(action)) throw new RequestError(400, '操作必须是 approve 或 dismiss');
   const sweeper = getOptChainSweeper(config);
   if (!sweeper || typeof sweeper.approveSourceAudit !== 'function') throw new RequestError(503, '源码优化体检通道不可用');
+  const existingChain = listOptChainsOf(config).find(item => item?.id === String(chainId || ''));
+  const preliminaryPlan = action === 'approve' && typeof config.sourceAuditCreateDag !== 'function' && existingChain?.auditOutcome
+    ? buildSourceAuditDagPlan(existingChain, existingChain.auditOutcome)
+    : null;
+  const hasUiNodes = Boolean(preliminaryPlan?.nodes?.some(n => !n?.integration_review && n?.id !== 'integration-review' && isSourceAuditUiNode(n)));
+  const resolvedDesign = hasUiNodes && existingChain
+    ? resolveProjectDesignBaseline(existingChain.project, body?.design || existingChain?.design)
+    : null;
+  const overridePlan = preliminaryPlan
+    ? (resolvedDesign ? buildSourceAuditDagPlan(existingChain, existingChain.auditOutcome, { designBaseline: resolvedDesign }) : preliminaryPlan)
+    : undefined;
+
   const createDag = async (chain, plan) => {
     if (typeof config.sourceAuditCreateDag === 'function') return await config.sourceAuditCreateDag(chain, plan);
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
+    // 幂等键核对：若前一次 202 后台创建已完成并生成同项目同 plan_id 的根 run，直接复用，不重复建 DAG。
+    const createdJob = typeof config.dagService.creationOf === 'function' ? config.dagService.creationOf(chain.project) : null;
+    if (createdJob && createdJob.planId === plan.plan_id && createdJob.stage === 'created' && createdJob.runId) {
+      return { status: 200, runId: createdJob.runId, planId: plan.plan_id, reused: true };
+    }
+    const existingRuns = typeof config.dagService.list === 'function' ? config.dagService.list() : [];
+    const matchedRun = existingRuns.find(r => r && r.project === chain.project && r.planId === plan.plan_id);
+    if (matchedRun?.runId) {
+      return { status: 200, runId: matchedRun.runId, planId: plan.plan_id, reused: true };
+    }
+
+    const uiNodes = (Array.isArray(plan?.nodes) ? plan.nodes : []).filter(n => !n?.integration_review && n?.id !== 'integration-review' && isSourceAuditUiNode(n));
+    if (uiNodes.length > 0 && !plan?.design) {
+      const uiFiles = [...new Set(uiNodes.flatMap(n => n?.contract?.files || []))];
+      throw new DagServiceError(
+        `本次源码优化涉及前端界面（UI）文件（${uiFiles.join('、')}），但目标项目缺少已提交并批准的设计基线（design-manifest.json 与 design-approval.json），已按 UI 设计门禁拒绝自动建 DAG；请先在设计会话确认设计基线后再批准，或选择暂不改动。`,
+        400,
+        { code: 'DESIGN_BASELINE_MISSING' },
+      );
+    }
+
     const planDir = path.join(chain.project, 'docs', 'dag-plans');
     const planFile = path.join(planDir, `${plan.plan_id}.json`);
-    const existed = existsSync(planFile);
+    if (existsSync(planFile) && !isChainOwnedPlanFile(planFile, chain.id)) {
+      throw new RequestError(409, `目标项目已存在非本轮体检的同名计划文件 ${plan.plan_id}.json，拒绝覆盖`);
+    }
     mkdirSync(planDir, { recursive: true });
     writeFileSync(planFile, `${JSON.stringify(plan, null, 2)}\n`);
     try {
@@ -683,21 +834,48 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
         confirmedActionIds: preview.allowedActions,
         selectedOptionalActions: [],
       }, chain.project);
+      if (created.status === 202) {
+        return { status: 202, pending: true, ...created.body };
+      }
       if (created.status >= 400) throw new RequestError(created.status, created.body?.error || '自动创建 DAG 失败');
-      return created.body;
+      return { status: created.status || 201, ...created.body };
     } catch (error) {
-      if (!existed) { try { unlinkSync(planFile); } catch { /* ignore cleanup failure */ } }
+      const inflight = typeof config.dagService.creationOf === 'function' ? config.dagService.creationOf(chain.project) : null;
+      const stillCreating = Boolean(inflight && inflight.planId === plan.plan_id && !inflight.finishedAt);
+      if (!stillCreating && isChainOwnedPlanFile(planFile, chain.id)) {
+        try { unlinkSync(planFile); } catch { /* ignore cleanup failure */ }
+      }
       throw error;
     }
   };
   let updated;
   try {
-    updated = await sweeper.approveSourceAudit(chainId, { approve: action === 'approve', by: '主人', source, createDag });
+    updated = await sweeper.approveSourceAudit(chainId, {
+      approve: action === 'approve',
+      by: '主人',
+      source,
+      createDag,
+      ...(overridePlan ? { plan: overridePlan } : {}),
+    });
   } catch (error) {
     if (error instanceof RequestError || error instanceof DagServiceError) throw error;
     throw new RequestError(400, error.message);
   }
+  if (action === 'dismiss' && updated?.project && updated?.candidatePlan?.plan_id) {
+    const planId = updated.candidatePlan.plan_id;
+    const planFile = path.join(updated.project, 'docs', 'dag-plans', `${planId}.json`);
+    const inflight = typeof config.dagService?.creationOf === 'function' ? config.dagService.creationOf(updated.project) : null;
+    const stillCreating = Boolean(inflight && inflight.planId === planId && !inflight.finishedAt);
+    const hasRun = typeof config.dagService?.list === 'function'
+      && config.dagService.list().some(r => r && r.project === updated.project && r.planId === planId);
+    if (!stillCreating && !hasRun && isChainOwnedPlanFile(planFile, updated.id)) {
+      try { unlinkSync(planFile); } catch { /* ignore cleanup failure */ }
+    }
+  }
+  const isPending202 = action === 'approve' && updated.approvalState === 'pending' && Boolean(updated.approvalPending);
   return {
+    httpStatus: isPending202 ? 202 : 200,
+    ...(isPending202 ? { creating: true, pending: true, message: updated.approvalReason } : {}),
     audit: summarizeOptChainProgress(updated),
     dagRun: updated.dagRunId ? { runId: updated.dagRunId, planId: updated.candidatePlan?.plan_id || null } : null,
   };
@@ -737,8 +915,9 @@ async function mobileDecideSourceAudit(config, req, res, url, device) {
   let result;
   try { result = await decideSourceAuditAction(config, id, body, { source: 'app' }); }
   catch (error) { audit('failed'); throw error; }
-  audit('ok');
-  return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
+  const { httpStatus = 200, ...payload } = result;
+  audit(httpStatus === 202 ? 'pending' : 'ok');
+  return jsonResponse(res, httpStatus, { ...payload, sourceDeviceId: device?.id });
 }
 
 async function mobileDesignConfirm(config, req, res, url, device) {
@@ -1223,9 +1402,13 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
   // design-challenge-button 网页/Mac 点「启动设计挑战」：仅在系统判断为绿色就绪时启动只读挑战，绝不写代码或自动放行。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-challenge$/))) return jsonResponse(res, 201, await triggerDesignChallengeAction(config, decodeURIComponent(match[1]), { source: 'web' }));
-  // project-source-audit 总览发起后台源码优化体检与「待我处理」确认卡批准/归档。
+  // project-source-audit 总览发起后台源码优化体检与「待我处理」确认卡发布/批准/归档。
   if (req.method === 'POST' && url.pathname === '/api/source-audits') return jsonResponse(res, 201, await startSourceAuditAction(config, body, { source: 'overview-web' }));
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/source-audits\/([^/]+)\/decision$/))) return jsonResponse(res, 200, await decideSourceAuditAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/source-audits\/([^/]+)\/card$/))) return jsonResponse(res, 200, await publishSourceAuditCard(config, body?.card, decodeURIComponent(match[1])));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/source-audits\/([^/]+)\/decision$/))) {
+    const { httpStatus = 200, ...payload } = await decideSourceAuditAction(config, decodeURIComponent(match[1]), body, { source: 'web' });
+    return jsonResponse(res, httpStatus, payload);
+  }
   // design:decision-pick-option 网页点决策卡：记录所选并回写设计会话，选后不可再改。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: 'web', other: body.other === true }));
   // design:upgrade-open-design / design:upgrade-stay 网页点「建议改开设计会话」卡：choice = design | stay，来源记 web。
@@ -1448,8 +1631,11 @@ export function createConsoleServer(config, schedulingSessions) {
   server.restoreSchedulingSessions = () => schedulingSessions.restoreFromHub().catch(error => {
     console.error(`[console] 恢复 Hub 调度会话失败：${error.message}`);
   });
-  // 会话新回复通知的事件源：启动脚本手里只有原始 config，会话管理器只在这里装配，故由 server 暴露只读列表。
+  // 会话新回复与后台源码体检确认卡的事件源：启动脚本手里只有原始 config，故由 server 暴露只读列表与通知器绑定。
   server.listSessions = () => schedulingSessions.list();
+  server.listSourceAudits = () => listSourceAuditsPayload(config);
+  server.attachNotifier = notifier => { config._notifier = notifier; };
+  server.sweepOptChains = () => getOptChainSweeper(config)?.sweep();
   // 推送分发器：华为凭据未配置则 enabled=false（整体停用，轮询通知不受影响）；设备×偏好取自同一设备台账。
   // 推送投递结果与通知轮询共享同一份 logs/notifications.jsonl（#520），控制台日志仍同步输出一行。
   const notifyLog = config.root ? createNotificationLog(config.root) : () => {};

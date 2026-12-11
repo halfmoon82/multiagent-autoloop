@@ -11,6 +11,8 @@ import {
 } from '../mobile/src/features/notifications/index.mjs';
 import { createSyncState, reconcile, processedCardKeys, syncPrompt } from '../mobile/src/features/device-sync/index.mjs';
 import { createNotificationLog } from './notification-log.mjs';
+import { sourceAuditTodoCards } from './opt-chain.mjs';
+import { readOptChainState } from './opt-chain-sweep.mjs';
 
 const MAX_RECENT_EVENTS = 100;
 
@@ -78,6 +80,8 @@ export function macosNotify(descriptor = {}, { platform = process.platform, spaw
 export function createConsoleNotifier({ config, server, ...options } = {}) {
   const fetchSessions = options.fetchSessions
     || (typeof server?.listSessions === 'function' ? () => server.listSessions() : undefined);
+  const fetchSourceAudits = options.fetchSourceAudits
+    || (typeof server?.listSourceAudits === 'function' ? () => server.listSourceAudits() : undefined);
   // 推送装配：事件通知除原通道（macOS 桌面/测试桩）外，fire-and-forget 走华为推送分发。
   // server 未装分发器或凭据未配置（enabled=false）时行为与接线前完全一致。
   const notify = withPush(options.notify || macosNotify, server?.pushDispatcher);
@@ -86,7 +90,9 @@ export function createConsoleNotifier({ config, server, ...options } = {}) {
     || (config?.root ? createNodeEventSource({ directory: path.join(config.root, 'dag-runs') }) : undefined);
   // 内存告警（PRD 8.2）：读 mem-monitor 状态文件，配置缺省关闭（关闭时不产生任何通知）。
   const fetchAlerts = options.fetchAlerts || (config?.root ? createMemAlertSource({ root: config.root }) : undefined);
-  return new CardNotifier({ config, ...options, notify, fetchSessions, fetchNodeEvents, fetchAlerts });
+  const notifier = new CardNotifier({ config, ...options, notify, fetchSessions, fetchNodeEvents, fetchAlerts, fetchSourceAudits });
+  server?.attachNotifier?.(notifier);
+  return notifier;
 }
 
 // 单一通知事件分发：轮询「待我处理」开放卡片、「节点成功完成」回执与「会话新回复」，分别构建独立系统通知并去重。
@@ -95,7 +101,10 @@ export function createConsoleNotifier({ config, server, ...options } = {}) {
 // 普通失败、自动重试、调度自愈不通知：isNotifiableNodeEvent 只放行 done 回执；
 // 失败若形成待办，则只发该待办通知（卡片照常分发）。
 export class CardNotifier {
-  constructor({ config, intervalMs = 15000, notify = macosNotify, fetchState, setTimer = setInterval, clearTimer = clearInterval, routing, fetchNodeEvents, fetchSessions, fetchAlerts, setBadge, syncState = null, onSyncPrompt = null, onEvent = null, now = Date.now, log = undefined } = {}) {
+  #pollPromise = null;
+  #pollQueued = false;
+
+  constructor({ config, intervalMs = 15000, notify = macosNotify, fetchState, setTimer = setInterval, clearTimer = clearInterval, routing, fetchNodeEvents, fetchSessions, fetchAlerts, fetchSourceAudits, setBadge, syncState = null, onSyncPrompt = null, onEvent = null, now = Date.now, log = undefined } = {}) {
     // 路由装配复用本轮询周期；无数据目录（如纯通知测试）则不启用。
     this.config = config || null;
     this.now = now;
@@ -106,6 +115,9 @@ export class CardNotifier {
     this.notify = notify;
     this.fetchState = fetchState || (() => hubRequest(config, '/v1/state', { timeout: 5000 }));
     this.fetchNodeEvents = fetchNodeEvents || null;
+    this.fetchSourceAudits = typeof fetchSourceAudits === 'function'
+      ? fetchSourceAudits
+      : (config?.root ? () => readOptChainState(config.root) : null);
     // 本机告警来源（内存紧张/严重/恢复）：来源自己去重，返回的每条都是新告警；未注入则不启用。
     this.fetchAlerts = typeof fetchAlerts === 'function' ? fetchAlerts : null;
     // 会话新回复事件源（普通/设计/调度全类型）：缺省惰性读控制台会话管理器（server 装配后才存在），没有则不启用。
@@ -174,6 +186,14 @@ export class CardNotifier {
     if (!this.fetchSessions) return [];
     try { const list = await this.fetchSessions(); return Array.isArray(list) ? list : []; }
     catch { return []; }
+  }
+
+  async sourceAuditCards(state) {
+    if (this.fetchSourceAudits) {
+      try { return sourceAuditTodoCards(await this.fetchSourceAudits()); }
+      catch { return []; }
+    }
+    return state?.sourceAudits ? sourceAuditTodoCards(state.sourceAudits) : [];
   }
 
   markSessionSeen(session) {
@@ -258,6 +278,22 @@ export class CardNotifier {
   }
 
   async poll() {
+    if (this.#pollPromise) {
+      this.#pollQueued = true;
+      return this.#pollPromise;
+    }
+    this.#pollPromise = (async () => {
+      do {
+        this.#pollQueued = false;
+        await this.#pollOnce();
+      } while (this.#pollQueued);
+    })().finally(() => {
+      this.#pollPromise = null;
+    });
+    return this.#pollPromise;
+  }
+
+  async #pollOnce() {
     await this.sendAlerts();
     let state;
     try { state = await this.fetchState(); }
@@ -271,15 +307,20 @@ export class CardNotifier {
 
     // 多设备同步：已被任意设备处理的卡片从本地待办/角标视图移除；失败时沿用上次一致状态。
     await this.loadSharedState();
-    let open = (state?.cards || []).filter(card => card?.state === 'open');
+    let hubOpen = (state?.cards || []).filter(card => card?.state === 'open');
     const processed = processedCardKeys(this.sharedSyncState);
-    if (processed.size) open = open.filter(card => !processed.has(String(card?.id)));
+    if (processed.size) hubOpen = hubOpen.filter(card => !processed.has(String(card?.id)));
     if (this.routing) {
       try {
-        const delegated = new Set((await this.routing.routeOpenCards(open)).map(String));
-        open = open.filter(card => !delegated.has(String(card.id))); // 已自动退回调度的卡不再打扰人
+        const delegated = new Set((await this.routing.routeOpenCards(hubOpen)).map(String));
+        hubOpen = hubOpen.filter(card => !delegated.has(String(card.id))); // 已自动退回调度的卡不再打扰人
       } catch { /* 路由失败不隐藏卡片、不影响通知 */ }
     }
+    // 后台源码体检待批准确认卡只由主人拍板，不进调度退回路由；与 Hub 开放卡同源计入通知与角标。
+    const hubIds = new Set(hubOpen.map(card => String(card?.id)));
+    const auditOpen = (await this.sourceAuditCards(state))
+      .filter(card => !hubIds.has(String(card.id)) && !processed.has(String(card.id)));
+    const open = [...hubOpen, ...auditOpen];
     const events = await this.nodeCompletionEvents(state);
     const sessions = await this.sessionList();
 

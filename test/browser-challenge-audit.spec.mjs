@@ -292,6 +292,14 @@ try {
   await mobilePage.setViewportSize({ width: 390, height: 844 });
   await mobilePage.addInitScript(() => {
     let stored = null;
+    window.__nativeBadges = [];
+    window.AutoloopNotify = {
+      notify() {},
+      setBadge(count) { window.__nativeBadges.push(Number(count)); },
+      takeLaunchRoute() { return ''; },
+      clearNotifications() {},
+      pruneNotifications() {},
+    };
     window.AutoloopSecureStorage = {
       async get() { return stored; },
       async set(value) { stored = value; },
@@ -314,6 +322,21 @@ try {
   await mobilePage.waitForFunction(() => !document.querySelector('[data-action="start-source-audit"]')?.disabled);
   await mobilePage.locator('[data-action="start-source-audit"]').click();
   await mobilePage.locator('[data-core-section="projects"] .source-audit-card[data-audit-status="active"]').waitFor();
+
+  // 完成移动端发起的后台源码体检（产出高价值确认卡），验证 core.mjs 设置角标后不被 notify.mjs refresh 覆写回 0
+  await completeLatestChain([
+    '定位移动端列表重复渲染',
+    'OPT-VERDICT: CONVERGED\n存活 1 项',
+    'OPT-AUDIT-STATUS: FINDINGS\n```opt-audit-findings\n{"rejectedCount":0,"findings":[{"title":"差量更新列表节点","benefit":"减少重排","risk":"低","files":["src/list.mjs"]}]}\n```',
+  ]);
+  await mobilePage.locator('[data-tab="todos"]').click();
+  await mobilePage.locator('[data-source-audit-card]').waitFor();
+  // atomic-ok: 页面级触发 notify.refresh 并读取最终原生角标记录，不涉及会被重建的 locator 句柄
+  const finalMobileBadge = await mobilePage.evaluate(async () => {
+    await window.AutoloopHooks?.notify?.refresh?.({ force: true });
+    return window.__nativeBadges.at(-1);
+  });
+  assert.equal(finalMobileBadge, 1, `移动端待处理源码体检确认卡角标不应被 notify.mjs 覆写为 0，实得 ${finalMobileBadge}`);
 
   // 移动端设计会话并列按钮（绿就绪 + 确认计划 · 放行落盘）
   await mobilePage.locator('[data-tab="sessions"]').click();

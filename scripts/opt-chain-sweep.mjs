@@ -23,6 +23,16 @@ export function createRuntimeOptChain(config, { consoleUrl = config.port > 0 ? `
       const error = new Error(`原设计会话回传失败（${response.status}${detail ? `：${detail}` : ''}）`);
       if (response.status === 404 || response.status === 410 || (response.status === 409 && /已关闭|异常状态/.test(detail))) error.permanent = true;
       throw error;
+    },
+    postCard: async (card, chain) => {
+      const response = await fetch(`${localConsoleUrl(chain?.consoleUrl || base)}/api/source-audits/${encodeURIComponent(chain.id)}/card`, {
+        method: 'POST', headers: { 'x-console-request': '1', 'content-type': 'application/json' },
+        body: JSON.stringify({ card }), signal: AbortSignal.timeout(5000),
+      });
+      if (response.ok) return await response.json().catch(() => ({ id: card?.id || `audit-${chain.id}` }));
+      let detail = '';
+      try { detail = (await response.json())?.error || ''; } catch {}
+      throw new Error(`源码体检确认卡投递失败（${response.status}${detail ? `：${detail}` : ''}）`);
     }, ...dependencies });
   return { ...sweeper, register: input => sweeper.register({ ...input, consoleUrl: base }) };
 }

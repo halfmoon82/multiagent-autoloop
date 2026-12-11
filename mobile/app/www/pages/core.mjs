@@ -643,9 +643,22 @@ export function mount(ctx) {
   todosEl.appendChild(quickNotice);
   // 本机刚回答成功的卡：Hub 状态重读前也不再显示（失败不进此集合，卡与选项原样保留）。
   const answeredIds = new Set();
+  const decidedAuditIds = new Set();
   // 统一「卡已答」状态源（sessions 功能模块，2026-11-26 review P2-1）：
   // 在会话窗办结的卡，待办列表与角标同源收起；状态源变化时立即重渲染，不等切页或下拉刷新。
   let answeredSource = null;
+  const currentHiddenIds = () => {
+    const hidden = new Set([...answeredIds, ...decidedAuditIds]);
+    for (const id of answeredSource?.locallyAnsweredIds?.() || []) hidden.add(String(id));
+    return hidden;
+  };
+  if (ctx.hooks) {
+    ctx.hooks.todos = {
+      ...(ctx.hooks.todos && typeof ctx.hooks.todos === 'object' ? ctx.hooks.todos : {}),
+      hiddenIds: () => currentHiddenIds(),
+      sourceAudits: () => fullSnapshot?.sourceAudits || null,
+    };
+  }
   void loadCardWrite().then(model => {
     if (!model || typeof model.onLocallyAnsweredChange !== 'function') return;
     answeredSource = model;
@@ -972,32 +985,51 @@ export function mount(ctx) {
     if (auditCards.length) {
       if (page?.items?.empty) refs.todos.replaceChildren();
       for (const item of [...auditCards].reverse()) {
-        const box = node('div', { className: 'core-card source-audit-approval-card', attrs: { 'data-source-audit-card': item.id } }, [
+        const auditCardId = String(item.cardId || item.card?.id || `audit-${item.id}`);
+        const box = node('div', {
+          className: 'core-card source-audit-approval-card',
+          attrs: { 'data-source-audit-card': item.id, 'data-card-id': auditCardId },
+        }, [
           node('strong', { text: item.card?.title || `源码优化体检发现 ${(item.findings || []).length} 项高价值优化` }),
-          node('p', { className: 'core-card-text', text: item.card?.text || '' }),
+          node('p', { className: 'core-card-text', text: item.rawCardText || item.card?.text || '' }),
         ]);
         for (const finding of item.findings || []) {
           box.appendChild(node('p', { className: 'core-meta', text: `存活 · ${finding.title}（${finding.benefit || '—'}）` }));
         }
         const errNode = node('p', { className: 'status error', attrs: { hidden: '' } });
+        if (item.approvalReason) {
+          errNode.textContent = String(item.approvalReason);
+          errNode.hidden = false;
+        }
         const actions = node('div', { className: 'core-actions' });
         const approveBtn = node('button', { type: 'button', className: 'core-action primary', attrs: { 'data-source-audit-action': 'approve', 'data-audit-id': item.id }, text: '✓ 批准并自动建 DAG 执行' });
         const dismissBtn = node('button', { type: 'button', className: 'core-action', attrs: { 'data-source-audit-action': 'dismiss', 'data-audit-id': item.id }, text: '暂不改动（仅归档体检报告）' });
-        const decide = async (action, btn) => {
+        const decide = async action => {
           approveBtn.disabled = true; dismissBtn.disabled = true; errNode.hidden = true;
           try {
             const client = getAuditClient();
             if (!client) throw new Error('体检通道未就绪，请刷新后重试');
-            await client.decide(item.id, action);
+            const res = await client.decide(item.id, action);
+            const stillPending = res?.creating || res?.pending || res?.audit?.approvalState === 'pending';
+            if (!stillPending) {
+              decidedAuditIds.add(String(item.id));
+              decidedAuditIds.add(auditCardId);
+              renderCurrent();
+            }
             await reload();
+            if (stillPending) {
+              errNode.textContent = String(res?.message || res?.audit?.approvalReason || 'DAG 正在后台创建中，请稍后重试确认结果');
+              errNode.hidden = false;
+              approveBtn.disabled = false; dismissBtn.disabled = false;
+            }
           } catch (error) {
             errNode.textContent = String(error?.message || '提交失败');
             errNode.hidden = false;
             approveBtn.disabled = false; dismissBtn.disabled = false;
           }
         };
-        approveBtn.addEventListener('click', () => { void decide('approve', approveBtn); });
-        dismissBtn.addEventListener('click', () => { void decide('dismiss', dismissBtn); });
+        approveBtn.addEventListener('click', () => { void decide('approve'); });
+        dismissBtn.addEventListener('click', () => { void decide('dismiss'); });
         actions.append(approveBtn, dismissBtn);
         box.append(actions, errNode);
         refs.todos.prepend(box);
@@ -1043,18 +1075,39 @@ export function mount(ctx) {
     // 已确认离开 open 的卡移出隐藏集合，集合不无限增长。
     const openIds = new Set((fullSnapshot.state?.cards || []).filter(card => card?.state === 'open').map(card => String(card.id)));
     for (const id of answeredIds) if (!openIds.has(id)) answeredIds.delete(id);
+    const pendingAuditKeys = new Set((fullSnapshot.sourceAudits?.pendingCards || []).flatMap(item => [
+      String(item?.id || ''),
+      String(item?.cardId || item?.card?.id || `audit-${item?.id || ''}`),
+    ]));
+    for (const id of decidedAuditIds) if (!pendingAuditKeys.has(id)) decidedAuditIds.delete(id);
     const projectScope = activeFilter && !activeFilter.isAll ? String(activeFilter.selectedLabel || activeFilter.selectedId || '') : '';
     // 隐藏集合 = 本页刚答的卡 ∪ 统一状态源里所有本机已办结的卡（含会话窗答的），角标计数同源。
-    const hiddenIds = new Set(answeredIds);
-    for (const id of answeredSource?.locallyAnsweredIds?.() || []) hiddenIds.add(String(id));
+    const hiddenIds = currentHiddenIds();
     const snapshot = filteredSnapshot();
     const pages = coreModel.buildPages(snapshot, { hiddenIds, projectScope });
+    if (Array.isArray(pages.todos?.sourceAuditCards) && decidedAuditIds.size) {
+      pages.todos.sourceAuditCards = pages.todos.sourceAuditCards.filter(item => {
+        const cardId = String(item?.cardId || item?.card?.id || `audit-${item?.id || ''}`);
+        return !decidedAuditIds.has(String(item?.id || '')) && !decidedAuditIds.has(cardId);
+      });
+    }
     renderOverview(pages.overview, snapshot);
     renderRules(pages.rules);
     renderRuns(pages.runs);
     renderTodos(pages.todos);
     renderAuthorize(pages.authorize);
-    const open = (pages.todos?.items?.items || []).filter(item => item.state === 'open').length + (pages.todos?.sourceAuditCards?.length || 0);
+    // 桌面与待办角标统一由全量未隐藏开放卡 + 待确认源码体检卡同源计算，不被筛选或 notify.refresh 覆写。
+    const globalHubOpen = (fullSnapshot.state?.cards || [])
+      .filter(card => card?.state === 'open' && !hiddenIds.has(String(card?.id)))
+      .length;
+    const globalAuditOpen = (fullSnapshot.sourceAudits?.pendingCards || [])
+      .filter(item => {
+        if (!item || (item.approvalState && item.approvalState !== 'pending')) return false;
+        const cardId = String(item.cardId || item.card?.id || `audit-${item.id}`);
+        return !hiddenIds.has(String(item.id)) && !hiddenIds.has(cardId);
+      })
+      .length;
+    const open = globalHubOpen + globalAuditOpen;
     // 通知钩子把开放待办与最近未决权限会话合并后调用原生 setBadge，统一走 badgeCount 口径。
     ctx.hooks?.notify?.setBadge?.(open);
     // 待办 Tab 角标（issue #452）：与通知角标同一个 open 计数（badgeCount(open) 口径），不建第二套计数。
@@ -1100,8 +1153,8 @@ export function mount(ctx) {
         archive, projectUsage, sourceAudits,
       };
       renderCurrent();
-      // 数据加载完成（含答卡后的 reload）后强制校准一次桌面角标，避免首轮连接竞态被节流跳过。
-      void ctx.hooks?.notify?.refresh?.({ force: true });
+      // 数据加载完成（含答卡后的 reload）后强制校准一次桌面角标，传入同源 sourceAudits 防止角标被覆写回 0。
+      void ctx.hooks?.notify?.refresh?.({ force: true, sourceAudits: fullSnapshot.sourceAudits });
       for (const banner of banners) banner.clear();
     } catch (error) {
       const message = `读取失败：${error?.message || error}（点「重试」再试）`;
