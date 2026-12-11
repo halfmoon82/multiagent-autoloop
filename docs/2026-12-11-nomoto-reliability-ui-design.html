@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NoMoTo 迭代五屏界面设计稿（全宽可收起会话布局 · 三端更新 · 终态报告 · 通知类型小标题 · GEO/SEO 落地页）</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f7f5;
+      --card: #ffffff;
+      --ink: #182922;
+      --muted: #4b5e56;
+      --line: #d2ddd6;
+      --brand: #174b39;
+      --brand-soft: #e6f0ec;
+      --warn: #8a5311;
+      --warn-bg: #fef6ea;
+      --ok: #136146;
+      --ok-bg: #e7f6ef;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.6 "Inter", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
+    header.top { position: sticky; top: 0; z-index: 10; background: rgba(244,247,245,.96); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); padding: .85rem 1.25rem; }
+    .wrap { max-width: 74rem; margin: 0 auto; }
+    .top-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; }
+    .title-group h1 { margin: 0; font-size: 1.12rem; }
+    .title-group p { margin: .15rem 0 0; font-size: .82rem; color: var(--muted); }
+    nav.tabs { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .7rem; }
+    nav.tabs a { text-decoration: none; padding: .36rem .72rem; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--ink); font-size: .82rem; font-weight: 600; }
+    nav.tabs a:hover, nav.tabs a.active { background: var(--brand); border-color: var(--brand); color: #fff; }
+    main { padding: 1.25rem; display: grid; gap: 1.5rem; }
+    section.screen { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1.25rem; box-shadow: 0 1px 3px rgba(24,41,34,.04); scroll-margin-top: 7.5rem; }
+    .screen-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; border-bottom: 1px solid var(--line); padding-bottom: .75rem; margin-bottom: 1rem; }
+    .screen-head h2 { margin: 0; font-size: 1.06rem; }
+    .tag { display: inline-block; padding: .14rem .52rem; border-radius: 999px; font-size: .76rem; font-weight: 650; background: var(--brand-soft); color: var(--brand); }
+    .tag.ok { background: var(--ok-bg); color: var(--ok); }
+    .tag.warn { background: var(--warn-bg); color: var(--warn); }
+    .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+    .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .9rem; }
+    .panel { border: 1px solid var(--line); border-radius: 10px; padding: .95rem; background: #fafcfb; }
+    .panel h3 { margin: 0 0 .55rem; font-size: .94rem; display: flex; align-items: center; justify-content: space-between; gap: .4rem; flex-wrap: wrap; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem; background: #edf2ef; padding: .1rem .35rem; border-radius: 4px; }
+    .btn { display: inline-block; padding: .38rem .78rem; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--ink); font-size: .82rem; font-weight: 600; cursor: pointer; text-decoration: none; }
+    .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+    .notify-list { display: grid; gap: .75rem; }
+    .notify-card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: .85rem 1rem; }
+    .notify-title { font-weight: 700; font-size: .94rem; display: flex; justify-content: space-between; color: var(--ink); gap: .5rem; }
+    .notify-prefix { margin-top: .28rem; font-size: .85rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: .15rem .25rem; align-items: center; }
+    .kind-pill { color: var(--brand); font-weight: 750; background: var(--brand-soft); border-radius: 4px; padding: 0 .25rem; }
+    .notify-body { margin-top: .38rem; color: var(--ink); font-size: .87rem; white-space: pre-line; }
+    .subtle { color: var(--muted); font-size: .82rem; }
+    .note-banner { background: var(--brand-soft); border: 1px solid var(--line); border-radius: 9px; padding: .65rem .9rem; font-size: .83rem; color: var(--ink); }
+    .skeleton-list { margin: .45rem 0 0; padding-left: 1.2rem; font-size: .83rem; color: var(--ink); }
+    .skeleton-list li + li { margin-top: .22rem; }
+    .mock-shell { border: 1px solid var(--line); border-radius: 10px; background: #eef3f0; overflow: hidden; margin-top: .55rem; }
+    .mock-topbar { background: #182922; color: #fff; padding: .42rem .75rem; font-size: .78rem; display: flex; justify-content: space-between; align-items: center; }
+    .mock-workspace { display: grid; gap: .55rem; padding: .6rem; min-height: 12.5rem; }
+    .mock-workspace.collapsed-left { grid-template-columns: 2.6rem minmax(0, 1.08fr) minmax(0, .92fr); }
+    .mock-workspace.expanded-left { grid-template-columns: 11.5rem minmax(0, 1fr) 2.6rem; }
+    .mock-rail { background: var(--card); border: 1px dashed var(--brand); border-radius: 8px; display: flex; flex-direction: column; align-items: center; justify-content: space-between; padding: .45rem .2rem; font-size: .74rem; color: var(--brand); font-weight: 700; text-align: center; }
+    .mock-box { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .6rem .7rem; font-size: .8rem; display: flex; flex-direction: column; justify-content: space-between; }
+    .mock-box-head { display: flex; align-items: center; justify-content: space-between; gap: .35rem; border-bottom: 1px solid var(--line); padding-bottom: .38rem; margin-bottom: .45rem; font-weight: 700; font-size: .8rem; }
+    .phone-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; margin-top: .55rem; }
+    .phone-frame { border: 2px solid #2b3d35; border-radius: 18px; background: var(--card); padding: .55rem; display: flex; flex-direction: column; gap: .45rem; min-height: 14rem; }
+    .phone-bar { display: flex; align-items: center; justify-content: space-between; gap: .3rem; border-bottom: 1px solid var(--line); padding-bottom: .35rem; font-size: .77rem; font-weight: 700; }
+    @media (max-width: 54rem) {
+      .grid2, .grid3, .phone-row, .mock-workspace.collapsed-left, .mock-workspace.expanded-left { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap">
+      <div class="top-row">
+        <div class="title-group">
+          <h1>NoMoTo 调度可靠性、全宽可收起工作台与双端发布迭代 · 五屏界面交互设计稿</h1>
+          <p>覆盖本次 PRD 全部涉及图形界面的改动（R6 费用统计保持既有界面与文字表述槽位完全不变，仅修底层抓数与汇总精度）</p>
+        </div>
+        <span class="tag">设计基线预览 · 2026-12-11</span>
+      </div>
+      <nav class="tabs" aria-label="设计面切换">
+        <a href="#s5-layout" class="active">⑤ 全宽铺满 + 左侧会话栏收起与手机端适配（R10 · 新增）</a>
+        <a href="#s1-update">① 三端软件更新与「交给会话处理」（R7）</a>
+        <a href="#s2-report">② DAG 终态报告与产物页交付（R5）</a>
+        <a href="#s3-notify">③ 新会话回复类型小标题（R9）</a>
+        <a href="#s4-landing">④ GEO/SEO 公开落地页与独立下载统计（R8）</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="note-banner">
+      <strong>界面不变声明（R6 · #862）：</strong>网页端与 App 端的费用统计<strong>不做任何界面重设计</strong>，完整保留现有「今日完成」「项目今日 / 累计」「本次运行」「已归档」与节点/轮次的既有文字表述，仅修复底层回执采集、跨页归集、共用轮次去重、取消已生用量入账与稳定项目根路径归属，使既有文字里的金额与 Token 抓准对齐。
+    </div>
+
+    <!-- 设计面 5（新增置顶审阅）：R10 全页面横向占满屏幕 + 左侧会话管理可收起 + 手机 App 端有面板插件左右滑动切换 -->
+    <section id="s5-layout" class="screen" data-surface-id="session-fullwidth-collapsible-layout">
+      <div class="screen-head">
+        <h2>⑤ 全页面横向占满屏幕 + 最左侧「会话管理（搜索会话）」自由收起 + 手机 App「有面板即左右滑动切换」（R10）</h2>
+        <span class="tag ok">网页与 Mac 全宽四态收起 · 手机端有带面板插件时开启「对话 ↔ 插件面板」左右横滑</span>
+      </div>
+      <div class="grid2">
+        <div class="panel">
+          <h3>网页端 &amp; Mac 桌面端（解除 1240px 留白上限 + 左栏像插件一样可收起）</h3>
+          <p class="subtle" style="margin:0">顶栏、导航栏与主内容区全部改为 <strong>100% 横向铺满屏幕</strong>（仅保留舒适内边距，彻底消除大屏两侧大片空边）；最左边「会话管理（搜索会话）」与最右边「插件面板」各自独立收起/展开并记住状态：</p>
+
+          <div class="mock-shell">
+            <div class="mock-topbar">
+              <span>NoMoTo 控制台（100% 全屏宽 · 无两侧空边）</span>
+              <span>总览 · 会话（当前） · 规则 · 管理后台</span>
+            </div>
+            <div class="mock-workspace collapsed-left">
+              <div class="mock-rail" title="点击展开左侧会话管理栏">
+                <span>⇥</span>
+                <span style="writing-mode:vertical-rl;letter-spacing:.12em">会话栏 · 3</span>
+                <span class="tag" style="padding:0 .3rem;font-size:.68rem">展开</span>
+              </div>
+              <div class="mock-box">
+                <div class="mock-box-head">
+                  <span>主对话区（左栏收起后大幅加宽）</span>
+                  <span class="tag ok">阅读与打字宽敞</span>
+                </div>
+                <p style="margin:0;font-size:.79rem;color:var(--muted)">展开右侧插件时，只需一键收起最左边「会话管理」，主对话与插件面板即可在整块大屏上形成<strong>双大屏并排</strong>，不再挤成窄条。</p>
+                <div style="margin-top:.5rem;background:#f4f7f5;border-radius:6px;padding:.35rem .5rem;font-size:.76rem">底部输入框与快捷操作栏完整舒展</div>
+              </div>
+              <div class="mock-box" style="border-color:var(--brand)">
+                <div class="mock-box-head">
+                  <span>🔌 已展开插件面板（宽屏浏览）</span>
+                  <span class="btn" style="padding:.12rem .45rem;font-size:.74rem">收起 ⇥</span>
+                </div>
+                <p style="margin:0;font-size:.79rem;color:var(--muted)">画板、媒体资产库或网页预览拥有近半屏横向空间，图文细节一眼看清。</p>
+                <div style="margin-top:.5rem;background:var(--brand-soft);color:var(--brand);border-radius:6px;padding:.35rem .5rem;font-size:.76rem">同屏对照对话与插件，无需频繁缩放</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="mock-shell" style="margin-top:.65rem">
+            <div class="mock-workspace expanded-left" style="min-height:8.5rem">
+              <div class="mock-box" style="border-color:var(--brand)">
+                <div class="mock-box-head">
+                  <span>会话管理</span>
+                  <span class="btn" style="padding:.12rem .45rem;font-size:.74rem">⇤ 收起</span>
+                </div>
+                <div style="background:#f4f7f5;border:1px solid var(--line);border-radius:5px;padding:.22rem .45rem;font-size:.75rem;color:var(--muted)">🔍 搜索会话…｜普通 / 调度 / 设计</div>
+                <div style="margin-top:.35rem;font-size:.75rem">• 调度可靠性设计（当前）<br>• 费用跨页抓数核查</div>
+              </div>
+              <div class="mock-box">
+                <div class="mock-box-head">
+                  <span>主对话区（右栏插件收起时占满右侧全宽）</span>
+                  <span class="tag">四种组合随心切</span>
+                </div>
+                <p style="margin:0;font-size:.78rem;color:var(--muted)">支持：① 左会话 + 右对话；② 左右全收起 = 100% 纯对话沉浸阅读；③ 左收起 = 对话 + 插件双大屏；④ 超宽屏三栏同开。</p>
+              </div>
+              <div class="mock-rail" title="点击展开右侧插件面板">
+                <span>⇤</span>
+                <span style="writing-mode:vertical-rl;letter-spacing:.12em">插件 · 1</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>手机 App 端（主人选定：一旦有带面板插件出现，会话页开启「对话 ↔ 插件面板」左右滑动切换）</h3>
+          <p class="subtle" style="margin:0">手机进会话后本来已收起会话列表并占满全屏宽；无带面板插件时保持纯粹单页不误滑；<strong>一旦存在已启用的带面板插件</strong>，自动激活左右横滑双页，并配顶部双页指示胶囊防画板沙箱吞手势：</p>
+
+          <div class="phone-row">
+            <div class="phone-frame">
+              <div class="phone-bar">
+                <span>← 调度可靠性设计</span>
+                <span style="display:flex;gap:.25rem">
+                  <span class="tag">产物 3</span>
+                  <span class="tag">🔌 1</span>
+                </span>
+              </div>
+              <div style="display:flex;justify-content:center;gap:.35rem;background:#eef3f0;border-radius:999px;padding:.18rem .35rem;font-size:.72rem;font-weight:700">
+                <span style="background:var(--brand);color:#fff;border-radius:999px;padding:.05rem .55rem">● 对话</span>
+                <span style="color:var(--muted);padding:.05rem .55rem">○ 🔌 画板面板 ← 左滑</span>
+              </div>
+              <div style="flex:1;background:#f4f7f5;border-radius:8px;padding:.5rem;font-size:.78rem">
+                <strong>第 1 页：全屏对话页（向左滑切到插件）</strong>
+                <p style="margin:.35rem 0 0;color:var(--muted)">手指在对话区向左一滑即顺滑推入插件面板（自动避开横向滚动代码块与宽表格，且不与底栏全局 Tab 手势冲突）。</p>
+              </div>
+              <div style="border:1px solid var(--line);border-radius:999px;padding:.28rem .6rem;font-size:.76rem;color:var(--muted);display:flex;justify-content:space-between">
+                <span>输入消息（软键盘弹出不挤扁）…</span><strong style="color:var(--brand)">发送</strong>
+              </div>
+            </div>
+
+            <div class="phone-frame" style="border-color:var(--brand)">
+              <div class="phone-bar">
+                <span>← 调度可靠性设计</span>
+                <span style="display:flex;gap:.25rem">
+                  <span class="tag">切换插件 ▾</span>
+                  <span class="tag ok">沙箱隔离</span>
+                </span>
+              </div>
+              <div style="display:flex;justify-content:center;gap:.35rem;background:#eef3f0;border-radius:999px;padding:.18rem .35rem;font-size:.72rem;font-weight:700">
+                <span style="color:var(--brand);padding:.05rem .55rem">右滑 → ○ 对话</span>
+                <span style="background:var(--brand);color:#fff;border-radius:999px;padding:.05rem .55rem">● 🔌 画板面板</span>
+              </div>
+              <div style="flex:1;background:var(--brand-soft);border:1px solid var(--line);border-radius:8px;padding:.55rem;font-size:.78rem;color:var(--ink)">
+                <strong>第 2 页：全屏插件面板页（防沙箱吞手势）</strong>
+                <p style="margin:.35rem 0 0;color:var(--muted)">面板占满整块手机屏幕；沙箱画板内部留给插件自由涂鸦拖拽，在<strong>顶部胶囊条右滑、点一下「对话」或按系统侧滑返回</strong>均可秒回聊天，输入草稿与插件状态不丢。</p>
+              </div>
+            </div>
+          </div>
+          <p class="subtle" style="margin:.55rem 0 0">
+            注：顶栏 <code>🔌</code> 按钮可随时启停插件或管理无面板工具型插件；当带面板插件全部停用后，自动恢复单页纯对话模式。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 设计面 1：R7 三端软件更新、国内 IP 默认 OSS 与保留后端「交给会话处理」入口 -->
+    <section id="s1-update" class="screen" data-surface-id="tri-client-update-panel">
+      <div class="screen-head">
+        <h2>① 三端「软件更新」双新地址、国内默认 OSS 与网页后端保留「交给会话处理」入口（R7）</h2>
+        <span class="tag ok">中国大陆公网 IP 默认走 OSS · 网页后端升级保留「交给会话处理」受控闭环</span>
+      </div>
+      <div class="grid3">
+        <div class="panel">
+          <h3>网页管理后台（后端服务更新） <span class="tag ok">保留「交给会话处理」</span></h3>
+          <p class="subtle">当前版本：控制台 <code>v2.0.0</code> → 发现正式版 <code>v2.1.0</code></p>
+          <p style="margin:.42rem 0"><strong>实际检查源：</strong><code>https://nomoto.socialmore.net/</code>（大陆公网 IP 默认 OSS，备用 <code>halfmoon82/nomoto</code>）</p>
+          <div style="background:#fff;border:1px solid var(--line);border-radius:6px;padding:.5rem .65rem;font-size:.8rem;margin:.5rem 0">
+            <strong>新增：</strong>三端国内默认 OSS 更新、新会话回复类型小标题、终态报告产物页直达。<br>
+            <strong>修复：</strong>Hub 后台续接自愈闭环与既有费用文案跨页抓数漏算。
+          </div>
+          <div style="display:flex;gap:.45rem;flex-wrap:wrap;margin:.55rem 0">
+            <span class="btn primary">交给会话处理</span>
+            <span class="btn">复制更新命令</span>
+            <span class="btn">查看发布说明</span>
+            <span class="btn">切至 GitHub 源</span>
+          </div>
+          <p class="subtle" style="margin:.35rem 0 0">
+            后端服务升级由服务端 Node 进程完成 ≤1.5s 自有双源探活（保持浏览器 <code>connect-src 'self'</code> 不放宽）：点击<strong>「交给会话处理」</strong>打开新建会话对话框，预选控制台项目与普通会话，预填<strong>无 <code>&amp;&amp;</code> 串链的分步核验命令</strong>（保持主工作区常驻 <code>main</code> 不切 detached HEAD，重启前二次征得同意；Hub 中台更新同保留该入口）。
+          </p>
+        </div>
+
+        <div class="panel">
+          <h3>Android App 管理后台 <span class="tag ok">国内直连 → 默认 OSS · 旧版协商兼容</span></h3>
+          <p class="subtle">当前 App 版本：<code>2.0.0</code> → 最新 <code>app-v2.1.0</code></p>
+          <p style="margin:.42rem 0"><strong>实际下载源：</strong><code>nomoto.socialmore.net</code>（由 Android 原生层做 ≤1.5s 探活与互备下载，绕开 WebView CSP/CORS 限制且 <code>URI.getHost()</code> 精确匹配）</p>
+          <p class="subtle">匹配产物：<code>nomoto-2026-12-11-v2.1.0.apk</code> + 同名 <code>.apk.sha256</code>（下载后强制校验 SHA-256 与同证书签名通过才拉起系统安装器）</p>
+          <div style="background:var(--ok-bg);color:var(--ok);border-radius:6px;padding:.45rem .6rem;font-size:.79rem;margin:.55rem 0">
+            ✓ 旧版双重保险：存量 <code>&lt;=2.0.0</code> 旧版 APK 请求时协商返回 <code>https://github.com/…</code> 杜绝 <code>UPDATE_BAD_URL</code>，同时将「查看 release」外跳链接指向 <code>nomoto.socialmore.net/#download</code> 兜底国内无 GitHub 直连场景。
+          </div>
+          <div style="display:flex;gap:.45rem;flex-wrap:wrap">
+            <span class="btn primary">从 OSS 下载并校验安装</span>
+            <span class="btn">改用 GitHub 源</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>macOS 桌面壳多控制台管理页 + 顶部菜单 <span class="tag warn">首选超时 → 已切备用源</span></h3>
+          <p class="subtle">入口位置：<code>desktop/src/shell.html</code>（<code>#view-bind-multi</code> 管理页 + 应用菜单「检查桌面端更新…」），由 Electron 主进程经 IPC 执行，独立于标签页所连控制台版本</p>
+          <p style="margin:.42rem 0"><strong>实际更新源：</strong><code>github.com/halfmoon82/nomoto</code>（首选源不可达，已自动回退备用源并校验一致）</p>
+          <p class="subtle">匹配产物：<code>NoMoTo-2.1.0-arm64.dmg</code> + <code>.dmg.sha256</code>（Apple Silicon，上限 ≤300MB）</p>
+          <div style="background:var(--warn-bg);color:var(--warn);border-radius:6px;padding:.45rem .6rem;font-size:.79rem;margin:.55rem 0">
+            提示：下载校验通过后挂载 DMG 拖入「应用程序」覆盖即可，已绑定的多台控制台钥匙串令牌自动保留。
+          </div>
+          <div style="display:flex;gap:.45rem;flex-wrap:wrap">
+            <span class="btn primary">下载并校验 DMG</span>
+            <span class="btn">重试 OSS 源</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 设计面 2：R5 终态汇报与产物页交付 -->
+    <section id="s2-report" class="screen" data-surface-id="dag-final-report-view">
+      <div class="screen-head">
+        <h2>② DAG 终态完整汇报与会话「产物」页交付视图（R5 · #864）</h2>
+        <span class="tag ok">后台闭环生成 · 通知直达 · 产物页一键预览与校验下载</span>
+      </div>
+      <div class="grid2">
+        <div class="panel">
+          <h3>项目调度会话 · 终态收口消息（断点幂等补投）</h3>
+          <div class="notify-card">
+            <div class="notify-title"><span>任务链已收口：2026-12-11-nomoto-scheduling-reliability</span><span class="tag ok">已完成</span></div>
+            <p class="subtle" style="margin:.3rem 0">根 Run：<code>dagrun-mxj102ab-9f31c4e2</code> · 耗时 42 分钟 · 5/5 节点验收通过（含 1 次后台无模型自愈、1 次原 DAG 整合返工）</p>
+            <p style="margin:.4rem 0;font-size:.85rem">完整终态报告与约定交付包已落入主工作区并同步至本会话「产物」页：</p>
+            <ul style="margin:.35rem 0;padding-left:1.2rem;font-size:.83rem">
+              <li>可预览报告：<code>docs/2026-12-11-dagrun-mxj102ab-report.md</code></li>
+              <li>安装包产物：<code>apk/nomoto-2026-12-11-v2.1.0.apk</code>（附 <code>.sha256</code> 校验匹配）</li>
+            </ul>
+            <span class="btn primary">在「产物」页打开完整报告</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>会话「产物」页 · 终态报告直接预览内容结构</h3>
+          <div style="background:#fff;border:1px solid var(--line);border-radius:8px;padding:.75rem .9rem;font-size:.82rem">
+            <strong># DAG 终态交付报告 · dagrun-mxj102ab-9f31c4e2</strong>
+            <p class="subtle" style="margin:.25rem 0">起止：2026-12-11 13:10 → 13:52（Asia/Shanghai）｜本次运行：官价估算 $0.94 · 48.2 万 Token</p>
+            <p style="margin:.35rem 0"><strong>1. 节点与 PR 验收：</strong>5 个节点全部 merged &amp; accepted（含 <code>integration-review</code> 精确 head 复审清零）。</p>
+            <p style="margin:.35rem 0"><strong>2. 调度自动动作留痕：</strong><br>
+              • <code>dispatch-guard</code> attempt 1 因槽位回收续接被拒（<code>ok:false</code>）→ 后台零模型核对无未交改动后改开新会话接续成功；<br>
+              • 工程提醒卡 #412/#413（同因绑定重试）→ <code>active</code> 路由自动合并退回调度并结案，0 次打扰用户。</p>
+            <p style="margin:.35rem 0"><strong>3. 未完成项与等待条件：</strong>无代码未完成项；真机覆盖安装与生产域名切换留待授权窗口执行。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 设计面 3：R9 新会话回复通知会话类型小标题 -->
+    <section id="s3-notify" class="screen" data-surface-id="session-reply-kind-badge">
+      <div class="screen-head">
+        <h2>③ 新会话回复通知标准格式 · 新增「普通 / 设计 / 调度」小标题（R9）</h2>
+        <span class="tag ok">一眼区分三类会话 · 手机推送与 Mac/网页副标题同步对齐</span>
+      </div>
+      <div class="grid2">
+        <div class="panel">
+          <h3>手机端推送通知（折叠首屏 + 大文本展开样式）</h3>
+          <div class="notify-list">
+            <article class="notify-card">
+              <div class="notify-title"><span>你有新会话回复</span><span class="subtle">刚刚</span></div>
+              <div class="notify-prefix"><span>【书房控制台】</span><span>【nomoto】</span><span class="kind-pill">【普通】</span></div>
+              <div class="notify-body">排查跨页费用漏算：已用假 Hub 复现第 2 页单节点 $0.20 高于首页总览 $0.02，不改界面结构即可在既有文案抓准。</div>
+            </article>
+            <article class="notify-card">
+              <div class="notify-title"><span>你有新会话回复</span><span class="subtle">1 分钟前</span></div>
+              <div class="notify-prefix"><span>【书房控制台】</span><span>【nomoto】</span><span class="kind-pill">【设计】</span></div>
+              <div class="notify-body">调度可靠性与双端发布迭代设计：PRD、四屏设计稿与完整版 GEO/SEO 落地页原型已落入产物页，请审阅确认。</div>
+            </article>
+            <article class="notify-card">
+              <div class="notify-title"><span>你有新会话回复</span><span class="subtle">3 分钟前</span></div>
+              <div class="notify-prefix"><span>【公司主力机】</span><span>【nomoto】</span><span class="kind-pill">【调度】</span></div>
+              <div class="notify-body">创建并推进调度可靠性 DAG：根运行已建立，首波并行节点已接单进入隔离 worktree 执行。</div>
+            </article>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Mac 桌面客户端原生通知 / 网页实时横幅对照</h3>
+          <div class="notify-card" style="margin-bottom:.75rem">
+            <div class="notify-title"><span>Autoloop 设计会话有新回复</span><span class="tag">Mac 菜单栏常驻横幅</span></div>
+            <div class="notify-prefix">副标题：<code>书房控制台 · nomoto · 【设计】</code></div>
+            <div class="notify-body">调度可靠性与双端发布迭代设计：四屏设计稿与完整版 GEO/SEO 公开落地页原型已就绪，点击直达对应控制台标签页并切到「设计会话」定位。</div>
+          </div>
+          <p class="subtle" style="margin:0">
+            契约说明：普通会话（<code>normal</code> → <code>【普通】</code>）、设计会话（<code>design</code> → <code>【设计】</code>）、调度会话（<code>scheduling</code> → <code>【调度】</code>）新回复通知均固定携带该小标题；保持凭据脱敏、4096B 华为字节预算安全截断（不拆坏汉字与 Emoji）及同会话覆盖更新。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 设计面 4：R8 GEO/SEO 公开落地页骨架与独立下载统计 -->
+    <section id="s4-landing" class="screen" data-surface-id="public-landing-summary">
+      <div class="screen-head">
+        <h2>④ <code>https://nomoto.socialmore.net/</code> GEO + SEO 十段式骨架、独立 IP 下载统计与打星（R8）</h2>
+        <span class="tag ok">完整可预览单页已落入产物页：docs/2026-12-11-nomoto-public-overview.html</span>
+      </div>
+      <div class="grid2">
+        <div class="panel">
+          <h3>从内部分享稿提炼脱敏的 GEO + SEO 十段式内容与结构化数据骨架</h3>
+          <ul class="skeleton-list">
+            <li><strong>技术 SEO / GEO 头部：</strong>实体化 <code>&lt;title&gt;</code>、<code>meta description</code>、<code>canonical</code>、OpenGraph + <strong>JSON-LD <code>@graph</code>（<code>SoftwareApplication</code> + 8 问 <code>FAQPage</code>）</strong>，无 JS 直出纯静态 HTML。</li>
+            <li><strong>① 标准实体定义 + 4 项量化事实卡：</strong>开篇一段话定清 NoMoTo 是什么、与「远程连接 vs 受控委托」的核心分野。</li>
+            <li><strong>② 两大痛点 + 三种协作范式对比表：</strong>单窗口手盯 vs 手机远程桌面（UU 远程/Paseo） vs NoMoTo 本地委托调度结构化对照表（大模型最高权重引用形态）。</li>
+            <li><strong>③ 四层职责架构：</strong>产品拍板人 ⇄ NoMoTo 控制面 ⇄ Agent Autoloop 中台（独立安装不捆绑）⇄ Codex / Claude / Antigravity / WorkBuddy 隔离执行者。</li>
+            <li><strong>④ 六大确定性工程机制（带精确阈值）：</strong>10/30/60 分钟无模型巡检 + 满 3 次换打法 + 30 分钟频限冷却回切；代码级权限矩阵防越权；5 路隔离 worktree + 占座审阅精确到 SHA + 整合总审；light/standard/heavy 三档选模与诚实账单；多源实证探查与三类会话（含隔离 MCP 面板）；最小 6 类人工门禁 + <code>fix-ledger</code> 沉淀台账。</li>
+            <li><strong>⑤–⑩ 多端自举实证、三条可带走治理实践、两阶段部署与诚实边界（如暂不支持原生 iOS、合并≠上线）、3 分钟 Agent 自助安装、8 条 FAQ、正式版校验下载与打星。</strong></li>
+          </ul>
+        </div>
+
+        <div class="panel">
+          <h3>OSS 独立下载统计区双状态对照（按出口 IP 全站去重）</h3>
+          <div class="notify-card" style="margin-bottom:.7rem">
+            <strong>状态 A：OSS/CDN 下载日志已接入态</strong>
+            <div style="background:var(--brand-soft);border:1px solid var(--line);border-radius:8px;padding:.55rem .75rem;font-size:.83rem;margin-top:.4rem">
+              <strong>累计已有 1,284 个独立 IP 下载正式发行包</strong><br>
+              <span class="subtle">覆盖期：2026-12-11 至 2026-12-25 · 最近更新：2026-12-25 12:00（UTC+8）· 仅计成功下载控制台归档/APK/DMG 的请求，同 IP 跨版本/跨平台/分段重试全站只计 1 次。</span>
+            </div>
+          </div>
+          <div class="notify-card">
+            <strong>状态 B：统计尚未接入 / 日志延迟态（如实标注，绝不编造数字）</strong>
+            <div style="background:#fff;border:1px solid var(--line);border-radius:8px;padding:.55rem .75rem;font-size:.83rem;margin-top:.4rem">
+              <strong>OSS 独立下载统计（按出口 IP 全站去重）：暂未接入</strong><br>
+              <span class="subtle">正式域名与 CDN 日志管线启用后展示累计独立下载 IP 数与覆盖时间；首版不植入客户端后台使用遥测。页面头部与下载区提供显著 <strong>「★ 在 GitHub 打星」</strong> 按钮。</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
