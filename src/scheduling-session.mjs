@@ -1257,15 +1257,16 @@ export class SchedulingSessionManager {
   }
 
   // §6.3 send：向同一 subject 发新事件；重复 id 幂等；失败保留输入，不回退 ACP。
-  async #sendToHub(record, raw, { interrupt, maxPrompt = 4000 }) {
+  async #sendToHub(record, raw, { interrupt, maxPrompt = 4000, passphraseInput }) {
+    const rawPassphrase = passphraseInput === undefined ? raw : String(passphraseInput ?? '').trim();
     if (interrupt) {
       // session-steer：带文本打断在 cancelRun 成功后以 turn+1 把文本 postTurn 出去；
       // 空文本保持网页版纯停止语义（只取消 run，不 post 新事件）。
-      const steerText = raw ? this.#validatePrompt(raw) : null;
-      const passphraseDag = steerText ? await this.#maybeCreateDagFromPassphrase({
+      const steerText = raw ? this.#validatePrompt(raw, maxPrompt) : null;
+      const passphraseDag = steerText && rawPassphrase ? await this.#maybeCreateDagFromPassphrase({
         sessionId: record.id,
         project: record.project,
-        text: steerText,
+        text: rawPassphrase,
       }) : null;
       record.interruptRequested = true;
       try {
@@ -1320,11 +1321,11 @@ export class SchedulingSessionManager {
       return toPublicSession(record);
     }
     const message = this.#validatePrompt(raw, maxPrompt);
-    const passphraseDag = await this.#maybeCreateDagFromPassphrase({
+    const passphraseDag = rawPassphrase ? await this.#maybeCreateDagFromPassphrase({
       sessionId: record.id,
       project: record.project,
-      text: message,
-    });
+      text: rawPassphrase,
+    }) : null;
     if (passphraseDag) record.passphraseDag = passphraseDag;
     const turn = record.hub.turn + 1;
     const hubState = await this.#readHubSnapshot();
@@ -1376,13 +1377,14 @@ export class SchedulingSessionManager {
     return toPublicSession(record);
   }
 
-  async send(id, text, { interrupt = false, attachments = [] } = {}) {
+  async send(id, text, { interrupt = false, attachments = [], passphraseInput } = {}) {
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     if (['closing', 'closed'].includes(record.status)) throw new SchedulingSessionError('会话已关闭，请开启新会话', { status: 409 });
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
     this.#assertNotRestarting();
     const raw = String(text ?? '').trim();
+    const candidatePassphrase = passphraseInput === undefined ? raw : String(passphraseInput ?? '').trim();
     // A lost HTTP response can make the sweeper resend an already accepted terminal report.
     if (record.kind === 'design' && /(?:^|\n)opt-chain:opt-[a-f0-9]{24}(?:\n|$)/.test(raw)
       && raw.includes('【跨平台优化编排结论】') && [...(record.messages || []), ...(record.queue || [])].some(message => message.text === raw)) return toPublicSession(record);
@@ -1435,19 +1437,19 @@ ${manifest}`;
     if (record.hub) {
       if (record.hubSending) throw new SchedulingSessionError('上一条消息正在发送，请稍后重试', { status: 409 });
       record.hubSending = true;
-      try { return await this.#sendToHub(record, enriched, { interrupt, maxPrompt: promptLimit }); }
+      try { return await this.#sendToHub(record, enriched, { interrupt, maxPrompt: promptLimit, passphraseInput: candidatePassphrase }); }
       finally { record.hubSending = false; }
     }
-    if (!record.workerSession && raw) {
+    if (!record.workerSession && candidatePassphrase) {
       const recordKind = record.kind || 'scheduling';
       if (recordKind === 'scheduling') {
         const passphraseDag = await this.#maybeCreateDagFromPassphrase({
           sessionId: record.id,
           project: record.project,
-          text: raw,
+          text: candidatePassphrase,
         });
         if (passphraseDag) record.passphraseDag = passphraseDag;
-      } else if (parseDispatchPassphrase(raw).isPassphraseCandidate) {
+      } else if (parseDispatchPassphrase(candidatePassphrase).isPassphraseCandidate) {
         record.passphraseDag = {
           ok: false,
           created: false,
@@ -1696,7 +1698,7 @@ ${manifest}`;
     const cardId = Number.isSafeInteger(Number(card.id)) ? Number(card.id) : String(card.id ?? '');
     const title = String(card.title || '').trim() || `卡片 ${cardId}`;
     const text = `用户已回答卡片 ${cardId}《${title}》：${answer || '（未记录答复内容）'}。请继续推进并在本轮给出结论。`;
-    return this.send(target.id, text);
+    return this.send(target.id, text, { passphraseInput: answer });
   }
 
   // design:decision-writeback 点卡选定：记录所选、选择人、时间并回写设计会话；选后不可再改。

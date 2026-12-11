@@ -523,4 +523,46 @@ test('自举控制面仓库显式登记为业务项目、显式配置 depth-0 wo
     }),
     /不在已登记|业务/,
   );
+
+  // 4. 自举控制面位于 projectRoots 之外（如默认 NomotoProjects 之外），但已在 rules.json 登记自身业务 DAG 规则：
+  // 入队前、worker 启动时与消费者校验均放行，同时未登记业务 DAG 规则的纯控制台安装目录仍被拦截
+  const outsideSelfRepo = initGitRepo(path.join(f.base, 'codex-workspace', 'multiagent-autoloop'));
+  mkdirSync(path.join(outsideSelfRepo, 'src'), { recursive: true });
+  writeFileSync(path.join(outsideSelfRepo, 'package.json'), JSON.stringify({ name: 'multiagent-autoloop', version: '2.0.0' }));
+  writeFileSync(path.join(outsideSelfRepo, 'src', 'server.mjs'), '// self-hosted outside projectRoots\n');
+  const outsideRulesFile = path.join(f.base, 'outside-self-rules.json');
+  writeFileSync(outsideRulesFile, JSON.stringify({
+    sources: { local: {} },
+    agents: {
+      'coord-acp': { use: 'hub-acp', access: 'edit', worker: 'local', command: ['hub-session', 'codex'] },
+      'dev-acp': { use: 'hub-acp', access: 'edit', worker: 'local', command: ['hub-session', 'codex'] },
+      'review-acp': { use: 'claude', access: 'read', worker: 'local' },
+    },
+    rules: [
+      { name: '调度会话执行', when: { source: 'local', types: ['scheduling.message'] }, to: 'coord-acp', cwd: outsideSelfRepo },
+      { name: 'self-dev', when: { source: 'local', types: [dagEventType(outsideSelfRepo, 'dev')] }, to: 'dev-acp', cwd: outsideSelfRepo, emits: { source: 'local', types: ['dag.node.advance'] } },
+      { name: 'self-review', when: { source: 'local', types: [dagEventType(outsideSelfRepo, 'review')] }, to: 'review-acp', cwd: outsideSelfRepo, emits: { source: 'local', types: ['dag.node.advance'] } },
+    ],
+  }, null, 2));
+
+  const selfPre = assertDispatchWorkspace({
+    stage: 'pre-enqueue',
+    kind: 'dispatch',
+    project: outsideSelfRepo,
+    runtimeRoot: f.runtimeRoot,
+    consoleDir: outsideSelfRepo,
+    rulesFile: outsideRulesFile,
+    projectRoots: [f.projectsRoot],
+  });
+  assert.equal(selfPre.ok, true);
+  assert.equal(selfPre.projectRoot, outsideSelfRepo);
+  assert.doesNotThrow(() => assertDagConsumers({
+    rulesFile: outsideRulesFile,
+    source: 'local',
+    project: outsideSelfRepo,
+    controlRoot: f.runtimeRoot,
+    consoleDir: outsideSelfRepo,
+    projectRoots: [f.projectsRoot],
+    verifyWorkspace: true,
+  }));
 });

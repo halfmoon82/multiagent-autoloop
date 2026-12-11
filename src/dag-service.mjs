@@ -41,9 +41,43 @@ function creationsTableFor(injected, storeDirectory, root) {
   return table;
 }
 
-const DISPATCH_INTENT = /(?:派发|建链|创建\s*DAG|启动\s*DAG|启动计划|推进|运行\s*DAG|按(?:这个|此|该|已确认)?计划|执行(?:已确认)?计划|请开始|开始执行|(?:调度|执行)?口令)/i;
-const NEGATED_DISPATCH = /(?:不要|禁止|切勿|勿|别|暂停|停止|取消)\s*(?:派发|建链|创建\s*DAG|执行|启动)/i;
+const DISPATCH_INTENT = /(?:派发|建链|创建\s*DAG|启动\s*DAG|启动计划|推进|运行\s*DAG|实施(?:已确认)?计划|按(?:这个|此|该|已确认|修订\d*\s*)?(?:计划|DAG)|执行(?:已确认)?计划|请开始|开始执行|(?:调度|执行)?口令)/i;
+const NEGATED_DISPATCH = /(?:不要|禁止|切勿|勿|别|暂不|先不|暂停|停止|取消)\s*(?!重复|再次|二次|另建|自行)(?:派发(?:计划)?|建链|创建\s*DAG|启动\s*(?:DAG|计划)|执行(?:该|此|这个|已确认)?计划)/i;
 const QUESTION_ONLY = /(?:为什么|怎么回事|报错|失败原因|停了|卡住)/;
+const AFFIRMATIVE_COMMAND = /(?:调度口令|执行口令|请按|按(?:这个|此|该|已确认)?计划|实施(?:已确认)?计划|建链|派发计划|按\s*DAG\b[^\n]{0,20}(?:执行|派发)|创建\s*DAG|启动\s*DAG)/i;
+const HIGH_RISK_ENABLE_VERB = '(?:开启|勾选|附加授权|请求(?:开启|授权)|允许(?:开启|勾选|执行)|一并(?:开启|执行)|同时(?:开启|执行))';
+const HIGH_RISK_NEGATION = /(?:不(?:开启|允许|勾选|包含|含|授权|在授权|自动触发)|未(?:批准|授权|勾选|开启)|禁止|严禁|勿|不含|无高风险|高风险动作\s*(?:为空|为\s*0)|各自授权边界|独立授权|另行授权)/i;
+
+function extractRequestedHighRiskActions(raw) {
+  const requested = new Set();
+  for (const arrMatch of raw.matchAll(/(?:selectedOptionalActions|optionalHighRiskActions)\s*[:=：]\s*\[([^\]]*)\]/gi)) {
+    const body = arrMatch[1] || '';
+    for (const action of HIGH_RISK_ACTIONS) {
+      const escaped = action.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`\\b${escaped}\\b`, 'i').test(body)) requested.add(action);
+    }
+  }
+  for (const clause of raw.split(/[。！？；;\n\r]+/)) {
+    const seg = clause.trim();
+    if (!seg) continue;
+    for (const action of HIGH_RISK_ACTIONS) {
+      const escaped = action.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const negatedSpecific = new RegExp(`(?:不|未|勿|禁止|严禁|不含|不包含|不在)[^，,]{0,18}\\b${escaped}\\b|\\b${escaped}\\b[^，,]{0,24}(?:不在授权|不授权|未授权|禁止|严禁|沿用各自授权|独立授权|另行授权)`, 'i').test(seg);
+      if (negatedSpecific) continue;
+      if (HIGH_RISK_NEGATION.test(seg) && !new RegExp(`(?<!不|未|勿)${HIGH_RISK_ENABLE_VERB}[^，,]{0,24}\\b${escaped}\\b`, 'i').test(seg)) {
+        continue;
+      }
+      if (new RegExp(`(?<!不|未|勿)${HIGH_RISK_ENABLE_VERB}(?:[^\\n]{0,36})\\b${escaped}\\b`, 'i').test(seg)
+        || new RegExp(`\\b${escaped}\\b[^，,]{0,12}(?:一并开启|同时开启|已勾选)`, 'i').test(seg)) {
+        requested.add(action);
+      }
+    }
+    if (!HIGH_RISK_NEGATION.test(seg) && /(?<!不|未|勿)(?:开启|允许|勾选|请求|附加)\s*(?:可选)?高风险动作/.test(seg) && !requested.size) {
+      requested.add('optionalHighRiskActions');
+    }
+  }
+  return [...requested];
+}
 
 export function parseDispatchPassphrase(text) {
   const raw = String(text ?? '').trim();
@@ -57,7 +91,7 @@ export function parseDispatchPassphrase(text) {
 
   const negated = NEGATED_DISPATCH.test(raw);
   const hasIntent = !negated && DISPATCH_INTENT.test(raw);
-  const questionWithoutCommand = QUESTION_ONLY.test(raw) && !/(?:调度口令|执行口令|请按|按已确认计划|建链派发|创建\s*DAG)/i.test(raw);
+  const questionWithoutCommand = QUESTION_ONLY.test(raw) && !AFFIRMATIVE_COMMAND.test(raw);
 
   if (!planIds.length || !hasIntent || questionWithoutCommand) {
     return {
@@ -89,18 +123,7 @@ export function parseDispatchPassphrase(text) {
   const repoHint = raw.match(/(?:^|[\s，,；;（(])repo\s*[:=：]\s*[`'"]?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)[`'"]?/i)?.[1] || null;
   const digestMatch = raw.match(/(?:planDigest|计划摘要)\s*[:=：]\s*[`'"]?([A-Za-z0-9_-]{6,128})[`'"]?/i);
   const planDigest = digestMatch ? digestMatch[1] : null;
-
-  const requestedHighRisk = [];
-  for (const action of HIGH_RISK_ACTIONS) {
-    const escaped = action.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (new RegExp(`(?:selectedOptionalActions|optionalHighRiskActions|高风险动作|附加授权|开启|允许|勾选|包含|执行)[^\\n]{0,40}\\b${escaped}\\b`, 'i').test(raw)
-      || new RegExp(`\\b${escaped}\\b[^\\n]{0,20}(?:高风险|授权|开启|勾选)`, 'i').test(raw)) {
-      requestedHighRisk.push(action);
-    }
-  }
-  if (/(?:开启|允许|勾选|请求|附加)\s*(?:可选)?高风险动作/.test(raw) && !requestedHighRisk.length) {
-    requestedHighRisk.push('optionalHighRiskActions');
-  }
+  const requestedHighRisk = extractRequestedHighRiskActions(raw);
 
   return {
     ok: true,
@@ -111,7 +134,7 @@ export function parseDispatchPassphrase(text) {
     projectNameHint,
     repoHint,
     planDigest,
-    requestedHighRiskActions: [...new Set(requestedHighRisk)],
+    requestedHighRiskActions: requestedHighRisk,
   };
 }
 
@@ -391,6 +414,7 @@ export async function createDagFromPassphrase(config = {}, {
     authorizedAt: new Date().toISOString(),
   };
 
+  const createProjectKey = inflightActive && inflight?.project ? inflight.project : boundKey;
   const creating = dagService.create({
     planId: loaded.planId,
     planDigest: actualDigest,
@@ -399,9 +423,9 @@ export async function createDagFromPassphrase(config = {}, {
     confirmedActionIds: [...ALLOWED_ACTIONS],
     selectedOptionalActions: [],
     authorizationBasis,
-  }, boundKey);
+  }, createProjectKey);
   const waitMs = Number.isFinite(config.dagCreateWaitMs) ? config.dagCreateWaitMs : DAG_CREATE_WAIT_MS;
-  const raced = await raceDagCreation(creating, dagService, boundKey, waitMs, {
+  const raced = await raceDagCreation(creating, dagService, createProjectKey, waitMs, {
     reused: inflightActive,
     authorizationBasis,
   });

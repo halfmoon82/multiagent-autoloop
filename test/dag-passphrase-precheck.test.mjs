@@ -472,3 +472,88 @@ test('无 .json 路径的日期型已确认计划口令、打断带口令及普�
   assert.equal(steered.passphraseDag?.reused, false);
   assert.equal(env.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 1);
 });
+
+test('多段真实交接口令（含不要执行 npm ci、高风险边界否定声明）、软链别名 202 去重与答卡标题防误建链', async t => {
+  let releaseSmoke;
+  let smokeCalls = 0;
+  const smokeGate = new Promise(resolve => { releaseSmoke = resolve; });
+  const env = setupEnv(t, {
+    resolveDesignCommit: async () => 'b'.repeat(40),
+    smokeApprovedDesign: async () => {
+      smokeCalls += 1;
+      await smokeGate;
+      return { ok: true, status: 'pass' };
+    },
+    verifyDesign: async () => ({ ok: true, evidence: { collector: 'fallback' } }),
+  });
+  env.manager.hubScheduling.hubConfig.dagCreateWaitMs = 40;
+
+  // 1. 卡片标题带计划路径但用户答复「不同意」时，notifyCardAnswered 绝不能把卡面标题误当用户口令建链
+  const idleSched = await env.manager.start({
+    kind: 'scheduling',
+    project: env.projectA,
+    prompt: '先查看当前待办卡片',
+  });
+  await env.manager.notifyCardAnswered({
+    card: {
+      id: 88,
+      title: '是否按已确认计划 docs/dag-plans/2026-12-11-demo-plan.json 建链派发？',
+      lane: `scheduling:${idleSched.id}`,
+      project: env.projectA,
+    },
+    answerText: '不同意，先等通知',
+  });
+  assert.equal(env.store.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 0, '答卡标题含计划路径但用户未给口令时不得自动建链');
+
+  // 2. 真实多段交接口令：含「实施已确认计划」「不要执行 npm ci」「遇到报错先定位」及高风险动作不授权边界说明，必须正常通过而不误判为否定或高风险请求
+  const realHandoffPassphrase = [
+    '作为本项目调度方，实施已确认计划 2026-12-11-demo-plan。',
+    '先读 AGENTS.md 与 docs/dag-plans/2026-12-11-demo-plan.json；按 DAG 引用的 PRD、Spec 和节点契约执行。',
+    '槽位已就绪，不要执行 npm ci，禁止启动私有进程，禁止重复创建 DAG；遇到报错先定位原因。',
+    '不开启高风险动作 deploy；本次先完成实现、测试、独立审阅和按授权合并；release 发布、本机部署/重启及真实配置变更沿用各自授权边界，deploy、release、credentials 不在授权内。',
+  ].join('\n');
+  const parsed = parseDispatchPassphrase(realHandoffPassphrase);
+  assert.equal(parsed.ok, true, `多段交接口令应识别为有效口令，实际：${parsed.reason}`);
+  assert.deepEqual(parsed.requestedHighRiskActions, [], '高风险否定/授权边界声明不得误判为请求高风险动作');
+
+  const afterHandoff = await env.manager.send(idleSched.id, realHandoffPassphrase);
+  assert.equal(afterHandoff.passphraseDag?.ok, true);
+  assert.equal(env.store.listRuns().filter(r => r.nodeId === ROOT_NODE && r.project === env.projectA).length, 1);
+
+  // 3. 同一项目通过真实路径启动 202 后台预检后，经软链别名路径重放口令必须复用同一在途创建任务（smokeCalls 仍为 1）
+  const { symlinkSync } = await import('node:fs');
+  const designRel = 'docs/design/2026-12-11-scheduling-reliability';
+  mkdirSync(path.join(env.projectB, 'docs/dag-plans'), { recursive: true });
+  cpSync(path.join(REPO_ROOT, designRel), path.join(env.projectB, designRel), { recursive: true });
+  cpSync(path.join(REPO_ROOT, 'docs/2026-12-11-nomoto-reliability-ui-design.html'), path.join(env.projectB, 'docs/2026-12-11-nomoto-reliability-ui-design.html'));
+  const realPlan = JSON.parse(readFileSync(path.join(REPO_ROOT, 'docs/dag-plans/2026-12-11-nomoto-scheduling-reliability.json'), 'utf8'));
+  writeFileSync(path.join(env.projectB, 'docs/dag-plans/2026-12-11-alias-slow.json'), JSON.stringify({
+    ...realPlan,
+    plan_id: '2026-12-11-alias-slow',
+    status: 'confirmed',
+  }, null, 2));
+  const aliasHolder = path.join(env.projectsRoot, 'alias-holder');
+  mkdirSync(aliasHolder, { recursive: true });
+  const aliasB = path.join(aliasHolder, 'beta-app');
+  symlinkSync(env.projectB, aliasB);
+
+  const slowPassphrase = '请按已确认计划 docs/dag-plans/2026-12-11-alias-slow.json 建链派发';
+  const first202 = await createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+    sessionKind: 'scheduling',
+    sessionProject: env.projectB,
+    text: slowPassphrase,
+  });
+  assert.equal(first202.status, 202);
+  const aliasReplay202 = await createDagFromPassphrase(env.manager.hubScheduling.hubConfig, {
+    sessionKind: 'scheduling',
+    sessionProject: aliasB,
+    text: slowPassphrase,
+  });
+  assert.equal(aliasReplay202.status, 202);
+  assert.equal(aliasReplay202.reused, true);
+  assert.equal(smokeCalls, 1, '软链别名重放口令必须复用同一在途 202 创建任务');
+  releaseSmoke();
+  for (let i = 0; i < 40 && env.store.listRuns().filter(r => r.nodeId === ROOT_NODE && r.planId === '2026-12-11-alias-slow').length === 0; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+});

@@ -120,11 +120,9 @@ function isRegisteredBusinessTarget(target, { projectRoots, rawRules, runtimeRoo
     }
   }
   const roots = Array.isArray(projectRoots) ? projectRoots.filter(Boolean).map(realOf) : [];
-  if (roots.length) {
-    return roots.some(root => inside(target, root));
-  }
-  if (Array.isArray(rawRules?.rules)) {
-    return rawRules.rules.some(rule => isOwnBusinessDagRule(rule, target));
+  if (roots.some(root => inside(target, root))) return true;
+  if (Array.isArray(rawRules?.rules) && rawRules.rules.some(rule => isOwnBusinessDagRule(rule, target))) {
+    return true;
   }
   return false;
 }
@@ -176,7 +174,8 @@ export function detectConsoleOrRuntimeDir(candidate, { runtimeRoot = null, conso
 
   if (hasConsoleInstallSignature(target)) {
     if (!existsSync(path.join(target, '.git'))) return '控制台安装目录（无 Git 仓库）';
-    if (Array.isArray(effectiveRoots) && effectiveRoots.length && !effectiveRoots.some(r => inside(target, realOf(r)))) {
+    if (!isRegisteredBusinessTarget(target, { projectRoots: effectiveRoots, rawRules: raw, runtimeRoot })
+      && ((Array.isArray(effectiveRoots) && effectiveRoots.length > 0) || Array.isArray(raw?.rules))) {
       return '控制台安装目录';
     }
   }
@@ -279,7 +278,7 @@ export function validateDispatchWorkspace({
       const known = discoverGitProjects({
         roots: effectiveRoots,
         rules: businessRules,
-        exclude: [runtimeRoot, consoleDir].filter(Boolean),
+        exclude: [runtimeRoot].filter(Boolean),
       });
       if (!findProject(known, projectRoot)) {
         fail('PROJECT_NOT_REGISTERED', `目标项目（${project}）不在已登记的业务 Git 项目列表中`);
