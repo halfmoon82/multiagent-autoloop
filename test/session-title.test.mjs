@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { originalPromptText, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from '../src/session-title.mjs';
+import { diagnoseTaskTitleResult, originalPromptText, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from '../src/session-title.mjs';
 import { originalPromptText as webCopy, sessionTitle } from '../public/views.mjs';
 import { originalPromptText as appCopy, archiveSearchSummary as appSummary } from '../mobile/app/www/pages/sessions.mjs';
 import { archiveSearchSummary, SessionArchive } from '../src/session-archive.mjs';
 import { mobileSessionSummaries } from '../src/scheduling-session.mjs';
 import { mobileSessionSummaries as appSessionSummaries } from '../mobile/src/features/sessions/projections.mjs';
 import { buildSessionReplyNotification, buildPermissionNotification } from '../mobile/src/features/notifications/contract.mjs';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -54,9 +54,20 @@ cat
   writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: { local: { use: 'claude', program, command: [program, '--ignored-fixture-option'] } } }));
   const output = await summarizeLightTaskTitle(root, taskTitleSource('继续修复登录\npassword=fixture-password'));
   assert.equal(output.split('\n')[0], path.parse(root).root);
-  assert.match(output, /--bare\n--print\n--model\nfixture-light\n--tools\n\n--strict-mcp-config\n--disable-slash-commands\n--no-session-persistence\n/u);
+  assert.doesNotMatch(output, /(?:^|\n)--bare(?:\n|$)/u);
+  assert.match(output, /--print\n--model\nfixture-light\n--permission-mode\nplan\n--tools\n\n--setting-sources\nuser\n--settings\n\{"disableAllHooks":true\}\n--strict-mcp-config\n--disable-slash-commands\n--no-session-persistence\n/u);
   assert.match(output, /继续修复登录/u);
   assert.doesNotMatch(output, /fixture-password|ignored-fixture-option/u);
+
+  const failingProgram = path.join(root, 'fixture-claude-fail');
+  writeFileSync(failingProgram, '#!/bin/sh\necho "token=fixture-oauth-secret" >&2\nexit 1\n', { mode: 0o700 });
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: { local: { use: 'claude', program: failingProgram } } }));
+  const failure = await summarizeLightTaskTitle(root, '修复手机通知标题被截断后无法辨认原任务的问题').then(
+    value => diagnoseTaskTitleResult({ value }),
+    error => diagnoseTaskTitleResult({ error }),
+  );
+  assert.deepEqual(failure, { title: null, reason: '失败' });
+  assert.equal(initialTaskTitle('修复手机通知标题被截断后无法辨认原任务的问题'), '修复手机通知标题被截断');
 
   const missingRulesRoot = mkdtempSync(path.join(tmpdir(), 'title-no-rules-'));
   t.after(() => rmSync(missingRulesRoot, { recursive: true, force: true }));
@@ -126,4 +137,13 @@ test('首轮任务摘要在网页、App、通知中固定使用，不随后续�
   assert.equal(buildSessionReplyNotification(session).sessionTitle, '修复费用上报');
   assert.equal(buildPermissionNotification(session).sessionTitle, '修复费用上报');
   assert.match(buildPermissionNotification(session).body, /修复费用上报/);
+});
+
+test('package.json 与 desktop/package.json 接入漏接的浏览器与 DMG 测试套件', () => {
+  const rootPkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const desktopPkg = JSON.parse(readFileSync(new URL('../desktop/package.json', import.meta.url), 'utf8'));
+  assert.match(rootPkg.scripts['test:browser'], /\btest\/browser-session-plugins\.spec\.mjs\b/);
+  assert.match(rootPkg.scripts['test:browser'], /\btest\/browser-challenge-audit\.spec\.mjs\b/);
+  assert.match(desktopPkg.scripts.test, /\btest\/desktop-tabs-binding\.test\.mjs\b/);
+  assert.match(desktopPkg.scripts.test, /\btest\/dmg-build\.test\.mjs\b/);
 });

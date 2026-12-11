@@ -155,7 +155,9 @@ export async function summarizeLightTaskTitle(root, text, { signal } = {}) {
     if (executable) { model = tier.light; break; }
   }
   if (!executable) return null;
-  const args = ['--bare', '--print', '--model', model, '--tools', '', '--strict-mcp-config',
+  // 不用 --bare（会禁用 OAuth/Keychain 登录态）：改用 user 配置源 + 禁钩子/无工具/plan 只读保持隔离。
+  const args = ['--print', '--model', model, '--permission-mode', 'plan', '--tools', '',
+    '--setting-sources', 'user', '--settings', '{"disableAllHooks":true}', '--strict-mcp-config',
     '--disable-slash-commands', '--no-session-persistence', '--system-prompt', TITLE_PROMPT];
   const result = runFile(executable.path, args, { cwd: path.parse(root).root, signal, killSignal: 'SIGKILL', maxBuffer: 8192, windowsHide: true });
   result.child.stdin.on('error', () => {});
