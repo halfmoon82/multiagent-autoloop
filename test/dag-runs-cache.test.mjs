@@ -167,7 +167,8 @@ test('#512 P1：同一 Hub run 被 done + claimed 节点共享时不得进终态
 
     const usageOf = async () => {
       const detail = await (await fetch(`${url}/api/dag-runs/${root.runId}`)).json();
-      return Object.fromEntries(detail.nodeRuns.map(run => [run.nodeId, run.usage?.input]));
+      assert.equal(detail.nodeRuns.filter(run => run.sharedHubRunOf).length, 1);
+      return Object.fromEntries(detail.nodeRuns.map(run => [run.nodeId, (run.usage ?? run.sharedUsage)?.input]));
     };
     assert.deepEqual(await usageOf(), { b: 10, a: 10 }, '首轮共享 hubRun 的中间用量');
 
