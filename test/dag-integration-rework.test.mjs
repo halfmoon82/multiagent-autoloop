@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mkNode, setup } from './dag-fakes.mjs';
 import { ROOT_NODE } from '../src/dag-run.mjs';
-import { INTEGRATION_PATCH_POLL_MS, extractApprovedShaFromComments } from '../src/dag-controller.mjs';
+import { INTEGRATION_PATCH_POLL_MS, extractApprovedShaFromComments, reviveNode } from '../src/dag-controller.mjs';
+import { SchedActionError, runSchedActions } from '../src/sched-action.mjs';
 import { claimMarker } from '../src/review-claim.mjs';
 import { SessionArchive } from '../src/session-archive.mjs';
 import { generatedPrRules } from '../src/pr-review-chain.mjs';
@@ -163,6 +164,8 @@ test('主干无关提交不误触发 patch-merged：进入补丁等待初始化 
   assert.equal(ir.waiting.anchor, 'upstream');
   assert.equal(ir.waiting.reviewedBase, reviewedMain);
   assert.deepEqual(ir.waiting.patches, [], '进入补丁等待时初始化 patches:[]');
+  assert.match(ir.waiting.statusReason || '', /dag\.register_patch/, '进入补丁等待时 statusReason 即给出 dag.register_patch 登记指引');
+  assert.match(ir.waiting.statusReason || '', new RegExp(`\\.worktrees/rework-${s.root.runId}`), 'statusReason 指明隔离 worktree 命名规范');
   assert.equal(ir.waiting.dueAtMs, null);
   assert.equal(ir.slot, null);
   assert.deepEqual(parked.progress.map(p => [p.nodeId, p.to]), [[IR, 'waiting']]);
@@ -176,9 +179,15 @@ test('主干无关提交不误触发 patch-merged：进入补丁等待初始化 
   assert.equal(dispatches(s, IR).length, 1, '主干无关提交绝不误唤醒 integration-review');
   assert.equal(s.ctl.snapshot().nodes[IR].state, 'waiting');
   assert.match(s.ctl.snapshot().nodes[IR].waiting.statusReason || '', /未登记|patches/);
+  assert.match(s.ctl.snapshot().nodes[IR].waiting.statusReason || '', /dag\.register_patch/);
 
-  // 调度侧手工误发 blocked-resolved revive，因无已合入登记补丁，仍保持等待不派审。
-  s.ctl.revive(IR, 'blocked-resolved', { evidence: '主干有新提交，尝试唤醒' });
+  // 调度侧在 patches 为空时手工误发 blocked-resolved revive：reviveNode 必须同步报错并给出 dag.register_patch 指引，严禁返回成功再静默清待办。
+  assert.throws(
+    () => s.ctl.revive(IR, 'blocked-resolved', { evidence: '主干有新提交，尝试唤醒' }),
+    err => err?.name === 'DagRunError' && err.code === 'PATCH_REGISTRATION_REQUIRED' && /dag\.register_patch/.test(err.message),
+    'patches 为空时 blocked-resolved revive 必须同步抛 PATCH_REGISTRATION_REQUIRED 并提示 dag.register_patch',
+  );
+  assert.equal(s.ctl.snapshot().nodes[IR].todo, null, '同步拒绝后不留静默待办');
   await s.ctl.tick();
   assert.equal(dispatches(s, IR).length, 1, '补丁未登记时手工 revive 不得误触发复审');
   assert.equal(s.ctl.snapshot().nodes[IR].state, 'waiting');
@@ -614,5 +623,89 @@ test('审阅占位合并取证与阻断护栏：识别 review-claim 合并后释
   const snap2 = await s2.ctl.tick();
   assert.equal(snap2.nodes[IR].state, 'waiting');
   assert.equal(snap2.nodes[IR].waiting?.patchWait, true);
+});
+
+test('补丁等待 revive 同步门禁与登记指引（复审 P2 回归）：空补丁与全关闭补丁同步拒绝 dag.revive 返回 ok:false，有活跃合入补丁或 change-approach 正常放行', async () => {
+  const patchSha = 'eeee1111eeee1111eeee1111eeee1111eeee1111';
+  let remoteMerged = false;
+  const s = rig({
+    inspectPatch: async patch => ({
+      state: remoteMerged ? 'merged' : 'open',
+      merged: remoteMerged,
+      headSha: patchSha,
+      reviewedHeadSha: remoteMerged ? patchSha : patch.reviewedHeadSha,
+      mergeCommit: remoteMerged ? s.main : null,
+    }),
+  });
+  await mergeBusinessNodes(s);
+  s.receipt(IR, 'dev', 'waiting', {
+    detail: { anchor: 'upstream', head: s.main, p0: 0, p1: 0, p2: 1, p3: 0, reason: 'P2：节点 a 返回字段缺默认值' },
+  });
+  await s.ctl.tick();
+
+  // 1. 模拟调度会话收到单次 waiting 唤醒后直接发 sched.command dag.revive(blocked-resolved)：必须返回 ok:false 并携带完整 dag.register_patch 指引
+  const consoleCall = async (_pathname, { body }) => {
+    try {
+      return reviveNode(s.store, s.store.getRun(s.root.runId), body.nodeId, body.reason, { evidence: body.evidence });
+    } catch (error) {
+      throw new SchedActionError(error.message, { status: 400, permanent: true });
+    }
+  };
+  const emptyRevive = await runSchedActions({
+    root: s.home,
+    fetch: consoleCall,
+    context: makeSchedContext([{
+      action: 'dag.revive',
+      runId: s.root.runId,
+      nodeId: IR,
+      reason: 'blocked-resolved',
+      evidence: '尝试按普通等待唤醒',
+    }]),
+  });
+  assert.equal(emptyRevive.results[0].ok, false, 'patches 为空时 dag.revive 必须返回 ok:false，防止调度会话误判恢复导致整链停摆');
+  assert.match(emptyRevive.results[0].result.error, /dag\.register_patch/);
+  assert.ok(emptyRevive.results[0].result.error.length <= 280, '错误指引须在 sched-action 300 字截断预算内完整可见');
+
+  // 2. 已登记补丁全部被标为 closed / superseded（无活跃补丁）时，blocked-resolved 同样同步报错并写明指引
+  s.ctl.registerPatch({
+    targetNodeId: 'a',
+    prNumber: 920,
+    prUrl: `https://github.com/${REPO}/pull/920`,
+    state: 'closed',
+  });
+  assert.throws(
+    () => s.ctl.revive(IR, 'blocked-resolved', { evidence: '旧补丁已关，未登记新补丁' }),
+    err => err?.name === 'DagRunError' && err.code === 'PATCH_REGISTRATION_REQUIRED' && /活跃.*dag\.register_patch/.test(err.message),
+  );
+  assert.match(s.ctl.snapshot().nodes[IR].waiting.statusReason || '', /活跃.*dag\.register_patch/);
+
+  // 3. 登记活跃补丁 #921 且远端已按受审 SHA 合入主干后，未满 5 分钟轮询间隔时手工 dag.revive(blocked-resolved) 立即核验通过并唤醒复审
+  s.ctl.registerPatch({
+    targetNodeId: 'a',
+    prNumber: 921,
+    prUrl: `https://github.com/${REPO}/pull/921`,
+    headSha: patchSha,
+    state: 'open',
+  });
+  remoteMerged = true;
+  s.main = '6666666666666666666666666666666666666666';
+  const activeRevive = s.ctl.revive(IR, 'blocked-resolved', { evidence: '修复 PR #921 已受审合入，立即触发核验' });
+  assert.equal(activeRevive.nodeId, IR);
+  await s.ctl.tick();
+  assert.equal(dispatches(s, IR).length, 2, '有活跃补丁且远端受审合入时，手工 revive 立即通过 runTodo 核验并派发复审');
+  assert.equal(s.runOf(IR).attemptReason, 'patch-merged');
+
+  // 4. 空 patches 下显式 change-approach 换打法重派仍允许放行
+  s.claimAll();
+  s.receipt(IR, 'dev', 'waiting', {
+    detail: { anchor: 'upstream', head: s.main, p0: 0, p1: 0, p2: 1, p3: 0, reason: 'P2：需换打法重核' },
+  });
+  await s.ctl.tick();
+  assert.deepEqual(s.ctl.snapshot().nodes[IR].waiting.patches, []);
+  const approachRevive = s.ctl.revive(IR, 'change-approach', { evidence: '调度侧显式换打法重核' });
+  assert.equal(approachRevive.reason, 'change-approach');
+  await s.ctl.tick();
+  assert.equal(dispatches(s, IR).length, 3, 'change-approach 不受空补丁阻塞');
+  assert.equal(s.runOf(IR).attemptReason, 'change-approach');
 });
 

@@ -171,6 +171,10 @@ export function waitingAnchorProblem(detail) {
 }
 // 整合审阅补丁等待轮询间隔（#857）：两阶段 patches[] 未更新时按此间隔核查远端 PR 与主干，不按时间盲目复审。
 export const INTEGRATION_PATCH_POLL_MS = 5 * 60 * 1000;
+export function patchRegisterGuidance(runId = '<runId>') {
+  const id = String(runId || '<runId>').trim() || '<runId>';
+  return `请在 .worktrees/rework-${id}-<targetNodeId> 开修复 PR，用 sched.command 的 dag.register_patch（runId/targetNodeId/prNumber/prUrl/worktree；改派带 assignedDeveloper/reassignedReason）登记到 patches[]，按 reviewedHeadSha 合入后自动复审`;
+}
 const WAIT_HISTORY_LIMIT = 20; // 审计有界：长链多次等待不无限增长
 const pushWaitHistory = (n, entry) => {
   n.waitHistory ||= [];
@@ -189,6 +193,21 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
   // gated 节点尝试必已满次，只有换打法才能出新 attempt；外部传的 gated-resolved 语义等价于换打法，内部统一记 change-approach。
   const effectiveReason = n.state === 'gated' ? 'change-approach' : reason;
   const role = n.state === 'gated' ? (n.gatedRole || 'dev') : n.state === 'waiting' ? (n.waiting?.role || 'dev') : (n.blockedRole || 'dev');
+  if (n.state === 'waiting' && n.waiting?.patchWait && effectiveReason !== 'change-approach') {
+    const patches = Array.isArray(n.waiting.patches) ? n.waiting.patches : [];
+    const active = patches.filter(p => p && !['closed', 'superseded'].includes(p.state));
+    if (!patches.length || !active.length) {
+      const prefix = !patches.length
+        ? '尚未登记修复 PR（patches 为空）'
+        : '已登记修复 PR 均已关闭或废弃，当前无活跃修复 PR';
+      const statusReason = `${prefix}：${patchRegisterGuidance(root.runId)}`;
+      if (n.waiting.statusReason !== statusReason) {
+        n.waiting.statusReason = statusReason;
+        store.updateRun(root.runId, { publish: { nodes: st.nodes, approachChanges: st.approachChanges } });
+      }
+      throw new DagRunError('PATCH_REGISTRATION_REQUIRED', `节点 ${nodeId} 处于补丁等待，${statusReason}`);
+    }
+  }
   // 手工复活 waiting 节点：普通等待与换打法立即留审计；patchWait 的非换打法复活须由 runTodo 核验全部活跃补丁按受审 SHA 合入后才真正生效。
   if (n.state === 'waiting' && (!n.waiting?.patchWait || effectiveReason === 'change-approach')) {
     pushWaitHistory(n, { ...(n.waiting || {}), revivedAt: at, auto: false, evidence: String(evidence).slice(0, 500) });
@@ -653,11 +672,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         checkedPatchRevision: 0,
         checkedAt: at,
         p0: count('p0'), p1: count('p1'), p2: count('p2'), p3: count('p3'),
-        statusReason: '尚未登记修复 PR（patches 为空）',
+        statusReason: `尚未登记修复 PR（patches 为空）：${patchRegisterGuidance(root.runId)}`,
         dueAt: null, reportedDueAtMs: null, dueAtMs: null, needsReview: false, stallCount: 0, escalated: false,
         reason: String(detail.reason ?? detail.tests ?? '').slice(0, 300) || null, at,
       };
-      log(`[dag] 整合审阅节点 ${id} 进入补丁等待（审阅基线 ${reviewedBase || '未知'}，patches:[]）：待登记修复 PR 并全部按受审 SHA 合入主干后复审`);
+      log(`[dag] 整合审阅节点 ${id} 进入补丁等待（审阅基线 ${reviewedBase || '未知'}，patches:[]）：${n.waiting.statusReason}`);
       await releaseNodeSlot(root, st, id);
       return;
     }
@@ -710,7 +729,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const remoteState = String(data.state || '').toUpperCase();
     const merged = remoteState === 'MERGED';
     const headSha = String(data.headRefOid || '').trim() || patch.headSha || null;
-    const reviewedHeadSha = patch.reviewedHeadSha || extractApprovedShaFromComments(data.comments, headSha, { merged, mergedAt: data.mergedAt });
+    const reviewedHeadSha = extractApprovedShaFromComments(data.comments, headSha, { merged, mergedAt: data.mergedAt }) || patch.reviewedHeadSha || null;
     const mergeCommit = String(data.mergeCommit?.oid ?? data.mergeCommit ?? '').trim() || patch.mergeCommit || null;
     return {
       state: merged ? 'merged' : remoteState === 'CLOSED' ? 'closed' : (patch.state || 'open'),
@@ -733,9 +752,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   async function evaluatePatchWait(root, st, id, n) {
     syncExternalPatches(st);
     const patches = Array.isArray(n.waiting?.patches) ? n.waiting.patches : [];
-    if (!patches.length) return { ready: false, reason: '尚未登记修复 PR（patches 为空）' };
+    if (!patches.length) return { ready: false, reason: `尚未登记修复 PR（patches 为空）：${patchRegisterGuidance(root.runId)}` };
     const active = patches.filter(p => p && !['closed', 'superseded'].includes(p.state));
-    if (!active.length) return { ready: false, reason: '已登记修复 PR 均已关闭或废弃，当前无活跃修复 PR' };
+    if (!active.length) return { ready: false, reason: `已登记修复 PR 均已关闭或废弃，当前无活跃修复 PR：${patchRegisterGuidance(root.runId)}` };
     const probe = inspectPatch || publisher?.inspectPatch || defaultInspectPatch;
     const verified = [];
     for (const p of active) {
@@ -743,16 +762,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       const reviewedHeadSha = String(info.reviewedHeadSha ?? p.reviewedHeadSha ?? '').trim() || null;
       const headSha = String(info.headSha ?? p.headSha ?? '').trim() || null;
       const mergeCommit = String(info.mergeCommit ?? p.mergeCommit ?? '').trim() || null;
-      if (reviewedHeadSha && !p.reviewedHeadSha) p.reviewedHeadSha = reviewedHeadSha;
+      if (reviewedHeadSha && p.reviewedHeadSha !== reviewedHeadSha) p.reviewedHeadSha = reviewedHeadSha;
       if (mergeCommit && !p.mergeCommit) p.mergeCommit = mergeCommit;
       if (info.state === 'closed' && !info.merged) {
-        return { ready: false, reason: `修复 PR #${p.prNumber}（目标节点 ${p.targetNodeId}）已关闭未合入，保持等待` };
+        return { ready: false, reason: `修复 PR #${p.prNumber}（目标节点 ${p.targetNodeId}）已关闭未合入，保持等待；请经 sched.command 执行 dag.register_patch 标为 closed/superseded 并登记替代修复 PR` };
       }
       if (!reviewedHeadSha) {
         return { ready: false, reason: `修复 PR #${p.prNumber}（目标节点 ${p.targetNodeId}）尚未完成独立审阅（缺少 reviewedHeadSha）` };
       }
       if (headSha && headSha !== reviewedHeadSha) {
-        return { ready: false, reason: `修复 PR #${p.prNumber}（目标节点 ${p.targetNodeId}）提交 SHA 不匹配：实际 ${headSha} 与受审 reviewedHeadSha ${reviewedHeadSha} 不一致` };
+        return { ready: false, reason: `修复 PR #${p.prNumber}（目标节点 ${p.targetNodeId}）提交 SHA 不匹配：实际 ${headSha} 与受审 reviewedHeadSha ${reviewedHeadSha} 不一致；待新提交过审后经 dag.register_patch 更新 reviewedHeadSha` };
       }
       if (!info.merged) {
         return { ready: false, reason: `等待修复 PR #${p.prNumber}（目标节点 ${p.targetNodeId}）按受审提交 ${reviewedHeadSha} 合入主干` };

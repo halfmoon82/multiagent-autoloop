@@ -775,6 +775,10 @@ export function createRunStore({ directory } = {}) {
         const patches = idx >= 0 ? prev.map((p, i) => (i === idx ? patch : p)) : [...prev, patch];
         waiting.patches = patches;
         waiting.patchRevision = (Number(waiting.patchRevision) || 0) + 1;
+        const active = patches.filter(p => p && !['closed', 'superseded'].includes(p.state));
+        if (active.length && /尚未登记修复 PR|无活跃修复 PR/.test(String(waiting.statusReason || ''))) {
+          waiting.statusReason = `已登记 ${active.length} 张活跃修复 PR（${active.map(p => `#${p.prNumber}`).join('、')}），待独立审阅并按 reviewedHeadSha 合入主干`;
+        }
         const saved = saveRun({ ...run, publish: { ...(run.publish || {}), nodes } });
         const out = saved.publish.nodes[irNodeId].waiting.patches;
         return { nodeId: irNodeId, patch: out.find(p => p.prNumber === patch.prNumber), patches: out };
