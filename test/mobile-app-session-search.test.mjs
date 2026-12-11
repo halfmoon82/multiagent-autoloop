@@ -258,3 +258,28 @@ test('浏览器：无已归档会话时空结果如实提示覆盖范围（不�
   assert.match(await page.evaluate(() => document.querySelector('.sessions-search-empty').textContent), /不含完整转录/);
   assert.deepEqual(pageErrors, []);
 });
+
+test('浏览器：已归档会话只读页提供「产物」入口，点开以归档会话 ID 走同一产物浏览器（终态报告可达）', { skip: browserSkip }, async t => {
+  const sessions = [{ id: 'sess-a', kind: 'scheduling', status: 'idle', project: '/work/p', prompt: '进行中', messages: [], updatedAt: '2026-11-29T02:00:00Z' }];
+  const archivesPayload = [
+    { id: ID(3), kind: 'scheduling', project: '/work/p', prompt: '已关闭调度 收口报告', endStatus: 'closed', closedAt: '2026-11-27T01:00:00Z', messages: [{ role: 'agent', text: '任务链已收口' }] },
+  ];
+  const { page, pageErrors } = await open(t, { sessions, archivesPayload });
+  await type(page, '收口报告');
+  await page.waitForSelector('[data-hit-kind="archived"]');
+  await page.evaluate(() => document.querySelector('[data-hit-kind="archived"]').click());
+  await page.waitForFunction(() => !document.querySelector('[data-view="archive"]').hidden);
+  const calls = await page.evaluate(() => {
+    const seen = [];
+    const original = window.AutoloopHooks.openSessionArtifacts;
+    window.AutoloopHooks.openSessionArtifacts = (id, opts) => { seen.push(id); return original?.(id, { ...(opts || {}), artifacts: [] }); };
+    const btn = document.querySelector('[data-view="archive"] .sessions-archive-artifacts');
+    if (!btn || btn.hidden) return { found: false, seen };
+    btn.click();
+    return { found: true, text: btn.textContent, seen };
+  });
+  assert.equal(calls.found, true, '归档只读页必须有「产物」入口');
+  assert.match(calls.text, /产物/);
+  assert.deepEqual(calls.seen, [ID(3)], '以归档会话 ID 打开产物浏览器');
+  assert.deepEqual(pageErrors, []);
+});

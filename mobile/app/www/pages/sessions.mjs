@@ -674,11 +674,16 @@ export function mount(ctx) {
   const archiveBody = node('div', { className: 'sessions-archive-body' });
   const archiveRestore = node('button', { type: 'button', className: 'sessions-restore primary', text: '继续调度 · 新建会话' });
   const archiveBack = node('button', { type: 'button', className: 'sessions-back', text: '‹ 会话列表' });
+  // 已关闭会话的显式登记产物（DAG 终态报告/交付物）入口：与会话详情「产物」同一产物浏览器，按归档会话 ID 读取。
+  const archiveArtifacts = node('button', { type: 'button', className: 'sessions-artifacts-btn sessions-archive-artifacts', attrs: { hidden: '' } }, [
+    node('span', { attrs: { 'data-icon': 'file', 'aria-hidden': 'true' } }),
+    node('span', { text: '产物' }),
+  ]);
   // design:resume-platform-dropdown：「继续调度」旁的平台下拉。
   const archivePlatform = node('select', { className: 'sessions-project-select sessions-resume-platform', attrs: { 'aria-label': '继续调度的平台' } });
   const archiveResume = node('div', { className: 'sessions-resume-row' }, [archivePlatform, archiveRestore]);
   const archiveView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'archive', hidden: '' } }, [
-    archiveBack, archiveBody, archiveResume,
+    archiveBack, archiveArtifacts, archiveBody, archiveResume,
   ]);
 
   const newProjects = node('select', { className: 'sessions-project-select', attrs: { 'aria-label': '项目工作区' } });
@@ -2074,6 +2079,7 @@ export function mount(ctx) {
     }
     archiveRestore.hidden = Boolean(detail.empty);
     archiveResume.hidden = Boolean(detail.empty);
+    archiveArtifacts.hidden = Boolean(detail.empty) || !record?.id;
     renderResumePlatform(record);
     showView('archive', { navId: record.id });
     // 平台清单每次进入存档页刷新一次；读取失败保留「默认」，不阻断继续调度。
@@ -2094,6 +2100,7 @@ export function mount(ctx) {
     archivePlatform.value = view.options.some(item => item.id === previous) ? previous : '';
   }
   archiveBack.addEventListener('click', goList);
+  archiveArtifacts.addEventListener('click', () => { if (state.archiveRecord?.id) ctx.hooks?.openSessionArtifacts?.(state.archiveRecord.id); });
   archiveRestore.addEventListener('click', () => { void restoreArchive(state.archiveRecord, archiveRestore); });
 
   async function restoreArchive(record, button) {

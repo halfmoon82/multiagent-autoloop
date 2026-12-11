@@ -24,6 +24,7 @@ import {
 } from '../src/dag-runtime.mjs';
 import { nodeDoneEventsFromRoot, terminalReportEventFromRoot } from '../src/node-events.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
+import { reviveNode } from '../src/dag-controller.mjs';
 import { SessionArchive } from '../src/session-archive.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { createConsoleServer } from '../src/server.mjs';
@@ -867,4 +868,152 @@ test('P2b 回归：无显式 sessionId 时优先按 runId/planId 精确归属，
   });
   assert.equal(resp.status, 201);
   assert.equal(capturedBody?.authorizationBasis?.sessionId, activeSid, 'POST /api/dag-runs 应记录活跃调度会话 ID');
+});
+
+test('补丁等待手工换打法后取消：终态报告只记复活请求，不虚报合入或复审执行', t => {
+  const { runtimeRoot, project } = makeWorkspace(t);
+  const store = createRunStore({ directory: path.join(runtimeRoot, 'dag-runs') });
+  const root = seedRootRun(store, project, {
+    status: 'running',
+    nodes: [{ id: 'integration-review', title: '整合审阅', integration_review: true }],
+    prs: [],
+    publish: {
+      nodes: {
+        'integration-review': {
+          state: 'waiting',
+          waiting: { patchWait: true, role: 'review', runId: 'ir-1', patches: [], reason: 'P1 findings' },
+        },
+      },
+      approachChanges: [],
+    },
+  });
+  reviveNode(store, root, 'integration-review', 'change-approach');
+  const cancelled = { ...store.getRun(root.runId), status: 'cancelled' };
+  assert.equal(cancelled.publish.nodes['integration-review'].todo.kind, 'revive');
+  assert.deepEqual(cancelled.prs, []);
+  const data = collectFinalReportData({ rootRun: cancelled });
+  const action = data.selfHealActions.find(a => a.nodeId === 'integration-review');
+  assert.equal(action.action, '请求手工复活补丁等待节点并复审');
+  assert.equal(action.result, '已记录复活请求，未记录补丁合入或复审执行结果');
+  const md = renderFinalReportMarkdown(data);
+  assert.doesNotMatch(md, /修复 PR 已合入|节点复活复审|派发返工补丁并手工复审/);
+});
+
+test('整合审阅 P1 回归：终态报告补采 publish.selfHeals 后台自愈、rework-patch 返工补丁 PR 与 patchWait 复审留痕', () => {
+  const rootRun = {
+    runId: 'dagrun-rework-1',
+    planId: 'plan-rework',
+    status: 'done',
+    createdAt: '2026-12-11T05:00:00.000Z',
+    finishedAt: '2026-12-11T06:00:00.000Z',
+    nodes: [
+      { id: 'node-a', title: '业务节点 A' },
+      { id: 'integration-review', title: '整合审阅', integration_review: true },
+    ],
+    prs: [
+      { nodeId: 'node-a', prUrl: 'https://github.com/o/r/pull/10', state: 'merged', mergeCommit: 'aaa111' },
+      { nodeId: 'node-a', prUrl: 'https://github.com/o/r/pull/12', prNumber: 12, kind: 'rework-patch', state: 'merged', mergeCommit: 'bbb222', reviewedHeadSha: 'ccc333', targetNodeId: 'node-a', waitRunId: 'ir-run-1' },
+    ],
+    publish: {
+      nodes: {
+        'node-a': { state: 'accepted', codeReviewStatus: 'accepted' },
+        'integration-review': {
+          state: 'accepted',
+          codeReviewStatus: 'accepted',
+          waitHistory: [
+            { patchWait: true, runId: 'ir-run-1', p1: 2, revivedAt: 1765432800000, auto: true, evidence: '全部活跃修复 PR（#12@ccc333）已按受审 SHA 合入主干（bbb222）', reason: '整合审阅发现 P1×2' },
+            { dueAt: '2026-12-11T05:30:00.000Z', revivedAt: 1765431000000, auto: true, reason: '等待额度恢复' },
+          ],
+        },
+      },
+      selfHeals: [
+        { at: '2026-12-11T05:20:00.000Z', nodeId: 'node-a', trigger: 'continue:ok=false', action: 'change-approach', ok: true, result: '动作轮返回 ok:false 后自动升级为 change-approach 恢复' },
+      ],
+    },
+  };
+  const data = collectFinalReportData({ rootRun, nodeRuns: [] });
+
+  // 后台自愈记录（#912 写在 publish.selfHeals）必须进入留痕
+  assert.ok(data.selfHealActions.some(a => a.nodeId === 'node-a' && a.action === 'change-approach' && a.result.includes('change-approach 恢复')), '必须采集 publish.selfHeals');
+
+  // 节点 PR 汇总包含全部已合并 PR（含返工补丁）及其 kind，主字段保持向后兼容
+  const nodeA = data.nodes.find(n => n.nodeId === 'node-a');
+  assert.equal(nodeA.prUrl, 'https://github.com/o/r/pull/10');
+  assert.equal(nodeA.prState, 'merged');
+  assert.deepEqual(nodeA.prs.map(p => [p.prUrl, p.kind, p.state]), [
+    ['https://github.com/o/r/pull/10', 'dev', 'merged'],
+    ['https://github.com/o/r/pull/12', 'rework-patch', 'merged'],
+  ]);
+
+  // 返工补丁 PR 与 patchWait 复审证据进入动作留痕
+  assert.ok(data.selfHealActions.some(a => a.nodeId === 'node-a' && a.action === '返工补丁 PR https://github.com/o/r/pull/12（受审 SHA ccc333）'), '返工补丁 PR 必须进入动作留痕');
+  assert.ok(data.selfHealActions.some(a => a.nodeId === 'integration-review' && a.result.includes('#12@ccc333')), 'patchWait 复审证据必须进入动作留痕');
+  assert.ok(!data.selfHealActions.some(a => a.trigger === '等待额度恢复'), '非 patchWait 的普通等待不计入返工留痕');
+
+  const md = renderFinalReportMarkdown(data);
+  assert.doesNotMatch(md, /本次运行无自动自愈或换打法记录/);
+  assert.match(md, /pull\/12（rework-patch · merged）/);
+  assert.match(md, /change-approach 恢复/);
+});
+
+test('整合审阅 P1 回归：网页已归档会话卡提供「产物」入口与产物面板（终态报告可预览/下载）', async () => {
+  const fakeNode = tag => {
+    const attrs = {};
+    return {
+      tagName: tag.toUpperCase(), className: '', textContent: '', dataset: {}, children: [], style: {},
+      classList: { add() {}, toggle() {} },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k]; },
+      append(...items) { for (const item of items) this.children.push(typeof item === 'string' ? { textContent: item, children: [] } : item); },
+      prepend(...items) { this.children.unshift(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+      addEventListener() {},
+    };
+  };
+  const walk = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (pred(node)) out.push(node);
+    for (const child of node.children || []) walk(child, pred, out);
+    return out;
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = { createElement: fakeNode, createTextNode: text => ({ textContent: String(text), children: [] }) };
+  globalThis.Option = function Option(text, value) { return { tagName: 'OPTION', textContent: text, value }; };
+  try {
+    const { renderArchivedSessions } = await import('../public/views.mjs');
+    const id = '11111111-1111-4111-8111-111111111111';
+    const record = {
+      id, kind: 'scheduling', project: '/work/nomoto', endStatus: 'closed',
+      createdAt: '2026-12-11T05:00:00.000Z', updatedAt: '2026-12-11T05:52:00.000Z',
+      messages: [{ role: 'user', text: '旧任务', at: '2026-12-11T05:00:00.000Z' }],
+    };
+    const [closedCard] = renderArchivedSessions([record], [{ path: '/work/nomoto' }]);
+    const entry = walk(closedCard, n => n.tagName === 'BUTTON' && n.dataset?.action === 'artifact-list' && n.dataset?.id === id);
+    assert.equal(entry.length, 1, '已归档会话卡必须有「产物」入口');
+    assert.equal(entry[0].textContent, '产物');
+    assert.equal(walk(closedCard, n => n.className === 'artifact-panel').length, 0, '未展开时不渲染产物面板');
+
+    const reportPath = 'docs/2026-12-11-dagrun-abc-report.md';
+    const evil = '<img src=x onerror=alert(1)>.md';
+    const [opened] = renderArchivedSessions([record], [{ path: '/work/nomoto' }], [], {}, {
+      sessionId: id,
+      files: [
+        { path: reportPath, name: 'report.md', size: 2048, kind: 'doc', source: 'dag-final-report', label: 'DAG 终态交付报告' },
+        { path: `docs/${evil}`, name: evil, size: 10, kind: 'doc' },
+      ],
+    });
+    assert.equal(walk(opened, n => n.className === 'artifact-panel').length, 1, '展开后渲染产物面板');
+    const view = walk(opened, n => n.tagName === 'BUTTON' && n.dataset?.action === 'artifact-view' && n.dataset?.path === reportPath && n.dataset?.id === id);
+    assert.equal(view.length, 1, '终态报告可预览');
+    assert.ok(walk(opened, n => n.tagName === 'BUTTON' && n.dataset?.action === 'artifact-download' && n.dataset?.path === reportPath).length, '终态报告可下载');
+    const evilName = walk(opened, n => n.className === 'artifact-name' && n.textContent === `docs/${evil}`);
+    assert.equal(evilName.length, 1, '不可信文件名以纯文本渲染');
+
+    const [otherOpen] = renderArchivedSessions([record], [{ path: '/work/nomoto' }], [], {}, { sessionId: 'other', files: [] });
+    assert.equal(walk(otherOpen, n => n.className === 'artifact-panel').length, 0, '其他会话的面板不串到本卡');
+  } finally {
+    delete globalThis.Option;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
 });

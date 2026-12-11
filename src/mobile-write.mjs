@@ -395,15 +395,28 @@ async function artifactsRoute(res, ctx) {
   const views = Array.isArray(sessions) ? sessions : [];
   const taskOf = view => String(view?.prompt || '').split('\n')[0].trim().slice(0, 40);
   const files = [];
-  for (const view of views) {
+  const seen = new Set();
+  const collect = async (view, extra = {}) => {
+    const id = String(view?.id ?? '');
+    if (!id || seen.has(id)) return;
+    seen.add(id);
     try {
       const found = await ctx.config.schedulingSessions.listSessionArtifacts(view?.id);
       for (const artifact of Array.isArray(found) ? found : []) {
-        const entry = { ...artifact, sessionId: String(view?.id ?? ''), task: taskOf(view) };
+        const entry = { ...artifact, sessionId: id, task: taskOf(view), ...extra };
         files.push(mobileImageExt(artifact?.name || artifact?.path) ? withImageMeta(entry) : entry);
       }
     } catch { /* 单个会话不可读不影响全局聚合 */ }
-  }
+  };
+  for (const view of views) await collect(view);
+  // 已关闭归档会话：listSessionArtifacts 对归档会话只返回 session-artifacts/<id>.json 显式登记产物
+  // （不扫共享目录，#802 隔离边界不变），用户关会话后仍能拿到 DAG 终态报告与交付物。
+  let archived = [];
+  try {
+    const raw = typeof ctx.config.schedulingSessions.listArchived === 'function' ? await ctx.config.schedulingSessions.listArchived() : [];
+    archived = Array.isArray(raw) ? raw : (raw?.sessions || []);
+  } catch { archived = []; }
+  for (const view of archived) await collect(view, { archived: true });
   jsonResponse(res, 200, {
     device: ctx.device,
     files: files

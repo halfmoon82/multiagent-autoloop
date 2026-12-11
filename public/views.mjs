@@ -832,7 +832,7 @@ export function platformOptionLabel(item) {
   return `${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ` · ⚠ 状态未知${item.unavailableReason ? `（${item.unavailableReason}）` : ''}，可试运行` : ''}`;
 }
 // choices：{ 存档 id: 已选平台 id }，由调用方跨轮询保存；重建时据此恢复选中，避免轮询把选择冲回默认。
-export function renderArchivedSessions(archived = [], discoveredProjects = [], platforms = [], choices = {}) {
+export function renderArchivedSessions(archived = [], discoveredProjects = [], platforms = [], choices = {}, artifactsPanel = null) {
   if (!archived.length) return [el('div', 'empty', '还没有已存档的会话。')];
   const known = new Set(discoveredProjects.map(project => projectName(project.path)));
   return archived.map(record => {
@@ -855,6 +855,8 @@ export function renderArchivedSessions(archived = [], discoveredProjects = [], p
     if (record.messages.length > 6) log.prepend(el('div', 'row-meta', `… 更早 ${record.messages.length - 6} 条（继续时会注入最近 10 轮）`));
     if (!record.messages.length) log.append(el('div', 'empty', '没有对话记录。'));
     card.append(log);
+    // 已关闭会话仍可查看其显式登记产物（DAG 终态报告/交付物）：复用活跃会话的产物面板与 artifact-list 动作。
+    if (artifactsPanel && artifactsPanel.sessionId === record.id) card.append(renderArtifactPanel(record.id, artifactsPanel));
     const actions = el('div', 'actions');
     const canContinue = known.has(projectName(record.project));
     const resume = button(canContinue ? '继续调度' : '项目已不可用', 'continue-session', record.id, 'primary', !canContinue);
@@ -869,7 +871,7 @@ export function renderArchivedSessions(archived = [], discoveredProjects = [], p
     if (chosen && !listed.some(option => option.value === chosen)) listed.push(new Option(`${chosen} · ⚠ 当前不在平台清单`, chosen, false, true));
     platform.append(new Option(tiered ? '默认（管理后台设置）' : '中台规则分派', '', false, !chosen), ...listed);
     platform.value = chosen;
-    actions.append(platform, resume);
+    actions.append(platform, resume, button('产物', 'artifact-list', record.id, 'secondary'));
     card.append(actions, el('div', 'row-meta', '继续 = 新建会话并注入最近 10 轮转录，会启动 Codex 消耗模型额度。'));
     return card;
   });
