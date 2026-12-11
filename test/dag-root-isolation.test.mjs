@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createRunStore, ALLOWED_ACTIONS, ROOT_NODE, effectiveAttempt, belongsToRoot } from '../src/dag-run.mjs';
 import { createDagService, mobileDagSummaries } from '../src/dag-service.mjs';
@@ -14,6 +14,24 @@ function fixture(t, prefix = 'isolation') {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return createRunStore({ directory });
 }
+
+test('DAG display uses a fresh verified snapshot for the list and details', async t => {
+  const store = fixture(t);
+  const root = store.createRun(input);
+  const node = store.createNodeRun(root.runId, { nodeId: 'a', role: 'dev' });
+  const service = createDagService({ store });
+  const expected = service.list();
+  const expectedDetail = service.get(root.runId);
+  store.listRuns = () => assert.fail('Display must not use the synchronous directory scan');
+  const snapshot = await service.readSnapshot();
+  assert.deepEqual(snapshot.list(), expected);
+  assert.deepEqual(snapshot.get(root.runId), expectedDetail);
+  store.updateRun(node.runId, { hub: { hubRun: 12 } });
+  assert.equal((await service.readSnapshot()).get(root.runId).nodeRuns[0].hub.hubRun, 12);
+  assert.deepEqual(snapshot.get(root.runId).nodeRuns[0].hub, expectedDetail.nodeRuns[0].hub);
+  writeFileSync(path.join(store.directory, 'damaged.json'), '{}');
+  await assert.rejects(service.readSnapshot(), { code: 'CORRUPT_STATE' });
+});
 
 test('cancelled root cannot be revived through completed child retries or new nodes', t => {
   const store = fixture(t);

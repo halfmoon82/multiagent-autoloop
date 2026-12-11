@@ -3,6 +3,7 @@
 // 纯逻辑 + 可注入存储目录；不执行进程操作、不调用模型、不访问 Hub。
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export const ALLOWED_ACTIONS = Object.freeze([
@@ -351,16 +352,23 @@ export function createRunStore({ directory } = {}) {
     try { return fn(); } finally { locked.delete(runId); }
   };
 
-  const loadFile = file => {
+  const unreadable = error => new DagRunError('CORRUPT_STATE', `run 状态文件损坏（blocked_unknown 语义）：${error.message}`);
+  const parseRun = contents => {
     let raw;
-    try { raw = JSON.parse(readFileSync(file, 'utf8')); }
-    catch (error) { throw new DagRunError('CORRUPT_STATE', `run 状态文件损坏（blocked_unknown 语义）：${error.message}`); }
+    try { raw = JSON.parse(contents); }
+    catch (error) { throw unreadable(error); }
     if (!raw || typeof raw !== 'object' || !text(raw.runId)) throw new DagRunError('CORRUPT_STATE', 'run 状态文件损坏：缺少 runId');
     if (!snapshotIntact(raw.authorizationSnapshot)) {
       const diag = grantDiagnostic(raw.authorizationSnapshot);
       throw new DagRunError('CORRUPT_STATE', `run ${raw.runId} 授权快照 digest 校验失败（${diag.reason}）：${diag.message}`);
     }
     return raw;
+  };
+  const loadFile = file => {
+    let contents;
+    try { contents = readFileSync(file, 'utf8'); }
+    catch (error) { throw unreadable(error); }
+    return parseRun(contents);
   };
   const getRun = runId => loadFile(runFile(text(runId)));
   const saveRun = run => {
@@ -370,13 +378,29 @@ export function createRunStore({ directory } = {}) {
     renameSync(tmp, target);
     return getRun(run.runId);
   };
+  const isRunFile = name => name.endsWith('.json') && !name.startsWith('.');
   const listRuns = () => {
     if (!existsSync(directory)) return [];
     return readdirSync(directory)
-      .filter(name => name.endsWith('.json') && !name.startsWith('.'))
+      .filter(isRunFile)
       // 与 getRun 一致 fail closed：损坏文件直接抛 CORRUPT_STATE，不得让损坏 run 从槽位占用/查重中消失。
       .map(name => loadFile(path.join(directory, name)));
   };
+  async function readRuns() {
+    let names;
+    try { names = (await readdir(directory)).filter(isRunFile); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    const runs = [];
+    // shortcut: 每批最多 16 次文件读取，数量持续增长时改用运行索引。
+    for (let offset = 0; offset < names.length; offset += 16) {
+      const batch = await Promise.all(names.slice(offset, offset + 16).map(async name => {
+        const contents = await readFile(path.join(directory, name), 'utf8').catch(error => { throw unreadable(error); });
+        return parseRun(contents);
+      }));
+      runs.push(...batch);
+    }
+    return runs;
+  }
   const nodeKey = run => `${run.project}${run.planId}${run.nodeId}:${run.role}`;
   const currentRunFor = (project, planId, nodeId, role, rootRunId = null) => {
     const all = listRuns();
@@ -408,6 +432,7 @@ export function createRunStore({ directory } = {}) {
     directory,
     getRun,
     listRuns,
+    readRuns,
 
     slotUsage(project) {
       return listRuns().filter(run => run.project === project && run.slot != null && !isTerminal(run.status)).length;
