@@ -62,8 +62,11 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)]);
         const headers = { 'x-device-token': token, 'x-console-request': '1', 'content-type': 'application/json' };
         try {
-          const issued = await fetchImpl(new URL(`${deviceApi}/sessions/${preview[1]}/preview-ticket`, console.origin), {
-            method: 'POST', headers, redirect: 'error', signal, body: JSON.stringify({ path: url.searchParams.get('path') }),
+          const requested = url.searchParams.get('path');
+          const ticketUrl = new URL(`${deviceApi}/sessions/${preview[1]}/preview-ticket`, console.origin);
+          ticketUrl.searchParams.set('path', requested || '');
+          const issued = await fetchImpl(ticketUrl, {
+            method: 'POST', headers, redirect: 'error', signal, body: JSON.stringify({ path: requested }),
           });
           if (!issued.ok) return fail(issued.status, '预览内容不可用');
           const { ticket } = await issued.json();
