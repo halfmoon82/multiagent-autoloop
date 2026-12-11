@@ -9,9 +9,14 @@ import { redactOptText } from '../src/opt-chain.mjs';
 
 export function createRuntimeOptChain(config, { consoleUrl = config.port > 0 ? `http://127.0.0.1:${config.port}` : process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`, ...dependencies } = {}) {
   const base = localConsoleUrl(consoleUrl);
+  const hasHub = Boolean(config?.hubUrl);
   const sweeper = createOptChainSweeper({ root: config.root,
     postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
     readEvent: event => hubRequest(config, `/v1/events/${event}`, { auth: 'source' }),
+    ...(hasHub ? {
+      readHubState: () => hubRequest(config, '/v1/state'),
+      resumeRule: (name, reason) => hubRequest(config, `/v1/rules/${encodeURIComponent(name)}/resume`, { method: 'POST', body: { reason } }),
+    } : {}),
     wake: async (id, text, origin) => {
       const response = await fetch(`${localConsoleUrl(origin || base)}/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, {
         method: 'POST', headers: { 'x-console-request': '1', 'content-type': 'application/json' },
