@@ -76,6 +76,16 @@ async function resolveBranch({ project }) {
   return stdout.trim() || null;
 }
 
+const reviewClaims = createReviewClaims({ gh: GH });
+
+// 已滚出 /v1/state 首页的终态审阅 run 按 ?before=<id+1> 单次定向取回（与 dag-service collectHubRuns 同口径）。
+async function findHubRun(runId) {
+  const num = Number(runId);
+  if (!Number.isSafeInteger(num) || num <= 0) return null;
+  const snapshot = await hubRequest(config, `/v1/state?before=${num + 1}`);
+  return (snapshot?.runs || []).find(r => Number(r?.id) === num) || null;
+}
+
 const sweeper = createPrReviewSweeper({
   root: config.root,
   readAudit: () => readRecentAudit(path.join(config.root, 'permission-audit.jsonl')),
@@ -84,21 +94,19 @@ const sweeper = createPrReviewSweeper({
   readRules: () => JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules || [],
   postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
   readRuns: async () => (await hubRequest(config, '/v1/state'))?.runs || [],
+  findRun: findHubRun,
   wake: (id, text) => consoleFetch(base, `/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: { text } }),
-  // 僵死审阅自愈（#790）：取消卡住的 run（owner 密钥）并释放占位（gh 评论）。
+  // 僵死审阅自愈（#790）与终态真实 holder 占位即时释放（#938）：取消卡住的 run、读取并精确释放已终态 run 的占位。
   cancelRun: id => hubRequest(config, `/v1/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: {} }),
-  releaseClaim: async ({ repo, pr, holder }) => {
-    const claims = createReviewClaims({ gh: GH });
-    const released = await claims.release({ repo, pr, holder });
-    return released;
-  },
+  inspectClaim: ({ repo, pr }) => reviewClaims.inspect({ repo, pr }),
+  releaseClaim: ({ repo, pr, holder }) => reviewClaims.release({ repo, pr, holder }),
   log: line => console.error(line),
 });
 
 const result = await sweeper.sweep();
 if (options.json === true) console.log(JSON.stringify(result, null, 2));
-else if (result.requested.length || result.reported.length || result.reworked.length || (result.healed || []).length) {
-  console.log(`PR 审阅链：登记审阅 ${result.requested.length}，回传结论 ${result.reported.length}，串返工/复审 ${result.reworked.length}，卡住自愈 ${(result.healed || []).length}。`);
+else if (result.requested.length || result.reported.length || result.reworked.length || (result.healed || []).length || (result.releasedClaims || []).length) {
+  console.log(`PR 审阅链：登记审阅 ${result.requested.length}，回传结论 ${result.reported.length}，串返工/复审 ${result.reworked.length}，卡住自愈 ${(result.healed || []).length}，释放终态占位 ${(result.releasedClaims || []).length}。`);
 } else console.log('没事可做：没有新开的 PR，也没有待回传的审阅结论。');
 for (const error of result.errors) console.error(`  ${error}`);
 process.exit(0);

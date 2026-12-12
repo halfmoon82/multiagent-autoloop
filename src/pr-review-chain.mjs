@@ -132,7 +132,7 @@ export function reviewRequestId({ repo, pr, head }) {
  * 审阅请求的 Hub 事件：subject=pr-<号>（规则提示词按它找 PR），detail 带 pr/branch/author 会话，
  * 供审阅结论回传。type 沿用规则已有的触发类型 chain.pr.review。
  */
-export function buildReviewRequest({ repo, pr, branch, headSha = '', session = null, project = null, round = 1, type = 'chain.pr.review', subject = null } = {}) {
+export function buildReviewRequest({ repo, pr, branch, headSha = '', session = null, project = null, round = 1, type = 'chain.pr.review', subject = null, priorReview = null } = {}) {
   if (!Number.isSafeInteger(Number(pr)) || Number(pr) <= 0) throw new Error('缺少有效的 PR 号');
   const literalRepo = String(repo ?? '').trim();
   const canonical = canonicalizeRepo(literalRepo);
@@ -142,7 +142,16 @@ export function buildReviewRequest({ repo, pr, branch, headSha = '', session = n
     type,
     subject: subject || `pr-${Number(pr)}`,
     summary: clip(`PR #${Number(pr)} 独立审阅（作者会话自动登记，第 ${round} 轮）`, 80),
-    detail: JSON.stringify({ pr: Number(pr), branch: branch ?? null, repo: literalRepo, headSha: headSha || null, authorSession: session, project, round }),
+    detail: JSON.stringify({
+      pr: Number(pr),
+      branch: branch ?? null,
+      repo: literalRepo,
+      headSha: headSha || null,
+      authorSession: session,
+      project,
+      round,
+      ...(priorReview && typeof priorReview === 'object' ? { priorReview } : {}),
+    }),
   };
 }
 
@@ -232,21 +241,22 @@ export function prNumberFromSubject(subject) {
 }
 
 const CLAIM_SCRIPT = fileURLToPath(new URL('../scripts/review-claim.mjs', import.meta.url));
+const LEDGER_SCRIPT = fileURLToPath(new URL('../scripts/ledger-review.mjs', import.meta.url));
 
 /** 给一个项目生成审阅/返工两条规则（仓库名在运行时从事件 detail.repo 取，规则本身不绑定仓库）。 */
 export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
   const name = path.basename(String(project));
-  const claim = verb => `node ${JSON.stringify(CLAIM_SCRIPT)} ${verb} --pr <PR号> --repo <detail.repo> --holder hub-pr-review-<PR号>`;
+  const claim = verb => `node ${JSON.stringify(CLAIM_SCRIPT)} ${verb} --pr <PR号> --repo <detail.repo> --holder hub-pr-review-<runId>-<attempt>`;
   const review = {
     name: `PR独立审阅·${name}`, when: { source, types: [prChainEventType(project, 'review')] }, to: reviewTo, cwd: project, resume: false,
     prompt: [
-      `你是独立 reviewer（非作者视角）。事件 subject=pr-<编号>，detail 含 pr/branch/repo（owner/name）。先确认 detail.repo 与本目录 git remote origin 是同一仓库（halfmoon82/multiagent-autoloop 与 halfmoon82/nomoto 大小写不敏感视为同一仓库），不一致输出第一行「BLOCKED: 仓库不符」后结束。`,
+      `你是独立 reviewer（非作者视角）。事件 subject=pr-<编号>，detail 含 pr/branch/repo（owner/name）；本轮 <runId>-<attempt> 取自资料文件路径 worker/runs/<runId>-<attempt>/context.json（严禁用 PR 号冒充）。先确认 detail.repo 与本目录 git remote origin 是同一仓库（halfmoon82/multiagent-autoloop 与 halfmoon82/nomoto 大小写不敏感视为同一仓库），不一致输出第一行「BLOCKED: 仓库不符」后结束。`,
       `1. 占位：${claim('claim')}。退出码 3 表示他人在审，输出第一行「SKIPPED: 他人占位」后结束；退出码 1 按工具故障处理，不得绕过占位合并。`,
-      `2. 审阅：gh pr view <n> --repo <detail.repo>（若线上尚未完成更名切换报 Could not resolve to a Repository，则按本目录默认远端 halfmoon82/multiagent-autoloop 查询）与 gh pr diff；git fetch origin && git worktree add .worktrees/review-tmp-<n> -b review/tmp-<n> origin/main，合并 origin/<分支> 后亲自复跑测试。测试命令以本项目 AGENTS.md / CLAUDE.md 写明的为准（其次 package.json scripts、Makefile、pytest 配置）；找不到可信的测试命令时不合并，输出第一行「BLOCKED: 测试命令不明」。`,
+      `2. 审阅：gh pr view <n> --repo <detail.repo>（若线上尚未完成更名切换报 Could not resolve to a Repository，则按本目录默认远端 halfmoon82/multiagent-autoloop 查询）与 gh pr diff；git fetch origin && git worktree add .worktrees/review-tmp-<n> -b review/tmp-<n> origin/main，合并 origin/<分支> 后亲自复跑测试。若仓库含 docs/fix-ledger.jsonl，运行 node ${JSON.stringify(LEDGER_SCRIPT)} --root .worktrees/review-tmp-<n> --base origin/main --files-from <diff文件列表> --body-file <PR描述文件> 核查受信任基线台账（verified-by-test 自动举证免手写豁免，可将 proofComment 附入审阅评论；blocked 按 P2 拦截）。测试命令以本项目 AGENTS.md / CLAUDE.md 写明的为准（其次 package.json scripts、Makefile、pytest 配置）；找不到可信的测试命令时不合并，先释放本轮占位再输出第一行「BLOCKED: 测试命令不明」。`,
       `3. 分级：拦截三条件同时满足才算 P0–P2：①会真实发生（worker、作者 Agent 按合作方）；②是本 PR 引入或让其变得可触发的；③后果够级（P0 丢钱/丢数据/泄露隐私或凭据，P1 主流程坏或结果错，P2 常见场景回归）。改到外部不可信输入、多租户、资金、隐私/凭据路径时按对抗场景审，只防外部一方。必然变红的测试按 P1 拦。其余一律 P3，写进「已知后续」，不拦合并。`,
-      `4. 设计稿门：PR 描述含「【设计稿未写死】」「假设」「待主人确认」等字样，或 diff 改了界面却没有主人确认过的设计稿记录 → 不合并，输出第一行「VERDICT: APPROVE-PENDING-CONFIRM」或「NEED-DESIGN-CONFIRM」并列出待确认项。`,
+      `4. 设计稿门：PR 描述含「【设计稿未写死】」「假设」「待主人确认」等字样，或 diff 改了界面却没有主人确认过的设计稿记录 → 不合并，先释放本轮占位再输出第一行「VERDICT: APPROVE-PENDING-CONFIRM」或「NEED-DESIGN-CONFIRM」并列出待确认项。`,
       `5. 合并：P0–P2 清零、gh 报 mergeable 且无冲突、验证全绿，视为已获合并授权（2026-11-30 主人定，2026-12-06 扩展到控制台全部项目），执行 ${claim('merge')} --head <审过的完整提交>。不加 --delete-branch，不删远端分支；不得直接 gh pr merge 或 git push main。退出码 3（审后有新提交/CI 未绿）不合并，如实说明。成功后 git worktree remove .worktrees/review-tmp-<n> --force && git branch -D review/tmp-<n>，输出第一行「MERGED: #<n>」，其后附审阅要点与验证命令结果。`,
-      `6. 有 P0–P2：不合并、保留占位，输出第一行「VERDICT: CHANGES」，其后逐条 findings（编号/文件:行/证据/修法）。全程只动这一个 PR 与其分支。`,
+      `6. 有 P0–P2：不合并，先写 PR 评论并执行 ${claim('release')} 释放本轮占位，再输出第一行「VERDICT: CHANGES」，其后逐条 findings（编号/文件:行/证据/修法）。全程只动这一个 PR 与其分支。`,
     ].join('\n'),
   };
   const rework = {

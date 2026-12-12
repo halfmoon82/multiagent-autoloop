@@ -965,3 +965,161 @@ test('退回调度事件缺 project 且兜底解析不到时仍报原错误', as
     await assert.rejects(runConsoleWorker({ ...f.turn, contextFile }, f.client), /调度项目资料缺失或不一致（scheduling:card-delegate:399）/);
   } finally { f.manager.dispose(); }
 });
+
+test('PR 复审优先续接上一轮审阅会话核对返工增量；不可续接时自动回退新开独立审阅并注入上轮结论摘要（#938）', async () => {
+  // 路径 1：loadSession 可用且启动器一致 → 优先通过 console-worker-continuations 续接上一轮审阅会话
+  const f = workerFixture(index => ({
+    sessionId: `review-acp-${index}`,
+    loadSession: true,
+    updates: [{
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: index === 0 ? 'VERDICT: CHANGES\n1. P1 src/x.mjs:9 缺空值校验' : 'MERGED: #42' },
+    }],
+  }));
+  const r1Context = path.join(f.root, 'worker', 'runs', '5001-1', 'context.json');
+  const r2Context = path.join(f.root, 'worker', 'runs', '5002-1', 'context.json');
+  mkdirSync(path.dirname(r1Context), { recursive: true });
+  mkdirSync(path.dirname(r2Context), { recursive: true });
+  writeFileSync(r1Context, JSON.stringify({
+    events: [{
+      id: 'console:pr-review:o_r:42:sha1',
+      type: 'chain.pr.review',
+      subject: 'pr-42',
+      detail: JSON.stringify({ pr: 42, branch: 'feat/x', repo: 'o/r', headSha: 'sha1', project: f.root, round: 1 }),
+    }],
+  }));
+  const r1Out = [];
+  try {
+    await runConsoleWorker({ ...f.turn, contextFile: r1Context, prompt: '执行 PR #42 独立审阅' }, { ...f.client, emit: v => r1Out.push(v) });
+    const round1ContinuationId = r1Out.at(-1).session;
+    assert.ok(round1ContinuationId);
+
+    writeFileSync(r2Context, JSON.stringify({
+      events: [{
+        id: 'console:pr-review:o_r:42:rework-5001',
+        type: 'chain.pr.review',
+        subject: 'pr-42',
+        detail: JSON.stringify({
+          pr: 42,
+          branch: 'feat/x',
+          repo: 'o/r',
+          headSha: 'rework-5001',
+          project: f.root,
+          round: 2,
+          priorReview: {
+            runId: 5001,
+            round: 1,
+            headSha: 'sha1',
+            verdict: 'changes',
+            summary: 'VERDICT: CHANGES\n1. P1 src/x.mjs:9 缺空值校验',
+            continuationId: round1ContinuationId,
+          },
+        }),
+      }],
+    }));
+    const r2Reply = await runConsoleWorker({ ...f.turn, contextFile: r2Context, prompt: '执行 PR #42 独立审阅' }, f.client);
+    assert.equal(r2Reply, 'MERGED: #42');
+    assert.equal(f.fakes.length, 2);
+    assert.ok(
+      f.fakes[1].requests.some(item => item.method === 'session/load' && item.params.sessionId === 'review-acp-0'),
+      '第 2 轮复审必须优先通过 session/load 续接第 1 轮审阅会话',
+    );
+    const r2Prompt = f.fakes[1].requests.find(item => item.method === 'session/prompt').params.prompt[0].text;
+    assert.match(r2Prompt, /返工增量/);
+  } finally {
+    f.manager.dispose();
+  }
+
+  // 路径 2：原续接档案不可用或宿主不支持 loadSession → 自动回退新开独立审阅（session/new）并注入上轮结论摘要
+  const g = workerFixture(index => ({
+    sessionId: `fallback-acp-${index}`,
+    loadSession: false,
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'VERDICT: CLEAN sha2' } }],
+  }));
+  const fbContext = path.join(g.root, 'worker', 'runs', '6002-1', 'context.json');
+  mkdirSync(path.dirname(fbContext), { recursive: true });
+  // 写入一份合法档案但 ACP loadSession=false，验证即使 session/load 阶段拒绝也能自动回退新开独立审阅
+  const staleId = randomUUID();
+  mkdirSync(path.join(g.root, 'console-worker-continuations'), { recursive: true });
+  writeFileSync(path.join(g.root, 'console-worker-continuations', `${staleId}.json`), JSON.stringify({
+    binding: JSON.stringify([g.root, g.command, null]),
+    scheduling: false,
+    parentSession: null,
+    session: { sessionId: 'old-review-session' },
+    reply: 'VERDICT: CHANGES\n1. P2 src/y.mjs:33 漏释放句柄',
+    resumeBinding: { cwd: g.root, command: g.command, model: null, launchBinding: [], launchIdentity: null },
+  }));
+  writeFileSync(fbContext, JSON.stringify({
+    events: [{
+      id: 'console:pr-review:o_r:88:rework-6001',
+      type: 'chain.pr.review',
+      subject: 'pr-88',
+      detail: JSON.stringify({
+        pr: 88,
+        branch: 'fix/y',
+        repo: 'o/r',
+        headSha: 'rework-6001',
+        project: g.root,
+        round: 2,
+        priorReview: {
+          runId: 6001,
+          round: 1,
+          headSha: 'abc1111',
+          verdict: 'changes',
+          summary: 'VERDICT: CHANGES\n1. P2 src/y.mjs:33 漏释放句柄',
+          continuationId: staleId,
+        },
+      }),
+    }],
+  }));
+  const fbOut = [];
+  try {
+    const fbReply = await runConsoleWorker({ ...g.turn, contextFile: fbContext, prompt: '执行 PR #88 独立审阅' }, { ...g.client, emit: v => fbOut.push(v) });
+    assert.equal(fbReply, 'VERDICT: CLEAN sha2');
+    const newSessionFake = g.fakes.at(-1);
+    assert.ok(newSessionFake.requests.some(item => item.method === 'session/new'), '不可续接时必须自动回退 session/new 新开独立审阅');
+    const fbPrompt = newSessionFake.requests.find(item => item.method === 'session/prompt').params.prompt[0].text;
+    assert.match(fbPrompt, /P2 src\/y\.mjs:33 漏释放句柄/, '回退新开时必须注入上一轮审阅结论摘要');
+    const startedEvents = fbOut.filter(item => item.started === true);
+    assert.equal(startedEvents.length, 1, '回退新开只对最终真实启动的会话发一次 started');
+  } finally {
+    g.manager.dispose();
+  }
+
+  // 路径 3：Claude/Codex 原生 ACP 返回 "No conversation found..." / "no rollout found..." 时同样识别为确定性续接拒绝并回退新开
+  for (const loadErr of ['No conversation found with session ID: old-review-session', 'no rollout found for thread id old-review-session']) {
+    const root = mkdtempSync(path.join(tmpdir(), 'worker-review-load-err-'));
+    try {
+      const project = path.join(root, 'project');
+      mkdirSync(project, { recursive: true });
+      execFileSync('git', ['init', project], { stdio: 'ignore' });
+      const command = [process.execPath, 'acp'];
+      const rulesFile = path.join(root, 'rules.json');
+      writeFileSync(rulesFile, JSON.stringify({ agents: { reviewer: { worker: 'w', use: 'console-acp', access: 'edit', command } }, rules: [] }));
+      const contId = randomUUID();
+      mkdirSync(path.join(root, 'console-worker-continuations'), { recursive: true });
+      const realProject = realpathSync.native(project);
+      writeFileSync(path.join(root, 'console-worker-continuations', `${contId}.json`), JSON.stringify({
+        binding: JSON.stringify([realProject, command, null]),
+        scheduling: false,
+        parentSession: null,
+        session: { sessionId: 'old-review-session' },
+        reply: 'VERDICT: CHANGES',
+        resumeBinding: { cwd: realProject, command, model: null, launchBinding: [], launchIdentity: null },
+      }));
+      const requests = new ConsoleWorkerRequests({
+        start: async () => { throw new Error(loadErr); },
+        list: () => [],
+      });
+      await assert.rejects(
+        requests.start({ root, rulesFile, projectRoots: [root] }, {
+          requestId: randomUUID(), command, cwd: project, prompt: '复审', resume: contId,
+        }),
+        /requires a completed matching worker request/,
+        loadErr,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
