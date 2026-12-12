@@ -1,16 +1,16 @@
 {
   "plan_id": "2026-12-12-opt-chain-frozen-snapshot",
-  "title": "优化编排冻结快照、Mac 客户端体验、三端卡片即时反馈、控制台轮询降载、会话定时流与审阅自动举证（#921 #904 #905 #907 #926 #931 #909 #935 #938）",
+  "title": "优化编排冻结快照、Mac 客户端体验、三端卡片即时反馈、控制台轮询降载、会话保序去轮询闹钟与审阅自动举证（#921 #904 #905 #907 #926 #931 #909 #935 #938）",
   "status": "confirmed",
   "confirmed_on": "2026-12-12",
-  "decisionRef": "conversation:076ea445-c693-4f19-bccd-634331753e2e 卡 338 主人选择「同意，按这个方向做第 4 条」（2026-12-12T01:46Z）及第 22 轮并入 Mac 客户端问题；设计会话决策卡 dag4-scope-boundary 主人选定「全部纳入第 4 条一次做完」（App 卡片，2026-12-12T07:54:43.647Z）并于 2026-12-12T08:36:55Z 回复「已确认并放行」升级为 revision 5（含 #935 → #941、#938 → #942 及 5 面可交互原型）",
+  "decisionRef": "conversation:076ea445-c693-4f19-bccd-634331753e2e 卡 338 与第 22 轮；设计会话决策卡 dag4-scope-boundary 主人选定「全部纳入第 4 条一次做完」（2026-12-12T07:54:43.647Z）并放行；2026-12-12T09:58:13Z 主人挑战耗 Token 轮询闹钟后指示「第二套机制就整体去掉」，升至 revision 6（废除调度自设轮询 timers、补齐后台 202 建链失败 0 Token 唤醒、原型瘦身回 4 个设计面）",
   "documents": {
     "prd": "docs/2026-12-12-opt-chain-frozen-snapshot-prd.md",
     "spec": "docs/2026-12-12-opt-chain-frozen-snapshot-spec.md",
     "issues": "docs/2026-12-12-opt-chain-frozen-snapshot-issues.md"
   },
   "optionalHighRiskActions": [],
-  "revision": 5,
+  "revision": 6,
   "epic_issue": 921,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/921",
   "nodes": [
@@ -206,36 +206,31 @@
     },
     {
       "id": "scheduling-turn-and-timer-stream",
-      "title": "调度会话连发消息保序不丢回复，定时复查进展可折叠入会话流（#935）",
+      "title": "调度会话连发保序不丢回复、废除耗 Token 轮询闹钟并补齐后台 202 建链失败 0 Token 唤醒（#935）",
       "depends_on": [
         "dag-fallback-and-utf8-stream",
-        "console-poll-performance"
+        "console-poll-performance",
+        "review-claim-and-ledger-proof"
       ],
       "integration_after": [],
       "parallel_group": "wave-3",
       "status": "planned",
       "complexity": "heavy",
       "contract": {
-        "input": "#935 与 Spec §5；设计面 session-timer-progress。依赖 dag-fallback-and-utf8-stream 与 console-poll-performance（传递晚于 card-answer-feedback），串行修改 scheduling-session.mjs、session-archive.mjs 与 public/views.mjs。",
-        "output": "（1）src/scheduling-session.mjs：同一 Hub 调度会话在途轮次未完成时新消息进入会话级有序队列按 FIFO 接棒，record.hub 维护 pendingEventIds[] 与 reconciledRunIds[] 按序逐条对账写入 messages，消除单槽 lastEventId 被后发消息覆盖及同线程并发抢占。（2）src/session-archive.mjs：原子写临时文件加 randomUUID() 防止同进程异步写撞文件名，持久化消息 meta。（3）对账 subject=scheduling:<id> 已完成 timer.due run 按 runId 幂等写入会话流（meta: { source: 'timer', runId, noChange }）；public/views.mjs（含 Mac）与 mobile/app/www/pages/sessions.mjs 默认折叠展示「定时复查」，连续 noChange 空轮自动合并为「定时复查 · 连续 N 次无新变化」。",
-        "error_behavior": "对账异常保持幂等重试、不丢在队消息、不伪造未完成轮结论；旧存档无 meta 字段原样兼容渲染。",
-        "acceptance_example": "npm test（含新增 test/scheduling-turn-timer-stream.test.mjs）与 npm run test:browser 全绿：10 秒连发两条消息双回复按时间顺序完整留存；timer.due 有进展可折叠展开、连续空轮合并计数三端一致。",
+        "input": "#935 与 Spec §5（revision 6 纯后端瘦身，无 UI 文件、无设计面）。依赖 dag-fallback-and-utf8-stream、console-poll-performance 与 review-claim-and-ledger-proof，串行修改 scheduling-session.mjs、session-archive.mjs、dag-service.mjs 与 console-acp-worker.mjs。",
+        "output": "（1）src/scheduling-session.mjs：同一 Hub 调度会话在途轮次未完成时新消息进入会话级有序队列按 FIFO 接棒，record.hub 维护 pendingEventIds[] 与 reconciledRunIds[] 将用户消息及第一套无模型巡检投向 subject=scheduling:<id> 的唤醒处理回复全部按序逐条写入 messages，消除单槽 lastEventId 覆盖丢回复。（2）src/session-archive.mjs：原子写临时文件加 randomUUID() 防同进程并发撞文件名。（3）整体去掉第二套耗 Token 调度轮询闹钟：buildSchedulingPrompt 明确禁止调度会话为盯开发/审阅自设 timers；src/console-acp-worker.mjs 在调度轮（scheduling===true）回执出口自动剥离 agent-autoloop JSON 块中的 timers 数组（不改上游 Hub 内核，零空轮大模型唤醒）。（4）src/dag-service.mjs：后台 202 异步 createNow 失败（stage==='failed'）时自动向该项目活跃调度会话投递幂等 scheduling.message（0 Token 事件唤醒自愈），补齐第一套无模型巡检最后 1% 闭环。",
+        "error_behavior": "对账异常保持幂等重试、不丢在队消息；剥离调度 timers 时不破坏同块内合法 events/cards 回执；非调度轮回执原样保持；不改上游 Hub 内核。",
+        "acceptance_example": "npm test 全绿（新增 test/scheduling-turn-order-no-timers.test.mjs）：10 秒连发两条消息双回复按时间顺序完整留存；第一套巡检被动唤醒回复可见；调度轮回执含 timers 时被安全剥离且保留 events/cards；后台 202 建链失败自动触发一次幂等唤醒事件。",
         "files": [
           "src/scheduling-session.mjs",
           "src/session-archive.mjs",
-          "public/views.mjs",
-          "public/styles.css",
-          "mobile/app/www/pages/sessions.mjs",
-          "mobile/app/www/pages/sessions.css",
-          "test/scheduling-turn-timer-stream.test.mjs",
+          "src/console-acp-worker.mjs",
+          "src/dag-service.mjs",
+          "test/scheduling-turn-order-no-timers.test.mjs",
           "test/scheduling-session.test.mjs",
-          "test/session-archive.test.mjs"
-        ],
-        "design": {
-          "surfaceIds": [
-            "session-timer-progress"
-          ]
-        }
+          "test/session-archive.test.mjs",
+          "test/dag-service.test.mjs"
+        ]
       },
       "issue": 941,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/941"
@@ -272,7 +267,7 @@
     },
     {
       "id": "integration-review",
-      "title": "第 4 条只读整合审阅：冻结快照、Mac 体验、三端卡片、轮询性能、会话定时流与审阅自动举证",
+      "title": "第 4 条只读整合审阅：冻结快照、Mac 体验、三端卡片、轮询性能、会话保序去轮询闹钟与审阅自动举证",
       "depends_on": [
         "opt-frozen-snapshot-workspace",
         "mac-notify-and-badge",
@@ -290,8 +285,8 @@
       "integration_review": true,
       "read_only": true,
       "contract": {
-        "input": "第 4 条全部 8 个业务节点已合入 main，对照 PRD/Spec（revision 5）与已批准的 5 面设计基线。",
-        "output": "只读复审全部 8 个业务节点及跨节点衔接（快照树基线与断点续棒、已答卡片三端角标同口径、轮询预序列化缓存与客户端兼容、同会话消息保序与定时折叠合并、审阅真实 holder 终态释放与台账受信任 base 自动跑测）；实跑 npm test、npm run test:browser、npm --prefix desktop test 全绿。",
+        "input": "第 4 条全部 8 个业务节点已合入 main，对照 PRD/Spec（revision 6）与已批准的 4 面设计基线。",
+        "output": "只读复审全部 8 个业务节点及跨节点衔接（快照树基线与断点续棒、已答卡片三端角标同口径、轮询预序列化缓存与客户端兼容、同会话消息保序 + 调度轮询 timers 剥离归零 + 后台 202 建链失败唤醒、审阅真实 holder 终态释放与台账受信任 base 自动跑测）；实跑 npm test、npm run test:browser、npm --prefix desktop test 全绿。",
         "error_behavior": "发现 P0–P2 阻断收口并在原 run 返工；不部署、不打 tag、不重启控制台。",
         "acceptance_example": "三套验收命令全绿，P0–P2 为 0。",
         "files": []

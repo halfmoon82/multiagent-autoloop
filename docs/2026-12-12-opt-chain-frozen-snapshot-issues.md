@@ -1,8 +1,8 @@
-# Issues：第 4 条 DAG（优化编排冻结快照、Mac 体验、卡片反馈、轮询降载、会话定时流与审阅自动举证）
+# Issues：第 4 条 DAG（优化编排冻结快照、Mac 体验、卡片反馈、轮询降载、会话保序去轮询闹钟与审阅自动举证）
 
 - 总括：[#921](https://github.com/halfmoon82/multiagent-autoloop/issues/921)
 - 计划：[docs/dag-plans/2026-12-12-opt-chain-frozen-snapshot.json](dag-plans/2026-12-12-opt-chain-frozen-snapshot.json)
-- 当前修订：revision 5（8 个业务节点 + 1 个只读整合审阅节点；5 面离线交互设计原型已就绪待主人点卡/口头批准摘要）。
+- 当前修订：revision 6（8 个业务节点 + 1 个只读整合审阅节点；废除耗 Token 的调度轮询闹钟并恢复干净 4 面离线交互原型，待主人批准设计摘要）。
 
 | 子 Issue | 节点 ID | 依赖 | 设计面 | 关键验收 |
 | --- | --- | --- | --- | --- |
@@ -12,7 +12,7 @@
 | [#929](https://github.com/halfmoon82/multiagent-autoloop/issues/929) | `dag-fallback-and-utf8-stream` | 无 | `dag-node-fallback` | #907 #926：旧控制台兜底显示已上报执行者与模型；ACP 分段流式回复无汉字乱码。 |
 | [#936](https://github.com/halfmoon82/multiagent-autoloop/issues/936) | `card-answer-feedback` | 无 | `card-answer-feedback` | #931：三端点击即显示已提交、确认后已回答并扣减未作答角标、失败回滚、重复提交明示、成功刷新/手动清旧报错、真实项目名。 |
 | [#937](https://github.com/halfmoon82/multiagent-autoloop/issues/937) | `console-poll-performance` | `card-answer-feedback` | 无 | #909：预序列化缓存与并发 miss 合并、兼容有/无条件头客户端、默认列表减重 ≥70%、心跳延迟受控。 |
-| [#941](https://github.com/halfmoon82/multiagent-autoloop/issues/941) | `scheduling-turn-and-timer-stream` | `dag-fallback-and-utf8-stream`, `console-poll-performance` | `session-timer-progress` | #935：同会话连发消息按序排队对账不吞回复、同进程写档防撞、定时复查进展折叠展示且连续空轮自动合并。 |
+| [#941](https://github.com/halfmoon82/multiagent-autoloop/issues/941) | `scheduling-turn-and-timer-stream` | `dag-fallback-and-utf8-stream`, `console-poll-performance`, `review-claim-and-ledger-proof` | 无 | #935：同会话连发消息按序排队入档不吞回复、被动事件唤醒回复进聊天流、剥离并禁止调度轮询 `timers`（0 空轮 Token）、补齐后台 202 建链失败 0 Token 自动唤醒。 |
 | [#942](https://github.com/halfmoon82/multiagent-autoloop/issues/942) | `review-claim-and-ledger-proof` | 无 | 无 | #938：审阅 run 终态即按真实 holder 释放占位、复审优先续接原审阅上下文、台账从 base 取信实跑回归测试免机械手写豁免。 |
 | [#930](https://github.com/halfmoon82/multiagent-autoloop/issues/930) | `integration-review` | 全部 8 个业务节点 | 无 | 只读整合审阅；核对全部 8 项业务与跨节点契约，三套总测试全绿且 P0–P2 为 0。 |
 

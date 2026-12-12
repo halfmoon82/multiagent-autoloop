@@ -4,15 +4,15 @@
   "artifacts": [
     {
       "path": "docs/2026-12-12-mac-client-design.html",
-      "sha256": "e70cd5e2acfe6bf20572fa0665e6b7be1e884f1f278324870de0eb6a9297f0e4"
+      "sha256": "65ad0026804d84d8251f722f523d1ee4d7470cf7fd9a0a0d564463e2d2699654"
     },
     {
       "path": "docs/2026-12-12-mac-client-design.png",
-      "sha256": "cd62a3f909ad481754aba1f758ac368fb555f4031d3ef99675ca16a6d0c6a99b"
+      "sha256": "5c5d72e4332165c8716563be3d72b997f7f4946af0739fe2332040a6e5174100"
     },
     {
       "path": "docs/design/2026-12-12-opt-chain-frozen-snapshot/verifiers/mac-client.verify.mjs",
-      "sha256": "497442fabfa7296251ea111e9884c949183b5cbe49979a47e7e551bd48b57f2a"
+      "sha256": "fd156618a2e2cd358bed7943904e61a5c1538be9bbcd1368f4f06b1f9da690ae"
     },
     {
       "path": "docs/design/2026-12-12-opt-chain-frozen-snapshot/verifiers/mac-client-fallback.mjs",
@@ -121,30 +121,6 @@
         "successful-refresh",
         "dismiss-error",
         "reset-card"
-      ],
-      "referencePaths": [
-        "docs/2026-12-12-mac-client-design.html"
-      ]
-    },
-    {
-      "id": "session-timer-progress",
-      "route": "网页 / 手机 / Mac：调度会话连发保序回复与可折叠定时复查进展",
-      "viewports": [
-        "1440x900",
-        "390x844"
-      ],
-      "states": [
-        "ordered-replies",
-        "timer-collapsed",
-        "timer-expanded",
-        "idle-merged"
-      ],
-      "interactions": [
-        "send-burst-messages",
-        "append-timer-progress",
-        "append-idle-timer",
-        "toggle-timer-fold",
-        "reset-session-stream"
       ],
       "referencePaths": [
         "docs/2026-12-12-mac-client-design.html"

@@ -36,43 +36,45 @@ function payload(project, node, directory) {
   return { worktree: project, designBaseline: loadDesignManifest({ projectRoot: project, manifestPath }), contract: node.contract.design, evidenceDir: path.join(project, directory) };
 }
 
-test('未批准的真实设计仍拒绝加载；临时假批准可加载 revision 5 并完整唯一覆盖', t => {
-  assert.equal(plan.revision, 5);
+test('未批准的真实设计仍拒绝加载；临时假批准可加载 revision 6 并完整唯一覆盖', t => {
+  assert.equal(plan.revision, 6);
   const unapproved = fixture(t, { approve: false });
   assert.equal(existsSync(path.join(unapproved, plan.design.approvalPath)), false);
   assert.throws(() => loadNativePlan({ projectRoot: unapproved, planId }), error => error.code === 'DESIGN_FILE_MISSING' && error.message.includes('批准'));
   const project = fixture(t);
   const loaded = loadNativePlan({ projectRoot: project, planId });
   const coverage = assertDesignCoverage(loaded);
-  assert.deepEqual(coverage.nodeIds, ['mac-notify-and-badge', 'mac-download-panel', 'dag-fallback-and-utf8-stream', 'card-answer-feedback', 'scheduling-turn-and-timer-stream']);
-  assert.ok(coverage.covered > 35);
+  assert.deepEqual(coverage.nodeIds, ['mac-notify-and-badge', 'mac-download-panel', 'dag-fallback-and-utf8-stream', 'card-answer-feedback']);
+  assert.ok(coverage.covered > 30);
   assert.deepEqual(loaded.nodes.find(node => node.id === 'mac-download-panel').depends_on, ['mac-notify-and-badge']);
 });
 
-test('卡片、性能、会话流节点按写范围串行避免冲突，审阅优化无 UI 文件，整合审阅覆盖全部 8 个业务节点', () => {
+test('卡片、性能、会话保序与去轮询闹钟节点按写范围串行避免冲突，后三者无 UI 文件，整合审阅覆盖全部 8 个业务节点', () => {
   const card = plan.nodes.find(node => node.id === 'card-answer-feedback');
   const performance = plan.nodes.find(node => node.id === 'console-poll-performance');
-  const timerStream = plan.nodes.find(node => node.id === 'scheduling-turn-and-timer-stream');
+  const turnOrder = plan.nodes.find(node => node.id === 'scheduling-turn-and-timer-stream');
   const reviewProof = plan.nodes.find(node => node.id === 'review-claim-and-ledger-proof');
   assert.ok(card, '缺少 #931 节点');
   assert.ok(performance, '缺少 #909 节点');
-  assert.ok(timerStream, '缺少 #935 节点');
+  assert.ok(turnOrder, '缺少 #935 节点');
   assert.ok(reviewProof, '缺少 #938 节点');
   assert.deepEqual(card.contract.design.surfaceIds, ['card-answer-feedback']);
-  assert.deepEqual(timerStream.contract.design.surfaceIds, ['session-timer-progress']);
   assert.ok(card.contract.files.includes('src/server.mjs'));
   assert.ok(performance.contract.files.includes('src/server.mjs'));
   assert.ok(performance.depends_on.includes(card.id));
-  assert.ok(timerStream.depends_on.includes('dag-fallback-and-utf8-stream'));
-  assert.ok(timerStream.depends_on.includes('console-poll-performance'));
+  assert.ok(turnOrder.depends_on.includes('dag-fallback-and-utf8-stream'));
+  assert.ok(turnOrder.depends_on.includes('console-poll-performance'));
+  assert.ok(turnOrder.depends_on.includes('review-claim-and-ledger-proof'));
   assert.ok(!performance.contract.design);
+  assert.ok(!turnOrder.contract.design);
   assert.ok(!reviewProof.contract.design);
-  assert.ok(performance.contract.files.every(file => !/^(public|mobile|desktop)\//.test(file)));
-  assert.ok(reviewProof.contract.files.every(file => !/^(public|mobile|desktop)\//.test(file)));
+  for (const pureBackend of [performance, turnOrder, reviewProof]) {
+    assert.ok(pureBackend.contract.files.every(file => !/^(public|mobile|desktop)\//.test(file)), pureBackend.id);
+  }
   const business = plan.nodes.filter(node => node.id !== 'integration-review');
   assert.equal(business.length, 8);
   assert.deepEqual(new Set(plan.nodes.find(node => node.id === 'integration-review').depends_on), new Set(business.map(node => node.id)));
-  assert.ok(card.issue > 0 && performance.issue > 0 && timerStream.issue > 0 && reviewProof.issue > 0);
+  assert.ok(card.issue > 0 && performance.issue > 0 && turnOrder.issue > 0 && reviewProof.issue > 0);
 });
 
 test('原型交互脚本缺失时主 verifier 拒绝，即使所有静态标注仍存在', async t => {

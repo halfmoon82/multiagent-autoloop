@@ -21,10 +21,6 @@ const IMPLEMENTATION = {
     files: ['public/app.mjs', 'mobile/app/www/app.mjs', 'src/server.mjs'],
     groups: [['已提交，等会话接手'], ['已回答：'], ['这张卡已经回答过了'], ['project']],
   },
-  'session-timer-progress': {
-    files: ['public/views.mjs', 'mobile/app/www/pages/sessions.mjs', 'src/scheduling-session.mjs'],
-    groups: [['定时复查'], ['无新变化', '无变化'], ['pendingEvents', 'reconciledRunIds']],
-  },
 };
 
 // 在 verifier 子进程内实跑已冻结的原型模型，单次有界；DOM 点击由 browser 回归单独验收。
@@ -64,15 +60,6 @@ export function prototypeTransitions(document, surfaceId) {
       check('real-project', s.card.project === 'FDE');
       d('successful-refresh'); check('refreshed', !s.staleError);
       d('reset-card'); d('dismiss-error'); check('dismissed', !s.staleError);
-    `,
-    'session-timer-progress': `
-      d('send-burst-messages');
-      check('ordered-replies', s.stream.burstSent && s.stream.messages.map(m => m.id).join(',') === 'u0,a0,u1,a1,u2,a2');
-      d('toggle-timer-fold'); check('timer-expanded', s.stream.timerExpanded === true);
-      d('toggle-timer-fold'); check('timer-collapsed', s.stream.timerExpanded === false);
-      d('append-timer-progress'); check('timer-progress', s.stream.timerSummaries.length === 2);
-      d('append-idle-timer'); check('idle-merged', s.stream.idleMergedCount === 3);
-      d('reset-session-stream'); check('stream-reset', !s.stream.burstSent && s.stream.idleMergedCount === 2);
     `,
   };
   if (!scenarios[surfaceId]) return [{ id: 'scenario-present', ok: false }];
