@@ -181,4 +181,10 @@ test('静态回写 index.html：未接入日志时如实渲染「暂未接入」
   assert.doesNotMatch(activeHtml, /暂未接入/);
   assert.deepEqual(readdirSync(dir), ['index.html'], '原子替换后不残留临时文件');
   assert.equal(existsSync(htmlFile), true);
+
+  // 3) 异常非数值 uniqueIps 回退为 0，绝不渲染出 NaN
+  updateLandingPageStats({ htmlPath: htmlFile, summary: { connected: true, uniqueIps: 'invalid-number' } });
+  const safeHtml = readFileSync(htmlFile, 'utf8');
+  assert.doesNotMatch(safeHtml, /NaN/);
+  assert.match(safeHtml, /累计已有 <strong>0<\/strong> 个独立 IP/);
 });

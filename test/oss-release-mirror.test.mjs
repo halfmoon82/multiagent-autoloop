@@ -8,7 +8,9 @@ import test from 'node:test';
 import {
   MAX_ASSET_BYTES,
   MirrorError,
+  createGithubReleaseStore,
   createLocalOssStore,
+  inspectAndVerifyLocalAssets,
   parseReleaseTag,
   streamSha256,
   syncSingleRelease,
@@ -378,4 +380,71 @@ test('CLI 与发布打包守门：未带 --confirm-publish 拒绝真实发布，
   assert.equal(refreshed.ok, true);
   assert.equal(refreshed.summary.uniqueIps, 1);
   assert.match(readFileSync(siteCopy, 'utf8'), /累计已有 <strong>1<\/strong> 个独立 IP/);
+});
+
+test('信任边界加固：GitHub 回读不向任意外链泄露令牌、冲突校验文件阻断、切换阶段异常落盘状态', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'oss-mirror-hardening-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1) 非法 repo 标识立即拦截
+  assert.throws(() => createGithubReleaseStore({ repo: '../evil/repo' }), MirrorError);
+
+  // 2) openAssetStream：有 id+token 时走受控 API 资产端点；无 id 走公开 downloadUrl 时绝不附带 Authorization 头，且拦截非 GitHub 域名
+  const seenCalls = [];
+  const fakeFetch = async (url, init = {}) => {
+    seenCalls.push({ url: String(url), headers: init.headers || {} });
+    return new Response('asset-bytes', { status: 200 });
+  };
+  const gh = createGithubReleaseStore({
+    repo: 'halfmoon82/nomoto',
+    token: 'test-token-value',
+    fetchImpl: fakeFetch,
+  });
+
+  const s1 = await gh.openAssetStream({ id: 99, downloadUrl: 'https://github.com/halfmoon82/nomoto/releases/download/v2.0.0/a.tar.gz' });
+  await streamSha256(s1);
+  assert.equal(seenCalls[0].url, 'https://api.github.com/repos/halfmoon82/nomoto/releases/assets/99');
+  assert.equal(seenCalls[0].headers.accept, 'application/octet-stream');
+  assert.equal(seenCalls[0].headers.authorization, 'Bearer test-token-value');
+
+  const s2 = await gh.openAssetStream({ downloadUrl: 'https://github.com/halfmoon82/nomoto/releases/download/v2.0.0/a.tar.gz' });
+  await streamSha256(s2);
+  assert.equal(seenCalls[1].headers.authorization, undefined, '公开 browser_download_url 回读不得携带 Bearer 令牌');
+
+  await assert.rejects(
+    () => gh.openAssetStream({ downloadUrl: 'https://evil.example.com/a.tar.gz' }),
+    err => err instanceof MirrorError && err.code === 'GITHUB_UNTRUSTED_DOWNLOAD_URL'
+  );
+
+  // 3) 多个校验文件对同一安装包声明冲突摘要时必须阻断
+  const pkgPath = join(dir, 'NoMoTo-2.1.0-arm64.dmg');
+  const sum1 = join(dir, 'NoMoTo-2.1.0-arm64.dmg.sha256');
+  const sum2 = join(dir, 'SHA256SUMS-2.1.0');
+  const pkgBuf = Buffer.from('dmg-content');
+  writeFileSync(pkgPath, pkgBuf);
+  writeFileSync(sum1, `${'0'.repeat(64)}  NoMoTo-2.1.0-arm64.dmg\n`);
+  writeFileSync(sum2, `${sha256Hex(pkgBuf)}  NoMoTo-2.1.0-arm64.dmg\n`);
+  await assert.rejects(
+    () => inspectAndVerifyLocalAssets('desktop', [pkgPath, sum1, sum2]),
+    err => err instanceof MirrorError && err.code === 'LOCAL_CHECKSUM_MISMATCH'
+  );
+
+  // 4) 阶段 3 写入 catalog.json 异常时也必须将失败状态持久化到 stateFile
+  const stateFile = join(dir, 'switch-fail-state.json');
+  const ossStore = createLocalOssStore(join(dir, 'oss'));
+  const githubStore = makeFakeGithubStore();
+  const failSwitchOss = {
+    ...ossStore,
+    async putAtomic(relPath, content) {
+      if (relPath === 'catalog.json') throw new Error('catalog write interrupted');
+      return ossStore.putAtomic(relPath, content);
+    },
+  };
+  writeFileSync(sum1, `${sha256Hex(pkgBuf)}  NoMoTo-2.1.0-arm64.dmg\n`);
+  await assert.rejects(
+    () => syncSingleRelease({ tag: 'desktop-v2.1.0', notes: VALID_NOTES, assets: [pkgPath, sum1], githubStore, ossStore: failSwitchOss, stateFile }),
+    /catalog write interrupted/
+  );
+  const persisted = JSON.parse(readFileSync(stateFile, 'utf8'));
+  assert.equal(persisted.tags['desktop-v2.1.0'].status, 'partial_failed');
 });

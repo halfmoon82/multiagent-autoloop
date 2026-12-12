@@ -24,6 +24,18 @@ export const DEFAULT_GITHUB_REPO = 'halfmoon82/nomoto';
 const DEFAULT_CHUNK_BYTES = 64 * 1024;
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
 const SAFE_ASSET_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const GITHUB_REPO_RE = /^(?!\.\.?\/)[A-Za-z0-9_.-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/;
+
+function isTrustedGithubDownloadUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl ?? ''));
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'github.com' || host === 'api.github.com' || host.endsWith('.githubusercontent.com');
+  } catch {
+    return false;
+  }
+}
 
 const TAG_SPECS = Object.freeze([
   { prefix: 'desktop-v', kind: 'desktop', primaryRe: /\.dmg$/i },
@@ -254,6 +266,9 @@ export async function inspectAndVerifyLocalAssets(kind, rawAssets, { maxBytes = 
   for (const cf of checksumFiles) {
     const parsed = parseChecksumText(readFileSync(cf.path, 'utf8'), cf.name);
     for (const [targetName, digest] of parsed.entries()) {
+      if (declared.has(targetName) && declared.get(targetName) !== digest) {
+        throw new MirrorError('LOCAL_CHECKSUM_MISMATCH', `多个校验文件对同一资产声明不一致：${targetName}`);
+      }
       declared.set(targetName, digest);
     }
   }
@@ -423,6 +438,9 @@ export function createGithubReleaseStore({
   uploadBase = 'https://uploads.github.com',
   fetchImpl = globalThis.fetch,
 } = {}) {
+  if (typeof repo !== 'string' || !GITHUB_REPO_RE.test(repo)) {
+    throw new MirrorError('INVALID_REPO', `非法 GitHub 仓库标识：${repo}`);
+  }
   const cleanApi = apiBase.replace(/\/+$/, '');
   const cleanUpload = uploadBase.replace(/\/+$/, '');
   const baseHeaders = () => ({
@@ -502,13 +520,22 @@ export function createGithubReleaseStore({
       if (!res.ok) throw new MirrorError('GITHUB_UPLOAD_FAILED', `上传 GitHub 资产失败（${name}）：HTTP ${res.status}`);
       return { name, size };
     },
-    async openAssetStream({ downloadUrl }) {
-      const res = await fetchImpl(downloadUrl, {
-        method: 'GET',
-        headers: { 'user-agent': 'nomoto-oss-release-mirror', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      });
+    async openAssetStream({ id, downloadUrl }) {
+      let targetUrl;
+      let headers;
+      if (token && id !== undefined && id !== null && String(id) !== '') {
+        targetUrl = `${cleanApi}/repos/${repo}/releases/assets/${encodeURIComponent(String(id))}`;
+        headers = { ...baseHeaders(), accept: 'application/octet-stream' };
+      } else {
+        if (!isTrustedGithubDownloadUrl(downloadUrl)) {
+          throw new MirrorError('GITHUB_UNTRUSTED_DOWNLOAD_URL', `拒绝从非 GitHub 官方 HTTPS 地址回读资产：${downloadUrl}`);
+        }
+        targetUrl = downloadUrl;
+        headers = { 'user-agent': 'nomoto-oss-release-mirror' };
+      }
+      const res = await fetchImpl(targetUrl, { method: 'GET', headers });
       if (!res.ok || !res.body) {
-        throw new MirrorError('GITHUB_DOWNLOAD_FAILED', `回读 GitHub 资产失败（${downloadUrl}）：HTTP ${res.status}`);
+        throw new MirrorError('GITHUB_DOWNLOAD_FAILED', `回读 GitHub 资产失败（${targetUrl}）：HTTP ${res.status}`);
       }
       return Readable.fromWeb(res.body);
     },
@@ -591,7 +618,7 @@ export async function syncSingleRelease({
     for (const asset of localAssets) {
       const ghAsset = ghCurrent?.assets?.find(a => a.name === asset.name);
       const alreadyOk = ghAsset && ghAsset.size === asset.size && await remoteMatchesSha256(
-        () => githubStore.openAssetStream({ tag, name: asset.name, downloadUrl: ghAsset.downloadUrl }),
+        () => githubStore.openAssetStream({ tag, name: asset.name, id: ghAsset.id, downloadUrl: ghAsset.downloadUrl }),
         asset.sha256,
         asset.size,
         maxBytes
@@ -659,7 +686,7 @@ export async function syncSingleRelease({
       if (!ghMeta) {
         throw new MirrorError('VERIFICATION_MISMATCH', `GitHub Release 缺少资产：${tag}/${asset.name}`);
       }
-      const ghStream = await githubStore.openAssetStream({ tag, name: asset.name, downloadUrl: ghMeta.downloadUrl });
+      const ghStream = await githubStore.openAssetStream({ tag, name: asset.name, id: ghMeta.id, downloadUrl: ghMeta.downloadUrl });
       if (!ghStream) throw new MirrorError('VERIFICATION_MISMATCH', `GitHub 资产流不可读：${tag}/${asset.name}`);
       const ghBack = await streamSha256(ghStream, { maxBytes, label: `github:${tag}/${asset.name}` });
 
@@ -698,69 +725,81 @@ export async function syncSingleRelease({
 
   // 阶段 3：原子切换稳定下载入口（catalog.json 与 releases/latest/<kind>.json）
   const stamp = now();
-  const prevCatalog = (await ossStore.readJson('catalog.json')) || {};
-  const priorReleases = (Array.isArray(prevCatalog.releases) ? prevCatalog.releases : [])
-    .filter(item => item && (item.tag || item.tag_name) && (item.tag || item.tag_name) !== tag)
-    .map(item => {
-      if (item.kind && item.version && SEMVER_RE.test(String(item.version))) return item;
-      const parsed = parseReleaseTag(String(item.tag || item.tag_name));
-      return { ...item, tag: parsed.tag, tag_name: parsed.tag, kind: parsed.kind, version: parsed.version };
+  let currentEntry;
+  let switchedLatest;
+  let catalog;
+  try {
+    const prevCatalog = (await ossStore.readJson('catalog.json')) || {};
+    const priorReleases = (Array.isArray(prevCatalog.releases) ? prevCatalog.releases : [])
+      .filter(item => item && (item.tag || item.tag_name) && (item.tag || item.tag_name) !== tag)
+      .map(item => {
+        if (item.kind && item.version && SEMVER_RE.test(String(item.version))) return item;
+        const parsed = parseReleaseTag(String(item.tag || item.tag_name));
+        return { ...item, tag: parsed.tag, tag_name: parsed.tag, kind: parsed.kind, version: parsed.version };
+      });
+    const htmlUrl = ghVerifiedRelease.htmlUrl || `https://github.com/${repo}/releases/tag/${tag}`;
+
+    currentEntry = {
+      tag,
+      tag_name: tag,
+      kind,
+      version,
+      draft: false,
+      prerelease: false,
+      publishedAt: stamp,
+      published_at: stamp,
+      notes: validatedNotes.normalized,
+      body: validatedNotes.normalized,
+      notesSha256: validatedNotes.sha256,
+      releaseUrl: `${cleanBase}/releases/${tag}/`,
+      githubReleaseUrl: htmlUrl,
+      html_url: htmlUrl,
+      assets: verifiedAssets.map(item => ({
+        name: item.name,
+        size: item.size,
+        sha256: item.sha256,
+        ossPath: `releases/${tag}/${item.name}`,
+        ossUrl: `${cleanBase}/releases/${tag}/${item.name}`,
+        githubUrl: item.githubUrl,
+        browser_download_url: `${cleanBase}/releases/${tag}/${item.name}`,
+      })),
+    };
+
+    const releases = [...priorReleases, currentEntry].sort((a, b) => {
+      const kindDiff = (KIND_ORDER[a.kind] ?? 99) - (KIND_ORDER[b.kind] ?? 99);
+      if (kindDiff !== 0) return kindDiff;
+      return compareSemver(b.version, a.version);
     });
-  const htmlUrl = ghVerifiedRelease.htmlUrl || `https://github.com/${repo}/releases/tag/${tag}`;
 
-  const currentEntry = {
-    tag,
-    tag_name: tag,
-    kind,
-    version,
-    draft: false,
-    prerelease: false,
-    publishedAt: stamp,
-    notes: validatedNotes.normalized,
-    body: validatedNotes.normalized,
-    notesSha256: validatedNotes.sha256,
-    releaseUrl: `${cleanBase}/releases/${tag}/`,
-    githubReleaseUrl: htmlUrl,
-    html_url: htmlUrl,
-    assets: verifiedAssets.map(item => ({
-      name: item.name,
-      size: item.size,
-      sha256: item.sha256,
-      ossPath: `releases/${tag}/${item.name}`,
-      ossUrl: `${cleanBase}/releases/${tag}/${item.name}`,
-      githubUrl: item.githubUrl,
-      browser_download_url: `${cleanBase}/releases/${tag}/${item.name}`,
-    })),
-  };
-
-  const releases = [...priorReleases, currentEntry].sort((a, b) => {
-    const kindDiff = (KIND_ORDER[a.kind] ?? 99) - (KIND_ORDER[b.kind] ?? 99);
-    if (kindDiff !== 0) return kindDiff;
-    return compareSemver(b.version, a.version);
-  });
-
-  const latest = {};
-  for (const k of ['console', 'app', 'desktop']) {
-    const candidates = releases.filter(r => r.kind === k);
-    if (candidates.length > 0) {
-      latest[k] = candidates.reduce((best, cur) => (compareSemver(cur.version, best.version) > 0 ? cur : best));
+    const latest = {};
+    for (const k of ['console', 'app', 'desktop']) {
+      const candidates = releases.filter(r => r.kind === k);
+      if (candidates.length > 0) {
+        latest[k] = candidates.reduce((best, cur) => (compareSemver(cur.version, best.version) > 0 ? cur : best));
+      }
     }
-  }
 
-  const switchedLatest = latest[kind]?.tag === tag;
-  if (switchedLatest) {
-    await ossStore.putAtomic(`releases/latest/${kind}.json`, `${JSON.stringify(latest[kind], null, 2)}\n`);
-  }
+    switchedLatest = latest[kind]?.tag === tag;
+    if (switchedLatest) {
+      await ossStore.putAtomic(`releases/latest/${kind}.json`, `${JSON.stringify(latest[kind], null, 2)}\n`);
+    }
 
-  const catalog = {
-    schema: 1,
-    baseUrl: cleanBase,
-    repo,
-    updatedAt: stamp,
-    latest,
-    releases,
-  };
-  await ossStore.putAtomic('catalog.json', `${JSON.stringify(catalog, null, 2)}\n`);
+    catalog = {
+      schema: 1,
+      baseUrl: cleanBase,
+      repo,
+      updatedAt: stamp,
+      latest,
+      releases,
+    };
+    await ossStore.putAtomic('catalog.json', `${JSON.stringify(catalog, null, 2)}\n`);
+  } catch (error) {
+    tagState.status = 'partial_failed';
+    tagState.lastError = String(error.message || error);
+    tagState.updatedAt = now();
+    saveSyncState(stateFile, state);
+    throw error;
+  }
 
   tagState.status = 'published';
   tagState.lastError = null;

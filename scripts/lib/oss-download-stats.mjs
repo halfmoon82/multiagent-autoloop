@@ -296,7 +296,12 @@ export function openDownloadStatsDb({ dbPath, secretPath, createSecretIfMissing 
       const absLog = resolve(logPath);
       if (!existsSync(absLog)) throw new Error(`访问日志文件不存在：${absLog}`);
       const rawStream = createReadStream(absLog);
-      const input = absLog.endsWith('.gz') ? rawStream.pipe(createGunzip()) : rawStream;
+      let input = rawStream;
+      if (absLog.endsWith('.gz')) {
+        const gunzip = createGunzip();
+        rawStream.on('error', err => gunzip.destroy(err));
+        input = rawStream.pipe(gunzip);
+      }
       const rl = createInterface({ input, crlfDelay: Infinity });
 
       const meta = readMetaMap();
@@ -338,6 +343,9 @@ export function openDownloadStatsDb({ dbPath, secretPath, createSecretIfMissing 
       } catch (error) {
         try { db.exec('ROLLBACK'); } catch { /* ignore rollback error */ }
         throw error;
+      } finally {
+        rl.close();
+        rawStream.destroy();
       }
       return this.getSummary();
     },
@@ -402,7 +410,8 @@ export function renderStatsBarHtml(summary = {}) {
       '        </div>',
     ].join('\n');
   }
-  const count = Math.max(0, Math.trunc(Number(summary.uniqueIps || 0))).toLocaleString('en-US');
+  const numericIps = Number(summary.uniqueIps);
+  const count = (Number.isFinite(numericIps) ? Math.max(0, Math.trunc(numericIps)) : 0).toLocaleString('en-US');
   const range = summary.coverageStart && summary.coverageEnd
     ? `${formatUtc8Date(summary.coverageStart)} 至 ${formatUtc8Date(summary.coverageEnd)}`
     : '暂无正式包下载记录';
