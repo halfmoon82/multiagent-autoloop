@@ -3,10 +3,13 @@
 // 只用中台原生 POST /v1/events；事件 ID 按「链 + 节点 + 首次报错时间」确定，中台对重复 ID 不重复执行，
 // 同一次卡住最多唤醒一次；错误变了或恢复后再卡，首次时间变化才会再唤醒。
 import path from 'node:path';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { hubRequest } from './hub.mjs';
-import { createRunStore, isTerminal, ROOT_NODE, belongsToRoot, rootIdentity } from './dag-run.mjs';
+import { createRunStore, isTerminal, ROOT_NODE, MAX_ATTEMPTS, belongsToRoot, effectiveAttempt, rootIdentity } from './dag-run.mjs';
+import { reviveNode } from './dag-controller.mjs';
+import { createBlockedEvidence } from './dag-runtime.mjs';
 
 export const STALL_THRESHOLD_MS = 10 * 60 * 1000;
 export const CLAIMED_STALL_THRESHOLD_MS = 30 * 60 * 1000; // claimed 是 worker 在跑，正常长任务可能超 10 分钟，阈值放宽到 30 分钟
@@ -414,13 +417,17 @@ export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.
 // 周期巡检器：同 chain-closeout 模式，显式 start 才轮询，句柄 unref，单轮不重叠。
 export function createDagStallSweeper({ config, directory = path.join(config.root, 'dag-runs'), intervalMs = 5 * 60 * 1000,
   thresholdMs = STALL_THRESHOLD_MS, hub = hubRequest, log = console.log, setTimer = setInterval, clearTimer = clearInterval,
-  sent = null, workerActivity = undefined } = {}) {
+  sent = null, workerActivity = undefined, selfHeal = true, inspectDelivery = inspectNodeDelivery, revive = null,
+  blockedEvidence = null } = {}) {
   // worker 存活证据（本机中台才看得到）：默认读 <运行目录>/worker/runs/<轮次号>-*/ 的最新文件时间。
   const workerProbe = workerActivity === undefined ? createWorkerActivityProbe({ home: config.root }) : workerActivity;
   const store = createRunStore({ directory });
   // sent 持久化到 dag-runs 旁的文件（wakeSentFile）；服务重启不重投已发过的卡住/恢复事件。可由调用方注入（共享给进度唤醒）。
   const sentStore = sent || createSentStore({ file: wakeSentFile(directory) });
   const post = event => hub(config, '/v1/events', { method: 'POST', body: event, auth: 'source' });
+  const hasHub = Boolean(config?.hubUrl);
+  const readHubEvent = hasHub ? eventNo => hub(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' }) : null;
+  const readHubState = hasHub ? () => hub(config, '/v1/state') : null;
   // 每条链最近一次唤醒时刻：跨轮次保留，30 分钟冷却才成立（进程重启重置，最坏是多叫一次）。
   const lastWoke = new Map();
   let timer = null; let running = false;
@@ -428,6 +435,23 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
     if (running) return;
     running = true;
     try {
+      if (selfHeal) {
+        try {
+          await sweepDagSelfHeal({
+            store,
+            directory,
+            home: config?.root || null,
+            post,
+            sent: sentStore,
+            readHubEvent,
+            readHubState,
+            inspectDelivery,
+            revive,
+            blockedEvidence,
+            log,
+          });
+        } catch (error) { log(`[dag-self-heal] 后台自愈巡检异常：${error.message}`); }
+      }
       const result = await sweepDagStalls({ runs: store.listRuns(), post, sent: sentStore, thresholdMs, directory, lastWoke, workerActivity: workerProbe });
       for (const id of result.posted) log(`[dag-stall] 已唤醒调度会话：${id}`);
       if (result.errors.length) log(`[dag-stall] 投递失败（下轮重试）：${result.errors.join('；')}`);
@@ -439,6 +463,678 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
     start() { if (timer) return; timer = setTimer(tick, intervalMs); timer.unref?.(); },
     stop() { if (timer) { clearTimer(timer); timer = null; } },
   };
+}
+
+const SELF_HEAL_HISTORY_LIMIT = 50;
+const SELF_HEAL_HANDLED_LIMIT = 1000;
+const SELF_HEAL_WAIT_MS = 30 * 60 * 1000;
+const NON_HUB_BLOCKED_REASONS = new Set(['verify-changed-slot', 'artifact-missing', 'review-changed-slot']);
+
+export function selfHealStateFile(directory) {
+  return path.join(path.dirname(directory), `${path.basename(directory)}-self-heal.json`);
+}
+
+export function readSelfHealState(directory) {
+  const empty = { incidents: {}, deadResumeIds: [], handledActions: [], handledRuns: [] };
+  if (!directory) return empty;
+  const file = selfHealStateFile(directory);
+  if (!existsSync(file)) return empty;
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    return {
+      incidents: raw?.incidents && typeof raw.incidents === 'object' && !Array.isArray(raw.incidents) ? raw.incidents : {},
+      deadResumeIds: Array.isArray(raw?.deadResumeIds) ? raw.deadResumeIds.filter(x => typeof x === 'string') : [],
+      handledActions: Array.isArray(raw?.handledActions) ? raw.handledActions.filter(x => typeof x === 'string') : [],
+      handledRuns: Array.isArray(raw?.handledRuns) ? raw.handledRuns.filter(x => typeof x === 'string') : [],
+    };
+  } catch { return empty; }
+}
+
+function writeSelfHealState(directory, state) {
+  if (!directory) return;
+  const file = selfHealStateFile(directory);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const trimmed = {
+    incidents: state.incidents || {},
+    deadResumeIds: [...new Set(state.deadResumeIds || [])].slice(-SELF_HEAL_HANDLED_LIMIT),
+    handledActions: [...new Set(state.handledActions || [])].slice(-SELF_HEAL_HANDLED_LIMIT),
+    handledRuns: [...new Set(state.handledRuns || [])].slice(-SELF_HEAL_HANDLED_LIMIT),
+  };
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(trimmed, null, 2), { mode: 0o600 });
+    renameSync(tmp, file);
+  } finally { try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ } }
+}
+
+function invalidateDeadContinuation(home, resumeId, { initialFailure = null, recoveryFailure = null } = {}) {
+  if (!home || typeof resumeId !== 'string' || !resumeId.trim()) return;
+  const dir = path.join(home, 'console-worker-continuations');
+  const contFile = path.join(dir, `${resumeId}.json`);
+  if (existsSync(contFile)) {
+    const tmp = `${contFile}.${randomUUID()}.tmp`;
+    try {
+      const saved = JSON.parse(readFileSync(contFile, 'utf8'));
+      writeFileSync(tmp, JSON.stringify({ ...saved, resumeInvalidated: true, initialFailure: saved.initialFailure || initialFailure, recoveryFailure }), { mode: 0o600 });
+      renameSync(tmp, contFile);
+    } catch { /* ignore */ }
+    finally { try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ } }
+  }
+}
+
+export function inspectNodeDelivery({ rootRun, nodeRun, node } = {}) {
+  const nodeId = nodeRun?.nodeId;
+  const role = nodeRun?.role || 'dev';
+  const slot = nodeRun?.slot ?? node?.slot ?? null;
+  const baseDir = rootRun?.mirrorPath || rootRun?.project || null;
+  const worktree = slot != null && baseDir ? path.join(baseDir, '.worktrees', `dag-${rootRun.runId}-slot-${slot}`) : null;
+  const worktreeExists = Boolean(worktree && existsSync(path.join(worktree, '.git')));
+  const registeredPr = (rootRun?.prs || []).find(pr => pr?.nodeId === nodeId && ['open', 'merged'].includes(pr?.state)) || null;
+  const prUrl = registeredPr?.prUrl || node?.prUrl || null;
+  let headCommit = node?.commit || null;
+  let hasCommitAhead = false;
+  let hasDirtyChanges = false;
+  let dirtySummary = '';
+  // 新槽位重派时 node.commit 是上一代交付，本轮基线以控制器冻结的 prepareBase 为准。
+  const expectedBase = node?.prepareBase || node?.commit || rootRun?.baseCommit || null;
+  if (worktreeExists) {
+    try {
+      headCommit = execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 5000 }).trim();
+      const status = execFileSync('git', ['-C', worktree, '--no-optional-locks', 'status', '--porcelain=v1'], { encoding: 'utf8', timeout: 5000 });
+      hasCommitAhead = Boolean(headCommit && expectedBase && headCommit !== expectedBase);
+      hasDirtyChanges = Boolean(status.trim());
+      dirtySummary = status.trim().split(/\r?\n/).filter(Boolean).slice(0, 8).join('; ');
+    } catch { /* git 不可读时保守走 unstarted/ambiguous */ }
+  }
+  if (role === 'review') {
+    if (registeredPr?.state === 'merged' || node?.codeReviewAccepted === true) {
+      return { status: 'delivered', delivered: true, commit: node?.commit || headCommit, prUrl, worktree: worktreeExists ? worktree : null };
+    }
+    return { status: 'unstarted', delivered: false, commit: null, prUrl: null, worktree: worktreeExists ? worktree : null, worktreeGone: !worktreeExists };
+  }
+  const hasNewPr = Boolean(prUrl && !node?.commit);
+  if ((hasNewPr || hasCommitAhead) && !hasDirtyChanges) {
+    return { status: 'delivered', delivered: true, commit: headCommit, prUrl, worktree: worktreeExists ? worktree : null };
+  }
+  if (hasDirtyChanges) {
+    return { status: 'ambiguous', delivered: false, commit: headCommit, prUrl, worktree, dirtySummary };
+  }
+  return { status: 'unstarted', delivered: false, commit: null, prUrl: null, worktree: worktreeExists ? worktree : null, worktreeGone: !worktreeExists };
+}
+
+export function buildMinimalSelfHealEvent({ rootRun, nodeRun, nodeId = nodeRun?.nodeId, initialFailure, recoveryFailure = null, evidenceRefs = {} }) {
+  const nid = String(nodeId || nodeRun?.nodeId || 'unknown');
+  const safeInitial = initialFailure ? { ...initialFailure, reason: redactError(initialFailure.reason || '') } : null;
+  const safeRecovery = recoveryFailure ? { ...recoveryFailure, reason: redactError(recoveryFailure.reason || '') } : null;
+  const payload = {
+    project: rootRun.project,
+    rootRunId: rootRun.runId,
+    planId: rootRun.planId,
+    nodeId: nid,
+    role: nodeRun?.role || 'dev',
+    runId: nodeRun?.runId || null,
+    generation: nodeRun?.generation ?? 1,
+    attempt: nodeRun?.attempt ?? 1,
+    initialFailure: safeInitial,
+    recoveryFailure: safeRecovery,
+    evidenceRefs: {
+      ...(evidenceRefs.worktree ? { worktree: evidenceRefs.worktree } : {}),
+      ...(evidenceRefs.prUrl ? { prUrl: evidenceRefs.prUrl } : {}),
+      ...(evidenceRefs.dagRunFile ? { dagRunFile: evidenceRefs.dagRunFile } : {}),
+    },
+  };
+  const text = [
+    `DAG 后台最小短轮接续：链 ${rootRun.runId}（计划 ${rootRun.planId}）节点 ${nid}（${payload.role} g${payload.generation}a${payload.attempt}）存在半截改动或状态不明，需核对证据后推进。`,
+    safeInitial ? `首轮故障：${safeInitial.reason}` : '',
+    safeRecovery ? `恢复故障：${safeRecovery.reason}` : '',
+    `证据路径：${JSON.stringify(payload.evidenceRefs)}`,
+  ].filter(Boolean).join('\n');
+  const digest = createHash('sha1').update(JSON.stringify([
+    rootRun.runId, nid, payload.runId, payload.generation, payload.attempt, safeInitial?.reason, safeRecovery?.reason,
+  ])).digest('hex').slice(0, 12);
+  return {
+    id: `console:dag-selfheal:${seg(rootRun.runId)}:${seg(nid)}:${digest}`,
+    subject: `scheduling:dag-selfheal:${seg(rootRun.runId)}`,
+    type: 'scheduling.message',
+    summary: `DAG 后台短轮自愈：${nid}`.slice(0, 80),
+    detail: JSON.stringify({ ...payload, text }),
+  };
+}
+
+export function parseActionTurnOutcome(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const result = entry.result && typeof entry.result === 'object' ? entry.result : null;
+  const summary = String(entry.summary || entry.output || result?.error || entry.error || '');
+  const rejectedMatch = /调度动作被拒\s+\d+\s+个：([A-Za-z0-9._-]+)：([\s\S]+)/.exec(summary);
+  const failed = entry.ok === false
+    || result?.ok === false
+    || result?.conflict === true
+    || Boolean(result?.error)
+    || Boolean(rejectedMatch);
+  if (!failed) return { ok: true };
+  const action = String(entry.action || rejectedMatch?.[1] || 'sched.command').trim();
+  const errorText = redactError(result?.error || rejectedMatch?.[2] || summary || '动作返回 ok:false');
+  const nodeMatch = /节点\s+([A-Za-z0-9._-]+)\s+(?:当前状态|处于补丁等待)/.exec(errorText);
+  const runIdMatch = /\b(dagrun-[a-z0-9]+-[0-9a-f]+)\b/i.exec(errorText);
+  const params = entry.params && typeof entry.params === 'object' ? entry.params : {};
+  return {
+    ok: false,
+    key: String(entry.key || entry.id || `${action}:${params.runId || runIdMatch?.[1] || ''}:${params.nodeId || nodeMatch?.[1] || ''}:${errorText.slice(0, 80)}`),
+    action,
+    runId: params.runId ? String(params.runId) : (entry.runId ? String(entry.runId) : (runIdMatch?.[1] || null)),
+    nodeId: params.nodeId ? String(params.nodeId) : (nodeMatch?.[1] || null),
+    requestedReason: params.reason ? String(params.reason) : null,
+    conflict: Boolean(result?.conflict || /conflict|冲突/i.test(errorText)),
+    error: errorText,
+    at: entry.at || null,
+  };
+}
+
+function collectFailedSchedActions(home, hubState = null) {
+  const out = [];
+  const seen = new Set();
+  const push = raw => {
+    const parsed = parseActionTurnOutcome(raw);
+    if (!parsed || parsed.ok !== false || seen.has(parsed.key)) return;
+    seen.add(parsed.key);
+    out.push(parsed);
+  };
+  if (home) {
+    const auditDir = path.join(home, 'sched-actions');
+    if (existsSync(auditDir)) {
+      let files = [];
+      try { files = readdirSync(auditDir).filter(f => f.endsWith('.jsonl')).sort(); } catch { files = []; }
+      for (const name of files.slice(-5)) {
+        let lines = [];
+        try { lines = readFileSync(path.join(auditDir, name), 'utf8').split(/\r?\n/); } catch { lines = []; }
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try { push(JSON.parse(line)); } catch { /* skip broken line */ }
+        }
+      }
+    }
+    const processedDir = path.join(home, 'sched-actions-processed');
+    if (existsSync(processedDir)) {
+      let files = [];
+      try { files = readdirSync(processedDir).filter(f => f.endsWith('.json')).sort(); } catch { files = []; }
+      for (const name of files.slice(-50)) {
+        try { push(JSON.parse(readFileSync(path.join(processedDir, name), 'utf8'))); } catch { /* ignore */ }
+      }
+    }
+  }
+  for (const run of hubState?.runs || []) {
+    if (run?.state !== 'done') continue;
+    if (run.rule !== '调度动作执行' && !/调度动作/.test(String(run.summary || ''))) continue;
+    push({ key: `hub-run-${run.id ?? run.run}`, summary: run.summary, result: run.result });
+  }
+  return out;
+}
+
+function appendRootSelfHeal(store, rootRun, entry) {
+  if (!store) return;
+  const fresh = store.getRun(rootRun.runId);
+  const prev = Array.isArray(fresh.publish?.selfHeals) ? fresh.publish.selfHeals : [];
+  const selfHeals = [...prev, entry].slice(-SELF_HEAL_HISTORY_LIMIT);
+  store.updateRun(rootRun.runId, { publish: { selfHeals } });
+}
+
+function parkNodeWaiting(store, rootRun, nodeId, { reason, now = Date.now(), role = 'dev', childStatus = null }) {
+  const fresh = store.getRun(rootRun.runId);
+  const nodes = structuredClone(fresh.publish?.nodes || {});
+  const cur = nodes[nodeId] || {};
+  const anchor = /quota|额度|频限/i.test(reason) ? 'quota-reset' : 'upstream';
+  const dueAtMs = now + SELF_HEAL_WAIT_MS;
+  const dueAt = new Date(dueAtMs).toISOString();
+  // blocked_unknown 子轮不能由控制器 reviewWaiting 以 waiting-due 派生（状态机强制要求 blocked-resolved/change-approach），改由自愈巡检到期复活。
+  const deferToSelfHeal = childStatus === 'blocked_unknown';
+  nodes[nodeId] = {
+    ...cur,
+    state: 'waiting',
+    todo: null,
+    blockedRole: null,
+    blockedReason: null,
+    waiting: {
+      anchor,
+      dueAt,
+      dueAtMs: deferToSelfHeal ? null : dueAtMs,
+      // 不设 needsReview：15 分钟唤醒会抢在 30 分钟自愈复活前误报；自愈也失败时由 waiting dormant（无 dueAtMs 满 1 小时）兜底叫醒。
+      ...(deferToSelfHeal ? { selfHealDueAtMs: dueAtMs } : {}),
+      reason: redactError(reason),
+      at: now,
+      role: cur.gatedRole || cur.blockedRole || cur.waiting?.role || role,
+      selfHeal: true,
+    },
+  };
+  store.updateRun(rootRun.runId, { publish: { nodes } });
+  return nodes[nodeId].waiting;
+}
+
+export async function sweepDagSelfHeal({
+  store = null,
+  runs = null,
+  directory = store?.directory || null,
+  home = null,
+  post = async () => ({}),
+  sent = new Set(),
+  readHubEvent = null,
+  readHubState = null,
+  inspectDelivery = inspectNodeDelivery,
+  revive = null,
+  blockedEvidence = null,
+  actionOutcomes = null,
+  now = Date.now(),
+  log = () => {},
+} = {}) {
+  const effectiveStore = store || (directory ? createRunStore({ directory }) : null);
+  const allRuns = effectiveStore ? effectiveStore.listRuns() : (runs || []);
+  const activeRoots = allRuns.filter(r => r && r.nodeId === ROOT_NODE && !isTerminal(r.status) && !r.publish?.cancelRequested);
+  const summary = { receiptsSynthesized: [], freshRevives: [], shortTurns: [], actionEscalations: [], waitingParked: [], errors: [] };
+  if (!activeRoots.length) return summary;
+
+  const state = readSelfHealState(directory);
+  const localActions = collectFailedSchedActions(home, null);
+  let hubState = null;
+  const hasBlockedOrGated = activeRoots.some(r => Object.values(r.publish?.nodes || {}).some(n => ['blocked', 'gated'].includes(n?.state)));
+  if (!actionOutcomes && !localActions.length && hasBlockedOrGated && typeof readHubState === 'function') {
+    try { hubState = await readHubState(); } catch { hubState = null; }
+  }
+  const failedActions = Array.isArray(actionOutcomes)
+    ? actionOutcomes.map(parseActionTurnOutcome).filter(item => item && item.ok === false)
+    : (hubState ? collectFailedSchedActions(home, hubState) : localActions);
+
+  const runRevive = async (rootRun, nodeId, reason, evidence, { fromTerminalClaimed = false } = {}) => {
+    if (typeof revive === 'function') {
+      try {
+        const out = await revive({ runId: rootRun.runId, nodeId, reason, evidence, store: effectiveStore, rootRun });
+        if (out && out.ok === false) return out;
+        return { ok: true, ...(out || {}) };
+      } catch (error) {
+        return { ok: false, error: redactError(error.message) };
+      }
+    }
+    if (!effectiveStore) return { ok: false, error: '缺少 runStore，无法执行后台复活' };
+    try {
+      const freshRoot = effectiveStore.getRun(rootRun.runId);
+      const node = freshRoot.publish?.nodes?.[nodeId];
+      if (fromTerminalClaimed && node && !['blocked', 'gated', 'waiting'].includes(node.state)) {
+        const nodes = structuredClone(freshRoot.publish?.nodes || {});
+        nodes[nodeId] = { ...node, state: 'blocked', blockedRole: node.state === 'review' ? 'review' : 'dev' };
+        effectiveStore.updateRun(freshRoot.runId, { publish: { nodes } });
+      }
+      const res = reviveNode(effectiveStore, effectiveStore.getRun(rootRun.runId), nodeId, reason, { evidence, at: now });
+      return { ok: true, ...res };
+    } catch (error) {
+      return { ok: false, error: redactError(error.message) };
+    }
+  };
+
+  // Pass 1：动作轮（sched.command）done 后真实返回回查（ok:false / conflict 时禁止停留在“命令已发出”）
+  for (const failed of failedActions) {
+    if (state.handledActions.includes(failed.key)) continue;
+    let targetRoot = null;
+    if (failed.runId) {
+      targetRoot = activeRoots.find(r => r.runId === failed.runId);
+    } else if (failed.nodeId) {
+      // 审计无 runId 时只按 nodeId 唯一归属认领：多条在途链同名节点（跨项目）一律不猜，避免误改别的 DAG。
+      const candidates = activeRoots.filter(r => r.publish?.nodes?.[failed.nodeId]);
+      if (candidates.length > 1) { state.handledActions.push(failed.key); continue; }
+      targetRoot = candidates[0] || null;
+      // 早于该链创建的历史审计（首次部署回放最近 5 个 jsonl）不属于本链。
+      const atMs = Date.parse(failed.at || '');
+      const createdMs = Date.parse(targetRoot?.createdAt || '');
+      if (targetRoot && Number.isFinite(atMs) && Number.isFinite(createdMs) && atMs < createdMs) targetRoot = null;
+    }
+    if (!targetRoot) continue;
+    const nodeId = failed.nodeId || Object.keys(targetRoot.publish?.nodes || {}).find(id => failed.error.includes(id));
+    if (!nodeId || !targetRoot.publish?.nodes?.[nodeId]) continue;
+    state.handledActions.push(failed.key);
+
+    const freshRoot = effectiveStore ? effectiveStore.getRun(targetRoot.runId) : targetRoot;
+    const node = freshRoot.publish?.nodes?.[nodeId] || {};
+    if (!['blocked', 'gated', 'waiting'].includes(node.state)) continue;
+    if (node.state === 'waiting' && node.waiting?.patchWait) continue;
+
+    const latestChild = (effectiveStore ? effectiveStore.listRuns() : allRuns)
+      .filter(r => belongsToRoot(r, freshRoot, allRuns) && r.nodeId === nodeId)
+      .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0] || null;
+    const childKey = latestChild?.runId || 'no-child';
+    const incidentKey = `${freshRoot.runId}:${nodeId}`;
+    const prevIncident = state.incidents[incidentKey] || {};
+    const initialFailure = prevIncident.initialFailure || latestChild?.hub?.initialFailure || {
+      reason: redactError(node.gateReason || node.lastError || '节点执行异常未恢复'),
+      state: node.state || null,
+      runId: latestChild?.runId || null,
+      at: new Date(now).toISOString(),
+    };
+    const recoveryFailure = {
+      action: failed.action,
+      requestedReason: failed.requestedReason || null,
+      ok: false,
+      conflict: Boolean(failed.conflict),
+      reason: failed.error,
+      at: failed.at || new Date(now).toISOString(),
+    };
+    const alreadyEscalated = prevIncident.escalatedChangeApproachFor === childKey;
+    state.incidents[incidentKey] = {
+      ...prevIncident,
+      initialFailure,
+      recoveryFailure,
+      updatedAt: new Date(now).toISOString(),
+    };
+    if (effectiveStore && latestChild) {
+      effectiveStore.updateRun(latestChild.runId, { hub: { initialFailure, recoveryFailure } });
+    }
+
+    const shouldTryChangeApproach = failed.requestedReason !== 'change-approach' && !failed.conflict && !alreadyEscalated;
+    if (shouldTryChangeApproach) {
+      const revived = await runRevive(freshRoot, nodeId, 'change-approach', `self-heal: ${failed.action} 返回 ok:false（${failed.error}），自动换打法恢复`);
+      if (revived.ok) {
+        state.incidents[incidentKey].escalatedChangeApproachFor = childKey;
+        summary.actionEscalations.push({ runId: freshRoot.runId, nodeId, action: 'change-approach' });
+        appendRootSelfHeal(effectiveStore, freshRoot, {
+          at: new Date(now).toISOString(),
+          nodeId,
+          trigger: `${failed.action}:ok=false`,
+          initialFailure,
+          recoveryFailure,
+          action: 'change-approach',
+          ok: true,
+          result: '动作轮返回 ok:false 后自动升级为 change-approach 恢复',
+        });
+        log(`[dag-self-heal] ${freshRoot.runId}/${nodeId} 动作 ${failed.action} 返回 ok:false，已自动切换 change-approach`);
+        continue;
+      }
+      recoveryFailure.reason = redactError(`${failed.error}；change-approach 仍被拒：${revived.error}`);
+    }
+
+    if (effectiveStore) {
+      // 是否延后到自愈巡检按等待角色的最新子轮判断：同代 dev/review 并存时 latestChild 可能是另一角色。
+      const waitRole = node.gatedRole || node.blockedRole || node.waiting?.role || latestChild?.role || 'dev';
+      const roleChild = effectiveStore.listRuns()
+        .filter(r => belongsToRoot(r, freshRoot, allRuns) && r.nodeId === nodeId && r.role === waitRole)
+        .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0] || null;
+      const waiting = parkNodeWaiting(effectiveStore, freshRoot, nodeId, {
+        reason: recoveryFailure.reason,
+        now,
+        role: waitRole,
+        childStatus: roleChild?.status || null,
+      });
+      summary.waitingParked.push({ runId: freshRoot.runId, nodeId, waiting });
+      appendRootSelfHeal(effectiveStore, freshRoot, {
+        at: new Date(now).toISOString(),
+        nodeId,
+        trigger: `${failed.action}:ok=false`,
+        initialFailure,
+        recoveryFailure,
+        action: 'park-waiting',
+        ok: true,
+        result: `未恢复，已转入可核验 waiting（anchor=${waiting.anchor}, dueAt=${waiting.dueAt}）`,
+      });
+    }
+  }
+
+  // Pass 1b：blocked_unknown 转入的 selfHeal waiting 到期复活（使用状态机允许的 blocked-resolved / change-approach）
+  {
+    const currentRuns = effectiveStore ? effectiveStore.listRuns() : allRuns;
+    for (const rootRun of activeRoots) {
+      const freshRoot = effectiveStore ? effectiveStore.getRun(rootRun.runId) : rootRun;
+      if (!freshRoot || isTerminal(freshRoot.status) || freshRoot.publish?.cancelRequested) continue;
+      for (const [nodeId, node] of Object.entries(freshRoot.publish?.nodes || {})) {
+        if (node?.state !== 'waiting' || node.todo || node.waiting?.selfHeal !== true) continue;
+        if (!Number.isFinite(node.waiting?.selfHealDueAtMs) || now < node.waiting.selfHealDueAtMs) continue;
+        const role = node.waiting.role || 'dev';
+        const latestChild = currentRuns
+          .filter(r => belongsToRoot(r, freshRoot, currentRuns) && r.nodeId === nodeId && r.role === role)
+          .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0] || null;
+        const reviveReason = latestChild && effectiveAttempt(currentRuns, latestChild) >= MAX_ATTEMPTS
+          ? 'change-approach'
+          : 'blocked-resolved';
+        const revived = await runRevive(freshRoot, nodeId, reviveReason, `self-heal: 等待到期自动复活（dueAt ${node.waiting.dueAt}）`);
+        if (revived.ok) {
+          summary.freshRevives.push({ runId: freshRoot.runId, nodeId, reason: reviveReason });
+          appendRootSelfHeal(effectiveStore, freshRoot, {
+            at: new Date(now).toISOString(),
+            nodeId,
+            trigger: 'self-heal-waiting-due',
+            initialFailure: state.incidents[`${freshRoot.runId}:${nodeId}`]?.initialFailure || null,
+            recoveryFailure: state.incidents[`${freshRoot.runId}:${nodeId}`]?.recoveryFailure || null,
+            action: `waiting-due:${reviveReason}`,
+            ok: true,
+            result: `等待窗口到期，已按 ${reviveReason} 自动排队恢复`,
+          });
+        }
+      }
+    }
+  }
+
+  // Pass 2：续接被拒 / 终态缺回执的零模型核对（跳过 gated 与满次尝试节点；blocked 复用控制器阻塞证据复查）
+  const hubEventCache = new Map();
+  const loadHubEvent = typeof readHubEvent === 'function'
+    ? async eventNo => {
+      const key = String(eventNo);
+      if (hubEventCache.has(key)) return hubEventCache.get(key);
+      const out = await readHubEvent(eventNo);
+      hubEventCache.set(key, out);
+      return out;
+    }
+    : null;
+  const checkBlockedEvidence = typeof blockedEvidence === 'function'
+    ? blockedEvidence
+    : (loadHubEvent || typeof readHubState === 'function')
+      ? createBlockedEvidence({
+        config: {},
+        request: async (_cfg, url) => {
+          if (url === '/v1/state') {
+            if (typeof readHubState !== 'function') throw new Error('缺少 readHubState');
+            return readHubState();
+          }
+          if (typeof url === 'string' && url.startsWith('/v1/events/')) {
+            if (!loadHubEvent) throw new Error('缺少 readHubEvent');
+            const rawId = decodeURIComponent(url.slice('/v1/events/'.length));
+            const id = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
+            const out = await loadHubEvent(id);
+            return {
+              ...(out || {}),
+              runs: Array.isArray(out?.runs)
+                ? out.runs.map(r => r && typeof r === 'object'
+                  ? { ...r, state: r.state === 'error' ? 'failed' : r.state === 'canceled' ? 'cancelled' : r.state }
+                  : r)
+                : [],
+            };
+          }
+          throw new Error(`不支持的阻塞探测路径：${url}`);
+        },
+      })
+      : null;
+
+  if (loadHubEvent || checkBlockedEvidence) {
+    const currentRuns = effectiveStore ? effectiveStore.listRuns() : allRuns;
+    for (const rootRun of activeRoots) {
+      const freshRoot = effectiveStore ? effectiveStore.getRun(rootRun.runId) : rootRun;
+      if (!freshRoot || isTerminal(freshRoot.status) || freshRoot.publish?.cancelRequested) continue;
+      for (const [nodeId, node] of Object.entries(freshRoot.publish?.nodes || {})) {
+        if (!node || !['dev', 'review', 'blocked'].includes(node.state) || node.todo || node.verifying) continue;
+        const isBlocked = node.state === 'blocked';
+        if (isBlocked && NON_HUB_BLOCKED_REASONS.has(node.blockedReason)) continue;
+        const role = node.state === 'review' ? 'review' : (isBlocked ? (node.blockedRole || 'dev') : 'dev');
+        const latestChild = currentRuns
+          .filter(r => belongsToRoot(r, freshRoot, currentRuns) && r.nodeId === nodeId && r.role === role)
+          .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0];
+        if (!latestChild) continue;
+        if (latestChild.cancelReason === 'attempts-exhausted' || effectiveAttempt(currentRuns, latestChild) >= MAX_ATTEMPTS) continue;
+        if (!isBlocked && latestChild.status !== 'claimed') continue;
+        if (isBlocked && !['blocked_unknown', 'claimed', 'queued'].includes(latestChild.status)) continue;
+
+        let evidenceDetail = '';
+        if (isBlocked) {
+          if (!checkBlockedEvidence) continue;
+          let decision;
+          try { decision = await checkBlockedEvidence({ root: freshRoot, nodeId, run: latestChild, node }); }
+          catch { continue; }
+          const stillBlocked = typeof decision === 'boolean' ? decision : decision?.blocked;
+          if (stillBlocked !== false) continue;
+          evidenceDetail = typeof decision === 'object' && decision ? String(decision.detail ?? decision.evidence ?? '').trim() : '';
+        }
+
+        let hubOut = null;
+        if (latestChild.hub?.hubRunId && loadHubEvent) {
+          try { hubOut = await loadHubEvent(latestChild.hub.hubRunId); }
+          catch { if (!isBlocked) continue; }
+        } else if (!isBlocked) {
+          continue;
+        }
+        const hubRun = [...(hubOut?.runs || [])].sort((a, b) => (b.run || 0) - (a.run || 0))[0] || null;
+        const hasAdvanceEvent = Boolean(hubRun && (hubRun.events || []).some(e => /\.advance$/.test(e?.type || '')));
+        const hubFailed = Boolean(hubRun && ['failed', 'error', 'cancelled', 'canceled'].includes(hubRun.state));
+        const hubDoneWithoutReceipt = Boolean(hubRun && ['done', 'nothing'].includes(hubRun.state) && !hasAdvanceEvent && latestChild.status === 'claimed');
+        if (!isBlocked && !hubFailed && !hubDoneWithoutReceipt) continue;
+
+        const runHandleKey = `${latestChild.runId}:${hubRun ? `${hubRun.run ?? 0}:${hubRun.state}` : 'blocked-resolved'}`;
+        if (state.handledRuns.includes(runHandleKey)) continue;
+        state.handledRuns.push(runHandleKey);
+
+        const errMsg = redactError(hubRun?.error || hubRun?.summary || evidenceDetail || (hubDoneWithoutReceipt ? 'worker 终态缺少 advance 回执' : 'worker 执行失败'));
+        const isResumeRejected = /requires a completed matching worker request|resume session is unavailable|resume is only supported/.test(errMsg);
+        const incidentKey = `${freshRoot.runId}:${nodeId}`;
+        const prevIncident = state.incidents[incidentKey] || {};
+        const initialFailure = prevIncident.initialFailure || latestChild.hub?.initialFailure || {
+          reason: redactError(node.lastError || node.gateReason || (isResumeRejected ? '首轮未留下可续接完成档案' : errMsg)),
+          runId: latestChild.runId,
+          hubRun: hubRun?.run ?? null,
+          at: new Date(now).toISOString(),
+        };
+        const recoveryFailure = isResumeRejected || prevIncident.initialFailure
+          ? { action: isResumeRejected ? 'worker-resume' : 'hub-turn', ok: false, reason: errMsg, at: new Date(now).toISOString() }
+          : null;
+        state.incidents[incidentKey] = { initialFailure, recoveryFailure, updatedAt: new Date(now).toISOString() };
+        if (hubRun?.resume && isResumeRejected) {
+          state.deadResumeIds.push(String(hubRun.resume));
+          invalidateDeadContinuation(home, String(hubRun.resume), { initialFailure, recoveryFailure });
+        }
+        if (effectiveStore) {
+          effectiveStore.updateRun(latestChild.runId, { hub: { initialFailure, ...(recoveryFailure ? { recoveryFailure } : {}) } });
+        }
+
+        const delivery = inspectDelivery({ rootRun: freshRoot, nodeRun: latestChild, node });
+        if (delivery.status === 'delivered' && latestChild.status === 'claimed' && latestChild.expectedAdvanceId) {
+          const receiptPayload = {
+            advanceId: latestChild.expectedAdvanceId,
+            runId: latestChild.runId,
+            nodeId: latestChild.nodeId,
+            role: latestChild.role,
+            generation: latestChild.generation,
+            attempt: latestChild.attempt,
+            outcome: latestChild.role === 'review' ? 'accepted' : 'done',
+            detail: latestChild.role === 'review'
+              ? {
+                ...(delivery.commit ? { head: delivery.commit } : {}),
+                p0: 0,
+                p1: 0,
+                p2: 0,
+                p3: 0,
+                tests: 'self-heal: verified merged/approved review evidence without model call',
+              }
+              : {
+                ...(delivery.prUrl ? { prUrl: delivery.prUrl } : {}),
+                ...(delivery.commit ? { commit: delivery.commit } : {}),
+                tests: 'self-heal: verified worktree/PR delivery evidence without model call',
+              },
+          };
+          const advanceEvent = {
+            id: latestChild.expectedAdvanceId,
+            type: 'dag.node.advance',
+            subject: `dag-${seg(nodeId)}`,
+            summary: `后台零模型补回执：${nodeId} 已核验既有交付`,
+            detail: JSON.stringify(receiptPayload),
+          };
+          await post(advanceEvent);
+          if (effectiveStore) effectiveStore.advance(latestChild.runId, receiptPayload);
+          if (isBlocked) await runRevive(freshRoot, nodeId, 'blocked-resolved', 'self-heal: 已核对既有交付并补齐回执');
+          summary.receiptsSynthesized.push({ runId: freshRoot.runId, nodeId, childRunId: latestChild.runId, commit: delivery.commit, prUrl: delivery.prUrl });
+          appendRootSelfHeal(effectiveStore, freshRoot, {
+            at: new Date(now).toISOString(),
+            nodeId,
+            trigger: errMsg,
+            initialFailure,
+            recoveryFailure,
+            action: 'zero-model-receipt',
+            ok: true,
+            result: `核对既有交付（commit=${delivery.commit || 'pr'}）后零模型补回执推进`,
+          });
+        } else if (delivery.status === 'unstarted') {
+          if (effectiveStore && latestChild.status === 'claimed') {
+            try { effectiveStore.cancel(latestChild.runId, { reason: 'attempts-exhausted' }); } catch { /* ignore */ }
+          }
+          const reviveReason = 'blocked-resolved';
+          const reviveEvidence = isBlocked && evidenceDetail
+            ? `self-heal: ${evidenceDetail}`
+            : `self-heal: 确认未开始或槽位已回收（${errMsg}），零模型改开新会话`;
+          let revived = { ok: false };
+          if (isBlocked || typeof revive === 'function') {
+            revived = await runRevive(freshRoot, nodeId, reviveReason, reviveEvidence, { fromTerminalClaimed: !isBlocked });
+          } else if (effectiveStore) {
+            const latestRoot = effectiveStore.getRun(freshRoot.runId);
+            const nodes = structuredClone(latestRoot.publish?.nodes || {});
+            const curNode = nodes[nodeId];
+            if (curNode) {
+              nodes[nodeId] = {
+                ...curNode,
+                todo: role === 'review'
+                  ? { kind: 'review' }
+                  : { kind: 'retry', reason: reviveReason, newSlot: false, role: 'dev' },
+              };
+              effectiveStore.updateRun(latestRoot.runId, { publish: { nodes } });
+              revived = { ok: true };
+            }
+          }
+          if (revived.ok) {
+            summary.freshRevives.push({ runId: freshRoot.runId, nodeId, reason: reviveReason });
+            appendRootSelfHeal(effectiveStore, freshRoot, {
+              at: new Date(now).toISOString(),
+              nodeId,
+              trigger: errMsg,
+              initialFailure,
+              recoveryFailure,
+              action: 'zero-model-fresh-session',
+              ok: true,
+              result: `确认未开始，已按 ${reviveReason} 零模型排队新会话（禁用失效续接）`,
+            });
+          }
+        } else {
+          const shortEvent = buildMinimalSelfHealEvent({
+            rootRun: freshRoot,
+            nodeRun: latestChild,
+            nodeId,
+            initialFailure,
+            recoveryFailure,
+            evidenceRefs: {
+              worktree: delivery.worktree || null,
+              prUrl: delivery.prUrl || null,
+              dagRunFile: directory ? path.join(directory, `${freshRoot.runId}.json`) : null,
+            },
+          });
+          if (!sent.has(shortEvent.id)) {
+            await post(shortEvent);
+            sent.add(shortEvent.id);
+          }
+          summary.shortTurns.push({ runId: freshRoot.runId, nodeId, eventId: shortEvent.id });
+          appendRootSelfHeal(effectiveStore, freshRoot, {
+            at: new Date(now).toISOString(),
+            nodeId,
+            trigger: errMsg,
+            initialFailure,
+            recoveryFailure,
+            action: 'minimal-short-turn',
+            ok: true,
+            result: '存在半截未提交改动，已投递最小资料短轮（不含交互聊天历史）',
+          });
+        }
+      }
+    }
+  }
+
+  writeSelfHealState(directory, state);
+  return summary;
 }
 
 // 链完成收口（无模型）：根 run 终结后，同一项目同计划里"仍非终态、已被更新的 run 取代"的旧 run

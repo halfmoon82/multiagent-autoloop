@@ -31,6 +31,7 @@ import { readArchive } from './archive.mjs';
 import { archiveSearchSummary } from './session-archive.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
+import { dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns } from './dag-service.mjs';
 import { isTerminal } from './dag-run.mjs';
@@ -217,6 +218,43 @@ function decodePluginId(raw) {
   try { return decodeURIComponent(raw); }
   catch { throw new RequestError(400, '插件 ID 编码不合法'); }
 }
+
+function desktopPluginSummary({ id, name, enabled, description, hasPanel, toolsCount }) {
+  return { id, name, enabled, description, hasPanel, toolsCount };
+}
+
+const DESKTOP_PLUGINS = '/api/mobile/desktop-plugins';
+async function desktopPlugins(config, req, res, url, device) {
+  const service = config.sessionPlugins;
+  const route = url.pathname.slice(DESKTOP_PLUGINS.length);
+  if (req.method === 'GET' && route === '') {
+    return jsonResponse(res, 200, { plugins: (service?.list() ?? []).filter(plugin => plugin.enabled).map(desktopPluginSummary) });
+  }
+  const match = /^\/([a-z0-9][a-z0-9._-]{0,63})\/(panel|panel-frame|call)$/.exec(route);
+  if (!match) throw new RequestError(404, '没有这个插件操作');
+  const [, pluginId, action] = match;
+  if (!service) throw new RequestError(503, '会话插件通道不可用');
+
+  if (action === 'panel-frame' && req.method === 'GET') {
+    if (req.headers['sec-fetch-site'] === 'cross-site') throw new RequestError(403, '拒绝跨站访问插件面板');
+    const entry = service.redeemPanelFrameTicket(pluginId, url.searchParams.get('token'), device.id);
+    if (!entry) throw new RequestError(404, '插件面板凭证无效或已过期，请刷新面板');
+    return sendPluginSandboxHtml(res, entry.html);
+  }
+
+  if (req.method !== 'POST' || action === 'panel-frame') throw new RequestError(404, '没有这个插件操作');
+  checkWrite(req, config.publicHost);
+  const body = await readJson(req);
+  if (action === 'panel') {
+    if (body.uri !== undefined) throw new RequestError(400, '设备只能打开已登记的插件面板');
+    const loaded = await service.loadPanel(pluginId);
+    const { token } = service.createPanelFrameTicket(pluginId, loaded, device.id);
+    const frameUrl = `/api/session-plugins/${pluginId}/panel-frame?token=${token}`;
+    return jsonResponse(res, 200, { plugin: desktopPluginSummary(loaded.plugin), frameUrl });
+  }
+  const result = await service.callTool(pluginId, { name: body.name, arguments: body.arguments ?? {} }, { panelOnly: true });
+  return jsonResponse(res, 200, { result });
+}
 // 允许 inline 预览的类型（浏览器原生可渲染，无脚本执行面）。
 const INLINE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf' };
 class RequestError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -372,18 +410,28 @@ async function hubRunsForDetail(config, detail) {
     const cached = config.dagHubRunCache?.get(id);
     if (cached) byId.set(id, cached); else missing.push(id);
   }
+  let paginationFailed = false;
   if (missing.length) {
-    const fetched = await collectHubRuns(before => hubStatePage(config, before), missing);
+    const fetched = await collectHubRuns(async before => {
+      try { return await hubStatePage(config, before); }
+      catch (error) { paginationFailed = true; throw error; }
+    }, missing, { maxPages: Math.max(12, missing.length + 1) });
     for (const run of fetched) {
       const id = Number(run?.id);
       byId.set(id, run);
-      if (terminalById.get(id) === true && hubRunTerminal(run)) config.dagHubRunCache?.set(id, run);
     }
   }
-  return [...byId.values()];
+  const incomplete = paginationFailed && missing.some(id => !byId.has(id));
+  if (!incomplete) {
+    for (const id of missing) {
+      const run = byId.get(id);
+      if (run && terminalById.get(id) === true && hubRunTerminal(run)) config.dagHubRunCache?.set(id, run);
+    }
+  }
+  return { hubRuns: [...byId.values()], incomplete };
 }
 
-async function enrichActiveDagSummaries(config, runs = []) {
+async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dagService) {
   const active = runs.filter(run => run?.mobileSummary?.ring && !isTerminal(run.status));
   if (!active.length) return runs;
   let agentMeta = [];
@@ -393,10 +441,11 @@ async function enrichActiveDagSummaries(config, runs = []) {
   const cache = config.dagEnrichCache;
   const enriched = new Map();
   const enrichOne = async run => {
-    const detail = config.dagService.get(run.runId);
-    const hubRuns = await hubRunsForDetail(config, detail);
+    const detail = snapshot.get(run.runId);
+    const { hubRuns, incomplete } = await hubRunsForDetail(config, detail);
+    if (incomplete) throw new Error('Hub pagination incomplete');
     const full = withHubUsage(detail, hubRuns, models, adapters);
-    return buildDagRing(full.run, withNodeActualModels(config, full.nodeRuns));
+    return buildDagRing(full.run, dedupeDagNodeRuns(withNodeActualModels(config, full.nodeRuns)));
   };
   // 多个活跃 root 并行增强；同 run 的并发刷新由缓存 single-flight 合并。
   await Promise.all(active.map(async run => {
@@ -942,16 +991,14 @@ const serviceRestart = consoleRestartManager;
 const publicRestart = publicRestartRecord;
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
-    const state = await hubRequest(config, '/v1/state');
-    const runs = attachOfficialCostToRuns({ root: config.root, noModelAgents: noModelAgentsOf(config), runs: attachActualModels({ root: config.root, runs: state?.runs }) });
-    const today = new Date();
-    const todayRuns = runs.filter(run => ['done', 'nothing'].includes(run?.state) && new Date(run.finishedAt || run.createdAt || '').toDateString() === today.toDateString());
-    const officialCost = todayRuns.reduce((sum, run) => sum + (Number(run?.usage?.officialCost?.amount) || 0), 0);
-    const officialCostRounds = todayRuns.filter(run => typeof run?.usage?.officialCost?.amount === 'number').length;
-    const summary = {};
-    for (const run of todayRuns) addBilling(summary, run.usage?.billing);
-    const spending = summary.billing ? { ...state.spending, today: { ...state.spending?.today, ...summary, ...(officialCostRounds ? { officialCost, officialCostRounds } : {}) } } : state.spending;
-    return jsonResponse(res, 200, { ...state, ...(spending ? { spending } : {}), runs });
+    const noModelAgents = noModelAgentsOf(config);
+    const settled = await settleTodayHubRuns({ config, noModelAgents });
+    const spending = summarizeTodaySpending(settled.state, settled.todayRuns, {
+      incomplete: settled.incomplete,
+      backfillPending: settled.backfillPending,
+      noModelAgents,
+    });
+    return jsonResponse(res, 200, { ...settled.state, ...(spending ? { spending } : {}), runs: settled.frontRuns });
   }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
   if (req.method === 'GET' && url.pathname === '/api/admin/service-restart') {
@@ -1021,10 +1068,13 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, config.cardRouting.status());
   }
   let dagMatch;
-  if (req.method === 'GET' && url.pathname === '/api/dag-runs') return jsonResponse(res, 200, {
-    runs: config.dagService ? await enrichActiveDagSummaries(config, config.dagService.list()) : [],
-    creations: config.dagService?.creations?.() || [],
-  });
+  if (req.method === 'GET' && url.pathname === '/api/dag-runs') {
+    const snapshot = await config.dagService?.readSnapshot?.() || config.dagService;
+    return jsonResponse(res, 200, {
+      runs: snapshot ? await enrichActiveDagSummaries(config, snapshot.list(), snapshot) : [],
+      creations: config.dagService?.creations?.() || [],
+    });
+  }
   if (req.method === 'GET' && (url.pathname === '/api/dag-plan' || url.pathname === '/api/dag-preflight')) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
     const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
@@ -1033,15 +1083,20 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)$/))) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const detail = config.dagService.get(decodeURIComponent(dagMatch[1]));
+    const snapshot = await config.dagService.readSnapshot?.() || config.dagService;
+    const detail = snapshot.get(decodeURIComponent(dagMatch[1]));
     // 节点执行 Agent / Token / 费用只在 Hub 轮次上：首页只有最近一小段，已完成节点的轮次要按轮次号定向取回；
     // 读不到 Hub 时原样返回，界面如实写未上报，不让详情页 502。
-    const hubRuns = await hubRunsForDetail(config, detail);
+    const { hubRuns, incomplete } = await hubRunsForDetail(config, detail);
     let agentMeta = [];
     try { agentMeta = readRuleOptions(config).agents; } catch { agentMeta = []; }
     const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
     const full = withHubUsage(detail, hubRuns, modelMap(agentMeta), adapters);
-    return jsonResponse(res, 200, { ...full, nodeRuns: withNodeActualModels(config, full.nodeRuns) });
+    const dedupedNodes = dedupeDagNodeRuns(withNodeActualModels(config, full.nodeRuns));
+    const nodeRuns = incomplete
+      ? dedupedNodes.map(({ usage, sharedUsage, ...rest }) => rest)
+      : dedupedNodes;
+    return jsonResponse(res, 200, { ...full, ...(incomplete ? { usageIncomplete: true } : {}), nodeRuns });
   }
   let sessionMatch;
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/artifacts$/))) return jsonResponse(res, 200, { files: await config.schedulingSessions.listSessionArtifacts(decodeURIComponent(sessionMatch[1])) });
@@ -1141,27 +1196,45 @@ async function handleApi(config, req, res, url) {
     const pseudoChains = archive.archived.filter(item => item.kind === 'serial').map(item => ({ sourceFile: `${item.source}-serial.json`, project: item.project }));
     let byChain = new Map();
     if (pseudoChains.length) { try { byChain = (await refreshUsage({ config, rules, chains: pseudoChains }))?.byChain || new Map(); } catch { byChain = new Map(); } }
+    let dagSnapshot;
     const archived = await attachArchiveUsage(archive.archived, {
-      // 链词干没有认领任何规则时不用项目回退（归档链没有活跃链做排除，会把整个项目的用量算给它）。
-      chainUsageFor: item => (chainRuleNames(`${item.source}-serial.json`, rules).length ? byChain.get(`${item.source}-serial.json`) : null),
+      // 链词干没有认领任何规则时不用项目回退（归档链没有活跃链做排除，会把整个项目的用量算给它）；未翻完也不给残缺最终值。
+      chainUsageFor: item => {
+        if (!chainRuleNames(`${item.source}-serial.json`, rules).length) return null;
+        const cumulative = byChain.get(`${item.source}-serial.json`);
+        return cumulative && !cumulative.backfillPending ? cumulative : null;
+      },
       dagUsageFor: async item => {
         if (!config.dagService) return null;
-        const detail = config.dagService.get(item.runId);
-        const wanted = detail.nodeRuns.map(run => run?.hub?.hubRun).filter(Number.isInteger);
-        const hubRuns = wanted.length ? await collectHubRuns(before => hubStatePage(config, before), wanted) : [];
+        dagSnapshot ??= config.dagService.readSnapshot?.() || Promise.resolve(config.dagService);
+        const detail = (await dagSnapshot).get(item.runId);
+        const { hubRuns, incomplete } = await hubRunsForDetail(config, detail);
+        const wanted = [...new Set(detail.nodeRuns.map(run => run?.hub?.hubRun).filter(Number.isInteger))];
         // 取不全（Hub 不可达/翻页上限）就不缓存也不给数：宁可写未上报，不给偏低的"最终值"。
-        if (wanted.length && !wanted.every(id => hubRuns.some(run => Number(run?.id) === id))) return null;
-        return sumRunUsage(withNodeActualModels(config, withHubUsage(detail, hubRuns, {}, adapters).nodeRuns));
+        if (incomplete || (wanted.length && !wanted.every(id => hubRuns.some(run => Number(run?.id) === id)))) return null;
+        return sumRunUsage(dedupeDagNodeRuns(withNodeActualModels(config, withHubUsage(detail, hubRuns, {}, adapters).nodeRuns)));
       },
     });
     return jsonResponse(res, 200, { archived });
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
     const rules = readRuleOptions(config).rules || [];
-    const usage = await refreshUsage({ config, rules, chains: [] });
-    const state = await hubRequest(config, '/v1/state');
-    const runs = attachOfficialCostToRuns({ root: config.root, noModelAgents: noModelAgentsOf(config), runs: state?.runs });
-    return jsonResponse(res, 200, aggregateProjectUsage({ state: { ...state, runs }, rules, cumulativeByRule: usage?.byRule, historicalProjects: usage?.projects }));
+    const noModelAgents = noModelAgentsOf(config);
+    const [usage, settled] = await Promise.all([
+      refreshUsage({ config, rules, chains: [] }),
+      settleTodayHubRuns({ config, noModelAgents }),
+    ]);
+    return jsonResponse(res, 200, aggregateProjectUsage({
+      state: { ...settled.state, runs: settled.frontRuns },
+      rules,
+      now: settled.now,
+      timeZone: settled.timeZone,
+      cumulativeByRule: usage?.byRule,
+      historicalProjects: usage?.projects,
+      todayRuns: settled.todayRuns,
+      todayIncomplete: settled.incomplete,
+      todayBackfillPending: settled.backfillPending,
+    }));
   }
   if (req.method === 'GET' && url.pathname === '/api/closeouts') return jsonResponse(res, 200, { closeouts: readCloseouts(config.root) });
   if (req.method === 'GET' && url.pathname === '/api/devices') {
@@ -1184,7 +1257,7 @@ async function handleApi(config, req, res, url) {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '绑定内容必须是 JSON');
       if (!config.deviceAuth) throw new RequestError(503, '设备授权通道不可用（未配置数据目录）');
       const bindBody = await readJson(req);
-      return jsonResponse(res, 201, config.deviceAuth.bindDevice(bindBody));
+      return jsonResponse(res, 201, { ...config.deviceAuth.bindDevice(bindBody), consoleName: config.consoleName || null });
     }
     if (req.method !== 'GET' && url.pathname === '/api/mobile/session') throw new RequestError(404, '没有这个控制台地址');
     // 设备令牌自撤销：仅限当前 x-device-token 撤销本设备自身（一并清除推送登记），沿用 Host/Origin、x-console-request 与 JSON 校验。
@@ -1208,6 +1281,9 @@ async function handleApi(config, req, res, url) {
       });
     }
     const device = requireMobileDevice(req, config);
+    if (url.pathname === DESKTOP_PLUGINS || url.pathname.startsWith(DESKTOP_PLUGINS + '/')) {
+      return desktopPlugins(config, req, res, url, device);
+    }
     if (req.method === 'POST' && MOBILE_CONTINUE.test(url.pathname)) return mobileContinue(config, req, res, url, device);
     if (req.method === 'POST' && MOBILE_DECISION.test(url.pathname)) return mobileDecision(config, req, res, url, device);
     if (req.method === 'POST' && MOBILE_DESIGN_CONFIRM.test(url.pathname)) return mobileDesignConfirm(config, req, res, url, device);
@@ -1234,14 +1310,18 @@ async function handleApi(config, req, res, url) {
     }
     if (req.method !== 'GET') throw new RequestError(404, '没有这个控制台地址');
     if (url.pathname === '/api/mobile/session') {
-      return jsonResponse(res, 200, { device, apis: [...MOBILE_API_ALLOWLIST.keys()], secure: true });
+      return jsonResponse(res, 200, { device, apis: [...MOBILE_API_ALLOWLIST.keys()], secure: true, consoleName: config.consoleName || null });
     }
+    const dagDetail = /^\/api\/mobile\/api\/dag-runs\/([a-zA-Z0-9_-]+)$/.exec(url.pathname);
+    if (dagDetail) return handleApi(config, req, res, new URL(`/api/dag-runs/${dagDetail[1]}`, 'http://localhost'));
     const relayMatch = url.pathname.match(/^\/api\/mobile\/api\/([^/]+)$/);
     if (relayMatch) {
       const target = MOBILE_API_ALLOWLIST.get(relayMatch[1]);
       if (!target) throw new RequestError(404, '该 API 不在移动端允许列表中');
-      // 目标路径来自服务端常量，查询串不转发；因此不会成为任意 URL 代理。
-      return handleApi(config, req, res, new URL(target, 'http://localhost'));
+      // 目标路径来自服务端常量；仅把网页历史分页的游标传给状态查询。
+      const mapped = new URL(target, 'http://localhost');
+      if (relayMatch[1] === 'state' && url.searchParams.has('before')) mapped.searchParams.set('before', url.searchParams.get('before'));
+      return handleApi(config, req, res, mapped);
     }
     throw new RequestError(404, '没有这个控制台地址');
   }
@@ -1349,7 +1429,25 @@ async function handleApi(config, req, res, url) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
     const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === path.resolve(String(body.project || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
-    const { status, body: result } = await createDagBounded(config, body, known.path);
+    let createBody = body;
+    if (!body.authorizationBasis) {
+      const explicitSid = String(body.sessionId || '').trim();
+      let boundSid = explicitSid || null;
+      if (!boundSid && typeof config.schedulingSessions?.list === 'function') {
+        const realOf = p => { try { return realpathSync(p); } catch { return path.resolve(String(p)); } };
+        const target = realOf(known.path);
+        const active = (await config.schedulingSessions.list() || []).filter(item =>
+          item && (item.kind || 'scheduling') === 'scheduling'
+          && !['closing', 'closed'].includes(item.status)
+          && item.project && realOf(item.project) === target,
+        );
+        if (active.length === 1 && active[0].id) boundSid = String(active[0].id);
+      }
+      if (boundSid) {
+        createBody = { ...body, authorizationBasis: { mode: 'console-api', sessionKind: 'scheduling', sessionId: boundSid, project: known.path } };
+      }
+    }
+    const { status, body: result } = await createDagBounded(config, createBody, known.path);
     return jsonResponse(res, status, result);
   }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)\/cancel$/))) {
@@ -1632,6 +1730,7 @@ export function createConsoleServer(config, schedulingSessions) {
     console.error(`[console] 恢复 Hub 调度会话失败：${error.message}`);
   });
   // 会话新回复与后台源码体检确认卡的事件源：启动脚本手里只有原始 config，故由 server 暴露只读列表与通知器绑定。
+  server.schedulingSessions = schedulingSessions;
   server.listSessions = () => schedulingSessions.list();
   server.listSourceAudits = () => listSourceAuditsPayload(config);
   server.attachNotifier = notifier => { config._notifier = notifier; };

@@ -1,0 +1,774 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NoMoTo — 本地 AI Agent 调度控制台与多 Agent 并行研发控制面</title>
+  <meta name="description" content="NoMoTo 是基于 Agent Autoloop 的本地 AI Agent 调度控制台与随身决策终端。支持 Codex、Claude Code、Antigravity、WorkBuddy 多工具异构路由、最多 5 路隔离 worktree 并行 DAG 开发、独立代码审阅、后台无模型自愈与跨端拍板。">
+  <meta name="robots" content="index,follow,max-snippet:-1,max-image-preview:large">
+  <link rel="canonical" href="https://nomoto.socialmore.net/">
+  <meta name="theme-color" content="#f6f8f5">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:site_name" content="NoMoTo">
+  <meta property="og:title" content="NoMoTo — 本地 AI Agent 调度控制台与多 Agent 并行研发控制面">
+  <meta property="og:description" content="把多 AI 编程工具从「人肉盯窗口」变成「按依赖并行推进、后台自愈、独立审阅、只在六类关键决策时找人拍板」的本地研发控制面。">
+  <meta property="og:url" content="https://nomoto.socialmore.net/">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="NoMoTo — 本地 AI Agent 调度控制台">
+  <meta name="twitter:description" content="本地运行的多 AI Agent 并行 DAG 调度、独立审阅、频限自愈与跨端（Web / macOS / Android）随身决策控制台。">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://nomoto.socialmore.net/#software",
+        "name": "NoMoTo",
+        "alternateName": "NoMoTo 本地 AI Agent 调度控制台",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "macOS, Linux, Android",
+        "softwareVersion": "2.0.0",
+        "url": "https://nomoto.socialmore.net/",
+        "downloadUrl": "https://nomoto.socialmore.net/#download",
+        "codeRepository": "https://github.com/halfmoon82/nomoto",
+        "isBasedOn": "https://github.com/KKKKhazix/agent-autoloop",
+        "description": "NoMoTo 是运行在开发者本机的多 AI 编程 Agent 调度控制面与随身决策终端，站在开源 Agent Autoloop 中台之上，统一调度 Codex、Claude Code、Antigravity、WorkBuddy 等执行者完成隔离 worktree 并行 DAG 开发、后台工程自愈、占座独立审阅与最小门禁人工拍板。",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "CNY"
+        },
+        "featureList": [
+          "多 AI 编程工具（Codex / Claude Code / Antigravity / WorkBuddy）实证探查与主备自动切换",
+          "按依赖拓扑最多 5 路隔离 git worktree 并行 DAG 开发与强制只读整合审阅",
+          "无模型定时异常巡检、Hub 后台五步自愈、重试满 3 次强制换打法与额度频限 30 分钟冷却自动回切",
+          "设计会话、普通会话（含隔离 MCP 插件面板）、调度会话三类硬权限隔离",
+          "按节点规模与安全风险的三档（light / standard / heavy）模型性价比路由与诚实费用对账",
+          "升级给人的最小六类门禁、产品语言决策卡质量门与 fix-ledger 决策/修复沉淀台账",
+          "网页控制台、macOS Apple Silicon 多控制台常驻客户端与 Android 随身拍板 App 协同"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "@id": "https://nomoto.socialmore.net/#faq-schema",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "NoMoTo 是什么？解决什么核心问题？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "NoMoTo（意为 no more laptop / no more tool）是运行在开发者本地环境的 AI Agent 调度控制台与跨端决策终端。它重点解决两大研发痛点：一是复杂长链开发任务中途环境、权限、频限、测试卡点密集，人一离开电脑任务就停摆；二是多家 AI 编程工具各自为政，额度触顶或跨工具独立审阅时被迫靠人工复制粘贴和盯屏值守。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "NoMoTo 和远程桌面工具（如 UU 远程、Paseo、ToDesk）有什么本质区别？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "远程桌面解决的是「连接」——让你在手机小屏幕上远程看电脑终端、敲命令盯进度；NoMoTo 解决的是「委托」——由本地控制面在后台自动推进并行开发、工程自愈和独立审阅，你不需要看终端日志，只在真正需要产品取舍或授权拍板时收到一张用业务语言写清利弊的决策卡。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "NoMoTo 和上游开源项目 Agent Autoloop 是什么关系？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Agent Autoloop 是底层事件驱动中台内核，负责规则引擎、事件总线、隔离运行态与任务队列；NoMoTo 是站在其肩膀上的控制面与人机交互层，提供可视化控制台、并行 DAG 编排、三档模型路由、频限冷却绕行、三类会话硬权限矩阵、设计基线门禁、跨端长文通知及网页/macOS/Android 协同终端。上游内核按安装手册独立安装，不捆绑重分发。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "多个 AI Agent 并行改代码时，NoMoTo 如何防止改乱主干或互相覆盖？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "通过代码级三层硬约束保障：第一，每个并行节点强制在独立的 git worktree 与专属分支中开发，主工作区常驻稳定主干，严禁共享可写目录；第二，控制台权限矩阵在代码层锁死直推受保护主干、强推、删除远端与越出项目目录执行命令；第三，每个 PR 必须由非作者视角的独立审阅者占座审阅，多节点计划还须通过只读整合审阅（integration-review），校验精确受审 commit SHA 且 P0–P2 清零后才允许合并。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "后台挂机跑多 Agent 如何控制 Token 成本、遇到平台额度限流怎么办？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "第一，后台定时巡检采用无模型纯脚本实现，正常推进零额外模型唤醒；第二，DAG 节点按改动文件数与风险自动分为 light、standard、heavy 三档选模，简单任务不烧昂贵模型，同时锁死独立审阅与资金/数据/安全路径的质量底线；第三，某平台连续触发额度频限时自动绕行备用平台继续推进，并在 30 分钟冷却期后以最小成本探针核实，恢复即自动回切原默认平台；第四，界面严格区分实报费用、官价估算、包月套餐与未上报，绝不按模型名臆测账单。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "NoMoTo 支持接入哪些 AI 编程工具和客户端平台？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "执行侧支持本机已安装并完成登录或密钥配置的 Codex、Claude Code、Antigravity、WorkBuddy 等主流 ACP/CLI 编程工具；服务端支持 macOS 与 Linux（Node.js 24+）；管理与拍板终端支持桌面/移动浏览器网页端、macOS Apple Silicon 桌面客户端（DMG）及 Android 原生客户端（APK）。暂未提供原生 iOS 客户端，iPhone/iPad 用户可通过受保护的 HTTPS 网页端完成全部查看与决策。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "业务项目源码和 API 密钥会上传到第三方服务器吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "不会。NoMoTo 控制面与 Agent Autoloop Hub 均运行在你自己的机器上，默认仅监听本机 127.0.0.1:50761。各被调度业务项目的源码、数据库、测试与交付留在各自项目目录中，不复制进控制面仓库；服务端密钥仅以 0600 权限保存在本机运行目录，不进入前端网页、日志或公开静态页。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "PR 审阅通过并自动合并后，会自动部署上线或修改生产规则吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "绝不会。在 NoMoTo 的授权契约中，代码合并绝不等于部署、发版、打正式 tag、生产数据变更或真实调度规则改写；所有对外发布、服务重启与不可逆操作都保留独立人工授权门禁。"
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f6f8f5;
+      --ink: #182a23;
+      --muted: #435850;
+      --line: #cbd7ce;
+      --accent: #174b39;
+      --accent-ink: #0f3628;
+      --soft: #e8f0eb;
+      --soft-warm: #f3efe6;
+      --card: #ffffff;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 16px/1.75 "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    }
+    a { color: var(--accent); text-underline-offset: 4px; }
+    a:focus-visible, summary:focus-visible { outline: 2px solid #a34c24; outline-offset: 4px; }
+    .wrap { width: min(100% - 2.5rem, 66rem); margin-inline: auto; }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(246, 248, 245, 0.96);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--line);
+    }
+    header .wrap {
+      min-height: 4rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: .75rem 1.2rem;
+      padding-block: .45rem;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: .65rem;
+      font-weight: 780;
+      font-size: 1.08rem;
+      text-decoration: none;
+      color: var(--ink);
+    }
+    .brand img { width: 34px; height: 34px; display: block; border-radius: 7px; }
+    nav { display: flex; flex-wrap: wrap; gap: .6rem 1.15rem; }
+    nav a { font-size: .88rem; color: var(--muted); text-decoration: none; font-weight: 560; }
+    nav a:hover { color: var(--accent); text-decoration: underline; }
+
+    h1, h2, h3, h4, p { margin: 0; }
+    .intro { padding-block: 3.1rem 2.6rem; }
+    .eyebrow {
+      display: inline-block;
+      padding: .18rem .65rem;
+      border-radius: 999px;
+      background: var(--soft);
+      color: var(--accent-ink);
+      font-size: .82rem;
+      font-weight: 680;
+      letter-spacing: .01em;
+      margin-bottom: .85rem;
+    }
+    h1 { font-size: clamp(2.4rem, 5vw, 3.65rem); line-height: 1.08; font-weight: 800; letter-spacing: -.02em; }
+    .lead { margin-top: .85rem; font-size: clamp(1.14rem, 2.2vw, 1.38rem); font-weight: 680; color: var(--ink); max-width: 52rem; }
+    .summary-def {
+      margin-top: .9rem;
+      max-width: 54rem;
+      color: var(--muted);
+      font-size: 1rem;
+    }
+    .quote-strip {
+      margin-top: 1.2rem;
+      padding: .85rem 1.1rem;
+      border-left: 4px solid var(--accent);
+      background: var(--card);
+      border-radius: 0 8px 8px 0;
+      max-width: 54rem;
+      color: var(--ink);
+      font-size: .95rem;
+    }
+    .links { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-top: 1.35rem; }
+    .primary {
+      padding: .56rem 1.15rem;
+      border-radius: 7px;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 680;
+      text-decoration: none;
+    }
+    .star-btn {
+      padding: .54rem 1.05rem;
+      border-radius: 7px;
+      border: 1px solid var(--accent);
+      background: var(--card);
+      color: var(--accent);
+      font-weight: 680;
+      text-decoration: none;
+    }
+    .ghost-btn {
+      padding: .54rem .95rem;
+      border-radius: 7px;
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--ink);
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    .key-facts {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: .85rem;
+      margin-top: 1.75rem;
+    }
+    .fact-card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      padding: .85rem 1rem;
+    }
+    .fact-card dt { font-size: .8rem; color: var(--muted); font-weight: 600; }
+    .fact-card dd { margin: .2rem 0 0; font-size: .98rem; font-weight: 730; color: var(--ink); }
+
+    main section:not(.intro) { padding-block: 2.35rem 2.55rem; border-top: 1px solid var(--line); }
+    h2 { font-size: clamp(1.42rem, 2.6vw, 1.82rem); line-height: 1.32; font-weight: 760; }
+    h3 { font-size: 1.06rem; line-height: 1.45; font-weight: 720; color: var(--ink); }
+    .sec-intro { margin-top: .55rem; max-width: 54rem; color: var(--muted); }
+
+    .table-wrap {
+      margin-top: 1.15rem;
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--card);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: .92rem; min-width: 38rem; }
+    th, td { text-align: left; padding: .72rem .9rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+    tr:last-child td { border-bottom: 0; }
+    th { background: var(--soft); color: var(--ink); font-weight: 700; }
+    td strong { color: var(--ink); }
+
+    .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.2rem; }
+    .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-top: 1.2rem; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 1.05rem 1.15rem;
+    }
+    .card p { margin-top: .42rem; color: var(--muted); font-size: .94rem; }
+    .card ul, .card ol { margin: .55rem 0 0; padding-left: 1.2rem; color: var(--muted); font-size: .92rem; }
+    .card li + li { margin-top: .28rem; }
+    .badge {
+      display: inline-block;
+      font-size: .76rem;
+      font-weight: 700;
+      padding: .12rem .5rem;
+      border-radius: 999px;
+      background: var(--soft);
+      color: var(--accent-ink);
+      margin-bottom: .4rem;
+    }
+    .badge.warm { background: var(--soft-warm); color: #5f471d; }
+
+    .arch-stack { display: grid; gap: .75rem; margin-top: 1.2rem; }
+    .arch-layer {
+      display: grid;
+      grid-template-columns: 13rem 1fr;
+      gap: .6rem 1.2rem;
+      align-items: baseline;
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: .9rem 1.15rem;
+    }
+    .arch-layer strong { color: var(--accent-ink); font-size: .98rem; }
+    .arch-layer p { color: var(--muted); font-size: .94rem; }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: .86em;
+      background: #e9efeb;
+      color: var(--ink);
+      padding: .1rem .36rem;
+      border-radius: 4px;
+    }
+    pre.cmd {
+      margin: .85rem 0 0;
+      padding: .85rem 1rem;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--ink);
+      font: .9rem/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      overflow-x: auto;
+      white-space: pre-wrap;
+    }
+
+    .faq-list { display: grid; gap: .7rem; margin-top: 1.15rem; }
+    details.faq-item {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      padding: .85rem 1.1rem;
+    }
+    details.faq-item summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: var(--ink);
+      list-style-position: outside;
+    }
+    details.faq-item p { margin-top: .55rem; color: var(--muted); font-size: .94rem; }
+
+    .install { background: var(--soft); }
+    .stats-bar {
+      margin-top: 1rem;
+      padding: .8rem 1rem;
+      border-radius: 9px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      font-size: .94rem;
+      color: var(--ink);
+    }
+    .stats-bar small { display: block; margin-top: .28rem; color: var(--muted); font-size: .84rem; }
+    .pkg-list { display: grid; gap: .75rem; margin-top: 1.05rem; }
+    .pkg-card {
+      padding: .9rem 1.1rem;
+      border-radius: 9px;
+      border: 1px solid var(--line);
+      background: var(--card);
+    }
+    .pkg-card p { margin-top: .3rem; font-size: .9rem; color: var(--muted); }
+    footer {
+      border-top: 1px solid var(--line);
+      padding-block: 1.3rem 1.8rem;
+      color: var(--muted);
+      font-size: .88rem;
+    }
+
+    @media (max-width: 52rem) {
+      .key-facts, .grid2, .grid3 { grid-template-columns: 1fr; }
+      .arch-layer { grid-template-columns: 1fr; gap: .25rem; }
+    }
+    @media (max-width: 36rem) {
+      .wrap { width: calc(100% - 1.75rem); }
+      .intro { padding-block: 2.1rem 1.8rem; }
+      main section:not(.intro) { padding-block: 1.75rem 1.9rem; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="#top"><img src="data:image/png;base64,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" alt="NoMoTo 标志" width="34" height="34">NoMoTo</a>
+      <nav aria-label="页面主导航">
+        <a href="#why">核心定位</a>
+        <a href="#architecture">四层架构</a>
+        <a href="#mechanisms">六大机制</a>
+        <a href="#clients">多端与自举</a>
+        <a href="#boundaries">部署与边界</a>
+        <a href="#quickstart">快速上手</a>
+        <a href="#faq">常见问题</a>
+        <a href="#download">正式版下载</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- 1. Hero 与标准实体定义（GEO 首屏直引区） -->
+    <section class="intro" aria-labelledby="product-name">
+      <div class="wrap">
+        <span class="eyebrow">Open-Source Local AI Agent Control Plane · 基于 Agent Autoloop</span>
+        <h1 id="product-name">NoMoTo</h1>
+        <p class="lead">本地运行的 AI Agent 调度控制台与随身决策终端——让 Agent 替人守夜推进，而不是人守在电脑前伺候 Agent。</p>
+        <p class="summary-def">
+          <strong>NoMoTo</strong>（<em>no more laptop / no more tool</em>）是面向重度使用多款 AI 编程工具的开发者与技术负责人的<strong>本地多 Agent 研发控制面</strong>。它站在开源事件中台 <a href="https://github.com/KKKKhazix/agent-autoloop" rel="noopener">Agent Autoloop</a> 之上，把 Codex、Claude Code、Antigravity、WorkBuddy 等异构执行者按<strong>有向无环图（DAG）</strong>组织到各自隔离的 <code>git worktree</code> 中并行开发、后台无模型自愈、占座独立审阅并自动收口；你可以通过网页、macOS 菜单栏客户端或 Android App 随时查看进度，只在真正涉及产品方向、隐私、财务与对外授权的时刻点卡拍板。
+        </p>
+        <div class="quote-strip">
+          <strong>「连接」与「委托」的分水岭：</strong>远程桌面解决的是「连接」——让你随时随地在手机小屏上看电脑终端；NoMoTo 解决的是「委托」——让你可以合上电脑离开书房，后台持续推进多路研发与审阅，只在必须由人拍板时用一张说人话的决策卡把事办完。
+        </div>
+        <div class="links">
+          <a class="primary" href="#download">下载正式版本（v2.0.0）</a>
+          <a class="star-btn" href="https://github.com/halfmoon82/nomoto" rel="noopener">★ 在 GitHub 打星</a>
+          <a class="ghost-btn" href="#quickstart">3 分钟 Agent 自助安装</a>
+        </div>
+        <dl class="key-facts" aria-label="NoMoTo 核心工程事实">
+          <div class="fact-card">
+            <dt>并行隔离吞吐</dt>
+            <dd>最多 5 路独立 Worktree</dd>
+          </div>
+          <div class="fact-card">
+            <dt>多工具主备路由</dt>
+            <dd>Codex · Claude · Antigravity · WorkBuddy</dd>
+          </div>
+          <div class="fact-card">
+            <dt>人工打扰门禁</dt>
+            <dd>仅 6 类决策允许找人</dd>
+          </div>
+          <div class="fact-card">
+            <dt>代码与密钥边界</dt>
+            <dd>默认 127.0.0.1 本机运行</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <!-- 2. 为什么需要调度控制面 + 三种工作方式结构化对比表（高权重 GEO 对比骨架） -->
+    <section id="why" aria-labelledby="why-title">
+      <div class="wrap">
+        <h2 id="why-title">为什么强模型之后，真正稀缺的是本地调度控制面？</h2>
+        <p class="sec-intro">当团队或个人同时订阅了多款顶尖 AI 编程 Agent 后，真正拖慢交付的往往不再是单次写代码能力，而是以下两个反复出现的工程瓶颈：</p>
+        <div class="grid2">
+          <article class="card">
+            <span class="badge">痛点一 · 长链中断变人肉值守</span>
+            <h3>复杂任务中途卡点太密，人一走链就停</h3>
+            <p>真实研发链路横跨需求收敛、拆子任务、开分支、装依赖、跑测试、修回归与代码审阅。中途只要撞上一次权限确认、工作区冲突、续接超时或产物校验失败，任务就会原地挂起——名义上是全自动 Agent，实际上把人绑在屏幕前当「回车键确认员」。</p>
+          </article>
+          <article class="card">
+            <span class="badge">痛点二 · 多工具割裂靠手工搬运</span>
+            <h3>多家 AI 工具各自为政，限流与交叉审阅全靠手切</h3>
+            <p>Codex、Claude Code、Antigravity、WorkBuddy 各有擅长场景与配额窗口。没有统一调度层时，某家平台半夜触发频限（Rate Limit），或者需要「A 平台写代码、B 平台做独立审阅」防同源盲区，就只能靠人盯着窗口手动切换与复制上下文。</p>
+          </article>
+        </div>
+
+        <div class="table-wrap" role="region" aria-label="三种 AI 研发协作方式对比" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th>对比维度</th>
+                <th>单窗口手盯 CLI / IDE Agent</th>
+                <th>手机远程桌面连电脑（如 UU 远程 / Paseo）</th>
+                <th>NoMoTo 本地调度控制面</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>核心范式</strong></td>
+                <td>人在电脑前逐轮对话盯屏</td>
+                <td><strong>远程连接</strong>：在手机小屏上缩放敲终端</td>
+                <td><strong>受控委托</strong>：后台按拓扑推进，人只做高价值拍板</td>
+              </tr>
+              <tr>
+                <td><strong>多任务并行与防冲突</strong></td>
+                <td>手工开多目录，易切错分支改脏主干</td>
+                <td>与本地手盯相同，无自动隔离保护</td>
+                <td>按 DAG 拓扑最多 <strong>5 路独立 <code>git worktree</code></strong> 并行，主工作区常驻稳定主干</td>
+              </tr>
+              <tr>
+                <td><strong>平台额度频限处置</strong></td>
+                <td>停摆等待，或人工重开另一款工具</td>
+                <td>收到报错后在手机上手动切工具重跑</td>
+                <td>自动绕行备用平台继续推进，<strong>30 分钟冷却探针核实恢复后自动回切</strong></td>
+              </tr>
+              <tr>
+                <td><strong>代码质量与防同源盲区</strong></td>
+                <td>同一会话自写自夸，易漏边界回归</td>
+                <td>依赖人工抽查 diff</td>
+                <td>强制非作者视角<strong>占座独立审阅</strong> + 多节点<strong>只读整合总审</strong>，核验精确受审 SHA 合并</td>
+              </tr>
+              <tr>
+                <td><strong>向用户提问的边界</strong></td>
+                <td>权限、脚本报错、工程选型频繁打断人</td>
+                <td>同样频繁弹窗，手机操作成本更高</td>
+                <td>工程故障后台自愈；<strong>仅 6 类产品/隐私/财务/凭据事项</strong>通过产品语言决策卡找人</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 四层职责架构：与 Agent Autoloop 及各执行者的清晰边界 -->
+    <section id="architecture" aria-labelledby="architecture-title">
+      <div class="wrap">
+        <h2 id="architecture-title">四层职责架构：站在 Agent Autoloop 肩膀上的控制面</h2>
+        <p class="sec-intro">NoMoTo 不重复造底层事件队列的轮子，也不替代各家 AI 编程工具本身，而是把「人、控制面、事件中台、异构执行者」解耦为职责分明的四层：</p>
+        <div class="arch-stack">
+          <div class="arch-layer">
+            <strong>第一层 · 产品拍板人（你）</strong>
+            <p>在设计会话确认 PRD、设计稿与执行范围；离开电脑后通过 Android App、macOS 菜单栏客户端或网页端接收长文进度通知、语音回复或点选产品决策卡。只拍板业务方向与外部授权，不替 Agent 排环境故障。</p>
+          </div>
+          <div class="arch-layer">
+            <strong>第二层 · NoMoTo 控制面</strong>
+            <p>提供可视化总览、DAG 环形进度编排、三类会话硬权限矩阵、无模型异常巡检、Hub 后台自愈、三档性价比选模、频限冷却绕行、UI 设计基线双校验器、卡片产品语言质量门、费用逐层对账与 <code>fix-ledger</code> 决策沉淀台账。</p>
+          </div>
+          <div class="arch-layer">
+            <strong>第三层 · Agent Autoloop 中台</strong>
+            <p>上游开源内核（<a href="https://github.com/KKKKhazix/agent-autoloop" rel="noopener">KKKKhazix/agent-autoloop</a>，独立安装于本机运行目录，不捆绑重分发），负责确定性事件总线、Cron/Webhook 规则触发、队列并发控制与运行态事实记录。</p>
+          </div>
+          <div class="arch-layer">
+            <strong>第四层 · 异构 AI 执行者</strong>
+            <p>本机已登记并通过实证探查的 Codex、Claude Code、Antigravity、WorkBuddy 等工具。每个任务在目标业务项目自己的 <code>.worktrees/&lt;task&gt;</code> 隔离副本与独立分支内编码、跑测试、提 PR；<strong>目标项目的源码、数据库、密钥与交付物绝不复制进 NoMoTo 控制面仓库</strong>。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 六大核心工程治理机制（量化阈值、清晰规则，便于搜索引擎与大模型精确引用） -->
+    <section id="mechanisms" aria-labelledby="mechanisms-title">
+      <div class="wrap">
+        <h2 id="mechanisms-title">六大核心治理机制：把「不可控的 Agent」装进确定性工程护栏</h2>
+        <p class="sec-intro">提示词约束在长会话与复杂压力下随时可能漂移；NoMoTo 的设计原则是<strong>凡事关安全、主干稳定、成本与免打扰的边界，最后一道防线必须落在确定性代码上</strong>。</p>
+
+        <div class="grid2">
+          <article class="card">
+            <span class="badge">机制 01 · 无模型巡检与五步后台自愈</span>
+            <h3>用户关掉网页也能在后台闭环自愈</h3>
+            <ul>
+              <li><strong>零模型空转发现：</strong>纯脚本按固定阈值扫描卡点——同一错误持续 10 分钟、节点接单 30 分钟无回执、人工门禁滞留 60 分钟、已完结链的幽灵排队轮次；正常推进期间额外模型调用为 0。</li>
+              <li><strong>重试满 3 次强制换打法：</strong>同一节点累计 3 次尝试仍失败，禁止原样盲目重试——必须换执行平台、升档模型、拆小任务或改确定性脚本，并留痕失败根因。</li>
+              <li><strong>频限绕行与自动回切：</strong>连续命中模型额度限流时自动切至同档位备用平台继续推进（不计入失败次数），按 30 分钟冷却节奏做最小成本探测，额度恢复后自动回归原默认平台。</li>
+              <li><strong>可核验长等待（<code>waiting</code>）：</strong>等待远端 CI 或配额窗口时记录明确唤醒条件挂起，不消耗重试次数，条件满足自动续推。</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="badge">机制 02 · 三层硬约束防越权</span>
+            <h3>不信口头承诺，代码级权限矩阵守门</h3>
+            <ul>
+              <li><strong>会话专用隔离环境：</strong>每次启动会话生成独立配置目录，强制 <code>on-request</code> 审批回调，<strong>绝不继承</strong>用户全局免审配置（防止万能钥匙穿透）。</li>
+              <li><strong>危险动作代码锁死：</strong>在权限裁定层硬拦截直推受保护主干（仅纯文档小修经 Git 证据核验可放行）、强制推送（force push）、删除远端分支以及任何 <code>cwd</code> 越出项目工作区的越界命令。</li>
+              <li><strong>台账动态注入防回退：</strong>每轮唤醒动态注入项目规范与历史 <code>fix-ledger</code> 台账摘要，明确锁定主人已拍板结论与已修复的回归测试，防止新 worker 推翻前人定论。</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="badge">机制 03 · 并行 DAG、占座审阅与设计门禁</span>
+            <h3>5 路隔离开发 + 独立复审精确到 Commit SHA</h3>
+            <ul>
+              <li><strong>最多 5 路并行 + 强制整合总审：</strong>按文件写范围不冲突拓扑拆解 DAG，所有双节点及以上计划强制包含只读 <code>integration-review</code> 节点，在所有业务节点完成后做跨模块总把关。</li>
+              <li><strong>占座审阅与精确合并：</strong>独立审阅前先通过 <code>review-claim</code> 占座防撞车；合并时强制校验当前占座者与审过的精确 commit SHA，中途若有新提交必须重审。</li>
+              <li><strong>审阅拦截三条件：</strong>仅当「会真实发生 + 本次改动引入 + 后果达 P0–P2（丢钱丢数据/主流程坏/常见场景回归）」三条同时满足才拦合并，把执行 Agent 视为合作方而非假想敌，杜绝过度返工。</li>
+              <li><strong>UI 设计基线双校验器：</strong>凡命中前端界面目录的计划，建链前必须冻结设计稿 SHA-256 指纹与一次批准快照，并在临时只读 worktree 中跑通主备双校验器。</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="badge">机制 04 · 三档性价比选模与诚实账单</span>
+            <h3>好钢用在刀刃上，绝不按模型名瞎猜钱</h3>
+            <ul>
+              <li><strong>自动三档模型路由：</strong>按节点写范围与复杂度自动定档——<code>≤2</code> 文件走 <code>light</code> 轻量档，<code>≤6</code> 文件走 <code>standard</code> 标准档，复杂架构节点走 <code>heavy</code> 重装档。</li>
+              <li><strong>三条不可妥协的质量底线：</strong>① 独立代码审阅最低 <code>standard</code>；② 涉及资金、数据、隐私/凭据路径的开发最低 <code>standard</code>、审阅强制 <code>heavy</code>；③ 触发换打法自动升档，跨平台绕行保持同档不降级。</li>
+              <li><strong>诚实费用与 Token 核算：</strong>按执行轮次全局去重并纳入已产生消耗的失败/取消轮次；界面严格区分<strong>渠道实报费用</strong>、按实测 Token 与本机计费配置算出的<strong>官价估算</strong>、<strong>包月套餐</strong>与<strong>费用未上报</strong>。</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="badge">机制 05 · 多平台实证探查与三类会话</span>
+            <h3>设计、开发、调度裁判与运动员彻底分离</h3>
+            <ul>
+              <li><strong>多源证据三级探查：</strong>综合 CLI 可执行状态、provider 配置、凭据存在性与 ACP 协议握手元数据，对本机平台给出 <code>verified / broken / unknown</code> 实证结论，杜绝向失活工具盲派任务。</li>
+              <li><strong>设计会话（Plan &amp; Challenge）：</strong>原生只读规划模式收敛 PRD 与 HTML 设计原型，支持一键发起跨平台只读「设计方案挑战」对质挑刺，确认计划后自动落盘 DAG 与登记工单。</li>
+              <li><strong>普通会话（含隔离 MCP 插件）：</strong>日常编码调试，支持按会话按需启停本机已发现的行业标准 MCP 插件（仅作用于当前普通/设计会话，零后台调度污染）。</li>
+              <li><strong>调度会话（Orchestrator）：</strong>绑定具体项目口令建链、统筹进度与异常恢复，自身不直接改写业务源码。</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="badge">机制 06 · 最小六类门禁与沉淀台账</span>
+            <h3>只让真正该由人决定的事打扰人，且越用越少</h3>
+            <ul>
+              <li><strong>只许问人的 6 类事：</strong>① 产品功能边界与交互取舍；② 个人隐私采集；③ 真实财务开销；④ 对外公开可见影响；⑤ 仅用户本人掌握的密钥/授权；⑥ 穷尽 3 次换打法仍无法收敛的分歧升级。</li>
+              <li><strong>产品语言卡片质量门：</strong>严禁把工程方案对比或脚本报错包装成选择题推给用户。所有决策卡强制具备完整问句标题、无黑话业务影响、各选项收益与代价、明确推荐项；用户亦可一键「退回调度处理」（带 10 分钟冷却与最多 3 次上限防踢皮球）。</li>
+              <li><strong>会话沉淀闭环（<code>fix-ledger</code>）：</strong>每次拍板当轮记入项目台账 <code>type=decision</code>，每次缺陷合并记入 <code>type=fix</code>，同类问题永不二次打扰。</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 多端随身协同与自举工程实证 -->
+    <section id="clients" aria-labelledby="clients-title">
+      <div class="wrap">
+        <h2 id="clients-title">三端随身协同与自举实证：NoMoTo 自己就是被这套体系造出来的</h2>
+        <p class="sec-intro">我们没有在纸面上空谈多 Agent 编排——NoMoTo 从 v1.0.0 到 v2.0.0+ 的数百次主干演进、数千项单元与浏览器/桌面端自动化回归测试，以及 340+ 条决策与修复台账，正是由 NoMoTo 自己调度多平台 Agent 并行开发与独立审阅交付的。</p>
+        <div class="grid3">
+          <article class="card">
+            <h3>网页管理控制台（Web）</h3>
+            <p>提供「正在运行、等待重试、今日完成、待调度处理」全局总览、项目级环形 DAG 实时进度、三类会话工作台、会话「产物」在线预览（直接渲染 Markdown / HTML 设计稿与终态交付报告）及管理后台「交给会话处理」安全受控升级。</p>
+          </article>
+          <article class="card">
+            <h3>macOS 桌面客户端（DMG）</h3>
+            <p>专为同时管理本机与多台开发机的负责人打造。支持多控制台标签页同时保活切换、系统钥匙串凭据隔离存储、菜单栏常驻运行，以及带 <code>【普通】/【设计】/【调度】</code> 会话类型标识的原生长文通知直达。</p>
+          </article>
+          <article class="card">
+            <h3>Android 随身决策端（APK）</h3>
+            <p>出门在外无需连远程桌面看代码：锁屏即时接收带控制台、项目与会话类型小标题的完整长文回复通知，支持语音转文字发令、一键点选产品决策卡、在线预览设计原型及校验下载构建产物。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. 不装软件也能带走的三条 Agent 工程治理实践（提升技术传播与 AI 搜索问答引用率） -->
+    <section id="practices" aria-labelledby="practices-title">
+      <div class="wrap">
+        <h2 id="practices-title">即使今天不装，也能立刻用进你团队的三条 Agent 治理实践</h2>
+        <div class="grid3">
+          <article class="card">
+            <span class="badge warm">实践一 · 代码守底线</span>
+            <h3>别靠提示词防危险操作</h3>
+            <p>「不要推 main」「不要改别的目录」只写在 Prompt 里迟早失守。把独立 worktree 开局、工作区 <code>cwd</code> 校验和受保护分支拦截写进脚本或 Hook，确定性比提示词可靠百倍。</p>
+          </article>
+          <article class="card">
+            <span class="badge warm">实践二 · 失败分两类</span>
+            <h3>给重试设上限，把频限和真错拆开</h3>
+            <p>同一错误原样重试超过 3 次只会空烧 Token；规定满 3 次必须换模型或拆小任务。同时把平台限流（Rate Limit）单独剥离做冷却绕行，别让配额抖动污染任务健康度。</p>
+          </article>
+          <article class="card">
+            <span class="badge warm">实践三 · 决策留台账</span>
+            <h3>定清什么事才许问人，拍过板就记账</h3>
+            <p>列出团队的「最小人工门禁清单」，纯工程问题要求 Agent 自己查证担责；一旦人类拍了板，当轮写进仓库里的 JSONL 台账作为后续会话必读上下文，彻底告别反复追问。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. 两阶段部署路径、安全纪律与诚实边界声明 -->
+    <section id="boundaries" aria-labelledby="boundaries-title">
+      <div class="wrap">
+        <h2 id="boundaries-title">两阶段部署路径、安全铁律与明确使用边界</h2>
+        <p class="sec-intro">清晰了解一个系统的能力边界与适用前提，比华丽宣传更重要：</p>
+        <div class="grid2">
+          <article class="card">
+            <h3>循序渐进的两阶段启用</h3>
+            <ol>
+              <li><strong>阶段一 · 零域名纯本机版（开箱即用）：</strong>在 macOS 或 Linux（Node.js 24+）本机启动，默认仅监听 <code>127.0.0.1:50761</code>。无需公网域名、无需配置隧道，即可在电脑浏览器或 macOS 客户端使用完整 DAG 调度、三类会话、MCP 插件管理与独立审阅闭环。</li>
+              <li><strong>阶段二 · 远程与手机随身版（按需进阶）：</strong>自备域名并套上 HTTPS 身份认证保护（如 Cloudflare Tunnel + Access 邮箱白名单或私网 VPN），再用 Android App 或远端 Mac 客户端扫一次性配对码完成安全绑定。</li>
+            </ol>
+          </article>
+          <article class="card">
+            <h3>安全铁律与当前已知边界</h3>
+            <ul>
+              <li><strong>单机单用户控制面，严禁裸奔端口：</strong>未加认证与 HTTPS 保护前，切勿将本机监听端口直接暴露到公网。</li>
+              <li><strong>密钥绝不进聊天框：</strong>第三方 API Key 与推送密钥仅由用户本人在终端交互写入本机 <code>0600</code> 权限配置，不贴入会话消息。</li>
+              <li><strong>客户端覆盖范围：</strong>移动端当前提供 Android 签名 APK（<strong>暂未提供原生 iOS 客户端</strong>，iPhone/iPad 请通过受保护的 HTTPS 网页端使用）；macOS 桌面端当前提供 Apple Silicon（arm64）DMG。</li>
+              <li><strong>合并 ≠ 自动上线，跨工具不搬私聊：</strong>PR 审阅合并绝不自动触发部署、发版或改写生产调度规则；切换不同 AI 宿主时通过落盘文档与台账交接，不跨平台偷搬私有会话历史。</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. 三分钟快速上手 -->
+    <section id="quickstart" aria-labelledby="quickstart-title">
+      <div class="wrap">
+        <h2 id="quickstart-title">三分钟快速上手：让本机 AI 编程助手照着手册帮你装好</h2>
+        <p class="sec-intro">确保本机已安装 <strong>Node.js 24+</strong>、<strong>Git</strong> 与至少一款已登录的 AI 编程 CLI（如 Codex 或 Claude Code）。克隆仓库后，直接用你顺手的本地 AI 编程工具打开目录，发送下面这句话即可按步骤完成环境自检、上游中台核对与本机服务引导：</p>
+        <pre class="cmd">git clone https://github.com/halfmoon82/nomoto.git nomoto
+cd nomoto
+# 打开本机任意 AI 编程工具，直接对它说：
+请阅读 docs/install/playbook.md，先检查我本机的环境与端口，按手册步骤帮我完成本机安装与最小自检；涉及真实配置写入或服务启动前先向我确认。</pre>
+      </div>
+    </section>
+
+    <!-- 9. 常见问题解答（FAQ，与头部 JSON-LD FAQPage 一一对应） -->
+    <section id="faq" aria-labelledby="faq-title">
+      <div class="wrap">
+        <h2 id="faq-title">常见问题解答（FAQ）</h2>
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>1. NoMoTo 是什么？适合什么样的开发者或团队？</summary>
+            <p>NoMoTo 是运行在本地的多 AI Agent 调度控制台与随身决策终端。如果你日常同时使用 Codex、Claude Code、Antigravity、WorkBuddy 等一到多款 AI 编程工具，希望把复杂需求拆成多条隔离分支并行推进、自动交叉审阅，并且不想一直守在电脑屏幕前点确认、修环境、切限流工具，NoMoTo 就是为你设计的本地控制面。</p>
+          </details>
+          <details class="faq-item">
+            <summary>2. NoMoTo 和 UU 远程、Paseo 等远程控制软件有什么本质区别？</summary>
+            <p>远程桌面解决的是「连接」——把电脑屏幕投到手机上，你依然得自己盯终端、查报错、敲命令；NoMoTo 解决的是「委托」——后台控制面自动完成并行派发、工程故障自愈与独立代码审阅，只在必须由人做产品决策或外部授权时向手机发一张业务语言卡片，点一下就能合上手机继续忙别的事。</p>
+          </details>
+          <details class="faq-item">
+            <summary>3. NoMoTo 和开源的 Agent Autoloop 是什么关系？</summary>
+            <p>Agent Autoloop 是底层事件驱动中台内核（提供事件总线、规则调度与队列执行）；NoMoTo 是构建在其之上的可视化控制面与治理层（提供并行 DAG 编排、三类会话硬权限隔离、三档选模、频限冷却绕行、设计稿门禁、费用对账及 Web/macOS/Android 协同终端）。两者分工明确，上游内核按安装手册独立安装。</p>
+          </details>
+          <details class="faq-item">
+            <summary>4. 多个 AI Agent 并行写代码，怎么保证不会改坏 main 主干或互相覆盖？</summary>
+            <p>靠三道代码级硬闸门：① 每个并行节点强制在独立 <code>.worktrees/&lt;task&gt;</code> 与功能分支内工作，主 checkout 常驻稳定主干；② 控制台权限层直接锁死直推受保护主干、强推与越界目录写操作；③ 每个 PR 强制经非作者视角占座审阅，多节点计划另设只读 <code>integration-review</code> 整合总审，核对精确受审 commit SHA 且 P0–P2 清零后才可 squash 合并。</p>
+          </details>
+          <details class="faq-item">
+            <summary>5. 挂机跑多 Agent 会不会半夜空转烧光 Token？遇到额度限流怎么办？</summary>
+            <p>后台定时巡检是纯脚本无模型实现，正常推进零额外模型唤醒；节点按规模自动走 <code>light / standard / heavy</code> 三档性价比选模；同一故障满 3 次强制换打法，禁止死循环空转。遇到平台频限时自动绕行同档备用平台继续干活，并在 30 分钟冷却后用最小探针核实恢复、自动切回原默认平台。所有费用按实报、官价估算、套餐与未上报诚实分列。</p>
+          </details>
+          <details class="faq-item">
+            <summary>6. 支持接入哪些 AI 工具与操作系统？iPhone 可以用吗？</summary>
+            <p>执行侧支持本机已配置的 Codex、Claude Code、Antigravity、WorkBuddy 等主流编程 Agent；控制台服务端支持 macOS 与 Linux（Node.js 24+）；终端侧提供网页控制台、macOS Apple Silicon 桌面端（DMG）和 Android 客户端（APK）。目前暂未提供原生 iOS App，iPhone 与 iPad 用户可通过受保护的 HTTPS 网页端使用完整查看与决策功能。</p>
+          </details>
+          <details class="faq-item">
+            <summary>7. 我的业务源码和 API Key 会经过公网或被收集吗？</summary>
+            <p>不会。NoMoTo 在你自己的机器上运行，默认仅绑定本机回环地址 <code>127.0.0.1:50761</code>；业务项目代码与数据库留在各自目录，不拷入控制面；密钥保存在本机仓库外运行目录（<code>0600</code> 权限），且公开页面与首版客户端不植入任何后台运行使用遥测。</p>
+          </details>
+          <details class="faq-item">
+            <summary>8. PR 自动合并后会顺手帮我部署生产环境或重启服务吗？</summary>
+            <p>不会。代码合并绝不自动授权部署、发正式版 tag、改写生产调度规则或重启宿主服务；所有对外与不可逆操作都必须经过独立授权确认。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- 10. 正式版本下载、SHA-256 校验、OSS 独立 IP 下载统计与 GitHub 打星 -->
+    <section class="install" id="download" aria-labelledby="download-title">
+      <div class="wrap">
+        <h2 id="download-title">正式版本下载、SHA-256 校验与独立下载统计</h2>
+        <div class="stats-bar" role="status">
+          <strong>OSS 独立下载统计（按出口 IP 全站跨版本/跨平台去重）：</strong>暂未接入（正式域名与 OSS/CDN 下载日志管线启用后，在此如实展示累计独立下载 IP 数、统计覆盖起始日期与最近更新时间）。
+          <small>统计口径：仅统计成功下载正式发行包（控制台归档、Android APK、macOS DMG）的独立出口 IP，排除 HTML 访问、校验文件、探测与失败请求；同一出口 IP 跨版本、跨平台或断点重试全站只计 1 次（共享网络出口合并计数）。当前不采集任何客户端运行使用遥测。</small>
+        </div>
+        <p class="sec-intro" style="margin-top:.9rem">
+          正式版本以同一次批准构建产物为唯一源，同步发布至自有 OSS（<code>https://nomoto.socialmore.net/</code>，中国大陆公网 IP 设备默认高速更新源）与 GitHub Releases（仓库名统一切换后为 <code>halfmoon82/nomoto</code>）。两端提供完全同字节的安装包、SHA-256 校验文件及相对上一正式版的「新增 / 修复」说明。其中网页控制台服务端升级因涉及本机环境、依赖与安全重启核验，在管理后台保留一键<strong>「交给会话处理」</strong>受控升级入口。
+        </p>
+        <div class="pkg-list">
+          <div class="pkg-card">
+            <strong>控制台服务端 v2.0.0（macOS / Linux · 需 Node.js 24+ 与 Agent Autoloop 本机运行目录）</strong>
+            <p>
+              <a href="releases/v2.0.0/multiagent-autoloop-2.0.0.tar.gz">OSS 直链下载（tar.gz）</a> ·
+              <a href="releases/v2.0.0/SHA256SUMS-2.0.0" aria-label="控制台 SHA-256 校验文件">OSS SHA-256 校验文件</a> ·
+              <a href="https://github.com/halfmoon82/nomoto/releases/tag/v2.0.0" aria-label="控制台 v2.0.0 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+            </p>
+          </div>
+          <div class="pkg-card">
+            <strong>Android 随身决策客户端 v2.0.0（签名 APK · 锁屏长文通知、语音发令、决策卡拍板与产物校验下载）</strong>
+            <p>
+              <a href="releases/app-v2.0.0/nomoto-2026-12-09-v2.0.0.apk">OSS 直链下载（签名 APK）</a> ·
+              <a href="releases/app-v2.0.0/nomoto-2026-12-09-v2.0.0.apk.sha256" aria-label="Android APK SHA-256 校验文件">OSS SHA-256 校验文件</a> ·
+              <a href="https://github.com/halfmoon82/nomoto/releases/tag/app-v2.0.0" aria-label="Android 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+            </p>
+          </div>
+          <div class="pkg-card">
+            <strong>macOS 桌面客户端 DMG（Apple Silicon arm64 · 多控制台保活标签页、钥匙串隔离与菜单栏常驻通知）</strong>
+            <p>随桌面端正式版 tag（<code>desktop-v&lt;semver&gt;</code>）在同源 <code>releases/desktop-v&lt;semver&gt;/</code> 与 GitHub Releases 同步提供 <code>.dmg</code>、同名 <code>.dmg.sha256</code> 校验文件与首次安装打开指引。</p>
+          </div>
+        </div>
+        <div class="links">
+          <a class="primary" href="https://github.com/halfmoon82/nomoto/releases" rel="noopener">查看全部 GitHub Releases</a>
+          <a class="star-btn" href="https://github.com/halfmoon82/nomoto" rel="noopener">★ 前往 GitHub 仓库打星</a>
+          <a class="ghost-btn" href="https://github.com/halfmoon82/nomoto/blob/main/docs/install/playbook.md" rel="noopener">阅读 Agent 安装手册（playbook.md）</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      NoMoTo · 本地 AI Agent 调度控制台与随身决策终端 · 公开产品说明与正式发行镜像（https://nomoto.socialmore.net/）
+    </div>
+  </footer>
+</body>
+</html>

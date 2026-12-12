@@ -1,0 +1,91 @@
+{
+  "plan_id": "2026-12-11-nomoto-usage-accuracy",
+  "title": "NoMoTo 既有界面文案中的 Token 与费用精准抓取及跨层去重对账（R6 · #862，零界面改动）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-11",
+  "decisionRef": "conversation:c48ac214-4fca-4a34-89d1-60fe8e9e420b 主人明确「现在界面不动，只是要把界面中已有的文字表述里，真正抓取的费用抓准」并确认放行落盘（2026-12-11）",
+  "documents": {
+    "prd": "docs/2026-12-11-nomoto-scheduling-reliability-prd.md",
+    "spec": "docs/2026-12-11-nomoto-scheduling-reliability-spec.md",
+    "issues": "docs/2026-12-11-nomoto-scheduling-reliability-issues.md"
+  },
+  "optionalHighRiskActions": [],
+  "nodes": [
+    {
+      "id": "usage-receipt-pipeline",
+      "title": "多平台原生与 hub-acp 用量回执落库断点修复及缺失率诊断（#862）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "已确认 PRD R6 与 Spec §3.1；现网抽查完成轮次存在大量 Claude/Antigravity/ACP 用量未落入 Hub usage，且不同供应商缓存 Token 语义需统一防重算。",
+        "output": "打通 Codex、Claude Code、Antigravity、WorkBuddy 在原生启动器与 hub-acp/console-acp 桥接轮次结束时的 Token（input/output/cached，已含在 input 内的缓存不二次累加）与实报费用提取并写回 Hub usage；提供分平台/通道缺失率只读诊断聚合，对协议确实不上报的通道如实标记不编造。",
+        "error_behavior": "严禁按模型名猜测未观测的费用或伪造历史金额；回执解析异常不阻断业务轮次本身收口。",
+        "acceptance_example": "node --test test/usage-receipt-pipeline.test.mjs 全绿：四平台回执帧正确提取并归一化缓存 Token，无用量协议帧如实标未上报，诊断准确输出分平台缺失率。",
+        "files": [
+          "src/provider-usage.mjs",
+          "src/official-cost.mjs",
+          "src/hub-acp-usage.mjs",
+          "test/usage-receipt-pipeline.test.mjs"
+        ]
+      },
+      "issue": 885,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/885"
+    },
+    {
+      "id": "usage-settlement-accuracy",
+      "title": "跨页同日归集、取消已生用量入账、共用轮次去重与规范化项目根建账（#862）",
+      "depends_on": [
+        "usage-receipt-pipeline"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "已确认 PRD R6 与 Spec §3.2；严守网页与 App 费用界面布局和既有文字表述完全不动红线，修复现网总览与项目今日只读状态首页、过滤取消已生用量、共用 Hub 轮次双倍计费与 basename 同名目录混账。",
+        "output": "不改 public/ 与 mobile/ 任何页面布局或文案模板；服务端 /api/state、/api/project-usage、/api/dag-runs/:id 与 /api/archive 统一从全页去重结算源派生数据：纳入同日第 2 页及更早页轮次与失败/取消已生用量，按 hubRunId 全局去重消除多节点共用轮次双倍累加，按规范化项目根路径替代 basename 建账（同名尾目录并存时展示名附父目录区分），使既有文案数字逐层严格对齐。",
+        "error_behavior": "Hub 翻页不可达时保持保守如实展示未上报，绝不写入偏低的残缺最终缓存值；严禁触碰前端 UI 布局文件。",
+        "acceptance_example": "node --test test/usage-settlement-accuracy.test.mjs 全绿：复现第 2 页单节点 $0.20 与首页 $0.02 场景后总览与项目今日精准包含 $0.20，取消已生用量计入，共用 hubRunId 只计 1 次，同名尾目录双项目独立建账。",
+        "files": [
+          "src/project-usage.mjs",
+          "src/chain-usage.mjs",
+          "src/archive-usage.mjs",
+          "src/usage-settlement.mjs",
+          "src/server.mjs",
+          "test/usage-settlement-accuracy.test.mjs"
+        ]
+      },
+      "issue": 886,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/886"
+    },
+    {
+      "id": "integration-review",
+      "title": "DAG 2 只读整合审阅：核验零界面改动与既有文案跨层对账恒等",
+      "depends_on": [
+        "usage-receipt-pipeline",
+        "usage-settlement-accuracy"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "DAG 2 两个业务节点已合入 main，对照 PRD R6 与 Spec §3。",
+        "output": "只读复审：核验 public/ 与 mobile/ 零界面改版，验证节点→run/归档→项目→总览既有文字表述中的金额与 Token 逐层严格对齐；实跑 npm test 与 npm run test:browser 全绿。",
+        "error_behavior": "若发现任何前端界面结构被改动或对账存在双倍/漏算偏差，按 P1/P2 阻断并在原 run 返工；不部署、不改真实规则。",
+        "acceptance_example": "npm test 与 npm run test:browser 全绿，P0–P2 为 0。",
+        "files": []
+      },
+      "issue": 887,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/887"
+    }
+  ],
+  "revision": 1,
+  "epic_issue": 877,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/877"
+}

@@ -94,12 +94,72 @@ function passphraseNode(value) {
   return wrap;
 }
 
-function chatBubble(message) {
+const FINAL_REPORT_PATH_RE = /(?:^|[\s：:`(（])(docs\/[A-Za-z0-9._-]+-report\.md)(?=$|[\s（()）`\n，。、,;；])/;
+
+// 从收口消息中提取终态报告直达元信息（兼容结构化 finalReport 字段与经存档往返后的纯文本收口消息）。
+export function extractFinalReportMeta(message) {
+  if (!message || typeof message !== 'object' || message.role === 'user') return null;
+  if (message.finalReport && typeof message.finalReport === 'object' && typeof message.finalReport.reportPath === 'string' && message.finalReport.reportPath.trim()) {
+    return { ...message.finalReport, reportPath: message.finalReport.reportPath.trim() };
+  }
+  const text = String(message.text || '');
+  if (!text || (!text.includes('任务链已收口') && !text.includes('DAG 终态交付报告') && !text.includes('在「产物」页打开完整报告'))) return null;
+  const match = FINAL_REPORT_PATH_RE.exec(text);
+  if (!match) return null;
+  const runMatch = /根\s*Run[：:]\s*([A-Za-z0-9._-]+)/.exec(text);
+  return {
+    reportPath: match[1],
+    runId: runMatch ? runMatch[1] : null,
+  };
+}
+
+function renderArtifactPanel(sessionId, artifactsPanel) {
+  const panel = el('div', 'artifact-panel');
+  panel.setAttribute('aria-label', '会话产物文件');
+  if (!artifactsPanel.files.length) panel.append(el('p', 'row-meta', '没有找到会话产物文件。'));
+  for (const file of artifactsPanel.files) {
+    const row = el('div', 'artifact-row');
+    const item = el('span', 'artifact-name', file.path);
+    const sizeText = file.size >= 1048576 ? `${Math.round(file.size / 1048576)}MB` : `${Math.max(1, Math.round(file.size / 1024))}KB`;
+    item.title = `${file.name} · ${sizeText}${file.sha256 ? ` · .sha256 ${file.sha256.slice(0, 12)}` : ''}`;
+    row.append(item);
+    if (file.source === 'dag-final-report' || file.label) {
+      row.append(el('span', 'chip artifact-tag', file.label || 'DAG 终态交付报告'));
+    }
+    // 所有产物都可下载；文档、图片、PDF 额外给「预览」（浏览器能渲染的类型），与 App 端能力对齐。
+    // apk/zip/office 等二进制无法在网页内预览，只给下载并在悬停说明，不假装能看。
+    const previewable = /\.(md|markdown|html?|png|jpe?g|gif|webp|pdf)$/i.test(file.path);
+    for (const [label, action] of previewable ? [['预览', 'artifact-view'], ['下载', 'artifact-download']] : [['下载', 'artifact-download']]) {
+      const control = button(label, action, sessionId, 'secondary');
+      control.dataset.path = file.path;
+      control.setAttribute('aria-label', `${label} ${file.path}`);
+      if (!previewable) control.title = '该类型无法在线预览，下载后用本机应用打开';
+      row.append(control);
+    }
+    panel.append(row);
+  }
+  return panel;
+}
+
+function chatBubble(message, session = null) {
   const bubble = el('div', `bubble ${message.role === 'user' ? 'user' : 'agent'}`);
   const text = el('div', 'bubble-text');
   if (message.role === 'user') text.textContent = message.text ?? '';
   else for (const part of splitPassphrases(message.text)) text.append(part.type === 'passphrase' ? passphraseNode(part.value) : document.createTextNode(part.text));
-  bubble.append(text, el('div', 'bubble-time', formatTime(message.at)));
+  bubble.append(text);
+  const reportMeta = extractFinalReportMeta(message);
+  if (reportMeta && session?.id) {
+    bubble.classList.add('final-report-closeout');
+    bubble.dataset.reportPath = reportMeta.reportPath;
+    if (reportMeta.runId) bubble.dataset.reportRunId = reportMeta.runId;
+    const footer = el('div', 'actions final-report-actions');
+    const open = button('在「产物」页打开完整报告', 'artifact-view', session.id, 'primary');
+    open.dataset.path = reportMeta.reportPath;
+    open.setAttribute('aria-label', `在「产物」页打开完整报告 ${reportMeta.reportPath}`);
+    footer.append(open);
+    bubble.append(footer);
+  }
+  bubble.append(el('div', 'bubble-time', formatTime(message.at)));
   return bubble;
 }
 // 乐观上屏气泡（对齐 App composer-ux）：已点发送、服务端尚未确认的消息；失败回滚为「发送失败」并保留原文可重试。
@@ -479,7 +539,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     if (spec.steps.length) card.append(renderChallengeSteps(spec.steps));
   }
   const log = el('div', 'chat-log');
-  for (const message of session.messages || []) log.append(chatBubble(message));
+  for (const message of session.messages || []) log.append(chatBubble(message, session));
   for (const item of pending) log.append(pendingMessageBubble(session.id, item));
   if (session.liveText) {
     const streaming = el('div', 'bubble agent streaming');
@@ -584,35 +644,18 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     tools.append(submit);
     form.append(input, attachmentChips, tools);
     card.append(form);
-    if (artifactsPanel && artifactsPanel.sessionId === session.id) {
-      const panel = el('div', 'artifact-panel');
-      panel.setAttribute('aria-label', '会话产物文件');
-      if (!artifactsPanel.files.length) panel.append(el('p', 'row-meta', '没有找到会话产物文件。'));
-      for (const file of artifactsPanel.files) {
-        const row = el('div', 'artifact-row');
-        const item = el('span', 'artifact-name', file.path);
-        item.title = `${file.name} · ${file.size >= 1048576 ? `${Math.round(file.size / 1048576)}MB` : `${Math.max(1, Math.round(file.size / 1024))}KB`}`;
-        row.append(item);
-        // 所有产物都可下载；文档、图片、PDF 额外给「预览」（浏览器能渲染的类型），与 App 端能力对齐。
-        // apk/zip/office 等二进制无法在网页内预览，只给下载并在悬停说明，不假装能看。
-        const previewable = /\.(md|markdown|html?|png|jpe?g|gif|webp|pdf)$/i.test(file.path);
-        for (const [label, action] of previewable ? [['预览', 'artifact-view'], ['下载', 'artifact-download']] : [['下载', 'artifact-download']]) {
-          const control = button(label, action, session.id, 'secondary');
-          control.dataset.path = file.path;
-          control.setAttribute('aria-label', `${label} ${file.path}`);
-          if (!previewable) control.title = '该类型无法在线预览，下载后用本机应用打开';
-          row.append(control);
-        }
-        panel.append(row);
-      }
-      card.append(panel);
-    }
-    const actions = el('div', 'actions');
-    actions.append(button('产物', 'artifact-list', session.id, 'secondary'));
+  }
+  // 产物面板与「产物」入口在已关闭/闲置会话同样保留，使 DAG 终态报告可直接预览与下载（dag-final-report-view）。
+  if (artifactsPanel && artifactsPanel.sessionId === session.id) {
+    card.append(renderArtifactPanel(session.id, artifactsPanel));
+  }
+  const actions = el('div', 'actions');
+  actions.append(button('产物', 'artifact-list', session.id, 'secondary'));
+  if (!closed) {
     if ((session.kind || 'scheduling') === 'design') actions.append(button('确认执行范围 →', 'design-authorize', session.id, 'secondary'));
     actions.append(button('关闭会话', 'close-session', session.id, 'danger'));
-    card.append(actions);
   }
+  card.append(actions);
   return card;
 }
 
@@ -789,7 +832,7 @@ export function platformOptionLabel(item) {
   return `${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ` · ⚠ 状态未知${item.unavailableReason ? `（${item.unavailableReason}）` : ''}，可试运行` : ''}`;
 }
 // choices：{ 存档 id: 已选平台 id }，由调用方跨轮询保存；重建时据此恢复选中，避免轮询把选择冲回默认。
-export function renderArchivedSessions(archived = [], discoveredProjects = [], platforms = [], choices = {}) {
+export function renderArchivedSessions(archived = [], discoveredProjects = [], platforms = [], choices = {}, artifactsPanel = null) {
   if (!archived.length) return [el('div', 'empty', '还没有已存档的会话。')];
   const known = new Set(discoveredProjects.map(project => projectName(project.path)));
   return archived.map(record => {
@@ -808,10 +851,12 @@ export function renderArchivedSessions(archived = [], discoveredProjects = [], p
     if (record.continuedFrom) meta.append(el('span', 'chip', `继续自 ${record.continuedFrom.slice(0, 8)}`));
     card.append(top, meta);
     const log = el('div', 'chat-log');
-    for (const message of record.messages.slice(-6)) log.append(chatBubble(message));
+    for (const message of record.messages.slice(-6)) log.append(chatBubble(message, record));
     if (record.messages.length > 6) log.prepend(el('div', 'row-meta', `… 更早 ${record.messages.length - 6} 条（继续时会注入最近 10 轮）`));
     if (!record.messages.length) log.append(el('div', 'empty', '没有对话记录。'));
     card.append(log);
+    // 已关闭会话仍可查看其显式登记产物（DAG 终态报告/交付物）：复用活跃会话的产物面板与 artifact-list 动作。
+    if (artifactsPanel && artifactsPanel.sessionId === record.id) card.append(renderArtifactPanel(record.id, artifactsPanel));
     const actions = el('div', 'actions');
     const canContinue = known.has(projectName(record.project));
     const resume = button(canContinue ? '继续调度' : '项目已不可用', 'continue-session', record.id, 'primary', !canContinue);
@@ -826,7 +871,7 @@ export function renderArchivedSessions(archived = [], discoveredProjects = [], p
     if (chosen && !listed.some(option => option.value === chosen)) listed.push(new Option(`${chosen} · ⚠ 当前不在平台清单`, chosen, false, true));
     platform.append(new Option(tiered ? '默认（管理后台设置）' : '中台规则分派', '', false, !chosen), ...listed);
     platform.value = chosen;
-    actions.append(platform, resume);
+    actions.append(platform, resume, button('产物', 'artifact-list', record.id, 'secondary'));
     card.append(actions, el('div', 'row-meta', '继续 = 新建会话并注入最近 10 轮转录，会启动 Codex 消耗模型额度。'));
     return card;
   });

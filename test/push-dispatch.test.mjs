@@ -78,7 +78,7 @@ test('取消 30 字上限并启用华为 BigText（style=1）：完整展示来�
   }
   assert.equal(androidNotif.style, 1, '启用华为推送大文本样式 style=1');
   assert.equal(androidNotif.big_title, title);
-  assert.ok(androidNotif.big_body.includes('【公司主力机】【multiagent-autoloop】优化结算页视觉方案'));
+  assert.ok(androidNotif.big_body.includes('【公司主力机】【multiagent-autoloop】【设计】优化结算页视觉方案'));
   assert.ok(androidNotif.big_body.includes('\n\n'), 'big_body 保留多行段落');
   assert.ok(androidNotif.big_body.includes('确认后立刻推进拆解与落盘'));
 });

@@ -62,6 +62,25 @@ test('添加：绑定成功才写入清单并设为当前；两台控制台凭�
   assert.equal(again.list().length, 2);
 });
 
+test('手机使用主机名称，已绑定凭证在改名和重新载入后仍可使用', async () => {
+  const storage = memoryStorage();
+  const registry = createConsoleRegistry({ storage });
+  const origin = 'https://office.example.com';
+  await registry.load();
+  await registry.addConsole({ base: origin, name: '旧别名' }, async (_origin, tokens) => {
+    await tokens.set('bound-token');
+    return { consoleName: '公司' };
+  });
+  assert.equal(registry.currentEntry().name, '公司');
+  await registry.renameConsole(origin, '另一个别名');
+  assert.equal(registry.currentEntry().name, '公司');
+  await registry.syncConsoleName(origin, '公司办公室');
+  const reopened = createConsoleRegistry({ storage });
+  await reopened.load();
+  assert.equal(reopened.currentEntry().name, '公司办公室');
+  assert.equal(await reopened.tokenStoreFor(origin).get(), 'bound-token');
+});
+
 test('添加失败不写入列表：地址非法就地报错、不可达报「地址不可达」、绑定码过期原样透传', async () => {
   const storage = memoryStorage();
   const registry = createConsoleRegistry({ storage });

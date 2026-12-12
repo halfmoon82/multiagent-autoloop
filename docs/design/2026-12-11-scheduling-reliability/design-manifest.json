@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "designId": "nomoto-scheduling-reliability-20261211",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-11-nomoto-reliability-ui-design.html",
+      "sha256": "3c6823f1a6ec3b2e96983781b9fae28258386fae997fcedaed907d35f16f706b"
+    },
+    {
+      "path": "docs/design/2026-12-11-scheduling-reliability/verifiers/scheduling-reliability.verify.mjs",
+      "sha256": "f50362f89d3d15904a89aee17cf5f559e10b1e78aac72a0d402c615402b3c769"
+    },
+    {
+      "path": "docs/design/2026-12-11-scheduling-reliability/verifiers/scheduling-reliability-fallback.mjs",
+      "sha256": "5cb2c6cf7a9ffc37fab2eba6a8b97d59e9faa4cf30516f2af2739387f16d2da7"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-11-scheduling-reliability/verifiers/scheduling-reliability.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-11-scheduling-reliability/verifiers/scheduling-reliability-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "dag-final-report-view",
+      "route": "项目调度会话终态收口消息与会话「产物」页终态报告直接预览",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "closeout-message-delivered",
+        "artifact-report-preview"
+      ],
+      "interactions": [
+        "open-final-report-in-artifacts"
+      ],
+      "referencePaths": [
+        "docs/2026-12-11-nomoto-reliability-ui-design.html"
+      ]
+    },
+    {
+      "id": "session-reply-kind-badge",
+      "route": "手机推送新会话回复通知与 Mac / 网页横幅副标题会话类型小标题（普通 / 设计 / 调度）",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "mobile-push-kind-prefix",
+        "desktop-banner-kind-subtitle"
+      ],
+      "interactions": [
+        "route-reply-by-session-kind"
+      ],
+      "referencePaths": [
+        "docs/2026-12-11-nomoto-reliability-ui-design.html"
+      ]
+    },
+    {
+      "id": "session-fullwidth-collapsible-layout",
+      "route": "网页端/Mac 端全页面 100% 横向占满视口与左侧会话管理栏自由收起，以及手机 App 会话详情页带面板插件左右滑动切换",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "web-mac-fullwidth-collapsible-sidebar",
+        "mobile-session-plugin-horizontal-swipe"
+      ],
+      "interactions": [
+        "collapse-left-session-sidebar",
+        "swipe-mobile-chat-plugin-pages"
+      ],
+      "referencePaths": [
+        "docs/2026-12-11-nomoto-reliability-ui-design.html"
+      ]
+    }
+  ]
+}

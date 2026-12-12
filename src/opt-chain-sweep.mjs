@@ -1,35 +1,44 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isWithin } from './session-permission.mjs';
 import { withStateLockAsync, readDetours } from './detour.mjs';
 import { defaultGit, parseStatusEntries } from './git-safe.mjs';
+import { normalizeProjectPath } from './dag.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
 import { resolveExecutable } from './platform-probe.mjs';
 import { localConsoleUrl } from './console-acp-plugin.mjs';
 import {
+  applyOptStageFailover,
   buildOptReport,
   buildOptStageEvent,
   buildOptStagePrompt,
   buildSourceAuditCard,
   buildSourceAuditDagPlan,
+  formatOptStageFailures,
   isOptModelDetoured,
   nextOptStage,
   normalizeAuditDirections,
   OPT_MODES,
+  OPT_SWEEP_RULE_NAME,
   optKey,
   optStageAgentId,
   optStageEventType,
   parseSourceAuditOutcome,
+  pickFallbackOptPlatform,
   redactOptText,
   selectOptChainRoster,
   validateOptRequest,
 } from './opt-chain.mjs';
 
 export const OPT_STATE_FILE = 'opt-chain-state.json';
+export const OPT_MAX_BASELINE_FILE_BYTES = 300 * 1024 * 1024;
 const MAX_ATTEMPTS = 3;
 const STATE_LIMIT = 200;
 const STAGE_TIMEOUT_MS = 30 * 60_000;
+const IGNORED_TRANSIENT_PREFIXES = ['.review-artifacts/', '.release-staging/', '.worktrees/', 'worktrees/'];
+const NON_CODE_SHARED_PREFIXES = ['docs/', 'apk/', ...IGNORED_TRANSIENT_PREFIXES];
 function readJson(file, fallback) {
   if (!existsSync(file)) return fallback;
   try { return JSON.parse(readFileSync(file, 'utf8')); }
@@ -61,20 +70,141 @@ function readStageResult(root, chain) {
   return redactOptText(result.summary);
 }
 
-export async function snapshotOptWorkspace(project, { git = defaultGit } = {}) {
+const isTransientIgnored = rel => {
+  const clean = String(rel || '').replaceAll('\\', '/').replace(/^\.\//, '');
+  return IGNORED_TRANSIENT_PREFIXES.some(prefix => clean === prefix.slice(0, -1) || clean.startsWith(prefix));
+};
+
+const isNonCodeSharedPath = rel => {
+  const clean = String(rel || '').replaceAll('\\', '/').replace(/^\.\//, '');
+  return NON_CODE_SHARED_PREFIXES.some(prefix => clean === prefix.slice(0, -1) || clean.startsWith(prefix));
+};
+
+async function hashFileStream(file, maxBytes = OPT_MAX_BASELINE_FILE_BYTES, projectRoot = null) {
+  const stat = lstatSync(file);
+  if (projectRoot && !stat.isSymbolicLink()) {
+    const realRoot = realpathSync.native(projectRoot);
+    const realTarget = realpathSync.native(file);
+    if (!isWithin(realRoot, realTarget)) throw new Error(`只读基线拒绝工作区外符号链接路径：${path.basename(file)}`);
+  }
+  if (stat.size > maxBytes) throw new Error(`只读核验无法为超过 300MB 的超大文件建立基线（${path.basename(file)}）`);
+  const fileHash = createHash('sha256');
+  await new Promise((resolve, reject) => {
+    const stream = createReadStream(file, { highWaterMark: 64 * 1024 });
+    stream.on('data', chunk => fileHash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', resolve);
+  });
+  return fileHash.digest();
+}
+
+function expandFocusDirectory(project, relDir, out, depth = 0) {
+  if (depth > 3 || out.size >= 120) return;
+  const absDir = path.join(project, relDir);
+  let entries = [];
+  try { entries = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    if (entry.name === '.git' || entry.name === 'node_modules') continue;
+    const childRel = relDir ? `${relDir}/${entry.name}` : entry.name;
+    if (isTransientIgnored(childRel)) continue;
+    if (entry.isDirectory()) expandFocusDirectory(project, childRel, out, depth + 1);
+    else if (entry.isFile() || entry.isSymbolicLink()) out.add(childRel);
+    if (out.size >= 120) break;
+  }
+}
+
+function resolveChainLockedFiles({ root, project, session, request, artifacts = null }) {
+  const locked = new Set();
+  const addCandidate = raw => {
+    if (typeof raw !== 'string' || !raw.trim()) return;
+    let normalized;
+    try { normalized = normalizeProjectPath(raw.trim()); } catch { return; }
+    if (!normalized || isTransientIgnored(normalized)) return;
+    const abs = path.join(project, normalized);
+    if (existsSync(abs)) {
+      try {
+        const st = lstatSync(abs);
+        if (st.isDirectory()) { expandFocusDirectory(project, normalized, locked); return; }
+        locked.add(normalized);
+        return;
+      } catch { /* ignore */ }
+    }
+    if (/[/.]/.test(normalized) && !/\s/.test(normalized)) locked.add(normalized);
+  };
+  for (const item of Array.isArray(request?.focus) ? request.focus : []) addCandidate(item);
+  for (const item of Array.isArray(artifacts) ? artifacts : []) {
+    addCandidate(typeof item === 'string' ? item : item?.path);
+  }
+  if (root && session) {
+    const sessDir = path.join(root, 'console-sessions');
+    const confirmFile = path.join(sessDir, `${session}.design-confirm.json`);
+    if (existsSync(confirmFile)) {
+      try { addCandidate(JSON.parse(readFileSync(confirmFile, 'utf8'))?.previewPath); } catch { /* ignore */ }
+    }
+    const sessFile = path.join(sessDir, `${session}.json`);
+    if (existsSync(sessFile)) {
+      try {
+        const archived = JSON.parse(readFileSync(sessFile, 'utf8'));
+        for (const item of Array.isArray(archived?.artifacts) ? archived.artifacts : []) {
+          addCandidate(typeof item === 'string' ? item : item?.path);
+        }
+        for (const msg of Array.isArray(archived?.messages) ? archived.messages : []) {
+          if (msg?.role !== 'agent' || typeof msg.text !== 'string') continue;
+          for (const hit of msg.text.matchAll(/\b(docs\/(?:design\/[A-Za-z0-9._/-]+|dag-plans\/[A-Za-z0-9._/-]+|[A-Za-z0-9._/-]*(?:prd|spec|design|issues|plan)[A-Za-z0-9._/-]*)\.(?:md|html|json))\b/gi)) addCandidate(hit[1]);
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  return [...locked].sort();
+}
+
+export async function snapshotOptWorkspace(project, { git = defaultGit, isolated = false, lockedFiles = null, chain = null } = {}) {
+  const effectiveLocked = Array.isArray(lockedFiles) ? lockedFiles : (Array.isArray(chain?.lockedFiles) ? chain.lockedFiles : null);
+  const useIsolated = Boolean(isolated || chain || effectiveLocked);
+  if (useIsolated) {
+    const head = await git(project, ['rev-parse', 'HEAD']);
+    const hash = createHash('sha256').update('isolated-v1\0').update(head).update('\0');
+    for (const rel of [...new Set(effectiveLocked || [])].sort()) {
+      if (isTransientIgnored(rel)) continue;
+      let normalized;
+      try { normalized = normalizeProjectPath(rel); } catch { continue; }
+      const abs = path.join(project, normalized);
+      if (!existsSync(abs)) {
+        hash.update(`missing\0${normalized}\0`);
+        continue;
+      }
+      const stat = lstatSync(abs);
+      if (stat.isSymbolicLink()) hash.update(`link\0${normalized}\0${readlinkSync(abs)}\0`);
+      else if (stat.isFile()) {
+        hash.update(`file\0${normalized}\0`);
+        hash.update(await hashFileStream(abs, OPT_MAX_BASELINE_FILE_BYTES, project));
+      }
+    }
+    // 对非共享产物目录的已跟踪源码改动保留只读保护，彻底忽略同仓未跟踪文件与隔壁会话的 docs/apk/.review-artifacts/.release-staging 写入
+    const trackedStatus = await git(project, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=no']);
+    for (const entry of parseStatusEntries(trackedStatus)) {
+      if (isNonCodeSharedPath(entry.file)) continue;
+      hash.update(`tracked\0${entry.code || ''}\0${entry.file}\0`);
+      if (entry.deleted) continue;
+      const abs = path.join(project, entry.file);
+      if (!existsSync(abs)) continue;
+      const stat = lstatSync(abs);
+      if (stat.isSymbolicLink()) hash.update(readlinkSync(abs));
+      else if (stat.isFile()) hash.update(await hashFileStream(abs, OPT_MAX_BASELINE_FILE_BYTES, project));
+    }
+    return hash.digest('hex');
+  }
+
   const head = await git(project, ['rev-parse', 'HEAD']);
   const status = await git(project, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
   const diff = await git(project, ['diff', '--binary', 'HEAD', '--']);
   const hash = createHash('sha256').update(head).update(status).update(diff);
   for (const entry of parseStatusEntries(status)) {
-    if (entry.deleted) continue;
+    if (entry.deleted || isTransientIgnored(entry.file)) continue;
     const file = path.join(project, entry.file);
     const stat = lstatSync(file);
     if (stat.isSymbolicLink()) hash.update(readlinkSync(file));
-    else if (stat.isFile()) {
-      if (stat.size > 16 * 1024 * 1024) throw new Error('只读核验无法为超大脏文件建立基线');
-      hash.update(readFileSync(file));
-    }
+    else if (stat.isFile()) hash.update(await hashFileStream(file));
   }
   return hash.digest('hex');
 }
@@ -100,13 +230,125 @@ export async function readOptEnvironment(root, { probePlatform: probe } = {}) {
 }
 
 export function createOptChainSweeper({ root, readEnvironment = () => readOptEnvironment(root), postEvent, readEvent, wake, postCard = null,
-  snapshot = snapshotOptWorkspace, now = Date.now, stageTimeoutMs = STAGE_TIMEOUT_MS } = {}) {
+  readHubState = null, resumeRule = null, snapshot = snapshotOptWorkspace, now = Date.now, stageTimeoutMs = STAGE_TIMEOUT_MS } = {}) {
   if (!path.isAbsolute(root || '') || ![postEvent, readEvent, wake].every(fn => typeof fn === 'function')) throw new Error('opt-chain 需要运行目录和 Hub/会话接口');
   const directory = path.join(root, 'opt-chains');
   const save = state => atomic(path.join(root, OPT_STATE_FILE), state);
+  async function ensureSweepRuleResumed() {
+    let fetchState = readHubState;
+    let callResume = resumeRule;
+    if ((!fetchState || !callResume) && existsSync(path.join(root, 'config.json'))) {
+      try {
+        const [{ loadConsoleConfig }, { hubRequest }] = await Promise.all([import('./config.mjs'), import('./hub.mjs')]);
+        const cfg = loadConsoleConfig(root);
+        if (cfg?.hubUrl) {
+          fetchState ||= () => hubRequest(cfg, '/v1/state');
+          callResume ||= (name, reason) => hubRequest(cfg, `/v1/rules/${encodeURIComponent(name)}/resume`, { method: 'POST', body: { reason } });
+        }
+      } catch { return false; }
+    }
+    if (typeof fetchState !== 'function' || typeof callResume !== 'function') return false;
+    try {
+      const hubState = await fetchState();
+      const nowMs = now();
+      const pausedInList = Array.isArray(hubState?.pauses) && hubState.pauses.some(p =>
+        p?.name === OPT_SWEEP_RULE_NAME && (!p.until || Date.parse(String(p.until)) > nowMs));
+      const pausedInRules = Array.isArray(hubState?.rules) && hubState.rules.some(r =>
+        r?.name === OPT_SWEEP_RULE_NAME && (r.paused === true || r.status === 'paused'));
+      if (!pausedInList && !pausedInRules) return false;
+      await callResume(OPT_SWEEP_RULE_NAME, '启动设计挑战或源码体检，自动恢复优化编排巡检');
+      return true;
+    } catch { return false; }
+  }
+  async function recoverCheckpoint(entries, { effectiveMode, session, project, effectiveDigest, request, baseline, roster }) {
+    if (!roster || roster.mode === 'unavailable') return null;
+    const candidates = entries
+      .filter(c => c && c.status === 'failed'
+        && (c.mode || 'source-audit') === effectiveMode
+        && c.project === project
+        && (c.session || null) === (session || null)
+        && (effectiveDigest
+          ? (c.planDigest === effectiveDigest || c.request?.digest === effectiveDigest)
+          : JSON.stringify(c.request) === JSON.stringify(request)))
+      .sort((a, b) => ((b.createdAt || 0) - (a.createdAt || 0)) || ((b.evidence?.length || 0) - (a.evidence?.length || 0)));
+    for (const prev of candidates) {
+      if (prev.baseline && baseline && prev.baseline !== baseline) {
+        if (Array.isArray(prev.lockedFiles)) {
+          let prevCurrentBaseline = null;
+          try { prevCurrentBaseline = await snapshot(project, { isolated: true, lockedFiles: prev.lockedFiles, chain: prev }); }
+          catch { prevCurrentBaseline = null; }
+          if (prevCurrentBaseline !== prev.baseline) continue;
+        } else if (!effectiveDigest) {
+          continue;
+        }
+      }
+      const verified = [];
+      const priorEvidence = Array.isArray(prev.evidence) ? prev.evidence : [];
+      let corrupted = false;
+      for (const item of priorEvidence) {
+        if (!item?.stage || typeof item.summary !== 'string' || !item.summary.trim()) { corrupted = true; break; }
+        let summary = redactOptText(item.summary);
+        const candidateIds = item.eventId
+          ? [item.eventId]
+          : [1, 2, 3, 4].map(att => `${prev.id}:${item.stage}:${item.round || 1}:${att}`);
+        let matchedDisk = null;
+        let sawDisk = false;
+        for (const eid of candidateIds) {
+          const file = resultPath(root, eid);
+          if (!existsSync(file)) continue;
+          sawDisk = true;
+          const disk = readJson(file, null);
+          if (disk && !disk.failed && disk.ok !== false && typeof disk.summary === 'string' && disk.summary.trim() && disk.summary.length <= 6000) {
+            matchedDisk = { ...disk, eventId: eid };
+          }
+        }
+        if (sawDisk && !matchedDisk) { corrupted = true; break; }
+        if (matchedDisk) summary = redactOptText(matchedDisk.summary);
+        verified.push({ ...structuredClone(item), summary, ...(matchedDisk?.eventId ? { eventId: matchedDisk.eventId } : {}) });
+      }
+      if (corrupted) continue;
+      if (prev.eventId && !verified.some(v => v.eventId === prev.eventId || (v.stage === prev.stage && v.round === prev.round))) {
+        const pendingFile = resultPath(root, prev.eventId);
+        if (existsSync(pendingFile)) {
+          const disk = readJson(pendingFile, null);
+          const stagePlatform = prev.roster?.stages?.[prev.stage];
+          if (disk && disk.eventId === prev.eventId && !disk.failed && disk.ok !== false
+            && (!stagePlatform || disk.platform === stagePlatform.id)
+            && typeof disk.summary === 'string' && disk.summary.trim() && disk.summary.length <= 6000) {
+            verified.push({
+              stage: prev.stage,
+              round: prev.round || 1,
+              platform: disk.platform,
+              name: stagePlatform?.name || disk.platform,
+              model: disk.model ?? null,
+              summary: redactOptText(disk.summary),
+              run: null,
+              eventId: prev.eventId,
+            });
+          }
+        }
+      }
+      if (!verified.length) continue;
+      let cursor = { stage: 'explore', round: 1 };
+      let validSequence = true;
+      for (const ev of verified) {
+        if (!cursor || ev.stage !== cursor.stage || (ev.round || 1) !== cursor.round) { validSequence = false; break; }
+        try {
+          cursor = nextOptStage({ stage: ev.stage, round: cursor.round, summary: ev.summary, mode: roster.mode });
+        } catch {
+          validSequence = false;
+          break;
+        }
+      }
+      if (!validSequence) continue;
+      return { prevId: prev.id, evidence: verified, next: cursor };
+    }
+    return null;
+  }
   const evidence = chain => atomic(chain.evidencePath, {
     id: chain.id, mode: chain.mode || 'source-audit', backgroundAudit: Boolean(chain.backgroundAudit),
     project: chain.project, session: chain.session ?? null, planDigest: chain.planDigest ?? null,
+    resumedFrom: chain.resumedFrom || null, lockedFiles: chain.lockedFiles || [],
     directions: chain.directions || [], request: chain.request, roster: chain.roster,
     status: chain.status, evidence: chain.evidence, failures: chain.failures || [], error: chain.error,
     auditOutcome: chain.auditOutcome || null, approvalState: chain.approvalState || null,
@@ -191,7 +433,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       const models = configured ? [configured.heavy, configured.standard] : [platform?.defaultModel || null];
       const available = selectOptChainRoster({ ...environment, settings: { enabled: false }, platforms: platform ? [{ ...platform, defaultModel: chosen.model }] : [] });
       if (available.mode === 'unavailable' || !models.includes(chosen.model)) throw new Error(`平台 ${chosen.name} 当前不可用或模型已变更，请重新核验编排阵容`);
-      if (await snapshot(chain.project) !== chain.baseline) { terminal(chain, '只读护栏：目标工作区相对登记基线发生改动，停止后续派发'); return; }
+      if (await snapshot(chain.project, { isolated: true, lockedFiles: chain.lockedFiles || [], chain }) !== chain.baseline) { terminal(chain, '只读护栏：目标工作区相对登记基线发生改动，停止后续派发'); return; }
       evidence(chain);
       const event = buildOptStageEvent(chain);
       chain.eventId = event.id; save(state);
@@ -206,13 +448,41 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       save(state); result.errors.push(chain.error);
     }
   }
-  function failStage(chain, reason) {
+  function failStage(chain, reason, { fastFailover = false } = {}) {
+    const currentPlatform = chain.roster?.stages?.[chain.stage] || null;
+    const cleanReason = redactOptText(reason, 500);
     chain.failures ||= [];
-    chain.failures.push({ stage: chain.stage, round: chain.round, attempt: chain.attempt, reason: redactOptText(reason, 500) });
-    if (chain.attempt >= MAX_ATTEMPTS) terminal(chain, `单棒异常重试达到上限：${reason}`);
+    chain.failures.push({
+      stage: chain.stage,
+      round: chain.round,
+      attempt: chain.attempt,
+      platform: currentPlatform?.id || null,
+      name: currentPlatform?.name || currentPlatform?.id || null,
+      model: currentPlatform?.model ?? null,
+      reason: cleanReason,
+    });
+    if (fastFailover) {
+      const tried = [...new Set([...(chain.stageTriedPlatforms || []), ...(currentPlatform?.id ? [currentPlatform.id] : [])])];
+      chain.stageTriedPlatforms = tried;
+      const switches = Number(chain.stageSwitches || 0);
+      const fallback = switches < 1 ? pickFallbackOptPlatform(chain.roster, chain.stage, tried) : null;
+      if (fallback) {
+        chain.roster = applyOptStageFailover(chain.roster, chain.stage, fallback, tried);
+        chain.stageSwitches = switches + 1;
+        chain.attempt++;
+        chain.eventNo = null;
+        chain.eventId = null;
+        chain.readFailures = 0;
+        chain.deliveryFailures = 0;
+        return;
+      }
+      terminal(chain, formatOptStageFailures(chain, cleanReason));
+      return;
+    }
+    if (chain.attempt >= MAX_ATTEMPTS) terminal(chain, `单棒异常重试达到上限：${formatOptStageFailures(chain, cleanReason)}`);
     else { chain.attempt++; chain.eventNo = null; chain.eventId = null; chain.readFailures = 0; chain.deliveryFailures = 0; }
   }
-  async function register({ session = null, project, request, consoleUrl, mode, backgroundAudit = false, planDigest = null, directions, triggerSource = null }) {
+  async function register({ session = null, project, request, consoleUrl, mode, backgroundAudit = false, planDigest = null, directions, triggerSource = null, artifacts = null }) {
     const effectiveMode = mode || request?.mode || 'source-audit';
     if (!OPT_MODES.includes(effectiveMode)) throw new Error('opt-chain: mode 无效');
     const isBackgroundAudit = effectiveMode === 'source-audit' && (backgroundAudit === true || !session);
@@ -228,7 +498,10 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       // 同一项目同时只跑一条活跃后台源码体检，避免重复消耗额度；已完结后允许发起新一轮。
       if (isBackgroundAudit) {
         const running = entries.find(c => c.mode === 'source-audit' && c.backgroundAudit && c.project === project && c.status === 'active');
-        if (running) return structuredClone(running);
+        if (running) {
+          await ensureSweepRuleResumed();
+          return structuredClone(running);
+        }
       }
       // 同一设计会话同一方案版本：活跃或已完成时幂等复用；先前失败允许重新发起新尝试。
       const effectiveDigest = planDigest || request.digest || null;
@@ -236,7 +509,10 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         const existing = entries.find(c => c.mode === 'design-challenge' && c.session === session && c.project === project
           && (c.planDigest === effectiveDigest || c.request?.digest === effectiveDigest)
           && (c.status === 'active' || c.status === 'done'));
-        if (existing) return structuredClone(existing);
+        if (existing) {
+          if (existing.status === 'active') await ensureSweepRuleResumed();
+          return structuredClone(existing);
+        }
       }
       const createdAt = now();
       const idSource = isBackgroundAudit
@@ -251,6 +527,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         if (!oldest) throw new Error('opt-chain 在途状态达到 200 条上限，请先处理已有编排');
         delete state.chains[oldest.id];
       }
+      const lockedFiles = resolveChainLockedFiles({ root, project, session, request, artifacts });
       const chain = {
         id,
         mode: effectiveMode,
@@ -258,9 +535,12 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         session: session || null,
         project,
         request,
+        lockedFiles,
         stage: 'explore',
         round: 1,
         attempt: 1,
+        stageSwitches: 0,
+        stageTriedPlatforms: [],
         status: 'active',
         createdAt,
         evidence: [],
@@ -270,18 +550,41 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       if (isBackgroundAudit) chain.directions = normalizeAuditDirections(directions || request.directions);
       if (triggerSource) chain.triggerSource = String(triggerSource);
       if (consoleUrl) chain.consoleUrl = consoleUrl;
-      state.chains[id] = chain;
       let initialEnvironment = null;
       try {
         initialEnvironment = await readEnvironment();
         chain.roster = selectOptChainRoster(initialEnvironment);
         if (chain.roster.mode === 'unavailable') terminal(chain, chain.roster.note);
-        else chain.baseline = await snapshot(project);
+        else {
+          chain.baseline = await snapshot(project, { isolated: true, lockedFiles, chain });
+          const checkpoint = await recoverCheckpoint(entries, {
+            effectiveMode,
+            session,
+            project,
+            effectiveDigest,
+            request,
+            baseline: chain.baseline,
+            roster: chain.roster,
+          });
+          if (checkpoint) {
+            chain.resumedFrom = checkpoint.prevId;
+            chain.evidence = checkpoint.evidence;
+            if (!checkpoint.next) terminal(chain);
+            else {
+              chain.stage = checkpoint.next.stage;
+              chain.round = checkpoint.next.round;
+            }
+          }
+        }
       } catch (error) {
         chain.roster ||= selectOptChainRoster(); terminal(chain, error.message);
       }
+      state.chains[id] = chain;
       save(state);
       await deliver(state, chain, result, initialEnvironment);
+      if (chain.status === 'active') {
+        await ensureSweepRuleResumed();
+      }
       if (chain.status !== 'active') await report(state, chain, result);
       save(state);
       return structuredClone(chain);
@@ -366,20 +669,35 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
             const runs = payload?.runs || [];
             if (runs.length > 1) throw new Error('优化事件存在多个接收者，拒绝采信混合结果');
             const run = runs[0];
-            if (await snapshot(chain.project) !== chain.baseline) terminal(chain, '只读护栏：目标工作区出现新增或变化的脏改动；保留已得证据并停止编排');
-            else if (run?.state === 'done') {
+            const diskFile = chain.eventId ? resultPath(root, chain.eventId) : null;
+            const diskResult = diskFile && existsSync(diskFile) ? readJson(diskFile, null) : null;
+            const diskFailed = Boolean(diskResult && diskResult.eventId === chain.eventId && (diskResult.failed === true || diskResult.ok === false));
+            const terminalRunState = Boolean(run && ['failed', 'error', 'cancelled', 'canceled', 'nothing', 'timeout'].includes(run.state));
+            const inRetryError = Boolean(run && run.state !== 'done' && !terminalRunState && (run.error || run.lastError || Number(run.attempts) > 1));
+            const useFastFailover = diskFailed || inRetryError || chain.mode === 'design-challenge' || Boolean(chain.backgroundAudit);
+            if (await snapshot(chain.project, { isolated: true, lockedFiles: chain.lockedFiles || [], chain }) !== chain.baseline) {
+              terminal(chain, '只读护栏：目标工作区出现新增或变化的脏改动；保留已得证据并停止编排');
+            } else if (diskFailed) {
+              failStage(chain, diskResult.error || run?.error || '未返回可核验结论', { fastFailover: true });
+            } else if (run?.state === 'done') {
               const p = chain.roster.stages[chain.stage];
               const summary = readStageResult(root, chain);
               let next;
               try { next = nextOptStage({ ...chain, summary, mode: chain.roster.mode }); }
-              catch (error) { failStage(chain, error.message); }
+              catch (error) { failStage(chain, error.message, { fastFailover: useFastFailover }); }
               if (next !== undefined) {
-                chain.evidence.push({ stage: chain.stage, round: chain.round, platform: p.id, name: p.name, model: p.model, summary, run: run.run ?? null });
-                if (next) Object.assign(chain, next, { attempt: 1, eventNo: null, eventId: null, deliveryFailures: 0 });
+                chain.evidence.push({ stage: chain.stage, round: chain.round, platform: p.id, name: p.name, model: p.model, summary, run: run.run ?? null, eventId: chain.eventId });
+                if (next) Object.assign(chain, next, { attempt: 1, stageSwitches: 0, stageTriedPlatforms: [], eventNo: null, eventId: null, deliveryFailures: 0 });
                 else terminal(chain);
               }
-            } else if (run && ['failed', 'error', 'cancelled', 'canceled', 'nothing', 'timeout', 'done'].includes(run.state)) failStage(chain, run.error || run.summary || '未返回可核验结论');
-            else if (now() - chain.dispatchedAt >= stageTimeoutMs) terminal(chain, '单棒等待超过上限；未完成的执行不再重派，保留已有证据');
+            } else if (inRetryError || terminalRunState) {
+              failStage(chain, run.error || run.lastError || run.summary || '未返回可核验结论', { fastFailover: useFastFailover });
+            } else if (now() - chain.dispatchedAt >= stageTimeoutMs) {
+              const p = chain.roster?.stages?.[chain.stage];
+              const pLabel = p ? `${p.name || p.id}${p.name && p.name !== p.id ? `（${p.id}）` : ''}` : chain.stage;
+              const priorNote = chain.failures?.length ? `；已记录故障：${formatOptStageFailures(chain)}` : '';
+              terminal(chain, `单棒等待超过上限（${chain.stage} · ${pLabel}${run?.error ? `：${redactOptText(run.error, 200)}` : ''}${priorNote}）；未完成的执行不再重派，保留已有证据`);
+            }
             chain.readFailures = 0;
           } catch (error) {
             chain.readFailures = (chain.readFailures || 0) + 1;
@@ -428,12 +746,42 @@ export async function runOptChainStage({ root, platform, events, manager, resolv
   if (!chain || chain.status !== 'active' || chain.reported || detail.platform !== platform || chain.roster.stages[chain.stage]?.id !== platform) throw new Error('优化平台或链状态不符');
   const expected = buildOptStageEvent(chain);
   if (event.id !== expected.id || event.detail !== expected.detail || chain.eventId !== expected.id) throw new Error('优化事件已过期或与登记合同不符');
-  const launch = await resolveLaunch({ root, platform, model: detail.model });
+  const writeDeterministicFailure = reason => {
+    const clean = redactOptText(reason || '优化核验没有返回结论', 1000);
+    mkdirSync(path.join(root, 'opt-chains'), { recursive: true, mode: 0o700 });
+    atomic(resultPath(root, expected.id), {
+      eventId: expected.id,
+      platform,
+      model: detail.model ?? null,
+      ok: false,
+      failed: true,
+      error: clean,
+    });
+    return `优化棒次失败（${platform}）：${redactOptText(clean, 240)}`;
+  };
+  let launch;
+  try {
+    launch = await resolveLaunch({ root, platform, model: detail.model });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return writeDeterministicFailure(error.message);
+  }
   let owned = false;
   let sessionId;
   if (!manager) {
     const { SchedulingSessionManager } = await import('./scheduling-session.mjs');
-    manager = new SchedulingSessionManager({ cwd: chain.project, archiveRoot: root, hubScheduling: false, reviewDispatch: false, optChain: false, backgroundWorker: true });
+    const resolvedProject = realpathSync(chain.project);
+    let projectRoots = [path.dirname(resolvedProject)];
+    if (existsSync(path.join(root, 'config.json'))) {
+      try {
+        const { loadConsoleConfig } = await import('./config.mjs');
+        const cfg = loadConsoleConfig(root);
+        if (Array.isArray(cfg?.projectRoots) && cfg.projectRoots.length) {
+          projectRoots = [...new Set([...cfg.projectRoots, path.dirname(resolvedProject)])];
+        }
+      } catch { /* fallback to registered chain project parent */ }
+    }
+    manager = new SchedulingSessionManager({ cwd: resolvedProject, archiveRoot: root, projectRoots, hubScheduling: false, reviewDispatch: false, optChain: false, backgroundWorker: true });
     owned = true;
   }
   try {
@@ -441,22 +789,46 @@ export async function runOptChainStage({ root, platform, events, manager, resolv
       workerLaunch: { ...launch, readOnly: true, fullAccess: { enabled: false } }, workerSignal: signal });
     sessionId = session.id;
     const deadline = Date.now() + timeoutMs;
+    let followedUp = false;
     for (;;) {
       signal?.throwIfAborted();
-      if (Date.now() >= deadline) throw new Error('优化只读核验超时');
+      if (Date.now() >= deadline) return writeDeterministicFailure('优化只读核验超时');
       const view = manager.list().find(s => s.id === session.id);
-      if (!view || ['error', 'closed', 'closing'].includes(view.status)) throw new Error(view?.error || '优化核验会话提前结束');
+      if (!view || ['error', 'closed', 'closing'].includes(view.status)) {
+        return writeDeterministicFailure(view?.error || '优化核验会话提前结束');
+      }
       if (view.status === 'idle') {
-        if (view.stopReason && view.stopReason !== 'end_turn') throw new Error('优化核验未正常完成');
-        const reply = view.messages?.filter(m => m.role === 'agent').at(-1)?.text;
-        if (!reply?.trim()) throw new Error('优化核验没有返回结论');
+        if (view.stopReason && view.stopReason !== 'end_turn') return writeDeterministicFailure('优化核验未正常完成');
+        const messages = Array.isArray(view.messages) ? view.messages : [];
+        const lastUserIdx = messages.findLastIndex(m => m?.role === 'user');
+        const turnMessages = lastUserIdx >= 0 ? messages.slice(lastUserIdx + 1) : messages;
+        const reply = turnMessages.filter(m => m?.role === 'agent').at(-1)?.text;
+        const missingVerdict = Boolean(reply?.trim()) && chain.stage === 'falsify'
+          && !/^OPT-VERDICT:\s*(CHALLENGE|CONVERGED)\s*$/.test(reply.trimStart().split(/\r?\n/)[0].trim());
+        if (!reply?.trim() || missingVerdict) {
+          if (!followedUp && typeof manager.send === 'function') {
+            followedUp = true;
+            const followUpText = chain.stage === 'falsify'
+              ? '上一轮工具调用已被只读权限层拒绝或未输出合规首行判定。禁止继续调用扩展或 MCP 工具（仅允许原生读取/搜索或直接基于已掌握内容作答），请立即输出完整只读核验文字结论，首行必须严格为 OPT-VERDICT: CHALLENGE 或 OPT-VERDICT: CONVERGED。'
+              : '上一轮工具调用已被只读权限层拒绝或未输出文字结论。禁止继续调用扩展或 MCP 工具（仅允许原生读取/搜索或直接基于已掌握内容作答），请立即基于已读内容给出完整只读核验文字结论收尾。';
+            await manager.send(session.id, followUpText);
+            continue;
+          }
+          return writeDeterministicFailure(missingVerdict
+            ? 'opt-chain: 挑刺首行缺少 OPT-VERDICT（同会话追问后仍缺失）'
+            : '优化核验没有返回结论（工具被拒或会话空输出，同会话追问后仍无结论）');
+        }
         const summary = redactOptText(reply.trim());
         // Hub stores only the first stdout line; preserve complete evidence before reporting success.
+        mkdirSync(path.join(root, 'opt-chains'), { recursive: true, mode: 0o700 });
         atomic(resultPath(root, expected.id), { eventId: expected.id, platform, model: detail.model ?? null, summary });
         return summary;
       }
       await delay(100, undefined, { signal });
     }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return writeDeterministicFailure(error.message);
   } finally {
     try { if (sessionId && typeof manager.close === 'function') await manager.close(sessionId); }
     finally { if (owned) manager.dispose(); }

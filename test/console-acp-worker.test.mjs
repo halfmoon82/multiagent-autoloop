@@ -650,7 +650,8 @@ test('调度会话定时复查轮按该会话项目派发（run-41752 实况：�
       { config: { root: f.root, rulesFile: path.join(f.root, 'rules.json'), projectRoots: [f.root] }, manager: background, timeoutMs: 5000 });
     assert.equal(f.fakes[0].requests.find(item => item.method === 'session/new').params.cwd, laneReal, '定时复查轮必须在该会话自己的项目里跑');
     assert.equal(started.at(-1).project, laneReal);
-    assert.equal(started.at(-1).workerParent, laneId, '定时复查轮仍是该调度会话的一轮，必须挂在原会话下');
+    assert.equal(started.at(-1).workerScheduling, true, '定时复查轮仍是调度轮（带 Hub 工具），不是普通任务轮');
+    assert.equal(started.at(-1).workerParent, null, '会话已归档时不再挂父会话，只按该会话项目与线程续跑');
   } finally { background.dispose(); f.manager.dispose(); }
 });
 

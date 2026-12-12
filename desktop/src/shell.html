@@ -28,6 +28,12 @@
   </div>
 
   <main id="shell-stage" class="shell-stage">
+    <section id="view-locked" class="bind-shell" aria-label="解锁 NoMoTo" hidden>
+      <h1 class="bind-heading">解锁 NoMoTo</h1>
+      <p class="subtle">使用 Touch ID 或这台 Mac 的登录密码。</p>
+      <button id="unlock-app" type="button" class="btn-sm primary">使用系统验证解锁</button>
+      <p id="unlock-status" class="status-line" role="status"></p>
+    </section>
     <!-- 状态 A：首次启动 / 未绑定门禁（对标手机 App 绑定页，严格区分网页端发码页） -->
     <section id="view-bind-first" class="bind-shell" aria-label="首次绑定控制台">
       <div class="bind-brand">

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHook } from 'node:async_hooks';
 import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -69,7 +70,13 @@ test('corrupt archive files are skipped with a note instead of crashing the list
   const archive = new SessionArchive(home);
   await archive.save({ id: 'cccccccc-0000-0000-0000-000000000001', project: '/p/ok', messages: [], createdAt: '2026-11-15T01:00:00Z', updatedAt: '2026-11-15T01:00:00Z', closedAt: null, endStatus: 'closed' });
   writeFileSync(path.join(home, 'console-sessions', 'dddddddd-0000-0000-0000-000000000009.json'), '{broken');
-  const { sessions, errors } = await archive.loadAllDetailed();
+  let reads = 0;
+  const hook = createHook({ init(_id, type) { if (type === 'FSREQPROMISE') reads += 1; } }).enable();
+  let result;
+  try { result = await archive.loadAllDetailed(); }
+  finally { hook.disable(); }
+  const { sessions, errors } = result;
+  assert.ok(reads > 0, 'Listing history must use asynchronous filesystem reads');
   assert.equal(sessions.length, 1);
   assert.equal(errors.length, 1);
   assert.match(errors[0], /dddddddd/);
@@ -339,7 +346,7 @@ test('web resume: app.mjs 把下拉改选记进 state，重建时传回，继续
   const { readFile } = await import('node:fs/promises');
   const source = await readFile(new URL('../public/app.mjs', import.meta.url), 'utf8');
   assert.match(source, /resumePlatformChoice\s*:\s*\{\}/, 'state 里有每个存档的平台选择');
-  assert.match(source, /renderArchivedSessions\(\[archive\], state\.projects, state\.sessionPlatforms, state\.resumePlatformChoice\)/);
+  assert.match(source, /renderArchivedSessions\(\[archive\], state\.projects, state\.sessionPlatforms, state\.resumePlatformChoice, state\.artifactsPanel\)/);
   assert.match(source, /dataset\.resumePlatform[\s\S]{0,300}state\.resumePlatformChoice\[[^\]]+\]\s*=/, 'change 事件写回 state');
   assert.match(source, /const platform = state\.resumePlatformChoice\[id\] \|\| undefined/, '继续调度只认 state 里的选择');
 });

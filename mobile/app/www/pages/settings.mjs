@@ -116,7 +116,7 @@ export function renderConsoleList(container, {
       });
       card.append(remove);
     }
-    if (typeof onRename === 'function') {
+    if (typeof onRename === 'function' && !item.nameFromHost) {
       const rename = make(doc, 'button', 'console-rename', '改名');
       rename.type = 'button';
       rename.dataset.action = 'rename-console';

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
+import { createDeviceView } from '../desktop/src/device-view.mjs';
 import { SchedulingSessionError } from '../src/scheduling-session.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
@@ -585,6 +586,24 @@ test('预览票据：设备鉴权签发，兑换一次性，HTML 流仅预览放
   assert.match((await gone.json()).error, /不可用/);
   const after = await mobileFetch(ctx.url, '/api/mobile/api/sessions', auth);
   assert.equal(after.status, 200, '兑换异常不得击落控制台进程');
+});
+
+test('Mac 网页适配器通过真实设备网关打开 HTML 产物并保留沙箱隔离', async t => {
+  const ctx = await setup(t);
+  const view = createDeviceView({
+    consoleId: 'company',
+    canAccess: () => true,
+    bindingStore: {
+      getConsole: () => ({ origin: ctx.url }),
+      getDeviceToken: () => ctx.deviceToken,
+    },
+  });
+
+  const response = await view(new Request('nomoto://console/api/scheduling-sessions/sess-live/preview?path=docs%2F%E7%9C%8B%E6%9D%BF.html'));
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /数据看板/);
+  assert.match(response.headers.get('content-security-policy'), /^sandbox allow-scripts;/);
+  assert.doesNotMatch(response.headers.get('content-security-policy'), /allow-same-origin/);
 });
 
 // App 管理后台「最大会话数」：隧道只放行 /api/mobile/*，故走设备鉴权的专用路径，与网页同一份数据与校验。

@@ -79,8 +79,14 @@ test('#509 两个活跃 root：第二次列表请求在 TTL 内不再翻 Hub；u
       }
     }
 
+    const { readRuns, listRuns } = t.store;
+    let scans = 0;
+    t.store.readRuns = () => { scans += 1; return readRuns(); };
+    t.store.listRuns = () => assert.fail('GET must not rescan run files synchronously');
     const first = await (await fetch(listUrl(url))).json();
     assert.equal(first.runs.length, 2);
+    assert.equal(scans, 1, 'list and both active-run details use the same directory scan');
+    t.store.listRuns = listRuns;
     assert.ok(beforeCalls(hub) >= 2, '首次请求确实翻了 Hub 历史页');
     const afterFirst = beforeCalls(hub);
 
@@ -161,7 +167,8 @@ test('#512 P1：同一 Hub run 被 done + claimed 节点共享时不得进终态
 
     const usageOf = async () => {
       const detail = await (await fetch(`${url}/api/dag-runs/${root.runId}`)).json();
-      return Object.fromEntries(detail.nodeRuns.map(run => [run.nodeId, run.usage?.input]));
+      assert.equal(detail.nodeRuns.filter(run => run.sharedHubRunOf).length, 1);
+      return Object.fromEntries(detail.nodeRuns.map(run => [run.nodeId, (run.usage ?? run.sharedUsage)?.input]));
     };
     assert.deepEqual(await usageOf(), { b: 10, a: 10 }, '首轮共享 hubRun 的中间用量');
 

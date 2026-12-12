@@ -11,7 +11,7 @@ const elapsedSince = iso => {
   return minutes ? `${minutes} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
 };
 
-export function initDag({ api, notify, showView, getProjects, getOverviewContext = () => null }) {
+export function initDag({ api, notify, showView, getProjects, getOverviewContext = () => null, getDagProgress = () => [] }) {
   const $ = id => document.getElementById(id);
   const s = { details: [], loaded: false, failed: '', loading: false, selectedRun: '', selectedNode: '', slotNote: {}, historyOpen: false, plan: null, planError: '', preflight: null, preflightError: '', checked: false, submitting: false, created: null, authProject: '', optionalGrants: [], serialDetail: null };
   const post = (path, body = {}) => api(path, { method: 'POST', body: JSON.stringify(body) });
@@ -73,7 +73,15 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     if (s.loading) return; s.loading = true;
     try {
       const list = await api('/api/dag-runs');
-      const details = await Promise.all((list.runs || []).map(run => api(`/api/dag-runs/${encodeURIComponent(run.runId)}`).catch(() => null)));
+      const progressById = new Map(getDagProgress().map(progress => [progress.runId, progress]));
+      const details = await Promise.all((list.runs || []).map(async run => {
+        try {
+          return await api(`/api/dag-runs/${encodeURIComponent(run.runId)}`);
+        } catch (error) {
+          const progress = progressById.get(run.runId);
+          return error.status === 404 && isDagActive(run) && progress?.nodes?.length ? { run, progress } : null;
+        }
+      }));
       s.details = details.filter(Boolean).sort((a, b) => String(b.run.createdAt).localeCompare(String(a.run.createdAt))); s.failed = ''; s.loaded = true;
       s.creations = Array.isArray(list.creations) ? list.creations : [];
     } catch (error) { s.failed = error.message; }

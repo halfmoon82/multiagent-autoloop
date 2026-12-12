@@ -1,6 +1,7 @@
 // 调度会话存档：写穿 JSON 到 <AGENT_AUTOLOOP_HOME>/console-sessions/，
 // 控制台重启后会话留档可回溯、可一键继续。只接受 UUID 文件名，加载做形状校验。
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { archivedTaskTitleText, taskTitleSource } from './session-title.mjs';
 
@@ -102,12 +103,15 @@ export class SessionArchive {
     const errors = [];
     if (!this.root) return { sessions, errors };
     let files;
-    try { files = readdirSync(this.root).filter(name => name.endsWith('.json') && ID_PATTERN.test(name.replace(/\.json$/, ''))); }
+    // 启动恢复须先标记旧 active 记录，再让并发列表读取。
+    try { files = (markActive ? readdirSync(this.root) : await readdir(this.root)).filter(name => name.endsWith('.json') && ID_PATTERN.test(name.replace(/\.json$/, ''))); }
     catch { return { sessions, errors }; }
     for (const name of files) {
       const id = name.replace(/\.json$/, '');
       try {
-        const record = normalizeRecord(JSON.parse(readFileSync(path.join(this.root, name), 'utf8')));
+        const file = path.join(this.root, name);
+        const contents = markActive ? readFileSync(file, 'utf8') : await readFile(file, 'utf8');
+        const record = normalizeRecord(JSON.parse(contents));
         if (markActive && record.endStatus === 'active') {
           record.endStatus = 'interrupted';
           record.updatedAt = this.now().toISOString();

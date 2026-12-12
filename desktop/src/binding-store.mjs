@@ -87,9 +87,9 @@ export function sanitizeDeviceName(raw, fallback = `我的 Mac (${os.hostname().
   return Array.from(chosen).slice(0, 80).join('');
 }
 
-export function sanitizeConsoleName(raw, origin) {
+export function sanitizeConsoleName(raw, origin, maxLength = 40) {
   const cleaned = stripControlChars(raw);
-  if (cleaned) return Array.from(cleaned).slice(0, 40).join('');
+  if (cleaned) return Array.from(cleaned).slice(0, maxLength).join('');
   try {
     return new URL(normalizeConsoleOrigin(origin)).host;
   } catch {
@@ -206,6 +206,7 @@ export function createBindingStore({
       id: entry.id,
       origin: entry.origin,
       name: entry.name,
+      ...(entry.nameFromHost ? { nameFromHost: true } : {}),
       deviceId: entry.deviceId,
       deviceName: entry.deviceName,
       platform: entry.platform || 'macOS',
@@ -224,6 +225,7 @@ export function createBindingStore({
         id: entry.id,
         origin: entry.origin,
         name: entry.name,
+        ...(entry.nameFromHost ? { nameFromHost: true } : {}),
         deviceId: entry.deviceId,
         deviceName: entry.deviceName,
         platform: entry.platform || 'macOS',
@@ -260,7 +262,8 @@ export function createBindingStore({
             state.consoles.push({
               id,
               origin,
-              name: sanitizeConsoleName(item?.name, origin),
+              name: sanitizeConsoleName(item?.name, origin, item?.nameFromHost ? 60 : 40),
+              nameFromHost: item?.nameFromHost === true,
               deviceId: String(item?.deviceId || ''),
               deviceName: sanitizeDeviceName(item?.deviceName, state.defaultDeviceName),
               platform: stripControlChars(item?.platform) || 'macOS',
@@ -376,7 +379,8 @@ export function createBindingStore({
       const nextEntry = {
         id,
         origin,
-        name: sanitizeConsoleName(consoleName || data?.consoleName, origin),
+        name: sanitizeConsoleName(data?.consoleName || consoleName, origin, data?.consoleName ? 60 : 40),
+        nameFromHost: Boolean(data?.consoleName),
         deviceId: String(data?.device?.id || ''),
         deviceName: safeDeviceName,
         platform: safePlatform,
@@ -428,9 +432,19 @@ export function createBindingStore({
         if (!response.ok) {
           return { ok: false, status: response.status, offline: true, error: `控制台暂不可达（${response.status}）` };
         }
+        if (findEntry(consoleId) !== entry || vault.get(entry.id) !== token) {
+          return { ok: false, status: null, offline: true, error: '绑定已变更，请重试' };
+        }
+        if (typeof data?.consoleName === 'string' && data.consoleName.trim()) {
+          entry.name = sanitizeConsoleName(data.consoleName, entry.origin, 60);
+          entry.nameFromHost = true;
+        } else if (data?.consoleName === null && entry.nameFromHost) {
+          entry.name = sanitizeConsoleName('', entry.origin);
+          entry.nameFromHost = false;
+        }
         entry.lastActiveAt = now().toISOString();
         flushMeta();
-        return { ok: true, status: 200, device: data?.device || null, consoleName: data?.consoleName || entry.name };
+        return { ok: true, status: 200, device: data?.device || null, consoleName: entry.name };
       } catch (error) {
         return { ok: false, status: null, offline: true, error: error?.message || '网络超时，正在自动重连' };
       }
@@ -439,6 +453,7 @@ export function createBindingStore({
     renameConsole(consoleId, nextName) {
       const entry = findEntry(consoleId);
       if (!entry) throw new DesktopBindingError('CONSOLE_NOT_FOUND', '未找到该控制台');
+      if (entry.nameFromHost) return toPublicConsole(entry);
       entry.name = sanitizeConsoleName(nextName, entry.origin);
       flushMeta();
       return toPublicConsole(entry);

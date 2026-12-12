@@ -2,14 +2,18 @@
 // 节点工作经 Hub DAG 事件派发，由对应规则绑定的 worker 执行。
 // 只装配、不放权：publish/merge/close 等动作仍由授权快照在 dag-publish 层逐项门禁。
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createController, HUB_TERMINAL } from './dag-controller.mjs';
 import { createGhAdapter } from './dag-gh.mjs';
 import { acquireControllerLock } from './dag-lock.mjs';
 import { createPublisher } from './dag-publish.mjs';
-import { ROOT_NODE, createRunStore, isTerminal } from './dag-run.mjs';
+import { ROOT_NODE, belongsToRoot, createRunStore, isTerminal } from './dag-run.mjs';
+import { TERMINAL_STATUS_LABELS } from './node-events.mjs';
+import { registerSessionArtifact, validateArtifactPath } from './artifacts.mjs';
+import { SessionArchive } from './session-archive.mjs';
 import { createProgressNotifier, createSentStore, wakeSentFile } from './dag-stall.mjs';
 import { createSlotRuntime, seg } from './dag-slots.mjs';
 import { createSharedDeps } from './dag-deps.mjs';
@@ -205,8 +209,856 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
   return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled });
 }
 
+// ---- DAG 终态完整报告生成、显式产物登记与幂等收口交付（R5 · #864）----
+const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function formatShanghaiDate(value, fallbackMs = Date.now()) {
+  const ms = typeof value === 'number' ? value : Date.parse(String(value || ''));
+  const date = new Date(Number.isFinite(ms) ? ms : fallbackMs);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(date);
+  const get = type => parts.find(part => part.type === type)?.value || '00';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+function formatShanghaiDateTime(value) {
+  const ms = typeof value === 'number' ? value : Date.parse(String(value || ''));
+  if (!Number.isFinite(ms)) return '未知';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  }).formatToParts(new Date(ms));
+  const get = type => parts.find(part => part.type === type)?.value || '00';
+  return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`;
+}
+
+function formatDuration(startedAt, finishedAt) {
+  const s = Date.parse(String(startedAt || ''));
+  const e = Date.parse(String(finishedAt || ''));
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e < s) return '未知';
+  const totalMin = Math.round((e - s) / 60000);
+  if (totalMin < 1) return '< 1 分钟';
+  if (totalMin < 60) return `${totalMin} 分钟`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
+}
+
+function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+function readSiblingSha256(filePath, actualSha) {
+  try {
+    const raw = readFileSync(`${filePath}.sha256`, 'utf8');
+    const match = /\b([0-9a-fA-F]{64})\b/.exec(raw);
+    if (!match) return { hasSidecar: true, expected: null, matched: false };
+    const expected = match[1].toLowerCase();
+    return { hasSidecar: true, expected, matched: expected === actualSha };
+  } catch {
+    return { hasSidecar: false, expected: null, matched: false };
+  }
+}
+
+export function finalReportPath(rootRun, { now = Date.now } = {}) {
+  const existing = String(rootRun?.publish?.finalReport?.reportPath || '').trim();
+  if (existing) return existing;
+  const stamp = rootRun?.finishedAt || rootRun?.createdAt || now();
+  return `docs/${formatShanghaiDate(stamp, now())}-${seg(rootRun?.runId || 'unknown')}-report.md`;
+}
+
+function aggregateReportUsage(rootRun, nodeRuns = []) {
+  const seenHub = new Set();
+  let input = 0;
+  let output = 0;
+  let cached = 0;
+  let tokens = 0;
+  let cost = null;
+  let officialCost = null;
+  const add = (usage, dedupKey = null) => {
+    if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return;
+    if (dedupKey) {
+      if (seenHub.has(dedupKey)) return;
+      seenHub.add(dedupKey);
+    }
+    const i = Number(usage.input ?? usage.inputTokens ?? 0);
+    const o = Number(usage.output ?? usage.outputTokens ?? 0);
+    const c = Number(usage.cached ?? usage.cachedTokens ?? 0);
+    const t = Number(usage.tokens ?? usage.totalTokens ?? 0);
+    if (Number.isFinite(i) && i > 0) input += i;
+    if (Number.isFinite(o) && o > 0) output += o;
+    if (Number.isFinite(c) && c > 0) cached += c;
+    if (Number.isFinite(t) && t > 0) tokens += t;
+    else if (Number.isFinite(i + o) && i + o > 0) tokens += i + o;
+    const rep = Number(usage.cost ?? usage.costUsd);
+    if (usage.cost != null || usage.costUsd != null) {
+      if (Number.isFinite(rep)) cost = (cost ?? 0) + rep;
+    }
+    const off = Number(usage.officialCost ?? usage.officialCostUsd);
+    if (usage.officialCost != null || usage.officialCostUsd != null) {
+      if (Number.isFinite(off)) officialCost = (officialCost ?? 0) + off;
+    }
+  };
+  for (const run of Array.isArray(nodeRuns) ? nodeRuns : []) {
+    const key = run?.hub?.hubRun != null ? `hub:${run.hub.hubRun}` : run?.hub?.hubRunId != null ? `hub:${run.hub.hubRunId}` : run?.runId ? `run:${run.runId}` : null;
+    add(run?.usage || run?.publish?.usage, key);
+  }
+  add(rootRun?.publish?.usage || rootRun?.usage, null);
+  const totalTokens = tokens || (input + output);
+  const tokenPart = totalTokens > 0 ? `${totalTokens.toLocaleString('en-US')} Token` : '';
+  let usageText;
+  if (cost !== null) {
+    usageText = `$${cost.toFixed(2)}${officialCost !== null ? `（官价估算 $${officialCost.toFixed(2)}）` : ''}${tokenPart ? ` · ${tokenPart}` : ''}`;
+  } else if (officialCost !== null) {
+    usageText = `官价估算 $${officialCost.toFixed(2)}${tokenPart ? ` · ${tokenPart}` : ''}`;
+  } else if (tokenPart) {
+    usageText = `${tokenPart} · 费用未上报`;
+  } else {
+    usageText = '未知（费用未上报）';
+  }
+  return { input, output, cached, tokens: totalTokens, cost, officialCost, usageText };
+}
+
+function collectDeliverables(rootRun, extraDeliverables = []) {
+  const candidates = [];
+  const pushSpec = (item, fallbackNodeId = null) => {
+    if (!item) return;
+    if (typeof item === 'string') {
+      candidates.push({ path: item.trim(), purpose: '约定交付物', nodeId: fallbackNodeId });
+      return;
+    }
+    if (typeof item === 'object' && typeof item.path === 'string' && item.path.trim()) {
+      candidates.push({
+        path: item.path.trim(),
+        purpose: String(item.purpose || item.label || item.description || '约定交付物').trim(),
+        nodeId: item.nodeId || fallbackNodeId || null,
+        status: item.status ? String(item.status).trim() : null,
+      });
+    }
+  };
+  for (const item of Array.isArray(extraDeliverables) ? extraDeliverables : []) pushSpec(item);
+  for (const item of Array.isArray(rootRun?.publish?.deliverables) ? rootRun.publish.deliverables : []) pushSpec(item);
+  for (const node of Array.isArray(rootRun?.nodes) ? rootRun.nodes : []) {
+    if (!node || node.id === ROOT_NODE) continue;
+    for (const item of Array.isArray(node.contract?.artifacts) ? node.contract.artifacts : []) pushSpec(item, node.id);
+    for (const item of Array.isArray(node.contract?.deliverables) ? node.contract.deliverables : []) pushSpec(item, node.id);
+  }
+  const byPath = new Map();
+  for (const item of candidates) {
+    const norm = item.path.replace(/\\/g, '/');
+    if (!byPath.has(norm)) byPath.set(norm, { ...item, path: norm });
+  }
+  const project = rootRun?.project;
+  const hasProject = Boolean(project && existsSync(project));
+  const out = [];
+  for (const item of byPath.values()) {
+    if (!hasProject) {
+      out.push({ ...item, verified: false, sha256: null, status: item.status || '项目目录不可读' });
+      continue;
+    }
+    try {
+      const info = validateArtifactPath(project, item.path, { includeFiles: true });
+      const actualSha = sha256File(info.real);
+      const sidecar = readSiblingSha256(info.real, actualSha);
+      const status = item.status || (sidecar.hasSidecar ? (sidecar.matched ? '.sha256 校验匹配' : '.sha256 校验不一致') : '已校验（.sha256）');
+      out.push({
+        path: info.path,
+        name: info.name,
+        kind: info.kind,
+        size: info.size,
+        purpose: item.purpose,
+        nodeId: item.nodeId,
+        sha256: actualSha,
+        checksumMatched: sidecar.hasSidecar ? sidecar.matched : true,
+        hasSidecar: sidecar.hasSidecar,
+        status,
+        verified: true,
+      });
+    } catch (error) {
+      out.push({
+        path: item.path,
+        purpose: item.purpose,
+        nodeId: item.nodeId,
+        sha256: null,
+        status: `未通过路径校验（${msg(error)}）`,
+        verified: false,
+      });
+    }
+  }
+  return out;
+}
+
+export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = [], selfHealActions = [], now = Date.now } = {}) {
+  const runId = String(rootRun?.runId || '').trim();
+  const planId = String(rootRun?.planId || '').trim() || runId;
+  const planTitle = String(rootRun?.planTitle || rootRun?.publish?.planTitle || planId).trim();
+  const status = String(rootRun?.status || '').trim();
+  const statusLabel = TERMINAL_STATUS_LABELS[status] || status || '未知';
+  const startedAt = rootRun?.createdAt || null;
+  const finishedAt = rootRun?.finishedAt || rootRun?.publish?.finalReport?.finishedAt || rootRun?.updatedAt || new Date(now()).toISOString();
+  const durationText = formatDuration(startedAt, finishedAt);
+  const pubNodes = rootRun?.publish?.nodes || {};
+  const prs = Array.isArray(rootRun?.prs) ? rootRun.prs : [];
+  const childRuns = Array.isArray(nodeRuns) ? nodeRuns : [];
+
+  const latestOf = (nodeId, role) => childRuns
+    .filter(r => r && r.nodeId === nodeId && r.role === role)
+    .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0] || null;
+
+  const nodes = (Array.isArray(rootRun?.nodes) ? rootRun.nodes : [])
+    .filter(node => node && node.id !== ROOT_NODE)
+    .map(node => {
+      const nodeId = String(node.id || '').trim();
+      const pub = pubNodes[nodeId] || {};
+      const nodePrs = prs.filter(pr => pr && pr.nodeId === nodeId);
+      // 主 PR 优先取节点自身已合并 PR（返工补丁 PR 由整合审阅登记，不顶替原交付 PR）；全部已合并 PR 另列 prs。
+      const pr = nodePrs.find(item => item.state === 'merged' && item.kind !== 'rework-patch')
+        || nodePrs.find(item => item.state === 'merged') || nodePrs.at(-1) || null;
+      const mergedPrs = nodePrs.filter(item => item.state === 'merged').map(item => ({
+        prUrl: item.prUrl,
+        kind: String(item.kind || 'dev'),
+        state: item.state,
+        mergeCommit: item.mergeCommit || null,
+      }));
+      const devRun = latestOf(nodeId, 'dev');
+      const revRun = latestOf(nodeId, 'review');
+      const devDetail = devRun?.appliedAdvance?.result?.detail || {};
+      const revDetail = revRun?.appliedAdvance?.result?.detail || {};
+      const state = String(pub.state || node.state || (pr?.state === 'merged' ? 'accepted' : status === 'cancelled' ? 'cancelled' : 'unknown'));
+      const reviewSha = String(revDetail.head || pr?.mergeCommit || devDetail.commit || '').trim() || null;
+      const reviewStatus = String(pub.codeReviewStatus || revRun?.outcome || (pr?.state === 'merged' ? 'accepted' : '未记录'));
+      const tests = String(
+        pub.verifyResult?.summary
+        || (pub.verifyResult?.exitCode === 0 ? '控制器验证通过' : '')
+        || revDetail.tests
+        || devDetail.tests
+        || '未记录',
+      ).trim();
+      const reason = state === 'accepted'
+        ? null
+        : String(pub.blockedReason || pub.lastError || pub.waiting?.reason || rootRun?.cancelReason || '未完成验收').trim();
+      return {
+        nodeId,
+        title: String(node.title || nodeId).trim(),
+        state,
+        prUrl: pr?.prUrl || devDetail.prUrl || null,
+        prState: pr?.state || null,
+        mergeCommit: pr?.mergeCommit || null,
+        prs: mergedPrs,
+        reviewSha,
+        reviewStatus,
+        tests,
+        reason,
+      };
+    });
+
+  const actions = [];
+  const seenAction = new Set();
+  const addAction = entry => {
+    if (!entry || typeof entry !== 'object') return;
+    const nodeId = String(entry.nodeId || entry.target || ROOT_NODE).trim();
+    const trigger = String(entry.trigger || entry.reason || '异常触发自愈').trim();
+    const action = String(entry.action || entry.step || '自动换打法/重派').trim();
+    const result = String(entry.result || entry.outcome || '已执行').trim();
+    const key = `${nodeId}\0${trigger}\0${action}\0${result}`;
+    if (seenAction.has(key)) return;
+    seenAction.add(key);
+    actions.push({ nodeId, trigger, action, result, at: entry.at || null });
+  };
+  for (const item of [...(Array.isArray(selfHealActions) ? selfHealActions : []), ...(Array.isArray(rootRun?.publish?.selfHealActions) ? rootRun.publish.selfHealActions : []), ...(Array.isArray(rootRun?.publish?.autoActions) ? rootRun.publish.autoActions : []), ...(Array.isArray(rootRun?.publish?.selfHeals) ? rootRun.publish.selfHeals : [])]) {
+    addAction(item);
+  }
+  for (const change of Array.isArray(rootRun?.publish?.approachChanges) ? rootRun.publish.approachChanges : []) {
+    const target = [change.platform, change.model].filter(Boolean).join('/');
+    addAction({
+      nodeId: change.nodeId,
+      trigger: change.reason || '连续失败或异常触发换打法',
+      action: change.action || (target ? `换打法切换至 ${target}` : `升档/换打法重派（${change.role || 'dev'}）`),
+      result: change.result || (change.to ? `已切换至 ${change.to}` : '已触发重派'),
+      at: change.at || null,
+    });
+  }
+  for (const [nodeId, pub] of Object.entries(pubNodes)) {
+    for (const rec of Array.isArray(pub?.reworkRecords) ? pub.reworkRecords : []) {
+      addAction({
+        nodeId,
+        trigger: rec.reason || rec.summary || '审阅或验证发现问题触发返工',
+        action: rec.action || `派回返工（${rec.kind || 'rework'}）`,
+        result: rec.result || (pub.state === 'accepted' ? '返工后复审通过并合并' : `当前节点状态：${pub.state || '未知'}`),
+        at: rec.at || null,
+      });
+    }
+    // patchWait 历史也可能只是手工换打法的复活请求；合入结果只引用已有 evidence。
+    for (const entry of Array.isArray(pub?.waitHistory) ? pub.waitHistory : []) {
+      if (!entry?.patchWait) continue;
+      const findings = ['p0', 'p1', 'p2'].map(key => (Number(entry[key]) > 0 ? `${key.toUpperCase()}×${Number(entry[key])}` : null)).filter(Boolean).join('、');
+      addAction({
+        nodeId,
+        trigger: entry.reason || (findings ? `整合审阅发现 ${findings} 触发返工` : '整合审阅发现问题触发返工'),
+        action: `请求${entry.auto ? '自动' : '手工'}复活补丁等待节点并复审`,
+        result: entry.evidence || '已记录复活请求，未记录补丁合入或复审执行结果',
+        at: Number.isFinite(entry.revivedAt) ? new Date(entry.revivedAt).toISOString() : (entry.revivedAt || null),
+      });
+    }
+  }
+  for (const pr of prs) {
+    if (pr?.kind !== 'rework-patch') continue;
+    addAction({
+      nodeId: pr.nodeId || pr.targetNodeId,
+      trigger: '整合审阅发现问题，登记返工补丁 PR',
+      action: `返工补丁 PR ${pr.prUrl}${pr.reviewedHeadSha ? `（受审 SHA ${String(pr.reviewedHeadSha).slice(0, 12)}）` : ''}`,
+      result: pr.state === 'merged' ? `已合入${pr.mergeCommit ? `（${pr.mergeCommit}）` : ''}` : `当前状态：${pr.state || '未知'}`,
+      at: pr.mergedAt || pr.updatedAt || null,
+    });
+  }
+  for (const run of childRuns) {
+    if (!run?.revivedFrom) continue;
+    addAction({
+      nodeId: run.nodeId,
+      trigger: run.reviveReason || '阻塞证据解除触发复活',
+      action: `复活节点并重派 g${run.generation}a${run.attempt}`,
+      result: run.outcome || run.status || '已派发',
+      at: run.createdAt || null,
+    });
+  }
+
+  const incompleteNodes = nodes.filter(node => node.state !== 'accepted').map(node => ({
+    nodeId: node.nodeId,
+    title: node.title,
+    state: node.state,
+    reason: node.reason || '未完成',
+  }));
+  const failureReason = String(rootRun?.cancelReason || rootRun?.publish?.cancelReason || rootRun?.error || '').trim() || null;
+  const usage = aggregateReportUsage(rootRun, childRuns);
+  const resolvedDeliverables = collectDeliverables(rootRun, deliverables);
+
+  return {
+    runId,
+    planId,
+    planTitle,
+    project: rootRun?.project || null,
+    status,
+    statusLabel,
+    startedAt,
+    finishedAt,
+    durationText,
+    acceptedCount: nodes.filter(node => node.state === 'accepted').length,
+    totalNodes: nodes.length,
+    nodes,
+    selfHealActions: actions,
+    rework: actions.map(item => ({ nodeId: item.nodeId, note: `${item.trigger} → ${item.action} → ${item.result}` })),
+    incompleteNodes,
+    failureReason,
+    usage,
+    usageText: usage.usageText,
+    deliverables: resolvedDeliverables,
+  };
+}
+
+export function renderFinalReportMarkdown(data, { reportPath = null, reportSha256 = null } = {}) {
+  const lines = [
+    `# DAG 终态交付报告 · ${data.runId}`,
+    '',
+    `- **计划标识**：\`${data.planId}\`${data.planTitle && data.planTitle !== data.planId ? `（${data.planTitle}）` : ''}`,
+    `- **根 Run 标识**：\`${data.runId}\``,
+    `- **终态结果**：${data.statusLabel}（\`${data.status}\`）`,
+    `- **起止时间**：${formatShanghaiDateTime(data.startedAt)} → ${formatShanghaiDateTime(data.finishedAt)}（Asia/Shanghai）｜耗时 ${data.durationText}`,
+    `- **本次运行用量**：${data.usageText}`,
+    ...(reportPath ? [`- **报告路径**：\`${reportPath}\`${reportSha256 ? `（\`.sha256\`：\`${reportSha256}\`）` : ''}`] : []),
+    '',
+    '## 1. 节点与 PR 验收',
+    '',
+  ];
+  if (data.nodes.length) {
+    for (const node of data.nodes) {
+      const prText = Array.isArray(node.prs) && node.prs.length > 1
+        ? node.prs.map(item => `${item.prUrl}（${item.kind} · ${item.state}）`).join('、')
+        : node.prUrl ? `${node.prUrl}${node.prState ? `（${node.prState}）` : ''}` : '无 PR';
+      const revText = `${node.reviewStatus}${node.reviewSha ? ` @ \`${node.reviewSha}\`` : ''}`;
+      lines.push(`- **\`${node.nodeId}\`**（${node.title}）· 状态：\`${node.state}\` · PR：${prText} · 审阅：${revText} · 验证：${node.tests}`);
+    }
+  } else {
+    lines.push('- 无业务节点记录');
+  }
+  lines.push('', '## 2. 调度自动动作留痕', '');
+  if (data.selfHealActions.length) {
+    for (const item of data.selfHealActions) {
+      lines.push(`- **\`${item.nodeId}\`**：触发原因：${item.trigger} → 执行动作：${item.action} → 真实结果：${item.result}`);
+    }
+  } else {
+    lines.push('- 本次运行无自动自愈或换打法记录。');
+  }
+  lines.push('', '## 3. 未完成项与等待条件', '');
+  if (data.failureReason) lines.push(`- **终止/失败原因**：${data.failureReason}`);
+  if (data.incompleteNodes.length) {
+    for (const item of data.incompleteNodes) {
+      lines.push(`- **\`${item.nodeId}\`**（${item.title}）：状态 \`${item.state}\` — ${item.reason}`);
+    }
+  } else if (!data.failureReason) {
+    lines.push('- 无代码未完成项，全部业务节点已验收合并。');
+  }
+  lines.push('', '## 4. 约定交付物与校验', '');
+  if (data.deliverables.length) {
+    for (const item of data.deliverables) {
+      lines.push(`- **${item.purpose}**：\`${item.path}\` · 验收状态：${item.status} · \`.sha256\`：\`${item.sha256 || '未生成'}\``);
+    }
+  } else {
+    lines.push('- 无额外约定二进制/文件交付物（完整终态报告已同步至本会话「产物」页）。');
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+export function buildCloseoutMessage(data, { reportPath, reportSha256, at = new Date().toISOString() } = {}) {
+  const lines = [
+    `任务链已收口：${data.planId}（${data.statusLabel}）`,
+    `根 Run：${data.runId} · 耗时 ${data.durationText} · ${data.acceptedCount}/${data.totalNodes} 节点验收通过${data.selfHealActions.length ? `（含 ${data.selfHealActions.length} 次调度自动自愈/返工动作）` : ''}`,
+    `用量：${data.usageText}`,
+    '完整终态报告与约定交付包已落入主工作区并同步至本会话「产物」页：',
+    `- 可预览报告：${reportPath}${reportSha256 ? `（.sha256: ${reportSha256.slice(0, 16)}…）` : ''}`,
+  ];
+  for (const item of (data.deliverables || []).filter(entry => entry.verified)) {
+    lines.push(`- ${item.purpose}：${item.path}（${item.status}，.sha256: ${item.sha256}）`);
+  }
+  if (data.failureReason) lines.push(`终止原因：${data.failureReason}`);
+  if (data.incompleteNodes.length) lines.push(`未完成项：${data.incompleteNodes.map(n => `${n.nodeId}(${n.state})`).join('、')}`);
+  lines.push('在「产物」页打开完整报告');
+  return {
+    role: 'agent',
+    text: lines.join('\n'),
+    at,
+    deliveryKey: `dag-final-report:${data.runId}`,
+    finalReport: {
+      runId: data.runId,
+      planId: data.planId,
+      planTitle: data.planTitle,
+      status: data.status,
+      statusLabel: data.statusLabel,
+      startedAt: data.startedAt,
+      finishedAt: data.finishedAt,
+      durationText: data.durationText,
+      acceptedCount: data.acceptedCount,
+      totalNodes: data.totalNodes,
+      selfHealCount: data.selfHealActions.length,
+      incompleteCount: data.incompleteNodes.length,
+      usageText: data.usageText,
+      reportPath,
+      reportSha256,
+      deliverables: (data.deliverables || []).filter(entry => entry.verified).map(entry => ({
+        path: entry.path,
+        purpose: entry.purpose,
+        status: entry.status,
+        sha256: entry.sha256,
+      })),
+    },
+  };
+}
+
+function normalizeProjectKey(project) {
+  const raw = String(project || '').trim();
+  if (!raw) return '';
+  try { return realpathSync(raw); } catch { return path.resolve(raw); }
+}
+
+function sessionMentions(rec, needle) {
+  const token = String(needle || '').trim();
+  if (!token) return false;
+  if (typeof rec?.prompt === 'string' && rec.prompt.includes(token)) return true;
+  if (Array.isArray(rec?.messages)) {
+    return rec.messages.some(item => typeof item?.text === 'string' && item.text.includes(token));
+  }
+  return false;
+}
+
+function resolveBoundSessionId({ rootRun, runtimeRoot, explicitSessionId = null, schedulingSessions = null } = {}) {
+  const direct = String(explicitSessionId || rootRun?.publish?.authorizationBasis?.sessionId || rootRun?.sessionId || '').trim();
+  if (direct) return direct;
+  if (!rootRun?.project) return null;
+  const target = normalizeProjectKey(rootRun.project);
+  const byId = new Map();
+
+  // 合并磁盘存档与内存活跃会话（内存优先，避免刚创建尚未写盘或最新消息未落盘的盲区）
+  if (runtimeRoot) {
+    const sessionsDir = path.join(runtimeRoot, 'console-sessions');
+    let names = [];
+    try { names = readdirSync(sessionsDir).filter(name => name.endsWith('.json') && SESSION_UUID_RE.test(name.replace(/\.json$/, ''))); }
+    catch { names = []; }
+    for (const name of names) {
+      try {
+        const rec = JSON.parse(readFileSync(path.join(sessionsDir, name), 'utf8'));
+        if (!rec || rec.kind !== 'scheduling') continue;
+        if (normalizeProjectKey(rec.project) !== target) continue;
+        byId.set(rec.id, {
+          ...rec,
+          isActive: rec.endStatus === 'active',
+        });
+      } catch { /* 损坏存档跳过 */ }
+    }
+  }
+  if (schedulingSessions?.sessions && typeof schedulingSessions.sessions.values === 'function') {
+    for (const rec of schedulingSessions.sessions.values()) {
+      if (!rec || (rec.kind || 'scheduling') !== 'scheduling') continue;
+      if (normalizeProjectKey(rec.project) !== target) continue;
+      byId.set(rec.id, {
+        ...rec,
+        isActive: !['closing', 'closed'].includes(rec.status),
+      });
+    }
+  }
+
+  const candidates = [...byId.values()];
+  if (!candidates.length) return null;
+
+  const byUpdatedDesc = (a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+  const byActiveThenUpdated = (a, b) => (Number(b.isActive) - Number(a.isActive)) || byUpdatedDesc(a, b);
+  const runCreatedMs = Date.parse(String(rootRun.createdAt || ''));
+  const runFinishedMs = Date.parse(String(rootRun.finishedAt || rootRun.updatedAt || ''));
+  const createdBeforeEnd = rec => {
+    if (!Number.isFinite(runFinishedMs)) return true;
+    const ms = Date.parse(String(rec.createdAt || ''));
+    return !Number.isFinite(ms) || ms <= runFinishedMs;
+  };
+
+  // 1) 最强证据：会话转录或首轮提示直接提及本 rootRun.runId
+  const byRunId = candidates.filter(rec => sessionMentions(rec, rootRun.runId));
+  if (byRunId.length) return byRunId.sort(byActiveThenUpdated)[0].id;
+
+  // 2) 次强证据：会话提及本 rootRun.planId（优先创建于终态之前的会话，再优先活跃与最近更新）
+  const byPlanId = rootRun.planId ? candidates.filter(rec => sessionMentions(rec, rootRun.planId)) : [];
+  if (byPlanId.length) {
+    const timely = byPlanId.filter(createdBeforeEnd);
+    return (timely.length ? timely : byPlanId).sort(byActiveThenUpdated)[0].id;
+  }
+
+  // 3) 唯一活跃调度会话：同项目当前仅有一个在途调度会话时直接绑定，不误投给其他会话
+  const active = candidates.filter(rec => rec.isActive);
+  if (active.length === 1) return active[0].id;
+  if (active.length > 1) {
+    const timelyActive = active.filter(createdBeforeEnd);
+    return timelyActive.length === 1 ? timelyActive[0].id : null;
+  }
+
+  // 4) 仅剩已关闭/归档会话且无 runId/planId 文本证据：只在其生命周期与本 run 唯一重叠或唯一早于终态时归属，禁止盲投最新无关会话
+  if (Number.isFinite(runCreatedMs) && Number.isFinite(runFinishedMs)) {
+    const overlapping = candidates.filter(rec => {
+      const cMs = Date.parse(String(rec.createdAt || ''));
+      const endMs = Date.parse(String(rec.closedAt || ''));
+      if (Number.isFinite(cMs) && cMs > runFinishedMs) return false;
+      if (Number.isFinite(endMs) && endMs < runCreatedMs) return false;
+      return true;
+    });
+    if (overlapping.length === 1) return overlapping[0].id;
+    if (overlapping.length > 1) return null;
+  }
+  const beforeEnd = candidates.filter(createdBeforeEnd);
+  return beforeEnd.length === 1 ? beforeEnd[0].id : null;
+}
+
+function finalReportStateFile({ store, config, runId }) {
+  const baseDir = store?.directory || (config?.root ? path.join(config.root, 'dag-runs') : null);
+  if (!baseDir) return null;
+  return path.join(baseDir, '.final-reports', `${seg(runId)}.json`);
+}
+
+function loadFinalReportState(stateFile, rootRun) {
+  if (stateFile) {
+    try {
+      const parsed = JSON.parse(readFileSync(stateFile, 'utf8'));
+      if (parsed && typeof parsed === 'object' && parsed.runId === rootRun.runId) return parsed;
+    } catch { /* 尚未落盘或损坏时回退 rootRun.publish.finalReport */ }
+  }
+  const embedded = rootRun?.publish?.finalReport;
+  if (embedded && typeof embedded === 'object' && embedded.runId === rootRun.runId) return { ...embedded };
+  return {
+    runId: rootRun.runId,
+    reportWritten: false,
+    artifactsRegistered: false,
+    messageDelivered: false,
+    deliveryAttempts: 0,
+  };
+}
+
+function saveFinalReportState(stateFile, store, rootRunId, state) {
+  if (stateFile) {
+    mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
+    const tmp = `${stateFile}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    renameSync(tmp, stateFile);
+  }
+  if (typeof store?.updateRun === 'function') {
+    try { store.updateRun(rootRunId, { publish: { finalReport: state } }); }
+    catch { /* 只读或自定义 store 时保留 sidecar 状态 */ }
+  }
+}
+
+function writeReportSafely(project, reportPath, markdown) {
+  const rootReal = realpathSync(project);
+  const rel = reportPath.replace(/\\/g, '/');
+  const segments = rel.split('/');
+  if (segments.length < 1 || segments.length > 3 || segments.some(s => !s || s === '.' || s === '..' || s.startsWith('.'))) {
+    throw new Error(`终态报告路径非法：${reportPath}`);
+  }
+  let cursor = rootReal;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    cursor = path.join(cursor, segments[i]);
+    if (existsSync(cursor)) {
+      if (lstatSync(cursor).isSymbolicLink()) throw new Error('终态报告目录包含符号链接，拒绝写入');
+      const resolvedDir = realpathSync(cursor);
+      if (resolvedDir !== rootReal && !resolvedDir.startsWith(rootReal + path.sep)) throw new Error('终态报告目录越界，拒绝写入');
+    } else {
+      mkdirSync(cursor, { recursive: true });
+    }
+  }
+  const target = path.join(cursor, segments.at(-1));
+  if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error('终态报告目标为符号链接，拒绝写入');
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmp, markdown, 'utf8');
+  renameSync(tmp, target);
+  const info = validateArtifactPath(project, rel, { includeFiles: false });
+  return { path: info.path, real: info.real, sha256: sha256File(info.real) };
+}
+
+async function appendCloseoutToArchive({ runtimeRoot, sessionId, message, runId, reportPath }) {
+  if (!runtimeRoot || !sessionId || !SESSION_UUID_RE.test(String(sessionId))) return false;
+  const archive = new SessionArchive(runtimeRoot);
+  let record;
+  try { record = await archive.read(sessionId); }
+  catch { return false; }
+  const already = (record.messages || []).some(item => typeof item?.text === 'string' && item.text.includes(runId) && item.text.includes(reportPath));
+  if (already) return true;
+  record.messages.push({ role: 'agent', text: message.text, at: message.at });
+  record.updatedAt = message.at;
+  await archive.save(record);
+  return true;
+}
+
+export async function deliverDagFinalReport({
+  rootRun,
+  store = null,
+  config = null,
+  nodeRuns = null,
+  deliverables = [],
+  selfHealActions = [],
+  sessionId = null,
+  deliverMessage = null,
+  schedulingSessions = null,
+  now = Date.now,
+  log = console.error,
+} = {}) {
+  if (!rootRun || rootRun.nodeId !== ROOT_NODE || !isTerminal(rootRun.status)) {
+    return { ok: false, skipped: true, reason: 'not-terminal' };
+  }
+  const stateFile = finalReportStateFile({ store, config, runId: rootRun.runId });
+  const state = loadFinalReportState(stateFile, rootRun);
+  if (state.reportWritten && state.artifactsRegistered && state.messageDelivered) {
+    return { ok: true, idempotent: true, ...state };
+  }
+  const project = rootRun.project;
+  let projectOk = false;
+  try { projectOk = Boolean(project && statSync(project).isDirectory()); } catch { projectOk = false; }
+  if (!projectOk) {
+    return { ok: false, skipped: true, reason: 'project-unavailable', ...state };
+  }
+
+  let allChildRuns = Array.isArray(nodeRuns) ? nodeRuns : [];
+  if (!Array.isArray(nodeRuns) && typeof store?.listRuns === 'function') {
+    const all = store.listRuns();
+    allChildRuns = all.filter(r => r && r.nodeId !== ROOT_NODE && belongsToRoot(r, rootRun, all));
+  }
+  const data = collectFinalReportData({ rootRun, nodeRuns: allChildRuns, deliverables, selfHealActions, now });
+  const reportPath = state.reportPath || finalReportPath(rootRun, { now });
+
+  // 阶段 1：按 runId 幂等生成并落盘完整 Markdown 报告
+  if (!state.reportWritten) {
+    const markdown = renderFinalReportMarkdown(data, { reportPath });
+    const written = writeReportSafely(project, reportPath, markdown);
+    Object.assign(state, {
+      reportWritten: true,
+      reportPath: written.path,
+      reportSha256: written.sha256,
+      planId: data.planId,
+      planTitle: data.planTitle,
+      status: data.status,
+      statusLabel: data.statusLabel,
+      startedAt: data.startedAt,
+      finishedAt: data.finishedAt,
+      durationText: data.durationText,
+      usageText: data.usageText,
+      cost: data.usage.cost != null || data.usage.officialCost != null || data.usage.tokens > 0 ? data.usageText : null,
+      nodes: data.nodes,
+      deliverables: data.deliverables,
+      selfHealActions: data.selfHealActions,
+      rework: data.rework,
+      incompleteNodes: data.incompleteNodes,
+      failureReason: data.failureReason,
+      generatedAt: new Date(now()).toISOString(),
+    });
+    saveFinalReportState(stateFile, store, rootRun.runId, state);
+  }
+
+  // 阶段 2：经显式会话产物登记通道挂入绑定调度会话「产物」页（不依赖交互轮次快照差，会话闲置或已关闭照常落盘）
+  const boundSessionId = state.sessionId || resolveBoundSessionId({ rootRun, runtimeRoot: config?.root, explicitSessionId: sessionId, schedulingSessions });
+  if (!state.artifactsRegistered) {
+    const registeredPaths = [];
+    if (boundSessionId && config?.root) {
+      registerSessionArtifact({
+        root: config.root,
+        sessionId: boundSessionId,
+        cwd: project,
+        path: state.reportPath,
+        source: 'dag-final-report',
+        runId: rootRun.runId,
+        planId: data.planId,
+        label: 'DAG 终态交付报告',
+        sha256: state.reportSha256,
+        at: state.generatedAt,
+      });
+      registeredPaths.push(state.reportPath);
+      for (const item of (state.deliverables || []).filter(entry => entry.verified)) {
+        try {
+          registerSessionArtifact({
+            root: config.root,
+            sessionId: boundSessionId,
+            cwd: project,
+            path: item.path,
+            source: 'dag-final-deliverable',
+            runId: rootRun.runId,
+            planId: data.planId,
+            label: item.purpose || '约定交付物',
+            sha256: item.sha256,
+            at: state.generatedAt,
+          });
+          registeredPaths.push(item.path);
+        } catch (error) {
+          log(`[dag-final-report] 交付物登记跳过 ${item.path}：${msg(error)}`);
+        }
+      }
+    }
+    Object.assign(state, {
+      artifactsRegistered: true,
+      sessionId: boundSessionId || null,
+      registeredPaths,
+    });
+    saveFinalReportState(stateFile, store, rootRun.runId, state);
+  }
+
+  // 阶段 3：向绑定调度会话投递可直达收口消息（记录投递状态，中断可补投，幂等不重发）
+  if (!state.messageDelivered) {
+    const message = buildCloseoutMessage(data, {
+      reportPath: state.reportPath,
+      reportSha256: state.reportSha256,
+      at: new Date(now()).toISOString(),
+    });
+    state.deliveryAttempts = (Number(state.deliveryAttempts) || 0) + 1;
+    try {
+      if (typeof deliverMessage === 'function') {
+        await deliverMessage({
+          sessionId: state.sessionId,
+          rootRun,
+          message,
+          reportPath: state.reportPath,
+          reportSha256: state.reportSha256,
+          data,
+        });
+      } else if (state.sessionId) {
+        // 优先经实时 SchedulingSessionManager 投递（同步更新内存消息并持久化存档，避免下次 #persist 覆盖收口消息）；
+        // 会话已关闭不在内存时回落直接追加到会话存档。
+        let deliveredLive = false;
+        if (typeof schedulingSessions?.deliverCloseoutMessage === 'function') {
+          const liveRes = await schedulingSessions.deliverCloseoutMessage(state.sessionId, message, {
+            runId: rootRun.runId,
+            reportPath: state.reportPath,
+          });
+          deliveredLive = Boolean(liveRes?.delivered);
+        }
+        if (!deliveredLive) {
+          if (config?.root) {
+            await appendCloseoutToArchive({
+              runtimeRoot: config.root,
+              sessionId: state.sessionId,
+              message,
+              runId: rootRun.runId,
+              reportPath: state.reportPath,
+            });
+          }
+          const live = schedulingSessions?.sessions?.get?.(state.sessionId);
+          if (live && Array.isArray(live.messages)) {
+            const exists = live.messages.some(item => typeof item?.text === 'string' && item.text.includes(rootRun.runId) && item.text.includes(state.reportPath));
+            if (!exists) {
+              live.messages.push(message);
+              live.updatedAt = message.at;
+            }
+          }
+        }
+      }
+      state.messageDelivered = true;
+      state.deliveredAt = new Date(now()).toISOString();
+      state.lastDeliveryError = null;
+      saveFinalReportState(stateFile, store, rootRun.runId, state);
+    } catch (error) {
+      state.lastDeliveryError = msg(error);
+      saveFinalReportState(stateFile, store, rootRun.runId, state);
+      log(`[dag-final-report] 收口消息投递中断 ${rootRun.runId}（待下轮补投）：${state.lastDeliveryError}`);
+      return { ok: false, partial: true, ...state };
+    }
+  }
+
+  return { ok: true, idempotent: false, ...state };
+}
+
+function hasExistingFinalReportProgress(rootRun, store, config) {
+  const state = loadFinalReportState(finalReportStateFile({ store, config, runId: rootRun.runId }), rootRun);
+  return Boolean(state.reportWritten || state.artifactsRegistered || (Number(state.deliveryAttempts) || 0) > 0);
+}
+
+// 终态报告历史截断（P2a）：首次部署启用时记录既有已终结根 run 与激活时间，
+// 防止重启首轮把历史已完结根 run 批量回填写入各项目主工作区并补发陈旧收口消息；
+// 既有半途中断交付（hasExistingFinalReportProgress）与部署后新转终态的 run 照常交付。
+function loadOrInitFinalReportCutoff({ mode = 'auto', baseDir, roots, store, config, now = Date.now }) {
+  if (mode === null || mode === false || mode === 0) {
+    return { activatedAtMs: null, skippedRunIds: new Set() };
+  }
+  if (mode !== 'auto') {
+    const parsed = typeof mode === 'number' ? mode : Date.parse(String(mode));
+    return { activatedAtMs: Number.isFinite(parsed) ? parsed : null, skippedRunIds: new Set() };
+  }
+  const file = baseDir ? path.join(baseDir, '.final-reports', '_cutoff.json') : null;
+  if (file) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      const activatedAtMs = Date.parse(String(parsed?.activatedAt || ''));
+      if (Number.isFinite(activatedAtMs)) {
+        return {
+          activatedAtMs,
+          skippedRunIds: new Set(Array.isArray(parsed?.skippedRunIds) ? parsed.skippedRunIds.map(String) : []),
+        };
+      }
+    } catch { /* 首次部署尚未落盘截断基线 */ }
+  }
+  const activatedAtMs = Number(now()) || Date.now();
+  const skippedRunIds = new Set();
+  for (const root of Array.isArray(roots) ? roots : []) {
+    if (!root || !isTerminal(root.status)) continue;
+    if (hasExistingFinalReportProgress(root, store, config)) continue;
+    skippedRunIds.add(root.runId);
+  }
+  if (file && baseDir && existsSync(baseDir)) {
+    try {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmp, JSON.stringify({
+        activatedAt: new Date(activatedAtMs).toISOString(),
+        skippedRunIds: [...skippedRunIds],
+      }, null, 2), { mode: 0o600 });
+      renameSync(tmp, file);
+    } catch { /* 截断文件写失败仍保持内存截断，不回填历史 */ }
+  }
+  return { activatedAtMs, skippedRunIds };
+}
+
 // 启动接线：发现全部未终结 DAG，逐个恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
-export function startDagControllers({ config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000, log = console.error, build = createDagRuntime, request = hubRequest, setIntervalFn = setInterval, clearIntervalFn = clearInterval, ...rest } = {}) {
+export function startDagControllers({ config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000, log = console.error, build = createDagRuntime, request = hubRequest, setIntervalFn = setInterval, clearIntervalFn = clearInterval, deliverFinalReport = deliverDagFinalReport, deliverMessage = null, schedulingSessions = null, finalReportCutoff = 'auto', ...rest } = {}) {
   const runStore = store || createRunStore({ directory });
   const controllers = new Map(); // rootRunId → { ctl, lock } | { pending:true }
   let inflight = null; let stopped = false; let pendingRerun = false;
@@ -236,6 +1088,26 @@ export function startDagControllers({ config, store, directory = path.join(confi
     } catch (error) { log(`[dag] 回收槽位失败 ${rootRun.runId}：${msg(error)}`); }
   }
 
+  let cutoff = null;
+  async function ensureFinalReport(rootRun, { liveTransition = false } = {}) {
+    if (!rootRun || !isTerminal(rootRun.status)) return;
+    const done = rootRun.publish?.finalReport;
+    if (done?.reportWritten && done?.artifactsRegistered && done?.messageDelivered) return;
+    if (!liveTransition && !hasExistingFinalReportProgress(rootRun, runStore, config)) {
+      if (cutoff?.skippedRunIds?.has(rootRun.runId)) return;
+      if (Number.isFinite(cutoff?.activatedAtMs)) {
+        const terminalMs = Date.parse(String(rootRun.finishedAt || rootRun.updatedAt || rootRun.createdAt || ''));
+        if (Number.isFinite(terminalMs) && terminalMs < cutoff.activatedAtMs) return;
+      }
+    }
+    if (!rootRun.project || !existsSync(rootRun.project)) return;
+    try {
+      await deliverFinalReport({ rootRun, store: runStore, config, deliverMessage, schedulingSessions, log });
+    } catch (error) {
+      log(`[dag-final-report] 终态报告交付异常 ${rootRun.runId}：${msg(error)}`);
+    }
+  }
+
   // Coalesce overlapping wakeups, but do not lose one received during an in-flight tick.
   const tickOnce = () => {
     if (stopped) return Promise.resolve();
@@ -255,10 +1127,21 @@ export function startDagControllers({ config, store, directory = path.join(confi
       let roots;
       try { roots = runStore.listRuns().filter(run => run.nodeId === ROOT_NODE); }
       catch (error) { log(`[dag] 读取 dag-runs 失败（fail closed，本轮不推进）：${msg(error)}`); return; }
+      if (!cutoff) {
+        cutoff = loadOrInitFinalReportCutoff({
+          mode: finalReportCutoff,
+          baseDir: runStore.directory || directory,
+          roots,
+          store: runStore,
+          config,
+          now: rest.now || Date.now,
+        });
+      }
       for (const rootRun of roots) {
         if (isTerminal(rootRun.status)) {
           const held = controllers.get(rootRun.runId); held?.lock?.release(); controllers.delete(rootRun.runId);
           await pruneSlots(rootRun);
+          await ensureFinalReport(rootRun);
           continue;
         }
         await adopt(rootRun);
@@ -274,6 +1157,11 @@ export function startDagControllers({ config, store, directory = path.join(confi
           if (snap?.progress?.length) {
             try { await notifyProgress(rootRun, snap); }
             catch (error) { log(`[dag-progress] 唤醒投递失败 ${rootRun.runId}：${msg(error)}`); }
+          }
+          let latestRoot = null;
+          try { latestRoot = runStore.getRun(rootRun.runId); } catch { latestRoot = null; }
+          if (latestRoot && isTerminal(latestRoot.status)) {
+            await ensureFinalReport(latestRoot, { liveTransition: true });
           }
         } catch (error) { log(`[dag] tick 失败 ${rootRun.runId}：${msg(error)}`); }
       }

@@ -6,7 +6,7 @@
 // - OAuth client token 缓存，到期前提前刷新，被拒（过期）时刷新后重试一次；
 // - 凭据（clientId/secret）、推送 token、access token 不进日志。
 import { createHash } from 'node:crypto';
-import { clean, cleanMultiline, splitGraphemes, toWellFormedText, truncateGraphemes } from '../mobile/src/features/notifications/index.mjs';
+import { clean, cleanMultiline, sessionKindBadge, splitGraphemes, toWellFormedText, truncateGraphemes } from '../mobile/src/features/notifications/index.mjs';
 
 // 点击拉起的 App：与 mobile/app/capacitor.config.json 的 appId、MainActivity 包名一致（测试锁定）。
 export const APP_PACKAGE = 'cool.autoloop.console';
@@ -85,9 +85,9 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     return inflight;
   }
 
-  // 来源显示名按设备名称、服务端名称、公网域名、设备访问域名依次回退。
+  // 主机配置的正式名称优先于旧版设备缓存。
   function sourceName(origin, deviceName) {
-    const configured = fitUtf8Bytes(clean(deviceName || consoleName || publicHost), 120);
+    const configured = fitUtf8Bytes(clean(consoleName || deviceName || publicHost), 120);
     if (configured) return configured;
     try {
       const url = new URL(origin);
@@ -148,7 +148,10 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     const title = titles[descriptor.kind] || fitUtf8Bytes(truncateGraphemes(clean(descriptor.title), 60, '…'), 120, '…') || '有新通知';
     const consoleLabel = resolvedConsoleName || '控制台';
     const project = fitUtf8Bytes(truncateGraphemes(clean(descriptor.project), 60, '…'), 120, '…') || '未识别';
-    const prefix = `【${consoleLabel}】【${project}】`;
+    const kindBadge = descriptor.kind === 'session-reply'
+      ? sessionKindBadge(descriptor.sessionType ?? descriptor.sessionKind ?? descriptor.click?.sessionType)
+      : '';
+    const prefix = `【${consoleLabel}】【${project}】${kindBadge}`;
 
     const fallbackHeading = truncateGraphemes(clean(descriptor.sessionTitle || descriptor.summary || ''), 120, '…');
     const fallbackSingleExtra = truncateGraphemes(clean(descriptor.pushDetail || descriptor.detail || ''), 200, '…');

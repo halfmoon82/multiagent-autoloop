@@ -123,6 +123,9 @@ function mountShellUi() {
     offlineBannerText: $('offline-banner-text'),
     btnRetryTab: $('btn-retry-tab'),
     stage: $('shell-stage'),
+    viewLocked: $('view-locked'),
+    unlock: $('unlock-app'),
+    unlockStatus: $('unlock-status'),
     viewFirst: $('view-bind-first'),
     firstLogo: $('first-bind-logo'),
     firstForm: $('first-bind-form'),
@@ -357,7 +360,7 @@ function mountShellUi() {
     els.chkLaunchLogin.checked = Boolean(state.settings?.launchAtLogin);
 
     const hasBindings = (state.consoles || []).length > 0;
-    els.btnGoBind.hidden = !hasBindings;
+    els.btnGoBind.hidden = !hasBindings || state.uiMode === 'locked';
     renderTabs(state);
 
     els.notifyBanner.hidden = state.notificationPermission !== 'denied';
@@ -370,11 +373,24 @@ function mountShellUi() {
     }
 
     els.viewFirst.hidden = state.uiMode !== 'bind-first';
+    els.viewLocked.hidden = state.uiMode !== 'locked';
     els.viewMulti.hidden = state.uiMode !== 'manage';
     els.stage.hidden = state.uiMode === 'tabs';
     if (state.uiMode === 'manage') renderConsoleList(state);
     if (state.uiMode === 'tabs') stopCameraScan();
   }
+
+  els.unlock.addEventListener('click', async () => {
+    els.unlock.disabled = true;
+    els.unlockStatus.textContent = '';
+    try {
+      if (!(await api.unlock()).ok) els.unlockStatus.textContent = '系统验证未通过，请重试。';
+    } catch {
+      els.unlockStatus.textContent = '无法打开系统验证，请重试。';
+    } finally {
+      els.unlock.disabled = false;
+    }
+  });
 
   function wireBindForm({ form, deviceInput, codeInput, originInput, nameInput, pickBtn, scanBtn, submitBtn, scanBox, scanVideo, scanStatus, scanCancel, statusEl }) {
     const doSubmit = async () => {
