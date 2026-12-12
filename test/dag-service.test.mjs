@@ -242,3 +242,80 @@ test('#909 listSlim 精简默认列表载荷 ≥70%，同时保持网页、手�
   assert.equal(c1, c2, '并发 readSnapshot 跨越分片让步仍共享同一快照视图实例');
   assert.equal(c2, c3);
 });
+
+test('#935 同步建链失败不误发后台唤醒，仅 HTTP 202 后台异步 createNow 失败（stage==="failed"）才幂等投递一次 scheduling.message', async t => {
+  const base = makeFixtureDir(t, 'dag-202-fail-unit');
+  const project = path.join(base, 'repo');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  mkdirSync(path.join(project, 'docs', 'dag-plans'), { recursive: true });
+  const planId = '2026-12-12-unit-plan';
+  writeFileSync(path.join(project, 'docs', 'dag-plans', `${planId}.json`), JSON.stringify({
+    plan_id: planId,
+    title: '单元测试计划',
+    status: 'confirmed',
+    nodes: [{
+      id: 'only-node',
+      title: '单节点',
+      depends_on: [],
+      contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/x.mjs'] },
+    }],
+  }));
+  const sessionId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  mkdirSync(path.join(base, 'console-sessions'), { recursive: true });
+  writeFileSync(path.join(base, 'console-sessions', `${sessionId}.json`), JSON.stringify({
+    id: sessionId, kind: 'scheduling', project, endStatus: 'active',
+    createdAt: '2026-12-12T00:00:00Z', updatedAt: '2026-12-12T00:01:00Z', messages: [],
+  }));
+  writeFileSync(path.join(base, 'console-sessions', `${sessionId}.hub.json`), JSON.stringify({
+    sessionId, subject: `scheduling:${sessionId}`, turn: 1, lastEventId: 100,
+  }));
+
+  const { createDagBounded } = await import('../src/dag-service.mjs');
+  const { loadNativePlan } = await import('../src/dag-plan.mjs');
+  const { createPlanDigest } = await import('../src/vibe-plan.mjs');
+  const loaded = loadNativePlan({ projectRoot: project, planId });
+  const planDigest = createPlanDigest({ ...loaded, authorizationSnapshot: null });
+
+  const wakes = [];
+  const store = createRunStore({ directory: path.join(base, 'dag-runs') });
+  const dagService = createDagService({
+    root: base,
+    store,
+    postSchedulingEvent: async event => { wakes.push(event); return { event: 1 }; },
+  });
+
+  // 同步摘要错误（未进入 202）：直接抛给调用方，不发后台唤醒
+  await assert.rejects(
+    () => createDagBounded({ root: base, dagService, dagCreateWaitMs: 50 }, { planId, planDigest: 'bad', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS] }, project),
+    /PLAN_DIGEST_MISMATCH/,
+  );
+  assert.equal(wakes.length, 0);
+
+  // 进入 202 后台路径后 createRun 失败落 stage='failed'：必须触发一次幂等唤醒
+  const delayedStore = {
+    ...store,
+    directory: store.directory,
+    listRuns: () => store.listRuns(),
+    createRun: () => { throw new Error('store write failed after 202'); },
+  };
+  const asyncService = createDagService({
+    root: base,
+    store: delayedStore,
+    postSchedulingEvent: async event => { wakes.push(event); return { event: 2 }; },
+  });
+  const res202 = await createDagBounded(
+    { root: base, dagService: asyncService, dagCreateWaitMs: 0 },
+    { planId, planDigest, confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS] },
+    project,
+  );
+  assert.equal(res202.status, 202);
+  const deadline = Date.now() + 2000;
+  while (asyncService.creationOf(project)?.stage !== 'failed' || wakes.length < 1) {
+    if (Date.now() > deadline) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(asyncService.creationOf(project)?.stage, 'failed');
+  assert.equal(wakes.length, 1);
+  assert.equal(wakes[0].type, 'scheduling.message');
+  assert.equal(wakes[0].subject, `scheduling:${sessionId}`);
+});

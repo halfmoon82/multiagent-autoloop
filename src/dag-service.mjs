@@ -1,6 +1,9 @@
 // 控制台 DAG 服务：创建/列表/详情/取消/slot-release。服务端生成授权快照；证据缺失 fail closed。
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { loadConsoleConfig } from './config.mjs';
+import { postSchedulingEvent as defaultPostSchedulingEvent } from './hub.mjs';
 import { ALLOWED_ACTIONS, DENIED_ACTIONS, HIGH_RISK_ACTIONS, HIGH_RISK_ACTION_INFO, MAX_SLOTS, ROOT_NODE, DagRunError, createRunStore, isTerminal, belongsToRoot, rootIdentity, snapshotIntact, grantDiagnostic } from './dag-run.mjs';
 import { createIncrementalDirCache } from './hub-state-cache.mjs';
 import { reviveNode, declaredArtifacts } from './dag-controller.mjs';
@@ -27,6 +30,68 @@ export class DagServiceError extends Error {
 }
 const CODE_STATUS = { CONFLICT: 409, RELEASE_DENIED: 409, CORRUPT_STATE: 500 };
 const CREATION_RESULT_TTL_MS = 10 * 60 * 1000;
+const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const redactCreationError = value => String(value ?? '')
+  .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1***@')
+  .replace(/\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{16,})\b/g, '***')
+  .slice(0, 600);
+
+function resolveActiveSchedulingSessionId({ project, root, schedulingSessions, preferredSessionId = null } = {}) {
+  if (!project) return null;
+  const canon = value => { try { return realpathSync.native(String(value)); } catch { return path.resolve(String(value)); } };
+  const target = canon(project);
+  const sameProj = candidate => Boolean(candidate) && (candidate === project || canon(candidate) === target);
+  const candidates = new Map();
+
+  if (schedulingSessions?.sessions instanceof Map) {
+    for (const rec of schedulingSessions.sessions.values()) {
+      if (!rec || (rec.kind || 'scheduling') !== 'scheduling') continue;
+      if (rec.closed || ['closing', 'closed'].includes(rec.status)) continue;
+      if (!sameProj(rec.project)) continue;
+      candidates.set(rec.id, { id: rec.id, updatedAt: String(rec.updatedAt || rec.createdAt || ''), hasHub: Boolean(rec.hub) });
+    }
+  } else if (typeof schedulingSessions?.list === 'function') {
+    try {
+      const listed = schedulingSessions.list();
+      if (Array.isArray(listed)) {
+        for (const rec of listed) {
+          if (!rec || (rec.kind || 'scheduling') !== 'scheduling') continue;
+          if (['closing', 'closed'].includes(rec.status)) continue;
+          if (!sameProj(rec.project)) continue;
+          candidates.set(rec.id, { id: rec.id, updatedAt: String(rec.updatedAt || rec.createdAt || ''), hasHub: Boolean(rec.hubSubject) });
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  if (root) {
+    const dir = path.join(root, 'console-sessions');
+    let files = [];
+    try { files = readdirSync(dir); } catch { files = []; }
+    for (const name of files) {
+      if (!name.endsWith('.json')) continue;
+      const id = name.slice(0, -5);
+      if (!SESSION_UUID_RE.test(id) || candidates.has(id)) continue;
+      try {
+        const rec = JSON.parse(readFileSync(path.join(dir, name), 'utf8'));
+        if (!rec || (rec.kind || 'scheduling') !== 'scheduling' || rec.endStatus !== 'active') continue;
+        if (!sameProj(rec.project)) continue;
+        let hasHub = false;
+        const hubFile = path.join(dir, `${id}.hub.json`);
+        if (existsSync(hubFile)) {
+          const hub = JSON.parse(readFileSync(hubFile, 'utf8'));
+          if (hub?.closed === true) continue;
+          hasHub = Number.isSafeInteger(hub?.lastEventId) && hub.lastEventId > 0;
+        }
+        candidates.set(id, { id, updatedAt: String(rec.updatedAt || rec.createdAt || ''), hasHub });
+      } catch { /* skip unreadable archive */ }
+    }
+  }
+
+  if (preferredSessionId && candidates.has(preferredSessionId)) return preferredSessionId;
+  const sorted = [...candidates.values()].sort((a, b) => (Number(b.hasHub) - Number(a.hasHub)) || b.updatedAt.localeCompare(a.updatedAt));
+  return sorted[0]?.id || null;
+}
 // POST /api/dag-runs 同步等待上限：小计划照旧 201 直接返回；超过就 202，创建在后台继续（sched-action 客户端超时 90s）。
 const DAG_CREATE_WAIT_MS = 20_000;
 const PENDING = Symbol('pending');
@@ -207,6 +272,7 @@ async function raceDagCreation(creating, dagService, project, waitMs, extra = {}
     const result = await Promise.race([creating, pending]);
     if (result !== PENDING) return { status: extra.reused ? 200 : 201, reused: Boolean(extra.reused), creating: false, body: result };
   } finally { clearTimeout(timer); }
+  dagService.markBackgroundCreation?.(project, extra.wakeContext || null);
   creating.catch(() => {}); // 后台失败写进 creations，不在这里冒成未处理拒绝
   const creation = dagService.creationOf?.(project) || null;
   return {
@@ -246,7 +312,15 @@ export async function createDagBounded(config, body, project) {
   }
   const creating = config.dagService.create(body, project);
   const waitMs = Number.isFinite(config.dagCreateWaitMs) ? config.dagCreateWaitMs : DAG_CREATE_WAIT_MS;
-  const out = await raceDagCreation(creating, config.dagService, project, waitMs);
+  const out = await raceDagCreation(creating, config.dagService, project, waitMs, {
+    wakeContext: {
+      config,
+      root: config.root || null,
+      schedulingSessions: config.schedulingSessions || null,
+      postSchedulingEvent: config.postSchedulingEvent || null,
+      preferredSessionId: body?.authorizationBasis?.sessionId || null,
+    },
+  });
   return { status: out.status, body: out.body };
 }
 
@@ -471,6 +545,13 @@ export async function createDagFromPassphrase(config = {}, {
   const raced = await raceDagCreation(creating, dagService, createProjectKey, waitMs, {
     reused: inflightActive,
     authorizationBasis,
+    wakeContext: {
+      config,
+      root: config.root || null,
+      schedulingSessions: config.schedulingSessions || null,
+      postSchedulingEvent: config.postSchedulingEvent || null,
+      preferredSessionId: sessionId || null,
+    },
   });
   return { ...raced, planId: loaded.planId, planDigest: actualDigest, authorizationBasis };
 }
@@ -884,7 +965,8 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
   log = console.error, writeAudit = (dir, name, content) => writeFileSync(path.join(dir, name), content),
   smokeApprovedDesign = defaultSmokeApprovedDesign, verifyDesign = defaultVerifyDesign,
   resolveDesignCommit = async project => String(await defaultGit(project, ['rev-parse', 'HEAD'])).trim(),
-  createDepsCache = () => createVerifierDepsCache() } = {}) {
+  createDepsCache = () => createVerifierDepsCache(),
+  postSchedulingEvent = null, schedulingSessions = null, hubConfig = null } = {}) {
   // 存储惰性创建：控制台启动不碰磁盘，root 不可写时只有 DAG 接口报错，不影响其它功能。
   let lazy = injected || null;
   const initialReadRuns = injected && typeof injected.readRuns === 'function' ? injected.readRuns : null;
@@ -919,6 +1001,73 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     return run;
   };
   const creations = creationsTableFor(injected, storeDirectory, root); // project → 创建任务（见 create）
+  const sentCreationWakes = new Set();
+
+  async function notifyBackgroundCreationFailed(job) {
+    if (!job || job.stage !== 'failed' || !job.background202 || job.wakeNotified) return;
+    job.wakeNotified = true;
+    try {
+      const contexts = Array.isArray(job.wakeContexts) ? job.wakeContexts : [];
+      const ctxRoot = contexts.map(c => c?.root).find(Boolean) || root || null;
+      const ctxSessions = contexts.map(c => c?.schedulingSessions).find(Boolean) || schedulingSessions || null;
+      const ctxPost = contexts.map(c => c?.postSchedulingEvent).find(fn => typeof fn === 'function') || postSchedulingEvent || null;
+      const ctxConfig = contexts.map(c => c?.config).find(Boolean) || hubConfig || null;
+      const preferred = contexts.map(c => c?.preferredSessionId).find(Boolean) || job.preferredSessionId || null;
+
+      const sessionId = resolveActiveSchedulingSessionId({
+        project: job.project,
+        root: ctxRoot,
+        schedulingSessions: ctxSessions,
+        preferredSessionId: preferred,
+      });
+      if (!sessionId) return;
+
+      const canonProj = (() => { try { return realpathSync.native(String(job.project)); } catch { return path.resolve(String(job.project)); } })();
+      const digest = createHash('sha1').update(JSON.stringify([
+        sessionId, canonProj, job.planId, job.planDigest || '', job.startedAt || '',
+      ])).digest('hex').slice(0, 12);
+      const eventId = `console:dag-create-failed:${seg(job.planId)}:${digest}`;
+      if (sentCreationWakes.has(eventId)) return;
+
+      const redacted = redactCreationError(job.error);
+      const text = [
+        `DAG 后台异步建链失败（HTTP 202 创建未通过）：计划 ${job.planId}（摘要 ${job.planDigest || '未知'}）在后台预检/镜像创建阶段进入 failed。`,
+        `失败原因：${redacted || '未知错误'}`,
+        '请按调度契约接手自愈：纯工程、规则接线、预检依赖或本地环境问题由调度侧直接修复或派 worker 修复后重新提交建链；仅当涉及产品决策、高风险授权或主人专有凭据时才向用户升级发卡。',
+      ].join('\n');
+      const event = {
+        id: eventId,
+        subject: `scheduling:${sessionId}`,
+        type: 'scheduling.message',
+        summary: `DAG 后台建链失败：${job.planId}`.slice(0, 80),
+        detail: JSON.stringify({
+          project: job.project,
+          planId: job.planId,
+          planDigest: job.planDigest || null,
+          stage: 'failed',
+          error: redacted,
+          text,
+        }),
+      };
+
+      if (typeof ctxPost === 'function') {
+        await ctxPost(event);
+      } else if (typeof ctxSessions?.hubScheduling?.hubClient?.postEvent === 'function') {
+        const cfg = ctxSessions.hubScheduling.hubConfig || ctxConfig || {};
+        await ctxSessions.hubScheduling.hubClient.postEvent(cfg, event);
+      } else {
+        let effectiveCfg = ctxConfig && ctxConfig.hubUrl && ctxConfig.sourceKey ? ctxConfig : null;
+        if (!effectiveCfg && ctxRoot) {
+          try { effectiveCfg = loadConsoleConfig(ctxRoot); } catch { effectiveCfg = null; }
+        }
+        if (!effectiveCfg?.hubUrl || !effectiveCfg?.sourceKey) return;
+        await defaultPostSchedulingEvent(effectiveCfg, event);
+      }
+      sentCreationWakes.add(eventId);
+    } catch (error) {
+      log(`[dag] 后台 202 建链失败唤醒投递失败（project=${job.project} planId=${job.planId}）：${error?.message || error}`);
+    }
+  }
   async function createNow({ body, project, loaded, job }) {
     const designNodes = loaded.nodes.filter(item => item.contract?.design != null).length;
     Object.assign(job, { stage: designNodes ? 'design-preflight' : 'mirror', total: designNodes });
@@ -1110,6 +1259,18 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     // 创建中的 DAG（含最近 10 分钟内结束的结果）：给 GET /api/dag-runs、界面与调度会话看「正在预检第几个节点 / 失败原因」。
     creations: () => [...creations.values()].filter(job => !job.finishedAt || now() - Date.parse(job.finishedAt) < CREATION_RESULT_TTL_MS).map(publicCreation),
     creationOf: project => { const job = creations.get(project); return job ? publicCreation(job) : null; },
+    markBackgroundCreation(project, wakeContext = null) {
+      const canon = value => { try { return realpathSync.native(String(value)); } catch { return path.resolve(String(value)); } };
+      const target = canon(project);
+      const job = creations.get(project) || [...creations.values()].find(item => item && (item.project === project || canon(item.project) === target));
+      if (!job) return;
+      job.background202 = true;
+      if (wakeContext) {
+        job.wakeContexts ||= [];
+        job.wakeContexts.push(wakeContext);
+      }
+      if (job.stage === 'failed') void notifyBackgroundCreationFailed(job);
+    },
     // 2026-12-03 事故：设计预检同步跑约 35 分钟，调用方超时后重试，每次重试都另起一整套预检（并发 npm ci 拖垮控制台），
     // 最后又都因「每项目一个活跃 DAG」被拒。现在：已有活跃 run 立即 409；同项目同计划的在途创建复用同一任务；
     // 同项目不同计划的在途创建 409。进度写进 creations，调用方不必干等。
@@ -1129,13 +1290,19 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
         if (inflight.planId === loaded.planId && inflight.planDigest === body.planDigest) return inflight.promise;
         throw new DagServiceError(`项目 ${project} 正在创建另一个 DAG（planId ${inflight.planId}，${progressText(inflight)}），等它结束再提交`, 409, { code: 'CREATE_IN_PROGRESS' });
       }
-      const job = { project, planId: loaded.planId, planDigest: body.planDigest, startedAt: new Date(now()).toISOString(), stage: 'starting', nodeId: null, done: 0, total: 0, finishedAt: null, runId: null, error: null };
+      const job = {
+        project, planId: loaded.planId, planDigest: body.planDigest, startedAt: new Date(now()).toISOString(),
+        stage: 'starting', nodeId: null, done: 0, total: 0, finishedAt: null, runId: null, error: null,
+        background202: false, wakeNotified: false, wakeContexts: [],
+        preferredSessionId: body?.authorizationBasis?.sessionId || null,
+      };
       creations.set(project, job);
       job.promise = createNow({ body, project, loaded, job }).then(run => {
         Object.assign(job, { stage: 'created', runId: run.runId, finishedAt: new Date(now()).toISOString() });
         return run;
       }, error => {
         Object.assign(job, { stage: 'failed', error: String(error?.message || error).slice(0, 1000), finishedAt: new Date(now()).toISOString() });
+        if (job.background202) void notifyBackgroundCreationFailed(job);
         throw error;
       });
       return job.promise;
