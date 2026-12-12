@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "designId": "nomoto-mac-client-dag4-20261212",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-12-mac-client-design.html",
+      "sha256": "74391df23cb5290772df88effdf4bbabefc001a0b8ff3b7c5210824724aa3a99"
+    },
+    {
+      "path": "docs/2026-12-12-mac-client-design.png",
+      "sha256": "ac564a234aecb25c9edd8a24201bc916c8dc1791faf74d8733687643a2ed45d1"
+    },
+    {
+      "path": "docs/design/2026-12-12-opt-chain-frozen-snapshot/verifiers/mac-client.verify.mjs",
+      "sha256": "d1fec4ef80aa5ba8041e8ea323ac8608270031db0f8fc69a409584491821fa7e"
+    },
+    {
+      "path": "docs/design/2026-12-12-opt-chain-frozen-snapshot/verifiers/mac-client-fallback.mjs",
+      "sha256": "30ce0a2a71e1cbed9ae180b0d30556f14754eaf9880bea921f7f87fb57905318"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-12-opt-chain-frozen-snapshot/verifiers/mac-client.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-12-opt-chain-frozen-snapshot/verifiers/mac-client-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "mac-download-panel",
+      "route": "Mac 桌面壳标签栏右侧下载图标与 Chrome 式下载列表",
+      "viewports": [
+        "1440x900",
+        "720x460"
+      ],
+      "states": [
+        "list-open",
+        "downloading",
+        "completed",
+        "failed",
+        "cancelled",
+        "file-deleted",
+        "empty"
+      ],
+      "interactions": [
+        "toggle-download-list",
+        "cancel-download",
+        "retry-download",
+        "reveal-in-finder",
+        "open-file",
+        "open-download-folder",
+        "clear-list"
+      ],
+      "referencePaths": [
+        "docs/2026-12-12-mac-client-design.html"
+      ]
+    },
+    {
+      "id": "mac-notify-permission",
+      "route": "Mac 客户端顶栏通知权限提示条与 macOS 菜单栏菜单",
+      "viewports": [
+        "1440x900",
+        "720x460"
+      ],
+      "states": [
+        "granted",
+        "denied",
+        "unknown",
+        "tray-menu-open"
+      ],
+      "interactions": [
+        "open-system-notification-settings",
+        "send-test-notification"
+      ],
+      "referencePaths": [
+        "docs/2026-12-12-mac-client-design.html"
+      ]
+    },
+    {
+      "id": "dag-node-fallback",
+      "route": "项目任务 / DAG 运行详情 / 节点详情（旧控制台兜底）",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "reported",
+        "partial",
+        "missing"
+      ],
+      "interactions": [
+        "select-node"
+      ],
+      "referencePaths": [
+        "docs/2026-12-12-mac-client-design.html"
+      ]
+    }
+  ]
+}

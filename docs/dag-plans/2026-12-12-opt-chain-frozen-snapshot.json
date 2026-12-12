@@ -10,7 +10,7 @@
     "issues": "docs/2026-12-12-opt-chain-frozen-snapshot-issues.md"
   },
   "optionalHighRiskActions": [],
-  "revision": 2,
+  "revision": 3,
   "epic_issue": 921,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/921",
   "nodes": [
@@ -58,8 +58,16 @@
           "desktop/src/main.mjs",
           "desktop/src/notifications.mjs",
           "desktop/test/desktop-notifications.test.mjs",
-          "desktop/test/dmg-build.test.mjs"
-        ]
+          "desktop/test/dmg-build.test.mjs",
+          "desktop/src/shell.html",
+          "desktop/src/shell.css",
+          "desktop/src/shell.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "mac-notify-permission"
+          ]
+        }
       },
       "issue": 927,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/927"
@@ -87,7 +95,12 @@
           "desktop/src/shell.css",
           "desktop/src/shell.mjs",
           "desktop/test/desktop-downloads.test.mjs"
-        ]
+        ],
+        "design": {
+          "surfaceIds": [
+            "mac-download-panel"
+          ]
+        }
       },
       "issue": 928,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/928"
@@ -114,7 +127,12 @@
           "package.json",
           "package-lock.json",
           "patches/@agentclientprotocol+claude-agent-acp.patch"
-        ]
+        ],
+        "design": {
+          "surfaceIds": [
+            "dag-node-fallback"
+          ]
+        }
       },
       "issue": 929,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/929"
@@ -144,5 +162,9 @@
       "issue": 930,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/930"
     }
-  ]
+  ],
+  "design": {
+    "manifestPath": "docs/design/2026-12-12-opt-chain-frozen-snapshot/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-12-opt-chain-frozen-snapshot/design-approval.json"
+  }
 }
