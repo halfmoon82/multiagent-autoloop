@@ -1,4 +1,4 @@
-# Spec：第 4 条 DAG 技术规格（Revision 6 · Epic #921）
+# Spec：第 4 条 DAG 技术规格（Revision 7 · Epic #921）
 
 ## 1. 优化编排冻结快照工作区（`opt-frozen-snapshot-workspace` · #924）
 
@@ -20,10 +20,15 @@
 
 ---
 
-## 3. 三端卡片回答反馈与角标一致性（`card-answer-feedback` · #936 / #931）
+## 3. 三端卡片回答反馈、角标一致性与 Mac/网页会话状态计时防卡死（`card-answer-feedback` · #936 / #931 #943）
 
-- 设计面：`card-answer-feedback`；修改 `public/{app.mjs,views.mjs,styles.css,index.html}`、`mobile/app/www/{app.mjs,styles.css}` 与 `src/server.mjs`。
-- 点击即显示「已提交，等会话接手」；请求确认或轮询读到 `decided` 未 `closed` 显示「已回答：<选项>」并立即从待作答角标计数扣减，会话接手结案后收起；失败回滚保留原因；重复提交明确返回「这张卡已经回答过了」；下次成功刷新或手动关闭清除顶部旧报错；卡片显示真实所属项目名。
+- 设计面：`card-answer-feedback`；修改 `public/{app.mjs,views.mjs,styles.css,index.html}`、`desktop/src/device-view.mjs`、`mobile/app/www/{app.mjs,styles.css}` 与 `src/server.mjs`。
+- **卡片即时反馈（#931）**：点击即显示「已提交，等会话接手」；请求确认或轮询读到 `decided` 未 `closed` 显示「已回答：<选项>」并立即从待作答角标计数扣减，会话接手结案后收起；失败回滚保留原因；重复提交明确返回「这张卡已经回答过了」；下次成功刷新或手动关闭清除顶部旧报错；卡片显示真实所属项目名。
+- **Mac DMG / 网页会话状态与「已运行 mm:ss」计时防卡死（#943）**：
+  1. **本地独立每秒跳字**：`public/app.mjs` 的 1 秒定时器对当前运行中（`turnStartedAt` 非空）会话直接本地调用 `syncComposerStatusLine(selected)` 按 `Date.now() - Date.parse(turnStartedAt)` 原地更新「已运行 mm:ss」，不再依赖网络轮询往返才能跳秒。
+  2. **活跃会话独立轻量轮询 + 响应体超时与挂死接管（对齐 App 端 `refreshActive` + `#619`）**：将会话活跃状态拉取（`GET /api/scheduling-sessions`）从全站 10 接口 `Promise.all` 单锁 `refresh()` 中解耦独立刷新；`public/app.mjs` 的 `api()` 为 `fetch` 与 `response.json()` 统一加客户端超时保护，并在轮询侧加 12 秒在途挂死强制接管闸（旧挂起请求迟到结果丢弃），防止慢 `/api/state` 或 `/api/project-usage` 锁死会话状态。
+  3. **左侧会话列表状态就地同步**：`#session-items` 因文本选区或输入框聚焦被 `stableReplace` 跳过整块替换时，对已存在的 `.session-item[data-session]` 原地同步状态文字与活跃指示。
+  4. **Mac 协议桥 JSON 防断流挂死**：`desktop/src/device-view.mjs` 转发 JSON 接口时在同一超时信号保护下读完响应体返回，避免半截流让渲染进程 `response.json()` 永久挂起。
 
 ---
 

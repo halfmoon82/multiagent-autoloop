@@ -36,8 +36,8 @@ function payload(project, node, directory) {
   return { worktree: project, designBaseline: loadDesignManifest({ projectRoot: project, manifestPath }), contract: node.contract.design, evidenceDir: path.join(project, directory) };
 }
 
-test('未批准的真实设计仍拒绝加载；临时假批准可加载 revision 6 并完整唯一覆盖', t => {
-  assert.equal(plan.revision, 6);
+test('未批准的真实设计仍拒绝加载；临时假批准可加载 revision 7 并完整唯一覆盖', t => {
+  assert.equal(plan.revision, 7);
   const unapproved = fixture(t, { approve: false });
   assert.equal(existsSync(path.join(unapproved, plan.design.approvalPath)), false);
   assert.throws(() => loadNativePlan({ projectRoot: unapproved, planId }), error => error.code === 'DESIGN_FILE_MISSING' && error.message.includes('批准'));

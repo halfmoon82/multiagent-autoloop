@@ -2,7 +2,7 @@
 
 - 总括：[#921](https://github.com/halfmoon82/multiagent-autoloop/issues/921)
 - 计划：[docs/dag-plans/2026-12-12-opt-chain-frozen-snapshot.json](dag-plans/2026-12-12-opt-chain-frozen-snapshot.json)
-- 当前修订：revision 6（8 个业务节点 + 1 个只读整合审阅节点；废除耗 Token 的调度轮询闹钟并恢复干净 4 面离线交互原型，待主人批准设计摘要）。
+- 当前修订：revision 7（8 个业务节点 + 1 个只读整合审阅节点；已并入 #943 Mac/网页会话状态与已运行计时防卡死，4 面离线交互原型保持不变，待主人批准设计摘要）。
 
 | 子 Issue | 节点 ID | 依赖 | 设计面 | 关键验收 |
 | --- | --- | --- | --- | --- |
@@ -10,7 +10,7 @@
 | [#927](https://github.com/halfmoon82/multiagent-autoloop/issues/927) | `mac-notify-and-badge` | 无 | `mac-notify-permission` | #904：原生权限探针与三态提示、带声音测试通知、投递记录、未作答待办角标与页面同口径且轮询失败不归零。 |
 | [#928](https://github.com/halfmoon82/multiagent-autoloop/issues/928) | `mac-download-panel` | `mac-notify-and-badge` | `mac-download-panel` | #905：Chrome 式下载图标与列表、进度/取消/重试、Finder 显示/打开、重名加序号与持久化。 |
 | [#929](https://github.com/halfmoon82/multiagent-autoloop/issues/929) | `dag-fallback-and-utf8-stream` | 无 | `dag-node-fallback` | #907 #926：旧控制台兜底显示已上报执行者与模型；ACP 分段流式回复无汉字乱码。 |
-| [#936](https://github.com/halfmoon82/multiagent-autoloop/issues/936) | `card-answer-feedback` | 无 | `card-answer-feedback` | #931：三端点击即显示已提交、确认后已回答并扣减未作答角标、失败回滚、重复提交明示、成功刷新/手动清旧报错、真实项目名。 |
+| [#936](https://github.com/halfmoon82/multiagent-autoloop/issues/936) | `card-answer-feedback` | 无 | `card-answer-feedback` | #931 #943：三端卡片即时反馈与已答扣减角标、旧报错清理、真实项目名；Mac/网页「已运行」本地秒跳、活跃会话独立轻刷与超时接管防卡死。 |
 | [#937](https://github.com/halfmoon82/multiagent-autoloop/issues/937) | `console-poll-performance` | `card-answer-feedback` | 无 | #909：预序列化缓存与并发 miss 合并、兼容有/无条件头客户端、默认列表减重 ≥70%、心跳延迟受控。 |
 | [#941](https://github.com/halfmoon82/multiagent-autoloop/issues/941) | `scheduling-turn-and-timer-stream` | `dag-fallback-and-utf8-stream`, `console-poll-performance`, `review-claim-and-ledger-proof` | 无 | #935：同会话连发消息按序排队入档不吞回复、被动事件唤醒回复进聊天流、剥离并禁止调度轮询 `timers`（0 空轮 Token）、补齐后台 202 建链失败 0 Token 自动唤醒。 |
 | [#942](https://github.com/halfmoon82/multiagent-autoloop/issues/942) | `review-claim-and-ledger-proof` | 无 | 无 | #938：审阅 run 终态即按真实 holder 释放占位、复审优先续接原审阅上下文、台账从 base 取信实跑回归测试免机械手写豁免。 |
