@@ -1,4 +1,4 @@
-// 只验证设计文档契约；不建立真实批准，不调用模型或真实控制台。
+// 验证第 4 条已批准四面设计基线、节点覆盖与交互校验器契约；不调用模型或真实控制台。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -36,13 +36,13 @@ function payload(project, node, directory) {
   return { worktree: project, designBaseline: loadDesignManifest({ projectRoot: project, manifestPath }), contract: node.contract.design, evidenceDir: path.join(project, directory) };
 }
 
-test('未批准的真实设计仍拒绝加载；临时假批准可加载 revision 7 并完整唯一覆盖', t => {
+test('真实仓库一次设计批准可直接加载 revision 7 并完整唯一覆盖；缺批准镜像仍拒绝加载', t => {
   assert.equal(plan.revision, 7);
   const unapproved = fixture(t, { approve: false });
   assert.equal(existsSync(path.join(unapproved, plan.design.approvalPath)), false);
   assert.throws(() => loadNativePlan({ projectRoot: unapproved, planId }), error => error.code === 'DESIGN_FILE_MISSING' && error.message.includes('批准'));
-  const project = fixture(t);
-  const loaded = loadNativePlan({ projectRoot: project, planId });
+  const loaded = loadNativePlan({ projectRoot: root, planId });
+  assert.equal(loaded.designBaseline.designDigest, '885506c1e7e8a26e8365e8664bfc0a9e1af792576699ad770458af90aca02aee');
   const coverage = assertDesignCoverage(loaded);
   assert.deepEqual(coverage.nodeIds, ['mac-notify-and-badge', 'mac-download-panel', 'dag-fallback-and-utf8-stream', 'card-answer-feedback']);
   assert.ok(coverage.covered > 30);

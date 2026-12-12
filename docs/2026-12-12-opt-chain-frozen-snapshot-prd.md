@@ -1,6 +1,6 @@
 # PRD：优化编排冻结快照、Mac 客户端体验、三端卡片与会话状态实时刷新、轮询降载、去轮询闹钟与审阅自动举证（第 4 条 DAG · Revision 7）
 
-- 状态：已确认（2026-12-12，卡 338 确认冻结快照方向；会话 076ea445 第 22 轮确认并入 Mac 客户端；决策卡 `dag4-scope-boundary` 选定全部纳入第 4 条并确认放行；同日主人拍板废除耗 Token 轮询闹钟，并将 Mac DMG 会话状态与底部「已运行」计时卡住问题 #943 一并纳入本计划）
+- 状态：已确认（2026-12-12，卡 338 确认冻结快照方向；会话 076ea445 第 22 轮确认并入 Mac 客户端；决策卡 `dag4-scope-boundary` 选定全部纳入第 4 条并确认放行；同日主人拍板废除耗 Token 轮询闹钟、将 Mac DMG 会话状态与底部「已运行」计时卡住问题 #943 并入本计划，并回复「确认设计稿」批准 4 面离线交互设计基线 `885506c1…`）
 - 总括 Issue：[#921](https://github.com/halfmoon82/multiagent-autoloop/issues/921)
 - 节点 Issues：[#924](https://github.com/halfmoon82/multiagent-autoloop/issues/924)、[#927](https://github.com/halfmoon82/multiagent-autoloop/issues/927)、[#928](https://github.com/halfmoon82/multiagent-autoloop/issues/928)、[#929](https://github.com/halfmoon82/multiagent-autoloop/issues/929)、[#936](https://github.com/halfmoon82/multiagent-autoloop/issues/936)、[#937](https://github.com/halfmoon82/multiagent-autoloop/issues/937)、[#941](https://github.com/halfmoon82/multiagent-autoloop/issues/941)、[#942](https://github.com/halfmoon82/multiagent-autoloop/issues/942)、[#930](https://github.com/halfmoon82/multiagent-autoloop/issues/930)
 - 计划：`docs/dag-plans/2026-12-12-opt-chain-frozen-snapshot.json`（revision 7）

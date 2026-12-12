@@ -2,7 +2,7 @@
 
 - 总括：[#921](https://github.com/halfmoon82/multiagent-autoloop/issues/921)
 - 计划：[docs/dag-plans/2026-12-12-opt-chain-frozen-snapshot.json](dag-plans/2026-12-12-opt-chain-frozen-snapshot.json)
-- 当前修订：revision 7（8 个业务节点 + 1 个只读整合审阅节点；已并入 #943 Mac/网页会话状态与已运行计时防卡死，4 面离线交互原型保持不变，待主人批准设计摘要）。
+- 当前修订：revision 7（8 个业务节点 + 1 个只读整合审阅节点；已并入 #943 Mac/网页会话状态与已运行计时防卡死；4 面离线交互设计基线已获主人「确认设计稿」批准并落盘 `design-approval.json`，`designDigest: 885506c1e7e8a26e8365e8664bfc0a9e1af792576699ad770458af90aca02aee`）。
 
 | 子 Issue | 节点 ID | 依赖 | 设计面 | 关键验收 |
 | --- | --- | --- | --- | --- |

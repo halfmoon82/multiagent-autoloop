@@ -3,7 +3,7 @@
   "title": "优化编排冻结快照、Mac 客户端体验、三端卡片与会话计时实时刷新、控制台轮询降载、去轮询闹钟与审阅自动举证（#921 #904 #905 #907 #926 #931 #943 #909 #935 #938）",
   "status": "confirmed",
   "confirmed_on": "2026-12-12",
-  "decisionRef": "conversation:076ea445-c693-4f19-bccd-634331753e2e 卡 338 与第 22 轮；设计会话决策卡 dag4-scope-boundary 主人选定「全部纳入第 4 条一次做完」（2026-12-12T07:54:43.647Z）并放行；2026-12-12T09:58:13Z 主人拍板废除第二套耗 Token 调度轮询闹钟；2026-12-12T10:08:50Z 主人指示将 Mac DMG 会话状态与已运行计时卡住 bug（#943）一并放入当前修复计划，升至 revision 7（并入 #936，4 面设计原型与摘要保持不变）",
+  "decisionRef": "conversation:076ea445-c693-4f19-bccd-634331753e2e 卡 338 与第 22 轮；设计会话决策卡 dag4-scope-boundary 主人选定「全部纳入第 4 条一次做完」（2026-12-12T07:54:43.647Z）并放行；2026-12-12T09:58:13Z 主人拍板废除第二套耗 Token 调度轮询闹钟；2026-12-12T10:08:50Z 主人指示将 Mac DMG 会话状态与已运行计时卡住 bug（#943）一并放入当前修复计划（revision 7）；2026-12-12T10:52:54Z 主人回复「确认设计稿」批准 4 面离线交互设计基线（designDigest: 885506c1e7e8a26e8365e8664bfc0a9e1af792576699ad770458af90aca02aee）",
   "documents": {
     "prd": "docs/2026-12-12-opt-chain-frozen-snapshot-prd.md",
     "spec": "docs/2026-12-12-opt-chain-frozen-snapshot-spec.md",
@@ -288,8 +288,8 @@
       "integration_review": true,
       "read_only": true,
       "contract": {
-        "input": "第 4 条全部 8 个业务节点已合入 main，对照 PRD/Spec（revision 6）与已批准的 4 面设计基线。",
-        "output": "只读复审全部 8 个业务节点及跨节点衔接（快照树基线与断点续棒、已答卡片三端角标同口径、轮询预序列化缓存与客户端兼容、同会话消息保序 + 调度轮询 timers 剥离归零 + 后台 202 建链失败唤醒、审阅真实 holder 终态释放与台账受信任 base 自动跑测）；实跑 npm test、npm run test:browser、npm --prefix desktop test 全绿。",
+        "input": "第 4 条全部 8 个业务节点已合入 main，对照 PRD/Spec（revision 7）与已批准的 4 面设计基线。",
+        "output": "只读复审全部 8 个业务节点及跨节点衔接（快照树基线与断点续棒、已答卡片三端角标同口径、Mac/网页会话已运行本地秒跳与活跃会话独立轻刷防卡死、轮询预序列化缓存与客户端兼容、同会话消息保序 + 调度轮询 timers 剥离归零 + 后台 202 建链失败唤醒、审阅真实 holder 终态释放与台账受信任 base 自动跑测）；实跑 npm test、npm run test:browser、npm --prefix desktop test 全绿。",
         "error_behavior": "发现 P0–P2 阻断收口并在原 run 返工；不部署、不打 tag、不重启控制台。",
         "acceptance_example": "三套验收命令全绿，P0–P2 为 0。",
         "files": []
