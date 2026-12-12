@@ -12,6 +12,11 @@ import { fileURLToPath } from 'node:url';
 import { createBindingStore, partitionForConsole } from './binding-store.mjs';
 import { createDeviceView, DEVICE_VIEW } from './device-view.mjs';
 import {
+  buildDownloadCompletedNotification,
+  createDownloadManager,
+  isRetryableConsoleDownloadUrl,
+} from './downloads.mjs';
+import {
   DEFAULT_NOTIFICATION_SOUND,
   MAX_DELIVERY_LOG_ENTRIES,
   buildStartupPendingSummaryDescriptor,
@@ -346,6 +351,8 @@ export function createTabManager({
   onChange = () => {},
   onRevoked = null,
   getTopOffset = null,
+  isOverlayOpen = null,
+  onWillDownload = null,
   getNotificationPermission = null,
   canAccess = () => true,
 } = {}) {
@@ -381,7 +388,8 @@ export function createTabManager({
   }
 
   function syncVisibilityAndBounds() {
-    const showViews = bindingStore.hasAnyBinding() && !manageVisible && Boolean(activeConsoleId);
+    const overlayOpen = typeof isOverlayOpen === 'function' && Boolean(isOverlayOpen());
+    const showViews = bindingStore.hasAnyBinding() && !manageVisible && !overlayOpen && Boolean(activeConsoleId);
     const bounds = computeViewBounds();
     for (const [id, tab] of tabs.entries()) {
       const visible = showViews && id === activeConsoleId;
@@ -396,6 +404,17 @@ export function createTabManager({
     const sess = electron.session.fromPartition(partition);
     wiredPartitions.add(partition);
     sess.protocol?.handle('nomoto', createDeviceView({ bindingStore, consoleId: consoleInfo.id, canAccess }));
+    if (typeof onWillDownload === 'function') {
+      sess.on?.('will-download', (_event, item, webContents) => {
+        const latest = bindingStore.getConsole(consoleInfo.id);
+        onWillDownload({
+          item,
+          webContents,
+          consoleId: consoleInfo.id,
+          consoleName: latest?.name || consoleInfo.name || '本机控制台',
+        });
+      });
+    }
     return sess;
   }
 
@@ -892,7 +911,7 @@ export function createDesktopNotificationCenter({
     }
   }
 
-  function showNativeNotification(consoleInfo, descriptor, { allowWhenDenied = false } = {}) {
+  function showNativeNotification(consoleInfo, descriptor, { allowWhenDenied = false, onClick = null } = {}) {
     if (isQuitting) return false;
     if (consoleInfo && !bindingStore.isBound(consoleInfo.id)) return false;
     const sound = descriptor.sound || DEFAULT_NOTIFICATION_SOUND;
@@ -957,7 +976,19 @@ export function createDesktopNotificationCenter({
         permission: permissionState,
       });
     });
-    if (consoleInfo && descriptor.route) {
+    if (typeof onClick === 'function') {
+      notif.on?.('click', () => {
+        if (isQuitting) return;
+        const win = resolveWindow();
+        if (win && !win.isDestroyed?.()) {
+          if (win.isMinimized?.()) win.restore?.();
+          win.show?.();
+          win.focus?.();
+        }
+        electron.app?.focus?.({ steal: true });
+        onClick();
+      });
+    } else if (consoleInfo && descriptor.route) {
       notif.on?.('click', () => {
         if (isQuitting || !bindingStore.isBound(consoleInfo.id)) return;
         const win = resolveWindow();
@@ -988,6 +1019,13 @@ export function createDesktopNotificationCenter({
       sound: descriptor.sound,
       key: descriptor.key,
     };
+  }
+
+  function notifyDownloadCompleted(downloadRecord, { onClick = null } = {}) {
+    if (!downloadRecord) return false;
+    const consoleInfo = downloadRecord.consoleId ? bindingStore.getConsole(downloadRecord.consoleId) : null;
+    const descriptor = buildDownloadCompletedNotification(downloadRecord);
+    return showNativeNotification(consoleInfo, descriptor, { onClick });
   }
 
   async function unbindAndCleanup(consoleId) {
@@ -1114,6 +1152,7 @@ export function createDesktopNotificationCenter({
     stopAllForQuit,
     unbindAndCleanup,
     sendTestNotification,
+    notifyDownloadCompleted,
     getDeliveryLog: limit => deliveryLog.list(limit),
     getNotificationPermission: () => permissionState,
     getNotificationPermissionDetail: () => ({ ...permissionDetail }),
@@ -1668,6 +1707,7 @@ export function createDesktopApp({
   };
 
   let notifier;
+  let downloadManager;
   const tabManager = createTabManager({
     bindingStore,
     electron,
@@ -1676,6 +1716,7 @@ export function createDesktopApp({
     canAccess: () => unlocked && !quitting,
     onChange: pushStateToRenderer,
     onRevoked: async consoleId => {
+      downloadManager?.cancelDownloadsForConsole?.(consoleId);
       if (notifier) await notifier.unbindAndCleanup(consoleId);
     },
     getTopOffset: ({ activeTab }) => {
@@ -1684,12 +1725,49 @@ export function createDesktopApp({
       if (activeTab && activeTab.status === 'offline') y += BANNER_HEIGHT;
       return y;
     },
+    isOverlayOpen: () => Boolean(downloadManager?.isPanelOpen?.()),
+    onWillDownload: ({ item, consoleId, consoleName }) => {
+      downloadManager?.handleWillDownload(item, { consoleId, consoleName });
+    },
     getNotificationPermission: () => notifier?.getNotificationPermission?.() || 'unknown',
   });
 
   const resolvedLogDir = dataDir || (typeof electron.app?.getPath === 'function'
     ? path.join(electron.app.getPath('userData'), 'nomoto-desktop')
     : null);
+  downloadManager = createDownloadManager({
+    getDownloadsDir: () => (typeof electron.app?.getPath === 'function' ? electron.app.getPath('downloads') : null),
+    storePath: resolvedLogDir ? path.join(resolvedLogDir, 'downloads.json') : null,
+    shell: electron.shell,
+    onChange: () => {
+      tabManager.syncVisibilityAndBounds();
+      pushStateToRenderer();
+    },
+    onCompleted: record => {
+      notifier?.notifyDownloadCompleted?.(record, {
+        onClick: () => {
+          revealWindow();
+          downloadManager.setPanelOpen(true);
+        },
+      });
+    },
+    onRetry: async record => {
+      if (!unlocked || quitting) return { ok: false, error: '请先解锁 NoMoTo 后重试下载' };
+      if (!record?.consoleId || !bindingStore.isBound(record.consoleId)) {
+        return { ok: false, error: '来源控制台已解绑或授权失效，无法重试' };
+      }
+      if (!isRetryableConsoleDownloadUrl(record.url)) {
+        return { ok: false, error: '该下载链接不支持重试，请回到原页面重新发起下载' };
+      }
+      let tab = tabManager.getTab(record.consoleId);
+      if (!tab) tab = tabManager.openTab(record.consoleId);
+      if (typeof tab?.view?.webContents?.downloadURL !== 'function') {
+        return { ok: false, error: '当前控制台视图暂不支持重试下载' };
+      }
+      tab.view.webContents.downloadURL(record.url);
+      return { ok: true };
+    },
+  });
   notifier = createDesktopNotificationCenter({
     bindingStore,
     tabManager,
@@ -1726,8 +1804,9 @@ export function createDesktopApp({
       };
     });
     const totalUnread = consoles.reduce((sum, item) => sum + (item.unreadCount || 0), 0);
+    const uiMode = tabManager.getUiMode();
     return {
-      uiMode: tabManager.getUiMode(),
+      uiMode,
       activeConsoleId: tabManager.getActiveConsoleId(),
       tabs: openTabs,
       consoles,
@@ -1736,6 +1815,9 @@ export function createDesktopApp({
       windowState: getWindowLifecycleState(),
       settings: bindingStore.getSettings(),
       desktopUpdate: { ...desktopUpdate },
+      downloads: uiMode === 'locked'
+        ? { items: [], activeCount: 0, completedCount: 0, totalProgress: null, hasIndeterminate: false, panelOpen: false, downloadsDir: '' }
+        : downloadManager.getSnapshot(),
       icons: {
         app: icons.appIconDataUrl,
         tray: icons.trayIconDataUrl,
@@ -1968,6 +2050,7 @@ export function createDesktopApp({
     if (quitting) return;
     quitting = true;
     notifier.stopAllForQuit();
+    downloadManager.dispose();
     if (tray && !tray.destroyed) {
       try { tray.destroy?.(); } catch { /* ignore */ }
     }
@@ -2023,19 +2106,23 @@ export function createDesktopApp({
     });
     handleShell('desktop:unbind-console', async (_ev, consoleId) => {
       const res = await notifier.unbindAndCleanup(consoleId);
+      downloadManager.cancelDownloadsForConsole(consoleId);
       return { ok: true, ...res, state: getStateSnapshot() };
     });
     handleShell('desktop:rename-console', (_ev, payload = {}) => {
       const { consoleId, name } = payload || {};
       const updated = bindingStore.renameConsole(consoleId, name);
+      downloadManager.updateConsoleName(consoleId, updated.name);
       pushStateToRenderer();
       return { ok: true, console: updated, state: getStateSnapshot() };
     });
     handleShell('desktop:open-tab', (_ev, consoleId) => {
+      if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
       tabManager.openTab(consoleId);
       return { ok: true, state: getStateSnapshot() };
     });
     handleShell('desktop:switch-tab', (_ev, consoleId) => {
+      if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
       tabManager.switchTab(consoleId);
       return { ok: true, state: getStateSnapshot() };
     });
@@ -2048,8 +2135,38 @@ export function createDesktopApp({
       return { ok: Boolean(res.ok), result: res, state: getStateSnapshot() };
     });
     handleShell('desktop:show-manage-view', () => {
+      if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
       if (bindingStore.hasAnyBinding()) tabManager.showManageView();
       return { ok: true, state: getStateSnapshot() };
+    });
+    handleShell('desktop:get-downloads', () => {
+      downloadManager.refreshFileStates();
+      return downloadManager.getSnapshot();
+    });
+    handleShell('desktop:set-downloads-panel-open', (_ev, open) => {
+      const res = downloadManager.setPanelOpen(Boolean(open));
+      return { ...res, state: getStateSnapshot() };
+    });
+    handleShell('desktop:cancel-download', (_ev, id) => {
+      const res = downloadManager.cancelDownload(String(id || ''));
+      return { ...res, state: getStateSnapshot() };
+    });
+    handleShell('desktop:retry-download', async (_ev, id) => {
+      const res = await downloadManager.retryDownload(String(id || ''));
+      return { ...res, state: getStateSnapshot() };
+    });
+    handleShell('desktop:open-download', async (_ev, id) => {
+      const res = await downloadManager.openDownload(String(id || ''));
+      return { ...res, state: getStateSnapshot() };
+    });
+    handleShell('desktop:reveal-download', (_ev, id) => {
+      const res = downloadManager.revealDownload(String(id || ''));
+      return { ...res, state: getStateSnapshot() };
+    });
+    handleShell('desktop:open-downloads-folder', async () => downloadManager.openDownloadsFolder());
+    handleShell('desktop:clear-downloads', () => {
+      const res = downloadManager.clearCompleted();
+      return { ...res, state: getStateSnapshot() };
     });
     handleShell('desktop:pick-qr-image', async () => {
       if (!electron.dialog?.showOpenDialog) return { cancelled: true };
@@ -2126,6 +2243,7 @@ export function createDesktopApp({
         pendingPermissionRecheck = false;
         void notifier.refreshNotificationPermission({ recheckAfterSettings: true });
       }
+      downloadManager.refreshFileStates();
       pushStateToRenderer();
     });
     mainWindow.on('blur', () => pushStateToRenderer());
@@ -2167,6 +2285,7 @@ export function createDesktopApp({
     isQuitting: () => quitting,
     tabManager,
     notifier,
+    downloadManager,
     get mainWindow() { return mainWindow; },
     get tray() { return tray; },
   };

@@ -14,6 +14,13 @@
       <img id="tabbar-logo" alt="NoMoTo 官方图标">
     </span>
     <div id="tabs-list" class="tabs-list" role="tablist"></div>
+    <button id="btn-downloads" class="dl-entry" type="button" title="下载内容" aria-label="下载内容" aria-expanded="false" aria-controls="downloads-popup" data-active="false" data-indeterminate="false">
+      <svg class="dl-ring" viewBox="0 0 36 36" aria-hidden="true">
+        <circle class="dl-ring-bg" cx="18" cy="18" r="15" pathLength="100"></circle>
+        <circle id="dl-ring-fg" class="dl-ring-fg" cx="18" cy="18" r="15" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100"></circle>
+      </svg>
+      <span class="dl-arrow" aria-hidden="true">↓</span>
+    </button>
     <button id="btn-notify-perm" class="notify-perm-pill" type="button" data-permission="unknown" title="点击打开系统通知设置">无法确认通知权限</button>
     <button id="btn-go-bind" class="add-tab" type="button">＋ 添加 / 打开控制台</button>
   </header>
@@ -160,6 +167,23 @@
       </footer>
     </section>
   </main>
+
+  <div id="downloads-backdrop" class="dl-backdrop" hidden></div>
+  <aside id="downloads-popup" class="dl-popup" aria-label="下载内容" hidden>
+    <div class="dl-popup-head">
+      <div class="dl-popup-title">
+        <h3>下载内容</h3>
+        <span id="downloads-summary" class="subtle-inline"></span>
+      </div>
+      <button id="btn-downloads-close" class="dl-icon-close" type="button" title="关闭下载列表" aria-label="关闭下载列表">×</button>
+    </div>
+    <div id="downloads-feedback" class="dl-feedback" role="status" hidden></div>
+    <div id="downloads-list" class="dl-list"></div>
+    <div class="dl-popup-foot">
+      <button id="btn-open-download-folder" class="btn-sm" type="button">打开下载文件夹</button>
+      <button id="btn-clear-downloads" class="btn-sm" type="button">清除列表</button>
+    </div>
+  </aside>
 
   <script type="module" src="./shell.mjs"></script>
 </body>
