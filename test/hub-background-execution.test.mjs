@@ -89,7 +89,7 @@ test('background worker rejects an unresolved owner permission instead of waitin
   const manager = new SchedulingSessionManager({ cwd: root, hubScheduling: false, spawnFn: () => fake.child, backgroundWorker: true });
   t.after(() => manager.dispose());
   await assert.rejects(runBackgroundWorker({ access: 'edit', command, cwd: root, prompt: 'fixture' }, {
-    config: { root, rulesFile, projectRoots: [root] }, manager, pollMs: 1, timeoutMs: 300, emit: () => {},
+    config: { root, rulesFile, projectRoots: [root] }, manager, pollMs: 1, emit: () => {},
   }), /background.*permission/i);
   assert.deepEqual(fake.outcomes['perm-0'], { outcome: 'selected', optionId: 'deny' });
 });
