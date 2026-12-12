@@ -131,6 +131,14 @@ export function createShellController({
     showManageView: () => api.showManageView(),
     openNotificationSettings: () => api.openNotificationSettings(),
     sendTestNotification: () => api.sendTestNotification?.(),
+    getDownloads: () => api.getDownloads?.(),
+    setDownloadsPanelOpen: open => api.setDownloadsPanelOpen?.(Boolean(open)),
+    cancelDownload: id => api.cancelDownload?.(id),
+    retryDownload: id => api.retryDownload?.(id),
+    openDownload: id => api.openDownload?.(id),
+    revealDownload: id => api.revealDownload?.(id),
+    openDownloadsFolder: () => api.openDownloadsFolder?.(),
+    clearDownloads: () => api.clearDownloads?.(),
     checkDesktopUpdate: payload => api.checkDesktopUpdate(payload),
     downloadDesktopUpdate: payload => api.downloadDesktopUpdate(payload),
     revealDesktopUpdate: () => api.revealDesktopUpdate(),
@@ -150,6 +158,16 @@ function mountShellUi() {
     tabbar: $('tabbar'),
     tabbarLogo: $('tabbar-logo'),
     tabsList: $('tabs-list'),
+    btnDownloads: $('btn-downloads'),
+    dlRingFg: $('dl-ring-fg'),
+    downloadsBackdrop: $('downloads-backdrop'),
+    downloadsPopup: $('downloads-popup'),
+    downloadsSummary: $('downloads-summary'),
+    downloadsFeedback: $('downloads-feedback'),
+    downloadsList: $('downloads-list'),
+    btnDownloadsClose: $('btn-downloads-close'),
+    btnOpenDownloadFolder: $('btn-open-download-folder'),
+    btnClearDownloads: $('btn-clear-downloads'),
     btnNotifyPerm: $('btn-notify-perm'),
     btnGoBind: $('btn-go-bind'),
     notifyBanner: $('notify-perm-banner'),
@@ -211,10 +229,198 @@ function mountShellUi() {
 
   let currentState = null;
   let activeScanStop = null;
+  let downloadsFeedbackTimer = null;
+  let lastDownloadsStructureKey = '';
 
   function setStatus(el, text, isError = false) {
     el.textContent = text || '';
     el.classList.toggle('error', Boolean(isError));
+  }
+
+  function showDownloadsFeedback(text, isError = false) {
+    if (!els.downloadsFeedback) return;
+    if (downloadsFeedbackTimer) {
+      clearTimeout(downloadsFeedbackTimer);
+      downloadsFeedbackTimer = null;
+    }
+    if (!text) {
+      els.downloadsFeedback.hidden = true;
+      els.downloadsFeedback.textContent = '';
+      els.downloadsFeedback.classList.remove('error');
+      return;
+    }
+    els.downloadsFeedback.hidden = false;
+    els.downloadsFeedback.textContent = text;
+    els.downloadsFeedback.classList.toggle('error', Boolean(isError));
+    downloadsFeedbackTimer = setTimeout(() => {
+      downloadsFeedbackTimer = null;
+      if (els.downloadsFeedback) {
+        els.downloadsFeedback.hidden = true;
+        els.downloadsFeedback.textContent = '';
+      }
+    }, 4500);
+  }
+
+  function fileTypeLabel(filename) {
+    const name = String(filename || '').trim();
+    const dot = name.lastIndexOf('.');
+    if (dot > 0 && dot < name.length - 1) {
+      const ext = name.slice(dot + 1).toUpperCase();
+      if (/^[A-Z0-9]{1,5}$/.test(ext)) return ext;
+    }
+    return '文件';
+  }
+
+  function renderDownloads(state) {
+    const dl = state.downloads || { items: [], activeCount: 0, totalProgress: null, hasIndeterminate: false, panelOpen: false };
+    const items = Array.isArray(dl.items) ? dl.items : [];
+    const activeCount = Number(dl.activeCount) || 0;
+    const isActive = activeCount > 0;
+    const isOpen = Boolean(dl.panelOpen) && state.uiMode !== 'locked';
+
+    if (els.btnDownloads) {
+      els.btnDownloads.hidden = state.uiMode === 'locked';
+      els.btnDownloads.setAttribute('aria-expanded', String(isOpen));
+      els.btnDownloads.dataset.active = String(isActive);
+      els.btnDownloads.dataset.indeterminate = String(Boolean(dl.hasIndeterminate));
+      const pct = typeof dl.totalProgress === 'number' ? Math.round(Math.max(0, Math.min(1, dl.totalProgress)) * 100) : null;
+      if (els.dlRingFg) {
+        const dashOffset = !isActive ? 100 : (dl.hasIndeterminate || pct === null ? 72 : Math.max(0, 100 - Math.max(6, pct)));
+        els.dlRingFg.setAttribute('stroke-dashoffset', String(dashOffset));
+      }
+      const aria = !isActive
+        ? '下载内容'
+        : (pct !== null ? `下载内容，进行中 ${pct}%` : `下载内容，${activeCount} 项进行中`);
+      els.btnDownloads.setAttribute('aria-label', aria);
+      els.btnDownloads.title = aria;
+    }
+
+    if (els.downloadsBackdrop) els.downloadsBackdrop.hidden = !isOpen;
+    if (els.downloadsPopup) {
+      els.downloadsPopup.hidden = !isOpen;
+      els.downloadsPopup.dataset.state = isOpen ? 'list-open' : 'list-closed';
+    }
+    if (els.downloadsSummary) {
+      els.downloadsSummary.textContent = isActive ? `${activeCount} 项进行中` : (items.length ? `共 ${items.length} 项` : '');
+    }
+    if (els.btnClearDownloads) {
+      const clearable = items.some(item => item.status !== 'downloading');
+      els.btnClearDownloads.disabled = !clearable;
+    }
+    if (!els.downloadsList) return;
+    const structureKey = items.map(item => `${item.id}:${item.status}:${item.filename}:${item.consoleName}`).join('\n');
+    // 进行中高频进度刷新时就地更新进度条与状态文字，不重建 DOM 避免吞掉「取消」点击或重置滚动位置。
+    if (items.length > 0 && structureKey === lastDownloadsStructureKey && els.downloadsList.children.length === items.length) {
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        const row = els.downloadsList.children[i];
+        const statusEl = row?.querySelector?.('.dl-status');
+        if (statusEl) {
+          statusEl.textContent = item.statusText || (item.status === 'file-deleted' ? '文件已删除 · 原文件已移走或删除' : '');
+        }
+        if (item.status === 'downloading') {
+          const progress = row?.querySelector?.('progress.dl-progress');
+          if (progress) {
+            if (typeof item.progress === 'number') {
+              progress.value = Math.round(Math.max(0, Math.min(1, item.progress)) * 100);
+            } else {
+              progress.removeAttribute('value');
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    lastDownloadsStructureKey = structureKey;
+    els.downloadsList.textContent = '';
+
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'dl-empty';
+      empty.dataset.state = 'empty';
+      empty.textContent = '还没有下载内容';
+      els.downloadsList.appendChild(empty);
+      return;
+    }
+
+    for (const item of items) {
+      const row = document.createElement('article');
+      row.className = 'dl-row';
+      row.dataset.fileId = item.id;
+      row.dataset.state = item.status;
+
+      const icon = document.createElement('span');
+      icon.className = 'dl-file-icon';
+      icon.textContent = fileTypeLabel(item.filename);
+      row.appendChild(icon);
+
+      const copy = document.createElement('div');
+      copy.className = 'dl-file-copy';
+
+      const nameEl = document.createElement('div');
+      nameEl.className = 'dl-filename';
+      nameEl.textContent = item.filename || 'download';
+      copy.appendChild(nameEl);
+
+      const sourceEl = document.createElement('div');
+      sourceEl.className = 'dl-source';
+      sourceEl.textContent = `来源：${item.consoleName || '本机控制台'}`;
+      copy.appendChild(sourceEl);
+
+      if (item.status === 'downloading') {
+        const progress = document.createElement('progress');
+        progress.className = 'dl-progress';
+        progress.max = 100;
+        if (typeof item.progress === 'number') {
+          progress.value = Math.round(Math.max(0, Math.min(1, item.progress)) * 100);
+        }
+        copy.appendChild(progress);
+      }
+
+      const statusEl = document.createElement('div');
+      statusEl.className = `dl-status${item.status === 'failed' ? ' failed' : ''}`;
+      statusEl.textContent = item.statusText || (item.status === 'file-deleted' ? '文件已删除 · 原文件已移走或删除' : '');
+      copy.appendChild(statusEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'dl-actions';
+      const addAction = (label, onClick, { disabled = false } = {}) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn-sm';
+        btn.textContent = label;
+        btn.disabled = Boolean(disabled);
+        btn.addEventListener('click', onClick);
+        actions.appendChild(btn);
+      };
+
+      if (item.status === 'downloading') {
+        addAction('取消', async () => {
+          const res = await controller.cancelDownload(item.id);
+          if (res && res.ok === false) showDownloadsFeedback(res.error || '取消下载失败', true);
+        });
+      } else if (item.status === 'failed' || item.status === 'cancelled') {
+        addAction('重试', async () => {
+          const res = await controller.retryDownload(item.id);
+          if (res && res.ok === false) showDownloadsFeedback(res.error || '重试下载失败', true);
+        });
+      } else if (item.status === 'completed' || item.status === 'file-deleted') {
+        const deleted = item.status === 'file-deleted';
+        addAction('打开', async () => {
+          const res = await controller.openDownload(item.id);
+          if (res && res.ok === false) showDownloadsFeedback(res.message || res.error || '无法打开文件', true);
+        }, { disabled: deleted });
+        addAction('在 Finder 中显示', async () => {
+          const res = await controller.revealDownload(item.id);
+          if (res && res.ok === false) showDownloadsFeedback(res.message || res.error || '无法在 Finder 中显示', true);
+        }, { disabled: deleted });
+      }
+
+      copy.appendChild(actions);
+      row.appendChild(copy);
+      els.downloadsList.appendChild(row);
+    }
   }
 
   function stopCameraScan() {
@@ -477,6 +683,7 @@ function mountShellUi() {
     const hasBindings = (state.consoles || []).length > 0;
     els.btnGoBind.hidden = !hasBindings || state.uiMode === 'locked';
     renderTabs(state);
+    renderDownloads(state);
 
     const permView = formatShellPermissionState(state.notificationPermission, state.uiMode);
     if (els.btnNotifyPerm) {
@@ -641,6 +848,33 @@ function mountShellUi() {
   });
 
   els.btnGoBind.addEventListener('click', () => { void controller.showManageView(); });
+  els.btnDownloads?.addEventListener('click', () => {
+    const nextOpen = !Boolean(currentState?.downloads?.panelOpen);
+    showDownloadsFeedback('');
+    void controller.setDownloadsPanelOpen(nextOpen);
+  });
+  els.btnDownloadsClose?.addEventListener('click', () => {
+    showDownloadsFeedback('');
+    void controller.setDownloadsPanelOpen(false);
+  });
+  els.downloadsBackdrop?.addEventListener('click', () => {
+    showDownloadsFeedback('');
+    void controller.setDownloadsPanelOpen(false);
+  });
+  els.btnOpenDownloadFolder?.addEventListener('click', async () => {
+    const res = await controller.openDownloadsFolder();
+    if (res && res.ok === false) showDownloadsFeedback(res.error || '无法打开下载文件夹', true);
+  });
+  els.btnClearDownloads?.addEventListener('click', () => {
+    showDownloadsFeedback('');
+    void controller.clearDownloads();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && currentState?.downloads?.panelOpen) {
+      showDownloadsFeedback('');
+      void controller.setDownloadsPanelOpen(false);
+    }
+  });
   els.btnNotifyPerm?.addEventListener('click', () => { void controller.openNotificationSettings(); });
   els.btnOpenNotifySettings.addEventListener('click', () => { void controller.openNotificationSettings(); });
   els.btnRetryTab.addEventListener('click', () => {
