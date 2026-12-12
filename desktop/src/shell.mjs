@@ -365,6 +365,7 @@ function mountShellUi() {
     }
     const isNew = upd.status === 'update-available';
     const isLatest = upd.status === 'up-to-date';
+    const isNoRelease = upd.status === 'no-release';
     const isChecking = upd.status === 'checking';
     const isError = upd.status === 'error';
     els.desktopUpdateBadge.className = `badge ${isNew || isLatest ? 'ok' : isError ? 'err' : 'muted'}`;
@@ -374,11 +375,13 @@ function mountShellUi() {
       ? `发现 ${upd.tag}`
       : isLatest
       ? '已是最新'
+      : isNoRelease
+      ? '暂无发布'
       : isError
       ? '检查失败'
       : '未检查';
 
-    if (upd.source && (isNew || isLatest)) {
+    if (upd.source && (isNew || isLatest || isNoRelease)) {
       const hostLabel = upd.source === 'oss'
         ? 'nomoto.socialmore.net（国内默认 OSS）'
         : (upd.fallbackUsed ? 'github.com/halfmoon82/nomoto（首选源超时，已自动回退备用源）' : 'github.com/halfmoon82/nomoto（GitHub Releases）');
@@ -409,7 +412,7 @@ function mountShellUi() {
       els.btnDesktopDownloadDmg.textContent = upd.downloading ? '正在下载并校验…' : '下载并校验 DMG';
     }
     if (els.btnDesktopSwitchSource) {
-      const canSwitch = Boolean(upd.source && (isNew || isLatest || isError));
+      const canSwitch = Boolean(upd.source && (isNew || isLatest || isNoRelease || isError));
       els.btnDesktopSwitchSource.hidden = !canSwitch;
       els.btnDesktopSwitchSource.disabled = Boolean(isChecking || upd.downloading);
       els.btnDesktopSwitchSource.textContent = upd.source === 'oss' ? '切至 GitHub 源' : '重试 OSS 源';

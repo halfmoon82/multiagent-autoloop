@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -41,6 +42,12 @@ public class AutoloopUpdate extends Plugin {
   private static final int READ_MS = 60000;
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
   private boolean busy;
+
+  private static final class BadUrlException extends IOException {
+    BadUrlException(String message) {
+      super(message);
+    }
+  }
 
   private static final class SourceCandidate {
     final String source;
@@ -108,6 +115,10 @@ public class AutoloopUpdate extends Plugin {
             launchInstaller(target);
             call.resolve(new JSObject().put("started", true).put("source", candidate.source));
             return;
+          } catch (BadUrlException badUrl) {
+            target.delete();
+            call.reject("UPDATE_BAD_URL", "UPDATE_BAD_URL");
+            return;
           } catch (IOException e) {
             target.delete();
             if (!hasBackup) {
@@ -127,6 +138,15 @@ public class AutoloopUpdate extends Plugin {
     });
   }
 
+  private static String inferSourceFromAllowedUrl(String allowedUrl) {
+    try {
+      String host = URI.create(allowedUrl).getHost();
+      return "nomoto.socialmore.net".equalsIgnoreCase(host) ? "oss" : "github";
+    } catch (IllegalArgumentException e) {
+      return "github";
+    }
+  }
+
   private List<SourceCandidate> parseCandidates(PluginCall call, String primaryUrl, String primaryShaUrl) {
     List<SourceCandidate> list = new ArrayList<>();
     JSArray rawSources = call.getArray("sources");
@@ -137,8 +157,9 @@ public class AutoloopUpdate extends Plugin {
           if (item == null) return null;
           String u = item.optString("url", "");
           String s = item.optString("sha256Url", "");
-          String src = item.optString("source", u.contains("nomoto.socialmore.net") ? "oss" : "github");
           if (!UpdateVerifier.isAllowedUrl(u) || !UpdateVerifier.isAllowedUrl(s)) return null;
+          String rawSrc = item.optString("source", "");
+          String src = ("oss".equals(rawSrc) || "github".equals(rawSrc)) ? rawSrc : inferSourceFromAllowedUrl(u);
           list.add(new SourceCandidate(src, u, s));
         } catch (JSONException e) {
           return null;
@@ -149,8 +170,7 @@ public class AutoloopUpdate extends Plugin {
     if (!UpdateVerifier.isAllowedUrl(primaryUrl) || !UpdateVerifier.isAllowedUrl(primaryShaUrl)) {
       return null;
     }
-    String src = primaryUrl.contains("nomoto.socialmore.net") ? "oss" : "github";
-    list.add(new SourceCandidate(src, primaryUrl, primaryShaUrl));
+    list.add(new SourceCandidate(inferSourceFromAllowedUrl(primaryUrl), primaryUrl, primaryShaUrl));
     return list;
   }
 
@@ -176,11 +196,11 @@ public class AutoloopUpdate extends Plugin {
   }
 
   private HttpURLConnection open(String address, int connectMs, int readMs) throws IOException {
-    if (!UpdateVerifier.isAllowedUrl(address)) throw new IOException("非白名单下载地址");
+    if (!UpdateVerifier.isAllowedUrl(address)) throw new BadUrlException("非白名单下载地址");
     URL currentUrl = new URL(address);
     for (int hop = 0; hop <= 5; hop++) {
       if (!UpdateVerifier.isAllowedRedirectUrl(currentUrl)) {
-        throw new IOException("非受信任 https 重定向主机");
+        throw new BadUrlException("非受信任 https 重定向主机");
       }
       HttpURLConnection connection = (HttpURLConnection) currentUrl.openConnection();
       connection.setConnectTimeout(connectMs);
@@ -201,7 +221,7 @@ public class AutoloopUpdate extends Plugin {
       }
       if (!UpdateVerifier.isAllowedRedirectUrl(connection.getURL())) {
         connection.disconnect();
-        throw new IOException("非受信任 https 重定向主机");
+        throw new BadUrlException("非受信任 https 重定向主机");
       }
       return connection;
     }

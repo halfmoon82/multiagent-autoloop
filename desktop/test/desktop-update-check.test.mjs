@@ -291,8 +291,10 @@ test('流式 DMG 下载与 .dmg.sha256 校验：首选失败回退备用源、SH
   );
   assert.deepEqual(redirectSeen.map(u => new URL(u).hostname), ['github.com', 'github.com']);
 
-  // 6) 路径中含 nomoto.socialmore.net 子串的 GitHub 下载地址在未显式传 source 时按 URL hostname 精确归属 github
+  // 6) 路径中含 nomoto.socialmore.net 子串的 GitHub 下载地址在未显式传 source 时按 URL hostname 精确归属 github，且兼容 >700 字节 GitHub JWT 重定向与多行 SHA256SUMS
   const hostCheckDir = path.join(dir, 'host-exact');
+  const longRedirectUrl = `https://objects.githubusercontent.com/github-production-release-asset-2e65be/998877/NoMoTo-2.1.0-arm64.dmg?jwt=${'eyJhbGciOiJFUzI1NiJ9.'.repeat(42)}sig..token`;
+  assert.equal(isAllowedDesktopUpdateUrl(longRedirectUrl, { allowRedirectHosts: true }), true);
   const ghSubstr = await downloadAndVerifyDesktopDmg({
     dmg: {
       name: 'NoMoTo-2.1.0-arm64.dmg',
@@ -303,11 +305,48 @@ test('流式 DMG 下载与 .dmg.sha256 校验：首选失败回退备用源、SH
     },
     destDir: hostCheckDir,
     fetchImpl: async url => {
-      if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-2.1.0-arm64.dmg\n` };
+      if (url.endsWith('.sha256')) {
+        return {
+          ok: true,
+          status: 200,
+          url,
+          text: async () => `${'0'.repeat(64)}  other-file.zip\n${DMG_SHA}  NoMoTo-2.1.0-arm64.dmg\n`,
+        };
+      }
+      if (url.startsWith('https://github.com/')) {
+        return { ok: false, status: 302, url, headers: new Map([['location', longRedirectUrl]]) };
+      }
       return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT; })() };
     },
   });
   assert.equal(ghSubstr.source, 'github');
+});
+
+test('现网尚无 desktop-v* 发布时桌面端如实显示「暂无发布」、实际更新源与切源提示，不退回「未检查」', async () => {
+  const noRel = await checkDesktopUpdate({
+    current: '2.0.0',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        schema: 1,
+        releases: [
+          {
+            tag: 'v2.0.0',
+            releaseUrl: 'https://nomoto.socialmore.net/releases/v2.0.0/',
+            html_url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.0.0',
+            assets: [],
+          },
+        ],
+      }),
+    }),
+  });
+  assert.equal(noRel.status, 'no-release');
+  assert.equal(noRel.source, 'oss');
+  assert.match(noRel.message, /暂无.*desktop-v/);
+  const shellJs = readFileSync(path.join(DESKTOP_ROOT, 'src/shell.mjs'), 'utf8');
+  assert.match(shellJs, /no-release/);
+  assert.match(shellJs, /暂无发布/);
 });
 
 test('桌面应用菜单、菜单栏与 Preload/Shell IPC 闭环：支持「检查桌面端更新…」且拒绝控制台视图越权调用', async t => {

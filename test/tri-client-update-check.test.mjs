@@ -811,6 +811,8 @@ test('Android 原生 UpdateVerifier.java：URI.getHost() 精确主机名白名�
   assert.match(pluginJava, /1500/);
   assert.match(pluginJava, /isAllowedRedirectUrl/);
   assert.match(pluginJava, /UPDATE_SHA_MISMATCH/);
+  assert.doesNotMatch(pluginJava, /\.contains\("nomoto\.socialmore\.net"\)/, '原生层源归属须用 URI.getHost 精确匹配而非子串 contains');
+  assert.match(pluginJava, /BadUrlException/, '重定向命中非白名单主机须立即以 UPDATE_BAD_URL 拒绝');
 
   const javac = spawnSync('javac', ['-version'], { encoding: 'utf8' });
   if (javac.status !== 0) {
@@ -849,8 +851,9 @@ public class VerifierHarness {
     for (String u : bad) {
       check(!UpdateVerifier.isAllowedUrl(u), "must reject: " + u);
     }
-    check(UpdateVerifier.isAllowedRedirectUrl(new URL("https://objects.githubusercontent.com/github-production-release-asset/x.apk")), "gh redirect");
+    check(UpdateVerifier.isAllowedRedirectUrl(new URL("https://objects.githubusercontent.com/github-production-release-asset/x.apk?jwt=" + "a".repeat(900))), "long gh jwt redirect");
     check(!UpdateVerifier.isAllowedRedirectUrl(new URL("https://objects.githubusercontent.com.evil.com/x.apk")), "evil redirect");
+    check(!UpdateVerifier.isAllowedRedirectUrl(new URL("https://objects.githubusercontent.com/a\\b/x.apk")), "backslash redirect");
 
     File f = new File(${JSON.stringify(path.join(dir, 'sample.apk'))});
     try (FileOutputStream out = new FileOutputStream(f)) { out.write("apk-v2.1.0-binary".getBytes("UTF-8")); }
@@ -867,6 +870,104 @@ public class VerifierHarness {
   const ran = spawnSync('java', ['-cp', dir, 'VerifierHarness'], { encoding: 'utf8' });
   assert.equal(ran.status, 0, `VerifierHarness 运行失败: ${ran.stderr || ran.stdout}`);
   assert.match(ran.stdout, /JAVA_VERIFIER_OK/);
+});
+
+test('跨模块对齐 oss-release-mirror catalog.json、超长 GitHub 签名重定向 URL 与海外旧版 Android 回退边界', async () => {
+  // 1) 对齐 scripts/lib/oss-release-mirror.mjs 真实产出的 catalog.json 结构：
+  //    releaseUrl 为 OSS 目录前缀 releases/<tag>/（无 HTML 索引），html_url 为 GitHub Release 页；
+  //    控制台校验文件为 SHA256SUMS-2.1.0（不得误造 404 的 .tar.gz.sha256 抢占）
+  const mirrorCatalog = {
+    schema: 1,
+    baseUrl: 'https://nomoto.socialmore.net',
+    repo: 'halfmoon82/multiagent-autoloop',
+    releases: [
+      {
+        tag: 'v2.1.0',
+        tag_name: 'v2.1.0',
+        kind: 'console',
+        version: '2.1.0',
+        notes: '新增：双端流式发布\n修复：校验文件链接对齐',
+        body: '新增：双端流式发布\n修复：校验文件链接对齐',
+        releaseUrl: 'https://nomoto.socialmore.net/releases/v2.1.0/',
+        githubReleaseUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.1.0',
+        html_url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.1.0',
+        assets: [
+          {
+            name: 'multiagent-autoloop-2.1.0.tar.gz',
+            size: 412300,
+            sha256: SAMPLE_APK_SHA,
+            ossUrl: 'https://nomoto.socialmore.net/releases/v2.1.0/multiagent-autoloop-2.1.0.tar.gz',
+            githubUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/v2.1.0/multiagent-autoloop-2.1.0.tar.gz',
+            browser_download_url: 'https://nomoto.socialmore.net/releases/v2.1.0/multiagent-autoloop-2.1.0.tar.gz',
+          },
+          {
+            name: 'SHA256SUMS-2.1.0',
+            size: 128,
+            sha256: SAMPLE_DMG_SHA,
+            ossUrl: 'https://nomoto.socialmore.net/releases/v2.1.0/SHA256SUMS-2.1.0',
+            githubUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/v2.1.0/SHA256SUMS-2.1.0',
+            browser_download_url: 'https://nomoto.socialmore.net/releases/v2.1.0/SHA256SUMS-2.1.0',
+          },
+        ],
+      },
+      {
+        tag: 'app-v2.1.0',
+        tag_name: 'app-v2.1.0',
+        kind: 'app',
+        version: '2.1.0',
+        notes: '新增：原生双源探活\n修复：旧版兼容',
+        releaseUrl: 'https://nomoto.socialmore.net/releases/app-v2.1.0/',
+        githubReleaseUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/app-v2.1.0',
+        html_url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/app-v2.1.0',
+        assets: [
+          {
+            name: 'nomoto-2026-12-11-v2.1.0.apk',
+            size: 16200100,
+            sha256: SAMPLE_APK_SHA,
+            ossUrl: 'https://nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-11-v2.1.0.apk',
+            githubUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v2.1.0/nomoto-2026-12-11-v2.1.0.apk',
+            browser_download_url: 'https://nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-11-v2.1.0.apk',
+          },
+          {
+            name: 'nomoto-2026-12-11-v2.1.0.apk.sha256',
+            size: 96,
+            sha256: SAMPLE_DMG_SHA,
+            ossUrl: 'https://nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-11-v2.1.0.apk.sha256',
+            githubUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v2.1.0/nomoto-2026-12-11-v2.1.0.apk.sha256',
+            browser_download_url: 'https://nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-11-v2.1.0.apk.sha256',
+          },
+        ],
+      },
+    ],
+  };
+
+  const consoleChecked = await checkDualSourceUpdate({
+    kind: 'console',
+    current: '2.0.0',
+    headers: { 'cf-ipcountry': 'CN' },
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => mirrorCatalog }),
+  });
+  assert.equal(consoleChecked.releaseUrl, 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.1.0');
+  assert.equal(consoleChecked.sha256Url, 'https://nomoto.socialmore.net/releases/v2.1.0/SHA256SUMS-2.1.0');
+
+  // 2) 海外旧版 Android（CF-IPCountry: US）在 GitHub 403 回退到 OSS 时，不误注入国内网络提示或覆盖 GitHub releaseUrl
+  const overseasLegacy = await checkMobileAppUpdate({
+    current: '2.0.0',
+    headers: { 'cf-ipcountry': 'US' },
+    fetchImpl: async url => {
+      if (url === RELEASES_API) return { ok: false, status: 403 };
+      if (url === OSS_CATALOG_URL) return { ok: true, status: 200, json: async () => mirrorCatalog };
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+  assert.equal(overseasLegacy.legacyCompat, true);
+  assert.equal(overseasLegacy.releaseUrl, 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/app-v2.1.0');
+  assert.doesNotMatch(overseasLegacy.notes, /国内网络/);
+
+  // 3) GitHub Release 资产重定向常见的 >700 字节 JWT 预签名 URL 在 allowRedirectHosts=true 时放行，路径穿越仍拦截
+  const longJwtRedirect = `https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/asset.apk?jwt=${'eyJhbGciOiJFUzI1NiJ9.'.repeat(40)}sig..ok`;
+  assert.equal(isAllowedUpdateUrl(longJwtRedirect, { allowRedirectHosts: true }), true);
+  assert.equal(isAllowedUpdateUrl('https://objects.githubusercontent.com/github-production/../secret.apk', { allowRedirectHosts: true }), false);
 });
 
 test('设计基线 verifier（surfaceId: tri-client-update-panel）核验全绿', async t => {

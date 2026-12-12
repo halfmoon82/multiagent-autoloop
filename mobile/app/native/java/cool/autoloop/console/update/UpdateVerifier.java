@@ -49,18 +49,27 @@ public final class UpdateVerifier {
     }
   }
 
-  /** 重定向落地地址精确主机白名单（仅允许自有 OSS、github.com 及 GitHub 官方 Release 资产域名）。 */
+  /** 重定向落地地址精确主机白名单（URI.getHost 精确匹配，仅允许自有 OSS、github.com 及 GitHub 官方 Release 资产域名）。 */
   public static boolean isAllowedRedirectUrl(URL target) {
-    if (target == null || !"https".equalsIgnoreCase(target.getProtocol())) return false;
-    if (target.getUserInfo() != null) return false;
-    int port = target.getPort();
-    if (port != -1 && port != 443) return false;
-    String host = target.getHost();
-    String path = target.getPath();
-    return host != null
-        && ALLOWED_REDIRECT_HOSTS.contains(host.toLowerCase(Locale.ROOT))
-        && path != null
-        && !path.contains("..");
+    if (target == null) return false;
+    String raw = target.toString();
+    if (raw.isEmpty() || raw.length() >= 4096 || raw.contains("\\")) return false;
+    try {
+      URI uri = target.toURI();
+      if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+      if (uri.getRawUserInfo() != null) return false;
+      int port = uri.getPort();
+      if (port != -1 && port != 443) return false;
+      String host = uri.getHost();
+      String rawPath = uri.getRawPath();
+      return host != null
+          && ALLOWED_REDIRECT_HOSTS.contains(host.toLowerCase(Locale.ROOT))
+          && rawPath != null
+          && rawPath.startsWith("/")
+          && !rawPath.contains("..");
+    } catch (URISyntaxException e) {
+      return false;
+    }
   }
 
   /** 文件名只取校验过的 nomoto-*.apk，杜绝路径穿越。 */

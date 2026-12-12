@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { loadConsoleConfig } from '../src/config.mjs';
 import { hubRequest } from '../src/hub.mjs';
-import { canonicalizeRepo, repoAliasesFor } from '../src/pr-review-chain.mjs';
+import { canonicalizeRepo } from '../src/pr-review-chain.mjs';
 import { registerPrForReview, recordRegisteredPr } from '../src/pr-review-sweep.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -43,25 +43,13 @@ let config;
 try { config = loadConsoleConfig(); }
 catch (error) { console.error(`没跑成：${error.message}`); process.exit(1); }
 
-// 在会话项目目录里查 PR（仓库由 --repo 决定；线上未执行更名前自动回退旧别名）。
+// 在会话项目目录里查 PR（仓库由 --repo 决定；线上未执行更名前由 registerPrForReview 自动按等价别名回退）。
 const lookupPr = async ({ repo: name, pr: number }) => {
-  const candidates = repoAliasesFor(name);
-  let lastError;
-  for (let i = 0; i < candidates.length; i += 1) {
-    try {
-      const ghArgs = ['pr', 'view', String(number), '--repo', candidates[i], '--json', 'number,state,title,isDraft,headRefName,headRefOid'];
-      const { stdout } = await execFileAsync('gh', ghArgs, { timeout: 30000, maxBuffer: 1024 * 1024 });
-      const data = JSON.parse(stdout || 'null');
-      if (!data) return null;
-      return { number: data.number, state: data.state, title: data.title, isDraft: data.isDraft, headRefName: data.headRefName, headSha: data.headRefOid, repo: candidates[i] };
-    } catch (error) {
-      lastError = error;
-      const msg = String(error?.stderr || error?.message || error || '');
-      if (i + 1 < candidates.length && /Could not resolve to a Repository|repository.*not found|HTTP 404/i.test(msg)) continue;
-      throw error;
-    }
-  }
-  throw lastError;
+  const ghArgs = ['pr', 'view', String(number), '--repo', name, '--json', 'number,state,title,isDraft,headRefName,headRefOid'];
+  const { stdout } = await execFileAsync('gh', ghArgs, { timeout: 30000, maxBuffer: 1024 * 1024 });
+  const data = JSON.parse(stdout || 'null');
+  if (!data) return null;
+  return { number: data.number, state: data.state, title: data.title, isDraft: data.isDraft, headRefName: data.headRefName, headSha: data.headRefOid, repo: name };
 };
 
 const result = await registerPrForReview({

@@ -1038,17 +1038,29 @@ export function isSafeDmgName(name) {
 }
 
 export function isAllowedDesktopUpdateUrl(rawUrl, { allowOss = true, allowGithub = true, allowRedirectHosts = false } = {}) {
-  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= 600) return false;
-  if (rawUrl.includes('..') || rawUrl.includes('\\')) return false;
+  const maxLen = allowRedirectHosts ? 4096 : 600;
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= maxLen) return false;
+  if (rawUrl.includes('\\')) return false;
+  const rawPathPart = rawUrl.split(/[?#]/, 1)[0];
+  if (rawPathPart.includes('..')) return false;
   let parsed;
   try { parsed = new URL(rawUrl); } catch { return false; }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false;
-  if (!parsed.pathname || !parsed.pathname.startsWith('/') || parsed.pathname.includes('//')) return false;
+  if (!parsed.pathname || !parsed.pathname.startsWith('/') || parsed.pathname.includes('//') || parsed.pathname.includes('..')) return false;
   const host = parsed.hostname.toLowerCase();
   if (allowOss && host === 'nomoto.socialmore.net') return true;
   if (allowGithub && host === 'github.com') return true;
   if (allowRedirectHosts && DESKTOP_REDIRECT_HOSTS.has(host)) return true;
   return false;
+}
+
+function isBareDesktopOssReleaseDir(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    return parsed.hostname.toLowerCase() === 'nomoto.socialmore.net' && /^\/releases\/[^/]+\/$/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
 }
 
 function compareDesktopSemver(a, b) {
@@ -1096,27 +1108,47 @@ function normalizeDesktopCatalog(payload, ossOrigin = DESKTOP_OSS_ORIGIN) {
       : (rawAssetSource && typeof rawAssetSource === 'object'
           ? Object.entries(rawAssetSource).map(([nameKey, val]) => (val && typeof val === 'object' ? { name: nameKey, ...val } : null))
           : []);
-    const shaNames = new Set(rawAssets.map(a => String(a?.name || '')).filter(n => n.endsWith('.sha256')));
+    const rawAssetByName = new Map();
+    for (const a of rawAssets) {
+      const n = String(a?.name || '').trim();
+      if (n && !rawAssetByName.has(n)) rawAssetByName.set(n, a);
+    }
+    const shaNames = new Set([...rawAssetByName.keys()].filter(n => n.endsWith('.sha256')));
+    const hasSha256SumsAsset = [...rawAssetByName.keys()].some(n => /^SHA256SUMS(?:-|$)/i.test(n));
     const assets = [];
     for (const item of rawAssets) {
       if (!item || typeof item !== 'object') continue;
       const name = String(item.name || '').trim();
       if (!name || name.includes('/') || name.includes('..')) continue;
+      const isChecksumFile = name.endsWith('.sha256') || /^SHA256SUMS(?:-|$)/i.test(name);
       const direct = resolveDesktopUrl(item.browser_download_url || item.url, ossOrigin);
-      const ossUrl = resolveDesktopUrl(item.ossUrl || item.oss_url || item.path, ossOrigin)
+      const ossUrl = resolveDesktopUrl(item.ossUrl || item.oss_url || item.ossPath || item.path, ossOrigin)
         || (direct && new URL(direct).hostname.toLowerCase() === 'nomoto.socialmore.net' ? direct : null)
         || resolveDesktopUrl(`releases/${tag}/${name}`, ossOrigin);
       const githubUrl = resolveDesktopUrl(item.githubUrl || item.github_url, ossOrigin)
         || (direct && new URL(direct).hostname.toLowerCase() === 'github.com' ? direct : null)
         || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}`;
-      const hasSha = /^[0-9a-fA-F]{64}$/.test(String(item.sha256 || '').trim())
-        || shaNames.has(`${name}.sha256`)
-        || Boolean(item.sha256Url || item.ossSha256Url || item.githubSha256Url);
+      const companion = !isChecksumFile ? rawAssetByName.get(`${name}.sha256`) : null;
+      const companionDirect = companion ? resolveDesktopUrl(companion.browser_download_url || companion.url, ossOrigin) : null;
+      const companionOssUrl = companion
+        ? (resolveDesktopUrl(companion.ossUrl || companion.oss_url || companion.ossPath || companion.path, ossOrigin)
+            || (companionDirect && new URL(companionDirect).hostname.toLowerCase() === 'nomoto.socialmore.net' ? companionDirect : null)
+            || resolveDesktopUrl(`releases/${tag}/${name}.sha256`, ossOrigin))
+        : null;
+      const companionGithubUrl = companion
+        ? (resolveDesktopUrl(companion.githubUrl || companion.github_url, ossOrigin)
+            || (companionDirect && new URL(companionDirect).hostname.toLowerCase() === 'github.com' ? companionDirect : null)
+            || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
+        : null;
+      const canSynthesizeCompanion = !isChecksumFile && !hasSha256SumsAsset && /^[0-9a-fA-F]{64}$/.test(String(item.sha256 || '').trim());
+      const hasSha = Boolean(companion)
+        || Boolean(item.sha256Url || item.ossSha256Url || item.githubSha256Url)
+        || canSynthesizeCompanion;
       const ossSha256Url = hasSha
-        ? (resolveDesktopUrl(item.ossSha256Url || item.sha256Url, ossOrigin) || resolveDesktopUrl(`releases/${tag}/${name}.sha256`, ossOrigin))
+        ? (resolveDesktopUrl(item.ossSha256Url || item.sha256Url, ossOrigin) || companionOssUrl || resolveDesktopUrl(`releases/${tag}/${name}.sha256`, ossOrigin))
         : null;
       const githubSha256Url = hasSha
-        ? (resolveDesktopUrl(item.githubSha256Url, ossOrigin) || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
+        ? (resolveDesktopUrl(item.githubSha256Url, ossOrigin) || companionGithubUrl || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
         : null;
       assets.push({
         name,
@@ -1127,7 +1159,7 @@ function normalizeDesktopCatalog(payload, ossOrigin = DESKTOP_OSS_ORIGIN) {
         githubUrl: isAllowedDesktopUpdateUrl(githubUrl, { allowOss: false, allowGithub: true }) ? githubUrl : null,
         githubSha256Url: isAllowedDesktopUpdateUrl(githubSha256Url, { allowOss: false, allowGithub: true }) ? githubSha256Url : null,
       });
-      if (hasSha && !shaNames.has(`${name}.sha256`) && !name.endsWith('.sha256')) {
+      if (hasSha && !shaNames.has(`${name}.sha256`) && !isChecksumFile) {
         assets.push({
           name: `${name}.sha256`,
           browser_download_url: ossSha256Url || githubSha256Url,
@@ -1145,10 +1177,12 @@ function normalizeDesktopCatalog(payload, ossOrigin = DESKTOP_OSS_ORIGIN) {
               ...(Array.isArray(rawBody.fixed) && rawBody.fixed.length ? [`修复：${rawBody.fixed.join('；')}`] : []),
             ].join('\n')
           : '');
-    const htmlUrl = String(entry.releaseUrl || entry.html_url || '').trim();
+    const browsableHtmlUrl = [entry.html_url, entry.githubReleaseUrl, entry.releaseUrl]
+      .map(v => String(v || '').trim())
+      .find(u => isAllowedDesktopUpdateUrl(u) && !isBareDesktopOssReleaseDir(u));
     out.push({
       tag_name: tag,
-      html_url: isAllowedDesktopUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/tag/${tag}`,
+      html_url: browsableHtmlUrl || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/tag/${tag}`,
       body: bodyText,
       draft: Boolean(entry.draft),
       prerelease: Boolean(entry.prerelease),
@@ -1169,7 +1203,14 @@ function evaluateDesktopReleases(releases, current, preferredSource) {
     if (!DESKTOP_SEMVER_RE.test(ver)) continue;
     if (!best || compareDesktopSemver(ver, best.version) > 0) best = { version: ver, release: rel };
   }
-  if (!best) return { status: 'no-release', kind: 'desktop', current };
+  if (!best) {
+    return {
+      status: 'no-release',
+      kind: 'desktop',
+      current,
+      message: `当前更新源暂无 desktop-v* 正式版发布（当前 v${current}）。`,
+    };
+  }
   const behind = compareDesktopSemver(best.version, current) > 0;
   const htmlUrl = String(best.release.html_url || '');
   const notes = String(best.release.body || '').trim().split('\n').slice(0, 6).join('\n').slice(0, 600);
@@ -1387,10 +1428,21 @@ export async function downloadAndVerifyDesktopDmg({
         fetchImpl,
         signal: shaTimeout,
       });
-      const shaText = String(await shaRes.text()).slice(0, 1024).trim();
-      const match = DESKTOP_HEX64_RE.exec(shaText);
-      if (!match) throw dmgError('DMG_NO_SHA', '未读取到合法的 64 位 SHA-256 校验值');
-      expectedSha = match[0].toLowerCase();
+      const shaText = String(await shaRes.text()).slice(0, 4096).trim();
+      let matchedHex = null;
+      for (const rawLine of shaText.split(/\r?\n/)) {
+        const pair = /^([0-9a-fA-F]{64})\s+\*?([^\s]+)$/.exec(rawLine.trim());
+        if (pair && path.basename(pair[2]) === dmg.name) {
+          matchedHex = pair[1].toLowerCase();
+          break;
+        }
+      }
+      if (!matchedHex) {
+        const single = DESKTOP_HEX64_RE.exec(shaText);
+        if (single) matchedHex = single[0].toLowerCase();
+      }
+      if (!matchedHex) throw dmgError('DMG_NO_SHA', '未读取到合法的 64 位 SHA-256 校验值');
+      expectedSha = matchedHex;
     } catch (error) {
       if (error?.code === 'DMG_BAD_URL') throw error;
       lastNetworkError = error;
@@ -1672,7 +1724,9 @@ export function createDesktopApp({
     if (desktopUpdate.downloading) {
       return { ok: false, code: 'DMG_BUSY', message: '正在下载并校验中，请稍候', state: getStateSnapshot() };
     }
-    const preferredSource = options?.source === 'oss' || options?.source === 'github' ? options.source : undefined;
+    const preferredSource = (options?.source === 'oss' || options?.source === 'github')
+      ? options.source
+      : (desktopUpdate.source === 'oss' || desktopUpdate.source === 'github' ? desktopUpdate.source : undefined);
     desktopUpdate = { ...desktopUpdate, downloading: true, message: '正在流式下载并校验 DMG（SHA-256）…' };
     pushStateToRenderer();
     const baseDownloads = electron.app?.getPath?.('downloads') || tmpdir();
@@ -1684,11 +1738,13 @@ export function createDesktopApp({
         preferredSource,
         fetchImpl,
       });
+      const switchedOnDownload = Boolean(res.source && desktopUpdate.source && res.source !== desktopUpdate.source);
       desktopUpdate = {
         ...desktopUpdate,
         downloading: false,
         source: res.source || desktopUpdate.source,
         downloadedSource: res.source || desktopUpdate.source,
+        fallbackUsed: Boolean(desktopUpdate.fallbackUsed || switchedOnDownload),
         verifiedDmgPath: res.dmgPath,
         message: `校验通过（SHA-256 一致）：已保存至 ${res.dmgPath}`,
       };

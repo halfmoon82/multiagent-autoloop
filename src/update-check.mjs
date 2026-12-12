@@ -26,17 +26,29 @@ const ALLOWED_REDIRECT_HOSTS = new Set(['objects.githubusercontent.com', 'releas
 
 /** 精确主机名白名单校验：仅允许 HTTPS 的 nomoto.socialmore.net 与 github.com，严禁前缀/后缀伪造域名、凭据、非标端口与路径穿越。 */
 export function isAllowedUpdateUrl(rawUrl, { allowOss = true, allowGithub = true, allowRedirectHosts = false } = {}) {
-  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= 600) return false;
-  if (rawUrl.includes('..') || rawUrl.includes('\\')) return false;
+  const maxLen = allowRedirectHosts ? 4096 : 600;
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= maxLen) return false;
+  if (rawUrl.includes('\\')) return false;
+  const rawPathPart = rawUrl.split(/[?#]/, 1)[0];
+  if (rawPathPart.includes('..')) return false;
   let parsed;
   try { parsed = new URL(rawUrl); } catch { return false; }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false;
-  if (!parsed.pathname || !parsed.pathname.startsWith('/') || parsed.pathname.includes('//')) return false;
+  if (!parsed.pathname || !parsed.pathname.startsWith('/') || parsed.pathname.includes('//') || parsed.pathname.includes('..')) return false;
   const host = parsed.hostname.toLowerCase();
   if (allowOss && host === 'nomoto.socialmore.net') return true;
   if (allowGithub && host === 'github.com') return true;
   if (allowRedirectHosts && ALLOWED_REDIRECT_HOSTS.has(host)) return true;
   return false;
+}
+
+function isBareOssReleaseDirUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    return parsed.hostname.toLowerCase() === 'nomoto.socialmore.net' && /^\/releases\/[^/]+\/$/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
 }
 
 /** 取 tag 里的 semver；前缀不符或不是严格 x.y.z（含预发布后缀）返回 null。 */
@@ -95,27 +107,47 @@ export function normalizeCatalogReleases(payload, ossOrigin = OSS_ORIGIN) {
       : (rawAssetSource && typeof rawAssetSource === 'object'
           ? Object.entries(rawAssetSource).map(([nameKey, val]) => (val && typeof val === 'object' ? { name: nameKey, ...val } : null))
           : []);
-    const shaAssetNames = new Set(rawAssets.map(a => String(a?.name || '')).filter(n => n.endsWith('.sha256')));
+    const rawAssetByName = new Map();
+    for (const a of rawAssets) {
+      const n = String(a?.name || '').trim();
+      if (n && !rawAssetByName.has(n)) rawAssetByName.set(n, a);
+    }
+    const shaAssetNames = new Set([...rawAssetByName.keys()].filter(n => n.endsWith('.sha256')));
+    const hasSha256SumsAsset = [...rawAssetByName.keys()].some(n => /^SHA256SUMS(?:-|$)/i.test(n));
     const assets = [];
     for (const item of rawAssets) {
       if (!item || typeof item !== 'object') continue;
       const name = String(item.name || '').trim();
       if (!name || name.includes('/') || name.includes('..')) continue;
+      const isChecksumFile = name.endsWith('.sha256') || /^SHA256SUMS(?:-|$)/i.test(name);
       const directUrl = resolveUrlCandidate(item.browser_download_url || item.url, ossOrigin);
-      const ossUrl = resolveUrlCandidate(item.ossUrl || item.oss_url || item.path, ossOrigin)
+      const ossUrl = resolveUrlCandidate(item.ossUrl || item.oss_url || item.ossPath || item.path, ossOrigin)
         || (directUrl && new URL(directUrl).hostname.toLowerCase() === 'nomoto.socialmore.net' ? directUrl : null)
         || resolveUrlCandidate(`releases/${tag}/${name}`, ossOrigin);
       const githubUrl = resolveUrlCandidate(item.githubUrl || item.github_url, ossOrigin)
         || (directUrl && new URL(directUrl).hostname.toLowerCase() === 'github.com' ? directUrl : null)
         || `https://github.com/${LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}`;
-      const hasSha = HEX64.test(String(item.sha256 || '').trim())
-        || shaAssetNames.has(`${name}.sha256`)
-        || Boolean(item.sha256Url || item.ossSha256Url || item.githubSha256Url);
+      const companion = !isChecksumFile ? rawAssetByName.get(`${name}.sha256`) : null;
+      const companionDirect = companion ? resolveUrlCandidate(companion.browser_download_url || companion.url, ossOrigin) : null;
+      const companionOssUrl = companion
+        ? (resolveUrlCandidate(companion.ossUrl || companion.oss_url || companion.ossPath || companion.path, ossOrigin)
+            || (companionDirect && new URL(companionDirect).hostname.toLowerCase() === 'nomoto.socialmore.net' ? companionDirect : null)
+            || resolveUrlCandidate(`releases/${tag}/${name}.sha256`, ossOrigin))
+        : null;
+      const companionGithubUrl = companion
+        ? (resolveUrlCandidate(companion.githubUrl || companion.github_url, ossOrigin)
+            || (companionDirect && new URL(companionDirect).hostname.toLowerCase() === 'github.com' ? companionDirect : null)
+            || `https://github.com/${LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
+        : null;
+      const canSynthesizeCompanion = !isChecksumFile && !hasSha256SumsAsset && HEX64.test(String(item.sha256 || '').trim());
+      const hasSha = Boolean(companion)
+        || Boolean(item.sha256Url || item.ossSha256Url || item.githubSha256Url)
+        || canSynthesizeCompanion;
       const ossSha256Url = hasSha
-        ? (resolveUrlCandidate(item.ossSha256Url || item.sha256Url, ossOrigin) || resolveUrlCandidate(`releases/${tag}/${name}.sha256`, ossOrigin))
+        ? (resolveUrlCandidate(item.ossSha256Url || item.sha256Url, ossOrigin) || companionOssUrl || resolveUrlCandidate(`releases/${tag}/${name}.sha256`, ossOrigin))
         : null;
       const githubSha256Url = hasSha
-        ? (resolveUrlCandidate(item.githubSha256Url, ossOrigin) || `https://github.com/${LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
+        ? (resolveUrlCandidate(item.githubSha256Url, ossOrigin) || companionGithubUrl || `https://github.com/${LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
         : null;
       assets.push({
         name,
@@ -126,7 +158,7 @@ export function normalizeCatalogReleases(payload, ossOrigin = OSS_ORIGIN) {
         githubUrl: isAllowedUpdateUrl(githubUrl, { allowOss: false, allowGithub: true }) ? githubUrl : null,
         githubSha256Url: isAllowedUpdateUrl(githubSha256Url, { allowOss: false, allowGithub: true }) ? githubSha256Url : null,
       });
-      if (hasSha && !shaAssetNames.has(`${name}.sha256`) && !name.endsWith('.sha256')) {
+      if (hasSha && !shaAssetNames.has(`${name}.sha256`) && !isChecksumFile) {
         assets.push({
           name: `${name}.sha256`,
           size: null,
@@ -145,10 +177,12 @@ export function normalizeCatalogReleases(payload, ossOrigin = OSS_ORIGIN) {
               ...(Array.isArray(rawBody.fixed) && rawBody.fixed.length ? [`修复：${rawBody.fixed.join('；')}`] : []),
             ].join('\n')
           : '');
-    const htmlUrl = String(entry.releaseUrl || entry.html_url || entry.githubReleaseUrl || '').trim();
+    const browsableHtmlUrl = [entry.html_url, entry.githubReleaseUrl, entry.releaseUrl]
+      .map(v => String(v || '').trim())
+      .find(u => isAllowedUpdateUrl(u) && !isBareOssReleaseDirUrl(u));
     out.push({
       tag_name: tag,
-      html_url: isAllowedUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${LEGACY_RELEASE_REPO}/releases/tag/${tag}`,
+      html_url: browsableHtmlUrl || `https://github.com/${LEGACY_RELEASE_REPO}/releases/tag/${tag}`,
       body: bodyText,
       draft: Boolean(entry.draft),
       prerelease: Boolean(entry.prerelease),
@@ -413,14 +447,14 @@ export async function checkMobileAppUpdate({
         };
       }
     }
-    const domesticPreferred = checked.source === 'oss' || checked.preferredSource === 'oss';
+    const useOssEscape = checked.preferredSource === 'oss' && checked.source === 'oss';
     const escapeTip = '提示：国内网络可点下方「查看 release」直达 nomoto.socialmore.net 高速下载安装包。';
     return {
       ...checked,
       legacyCompat: true,
       apk: compatApk,
-      releaseUrl: domesticPreferred && checked.source === 'oss' ? OSS_DOWNLOAD_URL : checked.releaseUrl,
-      notes: domesticPreferred && checked.source === 'oss'
+      releaseUrl: useOssEscape ? OSS_DOWNLOAD_URL : checked.releaseUrl,
+      notes: useOssEscape
         ? trimNotes([escapeTip, checked.notes].filter(Boolean).join('\n'))
         : checked.notes,
     };
