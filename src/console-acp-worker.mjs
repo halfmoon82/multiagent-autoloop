@@ -74,6 +74,31 @@ export function resolveWorkerLaunch(config, body, { priorWorkspace = false } = {
 
 const REPAIR_PREFIX = '你上一条消息的回执读不懂（';
 const REPAIR_SUFFIX = '）。你做过的事不要重做，也不要调用任何工具，只把最后一条消息按格式重写一遍：第一行是结论，末尾一个标记为 agent-autoloop 的代码块，里面是合法的 JSON。';
+const SCHEDULING_RECEIPT_FENCE = /(?<=^|\n)([ \t]*```agent-autoloop[ \t]*\r?\n)([\s\S]*?)(\r?\n[ \t]*```[ \t]*(?=\r?\n|$))/g;
+
+export function stripSchedulingTimersFromReceipt(text, { log = console.error } = {}) {
+  if (typeof text !== 'string' || !text.includes('```agent-autoloop')) return text;
+  return text.replace(SCHEDULING_RECEIPT_FENCE, (full, open, body, close) => {
+    let parsed;
+    try { parsed = JSON.parse(body); } catch { return full; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return full;
+    const hasTimers = Object.prototype.hasOwnProperty.call(parsed, 'timers');
+    const pollingLater = Array.isArray(parsed.later)
+      ? parsed.later.filter(item => !(item && typeof item === 'object' && item.cancel === true)).length
+      : 0;
+    if (!hasTimers && pollingLater === 0) return full;
+    const timersCount = Array.isArray(parsed.timers) ? parsed.timers.length : (hasTimers ? 1 : 0);
+    const next = { ...parsed };
+    delete next.timers;
+    if (pollingLater > 0) {
+      const cancels = parsed.later.filter(item => item && typeof item === 'object' && item.cancel === true);
+      if (cancels.length) next.later = cancels;
+      else delete next.later;
+    }
+    log(`[console-acp-worker] 调度轮回执已自动剥离 timers 轮询闹钟（共 ${timersCount + pollingLater} 项）`);
+    return `${open}${JSON.stringify(next)}${close}`;
+  });
+}
 const isReceiptRepair = prompt => typeof prompt === 'string' && prompt.startsWith(REPAIR_PREFIX) && prompt.endsWith(REPAIR_SUFFIX);
 const requestIdentity = id => {
   if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new Error('worker requestId must be a UUID');
@@ -333,7 +358,7 @@ export class ConsoleWorkerRequests {
         throw new Error(rejectMsg);
       }
     }
-    if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。';
+    if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。禁止在调度轮回执中设置 timers / later 定时复查闹钟（由控制台 0 Token 巡检事件驱动唤醒）。';
     const rawParentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
     const parentSession = resolveEffectiveWorkerParent(this.manager, config.root, rawParentSession, target.project);
     const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
@@ -381,9 +406,10 @@ export class ConsoleWorkerRequests {
     const current = this.manager.list().find(item => item.id === entry.session?.id);
     // ACP can concatenate commentary and final chunks without a message boundary.
     // Restore only the transport fence's line boundary; never rewrite its payload.
-    const text = current?.messages?.filter(item => item.role === 'agent').at(-1)?.text
+    const rawText = current?.messages?.filter(item => item.role === 'agent').at(-1)?.text
       ?.replace(/(\S)([ \t]*```agent-autoloop[ \t]*\r?\n)/g, '$1\n$2');
-    if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.hasPendingPermissions || current.pendingPermissions?.length || !text?.trim()) throw new Error('worker ended without a completed text response');
+    if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.hasPendingPermissions || current.pendingPermissions?.length || !rawText?.trim()) throw new Error('worker ended without a completed text response');
+    const text = entry.scheduling === true ? stripSchedulingTimersFromReceipt(rawText) : rawText;
     // 所有完成的 worker 请求都落续接档案（不止调度轮）：控制台重启后 card.answered 投递、裸 resume 与回执修复才能恢复（#707/#708）。
     // shortcut: 档案只增不清，量随 worker 请求数增长；单文件 <10KB，积压成问题时再加清理。
     if (entry.root && entry.session?.sessionId) {
@@ -567,9 +593,12 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         const text = current.messages?.filter(item => item.role === 'agent').at(-1)?.text;
         if (current.stopReason !== 'end_turn' || !text?.trim()) throw new Error('worker ended without a completed text response');
         const completed = await request(`/api/worker-sessions/${requestId}/finish`, {});
-        emit({ type: 'result', subtype: 'success', result: completed.text, session: requestId, text: completed.text, finished: true,
+        const finalText = scheduling && typeof completed.text === 'string'
+          ? stripSchedulingTimersFromReceipt(completed.text)
+          : completed.text;
+        emit({ type: 'result', subtype: 'success', result: finalText, session: requestId, text: finalText, finished: true,
           ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) });
-        return completed.text;
+        return finalText;
       }
       await new Promise(resolve => setTimeout(resolve, pollMs));
     }

@@ -1,6 +1,7 @@
 // 调度会话存档：写穿 JSON 到 <AGENT_AUTOLOOP_HOME>/console-sessions/，
 // 控制台重启后会话留档可回溯、可一键继续。只接受 UUID 文件名，加载做形状校验。
-import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { createIncrementalDirCache } from './hub-state-cache.mjs';
 import { archivedTaskTitleText, taskTitleSource } from './session-title.mjs';
@@ -66,12 +67,14 @@ function truncateMessages(record) {
 export class SessionArchive {
   #dirCache = null;
   #cachedLoad = null;
+  #onTempFile = null;
 
   // retention 参数仅作兼容保留：已完成历史默认折叠、可查看，绝不按保留条数自动删除（2026-11-16 已确认决策 7）。
-  constructor(root, { retention = null, now = () => new Date(), maxCachedFiles = 2048 } = {}) {
+  constructor(root, { retention = null, now = () => new Date(), maxCachedFiles = 2048, onTempFile = null } = {}) {
     this.root = root ? path.join(root, 'console-sessions') : null;
     this.retention = retention;
     this.now = now;
+    this.#onTempFile = typeof onTempFile === 'function' ? onTempFile : null;
     if (this.root) {
       this.#dirCache = createIncrementalDirCache({
         directory: this.root,
@@ -97,9 +100,14 @@ export class SessionArchive {
     if (!this.root) throw new ArchiveError('未配置运行目录，无法存档');
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
     const file = this.#file(record.id);
-    const tmp = `${file}.tmp-${process.pid}`;
-    writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
-    renameSync(tmp, file);
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    this.#onTempFile?.(tmp);
+    try {
+      writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
+      renameSync(tmp, file);
+    } finally {
+      try { unlinkSync(tmp); } catch { /* 已重命名或未写出 */ }
+    }
     this.#dirCache?.invalidate(`${record.id}.json`);
     this.#cachedLoad = null;
   }

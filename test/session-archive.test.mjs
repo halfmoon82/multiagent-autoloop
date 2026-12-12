@@ -350,3 +350,15 @@ test('web resume: app.mjs 把下拉改选记进 state，重建时传回，继续
   assert.match(source, /dataset\.resumePlatform[\s\S]{0,300}state\.resumePlatformChoice\[[^\]]+\]\s*=/, 'change 事件写回 state');
   assert.match(source, /const platform = state\.resumePlatformChoice\[id\] \|\| undefined/, '继续调度只认 state 里的选择');
 });
+
+test('#935 SessionArchive.save 临时文件包含进程号与 randomUUID()，防止同进程并发覆盖', async () => {
+  const home = root();
+  const seen = [];
+  const archive = new SessionArchive(home, { onTempFile: file => seen.push(path.basename(file)) });
+  const id = '99999999-8888-4777-8666-555555555555';
+  await archive.save({ id, project: '/p/a', messages: [], createdAt: '2026-12-12T00:00:00Z', updatedAt: '2026-12-12T00:00:00Z', closedAt: null, endStatus: 'active' });
+  await archive.save({ id, project: '/p/a', messages: [{ role: 'user', text: 'hi', at: '2026-12-12T00:00:01Z' }], createdAt: '2026-12-12T00:00:00Z', updatedAt: '2026-12-12T00:00:01Z', closedAt: null, endStatus: 'active' });
+  assert.equal(seen.length, 2);
+  assert.notEqual(seen[0], seen[1]);
+  assert.match(seen[0], new RegExp(`^${id}\\.json\\.${process.pid}\\.[0-9a-f-]{36}\\.tmp$`));
+});

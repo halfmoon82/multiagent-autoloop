@@ -1495,3 +1495,36 @@ test('会话产物只列本会话亲手建/改的文件：空闲期间别人写�
     await manager.close(started.id).catch(() => {});
   }
 });
+
+test('#935 Hub 调度会话连续发两条消息时维护 pendingEventIds，前一条完成后不丢回复', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'hub-two-turns-'));
+  const project = fixtureProject('owner/two-turns');
+  const states = new Map([[7184, { run: 6586, state: 'claimed', summary: '' }], [7185, { run: 6587, state: 'queued', summary: '' }]]);
+  let nextId = 7184;
+  const client = {
+    async postEvent() { return { event: nextId++, duplicate: false, routed: ['调度会话执行'], paused: [] }; },
+    async readEvent(_cfg, eventId) { return { event: eventId, routed: ['调度会话执行'], paused: [], runs: [states.get(eventId)] }; },
+    async cancelRun() { return { ok: true }; },
+  };
+  const manager = new SchedulingSessionManager({
+    cwd: '/x', adapterPath: '/a.js',
+    spawnFn: () => { throw new Error('must not spawn private ACP'); },
+    hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: home }, hubClient: client }),
+    archiveRoot: home,
+    hubReconcileMs: 0,
+  });
+  try {
+    const started = await manager.start({ project, prompt: '消息一' });
+    await manager.send(started.id, '消息二');
+    states.set(7184, { run: 6586, state: 'done', summary: '回复一' });
+    states.set(7185, { run: 6587, state: 'claimed', summary: '' });
+    manager.list();
+    await waitFor(() => manager.list()[0].messages.some(m => m.role === 'agent' && m.text === '回复一'));
+    states.set(7185, { run: 6587, state: 'done', summary: '回复二' });
+    manager.list();
+    await waitFor(() => manager.list()[0].status === 'idle');
+    assert.deepEqual(manager.list()[0].messages.filter(m => m.role === 'agent').map(m => m.text), ['回复一', '回复二']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
