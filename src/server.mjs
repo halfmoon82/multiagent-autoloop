@@ -397,6 +397,7 @@ function cachedRuleOptions(config) {
 }
 
 const RING_DIGEST = Symbol.for('autoloop.dag.ringDigest');
+const RING_SLIM = Symbol.for('autoloop.dag.ringSlim');
 const activeRingMemo = new WeakMap();
 
 // 在途 run 的移动端环摘要补真实执行 Agent/模型/用量：与详情接口同一条 withHubUsage 链路，
@@ -447,7 +448,7 @@ async function hubRunsForDetail(config, detail) {
     }, missing, { maxPages: Math.max(12, missing.length + 1) });
     for (const run of fetched) {
       const id = Number(run?.id);
-      byId.set(id, run);
+      if (terminalById.has(id)) byId.set(id, run);
     }
   }
   const incomplete = paginationFailed && missing.some(id => !byId.has(id));
@@ -478,16 +479,18 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
     const { hubRuns, incomplete } = await hubRunsForDetail(config, detail);
     if (incomplete) throw new Error('Hub pagination incomplete');
     const nodesTerminal = (detail.nodeRuns || []).every(nr => isTerminal(nr?.status)) && hubRuns.every(hubRunTerminal);
+    const sortedHubRuns = [...hubRuns].sort((a, b) => (Number(a?.id) || 0) - (Number(b?.id) || 0));
     const memoKey = (!hasWorkerLogs || nodesTerminal) && Number.isInteger(snapshot?.revision)
-      ? `${snapshot.revision}|${ruleEntry.stamp || ''}|${hubRuns.map(hr => `${hr?.id}:${hr?.state || ''}:${hr?.agent || ''}:${hr?.attempts ?? ''}:${hr?.finishedAt || ''}:${hr?.usage?.input ?? ''}:${hr?.usage?.output ?? ''}:${hr?.usage?.cached ?? ''}:${hr?.usage?.cost ?? ''}`).join(',')}`
+      ? `${snapshot.revision}|${ruleEntry.stamp || ''}|${sortedHubRuns.map(hr => `${hr?.id}:${hr?.state || ''}:${hr?.agent || ''}:${hr?.attempts ?? ''}:${hr?.finishedAt || ''}:${hr?.usage?.input ?? ''}:${hr?.usage?.output ?? ''}:${hr?.usage?.cached ?? ''}:${hr?.usage?.cost ?? ''}`).join(',')}`
       : null;
     const prev = memoKey && memoByRun ? memoByRun.get(String(run.runId)) : null;
     if (prev && prev.memoKey === memoKey) return prev.ring;
     const full = withHubUsage(detail, hubRuns, models, adapters);
     const ring = buildDagRing(full.run, dedupeDagNodeRuns(withNodeActualModels(config, full.nodeRuns)));
-    const slimPreview = slimDagRing(ring, { terminal: false });
+    const slimPreview = slimDagRing(ring);
     const digest = createHash('sha256').update(JSON.stringify(slimPreview)).digest('base64url');
     Object.defineProperty(ring, RING_DIGEST, { value: digest, enumerable: false });
+    Object.defineProperty(ring, RING_SLIM, { value: slimPreview, enumerable: false });
     if (memoKey && memoByRun) {
       memoByRun.delete(String(run.runId));
       memoByRun.set(String(run.runId), { memoKey, ring });
@@ -508,7 +511,7 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
   const nextRuns = runs.map(run => {
     const rawRing = enriched.get(String(run?.runId));
     if (!rawRing) return run;
-    const ring = slim ? slimDagRing(rawRing, { terminal: false }) : rawRing;
+    const ring = slim ? (rawRing[RING_SLIM] || slimDagRing(rawRing)) : rawRing;
     return { ...run, mobileSummary: { ...run.mobileSummary, ring, usageText: ring.summary?.usageText ?? run.mobileSummary.usageText } };
   });
   return { runs: nextRuns, enrichSig };

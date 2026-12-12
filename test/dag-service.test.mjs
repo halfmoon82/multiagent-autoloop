@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRunStore, buildGrantRecord, snapshotIntact, ALLOWED_ACTIONS, ROOT_NODE } from '../src/dag-run.mjs';
-import { createDagService } from '../src/dag-service.mjs';
+import { createDagService, slimDagRing } from '../src/dag-service.mjs';
 import { buildDagRingView, selectRing, buildNodeDetailView } from '../mobile/src/features/dag-ring/index.mjs';
 import { buildProjectProgress } from '../mobile/src/features/dag-ring/progress.mjs';
 import { buildAuthorization, buildOverview } from '../mobile/src/core/pages.mjs';
@@ -89,9 +89,11 @@ test('#909 listSlim 精简默认列表载荷 ≥70%，同时保持网页、手�
   const nodes = makeNodes(20);
 
   for (let r = 0; r < 10; r++) {
-    const project = `/work/proj-${r}`;
+    const planIndex = r % 3;
+    const project = `/work/proj-${planIndex}`;
+    const planId = `plan-${planIndex}`;
     const planDigest = String(r).padStart(64, 'b');
-    const remoteUrl = `https://github.com/example/proj-${r}.git`;
+    const remoteUrl = `https://github.com/example/proj-${planIndex}.git`;
     const grant = buildGrantRecord({ project, remoteUrl, planDigest, confirmedActionIds: [...ALLOWED_ACTIONS] });
     const rootId = `dagrun-slim-${r}`;
     const terminal = r < 9;
@@ -100,21 +102,21 @@ test('#909 listSlim 精简默认列表载荷 ≥70%，同时保持网页、手�
     for (let n = 0; n < 20; n++) {
       const nodeId = `node-${n + 1}`;
       pubNodes[nodeId] = { state: terminal || n < 8 ? 'accepted' : 'dev', slot: (n % 5) + 1, branch: `feat/${nodeId}`, mergeCommit: 'c'.repeat(40) };
-      prs.push({ nodeId, prUrl: `https://github.com/example/proj-${r}/pull/${n + 1}`, state: 'merged', mergeCommit: 'c'.repeat(40), mergedAt: '2026-12-12T01:00:00Z' });
+      prs.push({ nodeId, prUrl: `https://github.com/example/proj-${planIndex}/pull/${n + 1}`, state: 'merged', mergeCommit: 'c'.repeat(40), mergedAt: '2026-12-12T01:00:00Z' });
       const nrId = `dagrun-slim-${r}-n-${n}`;
       writeFileSync(path.join(dagDir, `${nrId}.json`), JSON.stringify({
-        schema: 2, runId: nrId, rootRunId: rootId, project, planId: `plan-${r}`, planDigest,
+        schema: 2, runId: nrId, rootRunId: rootId, project, planId, planDigest,
         nodeId, role: 'dev', generation: 1, attempt: 1, status: 'done', outcome: 'done',
         agent: 'codex-tier-heavy', usage: { input: 200, output: 50, cost: 0.05 },
         createdAt: '2026-12-12T00:00:00Z', updatedAt: '2026-12-12T00:10:00Z', authorizationSnapshot: grant,
       }));
     }
     writeFileSync(path.join(dagDir, `${rootId}.json`), JSON.stringify({
-      schema: 2, runId: rootId, project, planId: `plan-${r}`, planDigest,
+      schema: 2, runId: rootId, project, planId, planDigest,
       nodeId: ROOT_NODE, role: 'dev', generation: 1, attempt: 1,
       status: terminal ? 'done' : 'running', outcome: terminal ? 'done' : null,
       prs, nodes, publish: { nodes: pubNodes }, remoteUrl,
-      createdAt: '2026-12-12T00:00:00Z', updatedAt: '2026-12-12T01:00:00Z',
+      createdAt: `2026-12-12T00:0${r}:00Z`, updatedAt: `2026-12-12T01:0${r}:00Z`,
       finishedAt: terminal ? '2026-12-12T01:30:00Z' : null,
       authorizationSnapshot: grant,
     }));
@@ -152,16 +154,51 @@ test('#909 listSlim 精简默认列表载荷 ≥70%，同时保持网页、手�
 
   const ringView = buildDagRingView(mobileSnap);
   assert.equal(ringView.rings.items.length, 1);
-  assert.equal(ringView.rings.archived.length, 9);
+  assert.equal(ringView.rings.archived.length, 2);
   const pickedActive = selectRing(ringView, ringView.rings.items[0].taskId);
-  const nodeDetail = buildNodeDetailView(pickedActive.selected.nodes[0]);
-  assert.equal(nodeDetail.contract.length, 4, '在途环节点点击仍可查看契约四段');
+  const activeNode0 = pickedActive.selected.nodes[0];
+  const nodeDetail = buildNodeDetailView(activeNode0);
+  assert.equal(nodeDetail.contract.length, 4, '在途环节点点击仍可查看完整契约四段');
+  assert.equal(nodeDetail.contract.find(row => row.key === 'input')?.value, nodes[0].contract.input, '在途环节点 input 契约不得被截断');
+  assert.equal(nodeDetail.contract.find(row => row.key === 'output')?.value, nodes[0].contract.output, '在途环节点 output 契约不得被截断');
+  assert.equal(nodeDetail.contract.find(row => row.key === 'error_behavior')?.value, nodes[0].contract.error_behavior, '在途环节点 error_behavior 契约不得被截断');
+  assert.equal(nodeDetail.contract.find(row => row.key === 'acceptance_example')?.value, nodes[0].contract.acceptance_example, '在途环节点 acceptance_example 契约不得被截断');
+  assert.deepEqual(activeNode0.contract.files, nodes[0].contract.files, '节点 contract.files 不得丢失');
+  assert.equal(nodeDetail.summary, `产出契约：${nodes[0].contract.output}`, '节点 summary 不得被截断');
 
   const pickedArchived = selectRing(ringView, ringView.rings.archived[0].taskId);
-  const archivedNodeDetail = buildNodeDetailView(pickedArchived.selected.nodes[0]);
-  assert.equal(archivedNodeDetail.contract.length, 4, '已归档环节点点击仍保留裁剪后的契约四段');
+  const archivedNode0 = pickedArchived.selected.nodes[0];
+  const archivedNodeDetail = buildNodeDetailView(archivedNode0);
+  assert.equal(archivedNodeDetail.contract.length, 4, '已归档环节点点击仍完整保留契约四段');
+  assert.equal(archivedNodeDetail.contract.find(row => row.key === 'output')?.value, nodes[0].contract.output, '已归档环节点契约同样不得截断到 72 字');
+  assert.deepEqual(archivedNode0.contract.files, nodes[0].contract.files, '已归档环节点 contract.files 不得丢失');
   assert.ok(archivedNodeDetail.evidence.length > 0, '已归档环节点点击仍保留证据列');
   assert.ok(slimRuns.every(item => snapshotIntact(item.authorizationSnapshot)), '精简列表不得破坏任何 run 的授权快照 digest 完整性');
+
+  // 直接调用 slimDagRing（500 字契约，含在途与已完结两种参数）均不得截断契约或丢弃 files
+  const longText = '契'.repeat(500);
+  const sampleRing = {
+    runId: 'dagrun-sample', project: '/work/p', planId: 'plan-s', status: 'running', createdAt: '2026-12-12T00:00:00Z',
+    ring: { segments: 1, percent: 50, gradient: 'conic-gradient(#000 0% 100%)' },
+    waves: [{ wave: 1, nodes: [{ id: 'n1', title: 'N1', statusKind: 'active' }] }],
+    nodes: [{
+      id: 'n1', title: 'N1', wave: 1, state: 'dev', statusLabel: '开发中', statusKind: 'active',
+      agent: 'codex', model: 'gpt-5.4', usageText: '费用 $0.01', summary: longText,
+      contract: { input: longText, output: longText, error_behavior: longText, acceptance_example: longText, files: ['src/a.mjs'] },
+      evidence: [{ kind: 'branch', label: '分支', value: 'feat/n1' }],
+    }],
+    summary: { totalWaves: 1, currentWave: 1, nodeCount: 1, doneCount: 0, slotsUsed: 1, quarantined: [], usageText: '费用 $0.01' },
+    empty: false, emptyReason: null,
+  };
+  for (const terminal of [false, true]) {
+    const slimmed = slimDagRing(sampleRing, { terminal });
+    assert.equal(slimmed.nodes[0].contract.input.length, 500);
+    assert.equal(slimmed.nodes[0].contract.output.length, 500);
+    assert.equal(slimmed.nodes[0].contract.error_behavior.length, 500);
+    assert.equal(slimmed.nodes[0].contract.acceptance_example.length, 500);
+    assert.deepEqual(slimmed.nodes[0].contract.files, ['src/a.mjs']);
+    assert.equal(slimmed.nodes[0].summary.length, 500);
+  }
 
   // Mac 桌面端从根 run.prs 派生节点完成与整链完成通知事件保持逐字兼容
   const desktopEvents = deriveNodeEventsFromDagRuns({ runs: slimRuns });
@@ -172,4 +209,24 @@ test('#909 listSlim 精简默认列表载荷 ≥70%，同时保持网页、手�
   const fullDetail = snap.get('dagrun-slim-0');
   assert.equal(fullDetail.run.nodes.length, 20);
   assert.equal(fullDetail.run.nodes[0].contract.output.length, 420);
+
+  // 新增同 (project, planId) 更新运行后，perRootCache 自动将旧最新归档环降级为 superseded 并为新环保留完整契约
+  const nextGrant = buildGrantRecord({
+    project: '/work/proj-1',
+    remoteUrl: 'https://github.com/example/proj-1.git',
+    planDigest: 'f'.repeat(64),
+    confirmedActionIds: [...ALLOWED_ACTIONS],
+  });
+  writeFileSync(path.join(dagDir, 'dagrun-slim-10.json'), JSON.stringify({
+    schema: 2, runId: 'dagrun-slim-10', project: '/work/proj-1', planId: 'plan-1', planDigest: 'f'.repeat(64),
+    nodeId: ROOT_NODE, role: 'dev', generation: 1, attempt: 1,
+    status: 'done', outcome: 'done', prs: [], nodes, publish: { nodes: {} },
+    remoteUrl: 'https://github.com/example/proj-1.git',
+    createdAt: '2026-12-12T00:59:00Z', updatedAt: '2026-12-12T01:59:00Z', finishedAt: '2026-12-12T01:59:00Z',
+    authorizationSnapshot: nextGrant,
+  }));
+  const nextSnap = await service.readSnapshot();
+  const nextSlim = nextSnap.listSlim();
+  assert.equal(nextSlim.find(r => r.runId === 'dagrun-slim-7').mobileSummary.ring.nodes[0].contract, undefined);
+  assert.equal(nextSlim.find(r => r.runId === 'dagrun-slim-10').mobileSummary.ring.nodes[0].contract.output, nodes[0].contract.output);
 });

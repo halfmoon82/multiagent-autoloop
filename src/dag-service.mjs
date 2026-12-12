@@ -603,10 +603,11 @@ function summarizeSingleRoot(raw, mine) {
   };
 }
 
-export function mobileDagSummaries(runs = [], nodeRuns = []) {
-  const list = Array.isArray(runs) ? runs : [];
+function groupNodeRunsByRoot(roots = [], nodeRuns = []) {
+  const list = Array.isArray(roots) ? roots : [];
   const allNodeRuns = Array.isArray(nodeRuns) ? nodeRuns : [];
-  const related = [...list, ...allNodeRuns];
+  const rootSet = new Set(list);
+  const related = [...list, ...allNodeRuns.filter(item => !rootSet.has(item))];
   const byDirectRoot = new Map();
   const legacyChildren = [];
   for (const item of allNodeRuns) {
@@ -622,7 +623,7 @@ export function mobileDagSummaries(runs = [], nodeRuns = []) {
   return list.map(run => {
     const raw = run && typeof run === 'object' && !Array.isArray(run) ? run : {};
     const runId = String(raw.runId ?? '').trim();
-    if (!runId) return null;
+    if (!runId) return { run, raw, runId: '', mine: [] };
     const rootId = raw.rootRunId || (!raw.supersedes ? runId : rootIdentity(raw, related));
     const directMine = (byDirectRoot.get(rootId) || []).filter(item =>
       !(item.project && item.project !== raw.project || item.planId && item.planId !== raw.planId),
@@ -634,23 +635,53 @@ export function mobileDagSummaries(runs = [], nodeRuns = []) {
       const candidates = list.filter(root => (!item.project || item.project === root.project) && (!item.planId || item.planId === root.planId));
       return candidates.length === 1 && candidates[0] === run;
     }) : [];
-    const mine = legacyMine.length ? [...directMine, ...legacyMine] : directMine;
-    return summarizeSingleRoot(raw, mine);
-  }).filter(Boolean);
+    return { run, raw, runId, mine: legacyMine.length ? [...directMine, ...legacyMine] : directMine };
+  });
 }
 
-const clipListText = (value, max) => {
-  const s = typeof value === 'string' ? value.trim() : String(value ?? '').trim();
-  return s.length > max ? `${s.slice(0, max)}…` : s;
-};
+export function mobileDagSummaries(runs = [], nodeRuns = []) {
+  return groupNodeRunsByRoot(runs, nodeRuns)
+    .map(({ raw, runId, mine }) => (runId ? summarizeSingleRoot(raw, mine) : null))
+    .filter(Boolean);
+}
 
-export function slimDagRing(ring, { terminal = false } = {}) {
+// 与 mobile/src/features/dag-ring/ring.mjs buildDagRingView 同口径识别每个 (project, planId) 最新任务环 runId：
+// 在途环与各任务环最新运行（含已归档最新环）完整保留四段契约、files、summary 与 evidence；
+// 仅已被同 (project, planId) 更新运行取代的历史终态记录省略契约/证据明细（App DAG 页从不选中被取代旧记录）。
+function latestRingRunIds(runs = []) {
+  const latest = new Map();
+  for (const item of Array.isArray(runs) ? runs : []) {
+    if (!item || typeof item !== 'object') continue;
+    const summary = item.mobileSummary && typeof item.mobileSummary === 'object' ? item.mobileSummary : null;
+    if (summary && !summary.ring) continue;
+    const project = String(summary?.project ?? item.project ?? '').trim();
+    const planId = String(summary?.planId ?? item.planId ?? '').trim();
+    const runId = String(summary?.runId ?? item.runId ?? '').trim();
+    if (!planId || !runId) continue;
+    const createdAt = String(summary?.createdAt ?? item.createdAt ?? '').trim();
+    const taskId = `dag:${project}:${planId}`;
+    const prev = latest.get(taskId);
+    if (!prev || createdAt > prev.createdAt || (createdAt === prev.createdAt && runId > prev.runId)) {
+      latest.set(taskId, { runId, createdAt });
+    }
+  }
+  return new Set([...latest.values()].map(entry => entry.runId));
+}
+
+function isSupersededRingRun(run, latestIds) {
+  const planId = String(run?.mobileSummary?.planId ?? run?.planId ?? '').trim();
+  const runId = String(run?.mobileSummary?.runId ?? run?.runId ?? '').trim();
+  return isTerminal(run?.status) && Boolean(planId) && Boolean(runId) && !latestIds.has(runId);
+}
+
+export function slimDagRing(ring, { superseded = false } = {}) {
   if (!ring || typeof ring !== 'object') return ring;
   const rawNodes = Array.isArray(ring.nodes) ? ring.nodes : [];
   const rawWaves = Array.isArray(ring.waves) ? ring.waves : [];
   const s = ring.summary && typeof ring.summary === 'object' ? ring.summary : {};
-  const contractCap = terminal ? 72 : 200;
   const nodes = rawNodes.map(node => {
+    const summary = typeof node.summary === 'string' ? node.summary.trim() : String(node.summary ?? '').trim();
+    const lastError = typeof node.lastError === 'string' ? node.lastError.trim() : String(node.lastError ?? '').trim();
     const base = {
       id: node.id,
       title: node.title,
@@ -664,22 +695,26 @@ export function slimDagRing(ring, { terminal = false } = {}) {
       agent: node.agent || '未上报',
       model: node.model || '未上报',
       usageText: node.usageText || '',
-      summary: clipListText(node.summary, 140),
+      summary,
+      ...(node.warnings ? { warnings: node.warnings } : {}),
+      ...(lastError ? { lastError } : {}),
     };
-    const c = node.contract && typeof node.contract === 'object' ? node.contract : {};
-    const contract = {};
-    for (const key of ['input', 'output', 'error_behavior', 'acceptance_example']) {
-      if (c[key]) contract[key] = clipListText(c[key], contractCap);
-    }
+    if (superseded) return base;
+    const c = node.contract && typeof node.contract === 'object' ? node.contract : null;
+    const contract = c ? {
+      input: String(c.input ?? '').trim(),
+      output: String(c.output ?? '').trim(),
+      error_behavior: String(c.error_behavior ?? '').trim(),
+      acceptance_example: String(c.acceptance_example ?? '').trim(),
+      files: Array.isArray(c.files) ? c.files.map(String) : [],
+    } : undefined;
     return {
       ...base,
-      ...(node.warnings ? { warnings: node.warnings } : {}),
-      ...(node.lastError ? { lastError: clipListText(node.lastError, contractCap) } : {}),
-      ...(Object.keys(contract).length ? { contract } : {}),
+      ...(contract ? { contract } : {}),
       ...(Array.isArray(node.evidence) && node.evidence.length ? { evidence: node.evidence } : {}),
     };
   });
-  const waves = rawWaves.map(w => ({
+  const waves = superseded ? [] : rawWaves.map(w => ({
     wave: w.wave,
     nodes: (Array.isArray(w.nodes) ? w.nodes : []).map(n => ({
       id: n.id,
@@ -713,9 +748,8 @@ export function slimDagRing(ring, { terminal = false } = {}) {
   };
 }
 
-export function slimDagListRun(run) {
+export function slimDagListRun(run, { superseded = false } = {}) {
   if (!run || typeof run !== 'object') return run;
-  const terminal = isTerminal(run.status);
   const prs = Array.isArray(run.prs)
     ? run.prs.map(pr => ({
       nodeId: pr?.nodeId,
@@ -728,7 +762,7 @@ export function slimDagListRun(run) {
   const ms = run.mobileSummary && typeof run.mobileSummary === 'object'
     ? {
       ...run.mobileSummary,
-      ...(run.mobileSummary.ring ? { ring: slimDagRing(run.mobileSummary.ring, { terminal }) } : {}),
+      ...(run.mobileSummary.ring ? { ring: slimDagRing(run.mobileSummary.ring, { superseded }) } : {}),
     }
     : null;
   return {
@@ -931,7 +965,11 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     const summaries = new Map(mobileDagSummaries(runs, all).map(summary => [summary.runId, summary]));
     return runs.map(run => toListRun(run, summaries.get(String(run.runId))));
   };
-  const listSlim = all => list(all).map(slimDagListRun);
+  const listSlim = all => {
+    const items = list(all);
+    const latestIds = latestRingRunIds(items);
+    return items.map(item => slimDagListRun(item, { superseded: isSupersededRingRun(item, latestIds) }));
+  };
   const get = (id, all) => {
     const run = getRoot(id, all);
     return { run, nodeRuns: all.filter(r => r.nodeId !== ROOT_NODE && belongsToRoot(r, run, all)) };
@@ -939,47 +977,36 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
   const buildCachedSnapshot = async (all, revision) => {
     if (cachedProjection && cachedProjection.revision === revision) return cachedProjection.view;
     const roots = all.filter(run => run.nodeId === ROOT_NODE);
-    const byDirectRoot = new Map();
-    const legacyChildren = [];
-    for (const item of all) {
-      if (!item || item.nodeId === ROOT_NODE) continue;
-      if (item.rootRunId) {
-        const bucket = byDirectRoot.get(item.rootRunId);
-        if (bucket) bucket.push(item);
-        else byDirectRoot.set(item.rootRunId, [item]);
-      } else {
-        legacyChildren.push(item);
-      }
-    }
+    const grouped = groupNodeRunsByRoot(roots, all);
+    const latestIds = latestRingRunIds(roots.filter(run => String(run?.runId ?? '').trim()));
     const fullList = [];
     const slimList = [];
     const detailById = new Map();
     let computedSinceYield = 0;
-    for (const rootRun of roots) {
-      const rootId = rootRun.rootRunId || (!rootRun.supersedes ? rootRun.runId : rootIdentity(rootRun, all));
-      const directMine = (byDirectRoot.get(rootId) || []).filter(r =>
-        r.project === rootRun.project && r.planId === rootRun.planId,
-      );
-      const legacyMine = legacyChildren.length
-        ? legacyChildren.filter(r => belongsToRoot(r, rootRun, all))
-        : [];
-      const mine = legacyMine.length ? [...directMine, ...legacyMine] : directMine;
+    for (const { run: rootRun, runId, mine } of grouped) {
       detailById.set(String(rootRun.runId), { run: rootRun, nodeRuns: mine });
+      const superseded = isSupersededRingRun(rootRun, latestIds);
 
       const hit = perRootCache.get(rootRun);
       if (hit && hit.mineRefs.length === mine.length && hit.mineRefs.every((ref, idx) => ref === mine[idx])) {
         fullList.push(hit.fullItem);
-        slimList.push(hit.slimItem);
+        if (hit.superseded === superseded) {
+          slimList.push(hit.slimItem);
+        } else {
+          const slimItem = slimDagListRun(hit.fullItem, { superseded });
+          perRootCache.set(rootRun, { mineRefs: mine, fullItem: hit.fullItem, slimItem, superseded });
+          slimList.push(slimItem);
+        }
         continue;
       }
       if (computedSinceYield >= 8) {
         computedSinceYield = 0;
         await new Promise(resolve => setImmediate(resolve));
       }
-      const summary = summarizeSingleRoot(rootRun, mine);
+      const summary = runId ? summarizeSingleRoot(rootRun, mine) : null;
       const fullItem = toListRun(rootRun, summary);
-      const slimItem = slimDagListRun(fullItem);
-      perRootCache.set(rootRun, { mineRefs: mine, fullItem, slimItem });
+      const slimItem = slimDagListRun(fullItem, { superseded });
+      perRootCache.set(rootRun, { mineRefs: mine, fullItem, slimItem, superseded });
       fullList.push(fullItem);
       slimList.push(slimItem);
       computedSinceYield += 1;

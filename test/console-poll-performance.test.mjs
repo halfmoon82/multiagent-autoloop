@@ -13,6 +13,7 @@ import { SessionArchive } from '../src/session-archive.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { createProjectionCache } from '../src/hub-state-cache.mjs';
 import { resetHubStateCache } from '../src/hub.mjs';
+import { buildDagRingView, selectRing, buildNodeDetailView } from '../mobile/src/features/dag-ring/index.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 function rawGet(baseUrl, pathname, headers = {}) {
@@ -66,9 +67,11 @@ function seedFiftyByTwentyFixture(baseDir) {
   const rootIds = [];
   const sampleNodeRuns = [];
   for (let r = 0; r < 50; r++) {
-    const project = path.join(baseDir, 'projects', `proj-${r}`);
+    const planIndex = r % 10;
+    const project = path.join(baseDir, 'projects', `proj-${planIndex % 5}`);
+    const planId = `plan-${planIndex}`;
     const planDigest = String(r).padStart(64, 'a');
-    const remoteUrl = `https://github.com/example/proj-${r}.git`;
+    const remoteUrl = `https://github.com/example/proj-${planIndex % 5}.git`;
     const grant = buildGrantRecord({ project, remoteUrl, planDigest, confirmedActionIds: [...ALLOWED_ACTIONS] });
     const rootId = `dagrun-root-${String(r).padStart(3, '0')}`;
     rootIds.push(rootId);
@@ -80,16 +83,16 @@ function seedFiftyByTwentyFixture(baseDir) {
       const nrId = `dagrun-node-${String(r).padStart(3, '0')}-${String(n).padStart(2, '0')}`;
       if (r === 49 && n === 19) sampleNodeRuns.push(nrId);
       writeFileSync(path.join(dagDir, `${nrId}.json`), JSON.stringify({
-        schema: 2, runId: nrId, rootRunId: rootId, project, planId: `plan-${r}`, planDigest,
+        schema: 2, runId: nrId, rootRunId: rootId, project, planId, planDigest,
         nodeId, role: 'dev', generation: 1, attempt: 1, status: 'done', slot: null, failures: 0, outcome: 'done',
         createdAt: '2026-12-12T00:00:00Z', updatedAt: '2026-12-12T00:10:00Z',
         authorizationSnapshot: grant, hub: { hubRun: r * 20 + n + 1 },
       }));
       pubNodes[nodeId] = { state: terminal || n < 10 ? 'accepted' : 'dev', slot: (n % 5) + 1, branch: `feat/${nodeId}`, mergeCommit: 'a'.repeat(40) };
-      prs.push({ nodeId, prUrl: `https://github.com/example/proj-${r}/pull/${n + 1}`, state: 'merged', mergeCommit: 'a'.repeat(40), mergedAt: '2026-12-12T00:10:00Z' });
+      prs.push({ nodeId, prUrl: `https://github.com/example/proj-${planIndex % 5}/pull/${n + 1}`, state: 'merged', mergeCommit: 'a'.repeat(40), mergedAt: '2026-12-12T00:10:00Z' });
     }
     writeFileSync(path.join(dagDir, `${rootId}.json`), JSON.stringify({
-      schema: 2, runId: rootId, project, planId: `plan-${r}`, planDigest,
+      schema: 2, runId: rootId, project, planId, planDigest,
       nodeId: ROOT_NODE, role: 'dev', generation: 1, attempt: 1,
       status: terminal ? 'done' : 'running', slot: null, failures: 0, outcome: terminal ? 'done' : null,
       prs, nodes, publish: { nodes: pubNodes }, remoteUrl,
@@ -100,7 +103,7 @@ function seedFiftyByTwentyFixture(baseDir) {
     }));
   }
 
-  return { root, dagDir, rulesFile, rootIds, targetNodeRunId: sampleNodeRuns[0] };
+  return { root, dagDir, rulesFile, rootIds, nodes, targetNodeRunId: sampleNodeRuns[0] };
 }
 
 test('#909 50 run×20 nodeRun 三客户端 6 轮轮询：未变化零重复全量解析序列化、条件 304/无条件 200+jsonBuffer、默认列表减重 ≥70%、tick 延迟 ≤ 间隔两倍、源变化与损坏即刻响应', async t => {
@@ -152,6 +155,23 @@ test('#909 50 run×20 nodeRun 三客户端 6 轮轮询：未变化零重复全�
   assert.equal(slimInitial.status, 200);
   const reduction = 1 - slimInitial.body.byteLength / fullRes.body.byteLength;
   assert.ok(reduction >= 0.70, `默认列表字节减少应 >=70%，实测 ${(reduction * 100).toFixed(1)}% (${fullRes.body.byteLength} -> ${slimInitial.body.byteLength})`);
+
+  // 验证手机 App 经 /api/mobile/api/dag-runs（无 full=1）读取在途环与已归档环时，节点契约四段与 files 完整无截断
+  const mobileInitial = await rawGet(url, '/api/mobile/api/dag-runs', { 'x-device-token': mobileDevice.deviceToken });
+  assert.equal(mobileInitial.status, 200);
+  const mobileRuns = JSON.parse(mobileInitial.body.toString('utf8')).runs;
+  const appRingView = buildDagRingView({ available: { 'dag-runs': true }, errors: {}, dagRuns: mobileRuns });
+  assert.equal(appRingView.rings.items.length, 2);
+  assert.equal(appRingView.rings.archived.length, 8);
+  for (const ringEntry of [appRingView.rings.items[0], appRingView.rings.archived[0]]) {
+    const selected = selectRing(appRingView, ringEntry.taskId).selected;
+    const detail0 = buildNodeDetailView(selected.nodes[0]);
+    assert.equal(detail0.contract.find(row => row.key === 'input')?.value, fixture.nodes[0].contract.input);
+    assert.equal(detail0.contract.find(row => row.key === 'output')?.value, fixture.nodes[0].contract.output);
+    assert.equal(detail0.contract.find(row => row.key === 'error_behavior')?.value, fixture.nodes[0].contract.error_behavior);
+    assert.equal(detail0.contract.find(row => row.key === 'acceptance_example')?.value, fixture.nodes[0].contract.acceptance_example);
+    assert.deepEqual(selected.nodes[0].contract.files, fixture.nodes[0].contract.files);
+  }
 
   const detailRes = await rawGet(url, `/api/dag-runs/${fixture.rootIds[0]}`);
   assert.equal(detailRes.status, 200);
