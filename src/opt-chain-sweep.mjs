@@ -758,6 +758,11 @@ export async function runOptChainStage({ root, platform, events, manager, resolv
   const event = matches[0];
   const detail = typeof event.detail === 'string' ? JSON.parse(event.detail) : event.detail;
   const chain = readState(root).chains[detail?.chainId];
+  // 链已终结（失败/完成/已回传）时，Hub 对旧棒次的重派只是过期回放：不再执行也不报错，
+  // 否则 Hub 会按失败连续重试直至发卡打扰主人（2026-12-12 卡片 411 实证）。
+  if (chain && detail.platform === platform && (chain.status !== 'active' || chain.reported)) {
+    return `优化链已终结（${chain.status}），过期棒次跳过`;
+  }
   if (!chain || chain.status !== 'active' || chain.reported || detail.platform !== platform || chain.roster.stages[chain.stage]?.id !== platform) throw new Error('优化平台或链状态不符');
   const expected = buildOptStageEvent(chain);
   if (event.id !== expected.id || event.detail !== expected.detail || chain.eventId !== expected.id) throw new Error('优化事件已过期或与登记合同不符');

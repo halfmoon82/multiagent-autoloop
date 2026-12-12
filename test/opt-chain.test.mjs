@@ -365,3 +365,17 @@ test('stage worker isolates prompt from human design guidance, ignores decision 
   const promptText = stagePrompts[0].params.prompt.map(p => p.text).join('\n');
   assert.doesNotMatch(promptText, /【产品决策卡】|product-spec/);
 });
+
+test('stale stage replay after the chain is terminal is a no-op instead of a retryable failure', async t => {
+  const h = harness(t); const chain = await register(h);
+  const file = path.join(h.root, 'opt-chain-state.json');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  state.chains[chain.id].status = 'failed'; state.chains[chain.id].reported = true;
+  writeFileSync(file, JSON.stringify(state));
+  let started = 0;
+  const manager = { start: async () => { started++; return { id: 'x' }; }, list: () => [], close: async () => {} };
+  const out = await runOptChainStage({ root: h.root, platform: 'creative-custom', events: [h.events[0]], manager, resolveLaunch: async () => ({ use: 'acp' }) });
+  assert.match(out, /已终结/);
+  assert.equal(started, 0);
+  await assert.rejects(runOptChainStage({ root: h.root, platform: 'critic-custom', events: [h.events[0]], manager }), /平台|platform/);
+});
