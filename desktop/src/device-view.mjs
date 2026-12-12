@@ -86,6 +86,10 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       }
       const remote = desktopDevicePath(request.method, pathname);
       if (!remote) return fail(403, '此操作需要在控制台浏览器中完成');
+      const startingAudit = request.method === 'POST' && pathname === '/api/source-audits';
+      const uncertainAudit = () => Response.json({
+        error: '控制台响应超时，体检可能已在后台开始，请在列表里查看', code: 'SOURCE_AUDIT_START_UNCERTAIN',
+      }, { status: 502 });
       const headers = { 'x-device-token': token, 'x-console-request': '1' };
       const contentType = request.headers.get('content-type');
       if (contentType) headers['content-type'] = contentType;
@@ -118,19 +122,22 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           ? inlineTypes.get(path.extname(url.searchParams.get('path') || '').toLowerCase()) : null;
         if (!binary && !/^application\/json(?:;|$)/i.test(type)) {
           await response.body?.cancel();
-          return fail(502, '控制台没有返回设备接口响应');
+          return startingAudit ? uncertainAudit() : fail(502, '控制台没有返回设备接口响应');
         }
         if (remote === `${deviceApi}/desktop-plugins` && response.status === 404) {
           await response.body?.cancel();
           return fail(404, '当前控制台版本尚未提供 Mac 插件接口，请更新控制台服务');
         }
+        if (startingAudit) return Response.json(await response.json(), { status: response.status, headers: {
+          'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
+        } });
         return new Response(response.body, { status: response.status, headers: {
           'content-type': inlineType || (binary ? 'application/octet-stream' : 'application/json; charset=utf-8'),
           'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
           ...(binary && !inlineType ? { 'content-disposition': response.headers.get('content-disposition') || 'attachment' } : {}),
         } });
       } catch {
-        return fail(502, '无法连接控制台设备接口');
+        return startingAudit ? uncertainAudit() : fail(502, '无法连接控制台设备接口');
       }
     }
 
