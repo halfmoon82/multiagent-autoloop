@@ -12,6 +12,7 @@ import { nativeFullAccessCapability } from './session-full-access.mjs';
 import { canonicalPlatformId } from './platform-models.mjs';
 import { runtimeValidationContext } from './acp-runtime-validation.mjs';
 import { captureBillingSnapshot } from './billing-snapshot.mjs';
+import { resolveRunContinuationId } from './pr-review-sweep.mjs';
 
 export function resolveDagWorkerContext(config, context) {
   if (!config.root || !context || typeof context.runId !== 'string') throw new Error('DAG 工作区资料缺失');
@@ -81,7 +82,40 @@ const requestIdentity = id => {
 
 export function isDeterministicResumeRejection(error) {
   const message = String(error?.message ?? error ?? '');
-  return /requires a completed matching worker request|\[resume-rejected\]|resume is only supported for scheduling or receipt repair|resume session is unavailable|DAG (?:已取消\/终结|派发资料过期|worktree 与控制器分配工作区不符)/.test(message);
+  return /requires a completed matching worker request|\[resume-rejected\]|resume is only supported for scheduling or receipt repair|resume session is unavailable|ACP 不支持恢复原会话|DAG (?:已取消\/终结|派发资料过期|worktree 与控制器分配工作区不符)/.test(message);
+}
+
+export function extractPriorReviewContext(events, stateRoot = null) {
+  for (const event of events || []) {
+    if (typeof event?.type !== 'string' || !event.type.endsWith('.pr.review')) continue;
+    let detail;
+    try { detail = typeof event.detail === 'string' ? JSON.parse(event.detail) : event.detail; } catch { continue; }
+    if (!detail || typeof detail !== 'object') continue;
+    const prior = detail.priorReview && typeof detail.priorReview === 'object' ? detail.priorReview : null;
+    if (!prior) continue;
+    let continuationId = [prior.continuationId, prior.session, prior.requestId]
+      .find(v => typeof v === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(v.trim()))?.trim()?.toLowerCase() || null;
+    if (!continuationId && stateRoot && prior.runId != null) {
+      continuationId = resolveRunContinuationId(stateRoot, { id: prior.runId })?.toLowerCase() || null;
+    }
+    let summary = typeof prior.summary === 'string' ? prior.summary.trim() : '';
+    if (!summary && stateRoot && continuationId) {
+      try {
+        const saved = JSON.parse(readFileSync(path.join(stateRoot, 'console-worker-continuations', `${continuationId}.json`), 'utf8'));
+        if (typeof saved?.reply === 'string') summary = saved.reply.trim().slice(0, 2000);
+      } catch { /* ignore */ }
+    }
+    return {
+      runId: prior.runId ?? null,
+      round: Number(detail.round) || (Number(prior.round) ? Number(prior.round) + 1 : 2),
+      priorRound: Number(prior.round) || 1,
+      headSha: prior.headSha || null,
+      verdict: prior.verdict || null,
+      summary,
+      continuationId,
+    };
+  }
+  return null;
 }
 
 export function recordWorkerFailureTrack(root, id, { initialFailure = null, recoveryFailure = null, invalidateContinuation = false } = {}) {
@@ -322,7 +356,7 @@ export class ConsoleWorkerRequests {
       .then(session => { entry.session = session; return session; })
       .catch(error => {
         const message = String(error?.message ?? error);
-        if (body.resume && /session\/load|loadSession|session not found|unknown session|invalid session/i.test(message)) {
+        if (body.resume && /ACP 不支持恢复原会话|session\/load|loadSession|(?:session|conversation|thread).*(?:not found|does not exist|expired|unavailable|invalid)|no\s+(?:session|conversation|thread|rollout)\b.*\bfound|(?:failed|unable)\s+to\s+(?:load|resume|restore)\s+(?:session|conversation|thread|rollout)|method not found|resource not found|unknown session|invalid session/i.test(message)) {
           const rejectMsg = `resume or receipt repair requires a completed matching worker request (${message})`;
           recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
             recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
@@ -417,7 +451,17 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       if (typeof project === 'string' && path.isAbsolute(project)) return project;
       const cardId = Number(/^scheduling:card-delegate:([0-9]+)$/.exec(schedulingEvents[index]?.subject || '')?.[1]);
       if (!stateRoot || !Number.isSafeInteger(cardId) || cardId <= 0) return project;
-      return resolveProjectFromRunCwd(stateRoot, { id: cardId }) ?? project;
+      let fallbackOpts;
+      if (stateRoot.includes(`${path.sep}.worktrees${path.sep}`) && !existsSync(path.join(stateRoot, 'config.json'))) {
+        try {
+          const rulesList = JSON.parse(readFileSync(path.join(stateRoot, 'rules.json'), 'utf8'))?.rules || [];
+          const roots = rulesList
+            .map(r => r?.cwd)
+            .filter(c => typeof c === 'string' && isWithin(stateRoot, c) && !path.relative(stateRoot, c).split(path.sep).includes('.worktrees'));
+          if (roots.length) fallbackOpts = { projectRoots: roots };
+        } catch { /* ignore */ }
+      }
+      return resolveProjectFromRunCwd(stateRoot, { id: cardId }, fallbackOpts) ?? project;
     });
     if (resolved.some(project => typeof project !== 'string' || !path.isAbsolute(project) || project !== resolved[0])) throw new Error(`调度项目资料缺失或不一致（${schedulingEvents.map(event => event.subject || event.id).join('、')}）`);
     cwd = resolved[0];
@@ -443,7 +487,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     }
   }
   if (turn.access !== 'edit') throw new Error('console-acp requires explicit edit access');
-  const requestId = randomUUID();
+  let requestId = randomUUID();
   const request = async (endpoint, body, requestSignal = signal) => {
     if (requestFn) {
       const deadline = requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(requestTimeoutMs)]) : AbortSignal.timeout(requestTimeoutMs);
@@ -471,13 +515,42 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     // 1 秒内反复失败（2026-12-09 run-35839、2026-12-10 run-36687/36083）。
     // 只有「确定续不上」（没有已完成档案/身份不符）时不预发；其它失败（控制台临时错误、网络）
     // 保持旧语义：报原会话已开始，让 Hub 稍后在同一会话重试，避免用空上下文另开一段。
-    try {
-      session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession,
-        ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
-    } catch (error) {
-      const gone = isDeterministicResumeRejection(error);
-      if (turn.resume && !gone) emit({ session: turn.resume, started: true });
-      throw error;
+    const priorReview = (!turn.resume && !scheduling && !dagContext) ? extractPriorReviewContext(events, stateRoot) : null;
+    if (priorReview) {
+      let resumed = false;
+      if (priorReview.continuationId) {
+        const resumePrompt = `${turn.prompt}\n\n【复审续接指引（第 ${priorReview.round} 轮）】已续接上一轮审阅会话（第 ${priorReview.priorRound} 轮，基准 head: ${priorReview.headSha || '未知'}）。请拉取最新提交核对返工增量改动是否逐条消除上一轮 P0–P2 且未引入新回归，并使用本轮新的唯一 holder 重新占位后输出本轮结论。`;
+        try {
+          session = await request('/api/worker-sessions', {
+            requestId, command: turn.command, model: turn.model, cwd, prompt: resumePrompt,
+            resume: priorReview.continuationId, scheduling: false, parentSession: null,
+            ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}),
+          });
+          resumed = true;
+        } catch (error) {
+          if (!isDeterministicResumeRejection(error)) throw error;
+          await request(`/api/worker-sessions/${requestId}/cancel`, {}, null).catch(() => {});
+          requestId = randomUUID();
+        }
+      }
+      if (!resumed) {
+        const fallbackSummary = priorReview.summary || priorReview.verdict || '（上一轮未留下文本摘要，请结合 PR 评论核对）';
+        const fallbackPrompt = `${turn.prompt}\n\n【复审回退上下文（第 ${priorReview.round} 轮新开独立审阅）】上一轮审阅会话不可续接，已自动回退新开独立审阅。上一轮（第 ${priorReview.priorRound} 轮${priorReview.runId != null ? `，run ${priorReview.runId}` : ''}，基准 head: ${priorReview.headSha || '未知'}）结论摘要如下（作为返工核对线索，仍须以非作者独立视角核实当前最新代码与测试）：\n${fallbackSummary}`;
+        session = await request('/api/worker-sessions', {
+          requestId, command: turn.command, model: turn.model, cwd, prompt: fallbackPrompt,
+          scheduling: false, parentSession: null,
+          ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}),
+        });
+      }
+    } else {
+      try {
+        session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession,
+          ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
+      } catch (error) {
+        const gone = isDeterministicResumeRejection(error);
+        if (turn.resume && !gone) emit({ session: turn.resume, started: true });
+        throw error;
+      }
     }
     emit({ session: requestId, started: true });
     for (;;) {

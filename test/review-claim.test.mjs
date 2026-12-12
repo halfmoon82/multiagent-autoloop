@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createReviewClaims, parseClaims, claimMarker } from '../src/review-claim.mjs';
+import { createReviewClaims, parseClaims, claimMarker, hubReviewHolder, parseHubReviewHolder } from '../src/review-claim.mjs';
 
 // 假 gh：内存里维护 PR 的 head 与评论列表，按调用顺序给评论打服务器时间。
 function fakeGh({ head = 'aaa1111', comments = [], clock = { t: Date.parse('2026-11-19T03:00:00Z') } } = {}) {
@@ -379,4 +379,42 @@ test('merge-cleanup：pr view 网络失败同样走登记而非抛错，报告�
   assert.equal(result.cleanup.registered, true);
   assert.equal(gh.state.deleteAttempts, 0);
   assert.match(result.cleanup.guide, /network down/);
+});
+
+test('Hub 审阅持有者标识：生成与解析真实 runId/attempt，拒绝误把单段 PR 号或手工持有者当 runId（#938）', async () => {
+  assert.equal(hubReviewHolder(7012, 2), 'hub-pr-review-7012-2');
+  assert.deepEqual(parseHubReviewHolder('hub-pr-review-7012-2'), {
+    holder: 'hub-pr-review-7012-2',
+    runId: '7012',
+    attempt: 2,
+  });
+  assert.deepEqual(parseHubReviewHolder('hub-pr-review-rv1-1'), {
+    holder: 'hub-pr-review-rv1-1',
+    runId: 'rv1',
+    attempt: 1,
+  });
+  assert.equal(parseHubReviewHolder('hub-pr-review-42'), null, '旧式只拼单段 PR 号的标识不得误解析成 Hub runId');
+  assert.equal(parseHubReviewHolder('codex-9f94e800'), null);
+  assert.equal(parseHubReviewHolder('hub-dag-review-node'), null);
+  assert.equal(parseHubReviewHolder(''), null);
+
+  const gh = fakeGh({
+    head: 'def5678',
+    comments: [{ body: claimMarker({ holder: 'hub-pr-review-7012-2', head: 'def5678', state: 'active' }), createdAt: '2026-11-19T02:58:00Z' }],
+  });
+  const claims = createReviewClaims({ runner: gh.runner, ...at('2026-11-19T03:00:00Z') });
+  const inspected = await claims.inspect({ pr: '116', repo: 'owner/repo' });
+  assert.equal(inspected.state, 'OPEN');
+  assert.equal(inspected.head, 'def5678');
+  assert.equal(inspected.active?.holder, 'hub-pr-review-7012-2');
+  assert.equal(inspected.live.length, 1);
+
+  // 同一 Hub runId 的更高 attempt 重试时可自动接替已死的低 attempt 占位；不同 runId 或低 attempt 仍被拒。
+  const lower = await claims.claim({ pr: '116', repo: 'owner/repo', holder: 'hub-pr-review-7012-1' });
+  assert.deepEqual(lower, { ok: false, reason: 'held', holder: 'hub-pr-review-7012-2' });
+  const otherRun = await claims.claim({ pr: '116', repo: 'owner/repo', holder: 'hub-pr-review-7099-3' });
+  assert.deepEqual(otherRun, { ok: false, reason: 'held', holder: 'hub-pr-review-7012-2' });
+  const retry = await claims.claim({ pr: '116', repo: 'owner/repo', holder: 'hub-pr-review-7012-3' });
+  assert.equal(retry.ok, true, '同 runId 更高 attempt 重试必须自动接替已结束的低 attempt 占位');
+  assert.equal((await claims.inspect({ pr: '116', repo: 'owner/repo' })).active?.holder, 'hub-pr-review-7012-3');
 });

@@ -23,6 +23,9 @@ const HOLDER = /^[A-Za-z0-9._:-]{1,64}$/;
 const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 const SHA = /^[0-9a-f]{7,40}$/;
 const MARK = /<!-- review-claim:v1 (\{[^\n]*?\}) -->/;
+const HUB_REVIEW_RUN_SEG = /^[A-Za-z0-9._:]{1,40}$/;
+const HUB_REVIEW_ATTEMPT = /^[1-9][0-9]{0,5}$/;
+const HUB_REVIEW_HOLDER_RE = /^hub-pr-review-([A-Za-z0-9._:]+?)-([1-9][0-9]*)$/;
 export const DEFAULT_TTL_MS = 3 * 3600_000;
 
 const check = (re, value, label) => {
@@ -33,6 +36,25 @@ const check = (re, value, label) => {
 
 // DAG 节点审阅占位的持有者标识：DAG自动审阅规则按此占位，控制器合并时只认这一个标识（跨模块约定，只在这里定义）。
 export const dagReviewHolder = nodeId => `hub-dag-${String(nodeId)}`;
+
+// Hub PR 审阅链占位的真实持有者标识：包含本轮 Hub runId 与 attempt，便于终态/僵死取消时精确识别并自动释放。
+export function hubReviewHolder(runId, attempt = 1) {
+  const validRun = check(HUB_REVIEW_RUN_SEG, runId, 'Hub runId');
+  const validAttempt = check(HUB_REVIEW_ATTEMPT, attempt, 'attempt');
+  return check(HOLDER, `hub-pr-review-${validRun}-${validAttempt}`, '持有者');
+}
+
+// 从 PR 有效占位的 holder 解析 Hub runId 与 attempt；旧式单段 PR 号或人工会话持有者返回 null，避免误伤。
+export function parseHubReviewHolder(holder) {
+  const text = String(holder ?? '').trim();
+  if (!HOLDER.test(text)) return null;
+  const match = HUB_REVIEW_HOLDER_RE.exec(text);
+  if (!match) return null;
+  const rawRunId = match[1];
+  const runId = /^[1-9][0-9]*$/.test(rawRunId) ? String(Number(rawRunId)) : (/^\d+$/.test(rawRunId) ? null : rawRunId);
+  if (!runId) return null;
+  return { holder: text, runId, attempt: Number(match[2]) };
+}
 
 export function claimMarker({ holder, head, state }) {
   return `<!-- review-claim:v1 ${JSON.stringify({ holder, head, state })} -->\n审阅占位：${state === 'active' ? `${holder} 正在审阅（head ${head}）` : `${holder} 已释放`}`;
@@ -110,8 +132,20 @@ export function createReviewClaims({ runner = defaultRunner, gh = 'gh', now = ()
     validateTarget(input);
     const before = await view(input);
     if (before.state && before.state !== 'OPEN') return { ok: false, reason: 'not-open', state: before.state };
-    const current = parseClaims(before.comments, now(), ttlMs).active;
-    if (current && current.holder !== holder) return { ok: false, reason: 'held', holder: current.holder };
+    const beforeClaims = parseClaims(before.comments, now(), ttlMs);
+    const current = beforeClaims.active;
+    if (current && current.holder !== holder) {
+      const curHub = parseHubReviewHolder(current.holder);
+      const nextHub = parseHubReviewHolder(holder);
+      const supersedesSameRun = Boolean(curHub && nextHub && curHub.runId === nextHub.runId && nextHub.attempt > curHub.attempt);
+      if (!supersedesSameRun) return { ok: false, reason: 'held', holder: current.holder };
+      for (const stale of beforeClaims.live) {
+        const staleHub = parseHubReviewHolder(stale.holder);
+        if (staleHub && staleHub.runId === nextHub.runId && staleHub.attempt < nextHub.attempt) {
+          await comment(input, claimMarker({ holder: stale.holder, head: stale.head, state: 'released' }));
+        }
+      }
+    }
     await comment(input, claimMarker({ holder, head: before.headRefOid, state: 'active' }));
     const after = await view(input);
     const winner = parseClaims(after.comments, now(), ttlMs).active;
@@ -160,5 +194,11 @@ export function createReviewClaims({ runner = defaultRunner, gh = 'gh', now = ()
     return { ok: true, head: pr.headRefOid, ...(warning ? { warning } : {}) };
   }
 
-  return { claim, release, merge };
+  async function inspect(input) {
+    const pr = await view(input);
+    const { active, live } = parseClaims(pr.comments, now(), ttlMs);
+    return { state: pr.state || null, head: pr.headRefOid || null, active, live };
+  }
+
+  return { claim, release, merge, inspect };
 }
