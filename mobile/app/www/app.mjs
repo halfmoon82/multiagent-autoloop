@@ -115,6 +115,29 @@ export function createBackGuard({ now = () => Date.now(), windowMs = 2500 } = {}
   };
 }
 
+export function formatMobileCardAnswer(card) {
+  if (!card || typeof card !== 'object') return '—';
+  const opts = Array.isArray(card.options) ? card.options : [];
+  if (Number.isInteger(card.choice) && opts[card.choice] !== undefined) return String(opts[card.choice]);
+  if (typeof card.choice === 'string' && /^\d+$/.test(card.choice.trim()) && opts[Number(card.choice.trim())] !== undefined) {
+    return String(opts[Number(card.choice.trim())]);
+  }
+  if (card.answer && typeof card.answer === 'object') {
+    const idx = Number(card.answer.choice);
+    if (Number.isInteger(idx) && opts[idx] !== undefined) return String(opts[idx]);
+    const txt = String(card.answer.text ?? card.answer.choice ?? '').trim();
+    if (txt) return txt;
+  }
+  const direct = String(card.answer ?? card.choice ?? '').trim();
+  return direct || '—';
+}
+
+function shortProjectLabel(project) {
+  const raw = String(project || '').trim().replace(/\/+$/, '');
+  if (!raw) return '未识别';
+  return raw.split('/').filter(Boolean).pop() || raw;
+}
+
 function boot() {
   const $ = id => document.getElementById(id);
   const els = {
@@ -195,10 +218,69 @@ function boot() {
   const startup = createStartupTimeline({ sink: entry => { try { console.info(`[autoloop-startup] ${JSON.stringify(entry)}`); } catch { /* 日志不可用不影响启动 */ } } });
   window.__autoloopStartup = () => startup.entries();
   startup.mark('boot');
+  let mobileCardEpoch = 0;
+  let latestMobileCards = [];
+  let activeMobileTodosError = '';
+  const mobileSubmittingCards = new Map();
+  const mobileInFlightFetch = new Set();
+  const mobileAnsweredReceipts = new Map();
+  const mobileDismissedIds = new Set();
+  let renderMobileDecidedCards = () => {};
+  let syncMobileErrorBanners = () => {};
+  let showMobileTodosBanner = () => {};
+  let syncMobilePostLoadDom = () => {};
+
   const getClient = () => {
     const base = consoleBase();
     if (!client || clientBase !== base || clientTokens !== tokenStore) {
-      client = createMobileClient({ base, state, tokenStore, onTransportError, timeline: startup }); // 内部强制 HTTPS / 站点根校验
+      const rawClient = createMobileClient({ base, state, tokenStore, onTransportError, timeline: startup }); // 内部强制 HTTPS / 站点根校验
+      const origApi = rawClient.api.bind(rawClient);
+      rawClient.api = async key => {
+        const epochAtStart = mobileCardEpoch;
+        try {
+          const data = await origApi(key);
+          if (key === 'state' && data && typeof data === 'object') {
+            activeMobileTodosError = '';
+            latestMobileCards = Array.isArray(data.cards) ? data.cards : [];
+            for (const [id, receipt] of mobileAnsweredReceipts) {
+              const found = latestMobileCards.find(item => String(item?.id) === id);
+              if (epochAtStart >= receipt.epoch && (!found || found.state === 'closed')) {
+                mobileAnsweredReceipts.delete(id);
+              }
+            }
+            for (const id of [...mobileDismissedIds]) {
+              const found = latestMobileCards.find(item => String(item?.id) === id);
+              if (!found || found.state === 'closed') mobileDismissedIds.delete(id);
+            }
+            if (state.connection === 'online' && els.connectionError) els.connectionError.textContent = '';
+            setTimeout(() => {
+              syncMobileErrorBanners('core');
+              syncMobilePostLoadDom();
+            }, 0);
+          } else if (key === 'sessions') {
+            setTimeout(() => syncMobileErrorBanners('sessions'), 0);
+          } else {
+            setTimeout(() => {
+              syncMobileErrorBanners(false);
+              syncMobilePostLoadDom();
+            }, 0);
+          }
+          return data;
+        } catch (err) {
+          if (key === 'state') {
+            const msg = String(err?.message || err || '读取失败');
+            activeMobileTodosError = `读取失败：${msg}`;
+            setTimeout(() => showMobileTodosBanner(activeMobileTodosError), 0);
+          } else {
+            setTimeout(() => {
+              syncMobileErrorBanners(false);
+              syncMobilePostLoadDom();
+            }, 0);
+          }
+          throw err;
+        }
+      };
+      client = rawClient;
       clientBase = base;
       clientTokens = tokenStore;
     }
@@ -939,6 +1021,259 @@ function boot() {
     bindMessage = event?.detail?.message || '安全存储不可用，请重新扫码绑定';
     render();
   });
+
+  // ---- 卡片即时反馈、已回答未结案展示与旧报错关闭（card-answer-feedback #931）----
+  syncMobileErrorBanners = (clearTarget = false) => {
+    for (const banner of document.querySelectorAll('#app-main .core-banner, #app-main .sessions-banner')) {
+      if ((clearTarget === true || clearTarget === 'core') && banner.classList.contains('core-banner')) banner.hidden = true;
+      if ((clearTarget === true || clearTarget === 'sessions') && banner.classList.contains('sessions-banner')) banner.hidden = true;
+      if (!banner.querySelector('[data-dismiss-banner]')) {
+        const dismiss = make('button', { type: 'button', className: 'core-banner-dismiss', title: '关闭报错' }, '×');
+        dismiss.setAttribute('aria-label', '关闭报错');
+        dismiss.dataset.dismissBanner = '';
+        banner.appendChild(dismiss);
+      }
+    }
+  };
+  showMobileTodosBanner = text => {
+    const banner = document.querySelector('#page-todos .core-banner');
+    if (!banner) return;
+    const msgEl = banner.querySelector('.core-banner-text');
+    if (msgEl) msgEl.textContent = String(text || '操作失败');
+    banner.hidden = false;
+    syncMobileErrorBanners(false);
+  };
+
+  const setCardSubmittingDom = (cardId, answerText) => {
+    const cardEl = document.querySelector(`#page-todos [data-card-id="${CSS.escape(String(cardId))}"]`);
+    if (!cardEl) return;
+    cardEl.dataset.state = 'submitting';
+    let statusEl = cardEl.querySelector('[data-card-feedback]');
+    if (!statusEl) {
+      statusEl = make('p', { className: 'core-answer-status' });
+      statusEl.dataset.cardFeedback = '';
+      statusEl.setAttribute('role', 'status');
+      statusEl.setAttribute('aria-live', 'polite');
+      const errEl = cardEl.querySelector('[data-card-error]');
+      if (errEl) cardEl.insertBefore(statusEl, errEl);
+      else cardEl.appendChild(statusEl);
+    }
+    statusEl.textContent = '已提交，等会话接手';
+    statusEl.hidden = false;
+    if (answerText) statusEl.dataset.answer = answerText;
+  };
+
+  const clearCardSubmittingDom = cardId => {
+    const cardEl = document.querySelector(`#page-todos [data-card-id="${CSS.escape(String(cardId))}"]`);
+    if (!cardEl) return;
+    delete cardEl.dataset.state;
+    cardEl.querySelector('[data-card-feedback]')?.remove();
+  };
+
+  renderMobileDecidedCards = () => {
+    const todosPage = document.getElementById('page-todos');
+    if (!todosPage) return;
+    let host = document.getElementById('mobile-decided-cards');
+    if (!host) {
+      host = make('div', { id: 'mobile-decided-cards', className: 'mobile-decided-cards' });
+      const todosSection = todosPage.querySelector('[data-core-section="todos"]');
+      if (todosSection?.parentElement) todosSection.parentElement.after(host);
+      else todosPage.appendChild(host);
+    }
+    const activeFilter = hooks.projectFilter?.current?.() || null;
+    const filterId = activeFilter && !activeFilter.isAll ? String(activeFilter.selectedId || '').trim() : '';
+    const filterLabel = activeFilter && !activeFilter.isAll ? shortProjectLabel(activeFilter.selectedLabel || filterId) : '';
+    const merged = new Map();
+    for (const card of latestMobileCards) {
+      if (card?.state === 'decided' && card.id !== undefined && card.id !== null) {
+        const id = String(card.id);
+        const ans = formatMobileCardAnswer(card);
+        if (mobileDismissedIds.has(id) || (ans === '—' && !mobileAnsweredReceipts.has(id))) continue;
+        merged.set(id, {
+          id,
+          title: String(card.title || '已回答事项'),
+          project: String(card.project || card.cwd || ''),
+          options: Array.isArray(card.options) ? card.options : [],
+          answer: ans,
+        });
+      }
+    }
+    for (const [id, receipt] of mobileAnsweredReceipts) {
+      const existing = merged.get(id);
+      merged.set(id, {
+        id,
+        title: existing?.title || receipt.title || '已回答事项',
+        project: existing?.project || receipt.project || '',
+        options: existing?.options?.length ? existing.options : (receipt.options || []),
+        answer: (existing && existing.answer !== '—' ? existing.answer : receipt.answer) || '已提交',
+      });
+    }
+    const visible = [...merged.values()].filter(item => {
+      if (!filterId) return true;
+      const proj = String(item.project || '').trim();
+      return proj === filterId || shortProjectLabel(proj) === filterLabel;
+    });
+    host.replaceChildren(...visible.map(item => {
+      const cardBox = make('article', { className: 'core-card core-card-decided' });
+      cardBox.dataset.decidedCard = item.id;
+      cardBox.dataset.state = 'answered';
+      cardBox.appendChild(make('strong', {}, item.title));
+      cardBox.appendChild(make('p', { className: 'core-meta' }, ['已回答', shortProjectLabel(item.project)].filter(Boolean).join(' · ')));
+      if (item.options.length) {
+        const choices = make('div', { className: 'core-choices' });
+        for (const opt of item.options) {
+          const btn = make('button', { type: 'button', className: 'core-choice' }, String(opt));
+          btn.dataset.decidedOption = '';
+          btn.setAttribute('aria-pressed', String(opt === item.answer));
+          choices.appendChild(btn);
+        }
+        cardBox.appendChild(choices);
+      }
+      const status = make('p', { className: 'core-answer-status' }, `已回答：${item.answer}`);
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-live', 'polite');
+      cardBox.appendChild(status);
+      return cardBox;
+    }));
+    host.hidden = visible.length === 0;
+  };
+
+  syncMobilePostLoadDom = () => {
+    for (const [cid, sub] of mobileSubmittingCards) setCardSubmittingDom(cid, sub.answer);
+    renderMobileDecidedCards();
+    if (activeMobileTodosError) showMobileTodosBanner(activeMobileTodosError);
+  };
+
+  hooks.projectFilter?.onChange?.(() => renderMobileDecidedCards());
+
+  document.addEventListener('click', event => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    const dismissBtn = target.closest('[data-dismiss-banner]');
+    if (dismissBtn) {
+      const banner = dismissBtn.closest('.core-banner, .sessions-banner');
+      if (banner?.classList.contains('core-banner')) activeMobileTodosError = '';
+      if (banner) banner.hidden = true;
+      return;
+    }
+    const decidedBtn = target.closest('[data-decided-card] button');
+    if (decidedBtn) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      showToast('这张卡已经回答过了');
+      return;
+    }
+    const cardEl = target.closest('#page-todos [data-card-id]');
+    if (!cardEl || cardEl.hasAttribute('data-source-audit-card')) return;
+    const cardId = String(cardEl.dataset.cardId || '').trim();
+    if (!cardId) return;
+    const isOption = Boolean(target.closest('[data-card-option]'));
+    const isSubmit = Boolean(target.closest('[data-card-submit]'));
+    if ((isOption || isSubmit) && (mobileSubmittingCards.has(cardId) || mobileAnsweredReceipts.has(cardId))) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      showToast('这张卡已经回答过了');
+      return;
+    }
+    if (isSubmit) {
+      const submitBtn = cardEl.querySelector('[data-card-submit]');
+      if (submitBtn?.disabled) return;
+      const pressed = cardEl.querySelector('[data-card-option][aria-pressed="true"]');
+      const textVal = cardEl.querySelector('[data-card-text]')?.value?.trim() || '';
+      const chosen = pressed ? pressed.textContent.trim() : textVal;
+      if (!chosen) return;
+      const rawCard = latestMobileCards.find(item => String(item?.id) === cardId);
+      const options = [...cardEl.querySelectorAll('[data-card-option]')].map(btn => btn.textContent.trim());
+      mobileSubmittingCards.set(cardId, {
+        answer: chosen,
+        title: rawCard?.title || cardEl.querySelector('strong')?.textContent?.trim() || '',
+        project: rawCard?.project || rawCard?.cwd || '',
+        options: rawCard?.options || options,
+      });
+      setCardSubmittingDom(cardId, chosen);
+      queueMicrotask(() => {
+        if (!submitBtn?.disabled && !mobileInFlightFetch.has(cardId)) {
+          mobileSubmittingCards.delete(cardId);
+          clearCardSubmittingDom(cardId);
+        }
+      });
+    }
+  }, true);
+
+  if (typeof window.fetch === 'function' && !window.__nomotoCardFeedbackFetchWrapped) {
+    const rawFetch = window.fetch.bind(window);
+    window.__nomotoCardFeedbackFetchWrapped = true;
+    window.fetch = async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : (input?.url || String(input));
+      let answerMatch = null;
+      let closeoutMatch = null;
+      try {
+        const parsed = new URL(urlStr, window.location.origin);
+        if ((init?.method || input?.method || 'GET').toUpperCase() === 'POST') {
+          answerMatch = /^\/api\/mobile\/cards\/([^/]+)\/answer$/.exec(parsed.pathname);
+          closeoutMatch = /^\/api\/mobile\/cards\/([^/]+)\/(resolve|delegate)$/.exec(parsed.pathname);
+        }
+      } catch { answerMatch = null; closeoutMatch = null; }
+      if (closeoutMatch) {
+        const response = await rawFetch(input, init);
+        if (response.ok || response.status === 409) {
+          const cid = decodeURIComponent(closeoutMatch[1]);
+          mobileAnsweredReceipts.delete(cid);
+          mobileDismissedIds.add(cid);
+          queueMicrotask(() => renderMobileDecidedCards());
+        }
+        return response;
+      }
+      if (!answerMatch) return rawFetch(input, init);
+
+      const cardId = decodeURIComponent(answerMatch[1]);
+      let reqPayload = null;
+      try { if (typeof init?.body === 'string') reqPayload = JSON.parse(init.body); } catch { reqPayload = null; }
+      mobileInFlightFetch.add(cardId);
+      try {
+        const response = await rawFetch(input, init);
+        let payload = null;
+        try { payload = await response.clone().json(); } catch { payload = null; }
+        const sub = mobileSubmittingCards.get(cardId);
+        mobileSubmittingCards.delete(cardId);
+        const okOrIdempotent = response.ok || (response.status === 409 && payload?.idempotent === true);
+        if (!okOrIdempotent) {
+          clearCardSubmittingDom(cardId);
+          activeMobileTodosError = payload?.error || `提交失败（${response.status}）`;
+          setTimeout(() => showMobileTodosBanner(activeMobileTodosError), 0);
+          return response;
+        }
+        const isDup = payload?.idempotent === true || payload?.alreadyAnswered === true;
+        if (isDup) {
+          showToast('这张卡已经回答过了');
+        }
+        const rawCard = latestMobileCards.find(item => String(item?.id) === cardId);
+        const priorAns = mobileAnsweredReceipts.get(cardId)?.answer || formatMobileCardAnswer({ ...(rawCard || {}), ...(payload || {}) });
+        const fallbackAns = reqPayload?.choice !== undefined && Array.isArray(rawCard?.options) && rawCard.options[Number(reqPayload.choice)] !== undefined
+          ? String(rawCard.options[Number(reqPayload.choice)])
+          : (typeof reqPayload?.text === 'string' && reqPayload.text.trim() ? reqPayload.text.trim() : formatMobileCardAnswer(payload));
+        const submittedAns = sub?.answer || (fallbackAns !== '—' ? fallbackAns : '已提交');
+        mobileAnsweredReceipts.set(cardId, {
+          id: cardId,
+          title: sub?.title || rawCard?.title || `事项 #${cardId}`,
+          project: sub?.project || rawCard?.project || rawCard?.cwd || '',
+          options: sub?.options || rawCard?.options || [],
+          answer: isDup && priorAns !== '—' ? priorAns : submittedAns,
+          epoch: ++mobileCardEpoch,
+        });
+        queueMicrotask(() => renderMobileDecidedCards());
+        return response;
+      } catch (error) {
+        mobileSubmittingCards.delete(cardId);
+        clearCardSubmittingDom(cardId);
+        activeMobileTodosError = error?.message || '无法连接控制台，请重试';
+        setTimeout(() => showMobileTodosBanner(activeMobileTodosError), 0);
+        throw error;
+      } finally {
+        mobileInFlightFetch.delete(cardId);
+      }
+    };
+  }
 
   // ---- 多控制台动作（首屏列表与设置页共用）----
   // 进入某台控制台：凭证不在位（被解除授权或读失败）回添加页并预填地址；不是本页当前构建的控制台则整页重建。

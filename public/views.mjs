@@ -226,13 +226,21 @@ function queueOp(text, action, id, ariaLabel) {
 
 export const SESSION_KIND_LABELS = { normal: '普通', scheduling: '调度', design: '设计' };
 
+export function sessionItemStatus(session) {
+  const busy = Boolean(session?.busy || session?.turnStartedAt);
+  const label = String(session?.statusText || (busy ? '运行中' : session?.status === 'error' ? '异常' : session?.status === 'idle' ? '待命' : session?.status || '待命')).trim();
+  const kind = session?.status === 'error' ? 'bad' : busy ? 'warn' : session?.status === 'idle' ? 'good' : '';
+  return { label, kind, busy };
+}
+
 // 会话管理屏（设计基线 screen-design）：左侧紧凑条目列表；点击条目在右侧工作区打开会话。
 export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
   if (!sessions.length) return [el('div', 'empty', '还没有该类型的会话。')];
   return sessions.map(session => {
     const kind = session.kind || 'scheduling';
-    const item = el('article', `session-item${collapsed[session.id] ? ' collapsed' : ''}`);
-    item.dataset.session = session.id; item.dataset.kind = kind; item.dataset.ws = `s:${session.id}`;
+    const st = sessionItemStatus(session);
+    const item = el('article', `session-item${collapsed[session.id] ? ' collapsed' : ''}${st.busy ? ' is-busy' : ''}`);
+    item.dataset.session = session.id; item.dataset.kind = kind; item.dataset.ws = `s:${session.id}`; item.dataset.status = session.status || '';
     const title = sessionTitle(session);
     const created = String(formatTime(session.createdAt)).split(' ')[0].replace('/', '-');
     const last = [...(session.messages || [])].reverse().find(message => message.text);
@@ -240,11 +248,15 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
     const select = el('button', 'session-select');
     select.type = 'button'; select.dataset.action = 'select-session'; select.dataset.id = session.id;
     select.setAttribute('aria-label', `选择会话 ${session.id}`);
+    const previewNode = el('small', '', `${preview.length > 28 ? `${preview.slice(0, 28)}…` : preview}${session.queuedCount ? ` · 排队 ${session.queuedCount}` : ''}`);
+    previewNode.dataset.sessionPreview = '';
     select.append(
       el('strong', '', title.length > 36 ? `${title.slice(0, 36)}…` : title),
       el('span', '', `${projectName(session.project || '')} · ${created}`),
-      el('small', '', `${preview.length > 28 ? `${preview.slice(0, 28)}…` : preview}${session.queuedCount ? ` · 排队 ${session.queuedCount}` : ''}`),
+      previewNode,
     );
+    const statusTag = badge(st.label, st.kind);
+    statusTag.dataset.sessionStatus = '';
     const actions = el('div', 'session-item-actions');
     const collapse = el('button', '', '⌃');
     collapse.type = 'button'; collapse.dataset.action = 'collapse-session'; collapse.dataset.id = session.id;
@@ -255,7 +267,7 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
     archive.title = '归档会话（保留转录，可在已归档与历史查看或继续）';
     archive.setAttribute('aria-label', '归档会话');
     actions.append(collapse, archive);
-    item.append(select, actions);
+    item.append(select, statusTag, actions);
     return item;
   });
 }
@@ -343,7 +355,14 @@ export function renderSessionSearchResults(result) {
       if (isArchive && session.searchSummary?.summary && hit.sources.includes('归档摘要')) {
         const excerpt = el('small', 'search-excerpt'); excerpt.append(...highlightNodes(clip(session.searchSummary.summary, 60), result.query)); select.append(excerpt);
       }
-      item.append(select); nodes.push(item);
+      item.append(select);
+      if (!isArchive) {
+        const st = sessionItemStatus(session);
+        const statusTag = badge(st.label, st.kind);
+        statusTag.dataset.sessionStatus = '';
+        item.append(statusTag);
+      }
+      nodes.push(item);
     }
   };
   group('进行中', result.active, 'active');
@@ -775,28 +794,89 @@ export function renderSourceAuditProgress(sourceAudits = { active: [], pendingCa
   return nodes;
 }
 
-export function renderCards(snapshot, rules = [], sessions = [], sourceAudits = null) {
+export function formatCardAnswer(card) {
+  if (!card || typeof card !== 'object') return '—';
+  const opts = Array.isArray(card.options) ? card.options : [];
+  if (Number.isInteger(card.choice) && opts[card.choice] !== undefined) return String(opts[card.choice]);
+  if (typeof card.choice === 'string' && /^\d+$/.test(card.choice.trim()) && opts[Number(card.choice.trim())] !== undefined) {
+    return String(opts[Number(card.choice.trim())]);
+  }
+  if (card.answer && typeof card.answer === 'object') {
+    const idx = Number(card.answer.choice);
+    if (Number.isInteger(idx) && opts[idx] !== undefined) return String(opts[idx]);
+    const txt = String(card.answer.text ?? card.answer.choice ?? '').trim();
+    if (txt) return txt;
+  }
+  const direct = String(card.answer ?? card.choice ?? '').trim();
+  return direct || '—';
+}
+
+const CONTROL_RULE_NAMES = new Set(['调度会话执行', '调度动作执行']);
+export function safeProjectForCard(card, rules = []) {
+  const direct = String(card?.project || card?.cwd || '').trim();
+  if (direct) return direct;
+  if (card?.rule && CONTROL_RULE_NAMES.has(String(card.rule).trim())) return '未识别';
+  const rule = rules.find(item => item?.name === card?.rule);
+  if (rule && Array.isArray(rule.when?.types) && rule.when.types.some(t => t === 'scheduling.message' || t === 'sched.command')) {
+    return '未识别';
+  }
+  return projectForCard(card, rules);
+}
+
+export function renderCards(snapshot, rules = [], sessions = [], sourceAudits = null, cardFeedback = null) {
   const cards = (snapshot.cards || []).filter(card => ['open', 'decided'].includes(card.state));
   const designCards = renderDesignConfirmCards(sessions);
   const auditCards = renderSourceAuditCards(sourceAudits?.pendingCards || []);
   if (!cards.length && !designCards.length && !auditCards.length) return [el('div', 'empty', '没有等待您回答的卡片。')];
   return [...auditCards, ...designCards, ...cards.map(card => {
-    const box = el('article', 'decision-card'); box.dataset.card = String(card.id); const top = el('div', 'run-top'); top.append(el('div', 'run-name', card.title), badge(statusLabel(card.state), card.state === 'open' ? 'warn' : 'good'));
+    const fb = cardFeedback?.get?.(String(card.id)) || null;
+    const isAnswered = card.state === 'decided' || fb?.status === 'answered';
+    const isSubmitting = !isAnswered && card.state === 'open' && fb?.status === 'submitting';
+    const visualState = isAnswered ? 'answered' : isSubmitting ? 'submitting' : 'pending';
+    const phaseLabel = isSubmitting ? '已提交' : isAnswered ? '已回答' : statusLabel(card.state);
+    const phaseKind = isAnswered ? 'good' : 'warn';
+    const authoritative = card.state === 'decided' ? formatCardAnswer(card) : '—';
+    const chosenText = isAnswered || isSubmitting ? (authoritative !== '—' ? authoritative : (fb?.answer || authoritative)) : '';
+    const box = el('article', 'decision-card');
+    box.dataset.card = String(card.id);
+    box.dataset.state = visualState;
+    const top = el('div', 'run-top');
+    top.append(el('div', 'run-name', card.title), badge(phaseLabel, phaseKind));
     const meta = el('div', 'row-meta', `规则 · ${card.rule || '未关联'} · ${formatTime(card.createdAt)}`);
-    box.append(top, projectChip(projectForCard(card, rules)), meta, el('p', 'decision-text', card.text || ''));
-    if (card.state === 'open') {
-      const options = el('div', 'option-list'); (card.options || []).forEach((option, index) => options.append(button(option, 'answer-choice', `${card.id}:${index}`, 'secondary')));
-      box.append(options);
+    box.append(top, projectChip(safeProjectForCard(card, rules)), meta, el('p', 'decision-text', card.text || ''));
+    if ((card.options || []).length || (!isSubmitting && !isAnswered)) {
+      const options = el('div', 'option-list');
+      (card.options || []).forEach((option, index) => {
+        const btn = button(option, 'answer-choice', `${card.id}:${index}`, 'secondary');
+        if (chosenText && option === chosenText) btn.classList.add('is-chosen-option');
+        if (isSubmitting || isAnswered) btn.setAttribute('aria-disabled', 'true');
+        options.append(btn);
+      });
+      if ((card.options || []).length || (!isSubmitting && !isAnswered)) box.append(options);
+    }
+    if (!isSubmitting && !isAnswered) {
       const delegate = button('退回调度处理', 'delegate-card', String(card.id), 'secondary'); box.append(delegate);
       const resolve = button('结案', 'resolve', String(card.id), 'secondary'); box.append(resolve);
       const answer = el('form', 'text-answer'); answer.dataset.action = 'answer-text'; answer.dataset.id = card.id;
       const input = el('textarea'); input.name = 'answer'; input.required = true; input.rows = 1; input.dataset.autogrow = ''; input.placeholder = '输入其他回答，回车发送，Alt/Shift+回车换行'; input.setAttribute('aria-label', `回答 ${card.title}`);
       const submit = button('发送回答', '', '', 'primary'); submit.type = 'submit'; answer.append(input, micButton(), submit); box.append(answer);
+      if (fb?.error) {
+        const errStatus = el('div', 'answer-status failure', fb.error);
+        errStatus.setAttribute('role', 'status');
+        errStatus.setAttribute('aria-live', 'polite');
+        box.append(errStatus);
+      }
+    } else if (isSubmitting) {
+      const status = el('div', 'answer-status', '已提交，等会话接手');
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-live', 'polite');
+      box.append(status);
     } else {
       // 下标必须映射回选项文案（choice 0 曾是裸露的「已选择：0」）；decided 卡同样给人工结案逃生口（#713）。
-      const chosen = Number.isInteger(card.choice) && Array.isArray(card.options) && card.options[card.choice] !== undefined
-        ? card.options[card.choice] : (card.answer ?? card.choice ?? '—');
-      box.append(el('p', 'row-meta', `已选择：${chosen}，等待后续执行。`));
+      const status = el('div', 'answer-status', `已回答：${chosenText || '—'}`);
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-live', 'polite');
+      box.append(status);
       box.append(button('结案', 'resolve', String(card.id), 'secondary'));
     }
     return box;
