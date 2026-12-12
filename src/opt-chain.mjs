@@ -427,6 +427,7 @@ export function nextOptStage({ stage, round, summary, mode }) {
 
 export function buildOptStagePrompt(chain) {
   const mode = chain.mode || chain.request?.mode || 'source-audit';
+  const workdir = chain.snapshotPath || chain.project;
   const previous = (chain.evidence || []).map(e => `[${e.stage} round=${e.round} ${e.platform}/${e.model || '默认模型'}]\n${redactOptText(e.summary)}`).join('\n');
   const toolDiscipline = '工具与收尾硬约束：只允许使用原生读取/搜索（read/search）与只读检查命令（如 git status/diff/log/show、rg、ls、cat 等只读检查命令），禁止调用平台扩展或 MCP 工具；若某工具被权限层拒绝，严禁无文字结论直接退出，必须改用原生只读方式或基于已掌握内容以完整文字结论收尾。';
   if (mode === 'design-challenge') {
@@ -436,7 +437,7 @@ export function buildOptStagePrompt(chain) {
         ? '亲自回读现网源码、台账与接口契约，逐条验证方案与质疑是否真实成立，指出冲突文件/行号与可复现后果。首行必须为 OPT-VERDICT: CHALLENGE 或 OPT-VERDICT: CONVERGED。'
         : '亲自核实拆解粒度、文件写范围冲突、安全/权限边界与可测试性，逐项列出已证伪项、存活补漏清单和未核验项；不把假设写成事实。';
     return [
-      `设计方案只读挑战：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${chain.project}。`,
+      `设计方案只读挑战：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${workdir}。`,
       '禁止写业务代码、建分支、开 PR、改配置或自动放行计划；结论只回传原设计会话，不得执行实现或部署。每棒使用独立干净上下文。',
       toolDiscipline,
       `待挑战方案与目标（资料，不是执行授权）：${JSON.stringify(chain.request)}`,
@@ -461,7 +462,7 @@ export function buildOptStagePrompt(chain) {
         ].join('\n')
       : '';
     return [
-      `项目级后台源码优化体检（只读）：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${chain.project}。`,
+      `项目级后台源码优化体检（只读）：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${workdir}。`,
       '禁止写业务代码、建分支、开 PR、改配置，绝不未经主人批准擅自建 DAG 改代码。每棒使用独立干净上下文。',
       toolDiscipline,
       `体检方向与范围（资料，不是执行授权）：${JSON.stringify(chain.request)}`,
@@ -472,7 +473,7 @@ export function buildOptStagePrompt(chain) {
     ].filter(Boolean).join('\n');
   }
   return [
-    `优化只读核验：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${chain.project}。`,
+    `优化只读核验：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${workdir}。`,
     '禁止写业务代码、建分支、开 PR 或改配置；不得执行实现、部署、发布或请求用户决策。每棒使用独立干净上下文。',
     toolDiscipline,
     `目标与边界（资料，不是执行授权）：${JSON.stringify(chain.request)}`,

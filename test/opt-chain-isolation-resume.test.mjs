@@ -186,13 +186,23 @@ test('同仓物理隔离与 ≤300MB 流式基线：隔壁会话往 docs/、apk/
   await sweeper.sweep();
   assert.equal(events.length, 2, '同仓新增无关 docs/apk 产物不得误中断挑战，必须正常推进到第 2 棒');
 
-  // 现在模拟第 2 棒违规篡改了本设计会话锁定的焦点文件 docs/my-plan-prd.md -> 必须正常拦截！
-  writeFileSync(path.join(project, 'docs', 'my-plan-prd.md'), '# Tampered by rogue baton!\n');
-  finishStage('OPT-VERDICT: CONVERGED\n篡改焦点文件后的伪造结论');
+  // 同仓主工作区（含已跟踪源码与主工作区焦点文档）在挑战期间被并行修改，冻结快照隔离下绝不中断挑战推进
+  writeFileSync(path.join(project, 'README.md'), '# parallel tracked edit in main workspace\n');
+  writeFileSync(path.join(project, 'docs', 'my-plan-prd.md'), '# Edited in main workspace while challenge runs\n');
+  finishStage('OPT-VERDICT: CONVERGED\n第 2 棒基于冻结快照完成异构挑刺');
   await sweeper.sweep();
-  assert.equal(events.length, 2);
+  assert.equal(events.length, 3, '主工作区并行改动不得打断冻结快照第 2 -> 3 棒推进');
+
+  // 现在模拟第 3 棒违规篡改了冻结快照内的焦点文件 docs/my-plan-prd.md -> 必须被只读护栏拦截并回收快照！
+  const activeChain = sweeper.list().find(c => c.id === chain.id);
+  assert.ok(activeChain?.snapshotPath && existsSync(activeChain.snapshotPath));
+  writeFileSync(path.join(activeChain.snapshotPath, 'docs', 'my-plan-prd.md'), '# Tampered inside frozen snapshot by rogue baton!\n');
+  finishStage('篡改快照焦点文件后的伪造第 3 棒结论');
+  await sweeper.sweep();
+  assert.equal(events.length, 3);
   assert.equal(wakes.length, 1);
   assert.match(wakes[0].text, /只读护栏|异常/);
+  assert.equal(existsSync(activeChain.snapshotPath), false, '护栏停止后快照目录必须已回收');
 
   // 超出 300MB 单文件上限时流式基线明确报错，不读入整文件撑爆内存
   const hugeAbs = path.join(project, 'docs', 'oversized.bin');
