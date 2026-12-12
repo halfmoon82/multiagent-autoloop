@@ -400,6 +400,8 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   try { events = JSON.parse(readFileSync(turn.contextFile, 'utf8')).events || []; } catch { /* no scheduling event */ }
   const schedulingEvents = events.filter(event => event.type === 'scheduling.message');
   const dagEvents = events.filter(event => typeof event.type === 'string' && event.type.startsWith('dag.'));
+  // 运行目录：worker/runs/<run>-<attempt>/context.json 往上三层。调度会话自己的存档（console-sessions/）在这里。
+  const stateRoot = turn.contextFile ? path.resolve(path.dirname(turn.contextFile), '..', '..', '..') : null;
   let dagContext = null;
   if (dagEvents.length) {
     if (schedulingEvents.length || dagEvents.length !== 1) throw new Error('DAG 任务事件批次不唯一');
@@ -411,7 +413,6 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     const projects = schedulingEvents.map(event => { try { return JSON.parse(event.detail).project; } catch { return null; } });
     // 退回调度事件缺 project 时（如源 run 是 claude CLI 派发，卡片兜底无法从 command 取 cwd）按卡号只读解析，
     // 与 card-delegate 同一套兜底（hub.db 卡→run→rule→rules.json cwd），解析不到才维持原报错。
-    const stateRoot = turn.contextFile ? path.resolve(path.dirname(turn.contextFile), '..', '..', '..') : null;
     const resolved = projects.map((project, index) => {
       if (typeof project === 'string' && path.isAbsolute(project)) return project;
       const cardId = Number(/^scheduling:card-delegate:([0-9]+)$/.exec(schedulingEvents[index]?.subject || '')?.[1]);
@@ -424,6 +425,22 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     const subjects = [...new Set(schedulingEvents.map(event => event.subject).filter(Boolean))];
     const match = subjects.length === 1 && /^scheduling:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(subjects[0]);
     if (match) parentSession = match[1];
+  } else {
+    // 调度会话自己的回合（定时复查、卡片答复、收口巡检）只有 subject=scheduling:<会话id>，没有 project 明细。
+    // 这类轮次必须回到该会话自己的项目里跑：12-08 起 ramanger 定时复查与卡片答复都因沿用规则 cwd
+    // （控制台目录）撞「项目绑定不一致：调度父会话与 worker 项目不同或不可用」，连续三轮失败后整条会话休眠
+    // （run-32823、run-41752）。工作区以该会话存档的 workspace 旁车为准；读不到就不猜，按缺资料报错。
+    const lanes = [...new Set(events.map(event => /^scheduling:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(event.subject || '')?.[1]).filter(Boolean))];
+    if (lanes.length > 1) throw new Error(`调度会话资料不一致（${lanes.map(id => `scheduling:${id}`).join('、')}）`);
+    if (lanes.length === 1) {
+      let workspace = null;
+      try { workspace = JSON.parse(readFileSync(path.join(stateRoot, 'console-sessions', `${lanes[0]}.workspace.json`), 'utf8')); } catch { workspace = null; }
+      const project = typeof workspace?.project === 'string' && path.isAbsolute(workspace.project) ? workspace.project : null;
+      if (!project) throw new Error(`调度会话工作区资料缺失（scheduling:${lanes[0]}）`);
+      cwd = project;
+      scheduling = true;
+      parentSession = lanes[0];
+    }
   }
   if (turn.access !== 'edit') throw new Error('console-acp requires explicit edit access');
   const requestId = randomUUID();
