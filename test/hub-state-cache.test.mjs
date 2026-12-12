@@ -231,3 +231,39 @@ test('#909 预序列化投影缓存：并发 miss 合并、有界淘汰、无条
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('#909 扫描中途被写入失效：失效扫描的修订号不得被后续扫描复用（按修订号缓存的消费者不会卡在旧内容）', async () => {
+  const { createIncrementalDirCache } = await import('../src/hub-state-cache.mjs');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = (await import('node:path')).default;
+  const dir = mkdtempSync(path.join(tmpdir(), 'inc-dir-rev-'));
+  try {
+    const file = path.join(dir, 'a.json');
+    writeFileSync(file, '{"title":"old"}');
+    let dirCache;
+    let injected = false;
+    dirCache = createIncrementalDirCache({
+      directory: dir,
+      parseFile: raw => {
+        const value = JSON.parse(raw);
+        if (!injected) {
+          // 模拟扫描读到旧内容之后、返回之前发生一次存档写入
+          injected = true;
+          writeFileSync(file, '{"title":"new"}');
+          dirCache.invalidate('a.json');
+        }
+        return value;
+      },
+    });
+    const stale = await dirCache.read();
+    assert.equal(stale.values[0].title, 'old');
+    // 消费者按修订号缓存（同 SessionArchive.loadAllDetailed）
+    const consumerCache = { revision: stale.revision, values: stale.values };
+    const fresh = await dirCache.read();
+    assert.notEqual(fresh.revision, consumerCache.revision, '失效扫描与下一次扫描修订号相同会让消费者继续返回旧内容');
+    assert.equal(fresh.values[0].title, 'new');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

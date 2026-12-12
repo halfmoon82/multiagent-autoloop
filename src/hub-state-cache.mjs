@@ -181,12 +181,12 @@ export function createIncrementalDirCache({
       if (error?.code === 'ENOENT') {
         const hadData = Boolean(fileCache.size || lastSnapshot?.values?.length || lastSnapshot?.errors?.length);
         if (scanGen === generation) fileCache.clear();
-        const emptySnap = { revision: revision + 1, values: [], entries: [], errors: [], errorKey: '' };
-        if (scanGen === generation && (!lastSnapshot || hadData)) {
+        if (scanGen !== generation) return { revision: ++revision, values: [], entries: [], errors: [], errorKey: '' };
+        if (!lastSnapshot || hadData) {
           revision += 1;
-          lastSnapshot = emptySnap;
+          lastSnapshot = { revision, values: [], entries: [], errors: [], errorKey: '' };
         }
-        return scanGen === generation && lastSnapshot ? lastSnapshot : emptySnap;
+        return lastSnapshot;
       }
       if (scanGen === generation) lastSnapshot = null;
       throw error;
@@ -254,8 +254,9 @@ export function createIncrementalDirCache({
       }
     }
 
+    // 失效扫描独占一个修订号（不写 lastSnapshot），防止下一次扫描复用后让按修订号缓存的消费者卡在旧内容。
     if (scanGen !== generation) {
-      return { revision: revision + 1, values: entries.map(item => item.value), entries, errors, errorKey: errorKeyOf(errors) };
+      return { revision: ++revision, values: entries.map(item => item.value), entries, errors, errorKey: errorKeyOf(errors) };
     }
 
     while (fileCache.size > maxFiles) fileCache.delete(fileCache.keys().next().value);
