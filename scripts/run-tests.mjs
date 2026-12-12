@@ -32,11 +32,18 @@ const files = positionals.length ? positionals : globSync('test/*.test.mjs', { c
   .sort()
   .map((f) => join(root, f));
 
+// 在 worker/调度会话里跑测试时，父进程带着 AGENT_AUTOLOOP_HOME/RUN/CONTEXT 等
+// 运行时变量；测试会因此读写真实运行目录，约百项用例假失败（卡 406：worker 反复
+// 追查这些假失败直到会话超时）。测试一律在干净环境下跑，需要的用例自行设置。
+function testEnv(env) {
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('AGENT_AUTOLOOP_')));
+}
+
 const code = await withSandbox(async (tmp) => {
   const child = spawn(process.execPath, ['--test', ...options, '--', ...files], {
     stdio: 'inherit',
     cwd: root,
-    env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+    env: { ...testEnv(process.env), TMPDIR: tmp, TMP: tmp, TEMP: tmp },
   });
 
   const forward = (sig) => {

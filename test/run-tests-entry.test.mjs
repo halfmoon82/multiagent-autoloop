@@ -99,3 +99,28 @@ test('入口区分 runner 选项和位置目标，目标只跑一次且失败也
     }
   } finally { rmSync(repo, { recursive: true, force: true }); }
 });
+
+// 卡 406：worker/调度会话继承 AGENT_AUTOLOOP_* 运行时变量，测试读写真实运行目录导致约百项假失败。
+test('入口剥离父进程的 AGENT_AUTOLOOP_* 运行时变量', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'entry-env-'));
+  try {
+    mkdirSync(join(repo, 'scripts/lib'), { recursive: true });
+    mkdirSync(join(repo, 'test'), { recursive: true });
+    copyFileSync(join(root, 'scripts/run-tests.mjs'), join(repo, 'scripts/run-tests.mjs'));
+    copyFileSync(join(root, 'scripts/lib/with-sandbox.mjs'), join(repo, 'scripts/lib/with-sandbox.mjs'));
+    const marker = join(repo, 'seen-env.json');
+    writeFileSync(
+      join(repo, 'test/tiny.test.mjs'),
+      "import test from 'node:test';\n" +
+        "import { writeFileSync } from 'node:fs';\n" +
+        `test('record env', () => writeFileSync(${JSON.stringify(marker)}, JSON.stringify(Object.keys(process.env).filter(k => k.startsWith('AGENT_AUTOLOOP_') || k === 'KEEP_ME'))));\n`,
+    );
+    const env = { ...process.env, AGENT_AUTOLOOP_HOME: '/nonexistent-home', AGENT_AUTOLOOP_RUN: '1', KEEP_ME: 'x' };
+    delete env.NODE_TEST_CONTEXT;
+    const run = spawnSync(process.execPath, [join(repo, 'scripts/run-tests.mjs')], { encoding: 'utf8', env });
+    assert.equal(run.status, 0, `入口应成功退出：${run.stderr}`);
+    assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), ['KEEP_ME']);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
