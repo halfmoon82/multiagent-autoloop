@@ -810,6 +810,7 @@ export function createDesktopNotificationCenter({
   logDir = null,
   maxDeliveryLog = MAX_DELIVERY_LOG_ENTRIES,
   onStateChange = () => {},
+  onUnbind = null,
 } = {}) {
   const resolveWindow = () => (typeof getMainWindow === 'function' ? getMainWindow() : mainWindow);
   const perConsole = new Map(); // consoleId -> { seeded, notified: Set }
@@ -1023,6 +1024,7 @@ export function createDesktopNotificationCenter({
 
   function notifyDownloadCompleted(downloadRecord, { onClick = null } = {}) {
     if (!downloadRecord) return false;
+    if (downloadRecord.consoleId && !bindingStore.isBound(downloadRecord.consoleId)) return false;
     const consoleInfo = downloadRecord.consoleId ? bindingStore.getConsole(downloadRecord.consoleId) : null;
     const descriptor = buildDownloadCompletedNotification(downloadRecord);
     return showNativeNotification(consoleInfo, descriptor, { onClick });
@@ -1033,6 +1035,7 @@ export function createDesktopNotificationCenter({
     const existing = bindingStore.getConsole(consoleId);
     const partition = existing?.partition || null;
     const result = await bindingStore.unbindConsole(consoleId);
+    onUnbind?.(consoleId);
     await tabManager.destroyTabAndClearPartition(consoleId, partition || result.partition);
     onStateChange();
     return result;
@@ -1778,6 +1781,9 @@ export function createDesktopApp({
     checkNotificationPermission,
     probePath,
     logDir: resolvedLogDir,
+    onUnbind: consoleId => {
+      downloadManager?.cancelDownloadsForConsole?.(consoleId);
+    },
     onStateChange: () => {
       tabManager.syncVisibilityAndBounds();
       pushStateToRenderer();
@@ -2098,6 +2104,7 @@ export function createDesktopApp({
     handleShell('desktop:bind-console', async (_ev, payload) => {
       const res = await bindingStore.bindConsole(payload);
       if (unlocked) {
+        if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
         tabManager.openTab(res.console.id);
         void notifier.pollConsole(res.console.id);
       }

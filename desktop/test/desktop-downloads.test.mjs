@@ -141,6 +141,10 @@ async function startFakeConsoleServer({ name = '主力控制台' } = {}) {
         if (!token || !deviceAuth.isAuthorizedToken(token)) return send(401, { error: 'unauthorized' });
         const device = deviceAuth.touch(token);
         if (req.method === 'GET' && url.pathname === '/api/mobile/session') return send(200, { device, consoleName: name, secure: true });
+        if (req.method === 'POST' && url.pathname === '/api/mobile/revoke') {
+          const revoked = deviceAuth.revokeDevice(device.id);
+          return send(200, { device: revoked });
+        }
         if (req.method === 'GET' && url.pathname === '/api/mobile/api/state') return send(200, { cards: [], nodeEvents: [], runs: [] });
         if (req.method === 'GET' && url.pathname === '/api/mobile/api/sessions') return send(200, { sessions: [] });
         if (req.method === 'GET' && url.pathname === '/api/mobile/api/dag-runs') return send(200, { runs: [], creations: [] });
@@ -596,12 +600,42 @@ test('跨重启持久化、100 项上限、30 天裁剪、重启孤儿下载转�
   assert.ok(deleted);
   assert.equal(deleted.status, 'file-deleted', '重启加载时已删除的本地文件必须标为 file-deleted');
 
-  // 重试 URL 安全校验：仅允许 nomoto://console/...，不新增外网域名白名单
+  // 重试 URL 安全校验：仅允许 nomoto://console/...，不新增外网域名白名单，且拒绝编码穿越
   assert.equal(isRetryableConsoleDownloadUrl('nomoto://console/api/scheduling-sessions/s1/download?path=a.pdf'), true);
+  assert.equal(isRetryableConsoleDownloadUrl('nomoto://console/api/scheduling-sessions/s1/%2e%2e/download'), false);
+  assert.equal(isRetryableConsoleDownloadUrl('nomoto://console/api/scheduling-sessions/s1%2fdownload'), false);
   assert.equal(isRetryableConsoleDownloadUrl('https://evil.example.com/a.exe'), false);
   assert.equal(isRetryableConsoleDownloadUrl('http://127.0.0.1:50761/api/download'), false);
   assert.equal(isRetryableConsoleDownloadUrl('file:///etc/passwd'), false);
   assert.equal(isRetryableConsoleDownloadUrl('blob:nomoto://console/123'), false);
+
+  // 乱序/最旧在前的持久化记录加载裁剪时必须保留最新的 100 项，不得误留最旧项
+  const unsortedStorePath = path.join(dir, 'downloads-unsorted.json');
+  const oldestFirst = [];
+  for (let i = 0; i < 110; i += 1) {
+    const ts = new Date(baseNow - (110 - i) * 60_000).toISOString();
+    oldestFirst.push({
+      id: `dl-ord-${i}`,
+      filename: `ord-${i}.txt`,
+      originalFilename: `ord-${i}.txt`,
+      savePath: keepFile,
+      consoleId: 'con-a',
+      consoleName: '主力控制台',
+      url: `nomoto://console/api/scheduling-sessions/s/download?path=ord-${i}.txt`,
+      status: 'completed',
+      receivedBytes: 2,
+      totalBytes: 2,
+      startedAt: ts,
+      updatedAt: ts,
+      finishedAt: ts,
+    });
+  }
+  writeFileSync(unsortedStorePath, JSON.stringify({ schema: 1, items: oldestFirst }, null, 2));
+  const sortedMgr = createDownloadManager({ downloadsDir, storePath: unsortedStorePath, now: () => baseNow });
+  const sortedItems = sortedMgr.getSnapshot().items;
+  assert.equal(sortedItems.length, 100);
+  assert.equal(sortedItems[0].id, 'dl-ord-109', '应保留最新条目 dl-ord-109');
+  assert.equal(sortedItems.some(item => item.id === 'dl-ord-0'), false, '最旧条目 dl-ord-0 应被裁剪');
 });
 
 test('多控制台合并展示、完成走统一通知中心提醒、IPC 权限隔离与浮层遮挡处理', async t => {
@@ -771,6 +805,21 @@ test('多控制台合并展示、完成走统一通知中心提醒、IPC 权限�
   assert.equal(summary.activeCount, 2);
   assert.equal(summary.totalProgress, 0.25);
   assert.equal(summary.hasIndeterminate, false);
+
+  // 服务端撤销 / unbindAndCleanup 必须取消该控制台在途下载，且已解绑控制台不得弹出完成通知
+  const notifCountBeforeUnbind = fake.notifications.length;
+  await app.notifier.unbindAndCleanup(conB.id);
+  const afterUnbindB = app.getStateSnapshot().downloads.items.find(i => i.id === failedItemB.id);
+  assert.equal(afterUnbindB.status, 'cancelled', '解绑/撤销后该控制台在途下载必须自动取消');
+  const suppressed = app.notifier.notifyDownloadCompleted({
+    id: 'dl-unbound-late',
+    filename: 'late.pdf',
+    consoleId: conB.id,
+    consoleName: '测试控制台',
+    totalBytes: 128,
+  });
+  assert.equal(suppressed, false, '已解绑控制台不得补发下载完成通知');
+  assert.equal(fake.notifications.length, notifCountBeforeUnbind);
 });
 
 test('设计基线 mac-download-panel 实现校验器通过且保持 shell.html CSP connect-src none 与零 innerHTML', async t => {

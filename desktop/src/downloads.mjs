@@ -72,7 +72,9 @@ export function isRetryableConsoleDownloadUrl(rawUrl) {
   } catch {
     return false;
   }
-  if (parsed.protocol !== 'nomoto:' || parsed.host !== 'console') return false;
+  if (parsed.protocol !== 'nomoto:' || parsed.host !== 'console' || !/^nomoto:\/\/console\//i.test(rawUrl)) return false;
+  const rawPath = rawUrl.slice('nomoto://console'.length).split(/[?#]/, 1)[0];
+  if (!rawPath.startsWith('/api/') || rawPath.includes('..') || /%2e|%2f|%5c|%25/i.test(rawPath)) return false;
   if (!parsed.pathname.startsWith('/api/') || parsed.pathname.includes('..')) return false;
   return true;
 }
@@ -282,10 +284,12 @@ export function createDownloadManager({
       if (ts > 0 && ts < cutoff) continue;
       inactive.push(item);
     }
+    const byNewest = (a, b) => (Date.parse(b.startedAt || '') || 0) - (Date.parse(a.startedAt || '') || 0);
+    inactive.sort(byNewest);
     const maxInactive = Math.max(0, MAX_DOWNLOAD_ENTRIES - active.length);
     const trimmedInactive = inactive.slice(0, maxInactive);
     const kept = [...active, ...trimmedInactive];
-    kept.sort((a, b) => Date.parse(b.startedAt || '') - Date.parse(a.startedAt || ''));
+    kept.sort(byNewest);
     records = kept;
     return records.length !== before;
   }
