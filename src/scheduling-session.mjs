@@ -537,14 +537,19 @@ export class SchedulingSessionManager {
     const nowMs = Date.now();
     for (const record of sessions) {
       const hub = record.hub;
-      if (!hub?.runId || record.status !== 'running') continue;
+      if (!hub || record.status !== 'running') continue;
+      const activeEntry = (hub.pendingEventIds || [])
+        .map(evId => hub.eventStates?.[evId])
+        .find(st => st && ['claimed', 'running', 'active', 'in_progress'].includes(st.state) && Number.isSafeInteger(Number(st.runId)) && Number(st.runId) > 0);
+      const streamRunId = activeEntry ? Number(activeEntry.runId) : hub.runId;
+      if (!streamRunId) continue;
       if (Number.isFinite(hub.lastLiveAt) && nowMs - hub.lastLiveAt < 1000) continue;
       hub.lastLiveAt = nowMs;
-      const partial = readPartialMessage({ root: this.runtimeRoot, runId: hub.runId });
+      const partial = readPartialMessage({ root: this.runtimeRoot, runId: streamRunId });
       if (typeof partial === 'string' && partial) record.liveText = partial;
       // 只跑命令不说话的轮次也要让人看到在动（#547 固定文案，不暴露命令内容）；尚未接单时说明在排队。
-      const activity = readRunActivity({ root: this.runtimeRoot, runId: hub.runId });
-      record.activity = activity || (hub.lastState === 'queued' ? hub.queuedText || '排队中：等待本机 worker 接单' : '');
+      const activity = readRunActivity({ root: this.runtimeRoot, runId: streamRunId });
+      record.activity = activity || (!activeEntry && hub.lastState === 'queued' ? hub.queuedText || '排队中：等待本机 worker 接单' : '');
     }
   }
 
@@ -682,6 +687,11 @@ export class SchedulingSessionManager {
           reconciledRunIds: Array.isArray(hub.reconciledRunIds)
             ? hub.reconciledRunIds.filter(id => Number.isSafeInteger(id) && id > 0)
             : (Number.isSafeInteger(hub.runId) && hub.runId > 0 && hub.summaryEventId === hub.lastEventId ? [hub.runId] : []),
+          reconciledFloorRunId: Number.isSafeInteger(hub.reconciledFloorRunId) && hub.reconciledFloorRunId > 0
+            ? hub.reconciledFloorRunId
+            : (!Array.isArray(hub.reconciledRunIds) && Number.isSafeInteger(hub.runId) && hub.runId > 0
+              ? (hub.summaryEventId === hub.lastEventId ? hub.runId : Math.max(0, hub.runId - 1))
+              : 0),
           reconciledEventIds: Array.isArray(hub.reconciledEventIds)
             ? hub.reconciledEventIds.filter(id => Number.isSafeInteger(id) && id > 0)
             : (Number.isSafeInteger(hub.summaryEventId) && hub.summaryEventId > 0 ? [hub.summaryEventId] : []),
@@ -1310,6 +1320,7 @@ export class SchedulingSessionManager {
         pendingMessages: [],
         pendingEventIds: eventId ? [eventId] : [],
         reconciledRunIds: [],
+        reconciledFloorRunId: 0,
         reconciledEventIds: [],
         eventStates: {},
         runId: null,
@@ -1342,7 +1353,8 @@ export class SchedulingSessionManager {
     const pendingEvents = hub.pendingEventIds || [];
     if (pendingEvents.length === 0) return true;
     if (pendingEvents.length >= 2) return false;
-    const headState = hub.eventStates?.[pendingEvents[0]]?.state ?? hub.lastState;
+    const headEv = pendingEvents[0];
+    const headState = hub.eventStates?.[headEv]?.state ?? (hub.lastEventId === headEv ? hub.lastState : null);
     return headState !== 'queued';
   }
 
@@ -1363,20 +1375,40 @@ export class SchedulingSessionManager {
       // 空文本保持网页版纯停止语义（只取消 run，不 post 新事件）。
       const steerText = raw ? this.#validatePrompt(raw, maxPrompt) : null;
       record.interruptRequested = true;
+      const cancelledEvIds = [...(record.hub.pendingEventIds || [])];
+      const cancelledRunIds = [];
       try {
-        let runId = record.hub.runId;
-        if (!runId) {
+        const pushRun = id => {
+          const n = Number(id);
+          if (Number.isSafeInteger(n) && n > 0 && !cancelledRunIds.includes(n)) cancelledRunIds.push(n);
+        };
+        for (const evId of cancelledEvIds) {
+          let rid = record.hub.eventStates?.[evId]?.runId
+            ?? (cancelledEvIds.length === 1 && evId === record.hub.lastEventId ? record.hub.runId : null);
+          if (!rid) {
+            const payload = await this.hubScheduling.readStatus({ eventId: evId });
+            rid = readHubRun(payload)?.runId || null;
+          }
+          pushRun(rid);
+        }
+        pushRun(record.hub.passiveRunId);
+        pushRun(record.hub.runId);
+        if (!cancelledRunIds.length) {
           if (!record.hub.lastEventId) throw new Error('没有可用的事件 id，无法确认已打断');
           const payload = await this.hubScheduling.readStatus({ eventId: record.hub.lastEventId });
-          runId = readHubRun(payload)?.runId || null;
+          pushRun(readHubRun(payload)?.runId || null);
         }
-        if (!runId) throw new Error('取不到正在运行的 run 标识，无法确认已打断');
-        record.hub.runId = runId;
-        await this.hubScheduling.cancelRun(runId);
+        if (!cancelledRunIds.length) throw new Error('取不到正在运行的 run 标识，无法确认已打断');
+        record.hub.runId = cancelledRunIds.at(-1);
+        for (const rid of [...cancelledRunIds].reverse()) {
+          await this.hubScheduling.cancelRun(rid);
+        }
       } catch (error) {
         record.interruptRequested = false;
         throw new SchedulingSessionError(`打断 Hub run 失败：${safeMessage(error)}`, { status: 502 });
       }
+      for (const evId of cancelledEvIds) this.#recordReconciledHubTurn(record, { eventId: evId });
+      for (const rid of cancelledRunIds) this.#recordReconciledHubTurn(record, { runId: rid });
       record.hub.pendingEventIds = [];
       record.hub.eventStates = {};
       record.hub.passiveRunId = null;
@@ -1703,6 +1735,23 @@ ${manifest}`;
     // 与 send(interrupt) 同一套状态前置校验：必须先拦下，避免消息已从队列摘除但发送被拒而丢失
     if (record.status === 'initializing') throw new SchedulingSessionError('会话初始化中，请稍候再试', { status: 409 });
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
+    if (record.hub) {
+      const hubQueue = (record.hub.pendingMessages ||= []);
+      const hIndex = hubQueue.findIndex(item => item.id === String(itemId || ''));
+      if (hIndex === -1) throw new SchedulingSessionError('队列消息不存在或已送达', { status: 404 });
+      this.#checkWorkspace(record);
+      const [item] = hubQueue.splice(hIndex, 1);
+      hubQueue.unshift(item);
+      if (record.stopReason === 'interrupted') record.stopReason = null;
+      record.updatedAt = this.now().toISOString();
+      if (!this.#canDispatchNextHubEvent(record)) {
+        await this.#reconcileHubSession(record, { scanPassive: false }).catch(() => {});
+      } else {
+        await this.#drainHubPendingMessages(record);
+      }
+      this.#persist(record);
+      return { ...toPublicSession(record), steered: hubQueue.includes(item) ? 'queued' : 'started' };
+    }
     const index = record.queue.findIndex(item => item.id === String(itemId || ''));
     if (index === -1) throw new SchedulingSessionError('队列消息不存在或已送达', { status: 404 });
     this.#checkWorkspace(record);
@@ -2639,6 +2688,9 @@ ${manifest}`;
       lastAgent: record.hub.lastAgent ?? null,
       pendingEventIds: Array.isArray(record.hub.pendingEventIds) ? [...record.hub.pendingEventIds] : [],
       reconciledRunIds: Array.isArray(record.hub.reconciledRunIds) ? record.hub.reconciledRunIds.slice(-500) : [],
+      ...(Number.isSafeInteger(record.hub.reconciledFloorRunId) && record.hub.reconciledFloorRunId > 0
+        ? { reconciledFloorRunId: record.hub.reconciledFloorRunId }
+        : {}),
       reconciledEventIds: Array.isArray(record.hub.reconciledEventIds) ? record.hub.reconciledEventIds.slice(-500) : [],
       ...(Array.isArray(record.hub.pendingMessages) && record.hub.pendingMessages.length
         ? { pendingMessages: record.hub.pendingMessages }
@@ -2672,7 +2724,10 @@ ${manifest}`;
     const numRun = Number(runId);
     if (Number.isSafeInteger(numRun) && numRun > 0 && !hub.reconciledRunIds.includes(numRun)) {
       hub.reconciledRunIds.push(numRun);
-      if (hub.reconciledRunIds.length > 500) hub.reconciledRunIds.splice(0, hub.reconciledRunIds.length - 500);
+      if (hub.reconciledRunIds.length > 500) {
+        const evicted = hub.reconciledRunIds.splice(0, hub.reconciledRunIds.length - 500);
+        hub.reconciledFloorRunId = Math.max(hub.reconciledFloorRunId || 0, ...evicted);
+      }
     }
     const numEv = Number(eventId);
     if (Number.isSafeInteger(numEv) && numEv > 0 && !hub.reconciledEventIds.includes(numEv)) {
@@ -2704,12 +2759,16 @@ ${manifest}`;
       })
       .sort((a, b) => Number(a?.id ?? a?.run ?? 0) - Number(b?.id ?? b?.run ?? 0));
 
+    const floorRunId = Number.isSafeInteger(hub.reconciledFloorRunId) && hub.reconciledFloorRunId > 0 ? hub.reconciledFloorRunId : 0;
+    const turnEventPrefix = `console:${hub.sessionId}:turn:`;
+    const hasPendingUserEvents = Boolean(hub.pendingEventIds?.length);
     let changed = false;
     for (const item of matched) {
       const runId = Number(item?.id ?? item?.run);
       if (!Number.isSafeInteger(runId) || runId <= 0) continue;
-      if (hub.reconciledRunIds.includes(runId) || activeEventRunIds.has(runId)) continue;
-      const finished = item.state === 'done' || item.state === 'nothing';
+      if (runId <= floorRunId || hub.reconciledRunIds.includes(runId) || activeEventRunIds.has(runId)) continue;
+      if (hasPendingUserEvents && Array.isArray(item.events) && item.events.some(ev => String(ev?.id || '').startsWith(turnEventPrefix))) continue;
+      const finished = ['done', 'nothing', 'completed', 'succeeded'].includes(item.state);
       const failedOrCancelled = ['failed', 'error', 'cancelled', 'canceled', 'refusal', 'refused'].includes(item.state);
       if (finished) {
         const full = readFinalMessage({ root: this.runtimeRoot, runId });
@@ -2785,6 +2844,13 @@ ${manifest}`;
         hub.turn = turn;
         hub.lastEventId = evId;
         if (evId && !hub.pendingEventIds.includes(evId)) hub.pendingEventIds.push(evId);
+        hub.runId = null;
+        hub.lastLiveAt = null;
+        record.activity = '';
+        record.liveText = '';
+        record.status = 'unknown';
+        record.turnStartedAt ||= this.now().toISOString();
+        record.stopReason = null;
         record.closeoutRound = Boolean(next.closeoutRound);
         if (!record.closeoutRound) this.#startTaskTitle(record, next.rawText || next.text);
         this.#pushMessage(record, 'user', next.text);
@@ -2875,10 +2941,12 @@ ${manifest}`;
     hub.eventStates[numEventId] = { runId: run.runId ?? null, state: run.state ?? null };
     // worker 结论回显到会话转录：同一事件只追加一次，重启/重复对账不重复。
     // 中台 summary 只是最后一条消息的第一行；轮次结束后优先从本机执行目录读回完整回复，读不到才退回 summary。
-    const finished = run.state === 'done' || run.state === 'nothing';
+    const finished = ['done', 'nothing', 'completed', 'succeeded'].includes(run.state);
     const failedOrCancelled = ['failed', 'error', 'cancelled', 'canceled', 'refusal', 'refused'].includes(run.state);
     const terminal = finished || failedOrCancelled;
-    const alreadyEchoed = hub.summaryEventId === numEventId || hub.reconciledEventIds.includes(numEventId);
+    const alreadyEchoed = hub.summaryEventId === numEventId
+      || hub.reconciledEventIds.includes(numEventId)
+      || (Number.isSafeInteger(Number(run.runId)) && hub.reconciledRunIds.includes(Number(run.runId)));
     if (finished && !alreadyEchoed) {
       const full = run.runId ? readFinalMessage({ root: this.runtimeRoot, runId: run.runId }) : null;
       const reply = full || (run.summary ? String(run.summary) : '');
@@ -2902,6 +2970,17 @@ ${manifest}`;
     }
     // 等待期间用户可能已发出下一轮：旧事件的对账不得覆盖新一轮的 runId/状态（否则新一轮不再被轮询、打断也会打错轮）。
     if (hub.lastEventId !== numEventId) {
+      this.#persist(record);
+      return run;
+    }
+    if (terminal && hub.pendingEventIds.length) {
+      const remaining = hub.eventStates[hub.pendingEventIds[0]];
+      if (remaining?.runId) hub.runId = remaining.runId;
+      if (remaining?.state) {
+        hub.lastState = remaining.state;
+        record.status = mapHubStateToStatus(remaining.state);
+      }
+      record.updatedAt = this.now().toISOString();
       this.#persist(record);
       return run;
     }

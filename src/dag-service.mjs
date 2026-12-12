@@ -48,7 +48,12 @@ function resolveActiveSchedulingSessionId({ project, root, schedulingSessions, p
       if (!rec || (rec.kind || 'scheduling') !== 'scheduling') continue;
       if (rec.closed || ['closing', 'closed'].includes(rec.status)) continue;
       if (!sameProj(rec.project)) continue;
-      candidates.set(rec.id, { id: rec.id, updatedAt: String(rec.updatedAt || rec.createdAt || ''), hasHub: Boolean(rec.hub) });
+      candidates.set(rec.id, {
+        id: rec.id,
+        updatedAt: String(rec.updatedAt || rec.createdAt || ''),
+        hasHub: Boolean(rec.hub),
+        healthy: rec.status !== 'error',
+      });
     }
   } else if (typeof schedulingSessions?.list === 'function') {
     try {
@@ -58,7 +63,12 @@ function resolveActiveSchedulingSessionId({ project, root, schedulingSessions, p
           if (!rec || (rec.kind || 'scheduling') !== 'scheduling') continue;
           if (['closing', 'closed'].includes(rec.status)) continue;
           if (!sameProj(rec.project)) continue;
-          candidates.set(rec.id, { id: rec.id, updatedAt: String(rec.updatedAt || rec.createdAt || ''), hasHub: Boolean(rec.hubSubject) });
+          candidates.set(rec.id, {
+            id: rec.id,
+            updatedAt: String(rec.updatedAt || rec.createdAt || ''),
+            hasHub: Boolean(rec.hubSubject),
+            healthy: rec.status !== 'error',
+          });
         }
       }
     } catch { /* ignore */ }
@@ -83,13 +93,16 @@ function resolveActiveSchedulingSessionId({ project, root, schedulingSessions, p
           if (hub?.closed === true) continue;
           hasHub = Number.isSafeInteger(hub?.lastEventId) && hub.lastEventId > 0;
         }
-        candidates.set(id, { id, updatedAt: String(rec.updatedAt || rec.createdAt || ''), hasHub });
+        candidates.set(id, { id, updatedAt: String(rec.updatedAt || rec.createdAt || ''), hasHub, healthy: true });
       } catch { /* skip unreadable archive */ }
     }
   }
 
   if (preferredSessionId && candidates.has(preferredSessionId)) return preferredSessionId;
-  const sorted = [...candidates.values()].sort((a, b) => (Number(b.hasHub) - Number(a.hasHub)) || b.updatedAt.localeCompare(a.updatedAt));
+  const sorted = [...candidates.values()].sort((a, b) =>
+    (Number(b.hasHub) - Number(a.hasHub))
+    || (Number(b.healthy) - Number(a.healthy))
+    || b.updatedAt.localeCompare(a.updatedAt));
   return sorted[0]?.id || null;
 }
 // POST /api/dag-runs 同步等待上限：小计划照旧 201 直接返回；超过就 202，创建在后台继续（sched-action 客户端超时 90s）。
@@ -1004,8 +1017,8 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
   const sentCreationWakes = new Set();
 
   async function notifyBackgroundCreationFailed(job) {
-    if (!job || job.stage !== 'failed' || !job.background202 || job.wakeNotified) return;
-    job.wakeNotified = true;
+    if (!job || job.stage !== 'failed' || !job.background202 || job.wakeNotified || job.wakeNotifying) return;
+    job.wakeNotifying = true;
     try {
       const contexts = Array.isArray(job.wakeContexts) ? job.wakeContexts : [];
       const ctxRoot = contexts.map(c => c?.root).find(Boolean) || root || null;
@@ -1027,7 +1040,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
         sessionId, canonProj, job.planId, job.planDigest || '', job.startedAt || '',
       ])).digest('hex').slice(0, 12);
       const eventId = `console:dag-create-failed:${seg(job.planId)}:${digest}`;
-      if (sentCreationWakes.has(eventId)) return;
+      if (sentCreationWakes.has(eventId)) { job.wakeNotified = true; return; }
 
       const redacted = redactCreationError(job.error);
       const text = [
@@ -1063,9 +1076,12 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
         if (!effectiveCfg?.hubUrl || !effectiveCfg?.sourceKey) return;
         await defaultPostSchedulingEvent(effectiveCfg, event);
       }
+      job.wakeNotified = true;
       sentCreationWakes.add(eventId);
     } catch (error) {
       log(`[dag] 后台 202 建链失败唤醒投递失败（project=${job.project} planId=${job.planId}）：${error?.message || error}`);
+    } finally {
+      job.wakeNotifying = false;
     }
   }
   async function createNow({ body, project, loaded, job }) {

@@ -564,3 +564,150 @@ test('后台 202 异步 createNow 失败（stage==="failed"）自动向项目活
     '收到后台建链失败唤醒：已补齐预检环境并准备重提建链。',
   ]);
 });
+
+test('旧版旁车（无 reconciledRunIds）重启升级后不重放历史已归档轮次，只追加重启后的新被动唤醒回复', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'legacy-sidecar-upgrade-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/legacy-upgrade-demo');
+  const sessionId = '22222222-3333-4444-8555-666666666666';
+  const subject = `scheduling:${sessionId}`;
+
+  mkdirSync(path.join(home, 'console-sessions'), { recursive: true });
+  writeFileSync(path.join(home, 'console-sessions', `${sessionId}.json`), JSON.stringify({
+    id: sessionId,
+    kind: 'scheduling',
+    project,
+    agent: 'Hub 事项',
+    prompt: '第一问',
+    messages: [
+      { role: 'user', text: '第一问', at: '2026-12-12T01:00:00.000Z' },
+      { role: 'agent', text: '历史回复一', at: '2026-12-12T01:00:05.000Z' },
+      { role: 'user', text: '第二问', at: '2026-12-12T01:01:00.000Z' },
+      { role: 'agent', text: '历史回复二', at: '2026-12-12T01:01:05.000Z' },
+      { role: 'user', text: '第三问', at: '2026-12-12T01:02:00.000Z' },
+      { role: 'agent', text: '历史回复三', at: '2026-12-12T01:02:05.000Z' },
+    ],
+    createdAt: '2026-12-12T01:00:00.000Z',
+    updatedAt: '2026-12-12T01:02:05.000Z',
+    closedAt: null,
+    endStatus: 'active',
+  }));
+  // 模拟升级前旧版 .hub.json：只有最新单槽 runId=9003 / lastEventId=8003 / summaryEventId=8003，无 reconciledRunIds
+  writeFileSync(path.join(home, 'console-sessions', `${sessionId}.hub.json`), JSON.stringify({
+    sessionId,
+    subject,
+    turn: 3,
+    lastEventId: 8003,
+    runId: 9003,
+    summaryEventId: 8003,
+    lastAgent: 'coord-acp',
+  }));
+
+  const stateRuns = [
+    { id: 9001, rule: '调度会话执行', agent: 'coord-acp', state: 'done', summary: '历史回复一', events: [{ id: `console:${sessionId}:turn:1`, subject }] },
+    { id: 9002, rule: '调度会话执行', agent: 'coord-acp', state: 'done', summary: '历史回复二', events: [{ id: `console:${sessionId}:turn:2`, subject }] },
+    { id: 9003, rule: '调度会话执行', agent: 'coord-acp', state: 'done', summary: '历史回复三', events: [{ id: `console:${sessionId}:turn:3`, subject }] },
+    { id: 9004, rule: '调度会话执行', agent: 'coord-acp', state: 'done', summary: '升级后新巡检唤醒回复', events: [{ id: 'console:dag-stall:r1:n1:1', subject }] },
+  ];
+  const client = {
+    async postEvent() { throw new Error('unexpected postEvent'); },
+    async readEvent(_cfg, eventId) {
+      assert.equal(eventId, 8003);
+      return { event: 8003, routed: ['调度会话执行'], paused: [], runs: [{ run: 9003, rule: '调度会话执行', state: 'done', summary: '历史回复三' }] };
+    },
+    async readState() {
+      return { runs: stateRuns, cards: [], lines: [] };
+    },
+    async cancelRun() { return { ok: true }; },
+  };
+
+  const manager = new SchedulingSessionManager({
+    cwd: '/workspace/control',
+    adapterPath: '/unused.js',
+    spawnFn: () => { throw new Error('must not spawn private ACP'); },
+    hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: home }, hubClient: client }),
+    archiveRoot: home,
+    hubReconcileMs: 0,
+  });
+
+  await manager.restoreFromHub();
+  manager.list();
+  await new Promise(resolve => setTimeout(resolve, 30));
+
+  const agentTexts = manager.list()[0].messages.filter(m => m.role === 'agent').map(m => m.text);
+  assert.deepEqual(agentTexts, [
+    '历史回复一',
+    '历史回复二',
+    '历史回复三',
+    '升级后新巡检唤醒回复',
+  ], '升级前已归档的 9001/9002 绝不能被被动扫描重复追加到聊天末尾');
+});
+
+test('首条事件处于 queued 未认领（worker 满载）时连发后续消息进入 FIFO 队列防合并；在途 + 排队双轮支持流式回显、steerQueued 与全量打断', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'unclaimed-head-and-interrupt-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/unclaimed-head-demo');
+
+  const hub = createLaneHub({ home });
+  const origPostEvent = hub.postEvent.bind(hub);
+  let startFirstAsQueued = true;
+  hub.postEvent = async (cfg, ev) => {
+    const res = await origPostEvent(cfg, ev);
+    if (startFirstAsQueued) {
+      startFirstAsQueued = false;
+      const [firstRun] = [...hub.runsByNum.values()];
+      firstRun.state = 'queued'; // 模拟本机 worker 满载，首条事件入库即为 queued 未认领
+    }
+    return res;
+  };
+
+  const manager = new SchedulingSessionManager({
+    cwd: '/workspace/control',
+    adapterPath: '/unused.js',
+    spawnFn: () => { throw new Error('must not spawn private ACP'); },
+    hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: home }, hubClient: hub }),
+    archiveRoot: home,
+    hubReconcileMs: 0,
+  });
+
+  const started = await manager.start({ project, prompt: '首条：排队待认领' });
+  assert.equal(started.status, 'running');
+
+  // 首条仍处于 queued 未认领时立刻发第 2、3 条：必须留在会话 FIFO 队列，不能直投中台与未认领首条合并
+  await manager.send(started.id, '第二条：等待认领后接棒');
+  const afterThird = await manager.send(started.id, '第三条：测试插队到队首');
+  assert.equal(hub.posted.length, 1, '首条 queued 未认领前不得把后续消息提前投进中台合并');
+  assert.equal(afterThird.queuedCount, 2);
+
+  // 对会话排队项执行 steerQueued：第三条移到队首（首条仍 queued 时保持 queued）
+  const thirdItemId = afterThird.queued[1].id;
+  const steered = await manager.steerQueued(started.id, thirdItemId);
+  assert.equal(steered.steered, 'queued');
+  assert.equal(steered.queued[0].text, '第三条：测试插队到队首');
+
+  // 首条被 worker 认领（run 9001 claimed）并产生流式部分输出；对账后队首「第三条」接棒投出为独立 queued run 9002
+  const [run1Record] = [...hub.runsByNum.values()];
+  run1Record.state = 'claimed';
+  const run1 = run1Record.id;
+  mkdirSync(path.join(home, 'worker', 'runs', `${run1}-1`), { recursive: true });
+  writeFileSync(path.join(home, 'worker', 'runs', `${run1}-1`, 'stdout-1.log'), JSON.stringify({
+    type: 'assistant', message: { content: [{ type: 'text', text: '首条正在流式输出中...' }] },
+  }));
+
+  manager.list();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(hub.runsByNum.size, 2, '首条认领后队首消息按序投出为独立排队 run');
+  const [, run2] = [...hub.runsByNum.keys()];
+  assert.ok(manager.list()[0].turnStartedAt, '在途轮次必须保持有效 turnStartedAt');
+  assert.equal(manager.list()[0].liveText, '首条正在流式输出中...', '第 2 个事件处于 queued 时仍持续流式回显在跑的 run1');
+
+  // 用户此时点击打断（interrupt:true）：必须同时取消排队中的 run2 与运行中的 run1，不留后台孤儿 run
+  const cancelled = [];
+  const origCancel = hub.cancelRun.bind(hub);
+  hub.cancelRun = async (cfg, runId) => {
+    cancelled.push(Number(runId));
+    return origCancel(cfg, runId);
+  };
+  await manager.send(started.id, '', { interrupt: true });
+  assert.deepEqual(cancelled, [run2, run1], '打断必须先取消排队 run2 再取消在跑 run1');
+});
