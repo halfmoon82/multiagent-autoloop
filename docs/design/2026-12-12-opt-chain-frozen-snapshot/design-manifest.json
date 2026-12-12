@@ -4,19 +4,19 @@
   "artifacts": [
     {
       "path": "docs/2026-12-12-mac-client-design.html",
-      "sha256": "74391df23cb5290772df88effdf4bbabefc001a0b8ff3b7c5210824724aa3a99"
+      "sha256": "a757d6ca0086e3d66d381bc4c5d03aa58bde0aaadb5a56875c5f5a6f71e9de97"
     },
     {
       "path": "docs/2026-12-12-mac-client-design.png",
-      "sha256": "ac564a234aecb25c9edd8a24201bc916c8dc1791faf74d8733687643a2ed45d1"
+      "sha256": "351c9028ba76483ac51df94cade2616b0cc592ce704696fbdbe3027ec7bbe455"
     },
     {
       "path": "docs/design/2026-12-12-opt-chain-frozen-snapshot/verifiers/mac-client.verify.mjs",
-      "sha256": "d1fec4ef80aa5ba8041e8ea323ac8608270031db0f8fc69a409584491821fa7e"
+      "sha256": "fd156618a2e2cd358bed7943904e61a5c1538be9bbcd1368f4f06b1f9da690ae"
     },
     {
       "path": "docs/design/2026-12-12-opt-chain-frozen-snapshot/verifiers/mac-client-fallback.mjs",
-      "sha256": "30ce0a2a71e1cbed9ae180b0d30556f14754eaf9880bea921f7f87fb57905318"
+      "sha256": "c738f00ca7313e9d25cdf7e44e93cdb8b824a25e36a6e97ea6a4a965d8e4ec8d"
     }
   ],
   "verifierPath": "docs/design/2026-12-12-opt-chain-frozen-snapshot/verifiers/mac-client.verify.mjs",
@@ -26,8 +26,7 @@
       "id": "mac-download-panel",
       "route": "Mac 桌面壳标签栏右侧下载图标与 Chrome 式下载列表",
       "viewports": [
-        "1440x900",
-        "720x460"
+        "1440x900"
       ],
       "states": [
         "list-open",
@@ -45,7 +44,11 @@
         "reveal-in-finder",
         "open-file",
         "open-download-folder",
-        "clear-list"
+        "clear-list",
+        "complete-download",
+        "fail-download",
+        "delete-file",
+        "reset-downloads"
       ],
       "referencePaths": [
         "docs/2026-12-12-mac-client-design.html"
@@ -55,18 +58,19 @@
       "id": "mac-notify-permission",
       "route": "Mac 客户端顶栏通知权限提示条与 macOS 菜单栏菜单",
       "viewports": [
-        "1440x900",
-        "720x460"
+        "1440x900"
       ],
       "states": [
         "granted",
         "denied",
         "unknown",
-        "tray-menu-open"
+        "tray-menu-open",
+        "system-banner"
       ],
       "interactions": [
         "open-system-notification-settings",
-        "send-test-notification"
+        "send-test-notification",
+        "change-permission"
       ],
       "referencePaths": [
         "docs/2026-12-12-mac-client-design.html"
@@ -84,7 +88,39 @@
         "missing"
       ],
       "interactions": [
-        "select-node"
+        "select-node",
+        "change-executor-data"
+      ],
+      "referencePaths": [
+        "docs/2026-12-12-mac-client-design.html"
+      ]
+    },
+    {
+      "id": "card-answer-feedback",
+      "route": "网页 / 手机 / Mac：待我处理卡片与顶部旧报错条",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "pending",
+        "submitting",
+        "answered",
+        "closed",
+        "request-failed",
+        "duplicate",
+        "stale-error",
+        "refreshed"
+      ],
+      "interactions": [
+        "switch-client",
+        "answer-option",
+        "duplicate-answer",
+        "simulate-request-failure",
+        "session-takeover",
+        "successful-refresh",
+        "dismiss-error",
+        "reset-card"
       ],
       "referencePaths": [
         "docs/2026-12-12-mac-client-design.html"

@@ -36,17 +36,58 @@ function payload(project, node, directory) {
   return { worktree: project, designBaseline: loadDesignManifest({ projectRoot: project, manifestPath }), contract: node.contract.design, evidenceDir: path.join(project, directory) };
 }
 
-test('未批准的真实设计仍拒绝加载；临时假批准可加载 revision 3 并完整唯一覆盖', t => {
-  assert.equal(plan.revision, 3);
+test('未批准的真实设计仍拒绝加载；临时假批准可加载 revision 4 并完整唯一覆盖', t => {
+  assert.equal(plan.revision, 4);
   const unapproved = fixture(t, { approve: false });
   assert.equal(existsSync(path.join(unapproved, plan.design.approvalPath)), false);
   assert.throws(() => loadNativePlan({ projectRoot: unapproved, planId }), error => error.code === 'DESIGN_FILE_MISSING' && error.message.includes('批准'));
   const project = fixture(t);
   const loaded = loadNativePlan({ projectRoot: project, planId });
   const coverage = assertDesignCoverage(loaded);
-  assert.deepEqual(coverage.nodeIds, ['mac-notify-and-badge', 'mac-download-panel', 'dag-fallback-and-utf8-stream']);
+  assert.deepEqual(coverage.nodeIds, ['mac-notify-and-badge', 'mac-download-panel', 'dag-fallback-and-utf8-stream', 'card-answer-feedback']);
   assert.ok(coverage.covered > 30);
   assert.deepEqual(loaded.nodes.find(node => node.id === 'mac-download-panel').depends_on, ['mac-notify-and-badge']);
+});
+
+test('卡片与性能节点串行避免服务端冲突，整合审阅覆盖全部业务节点', () => {
+  const card = plan.nodes.find(node => node.id === 'card-answer-feedback');
+  const performance = plan.nodes.find(node => node.id === 'console-poll-performance');
+  assert.ok(card, '缺少 #931 节点');
+  assert.ok(performance, '缺少 #909 节点');
+  assert.deepEqual(card.contract.design.surfaceIds, ['card-answer-feedback']);
+  assert.ok(card.contract.files.includes('src/server.mjs'));
+  assert.ok(performance.contract.files.includes('src/server.mjs'));
+  assert.ok(performance.depends_on.includes(card.id));
+  assert.ok(!performance.contract.design);
+  assert.ok(performance.contract.files.every(file => !/^(public|mobile|desktop)\//.test(file)));
+  assert.deepEqual(new Set(plan.nodes.find(node => node.id === 'integration-review').depends_on), new Set(plan.nodes.filter(node => node.id !== 'integration-review').map(node => node.id)));
+  assert.ok(card.issue > 0 && performance.issue > 0);
+});
+
+test('原型交互脚本缺失时主 verifier 拒绝，即使所有静态标注仍存在', async t => {
+  const project = fixture(t);
+  const html = path.join(project, 'docs/2026-12-12-mac-client-design.html');
+  const source = readFileSync(html, 'utf8');
+  const node = plan.nodes.find(item => item.id === 'card-answer-feedback');
+  const input = payload(project, node, 'evidence/missing-script');
+  assert.match(source, /<script id="prototype-state">/);
+  writeFileSync(html, source.replace(/<script id="prototype-state">[\s\S]*?<\/script>/, ''));
+  const result = await smoke(input);
+  assert.equal(result.ok, false);
+  assert.ok(result.checks.some(check => check.kind === 'prototype-transition' && !check.ok));
+});
+
+test('原型保留静态维度但提交状态转换失效时 verifier 拒绝', async t => {
+  const project = fixture(t);
+  const html = path.join(project, 'docs/2026-12-12-mac-client-design.html');
+  const input = payload(project, plan.nodes.find(node => node.id === 'card-answer-feedback'), 'evidence/broken-transition');
+  const source = readFileSync(html, 'utf8');
+  const broken = source.replace("status: 'submitting', answer: value", "status: 'pending', answer: value");
+  assert.notEqual(source, broken);
+  writeFileSync(html, broken);
+  const result = await smoke(input);
+  assert.equal(result.ok, false);
+  assert.ok(result.checks.some(check => check.kind === 'prototype-transition' && check.id === 'submitting' && !check.ok));
 });
 
 test('每个 UI owner 的主样例和独立备用采集均覆盖全部维度', async t => {
