@@ -18,6 +18,7 @@ import path from 'node:path';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { optKey } from '../src/opt-chain.mjs';
 import {
+  createFrozenOptSnapshot,
   createOptChainSweeper,
   OPT_SNAPSHOT_AUDIT_FILE,
   OPT_STATE_FILE,
@@ -440,8 +441,8 @@ test('失败与安全边界：建快照失败不退回主工作区、拒绝越�
 
   // 3. 孤儿快照自动回收（保留活跃链快照） + 回收失败只记审计不影响链完成结论
   const cleanRepo = initGitRepo(path.join(base, 'clean-repo'));
-  const orphanPath = path.join(cleanRepo, '.worktrees', 'opt-orphan000000000000000000');
-  execFileSync('git', ['-C', cleanRepo, 'worktree', 'add', '--detach', orphanPath, 'HEAD']);
+  const orphanFrozen = await createFrozenOptSnapshot(cleanRepo, { chain: { id: 'opt-orphan000000000000000000' } });
+  const orphanPath = orphanFrozen.snapshotPath;
   assert.equal(existsSync(orphanPath), true);
 
   let failReclaimForChainId = null;
@@ -652,8 +653,8 @@ test('边界补强：git add -f 暂存被忽略文件与越界软链、快照内
   }));
 
   // 预造一条目录已删但 .git/worktrees/opt-* 元数据残留的半清理孤儿，验证巡检可彻底清掉元数据
-  const danglingWt = path.join(repoNormal, '.worktrees', 'opt-danglingmeta000000000000');
-  execFileSync('git', ['-C', repoNormal, 'worktree', 'add', '--detach', danglingWt, 'HEAD']);
+  const danglingFrozen = await createFrozenOptSnapshot(repoNormal, { chain: { id: 'opt-danglingmeta000000000000' } });
+  const danglingWt = danglingFrozen.snapshotPath;
   rmSync(danglingWt, { recursive: true, force: true });
   const danglingMeta = path.join(repoNormal, '.git', 'worktrees', 'opt-danglingmeta000000000000');
   assert.equal(existsSync(danglingMeta), true);
@@ -699,4 +700,141 @@ test('边界补强：git add -f 暂存被忽略文件与越界软链、快照内
   assert.equal(halted.status, 'failed', '快照内往 .review-artifacts/ 写文件必须被护栏停止');
   assert.match(halted.error, /只读护栏/);
   assert.equal(existsSync(active.snapshotPath), false);
+});
+
+test('P0 防误删回归：sweepOrphanSnapshots 与 createFrozenOptSnapshot 绝不删除非本链创建的 opt-* 用户/worker 工作树，仅回收带归属标记的快照孤儿', async t => {
+  const base = makeWorkspaceBase(t, 'opt-frozen-p0-user-wt-');
+  const repo = initGitRepo(path.join(base, 'repo'));
+  const rt = path.join(base, 'runtime');
+  mkdirSync(rt, { recursive: true });
+  writeFileSync(path.join(rt, 'rules.json'), JSON.stringify({
+    agents: {},
+    rules: [{ name: 'r-proj', cwd: repo, to: 'codex', when: { cron: '0 * * * *' }, prompt: 'noop' }],
+  }));
+
+  // 1. 用户/worker 创建的 4 类非快照 opt-* 工作树与目录（均含未提交心血文件）
+  const userBranchWt = path.join(repo, '.worktrees', 'opt-user-feature');
+  execFileSync('git', ['-C', repo, 'worktree', 'add', userBranchWt, '-b', 'feat/opt-user-feature']);
+  writeFileSync(path.join(userBranchWt, 'wip.txt'), 'uncommitted branch work');
+
+  const userDetachedHexWt = path.join(repo, '.worktrees', 'opt-0123456789abcdef01234567');
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '--detach', userDetachedHexWt, 'HEAD']);
+  writeFileSync(path.join(userDetachedHexWt, 'review-notes.txt'), 'uncommitted detached review work');
+
+  const userExternalWt = path.join(base, 'opt-external-work');
+  execFileSync('git', ['-C', repo, 'worktree', 'add', userExternalWt, '-b', 'feat/opt-external-work']);
+  writeFileSync(path.join(userExternalWt, 'ext.txt'), 'external worktree');
+
+  const userPlainDir = path.join(repo, '.worktrees', 'opt-scratch-notes');
+  mkdirSync(userPlainDir, { recursive: true });
+  writeFileSync(path.join(userPlainDir, 'notes.md'), '# keep me');
+
+  // 1b. 极端碰撞：历史快照被外部手动 rm -rf / git worktree remove 后残留 ledger 标记，随后用户复用同名建 detached worktree 或普通目录 -> 均不得误删
+  const oldSnap = await createFrozenOptSnapshot(repo, { chain: { id: 'opt-reuse11112222333344445555' } });
+  rmSync(oldSnap.snapshotPath, { recursive: true, force: true });
+  rmSync(path.join(repo, '.git', 'worktrees', 'opt-reuse11112222333344445555'), { recursive: true, force: true });
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '--detach', oldSnap.snapshotPath, 'HEAD']);
+  writeFileSync(path.join(oldSnap.snapshotPath, 'reused-user.txt'), 'user reused name after manual rm');
+
+  const oldSnapPlain = await createFrozenOptSnapshot(repo, { chain: { id: 'opt-reuseplain22223333444455' } });
+  execFileSync('git', ['-C', repo, 'worktree', 'remove', '--force', oldSnapPlain.snapshotPath]);
+  mkdirSync(oldSnapPlain.snapshotPath, { recursive: true });
+  writeFileSync(path.join(oldSnapPlain.snapshotPath, 'plain-after-remove.txt'), 'user plain dir after git worktree remove');
+
+  // 1c. 极端碰撞：建快照刚写 phase=creating 台账即崩溃未建成，随后用户用同名创建 detached worktree -> 也不得误删
+  mkdirSync(path.join(repo, '.git', 'autoloop-opt-snapshots'), { recursive: true });
+  writeFileSync(path.join(repo, '.git', 'autoloop-opt-snapshots', 'opt-stale-creating1122334455.json'), JSON.stringify({
+    schema: 1,
+    kind: 'opt-chain-frozen-snapshot',
+    dirName: 'opt-stale-creating1122334455',
+    project: repo,
+    snapshotPath: path.join(repo, '.worktrees', 'opt-stale-creating1122334455'),
+    phase: 'creating',
+    createdAt: Date.now(),
+  }));
+  const userAfterCreatingCrashWt = path.join(repo, '.worktrees', 'opt-stale-creating1122334455');
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '--detach', userAfterCreatingCrashWt, 'HEAD']);
+  writeFileSync(path.join(userAfterCreatingCrashWt, 'after-crash.txt'), 'user detached worktree after creating crash');
+
+  // 2. 本链真正创建的孤儿快照（完整孤儿 + 缺工作目录仅剩元数据的孤儿 + 缺元数据仅剩目录的孤儿）
+  const realOrphanFull = await createFrozenOptSnapshot(repo, { chain: { id: 'opt-aaaa11112222333344445555' } });
+  const realOrphanMetaOnly = await createFrozenOptSnapshot(repo, { chain: { id: 'opt-bbbb11112222333344445555' } });
+  rmSync(realOrphanMetaOnly.snapshotPath, { recursive: true, force: true });
+  const realOrphanDirOnly = await createFrozenOptSnapshot(repo, { chain: { id: 'opt-cccc11112222333344445555' } });
+  rmSync(path.join(repo, '.git', 'worktrees', 'opt-cccc11112222333344445555'), { recursive: true, force: true });
+
+  const sweeper = createOptChainSweeper({
+    root: rt,
+    readEnvironment: async () => ({ platforms: TRI_PLATFORMS, settings: {}, detours: [] }),
+    postEvent: async () => ({ event: 1 }),
+    readEvent: async () => ({ runs: [] }),
+    wake: async () => {},
+  });
+  await sweeper.sweep();
+
+  // 非本链创建的 4 类 opt-* 工作树与元数据必须 100% 完好保留
+  assert.equal(existsSync(path.join(userBranchWt, 'wip.txt')), true, '不得误删用户分支 worktree .worktrees/opt-user-feature');
+  assert.equal(existsSync(path.join(repo, '.git', 'worktrees', 'opt-user-feature')), true);
+  assert.equal(existsSync(path.join(userDetachedHexWt, 'review-notes.txt')), true, '不得误删用户 detached 24位十六进制名 worktree');
+  assert.equal(existsSync(path.join(repo, '.git', 'worktrees', 'opt-0123456789abcdef01234567')), true);
+  assert.equal(existsSync(path.join(userExternalWt, 'ext.txt')), true, '不得误删外部 opt-* worktree');
+  assert.equal(existsSync(path.join(repo, '.git', 'worktrees', 'opt-external-work')), true, '不得误删外部 opt-* worktree 的 .git/worktrees 元数据');
+  assert.equal(existsSync(path.join(userPlainDir, 'notes.md')), true, '不得误删 .worktrees/opt-* 普通用户目录');
+  assert.equal(existsSync(path.join(oldSnap.snapshotPath, 'reused-user.txt')), true, '历史快照被手动删除后用户复用同名建的 detached worktree 不得被旧台账误删');
+  assert.equal(existsSync(path.join(oldSnapPlain.snapshotPath, 'plain-after-remove.txt')), true, 'git worktree remove 后用户复用同名建的普通目录不得被旧台账误删');
+  assert.equal(existsSync(path.join(userAfterCreatingCrashWt, 'after-crash.txt')), true, 'creating 崩溃残留台账后用户复用同名建的 detached worktree 不得被误删');
+  assert.equal(existsSync(path.join(repo, '.git', 'autoloop-opt-snapshots', 'opt-reuse11112222333344445555.json')), false, '过期冲突台账标记应一并清掉');
+  assert.equal(existsSync(path.join(repo, '.git', 'autoloop-opt-snapshots', 'opt-reuseplain22223333444455.json')), false);
+  assert.equal(existsSync(path.join(repo, '.git', 'autoloop-opt-snapshots', 'opt-stale-creating1122334455.json')), false);
+
+  // 真正由 createFrozenOptSnapshot 创建的 3 类孤儿快照必须全部被回收
+  assert.equal(existsSync(realOrphanFull.snapshotPath), false, '真实快照孤儿目录必须被回收');
+  assert.equal(existsSync(path.join(repo, '.git', 'worktrees', 'opt-aaaa11112222333344445555')), false);
+  assert.equal(existsSync(path.join(repo, '.git', 'worktrees', 'opt-bbbb11112222333344445555')), false, '真实快照残留元数据必须被回收');
+  assert.equal(existsSync(realOrphanDirOnly.snapshotPath), false, '真实快照残留目录必须被回收');
+
+  // 3. createFrozenOptSnapshot 撞上已有非快照用户 worktree 时必须报错拒绝，绝不能先删掉用户 worktree
+  await assert.rejects(
+    () => createFrozenOptSnapshot(repo, { chain: { id: 'opt-user-feature' } }),
+    /占用|非快照/,
+  );
+  assert.equal(existsSync(path.join(userBranchWt, 'wip.txt')), true, 'createFrozenOptSnapshot 冲突失败时不得破坏已有用户 worktree');
+  await assert.rejects(
+    () => createFrozenOptSnapshot(repo, { chain: { id: 'opt-reuseplain22223333444455' } }),
+    /占用|非快照/,
+  );
+  assert.equal(existsSync(path.join(oldSnapPlain.snapshotPath, 'plain-after-remove.txt')), true);
+
+  // 4. 软链项目路径别名（模拟 /var -> /private/var 等符号链接父路径）终态回收依然准确且不误伤用户 worktree
+  const repoAlias = path.join(base, 'repo-symlink-alias');
+  symlinkSync(repo, repoAlias);
+  const aliasEvents = [];
+  const aliasRuns = new Map();
+  const aliasSweeper = createOptChainSweeper({
+    root: path.join(base, 'runtime-alias'),
+    readEnvironment: async () => ({ platforms: [TRI_PLATFORMS[2]], settings: {}, detours: [] }),
+    postEvent: async ev => { aliasEvents.push(ev); return { event: aliasEvents.length }; },
+    readEvent: async id => ({ runs: aliasRuns.get(id) || [] }),
+    wake: async () => {},
+  });
+  const aliasChain = await aliasSweeper.register({
+    session: 'sess-alias',
+    project: repoAlias,
+    mode: 'design-challenge',
+    planDigest: 'dg-alias',
+    request: { mode: 'design-challenge', goal: '软链项目路径终态回收', digest: 'dg-alias' },
+  });
+  assert.equal(existsSync(aliasChain.snapshotPath), true);
+  for (const summary of ['探索结论', 'OPT-VERDICT: CONVERGED\n挑刺收敛']) {
+    const ev = aliasEvents.at(-1);
+    const det = JSON.parse(ev.detail);
+    writeFileSync(
+      path.join(base, 'runtime-alias', 'opt-chains', `${optKey(ev.id)}.result.json`),
+      JSON.stringify({ eventId: ev.id, platform: det.platform, model: det.model, summary }),
+    );
+    aliasRuns.set(aliasEvents.length, [{ run: aliasEvents.length, state: 'done', summary: summary.split('\n')[0] }]);
+    await aliasSweeper.sweep();
+  }
+  assert.equal(existsSync(aliasChain.snapshotPath), false, '软链项目路径注册的链终态后必须准确回收快照');
+  assert.equal(existsSync(path.join(userBranchWt, 'wip.txt')), true);
 });
