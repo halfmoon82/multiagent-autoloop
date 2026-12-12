@@ -2,9 +2,11 @@
 // - 多控制台并行保活标签（每台独立 WebContentsView + session.fromPartition('persist:console-<id>')）
 // - 每个分区加载随包设备界面，设备令牌只在主进程转发给绑定的控制台
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 // - 关窗口自动常驻 macOS 顶部菜单栏（官方透明单色图标 old-Tr.png）持续监听并发送 5 类多行原生通知
 // - 彻底退出（Cmd+Q / before-quit）立即停推；解绑立即撤销本地访问、清除分区存储并停发该台通知
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBindingStore, partitionForConsole } from './binding-store.mjs';
@@ -15,6 +17,19 @@ const DESKTOP_ROOT = path.resolve(__dirname, '..');
 const REPO_ROOT = path.resolve(DESKTOP_ROOT, '..');
 
 export const MACOS_NOTIFICATION_SETTINGS_URL = 'x-apple.systempreferences:com.apple.Notifications-Settings.extension';
+export const DESKTOP_RELEASE_REPO = 'halfmoon82/nomoto';
+export const DESKTOP_LEGACY_RELEASE_REPO = 'halfmoon82/multiagent-autoloop';
+export const DESKTOP_RELEASES_API = `https://api.github.com/repos/${DESKTOP_RELEASE_REPO}/releases?per_page=50`;
+export const DESKTOP_LEGACY_RELEASES_API = `https://api.github.com/repos/${DESKTOP_LEGACY_RELEASE_REPO}/releases?per_page=50`;
+export const DESKTOP_OSS_ORIGIN = 'https://nomoto.socialmore.net';
+export const DESKTOP_OSS_CATALOG_URL = `${DESKTOP_OSS_ORIGIN}/catalog.json`;
+export const DESKTOP_PROBE_TIMEOUT_MS = 1500;
+export const DESKTOP_MAX_DMG_BYTES = 300 * 1024 * 1024;
+const DESKTOP_TAG_PREFIX = 'desktop-v';
+const DESKTOP_SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
+const DESKTOP_DMG_NAME_RE = /^(?:NoMoTo|nomoto)-[A-Za-z0-9._-]{1,80}\.dmg$/;
+const DESKTOP_HEX64_RE = /^[0-9a-fA-F]{64}/;
+const DESKTOP_REDIRECT_HOSTS = new Set(['objects.githubusercontent.com', 'release-assets.githubusercontent.com']);
 const TABBAR_HEIGHT = 48;
 const BANNER_HEIGHT = 44;
 
@@ -1009,6 +1024,499 @@ export function createDesktopNotificationCenter({
 }
 
 // 装配完整桌面客户端（主窗口 + 顶部菜单栏 Tray + 关窗常驻 + Cmd+Q 彻底退出 + IPC 路由）。
+export function readDesktopVersion(pkgPath = path.join(DESKTOP_ROOT, 'package.json')) {
+  try {
+    const version = String(JSON.parse(readFileSync(pkgPath, 'utf8'))?.version || '').trim();
+    return DESKTOP_SEMVER_RE.test(version) ? version : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isSafeDmgName(name) {
+  return typeof name === 'string' && DESKTOP_DMG_NAME_RE.test(name);
+}
+
+export function isAllowedDesktopUpdateUrl(rawUrl, { allowOss = true, allowGithub = true, allowRedirectHosts = false } = {}) {
+  const maxLen = allowRedirectHosts ? 4096 : 600;
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= maxLen) return false;
+  if (rawUrl.includes('\\')) return false;
+  const rawPathPart = rawUrl.split(/[?#]/, 1)[0];
+  let decodedPath;
+  try { decodedPath = decodeURIComponent(rawPathPart); } catch { return false; }
+  if (rawPathPart.includes('..') || decodedPath.includes('..') || decodedPath.includes('\\')) return false;
+  let parsed;
+  try { parsed = new URL(rawUrl); } catch { return false; }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false;
+  if (!parsed.pathname || !parsed.pathname.startsWith('/') || parsed.pathname.includes('//') || parsed.pathname.includes('..')) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (allowOss && host === 'nomoto.socialmore.net') return true;
+  if (allowGithub && host === 'github.com') return true;
+  if (allowRedirectHosts && DESKTOP_REDIRECT_HOSTS.has(host)) return true;
+  return false;
+}
+
+function isBareDesktopOssReleaseDir(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    return parsed.hostname.toLowerCase() === 'nomoto.socialmore.net' && /^\/releases\/[^/]+\/$/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function compareDesktopSemver(a, b) {
+  const left = DESKTOP_SEMVER_RE.exec(a);
+  const right = DESKTOP_SEMVER_RE.exec(b);
+  if (!left || !right) throw new TypeError(`桌面版本号不是 x.y.z：${a} / ${b}`);
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(left[i]) - Number(right[i]);
+    if (diff) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+function resolveDesktopUrl(raw, ossOrigin = DESKTOP_OSS_ORIGIN) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const text = raw.trim();
+  if (text.startsWith('https://')) return isAllowedDesktopUpdateUrl(text) ? text : null;
+  if (!text.startsWith('http://') && !text.includes('..')) {
+    const candidate = `${ossOrigin.replace(/\/+$/, '')}/${text.replace(/^\/+/, '')}`;
+    return isAllowedDesktopUpdateUrl(candidate) ? candidate : null;
+  }
+  return null;
+}
+
+function normalizeDesktopCatalog(payload, ossOrigin = DESKTOP_OSS_ORIGIN) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  let list = null;
+  const collection = payload.releases ?? payload.versions ?? payload.tags ?? payload.items;
+  if (Array.isArray(collection)) list = collection;
+  else if (collection && typeof collection === 'object') {
+    list = Object.entries(collection).map(([tag, item]) => (item && typeof item === 'object' ? { tag, ...item } : null));
+  } else if ((payload.latest && typeof payload.latest === 'object') || (payload.channels && typeof payload.channels === 'object') || (payload.products && typeof payload.products === 'object') || (payload.lines && typeof payload.lines === 'object')) {
+    list = Object.values(payload.latest || payload.channels || payload.products || payload.lines);
+  }
+  if (!Array.isArray(list)) return null;
+
+  const out = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    const tag = String(entry.tag_name || entry.tag || '').trim();
+    if (!/^(?:app-|desktop-)?v\d+\.\d+\.\d+$/.test(tag)) continue;
+    const rawAssetSource = entry.assets ?? entry.files;
+    const rawAssets = Array.isArray(rawAssetSource)
+      ? rawAssetSource
+      : (rawAssetSource && typeof rawAssetSource === 'object'
+          ? Object.entries(rawAssetSource).map(([nameKey, val]) => (val && typeof val === 'object' ? { name: nameKey, ...val } : null))
+          : []);
+    const rawAssetByName = new Map();
+    for (const a of rawAssets) {
+      const n = String(a?.name || '').trim();
+      if (n && !rawAssetByName.has(n)) rawAssetByName.set(n, a);
+    }
+    const shaNames = new Set([...rawAssetByName.keys()].filter(n => n.endsWith('.sha256')));
+    const hasSha256SumsAsset = [...rawAssetByName.keys()].some(n => /^SHA256SUMS(?:-|$)/i.test(n));
+    const assets = [];
+    for (const item of rawAssets) {
+      if (!item || typeof item !== 'object') continue;
+      const name = String(item.name || '').trim();
+      if (!name || name.includes('/') || name.includes('..')) continue;
+      const isChecksumFile = name.endsWith('.sha256') || /^SHA256SUMS(?:-|$)/i.test(name);
+      const direct = resolveDesktopUrl(item.browser_download_url || item.url, ossOrigin);
+      const ossUrl = resolveDesktopUrl(item.ossUrl || item.oss_url || item.ossPath || item.path, ossOrigin)
+        || (direct && new URL(direct).hostname.toLowerCase() === 'nomoto.socialmore.net' ? direct : null)
+        || resolveDesktopUrl(`releases/${tag}/${name}`, ossOrigin);
+      const githubUrl = resolveDesktopUrl(item.githubUrl || item.github_url, ossOrigin)
+        || (direct && new URL(direct).hostname.toLowerCase() === 'github.com' ? direct : null)
+        || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}`;
+      const companion = !isChecksumFile ? rawAssetByName.get(`${name}.sha256`) : null;
+      const companionDirect = companion ? resolveDesktopUrl(companion.browser_download_url || companion.url, ossOrigin) : null;
+      const companionOssUrl = companion
+        ? (resolveDesktopUrl(companion.ossUrl || companion.oss_url || companion.ossPath || companion.path, ossOrigin)
+            || (companionDirect && new URL(companionDirect).hostname.toLowerCase() === 'nomoto.socialmore.net' ? companionDirect : null)
+            || resolveDesktopUrl(`releases/${tag}/${name}.sha256`, ossOrigin))
+        : null;
+      const companionGithubUrl = companion
+        ? (resolveDesktopUrl(companion.githubUrl || companion.github_url, ossOrigin)
+            || (companionDirect && new URL(companionDirect).hostname.toLowerCase() === 'github.com' ? companionDirect : null)
+            || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
+        : null;
+      const canSynthesizeCompanion = !isChecksumFile && !hasSha256SumsAsset && /^[0-9a-fA-F]{64}$/.test(String(item.sha256 || '').trim());
+      const hasSha = Boolean(companion)
+        || Boolean(item.sha256Url || item.ossSha256Url || item.githubSha256Url)
+        || canSynthesizeCompanion;
+      const ossSha256Url = hasSha
+        ? (resolveDesktopUrl(item.ossSha256Url || item.sha256Url, ossOrigin) || companionOssUrl || resolveDesktopUrl(`releases/${tag}/${name}.sha256`, ossOrigin))
+        : null;
+      const githubSha256Url = hasSha
+        ? (resolveDesktopUrl(item.githubSha256Url, ossOrigin) || companionGithubUrl || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
+        : null;
+      assets.push({
+        name,
+        size: Number(item.size) || null,
+        browser_download_url: ossUrl || githubUrl,
+        ossUrl,
+        ossSha256Url,
+        githubUrl: isAllowedDesktopUpdateUrl(githubUrl, { allowOss: false, allowGithub: true }) ? githubUrl : null,
+        githubSha256Url: isAllowedDesktopUpdateUrl(githubSha256Url, { allowOss: false, allowGithub: true }) ? githubSha256Url : null,
+      });
+      if (hasSha && !shaNames.has(`${name}.sha256`) && !isChecksumFile) {
+        assets.push({
+          name: `${name}.sha256`,
+          browser_download_url: ossSha256Url || githubSha256Url,
+          ossUrl: ossSha256Url,
+          githubUrl: githubSha256Url,
+        });
+      }
+    }
+    const rawBody = entry.notes ?? entry.body ?? entry.releaseNotes ?? entry.changelog ?? '';
+    const bodyText = typeof rawBody === 'string'
+      ? rawBody
+      : (rawBody && typeof rawBody === 'object'
+          ? [
+              ...(Array.isArray(rawBody.added) && rawBody.added.length ? [`新增：${rawBody.added.join('；')}`] : []),
+              ...(Array.isArray(rawBody.fixed) && rawBody.fixed.length ? [`修复：${rawBody.fixed.join('；')}`] : []),
+            ].join('\n')
+          : '');
+    const browsableHtmlUrl = [entry.html_url, entry.githubReleaseUrl, entry.releaseUrl]
+      .map(v => String(v || '').trim())
+      .find(u => isAllowedDesktopUpdateUrl(u) && !isBareDesktopOssReleaseDir(u));
+    out.push({
+      tag_name: tag,
+      html_url: browsableHtmlUrl || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/tag/${tag}`,
+      body: bodyText,
+      draft: Boolean(entry.draft),
+      prerelease: Boolean(entry.prerelease),
+      assets,
+      _fromCatalog: true,
+    });
+  }
+  return out;
+}
+
+function evaluateDesktopReleases(releases, current, preferredSource) {
+  let best = null;
+  for (const rel of Array.isArray(releases) ? releases : []) {
+    if (!rel || rel.draft || rel.prerelease) continue;
+    const tag = String(rel.tag_name || '');
+    if (!tag.startsWith(DESKTOP_TAG_PREFIX)) continue;
+    const ver = tag.slice(DESKTOP_TAG_PREFIX.length);
+    if (!DESKTOP_SEMVER_RE.test(ver)) continue;
+    if (!best || compareDesktopSemver(ver, best.version) > 0) best = { version: ver, release: rel };
+  }
+  if (!best) {
+    return {
+      status: 'no-release',
+      kind: 'desktop',
+      current,
+      message: `当前更新源暂无 desktop-v* 正式版发布（当前 v${current}）。`,
+    };
+  }
+  const behind = compareDesktopSemver(best.version, current) > 0;
+  const htmlUrl = String(best.release.html_url || '');
+  const notes = String(best.release.body || '').trim().split('\n').slice(0, 6).join('\n').slice(0, 600);
+  const result = {
+    status: behind ? 'update-available' : 'up-to-date',
+    kind: 'desktop',
+    current,
+    latest: best.version,
+    tag: best.release.tag_name,
+    releaseUrl: isAllowedDesktopUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/tag/${best.release.tag_name}`,
+    notes,
+  };
+  if (behind) {
+    const assets = Array.isArray(best.release.assets) ? best.release.assets : [];
+    const pkg = assets.find(a => isSafeDmgName(String(a?.name || '')) && isAllowedDesktopUpdateUrl(String(a?.browser_download_url || '')));
+    if (pkg) {
+      const sha = assets.find(a => a?.name === `${pkg.name}.sha256` && isAllowedDesktopUpdateUrl(String(a?.browser_download_url || '')));
+      const ossUrl = isAllowedDesktopUpdateUrl(pkg.ossUrl, { allowOss: true, allowGithub: false }) ? pkg.ossUrl : null;
+      const ossSha256Url = isAllowedDesktopUpdateUrl(pkg.ossSha256Url || sha?.ossUrl, { allowOss: true, allowGithub: false }) ? (pkg.ossSha256Url || sha?.ossUrl) : null;
+      const githubUrl = isAllowedDesktopUpdateUrl(pkg.githubUrl, { allowOss: false, allowGithub: true })
+        ? pkg.githubUrl
+        : (isAllowedDesktopUpdateUrl(pkg.browser_download_url, { allowOss: false, allowGithub: true }) ? pkg.browser_download_url : null);
+      const githubSha256Url = isAllowedDesktopUpdateUrl(pkg.githubSha256Url || sha?.githubUrl, { allowOss: false, allowGithub: true })
+        ? (pkg.githubSha256Url || sha?.githubUrl)
+        : (isAllowedDesktopUpdateUrl(sha?.browser_download_url, { allowOss: false, allowGithub: true }) ? sha.browser_download_url : null);
+      const useOss = preferredSource === 'oss' && Boolean(ossUrl);
+      const candidates = [];
+      for (const src of preferredSource === 'oss' ? ['oss', 'github'] : ['github', 'oss']) {
+        if (src === 'oss' && ossUrl && ossSha256Url) candidates.push({ source: 'oss', url: ossUrl, sha256Url: ossSha256Url });
+        if (src === 'github' && githubUrl && githubSha256Url) candidates.push({ source: 'github', url: githubUrl, sha256Url: githubSha256Url });
+      }
+      result.dmg = {
+        name: pkg.name,
+        url: useOss ? ossUrl : (githubUrl || pkg.browser_download_url),
+        sha256Url: useOss ? ossSha256Url : (githubSha256Url ?? sha?.browser_download_url ?? null),
+        size: Number(pkg.size) || null,
+        version: best.version,
+        source: useOss ? 'oss' : 'github',
+        ossUrl,
+        ossSha256Url,
+        githubUrl,
+        githubSha256Url,
+        ...(candidates.length ? { sources: candidates } : {}),
+      };
+    } else {
+      result.dmg = null;
+    }
+  }
+  return result;
+}
+
+export async function checkDesktopUpdate({
+  current = readDesktopVersion(),
+  source,
+  country,
+  probeTimeoutMs = DESKTOP_PROBE_TIMEOUT_MS,
+  fetchImpl = (...args) => globalThis.fetch(...args),
+  signal,
+} = {}) {
+  if (!current || !DESKTOP_SEMVER_RE.test(String(current))) {
+    return { status: 'error', kind: 'desktop', current: null, error: 'unknown-version', message: '无法读取桌面客户端版本号。' };
+  }
+  const cfCountry = String(country || '').trim().toUpperCase();
+  const preferredSource = (source === 'oss' || source === 'github')
+    ? source
+    : (/^[A-Z]{2}$/.test(cfCountry) && cfCountry !== 'CN' && cfCountry !== 'XX' && cfCountry !== 'T1' ? 'github' : 'oss');
+  const order = preferredSource === 'oss' ? ['oss', 'github'] : ['github', 'oss'];
+  let firstError = null;
+
+  for (let i = 0; i < order.length; i += 1) {
+    const candidate = order[i];
+    const budgetMs = i + 1 < order.length ? probeTimeoutMs : 10000;
+    if (candidate === 'oss') {
+      const timeout = AbortSignal.timeout(budgetMs);
+      try {
+        const res = await fetchImpl(DESKTOP_OSS_CATALOG_URL, {
+          headers: { accept: 'application/json', 'user-agent': 'nomoto-desktop-update' },
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        });
+        if (res.ok) {
+          const releases = normalizeDesktopCatalog(await res.json(), DESKTOP_OSS_ORIGIN);
+          if (releases) {
+            return {
+              ...evaluateDesktopReleases(releases, current, 'oss'),
+              source: 'oss',
+              sourceUrl: DESKTOP_OSS_ORIGIN,
+              preferredSource,
+              fallbackUsed: i > 0,
+            };
+          }
+        }
+        firstError ||= { error: 'oss-unavailable', message: '自有 OSS 更新源暂不可用。' };
+      } catch {
+        firstError ||= { error: 'oss-timeout', message: '自有 OSS 探活超时。' };
+      }
+    } else {
+      const apis = [DESKTOP_RELEASES_API, DESKTOP_LEGACY_RELEASES_API];
+      const timeout = AbortSignal.timeout(budgetMs);
+      for (let k = 0; k < apis.length; k += 1) {
+        try {
+          const res = await fetchImpl(apis[k], {
+            headers: { accept: 'application/vnd.github+json', 'user-agent': 'nomoto-desktop-update' },
+            signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+          });
+          if (!res.ok) {
+            if (res.status === 404 && k + 1 < apis.length) continue;
+            firstError ||= {
+              error: res.status === 403 || res.status === 429 ? 'rate-limited' : 'http',
+              message: res.status === 403 || res.status === 429 ? 'GitHub 请求过于频繁，请稍后重试。' : `GitHub 返回 ${res.status}。`,
+            };
+            break;
+          }
+          const releases = await res.json();
+          if (!Array.isArray(releases)) {
+            firstError ||= { error: 'bad-response', message: 'GitHub 发布响应格式无效。' };
+            break;
+          }
+          return {
+            ...evaluateDesktopReleases(releases, current, 'github'),
+            source: 'github',
+            sourceUrl: `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}`,
+            preferredSource,
+            fallbackUsed: i > 0,
+          };
+        } catch {
+          firstError ||= { error: 'network', message: '无法连接 GitHub 更新源。' };
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    status: 'error',
+    kind: 'desktop',
+    current,
+    source: preferredSource,
+    preferredSource,
+    fallbackUsed: true,
+    error: firstError?.error || 'network',
+    message: firstError?.message || '无法连接桌面更新源，请检查网络后重试。',
+  };
+}
+
+function dmgError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+async function fetchWithAllowedDesktopRedirects(initialUrl, { fetchImpl, signal }) {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= 5; hop += 1) {
+    const res = await fetchImpl(currentUrl, {
+      headers: { 'user-agent': 'nomoto-desktop-update' },
+      redirect: 'manual',
+      signal,
+    });
+    const status = Number(res?.status) || 0;
+    if ([301, 302, 303, 307, 308].includes(status)) {
+      const loc = typeof res?.headers?.get === 'function' ? res.headers.get('location') : res?.headers?.location;
+      if (!loc) throw new Error(`HTTP ${status} 缺少 Location`);
+      let nextUrl;
+      try { nextUrl = new URL(String(loc), currentUrl).toString(); } catch { throw dmgError('DMG_BAD_URL', '重定向地址无法解析'); }
+      if (!isAllowedDesktopUpdateUrl(nextUrl, { allowRedirectHosts: true })) {
+        throw dmgError('DMG_BAD_URL', '重定向目标不在受信任白名单内');
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    if (!res?.ok) throw new Error(`HTTP ${status}`);
+    if (res.url && !isAllowedDesktopUpdateUrl(res.url, { allowRedirectHosts: true })) {
+      throw dmgError('DMG_BAD_URL', '下载重定向到非受信任主机');
+    }
+    return res;
+  }
+  throw new Error('重定向次数超限');
+}
+
+export async function downloadAndVerifyDesktopDmg({
+  dmg,
+  destDir,
+  preferredSource,
+  fetchImpl = (...args) => globalThis.fetch(...args),
+  maxBytes = DESKTOP_MAX_DMG_BYTES,
+  probeTimeoutMs = DESKTOP_PROBE_TIMEOUT_MS,
+} = {}) {
+  if (!dmg || typeof dmg !== 'object' || !isSafeDmgName(dmg.name)) {
+    throw dmgError('DMG_BAD_URL', 'DMG 文件名不合法或缺失');
+  }
+  const rawCandidates = Array.isArray(dmg.sources) && dmg.sources.length
+    ? [...dmg.sources]
+    : [{ source: dmg.source || 'oss', url: dmg.url, sha256Url: dmg.sha256Url }];
+  if (preferredSource === 'oss' || preferredSource === 'github') {
+    rawCandidates.sort((a, b) => (a?.source === preferredSource ? -1 : b?.source === preferredSource ? 1 : 0));
+  }
+  for (const item of rawCandidates) {
+    if (!isAllowedDesktopUpdateUrl(item?.url) || !isAllowedDesktopUpdateUrl(item?.sha256Url)) {
+      throw dmgError('DMG_BAD_URL', 'DMG 下载地址不在受信任白名单内');
+    }
+  }
+
+  mkdirSync(destDir, { recursive: true });
+  const finalDmgPath = path.join(destDir, dmg.name);
+  const finalShaPath = path.join(destDir, `${dmg.name}.sha256`);
+  const partPath = path.join(destDir, `.${dmg.name}.part-${process.pid}-${Date.now()}`);
+  let lastNetworkError = null;
+
+  for (let i = 0; i < rawCandidates.length; i += 1) {
+    const candidate = rawCandidates[i];
+    const hasBackup = i + 1 < rawCandidates.length;
+    const shaTimeout = AbortSignal.timeout(hasBackup ? probeTimeoutMs : 10000);
+    let expectedSha = null;
+    try {
+      const shaRes = await fetchWithAllowedDesktopRedirects(candidate.sha256Url, {
+        fetchImpl,
+        signal: shaTimeout,
+      });
+      const shaText = String(await shaRes.text()).slice(0, 4096).trim();
+      let matchedHex = null;
+      for (const rawLine of shaText.split(/\r?\n/)) {
+        const pair = /^([0-9a-fA-F]{64})\s+\*?([^\s]+)$/.exec(rawLine.trim());
+        if (pair && path.basename(pair[2]) === dmg.name) {
+          matchedHex = pair[1].toLowerCase();
+          break;
+        }
+      }
+      if (!matchedHex) {
+        const single = DESKTOP_HEX64_RE.exec(shaText);
+        if (single) matchedHex = single[0].toLowerCase();
+      }
+      if (!matchedHex) throw dmgError('DMG_NO_SHA', '未读取到合法的 64 位 SHA-256 校验值');
+      expectedSha = matchedHex;
+    } catch (error) {
+      if (error?.code === 'DMG_BAD_URL') throw error;
+      lastNetworkError = error;
+      if (hasBackup) continue;
+      if (error?.code === 'DMG_NO_SHA') throw error;
+      throw dmgError('DMG_DOWNLOAD_FAILED', `无法获取 DMG 校验文件：${error?.message || error}`);
+    }
+
+    let fd = null;
+    try {
+      const dmgRes = await fetchWithAllowedDesktopRedirects(candidate.url, {
+        fetchImpl,
+        signal: AbortSignal.timeout(600000),
+      });
+
+      fd = openSync(partPath, 'w', 0o600);
+      const hash = createHash('sha256');
+      let sizeBytes = 0;
+      if (dmgRes.body && typeof dmgRes.body[Symbol.asyncIterator] === 'function') {
+        for await (const chunk of dmgRes.body) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          sizeBytes += buf.length;
+          if (sizeBytes > maxBytes) throw dmgError('DMG_TOO_LARGE', 'DMG 体积超过 300MB 安全上限');
+          hash.update(buf);
+          writeSync(fd, buf);
+        }
+      } else if (typeof dmgRes.arrayBuffer === 'function') {
+        const buf = Buffer.from(await dmgRes.arrayBuffer());
+        sizeBytes = buf.length;
+        if (sizeBytes > maxBytes) throw dmgError('DMG_TOO_LARGE', 'DMG 体积超过 300MB 安全上限');
+        hash.update(buf);
+        writeSync(fd, buf);
+      } else {
+        throw new Error('响应缺少可读流');
+      }
+      closeSync(fd);
+      fd = null;
+
+      const actualSha = hash.digest('hex').toLowerCase();
+      if (actualSha !== expectedSha) {
+        rmSync(partPath, { force: true });
+        throw dmgError('DMG_SHA_MISMATCH', 'DMG 安装包 SHA-256 校验不一致，已阻断并删除文件');
+      }
+
+      renameSync(partPath, finalDmgPath);
+      writeFileSync(finalShaPath, `${actualSha}  ${dmg.name}\n`, { mode: 0o644 });
+      return {
+        ok: true,
+        dmgPath: finalDmgPath,
+        sha256Path: finalShaPath,
+        sha256: actualSha,
+        sizeBytes,
+        source: candidate.source || (new URL(candidate.url).hostname.toLowerCase() === 'nomoto.socialmore.net' ? 'oss' : 'github'),
+      };
+    } catch (error) {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      rmSync(partPath, { force: true });
+      if (error?.code === 'DMG_SHA_MISMATCH' || error?.code === 'DMG_TOO_LARGE' || error?.code === 'DMG_BAD_URL') {
+        throw error;
+      }
+      lastNetworkError = error;
+      if (hasBackup) continue;
+      throw dmgError('DMG_DOWNLOAD_FAILED', `下载 DMG 失败：${error?.message || error}`);
+    }
+  }
+
+  throw dmgError('DMG_DOWNLOAD_FAILED', `下载 DMG 失败：${lastNetworkError?.message || '所有更新源均不可达'}`);
+}
+
 export function createDesktopApp({
   bindingStore,
   electron,
@@ -1028,6 +1536,23 @@ export function createDesktopApp({
   let pendingPermissionRecheck = false;
   let mainWindow = null;
   let tray = null;
+  let desktopUpdate = {
+    status: 'idle',
+    kind: 'desktop',
+    current: readDesktopVersion(),
+    latest: null,
+    tag: null,
+    source: null,
+    preferredSource: null,
+    fallbackUsed: false,
+    releaseUrl: null,
+    notes: '',
+    dmg: null,
+    downloading: false,
+    verifiedDmgPath: null,
+    downloadedSource: null,
+    message: '',
+  };
 
   const pushStateToRenderer = () => {
     const snapshot = getStateSnapshot();
@@ -1101,6 +1626,7 @@ export function createDesktopApp({
       notificationPermission: notifier.getNotificationPermission(),
       windowState: getWindowLifecycleState(),
       settings: bindingStore.getSettings(),
+      desktopUpdate: { ...desktopUpdate },
       icons: {
         app: icons.appIconDataUrl,
         tray: icons.trayIconDataUrl,
@@ -1141,6 +1667,7 @@ export function createDesktopApp({
       ...consoleItems,
       { type: 'separator' },
       { label: '管理与绑定控制台', click: () => { revealWindow(); if (unlocked && bindingStore.hasAnyBinding()) tabManager.showManageView(); } },
+      { label: '检查桌面端更新…', click: () => { openDesktopUpdateFromMenu(); } },
       {
         label: '开机自动启动',
         type: 'checkbox',
@@ -1151,6 +1678,157 @@ export function createDesktopApp({
       { label: '彻底退出 NoMoTo（Cmd+Q · 退出后不再弹窗）', click: () => { quit(); } },
     ];
     tray.setContextMenu?.(electron.Menu.buildFromTemplate(template));
+  }
+
+  function openDesktopUpdateFromMenu() {
+    revealWindow();
+    if (!bindingStore.hasAnyBinding()) {
+      void runDesktopUpdateCheck();
+      return;
+    }
+    if (!unlocked) {
+      void unlock().then(ok => {
+        if (ok) {
+          tabManager.showManageView();
+          void runDesktopUpdateCheck();
+        }
+      });
+      return;
+    }
+    tabManager.showManageView();
+    void runDesktopUpdateCheck();
+  }
+
+  async function runDesktopUpdateCheck(options = {}) {
+    if (desktopUpdate.status === 'checking' || desktopUpdate.downloading) return { ...desktopUpdate };
+    const source = options?.source === 'oss' || options?.source === 'github' ? options.source : undefined;
+    desktopUpdate = { ...desktopUpdate, status: 'checking', message: '' };
+    pushStateToRenderer();
+    const checked = await checkDesktopUpdate({
+      current: readDesktopVersion(),
+      source,
+      fetchImpl,
+    });
+    desktopUpdate = {
+      ...desktopUpdate,
+      ...checked,
+      downloading: false,
+      verifiedDmgPath: desktopUpdate.tag === checked.tag ? desktopUpdate.verifiedDmgPath : null,
+      message: checked.message || '',
+    };
+    pushStateToRenderer();
+    return { ...desktopUpdate };
+  }
+
+  async function runDesktopUpdateDownload(options = {}) {
+    if (!desktopUpdate.dmg) {
+      throw new Error('尚未发现可下载的桌面端 DMG 更新包');
+    }
+    if (desktopUpdate.downloading) {
+      return { ok: false, code: 'DMG_BUSY', message: '正在下载并校验中，请稍候', state: getStateSnapshot() };
+    }
+    const preferredSource = (options?.source === 'oss' || options?.source === 'github')
+      ? options.source
+      : (desktopUpdate.source === 'oss' || desktopUpdate.source === 'github' ? desktopUpdate.source : undefined);
+    desktopUpdate = { ...desktopUpdate, downloading: true, message: '正在流式下载并校验 DMG（SHA-256）…' };
+    pushStateToRenderer();
+    const baseDownloads = electron.app?.getPath?.('downloads') || tmpdir();
+    const destDir = path.join(baseDownloads, 'NoMoTo-Updates');
+    try {
+      const res = await downloadAndVerifyDesktopDmg({
+        dmg: desktopUpdate.dmg,
+        destDir,
+        preferredSource,
+        fetchImpl,
+      });
+      const switchedOnDownload = Boolean(res.source && desktopUpdate.source && res.source !== desktopUpdate.source);
+      desktopUpdate = {
+        ...desktopUpdate,
+        downloading: false,
+        source: res.source || desktopUpdate.source,
+        downloadedSource: res.source || desktopUpdate.source,
+        fallbackUsed: Boolean(desktopUpdate.fallbackUsed || switchedOnDownload),
+        verifiedDmgPath: res.dmgPath,
+        message: `校验通过（SHA-256 一致）：已保存至 ${res.dmgPath}`,
+      };
+      pushStateToRenderer();
+      return { ok: true, ...res, state: getStateSnapshot() };
+    } catch (error) {
+      desktopUpdate = {
+        ...desktopUpdate,
+        downloading: false,
+        verifiedDmgPath: null,
+        message: error?.message || 'DMG 下载或校验失败',
+      };
+      pushStateToRenderer();
+      return { ok: false, code: error?.code || 'DMG_DOWNLOAD_FAILED', message: desktopUpdate.message, state: getStateSnapshot() };
+    }
+  }
+
+  function revealVerifiedDmg() {
+    if (!desktopUpdate.verifiedDmgPath || !existsSync(desktopUpdate.verifiedDmgPath)) {
+      return { ok: false, message: '尚未找到已校验通过的 DMG 文件' };
+    }
+    electron.shell?.showItemInFolder?.(desktopUpdate.verifiedDmgPath);
+    return { ok: true, dmgPath: desktopUpdate.verifiedDmgPath };
+  }
+
+  function setupApplicationMenu() {
+    if (!electron.Menu?.setApplicationMenu || !electron.Menu?.buildFromTemplate) return;
+    const appTemplate = [
+      {
+        label: 'NoMoTo',
+        submenu: [
+          {
+            label: '检查桌面端更新…',
+            click: () => { openDesktopUpdateFromMenu(); },
+          },
+          {
+            label: '管理与绑定控制台',
+            click: () => {
+              revealWindow();
+              if (unlocked && bindingStore.hasAnyBinding()) tabManager.showManageView();
+            },
+          },
+          { type: 'separator' },
+          { role: 'hide' },
+          { role: 'hideOthers' },
+          { role: 'unhide' },
+          { type: 'separator' },
+          { label: '彻底退出 NoMoTo', accelerator: 'CmdOrCtrl+Q', click: () => { quit(); } },
+        ],
+      },
+      {
+        label: '编辑',
+        submenu: [
+          { role: 'undo' },
+          { role: 'redo' },
+          { type: 'separator' },
+          { role: 'cut' },
+          { role: 'copy' },
+          { role: 'paste' },
+          { role: 'selectAll' },
+        ],
+      },
+      {
+        label: '视图',
+        submenu: [
+          { role: 'reload' },
+          { role: 'togglefullscreen' },
+        ],
+      },
+      {
+        label: '窗口',
+        submenu: [
+          { role: 'minimize' },
+          { role: 'zoom' },
+          { type: 'separator' },
+          { role: 'front' },
+          { role: 'close' },
+        ],
+      },
+    ];
+    electron.Menu.setApplicationMenu(electron.Menu.buildFromTemplate(appTemplate));
   }
 
   async function openNotificationSettings() {
@@ -1275,6 +1953,14 @@ export function createDesktopApp({
       }
     });
     ipc.handle('desktop:open-notification-settings', () => openNotificationSettings());
+    handleShell('desktop:check-update', (_ev, payload = {}) => runDesktopUpdateCheck(payload));
+    handleShell('desktop:download-update', (_ev, payload = {}) => runDesktopUpdateDownload(payload));
+    handleShell('desktop:reveal-update', () => revealVerifiedDmg());
+    handleShell('desktop:open-release-url', async (_ev, rawUrl) => {
+      if (!isAllowedDesktopUpdateUrl(String(rawUrl || ''))) throw new Error('拒绝打开非受信任的外部地址');
+      await electron.shell?.openExternal?.(String(rawUrl));
+      return { ok: true };
+    });
     handleShell('desktop:set-launch-at-login', (_ev, enabled) => setLaunchAtLogin(enabled));
     handleShell('desktop:quit', () => { quit(); return { ok: true }; });
   }
@@ -1337,6 +2023,7 @@ export function createDesktopApp({
     electron.app?.on?.('activate', () => revealWindow());
 
     registerIpcHandlers();
+    setupApplicationMenu();
     mainWindow.loadFile?.(shellHtmlPath);
 
     await notifier.refreshNotificationPermission();
@@ -1351,6 +2038,8 @@ export function createDesktopApp({
     revealWindow,
     openNotificationSettings,
     setLaunchAtLogin,
+    checkDesktopUpdate: runDesktopUpdateCheck,
+    downloadDesktopUpdate: runDesktopUpdateDownload,
     getStateSnapshot,
     getWindowLifecycleState,
     isQuitting: () => quitting,

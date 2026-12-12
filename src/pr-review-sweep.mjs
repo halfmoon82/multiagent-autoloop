@@ -12,7 +12,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import {
-  buildReviewReport, buildReviewRequest, parsePrCreate, parseReviewVerdict, prNumberFromSubject, repoFromRemote, resolvePrRoute, reviewRoundsExhausted,
+  buildReviewReport, buildReviewRequest, canonicalizeRepo, parsePrCreate, parseReviewVerdict, prNumberFromSubject, repoAliasesFor, repoFromRemote, resolvePrRoute, reviewRoundsExhausted, sameRepo,
 } from './pr-review-chain.mjs';
 
 export const SWEEP_STATE_FILE = 'pr-review-chain-state.json';
@@ -93,19 +93,63 @@ export function reviewablePr(pr) {
  * lookupPr({ repo, pr }) → { number, state, title, isDraft, headRefName, headSha }；postEvent(event) 投 Hub。
  * 不写巡检状态文件：审阅结论仍由开 PR 的会话自己看（它本来就在跟这条 PR），避免两个写者改同一份状态。
  */
+const REPO_NOT_FOUND_RE = /Could not resolve to a Repository|repository.*not found|HTTP 404/i;
+async function lookupWithRepoAliases(lookupPr, params) {
+  const rawRepo = params?.repo ? String(params.repo).trim() : '';
+  if (!rawRepo) return lookupPr(params);
+  const candidates = [];
+  for (const cand of [rawRepo, ...repoAliasesFor(rawRepo)]) {
+    if (cand && !candidates.some(item => item.toLowerCase() === cand.toLowerCase())) candidates.push(cand);
+  }
+  let lastError;
+  for (let i = 0; i < candidates.length; i += 1) {
+    try {
+      const found = await lookupPr({ ...params, repo: candidates[i] });
+      return found && typeof found === 'object' && !found.repo ? { ...found, repo: candidates[i] } : found;
+    } catch (error) {
+      lastError = error;
+      const msg = String(error?.stderr || error?.message || error || '');
+      if (i + 1 < candidates.length && REPO_NOT_FOUND_RE.test(msg)) continue;
+      throw error;
+    }
+  }
+  throw lastError;
+}
+
 export async function registerPrForReview({ repo, pr, round = 1, session = null, project = null, rules = [], repoOf = gitRepoOf, lookupPr, postEvent } = {}) {
   if (typeof lookupPr !== 'function' || typeof postEvent !== 'function') throw new Error('登记待审阅需要注入 lookupPr 与 postEvent');
   const route = await prRouteFor({ repo, project, rules, repoOf });
   if (!route.ok) return { registered: false, reason: route.reason };
   let found = null;
-  try { found = await lookupPr({ repo, pr: Number(pr) }); }
+  try { found = await lookupWithRepoAliases(lookupPr, { repo, pr: Number(pr) }); }
   catch (error) { return { registered: false, reason: `查 PR 失败：${error.message}` }; }
   const verdict = reviewablePr(found);
   if (!verdict.ok) return { registered: false, reason: verdict.reason };
-  const event = buildReviewRequest({ repo, pr: verdict.number, branch: found.headRefName ?? null, headSha: found.headSha ?? '', session, project, round,
+  const actualRepo = String(found?.repo || repo || '').trim();
+  const event = buildReviewRequest({ repo: actualRepo, pr: verdict.number, branch: found.headRefName ?? null, headSha: found.headSha ?? '', session, project, round,
     type: route.route.reviewType, subject: route.route.subject(verdict.number) });
   const res = await postEvent(event);
-  return { registered: true, number: verdict.number, branch: found.headRefName ?? null, event: event.id, rule: route.route.reviewRule, duplicate: Boolean(res?.duplicate) };
+  return { registered: true, repo: actualRepo, number: verdict.number, branch: found.headRefName ?? null, event: event.id, rule: route.route.reviewRule, duplicate: Boolean(res?.duplicate) };
+}
+
+/** 在巡检跟踪表里查找同一仓库（含新旧等价别名与大小写变体）同一分支的既有状态键，保持更名瞬间状态连续。 */
+export function findTrackedPrKey(prs, repo, branch) {
+  if (!prs || typeof prs !== 'object' || !branch) return null;
+  const canonical = canonicalizeRepo(repo);
+  if (canonical) {
+    for (const alias of repoAliasesFor(canonical)) {
+      if (`${alias}#${branch}` in prs) return `${alias}#${branch}`;
+    }
+  } else if (`#${branch}` in prs) {
+    return `#${branch}`;
+  }
+  for (const [key, item] of Object.entries(prs)) {
+    const sep = key.indexOf('#');
+    if (sep < 0 || key.slice(sep + 1) !== branch) continue;
+    const keyRepo = key.slice(0, sep);
+    if (canonical ? (sameRepo(keyRepo, canonical) || sameRepo(item?.repo, canonical)) : !keyRepo) return key;
+  }
+  return null;
 }
 
 /**
@@ -118,9 +162,11 @@ export function recordRegisteredPr(root, { repo, pr, branch, session = null, pro
   const stateFile = path.join(root, SWEEP_STATE_FILE);
   const state = readJson(stateFile, { prs: {}, reported: {} });
   state.prs ||= {};
-  const key = `${repo || ''}#${branch}`;
-  if (state.prs[key]?.number === Number(pr)) return true; // 幂等：同分支同 PR 重复登记不改动
-  state.prs[key] = { number: Number(pr), repo, session, project, branch, round, at };
+  const rawRepo = String(repo || '').trim();
+  const existingKey = findTrackedPrKey(state.prs, rawRepo, branch);
+  if (existingKey && state.prs[existingKey]?.number === Number(pr)) return true; // 幂等：同分支（含新旧等价仓库名）同 PR 重复登记不改动
+  const key = existingKey || `${rawRepo}#${branch}`;
+  state.prs[key] = { number: Number(pr), repo: rawRepo || null, session, project, branch, round, at };
   writeJsonAtomic(stateFile, state);
   return true;
 }
@@ -150,7 +196,7 @@ export async function prRouteFor({ repo, project, rules, repoOf = gitRepoOf, roo
   if (!repo) return { ok: false, reason: '缺少 PR 仓库' };
   let projectRepo = null;
   try { projectRepo = await repoOf(project); } catch { projectRepo = null; }
-  if (projectRepo !== repo) return { ok: false, reason: `项目 ${project || '?'} 的远端（${projectRepo || '未知'}）不是 ${repo}，不登记（防拿错仓库审阅）` };
+  if (!sameRepo(projectRepo, repo)) return { ok: false, reason: `项目 ${project || '?'} 的远端（${projectRepo || '未知'}）不是 ${repo}，不登记（防拿错仓库审阅）` };
   // 在项目的 worktree 里开的 PR：规则按主 checkout 登记，回退到主 checkout 再找
   let route = resolvePrRoute(rules, project);
   if (!route) { let root = null; try { root = await rootOf(project); } catch { root = null; } if (root) route = resolvePrRoute(rules, root); }
@@ -204,13 +250,16 @@ export function createPrReviewSweeper({
           created.head = state.resolved[created.entryKey];
           if (!created.head) continue;
         }
-        const key = `${created.repo || ''}#${created.head}`;
-        if (state.prs[key]?.number) continue;
+        const existingBeforeLookup = findTrackedPrKey(state.prs, created.repo, created.head);
+        if (existingBeforeLookup && state.prs[existingBeforeLookup]?.number) continue;
         let pr;
-        try { pr = await lookupPr({ repo: created.repo, head: created.head, project: created.project }); }
+        try { pr = await lookupWithRepoAliases(lookupPr, { repo: created.repo, head: created.head, project: created.project }); }
         catch (error) { result.errors.push(`${created.session}：查 PR 失败：${error.message}`); continue; }
         if (!pr?.number || skipReview(pr)) continue;
         const repo = pr.repo || created.repo;
+        const existingKey = findTrackedPrKey(state.prs, repo, created.head);
+        if (existingKey && state.prs[existingKey]?.number) continue;
+        const key = `${created.repo || ''}#${created.head}`;
         // 按 PR 所在项目路由：项目远端必须就是 PR 仓库，且项目已有审阅规则
         const routed = await prRouteFor({ repo, project: created.project, rules, repoOf });
         if (!routed.ok) {
@@ -250,7 +299,8 @@ export function createPrReviewSweeper({
         try {
           // 项目自带闭环（审阅规则自己发返工）时只转告结论；轮次按审阅结论计数
           if (!route.selfLoop && review && verdict.kind === 'changes' && route.reworkType && !reviewRoundsExhausted(round)) {
-            await postEvent({ id: `console:pr-rework:${String(item.repo).replace(/[^A-Za-z0-9._-]/g, '_')}:${number}:${run.id}`, type: route.reworkType, subject, summary: `PR #${number} 返工（第 ${round} 轮审阅有 P0–P2）`,
+            const canonicalItemRepo = canonicalizeRepo(item.repo) || item.repo;
+            await postEvent({ id: `console:pr-rework:${String(canonicalItemRepo).replace(/[^A-Za-z0-9._-]/g, '_')}:${number}:${run.id}`, type: route.reworkType, subject, summary: `PR #${number} 返工（第 ${round} 轮审阅有 P0–P2）`,
               detail: JSON.stringify({ pr: number, branch: item.branch, repo: item.repo, round, reviewRun: run.id }) });
             result.reworked.push(number);
           } else if (!route.selfLoop && !review && verdict.kind === 'rework-done') {
@@ -258,7 +308,7 @@ export function createPrReviewSweeper({
             await postEvent(buildReviewRequest({ repo: item.repo, pr: number, branch: item.branch, headSha: `rework-${run.id}`, session: item.session, project: item.project, round: nextRound, type: route.reviewType, subject }));
             item.round = nextRound; // 投成功后才推进轮次，失败重试不会多算
             // 返工后真实 head 已变：钉新基线，之后的 head 前进才能被自愈识别（查不到就置空，下轮自愈先补基线）
-            try { item.reviewHead = (await lookupPr({ repo: item.repo, head: item.branch, project: item.project }))?.headSha || null; }
+            try { item.reviewHead = (await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }))?.headSha || null; }
             catch { item.reviewHead = null; }
             result.reworked.push(number);
           }
@@ -302,7 +352,7 @@ export function createPrReviewSweeper({
           try { await releaseClaim({ repo: item.repo, pr: item.number, holder: `hub-pr-review-${item.number}` }); }
           catch (error) { result.errors.push(`${item.repo} PR #${item.number}：释放僵死占位失败（继续重投，审阅会先试占位）：${error.message}`); }
           let prHead = null;
-          try { prHead = (await lookupPr({ repo: item.repo, head: item.branch, project: item.project }))?.headSha || null; } catch { prHead = null; }
+          try { prHead = (await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }))?.headSha || null; } catch { prHead = null; }
           const event = buildReviewRequest({ repo: item.repo, pr: item.number, branch: item.branch, headSha: prHead || undefined, session: item.session, project: item.project, round: Number(item.round) || 1, type: route.reviewType, subject: route.subject(item.number) });
           event.id = `${event.id}:stuck-retry-${retries + 1}`;
           event.summary = `PR #${item.number} 审阅僵死已重投（第 ${retries + 1} 次）`;
@@ -316,7 +366,7 @@ export function createPrReviewSweeper({
         const busy = inflight.length > 0;
         if (busy) continue;
         let pr = null;
-        try { pr = await lookupPr({ repo: item.repo, head: item.branch, project: item.project }); }
+        try { pr = await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }); }
         catch (error) { result.errors.push(`${item.repo} PR #${item.number}：自愈查 PR 失败：${error.message}`); continue; }
         if (!pr?.number) { item.done = true; continue; } // gh 只查 open：查不到 = 已合并或关闭
         const head = pr.headSha || null;

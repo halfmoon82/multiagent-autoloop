@@ -6,6 +6,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
 import androidx.core.content.FileProvider;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -18,34 +19,64 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /**
- * 应用内更新：下载 APK → 校验 sha256 → 调起系统安装界面。
- * 只在用户点「下载并安装」时被调用；最后一步永远是系统安装界面上用户自己点「安装」。
- * 不上传任何数据；下载地址只接受 https://github.com/；校验失败删除文件。
- * 覆盖安装能否保留数据取决于新包与当前包同一签名，系统安装器会自行拒绝签名不一致的包。
+ * 应用内更新：原生层 <=1.5s 自有双源探活与互备下载 APK → 强制校验 SHA-256 → 调起系统安装界面（系统强制核验同证书签名）。
+ * 不放宽 WebView CSP；所有候选 URL 均须通过 UpdateVerifier.isAllowedUrl（URI.getHost 精确匹配）与重定向主机白名单校验。
  */
 @CapacitorPlugin(name = "AutoloopUpdate")
 public class AutoloopUpdate extends Plugin {
   private static final int MAX_APK_BYTES = 300 * 1024 * 1024;
   private static final int MAX_SHA_BYTES = 1024;
+  private static final int PROBE_TIMEOUT_MS = 1500;
   private static final int CONNECT_MS = 15000;
   private static final int READ_MS = 60000;
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
   private boolean busy;
 
+  private static final class BadUrlException extends IOException {
+    BadUrlException(String message) {
+      super(message);
+    }
+  }
+
+  private static final class SourceCandidate {
+    final String source;
+    final String url;
+    final String shaUrl;
+
+    SourceCandidate(String source, String url, String shaUrl) {
+      this.source = source;
+      this.url = url;
+      this.shaUrl = shaUrl;
+    }
+  }
+
   @PluginMethod
   public void downloadAndInstall(PluginCall call) {
-    final String url = call.getString("url");
-    final String shaUrl = call.getString("sha256Url");
+    final String primaryUrl = call.getString("url");
+    final String primaryShaUrl = call.getString("sha256Url");
     final String name = call.getString("name");
-    if (!UpdateVerifier.isAllowedUrl(url) || !UpdateVerifier.isAllowedUrl(shaUrl) || !UpdateVerifier.isSafeApkName(name)) {
+    if (!UpdateVerifier.isSafeApkName(name)) {
       call.reject("UPDATE_BAD_URL", "UPDATE_BAD_URL");
       return;
     }
+
+    final List<SourceCandidate> candidates = parseCandidates(call, primaryUrl, primaryShaUrl);
+    if (candidates == null || candidates.isEmpty()) {
+      call.reject("UPDATE_BAD_URL", "UPDATE_BAD_URL");
+      return;
+    }
+
     if (!canInstall()) {
       openInstallPermissionSettings();
       call.reject("UPDATE_NEED_PERMISSION", "UPDATE_NEED_PERMISSION");
@@ -55,21 +86,48 @@ public class AutoloopUpdate extends Plugin {
       if (busy) { call.reject("UPDATE_DOWNLOAD_FAILED", "UPDATE_DOWNLOAD_FAILED"); return; }
       busy = true;
     }
+
     worker.execute(() -> {
       File target = new File(updateDir(), name);
       try {
-        String expected = UpdateVerifier.parseSha256(new String(readBytes(shaUrl, MAX_SHA_BYTES), "UTF-8"));
-        if (expected == null) { call.reject("UPDATE_NO_SHA", "UPDATE_NO_SHA"); return; }
-        download(url, target);
-        if (!UpdateVerifier.matches(target, expected)) {
-          target.delete();
-          call.reject("UPDATE_SHA_MISMATCH", "UPDATE_SHA_MISMATCH");
-          return;
+        boolean anyShaParseFailure = false;
+        for (int i = 0; i < candidates.size(); i++) {
+          SourceCandidate candidate = candidates.get(i);
+          boolean hasBackup = (i + 1) < candidates.size();
+          int probeConnectMs = hasBackup ? PROBE_TIMEOUT_MS : CONNECT_MS;
+          int probeReadMs = hasBackup ? PROBE_TIMEOUT_MS : READ_MS;
+          try {
+            byte[] shaBytes = readBytes(candidate.shaUrl, MAX_SHA_BYTES, probeConnectMs, probeReadMs);
+            String expected = UpdateVerifier.parseSha256(new String(shaBytes, StandardCharsets.UTF_8));
+            if (expected == null) {
+              anyShaParseFailure = true;
+              if (hasBackup) continue;
+              call.reject("UPDATE_NO_SHA", "UPDATE_NO_SHA");
+              return;
+            }
+            download(candidate.url, target, hasBackup ? PROBE_TIMEOUT_MS : CONNECT_MS, READ_MS);
+            if (!UpdateVerifier.matches(target, expected)) {
+              // SHA-256 校验不符一律阻断安装并立即删除文件，绝不尝试带坏包继续
+              target.delete();
+              call.reject("UPDATE_SHA_MISMATCH", "UPDATE_SHA_MISMATCH");
+              return;
+            }
+            launchInstaller(target);
+            call.resolve(new JSObject().put("started", true).put("source", candidate.source));
+            return;
+          } catch (BadUrlException badUrl) {
+            target.delete();
+            call.reject("UPDATE_BAD_URL", "UPDATE_BAD_URL");
+            return;
+          } catch (IOException e) {
+            target.delete();
+            if (!hasBackup) {
+              if (anyShaParseFailure) call.reject("UPDATE_NO_SHA", "UPDATE_NO_SHA");
+              else call.reject("UPDATE_DOWNLOAD_FAILED", "UPDATE_DOWNLOAD_FAILED");
+              return;
+            }
+          }
         }
-        launchInstaller(target);
-        call.resolve(new JSObject().put("started", true));
-      } catch (IOException e) {
-        target.delete();
         call.reject("UPDATE_DOWNLOAD_FAILED", "UPDATE_DOWNLOAD_FAILED");
       } catch (RuntimeException e) {
         target.delete();
@@ -78,6 +136,42 @@ public class AutoloopUpdate extends Plugin {
         synchronized (this) { busy = false; }
       }
     });
+  }
+
+  private static String inferSourceFromAllowedUrl(String allowedUrl) {
+    try {
+      String host = URI.create(allowedUrl).getHost();
+      return "nomoto.socialmore.net".equalsIgnoreCase(host) ? "oss" : "github";
+    } catch (IllegalArgumentException e) {
+      return "github";
+    }
+  }
+
+  private List<SourceCandidate> parseCandidates(PluginCall call, String primaryUrl, String primaryShaUrl) {
+    List<SourceCandidate> list = new ArrayList<>();
+    JSArray rawSources = call.getArray("sources");
+    if (rawSources != null && rawSources.length() > 0) {
+      for (int i = 0; i < rawSources.length(); i++) {
+        try {
+          JSONObject item = rawSources.getJSONObject(i);
+          if (item == null) return null;
+          String u = item.optString("url", "");
+          String s = item.optString("sha256Url", "");
+          if (!UpdateVerifier.isAllowedUrl(u) || !UpdateVerifier.isAllowedUrl(s)) return null;
+          String rawSrc = item.optString("source", "");
+          String src = ("oss".equals(rawSrc) || "github".equals(rawSrc)) ? rawSrc : inferSourceFromAllowedUrl(u);
+          list.add(new SourceCandidate(src, u, s));
+        } catch (JSONException e) {
+          return null;
+        }
+      }
+      return list;
+    }
+    if (!UpdateVerifier.isAllowedUrl(primaryUrl) || !UpdateVerifier.isAllowedUrl(primaryShaUrl)) {
+      return null;
+    }
+    list.add(new SourceCandidate(inferSourceFromAllowedUrl(primaryUrl), primaryUrl, primaryShaUrl));
+    return list;
   }
 
   private boolean canInstall() {
@@ -97,23 +191,45 @@ public class AutoloopUpdate extends Plugin {
     //noinspection ResultOfMethodCallIgnored
     dir.mkdirs();
     File[] old = dir.listFiles();
-    if (old != null) for (File file : old) file.delete(); // 只留本次下载，旧包不堆积
+    if (old != null) for (File file : old) file.delete();
     return dir;
   }
 
-  private HttpURLConnection open(String address) throws IOException {
-    HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
-    connection.setConnectTimeout(CONNECT_MS);
-    connection.setReadTimeout(READ_MS);
-    connection.setInstanceFollowRedirects(true); // github.com → release-assets.githubusercontent.com，同为 https
-    connection.setRequestProperty("User-Agent", "nomoto-update");
-    if (connection.getResponseCode() != 200) { connection.disconnect(); throw new IOException("HTTP " + connection.getResponseCode()); }
-    if (!"https".equals(connection.getURL().getProtocol())) { connection.disconnect(); throw new IOException("非 https 重定向"); }
-    return connection;
+  private HttpURLConnection open(String address, int connectMs, int readMs) throws IOException {
+    if (!UpdateVerifier.isAllowedUrl(address)) throw new BadUrlException("非白名单下载地址");
+    URL currentUrl = new URL(address);
+    for (int hop = 0; hop <= 5; hop++) {
+      if (!UpdateVerifier.isAllowedRedirectUrl(currentUrl)) {
+        throw new BadUrlException("非受信任 https 重定向主机");
+      }
+      HttpURLConnection connection = (HttpURLConnection) currentUrl.openConnection();
+      connection.setConnectTimeout(connectMs);
+      connection.setReadTimeout(readMs);
+      connection.setInstanceFollowRedirects(false);
+      connection.setRequestProperty("User-Agent", "nomoto-update");
+      int code = connection.getResponseCode();
+      if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+        String location = connection.getHeaderField("Location");
+        connection.disconnect();
+        if (location == null || location.isEmpty()) throw new IOException("重定向缺少 Location");
+        currentUrl = new URL(currentUrl, location);
+        continue;
+      }
+      if (code != 200) {
+        connection.disconnect();
+        throw new IOException("HTTP " + code);
+      }
+      if (!UpdateVerifier.isAllowedRedirectUrl(connection.getURL())) {
+        connection.disconnect();
+        throw new BadUrlException("非受信任 https 重定向主机");
+      }
+      return connection;
+    }
+    throw new IOException("重定向次数超限");
   }
 
-  private byte[] readBytes(String address, int limit) throws IOException {
-    HttpURLConnection connection = open(address);
+  private byte[] readBytes(String address, int limit, int connectMs, int readMs) throws IOException {
+    HttpURLConnection connection = open(address, connectMs, readMs);
     try (InputStream in = connection.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
       byte[] buffer = new byte[512];
       int read;
@@ -125,8 +241,8 @@ public class AutoloopUpdate extends Plugin {
     } finally { connection.disconnect(); }
   }
 
-  private void download(String address, File target) throws IOException {
-    HttpURLConnection connection = open(address);
+  private void download(String address, File target, int connectMs, int readMs) throws IOException {
+    HttpURLConnection connection = open(address, connectMs, readMs);
     try (InputStream in = connection.getInputStream(); OutputStream out = new FileOutputStream(target)) {
       byte[] buffer = new byte[64 * 1024];
       long total = 0;

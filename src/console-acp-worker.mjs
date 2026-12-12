@@ -376,7 +376,7 @@ export class ConsoleWorkerRequests {
       const current = this.manager.list().find(item => item.id === entry.session.id);
       const reason = current?.error
         || (current?.status === 'running' || current?.status === 'initializing'
-          ? 'worker console session timed out or aborted before completion'
+          ? 'worker console session aborted before completion'
           : 'worker ended without a completed text response');
       recordWorkerFailureTrack(entry.root, id, {
         initialFailure: { reason, at: new Date().toISOString(), scheduling: entry.scheduling === true },
@@ -391,7 +391,7 @@ export class ConsoleWorkerRequests {
   }
 }
 
-export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, timeoutMs = 30 * 60_000, requestTimeoutMs = 15000, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
+export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
   const base = requestFn ? null : localConsoleUrl(consoleUrl);
   let scheduling = false;
   let cwd = turn.cwd;
@@ -480,7 +480,6 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       throw error;
     }
     emit({ session: requestId, started: true });
-    const deadline = Date.now() + timeoutMs;
     for (;;) {
       signal?.throwIfAborted();
       const current = (await request('/api/scheduling-sessions')).find(item => item.id === session.id);
@@ -498,15 +497,6 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         emit({ type: 'result', subtype: 'success', result: completed.text, session: requestId, text: completed.text, finished: true,
           ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) });
         return completed.text;
-      }
-      if (Date.now() >= deadline) {
-        const timeoutStateRoot = turn.contextFile ? path.resolve(path.dirname(turn.contextFile), '..', '..', '..') : null;
-        if (!turn.resume && timeoutStateRoot && existsSync(timeoutStateRoot)) {
-          recordWorkerFailureTrack(timeoutStateRoot, requestId, {
-            initialFailure: { reason: 'worker console session timed out', at: new Date().toISOString(), cwd, scheduling },
-          });
-        }
-        throw new Error('worker console session timed out');
       }
       await new Promise(resolve => setTimeout(resolve, pollMs));
     }
