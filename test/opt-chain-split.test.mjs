@@ -504,6 +504,9 @@ test('HTTP API (web + mobile): readiness annotation, design-challenge trigger, s
   const auditsJson = await (await fetch(`${baseUrl}/api/source-audits`)).json();
   assert.equal(auditsJson.active.length, 1);
 
+  // Drive deferred background initialization to deterministic completion before reading first dispatched event
+  await sweeper.sweep();
+
   // Complete the 3 stages of this source audit with high-value surviving item
   for (const summary of [
     '发现测试重复执行',
@@ -740,6 +743,7 @@ test('server design-challenge aligns designConfirm digest, rejects unwired platf
   });
   assert.equal(auditStart.status, 201);
   const auditId = (await auditStart.json()).audit.id;
+  await sweeper.sweep();
   for (const summary of [
     '发现 1 处瓶颈',
     'OPT-VERDICT: CONVERGED\n存活 1 项',
@@ -1151,6 +1155,7 @@ test('P1-5 & P2-1: real createDagService handles trailing-slash overlap, UI file
     });
     assert.equal(res.status, 201);
     const { audit } = await res.json();
+    await sweeper.sweep();
     for (const summary of [
       '扫描候选',
       'OPT-VERDICT: CONVERGED\n完成挑刺',

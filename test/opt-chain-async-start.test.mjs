@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createOptChainSweeper } from '../src/opt-chain-sweep.mjs';
@@ -10,6 +10,8 @@ import { close, listen } from './helpers.mjs';
 
 const platforms = [{ id: 'codex', name: 'Codex', use: 'codex', defaultModel: 'test-model', verdict: 'verified' }];
 function fixture(t, overrides = {}) {
+  const prevHome = process.env.AGENT_AUTOLOOP_HOME;
+  delete process.env.AGENT_AUTOLOOP_HOME;
   mkdirSync(path.resolve('.review-artifacts'), { recursive: true });
   const base = mkdtempSync(path.resolve('.review-artifacts/source-audit-'));
   const project = path.join(base, 'project');
@@ -26,7 +28,11 @@ function fixture(t, overrides = {}) {
     postEvent: async event => { events.push(event); return { event: events.length }; },
     readEvent: async () => ({ runs: [] }), wake: async () => {}, ...overrides,
   });
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.AGENT_AUTOLOOP_HOME;
+    else process.env.AGENT_AUTOLOOP_HOME = prevHome;
+    rmSync(base, { recursive: true, force: true });
+  });
   return { base, project, root, events, sweeper };
 }
 for (const failBaseline of [false, true]) {
@@ -48,7 +54,7 @@ for (const failBaseline of [false, true]) {
     try {
       const response = await fetch(`${url}/api/source-audits`, {
         method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: url },
-        body: JSON.stringify({ project: f.project }), signal: AbortSignal.timeout(2000),
+        body: JSON.stringify({ project: f.project }), signal: AbortSignal.timeout(10000),
       });
       assert.equal(response.status, 201);
       const payload = await response.json();
@@ -81,3 +87,38 @@ for (const failBaseline of [false, true]) {
     }
   });
 }
+
+test('HTTP async start builds real frozen snapshot worktree in background without regressing #932 201 contract', async t => {
+  const f = fixture(t);
+  writeFileSync(path.join(f.project, 'tracked.txt'), 'uncommitted-for-async-snapshot');
+  const rulesFile = path.join(f.root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: {}, rules: [] }));
+  const server = createConsoleServer({ root: f.root, rulesFile, projectRoots: [f.base], optChainSweeper: f.sweeper }, {
+    list: async () => [], dispose() {},
+  });
+  const url = await listen(server);
+  try {
+    const response = await fetch(`${url}/api/source-audits`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: url },
+      body: JSON.stringify({ project: f.project }), signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(response.status, 201);
+    const { audit } = await response.json();
+    for (const deadline = Date.now() + 20_000; Date.now() < deadline;) {
+      const current = f.sweeper.list()[0];
+      if (!current?.baselinePending && (f.events.length > 0 || current?.status === 'failed')) break;
+      await delay(25);
+    }
+    const chain = f.sweeper.list()[0];
+    assert.equal(chain.id, audit.id);
+    assert.equal(chain.status, 'active');
+    assert.ok(chain.snapshotPath && existsSync(chain.snapshotPath));
+    assert.ok(chain.snapshotPath.startsWith(path.join(realpathSync.native(f.project), '.worktrees', 'opt-')));
+    assert.equal(readFileSync(path.join(chain.snapshotPath, 'tracked.txt'), 'utf8'), 'uncommitted-for-async-snapshot');
+    const expectedTree = execFileSync('git', ['-C', chain.snapshotPath, 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
+    assert.equal(chain.baseline, expectedTree);
+  } finally {
+    await close(server);
+    await f.sweeper.sweep();
+  }
+});

@@ -1,10 +1,12 @@
-import { chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { appendFileSync, chmodSync, copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { isWithin } from './session-permission.mjs';
 import { withStateLockAsync, readDetours } from './detour.mjs';
-import { defaultGit, parseStatusEntries } from './git-safe.mjs';
+import { defaultGit, hardenedGitArgs, parseStatusEntries, removeWorktree, sanitizedGitEnv } from './git-safe.mjs';
 import { normalizeProjectPath } from './dag.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
 import { resolveExecutable } from './platform-probe.mjs';
@@ -33,7 +35,19 @@ import {
 } from './opt-chain.mjs';
 
 export const OPT_STATE_FILE = 'opt-chain-state.json';
+export const OPT_SNAPSHOT_AUDIT_FILE = 'opt-snapshot-audit.jsonl';
 export const OPT_MAX_BASELINE_FILE_BYTES = 300 * 1024 * 1024;
+export const OPT_MAX_SNAPSHOT_DOC_BYTES = 5 * 1024 * 1024;
+const execFileAsync = promisify(execFile);
+const SNAPSHOT_COMMIT_ENV = {
+  GIT_AUTHOR_NAME: 'Autoloop Opt Snapshot',
+  GIT_AUTHOR_EMAIL: 'opt-snapshot@autoloop.local',
+  GIT_COMMITTER_NAME: 'Autoloop Opt Snapshot',
+  GIT_COMMITTER_EMAIL: 'opt-snapshot@autoloop.local',
+};
+const OPT_SNAPSHOT_MARKER_KIND = 'opt-chain-frozen-snapshot';
+const OPT_SNAPSHOT_MARKER_FILE = 'autoloop-opt-snapshot.json';
+const OPT_SNAPSHOT_LEDGER_DIR = 'autoloop-opt-snapshots';
 const MAX_ATTEMPTS = 3;
 const STATE_LIMIT = 200;
 const STAGE_TIMEOUT_MS = 30 * 60_000;
@@ -135,11 +149,27 @@ function resolveChainLockedFiles({ root, project, session, request, artifacts = 
   for (const item of Array.isArray(artifacts) ? artifacts : []) {
     addCandidate(typeof item === 'string' ? item : item?.path);
   }
-  if (root && session) {
+  if (root && session && !/[/\\]/.test(session) && !session.includes('..')) {
     const sessDir = path.join(root, 'console-sessions');
-    const confirmFile = path.join(sessDir, `${session}.design-confirm.json`);
-    if (existsSync(confirmFile)) {
-      try { addCandidate(JSON.parse(readFileSync(confirmFile, 'utf8'))?.previewPath); } catch { /* ignore */ }
+    for (const confirmFile of [path.join(root, `${session}.design-confirm.json`), path.join(sessDir, `${session}.design-confirm.json`)]) {
+      if (!existsSync(confirmFile)) continue;
+      try {
+        const confirmData = JSON.parse(readFileSync(confirmFile, 'utf8'));
+        addCandidate(confirmData?.previewPath);
+        if (typeof confirmData?.planId === 'string' && /^[A-Za-z0-9._-]+$/.test(confirmData.planId)) {
+          for (const rel of [`docs/design/${confirmData.planId}`, `docs/dag-plans/${confirmData.planId}.json`]) {
+            if (existsSync(path.join(project, rel))) addCandidate(rel);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    const regFile = path.join(root, 'session-artifacts', `${session}.json`);
+    if (existsSync(regFile)) {
+      try {
+        for (const item of JSON.parse(readFileSync(regFile, 'utf8')) || []) {
+          addCandidate(typeof item === 'string' ? item : item?.path);
+        }
+      } catch { /* ignore */ }
     }
     const sessFile = path.join(sessDir, `${session}.json`);
     if (existsSync(sessFile)) {
@@ -150,7 +180,7 @@ function resolveChainLockedFiles({ root, project, session, request, artifacts = 
         }
         for (const msg of Array.isArray(archived?.messages) ? archived.messages : []) {
           if (msg?.role !== 'agent' || typeof msg.text !== 'string') continue;
-          for (const hit of msg.text.matchAll(/\b(docs\/(?:design\/[A-Za-z0-9._/-]+|dag-plans\/[A-Za-z0-9._/-]+|[A-Za-z0-9._/-]*(?:prd|spec|design|issues|plan)[A-Za-z0-9._/-]*)\.(?:md|html|json))\b/gi)) addCandidate(hit[1]);
+          for (const hit of msg.text.matchAll(/\b(docs\/(?:design\/[A-Za-z0-9._/-]+|dag-plans\/[A-Za-z0-9._/-]+|[A-Za-z0-9._/-]*(?:prd|spec|design|issues|plan)[A-Za-z0-9._/-]*)\.(?:md|markdown|html?|json|png|svg|mjs))\b/gi)) addCandidate(hit[1]);
         }
       } catch { /* ignore */ }
     }
@@ -209,6 +239,384 @@ export async function snapshotOptWorkspace(project, { git = defaultGit, isolated
   return hash.digest('hex');
 }
 
+function snapshotDirName(chainId) {
+  const raw = String(chainId || '').trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw) || raw.includes('..')) throw new Error('opt-chain 标识非法，拒绝创建快照目录');
+  return raw.startsWith('opt-') ? raw : `opt-${raw}`;
+}
+
+function lexicallyExists(targetPath) {
+  try { lstatSync(targetPath); return true; } catch { return false; }
+}
+
+function readRegularJson(filePath) {
+  try {
+    const st = lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    return JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function snapshotLedgerFile(projectRoot, dirName) {
+  return path.join(projectRoot, '.git', OPT_SNAPSHOT_LEDGER_DIR, `${dirName}.json`);
+}
+
+function writeSnapshotLedgerMarker(projectRoot, dirName, marker) {
+  const dir = path.join(projectRoot, '.git', OPT_SNAPSHOT_LEDGER_DIR);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  atomic(path.join(dir, `${dirName}.json`), marker);
+}
+
+function writeSnapshotMetaMarker(projectRoot, dirName, marker) {
+  const metaDir = path.join(projectRoot, '.git', 'worktrees', dirName);
+  try {
+    const st = lstatSync(metaDir);
+    if (st.isDirectory() && !st.isSymbolicLink()) atomic(path.join(metaDir, OPT_SNAPSHOT_MARKER_FILE), marker);
+  } catch { /* mock git without .git/worktrees falls back to ledger marker */ }
+}
+
+function removeSnapshotLedgerMarker(projectRoot, dirName) {
+  const file = snapshotLedgerFile(projectRoot, dirName);
+  try { if (lexicallyExists(file)) unlinkSync(file); } catch { /* ignore */ }
+}
+
+function isValidSnapshotMarker(marker, dirName) {
+  return Boolean(marker && marker.kind === OPT_SNAPSHOT_MARKER_KIND && marker.dirName === dirName);
+}
+
+function hasWorktreeGitFile(wtPath, expectedMetaDir = null) {
+  const gitFile = path.join(wtPath, '.git');
+  try {
+    const st = lstatSync(gitFile);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    const raw = readFileSync(gitFile, 'utf8').trim();
+    if (!raw.startsWith('gitdir:')) return false;
+    if (expectedMetaDir) {
+      const target = path.resolve(wtPath, raw.slice('gitdir:'.length).trim());
+      if (target !== expectedMetaDir) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isInitializingMetaDir(metaDir) {
+  const lockFile = path.join(metaDir, 'locked');
+  try {
+    const st = lstatSync(lockFile);
+    return st.isFile() && !st.isSymbolicLink() && readFileSync(lockFile, 'utf8').trim() === 'initializing';
+  } catch {
+    return false;
+  }
+}
+
+export function isOwnedFrozenSnapshot(project, dirName, { ownerRoot = null, allowCrossRoot = false } = {}) {
+  if (!project || typeof dirName !== 'string' || !dirName.startsWith('opt-')) return false;
+  try { if (snapshotDirName(dirName) !== dirName) return false; } catch { return false; }
+  let projectRoot;
+  try { projectRoot = realpathSync.native(project); } catch { return false; }
+  const dotGit = path.join(projectRoot, '.git');
+  try {
+    const gitSt = lstatSync(dotGit);
+    if (!gitSt.isDirectory() || gitSt.isSymbolicLink()) return false;
+  } catch { return false; }
+
+  const wtDir = path.join(projectRoot, '.worktrees');
+  if (lexicallyExists(wtDir)) {
+    try {
+      const wtSt = lstatSync(wtDir);
+      if (!wtSt.isDirectory() || wtSt.isSymbolicLink() || !isWithin(projectRoot, realpathSync.native(wtDir))) return false;
+    } catch { return false; }
+  }
+  const expectedWtPath = path.join(wtDir, dirName);
+  const metaDir = path.join(dotGit, 'worktrees', dirName);
+  const hasWtDir = lexicallyExists(expectedWtPath);
+  const hasMetaDir = lexicallyExists(metaDir);
+  if (!hasWtDir && !hasMetaDir) return false;
+
+  let wtSt = null;
+  if (hasWtDir) {
+    try {
+      wtSt = lstatSync(expectedWtPath);
+      if (!wtSt.isDirectory() || wtSt.isSymbolicLink()) return false;
+      const innerGit = path.join(expectedWtPath, '.git');
+      if (lexicallyExists(innerGit) && lstatSync(innerGit).isDirectory()) return false;
+    } catch { return false; }
+  }
+
+  let metaSt = null;
+  if (hasMetaDir) {
+    try {
+      metaSt = lstatSync(metaDir);
+      if (!metaSt.isDirectory() || metaSt.isSymbolicLink()) return false;
+      const headFile = path.join(metaDir, 'HEAD');
+      if (lexicallyExists(headFile)) {
+        const headRaw = readFileSync(headFile, 'utf8').trim();
+        if (headRaw.startsWith('ref:')) return false;
+      }
+      const gitdirFile = path.join(metaDir, 'gitdir');
+      if (lexicallyExists(gitdirFile)) {
+        const gitdirTarget = path.resolve(metaDir, readFileSync(gitdirFile, 'utf8').trim());
+        if (path.dirname(gitdirTarget) !== expectedWtPath) return false;
+      }
+    } catch { return false; }
+  }
+
+  const metaMarker = hasMetaDir ? readRegularJson(path.join(metaDir, OPT_SNAPSHOT_MARKER_FILE)) : null;
+  const ledgerMarker = readRegularJson(snapshotLedgerFile(projectRoot, dirName));
+  let marker = null;
+  if (hasMetaDir) {
+    if (isValidSnapshotMarker(metaMarker, dirName)) {
+      if (Number.isInteger(metaMarker.metaIno) && metaSt.ino !== metaMarker.metaIno) return false;
+      marker = metaMarker;
+    } else if (isValidSnapshotMarker(ledgerMarker, dirName) && ledgerMarker.phase === 'creating' && isInitializingMetaDir(metaDir)) {
+      marker = ledgerMarker;
+    } else {
+      return false;
+    }
+  } else {
+    if (!isValidSnapshotMarker(ledgerMarker, dirName) || ledgerMarker.phase !== 'ready') return false;
+    marker = ledgerMarker;
+  }
+
+  if (hasWtDir && marker.phase === 'ready') {
+    if (Number.isInteger(marker.snapshotIno) && wtSt.ino !== marker.snapshotIno) return false;
+    if (marker.hasDotGitFile && !hasWorktreeGitFile(expectedWtPath, metaDir)) return false;
+  }
+
+  if (!allowCrossRoot && ownerRoot && marker.ownerRoot && marker.ownerRoot !== path.resolve(ownerRoot) && existsSync(marker.ownerRoot)) {
+    return false;
+  }
+  return true;
+}
+
+function assertNoEscapingSymlink(rootReal, absPath, label) {
+  const parentReal = realpathSync.native(path.dirname(absPath));
+  if (!isWithin(rootReal, parentReal)) throw new Error(`冻结快照拒绝越界符号链接：${label}`);
+  const st = lstatSync(absPath);
+  if (st.isSymbolicLink()) {
+    const lexicalTarget = path.resolve(parentReal, readlinkSync(absPath));
+    if (!isWithin(rootReal, lexicalTarget)) throw new Error(`冻结快照拒绝越界符号链接：${label}`);
+    try {
+      const targetReal = realpathSync.native(absPath);
+      if (!isWithin(rootReal, targetReal)) throw new Error(`冻结快照拒绝越界符号链接：${label}`);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    return st;
+  }
+  const resolved = realpathSync.native(absPath);
+  if (!isWithin(rootReal, resolved)) throw new Error(`冻结快照拒绝越界符号链接：${label}`);
+  return st;
+}
+
+function inspectRelativePathInRoot(rootReal, normalized) {
+  let cur = rootReal;
+  let lastStat = null;
+  for (const part of normalized.split('/')) {
+    cur = path.join(cur, part);
+    try { lastStat = assertNoEscapingSymlink(rootReal, cur, normalized); }
+    catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+  return lastStat;
+}
+
+export async function createFrozenOptSnapshot(project, { chain = null, lockedFiles = null, git = defaultGit, removeSnapshot = removeWorktree, ownerRoot = null } = {}) {
+  if (!project || !existsSync(project)) throw new Error('目标项目目录不存在，无法创建冻结快照');
+  const projectRoot = realpathSync.native(project);
+  let dotGitStat = null;
+  try { dotGitStat = lstatSync(path.join(projectRoot, '.git')); } catch { dotGitStat = null; }
+  if (!dotGitStat?.isDirectory() || dotGitStat.isSymbolicLink()) {
+    throw new Error(`创建冻结快照失败：目标目录不是独立的 Git 仓库根目录（${projectRoot}）`);
+  }
+  let headCommit;
+  try {
+    const topLevel = realpathSync.native(String(await git(projectRoot, ['rev-parse', '--show-toplevel'])).trim());
+    if (topLevel !== projectRoot) throw new Error(`Git 顶层目录不匹配（${topLevel} !== ${projectRoot}）`);
+    headCommit = String(await git(projectRoot, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+  } catch (error) {
+    throw new Error(`创建冻结快照失败（无法解析 HEAD）：${error.message}`);
+  }
+
+  const dirName = snapshotDirName(chain?.id || randomUUID());
+  const worktreesDir = path.join(projectRoot, '.worktrees');
+  if (lexicallyExists(worktreesDir)) {
+    const wtStat = lstatSync(worktreesDir);
+    if (wtStat.isSymbolicLink() || !wtStat.isDirectory() || !isWithin(projectRoot, realpathSync.native(worktreesDir))) {
+      throw new Error('冻结快照拒绝越界符号链接：.worktrees');
+    }
+  }
+  mkdirSync(worktreesDir, { recursive: true });
+  const snapshotPath = path.join(worktreesDir, dirName);
+  const snapshotMeta = path.join(projectRoot, '.git', 'worktrees', dirName);
+  if (lexicallyExists(snapshotPath) || lexicallyExists(snapshotMeta)) {
+    if (!isOwnedFrozenSnapshot(projectRoot, dirName, { allowCrossRoot: true })) {
+      throw new Error(`创建冻结快照失败：目标快照路径已被非快照工作树占用（${dirName}）`);
+    }
+    removeSnapshot({ project: projectRoot, worktree: snapshotPath });
+    removeSnapshotLedgerMarker(projectRoot, dirName);
+  }
+  const patchDir = path.join(projectRoot, '.git', OPT_SNAPSHOT_LEDGER_DIR);
+  mkdirSync(patchDir, { recursive: true, mode: 0o700 });
+  const patchFile = path.join(patchDir, `${dirName}.${randomUUID()}.patch.tmp`);
+
+  const effectiveLocked = Array.isArray(lockedFiles) ? lockedFiles : (Array.isArray(chain?.lockedFiles) ? chain.lockedFiles : []);
+  let createdOwnedMarker = false;
+  try {
+    const isDesignChallenge = (chain?.mode || 'source-audit') === 'design-challenge';
+    const trackedSet = isDesignChallenge && effectiveLocked.length > 0
+      ? new Set(String(await git(projectRoot, ['ls-files', '-z'])).split('\0').filter(Boolean))
+      : null;
+    const candidateDocs = [];
+    for (const rel of [...new Set(effectiveLocked)].sort()) {
+      let normalized;
+      try { normalized = normalizeProjectPath(rel); } catch { continue; }
+      if (!normalized || isTransientIgnored(normalized)) continue;
+      const st = inspectRelativePathInRoot(projectRoot, normalized);
+      if (!st) continue;
+      if (isDesignChallenge && normalized.startsWith('docs/') && !trackedSet.has(normalized)) {
+        candidateDocs.push({ normalized, st });
+      }
+    }
+
+    const baseMarker = {
+      schema: 1,
+      kind: OPT_SNAPSHOT_MARKER_KIND,
+      dirName,
+      chainId: chain?.id || null,
+      project: projectRoot,
+      snapshotPath,
+      ownerRoot: ownerRoot ? path.resolve(ownerRoot) : null,
+      createdAt: Date.now(),
+    };
+    writeSnapshotLedgerMarker(projectRoot, dirName, { ...baseMarker, phase: 'creating' });
+    createdOwnedMarker = true;
+
+    await git(projectRoot, ['worktree', 'add', '--detach', snapshotPath, headCommit]);
+    const realSnapshot = realpathSync.native(snapshotPath);
+    const snapSt = lstatSync(realSnapshot);
+    const metaIno = lexicallyExists(snapshotMeta) ? lstatSync(snapshotMeta).ino : null;
+    const readyMarker = {
+      ...baseMarker,
+      snapshotPath: realSnapshot,
+      phase: 'ready',
+      snapshotIno: snapSt.ino,
+      metaIno,
+      hasDotGitFile: hasWorktreeGitFile(realSnapshot, snapshotMeta),
+    };
+    writeSnapshotMetaMarker(projectRoot, dirName, readyMarker);
+    writeSnapshotLedgerMarker(projectRoot, dirName, readyMarker);
+
+    // shortcut: 64MB in-memory diff buffer for tracked uncommitted edits, switch to git diff --output=<patchFile> if >64MB tracked binary diffs arise.
+    const diffArgs = ['diff', '--no-color', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', '--ignore-submodules=all', '--binary', 'HEAD', '--'];
+    let diffBuffer;
+    if (git === defaultGit) {
+      const { stdout } = await execFileAsync('git', hardenedGitArgs(diffArgs), {
+        cwd: projectRoot, env: sanitizedGitEnv(), timeout: 60000, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer',
+      });
+      diffBuffer = stdout;
+    } else {
+      const raw = await git(projectRoot, diffArgs);
+      diffBuffer = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw ?? ''), 'utf8');
+    }
+    if (diffBuffer.length > 0) {
+      writeFileSync(patchFile, diffBuffer, { mode: 0o600 });
+      await git(realSnapshot, ['apply', '--binary', '--whitespace=nowarn', patchFile]);
+    }
+
+    const copiedDocs = [];
+    for (const { normalized, st } of candidateDocs) {
+      const srcAbs = path.join(projectRoot, normalized);
+      const dstAbs = path.join(realSnapshot, normalized);
+      const parentRel = path.posix.dirname(normalized);
+      if (parentRel && parentRel !== '.') inspectRelativePathInRoot(realSnapshot, parentRel);
+      if (st.isSymbolicLink()) {
+        let targetOk = true;
+        try {
+          const targetStat = lstatSync(realpathSync.native(srcAbs));
+          if (!targetStat.isFile() || targetStat.size > OPT_MAX_SNAPSHOT_DOC_BYTES) targetOk = false;
+        } catch { targetOk = false; }
+        if (!targetOk) continue;
+        mkdirSync(path.dirname(dstAbs), { recursive: true });
+        if (!isWithin(realSnapshot, realpathSync.native(path.dirname(dstAbs)))) throw new Error(`冻结快照拒绝越界符号链接：${normalized}`);
+        if (existsSync(dstAbs)) unlinkSync(dstAbs);
+        symlinkSync(readlinkSync(srcAbs), dstAbs);
+        copiedDocs.push(normalized);
+      } else if (st.isFile() && st.size <= OPT_MAX_SNAPSHOT_DOC_BYTES) {
+        mkdirSync(path.dirname(dstAbs), { recursive: true });
+        if (!isWithin(realSnapshot, realpathSync.native(path.dirname(dstAbs)))) throw new Error(`冻结快照拒绝越界符号链接：${normalized}`);
+        copyFileSync(srcAbs, dstAbs);
+        if (st.mode & 0o111) chmodSync(dstAbs, 0o755);
+        copiedDocs.push(normalized);
+      }
+    }
+
+    if (diffBuffer.length > 0 || copiedDocs.length > 0) {
+      const dirtyStatus = await git(realSnapshot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
+      const allUntracked = String(await git(realSnapshot, ['ls-files', '-z', '--others'])).split('\0').filter(Boolean);
+      const checkPaths = new Set([
+        ...parseStatusEntries(dirtyStatus).filter(e => !e.deleted).map(e => e.file),
+        ...allUntracked,
+        ...copiedDocs,
+      ]);
+      for (const rel of checkPaths) {
+        let normalized;
+        try { normalized = normalizeProjectPath(rel); }
+        catch { throw new Error(`冻结快照拒绝异常路径：${rel}`); }
+        inspectRelativePathInRoot(realSnapshot, normalized);
+      }
+      await git(realSnapshot, ['add', '-A', '-f', '--']);
+    }
+    await git(realSnapshot, [
+      '-c', 'user.name=Autoloop Opt Snapshot',
+      '-c', 'user.email=opt-snapshot@autoloop.local',
+      '-c', 'commit.gpgsign=false',
+      'commit', '-q', '--allow-empty', '--no-verify', '--no-gpg-sign', '-m', `opt-chain frozen snapshot ${dirName}`,
+    ], { env: SNAPSHOT_COMMIT_ENV });
+
+    const [snapshotCommit, snapshotTree] = String(await git(realSnapshot, ['rev-parse', 'HEAD', 'HEAD^{tree}'])).trim().split(/\r?\n/);
+    return { snapshotPath: realSnapshot, snapshotCommit, baseline: snapshotTree };
+  } catch (error) {
+    if (createdOwnedMarker) {
+      try {
+        if (isOwnedFrozenSnapshot(projectRoot, dirName, { allowCrossRoot: true })) {
+          removeSnapshot({ project: projectRoot, worktree: snapshotPath });
+        }
+        if (!lexicallyExists(snapshotPath) && !lexicallyExists(snapshotMeta)) {
+          removeSnapshotLedgerMarker(projectRoot, dirName);
+        }
+      } catch { /* 清理半成品失败保留归属标记，交由巡检兜底 */ }
+    }
+    throw error.message?.startsWith('冻结快照') || error.message?.startsWith('创建冻结快照')
+      ? error
+      : new Error(`创建冻结快照失败：${error.message}`);
+  } finally {
+    if (existsSync(patchFile)) {
+      try { unlinkSync(patchFile); } catch { /* ignore */ }
+    }
+  }
+}
+
+export async function verifyFrozenOptSnapshot(chain, { git = defaultGit } = {}) {
+  if (!chain?.snapshotPath || !chain?.snapshotCommit || !lexicallyExists(chain.snapshotPath)) return false;
+  try {
+    const st = lstatSync(chain.snapshotPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    const head = String(await git(chain.snapshotPath, ['rev-parse', 'HEAD'])).trim();
+    if (head !== chain.snapshotCommit) return false;
+    const status = await git(chain.snapshotPath, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching']);
+    return parseStatusEntries(status).length === 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function readOptEnvironment(root, { probePlatform: probe } = {}) {
   const { discoverPlatforms } = await import('./platform-models.mjs');
   const { probePlatform, verdictOf } = await import('./platform-probe.mjs');
@@ -230,10 +638,150 @@ export async function readOptEnvironment(root, { probePlatform: probe } = {}) {
 }
 
 export function createOptChainSweeper({ root, readEnvironment = () => readOptEnvironment(root), postEvent, readEvent, wake, postCard = null,
-  readHubState = null, resumeRule = null, snapshot = snapshotOptWorkspace, now = Date.now, stageTimeoutMs = STAGE_TIMEOUT_MS } = {}) {
+  readHubState = null, resumeRule = null, snapshot = null, git = defaultGit, removeSnapshot = removeWorktree, now = Date.now, stageTimeoutMs = STAGE_TIMEOUT_MS } = {}) {
   if (!path.isAbsolute(root || '') || ![postEvent, readEvent, wake].every(fn => typeof fn === 'function')) throw new Error('opt-chain 需要运行目录和 Hub/会话接口');
   const directory = path.join(root, 'opt-chains');
   const save = state => atomic(path.join(root, OPT_STATE_FILE), state);
+  const customSnapshot = typeof snapshot === 'function' ? snapshot : null;
+  function appendSnapshotAudit(entry) {
+    try {
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      appendFileSync(path.join(directory, OPT_SNAPSHOT_AUDIT_FILE), `${JSON.stringify({ at: new Date(now()).toISOString(), ...entry })}\n`, { mode: 0o600 });
+    } catch { /* 审计落盘失败不影响链结论 */ }
+  }
+  function reclaimSnapshot({ project, worktree, chain = null, chainId = null, reason = 'terminal' }) {
+    if (!project || !worktree) return;
+    let projectRoot;
+    try { projectRoot = realpathSync.native(project); } catch { return; }
+    const lexicalWorktree = path.resolve(worktree);
+    const dirName = path.basename(lexicalWorktree);
+    let parentDir = path.dirname(lexicalWorktree);
+    try { parentDir = realpathSync.native(parentDir); } catch { /* keep lexical parent when .worktrees was already removed */ }
+    let underProjectWorktrees = parentDir === path.join(projectRoot, '.worktrees');
+    if (!underProjectWorktrees && !lexicallyExists(parentDir) && path.basename(parentDir) === '.worktrees') {
+      try { underProjectWorktrees = realpathSync.native(path.dirname(parentDir)) === projectRoot; } catch { underProjectWorktrees = false; }
+    }
+    if (!dirName.startsWith('opt-') || !underProjectWorktrees) return;
+    const resolvedWorktree = path.join(projectRoot, '.worktrees', dirName);
+    const metaDir = path.join(projectRoot, '.git', 'worktrees', dirName);
+    if (!lexicallyExists(resolvedWorktree) && !lexicallyExists(metaDir)) {
+      removeSnapshotLedgerMarker(projectRoot, dirName);
+      return;
+    }
+    if (!isOwnedFrozenSnapshot(projectRoot, dirName, { ownerRoot: root, allowCrossRoot: Boolean(chain) })) return;
+    try {
+      removeSnapshot({ project: projectRoot, worktree: resolvedWorktree });
+      removeSnapshotLedgerMarker(projectRoot, dirName);
+      if (reason === 'orphan-sweep') {
+        appendSnapshotAudit({ action: 'orphan-snapshot-reclaimed', chainId: chainId || chain?.id || null, project: projectRoot, snapshotPath: resolvedWorktree, reason });
+      }
+    } catch (error) {
+      const msg = redactOptText(error?.message || String(error), 500);
+      if (chain) chain.snapshotCleanupError = msg;
+      appendSnapshotAudit({ action: 'snapshot-reclaim-failed', chainId: chainId || chain?.id || null, project: projectRoot, snapshotPath: resolvedWorktree, reason, error: msg });
+    }
+  }
+  function sweepOrphanSnapshots(state) {
+    const activeByProject = new Map();
+    const addActive = (rawProject, dirName) => {
+      if (!rawProject || !dirName) return;
+      let key = path.resolve(rawProject);
+      try { key = realpathSync.native(rawProject); } catch { /* keep resolved */ }
+      let set = activeByProject.get(key);
+      if (!set) { set = new Set(); activeByProject.set(key, set); }
+      set.add(dirName);
+    };
+    const projects = new Set();
+    for (const chain of Object.values(state.chains)) {
+      if (!chain) continue;
+      if (chain.project && path.isAbsolute(chain.project)) projects.add(chain.project);
+      if (chain.status === 'active') {
+        try { addActive(chain.project, snapshotDirName(chain.id)); } catch { /* ignore */ }
+        if (chain.snapshotPath) addActive(chain.project, path.basename(chain.snapshotPath));
+      } else if (chain.snapshotPath) {
+        reclaimSnapshot({ project: chain.project, worktree: chain.snapshotPath, chain, reason: chain.status || 'terminal' });
+      }
+    }
+    if (existsSync(path.join(root, 'rules.json'))) {
+      try {
+        for (const rule of readJson(path.join(root, 'rules.json'), {})?.rules || []) {
+          if (rule?.cwd && path.isAbsolute(rule.cwd)) projects.add(rule.cwd);
+        }
+      } catch { /* ignore unreadable rules.json during orphan sweep */ }
+    }
+    for (const rawProj of projects) {
+      if (!existsSync(rawProj)) continue;
+      let proj;
+      try { proj = realpathSync.native(rawProj); } catch { continue; }
+      const activeNames = activeByProject.get(proj) || new Set();
+      const candidates = new Set();
+      const wtDir = path.join(proj, '.worktrees');
+      if (lexicallyExists(wtDir)) {
+        let wtStat = null;
+        try { wtStat = lstatSync(wtDir); } catch { wtStat = null; }
+        if (wtStat?.isDirectory() && !wtStat.isSymbolicLink()) {
+          let entries = [];
+          try { entries = readdirSync(wtDir, { withFileTypes: true }); } catch { entries = []; }
+          for (const entry of entries) {
+            if (entry.name.startsWith('opt-') && !entry.name.endsWith('.patch.tmp')) candidates.add(entry.name);
+          }
+        }
+      }
+      const gitWtDir = path.join(proj, '.git', 'worktrees');
+      if (lexicallyExists(gitWtDir)) {
+        let gitWtStat = null;
+        try { gitWtStat = lstatSync(gitWtDir); } catch { gitWtStat = null; }
+        if (gitWtStat?.isDirectory() && !gitWtStat.isSymbolicLink()) {
+          let metaEntries = [];
+          try { metaEntries = readdirSync(gitWtDir, { withFileTypes: true }); } catch { metaEntries = []; }
+          for (const entry of metaEntries) {
+            if (entry.name.startsWith('opt-')) candidates.add(entry.name);
+          }
+        }
+      }
+      const ledgerDir = path.join(proj, '.git', OPT_SNAPSHOT_LEDGER_DIR);
+      if (lexicallyExists(ledgerDir)) {
+        let ledgerStat = null;
+        try { ledgerStat = lstatSync(ledgerDir); } catch { ledgerStat = null; }
+        if (ledgerStat?.isDirectory() && !ledgerStat.isSymbolicLink()) {
+          let ledgerEntries = [];
+          try { ledgerEntries = readdirSync(ledgerDir, { withFileTypes: true }); } catch { ledgerEntries = []; }
+          for (const entry of ledgerEntries) {
+            if (entry.name.startsWith('opt-') && entry.name.endsWith('.json')) {
+              candidates.add(entry.name.slice(0, -5));
+            }
+          }
+        }
+      }
+      for (const name of candidates) {
+        if (activeNames.has(name)) continue;
+        const full = path.join(proj, '.worktrees', name);
+        const meta = path.join(proj, '.git', 'worktrees', name);
+        if (!lexicallyExists(full) && !lexicallyExists(meta)) {
+          const staleMarker = readRegularJson(snapshotLedgerFile(proj, name));
+          if (!staleMarker?.ownerRoot || staleMarker.ownerRoot === path.resolve(root) || !existsSync(staleMarker.ownerRoot)) {
+            removeSnapshotLedgerMarker(proj, name);
+          }
+          continue;
+        }
+        if (!isOwnedFrozenSnapshot(proj, name, { ownerRoot: root })) {
+          const stale = readRegularJson(snapshotLedgerFile(proj, name));
+          if (stale && (!stale.ownerRoot || stale.ownerRoot === path.resolve(root) || !existsSync(stale.ownerRoot))) {
+            if (!isOwnedFrozenSnapshot(proj, name, { allowCrossRoot: true })) {
+              removeSnapshotLedgerMarker(proj, name);
+            }
+          }
+          continue;
+        }
+        reclaimSnapshot({ project: proj, worktree: full, chainId: name, reason: 'orphan-sweep' });
+      }
+    }
+  }
+  async function verifyChainWorkspace(chain) {
+    if (chain.snapshotPath || chain.snapshotCommit) return verifyFrozenOptSnapshot(chain, { git });
+    const legacyFn = customSnapshot || snapshotOptWorkspace;
+    return (await legacyFn(chain.project, { git, isolated: true, lockedFiles: chain.lockedFiles || [], chain })) === chain.baseline;
+  }
   async function ensureSweepRuleResumed() {
     let fetchState = readHubState;
     let callResume = resumeRule;
@@ -273,12 +821,12 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       .sort((a, b) => ((b.createdAt || 0) - (a.createdAt || 0)) || ((b.evidence?.length || 0) - (a.evidence?.length || 0)));
     for (const prev of candidates) {
       if (prev.baseline && baseline && prev.baseline !== baseline) {
-        if (Array.isArray(prev.lockedFiles)) {
+        if (customSnapshot && Array.isArray(prev.lockedFiles)) {
           let prevCurrentBaseline = null;
-          try { prevCurrentBaseline = await snapshot(project, { isolated: true, lockedFiles: prev.lockedFiles, chain: prev }); }
+          try { prevCurrentBaseline = await customSnapshot(project, { isolated: true, lockedFiles: prev.lockedFiles, chain: prev }); }
           catch { prevCurrentBaseline = null; }
           if (prevCurrentBaseline !== prev.baseline) continue;
-        } else if (!effectiveDigest) {
+        } else {
           continue;
         }
       }
@@ -347,7 +895,8 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
   }
   const evidence = chain => atomic(chain.evidencePath, {
     id: chain.id, mode: chain.mode || 'source-audit', backgroundAudit: Boolean(chain.backgroundAudit),
-    project: chain.project, session: chain.session ?? null, planDigest: chain.planDigest ?? null,
+    project: chain.project, snapshotPath: chain.snapshotPath || null, snapshotCommit: chain.snapshotCommit || null,
+    session: chain.session ?? null, planDigest: chain.planDigest ?? null,
     resumedFrom: chain.resumedFrom || null, lockedFiles: chain.lockedFiles || [],
     directions: chain.directions || [], request: chain.request, roster: chain.roster,
     status: chain.status, evidence: chain.evidence, failures: chain.failures || [], error: chain.error,
@@ -365,6 +914,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
   function terminal(chain, error = null) {
     chain.status = error ? 'failed' : 'done';
     chain.error = error ? redactOptText(error, 1000) : null;
+    if (chain.snapshotPath) reclaimSnapshot({ project: chain.project, worktree: chain.snapshotPath, chain, reason: chain.status });
   }
   async function report(state, chain, result) {
     if (chain.reported) return;
@@ -433,7 +983,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       const models = configured ? [configured.heavy, configured.standard] : [platform?.defaultModel || null];
       const available = selectOptChainRoster({ ...environment, settings: { enabled: false }, platforms: platform ? [{ ...platform, defaultModel: chosen.model }] : [] });
       if (available.mode === 'unavailable' || !models.includes(chosen.model)) throw new Error(`平台 ${chosen.name} 当前不可用或模型已变更，请重新核验编排阵容`);
-      if (await snapshot(chain.project, { isolated: true, lockedFiles: chain.lockedFiles || [], chain }) !== chain.baseline) { terminal(chain, '只读护栏：目标工作区相对登记基线发生改动，停止后续派发'); return; }
+      if (!(await verifyChainWorkspace(chain))) { terminal(chain, '只读护栏：冻结快照或目标工作区相对登记基线发生改动，停止后续派发'); return; }
       evidence(chain);
       const event = buildOptStageEvent(chain);
       chain.eventId = event.id; save(state);
@@ -489,7 +1039,14 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       chain.roster = selectOptChainRoster(environment);
       if (chain.roster.mode === 'unavailable') terminal(chain, chain.roster.note);
       else {
-        chain.baseline = await snapshot(chain.project, { isolated: true, lockedFiles: chain.lockedFiles, chain });
+        if (customSnapshot) {
+          chain.baseline = await customSnapshot(chain.project, { isolated: true, lockedFiles: chain.lockedFiles, chain });
+        } else {
+          const frozen = await createFrozenOptSnapshot(chain.project, { chain, lockedFiles: chain.lockedFiles, git, removeSnapshot, ownerRoot: root });
+          chain.snapshotPath = frozen.snapshotPath;
+          chain.snapshotCommit = frozen.snapshotCommit;
+          chain.baseline = frozen.baseline;
+        }
         const checkpoint = await recoverCheckpoint(Object.values(state.chains), {
           effectiveMode: chain.mode,
           session: chain.session,
@@ -559,6 +1116,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       if (entries.length >= STATE_LIMIT) {
         const oldest = entries.filter(c => c.reported && c.approvalState !== 'pending').sort((a, b) => a.createdAt - b.createdAt)[0];
         if (!oldest) throw new Error('opt-chain 在途状态达到 200 条上限，请先处理已有编排');
+        if (oldest.snapshotPath) reclaimSnapshot({ project: oldest.project, worktree: oldest.snapshotPath, chain: oldest, reason: 'state-limit-evict' });
         delete state.chains[oldest.id];
       }
       const lockedFiles = resolveChainLockedFiles({ root, project, session, request, artifacts });
@@ -671,6 +1229,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       const state = readState(root);
       const result = { dispatched: [], reported: [], errors: [] };
       const started = now();
+      sweepOrphanSnapshots(state);
       for (const chain of Object.values(state.chains).sort((a, b) => (a.checkedAt || 0) - (b.checkedAt || 0))) {
         if (now() - started > 20_000) break;
         if (chain.reported) continue;
@@ -689,8 +1248,8 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
             const terminalRunState = Boolean(run && ['failed', 'error', 'cancelled', 'canceled', 'nothing', 'timeout'].includes(run.state));
             const inRetryError = Boolean(run && run.state !== 'done' && !terminalRunState && (run.error || run.lastError || Number(run.attempts) > 1));
             const useFastFailover = diskFailed || inRetryError || chain.mode === 'design-challenge' || Boolean(chain.backgroundAudit);
-            if (await snapshot(chain.project, { isolated: true, lockedFiles: chain.lockedFiles || [], chain }) !== chain.baseline) {
-              terminal(chain, '只读护栏：目标工作区出现新增或变化的脏改动；保留已得证据并停止编排');
+            if (!(await verifyChainWorkspace(chain))) {
+              terminal(chain, '只读护栏：冻结快照或目标工作区出现新增或变化的脏改动；保留已得证据并停止编排');
             } else if (diskFailed) {
               failStage(chain, diskResult.error || run?.error || '未返回可核验结论', { fastFailover: true });
             } else if (run?.state === 'done') {
@@ -786,6 +1345,18 @@ export async function runOptChainStage({ root, platform, events, manager, resolv
     if (signal?.aborted) throw error;
     return writeDeterministicFailure(error.message);
   }
+  let stageWorkspace;
+  if (chain.snapshotPath) {
+    if (!existsSync(chain.snapshotPath)) {
+      return writeDeterministicFailure('冻结快照工作区不存在或已被回收，拒绝退回主工作区运行');
+    }
+    if (!(await verifyFrozenOptSnapshot(chain))) {
+      return writeDeterministicFailure('只读护栏：冻结快照工作区相对基线已发生改动，拒绝启动棒次');
+    }
+    stageWorkspace = realpathSync(chain.snapshotPath);
+  } else {
+    stageWorkspace = realpathSync(chain.project);
+  }
   let owned = false;
   let sessionId;
   if (!manager) {
@@ -801,11 +1372,11 @@ export async function runOptChainStage({ root, platform, events, manager, resolv
         }
       } catch { /* fallback to registered chain project parent */ }
     }
-    manager = new SchedulingSessionManager({ cwd: resolvedProject, archiveRoot: root, projectRoots, hubScheduling: false, reviewDispatch: false, optChain: false, backgroundWorker: true });
+    manager = new SchedulingSessionManager({ cwd: stageWorkspace, archiveRoot: root, projectRoots, hubScheduling: false, reviewDispatch: false, optChain: false, backgroundWorker: true });
     owned = true;
   }
   try {
-    const session = await manager.start({ kind: 'design', project: realpathSync(chain.project), planApproved: false, prompt: buildOptStagePrompt(chain),
+    const session = await manager.start({ kind: 'design', project: stageWorkspace, planApproved: false, prompt: buildOptStagePrompt(chain),
       workerLaunch: { ...launch, readOnly: true, fullAccess: { enabled: false } }, workerSignal: signal });
     sessionId = session.id;
     const deadline = Date.now() + timeoutMs;
@@ -837,6 +1408,9 @@ export async function runOptChainStage({ root, platform, events, manager, resolv
           return writeDeterministicFailure(missingVerdict
             ? 'opt-chain: 挑刺首行缺少 OPT-VERDICT（同会话追问后仍缺失）'
             : '优化核验没有返回结论（工具被拒或会话空输出，同会话追问后仍无结论）');
+        }
+        if (chain.snapshotPath && !(await verifyFrozenOptSnapshot(chain))) {
+          return writeDeterministicFailure('只读护栏：冻结快照工作区在棒次执行中出现未授权改动');
         }
         const summary = redactOptText(reply.trim());
         // Hub stores only the first stdout line; preserve complete evidence before reporting success.
