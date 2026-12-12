@@ -41,6 +41,35 @@ async function detectQrTextsFromBitmap(source) {
   throw new Error('BARCODE_UNSUPPORTED');
 }
 
+export function formatShellPermissionState(permission, uiMode = 'tabs') {
+  const state = permission === 'granted' ? 'granted' : (permission === 'denied' ? 'denied' : 'unknown');
+  if (state === 'granted') {
+    return {
+      state: 'granted',
+      pillText: '通知：已授权',
+      bannerText: '',
+      actionLabel: '打开系统通知设置',
+      showBanner: false,
+    };
+  }
+  if (state === 'denied') {
+    return {
+      state: 'denied',
+      pillText: '通知：未授权',
+      bannerText: '通知未授权，可能无法弹窗或响铃提醒。',
+      actionLabel: '打开系统通知设置',
+      showBanner: true,
+    };
+  }
+  return {
+    state: 'unknown',
+    pillText: '无法确认通知权限',
+    bannerText: '无法确认通知权限，请到系统设置核对通知与声音开关。',
+    actionLabel: '打开系统通知设置',
+    showBanner: uiMode !== 'tabs',
+  };
+}
+
 export function createShellController({
   api,
   decodeBitmap = detectQrTextsFromBitmap,
@@ -101,6 +130,7 @@ export function createShellController({
     reconnectTab: consoleId => api.reconnectTab(consoleId),
     showManageView: () => api.showManageView(),
     openNotificationSettings: () => api.openNotificationSettings(),
+    sendTestNotification: () => api.sendTestNotification?.(),
     checkDesktopUpdate: payload => api.checkDesktopUpdate(payload),
     downloadDesktopUpdate: payload => api.downloadDesktopUpdate(payload),
     revealDesktopUpdate: () => api.revealDesktopUpdate(),
@@ -120,8 +150,10 @@ function mountShellUi() {
     tabbar: $('tabbar'),
     tabbarLogo: $('tabbar-logo'),
     tabsList: $('tabs-list'),
+    btnNotifyPerm: $('btn-notify-perm'),
     btnGoBind: $('btn-go-bind'),
     notifyBanner: $('notify-perm-banner'),
+    notifyBannerText: $('notify-perm-banner-text'),
     btnOpenNotifySettings: $('btn-open-notify-settings'),
     offlineBanner: $('offline-banner'),
     offlineBannerText: $('offline-banner-text'),
@@ -446,7 +478,19 @@ function mountShellUi() {
     els.btnGoBind.hidden = !hasBindings || state.uiMode === 'locked';
     renderTabs(state);
 
-    els.notifyBanner.hidden = state.notificationPermission !== 'denied';
+    const permView = formatShellPermissionState(state.notificationPermission, state.uiMode);
+    if (els.btnNotifyPerm) {
+      els.btnNotifyPerm.dataset.permission = permView.state;
+      els.btnNotifyPerm.textContent = permView.pillText;
+    }
+    els.notifyBanner.dataset.state = permView.state;
+    els.notifyBanner.hidden = !permView.showBanner;
+    if (els.notifyBannerText && permView.bannerText) {
+      els.notifyBannerText.textContent = permView.bannerText;
+    }
+    if (els.btnOpenNotifySettings) {
+      els.btnOpenNotifySettings.textContent = permView.actionLabel;
+    }
 
     const activeTab = (state.tabs || []).find(t => t.active) || null;
     const showOffline = state.uiMode === 'tabs' && activeTab && activeTab.status === 'offline';
@@ -597,6 +641,7 @@ function mountShellUi() {
   });
 
   els.btnGoBind.addEventListener('click', () => { void controller.showManageView(); });
+  els.btnNotifyPerm?.addEventListener('click', () => { void controller.openNotificationSettings(); });
   els.btnOpenNotifySettings.addEventListener('click', () => { void controller.openNotificationSettings(); });
   els.btnRetryTab.addEventListener('click', () => {
     if (currentState?.activeConsoleId) void controller.reconnectTab(currentState.activeConsoleId);
