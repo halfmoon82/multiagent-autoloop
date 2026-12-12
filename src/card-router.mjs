@@ -1,5 +1,5 @@
 // 卡片路由过滤器（Spec §9）：只决定路由，不执行卡片动作。
-// 优先级：人工门禁硬规则 > 工程候选规则 > unknown（冲突/低置信/模型故障）。模型与学习规则不能改写前两条。
+// 优先级：Hub 失败/停止通知自愈 > 调度/设计会话决策卡 & 人工门禁硬规则 > 工程候选规则 > unknown（冲突/低置信/模型故障）。
 export const ROUTES = Object.freeze(['scheduler', 'human', 'unknown']);
 export const MIN_CONFIDENCE = 0.8;
 
@@ -21,19 +21,87 @@ const ENGINEERING_TAGS = Object.freeze({
 });
 
 export const DEFAULT_RULES = Object.freeze([
+  { id: 'eng-hub-notice', route: 'scheduler', tags: ['eng:hub-notice'], confidence: 0.95 },
   { id: 'eng-test', route: 'scheduler', tags: ['eng:test'], confidence: 0.9 },
   { id: 'eng-refactor', route: 'scheduler', tags: ['eng:refactor'], confidence: 0.9 },
   { id: 'eng-build', route: 'scheduler', tags: ['eng:build'], confidence: 0.9 },
   { id: 'eng-bug', route: 'scheduler', tags: ['eng:bug'], confidence: 0.85 },
 ]);
 
+const HUB_FAILURE_NOTICE_KEY_RE = /^run:[1-9][0-9]*:(?:failing|stopped)(?:$|:)/i;
+const HUB_FAILURE_NOTICE_TEXT_RE = /连续\s*\d+\s*次.{0,20}(?:没跑完|没跑成|自动处理.{0,12}(?:失败|报错|没跑完|没跑成))|不再自动重试|已停止自动重试|自动处理.{0,12}(?:没跑完|没跑成|停止)/i;
+const TRIVIAL_ACK_OPTION_RE = /^(?:我?已处理|知道了?|确认|好的?|关闭|结案|忽略|ok|ack)$/i;
+const SESSION_THREAD_RE = /^(?:thread:(?:调度会话|设计会话)[^:]*:|(?:scheduling|design):(?!(?:card-delegate|dag):)[0-9a-zA-Z_-]+)/i;
+const SESSION_RULE_RE = /^(?:调度会话执行|设计会话执行|调度会话|设计会话)$/;
+
 const hit = (haystack, words) => words.some(word => haystack.includes(word.toLowerCase()));
+
+export function isReescalatedCard(card = {}) {
+  return card?.reescalated === true
+    || (card?.sourceCardId !== undefined && card?.sourceCardId !== null)
+    || (Number(card?.revision) > 1 && card?.originId !== undefined && card?.originId !== null);
+}
+
+// 过滤掉无代价收益、仅用于点掉提醒的「已处理/结案/知道了」按钮，返回真实决策选项列表。
+export function realDecisionOptions(card = {}) {
+  const list = Array.isArray(card?.options) ? card.options : [];
+  const seen = new Set();
+  const result = [];
+  for (const opt of list) {
+    if (typeof opt === 'string') {
+      const label = opt.trim();
+      if (!label || TRIVIAL_ACK_OPTION_RE.test(label)) continue;
+      const key = label.toLowerCase();
+      if (!seen.has(key)) { seen.add(key); result.push(label); }
+    } else if (opt && typeof opt === 'object') {
+      const label = String(opt.label ?? opt.name ?? opt.title ?? opt.value ?? '').trim();
+      const hasTradeoff = Boolean(
+        String(opt.benefit ?? opt.gain ?? opt.pros ?? '').trim()
+        || String(opt.cost ?? opt.price ?? opt.cons ?? '').trim(),
+      );
+      if (!label || (!hasTradeoff && TRIVIAL_ACK_OPTION_RE.test(label))) continue;
+      const key = label.toLowerCase();
+      if (!seen.has(key)) { seen.add(key); result.push(label); }
+    }
+  }
+  return result;
+}
+
+// 只能点「已处理」、无代价收益选项的 Hub 失败/停止通知卡（key=run:<id>:failing|stopped 等）：
+// 一律转调度自愈，不得进入「待我处理」，也不得被穷尽正则直接拉给主人；只有调度重新升级（sourceCardId/revision>1）才给主人。
+export function isHubFailureNoticeCard(card = {}) {
+  if (!card || typeof card !== 'object') return false;
+  if (isReescalatedCard(card)) return false;
+  if (realDecisionOptions(card).length > 0) return false;
+  const key = String(card.key || '').trim();
+  if (HUB_FAILURE_NOTICE_KEY_RE.test(key)) return true;
+  const text = `${card.title || ''}\n${card.text || ''}`;
+  return HUB_FAILURE_NOTICE_TEXT_RE.test(text);
+}
+
+// 调度/设计会话线程（thread:调度会话执行:... 等）发出且带 ≥2 个真实选项的决策卡视为已过滤的主人决策，
+// 不得因正文包含「测试全过」等关键词特征（如 eng:test）被自动退回。
+export function isSessionDecisionCard(card = {}) {
+  if (!card || typeof card !== 'object') return false;
+  if (isHubFailureNoticeCard(card)) return false;
+  if (realDecisionOptions(card).length < 2) return false;
+  const threads = [card.thread, card.lane, card.sourceThread, card.sessionLane]
+    .filter(value => typeof value === 'string' && value.trim());
+  if (threads.some(value => SESSION_THREAD_RE.test(value.trim()))) return true;
+  if (SESSION_RULE_RE.test(String(card.rule || '').trim())) return true;
+  const kind = String(card.sessionKind || '').trim().toLowerCase();
+  return kind === 'scheduling' || kind === 'design';
+}
 
 // 脱敏特征：只保留标签与门禁命中，不带原文、秘密或个人数据。
 export function extractFeatures(card = {}) {
+  const hubNotice = isHubFailureNoticeCard(card);
   const haystack = `${card.title || ''}\n${card.text || ''}\n${(Array.isArray(card.options) ? card.options : []).map(o => (typeof o === 'string' ? o : o?.label || '')).join('\n')}`.toLowerCase();
-  const hardGateHits = Object.entries(HUMAN_GATES).filter(([, words]) => hit(haystack, words)).map(([gate]) => gate);
+  const hardGateHits = hubNotice
+    ? []
+    : Object.entries(HUMAN_GATES).filter(([, words]) => hit(haystack, words)).map(([gate]) => gate);
   const tags = Object.entries(ENGINEERING_TAGS).filter(([, words]) => hit(haystack, words)).map(([tag]) => tag);
+  if (hubNotice) tags.push('eng:hub-notice');
   return { tags, hardGateHits };
 }
 
@@ -46,8 +114,18 @@ function finalize(base, { ruleVersion, mode }) {
   return { ...base, autoRoute, ruleVersion: ruleVersion ?? null, mode: mode === 'active' ? 'active' : 'shadow' };
 }
 
-function ruleDecision(features, rules) {
+function ruleDecision(card, features, rules) {
+  if (isHubFailureNoticeCard(card)) {
+    return decision('scheduler', { autoRoute: true, confidence: 0.95, reasons: ['Hub 失败/停止通知卡转调度自愈'] });
+  }
   const hits = features.hardGateHits;
+  if (isSessionDecisionCard(card)) {
+    return decision('human', {
+      hardGateHits: [...new Set([...hits, 'session-decision'])],
+      confidence: 1,
+      reasons: ['调度/设计会话已过滤决策卡（含真实选项），不按关键词自动退回'],
+    });
+  }
   if (hits.length) return decision('human', { hardGateHits: hits, confidence: 1, reasons: [`命中人工门禁：${hits.join('、')}`] });
   const matched = (Array.isArray(rules) ? rules : []).filter(rule => rule?.tags?.length && rule.tags.every(tag => features.tags.includes(tag)));
   if (!matched.length) return decision('unknown', { reasons: ['没有匹配的规则'] });
@@ -61,13 +139,13 @@ function ruleDecision(features, rules) {
 }
 
 export function routeCard(card, { rules = DEFAULT_RULES, ruleVersion = null, mode = 'shadow' } = {}) {
-  return finalize(ruleDecision(extractFeatures(card), rules), { ruleVersion, mode });
+  return finalize(ruleDecision(card, extractFeatures(card), rules), { ruleVersion, mode });
 }
 
 // 模型只能否决（降为 unknown），不能把规则之外的卡升为 scheduler，也不能改写人工门禁；模型只收到脱敏特征。
 export async function routeCardAsync(card, { model, ...context } = {}) {
   const features = extractFeatures(card);
-  const base = ruleDecision(features, context.rules ?? DEFAULT_RULES);
+  const base = ruleDecision(card, features, context.rules ?? DEFAULT_RULES);
   if (typeof model === 'function' && base.route === 'scheduler') {
     try {
       const advice = await model({ tags: [...features.tags] });

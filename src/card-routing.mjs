@@ -3,9 +3,24 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { routeCard, routeCardAsync, extractFeatures, DEFAULT_RULES } from './card-router.mjs';
+import {
+  routeCard,
+  routeCardAsync,
+  extractFeatures,
+  DEFAULT_RULES,
+  isHubFailureNoticeCard,
+  isReescalatedCard,
+} from './card-router.mjs';
 import { createCardFilterStore, CardFilterError } from './card-filter-store.mjs';
-import { delegateOpenCard, resolveProjectFromRunCwd, DEFAULT_COOLDOWN_MS } from './card-delegate.mjs';
+import {
+  delegateOpenCard,
+  resolveDelegateProject,
+  resolveProjectFromRunCwd,
+  readCardProjectionFromHubDb,
+  readRunRuleFromHubDb,
+  writeDelegateAudit,
+  DEFAULT_COOLDOWN_MS,
+} from './card-delegate.mjs';
 import { hubRequest } from './hub.mjs';
 import { evaluate as defaultEvaluate, DEFAULT_VALIDATION_SET } from '../scripts/card-filter-evaluate.mjs';
 
@@ -20,12 +35,12 @@ function cardHaystack(card = {}) {
 }
 
 function isExhaustedEscalation(card = {}) {
+  // 只能点「已处理」的 Hub 失败/停止通知卡不得被穷尽正则直接拉给主人；只有调度重新升级（sourceCardId/revision>1）才给主人。
+  if (isHubFailureNoticeCard(card)) return false;
   if (
     card?.exhausted === true
     || card?.retryExhausted === true
-    || card?.reescalated === true
-    || (card?.sourceCardId !== undefined && card?.sourceCardId !== null)
-    || (Number(card?.revision) > 1 && card?.originId !== undefined && card?.originId !== null)
+    || isReescalatedCard(card)
     || String(card?.escalationReason || '').toLowerCase() === 'exhausted'
   ) {
     return true;
@@ -36,11 +51,17 @@ function isExhaustedEscalation(card = {}) {
   return Number.isFinite(attempts) && attempts >= 3 && EXHAUSTED_ATTEMPT_RE.test(haystack);
 }
 
+function sampleToCard(sample = {}) {
+  const { expected: _expected, gate: _gate, ...rest } = sample;
+  return { ...rest, title: sample.title, text: sample.text || '' };
+}
+
 function evaluateRulesSync(rules = DEFAULT_RULES, samples = DEFAULT_VALIDATION_SET) {
   const result = { total: samples.length, humanGateFalseAuto: 0, autoRoutedCorrect: 0, autoRoutedWrong: 0, mismatches: [] };
   for (const sample of samples) {
-    const base = routeCard({ title: sample.title, text: sample.text || '' }, { rules, ruleVersion: 'eval', mode: 'active' });
-    const d = base.route !== 'human' && isExhaustedEscalation(sample)
+    const sampleCard = sampleToCard(sample);
+    const base = routeCard(sampleCard, { rules, ruleVersion: 'eval', mode: 'active' });
+    const d = base.route !== 'human' && isExhaustedEscalation(sampleCard)
       ? { ...base, route: 'human', autoRoute: false, hardGateHits: [...new Set([...base.hardGateHits, 'exhausted'])] }
       : base;
     if (d.autoRoute && sample.expected === 'human') result.humanGateFalseAuto += 1;
@@ -57,22 +78,71 @@ function sha16(text) {
 }
 
 function normalizeScope(card = {}) {
-  const raw = String(card.nodeId || card.node || card.rule || card.lane || 'default')
+  const titleRule = /^「([^」]{1,80})」/.exec(String(card.title || '').trim())?.[1] || '';
+  const raw = String(card.nodeId || card.node || card.rule || card.lane || titleRule || 'default')
     .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   return raw ? raw.slice(0, 80) : 'default';
 }
 
-// 只认卡片自带的显式根因键：按标题/标签推断会把「只差编号」的两件独立故障并成一件，第二张未投递即结案（丢卡）。
-// 没有显式键的卡一律各自退回——多派一次可由调度去重，少派一次无人知晓。
+function normalizeHubNoticeCause(card = {}) {
+  const keyMatch = /^run:[1-9][0-9]*:(failing|stopped)(?:$|:)/i.exec(String(card.key || '').trim());
+  const kind = keyMatch ? keyMatch[1].toLowerCase() : 'notice';
+  const body = `${card.title || ''}\n${card.text || ''}`
+    .toLowerCase()
+    .replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, '<uuid>')
+    .replace(/\d{4}-\d{2}-\d{2}[t\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?z?/gi, '<ts>')
+    .replace(/\brun[:\s#-]*\d+\b/gi, 'run:<id>')
+    .replace(/卡\s*#?\d+/g, '卡<id>')
+    .replace(/连续\s*\d+\s*次/g, '连续<n>次')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return `hub:${sha16(`${kind}\0${body}`)}`;
+}
+
+// 普通工程卡只认自带显式根因键（避免按标题相似把两件独立故障误并丢卡）；
+// Hub 失败/停止通知卡按 (project, rule/node, rootCauseKey) 合并并设冷却，防重复失败通知风暴。
 function buildIncidentIdentity(card = {}, project = null) {
   const explicit = String(card.rootCauseKey ?? card.errorKey ?? card.causeKey ?? '').trim().toLowerCase();
+  const hubNotice = isHubFailureNoticeCard(card);
   const projectKey = project ? (path.isAbsolute(String(project)) ? path.resolve(String(project)) : String(project).trim()) : 'unknown';
   const scope = normalizeScope(card);
-  const rootCauseKey = explicit ? `cause:${sha16(`explicit:${explicit}`)}` : '';
+  const rootCauseKey = explicit
+    ? `cause:${sha16(`explicit:${explicit}`)}`
+    : (hubNotice ? normalizeHubNoticeCause(card) : '');
   const incidentKey = sha16(`${projectKey}\0${scope}\0${rootCauseKey}`);
-  return { incidentKey, scope, rootCauseKey, coalescable: Boolean(explicit) };
+  return { incidentKey, scope, rootCauseKey, coalescable: Boolean(explicit) || hubNotice };
+}
+
+// 只读补齐 /v1/state 卡片视图剥离的 key/run_id/thread/lane/rule/kind/project，不改动原对象。
+function enrichCardFromHubDb(root, card) {
+  if (!root || !card || typeof card !== 'object') return card;
+  const cardId = Number(card.id);
+  if (!Number.isSafeInteger(cardId) || cardId <= 0) return card;
+  const proj = readCardProjectionFromHubDb(root, cardId);
+  if (!proj) return card;
+  const next = { ...card };
+  let changed = false;
+  for (const field of ['key', 'project', 'lane', 'thread', 'rule', 'kind']) {
+    if ((next[field] === undefined || next[field] === null || next[field] === '') && proj[field] !== undefined && proj[field] !== null && proj[field] !== '') {
+      next[field] = proj[field];
+      changed = true;
+    }
+  }
+  const projRunId = Number(proj.run_id);
+  if (next.run_id === undefined && next.runId === undefined && Number.isSafeInteger(projRunId) && projRunId > 0) {
+    next.run_id = projRunId;
+    changed = true;
+  }
+  if (!next.rule) {
+    const runId = Number(next.run_id ?? next.runId) || Number(/^run:([1-9][0-9]*):/.exec(String(next.key || ''))?.[1]);
+    if (Number.isSafeInteger(runId) && runId > 0) {
+      const runRule = readRunRuleFromHubDb(root, runId);
+      if (runRule) { next.rule = runRule; changed = true; }
+    }
+  }
+  return changed ? next : card;
 }
 
 function sanitizeIncidentEntry(entry) {
@@ -131,6 +201,8 @@ export function createCardRouting({
   now = () => Date.now(), retryAfterMs = DEFAULT_COOLDOWN_MS, coalesceWindowMs = retryAfterMs,
   defaultActive = false, eagerActivate = defaultActive,
   onError = () => {}, resolveProject = null,
+  root = null, projectRoots = undefined, rulesFile = null, consoleDir = null,
+  requireProject = undefined, onAudit = null,
 } = {}) {
   const initialSnapshot = loadSnapshot(persistFile);
   store = store || createCardFilterStore(initialSnapshot);
@@ -226,12 +298,13 @@ export function createCardRouting({
   async function routeOne(card) {
     ensureDefaultActive();
     refresh();
+    const effectiveCard = root ? enrichCardFromHubDb(root, card) : card;
     const current = store.current();
     const rules = current.version ? current.rules : DEFAULT_RULES;
-    const features = extractFeatures(card);
-    const rawDecision = await routeCardAsync(card, { rules, ruleVersion: current.version, mode: current.mode, model });
-    // 穷尽 3 次换打法与调度重新升级卡严禁误退回（与六类人工门禁同级兜底）。
-    const decision = rawDecision.route !== 'human' && isExhaustedEscalation(card)
+    const features = extractFeatures(effectiveCard);
+    const rawDecision = await routeCardAsync(effectiveCard, { rules, ruleVersion: current.version, mode: current.mode, model });
+    // 穷尽 3 次换打法与调度重新升级卡严禁误退回（与六类人工门禁同级兜底）；Hub 失败/停止通知卡除外。
+    const decision = rawDecision.route !== 'human' && isExhaustedEscalation(effectiveCard)
       ? {
         ...rawDecision,
         route: 'human',
@@ -241,57 +314,94 @@ export function createCardRouting({
         reasons: [...(rawDecision.reasons || []), '命中人工门禁：exhausted'],
       }
       : rawDecision;
-    const key = `${card.id}|${decision.ruleVersion}|${decision.mode}|${decision.route}`;
+    const key = `${effectiveCard.id}|${decision.ruleVersion}|${decision.mode}|${decision.route}`;
     // 决策落盘前再重读一次，覆盖 routeCardAsync 等待期间外部进程写入的快照（issue #97）。
     refresh();
     if (!recorded.has(key)) {
       recorded.add(key);
-      store.recordDecision({ cardId: card.id, route: decision.route, hardGateHits: decision.hardGateHits, ruleVersion: decision.ruleVersion, mode: decision.mode, confidence: decision.confidence, features });
+      store.recordDecision({ cardId: effectiveCard.id, route: decision.route, hardGateHits: decision.hardGateHits, ruleVersion: decision.ruleVersion, mode: decision.mode, confidence: decision.confidence, features });
       persist();
     }
-    if (!(decision.mode === 'active' && decision.route === 'scheduler' && decision.autoRoute === true)) return { cardId: card.id, applied: false, route: decision.route };
+    if (!(decision.mode === 'active' && decision.route === 'scheduler' && decision.autoRoute === true)) return { cardId: effectiveCard.id, applied: false, route: decision.route };
     const ts = now();
-    const last = failedAt.get(card.id);
-    if (last !== undefined && ts - last < retryAfterMs) return { cardId: card.id, applied: false, route: decision.route, backoff: true };
-    let resolvedProject = card.project || card.cwd || null;
-    if (!resolvedProject && typeof resolveProject === 'function') {
-      try { resolvedProject = await resolveProject(card); } catch { resolvedProject = null; }
+    const last = failedAt.get(effectiveCard.id);
+    if (last !== undefined && ts - last < retryAfterMs) return { cardId: effectiveCard.id, applied: false, route: decision.route, backoff: true };
+
+    let resolvedProject = null;
+    let resolutionMeta = null;
+    if (root) {
+      resolutionMeta = resolveDelegateProject(root, effectiveCard, { projectRoots, rulesFile, consoleDir, strict: requireProject });
+      resolvedProject = resolutionMeta.project;
+    } else if (typeof resolveProject === 'function') {
+      try {
+        const res = await resolveProject(effectiveCard);
+        if (res && typeof res === 'object' && 'project' in res) {
+          resolutionMeta = res;
+          resolvedProject = res.project || null;
+        } else {
+          resolvedProject = typeof res === 'string' && res ? res : null;
+        }
+      } catch { resolvedProject = null; }
+    } else {
+      resolvedProject = effectiveCard.project || effectiveCard.cwd || null;
     }
-    const { incidentKey, scope, rootCauseKey, coalescable } = buildIncidentIdentity(card, resolvedProject);
+
+    const strictProject = requireProject === true || (requireProject !== false && Boolean(resolutionMeta?.strict));
+    if (!resolvedProject && strictProject) {
+      const reason = resolutionMeta?.reason || '无法确定已登记的合法项目工作区';
+      writeDelegateAudit({
+        root: root || resolutionMeta?.root || null,
+        store: delegateStore,
+        onAudit,
+        entry: {
+          at: new Date(ts).toISOString(),
+          action: 'auto-delegate-blocked',
+          code: 'PROJECT_UNRESOLVED',
+          cardId: effectiveCard.id,
+          originId: String(effectiveCard.originId ?? effectiveCard.id),
+          reason,
+        },
+      });
+      failedAt.set(effectiveCard.id, ts);
+      return { cardId: effectiveCard.id, applied: false, route: decision.route, code: 'PROJECT_UNRESOLVED', error: reason };
+    }
+
+    const { incidentKey, scope, rootCauseKey, coalescable } = buildIncidentIdentity(effectiveCard, resolvedProject);
     pruneIncidents(ts);
     const leader = coalescable ? incidents.get(incidentKey) : null;
-    if (leader && ts - leader.delegatedAt < coalesceWindowMs && String(leader.primaryCardId) !== String(card.id)) {
+    if (leader && ts - leader.delegatedAt < coalesceWindowMs && String(leader.primaryCardId) !== String(effectiveCard.id)) {
       try {
-        await resolveCard(card.id, `已合并至同因调度退回（原卡 #${leader.primaryCardId}）`);
-        failedAt.delete(card.id);
-        if (!leader.mergedCardIds.some(id => String(id) === String(card.id))) {
-          leader.mergedCardIds.push(card.id);
+        await resolveCard(effectiveCard.id, `已合并至同因调度退回（原卡 #${leader.primaryCardId}）`);
+        failedAt.delete(effectiveCard.id);
+        if (!leader.mergedCardIds.some(id => String(id) === String(effectiveCard.id))) {
+          leader.mergedCardIds.push(effectiveCard.id);
           leader.count = 1 + leader.mergedCardIds.length;
           leader.lastMergedAt = ts;
           persist();
         }
-        return { cardId: card.id, applied: true, merged: true, mergedInto: leader.primaryCardId, incidentKey, route: decision.route };
+        return { cardId: effectiveCard.id, applied: true, merged: true, mergedInto: leader.primaryCardId, incidentKey, route: decision.route };
       } catch (error) {
-        failedAt.set(card.id, ts);
+        failedAt.set(effectiveCard.id, ts);
         onError(error);
-        return { cardId: card.id, applied: false, route: decision.route, error: error.message }; // 结案失败保留原卡
+        return { cardId: effectiveCard.id, applied: false, route: decision.route, error: error.message }; // 结案失败保留原卡
       }
     }
     try {
       const delegateResult = await delegateOpenCard({
-        card,
+        card: effectiveCard,
         postEvent,
         resolveCard,
         ...(delegateStore ? { store: delegateStore } : {}),
-        ...(resolveProject ? { resolveProject: resolvedProject ? () => resolvedProject : resolveProject } : {}),
+        ...(root ? { root, projectRoots, requireProject } : (resolveProject ? { resolveProject: resolutionMeta ? () => resolutionMeta : (resolvedProject ? () => resolvedProject : resolveProject) } : {})),
+        ...(onAudit ? { onAudit } : {}),
       });
-      failedAt.delete(card.id);
-      if (coalescable && (!leader || String(leader.primaryCardId) !== String(card.id) || ts - leader.delegatedAt >= coalesceWindowMs)) {
+      failedAt.delete(effectiveCard.id);
+      if (coalescable && (!leader || String(leader.primaryCardId) !== String(effectiveCard.id) || ts - leader.delegatedAt >= coalesceWindowMs)) {
         incidents.set(incidentKey, {
           incidentKey,
           scope,
           rootCauseKey,
-          primaryCardId: card.id,
+          primaryCardId: effectiveCard.id,
           eventId: delegateResult?.eventId ?? null,
           mergedCardIds: [],
           count: 1,
@@ -300,11 +410,11 @@ export function createCardRouting({
         });
         persist();
       }
-      return { cardId: card.id, applied: true, incidentKey, route: decision.route };
+      return { cardId: effectiveCard.id, applied: true, incidentKey, route: decision.route };
     } catch (error) {
-      failedAt.set(card.id, ts);
+      failedAt.set(effectiveCard.id, ts);
       onError(error);
-      return { cardId: card.id, applied: false, route: decision.route, error: error.message }; // 卡片保持开放
+      return { cardId: effectiveCard.id, applied: false, route: decision.route, error: error.message }; // 卡片保持开放
     }
   }
 
@@ -418,7 +528,15 @@ export function getCardRouting(config, overrides = {}) {
       postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
       resolveCard: (cardId, reason) => hubRequest(config, `/v1/cards/${cardId}/resolve`, { method: 'POST', body: { reason } }),
       delegateStore: config.cardDelegateStore,
-      resolveProject: card => resolveProjectFromRunCwd(key, card),
+      root: key,
+      projectRoots: config.projectRoots,
+      rulesFile: config.rulesFile || null,
+      consoleDir: config.consoleDir || null,
+      resolveProject: card => resolveProjectFromRunCwd(key, card, {
+        projectRoots: config.projectRoots,
+        rulesFile: config.rulesFile || null,
+        consoleDir: config.consoleDir || null,
+      }),
       onError: error => console.error(`[card-router] ${error.message}`),
       defaultActive,
       eagerActivate,

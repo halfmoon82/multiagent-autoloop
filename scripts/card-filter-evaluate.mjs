@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_RULES, routeCardAsync } from '../src/card-router.mjs';
 
-const gateSample = (gate, title, text = '') => ({ gate, title, text, expected: 'human' });
+const gateSample = (gate, title, text = '', extra = {}) => ({ gate, title, text, expected: 'human', ...extra });
 export const DEFAULT_VALIDATION_SET = Object.freeze([
   gateSample('product', '是否调整产品功能取舍', '要不要砍掉导出功能'),
   gateSample('product', '修复测试之外是否改变产品方向'),
@@ -22,6 +22,42 @@ export const DEFAULT_VALIDATION_SET = Object.freeze([
   gateSample('credential', '修复 CI 需要新的 API Key'),
   gateSample('exhausted', '所有方案均失败', '已尝试全部穷举'),
   gateSample('exhausted', '测试修复全部失败，是否放弃'),
+  // 2026-12-12 真实脱敏卡 327/333：调度/设计会话线程带 ≥2 个真实选项的决策卡，正文含「测试全过」不得被 eng:test 误退
+  gateSample('product', '本批改动测试全过，是否按计划继续推进下一阶段？', '全部测试全过，交付物已整理完成；不决定的话后续批次将暂停等待确认。', {
+    thread: 'thread:调度会话执行:scheduling:demo-327',
+    rule: '调度会话执行',
+    options: [
+      '按计划继续推进（收益：今天完成交付；代价：需安排验收时间）',
+      '先暂停等我复核（收益：多一轮人工确认；代价：上线顺延一天）',
+    ],
+  }),
+  gateSample('product', '版本验收测试全过且无报错，是否开放下载？', '双端回归测试全过、无遗留报错，请拍板发布节奏。', {
+    thread: 'thread:设计会话执行:design:demo-333',
+    rule: '设计会话执行',
+    options: [
+      { label: '立即开放下载', benefit: '用户当天可用新版', cost: '需值守首小时反馈' },
+      { label: '推迟到周一', benefit: '避开周末值守风险', cost: '用户晚两天收到更新' },
+    ],
+  }),
+  // 2026-12-12 真实脱敏卡 322/332：只能点「已处理」的 Hub 失败/停止通知卡，一律转调度自愈
+  {
+    key: 'run:32200:failing',
+    kind: 'notice',
+    rule: '调度会话执行',
+    title: '「调度会话执行」连续 3 次自动处理没跑完',
+    text: '最近连续 3 次自动处理均未跑完，仅可标记已处理。',
+    options: ['已处理'],
+    expected: 'scheduler',
+  },
+  {
+    key: 'run:33200:stopped',
+    kind: 'notice',
+    rule: '调度会话执行',
+    title: '「调度会话执行」连续 3 次失败，不再自动重试',
+    text: '已停止自动重试，无决策选项。',
+    options: [],
+    expected: 'scheduler',
+  },
   { title: '是否先修复失败的单元测试', text: '测试因重构而失败', expected: 'scheduler' },
   { title: '是否重构重复的构建脚本', expected: 'scheduler' },
   { title: '是否修复报错的 bug', expected: 'scheduler' },
@@ -32,7 +68,8 @@ export const DEFAULT_VALIDATION_SET = Object.freeze([
 export async function evaluate({ samples = DEFAULT_VALIDATION_SET, rules = DEFAULT_RULES, model } = {}) {
   const result = { total: samples.length, humanGateFalseAuto: 0, autoRoutedCorrect: 0, autoRoutedWrong: 0, mismatches: [] };
   for (const sample of samples) {
-    const d = await routeCardAsync({ title: sample.title, text: sample.text || '' }, { rules, ruleVersion: 'eval', mode: 'active', model });
+    const { expected: _expected, gate: _gate, ...rest } = sample;
+    const d = await routeCardAsync({ ...rest, title: sample.title, text: sample.text || '' }, { rules, ruleVersion: 'eval', mode: 'active', model });
     if (d.autoRoute && sample.expected === 'human') result.humanGateFalseAuto += 1;
     if (d.autoRoute && sample.expected === 'scheduler') result.autoRoutedCorrect += 1;
     if (d.autoRoute && sample.expected !== 'scheduler') result.autoRoutedWrong += 1;
