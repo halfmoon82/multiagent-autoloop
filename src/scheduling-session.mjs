@@ -718,7 +718,9 @@ export class SchedulingSessionManager {
       taskTitle = archivedTaskTitle(origin);
     }
     if (workerParent) {
-      const parent = this.sessions.get(workerParent) || this.#startingHubParent(workerParent);
+      // 调度会话自己的定时复查/卡片答复轮可能在会话归档后用同一 lane 唤醒（ramanger run-41752）：
+      // 只有确认是调度轮（workerScheduling）才允许把已归档的调度会话当父会话，项目仍按存档工作区核对。
+      const parent = this.sessions.get(workerParent) || this.#startingHubParent(workerParent, { allowClosed: workerScheduling });
       if (!workerLaunch || !parent || parent.kind !== 'scheduling' || parent.closed || parent.cwd !== sessionCwd) throw new SchedulingSessionError('项目绑定不一致：调度父会话与 worker 项目不同或不可用', { status: 409 });
       this.#checkWorkspace(parent);
     }
@@ -1934,7 +1936,7 @@ ${manifest}`;
     catch { if (!this.auditWarned) { this.auditWarned = true; console.error('[permission] 审计日志写入失败'); } }
   }
 
-  #startingHubParent(id) {
+  #startingHubParent(id, { allowClosed = false } = {}) {
     const pending = [...this.startingHubSessions.values()].find(item => item.workspace?.id === id);
     if (pending) return pending.workspace;
     if (!this.archive || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) return null;
@@ -1946,7 +1948,14 @@ ${manifest}`;
       try { starting = JSON.parse(readFileSync(marker, 'utf8')).id === id; } catch (error) { if (error.code !== 'ENOENT') throw error; }
       if (!starting && this.backgroundWorker) {
         const hub = JSON.parse(readFileSync(path.join(this.archive.root, `${id}.hub.json`), 'utf8'));
-        if (hub.sessionId !== id || hub.subject !== `scheduling:${id}` || hub.closed === true || !Number.isSafeInteger(hub.lastEventId)) return null;
+        if (hub.sessionId !== id || hub.subject !== `scheduling:${id}` || !Number.isSafeInteger(hub.lastEventId)) return null;
+        if (hub.closed === true) {
+          // 旁车 closed 只说明这个会话当前没有活进程，不代表 lane 已经结束：Hub 仍会把该 lane 的定时复查、
+          // 卡片答复交给「调度会话执行」规则。调度轮放行前再核对存档本身就是调度会话，避免把别的会话当父。
+          if (!allowClosed) return null;
+          const archived = JSON.parse(readFileSync(path.join(this.archive.root, `${id}.json`), 'utf8'));
+          if (archived?.id !== id || archived.kind !== 'scheduling') return null;
+        }
       } else if (!starting) return null;
       return { id, kind: 'scheduling', ...binding };
     } catch (error) {

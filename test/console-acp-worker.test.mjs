@@ -619,6 +619,41 @@ test('模型轮换后定时复查轮同样接回原会话（timer.due，卡 323 
   } finally { f.manager.dispose(); }
 });
 
+test('调度会话定时复查轮按该会话项目派发（run-41752 实况：父会话已归档、规则 cwd 是控制台）', async () => {
+  // 2026-12-12：ramanger 调度会话的每日复查由 timer.due 事件唤醒，事件只有 subject=scheduling:<会话id>，
+  // 没有 scheduling.message 的 project 明细。此前只认 scheduling.message，cwd 退回规则 cwd（控制台目录），
+  // 于是一路撞「项目绑定不一致：调度父会话与 worker 项目不同或不可用」：先续接对不上工作区，
+  // 改开新会话又被父会话挡下，连续三轮失败后整条会话休眠（run-41752）。
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const lane = path.join(f.root, 'lane');
+  mkdirSync(lane); execFileSync('git', ['init', lane], { stdio: 'ignore' });
+  const laneId = randomUUID();
+  const sessions = path.join(f.root, 'console-sessions');
+  mkdirSync(sessions, { recursive: true });
+  // 存档里记的是解析后的真实目录（与生产 #projectCwd/#saveWorkspace 一致）。
+  const laneReal = realpathSync(lane);
+  writeFileSync(path.join(sessions, `${laneId}.json`), JSON.stringify({ version: 1, id: laneId, kind: 'scheduling', project: laneReal, messages: [] }));
+  writeFileSync(path.join(sessions, `${laneId}.workspace.json`), JSON.stringify({ project: laneReal, cwd: laneReal }));
+  writeFileSync(path.join(sessions, `${laneId}.hub.json`), JSON.stringify({ sessionId: laneId, subject: `scheduling:${laneId}`, turn: 1, lastEventId: 36017, runId: 32790, closed: true }));
+  const contextFile = path.join(f.root, 'worker', 'runs', '41752-3', 'context.json');
+  mkdirSync(path.dirname(contextFile), { recursive: true });
+  writeFileSync(contextFile, JSON.stringify({ events: [{ id: 'timer:331', type: 'timer.due', subject: `scheduling:${laneId}` }], timers: [{ key: 'recheck' }] }));
+  // 生产路径是后台 worker（scripts/hub-acp-worker.mjs），由它自己建后台管理器；这里走同一入口。
+  const background = new SchedulingSessionManager({ cwd: f.root, archiveRoot: f.root, hubScheduling: false, backgroundWorker: true,
+    spawnFn: () => { const fake = fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] }); f.fakes.push(fake); return fake.child; } });
+  const { runBackgroundWorker } = await import('../src/hub-acp-worker.mjs');
+  const started = [];
+  const originalStart = background.start.bind(background);
+  background.start = async options => { started.push(options); return originalStart(options); };
+  try {
+    await runBackgroundWorker({ ...f.turn, contextFile, prompt: '复查' },
+      { config: { root: f.root, rulesFile: path.join(f.root, 'rules.json'), projectRoots: [f.root] }, manager: background, timeoutMs: 5000 });
+    assert.equal(f.fakes[0].requests.find(item => item.method === 'session/new').params.cwd, laneReal, '定时复查轮必须在该会话自己的项目里跑');
+    assert.equal(started.at(-1).project, laneReal);
+    assert.equal(started.at(-1).workerParent, laneId, '定时复查轮仍是该调度会话的一轮，必须挂在原会话下');
+  } finally { background.dispose(); f.manager.dispose(); }
+});
+
 test('续接档案写于 launchIdentity 之前（无该字段）时仍按工作区+命令续接（run-41752）', async () => {
   // 2026-12-12：ramanger 调度会话的续接档案写于 12-08，那时还没有 launchIdentity 字段；
   // 换模型后 resumeBinding.launchIdentity 是 undefined，与当前身份比较永远不等，
