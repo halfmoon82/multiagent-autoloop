@@ -75,10 +75,10 @@ export function createReviewClaims({ runner = defaultRunner, gh = 'gh', now = ()
     const validPr = check(PR, pr, 'PR 号');
     if (repo == null || repo === '') return { pr: validPr, repos: [null] };
     const validRepo = check(REPO, repo, '仓库');
-    const canonical = canonicalizeRepo(validRepo);
-    if (!isNomotoRepoAlias(canonical)) return { pr: validPr, repos: [canonical] };
-    if (resolvedAlias) return { pr: validPr, repos: [resolvedAlias, ...repoAliasesFor(canonical).filter(r => r !== resolvedAlias)] };
-    return { pr: validPr, repos: repoAliasesFor(canonical) };
+    if (!isNomotoRepoAlias(validRepo)) return { pr: validPr, repos: [validRepo] };
+    const candidates = repoAliasesFor(validRepo);
+    if (resolvedAlias) return { pr: validPr, repos: [resolvedAlias, ...candidates.filter(r => r !== resolvedAlias)] };
+    return { pr: validPr, repos: candidates };
   };
   const runGhWithRepo = async (input, buildArgs) => {
     const { pr, repos } = validateTarget(input);

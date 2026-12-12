@@ -47,11 +47,13 @@ export function sameRepo(a, b) {
   return Boolean(left && right && left.toLowerCase() === right.toLowerCase());
 }
 
-/** 返回仓库所有等价别名（标准名优先），用于状态键与线上更名前后 gh 查询兜底。 */
+/** 返回仓库所有等价别名（优先保留调用方字面别名，再附其余等价别名），用于状态键与线上更名前后 gh 查询兜底。 */
 export function repoAliasesFor(repo) {
-  const canonical = canonicalizeRepo(repo);
-  if (!canonical) return [];
-  return isNomotoRepoAlias(canonical) ? [...NOMOTO_REPO_ALIASES] : [canonical];
+  const trimmed = String(repo ?? '').trim();
+  if (!REPO_RE.test(trimmed)) return [];
+  if (!isNomotoRepoAlias(trimmed)) return [trimmed];
+  const preferred = trimmed.toLowerCase() === LEGACY_NOMOTO_REPO ? LEGACY_NOMOTO_REPO : CANONICAL_NOMOTO_REPO;
+  return [preferred, ...NOMOTO_REPO_ALIASES.filter(alias => alias !== preferred)];
 }
 
 /** 把一条 shell 命令拆成顶层语句（按 && ; || 和换行；引号内的分隔符不拆）。 */
@@ -115,7 +117,7 @@ export function parsePrCreate(command) {
     const base = flagValue(rest, '--base', '-B');
     if (head && !BRANCH_RE.test(head)) return null;
     if (repo && !REPO_RE.test(repo)) return null;
-    return { head: head || null, repo: repo ? canonicalizeRepo(repo) : null, base: base || null };
+    return { head: head || null, repo: repo || null, base: base || null };
   }
   return null;
 }
@@ -132,14 +134,15 @@ export function reviewRequestId({ repo, pr, head }) {
  */
 export function buildReviewRequest({ repo, pr, branch, headSha = '', session = null, project = null, round = 1, type = 'chain.pr.review', subject = null } = {}) {
   if (!Number.isSafeInteger(Number(pr)) || Number(pr) <= 0) throw new Error('缺少有效的 PR 号');
-  const canonical = canonicalizeRepo(repo);
+  const literalRepo = String(repo ?? '').trim();
+  const canonical = canonicalizeRepo(literalRepo);
   if (!canonical) throw new Error('缺少有效的仓库 owner/name');
   return {
     id: reviewRequestId({ repo: canonical, pr: Number(pr), head: headSha }),
     type,
     subject: subject || `pr-${Number(pr)}`,
     summary: clip(`PR #${Number(pr)} 独立审阅（作者会话自动登记，第 ${round} 轮）`, 80),
-    detail: JSON.stringify({ pr: Number(pr), branch: branch ?? null, repo: canonical, headSha: headSha || null, authorSession: session, project, round }),
+    detail: JSON.stringify({ pr: Number(pr), branch: branch ?? null, repo: literalRepo, headSha: headSha || null, authorSession: session, project, round }),
   };
 }
 

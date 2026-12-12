@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,8 @@ import {
   LEGACY_NOMOTO_REPO,
   canonicalizeRepo,
   isNomotoRepoAlias,
+  parsePrCreate,
+  repoAliasesFor,
   sameRepo,
   repoFromRemote,
   reviewRequestId,
@@ -199,13 +202,20 @@ test('仓库双向等价归一：halfmoon82/multiagent-autoloop ⇄ halfmoon82/n
   assert.equal(repoFromRemote('https://github.com/halfmoon82/nomoto.git'), 'halfmoon82/nomoto');
   assert.equal(repoFromRemote('git@github.com:halfmoon82/liuxue-agent.git'), 'halfmoon82/liuxue-agent');
 
-  // 新旧仓库名生成的审阅请求事件 ID 完全一致，更名瞬间不产生双份审阅任务
+  // 新旧仓库名生成的审阅请求事件 ID 完全一致（跨名去重），但 detail.repo 必须保留传入的实际字面值防现行只认旧名的规则拒审
   const legacyId = reviewRequestId({ repo: 'HalfMoon82/MultiAgent-Autoloop', pr: 889, head: 'abc1234' });
   const canonicalId = reviewRequestId({ repo: 'halfmoon82/nomoto', pr: 889, head: 'abc1234' });
   assert.equal(legacyId, canonicalId);
-  const req = buildReviewRequest({ repo: 'HalfMoon82/MultiAgent-Autoloop', pr: 889, branch: 'feat/r7', headSha: 'abc1234' });
-  assert.equal(req.id, canonicalId);
-  assert.equal(JSON.parse(req.detail).repo, 'halfmoon82/nomoto');
+  const legacyReq = buildReviewRequest({ repo: 'halfmoon82/multiagent-autoloop', pr: 889, branch: 'feat/r7', headSha: 'abc1234' });
+  assert.equal(legacyReq.id, canonicalId);
+  assert.equal(JSON.parse(legacyReq.detail).repo, 'halfmoon82/multiagent-autoloop');
+  assert.equal(sameRepo(JSON.parse(legacyReq.detail).repo, 'halfmoon82/nomoto'), true);
+  const newReq = buildReviewRequest({ repo: 'halfmoon82/nomoto', pr: 889, branch: 'feat/r7', headSha: 'abc1234' });
+  assert.equal(newReq.id, canonicalId);
+  assert.equal(JSON.parse(newReq.detail).repo, 'halfmoon82/nomoto');
+  assert.equal(parsePrCreate('gh pr create --head feat/r7 -R halfmoon82/multiagent-autoloop --title "r7"').repo, 'halfmoon82/multiagent-autoloop');
+  assert.deepEqual(repoAliasesFor('halfmoon82/multiagent-autoloop'), ['halfmoon82/multiagent-autoloop', 'halfmoon82/nomoto']);
+  assert.deepEqual(repoAliasesFor('halfmoon82/nomoto'), ['halfmoon82/nomoto', 'halfmoon82/multiagent-autoloop']);
 });
 
 test('在途 PR 审阅路由、状态键兼容与 review-claim 更名前后双别名回退不 BLOCKED', async t => {
@@ -294,7 +304,7 @@ test('在途 PR 审阅路由、状态键兼容与 review-claim 更名前后双�
   assert.deepEqual(swept.requested, [], '旧键已跟踪的在途 PR 更名后不得重复派审');
   assert.equal(posted.length, 0);
 
-  // 线上尚未改名时，registerPrForReview 与巡检 lookupPr 遇 halfmoon82/nomoto 未解析必须自动回退旧别名，不报错漏登记
+  // 线上尚未改名时，registerPrForReview 与巡检 lookupPr 遇 halfmoon82/nomoto 未解析必须自动回退旧别名，且产出的事件 detail.repo 为实际可解析的旧名
   const regBeforeRename = await registerPrForReview({
     repo: 'halfmoon82/nomoto',
     pr: 902,
@@ -311,6 +321,118 @@ test('在途 PR 审阅路由、状态键兼容与 review-claim 更名前后双�
     postEvent: async ev => { posted.push(ev); return {}; },
   });
   assert.equal(regBeforeRename.registered, true, '线上未改名时 registerPrForReview 应自动回退旧别名查 PR');
+  assert.equal(JSON.parse(posted.at(-1).detail).repo, 'halfmoon82/multiagent-autoloop', '回退旧名查到的 PR 审阅事件须带实际旧名');
+
+  // 直接传入旧名登记、巡检自动登记与 CHANGES 返工事件均保留旧名字面值，绝不强改 halfmoon82/nomoto 触发规则 BLOCKED
+  const regLegacy = await registerPrForReview({
+    repo: 'halfmoon82/multiagent-autoloop',
+    pr: 903,
+    session: 'sess-903',
+    project: '/proj/nomoto',
+    rules,
+    repoOf: async () => 'halfmoon82/multiagent-autoloop',
+    lookupPr: async ({ pr: num }) => ({ number: num, state: 'OPEN', title: 'legacy', isDraft: false, headRefName: 'feat/legacy-903', headSha: '33333333' }),
+    postEvent: async ev => { posted.push(ev); return {}; },
+  });
+  assert.equal(regLegacy.registered, true);
+  assert.equal(JSON.parse(posted.at(-1).detail).repo, 'halfmoon82/multiagent-autoloop');
+
+  const sweepEvents = [];
+  const reworkRules = [
+    ...rules,
+    { name: 'PR返工', cwd: '/proj/nomoto', when: { source: 'local', types: ['chain.pr.rework'] } },
+  ];
+  const root2 = makeTmp('tri-pr-legacy-sweep-');
+  t.after(() => rmSync(root2, { recursive: true, force: true }));
+  const runs2 = [];
+  const sweeper2 = createPrReviewSweeper({
+    root: root2,
+    now: () => Date.parse('2026-12-12T00:20:00Z'),
+    readRules: async () => reworkRules,
+    repoOf: async () => 'halfmoon82/multiagent-autoloop',
+    readAudit: async () => [{
+      kind: 'normal',
+      decision: 'allowed',
+      toolKind: 'execute',
+      session: 'sess-904',
+      project: '/proj/nomoto',
+      at: '2026-12-12T00:18:00Z',
+      command: 'gh pr create --head feat/legacy-904 --repo halfmoon82/multiagent-autoloop --title "r7-legacy"',
+    }],
+    lookupPr: async ({ repo: r }) => ({
+      number: 904,
+      state: 'OPEN',
+      title: 'r7-legacy',
+      headSha: '4444444444444444444444444444444444444444',
+      repo: r || 'halfmoon82/multiagent-autoloop',
+    }),
+    postEvent: async ev => { sweepEvents.push(ev); return {}; },
+    readRuns: async () => runs2,
+    wake: async () => {},
+    log: () => {},
+  });
+  await sweeper2.sweep();
+  assert.equal(sweepEvents.length, 1);
+  assert.equal(JSON.parse(sweepEvents[0].detail).repo, 'halfmoon82/multiagent-autoloop', '巡检登记审阅请求须保留远端实际旧名');
+  runs2.push({
+    id: 950,
+    rule: 'PR独立审阅',
+    state: 'done',
+    summary: 'VERDICT: CHANGES',
+    events: [{ type: 'chain.pr.review', subject: 'pr-904' }],
+  });
+  await sweeper2.sweep();
+  assert.equal(sweepEvents.length, 2);
+  assert.equal(sweepEvents[1].type, 'chain.pr.rework');
+  assert.equal(JSON.parse(sweepEvents[1].detail).repo, 'halfmoon82/multiagent-autoloop', '巡检派发返工请求须保留远端实际旧名');
+
+  // pr-review-register.mjs CLI 实跑：传入旧名 halfmoon82/multiagent-autoloop 时投递到 Hub 的事件与跟踪表均保留旧名字面值
+  const cliHome = makeTmp('tri-reg-cli-home-');
+  const cliProj = makeTmp('tri-reg-cli-proj-');
+  const cliBin = makeTmp('tri-reg-cli-bin-');
+  const hubEvents = [];
+  const cliHub = await fakeHub((req, res, body) => {
+    if (req.method === 'POST' && req.url === '/v1/events') {
+      hubEvents.push(JSON.parse(body));
+      return json(res, { ok: true, duplicate: false });
+    }
+    return json(res, { ok: true });
+  });
+  t.after(async () => {
+    await close(cliHub.server);
+    rmSync(cliHome, { recursive: true, force: true });
+    rmSync(cliProj, { recursive: true, force: true });
+    rmSync(cliBin, { recursive: true, force: true });
+  });
+  spawnSync('git', ['init'], { cwd: cliProj, encoding: 'utf8' });
+  spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/halfmoon82/multiagent-autoloop.git'], { cwd: cliProj, encoding: 'utf8' });
+  writeFileSync(path.join(cliHome, 'config.json'), JSON.stringify({
+    url: cliHub.url,
+    owner: 'owner-key',
+    source: { key: 'src-key', name: 'local' },
+  }));
+  writeFileSync(path.join(cliHome, 'rules.json'), JSON.stringify({
+    rules: [{ name: 'PR独立审阅', cwd: cliProj, when: { source: 'local', types: ['chain.pr.review'] } }],
+  }));
+  const fakeGh = path.join(cliBin, 'gh');
+  writeFileSync(
+    fakeGh,
+    `#!${process.execPath}\nconst args = process.argv.slice(2);\nconst r = args[args.indexOf('--repo') + 1];\nif (r !== 'halfmoon82/multiagent-autoloop') { console.error('Could not resolve to a Repository'); process.exit(1); }\nconsole.log(JSON.stringify({ number: 933, state: 'OPEN', title: 'cli-r7', isDraft: false, headRefName: 'feat/cli-933', headRefOid: '55555555' }));\n`,
+    { mode: 0o755 },
+  );
+  await promisify(execFile)(
+    process.execPath,
+    [path.join(REPO_ROOT, 'scripts/pr-review-register.mjs'), '--repo', 'halfmoon82/multiagent-autoloop', '--pr', '933', '--session', 'sess-cli-933'],
+    {
+      cwd: cliProj,
+      encoding: 'utf8',
+      env: { ...process.env, AGENT_AUTOLOOP_HOME: cliHome, PATH: `${cliBin}:${process.env.PATH || ''}` },
+    },
+  );
+  assert.equal(hubEvents.length, 1);
+  assert.equal(JSON.parse(hubEvents[0].detail).repo, 'halfmoon82/multiagent-autoloop');
+  const cliState = JSON.parse(readFileSync(path.join(cliHome, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(cliState.prs['halfmoon82/multiagent-autoloop#feat/cli-933'].repo, 'halfmoon82/multiagent-autoloop');
 
   // review-claim：线上尚未执行真实改名时，传 halfmoon82/nomoto 遇 Could not resolve 自动回退旧名成功占位
   const ghCalls = [];

@@ -1403,7 +1403,7 @@ export async function downloadAndVerifyDesktopDmg({
     try {
       const dmgRes = await fetchWithAllowedDesktopRedirects(candidate.url, {
         fetchImpl,
-        signal: AbortSignal.timeout(120000),
+        signal: AbortSignal.timeout(600000),
       });
 
       fd = openSync(partPath, 'w', 0o600);

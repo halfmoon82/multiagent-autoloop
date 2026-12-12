@@ -26,10 +26,9 @@ function args(argv = process.argv.slice(2)) {
 }
 
 const options = args();
-const rawRepo = String(options.repo || '').trim();
-const repo = canonicalizeRepo(rawRepo);
+const repo = String(options.repo || '').trim();
 const pr = Number(options.pr);
-if (!repo || !Number.isSafeInteger(pr) || pr <= 0) {
+if (!canonicalizeRepo(repo) || !Number.isSafeInteger(pr) || pr <= 0) {
   console.error('用法：node scripts/pr-review-register.mjs --repo <owner/name> --pr <号> --session <作者会话 ID> [--round 1]');
   process.exit(1);
 }
@@ -54,7 +53,7 @@ const lookupPr = async ({ repo: name, pr: number }) => {
       const { stdout } = await execFileAsync('gh', ghArgs, { timeout: 30000, maxBuffer: 1024 * 1024 });
       const data = JSON.parse(stdout || 'null');
       if (!data) return null;
-      return { number: data.number, state: data.state, title: data.title, isDraft: data.isDraft, headRefName: data.headRefName, headSha: data.headRefOid };
+      return { number: data.number, state: data.state, title: data.title, isDraft: data.isDraft, headRefName: data.headRefName, headSha: data.headRefOid, repo: candidates[i] };
     } catch (error) {
       lastError = error;
       const msg = String(error?.stderr || error?.message || error || '');
@@ -74,7 +73,8 @@ const result = await registerPrForReview({
 });
 if (!result.registered) { console.error(`未投递：${result.reason}`); process.exit(2); }
 // 写巡检跟踪表：不写的话 CHANGES 结论不会被串返工（巡检只认自己登记的 PR）。
-try { recordRegisteredPr(config.root, { repo, pr: result.number, branch: result.branch, session, project: process.cwd(), round }); }
+const registeredRepo = result.repo || repo;
+try { recordRegisteredPr(config.root, { repo: registeredRepo, pr: result.number, branch: result.branch, session, project: process.cwd(), round }); }
 catch (error) { console.error(`跟踪表写入失败（审阅仍会跑，CHANGES 返工需人工串）：${error.message}`); }
-console.log(`已登记审阅：${repo} PR #${result.number}（事件 ${result.event}${result.duplicate ? '，中台已有同一条，按重复处理' : ''}）。审阅与合并由 Hub 链承接，别自己派 reviewer、别轮询。`);
+console.log(`已登记审阅：${registeredRepo} PR #${result.number}（事件 ${result.event}${result.duplicate ? '，中台已有同一条，按重复处理' : ''}）。审阅与合并由 Hub 链承接，别自己派 reviewer、别轮询。`);
 process.exit(0);
