@@ -12,6 +12,25 @@ import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeAcp, ALLOW_ONCE, waitFor } from './fake-acp.mjs';
 import { ConsoleWorkerRequests, resolveWorkerLaunch, runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
 
+test('worker continues beyond 30 minutes until a completed result arrives', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  let polls = 0;
+  const fetchFn = async url => {
+    let body;
+    if (url.endsWith('/api/worker-sessions')) body = { id: 'worker-1' };
+    else if (url.endsWith('/finish')) body = { text: 'completed' };
+    else if (url.endsWith('/cancel')) body = {};
+    else if (++polls === 1) { now = 31 * 60_000; body = [{ id: 'worker-1', status: 'running' }]; }
+    else body = [{ id: 'worker-1', status: 'idle', stopReason: 'end_turn', messages: [{ role: 'agent', text: 'completed' }] }];
+    return { ok: true, json: async () => body };
+  };
+  assert.equal(await runConsoleWorker({ access: 'edit', command: ['fixture'], cwd: '/fixture', prompt: 'task' }, {
+    consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 0, emit: () => {},
+  }), 'completed');
+  assert.equal(polls, 2);
+});
+
 test('后台 worker 启动模型前冻结该轮计费方式', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'worker-billing-snapshot-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -135,7 +154,7 @@ test('调度 worker 接受由现有规则明确登记的项目，即使不在项
   } finally { manager.dispose(); }
 });
 
-for (const ending of ['end_turn', 'cancelled', 'error', 'timeout']) {
+for (const ending of ['end_turn', 'cancelled', 'error']) {
   test(`console worker reports ${ending} and closes its session; never treats a partial response as success`, async () => {
     const calls = []; const output = [];
     const fetchFn = async (url, options) => {
@@ -144,18 +163,18 @@ for (const ending of ['end_turn', 'cancelled', 'error', 'timeout']) {
       if (url.endsWith('/api/worker-sessions')) body = { id: 'worker-1' };
       else if (url.endsWith('/finish')) body = { text: 'fixture answer' };
       else if (url.endsWith('/cancel')) body = {};
-      else body = [{ id: 'worker-1', status: ending === 'error' ? 'error' : ending === 'timeout' ? 'running' : 'idle', stopReason: ending,
+      else body = [{ id: 'worker-1', status: ending === 'error' ? 'error' : 'idle', stopReason: ending,
         error: ending === 'error' ? 'agent failed' : null, messages: [{ role: 'agent', text: 'fixture answer' }] }];
       return { ok: true, json: async () => body };
     };
     const run = runConsoleWorker({ access: 'edit', command: ['/fixture/codebuddy', '--acp'], cwd: '/fixture/project', prompt: 'fixture' }, {
-      consoleUrl: 'http://127.0.0.1:50761', fetchFn, emit: entry => output.push(entry), timeoutMs: 0, pollMs: 0,
+      consoleUrl: 'http://127.0.0.1:50761', fetchFn, emit: entry => output.push(entry), pollMs: 0,
     });
     if (ending === 'end_turn') {
       assert.equal(await run, 'fixture answer');
       assert.equal(output.at(-1).finished, true);
     } else {
-      await assert.rejects(run, ending === 'error' ? /agent failed/ : ending === 'timeout' ? /timed out/ : /completed text/);
+      await assert.rejects(run, ending === 'error' ? /agent failed/ : /completed text/);
       assert.equal(output.some(entry => entry.finished), false);
     }
     const requestId = JSON.parse(calls[0].options.body).requestId;
@@ -234,7 +253,7 @@ function workerFixture(options = {}) {
     return { ok: response.status < 400, json: async () => response.body };
   };
   return { root, command, manager, server, fakes, fetchFn, turn: { access: 'edit', command, cwd: root, prompt: 'business task' },
-    client: { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, timeoutMs: 1000, emit: () => {} } };
+    client: { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {} } };
 }
 
 for (const cleanup of ['ok', 'http-error', 'lost-response', 'rejection', 'body-timeout']) {
@@ -306,7 +325,7 @@ const processAlive = pid => {
   } catch { return true; }
 };
 
-for (const [ending, ignored] of [['stop', 'both'], ['timeout', 'both'], ['success', 'both'], ['success', 'close'], ['success', 'none']]) {
+for (const [ending, ignored] of [['stop', 'both'], ['success', 'both'], ['success', 'close'], ['success', 'none']]) {
   test(`worker ${ending} cleans owned processes when ACP ignores ${ignored}, preserves evidence, and frees the workspace`, { skip: process.platform === 'win32' }, async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'worker-owned-teardown-'));
     execFileSync('git', ['init', root], { cwd: root, stdio: 'ignore' });
@@ -338,9 +357,9 @@ for (const [ending, ignored] of [['stop', 'both'], ['timeout', 'both'], ['succes
       finally { clearTimeout(timer); }
     };
     try {
-      const run = runConsoleWorker(turn, { ...client, signal: controller.signal, timeoutMs: ending === 'timeout' ? 0 : 10000 });
+      const run = runConsoleWorker(turn, { ...client, signal: controller.signal });
       const checked = ending === 'success' ? assert.doesNotReject(bounded(run).then(text => assert.equal(text, 'completed fixture task')))
-        : assert.rejects(bounded(run), ending === 'stop' ? /fixture stop/ : /timed out/);
+        : assert.rejects(bounded(run), /fixture stop/);
       await waitFor(() => children.length && manager.list()[0]?.sessionId);
       const id = manager.list()[0].id;
       const connection = manager.sessions.get(id).connection;
@@ -366,14 +385,11 @@ for (const [ending, ignored] of [['stop', 'both'], ['timeout', 'both'], ['succes
       assert.equal(archive.endStatus, 'closed');
       assert.ok(archive.closedAt);
       if (ending === 'success') assert.equal(archive.messages.at(-1).text, 'completed fixture task');
-      // An immediate timeout may cancel before session/prompt (and its tool request) is sent.
       const auditFile = path.join(root, 'permission-audit.jsonl');
-      if (ending !== 'timeout' || existsSync(auditFile)) {
-        assert.ok(existsSync(auditFile));
-        const audit = readFileSync(auditFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-        assert.ok(audit.some(entry => entry.session === id && entry.toolCallId === 'owned-tool'));
-      } else assert.equal(existsSync(auditFile), false, 'no fabricated tool audit before prompt');
-      assert.equal(await bounded(runConsoleWorker(turn, { ...client, timeoutMs: 10000 })), 'completed fixture task');
+      assert.ok(existsSync(auditFile));
+      const audit = readFileSync(auditFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.ok(audit.some(entry => entry.session === id && entry.toolCallId === 'owned-tool'));
+      assert.equal(await bounded(runConsoleWorker(turn, client)), 'completed fixture task');
       assert.equal(manager.list().length, 0);
       assert.ok(children[1].exitCode !== null || children[1].signalCode !== null);
       await waitFor(() => !processAlive(journalEntries(1)[0].descendant));
@@ -677,7 +693,7 @@ test('WorkBuddy 调度执行权限请求显示在对应 Hub 会话并可答复',
     // Reuse the manager's own Hub session id so that the permission card has a real parent.
     const parentSession = await f.manager.start({ project: f.root, prompt: '检查' });
     writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', subject: `scheduling:${parentSession.id}`, detail: JSON.stringify({ project: f.root }) }] }));
-    const running = runConsoleWorker({ ...f.turn, contextFile }, { ...f.client, timeoutMs: 5000 });
+    const running = runConsoleWorker({ ...f.turn, contextFile }, f.client);
     await waitFor(() => f.manager.list().find(item => item.id === parentSession.id)?.pendingPermissions.length);
     const card = f.manager.list().find(item => item.id === parentSession.id).pendingPermissions[0];
     f.manager.answerPermission(parentSession.id, card.id, 'reject');
