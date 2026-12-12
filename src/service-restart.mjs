@@ -223,6 +223,14 @@ const run = (exec, file, args, timeout = 10000) => new Promise((resolve, reject)
     reject(new Error(`${path.basename(file)} 退出异常${detail ? `：${detail.slice(0, 200)}` : ''}`));
   });
 });
+// lsof 在没有 UTF-8 区域设置时（launchd 一次性执行者就没有 LANG）会把非 ASCII 路径打成
+// `\xe8\xb0\x83` 这类转义；不还原就会把同一个目录当成两个，重启被判「目录与原服务不符」
+// （2026-12-12 控制台重启实况：服务已正常拉起，三次有界重试后整单记 failed）。
+const decodeLsofPath = raw => {
+  if (!raw || !raw.includes('\\x')) return raw;
+  const bytes = raw.replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  return Buffer.from(bytes, 'latin1').toString('utf8');
+};
 const loopbackPort = url => {
   const parsed = new URL(url);
   if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) return null;
@@ -243,7 +251,7 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
   async function processCwd(pid) {
     if (platform === 'linux') return readlinkSafe(`/proc/${pid}/cwd`);
     const out = await run(exec, 'lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn']).catch(() => '');
-    return out.split('\n').find(line => line.startsWith('n'))?.slice(1) || null;
+    return decodeLsofPath(out.split('\n').find(line => line.startsWith('n'))?.slice(1) || '') || null;
   }
   async function processTable() {
     const out = await run(exec, 'ps', ['-A', '-o', 'pid=,ppid=']);

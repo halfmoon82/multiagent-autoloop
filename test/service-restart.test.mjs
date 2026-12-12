@@ -353,6 +353,25 @@ test('verify rejects a new listener that stays under a different supervision uni
   assert.match(result.reason, /超时.*不符/);
 });
 
+test('verify 认得出 lsof 在非 UTF-8 环境下转义的中文目录（2026-12-12 控制台重启实况）', async t => {
+  // 执行者是 launchd 一次性任务，环境里没有 LANG：lsof 会把 /Volumes/Storage/auto调度 打成
+  // \xe8\xb0\x83\xe5\xba\xa6 这种转义形式；直接与识别时读到的原样路径比较永远不等，
+  // 于是「重启其实成功了」被判成不符，三次有界重试后整单记 failed（本次实况）。
+  const { adapter } = darwinAdapter(t, { extra: { verifyTimeoutMs: 4000, fetchImpl: async () => ({ ok: true }) }, handlers: {
+    lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('cwd') ? 'n/Volumes/Storage/auto\\xe8\\xb0\\x83\\xe5\\xba\\xa6\n' : '',
+  } });
+  const result = await adapter.verify('console', { ...identity, pid: 99, cwd: '/Volumes/Storage/auto调度' });
+  assert.equal(result.ok, true, result.reason);
+});
+
+test('identify 在 lsof 转义时也读回真实目录', async t => {
+  const { adapter } = darwinAdapter(t, { handlers: {
+    lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('cwd') ? 'n/Volumes/Storage/auto\\xe8\\xb0\\x83\\xe5\\xba\\xa6\n' : '',
+  } });
+  const found = await adapter.identify('console');
+  assert.equal(found.identity.cwd, '/Volumes/Storage/auto调度');
+});
+
 test('verify waits out a listener still registering with launchd/lsof (2026-12-10 事故)', async t => {
   // 重启后第一秒：pid 已换、launchctl 能查到单元，但 lsof 的 cwd 还读不到/仍是旧值；
   // 旧实现当场返回「不符」，外部重试遂反复重启（约 3 小时）。现在应继续等到一致再判成功。
