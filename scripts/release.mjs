@@ -8,8 +8,8 @@
 // 产物先写同级临时目录，成功后原子就位；失败不留半成品。APK 只作为 manifest 附件清单项，不入包。
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  renameSync, rmSync, statSync, writeFileSync
+  chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync
 } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,9 +48,49 @@ const CONTENT_RULES = [
   { name: '本机路径', re: /\/Users\/[^\s/]+|\/home\/[A-Za-z_][\w-]*\/|[A-Za-z]:\\Users\\/ }
 ];
 const MAX_SCAN_BYTES = 8 * 1024 * 1024;
+export const MAX_RELEASE_ASSET_BYTES = 300 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 64 * 1024;
 
 function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
+}
+
+export function scanSensitiveText(text, label = '文本') {
+  const hits = [];
+  const content = String(text ?? '');
+  for (const rule of CONTENT_RULES) {
+    if (rule.re.test(content)) hits.push(`${label}：${rule.name}`);
+  }
+  return hits;
+}
+
+export function streamFileSha256Sync(filePath, maxBytes = MAX_RELEASE_ASSET_BYTES) {
+  const fd = openSync(filePath, 'r');
+  try {
+    const st = fstatSync(fd);
+    if (st.size > maxBytes) {
+      throw new ReleaseError(`发布附件超过 300MB 上限：${basename(filePath)}（${st.size} > ${maxBytes}）`, [basename(filePath)]);
+    }
+    const hash = createHash('sha256');
+    const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    let total = 0;
+    while (true) {
+      const read = readSync(fd, buf, 0, buf.length, null);
+      if (read <= 0) break;
+      total += read;
+      if (total > maxBytes) {
+        throw new ReleaseError(`发布附件超过 300MB 上限：${basename(filePath)}（${total} > ${maxBytes}）`, [basename(filePath)]);
+      }
+      hash.update(read === buf.length ? buf : buf.subarray(0, read));
+    }
+    return { sha256: hash.digest('hex'), size: total };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function formatSha256Sums(items) {
+  return `${items.map(({ name, sha256: digest }) => `${digest}  ${name}`).join('\n')}\n`;
 }
 
 function isText(buffer) {
@@ -95,9 +135,7 @@ export function scanFiles(files) {
     const buffer = readFileSync(file.abs);
     if (!isText(buffer)) continue;
     const text = buffer.toString('utf8');
-    for (const rule of CONTENT_RULES) {
-      if (rule.re.test(text)) hits.push(`${file.rel}：${rule.name}`);
-    }
+    hits.push(...scanSensitiveText(text, file.rel));
   }
   return hits;
 }
@@ -140,15 +178,15 @@ export function buildTarball(entries, rootName) {
   return gzipSync(Buffer.concat(chunks), { level: 9 });
 }
 
-function apkAttachment(apkPath) {
-  if (apkPath && existsSync(apkPath) && statSync(apkPath).isFile()) {
-    const data = readFileSync(apkPath);
-    return { kind: 'apk', name: basename(apkPath), status: 'present', sha256: sha256(data), size: data.length };
+function binaryAttachment(kind, filePath, defaultName) {
+  if (filePath && existsSync(filePath) && statSync(filePath).isFile()) {
+    const { sha256: digest, size } = streamFileSha256Sync(filePath);
+    return { kind, name: basename(filePath), status: 'present', sha256: digest, size };
   }
-  return { kind: 'apk', name: apkPath ? basename(apkPath) : 'NoMoTo.apk', status: 'pending', sha256: null, size: null };
+  return { kind, name: filePath ? basename(filePath) : defaultName, status: 'pending', sha256: null, size: null };
 }
 
-export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null } = {}) {
+export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, dmg = null, sha256sums = false } = {}) {
   const root = resolve(sourceRoot);
   const files = collectFiles(root);
   const hits = scanFiles(files);
@@ -165,11 +203,13 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null }
     const mode = file.st.mode & 0o111 ? 0o755 : 0o644;
     return { rel: file.rel, data, mode, sha256: sha256(data), size: data.length };
   });
+  const attachments = [binaryAttachment('apk', apk, 'NoMoTo.apk')];
+  if (dmg) attachments.push(binaryAttachment('dmg', dmg, 'NoMoTo-macOS-arm64.dmg'));
   const manifest = {
     name,
     version,
     files: entries.map(({ rel, sha256: digest, size }) => ({ path: rel, sha256: digest, size })),
-    attachments: [apkAttachment(apk)]
+    attachments
   };
   const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
 
@@ -177,6 +217,8 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null }
   const stage = mkdtempSync(join(dirname(target), `.release-stage-${process.pid}-`));
   const backup = `${stage}.old`;
   const tarPath = `${target}.tar.gz`;
+  const sumsPath = join(dirname(target), `SHA256SUMS-${version}`);
+  const manifestDigest = sha256(Buffer.from(manifestText));
   try {
     for (const entry of entries) {
       const dest = join(stage, entry.rel);
@@ -186,27 +228,40 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null }
     }
     writeFileSync(join(stage, 'manifest.json'), manifestText);
     let tarStage = null;
+    let sumsStage = null;
     if (tarball) {
       const all = [...entries, { rel: 'manifest.json', data: Buffer.from(manifestText), mode: 0o644 }]
         .sort((a, b) => (a.rel < b.rel ? -1 : 1));
       tarStage = `${stage}.tar.gz`;
       writeFileSync(tarStage, buildTarball(all, `${name}-${version}`));
     }
+    if (sha256sums) {
+      const sumItems = [];
+      if (tarStage) {
+        sumItems.push({ name: basename(tarPath), sha256: streamFileSha256Sync(tarStage).sha256 });
+      }
+      sumItems.push({ name: 'manifest.json', sha256: manifestDigest });
+      sumsStage = `${stage}.sha256sums`;
+      writeFileSync(sumsStage, formatSha256Sums(sumItems));
+    }
     if (existsSync(target)) renameSync(target, backup);
     renameSync(stage, target);
     if (tarStage) renameSync(tarStage, tarPath);
+    if (sumsStage) renameSync(sumsStage, sumsPath);
     rmSync(backup, { recursive: true, force: true });
   } catch (error) {
     rmSync(stage, { recursive: true, force: true });
     rmSync(`${stage}.tar.gz`, { force: true });
+    rmSync(`${stage}.sha256sums`, { force: true });
     if (existsSync(backup) && !existsSync(target)) renameSync(backup, target);
     throw error;
   }
   return {
     outDir: target,
     tarball: tarball ? tarPath : null,
+    ...(sha256sums ? { sha256sums: sumsPath } : {}),
     manifest,
-    manifestSha256: sha256(Buffer.from(manifestText)),
+    manifestSha256: manifestDigest,
     fileCount: entries.length
   };
 }
@@ -228,7 +283,9 @@ function main() {
       sourceRoot: options.source && options.source !== true ? options.source : resolve(here, '..'),
       outDir: options.out && options.out !== true ? options.out : undefined,
       tarball: Boolean(options.tarball),
-      apk: options.apk && options.apk !== true ? options.apk : null
+      apk: options.apk && options.apk !== true ? options.apk : null,
+      dmg: options.dmg && options.dmg !== true ? options.dmg : null,
+      sha256sums: Boolean(options.sha256sums)
     });
     if (options.json) console.log(JSON.stringify({ ok: true, ...result }, null, 2));
     else console.log(`发布包已生成：${result.outDir}（${result.fileCount} 个文件，manifest sha256=${result.manifestSha256.slice(0, 12)}）${result.tarball ? `\ntarball：${result.tarball}` : ''}`);
