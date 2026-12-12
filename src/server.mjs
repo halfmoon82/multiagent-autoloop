@@ -737,6 +737,7 @@ async function startSourceAuditAction(config, body, { source }) {
     project: known.path,
     mode: 'source-audit',
     backgroundAudit: true,
+    deferStart: true,
     directions,
     triggerSource: body?.triggerSource ? String(body.triggerSource) : source,
     request: {

@@ -482,7 +482,41 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     if (chain.attempt >= MAX_ATTEMPTS) terminal(chain, `单棒异常重试达到上限：${formatOptStageFailures(chain, cleanReason)}`);
     else { chain.attempt++; chain.eventNo = null; chain.eventId = null; chain.readFailures = 0; chain.deliveryFailures = 0; }
   }
-  async function register({ session = null, project, request, consoleUrl, mode, backgroundAudit = false, planDigest = null, directions, triggerSource = null, artifacts = null }) {
+  async function initialize(state, chain) {
+    let environment = null;
+    try {
+      environment = await readEnvironment();
+      chain.roster = selectOptChainRoster(environment);
+      if (chain.roster.mode === 'unavailable') terminal(chain, chain.roster.note);
+      else {
+        chain.baseline = await snapshot(chain.project, { isolated: true, lockedFiles: chain.lockedFiles, chain });
+        const checkpoint = await recoverCheckpoint(Object.values(state.chains), {
+          effectiveMode: chain.mode,
+          session: chain.session,
+          project: chain.project,
+          effectiveDigest: chain.planDigest || chain.request.digest || null,
+          request: chain.request,
+          baseline: chain.baseline,
+          roster: chain.roster,
+        });
+        if (checkpoint) {
+          chain.resumedFrom = checkpoint.prevId;
+          chain.evidence = checkpoint.evidence;
+          if (!checkpoint.next) terminal(chain);
+          else {
+            chain.stage = checkpoint.next.stage;
+            chain.round = checkpoint.next.round;
+          }
+        }
+      }
+    } catch (error) {
+      chain.roster ||= selectOptChainRoster(); terminal(chain, error.message);
+    }
+    delete chain.baselinePending;
+    save(state);
+    return environment;
+  }
+  async function register({ session = null, project, request, consoleUrl, mode, backgroundAudit = false, deferStart = false, planDigest = null, directions, triggerSource = null, artifacts = null }) {
     const effectiveMode = mode || request?.mode || 'source-audit';
     if (!OPT_MODES.includes(effectiveMode)) throw new Error('opt-chain: mode 无效');
     const isBackgroundAudit = effectiveMode === 'source-audit' && (backgroundAudit === true || !session);
@@ -550,37 +584,15 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       if (isBackgroundAudit) chain.directions = normalizeAuditDirections(directions || request.directions);
       if (triggerSource) chain.triggerSource = String(triggerSource);
       if (consoleUrl) chain.consoleUrl = consoleUrl;
-      let initialEnvironment = null;
-      try {
-        initialEnvironment = await readEnvironment();
-        chain.roster = selectOptChainRoster(initialEnvironment);
-        if (chain.roster.mode === 'unavailable') terminal(chain, chain.roster.note);
-        else {
-          chain.baseline = await snapshot(project, { isolated: true, lockedFiles, chain });
-          const checkpoint = await recoverCheckpoint(entries, {
-            effectiveMode,
-            session,
-            project,
-            effectiveDigest,
-            request,
-            baseline: chain.baseline,
-            roster: chain.roster,
-          });
-          if (checkpoint) {
-            chain.resumedFrom = checkpoint.prevId;
-            chain.evidence = checkpoint.evidence;
-            if (!checkpoint.next) terminal(chain);
-            else {
-              chain.stage = checkpoint.next.stage;
-              chain.round = checkpoint.next.round;
-            }
-          }
-        }
-      } catch (error) {
-        chain.roster ||= selectOptChainRoster(); terminal(chain, error.message);
-      }
       state.chains[id] = chain;
-      save(state);
+      if (isBackgroundAudit && deferStart) {
+        chain.baselinePending = true;
+        save(state);
+        // Persist first so the periodic sweeper can also recover an interrupted start.
+        setImmediate(() => { void sweep().catch(error => console.error('后台源码体检启动失败：', redactOptText(error.message, 500))); });
+        return structuredClone(chain);
+      }
+      const initialEnvironment = await initialize(state, chain);
       await deliver(state, chain, result, initialEnvironment);
       if (chain.status === 'active') {
         await ensureSweepRuleResumed();
@@ -663,6 +675,8 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         if (now() - started > 20_000) break;
         if (chain.reported) continue;
         chain.checkedAt = now();
+        const initializing = chain.status === 'active' && chain.baselinePending;
+        const initialEnvironment = initializing ? await initialize(state, chain) : null;
         if (chain.status === 'active' && chain.eventNo) {
           try {
             const payload = await readEvent(chain.eventNo);
@@ -706,7 +720,8 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
           }
           save(state);
         }
-        await deliver(state, chain, result);
+        await deliver(state, chain, result, initialEnvironment);
+        if (initializing && chain.status === 'active') await ensureSweepRuleResumed();
         if (chain.status !== 'active') await report(state, chain, result);
         save(state);
       }

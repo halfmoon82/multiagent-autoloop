@@ -1184,6 +1184,7 @@ sourceAuditSubmit.addEventListener('click', async () => {
   } catch (error) {
     sourceAuditError.textContent = error.message || '启动后台体检失败';
     sourceAuditError.hidden = false;
+    if (error.code === 'SOURCE_AUDIT_START_UNCERTAIN') await refresh();
   } finally {
     sourceAuditSubmit.disabled = !sourceAuditProject.value;
   }

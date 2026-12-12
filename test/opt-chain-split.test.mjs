@@ -709,12 +709,17 @@ test('server design-challenge aligns designConfirm digest, rejects unwired platf
   assert.equal(wiredList[0].designChallenge.color, 'green');
   const expectedDigest = wiredList[0].designChallenge.digest;
 
-  // Immediate register failure (snapshot error) must NOT return 201
+  // Source-audit initialization runs in the background; design challenges still fail synchronously.
   failSnapshot = true;
   const failAuditRes = await fetch(`${wiredUrl}/api/source-audits`, {
     method: 'POST', headers: webHeaders, body: JSON.stringify({ project: repo }),
   });
-  assert.ok(failAuditRes.status >= 400, `immediate audit failure must return 4xx/5xx, got ${failAuditRes.status}`);
+  assert.equal(failAuditRes.status, 201);
+  const failedAudit = await failAuditRes.json();
+  await sweeper.sweep();
+  const failedAuditChain = sweeper.list().find(chain => chain.id === failedAudit.audit.id);
+  assert.equal(failedAuditChain.status, 'failed');
+  assert.match(failedAuditChain.error, /无法读取 HEAD 提交/);
   const failChallengeRes = await fetch(`${wiredUrl}/api/scheduling-sessions/sess-confirm-only/design-challenge`, {
     method: 'POST', headers: webHeaders, body: '{}',
   });
@@ -978,6 +983,7 @@ test('P1-4: default server sweeper wires postCard -> CardNotifier & Mac desktop 
   const { audit } = await startRes.json();
 
   // Drive server's internal sweeper through all 3 stages
+  await server.sweepOptChains();
   for (const summary of [
     '候选：减少重复文件哈希扫描',
     'OPT-VERDICT: CONVERGED\n存活 1 项',

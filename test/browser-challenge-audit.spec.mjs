@@ -145,6 +145,12 @@ let context;
 try {
   context = await chromium.launchPersistentContext(profile, { channel: 'chrome', headless: true, viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
+  await page.addInitScript(() => {
+    const interval = window.setInterval.bind(window);
+    window.setInterval = (callback, ms, ...args) => interval(() => {
+      if (!window.__pauseAuditPolling) callback(...args);
+    }, ms);
+  });
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
 
@@ -170,7 +176,20 @@ try {
   await page.locator('#overview-source-audit').click();
   await page.locator('#source-audit-dialog[open]').waitFor();
   await page.locator('#source-audit-note').fill('排查轮询与测试重复耗时');
+  await page.evaluate(() => { window.__pauseAuditPolling = true; });
+  await page.route('**/api/source-audits', async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    await route.fetch();
+    await route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({
+      error: '控制台响应超时，体检可能已在后台开始，请在列表里查看', code: 'SOURCE_AUDIT_START_UNCERTAIN',
+    }) });
+  }, { times: 1 });
+  const refreshedAfterTimeout = page.waitForResponse(response => response.url().endsWith('/api/source-audits') && response.request().method() === 'GET', { timeout: 2000 });
   await page.locator('#source-audit-submit').click();
+  await refreshedAfterTimeout;
+  await page.evaluate(() => { window.__pauseAuditPolling = false; });
+  assert.match(await page.locator('#source-audit-error').innerText(), /体检可能已在后台开始/);
+  await page.locator('.js-close-source-audit').first().click();
   await page.waitForFunction(() => !document.getElementById('source-audit-dialog')?.open);
 
   // 在途体检进度直显于「项目任务进度」

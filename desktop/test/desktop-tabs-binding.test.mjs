@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createDeviceStore } from '../../src/device-auth.mjs';
+import { createDeviceView } from '../src/device-view.mjs';
 import { loadDesignManifest } from '../../src/design-baseline.mjs';
 import {
   createBindingStore,
@@ -35,6 +36,38 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
+
+test('source audit proxy explains uncertain starts after non-JSON, invalid JSON, or a broken stream', async t => {
+  const message = '控制台响应超时，体检可能已在后台开始，请在列表里查看';
+  for (const [name, fetchImpl] of [
+    ['non-JSON', async () => new Response('<html>timeout</html>', { status: 502, headers: { 'content-type': 'text/html' } })],
+    ['invalid JSON', async () => new Response('{', { headers: { 'content-type': 'application/json' } })],
+    ['connection closed', async () => { throw new TypeError('stream closed'); }],
+    ['body stream closed', async () => new Response(new ReadableStream({ start(controller) { controller.error(new Error('stream closed')); } }), { headers: { 'content-type': 'application/json' } })],
+  ]) {
+    await t.test(name, async () => {
+      const view = createDeviceView({
+        consoleId: 'test', canAccess: () => true,
+        bindingStore: { getConsole: () => ({ origin: 'https://bound.example' }), getDeviceToken: () => 'fixture-token' },
+        fetchImpl,
+      });
+      const response = await view(new Request('nomoto://console/api/source-audits', { method: 'POST' }));
+      assert.equal(response.status, 502);
+      assert.deepEqual(await response.json(), { error: message, code: 'SOURCE_AUDIT_START_UNCERTAIN' });
+    });
+  }
+});
+
+test('source audit proxy preserves a structured upstream rejection', async () => {
+  const view = createDeviceView({
+    consoleId: 'test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: 'https://bound.example' }), getDeviceToken: () => 'fixture-token' },
+    fetchImpl: async () => Response.json({ error: '项目不在列表中' }, { status: 400 }),
+  });
+  const response = await view(new Request('nomoto://console/api/source-audits', { method: 'POST' }));
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: '项目不在列表中' });
+});
 
 function makeTempDir(prefix = 'nomoto-desktop-test-') {
   return mkdtempSync(path.join(tmpdir(), prefix));
