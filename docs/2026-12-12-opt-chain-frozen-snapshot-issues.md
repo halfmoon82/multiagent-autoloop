@@ -1,17 +1,19 @@
-# Issues：优化编排冻结快照（第 4 条 DAG）
+# Issues：第 4 条 DAG（优化编排冻结快照、Mac 体验、卡片反馈、轮询降载、会话定时流与审阅自动举证）
 
 - 总括：[#921](https://github.com/halfmoon82/multiagent-autoloop/issues/921)
 - 计划：[docs/dag-plans/2026-12-12-opt-chain-frozen-snapshot.json](dag-plans/2026-12-12-opt-chain-frozen-snapshot.json)
-- 当前修订：revision 4；新增 #931 卡片反馈与 #909 控制台性能，设计原型待批准。
+- 当前修订：revision 5（8 个业务节点 + 1 个只读整合审阅节点；5 面离线交互设计原型已就绪待主人点卡/口头批准摘要）。
 
-| 子 Issue | 节点 ID | 依赖 | 关键验收 |
-| --- | --- | --- | --- |
-| [#924](https://github.com/halfmoon82/multiagent-autoloop/issues/924) | `opt-frozen-snapshot-workspace` | 无 | 三棒在 `.worktrees/opt-<chainId>` 快照运行；护栏只校验快照 HEAD 与 status；终态与巡检回收快照；主工作区脏改动与大缓存不再导致失败。 |
-| [#927](https://github.com/halfmoon82/multiagent-autoloop/issues/927) | `mac-notify-and-badge` | 无 | Mac 通知真实弹出、权限如实、测试通知、角标与页面一致。 |
-| [#928](https://github.com/halfmoon82/multiagent-autoloop/issues/928) | `mac-download-panel` | mac-notify-and-badge | Chrome 式下载栏：列表、进度、Finder 显示、持久化。 |
-| [#929](https://github.com/halfmoon82/multiagent-autoloop/issues/929) | `dag-fallback-and-utf8-stream` | 无 | 兜底显示真实执行者与模型；回复无汉字乱码。 |
-| [#936](https://github.com/halfmoon82/multiagent-autoloop/issues/936) | `card-answer-feedback` | 无 | #931：三端立即显示已提交、确认后已回答、失败回滚、重复提交明示、成功刷新/手动关闭旧报错、真实项目标签；设计面 `card-answer-feedback`。 |
-| [#937](https://github.com/halfmoon82/multiagent-autoloop/issues/937) | `console-poll-performance` | card-answer-feedback | #909：JSON 热点实测、状态缓存与 ETag/增量、精简轮询载荷、失效与兼容回归；无 UI 文件，与卡片节点串行修改服务端。 |
-| [#930](https://github.com/halfmoon82/multiagent-autoloop/issues/930) | `integration-review` | 全部 6 个业务节点 | 只读整合审阅；含三端卡片反馈与控制台缓存、ETag、负载/tick 证据；三套测试全绿。 |
+| 子 Issue | 节点 ID | 依赖 | 设计面 | 关键验收 |
+| --- | --- | --- | --- | --- |
+| [#924](https://github.com/halfmoon82/multiagent-autoloop/issues/924) | `opt-frozen-snapshot-workspace` | 无 | 无 | 三棒在 `.worktrees/opt-<chainId>` 快照运行；树哈希兼容断点续棒；护栏只校验快照；终态与巡检回收；主工作区脏改动与 GB 缓存不再导致失败。 |
+| [#927](https://github.com/halfmoon82/multiagent-autoloop/issues/927) | `mac-notify-and-badge` | 无 | `mac-notify-permission` | #904：原生权限探针与三态提示、带声音测试通知、投递记录、未作答待办角标与页面同口径且轮询失败不归零。 |
+| [#928](https://github.com/halfmoon82/multiagent-autoloop/issues/928) | `mac-download-panel` | `mac-notify-and-badge` | `mac-download-panel` | #905：Chrome 式下载图标与列表、进度/取消/重试、Finder 显示/打开、重名加序号与持久化。 |
+| [#929](https://github.com/halfmoon82/multiagent-autoloop/issues/929) | `dag-fallback-and-utf8-stream` | 无 | `dag-node-fallback` | #907 #926：旧控制台兜底显示已上报执行者与模型；ACP 分段流式回复无汉字乱码。 |
+| [#936](https://github.com/halfmoon82/multiagent-autoloop/issues/936) | `card-answer-feedback` | 无 | `card-answer-feedback` | #931：三端点击即显示已提交、确认后已回答并扣减未作答角标、失败回滚、重复提交明示、成功刷新/手动清旧报错、真实项目名。 |
+| [#937](https://github.com/halfmoon82/multiagent-autoloop/issues/937) | `console-poll-performance` | `card-answer-feedback` | 无 | #909：预序列化缓存与并发 miss 合并、兼容有/无条件头客户端、默认列表减重 ≥70%、心跳延迟受控。 |
+| [#941](https://github.com/halfmoon82/multiagent-autoloop/issues/941) | `scheduling-turn-and-timer-stream` | `dag-fallback-and-utf8-stream`, `console-poll-performance` | `session-timer-progress` | #935：同会话连发消息按序排队对账不吞回复、同进程写档防撞、定时复查进展折叠展示且连续空轮自动合并。 |
+| [#942](https://github.com/halfmoon82/multiagent-autoloop/issues/942) | `review-claim-and-ledger-proof` | 无 | 无 | #938：审阅 run 终态即按真实 holder 释放占位、复审优先续接原审阅上下文、台账从 base 取信实跑回归测试免机械手写豁免。 |
+| [#930](https://github.com/halfmoon82/multiagent-autoloop/issues/930) | `integration-review` | 全部 8 个业务节点 | 无 | 只读整合审阅；核对全部 8 项业务与跨节点契约，三套总测试全绿且 P0–P2 为 0。 |
 
-可交互设计：[HTML](2026-12-12-mac-client-design.html) / [PNG](2026-12-12-mac-client-design.png)；清单 [design-manifest.json](design/2026-12-12-opt-chain-frozen-snapshot/design-manifest.json)。实现交付后回写 PR 并关闭对应子 Issue，本设计 PR 不关闭业务事项。
+可交互设计：[HTML](2026-12-12-mac-client-design.html) / [PNG](2026-12-12-mac-client-design.png)；清单 [design-manifest.json](design/2026-12-12-opt-chain-frozen-snapshot/design-manifest.json)。实现交付后回写 PR 号并关闭对应子 Issue 与来源工单。

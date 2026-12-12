@@ -68,6 +68,7 @@ try {
     check((await page.locator('#answer-status').innerText()).includes('已提交，等会话接手'), `${client} 即时反馈`);
     await page.waitForFunction(() => window.prototypeModel.state.card.status === 'answered');
     check((await page.locator('#answer-status').innerText()).includes('已回答：先完成验收'), `${client} 三秒确认`);
+    check((await page.locator('#pending-badge').innerText()) === '待作答 0', `${client} 已答卡片立即扣减待作答角标`);
     await click('answer-card');
     check((await page.locator('#toast').innerText()).includes('这张卡已经回答过了'), '重复回答明示');
     await click('takeover-card');
@@ -87,6 +88,20 @@ try {
   check(await page.locator('#stale-error').isHidden(), '手动关闭旧报错');
   await click('close-banner');
   await click('reset-downloads');
+  await click('send-burst-messages');
+  check((await page.locator('#chat-stream .msg').count()) === 6, '连发两条消息后双回复按序完整保留');
+  check((await page.locator('[data-msg-id="a1"]').innerText()).includes('第 1 轮回执'), '第 1 条回复未丢失');
+  check((await page.locator('[data-msg-id="a2"]').innerText()).includes('第 2 轮回执'), '第 2 条回复按序跟进');
+  await click('toggle-timer-fold');
+  check(await page.locator('#timer-fold-list').isVisible(), '展开定时复查进展');
+  await click('append-timer-progress');
+  check((await page.locator('#timer-fold-list li').count()) === 2, '追加定时复查新进展');
+  await click('toggle-timer-fold');
+  check((await page.locator('#timer-fold-list').count()) === 0, '收起定时复查进展');
+  await click('append-idle-timer');
+  check((await page.locator('#timer-idle-merged').innerText()).includes('连续 3 次无新变化'), '连续空轮合并计数');
+  await click('reset-session-stream');
+  check((await page.locator('#chat-stream .msg').count()) === 2, '重置会话流');
   for (const width of [390, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await page.evaluate(() => document.querySelector('[data-client-option="mac"]').click());
