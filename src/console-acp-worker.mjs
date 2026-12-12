@@ -263,7 +263,10 @@ export class ConsoleWorkerRequests {
           // 桥接命令还要求底层启动器身份（还原计费包装后的真实程序）不变：程序换了就不能把旧 session ID 交给新程序。
           return candidate[0] === requestBody.cwd
             && JSON.stringify(candidate[1]) === JSON.stringify(body.command)
-            && (launchIdentity === null || prior.resumeBinding?.launchIdentity === launchIdentity);
+            // 2026-12-12 run-41752：launchIdentity 是 2026-12-10 才写入续接档案的字段，之前的档案没有它，
+            // 严格相等永远不成立，这类旧线程一换模型就永久续不上（本次 ramanger 定时复查轮实况）。
+            // 档案没有该字段时无从核对启动器，按 #798/#800 的旧口径（工作区＋命令一致）照常续接。
+            && (launchIdentity === null || !prior.resumeBinding?.launchIdentity || prior.resumeBinding.launchIdentity === launchIdentity);
         } catch { return false; }
       })();
       // 工作区已不存在与「档案对不上」同属确定续不上：抛同一条错误，上层据此改开新会话而不是在同一会话死循环重试。

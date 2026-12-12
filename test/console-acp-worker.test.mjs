@@ -619,6 +619,41 @@ test('模型轮换后定时复查轮同样接回原会话（timer.due，卡 323 
   } finally { f.manager.dispose(); }
 });
 
+test('续接档案写于 launchIdentity 之前（无该字段）时仍按工作区+命令续接（run-41752）', async () => {
+  // 2026-12-12：ramanger 调度会话的续接档案写于 12-08，那时还没有 launchIdentity 字段；
+  // 换模型后 resumeBinding.launchIdentity 是 undefined，与当前身份比较永远不等，
+  // 这条旧线程就永久续不上，定时复查轮连续两轮失败（run-41752）。
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const rulesFile = path.join(f.root, 'rules.json');
+  const rules = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  rules.agents.buddy.command = [process.execPath, '--acp'];
+  rules.agents.buddy.model = 'fixture-model';
+  rules.agents.bridge = { use: 'hub-acp', access: 'edit', command: ['hub-session', 'buddy'], model: 'fixture-model' };
+  writeFileSync(rulesFile, JSON.stringify(rules));
+  const project = path.join(f.root, 'target'); mkdirSync(project); execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const first = path.join(f.root, 'context-scheduling.json');
+  writeFileSync(first, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project, text: '检查' }) }] }));
+  const timer = path.join(f.root, 'context-timer.json');
+  writeFileSync(timer, JSON.stringify({ events: [{ type: 'timer.due', subject: 'scheduling:card-delegate:331' }] }));
+  const output = [];
+  try {
+    await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model', contextFile: first }, { ...f.client, emit: value => output.push(value) });
+    const session = output.at(-1).session;
+    const file = path.join(f.root, 'console-worker-continuations', `${session}.json`);
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    delete saved.resumeBinding.launchIdentity;
+    writeFileSync(file, JSON.stringify(saved));
+    rules.agents.bridge.model = 'fixture-model-2';
+    rules.agents.buddy.model = 'fixture-model-2';
+    writeFileSync(rulesFile, JSON.stringify(rules));
+    const text = await runConsoleWorker({ ...f.turn, command: rules.agents.bridge.command, model: 'fixture-model-2', contextFile: timer, resume: session, prompt: '复查' }, f.client);
+    assert.equal(text, '完成');
+    const next = f.fakes.at(-1);
+    assert.ok(next.requests.some(item => item.method === 'session/load' && item.params.sessionId === 'fake-session'), '旧档案没有 launchIdentity 时仍须续上原线程');
+    assert.equal(next.requests.find(item => item.method === 'session/new'), undefined);
+  } finally { f.manager.dispose(); }
+});
+
 test('WorkBuddy 桥接输出可被调度会话读取完整答复', async () => {
   const { finalMessageFromStdout } = await import('../src/run-output.mjs');
   const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完整答复' } }] });
