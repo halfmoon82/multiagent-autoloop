@@ -101,6 +101,10 @@ export function createShellController({
     reconnectTab: consoleId => api.reconnectTab(consoleId),
     showManageView: () => api.showManageView(),
     openNotificationSettings: () => api.openNotificationSettings(),
+    checkDesktopUpdate: payload => api.checkDesktopUpdate(payload),
+    downloadDesktopUpdate: payload => api.downloadDesktopUpdate(payload),
+    revealDesktopUpdate: () => api.revealDesktopUpdate(),
+    openDesktopReleaseUrl: url => api.openDesktopReleaseUrl(url),
     setLaunchAtLogin: enabled => api.setLaunchAtLogin(enabled),
     quitApp: () => api.quitApp(),
   };
@@ -160,6 +164,17 @@ function mountShellUi() {
     trayLogo: $('tray-preview-logo'),
     chkLaunchLogin: $('chk-launch-login'),
     btnQuitApp: $('btn-quit-app'),
+    desktopUpdatePanel: $('desktop-update-panel'),
+    menubarFooter: document.querySelector('#view-bind-multi .menubar-bar'),
+    desktopUpdateBadge: $('desktop-update-badge'),
+    desktopUpdateSub: $('desktop-update-sub'),
+    desktopUpdateSource: $('desktop-update-source'),
+    desktopUpdateNotes: $('desktop-update-notes'),
+    btnDesktopCheckUpdate: $('btn-desktop-check-update'),
+    btnDesktopDownloadDmg: $('btn-desktop-download-dmg'),
+    btnDesktopSwitchSource: $('btn-desktop-switch-source'),
+    btnDesktopRevealDmg: $('btn-desktop-reveal-dmg'),
+    desktopUpdateStatus: $('desktop-update-status'),
   };
 
   let currentState = null;
@@ -342,6 +357,71 @@ function mountShellUi() {
     }
   }
 
+  function renderDesktopUpdate(state) {
+    const upd = state.desktopUpdate;
+    if (!upd || !els.desktopUpdateBadge) return;
+    if (upd.current && els.desktopUpdateSub) {
+      els.desktopUpdateSub.textContent = `当前桌面端版本 v${upd.current}（tag desktop-v*）· 国内默认 nomoto.socialmore.net，备用 github.com/halfmoon82/nomoto`;
+    }
+    const isNew = upd.status === 'update-available';
+    const isLatest = upd.status === 'up-to-date';
+    const isChecking = upd.status === 'checking';
+    const isError = upd.status === 'error';
+    els.desktopUpdateBadge.className = `badge ${isNew || isLatest ? 'ok' : isError ? 'err' : 'muted'}`;
+    els.desktopUpdateBadge.textContent = isChecking
+      ? '检查中…'
+      : isNew
+      ? `发现 ${upd.tag}`
+      : isLatest
+      ? '已是最新'
+      : isError
+      ? '检查失败'
+      : '未检查';
+
+    if (upd.source && (isNew || isLatest)) {
+      const hostLabel = upd.source === 'oss'
+        ? 'nomoto.socialmore.net（国内默认 OSS）'
+        : (upd.fallbackUsed ? 'github.com/halfmoon82/nomoto（首选源超时，已自动回退备用源）' : 'github.com/halfmoon82/nomoto（GitHub Releases）');
+      els.desktopUpdateSource.hidden = false;
+      els.desktopUpdateSource.textContent = `实际更新源：${hostLabel}`;
+    } else {
+      els.desktopUpdateSource.hidden = true;
+      els.desktopUpdateSource.textContent = '';
+    }
+
+    if (isNew) {
+      const assetLine = upd.dmg ? `匹配产物：${upd.dmg.name}（附 .dmg.sha256 校验）` : '该版本暂未上传 DMG 安装包';
+      els.desktopUpdateNotes.hidden = false;
+      els.desktopUpdateNotes.textContent = [assetLine, upd.notes].filter(Boolean).join(' ｜ ');
+    } else {
+      els.desktopUpdateNotes.hidden = true;
+      els.desktopUpdateNotes.textContent = '';
+    }
+
+    if (els.btnDesktopCheckUpdate) {
+      els.btnDesktopCheckUpdate.disabled = Boolean(isChecking || upd.downloading);
+      els.btnDesktopCheckUpdate.textContent = isChecking ? '检查中…' : '检查桌面端更新';
+    }
+    if (els.btnDesktopDownloadDmg) {
+      const installable = Boolean(isNew && upd.dmg?.url && upd.dmg?.sha256Url);
+      els.btnDesktopDownloadDmg.hidden = !installable;
+      els.btnDesktopDownloadDmg.disabled = Boolean(upd.downloading);
+      els.btnDesktopDownloadDmg.textContent = upd.downloading ? '正在下载并校验…' : '下载并校验 DMG';
+    }
+    if (els.btnDesktopSwitchSource) {
+      const canSwitch = Boolean(upd.source && (isNew || isLatest || isError));
+      els.btnDesktopSwitchSource.hidden = !canSwitch;
+      els.btnDesktopSwitchSource.disabled = Boolean(isChecking || upd.downloading);
+      els.btnDesktopSwitchSource.textContent = upd.source === 'oss' ? '切至 GitHub 源' : '重试 OSS 源';
+    }
+    if (els.btnDesktopRevealDmg) {
+      els.btnDesktopRevealDmg.hidden = !upd.verifiedDmgPath;
+    }
+    if (els.desktopUpdateStatus) {
+      setStatus(els.desktopUpdateStatus, upd.message || '', isError);
+    }
+  }
+
   function render(state) {
     if (!state) return;
     currentState = state;
@@ -376,7 +456,18 @@ function mountShellUi() {
     els.viewLocked.hidden = state.uiMode !== 'locked';
     els.viewMulti.hidden = state.uiMode !== 'manage';
     els.stage.hidden = state.uiMode === 'tabs';
-    if (state.uiMode === 'manage') renderConsoleList(state);
+    if (state.uiMode === 'manage') {
+      if (els.desktopUpdatePanel && els.desktopUpdatePanel.parentElement !== els.viewMulti) {
+        els.viewMulti.insertBefore(els.desktopUpdatePanel, els.menubarFooter || null);
+      }
+      renderConsoleList(state);
+      renderDesktopUpdate(state);
+    } else if (state.uiMode === 'bind-first' && state.desktopUpdate && state.desktopUpdate.status !== 'idle') {
+      if (els.desktopUpdatePanel && els.desktopUpdatePanel.parentElement !== els.viewFirst) {
+        els.viewFirst.appendChild(els.desktopUpdatePanel);
+      }
+      renderDesktopUpdate(state);
+    }
     if (state.uiMode === 'tabs') stopCameraScan();
   }
 
@@ -511,6 +602,13 @@ function mountShellUi() {
     void controller.setLaunchAtLogin(els.chkLaunchLogin.checked);
   });
   els.btnQuitApp.addEventListener('click', () => { void controller.quitApp(); });
+  els.btnDesktopCheckUpdate?.addEventListener('click', () => { void controller.checkDesktopUpdate(); });
+  els.btnDesktopDownloadDmg?.addEventListener('click', () => { void controller.downloadDesktopUpdate(); });
+  els.btnDesktopSwitchSource?.addEventListener('click', () => {
+    const nextSource = currentState?.desktopUpdate?.source === 'oss' ? 'github' : 'oss';
+    void controller.checkDesktopUpdate({ source: nextSource });
+  });
+  els.btnDesktopRevealDmg?.addEventListener('click', () => { void controller.revealDesktopUpdate(); });
 
   // 阻止拖放文件落到表单外导致 Electron 壳窗口导航丢失界面
   window.addEventListener('dragover', event => { event.preventDefault(); });

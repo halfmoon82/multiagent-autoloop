@@ -11,6 +11,7 @@ import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { loadConsoleConfig } from '../src/config.mjs';
 import { hubRequest } from '../src/hub.mjs';
+import { canonicalizeRepo, repoAliasesFor } from '../src/pr-review-chain.mjs';
 import { registerPrForReview, recordRegisteredPr } from '../src/pr-review-sweep.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -25,9 +26,10 @@ function args(argv = process.argv.slice(2)) {
 }
 
 const options = args();
-const repo = String(options.repo || '').trim();
+const rawRepo = String(options.repo || '').trim();
+const repo = canonicalizeRepo(rawRepo);
 const pr = Number(options.pr);
-if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(repo) || !Number.isSafeInteger(pr) || pr <= 0) {
+if (!repo || !Number.isSafeInteger(pr) || pr <= 0) {
   console.error('用法：node scripts/pr-review-register.mjs --repo <owner/name> --pr <号> --session <作者会话 ID> [--round 1]');
   process.exit(1);
 }
@@ -42,13 +44,25 @@ let config;
 try { config = loadConsoleConfig(); }
 catch (error) { console.error(`没跑成：${error.message}`); process.exit(1); }
 
-// 在会话项目目录里查 PR（仓库由 --repo 决定；缺省目录时 gh 用当前目录的远端，仅用于 --repo 缺省场景）。
+// 在会话项目目录里查 PR（仓库由 --repo 决定；线上未执行更名前自动回退旧别名）。
 const lookupPr = async ({ repo: name, pr: number }) => {
-  const ghArgs = ['pr', 'view', String(number), '--repo', name, '--json', 'number,state,title,isDraft,headRefName,headRefOid'];
-  const { stdout } = await execFileAsync('gh', ghArgs, { timeout: 30000, maxBuffer: 1024 * 1024 });
-  const data = JSON.parse(stdout || 'null');
-  if (!data) return null;
-  return { number: data.number, state: data.state, title: data.title, isDraft: data.isDraft, headRefName: data.headRefName, headSha: data.headRefOid };
+  const candidates = repoAliasesFor(name);
+  let lastError;
+  for (let i = 0; i < candidates.length; i += 1) {
+    try {
+      const ghArgs = ['pr', 'view', String(number), '--repo', candidates[i], '--json', 'number,state,title,isDraft,headRefName,headRefOid'];
+      const { stdout } = await execFileAsync('gh', ghArgs, { timeout: 30000, maxBuffer: 1024 * 1024 });
+      const data = JSON.parse(stdout || 'null');
+      if (!data) return null;
+      return { number: data.number, state: data.state, title: data.title, isDraft: data.isDraft, headRefName: data.headRefName, headSha: data.headRefOid };
+    } catch (error) {
+      lastError = error;
+      const msg = String(error?.stderr || error?.message || error || '');
+      if (i + 1 < candidates.length && /Could not resolve to a Repository|repository.*not found|HTTP 404/i.test(msg)) continue;
+      throw error;
+    }
+  }
+  throw lastError;
 };
 
 const result = await registerPrForReview({

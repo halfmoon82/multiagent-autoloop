@@ -4,6 +4,17 @@
 // 合并只能由占位持有者发起，并用 --match-head-commit 锁定审过的提交，审完后又有新提交则拒绝合并。
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import {
+  CANONICAL_NOMOTO_REPO,
+  LEGACY_NOMOTO_REPO,
+  NOMOTO_REPO_ALIASES,
+  canonicalizeRepo,
+  isNomotoRepoAlias,
+  repoAliasesFor,
+  sameRepo,
+} from './pr-review-chain.mjs';
+
+export { CANONICAL_NOMOTO_REPO, LEGACY_NOMOTO_REPO, NOMOTO_REPO_ALIASES, canonicalizeRepo, isNomotoRepoAlias, sameRepo };
 
 const execFileAsync = promisify(execFile);
 const defaultRunner = (command, args, options = {}) => execFileAsync(command, args, options);
@@ -59,20 +70,44 @@ export function checksVerdict(rollup) {
 }
 
 export function createReviewClaims({ runner = defaultRunner, gh = 'gh', now = () => Date.now(), ttlMs = DEFAULT_TTL_MS } = {}) {
-  const target = ({ pr, repo }) => {
-    const args = [check(PR, pr, 'PR 号')];
-    if (repo != null && repo !== '') args.push('-R', check(REPO, repo, '仓库'));
-    return args;
+  let resolvedAlias = null;
+  const validateTarget = ({ pr, repo }) => {
+    const validPr = check(PR, pr, 'PR 号');
+    if (repo == null || repo === '') return { pr: validPr, repos: [null] };
+    const validRepo = check(REPO, repo, '仓库');
+    const canonical = canonicalizeRepo(validRepo);
+    if (!isNomotoRepoAlias(canonical)) return { pr: validPr, repos: [canonical] };
+    if (resolvedAlias) return { pr: validPr, repos: [resolvedAlias, ...repoAliasesFor(canonical).filter(r => r !== resolvedAlias)] };
+    return { pr: validPr, repos: repoAliasesFor(canonical) };
+  };
+  const runGhWithRepo = async (input, buildArgs) => {
+    const { pr, repos } = validateTarget(input);
+    let lastError;
+    for (let i = 0; i < repos.length; i += 1) {
+      const repoArg = repos[i];
+      const repoFlags = repoArg ? [pr, '-R', repoArg] : [pr];
+      try {
+        const out = await runner(gh, buildArgs(repoFlags));
+        if (repoArg && repos.length > 1) resolvedAlias = repoArg;
+        return out;
+      } catch (error) {
+        lastError = error;
+        const msg = String(error?.stderr || error?.message || error || '');
+        if (i + 1 < repos.length && /Could not resolve to a Repository|repository.*not found|HTTP 404/i.test(msg)) continue;
+        throw error;
+      }
+    }
+    throw lastError;
   };
   const view = async input => {
-    const { stdout } = await runner(gh, ['pr', 'view', ...target(input), '--json', 'headRefOid,state,comments,statusCheckRollup']);
+    const { stdout } = await runGhWithRepo(input, targetArgs => ['pr', 'view', ...targetArgs, '--json', 'headRefOid,state,comments,statusCheckRollup']);
     return JSON.parse(String(stdout || '{}'));
   };
-  const comment = (input, body) => runner(gh, ['pr', 'comment', ...target(input), '--body', body]);
+  const comment = (input, body) => runGhWithRepo(input, targetArgs => ['pr', 'comment', ...targetArgs, '--body', body]);
 
   async function claim(input) {
     const holder = check(HOLDER, input.holder, '持有者');
-    target(input);
+    validateTarget(input);
     const before = await view(input);
     if (before.state && before.state !== 'OPEN') return { ok: false, reason: 'not-open', state: before.state };
     const current = parseClaims(before.comments, now(), ttlMs).active;
@@ -105,10 +140,14 @@ export function createReviewClaims({ runner = defaultRunner, gh = 'gh', now = ()
     if (!String(pr.headRefOid || '').startsWith(head)) return { ok: false, reason: 'head-moved', head: pr.headRefOid };
     const checks = checksVerdict(pr.statusCheckRollup);
     if (checks) return { ok: false, reason: checks };
-    const args = ['pr', 'merge', ...target(input), '--squash', '--match-head-commit', pr.headRefOid];
-    if (input.deleteBranch) args.push('--delete-branch');
     let warning;
-    try { await runner(gh, args); } catch (error) {
+    try {
+      await runGhWithRepo(input, targetArgs => {
+        const mergeArgs = ['pr', 'merge', ...targetArgs, '--squash', '--match-head-commit', pr.headRefOid];
+        if (input.deleteBranch) mergeArgs.push('--delete-branch');
+        return mergeArgs;
+      });
+    } catch (error) {
       // gh 合并成功但本地删分支失败（分支挂在 worktree 上）时也会报错：以 PR 实际状态为准。
       const after = await view(input);
       if (after.state !== 'MERGED') throw error;

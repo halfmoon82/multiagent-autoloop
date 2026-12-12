@@ -1,0 +1,373 @@
+// macOS 桌面客户端（desktop-v*）双源 <=1.5s 探活、流式 DMG 下载与 SHA-256 校验、严格 CSP 与菜单/IPC 隔离测试
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createBindingStore } from '../src/binding-store.mjs';
+import {
+  DESKTOP_OSS_CATALOG_URL,
+  DESKTOP_RELEASES_API,
+  checkDesktopUpdate,
+  createDesktopApp,
+  downloadAndVerifyDesktopDmg,
+  isAllowedDesktopUpdateUrl,
+  isSafeDmgName,
+  readDesktopVersion,
+} from '../src/main.mjs';
+import { createPreloadApi } from '../src/preload.mjs';
+import { createShellController } from '../src/shell.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DESKTOP_ROOT = path.resolve(__dirname, '..');
+const sha256Hex = buf => createHash('sha256').update(buf).digest('hex');
+
+function makeTempDir(prefix = 'nomoto-desktop-upd-') {
+  return mkdtempSync(path.join(tmpdir(), prefix));
+}
+
+function createFakeSafeStorage() {
+  return {
+    isEncryptionAvailable: () => true,
+    encryptString: text => Buffer.from(`enc:${Buffer.from(String(text), 'utf8').toString('base64')}`, 'utf8'),
+    decryptString: buf => Buffer.from(String(buf).slice(4), 'base64').toString('utf8'),
+  };
+}
+
+const DMG_CONTENT = Buffer.from('fake-apple-silicon-dmg-payload-v2.1.0');
+const DMG_SHA = sha256Hex(DMG_CONTENT);
+
+function sampleDesktopCatalog() {
+  return {
+    schema: 1,
+    releases: [
+      { tag: 'v9.9.9', version: '9.9.9', notes: 'console tag should be ignored', assets: [] },
+      { tag: 'app-v9.9.9', version: '9.9.9', notes: 'app tag should be ignored', assets: [] },
+      {
+        tag: 'desktop-v2.1.0',
+        version: '2.1.0',
+        notes: '新增：多控制台管理页与菜单检查桌面端更新\n修复：OSS 超时回退 GitHub',
+        releaseUrl: 'https://github.com/halfmoon82/nomoto/releases/tag/desktop-v2.1.0',
+        assets: [
+          {
+            name: 'NoMoTo-2.1.0-arm64.dmg',
+            ossUrl: 'https://nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg',
+            ossSha256Url: 'https://nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg.sha256',
+            githubUrl: 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg',
+            githubSha256Url: 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg.sha256',
+            sha256: DMG_SHA,
+            size: DMG_CONTENT.length,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function sampleDesktopGithubReleases() {
+  return [
+    { tag_name: 'v9.9.9', draft: false, prerelease: false, body: 'console', assets: [] },
+    {
+      tag_name: 'desktop-v2.1.0',
+      html_url: 'https://github.com/halfmoon82/nomoto/releases/tag/desktop-v2.1.0',
+      body: '新增：多控制台管理页与菜单检查桌面端更新\n修复：OSS 超时回退 GitHub',
+      draft: false,
+      prerelease: false,
+      assets: [
+        {
+          name: 'NoMoTo-2.1.0-arm64.dmg',
+          browser_download_url: 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg',
+          size: DMG_CONTENT.length,
+        },
+        {
+          name: 'NoMoTo-2.1.0-arm64.dmg.sha256',
+          browser_download_url: 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg.sha256',
+          size: 96,
+        },
+      ],
+    },
+  ];
+}
+
+test('桌面端版本与安全白名单：严格匹配 desktop-v*、保持 shell.html connect-src \'none\'、拒绝伪造后缀域名', () => {
+  assert.match(readDesktopVersion(), /^\d+\.\d+\.\d+$/);
+  assert.equal(isSafeDmgName('NoMoTo-2.1.0-arm64.dmg'), true);
+  assert.equal(isSafeDmgName('NoMoTo-macOS-arm64.dmg'), true);
+  for (const badName of ['', '../NoMoTo-2.1.0.dmg', 'NoMoTo-2.1.0.dmg.pkg', 'a/NoMoTo.dmg', 'evil.dmg']) {
+    assert.equal(isSafeDmgName(badName), false, badName);
+  }
+
+  assert.equal(isAllowedDesktopUpdateUrl('https://nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg'), true);
+  assert.equal(isAllowedDesktopUpdateUrl('https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg'), true);
+  for (const badUrl of [
+    'http://nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg',
+    'https://nomoto.socialmore.net.evil.com/releases/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg',
+    'https://evil-nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg',
+    'https://github.com.evil.com/x.dmg',
+    'https://nomoto.socialmore.net@evil.com/x.dmg',
+    'https://nomoto.socialmore.net/../NoMoTo-2.1.0-arm64.dmg',
+  ]) {
+    assert.equal(isAllowedDesktopUpdateUrl(badUrl), false, badUrl);
+  }
+
+  const shellHtml = readFileSync(path.join(DESKTOP_ROOT, 'src/shell.html'), 'utf8');
+  assert.match(shellHtml, /connect-src 'none'/);
+  assert.match(shellHtml, /id="view-bind-multi"/);
+  assert.match(shellHtml, /id="desktop-update-panel"/);
+  assert.match(shellHtml, /检查桌面端更新/);
+});
+
+test('桌面主进程 <=1.5s 双源探活：国内命中 OSS、超时自动回退 GitHub、支持手动切源', async () => {
+  const ossRes = await checkDesktopUpdate({
+    current: '2.0.0',
+    fetchImpl: async url => {
+      if (url === DESKTOP_OSS_CATALOG_URL) return { ok: true, status: 200, json: async () => sampleDesktopCatalog() };
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+  assert.equal(ossRes.status, 'update-available');
+  assert.equal(ossRes.tag, 'desktop-v2.1.0');
+  assert.equal(ossRes.source, 'oss');
+  assert.equal(ossRes.fallbackUsed, false);
+  assert.equal(ossRes.dmg.name, 'NoMoTo-2.1.0-arm64.dmg');
+
+  // OSS 超时 -> 自动回退 GitHub
+  const fallbackRes = await checkDesktopUpdate({
+    current: '2.0.0',
+    probeTimeoutMs: 50,
+    fetchImpl: async (url, init) => {
+      if (url === DESKTOP_OSS_CATALOG_URL) {
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('timeout')), { once: true });
+        });
+      }
+      if (url === DESKTOP_RELEASES_API) return { ok: true, status: 200, json: async () => sampleDesktopGithubReleases() };
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+  assert.equal(fallbackRes.status, 'update-available');
+  assert.equal(fallbackRes.source, 'github');
+  assert.equal(fallbackRes.fallbackUsed, true);
+
+  // 手动指定 GitHub 源
+  const manualGh = await checkDesktopUpdate({
+    current: '2.0.0',
+    source: 'github',
+    fetchImpl: async url => {
+      assert.equal(url, DESKTOP_RELEASES_API);
+      return { ok: true, status: 200, json: async () => sampleDesktopGithubReleases() };
+    },
+  });
+  assert.equal(manualGh.source, 'github');
+  assert.equal(manualGh.fallbackUsed, false);
+});
+
+test('流式 DMG 下载与 .dmg.sha256 校验：首选失败回退备用源、SHA-256 不符或超 300MB 或非白名单域名一律阻断并清零半成品', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const checkRes = await checkDesktopUpdate({
+    current: '2.0.0',
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => sampleDesktopCatalog() }),
+  });
+
+  // 1) 首选 OSS 下载连接失败 -> 自动回退 GitHub 下载并通过 SHA-256 校验落盘
+  const okDir = path.join(dir, 'ok');
+  const verified = await downloadAndVerifyDesktopDmg({
+    dmg: checkRes.dmg,
+    destDir: okDir,
+    fetchImpl: async url => {
+      if (url.startsWith('https://nomoto.socialmore.net/')) throw new Error('ECONNRESET');
+      if (url.endsWith('.sha256')) {
+        return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-2.1.0-arm64.dmg\n` };
+      }
+      return {
+        ok: true,
+        status: 200,
+        url: 'https://objects.githubusercontent.com/github-production-release-asset/NoMoTo-2.1.0-arm64.dmg',
+        body: (async function* () {
+          yield DMG_CONTENT.subarray(0, 12);
+          yield DMG_CONTENT.subarray(12);
+        })(),
+      };
+    },
+  });
+  assert.equal(verified.ok, true);
+  assert.equal(verified.source, 'github');
+  assert.equal(verified.sha256, DMG_SHA);
+  assert.equal(existsSync(verified.dmgPath), true);
+  assert.deepEqual(readFileSync(verified.dmgPath), DMG_CONTENT);
+
+  // 2) SHA-256 不符 -> 立即阻断并删除临时文件，绝不落盘坏 DMG
+  const badShaDir = path.join(dir, 'bad-sha');
+  await assert.rejects(
+    () => downloadAndVerifyDesktopDmg({
+      dmg: checkRes.dmg,
+      destDir: badShaDir,
+      fetchImpl: async url => {
+        if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-2.1.0-arm64.dmg\n` };
+        return { ok: true, status: 200, url, body: (async function* () { yield Buffer.from('tampered-bytes'); })() };
+      },
+    }),
+    error => error.code === 'DMG_SHA_MISMATCH',
+  );
+  assert.equal(existsSync(path.join(badShaDir, 'NoMoTo-2.1.0-arm64.dmg')), false);
+
+  // 3) 超过体积上限 -> 流式中断并清理
+  const bigDir = path.join(dir, 'oversize');
+  await assert.rejects(
+    () => downloadAndVerifyDesktopDmg({
+      dmg: checkRes.dmg,
+      destDir: bigDir,
+      maxBytes: 10,
+      fetchImpl: async url => {
+        if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-2.1.0-arm64.dmg\n` };
+        return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT; })() };
+      },
+    }),
+    error => error.code === 'DMG_TOO_LARGE',
+  );
+  assert.equal(existsSync(path.join(bigDir, 'NoMoTo-2.1.0-arm64.dmg')), false);
+
+  // 4) 非白名单伪造后缀域名 -> 直接拒绝（DMG_BAD_URL）
+  await assert.rejects(
+    () => downloadAndVerifyDesktopDmg({
+      dmg: {
+        name: 'NoMoTo-2.1.0-arm64.dmg',
+        url: 'https://nomoto.socialmore.net.evil.com/NoMoTo-2.1.0-arm64.dmg',
+        sha256Url: 'https://nomoto.socialmore.net.evil.com/NoMoTo-2.1.0-arm64.dmg.sha256',
+      },
+      destDir: path.join(dir, 'bad-url'),
+      fetchImpl: async () => { throw new Error('不应发起网络请求'); },
+    }),
+    error => error.code === 'DMG_BAD_URL',
+  );
+
+  // 5) 302 重定向到非白名单域名 -> 跟随前即拒绝（绝不向恶意重定向主机发请求）
+  const redirectSeen = [];
+  await assert.rejects(
+    () => downloadAndVerifyDesktopDmg({
+      dmg: {
+        name: 'NoMoTo-2.1.0-arm64.dmg',
+        url: 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg',
+        sha256Url: 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg.sha256',
+      },
+      destDir: path.join(dir, 'bad-redirect'),
+      fetchImpl: async url => {
+        redirectSeen.push(url);
+        if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-2.1.0-arm64.dmg\n` };
+        return {
+          ok: false,
+          status: 302,
+          url,
+          headers: new Map([['location', 'https://objects.githubusercontent.com.evil.com/NoMoTo-2.1.0-arm64.dmg']]),
+        };
+      },
+    }),
+    error => error.code === 'DMG_BAD_URL',
+  );
+  assert.equal(redirectSeen.some(u => u.includes('evil.com')), false);
+});
+
+test('桌面应用菜单、菜单栏与 Preload/Shell IPC 闭环：支持「检查桌面端更新…」且拒绝控制台视图越权调用', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const ipcHandlers = new Map();
+  let appMenuTemplate = null;
+  let trayMenuTemplate = null;
+  const shellSender = { id: 'shell-wc', send() {} };
+  const tabSender = { id: 'tab-wc', send() {} };
+
+  const electron = {
+    app: {
+      on() {},
+      quit() {},
+      getPath: () => dir,
+      dock: { setIcon() {} },
+    },
+    ipcMain: {
+      handle(channel, fn) { ipcHandlers.set(channel, fn); },
+    },
+    Menu: {
+      buildFromTemplate: tpl => tpl,
+      setApplicationMenu: tpl => { appMenuTemplate = tpl; },
+    },
+    BrowserWindow: class {
+      constructor() {
+        this.webContents = { ...shellSender, setWindowOpenHandler() {}, on() {} };
+        shellSender.ref = this.webContents;
+      }
+      on() {}
+      loadFile() {}
+      show() {}
+      focus() {}
+      isDestroyed() { return false; }
+      isVisible() { return true; }
+      isFocused() { return true; }
+      isMinimized() { return false; }
+      getContentBounds() { return { width: 1360, height: 860 }; }
+      contentView = { addChildView() {}, removeChildView() {} };
+    },
+    Tray: class {
+      on() {}
+      setTitle() {}
+      setToolTip() {}
+      setContextMenu(tpl) { trayMenuTemplate = tpl; }
+    },
+    nativeImage: { createFromPath: () => ({ isEmpty: () => false, resize() { return this; }, setTemplateImage() {} }) },
+    shell: { showItemInFolder() {}, openExternal() {} },
+  };
+
+  const bindingStore = createBindingStore({
+    dir,
+    safeStorage: createFakeSafeStorage(),
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  });
+
+  const app = createDesktopApp({
+    bindingStore,
+    electron,
+    pollIntervalMs: 0,
+    authenticate: async () => true,
+    fetchImpl: async url => {
+      if (url === DESKTOP_OSS_CATALOG_URL) return { ok: true, status: 200, json: async () => sampleDesktopCatalog() };
+      if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-2.1.0-arm64.dmg\n` };
+      return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT; })() };
+    },
+  });
+  await app.start();
+  await app.unlock();
+
+  // 顶部应用菜单与菜单栏托盘菜单均包含「检查桌面端更新…」
+  const flatAppLabels = (appMenuTemplate || []).flatMap(item => [item.label, ...(item.submenu || []).map(sub => sub.label)]);
+  assert.ok(flatAppLabels.includes('检查桌面端更新…'), '顶部应用菜单必须包含「检查桌面端更新…」');
+  assert.ok((trayMenuTemplate || []).some(item => item.label === '检查桌面端更新…'), '菜单栏托盘菜单必须包含「检查桌面端更新…」');
+
+  // Preload + Shell 控制器仅对 shell 暴露桌面更新接口，控制台视图不可越权调用
+  assert.equal(createPreloadApi({ ipcRenderer: { invoke() {} }, isShell: false }).nomotoShell, undefined);
+  const shellPreload = createPreloadApi({
+    ipcRenderer: {
+      invoke: (ch, payload) => ipcHandlers.get(ch)({ sender: app.mainWindow.webContents }, payload),
+      on() {},
+    },
+    isShell: true,
+  });
+  const shellCtrl = createShellController({ api: shellPreload.nomotoShell });
+  const checked = await shellCtrl.checkDesktopUpdate();
+  assert.equal(checked.status, 'update-available');
+  assert.equal(checked.tag, 'desktop-v2.1.0');
+  assert.equal(app.getStateSnapshot().desktopUpdate.tag, 'desktop-v2.1.0');
+
+  const downloaded = await shellCtrl.downloadDesktopUpdate();
+  assert.equal(downloaded.ok, true);
+  assert.equal(existsSync(downloaded.dmgPath), true);
+
+  // 非 shell sender 越权调用必须被拒绝
+  assert.throws(
+    () => ipcHandlers.get('desktop:check-update')({ sender: tabSender }),
+    /仅桌面壳主窗口允许调用/,
+  );
+});

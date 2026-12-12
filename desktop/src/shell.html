@@ -126,6 +126,24 @@
         </div>
       </div>
 
+      <div id="desktop-update-panel" class="box-inner" aria-label="桌面客户端软件更新">
+        <div class="p-title-line">
+          <h2>桌面客户端软件更新</h2>
+          <span id="desktop-update-badge" class="badge muted">未检查</span>
+        </div>
+        <p id="desktop-update-sub" class="subtle">独立于标签页所连控制台版本：由 Electron 主进程对自有双源（国内默认 nomoto.socialmore.net，备用 github.com/halfmoon82/nomoto，tag desktop-v*）执行 ≤1.5s 探活、流式下载与 .dmg.sha256 校验。</p>
+        <p id="desktop-update-source" class="p-sub" hidden></p>
+        <p id="desktop-update-notes" class="p-sub" hidden></p>
+        <div class="bind-actions">
+          <button id="btn-desktop-check-update" class="btn-sm primary" type="button">检查桌面端更新</button>
+          <button id="btn-desktop-download-dmg" class="btn-sm primary" type="button" hidden>下载并校验 DMG</button>
+          <button id="btn-desktop-switch-source" class="btn-sm" type="button" hidden>重试 OSS 源</button>
+          <button id="btn-desktop-reveal-dmg" class="btn-sm" type="button" hidden>在访达中显示 DMG</button>
+        </div>
+        <div id="desktop-update-status" class="status-line" role="status"></div>
+        <div class="hint-foot">提示：下载校验通过后挂载 DMG 拖入「应用程序」覆盖即可，已绑定的多台控制台钥匙串令牌自动保留。</div>
+      </div>
+
       <footer class="menubar-bar">
         <div class="menubar-meta">
           <img id="tray-preview-logo" class="tray-icon" alt="NoMoTo 菜单栏图标">

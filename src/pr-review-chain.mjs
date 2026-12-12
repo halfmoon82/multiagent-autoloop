@@ -18,11 +18,41 @@ import { fileURLToPath } from 'node:url';
 export const REVIEW_RULE = 'PR独立审阅';
 export const REWORK_RULE = 'PR返工';
 export const MAX_REVIEW_ROUNDS = 3;
+export const CANONICAL_NOMOTO_REPO = 'halfmoon82/nomoto';
+export const LEGACY_NOMOTO_REPO = 'halfmoon82/multiagent-autoloop';
+export const NOMOTO_REPO_ALIASES = Object.freeze([CANONICAL_NOMOTO_REPO, LEGACY_NOMOTO_REPO]);
 
 const sha = text => createHash('sha256').update(String(text)).digest('hex').slice(0, 12);
 const clip = (text, max) => { const value = String(text ?? ''); return value.length > max ? `${value.slice(0, max - 1)}…` : value; };
 const REPO_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 const BRANCH_RE = /^[A-Za-z0-9._\/-]+$/;
+
+/** 判断是否为 NoMoTo 仓库新旧名称之一（大小写不敏感）。 */
+export function isNomotoRepoAlias(repo) {
+  const lowered = String(repo ?? '').trim().toLowerCase();
+  return lowered === CANONICAL_NOMOTO_REPO || lowered === LEGACY_NOMOTO_REPO;
+}
+
+/** 仓库名标准化：新旧 NoMoTo 仓库大小写不敏感统一归一为 halfmoon82/nomoto；其他合法 owner/name 原样保留，非法返回 null。 */
+export function canonicalizeRepo(repo) {
+  const trimmed = String(repo ?? '').trim();
+  if (!REPO_RE.test(trimmed)) return null;
+  return isNomotoRepoAlias(trimmed) ? CANONICAL_NOMOTO_REPO : trimmed;
+}
+
+/** 大小写不敏感且兼容 NoMoTo 新旧仓库名的双向等价比较。 */
+export function sameRepo(a, b) {
+  const left = canonicalizeRepo(a);
+  const right = canonicalizeRepo(b);
+  return Boolean(left && right && left.toLowerCase() === right.toLowerCase());
+}
+
+/** 返回仓库所有等价别名（标准名优先），用于状态键与线上更名前后 gh 查询兜底。 */
+export function repoAliasesFor(repo) {
+  const canonical = canonicalizeRepo(repo);
+  if (!canonical) return [];
+  return isNomotoRepoAlias(canonical) ? [...NOMOTO_REPO_ALIASES] : [canonical];
+}
 
 /** 把一条 shell 命令拆成顶层语句（按 && ; || 和换行；引号内的分隔符不拆）。 */
 export function splitStatements(command) {
@@ -85,14 +115,15 @@ export function parsePrCreate(command) {
     const base = flagValue(rest, '--base', '-B');
     if (head && !BRANCH_RE.test(head)) return null;
     if (repo && !REPO_RE.test(repo)) return null;
-    return { head: head || null, repo: repo || null, base: base || null };
+    return { head: head || null, repo: repo ? canonicalizeRepo(repo) : null, base: base || null };
   }
   return null;
 }
 
-/** 审阅请求事件 ID：同一 PR 同一提交只投一次（Hub 对重复 id 幂等去重）。 */
+/** 审阅请求事件 ID：同一 PR 同一提交只投一次（Hub 对重复 id 幂等去重；新旧等价仓库名产出同一 ID）。 */
 export function reviewRequestId({ repo, pr, head }) {
-  return `console:pr-review:${String(repo).replace(/[^A-Za-z0-9._-]/g, '_')}:${pr}:${sha(head || '')}`;
+  const normalized = canonicalizeRepo(repo) || String(repo ?? '');
+  return `console:pr-review:${normalized.replace(/[^A-Za-z0-9._-]/g, '_')}:${pr}:${sha(head || '')}`;
 }
 
 /**
@@ -101,13 +132,14 @@ export function reviewRequestId({ repo, pr, head }) {
  */
 export function buildReviewRequest({ repo, pr, branch, headSha = '', session = null, project = null, round = 1, type = 'chain.pr.review', subject = null } = {}) {
   if (!Number.isSafeInteger(Number(pr)) || Number(pr) <= 0) throw new Error('缺少有效的 PR 号');
-  if (!REPO_RE.test(String(repo ?? ''))) throw new Error('缺少有效的仓库 owner/name');
+  const canonical = canonicalizeRepo(repo);
+  if (!canonical) throw new Error('缺少有效的仓库 owner/name');
   return {
-    id: reviewRequestId({ repo, pr: Number(pr), head: headSha }),
+    id: reviewRequestId({ repo: canonical, pr: Number(pr), head: headSha }),
     type,
     subject: subject || `pr-${Number(pr)}`,
     summary: clip(`PR #${Number(pr)} 独立审阅（作者会话自动登记，第 ${round} 轮）`, 80),
-    detail: JSON.stringify({ pr: Number(pr), branch: branch ?? null, repo, headSha: headSha || null, authorSession: session, project, round }),
+    detail: JSON.stringify({ pr: Number(pr), branch: branch ?? null, repo: canonical, headSha: headSha || null, authorSession: session, project, round }),
   };
 }
 
@@ -205,9 +237,9 @@ export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
   const review = {
     name: `PR独立审阅·${name}`, when: { source, types: [prChainEventType(project, 'review')] }, to: reviewTo, cwd: project, resume: false,
     prompt: [
-      `你是独立 reviewer（非作者视角）。事件 subject=pr-<编号>，detail 含 pr/branch/repo（owner/name）。先确认 detail.repo 与本目录 git remote origin 是同一仓库，不一致输出第一行「BLOCKED: 仓库不符」后结束。`,
+      `你是独立 reviewer（非作者视角）。事件 subject=pr-<编号>，detail 含 pr/branch/repo（owner/name）。先确认 detail.repo 与本目录 git remote origin 是同一仓库（halfmoon82/multiagent-autoloop 与 halfmoon82/nomoto 大小写不敏感视为同一仓库），不一致输出第一行「BLOCKED: 仓库不符」后结束。`,
       `1. 占位：${claim('claim')}。退出码 3 表示他人在审，输出第一行「SKIPPED: 他人占位」后结束；退出码 1 按工具故障处理，不得绕过占位合并。`,
-      `2. 审阅：gh pr view <n> --repo <detail.repo> 与 gh pr diff；git fetch origin && git worktree add .worktrees/review-tmp-<n> -b review/tmp-<n> origin/main，合并 origin/<分支> 后亲自复跑测试。测试命令以本项目 AGENTS.md / CLAUDE.md 写明的为准（其次 package.json scripts、Makefile、pytest 配置）；找不到可信的测试命令时不合并，输出第一行「BLOCKED: 测试命令不明」。`,
+      `2. 审阅：gh pr view <n> --repo <detail.repo>（若线上尚未完成更名切换报 Could not resolve to a Repository，则按本目录默认远端 halfmoon82/multiagent-autoloop 查询）与 gh pr diff；git fetch origin && git worktree add .worktrees/review-tmp-<n> -b review/tmp-<n> origin/main，合并 origin/<分支> 后亲自复跑测试。测试命令以本项目 AGENTS.md / CLAUDE.md 写明的为准（其次 package.json scripts、Makefile、pytest 配置）；找不到可信的测试命令时不合并，输出第一行「BLOCKED: 测试命令不明」。`,
       `3. 分级：拦截三条件同时满足才算 P0–P2：①会真实发生（worker、作者 Agent 按合作方）；②是本 PR 引入或让其变得可触发的；③后果够级（P0 丢钱/丢数据/泄露隐私或凭据，P1 主流程坏或结果错，P2 常见场景回归）。改到外部不可信输入、多租户、资金、隐私/凭据路径时按对抗场景审，只防外部一方。必然变红的测试按 P1 拦。其余一律 P3，写进「已知后续」，不拦合并。`,
       `4. 设计稿门：PR 描述含「【设计稿未写死】」「假设」「待主人确认」等字样，或 diff 改了界面却没有主人确认过的设计稿记录 → 不合并，输出第一行「VERDICT: APPROVE-PENDING-CONFIRM」或「NEED-DESIGN-CONFIRM」并列出待确认项。`,
       `5. 合并：P0–P2 清零、gh 报 mergeable 且无冲突、验证全绿，视为已获合并授权（2026-11-30 主人定，2026-12-06 扩展到控制台全部项目），执行 ${claim('merge')} --head <审过的完整提交>。不加 --delete-branch，不删远端分支；不得直接 gh pr merge 或 git push main。退出码 3（审后有新提交/CI 未绿）不合并，如实说明。成功后 git worktree remove .worktrees/review-tmp-<n> --force && git branch -D review/tmp-<n>，输出第一行「MERGED: #<n>」，其后附审阅要点与验证命令结果。`,
@@ -225,7 +257,7 @@ export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
   return [review, rework];
 }
 
-/** git remote URL → owner/name（只认 GitHub）；认不出返回 null。 */
+/** git remote URL → owner/name（只认 GitHub，保留原字面量供 URL 精确比对；跨名等价判别用 sameRepo / canonicalizeRepo）；认不出返回 null。 */
 export function repoFromRemote(url) {
   const m = /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(String(url ?? '').trim());
   return m && REPO_RE.test(m[1]) ? m[1] : null;

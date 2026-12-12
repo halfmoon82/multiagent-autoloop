@@ -45,7 +45,7 @@ import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import { createPushDispatcher } from './push-dispatch.mjs';
 import { createNotificationLog } from './notification-log.mjs';
-import { checkForUpdate, readConsoleVersion } from './update-check.mjs';
+import { checkDualSourceUpdate, checkMobileAppUpdate, readConsoleVersion } from './update-check.mjs';
 import { checkHubUpdate } from './hub-update-check.mjs';
 import { handleMobileWrite, redeemPreviewTicket, sendPreviewHtml } from './mobile-write.mjs';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
@@ -1053,7 +1053,18 @@ async function handleApi(config, req, res, url) {
     // repoPath：本控制台所在仓库根（真实路径），前端「交给会话处理」据此预选项目；不在项目列表里就不预选。
     let repoPath = null;
     try { repoPath = realpathSync(path.join(MODULE_DIR, '..')); } catch { /* 取不到就不预选 */ }
-    return jsonResponse(res, 200, { ...(await checkForUpdate({ kind: 'console', current, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) })), repoPath });
+    const rawSource = url.searchParams.get('source');
+    const source = rawSource === 'oss' || rawSource === 'github' ? rawSource : undefined;
+    return jsonResponse(res, 200, {
+      ...(await checkDualSourceUpdate({
+        kind: 'console',
+        current,
+        source,
+        headers: req.headers,
+        ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
+      })),
+      repoPath,
+    });
   }
   if (req.method === 'GET' && url.pathname === '/api/session-archives') {
     const sessions = await config.schedulingSessions.listArchived();
@@ -1290,6 +1301,20 @@ async function handleApi(config, req, res, url) {
     if (req.method === 'POST' && MOBILE_DESIGN_CHALLENGE.test(url.pathname)) return mobileDesignChallenge(config, req, res, url, device);
     if (req.method === 'POST' && url.pathname === MOBILE_SOURCE_AUDITS) return mobileStartSourceAudit(config, req, res, device);
     if (req.method === 'POST' && MOBILE_SOURCE_AUDIT_DECISION.test(url.pathname)) return mobileDecideSourceAudit(config, req, res, url, device);
+    if (req.method === 'GET' && url.pathname === '/api/mobile/update-check') {
+      const current = String(url.searchParams.get('current') || '');
+      if (!/^\d+\.\d+\.\d+$/.test(current)) return jsonResponse(res, 400, { error: '缺少或不合法的 App 版本号（需为 x.y.z）' });
+      const rawSource = url.searchParams.get('source');
+      const source = rawSource === 'oss' || rawSource === 'github' ? rawSource : undefined;
+      const sources = String(url.searchParams.get('sources') || '');
+      return jsonResponse(res, 200, await checkMobileAppUpdate({
+        current,
+        sources,
+        source,
+        headers: req.headers,
+        ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
+      }));
+    }
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
     if (handleMobileWrite(req, res, url, { device, config })) return true;
     // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。

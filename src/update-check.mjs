@@ -1,32 +1,56 @@
-// 检查更新：读 GitHub Releases 列表，按 tag 前缀过滤后与本地版本做 semver 比较。
-// 不使用 releases/latest：控制台（v1.5.0）与 App（app-v1.5.0）共用一个仓库，「latest」只会标记其中一个。
+// 检查更新：支持自有 OSS（https://nomoto.socialmore.net/catalog.json）与 GitHub Releases 双源探活互备，
+// 按 tag 前缀隔离三条产品线并与本地版本做 semver 比较：
 //   控制台：tag = v<semver>，本地版本取根 package.json
-//   App：   tag = app-v<semver>，附件 nomoto-*.apk 与同名 .sha256
-// 网络经注入的 fetch 走，便于测试；只读 GitHub 公开 API，不带任何令牌，不传本机信息。
+//   App：   tag = app-v<semver>，附件 nomoto-*.apk 与同名 .apk.sha256
+//   桌面端：tag = desktop-v<semver>，附件 NoMoTo-*.dmg 与同名 .dmg.sha256
+// 选源与探活在 Node 进程内完成（前端 CSP 保持 connect-src 'self'/'none' 不放宽），不带任何令牌、不调第三方定位接口。
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const RELEASE_REPO = 'halfmoon82/multiagent-autoloop';
+export const RELEASE_REPO = 'halfmoon82/nomoto';
+export const LEGACY_RELEASE_REPO = 'halfmoon82/multiagent-autoloop';
 export const RELEASES_API = `https://api.github.com/repos/${RELEASE_REPO}/releases?per_page=50`;
-export const TAG_PREFIX = Object.freeze({ console: 'v', app: 'app-v' });
+export const LEGACY_RELEASES_API = `https://api.github.com/repos/${LEGACY_RELEASE_REPO}/releases?per_page=50`;
+export const OSS_ORIGIN = 'https://nomoto.socialmore.net';
+export const OSS_CATALOG_URL = `${OSS_ORIGIN}/catalog.json`;
+export const OSS_DOWNLOAD_URL = `${OSS_ORIGIN}/#download`;
+export const PROBE_TIMEOUT_MS = 1500;
+export const TAG_PREFIX = Object.freeze({ console: 'v', app: 'app-v', desktop: 'desktop-v' });
+
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
+const HEX64 = /^[0-9a-fA-F]{64}$/;
 const MAX_NOTES = 600;
 const TIMEOUT_MS = 10000;
+const ALLOWED_REDIRECT_HOSTS = new Set(['objects.githubusercontent.com', 'release-assets.githubusercontent.com']);
+
+/** 精确主机名白名单校验：仅允许 HTTPS 的 nomoto.socialmore.net 与 github.com，严禁前缀/后缀伪造域名、凭据、非标端口与路径穿越。 */
+export function isAllowedUpdateUrl(rawUrl, { allowOss = true, allowGithub = true, allowRedirectHosts = false } = {}) {
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= 600) return false;
+  if (rawUrl.includes('..') || rawUrl.includes('\\')) return false;
+  let parsed;
+  try { parsed = new URL(rawUrl); } catch { return false; }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false;
+  if (!parsed.pathname || !parsed.pathname.startsWith('/') || parsed.pathname.includes('//')) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (allowOss && host === 'nomoto.socialmore.net') return true;
+  if (allowGithub && host === 'github.com') return true;
+  if (allowRedirectHosts && ALLOWED_REDIRECT_HOSTS.has(host)) return true;
+  return false;
+}
 
 /** 取 tag 里的 semver；前缀不符或不是严格 x.y.z（含预发布后缀）返回 null。 */
 export function parseTag(tag, kind) {
   const prefix = TAG_PREFIX[kind];
   if (!prefix || typeof tag !== 'string' || !tag.startsWith(prefix)) return null;
   const version = tag.slice(prefix.length);
-  // 控制台的 v 前缀是 app-v 的前缀之一：app-v1.5.0 不能被当成控制台 tag（它以 app- 开头，天然不以 v 开头），这里再显式挡一次。
   return SEMVER.test(version) ? version : null;
 }
 
 export function compareVersions(a, b) {
   const left = SEMVER.exec(a); const right = SEMVER.exec(b);
   if (!left || !right) throw new TypeError(`版本号不是 x.y.z：${a} / ${b}`);
-  for (let i = 1; i <= 3; i++) {
+  for (let i = 1; i <= 3; i += 1) {
     const diff = Number(left[i]) - Number(right[i]);
     if (diff) return diff > 0 ? 1 : -1;
   }
@@ -35,19 +59,156 @@ export function compareVersions(a, b) {
 
 const trimNotes = body => String(body || '').trim().split('\n').slice(0, 6).join('\n').slice(0, MAX_NOTES);
 
-function pickApk(release, version) {
-  const assets = Array.isArray(release.assets) ? release.assets : [];
-  const apk = assets.find(item => /^nomoto-.*\.apk$/.test(String(item?.name || '')) && /^https:\/\//.test(String(item?.browser_download_url || '')));
-  if (!apk) return null;
-  const sha = assets.find(item => item?.name === `${apk.name}.sha256` && /^https:\/\//.test(String(item?.browser_download_url || '')));
-  return { name: apk.name, url: apk.browser_download_url, size: Number(apk.size) || null, sha256Url: sha?.browser_download_url || null, version };
+function resolveUrlCandidate(raw, baseOrigin) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const text = raw.trim();
+  if (text.startsWith('https://')) return isAllowedUpdateUrl(text) ? text : null;
+  if (!text.startsWith('http://') && !text.includes('..')) {
+    const joined = `${baseOrigin.replace(/\/+$/, '')}/${text.replace(/^\/+/, '')}`;
+    return isAllowedUpdateUrl(joined) ? joined : null;
+  }
+  return null;
 }
+
+/** 将自有 OSS catalog.json 归一为 evaluateReleases 可消费的 release 数组；非合法对象清单返回 null（触发回退）。 */
+export function normalizeCatalogReleases(payload, ossOrigin = OSS_ORIGIN) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  let rawList = null;
+  const collection = payload.releases ?? payload.versions ?? payload.tags ?? payload.items;
+  if (Array.isArray(collection)) {
+    rawList = collection;
+  } else if (collection && typeof collection === 'object') {
+    rawList = Object.entries(collection).map(([tagKey, item]) => (item && typeof item === 'object' ? { tag: tagKey, ...item } : null));
+  } else if ((payload.latest && typeof payload.latest === 'object') || (payload.channels && typeof payload.channels === 'object') || (payload.products && typeof payload.products === 'object') || (payload.lines && typeof payload.lines === 'object')) {
+    rawList = Object.values(payload.latest || payload.channels || payload.products || payload.lines);
+  }
+  if (!Array.isArray(rawList)) return null;
+
+  const out = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const tag = String(entry.tag_name || entry.tag || '').trim();
+    if (!/^(?:app-|desktop-)?v\d+\.\d+\.\d+$/.test(tag)) continue;
+    const rawAssetSource = entry.assets ?? entry.files;
+    const rawAssets = Array.isArray(rawAssetSource)
+      ? rawAssetSource
+      : (rawAssetSource && typeof rawAssetSource === 'object'
+          ? Object.entries(rawAssetSource).map(([nameKey, val]) => (val && typeof val === 'object' ? { name: nameKey, ...val } : null))
+          : []);
+    const shaAssetNames = new Set(rawAssets.map(a => String(a?.name || '')).filter(n => n.endsWith('.sha256')));
+    const assets = [];
+    for (const item of rawAssets) {
+      if (!item || typeof item !== 'object') continue;
+      const name = String(item.name || '').trim();
+      if (!name || name.includes('/') || name.includes('..')) continue;
+      const directUrl = resolveUrlCandidate(item.browser_download_url || item.url, ossOrigin);
+      const ossUrl = resolveUrlCandidate(item.ossUrl || item.oss_url || item.path, ossOrigin)
+        || (directUrl && new URL(directUrl).hostname.toLowerCase() === 'nomoto.socialmore.net' ? directUrl : null)
+        || resolveUrlCandidate(`releases/${tag}/${name}`, ossOrigin);
+      const githubUrl = resolveUrlCandidate(item.githubUrl || item.github_url, ossOrigin)
+        || (directUrl && new URL(directUrl).hostname.toLowerCase() === 'github.com' ? directUrl : null)
+        || `https://github.com/${RELEASE_REPO}/releases/download/${tag}/${name}`;
+      const hasSha = HEX64.test(String(item.sha256 || '').trim())
+        || shaAssetNames.has(`${name}.sha256`)
+        || Boolean(item.sha256Url || item.ossSha256Url || item.githubSha256Url);
+      const ossSha256Url = hasSha
+        ? (resolveUrlCandidate(item.ossSha256Url || item.sha256Url, ossOrigin) || resolveUrlCandidate(`releases/${tag}/${name}.sha256`, ossOrigin))
+        : null;
+      const githubSha256Url = hasSha
+        ? (resolveUrlCandidate(item.githubSha256Url, ossOrigin) || `https://github.com/${RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
+        : null;
+      assets.push({
+        name,
+        size: Number(item.size) || null,
+        browser_download_url: ossUrl || githubUrl,
+        ossUrl,
+        ossSha256Url,
+        githubUrl: isAllowedUpdateUrl(githubUrl, { allowOss: false, allowGithub: true }) ? githubUrl : null,
+        githubSha256Url: isAllowedUpdateUrl(githubSha256Url, { allowOss: false, allowGithub: true }) ? githubSha256Url : null,
+      });
+      if (hasSha && !shaAssetNames.has(`${name}.sha256`) && !name.endsWith('.sha256')) {
+        assets.push({
+          name: `${name}.sha256`,
+          size: null,
+          browser_download_url: ossSha256Url || githubSha256Url,
+          ossUrl: ossSha256Url,
+          githubUrl: githubSha256Url,
+        });
+      }
+    }
+    const rawBody = entry.notes ?? entry.body ?? entry.releaseNotes ?? entry.changelog ?? '';
+    const bodyText = typeof rawBody === 'string'
+      ? rawBody
+      : (rawBody && typeof rawBody === 'object'
+          ? [
+              ...(Array.isArray(rawBody.added) && rawBody.added.length ? [`新增：${rawBody.added.join('；')}`] : []),
+              ...(Array.isArray(rawBody.fixed) && rawBody.fixed.length ? [`修复：${rawBody.fixed.join('；')}`] : []),
+            ].join('\n')
+          : '');
+    const htmlUrl = String(entry.releaseUrl || entry.html_url || entry.githubReleaseUrl || '').trim();
+    out.push({
+      tag_name: tag,
+      html_url: isAllowedUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${RELEASE_REPO}/releases/tag/${tag}`,
+      body: bodyText,
+      draft: Boolean(entry.draft),
+      prerelease: Boolean(entry.prerelease),
+      assets,
+      _fromCatalog: true,
+    });
+  }
+  return out;
+}
+
+function pickBinaryAsset(release, version, namePattern, preferredSource = 'github') {
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const pkg = assets.find(item => namePattern.test(String(item?.name || '')) && isAllowedUpdateUrl(String(item?.browser_download_url || '')));
+  if (!pkg) return null;
+  const sha = assets.find(item => item?.name === `${pkg.name}.sha256` && isAllowedUpdateUrl(String(item?.browser_download_url || '')));
+  const ossUrl = isAllowedUpdateUrl(pkg.ossUrl, { allowOss: true, allowGithub: false }) ? pkg.ossUrl : null;
+  const ossSha256Url = isAllowedUpdateUrl(pkg.ossSha256Url || sha?.ossUrl, { allowOss: true, allowGithub: false }) ? (pkg.ossSha256Url || sha?.ossUrl) : null;
+  const githubUrl = isAllowedUpdateUrl(pkg.githubUrl, { allowOss: false, allowGithub: true })
+    ? pkg.githubUrl
+    : (isAllowedUpdateUrl(pkg.browser_download_url, { allowOss: false, allowGithub: true }) ? pkg.browser_download_url : null);
+  const githubSha256Url = isAllowedUpdateUrl(pkg.githubSha256Url || sha?.githubUrl, { allowOss: false, allowGithub: true })
+    ? (pkg.githubSha256Url || sha?.githubUrl)
+    : (isAllowedUpdateUrl(sha?.browser_download_url, { allowOss: false, allowGithub: true }) ? sha.browser_download_url : null);
+
+  const useOss = preferredSource === 'oss' && Boolean(ossUrl);
+  const url = useOss ? ossUrl : (githubUrl || pkg.browser_download_url);
+  const sha256Url = useOss ? ossSha256Url : (githubSha256Url ?? sha?.browser_download_url ?? null);
+
+  const base = { name: pkg.name, url, size: Number(pkg.size) || null, sha256Url, version };
+  if (release._fromCatalog && (ossUrl || githubUrl)) {
+    const candidates = [];
+    const order = preferredSource === 'oss' ? ['oss', 'github'] : ['github', 'oss'];
+    for (const src of order) {
+      if (src === 'oss' && ossUrl && ossSha256Url) candidates.push({ source: 'oss', url: ossUrl, sha256Url: ossSha256Url });
+      if (src === 'github' && githubUrl && githubSha256Url) candidates.push({ source: 'github', url: githubUrl, sha256Url: githubSha256Url });
+    }
+    return {
+      ...base,
+      source: useOss ? 'oss' : 'github',
+      ossUrl,
+      ossSha256Url,
+      githubUrl,
+      githubSha256Url,
+      ...(candidates.length > 1 ? { sources: candidates } : {}),
+    };
+  }
+  return base;
+}
+
+const pickApk = (release, version, preferredSource = 'github') =>
+  pickBinaryAsset(release, version, /^nomoto-[A-Za-z0-9._-]{1,80}\.apk$/, preferredSource);
+
+const pickDmg = (release, version, preferredSource = 'github') =>
+  pickBinaryAsset(release, version, /^(?:NoMoTo|nomoto)-[A-Za-z0-9._-]{1,80}\.dmg$/, preferredSource);
 
 /**
  * 纯函数：从 releases 列表里挑出该类型的最新正式版并与当前版本比较。
  * 跳过草稿与预发布；同类型取 semver 最大者（不按发布时间，避免补发旧版本号时误判）。
  */
-export function evaluateReleases({ releases, kind, current }) {
+export function evaluateReleases({ releases, kind, current, preferredSource = 'github' }) {
   if (!TAG_PREFIX[kind]) throw new TypeError(`未知更新类型：${kind}`);
   if (!SEMVER.test(String(current))) throw new TypeError(`当前版本不是 x.y.z：${current}`);
   let best = null;
@@ -59,32 +220,216 @@ export function evaluateReleases({ releases, kind, current }) {
   }
   if (!best) return { status: 'no-release', current, kind };
   const behind = compareVersions(best.version, current) > 0;
+  const htmlUrl = String(best.release.html_url || '');
   const result = {
     status: behind ? 'update-available' : 'up-to-date',
     kind, current, latest: best.version, tag: best.release.tag_name,
-    releaseUrl: /^https:\/\/github\.com\//.test(String(best.release.html_url || '')) ? best.release.html_url : `https://github.com/${RELEASE_REPO}/releases/tag/${best.release.tag_name}`,
+    releaseUrl: isAllowedUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${RELEASE_REPO}/releases/tag/${best.release.tag_name}`,
     notes: trimNotes(best.release.body),
   };
-  if (behind && kind === 'app') result.apk = pickApk(best.release, best.version);
+  if (behind && kind === 'app') result.apk = pickApk(best.release, best.version, preferredSource);
+  if (behind && kind === 'desktop') result.dmg = pickDmg(best.release, best.version, preferredSource);
+  if (behind && kind === 'console' && best.release._fromCatalog) {
+    const tar = (best.release.assets || []).find(a => /\.(?:tar\.gz|tgz)$/.test(String(a?.name || '')));
+    const sums = (best.release.assets || []).find(a => /SHA256SUMS|\.sha256$/i.test(String(a?.name || '')));
+    if (tar?.ossUrl || tar?.githubUrl) result.tarballUrl = preferredSource === 'oss' ? (tar.ossUrl || tar.githubUrl) : (tar.githubUrl || tar.ossUrl);
+    if (sums?.ossUrl || sums?.githubUrl) result.sha256Url = preferredSource === 'oss' ? (sums.ossUrl || sums.githubUrl) : (sums.githubUrl || sums.ossUrl);
+  }
   return result;
 }
 
-export async function checkForUpdate({ kind, current, fetchImpl = globalThis.fetch, signal } = {}) {
-  const timeout = AbortSignal.timeout(TIMEOUT_MS);
+async function fetchGithubReleases({ fetchImpl = globalThis.fetch, signal, timeoutMs = TIMEOUT_MS } = {}) {
+  const apis = [RELEASES_API, LEGACY_RELEASES_API];
+  for (let i = 0; i < apis.length; i += 1) {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    let response;
+    try {
+      response = await fetchImpl(apis[i], {
+        headers: { accept: 'application/vnd.github+json', 'user-agent': 'nomoto-update-check' },
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+    } catch {
+      return { ok: false, error: 'network', message: '无法连接 GitHub，请检查网络后重试。本地版本不受影响。' };
+    }
+    if (!response.ok) {
+      if (response.status === 404 && i + 1 < apis.length) continue;
+      const limited = response.status === 403 || response.status === 429;
+      return {
+        ok: false,
+        error: limited ? 'rate-limited' : 'http',
+        message: limited ? 'GitHub 请求过于频繁，请稍后再试。' : `GitHub 返回 ${response.status}，请稍后重试。`,
+      };
+    }
+    try {
+      const releases = await response.json();
+      if (!Array.isArray(releases)) return { ok: false, error: 'bad-response', message: 'GitHub 返回内容无法解析，请稍后重试。' };
+      return { ok: true, source: 'github', releases };
+    } catch {
+      return { ok: false, error: 'bad-response', message: 'GitHub 返回内容无法解析，请稍后重试。' };
+    }
+  }
+  return { ok: false, error: 'http', message: 'GitHub 返回 404，请稍后重试。' };
+}
+
+async function fetchOssCatalog({ fetchImpl = globalThis.fetch, signal, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+  const timeout = AbortSignal.timeout(timeoutMs);
   let response;
   try {
-    response = await fetchImpl(RELEASES_API, { headers: { accept: 'application/vnd.github+json', 'user-agent': 'nomoto-update-check' }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-  } catch (error) {
-    return { status: 'error', kind, current, error: 'network', message: '无法连接 GitHub，请检查网络后重试。本地版本不受影响。' };
+    response = await fetchImpl(OSS_CATALOG_URL, {
+      headers: { accept: 'application/json', 'user-agent': 'nomoto-update-check' },
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  } catch {
+    return { ok: false, error: 'network', message: '无法连接更新源，请检查网络后重试。本地版本不受影响。' };
   }
   if (!response.ok) {
-    const limited = response.status === 403 || response.status === 429;
-    return { status: 'error', kind, current, error: limited ? 'rate-limited' : 'http', message: limited ? 'GitHub 请求过于频繁，请稍后再试。' : `GitHub 返回 ${response.status}，请稍后重试。` };
+    return { ok: false, error: 'oss-http', message: `自有 OSS 返回 ${response.status}。` };
   }
-  let releases;
-  try { releases = await response.json(); }
-  catch { return { status: 'error', kind, current, error: 'bad-response', message: 'GitHub 返回内容无法解析，请稍后重试。' }; }
-  return evaluateReleases({ releases, kind, current });
+  try {
+    const payload = await response.json();
+    const releases = normalizeCatalogReleases(payload, OSS_ORIGIN);
+    if (!releases) return { ok: false, error: 'oss-bad-catalog', message: '自有 OSS 清单格式无效。' };
+    return { ok: true, source: 'oss', releases };
+  } catch {
+    return { ok: false, error: 'oss-bad-response', message: '自有 OSS 返回内容无法解析。' };
+  }
+}
+
+export function resolvePreferredSource({ source, country, headers } = {}) {
+  if (source === 'oss' || source === 'github') return source;
+  const cfCountry = String(country || headers?.['cf-ipcountry'] || '').trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(cfCountry) && cfCountry !== 'CN' && cfCountry !== 'XX' && cfCountry !== 'T1') {
+    return 'github';
+  }
+  return 'oss';
+}
+
+export async function checkForUpdate({ kind, current, fetchImpl = globalThis.fetch, signal } = {}) {
+  const res = await fetchGithubReleases({ fetchImpl, signal });
+  if (!res.ok) return { status: 'error', kind, current, error: res.error, message: res.message };
+  return evaluateReleases({ releases: res.releases, kind, current, preferredSource: 'github' });
+}
+
+/** 双源 <=1.5s 自有探活与故障互备：国内默认优先 OSS，超时或不可达自动回退 GitHub；显式标记实际命中源。 */
+export async function checkDualSourceUpdate({
+  kind,
+  current,
+  source,
+  country,
+  headers,
+  probeTimeoutMs = PROBE_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+  signal,
+} = {}) {
+  const preferredSource = resolvePreferredSource({ source, country, headers });
+  const order = preferredSource === 'oss' ? ['oss', 'github'] : ['github', 'oss'];
+  let firstFailure = null;
+
+  for (let i = 0; i < order.length; i += 1) {
+    const candidate = order[i];
+    const fetched = candidate === 'oss'
+      ? await fetchOssCatalog({ fetchImpl, signal, timeoutMs: probeTimeoutMs })
+      : await fetchGithubReleases({ fetchImpl, signal, timeoutMs: TIMEOUT_MS });
+    if (fetched.ok) {
+      const evaluated = evaluateReleases({
+        releases: fetched.releases,
+        kind,
+        current,
+        preferredSource: candidate,
+      });
+      return {
+        ...evaluated,
+        source: candidate,
+        sourceUrl: candidate === 'oss' ? OSS_ORIGIN : `https://github.com/${RELEASE_REPO}`,
+        preferredSource,
+        fallbackUsed: i > 0,
+        ...(i > 0 && firstFailure ? { fallbackReason: firstFailure.error } : {}),
+      };
+    }
+    if (!firstFailure) firstFailure = fetched;
+  }
+
+  return {
+    status: 'error',
+    kind,
+    current,
+    source: preferredSource,
+    preferredSource,
+    fallbackUsed: true,
+    error: firstFailure?.error || 'network',
+    message: firstFailure?.message || '无法连接更新源，请检查网络后重试。本地版本不受影响。',
+  };
+}
+
+/**
+ * Android App 服务端检查更新：
+ * - 未带 ?sources=oss,github 的存量 <=2.0.0 旧版 APK：apk.url / sha256Url 强制返回已核验 https://github.com/... 地址（0 UPDATE_BAD_URL），
+ *   国内优先态将 releaseUrl 指向 https://nomoto.socialmore.net/#download 并在 notes 首行提供浏览器高速下载逃生门；
+ * - 带 ?sources=oss,github 的新版 App：返回命中源与双源候选列表，交 Android 原生层做 <=1.5s 探活与互备下载。
+ */
+export async function checkMobileAppUpdate({
+  current,
+  sources = '',
+  source,
+  country,
+  headers,
+  probeTimeoutMs = PROBE_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+  signal,
+} = {}) {
+  const declared = String(sources || '').split(',').map(item => item.trim().toLowerCase()).filter(Boolean);
+  const supportsOss = declared.includes('oss');
+  const checked = await checkDualSourceUpdate({
+    kind: 'app',
+    current,
+    source,
+    country,
+    headers,
+    probeTimeoutMs,
+    fetchImpl,
+    signal,
+  });
+  if (checked.status !== 'update-available') {
+    return { ...checked, legacyCompat: !supportsOss };
+  }
+
+  if (!supportsOss) {
+    const rawApk = checked.apk;
+    let compatApk = null;
+    if (rawApk) {
+      const ghUrl = isAllowedUpdateUrl(rawApk.githubUrl, { allowOss: false, allowGithub: true })
+        ? rawApk.githubUrl
+        : (isAllowedUpdateUrl(rawApk.url, { allowOss: false, allowGithub: true }) ? rawApk.url : null);
+      const ghShaUrl = isAllowedUpdateUrl(rawApk.githubSha256Url, { allowOss: false, allowGithub: true })
+        ? rawApk.githubSha256Url
+        : (isAllowedUpdateUrl(rawApk.sha256Url, { allowOss: false, allowGithub: true }) ? rawApk.sha256Url : null);
+      if (ghUrl) {
+        compatApk = {
+          name: rawApk.name,
+          url: ghUrl,
+          size: rawApk.size ?? null,
+          sha256Url: ghShaUrl,
+          version: rawApk.version,
+        };
+      }
+    }
+    const domesticPreferred = checked.source === 'oss' || checked.preferredSource === 'oss';
+    const escapeTip = '提示：国内网络可点下方「查看 release」直达 nomoto.socialmore.net 高速下载安装包。';
+    return {
+      ...checked,
+      legacyCompat: true,
+      apk: compatApk,
+      releaseUrl: domesticPreferred && checked.source === 'oss' ? OSS_DOWNLOAD_URL : checked.releaseUrl,
+      notes: domesticPreferred && checked.source === 'oss'
+        ? trimNotes([escapeTip, checked.notes].filter(Boolean).join('\n'))
+        : checked.notes,
+    };
+  }
+
+  return {
+    ...checked,
+    legacyCompat: false,
+  };
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));

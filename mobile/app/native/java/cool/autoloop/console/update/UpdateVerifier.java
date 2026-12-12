@@ -4,21 +4,63 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URL;
 import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** 更新包的纯逻辑：URL 与文件名校验、.sha256 解析、文件摘要。不依赖 Android，可在 JVM 单测。 */
+/** 更新包的纯逻辑：URI.getHost 精确主机白名单与文件名校验、.sha256 解析、文件摘要。不依赖 Android，可在 JVM 单测。 */
 public final class UpdateVerifier {
   private static final Pattern HEX64 = Pattern.compile("^[0-9a-fA-F]{64}");
   private static final Pattern APK_NAME = Pattern.compile("^nomoto-[A-Za-z0-9._-]{1,80}\\.apk$");
+  private static final Set<String> ALLOWED_HOSTS = Collections.unmodifiableSet(
+      new HashSet<>(Arrays.asList("nomoto.socialmore.net", "github.com")));
+  private static final Set<String> ALLOWED_REDIRECT_HOSTS = Collections.unmodifiableSet(
+      new HashSet<>(Arrays.asList(
+          "nomoto.socialmore.net",
+          "github.com",
+          "objects.githubusercontent.com",
+          "release-assets.githubusercontent.com")));
 
   private UpdateVerifier() {}
 
-  /** 只允许 https 的 GitHub 下载地址（release 附件重定向到 githubusercontent，由 HttpURLConnection 跟随，起点必须是 github.com）。 */
+  /** 使用 URI.getHost() 精确校验 HTTPS 主机名（仅允许 nomoto.socialmore.net 与 github.com，严禁前缀/后缀伪造域名、凭据与路径穿越）。 */
   public static boolean isAllowedUrl(String url) {
-    return url != null && url.startsWith("https://github.com/") && !url.contains("..") && url.length() < 600;
+    if (url == null || url.isEmpty() || url.length() >= 600 || url.contains("..") || url.contains("\\")) {
+      return false;
+    }
+    try {
+      URI uri = new URI(url);
+      if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+      if (uri.getRawUserInfo() != null || uri.getPort() != -1) return false;
+      String host = uri.getHost();
+      if (host == null || !ALLOWED_HOSTS.contains(host.toLowerCase(Locale.ROOT))) return false;
+      String rawPath = uri.getRawPath();
+      return rawPath != null && rawPath.startsWith("/") && !rawPath.contains("//");
+    } catch (URISyntaxException e) {
+      return false;
+    }
+  }
+
+  /** 重定向落地地址精确主机白名单（仅允许自有 OSS、github.com 及 GitHub 官方 Release 资产域名）。 */
+  public static boolean isAllowedRedirectUrl(URL target) {
+    if (target == null || !"https".equalsIgnoreCase(target.getProtocol())) return false;
+    if (target.getUserInfo() != null) return false;
+    int port = target.getPort();
+    if (port != -1 && port != 443) return false;
+    String host = target.getHost();
+    String path = target.getPath();
+    return host != null
+        && ALLOWED_REDIRECT_HOSTS.contains(host.toLowerCase(Locale.ROOT))
+        && path != null
+        && !path.contains("..");
   }
 
   /** 文件名只取校验过的 nomoto-*.apk，杜绝路径穿越。 */

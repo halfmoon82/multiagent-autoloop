@@ -10,7 +10,7 @@
   },
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/desktop-tabs-binding.test.mjs test/dmg-build.test.mjs"
+    "test": "node --test test/desktop-tabs-binding.test.mjs test/dmg-build.test.mjs test/desktop-update-check.test.mjs"
   },
   "devDependencies": {
     "electron": "^35.0.0"
