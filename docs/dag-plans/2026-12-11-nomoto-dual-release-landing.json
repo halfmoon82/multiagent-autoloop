@@ -1,6 +1,6 @@
 {
   "plan_id": "2026-12-11-nomoto-dual-release-landing",
-  "title": "NoMoTo 双端流式发布、三端自有双源更新（保留交给会话处理）与十段式 GEO/SEO 公开落地页（R7–R8）",
+  "title": "NoMoTo 双端流式发布、三端自有双源更新（保留交给会话处理）与十段式 GEO/SEO 公开落地页与工程通知卡自愈分流（R7–R8 + #917）",
   "status": "confirmed",
   "confirmed_on": "2026-12-11",
   "decisionRef": "conversation:c48ac214-4fca-4a34-89d1-60fe8e9e420b 主人确认保留网页后端交给会话处理入口、十段式脱敏 GEO/SEO 公开页原型与迭代计划并放行落盘（2026-12-11）",
@@ -89,11 +89,37 @@
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/889"
     },
     {
+      "id": "card-selfheal-and-delegate-project",
+      "title": "只能点「已处理」的工程通知卡不弹给主人、调度决策卡不被误退、退回调度项目解析不再取控制台安装目录（#917）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "2026-12-12 主人追加（调度会话 076ea445 第 16 轮）。实证：Hub 内核「连续 N 次自动处理没跑完 / 不再自动重试」只能点「已处理」的工程通知卡（卡 322 停留 9 小时、卡 332）进了「待我处理」；调度会话写给主人的真实决策卡（卡 327、333）正文含「测试全过」被按 eng:test 判工程卡 10 秒内自动退回调度并结案；退回时卡无 project，resolveProjectFromRunCwd 取源 run cwd（「调度会话执行」规则 cwd 为控制台安装目录），worker cwd 守卫拒绝，3 次失败又生成新通知卡循环。#895 只覆盖派发前核验，未覆盖本路径。",
+        "output": "（1）src/card-delegate.mjs：退回与取消重派的项目解析依次取源 run 触发事件 detail.project、卡片 project、包含该 cwd 的已登记项目根（config.projectRoots / 登记调度项目），拒绝控制台安装/发布目录与任何未登记目录；解析不到则不派发、不生成新卡，只写审计；存量待重派记录在重派时同样重算项目。（2）src/card-routing.mjs / src/card-router.mjs：只能点「已处理」、无代价收益选项的 Hub 失败/停止通知卡（key 形如 run:<id>:failing|stopped）不进入「待我处理」，立即转调度自愈，按 (project, rule/node, rootCauseKey) 合并并设冷却；「穷尽」正则不得把这类通知直接拉给主人，只有调度会话以产品语言带真实选项重新升级（sourceCardId/revision>1）才给主人。（3）调度/设计会话线程（thread:调度会话执行:… 等）发出且带 ≥2 个真实选项的决策卡视为已过滤的主人决策，不得因关键词特征（如 eng:test）自动退回。scripts/card-filter-evaluate.mjs 校验集补入以上 4 张真实卡（脱敏）。",
+        "error_behavior": "项目无法确定时 fail closed：不派发、不生成新卡、不自动结案产品决策卡，只留审计；不改 Hub 内核与真实规则、不部署、不重启控制台。",
+        "acceptance_example": "node --test test/card-delegate-project.test.mjs test/card-routing-selfheal.test.mjs 全绿：卡 322/332 型通知转调度且不进待我处理，卡 327/333 型决策卡留给主人；源 run cwd 为安装目录时取事件 project；无项目不派发不出卡；card-filter-evaluate 校验集 humanGateFalseAuto=0 且 autoRoutedWrong=0；npm test 全绿。",
+        "files": [
+          "src/card-delegate.mjs",
+          "src/card-routing.mjs",
+          "src/card-router.mjs",
+          "scripts/card-filter-evaluate.mjs",
+          "test/card-delegate-project.test.mjs",
+          "test/card-routing-selfheal.test.mjs"
+        ]
+      },
+      "issue": 917,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/917"
+    },
+    {
       "id": "integration-review",
       "title": "DAG 3 只读整合审阅：核验双端发布、CSP 安全策略、三端更新与 GEO/SEO 落地页",
       "depends_on": [
         "oss-mirror-and-geo-landing",
-        "repo-rename-and-tri-update"
+        "repo-rename-and-tri-update",
+        "card-selfheal-and-delegate-project"
       ],
       "integration_after": [],
       "parallel_group": null,
@@ -102,8 +128,8 @@
       "integration_review": true,
       "read_only": true,
       "contract": {
-        "input": "DAG 3 两个业务节点已合入 main，对照 PRD R7–R8、Spec §4 与设计基线。",
-        "output": "只读跨模块复审：核验双端流式镜像同字节校验、SQLite 零明文 IP 全站去重、CSP 未放宽、存量 Android 兼容、网页后台保留交给会话处理、仓库双向等价归一与十段式 GEO/SEO 落地页脱敏完整性；实跑 npm test、npm run test:browser、npm --prefix desktop test 全绿。",
+        "input": "DAG 3 三个业务节点已合入 main，对照 PRD R7–R8、Spec §4 与设计基线。",
+        "output": "只读跨模块复审：核验双端流式镜像同字节校验、SQLite 零明文 IP 全站去重、CSP 未放宽、存量 Android 兼容、网页后台保留交给会话处理、仓库双向等价归一、十段式 GEO/SEO 落地页脱敏完整性，以及工程通知卡不进待我处理、决策卡不误退、退回调度不取控制台安装目录（#917）；实跑 npm test、npm run test:browser、npm --prefix desktop test 全绿。",
         "error_behavior": "发现 P0–P2 问题阻断收口并在原 run 返工；不执行线上仓库改名、生产 DNS/OSS 切换或正式打 tag。",
         "acceptance_example": "三套验收命令全绿，独立整合审阅 P0–P2 为 0。",
         "files": []
@@ -112,7 +138,7 @@
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/890"
     }
   ],
-  "revision": 1,
+  "revision": 2,
   "epic_issue": 877,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/877"
 }

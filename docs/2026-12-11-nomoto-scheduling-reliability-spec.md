@@ -123,6 +123,12 @@
      - **Android App（`app-v<semver>`）**：服务端 `/api/mobile/update-check` 优先读双端同步清单防 `api.github.com` 限流；对未带 `?sources=oss,github` 的存量 `<=2.0.0` 旧版请求，`apk.url` / `apk.sha256Url` 强制返回清单中已核验 `https://github.com/...` 地址（`UPDATE_BAD_URL` 为 0），同时在国内优先态将 `releaseUrl` 指向 `https://nomoto.socialmore.net/#download` 并在 `notes` 首行提示可点「查看 release」高速直连下载；对带 `?sources=oss,github` 的新版（`>=2.1.0`），下发双源地址由 Android 原生层做 `≤1.5s` 探活与互备下载，`UpdateVerifier.java` 用 `URI.getHost()` 精确允许 `nomoto.socialmore.net` 与 GitHub 官方 Release 域名，保持 HTTPS + SHA-256 + 同证书签名校验；
      - **macOS 桌面端 DMG（`desktop-v<semver>`）**：在 `desktop/src/shell.html` `#view-bind-multi` 管理页与顶部应用菜单新增「检查桌面端更新…」，由 Electron 主进程（`desktop/src/main.mjs`）读取 `desktop/package.json` 自身版本、执行 `≤1.5s` 双源探活、流式下载 `.dmg` 并校验 `.dmg.sha256`。
 
+### 4.3 工程通知卡自愈分流与退回调度项目解析（节点 `card-selfheal-and-delegate-project` · #917，2026-12-12 主人追加）
+
+- **根因（2026-12-12 实证）**：① Hub 内核「连续 N 次自动处理没跑完 / 不再自动重试」只带「已处理」的工程通知卡路由为 unknown，留在「待我处理」（卡 322 停留 9 小时）；② 调度会话写给主人的决策卡正文含「测试全过」，被关键词特征 eng:test 判工程卡，自动退回并结案（卡 327、333），主人看不到；③ 退回时卡无 project，`resolveProjectFromRunCwd` 取源 run cwd，而「调度会话执行」规则 cwd 是控制台安装目录，worker cwd 守卫拒绝，失败 3 次又生成新通知卡，形成循环。#895 只覆盖派发前工作区核验，没有覆盖这条路径。
+- **修复**：项目解析依次取源 run 触发事件 `detail.project` → 卡片 project → 包含 cwd 的已登记项目根，拒绝安装/发布目录与未登记目录，解析不到 fail closed（不派发、不出卡、只审计）；无代价收益的通知卡不进「待我处理」，立即转调度自愈，按根因合并并设冷却；「穷尽」升级只认调度会话带真实选项的重新升级；调度/设计会话线程中带 ≥2 个真实选项的决策卡不被关键词特征自动退回。
+- **非目标**：不改 Hub 内核与真实规则，不部署、不重启控制台。
+
 ---
 
 ## 5. 非目标、安全边界与验收命令
