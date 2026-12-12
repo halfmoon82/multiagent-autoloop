@@ -16,7 +16,9 @@ test('worker continues beyond 30 minutes until a completed result arrives', asyn
   let now = 0;
   t.mock.method(Date, 'now', () => now);
   let polls = 0;
+  const operations = [];
   const fetchFn = async url => {
+    operations.push(new URL(url).pathname);
     let body;
     if (url.endsWith('/api/worker-sessions')) body = { id: 'worker-1' };
     else if (url.endsWith('/finish')) body = { text: 'completed' };
@@ -29,6 +31,9 @@ test('worker continues beyond 30 minutes until a completed result arrives', asyn
     consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 0, emit: () => {},
   }), 'completed');
   assert.equal(polls, 2);
+  assert.match(operations.at(-2), /^\/api\/worker-sessions\/[^/]+\/finish$/);
+  assert.equal(operations.at(-1), operations.at(-2).replace('/finish', '/cancel'));
+  assert.equal(operations.filter(operation => operation.endsWith('/cancel')).length, 1);
 });
 
 test('后台 worker 启动模型前冻结该轮计费方式', async t => {
