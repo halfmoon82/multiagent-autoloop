@@ -40,7 +40,8 @@ import { addBilling } from '../mobile/src/core/billing.mjs';
 import { attachOfficialCostToNodeRuns, attachOfficialCostToRuns } from './official-cost.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
-import { CardDelegateError, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
+import { CardDelegateError, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, readCardProjectionFromHubDb, resolveDelegateProject, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
+import { detectConsoleOrRuntimeDir } from './dag-wiring.mjs';
 import { getCardRouting, CardFilterError } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import { createPushDispatcher } from './push-dispatch.mjs';
@@ -990,6 +991,126 @@ async function mobileDesignConfirm(config, req, res, url, device) {
 // 安全重启：端口取本次请求实际进入的监听端口；本机会话直接读内存管理器，不绕 HTTP 自查。
 const serviceRestart = consoleRestartManager;
 const publicRestart = publicRestartRecord;
+const CONTROL_PLANE_RULES = new Set(['调度会话执行', '调度动作执行']);
+// shortcut: 进程内缓存 500 张卡的源项目解析结果, 单实例卡片并发远超 500 时扩为按 root 分桶 LRU
+const resolvedCardProjectCache = new Map();
+function cacheResolvedCardProject(key, project) {
+  if (!key || !project) return;
+  if (resolvedCardProjectCache.size >= 500) {
+    const oldest = resolvedCardProjectCache.keys().next().value;
+    if (oldest !== undefined) resolvedCardProjectCache.delete(oldest);
+  }
+  resolvedCardProjectCache.set(key, project);
+}
+function isControlPlaneRuleEntry(rule) {
+  if (!rule || typeof rule !== 'object') return false;
+  if (CONTROL_PLANE_RULES.has(String(rule.name || '').trim())) return true;
+  return Array.isArray(rule.when?.types) && rule.when.types.some(t => t === 'scheduling.message' || t === 'sched.command');
+}
+
+async function enrichStateCards(config, cards = []) {
+  if (!Array.isArray(cards) || !cards.length) return cards;
+  const consoleDir = path.resolve(MODULE_DIR, '..');
+  let rules = [];
+  try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+  const sessionProjects = new Map();
+  const addSessions = list => {
+    for (const item of Array.isArray(list) ? list : []) {
+      const proj = typeof item?.project === 'string' ? item.project.trim() : '';
+      if (!proj) continue;
+      if (item.id) sessionProjects.set(`scheduling:${item.id}`, proj);
+      if (item.hubSubject) sessionProjects.set(String(item.hubSubject).trim(), proj);
+    }
+  };
+  try { addSessions(await config.schedulingSessions?.list?.()); } catch { /* 会话列表异常不阻塞状态页 */ }
+  let archivedLoaded = false;
+  const loadArchivedIfNeeded = async () => {
+    if (archivedLoaded) return;
+    archivedLoaded = true;
+    try {
+      const archived = await config.schedulingSessions?.listArchived?.();
+      addSessions(Array.isArray(archived) ? archived : archived?.sessions);
+    } catch { /* 归档列表异常不阻塞状态页 */ }
+  };
+
+  const isConsoleOrRuntime = candidate => Boolean(candidate && path.isAbsolute(candidate) && detectConsoleOrRuntimeDir(candidate, {
+    runtimeRoot: config.root || null,
+    consoleDir,
+    rules,
+    projectRoots: config.projectRoots || null,
+  }));
+
+  const out = [];
+  for (const card of cards) {
+    if (!card || typeof card !== 'object') { out.push(card); continue; }
+    const lane = typeof card.lane === 'string' ? card.lane.trim() : '';
+    let fromSession = lane ? sessionProjects.get(lane) : '';
+    if (lane && !fromSession) {
+      await loadArchivedIfNeeded();
+      fromSession = sessionProjects.get(lane) || '';
+    }
+    if (fromSession && !isConsoleOrRuntime(fromSession)) {
+      out.push(card.project === fromSession ? card : { ...card, project: fromSession });
+      continue;
+    }
+    const existingProject = typeof card.project === 'string' ? card.project.trim() : '';
+    if (existingProject && existingProject !== '未识别' && !isConsoleOrRuntime(existingProject)) {
+      out.push(card);
+      continue;
+    }
+    const cacheKey = card.id !== undefined && card.id !== null
+      ? `${config.root || ''}:${card.id}:${card.run_id ?? ''}:${lane}:${card.rule || ''}`
+      : '';
+    const cached = cacheKey ? resolvedCardProjectCache.get(cacheKey) : '';
+    if (cached && !isConsoleOrRuntime(cached)) {
+      out.push(card.project === cached ? card : { ...card, project: cached });
+      continue;
+    }
+    const resolved = resolveDelegateProject(config.root || null, card, {
+      projectRoots: config.projectRoots,
+      rulesFile: config.rulesFile,
+      rules,
+      consoleDir,
+    });
+    if (resolved?.project) {
+      cacheResolvedCardProject(cacheKey, resolved.project);
+      out.push(card.project === resolved.project ? card : { ...card, project: resolved.project });
+      continue;
+    }
+    if (!lane && config.root && Number.isSafeInteger(Number(card.id)) && Number(card.id) > 0) {
+      const projLane = String(readCardProjectionFromHubDb(config.root, Number(card.id))?.lane || '').trim();
+      if (projLane) {
+        let projSessionProject = sessionProjects.get(projLane) || '';
+        if (!projSessionProject) {
+          await loadArchivedIfNeeded();
+          projSessionProject = sessionProjects.get(projLane) || '';
+        }
+        if (projSessionProject && !isConsoleOrRuntime(projSessionProject)) {
+          cacheResolvedCardProject(cacheKey, projSessionProject);
+          out.push(card.project === projSessionProject ? card : { ...card, project: projSessionProject });
+          continue;
+        }
+      }
+    }
+    const direct = String(card.project || card.cwd || '').trim();
+    if (direct && isConsoleOrRuntime(direct)) {
+      const next = { ...card, project: '未识别' };
+      delete next.cwd;
+      out.push(next);
+      continue;
+    }
+    if (!direct && card.rule) {
+      const ruleObj = rules.find(item => item?.name === card.rule);
+      if (CONTROL_PLANE_RULES.has(String(card.rule).trim()) || isControlPlaneRuleEntry(ruleObj) || (ruleObj?.cwd && isConsoleOrRuntime(ruleObj.cwd))) {
+        out.push({ ...card, project: '未识别' });
+        continue;
+      }
+    }
+    out.push(card);
+  }
+  return out;
+}
+
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
     const noModelAgents = noModelAgentsOf(config);
@@ -999,7 +1120,8 @@ async function handleApi(config, req, res, url) {
       backfillPending: settled.backfillPending,
       noModelAgents,
     });
-    return jsonResponse(res, 200, { ...settled.state, ...(spending ? { spending } : {}), runs: settled.frontRuns });
+    const cards = await enrichStateCards(config, settled.state?.cards);
+    return jsonResponse(res, 200, { ...settled.state, ...(Array.isArray(cards) ? { cards } : {}), ...(spending ? { spending } : {}), runs: settled.frontRuns });
   }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
   if (req.method === 'GET' && url.pathname === '/api/admin/service-restart') {
@@ -1317,6 +1439,20 @@ async function handleApi(config, req, res, url) {
       }));
     }
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
+    if (req.method === 'POST' && /^\/api\/mobile\/cards\/[^/]+\/answer$/.test(url.pathname)) {
+      const origEnd = res.end.bind(res);
+      res.end = (chunk, ...rest) => {
+        if ((res.statusCode === 200 || res.statusCode === 409) && (typeof chunk === 'string' || Buffer.isBuffer(chunk))) {
+          try {
+            const parsed = JSON.parse(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+            if (parsed && typeof parsed === 'object' && parsed.idempotent === true && !parsed.alreadyAnswered) {
+              return origEnd(JSON.stringify({ ...parsed, alreadyAnswered: true, message: '这张卡已经回答过了' }), ...rest);
+            }
+          } catch { /* 非 JSON 原样透传 */ }
+        }
+        return origEnd(chunk, ...rest);
+      };
+    }
     if (handleMobileWrite(req, res, url, { device, config })) return true;
     // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。
     // POST/DELETE /api/mobile/push-token；GET/PUT /api/mobile/notify-prefs。
@@ -1561,7 +1697,40 @@ async function handleApi(config, req, res, url) {
         card = (state?.cards || []).find(item => Number(item?.id) === id) || null;
       } catch { stateFailed = true; }
     }
-    const result = await hubRequest(config, `/v1/cards/${id}/${action}`, { method: 'POST', body: payload });
+    if (action === 'answer' && card && card.state !== 'open') {
+      const routingFeedback = recordCardFeedback(config, id, 'direct-answer');
+      return jsonResponse(res, 200, {
+        id: card.id,
+        state: card.state,
+        answer: card.answer,
+        choice: card.choice,
+        idempotent: true,
+        alreadyAnswered: true,
+        message: '这张卡已经回答过了',
+        schedulingWake: 'skipped',
+        ...(routingFeedback ? { routingFeedback } : {}),
+      });
+    }
+    let result;
+    try {
+      result = await hubRequest(config, `/v1/cards/${id}/${action}`, { method: 'POST', body: payload });
+    } catch (error) {
+      if (action === 'answer' && error instanceof HubError && error.status === 409) {
+        const routingFeedback = recordCardFeedback(config, id, 'direct-answer');
+        return jsonResponse(res, 200, {
+          id,
+          state: card?.state && card.state !== 'open' ? card.state : 'decided',
+          answer: card?.answer,
+          choice: card?.choice,
+          idempotent: true,
+          alreadyAnswered: true,
+          message: '这张卡已经回答过了',
+          schedulingWake: 'skipped',
+          ...(routingFeedback ? { routingFeedback } : {}),
+        });
+      }
+      throw error;
+    }
     // 回答后唤醒卡片所在事项的调度会话：只有 answer 且 card.lane 对应一个活着的 Hub 会话才发事件；
     // 找不到会话/发送失败都不影响卡片已结案的事实。
     let schedulingWake = 'skipped';

@@ -49,7 +49,56 @@ const csp = "default-src 'self' nomoto://console; connect-src 'self' nomoto://co
 const inlineTypes = new Map([['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'],
   ['.gif', 'image/gif'], ['.webp', 'image/webp'], ['.pdf', 'application/pdf']]);
 
-export function createDeviceView({ bindingStore, consoleId, canAccess = () => false, fetchImpl = fetch }) {
+const MAX_JSON_BYTES = 32 * 1024 * 1024;
+
+function readWithSignal(promise, signal, onAbort) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    onAbort?.();
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const handleAbort = () => {
+      onAbort?.();
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', handleAbort, { once: true });
+    Promise.resolve(promise).then(
+      value => { signal.removeEventListener('abort', handleAbort); resolve(value); },
+      error => { signal.removeEventListener('abort', handleAbort); reject(error); },
+    );
+  });
+}
+
+async function readJsonWithSignal(response, signal) {
+  if (!response?.body || typeof response.body.getReader !== 'function') {
+    return readWithSignal(response.json(), signal);
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  const cancelReader = () => { reader.cancel().catch(() => {}); };
+  try {
+    while (true) {
+      const { done, value } = await readWithSignal(reader.read(), signal, cancelReader);
+      if (done) break;
+      if (value) {
+        const buf = Buffer.from(value);
+        total += buf.length;
+        if (total > MAX_JSON_BYTES) throw new Error('响应体超出安全上限');
+        chunks.push(buf);
+      }
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    try { reader.releaseLock(); } catch { /* 已取消或已释放 */ }
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+export function createDeviceView({ bindingStore, consoleId, canAccess = () => false, fetchImpl = fetch, jsonTimeoutMs = 30000, downloadTimeoutMs = 120000 }) {
   return async request => {
     const url = new URL(request.url);
     const fail = (status, error) => Response.json({ error }, { status });
@@ -62,7 +111,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
     if (pathname.startsWith('/api/')) {
       const preview = request.method === 'GET' && /^\/api\/scheduling-sessions\/([\w-]+)\/preview$/.exec(pathname);
       if (preview) {
-        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)]);
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(jsonTimeoutMs)]);
         const headers = { 'x-device-token': token, 'x-console-request': '1', 'content-type': 'application/json' };
         try {
           const requested = url.searchParams.get('path');
@@ -72,7 +121,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
             method: 'POST', headers, redirect: 'error', signal, body: JSON.stringify({ path: requested }),
           });
           if (!issued.ok) return fail(issued.status, '预览内容不可用');
-          const { ticket } = await issued.json();
+          const { ticket } = await readJsonWithSignal(issued, signal);
           if (typeof ticket !== 'string' || !ticket) return fail(502, '缺少预览凭证');
           const target = new URL('/mobile/preview', console.origin);
           target.searchParams.set('ticket', ticket);
@@ -95,7 +144,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       if (contentType) headers['content-type'] = contentType;
       const download = remote.endsWith('/download');
       const pluginFrame = remote.startsWith(`${deviceApi}/desktop-plugins/`) && remote.endsWith('/panel-frame');
-      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(download ? 120000 : 30000)]);
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(download ? downloadTimeoutMs : jsonTimeoutMs)]);
       try {
         const body = request.body ? { body: request.body, duplex: 'half' } : {};
         const response = await fetchImpl(new URL(remote + search, console.origin), {
@@ -128,13 +177,16 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           await response.body?.cancel();
           return fail(404, '当前控制台版本尚未提供 Mac 插件接口，请更新控制台服务');
         }
-        if (startingAudit) return Response.json(await response.json(), { status: response.status, headers: {
-          'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
-        } });
+        if (!binary) {
+          const payload = await readJsonWithSignal(response, signal);
+          return Response.json(payload, { status: response.status, headers: {
+            'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
+          } });
+        }
         return new Response(response.body, { status: response.status, headers: {
-          'content-type': inlineType || (binary ? 'application/octet-stream' : 'application/json; charset=utf-8'),
+          'content-type': inlineType || 'application/octet-stream',
           'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
-          ...(binary && !inlineType ? { 'content-disposition': response.headers.get('content-disposition') || 'attachment' } : {}),
+          ...(!inlineType ? { 'content-disposition': response.headers.get('content-disposition') || 'attachment' } : {}),
         } });
       } catch {
         return startingAudit ? uncertainAudit() : fail(502, '无法连接控制台设备接口');

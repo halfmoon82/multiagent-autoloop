@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
+import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
@@ -33,29 +33,98 @@ sidebarRail.addEventListener('click', () => setSidebarCollapsed(false, true));
 // 交互结束后下一轮轮询自动补齐（键控列表见下方 replaceKeyedPreserving）
 function replace(id, nodes) { stableReplace(id, nodes); }
 let noticeError = false;
-function showNotice(text) { noticeError = false; const box = $('notice'); box.classList.remove('error'); box.textContent = text; box.hidden = !text; }
-function showErrorNotice(text) { showNotice(text); noticeError = true; }
-// 操作失败：红色提示，停留到下一次操作（不随后台刷新自动消失）；调用方负责保留输入（不得静默失败）。
-function showActionError(text) { showNotice(text); $('notice').classList.add('error'); }
+let actionErrorAt = 0;
+let currentNoticeText = '';
+function setNoticeDom(text, isError = false) {
+  currentNoticeText = String(text || '');
+  const box = $('notice');
+  let span = $('notice-text');
+  if (!span || !box.querySelector('[data-action="dismiss-notice"]')) {
+    span = el('span');
+    span.id = 'notice-text';
+    const dismiss = el('button', 'notice-dismiss', '×');
+    dismiss.type = 'button';
+    dismiss.dataset.action = 'dismiss-notice';
+    dismiss.setAttribute('aria-label', '关闭报错');
+    dismiss.title = '关闭报错';
+    box.replaceChildren(span, dismiss);
+  }
+  span.textContent = currentNoticeText;
+  box.classList.toggle('error', Boolean(isError && currentNoticeText));
+  box.hidden = !currentNoticeText;
+}
+function showNotice(text) { noticeError = false; actionErrorAt = 0; setNoticeDom(text, false); }
+function showErrorNotice(text) { setNoticeDom(text, false); noticeError = true; }
+function showActionError(text) { noticeError = false; actionErrorAt = Date.now(); setNoticeDom(text, true); }
 let toastTimer;
 function showToast(text) { const box = $('toast'); box.textContent = text; box.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { box.hidden = true; }, 2800); }
 function setConnection(online, text) { const node = $('connection'); node.className = `connection ${online ? 'online' : 'offline'}`; node.replaceChildren(el('span', 'dot'), document.createTextNode(text)); }
+export const API_GET_TIMEOUT_MS = 10000;
+export const API_WRITE_TIMEOUT_MS = 30000;
+export const SESSION_POLL_TIMEOUT_MS = 8000;
+export const INFLIGHT_STALE_MS = 12000;
+function createInflightGate({ staleMs = INFLIGHT_STALE_MS, now = () => Date.now() } = {}) {
+  let holder = null;
+  let since = 0;
+  return {
+    begin({ force = false } = {}) {
+      if (holder !== null && !force && now() - since < staleMs) return null;
+      holder = Symbol('inflight');
+      since = now();
+      return holder;
+    },
+    end(token) { if (token !== null && holder === token) holder = null; },
+  };
+}
 export async function api(path, options = {}) {
-  const response = await fetch(path, { ...options, headers: { ...(options.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...options.headers } });
-  const data = await response.json();
-  if (!response.ok) {
-    const error = new Error(data.error || `请求失败（${response.status}）`);
-    error.status = response.status;
-    if (data.code) error.code = data.code;
-    if (data.conflict) error.conflict = data.conflict; // 同项目同类型已有会话：界面据此给出继续/替换
-    if (data.kind) { error.kind = data.kind; error.code = data.code; error.retryable = data.retryable === true; error.project = data.project || null; } // 新建项目：本地/远端分类与重试入口
-    throw error;
+  const { timeoutMs: customTimeout, ...fetchOptions } = options;
+  const method = String(fetchOptions.method || 'GET').toUpperCase();
+  const timeoutMs = Number.isFinite(customTimeout) && customTimeout > 0
+    ? customTimeout
+    : (method === 'GET' ? API_GET_TIMEOUT_MS : API_WRITE_TIMEOUT_MS);
+  const controller = new AbortController();
+  const signal = fetchOptions.signal ? AbortSignal.any([fetchOptions.signal, controller.signal]) : controller.signal;
+  let timer;
+  const timedOut = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(Object.assign(new Error('请求超时，请稍后重试'), { name: 'TimeoutError', code: 'REQUEST_TIMEOUT' }));
+    }, timeoutMs);
+    timer?.unref?.();
+  });
+  timedOut.catch(() => {});
+  try {
+    const response = await Promise.race([
+      fetch(path, { ...fetchOptions, signal, headers: { ...(fetchOptions.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...fetchOptions.headers } }),
+      timedOut,
+    ]);
+    const data = await Promise.race([response.json(), timedOut]);
+    if (!response.ok) {
+      const error = new Error(data.error || `请求失败（${response.status}）`);
+      error.status = response.status;
+      if (data.code) error.code = data.code;
+      if (data.idempotent) error.idempotent = true;
+      if (data.alreadyAnswered) error.alreadyAnswered = true;
+      if (data.conflict) error.conflict = data.conflict; // 同项目同类型已有会话：界面据此给出继续/替换
+      if (data.kind) { error.kind = data.kind; error.code = data.code; error.retryable = data.retryable === true; error.project = data.project || null; } // 新建项目：本地/远端分类与重试入口
+      throw error;
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
   }
-  return data;
 }
 let refreshPromise = null;
+let sessionRefreshPromise = null;
+const fullRefreshGate = createInflightGate({ staleMs: INFLIGHT_STALE_MS });
+const sessionPollGate = createInflightGate({ staleMs: INFLIGHT_STALE_MS });
+let fullRefreshSeq = 0;
+let sessionPollSeq = 0;
+const cardFeedback = new Map(); // cardId -> { status: 'submitting' | 'answered' | 'pending', answer, error, epoch }
+let cardFeedbackEpoch = 0;
 const decisionSubmissions = new Set();
 const decisionReceipts = new Map();
+let decisionReceiptEpoch = 0;
 let dagRefreshPromise = null;
 let lastRefreshAt = 0;
 function refreshDagTracked() {
@@ -64,12 +133,87 @@ function refreshDagTracked() {
   }
   return dagRefreshPromise;
 }
-export function refresh() {
-  if (refreshPromise) return refreshPromise;
-  state.loading = true;
-  refreshPromise = (async () => {
+function applyIncomingSessions(incoming) {
+  const list = Array.isArray(incoming) ? incoming : (Array.isArray(incoming?.sessions) ? incoming.sessions : []);
+  const activeSessionIds = new Set(list.map(item => String(item?.id || '')));
+  for (const key of [...decisionReceipts.keys()]) {
+    const [sid] = key.split('|');
+    if (!activeSessionIds.has(sid)) decisionReceipts.delete(key);
+  }
+  state.sessions = list.map(raw => {
+    const session = { ...raw };
+    if (session.decisions) {
+      session.decisions = session.decisions.map(decision => {
+        const key = `${session.id}|${decision.id}`;
+        const receipt = decisionReceipts.get(key);
+        if (decision.status !== 'pending') {
+          if (receipt) decisionReceipts.delete(key);
+          return decision;
+        }
+        return receipt?.chosen || decision;
+      });
+    }
+    return session;
+  });
+}
+function renderSessionsStandalone() {
+  const focus = captureFocus();
+  const draftMessages = Object.fromEntries([...document.querySelectorAll('form[data-action="session-message"]')].map(form => [form.dataset.id, form.elements.message.value]));
+  const draftDecisions = Object.fromEntries([...document.querySelectorAll('form[data-action="decision-other"]')].map(form => [form.dataset.id, form.elements.answer.value]));
+  const chatScrolls = Object.fromEntries([...document.querySelectorAll('.session-card, .run-card.archived')].map(card => { const key = card.dataset.session || card.dataset.archive; if (!key) return null; const log = card.querySelector('.chat-log'); if (!log || !log.offsetHeight) return null; return [key, { top: log.scrollTop, atBottom: log.scrollHeight - log.scrollTop - log.clientHeight < 40 }]; }).filter(Boolean));
+  const scoped = state.projectFilter
+    ? (state.sessions || []).filter(session => matchesProject(session.project, state.projectFilter, state.projects))
+    : (state.sessions || []);
+  renderSessionsChrome(scoped);
+  document.querySelectorAll('form[data-action="session-message"]').forEach(form => { if (draftMessages[form.dataset.id] !== undefined && form.elements.message.value !== draftMessages[form.dataset.id]) { form.elements.message.value = draftMessages[form.dataset.id]; autoGrow(form.elements.message); } });
+  document.querySelectorAll('form[data-action="decision-other"]').forEach(form => { if (draftDecisions[form.dataset.id] !== undefined) form.elements.answer.value = draftDecisions[form.dataset.id]; });
+  document.querySelectorAll('.session-card, .run-card.archived').forEach(card => {
+    const log = card.querySelector('.chat-log'); if (!log || !log.offsetHeight) return;
+    const previous = chatScrolls[card.dataset.session || card.dataset.archive];
+    if (!previous || previous.atBottom) { log.scrollTop = log.scrollHeight; return; }
+    log.scrollTop = Math.min(previous.top, Math.max(log.scrollHeight - log.clientHeight, 0));
+  });
+  const sessionCount = state.sessions.length;
+  $('session-nav-count').textContent = String(sessionCount);
+  $('session-nav-count').hidden = !sessionCount;
+  restoreFocus(focus);
+}
+export function refreshSessions({ force = false } = {}) {
+  const token = sessionPollGate.begin({ force });
+  if (!token) return sessionRefreshPromise || Promise.resolve();
+  const seq = ++sessionPollSeq;
+  const task = (async () => {
     try {
-      const [snapshot, ruleData, sessions, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state'), api('/api/rules'), api('/api/scheduling-sessions'), api('/api/projects'), api('/api/serial-progress').catch(() => null), api('/api/session-archives').catch(() => ({ sessions: [] })), api('/api/detours').catch(() => ({ detours: [] })), api('/api/project-usage').catch(() => null), api('/api/delegated-cards').catch(() => ({ cards: [] })), api('/api/source-audits').catch(() => null)]);
+      const sessions = await api('/api/scheduling-sessions', { timeoutMs: SESSION_POLL_TIMEOUT_MS });
+      if (seq !== sessionPollSeq) return; // 已被更新一拍接管：丢弃迟到旧轮询结果，防止倒退覆盖
+      applyIncomingSessions(sessions);
+      if (state.snapshot) render();
+      else renderSessionsStandalone();
+    } catch { /* 会话轻刷单次失败不打断界面，由下一拍或全量刷新兜底 */ }
+    finally {
+      sessionPollGate.end(token);
+      if (sessionRefreshPromise === task) sessionRefreshPromise = null;
+    }
+  })();
+  sessionRefreshPromise = task;
+  return task;
+}
+export function refresh(options = {}) {
+  const opts = options && typeof options === 'object' && !('preventDefault' in options) ? options : { force: true, clearError: Boolean(options && 'preventDefault' in options) };
+  const { background = false, force = !background, clearError = false } = opts;
+  const sessionsTask = refreshSessions({ force });
+  const token = fullRefreshGate.begin({ force });
+  if (!token) return refreshPromise || sessionsTask;
+  const seq = ++fullRefreshSeq;
+  const refreshStartedAt = Date.now();
+  const cardEpochAtStart = cardFeedbackEpoch;
+  const decisionEpochAtStart = decisionReceiptEpoch;
+  state.loading = true;
+  const task = (async () => {
+    try {
+      const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state'), api('/api/rules'), api('/api/projects'), api('/api/serial-progress').catch(() => null), api('/api/session-archives').catch(() => ({ sessions: [] })), api('/api/detours').catch(() => ({ detours: [] })), api('/api/project-usage').catch(() => null), api('/api/delegated-cards').catch(() => ({ cards: [] })), api('/api/source-audits').catch(() => null)]);
+      await sessionsTask.catch(() => {});
+      if (seq !== fullRefreshSeq) return;
       if (sourceAuditData) state.sourceAudits = { active: sourceAuditData.active || [], pendingCards: sourceAuditData.pendingCards || [], history: sourceAuditData.history || [] };
       state.delegatedCards = [...(delegatedData?.cards || []), ...(delegatedData?.failed || [])];
       // 加载失败保留最后成功数据，不把未知当完成（设计基线状态契约）
@@ -79,17 +223,39 @@ export function refresh() {
       if (serial) state.serial = serial;
       else if (!state.serial) state.serial = { chains: [] };
       state.archived = archives?.sessions || [];
-      // 已在途的列表请求可能比决策提交回执旧。
-      for (const session of sessions || []) {
-        if (!session.decisions) continue;
-        session.decisions = session.decisions.map(decision =>
-          decision.status === 'pending' ? decisionReceipts.get(`${session.id}|${decision.id}`) || decision : decision);
+      if (Array.isArray(snapshot?.cards)) {
+        snapshot.cards = snapshot.cards.map(card => {
+          const fb = cardFeedback.get(String(card?.id));
+          if (fb?.status === 'answered' && card?.state === 'open' && cardEpochAtStart < fb.epoch) {
+            return { ...card, state: 'decided', answer: fb.answer };
+          }
+          if (card?.state === 'decided' && fb?.status === 'pending') cardFeedback.delete(String(card.id));
+          if (card?.state === 'closed') cardFeedback.delete(String(card.id));
+          return card;
+        });
+        const activeIds = new Set(snapshot.cards.filter(c => ['open', 'decided'].includes(c?.state)).map(c => String(c.id)));
+        for (const [cid, fb] of cardFeedback) {
+          if (fb.status === 'answered' && cardEpochAtStart >= fb.epoch && !activeIds.has(cid)) cardFeedback.delete(cid);
+        }
       }
-      state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.sessions = sessions || []; state.projects = labelProjects(projectData.projects || []); state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; lastRefreshAt = Date.now(); setConnection(true, '已连接'); if (noticeError) { noticeError = false; showNotice(''); } render(); void refreshDagTracked();
-    } catch (error) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
-    finally { decisionReceipts.clear(); state.loading = false; refreshPromise = null; }
+      state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.projects = labelProjects(projectData.projects || []); state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; lastRefreshAt = Date.now(); setConnection(true, '已连接');
+      if (noticeError || clearError || (actionErrorAt > 0 && (!background || refreshStartedAt >= actionErrorAt + 2500))) {
+        clearNotifyFallbackNotice();
+        showNotice('');
+      }
+      for (const [key, receipt] of decisionReceipts) {
+        if (decisionEpochAtStart >= receipt.epoch) decisionReceipts.delete(key);
+      }
+      render(); void refreshDagTracked();
+    } catch (error) {
+      if (seq === fullRefreshSeq) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
+    } finally {
+      fullRefreshGate.end(token);
+      if (refreshPromise === task) { state.loading = false; refreshPromise = null; }
+    }
   })();
-  return refreshPromise;
+  refreshPromise = task;
+  return task;
 }
 function projectView() {
   const filter = state.projectFilter;
@@ -99,7 +265,7 @@ function projectView() {
     snapshot: {
       ...state.snapshot,
       runs: (state.snapshot.runs || []).filter(run => matches(projectForRun(run, state.rules))),
-      cards: (state.snapshot.cards || []).filter(card => matches(projectForCard(card, state.rules))),
+      cards: (state.snapshot.cards || []).filter(card => matches(safeProjectForCard(card, state.rules))),
     },
     rules: state.rules.filter(rule => matches(rule.cwd)),
     sessions: state.sessions.filter(session => matches(session.project)),
@@ -275,7 +441,7 @@ function render() {
   progressState.className = `state-banner ${state.serialFailed ? 'error' : 'loading'}`;
   const work = renderWorkSections(view.snapshot, view.rules, agentNameMap(), state.detours || [], state.delegatedCards || []);
   replace('running-list', work.running); replace('retrying-list', work.retrying); replace('done-list', work.doneToday); replace('attention-list', work.attention); replace('environment-list', renderEnvironment(state.snapshot)); replace('timer-list', renderTimers({ ...state.snapshot, timers: timersForProject(state.snapshot.timers || [], state.rules, filter) }));
-  replace('rules-list', renderRules(view.snapshot, view.rules, state.models)); renderSessionsChrome(view.sessions); replace('runs-list', renderRuns(view.snapshot, view.rules)); replaceKeyedPreserving('cards-list', renderCards(view.snapshot, view.rules, view.sessions, scopedAudits), 'card', state.skipPinOnce); state.skipPinOnce = null;
+  replace('rules-list', renderRules(view.snapshot, view.rules, state.models)); renderSessionsChrome(view.sessions); replace('runs-list', renderRuns(view.snapshot, view.rules)); replaceKeyedPreserving('cards-list', renderCards(view.snapshot, view.rules, view.sessions, scopedAudits, cardFeedback), 'card', state.skipPinOnce); state.skipPinOnce = null;
   syncProjectFilter();
   document.querySelectorAll('form[data-action="answer-text"]').forEach(form => { if (draftAnswers[form.dataset.id] !== undefined && form.elements.answer.value !== draftAnswers[form.dataset.id]) { form.elements.answer.value = draftAnswers[form.dataset.id]; autoGrow(form.elements.answer); } });
   document.querySelectorAll('form[data-action="session-message"]').forEach(form => { if (draftMessages[form.dataset.id] !== undefined && form.elements.message.value !== draftMessages[form.dataset.id]) { form.elements.message.value = draftMessages[form.dataset.id]; autoGrow(form.elements.message); } });
@@ -286,7 +452,8 @@ function render() {
     if (!previous || previous.atBottom) { log.scrollTop = log.scrollHeight; return; }
     log.scrollTop = Math.min(previous.top, Math.max(log.scrollHeight - log.clientHeight, 0));
   });
-  const count = (state.snapshot.cards?.filter(card => card.state === 'open').length || 0) + designConfirmSessions(state.sessions).filter(session => session.designConfirm.status !== 'confirmed').length + (state.sourceAudits?.pendingCards?.length || 0); $('card-count').textContent = String(count); $('card-count').hidden = !count;
+  const openHubCards = (state.snapshot.cards || []).filter(card => card.state === 'open' && cardFeedback.get(String(card.id))?.status !== 'answered').length;
+  const count = openHubCards + designConfirmSessions(state.sessions).filter(session => session.designConfirm.status !== 'confirmed').length + (state.sourceAudits?.pendingCards?.length || 0); $('card-count').textContent = String(count); $('card-count').hidden = !count;
   const sessionCount = state.sessions.length; $('session-nav-count').textContent = String(sessionCount); $('session-nav-count').hidden = !sessionCount;
   restoreFocus(focus);
 }
@@ -316,8 +483,23 @@ function renderSessionsChrome(sessions) {
   state.renderedSessionTab = state.sessionTab;
   stableReplace('session-items', search ? renderSessionSearchResults(search) : renderSessionItems(tabList, { collapsed: state.collapsedSessions || {} }), { force: forceItems });
   const activeId = state.selectedSession || visibleList[0]?.id || '';
-  const activeItem = [...document.querySelectorAll('#session-items .session-item')].find(item => item.dataset.session === activeId || (state.archivedView && item.dataset.archive === state.archivedView));
-  if (activeItem) activeItem.classList.add('active');
+  const bySessionId = new Map(sessions.map(item => [String(item.id), item]));
+  for (const item of document.querySelectorAll('#session-items .session-item')) {
+    const isActive = item.dataset.session ? item.dataset.session === activeId : Boolean(state.archivedView && item.dataset.archive === state.archivedView);
+    item.classList.toggle('active', isActive);
+    const live = item.dataset.session ? bySessionId.get(item.dataset.session) : null;
+    if (live) {
+      const st = sessionItemStatus(live);
+      item.dataset.status = live.status || '';
+      item.classList.toggle('is-busy', st.busy);
+      const tag = item.querySelector('[data-session-status]');
+      if (tag) {
+        const cls = `status${st.kind ? ` ${st.kind}` : ''}`;
+        if (tag.className !== cls) tag.className = cls;
+        if (tag.textContent !== st.label) tag.textContent = st.label;
+      }
+    }
+  }
   const archived = archivedAll;
   $('archived-count').textContent = String(archived.length);
   $('archived-toggle').setAttribute('aria-expanded', state.archivedOpen ? 'true' : 'false');
@@ -338,6 +520,18 @@ function renderSessionsChrome(sessions) {
   }
   replaceKeyedPreserving('session-workspace-body', workspaceNodes, 'ws', state.skipPinOnce ? `s:${state.skipPinOnce}` : null);
   if (selected && !archive) {
+    const liveCard = document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(selected.id)}"]`);
+    if (liveCard && workspaceNodes[0] && liveCard !== workspaceNodes[0]) {
+      const liveLog = liveCard.querySelector('.chat-log');
+      const freshLog = workspaceNodes[0].querySelector('.chat-log');
+      const sel = document.getSelection?.();
+      const selectingLog = Boolean(sel && !sel.isCollapsed && sel.anchorNode && liveLog?.contains(sel.anchorNode));
+      if (liveLog && freshLog && !selectingLog && liveLog.innerHTML !== freshLog.innerHTML) {
+        const atBottom = !liveLog.offsetHeight || liveLog.scrollHeight - liveLog.scrollTop - liveLog.clientHeight < 40;
+        liveLog.replaceChildren(...freshLog.childNodes);
+        if (atBottom && liveLog.offsetHeight) liveLog.scrollTop = liveLog.scrollHeight;
+      }
+    }
     syncComposerStatusLine(selected);
     for (const decisionCard of $('session-workspace-body').querySelectorAll('.decision-card.pending[data-decision]')) {
       if (decisionSubmissions.has(`${selected.id}|${decisionCard.dataset.decision}`)) setDecisionBusy(decisionCard, true);
@@ -350,6 +544,14 @@ function renderSessionsChrome(sessions) {
 function syncComposerStatusLine(session) {
   const card = document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(session.id)}"]`);
   if (!card) return;
+  const topBadge = card.querySelector('.run-top > .status');
+  if (topBadge) {
+    const label = session.statusText || session.status || '未知';
+    const kind = session.status === 'error' ? 'bad' : session.status === 'idle' ? 'good' : '';
+    const cls = `status${kind ? ` ${kind}` : ''}`;
+    if (topBadge.className !== cls) topBadge.className = cls;
+    if (topBadge.textContent !== label) topBadge.textContent = label;
+  }
   const text = ['closing', 'closed'].includes(session.status) ? '' : composerStatusText(session);
   let line = card.querySelector('.composer-status-line');
   if (!text) { line?.remove(); return; }
@@ -482,7 +684,7 @@ async function submitDecision(sessionId, decisionId, option, { other = false } =
     if (chosen) {
       const session = state.sessions.find(item => item.id === sessionId);
       if (session?.decisions) session.decisions = session.decisions.map(decision => decision.id === decisionId ? chosen : decision);
-      if (refreshPromise) decisionReceipts.set(key, chosen);
+      decisionReceipts.set(key, { chosen, epoch: ++decisionReceiptEpoch });
       findCard()?.replaceWith(...renderDecisionCards({ id: sessionId, decisions: [chosen] }));
     }
     showNotice(other ? '已记录想法，已告知设计会话。' : `已选定「${option}」，已告知设计会话。`);
@@ -495,9 +697,77 @@ async function submitDecision(sessionId, decisionId, option, { other = false } =
   }
 }
 
+async function submitCardAnswer(cardId, payload, answerLabel) {
+  const key = String(cardId);
+  const existing = (state.snapshot?.cards || []).find(item => String(item.id) === key);
+  const fb = cardFeedback.get(key);
+  if (fb?.status === 'submitting' || fb?.status === 'answered' || (existing && existing.state !== 'open')) {
+    showToast('这张卡已经回答过了');
+    return;
+  }
+  cardFeedback.set(key, { status: 'submitting', answer: answerLabel, error: '', epoch: ++cardFeedbackEpoch });
+  state.skipPinOnce = key;
+  render();
+  try {
+    const answered = await api(`/api/cards/${encodeURIComponent(key)}/answer`, { method: 'POST', body: JSON.stringify(payload) });
+    const liveInput = liveFormInput('answer-text', key, 'answer');
+    if (payload.text !== undefined && liveInput && liveInput.value === payload.text) {
+      liveInput.value = '';
+      autoGrow(liveInput);
+    }
+    if (answered?.alreadyAnswered || answered?.idempotent) {
+      const mergedAns = formatCardAnswer({ ...(existing || {}), ...answered });
+      const finalAns = mergedAns !== '—' ? mergedAns : answerLabel;
+      cardFeedback.set(key, { status: 'answered', answer: finalAns, error: '', epoch: ++cardFeedbackEpoch });
+      if (existing) existing.state = answered.state || 'decided';
+      state.skipPinOnce = key;
+      render();
+      showToast('这张卡已经回答过了');
+      void refresh({ force: true });
+      return;
+    }
+    cardFeedback.set(key, { status: 'answered', answer: answerLabel, error: '', epoch: ++cardFeedbackEpoch });
+    if (existing) {
+      existing.state = 'decided';
+      existing.answer = answerLabel;
+      if (payload.choice !== undefined) existing.choice = payload.choice;
+    }
+    state.skipPinOnce = key;
+    render();
+    showNotice(wakeNotice(answered));
+    void refresh({ force: true });
+  } catch (error) {
+    if (cardFeedback.get(key)?.status === 'answered' || existing?.state === 'decided') return;
+    if (error?.idempotent || error?.alreadyAnswered || error?.status === 409) {
+      const mergedAns = formatCardAnswer(existing);
+      cardFeedback.set(key, { status: 'answered', answer: mergedAns !== '—' ? mergedAns : answerLabel, error: '', epoch: ++cardFeedbackEpoch });
+      if (existing) existing.state = 'decided';
+      state.skipPinOnce = key;
+      render();
+      showToast('这张卡已经回答过了');
+      void refresh({ force: true });
+      return;
+    }
+    cardFeedback.set(key, { status: 'pending', answer: '', error: `提交失败 · ${error.message}`, epoch: ++cardFeedbackEpoch });
+    state.skipPinOnce = key;
+    render();
+    showActionError(error.message);
+  }
+}
+
 document.addEventListener('click', async event => {
   const button = event.target.closest('button[data-action]'); if (!button) return;
   const { action, id } = button.dataset;
+  if (action === 'dismiss-notice') { clearNotifyFallbackNotice(); showNotice(''); return; }
+  if (action === 'answer-choice') {
+    const split = id.lastIndexOf(':');
+    const cardId = id.slice(0, split);
+    const choice = Number(id.slice(split + 1));
+    const card = (state.snapshot?.cards || []).find(item => String(item.id) === String(cardId));
+    const label = String(card?.options?.[choice] ?? button.textContent ?? `选项 ${choice}`).trim();
+    await submitCardAnswer(cardId, { choice }, label);
+    return;
+  }
   try {
     button.disabled = true;
     if (action === 'run' && !confirm(`立即运行“${id}”？这会启动对应 Agent，并可能消耗模型额度。`)) return;
@@ -531,7 +801,6 @@ document.addEventListener('click', async event => {
       } else showNotice(UPGRADE_TEXT.choseStay);
       await refresh(); return;
     }
-    if (action === 'answer-choice') { const split = id.lastIndexOf(':'); const answered = await api(`/api/cards/${id.slice(0, split)}/answer`, { method: 'POST', body: JSON.stringify({ choice: Number(id.slice(split + 1)) }) }); showNotice(wakeNotice(answered)); await refresh(); return; }
     if (action === 'delegate-card') {
       const result = await api(`/api/cards/${encodeURIComponent(id)}/delegate`, { method: 'POST', body: JSON.stringify({}) });
       showNotice(result?.idempotent ? '这张卡已经退回过调度，未重复派发。' : '已退回调度处理，原卡已结案。');
@@ -834,8 +1103,8 @@ document.addEventListener('submit', async event => {
     const input = answerForm.elements.answer;
     const cardId = answerForm.dataset.id;
     const answerText = input.value;
-    try { const answered = await api(`/api/cards/${cardId}/answer`, { method: 'POST', body: JSON.stringify({ text: answerText }) }); const liveInput = liveFormInput('answer-text', cardId, 'answer'); if (liveInput && liveInput.value === answerText) { liveInput.value = ''; autoGrow(liveInput); } state.skipPinOnce = cardId; showNotice(wakeNotice(answered)); await refresh(); }
-    catch (error) { showNotice(error.message); }
+    if (!answerText.trim()) return;
+    await submitCardAnswer(cardId, { text: answerText }, answerText.trim());
     return;
   }
   const chatForm = event.target.closest('form[data-action="session-message"]');
@@ -1257,7 +1526,7 @@ projectCreateSubmit.addEventListener('click', () => submitProjectCreate(false));
 projectCreateRetry.addEventListener('click', () => submitProjectCreate(true));
 $('project-filter').addEventListener('change', event => { state.projectFilter = event.target.value; render(); });
 $('clear-project-filter').addEventListener('click', () => { state.projectFilter = ''; render(); });
-$('refresh').addEventListener('click', refresh);
+$('refresh').addEventListener('click', () => refresh({ force: true, clearError: true }));
 
 // 通知点击直达路由：支持非激活会话类型（normal / design vs 默认 scheduling）、冷开标签首轮快照等待，
 // 以及目标会话/卡片已不存在时安全落回总览并展示降级提示。
@@ -1265,7 +1534,7 @@ let notifyRouteSeq = 0;
 let notifyFallbackNotice = '';
 function clearNotifyFallbackNotice() {
   if (!notifyFallbackNotice) return;
-  if ($('notice')?.textContent === notifyFallbackNotice) showNotice('');
+  if (currentNoticeText === notifyFallbackNotice) showNotice('');
   notifyFallbackNotice = '';
 }
 function showNotifyFallbackNotice(text) {
@@ -1329,7 +1598,7 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
     if (!hubCard && !designSession && !auditCard) {
       return { found: false, reason: '该通知对应的待处理事项已处理或不存在，已返回总览。' };
     }
-    const cardProject = hubCard ? projectForCard(hubCard, state.rules) : (designSession?.project || auditCard?.project || '');
+    const cardProject = hubCard ? safeProjectForCard(hubCard, state.rules) : (designSession?.project || auditCard?.project || '');
     if (state.projectFilter && cardProject && !matchesProject(cardProject, state.projectFilter, state.projects)) {
       state.projectFilter = '';
     }
@@ -1418,13 +1687,23 @@ window.__nomotoRouteNotification = ({ view, route } = {}) => {
   return { view, pending: true, promise };
 };
 
-// 常规 2 秒；有会话本轮在进行（turnStartedAt 有值）时每秒刷新，让「已运行时长」与实时输出及时可见。
+// 本地每秒原地跳动当前运行中会话「已运行 mm:ss」（不靠网络往返）；
+// 活跃会话走独立轻量轮询 GET /api/scheduling-sessions，全站重接口每 2 秒独立后台刷新。
 let pollTick = 0;
 setInterval(() => {
   if (document.hidden) return;
   pollTick += 1;
-  const inFlight = (state.sessions || []).some(session => session.turnStartedAt);
-  if (inFlight || pollTick % 2 === 0) refresh();
+  const selected = activeWorkspaceSession();
+  if (selected && (selected.turnStartedAt || selected.busy)) {
+    syncComposerStatusLine(selected);
+  }
+  const inFlight = (state.sessions || []).some(session => session.turnStartedAt || session.busy);
+  if (inFlight || state.view === 'sessions' || pollTick % 2 === 0) {
+    void refreshSessions();
+  }
+  if (pollTick % 2 === 0) {
+    void refresh({ background: true });
+  }
 }, 1000);
 sessionPlugins.load();
 refresh();

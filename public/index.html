@@ -32,7 +32,7 @@
     <button class="nav-item" data-view="admin">管理后台</button>
   </nav>
   <main>
-    <div id="notice" class="notice" role="status" hidden></div>
+    <div id="notice" class="notice" role="status" hidden><span id="notice-text"></span><button class="notice-dismiss" type="button" data-action="dismiss-notice" aria-label="关闭报错" title="关闭报错">×</button></div>
     <section id="view-overview" class="view" aria-labelledby="overview-title">
       <div class="page-heading"><div><p class="eyebrow">PILOT OVERVIEW</p><h1 id="overview-title">今天的自动化</h1><p class="subtle">看见进展，只处理真正需要你的事。</p></div><button id="overview-new-session" class="button primary" type="button"><span class="button-icon">＋</span>新建会话</button></div>
       <div id="summary" class="summary-grid" aria-live="polite"></div>

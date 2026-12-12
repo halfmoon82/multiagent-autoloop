@@ -213,3 +213,7 @@ button:disabled { opacity: 0.6; cursor: default; }
 .session-closeout-toggle[aria-checked="true"]{background:#087b6a}
 .session-closeout-toggle[aria-checked="true"]::after{left:23px}
 .session-closeout-toggle:disabled{opacity:.6}
+.core-answer-status{margin:0.65rem 0 0;padding:0.55rem 0.75rem;border-radius:0.55rem;background:var(--mint);color:var(--ink);font-size:0.88rem;font-weight:600}
+.mobile-decided-cards{margin-top:0.5rem}
+.core-card-decided{opacity:0.92;border-style:solid}
+.core-banner-dismiss{min-height:32px;margin:0 0 0 0.35rem;padding:0.15rem 0.5rem;font-size:1.05rem;line-height:1;border-color:transparent;background:transparent}
