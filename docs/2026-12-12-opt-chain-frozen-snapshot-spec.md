@@ -16,3 +16,9 @@
 
 ## 4. 验收
 `node --test test/opt-chain-frozen-snapshot.test.mjs` 与 `npm test` 全绿：主工作区体检中被修改、含稀疏文件模拟的 GB 级未跟踪缓存时三棒照常完成；快照内写文件被护栏停止；终态后快照目录不存在；未提交已跟踪改动出现在快照中。
+
+## 5. Mac 客户端与显示（revision 2，2026-12-12 主人追加）
+- `mac-notify-and-badge`（#927 / #904）：原生通知权限探针、未授权如实提示并跳转系统设置、菜单「发送测试通知」、投递记录、启动汇总提醒、角标与页面同口径且轮询失败不归零。
+- `mac-download-panel`（#928 / #905，依赖上一节点以免同改 main.mjs）：Chrome 式下载图标与弹出列表、进度/状态、取消重试、在 Finder 中显示/打开、默认「下载」目录与重名加序号、保留 100 项 30 天、多控制台合并标注来源、完成通知。
+- `dag-fallback-and-utf8-stream`（#929 / #907 #926）：dagView 兜底读 ring/progress 真实执行者；ACP 分段解码切字节修复（StringDecoder 或适配器补丁/升级锁版本）。
+- `integration-review`（#930）：只读整合审阅，依赖全部 4 个业务节点。
