@@ -612,7 +612,7 @@ try {
 本期 App 采用「手动填控制台地址（HTTPS）+ 扫码绑定」。二维码只含一次性绑定令牌，不含服务器地址。
 
 - **动作**：
-  1. 从 [GitHub Releases](https://github.com/halfmoon82/multiagent-autoloop/releases) 分开定位：控制台安装包在正式 `v*` release，Android APK 在正式 `app-v*` release（排除 draft/prerelease），不假定同版号或同一页面有 APK，不用可能指向控制台的 `/releases/latest` 找 App。读取对应 App release 的实际附件名、下载链接和随附校验和；若该版未附 APK 或校验和，如实报告缺失，不编造路径或声称控制台 `manifest.json` 提供 APK 校验。请用户下载实际 APK 附件并在 Android 安装（需允许「安装未知来源应用」）。
+  1. 从国内高速镜像 [https://nomoto.socialmore.net/](https://nomoto.socialmore.net/#download) 或官方 [GitHub Releases](https://github.com/halfmoon82/multiagent-autoloop/releases)（`halfmoon82/nomoto` 与历史名称 `halfmoon82/multiagent-autoloop` 双向等价兼容，更名后自动重定向）分开定位：控制台安装包在正式 `v*` release，Android APK 在正式 `app-v*` release，macOS 桌面端 DMG 在正式 `desktop-v*` release（排除 draft/prerelease），不假定同版号或同一页面有 APK，不用可能指向其他产品线的 `/releases/latest` 找 App。读取对应 App release 的实际附件名、下载链接和随附校验和；若该版未附 APK 或校验和，如实报告缺失，不编造路径或声称控制台 `manifest.json` 提供 APK 校验。请用户下载实际 APK 附件并在 Android 安装（需允许「安装未知来源应用」）。
   2. 用户在电脑浏览器打开 `https://<publicHost>` →「管理后台」→「设备授权管理」→「生成一次性二维码」（5 分钟内有效）。
   3. 用户在手机 App 的「设备绑定」页：「控制台地址」填 `https://<publicHost>`（必须 HTTPS），点「扫码绑定」扫电脑上的二维码，再点「绑定设备」。扫不了码时，可把二维码下方的备用绑定码复制到「绑定二维码内容」里。
 - **验证**（你做，不需要用户提供任何令牌）：

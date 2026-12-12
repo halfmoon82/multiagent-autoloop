@@ -56,12 +56,15 @@ try {
   await page.locator('#update-result.new').waitFor();
   assert.equal(await page.locator('#update-badge').textContent(), '有新版本');
   assert.match(await page.locator('.update-title').textContent(), /v999\.0\.0/);
-  assert.match(await page.locator('.update-command').textContent(), /git checkout v999\.0\.0/);
+  assert.match(await page.locator('.update-command').textContent(), /git merge --ff-only v999\.0\.0/);
   for (const name of ['复制更新命令', '交给会话处理', '查看 release']) assert.equal(await page.getByText(name, { exact: true }).count(), 1, name);
   assert.equal(await page.getByRole('link', { name: '查看 release' }).getAttribute('href'), 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v999.0.0');
   await page.getByRole('button', { name: '复制更新命令' }).click();
   await page.getByRole('button', { name: '已复制' }).waitFor();
-  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /^git fetch https:\/\/github\.com\/halfmoon82\/multiagent-autoloop\.git --tags && git checkout v999\.0\.0 && npm install$/);
+  assert.equal(
+    await page.evaluate(() => navigator.clipboard.readText()),
+    'git fetch https://github.com/halfmoon82/multiagent-autoloop.git main --tags\ngit checkout main\ngit merge --ff-only v999.0.0\nnpm install',
+  );
 
   // 交给会话处理：只打开新建会话对话框并预填，不创建会话
   const before = (await (await fetch(`${url}/api/scheduling-sessions`)).json());
