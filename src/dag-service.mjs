@@ -1,7 +1,8 @@
 // 控制台 DAG 服务：创建/列表/详情/取消/slot-release。服务端生成授权快照；证据缺失 fail closed。
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { ALLOWED_ACTIONS, DENIED_ACTIONS, HIGH_RISK_ACTIONS, HIGH_RISK_ACTION_INFO, MAX_SLOTS, ROOT_NODE, createRunStore, isTerminal, belongsToRoot, rootIdentity } from './dag-run.mjs';
+import { ALLOWED_ACTIONS, DENIED_ACTIONS, HIGH_RISK_ACTIONS, HIGH_RISK_ACTION_INFO, MAX_SLOTS, ROOT_NODE, DagRunError, createRunStore, isTerminal, belongsToRoot, rootIdentity, snapshotIntact, grantDiagnostic } from './dag-run.mjs';
+import { createIncrementalDirCache } from './hub-state-cache.mjs';
 import { reviveNode, declaredArtifacts } from './dag-controller.mjs';
 import { seg } from './dag-slots.mjs';
 import { parallelShape } from './dag.mjs';
@@ -575,46 +576,235 @@ export function withHubUsage(detail, hubRuns = [], models = {}, adapters = {}) {
 // 只读、不重算 digest、不改写 schema 1/2 授权快照；缺失字段留 null/空数组，不编造进度、模型或费用。
 // 旧 run 的 schema 1 授权记录一律原样读取，避免任何摘要公式变动影响既有 run。
 // nodeRuns 仅用于投影移动端环形图（ring），绝不参与授权/摘要计算；旧轮次只在归属唯一时归入。
-export function mobileDagSummaries(runs = [], nodeRuns = []) {
-  const list = Array.isArray(runs) ? runs : [];
+function summarizeSingleRoot(raw, mine) {
+  const grant = raw.authorizationSnapshot && typeof raw.authorizationSnapshot === 'object' && !Array.isArray(raw.authorizationSnapshot)
+    ? raw.authorizationSnapshot : null;
+  const nodes = Array.isArray(raw.nodes) ? raw.nodes : [];
+  const runId = String(raw.runId ?? '').trim();
+  if (!runId) return null;
+  return {
+    runId,
+    project: String(raw.project ?? '').trim() || null,
+    planId: String(raw.planId ?? '').trim() || null,
+    status: String(raw.status ?? '').trim() || null,
+    createdAt: String(raw.createdAt ?? '').trim() || null,
+    remoteUrl: String(raw.remoteUrl ?? grant?.remoteUrl ?? '').trim() || null,
+    nodeCount: nodes.length,
+    usageText: formatUsage(sumUsage(mine)),
+    prs: (Array.isArray(raw.prs) ? raw.prs : [])
+      .map(entry => ({ nodeId: String(entry?.nodeId ?? '').trim(), prUrl: String(entry?.prUrl ?? '').trim() }))
+      .filter(entry => entry.prUrl),
+    files: [...new Set(nodes.flatMap(node => (Array.isArray(node?.contract?.files) ? node.contract.files.map(String) : [])))],
+    planDigest: String(grant?.planDigest ?? raw.planDigest ?? '').trim() || null,
+    allowedActions: Array.isArray(grant?.allowedActions) ? [...grant.allowedActions].map(String).sort() : [],
+    deniedActions: [...DENIED_ACTIONS],
+    authorizationPresent: Boolean(grant),
+    ring: buildDagRing(raw, mine),
+  };
+}
+
+function groupNodeRunsByRoot(roots = [], nodeRuns = []) {
+  const list = Array.isArray(roots) ? roots : [];
   const allNodeRuns = Array.isArray(nodeRuns) ? nodeRuns : [];
-  const related = [...list, ...allNodeRuns];
+  const rootSet = new Set(list);
+  const related = [...list, ...allNodeRuns.filter(item => !rootSet.has(item))];
+  const byDirectRoot = new Map();
+  const legacyChildren = [];
+  for (const item of allNodeRuns) {
+    if (!item || item.nodeId === ROOT_NODE) continue;
+    if (item.rootRunId) {
+      const bucket = byDirectRoot.get(item.rootRunId);
+      if (bucket) bucket.push(item);
+      else byDirectRoot.set(item.rootRunId, [item]);
+    } else {
+      legacyChildren.push(item);
+    }
+  }
   return list.map(run => {
     const raw = run && typeof run === 'object' && !Array.isArray(run) ? run : {};
-    const grant = raw.authorizationSnapshot && typeof raw.authorizationSnapshot === 'object' && !Array.isArray(raw.authorizationSnapshot)
-      ? raw.authorizationSnapshot : null;
-    const nodes = Array.isArray(raw.nodes) ? raw.nodes : [];
     const runId = String(raw.runId ?? '').trim();
-    if (!runId) return null;
-    const rootId = rootIdentity(raw, related);
-    const mine = allNodeRuns.filter(item => {
-      if (!item || item.nodeId === ROOT_NODE) return false;
+    if (!runId) return { run, raw, runId: '', mine: [] };
+    const rootId = raw.rootRunId || (!raw.supersedes ? runId : rootIdentity(raw, related));
+    const directMine = (byDirectRoot.get(rootId) || []).filter(item =>
+      !(item.project && item.project !== raw.project || item.planId && item.planId !== raw.planId),
+    );
+    const legacyMine = legacyChildren.length ? legacyChildren.filter(item => {
       if (item.project && item.project !== raw.project || item.planId && item.planId !== raw.planId) return false;
       const identity = rootIdentity({ ...item, project: item.project || raw.project, planId: item.planId || raw.planId }, related);
       if (identity) return identity === rootId;
       const candidates = list.filter(root => (!item.project || item.project === root.project) && (!item.planId || item.planId === root.planId));
       return candidates.length === 1 && candidates[0] === run;
-    });
-    return {
-      runId,
-      project: String(raw.project ?? '').trim() || null,
-      planId: String(raw.planId ?? '').trim() || null,
-      status: String(raw.status ?? '').trim() || null,
-      createdAt: String(raw.createdAt ?? '').trim() || null,
-      remoteUrl: String(raw.remoteUrl ?? grant?.remoteUrl ?? '').trim() || null,
-      nodeCount: nodes.length,
-      usageText: formatUsage(sumUsage(mine)),
-      prs: (Array.isArray(raw.prs) ? raw.prs : [])
-        .map(entry => ({ nodeId: String(entry?.nodeId ?? '').trim(), prUrl: String(entry?.prUrl ?? '').trim() }))
-        .filter(entry => entry.prUrl),
-      files: [...new Set(nodes.flatMap(node => (Array.isArray(node?.contract?.files) ? node.contract.files.map(String) : [])))],
-      planDigest: String(grant?.planDigest ?? raw.planDigest ?? '').trim() || null,
-      allowedActions: Array.isArray(grant?.allowedActions) ? [...grant.allowedActions].map(String).sort() : [],
-      deniedActions: [...DENIED_ACTIONS],
-      authorizationPresent: Boolean(grant),
-      ring: buildDagRing(raw, mine),
+    }) : [];
+    return { run, raw, runId, mine: legacyMine.length ? [...directMine, ...legacyMine] : directMine };
+  });
+}
+
+export function mobileDagSummaries(runs = [], nodeRuns = []) {
+  return groupNodeRunsByRoot(runs, nodeRuns)
+    .map(({ raw, runId, mine }) => (runId ? summarizeSingleRoot(raw, mine) : null))
+    .filter(Boolean);
+}
+
+// 与 mobile/src/features/dag-ring/ring.mjs buildDagRingView 同口径识别每个 (project, planId) 最新任务环 runId：
+// 在途环与各任务环最新运行（含已归档最新环）完整保留四段契约、files、summary 与 evidence；
+// 仅已被同 (project, planId) 更新运行取代的历史终态记录省略契约/证据明细（App DAG 页从不选中被取代旧记录）。
+function latestRingRunIds(runs = []) {
+  const latest = new Map();
+  for (const item of Array.isArray(runs) ? runs : []) {
+    if (!item || typeof item !== 'object') continue;
+    const summary = item.mobileSummary && typeof item.mobileSummary === 'object' ? item.mobileSummary : null;
+    if (summary && !summary.ring) continue;
+    const project = String(summary?.project ?? item.project ?? '').trim();
+    const planId = String(summary?.planId ?? item.planId ?? '').trim();
+    const runId = String(summary?.runId ?? item.runId ?? '').trim();
+    if (!planId || !runId) continue;
+    const createdAt = String(summary?.createdAt ?? item.createdAt ?? '').trim();
+    const taskId = `dag:${project}:${planId}`;
+    const prev = latest.get(taskId);
+    if (!prev || createdAt > prev.createdAt || (createdAt === prev.createdAt && runId > prev.runId)) {
+      latest.set(taskId, { runId, createdAt });
+    }
+  }
+  return new Set([...latest.values()].map(entry => entry.runId));
+}
+
+function isSupersededRingRun(run, latestIds) {
+  const planId = String(run?.mobileSummary?.planId ?? run?.planId ?? '').trim();
+  const runId = String(run?.mobileSummary?.runId ?? run?.runId ?? '').trim();
+  return isTerminal(run?.status) && Boolean(planId) && Boolean(runId) && !latestIds.has(runId);
+}
+
+export function slimDagRing(ring, { superseded = false } = {}) {
+  if (!ring || typeof ring !== 'object') return ring;
+  const rawNodes = Array.isArray(ring.nodes) ? ring.nodes : [];
+  const rawWaves = Array.isArray(ring.waves) ? ring.waves : [];
+  const s = ring.summary && typeof ring.summary === 'object' ? ring.summary : {};
+  const nodes = rawNodes.map(node => {
+    const summary = typeof node.summary === 'string' ? node.summary.trim() : String(node.summary ?? '').trim();
+    const lastError = typeof node.lastError === 'string' ? node.lastError.trim() : String(node.lastError ?? '').trim();
+    const base = {
+      id: node.id,
+      title: node.title,
+      wave: node.wave,
+      state: node.state,
+      statusLabel: node.statusLabel,
+      statusKind: node.statusKind,
+      ...(node.slot != null ? { slot: node.slot } : {}),
+      ...(node.branch ? { branch: node.branch } : {}),
+      ...(node.prUrl ? { prUrl: node.prUrl } : {}),
+      agent: node.agent || '未上报',
+      model: node.model || '未上报',
+      usageText: node.usageText || '',
+      summary,
+      ...(node.warnings ? { warnings: node.warnings } : {}),
+      ...(lastError ? { lastError } : {}),
     };
-  }).filter(Boolean);
+    if (superseded) return base;
+    const c = node.contract && typeof node.contract === 'object' ? node.contract : null;
+    const contract = c ? {
+      input: String(c.input ?? '').trim(),
+      output: String(c.output ?? '').trim(),
+      error_behavior: String(c.error_behavior ?? '').trim(),
+      acceptance_example: String(c.acceptance_example ?? '').trim(),
+      files: Array.isArray(c.files) ? c.files.map(String) : [],
+    } : undefined;
+    return {
+      ...base,
+      ...(contract ? { contract } : {}),
+      ...(Array.isArray(node.evidence) && node.evidence.length ? { evidence: node.evidence } : {}),
+    };
+  });
+  const waves = superseded ? [] : rawWaves.map(w => ({
+    wave: w.wave,
+    nodes: (Array.isArray(w.nodes) ? w.nodes : []).map(n => ({
+      id: n.id,
+      title: n.title,
+      statusKind: n.statusKind,
+    })),
+  }));
+  const quarantined = (Array.isArray(s.quarantined) ? s.quarantined : []).map(q => ({
+    runId: q?.runId, nodeId: q?.nodeId, slot: q?.slot,
+  }));
+  return {
+    runId: ring.runId,
+    project: ring.project,
+    planId: ring.planId,
+    status: ring.status,
+    createdAt: ring.createdAt,
+    ring: ring.ring,
+    waves,
+    nodes,
+    summary: {
+      totalWaves: s.totalWaves ?? 0,
+      currentWave: s.currentWave ?? 0,
+      nodeCount: s.nodeCount ?? nodes.length,
+      doneCount: s.doneCount ?? 0,
+      slotsUsed: s.slotsUsed ?? 0,
+      quarantined,
+      usageText: s.usageText || '',
+    },
+    empty: Boolean(ring.empty),
+    emptyReason: ring.emptyReason ?? null,
+  };
+}
+
+export function slimDagListRun(run, { superseded = false } = {}) {
+  if (!run || typeof run !== 'object') return run;
+  const prs = Array.isArray(run.prs)
+    ? run.prs.map(pr => ({
+      nodeId: pr?.nodeId,
+      prUrl: pr?.prUrl,
+      ...(pr?.state ? { state: pr.state } : {}),
+      ...(pr?.mergeCommit ? { mergeCommit: pr.mergeCommit } : {}),
+      ...(pr?.mergedAt ? { mergedAt: pr.mergedAt } : {}),
+    }))
+    : undefined;
+  const ms = run.mobileSummary && typeof run.mobileSummary === 'object'
+    ? {
+      ...run.mobileSummary,
+      ...(run.mobileSummary.ring ? { ring: slimDagRing(run.mobileSummary.ring, { superseded }) } : {}),
+    }
+    : null;
+  return {
+    schema: run.schema,
+    runId: run.runId,
+    project: run.project,
+    planId: run.planId,
+    nodeId: run.nodeId,
+    role: run.role,
+    generation: run.generation,
+    attempt: run.attempt,
+    status: run.status,
+    ...(run.slot != null ? { slot: run.slot } : {}),
+    ...(run.failures ? { failures: run.failures } : {}),
+    ...(run.outcome != null ? { outcome: run.outcome } : {}),
+    ...(prs ? { prs } : {}),
+    createdAt: run.createdAt,
+    updatedAt: run.updatedAt,
+    ...(run.finishedAt ? { finishedAt: run.finishedAt } : {}),
+    remoteUrl: run.remoteUrl,
+    planDigest: run.planDigest,
+    authorizationSnapshot: run.authorizationSnapshot,
+    mobileSummary: ms,
+  };
+}
+
+const unreadableRun = error => error instanceof DagRunError
+  ? error
+  : new DagRunError('CORRUPT_STATE', `run 状态文件损坏（blocked_unknown 语义）：${error.message}`);
+
+function parseRunContents(contents) {
+  let raw;
+  try { raw = JSON.parse(contents); }
+  catch (error) { throw unreadableRun(error); }
+  if (!raw || typeof raw !== 'object' || !String(raw.runId ?? '').trim()) {
+    throw new DagRunError('CORRUPT_STATE', 'run 状态文件损坏：缺少 runId');
+  }
+  if (!snapshotIntact(raw.authorizationSnapshot)) {
+    const diag = grantDiagnostic(raw.authorizationSnapshot);
+    throw new DagRunError('CORRUPT_STATE', `run ${raw.runId} 授权快照 digest 校验失败（${diag.reason}）：${diag.message}`);
+  }
+  return raw;
 }
 
 async function preflightDesignRun({ loaded, project, store, resolveDesignCommit, smokeApprovedDesign, verifyDesign, onProgress = () => {}, depsCache = null }) {
@@ -697,8 +887,32 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
   createDepsCache = () => createVerifierDepsCache() } = {}) {
   // 存储惰性创建：控制台启动不碰磁盘，root 不可写时只有 DAG 接口报错，不影响其它功能。
   let lazy = injected || null;
+  const initialReadRuns = injected && typeof injected.readRuns === 'function' ? injected.readRuns : null;
   const storeProxy = new Proxy({}, { get: (_, key) => { lazy ||= createRunStore({ directory: storeDirectory }); const value = lazy[key]; return typeof value === 'function' ? value.bind(lazy) : value; } });
   const store = storeProxy;
+  let dirCache = null;
+  let dirCachePath = null;
+  const perRootCache = new WeakMap();
+  let cachedProjection = null;
+  let inflightProjection = null;
+
+  const ensureDirCache = directory => {
+    if (!directory || typeof directory !== 'string') return null;
+    if (!dirCache || dirCachePath !== directory) {
+      dirCachePath = directory;
+      dirCache = createIncrementalDirCache({
+        directory,
+        isEntryFile: name => name.endsWith('.json') && !name.startsWith('.'),
+        parseFile: parseRunContents,
+        onReadError: unreadableRun,
+        failClosed: true,
+        maxFiles: 8192,
+      });
+      cachedProjection = null;
+      inflightProjection = null;
+    }
+    return dirCache;
+  };
   const getRoot = (id, all = wrap(() => store.listRuns())) => {
     const run = all.find(item => item.runId === String(id));
     if (!run || run.nodeId !== ROOT_NODE) throw new DagServiceError('DAG run 不存在', 404);
@@ -738,29 +952,104 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     return created;
   }
   // 列表裁剪仅详情使用的大字段，保留授权快照和 App 进度摘要。
+  const toListRun = (run, mobileSummary) => ({
+    schema: run.schema, runId: run.runId, project: run.project, planId: run.planId,
+    nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt,
+    status: run.status, slot: run.slot, failures: run.failures, outcome: run.outcome,
+    prs: run.prs, createdAt: run.createdAt, updatedAt: run.updatedAt,
+    ...(run.finishedAt !== undefined ? { finishedAt: run.finishedAt } : {}),
+    remoteUrl: run.remoteUrl, planDigest: run.planDigest,
+    authorizationSnapshot: run.authorizationSnapshot,
+    mobileSummary: mobileSummary || null,
+  });
   const list = all => {
     const runs = all.filter(run => run.nodeId === ROOT_NODE);
     const summaries = new Map(mobileDagSummaries(runs, all).map(summary => [summary.runId, summary]));
-    return runs.map(run => ({
-      schema: run.schema, runId: run.runId, project: run.project, planId: run.planId,
-      nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt,
-      status: run.status, slot: run.slot, failures: run.failures, outcome: run.outcome,
-      prs: run.prs, createdAt: run.createdAt, updatedAt: run.updatedAt,
-      remoteUrl: run.remoteUrl, planDigest: run.planDigest,
-      authorizationSnapshot: run.authorizationSnapshot,
-      mobileSummary: summaries.get(String(run.runId)) || null,
-    }));
+    return runs.map(run => toListRun(run, summaries.get(String(run.runId))));
+  };
+  const listSlim = all => {
+    const items = list(all);
+    const latestIds = latestRingRunIds(items);
+    return items.map(item => slimDagListRun(item, { superseded: isSupersededRingRun(item, latestIds) }));
   };
   const get = (id, all) => {
     const run = getRoot(id, all);
     return { run, nodeRuns: all.filter(r => r.nodeId !== ROOT_NODE && belongsToRoot(r, run, all)) };
   };
+  const buildCachedSnapshot = async (all, revision) => {
+    if (cachedProjection && cachedProjection.revision === revision) return cachedProjection.view;
+    const roots = all.filter(run => run.nodeId === ROOT_NODE);
+    const grouped = groupNodeRunsByRoot(roots, all);
+    const latestIds = latestRingRunIds(roots.filter(run => String(run?.runId ?? '').trim()));
+    const fullList = [];
+    const slimList = [];
+    const detailById = new Map();
+    let computedSinceYield = 0;
+    for (const { run: rootRun, runId, mine } of grouped) {
+      detailById.set(String(rootRun.runId), { run: rootRun, nodeRuns: mine });
+      const superseded = isSupersededRingRun(rootRun, latestIds);
+
+      const hit = perRootCache.get(rootRun);
+      if (hit && hit.mineRefs.length === mine.length && hit.mineRefs.every((ref, idx) => ref === mine[idx])) {
+        fullList.push(hit.fullItem);
+        if (hit.superseded === superseded) {
+          slimList.push(hit.slimItem);
+        } else {
+          const slimItem = slimDagListRun(hit.fullItem, { superseded });
+          perRootCache.set(rootRun, { mineRefs: mine, fullItem: hit.fullItem, slimItem, superseded });
+          slimList.push(slimItem);
+        }
+        continue;
+      }
+      if (computedSinceYield >= 8) {
+        computedSinceYield = 0;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      const summary = runId ? summarizeSingleRoot(rootRun, mine) : null;
+      const fullItem = toListRun(rootRun, summary);
+      const slimItem = slimDagListRun(fullItem, { superseded });
+      perRootCache.set(rootRun, { mineRefs: mine, fullItem, slimItem, superseded });
+      fullList.push(fullItem);
+      slimList.push(slimItem);
+      computedSinceYield += 1;
+    }
+    const view = {
+      revision,
+      list: () => fullList,
+      listSlim: () => slimList,
+      get: id => {
+        const found = detailById.get(String(id));
+        if (!found) throw new DagServiceError('DAG run 不存在', 404);
+        return found;
+      },
+    };
+    cachedProjection = { revision, view };
+    return view;
+  };
+  const getOrBuildCachedSnapshot = (all, revision) => {
+    if (cachedProjection && cachedProjection.revision === revision) return Promise.resolve(cachedProjection.view);
+    if (inflightProjection && inflightProjection.revision === revision) return inflightProjection.promise;
+    const promise = buildCachedSnapshot(all, revision).finally(() => {
+      if (inflightProjection?.promise === promise) inflightProjection = null;
+    });
+    inflightProjection = { revision, promise };
+    return promise;
+  };
   return {
     list: () => list(store.listRuns()),
+    listSlim: () => listSlim(store.listRuns()),
     get: id => get(id, wrap(() => store.listRuns())),
     async readSnapshot() {
+      const activeStore = lazy || injected;
+      const customReadRuns = injected && typeof injected.readRuns === 'function' && injected.readRuns !== initialReadRuns;
+      const directory = !customReadRuns ? (activeStore ? activeStore.directory : storeDirectory) : null;
+      if (typeof directory === 'string' && directory) {
+        const cache = ensureDirCache(directory);
+        const snap = await cache.read();
+        return getOrBuildCachedSnapshot(snap.values, snap.revision);
+      }
       const all = typeof store.readRuns === 'function' ? await store.readRuns() : store.listRuns();
-      return { list: () => list(all), get: id => get(id, all) };
+      return { list: () => list(all), listSlim: () => listSlim(all), get: id => get(id, all) };
     },
     // 授权确认页数据源：只读加载已发布计划；planDigest 与 create() 同口径，确认页直接回传。
     async preview(project, planId) {

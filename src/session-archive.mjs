@@ -1,9 +1,12 @@
 // 调度会话存档：写穿 JSON 到 <AGENT_AUTOLOOP_HOME>/console-sessions/，
 // 控制台重启后会话留档可回溯、可一键继续。只接受 UUID 文件名，加载做形状校验。
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { createIncrementalDirCache } from './hub-state-cache.mjs';
 import { archivedTaskTitleText, taskTitleSource } from './session-title.mjs';
+
+export const ARCHIVE_STAMP = Symbol.for('autoloop.archive.stamp');
+export const ARCHIVE_SEARCH_SUMMARY = Symbol.for('autoloop.archive.searchSummary');
 
 export class ArchiveError extends Error {
   constructor(message, { status = 400 } = {}) { super(message); this.name = 'ArchiveError'; this.status = status; }
@@ -61,11 +64,28 @@ function truncateMessages(record) {
 }
 
 export class SessionArchive {
+  #dirCache = null;
+  #cachedLoad = null;
+
   // retention 参数仅作兼容保留：已完成历史默认折叠、可查看，绝不按保留条数自动删除（2026-11-16 已确认决策 7）。
-  constructor(root, { retention = null, now = () => new Date() } = {}) {
+  constructor(root, { retention = null, now = () => new Date(), maxCachedFiles = 2048 } = {}) {
     this.root = root ? path.join(root, 'console-sessions') : null;
     this.retention = retention;
     this.now = now;
+    if (this.root) {
+      this.#dirCache = createIncrementalDirCache({
+        directory: this.root,
+        isEntryFile: name => name.endsWith('.json') && ID_PATTERN.test(name.replace(/\.json$/, '')),
+        failClosed: false,
+        maxFiles: maxCachedFiles,
+        parseFile: (contents, _name, stamp) => {
+          const record = normalizeRecord(JSON.parse(contents));
+          Object.defineProperty(record, ARCHIVE_STAMP, { value: stamp, enumerable: false });
+          Object.defineProperty(record, ARCHIVE_SEARCH_SUMMARY, { value: archiveSearchSummary(record), enumerable: false });
+          return record;
+        },
+      });
+    }
   }
 
   #file(id) {
@@ -80,6 +100,8 @@ export class SessionArchive {
     const tmp = `${file}.tmp-${process.pid}`;
     writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
     renameSync(tmp, file);
+    this.#dirCache?.invalidate(`${record.id}.json`);
+    this.#cachedLoad = null;
   }
 
   async save(input) {
@@ -102,28 +124,45 @@ export class SessionArchive {
     const sessions = [];
     const errors = [];
     if (!this.root) return { sessions, errors };
-    let files;
-    // 启动恢复须先标记旧 active 记录，再让并发列表读取。
-    try { files = (markActive ? readdirSync(this.root) : await readdir(this.root)).filter(name => name.endsWith('.json') && ID_PATTERN.test(name.replace(/\.json$/, ''))); }
-    catch { return { sessions, errors }; }
-    for (const name of files) {
-      const id = name.replace(/\.json$/, '');
-      try {
-        const file = path.join(this.root, name);
-        const contents = markActive ? readFileSync(file, 'utf8') : await readFile(file, 'utf8');
-        const record = normalizeRecord(JSON.parse(contents));
-        if (markActive && record.endStatus === 'active') {
-          record.endStatus = 'interrupted';
-          record.updatedAt = this.now().toISOString();
-          try { this.#write(record); } catch { /* 写回失败只影响标记，不影响展示 */ }
+    if (markActive) {
+      let files;
+      // 启动恢复须先标记旧 active 记录，再让并发列表读取。
+      try { files = readdirSync(this.root).filter(name => name.endsWith('.json') && ID_PATTERN.test(name.replace(/\.json$/, ''))); }
+      catch { return { sessions, errors }; }
+      for (const name of files) {
+        try {
+          const file = path.join(this.root, name);
+          const record = normalizeRecord(JSON.parse(readFileSync(file, 'utf8')));
+          if (record.endStatus === 'active') {
+            record.endStatus = 'interrupted';
+            record.updatedAt = this.now().toISOString();
+            try { this.#write(record); } catch { /* 写回失败只影响标记，不影响展示 */ }
+          }
+          sessions.push(record);
+        } catch (error) {
+          errors.push(`${name}：${error.message}`);
         }
-        sessions.push(record);
-      } catch (error) {
-        errors.push(`${name}：${error.message}`);
       }
+      this.#dirCache?.invalidate();
+      this.#cachedLoad = null;
+      sessions.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+      return { sessions, errors };
     }
-    sessions.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
-    return { sessions, errors };
+
+    let snap;
+    try { snap = await this.#dirCache.read(); }
+    catch { return { sessions, errors }; }
+    if (this.#cachedLoad && this.#cachedLoad.revision === snap.revision) {
+      return {
+        sessions: [...this.#cachedLoad.sessions],
+        errors: [...this.#cachedLoad.errors],
+        revision: snap.revision,
+      };
+    }
+    const sorted = [...snap.values].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    const formattedErrors = snap.errors.map(({ name, error }) => `${name}：${error.message}`);
+    this.#cachedLoad = { revision: snap.revision, sessions: sorted, errors: formattedErrors };
+    return { sessions: [...sorted], errors: [...formattedErrors], revision: snap.revision };
   }
 
 
