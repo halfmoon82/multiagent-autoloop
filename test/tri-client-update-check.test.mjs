@@ -501,7 +501,7 @@ test('网页管理后台：完整保留「交给会话处理」，预填无 && �
   assert.equal(ghFallbackView.switchSource, 'oss');
   assert.equal(ghFallbackView.switchLabel, '重试 OSS 源');
 
-  // 恶意 releaseUrl（如 javascript:）在前端视图模型层即被拦截回退为受信任 GitHub tag 地址
+  // 恶意 releaseUrl（如 javascript:）在前端视图模型层即被拦截回退为受信任且当前可解析的兼容 GitHub tag 地址
   const xssView = webUpdateView({
     status: 'update-available',
     current: '2.0.0',
@@ -511,7 +511,66 @@ test('网页管理后台：完整保留「交给会话处理」，预填无 && �
     releaseUrl: 'javascript:alert(1)',
     notes: 'n',
   });
-  assert.equal(xssView.releaseUrl, 'https://github.com/halfmoon82/nomoto/releases/tag/v2.1.0');
+  assert.equal(xssView.releaseUrl, 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.1.0');
+
+  // 线上更名前复制命令与缺省回退链接必须使用可解析的旧名 halfmoon82/multiagent-autoloop（更名后 GitHub 自动 301 重定向），且未提供归档包地址时不编造路径
+  assert.match(cmd, /https:\/\/github\.com\/halfmoon82\/multiagent-autoloop\.git/);
+  assert.doesNotMatch(cmd, /halfmoon82\/nomoto\.git/);
+  const barePrompt = handoffPrompt({ tag: 'v2.1.0' });
+  assert.match(barePrompt, /https:\/\/github\.com\/halfmoon82\/multiagent-autoloop\/releases\/tag\/v2\.1\.0/);
+  assert.doesNotMatch(barePrompt, /releases\/v2\.1\.0\/multiagent-autoloop-2\.1\.0\.tar\.gz/);
+});
+
+test('线上更名前兼容合成地址与精确主机判定：清单缺省 GitHub 链接用旧名防 404，移动端源识别与切源不误标', async () => {
+  const minimalCatalog = {
+    schema: 1,
+    releases: [
+      {
+        tag: 'app-v2.1.0',
+        version: '2.1.0',
+        notes: '仅给 OSS 相对路径',
+        assets: [
+          {
+            name: 'nomoto-2026-12-11-v2.1.0.apk',
+            path: 'releases/app-v2.1.0/nomoto-2026-12-11-v2.1.0.apk',
+            sha256: SAMPLE_APK_SHA,
+          },
+        ],
+      },
+    ],
+  };
+  const norm = normalizeCatalogReleases(minimalCatalog);
+  assert.equal(norm[0].html_url, 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/app-v2.1.0');
+  assert.equal(norm[0].assets[0].githubUrl, 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v2.1.0/nomoto-2026-12-11-v2.1.0.apk');
+  assert.equal(norm[0].assets[0].githubSha256Url, 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v2.1.0/nomoto-2026-12-11-v2.1.0.apk.sha256');
+
+  const noHtmlEval = evaluateReleases({
+    releases: [{ tag_name: 'v2.1.0', html_url: '', body: 'ok', draft: false, prerelease: false, assets: [] }],
+    kind: 'console',
+    current: '2.0.0',
+  });
+  assert.equal(noHtmlEval.releaseUrl, 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.1.0');
+
+  const ghChecked = await checkDualSourceUpdate({
+    kind: 'console',
+    current: '2.0.0',
+    source: 'github',
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => sampleGithubReleases() }),
+  });
+  assert.equal(ghChecked.sourceUrl, 'https://github.com/halfmoon82/multiagent-autoloop');
+
+  // 路径中含 nomoto.socialmore.net 子串的 GitHub URL 不得被误判为 OSS 源；仅单源存在时切源不虚标
+  const trickyGhApk = {
+    name: 'nomoto-v2.1.0.apk',
+    url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v2.1.0/nomoto.socialmore.net.apk',
+    sha256Url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v2.1.0/nomoto.socialmore.net.apk.sha256',
+    githubUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v2.1.0/nomoto.socialmore.net.apk',
+    githubSha256Url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v2.1.0/nomoto.socialmore.net.apk.sha256',
+  };
+  const trickyView = mobileUpdateView({ status: 'update-available', tag: 'app-v2.1.0', apk: trickyGhApk }, '2.0.0');
+  assert.equal(trickyView.source, 'github');
+  const switchedMissingOss = selectApkSource({ ...trickyGhApk, source: 'github' }, 'oss');
+  assert.equal(switchedMissingOss.source, 'github');
 });
 
 test('Android 存量 <=2.0.0 协商兼容（0 UPDATE_BAD_URL + OSS 浏览器逃生门）与新版 >=2.1.0 双源互备（含 HTTP 路由实测）', async t => {

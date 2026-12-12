@@ -20,11 +20,11 @@ function sanitizeAllowedUrl(rawUrl, fallback = '') {
   }
 }
 
-/** 更新命令只由校验过的 tag 拼出：按行分步单条执行、不含串链符，保持主工作区常驻 main（不切游离 HEAD）。 */
+/** 更新命令只由校验过的 tag 拼出：按行分步单条执行、不含串链符，保持主工作区常驻 main（不切游离 HEAD）；使用更名前后均可解析/重定向的旧仓库地址。 */
 export function updateCommand(tag) {
   if (!TAG_RE.test(String(tag))) throw new TypeError(`不是合法的控制台 tag：${tag}`);
   return [
-    `git fetch https://github.com/${UPDATE_REPO}.git main --tags`,
+    `git fetch https://github.com/${LEGACY_UPDATE_REPO}.git main --tags`,
     'git checkout main',
     `git merge --ff-only ${tag}`,
     'npm install',
@@ -34,20 +34,23 @@ export function updateCommand(tag) {
 /** 「交给会话处理」预填的首轮提示词：无串链分步命令、保持 main 常驻、兼容归档包部署、重启前先向用户确认。 */
 export function handoffPrompt({ tag, releaseUrl, notes, source, tarballUrl, sha256Url } = {}) {
   const command = updateCommand(tag);
-  const version = String(tag).slice(1);
-  const activeSource = source === 'oss' ? `自有 OSS（${OSS_ORIGIN}/）` : `GitHub（${UPDATE_REPO}）`;
-  const safeRelease = sanitizeAllowedUrl(releaseUrl, `https://github.com/${UPDATE_REPO}/releases/tag/${tag}`);
-  const archiveTarball = sanitizeAllowedUrl(tarballUrl, `${OSS_ORIGIN}/releases/${tag}/multiagent-autoloop-${version}.tar.gz`);
-  const archiveSha = sanitizeAllowedUrl(sha256Url, `${OSS_ORIGIN}/releases/${tag}/SHA256SUMS-${version}`);
+  const activeSource = source === 'oss' ? `自有 OSS（${OSS_ORIGIN}/）` : `GitHub（${LEGACY_UPDATE_REPO}）`;
+  const safeRelease = sanitizeAllowedUrl(releaseUrl, `https://github.com/${LEGACY_UPDATE_REPO}/releases/tag/${tag}`);
+  const archiveTarball = sanitizeAllowedUrl(tarballUrl, '');
+  const archiveSha = sanitizeAllowedUrl(sha256Url, '');
   const lines = [
     `把控制台更新到 ${tag} 并重启（实际检查源：${activeSource}）。`,
     `发布说明：${safeRelease}`,
     '请按以下分步命令逐条单独执行（禁止串链执行，保持主工作区常驻 main 分支，不得切游离 HEAD）：',
-    '【Git 部署目录】逐条单独执行（若线上尚未完成更名切换导致 nomoto.git 未解析，首条可改用等价旧地址 https://github.com/halfmoon82/multiagent-autoloop.git）：',
+    '【Git 部署目录】逐条单独执行（兼容地址更名前可直接拉取，更名为 halfmoon82/nomoto 后由 GitHub 自动重定向）：',
     command,
-    '【归档包部署目录】若当前运行目录非 Git 仓库，单独下载发行归档包并核对 SHA-256 通过后再覆盖文件：',
-    `归档包地址：${archiveTarball}`,
-    `SHA-256 校验文件：${archiveSha}`,
+    ...(archiveTarball
+      ? [
+          '【归档包部署目录】若当前运行目录非 Git 仓库，单独下载发行归档包并核对 SHA-256 通过后再覆盖文件：',
+          `归档包地址：${archiveTarball}`,
+          ...(archiveSha ? [`SHA-256 校验文件：${archiveSha}`] : []),
+        ]
+      : ['【归档包部署目录】若当前运行目录非 Git 仓库，请从上方发布说明页下载对应版本发行归档包并核对 SHA-256 通过后再覆盖文件。']),
     '更新后单独运行 npm test 核验；重启前先向我确认，征得同意后再执行安全重启并汇报版本与结果。',
   ];
   if (notes) lines.push('', '更新说明（摘自 release）：', String(notes).slice(0, 600));
@@ -63,13 +66,14 @@ export function pickConsoleProject(projects, repoPath) {
 
 function formatSourceLabel(result) {
   const source = result?.source === 'oss' ? 'oss' : 'github';
+  const ghOrigin = sanitizeAllowedUrl(result?.sourceUrl, `https://github.com/${LEGACY_UPDATE_REPO}`);
   if (source === 'oss') {
-    return `${OSS_ORIGIN}/（国内默认 OSS，备用 ${UPDATE_REPO}）`;
+    return `${OSS_ORIGIN}/（国内默认 OSS，备用 ${LEGACY_UPDATE_REPO}）`;
   }
   if (result?.fallbackUsed) {
-    return `https://github.com/${UPDATE_REPO}（首选源不可达，已自动回退 GitHub 备用源）`;
+    return `${ghOrigin}（首选源不可达，已自动回退 GitHub 备用源）`;
   }
-  return `https://github.com/${UPDATE_REPO}（GitHub Releases，备用 nomoto.socialmore.net）`;
+  return `${ghOrigin}（GitHub Releases，备用 nomoto.socialmore.net）`;
 }
 
 /** 把接口返回转成界面状态：{ tone: 'ok'|'new'|'err'|'idle', badge, title, ... } */
@@ -92,7 +96,7 @@ export function updateView(result) {
       title: `发现新版本 ${result.tag}（当前 v${result.current}）。`,
       notes: result.notes || '',
       tag: result.tag,
-      releaseUrl: sanitizeAllowedUrl(result.releaseUrl, `https://github.com/${UPDATE_REPO}/releases/tag/${result.tag}`),
+      releaseUrl: sanitizeAllowedUrl(result.releaseUrl, `https://github.com/${LEGACY_UPDATE_REPO}/releases/tag/${result.tag}`),
       repoPath: result.repoPath || '',
       source,
       sourceLabel,

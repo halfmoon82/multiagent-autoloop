@@ -39,12 +39,24 @@ export async function requestUpdateCheck(client, current, { fetchImpl, source, s
   return payload && typeof payload === 'object' ? payload : { status: 'error', error: 'bad-response', message: '控制台返回内容无法解析，请重试' };
 }
 
-/** 在已下发的双源 APK 信息中切换首选下载源（不触碰 WebView 外域请求）。 */
+function isOssHostUrl(rawUrl) {
+  try {
+    return new URL(String(rawUrl || '')).hostname.toLowerCase() === APP_OSS_HOST;
+  } catch {
+    return false;
+  }
+}
+
+/** 在已下发的双源 APK 信息中切换首选下载源（不触碰 WebView 外域请求；目标源缺失时保留原源不虚标）。 */
 export function selectApkSource(apk, targetSource) {
   if (!apk || typeof apk !== 'object') return null;
   if (targetSource !== 'oss' && targetSource !== 'github') return apk;
-  const url = targetSource === 'oss' ? (apk.ossUrl || apk.url) : (apk.githubUrl || apk.url);
-  const sha256Url = targetSource === 'oss' ? (apk.ossSha256Url || apk.sha256Url) : (apk.githubSha256Url || apk.sha256Url);
+  const hasTarget = targetSource === 'oss'
+    ? Boolean(apk.ossUrl && apk.ossSha256Url)
+    : Boolean(apk.githubUrl && apk.githubSha256Url);
+  if (!hasTarget) return apk;
+  const url = targetSource === 'oss' ? apk.ossUrl : apk.githubUrl;
+  const sha256Url = targetSource === 'oss' ? apk.ossSha256Url : apk.githubSha256Url;
   const candidates = Array.isArray(apk.sources)
     ? [...apk.sources].sort((a, b) => (a?.source === targetSource ? -1 : b?.source === targetSource ? 1 : 0))
     : undefined;
@@ -62,16 +74,17 @@ export function updateView(result, current) {
   if (!result || typeof result !== 'object') return { tone: 'err', badge: '检查失败', title: '检查更新失败，请重试。', retry: true };
   const hasExplicitSource = result.source === 'oss' || result.source === 'github';
   if (result.status === 'up-to-date') {
-    const srcNote = hasExplicitSource ? `（检查源：${result.source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/nomoto'}）` : '';
+    const srcNote = hasExplicitSource ? `（检查源：${result.source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/multiagent-autoloop'}）` : '';
     return { tone: 'ok', badge: '已是最新', title: `当前 v${current} 已是最新版本${srcNote}。` };
   }
   if (result.status === 'no-release') return { tone: 'ok', badge: '无发布', title: `当前还没有 App 的正式 release（当前 v${current}）。` };
   if (result.status === 'update-available') {
     const apk = result.apk && /^https:\/\//.test(String(result.apk.url || '')) ? result.apk : null;
     const installable = Boolean(apk && /^https:\/\//.test(String(apk.sha256Url || '')));
-    const source = result.source === 'oss' || String(apk?.url || '').includes(APP_OSS_HOST) ? 'oss' : 'github';
-    const sourceHost = source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/nomoto';
-    const sourceText = hasExplicitSource || String(apk?.url || '').includes(APP_OSS_HOST)
+    const apkIsOss = isOssHostUrl(apk?.url);
+    const source = result.source === 'oss' || apkIsOss ? 'oss' : 'github';
+    const sourceHost = source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/multiagent-autoloop';
+    const sourceText = hasExplicitSource || apkIsOss
       ? ` · 实际下载源：${sourceHost}${result.fallbackUsed ? '（已自动回退备用源）' : ''}`
       : '';
     const safeReleaseUrl = /^https:\/\//.test(String(result.releaseUrl || '')) ? result.releaseUrl : '';

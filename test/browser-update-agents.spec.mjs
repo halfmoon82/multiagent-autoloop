@@ -63,7 +63,7 @@ try {
   await page.getByRole('button', { name: '已复制' }).waitFor();
   assert.equal(
     await page.evaluate(() => navigator.clipboard.readText()),
-    'git fetch https://github.com/halfmoon82/nomoto.git main --tags\ngit checkout main\ngit merge --ff-only v999.0.0\nnpm install',
+    'git fetch https://github.com/halfmoon82/multiagent-autoloop.git main --tags\ngit checkout main\ngit merge --ff-only v999.0.0\nnpm install',
   );
 
   // 交给会话处理：只打开新建会话对话框并预填，不创建会话

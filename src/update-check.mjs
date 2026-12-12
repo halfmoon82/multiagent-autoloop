@@ -107,7 +107,7 @@ export function normalizeCatalogReleases(payload, ossOrigin = OSS_ORIGIN) {
         || resolveUrlCandidate(`releases/${tag}/${name}`, ossOrigin);
       const githubUrl = resolveUrlCandidate(item.githubUrl || item.github_url, ossOrigin)
         || (directUrl && new URL(directUrl).hostname.toLowerCase() === 'github.com' ? directUrl : null)
-        || `https://github.com/${RELEASE_REPO}/releases/download/${tag}/${name}`;
+        || `https://github.com/${LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}`;
       const hasSha = HEX64.test(String(item.sha256 || '').trim())
         || shaAssetNames.has(`${name}.sha256`)
         || Boolean(item.sha256Url || item.ossSha256Url || item.githubSha256Url);
@@ -115,7 +115,7 @@ export function normalizeCatalogReleases(payload, ossOrigin = OSS_ORIGIN) {
         ? (resolveUrlCandidate(item.ossSha256Url || item.sha256Url, ossOrigin) || resolveUrlCandidate(`releases/${tag}/${name}.sha256`, ossOrigin))
         : null;
       const githubSha256Url = hasSha
-        ? (resolveUrlCandidate(item.githubSha256Url, ossOrigin) || `https://github.com/${RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
+        ? (resolveUrlCandidate(item.githubSha256Url, ossOrigin) || `https://github.com/${LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
         : null;
       assets.push({
         name,
@@ -148,7 +148,7 @@ export function normalizeCatalogReleases(payload, ossOrigin = OSS_ORIGIN) {
     const htmlUrl = String(entry.releaseUrl || entry.html_url || entry.githubReleaseUrl || '').trim();
     out.push({
       tag_name: tag,
-      html_url: isAllowedUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${RELEASE_REPO}/releases/tag/${tag}`,
+      html_url: isAllowedUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${LEGACY_RELEASE_REPO}/releases/tag/${tag}`,
       body: bodyText,
       draft: Boolean(entry.draft),
       prerelease: Boolean(entry.prerelease),
@@ -224,7 +224,7 @@ export function evaluateReleases({ releases, kind, current, preferredSource = 'g
   const result = {
     status: behind ? 'update-available' : 'up-to-date',
     kind, current, latest: best.version, tag: best.release.tag_name,
-    releaseUrl: isAllowedUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${RELEASE_REPO}/releases/tag/${best.release.tag_name}`,
+    releaseUrl: isAllowedUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${LEGACY_RELEASE_REPO}/releases/tag/${best.release.tag_name}`,
     notes: trimNotes(best.release.body),
   };
   if (behind && kind === 'app') result.apk = pickApk(best.release, best.version, preferredSource);
@@ -340,7 +340,7 @@ export async function checkDualSourceUpdate({
       return {
         ...evaluated,
         source: candidate,
-        sourceUrl: candidate === 'oss' ? OSS_ORIGIN : `https://github.com/${RELEASE_REPO}`,
+        sourceUrl: candidate === 'oss' ? OSS_ORIGIN : `https://github.com/${LEGACY_RELEASE_REPO}`,
         preferredSource,
         fallbackUsed: i > 0,
         ...(i > 0 && firstFailure ? { fallbackReason: firstFailure.error } : {}),

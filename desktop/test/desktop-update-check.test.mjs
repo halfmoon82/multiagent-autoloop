@@ -151,7 +151,7 @@ test('桌面主进程 <=1.5s 双源探活：国内命中 OSS、超时自动回�
   assert.equal(fallbackRes.source, 'github');
   assert.equal(fallbackRes.fallbackUsed, true);
 
-  // 手动指定 GitHub 源
+  // 手动指定 GitHub 源：sourceUrl 使用当前可解析的旧名（更名后 GitHub 自动重定向）
   const manualGh = await checkDesktopUpdate({
     current: '2.0.0',
     source: 'github',
@@ -161,7 +161,28 @@ test('桌面主进程 <=1.5s 双源探活：国内命中 OSS、超时自动回�
     },
   });
   assert.equal(manualGh.source, 'github');
+  assert.equal(manualGh.sourceUrl, 'https://github.com/halfmoon82/multiagent-autoloop');
   assert.equal(manualGh.fallbackUsed, false);
+
+  // 清单未显式提供 githubUrl/releaseUrl 时，桌面端合成的回退地址使用可解析旧名防更名前 404
+  const minimalOss = await checkDesktopUpdate({
+    current: '2.0.0',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        schema: 1,
+        releases: [{
+          tag: 'desktop-v2.1.0',
+          notes: 'minimal',
+          assets: [{ name: 'NoMoTo-2.1.0-arm64.dmg', path: 'releases/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg', sha256: DMG_SHA }],
+        }],
+      }),
+    }),
+  });
+  assert.equal(minimalOss.releaseUrl, 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v2.1.0');
+  assert.equal(minimalOss.dmg.githubUrl, 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg');
+  assert.equal(minimalOss.dmg.githubSha256Url, 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg.sha256');
 });
 
 test('流式 DMG 下载与 .dmg.sha256 校验：首选失败回退备用源、SHA-256 不符或超 300MB 或非白名单域名一律阻断并清零半成品', async t => {
@@ -268,7 +289,25 @@ test('流式 DMG 下载与 .dmg.sha256 校验：首选失败回退备用源、SH
     }),
     error => error.code === 'DMG_BAD_URL',
   );
-  assert.equal(redirectSeen.some(u => u.includes('evil.com')), false);
+  assert.deepEqual(redirectSeen.map(u => new URL(u).hostname), ['github.com', 'github.com']);
+
+  // 6) 路径中含 nomoto.socialmore.net 子串的 GitHub 下载地址在未显式传 source 时按 URL hostname 精确归属 github
+  const hostCheckDir = path.join(dir, 'host-exact');
+  const ghSubstr = await downloadAndVerifyDesktopDmg({
+    dmg: {
+      name: 'NoMoTo-2.1.0-arm64.dmg',
+      sources: [{
+        url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/desktop-v2.1.0/nomoto.socialmore.net-NoMoTo-2.1.0-arm64.dmg',
+        sha256Url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/desktop-v2.1.0/nomoto.socialmore.net-NoMoTo-2.1.0-arm64.dmg.sha256',
+      }],
+    },
+    destDir: hostCheckDir,
+    fetchImpl: async url => {
+      if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-2.1.0-arm64.dmg\n` };
+      return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT; })() };
+    },
+  });
+  assert.equal(ghSubstr.source, 'github');
 });
 
 test('桌面应用菜单、菜单栏与 Preload/Shell IPC 闭环：支持「检查桌面端更新…」且拒绝控制台视图越权调用', async t => {
@@ -341,9 +380,11 @@ test('桌面应用菜单、菜单栏与 Preload/Shell IPC 闭环：支持「检�
   await app.start();
   await app.unlock();
 
-  // 顶部应用菜单与菜单栏托盘菜单均包含「检查桌面端更新…」
+  // 顶部应用菜单与菜单栏托盘菜单均包含「检查桌面端更新…」，并保留 macOS 标准隐藏/最小化窗口角色
   const flatAppLabels = (appMenuTemplate || []).flatMap(item => [item.label, ...(item.submenu || []).map(sub => sub.label)]);
+  const flatAppRoles = (appMenuTemplate || []).flatMap(item => (item.submenu || []).map(sub => sub.role).filter(Boolean));
   assert.ok(flatAppLabels.includes('检查桌面端更新…'), '顶部应用菜单必须包含「检查桌面端更新…」');
+  assert.ok(flatAppRoles.includes('hide') && flatAppRoles.includes('minimize'), '顶部应用菜单须保留 macOS 标准隐藏与最小化角色');
   assert.ok((trayMenuTemplate || []).some(item => item.label === '检查桌面端更新…'), '菜单栏托盘菜单必须包含「检查桌面端更新…」');
 
   // Preload + Shell 控制器仅对 shell 暴露桌面更新接口，控制台视图不可越权调用

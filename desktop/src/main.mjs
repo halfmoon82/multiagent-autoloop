@@ -1108,7 +1108,7 @@ function normalizeDesktopCatalog(payload, ossOrigin = DESKTOP_OSS_ORIGIN) {
         || resolveDesktopUrl(`releases/${tag}/${name}`, ossOrigin);
       const githubUrl = resolveDesktopUrl(item.githubUrl || item.github_url, ossOrigin)
         || (direct && new URL(direct).hostname.toLowerCase() === 'github.com' ? direct : null)
-        || `https://github.com/${DESKTOP_RELEASE_REPO}/releases/download/${tag}/${name}`;
+        || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}`;
       const hasSha = /^[0-9a-fA-F]{64}$/.test(String(item.sha256 || '').trim())
         || shaNames.has(`${name}.sha256`)
         || Boolean(item.sha256Url || item.ossSha256Url || item.githubSha256Url);
@@ -1116,7 +1116,7 @@ function normalizeDesktopCatalog(payload, ossOrigin = DESKTOP_OSS_ORIGIN) {
         ? (resolveDesktopUrl(item.ossSha256Url || item.sha256Url, ossOrigin) || resolveDesktopUrl(`releases/${tag}/${name}.sha256`, ossOrigin))
         : null;
       const githubSha256Url = hasSha
-        ? (resolveDesktopUrl(item.githubSha256Url, ossOrigin) || `https://github.com/${DESKTOP_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
+        ? (resolveDesktopUrl(item.githubSha256Url, ossOrigin) || `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/download/${tag}/${name}.sha256`)
         : null;
       assets.push({
         name,
@@ -1148,7 +1148,7 @@ function normalizeDesktopCatalog(payload, ossOrigin = DESKTOP_OSS_ORIGIN) {
     const htmlUrl = String(entry.releaseUrl || entry.html_url || '').trim();
     out.push({
       tag_name: tag,
-      html_url: isAllowedDesktopUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${DESKTOP_RELEASE_REPO}/releases/tag/${tag}`,
+      html_url: isAllowedDesktopUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/tag/${tag}`,
       body: bodyText,
       draft: Boolean(entry.draft),
       prerelease: Boolean(entry.prerelease),
@@ -1179,7 +1179,7 @@ function evaluateDesktopReleases(releases, current, preferredSource) {
     current,
     latest: best.version,
     tag: best.release.tag_name,
-    releaseUrl: isAllowedDesktopUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${DESKTOP_RELEASE_REPO}/releases/tag/${best.release.tag_name}`,
+    releaseUrl: isAllowedDesktopUpdateUrl(htmlUrl) ? htmlUrl : `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}/releases/tag/${best.release.tag_name}`,
     notes,
   };
   if (behind) {
@@ -1289,7 +1289,7 @@ export async function checkDesktopUpdate({
           return {
             ...evaluateDesktopReleases(releases, current, 'github'),
             source: 'github',
-            sourceUrl: `https://github.com/${DESKTOP_RELEASE_REPO}`,
+            sourceUrl: `https://github.com/${DESKTOP_LEGACY_RELEASE_REPO}`,
             preferredSource,
             fallbackUsed: i > 0,
           };
@@ -1443,7 +1443,7 @@ export async function downloadAndVerifyDesktopDmg({
         sha256Path: finalShaPath,
         sha256: actualSha,
         sizeBytes,
-        source: candidate.source || (candidate.url.includes('nomoto.socialmore.net') ? 'oss' : 'github'),
+        source: candidate.source || (new URL(candidate.url).hostname.toLowerCase() === 'nomoto.socialmore.net' ? 'oss' : 'github'),
       };
     } catch (error) {
       if (fd !== null) {
@@ -1732,6 +1732,10 @@ export function createDesktopApp({
             },
           },
           { type: 'separator' },
+          { role: 'hide' },
+          { role: 'hideOthers' },
+          { role: 'unhide' },
+          { type: 'separator' },
           { label: '彻底退出 NoMoTo', accelerator: 'CmdOrCtrl+Q', click: () => { quit(); } },
         ],
       },
@@ -1745,6 +1749,23 @@ export function createDesktopApp({
           { role: 'copy' },
           { role: 'paste' },
           { role: 'selectAll' },
+        ],
+      },
+      {
+        label: '视图',
+        submenu: [
+          { role: 'reload' },
+          { role: 'togglefullscreen' },
+        ],
+      },
+      {
+        label: '窗口',
+        submenu: [
+          { role: 'minimize' },
+          { role: 'zoom' },
+          { type: 'separator' },
+          { role: 'front' },
+          { role: 'close' },
         ],
       },
     ];
