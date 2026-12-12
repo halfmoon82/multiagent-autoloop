@@ -13,6 +13,7 @@ import { loadConsoleConfig } from './config.mjs';
 import { verifyDocsOnlyPush } from './protected-push.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { SessionArchive } from './session-archive.mjs';
@@ -941,10 +942,23 @@ export class SchedulingSessionManager {
     this.sessions.set(record.id, record);
     // 续跑接上的决策卡立刻写到新会话名下：下一次续跑读的是本会话的旁车，不能等到出新卡或选定才落盘。
     if (record.decisions && continuedFrom) this.#saveDecisions(record);
-    child.stderr.on('data', chunk => {
-      stderrTail = (stderrTail + chunk.toString()).slice(-4096);
+    const stderrDecoder = new StringDecoder('utf8');
+    const appendStderr = text => {
+      if (!text) return;
+      stderrTail = `${stderrTail}${text}`;
+      if (stderrTail.length > 4096) {
+        stderrTail = stderrTail.slice(-4096);
+        const first = stderrTail.charCodeAt(0);
+        if (first >= 0xDC00 && first <= 0xDFFF) stderrTail = stderrTail.slice(1);
+      }
       // stdout and stderr can drain in either order during process exit.
       if (record.closed && authenticationFailure(stderrTail)) this.#recordRuntimeValidation(record, false, { message: stderrTail });
+    };
+    child.stderr.on('data', chunk => {
+      appendStderr(typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk));
+    });
+    child.stderr.on('end', () => {
+      appendStderr(stderrDecoder.end());
     });
 
     const touch = note => { record.updatedAt = this.now().toISOString(); return note; };

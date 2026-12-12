@@ -58,18 +58,46 @@ export function nodeCard(node, { selected = false, cls = 'dag-node', runId = '' 
   return progressNodeCard({ ...node, usageText: formatUsage(node.usage) }, { selected, cls, runId, key: 'dagNode' });
 }
 
+const reportedText = (...values) => {
+  for (const value of values) {
+    const text = typeof value === 'string' ? value.trim() : '';
+    if (text && text !== '未上报') return text;
+  }
+  return '未上报';
+};
+
 function dagView(detail) {
   if (!detail.progress) return buildDagView(detail);
   const progress = detail.progress;
-  const nodes = progress.nodes.map(node => ({
-    ...node, agent: '未上报', model: '未上报', usageText: '未上报',
-    prUrl: safeHref(node.prUrl), summary: node.summary || '暂无任务摘要',
-  }));
+  const ring = detail.run?.mobileSummary?.ring;
+  const ringById = new Map(
+    (Array.isArray(ring?.nodes) ? ring.nodes : [])
+      .filter(item => item && typeof item === 'object' && item.id != null)
+      .map(item => [String(item.id), item]),
+  );
+  const nodes = progress.nodes.map(node => {
+    const reported = ringById.get(String(node.id));
+    const summed = node.usage ? sumUsage([{ usage: node.usage }]) : null;
+    const progressUsage = summed && (summed.reported || node.usage.unreportable || node.usage.noModel)
+      ? formatUsage({ ...summed, unreportable: node.usage.unreportable, noModel: node.usage.noModel })
+      : '';
+    return {
+      ...node,
+      agent: reportedText(reported?.agent, node.agent),
+      model: reportedText(reported?.model, node.model),
+      usageText: reportedText(reported?.usageText, node.usageText, progressUsage),
+      slot: node.slot ?? reported?.slot ?? null,
+      branch: node.branch || reported?.branch || '',
+      prUrl: safeHref(node.prUrl || reported?.prUrl),
+      summary: node.summary || reported?.summary || '暂无任务摘要',
+    };
+  });
   const byId = new Map(nodes.map(node => [node.id, node]));
+  const runUsage = reportedText(ring?.summary?.usageText, detail.run?.mobileSummary?.usageText, progress.usageText);
   return {
     ...progress, nodes, segmentNote: '颜色 = 波次 · 深浅 = 完成度',
     groups: progress.groups.map(group => ({ ...group, nodes: group.nodes.map(id => byId.get(id)).filter(Boolean) })),
-    usageText: '本次运行 · 费用与 Token 未上报',
+    usageText: runUsage === '未上报' ? '本次运行 · 费用与 Token 未上报' : (runUsage.startsWith('本次运行') ? runUsage : `本次运行 · ${runUsage}`),
     metrics: [
       ['当前波次', `${progress.extra.currentWave} / ${progress.extra.totalWaves}`],
       ['已完成', `${progress.extra.doneCount} / ${progress.extra.nodeCount}`],
@@ -77,6 +105,9 @@ function dagView(detail) {
     detailFacts: node => [
       ['槽位', node.slot != null ? `dag-slot-${node.slot}` : '未占用'],
       ['分支', node.branch || '未创建'],
+      ['执行 Agent', node.agent],
+      ['模型', node.model],
+      ['费用 / Token', node.usageText],
       ['证据', node.prUrl ? '查看 PR' : '暂无 PR', node.prUrl],
     ],
     detailContracts: node => [{ title: '当前任务摘要', lines: [node.summary] }],
