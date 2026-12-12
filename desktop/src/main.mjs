@@ -950,12 +950,12 @@ export function createDesktopNotificationCenter({
       updatePermissionState('denied', { authorizationStatus: 'deliveryFailed', source: 'electron-event' });
     });
     notif.on?.('show', () => {
+      // macOS 静音/未授权时 Electron 仍可能触发 show 回调；仅记录投递事件，不覆盖权威权限探针结论。
       deliveryLog.update(logEntry.id, {
         status: 'shown',
         deliveredAt: new Date().toISOString(),
-        permission: 'granted',
+        permission: permissionState,
       });
-      updatePermissionState('granted', { authorizationStatus: 'shown', source: 'electron-event' });
     });
     if (consoleInfo && descriptor.route) {
       notif.on?.('click', () => {

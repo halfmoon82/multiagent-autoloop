@@ -374,6 +374,42 @@ test('菜单新增带声音「发送测试通知」并留存投递记录（不�
   assert.equal(reloaded.list().length, 200);
 });
 
+test('Electron show 回调不得在权限为 denied 或 unknown 时将状态误改回 granted', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+
+  for (const initialState of ['denied', 'unknown']) {
+    const fake = createFakeElectron({ userDataDir: dir });
+    const app = createDesktopApp({
+      bindingStore,
+      electron: fake.electron,
+      pollIntervalMs: 0,
+      authenticate: async () => true,
+      checkNotificationPermission: () => initialState,
+      dataDir: path.join(dir, initialState),
+    });
+    await app.start();
+    assert.equal(app.getStateSnapshot().notificationPermission, initialState);
+
+    const res = app.sendTestNotification();
+    assert.equal(res.ok, true);
+    assert.equal(fake.notifications.length, 1);
+    fake.notifications[0].emit('show');
+
+    assert.equal(
+      app.getStateSnapshot().notificationPermission,
+      initialState,
+      `权限为 ${initialState} 时收到 show 回调不得误报为 granted`,
+    );
+    const records = app.getDeliveryLog();
+    assert.equal(records.length, 1);
+    assert.equal(records[0].status, 'shown');
+    assert.equal(records[0].permission, initialState);
+  }
+});
+
 test('启动首轮对未作答 pending 待办汇总提醒一条；已 decided 等接手不计角标也不提醒；新增待办触发一次并留记录', async t => {
   const dir = makeTempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
