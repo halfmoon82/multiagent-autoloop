@@ -1,6 +1,6 @@
 // 全页去重结算源（R6 · Spec §3.2）：统一为 /api/state、/api/project-usage、/api/dag-runs/:id 与 /api/archive
 // 提供跨页同日归集、失败/取消已生用量入账、按 hubRunId 全局去重及规范化项目根路径建账。
-import { readFileSync, renameSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, renameSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { hubRequest } from './hub.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
@@ -259,6 +259,227 @@ function compactHubRun(run) {
 
 const memoryLedgers = new WeakMap();
 const inFlightSettlement = new WeakMap();
+const diskLedgerCache = new Map();
+const attemptIndexCache = new Map();
+const rootProjectionCaches = new Map();
+const memoryProjectionCaches = new WeakMap();
+
+const SETTLED_PROJECTION_MAX = 30000;
+const FRONT_FILE_VERIFY_LIMIT = 64;
+const ROLLING_FILE_VERIFY_LIMIT = 16;
+const UNAVAILABLE_RECHECK_WINDOW_MS = 60_000;
+const UNAVAILABLE_RECHECK_INTERVAL_MS = 15_000;
+let nextScanSeq = 1;
+
+function isRunActive(run) {
+  const stateName = cleaned(run?.state).toLowerCase();
+  return !run?.finishedAt && !COMPLETED_RUN_STATES.has(stateName) && !FAILED_OR_CANCELLED_STATES.has(stateName);
+}
+
+function cachedAttemptIndex(root) {
+  if (!root) return new Map();
+  const key = path.resolve(root);
+  const base = path.join(key, 'worker', 'runs');
+  let stat;
+  try {
+    stat = statSync(base, { bigint: true });
+  } catch {
+    attemptIndexCache.delete(key);
+    return new Map();
+  }
+  const hit = attemptIndexCache.get(key);
+  if (hit && hit.ino === stat.ino && hit.mtimeNs === stat.mtimeNs && hit.ctimeNs === stat.ctimeNs && hit.size === stat.size) {
+    return hit.index;
+  }
+  const index = attemptIndex(key);
+  attemptIndexCache.set(key, { ino: stat.ino, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, index });
+  if (attemptIndexCache.size > 32) attemptIndexCache.delete(attemptIndexCache.keys().next().value);
+  return index;
+}
+
+function getProjectionStore(config) {
+  if (config?.root) {
+    const key = path.resolve(config.root);
+    let store = rootProjectionCaches.get(key);
+    if (!store) {
+      store = { entries: new Map(), cursor: 0 };
+      rootProjectionCaches.set(key, store);
+      if (rootProjectionCaches.size > 32) rootProjectionCaches.delete(rootProjectionCaches.keys().next().value);
+    }
+    return store;
+  }
+  if (config && typeof config === 'object') {
+    let store = memoryProjectionCaches.get(config);
+    if (!store) {
+      store = { entries: new Map(), cursor: 0 };
+      memoryProjectionCaches.set(config, store);
+    }
+    return store;
+  }
+  return null;
+}
+
+function rawUsageStamp(usage) {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return 'none';
+  let extra = '';
+  for (const key of Object.keys(usage)) {
+    if (key === 'input' || key === 'output' || key === 'cached' || key === 'cost' || key === 'officialCost' || key === 'billing') continue;
+    extra += `;${key}=${JSON.stringify(usage[key])}`;
+  }
+  return `${usage.input ?? ''},${usage.output ?? ''},${usage.cached ?? ''},${usage.cost ?? ''}${extra}`;
+}
+
+function buildRunStamp(run, isNoModelAgent, homeDir, dirs) {
+  const dirPart = dirs.length
+    ? (dirs.length === 1 ? String(dirs[0].number) : [...dirs].map(d => d.number).sort((a, b) => a - b).join(','))
+    : '';
+  return `${homeDir || ''}|${isNoModelAgent ? 1 : 0}|${run.state ?? ''}|${run.attempts ?? ''}|${run.agent ?? ''}|${run.claimedAt ?? ''}|${run.finishedAt ?? ''}|${run.usageNoModel ? 1 : 0}|${rawUsageStamp(run.usage)}|${dirPart}`;
+}
+
+function attemptFileStamp(dirs) {
+  if (!dirs.length) return '';
+  const ordered = dirs.length === 1 ? dirs : [...dirs].sort((a, b) => a.number - b.number);
+  const parts = [];
+  for (const { number, dir } of ordered) {
+    let names;
+    try {
+      names = readdirSync(dir).sort();
+    } catch {
+      parts.push(`${number}:err`);
+      continue;
+    }
+    const files = [];
+    for (const name of names) {
+      if (name !== 'billing-snapshot.json' && name !== 'billing-snapshot-invalid' && !/^stdout-\d+\.log$/.test(name)) continue;
+      try {
+        const st = statSync(path.join(dir, name));
+        files.push(`${name}:${st.size}:${st.mtimeMs}`);
+      } catch {
+        files.push(`${name}:missing`);
+      }
+    }
+    parts.push(`${number}[${files.join(',')}]`);
+  }
+  return parts.join('|');
+}
+
+function applyProjectedFields(run, entry) {
+  const next = { ...run };
+  if (entry.usageNoModel) next.usageNoModel = true;
+  if (entry.hasUsage) next.usage = entry.usage;
+  else delete next.usage;
+  return next;
+}
+
+// shortcut: 终态计费投影缓存按运行目录保留最近 30000 条并每轮仅抽检首页 64 + 滚动 16 条日志签名，单日超 3 万轮时升级为分段索引
+function projectRunsWithCache({
+  config,
+  root,
+  homeDir = process.env.HOME,
+  noModelAgents,
+  index,
+  runs,
+  verifyKeys = null,
+  rollingLimit = 0,
+  scanId = 0,
+  referenceNowMs = Date.now(),
+}) {
+  const list = Array.isArray(runs) ? runs : [];
+  if (!list.length) return [];
+  const store = getProjectionStore(config);
+  if (!store) return attachOfficialCostToRuns({ root, homeDir, noModelAgents, index, runs: list });
+
+  const verifySet = new Set(verifyKeys || []);
+  if (rollingLimit > 0 && root) {
+    let added = 0;
+    const len = list.length;
+    const start = store.cursor % len;
+    for (let step = 0; step < len && added < rollingLimit; step += 1) {
+      const candidate = list[(start + step) % len];
+      const key = candidate && !isRunActive(candidate) ? hubRunSettlementKey(candidate) : null;
+      if (key && !verifySet.has(key)) {
+        verifySet.add(key);
+        added += 1;
+      }
+    }
+    store.cursor = (start + rollingLimit) % len;
+  }
+
+  const wallNowMs = Date.now();
+  const out = new Array(list.length);
+  const misses = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const run = list[i];
+    if (!run || typeof run !== 'object' || isRunActive(run)) {
+      misses.push({ index: i, run, cacheKey: null, rStamp: null, dirs: [], fStamp: undefined });
+      continue;
+    }
+    const cacheKey = hubRunSettlementKey(run);
+    if (!cacheKey) {
+      misses.push({ index: i, run, cacheKey: null, rStamp: null, dirs: [], fStamp: undefined });
+      continue;
+    }
+    const dirs = root ? (index.get(Number(run.id)) || []) : [];
+    const rStamp = buildRunStamp(run, Boolean(noModelAgents?.has(run.agent)), homeDir, dirs);
+    const cached = store.entries.get(cacheKey);
+    if (!cached || cached.runStamp !== rStamp) {
+      misses.push({ index: i, run, cacheKey, rStamp, dirs, fStamp: undefined });
+      continue;
+    }
+    if (cached.usage?.billing?.unavailable > 0) {
+      const finishedMs = Date.parse(run.finishedAt || run.createdAt || '');
+      if (Number.isFinite(finishedMs)
+        && referenceNowMs - finishedMs >= 0
+        && referenceNowMs - finishedMs < UNAVAILABLE_RECHECK_WINDOW_MS
+        && wallNowMs - cached.computedWallAt >= UNAVAILABLE_RECHECK_INTERVAL_MS) {
+        misses.push({ index: i, run, cacheKey, rStamp, dirs, fStamp: undefined });
+        continue;
+      }
+    }
+    if (root && dirs.length > 0 && cached.verifiedScanId !== scanId && verifySet.has(cacheKey)) {
+      const fStamp = attemptFileStamp(dirs);
+      if (fStamp !== cached.fileStamp) {
+        misses.push({ index: i, run, cacheKey, rStamp, dirs, fStamp });
+        continue;
+      }
+      cached.verifiedScanId = scanId;
+    }
+    out[i] = applyProjectedFields(run, cached);
+  }
+
+  if (misses.length > 0) {
+    const projectedMisses = attachOfficialCostToRuns({
+      root,
+      homeDir,
+      noModelAgents,
+      index,
+      runs: misses.map(item => item.run),
+    });
+    for (let k = 0; k < misses.length; k += 1) {
+      const item = misses[k];
+      const projected = projectedMisses[k];
+      out[item.index] = projected;
+      if (!item.cacheKey) continue;
+      const fileStamp = item.fStamp !== undefined
+        ? item.fStamp
+        : (root && item.dirs.length > 0 ? attemptFileStamp(item.dirs) : '');
+      if (store.entries.has(item.cacheKey)) store.entries.delete(item.cacheKey);
+      store.entries.set(item.cacheKey, {
+        runStamp: item.rStamp,
+        fileStamp,
+        verifiedScanId: scanId,
+        computedWallAt: wallNowMs,
+        hasUsage: Boolean(projected && Object.hasOwn(projected, 'usage')),
+        usage: projected?.usage,
+        usageNoModel: Boolean(projected?.usageNoModel),
+      });
+      if (store.entries.size > SETTLED_PROJECTION_MAX) {
+        store.entries.delete(store.entries.keys().next().value);
+      }
+    }
+  }
+  return out;
+}
 
 function blankSettlementLedger(dayKey, activeIds = []) {
   return {
@@ -285,12 +506,23 @@ function readSettlementLedger(config, dayKey) {
     }
     return { ...mem, runs: { ...mem.runs }, activeIds: [...mem.activeIds] };
   }
+  const file = settlementPath(config.root);
   try {
-    const data = JSON.parse(readFileSync(settlementPath(config.root), 'utf8'));
-    if (!data || data.version !== SETTLEMENT_VERSION || typeof data.runs !== 'object') {
-      return blankSettlementLedger(dayKey);
+    const stat = statSync(file, { bigint: true });
+    const hit = diskLedgerCache.get(file);
+    let data;
+    if (hit && hit.ino === stat.ino && hit.mtimeNs === stat.mtimeNs && hit.ctimeNs === stat.ctimeNs && hit.size === stat.size) {
+      data = hit.data;
+    } else {
+      data = JSON.parse(readFileSync(file, 'utf8'));
+      diskLedgerCache.set(file, { ino: stat.ino, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, data });
+      if (diskLedgerCache.size > 32) diskLedgerCache.delete(diskLedgerCache.keys().next().value);
     }
+    if (!data || typeof data !== 'object') return blankSettlementLedger(dayKey);
     const activeIds = Array.isArray(data.activeIds) ? data.activeIds.filter(Number.isInteger) : [];
+    if (data.version !== SETTLEMENT_VERSION || typeof data.runs !== 'object') {
+      return blankSettlementLedger(dayKey, activeIds.slice(-CARRIED_ACTIVE_MAX));
+    }
     if (data.dayKey !== dayKey) {
       return blankSettlementLedger(dayKey, activeIds.slice(-CARRIED_ACTIVE_MAX));
     }
@@ -318,11 +550,19 @@ async function persistSettlementLedger(config, ledger) {
     return;
   }
   const file = settlementPath(config.root);
+  const payload = { ...ledger, runs: { ...ledger.runs }, activeIds: [...ledger.activeIds], version: SETTLEMENT_VERSION, updatedAt: new Date().toISOString() };
+  const serialized = JSON.stringify(payload);
   const write = () => {
     const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     try {
-      writeFileSync(tmp, JSON.stringify({ ...ledger, version: SETTLEMENT_VERSION, updatedAt: new Date().toISOString() }));
+      writeFileSync(tmp, serialized);
       renameSync(tmp, file);
+      try {
+        const stat = statSync(file, { bigint: true });
+        diskLedgerCache.set(file, { ino: stat.ino, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, data: payload });
+      } catch {
+        diskLedgerCache.delete(file);
+      }
     } catch (error) {
       try { unlinkSync(tmp); } catch { /* tmp 未创建 */ }
       throw error;
@@ -356,11 +596,6 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
     const ledger = readSettlementLedger(config, dayKey);
     const seenIdsInScan = new Set();
     let dirty = false;
-
-    const isRunActive = run => {
-      const stateName = cleaned(run?.state).toLowerCase();
-      return !run?.finishedAt && !COMPLETED_RUN_STATES.has(stateName) && !FAILED_OR_CANCELLED_STATES.has(stateName);
-    };
 
     const absorbRawPage = runs => {
       let pageMin = Infinity;
@@ -540,12 +775,25 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
     }
     if (dirty) await persistSettlementLedger(config, ledger);
 
-    const index = attemptIndex(config?.root);
-    const frontRuns = attachOfficialCostToRuns({
+    const scanId = nextScanSeq++;
+    const referenceNowMs = referenceNow.getTime();
+    const index = cachedAttemptIndex(config?.root);
+    const frontVerifyKeys = new Set();
+    for (const run of Array.isArray(state?.runs) ? state.runs : []) {
+      if (frontVerifyKeys.size >= FRONT_FILE_VERIFY_LIMIT) break;
+      if (!run || isRunActive(run)) continue;
+      const key = hubRunSettlementKey(run);
+      if (key) frontVerifyKeys.add(key);
+    }
+    const frontRuns = projectRunsWithCache({
+      config,
       root: config?.root,
       noModelAgents,
       index,
       runs: attachActualModels({ root: config?.root, runs: state?.runs }),
+      verifyKeys: frontVerifyKeys,
+      scanId,
+      referenceNowMs,
     });
 
     const incomplete = fetchFailed;
@@ -555,8 +803,19 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
     }
 
     const mergedRaw = dedupeHubRuns([...Object.values(ledger.runs), ...(Array.isArray(state?.runs) ? state.runs : [])]);
-    const projectedAll = attachOfficialCostToRuns({ root: config?.root, noModelAgents, index, runs: mergedRaw });
-    const todayRuns = dedupeHubRuns(projectedAll).filter(run => isSettledUsageRun(run) && settlementDayKey(run.finishedAt || run.createdAt, tz) === dayKey);
+    const todayCandidates = mergedRaw.filter(run => !isRunActive(run) && settlementDayKey(run.finishedAt || run.createdAt, tz) === dayKey);
+    const projectedToday = projectRunsWithCache({
+      config,
+      root: config?.root,
+      noModelAgents,
+      index,
+      runs: todayCandidates,
+      verifyKeys: frontVerifyKeys,
+      rollingLimit: ROLLING_FILE_VERIFY_LIMIT,
+      scanId,
+      referenceNowMs,
+    });
+    const todayRuns = dedupeHubRuns(projectedToday).filter(isSettledUsageRun);
     return { state, frontRuns, todayRuns, incomplete: false, backfillPending, now: referenceNow, timeZone: tz };
   };
 

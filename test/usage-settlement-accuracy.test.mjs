@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
@@ -830,6 +830,172 @@ test('真机规模 P1 回归：PAGE=60 × 12 天 6300 轮首次扫描在昨日�
   const c3 = await settleTodayHubRuns({ config: cfg6300, now: sameDayNow });
   assert.equal(c3.todayRuns.length, 6300);
   assert.equal(hubReqs, 1, '到底后稳态仅请求 1 次首页');
+});
+
+test('真机大轮次 P2 回归：1500 轮带运行目录快照与日志时稳态刷新及单轮增量均不逐个重读重算，日志或快照变更仍即时失效更新', async t => {
+  process.env.HUB_STATE_CACHE_MS = '0';
+  const root = mkdtempSync(path.join(tmpdir(), 'settlement-p2-1500-'));
+  const lockedFiles = [];
+  t.after(() => {
+    delete process.env.HUB_STATE_CACHE_MS;
+    for (const file of lockedFiles) {
+      try { chmodSync(file, 0o644); } catch { /* 清理前恢复读权限 */ }
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const project = path.join(root, 'workspace', 'nomoto-busy');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: { codex: { name: 'Codex', use: 'codex', model: 'gpt-6.1-sol' } },
+    rules: [{ name: 'busy-dev', cwd: project, to: 'codex', when: { cron: '*/5 * * * *' }, prompt: 'dev' }],
+  }));
+
+  const now = new Date('2026-12-12T10:00:00Z');
+  const baseMs = Date.parse('2026-12-12T02:00:00Z');
+  const { store: hubStore, handler } = makePagedHub({ pageSize: 60 });
+  const snapshotJson = JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' });
+  const stdoutPayload = `${JSON.stringify({
+    type: 'result',
+    billingUsage: {
+      version: 1,
+      provider: 'openai',
+      rows: [{
+        model: 'gpt-6.1-sol',
+        usage: { input_tokens: 100000, cached_input_tokens: 25000, cache_write_input_tokens: 0, output_tokens: 10000 },
+      }],
+    },
+  })}\n`;
+
+  const writeWorkerRun = id => {
+    const dir = path.join(root, 'worker', 'runs', `${id}-1`);
+    mkdirSync(dir, { recursive: true });
+    const snap = path.join(dir, 'billing-snapshot.json');
+    const log = path.join(dir, 'stdout-1.log');
+    writeFileSync(snap, snapshotJson);
+    writeFileSync(log, stdoutPayload);
+    return { dir, snap, log };
+  };
+
+  // 1500 same-day finished runs (> 1024 underlying priceCache/logUsageCache limit), each requiring file hydration for tokens & officialCost.
+  for (let id = 1; id <= 1500; id += 1) {
+    const ts = new Date(baseMs + id * 1000).toISOString();
+    hubStore.runs.push({
+      id,
+      rule: 'busy-dev',
+      agent: 'codex',
+      state: 'done',
+      attempts: 1,
+      createdAt: ts,
+      claimedAt: ts,
+      finishedAt: ts,
+      usage: null,
+    });
+    const { snap, log } = writeWorkerRun(id);
+    lockedFiles.push(snap, log);
+  }
+
+  const hub = await fakeHub(handler);
+  const cfg = {
+    hubUrl: hub.url,
+    ownerKey: 'secret-owner',
+    host: '127.0.0.1',
+    root,
+    rulesFile,
+    projectRoots: [path.dirname(project)],
+    usageNow: () => now,
+    timeZone: 'Asia/Shanghai',
+  };
+  const server = createConsoleServer(cfg, { async list() { return []; }, async listArchived() { return []; }, dispose() {} });
+  const url = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); });
+
+  // 1. Cold start settles all 1,500 runs ($0.2525 * 1500 = $378.75, 110,000 * 1500 = 165,000,000 tokens).
+  const initialState = await fetch(`${url}/api/state`).then(r => r.json());
+  assert.equal(initialState.spending.today.rounds, 1500);
+  assert.deepEqual(initialState.spending.today.billing, { priced: 1500 });
+  assert.ok(Math.abs(initialState.spending.today.officialCost - 378.75) < 1e-6);
+  assert.equal(initialState.spending.today.tokens, 165_000_000);
+
+  // Lock all 1,500 historical snapshot & log files to 0o000 (preserving mtime/size):
+  // any re-read of historical files will hit EACCES and lose priced billing / tokens!
+  if (process.getuid?.() !== 0) {
+    for (const file of lockedFiles) chmodSync(file, 0o000);
+  }
+
+  // 2. Steady-state refresh across /api/state, /api/project-usage, and direct settleTodayHubRuns: zero re-reads, sub-50ms projection.
+  const t0 = performance.now();
+  const steadySettled = await settleTodayHubRuns({ config: cfg, now });
+  const steadyMs = performance.now() - t0;
+  assert.equal(steadySettled.todayRuns.length, 1500);
+  assert.ok(steadyMs < 80, `1500 轮稳态结算耗时应远低于阻塞阈值（实测 ${steadyMs.toFixed(2)}ms）`);
+
+  const [steadyState, steadyProj] = await Promise.all([
+    fetch(`${url}/api/state`).then(r => r.json()),
+    fetch(`${url}/api/project-usage`).then(r => r.json()),
+  ]);
+  assert.deepEqual(steadyState.spending.today.billing, { priced: 1500 }, '稳态刷新不得逐个重读 1500 轮历史快照与日志');
+  assert.ok(Math.abs(steadyState.spending.today.officialCost - 378.75) < 1e-6);
+  assert.equal(steadyState.spending.today.tokens, 165_000_000);
+  const busyProj = steadyProj.projects.find(p => p.name === 'nomoto-busy');
+  assert.deepEqual(busyProj.today.billing, { priced: 1500 });
+  assert.ok(Math.abs(busyProj.today.officialCost - 378.75) < 1e-6);
+
+  // 3. Incremental new run #1501 finishes (ledger mutates!): historical #1..#1500 still hit cache without re-reading, only #1501 is projected.
+  const ts1501 = new Date(baseMs + 1501 * 1000).toISOString();
+  hubStore.runs.push({
+    id: 1501,
+    rule: 'busy-dev',
+    agent: 'codex',
+    state: 'done',
+    attempts: 1,
+    createdAt: ts1501,
+    claimedAt: ts1501,
+    finishedAt: ts1501,
+    usage: null,
+  });
+  const run1501Files = writeWorkerRun(1501);
+  const t1 = performance.now();
+  const incState = await fetch(`${url}/api/state`).then(r => r.json());
+  const incMs = performance.now() - t1;
+  assert.equal(incState.spending.today.rounds, 1501);
+  assert.deepEqual(incState.spending.today.billing, { priced: 1501 }, '新增第 1501 轮导致台账变更时，前 1500 轮仍须命中单轮缓存而非全量重算');
+  assert.ok(Math.abs(incState.spending.today.officialCost - 379.0025) < 1e-6);
+  assert.equal(incState.spending.today.tokens, 165_110_000);
+  assert.ok(incMs < 120, `1501 轮增量 HTTP 刷新耗时过长（实测 ${incMs.toFixed(2)}ms）`);
+
+  // 4. Log modification (size/mtime) on #1501, retry directory addition (500-2) on deep historical #500, and snapshot invalidation all update immediately while other 1499 runs stay locked at 0o000.
+  const doubledStdout = `${JSON.stringify({
+    type: 'result',
+    billingUsage: {
+      version: 1,
+      provider: 'openai',
+      rows: [{
+        model: 'gpt-6.1-sol',
+        usage: { input_tokens: 200000, cached_input_tokens: 50000, cache_write_input_tokens: 0, output_tokens: 20000 },
+      }],
+    },
+  })}\n`;
+  writeFileSync(run1501Files.log, doubledStdout);
+  const logUpdatedState = await fetch(`${url}/api/state`).then(r => r.json());
+  assert.ok(Math.abs(logUpdatedState.spending.today.officialCost - (378.75 + 0.505)) < 1e-6, '日志文件签名变化后须即时重算该轮次');
+  assert.equal(logUpdatedState.spending.today.tokens, 165_220_000);
+
+  const dir500 = path.join(root, 'worker', 'runs', '500-1');
+  chmodSync(path.join(dir500, 'billing-snapshot.json'), 0o644);
+  chmodSync(path.join(dir500, 'stdout-1.log'), 0o644);
+  const dir500Retry = path.join(root, 'worker', 'runs', '500-2');
+  mkdirSync(dir500Retry, { recursive: true });
+  writeFileSync(path.join(dir500Retry, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'subscription' }));
+  const retryUpdatedState = await fetch(`${url}/api/state`).then(r => r.json());
+  assert.deepEqual(retryUpdatedState.spending.today.billing, { priced: 1501, subscription: 1 }, '深处轮次新增重试目录后须按目录索引变化即时重算该轮');
+
+  writeFileSync(path.join(run1501Files.dir, 'billing-snapshot-invalid'), '');
+  const invalidatedState = await fetch(`${url}/api/state`).then(r => r.json());
+  assert.deepEqual(invalidatedState.spending.today.billing, { priced: 1500, subscription: 1, unknown: 1 });
+  assert.ok(Math.abs(invalidatedState.spending.today.officialCost - 378.75) < 1e-6);
 });
 
 test('零前端界面改动守卫：public/ 与 mobile/ 没有任何文件被改动', () => {
