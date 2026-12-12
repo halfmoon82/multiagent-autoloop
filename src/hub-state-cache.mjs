@@ -99,7 +99,9 @@ export function createProjectionCache({ maxEntries = 64, now = Date.now } = {}) 
       }
       const gen = genOf(key);
       const pending = inflight.get(key);
-      if (pending && pending.gen === gen) return pending.promise;
+      if (pending && pending.gen === gen && (options.signature === undefined || pending.sig === options.signature)) {
+        return pending.promise;
+      }
 
       const previous = entries.get(key);
       const promise = (async () => {
@@ -132,7 +134,7 @@ export function createProjectionCache({ maxEntries = 64, now = Date.now } = {}) 
         if (inflight.get(key)?.promise === promise) inflight.delete(key);
       });
 
-      inflight.set(key, { gen, promise });
+      inflight.set(key, { gen, sig: options.signature, promise });
       return promise;
     },
     invalidate(key) {
@@ -231,6 +233,7 @@ export function createIncrementalDirCache({
         try {
           contents = await readFile(filePath, 'utf8');
         } catch (rawErr) {
+          if (rawErr?.code === 'ENOENT' && !failClosed) return null;
           const err = onReadError(rawErr);
           if (failClosed) { if (scanGen === generation) lastSnapshot = null; throw err; }
           return { error: { name, error: err } };

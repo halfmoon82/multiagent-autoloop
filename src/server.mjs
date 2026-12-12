@@ -397,8 +397,26 @@ function cachedRuleOptions(config) {
 }
 
 const RING_DIGEST = Symbol.for('autoloop.dag.ringDigest');
+const RING_FULL_DIGEST = Symbol.for('autoloop.dag.ringFullDigest');
 const RING_SLIM = Symbol.for('autoloop.dag.ringSlim');
 const activeRingMemo = new WeakMap();
+
+const hubRunMemoSig = hubRuns => [...hubRuns]
+  .sort((a, b) => (Number(a?.id) || 0) - (Number(b?.id) || 0))
+  .map(hr => `${hr?.id}:${hr?.state || ''}:${hr?.agent || ''}:${hr?.attempts ?? ''}:${hr?.finishedAt || ''}:${JSON.stringify(hr?.usage ?? null)}`)
+  .join(',');
+
+const ringDigestOf = (rawRing, slim) => {
+  if (!rawRing) return 'raw';
+  if (slim) return rawRing[RING_DIGEST] || 'raw';
+  if (!rawRing[RING_FULL_DIGEST]) {
+    Object.defineProperty(rawRing, RING_FULL_DIGEST, {
+      value: createHash('sha256').update(JSON.stringify(rawRing)).digest('base64url'),
+      enumerable: false,
+    });
+  }
+  return rawRing[RING_FULL_DIGEST];
+};
 
 // 在途 run 的移动端环摘要补真实执行 Agent/模型/用量：与详情接口同一条 withHubUsage 链路，
 // App 总览卡/DAG 页由此与网页端信息口径一致（2026-11-30 主人定）。已完结 run 不补（不为它们翻 Hub 历史）；
@@ -479,9 +497,8 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
     const { hubRuns, incomplete } = await hubRunsForDetail(config, detail);
     if (incomplete) throw new Error('Hub pagination incomplete');
     const nodesTerminal = (detail.nodeRuns || []).every(nr => isTerminal(nr?.status)) && hubRuns.every(hubRunTerminal);
-    const sortedHubRuns = [...hubRuns].sort((a, b) => (Number(a?.id) || 0) - (Number(b?.id) || 0));
     const memoKey = (!hasWorkerLogs || nodesTerminal) && Number.isInteger(snapshot?.revision)
-      ? `${snapshot.revision}|${ruleEntry.stamp || ''}|${sortedHubRuns.map(hr => `${hr?.id}:${hr?.state || ''}:${hr?.agent || ''}:${hr?.attempts ?? ''}:${hr?.finishedAt || ''}:${hr?.usage?.input ?? ''}:${hr?.usage?.output ?? ''}:${hr?.usage?.cached ?? ''}:${hr?.usage?.cost ?? ''}`).join(',')}`
+      ? `${snapshot.revision}|${ruleEntry.stamp || ''}|${hubRunMemoSig(hubRuns)}`
       : null;
     const prev = memoKey && memoByRun ? memoByRun.get(String(run.runId)) : null;
     if (prev && prev.memoKey === memoKey) return prev.ring;
@@ -506,7 +523,7 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
       enriched.set(String(run.runId), ring);
     } catch { /* 单个 run 增强失败不影响列表：保留未上报摘要 */ }
   }));
-  const enrichSig = active.map(run => `${run.runId}:${enriched.get(String(run.runId))?.[RING_DIGEST] || 'raw'}`).join('|');
+  const enrichSig = active.map(run => `${run.runId}:${ringDigestOf(enriched.get(String(run.runId)), slim)}`).join('|');
   if (!enriched.size) return { runs, enrichSig };
   const nextRuns = runs.map(run => {
     const rawRing = enriched.get(String(run?.runId));
@@ -1333,6 +1350,18 @@ async function handleApi(config, req, res, url) {
       // 节点执行 Agent / Token / 费用只在 Hub 轮次上：首页只有最近一小段，已完成节点的轮次要按轮次号定向取回；
       // 读不到 Hub 时原样返回，界面如实写未上报，不让详情页 502。
       const { hubRuns, incomplete } = await hubRunsForDetail(config, detail);
+      const wantedHubIds = [...new Set((detail.nodeRuns || []).map(nr => nr?.hub?.hubRun).filter(Number.isInteger))];
+      const foundHubIds = new Set(hubRuns.map(hr => Number(hr?.id)).filter(Number.isInteger));
+      const everyWantedFound = wantedHubIds.every(id => foundHubIds.has(id));
+      const everyFoundHubTerminal = hubRuns.every(hubRunTerminal);
+      const hasWorkerLogs = Boolean(config?.root && existsSync(path.join(config.root, 'worker', 'runs')));
+      const liveSig = (!hasWorkerLogs || (allTerminal && everyFoundHubTerminal)) && Number.isInteger(snapshot?.revision)
+        ? `live:${snapshot.revision}|r:${ruleEntry.stamp || ''}|inc:${incomplete ? 1 : 0}|h:${hubRunMemoSig(hubRuns)}`
+        : null;
+      const sig = !incomplete && everyWantedFound && everyFoundHubTerminal && preSig ? preSig : liveSig;
+      if (sig && previous && previous.signature === sig) {
+        return { hit: previous.payload, signature: sig };
+      }
       const agentMeta = ruleEntry.options.agents || [];
       const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
       const full = withHubUsage(detail, hubRuns, modelMap(agentMeta), adapters);
@@ -1340,8 +1369,6 @@ async function handleApi(config, req, res, url) {
       const nodeRuns = incomplete
         ? dedupedNodes.map(({ usage, sharedUsage, ...rest }) => rest)
         : dedupedNodes;
-      const everyFoundHubTerminal = hubRuns.every(hubRunTerminal);
-      const sig = !incomplete && everyFoundHubTerminal ? preSig : null;
       return {
         value: { ...full, ...(incomplete ? { usageIncomplete: true } : {}), nodeRuns },
         signature: sig,
@@ -1412,7 +1439,7 @@ async function handleApi(config, req, res, url) {
     });
   }
   if (req.method === 'GET' && url.pathname === '/api/serial-progress') {
-    const rules = readRuleOptions(config).rules || [];
+    const rules = cachedRuleOptions(config).options.rules || [];
     const data = await loadChains({ root: config.root, rules });
     const usage = await refreshUsage({ config, rules, chains: data.chains });
     for (const chain of data.chains) {
@@ -1437,7 +1464,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/archive') {
     // 只读：规则文件缺失/损坏时退回只用项目根发现，不影响归档读取。
     let options = {};
-    try { options = readRuleOptions(config); } catch { /* 缺规则时仍可读取归档 */ }
+    try { options = cachedRuleOptions(config).options; } catch { /* 缺规则时仍可读取归档 */ }
     const rules = options.rules || [];
     const adapters = Object.fromEntries((options.agents || []).map(agent => [agent.id, agent.adapter]));
     let projects = [];
@@ -1469,7 +1496,7 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, { archived });
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
-    const rules = readRuleOptions(config).rules || [];
+    const rules = cachedRuleOptions(config).options.rules || [];
     const noModelAgents = noModelAgentsOf(config);
     const [usage, settled] = await Promise.all([
       refreshUsage({ config, rules, chains: [] }),

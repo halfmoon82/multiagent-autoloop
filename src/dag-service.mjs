@@ -894,6 +894,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
   let dirCachePath = null;
   const perRootCache = new WeakMap();
   let cachedProjection = null;
+  let inflightProjection = null;
 
   const ensureDirCache = directory => {
     if (!directory || typeof directory !== 'string') return null;
@@ -908,6 +909,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
         maxFiles: 8192,
       });
       cachedProjection = null;
+      inflightProjection = null;
     }
     return dirCache;
   };
@@ -1024,6 +1026,15 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     cachedProjection = { revision, view };
     return view;
   };
+  const getOrBuildCachedSnapshot = (all, revision) => {
+    if (cachedProjection && cachedProjection.revision === revision) return Promise.resolve(cachedProjection.view);
+    if (inflightProjection && inflightProjection.revision === revision) return inflightProjection.promise;
+    const promise = buildCachedSnapshot(all, revision).finally(() => {
+      if (inflightProjection?.promise === promise) inflightProjection = null;
+    });
+    inflightProjection = { revision, promise };
+    return promise;
+  };
   return {
     list: () => list(store.listRuns()),
     listSlim: () => listSlim(store.listRuns()),
@@ -1035,7 +1046,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       if (typeof directory === 'string' && directory) {
         const cache = ensureDirCache(directory);
         const snap = await cache.read();
-        return buildCachedSnapshot(snap.values, snap.revision);
+        return getOrBuildCachedSnapshot(snap.values, snap.revision);
       }
       const all = typeof store.readRuns === 'function' ? await store.readRuns() : store.listRuns();
       return { list: () => list(all), listSlim: () => listSlim(all), get: id => get(id, all) };

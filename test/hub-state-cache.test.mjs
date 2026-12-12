@@ -177,6 +177,17 @@ test('#909 预序列化投影缓存：并发 miss 合并、有界淘汰、无条
   assert.equal(cache.size, 2);
   assert.equal(cache.get('k1'), undefined, '超出上限后最旧条目被淘汰');
 
+  // 显式传入不同 signature 的并发 getOrCompute 不得误合并到旧签名的在途 Promise
+  const [sigA, sigB] = await Promise.all([
+    cache.getOrCompute('ksig', { signature: 'sig-a' }, async () => {
+      await new Promise(resolve => setTimeout(resolve, 15));
+      return { v: 'A' };
+    }),
+    cache.getOrCompute('ksig', { signature: 'sig-b' }, async () => ({ v: 'B' })),
+  ]);
+  assert.deepEqual(sigA.value, { v: 'A' });
+  assert.deepEqual(sigB.value, { v: 'B' }, '显式不同 signature 不得复用旧 signature 的在途计算');
+
   // 源损坏：清除旧缓存并如实抛错，绝不返回旧值
   await load('v2');
   assert.equal(builds, 2);

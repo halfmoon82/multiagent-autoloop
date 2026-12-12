@@ -200,7 +200,7 @@ test('#909 50 run×20 nodeRun 三客户端 6 轮轮询：未变化零重复全�
   assert.ok(dagEtag && detailEtag && archiveEtag && stateEtag, '列表、详情、归档与状态响应均带 ETag');
 
   // 2. 模拟三客户端每 10 秒轮询 6 轮（推进逻辑时钟 10_000ms/轮，跨越 18s enrich TTL 周期）
-  const tickIntervalMs = 100;
+  const tickIntervalMs = 200;
   let maxTickElapsedMs = 0;
   let lastTickAt = performance.now();
   const ticker = setInterval(() => {
@@ -400,4 +400,63 @@ test('#909 异步移动网关写请求进行中并发读取不会污染投影缓
   assert.equal(pollProjectionCache.get('state'), undefined, '异步移动写响应 finish 时必须清空写期间残留的投影缓存');
   const postWriteState = await rawGet(url, '/api/state');
   assert.equal(JSON.parse(postWriteState.body.toString('utf8')).cards.length, 0, '移动写请求响应完成后立即读到最新状态');
+
+  // 3) 终态节点关联的 Hub 轮次暂未出现在中台（如中台首页瞬时不可达或轮次尚未落库）时，不得锁死 term 详情缓存
+  const rootMissing = store.createRun({
+    project: '/work/proj-missing-hub', planId: 'plan-missing', planDigest: 'd'.repeat(64),
+    nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS],
+    nodes: [{ id: 'm1', title: '节点 M1', depends_on: [], contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/m1.mjs'] } }],
+  });
+  let nrMissing = store.createNodeRun(rootMissing.runId, { nodeId: 'm1', role: 'dev' });
+  nrMissing = store.claim(nrMissing.runId, { slot: 1 });
+  nrMissing = store.advance(nrMissing.runId, { advanceId: nrMissing.expectedAdvanceId, runId: nrMissing.runId, nodeId: 'm1', role: 'dev', generation: 1, attempt: 1, outcome: 'done' }).run || store.getRun(nrMissing.runId);
+  store.updateRun(nrMissing.runId, { hub: { hubRun: 778 } });
+  writeFileSync(path.join(dagDir, `${rootMissing.runId}.json`), JSON.stringify({
+    ...store.getRun(rootMissing.runId),
+    status: 'done',
+    outcome: 'done',
+    finishedAt: '2026-12-12T02:10:00Z',
+  }));
+
+  const detailBeforeAppear = await rawGet(url, `/api/dag-runs/${rootMissing.runId}`);
+  assert.equal(detailBeforeAppear.status, 200);
+  assert.equal(JSON.parse(detailBeforeAppear.body.toString('utf8')).nodeRuns[0].usage?.cost, undefined);
+
+  hubRuns.push({ id: 778, agent: 'codex-tier-heavy', state: 'done', finishedAt: '2026-12-12T02:10:00Z', usage: { input: 500, output: 100, cost: 0.35 } });
+  const detailAfterAppear = await rawGet(url, `/api/dag-runs/${rootMissing.runId}`, { 'if-none-match': detailBeforeAppear.headers.etag });
+  assert.equal(detailAfterAppear.status, 200, '缺失的 Hub 轮次后续出现时详情缓存必须更新，不得永久卡在未上报');
+  assert.equal(JSON.parse(detailAfterAppear.body.toString('utf8')).nodeRuns[0].usage?.cost, 0.35);
+
+  // 4) GET /api/dag-runs?full=1 的签名必须感知完整 ring 变化（即使 slimDagRing 文本四舍五入后未变）
+  const activeClock = { now: Date.now() };
+  const activeDagService = createDagService({ root, store, now: () => activeClock.now });
+  const serverFull = createConsoleServer({
+    hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root, rulesFile,
+    deviceAuth, dagService: activeDagService, dagHubPageCacheMs: 0, dagEnrichCacheMs: 10, dagEnrichNow: () => activeClock.now,
+  }, false);
+  const urlFull = await listen(serverFull);
+  t.after(() => close(serverFull));
+
+  const rootActive = store.createRun({
+    project: '/work/proj-full-sig', planId: 'plan-full', planDigest: 'c'.repeat(64),
+    nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS],
+    nodes: [{ id: 'f1', title: '节点 F1', depends_on: [], contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/f1.mjs'] } }],
+  });
+  const nrActive = store.createNodeRun(rootActive.runId, { nodeId: 'f1', role: 'dev' });
+  store.updateRun(nrActive.runId, { hub: { hubRun: 779 } });
+  hubRuns.push({ id: 779, agent: 'codex-tier-heavy', state: 'running', usage: { input: 100, output: 20, cost: 0.011 } });
+
+  const full1 = await rawGet(urlFull, '/api/dag-runs?full=1');
+  assert.equal(full1.status, 200);
+  const fullRun1 = JSON.parse(full1.body.toString('utf8')).runs.find(r => r.runId === rootActive.runId);
+  assert.equal(fullRun1.mobileSummary.ring.summary.usage.cost, 0.011);
+
+  // cost 从 0.011 变为 0.014：formatUsage 四舍五入同为 "$0.01"（slimPreview 不变），但 full=1 的 summary.usage.cost 已变
+  const idx779 = hubRuns.findIndex(r => r.id === 779);
+  hubRuns[idx779] = { id: 779, agent: 'codex-tier-heavy', state: 'running', usage: { input: 100, output: 20, cost: 0.014 } };
+  activeClock.now += 50;
+  const full2 = await rawGet(urlFull, '/api/dag-runs?full=1', { 'if-none-match': full1.headers.etag });
+  assert.equal(full2.status, 200, 'full=1 完整 ring 字段变化时不得被 slim 摘要签名误判为未变化');
+  const fullRun2 = JSON.parse(full2.body.toString('utf8')).runs.find(r => r.runId === rootActive.runId);
+  assert.equal(fullRun2.mobileSummary.ring.summary.usage.cost, 0.014);
 });

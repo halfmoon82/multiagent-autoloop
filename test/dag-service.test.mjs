@@ -190,15 +190,17 @@ test('#909 listSlim 精简默认列表载荷 ≥70%，同时保持网页、手�
     summary: { totalWaves: 1, currentWave: 1, nodeCount: 1, doneCount: 0, slotsUsed: 1, quarantined: [], usageText: '费用 $0.01' },
     empty: false, emptyReason: null,
   };
-  for (const terminal of [false, true]) {
-    const slimmed = slimDagRing(sampleRing, { terminal });
-    assert.equal(slimmed.nodes[0].contract.input.length, 500);
-    assert.equal(slimmed.nodes[0].contract.output.length, 500);
-    assert.equal(slimmed.nodes[0].contract.error_behavior.length, 500);
-    assert.equal(slimmed.nodes[0].contract.acceptance_example.length, 500);
-    assert.deepEqual(slimmed.nodes[0].contract.files, ['src/a.mjs']);
-    assert.equal(slimmed.nodes[0].summary.length, 500);
-  }
+  const slimActive = slimDagRing(sampleRing, { superseded: false });
+  assert.equal(slimActive.nodes[0].contract.input.length, 500);
+  assert.equal(slimActive.nodes[0].contract.output.length, 500);
+  assert.equal(slimActive.nodes[0].contract.error_behavior.length, 500);
+  assert.equal(slimActive.nodes[0].contract.acceptance_example.length, 500);
+  assert.deepEqual(slimActive.nodes[0].contract.files, ['src/a.mjs']);
+  assert.equal(slimActive.nodes[0].summary.length, 500);
+  const slimSuperseded = slimDagRing(sampleRing, { superseded: true });
+  assert.equal(slimSuperseded.nodes[0].contract, undefined);
+  assert.deepEqual(slimSuperseded.waves, []);
+  assert.equal(slimSuperseded.nodes[0].summary.length, 500);
 
   // Mac 桌面端从根 run.prs 派生节点完成与整链完成通知事件保持逐字兼容
   const desktopEvents = deriveNodeEventsFromDagRuns({ runs: slimRuns });
@@ -229,4 +231,14 @@ test('#909 listSlim 精简默认列表载荷 ≥70%，同时保持网页、手�
   const nextSlim = nextSnap.listSlim();
   assert.equal(nextSlim.find(r => r.runId === 'dagrun-slim-7').mobileSummary.ring.nodes[0].contract, undefined);
   assert.equal(nextSlim.find(r => r.runId === 'dagrun-slim-10').mobileSummary.ring.nodes[0].contract.output, nodes[0].contract.output);
+
+  // 冷启动跨越 setImmediate 分片让步时，多个并发 readSnapshot() 调用必须合并同一次投影构建
+  const coldService = createDagService({ root: base, store });
+  const [c1, c2, c3] = await Promise.all([
+    coldService.readSnapshot(),
+    coldService.readSnapshot(),
+    coldService.readSnapshot(),
+  ]);
+  assert.equal(c1, c2, '并发 readSnapshot 跨越分片让步仍共享同一快照视图实例');
+  assert.equal(c2, c3);
 });
