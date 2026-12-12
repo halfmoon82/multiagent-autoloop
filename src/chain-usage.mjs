@@ -27,6 +27,7 @@ import { readRuleOptions } from './rules.mjs';
 import { NO_MODEL_ADAPTERS } from './dag-service.mjs';
 import { addBilling } from '../mobile/src/core/billing.mjs';
 import { attemptIndex, attachOfficialCostToRuns, hasBillingSnapshot, runBilling } from './official-cost.mjs';
+import { hasMeasuredUsage, normalizeProjectRoot } from './usage-settlement.mjs';
 
 export const LEDGER_FILE = 'chain-usage.json';
 const LEDGER_VERSION = 4;
@@ -183,10 +184,12 @@ export function resolveChainRules(chain, rules, allChains) {
     if (other === chain) continue;
     for (const name of chainRuleNames(other?.sourceFile, rules)) claimed.add(name);
   }
-  const project = baseName(chain?.project);
-  if (!project || project === '未识别') return [];
+  const rawProject = cleaned(chain?.project);
+  if (!rawProject || rawProject === '未识别') return [];
+  const byRoot = rawProject.includes('/') || rawProject.includes('\\');
+  const targetKey = byRoot ? normalizeProjectRoot(rawProject) : baseName(rawProject);
   return rules
-    .filter(rule => baseName(rule?.cwd) === project && !claimed.has(rule.name))
+    .filter(rule => (byRoot ? normalizeProjectRoot(rule?.cwd) : baseName(rule?.cwd)) === targetKey && !claimed.has(rule.name))
     .map(rule => rule.name);
 }
 
@@ -257,9 +260,9 @@ function buildResult({ rules, chains, entries, projects = {}, backfillPending, n
     nodesByChain.set(chain.sourceFile, out);
   }
   const byProject = new Map();
-  // 历史映射在前、现役规则覆盖在后：改名后旧名仍归原项目，新名按当前归属。
-  const projectOf = new Map(Object.entries(projects || {}).map(([name, cwd]) => [name, baseName(cwd)]));
-  for (const rule of rules) projectOf.set(rule.name, baseName(rule?.cwd));
+  // 历史映射在前、现役规则覆盖在后：改名后旧名仍归原项目，新名按当前归属（按规范化项目根路径建账）。
+  const projectOf = new Map(Object.entries(projects || {}).map(([name, cwd]) => [name, normalizeProjectRoot(cwd)]));
+  for (const rule of rules) projectOf.set(rule.name, normalizeProjectRoot(rule?.cwd));
   const groups = new Map();
   for (const name of Object.keys(entries)) {
     const key = projectOf.get(name) || '未识别';
@@ -464,12 +467,18 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
       if (!known.has(name)) continue;
       const usage = run.usage && typeof run.usage === 'object' ? run.usage : null;
       const [projected] = attachOfficialCostToRuns({ root: config.root, runs: [run], noModelAgents, index });
-      noteNode(name, id, run, projected.usage);
+      const projectedUsage = projected?.usage && typeof projected.usage === 'object' && !Array.isArray(projected.usage) ? projected.usage : usage;
+      noteNode(name, id, run, projectedUsage);
       const view = viewFor(name);
       const entry = view.entry;
-      if (run.finishedAt && (run.claimedAt || usage)) {
+      const stateName = cleaned(run.state).toLowerCase();
+      const completedState = ['done', 'completed', 'succeeded', 'nothing'].includes(stateName);
+      // 与 Spec §3.2 / isSettledUsageRun 同口径：失败或取消轮次仅在产生实测用量时计入累计，避免与今日对账冲突。
+      const eligibleFinished = Boolean(run.finishedAt)
+        && (completedState ? Boolean(run.claimedAt || hasMeasuredUsage(projectedUsage)) : (!projected?.usageNoModel && hasMeasuredUsage(projectedUsage)));
+      if (eligibleFinished) {
         const counted = view.counted.has(id) || Object.hasOwn(entry.billingByRun, id);
-        recordBilling(entry, id, projected.usage, isNum(usage?.cost), run.attempts || 1, cleaned(run.agent), counted);
+        recordBilling(entry, id, projectedUsage, isNum(projectedUsage?.cost), run.attempts || 1, cleaned(run.agent), counted);
         if (counted) continue;
       }
       if (view.counted.has(id)) continue;
@@ -481,8 +490,8 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
         }
         continue;
       }
-      if (!run.claimedAt && !(run.usage && typeof run.usage === 'object')) {
-        // 从未开跑就取消：不计轮次，但要把账清干净，别让它长期占着 pending/unsettled。
+      if (!eligibleFinished) {
+        // 从未开跑或失败/取消未产生实际用量：不计轮次，但要把账清干净，别让它长期占着 pending/unsettled。
         settle(view, id);
         continue;
       }
@@ -494,10 +503,10 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
       if (view.entry.counted.length > countedMax) view.entry.counted.splice(0, view.entry.counted.length - countedMax);
       view.entry.rounds += 1;
       dirty = true; wroteSinceChange = false;
-      if (usage) {
-        if (isNum(usage.input)) view.entry.input += usage.input;
-        if (isNum(usage.output)) view.entry.output += usage.output;
-        if (isNum(usage.cost)) { view.entry.cost += usage.cost; view.entry.costReported = true; }
+      if (projectedUsage) {
+        if (isNum(projectedUsage.input)) view.entry.input += projectedUsage.input;
+        if (isNum(projectedUsage.output)) view.entry.output += projectedUsage.output;
+        if (isNum(projectedUsage.cost)) { view.entry.cost += projectedUsage.cost; view.entry.costReported = true; }
       }
     }
     return { unseenFinished, pageMin };

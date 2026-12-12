@@ -31,6 +31,7 @@ import { readArchive } from './archive.mjs';
 import { archiveSearchSummary } from './session-archive.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
+import { dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns } from './dag-service.mjs';
 import { isTerminal } from './dag-run.mjs';
@@ -409,15 +410,25 @@ async function hubRunsForDetail(config, detail) {
     const cached = config.dagHubRunCache?.get(id);
     if (cached) byId.set(id, cached); else missing.push(id);
   }
+  let paginationFailed = false;
   if (missing.length) {
-    const fetched = await collectHubRuns(before => hubStatePage(config, before), missing);
+    const fetched = await collectHubRuns(async before => {
+      try { return await hubStatePage(config, before); }
+      catch (error) { paginationFailed = true; throw error; }
+    }, missing, { maxPages: Math.max(12, missing.length + 1) });
     for (const run of fetched) {
       const id = Number(run?.id);
       byId.set(id, run);
-      if (terminalById.get(id) === true && hubRunTerminal(run)) config.dagHubRunCache?.set(id, run);
     }
   }
-  return [...byId.values()];
+  const incomplete = paginationFailed && missing.some(id => !byId.has(id));
+  if (!incomplete) {
+    for (const id of missing) {
+      const run = byId.get(id);
+      if (run && terminalById.get(id) === true && hubRunTerminal(run)) config.dagHubRunCache?.set(id, run);
+    }
+  }
+  return { hubRuns: [...byId.values()], incomplete };
 }
 
 async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dagService) {
@@ -431,9 +442,10 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
   const enriched = new Map();
   const enrichOne = async run => {
     const detail = snapshot.get(run.runId);
-    const hubRuns = await hubRunsForDetail(config, detail);
+    const { hubRuns, incomplete } = await hubRunsForDetail(config, detail);
+    if (incomplete) throw new Error('Hub pagination incomplete');
     const full = withHubUsage(detail, hubRuns, models, adapters);
-    return buildDagRing(full.run, withNodeActualModels(config, full.nodeRuns));
+    return buildDagRing(full.run, dedupeDagNodeRuns(withNodeActualModels(config, full.nodeRuns)));
   };
   // 多个活跃 root 并行增强；同 run 的并发刷新由缓存 single-flight 合并。
   await Promise.all(active.map(async run => {
@@ -979,16 +991,14 @@ const serviceRestart = consoleRestartManager;
 const publicRestart = publicRestartRecord;
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
-    const state = await hubRequest(config, '/v1/state');
-    const runs = attachOfficialCostToRuns({ root: config.root, noModelAgents: noModelAgentsOf(config), runs: attachActualModels({ root: config.root, runs: state?.runs }) });
-    const today = new Date();
-    const todayRuns = runs.filter(run => ['done', 'nothing'].includes(run?.state) && new Date(run.finishedAt || run.createdAt || '').toDateString() === today.toDateString());
-    const officialCost = todayRuns.reduce((sum, run) => sum + (Number(run?.usage?.officialCost?.amount) || 0), 0);
-    const officialCostRounds = todayRuns.filter(run => typeof run?.usage?.officialCost?.amount === 'number').length;
-    const summary = {};
-    for (const run of todayRuns) addBilling(summary, run.usage?.billing);
-    const spending = summary.billing ? { ...state.spending, today: { ...state.spending?.today, ...summary, ...(officialCostRounds ? { officialCost, officialCostRounds } : {}) } } : state.spending;
-    return jsonResponse(res, 200, { ...state, ...(spending ? { spending } : {}), runs });
+    const noModelAgents = noModelAgentsOf(config);
+    const settled = await settleTodayHubRuns({ config, noModelAgents });
+    const spending = summarizeTodaySpending(settled.state, settled.todayRuns, {
+      incomplete: settled.incomplete,
+      backfillPending: settled.backfillPending,
+      noModelAgents,
+    });
+    return jsonResponse(res, 200, { ...settled.state, ...(spending ? { spending } : {}), runs: settled.frontRuns });
   }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = readRuleOptions(config); return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
   if (req.method === 'GET' && url.pathname === '/api/admin/service-restart') {
@@ -1077,12 +1087,16 @@ async function handleApi(config, req, res, url) {
     const detail = snapshot.get(decodeURIComponent(dagMatch[1]));
     // 节点执行 Agent / Token / 费用只在 Hub 轮次上：首页只有最近一小段，已完成节点的轮次要按轮次号定向取回；
     // 读不到 Hub 时原样返回，界面如实写未上报，不让详情页 502。
-    const hubRuns = await hubRunsForDetail(config, detail);
+    const { hubRuns, incomplete } = await hubRunsForDetail(config, detail);
     let agentMeta = [];
     try { agentMeta = readRuleOptions(config).agents; } catch { agentMeta = []; }
     const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
     const full = withHubUsage(detail, hubRuns, modelMap(agentMeta), adapters);
-    return jsonResponse(res, 200, { ...full, nodeRuns: withNodeActualModels(config, full.nodeRuns) });
+    const dedupedNodes = dedupeDagNodeRuns(withNodeActualModels(config, full.nodeRuns));
+    const nodeRuns = incomplete
+      ? dedupedNodes.map(({ usage, sharedUsage, ...rest }) => rest)
+      : dedupedNodes;
+    return jsonResponse(res, 200, { ...full, ...(incomplete ? { usageIncomplete: true } : {}), nodeRuns });
   }
   let sessionMatch;
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/artifacts$/))) return jsonResponse(res, 200, { files: await config.schedulingSessions.listSessionArtifacts(decodeURIComponent(sessionMatch[1])) });
@@ -1184,27 +1198,43 @@ async function handleApi(config, req, res, url) {
     if (pseudoChains.length) { try { byChain = (await refreshUsage({ config, rules, chains: pseudoChains }))?.byChain || new Map(); } catch { byChain = new Map(); } }
     let dagSnapshot;
     const archived = await attachArchiveUsage(archive.archived, {
-      // 链词干没有认领任何规则时不用项目回退（归档链没有活跃链做排除，会把整个项目的用量算给它）。
-      chainUsageFor: item => (chainRuleNames(`${item.source}-serial.json`, rules).length ? byChain.get(`${item.source}-serial.json`) : null),
+      // 链词干没有认领任何规则时不用项目回退（归档链没有活跃链做排除，会把整个项目的用量算给它）；未翻完也不给残缺最终值。
+      chainUsageFor: item => {
+        if (!chainRuleNames(`${item.source}-serial.json`, rules).length) return null;
+        const cumulative = byChain.get(`${item.source}-serial.json`);
+        return cumulative && !cumulative.backfillPending ? cumulative : null;
+      },
       dagUsageFor: async item => {
         if (!config.dagService) return null;
         dagSnapshot ??= config.dagService.readSnapshot?.() || Promise.resolve(config.dagService);
         const detail = (await dagSnapshot).get(item.runId);
-        const wanted = detail.nodeRuns.map(run => run?.hub?.hubRun).filter(Number.isInteger);
-        const hubRuns = wanted.length ? await collectHubRuns(before => hubStatePage(config, before), wanted) : [];
+        const { hubRuns, incomplete } = await hubRunsForDetail(config, detail);
+        const wanted = [...new Set(detail.nodeRuns.map(run => run?.hub?.hubRun).filter(Number.isInteger))];
         // 取不全（Hub 不可达/翻页上限）就不缓存也不给数：宁可写未上报，不给偏低的"最终值"。
-        if (wanted.length && !wanted.every(id => hubRuns.some(run => Number(run?.id) === id))) return null;
-        return sumRunUsage(withNodeActualModels(config, withHubUsage(detail, hubRuns, {}, adapters).nodeRuns));
+        if (incomplete || (wanted.length && !wanted.every(id => hubRuns.some(run => Number(run?.id) === id)))) return null;
+        return sumRunUsage(dedupeDagNodeRuns(withNodeActualModels(config, withHubUsage(detail, hubRuns, {}, adapters).nodeRuns)));
       },
     });
     return jsonResponse(res, 200, { archived });
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
     const rules = readRuleOptions(config).rules || [];
-    const usage = await refreshUsage({ config, rules, chains: [] });
-    const state = await hubRequest(config, '/v1/state');
-    const runs = attachOfficialCostToRuns({ root: config.root, noModelAgents: noModelAgentsOf(config), runs: state?.runs });
-    return jsonResponse(res, 200, aggregateProjectUsage({ state: { ...state, runs }, rules, cumulativeByRule: usage?.byRule, historicalProjects: usage?.projects }));
+    const noModelAgents = noModelAgentsOf(config);
+    const [usage, settled] = await Promise.all([
+      refreshUsage({ config, rules, chains: [] }),
+      settleTodayHubRuns({ config, noModelAgents }),
+    ]);
+    return jsonResponse(res, 200, aggregateProjectUsage({
+      state: { ...settled.state, runs: settled.frontRuns },
+      rules,
+      now: settled.now,
+      timeZone: settled.timeZone,
+      cumulativeByRule: usage?.byRule,
+      historicalProjects: usage?.projects,
+      todayRuns: settled.todayRuns,
+      todayIncomplete: settled.incomplete,
+      todayBackfillPending: settled.backfillPending,
+    }));
   }
   if (req.method === 'GET' && url.pathname === '/api/closeouts') return jsonResponse(res, 200, { closeouts: readCloseouts(config.root) });
   if (req.method === 'GET' && url.pathname === '/api/devices') {
