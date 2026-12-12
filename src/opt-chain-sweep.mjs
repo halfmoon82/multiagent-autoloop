@@ -146,11 +146,27 @@ function resolveChainLockedFiles({ root, project, session, request, artifacts = 
   for (const item of Array.isArray(artifacts) ? artifacts : []) {
     addCandidate(typeof item === 'string' ? item : item?.path);
   }
-  if (root && session) {
+  if (root && session && !/[/\\]/.test(session) && !session.includes('..')) {
     const sessDir = path.join(root, 'console-sessions');
-    const confirmFile = path.join(sessDir, `${session}.design-confirm.json`);
-    if (existsSync(confirmFile)) {
-      try { addCandidate(JSON.parse(readFileSync(confirmFile, 'utf8'))?.previewPath); } catch { /* ignore */ }
+    for (const confirmFile of [path.join(root, `${session}.design-confirm.json`), path.join(sessDir, `${session}.design-confirm.json`)]) {
+      if (!existsSync(confirmFile)) continue;
+      try {
+        const confirmData = JSON.parse(readFileSync(confirmFile, 'utf8'));
+        addCandidate(confirmData?.previewPath);
+        if (typeof confirmData?.planId === 'string' && /^[A-Za-z0-9._-]+$/.test(confirmData.planId)) {
+          for (const rel of [`docs/design/${confirmData.planId}`, `docs/dag-plans/${confirmData.planId}.json`]) {
+            if (existsSync(path.join(project, rel))) addCandidate(rel);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    const regFile = path.join(root, 'session-artifacts', `${session}.json`);
+    if (existsSync(regFile)) {
+      try {
+        for (const item of JSON.parse(readFileSync(regFile, 'utf8')) || []) {
+          addCandidate(typeof item === 'string' ? item : item?.path);
+        }
+      } catch { /* ignore */ }
     }
     const sessFile = path.join(sessDir, `${session}.json`);
     if (existsSync(sessFile)) {
@@ -161,7 +177,7 @@ function resolveChainLockedFiles({ root, project, session, request, artifacts = 
         }
         for (const msg of Array.isArray(archived?.messages) ? archived.messages : []) {
           if (msg?.role !== 'agent' || typeof msg.text !== 'string') continue;
-          for (const hit of msg.text.matchAll(/\b(docs\/(?:design\/[A-Za-z0-9._/-]+|dag-plans\/[A-Za-z0-9._/-]+|[A-Za-z0-9._/-]*(?:prd|spec|design|issues|plan)[A-Za-z0-9._/-]*)\.(?:md|html|json))\b/gi)) addCandidate(hit[1]);
+          for (const hit of msg.text.matchAll(/\b(docs\/(?:design\/[A-Za-z0-9._/-]+|dag-plans\/[A-Za-z0-9._/-]+|[A-Za-z0-9._/-]*(?:prd|spec|design|issues|plan)[A-Za-z0-9._/-]*)\.(?:md|markdown|html?|json|png|svg|mjs))\b/gi)) addCandidate(hit[1]);
         }
       } catch { /* ignore */ }
     }
@@ -285,12 +301,16 @@ export async function createFrozenOptSnapshot(project, { chain = null, lockedFil
   }
   mkdirSync(worktreesDir, { recursive: true });
   const snapshotPath = path.join(worktreesDir, dirName);
+  const snapshotMeta = path.join(projectRoot, '.git', 'worktrees', dirName);
   const patchFile = path.join(worktreesDir, `.${dirName}.patch.tmp`);
-  if (existsSync(snapshotPath)) removeSnapshot({ project: projectRoot, worktree: snapshotPath });
+  if (existsSync(snapshotPath) || existsSync(snapshotMeta)) removeSnapshot({ project: projectRoot, worktree: snapshotPath });
 
   const effectiveLocked = Array.isArray(lockedFiles) ? lockedFiles : (Array.isArray(chain?.lockedFiles) ? chain.lockedFiles : []);
   try {
-    const trackedSet = new Set(String(await git(projectRoot, ['ls-files', '-z'])).split('\0').filter(Boolean));
+    const isDesignChallenge = (chain?.mode || 'source-audit') === 'design-challenge';
+    const trackedSet = isDesignChallenge && effectiveLocked.length > 0
+      ? new Set(String(await git(projectRoot, ['ls-files', '-z'])).split('\0').filter(Boolean))
+      : null;
     const candidateDocs = [];
     for (const rel of [...new Set(effectiveLocked)].sort()) {
       let normalized;
@@ -298,7 +318,7 @@ export async function createFrozenOptSnapshot(project, { chain = null, lockedFil
       if (!normalized || isTransientIgnored(normalized)) continue;
       const st = inspectRelativePathInRoot(projectRoot, normalized);
       if (!st) continue;
-      if ((chain?.mode || 'source-audit') === 'design-challenge' && normalized.startsWith('docs/') && !trackedSet.has(normalized)) {
+      if (isDesignChallenge && normalized.startsWith('docs/') && !trackedSet.has(normalized)) {
         candidateDocs.push({ normalized, st });
       }
     }
@@ -350,17 +370,22 @@ export async function createFrozenOptSnapshot(project, { chain = null, lockedFil
       }
     }
 
-    const dirtyStatus = await git(realSnapshot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
-    const checkPaths = new Set([...parseStatusEntries(dirtyStatus).filter(e => !e.deleted).map(e => e.file), ...copiedDocs]);
-    for (const rel of checkPaths) {
-      let normalized;
-      try { normalized = normalizeProjectPath(rel); }
-      catch { throw new Error(`冻结快照拒绝异常路径：${rel}`); }
-      inspectRelativePathInRoot(realSnapshot, normalized);
+    if (diffBuffer.length > 0 || copiedDocs.length > 0) {
+      const dirtyStatus = await git(realSnapshot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
+      const allUntracked = String(await git(realSnapshot, ['ls-files', '-z', '--others'])).split('\0').filter(Boolean);
+      const checkPaths = new Set([
+        ...parseStatusEntries(dirtyStatus).filter(e => !e.deleted).map(e => e.file),
+        ...allUntracked,
+        ...copiedDocs,
+      ]);
+      for (const rel of checkPaths) {
+        let normalized;
+        try { normalized = normalizeProjectPath(rel); }
+        catch { throw new Error(`冻结快照拒绝异常路径：${rel}`); }
+        inspectRelativePathInRoot(realSnapshot, normalized);
+      }
+      await git(realSnapshot, ['add', '-A', '-f', '--']);
     }
-
-    await git(realSnapshot, ['add', '-A', '--']);
-    if (copiedDocs.length > 0) await git(realSnapshot, ['add', '-f', '--', ...copiedDocs]);
     await git(realSnapshot, [
       '-c', 'user.name=Autoloop Opt Snapshot',
       '-c', 'user.email=opt-snapshot@autoloop.local',
@@ -368,8 +393,7 @@ export async function createFrozenOptSnapshot(project, { chain = null, lockedFil
       'commit', '-q', '--allow-empty', '--no-verify', '--no-gpg-sign', '-m', `opt-chain frozen snapshot ${dirName}`,
     ], { env: SNAPSHOT_COMMIT_ENV });
 
-    const snapshotCommit = String(await git(realSnapshot, ['rev-parse', 'HEAD'])).trim();
-    const snapshotTree = String(await git(realSnapshot, ['rev-parse', 'HEAD^{tree}'])).trim();
+    const [snapshotCommit, snapshotTree] = String(await git(realSnapshot, ['rev-parse', 'HEAD', 'HEAD^{tree}'])).trim().split(/\r?\n/);
     return { snapshotPath: realSnapshot, snapshotCommit, baseline: snapshotTree };
   } catch (error) {
     try { removeSnapshot({ project: projectRoot, worktree: snapshotPath }); } catch { /* 清理半成品失败交由巡检兜底 */ }
@@ -389,7 +413,7 @@ export async function verifyFrozenOptSnapshot(chain, { git = defaultGit } = {}) 
     const head = String(await git(chain.snapshotPath, ['rev-parse', 'HEAD'])).trim();
     if (head !== chain.snapshotCommit) return false;
     const status = await git(chain.snapshotPath, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching']);
-    return parseStatusEntries(status).filter(entry => !isTransientIgnored(entry.file)).length === 0;
+    return parseStatusEntries(status).length === 0;
   } catch {
     return false;
   }
@@ -469,17 +493,34 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     }
     for (const proj of projects) {
       const wtDir = path.join(proj, '.worktrees');
-      if (!existsSync(wtDir)) continue;
-      let wtStat;
-      try { wtStat = lstatSync(wtDir); } catch { continue; }
-      if (!wtStat.isDirectory() || wtStat.isSymbolicLink()) continue;
-      let entries = [];
-      try { entries = readdirSync(wtDir, { withFileTypes: true }); } catch { continue; }
-      for (const entry of entries) {
-        if (!entry.name.startsWith('opt-') || entry.name.endsWith('.patch.tmp')) continue;
-        const full = path.join(wtDir, entry.name);
-        if (activeNames.has(entry.name) || activePaths.has(path.resolve(full))) continue;
-        reclaimSnapshot({ project: proj, worktree: full, chainId: entry.name, reason: 'orphan-sweep' });
+      if (existsSync(wtDir)) {
+        let wtStat = null;
+        try { wtStat = lstatSync(wtDir); } catch { wtStat = null; }
+        if (wtStat?.isDirectory() && !wtStat.isSymbolicLink()) {
+          let entries = [];
+          try { entries = readdirSync(wtDir, { withFileTypes: true }); } catch { entries = []; }
+          for (const entry of entries) {
+            if (!entry.name.startsWith('opt-') || entry.name.endsWith('.patch.tmp')) continue;
+            const full = path.join(wtDir, entry.name);
+            if (activeNames.has(entry.name) || activePaths.has(path.resolve(full))) continue;
+            reclaimSnapshot({ project: proj, worktree: full, chainId: entry.name, reason: 'orphan-sweep' });
+          }
+        }
+      }
+      const gitWtDir = path.join(proj, '.git', 'worktrees');
+      if (existsSync(gitWtDir)) {
+        let gitWtStat = null;
+        try { gitWtStat = lstatSync(gitWtDir); } catch { gitWtStat = null; }
+        if (gitWtStat?.isDirectory() && !gitWtStat.isSymbolicLink()) {
+          let metaEntries = [];
+          try { metaEntries = readdirSync(gitWtDir, { withFileTypes: true }); } catch { metaEntries = []; }
+          for (const entry of metaEntries) {
+            if (!entry.name.startsWith('opt-') || activeNames.has(entry.name)) continue;
+            const full = path.join(proj, '.worktrees', entry.name);
+            if (activePaths.has(path.resolve(full))) continue;
+            reclaimSnapshot({ project: proj, worktree: full, chainId: entry.name, reason: 'orphan-sweep' });
+          }
+        }
       }
     }
   }

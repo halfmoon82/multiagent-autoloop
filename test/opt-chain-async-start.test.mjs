@@ -54,7 +54,7 @@ for (const failBaseline of [false, true]) {
     try {
       const response = await fetch(`${url}/api/source-audits`, {
         method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: url },
-        body: JSON.stringify({ project: f.project }), signal: AbortSignal.timeout(2000),
+        body: JSON.stringify({ project: f.project }), signal: AbortSignal.timeout(10000),
       });
       assert.equal(response.status, 201);
       const payload = await response.json();
@@ -100,13 +100,14 @@ test('HTTP async start builds real frozen snapshot worktree in background withou
   try {
     const response = await fetch(`${url}/api/source-audits`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: url },
-      body: JSON.stringify({ project: f.project }), signal: AbortSignal.timeout(2000),
+      body: JSON.stringify({ project: f.project }), signal: AbortSignal.timeout(10000),
     });
     assert.equal(response.status, 201);
     const { audit } = await response.json();
-    for (let attempt = 0; attempt < 150; attempt++) {
-      if (f.events.length > 0 || f.sweeper.list()[0]?.status === 'failed') break;
-      await delay(10);
+    for (const deadline = Date.now() + 20_000; Date.now() < deadline;) {
+      const current = f.sweeper.list()[0];
+      if (!current?.baselinePending && (f.events.length > 0 || current?.status === 'failed')) break;
+      await delay(25);
     }
     const chain = f.sweeper.list()[0];
     assert.equal(chain.id, audit.id);

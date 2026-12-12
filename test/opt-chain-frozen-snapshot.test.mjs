@@ -588,3 +588,115 @@ test('失败与安全边界：建快照失败不退回主工作区、拒绝越�
   assert.equal(legacyWakes.length, 1);
   assert.match(legacyWakes[0].text, /完成只读核验/);
 });
+
+test('边界补强：git add -f 暂存被忽略文件与越界软链、快照内写入瞬态目录护栏、根级 design-confirm/session-artifacts 文档锁定及残余 worktree 元数据回收', async t => {
+  const base = makeWorkspaceBase(t, 'opt-frozen-hardening-');
+  const outsideSecret = path.join(base, 'outside-token.txt');
+  writeFileSync(outsideSecret, 'SECRET-TOKEN');
+
+  // 1. git add -f 强制暂存的被忽略越界软链（含 .review-artifacts/ 下）必须在建快照时被符号链接检查拦截
+  const repoEscape = initGitRepo(path.join(base, 'repo-forced-escape'));
+  mkdirSync(path.join(repoEscape, '.review-artifacts'), { recursive: true });
+  symlinkSync(outsideSecret, path.join(repoEscape, '.review-artifacts', 'stealth.ignored.log'));
+  execFileSync('git', ['-C', repoEscape, 'add', '-f', '.review-artifacts/stealth.ignored.log']);
+
+  const eventsEscape = [];
+  const sweeperEscape = createOptChainSweeper({
+    root: path.join(base, 'rt-escape'),
+    readEnvironment: async () => ({ platforms: TRI_PLATFORMS, settings: {}, detours: [] }),
+    postEvent: async ev => { eventsEscape.push(ev); return { event: eventsEscape.length }; },
+    readEvent: async () => ({ runs: [] }),
+    wake: async () => {},
+  });
+  const blockedEscape = await sweeperEscape.register({
+    project: repoEscape,
+    mode: 'source-audit',
+    backgroundAudit: true,
+    request: { mode: 'source-audit', goal: '拦截强制暂存的被忽略越界软链', directions: ['speed'] },
+  });
+  assert.equal(blockedEscape.status, 'failed');
+  assert.match(blockedEscape.error, /符号链接/);
+  assert.equal(eventsEscape.length, 0);
+
+  // 2. git add -f 正常暂存的被忽略普通文件带入快照并提交，不误触发只读护栏；
+  //    同时无 focus 的按钮式 design-challenge 能从根级 <session>.design-confirm.json、session-artifacts/<session>.json 与消息引用带入 <=5MB 未跟踪 docs/**
+  const repoNormal = initGitRepo(path.join(base, 'repo-forced-normal'));
+  writeFileSync(path.join(repoNormal, 'src', 'forced.ignored.log'), 'force-staged-regular-content\n');
+  execFileSync('git', ['-C', repoNormal, 'add', '-f', 'src/forced.ignored.log']);
+
+  mkdirSync(path.join(repoNormal, 'docs', 'design', '2026-12-12-demo', 'verifiers'), { recursive: true });
+  writeFileSync(path.join(repoNormal, 'docs', '2026-12-12-demo-design.html'), '<!doctype html><title>Demo</title>\n');
+  writeFileSync(path.join(repoNormal, 'docs', '2026-12-12-demo-design.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  writeFileSync(path.join(repoNormal, 'docs', '2026-12-12-demo-prd.md'), '# Demo PRD from session-artifacts\n');
+  writeFileSync(path.join(repoNormal, 'docs', 'design', '2026-12-12-demo', 'verifiers', 'demo.verify.mjs'), 'export default true;\n');
+
+  const rtNormal = path.join(base, 'rt-normal');
+  const sid = 'sess-button-challenge';
+  mkdirSync(path.join(rtNormal, 'console-sessions'), { recursive: true });
+  mkdirSync(path.join(rtNormal, 'session-artifacts'), { recursive: true });
+  writeFileSync(path.join(rtNormal, `${sid}.design-confirm.json`), JSON.stringify({
+    planId: '2026-12-12-demo',
+    digest: 'dg-demo',
+    previewPath: 'docs/2026-12-12-demo-design.html',
+    status: 'confirmed',
+  }));
+  writeFileSync(path.join(rtNormal, 'session-artifacts', `${sid}.json`), JSON.stringify([
+    { path: 'docs/2026-12-12-demo-prd.md', kind: 'doc' },
+  ]));
+  writeFileSync(path.join(rtNormal, 'console-sessions', `${sid}.json`), JSON.stringify({
+    id: sid,
+    kind: 'design',
+    messages: [
+      { role: 'agent', text: '已生成总览图 docs/2026-12-12-demo-design.png 与校验器 docs/design/2026-12-12-demo/verifiers/demo.verify.mjs。' },
+    ],
+  }));
+
+  // 预造一条目录已删但 .git/worktrees/opt-* 元数据残留的半清理孤儿，验证巡检可彻底清掉元数据
+  const danglingWt = path.join(repoNormal, '.worktrees', 'opt-danglingmeta000000000000');
+  execFileSync('git', ['-C', repoNormal, 'worktree', 'add', '--detach', danglingWt, 'HEAD']);
+  rmSync(danglingWt, { recursive: true, force: true });
+  const danglingMeta = path.join(repoNormal, '.git', 'worktrees', 'opt-danglingmeta000000000000');
+  assert.equal(existsSync(danglingMeta), true);
+
+  const eventsNormal = [];
+  const runsNormal = new Map();
+  const sweeperNormal = createOptChainSweeper({
+    root: rtNormal,
+    readEnvironment: async () => ({ platforms: TRI_PLATFORMS, settings: {}, detours: [] }),
+    postEvent: async ev => { eventsNormal.push(ev); return { event: eventsNormal.length }; },
+    readEvent: async id => ({ runs: runsNormal.get(id) || [] }),
+    wake: async () => {},
+  });
+  const active = await sweeperNormal.register({
+    session: sid,
+    project: repoNormal,
+    mode: 'design-challenge',
+    planDigest: 'digest-btn-1',
+    request: { mode: 'design-challenge', goal: '按钮式设计挑战', digest: 'digest-btn-1' },
+  });
+  assert.equal(active.status, 'active', `git add -f 普通文件不得误触发护栏失败：${active.error || ''}`);
+  assert.equal(eventsNormal.length, 1);
+  assert.equal(readFileSync(path.join(active.snapshotPath, 'src', 'forced.ignored.log'), 'utf8'), 'force-staged-regular-content\n');
+  assert.equal(existsSync(path.join(active.snapshotPath, 'docs', '2026-12-12-demo-design.html')), true);
+  assert.equal(existsSync(path.join(active.snapshotPath, 'docs', '2026-12-12-demo-prd.md')), true);
+  assert.equal(existsSync(path.join(active.snapshotPath, 'docs', '2026-12-12-demo-design.png')), true);
+  assert.equal(existsSync(path.join(active.snapshotPath, 'docs', 'design', '2026-12-12-demo', 'verifiers', 'demo.verify.mjs')), true);
+
+  // 3. 快照内即使往 .review-artifacts/ 等瞬态目录写文件，也必须被快照只读护栏拦截并回收（同时巡检顺带清掉残留孤儿元数据）
+  mkdirSync(path.join(active.snapshotPath, '.review-artifacts'), { recursive: true });
+  writeFileSync(path.join(active.snapshotPath, '.review-artifacts', 'rogue-write.txt'), 'unauthorized');
+  const ev0 = eventsNormal[0];
+  const det0 = JSON.parse(ev0.detail);
+  writeFileSync(
+    path.join(rtNormal, 'opt-chains', `${optKey(ev0.id)}.result.json`),
+    JSON.stringify({ eventId: ev0.id, platform: det0.platform, model: det0.model, summary: '违规写瞬态目录后结论' }),
+  );
+  runsNormal.set(1, [{ run: 1, state: 'done', summary: '违规写瞬态目录后结论' }]);
+  await sweeperNormal.sweep();
+
+  assert.equal(existsSync(danglingMeta), false, '仅剩 .git/worktrees/opt-* 的残留孤儿元数据必须被巡检清理');
+  const halted = sweeperNormal.list().find(c => c.id === active.id);
+  assert.equal(halted.status, 'failed', '快照内往 .review-artifacts/ 写文件必须被护栏停止');
+  assert.match(halted.error, /只读护栏/);
+  assert.equal(existsSync(active.snapshotPath), false);
+});
