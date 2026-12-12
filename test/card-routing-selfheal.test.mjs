@@ -350,3 +350,42 @@ test('card-filter-evaluate 校验集含 4 张真实脱敏卡且 humanGateFalseAu
   assert.equal(res.passed, true);
   assert.deepEqual(res.mismatches, []);
 });
+
+test('非 run:<id>:failing|stopped 的无选项人工门禁卡与两选项「确认/先暂缓」会话决策卡绝不误自动退回', () => {
+  const credentialFreeText = {
+    id: 901,
+    state: 'open',
+    title: '连续 3 次自动处理没跑完，请提供登录密码',
+    text: '需要新的 API Key 才能恢复',
+    options: [],
+  };
+  const d1 = routeCard(credentialFreeText, { rules: DEFAULT_RULES, ruleVersion: 'v1', mode: 'active' });
+  assert.equal(d1.route, 'human', '含凭据门禁的无 key 自由文本卡绝不能按通知卡误自动退回');
+  assert.equal(d1.autoRoute, false);
+  assert.ok(d1.hardGateHits.includes('credential'));
+
+  const confirmOrDefer = {
+    id: 902,
+    state: 'open',
+    thread: 'thread:调度会话执行:scheduling:demo-902',
+    title: '回归测试全过，是否按计划放行？',
+    text: '测试全过，请确认是否继续',
+    options: ['确认', '先暂缓'],
+  };
+  const d2 = routeCard(confirmOrDefer, { rules: DEFAULT_RULES, ruleVersion: 'v1', mode: 'active' });
+  assert.equal(d2.route, 'human', '带「确认/先暂缓」两个真实选择的会话决策卡绝不能因测试关键词被自动退回');
+  assert.equal(d2.autoRoute, false);
+
+  const realHubNoticeWithTokenErr = {
+    id: 903,
+    state: 'open',
+    key: 'run:45900:failing',
+    kind: 'notice',
+    title: '「调度会话执行」连续 3 次自动处理没跑完',
+    text: '最近报错：token 刷新超时，仅可点击已处理',
+    options: ['已处理'],
+  };
+  const d3 = routeCard(realHubNoticeWithTokenErr, { rules: DEFAULT_RULES, ruleVersion: 'v1', mode: 'active' });
+  assert.equal(d3.route, 'scheduler', '真实 run:<id>:failing 通知卡仍由调度自愈接手');
+  assert.equal(d3.autoRoute, true);
+});

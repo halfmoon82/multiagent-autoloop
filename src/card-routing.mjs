@@ -392,7 +392,7 @@ export function createCardRouting({
         postEvent,
         resolveCard,
         ...(delegateStore ? { store: delegateStore } : {}),
-        ...(root ? { root, projectRoots, requireProject } : (resolveProject ? { resolveProject: resolutionMeta ? () => resolutionMeta : (resolvedProject ? () => resolvedProject : resolveProject) } : {})),
+        ...(root ? { root, projectRoots, rulesFile, consoleDir, requireProject } : (resolveProject ? { resolveProject: resolutionMeta ? () => resolutionMeta : (resolvedProject ? () => resolvedProject : resolveProject) } : {})),
         ...(onAudit ? { onAudit } : {}),
       });
       failedAt.delete(effectiveCard.id);

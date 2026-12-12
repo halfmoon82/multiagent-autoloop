@@ -30,9 +30,11 @@ export const DEFAULT_RULES = Object.freeze([
 
 const HUB_FAILURE_NOTICE_KEY_RE = /^run:[1-9][0-9]*:(?:failing|stopped)(?:$|:)/i;
 const HUB_FAILURE_NOTICE_TEXT_RE = /连续\s*\d+\s*次.{0,20}(?:没跑完|没跑成|自动处理.{0,12}(?:失败|报错|没跑完|没跑成))|不再自动重试|已停止自动重试|自动处理.{0,12}(?:没跑完|没跑成|停止)/i;
-const TRIVIAL_ACK_OPTION_RE = /^(?:我?已处理|知道了?|确认|好的?|关闭|结案|忽略|ok|ack)$/i;
+const ACK_ONLY_OPTION_RE = /^(?:我?已处理|知道了?|关闭|结案|忽略|ok|ack)$/i;
+const CONFIRM_OPTION_RE = /^(?:确认|好的?)$/i;
+const NON_EXHAUSTED_GATES = Object.entries(HUMAN_GATES).filter(([gate]) => gate !== 'exhausted');
 const SESSION_THREAD_RE = /^(?:thread:(?:调度会话|设计会话)[^:]*:|(?:scheduling|design):(?!(?:card-delegate|dag):)[0-9a-zA-Z_-]+)/i;
-const SESSION_RULE_RE = /^(?:调度会话执行|设计会话执行|调度会话|设计会话)$/;
+const SESSION_RULE_RE = /^(?:调度会话|设计会话)(?:执行)?(?:[·:\s-].*)?$/;
 
 const hit = (haystack, words) => words.some(word => haystack.includes(word.toLowerCase()));
 
@@ -43,28 +45,31 @@ export function isReescalatedCard(card = {}) {
 }
 
 // 过滤掉无代价收益、仅用于点掉提醒的「已处理/结案/知道了」按钮，返回真实决策选项列表。
+// 单独一个「确认/好的」也视为点掉提醒；但与「先暂缓/取消」等真实选项成对出现时保留为真实选择。
 export function realDecisionOptions(card = {}) {
   const list = Array.isArray(card?.options) ? card.options : [];
   const seen = new Set();
-  const result = [];
+  const candidates = [];
   for (const opt of list) {
+    let label = '';
+    let hasTradeoff = false;
     if (typeof opt === 'string') {
-      const label = opt.trim();
-      if (!label || TRIVIAL_ACK_OPTION_RE.test(label)) continue;
-      const key = label.toLowerCase();
-      if (!seen.has(key)) { seen.add(key); result.push(label); }
+      label = opt.trim();
     } else if (opt && typeof opt === 'object') {
-      const label = String(opt.label ?? opt.name ?? opt.title ?? opt.value ?? '').trim();
-      const hasTradeoff = Boolean(
+      label = String(opt.label ?? opt.name ?? opt.title ?? opt.value ?? '').trim();
+      hasTradeoff = Boolean(
         String(opt.benefit ?? opt.gain ?? opt.pros ?? '').trim()
         || String(opt.cost ?? opt.price ?? opt.cons ?? '').trim(),
       );
-      if (!label || (!hasTradeoff && TRIVIAL_ACK_OPTION_RE.test(label))) continue;
-      const key = label.toLowerCase();
-      if (!seen.has(key)) { seen.add(key); result.push(label); }
     }
+    if (!label || (!hasTradeoff && ACK_ONLY_OPTION_RE.test(label))) continue;
+    const key = label.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({ label, confirmOnly: !hasTradeoff && CONFIRM_OPTION_RE.test(label) });
   }
-  return result;
+  const hasSubstantive = candidates.some(item => !item.confirmOnly);
+  return candidates.filter(item => !item.confirmOnly || hasSubstantive).map(item => item.label);
 }
 
 // 只能点「已处理」、无代价收益选项的 Hub 失败/停止通知卡（key=run:<id>:failing|stopped 等）：
@@ -75,8 +80,13 @@ export function isHubFailureNoticeCard(card = {}) {
   if (realDecisionOptions(card).length > 0) return false;
   const key = String(card.key || '').trim();
   if (HUB_FAILURE_NOTICE_KEY_RE.test(key)) return true;
-  const text = `${card.title || ''}\n${card.text || ''}`;
-  return HUB_FAILURE_NOTICE_TEXT_RE.test(text);
+  const title = String(card.title || '').trim();
+  const text = `${title}\n${card.text || ''}`;
+  if (!HUB_FAILURE_NOTICE_TEXT_RE.test(text)) return false;
+  // 无 run:<id>:failing|stopped 键时，只认明确系统通知形态且绝不绕过非穷尽类人工门禁（凭据/隐私/财务/对外/产品）。
+  if (card.kind !== 'notice' && !/^「[^」]+」/.test(title)) return false;
+  const lower = text.toLowerCase();
+  return !NON_EXHAUSTED_GATES.some(([, words]) => hit(lower, words));
 }
 
 // 调度/设计会话线程（thread:调度会话执行:... 等）发出且带 ≥2 个真实选项的决策卡视为已过滤的主人决策，

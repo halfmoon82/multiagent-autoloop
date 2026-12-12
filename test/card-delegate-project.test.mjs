@@ -313,3 +313,42 @@ test('存量待重派记录在取消重派时重算项目：可纠正旧安装�
     await close(hub.server);
   }
 });
+
+test('控制面规则 cwd 落在已登记 projectRoots 内时，缺 detail.project 的源 run 仍 fail closed，不把控制面规则 cwd 当业务项目', t => {
+  const f = makeFixture(t);
+  // 自举场景：控制台源码仓库本身位于 projectRoots 内，且「调度会话执行」规则 cwd 指向该仓库
+  const selfRepo = initGitRepo(path.join(f.projectsRoot, 'multiagent-autoloop'));
+  mkdirSync(path.join(selfRepo, 'src'), { recursive: true });
+  writeFileSync(path.join(selfRepo, 'package.json'), JSON.stringify({ name: 'multiagent-autoloop', version: '2.1.0' }));
+  writeFileSync(path.join(selfRepo, 'src', 'server.mjs'), '// console\n');
+  writeFileSync(path.join(f.root, 'rules.json'), JSON.stringify({
+    sources: { local: {} },
+    agents: {},
+    rules: [
+      { name: '调度会话执行', when: { source: 'local', types: ['scheduling.message'] }, to: 'coord', cwd: selfRepo },
+    ],
+  }, null, 2));
+  execFileSync('/usr/bin/sqlite3', [path.join(f.root, 'hub.db'),
+    'create table projections (collection text, data text);',
+    'create table runs (id integer, rule text);',
+    "insert into projections values ('cards', '{\"id\":801,\"run_id\":43001}');",
+    "insert into projections values ('cards', '{\"id\":802,\"run_id\":43002}');",
+    "insert into runs values (43001, '调度会话执行');",
+    "insert into runs values (43002, '调度会话执行');",
+  ]);
+  const runNoEventProject = path.join(f.root, 'worker', 'runs', '43001-1');
+  mkdirSync(runNoEventProject, { recursive: true });
+  writeFileSync(path.join(runNoEventProject, 'command-1.sh'), `exec node worker.mjs '{"cwd":"${selfRepo}"}'\n`);
+  writeFileSync(path.join(runNoEventProject, 'context.json'), JSON.stringify({ events: [{ id: 'e-801', type: 'scheduling.message', detail: '{}' }] }));
+
+  assert.equal(resolveProjectFromRunCwd(f.root, { id: 801 }), null, '控制面规则源 run 缺 detail.project 时绝不取其 command cwd');
+
+  // 若事件 detail.project 明确指向该自举业务项目，则优先从事件解析并放行
+  const runExplicitSelf = path.join(f.root, 'worker', 'runs', '43002-1');
+  mkdirSync(runExplicitSelf, { recursive: true });
+  writeFileSync(path.join(runExplicitSelf, 'command-1.sh'), `exec node worker.mjs '{"cwd":"${selfRepo}"}'\n`);
+  writeFileSync(path.join(runExplicitSelf, 'context.json'), JSON.stringify({
+    events: [{ id: 'e-802', type: 'scheduling.message', detail: JSON.stringify({ project: selfRepo }) }],
+  }));
+  assert.equal(resolveProjectFromRunCwd(f.root, { id: 802 }), selfRepo);
+});

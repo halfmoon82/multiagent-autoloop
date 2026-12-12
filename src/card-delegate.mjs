@@ -401,12 +401,29 @@ export function resolveDelegateProject(root, card, options = {}) {
   }
 
   // 3. 包含该 cwd 的已登记项目根（config.projectRoots / 登记调度项目）
+  const titleRule = /^「([^」]{1,80})」/.exec(String(card?.title || '').trim())?.[1] || null;
+  const sourceRuleName = (root && runId ? readRunRuleFromHubDb(root, runId) : null)
+    || (typeof card?.rule === 'string' && card.rule.trim() ? card.rule.trim() : null)
+    || (typeof projection?.rule === 'string' && projection.rule.trim() ? projection.rule.trim() : null)
+    || titleRule;
+  const sourceRuleObj = sourceRuleName ? ctx.rulesList.find(item => item && item.name === sourceRuleName) : null;
+  const isControlPlaneSourceRun = Boolean(
+    (sourceRuleObj && isControlPlaneRule(sourceRuleObj))
+    || (sourceRuleName && CONTROL_PLANE_RULE_NAMES.has(sourceRuleName)),
+  );
   const cwdCandidates = [];
   if (typeof card?.cwd === 'string' && card.cwd.trim()) cwdCandidates.push(card.cwd.trim());
   if (root && runId) {
-    cwdCandidates.push(...readRunCommandCwds(root, runId));
-    const ruleCwd = resolveRuleCwdFromHubDb(root, runId, ctx);
-    if (ruleCwd) cwdCandidates.push(ruleCwd);
+    // 控制面规则（调度会话执行/调度动作执行）的 command cwd 是控制台启动目录，即使落在 projectRoots 内也不得当成业务项目。
+    if (!isControlPlaneSourceRun) {
+      cwdCandidates.push(...readRunCommandCwds(root, runId));
+      const ruleCwd = sourceRuleObj && typeof sourceRuleObj.cwd === 'string' && path.isAbsolute(sourceRuleObj.cwd)
+        ? sourceRuleObj.cwd
+        : resolveRuleCwdFromHubDb(root, runId, ctx);
+      if (ruleCwd) cwdCandidates.push(ruleCwd);
+    } else if (!lastReason) {
+      lastReason = '控制面规则源 run 缺少有效项目（已跳过控制面规则 cwd）';
+    }
   }
   for (const cwd of cwdCandidates) {
     const check = validateCandidateProject(cwd, ctx, { allowSyntheticCardProject: false });
@@ -580,7 +597,7 @@ export async function delegateOpenCard({
   card, postEvent, resolveCard, store = defaultStore,
   now = () => new Date(), cooldownMs = DEFAULT_COOLDOWN_MS,
   maxDelegations = DEFAULT_MAX_DELEGATIONS, resolveProject = null,
-  root = null, projectRoots = undefined, requireProject = undefined, onAudit = null,
+  root = null, projectRoots = undefined, rulesFile = null, consoleDir = null, requireProject = undefined, onAudit = null,
 } = {}) {
   if (!card || card.id === undefined || card.id === null) throw new CardDelegateError(400, '卡片编号缺失', 'CARD_ID_MISSING');
   if (card.state !== 'open') throw new CardDelegateError(409, '卡片不是开放状态，不能退回', 'CARD_NOT_OPEN');
@@ -613,7 +630,7 @@ export async function delegateOpenCard({
   let resolutionMeta = null;
 
   if (root) {
-    resolutionMeta = resolveDelegateProject(root, card, { projectRoots, strict: requireProject });
+    resolutionMeta = resolveDelegateProject(root, card, { projectRoots, rulesFile, consoleDir, strict: requireProject });
     project = resolutionMeta.project;
     projectSource = resolutionMeta.projectSource;
   } else {
@@ -703,7 +720,7 @@ export async function delegateOpenCard({
  * 仍无合法项目则置 null 并写审计，由调用方拒绝重派（不空转）。没有原事件内容（旧记录）返回 null。
  */
 export function buildDelegateRetryEvent(record, run, {
-  resolveProject = null, now = () => new Date(), root = null, projectRoots = undefined, onAudit = null,
+  resolveProject = null, now = () => new Date(), root = null, projectRoots = undefined, rulesFile = null, consoleDir = null, store = null, onAudit = null,
 } = {}) {
   const original = record?.event;
   if (!original || typeof original.id !== 'string' || typeof original.detail !== 'string') return null;
@@ -725,7 +742,7 @@ export function buildDelegateRetryEvent(record, run, {
     let nextSource = null;
     let meta = null;
     if (root) {
-      meta = resolveDelegateProject(root, cardHint, { projectRoots });
+      meta = resolveDelegateProject(root, cardHint, { projectRoots, rulesFile, consoleDir });
       nextProject = meta.project;
       nextSource = meta.projectSource;
     } else {
@@ -746,6 +763,7 @@ export function buildDelegateRetryEvent(record, run, {
     if (!nextProject) {
       writeDelegateAudit({
         root: root || meta?.root || null,
+        store,
         onAudit,
         entry: {
           at,
