@@ -80,6 +80,29 @@ button { cursor: pointer; }
   -webkit-app-region: no-drag;
 }
 .add-tab:hover { background: var(--accent-soft); border-color: var(--accent); }
+.notify-perm-pill {
+  margin-bottom: 6px;
+  border: 1px solid var(--warn-line);
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-radius: 99px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+.notify-perm-pill:hover { filter: brightness(0.97); }
+.notify-perm-pill[data-permission="granted"] {
+  border-color: var(--line);
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+}
+.notify-perm-pill[data-permission="denied"] {
+  border-color: var(--danger-line);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
 
 .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; }
 .dot.ok { background: #169c77; }

@@ -11,6 +11,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBindingStore, partitionForConsole } from './binding-store.mjs';
 import { createDeviceView, DEVICE_VIEW } from './device-view.mjs';
+import {
+  DEFAULT_NOTIFICATION_SOUND,
+  MAX_DELIVERY_LOG_ENTRIES,
+  buildStartupPendingSummaryDescriptor,
+  buildTestNotificationDescriptor,
+  collectPendingTodoCards,
+  countPendingDesignConfirms,
+  createDeliveryLog,
+  describeNotificationPermission,
+  normalizeNotificationPermission,
+  probeMacNotificationPermission,
+} from './notifications.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(__dirname, '..');
@@ -172,39 +184,13 @@ export function deriveNodeEventsFromDagRuns(dagRuns) {
 export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, sessions = [], dagRuns = null, sourceAudits = null } = {}) {
   const consoleName = cleanOneLine(consoleInfo?.name || '本机控制台', 60);
   const origin = stripTrailingSlashes(String(consoleInfo?.origin || ''));
-  const cards = Array.isArray(state?.cards) ? state.cards : [];
-  const hubOpenCards = cards.filter(card => String(card?.state ?? '').trim() === 'open');
-  const hubOpenIds = new Set(hubOpenCards.map(card => String(card?.id ?? card?.cardId ?? '').trim()).filter(Boolean));
-  const rawPendingAudits = Array.isArray(sourceAudits?.pendingCards)
-    ? sourceAudits.pendingCards
-    : (Array.isArray(state?.sourceAudits?.pendingCards) ? state.sourceAudits.pendingCards : []);
-  const auditOpenCards = rawPendingAudits
-    .filter(item => item && typeof item === 'object' && (!item.approvalState || item.approvalState === 'pending'))
-    .map(item => {
-      const rawCard = item.card && typeof item.card === 'object' ? item.card : {};
-      const chainId = String(item.id || rawCard.chainId || '').trim();
-      const id = String(item.cardId || rawCard.id || (chainId ? `audit-${chainId}` : '')).trim();
-      if (!id || hubOpenIds.has(id)) return null;
-      const findings = Array.isArray(item.findings) ? item.findings : (Array.isArray(rawCard.findings) ? rawCard.findings : []);
-      return {
-        id,
-        state: 'open',
-        project: item.project || rawCard.project || '',
-        title: rawCard.title || `源码优化体检发现 ${findings.length} 项高价值优化`,
-        text: item.rawCardText || rawCard.text || '',
-        options: Array.isArray(rawCard.options) && rawCard.options.length
-          ? rawCard.options
-          : ['批准并自动建 DAG 执行', '暂不改动（仅归档体检报告）'],
-        createdAt: rawCard.createdAt ?? item.createdAt ?? item.reportedAt ?? '',
-      };
-    })
-    .filter(Boolean);
-  const openCards = [...hubOpenCards, ...auditOpenCards];
+  const openCards = collectPendingTodoCards({ state, sourceAudits });
   const nodeEvents = [
     ...(Array.isArray(state?.nodeEvents) ? state.nodeEvents : []),
     ...deriveNodeEventsFromDagRuns(dagRuns),
   ];
   const sessionList = Array.isArray(sessions) ? sessions : (Array.isArray(sessions?.sessions) ? sessions.sessions : []);
+  const pendingDesignConfirms = countPendingDesignConfirms(sessionList);
 
   const descriptors = [];
   const seenKeys = new Set();
@@ -343,7 +329,10 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
 
   return {
     descriptors,
-    unreadCount: openCards.length + pendingPermCount,
+    unreadCount: openCards.length + pendingDesignConfirms + pendingPermCount,
+    pendingCards: openCards,
+    pendingDesignConfirms,
+    pendingPermCount,
   };
 }
 
@@ -798,18 +787,36 @@ export function createDesktopNotificationCenter({
   fetchImpl = (...args) => globalThis.fetch(...args),
   pollIntervalMs = 10000,
   checkNotificationPermission = null,
+  probePath = null,
+  logDir = null,
+  maxDeliveryLog = MAX_DELIVERY_LOG_ENTRIES,
   onStateChange = () => {},
 } = {}) {
   const resolveWindow = () => (typeof getMainWindow === 'function' ? getMainWindow() : mainWindow);
   const perConsole = new Map(); // consoleId -> { seeded, notified: Set }
   const inFlight = new Set(); // consoleId 并发防重入
+  const deliveryLog = createDeliveryLog({
+    filePath: logDir ? path.join(logDir, 'notification-delivery-log.json') : null,
+    maxEntries: maxDeliveryLog,
+  });
   let isQuitting = false;
   let timer = null;
-  // shortcut: Electron 无原生 UNUserNotificationCenter 权限查询 API，依赖 isSupported/failed 事件与可注入探针；若需启动即读系统开关可接入原生 N-API 探针
-  let permissionState = electron.Notification?.isSupported?.() === false ? 'denied' : 'granted';
+  let permissionState = electron.Notification?.isSupported?.() === false ? 'denied' : 'unknown';
+  let permissionDetail = {
+    permission: permissionState,
+    authorizationStatus: permissionState === 'denied' ? 'notSupported' : 'notChecked',
+    alertSetting: 'unknown',
+    soundSetting: 'unknown',
+    source: 'initial',
+  };
 
-  function updatePermissionState(next) {
-    const normalized = next === 'denied' ? 'denied' : 'granted';
+  function updatePermissionState(next, detail = null) {
+    const normalized = normalizeNotificationPermission(next);
+    if (detail && typeof detail === 'object') {
+      permissionDetail = { ...permissionDetail, ...detail, permission: normalized };
+    } else {
+      permissionDetail = { ...permissionDetail, permission: normalized };
+    }
     if (permissionState !== normalized) {
       permissionState = normalized;
       onStateChange();
@@ -817,28 +824,46 @@ export function createDesktopNotificationCenter({
     return permissionState;
   }
 
+  function applyProbeResult(raw, { recheckAfterSettings = false } = {}) {
+    if (raw && typeof raw === 'object' && 'permission' in raw) {
+      if (raw.source === 'native-probe') {
+        return updatePermissionState(raw.permission, raw);
+      }
+      // 探针不可用时绝不盲目把 denied/unknown 改成 granted
+      if (permissionState === 'denied' && !recheckAfterSettings) return permissionState;
+      return updatePermissionState('unknown', raw);
+    }
+    if (raw === 'granted' || raw === 'denied' || raw === 'unknown') {
+      return updatePermissionState(raw, { source: 'injected-probe' });
+    }
+    return permissionState;
+  }
+
   function refreshNotificationPermission({ recheckAfterSettings = false } = {}) {
     if (typeof electron.Notification?.isSupported === 'function' && !electron.Notification.isSupported()) {
-      return updatePermissionState('denied');
+      return updatePermissionState('denied', { authorizationStatus: 'notSupported', source: 'electron' });
     }
     if (typeof checkNotificationPermission === 'function') {
       try {
         const probed = checkNotificationPermission();
         if (probed && typeof probed.then === 'function') {
           return probed.then(
-            val => (val === 'denied' || val === 'granted' ? updatePermissionState(val) : permissionState),
-            () => permissionState,
+            val => applyProbeResult(val, { recheckAfterSettings }),
+            () => (recheckAfterSettings ? updatePermissionState('unknown', { source: 'probe-error' }) : permissionState),
           );
         }
-        if (probed === 'denied' || probed === 'granted') {
-          return updatePermissionState(probed);
-        }
-      } catch { /* 探针异常保守保持当前权限态 */ }
+        return applyProbeResult(probed, { recheckAfterSettings });
+      } catch {
+        return recheckAfterSettings ? updatePermissionState('unknown', { source: 'probe-error' }) : permissionState;
+      }
     }
-    if (recheckAfterSettings && permissionState === 'denied') {
-      return updatePermissionState('granted');
-    }
-    return permissionState;
+    return probeMacNotificationPermission({
+      probePath,
+      desktopRoot: DESKTOP_ROOT,
+    }).then(
+      probed => applyProbeResult(probed, { recheckAfterSettings }),
+      () => (recheckAfterSettings ? updatePermissionState('unknown', { source: 'probe-error' }) : permissionState),
+    );
   }
 
   async function fetchConsoleJson(origin, token, pathname) {
@@ -867,13 +892,35 @@ export function createDesktopNotificationCenter({
     }
   }
 
-  function showNativeNotification(consoleInfo, descriptor) {
+  function showNativeNotification(consoleInfo, descriptor, { allowWhenDenied = false } = {}) {
     if (isQuitting) return false;
-    if (!bindingStore.isBound(consoleInfo.id)) return false;
-    if (permissionState === 'denied') return false;
+    if (consoleInfo && !bindingStore.isBound(consoleInfo.id)) return false;
+    const sound = descriptor.sound || DEFAULT_NOTIFICATION_SOUND;
     if (typeof electron.Notification?.isSupported === 'function' && !electron.Notification.isSupported()) {
-      permissionState = 'denied';
-      onStateChange();
+      updatePermissionState('denied', { authorizationStatus: 'notSupported', source: 'electron' });
+      deliveryLog.record({
+        kind: descriptor.kind,
+        key: descriptor.key,
+        consoleId: consoleInfo?.id || null,
+        consoleName: consoleInfo?.name || '',
+        permission: 'denied',
+        sound,
+        status: 'unsupported',
+        reason: 'notification-unsupported',
+      });
+      return false;
+    }
+    if (!allowWhenDenied && permissionState === 'denied') {
+      deliveryLog.record({
+        kind: descriptor.kind,
+        key: descriptor.key,
+        consoleId: consoleInfo?.id || null,
+        consoleName: consoleInfo?.name || '',
+        permission: 'denied',
+        sound,
+        status: 'suppressed',
+        reason: 'permission-denied',
+      });
       return false;
     }
 
@@ -882,31 +929,65 @@ export function createDesktopNotificationCenter({
       subtitle: descriptor.subtitle,
       body: descriptor.longBody,
       silent: false,
+      sound,
     });
-    notif.on?.('failed', () => {
-      updatePermissionState('denied');
+    const logEntry = deliveryLog.record({
+      kind: descriptor.kind,
+      key: descriptor.key,
+      consoleId: consoleInfo?.id || null,
+      consoleName: consoleInfo?.name || '',
+      permission: permissionState,
+      sound,
+      status: 'triggered',
+    });
+    notif.on?.('failed', (_ev, errMsg) => {
+      deliveryLog.update(logEntry.id, {
+        status: 'failed',
+        deliveredAt: new Date().toISOString(),
+        permission: 'denied',
+        error: errMsg ? String(errMsg) : 'notification-failed',
+      });
+      updatePermissionState('denied', { authorizationStatus: 'deliveryFailed', source: 'electron-event' });
     });
     notif.on?.('show', () => {
-      updatePermissionState('granted');
-    });
-    notif.on?.('click', () => {
-      if (isQuitting || !bindingStore.isBound(consoleInfo.id)) return;
-      const win = resolveWindow();
-      if (win && !win.isDestroyed?.()) {
-        if (win.isMinimized?.()) win.restore?.();
-        win.show?.();
-        win.focus?.();
-      }
-      electron.app?.focus?.({ steal: true });
-      void tabManager.dispatchNotificationRoute(consoleInfo.id, {
-        consoleId: consoleInfo.id,
-        consoleOrigin: consoleInfo.origin,
-        route: descriptor.route,
-        targetUrl: descriptor.targetUrl,
+      deliveryLog.update(logEntry.id, {
+        status: 'shown',
+        deliveredAt: new Date().toISOString(),
+        permission: 'granted',
       });
+      updatePermissionState('granted', { authorizationStatus: 'shown', source: 'electron-event' });
     });
+    if (consoleInfo && descriptor.route) {
+      notif.on?.('click', () => {
+        if (isQuitting || !bindingStore.isBound(consoleInfo.id)) return;
+        const win = resolveWindow();
+        if (win && !win.isDestroyed?.()) {
+          if (win.isMinimized?.()) win.restore?.();
+          win.show?.();
+          win.focus?.();
+        }
+        electron.app?.focus?.({ steal: true });
+        void tabManager.dispatchNotificationRoute(consoleInfo.id, {
+          consoleId: consoleInfo.id,
+          consoleOrigin: consoleInfo.origin,
+          route: descriptor.route,
+          targetUrl: descriptor.targetUrl,
+        });
+      });
+    }
     notif.show?.();
     return true;
+  }
+
+  function sendTestNotification() {
+    const descriptor = buildTestNotificationDescriptor({ permission: permissionState });
+    const ok = showNativeNotification(null, descriptor, { allowWhenDenied: true });
+    return {
+      ok,
+      permission: permissionState,
+      sound: descriptor.sound,
+      key: descriptor.key,
+    };
   }
 
   async function unbindAndCleanup(consoleId) {
@@ -952,14 +1033,20 @@ export function createDesktopNotificationCenter({
 
       tabManager.markOnline(consoleId);
       consoleInfo = bindingStore.getConsole(consoleId);
-      const { descriptors, unreadCount } = buildDesktopNotificationsFromPoll({
+      const { descriptors, unreadCount, pendingCards, pendingDesignConfirms, pendingPermCount } = buildDesktopNotificationsFromPoll({
         consoleInfo,
         state: stateRes.ok ? stateRes.data : {},
         sessions: sessionsRes.ok ? sessionsRes.data : [],
         dagRuns: dagRunsRes.ok ? dagRunsRes.data : null,
         sourceAudits: sourceAuditsRes.ok ? sourceAuditsRes.data : null,
       });
-      tabManager.setUnreadCount(consoleId, unreadCount);
+      // 仅在全部待办数据源完整成功（旧控制台 source-audits 404 除外）时更新角标与完成首轮种子；
+      // 部分超时/5xx 保留上次角标不归零，且首轮未完整成功前不提前置 seeded 以免恢复后刷屏。
+      const auditsComplete = sourceAuditsRes.ok || sourceAuditsRes.status === 404;
+      const pollComplete = stateRes.ok && sessionsRes.ok && auditsComplete;
+      if (pollComplete) {
+        tabManager.setUnreadCount(consoleId, unreadCount);
+      }
 
       let tracker = perConsole.get(consoleId);
       if (!tracker) {
@@ -967,8 +1054,21 @@ export function createDesktopNotificationCenter({
         perConsole.set(consoleId, tracker);
       }
       if (!tracker.seeded) {
+        if (!pollComplete) {
+          onStateChange();
+          return;
+        }
         tracker.seeded = true;
         for (const d of descriptors) tracker.notified.add(d.key);
+        const startupSummary = buildStartupPendingSummaryDescriptor({
+          consoleInfo,
+          pendingCards,
+          pendingDesignConfirms,
+          pendingPermCount,
+        });
+        if (startupSummary) {
+          showNativeNotification(consoleInfo, startupSummary);
+        }
         onStateChange();
         return;
       }
@@ -1013,11 +1113,13 @@ export function createDesktopNotificationCenter({
     start,
     stopAllForQuit,
     unbindAndCleanup,
+    sendTestNotification,
+    getDeliveryLog: limit => deliveryLog.list(limit),
     getNotificationPermission: () => permissionState,
+    getNotificationPermissionDetail: () => ({ ...permissionDetail }),
     refreshNotificationPermission,
     setNotificationPermission(next) {
-      permissionState = next === 'denied' ? 'denied' : 'granted';
-      onStateChange();
+      updatePermissionState(next, { source: 'manual' });
     },
     isQuitting: () => isQuitting,
   };
@@ -1525,6 +1627,8 @@ export function createDesktopApp({
   pollIntervalMs = 10000,
   fetchImpl = (...args) => globalThis.fetch(...args),
   checkNotificationPermission = null,
+  probePath = null,
+  dataDir = null,
   icons = resolveOfficialIcons(),
   authenticate = () => new Promise(resolve => {
     execFile(path.join(DESKTOP_ROOT, 'device-unlock'), { timeout: 120000 }, error => resolve(!error));
@@ -1580,9 +1684,12 @@ export function createDesktopApp({
       if (activeTab && activeTab.status === 'offline') y += BANNER_HEIGHT;
       return y;
     },
-    getNotificationPermission: () => notifier?.getNotificationPermission?.() || 'granted',
+    getNotificationPermission: () => notifier?.getNotificationPermission?.() || 'unknown',
   });
 
+  const resolvedLogDir = dataDir || (typeof electron.app?.getPath === 'function'
+    ? path.join(electron.app.getPath('userData'), 'nomoto-desktop')
+    : null);
   notifier = createDesktopNotificationCenter({
     bindingStore,
     tabManager,
@@ -1591,6 +1698,8 @@ export function createDesktopApp({
     fetchImpl,
     pollIntervalMs,
     checkNotificationPermission,
+    probePath,
+    logDir: resolvedLogDir,
     onStateChange: () => {
       tabManager.syncVisibilityAndBounds();
       pushStateToRenderer();
@@ -1646,7 +1755,7 @@ export function createDesktopApp({
     if (!tray || tray.destroyed) return;
     tray.setTitle?.(snapshot.totalUnread > 0 ? `● ${snapshot.totalUnread}` : '');
     tray.setToolTip?.('NoMoTo 桌面端 · 关闭窗口后仍常驻菜单栏持续收通知');
-    const permDenied = snapshot.notificationPermission === 'denied';
+    const permInfo = describeNotificationPermission(snapshot.notificationPermission);
     const consoleItems = snapshot.uiMode === 'locked'
       ? [{ label: '解锁 NoMoTo', click: () => { revealWindow(); void unlock(); } }]
       : snapshot.consoles.length
@@ -1662,7 +1771,9 @@ export function createDesktopApp({
       : [{ label: '尚未绑定控制台（点击绑定）', click: () => { revealWindow(); } }];
 
     const template = [
-      { label: `NoMoTo 桌面端 · ${permDenied ? '通知权限已关闭' : '通知已开启'}`, enabled: permDenied, click: () => { void openNotificationSettings(); } },
+      { label: permInfo.trayLabel, enabled: true, click: () => { void openNotificationSettings(); } },
+      { label: '打开系统通知设置', click: () => { void openNotificationSettings(); } },
+      { label: '发送测试通知', click: () => { notifier.sendTestNotification(); } },
       { type: 'separator' },
       ...consoleItems,
       { type: 'separator' },
@@ -1789,6 +1900,14 @@ export function createDesktopApp({
               revealWindow();
               if (unlocked && bindingStore.hasAnyBinding()) tabManager.showManageView();
             },
+          },
+          {
+            label: '发送测试通知',
+            click: () => { notifier.sendTestNotification(); },
+          },
+          {
+            label: '打开系统通知设置',
+            click: () => { void openNotificationSettings(); },
           },
           { type: 'separator' },
           { role: 'hide' },
@@ -1953,6 +2072,7 @@ export function createDesktopApp({
       }
     });
     ipc.handle('desktop:open-notification-settings', () => openNotificationSettings());
+    handleShell('desktop:send-test-notification', () => notifier.sendTestNotification());
     handleShell('desktop:check-update', (_ev, payload = {}) => runDesktopUpdateCheck(payload));
     handleShell('desktop:download-update', (_ev, payload = {}) => runDesktopUpdateDownload(payload));
     handleShell('desktop:reveal-update', () => revealVerifiedDmg());
@@ -2037,6 +2157,8 @@ export function createDesktopApp({
     quit,
     revealWindow,
     openNotificationSettings,
+    sendTestNotification: () => notifier.sendTestNotification(),
+    getDeliveryLog: limit => notifier.getDeliveryLog(limit),
     setLaunchAtLogin,
     checkDesktopUpdate: runDesktopUpdateCheck,
     downloadDesktopUpdate: runDesktopUpdateDownload,
@@ -2097,7 +2219,7 @@ if (shouldAutoStartElectronMain()) {
   void electron.app.whenReady().then(() => {
     const dataDir = path.join(electron.app.getPath('userData'), 'nomoto-desktop');
     const bindingStore = createBindingStore({ dir: dataDir, safeStorage: electron.safeStorage });
-    const desktopApp = createDesktopApp({ bindingStore, electron });
+    const desktopApp = createDesktopApp({ bindingStore, electron, dataDir });
     return desktopApp.start();
   }).catch(error => {
     console.error('NoMoTo desktop startup failed:', error);

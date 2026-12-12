@@ -46,6 +46,7 @@ export const DEFAULT_OUT_DIR = path.resolve(process.env.NOMOTO_DMG_OUT_DIR || pa
 const REQUIRED_DESKTOP_FILES = Object.freeze([
   'package.json',
   'src/main.mjs',
+  'src/notifications.mjs',
   'src/preload.mjs',
   'src/binding-store.mjs',
   'src/shell.html',
@@ -434,6 +435,8 @@ export function verifyBuiltDmg(
       const appBundle = path.join(mnt, 'NoMoTo.app');
       if (!existsSync(appBundle)) throw new Error('挂载的 DMG 中缺失 NoMoTo.app');
       verifyArm64Binary(path.join(appBundle, 'Contents/MacOS/NoMoTo'));
+      const packagedNotifyProbe = path.join(appBundle, 'Contents/MacOS/notify-permission');
+      if (existsSync(packagedNotifyProbe)) verifyArm64Binary(packagedNotifyProbe);
       const bundleIcns = path.join(appBundle, 'Contents/Resources/icon.icns');
       if (!existsSync(bundleIcns)) throw new Error('挂载的 NoMoTo.app 缺失 Contents/Resources/icon.icns');
       const extractedSet = path.join(tmpdir(), `nomoto-icns-check-${process.pid}-${Date.now()}.iconset`);
@@ -615,6 +618,20 @@ export function buildDmg({
     );
 
     rebrandHelperApps(path.join(appBundleDir, 'Contents/Frameworks'));
+
+    // 原生通知权限探针（UNUserNotificationCenter）：置于 Contents/MacOS 以共享 NoMoTo.app 的 CFBundleIdentifier。
+    const nativeNotifyProbe = path.join(resolvedSource, 'native/notify-permission.swift');
+    if (existsSync(nativeNotifyProbe)) {
+      const probeBin = path.join(appBundleDir, 'Contents/MacOS/notify-permission');
+      runTool(
+        '/usr/bin/xcrun',
+        ['swiftc', '-target', 'arm64-apple-macos13.0', nativeNotifyProbe, '-o', probeBin],
+        '构建 macOS 原生通知权限探针',
+      );
+      chmodSync(probeBin, 0o755);
+      verifyArm64Binary(probeBin);
+      runTool('/usr/bin/codesign', ['--force', '--sign', '-', probeBin], '签名 macOS 原生通知权限探针');
+    }
 
     // 打包前对完整 .app 包再次做敏感文件扫描，确保运行时目录内也未夹带任何凭据/配置
     assertCleanPayload({ rootDir: appBundleDir, autoloopHome, scanSecretContent: false });

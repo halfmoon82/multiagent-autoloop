@@ -523,3 +523,48 @@ test('首次打开指引文档 docs/install/macos-dmg-guide.md 覆盖 SHA-256 �
   assert.match(doc, /卸载|回退/);
   assert.match(doc, /不影响.*服务端|不影响.*控制台/);
 });
+
+test('build-dmg 编译并 ad-hoc 签名原生通知权限探针（Contents/MacOS/notify-permission，arm64）', { skip: !IS_MAC_ARM64 }, t => {
+  const tmp = makeTempDir();
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const electronAppPath = createCompiledElectronAppFixture(path.join(tmp, 'fixture-notify'));
+  const srcWithNative = path.join(tmp, 'src-with-native');
+  copyCleanDesktopSource(srcWithNative);
+  mkdirSync(path.join(srcWithNative, 'native'), { recursive: true });
+  cpSync(
+    path.join(DESKTOP_ROOT, 'native/notify-permission.swift'),
+    path.join(srcWithNative, 'native/notify-permission.swift'),
+  );
+
+  const outDir = path.join(tmp, 'out-notify');
+  const built = buildDmg({
+    sourceDir: srcWithNative,
+    outDir,
+    electronAppPath,
+  });
+
+  const mountPoint = path.join(tmp, 'mnt-notify');
+  mkdirSync(mountPoint, { recursive: true });
+  const attach = spawnSync(
+    '/usr/bin/hdiutil',
+    ['attach', '-readonly', '-nobrowse', '-noverify', '-mountpoint', mountPoint, built.dmgPath],
+    { encoding: 'utf8' },
+  );
+  assert.equal(attach.status, 0, `hdiutil attach 失败: ${attach.stderr}`);
+  try {
+    const appBundle = path.join(mountPoint, 'NoMoTo.app');
+    const probeBin = path.join(appBundle, 'Contents/MacOS/notify-permission');
+    assert.ok(existsSync(probeBin), 'NoMoTo.app 必须包含编译后的 Contents/MacOS/notify-permission');
+    const lipo = spawnSync('/usr/bin/lipo', ['-archs', probeBin], { encoding: 'utf8' });
+    assert.equal(lipo.status, 0);
+    assert.equal(lipo.stdout.trim(), 'arm64', 'notify-permission 必须为 arm64 架构');
+    const codesignProbe = spawnSync('/usr/bin/codesign', ['--verify', '--strict', probeBin], { encoding: 'utf8' });
+    assert.equal(codesignProbe.status, 0, `notify-permission 签名校验失败: ${codesignProbe.stderr}`);
+    const codesignBundle = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', appBundle], { encoding: 'utf8' });
+    assert.equal(codesignBundle.status, 0, `含探针的 NoMoTo.app 整包签名校验失败: ${codesignBundle.stderr}`);
+  } finally {
+    const detach = spawnSync('/usr/bin/hdiutil', ['detach', mountPoint], { encoding: 'utf8' });
+    if (detach.status !== 0) spawnSync('/usr/bin/hdiutil', ['detach', '-force', mountPoint], { encoding: 'utf8' });
+  }
+});

@@ -14,12 +14,13 @@
       <img id="tabbar-logo" alt="NoMoTo 官方图标">
     </span>
     <div id="tabs-list" class="tabs-list" role="tablist"></div>
+    <button id="btn-notify-perm" class="notify-perm-pill" type="button" data-permission="unknown" title="点击打开系统通知设置">无法确认通知权限</button>
     <button id="btn-go-bind" class="add-tab" type="button">＋ 添加 / 打开控制台</button>
   </header>
 
-  <div id="notify-perm-banner" class="banner warn shell-banner" role="status" hidden>
-    <span><strong>权限关闭时的可恢复提示：</strong>Mac 通知权限已关闭，无法弹窗提醒。</span>
-    <button id="btn-open-notify-settings" class="btn-sm" type="button">前往系统设置开启</button>
+  <div id="notify-perm-banner" class="banner warn shell-banner" role="status" data-state="unknown" hidden>
+    <span id="notify-perm-banner-text">无法确认通知权限，请到系统设置核对通知与声音开关。</span>
+    <button id="btn-open-notify-settings" class="btn-sm" type="button">打开系统通知设置</button>
   </div>
 
   <div id="offline-banner" class="banner err shell-banner" role="alert" hidden>
