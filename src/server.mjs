@@ -373,7 +373,7 @@ function modelMap(agents = []) {
 
 const ruleOptionsCache = new Map();
 function cachedRuleOptions(config) {
-  const file = config?.rulesFile || (config?.root ? path.join(config.root, 'rules.json') : null);
+  const file = typeof config?.rulesFile === 'string' && config.rulesFile ? config.rulesFile : null;
   if (!file) return { options: readRuleOptions(config), stamp: null };
   let st;
   try { st = statSync(file, { bigint: true }); }
@@ -477,7 +477,7 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
     const detail = snapshot.get(run.runId);
     const { hubRuns, incomplete } = await hubRunsForDetail(config, detail);
     if (incomplete) throw new Error('Hub pagination incomplete');
-    const nodesTerminal = (detail.nodeRuns || []).every(nr => isTerminal(nr?.status));
+    const nodesTerminal = (detail.nodeRuns || []).every(nr => isTerminal(nr?.status)) && hubRuns.every(hubRunTerminal);
     const memoKey = (!hasWorkerLogs || nodesTerminal) && Number.isInteger(snapshot?.revision)
       ? `${snapshot.revision}|${ruleEntry.stamp || ''}|${hubRuns.map(hr => `${hr?.id}:${hr?.state || ''}:${hr?.agent || ''}:${hr?.attempts ?? ''}:${hr?.finishedAt || ''}:${hr?.usage?.input ?? ''}:${hr?.usage?.output ?? ''}:${hr?.usage?.cached ?? ''}:${hr?.usage?.cost ?? ''}`).join(',')}`
       : null;
@@ -1253,7 +1253,8 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/session-archives') {
     const payload = await config.pollProjectionCache.getOrCompute('session-archives', async ({ previous }) => {
-      const sessions = (await config.schedulingSessions.listArchived()) || [];
+      const raw = await config.schedulingSessions.listArchived();
+      const sessions = Array.isArray(raw) ? raw : (Array.isArray(raw?.sessions) ? raw.sessions : []);
       const allStamped = sessions.length > 0 && sessions.every(item => item && typeof item === 'object' && item[ARCHIVE_STAMP]);
       const sig = sessions.length === 0
         ? 'empty'
@@ -1990,7 +1991,20 @@ export function createConsoleServer(config, schedulingSessions) {
     const isPublicHost = Boolean(config.publicHost) && req.headers.host?.toLowerCase() === config.publicHost;
     if (!isPublicHost && !['127.0.0.1', 'localhost'].includes(host)) return jsonResponse(res, 403, { error: '控制台只接受本机地址' });
     const isWrite = req.method !== 'GET' && req.method !== 'HEAD';
-    if (isWrite) pollProjectionCache.invalidate();
+    if (isWrite) {
+      pollProjectionCache.invalidate();
+      const invalidateOnDone = () => pollProjectionCache.invalidate();
+      if (typeof res.once === 'function') {
+        res.once('finish', invalidateOnDone);
+        res.once('close', invalidateOnDone);
+      } else if (typeof res.end === 'function') {
+        const origEnd = res.end;
+        res.end = function (...args) {
+          try { return origEnd.apply(this, args); }
+          finally { invalidateOnDone(); }
+        };
+      }
+    }
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
       const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;

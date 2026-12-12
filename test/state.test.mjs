@@ -84,6 +84,15 @@ test('#909 GET /api/state 支持 ETag：无条件头返回 200+完整 JSON，带
     const failed = await fetch(`${url}/api/state`, { headers: { 'if-none-match': etag2 } });
     assert.equal(failed.status, 502);
     assert.match((await failed.json()).error, /hub-down|中台/);
+
+    // 关闭会话管理器（NULL_SESSIONS）时 /api/session-archives 仍返回 200 + ETag，且匹配条件头回 304
+    const arch1 = await fetch(`${url}/api/session-archives`);
+    assert.equal(arch1.status, 200);
+    assert.deepEqual(await arch1.json(), { sessions: [] });
+    const archEtag = arch1.headers.get('etag');
+    assert.ok(archEtag);
+    const arch304 = await fetch(`${url}/api/session-archives`, { headers: { 'if-none-match': archEtag } });
+    assert.equal(arch304.status, 304);
   } finally {
     if (prevCacheMs === undefined) delete process.env.HUB_STATE_CACHE_MS;
     else process.env.HUB_STATE_CACHE_MS = prevCacheMs;

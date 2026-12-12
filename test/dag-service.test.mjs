@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createRunStore, buildGrantRecord, ALLOWED_ACTIONS, ROOT_NODE } from '../src/dag-run.mjs';
+import { createRunStore, buildGrantRecord, snapshotIntact, ALLOWED_ACTIONS, ROOT_NODE } from '../src/dag-run.mjs';
 import { createDagService } from '../src/dag-service.mjs';
 import { buildDagRingView, selectRing, buildNodeDetailView } from '../mobile/src/features/dag-ring/index.mjs';
 import { buildProjectProgress } from '../mobile/src/features/dag-ring/progress.mjs';
@@ -10,8 +11,7 @@ import { buildAuthorization, buildOverview } from '../mobile/src/core/pages.mjs'
 import { deriveNodeEventsFromDagRuns } from '../desktop/src/main.mjs';
 
 function makeFixtureDir(t, prefix = 'dag-service-perf') {
-  mkdirSync('test-results', { recursive: true });
-  const dir = mkdtempSync(path.resolve(`test-results/${prefix}-`));
+  const dir = mkdtempSync(path.join(tmpdir(), `${prefix}-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -156,6 +156,12 @@ test('#909 listSlim 精简默认列表载荷 ≥70%，同时保持网页、手�
   const pickedActive = selectRing(ringView, ringView.rings.items[0].taskId);
   const nodeDetail = buildNodeDetailView(pickedActive.selected.nodes[0]);
   assert.equal(nodeDetail.contract.length, 4, '在途环节点点击仍可查看契约四段');
+
+  const pickedArchived = selectRing(ringView, ringView.rings.archived[0].taskId);
+  const archivedNodeDetail = buildNodeDetailView(pickedArchived.selected.nodes[0]);
+  assert.equal(archivedNodeDetail.contract.length, 4, '已归档环节点点击仍保留裁剪后的契约四段');
+  assert.ok(archivedNodeDetail.evidence.length > 0, '已归档环节点点击仍保留证据列');
+  assert.ok(slimRuns.every(item => snapshotIntact(item.authorizationSnapshot)), '精简列表不得破坏任何 run 的授权快照 digest 完整性');
 
   // Mac 桌面端从根 run.prs 派生节点完成与整链完成通知事件保持逐字兼容
   const desktopEvents = deriveNodeEventsFromDagRuns({ runs: slimRuns });

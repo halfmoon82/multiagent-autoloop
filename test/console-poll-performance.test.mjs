@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import inspector from 'node:inspector/promises';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { createConsoleServer } from '../src/server.mjs';
@@ -10,6 +11,7 @@ import { createDagService } from '../src/dag-service.mjs';
 import { createRunStore, buildGrantRecord, ALLOWED_ACTIONS, ROOT_NODE } from '../src/dag-run.mjs';
 import { SessionArchive } from '../src/session-archive.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
+import { createProjectionCache } from '../src/hub-state-cache.mjs';
 import { resetHubStateCache } from '../src/hub.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
@@ -103,8 +105,7 @@ function seedFiftyByTwentyFixture(baseDir) {
 
 test('#909 50 run×20 nodeRun 三客户端 6 轮轮询：未变化零重复全量解析序列化、条件 304/无条件 200+jsonBuffer、默认列表减重 ≥70%、tick 延迟 ≤ 间隔两倍、源变化与损坏即刻响应', async t => {
   resetHubStateCache();
-  mkdirSync('test-results', { recursive: true });
-  const baseDir = mkdtempSync(path.resolve('test-results/poll-perf-'));
+  const baseDir = mkdtempSync(path.join(tmpdir(), 'poll-perf-'));
   t.after(() => { resetHubStateCache(); rmSync(baseDir, { recursive: true, force: true }); });
 
   const fixture = seedFiftyByTwentyFixture(baseDir);
@@ -258,6 +259,10 @@ test('#909 50 run×20 nodeRun 三客户端 6 轮轮询：未变化零重复全�
   assert.equal(diskProjectionParses, 0, `未变化 6 轮轮询应零重复磁盘投影 JSON.parse，实测 ${diskProjectionParses}`);
   assert.equal(largeStringifies, 0, `未变化 6 轮轮询应零重复全量列表 JSON.stringify，实测 ${largeStringifies}`);
   assert.ok(maxTickElapsedMs <= tickIntervalMs * 2, `推进心跳最大 tick 周期应 <= 配置间隔两倍 (${tickIntervalMs * 2}ms)，实测 ${maxTickElapsedMs.toFixed(2)}ms`);
+  const jsonProfileHits = profile.nodes
+    .filter(n => /^(parse|stringify)$/.test(n.callFrame?.functionName || ''))
+    .reduce((sum, n) => sum + (n.hitCount || 0), 0);
+  t.diagnostic(`#909 evidence: payload ${fullRes.body.byteLength}B -> ${slimInitial.body.byteLength}B (-${(reduction * 100).toFixed(1)}%), 6-round diskParses=${diskProjectionParses} (cold baseline=1066/scan), largeStringifies=${largeStringifies}, cpuProfileNodes=${profile.nodes.length} jsonHits=${jsonProfileHits}, maxTick=${maxTickElapsedMs.toFixed(2)}ms/${tickIntervalMs}ms`);
 
   // 3. 源变化立即可见：修改 1 个根 run 状态，旧 ETag 立即失效返回 200 + 新 ETag
   await new Promise(resolve => setTimeout(resolve, 5));
@@ -272,4 +277,107 @@ test('#909 50 run×20 nodeRun 三客户端 6 轮轮询：未变化零重复全�
   writeFileSync(path.join(fixture.dagDir, `${fixture.targetNodeRunId}.json`), '{corrupt-run');
   const afterCorrupt = await rawGet(url, '/api/dag-runs', { 'if-none-match': afterChange.headers.etag });
   assert.equal(afterCorrupt.status, 502, '源损坏必须如实报错，不拿旧缓存掩盖');
+});
+
+test('#909 异步移动网关写请求进行中并发读取不会污染投影缓存，且终态节点缺失 Hub 轮次不永久锁死详情缓存', async t => {
+  resetHubStateCache();
+  const baseDir = mkdtempSync(path.join(tmpdir(), 'poll-edge-'));
+  t.after(() => { resetHubStateCache(); rmSync(baseDir, { recursive: true, force: true }); });
+
+  const root = path.join(baseDir, 'home');
+  const dagDir = path.join(root, 'dag-runs');
+  mkdirSync(dagDir, { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ rules: [], agents: { 'codex-tier-heavy': { use: 'codex' } }, sources: {} }));
+
+  const store = createRunStore({ directory: dagDir });
+  const rootRun = store.createRun({
+    project: '/work/proj-edge', planId: 'plan-edge', planDigest: 'e'.repeat(64),
+    nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS],
+    nodes: [{ id: 'n1', title: '节点 1', depends_on: [], contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/n1.mjs'] } }],
+  });
+  let nr = store.createNodeRun(rootRun.runId, { nodeId: 'n1', role: 'dev' });
+  nr = store.claim(nr.runId, { slot: 1 });
+  nr = store.advance(nr.runId, { advanceId: nr.expectedAdvanceId, runId: nr.runId, nodeId: 'n1', role: 'dev', generation: 1, attempt: 1, outcome: 'done' }).run || store.getRun(nr.runId);
+  store.updateRun(nr.runId, { hub: { hubRun: 777 } });
+  writeFileSync(path.join(dagDir, `${rootRun.runId}.json`), JSON.stringify({
+    ...store.getRun(rootRun.runId),
+    status: 'done',
+    outcome: 'done',
+    finishedAt: '2026-12-12T02:00:00Z',
+  }));
+
+  const hubRuns = [{ id: 777, agent: 'codex-tier-heavy', state: 'running', usage: { input: 20, output: 0, cost: 0.01 } }];
+  let cards = [{ id: 88, kind: 'question', state: 'open', title: '确认？', options: ['继续', '暂停'] }];
+  const hub = await fakeHub((req, res) => {
+    if (req.method === 'POST' && req.url === '/v1/cards/88/answer') {
+      cards = [];
+      return json(res, { ok: true });
+    }
+    return json(res, { runs: hubRuns, cards, lines: [], nextBefore: null });
+  });
+
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const mobile = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Phone', platform: 'Android' });
+  const dagService = createDagService({ root, store });
+  const pollProjectionCache = createProjectionCache({ maxEntries: 32 });
+  const prevCacheMs = process.env.HUB_STATE_CACHE_MS;
+  process.env.HUB_STATE_CACHE_MS = '0';
+  const server = createConsoleServer({
+    hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root, rulesFile,
+    deviceAuth, dagService, pollProjectionCache, dagHubPageCacheMs: 0,
+  }, false);
+  const url = await listen(server);
+  t.after(async () => {
+    if (prevCacheMs === undefined) delete process.env.HUB_STATE_CACHE_MS;
+    else process.env.HUB_STATE_CACHE_MS = prevCacheMs;
+    await close(server);
+    await close(hub.server);
+  });
+
+  // 1) 节点 run 已终态但关联的 Hub run=777 仍在途时，不得提前锁死详情缓存
+  const beforeHubRun = await rawGet(url, `/api/dag-runs/${rootRun.runId}`);
+  assert.equal(beforeHubRun.status, 200);
+  assert.equal(JSON.parse(beforeHubRun.body.toString('utf8')).nodeRuns[0].usage?.cost, 0.01);
+
+  hubRuns[0] = { id: 777, agent: 'codex-tier-heavy', state: 'done', finishedAt: '2026-12-12T02:00:00Z', usage: { input: 320, output: 80, cost: 0.12 } };
+  const afterHubRun = await rawGet(url, `/api/dag-runs/${rootRun.runId}`, { 'if-none-match': beforeHubRun.headers.etag });
+  assert.equal(afterHubRun.status, 200, 'Hub 轮次进入终态并更新最终用量后详情必须立即生效');
+  assert.equal(JSON.parse(afterHubRun.body.toString('utf8')).nodeRuns[0].usage?.cost, 0.12);
+
+  // 2) 慢速分块发送移动网关 POST 写请求，中途并发 GET 读缓存，写完成后旧缓存必须被失效
+  const target = new URL('/api/mobile/cards/88/answer', url);
+  const writeDone = new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: target.pathname,
+      method: 'POST',
+      headers: {
+        origin: target.origin,
+        'x-forwarded-proto': 'https',
+        'x-console-request': '1',
+        'x-device-token': mobile.deviceToken,
+        'content-type': 'application/json',
+      },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.write('{"cho');
+    setTimeout(async () => {
+      // 写请求尚未发完 body 时，并发 GET 会建立写期间缓存（cards 长度 1）
+      const midRead = await rawGet(url, '/api/state');
+      assert.equal(JSON.parse(midRead.body.toString('utf8')).cards.length, 1);
+      assert.ok(pollProjectionCache.get('state'), '在途写期间并发 GET 曾填充缓存');
+      req.end('ice":0}');
+    }, 25);
+  });
+  const writeRes = await writeDone;
+  assert.equal(writeRes.status, 200);
+  assert.equal(pollProjectionCache.get('state'), undefined, '异步移动写响应 finish 时必须清空写期间残留的投影缓存');
+  const postWriteState = await rawGet(url, '/api/state');
+  assert.equal(JSON.parse(postWriteState.body.toString('utf8')).cards.length, 0, '移动写请求响应完成后立即读到最新状态');
 });

@@ -576,6 +576,33 @@ export function withHubUsage(detail, hubRuns = [], models = {}, adapters = {}) {
 // 只读、不重算 digest、不改写 schema 1/2 授权快照；缺失字段留 null/空数组，不编造进度、模型或费用。
 // 旧 run 的 schema 1 授权记录一律原样读取，避免任何摘要公式变动影响既有 run。
 // nodeRuns 仅用于投影移动端环形图（ring），绝不参与授权/摘要计算；旧轮次只在归属唯一时归入。
+function summarizeSingleRoot(raw, mine) {
+  const grant = raw.authorizationSnapshot && typeof raw.authorizationSnapshot === 'object' && !Array.isArray(raw.authorizationSnapshot)
+    ? raw.authorizationSnapshot : null;
+  const nodes = Array.isArray(raw.nodes) ? raw.nodes : [];
+  const runId = String(raw.runId ?? '').trim();
+  if (!runId) return null;
+  return {
+    runId,
+    project: String(raw.project ?? '').trim() || null,
+    planId: String(raw.planId ?? '').trim() || null,
+    status: String(raw.status ?? '').trim() || null,
+    createdAt: String(raw.createdAt ?? '').trim() || null,
+    remoteUrl: String(raw.remoteUrl ?? grant?.remoteUrl ?? '').trim() || null,
+    nodeCount: nodes.length,
+    usageText: formatUsage(sumUsage(mine)),
+    prs: (Array.isArray(raw.prs) ? raw.prs : [])
+      .map(entry => ({ nodeId: String(entry?.nodeId ?? '').trim(), prUrl: String(entry?.prUrl ?? '').trim() }))
+      .filter(entry => entry.prUrl),
+    files: [...new Set(nodes.flatMap(node => (Array.isArray(node?.contract?.files) ? node.contract.files.map(String) : [])))],
+    planDigest: String(grant?.planDigest ?? raw.planDigest ?? '').trim() || null,
+    allowedActions: Array.isArray(grant?.allowedActions) ? [...grant.allowedActions].map(String).sort() : [],
+    deniedActions: [...DENIED_ACTIONS],
+    authorizationPresent: Boolean(grant),
+    ring: buildDagRing(raw, mine),
+  };
+}
+
 export function mobileDagSummaries(runs = [], nodeRuns = []) {
   const list = Array.isArray(runs) ? runs : [];
   const allNodeRuns = Array.isArray(nodeRuns) ? nodeRuns : [];
@@ -594,9 +621,6 @@ export function mobileDagSummaries(runs = [], nodeRuns = []) {
   }
   return list.map(run => {
     const raw = run && typeof run === 'object' && !Array.isArray(run) ? run : {};
-    const grant = raw.authorizationSnapshot && typeof raw.authorizationSnapshot === 'object' && !Array.isArray(raw.authorizationSnapshot)
-      ? raw.authorizationSnapshot : null;
-    const nodes = Array.isArray(raw.nodes) ? raw.nodes : [];
     const runId = String(raw.runId ?? '').trim();
     if (!runId) return null;
     const rootId = raw.rootRunId || (!raw.supersedes ? runId : rootIdentity(raw, related));
@@ -611,25 +635,7 @@ export function mobileDagSummaries(runs = [], nodeRuns = []) {
       return candidates.length === 1 && candidates[0] === run;
     }) : [];
     const mine = legacyMine.length ? [...directMine, ...legacyMine] : directMine;
-    return {
-      runId,
-      project: String(raw.project ?? '').trim() || null,
-      planId: String(raw.planId ?? '').trim() || null,
-      status: String(raw.status ?? '').trim() || null,
-      createdAt: String(raw.createdAt ?? '').trim() || null,
-      remoteUrl: String(raw.remoteUrl ?? grant?.remoteUrl ?? '').trim() || null,
-      nodeCount: nodes.length,
-      usageText: formatUsage(sumUsage(mine)),
-      prs: (Array.isArray(raw.prs) ? raw.prs : [])
-        .map(entry => ({ nodeId: String(entry?.nodeId ?? '').trim(), prUrl: String(entry?.prUrl ?? '').trim() }))
-        .filter(entry => entry.prUrl),
-      files: [...new Set(nodes.flatMap(node => (Array.isArray(node?.contract?.files) ? node.contract.files.map(String) : [])))],
-      planDigest: String(grant?.planDigest ?? raw.planDigest ?? '').trim() || null,
-      allowedActions: Array.isArray(grant?.allowedActions) ? [...grant.allowedActions].map(String).sort() : [],
-      deniedActions: [...DENIED_ACTIONS],
-      authorizationPresent: Boolean(grant),
-      ring: buildDagRing(raw, mine),
-    };
+    return summarizeSingleRoot(raw, mine);
   }).filter(Boolean);
 }
 
@@ -643,6 +649,7 @@ export function slimDagRing(ring, { terminal = false } = {}) {
   const rawNodes = Array.isArray(ring.nodes) ? ring.nodes : [];
   const rawWaves = Array.isArray(ring.waves) ? ring.waves : [];
   const s = ring.summary && typeof ring.summary === 'object' ? ring.summary : {};
+  const contractCap = terminal ? 72 : 200;
   const nodes = rawNodes.map(node => {
     const base = {
       id: node.id,
@@ -659,16 +666,15 @@ export function slimDagRing(ring, { terminal = false } = {}) {
       usageText: node.usageText || '',
       summary: clipListText(node.summary, 140),
     };
-    if (terminal) return base;
     const c = node.contract && typeof node.contract === 'object' ? node.contract : {};
     const contract = {};
     for (const key of ['input', 'output', 'error_behavior', 'acceptance_example']) {
-      if (c[key]) contract[key] = clipListText(c[key], 240);
+      if (c[key]) contract[key] = clipListText(c[key], contractCap);
     }
     return {
       ...base,
       ...(node.warnings ? { warnings: node.warnings } : {}),
-      ...(node.lastError ? { lastError: clipListText(node.lastError, 240) } : {}),
+      ...(node.lastError ? { lastError: clipListText(node.lastError, contractCap) } : {}),
       ...(Object.keys(contract).length ? { contract } : {}),
       ...(Array.isArray(node.evidence) && node.evidence.length ? { evidence: node.evidence } : {}),
     };
@@ -719,18 +725,6 @@ export function slimDagListRun(run) {
       ...(pr?.mergedAt ? { mergedAt: pr.mergedAt } : {}),
     }))
     : undefined;
-  const grant = run.authorizationSnapshot && typeof run.authorizationSnapshot === 'object'
-    ? (terminal
-      ? {
-        schema: run.authorizationSnapshot.schema,
-        planDigest: run.authorizationSnapshot.planDigest,
-        allowedActions: run.authorizationSnapshot.allowedActions,
-        ...(run.authorizationSnapshot.optionalGrants?.length ? { optionalGrants: run.authorizationSnapshot.optionalGrants } : {}),
-        ...(run.authorizationSnapshot.revision != null ? { revision: run.authorizationSnapshot.revision } : {}),
-        digest: run.authorizationSnapshot.digest,
-      }
-      : run.authorizationSnapshot)
-    : run.authorizationSnapshot;
   const ms = run.mobileSummary && typeof run.mobileSummary === 'object'
     ? {
       ...run.mobileSummary,
@@ -756,7 +750,7 @@ export function slimDagListRun(run) {
     ...(run.finishedAt ? { finishedAt: run.finishedAt } : {}),
     remoteUrl: run.remoteUrl,
     planDigest: run.planDigest,
-    authorizationSnapshot: grant,
+    authorizationSnapshot: run.authorizationSnapshot,
     mobileSummary: ms,
   };
 }
@@ -982,7 +976,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
         computedSinceYield = 0;
         await new Promise(resolve => setImmediate(resolve));
       }
-      const summary = mobileDagSummaries([rootRun], mine)[0] || null;
+      const summary = summarizeSingleRoot(rootRun, mine);
       const fullItem = toListRun(rootRun, summary);
       const slimItem = slimDagListRun(fullItem);
       perRootCache.set(rootRun, { mineRefs: mine, fullItem, slimItem });
@@ -1010,7 +1004,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     async readSnapshot() {
       const activeStore = lazy || injected;
       const customReadRuns = injected && typeof injected.readRuns === 'function' && injected.readRuns !== initialReadRuns;
-      const directory = !customReadRuns ? (activeStore?.directory ?? storeDirectory) : null;
+      const directory = !customReadRuns ? (activeStore ? activeStore.directory : storeDirectory) : null;
       if (typeof directory === 'string' && directory) {
         const cache = ensureDirCache(directory);
         const snap = await cache.read();
