@@ -1042,7 +1042,9 @@ export function isAllowedDesktopUpdateUrl(rawUrl, { allowOss = true, allowGithub
   if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= maxLen) return false;
   if (rawUrl.includes('\\')) return false;
   const rawPathPart = rawUrl.split(/[?#]/, 1)[0];
-  if (rawPathPart.includes('..')) return false;
+  let decodedPath;
+  try { decodedPath = decodeURIComponent(rawPathPart); } catch { return false; }
+  if (rawPathPart.includes('..') || decodedPath.includes('..') || decodedPath.includes('\\')) return false;
   let parsed;
   try { parsed = new URL(rawUrl); } catch { return false; }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false;
@@ -1282,8 +1284,9 @@ export async function checkDesktopUpdate({
 
   for (let i = 0; i < order.length; i += 1) {
     const candidate = order[i];
+    const budgetMs = i + 1 < order.length ? probeTimeoutMs : 10000;
     if (candidate === 'oss') {
-      const timeout = AbortSignal.timeout(probeTimeoutMs);
+      const timeout = AbortSignal.timeout(budgetMs);
       try {
         const res = await fetchImpl(DESKTOP_OSS_CATALOG_URL, {
           headers: { accept: 'application/json', 'user-agent': 'nomoto-desktop-update' },
@@ -1307,8 +1310,8 @@ export async function checkDesktopUpdate({
       }
     } else {
       const apis = [DESKTOP_RELEASES_API, DESKTOP_LEGACY_RELEASES_API];
+      const timeout = AbortSignal.timeout(budgetMs);
       for (let k = 0; k < apis.length; k += 1) {
-        const timeout = AbortSignal.timeout(10000);
         try {
           const res = await fetchImpl(apis[k], {
             headers: { accept: 'application/vnd.github+json', 'user-agent': 'nomoto-desktop-update' },

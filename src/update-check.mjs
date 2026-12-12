@@ -30,7 +30,9 @@ export function isAllowedUpdateUrl(rawUrl, { allowOss = true, allowGithub = true
   if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= maxLen) return false;
   if (rawUrl.includes('\\')) return false;
   const rawPathPart = rawUrl.split(/[?#]/, 1)[0];
-  if (rawPathPart.includes('..')) return false;
+  let decodedPath;
+  try { decodedPath = decodeURIComponent(rawPathPart); } catch { return false; }
+  if (rawPathPart.includes('..') || decodedPath.includes('..') || decodedPath.includes('\\')) return false;
   let parsed;
   try { parsed = new URL(rawUrl); } catch { return false; }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false;
@@ -274,8 +276,8 @@ export function evaluateReleases({ releases, kind, current, preferredSource = 'g
 
 async function fetchGithubReleases({ fetchImpl = globalThis.fetch, signal, timeoutMs = TIMEOUT_MS } = {}) {
   const apis = [RELEASES_API, LEGACY_RELEASES_API];
+  const timeout = AbortSignal.timeout(timeoutMs);
   for (let i = 0; i < apis.length; i += 1) {
-    const timeout = AbortSignal.timeout(timeoutMs);
     let response;
     try {
       response = await fetchImpl(apis[i], {
@@ -361,9 +363,10 @@ export async function checkDualSourceUpdate({
 
   for (let i = 0; i < order.length; i += 1) {
     const candidate = order[i];
+    const budgetMs = i + 1 < order.length ? probeTimeoutMs : TIMEOUT_MS;
     const fetched = candidate === 'oss'
-      ? await fetchOssCatalog({ fetchImpl, signal, timeoutMs: probeTimeoutMs })
-      : await fetchGithubReleases({ fetchImpl, signal, timeoutMs: TIMEOUT_MS });
+      ? await fetchOssCatalog({ fetchImpl, signal, timeoutMs: budgetMs })
+      : await fetchGithubReleases({ fetchImpl, signal, timeoutMs: budgetMs });
     if (fetched.ok) {
       const evaluated = evaluateReleases({
         releases: fetched.releases,

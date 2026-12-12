@@ -43,7 +43,13 @@ public final class UpdateVerifier {
       String host = uri.getHost();
       if (host == null || !ALLOWED_HOSTS.contains(host.toLowerCase(Locale.ROOT))) return false;
       String rawPath = uri.getRawPath();
-      return rawPath != null && rawPath.startsWith("/") && !rawPath.contains("//");
+      String decodedPath = uri.getPath();
+      return rawPath != null
+          && rawPath.startsWith("/")
+          && !rawPath.contains("//")
+          && decodedPath != null
+          && !decodedPath.contains("..")
+          && !decodedPath.contains("\\");
     } catch (URISyntaxException e) {
       return false;
     }
@@ -62,11 +68,16 @@ public final class UpdateVerifier {
       if (port != -1 && port != 443) return false;
       String host = uri.getHost();
       String rawPath = uri.getRawPath();
+      String decodedPath = uri.getPath();
       return host != null
           && ALLOWED_REDIRECT_HOSTS.contains(host.toLowerCase(Locale.ROOT))
           && rawPath != null
           && rawPath.startsWith("/")
-          && !rawPath.contains("..");
+          && !rawPath.contains("//")
+          && !rawPath.contains("..")
+          && decodedPath != null
+          && !decodedPath.contains("..")
+          && !decodedPath.contains("\\");
     } catch (URISyntaxException e) {
       return false;
     }

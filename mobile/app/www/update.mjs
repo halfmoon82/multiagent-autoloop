@@ -6,6 +6,7 @@
 export const APP_VERSION_PATH = './app-version.json';
 export const UPDATE_CHECK_PATH = '/api/mobile/update-check';
 export const APP_OSS_HOST = 'nomoto.socialmore.net';
+const ALLOWED_APP_HOSTS = new Set([APP_OSS_HOST, 'github.com']);
 const SEMVER = /^\d+\.\d+\.\d+$/;
 
 /** 读本地版本；失败返回 null（调用方显示「版本未知」，不发请求）。 */
@@ -39,12 +40,24 @@ export async function requestUpdateCheck(client, current, { fetchImpl, source, s
   return payload && typeof payload === 'object' ? payload : { status: 'error', error: 'bad-response', message: '控制台返回内容无法解析，请重试' };
 }
 
-function isOssHostUrl(rawUrl) {
+function isAllowedAppUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= 600 || /[\r\n\s\\]/.test(rawUrl)) return false;
+  const rawPathPart = rawUrl.split(/[?#]/, 1)[0];
+  let decodedPath;
+  try { decodedPath = decodeURIComponent(rawPathPart); } catch { return false; }
+  if (rawPathPart.includes('..') || decodedPath.includes('..') || decodedPath.includes('\\')) return false;
   try {
-    return new URL(String(rawUrl || '')).hostname.toLowerCase() === APP_OSS_HOST;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false;
+    if (!parsed.pathname || !parsed.pathname.startsWith('/') || parsed.pathname.includes('//') || parsed.pathname.includes('..')) return false;
+    return ALLOWED_APP_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
+}
+
+function isOssHostUrl(rawUrl) {
+  return isAllowedAppUrl(rawUrl) && new URL(rawUrl).hostname.toLowerCase() === APP_OSS_HOST;
 }
 
 /** 在已下发的双源 APK 信息中切换首选下载源（不触碰 WebView 外域请求；目标源缺失时保留原源不虚标）。 */
@@ -79,15 +92,18 @@ export function updateView(result, current) {
   }
   if (result.status === 'no-release') return { tone: 'ok', badge: '无发布', title: `当前还没有 App 的正式 release（当前 v${current}）。` };
   if (result.status === 'update-available') {
-    const apk = result.apk && /^https:\/\//.test(String(result.apk.url || '')) ? result.apk : null;
-    const installable = Boolean(apk && /^https:\/\//.test(String(apk.sha256Url || '')));
+    const apk = result.apk && isAllowedAppUrl(result.apk.url) ? result.apk : null;
+    const installable = Boolean(apk && isAllowedAppUrl(apk.sha256Url));
     const apkIsOss = isOssHostUrl(apk?.url);
-    const source = result.source === 'oss' || apkIsOss ? 'oss' : 'github';
+    const source = apk
+      ? (apk.source === 'oss' || apk.source === 'github' ? apk.source : (apkIsOss ? 'oss' : 'github'))
+      : (result.source === 'oss' ? 'oss' : 'github');
     const sourceHost = source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/multiagent-autoloop';
-    const sourceText = hasExplicitSource || apkIsOss
-      ? ` · 实际下载源：${sourceHost}${result.fallbackUsed ? '（已自动回退备用源）' : ''}`
+    const showFallbackNote = Boolean(result.fallbackUsed && (!result.source || source === result.source));
+    const sourceText = hasExplicitSource || Boolean(apk)
+      ? ` · 实际下载源：${sourceHost}${showFallbackNote ? '（已自动回退备用源）' : ''}`
       : '';
-    const safeReleaseUrl = /^https:\/\//.test(String(result.releaseUrl || '')) ? result.releaseUrl : '';
+    const safeReleaseUrl = isAllowedAppUrl(result.releaseUrl) ? result.releaseUrl : '';
     return {
       tone: 'new',
       badge: '有新版本',
@@ -129,6 +145,10 @@ export const updateMessage = code => MESSAGES[code] || '安装失败，请重试
  */
 export async function installUpdate(bridge, apk) {
   if (!bridge || typeof bridge.downloadAndInstall !== 'function') return { status: 'failed', message: '当前安装包不支持应用内安装，请到 release 页手动下载。' };
+  if (!apk || !isAllowedAppUrl(apk.url) || !isAllowedAppUrl(apk.sha256Url)) return { status: 'failed', message: updateMessage('UPDATE_BAD_URL') };
+  if (Array.isArray(apk.sources) && apk.sources.some(item => !isAllowedAppUrl(item?.url) || !isAllowedAppUrl(item?.sha256Url))) {
+    return { status: 'failed', message: updateMessage('UPDATE_BAD_URL') };
+  }
   try {
     const payload = {
       url: apk.url,

@@ -108,6 +108,7 @@ test('桌面端版本与安全白名单：严格匹配 desktop-v*、保持 shell
     'https://github.com.evil.com/x.dmg',
     'https://nomoto.socialmore.net@evil.com/x.dmg',
     'https://nomoto.socialmore.net/../NoMoTo-2.1.0-arm64.dmg',
+    'https://nomoto.socialmore.net/releases/%2e%2e/NoMoTo-2.1.0-arm64.dmg',
   ]) {
     assert.equal(isAllowedDesktopUpdateUrl(badUrl), false, badUrl);
   }
@@ -150,6 +151,26 @@ test('桌面主进程 <=1.5s 双源探活：国内命中 OSS、超时自动回�
   assert.equal(fallbackRes.status, 'update-available');
   assert.equal(fallbackRes.source, 'github');
   assert.equal(fallbackRes.fallbackUsed, true);
+
+  // GitHub 作为首选源挂起超时 -> 同样在 probeTimeoutMs 预算内中断并自动回退 OSS
+  const ghHangStarted = Date.now();
+  const ghHangFallback = await checkDesktopUpdate({
+    current: '2.0.0',
+    country: 'US',
+    probeTimeoutMs: 50,
+    fetchImpl: async (url, init) => {
+      if (url.startsWith('https://api.github.com/')) {
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('timeout')), { once: true });
+        });
+      }
+      if (url === DESKTOP_OSS_CATALOG_URL) return { ok: true, status: 200, json: async () => sampleDesktopCatalog() };
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+  assert.ok(Date.now() - ghHangStarted < 1200);
+  assert.equal(ghHangFallback.source, 'oss');
+  assert.equal(ghHangFallback.fallbackUsed, true);
 
   // 手动指定 GitHub 源：sourceUrl 使用当前可解析的旧名（更名后 GitHub 自动重定向）
   const manualGh = await checkDesktopUpdate({

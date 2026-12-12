@@ -9,10 +9,15 @@ const TAG_RE = /^v\d+\.\d+\.\d+$/;
 const ALLOWED_WEB_HOSTS = new Set(['nomoto.socialmore.net', 'github.com']);
 
 function sanitizeAllowedUrl(rawUrl, fallback = '') {
-  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= 600 || /[\r\n\s\\]|(\.\.)/.test(rawUrl)) return fallback;
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length >= 600 || /[\r\n\s\\]/.test(rawUrl)) return fallback;
+  const rawPathPart = rawUrl.split(/[?#]/, 1)[0];
+  let decodedPath;
+  try { decodedPath = decodeURIComponent(rawPathPart); } catch { return fallback; }
+  if (rawPathPart.includes('..') || decodedPath.includes('..') || decodedPath.includes('\\')) return fallback;
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return fallback;
+    if (!parsed.pathname || !parsed.pathname.startsWith('/') || parsed.pathname.includes('//') || parsed.pathname.includes('..')) return fallback;
     if (!ALLOWED_WEB_HOSTS.has(parsed.hostname.toLowerCase())) return fallback;
     return rawUrl;
   } catch {
@@ -103,8 +108,8 @@ export function updateView(result) {
       fallbackUsed: Boolean(result.fallbackUsed),
       switchSource,
       switchLabel,
-      tarballUrl: result.tarballUrl || '',
-      sha256Url: result.sha256Url || '',
+      tarballUrl: sanitizeAllowedUrl(result.tarballUrl, ''),
+      sha256Url: sanitizeAllowedUrl(result.sha256Url, ''),
       command: updateCommand(result.tag),
     };
   }

@@ -567,6 +567,27 @@ test('双源 <=1.5s 探活与互备：国内默认命中 OSS、超时/故障回�
   assert.equal(overseasFallback.preferredSource, 'github');
   assert.equal(overseasFallback.source, 'oss');
   assert.equal(overseasFallback.fallbackUsed, true);
+
+  // 4. GitHub 作为首选源挂起超时（如手动切源或海外出口抖动）也须在 probeTimeoutMs 预算内中断并回退 OSS
+  const ghTimeoutStart = Date.now();
+  const ghTimeoutFallback = await checkDualSourceUpdate({
+    kind: 'console',
+    current: '2.0.0',
+    headers: { 'cf-ipcountry': 'US' },
+    probeTimeoutMs: 60,
+    fetchImpl: async (url, init) => {
+      if (url.startsWith('https://api.github.com/')) {
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal.reason || new Error('aborted')), { once: true });
+        });
+      }
+      if (url === OSS_CATALOG_URL) return { ok: true, status: 200, json: async () => sampleCatalog() };
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+  assert.ok(Date.now() - ghTimeoutStart < 1200, 'GitHub 首选探活挂起也必须在预算内中断回退 OSS');
+  assert.equal(ghTimeoutFallback.source, 'oss');
+  assert.equal(ghTimeoutFallback.fallbackUsed, true);
 });
 
 test('网页管理后台：完整保留「交给会话处理」，预填无 && 串链、保持主工作区常驻 main，支持手动切源', () => {
@@ -631,9 +652,13 @@ test('网页管理后台：完整保留「交给会话处理」，预填无 && �
     tag: 'v2.1.0',
     source: 'oss',
     releaseUrl: 'javascript:alert(1)',
+    tarballUrl: 'https://nomoto.socialmore.net.evil.com/a.tar.gz',
+    sha256Url: 'https://nomoto.socialmore.net/releases/%2e%2e/SHA256SUMS',
     notes: 'n',
   });
   assert.equal(xssView.releaseUrl, 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.1.0');
+  assert.equal(xssView.tarballUrl, '');
+  assert.equal(xssView.sha256Url, '');
 
   // 线上更名前复制命令与缺省回退链接必须使用可解析的旧名 halfmoon82/multiagent-autoloop（更名后 GitHub 自动 301 重定向），且未提供归档包地址时不编造路径
   assert.match(cmd, /https:\/\/github\.com\/halfmoon82\/multiagent-autoloop\.git/);
@@ -771,9 +796,37 @@ test('Android 存量 <=2.0.0 协商兼容（0 UPDATE_BAD_URL + OSS 浏览器逃�
   assert.equal(mView.primaryActionLabel, '从 OSS 下载并校验安装');
   assert.equal(mView.switchActionLabel, '改用 GitHub 源');
 
-  // 手动切换 APK 下载源到 GitHub
+  // 手动切换 APK 下载源到 GitHub：视图状态与动作文案须同步反映实际选中的 GitHub 下载源
   const switchedApk = selectApkSource(modern.apk, 'github');
   assert.equal(switchedApk.url.startsWith('https://github.com/'), true);
+  const switchedView = mobileUpdateView({ ...modern, apk: switchedApk }, '2.0.0');
+  assert.equal(switchedView.source, 'github');
+  assert.equal(switchedView.primaryActionLabel, '从 GitHub 下载并校验安装');
+  assert.equal(switchedView.switchActionLabel, '重试 OSS 源');
+  assert.match(switchedView.title, /github\.com/);
+
+  // 移动端前端视图与安装入口同样拒绝非白名单伪造后缀域名与编码路径穿越
+  const spoofMobileView = mobileUpdateView({
+    status: 'update-available',
+    tag: 'app-v2.1.0',
+    releaseUrl: 'https://nomoto.socialmore.net.evil.com/release',
+    apk: {
+      name: 'nomoto-v2.1.0.apk',
+      url: 'https://nomoto.socialmore.net.evil.com/nomoto-v2.1.0.apk',
+      sha256Url: 'https://nomoto.socialmore.net.evil.com/nomoto-v2.1.0.apk.sha256',
+    },
+  }, '2.0.0');
+  assert.equal(spoofMobileView.installable, false);
+  assert.equal(spoofMobileView.releaseUrl, '');
+  const spoofInstall = await installUpdate({
+    async downloadAndInstall() { throw new Error('不应调用原生桥'); },
+  }, {
+    name: 'nomoto-v2.1.0.apk',
+    url: 'https://nomoto.socialmore.net.evil.com/nomoto-v2.1.0.apk',
+    sha256Url: 'https://nomoto.socialmore.net.evil.com/nomoto-v2.1.0.apk.sha256',
+  });
+  assert.equal(spoofInstall.status, 'failed');
+  assert.match(spoofInstall.message, /白名单/);
 
   // installUpdate 把双源候选一并传给原生 AutoloopUpdate 插件做 <=1.5s 探活与互备下载
   let nativeArg = null;
@@ -846,6 +899,7 @@ public class VerifierHarness {
       "https://nomoto.socialmore.net@evil.com/x.apk",
       "https://nomoto.socialmore.net:8443/x.apk",
       "https://nomoto.socialmore.net/releases/../x.apk",
+      "https://nomoto.socialmore.net/releases/%2e%2e/x.apk",
       "file:///sdcard/nomoto.apk"
     };
     for (String u : bad) {
@@ -854,6 +908,7 @@ public class VerifierHarness {
     check(UpdateVerifier.isAllowedRedirectUrl(new URL("https://objects.githubusercontent.com/github-production-release-asset/x.apk?jwt=" + "a".repeat(900))), "long gh jwt redirect");
     check(!UpdateVerifier.isAllowedRedirectUrl(new URL("https://objects.githubusercontent.com.evil.com/x.apk")), "evil redirect");
     check(!UpdateVerifier.isAllowedRedirectUrl(new URL("https://objects.githubusercontent.com/a\\b/x.apk")), "backslash redirect");
+    check(!UpdateVerifier.isAllowedRedirectUrl(new URL("https://objects.githubusercontent.com/a/%2e%2e/x.apk")), "encoded traversal redirect");
 
     File f = new File(${JSON.stringify(path.join(dir, 'sample.apk'))});
     try (FileOutputStream out = new FileOutputStream(f)) { out.write("apk-v2.1.0-binary".getBytes("UTF-8")); }
@@ -968,6 +1023,7 @@ test('跨模块对齐 oss-release-mirror catalog.json、超长 GitHub 签名重�
   const longJwtRedirect = `https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/asset.apk?jwt=${'eyJhbGciOiJFUzI1NiJ9.'.repeat(40)}sig..ok`;
   assert.equal(isAllowedUpdateUrl(longJwtRedirect, { allowRedirectHosts: true }), true);
   assert.equal(isAllowedUpdateUrl('https://objects.githubusercontent.com/github-production/../secret.apk', { allowRedirectHosts: true }), false);
+  assert.equal(isAllowedUpdateUrl('https://nomoto.socialmore.net/releases/%2e%2e/secret.apk'), false);
 });
 
 test('设计基线 verifier（surfaceId: tri-client-update-panel）核验全绿', async t => {
