@@ -284,10 +284,18 @@
 .sessions-queue-preview .queue-chip { padding: 0.25rem 0.55rem; border-radius: 999px; background: var(--mint); color: var(--brand-ink); font-size: 0.64rem; white-space: nowrap; }
 .sessions-message { display: flex; flex-direction: column; gap: 0.2rem; }
 .sessions-message .sessions-role, .sessions-message .sessions-time { font-size: 0.64rem; color: var(--tertiary); }
-.sessions-message .sessions-bubble { max-width: 88%; margin: 0; padding: 0.7rem 0.8rem; border-radius: 1rem; font-size: 0.78rem; line-height: 1.55; }
+.sessions-message .sessions-bubble { max-width: 88%; min-width: 0; margin: 0; padding: 0.7rem 0.8rem; border-radius: 1rem; font-size: 0.78rem; line-height: 1.55; }
 .sessions-bubble .passphrase{white-space:nowrap}
 .copy-phrase{margin-left:4px;padding:0 6px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--accent);font-size:10px;line-height:18px;vertical-align:baseline}
 .copy-phrase:active{transform:scale(0.96)}
+.sessions-bubble .copy-block{position:relative;background:#fff;border:1px solid #d0d4da;border-radius:8px;margin:8px 0;white-space:normal;max-width:100%;min-width:0;overflow:hidden;color:var(--ink)}
+.sessions-bubble .copy-block.copy-block-failed{border-color:#e8caca}
+.sessions-bubble .copy-block .bar{display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid #e3e6ea;padding:4px 8px;font-size:12px;color:#58665f;background:#fafcfb}
+.sessions-bubble .copy-block-lang{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sessions-bubble .copy-block button{min-height:28px;margin:0;border:1px solid #ccc;border-radius:5px;background:#fff;color:var(--ink);padding:2px 10px;font-size:12px;line-height:1.4;flex:none}
+.sessions-bubble .copy-block button.ok{color:#0a7d32;border-color:#0a7d32}
+.sessions-bubble .copy-block button.err,.sessions-bubble .copy-block.copy-block-failed button{color:#b00020;border-color:#e8caca}
+.sessions-bubble .copy-block pre{margin:0;padding:10px 12px;white-space:pre;overflow-x:auto;overflow-wrap:normal;font:12px/1.55 ui-monospace,Menlo,Consolas,monospace;color:var(--ink)}
 .sessions-message:not(.user) .sessions-bubble { background: #fff; border: 1px solid var(--line); color: var(--ink); }
 .sessions-message.user .sessions-bubble { background: var(--brand-ink); border: 1px solid var(--brand-ink); color: #fff; }
 .sessions-composer {

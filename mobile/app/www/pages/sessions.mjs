@@ -460,6 +460,7 @@ export function mount(ctx) {
   if (!host) return;
 
   const modelPromise = Promise.all([loadViewModel(), loadQuestionModel()]);
+  const passphrasePromise = loadPassphraseModel().catch(() => null);
   const notifyPromise = loadNotifyModel().catch(() => null);
   // 正在看的会话：只有会话页可见且停在详情时才算，其余一律清空（切 Tab、返回列表、进设置页）。
   const syncActiveSession = () => {
@@ -1847,22 +1848,59 @@ export function mount(ctx) {
   }
 
   // ---- 消息：虚拟列表 + 流式跟随 + 长按菜单 ----
-  // 口令一键复制：回复里「」/『』括起的口令段附「复制」小按钮，复制内文（不含引号），与网页同口径。
+  // 围栏文本块复制框（#842）：纯文本渲染、逐字复制内文并反馈真实结果，不触发气泡长按菜单。
+  function copyBlockNode(block) {
+    const wrap = node('div', { className: 'copy-block' });
+    const lang = node('span', { className: 'copy-block-lang', text: block.lang || 'text' });
+    const button = node('button', { type: 'button', className: 'copy-block-btn', text: '复制', attrs: { title: '复制文本块原文' } });
+    let timer = null;
+    button.addEventListener('pointerdown', event => { event.stopPropagation(); });
+    button.addEventListener('click', async event => {
+      event.stopPropagation();
+      if (timer) { clearTimeout(timer); timer = null; }
+      const ok = await copyText(block.value, document);
+      wrap.classList.toggle('copy-block-failed', !ok);
+      wrap.classList.toggle('copy-block-copied', ok);
+      button.classList.toggle('ok', ok);
+      button.classList.toggle('err', !ok);
+      button.textContent = ok ? '已复制' : '复制失败';
+      if (ok) ctx.hooks?.haptic?.success?.();
+      timer = setTimeout(() => {
+        timer = null;
+        button.textContent = '复制';
+        button.classList.remove('ok', 'err');
+        wrap.classList.remove('copy-block-copied', 'copy-block-failed');
+      }, ok ? 1500 : 2500);
+    });
+    const bar = node('div', { className: 'bar copy-block-bar' }, [lang, button]);
+    const pre = node('pre', { className: 'copy-block-pre' });
+    pre.textContent = block.value;
+    wrap.appendChild(bar);
+    wrap.appendChild(pre);
+    return wrap;
+  }
+
+  // 口令与文本块一键复制：围栏文本块渲染独立复制框，块外「」/『』短口令保留复制小按钮，与网页同口径。
   function bubbleContent(message) {
-    const bubble = node('p', { className: 'sessions-bubble' });
-    if (message.role === '主人') { bubble.textContent = message.text || ''; return bubble; }
-    const parts = passphraseModel ? passphraseModel.splitPassphrases(message.text || '') : [{ type: 'text', text: message.text || '' }];
-    for (const part of parts) {
-      if (part.type !== 'passphrase') { bubble.appendChild(document.createTextNode(part.text)); continue; }
-      const wrap = node('span', { className: 'passphrase' }, [document.createTextNode(`「${part.value}」`)]);
-      const button = node('button', { type: 'button', className: 'copy-phrase', text: '复制', attrs: { title: '复制这句口令（不含引号）' } });
-      button.addEventListener('click', async () => {
-        const ok = await copyText(part.value);
-        button.textContent = ok ? '已复制' : '复制失败';
-        setTimeout(() => { button.textContent = '复制'; }, 1200);
-      });
-      wrap.appendChild(button);
-      bubble.appendChild(wrap);
+    const bubble = node('div', { className: 'sessions-bubble' });
+    if (message.role === '主人' || message.role === 'user') { bubble.textContent = message.text || ''; return bubble; }
+    const raw = message.text || '';
+    const segments = passphraseModel?.splitCopyBlocks ? passphraseModel.splitCopyBlocks(raw) : [{ type: 'text', text: raw }];
+    for (const segment of segments) {
+      if (segment.type === 'copy-block') { bubble.appendChild(copyBlockNode(segment)); continue; }
+      const parts = passphraseModel ? passphraseModel.splitPassphrases(segment.text) : [{ type: 'text', text: segment.text }];
+      for (const part of parts) {
+        if (part.type !== 'passphrase') { bubble.appendChild(document.createTextNode(part.text)); continue; }
+        const wrap = node('span', { className: 'passphrase' }, [document.createTextNode(`「${part.value}」`)]);
+        const button = node('button', { type: 'button', className: 'copy-phrase', text: '复制', attrs: { title: '复制这句口令（不含引号）' } });
+        button.addEventListener('click', async () => {
+          const ok = await copyText(part.value);
+          button.textContent = ok ? '已复制' : '复制失败';
+          setTimeout(() => { button.textContent = '复制'; }, 1200);
+        });
+        wrap.appendChild(button);
+        bubble.appendChild(wrap);
+      }
     }
     return bubble;
   }
@@ -2369,7 +2407,7 @@ export function mount(ctx) {
   async function load({ quiet } = {}) {
     try {
       const [sessionModel, questionModel] = await modelPromise;
-      passphraseModel = passphraseModel || await loadPassphraseModel().catch(() => null);
+      passphraseModel = passphraseModel || await passphrasePromise;
       if (!sessionModel || !questionModel) return;
       smodel = sessionModel;
       qmodel = questionModel;
