@@ -1,16 +1,16 @@
 {
   "plan_id": "2026-12-13-mac-console-batch",
-  "title": "合批：Mac 软件更新连通 + 刷新兜底 + 回复复制框 + App 连不上页 + Open Factory 设计挑战自包含与回执核验返工（Epic #967、#969）",
+  "title": "合批：Mac 软件更新连通 + 刷新兜底 + 回复复制框 + App 连不上页 + App 浅色配色 + Open Factory 设计挑战自包含与回执核验返工（Epic #967、#969）",
   "status": "confirmed",
   "confirmed_on": "2026-12-13",
-  "decisionRef": "主人 2026-12-13T04:07Z 会话 64c60e35-9068-4585-a89d-79eff2b67493 第 19 轮「刚刚加的这几个一起放到这个新的 DAG 里面吧，等原来那个跑完之后，再一起创建一起跑」；各项范围：#961 卡 416 回应、#962 卡 417、#842 第 18 轮；revision 2 追加 #975：主人 2026-12-13T04:41Z 第 20 轮「这个也要一起修复一下」；revision 3 并入 2026-12-13-open-factory-fusion（Epic #969，节点 #970/#971/#972）：主人 2026-12-13T04:53Z 第 21 轮确认合并后 5 业务节点（已含第 20 轮 #975 共 6 个）+ 1 只读整合审阅范围与常规标准动作，在途 DAG 收尾后直接 dag.create",
+  "decisionRef": "主人 2026-12-13T04:07Z 会话 64c60e35-9068-4585-a89d-79eff2b67493 第 19 轮「刚刚加的这几个一起放到这个新的 DAG 里面吧，等原来那个跑完之后，再一起创建一起跑」；各项范围：#961 卡 416 回应、#962 卡 417、#842 第 18 轮；revision 2 追加 #975：主人 2026-12-13T04:41Z 第 20 轮「这个也要一起修复一下」；revision 3 并入 2026-12-13-open-factory-fusion（Epic #969，节点 #970/#971/#972）：主人 2026-12-13T04:53Z 第 21 轮确认合并后 5 业务节点（已含第 20 轮 #975 共 6 个）+ 1 只读整合审阅范围与常规标准动作，在途 DAG 收尾后直接 dag.create；revision 4 追加 #981 App 浅色配色：主人 2026-12-13T05:59Z 第 23 轮附截图要求并入本 DAG",
   "supersedes": [
     "2026-12-13-mac-update-relay",
     "2026-12-13-console-refresh-fallback",
     "2026-12-13-open-factory-fusion"
   ],
   "optionalHighRiskActions": [],
-  "revision": 3,
+  "revision": 4,
   "epic_issue": 967,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/967",
   "design": {
@@ -201,6 +201,42 @@
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/970"
     },
     {
+      "id": "app-light-contrast",
+      "title": "App 去除深色主题硬编码色，设计挑战进度与通知控件改浅色主题、文字看得清（#981）",
+      "depends_on": [
+        "reply-copy-block",
+        "app-reconnect-escape"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#981 与主人第 23 轮手机截图：App 会话页设计挑战三棒进度条深棕/近黑底叠深绿字看不清，运行中按钮深灰底灰字。根因：App 为浅色主题（mobile/app/www/styles.css 变量 --bg/--card/--ink/--line 等），但 mobile/app/www/pages/sessions.mjs 约 1083–1139 行设计挑战按钮/说明/三棒进度用内联深色硬编码（#2a2f3a/#9aa3b2/#8e98a8/#18362a/#362a16/#171a21/#2b313e），notify.css 通知开关与设计确认横幅/输入/按钮用 #171a21/#2a2e39/#e6e8ee；core.css/core.mjs/admin.css/settings.css/sessions.css 另有零星深色硬编码。设计参考 docs/design/2026-12-13-mac-console-batch-baseline/refs/app-light-contrast.html。本节点在 reply-copy-block 与 app-reconnect-escape 合并后的主干上开发（共写 sessions.mjs/sessions.css/settings.css）。",
+        "output": "三棒进度改为 CSS 类（sessions.css 新增 .sessions-challenge-step.done/.now/.pending/.failed，按设计参考浅色值），删除内联深色样式；运行中按钮与说明按网页端 .challenge-btn.disabled 口径；notify.css 深色硬编码改为 styles.css 浅色变量（var(--card)/var(--line)/var(--ink) 等）；逐一核对 core/admin/settings/sessions 其余深色硬编码，浅色背景上的深色底+深色字全部改正。新增静态回归：App 页面 css/mjs 中不再出现上述深色底色硬编码，三棒四态与通知控件文字/背景对比度 ≥ 4.5:1（按 WCAG 相对亮度计算）。",
+        "error_behavior": "不改布局、文案、交互与网页端 public/ 样式；不引入新主题或暗色模式；不改服务端；不发布、不打 tag、不重启服务、不出 APK。",
+        "acceptance_example": "npm test 全绿；新增 test/mobile-color-contrast.test.mjs 先红后绿（基线上能检出 #171a21 等深色硬编码与对比度不足）；设计 verifier 两个交互标记命中。PR 描述写明真机验收需主人在新 APK 上看设计挑战进度与通知设置页。",
+        "design": {
+          "surfaceIds": [
+            "app-light-contrast"
+          ]
+        },
+        "files": [
+          "mobile/app/www/pages/sessions.mjs",
+          "mobile/app/www/pages/sessions.css",
+          "mobile/app/www/pages/notify.css",
+          "mobile/app/www/pages/core.css",
+          "mobile/app/www/pages/core.mjs",
+          "mobile/app/www/pages/admin.css",
+          "mobile/app/www/pages/settings.css",
+          "mobile/app/www/styles.css",
+          "test/mobile-color-contrast.test.mjs"
+        ]
+      },
+      "issue": 981,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/981"
+    },
+    {
       "id": "integration-review",
       "title": "合批 DAG 只读整合审阅：Mac 软件更新、刷新兜底、回复复制框、App 连不上页、设计挑战自包含与回执核验返工（#968、#972）",
       "depends_on": [
@@ -209,7 +245,8 @@
         "console-refresh-fallback",
         "app-reconnect-escape",
         "challenge-context-and-readonly-git",
-        "dag-receipt-verify-rework-feedback"
+        "dag-receipt-verify-rework-feedback",
+        "app-light-contrast"
       ],
       "integration_after": [],
       "parallel_group": null,
@@ -218,10 +255,10 @@
       "integration_review": true,
       "read_only": true,
       "contract": {
-        "input": "六个业务节点已合入 PR 与独立审阅结论、设计基线三面（header-refresh、reply-copy-block、app-reconnect-escape）、Open Factory 融合 PRD/spec（docs/2026-12-13-open-factory-fusion-*.md）。",
-        "output": "只读整合审阅：核对设计基线三面全覆盖；Mac 客户端软件更新检查结果与网页一致、交给会话处理可用；刷新按钮在网页与 Mac 客户端行为一致且无重载循环；复制框网页/App/Mac 一致且引号短口令复制未回归；App 连不上页立即重试有反馈、可切换控制台；运行 npm test、npm run test:browser、npm --prefix desktop test，结论写入 PR/Issue 评论；并按 Epic #969 原整合审阅口径核对：只读整合审阅：逐项核对未放行设计挑战方案物化、引用 docs/** 冻结与只读 git 白名单一致性；核对 receiptDiag 非阻塞去敏归因、defaultRunTests stderr/超时采集与 not-run 标记、审阅返工上下文直达、buildLedgerInjection 顶层 files 合并及存量计划 createPlanDigest 逐字节不变回归；核验零改动 Hub 上游核心、零新增过度设计门禁、零 UI 改动及台账守护命中；在最新主干实跑 npm test 与 git diff --check 并输出整合审阅结论。",
+        "input": "七个业务节点已合入 PR 与独立审阅结论、设计基线四面（header-refresh、reply-copy-block、app-reconnect-escape、app-light-contrast）、Open Factory 融合 PRD/spec（docs/2026-12-13-open-factory-fusion-*.md）。",
+        "output": "只读整合审阅：核对设计基线四面全覆盖；Mac 客户端软件更新检查结果与网页一致、交给会话处理可用；刷新按钮在网页与 Mac 客户端行为一致且无重载循环；复制框网页/App/Mac 一致且引号短口令复制未回归；App 连不上页立即重试有反馈、可切换控制台；App 设计挑战进度与通知控件浅色可读；运行 npm test、npm run test:browser、npm --prefix desktop test，结论写入 PR/Issue 评论；并按 Epic #969 原整合审阅口径核对：只读整合审阅：逐项核对未放行设计挑战方案物化、引用 docs/** 冻结与只读 git 白名单一致性；核对 receiptDiag 非阻塞去敏归因、defaultRunTests stderr/超时采集与 not-run 标记、审阅返工上下文直达、buildLedgerInjection 顶层 files 合并及存量计划 createPlanDigest 逐字节不变回归；核验零改动 Hub 上游核心、零新增过度设计门禁、零 UI 改动及台账守护命中；在最新主干实跑 npm test 与 git diff --check 并输出整合审阅结论。",
         "error_behavior": "发现 P0–P2 阻断收口并退回对应节点；未做真机实测的项如实标为待主人真机验收，不以 mock 冒充；不改文件、不部署、不改真实规则。",
-        "acceptance_example": "三套测试全绿；三面设计核验通过；独立审阅 P0–P2 清零。 验收通过后同时关联收口 #968 与 #972。",
+        "acceptance_example": "三套测试全绿；四面设计核验通过；独立审阅 P0–P2 清零。 验收通过后同时关联收口 #968 与 #972。",
         "files": []
       },
       "issue": 968,

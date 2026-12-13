@@ -1,5 +1,5 @@
 // 控制台合批（#962 刷新兜底 + #842 复制框 + #975 App 连不上页）设计 verifier（主）。导出：smoke（批准样例模式）、verify（实现核对模式）。
-// 口径：①右上角刷新按钮点击有「刷新中」反馈与防重复、重拉当前视图数据、失败/超时整页重新加载；②Agent 回复独立文本块显示复制框，完整复制原文，失败如实提示；③App 连不上页立即重试有可见反馈且必发探测、提供切换控制台入口。
+// 口径：①右上角刷新按钮点击有「刷新中」反馈与防重复、重拉当前视图数据、失败/超时整页重新加载；②Agent 回复独立文本块显示复制框，完整复制原文，失败如实提示；③App 连不上页立即重试有可见反馈且必发探测、提供切换控制台入口；④App 去除深色硬编码色改浅色主题、文字对比度 ≥4.5:1。
 // 实现核对为静态判定：interaction 要求在写范围内出现约定标记（any 任一命中）。
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -15,6 +15,8 @@ const MARKERS = {
   'app-retry-feedback': { file: 'mobile/app/www/app.mjs', any: ['正在重试'] },
   'app-retry-always-probes': { file: 'mobile/app/www/shell.mjs', any: ['forceProbe', 'manualRetry({', 'force: true'] },
   'app-reconnect-switch-console': { file: 'mobile/app/www/app.mjs', any: ['reconnect-switch'] },
+  'challenge-steps-light': { file: 'mobile/app/www/pages/sessions.css', any: ['sessions-challenge-step.now'] },
+  'notify-light-tokens': { file: 'mobile/app/www/pages/notify.css', any: ['var(--card)', 'var(--line)'] },
   'copy-failure-feedback': { file: 'public/views.mjs', any: ['copy-block-failed', 'copyBlockFailed'] },
 };
 

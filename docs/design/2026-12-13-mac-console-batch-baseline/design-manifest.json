@@ -15,8 +15,12 @@
       "sha256": "e68ba70de5e73f4cb15a34d9037941c09716bb351035ec95a986ff47e95c77f1"
     },
     {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/refs/app-light-contrast.html",
+      "sha256": "b9222f222c076cbfcf13650e612bd6bd06a14c37ac9c53856c8b17ca2d21ecd8"
+    },
+    {
       "path": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design.verify.mjs",
-      "sha256": "bb63ba3659c28bdaf9577086d894f3fbf1d623be5b26db5967118d84445fd1fd"
+      "sha256": "4ca9f72d7a527b482478a2ae4ef95cbae71d95ed77a0607f767b3dab493b0a61"
     },
     {
       "path": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design-fallback.mjs",
@@ -90,6 +94,25 @@
       ],
       "referencePaths": [
         "docs/design/2026-12-13-mac-console-batch-baseline/refs/app-reconnect-escape.html"
+      ]
+    },
+    {
+      "id": "app-light-contrast",
+      "route": "#sessions",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "challenge-running",
+        "challenge-done-failed",
+        "notify-controls"
+      ],
+      "interactions": [
+        "challenge-steps-light",
+        "notify-light-tokens"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-mac-console-batch-baseline/refs/app-light-contrast.html"
       ]
     }
   ]
