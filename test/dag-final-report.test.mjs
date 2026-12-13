@@ -1017,3 +1017,56 @@ test('整合审阅 P1 回归：网页已归档会话卡提供「产物」入口�
     else globalThis.document = prevDoc;
   }
 });
+
+test('终态报告只读汇总节点回执诊断 receiptDiag（去敏有界），诊断损坏时 fail-open 不阻断报告生成', () => {
+  const rootRun = {
+    runId: 'dagrun-receipt-diag-1',
+    planId: 'plan-receipt-diag',
+    status: 'cancelled',
+    cancelReason: 'user-cancel',
+    createdAt: '2026-12-13T01:00:00.000Z',
+    finishedAt: '2026-12-13T01:20:00.000Z',
+    nodes: [
+      { id: 'node-diag', title: '回执诊断节点' },
+      { id: 'node-broken', title: '损坏诊断节点' },
+    ],
+    prs: [],
+    publish: {
+      nodes: {
+        'node-diag': {
+          state: 'gated',
+          blockedReason: 'no-valid-advance',
+          lastReceiptDiag: {
+            at: 1765588200000,
+            hubRunId: 501,
+            hubRun: 9001,
+            hubState: 'done',
+            receiptCount: 1,
+            category: 'advance-id-mismatch',
+            reason: 'advance-id-mismatch Authorization: Bearer leak-in-report-123',
+            sample: `{"advanceId":"wrong"} ghp_reportLeakToken999 ${'x'.repeat(260)}`,
+          },
+        },
+        'node-broken': {
+          state: 'cancelled',
+          get lastReceiptDiag() { throw new Error('corrupt-diag-getter'); },
+        },
+      },
+    },
+  };
+  const data = collectFinalReportData({ rootRun, nodeRuns: [] });
+  const diagNode = data.nodes.find(n => n.nodeId === 'node-diag');
+  assert.equal(diagNode.receiptDiag.category, 'advance-id-mismatch');
+  assert.ok(diagNode.receiptDiag.reason.length <= 200);
+  assert.ok(diagNode.receiptDiag.sample.length <= 200);
+  assert.ok(!JSON.stringify(data).includes('leak-in-report-123'));
+  assert.ok(!JSON.stringify(data).includes('ghp_reportLeakToken999'));
+  assert.ok(data.selfHealActions.some(a => a.nodeId === 'node-diag' && a.trigger.includes('advance-id-mismatch')));
+
+  const brokenNode = data.nodes.find(n => n.nodeId === 'node-broken');
+  assert.equal(brokenNode.receiptDiag.category, 'unknown', '损坏诊断静默降级为 unknown');
+
+  const md = renderFinalReportMarkdown(data);
+  assert.match(md, /advance-id-mismatch/);
+  assert.ok(!md.includes('leak-in-report-123'));
+});

@@ -340,6 +340,7 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       if (!design || tests.exitCode !== 0) {
         const after = (await changed(worktree)).sort().join('\n');
         return { tests, slotStateChanged: before !== after, nodeId, ok: tests.exitCode === 0,
+          ...(design ? { designStatus: 'not-run' } : {}),
           designConformance: design ? false : null, designEvidenceIdentity: null };
       }
       // 设施缺失/抛错属于控制器可重试错误，不计 worker 实现失败。
