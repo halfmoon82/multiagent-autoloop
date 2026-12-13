@@ -89,6 +89,37 @@ test('Mac 控制台/Hub 检查更新映射到设备只读镜像路由，不撞 A
   ]);
 });
 
+test('Mac 手动刷新各视图所需只读接口均已映射到设备路由，且不放开设备管理或写权限', () => {
+  const expectedReads = [
+    ['/api/state', '/api/mobile/api/state'],
+    ['/api/rules', '/api/mobile/api/rules'],
+    ['/api/projects', '/api/mobile/api/projects'],
+    ['/api/serial-progress', '/api/mobile/api/serial-progress'],
+    ['/api/session-archives', '/api/mobile/api/session-archives'],
+    ['/api/detours', '/api/mobile/api/detours'],
+    ['/api/project-usage', '/api/mobile/api/project-usage'],
+    ['/api/source-audits', '/api/mobile/api/source-audits'],
+    ['/api/archive', '/api/mobile/api/archive'],
+    ['/api/scheduling-sessions', '/api/mobile/api/sessions'],
+    ['/api/session-plugins', '/api/mobile/desktop-plugins'],
+    ['/api/dag-runs', '/api/mobile/api/dag-runs'],
+    ['/api/dag-runs/dagrun-demo-1', '/api/mobile/api/dag-runs/dagrun-demo-1'],
+    ['/api/dag-plan', '/api/mobile/dag-plan'],
+    ['/api/dag-preflight', '/api/mobile/dag-preflight'],
+    ['/api/admin/platform-models', '/api/mobile/admin/platform-models'],
+    ['/api/session-limit', '/api/mobile/session-limit'],
+    ['/api/session-closeout-setting', '/api/mobile/session-closeout-setting'],
+    ['/api/admin/service-restart', '/api/mobile/service-restart'],
+    ['/api/update-check', '/api/mobile/console-update-check'],
+    ['/api/hub-update-check', '/api/mobile/hub-update-check'],
+  ];
+  for (const [pathname, mapped] of expectedReads) {
+    assert.equal(desktopDevicePath('GET', pathname), mapped, `GET ${pathname}`);
+  }
+  assert.equal(desktopDevicePath('GET', '/api/devices'), null, '设备授权管理仅限网页端，Mac 端必须保持拒绝');
+  assert.equal(desktopDevicePath('POST', '/api/devices/bindings'), null, '设备绑定写接口必须保持拒绝');
+});
+
 function makeTempDir(prefix = 'nomoto-desktop-test-') {
   return mkdtempSync(path.join(tmpdir(), prefix));
 }
