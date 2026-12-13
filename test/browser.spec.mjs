@@ -1068,6 +1068,60 @@ try {
   for (const expected of ['/v1/rules/%E6%81%A2%E5%A4%8D%E6%B5%8B%E8%AF%95/pause', '/v1/rules/%E6%81%A2%E5%A4%8D%E6%B5%8B%E8%AF%95/resume', '/v1/rules/%E6%81%A2%E5%A4%8D%E6%B5%8B%E8%AF%95/run', '/v1/runs/3/cancel', '/v1/cards/9/answer', '/v1/cards/10/resolve']) assert.ok(paths.includes(expected), expected);
   console.log('PASS browser: overview, run/pause/resume, cancel, card answer, mobile rule form, no console errors');
 
+  // ===== 右上角手动刷新反馈与失败整页重载兜底（#962） =====
+  await page.getByRole('button', { name: '管理后台', exact: true }).click();
+  await page.waitForFunction(() => {
+    const panel = document.getElementById('admin-platform-models');
+    return !document.getElementById('view-admin')?.hidden && panel && !panel.textContent?.includes('正在读取') && panel.children.length > 0;
+  }, null, { timeout: 15000 });
+  let releaseManualState = null;
+  let adminReloads = 0;
+  await page.route('**/api/admin/platform-models', route => {
+    if (route.request().method() === 'GET') adminReloads += 1;
+    return route.continue();
+  });
+  await page.route('**/api/state', async route => {
+    if (!releaseManualState) {
+      await new Promise(resolve => { releaseManualState = resolve; });
+    }
+    return route.continue();
+  });
+  const adminHitsBefore = adminReloads;
+  const busySnapshot = await page.evaluate(() => {
+    const btn = document.getElementById('refresh');
+    btn.click();
+    return { text: btn.textContent, disabled: btn.disabled, busy: btn.getAttribute('aria-busy') };
+  });
+  assert.equal(busySnapshot.text, '刷新中…', '点击刷新必须立刻显示「刷新中…」');
+  assert.equal(busySnapshot.disabled, true, '刷新中按钮必须禁用防重复点击');
+  assert.equal(busySnapshot.busy, 'true', '刷新中按钮必须设置 aria-busy=true');
+  releaseManualState?.();
+  await page.unroute('**/api/state');
+  await page.waitForFunction(() => {
+    const btn = document.getElementById('refresh');
+    const toast = document.getElementById('toast');
+    return btn && !btn.disabled && btn.textContent === '刷新' && toast && !toast.hidden && /^已刷新 \d{2}:\d{2}:\d{2}$/.test(toast.textContent || '');
+  }, null, { timeout: 15000 });
+  assert.ok(adminReloads > adminHitsBefore, '管理后台视图点击刷新必须重拉当前视图数据');
+  await page.unroute('**/api/admin/platform-models');
+
+  // 失败兜底：/api/state 失败时提示原因并整页 reload 一次，重载后持续失败不循环 reload
+  let refreshNavs = 0;
+  const onNav = frame => { if (frame === page.mainFrame()) refreshNavs += 1; };
+  page.on('framenavigated', onNav);
+  await page.route('**/api/state', route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: '假故障' }) }));
+  const reloadWait = page.waitForEvent('load', { timeout: 5000 });
+  await page.locator('#refresh').click();
+  await reloadWait;
+  assert.equal(refreshNavs, 1, '手动刷新失败必须触发恰好一次整页重新加载');
+  await page.waitForTimeout(2600);
+  assert.equal(refreshNavs, 1, '重载后自动刷新持续失败不得循环 reload');
+  page.off('framenavigated', onNav);
+  await page.unroute('**/api/state');
+  for (let index = errors.length - 1; index >= 0; index--) if (/500|假故障|Failed to load resource/i.test(errors[index])) errors.splice(index, 1);
+  assert.deepEqual(errors, [], '手动刷新回归不得产生脚本错误');
+  console.log('PASS browser: header manual refresh busy state, toast time, admin reload, failure fallback reload without loop');
+
   // ===== 移动端 App 壳（wave-2）：绑定 → 生物识别门禁 → 安全连接 → 断线重连 → 授权失效重绑 =====
   const qrResponse = await fetch(`${url}/api/devices/bindings`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: '{}',
