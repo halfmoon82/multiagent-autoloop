@@ -15,6 +15,7 @@ export const LEGACY_RELEASES_API = `https://api.github.com/repos/${LEGACY_RELEAS
 export const OSS_ORIGIN = 'https://nomoto.socialmore.net';
 export const OSS_CATALOG_URL = `${OSS_ORIGIN}/catalog.json`;
 export const OSS_DOWNLOAD_URL = `${OSS_ORIGIN}/#download`;
+export const OSS_TRACE_URL = `${OSS_ORIGIN}/cdn-cgi/trace`;
 export const PROBE_TIMEOUT_MS = 1500;
 export const TAG_PREFIX = Object.freeze({ console: 'v', app: 'app-v', desktop: 'desktop-v' });
 
@@ -340,6 +341,19 @@ export function resolvePreferredSource({ source, country, headers } = {}) {
   return 'oss';
 }
 
+/** 无 cf-ipcountry（本机网页直连）时，经自有域 Cloudflare 的 /cdn-cgi/trace 取本机出口国家；任何失败返回 null，由调用方默认 OSS。 */
+async function fetchTraceCountry({ fetchImpl = globalThis.fetch, signal, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  try {
+    const response = await fetchImpl(OSS_TRACE_URL, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    if (!response?.ok) return null;
+    const text = String(await response.text()).slice(0, 2048);
+    return /^loc=([A-Za-z]{2})\s*$/m.exec(text)?.[1].toUpperCase() ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function checkForUpdate({ kind, current, fetchImpl = globalThis.fetch, signal } = {}) {
   const res = await fetchGithubReleases({ fetchImpl, signal });
   if (!res.ok) return { status: 'error', kind, current, error: res.error, message: res.message };
@@ -357,7 +371,12 @@ export async function checkDualSourceUpdate({
   fetchImpl = globalThis.fetch,
   signal,
 } = {}) {
-  const preferredSource = resolvePreferredSource({ source, country, headers });
+  // 选源优先级：显式 source > cf-ipcountry > trace > 默认 OSS
+  const hasCountry = /^[A-Za-z]{2}$/.test(String(country || headers?.['cf-ipcountry'] || '').trim());
+  const traced = source === 'oss' || source === 'github' || hasCountry
+    ? null
+    : await fetchTraceCountry({ fetchImpl, signal, timeoutMs: probeTimeoutMs });
+  const preferredSource = resolvePreferredSource({ source, country: country || traced, headers });
   const order = preferredSource === 'oss' ? ['oss', 'github'] : ['github', 'oss'];
   let firstFailure = null;
 
