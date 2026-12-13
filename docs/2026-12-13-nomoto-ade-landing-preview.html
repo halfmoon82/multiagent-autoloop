@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoMoTo 设计稿预览 · 中英双语</title>
+<style>
+  :root {
+    color-scheme: light;
+    --paper: #f6f8f5;
+    --ink: #182a23;
+    --muted: #435850;
+    --line: #cbd7ce;
+    --accent: #174b39;
+    --accent-ink: #0f3628;
+    --soft: #e8f0eb;
+    --soft-warm: #f3efe6;
+    --card: #ffffff;
+    --warn: #8a4b1f;
+    --warn-soft: #fbf0e6;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background:
+      linear-gradient(180deg, #eef2ee 0, #eef2ee 260px, #f6f8f5 260px);
+    color: var(--ink);
+    font: 15px/1.7 "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  a { color: var(--accent); text-underline-offset: 3px; }
+  .wrap { width: min(100% - 2.5rem, 76rem); margin-inline: auto; }
+  .preview-head { padding: 2.2rem 0 1.4rem; }
+  .preview-head .kicker { color: var(--accent); font-size: .78rem; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+  .preview-head h1 { margin: .35rem 0 .2rem; font-size: clamp(1.6rem, 3vw, 2.3rem); letter-spacing: -.03em; }
+  .preview-head p { margin: .2rem 0; color: var(--muted); max-width: 58rem; }
+  .badge { display: inline-block; margin-left: .4rem; padding: .12rem .45rem; border: 1px solid #d8c9b8; border-radius: 999px; background: #fff8ee; color: var(--warn); font-size: .72rem; font-weight: 700; vertical-align: middle; }
+  .frame { background: var(--card); border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 18px 48px rgba(24,42,35,.10); overflow: hidden; margin: 1.2rem 0 2.2rem; }
+  .browser { display: flex; align-items: center; gap: .6rem; padding: .7rem 1rem; background: #f1f4f1; border-bottom: 1px solid var(--line); }
+  .dots { display: flex; gap: .35rem; }
+  .dots i { width: .58rem; height: .58rem; border-radius: 50%; background: #c7d2ca; display: block; }
+  .dots i:nth-child(1) { background: #e8b4a6; }
+  .dots i:nth-child(2) { background: #e7d39c; }
+  .dots i:nth-child(3) { background: #a9cdb5; }
+  .url { flex: 1; padding: .25rem .65rem; background: #fff; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: .76rem; }
+  .page { padding: 1.2rem clamp(1rem, 3vw, 2.4rem) 2rem; }
+  header.site { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .35rem 0 1rem; border-bottom: 1px solid var(--line); }
+  .brand { display: flex; align-items: center; gap: .55rem; font-weight: 800; letter-spacing: -.02em; font-size: 1.05rem; }
+  .brand .mark { width: 1.7rem; height: 1.7rem; border-radius: .5rem; background: var(--accent); color: #fff; display: grid; place-items: center; font-size: .9rem; }
+  nav.links { display: flex; align-items: center; gap: 1rem; font-size: .82rem; color: var(--muted); }
+  nav.links a { color: inherit; text-decoration: none; }
+  .lang { border: 1px solid var(--line); border-radius: 999px; padding: .22rem .6rem; font-size: .76rem; text-decoration: none; color: var(--accent); font-weight: 650; }
+  .hero { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(250px, .75fr); gap: 1.6rem; padding: 1.6rem 0 1.4rem; align-items: start; }
+  .eyebrow { color: var(--accent); font-size: .74rem; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }
+  h2.product { margin: .35rem 0 .15rem; font-size: clamp(2rem, 5vw, 3.4rem); line-height: 1.02; letter-spacing: -.055em; }
+  .meaning { margin: 0 0 .7rem; font-size: clamp(1.05rem, 2.2vw, 1.45rem); color: var(--accent-ink); font-weight: 700; }
+  .lede { margin: 0; color: var(--muted); max-width: 44rem; font-size: .98rem; }
+  .cta { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1.1rem; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 2.35rem; padding: .45rem .9rem; border-radius: .55rem; border: 1px solid var(--accent); text-decoration: none; font-size: .86rem; font-weight: 700; }
+  .btn.primary { background: var(--accent); color: #fff; }
+  .btn.ghost { background: transparent; color: var(--accent); }
+  .facts { background: var(--soft); border: 1px solid #d3e0d7; border-radius: 1rem; padding: 1rem; }
+  .facts h3 { margin: 0 0 .55rem; font-size: .8rem; letter-spacing: .08em; text-transform: uppercase; color: var(--accent-ink); }
+  .facts ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .45rem; }
+  .facts li { display: flex; justify-content: space-between; gap: .7rem; padding-bottom: .4rem; border-bottom: 1px dashed #c3d3c8; font-size: .82rem; }
+  .facts li:last-child { border-bottom: 0; padding-bottom: 0; }
+  .facts b { color: var(--accent-ink); }
+  .callout { margin: 1rem 0 1.3rem; padding: .9rem 1rem; border-left: 4px solid var(--accent); background: var(--soft-warm); border-radius: .55rem; color: #3c4a42; font-size: .9rem; }
+  h3.section { margin: 1.7rem 0 .6rem; font-size: 1.15rem; letter-spacing: -.02em; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: .8rem; background: #fff; }
+  table.compare { width: 100%; border-collapse: collapse; min-width: 760px; font-size: .8rem; }
+  .compare th, .compare td { padding: .55rem .65rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  .compare thead th { background: var(--soft); color: var(--accent-ink); font-size: .78rem; }
+  .compare tbody th { width: 9.5rem; background: #fbfcfa; font-weight: 700; color: #2c4439; }
+  .compare tr:last-child td, .compare tr:last-child th { border-bottom: 0; }
+  .compare .us { background: #f4faf6; }
+  .compare .tag { display: inline-block; padding: .05rem .38rem; border-radius: 999px; background: #e4efe8; color: var(--accent); font-size: .68rem; font-weight: 700; }
+  .note { color: var(--muted); font-size: .74rem; margin: .45rem 0 0; }
+  .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .7rem; margin: .8rem 0 .55rem; }
+  .stat { background: #fff; border: 1px solid var(--line); border-radius: .75rem; padding: .75rem .8rem; }
+  .stat .num { display: block; font-size: clamp(1.35rem, 3vw, 2rem); font-weight: 850; letter-spacing: -.04em; color: var(--accent-ink); line-height: 1.1; }
+  .stat .label { display: block; margin-top: .2rem; color: var(--muted); font-size: .74rem; }
+  .stat .sub { display: block; margin-top: .1rem; color: #6d7d74; font-size: .68rem; }
+  .stats-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .9rem; color: var(--muted); font-size: .74rem; }
+  .stats-foot .refresh { font-weight: 700; }
+  .downloads { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .8rem; margin-top: .7rem; }
+  .pkg { background: #fff; border: 1px solid var(--line); border-radius: .8rem; padding: .85rem; }
+  .pkg .name { font-weight: 800; font-size: .9rem; }
+  .pkg .ver { color: var(--muted); font-size: .75rem; margin: .1rem 0 .55rem; }
+  .pkg a { display: block; font-size: .78rem; margin-top: .28rem; }
+  .pkg code { font-size: .68rem; color: #5d6d64; word-break: break-all; }
+  .state-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; margin-top: .8rem; }
+  .state { border: 1px solid var(--line); border-radius: .8rem; padding: .85rem; background: #fff; }
+  .state.warn { background: var(--warn-soft); border-color: #e5c8ad; }
+  .state h4 { margin: 0 0 .35rem; font-size: .85rem; }
+  .state p { margin: 0; color: var(--muted); font-size: .78rem; }
+  .phone-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: .7rem; }
+  .phone { border: 1px solid var(--line); border-radius: 1.4rem; background: #fff; padding: .55rem; box-shadow: 0 10px 28px rgba(24,42,35,.08); }
+  .phone .screen { border-radius: 1rem; background: var(--paper); padding: .9rem .8rem 1.1rem; }
+  .phone .top { display: flex; justify-content: space-between; align-items: center; font-size: .68rem; color: var(--muted); margin-bottom: .6rem; }
+  .phone h4 { margin: 0; font-size: 1.3rem; letter-spacing: -.04em; }
+  .phone .meaning { font-size: .82rem; margin: .15rem 0 .45rem; }
+  .phone p { font-size: .72rem; color: var(--muted); margin: 0 0 .55rem; }
+  .phone .mini-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: .35rem; margin: .55rem 0; }
+  .phone .mini-stats span { background: #fff; border: 1px solid var(--line); border-radius: .55rem; padding: .35rem; text-align: center; font-size: .62rem; color: var(--muted); }
+  .phone .mini-stats b { display: block; color: var(--accent-ink); font-size: .95rem; }
+  .phone .mini-dl { background: #fff; border: 1px solid var(--line); border-radius: .55rem; padding: .45rem; font-size: .68rem; }
+  .phone .mini-dl b { display: block; color: var(--ink); }
+  footer.site { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: .8rem; margin-top: 1.8rem; color: var(--muted); font-size: .74rem; }
+  .mock { display: inline-block; margin-left: .35rem; padding: .08rem .38rem; border-radius: 999px; background: #fff3df; color: var(--warn); font-size: .66rem; font-weight: 700; }
+  @media (max-width: 900px) {
+    .hero { grid-template-columns: 1fr; }
+    .downloads { grid-template-columns: 1fr 1fr; }
+    .stats { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 620px) {
+    .page { padding-inline: .8rem; }
+    nav.links { display: none; }
+    .downloads, .state-grid, .phone-row { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: 1fr 1fr; }
+    .compare { min-width: 680px; }
+  }
+</style>
+</head>
+<body data-surface-id="public-landing-summary">
+<div class="wrap preview-head">
+  <div class="kicker">Design preview · 2026-12-13</div>
+  <h1>NoMoTo 落地页改版：中文版 + English</h1>
+  <p>本页是设计稿预览，不是线上页面。中文页对应 <code>/</code>，英文页对应 <code>/en.html</code>；两页用普通链接切换，不加脚本。统计数字为示例，上线后由 OSS 日志生成。<span class="badge">示例数据</span></p>
+</div>
+
+<div class="wrap">
+  <div class="frame" id="zh">
+    <div class="browser"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://nomoto.socialmore.net/ · 中文版</div><span class="tag">zh-CN</span></div>
+    <div class="page">
+      <header class="site">
+        <div class="brand"><span class="mark">N</span>NoMoTo</div>
+        <nav class="links"><a href="#compare">竞品对比</a><a href="#stats">下载统计</a><a href="#download">下载</a><a class="lang" href="#english">English</a></nav>
+      </header>
+
+      <section class="hero">
+        <div>
+          <div class="eyebrow">ADE · Agent Development Environment</div>
+          <h2 class="product">NoMoTo</h2>
+          <p class="meaning">NoMoTo 意为 no more tool。</p>
+          <p class="lede">一套本地优先的 <strong>ADE（智能体开发环境）类产品</strong>。它把任务合同、隔离 worktree、独立审阅和合并门禁串成一条交付链；你只在真正需要拍板时出现。</p>
+          <div class="cta"><a class="btn primary" href="#download">下载最新版</a><a class="btn ghost" href="#compare">看与 Orca / Mira 的差别</a></div>
+        </div>
+        <aside class="facts">
+          <h3>关键事实</h3>
+          <ul>
+            <li><span>运行位置</span><b>本地优先</b></li>
+            <li><span>许可</span><b>MIT 开源</b></li>
+            <li><span>并行方式</span><b>DAG + 隔离 worktree</b></li>
+            <li><span>收口方式</span><b>独立审阅 + 合并门禁</b></li>
+            <li><span>终端</span><b>网页 / macOS / Android</b></li>
+          </ul>
+        </aside>
+      </section>
+
+      <div class="callout"><strong>最大的差别不是“谁能跑任务”，而是默认工作单位。</strong> NoMoTo 以任务合同和交付链为默认工作单位；Orca 以 Agent 编队为中心；Mira 以团队空间和多人协作为中心。三家都能跑任务，差别在谁负责推进、审阅和收口。</div>
+
+      <h3 class="section" id="compare">ADE 同类产品对比</h3>
+      <div class="table-wrap">
+        <table class="compare">
+          <thead><tr><th>维度</th><th class="us">NoMoTo</th><th>Orca（欧卡）</th><th>Mira</th></tr></thead>
+          <tbody>
+            <tr><th>默认工作单位</th><td class="us"><span class="tag">任务交付链</span></td><td>Agent 编队</td><td>团队空间 / 多人协作</td></tr>
+            <tr><th>开源与部署</th><td class="us">MIT 开源；本地自托管</td><td>MIT 开源；本地桌面</td><td>闭源商业；本地 + 云端</td></tr>
+            <tr><th>多 Agent</th><td class="us">DAG 节点 + 隔离 worktree</td><td>多个 CLI Agent 并行</td><td>多个前沿模型 / Agent 会话</td></tr>
+            <tr><th>无人值守闭环</th><td class="us">事件规则、无模型自愈、重试与升级纪律</td><td>桌面内自动化与脚本化</td><td>AI 分诊、跨会话交接</td></tr>
+            <tr><th>审阅与合并门禁</th><td class="us">独立审阅、分级、合并门禁</td><td>公开资料未强调</td><td>公开资料未强调</td></tr>
+            <tr><th>团队协作</th><td class="us">以个人/小团队本地控制面为主</td><td>以个人桌面工作台为主</td><td>多人协作、团队空间</td></tr>
+            <tr><th>手机端</th><td class="us">网页 + Android；可拍板</td><td>有移动伴侣 / 远程 runtime</td><td>有移动端</td></tr>
+            <tr><th>价格</th><td class="us">软件免费；模型费用自带</td><td>开源免费；模型费用自带</td><td>本机免费空间；团队/云端/额度另收费</td></tr>
+            <tr><th>适合谁</th><td class="us">重视本地数据、无人值守闭环和审阅门禁的开发者/技术负责人</td><td>想要开源、可改、可脚本化的 Agent 编队工作台</td><td>想要多人协作和统一多模型入口的团队</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">资料来源：NoMoTo 仓库、Orca GitHub、Mira 官网与 Product Hunt；资料截至 2026-12-13，以官网为准。查不到的写“公开资料未强调”，不替竞品补能力。</p>
+
+      <h3 class="section" id="stats">网页下载统计</h3>
+      <div class="stats">
+        <div class="stat"><span class="num">1,284</span><span class="label">累计下载人数</span><span class="sub">按去重 IP 估算</span></div>
+        <div class="stat"><span class="num">3,916</span><span class="label">累计下载次数</span><span class="sub">30 分钟会话合并</span></div>
+        <div class="stat"><span class="num">27</span><span class="label">今日新增人数</span><span class="sub">北京时间零点切日</span></div>
+        <div class="stat"><span class="num" style="font-size:1.05rem;line-height:1.35">12-13 11:40</span><span class="label">统计截至</span><span class="sub">UTC+8 · 约 1 小时延迟</span></div>
+      </div>
+      <div class="stats-foot"><span>仅统计网页下载（dl.nomoto.socialmore.net），不含客户端自动更新；按出口 IP 哈希去重，不存明文 IP。</span><a class="refresh" href="#stats">刷新</a></div>
+
+      <div class="state-grid">
+        <div class="state"><h4>正常态</h4><p>三个数字 + 统计截至 + 刷新链接。页面不运行脚本，打开或刷新看到最近一次统计。</p></div>
+        <div class="state warn"><h4>预算耗尽态</h4><p>本月统计下载额度已用完，下载链接切回主域名，统计暂停；下载照常，恢复由主人决定。</p></div>
+      </div>
+
+      <h3 class="section" id="download">下载</h3>
+      <div class="downloads">
+        <div class="pkg"><div class="name">控制台</div><div class="ver">v2.1.0 · macOS / Linux</div><a href="https://dl.nomoto.socialmore.net/releases/v2.1.0/multiagent-autoloop-2.1.0.tar.gz">下载 tar.gz</a><a href="#">SHA-256 校验</a><code>示例：仅网页下载计入统计</code></div>
+        <div class="pkg"><div class="name">Android</div><div class="ver">2.1.0 · 签名 APK</div><a href="https://dl.nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk">下载 APK</a><a href="#">SHA-256 校验</a><code>示例：仅网页下载计入统计</code></div>
+        <div class="pkg"><div class="name">macOS 客户端</div><div class="ver">2.1.0 · Apple Silicon</div><a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg">下载 DMG</a><a href="#">SHA-256 校验</a><code>示例：仅网页下载计入统计</code></div>
+      </div>
+
+      <footer class="site"><span>NoMoTo · 本地 ADE 类多 Agent 研发控制面 · 资料截至 2026-12-13</span><a class="lang" href="#english">English</a></footer>
+    </div>
+  </div>
+
+  <div class="frame" id="english">
+    <div class="browser"><div class="dots"><i></i><i></i><i></i></div><div class="url">https://nomoto.socialmore.net/en.html · English</div><span class="tag">en</span></div>
+    <div class="page">
+      <header class="site">
+        <div class="brand"><span class="mark">N</span>NoMoTo</div>
+        <nav class="links"><a href="#compare-en">Compare</a><a href="#stats-en">Stats</a><a href="#download-en">Download</a><a class="lang" href="#zh">中文</a></nav>
+      </header>
+
+      <section class="hero" id="top">
+        <div>
+          <div class="eyebrow">ADE · Agent Development Environment</div>
+          <h2 class="product">NoMoTo</h2>
+          <p class="meaning">NoMoTo means no more tool.</p>
+          <p class="lede">A local-first <strong>ADE (Agent Development Environment)</strong>. It turns a task contract into a delivery chain: isolated worktrees, independent review, merge gates, and decision cards only when you are needed.</p>
+          <div class="cta"><a class="btn primary" href="#download-en">Download latest</a><a class="btn ghost" href="#compare-en">See how it differs from Orca / Mira</a></div>
+        </div>
+        <aside class="facts">
+          <h3>Key facts</h3>
+          <ul>
+            <li><span>Runs</span><b>Local-first</b></li>
+            <li><span>License</span><b>MIT open source</b></li>
+            <li><span>Parallelism</span><b>DAG + isolated worktrees</b></li>
+            <li><span>Closeout</span><b>Independent review + merge gate</b></li>
+            <li><span>Clients</span><b>Web / macOS / Android</b></li>
+          </ul>
+        </aside>
+      </section>
+
+      <div class="callout"><strong>The main difference is not “who can run tasks”, but the default unit of work.</strong> NoMoTo treats a task contract and its delivery chain as the default unit; Orca centers on an agent fleet; Mira centers on team spaces and multiplayer collaboration. All three can run tasks; they differ in who drives, reviews, and closes the loop.</div>
+
+      <h3 class="section" id="compare-en">ADE peers compared</h3>
+      <div class="table-wrap">
+        <table class="compare">
+          <thead><tr><th>Dimension</th><th class="us">NoMoTo</th><th>Orca</th><th>Mira</th></tr></thead>
+          <tbody>
+            <tr><th>Default unit of work</th><td class="us"><span class="tag">Task delivery chain</span></td><td>Agent fleet</td><td>Team space / multiplayer</td></tr>
+            <tr><th>Open source &amp; deployment</th><td class="us">MIT; self-hosted locally</td><td>MIT; local desktop</td><td>Closed source; local + cloud</td></tr>
+            <tr><th>Multi-agent</th><td class="us">DAG nodes + isolated worktrees</td><td>Multiple CLI agents in parallel</td><td>Multiple frontier models / agent sessions</td></tr>
+            <tr><th>Unattended closure</th><td class="us">Event rules, model-free self-healing, retry and escalation discipline</td><td>Desktop automations and scripting</td><td>AI triage and cross-session handoffs</td></tr>
+            <tr><th>Review &amp; merge gates</th><td class="us">Independent review, severity, merge gate</td><td>Not emphasized in public docs</td><td>Not emphasized in public docs</td></tr>
+            <tr><th>Team collaboration</th><td class="us">Local control plane for individuals / small teams</td><td>Individual desktop workspace</td><td>Multiplayer, team spaces</td></tr>
+            <tr><th>Mobile</th><td class="us">Web + Android; decision cards</td><td>Mobile companion / remote runtime</td><td>Mobile app</td></tr>
+            <tr><th>Pricing</th><td class="us">Free software; bring your own model spend</td><td>Open source; bring your own model spend</td><td>Free local space; team/cloud/credits paid</td></tr>
+            <tr><th>Best for</th><td class="us">Developers and tech leads who value local data, unattended closure, and review gates</td><td>Those who want an open, hackable, scriptable agent-fleet workspace</td><td>Teams that want multiplayer collaboration and one multi-model entry point</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Sources: NoMoTo repository, Orca GitHub, Mira website and Product Hunt; as of 2026-12-13, subject to official pages. Unknown capabilities are marked “not emphasized in public docs”.</p>
+
+      <h3 class="section" id="stats-en">Web download stats</h3>
+      <div class="stats">
+        <div class="stat"><span class="num">1,284</span><span class="label">People</span><span class="sub">estimated by unique IP</span></div>
+        <div class="stat"><span class="num">3,916</span><span class="label">Downloads</span><span class="sub">30-minute session merge</span></div>
+        <div class="stat"><span class="num">27</span><span class="label">New today</span><span class="sub">UTC+8 day boundary</span></div>
+        <div class="stat"><span class="num" style="font-size:1.05rem;line-height:1.35">12-13 11:40</span><span class="label">Stats as of</span><span class="sub">UTC+8 · about 1h delay</span></div>
+      </div>
+      <div class="stats-foot"><span>Web downloads only (dl.nomoto.socialmore.net), excluding client auto-updates; hashed IP dedupe, no plaintext IP stored.</span><a class="refresh" href="#stats-en">Refresh</a></div>
+
+      <div class="state-grid">
+        <div class="state"><h4>Normal state</h4><p>Three numbers + “stats as of” + refresh link. No scripts; open or refresh to see the latest snapshot.</p></div>
+        <div class="state warn"><h4>Budget-exhausted state</h4><p>This month's stats download budget is used up; download links switch back to the main domain and stats pause. Downloads still work; restore is the owner's call.</p></div>
+      </div>
+
+      <h3 class="section" id="download-en">Download</h3>
+      <div class="downloads">
+        <div class="pkg"><div class="name">Console</div><div class="ver">v2.1.0 · macOS / Linux</div><a href="https://dl.nomoto.socialmore.net/releases/v2.1.0/multiagent-autoloop-2.1.0.tar.gz">Download tar.gz</a><a href="#">SHA-256</a><code>Example: web downloads only</code></div>
+        <div class="pkg"><div class="name">Android</div><div class="ver">2.1.0 · signed APK</div><a href="https://dl.nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk">Download APK</a><a href="#">SHA-256</a><code>Example: web downloads only</code></div>
+        <div class="pkg"><div class="name">macOS client</div><div class="ver">2.1.0 · Apple Silicon</div><a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg">Download DMG</a><a href="#">SHA-256</a><code>Example: web downloads only</code></div>
+      </div>
+
+      <footer class="site"><span>NoMoTo · local ADE-class multi-agent development control plane · sources as of 2026-12-13</span><a class="lang" href="#zh">中文</a></footer>
+    </div>
+  </div>
+
+  <div class="frame">
+    <div class="browser"><div class="dots"><i></i><i></i><i></i></div><div class="url">移动端 · 390 × 844 · 中文 / English</div><span class="tag">responsive</span></div>
+    <div class="page">
+      <div class="phone-row">
+        <div class="phone"><div class="screen">
+          <div class="top"><span>NoMoTo</span><span>中文</span></div>
+          <div class="eyebrow">ADE</div><h4>NoMoTo</h4><p class="meaning">NoMoTo 意为 no more tool。</p>
+          <p>本地优先的 ADE 类产品；任务合同、隔离 worktree、独立审阅、合并门禁串成一条交付链。</p>
+          <div class="mini-stats"><span><b>1,284</b>人数</span><span><b>3,916</b>次数</span><span><b>27</b>今日</span></div>
+          <div class="mini-dl"><b>Android 2.1.0</b>签名 APK · 5.3 MB<br><a href="#">下载</a> · <a href="#">校验</a></div>
+          <div class="mini-dl" style="margin-top:.4rem"><b>语言</b><a href="#english">English</a></div>
+        </div></div>
+        <div class="phone"><div class="screen">
+          <div class="top"><span>NoMoTo</span><span>English</span></div>
+          <div class="eyebrow">ADE</div><h4>NoMoTo</h4><p class="meaning">NoMoTo means no more tool.</p>
+          <p>A local-first ADE-class product; task contract, isolated worktrees, independent review and merge gates form one delivery chain.</p>
+          <div class="mini-stats"><span><b>1,284</b>People</span><span><b>3,916</b>Downloads</span><span><b>27</b>Today</span></div>
+          <div class="mini-dl"><b>Android 2.1.0</b>signed APK · 5.3 MB<br><a href="#">Download</a> · <a href="#">SHA-256</a></div>
+          <div class="mini-dl" style="margin-top:.4rem"><b>Language</b><a href="#zh">中文</a></div>
+        </div></div>
+      </div>
+      <p class="note">移动端沿用同一套内容；语言切换放在顶部和底部，纯链接，不加脚本。统计数字为示例，上线后由 OSS 日志生成。</p>
+    </div>
+  </div>
+</div>
+</body>
+</html>

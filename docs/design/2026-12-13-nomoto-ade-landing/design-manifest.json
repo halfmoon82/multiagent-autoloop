@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "designId": "nomoto-ade-landing-20261213",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-13-nomoto-ade-landing-preview.html",
+      "sha256": "be71d5056cf7ac2a1f0165416bf148e2beb1d98df3f3093172c395cffaa9b6b9"
+    },
+    {
+      "path": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs",
+      "sha256": "accf7dac3ac950856c9f360379bb87564a2d9cbce513ad38dc45c4f058f9dccc"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs",
+  "surfaces": [
+    {
+      "id": "public-landing-summary",
+      "route": "https://nomoto.socialmore.net/ 与 https://nomoto.socialmore.net/en.html 中英双语落地页",
+      "viewports": [
+        "1440x900",
+        "768x1024",
+        "390x844"
+      ],
+      "states": [
+        "zh-default",
+        "en-default",
+        "zh-stats",
+        "en-stats",
+        "zh-budget-exhausted",
+        "en-budget-exhausted"
+      ],
+      "interactions": [
+        "switch-language",
+        "download-oss-asset"
+      ],
+      "referencePaths": [
+        "docs/2026-12-13-nomoto-ade-landing-preview.html"
+      ]
+    }
+  ]
+}
