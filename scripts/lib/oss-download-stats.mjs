@@ -2,6 +2,8 @@
 // - 强制 0600 权限 32 字节密钥，以 HMAC-SHA256(secret, "global\0" + normalizedIp) 计算持久去重标识；
 // - SQLite 表 global_sources(id PRIMARY KEY, first_seen TEXT) 绝不落盘明文 IP，且不随单版 seal(tag) 删除；
 // - 仅统计 HTTP 200/206 GET 正式包路径，解析日志时间窗并原子静态回写 index.html（未接入如实显示「暂未接入」）。
+// 仅网页下载统计（Spec 2026-12-13 §4）：只认 dl. 主机；人数/次数/今日新增；30 分钟会话合并；
+// processed_logs 按日志对象幂等；按 <!-- STATS:BEGIN/END --> 成对标记替换；预算 50/80/100%（100% 切回主域名）。
 import { createHmac, randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -20,11 +22,19 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { createGunzip } from 'node:zlib';
 
-const ALLOWED_LOG_HOST = 'nomoto.socialmore.net';
+export const DL_HOST = 'dl.nomoto.socialmore.net';
+export const MAIN_HOST = 'nomoto.socialmore.net';
+const SESSION_GAP_MS = 30 * 60_000;
+const UTC8_MS = 8 * 3600_000;
+const GIB = 1024 ** 3;
 const RELEASE_ASSET_PATH_RE = /^\/releases\/((?:app-|desktop-)?v\d+\.\d+\.\d+)\/([^/?#]+\.(?:apk|dmg|tar\.gz|tgz|zip))$/;
-const CLF_LINE_RE = /^\s*(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"([A-Z]+)\s+(\S+)(?:\s+HTTP\/[0-9.]+)?"\s+(\d{3})\b/;
+// CLF 前缀 + 可选字节数 + 可选阿里云 OSS 访问日志尾段（RequestTime "Referer" "User-Agent" "HostName" …）
+const CLF_LINE_RE = /^\s*(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"([A-Z]+)\s+(\S+)(?:\s+HTTP\/[0-9.]+)?"\s+(\d{3})\b(?:\s+(\d+|-)(?:\s+(?:\d+|-)\s+"(?:[^"\\]|\\.)*"\s+"(?:[^"\\]|\\.)*"\s+"([^"]*)")?)?/;
 const CLF_TIME_RE = /^(\d{1,2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}):(\d{2}):(\d{2})\s*([+-]\d{4}|Z)$/;
-const STATS_BAR_RE = /<div\b[^>]*\bclass=["'][^"']*\bstats-bar\b[^"']*["'][^>]*>[\s\S]*?<\/div>/i;
+const STATS_BEGIN = '<!-- STATS:BEGIN -->';
+const STATS_END = '<!-- STATS:END -->';
+const DL_HREF = `href="https://${DL_HOST}/`;
+const MAIN_HREF = `href="https://${MAIN_HOST}/`;
 
 const MONTHS = Object.freeze({
   jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
@@ -193,10 +203,12 @@ function parseLogTimestamp(rawTime) {
   return null;
 }
 
-export function parseAccessLogLine(line) {
+// allowHostless：日志行既无 HostName 字段也非完整 URL 时是否接纳（仅当 dl. 使用独立日志前缀/桶时可开）。
+// 有主机信息时一律只认 dl.，主域名（经 Cloudflare 缓存）与 bucket 默认域名都不进统计。
+export function parseAccessLogLine(line, { allowHostless = true } = {}) {
   const match = CLF_LINE_RE.exec(String(line ?? ''));
   if (!match) return null;
-  const [, rawIp, rawTime, method, rawTarget, rawStatus] = match;
+  const [, rawIp, rawTime, method, rawTarget, rawStatus, rawBytes, rawHost] = match;
   if (method !== 'GET') return null;
   const status = Number(rawStatus);
   if (status !== 200 && status !== 206) return null;
@@ -205,22 +217,27 @@ export function parseAccessLogLine(line) {
   const timestamp = parseLogTimestamp(rawTime);
   if (!timestamp) return null;
 
+  let host = rawHost && rawHost !== '-' ? rawHost.trim().toLowerCase().replace(/:\d+$/, '') : null;
   let pathname = null;
   if (rawTarget.startsWith('/') && !rawTarget.startsWith('//')) {
     pathname = rawTarget.split(/[?#]/)[0];
   } else if (/^https?:\/\//i.test(rawTarget)) {
     try {
       const parsedUrl = new URL(rawTarget);
-      if (parsedUrl.hostname.toLowerCase() !== ALLOWED_LOG_HOST) return null;
+      const urlHost = parsedUrl.hostname.toLowerCase();
+      if (host && host !== urlHost) return null;
+      host = urlHost;
       pathname = parsedUrl.pathname;
     } catch {
       return null;
     }
   }
+  if (host ? host !== DL_HOST : !allowHostless) return null;
   if (!pathname || pathname.includes('..') || /%2e/i.test(pathname)) return null;
 
   const assetMatch = RELEASE_ASSET_PATH_RE.exec(pathname);
   if (!assetMatch) return null;
+  const bytes = Number(rawBytes);
   return {
     ip,
     timestamp,
@@ -229,7 +246,31 @@ export function parseAccessLogLine(line) {
     tag: assetMatch[1],
     asset: assetMatch[2],
     status,
+    host,
+    bytes: Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0,
   };
+}
+
+function utc8Iso(iso) {
+  return new Date(Date.parse(iso) + UTC8_MS).toISOString();
+}
+
+function shiftIso(iso, ms) {
+  return new Date(Date.parse(iso) + ms).toISOString();
+}
+
+// 预算：estimatedCost = monthBytes / 1GiB * 单价；≥50%/≥80% 告警，≥100% 耗尽（页面下载链接切回主域名）。
+export function evaluateDownloadBudget({ monthBytes = 0, budgetCny, unitPricePerGb } = {}) {
+  const budget = Number(budgetCny);
+  const price = Number(unitPricePerGb);
+  if (!(budget > 0) || !(price >= 0) || !Number.isFinite(price)) {
+    throw new Error('预算配置无效：月预算（元）必须 > 0，流量单价（元/GB）必须 >= 0');
+  }
+  const bytes = Math.max(0, Number(monthBytes) || 0);
+  const estimatedCost = (bytes / GIB) * price;
+  const ratio = estimatedCost / budget;
+  const level = ratio >= 1 ? 'exhausted' : ratio >= 0.8 ? '80' : ratio >= 0.5 ? '50' : 'ok';
+  return { monthBytes: bytes, estimatedCost, budgetCny: budget, ratio, level, exhausted: level === 'exhausted' };
 }
 
 export function openDownloadStatsDb({ dbPath, secretPath, createSecretIfMissing = false } = {}) {
@@ -261,6 +302,30 @@ export function openDownloadStatsDb({ dbPath, secretPath, createSecretIfMissing 
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS download_sessions (
+      id INTEGER PRIMARY KEY,
+      ip_hash TEXT NOT NULL,
+      asset_key TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      last_at TEXT NOT NULL,
+      requests INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX IF NOT EXISTS download_sessions_lookup ON download_sessions (ip_hash, asset_key, last_at);
+    CREATE TABLE IF NOT EXISTS daily_ips (
+      day TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      PRIMARY KEY (day, ip_hash)
+    );
+    CREATE TABLE IF NOT EXISTS processed_logs (
+      object_key TEXT PRIMARY KEY,
+      etag TEXT,
+      processed_at TEXT NOT NULL,
+      lines INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS monthly_bytes (
+      month TEXT PRIMARY KEY,
+      bytes INTEGER NOT NULL
+    );
   `);
 
   const upsertGlobalStmt = db.prepare(`
@@ -275,6 +340,29 @@ export function openDownloadStatsDb({ dbPath, secretPath, createSecretIfMissing 
     ON CONFLICT(tag, source_id) DO UPDATE SET
       first_seen = CASE WHEN excluded.first_seen < release_sources.first_seen THEN excluded.first_seen ELSE release_sources.first_seen END
   `);
+  const existsGlobalStmt = db.prepare('SELECT 1 FROM global_sources WHERE id = ?');
+  const insertDailyStmt = db.prepare('INSERT OR IGNORE INTO daily_ips (day, ip_hash) VALUES (?, ?)');
+  // 同一 (ip_hash, asset_key) 前后 30 分钟内的请求并入同一会话（200 与 206 同等参与）
+  const findSessionStmt = db.prepare(`
+    SELECT id FROM download_sessions
+    WHERE ip_hash = ? AND asset_key = ? AND last_at >= ? AND started_at <= ?
+    ORDER BY last_at DESC LIMIT 1
+  `);
+  const extendSessionStmt = db.prepare(`
+    UPDATE download_sessions
+    SET started_at = min(started_at, ?), last_at = max(last_at, ?), requests = requests + 1
+    WHERE id = ?
+  `);
+  const insertSessionStmt = db.prepare('INSERT INTO download_sessions (ip_hash, asset_key, started_at, last_at) VALUES (?, ?, ?, ?)');
+  const addMonthBytesStmt = db.prepare(`
+    INSERT INTO monthly_bytes (month, bytes) VALUES (?, ?)
+    ON CONFLICT(month) DO UPDATE SET bytes = monthly_bytes.bytes + excluded.bytes
+  `);
+  const getProcessedStmt = db.prepare('SELECT etag FROM processed_logs WHERE object_key = ?');
+  const upsertProcessedStmt = db.prepare(`
+    INSERT INTO processed_logs (object_key, etag, processed_at, lines) VALUES (?, ?, ?, ?)
+    ON CONFLICT(object_key) DO UPDATE SET etag = excluded.etag, processed_at = excluded.processed_at, lines = excluded.lines
+  `);
   const isSealedStmt = db.prepare('SELECT 1 FROM sealed_releases WHERE tag = ?');
   const countReleaseStmt = db.prepare('SELECT COUNT(*) AS cnt FROM release_sources WHERE tag = ?');
   const sealInsertStmt = db.prepare('INSERT OR IGNORE INTO sealed_releases (tag, unique_ips, sealed_at) VALUES (?, ?, ?)');
@@ -282,6 +370,9 @@ export function openDownloadStatsDb({ dbPath, secretPath, createSecretIfMissing 
   const getMetaAllStmt = db.prepare('SELECT key, value FROM stats_meta');
   const setMetaStmt = db.prepare('INSERT INTO stats_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
   const countGlobalStmt = db.prepare('SELECT COUNT(*) AS cnt FROM global_sources');
+  const countSessionsStmt = db.prepare('SELECT COUNT(*) AS cnt FROM download_sessions');
+  const countDailyStmt = db.prepare('SELECT COUNT(*) AS cnt FROM daily_ips WHERE day = ?');
+  const getMonthBytesStmt = db.prepare('SELECT bytes FROM monthly_bytes WHERE month = ?');
 
   function readMetaMap() {
     const map = new Map();
@@ -291,8 +382,75 @@ export function openDownloadStatsDb({ dbPath, secretPath, createSecretIfMissing 
     return map;
   }
 
+  function isProcessed(objectKey, etag = null) {
+    if (!objectKey) return false;
+    const row = getProcessedStmt.get(String(objectKey));
+    return Boolean(row) && (row.etag ?? null) === (etag ?? null);
+  }
+
+  // 整个日志对象在一个事务内写入并同时登记 processed_logs：要么全进要么全不进，重复读取不重复计数。
+  async function ingestLines(lines, { now, objectKey = null, etag = null, allowHostless = true } = {}) {
+    if (isProcessed(objectKey, etag)) return { skipped: true, lines: 0, accepted: 0, unparsable: 0 };
+    const meta = readMetaMap();
+    let minTs = meta.get('coverage_start') || null;
+    let maxTs = meta.get('coverage_end') || null;
+    const sealedCache = new Map();
+    const checkSealed = tag => {
+      if (!sealedCache.has(tag)) sealedCache.set(tag, Boolean(isSealedStmt.get(tag)));
+      return sealedCache.get(tag);
+    };
+
+    let total = 0;
+    let accepted = 0;
+    let unparsable = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for await (const line of lines) {
+        if (!String(line).trim()) continue;
+        total += 1;
+        if (!CLF_LINE_RE.test(line)) { unparsable += 1; continue; }
+        const rec = parseAccessLogLine(line, { allowHostless });
+        if (!rec) continue;
+        accepted += 1;
+        // 仅向 SQLite 传入 HMAC-SHA256 摘要，明文 rec.ip 绝不进入任何 SQL 语句或磁盘页
+        const globalId = computeGlobalIpId(secret, rec.ip);
+        // shortcut: 「今日新增」按首次入库的日志时间归日，跨对象乱序到达时可能记到较晚一天；日志按小时投递，偏差可忽略
+        if (!existsGlobalStmt.get(globalId)) insertDailyStmt.run(utc8Iso(rec.timestamp).slice(0, 10), globalId);
+        upsertGlobalStmt.run(globalId, rec.timestamp);
+        if (!checkSealed(rec.tag)) {
+          upsertReleaseStmt.run(rec.tag, globalId, rec.timestamp);
+        }
+        const assetKey = `${rec.tag}/${rec.asset}`;
+        const session = findSessionStmt.get(globalId, assetKey, shiftIso(rec.timestamp, -SESSION_GAP_MS), shiftIso(rec.timestamp, SESSION_GAP_MS));
+        if (session) extendSessionStmt.run(rec.timestamp, rec.timestamp, session.id);
+        else insertSessionStmt.run(globalId, assetKey, rec.timestamp, rec.timestamp);
+        if (rec.bytes > 0) addMonthBytesStmt.run(utc8Iso(rec.timestamp).slice(0, 7), rec.bytes);
+        if (!minTs || rec.timestamp < minTs) minTs = rec.timestamp;
+        if (!maxTs || rec.timestamp > maxTs) maxTs = rec.timestamp;
+      }
+      // 整份对象没有一行符合访问日志格式：格式变了，拒绝登记为已处理，留给下次修复后重放
+      if (total > 0 && unparsable === total) {
+        throw new Error(`访问日志无法解析（${total} 行均不符合 CLF/阿里云 OSS 日志格式）${objectKey ? `：${objectKey}` : ''}`);
+      }
+      const stamp = resolveStamp(now);
+      if (objectKey) upsertProcessedStmt.run(String(objectKey), etag ?? null, stamp, total);
+      setMetaStmt.run('connected', '1');
+      setMetaStmt.run('updated_at', stamp);
+      setMetaStmt.run('last_ingest_at', stamp);
+      if (minTs) setMetaStmt.run('coverage_start', minTs);
+      if (maxTs) setMetaStmt.run('coverage_end', maxTs);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore rollback error */ }
+      throw error;
+    }
+    return { skipped: false, lines: total, accepted, unparsable };
+  }
+
   return {
-    async ingestLogFile(logPath, { now } = {}) {
+    isProcessed,
+
+    async ingestLogFile(logPath, options = {}) {
       const absLog = resolve(logPath);
       if (!existsSync(absLog)) throw new Error(`访问日志文件不存在：${absLog}`);
       const rawStream = createReadStream(absLog);
@@ -303,51 +461,16 @@ export function openDownloadStatsDb({ dbPath, secretPath, createSecretIfMissing 
         input = rawStream.pipe(gunzip);
       }
       const rl = createInterface({ input, crlfDelay: Infinity });
-
-      const meta = readMetaMap();
-      let minTs = meta.get('coverage_start') || null;
-      let maxTs = meta.get('coverage_end') || null;
-      const sealedCache = new Map();
-
-      const checkSealed = tag => {
-        if (!sealedCache.has(tag)) sealedCache.set(tag, Boolean(isSealedStmt.get(tag)));
-        return sealedCache.get(tag);
-      };
-
-      let batchCount = 0;
-      db.exec('BEGIN IMMEDIATE');
       try {
-        for await (const line of rl) {
-          const rec = parseAccessLogLine(line);
-          if (!rec) continue;
-          // 仅向 SQLite 传入 HMAC-SHA256 摘要，明文 rec.ip 绝不进入任何 SQL 语句或磁盘页
-          const globalId = computeGlobalIpId(secret, rec.ip);
-          upsertGlobalStmt.run(globalId, rec.timestamp);
-          if (!checkSealed(rec.tag)) {
-            upsertReleaseStmt.run(rec.tag, globalId, rec.timestamp);
-          }
-          if (!minTs || rec.timestamp < minTs) minTs = rec.timestamp;
-          if (!maxTs || rec.timestamp > maxTs) maxTs = rec.timestamp;
-          batchCount += 1;
-          if (batchCount >= 2000) {
-            db.exec('COMMIT');
-            db.exec('BEGIN IMMEDIATE');
-            batchCount = 0;
-          }
-        }
-        setMetaStmt.run('connected', '1');
-        setMetaStmt.run('updated_at', resolveStamp(now));
-        if (minTs) setMetaStmt.run('coverage_start', minTs);
-        if (maxTs) setMetaStmt.run('coverage_end', maxTs);
-        db.exec('COMMIT');
-      } catch (error) {
-        try { db.exec('ROLLBACK'); } catch { /* ignore rollback error */ }
-        throw error;
+        return await ingestLines(rl, options);
       } finally {
         rl.close();
         rawStream.destroy();
       }
-      return this.getSummary();
+    },
+
+    ingestLogText(text, options = {}) {
+      return ingestLines(String(text ?? '').split(/\r?\n/), options);
     },
 
     seal(tag, { now } = {}) {
@@ -382,6 +505,30 @@ export function openDownloadStatsDb({ dbPath, secretPath, createSecretIfMissing 
       };
     },
 
+    // 网页下载统计口径：人数 = 全站去重 IP；次数 = 30 分钟会话数；今日新增 = 北京时间今天首次出现的 IP。
+    getWebSummary({ now, budgetCny, unitPricePerGb } = {}) {
+      const meta = readMetaMap();
+      const nowUtc8 = utc8Iso(resolveStamp(now));
+      const monthBytes = Number(getMonthBytesStmt.get(nowUtc8.slice(0, 7))?.bytes || 0);
+      return {
+        web: true,
+        people: Number(countGlobalStmt.get()?.cnt || 0),
+        downloads: Number(countSessionsStmt.get()?.cnt || 0),
+        today: Number(countDailyStmt.get(nowUtc8.slice(0, 10))?.cnt || 0),
+        updatedAt: meta.get('last_ingest_at') || null,
+        month: nowUtc8.slice(0, 7),
+        budget: evaluateDownloadBudget({ monthBytes, budgetCny, unitPricePerGb }),
+      };
+    },
+
+    getMeta(key) {
+      return readMetaMap().get(String(key)) ?? null;
+    },
+
+    setMeta(key, value) {
+      setMetaStmt.run(String(key), String(value));
+    },
+
     close() {
       db.close();
     },
@@ -401,7 +548,51 @@ function formatUtc8Minute(iso) {
   return `${shifted.slice(0, 10)} ${shifted.slice(11, 16)}（UTC+8）`;
 }
 
-export function renderStatsBarHtml(summary = {}) {
+function formatCount(value) {
+  const n = Number(value);
+  return (Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0).toLocaleString('en-US');
+}
+
+const WEB_STATS_TEXT = Object.freeze({
+  zh: {
+    title: `网页下载统计（仅统计 ${DL_HOST} 的正式包下载）：`,
+    people: '人',
+    downloads: '次',
+    today: '今日新增',
+    updated: iso => (iso ? formatUtc8Minute(iso) : '尚无成功统计'),
+    asOf: '统计截至',
+    footnote: '最多约 1 小时延迟 · 按出口 IP 哈希去重，不存明文 IP；同一 IP 跨版本/跨平台只算 1 人；次数按 30 分钟会话合并；今日按北京时间零点切日；不含客户端自动更新。',
+    refresh: '刷新',
+    exhausted: '本月统计下载额度已用完，下载照常，统计暂停。',
+  },
+  en: {
+    title: `Web download statistics (release packages downloaded from ${DL_HOST} only):`,
+    people: 'people',
+    downloads: 'downloads',
+    today: 'new today',
+    updated: iso => (iso ? formatUtc8Minute(iso).replace('（UTC+8）', ' (UTC+8)') : 'no successful run yet'),
+    asOf: 'Stats as of',
+    footnote: 'up to about 1 hour delay · deduplicated by hashed egress IP, no plaintext IP stored; one IP counts as 1 person across versions/platforms; downloads merged by 30-minute session; “today” starts at midnight Beijing time; client auto-updates excluded. ',
+    refresh: 'Refresh',
+    exhausted: 'This month\'s stats download budget is used up; downloads still work, stats are paused.',
+  },
+});
+
+function renderWebStatsBarHtml(summary, lang) {
+  const t = WEB_STATS_TEXT[lang === 'en' ? 'en' : 'zh'];
+  const lines = [
+    '<div class="stats-bar" role="status">',
+    `          <strong>${t.title}</strong>`,
+    `          <span class="stats-numbers"><span><b data-stat="people">${formatCount(summary.people)}</b> ${t.people}</span><span><b data-stat="downloads">${formatCount(summary.downloads)}</b> ${t.downloads}</span><span><b data-stat="today">${formatCount(summary.today)}</b> ${t.today}</span></span>`,
+    `          <small>${t.asOf} <span data-stat="updated">${t.updated(summary.updatedAt)}</span> · ${t.footnote}<a href="#download">${t.refresh}</a></small>`,
+  ];
+  if (summary.budget?.exhausted) lines.push(`          <small data-stat="budget">${t.exhausted}</small>`);
+  lines.push('        </div>');
+  return lines.join('\n');
+}
+
+export function renderStatsBarHtml(summary = {}, { lang = 'zh' } = {}) {
+  if (summary?.web) return renderWebStatsBarHtml(summary, lang);
   if (!summary || !summary.connected) {
     return [
       '<div class="stats-bar" role="status">',
@@ -410,8 +601,7 @@ export function renderStatsBarHtml(summary = {}) {
       '        </div>',
     ].join('\n');
   }
-  const numericIps = Number(summary.uniqueIps);
-  const count = (Number.isFinite(numericIps) ? Math.max(0, Math.trunc(numericIps)) : 0).toLocaleString('en-US');
+  const count = formatCount(summary.uniqueIps);
   const range = summary.coverageStart && summary.coverageEnd
     ? `${formatUtc8Date(summary.coverageStart)} 至 ${formatUtc8Date(summary.coverageEnd)}`
     : '暂无正式包下载记录';
@@ -424,15 +614,38 @@ export function renderStatsBarHtml(summary = {}) {
   ].join('\n');
 }
 
-export function updateLandingPageStats({ htmlPath, outPath = htmlPath, summary = {} } = {}) {
+function detectPageLang(html) {
+  return /<html\b[^>]*\blang=["']en\b/i.test(html) ? 'en' : 'zh';
+}
+
+// 只替换成对标记之间的内容（内部可任意嵌套）；标记缺失、重复或顺序颠倒一律报错，绝不截断页面。
+// 预算耗尽时把页面上所有 dl. 下载链接切回主域名。
+export function renderLandingPageStats(html, summary = {}, { lang = detectPageLang(String(html)) } = {}) {
+  const page = String(html ?? '');
+  const begin = page.indexOf(STATS_BEGIN);
+  const end = page.indexOf(STATS_END);
+  if (begin === -1 || end === -1 || end < begin
+    || page.indexOf(STATS_BEGIN, begin + 1) !== -1 || page.indexOf(STATS_END, end + 1) !== -1) {
+    throw new Error('落地页统计栏成对标记缺失或不唯一：需要恰好一组 <!-- STATS:BEGIN --> … <!-- STATS:END -->');
+  }
+  let out = `${page.slice(0, begin + STATS_BEGIN.length)}\n        ${renderStatsBarHtml(summary, { lang })}\n        ${page.slice(end)}`;
+  if (summary?.web && summary.budget?.exhausted) {
+    out = out.split(DL_HREF).join(MAIN_HREF);
+  }
+  return out;
+}
+
+export function updateLandingPageStats({ htmlPath, outPath = htmlPath, summary = {}, lang } = {}) {
   if (!htmlPath) throw new Error('必须提供落地页路径 htmlPath');
   const srcAbs = resolve(htmlPath);
   const outAbs = resolve(outPath || htmlPath);
   const html = readFileSync(srcAbs, 'utf8');
-  if (!STATS_BAR_RE.test(html)) {
-    throw new Error(`未在落地页中找到 .stats-bar 统计容器：${srcAbs}`);
+  let updated;
+  try {
+    updated = renderLandingPageStats(html, summary, lang ? { lang } : undefined);
+  } catch (error) {
+    throw new Error(`${error.message}：${srcAbs}`);
   }
-  const updated = html.replace(STATS_BAR_RE, renderStatsBarHtml(summary));
   writeAtomicText(outAbs, updated, 0o644);
-  return { outPath: outAbs, connected: Boolean(summary?.connected) };
+  return { outPath: outAbs, connected: Boolean(summary?.connected || summary?.web) };
 }
