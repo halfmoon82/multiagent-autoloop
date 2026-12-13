@@ -191,7 +191,7 @@ export function refreshSessions({ force = false, throwOnError = false, timeoutMs
   const task = (async () => {
     try {
       const sessions = await api('/api/scheduling-sessions', { timeoutMs });
-      if (seq !== sessionPollSeq) return; // 已被更新一拍接管：丢弃迟到旧轮询结果，防止倒退覆盖
+      if (seq !== sessionPollSeq || manualReloadScheduled) return; // 已被更新一拍接管或正在整页重载：丢弃迟到结果，防止倒退覆盖
       applyIncomingSessions(sessions);
       if (state.snapshot) render();
       else renderSessionsStandalone();
@@ -230,7 +230,7 @@ export function refresh(options = {}) {
       const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state', reqOpts), api('/api/rules', reqOpts), api('/api/projects', reqOpts), api('/api/serial-progress', reqOpts).catch(() => null), api('/api/session-archives', reqOpts).catch(() => ({ sessions: [] })), api('/api/detours', reqOpts).catch(() => ({ detours: [] })), api('/api/project-usage', reqOpts).catch(() => null), isMacDevice ? Promise.resolve({ cards: [] }) : api('/api/delegated-cards', reqOpts).catch(() => ({ cards: [] })), api('/api/source-audits', reqOpts).catch(() => null)]);
       if (sessionsThrow) await sessionsTask;
       else await sessionsTask.catch(() => {});
-      if (seq !== fullRefreshSeq) return;
+      if (seq !== fullRefreshSeq || manualReloadScheduled) return;
       if (sourceAuditData) state.sourceAudits = { active: sourceAuditData.active || [], pendingCards: sourceAuditData.pendingCards || [], history: sourceAuditData.history || [] };
       state.delegatedCards = [...(delegatedData?.cards || []), ...(delegatedData?.failed || [])];
       // 加载失败保留最后成功数据，不把未知当完成（设计基线状态契约）
@@ -265,7 +265,7 @@ export function refresh(options = {}) {
       }
       render(); if (!skipDag) void refreshDagTracked();
     } catch (error) {
-      if (seq === fullRefreshSeq) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
+      if (seq === fullRefreshSeq && !manualReloadScheduled) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
       if (throwOnError) throw error;
     } finally {
       fullRefreshGate.end(token);

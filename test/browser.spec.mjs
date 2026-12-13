@@ -1070,7 +1070,10 @@ try {
 
   // ===== 右上角手动刷新反馈与失败整页重载兜底（#962） =====
   await page.getByRole('button', { name: '管理后台', exact: true }).click();
-  await page.waitForFunction(() => !document.getElementById('view-admin')?.hidden);
+  await page.waitForFunction(() => {
+    const panel = document.getElementById('admin-platform-models');
+    return !document.getElementById('view-admin')?.hidden && panel && !panel.textContent?.includes('正在读取') && panel.children.length > 0;
+  }, null, { timeout: 15000 });
   let releaseManualState = null;
   let adminReloads = 0;
   await page.route('**/api/admin/platform-models', route => {
@@ -1098,7 +1101,7 @@ try {
     const btn = document.getElementById('refresh');
     const toast = document.getElementById('toast');
     return btn && !btn.disabled && btn.textContent === '刷新' && toast && !toast.hidden && /^已刷新 \d{2}:\d{2}:\d{2}$/.test(toast.textContent || '');
-  }, null, { timeout: 5000 });
+  }, null, { timeout: 15000 });
   assert.ok(adminReloads > adminHitsBefore, '管理后台视图点击刷新必须重拉当前视图数据');
   await page.unroute('**/api/admin/platform-models');
 

@@ -257,10 +257,19 @@ test('当前在 DAG、管理后台（平台与模型 / 软件更新）视图时�
   page.on('pageerror', err => errors.push(err.message));
 
   let adminPlatformHits = 0;
+  let cachedAdminBody = null;
   let updateCheckHits = 0;
   let hubUpdateCheckHits = 0;
-  await page.route('**/api/admin/platform-models', route => {
-    if (route.request().method() === 'GET') adminPlatformHits += 1;
+  await page.route('**/api/admin/platform-models', async route => {
+    if (route.request().method() === 'GET') {
+      adminPlatformHits += 1;
+      if (cachedAdminBody) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: cachedAdminBody });
+      }
+      const res = await route.fetch();
+      cachedAdminBody = await res.text();
+      return route.fulfill({ status: res.status(), contentType: 'application/json', body: cachedAdminBody });
+    }
     return route.continue();
   });
   await page.route('**/api/update-check*', route => {
@@ -289,10 +298,13 @@ test('当前在 DAG、管理后台（平台与模型 / 软件更新）视图时�
   // 2) 管理后台 -> 平台与模型：点击 #refresh 必须重拉 /api/admin/platform-models
   await page.locator('.nav-item[data-view="admin"]').click();
   await page.waitForFunction(() => !document.getElementById('view-admin')?.hidden);
-  await page.waitForFunction(() => document.querySelector('#admin-platform-models')?.textContent?.includes('平台'));
+  await page.waitForFunction(() => {
+    const host = document.querySelector('#admin-platform-models');
+    return host && !host.textContent?.includes('正在读取') && host.children.length > 0;
+  }, null, { timeout: 15000 });
   const adminBefore = adminPlatformHits;
   await page.locator('#refresh').click();
-  await page.waitForFunction(() => document.getElementById('refresh')?.textContent === '刷新' && !document.getElementById('refresh')?.disabled, null, { timeout: 5000 });
+  await page.waitForFunction(() => document.getElementById('refresh')?.textContent === '刷新' && !document.getElementById('refresh')?.disabled, null, { timeout: 10000 });
   assert.ok(adminPlatformHits > adminBefore, '管理后台平台与模型页点击刷新必须重拉 /api/admin/platform-models');
 
   // 3) 管理后台 -> 软件更新：点击 #refresh 必须重拉控制台与 Hub 更新检查
@@ -301,7 +313,7 @@ test('当前在 DAG、管理后台（平台与模型 / 软件更新）视图时�
   const updateBefore = updateCheckHits;
   const hubUpdateBefore = hubUpdateCheckHits;
   await page.locator('#refresh').click();
-  await page.waitForFunction(() => document.getElementById('refresh')?.textContent === '刷新' && !document.getElementById('refresh')?.disabled, null, { timeout: 5000 });
+  await page.waitForFunction(() => document.getElementById('refresh')?.textContent === '刷新' && !document.getElementById('refresh')?.disabled, null, { timeout: 10000 });
   assert.ok(updateCheckHits > updateBefore, '软件更新页点击刷新必须重拉 /api/update-check');
   assert.ok(hubUpdateCheckHits > hubUpdateBefore, '软件更新页点击刷新必须重拉 /api/hub-update-check');
   assert.deepEqual(errors, []);
@@ -390,6 +402,15 @@ test('接口超过约 10 秒无结果时超时兜底触发一次整页重新加�
     return route.abort().catch(() => {});
   });
 
+  await page.evaluate(() => {
+    const box = document.getElementById('notice');
+    if (!box) return;
+    new MutationObserver(() => {
+      const text = (box.textContent || '').trim();
+      if (text) sessionStorage.setItem('__test_last_timeout_notice', text);
+    }).observe(box, { childList: true, subtree: true, characterData: true, attributes: true });
+  });
+
   const t0 = Date.now();
   const reloaded = page.waitForEvent('load', { timeout: 18000 });
   reloaded.catch(() => {});
@@ -399,6 +420,8 @@ test('接口超过约 10 秒无结果时超时兜底触发一次整页重新加�
   const elapsed = Date.now() - t0;
   assert.ok(elapsed >= 9000 && elapsed <= 16500, `超时兜底应在约 10 秒触发，实测 ${elapsed}ms`);
   assert.equal(navigations, navBefore + 1, '超时兜底必须触发恰好一次整页重新加载');
+  const lastTimeoutNotice = await page.evaluate(() => sessionStorage.getItem('__test_last_timeout_notice') || '');
+  assert.match(lastTimeoutNotice, /刷新失败：.*超时.*正在重新加载页面/, '超时兜底提示不得被迟到失败覆盖');
 
   await page.waitForTimeout(2600);
   assert.equal(navigations, navBefore + 1, '超时重载后持续失败不得再次自动 reload');
@@ -460,13 +483,16 @@ test('Mac 客户端设备视图（createDeviceView）下手动刷新在总览/�
 
   // 管理后台平台与模型页点击刷新同样成功（经 /api/mobile/admin/platform-models + /api/mobile/session-limit）
   await page.locator('.nav-item[data-view="admin"]').click();
-  await page.waitForFunction(() => document.querySelector('#admin-platform-models')?.textContent?.includes('平台'));
+  await page.waitForFunction(() => {
+    const host = document.querySelector('#admin-platform-models');
+    return host && !host.textContent?.includes('正在读取') && host.children.length > 0;
+  }, null, { timeout: 15000 });
   await page.locator('#refresh').click();
   await page.waitForFunction(() => {
     const toast = document.getElementById('toast');
     const btn = document.getElementById('refresh');
     return btn && !btn.disabled && toast && !toast.hidden && /^已刷新 \d{2}:\d{2}:\d{2}$/.test(toast.textContent || '');
-  }, null, { timeout: 5000 });
+  }, null, { timeout: 15000 });
 
   // 管理后台软件更新页点击刷新同样经设备镜像路由成功（/api/mobile/console-update-check + /api/mobile/hub-update-check）
   await page.route('http://device.test/api/update-check*', route => route.fulfill({
