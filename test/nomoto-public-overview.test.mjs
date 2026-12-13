@@ -40,7 +40,7 @@ test('公开落地页 JSON-LD、十段式 GEO/SEO 骨架、OSS 同源下载直�
   assert.ok(software, '缺少 SoftwareApplication JSON-LD');
   assert.equal(software.name, 'NoMoTo');
   assert.equal(software.url, 'https://nomoto.socialmore.net/');
-  assert.equal(software.codeRepository, 'https://github.com/halfmoon82/nomoto');
+  assert.equal(software.codeRepository, 'https://github.com/halfmoon82/multiagent-autoloop');
   assert.ok(faq && Array.isArray(faq.mainEntity), '缺少 FAQPage JSON-LD');
   assert.equal(faq.mainEntity.length, 8, 'JSON-LD FAQPage 必须包含完整 8 问');
   for (const q of faq.mainEntity) {
@@ -59,9 +59,13 @@ test('公开落地页 JSON-LD、十段式 GEO/SEO 骨架、OSS 同源下载直�
   assert.match(html, /href="releases\/app-v2\.0\.0\/nomoto-2026-12-09-v2\.0\.0\.apk"/);
   assert.match(html, /href="releases\/app-v2\.0\.0\/nomoto-2026-12-09-v2\.0\.0\.apk\.sha256"/);
   assert.match(html, /releases\/desktop-v/);
-  assert.match(html, /https:\/\/github\.com\/halfmoon82\/nomoto/);
+  assert.match(html, /https:\/\/github\.com\/halfmoon82\/multiagent-autoloop/);
   assert.match(html, /★\s*在 GitHub 打星/);
-  assert.match(html, /OSS 独立下载统计[\s\S]*暂未接入/);
+  assert.match(html, /OSS 独立下载统计暂未启用/);
+  assert.match(html, /https:\/\/nomoto\.socialmore\.net\//);
+  assert.match(html, /releases\/v2\.1\.0\/playbook\.md/);
+  assert.match(html, /releases\/v2\.1\.0\/nomoto-install-docs-2\.1\.0\.zip/);
+  assert.match(html, /releases\/v2\.1\.0\/manifest\.json/);
 
   // 4) 严格脱敏扫描：0 凭据/本机路径、0 内部截图（仅允许 1 个官方品牌标志图标）、0 私有目录或演讲备忘残留
   assert.deepEqual(scanSensitiveText(html, 'index.html'), []);
@@ -132,8 +136,8 @@ test('禁 JS 与三视口（1440x900 / 768x1024 / 390x844）渲染：无横向�
     assert.equal(metrics.sectionCount, 10);
     assert.equal(metrics.faqCount, 8);
     assert.equal(metrics.hasTableRegion, true);
-    assert.match(metrics.statsText, /暂未接入/);
-    assert.equal(metrics.starHref, 'https://github.com/halfmoon82/nomoto');
+    assert.match(metrics.statsText, /暂未启用/);
+    assert.equal(metrics.starHref, 'https://github.com/halfmoon82/multiagent-autoloop');
 
     await page.goto(pathToFileURL(activeCopy).href);
     const activeStats = await page.evaluate(() => document.querySelector('.stats-bar')?.textContent || '');

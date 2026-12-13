@@ -31,7 +31,7 @@
         "softwareVersion": "2.1.0",
         "url": "https://nomoto.socialmore.net/",
         "downloadUrl": "https://nomoto.socialmore.net/#download",
-        "codeRepository": "https://github.com/halfmoon82/nomoto",
+        "codeRepository": "https://github.com/halfmoon82/multiagent-autoloop",
         "isBasedOn": "https://github.com/KKKKhazix/agent-autoloop",
         "description": "NoMoTo 是运行在开发者本机的多 AI 编程 Agent 调度控制面与随身决策终端，站在开源 Agent Autoloop 中台之上，统一调度 Codex、Claude Code、Antigravity、WorkBuddy 等执行者完成隔离 worktree 并行 DAG 开发、后台工程自愈、占座独立审阅与最小门禁人工拍板。",
         "offers": {
@@ -403,6 +403,7 @@
         <span class="eyebrow">Open-Source Local AI Agent Control Plane · 基于 Agent Autoloop</span>
         <h1 id="product-name">NoMoTo</h1>
         <p class="lead">本地运行的 AI Agent 调度控制台与随身决策终端——让 Agent 替人守夜推进，而不是人守在电脑前伺候 Agent。</p>
+        <p class="summary-def" style="margin-top:.7rem"><strong>官方下载站：</strong><a href="https://nomoto.socialmore.net/">https://nomoto.socialmore.net/</a>——最新正式版安装包、SHA-256 校验值与安装手册均在此，GitHub Releases 为备用源。</p>
         <p class="summary-def">
           <strong>NoMoTo</strong>（<em>no more laptop / no more tool</em>）是面向重度使用多款 AI 编程工具的开发者与技术负责人的<strong>本地多 Agent 研发控制面</strong>。它站在开源事件中台 <a href="https://github.com/KKKKhazix/agent-autoloop" rel="noopener">Agent Autoloop</a> 之上，把 Codex、Claude Code、Antigravity、WorkBuddy 等异构执行者按<strong>有向无环图（DAG）</strong>组织到各自隔离的 <code>git worktree</code> 中并行开发、后台无模型自愈、占座独立审阅并自动收口；你可以通过网页、macOS 菜单栏客户端或 Android App 随时查看进度，只在真正涉及产品方向、隐私、财务与对外授权的时刻点卡拍板。
         </p>
@@ -411,7 +412,7 @@
         </div>
         <div class="links">
           <a class="primary" href="#download">下载正式版本（v2.1.0）</a>
-          <a class="star-btn" href="https://github.com/halfmoon82/nomoto" rel="noopener">★ 在 GitHub 打星</a>
+          <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ 在 GitHub 打星</a>
           <a class="ghost-btn" href="#quickstart">3 分钟 Agent 自助安装</a>
         </div>
         <dl class="key-facts" aria-label="NoMoTo 核心工程事实">
@@ -676,7 +677,7 @@
       <div class="wrap">
         <h2 id="quickstart-title">三分钟快速上手：让本机 AI 编程助手照着手册帮你装好</h2>
         <p class="sec-intro">确保本机已安装 <strong>Node.js 24+</strong>、<strong>Git</strong> 与至少一款已登录的 AI 编程 CLI（如 Codex 或 Claude Code）。克隆仓库后，直接用你顺手的本地 AI 编程工具打开目录，发送下面这句话即可按步骤完成环境自检、上游中台核对与本机服务引导：</p>
-        <pre class="cmd">git clone https://github.com/halfmoon82/nomoto.git nomoto
+        <pre class="cmd">git clone https://github.com/halfmoon82/multiagent-autoloop.git nomoto
 cd nomoto
 # 打开本机任意 AI 编程工具，直接对它说：
 请阅读 docs/install/playbook.md，先检查我本机的环境与端口，按手册步骤帮我完成本机安装与最小自检；涉及真实配置写入或服务启动前先向我确认。</pre>
@@ -729,19 +730,25 @@ cd nomoto
       <div class="wrap">
         <h2 id="download-title">正式版本下载、SHA-256 校验与独立下载统计</h2>
         <div class="stats-bar" role="status">
-          <strong>OSS 独立下载统计（按出口 IP 全站跨版本/跨平台去重）：</strong>暂未接入（正式域名与 OSS/CDN 下载日志管线启用后，在此如实展示累计独立下载 IP 数、统计覆盖起始日期与最近更新时间）。
-          <small>统计口径：仅统计成功下载正式发行包（控制台归档、Android APK、macOS DMG）的独立出口 IP，排除 HTML 访问、校验文件、探测与失败请求；同一出口 IP 跨版本、跨平台或断点重试全站只计 1 次（共享网络出口合并计数）。当前不采集任何客户端运行使用遥测。</small>
+          <strong>本站地址：<a href="https://nomoto.socialmore.net/">https://nomoto.socialmore.net/</a></strong>（国内直连下载源，v2.0.0 起的正式版与安装手册已全部上线；GitHub Releases 作为备用）。
+          <small>OSS 独立下载统计暂未启用：当前不采集 IP 与任何客户端使用遥测；启用后在此如实展示累计独立下载 IP 数与统计区间（仅统计成功下载正式发行包，排除 HTML 访问、校验文件与失败请求）。</small>
         </div>
         <p class="sec-intro" style="margin-top:.9rem">
-          正式版本以同一次批准构建产物为唯一源，同步发布至自有 OSS（<code>https://nomoto.socialmore.net/</code>，中国大陆公网 IP 设备默认高速更新源）与 GitHub Releases（仓库名统一切换后为 <code>halfmoon82/nomoto</code>）。两端提供完全同字节的安装包、SHA-256 校验文件及相对上一正式版的「新增 / 修复」说明。其中网页控制台服务端升级因涉及本机环境、依赖与安全重启核验，在管理后台保留一键<strong>「交给会话处理」</strong>受控升级入口。
+          正式版本以同一次批准构建产物为唯一源，同时发布到本站（<code>https://nomoto.socialmore.net/</code>，国内直连下载）与 GitHub Releases（<code>halfmoon82/multiagent-autoloop</code>）。两端提供完全同字节的安装包、SHA-256 校验文件及相对上一正式版的「新增 / 修复」说明。其中网页控制台服务端升级因涉及本机环境、依赖与安全重启核验，在管理后台保留一键<strong>「交给会话处理」</strong>受控升级入口。
         </p>
         <div class="pkg-list">
           <div class="pkg-card">
             <strong>控制台服务端 v2.1.0（macOS / Linux · 需 Node.js 24+ 与 Agent Autoloop 本机运行目录）</strong>
             <p>
-              <a href="releases/v2.1.0/multiagent-autoloop-2.1.0.tar.gz">OSS 直链下载（tar.gz）</a> ·
-              <a href="releases/v2.1.0/SHA256SUMS-2.1.0" aria-label="控制台 SHA-256 校验文件">OSS SHA-256 校验文件</a> ·
-              <a href="https://github.com/halfmoon82/nomoto/releases/tag/v2.1.0" aria-label="控制台 v2.1.0 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+              <a href="releases/v2.1.0/multiagent-autoloop-2.1.0.tar.gz">下载 multiagent-autoloop-2.1.0.tar.gz</a>（1.4 MB）·
+              <a href="releases/v2.1.0/SHA256SUMS-2.1.0" aria-label="控制台 SHA-256 校验文件">SHA-256 校验文件</a> ·
+              <a href="releases/v2.1.0/manifest.json">manifest.json</a>（51 KB）·
+              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.1.0" aria-label="控制台 v2.1.0 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+            </p>
+            <p><small>SHA-256：<code style="word-break:break-all">de906643436cfaedcf6e49677af7d275b0f7fbb5430e8eacf2ab832eccbcccd1</code></small></p>
+            <p>
+              <a href="releases/v2.1.0/playbook.md">安装手册 playbook.md</a>（72 KB）·
+              <a href="releases/v2.1.0/nomoto-install-docs-2.1.0.zip">整套安装文档 zip</a>（97 KB）
             </p>
             <p class="sec-intro" style="margin-top:.5rem">
               上一版本 v2.0.0：<a href="releases/v2.0.0/multiagent-autoloop-2.0.0.tar.gz">tar.gz</a> ·
@@ -751,10 +758,11 @@ cd nomoto
           <div class="pkg-card">
             <strong>Android 随身决策客户端 v2.1.0（签名 APK · 锁屏长文通知、语音发令、决策卡拍板与产物校验下载）</strong>
             <p>
-              <a href="releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk">OSS 直链下载（签名 APK）</a> ·
-              <a href="releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk.sha256" aria-label="Android APK SHA-256 校验文件">OSS SHA-256 校验文件</a> ·
-              <a href="https://github.com/halfmoon82/nomoto/releases/tag/app-v2.1.0" aria-label="Android 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+              <a href="releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk">下载 nomoto-2026-12-13-v2.1.0.apk</a>（5.1 MB）·
+              <a href="releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk.sha256" aria-label="Android APK SHA-256 校验文件">SHA-256 校验文件</a> ·
+              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/app-v2.1.0" aria-label="Android 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
             </p>
+            <p><small>SHA-256：<code style="word-break:break-all">1e231dcc92fd0fc6d9dafcef16f3c322b8a750fd83f07034e53c7335303b4237</code></small></p>
             <p class="sec-intro" style="margin-top:.5rem">
               上一版本 v2.0.0：<a href="releases/app-v2.0.0/nomoto-2026-12-09-v2.0.0.apk">签名 APK</a> ·
               <a href="releases/app-v2.0.0/nomoto-2026-12-09-v2.0.0.apk.sha256">SHA-256 校验文件</a>
@@ -763,16 +771,17 @@ cd nomoto
           <div class="pkg-card">
             <strong>macOS 桌面客户端 v2.1.0（Apple Silicon arm64 · macOS 13 及以上 · 多控制台保活标签页、钥匙串隔离与菜单栏常驻通知）</strong>
             <p>
-              <a href="releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg">OSS 直链下载（DMG）</a> ·
-              <a href="releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg.sha256" aria-label="macOS DMG SHA-256 校验文件">OSS SHA-256 校验文件</a> ·
-              <a href="https://github.com/halfmoon82/nomoto/releases/tag/desktop-v2.1.0" aria-label="Mac 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+              <a href="releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg">下载 NoMoTo-2.1.0-macOS-arm64.dmg</a>（112.7 MB）·
+              <a href="releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg.sha256" aria-label="macOS DMG SHA-256 校验文件">SHA-256 校验文件</a> ·
+              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v2.1.0" aria-label="Mac 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
             </p>
+            <p><small>SHA-256：<code style="word-break:break-all">7d9a855b49e15aff9f1d42405260a0d40db9a40d5c5b3db32d000c7111ed3336</code></small></p>
           </div>
         </div>
         <div class="links">
-          <a class="primary" href="https://github.com/halfmoon82/nomoto/releases" rel="noopener">查看全部 GitHub Releases</a>
-          <a class="star-btn" href="https://github.com/halfmoon82/nomoto" rel="noopener">★ 前往 GitHub 仓库打星</a>
-          <a class="ghost-btn" href="https://github.com/halfmoon82/nomoto/blob/main/docs/install/playbook.md" rel="noopener">阅读 Agent 安装手册（playbook.md）</a>
+          <a class="primary" href="https://github.com/halfmoon82/multiagent-autoloop/releases" rel="noopener">查看全部 GitHub Releases</a>
+          <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ 前往 GitHub 仓库打星</a>
+          <a class="ghost-btn" href="releases/v2.1.0/playbook.md">阅读 Agent 安装手册（playbook.md）</a>
         </div>
       </div>
     </section>
