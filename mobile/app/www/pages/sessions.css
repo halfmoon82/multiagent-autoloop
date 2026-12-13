@@ -421,5 +421,17 @@
 /* 已处理决策默认收起；待处理卡片仍保留可操作空间。 */
 .sessions-decision-card.chosen summary { cursor: pointer; color: var(--brand-ink); font-size: 0.78rem; font-weight: 650; }
 .sessions-decision-card.chosen:not([open]) { padding: 0.45rem 0.65rem; }
-.sessions-detail-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; width: 100%; min-height: 0; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; font-weight: 700; }
-.sessions-detail-title[aria-expanded="true"] { display: block; overflow: visible; }
+.sessions-detail-title { display: block; white-space: nowrap; overflow: hidden; width: 100%; height: 1.35em; min-height: 0; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; font-weight: 700; }
+.sessions-detail-title-text { display: inline-block; white-space: nowrap; }
+.sessions-detail-title.is-scrolling {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
+}
+.sessions-title-dialog { width: min(26rem, calc(100% - 2rem)); max-height: 80dvh; overflow: auto; padding: 1rem; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); }
+.sessions-title-dialog::backdrop { background: rgb(0 0 0 / 36%); }
+.sessions-title-dialog p { margin: 0 0 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) {
+  .sessions-detail-title { text-overflow: ellipsis; }
+  .sessions-detail-title.is-scrolling { -webkit-mask-image: none; mask-image: none; }
+  .sessions-detail-title-text { display: inline; }
+}
