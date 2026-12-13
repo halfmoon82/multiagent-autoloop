@@ -236,22 +236,26 @@
 .sessions-detail-hero { display: flex; align-items: center; gap: 0.65rem; margin-bottom: 0.55rem; }
 .sessions-plugin-track, .sessions-chat-page { display: contents; }
 .sessions-plugin-entry { flex: none; width: 2.75rem; min-height: 2.75rem; border: 0; background: transparent; color: inherit; }
-.sessions-plugin-pages[hidden], .sessions-plugin-panel[hidden], .sessions-plugin-entry[hidden], .sessions-plugin-dialog:not([open]) { display: none; }
-.sessions-plugin-pages {
-  display: flex; align-self: center; gap: 0.25rem; padding: 0.25rem; margin-bottom: 0.4rem;
+.sessions-plugin-toggle[hidden], .sessions-plugin-panel[hidden], .sessions-plugin-entry[hidden], .sessions-plugin-dialog:not([open]) { display: none; }
+.sessions-plugin-toggle {
+  display: flex; flex: none; padding: 1px;
   border: 1px solid var(--line); border-radius: 999px; touch-action: pan-y pinch-zoom;
 }
-.sessions-plugin-pages button {
-  min-height: 2.75rem; padding: 0.35rem 0.95rem; border: 0; border-radius: 999px; background: transparent; color: var(--ink);
+.sessions-plugin-toggle button {
+  position: relative; min-width: 44px; height: 24px; min-height: 0; margin: 0; padding: 0 0.5rem;
+  border: 0; border-radius: 999px; background: transparent; color: var(--secondary); font: inherit; white-space: nowrap;
 }
-.sessions-plugin-pages button[aria-pressed="true"] { background: var(--mint); color: var(--brand-ink); }
+.sessions-plugin-toggle button::after { content: ''; position: absolute; inset: 50% 0 auto; height: 44px; transform: translateY(-50%); }
+.sessions-plugin-toggle button[aria-pressed="true"] { background: var(--mint); color: var(--brand-ink); }
+.sessions-plugin-page { display: none; }
 .has-session-plugin .sessions-plugin-track { display: flex; flex: 1 1 auto; min-height: 0; transition: transform 180ms ease-out; }
 .has-session-plugin[data-plugin-page="plugin"] .sessions-plugin-track { transform: translateX(-100%); }
-.has-session-plugin .sessions-chat-page, .has-session-plugin .sessions-plugin-panel {
+.has-session-plugin .sessions-chat-page, .has-session-plugin .sessions-plugin-page {
   display: flex; flex-direction: column; flex: 0 0 100%; min-width: 0; min-height: 0;
 }
 .has-session-plugin .sessions-chat-page, .has-session-plugin .sessions-message-window { touch-action: pan-y pinch-zoom; }
-.sessions-plugin-panel { overflow: hidden; }
+.sessions-plugin-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.sessions-plugin-context { flex: none; margin-bottom: 0.55rem; }
 .sessions-plugin-panel iframe { width: 100%; flex: 1 1 auto; min-height: 0; border: 0; }
 .sessions-plugin-dialog {
   width: min(26rem, calc(100% - 2rem)); max-height: 80dvh; padding: 1rem; border: 1px solid var(--line);
@@ -273,6 +277,8 @@
 .sessions-artifacts-btn { width: auto; font-size: 0.72rem; }
 .sessions-archive-artifacts[hidden] { display: none; }
 .sessions-context-bar { padding: 0.55rem 0.7rem; border: 1px solid var(--line); border-radius: 0.75rem; background: #fff; color: var(--secondary); font-size: 0.7rem; }
+.has-session-plugin .sessions-context-bar { display: flex; align-items: center; gap: 0.5rem; padding: 0.35rem 0.4rem 0.35rem 0.7rem; }
+.has-session-plugin .sessions-context-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sessions-tools { display: flex; gap: 0.45rem; margin: 0.55rem 0; }
 .sessions-tools > * { padding: 0.35rem 0.65rem; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--secondary); font-size: 0.66rem; }
 .sessions-pending-strip {
