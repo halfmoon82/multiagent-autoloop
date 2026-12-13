@@ -134,7 +134,7 @@ export class ShellState {
   }
   canShowMain() { return this.phase === 'unlocked'; }
   setToken(token) { this.token = token ?? null; this.needsBind = !this.token; }
-  clearToken() { this.token = null; this.needsBind = true; this.device = null; }
+  clearToken() { this.token = null; this.needsBind = true; this.device = null; this.unreachable = false; }
 
   beginUnlock() { this.phase = 'unlocking'; this.lockError = null; }
   unlockSuccess(device = null) { this.phase = 'unlocked'; this.lockError = null; if (device) this.device = device; }
@@ -242,6 +242,10 @@ export function fetchWithTimeout(fetchImpl, timeoutMs = REQUEST_TIMEOUT_MS) {
   return (input, init = {}) => {
     if (!(timeoutMs > 0) || typeof AbortController !== 'function') return doFetch(input, init);
     const controller = new AbortController();
+    if (init.signal) {
+      if (init.signal.aborted) controller.abort();
+      else init.signal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
     let timer;
     // 竞速而非只靠 abort：挂起的 WebView/假桥可能不响应 signal，超时必须保证 Promise 一定落定。
     const timedOut = new Promise((_, reject) => {
@@ -415,7 +419,7 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
   const origin = normalizeBaseUrl(base);
   const doFetch = fetchWithTimeout(fetchImpl, timeoutMs);
   const doFileFetch = fetchWithTimeout(fetchImpl, fileTimeoutMs);
-  const request = async (url, { method = 'GET', body, token, file = false } = {}) => {
+  const request = async (url, { method = 'GET', body, token, file = false, signal } = {}) => {
     // x-console-request 与服务端写路由校验同源：原生桥/DownloadManager 与 iframe 带不了自定义头，
     // 但 App 内所有 JSON 请求都走这里，统一打上控制台请求标记（否则新读路由一律 403 缺标记）。
     const headers = { accept: 'application/json', 'x-console-request': '1' };
@@ -424,14 +428,15 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
     let response;
     const t0 = Date.now();
     try {
-      const send = () => (file ? doFileFetch : doFetch)(url, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      const send = () => (file ? doFileFetch : doFetch)(url, { method, headers, ...(signal ? { signal } : {}), ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
       response = await send();
       for (let attempt = 1; method === 'GET' && !file && attempt <= GATEWAY_RETRY_MAX && await isGatewayError(response); attempt += 1) {
         await new Promise(resolve => setTimeout(resolve, gatewayRetryDelayMs * attempt));
         response = await send();
       }
     }
-    catch {
+    catch (error) {
+      if (signal?.aborted) throw Object.assign(new Error('request aborted'), { name: 'AbortError' });
       timeline?.mark('request', { addr: redactAddress(url), ms: Date.now() - t0, ok: false });
       if (typeof onTransportError === 'function') { try { onTransportError(); } catch { /* 观察者异常不影响请求结果 */ } }
       throw new MobileShellError('NETWORK', '无法连接控制台，请检查网络或地址');
@@ -482,7 +487,7 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
       state.setToken(result.deviceToken);
       return result;
     },
-    async session() {
+    async session({ signal } = {}) {
       const token = await tokenStore.get();
       if (!token) {
         const error = new MobileShellError('DEVICE_NOT_BOUND', '尚未绑定设备，请先扫码绑定');
@@ -490,10 +495,12 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
         throw error;
       }
       try {
-        const result = await request(mobileSessionUrl(origin), { token });
+        const result = await request(mobileSessionUrl(origin), { token, signal });
+        if (signal?.aborted) throw Object.assign(new Error('request aborted'), { name: 'AbortError' });
         state.connectSuccess(result.device || null);
         return result;
       } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error;
         state.connectFailure(error.message, error.status ?? null);
         if (error.status === 401) await tokenStore.clear();
         throw error;
@@ -810,13 +817,19 @@ export function createReconnectController({
   unreachableAfter = 5,
   heartbeatMs = 30000,
   isVisible = () => true,
+  inFlightTimeoutMs = REQUEST_TIMEOUT_MS,
+  now = () => Date.now(),
 } = {}) {
   if (!state || typeof probe !== 'function') throw new TypeError('createReconnectController 需要 state 与 probe');
   let retryTimer = null;
   let heartbeatTimer = null;
   let inFlight = null;
+  let inFlightStartedAt = 0;
+  let inFlightAbort = null;
+  let probeSeq = 0;
   let stopped = false;
   let nextDelayMs = null;
+  let lastError = null;
   // 最近一次「已结算」的连接态：探测成功/失败或明确离线时更新。
   // 重载判定必须比它而不是 state.connection —— attempt() 先 retry() 把状态改成 connecting，
   // 探测内部又 connectSuccess() 改回 online，直接比 connection 永远看不到 error/offline→online
@@ -825,6 +838,12 @@ export function createReconnectController({
 
   const clearRetry = () => { if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; } nextDelayMs = null; };
   const clearHeartbeat = () => { if (heartbeatTimer !== null) { clearTimer(heartbeatTimer); heartbeatTimer = null; } };
+  const abortInFlight = () => {
+    if (inFlightAbort) {
+      try { inFlightAbort.abort(); } catch { /* 忽略中止回调异常 */ }
+      inFlightAbort = null;
+    }
+  };
   const active = () => !stopped && state.canShowMain() && !state.needsBind;
 
   const scheduleRetry = delay => {
@@ -843,12 +862,20 @@ export function createReconnectController({
   };
 
   const controller = {
-    /** 发起一次连接探测；同一时刻只跑一个探测，重复触发复用同一个。 */
-    attempt({ heartbeat = false } = {}) {
+    /** 发起一次连接探测；普通并发触发复用同一个，force 或在途探测超时则中止旧探测并发起新的。 */
+    attempt({ heartbeat = false, force = false } = {}) {
+      if (force) stopped = false;
       if (stopped) return Promise.resolve(false);
-      if (inFlight) return inFlight;
+      const stale = Boolean(inFlight) && inFlightTimeoutMs > 0 && (now() - inFlightStartedAt >= inFlightTimeoutMs);
+      if (inFlight && !force && !stale) return inFlight;
+      if (inFlight) abortInFlight();
       clearRetry();
       clearHeartbeat();
+      const seq = ++probeSeq;
+      const isCurrent = () => seq === probeSeq;
+      const abort = typeof AbortController === 'function' ? new AbortController() : null;
+      inFlightAbort = abort;
+      inFlightStartedAt = now();
       const wasUnreachable = state.unreachable;
       const settledBefore = settled;
       // 心跳只在已在线时静默探测，不把状态条闪成「正在连接」。
@@ -856,15 +883,21 @@ export function createReconnectController({
       if (delay !== null) onChange(settledBefore, state.connection);
       inFlight = (async () => {
         try {
-          await probe();
-          if (state.connection !== 'online') state.connectSuccess();
+          await probe({ signal: abort?.signal });
+          if (!isCurrent()) return false;
+          if (state.connection !== 'online' || state.unreachable) state.connectSuccess();
+          lastError = null;
           settled = 'online';
           onChange(settledBefore, settled);
           if (wasUnreachable) resumePage(); // 恢复后回到原来的页面，不停留在错误页
           scheduleHeartbeat();
           return true;
         } catch (error) {
-          if (state.connection === 'connecting' || state.connection === 'online') state.connectFailure(error?.message || '连接失败，请重试', error?.status ?? null);
+          if (!isCurrent()) return false;
+          const message = error?.message || '连接失败，请重试';
+          if (state.connection === 'connecting' || state.connection === 'online') state.connectFailure(message, error?.status ?? null);
+          if (state.needsBind) state.unreachable = false;
+          lastError = state.error || message;
           if (shouldAutoRetry(error, state) && !stopped) {
             if (state.retryAttempt >= unreachableAfter) state.unreachable = true;
             scheduleRetry(delay ?? state.nextRetryDelay());
@@ -873,13 +906,22 @@ export function createReconnectController({
           onChange(settledBefore, settled);
           return false;
         } finally {
-          inFlight = null;
+          if (isCurrent()) {
+            inFlight = null;
+            inFlightStartedAt = 0;
+            if (inFlightAbort === abort) inFlightAbort = null;
+          }
         }
       })();
       return inFlight;
     },
-    /** 立即重试（重连页按钮）：不清退避计数，立刻探测一次。 */
-    manualRetry() { return controller.attempt(); },
+    /** 立即重试（重连页按钮）：重新激活已停控制器；force 或在途探测超时时不复用旧 Promise，必发新探测。 */
+    manualRetry({ force = false } = {}) {
+      stopped = false;
+      return controller.attempt({ force });
+    },
+    /** 强制探测：无论控制器是否已停或已有在途探测，立刻发起一次新探测。 */
+    forceProbe() { return controller.manualRetry({ force: true }); },
     /** 切回前台：立即探测，不等退避计时。 */
     onForeground() { if (active()) return controller.attempt(); return Promise.resolve(false); },
     /** 页面请求连不上控制台：在线态下立即探测，进入退避重连。 */
@@ -903,7 +945,15 @@ export function createReconnectController({
       return controller.attempt();
     },
     start() { stopped = false; },
-    stop() { stopped = true; clearRetry(); clearHeartbeat(); },
+    stop() {
+      stopped = true;
+      clearRetry();
+      clearHeartbeat();
+      probeSeq += 1;
+      abortInFlight();
+      inFlight = null;
+      inFlightStartedAt = 0;
+    },
     view() {
       return {
         connection: state.connection,
@@ -911,10 +961,20 @@ export function createReconnectController({
         attempt: state.retryAttempt,
         nextDelayMs,
         retrying: retryTimer !== null || Boolean(inFlight),
+        error: state.error || lastError || '',
       };
     },
   };
   return controller;
+}
+
+/** 立即重试失败文案：本地时间 HH:MM:SS + 失败原因，供重连页以 textContent 展示。 */
+export function formatReconnectFailure(reason, date = new Date()) {
+  const pad = n => String(n).padStart(2, '0');
+  const d = date instanceof Date && !Number.isNaN(date.getTime()) ? date : new Date();
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const detail = String(reason || '').trim() || '连接失败，请重试';
+  return `${time} 重试失败：${detail}`;
 }
 
 /** 重连状态文案（与设计稿一致）：重连中（第 N 次，退避 X 秒后重试）· 已保留当前页面与输入。 */

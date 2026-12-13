@@ -37,3 +37,12 @@
   color: #b91c1c; border-radius: 0.6rem; font-size: 0.88rem;
 }
 .reconnect-panel button { width: 100%; min-height: 48px; }
+.reconnect-actions { display: grid; gap: 0.55rem; }
+.reconnect-panel button.secondary {
+  background: var(--card, #fff); color: var(--ink, #0f3d2e);
+  border: 1px solid var(--ink, #0f3d2e); font-weight: 600;
+}
+.reconnect-retry-error { margin: 0.65rem 0 0; color: var(--danger, #b00020); font-size: 0.85rem; }
+.reconnect-switcher-head { margin: 0 0 0.6rem; font-size: 1rem; }
+.reconnect-switcher .console-card.is-current .console-dot { background: var(--danger, #b00020); }
+.reconnect-switcher .console-pick { margin: 0; border: 0; background: transparent; color: inherit; }

@@ -12,8 +12,10 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 import {
   ShellState, MobileShellError, createReconnectController, reconnectStatusText, attachReconnectLifecycle,
-  createMobileClient, createTokenStore, reloadAfterReconnect,
+  createMobileClient, createTokenStore, reloadAfterReconnect, formatReconnectFailure,
 } from '../mobile/app/www/shell.mjs';
+import { createReconnectPanel } from '../mobile/app/www/app.mjs';
+import { renderConsoleList } from '../mobile/app/www/pages/settings.mjs';
 
 function fakeClock() {
   let seq = 0;
@@ -378,5 +380,386 @@ test('浏览器：中台不可达自动退避重连，持续连不上进重连�
   await page.waitForFunction(() => document.getElementById('reconnect-panel').hidden && document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
   assert.equal(await page.evaluate(() => document.getElementById('app-main').dataset.activeTab), 'sessions');
   assert.equal(await page.evaluate(() => window.__onlineDispatches), 2, '「立即重试」恢复同样让各页重取数据，且不重复派发');
+  assert.deepEqual(errors, []);
+});
+
+// ---------------------------------------------------------------------------
+// #975 回归：连不上页「立即重试」任何状态都必发探测与反馈 + 「切换控制台」逃生通道
+// ---------------------------------------------------------------------------
+
+function makeFakeDom() {
+  const byId = new Map();
+  const makeEl = tag => {
+    const classes = new Set();
+    let idVal = '';
+    const el = {
+      tagName: tag.toUpperCase(),
+      get id() { return idVal; },
+      set id(v) {
+        if (idVal && byId.get(idVal) === el) byId.delete(idVal);
+        idVal = String(v || '');
+        if (idVal) byId.set(idVal, el);
+      },
+      get className() { return [...classes].join(' '); },
+      set className(v) { classes.clear(); for (const c of String(v || '').split(/\s+/).filter(Boolean)) classes.add(c); },
+      classList: {
+        add(...cs) { for (const c of cs) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        toggle(c, force) { if (force === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (force) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      type: '',
+      dataset: {},
+      attrs: {},
+      children: [],
+      parentNode: null,
+      listeners: {},
+      get ownerDocument() { return doc; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+      append(...kids) { for (const k of kids) { k.parentNode = this; this.children.push(k); } },
+      before(...nodes) {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        for (const n of nodes) n.parentNode = this.parentNode;
+        this.parentNode.children.splice(idx, 0, ...nodes);
+      },
+      replaceChildren(...kids) { this.children = []; this.append(...kids); },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = node => {
+          for (const kid of node.children || []) {
+            if (sel === '[data-action="select-console"]' && kid.dataset?.action === 'select-console') out.push(kid);
+            else if (sel.startsWith('.') && kid.classList?.contains(sel.slice(1))) out.push(kid);
+            walk(kid);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      click() {
+        if (this.disabled) return;
+        for (const fn of this.listeners.click || []) fn({ stopPropagation() {}, preventDefault() {}, target: this });
+      },
+    };
+    return el;
+  };
+  const doc = {
+    createElement: tag => makeEl(tag),
+    getElementById: id => byId.get(id) || null,
+  };
+  const host = makeEl('main');
+  const contentEl = makeEl('div');
+  contentEl.className = 'content';
+  host.append(contentEl);
+  return { doc, host, contentEl };
+}
+
+function collectText(node, out = []) {
+  if (node.textContent) out.push(node.textContent);
+  for (const kid of node.children || []) collectText(kid, out);
+  return out.join(' ');
+}
+
+test('#975：控制器已 stop 后，manualRetry 仍重新 start 并发起新探测，恢复后回原页', async () => {
+  const { state, clock, calls, controller } = setup({ results: [...Array.from({ length: 5 }, netError), 'ok'] });
+  await controller.attempt();
+  for (let i = 0; i < 4; i++) await clock.fire();
+  assert.equal(state.unreachable, true);
+  controller.stop();
+  assert.equal(await controller.attempt(), false, 'stop 后普通 attempt 仍不探测');
+  assert.equal(calls.probe, 5);
+
+  assert.equal(await controller.manualRetry(), true, 'manualRetry 必须重新 start 并发起探测');
+  assert.equal(calls.probe, 6);
+  assert.equal(state.connection, 'online');
+  assert.equal(state.unreachable, false);
+  assert.equal(calls.resume, 1);
+});
+
+test('#975：探测在途挂住时，manualRetry({ force: true }) 与超时后的 manualRetry 均不复用旧 Promise 并发起新探测', async () => {
+  const state = unlocked();
+  const clock = fakeClock();
+  let currentNow = 1000;
+  let calls = 0;
+  let resume = 0;
+  let rejectHung;
+  const abortedSignals = [];
+  const controller = createReconnectController({
+    state,
+    now: () => currentNow,
+    inFlightTimeoutMs: 8000,
+    probe: async ({ signal } = {}) => {
+      calls += 1;
+      if (calls === 1) {
+        signal?.addEventListener?.('abort', () => abortedSignals.push(1));
+        return await new Promise((_, reject) => { rejectHung = reject; });
+      }
+      if (calls === 2) {
+        signal?.addEventListener?.('abort', () => abortedSignals.push(2));
+        return await new Promise(() => {});
+      }
+      state.connectSuccess();
+      return {};
+    },
+    resumePage: () => { resume += 1; },
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    heartbeatMs: 0,
+  });
+  state.unreachable = true;
+
+  // 第 1 次探测挂住；立即 force 重试必须放弃旧 Promise 并发起第 2 次探测。
+  const p1 = controller.attempt();
+  assert.equal(calls, 1);
+  const p2 = controller.manualRetry({ force: true });
+  assert.equal(calls, 2, 'force: true 立即发起新探测而不复用在途挂住的 Promise');
+  assert.deepEqual(abortedSignals, [1], '被取代的在途探测收到中止信号');
+
+  // 第 2 次也挂住且超过 inFlightTimeoutMs；此时即使不传 force，manualRetry 也不复用超时的在途 Promise。
+  currentNow += 8500;
+  assert.equal(await controller.manualRetry(), true, '在途超时后 manualRetry 发起第 3 次探测并成功');
+  assert.equal(calls, 3);
+  assert.equal(state.connection, 'online');
+  assert.equal(state.unreachable, false);
+  assert.equal(resume, 1);
+
+  // 旧挂起探测迟到报错不得把已恢复的 online 打回 error。
+  rejectHung(netError());
+  assert.equal(await p1, false);
+  assert.equal(state.connection, 'online', '迟到的旧挂起探测不得污染新状态');
+  void p2;
+});
+
+test('#975：非自动重试错误下 unreachable 边界（clearToken 清除；配置错误停自动重试但 manualRetry 仍可探测与恢复）', async () => {
+  const invalidBase = new MobileShellError('INVALID_BASE', '控制台地址不是有效的网址');
+  const { state, clock, calls, controller } = setup({
+    results: [...Array.from({ length: 5 }, netError), invalidBase, 'ok'],
+  });
+  await controller.attempt();
+  for (let i = 0; i < 4; i++) await clock.fire();
+  assert.equal(state.unreachable, true);
+
+  // 遇到非自动重试错误：不再排自动重试，保留失败原因，且 manualRetry 仍能真正探测并恢复。
+  assert.equal(await controller.manualRetry({ force: true }), false);
+  assert.deepEqual(clock.pending(), [], '非自动重试错误不排自动重试');
+  assert.equal(controller.view().error, '控制台地址不是有效的网址');
+  assert.equal(await controller.forceProbe(), true, '修复后手动重试恢复在线并回原页');
+  assert.equal(state.unreachable, false);
+  assert.equal(calls.resume, 1);
+
+  // 解绑清凭证时 unreachable 必须一并清除，不残留到下次。
+  state.unreachable = true;
+  state.clearToken();
+  assert.equal(state.unreachable, false);
+});
+
+test('#975：formatReconnectFailure 按本地 HH:MM:SS 格式化重试失败文案', () => {
+  const sample = new Date(2026, 11, 13, 9, 5, 8);
+  assert.equal(formatReconnectFailure('无法连接控制台', sample), '09:05:08 重试失败：无法连接控制台');
+  assert.equal(formatReconnectFailure('', sample), '09:05:08 重试失败：连接失败，请重试');
+});
+
+test('#975：重连页交互——立即重试反馈与失败时间原因、切换控制台（调用 selectConsole）、失败就地提示与返回连不上页', async () => {
+  const { doc, contentEl } = makeFakeDom();
+  const state = unlocked();
+  state.unreachable = true;
+  state.retryAttempt = 5;
+  state.connection = 'error';
+  state.error = '无法连接控制台，请检查网络或地址';
+  const clock = fakeClock();
+  let resolveProbe;
+  let mode = 'fail';
+  let resumeCalls = 0;
+  const controller = createReconnectController({
+    state,
+    probe: async () => {
+      if (mode === 'pending') return await new Promise(r => { resolveProbe = r; });
+      if (mode === 'fail') {
+        const err = netError();
+        state.connectFailure(err.message);
+        throw err;
+      }
+      state.connectSuccess();
+      return {};
+    },
+    resumePage: () => { resumeCalls += 1; },
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    heartbeatMs: 0,
+  });
+  controller.stop(); // 即使已 stop，点击「立即重试」也必须真正探测
+
+  const switched = [];
+  let switchShouldFail = false;
+  const consoles = [
+    { origin: 'https://a.example.com', name: '公司', current: true },
+    { origin: 'https://b.example.com', name: '家里', current: false },
+  ];
+  const panel = createReconnectPanel({
+    doc,
+    contentEl,
+    reconnector: controller,
+    state,
+    now: () => new Date(2026, 11, 13, 11, 42, 8),
+    loadSettingsPage: async () => ({ renderConsoleList }),
+    listConsoles: () => consoles,
+    currentConsole: () => 'https://a.example.com',
+    canSwitchConsole: () => true,
+    onSelectConsole: async origin => {
+      switched.push(origin);
+      if (switchShouldFail) throw new Error('安全存储暂时不可用');
+    },
+  });
+
+  panel.sync({ showMain: true });
+  assert.equal(panel.panelEl.hidden, false);
+  assert.equal(contentEl.hidden, true);
+  assert.equal(doc.getElementById('reconnect-now').textContent, '立即重试');
+  assert.equal(doc.getElementById('reconnect-switch').textContent, '切换控制台');
+
+  // 1) 点击「立即重试」：探测进行中显示「正在重试…」并禁用；失败后恢复按钮并显示 HH:MM:SS 重试失败：原因。
+  mode = 'pending';
+  const pendingClick = panel.retryNow();
+  assert.equal(doc.getElementById('reconnect-now').disabled, true);
+  assert.equal(doc.getElementById('reconnect-now').textContent, '正在重试…');
+  assert.equal(doc.getElementById('reconnect-switch').disabled, false, '重试期间仍允许点「切换控制台」');
+  resolveProbe(Promise.reject(netError()));
+  await pendingClick;
+  assert.equal(doc.getElementById('reconnect-now').disabled, false);
+  assert.equal(doc.getElementById('reconnect-now').textContent, '立即重试');
+  assert.equal(doc.getElementById('reconnect-retry-error').hidden, false);
+  assert.equal(doc.getElementById('reconnect-retry-error').textContent, '11:42:08 重试失败：无法连接控制台，请检查网络或地址');
+
+  // 2) 点击「切换控制台」：打开控制台列表，当前标注「当前 · 连不上」，点另一台调用 selectConsole。
+  doc.getElementById('reconnect-switch').click();
+  await new Promise(r => setImmediate(r));
+  assert.equal(doc.getElementById('reconnect-switcher').hidden, false);
+  assert.match(collectText(doc.getElementById('reconnect-console-list')), /公司.*当前 · 连不上/);
+  const buttons = doc.getElementById('reconnect-console-list').querySelectorAll('[data-action="select-console"]');
+  assert.equal(buttons.length, 2);
+
+  // 切换失败时就地显示原因不崩页
+  switchShouldFail = true;
+  buttons[1].click();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(switched, ['https://b.example.com']);
+  assert.equal(doc.getElementById('reconnect-switch-error').textContent, '安全存储暂时不可用');
+
+  // 点击「返回连不上页」回到重连页
+  doc.getElementById('reconnect-switch-back').click();
+  assert.equal(doc.getElementById('reconnect-switcher').hidden, true);
+  assert.equal(doc.getElementById('reconnect-main').hidden, false);
+
+  // 3) 顶部控制台指示器在不可达时也可打开同一切换列表，选中另一台成功调用 selectConsole
+  panel.openSwitcher();
+  await new Promise(r => setImmediate(r));
+  assert.equal(doc.getElementById('reconnect-switcher').hidden, false);
+  switchShouldFail = false;
+  doc.getElementById('reconnect-console-list').querySelectorAll('[data-action="select-console"]')[1].click();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(switched, ['https://b.example.com', 'https://b.example.com']);
+  assert.equal(doc.getElementById('reconnect-switch-error').textContent, '');
+
+  // 4) 立即重试成功：清错误、收切换页、回原页
+  mode = 'ok';
+  await panel.retryNow();
+  panel.sync({ showMain: true });
+  assert.equal(panel.panelEl.hidden, true);
+  assert.equal(contentEl.hidden, false);
+  assert.equal(doc.getElementById('reconnect-retry-error').hidden, true);
+  assert.equal(resumeCalls, 1);
+});
+
+test('#975 浏览器：不可达时重连页显示立即重试失败原因，可经切换控制台或顶栏指示切到另一台控制台', { skip: browserSkip }, async t => {
+  const makeServer = async label => {
+    const root = mkdtempSync(path.join(tmpdir(), `mobile-reconnect-esc-${label}-`));
+    const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards: [], lines: [], spending: {} } : { ok: true }));
+    const rulesFile = path.join(root, 'rules.json');
+    writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+    const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+    const server = createConsoleServer({ hubUrl: hub.url, ownerKey: `secret-${label}`, host: '127.0.0.1', root, rulesFile, deviceAuth, projectRoots: [root] });
+    const url = await listen(server);
+    return { url, deviceAuth, dispose: async () => { await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); } };
+  };
+  const a = await makeServer('a');
+  const b = await makeServer('b');
+  let browser;
+  t.after(async () => { if (browser) await browser.close(); await a.dispose(); await b.dispose(); });
+
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 402, height: 874 }, bypassCSP: true });
+  let aDown = false;
+  await context.route(`${a.url}/api/mobile/**`, route => (aDown ? route.abort('connectionrefused') : route.continue()));
+  await context.route(`${b.url}/**`, async route => {
+    const request = route.request();
+    if (request.method() === 'OPTIONS') {
+      return route.fulfill({ status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET,POST' } });
+    }
+    const headers = { ...request.headers() };
+    for (const name of Object.keys(headers)) if (name === 'origin' || name.startsWith('sec-fetch')) delete headers[name];
+    const response = await route.fetch({ headers });
+    return route.fulfill({ response, headers: { ...response.headers(), 'access-control-allow-origin': '*' } });
+  });
+  await context.addInitScript(() => {
+    const k = key => `__esc_${key}`;
+    window.AutoloopConsoleStorage = {
+      async nativeGet({ key }) { return { value: sessionStorage.getItem(k(key)) }; },
+      async nativeSet({ key, value }) { sessionStorage.setItem(k(key), value); return { ok: true }; },
+      async nativeRemove({ key }) { sessionStorage.removeItem(k(key)); return { ok: true }; },
+      async nativeSessionGet() { return { unlocked: sessionStorage.getItem('__esc_session') === '1' }; },
+      async nativeSessionSet({ unlocked }) { sessionStorage.setItem('__esc_session', unlocked ? '1' : '0'); return { unlocked }; },
+    };
+    window.AutoloopBiometric = { async verify() { return true; } };
+  });
+
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.clock.install();
+  await page.goto(`${a.url}/mobile/`);
+  await page.locator('#base-url').fill(a.url);
+  await page.locator('#bind-payload').fill(a.deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-submit').click();
+  await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
+  await page.locator('#unlock').click();
+  await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
+
+  // 绑定第二台控制台 B，再切回 A
+  await page.locator('#open-settings').click();
+  await page.locator('#settings-console [data-action="add-console"]').click();
+  await page.locator('#base-url').fill(b.url);
+  await page.locator('#bind-payload').fill(b.deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-submit').click();
+  await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接') && !document.getElementById('app-main').hidden);
+  await page.locator('#open-settings').click();
+  await page.locator(`#settings-console [data-console-origin="${a.url}"] [data-action="select-console"]`).click();
+  await page.waitForFunction(() => window.AutoloopConsoleBase === a.url && document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
+
+  // 断开 A，走完退避进入不可达重连页
+  aDown = true;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  for (const ms of [1000, 2000, 4000, 8000]) await page.clock.runFor(ms);
+  await page.waitForFunction(() => !document.getElementById('reconnect-panel').hidden);
+
+  // 点击立即重试失败显示时间与原因
+  await page.locator('#reconnect-now').click();
+  await page.waitForFunction(() => /^\d{2}:\d{2}:\d{2} 重试失败：/.test(document.getElementById('reconnect-retry-error')?.textContent || ''));
+
+  // 顶部控制台指示器在不可达时也能打开切换列表，再返回连不上页
+  await page.locator('#console-indicator').click();
+  await page.waitForFunction(() => !document.getElementById('reconnect-switcher').hidden);
+  await page.locator('#reconnect-switch-back').click();
+  await page.waitForFunction(() => document.getElementById('reconnect-switcher').hidden);
+
+  // 点「切换控制台」切到 B
+  await page.locator('#reconnect-switch').click();
+  await page.waitForFunction(() => !document.getElementById('reconnect-switcher').hidden);
+  await page.locator(`#reconnect-console-list [data-console-origin="${b.url}"] [data-action="select-console"]`).click();
+  await page.waitForFunction(origin => window.AutoloopConsoleBase === origin && document.getElementById('reconnect-panel').hidden, b.url);
   assert.deepEqual(errors, []);
 });
