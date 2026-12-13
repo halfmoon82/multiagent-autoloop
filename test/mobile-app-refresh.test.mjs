@@ -269,6 +269,14 @@ test('设计合同标记：app.mjs 命中 pull-refresh / version-reload 的 veri
   }
 });
 
+test('设计合同标记：不可达页提供手动探测反馈与控制台切换入口', () => {
+  const app = read('mobile/app/www/app.mjs');
+  const shell = read('mobile/app/www/shell.mjs');
+  assert.match(app, /正在重试/);
+  assert.match(app, /reconnect-switch/);
+  assert.match(shell, /forceProbe/);
+});
+
 test('真机接线：touchmove 非被动且只在到顶下拉时阻止原生 overscroll', () => {
   const app = read('mobile/app/www/app.mjs');
   assert.match(app, /addEventListener\(['"]touchmove['"][^)]*passive:\s*false/, '必须用非被动 touchmove 才能阻止原生回弹');

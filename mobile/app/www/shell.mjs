@@ -482,8 +482,9 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
       state.setToken(result.deviceToken);
       return result;
     },
-    async session() {
+    async session({ isCurrent = () => true } = {}) {
       const token = await tokenStore.get();
+      if (!isCurrent()) return;
       if (!token) {
         const error = new MobileShellError('DEVICE_NOT_BOUND', '尚未绑定设备，请先扫码绑定');
         state.connectFailure(error.message);
@@ -491,11 +492,13 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
       }
       try {
         const result = await request(mobileSessionUrl(origin), { token });
-        state.connectSuccess(result.device || null);
+        if (isCurrent()) state.connectSuccess(result.device || null);
         return result;
       } catch (error) {
-        state.connectFailure(error.message, error.status ?? null);
-        if (error.status === 401) await tokenStore.clear();
+        if (isCurrent()) {
+          state.connectFailure(error.message, error.status ?? null);
+          if (error.status === 401) await tokenStore.clear();
+        }
         throw error;
       }
     },
@@ -734,8 +737,8 @@ export function createConsoleRegistry({ storage }) {
     /** 点选切换：只改「当前控制台」指针；连接上下文由壳整页重建。 */
     async selectConsole(origin) {
       if (!registry.has(origin)) throw new MobileShellError('CONSOLE_UNKNOWN', '该控制台不在列表中');
-      current = origin;
       await storage.set(CURRENT_CONSOLE_KEY, origin);
+      current = origin;
       return origin;
     },
     /**
@@ -843,20 +846,31 @@ export function createReconnectController({
   };
 
   const controller = {
-    /** 发起一次连接探测；同一时刻只跑一个探测，重复触发复用同一个。 */
-    attempt({ heartbeat = false } = {}) {
+    /** 自动触发合并探测，手动重试可以替换尚未结算的探测。 */
+    attempt({ heartbeat = false, forceProbe = false } = {}) {
       if (stopped) return Promise.resolve(false);
-      if (inFlight) return inFlight;
+      if (inFlight && !forceProbe) return inFlight.result;
+      inFlight?.cancel();
       clearRetry();
       clearHeartbeat();
       const wasUnreachable = state.unreachable;
       const settledBefore = settled;
       // 心跳只在已在线时静默探测，不把状态条闪成「正在连接」。
       const delay = heartbeat && state.connection === 'online' ? null : state.retry();
-      if (delay !== null) onChange(settledBefore, state.connection);
-      inFlight = (async () => {
+      let cancelled = false;
+      let cancel;
+      const superseded = new Promise((_, reject) => { cancel = reject; });
+      const flight = { cancel(error) { cancelled = true; cancel(error); } };
+      inFlight = flight;
+      // 已替换的 WebView / 安全存储调用仍可能返回，旧响应不能写状态或清凭证。
+      const isCurrent = () => inFlight === flight && !cancelled;
+      const timeout = forceProbe ? setTimer(() => {
+        flight.cancel(new MobileShellError('NETWORK', '连接控制台超时'));
+      }, REQUEST_TIMEOUT_MS) : null;
+      flight.result = (async () => {
         try {
-          await probe();
+          await Promise.race([Promise.resolve().then(() => isCurrent() ? probe({ isCurrent }) : undefined), superseded]);
+          if (!isCurrent()) return false;
           if (state.connection !== 'online') state.connectSuccess();
           settled = 'online';
           onChange(settledBefore, settled);
@@ -864,6 +878,7 @@ export function createReconnectController({
           scheduleHeartbeat();
           return true;
         } catch (error) {
+          if (inFlight !== flight) return false;
           if (state.connection === 'connecting' || state.connection === 'online') state.connectFailure(error?.message || '连接失败，请重试', error?.status ?? null);
           if (shouldAutoRetry(error, state) && !stopped) {
             if (state.retryAttempt >= unreachableAfter) state.unreachable = true;
@@ -873,13 +888,15 @@ export function createReconnectController({
           onChange(settledBefore, settled);
           return false;
         } finally {
-          inFlight = null;
+          if (timeout !== null) clearTimer(timeout);
+          if (inFlight === flight) inFlight = null;
         }
       })();
-      return inFlight;
+      if (delay !== null) onChange(settledBefore, state.connection);
+      return flight.result;
     },
     /** 立即重试（重连页按钮）：不清退避计数，立刻探测一次。 */
-    manualRetry() { return controller.attempt(); },
+    manualRetry() { controller.start(); return controller.attempt({ forceProbe: true }); },
     /** 切回前台：立即探测，不等退避计时。 */
     onForeground() { if (active()) return controller.attempt(); return Promise.resolve(false); },
     /** 页面请求连不上控制台：在线态下立即探测，进入退避重连。 */
@@ -903,7 +920,13 @@ export function createReconnectController({
       return controller.attempt();
     },
     start() { stopped = false; },
-    stop() { stopped = true; clearRetry(); clearHeartbeat(); },
+    stop() {
+      stopped = true;
+      inFlight?.cancel();
+      inFlight = null;
+      clearRetry();
+      clearHeartbeat();
+    },
     view() {
       return {
         connection: state.connection,

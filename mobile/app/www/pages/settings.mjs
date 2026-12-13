@@ -74,7 +74,7 @@ function beginRename(doc, card, pick, item, onRename, onNote) {
  */
 export function renderConsoleList(container, {
   consoles = [], onSelect = null, onRemove = null, onRename = null, onNote = null,
-  currentHint = '使用中', otherHint = '点选即切换，免再次解锁',
+  currentHint = '使用中', otherHint = '点选即切换，免再次解锁', disableCurrent = false,
 } = {}) {
   if (!container) return;
   const doc = container.ownerDocument;
@@ -86,7 +86,10 @@ export function renderConsoleList(container, {
     const pick = make(doc, 'button', 'console-pick');
     pick.type = 'button';
     pick.dataset.action = 'select-console';
-    if (item.current) pick.setAttribute('aria-current', 'true');
+    if (item.current) {
+      pick.setAttribute('aria-current', 'true');
+      pick.disabled = disableCurrent;
+    }
     const customName = typeof item.name === 'string' && item.name.trim() && item.name !== item.origin;
     const title = make(doc, 'span', 'console-name');
     title.append(make(doc, 'span', 'console-dot'), make(doc, 'span', '', customName ? item.name : item.origin));

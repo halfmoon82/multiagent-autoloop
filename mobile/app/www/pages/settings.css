@@ -37,3 +37,8 @@
   color: #b91c1c; border-radius: 0.6rem; font-size: 0.88rem;
 }
 .reconnect-panel button { width: 100%; min-height: 48px; }
+.reconnect-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; }
+.reconnect-console-list { gap: 0; margin-bottom: 0.75rem; }
+.reconnect-console-list .console-card { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; }
+.reconnect-panel .status { overflow-wrap: anywhere; }
+.reconnect-panel .status:empty { display: none; }

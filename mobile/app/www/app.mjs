@@ -382,7 +382,10 @@ function boot() {
     renderViewState();
   }
   hooks.openSettings = openSettings;
-  els.consoleIndicator.addEventListener('click', () => openSettings());
+  els.consoleIndicator.addEventListener('click', () => {
+    if (!reconnectPanel.hidden) openReconnectSwitcher();
+    else openSettings();
+  });
   // 切换/改名/添加控制台后即时刷新顶栏指示（consoleListeners 由 hooks.consoles 各动作触发）。
   hooks.consoles.subscribe(() => render());
   for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab.dataset.tab));
@@ -400,6 +403,7 @@ function boot() {
   }
   // 原生 MainActivity 把返回键转成 autoloop:back；Capacitor 标准 backbutton 同样受理。
   function onBack() {
+    if (!reconnectSwitcher.hidden) { closeReconnectSwitcher(); return; }
     const step = stack.back();
     if (step.action === 'pop') {
       window.dispatchEvent(new CustomEvent('autoloop:view-popped', { detail: step.view }));
@@ -736,13 +740,59 @@ function boot() {
   reconnectBanner.setAttribute('role', 'status');
   const reconnectPanel = make('div', { id: 'reconnect-panel', className: 'reconnect-panel card', hidden: true });
   const reconnectNow = make('button', { id: 'reconnect-now', type: 'button', className: 'primary' }, '立即重试');
-  reconnectPanel.append(
+  const reconnectSwitch = make('button', { id: 'reconnect-switch', type: 'button' }, '切换控制台');
+  const reconnectFeedback = make('p', { className: 'status error' });
+  reconnectFeedback.setAttribute('role', 'status');
+  const reconnectActions = make('div', { className: 'reconnect-actions' });
+  reconnectActions.append(reconnectNow, reconnectSwitch);
+  const reconnectSummary = make('div');
+  reconnectSummary.append(
     make('p', { className: 'reconnect-error' }, '长时间连不上：已切换到中台不可达。原页面状态已保留。'),
-    reconnectNow,
+    reconnectActions,
+    reconnectFeedback,
     make('p', { className: 'hint' }, '恢复后自动回到原来的页面，不停留在错误页。'),
   );
+  const reconnectSwitcher = make('div', { hidden: true });
+  const reconnectList = make('div', { className: 'reconnect-console-list' });
+  const switchError = make('p', { className: 'status error' });
+  switchError.setAttribute('role', 'alert');
+  const switchBack = make('button', { type: 'button' }, '返回连不上页');
+  reconnectSwitcher.append(make('h2', {}, '选择控制台'), reconnectList, switchError, switchBack);
+  reconnectPanel.append(reconnectSummary, reconnectSwitcher);
   const contentEl = document.querySelector('.content');
   if (contentEl) { contentEl.before(reconnectBanner); contentEl.before(reconnectPanel); }
+
+  function closeReconnectSwitcher() {
+    reconnectSwitcher.hidden = true;
+    reconnectSummary.hidden = false;
+  }
+  function openReconnectSwitcher() {
+    if (!reconnectSwitcher.hidden) return;
+    reconnectSummary.hidden = true;
+    reconnectSwitcher.hidden = false;
+    switchError.textContent = '';
+    void PAGE_LOADERS.settings().then(settingsPage => {
+      if (reconnectSwitcher.hidden) return;
+      settingsPage.renderConsoleList(reconnectList, {
+        consoles: hooks.consoles.list(),
+        currentHint: '当前 · 连不上',
+        disableCurrent: true,
+        onSelect: async origin => {
+          if (reconnectList.inert) return;
+          reconnectList.inert = true;
+          switchError.textContent = '';
+          try { await selectConsole(origin, { reportFailure: true }); }
+          catch (error) {
+            switchError.textContent = error?.code === 'STORAGE_FAILED'
+              ? '安全存储读写失败，请稍后重试'
+              : error?.message || '切换失败，请重试';
+          } finally { reconnectList.inert = false; }
+        },
+      });
+    }).catch(() => { switchError.textContent = '控制台列表加载失败，请重试'; });
+  }
+  reconnectSwitch.addEventListener('click', openReconnectSwitcher);
+  switchBack.addEventListener('click', closeReconnectSwitcher);
 
   // 首屏列表复用设置页同一渲染：页面模块不静态 import（#293），经清单加载器取设置页模块（ES 模块缓存，只加载一次）。
   function renderPicker() {
@@ -778,11 +828,15 @@ function boot() {
     const view = reconnector.view();
     // 首次连接中不算重连；失败过（error/offline）或第二次起的探测才显示「重连中」。
     const reconnecting = showMain && !state.needsBind && view.connection !== 'online'
-      && (view.connection !== 'connecting' || view.attempt > 1);
+      && (view.unreachable || view.connection !== 'connecting' || view.attempt > 1);
     reconnectBanner.hidden = !reconnecting;
     reconnectBanner.textContent = reconnecting ? reconnectStatusText(view) : '';
     reconnectPanel.hidden = !(reconnecting && view.unreachable);
     if (contentEl) contentEl.hidden = !reconnectPanel.hidden;
+    if (reconnectPanel.hidden) {
+      closeReconnectSwitcher();
+      reconnectFeedback.textContent = '';
+    }
     els.bindStatus.textContent = bindMessage;
     els.lockError.textContent = state.lockError || '';
     els.deviceName.textContent = state.device?.name || '未绑定设备';
@@ -795,6 +849,7 @@ function boot() {
       const label = `控制台：${consoleName}`;
       if (els.consoleIndicator.textContent !== label) els.consoleIndicator.textContent = label;
       els.consoleIndicator.title = String(currentConsole.origin || consoleName);
+      els.consoleIndicator.setAttribute('aria-label', reconnectPanel.hidden ? '当前控制台，点按打开设备与偏好' : '当前控制台，点按选择控制台');
     }
     els.connectionStatus.setAttribute('aria-label', connectionLabel());
     els.connectionStatus.title = connectionLabel();
@@ -985,7 +1040,24 @@ function boot() {
     if (rebindArmTimer) { clearTimeout(rebindArmTimer); rebindArmTimer = null; }
     els.rebind.textContent = rebindLabel;
   };
-  reconnectNow.addEventListener('click', () => { void reconnector.manualRetry().catch(() => {}); });
+  reconnectNow.addEventListener('click', async () => {
+    if (reconnectNow.disabled) return;
+    reconnectNow.disabled = true;
+    reconnectNow.textContent = '正在重试…';
+    reconnectFeedback.textContent = '';
+    const reportFailure = reason => {
+      if (reconnectPanel.hidden) return;
+      const time = new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      reconnectFeedback.textContent = `${time} 重试失败：${reason || '连接失败，请重试'}`;
+    };
+    try {
+      if (!await reconnector.manualRetry()) reportFailure(state.error);
+    } catch (error) { reportFailure(error?.message); }
+    finally {
+      reconnectNow.disabled = false;
+      reconnectNow.textContent = '立即重试';
+    }
+  });
   els.rebind.addEventListener('click', () => {
     if (!rebindArmed) {
       rebindArmed = true;
@@ -1277,12 +1349,16 @@ function boot() {
 
   // ---- 多控制台动作（首屏列表与设置页共用）----
   // 进入某台控制台：凭证不在位（被解除授权或读失败）回添加页并预填地址；不是本页当前构建的控制台则整页重建。
-  async function enterConsole(origin) {
+  async function enterConsole(origin, { reportFailure = false } = {}) {
     if (!origin) { hub.adding = true; render(); return; }
     let token = null;
     try { token = await hub.registry.tokenStoreFor(origin).get(); }
-    catch { hub.storageFailed = true; }
+    catch (error) {
+      if (reportFailure) throw error;
+      hub.storageFailed = true;
+    }
     if (!token) {
+      if (reportFailure) throw new MobileShellError('DEVICE_NOT_BOUND', '该控制台需要重新扫码绑定');
       els.baseUrl.value = origin;
       hub.adding = true;
       bindMessage = hub.storageFailed ? '安全存储读写失败，请重新添加控制台' : '该控制台需要重新扫码绑定';
@@ -1303,10 +1379,10 @@ function boot() {
     await reconnect();
     void push?.drain();
   }
-  async function selectConsole(origin) {
+  async function selectConsole(origin, options) {
     if (!hub.enabled) return;
     if (hub.entered && origin === hub.registry.current()) return; // 已在使用中
-    await enterConsole(origin);
+    await enterConsole(origin, options);
   }
   async function removeConsole(origin) {
     if (!hub.enabled) return;
@@ -1331,10 +1407,11 @@ function boot() {
 
   const reconnector = createReconnectController({
     state,
-    probe: () => startup.span('connect-probe', async () => {
+    probe: ({ isCurrent }) => startup.span('connect-probe', async () => {
       const client = getClient();
-      const result = await client.session();
-      if (hub.enabled) await hub.registry.syncConsoleName(client.origin, result?.consoleName).catch(() => {});
+      const result = await client.session({ isCurrent });
+      // 名称同步走安全存储，连接恢复不能等这个写入回执。
+      if (isCurrent() && hub.enabled) void hub.registry.syncConsoleName(client.origin, result?.consoleName).catch(render);
       return result;
     }),
     // 控制器给的是「已结算」的前后连接态（attempt 内部的 connecting 中间态不算）：
