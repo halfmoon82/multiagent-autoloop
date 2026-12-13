@@ -29,7 +29,10 @@ import {
 import {
   DEFAULT_DMG_NAME,
   DEFAULT_MAX_DMG_BYTES,
+  DESKTOP_BUNDLE_ID,
   buildDmg,
+  readBinarySigningIdentifier,
+  verifyBinarySigningIdentifier,
   verifyBuiltDmg,
   verifyDmgSha256File,
   verifyDmgSizeLimit,
@@ -552,6 +555,7 @@ test('build-dmg 编译并 ad-hoc 签名原生通知权限探针（Contents/MacOS
     { encoding: 'utf8' },
   );
   assert.equal(attach.status, 0, `hdiutil attach 失败: ${attach.stderr}`);
+  const badBin = path.join(tmp, 'notify-permission');
   try {
     const appBundle = path.join(mountPoint, 'NoMoTo.app');
     const probeBin = path.join(appBundle, 'Contents/MacOS/notify-permission');
@@ -561,10 +565,30 @@ test('build-dmg 编译并 ad-hoc 签名原生通知权限探针（Contents/MacOS
     assert.equal(lipo.stdout.trim(), 'arm64', 'notify-permission 必须为 arm64 架构');
     const codesignProbe = spawnSync('/usr/bin/codesign', ['--verify', '--strict', probeBin], { encoding: 'utf8' });
     assert.equal(codesignProbe.status, 0, `notify-permission 签名校验失败: ${codesignProbe.stderr}`);
+    const probeIdentifier = readBinarySigningIdentifier(probeBin);
+    const appIdentifier = readBinarySigningIdentifier(appBundle);
+    assert.equal(appIdentifier, DESKTOP_BUNDLE_ID, 'NoMoTo.app 签名标识应等于 CFBundleIdentifier');
+    assert.equal(
+      probeIdentifier,
+      DESKTOP_BUNDLE_ID,
+      `notify-permission 签名标识必须与主程序 CFBundleIdentifier 一致（实际: ${probeIdentifier}）`,
+    );
+    assert.equal(verifyBinarySigningIdentifier(probeBin, DESKTOP_BUNDLE_ID), DESKTOP_BUNDLE_ID);
     const codesignBundle = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', appBundle], { encoding: 'utf8' });
     assert.equal(codesignBundle.status, 0, `含探针的 NoMoTo.app 整包签名校验失败: ${codesignBundle.stderr}`);
+    cpSync(probeBin, badBin);
   } finally {
     const detach = spawnSync('/usr/bin/hdiutil', ['detach', mountPoint], { encoding: 'utf8' });
     if (detach.status !== 0) spawnSync('/usr/bin/hdiutil', ['detach', '-force', mountPoint], { encoding: 'utf8' });
   }
+
+  // verifyBuiltDmg 挂载核验应同步校验探针签名标识
+  const verified = verifyBuiltDmg(built.dmgPath);
+  assert.equal(verified.sha256, built.sha256);
+
+  // 反向回归：不带 --identifier 签名得到的默认文件名标识必须被 verifyBinarySigningIdentifier 拦截
+  const badSign = spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', badBin], { encoding: 'utf8' });
+  assert.equal(badSign.status, 0);
+  assert.notEqual(readBinarySigningIdentifier(badBin), DESKTOP_BUNDLE_ID);
+  assert.throws(() => verifyBinarySigningIdentifier(badBin, DESKTOP_BUNDLE_ID), /签名标识不一致/);
 });
