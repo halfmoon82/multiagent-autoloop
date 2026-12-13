@@ -1,0 +1,46 @@
+{
+  "plan_id": "2026-12-13-console-refresh-fallback",
+  "title": "控制台右上角「刷新」按钮改为可感知的手动刷新兜底（网页端 + Mac 客户端，#962）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-13",
+  "decisionRef": "card:417 主人 2026-12-13T03:13:45Z 选择「同意，按这个方案做」（调度会话 64c60e35-9068-4585-a89d-79eff2b67493，回应主人「右上角的刷新按钮感觉都是个摆设……把这个刷新功能作为手动刷新的兜底」）",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "epic_issue": 962,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/962",
+  "design": {
+    "manifestPath": "docs/design/2026-12-13-console-refresh-fallback-baseline/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-13-console-refresh-fallback-baseline/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "console-refresh-fallback",
+      "title": "右上角刷新按钮：刷新中反馈与防重复、重拉当前视图数据、失败或超时整页重新加载（#962）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#962 诊断：public/index.html 的 #refresh 按钮绑定 refresh({ force: true, clearError: true })（public/app.mjs）。它与每 2 秒的后台 refresh({ background: true }) 拉同一组 9 个接口，按钮无任何状态反馈；只重拉总览数据，不重拉当前所在页面专属数据（DAG 详情、后台管理、软件更新等）；页面或轮询卡住时不会重建页面。Mac 客户端内嵌同一页面，经 desktop/src/device-view.mjs 把 /api/* 映射到设备令牌路由。设计参考 docs/design/2026-12-13-console-refresh-fallback-baseline/refs/header-refresh.html。",
+        "output": "新增手动刷新入口（如 manualRefresh），只由 #refresh 点击触发：1) 立即把按钮置为 disabled + aria-busy 并显示「刷新中…」，期间重复点击无效；2) 强制重拉总览数据并调用当前视图对应的数据加载（DAG 详情、后台管理面板、软件更新检查等现有加载函数），不被后台轮询闸门复用旧请求吞掉；3) 成功后按钮恢复并 toast「已刷新 HH:MM:SS」；4) 失败或超过约 10 秒无结果时提示失败原因并执行 location.reload() 整页重新加载作为最后兜底。网页端与 Mac 客户端行为一致；如 Mac 客户端设备令牌映射缺少当前视图所需只读接口导致必然失败，需一并修正映射或在该视图跳过而非报错。",
+        "error_behavior": "整页重新加载每次点击最多触发一次，且页面加载后的首次自动刷新失败不得再次自动 reload（防 Mac 客户端或断网时无限重载循环，可用 sessionStorage 标记）；不改 2 秒后台自动刷新节奏与其静默语义；不改 Hub 接口、不新增写接口、不扩大设备令牌写权限；按钮位置与样式体系不变；不发布、不打 tag、不重启服务。",
+        "acceptance_example": "npm test 与 npm run test:browser 全绿（遵守 browser-atomic-lint）；新增浏览器回归：点击刷新后按钮立刻显示「刷新中…」且 disabled，假 Hub 返回后恢复并出现「已刷新」提示；后台轮询进行中点击仍发出新的请求；当前在 DAG/后台视图时点击会重拉该视图数据；接口超时或失败时触发一次整页重新加载且不会循环；如改了 desktop 映射则 npm --prefix desktop test 全绿。设计 verifier 四个交互标记命中。PR 描述写明真机验收需主人在网页端与 Mac 客户端各点一次确认。",
+        "design": {
+          "surfaceIds": ["header-refresh"]
+        },
+        "files": [
+          "public/app.mjs",
+          "public/index.html",
+          "public/styles.css",
+          "desktop/src/device-view.mjs",
+          "test/browser.spec.mjs",
+          "test/console-refresh.test.mjs",
+          "desktop/test/desktop-tabs-binding.test.mjs"
+        ]
+      },
+      "issue": 962,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/962"
+    }
+  ]
+}
