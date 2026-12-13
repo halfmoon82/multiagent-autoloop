@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "designId": "dag-wake-fanout-2026-12-13",
+  "artifacts": [
+    {
+      "path": "docs/design/2026-12-13-dag-wake-fanout-baseline/refs/dag-page-load.html",
+      "sha256": "af59d1398f001a609e2c1ccb691376d511e6e7dec21ff6cf3f622fe721e0b2fe"
+    },
+    {
+      "path": "docs/design/2026-12-13-dag-wake-fanout-baseline/verifiers/dag-design.verify.mjs",
+      "sha256": "f9f70ecbebca2f83061e91ed7fd27b29d348a8146da4852b9756ed581e1d49d5"
+    },
+    {
+      "path": "docs/design/2026-12-13-dag-wake-fanout-baseline/verifiers/dag-design-fallback.mjs",
+      "sha256": "186f31b9252f498b431390944ca11867686db3777e76084aa6327fc9cb7cd747"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-13-dag-wake-fanout-baseline/verifiers/dag-design.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-13-dag-wake-fanout-baseline/verifiers/dag-design-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "dag-page-load",
+      "route": "#dag",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "active-run-shown",
+        "history-from-list",
+        "detail-on-demand",
+        "gated-engineering"
+      ],
+      "interactions": [
+        "active-detail-only",
+        "detail-on-demand",
+        "gated-engineering-label"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-dag-wake-fanout-baseline/refs/dag-page-load.html"
+      ]
+    }
+  ]
+}
