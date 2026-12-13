@@ -4,19 +4,19 @@
   "artifacts": [
     {
       "path": "docs/2026-12-13-nomoto-ade-landing-preview.html",
-      "sha256": "a1b605a394e28cbdd77bb618902915058df13bdf2a0a11d0ea6763a7c1ea61be"
+      "sha256": "cd81464ba3059bea8bcd1bf45f5718e0fe1d04a29b5bb543f7ab40246405817f"
     },
     {
       "path": "docs/2026-12-13-nomoto-ade-landing-preview-en.html",
-      "sha256": "ed33a391787aaa1a628d7a000bed7f7cd51f055ac109f6b12b7fb8139b0223fa"
+      "sha256": "7e565ca705b955dc5016d64cce2775ed50a548ed6679b619aec30d174e44ce6a"
     },
     {
       "path": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs",
-      "sha256": "352d817baea9aa9ab49e9d4c39450f8f0ea90c1a137efc53224718f17e0eb546"
+      "sha256": "e55f325a4da5626cd27612845d3ce30ade320c27c5110e12927bdc6918310903"
     },
     {
       "path": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.fallback.verify.mjs",
-      "sha256": "e37b4b8c2a05047d633c3a4363f786d928183ccea547b11d6fe27d9385345b0e"
+      "sha256": "c4447f5d48fbffaaa79176a1c6f8dcf4e792e64fbe5cbdb54be1f22729885370"
     }
   ],
   "verifierPath": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs",

@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "designDigest": "d81f2850c42c0efd391ad245a232bf042ffe6b5b1e1b725a8c0e2c06b80b62b5",
+  "designDigest": "c51023fca2a67dd6d225e4a387a1f82185a10cd7c31dbe820a4548b956743a29",
   "confirmedAt": "2026-12-13T05:56:04Z",
   "confirmedBy": "主人",
   "note": "主人 2026-12-13 确认合并版设计：保留原十段页面 + APK/DMG 下载卡 + Slack 边界 + 三类会话设计 + 新增会话语义路由（规划中）。",
-  "previousDesignDigest": "773c590f8ef0c6f1640e5fdec4e7b58dcbdd1adf9975fdd6136ae03cc1d9df72",
-  "resealedAt": "2026-12-13T07:50:47Z",
-  "resealReason": "verifier 在建链前实现页尚未落地时改用批准预览采集并把缺页记为失败项（保持 fail closed，不因缺页抛错阻断预检）；预览页 hash 未变，设计面未改动。"
+  "previousDesignDigest": "d81f2850c42c0efd391ad245a232bf042ffe6b5b1e1b725a8c0e2c06b80b62b5",
+  "resealedAt": "2026-12-13T16:20:00+08:00",
+  "resealReason": "按主人 2026-12-13 指正修订三类会话段：S1 语义评分选会话为已上线；设计挑战/源码体检写明由优化编排三棒执行。页面文案与 verifier 同步更新。"
 }

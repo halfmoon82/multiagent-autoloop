@@ -13,7 +13,7 @@
 
 | 子 Issue | 节点 ID | 波次 / 依赖 | 写范围 | 关键验收 |
 | --- | --- | --- | --- | --- |
-| [#977](https://github.com/halfmoon82/multiagent-autoloop/issues/977) | `landing-ade-seo` | Wave 1（无前置，UI：`public-landing-summary`） | `scripts/lib/nomoto-site/index.html`、`en.html`、`robots.txt`、`sitemap.xml`、`llms.txt`、`docs/demo/**`、`test/nomoto-public-overview.test.mjs` | **保留原十段页面**，只增量加入 ADE 说明、完整竞品对比、3 段脱敏演示；中英两页；NoMoTo 名称不变；保留 no more tool、0 处 no more laptop；Orca/Mira 对比含来源日期、客户端/协作行与 Slack 边界；下载区列 v2.1.0 APK/DMG/console 与 SHA-256；新增三类会话设计三张卡（会话设计思想、现有语义路由 + 新增“会话语义路由”规划模块、启动挑战 + 源码体检）；hreflang/canonical/JSON-LD；两页统计标记；设计 verifier 通过 |
+| [#977](https://github.com/halfmoon82/multiagent-autoloop/issues/977) | `landing-ade-seo` | Wave 1（无前置，UI：`public-landing-summary`） | `scripts/lib/nomoto-site/index.html`、`en.html`、`robots.txt`、`sitemap.xml`、`llms.txt`、`docs/demo/**`、`test/nomoto-public-overview.test.mjs` | **保留原十段页面**，只增量加入 ADE 说明、完整竞品对比、3 段脱敏演示；中英两页；NoMoTo 名称不变；保留 no more tool、0 处 no more laptop；Orca/Mira 对比含来源日期、客户端/协作行与 Slack 边界；下载区列 v2.1.0 APK/DMG/console 与 SHA-256；新增三类会话设计三张卡（会话设计思想、S1 语义评分选会话（已上线，一键改开）、设计挑战 + 源码体检（优化编排三棒））；hreflang/canonical/JSON-LD；两页统计标记；设计 verifier 通过 |
 | [#978](https://github.com/halfmoon82/multiagent-autoloop/issues/978) | `web-download-stats` | Wave 2（依赖 `landing-ade-seo`） | `scripts/lib/oss-download-stats.mjs`、`scripts/site-stats-sync.mjs`、`scripts/site-publish.mjs`、`scripts/lib/oss-logs.mjs`、`test/oss-download-stats.test.mjs`、`docs/install/site-stats-ops.md` | 只统计 `dl.` 网页下载；人数/次数/今日新增；200/206 会话合并；重复日志幂等；嵌套统计栏替换；预算 50/80/100%；两页同步 |
 | [#979](https://github.com/halfmoon82/multiagent-autoloop/issues/979) | `local-web-country-routing` | Wave 3（依赖 `web-download-stats`；#961 已排在其后，本节点只改 `src/update-check.mjs`） | `src/update-check.mjs`、`test/tri-client-update-check.test.mjs` | 无 `cf-ipcountry` 时读 `/cdn-cgi/trace`；CN→OSS、US→GitHub；超时默认 OSS；显式 source 优先；`dl.` 不进白名单；App 不改 |
 | [#980](https://github.com/halfmoon82/multiagent-autoloop/issues/980) | `integration-review` | Wave 4（只读，依赖三个业务节点） | 无（files 为空） | 对照 PRD 12 条成功标准与 Spec 逐条核验；跑全量测试；P0–P2 为 0 |
@@ -46,7 +46,7 @@
 - 演示 C：手机决策卡（点选后回传）。
 - 下载卡：控制台 v2.1.0 tar.gz、Android v2.1.0 APK、macOS v2.1.0 DMG，各带 SHA-256；v2.0.0 归档保留。
 - Slack 边界：页面写“单人/小团队任务拍板更聚焦；团队协作 Slack 更强”，不写“全面超越 Slack”。
-- 三类会话设计：完整介绍见 `docs/2026-12-13-session-design.md`；现有卡片语义路由/模型分档与新增模块“会话语义路由（规划中）”分开写；本轮不实现分类器。
+- 三类会话设计：完整介绍见 `docs/2026-12-13-session-design.md`；S1 五维评分 + 一键改开已上线，页面写“已上线”；设计挑战/源码体检写明由 `opt-chain` 三棒执行。
 - 全部用 demo 项目录制，0 真实项目名、0 个人路径、0 token/密钥、0 真实用户数据；存 `docs/demo/`，人工逐帧抽查。
 
 ## 4. 依赖与冲突

@@ -55,9 +55,10 @@ function pageFacts(lang, rel, root) {
   add('budget-state', /预算耗尽|budget-exhausted/i.test(text), '预算耗尽态');
 
   add('session-design', /三类会话设计|three session designs/i.test(text), '三类会话设计段');
-  add('semantic-routing', /语义路由|semantic routing/i.test(text), '语义选路说明');
-  add('challenge-audit', /启动挑战|design challenge/i.test(text) && /源码体检|source audit/i.test(text), '启动挑战 + 源码体检');
-  add('new-module', html.includes('session-new') && /新增模块|new module/i.test(text), '新增模块标识');
+  add('semantic-routing', /S1/.test(text) && /语义|semantic/i.test(text), 'S1 语义评分说明');
+  add('challenge-audit', /设计挑战|design challenge/i.test(text) && /源码体检|source audit/i.test(text), '设计挑战 + 源码体检');
+  add('challenge-orchestrated', /优化编排|orchestration/i.test(text) && /三棒|three rounds/i.test(text), '优化编排三棒执行');
+  add('semantic-shipped', /已上线|shipped/i.test(text) && /一键|one click/i.test(text) && !/规划中/.test(text), '语义定会话已上线');
 
   add('lang-switch', html.includes('preview-en.html') || html.includes('preview.html'), '语言切换入口');
   add('comparison-link', html.includes('2026-12-13-competitor-comparison.md'), '链到完整对比');

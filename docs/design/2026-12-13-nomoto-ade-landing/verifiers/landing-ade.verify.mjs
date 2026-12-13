@@ -44,10 +44,11 @@ function inspect(name, d) {
     check('state', `${name}-apk-dmg`, d.html.includes('app-v2.1.0') && d.html.includes('desktop-v2.1.0'), `${name} 含 v2.1.0 APK/DMG`),
     check('state', `${name}-three-pkgs`, (d.html.match(/pkg-card|class="pkg"/g) || []).length >= 3, `${name} 含三端下载卡`),
     check('state', `${name}-session-design`, d.text.includes('三类会话设计') || d.text.includes('Three session designs'), `${name} 含三类会话设计`),
-    check('state', `${name}-semantic-routing`, d.text.includes('语义检查自动选路') || d.text.includes('语义路由') || d.text.includes('semantic routing'), `${name} 含语义自动选路`),
-    check('state', `${name}-challenge-audit`, (d.text.includes('启动挑战') || d.text.includes('design challenge')) && (d.text.includes('源码体检') || d.text.includes('source audit')), `${name} 含启动挑战与源码体检`),
-    check('state', `${name}-semantic-module-planned`, ((d.text.includes('新增模块') && d.text.includes('规划中')) || (d.text.includes('New module') && d.text.includes('planned'))) && d.html.includes('session-new'), `${name} 含新增模块/规划中标识`),
+    check('state', `${name}-semantic-routing`, d.text.includes('S1') && (d.text.includes('语义') || d.text.toLowerCase().includes('semantic')), `${name} 含 S1 语义评分选会话`),
+    check('state', `${name}-challenge-audit`, (d.text.includes('设计挑战') || d.text.toLowerCase().includes('design challenge')) && (d.text.includes('源码体检') || d.text.toLowerCase().includes('source audit')), `${name} 含设计挑战与源码体检`),
+    check('state', `${name}-semantic-session-shipped`, ((d.text.includes('已上线') && d.text.includes('一键')) || (d.text.toLowerCase().includes('shipped') && d.text.toLowerCase().includes('one click'))) && !d.text.includes('规划中'), `${name} 语义定会话写为已上线且页面无“规划中”`),
     check('interaction', `${name}-session-design-link`, d.html.includes('2026-12-13-session-design.md'), `${name} 链接三类会话完整介绍`),
+    check('state', `${name}-challenge-orchestrated`, (d.text.includes('优化编排') && d.text.includes('三棒')) || (d.text.toLowerCase().includes('orchestration') && d.text.includes('three rounds')), `${name} 挑战/体检写明优化编排三棒`),
   ];
 }
 
