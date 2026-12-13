@@ -15,7 +15,7 @@ const MANIFEST_PATH = join(REPO, 'docs/design/2026-12-11-dual-release-landing/de
 // 落地页主下载入口必须与仓库当前版本一致：版本号取自 package.json，
 // 否则页面停在上一版本时，「上一版本」归档链接会让写死旧版本的断言继续通过。
 const CURRENT_VERSION = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).version;
-const CURRENT_VERSION_RE = CURRENT_VERSION.replace(/\./g, '\\.');
+const CURRENT_VERSION_RE = CURRENT_VERSION.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const SYSTEM_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const hasBundledChromium = (() => {
