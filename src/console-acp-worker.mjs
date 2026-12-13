@@ -253,8 +253,13 @@ export class ConsoleWorkerRequests {
     }
     // 续接一律回到原请求的工作区：调度轮恢复项目 cwd；DAG/卡片投递等场外 resume 恢复 worker 工作区（#707/#708）。
     const reusePriorWorkspace = Boolean(body.resume && prior && !priorWorkspaceGone && !body.scheduling && !body.dagContext);
+    // 续接目标没有完成档案（首轮超时、没来得及写续接档案）时，这条请求本身仍是调度轮：
+    // worker 已从上下文认定是调度资料（schedulingLane），这里按调度身份放行规则 cwd，
+    // 否则重试每一轮都撞工作区闸门（run-44522：首轮 30 分钟超时后连续两轮被拒）。
+    const schedulingRetry = Boolean(body.resume && !prior && body.schedulingLane === true);
     const requestBody = reusePriorWorkspace
-      ? { ...body, cwd: JSON.parse(prior.binding)[0], ...(prior.scheduling ? { scheduling: true } : {}) } : body;
+      ? { ...body, cwd: JSON.parse(prior.binding)[0], ...(prior.scheduling ? { scheduling: true } : {}) }
+      : schedulingRetry ? { ...body, scheduling: true } : body;
     // 非调度原请求的工作区可能不在项目根内（DAG mirror 槽位）；只有命中已完成原请求时才放宽登记校验。
     const target = resolveWorkerLaunch(config, requestBody, { priorWorkspace: reusePriorWorkspace && !prior.scheduling });
     const launch = target.launch;
@@ -272,7 +277,7 @@ export class ConsoleWorkerRequests {
     ])).digest('hex') : null;
     const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null, ...launchBinding, ...(body.dagContext ? [body.dagContext.runId, body.dagContext.expectedAdvanceId] : [])]);
     const contextFile = this.contextFile || body.billingContextFile || null;
-    const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, body.scheduling === true, body.parentSession || null, contextFile]);
+    const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, requestBody.scheduling === true, body.parentSession || null, contextFile]);
     const existing = this.requests.get(id);
     if (existing?.cancelled) throw new Error('worker request was cancelled; refusing late startup');
     if (existing) {
@@ -281,7 +286,7 @@ export class ConsoleWorkerRequests {
     }
     let prompt = body.prompt;
     let resumeSession = null;
-    let scheduling = body.scheduling === true;
+    let scheduling = requestBody.scheduling === true;
     const repair = isReceiptRepair(prompt);
     if (body.resume) {
       // 场外 resume（card.answered 投递、裸 resume、回执修复）不重复携带 dagContext/项目 cwd：身份按启动器/命令/模型与工作区比对，
@@ -454,6 +459,7 @@ export class ConsoleWorkerRequests {
 export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
   const base = requestFn ? null : localConsoleUrl(consoleUrl);
   let scheduling = false;
+  let schedulingLane = false;
   let cwd = turn.cwd;
   let parentSession = null;
   let events = [];
@@ -510,6 +516,21 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       cwd = project;
       scheduling = true;
       parentSession = lanes[0];
+    } else if (events.length && events.every(event => typeof event.subject === 'string' && event.subject.startsWith('scheduling:'))) {
+      // 卡片退回调度的轮次（subject=scheduling:card-delegate:<卡号>）没有会话 UUID：定时复查与答复轮
+      // 只有 timer.due，detail 里也没有 project。它同样是调度轮——项目按卡号只读解析（与
+      // scheduling.message 缺 project 的兜底同一套），解析不到就沿用规则 cwd，不猜别的目录。
+      // 身份另走 schedulingLane：已有续接档案时仍按原工作区续接，只有档案缺失的重试才按调度放行。
+      const cards = [...new Set(events.map(event => Number(/^scheduling:card-delegate:([0-9]+)$/.exec(event.subject || '')?.[1])).filter(id => Number.isSafeInteger(id) && id > 0))];
+      if (cards.length === 1) {
+        const project = stateRoot ? resolveProjectFromRunCwd(stateRoot, { id: cards[0] }) : null;
+        if (typeof project === 'string' && path.isAbsolute(project)) cwd = project;
+      }
+      // 没有续接就是新的一轮：直接按调度身份跑（规则 cwd / 卡项目都已在登记内）。
+      // 带续接时先不置 identity，留给已有档案按原工作区续接；档案缺失的那条由 start() 判成
+      // 「确定续不上」，上层 worker 改开新会话，新一轮同样带着 schedulingLane 回来。
+      if (!turn.resume) scheduling = true;
+      schedulingLane = true;
     }
   }
   if (turn.access !== 'edit') throw new Error('console-acp requires explicit edit access');
@@ -570,7 +591,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       }
     } else {
       try {
-        session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, parentSession,
+        session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, schedulingLane, parentSession,
           ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
       } catch (error) {
         const gone = isDeterministicResumeRejection(error);
