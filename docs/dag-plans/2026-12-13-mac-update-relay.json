@@ -1,0 +1,39 @@
+{
+  "plan_id": "2026-12-13-mac-update-relay",
+  "title": "Mac 客户端连通控制台「软件更新」：检查并交给会话更新本地控制台与 Hub，桌面端自更新 DMG（#961）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-13",
+  "decisionRef": "conversation:64c60e35-9068-4585-a89d-79eff2b67493 2026-12-13T03:01:34Z 主人「我的修复目标是在 Mac 端也能够连通控制台，之后去更新本地控制台和 hub，同时也能更新自己的 DMG。我觉得你要分开」（回应卡 416，与 #960 通知修复分开）",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "epic_issue": 961,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/961",
+  "nodes": [
+    {
+      "id": "mac-update-relay",
+      "title": "Mac 客户端「软件更新」连通：控制台/Hub 检查更新与交给会话更新，桌面端自更新可用（#961）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#961 与调度诊断：Mac 客户端经 desktop/src/device-view.mjs desktopDevicePath 把 GET /api/update-check 映射到 /api/mobile/update-check，但服务端该路由是 App（APK）更新检查、要求 current=x.y.z，Mac 发来的控制台检查被 400 拒；GET /api/hub-update-check 不在白名单直接 403；public/update-check.mjs 把这些都显示为「无法连接控制台」。同一控制台浏览器内检查正常。「交给会话处理」走 POST /scheduling-sessions（已在白名单），桌面端自更新由 desktop/src/main.mjs checkDesktopUpdate/runDesktopUpdateDownload 实现。",
+        "output": "服务端新增设备令牌只读路由（不与 App 的 /api/mobile/update-check 冲突，如 /api/mobile/console-update-check 与 /api/mobile/hub-update-check），返回与浏览器 /api/update-check（含 source=oss|github 透传）、/api/hub-update-check 完全一致的结果；desktopDevicePath 把 /api/update-check、/api/hub-update-check 映射到新路由。实测并保证 Mac 客户端「交给会话处理」能为控制台更新与 Hub 更新创建会话（沿用既有会话与安全重启的确认流程，不新增绕过确认的写路径）；核实桌面端自身 DMG 检查/下载/校验入口在 Mac 客户端可用，发现断点一并修复。",
+        "error_behavior": "新路由只读、不带任何令牌外发、不扩大写权限（升级与重启仍须经会话与既有安全重启确认）；设备令牌无效仍 401；不改 public/ 界面文件与文案、不改 App 的 /api/mobile/update-check 语义；不发布、不打 tag、不重启服务。",
+        "acceptance_example": "npm test 与 npm --prefix desktop test 全绿；新增回归：设备令牌 GET 两个新路由结果与浏览器接口一致（含 source 参数）；desktopDevicePath('GET','/api/update-check') 与 '/api/hub-update-check' 映射到新路由；App 的 /api/mobile/update-check 行为不变；Mac「交给会话处理」创建会话的映射测试通过；桌面端自更新检查用例通过。PR 描述写明真机验收需主人在 Mac 客户端检查更新确认。",
+        "files": [
+          "src/server.mjs",
+          "desktop/src/device-view.mjs",
+          "desktop/src/main.mjs",
+          "test/mobile-update.test.mjs",
+          "test/update-check.test.mjs",
+          "desktop/test/desktop-update-check.test.mjs",
+          "desktop/test/desktop-tabs-binding.test.mjs"
+        ]
+      },
+      "issue": 961,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/961"
+    }
+  ]
+}
