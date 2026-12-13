@@ -109,3 +109,28 @@ test('生产适配器 claimHolder：读 PR 评论里的有效审阅占位，无�
   assert.equal(await gh.claimHolder(PR), 'codex-a');
   await assert.rejects(gh.claimHolder('not-a-url'), /PR 链接/);
 });
+
+test('closePr：PR 已被合并（gh 报 already merged）时回查状态并按终态返回，不抛错', async () => {
+  // 2026-12-13 dagrun-mxln28d0 card-renderer：旧 PR 被审阅链合并后，新 attempt 发新 PR 时要关闭旧 PR，
+  // gh pr close 对已合并 PR 必然失败，控制器每轮重试同一错误 30+ 次原地空转。
+  const calls = [];
+  const runner = async (cmd, args) => {
+    calls.push(args);
+    if (args[1] === 'close') throw new Error("Pull request o/r#12 can't be closed because it was already merged");
+    if (args[1] === 'view') return { stdout: JSON.stringify({ state: 'MERGED' }) };
+    return { stdout: '' };
+  };
+  const gh = createGhAdapter({ runner });
+  assert.deepEqual(await gh.closePr(PR, { comment: '被新 attempt 替代' }), { url: PR, state: 'MERGED' });
+  assert.ok(calls.some(args => args[1] === 'view'), '关闭失败后必须回查远端状态');
+});
+
+test('closePr：关闭失败且 PR 仍打开时照常抛错（不吞真实失败）', async () => {
+  const runner = async (cmd, args) => {
+    if (args[1] === 'close') throw new Error('boom');
+    if (args[1] === 'view') return { stdout: JSON.stringify({ state: 'OPEN' }) };
+    return { stdout: '' };
+  };
+  const gh = createGhAdapter({ runner });
+  await assert.rejects(gh.closePr(PR), /boom/);
+});

@@ -793,3 +793,16 @@ test('conformance merge：缺失/跨 SHA 代码审阅、缺设计结论都拒绝
   assert.ok(merged.mergeCommit);
   assert.deepEqual(t.gh.merged, [pr.prUrl]);
 });
+
+test('commitPr：旧 PR 已被合并时记终态并继续发新 PR，不再因关闭失败原地重试', async () => {
+  const t = await boot();
+  t.gh.closePr = async (url, a) => { t.gh.closed.push([url, a.comment]); return { url, state: 'MERGED' }; };
+  t.write('src/a.mjs', 'export const a = 1;\n');
+  const first = await t.pub.commitPr(t.ctx);
+  t.write('src/a.mjs', 'export const a = 2;\n');
+  const second = await t.pub.commitPr({ ...t.ctx, branch: 'feat/a-att2' });
+  assert.notEqual(second.prUrl, first.prUrl);
+  const old = t.store.getRun(t.root.runId).prs.find(pr => pr.prUrl === first.prUrl);
+  assert.equal(old.state, 'closed');
+  assert.match(old.closedNote, /already-merged/);
+});

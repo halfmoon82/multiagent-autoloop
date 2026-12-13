@@ -59,11 +59,22 @@ export function createGhAdapter({ runner = defaultRunner, cwd, gh = 'gh' } = {})
       await run(['pr', 'merge', urlOf(url), '--squash']);
       return {};
     },
+    // 关闭会因 PR 已合并/已关闭而失败（2026-12-13 dagrun-mxln28d0：旧 PR 被审阅链合并后，
+    // 新 attempt 发布时关闭旧 PR 每轮必败、节点原地重试 30+ 次）。此时回查一次远端状态，
+    // 已是 MERGED/CLOSED 就按终态返回，由调用方记录；其余失败照常抛出。
     async closePr(url, { comment } = {}) {
-      const args = ['pr', 'close', urlOf(url)];
+      const target = urlOf(url);
+      const args = ['pr', 'close', target];
       if (comment) args.push('--comment', text(comment).slice(0, 1000));
-      await run(args);
-      return { url: urlOf(url) };
+      try { await run(args); }
+      catch (error) {
+        let state = '';
+        try { state = text(JSON.parse(await run(['pr', 'view', target, '--json', 'state']) || '{}').state).toUpperCase(); }
+        catch { throw error; }
+        if (state === 'MERGED' || state === 'CLOSED') return { url: target, state };
+        throw error;
+      }
+      return { url: target, state: 'CLOSED' };
     },
   };
 }

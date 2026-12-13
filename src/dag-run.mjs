@@ -851,7 +851,7 @@ export function createRunStore({ directory } = {}) {
       });
     },
 
-    publishClosePr(runId, nodeId, prUrl, { supersededBy } = {}) {
+    publishClosePr(runId, nodeId, prUrl, { supersededBy, note } = {}) {
       return withRunLock(runId, () => {
         const run = getRun(runId);
         const check = canClosePr(run, nodeId, prUrl);
@@ -866,7 +866,7 @@ export function createRunStore({ directory } = {}) {
         const prs = run.prs.map(entry => entry.prUrl === prUrl
           ? {
               ...entry, state: 'closed',
-              closedNote: supersededBy ? `superseded-by ${supersededBy}` : 'closed-by-publish',
+              closedNote: note || (supersededBy ? `superseded-by ${supersededBy}` : 'closed-by-publish'),
               supersededBy: supersededBy ?? null, closedAt: iso(),
             }
           : entry);

@@ -191,8 +191,12 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
     const run = store.getRun(runId);
     for (const pr of (run.prs || []).filter(entry => entry.nodeId === nodeId && entry.prUrl !== newUrl && entry.state === 'open')) {
       if (!canClosePr(run, nodeId, pr.prUrl).ok) continue;
-      await gh.closePr(pr.prUrl, { comment: `被同节点新 attempt 的 PR ${newUrl} 替代（superseded-by），由 DAG publish 自动关闭。` });
-      store.publishClosePr(runId, nodeId, pr.prUrl, { supersededBy: newUrl });
+      const closed = await gh.closePr(pr.prUrl, { comment: `被同节点新 attempt 的 PR ${newUrl} 替代（superseded-by），由 DAG publish 自动关闭。` });
+      // 已被合并的旧 PR 无需也不可再关闭，但同样要落终态，否则每轮重试都会再关一次并失败。
+      store.publishClosePr(runId, nodeId, pr.prUrl, {
+        supersededBy: newUrl,
+        note: closed?.state === 'MERGED' ? `already-merged by ${newUrl}` : undefined,
+      });
     }
   };
 
