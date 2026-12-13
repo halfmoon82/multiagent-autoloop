@@ -429,3 +429,15 @@
 .sessions-decision-card.chosen:not([open]) { padding: 0.45rem 0.65rem; }
 .sessions-detail-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; width: 100%; min-height: 0; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; font-weight: 700; }
 .sessions-detail-title[aria-expanded="true"] { display: block; overflow: visible; }
+
+/* 设计挑战按钮、说明与三棒进度（浅色主题，见 docs/design/2026-12-13-mac-console-batch-baseline/refs/app-light-contrast.html） */
+.sessions-design-btn.challenge-green { background: #12805c; border-color: #0e6a4c; color: #fff; }
+.sessions-design-btn.challenge-grey,
+.sessions-design-btn.challenge-grey:disabled { background: #eef2f0; border-color: var(--line); color: #5f6d67; cursor: not-allowed; opacity: 1; }
+.sessions-challenge-reason { color: #5f6d67; }
+.sessions-challenge-steps { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 8px; }
+.sessions-challenge-step { padding: 6px 8px; border-radius: 8px; font-size: 12px; border: 1px solid #dfe6e2; background: #f1f4f3; color: #46524d; }
+.sessions-challenge-step.done { background: #e3f4ec; color: #0f3d2e; border-color: #b9e0cc; }
+.sessions-challenge-step.now { background: #fff4dc; color: #5a3d06; border-color: #f0d9a6; }
+.sessions-challenge-step.pending { background: #f1f4f3; color: #46524d; border-color: #dfe6e2; }
+.sessions-challenge-step.failed { background: #fdecea; color: #8a1f17; border-color: #f3c4bf; }
