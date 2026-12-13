@@ -115,6 +115,32 @@ const MOBILE_FILES = new Map([
 // 仅接受 kebab 名；..、非 .mjs、符号链接、realpath 逃逸一律 404。
 const MOBILE_SRC = path.join(MODULE_DIR, '..', 'mobile', 'src');
 const KEBAB_SEGMENT = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// 管理后台「检查更新」：服务端读公开发布源（不带令牌），失败如实返回 status:'error'，不抛 5xx。
+// 网络注入点 config.updateFetch 仅供测试。浏览器与 Mac 设备路由共用，保证结果一致。
+function hubUpdateCheckResult(config) {
+  return checkHubUpdate({ root: config.root, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) });
+}
+
+async function consoleUpdateCheckResult(config, url, headers) {
+  const current = readConsoleVersion();
+  if (!current) return { status: 'error', kind: 'console', current: null, error: 'unknown-version', message: '无法读取本地版本号，不能比较。' };
+  // repoPath：本控制台所在仓库根（真实路径），前端「交给会话处理」据此预选项目；不在项目列表里就不预选。
+  let repoPath = null;
+  try { repoPath = realpathSync(path.join(MODULE_DIR, '..')); } catch { /* 取不到就不预选 */ }
+  const rawSource = url.searchParams.get('source');
+  const source = rawSource === 'oss' || rawSource === 'github' ? rawSource : undefined;
+  return {
+    ...(await checkDualSourceUpdate({
+      kind: 'console',
+      current,
+      source,
+      headers,
+      ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
+    })),
+    repoPath,
+  };
+}
+
 function readMobileFile(file, root, type) {
   try {
     const relative = path.relative(root, file);
@@ -1247,29 +1273,11 @@ async function handleApi(config, req, res, url) {
     sendPluginSandboxHtml(res, entry.html);
     return true;
   }
-  // 管理后台「检查更新」：服务端读 GitHub Releases（只读公开 API，不带令牌），按 v* tag 与根 package.json 版本比较。
-  // 网络注入点 config.updateFetch 仅供测试；失败如实返回 status:'error'，不抛 5xx。
   if (req.method === 'GET' && url.pathname === '/api/hub-update-check') {
-    return jsonResponse(res, 200, await checkHubUpdate({ root: config.root, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) }));
+    return jsonResponse(res, 200, await hubUpdateCheckResult(config));
   }
   if (req.method === 'GET' && url.pathname === '/api/update-check') {
-    const current = readConsoleVersion();
-    if (!current) return jsonResponse(res, 200, { status: 'error', kind: 'console', current: null, error: 'unknown-version', message: '无法读取本地版本号，不能比较。' });
-    // repoPath：本控制台所在仓库根（真实路径），前端「交给会话处理」据此预选项目；不在项目列表里就不预选。
-    let repoPath = null;
-    try { repoPath = realpathSync(path.join(MODULE_DIR, '..')); } catch { /* 取不到就不预选 */ }
-    const rawSource = url.searchParams.get('source');
-    const source = rawSource === 'oss' || rawSource === 'github' ? rawSource : undefined;
-    return jsonResponse(res, 200, {
-      ...(await checkDualSourceUpdate({
-        kind: 'console',
-        current,
-        source,
-        headers: req.headers,
-        ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
-      })),
-      repoPath,
-    });
+    return jsonResponse(res, 200, await consoleUpdateCheckResult(config, url, req.headers));
   }
   if (req.method === 'GET' && url.pathname === '/api/session-archives') {
     const payload = await config.pollProjectionCache.getOrCompute('session-archives', async ({ previous }) => {
@@ -1568,6 +1576,13 @@ async function handleApi(config, req, res, url) {
     if (req.method === 'POST' && MOBILE_DESIGN_CHALLENGE.test(url.pathname)) return mobileDesignChallenge(config, req, res, url, device);
     if (req.method === 'POST' && url.pathname === MOBILE_SOURCE_AUDITS) return mobileStartSourceAudit(config, req, res, device);
     if (req.method === 'POST' && MOBILE_SOURCE_AUDIT_DECISION.test(url.pathname)) return mobileDecideSourceAudit(config, req, res, url, device);
+    // Mac 客户端检查控制台/Hub 更新：设备令牌只读镜像浏览器接口；/api/mobile/update-check 是 App（APK）检查，不复用。
+    if (req.method === 'GET' && url.pathname === '/api/mobile/console-update-check') {
+      return jsonResponse(res, 200, await consoleUpdateCheckResult(config, url, req.headers));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/mobile/hub-update-check') {
+      return jsonResponse(res, 200, await hubUpdateCheckResult(config));
+    }
     if (req.method === 'GET' && url.pathname === '/api/mobile/update-check') {
       const current = String(url.searchParams.get('current') || '');
       if (!/^\d+\.\d+\.\d+$/.test(current)) return jsonResponse(res, 400, { error: '缺少或不合法的 App 版本号（需为 x.y.z）' });
