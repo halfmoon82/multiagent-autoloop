@@ -28,7 +28,7 @@ export function normalizeNotificationPermission(value) {
   if (value === false) return 'denied';
   const raw = String(value ?? '').trim().toLowerCase();
   if (raw === 'granted' || raw === 'authorized' || raw === 'provisional' || raw === 'ephemeral') return 'granted';
-  if (raw === 'denied') return 'denied';
+  if (raw === 'denied' || raw === 'notdetermined' || raw === 'not_determined' || raw === 'not-determined') return 'denied';
   return 'unknown';
 }
 
@@ -75,17 +75,24 @@ export function parseNativePermissionOutput(stdout) {
   try {
     const parsed = JSON.parse(text);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const permission = normalizeNotificationPermission(parsed.permission ?? parsed.status);
+      const rawAuthStatus = redactMeta(parsed.authorizationStatus || '', 40);
+      const fromAuthStatus = rawAuthStatus ? normalizeNotificationPermission(rawAuthStatus) : 'unknown';
+      const fromPermission = normalizeNotificationPermission(parsed.permission ?? parsed.status);
+      const permission = fromAuthStatus !== 'unknown' ? fromAuthStatus : fromPermission;
+      const bundleIdentifier = parsed.bundleIdentifier ? redactMeta(parsed.bundleIdentifier, 120) : '';
       return {
         permission,
-        authorizationStatus: redactMeta(parsed.authorizationStatus || permission, 40) || permission,
+        authorizationStatus: rawAuthStatus || permission,
         alertSetting: redactMeta(parsed.alertSetting || 'unknown', 40) || 'unknown',
         soundSetting: redactMeta(parsed.soundSetting || 'unknown', 40) || 'unknown',
+        ...(bundleIdentifier ? { bundleIdentifier } : {}),
       };
     }
   } catch { /* 非 JSON 时回退到纯文本词判定 */ }
   const permission = normalizeNotificationPermission(text);
-  return { permission, authorizationStatus: permission, alertSetting: 'unknown', soundSetting: 'unknown' };
+  const compact = text.toLowerCase().replace(/[_-]/g, '');
+  const authorizationStatus = compact === 'notdetermined' ? 'notDetermined' : permission;
+  return { permission, authorizationStatus, alertSetting: 'unknown', soundSetting: 'unknown' };
 }
 
 export function resolveNotifyPermissionProbePath({

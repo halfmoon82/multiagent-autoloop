@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -23,6 +23,7 @@ import {
   createDeliveryLog,
   describeNotificationPermission,
   isPendingTodoCard,
+  normalizeNotificationPermission,
   parseNativePermissionOutput,
   probeMacNotificationPermission,
 } from '../src/notifications.mjs';
@@ -210,12 +211,13 @@ function createFakeElectron({ userDataDir = null } = {}) {
   };
 }
 
-test('原生 Swift 通知权限探针源码存在、在 arm64 macOS 可编译执行且无 bundle 时安全返回 unknown', { skip: !IS_MAC_ARM64 }, t => {
+test('原生 Swift 通知权限探针源码存在、不触发授权弹窗，无 bundle 返回 unknown，有效 bundle 内 notDetermined 不映射为 unknown', { skip: !IS_MAC_ARM64 }, t => {
   const swiftPath = path.join(desktopRoot, 'native/notify-permission.swift');
   assert.equal(existsSync(swiftPath), true, '缺少 desktop/native/notify-permission.swift');
   const source = readFileSync(swiftPath, 'utf8');
   assert.match(source, /UNUserNotificationCenter/);
   assert.match(source, /getNotificationSettings/);
+  assert.doesNotMatch(source, /requestAuthorization/, '探针只读查询权限，不得弹额外授权请求');
 
   const tmp = makeTempDir('nomoto-swift-probe-');
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -228,6 +230,186 @@ test('原生 Swift 通知权限探针源码存在、在 arm64 macOS 可编译执
   const parsed = parseNativePermissionOutput(runRes.stdout);
   assert.ok(['granted', 'denied', 'unknown'].includes(parsed.permission));
   assert.equal(parsed.permission, 'unknown', '无 .app bundle 时应诚实返回 unknown 而非假定 granted');
+  assert.equal(parsed.authorizationStatus, 'noBundleIdentifier');
+
+  // 置于带 CFBundleIdentifier 的最小 .app 包内并用同一标识签名：首次未授权（notDetermined）不得映射为 unknown
+  const testBundleId = `cool.autoloop.nomoto.probe-test-${process.pid}`;
+  const appDir = path.join(tmp, 'ProbeTest.app');
+  const macosDir = path.join(appDir, 'Contents/MacOS');
+  mkdirSync(macosDir, { recursive: true });
+  writeFileSync(
+    path.join(appDir, 'Contents/Info.plist'),
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>notify-permission</string>
+  <key>CFBundleIdentifier</key><string>${testBundleId}</string>
+  <key>CFBundleName</key><string>ProbeTest</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1.0.0</string>
+</dict></plist>
+`,
+  );
+  const bundledProbe = path.join(macosDir, 'notify-permission');
+  copyFileSync(compiled, bundledProbe);
+  const signBundled = spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', '--identifier', testBundleId, bundledProbe], { encoding: 'utf8' });
+  assert.equal(signBundled.status, 0, `codesign 签名包内探针失败: ${signBundled.stderr}`);
+
+  const bundledRun = spawnSync(bundledProbe, [], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(bundledRun.status, 0, `包内探针执行失败: ${bundledRun.stderr}`);
+  const bundledParsed = parseNativePermissionOutput(bundledRun.stdout);
+  assert.equal(bundledParsed.authorizationStatus, 'notDetermined');
+  assert.notEqual(bundledParsed.permission, 'unknown', 'notDetermined 必须与读不到区分，不得映射为 unknown');
+  assert.equal(bundledParsed.permission, 'denied', 'notDetermined 应按既有三态口径映射到 denied（未授权）以引导首次授权');
+  assert.equal(bundledParsed.bundleIdentifier, testBundleId);
+});
+
+test('三态映射契约：authorized→granted、denied→denied、notDetermined→denied（不归为 unknown），读不到仍为 unknown', async t => {
+  assert.equal(normalizeNotificationPermission('authorized'), 'granted');
+  assert.equal(normalizeNotificationPermission('provisional'), 'granted');
+  assert.equal(normalizeNotificationPermission('ephemeral'), 'granted');
+  assert.equal(normalizeNotificationPermission('denied'), 'denied');
+  assert.equal(normalizeNotificationPermission('notDetermined'), 'denied');
+  assert.equal(normalizeNotificationPermission('not_determined'), 'denied');
+  assert.equal(normalizeNotificationPermission('unknown'), 'unknown');
+  assert.equal(normalizeNotificationPermission('noBundleIdentifier'), 'unknown');
+  assert.equal(normalizeNotificationPermission('timeout'), 'unknown');
+
+  const authOut = parseNativePermissionOutput(JSON.stringify({
+    permission: 'granted',
+    authorizationStatus: 'authorized',
+    alertSetting: 'enabled',
+    soundSetting: 'enabled',
+  }));
+  assert.equal(authOut.permission, 'granted');
+  assert.equal(authOut.authorizationStatus, 'authorized');
+
+  const deniedOut = parseNativePermissionOutput(JSON.stringify({
+    permission: 'denied',
+    authorizationStatus: 'denied',
+    alertSetting: 'disabled',
+    soundSetting: 'disabled',
+  }));
+  assert.equal(deniedOut.permission, 'denied');
+  assert.equal(deniedOut.authorizationStatus, 'denied');
+
+  // 新旧探针输出 notDetermined 均不得映射为 unknown
+  const notDetNew = parseNativePermissionOutput(JSON.stringify({
+    permission: 'denied',
+    authorizationStatus: 'notDetermined',
+    alertSetting: 'notSupported',
+    soundSetting: 'notSupported',
+  }));
+  assert.equal(notDetNew.permission, 'denied');
+  assert.equal(notDetNew.authorizationStatus, 'notDetermined');
+
+  const notDetLegacy = parseNativePermissionOutput(JSON.stringify({
+    permission: 'unknown',
+    authorizationStatus: 'notDetermined',
+  }));
+  assert.equal(notDetLegacy.permission, 'denied');
+  assert.equal(notDetLegacy.authorizationStatus, 'notDetermined');
+
+  const notDetText = parseNativePermissionOutput('notDetermined');
+  assert.equal(notDetText.permission, 'denied');
+  assert.equal(notDetText.authorizationStatus, 'notDetermined');
+
+  // 真正读不到保持 unknown
+  const unreadable = parseNativePermissionOutput(JSON.stringify({
+    permission: 'unknown',
+    authorizationStatus: 'noBundleIdentifier',
+  }));
+  assert.equal(unreadable.permission, 'unknown');
+  assert.equal(unreadable.authorizationStatus, 'noBundleIdentifier');
+  assert.equal(parseNativePermissionOutput('').permission, 'unknown');
+
+  // 既有文案口径：notDetermined 展示「通知：未授权」，真正读不到才展示「无法确认通知权限」
+  const notDetDesc = describeNotificationPermission('notDetermined');
+  assert.equal(notDetDesc.state, 'denied');
+  assert.equal(notDetDesc.label, '通知：未授权');
+  assert.equal(notDetDesc.actionLabel, '打开系统通知设置');
+  assert.equal(describeNotificationPermission('unknown').label, '无法确认通知权限');
+
+  // 主进程集成：native-probe 返回 notDetermined 时界面为 denied（未授权）而非 unknown，
+  // 且不因未决定误抑制首次通知投递，同时 show 回调也不误标为 granted；真正 denied 仍抑制。
+  const dir = makeTempDir('nomoto-notify-notdet-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '主力控制台' });
+  t.after(async () => { await server.close(); });
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '主力控制台',
+  });
+
+  const fake = createFakeElectron({ userDataDir: dir });
+  let nextProbe = {
+    permission: 'denied',
+    authorizationStatus: 'notDetermined',
+    alertSetting: 'notSupported',
+    soundSetting: 'notSupported',
+    source: 'native-probe',
+  };
+  const app = createDesktopApp({
+    bindingStore,
+    electron: fake.electron,
+    pollIntervalMs: 0,
+    authenticate: async () => true,
+    checkNotificationPermission: () => nextProbe,
+    dataDir: dir,
+  });
+  await app.start();
+
+  assert.equal(app.getStateSnapshot().notificationPermission, 'denied');
+  assert.equal(app.notifier.getNotificationPermissionDetail().authorizationStatus, 'notDetermined');
+  const trayNotDet = fake.getTray().menu.template;
+  assert.ok(trayNotDet.some(item => item.label?.includes('通知：未授权')), 'notDetermined 时菜单栏应提示未授权以引导首次开启');
+  assert.ok(!trayNotDet.some(item => item.label?.includes('无法确认通知权限')), 'notDetermined 不得再显示无法确认通知权限');
+
+  // notDetermined 下普通待办通知仍可派发以触发系统首次通知注册，且 show 回调不误判为 granted
+  server.setState({
+    cards: [{ id: 1, state: 'open', title: '首次待办提醒', project: 'demo', createdAt: '2026-12-13T01:00:00Z' }],
+    nodeEvents: [],
+  });
+  await app.notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 1, 'notDetermined 下首次待办通知不应被静默抑制');
+  fake.notifications[0].emit('show');
+  assert.equal(app.getStateSnapshot().notificationPermission, 'denied', 'show 回调不得在 notDetermined 时误改为 granted');
+
+  // 切换为系统明确拒绝（denied）后，普通通知应被抑制
+  nextProbe = {
+    permission: 'denied',
+    authorizationStatus: 'denied',
+    alertSetting: 'disabled',
+    soundSetting: 'disabled',
+    source: 'native-probe',
+  };
+  await app.notifier.refreshNotificationPermission();
+  assert.equal(app.getStateSnapshot().notificationPermission, 'denied');
+  assert.equal(app.notifier.getNotificationPermissionDetail().authorizationStatus, 'denied');
+  server.setState({
+    cards: [
+      { id: 1, state: 'open', title: '首次待办提醒', project: 'demo', createdAt: '2026-12-13T01:00:00Z' },
+      { id: 2, state: 'open', title: '拒绝后新增待办', project: 'demo', createdAt: '2026-12-13T01:01:00Z' },
+    ],
+    nodeEvents: [],
+  });
+  await app.notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 1, '明确 denied 后普通通知应继续抑制');
+
+  // 系统开启后探针返回 authorized → granted
+  nextProbe = {
+    permission: 'granted',
+    authorizationStatus: 'authorized',
+    alertSetting: 'enabled',
+    soundSetting: 'enabled',
+    source: 'native-probe',
+  };
+  await app.notifier.refreshNotificationPermission();
+  assert.equal(app.getStateSnapshot().notificationPermission, 'granted');
+  assert.ok(fake.getTray().menu.template.some(item => item.label?.includes('通知：已授权')));
 });
 
 test('权限三态提示与菜单一致：探针不可用显示「无法确认通知权限」而非「已开启」，一键打开系统通知设置', async t => {
