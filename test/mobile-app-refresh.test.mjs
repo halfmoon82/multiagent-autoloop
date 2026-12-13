@@ -645,3 +645,31 @@ test('重连接线行为：error→online 恰好派发一次各页重载，启�
   assert.equal(fresh.connection, 'online');
   assert.equal(bootOnline, 0, '启动首连不重复取数');
 });
+
+test('下拉刷新重连：控制器已 stop 时 manualRetry({ force: true }) 仍可探测恢复并恰好触发一次重载', async () => {
+  const state = new ShellState();
+  state.setToken('tok');
+  state.unlockSuccess();
+  let fail = true;
+  let online = 0;
+  const controller = createReconnectController({
+    state,
+    probe: async () => {
+      if (fail) {
+        const error = new MobileShellError('NETWORK', '无法连接控制台');
+        state.connectFailure(error.message);
+        throw error;
+      }
+      state.connectSuccess();
+    },
+    onChange: (previous, next) => { if (reloadAfterReconnect(previous, next)) online += 1; },
+    setTimer: () => 0,
+    clearTimer: () => {},
+    heartbeatMs: 0,
+  });
+  assert.equal(await controller.attempt(), false);
+  controller.stop();
+  fail = false;
+  assert.equal(await controller.manualRetry({ force: true }), true);
+  assert.equal(online, 1, '恢复后恰好派发一次各页重载');
+});

@@ -36,4 +36,15 @@
   margin: 0 0 0.8rem; padding: 0.7rem 0.8rem; background: #fef2f2; border: 1px solid #fecaca;
   color: #b91c1c; border-radius: 0.6rem; font-size: 0.88rem;
 }
-.reconnect-panel button { width: 100%; min-height: 48px; }
+.reconnect-actions { display: flex; flex-wrap: wrap; gap: 0.55rem; }
+.reconnect-actions button { flex: 1 1 8rem; min-height: 48px; }
+.reconnect-panel button.secondary {
+  background: var(--card, #fff); color: var(--ink, #0f3d2e); border: 1px solid var(--ink, #0f3d2e); font-weight: 600;
+}
+.reconnect-panel .reconnect-retry-error {
+  margin: 0.65rem 0 0; font-size: 0.84rem; color: #b91c1c; overflow-wrap: anywhere;
+}
+.reconnect-switcher-head { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; margin-bottom: 0.45rem; }
+.reconnect-switcher-head h3 { margin: 0; font-size: 1rem; }
+.reconnect-switcher-head button { width: auto; min-height: 40px; padding: 0 0.9rem; }
+.reconnect-panel .console-card.is-current .console-dot { background: #dc2626; }

@@ -134,7 +134,7 @@ export class ShellState {
   }
   canShowMain() { return this.phase === 'unlocked'; }
   setToken(token) { this.token = token ?? null; this.needsBind = !this.token; }
-  clearToken() { this.token = null; this.needsBind = true; this.device = null; }
+  clearToken() { this.token = null; this.needsBind = true; this.device = null; this.unreachable = false; }
 
   beginUnlock() { this.phase = 'unlocking'; this.lockError = null; }
   unlockSuccess(device = null) { this.phase = 'unlocked'; this.lockError = null; if (device) this.device = device; }
@@ -810,13 +810,19 @@ export function createReconnectController({
   unreachableAfter = 5,
   heartbeatMs = 30000,
   isVisible = () => true,
+  inFlightTimeoutMs = REQUEST_TIMEOUT_MS,
+  now = () => Date.now(),
 } = {}) {
   if (!state || typeof probe !== 'function') throw new TypeError('createReconnectController 需要 state 与 probe');
   let retryTimer = null;
   let heartbeatTimer = null;
   let inFlight = null;
+  let inFlightStartedAt = 0;
+  let probeSeq = 0;
+  let activeToken = 0;
   let stopped = false;
   let nextDelayMs = null;
+  let lastError = null;
   // 最近一次「已结算」的连接态：探测成功/失败或明确离线时更新。
   // 重载判定必须比它而不是 state.connection —— attempt() 先 retry() 把状态改成 connecting，
   // 探测内部又 connectSuccess() 改回 online，直接比 connection 永远看不到 error/offline→online
@@ -826,6 +832,7 @@ export function createReconnectController({
   const clearRetry = () => { if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; } nextDelayMs = null; };
   const clearHeartbeat = () => { if (heartbeatTimer !== null) { clearTimer(heartbeatTimer); heartbeatTimer = null; } };
   const active = () => !stopped && state.canShowMain() && !state.needsBind;
+  const isStale = () => inFlight !== null && inFlightTimeoutMs > 0 && (now() - inFlightStartedAt >= inFlightTimeoutMs);
 
   const scheduleRetry = delay => {
     clearRetry();
@@ -843,28 +850,44 @@ export function createReconnectController({
   };
 
   const controller = {
-    /** 发起一次连接探测；同一时刻只跑一个探测，重复触发复用同一个。 */
-    attempt({ heartbeat = false } = {}) {
-      if (stopped) return Promise.resolve(false);
-      if (inFlight) return inFlight;
+    /** 发起一次连接探测；同一时刻只跑一个探测，重复触发复用同一个；force 或在途超时时跳过旧 Promise 发起新探测。 */
+    attempt({ heartbeat = false, force = false } = {}) {
+      if (stopped) {
+        if (!force) return Promise.resolve(false);
+        stopped = false;
+      }
+      if (inFlight && !force && !isStale()) return inFlight;
       clearRetry();
       clearHeartbeat();
+      const token = ++probeSeq;
+      activeToken = token;
       const wasUnreachable = state.unreachable;
       const settledBefore = settled;
       // 心跳只在已在线时静默探测，不把状态条闪成「正在连接」。
       const delay = heartbeat && state.connection === 'online' ? null : state.retry();
       if (delay !== null) onChange(settledBefore, state.connection);
-      inFlight = (async () => {
+      inFlightStartedAt = now();
+      const run = (async () => {
         try {
           await probe();
-          if (state.connection !== 'online') state.connectSuccess();
+          if (activeToken !== token) return false;
+          if (state.connection !== 'online' || state.unreachable) state.connectSuccess();
           settled = 'online';
+          lastError = null;
           onChange(settledBefore, settled);
           if (wasUnreachable) resumePage(); // 恢复后回到原来的页面，不停留在错误页
           scheduleHeartbeat();
           return true;
         } catch (error) {
-          if (state.connection === 'connecting' || state.connection === 'online') state.connectFailure(error?.message || '连接失败，请重试', error?.status ?? null);
+          if (activeToken !== token) {
+            // 被新探测取代的旧探测迟到失败：若新探测已恢复在线，不得把连接态打回 error（401 授权失效除外）。
+            if (settled === 'online' && !state.needsBind && state.connection !== 'online') state.connectSuccess();
+            return false;
+          }
+          const message = error?.message || '连接失败，请重试';
+          if (state.connection === 'connecting' || state.connection === 'online') state.connectFailure(message, error?.status ?? null);
+          lastError = message;
+          if (state.needsBind) state.unreachable = false;
           if (shouldAutoRetry(error, state) && !stopped) {
             if (state.retryAttempt >= unreachableAfter) state.unreachable = true;
             scheduleRetry(delay ?? state.nextRetryDelay());
@@ -873,18 +896,29 @@ export function createReconnectController({
           onChange(settledBefore, settled);
           return false;
         } finally {
-          inFlight = null;
+          if (inFlight === run) {
+            inFlight = null;
+            inFlightStartedAt = 0;
+          }
         }
       })();
-      return inFlight;
+      inFlight = run;
+      return run;
     },
-    /** 立即重试（重连页按钮）：不清退避计数，立刻探测一次。 */
-    manualRetry() { return controller.attempt(); },
+    /** 立即重试（重连页按钮）：任何状态下都重新启用并探测；force:true 或在途超时不复用旧 Promise。 */
+    manualRetry({ force = false } = {}) {
+      stopped = false;
+      return controller.attempt({ force });
+    },
+    /** 强制发起一次新探测（跳过挂住的在途 Promise）。 */
+    forceProbe() {
+      return controller.manualRetry({ force: true });
+    },
     /** 切回前台：立即探测，不等退避计时。 */
     onForeground() { if (active()) return controller.attempt(); return Promise.resolve(false); },
     /** 页面请求连不上控制台：在线态下立即探测，进入退避重连。 */
     onTransportError() {
-      if (active() && state.connection === 'online' && !inFlight) return controller.attempt();
+      if (active() && state.connection === 'online' && (!inFlight || isStale())) return controller.attempt();
       return Promise.resolve(false);
     },
     /** 系统报网络断开：标记离线；旧鸿蒙 WebView 的 online 事件不可靠，仍按退避排一次探测兜底。 */
@@ -903,7 +937,7 @@ export function createReconnectController({
       return controller.attempt();
     },
     start() { stopped = false; },
-    stop() { stopped = true; clearRetry(); clearHeartbeat(); },
+    stop() { stopped = true; activeToken = ++probeSeq; inFlight = null; inFlightStartedAt = 0; clearRetry(); clearHeartbeat(); },
     view() {
       return {
         connection: state.connection,
@@ -911,10 +945,21 @@ export function createReconnectController({
         attempt: state.retryAttempt,
         nextDelayMs,
         retrying: retryTimer !== null || Boolean(inFlight),
+        probing: Boolean(inFlight),
+        error: state.error || lastError || null,
       };
     },
   };
   return controller;
+}
+
+/** 本地时区 HH:MM:SS 重试失败文案（不用 UTC，避免与用户设备时间相差 8 小时）。 */
+export function formatReconnectFailure(reason, nowDate = new Date()) {
+  const d = nowDate instanceof Date ? nowDate : new Date(nowDate);
+  const pad = n => String(n).padStart(2, '0');
+  const hhmmss = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const text = String(reason || '').trim() || '无法连接控制台，请检查网络或地址';
+  return `${hhmmss} 重试失败：${text}`;
 }
 
 /** 重连状态文案（与设计稿一致）：重连中（第 N 次，退避 X 秒后重试）· 已保留当前页面与输入。 */
