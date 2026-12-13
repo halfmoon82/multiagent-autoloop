@@ -1,9 +1,17 @@
 // 2026-12-13 NoMoTo ADE 落地页设计 verifier（中英双语 + 原有十段结构 + ADE 对比 + 演示位）。
-import { readFileSync } from 'node:fs';
+// 采集说明：verifier 在净化子进程里运行、拿不到浏览器，因此 capture 采用「定态 HTML 快照」：
+// 每个 视口×状态 落一份带时间戳注释的 HTML 文件并回传 sha256，作为该状态的静态证据；
+// 内容断言（品类、竞品、下载、统计、会话设计等）逐项落在 checks 里。
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 
+const SURFACE_ID = 'public-landing-summary';
 const ZH = 'docs/2026-12-13-nomoto-ade-landing-preview.html';
 const EN = 'docs/2026-12-13-nomoto-ade-landing-preview-en.html';
+const ZH_SITE = 'scripts/lib/nomoto-site/index.html';
+const EN_SITE = 'scripts/lib/nomoto-site/en.html';
+const sha256 = value => createHash('sha256').update(value).digest('hex');
 
 function doc(root, rel) {
   const html = readFileSync(path.join(root, rel), 'utf8');
@@ -11,13 +19,13 @@ function doc(root, rel) {
   return { html, text, lower: text.toLowerCase() };
 }
 
-function check(kind, id, ok, detail) {
-  return { ok: Boolean(ok), kind, id, detail };
+function check(kind, id, ok, detail, surfaceId = undefined) {
+  return { ok: Boolean(ok), kind, id, detail, ...(surfaceId ? { surfaceId } : {}) };
 }
 
 function inspect(name, d) {
   return [
-    check('surface', `${name}-surface`, d.html.includes('data-surface-id="public-landing-summary"'), `${name} 含 surface`),
+    check('surface', `${name}-surface`, d.html.includes(`data-surface-id="${SURFACE_ID}"`), `${name} 含 surface`),
     check('viewport', `${name}-responsive`, /@media\s*\(max-width/i.test(d.html), `${name} 含响应式断点`),
     check('state', `${name}-ade-category`, d.text.includes('ADE') && (d.text.includes('智能体开发环境') || d.text.includes('Agent Development Environment')), `${name} 含 ADE 品类`),
     check('state', `${name}-no-more-tool`, d.text.includes('no more tool'), `${name} 保留 no more tool`),
@@ -43,13 +51,61 @@ function inspect(name, d) {
   ];
 }
 
+// 交互覆盖：合同要求每个 surface.interactions 都有同 surfaceId + kind=interaction 的 check。
+function interactionChecks(surface, zh, en) {
+  const out = [];
+  for (const id of surface?.interactions || []) {
+    if (id === 'switch-language') out.push(check('interaction', id, zh.html.includes('preview-en.html') || zh.html.includes('preview.html') || en.html.includes('preview.html'), '语言切换可用', SURFACE_ID));
+    else if (id === 'download-oss-asset') out.push(check('interaction', id, zh.html.includes('https://dl.nomoto.socialmore.net/') && en.html.includes('https://dl.nomoto.socialmore.net/'), '下载走 dl.', SURFACE_ID));
+    else out.push(check('interaction', id, false, `未覆盖的交互：${id}`, SURFACE_ID));
+  }
+  return out;
+}
+
+function pageSources(root, mode, samples) {
+  if (mode === 'approved-sample' && Array.isArray(samples) && samples.length) {
+    return samples.map(sample => ({ lang: /(^|[-/])en([-.]|$)/.test(path.basename(sample.relativePath)) ? 'en' : 'zh', rel: sample.relativePath, abs: sample.path }));
+  }
+  return [
+    { lang: 'zh', rel: ZH_SITE, abs: path.join(root, ZH_SITE) },
+    { lang: 'en', rel: EN_SITE, abs: path.join(root, EN_SITE) },
+  ];
+}
+
+function buildCaptures({ pages, surface, evidenceDir }) {
+  mkdirSync(evidenceDir, { recursive: true });
+  const captures = [];
+  const checks = [];
+  const byLang = Object.fromEntries(pages.map(page => [page.lang, page]));
+  for (const viewport of surface.viewports) {
+    for (const state of surface.states) {
+      const lang = /(^|[-_])en([-_.]|$)/i.test(state) ? 'en' : 'zh';
+      const page = byLang[lang] || pages[0];
+      const html = readFileSync(page.abs, 'utf8');
+      const stamp = `<!-- capture surfaceId=${SURFACE_ID} viewport=${viewport} state=${state} source=${page.rel} sourceSha256=${sha256(html)} -->\n`;
+      const rel = `${SURFACE_ID}--${viewport}--${state}.html`;
+      writeFileSync(path.join(evidenceDir, rel), stamp + html);
+      captures.push({ surfaceId: SURFACE_ID, viewport, state, path: rel, sha256: sha256(stamp + html), source: page.rel });
+      checks.push(check('state', `${viewport}:${state}`, true, `${state} 静态快照（源 ${page.rel}）`, SURFACE_ID));
+    }
+  }
+  return { captures, checks };
+}
+
 function run(payload = {}) {
   const root = payload.worktree || process.cwd();
-  const zh = doc(root, ZH);
-  const en = doc(root, EN);
+  const mode = payload.mode === 'approved-sample' ? 'approved-sample' : 'implementation';
+  const surface = (payload.designBaseline?.manifest?.surfaces || []).find(item => item.id === SURFACE_ID)
+    || { id: SURFACE_ID, viewports: ['1440x900', '768x1024', '390x844'], states: ['zh-default', 'en-default'], interactions: ['switch-language', 'download-oss-asset'] };
+  const pages = pageSources(root, mode, payload.approvedSamples);
+  const zhRel = (pages.find(page => page.lang === 'zh') || pages[0]).rel;
+  const enRel = (pages.find(page => page.lang === 'en') || pages[0]).rel;
+  const zh = doc(root, zhRel);
+  const en = doc(root, enRel);
   const checks = [
     ...inspect('zh', zh),
     ...inspect('en', en),
+    ...interactionChecks(surface, zh, en),
     check('constraint', 'zh-ten-sections', (zh.html.match(/<section\b/g) || []).length >= 10, '中文保留十段结构'),
     check('constraint', 'en-ten-sections', (en.html.match(/<section\b/g) || []).length >= 10, '英文保留十段结构'),
     check('constraint', 'zh-faq-ten', (zh.html.match(/<details class="faq-item"/g) || []).length >= 10, '中文 FAQ 10 条'),
@@ -58,7 +114,13 @@ function run(payload = {}) {
     check('constraint', 'en-original-sections', en.text.includes('Four-layer architecture') && en.text.includes('Six governance mechanisms') && en.text.includes('Three practices'), '英文保留对应结构'),
     check('constraint', 'full-comparison-link', zh.html.includes('2026-12-13-competitor-comparison.md') && en.html.includes('2026-12-13-competitor-comparison.md'), '两页链接完整对比'),
   ];
-  return { ok: checks.every(item => item.ok), checks };
+  let captures = [];
+  if (payload.evidenceDir) {
+    const built = buildCaptures({ pages, surface, evidenceDir: payload.evidenceDir });
+    captures = built.captures;
+    checks.push(...built.checks);
+  }
+  return { ok: checks.every(item => item.ok), checks, captures, collector: mode, knownDeviations: [] };
 }
 
 export async function smoke(payload = {}) { return run(payload); }

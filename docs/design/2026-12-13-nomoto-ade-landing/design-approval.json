@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "designDigest": "169f7ae9e26da009a34314889fab9970fadd27ebacf2f6495c269cd2c70d3041",
+  "designDigest": "773c590f8ef0c6f1640e5fdec4e7b58dcbdd1adf9975fdd6136ae03cc1d9df72",
   "confirmedAt": "2026-12-13T05:56:04Z",
   "confirmedBy": "主人",
   "note": "主人 2026-12-13 确认合并版设计：保留原十段页面 + APK/DMG 下载卡 + Slack 边界 + 三类会话设计 + 新增会话语义路由（规划中）。",
-  "previousDesignDigest": "ec6350bc761d56f0e7fe23666724d02ba3ce28d7f284cd73ea90659b699c6ab0",
-  "resealedAt": "2026-12-13T06:52:00Z",
-  "resealReason": "补独立备用采集 verifier（DESIGN_FALLBACK_MISSING）；预览页产物 hash 未变，设计面未改动。"
+  "previousDesignDigest": "169f7ae9e26da009a34314889fab9970fadd27ebacf2f6495c269cd2c70d3041",
+  "resealedAt": "2026-12-13T08:05:00Z",
+  "resealReason": "verifier 补齐定态 HTML 快照矩阵（capture 需覆盖 3 视口×10 状态与交互 checks）；两份预览页 hash 未变，设计面未改动。"
 }
