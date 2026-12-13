@@ -1,0 +1,101 @@
+{
+  "plan_id": "2026-12-13-open-factory-fusion",
+  "title": "Open Factory 规格减阻融合与设计挑战自包含修补（Epic #969）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-13",
+  "decisionRef": "conversation:f7498a41-e304-4c9c-af09-620229b6d55a 主人于 2026-12-13T12:11+08:00 回复「已确认计划放行」（经三棒挑战 opt-2e1fe3a32d5238abeb08a4d9 核验补漏）",
+  "documents": {
+    "prd": "docs/2026-12-13-open-factory-fusion-prd.md",
+    "spec": "docs/2026-12-13-open-factory-fusion-spec.md",
+    "issues": "docs/2026-12-13-open-factory-fusion-issues.md"
+  },
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "epic_issue": 969,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/969",
+  "nodes": [
+    {
+      "id": "challenge-context-and-readonly-git",
+      "title": "补齐未放行设计挑战方案物化、引用报告冻结与只读 git 白名单对齐（#970）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "已确认 PRD、Spec §2.1 与三棒挑战实证（opt-2e1fe3a32d5238abeb08a4d9）：现网 src/server.mjs triggerDesignChallengeAction 在 planApproved:false 时仅向 sweeper.register 传 digest 而未物化会话内方案正文；src/opt-chain-sweep.mjs resolveChainLockedFiles 漏冻不含 prd|spec|design|issues|plan 词根的引用 docs/** 文档；src/session-permission.mjs isReadOnlyInspectionCommand 白名单未放行挑战提示词列出的只读 git 子命令；docs/architecture.md 第 60 行与现网权限实现漂移。",
+        "output": "1) 在 src/opt-chain.mjs 新增与 computeDesignPlanDigest 同源的方案提取纯函数（脱敏且有界截断并绑定同一 digest），由 src/server.mjs 与 src/opt-chain-sweep.mjs 在 design-challenge 冻结快照创建时将其物化进快照 worktree 内固定只读相对路径（绝不写回主工作区），并在 buildOptStagePrompt 显式声明该路径、planDigest、snapshotCommit 与冻结文档清单；2) 扩展 resolveChainLockedFiles 纳入会话消息及主工作区 docs/fix-ledger.jsonl 条目引用的全部仓内存在 docs/** 普通文件（保留 5MB 上限与防符号链接逃逸校验）；3) 在 src/session-permission.mjs isReadOnlyInspectionCommand 中补入 fail-closed 的 isGitReadOnly（仅放行无副作用全局参数下的 git status/diff/log/show/rev-parse/ls-files/ls-tree，拒绝 -c/-C/--exec-path/--git-dir/--work-tree/--output/--ext-diff/--textconv/ext:: 等）；4) 同步更新 docs/architecture.md 第 60 行关于 design 会话与 readOnlyWorker 二次只读覆写的描述。",
+        "error_behavior": "方案正文缺失或计算的 digest 与请求不一致时直接报错拒绝发起空哈希盲审，已回传或失败均不自动改变会话 planApproved 状态；冻结快照严禁拷贝越出项目根目录的符号链接或超过 5MB 的单文档；isGitReadOnly 对任何未知子命令、写标志或元字符一律 fail closed 拒绝，保留 runOptChainStage 工具被拒后的单次文字追问回传兜底；绝不改动 Hub 上游核心或任何图形界面文件。",
+        "acceptance_example": "单测覆盖：未落盘设计会话发起 design-challenge 时快照 worktree 内可读到绑定 digest 的方案正文与未跟踪引用 docs/** 报告且主工作区未被写脏、材料缺失/挑战中方案变更明确报错、前序证据超长截断脱敏与工具被拒后文字兜底回传；isReadOnlyInspectionCommand 放行安全只读 git 子命令并硬拒 -c/--exec/--output/push/commit/reset 等；npm test 与 git diff --check 全绿。",
+        "files": [
+          "src/opt-chain.mjs",
+          "src/opt-chain-sweep.mjs",
+          "src/server.mjs",
+          "src/session-permission.mjs",
+          "docs/architecture.md",
+          "test/opt-chain-frozen-snapshot.test.mjs",
+          "test/opt-chain-split.test.mjs",
+          "test/opt-chain.test.mjs",
+          "test/session-permission-matrix.test.mjs"
+        ]
+      },
+      "issue": 970,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/970"
+    },
+    {
+      "id": "dag-receipt-verify-rework-feedback",
+      "title": "补齐回执非阻塞诊断、验证 stderr 反馈、审阅返工直达与台账范围对齐（#971）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "已确认 PRD、Spec §2.2、docs/2026-12-13-open-factory-console-investigation.md 与 docs/2026-12-13-open-factory-runtime-audit.md：现网 Hub 终态无生效 advance 时直落 attempts-exhausted / no-valid-advance 未留回执被拒分类；src/dag-runtime.mjs defaultRunTests 仅采 stdout 漏采 stderr 与超时标记，src/dag-publish.mjs 单测失败短路未标设计验证 not-run；src/dag-controller.mjs outcome:rework 重派 dev 与 rework-cycle 复审未注入上轮审阅回执阻断摘要，且调用 buildLedgerInjection 仅传 node.contract.files 未合并顶层 node.files。",
+        "output": "1) 在 src/dag-runtime.mjs、src/dag-run.mjs 与 src/dag-controller.mjs 为 Hub 终态无生效 advance（no-valid-advance 与 hub-terminal-slot-release）生成有界去敏只读诊断 receiptDiag（区分 no-receipt、malformed-receipt、advance-id-mismatch、id-mismatch、attempt-mismatch、terminal-run、unknown，线索 <=200 字脱敏），挂入节点/run 状态并供重派提示词与终态报告只读展示；2) 扩展 defaultRunTests 同时采集 stderr+stdout、退出码及超时/信号标记（总长 <=2000 字并经 verificationTail 脱敏），在 src/dag-publish.mjs 与控制器反馈中将前置单测未过短路跳过的设计验证显式标记为 not-run；3) 在 src/dag-controller.mjs 记录代码审阅 rework 回执去敏摘要（受审 head、p0..p3 计数、tests 阻断要点），并在 outcome:rework 重派 dev 与 rework-cycle 复审 review 的 prompt() 中有界注入，同时在审阅回执指引中明确写清阻断定位与复验条件；4) 控制器调用 src/scheduling-context.mjs buildLedgerInjection 时合并 node.contract.files 与顶层 node.files（保留目录末尾 / 前缀匹配），并在 test/dag-plan.test.mjs 锁定未声明新字段的存量计划 createPlanDigest 逐字节不变。",
+        "error_behavior": "receiptDiag 与返工提示拼装异常必须 try/catch 静默降级为 unknown 或空串（观测 fail-open），绝不阻塞控制器 tick、重试计数、换打法阶梯或槽位释放；独立审阅、按受审 SHA 合并与设计验证合并防线维持 fail-closed（not-run 仍不可合并）；严禁向 loadNativePlan 未声明字段填充默认键或向已批计划 JSON 回写运行期推导数据；绝不改 Hub 上游核心、不新增人工确认卡或通用模型打分门。",
+        "acceptance_example": "单测覆盖：receiptDiag 全部确定性类别、凭据脱敏与异常静默降级；defaultRunTests 捕获 stderr 断言栈与超时信号、2000 字截断脱敏及单测失败时设计验证标为 not-run；outcome:rework 重派 dev 与 rework-cycle 复审提示词携带上轮受审 head、分级计数与脱敏阻断摘要，跨 SHA 仍强制重审；buildLedgerInjection 合并顶层 node.files 命中 Open Factory 台账决策；存量计划 createPlanDigest 逐字节不变；npm test 与 git diff --check 全绿。",
+        "files": [
+          "src/dag-runtime.mjs",
+          "src/dag-run.mjs",
+          "src/dag-controller.mjs",
+          "src/dag-publish.mjs",
+          "src/scheduling-context.mjs",
+          "test/dag-runtime.test.mjs",
+          "test/dag-run.test.mjs",
+          "test/dag-controller.test.mjs",
+          "test/dag-controller-rework.test.mjs",
+          "test/dag-final-report.test.mjs",
+          "test/dag-plan.test.mjs",
+          "test/scheduling-context.test.mjs"
+        ]
+      },
+      "issue": 971,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/971"
+    },
+    {
+      "id": "integration-review",
+      "title": "Open Factory 规格减阻融合与挑战自包含整链只读整合审阅（#972）",
+      "depends_on": [
+        "challenge-context-and-readonly-git",
+        "dag-receipt-verify-rework-feedback"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "files": [],
+      "contract": {
+        "input": "两个业务节点（#970、#971）已合入 main 的 PR、独立审阅证据，以及 docs/2026-12-13-open-factory-fusion-prd.md、docs/2026-12-13-open-factory-fusion-spec.md 与 docs/fix-ledger.jsonl。",
+        "output": "只读整合审阅：逐项核对未放行设计挑战方案物化、引用 docs/** 冻结与只读 git 白名单一致性；核对 receiptDiag 非阻塞去敏归因、defaultRunTests stderr/超时采集与 not-run 标记、审阅返工上下文直达、buildLedgerInjection 顶层 files 合并及存量计划 createPlanDigest 逐字节不变回归；核验零改动 Hub 上游核心、零新增过度设计门禁、零 UI 改动及台账守护命中；在最新主干实跑 npm test 与 git diff --check 并输出整合审阅结论。",
+        "error_behavior": "发现任何 P0–P2 缺陷时按整合审阅补丁等待契约（anchor=upstream）写明问题、复现证据与责任节点阻断收口，P3 记为已知后续不阻塞收口；严禁直接写代码、改配置、触发部署或修改真实调度规则。",
+        "acceptance_example": "npm test 全量通过且 git diff --check 退出码 0；两个业务节点契约与台账约束全部闭环，P0–P2 清零。",
+        "files": []
+      },
+      "issue": 972,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/972"
+    }
+  ]
+}
