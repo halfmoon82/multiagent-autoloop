@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { mkNode, setup } from './dag-fakes.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
-import { evaluateAdvance, isTerminal } from '../src/dag-run.mjs';
+import { ALLOWED_ACTIONS, ROOT_NODE, evaluateAdvance, isTerminal } from '../src/dag-run.mjs';
 
 const six = () => ['n1', 'n2', 'n3', 'n4', 'n5', 'n6'].map(id => mkNode(id));
 // 驱动一个节点从开发回执到 accepted（两个 tick）。
@@ -948,4 +950,80 @@ test('空 tick 不重写 root：publish 无变化时 updatedAt 不空转，DAG �
   s.receipt('a', 'dev', 'done'); s.clock.t += 1000;
   await s.ctl.tick();                       // 有状态变化时必须落盘
   assert.notEqual(s.store.getRun(s.root.runId).updatedAt, before, '状态变化后更新 root');
+});
+
+test('no-valid-advance 与 hub-terminal-slot-release 生成去敏 receiptDiag、写入重派提示词，且诊断异常静默降级不阻塞 tick', async () => {
+  const s = setup([mkNode('a'), mkNode('b')]);
+  await s.ctl.tick();
+  s.claimAll();
+  const dev1 = s.runOf('a', 'dev');
+  const mal = { malformed: true };
+  Object.defineProperty(mal, 'sample', { value: 'raw text Bearer secret_tok_abc', enumerable: false });
+  s.hub.set(dev1.hub.hubRunId, { status: 'done', hubState: 'nothing', hubRun: 501, receipts: [mal] });
+  await s.ctl.tick();
+
+  const cancelled1 = s.store.getRun(dev1.runId);
+  assert.equal(cancelled1.status, 'cancelled');
+  assert.equal(cancelled1.cancelReason, 'attempts-exhausted');
+  assert.equal(cancelled1.hub.receiptDiag.category, 'malformed-receipt');
+  assert.equal(cancelled1.hub.receiptDiag.hubState, 'nothing');
+  assert.equal(cancelled1.hub.receiptDiag.hubRun, 501);
+  assert.ok(!cancelled1.hub.receiptDiag.sample.includes('secret_tok_abc'));
+  assert.equal(s.ctl.snapshot().nodes.a.lastReceiptDiag.category, 'malformed-receipt');
+
+  const dev2 = s.runOf('a', 'dev');
+  assert.equal(dev2.attempt, 2);
+  assert.equal(dev2.attemptReason, 'no-valid-advance');
+  const retryPrompt = s.hub.last('a', 'dev').prompt;
+  assert.match(retryPrompt, /malformed-receipt/);
+  assert.ok(!retryPrompt.includes('secret_tok_abc'));
+
+  // 注入抛错毒丸回执：观测 fail-open 静默降级为 unknown，绝不阻塞重试与推进
+  const poison = {};
+  Object.defineProperty(poison, 'malformed', { get() { throw new Error('boom sk-secret999'); } });
+  s.hub.set(dev2.hub.hubRunId, { status: 'done', hubRun: 502, receipts: [poison] });
+  await s.ctl.tick();
+  assert.equal(s.runOf('a', 'dev').attempt, 3, '诊断抛错不得阻塞控制器重派');
+  assert.equal(s.ctl.snapshot().nodes.a.lastReceiptDiag.category, 'unknown');
+  assert.ok(!s.hub.last('a', 'dev').prompt.includes('sk-secret999'));
+
+  // hub-terminal-slot-release 路径同样记录 receiptDiag
+  const r2 = s.runOf('b', 'dev');
+  const root = s.store.getRun(s.root.runId);
+  root.publish.nodes.b.state = 'accepted';
+  s.store.updateRun(s.root.runId, { publish: { nodes: root.publish.nodes } });
+  s.hub.set(r2.hub.hubRunId, { status: 'done', hubRun: 601, receipts: [] });
+  await s.ctl.tick();
+  const releasedRun = s.store.getRun(r2.runId);
+  assert.equal(releasedRun.cancelReason, 'hub-terminal-slot-release');
+  assert.equal(releasedRun.hub.receiptDiag.category, 'no-receipt');
+  assert.equal(s.ctl.snapshot().nodes.b.lastReceiptDiag.category, 'no-receipt');
+});
+
+test('控制器派发提示合并 node.contract.files 与顶层 node.files 注入台账最高决策', async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const s = setup([mkNode('top-only')]);
+  const topOnlyNode = {
+    id: 'top-only',
+    depends_on: [],
+    status: 'pending',
+    files: ['src/hub.mjs'],
+    contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] },
+  };
+  const root = s.store.createRun({
+    project: repoRoot,
+    planId: 'ledger-top-files',
+    planDigest: 'd',
+    confirmedActionIds: [...ALLOWED_ACTIONS],
+    confirm: true,
+    nodeId: ROOT_NODE,
+    role: 'dev',
+    nodes: [topOnlyNode],
+  });
+  const ctl = createController({
+    store: s.store, rootRunId: root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher, now: () => s.clock.t,
+  });
+  await ctl.tick();
+  const prompt = s.hub.last('top-only', 'dev').prompt;
+  assert.match(prompt, /decision-open-factory-no-hub-scope-20261213/, '仅顶层 node.files 声明 src/hub.mjs 也必须命中不改 Hub 台账决策');
 });

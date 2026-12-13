@@ -383,15 +383,17 @@ test('createDagRuntime：真实 publisher 使用控制器 mirror，不受 worker
     called++; received = input;
     return { ok: true, evidence: { commit: input.commit, designDigest: designBaseline.designDigest, contractDigest: designContractDigest({ designDigest: designBaseline.designDigest, contract: ui.contract.design }), checks: [{ ok: true }] } };
   };
-  const ctl = await createDagRuntime({ rootRun: root, config: {}, store, request, gh, runTests: async () => ({ exitCode: 0 }), verifyDesign, readToken: async () => 'test-gh-token' });
+  let notifyVerify;
+  const verifySettled = new Promise(resolve => { notifyVerify = resolve; });
+  const ctl = await createDagRuntime({ rootRun: root, config: {}, store, request, gh, runTests: async () => ({ exitCode: 0 }), verifyDesign, readToken: async () => 'test-gh-token', onVerifySettled: () => notifyVerify?.() });
   await ctl.tick();
   const slotDir = path.join(mirror.mirrorPath, '.worktrees', `dag-${root.runId}-slot-1`);
   mkdirSync(path.join(slotDir, 'src'), { recursive: true }); writeFileSync(path.join(slotDir, 'src', 'a.mjs'), 'export const a = 1;\n');
   await ctl.tick();
   assert.equal(ctl.snapshot().nodes.a.state, 'dev');
   assert.ok(ctl.snapshot().nodes.a.verifying);
-  for (let i = 0; i < 200 && ctl.snapshot().nodes.a.verifying; i++) {
-    await new Promise(resolve => setTimeout(resolve, 10));
+  if (ctl.snapshot().nodes.a.verifying) {
+    await verifySettled;
     await ctl.tick();
   }
   assert.equal(called, 1);
@@ -502,5 +504,121 @@ test('defaultRunTests uses a sanitized environment without controller-only varia
   } finally {
     if (previous === undefined) delete process.env.AGENT_AUTOLOOP_HOME; else process.env.AGENT_AUTOLOOP_HOME = previous;
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('getRun 畸形回执附带只读脱敏元数据且不破坏既有 deepEqual 与状态机判定', async () => {
+  const raw = `plain text without advanceId Authorization: Bearer secret_bearer_999 https://user:pw_secret@example.test/hook ${'z'.repeat(200)}`;
+  const outcomes = [{ event: 5, runs: [{ run: 12, state: 'nothing', events: [{ type: 'dag.node.advance', detail: raw }] }] }];
+  const { request } = recorder({ 'GET /v1/events/5': () => outcomes[0] });
+  const out = await createHubAdapter({ config: {}, request }).getRun(5);
+  assert.equal(out.status, 'done');
+  assert.equal(out.hubState, 'nothing');
+  assert.deepEqual(out.receipts, [{ malformed: true }], '既有枚举键形状保持不变');
+  assert.equal(out.receipts[0].rawLength, raw.length);
+  assert.ok(typeof out.receipts[0].sample === 'string' && out.receipts[0].sample.length > 0 && out.receipts[0].sample.length <= 160);
+  assert.ok(!out.receipts[0].sample.includes('secret_bearer_999'));
+  assert.ok(!out.receipts[0].sample.includes('pw_secret'));
+});
+
+test('defaultRunTests 采集 stderr+stdout、超时信号、<=2000 字截断脱敏，且单测失败时 UI 设计验证标为 not-run', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-run-tests-stderr-'));
+  try {
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+      private: true,
+      type: 'module',
+      scripts: {
+        test: 'node -e "process.stdout.write(\'STDOUT-PAD-\' + \'o\'.repeat(1600) + \'\\nstdout-tail-marker\\n\'); process.stderr.write(\'Authorization: Bearer stderr_secret_tok\\nhttps://u:url_pw@example.test/p\\n\' + \'e\'.repeat(1400) + \'\\nAssertionError: expected stderr stack visible\\n\'); process.exit(2);"',
+      },
+    }));
+    const failed = await defaultRunTests(root);
+    assert.equal(failed.exitCode, 2);
+    assert.ok(failed.tail.length <= 2000, `tail 必须 <= 2000 字符，实际 ${failed.tail.length}`);
+    assert.match(failed.tail, /^\[verify\] npm test \(exit=2\)/);
+    assert.match(failed.tail, /AssertionError: expected stderr stack visible/, '必须保留 stderr 关键断言栈尾部');
+    assert.ok(!failed.tail.includes('stderr_secret_tok'), 'stderr 凭据必须脱敏');
+    assert.ok(!failed.tail.includes('url_pw'), 'URL 凭据必须脱敏');
+
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+      private: true,
+      type: 'module',
+      scripts: {
+        test: 'node -e "process.stderr.write(\'hanging before timeout\\n\'); setTimeout(() => {}, 10000);"',
+      },
+    }));
+    const timed = await defaultRunTests(root, { timeoutMs: 1200 });
+    assert.notEqual(timed.exitCode, 0);
+    assert.equal(timed.timedOut, true);
+    assert.match(timed.tail, /^\[verify\] npm test \(exit=\d+, timeout\/signal=/);
+    assert.match(timed.tail, /hanging before timeout/);
+    assert.ok(timed.tail.length <= 2000);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // 端到端接线：UI 节点前置单测失败短路时，verifyDesign 不执行，designStatus/designEvidenceState 显式标为 not-run 且提示词写明
+  const { project, remote } = makeRepo();
+  const stateRoot = mkdtempSync(path.join(tmpdir(), 'dag-runtime-notrun-'));
+  try {
+    const mirror = await ensureMirror({ root: stateRoot, remoteUrl: remote, baseBranch: 'main' });
+    const store = createRunStore({ directory: path.join(stateRoot, 'dag-runs') });
+    const designBaseline = {
+      designDigest: 'a'.repeat(64),
+      manifestPath: 'docs/design/demo/design-manifest.json',
+      manifest: { schema: 1, designId: 'demo', artifacts: [{ path: 'docs/design/demo/reference.png', sha256: 'b'.repeat(64) }], surfaces: [{ id: 'overview', route: '/', viewports: ['1440x900'], states: ['normal'], interactions: [], referencePaths: ['docs/design/demo/reference.png'] }] },
+      readOnlyPaths: ['docs/design/demo/design-manifest.json', 'docs/design/demo/reference.png'],
+    };
+    const ui = mkNode('a');
+    ui.contract.design = { surfaceIds: ['overview'] };
+    const rootRun = store.createRun({
+      project, remoteUrl: remote, mirrorPath: mirror.mirrorPath, baseBranch: mirror.baseBranch, baseCommit: mirror.baseCommit,
+      planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
+      nodeId: ROOT_NODE, role: 'dev', nodes: [ui], designBaseline,
+    });
+    const dispatched = [];
+    let eventNo = 0;
+    const request = async (_cfg, p, opts = {}) => {
+      if (p === '/v1/events' && opts.method === 'POST') {
+        const ev = ++eventNo;
+        dispatched.push({ event: ev, detail: JSON.parse(opts.body.detail) });
+        return { event: ev };
+      }
+      if (p === '/v1/events/1') {
+        const current = store.listRuns().find(item => item.nodeId === 'a' && item.attempt === 1);
+        const receipt = { advanceId: current.expectedAdvanceId, runId: current.runId, nodeId: 'a', role: 'dev', generation: 1, attempt: 1, outcome: 'done' };
+        return { event: 1, runs: [{ run: 1, state: 'done', events: [{ type: 'dag.a.advance', detail: JSON.stringify(receipt) }] }] };
+      }
+      return { runs: [] };
+    };
+    const gh = { async findPr() { return null; }, async createPr() { return 'https://gh/pr/1'; }, async closePr() {} };
+    let designCalls = 0;
+    const verifyDesign = async () => { designCalls++; return { ok: true }; };
+    const runTests = async () => ({ exitCode: 1, command: 'npm test', tail: '[verify] npm test (exit=1)\n[stderr]\nReferenceError: brokenUi is not defined' });
+    let notifyVerify;
+    const verifySettled = new Promise(resolve => { notifyVerify = resolve; });
+    const ctl = await createDagRuntime({ rootRun, config: { root: stateRoot }, store, request, gh, runTests, verifyDesign, readToken: async () => 'test-gh-token', sharedDeps: null, onVerifySettled: () => notifyVerify?.() });
+    await ctl.tick();
+    const slotDir = path.join(mirror.mirrorPath, '.worktrees', `dag-${rootRun.runId}-slot-1`);
+    mkdirSync(path.join(slotDir, 'src'), { recursive: true });
+    writeFileSync(path.join(slotDir, 'src', 'a.mjs'), 'export const a = 1;\n');
+    await ctl.tick();
+    if (ctl.snapshot().nodes.a.verifying) {
+      await verifySettled;
+      await ctl.tick();
+    }
+    assert.equal(designCalls, 0, '单测未过短路时不得调用 verifyDesign');
+    const snap = ctl.snapshot().nodes.a;
+    assert.equal(snap.designStatus, 'not-run');
+    assert.equal(snap.designEvidenceState, 'not-run');
+    assert.equal(snap.designConformance, false);
+    assert.equal(dispatched.length, 2, 'verify-failed 后应重派 dev attempt 2');
+    const rawPrompt = dispatched[1].detail.prompt;
+    assert.ok(JSON.stringify(dispatched[1].detail).length <= 4000, 'Hub 事件 detail 严守 4000 字符上限');
+    const promptPathMatch = /阅读此文件再动手[^：]*：(.+)$/.exec(rawPrompt);
+    const retryPrompt = promptPathMatch ? readFileSync(promptPathMatch[1].trim(), 'utf8') : rawPrompt;
+    assert.match(retryPrompt, /designVerify:\s*not-run（因前置单测未通过未执行）/);
+    assert.match(retryPrompt, /ReferenceError: brokenUi is not defined/);
+  } finally {
+    rmSync(stateRoot, { recursive: true, force: true });
   }
 });

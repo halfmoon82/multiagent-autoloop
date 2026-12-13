@@ -97,10 +97,20 @@ export function buildLedgerSection(project) {
   return `${head}\n（共 ${result.total} 条）\n${text}${note}`;
 }
 
-/** 派发 worker 提示的台账注入：节点写范围（contract.files）命中的 active 条目 → id+title+summary+回归测试路径。
+function normalizeLedgerFile(value) {
+  if (typeof value !== 'string') return '';
+  const raw = value.trim().replace(/\\/g, '/');
+  if (!raw) return '';
+  const isDir = raw.endsWith('/');
+  const cleaned = path.posix.normalize(raw).replace(/^(?:\.\/)+/, '');
+  if (!cleaned || cleaned === '.' || cleaned === '/' || cleaned === '..' || cleaned.startsWith('../')) return '';
+  return isDir && !cleaned.endsWith('/') ? `${cleaned}/` : cleaned;
+}
+
+/** 派发 worker 提示的台账注入：节点写范围（contract.files + 顶层 node.files）命中的 active 条目 → id+title+summary+回归测试路径。
  *  无台账/无命中返回空串（如实为空，不编造）；读取异常降级为一行注明原因。 */
 export function buildLedgerInjection(project, files = []) {
-  const touched = (Array.isArray(files) ? files : []).filter(f => typeof f === 'string' && f);
+  const touched = [...new Set((Array.isArray(files) ? files : []).map(normalizeLedgerFile).filter(Boolean))];
   if (!touched.length) return '';
   const result = ledgerQuery(project, { files: touched });
   if (result.missing) return result.note && !/缺失/.test(result.note) ? `【修复台账】${result.note}` : '';

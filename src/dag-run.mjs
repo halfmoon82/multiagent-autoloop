@@ -34,6 +34,58 @@ export const SLOT_RELEASE_MIN_OFFLINE_MS = 24 * 3600 * 1000;
 export const TERMINAL_STATUSES = new Set(['done', 'cancelled', 'abandoned', 'blocked_unknown']);
 export const isTerminal = status => TERMINAL_STATUSES.has(status);
 
+export const RECEIPT_DIAG_CATEGORIES = Object.freeze([
+  'no-receipt',
+  'malformed-receipt',
+  'advance-id-mismatch',
+  'id-mismatch',
+  'attempt-mismatch',
+  'terminal-run',
+  'unknown',
+]);
+
+export function redactReceiptText(value, maxLen = 200) {
+  try {
+    if (value === undefined || value === null) return '';
+    const window = String(value).slice(0, 4096);
+    return window
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']*/gi, '[URL redacted]')
+      .replace(/\b(?:gh[pousr]_|github_pat_|glpat-|npm_|xox[baprs]-|sk-)[A-Za-z0-9_-]+|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, '***')
+      .replace(/\b(?:authorization|proxy-authorization)\s*[=:]\s*(?:Bearer\s+)?[^\s,;"'}]*/gi, 'Authorization: ***')
+      .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer ***')
+      .replace(/(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:=| +))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+      .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*(?:\\?["'])?[ \t]*[=:][ \t]*)(?:\\?"[^"\\\r\n]*\\?"|'[^'\r\n]*'|[^\s,;}]+)/gi, '$1***')
+      .trim()
+      .slice(0, Math.max(0, maxLen));
+  } catch {
+    return '';
+  }
+}
+
+export function sanitizeReceiptDiag(diag) {
+  try {
+    if (!diag || typeof diag !== 'object') return null;
+    const category = RECEIPT_DIAG_CATEGORIES.includes(diag.category) ? diag.category : 'unknown';
+    return {
+      at: Number.isFinite(diag.at) ? diag.at : null,
+      hubRunId: Number.isInteger(diag.hubRunId) ? diag.hubRunId : (diag.hubRunId ?? null),
+      hubRun: Number.isInteger(diag.hubRun) ? diag.hubRun : null,
+      hubState: redactReceiptText(diag.hubState || 'unknown', 40) || 'unknown',
+      receiptCount: Number.isInteger(diag.receiptCount) && diag.receiptCount >= 0 ? diag.receiptCount : 0,
+      category,
+      reason: redactReceiptText(diag.reason || category, 200),
+      sample: redactReceiptText(diag.sample || '', 200),
+    };
+  } catch {
+    return {
+      at: null, hubRunId: null, hubRun: null, hubState: 'unknown',
+      receiptCount: 0, category: 'unknown', reason: 'diag-error', sample: '',
+    };
+  }
+}
+
 // 主链 queued → claimed → done/cancelled；异常路径 unknown/abandoned。blocked_unknown 仅存量 run：
 // 回执韧性改造（2026-11-22）后 advance 不再产生该终态，保留状态用于旧 run 的复活/归档口径。
 const LEGAL_TRANSITIONS = {
@@ -298,6 +350,84 @@ export function evaluateAdvance(run, receipt) {
       record: { outcome: normalized, detail: receipt.detail } };
   }
   return { verdict: 'apply', failureCounted: FAIL_OUTCOMES.has(normalized), nextStatus: 'done' };
+}
+
+const RECEIPT_CATEGORY_RANK = Object.freeze({
+  'advance-id-mismatch': 6,
+  'id-mismatch': 5,
+  'attempt-mismatch': 4,
+  'terminal-run': 3,
+  'malformed-receipt': 2,
+  unknown: 1,
+});
+
+function mapReasonToReceiptCategory(reason) {
+  const r = String(reason || '');
+  if (r === 'advance-id-mismatch') return 'advance-id-mismatch';
+  if (r === 'id-mismatch') return 'id-mismatch';
+  if (r === 'attempt-mismatch' || r === 'superseded-run') return 'attempt-mismatch';
+  if (r === 'terminal-run' || r === 'no-expected-advance') return 'terminal-run';
+  if (r === 'malformed-receipt' || r === 'receipt-type' || r.startsWith('receipt-field:')) return 'malformed-receipt';
+  return 'unknown';
+}
+
+export function buildReceiptDiag({ run = null, hubRunId = null, hubRun = null, hubState = null, receipts = [], outcomes = null, at = Date.now() } = {}) {
+  const safeAt = Number.isFinite(at) ? at : Date.now();
+  const safeHubRunId = hubRunId ?? run?.hub?.hubRunId ?? null;
+  const safeHubRun = Number.isInteger(hubRun) ? hubRun : (Number.isInteger(run?.hub?.hubRun) ? run.hub.hubRun : null);
+  const safeHubState = redactReceiptText(String(hubState || 'unknown'), 40) || 'unknown';
+  try {
+    const list = Array.isArray(receipts) ? receipts : [];
+    if (list.length === 0) {
+      return {
+        at: safeAt,
+        hubRunId: safeHubRunId,
+        hubRun: safeHubRun,
+        hubState: safeHubState,
+        receiptCount: 0,
+        category: 'no-receipt',
+        reason: 'no-receipt',
+        sample: '',
+      };
+    }
+    let chosen = null;
+    for (let i = 0; i < list.length; i += 1) {
+      const receipt = list[i];
+      const decision = (Array.isArray(outcomes) && outcomes[i]?.decision) || evaluateAdvance(run || {}, receipt);
+      const category = mapReasonToReceiptCategory(decision?.reason);
+      const rawSample = typeof receipt?.sample === 'string'
+        ? receipt.sample
+        : (receipt && typeof receipt === 'object' ? JSON.stringify(receipt) : String(receipt ?? ''));
+      const candidate = {
+        category,
+        rank: RECEIPT_CATEGORY_RANK[category] || 1,
+        reason: redactReceiptText(decision?.reason || category, 200),
+        sample: redactReceiptText(rawSample, 200),
+      };
+      if (!chosen || candidate.rank >= chosen.rank) chosen = candidate;
+    }
+    return {
+      at: safeAt,
+      hubRunId: safeHubRunId,
+      hubRun: safeHubRun,
+      hubState: safeHubState,
+      receiptCount: list.length,
+      category: chosen?.category || 'unknown',
+      reason: chosen?.reason || 'unknown',
+      sample: chosen?.sample || '',
+    };
+  } catch {
+    return {
+      at: safeAt,
+      hubRunId: safeHubRunId,
+      hubRun: safeHubRun,
+      hubState: safeHubState,
+      receiptCount: 0,
+      category: 'unknown',
+      reason: 'diag-error',
+      sample: '',
+    };
+  }
 }
 
 // slot-release 判定（纯函数，fail closed）：只有 unknown，或 claimed 且 worker 离线，

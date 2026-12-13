@@ -573,3 +573,45 @@ test('rework2 retains real Next.js pages UI coverage for both file sources', asy
     });
   }
 });
+
+// ---- Issue #971：未声明新字段的存量计划 createPlanDigest 逐字节不变且零默认键注入 ----
+test('preserves byte-for-byte createPlanDigest for legacy native plans and injects zero undeclared default keys', () => {
+  const rawObjectPlan = {
+    plan_id: 'legacy-digest-lock',
+    title: '存量原生计划摘要锁定',
+    nodes: [
+      { id: 'alpha', contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/alpha.mjs'] } },
+      { id: 'beta', depends_on: ['alpha'], contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/beta.mjs'] } },
+      { id: 'integration-review', depends_on: ['alpha', 'beta'], integration_review: true, read_only: true, contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] } },
+    ],
+  };
+  const root = nativeProject('legacy-digest-lock', rawObjectPlan);
+  const loaded = loadNativePlan({ projectRoot: root, planId: 'legacy-digest-lock' });
+
+  // 验证 loadNativePlan 不会向返回的 nodes 或 contract 注入未声明默认键
+  assert.deepEqual(Object.keys(loaded.nodes[0]).sort(), ['contract', 'id']);
+  assert.deepEqual(Object.keys(loaded.nodes[0].contract).sort(), ['acceptance_example', 'error_behavior', 'files', 'input', 'output']);
+  assert.equal('files' in loaded.nodes[0], false, '不得向未声明顶层 files 的节点填充默认键');
+  assert.equal('test_files' in loaded.nodes[0].contract, false, '不得注入未声明的 contract.test_files');
+
+  const expectedObjectDigest = createPlanDigest({
+    productSpec: {},
+    plan: { plan_id: 'legacy-digest-lock', title: '存量原生计划摘要锁定', source: 'native' },
+    nodes: rawObjectPlan.nodes,
+    authorizationSnapshot: null,
+  });
+  assert.equal(createPlanDigest({ ...loaded, authorizationSnapshot: null }), expectedObjectDigest);
+
+  // 同时锁定仓内真实历史已确认纯后端计划的 createPlanDigest 逐字节不变
+  const historicalId = '2026-12-04-session-workspace-wiring-repair';
+  const rawHistorical = JSON.parse(readFileSync(path.join(repoRoot, 'docs', 'dag-plans', `${historicalId}.json`), 'utf8'));
+  const loadedHistorical = loadNativePlan({ projectRoot: repoRoot, planId: historicalId });
+  const expectedHistorical = createPlanDigest({
+    productSpec: {},
+    plan: { plan_id: historicalId, title: rawHistorical.title, source: 'native' },
+    nodes: rawHistorical.nodes,
+    authorizationSnapshot: null,
+  });
+  assert.equal(createPlanDigest({ ...loadedHistorical, authorizationSnapshot: null }), expectedHistorical);
+  assert.deepEqual(loadedHistorical.nodes, rawHistorical.nodes, '加载后的存量计划节点数组必须逐字段逐字节保持原样');
+});

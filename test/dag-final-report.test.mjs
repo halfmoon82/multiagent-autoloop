@@ -1017,3 +1017,55 @@ test('整合审阅 P1 回归：网页已归档会话卡提供「产物」入口�
     else globalThis.document = prevDoc;
   }
 });
+
+test('终态报告只读展示去敏 receiptDiag 诊断分类，且损坏诊断对象静默降级不抛错', () => {
+  const rootRun = {
+    runId: 'dagrun-diag-report-1',
+    planId: 'plan-diag',
+    status: 'cancelled',
+    cancelReason: '节点回执缺失耗尽尝试',
+    createdAt: '2026-12-13T05:00:00.000Z',
+    finishedAt: '2026-12-13T05:20:00.000Z',
+    nodes: [
+      { id: 'node-diag', title: '回执诊断节点' },
+      { id: 'node-corrupt', title: '损坏诊断节点' },
+    ],
+    prs: [],
+    publish: {
+      nodes: {
+        'node-diag': {
+          state: 'gated',
+          gateReason: 'no-valid-advance',
+          lastReceiptDiag: {
+            at: 1765602000000,
+            hubRunId: 91,
+            hubRun: 405,
+            hubState: 'done',
+            receiptCount: 1,
+            category: 'advance-id-mismatch',
+            reason: 'advance-id-mismatch Bearer report_secret_123',
+            sample: '{"advanceId":"wrong"} sk-report_secret_456',
+          },
+        },
+        'node-corrupt': {
+          state: 'gated',
+          lastReceiptDiag: { category: 'not-a-valid-enum' },
+        },
+      },
+    },
+  };
+  const data = collectFinalReportData({ rootRun, nodeRuns: [] });
+  const diagNode = data.nodes.find(n => n.nodeId === 'node-diag');
+  assert.equal(diagNode.receiptDiag.category, 'advance-id-mismatch');
+  assert.ok(!JSON.stringify(data).includes('report_secret_123'));
+  assert.ok(!JSON.stringify(data).includes('report_secret_456'));
+  assert.ok(data.rework.some(r => r.nodeId === 'node-diag' && r.note.includes('advance-id-mismatch')), '返工/自愈摘要应包含回执诊断分类');
+
+  const corruptNode = data.nodes.find(n => n.nodeId === 'node-corrupt');
+  assert.equal(corruptNode.receiptDiag.category, 'unknown', '非法分类应安全降级为 unknown');
+
+  const md = renderFinalReportMarkdown(data);
+  assert.match(md, /advance-id-mismatch/);
+  assert.ok(!md.includes('report_secret_123'));
+  assert.ok(!md.includes('report_secret_456'));
+});

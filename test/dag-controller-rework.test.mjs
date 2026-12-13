@@ -77,3 +77,78 @@ test('verify 改动了槽位状态（slotStateChanged）→ 节点 blocked，不
   assert.equal(s.ctl.snapshot().nodes.a.state, 'blocked');
   assert.ok(!s.hub.last('a', 'review'));
 });
+
+test('独立审阅 rework 闭环：记录去敏 lastCodeRework，直达注入 outcome:rework dev 与 rework-cycle review，跨 SHA 仍强制重审', async () => {
+  const s = setup([mkNode('a')]);
+  let commitCount = 0;
+  s.publisher.commitPr = async input => {
+    commitCount += 1;
+    return { prUrl: `https://x/pr/${input.nodeId}`, commit: `${commitCount}`.repeat(40) };
+  };
+  s.publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 } });
+
+  // 首轮 dev -> review，且审阅提示明确写清 rework 需在 detail.tests 写阻断定位与复验条件
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick(); s.claimAll();
+  const firstReviewPrompt = s.hub.last('a', 'review').prompt;
+  assert.match(firstReviewPrompt, /detail\.tests.*阻断.*复验/);
+
+  // 首轮 review 返回 rework（夹带凭据），控制器记录脱敏 lastCodeRework 并重派 dev（outcome:rework）
+  const sha1 = '1'.repeat(40);
+  s.receipt('a', 'review', 'rework', {
+    detail: {
+      pr: 971,
+      head: sha1,
+      p0: 0,
+      p1: 1,
+      p2: 2,
+      p3: 1,
+      tests: 'P1: src/a.mjs:18 空指针未防；P2: 缺边界断言 Authorization: Bearer rev_secret_tok；复验：npm test 全绿',
+    },
+  });
+  await s.ctl.tick();
+
+  const nodeAfterRework = s.ctl.snapshot().nodes.a;
+  assert.equal(nodeAfterRework.state, 'dev');
+  assert.ok(nodeAfterRework.lastCodeRework, '必须持久化 n.lastCodeRework');
+  assert.equal(nodeAfterRework.lastCodeRework.head, sha1);
+  assert.equal(nodeAfterRework.lastCodeRework.p1, 1);
+  assert.equal(nodeAfterRework.lastCodeRework.p2, 2);
+  assert.equal(nodeAfterRework.lastCodeRework.p3, 1);
+  assert.ok(!nodeAfterRework.lastCodeRework.summary.includes('rev_secret_tok'));
+
+  const dev2 = s.runOf('a', 'dev');
+  assert.equal(dev2.attempt, 2);
+  assert.equal(dev2.attemptReason, 'outcome:rework');
+  const devReworkPrompt = s.hub.last('a', 'dev').prompt;
+  assert.match(devReworkPrompt, new RegExp(`上次独立代码审阅返工摘要（受审提交 ${sha1}，P0=0/P1=1/P2=2/P3=1）`));
+  assert.match(devReworkPrompt, /src\/a\.mjs:18 空指针未防/);
+  assert.ok(!devReworkPrompt.includes('rev_secret_tok'), 'dev 返工提示不得泄露凭据');
+
+  // dev 修复产出新提交 sha2 -> 派发 rework-cycle 复审，提示词带上一轮阻断摘要与受审 head 及当前新 commit
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick(); s.claimAll();
+  const sha2 = '2'.repeat(40);
+  const rev2 = s.runOf('a', 'review');
+  assert.equal(rev2.attempt, 2);
+  assert.equal(rev2.attemptReason, 'rework-cycle');
+  const revCyclePrompt = s.hub.last('a', 'review').prompt;
+  assert.match(revCyclePrompt, new RegExp(`${sha1}`));
+  assert.match(revCyclePrompt, new RegExp(`${sha2}`));
+  assert.match(revCyclePrompt, /P0=0\/P1=1\/P2=2\/P3=1/);
+  assert.match(revCyclePrompt, /src\/a\.mjs:18 空指针未防/);
+  assert.match(revCyclePrompt, /P3[^\n]*不阻塞合并/);
+  assert.ok(!revCyclePrompt.includes('rev_secret_tok'));
+
+  // 跨 SHA 防线零降级：若复审回执误填旧提交 sha1，仍判 stale 强制重审、绝不合并
+  s.receipt('a', 'review', 'accepted', { detail: { pr: 971, head: sha1, p0: 0, p1: 0, p2: 0, p3: 0, tests: 'stale head' } });
+  await s.ctl.tick();
+  assert.equal(s.publisher.calls.some(c => c[0] === 'merge'), false, '跨 SHA 回执严禁合并');
+  assert.equal(s.runOf('a', 'review').attempt, 3, '跨 SHA 自动重派新审阅');
+
+  // 对新提交 sha2 审阅 accepted 后正常合并收口
+  s.claimAll();
+  s.receipt('a', 'review', 'accepted', { detail: { pr: 971, head: sha2, p0: 0, p1: 0, p2: 0, p3: 1, tests: 'P1/P2 已闭环' } });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'accepted');
+  assert.equal(s.store.getRun(s.root.runId).status, 'done');
+});

@@ -350,3 +350,22 @@ test('台账含坏行：好条目照常注入，不抛错', () => {
   const { project } = withLedger(['{坏json', ledgerEntry()]);
   assert.match(buildLedgerInjection(project, ['src/sample.mjs']), /sample-fix/);
 });
+
+test('buildLedgerInjection 去重规范化路径、保留末尾目录斜杠前缀匹配，并命中仓内两条 Open Factory 最高决策', () => {
+  const { project } = withLedger([
+    ledgerEntry({ id: 'guard-file', files: ['src/hub.mjs'] }),
+    ledgerEntry({ id: 'guard-sub', files: ['src/mcp/hub-tools.mjs'] }),
+  ]);
+  const dedupHit = buildLedgerInjection(project, ['./src/hub.mjs', 'src\\hub.mjs', 'src/hub.mjs']);
+  assert.equal((dedupHit.match(/guard-file｜/g) || []).length, 1, '重复路径去重且只注入一次');
+  assert.match(buildLedgerInjection(project, ['src\\hub.mjs']), /guard-file/, '反斜杠路径必须归一后命中');
+  assert.doesNotMatch(dedupHit, /guard-sub/);
+
+  const dirPrefixHit = buildLedgerInjection(project, ['./src/mcp/']);
+  assert.match(dirPrefixHit, /guard-sub/, '保留末尾 / 以命中目录下全部受守护文件');
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const openFactoryHit = buildLedgerInjection(repoRoot, ['src/hub.mjs', 'src/dag-controller.mjs']);
+  assert.match(openFactoryHit, /decision-open-factory-no-hub-scope-20261213/);
+  assert.match(openFactoryHit, /decision-open-factory-fusion-plan-confirmed-20261213/);
+});

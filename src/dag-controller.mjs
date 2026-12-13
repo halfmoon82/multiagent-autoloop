@@ -2,7 +2,7 @@
 // 依赖全部注入（store/hub/rt/wip/publisher），便于离线测试。
 import { readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
-import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot } from './dag-run.mjs';
+import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot, buildReceiptDiag, redactReceiptText } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
 import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
@@ -62,7 +62,7 @@ export const HUB_TERMINAL = new Set(['done', 'cancelled', 'failed', 'nothing']);
 const SUCCESS = new Set(['done', 'accepted', 'merged']);
 const msg = error => String(error?.message || error).replace(/[\r\n]+/g, ' ');
 
-function verificationTail(tail) {
+export function verificationTail(tail) {
   try {
     if (typeof tail !== 'string') return '[failure output unavailable]';
     // Bound pre-sanitization window at a clean newline far ahead of -2000 so boundary tokens stay whole and huge logs stay O(1).
@@ -74,7 +74,7 @@ function verificationTail(tail) {
       .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
       .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer ***')
       .replace(/(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:=| +))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
-      .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+      .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*(?:\\?["'])?[ \t]*[=:][ \t]*)(?:\\?"[^"\\\r\n]*\\?"|'[^'\r\n]*'|[^\s,;}]+)/gi, '$1***')
       .slice(-2000);
   } catch { return '[failure output redacted]'; }
 }
@@ -128,7 +128,12 @@ export function loadNodeStates(root) {
       const current = Boolean(evidence && identity && identity.commit === n.commit
         && identity.designDigest === root.designBaseline?.designDigest && identity.contractDigest === expectedDigest
         && evidence.commit === n.commit && evidence.designDigest === root.designBaseline?.designDigest && evidence.contractDigest === expectedDigest);
-      if (!evidence) { n.designConformance = false; n.designEvidenceState = 'missing'; }
+      if (!evidence) {
+        n.designConformance = false;
+        const notRun = n.designStatus === 'not-run' && Boolean(n.tests && n.tests.exitCode !== 0);
+        if (!notRun && n.designStatus === 'not-run') n.designStatus = 'missing';
+        n.designEvidenceState = notRun ? 'not-run' : 'missing';
+      }
       else if (!current) { n.designConformance = false; n.designEvidenceState = 'stale'; }
       else {
         const deviation = n.designStatus === 'deviation' || evidence.verifierOk === false
@@ -307,7 +312,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       `expectedAdvanceId=${run.expectedAdvanceId}（回执必须逐字一致，只从本事件 detail 读取，不得猜测）`,
       `节点契约：${JSON.stringify(node.contract || {})}`,
     ];
-    const ledger = buildLedgerInjection(root.project, node.contract?.files);
+    const ledgerFiles = [
+      ...(Array.isArray(node.contract?.files) ? node.contract.files : []),
+      ...(Array.isArray(node.files) ? node.files : []),
+    ];
+    const ledger = buildLedgerInjection(root.project, ledgerFiles);
     if (ledger) lines.push(ledger);
     if (run.role === 'dev') lines.push(PONYTAIL_DEV_PROMPT);
     else if (run.role === 'review') lines.push(PONYTAIL_REVIEW_PROMPT);
@@ -338,7 +347,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       ...(run.role === 'dev' ? [receiptLine(receiptWait)] : []),
       run.role === 'dev'
         ? 'outcome 只能是：done（交付完成）、failed（做不到，tests 里写原因）或 waiting（长时等待：窗口未满/依赖未到期，detail 必须带 dueAt 与 reason；waiting 不计失败、不烧重试，到期由控制器自动复活）。'
-        : 'outcome 只能是：accepted（无 P0–P2，可合并）或 rework（有 P0–P2 需返工，分级计数写真实值）；不得写 rejected、changes_requested 等其他值。',
+        : 'outcome 只能是：accepted（无 P0–P2，可合并；P3 只记已知后续不阻塞合并）或 rework（有 P0–P2 需返工，分级计数写真实值，且必须在 detail.tests 中简明写清 P0–P2 阻断项定位、复现证据与复验条件）；不得写 rejected、changes_requested 等其他值。',
     );
     if (design) lines.push(
       `设计基线：${root.designBaseline.designDigest}（冻结于本 DAG；不得读取新稿替代）`,
@@ -354,7 +363,45 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       '整合审阅返工口径（#857）：你只核对与复审，不写代码。发现 P0–P2：逐条写明问题、复现证据与责任节点，回执用第三版 waiting——anchor 填 upstream，reason 写阻断项摘要与责任节点，detail 另带 head（本次审阅的主干提交 SHA）与 p0/p1/p2/p3 计数（至少一项 p0..p2 > 0），dueAt 不填；调度会话在原 run 内于隔离 .worktrees/rework-<runId>-<nodeId> 派修复 PR 并经 dag.register_patch 登记到 patches[]，全部活跃补丁按受审 reviewedHeadSha 合入主干后控制器自动在本节点复审。不要报 failed（会烧重试次数并对同一提交重复审阅）。若仅等待当前同一提交远端 CI 转绿（p0..p2 全为 0），填 anchor=upstream 与具体 dueAt，到期按普通等待自动恢复。仅有 P3：登记为已知后续，P3 不阻塞收口，按第一版 done 回执（detail 带 head 与计数，零改动时 prUrl/commit 可留空）。',
     );
     if (run.attemptReason) lines.push(`本次重派原因：${run.attemptReason}`);
-    if (run.role === 'dev' && n.tests?.exitCode !== 0 && n.tests?.tail != null) lines.push(`上次验证失败输出（已脱敏，最多 2000 字符）：\n${verificationTail(n.tests.tail)}`);
+    try {
+      const showReceiptDiag = Boolean(n.lastReceiptDiag) && (
+        run.attemptReason === 'no-valid-advance'
+        || (run.attemptReason === 'change-approach' && run.supersedes && Boolean(store.getRun(run.supersedes)?.hub?.receiptDiag))
+      );
+      if (showReceiptDiag) {
+        const diag = n.lastReceiptDiag;
+        const samplePart = diag.sample ? `，sample=${redactReceiptText(diag.sample, 200)}` : '';
+        const reasonPart = diag.reason ? `，reason=${redactReceiptText(diag.reason, 200)}` : '';
+        lines.push(`上次无有效回执诊断（category=${redactReceiptText(diag.category || 'unknown', 40)}，receipts=${Number(diag.receiptCount) || 0}，hubState=${redactReceiptText(diag.hubState || 'unknown', 40)}${reasonPart}${samplePart}）：请严格按上方回执模板在最后一条消息末尾附 agent-autoloop JSON 代码块，确保 advanceId/runId/nodeId/role/generation/attempt 逐字一致。`);
+      }
+    } catch { /* fail-open: 回执诊断拼装异常绝不阻塞派发 */ }
+    try {
+      if (run.role === 'dev' && n.lastCodeRework && !n.codeReviewAccepted) {
+        const rw = n.lastCodeRework;
+        const summary = verificationTail(String(rw.summary || '')).slice(0, 1200);
+        lines.push(
+          `上次独立代码审阅返工摘要（受审提交 ${redactReceiptText(rw.head || '未知', 80)}，P0=${Number(rw.p0) || 0}/P1=${Number(rw.p1) || 0}/P2=${Number(rw.p2) || 0}/P3=${Number(rw.p3) || 0}）：${summary || '（审阅回执未附具体文本，请核对 PR 评论与节点契约）'}`,
+          '返工指引：请逐条核实并修复上述 P0–P2 阻断项、补齐回归测试并确保验证全绿（P3 只记已知后续不阻塞合并，勿做越界无关重构）。',
+        );
+      } else if (run.role === 'review' && n.lastCodeRework) {
+        const rw = n.lastCodeRework;
+        const summary = verificationTail(String(rw.summary || '')).slice(0, 1200);
+        lines.push(
+          `上一轮独立代码审阅阻断摘要（上一轮受审提交 ${redactReceiptText(rw.head || '未知', 80)} → 当前待审提交 ${redactReceiptText(n.commit || '未知', 80)}，P0=${Number(rw.p0) || 0}/P1=${Number(rw.p1) || 0}/P2=${Number(rw.p2) || 0}/P3=${Number(rw.p3) || 0}）：${summary || '（无摘要文本）'}`,
+          '复审口径：请逐项核对上一轮 P0–P2 阻断项是否已在当前新 commit 闭环并审阅新增差异；同提交/同证据条件下已闭环项不得重复追加阻断，P3 只记已知后续不阻塞合并；回执 detail.head 必须填本次实际审阅的真实提交 SHA。',
+        );
+      }
+    } catch { /* fail-open: 返工上下文拼装异常绝不阻塞派发 */ }
+    if (run.role === 'dev' && n.tests && typeof n.tests.exitCode === 'number' && n.tests.exitCode !== 0) {
+      try {
+        const cmdFromTail = typeof n.tests.tail === 'string' ? /^\[verify\]\s+([^\r\n(]+)/.exec(n.tests.tail)?.[1]?.trim() : null;
+        const verifyCmd = redactReceiptText(n.tests.command || cmdFromTail || 'npm test', 120) || 'npm test';
+        const sigInfo = n.tests.timedOut || n.tests.signal ? `, timeout/signal=${redactReceiptText(n.tests.signal || 'ETIMEDOUT', 40)}` : '';
+        const skipped = design || n.designStatus === 'not-run' ? '｜未执行项：designVerify: not-run（因前置单测未通过未执行）' : '';
+        lines.push(`上次验证摘要：command=${verifyCmd}｜commit=${redactReceiptText(n.commit || '未知', 80)}｜tests=failed (exit=${n.tests.exitCode}${sigInfo})${skipped}`);
+      } catch { /* fail-open */ }
+      if (n.tests?.tail != null) lines.push(`上次验证失败输出（已脱敏，最多 2000 字符）：\n${verificationTail(n.tests.tail)}`);
+    }
     if (run.role === 'dev' && declaredArtifacts(node).length) lines.push(
       `产物落盘（强制）：本节点交付产物 ${declaredArtifacts(node).join('、')} 必须落在主 checkout（${root.project}）的同名相对路径，而不是 worktree。worktree 内构建的要拷回主 checkout 并核验存在；有 .sha256 的必须一致。`,
       '交付证据（产物路径/大小/sha256）写进 PR 描述，并在回执 detail 里加 "artifacts":[产物相对路径]。收口会核验主 checkout，缺失或校验和不一致则不收口。',
@@ -441,6 +488,26 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     await send(root, st, id, claimed);
   }
 
+  function recordReceiptDiag(n, run, hubInfo, outcomes) {
+    let diag;
+    try {
+      diag = buildReceiptDiag({
+        run,
+        hubRunId: run?.hub?.hubRunId ?? null,
+        hubRun: hubInfo?.hubRun ?? run?.hub?.hubRun ?? null,
+        hubState: hubInfo?.hubState || hubInfo?.status || 'unknown',
+        receipts: hubInfo?.receipts || [],
+        outcomes,
+        at: now(),
+      });
+    } catch {
+      diag = { at: now(), hubRunId: run?.hub?.hubRunId ?? null, hubRun: run?.hub?.hubRun ?? null, hubState: 'unknown', receiptCount: 0, category: 'unknown', reason: 'diag-error', sample: '' };
+    }
+    try { if (n) n.lastReceiptDiag = diag; } catch { /* fail-open */ }
+    try { if (run?.runId) store.updateRun(run.runId, { hub: { receiptDiag: diag } }); } catch { /* fail-open */ }
+    return diag;
+  }
+
   async function releaseNodeSlot(root, st, id) {
     const n = st.nodes[id]; if (n.slot == null) return true;
     if (verifications.has(id) && !verifications.get(id).done) return false;
@@ -456,8 +523,15 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       // Hub 已终态但 store 里这条 run 还非终态（回执丢了/没收下）：先照回执收敛，收不动就带原因取消。
       // 否则 store.claim 与 usedSlots 都按「非终态 run」算占用，槽位看着空了却拿不回来（2026-11-19 device-binding）。
       if (!isTerminal(run.status)) {
-        for (const receipt of hubRun.receipts || []) { try { store.advance(run.runId, receipt); } catch { /* 无效回执按无合法回执处理 */ } }
-        if (!isTerminal(store.getRun(run.runId).status)) store.cancel(run.runId, { reason: 'hub-terminal-slot-release' });
+        const receiptOutcomes = [];
+        for (const receipt of hubRun.receipts || []) {
+          try { receiptOutcomes.push({ receipt, decision: store.advance(run.runId, receipt) }); }
+          catch { receiptOutcomes.push({ receipt, decision: { verdict: 'invalid', reason: 'unknown' } }); }
+        }
+        if (!isTerminal(store.getRun(run.runId).status)) {
+          recordReceiptDiag(n, run, hubRun, receiptOutcomes);
+          store.cancel(run.runId, { reason: 'hub-terminal-slot-release' });
+        }
       }
     }
     const last = latest(root, id, 'dev');
@@ -513,13 +587,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         source: 'publisher.verify', commit: evidence.commit, designDigest: evidence.designDigest,
         contractDigest: evidence.contractDigest, status: ver.designStatus || null,
       } : null);
-      n.designStatus = ver.designStatus || (evidence ? 'unconfirmed' : 'missing');
+      const notRun = ver.designStatus === 'not-run' || (!evidence && Boolean(ver.tests && ver.tests.exitCode !== 0));
+      n.designStatus = notRun ? 'not-run' : (ver.designStatus || (evidence ? 'unconfirmed' : 'missing'));
       const deviation = n.designStatus === 'deviation' || evidence?.verifierOk === false
         || (Array.isArray(evidence?.checks) && evidence.checks.some(check => check.ok === false))
         || (Array.isArray(evidence?.knownDeviations) && evidence.knownDeviations.length > 0);
       const current = Boolean(evidence && designEvidenceCurrent(root, id, n));
       n.designConformance = Boolean(current && !deviation && ver.designConformance === true);
-      n.designEvidenceState = !evidence ? 'missing' : !current ? 'stale' : deviation ? 'deviation' : n.designConformance ? 'pass' : 'unconfirmed';
+      n.designEvidenceState = notRun ? 'not-run' : !evidence ? 'missing' : !current ? 'stale' : deviation ? 'deviation' : n.designConformance ? 'pass' : 'unconfirmed';
     }
     if (ver.designEvidenceWarning) n.warnings = { ...(n.warnings || {}), designEvidence: ver.designEvidenceWarning };
   };
@@ -818,6 +893,25 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         source: 'independent-review', runId: run.runId, commit: n.commit,
         generation: run.generation, attempt: run.attempt, outcome: run.outcome, recordedAt: now(),
       };
+      if (run.outcome === 'rework') {
+        try {
+          const detail = run.appliedAdvance?.result?.detail || {};
+          const count = key => (Number.isFinite(Number(detail[key])) && Number(detail[key]) >= 0 ? Math.trunc(Number(detail[key])) : 0);
+          n.lastCodeRework = {
+            runId: run.runId,
+            generation: run.generation,
+            attempt: run.attempt,
+            head: redactReceiptText(reviewedHead || n.commit || '', 80) || null,
+            pr: typeof detail.pr === 'number' || typeof detail.pr === 'string' ? detail.pr : null,
+            p0: count('p0'),
+            p1: count('p1'),
+            p2: count('p2'),
+            p3: count('p3'),
+            summary: verificationTail(String(detail.tests ?? detail.reason ?? '')).slice(0, 1200),
+            at: now(),
+          };
+        } catch { /* fail-open: 摘要提取异常不阻塞返工重派 */ }
+      }
     }
     if (run.role === 'dev' && run.outcome === 'waiting') {
       const detail = run.appliedAdvance?.result?.detail || {};
@@ -1001,8 +1095,17 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       }
       // Hub 侧带回的 DAG 回执（重启后补消费）：逐条交给状态机裁决，旧/重复/畸形回执由 advance 判 stale/duplicate/invalid，
       // 绝不在这里自行改状态；裁决后 run 已变化则按新状态重走一遍（至多一次，避免递归空转）。
+      const receiptOutcomes = [];
       if (!replayed && Array.isArray(h.receipts) && h.receipts.length) {
-        for (const receipt of h.receipts) store.advance(run.runId, receipt);
+        for (const receipt of h.receipts) {
+          let decision;
+          try { decision = store.advance(run.runId, receipt); }
+          catch (error) {
+            if (error instanceof DagRunError) throw error;
+            decision = { verdict: 'invalid', reason: 'unknown' };
+          }
+          receiptOutcomes.push({ receipt, decision });
+        }
         if (store.getRun(run.runId).status !== run.status) return advanceNode(root, st, id, true);
       }
       if (h.status === 'unknown') { store.markUnknown(run.runId, { at: now() }); return; }
@@ -1010,7 +1113,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       // 都不取消、不 gate，等 worker 接单或 Hub 给出终态再裁决（2026-11-19 device-binding 两次事故：
       // 变基重审、开发重试均在排队时被误判“排队满次”）。真实卡死由 dag-stall 巡检兜底，不在此内联判断。
       // Hub run 已终态却没有合法 advance：按一次失败尝试计数（attempt 即累计次数）。
-      if (HUB_TERMINAL.has(h.status)) { store.cancel(run.runId, { reason: 'attempts-exhausted' }); return failure(root, st, id, run, 'no-valid-advance'); }
+      if (HUB_TERMINAL.has(h.status)) {
+        recordReceiptDiag(n, run, h, receiptOutcomes);
+        store.cancel(run.runId, { reason: 'attempts-exhausted' });
+        return failure(root, st, id, run, 'no-valid-advance');
+      }
     } else if (run.status === 'unknown') {
       if (now() - run.unknownSince < QUARANTINE_AFTER_MS) return;
       if (!run.quarantine) store.quarantineSlot(run.runId, { now: now() });
