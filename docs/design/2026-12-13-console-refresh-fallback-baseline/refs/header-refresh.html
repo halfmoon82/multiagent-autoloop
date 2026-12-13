@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>控制台右上角刷新按钮（#962）设计参考</title>
+<style>body{font:14px -apple-system,sans-serif;margin:24px;color:#222}.row{display:flex;gap:12px;align-items:center;margin:12px 0}.btn{border:1px solid #ccc;border-radius:6px;padding:6px 14px;background:#fff}.btn[disabled]{opacity:.55}.toast{background:#222;color:#fff;border-radius:6px;padding:6px 12px}.err{color:#b00020}</style></head>
+<body>
+<h1>右上角「刷新」按钮四种状态（网页端与 Mac 客户端一致）</h1>
+<div class="row"><b>idle</b><button class="btn">刷新</button><span>平时：与现在一样</span></div>
+<div class="row"><b>refreshing</b><button class="btn" disabled aria-busy="true">刷新中…</button><span>点击后立即变灰显示「刷新中…」，期间重复点击无效；重拉总览数据 + 当前所在页面专属数据，不被 2 秒后台轮询闸门吞掉</span></div>
+<div class="row"><b>refreshed</b><button class="btn">刷新</button><span class="toast">已刷新 11:23:45</span><span>成功：按钮恢复，轻提示刷新时间</span></div>
+<div class="row"><b>failed-reload</b><button class="btn" disabled>刷新中…</button><span class="err">刷新失败：原因；正在重新加载页面…</span><span>失败或超过约 10 秒无结果：提示原因后整页重新加载（最后兜底）</span></div>
+<p>非目标：不改 2 秒后台自动刷新节奏、不改 Hub 接口、不改按钮位置与样式体系。决策出处：主人 2026-12-13 卡片 417「同意，按这个方案做」。</p>
+</body></html>

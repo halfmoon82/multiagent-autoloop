@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "designId": "console-refresh-fallback-2026-12-13",
+  "artifacts": [
+    {
+      "path": "docs/design/2026-12-13-console-refresh-fallback-baseline/refs/header-refresh.html",
+      "sha256": "3cb8dca6b04eac1e61f9a09504b3afa08acf401dfc67b71a28f185740bd1827c"
+    },
+    {
+      "path": "docs/design/2026-12-13-console-refresh-fallback-baseline/verifiers/refresh-design.verify.mjs",
+      "sha256": "2a67cb5136e8281d2a588edbe7165627bb4854c6b7cea8b02978354772041ae2"
+    },
+    {
+      "path": "docs/design/2026-12-13-console-refresh-fallback-baseline/verifiers/refresh-design-fallback.mjs",
+      "sha256": "95443c6926393d89c45e53d8c9f6c7ca23ebee5bba8b2a289519d6a64481813d"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-13-console-refresh-fallback-baseline/verifiers/refresh-design.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-13-console-refresh-fallback-baseline/verifiers/refresh-design-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "header-refresh",
+      "route": "header#refresh",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "idle",
+        "refreshing",
+        "refreshed",
+        "failed-reload"
+      ],
+      "interactions": [
+        "click-shows-refreshing",
+        "reload-current-view",
+        "success-toast-time",
+        "fallback-page-reload"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-console-refresh-fallback-baseline/refs/header-refresh.html"
+      ]
+    }
+  ]
+}
