@@ -23,3 +23,67 @@ export function splitPassphrases(text) {
 export function passphrasesOf(text) {
   return splitPassphrases(text).filter(part => part.type === 'passphrase').map(part => part.value);
 }
+
+const FENCE_LINE = /^ {0,3}(`{3,})([^`\r\n]*)(?:\r?\n|$)/gm;
+
+export function splitCopyBlocks(text) {
+  const source = String(text ?? '');
+  const parts = [];
+  let last = 0;
+  let open = null;
+  for (const match of source.matchAll(FENCE_LINE)) {
+    const size = match[1].length;
+    const language = match[2].trim();
+    if (!open) {
+      open = { index: match.index, contentStart: match.index + match[0].length, language, size };
+      continue;
+    }
+    if (language || size < open.size) continue;
+    // 较长围栏只用于识别被包住的示例，复制框使用三反引号起止。
+    if (open.size === 3) {
+      if (size !== 3) continue;
+      if (open.index > last) parts.push({ type: 'text', text: source.slice(last, open.index) });
+      // 去掉闭围栏前的分隔换行，保留内文其余字节和空行。
+      const text = source.slice(open.contentStart, match.index).replace(/\r?\n$/, '');
+      parts.push({ type: 'copy-block', language: open.language, text });
+      last = match.index + match[0].length;
+    }
+    open = null;
+  }
+  if (last < source.length) parts.push({ type: 'text', text: source.slice(last) });
+  return parts.length ? parts : [{ type: 'text', text: source }];
+}
+
+export async function copyReplyText(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch { /* 降级 execCommand */ }
+
+  const area = document.createElement('textarea');
+  area.value = value;
+  area.readOnly = true;
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  const previousFocus = document.activeElement;
+  let exact = area.value === value;
+  // textarea 会把 CRLF 转成 LF，copy 事件可直接使用原文。
+  const writeOriginal = event => {
+    if (!event.clipboardData) return;
+    event.clipboardData.setData('text/plain', value);
+    event.preventDefault();
+    exact = true;
+  };
+  try {
+    document.body.append(area);
+    area.select();
+    document.addEventListener('copy', writeOriginal);
+    return document.execCommand('copy') === true && exact;
+  } catch {
+    return false;
+  } finally {
+    document.removeEventListener('copy', writeOriginal);
+    area.remove();
+    previousFocus?.focus({ preventScroll: true });
+  }
+}
