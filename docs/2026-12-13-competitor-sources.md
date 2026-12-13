@@ -46,16 +46,17 @@
   - 本机有一个免费空间；团队空间、云端和额度另外收费（具体价格以官网为准）。
 - 注意：Mira 支持把任务分给多个并行 agent 会话；不能写“Mira 只能面向智能体、不能做任务”。
 
-## 4. 对比口径结论
+## 4. 对比口径结论（2026-12-13 修订）
 
-主人的判断“NoMoTo 面向任务，Orca/Mira 面向智能体”方向对了一半，但不能写成绝对。
+上一版把 Orca 说成“只面向智能体、不能做任务”，不准确。Orca 公开文档明确有 Orchestration（Run/Task/Dispatch/worker/decision gate，Task 有 dependencies，标注实验性）、Bots（Slack/Linear/GitHub/定时）、并行 worktree、diff 审阅、GitHub auto-merge、远程 server/SSH/cloud VM、iOS/Android。Mira 也支持把任务分给多个 agent 会话。
 
-- “面向绘画”不成立：Orca 和 Mira 都不是绘画/图像工具。若“绘画”指界面上的画布/工作区，Orca 是 Agent 工作区，不是绘画画布；早期同类更多是编辑器、终端管理器或并行会话管理器。
-- “它们不能做任务”不成立：Orca 公开资料把 worktree 当 task，也有 automations；Mira 也支持把任务分给多个 agent 会话。
-- 可站得住的差别是“默认工作单位 + 闭环程度”：
-  1. **默认工作单位**：NoMoTo 是任务合同/交付链；Orca 是 Agent 编队；Mira 是团队空间/多人协作。
-  2. **无人值守闭环**：NoMoTo 有事件驱动规则、无模型自愈、失败重试与升级纪律；Orca 强在桌面内驱动 Agent 和自动化；Mira 强在多人协作与模型统一入口。
-  3. **独立审阅与合并门禁**：NoMoTo 把独立审阅、分级和合并门禁做成流程；Orca/Mira 的公开资料没有把这一层作为核心卖点（写“公开资料未强调”，不写“没有”）。
-- 页面建议句式：
-  - “三家都能跑任务；差别在谁负责推进、审阅和收口。”
-  - “NoMoTo 把任务合同、隔离 worktree、独立审阅和合并门禁串成一条交付链；Orca 更像开放可改的 Agent 编队工作台；Mira 更像多人协作的 Agent 团队空间。”
+因此页面改为“三家都能跑任务”，差别写在：
+
+1. **默认工作单位**：NoMoTo 是任务交付链；Orca 是 Agent/工作区（Bots 可接外部渠道）；Mira 是团队空间/多人协作。
+2. **无人值守闭环**：NoMoTo 把事件规则、后台自愈、重试上限、升级纪律和链收口写进控制面；Orca 用 Bots/automations，需电脑常开或远程 server；Mira 用云端/团队空间。
+3. **独立审阅/合并门禁**：NoMoTo 有非作者 reviewer、P0–P3、review-claim 占座、按受审 SHA 合并、最多 3 轮返工；Orca 有 diff 审阅和 GitHub auto-merge，但公开资料未强调这套独立审阅/占座合并；Mira 公开资料未说明。
+4. **权限/安全**：NoMoTo 是代码级权限矩阵、强制 on-request + workspace-write、专用 CODEX_HOME、权限审计；Orca 的聊天权限默认 Full access，权限由 Agent 决定，官方明确“不是保证”。
+5. **设计与成本**：NoMoTo 有设计基线门禁和成本/决策台账；Orca 有 Design Mode 和 usage tracking，但公开资料未强调设计批准哈希门禁/按任务成本台账。
+6. **我们的边界**：无 Slack/Linear 连接器、无内置远程 VM、无 iOS、Agent 目录较窄、团队协作弱于 Mira。
+
+完整对比与代码/文档证据见 [2026-12-13-competitor-comparison.md](2026-12-13-competitor-comparison.md)。

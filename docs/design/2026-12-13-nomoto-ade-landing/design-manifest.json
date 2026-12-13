@@ -4,11 +4,15 @@
   "artifacts": [
     {
       "path": "docs/2026-12-13-nomoto-ade-landing-preview.html",
-      "sha256": "be71d5056cf7ac2a1f0165416bf148e2beb1d98df3f3093172c395cffaa9b6b9"
+      "sha256": "a1b605a394e28cbdd77bb618902915058df13bdf2a0a11d0ea6763a7c1ea61be"
+    },
+    {
+      "path": "docs/2026-12-13-nomoto-ade-landing-preview-en.html",
+      "sha256": "ed33a391787aaa1a628d7a000bed7f7cd51f055ac109f6b12b7fb8139b0223fa"
     },
     {
       "path": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs",
-      "sha256": "accf7dac3ac950856c9f360379bb87564a2d9cbce513ad38dc45c4f058f9dccc"
+      "sha256": "189b153b04b7030e7f94909f2902bd1ddc2d372f8c616fbe7fc2540e1d54f943"
     }
   ],
   "verifierPath": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs",
@@ -24,6 +28,10 @@
       "states": [
         "zh-default",
         "en-default",
+        "zh-ade-compare",
+        "en-ade-compare",
+        "zh-demos",
+        "en-demos",
         "zh-stats",
         "en-stats",
         "zh-budget-exhausted",
@@ -34,7 +42,8 @@
         "download-oss-asset"
       ],
       "referencePaths": [
-        "docs/2026-12-13-nomoto-ade-landing-preview.html"
+        "docs/2026-12-13-nomoto-ade-landing-preview.html",
+        "docs/2026-12-13-nomoto-ade-landing-preview-en.html"
       ]
     }
   ]

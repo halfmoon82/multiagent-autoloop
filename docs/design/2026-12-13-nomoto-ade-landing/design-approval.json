@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "designDigest": "503fdf06d57687519473791b164c556bb200f47c6f89cca2c14e61f4f23abe93",
-  "confirmedAt": "2026-12-13T04:44:30Z",
+  "designDigest": "ec6350bc761d56f0e7fe23666724d02ba3ce28d7f284cd73ea90659b699c6ab0",
+  "confirmedAt": "2026-12-13T05:56:04Z",
   "confirmedBy": "主人",
-  "note": "主人 2026-12-13 在会话中确认中英双语设计稿（中文页 /、英文页 /en.html）。这是本方案的新设计稿，不复用 2026-12-11 的旧确认记录。"
+  "note": "主人 2026-12-13 确认合并版设计：保留原十段页面 + APK/DMG 下载卡 + Slack 边界 + 三类会话设计 + 新增会话语义路由（规划中）。"
 }

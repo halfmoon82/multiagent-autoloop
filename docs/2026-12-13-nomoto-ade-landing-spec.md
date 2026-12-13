@@ -1,4 +1,4 @@
-# 技术 Spec：NoMoTo ADE 落地页、中英双语、仅网页下载统计与更新分流
+# 技术 Spec：NoMoTo ADE 落地页（保留原页面）、中英双语、仅网页下载统计与更新分流
 
 - 日期：2026-12-13
 - 关联 PRD：[2026-12-13-nomoto-ade-landing-prd.md](./2026-12-13-nomoto-ade-landing-prd.md)
@@ -10,8 +10,8 @@
 
 ### 1.1 本轮做
 
-- 落地页文案：NoMoTo 名称不变；保留“NoMoTo 意为 no more tool”；删除 no more laptop；明确 ADE 品类归类；新增 Orca/Mira 同类对比。
-- 中英双语：中文页 `index.html` + 英文页 `en.html`，静态切换，不加页面脚本；App 不做英语化。
+- 落地页文案：**保留现有十段式页面和原有内容**，只做增量修改；NoMoTo 名称不变；保留“NoMoTo 意为 no more tool”；删除 no more laptop；增加 ADE 品类说明；在现有对比段内增加 Orca/Mira 同类对比；在“多端与自举”段内增加 3 段脱敏实际运行演示。
+- 中英双语：中文页 `index.html` + 英文页 `en.html`，英文页按同结构翻译，静态切换，不加页面脚本；App 不做英语化。
 - SEO/GEO 技术项：JSON-LD 扩展、`robots.txt`、`sitemap.xml`、`llms.txt`、canonical/description、移动端与无障碍检查。
 - 仅网页下载的真实统计：`dl.nomoto.socialmore.net` 直连 OSS；人数、次数、今日新增；约 1 小时延迟；无页面脚本。
 - 本机网页控制台的国家判断：无 `cf-ipcountry` 时请求 `/cdn-cgi/trace`；App 不改；Mac 并入 #961。
@@ -53,6 +53,10 @@
 
 ### 3.1 页面文案
 
+> 原则：**不重做整页**。保留现有十段式架构、原有文案、四层架构、六大机制、三条实践、部署边界、FAQ 与下载卡；只增量加入 ADE 品类说明、ADE 同类对比和演示位。
+
+
+
 - 标题保持：`NoMoTo — 本地 AI Agent 调度控制台与多 Agent 并行研发控制面`。
 - 首段改为：`NoMoTo 意为 no more tool，是一套本地优先的 ADE（Agent Development Environment，智能体开发环境）类产品……`
 - 全页 0 处 `no more laptop`；0 处 `NoMoTo（ADE）` / `NoMoTo ADE`；至少 1 处“NoMoTo 属于 ADE 类产品”。
@@ -72,17 +76,31 @@
 - 统计栏标记、`data-stat` 属性、`dl.` 下载链接在两页完全一致；统计同步任务同时更新两页。
 - `sitemap.xml` 收录 `/` 与 `/en.html`，`llms.txt` 同时列出两页。
 
+### 3.1.3 三类会话设计优势段
+
+- 在“六大核心治理机制”段内、现有六张机制卡之后，新增“三类会话设计”子块（不新增 section，保持 10 段）。
+- 三张卡：① 会话设计思想；② 语义检查自动选路（现有卡片语义路由与模型分档 + 新增模块“会话语义路由”，明确标“规划中”）；③ 设计会话启动挑战 + 源码体检。
+- 页面链接 `docs/2026-12-13-session-design.md`；三张卡都要有完整句，不写口号。
+- 诚实边界：会话类型由入口/流程决定，不是语义分类器自动切换；第 2 张卡把“现有卡片语义路由/模型分档”和“新增模块会话语义路由（规划中）”分开写，不写“已自动决定普通/设计/调度会话”。
+- 本轮不实现会话语义分类器，不加 DAG 节点；网页只做新增模块介绍。
+- 代码证据：`session-permission.mjs`、`card-router.mjs`、`card-quality.mjs`、`dag-tier.mjs`、`platform-models.mjs`、`opt-chain.mjs`。
+
 ### 3.1.2 竞品对比口径
 
-- “NoMoTo 面向任务，Orca/Mira 面向智能体”只能作为方向性描述，不能写成绝对。
-- “面向绘画”不成立：Orca 和 Mira 不是绘画/图像工具；若指画布/工作区，Orca 是 Agent 工作区，不是绘画画布。
-- “它们不能做任务”不成立：Orca 公开资料把 worktree 当 task，也有 automations；Mira 支持把任务分给多个 agent 会话。
-- 页面用三行表达差别：**默认工作单位**（任务交付链 / Agent 编队 / 团队空间）、**无人值守闭环**、**独立审阅与合并门禁**。
-- 来源与日期存 `docs/2026-12-13-competitor-sources.md`；页面只写“资料截至 2026-12-13”，不写会过期的排名。
+- 对比必须基于 NoMoTo 代码、Orca 代码/文档和 Mira 公开文档；完整证据写进 `docs/2026-12-13-competitor-comparison.md`，页面链接该文档。
+- 三家都能跑任务，不能写“Orca/Mira 只能面向智能体、不能做任务”。
+- Orca 不是绘画工具；它支持 Orchestration（Run/Task/Dispatch/worker/decision gate，Task 有 dependencies，标注实验性）、Bots（Slack/Linear/GitHub/定时）、并行 worktree、diff 审阅、GitHub auto-merge、远程 server/SSH/cloud VM、iOS/Android。
+- Orca 的权限默认是 Full access，权限由 Agent 决定，官方明确“不是保证”；NoMoTo 的优势是把权限矩阵、独立审阅/合并门禁、设计基线门禁、DAG 无人值守闭环和成本/台账写进控制面代码。
+- Mira 是闭源多人协作 Agent 工作台；代码级细节写“公开资料未说明”，不替它补能力。
+- 页面必须同时写 NoMoTo 的边界：无 Slack/Linear 连接器、无内置远程 VM、无 iOS、Agent 目录较窄、团队协作弱于 Mira。
+- 对比表必须有“客户端/协作”行：NoMoTo = Web + macOS DMG + Android APK，产品语言决策卡，本地单机/小团队；Orca = 桌面 + iOS/Android + Slack/Linear/GitHub Bots；Mira = 桌面 + 移动端 + 多人团队空间。
+- 加一条“与 Slack 的定位差异”：NoMoTo 的 APK/Mac 端是任务拍板入口，项目/会话/决策卡同一上下文；Slack 的多人频道、权限、搜索和集成更强。页面写“单人/小团队任务拍板更聚焦；团队协作 Slack 更强”，不写“全面超越 Slack”。
+
+- 页面用“默认工作单位 + 无人值守闭环 + 独立审阅/合并门禁”三行表达差别，不写绝对化结论。
 
 ### 3.2 下载区
 
-- 中文页和英文页的下载链接统一改为 `https://dl.nomoto.socialmore.net/releases/<tag>/<asset>`；保留 GitHub 备用链接。
+- 中文页和英文页的下载区列出 v2.1.0 控制台 tar.gz、Android 签名 APK、macOS DMG 及各自 SHA-256；链接走 `https://dl.nomoto.socialmore.net/releases/<tag>/<asset>`；保留 GitHub 备用链接和 v2.0.0 归档入口。
 - v2.0.0 归档入口保留，OSS 链接也走 `dl.`。
 - 两页的统计栏都使用成对标记：
   ```html
@@ -116,6 +134,14 @@
 - 两页统计标记成对存在，三个 `data-stat` 齐全；页面无脚本。
 - 两页所有 OSS 下载链接为 `https://dl.nomoto.socialmore.net/...`；GitHub 备用链接存在。
 - 两页正文 10 个 `<section>`；FAQ 10 条；JSON-LD FAQ 10 条；语言切换链接、canonical、hreflang、`lang` 正确。
+- 保留原有四层架构、六大机制、三条实践、部署边界与下载卡；不得删成新页面。
+- 两页都有 ADE 同类对比表（Orca/Mira/来源日期/优势/边界）和至少 3 个演示位；演示位在“多端与自举”段内。
+- 页面链接 `docs/2026-12-13-competitor-comparison.md`；不写“面向绘画”或“它们不能做任务”。
+- 下载区含 v2.1.0 APK、DMG、console tar.gz 三个直链与 SHA-256；保留 v2.0.0 归档。
+- 对比表含“客户端/协作”行和“与 Slack 的定位差异”，不写“全面超越 Slack”。
+- 页面含“三类会话设计”三张卡与完整介绍链接；不写“语义分类器自动决定普通/设计/调度会话类型”。
+
+
 - 脱敏扫描 0 命中；设计 verifier 使用新 manifest。
 
 ## 4. 仅网页下载统计
@@ -218,12 +244,12 @@
 
 ## 6. 设计基线
 
-- 新增预览：`docs/2026-12-13-nomoto-ade-landing-preview.html`（放在 `docs/` 根，产物页可直接打开）。
+- 新增预览：`docs/2026-12-13-nomoto-ade-landing-preview.html`（中文）与 `docs/2026-12-13-nomoto-ade-landing-preview-en.html`（English），都放在 `docs/` 根，产物页可直接打开。
 - 新增设计清单：`docs/design/2026-12-13-nomoto-ade-landing/design-manifest.json`。
 - 新增 verifier：`docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs`。
 - 新批准记录：`docs/design/2026-12-13-nomoto-ade-landing/design-approval.json`。
 - surface 只含 `public-landing-summary`，避免复用 2026-12-11 manifest 的 `tri-client-update-panel` 造成设计覆盖缺失。
-- 状态：桌面 1440、平板 768、手机 390；中文默认态、英文默认态、竞品对比态、统计正常态、预算耗尽态；语言切换可见。
+- 状态：桌面 1440、平板 768、手机 390；中文/英文默认态、ADE 对比态、演示位、统计正常态、预算耗尽态；语言切换可见。
 - **旧确认记录不适用**：2026-12-11 的设计确认对应另一个计划；本设计稿必须重新确认。
 
 ## 7. DAG 草案（设计确认后落盘）
@@ -232,7 +258,7 @@
 
 | 节点 | 类型 | 写范围 | 依赖 | 说明 |
 | --- | --- | --- | --- | --- |
-| `landing-ade-seo` | UI | `scripts/lib/nomoto-site/index.html`、`en.html`、`robots.txt`、`sitemap.xml`、`llms.txt`、`docs/2026-12-13-nomoto-ade-landing-preview.html`、`docs/design/2026-12-13-nomoto-ade-landing/**`、`docs/2026-12-13-competitor-sources.md`、`test/nomoto-public-overview.test.mjs` | 前置核验 + #959 | 文案、品类、竞品、SEO、设计基线、台账 10 项决定 |
+| `landing-ade-seo` | UI | `scripts/lib/nomoto-site/index.html`、`en.html`、`robots.txt`、`sitemap.xml`、`llms.txt`、`docs/demo/**`、`docs/2026-12-13-nomoto-ade-landing-preview.html`、`docs/design/2026-12-13-nomoto-ade-landing/**`、`docs/2026-12-13-competitor-sources.md`、`test/nomoto-public-overview.test.mjs` | 前置核验 + #959 | 文案、品类、竞品、SEO、设计基线、台账 10 项决定 |
 | `web-download-stats` | 后端 | `scripts/lib/oss-download-stats.mjs`、`scripts/oss-release-mirror.mjs`（仅必要处）、`scripts/site-stats-sync.mjs`、`scripts/site-publish.mjs`、`scripts/lib/oss-logs.mjs`、`test/oss-download-stats.test.mjs`、`docs/install/site-stats-ops.md` | `landing-ade-seo`（统计栏标记） | 日志拉取、SQLite、会话口径、预算、调度、两页统计同步与上传 |
 | `local-web-country-routing` | 后端 | `src/update-check.mjs`、`test/tri-client-update-check.test.mjs` | 无（可与前两个并行） | trace 国家判断；不动 UI；不动 `server.mjs` |
 | `integration-review` | 只读 | 无 | 上述三个 | 对照 PRD/Spec/设计稿做整合审阅 |
@@ -273,3 +299,5 @@ node --test test/nomoto-public-overview.test.mjs test/oss-download-stats.test.mj
 - **设计确认**：必须使用新 manifest 和新批准记录，旧记录无效。
 - **双语一致性**：中文页和英文页的事实、数字、版本、下载链接必须同步；统计同步任务要同时更新两页。
 - **竞品表述**：不写“它们只能面向智能体/不能做任务”，不写“面向绘画”；用“默认工作单位 + 闭环程度”表达。
+- **原页面保留**：实现节点不得重做整页；只增量修改首屏、对比段、演示位和下载区。
+- **演示脱敏**：录屏必须用 demo 项目，人工逐帧抽查 0 真实项目名/个人路径/token/密钥/真实用户数据。
