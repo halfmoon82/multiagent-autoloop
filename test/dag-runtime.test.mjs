@@ -383,15 +383,22 @@ test('createDagRuntime：真实 publisher 使用控制器 mirror，不受 worker
     called++; received = input;
     return { ok: true, evidence: { commit: input.commit, designDigest: designBaseline.designDigest, contractDigest: designContractDigest({ designDigest: designBaseline.designDigest, contract: ui.contract.design }), checks: [{ ok: true }] } };
   };
-  const ctl = await createDagRuntime({ rootRun: root, config: {}, store, request, gh, runTests: async () => ({ exitCode: 0 }), verifyDesign, readToken: async () => 'test-gh-token' });
+  let resolveVerified;
+  const verified = new Promise(resolve => { resolveVerified = resolve; });
+  const ctl = await createDagRuntime({
+    rootRun: root, config: {}, store, request, gh,
+    runTests: async () => ({ exitCode: 0 }), verifyDesign,
+    readToken: async () => 'test-gh-token',
+    onVerifySettled: () => resolveVerified(),
+  });
   await ctl.tick();
   const slotDir = path.join(mirror.mirrorPath, '.worktrees', `dag-${root.runId}-slot-1`);
   mkdirSync(path.join(slotDir, 'src'), { recursive: true }); writeFileSync(path.join(slotDir, 'src', 'a.mjs'), 'export const a = 1;\n');
   await ctl.tick();
   assert.equal(ctl.snapshot().nodes.a.state, 'dev');
   assert.ok(ctl.snapshot().nodes.a.verifying);
-  for (let i = 0; i < 200 && ctl.snapshot().nodes.a.verifying; i++) {
-    await new Promise(resolve => setTimeout(resolve, 10));
+  if (ctl.snapshot().nodes.a.verifying) {
+    await verified;
     await ctl.tick();
   }
   assert.equal(called, 1);
@@ -501,6 +508,53 @@ test('defaultRunTests uses a sanitized environment without controller-only varia
     assert.equal(result.exitCode, 0);
   } finally {
     if (previous === undefined) delete process.env.AGENT_AUTOLOOP_HOME; else process.env.AGENT_AUTOLOOP_HOME = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('getRun 畸形回执附带只读脱敏元数据（<=160 字），不进入枚举业务字段且不改变 malformed 判定', async () => {
+  const raw = `broken receipt output Authorization: Bearer topsecret123 ghp_tokenSecret987654 https://u:p@host.invalid/x?token=t1 ${'z'.repeat(240)}`;
+  const outcomes = [{ event: 1, runs: [{ run: 7, state: 'done', events: [{ type: 'dag.node.advance', detail: raw }] }] }];
+  const { request } = recorder({ 'GET /v1/events/1': () => outcomes[0] });
+  const { receipts } = await createHubAdapter({ config: {}, request }).getRun(1);
+  assert.deepEqual(receipts, [{ malformed: true }], '可枚举业务形状保持不变');
+  assert.equal(JSON.stringify(receipts[0]), '{"malformed":true}');
+  assert.equal(receipts[0].rawLength, raw.length);
+  assert.equal(typeof receipts[0].sample, 'string');
+  assert.ok(receipts[0].sample.length > 0 && receipts[0].sample.length <= 160);
+  for (const s of ['topsecret123', 'ghp_tokenSecret987654', 'u:p', 'token=t1']) {
+    assert.ok(!receipts[0].sample.includes(s), `畸形回执 sample 不得含凭据 ${s}`);
+  }
+});
+
+test('defaultRunTests 同时采集 stderr+stdout、优先保留 stderr 断言栈、<=2000 字截断脱敏并标记超时信号', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-run-tests-stderr-'));
+  try {
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+      private: true, type: 'module',
+      scripts: {
+        test: 'node -e "process.stdout.write(\'STDOUT_HEAD_\' + \'o\'.repeat(2200) + \'\\nSTDOUT_TAIL_MARKER\\n\'); process.stderr.write(\'ghp_stderrSecret123456\\n\' + \'e\'.repeat(900) + \'\\nAssertionError: expected stderr stack visible\\n\'); process.exit(2);"',
+      },
+    }));
+    const failed = await defaultRunTests(root);
+    assert.equal(failed.exitCode, 2);
+    assert.ok(failed.tail.length <= 2000, `tail 长度必须 <=2000，实际 ${failed.tail.length}`);
+    assert.match(failed.tail, /^\[verify\] npm test \(exit=2\)/);
+    assert.match(failed.tail, /AssertionError: expected stderr stack visible/, '必须捕获 stderr 尾部断言栈');
+    assert.match(failed.tail, /STDOUT_TAIL_MARKER/, '剩余预算保留 stdout 尾部');
+    assert.ok(!failed.tail.includes('ghp_stderrSecret123456'), 'stderr 凭据必须被脱敏');
+
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+      private: true, type: 'module',
+      scripts: { test: 'node -e "process.stderr.write(\'before hang\\n\'); setTimeout(() => {}, 30000);"' },
+    }));
+    const timedOut = await defaultRunTests(root, { timeoutMs: 6000 });
+    assert.notEqual(timedOut.exitCode, 0);
+    assert.equal(timedOut.timedOut, true);
+    assert.ok(timedOut.tail.length <= 2000);
+    assert.match(timedOut.tail, /^\[verify\] npm test \(exit=\d+, timeout(?:\/signal=[A-Z0-9]+)?\)/);
+    assert.match(timedOut.tail, /before hang/);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

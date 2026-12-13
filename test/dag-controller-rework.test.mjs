@@ -77,3 +77,98 @@ test('verify 改动了槽位状态（slotStateChanged）→ 节点 blocked，不
   assert.equal(s.ctl.snapshot().nodes.a.state, 'blocked');
   assert.ok(!s.hub.last('a', 'review'));
 });
+
+test('代码审阅 rework 阻断摘要直达 outcome:rework 重派 dev 与 rework-cycle 复审 review，跨 SHA 仍强制重审且异常静默降级', async () => {
+  const s = setup([mkNode('a')]);
+  const sha1 = 'a'.repeat(40);
+  const sha2 = 'b'.repeat(40);
+  const sha3 = 'c'.repeat(40);
+  let currentSha = sha1;
+  s.publisher.commitPr = async () => ({ prUrl: 'https://x/pr/a', commit: currentSha });
+
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  const firstReviewPrompt = s.hub.last('a', 'review').prompt;
+  assert.match(firstReviewPrompt, /detail\.tests.*阻断项定位.*复验条件|阻断.*证据.*复验/);
+
+  s.claimAll();
+  s.receipt('a', 'review', 'rework', {
+    detail: {
+      pr: 42, head: sha1, p0: 0, p1: 1, p2: 2, p3: 1,
+      tests: 'P1: src/dag-controller.mjs:810 漏注入返工摘要；Bearer leak-token-999；复验：补单测并通过 npm test',
+    },
+  });
+  await s.ctl.tick();
+
+  const savedRework = s.ctl.snapshot().nodes.a.lastCodeRework;
+  assert.equal(savedRework.head, sha1);
+  assert.equal(savedRework.p1, 1);
+  assert.equal(savedRework.p2, 2);
+  assert.equal(savedRework.p3, 1);
+  assert.ok(!savedRework.summary.includes('leak-token-999'), '返工摘要必须经凭据脱敏');
+
+  const devReworkPrompt = s.hub.last('a', 'dev').prompt;
+  assert.equal(s.runOf('a', 'dev').attemptReason, 'outcome:rework');
+  assert.match(devReworkPrompt, new RegExp(`上次独立代码审阅返工摘要（受审提交 ${sha1}，P0=0/P1=1/P2=2/P3=1）`));
+  assert.match(devReworkPrompt, /src\/dag-controller\.mjs:810 漏注入返工摘要/);
+  assert.ok(!devReworkPrompt.includes('leak-token-999'));
+
+  // 修复后产生新提交 sha2 → rework-cycle 复审提示词携带上一轮阻断摘要与受审 head
+  currentSha = sha2;
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.runOf('a', 'review').attemptReason, 'rework-cycle');
+  const cycleReviewPrompt = s.hub.last('a', 'review').prompt;
+  assert.match(cycleReviewPrompt, new RegExp(sha1));
+  assert.match(cycleReviewPrompt, new RegExp(sha2));
+  assert.match(cycleReviewPrompt, /P0=0\/P1=1\/P2=2\/P3=1/);
+  assert.match(cycleReviewPrompt, /src\/dag-controller\.mjs:810 漏注入返工摘要/);
+
+  // 跨 SHA 仍强制重审：审阅回执写错旧 SHA sha1 时不得合并，必须重新审阅当前 sha2
+  s.claimAll();
+  s.receipt('a', 'review', 'accepted', { detail: { pr: 42, head: sha1, p0: 0, p1: 0, p2: 0, p3: 0, tests: 'ok' } });
+  await s.ctl.tick();
+  assert.equal(s.publisher.calls.some(c => c[0] === 'merge'), false, '跨 SHA 回执绝不能放行合并');
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'review');
+
+  // 当前 sha2 被真实独立审阅通过后可正常合并
+  s.claimAll();
+  s.receipt('a', 'review', 'accepted', { detail: { pr: 42, head: sha2, p0: 0, p1: 0, p2: 0, p3: 0, tests: 'ok' } });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'accepted');
+
+  // 远端变基到 sha3（HEAD_MISMATCH）时同样强制重审；损坏的 lastCodeRework 在 prompt() 中静默降级不阻塞派发
+  const r = setup([mkNode('b')]);
+  let bSha = sha2;
+  r.publisher.commitPr = async () => ({ prUrl: 'https://x/pr/b', commit: bSha });
+  let failRebaseOnce = true;
+  r.publisher.fetchHead = async () => sha3;
+  r.publisher.merge = async a => {
+    r.publisher.calls.push(['merge', a.nodeId, a.commit]);
+    if (failRebaseOnce) {
+      failRebaseOnce = false;
+      const err = new Error('head changed'); err.code = 'HEAD_MISMATCH'; err.head = sha3;
+      throw err;
+    }
+    return { mergeCommit: 'm-b' };
+  };
+  await r.ctl.tick(); r.claimAll(); r.receipt('b', 'dev', 'done'); await r.ctl.tick();
+  r.claimAll();
+  r.receipt('b', 'review', 'accepted', { detail: { pr: 43, head: sha2, p0: 0, p1: 0, p2: 0, p3: 0, tests: 'ok' } });
+  await r.ctl.tick();
+  assert.equal(r.ctl.snapshot().nodes.b.state, 'review', '变基后必须在新 SHA 重审');
+  await r.ctl.tick();
+  r.claimAll();
+  r.receipt('b', 'review', 'accepted', { detail: { pr: 43, head: sha3, p0: 0, p1: 0, p2: 0, p3: 0, tests: 'ok' } });
+  await r.ctl.tick();
+  assert.equal(r.ctl.snapshot().nodes.b.state, 'accepted');
+
+  // 损坏的 lastCodeRework 在重派 prompt() 拼装时必须静默降级（观测 fail-open），绝不阻塞派发
+  const f = setup([mkNode('c')]);
+  await f.ctl.tick(); f.claimAll(); f.receipt('c', 'dev', 'done'); await f.ctl.tick();
+  f.claimAll();
+  const rootBefore = f.store.getRun(f.root.runId);
+  rootBefore.publish.nodes.c.lastCodeRework = { head: sha1, p1: 1, summary: { badObject: 'secret-not-string' } };
+  f.store.updateRun(f.root.runId, { publish: { nodes: rootBefore.publish.nodes } });
+  f.receipt('c', 'review', 'rework', { detail: { pr: 44, head: 'sha-c', p1: 1, tests: 'fix null check' } });
+  await f.ctl.tick();
+  assert.equal(f.runOf('c', 'dev').attempt, 2, '返工重派正常推进不被阻断');
+});
