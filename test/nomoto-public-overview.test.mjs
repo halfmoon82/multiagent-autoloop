@@ -12,6 +12,10 @@ import { scanSensitiveText } from '../scripts/release.mjs';
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SITE_HTML = join(REPO, 'scripts/lib/nomoto-site/index.html');
 const MANIFEST_PATH = join(REPO, 'docs/design/2026-12-11-dual-release-landing/design-manifest.json');
+// 落地页主下载入口必须与仓库当前版本一致：版本号取自 package.json，
+// 否则页面停在上一版本时，旧版本归档链接仍会让断言通过（#957 后的缺口）。
+const CURRENT_VERSION = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).version;
+const CURRENT_VERSION_RE = CURRENT_VERSION.replace(/\./g, '\\.');
 
 const SYSTEM_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const hasBundledChromium = (() => {
@@ -41,6 +45,7 @@ test('公开落地页 JSON-LD、十段式 GEO/SEO 骨架、OSS 同源下载直�
   assert.equal(software.name, 'NoMoTo');
   assert.equal(software.url, 'https://nomoto.socialmore.net/');
   assert.equal(software.codeRepository, 'https://github.com/halfmoon82/nomoto');
+  assert.equal(software.softwareVersion, CURRENT_VERSION, `JSON-LD softwareVersion 必须等于 package.json 版本 ${CURRENT_VERSION}`);
   assert.ok(faq && Array.isArray(faq.mainEntity), '缺少 FAQPage JSON-LD');
   assert.equal(faq.mainEntity.length, 8, 'JSON-LD FAQPage 必须包含完整 8 问');
   for (const q of faq.mainEntity) {
@@ -54,12 +59,20 @@ test('公开落地页 JSON-LD、十段式 GEO/SEO 骨架、OSS 同源下载直�
   const faqDetails = [...html.matchAll(/<details\s+class=["']faq-item["']/gi)];
   assert.equal(faqDetails.length, 8, 'FAQ 区必须包含与 JSON-LD 一一对应的 8 条 <details>');
   assert.match(html, /class="table-wrap"[^>]*tabindex="0"/);
-  assert.match(html, /href="releases\/v2\.0\.0\/multiagent-autoloop-2\.0\.0\.tar\.gz"/);
-  assert.match(html, /href="releases\/v2\.0\.0\/SHA256SUMS-2\.0\.0"/);
-  assert.match(html, /href="releases\/app-v2\.0\.0\/nomoto-2026-12-09-v2\.0\.0\.apk"/);
-  assert.match(html, /href="releases\/app-v2\.0\.0\/nomoto-2026-12-09-v2\.0\.0\.apk\.sha256"/);
-  assert.match(html, /releases\/desktop-v2\.1\.0\/NoMoTo-2\.1\.0-macOS-arm64\.dmg"/);
-  assert.match(html, /releases\/desktop-v2\.1\.0\/NoMoTo-2\.1\.0-macOS-arm64\.dmg\.sha256"/);
+  // 主下载入口（控制台 / Android / macOS）必须指向当前版本，版本号来自 package.json
+  assert.match(html, new RegExp(`下载正式版本（v${CURRENT_VERSION_RE}）`, 'u'), '首屏下载按钮文案必须标出当前版本');
+  assert.match(html, new RegExp(`href="releases/v${CURRENT_VERSION_RE}/multiagent-autoloop-${CURRENT_VERSION_RE}\\.tar\\.gz"`), '控制台 tar.gz 主链接未指向当前版本');
+  assert.match(html, new RegExp(`href="releases/v${CURRENT_VERSION_RE}/SHA256SUMS-${CURRENT_VERSION_RE}"`), '控制台 SHA-256 主链接未指向当前版本');
+  assert.match(html, new RegExp(`href="releases/app-v${CURRENT_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk"`), 'Android APK 主链接未指向当前版本');
+  assert.match(html, new RegExp(`href="releases/app-v${CURRENT_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk\\.sha256"`), 'Android APK 校验文件主链接未指向当前版本');
+  assert.match(html, new RegExp(`href="releases/desktop-v${CURRENT_VERSION_RE}/NoMoTo-${CURRENT_VERSION_RE}-macOS-arm64\\.dmg"`), 'macOS DMG 主链接未指向当前版本');
+  assert.match(html, new RegExp(`href="releases/desktop-v${CURRENT_VERSION_RE}/NoMoTo-${CURRENT_VERSION_RE}-macOS-arm64\\.dmg\\.sha256"`), 'macOS DMG 校验文件主链接未指向当前版本');
+  for (const tag of [`v${CURRENT_VERSION}`, `app-v${CURRENT_VERSION}`, `desktop-v${CURRENT_VERSION}`]) {
+    assert.ok(html.includes(`https://github.com/halfmoon82/nomoto/releases/tag/${tag}`), `GitHub 备用与发布说明缺少当前版本 tag 链接：${tag}`);
+  }
+  // 页脚保留的「上一版本」归档入口（版本号随发版滚动，不写死具体版本）
+  assert.match(html, /上一版本 v\d+\.\d+\.\d+[：:]/);
+  assert.match(html, /href="releases\/v\d+\.\d+\.\d+\/multiagent-autoloop-\d+\.\d+\.\d+\.tar\.gz"/);
   assert.match(html, /https:\/\/github\.com\/halfmoon82\/nomoto/);
   assert.match(html, /★\s*在 GitHub 打星/);
   assert.match(html, /OSS 独立下载统计[\s\S]*暂未接入/);
