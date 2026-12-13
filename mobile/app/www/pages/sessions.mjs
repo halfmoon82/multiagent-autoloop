@@ -1078,19 +1078,7 @@ export function mount(ctx) {
         button.style.minHeight = '28px';
         button.style.lineHeight = '1.15';
       }
-      if (action.id === 'design-challenge') {
-        if (action.color === 'green') {
-          button.style.background = '#12805c';
-          button.style.borderColor = '#0e6a4c';
-          button.style.color = '#fff';
-        } else {
-          button.style.background = '#2a2f3a';
-          button.style.borderColor = '#3a404d';
-          button.style.color = '#9aa3b2';
-          button.style.opacity = '0.85';
-        }
-        if (action.reason) button.title = action.reason;
-      }
+      if (action.id === 'design-challenge' && action.reason) button.title = action.reason;
       button.addEventListener('click', event => {
         event.stopPropagation();
         if (action.id === 'approve-plan') void approvePlan(session, button);
@@ -1109,7 +1097,6 @@ export function mount(ctx) {
       reasonBox.style.padding = '0';
       reasonBox.style.fontSize = '10.5px';
       reasonBox.style.lineHeight = '1.15';
-      reasonBox.style.color = '#8e98a8';
       reasonBox.style.whiteSpace = 'nowrap';
       reasonBox.style.overflow = 'hidden';
       reasonBox.style.textOverflow = 'ellipsis';
@@ -1121,10 +1108,6 @@ export function mount(ctx) {
     }
     if (Array.isArray(challengeAction?.steps) && challengeAction.steps.length && challengeAction.status === 'running') {
       const strip = node('div', { className: 'sessions-challenge-steps', attrs: { 'data-challenge-steps': session.id } });
-      strip.style.display = 'grid';
-      strip.style.gridTemplateColumns = '1fr';
-      strip.style.gap = '6px';
-      strip.style.marginTop = '8px';
       for (const step of challengeAction.steps) {
         const icon = step.state === 'done' ? '✓' : step.state === 'now' ? '●' : step.state === 'failed' ? '✗' : '○';
         const stepEl = node('div', {
@@ -1132,11 +1115,6 @@ export function mount(ctx) {
           attrs: { 'data-step': step.key || '', 'data-step-state': step.state || 'pending' },
           text: `${icon} ${step.label}${step.detail ? ` · ${step.detail}` : ''}`,
         });
-        stepEl.style.padding = '6px 8px';
-        stepEl.style.borderRadius = '8px';
-        stepEl.style.fontSize = '12px';
-        stepEl.style.border = '1px solid #2b313e';
-        stepEl.style.background = step.state === 'done' ? '#18362a' : step.state === 'now' ? '#362a16' : '#171a21';
         strip.appendChild(stepEl);
       }
       wrap.appendChild(strip);
