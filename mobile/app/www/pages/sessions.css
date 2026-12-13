@@ -288,6 +288,12 @@
 .sessions-bubble .passphrase{white-space:nowrap}
 .copy-phrase{margin-left:4px;padding:0 6px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--accent);font-size:10px;line-height:18px;vertical-align:baseline}
 .copy-phrase:active{transform:scale(0.96)}
+.copy-block{margin:6px 0;border:1px solid var(--line);border-radius:8px;background:var(--card);overflow:hidden}
+.copy-block-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border-bottom:1px solid var(--line);font-size:12px;color:var(--ink-soft)}
+.copy-block-language{min-width:0;overflow-wrap:anywhere}
+.copy-block-button{flex:none;min-width:6em;min-height:36px;padding:3px 8px;border:1px solid var(--line);border-radius:5px;background:var(--card);color:var(--ink-soft)}
+.copy-block-failed .copy-block-button{color:var(--danger)}
+.copy-block pre{margin:0;padding:10px 12px;overflow-x:auto;white-space:pre;font:12px/1.5 ui-monospace,Menlo,monospace}
 .sessions-message:not(.user) .sessions-bubble { background: #fff; border: 1px solid var(--line); color: var(--ink); }
 .sessions-message.user .sessions-bubble { background: var(--brand-ink); border: 1px solid var(--brand-ink); color: #fff; }
 .sessions-composer {

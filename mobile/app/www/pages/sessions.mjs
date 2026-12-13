@@ -12,7 +12,7 @@ const loadQuestionModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
   : () => import('../src/features/question-group/index.mjs');
 
-// 口令解析（网页/App 共用模块，与其余 feature 一样按需加载）：加载失败时退回纯文本气泡。
+// 回复复制（网页/App 共用模块，按需加载）：加载失败时退回纯文本气泡。
 const loadPassphraseModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
   : () => import('../src/features/passphrase/index.mjs');
@@ -1847,22 +1847,42 @@ export function mount(ctx) {
   }
 
   // ---- 消息：虚拟列表 + 流式跟随 + 长按菜单 ----
-  // 口令一键复制：回复里「」/『』括起的口令段附「复制」小按钮，复制内文（不含引号），与网页同口径。
   function bubbleContent(message) {
-    const bubble = node('p', { className: 'sessions-bubble' });
-    if (message.role === '主人') { bubble.textContent = message.text || ''; return bubble; }
-    const parts = passphraseModel ? passphraseModel.splitPassphrases(message.text || '') : [{ type: 'text', text: message.text || '' }];
-    for (const part of parts) {
-      if (part.type !== 'passphrase') { bubble.appendChild(document.createTextNode(part.text)); continue; }
-      const wrap = node('span', { className: 'passphrase' }, [document.createTextNode(`「${part.value}」`)]);
-      const button = node('button', { type: 'button', className: 'copy-phrase', text: '复制', attrs: { title: '复制这句口令（不含引号）' } });
-      button.addEventListener('click', async () => {
-        const ok = await copyText(part.value);
-        button.textContent = ok ? '已复制' : '复制失败';
-        setTimeout(() => { button.textContent = '复制'; }, 1200);
-      });
-      wrap.appendChild(button);
-      bubble.appendChild(wrap);
+    const bubble = node('div', { className: 'sessions-bubble' });
+    if (message.role === '主人' || !passphraseModel) { bubble.textContent = message.text || ''; return bubble; }
+    for (const part of passphraseModel.splitCopyBlocks(message.text)) {
+      if (part.type === 'copy-block') {
+        const button = node('button', { className: 'copy-block-button', text: '复制', attrs: { type: 'button', 'aria-live': 'polite' } });
+        const box = node('div', { className: 'copy-block' }, [
+          node('div', { className: 'copy-block-bar' }, [node('span', { className: 'copy-block-language', text: part.language }), button]),
+          node('pre', { text: part.text }),
+        ]);
+        let reset;
+        button.addEventListener('click', async () => {
+          const ok = await passphraseModel.copyReplyText(part.text);
+          clearTimeout(reset);
+          button.textContent = ok ? '已复制' : '复制失败';
+          box.classList.toggle('copy-block-failed', !ok);
+          reset = setTimeout(() => {
+            button.textContent = '复制';
+            box.classList.remove('copy-block-failed');
+          }, 1200);
+        });
+        bubble.appendChild(box);
+        continue;
+      }
+      for (const phrase of passphraseModel.splitPassphrases(part.text)) {
+        if (phrase.type === 'text') { bubble.appendChild(document.createTextNode(phrase.text)); continue; }
+        const wrap = node('span', { className: 'passphrase' }, [document.createTextNode(`「${phrase.value}」`)]);
+        const button = node('button', { className: 'copy-phrase', text: '复制', attrs: { type: 'button', title: '复制这句口令（不含引号）' } });
+        button.addEventListener('click', async () => {
+          const ok = await copyText(phrase.value);
+          button.textContent = ok ? '已复制' : '复制失败';
+          setTimeout(() => { button.textContent = '复制'; }, 1200);
+        });
+        wrap.appendChild(button);
+        bubble.appendChild(wrap);
+      }
     }
     return bubble;
   }
