@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
-import { optKey } from '../src/opt-chain.mjs';
+import { computeDesignPlanDigest, extractDesignChallengeMaterial, OPT_CHALLENGE_PROPOSAL_PATH, optKey } from '../src/opt-chain.mjs';
 import {
   createFrozenOptSnapshot,
   createOptChainSweeper,
@@ -837,4 +837,209 @@ test('P0 防误删回归：sweepOrphanSnapshots 与 createFrozenOptSnapshot 绝�
   }
   assert.equal(existsSync(aliasChain.snapshotPath), false, '软链项目路径注册的链终态后必须准确回收快照');
   assert.equal(existsSync(path.join(userBranchWt, 'wip.txt')), true);
+});
+
+test('设计挑战方案物化、非词根引用 docs/** 与 fix-ledger 冻结、只读 git 放行与材料缺失/变更报错', async t => {
+  const base = makeWorkspaceBase(t, 'opt-challenge-self-contained-');
+  const runtimeRoot = path.join(base, 'runtime');
+  const project = initGitRepo(path.join(base, 'project'));
+  mkdirSync(path.join(runtimeRoot, 'console-sessions'), { recursive: true });
+  mkdirSync(path.join(project, 'docs'), { recursive: true });
+
+  // 1. 未跟踪且不含 prd|spec|design|issues|plan 词根的引用报告 + 主工作区 docs/fix-ledger.jsonl 引用的报告 + 超 5MB 文件 + 越界软链
+  writeFileSync(path.join(project, 'docs', '2026-12-13-runtime-audit.md'), '# Runtime Audit\nno-valid-advance=18\n');
+  writeFileSync(path.join(project, 'docs', '2026-12-13-console-investigation.md'), '# Console Investigation\nroot cause verified\n');
+  writeFileSync(path.join(project, 'docs', '2026-12-13-file-uri-ref.md'), '# File URI Ref\nreferenced by file://\n');
+  makeSparseFile(path.join(project, 'docs', '2026-12-13-too-big.bin'), 6 * 1024 * 1024);
+  const outsideSecret = path.join(base, 'outside-secret.md');
+  writeFileSync(outsideSecret, 'TOP SECRET OUTSIDE REPO');
+  symlinkSync(outsideSecret, path.join(project, 'docs', '2026-12-13-escape-link.md'));
+  writeFileSync(path.join(project, 'docs', 'fix-ledger.jsonl'), [
+    JSON.stringify({
+      id: 'decision-open-factory-test',
+      date: '2026-12-13',
+      type: 'decision',
+      title: '绝不改 Hub 上游核心',
+      summary: '仅改控制面',
+      decisionRef: 'conversation:test 2026-12-13',
+      files: ['docs/2026-12-13-console-investigation.md', 'docs/2026-12-13-too-big.bin', 'docs/2026-12-13-escape-link.md'],
+      status: 'active',
+    }),
+    JSON.stringify({
+      id: 'decision-superseded-ignored',
+      date: '2026-12-10',
+      type: 'decision',
+      title: '已废弃旧决策',
+      summary: '已取代',
+      decisionRef: 'conversation:old',
+      files: ['docs/2026-12-13-superseded-only.md'],
+      status: 'superseded',
+    }),
+  ].join('\n') + '\n');
+  writeFileSync(path.join(project, 'docs', '2026-12-13-superseded-only.md'), '# Superseded doc\n');
+
+  const sid = 'sess-unapproved-selfcontained';
+  const sessionObj = {
+    id: sid,
+    title: 'Open Factory 规格融合',
+    kind: 'design',
+    planApproved: false,
+    messages: [
+      { role: 'user', text: `请参考 [运行审计](docs/2026-12-13-runtime-audit.md) 与 [URI](file://${project}/docs/2026-12-13-file-uri-ref.md#L1-L2)` },
+      {
+        role: 'agent',
+        text: [
+          '# PRD：设计挑战自包含',
+          '## 目标',
+          '成功标准：快照可读方案正文与引用报告；跳过 docs/2026-12-13-too-big.bin 和 docs/2026-12-13-escape-link.md。',
+          '非目标：不改 Hub 上游核心。',
+          '```product-spec',
+          '{"title":"设计挑战自包含","goals":["自包含快照"],"verification_commands":["npm test"]}',
+          '```',
+          '测试脱敏：Bearer tok-leak-xyz999',
+        ].join('\n'),
+      },
+    ],
+  };
+  writeFileSync(path.join(runtimeRoot, 'console-sessions', `${sid}.json`), JSON.stringify(sessionObj));
+  const { digest } = computeDesignPlanDigest(sessionObj);
+  const material = extractDesignChallengeMaterial(sessionObj);
+  assert.equal(material.digest, digest);
+
+  const events = [];
+  const runs = new Map();
+  const wakes = [];
+  const sweeper = createOptChainSweeper({
+    root: runtimeRoot,
+    readEnvironment: async () => ({ platforms: TRI_PLATFORMS, settings: {}, detours: [] }),
+    postEvent: async ev => { events.push(ev); return { event: events.length }; },
+    readEvent: async id => ({ runs: runs.get(id) || [] }),
+    wake: async (id, text) => wakes.push({ id, text }),
+  });
+
+  // 2. 材料缺失或 digest 不一致必须直接报错拒绝发起空哈希盲审
+  await assert.rejects(
+    () => sweeper.register({
+      session: sid,
+      project,
+      mode: 'design-challenge',
+      planDigest: digest,
+      challengeMaterial: { digest, content: '   ' },
+      request: { mode: 'design-challenge', goal: '空正文应被拒', digest },
+    }),
+    /方案正文|空哈希|盲审/,
+  );
+  await assert.rejects(
+    () => sweeper.register({
+      session: sid,
+      project,
+      mode: 'design-challenge',
+      planDigest: digest,
+      challengeMaterial: { digest: '000000000000000000000000', content: material.content },
+      request: { mode: 'design-challenge', goal: 'digest 不一致应被拒', digest },
+    }),
+    /digest|不一致|盲审/,
+  );
+  await assert.rejects(
+    () => sweeper.register({
+      session: sid,
+      project,
+      mode: 'design-challenge',
+      planDigest: '111111111111111111111111',
+      request: { mode: 'design-challenge', goal: '归档会话已变更应被拒', digest: '111111111111111111111111' },
+    }),
+    /digest|不一致|变更|盲审/,
+  );
+  assert.equal(events.length, 0);
+
+  // 3. 正常注册：物化方案正文到冻结快照（绝不写主工作区），冻结全部引用 docs/** 普通文件
+  const chain = await sweeper.register({
+    session: sid,
+    project,
+    mode: 'design-challenge',
+    planDigest: digest,
+    challengeMaterial: material,
+    sessionMessages: sessionObj.messages,
+    request: { mode: 'design-challenge', goal: '挑战未落盘方案', digest },
+  });
+  assert.equal(chain.status, 'active');
+  assert.equal(chain.proposalPath, OPT_CHALLENGE_PROPOSAL_PATH);
+  assert.equal(existsSync(path.join(project, OPT_CHALLENGE_PROPOSAL_PATH)), false, '方案正文绝不能写回主工作区');
+  const snapProposal = readFileSync(path.join(chain.snapshotPath, OPT_CHALLENGE_PROPOSAL_PATH), 'utf8');
+  assert.ok(snapProposal.includes(digest));
+  assert.ok(snapProposal.includes('设计挑战自包含'));
+  assert.doesNotMatch(snapProposal, /tok-leak-xyz999/);
+  assert.equal(existsSync(path.join(chain.snapshotPath, 'docs', '2026-12-13-runtime-audit.md')), true);
+  assert.equal(existsSync(path.join(chain.snapshotPath, 'docs', '2026-12-13-console-investigation.md')), true);
+  assert.equal(existsSync(path.join(chain.snapshotPath, 'docs', '2026-12-13-file-uri-ref.md')), true);
+  assert.equal(existsSync(path.join(chain.snapshotPath, 'docs', 'fix-ledger.jsonl')), true);
+  assert.equal(existsSync(path.join(chain.snapshotPath, 'docs', '2026-12-13-too-big.bin')), false, '>5MB 文档不得拷入快照');
+  assert.equal(existsSync(path.join(chain.snapshotPath, 'docs', '2026-12-13-escape-link.md')), false, '越界软链不得拷入快照');
+  assert.equal(existsSync(path.join(chain.snapshotPath, 'docs', '2026-12-13-superseded-only.md')), false, '已废弃台账条目文档无需冻结');
+  assert.equal(execFileSync('git', ['-C', chain.snapshotPath, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '');
+
+  // 4. 在真实 readOnlyWorker 下验证：只读 git 放行，危险 git/MCP 被拒且同会话文字追问兜底回传
+  const fake = fakeAcp({
+    waitForPermissions: true,
+    permissions: [
+      { toolCall: { toolCallId: 'git-ok', kind: 'execute', rawInput: { command: 'git --no-pager status --short' } }, options: [{ optionId: 'allow', kind: 'allow_once', name: 'allow' }, { optionId: 'deny', kind: 'reject_once', name: 'deny' }] },
+      { toolCall: { toolCallId: 'git-bad', kind: 'execute', rawInput: { command: 'git -c core.pager=sh log -n 1' } }, options: [{ optionId: 'allow', kind: 'allow_once', name: 'allow' }, { optionId: 'deny', kind: 'reject_once', name: 'deny' }] },
+    ],
+    updates: [],
+  });
+  let turns = 0;
+  const origOnData = fake.child.stdin.listeners('data')[0];
+  fake.child.stdin.removeAllListeners('data');
+  let buf = '';
+  fake.child.stdin.on('data', chunk => {
+    buf += chunk.toString();
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      const msg = JSON.parse(line);
+      if (msg.method === 'session/prompt') {
+        turns += 1;
+        if (turns === 1) origOnData(Buffer.from(`${line}\n`));
+        else {
+          fake.child.stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: 'fake-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已读取快照方案正文并完成只读 git 核验' } } },
+          })}\n`);
+          fake.child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })}\n`);
+        }
+      } else {
+        origOnData(Buffer.from(`${line}\n`));
+      }
+    }
+  });
+  const manager = new SchedulingSessionManager({
+    cwd: project,
+    archiveRoot: runtimeRoot,
+    projectRoots: [base],
+    adapterPath: '/fixed/acp.js',
+    userCodexHome: path.join(base, 'codex-home'),
+    optChain: false,
+    backgroundWorker: true,
+    spawnFn: () => fake.child,
+  });
+  t.after(() => manager.dispose());
+  const stageOut = await runOptChainStage({
+    root: runtimeRoot,
+    platform: JSON.parse(events[0].detail).platform,
+    events: [events[0]],
+    manager,
+    resolveLaunch: async () => ({ use: 'codex' }),
+  });
+  assert.equal(fake.outcomes['perm-0']?.optionId, 'allow', 'readOnlyWorker 必须放行安全只读 git 命令');
+  assert.equal(fake.outcomes['perm-1']?.optionId, 'deny', 'readOnlyWorker 必须拒绝 git -c 危险命令');
+  assert.equal(turns, 2, '工具被拒后空输出必须触发单次文字追问兜底');
+  assert.match(stageOut, /已读取快照方案正文并完成只读 git 核验/);
+  const promptReq = fake.requests.find(r => r.method === 'session/prompt');
+  const sentPrompt = promptReq.params.prompt.map(p => p.text).join('\n');
+  assert.ok(sentPrompt.includes(OPT_CHALLENGE_PROPOSAL_PATH));
+  assert.ok(sentPrompt.includes(digest));
+  assert.ok(sentPrompt.includes(chain.snapshotCommit));
+  assert.ok(sentPrompt.includes('docs/2026-12-13-runtime-audit.md'));
 });

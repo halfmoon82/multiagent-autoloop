@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { extractOptChainRequest, selectOptChainRoster, nextOptStage, buildOptReport, buildOptStageEvent, buildOptStagePrompt, optStageEventType, optKey } from '../src/opt-chain.mjs';
+import { extractOptChainRequest, selectOptChainRoster, nextOptStage, buildOptReport, buildOptStageEvent, buildOptStagePrompt, optStageEventType, optKey, computeDesignPlanDigest, extractDesignChallengeMaterial, OPT_CHALLENGE_PROPOSAL_PATH, OPT_CHALLENGE_MATERIAL_MAX_BYTES } from '../src/opt-chain.mjs';
 import { createOptChainSweeper, resolveOptStageLaunch, runOptChainStage, snapshotOptWorkspace } from '../src/opt-chain-sweep.mjs';
 import { SchedulingSessionManager, buildDesignPrompt } from '../src/scheduling-session.mjs';
 import { fakeAcp, waitFor } from './fake-acp.mjs';
@@ -378,4 +378,74 @@ test('stale stage replay after the chain is terminal is a no-op instead of a ret
   assert.match(out, /已终结/);
   assert.equal(started, 0);
   await assert.rejects(runOptChainStage({ root: h.root, platform: 'critic-custom', events: [h.events[0]], manager }), /平台|platform/);
+});
+
+test('extractDesignChallengeMaterial shares digest source with computeDesignPlanDigest, redacts secrets and caps at 64KB', () => {
+  const empty = extractDesignChallengeMaterial({ id: 'sess-empty', kind: 'design', messages: [{ role: 'agent', text: '普通闲聊' }] });
+  assert.equal(empty.hasPlan, false);
+  assert.equal(empty.digest, null);
+  assert.equal(empty.content, '');
+
+  const secretBody = [
+    '# PRD：设计挑战自包含',
+    '## 目标',
+    '成功标准：冻结快照可读方案正文。',
+    '非目标：不改 Hub 核心。',
+    '```product-spec',
+    '{"title":"设计挑战自包含","goals":["物化方案正文"],"verification_commands":["npm test"]}',
+    '```',
+    '调试凭据勿泄露：Bearer super-secret-token-12345 ghp_abcdef0123456789 sk-proj-secret987654321 api_key=rawSecretValue https://alice:pass123@example.com/repo',
+    '冗余正文：' + '方案细节'.repeat(20000),
+  ].join('\n');
+  const session = {
+    id: 'sess-plan-1',
+    title: 'Open Factory 融合设计',
+    kind: 'design',
+    specDigest: 'spec-sha-001',
+    artifacts: [{ path: 'docs/2026-12-13-demo-prd.md' }],
+    messages: [{ role: 'agent', text: secretBody }],
+  };
+  const digestOnly = computeDesignPlanDigest(session);
+  const material = extractDesignChallengeMaterial(session);
+  assert.equal(material.hasPlan, true);
+  assert.equal(material.digest, digestOnly.digest);
+  assert.equal(material.path, OPT_CHALLENGE_PROPOSAL_PATH);
+  assert.ok(material.content.includes(digestOnly.digest));
+  assert.ok(material.content.includes('docs/2026-12-13-demo-prd.md'));
+  assert.ok(material.content.includes('设计挑战自包含'));
+  assert.equal(material.truncated, true);
+  assert.ok(Buffer.byteLength(material.content, 'utf8') <= OPT_CHALLENGE_MATERIAL_MAX_BYTES);
+  assert.doesNotMatch(material.content, /super-secret-token-12345|ghp_abcdef0123456789|sk-proj-secret987654321|rawSecretValue|pass123/);
+
+  const second = extractDesignChallengeMaterial(session);
+  assert.equal(second.content, material.content);
+});
+
+test('buildOptStagePrompt for design-challenge declares proposalPath, planDigest, snapshotCommit, frozenDocs and bounds/redacts previous evidence', () => {
+  const prompt = buildOptStagePrompt({
+    id: 'opt-challenge-prompt-test',
+    mode: 'design-challenge',
+    project: '/repo/demo',
+    snapshotPath: '/repo/demo/.worktrees/opt-challenge-prompt-test',
+    snapshotCommit: '1234567890abcdef1234567890abcdef12345678',
+    planDigest: 'abcdef0123456789abcdef01',
+    proposalPath: OPT_CHALLENGE_PROPOSAL_PATH,
+    frozenDocs: ['docs/2026-12-13-runtime-audit.md', 'docs/fix-ledger.jsonl'],
+    stage: 'falsify',
+    round: 2,
+    request: { mode: 'design-challenge', goal: '挑战设计方案', digest: 'abcdef0123456789abcdef01' },
+    evidence: [
+      { stage: 'explore', round: 1, platform: 'agy-base', model: 'gemini', summary: `Bearer secret-ev-1 ${'甲'.repeat(8000)}` },
+      { stage: 'falsify', round: 1, platform: 'claude-base', model: 'claude', summary: `OPT-VERDICT: CHALLENGE\nghp_secret9876543210 ${'乙'.repeat(8000)}` },
+      { stage: 'explore', round: 2, platform: 'agy-base', model: 'gemini', summary: `sk-secret1234567890 ${'丙'.repeat(8000)}` },
+    ],
+  });
+  assert.ok(prompt.includes(OPT_CHALLENGE_PROPOSAL_PATH));
+  assert.ok(prompt.includes('abcdef0123456789abcdef01'));
+  assert.ok(prompt.includes('1234567890abcdef1234567890abcdef12345678'));
+  assert.ok(prompt.includes('docs/2026-12-13-runtime-audit.md'));
+  assert.ok(prompt.includes('docs/fix-ledger.jsonl'));
+  assert.doesNotMatch(prompt, /secret-ev-1|ghp_secret9876543210|sk-secret1234567890/);
+  assert.doesNotMatch(prompt, /【产品决策卡】|product-spec/);
+  assert.ok(prompt.length < 22000, `oversized previous evidence must be bounded, got ${prompt.length}`);
 });
