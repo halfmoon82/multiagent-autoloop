@@ -421,7 +421,8 @@ test('the detached executor completes the restart after the host and its group a
   assert.notEqual(done.newPid, oldPid);
   assert.throws(() => process.kill(oldPid, 0));
   assert.equal(await fetch(`http://127.0.0.1:${port}/`).then(r => r.ok), true);
-  assert.equal(existsSync(path.join(restartDir(root), 'active')), false);
+  // 执行者先写终态记录、再删维护锁（src/service-restart.mjs finish）：两步之间有短窗口，等锁释放而不是读一次就断言。
+  assert.ok(await waitFor(() => !existsSync(path.join(restartDir(root), 'active'))), 'maintenance lock released after terminal record');
 });
 
 // —— 强制重启（2026-12-07 主人授权）：force 跳过空闲门禁，中断清单写入记录 ——
