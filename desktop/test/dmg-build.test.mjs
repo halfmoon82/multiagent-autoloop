@@ -27,10 +27,12 @@ import {
   generateMacIcons,
 } from '../scripts/gen-mac-icons.mjs';
 import {
+  APP_BUNDLE_IDENTIFIER,
   DEFAULT_DMG_NAME,
   DEFAULT_MAX_DMG_BYTES,
   buildDmg,
   verifyBuiltDmg,
+  verifyCodeSignIdentifier,
   verifyDmgSha256File,
   verifyDmgSizeLimit,
 } from '../scripts/build-dmg.mjs';
@@ -561,10 +563,44 @@ test('build-dmg 编译并 ad-hoc 签名原生通知权限探针（Contents/MacOS
     assert.equal(lipo.stdout.trim(), 'arm64', 'notify-permission 必须为 arm64 架构');
     const codesignProbe = spawnSync('/usr/bin/codesign', ['--verify', '--strict', probeBin], { encoding: 'utf8' });
     assert.equal(codesignProbe.status, 0, `notify-permission 签名校验失败: ${codesignProbe.stderr}`);
+    const plistId = spawnSync(
+      '/usr/bin/plutil',
+      ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', path.join(appBundle, 'Contents/Info.plist')],
+      { encoding: 'utf8' },
+    );
+    assert.equal(plistId.status, 0, `读取 CFBundleIdentifier 失败: ${plistId.stderr}`);
+    const expectedBundleId = plistId.stdout.trim();
+    assert.equal(expectedBundleId, APP_BUNDLE_IDENTIFIER);
+    assert.equal(
+      verifyCodeSignIdentifier(probeBin, expectedBundleId),
+      expectedBundleId,
+      'notify-permission 签名标识必须与主程序 CFBundleIdentifier 一致',
+    );
+    assert.equal(
+      verifyCodeSignIdentifier(path.join(appBundle, 'Contents/MacOS/NoMoTo'), expectedBundleId),
+      expectedBundleId,
+    );
     const codesignBundle = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', appBundle], { encoding: 'utf8' });
     assert.equal(codesignBundle.status, 0, `含探针的 NoMoTo.app 整包签名校验失败: ${codesignBundle.stderr}`);
   } finally {
     const detach = spawnSync('/usr/bin/hdiutil', ['detach', mountPoint], { encoding: 'utf8' });
     if (detach.status !== 0) spawnSync('/usr/bin/hdiutil', ['detach', '-force', mountPoint], { encoding: 'utf8' });
   }
+
+  // verifyBuiltDmg 对含探针 DMG 必须同时核验签名标识一致
+  const verified = verifyBuiltDmg(built.dmgPath);
+  assert.equal(verified.sha256, built.sha256);
+
+  // 未指定 --identifier 的默认 ad-hoc 签名会被 verifyCodeSignIdentifier 拦截
+  const unsignedProbe = path.join(tmp, 'bad-id-probe');
+  const stubC = path.join(tmp, 'bad-id-stub.c');
+  writeFileSync(stubC, 'int main(void) { return 0; }\n');
+  const compileBad = spawnSync('/usr/bin/clang', ['-arch', 'arm64', stubC, '-o', unsignedProbe], { encoding: 'utf8' });
+  assert.equal(compileBad.status, 0, compileBad.stderr);
+  const signBad = spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', unsignedProbe], { encoding: 'utf8' });
+  assert.equal(signBad.status, 0, signBad.stderr);
+  assert.throws(
+    () => verifyCodeSignIdentifier(unsignedProbe, APP_BUNDLE_IDENTIFIER),
+    /签名标识|Identifier|不一致/,
+  );
 });

@@ -845,16 +845,28 @@ export function createDesktopNotificationCenter({
   }
 
   function applyProbeResult(raw, { recheckAfterSettings = false } = {}) {
-    if (raw && typeof raw === 'object' && 'permission' in raw) {
+    if (raw && typeof raw === 'object' && ('permission' in raw || 'authorizationStatus' in raw)) {
       if (raw.source === 'native-probe') {
-        return updatePermissionState(raw.permission, raw);
+        let next = normalizeNotificationPermission(raw.permission ?? raw.authorizationStatus);
+        if (next === 'unknown' && raw.authorizationStatus) {
+          const fromAuth = normalizeNotificationPermission(raw.authorizationStatus);
+          if (fromAuth !== 'unknown') next = fromAuth;
+        }
+        return updatePermissionState(next, raw);
       }
       // 探针不可用时绝不盲目把 denied/unknown 改成 granted
       if (permissionState === 'denied' && !recheckAfterSettings) return permissionState;
       return updatePermissionState('unknown', raw);
     }
-    if (raw === 'granted' || raw === 'denied' || raw === 'unknown') {
-      return updatePermissionState(raw, { source: 'injected-probe' });
+    if (typeof raw === 'string' && raw.trim()) {
+      const trimmed = raw.trim();
+      const normalized = normalizeNotificationPermission(trimmed);
+      if (normalized !== 'unknown' || trimmed.toLowerCase() === 'unknown') {
+        return updatePermissionState(normalized, {
+          authorizationStatus: trimmed,
+          source: 'injected-probe',
+        });
+      }
     }
     return permissionState;
   }

@@ -1,8 +1,21 @@
 import Foundation
 import UserNotifications
 
-func emit(_ permission: String, _ raw: String, alert: String = "unknown", sound: String = "unknown") -> Never {
-    let payload = "{\"permission\":\"\(permission)\",\"authorizationStatus\":\"\(raw)\",\"alertSetting\":\"\(alert)\",\"soundSetting\":\"\(sound)\"}"
+func jsonEscape(_ value: String) -> String {
+    value
+        .replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"")
+}
+
+func emit(
+    _ permission: String,
+    _ raw: String,
+    alert: String = "unknown",
+    sound: String = "unknown",
+    bundleIdentifier: String? = Bundle.main.bundleIdentifier
+) -> Never {
+    let bundleField = bundleIdentifier.map { ",\"bundleIdentifier\":\"\(jsonEscape($0))\"" } ?? ""
+    let payload = "{\"permission\":\"\(jsonEscape(permission))\",\"authorizationStatus\":\"\(jsonEscape(raw))\",\"alertSetting\":\"\(jsonEscape(alert))\",\"soundSetting\":\"\(jsonEscape(sound))\"\(bundleField)}"
     print(payload)
     fflush(stdout)
     exit(0)
@@ -38,7 +51,8 @@ UNUserNotificationCenter.current().getNotificationSettings { settings in
     case .denied:
         resolved = ("denied", "denied", alert, sound)
     case .notDetermined:
-        resolved = ("unknown", "notDetermined", alert, sound)
+        // 尚未完成首次授权：与探针读不到 (unknown) 区分，按未授权口径引导到系统通知设置，不主动弹授权框。
+        resolved = ("denied", "notDetermined", alert, sound)
     @unknown default:
         resolved = ("unknown", "unknown", alert, sound)
     }

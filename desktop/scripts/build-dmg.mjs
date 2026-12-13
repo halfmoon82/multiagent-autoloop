@@ -39,6 +39,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(__dirname, '..');
 const REPO_ROOT = path.resolve(DESKTOP_ROOT, '..');
 
+export const APP_BUNDLE_IDENTIFIER = 'cool.autoloop.nomoto.desktop';
 export const DEFAULT_MAX_DMG_BYTES = 300 * 1024 * 1024;
 export const DEFAULT_DMG_NAME = 'NoMoTo-macOS-arm64.dmg';
 export const DEFAULT_OUT_DIR = path.resolve(process.env.NOMOTO_DMG_OUT_DIR || path.join(REPO_ROOT, 'outputs'));
@@ -234,6 +235,22 @@ export function verifyArm64Binary(binaryPath) {
     throw new Error(`可执行文件不包含 Apple Silicon (arm64) 架构：${path.basename(binaryPath)} [${archs.join(', ') || 'unknown'}]`);
   }
   return archs;
+}
+
+export function verifyCodeSignIdentifier(binaryPath, expectedIdentifier = APP_BUNDLE_IDENTIFIER) {
+  if (!binaryPath || !existsSync(binaryPath)) {
+    throw new Error(`待核验签名的可执行文件缺失：${binaryPath}`);
+  }
+  const res = runTool('/usr/bin/codesign', ['-dv', binaryPath], `读取签名标识 ${path.basename(binaryPath)}`);
+  const output = `${res.stderr || ''}\n${res.stdout || ''}`;
+  const match = /^Identifier=(.+)$/m.exec(output);
+  const actual = match ? match[1].trim() : '';
+  if (!actual || actual !== expectedIdentifier) {
+    throw new Error(
+      `可执行文件签名标识不一致：${path.basename(binaryPath)} 期望 ${expectedIdentifier}，实际 ${actual || '未设置'}`,
+    );
+  }
+  return actual;
 }
 
 function thinToArm64IfUniversal(binaryPath) {
@@ -436,7 +453,10 @@ export function verifyBuiltDmg(
       if (!existsSync(appBundle)) throw new Error('挂载的 DMG 中缺失 NoMoTo.app');
       verifyArm64Binary(path.join(appBundle, 'Contents/MacOS/NoMoTo'));
       const packagedNotifyProbe = path.join(appBundle, 'Contents/MacOS/notify-permission');
-      if (existsSync(packagedNotifyProbe)) verifyArm64Binary(packagedNotifyProbe);
+      if (existsSync(packagedNotifyProbe)) {
+        verifyArm64Binary(packagedNotifyProbe);
+        verifyCodeSignIdentifier(packagedNotifyProbe, APP_BUNDLE_IDENTIFIER);
+      }
       const bundleIcns = path.join(appBundle, 'Contents/Resources/icon.icns');
       if (!existsSync(bundleIcns)) throw new Error('挂载的 NoMoTo.app 缺失 Contents/Resources/icon.icns');
       const extractedSet = path.join(tmpdir(), `nomoto-icns-check-${process.pid}-${Date.now()}.iconset`);
@@ -604,7 +624,7 @@ export function buildDmg({
         CFBundleExecutable: 'NoMoTo',
         CFBundleName: 'NoMoTo',
         CFBundleDisplayName: 'NoMoTo',
-        CFBundleIdentifier: 'cool.autoloop.nomoto.desktop',
+        CFBundleIdentifier: APP_BUNDLE_IDENTIFIER,
         CFBundleIconFile: 'icon.icns',
         CFBundleShortVersionString: appVersion,
         CFBundleVersion: appVersion,
@@ -619,8 +639,10 @@ export function buildDmg({
 
     rebrandHelperApps(path.join(appBundleDir, 'Contents/Frameworks'));
 
-    // 原生通知权限探针（UNUserNotificationCenter）：置于 Contents/MacOS 以共享 NoMoTo.app 的 CFBundleIdentifier。
+    // 原生通知权限探针（UNUserNotificationCenter）：置于 Contents/MacOS 且以与主程序一致的 CFBundleIdentifier 签名，
+    // 否则 usernotificationsd 按默认文件名标识拒绝跨身份查询，导致已授权机器返回 notDetermined。
     const nativeNotifyProbe = path.join(resolvedSource, 'native/notify-permission.swift');
+    let builtProbeBin = '';
     if (existsSync(nativeNotifyProbe)) {
       const probeBin = path.join(appBundleDir, 'Contents/MacOS/notify-permission');
       runTool(
@@ -630,7 +652,13 @@ export function buildDmg({
       );
       chmodSync(probeBin, 0o755);
       verifyArm64Binary(probeBin);
-      runTool('/usr/bin/codesign', ['--force', '--sign', '-', probeBin], '签名 macOS 原生通知权限探针');
+      runTool(
+        '/usr/bin/codesign',
+        ['--force', '--sign', '-', '--identifier', APP_BUNDLE_IDENTIFIER, probeBin],
+        '签名 macOS 原生通知权限探针',
+      );
+      verifyCodeSignIdentifier(probeBin, APP_BUNDLE_IDENTIFIER);
+      builtProbeBin = probeBin;
     }
 
     // 打包前对完整 .app 包再次做敏感文件扫描，确保运行时目录内也未夹带任何凭据/配置
@@ -642,6 +670,9 @@ export function buildDmg({
     });
 
     adHocSignAppBundle(appBundleDir);
+    if (builtProbeBin) {
+      verifyCodeSignIdentifier(builtProbeBin, APP_BUNDLE_IDENTIFIER);
+    }
 
     symlinkSync('/Applications', path.join(dmgStageDir, 'Applications'));
     copyFileSync(icons.icnsPath, path.join(dmgStageDir, '.VolumeIcon.icns'));
