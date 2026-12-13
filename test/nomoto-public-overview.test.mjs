@@ -58,7 +58,8 @@ test('公开落地页 JSON-LD、十段式 GEO/SEO 骨架、OSS 同源下载直�
   assert.match(html, /href="releases\/v2\.0\.0\/SHA256SUMS-2\.0\.0"/);
   assert.match(html, /href="releases\/app-v2\.0\.0\/nomoto-2026-12-09-v2\.0\.0\.apk"/);
   assert.match(html, /href="releases\/app-v2\.0\.0\/nomoto-2026-12-09-v2\.0\.0\.apk\.sha256"/);
-  assert.match(html, /releases\/desktop-v/);
+  assert.match(html, /releases\/desktop-v2\.1\.0\/NoMoTo-2\.1\.0-macOS-arm64\.dmg"/);
+  assert.match(html, /releases\/desktop-v2\.1\.0\/NoMoTo-2\.1\.0-macOS-arm64\.dmg\.sha256"/);
   assert.match(html, /https:\/\/github\.com\/halfmoon82\/nomoto/);
   assert.match(html, /★\s*在 GitHub 打星/);
   assert.match(html, /OSS 独立下载统计[\s\S]*暂未接入/);
