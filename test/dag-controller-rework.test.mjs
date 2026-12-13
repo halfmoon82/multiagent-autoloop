@@ -145,9 +145,29 @@ test('独立审阅 rework 闭环：记录去敏 lastCodeRework，直达注入 ou
   assert.equal(s.publisher.calls.some(c => c[0] === 'merge'), false, '跨 SHA 回执严禁合并');
   assert.equal(s.runOf('a', 'review').attempt, 3, '跨 SHA 自动重派新审阅');
 
-  // 对新提交 sha2 审阅 accepted 后正常合并收口
+  // 对新提交 sha2 审阅 accepted 后，若合并前触发重审（如 CODE_REVIEW_REQUIRED）：已过审闭环的旧 lastCodeRework 必须已清零，不再重复注入旧阻断项
+  let failMergeOnce = true;
+  const origMerge = s.publisher.merge;
+  s.publisher.merge = async input => {
+    if (failMergeOnce) {
+      failMergeOnce = false;
+      const err = new Error('CODE_REVIEW_REQUIRED');
+      err.code = 'CODE_REVIEW_REQUIRED';
+      throw err;
+    }
+    return origMerge(input);
+  };
   s.claimAll();
   s.receipt('a', 'review', 'accepted', { detail: { pr: 971, head: sha2, p0: 0, p1: 0, p2: 0, p3: 1, tests: 'P1/P2 已闭环' } });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.lastCodeRework ?? null, null, '过审后应清理已闭环的 lastCodeRework');
+  await s.ctl.tick();
+  s.claimAll();
+  const postAcceptRevPrompt = s.hub.last('a', 'review').prompt;
+  assert.equal(s.runOf('a', 'review').generation, 2);
+  assert.doesNotMatch(postAcceptRevPrompt, /src\/a\.mjs:18 空指针未防/, '过审后重审不得重复注入已闭环旧阻断摘要');
+
+  s.receipt('a', 'review', 'accepted', { detail: { pr: 971, head: sha2, p0: 0, p1: 0, p2: 0, p3: 0, tests: 'clean' } });
   await s.ctl.tick();
   assert.equal(s.ctl.snapshot().nodes.a.state, 'accepted');
   assert.equal(s.store.getRun(s.root.runId).status, 'done');

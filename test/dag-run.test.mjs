@@ -7,7 +7,7 @@ import path from 'node:path';
 import {
   createRunStore, ALLOWED_ACTIONS, DENIED_ACTIONS, MAX_SLOTS, MAX_ATTEMPTS,
   transition, isTerminal, evaluateSlotRelease, snapshotDigest, TERMINAL_STATUSES, ROOT_NODE,
-  RECEIPT_DIAG_CATEGORIES, buildReceiptDiag, redactReceiptText,
+  RECEIPT_DIAG_CATEGORIES, buildReceiptDiag, redactReceiptText, sanitizeReceiptDiag,
 } from '../src/dag-run.mjs';
 
 const setup = () => createRunStore({ directory: mkdtempSync(path.join(tmpdir(), 'dag-run-')) });
@@ -734,7 +734,7 @@ test('receiptDiag：覆盖全部确定性分类、<=200 字凭据脱敏与异常
     assert.ok(!malDiag.reason.includes(leak), `reason 不得泄露 ${leak}`);
   }
 
-  // 3) advance-id-mismatch
+  // 3) advance-id-mismatch（含 JSON 序列化后的引号包裹 Authorization Basic 与带连字符 token-value 键脱敏）
   const wrongAdv = {
     advanceId: 'wrong-advance-id',
     runId: claimed.runId,
@@ -743,12 +743,19 @@ test('receiptDiag：覆盖全部确定性分类、<=200 字凭据脱敏与异常
     generation: 1,
     attempt: 1,
     outcome: 'done',
-    detail: { token: 'json_secret_tok' },
+    detail: { token: 'json_secret_tok', authorization: 'Basic basic_secret_b64', 'token-value': 'hyphen_secret_tok' },
   };
   const advMismatch = buildReceiptDiag({ ...baseMeta, run: claimed, receipts: [wrongAdv] });
   assert.equal(advMismatch.category, 'advance-id-mismatch');
   assert.ok(!advMismatch.sample.includes('json_secret_tok'));
   assert.ok(advMismatch.sample.length <= 200);
+  const jsonRedacted = redactReceiptText('{"authorization":"Basic basic_secret_b64","token-value":"hyphen_secret_tok"}', 200);
+  assert.ok(!jsonRedacted.includes('basic_secret_b64'), 'JSON 引号包裹的 authorization Basic 凭据必须脱敏');
+  assert.ok(!jsonRedacted.includes('hyphen_secret_tok'), '连字符密钥键 token-value 必须脱敏');
+
+  assert.equal(sanitizeReceiptDiag([]), null, '数组形态损坏诊断必须返回 null');
+  const sanitizedLeak = sanitizeReceiptDiag({ category: 'no-receipt', hubRunId: 'Bearer hubid_secret_123' });
+  assert.ok(!JSON.stringify(sanitizedLeak).includes('hubid_secret_123'), '异常字符串 hubRunId 也必须脱敏');
 
   // 4) id-mismatch
   const wrongId = { ...wrongAdv, advanceId: claimed.expectedAdvanceId, nodeId: 'other-node' };

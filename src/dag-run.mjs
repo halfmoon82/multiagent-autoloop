@@ -53,10 +53,10 @@ export function redactReceiptText(value, maxLen = 200) {
       .replace(/[\r\n\t]+/g, ' ')
       .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']*/gi, '[URL redacted]')
       .replace(/\b(?:gh[pousr]_|github_pat_|glpat-|npm_|xox[baprs]-|sk-)[A-Za-z0-9_-]+|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, '***')
-      .replace(/\b(?:authorization|proxy-authorization)\s*[=:]\s*(?:Bearer\s+)?[^\s,;"'}]*/gi, 'Authorization: ***')
+      .replace(/\b(?:authorization|proxy-authorization)(?:\\?["'])?\s*[=:]\s*(?:\\?"[^"\\\r\n]*\\?"|'[^'\r\n]*'|(?:(?:Bearer|Basic|Token)\s+)?[^\s,;"'}]*)/gi, 'Authorization: ***')
       .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer ***')
       .replace(/(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:=| +))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
-      .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*(?:\\?["'])?[ \t]*[=:][ \t]*)(?:\\?"[^"\\\r\n]*\\?"|'[^'\r\n]*'|[^\s,;}]+)/gi, '$1***')
+      .replace(/(\b[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:\\?["'])?[ \t]*[=:][ \t]*)(?:\\?"[^"\\\r\n]*\\?"|'[^'\r\n]*'|[^\s,;}]+)/gi, '$1***')
       .trim()
       .slice(0, Math.max(0, maxLen));
   } catch {
@@ -66,11 +66,14 @@ export function redactReceiptText(value, maxLen = 200) {
 
 export function sanitizeReceiptDiag(diag) {
   try {
-    if (!diag || typeof diag !== 'object') return null;
+    if (!diag || typeof diag !== 'object' || Array.isArray(diag)) return null;
     const category = RECEIPT_DIAG_CATEGORIES.includes(diag.category) ? diag.category : 'unknown';
+    const safeHubRunId = Number.isInteger(diag.hubRunId)
+      ? diag.hubRunId
+      : (typeof diag.hubRunId === 'string' ? (redactReceiptText(diag.hubRunId, 80) || null) : null);
     return {
       at: Number.isFinite(diag.at) ? diag.at : null,
-      hubRunId: Number.isInteger(diag.hubRunId) ? diag.hubRunId : (diag.hubRunId ?? null),
+      hubRunId: safeHubRunId,
       hubRun: Number.isInteger(diag.hubRun) ? diag.hubRun : null,
       hubState: redactReceiptText(diag.hubState || 'unknown', 40) || 'unknown',
       receiptCount: Number.isInteger(diag.receiptCount) && diag.receiptCount >= 0 ? diag.receiptCount : 0,

@@ -471,12 +471,13 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
         || devDetail.tests
         || '未记录',
       ).trim();
-      const rawDiag = pub.lastReceiptDiag
-        || childRuns
-          .filter(r => r && r.nodeId === nodeId && r.hub?.receiptDiag)
-          .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0]?.hub?.receiptDiag
-        || null;
-      const receiptDiag = rawDiag ? sanitizeReceiptDiag(rawDiag) : null;
+      const receiptDiag = sanitizeReceiptDiag(pub.lastReceiptDiag)
+        || sanitizeReceiptDiag(
+          childRuns
+            .filter(r => r && r.nodeId === nodeId && r.hub?.receiptDiag)
+            .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0]?.hub?.receiptDiag
+          || null,
+        );
       const baseReason = state === 'accepted'
         ? null
         : String(pub.blockedReason || pub.lastError || pub.gateReason || pub.waiting?.reason || rootRun?.cancelReason || '未完成验收').trim();
@@ -525,17 +526,21 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
       at: change.at || null,
     });
   }
+  const addDiagAction = (nodeId, diag) => {
+    if (!diag) return;
+    addAction({
+      nodeId,
+      trigger: `Hub 终态无生效回执（${diag.category}，receipts=${diag.receiptCount}，hubState=${diag.hubState}）`,
+      action: '控制器记录去敏回执诊断并重派/释放槽位',
+      result: diag.reason ? `诊断线索：${diag.reason}` : `分类：${diag.category}`,
+      at: Number.isFinite(diag.at) ? new Date(diag.at).toISOString() : null,
+    });
+  };
+  for (const node of nodes) {
+    if (node.receiptDiag) addDiagAction(node.nodeId, node.receiptDiag);
+  }
   for (const [nodeId, pub] of Object.entries(pubNodes)) {
-    const diag = pub?.lastReceiptDiag ? sanitizeReceiptDiag(pub.lastReceiptDiag) : null;
-    if (diag) {
-      addAction({
-        nodeId,
-        trigger: `Hub 终态无生效回执（${diag.category}，receipts=${diag.receiptCount}，hubState=${diag.hubState}）`,
-        action: '控制器记录去敏回执诊断并重派/释放槽位',
-        result: diag.reason ? `诊断线索：${diag.reason}` : `分类：${diag.category}`,
-        at: Number.isFinite(diag.at) ? new Date(diag.at).toISOString() : null,
-      });
-    }
+    addDiagAction(nodeId, sanitizeReceiptDiag(pub?.lastReceiptDiag));
     for (const rec of Array.isArray(pub?.reworkRecords) ? pub.reworkRecords : []) {
       addAction({
         nodeId,

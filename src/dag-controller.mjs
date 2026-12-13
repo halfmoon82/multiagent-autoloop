@@ -71,10 +71,10 @@ export function verificationTail(tail) {
     return window.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
       .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']*/gi, '[URL redacted]')
       .replace(/\b(?:gh[pousr]_|github_pat_|glpat-|npm_|xox[baprs]-|sk-)[A-Za-z0-9_-]+|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, '***')
-      .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
+      .replace(/\b(?:authorization|proxy-authorization)(?:\\?["'])?\s*[=:][^\r\n]*/gi, 'Authorization: ***')
       .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer ***')
       .replace(/(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:=| +))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
-      .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*(?:\\?["'])?[ \t]*[=:][ \t]*)(?:\\?"[^"\\\r\n]*\\?"|'[^'\r\n]*'|[^\s,;}]+)/gi, '$1***')
+      .replace(/(\b[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:\\?["'])?[ \t]*[=:][ \t]*)(?:\\?"[^"\\\r\n]*\\?"|'[^'\r\n]*'|[^\s,;}]+)/gi, '$1***')
       .slice(-2000);
   } catch { return '[failure output redacted]'; }
 }
@@ -911,6 +911,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
             at: now(),
           };
         } catch { /* fail-open: 摘要提取异常不阻塞返工重派 */ }
+      } else if (run.outcome === 'accepted') {
+        delete n.lastCodeRework;
       }
     }
     if (run.role === 'dev' && run.outcome === 'waiting') {

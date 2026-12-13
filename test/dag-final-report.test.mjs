@@ -1029,6 +1029,7 @@ test('终态报告只读展示去敏 receiptDiag 诊断分类，且损坏诊断�
     nodes: [
       { id: 'node-diag', title: '回执诊断节点' },
       { id: 'node-corrupt', title: '损坏诊断节点' },
+      { id: 'node-child-only', title: '子运行兜底诊断节点' },
     ],
     prs: [],
     publish: {
@@ -1051,10 +1052,35 @@ test('终态报告只读展示去敏 receiptDiag 诊断分类，且损坏诊断�
           state: 'gated',
           lastReceiptDiag: { category: 'not-a-valid-enum' },
         },
+        'node-child-only': {
+          state: 'cancelled',
+          lastReceiptDiag: [],
+        },
       },
     },
   };
-  const data = collectFinalReportData({ rootRun, nodeRuns: [] });
+  const nodeRuns = [
+    {
+      runId: 'child-1',
+      nodeId: 'node-child-only',
+      role: 'dev',
+      generation: 1,
+      attempt: 1,
+      hub: {
+        receiptDiag: {
+          at: 1765602100000,
+          hubRunId: 92,
+          hubRun: 406,
+          hubState: 'nothing',
+          receiptCount: 0,
+          category: 'no-receipt',
+          reason: 'no-receipt',
+          sample: '',
+        },
+      },
+    },
+  ];
+  const data = collectFinalReportData({ rootRun, nodeRuns });
   const diagNode = data.nodes.find(n => n.nodeId === 'node-diag');
   assert.equal(diagNode.receiptDiag.category, 'advance-id-mismatch');
   assert.ok(!JSON.stringify(data).includes('report_secret_123'));
@@ -1063,6 +1089,10 @@ test('终态报告只读展示去敏 receiptDiag 诊断分类，且损坏诊断�
 
   const corruptNode = data.nodes.find(n => n.nodeId === 'node-corrupt');
   assert.equal(corruptNode.receiptDiag.category, 'unknown', '非法分类应安全降级为 unknown');
+
+  const childOnlyNode = data.nodes.find(n => n.nodeId === 'node-child-only');
+  assert.equal(childOnlyNode.receiptDiag.category, 'no-receipt', '损坏数组回退读取子 run hub.receiptDiag');
+  assert.ok(data.rework.some(r => r.nodeId === 'node-child-only' && r.note.includes('no-receipt')), '仅子 run 含 receiptDiag 时自愈留痕也应一致展示');
 
   const md = renderFinalReportMarkdown(data);
   assert.match(md, /advance-id-mismatch/);
