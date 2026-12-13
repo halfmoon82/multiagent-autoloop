@@ -12,11 +12,11 @@
     },
     {
       "path": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs",
-      "sha256": "bc1b8f02cd1721584136cda5b78d2c9358cfb8e7eefd441ce42c343d0caee58b"
+      "sha256": "352d817baea9aa9ab49e9d4c39450f8f0ea90c1a137efc53224718f17e0eb546"
     },
     {
       "path": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.fallback.verify.mjs",
-      "sha256": "5992b7b14309a30b125bd78aea8c61ecb9ac8577f273cc997e147740e48c97f7"
+      "sha256": "e37b4b8c2a05047d633c3a4363f786d928183ccea547b11d6fe27d9385345b0e"
     }
   ],
   "verifierPath": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs",

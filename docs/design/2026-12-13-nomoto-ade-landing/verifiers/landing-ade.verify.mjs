@@ -2,7 +2,7 @@
 // 采集说明：verifier 在净化子进程里运行、拿不到浏览器，因此 capture 采用「定态 HTML 快照」：
 // 每个 视口×状态 落一份带时间戳注释的 HTML 文件并回传 sha256，作为该状态的静态证据；
 // 内容断言（品类、竞品、下载、统计、会话设计等）逐项落在 checks 里。
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
@@ -64,12 +64,16 @@ function interactionChecks(surface, zh, en) {
 
 function pageSources(root, mode, samples) {
   if (mode === 'approved-sample' && Array.isArray(samples) && samples.length) {
-    return samples.map(sample => ({ lang: /(^|[-/])en([-.]|$)/.test(path.basename(sample.relativePath)) ? 'en' : 'zh', rel: sample.relativePath, abs: sample.path }));
+    return samples.map(sample => ({ lang: /(^|[-/])en([-.]|$)/.test(path.basename(sample.relativePath)) ? 'en' : 'zh', rel: sample.relativePath, abs: sample.path, implMissing: false }));
   }
+  // 建链前实现页可能尚未落地：用批准预览页采集，并把缺页记成失败项（ok=false），
+  // 既不因缺页抛错阻断预检，也绝不让缺页证据变成通过。
   return [
-    { lang: 'zh', rel: ZH_SITE, abs: path.join(root, ZH_SITE) },
-    { lang: 'en', rel: EN_SITE, abs: path.join(root, EN_SITE) },
-  ];
+    { lang: 'zh', rel: ZH_SITE, abs: path.join(root, ZH_SITE), preview: ZH },
+    { lang: 'en', rel: EN_SITE, abs: path.join(root, EN_SITE), preview: EN },
+  ].map(page => (existsSync(page.abs)
+    ? { ...page, implMissing: false }
+    : { ...page, rel: page.preview, abs: path.join(root, page.preview), implMissing: true }));
 }
 
 function buildCaptures({ pages, surface, evidenceDir }) {
@@ -103,6 +107,7 @@ function run(payload = {}) {
   const zh = doc(root, zhRel);
   const en = doc(root, enRel);
   const checks = [
+    ...pages.filter(page => page.implMissing).map(page => check('constraint', `${page.lang}-impl-page-expected`, false, `实现页尚未落地，本次采集改用批准预览 ${page.preview}`, SURFACE_ID)),
     ...inspect('zh', zh),
     ...inspect('en', en),
     ...interactionChecks(surface, zh, en),

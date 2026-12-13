@@ -1,7 +1,7 @@
 // 2026-12-13 NoMoTo ADE 落地页「备用采集 verifier」。
 // 独立于主 verifier 实现：主 verifier 按段落逐项 inspect；本实现按“关键事实矩阵”整页扫描，
 // 并在主采集器异常时按 视口×状态 产出定态 HTML 快照 capture，只补齐证据，不提供任何放行豁免。
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
@@ -69,10 +69,15 @@ function pageMap(root, mode, samples) {
   if (mode === 'approved-sample' && Array.isArray(samples) && samples.length) {
     return samples.map(sample => ({
       lang: /(^|[-/])en([-.]|$)/.test(path.basename(sample.relativePath)) ? 'en' : 'zh',
-      rel: sample.relativePath, abs: sample.path,
+      rel: sample.relativePath, abs: sample.path, implMissing: false,
     }));
   }
-  return Object.keys(SITE).map(lang => ({ lang, rel: SITE[lang], abs: path.join(root, SITE[lang]) }));
+  // 实现页尚未落地时用批准预览页采集，并把缺页记成失败项，不阻断预检也不放行。
+  return Object.keys(SITE).map(lang => ({
+    lang, rel: SITE[lang], abs: path.join(root, SITE[lang]), preview: PREVIEW[lang],
+  })).map(page => (existsSync(page.abs)
+    ? { ...page, implMissing: false }
+    : { ...page, rel: page.preview, abs: path.join(root, page.preview), implMissing: true }));
 }
 
 function matrixCaptures({ pages, surface, evidenceDir }) {
@@ -100,7 +105,10 @@ function collect(payload = {}) {
     || { id: SURFACE_ID, viewports: ['1440x900', '768x1024', '390x844'], states: ['zh-default', 'en-default'], interactions: ['switch-language', 'download-oss-asset'] };
   const pages = pageMap(root, mode, payload.approvedSamples);
   const checks = [];
-  for (const page of pages) checks.push(...pageFacts(page.lang, page.rel, root).facts);
+  for (const page of pages) {
+    if (page.implMissing) checks.push({ ok: false, kind: 'fallback-constraint', id: `${page.lang}-impl-page-expected`, detail: `实现页尚未落地，本次采集改用批准预览 ${page.preview}`, surfaceId: SURFACE_ID });
+    checks.push(...pageFacts(page.lang, page.rel, root).facts);
+  }
   for (const id of surface.interactions || []) {
     const ok = id === 'switch-language'
       ? pages.every(page => /preview-en\.html|preview\.html/.test(readFileSync(page.abs, 'utf8')))
