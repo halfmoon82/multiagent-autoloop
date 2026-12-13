@@ -56,6 +56,7 @@ import { loadDesignBaseline } from './design-baseline.mjs';
 import {
   buildSourceAuditDagPlan,
   evaluateDesignChallengeReadiness,
+  extractDesignChallengeMaterial,
   extractSpokenAuditDirections,
   isSourceAuditUiNode,
   isSpokenSourceAuditTrigger,
@@ -780,7 +781,7 @@ function listSourceAuditsPayload(config) {
   return { active, pendingCards, history };
 }
 
-async function triggerDesignChallengeAction(config, sessionId, { source }) {
+async function triggerDesignChallengeAction(config, sessionId, { source, expectedDigest = null }) {
   const sessions = config.schedulingSessions;
   if (!sessions || typeof sessions.list !== 'function') throw new RequestError(503, '会话通道不可用');
   const rawSession = (await sessions.list()).find(item => item?.id === sessionId);
@@ -791,23 +792,43 @@ async function triggerDesignChallengeAction(config, sessionId, { source }) {
   const chains = listOptChainsOf(config);
   const readiness = evaluateDesignChallengeReadiness(session, { ...env, chains });
   if (!readiness.ready) throw new RequestError(409, readiness.reason || '当前暂不适合启动设计挑战');
+  if (expectedDigest && expectedDigest !== readiness.digest) {
+    throw new RequestError(409, '设计方案在发起挑战前已变更（digest 不一致），请刷新后重试');
+  }
+  const material = extractDesignChallengeMaterial(session, env);
+  if (!material.hasPlan || !material.content.trim() || !material.digest) {
+    throw new RequestError(409, '无法提取当前设计会话的成型方案正文，拒绝发起空哈希盲审');
+  }
+  if (material.digest !== readiness.digest) {
+    throw new RequestError(409, '设计方案正文摘要与当前会话版本不一致，请刷新后重试');
+  }
   const sweeper = getOptChainSweeper(config);
   if (!sweeper) throw new RequestError(503, '设计挑战通道不可用（未配置运行目录）');
   const project = session.project || session.cwd;
   if (!project || !path.isAbsolute(project)) throw new RequestError(400, '设计会话缺少有效项目工作区');
-  const chain = await sweeper.register({
-    session: session.id,
-    project,
-    mode: 'design-challenge',
-    planDigest: readiness.digest,
-    triggerSource: `design-button-${source}`,
-    request: {
+  let chain;
+  try {
+    chain = await sweeper.register({
+      session: session.id,
+      project,
       mode: 'design-challenge',
-      goal: redactOptText(`对设计会话「${session.title || session.id.slice(0, 8)}」的当前方案做只读设计挑战：核查需求边界、交互漏项、与现网源码/台账约束冲突、拆解粒度与可测试性`, 2000),
-      digest: readiness.digest,
-      guardrails: ['全程只读核验', '绝不写业务代码', '绝不自动放行计划'],
-    },
-  });
+      planDigest: readiness.digest,
+      triggerSource: `design-button-${source}`,
+      artifacts: Array.isArray(session.artifacts) ? session.artifacts : null,
+      sessionMessages: Array.isArray(session.messages) ? session.messages : null,
+      challengeMaterial: { digest: material.digest, content: material.content, truncated: material.truncated },
+      request: {
+        mode: 'design-challenge',
+        goal: redactOptText(`对设计会话「${session.title || session.id.slice(0, 8)}」的当前方案做只读设计挑战：核查需求边界、交互漏项、与现网源码/台账约束冲突、拆解粒度与可测试性`, 2000),
+        digest: readiness.digest,
+        guardrails: ['全程只读核验', '绝不写业务代码', '绝不自动放行计划'],
+      },
+    });
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+    if (/盲审|digest|不一致|方案正文/.test(error?.message || '')) throw new RequestError(409, error.message);
+    throw error;
+  }
   if (chain.status === 'failed') {
     throw new RequestError(chain.roster?.mode === 'unavailable' ? 409 : 502, chain.error || '启动设计挑战失败');
   }
@@ -1031,12 +1052,13 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
 
 async function mobileDesignChallenge(config, req, res, url, device) {
   checkMobilePostHeaders(req);
-  await readJson(req);
+  const body = await readJson(req);
   const id = decodeURIComponent(url.pathname.match(MOBILE_DESIGN_CHALLENGE)[1]);
+  const expectedDigest = typeof body?.digest === 'string' && body.digest.trim() ? body.digest.trim() : null;
   const fields = { sessionId: id, sourceDeviceId: device?.id };
   const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.design.challenge', fields, result); } catch { /* 审计失败不影响结果 */ } };
   let result;
-  try { result = await triggerDesignChallengeAction(config, id, { source: 'app' }); }
+  try { result = await triggerDesignChallengeAction(config, id, { source: 'app', expectedDigest }); }
   catch (error) { audit('failed'); throw error; }
   audit('ok');
   return jsonResponse(res, 201, { ...result, sourceDeviceId: device?.id });
@@ -1820,7 +1842,10 @@ async function handleApi(config, req, res, url) {
   // design:confirm-by-click 网页点设计稿确认卡：确认 / 需要修改，来源记 web。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
   // design-challenge-button 网页/Mac 点「启动设计挑战」：仅在系统判断为绿色就绪时启动只读挑战，绝不写代码或自动放行。
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-challenge$/))) return jsonResponse(res, 201, await triggerDesignChallengeAction(config, decodeURIComponent(match[1]), { source: 'web' }));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-challenge$/))) {
+    const expectedDigest = typeof body?.digest === 'string' && body.digest.trim() ? body.digest.trim() : null;
+    return jsonResponse(res, 201, await triggerDesignChallengeAction(config, decodeURIComponent(match[1]), { source: 'web', expectedDigest }));
+  }
   // project-source-audit 总览发起后台源码优化体检与「待我处理」确认卡发布/批准/归档。
   if (req.method === 'POST' && url.pathname === '/api/source-audits') return jsonResponse(res, 201, await startSourceAuditAction(config, body, { source: 'overview-web' }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/source-audits\/([^/]+)\/card$/))) return jsonResponse(res, 200, await publishSourceAuditCard(config, body?.card, decodeURIComponent(match[1])));
