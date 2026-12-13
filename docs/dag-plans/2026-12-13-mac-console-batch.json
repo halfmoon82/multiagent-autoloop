@@ -1,0 +1,136 @@
+{
+  "plan_id": "2026-12-13-mac-console-batch",
+  "title": "合批：Mac 客户端软件更新连通 + 右上角刷新兜底 + 回复文本块一键复制（Epic #967）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-13",
+  "decisionRef": "主人 2026-12-13T04:07Z 会话 64c60e35-9068-4585-a89d-79eff2b67493 第 19 轮「刚刚加的这几个一起放到这个新的 DAG 里面吧，等原来那个跑完之后，再一起创建一起跑」；各项范围：#961 卡 416 回应、#962 卡 417、#842 第 18 轮",
+  "supersedes": [
+    "2026-12-13-mac-update-relay",
+    "2026-12-13-console-refresh-fallback"
+  ],
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "epic_issue": 967,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/967",
+  "design": {
+    "manifestPath": "docs/design/2026-12-13-mac-console-batch-baseline/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-13-mac-console-batch-baseline/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "mac-update-relay",
+      "title": "Mac 客户端「软件更新」连通：控制台/Hub 检查更新与交给会话更新，桌面端自更新可用（#961）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#961 与调度诊断：Mac 客户端经 desktop/src/device-view.mjs desktopDevicePath 把 GET /api/update-check 映射到 /api/mobile/update-check，但服务端该路由是 App（APK）更新检查、要求 current=x.y.z，Mac 发来的控制台检查被 400 拒；GET /api/hub-update-check 不在白名单直接 403；public/update-check.mjs 把这些都显示为「无法连接控制台」。同一控制台浏览器内检查正常。「交给会话处理」走 POST /scheduling-sessions（已在白名单），桌面端自更新由 desktop/src/main.mjs checkDesktopUpdate/runDesktopUpdateDownload 实现。",
+        "output": "服务端新增设备令牌只读路由（不与 App 的 /api/mobile/update-check 冲突，如 /api/mobile/console-update-check 与 /api/mobile/hub-update-check），返回与浏览器 /api/update-check（含 source=oss|github 透传）、/api/hub-update-check 完全一致的结果；desktopDevicePath 把 /api/update-check、/api/hub-update-check 映射到新路由。实测并保证 Mac 客户端「交给会话处理」能为控制台更新与 Hub 更新创建会话（沿用既有会话与安全重启的确认流程，不新增绕过确认的写路径）；核实桌面端自身 DMG 检查/下载/校验入口在 Mac 客户端可用，发现断点一并修复。",
+        "error_behavior": "新路由只读、不带任何令牌外发、不扩大写权限（升级与重启仍须经会话与既有安全重启确认）；设备令牌无效仍 401；不改 public/ 界面文件与文案、不改 App 的 /api/mobile/update-check 语义；不发布、不打 tag、不重启服务。",
+        "acceptance_example": "npm test 与 npm --prefix desktop test 全绿；新增回归：设备令牌 GET 两个新路由结果与浏览器接口一致（含 source 参数）；desktopDevicePath('GET','/api/update-check') 与 '/api/hub-update-check' 映射到新路由；App 的 /api/mobile/update-check 行为不变；Mac「交给会话处理」创建会话的映射测试通过；桌面端自更新检查用例通过。PR 描述写明真机验收需主人在 Mac 客户端检查更新确认。",
+        "files": [
+          "src/server.mjs",
+          "desktop/src/device-view.mjs",
+          "desktop/src/main.mjs",
+          "test/mobile-update.test.mjs",
+          "test/update-check.test.mjs",
+          "desktop/test/desktop-update-check.test.mjs",
+          "desktop/test/desktop-tabs-binding.test.mjs"
+        ]
+      },
+      "issue": 961,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/961"
+    },
+    {
+      "id": "reply-copy-block",
+      "title": "Agent 回复独立文本块一键复制框（网页 + App + Mac，#842）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#842 与主人 2026-12-13 第 18 轮：调度回复里的 text 文本块（三个反引号围栏）没有一键复制。现状只有 #784 的引号短口令复制：共用解析 mobile/src/features/passphrase/index.mjs 的 splitPassphrases（「」/『』单行≤60 字），网页 public/views.mjs passphraseNode 与 App mobile/app/www/pages/sessions.mjs 渲染气泡时按需加载该模块。Mac 客户端内嵌网页同一页面。设计参考 docs/design/2026-12-13-mac-console-batch-baseline/refs/reply-copy-block.html。",
+        "output": "在共用解析模块新增围栏文本块切分（如 splitCopyBlocks，识别 Agent 回复中 ``` 起止、可带任意语言标注的独立块，未闭合围栏按普通文本处理），块外文本继续走 splitPassphrases（引号短口令复制保留）。网页与 App 把文本块渲染为独立复制框（容器 class copy-block，顶部显示语言标注与「复制」按钮，pre 内纯文本 textContent 渲染，保留换行与缩进）；点击复制块内原文（不含围栏与语言标注），真正写入成功后按钮短暂显示「已复制」，剪贴板不可用时尝试降级，仍失败则显示「复制失败」并加 copy-block-failed 状态，不误报成功。用户自己的消息不生成复制框。",
+        "error_behavior": "只做纯文本安全渲染，不拼接 HTML、不执行或自动提交复制内容；不改调度会话提交、预选与 DAG 授权；普通正文、引用、行内代码不出复制框；不改 public/app.mjs 与 public/index.html（刷新节点拥有）；不发布、不打 tag、不重启服务。",
+        "acceptance_example": "npm test 与 npm run test:browser 全绿；新增回归：解析模块对单块/多块/带语言标注/未闭合围栏/块前后正文/引号短口令共存的切分正确；网页与 App 渲染出 .copy-block 且复制内容与块内原文逐字一致（含多行与缩进、超过 60 字）；用户消息与普通引用不出复制框；剪贴板失败显示「复制失败」。新浏览器回归如需新文件须接入 package.json test:browser。设计 verifier 复制框四个交互标记命中。PR 描述写明真机验收需主人在网页、App、Mac 客户端各复制一次核对。",
+        "design": {
+          "surfaceIds": [
+            "reply-copy-block"
+          ]
+        },
+        "files": [
+          "mobile/src/features/passphrase/index.mjs",
+          "public/views.mjs",
+          "public/styles.css",
+          "mobile/app/www/pages/sessions.mjs",
+          "mobile/app/www/pages/sessions.css",
+          "test/passphrase.test.mjs",
+          "test/passphrase-copy.test.mjs",
+          "test/browser-reply-copy.spec.mjs",
+          "package.json"
+        ]
+      },
+      "issue": 842,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/842"
+    },
+    {
+      "id": "console-refresh-fallback",
+      "title": "右上角刷新按钮：刷新中反馈与防重复、重拉当前视图数据、失败或超时整页重新加载（#962）",
+      "depends_on": [
+        "mac-update-relay"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#962 诊断：public/index.html 的 #refresh 按钮绑定 refresh({ force: true, clearError: true })（public/app.mjs）。它与每 2 秒的后台 refresh({ background: true }) 拉同一组 9 个接口，按钮无任何状态反馈；只重拉总览数据，不重拉当前所在页面专属数据（DAG 详情、后台管理、软件更新等）；页面或轮询卡住时不会重建页面。Mac 客户端内嵌同一页面，经 desktop/src/device-view.mjs 把 /api/* 映射到设备令牌路由。设计参考 docs/design/2026-12-13-console-refresh-fallback-baseline/refs/header-refresh.html。 本节点在 mac-update-relay 合并后的主干上开发（共用 desktop/src/device-view.mjs 映射）；不改 public/styles.css（复制框节点拥有）。",
+        "output": "新增手动刷新入口（如 manualRefresh），只由 #refresh 点击触发：1) 立即把按钮置为 disabled + aria-busy 并显示「刷新中…」，期间重复点击无效；2) 强制重拉总览数据并调用当前视图对应的数据加载（DAG 详情、后台管理面板、软件更新检查等现有加载函数），不被后台轮询闸门复用旧请求吞掉；3) 成功后按钮恢复并 toast「已刷新 HH:MM:SS」；4) 失败或超过约 10 秒无结果时提示失败原因并执行 location.reload() 整页重新加载作为最后兜底。网页端与 Mac 客户端行为一致；如 Mac 客户端设备令牌映射缺少当前视图所需只读接口导致必然失败，需一并修正映射或在该视图跳过而非报错。",
+        "error_behavior": "整页重新加载每次点击最多触发一次，且页面加载后的首次自动刷新失败不得再次自动 reload（防 Mac 客户端或断网时无限重载循环，可用 sessionStorage 标记）；不改 2 秒后台自动刷新节奏与其静默语义；不改 Hub 接口、不新增写接口、不扩大设备令牌写权限；按钮位置与样式体系不变；不发布、不打 tag、不重启服务。",
+        "acceptance_example": "npm test 与 npm run test:browser 全绿（遵守 browser-atomic-lint）；新增浏览器回归：点击刷新后按钮立刻显示「刷新中…」且 disabled，假 Hub 返回后恢复并出现「已刷新」提示；后台轮询进行中点击仍发出新的请求；当前在 DAG/后台视图时点击会重拉该视图数据；接口超时或失败时触发一次整页重新加载且不会循环；如改了 desktop 映射则 npm --prefix desktop test 全绿。设计 verifier 四个交互标记命中。PR 描述写明真机验收需主人在网页端与 Mac 客户端各点一次确认。",
+        "design": {
+          "surfaceIds": [
+            "header-refresh"
+          ]
+        },
+        "files": [
+          "public/app.mjs",
+          "public/index.html",
+          "desktop/src/device-view.mjs",
+          "test/browser.spec.mjs",
+          "test/console-refresh.test.mjs",
+          "desktop/test/desktop-tabs-binding.test.mjs"
+        ]
+      },
+      "issue": 962,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/962"
+    },
+    {
+      "id": "integration-review",
+      "title": "合批 DAG 只读整合审阅：Mac 软件更新、刷新兜底、回复复制框（#968）",
+      "depends_on": [
+        "mac-update-relay",
+        "console-refresh-fallback",
+        "reply-copy-block"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "三个业务节点已合入 PR 与独立审阅结论、设计基线两面（header-refresh、reply-copy-block）。",
+        "output": "只读整合审阅：核对设计基线两面全覆盖；Mac 客户端软件更新检查结果与网页一致、交给会话处理可用；刷新按钮在网页与 Mac 客户端行为一致且无重载循环；复制框网页/App/Mac 一致且引号短口令复制未回归；运行 npm test、npm run test:browser、npm --prefix desktop test，结论写入 PR/Issue 评论。",
+        "error_behavior": "发现 P0–P2 阻断收口并退回对应节点；未做真机实测的项如实标为待主人真机验收，不以 mock 冒充；不改文件、不部署、不改真实规则。",
+        "acceptance_example": "三套测试全绿；两面设计核验通过；独立审阅 P0–P2 清零。",
+        "files": []
+      },
+      "issue": 968,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/968"
+    }
+  ]
+}

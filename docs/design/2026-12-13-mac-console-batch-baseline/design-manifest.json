@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "designId": "mac-console-batch-2026-12-13",
+  "artifacts": [
+    {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/refs/header-refresh.html",
+      "sha256": "3cb8dca6b04eac1e61f9a09504b3afa08acf401dfc67b71a28f185740bd1827c"
+    },
+    {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/refs/reply-copy-block.html",
+      "sha256": "74d1993125b7ee50fe083e59ccb2e859bcfa0f93129178806ee059f9630e342e"
+    },
+    {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design.verify.mjs",
+      "sha256": "a0f30280f8ca04e26c5284f770d8fab24621a53271a03415a56badea2f1b0685"
+    },
+    {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design-fallback.mjs",
+      "sha256": "0423066ccf3d27c6bf532966bf31622a4eba75e91a3f55cc883344ad8699c27f"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "header-refresh",
+      "route": "header#refresh",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "idle",
+        "refreshing",
+        "refreshed",
+        "failed-reload"
+      ],
+      "interactions": [
+        "click-shows-refreshing",
+        "reload-current-view",
+        "success-toast-time",
+        "fallback-page-reload"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-mac-console-batch-baseline/refs/header-refresh.html"
+      ]
+    },
+    {
+      "id": "reply-copy-block",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "default",
+        "copied",
+        "copy-failed",
+        "plain-quote"
+      ],
+      "interactions": [
+        "copy-block-web",
+        "copy-block-app",
+        "copy-full-text",
+        "copy-failure-feedback"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-mac-console-batch-baseline/refs/reply-copy-block.html"
+      ]
+    }
+  ]
+}
