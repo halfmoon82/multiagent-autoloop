@@ -380,6 +380,12 @@ test('#975 app.mjs 接线：立即重试有「正在重试…」与失败时间�
   assert.doesNotMatch(app, /reconnect[A-Za-z]*\.innerHTML/, '文本一律 textContent');
 });
 
+test('#975 app.mjs 接线：探测把 isCurrent 传给 client.session，被作废的旧探测不改连接态、不因 401 清凭证', () => {
+  const app = readFileSync(new URL('../mobile/app/www/app.mjs', import.meta.url), 'utf8');
+  assert.match(app, /probe: \(\{ isCurrent \} = \{\}\) =>/);
+  assert.match(app, /client\.session\(\{ isCurrent \}\)/);
+});
+
 // ---------- 浏览器回归：中台不可达 → 退避重连 → 重连页 → 恢复回原页面且输入不丢 ----------
 
 const browserSkip = (() => {

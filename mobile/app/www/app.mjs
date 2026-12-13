@@ -1394,9 +1394,9 @@ function boot() {
 
   const reconnector = createReconnectController({
     state,
-    probe: () => startup.span('connect-probe', async () => {
+    probe: ({ isCurrent } = {}) => startup.span('connect-probe', async () => {
       const client = getClient();
-      const result = await client.session();
+      const result = await client.session({ isCurrent });
       if (hub.enabled) await hub.registry.syncConsoleName(client.origin, result?.consoleName).catch(() => {});
       return result;
     }),
