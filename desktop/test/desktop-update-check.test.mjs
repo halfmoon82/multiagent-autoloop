@@ -39,24 +39,24 @@ function createFakeSafeStorage() {
 const DMG_CONTENT = Buffer.from('fake-apple-silicon-dmg-payload-v2.1.0');
 const DMG_SHA = sha256Hex(DMG_CONTENT);
 
-function sampleDesktopCatalog() {
+function sampleDesktopCatalog(version = '2.1.0') {
   return {
     schema: 1,
     releases: [
       { tag: 'v9.9.9', version: '9.9.9', notes: 'console tag should be ignored', assets: [] },
       { tag: 'app-v9.9.9', version: '9.9.9', notes: 'app tag should be ignored', assets: [] },
       {
-        tag: 'desktop-v2.1.0',
-        version: '2.1.0',
+        tag: `desktop-v${version}`,
+        version,
         notes: '新增：多控制台管理页与菜单检查桌面端更新\n修复：OSS 超时回退 GitHub',
-        releaseUrl: 'https://github.com/halfmoon82/nomoto/releases/tag/desktop-v2.1.0',
+        releaseUrl: `https://github.com/halfmoon82/nomoto/releases/tag/desktop-v${version}`,
         assets: [
           {
-            name: 'NoMoTo-2.1.0-arm64.dmg',
-            ossUrl: 'https://nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg',
-            ossSha256Url: 'https://nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg.sha256',
-            githubUrl: 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg',
-            githubSha256Url: 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg.sha256',
+            name: `NoMoTo-${version}-arm64.dmg`,
+            ossUrl: `https://nomoto.socialmore.net/releases/desktop-v${version}/NoMoTo-${version}-arm64.dmg`,
+            ossSha256Url: `https://nomoto.socialmore.net/releases/desktop-v${version}/NoMoTo-${version}-arm64.dmg.sha256`,
+            githubUrl: `https://github.com/halfmoon82/nomoto/releases/download/desktop-v${version}/NoMoTo-${version}-arm64.dmg`,
+            githubSha256Url: `https://github.com/halfmoon82/nomoto/releases/download/desktop-v${version}/NoMoTo-${version}-arm64.dmg.sha256`,
             sha256: DMG_SHA,
             size: DMG_CONTENT.length,
           },
@@ -373,6 +373,8 @@ test('现网尚无 desktop-v* 发布时桌面端如实显示「暂无发布」�
 test('桌面应用菜单、菜单栏与 Preload/Shell IPC 闭环：支持「检查桌面端更新…」且拒绝控制台视图越权调用', async t => {
   const dir = makeTempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const currentVersion = JSON.parse(readFileSync(path.join(DESKTOP_ROOT, 'package.json'), 'utf8')).version;
+  const updateVersion = `${Number(currentVersion.split('.')[0]) + 1}.0.0`;
 
   const ipcHandlers = new Map();
   let appMenuTemplate = null;
@@ -432,8 +434,8 @@ test('桌面应用菜单、菜单栏与 Preload/Shell IPC 闭环：支持「检�
     pollIntervalMs: 0,
     authenticate: async () => true,
     fetchImpl: async url => {
-      if (url === DESKTOP_OSS_CATALOG_URL) return { ok: true, status: 200, json: async () => sampleDesktopCatalog() };
-      if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-2.1.0-arm64.dmg\n` };
+      if (url === DESKTOP_OSS_CATALOG_URL) return { ok: true, status: 200, json: async () => sampleDesktopCatalog(updateVersion) };
+      if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-${updateVersion}-arm64.dmg\n` };
       return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT; })() };
     },
   });
@@ -459,12 +461,15 @@ test('桌面应用菜单、菜单栏与 Preload/Shell IPC 闭环：支持「检�
   const shellCtrl = createShellController({ api: shellPreload.nomotoShell });
   const checked = await shellCtrl.checkDesktopUpdate();
   assert.equal(checked.status, 'update-available');
-  assert.equal(checked.tag, 'desktop-v2.1.0');
-  assert.equal(app.getStateSnapshot().desktopUpdate.tag, 'desktop-v2.1.0');
+  assert.equal(checked.current, currentVersion);
+  assert.equal(checked.tag, `desktop-v${updateVersion}`);
+  assert.equal(app.getStateSnapshot().desktopUpdate.tag, `desktop-v${updateVersion}`);
 
   const downloaded = await shellCtrl.downloadDesktopUpdate();
   assert.equal(downloaded.ok, true);
   assert.equal(existsSync(downloaded.dmgPath), true);
+  assert.equal(path.basename(downloaded.dmgPath), `NoMoTo-${updateVersion}-arm64.dmg`);
+  assert.equal(sha256Hex(readFileSync(downloaded.dmgPath)), DMG_SHA);
 
   // 非 shell sender 越权调用必须被拒绝
   assert.throws(
