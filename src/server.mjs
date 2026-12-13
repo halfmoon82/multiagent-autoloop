@@ -152,6 +152,30 @@ export function resolveMobileAsset(pathname, { www = MOBILE, src = MOBILE_SRC } 
   }
   return null;
 }
+async function consoleUpdateCheckPayload(config, req, url) {
+  const current = readConsoleVersion();
+  if (!current) return { status: 'error', kind: 'console', current: null, error: 'unknown-version', message: '无法读取本地版本号，不能比较。' };
+  // repoPath：本控制台所在仓库根（真实路径），前端「交给会话处理」据此预选项目；不在项目列表里就不预选。
+  let repoPath = null;
+  try { repoPath = realpathSync(path.join(MODULE_DIR, '..')); } catch { /* 取不到就不预选 */ }
+  const rawSource = url.searchParams.get('source');
+  const source = rawSource === 'oss' || rawSource === 'github' ? rawSource : undefined;
+  return {
+    ...(await checkDualSourceUpdate({
+      kind: 'console',
+      current,
+      source,
+      headers: req.headers,
+      ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
+    })),
+    repoPath,
+  };
+}
+
+function hubUpdateCheckPayload(config) {
+  return checkHubUpdate({ root: config.root, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) });
+}
+
 // 移动端安全入口只中继这些既定只读控制台 API；不代理任意 URL，设备授权管理 API 不在此列。
 const MOBILE_API_ALLOWLIST = new Map([
   ['state', '/api/state'], ['projects', '/api/projects'], ['rules', '/api/rules'],
@@ -1250,26 +1274,10 @@ async function handleApi(config, req, res, url) {
   // 管理后台「检查更新」：服务端读 GitHub Releases（只读公开 API，不带令牌），按 v* tag 与根 package.json 版本比较。
   // 网络注入点 config.updateFetch 仅供测试；失败如实返回 status:'error'，不抛 5xx。
   if (req.method === 'GET' && url.pathname === '/api/hub-update-check') {
-    return jsonResponse(res, 200, await checkHubUpdate({ root: config.root, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) }));
+    return jsonResponse(res, 200, await hubUpdateCheckPayload(config));
   }
   if (req.method === 'GET' && url.pathname === '/api/update-check') {
-    const current = readConsoleVersion();
-    if (!current) return jsonResponse(res, 200, { status: 'error', kind: 'console', current: null, error: 'unknown-version', message: '无法读取本地版本号，不能比较。' });
-    // repoPath：本控制台所在仓库根（真实路径），前端「交给会话处理」据此预选项目；不在项目列表里就不预选。
-    let repoPath = null;
-    try { repoPath = realpathSync(path.join(MODULE_DIR, '..')); } catch { /* 取不到就不预选 */ }
-    const rawSource = url.searchParams.get('source');
-    const source = rawSource === 'oss' || rawSource === 'github' ? rawSource : undefined;
-    return jsonResponse(res, 200, {
-      ...(await checkDualSourceUpdate({
-        kind: 'console',
-        current,
-        source,
-        headers: req.headers,
-        ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
-      })),
-      repoPath,
-    });
+    return jsonResponse(res, 200, await consoleUpdateCheckPayload(config, req, url));
   }
   if (req.method === 'GET' && url.pathname === '/api/session-archives') {
     const payload = await config.pollProjectionCache.getOrCompute('session-archives', async ({ previous }) => {
@@ -1581,6 +1589,13 @@ async function handleApi(config, req, res, url) {
         headers: req.headers,
         ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
       }));
+    }
+    // 设备令牌只读更新中继（供 Mac 客户端控制台管理页使用，与 App 的 /api/mobile/update-check 语义隔离）。
+    if (req.method === 'GET' && url.pathname === '/api/mobile/console-update-check') {
+      return jsonResponse(res, 200, await consoleUpdateCheckPayload(config, req, url));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/mobile/hub-update-check') {
+      return jsonResponse(res, 200, await hubUpdateCheckPayload(config));
     }
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
     if (req.method === 'POST' && /^\/api\/mobile\/cards\/[^/]+\/answer$/.test(url.pathname)) {

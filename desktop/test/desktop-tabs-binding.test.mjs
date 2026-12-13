@@ -6,12 +6,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createDeviceStore } from '../../src/device-auth.mjs';
-import { createDeviceView } from '../src/device-view.mjs';
+import { createConsoleServer } from '../../src/server.mjs';
+import { OSS_CATALOG_URL, RELEASES_API } from '../../src/update-check.mjs';
+import { HUB_RELEASES_API } from '../../src/hub-update-check.mjs';
+import { handoffPrompt, hubHandoffPrompt, pickConsoleProject } from '../../public/update-check.mjs';
+import { createDeviceView, desktopDevicePath } from '../src/device-view.mjs';
 import { loadDesignManifest } from '../../src/design-baseline.mjs';
 import {
   createBindingStore,
@@ -1687,4 +1691,183 @@ test('P1-2 回归：会话通知携带真实 sessionType（normal/design），�
   assert.match(script, /nomoto:notification-click/);
   assert.match(script, /"sessionId":"sess-cold-design"/);
   assert.match(script, /"sessionType":"design"/);
+});
+
+test('Mac 客户端更新中继与「交给会话处理」：映射到新只读路由并经 /api/mobile/sessions 创建控制台/Hub 更新会话', async t => {
+  // 1) desktopDevicePath 路径映射与只读守门
+  assert.equal(desktopDevicePath('GET', '/api/update-check'), '/api/mobile/console-update-check');
+  assert.equal(desktopDevicePath('GET', '/api/hub-update-check'), '/api/mobile/hub-update-check');
+  assert.equal(desktopDevicePath('POST', '/api/update-check'), null);
+  assert.equal(desktopDevicePath('POST', '/api/hub-update-check'), null);
+  assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions'), '/api/mobile/sessions');
+
+  // 2) 真实 createConsoleServer + createDeviceView 端到端核验
+  const root = makeTempDir('nomoto-mac-upd-relay-');
+  const appDir = path.join(root, 'app');
+  mkdirSync(appDir, { recursive: true });
+  const gitIn = (cwd, ...args) => spawnSync('git', args, { cwd, stdio: 'ignore' });
+  gitIn(appDir, 'init');
+  gitIn(appDir, 'config', 'user.name', 'Test');
+  gitIn(appDir, 'config', 'user.email', 'test@example.test');
+  writeFileSync(path.join(appDir, 'README.md'), 'hub');
+  gitIn(appDir, 'add', 'README.md');
+  gitIn(appDir, 'commit', '-m', 'init');
+  gitIn(appDir, 'tag', 'v1.2.0');
+  gitIn(appDir, 'remote', 'add', 'origin', 'https://github.com/KKKKhazix/agent-autoloop.git');
+
+  const rulesFile = path.join(root, 'rules.json');
+  const realRepoRoot = realpathSync(repoRoot);
+  writeFileSync(rulesFile, JSON.stringify({
+    rules: [{ name: 'console-dev', when: 'manual', to: 'codex', cwd: realRepoRoot }],
+    agents: {},
+    sources: {},
+  }));
+
+  const deviceAuth = createDeviceStore();
+  const binding = deviceAuth.createBinding();
+  const bound = deviceAuth.bindDevice({ token: binding.token, name: 'MacBook Pro', platform: 'macOS' });
+  const startedSessions = [];
+  const fakeSessions = {
+    async start(opts) {
+      startedSessions.push(opts);
+      return { id: `sess-${startedSessions.length}`, status: 'running', kind: opts.kind, project: opts.project };
+    },
+  };
+
+  const server = createConsoleServer({
+    hubUrl: 'http://127.0.0.1:1',
+    ownerKey: 'secret',
+    host: '127.0.0.1',
+    root,
+    rulesFile,
+    projectRoots: [],
+    deviceAuth,
+    updateFetch: async url => {
+      if (url === OSS_CATALOG_URL) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            schema: 1,
+            releases: [{
+              tag: 'v9.7.0',
+              notes: '新增：Mac 客户端控制台更新中继',
+              html_url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v9.7.0',
+              assets: [{
+                name: 'multiagent-autoloop-9.7.0.tar.gz',
+                ossUrl: 'https://nomoto.socialmore.net/releases/v9.7.0/multiagent-autoloop-9.7.0.tar.gz',
+                githubUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/v9.7.0/multiagent-autoloop-9.7.0.tar.gz',
+              }],
+            }],
+          }),
+        };
+      }
+      if (url === RELEASES_API) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{
+            tag_name: 'v9.7.0',
+            html_url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v9.7.0',
+            body: 'GitHub 控制台更新说明',
+            draft: false,
+            prerelease: false,
+            assets: [],
+          }],
+        };
+      }
+      if (url === HUB_RELEASES_API) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{
+            tag_name: 'v1.5.0',
+            html_url: 'https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.5.0',
+            body: 'Hub 更新说明',
+            draft: false,
+            prerelease: false,
+          }],
+        };
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  }, fakeSessions);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const view = createDeviceView({
+    consoleId: 'con-mac',
+    canAccess: () => true,
+    bindingStore: {
+      getConsole: () => ({ origin }),
+      getDeviceToken: () => bound.deviceToken,
+    },
+  });
+
+  // 控制台更新检查（含 source=oss / source=github 透传）
+  const macConsoleRes = await view(new Request('nomoto://console/api/update-check?source=oss'));
+  assert.equal(macConsoleRes.status, 200);
+  const macConsoleJson = await macConsoleRes.json();
+  const webConsoleJson = await (await fetch(`${origin}/api/update-check?source=oss`)).json();
+  assert.deepEqual(macConsoleJson, webConsoleJson);
+  assert.equal(macConsoleJson.status, 'update-available');
+  assert.equal(macConsoleJson.source, 'oss');
+
+  const macGhRes = await view(new Request('nomoto://console/api/update-check?source=github'));
+  assert.equal(macGhRes.status, 200);
+  assert.equal((await macGhRes.json()).source, 'github');
+
+  // Hub 更新检查
+  const macHubRes = await view(new Request('nomoto://console/api/hub-update-check'));
+  assert.equal(macHubRes.status, 200);
+  const macHubJson = await macHubRes.json();
+  const webHubJson = await (await fetch(`${origin}/api/hub-update-check`)).json();
+  assert.deepEqual(macHubJson, webHubJson);
+  assert.equal(macHubJson.status, 'update-available');
+  assert.equal(macHubJson.tag, 'v1.5.0');
+
+  // 控制台更新「交给会话处理」-> POST /api/scheduling-sessions -> /api/mobile/sessions
+  const projectsRes = await view(new Request('nomoto://console/api/projects'));
+  assert.equal(projectsRes.status, 200);
+  const { projects } = await projectsRes.json();
+  const consoleProject = pickConsoleProject(projects, macConsoleJson.repoPath);
+  assert.equal(consoleProject, realRepoRoot);
+  const consoleSessionRes = await view(new Request('nomoto://console/api/scheduling-sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      project: consoleProject,
+      kind: 'normal',
+      prompt: handoffPrompt(macConsoleJson),
+    }),
+  }));
+  assert.equal(consoleSessionRes.status, 201);
+  const consoleSession = await consoleSessionRes.json();
+  assert.equal(consoleSession.kind, 'normal');
+  assert.ok(consoleSession.sourceDeviceId);
+
+  // Hub 更新「交给会话处理」-> POST /api/scheduling-sessions -> /api/mobile/sessions
+  const hubSessionRes = await view(new Request('nomoto://console/api/scheduling-sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      project: consoleProject,
+      kind: 'normal',
+      prompt: hubHandoffPrompt(macHubJson),
+    }),
+  }));
+  assert.equal(hubSessionRes.status, 201);
+  const hubSession = await hubSessionRes.json();
+  assert.equal(hubSession.kind, 'normal');
+  assert.ok(hubSession.sourceDeviceId);
+
+  assert.equal(startedSessions.length, 2);
+  assert.match(startedSessions[0].prompt, /v9\.7\.0/);
+  assert.match(startedSessions[0].prompt, /重启前先向我确认/);
+  assert.match(startedSessions[1].prompt, /Hub 中台更新/);
+  assert.match(startedSessions[1].prompt, /独立授权/);
 });

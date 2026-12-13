@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { readAppVersion, requestUpdateCheck, updateView, updateBridge, installUpdate, updateMessage, UPDATE_CHECK_PATH } from '../mobile/app/www/update.mjs';
 import { AGENTS_OPTION_TEXT, requestProjectCreate } from '../mobile/app/www/pages/sessions.mjs';
+import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { OSS_CATALOG_URL } from '../src/update-check.mjs';
 
 const client = { origin: 'https://console.example', tokenStore: { get: async () => 'tok' } };
 const okJson = body => ({ ok: true, status: 200, json: async () => body });
@@ -112,4 +117,64 @@ test('原生更新：清单声明安装权限与受限 FileProvider，插件已�
   const rootVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
   assert.match(rootVersion, /^\d+\.\d+\.\d+$/);
   assert.equal(JSON.parse(readFileSync(new URL('../mobile/app/package.json', import.meta.url), 'utf8')).version, rootVersion);
+});
+
+test('App 路由语义不变：/api/mobile/update-check 仍校验 current=x.y.z 且与控制台新路由互不冲突', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'app-upd-keep-'));
+  const deviceAuth = createDeviceStore();
+  const binding = deviceAuth.createBinding();
+  const bound = deviceAuth.bindDevice({ token: binding.token, name: 'Android', platform: 'Android' });
+  const server = createConsoleServer({
+    hubUrl: 'http://127.0.0.1:1',
+    ownerKey: 'secret',
+    host: '127.0.0.1',
+    root,
+    rulesFile: path.join(root, 'rules.json'),
+    deviceAuth,
+    updateFetch: async url => {
+      if (url === OSS_CATALOG_URL) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            schema: 1,
+            releases: [
+              { tag: 'v9.9.0', notes: 'console', assets: [] },
+              {
+                tag: 'app-v9.9.0',
+                notes: 'app release',
+                assets: [
+                  { name: 'nomoto-v9.9.0.apk', ossUrl: 'https://nomoto.socialmore.net/releases/app-v9.9.0/nomoto-v9.9.0.apk', githubUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v9.9.0/nomoto-v9.9.0.apk' },
+                  { name: 'nomoto-v9.9.0.apk.sha256', ossUrl: 'https://nomoto.socialmore.net/releases/app-v9.9.0/nomoto-v9.9.0.apk.sha256', githubUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v9.9.0/nomoto-v9.9.0.apk.sha256' },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  }, false);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const headers = { 'x-device-token': bound.deviceToken, 'x-console-request': '1' };
+  const missingCurrent = await fetch(`${baseUrl}/api/mobile/update-check`, { headers });
+  assert.equal(missingCurrent.status, 400);
+
+  const appRes = await fetch(`${baseUrl}/api/mobile/update-check?current=2.0.0&sources=oss,github`, { headers });
+  assert.equal(appRes.status, 200);
+  const appJson = await appRes.json();
+  assert.equal(appJson.kind, 'app');
+  assert.equal(appJson.tag, 'app-v9.9.0');
+
+  const consoleRes = await fetch(`${baseUrl}/api/mobile/console-update-check`, { headers });
+  assert.equal(consoleRes.status, 200);
+  const consoleJson = await consoleRes.json();
+  assert.equal(consoleJson.kind, 'console');
+  assert.equal(consoleJson.tag, 'v9.9.0');
 });

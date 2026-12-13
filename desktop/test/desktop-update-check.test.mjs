@@ -477,3 +477,114 @@ test('桌面应用菜单、菜单栏与 Preload/Shell IPC 闭环：支持「检�
     /仅桌面壳主窗口允许调用/,
   );
 });
+
+test('桌面端自更新闭环回归：对齐 oss-release-mirror catalog.json 产物名、访达显示与二次检查清理旧状态', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const currentVersion = readDesktopVersion();
+  const nextVersion = `${Number(currentVersion.split('.')[0]) + 1}.0.0`;
+  const ipcHandlers = new Map();
+  const revealedPaths = [];
+  let mode = 'available';
+
+  const electron = {
+    app: { on() {}, quit() {}, getPath: () => dir, dock: { setIcon() {} } },
+    ipcMain: { handle(ch, fn) { ipcHandlers.set(ch, fn); } },
+    Menu: { buildFromTemplate: tpl => tpl, setApplicationMenu() {} },
+    BrowserWindow: class {
+      constructor() { this.webContents = { id: 'shell-wc', send() {}, setWindowOpenHandler() {}, on() {} }; }
+      on() {} loadFile() {} show() {} focus() {}
+      isDestroyed() { return false; } isVisible() { return true; } isFocused() { return true; } isMinimized() { return false; }
+      getContentBounds() { return { width: 1360, height: 860 }; }
+      contentView = { addChildView() {}, removeChildView() {} };
+    },
+    Tray: class { on() {} setTitle() {} setToolTip() {} setContextMenu() {} },
+    nativeImage: { createFromPath: () => ({ isEmpty: () => false, resize() { return this; }, setTemplateImage() {} }) },
+    shell: { showItemInFolder: p => { revealedPaths.push(p); }, openExternal() {} },
+  };
+
+  const mirrorCatalog = version => ({
+    schema: 1,
+    baseUrl: 'https://nomoto.socialmore.net',
+    repo: 'halfmoon82/multiagent-autoloop',
+    releases: [{
+      tag: `desktop-v${version}`,
+      tag_name: `desktop-v${version}`,
+      kind: 'desktop',
+      version,
+      notes: '新增：桌面端中继修复',
+      body: '新增：桌面端中继修复',
+      releaseUrl: `https://nomoto.socialmore.net/releases/desktop-v${version}/`,
+      githubReleaseUrl: `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v${version}`,
+      html_url: `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v${version}`,
+      assets: [
+        {
+          name: 'NoMoTo-macOS-arm64.dmg',
+          size: DMG_CONTENT.length,
+          sha256: DMG_SHA,
+          ossPath: `releases/desktop-v${version}/NoMoTo-macOS-arm64.dmg`,
+          ossUrl: `https://nomoto.socialmore.net/releases/desktop-v${version}/NoMoTo-macOS-arm64.dmg`,
+          githubUrl: `https://github.com/halfmoon82/multiagent-autoloop/releases/download/desktop-v${version}/NoMoTo-macOS-arm64.dmg`,
+          browser_download_url: `https://nomoto.socialmore.net/releases/desktop-v${version}/NoMoTo-macOS-arm64.dmg`,
+        },
+        {
+          name: 'NoMoTo-macOS-arm64.dmg.sha256',
+          size: 96,
+          sha256: DMG_SHA,
+          ossPath: `releases/desktop-v${version}/NoMoTo-macOS-arm64.dmg.sha256`,
+          ossUrl: `https://nomoto.socialmore.net/releases/desktop-v${version}/NoMoTo-macOS-arm64.dmg.sha256`,
+          githubUrl: `https://github.com/halfmoon82/multiagent-autoloop/releases/download/desktop-v${version}/NoMoTo-macOS-arm64.dmg.sha256`,
+          browser_download_url: `https://nomoto.socialmore.net/releases/desktop-v${version}/NoMoTo-macOS-arm64.dmg.sha256`,
+        },
+      ],
+    }],
+  });
+
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  const app = createDesktopApp({
+    bindingStore,
+    electron,
+    pollIntervalMs: 0,
+    authenticate: async () => true,
+    fetchImpl: async url => {
+      if (url === DESKTOP_OSS_CATALOG_URL) {
+        if (mode === 'up-to-date') return { ok: true, status: 200, json: async () => mirrorCatalog(currentVersion) };
+        if (mode === 'error') throw new Error('offline');
+        return { ok: true, status: 200, json: async () => mirrorCatalog(nextVersion) };
+      }
+      if (url.startsWith('https://api.github.com/')) throw new Error('offline');
+      if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-macOS-arm64.dmg\n` };
+      return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT; })() };
+    },
+  });
+  await app.start();
+  await app.unlock();
+
+  const shellPreload = createPreloadApi({
+    ipcRenderer: {
+      invoke: (ch, payload) => ipcHandlers.get(ch)({ sender: app.mainWindow.webContents }, payload),
+      on() {},
+    },
+    isShell: true,
+  });
+  const shellCtrl = createShellController({ api: shellPreload.nomotoShell });
+
+  // 1) 命中 mirror catalog.json 的 NoMoTo-macOS-arm64.dmg -> 下载校验 -> 访达显示
+  const checked = await shellCtrl.checkDesktopUpdate();
+  assert.equal(checked.status, 'update-available');
+  assert.equal(checked.dmg.name, 'NoMoTo-macOS-arm64.dmg');
+  assert.equal(checked.releaseUrl, `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v${nextVersion}`);
+  const downloaded = await shellCtrl.downloadDesktopUpdate();
+  assert.equal(downloaded.ok, true);
+  const revealed = await shellCtrl.revealDesktopUpdate();
+  assert.equal(revealed.ok, true);
+  assert.deepEqual(revealedPaths, [downloaded.dmgPath]);
+
+  // 2) 二次检查返回 up-to-date 时，必须清理旧 dmg 与 verifiedDmgPath，不得残留过时可下载状态
+  mode = 'up-to-date';
+  const latest = await shellCtrl.checkDesktopUpdate();
+  assert.equal(latest.status, 'up-to-date');
+  assert.equal(latest.dmg, null);
+  assert.equal(latest.verifiedDmgPath, null);
+  await assert.rejects(() => shellCtrl.downloadDesktopUpdate(), /尚未发现可下载/);
+});

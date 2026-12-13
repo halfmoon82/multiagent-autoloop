@@ -1902,12 +1902,14 @@ export function createDesktopApp({
     if (!unlocked) {
       void unlock().then(ok => {
         if (ok) {
+          if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
           tabManager.showManageView();
           void runDesktopUpdateCheck();
         }
       });
       return;
     }
+    if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
     tabManager.showManageView();
     void runDesktopUpdateCheck();
   }
@@ -1915,6 +1917,9 @@ export function createDesktopApp({
   async function runDesktopUpdateCheck(options = {}) {
     if (desktopUpdate.status === 'checking' || desktopUpdate.downloading) return { ...desktopUpdate };
     const source = options?.source === 'oss' || options?.source === 'github' ? options.source : undefined;
+    const prevTag = desktopUpdate.tag;
+    const prevVerifiedDmgPath = desktopUpdate.verifiedDmgPath;
+    const prevDownloadedSource = desktopUpdate.downloadedSource;
     desktopUpdate = { ...desktopUpdate, status: 'checking', message: '' };
     pushStateToRenderer();
     const checked = await checkDesktopUpdate({
@@ -1922,12 +1927,24 @@ export function createDesktopApp({
       source,
       fetchImpl,
     });
+    const keepVerified = checked.status === 'update-available' && Boolean(checked.tag) && prevTag === checked.tag;
     desktopUpdate = {
-      ...desktopUpdate,
-      ...checked,
+      status: checked.status,
+      kind: checked.kind || 'desktop',
+      current: checked.current ?? readDesktopVersion(),
+      latest: checked.latest ?? null,
+      tag: checked.tag ?? null,
+      source: checked.source ?? null,
+      preferredSource: checked.preferredSource ?? null,
+      fallbackUsed: Boolean(checked.fallbackUsed),
+      releaseUrl: checked.releaseUrl ?? null,
+      notes: checked.notes || '',
+      dmg: checked.dmg ?? null,
       downloading: false,
-      verifiedDmgPath: desktopUpdate.tag === checked.tag ? desktopUpdate.verifiedDmgPath : null,
+      verifiedDmgPath: keepVerified ? prevVerifiedDmgPath : null,
+      downloadedSource: keepVerified ? prevDownloadedSource : null,
       message: checked.message || '',
+      ...(checked.error ? { error: checked.error } : {}),
     };
     pushStateToRenderer();
     return { ...desktopUpdate };
