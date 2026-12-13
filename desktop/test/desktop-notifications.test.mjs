@@ -23,6 +23,7 @@ import {
   createDeliveryLog,
   describeNotificationPermission,
   isPendingTodoCard,
+  normalizeNotificationPermission,
   parseNativePermissionOutput,
   probeMacNotificationPermission,
 } from '../src/notifications.mjs';
@@ -216,6 +217,12 @@ test('原生 Swift 通知权限探针源码存在、在 arm64 macOS 可编译执
   const source = readFileSync(swiftPath, 'utf8');
   assert.match(source, /UNUserNotificationCenter/);
   assert.match(source, /getNotificationSettings/);
+  assert.doesNotMatch(source, /requestAuthorization/, '探针不得弹出额外授权请求');
+  assert.doesNotMatch(
+    source,
+    /case\s+\.notDetermined:[\s\S]{0,80}"unknown"/,
+    'Swift 探针不得再将 .notDetermined 映射为 unknown',
+  );
 
   const tmp = makeTempDir('nomoto-swift-probe-');
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -228,6 +235,145 @@ test('原生 Swift 通知权限探针源码存在、在 arm64 macOS 可编译执
   const parsed = parseNativePermissionOutput(runRes.stdout);
   assert.ok(['granted', 'denied', 'unknown'].includes(parsed.permission));
   assert.equal(parsed.permission, 'unknown', '无 .app bundle 时应诚实返回 unknown 而非假定 granted');
+});
+
+test('三态映射与 notDetermined 区分：authorized→granted、denied→denied、notDetermined 不归入 unknown，真正读不到仍为 unknown（#960）', async t => {
+  // 1) normalizeNotificationPermission 与 parseNativePermissionOutput 映射
+  for (const okStatus of ['authorized', 'provisional', 'ephemeral', 'granted']) {
+    assert.equal(normalizeNotificationPermission(okStatus), 'granted');
+    const parsed = parseNativePermissionOutput(JSON.stringify({
+      permission: 'granted',
+      authorizationStatus: okStatus,
+      alertSetting: 'enabled',
+      soundSetting: 'enabled',
+      bundleIdentifier: 'cool.autoloop.nomoto.desktop',
+    }));
+    assert.equal(parsed.permission, 'granted');
+    assert.equal(parsed.authorizationStatus, okStatus);
+    assert.equal(parsed.bundleIdentifier, 'cool.autoloop.nomoto.desktop');
+  }
+
+  assert.equal(normalizeNotificationPermission('denied'), 'denied');
+  const parsedDenied = parseNativePermissionOutput(JSON.stringify({
+    permission: 'denied',
+    authorizationStatus: 'denied',
+    alertSetting: 'disabled',
+    soundSetting: 'disabled',
+  }));
+  assert.equal(parsedDenied.permission, 'denied');
+  assert.equal(parsedDenied.authorizationStatus, 'denied');
+
+  // notDetermined 不再映射为 unknown，按既有文案口径给出可引导首次授权的未授权状态（denied）
+  assert.equal(normalizeNotificationPermission('notDetermined'), 'denied');
+  assert.notEqual(normalizeNotificationPermission('notDetermined'), 'unknown');
+  for (const rawJson of [
+    JSON.stringify({ permission: 'denied', authorizationStatus: 'notDetermined', alertSetting: 'notSupported', soundSetting: 'notSupported' }),
+    JSON.stringify({ permission: 'unknown', authorizationStatus: 'notDetermined', alertSetting: 'notSupported', soundSetting: 'notSupported' }),
+  ]) {
+    const parsedNotDetermined = parseNativePermissionOutput(rawJson);
+    assert.equal(parsedNotDetermined.permission, 'denied', 'notDetermined 不得映射为 unknown');
+    assert.equal(parsedNotDetermined.authorizationStatus, 'notDetermined');
+  }
+  const parsedPlainNotDetermined = parseNativePermissionOutput('notDetermined');
+  assert.equal(parsedPlainNotDetermined.permission, 'denied');
+  assert.equal(parsedPlainNotDetermined.authorizationStatus, 'notDetermined');
+
+  const notDeterminedDesc = describeNotificationPermission('notDetermined');
+  assert.equal(notDeterminedDesc.state, 'denied');
+  assert.equal(notDeterminedDesc.label, '通知：未授权');
+  assert.equal(notDeterminedDesc.actionLabel, '打开系统通知设置');
+
+  // 真正读不到时严格保持 unknown（「无法确认通知权限」），绝不默认 granted
+  for (const unreadable of [
+    JSON.stringify({ permission: 'unknown', authorizationStatus: 'noBundleIdentifier' }),
+    JSON.stringify({ permission: 'unknown', authorizationStatus: 'timeout' }),
+    JSON.stringify({ permission: 'unknown', authorizationStatus: 'unknown' }),
+    '',
+  ]) {
+    const parsedUnreadable = parseNativePermissionOutput(unreadable);
+    assert.equal(parsedUnreadable.permission, 'unknown');
+  }
+
+  // 2) 集成到 createDesktopApp / createDesktopNotificationCenter：notDetermined 与明确 denied、读不到区分行为
+  const dir = makeTempDir('nomoto-notdet-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+
+  let probePayload = {
+    permission: 'denied',
+    authorizationStatus: 'notDetermined',
+    alertSetting: 'notSupported',
+    soundSetting: 'notSupported',
+    bundleIdentifier: 'cool.autoloop.nomoto.desktop',
+    source: 'native-probe',
+  };
+  const fake = createFakeElectron({ userDataDir: dir });
+  const app = createDesktopApp({
+    bindingStore,
+    electron: fake.electron,
+    pollIntervalMs: 0,
+    authenticate: async () => true,
+    checkNotificationPermission: () => probePayload,
+    dataDir: dir,
+  });
+  await app.start();
+
+  assert.equal(app.getStateSnapshot().notificationPermission, 'denied', 'notDetermined 不得再归入 unknown');
+  assert.equal(app.notifier.getNotificationPermissionDetail().authorizationStatus, 'notDetermined');
+  assert.ok(
+    fake.getTray().menu.template.some(item => item.label?.includes('通知：未授权')),
+    'notDetermined 应按既有未授权文案引导首次授权而非显示无法确认',
+  );
+  const shellNotDet = formatShellPermissionState(app.getStateSnapshot().notificationPermission, 'tabs');
+  assert.equal(shellNotDet.showBanner, true);
+  assert.equal(shellNotDet.pillText, '通知：未授权');
+
+  // notDetermined 态下不误抑制常规通知（例如下载完成），明确 denied 态仍抑制常规通知
+  const dlNotDet = app.notifier.notifyDownloadCompleted({ id: 'dl-1', filename: 'a.txt', state: 'completed' });
+  assert.equal(dlNotDet, true, 'notDetermined 不应吞掉首次常规通知');
+
+  // 切到已授权（authorized）→ granted
+  probePayload = {
+    permission: 'granted',
+    authorizationStatus: 'authorized',
+    alertSetting: 'enabled',
+    soundSetting: 'enabled',
+    bundleIdentifier: 'cool.autoloop.nomoto.desktop',
+    source: 'native-probe',
+  };
+  await app.notifier.refreshNotificationPermission();
+  assert.equal(app.getStateSnapshot().notificationPermission, 'granted');
+  assert.equal(app.notifier.getNotificationPermissionDetail().authorizationStatus, 'authorized');
+
+  // 切到明确拒绝（denied）→ denied，常规通知被抑制，测试通知仍可发
+  probePayload = {
+    permission: 'denied',
+    authorizationStatus: 'denied',
+    alertSetting: 'disabled',
+    soundSetting: 'disabled',
+    source: 'native-probe',
+  };
+  await app.notifier.refreshNotificationPermission();
+  assert.equal(app.getStateSnapshot().notificationPermission, 'denied');
+  assert.equal(app.notifier.getNotificationPermissionDetail().authorizationStatus, 'denied');
+  assert.equal(
+    app.notifier.notifyDownloadCompleted({ id: 'dl-2', filename: 'b.txt', state: 'completed' }),
+    false,
+    '明确 denied 态下常规通知应被抑制',
+  );
+  assert.equal(app.sendTestNotification().ok, true, '明确 denied 态下测试通知仍允许发起');
+
+  // 探针读不到（unavailable）→ unknown（「无法确认通知权限」）
+  probePayload = {
+    permission: 'unknown',
+    authorizationStatus: 'probeUnavailable',
+    alertSetting: 'unknown',
+    soundSetting: 'unknown',
+    source: 'unavailable',
+  };
+  await app.notifier.refreshNotificationPermission({ recheckAfterSettings: true });
+  assert.equal(app.getStateSnapshot().notificationPermission, 'unknown');
 });
 
 test('权限三态提示与菜单一致：探针不可用显示「无法确认通知权限」而非「已开启」，一键打开系统通知设置', async t => {

@@ -27,10 +27,12 @@ import {
   generateMacIcons,
 } from '../scripts/gen-mac-icons.mjs';
 import {
+  APP_BUNDLE_IDENTIFIER,
   DEFAULT_DMG_NAME,
   DEFAULT_MAX_DMG_BYTES,
   buildDmg,
   verifyBuiltDmg,
+  verifyCodesignIdentifier,
   verifyDmgSha256File,
   verifyDmgSizeLimit,
 } from '../scripts/build-dmg.mjs';
@@ -561,8 +563,42 @@ test('build-dmg 编译并 ad-hoc 签名原生通知权限探针（Contents/MacOS
     assert.equal(lipo.stdout.trim(), 'arm64', 'notify-permission 必须为 arm64 架构');
     const codesignProbe = spawnSync('/usr/bin/codesign', ['--verify', '--strict', probeBin], { encoding: 'utf8' });
     assert.equal(codesignProbe.status, 0, `notify-permission 签名校验失败: ${codesignProbe.stderr}`);
+    const probeSignInfo = spawnSync('/usr/bin/codesign', ['-dvv', probeBin], { encoding: 'utf8' });
+    assert.equal(probeSignInfo.status, 0, `读取 notify-permission 签名信息失败: ${probeSignInfo.stderr}`);
+    const idMatch = /^Identifier=(.+)$/m.exec(probeSignInfo.stderr || '');
+    assert.equal(
+      idMatch?.[1]?.trim(),
+      APP_BUNDLE_IDENTIFIER,
+      `notify-permission 签名标识必须等于主包 CFBundleIdentifier (${APP_BUNDLE_IDENTIFIER})，实际为 ${idMatch?.[1]?.trim() || '缺失'}`,
+    );
+    assert.doesNotMatch(probeSignInfo.stderr || '', /Info\.plist=not bound/, 'notify-permission 应绑定主包 Info.plist');
+    assert.equal(verifyCodesignIdentifier(probeBin, APP_BUNDLE_IDENTIFIER), APP_BUNDLE_IDENTIFIER);
     const codesignBundle = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', appBundle], { encoding: 'utf8' });
     assert.equal(codesignBundle.status, 0, `含探针的 NoMoTo.app 整包签名校验失败: ${codesignBundle.stderr}`);
+
+    // 打包后的探针在挂载的 NoMoTo.app 内执行应识别主包 CFBundleIdentifier，不返回 noBundleIdentifier
+    const runProbe = spawnSync(probeBin, [], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(runProbe.status, 0, `打包探针执行失败: ${runProbe.stderr}`);
+    const probeJson = JSON.parse(runProbe.stdout.trim());
+    assert.equal(probeJson.bundleIdentifier, APP_BUNDLE_IDENTIFIER);
+    assert.notEqual(probeJson.authorizationStatus, 'noBundleIdentifier');
+    if (probeJson.authorizationStatus === 'notDetermined') {
+      assert.equal(probeJson.permission, 'denied', 'notDetermined 不得映射为 unknown');
+    }
+
+    // 签名标识与主包不一致时，verifyCodesignIdentifier 必须拦截回归
+    const wrongSignedProbe = path.join(tmp, 'notify-permission-wrong-id');
+    cpSync(probeBin, wrongSignedProbe);
+    const resignWrong = spawnSync(
+      '/usr/bin/codesign',
+      ['--force', '--sign', '-', '--identifier', 'notify-permission-wrong', wrongSignedProbe],
+      { encoding: 'utf8' },
+    );
+    assert.equal(resignWrong.status, 0, resignWrong.stderr);
+    assert.throws(
+      () => verifyCodesignIdentifier(wrongSignedProbe, APP_BUNDLE_IDENTIFIER),
+      /签名标识与预期不一致/,
+    );
   } finally {
     const detach = spawnSync('/usr/bin/hdiutil', ['detach', mountPoint], { encoding: 'utf8' });
     if (detach.status !== 0) spawnSync('/usr/bin/hdiutil', ['detach', '-force', mountPoint], { encoding: 'utf8' });

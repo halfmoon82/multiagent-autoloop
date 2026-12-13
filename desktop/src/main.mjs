@@ -845,16 +845,22 @@ export function createDesktopNotificationCenter({
   }
 
   function applyProbeResult(raw, { recheckAfterSettings = false } = {}) {
-    if (raw && typeof raw === 'object' && 'permission' in raw) {
+    if (raw && typeof raw === 'object' && ('permission' in raw || 'authorizationStatus' in raw)) {
       if (raw.source === 'native-probe') {
-        return updatePermissionState(raw.permission, raw);
+        const fromAuth = raw.authorizationStatus ? normalizeNotificationPermission(raw.authorizationStatus) : 'unknown';
+        const resolved = fromAuth !== 'unknown' ? fromAuth : normalizeNotificationPermission(raw.permission);
+        return updatePermissionState(resolved, raw);
       }
       // 探针不可用时绝不盲目把 denied/unknown 改成 granted
       if (permissionState === 'denied' && !recheckAfterSettings) return permissionState;
       return updatePermissionState('unknown', raw);
     }
-    if (raw === 'granted' || raw === 'denied' || raw === 'unknown') {
-      return updatePermissionState(raw, { source: 'injected-probe' });
+    if (typeof raw === 'string' && raw.trim()) {
+      const trimmed = raw.trim();
+      const normalized = normalizeNotificationPermission(trimmed);
+      if (normalized !== 'unknown' || trimmed.toLowerCase() === 'unknown') {
+        return updatePermissionState(normalized, { authorizationStatus: trimmed, source: 'injected-probe' });
+      }
     }
     return permissionState;
   }
@@ -930,7 +936,10 @@ export function createDesktopNotificationCenter({
       });
       return false;
     }
-    if (!allowWhenDenied && permissionState === 'denied') {
+    // 仅在系统明确拒绝时抑制常规通知；首次未决态（notDetermined）不吞掉通知，保留首次触发授权与测试通知通道。
+    const isExplicitlyDenied = permissionState === 'denied'
+      && String(permissionDetail.authorizationStatus || '').toLowerCase() !== 'notdetermined';
+    if (!allowWhenDenied && isExplicitlyDenied) {
       deliveryLog.record({
         kind: descriptor.kind,
         key: descriptor.key,
@@ -1161,7 +1170,9 @@ export function createDesktopNotificationCenter({
     getNotificationPermissionDetail: () => ({ ...permissionDetail }),
     refreshNotificationPermission,
     setNotificationPermission(next) {
-      updatePermissionState(next, { source: 'manual' });
+      const normalized = normalizeNotificationPermission(next);
+      const rawStatus = typeof next === 'string' && next.trim() ? next.trim() : normalized;
+      updatePermissionState(normalized, { authorizationStatus: rawStatus, source: 'manual' });
     },
     isQuitting: () => isQuitting,
   };

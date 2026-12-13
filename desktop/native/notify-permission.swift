@@ -2,8 +2,21 @@ import Foundation
 import UserNotifications
 
 func emit(_ permission: String, _ raw: String, alert: String = "unknown", sound: String = "unknown") -> Never {
-    let payload = "{\"permission\":\"\(permission)\",\"authorizationStatus\":\"\(raw)\",\"alertSetting\":\"\(alert)\",\"soundSetting\":\"\(sound)\"}"
-    print(payload)
+    var obj: [String: String] = [
+        "permission": permission,
+        "authorizationStatus": raw,
+        "alertSetting": alert,
+        "soundSetting": sound,
+    ]
+    if let bundleId = Bundle.main.bundleIdentifier, !bundleId.isEmpty {
+        obj["bundleIdentifier"] = bundleId
+    }
+    if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+       let payload = String(data: data, encoding: .utf8) {
+        print(payload)
+    } else {
+        print("{\"permission\":\"\(permission)\",\"authorizationStatus\":\"\(raw)\",\"alertSetting\":\"\(alert)\",\"soundSetting\":\"\(sound)\"}")
+    }
     fflush(stdout)
     exit(0)
 }
@@ -38,7 +51,8 @@ UNUserNotificationCenter.current().getNotificationSettings { settings in
     case .denied:
         resolved = ("denied", "denied", alert, sound)
     case .notDetermined:
-        resolved = ("unknown", "notDetermined", alert, sound)
+        // 首次未决态与「探针读不到」分开：按既有未授权口径引导首次授权，不弹额外授权请求。
+        resolved = ("denied", "notDetermined", alert, sound)
     @unknown default:
         resolved = ("unknown", "unknown", alert, sound)
     }
