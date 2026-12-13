@@ -1,5 +1,5 @@
-// 控制台合批（#962 刷新兜底 + #842 复制框）设计 verifier（主）。导出：smoke（批准样例模式）、verify（实现核对模式）。
-// 口径：①右上角刷新按钮点击有「刷新中」反馈与防重复、重拉当前视图数据、失败/超时整页重新加载；②Agent 回复独立文本块显示复制框，完整复制原文，失败如实提示。
+// 控制台合批（#962 刷新兜底 + #842 复制框 + #975 App 连不上页）设计 verifier（主）。导出：smoke（批准样例模式）、verify（实现核对模式）。
+// 口径：①右上角刷新按钮点击有「刷新中」反馈与防重复、重拉当前视图数据、失败/超时整页重新加载；②Agent 回复独立文本块显示复制框，完整复制原文，失败如实提示；③App 连不上页立即重试有可见反馈且必发探测、提供切换控制台入口。
 // 实现核对为静态判定：interaction 要求在写范围内出现约定标记（any 任一命中）。
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -12,6 +12,9 @@ const MARKERS = {
   'copy-block-web': { file: 'public/views.mjs', any: ['copy-block'] },
   'copy-block-app': { file: 'mobile/app/www/pages/sessions.mjs', any: ['copy-block'] },
   'copy-full-text': { file: 'mobile/src/features/passphrase/index.mjs', any: ['copyBlock', 'codeBlock', 'splitCopyBlocks'] },
+  'app-retry-feedback': { file: 'mobile/app/www/app.mjs', any: ['正在重试'] },
+  'app-retry-always-probes': { file: 'mobile/app/www/shell.mjs', any: ['forceProbe', 'manualRetry({', 'force: true'] },
+  'app-reconnect-switch-console': { file: 'mobile/app/www/app.mjs', any: ['reconnect-switch'] },
   'copy-failure-feedback': { file: 'public/views.mjs', any: ['copy-block-failed', 'copyBlockFailed'] },
 };
 

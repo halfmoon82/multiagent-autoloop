@@ -11,8 +11,12 @@
       "sha256": "74d1993125b7ee50fe083e59ccb2e859bcfa0f93129178806ee059f9630e342e"
     },
     {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/refs/app-reconnect-escape.html",
+      "sha256": "e68ba70de5e73f4cb15a34d9037941c09716bb351035ec95a986ff47e95c77f1"
+    },
+    {
       "path": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design.verify.mjs",
-      "sha256": "a0f30280f8ca04e26c5284f770d8fab24621a53271a03415a56badea2f1b0685"
+      "sha256": "bb63ba3659c28bdaf9577086d894f3fbf1d623be5b26db5967118d84445fd1fd"
     },
     {
       "path": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design-fallback.mjs",
@@ -65,6 +69,27 @@
       ],
       "referencePaths": [
         "docs/design/2026-12-13-mac-console-batch-baseline/refs/reply-copy-block.html"
+      ]
+    },
+    {
+      "id": "app-reconnect-escape",
+      "route": "#reconnect",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "unreachable",
+        "retrying",
+        "retry-failed",
+        "console-switcher"
+      ],
+      "interactions": [
+        "app-retry-feedback",
+        "app-retry-always-probes",
+        "app-reconnect-switch-console"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-mac-console-batch-baseline/refs/app-reconnect-escape.html"
       ]
     }
   ]
