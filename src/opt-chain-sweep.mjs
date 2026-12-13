@@ -177,7 +177,7 @@ function resolveChainLockedFiles({ root, project, session, request, artifacts = 
     }
     if (!isDesignChallenge) return;
     for (const hit of text.matchAll(/file:\/\/([^\s"'<>)\]]+)/gi)) {
-      let decoded = hit[1].replace(/[?#][\s\S]*$/, '');
+      let decoded = hit[1].replace(/[?#][\s\S]*$/, '').replace(/[.,;:)\]'"`，。、；：！？]+$/, '');
       try { decoded = decodeURIComponent(decoded); } catch { /* keep raw */ }
       for (const base of [resolvedProject, realProject].filter(Boolean)) {
         const rel = path.relative(base, decoded);

@@ -383,10 +383,11 @@ export function extractDesignChallengeMaterial(session, env = {}, { maxBytes = O
   if (rawPlanMessages.length) {
     sections.push('', '## 会话成型方案正文');
     rawPlanMessages.forEach((msg, idx) => {
-      sections.push('', `### 方案消息 #${idx + 1}`, '', redactOptText(msg, maxBytes));
+      sections.push('', `### 方案消息 #${idx + 1}`, '', redactOptText(msg, msg.length));
     });
   }
-  const redacted = redactOptText(`${sections.join('\n')}\n`, maxBytes);
+  const joined = `${sections.join('\n')}\n`;
+  const redacted = redactOptText(joined, joined.length);
   const { text: content, truncated } = truncateOptUtf8(redacted, maxBytes);
   return {
     hasPlan: true,
@@ -410,7 +411,8 @@ export function normalizeDesignChallengeMaterial(material, { expectedDigest = nu
   if (expectedDigest && digest !== String(expectedDigest).trim()) {
     throw new Error('设计挑战方案正文摘要与请求 digest 不一致，拒绝发起盲审');
   }
-  const redacted = redactOptText(material.content, maxBytes);
+  const rawContent = String(material.content);
+  const redacted = redactOptText(rawContent, rawContent.length);
   const { text: content, truncated } = truncateOptUtf8(redacted, maxBytes);
   if (!content.trim()) throw new Error('设计挑战缺少成型方案正文，拒绝发起空哈希盲审');
   return {

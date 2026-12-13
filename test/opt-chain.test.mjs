@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { extractOptChainRequest, selectOptChainRoster, nextOptStage, buildOptReport, buildOptStageEvent, buildOptStagePrompt, optStageEventType, optKey, computeDesignPlanDigest, extractDesignChallengeMaterial, OPT_CHALLENGE_PROPOSAL_PATH, OPT_CHALLENGE_MATERIAL_MAX_BYTES } from '../src/opt-chain.mjs';
+import { extractOptChainRequest, selectOptChainRoster, nextOptStage, buildOptReport, buildOptStageEvent, buildOptStagePrompt, optStageEventType, optKey, computeDesignPlanDigest, extractDesignChallengeMaterial, normalizeDesignChallengeMaterial, OPT_CHALLENGE_PROPOSAL_PATH, OPT_CHALLENGE_MATERIAL_MAX_BYTES } from '../src/opt-chain.mjs';
 import { createOptChainSweeper, resolveOptStageLaunch, runOptChainStage, snapshotOptWorkspace } from '../src/opt-chain-sweep.mjs';
 import { SchedulingSessionManager, buildDesignPrompt } from '../src/scheduling-session.mjs';
 import { fakeAcp, waitFor } from './fake-acp.mjs';
@@ -419,6 +419,24 @@ test('extractDesignChallengeMaterial shares digest source with computeDesignPlan
 
   const second = extractDesignChallengeMaterial(session);
   assert.equal(second.content, material.content);
+
+  // 纯 ASCII 超 64KB 时也必须由 UTF-8 截断器标记 truncated=true 并带截断提示，不得被 redactOptText 静默切片吞掉。
+  const asciiOver = extractDesignChallengeMaterial({
+    id: 'sess-ascii-over',
+    kind: 'design',
+    messages: [{ role: 'agent', text: `# PRD: ASCII Over\n## Goal\n成功标准：bounded.\n${'a'.repeat(OPT_CHALLENGE_MATERIAL_MAX_BYTES + 2048)}` }],
+  });
+  assert.equal(asciiOver.truncated, true);
+  assert.ok(asciiOver.content.includes('已按上限截断'));
+  assert.ok(Buffer.byteLength(asciiOver.content, 'utf8') <= OPT_CHALLENGE_MATERIAL_MAX_BYTES);
+
+  const normalizedAscii = normalizeDesignChallengeMaterial({
+    digest: 'a'.repeat(24),
+    content: 'x'.repeat(OPT_CHALLENGE_MATERIAL_MAX_BYTES + 1024),
+  });
+  assert.equal(normalizedAscii.truncated, true);
+  assert.ok(normalizedAscii.content.includes('已按上限截断'));
+  assert.ok(Buffer.byteLength(normalizedAscii.content, 'utf8') <= OPT_CHALLENGE_MATERIAL_MAX_BYTES);
 });
 
 test('buildOptStagePrompt for design-challenge declares proposalPath, planDigest, snapshotCommit, frozenDocs and bounds/redacts previous evidence', () => {
