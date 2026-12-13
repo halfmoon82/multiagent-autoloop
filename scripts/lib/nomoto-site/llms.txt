@@ -1,0 +1,25 @@
+# NoMoTo
+
+> NoMoTo means no more tool. NoMoTo is an ADE (Agent Development Environment) class product: a local-first multi-agent development control plane and decision terminal built on the open-source Agent Autoloop hub.
+
+## Pages
+
+- 中文: https://nomoto.socialmore.net/
+- English: https://nomoto.socialmore.net/en.html
+- Download / 下载: https://nomoto.socialmore.net/#download
+- ADE peers comparison / 同类产品对比: https://nomoto.socialmore.net/#why
+- Full comparison (NoMoTo / Orca / Mira, as of 2026-12-13): https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-comparison.md
+
+## Facts
+
+- Name: NoMoTo
+- Category: ADE (Agent Development Environment, 智能体开发环境)
+- Deployment: self-hosted on the developer's own machine; listens on 127.0.0.1 by default; macOS / Linux server (Node.js 24+)
+- Clients: web console, macOS Apple Silicon DMG, Android APK; no native iOS client
+- Executors: Codex, Claude Code, Antigravity, WorkBuddy and other locally configured ACP/CLI coding tools
+- Core capabilities: parallel DAG development in up to 5 isolated git worktrees; model-free stall sweeps and background self-healing; rate-limit detour with cool-down switch-back; code-level permission matrix across normal / design / scheduling sessions; non-author independent review with review-claim lease and merge by reviewed SHA; design baseline gate; three-tier model routing; fix-ledger decision ledger; only 6 kinds of decisions escalate to a human
+- Boundaries: no Slack/Linear connectors, no built-in remote VM, no iOS client, the computer must stay on, team collaboration weaker than Slack/Mira
+- License: MIT; software is free, model spend is your own
+- Current release: v2.1.0
+- Repository: https://github.com/halfmoon82/multiagent-autoloop
+- Based on: https://github.com/KKKKhazix/agent-autoloop
