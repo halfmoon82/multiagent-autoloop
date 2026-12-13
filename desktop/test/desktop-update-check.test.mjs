@@ -477,3 +477,127 @@ test('桌面应用菜单、菜单栏与 Preload/Shell IPC 闭环：支持「检�
     /仅桌面壳主窗口允许调用/,
   );
 });
+
+test('桌面端自更新补强：切源/无发布不残留旧 DMG、支持 SHA256SUMS 校验文件回退、菜单入口关闭下载抽屉', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const currentVersion = JSON.parse(readFileSync(path.join(DESKTOP_ROOT, 'package.json'), 'utf8')).version;
+  const updateVersion = `${Number(currentVersion.split('.')[0]) + 1}.0.0`;
+
+  // 1) GitHub release 仅提供 SHA256SUMS（无同名 .dmg.sha256）时也能识别校验地址并完成下载校验
+  const sumsChecked = await checkDesktopUpdate({
+    current: '2.0.0',
+    source: 'github',
+    fetchImpl: async url => {
+      assert.equal(url, DESKTOP_RELEASES_API);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{
+          tag_name: 'desktop-v2.1.0',
+          html_url: 'https://github.com/halfmoon82/nomoto/releases/tag/desktop-v2.1.0',
+          body: '新增：SHA256SUMS 支持',
+          draft: false,
+          prerelease: false,
+          assets: [
+            {
+              name: 'NoMoTo-2.1.0-arm64.dmg',
+              browser_download_url: 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/NoMoTo-2.1.0-arm64.dmg',
+              size: DMG_CONTENT.length,
+            },
+            {
+              name: 'SHA256SUMS',
+              browser_download_url: 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/SHA256SUMS',
+              size: 128,
+            },
+          ],
+        }],
+      };
+    },
+  });
+  assert.equal(sumsChecked.status, 'update-available');
+  assert.equal(sumsChecked.dmg?.sha256Url, 'https://github.com/halfmoon82/nomoto/releases/download/desktop-v2.1.0/SHA256SUMS');
+
+  const verifiedSums = await downloadAndVerifyDesktopDmg({
+    dmg: sumsChecked.dmg,
+    destDir: path.join(dir, 'sums'),
+    fetchImpl: async url => {
+      if (url.endsWith('/SHA256SUMS')) {
+        return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  NoMoTo-2.1.0-arm64.dmg\n` };
+      }
+      return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT; })() };
+    },
+  });
+  assert.equal(verifiedSums.ok, true);
+  assert.equal(verifiedSums.sha256, DMG_SHA);
+
+  // 2) 先查到新版本，再切源得到无发布时，必须清空旧 dmg/tag/notes，不能继续下载旧包；从菜单触发更新应关闭下载抽屉
+  let mode = 'available';
+  let appMenuTemplate = null;
+  const electron = {
+    app: { on() {}, quit() {}, getPath: () => dir, dock: { setIcon() {} } },
+    ipcMain: { handle() {} },
+    Menu: {
+      buildFromTemplate: tpl => tpl,
+      setApplicationMenu: tpl => { appMenuTemplate = tpl; },
+    },
+    BrowserWindow: class {
+      constructor() { this.webContents = { id: 'shell', send() {}, setWindowOpenHandler() {}, on() {} }; }
+      on() {}
+      loadFile() {}
+      show() {}
+      focus() {}
+      isDestroyed() { return false; }
+      isVisible() { return true; }
+      isFocused() { return true; }
+      isMinimized() { return false; }
+      getContentBounds() { return { width: 1360, height: 860 }; }
+      contentView = { addChildView() {}, removeChildView() {} };
+    },
+    Tray: class { on() {} setTitle() {} setToolTip() {} setContextMenu() {} },
+    nativeImage: { createFromPath: () => ({ isEmpty: () => false, resize() { return this; }, setTemplateImage() {} }) },
+    shell: { showItemInFolder() {}, openExternal() {} },
+  };
+  const bindingStore = createBindingStore({
+    dir,
+    safeStorage: createFakeSafeStorage(),
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  });
+  const app = createDesktopApp({
+    bindingStore,
+    electron,
+    pollIntervalMs: 0,
+    authenticate: async () => true,
+    fetchImpl: async url => {
+      if (mode === 'available' && url === DESKTOP_OSS_CATALOG_URL) {
+        return { ok: true, status: 200, json: async () => sampleDesktopCatalog(updateVersion) };
+      }
+      if (mode === 'empty' && url === DESKTOP_RELEASES_API) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+  await app.start();
+  await app.unlock();
+
+  const first = await app.checkDesktopUpdate();
+  assert.equal(first.status, 'update-available');
+  assert.ok(first.dmg);
+
+  mode = 'empty';
+  const second = await app.checkDesktopUpdate({ source: 'github' });
+  assert.equal(second.status, 'no-release');
+  assert.equal(second.dmg, null, '切源无发布时不得残留上次检查的 dmg');
+  assert.equal(second.tag, null, '切源无发布时不得残留上次检查的 tag');
+  assert.equal(second.notes, '', '切源无发布时不得残留上次检查的 notes');
+  await assert.rejects(() => app.downloadDesktopUpdate(), /尚未发现可下载/);
+
+  // 菜单触发「检查桌面端更新…」时若下载抽屉打开应自动关闭
+  app.downloadManager.setPanelOpen(true);
+  assert.equal(app.downloadManager.isPanelOpen(), true);
+  mode = 'available';
+  const checkMenuItem = appMenuTemplate.flatMap(item => item.submenu || []).find(sub => sub.label === '检查桌面端更新…');
+  checkMenuItem.click();
+  assert.equal(app.downloadManager.isPanelOpen(), false, '从菜单进入检查桌面端更新时应关闭下载抽屉');
+});

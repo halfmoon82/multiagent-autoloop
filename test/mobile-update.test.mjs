@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { createConsoleServer } from '../src/server.mjs';
+import { OSS_CATALOG_URL, RELEASES_API } from '../src/update-check.mjs';
 import { readAppVersion, requestUpdateCheck, updateView, updateBridge, installUpdate, updateMessage, UPDATE_CHECK_PATH } from '../mobile/app/www/update.mjs';
 import { AGENTS_OPTION_TEXT, requestProjectCreate } from '../mobile/app/www/pages/sessions.mjs';
 
@@ -112,4 +118,77 @@ test('原生更新：清单声明安装权限与受限 FileProvider，插件已�
   const rootVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
   assert.match(rootVersion, /^\d+\.\d+\.\d+$/);
   assert.equal(JSON.parse(readFileSync(new URL('../mobile/app/package.json', import.meta.url), 'utf8')).version, rootVersion);
+});
+
+test('App 的 /api/mobile/update-check 语义保持不变：仍要求 current=x.y.z 且只返回 app-v* APK，与控制台路由互不干扰', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mobile-upd-keep-'));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+  const fakeHub = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ runs: [], cards: [], lines: [], spending: {}, totals: {} }));
+  });
+  await new Promise(resolve => fakeHub.listen(0, '127.0.0.1', resolve));
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const bound = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Android', platform: 'Android' });
+  const updateFetch = async url => {
+    if (url === OSS_CATALOG_URL) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          schema: 1,
+          releases: [
+            { tag: 'v9.9.0', version: '9.9.0', notes: 'console release', assets: [] },
+            {
+              tag: 'app-v1.6.0',
+              version: '1.6.0',
+              notes: 'app release',
+              assets: [{
+                name: 'nomoto-v1.6.0.apk',
+                ossUrl: 'https://nomoto.socialmore.net/releases/app-v1.6.0/nomoto-v1.6.0.apk',
+                ossSha256Url: 'https://nomoto.socialmore.net/releases/app-v1.6.0/nomoto-v1.6.0.apk.sha256',
+                githubUrl: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v1.6.0/nomoto-v1.6.0.apk',
+                githubSha256Url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v1.6.0/nomoto-v1.6.0.apk.sha256',
+              }],
+            },
+          ],
+        }),
+      };
+    }
+    if (url === RELEASES_API) return { ok: true, status: 200, json: async () => [] };
+    throw new Error(`unexpected ${url}`);
+  };
+  const server = createConsoleServer({
+    hubUrl: `http://127.0.0.1:${fakeHub.address().port}`,
+    ownerKey: 'secret',
+    host: '127.0.0.1',
+    root,
+    rulesFile,
+    deviceAuth,
+    updateFetch,
+  }, { async list() { return []; }, async listArchived() { return []; }, dispose() {} });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await new Promise(resolve => fakeHub.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const headers = { 'x-device-token': bound.deviceToken, 'x-console-request': '1', 'cf-ipcountry': 'CN' };
+  const missingCurrent = await fetch(`${baseUrl}/api/mobile/update-check`, { headers });
+  assert.equal(missingCurrent.status, 400);
+  const appRes = await fetch(`${baseUrl}/api/mobile/update-check?current=1.5.0&sources=oss,github`, { headers });
+  assert.equal(appRes.status, 200);
+  const appBody = await appRes.json();
+  assert.equal(appBody.kind, 'app');
+  assert.equal(appBody.tag, 'app-v1.6.0');
+  assert.equal(appBody.apk.name, 'nomoto-v1.6.0.apk');
+
+  const consoleRes = await fetch(`${baseUrl}/api/mobile/console-update-check`, { headers });
+  assert.equal(consoleRes.status, 200);
+  const consoleBody = await consoleRes.json();
+  assert.equal(consoleBody.kind, 'console');
+  assert.equal(consoleBody.tag, 'v9.9.0');
 });

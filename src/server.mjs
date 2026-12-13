@@ -1249,10 +1249,8 @@ async function handleApi(config, req, res, url) {
   }
   // 管理后台「检查更新」：服务端读 GitHub Releases（只读公开 API，不带令牌），按 v* tag 与根 package.json 版本比较。
   // 网络注入点 config.updateFetch 仅供测试；失败如实返回 status:'error'，不抛 5xx。
-  if (req.method === 'GET' && url.pathname === '/api/hub-update-check') {
-    return jsonResponse(res, 200, await checkHubUpdate({ root: config.root, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) }));
-  }
-  if (req.method === 'GET' && url.pathname === '/api/update-check') {
+  const respondHubUpdateCheck = async () => jsonResponse(res, 200, await checkHubUpdate({ root: config.root, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) }));
+  const respondConsoleUpdateCheck = async () => {
     const current = readConsoleVersion();
     if (!current) return jsonResponse(res, 200, { status: 'error', kind: 'console', current: null, error: 'unknown-version', message: '无法读取本地版本号，不能比较。' });
     // repoPath：本控制台所在仓库根（真实路径），前端「交给会话处理」据此预选项目；不在项目列表里就不预选。
@@ -1270,7 +1268,9 @@ async function handleApi(config, req, res, url) {
       })),
       repoPath,
     });
-  }
+  };
+  if (req.method === 'GET' && url.pathname === '/api/hub-update-check') return respondHubUpdateCheck();
+  if (req.method === 'GET' && url.pathname === '/api/update-check') return respondConsoleUpdateCheck();
   if (req.method === 'GET' && url.pathname === '/api/session-archives') {
     const payload = await config.pollProjectionCache.getOrCompute('session-archives', async ({ previous }) => {
       const raw = await config.schedulingSessions.listArchived();
@@ -1582,6 +1582,8 @@ async function handleApi(config, req, res, url) {
         ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
       }));
     }
+    if (req.method === 'GET' && url.pathname === '/api/mobile/console-update-check') return respondConsoleUpdateCheck();
+    if (req.method === 'GET' && url.pathname === '/api/mobile/hub-update-check') return respondHubUpdateCheck();
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
     if (req.method === 'POST' && /^\/api\/mobile\/cards\/[^/]+\/answer$/.test(url.pathname)) {
       const origEnd = res.end.bind(res);

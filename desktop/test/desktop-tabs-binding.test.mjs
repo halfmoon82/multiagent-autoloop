@@ -6,12 +6,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createDeviceStore } from '../../src/device-auth.mjs';
-import { createDeviceView } from '../src/device-view.mjs';
+import { HUB_RELEASES_API } from '../../src/hub-update-check.mjs';
+import { createConsoleServer } from '../../src/server.mjs';
+import { OSS_CATALOG_URL, RELEASES_API } from '../../src/update-check.mjs';
+import { handoffPrompt, hubHandoffPrompt, pickConsoleProject } from '../../public/update-check.mjs';
+import { createDeviceView, desktopDevicePath } from '../src/device-view.mjs';
 import { loadDesignManifest } from '../../src/design-baseline.mjs';
 import {
   createBindingStore,
@@ -1687,4 +1691,181 @@ test('P1-2 回归：会话通知携带真实 sessionType（normal/design），�
   assert.match(script, /nomoto:notification-click/);
   assert.match(script, /"sessionId":"sess-cold-design"/);
   assert.match(script, /"sessionType":"design"/);
+});
+
+test('Mac 软件更新映射：desktopDevicePath 把 /api/update-check 与 /api/hub-update-check 映射到独立设备只读路由，非 GET 拒绝', () => {
+  assert.equal(desktopDevicePath('GET', '/api/update-check'), '/api/mobile/console-update-check');
+  assert.equal(desktopDevicePath('GET', '/api/hub-update-check'), '/api/mobile/hub-update-check');
+  assert.equal(desktopDevicePath('POST', '/api/update-check'), null);
+  assert.equal(desktopDevicePath('POST', '/api/hub-update-check'), null);
+  assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions'), '/api/mobile/sessions');
+  assert.equal(desktopDevicePath('GET', '/api/admin/service-restart'), '/api/mobile/service-restart');
+  assert.equal(desktopDevicePath('POST', '/api/admin/service-restart'), '/api/mobile/service-restart');
+});
+
+test('Mac 客户端软件更新与「交给会话处理」端到端连通：检查控制台/Hub 更新（含 source 透传）并为两者创建普通会话', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mac-update-relay-e2e-'));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+
+  // 真实临时 Hub Git 仓库（官方 origin + 精确 release tag）
+  const hubAppDir = path.join(root, 'app');
+  mkdirSync(hubAppDir, { recursive: true });
+  const runGit = (cwd, ...args) => spawnSync('git', args, { cwd, stdio: 'ignore' });
+  runGit(hubAppDir, 'init');
+  runGit(hubAppDir, 'config', 'user.name', 'Test');
+  runGit(hubAppDir, 'config', 'user.email', 'test@example.test');
+  writeFileSync(path.join(hubAppDir, 'hub.txt'), 'v1');
+  runGit(hubAppDir, 'add', 'hub.txt');
+  runGit(hubAppDir, 'commit', '-m', 'init');
+  runGit(hubAppDir, 'tag', 'v1.2.0');
+  runGit(hubAppDir, 'remote', 'add', 'origin', 'https://github.com/KKKKhazix/agent-autoloop.git');
+
+  // 目标项目仓库（放进 projectRoots，用于验证 Mac「交给会话处理」创建会话）
+  const projectsRoot = path.join(root, 'projects');
+  const demoProject = path.join(projectsRoot, 'demo-console');
+  mkdirSync(demoProject, { recursive: true });
+  runGit(demoProject, 'init');
+  const realProjectsRoot = realpathSync(projectsRoot);
+  const realDemoProject = realpathSync(demoProject);
+
+  const fakeHub = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ runs: [], cards: [], lines: [], spending: {}, totals: {} }));
+  });
+  await new Promise(resolve => fakeHub.listen(0, '127.0.0.1', resolve));
+
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const bound = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'MacBook Pro', platform: 'macOS' });
+
+  const startedSessions = [];
+  const sessions = {
+    async list() { return []; },
+    async listArchived() { return []; },
+    async start(opts) {
+      const id = `sess-upd-${startedSessions.length + 1}`;
+      startedSessions.push({ id, ...opts });
+      return { id, status: 'running', kind: opts.kind, project: opts.project };
+    },
+    dispose() {},
+  };
+
+  const updateFetch = async url => {
+    if (url === OSS_CATALOG_URL) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          schema: 1,
+          releases: [{ tag: 'v9.9.0', version: '9.9.0', notes: '新增：Mac 连通控制台更新', assets: [] }],
+        }),
+      };
+    }
+    if (url === RELEASES_API) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{
+          tag_name: 'v9.9.0',
+          html_url: 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v9.9.0',
+          body: '新增：GitHub 源控制台更新',
+          draft: false,
+          prerelease: false,
+          assets: [],
+        }],
+      };
+    }
+    if (url === HUB_RELEASES_API) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ tag_name: 'v1.3.0', draft: false, prerelease: false, body: '新增：Hub 上游更新' }],
+      };
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+
+  const server = createConsoleServer({
+    hubUrl: `http://127.0.0.1:${fakeHub.address().port}`,
+    ownerKey: 'secret',
+    host: '127.0.0.1',
+    root,
+    rulesFile,
+    projectRoots: [realProjectsRoot],
+    deviceAuth,
+    updateFetch,
+  }, sessions);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await new Promise(resolve => fakeHub.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const view = createDeviceView({
+    consoleId: 'con_mac_upd',
+    canAccess: () => true,
+    bindingStore: {
+      getConsole: () => ({ origin }),
+      getDeviceToken: () => bound.deviceToken,
+    },
+  });
+
+  // 1) Mac 内嵌页面请求 /api/update-check（含 ?source=github）与 /api/hub-update-check
+  const consoleCheckRes = await view(new Request('nomoto://console/api/update-check'));
+  assert.equal(consoleCheckRes.status, 200);
+  const consoleInfo = await consoleCheckRes.json();
+  assert.equal(consoleInfo.status, 'update-available');
+  assert.equal(consoleInfo.tag, 'v9.9.0');
+  assert.equal(consoleInfo.source, 'oss');
+
+  const consoleGhRes = await view(new Request('nomoto://console/api/update-check?source=github'));
+  assert.equal(consoleGhRes.status, 200);
+  const consoleGhInfo = await consoleGhRes.json();
+  assert.equal(consoleGhInfo.source, 'github');
+  assert.equal(consoleGhInfo.tag, 'v9.9.0');
+
+  const hubCheckRes = await view(new Request('nomoto://console/api/hub-update-check'));
+  assert.equal(hubCheckRes.status, 200);
+  const hubInfo = await hubCheckRes.json();
+  assert.equal(hubInfo.status, 'update-available');
+  assert.equal(hubInfo.current, '1.2.0');
+  assert.equal(hubInfo.tag, 'v1.3.0');
+
+  // 写方法仍被设备视图拒绝
+  assert.equal((await view(new Request('nomoto://console/api/update-check', { method: 'POST' }))).status, 403);
+  assert.equal((await view(new Request('nomoto://console/api/hub-update-check', { method: 'POST' }))).status, 403);
+
+  // 2) Mac「交给会话处理」：控制台更新与 Hub 更新均通过既有 POST /api/scheduling-sessions -> /api/mobile/sessions 创建普通会话
+  const consolePrompt = handoffPrompt(consoleInfo);
+  assert.equal(pickConsoleProject([{ path: realDemoProject }], realDemoProject), realDemoProject);
+  const createConsoleSessRes = await view(new Request('nomoto://console/api/scheduling-sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project: realDemoProject, kind: 'normal', prompt: consolePrompt }),
+  }));
+  assert.equal(createConsoleSessRes.status, 201);
+  const consoleSess = await createConsoleSessRes.json();
+  assert.equal(consoleSess.kind, 'normal');
+
+  const hubPrompt = hubHandoffPrompt(hubInfo);
+  const createHubSessRes = await view(new Request('nomoto://console/api/scheduling-sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project: realDemoProject, kind: 'normal', prompt: hubPrompt }),
+  }));
+  assert.equal(createHubSessRes.status, 201);
+  const hubSess = await createHubSessRes.json();
+  assert.equal(hubSess.kind, 'normal');
+
+  assert.equal(startedSessions.length, 2);
+  assert.equal(startedSessions[0].kind, 'normal');
+  assert.equal(startedSessions[0].project, realDemoProject);
+  assert.match(startedSessions[0].prompt, /v9\.9\.0/);
+  assert.match(startedSessions[0].prompt, /重启前先向我确认/);
+  assert.equal(startedSessions[1].kind, 'normal');
+  assert.equal(startedSessions[1].project, realDemoProject);
+  assert.match(startedSessions[1].prompt, /Hub 中台更新/);
+  assert.match(startedSessions[1].prompt, /独立授权/);
 });

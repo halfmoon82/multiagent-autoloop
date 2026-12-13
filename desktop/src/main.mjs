@@ -1387,7 +1387,8 @@ function evaluateDesktopReleases(releases, current, preferredSource) {
     const assets = Array.isArray(best.release.assets) ? best.release.assets : [];
     const pkg = assets.find(a => isSafeDmgName(String(a?.name || '')) && isAllowedDesktopUpdateUrl(String(a?.browser_download_url || '')));
     if (pkg) {
-      const sha = assets.find(a => a?.name === `${pkg.name}.sha256` && isAllowedDesktopUpdateUrl(String(a?.browser_download_url || '')));
+      const sha = assets.find(a => a?.name === `${pkg.name}.sha256` && isAllowedDesktopUpdateUrl(String(a?.browser_download_url || '')))
+        || assets.find(a => /^SHA256SUMS(?:-|\.|$)/i.test(String(a?.name || '')) && isAllowedDesktopUpdateUrl(String(a?.browser_download_url || '')));
       const ossUrl = isAllowedDesktopUpdateUrl(pkg.ossUrl, { allowOss: true, allowGithub: false }) ? pkg.ossUrl : null;
       const ossSha256Url = isAllowedDesktopUpdateUrl(pkg.ossSha256Url || sha?.ossUrl, { allowOss: true, allowGithub: false }) ? (pkg.ossSha256Url || sha?.ossUrl) : null;
       const githubUrl = isAllowedDesktopUpdateUrl(pkg.githubUrl, { allowOss: false, allowGithub: true })
@@ -1895,6 +1896,7 @@ export function createDesktopApp({
 
   function openDesktopUpdateFromMenu() {
     revealWindow();
+    downloadManager?.setPanelOpen?.(false);
     if (!bindingStore.hasAnyBinding()) {
       void runDesktopUpdateCheck();
       return;
@@ -1915,18 +1917,42 @@ export function createDesktopApp({
   async function runDesktopUpdateCheck(options = {}) {
     if (desktopUpdate.status === 'checking' || desktopUpdate.downloading) return { ...desktopUpdate };
     const source = options?.source === 'oss' || options?.source === 'github' ? options.source : undefined;
+    const prevTag = desktopUpdate.tag;
+    const prevVerifiedDmgPath = desktopUpdate.verifiedDmgPath;
+    const prevDownloadedSource = desktopUpdate.downloadedSource;
     desktopUpdate = { ...desktopUpdate, status: 'checking', message: '' };
     pushStateToRenderer();
-    const checked = await checkDesktopUpdate({
-      current: readDesktopVersion(),
-      source,
-      fetchImpl,
-    });
+    let checked;
+    try {
+      checked = await checkDesktopUpdate({
+        current: readDesktopVersion(),
+        source,
+        fetchImpl,
+      });
+    } catch (error) {
+      checked = {
+        status: 'error',
+        kind: 'desktop',
+        current: readDesktopVersion(),
+        source: source || desktopUpdate.source || 'oss',
+        preferredSource: source || desktopUpdate.preferredSource || 'oss',
+        fallbackUsed: false,
+        error: 'network',
+        message: error?.message || '无法连接桌面更新源，请检查网络后重试。',
+      };
+    }
+    const sameTag = Boolean(checked.tag && prevTag === checked.tag);
     desktopUpdate = {
       ...desktopUpdate,
       ...checked,
+      latest: checked.latest ?? null,
+      tag: checked.tag ?? null,
+      releaseUrl: checked.releaseUrl ?? null,
+      notes: checked.notes || '',
+      dmg: checked.dmg ?? null,
       downloading: false,
-      verifiedDmgPath: desktopUpdate.tag === checked.tag ? desktopUpdate.verifiedDmgPath : null,
+      verifiedDmgPath: sameTag ? prevVerifiedDmgPath : null,
+      downloadedSource: sameTag ? prevDownloadedSource : null,
       message: checked.message || '',
     };
     pushStateToRenderer();
