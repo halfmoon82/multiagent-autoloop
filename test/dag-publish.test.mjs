@@ -42,7 +42,8 @@ async function boot({ actions = ALLOWED_ACTIONS, designBaseline = null, designIn
   const gh = { prs: new Map(), merged: [], async createPr(a) { const url = `https://gh/pr/${this.prs.size + 1}`; this.prs.set(url, { head: a.branch, sha: null }); return url; },
     async findPr(a) { return [...this.prs].find(([, p]) => p.head === a.branch)?.[0] ?? null; },
     async prHead(url) { return this.prs.get(url).sha; }, async mergePr(url) { this.merged.push(url); return {}; },
-    closed: [], async closePr(url, a) { this.closed.push([url, a.comment]); } };
+    closed: [], async closePr(url, a) { this.closed.push([url, a.comment]); },
+    states: new Map(), async prState(url) { return this.states.get(url) ?? { state: 'OPEN', mergeCommit: null }; } };
   const tests = []; const runTests = async (cwd) => { tests.push(cwd); return testRunner(cwd); };
   const publisherOptions = { store, rootRunId: root.runId, rt, gh, runTests, verifyDesign, baseRef: 'refs/heads/main', readToken };
   const pub = createPublisher(publisherOptions);
@@ -233,6 +234,21 @@ test('commitPr：同节点换分支发新 PR 时关闭旧 PR 并注明被替代�
   assert.equal(prs.find(p => p.prUrl === 'https://gh/pr/other').state, 'open');
   await t.pub.commitPr({ ...t.ctx, branch: 'feat/a-att2' });
   assert.equal(t.gh.closed.length, 1, '重复调用幂等');
+});
+
+test('commitPr：旧 PR 已被外部合并时不报错，按真实状态登记 merged（2026-12-14 audit-opt-3 回归）', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'export const a = 1;\n');
+  const first = await t.pub.commitPr(t.ctx);
+  // 旧 PR 在 DAG 之外被合并（通用 PR 巡检/调度会话手工合并）：登记仍是 open，gh pr close 会报错。
+  t.gh.states.set(first.prUrl, { state: 'MERGED', mergeCommit: 'beef' });
+  t.write('src/a.mjs', 'export const a = 2;\n');
+  const second = await t.pub.commitPr({ ...t.ctx, branch: 'feat/a-att2' });
+  assert.notEqual(second.prUrl, first.prUrl);
+  assert.equal(t.gh.closed.length, 0, '已合并的旧 PR 不再调 close');
+  const prs = t.store.getRun(t.root.runId).prs;
+  assert.equal(prs.find(p => p.prUrl === first.prUrl).state, 'merged');
+  assert.equal(prs.find(p => p.prUrl === first.prUrl).mergeCommit, 'beef');
 });
 
 test('commitPr：快照未授权 close-superseded-pr 时旧 PR 保留', async () => {

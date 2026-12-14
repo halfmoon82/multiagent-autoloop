@@ -191,6 +191,12 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
     const run = store.getRun(runId);
     for (const pr of (run.prs || []).filter(entry => entry.nodeId === nodeId && entry.prUrl !== newUrl && entry.state === 'open')) {
       if (!canClosePr(run, nodeId, pr.prUrl).ok) continue;
+      // 旧 PR 可能已被别的链路合并/关闭（通用 PR 巡检、调度会话手工合并）。对已合并的 PR 调 gh pr close 会报错，
+      // 整个 commitPr 随之抛错，节点每 tick 重试并不断生成重复 PR（2026-12-14 dagrun-mxmi2t8p audit-opt-3：
+      // #178/#181 已合并且 #178 被提前合并，#182/#183/#184 都是重试产物）。真实状态已终态时只登记、不再去关。
+      const actual = typeof gh.prState === 'function' ? await gh.prState(pr.prUrl).catch(() => null) : null;
+      if (actual?.state === 'MERGED') { store.markPrMerged(runId, pr.prUrl, { mergeCommit: actual.mergeCommit ?? undefined }); continue; }
+      if (actual?.state === 'CLOSED') { store.publishClosePr(runId, nodeId, pr.prUrl, { supersededBy: newUrl }); continue; }
       await gh.closePr(pr.prUrl, { comment: `被同节点新 attempt 的 PR ${newUrl} 替代（superseded-by），由 DAG publish 自动关闭。` });
       store.publishClosePr(runId, nodeId, pr.prUrl, { supersededBy: newUrl });
     }

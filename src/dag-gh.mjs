@@ -46,6 +46,12 @@ export function createGhAdapter({ runner = defaultRunner, cwd, gh = 'gh' } = {})
       if (base) args.push('--base', branchOf(base));
       return urlOf((await run(args)).split('\n').pop().trim());
     },
+    // 真实 PR 状态：区分「已被别处合并/关闭」与「仍开着」。旧 PR 被外部链路提前合并时，
+    // gh pr close 会报错并让整个 commitPr 抛错、节点每 tick 重试且不断生成新 PR（2026-12-14 audit-opt-3 实证）。
+    async prState(url) {
+      const pr = JSON.parse(await run(['pr', 'view', urlOf(url), '--json', 'state,mergeCommit']) || '{}');
+      return { state: text(pr.state).toUpperCase(), mergeCommit: pr.mergeCommit?.oid ?? null };
+    },
     async prHead(url) {
       return text(JSON.parse(await run(['pr', 'view', urlOf(url), '--json', 'headRefOid'])).headRefOid);
     },
