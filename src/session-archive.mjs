@@ -2,12 +2,14 @@
 // 控制台重启后会话留档可回溯、可一键继续。只接受 UUID 文件名，加载做形状校验。
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createIncrementalDirCache } from './hub-state-cache.mjs';
 import { archivedTaskTitleText, taskTitleSource } from './session-title.mjs';
 
 export const ARCHIVE_STAMP = Symbol.for('autoloop.archive.stamp');
 export const ARCHIVE_SEARCH_SUMMARY = Symbol.for('autoloop.archive.searchSummary');
+export const ARCHIVE_SUMMARY = Symbol.for('autoloop.archive.summary');
 
 export class ArchiveError extends Error {
   constructor(message, { status = 400 } = {}) { super(message); this.name = 'ArchiveError'; this.status = status; }
@@ -18,6 +20,10 @@ const ARCHIVE_VERSION = 1;
 const MAX_MESSAGE_BYTES = 4096;
 const MAX_ARCHIVE_BYTES = 1024 * 1024;
 const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const isArchiveId = value => ID_PATTERN.test(String(value || ''));
+export const archiveTranscriptCount = record => (Array.isArray(record?.messages)
+  ? record.messages.length
+  : (Number.isInteger(record?.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0));
 
 const SESSION_KINDS = ['normal', 'scheduling', 'design'];
 const iso = value => (typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : null);
@@ -83,8 +89,10 @@ export class SessionArchive {
         maxFiles: maxCachedFiles,
         parseFile: (contents, _name, stamp) => {
           const record = normalizeRecord(JSON.parse(contents));
+          const searchSummary = archiveSearchSummary(record);
           Object.defineProperty(record, ARCHIVE_STAMP, { value: stamp, enumerable: false });
-          Object.defineProperty(record, ARCHIVE_SEARCH_SUMMARY, { value: archiveSearchSummary(record), enumerable: false });
+          Object.defineProperty(record, ARCHIVE_SEARCH_SUMMARY, { value: searchSummary, enumerable: false });
+          Object.defineProperty(record, ARCHIVE_SUMMARY, { value: toArchiveSummary(record), enumerable: false });
           return record;
         },
       });
@@ -92,7 +100,7 @@ export class SessionArchive {
   }
 
   #file(id) {
-    if (!ID_PATTERN.test(String(id || ''))) throw new ArchiveError('会话存档不存在', { status: 404 });
+    if (!this.root || !ID_PATTERN.test(String(id || ''))) throw new ArchiveError('会话存档不存在', { status: 404 });
     return path.join(this.root, `${id}.json`);
   }
 
@@ -117,8 +125,9 @@ export class SessionArchive {
   }
 
   async read(id) {
+    const file = this.#file(id);
     let raw;
-    try { raw = readFileSync(this.#file(id), 'utf8'); }
+    try { raw = await readFile(file, 'utf8'); }
     catch { throw new ArchiveError('会话存档不存在', { status: 404 }); }
     let data;
     try { data = JSON.parse(raw); }
@@ -173,6 +182,15 @@ export class SessionArchive {
     return { sessions: [...sorted], errors: [...formattedErrors], revision: snap.revision };
   }
 
+  async loadSummaries() {
+    const { sessions, errors, revision } = await this.loadAllDetailed();
+    return {
+      sessions: sessions.map(record => record[ARCHIVE_SUMMARY] ?? toArchiveSummary(record)),
+      errors,
+      ...(revision !== undefined ? { revision } : {}),
+    };
+  }
+
 
   // 组装"继续调度"的首轮提示词：最近 N 轮转录 + 续跑指令。
   async buildContinuation(id) {
@@ -206,7 +224,7 @@ const validArchive = record => record && typeof record === 'object' && !Array.is
 export function mobileArchiveSummaries(records = []) {
   return (Array.isArray(records) ? records : []).filter(validArchive).map(record => {
     const project = String(record.project ?? '').trim();
-    const messages = Array.isArray(record.messages) ? record.messages : [];
+    const transcriptCount = archiveTranscriptCount(record);
     return {
       id: record.id,
       shortId: record.id.slice(0, 8),
@@ -214,7 +232,7 @@ export function mobileArchiveSummaries(records = []) {
       kindLabel: ARCHIVE_KIND_LABELS[record.kind] || ARCHIVE_KIND_LABELS.scheduling,
       project,
       projectLabel: archiveProjectLabel(project),
-      transcriptCount: messages.length,
+      transcriptCount,
       endStatus: String(record.endStatus ?? '').trim() || null,
       endStatusLabel: archiveEndStatusLabel(record.endStatus),
       closedAt: iso(record.closedAt),
@@ -253,7 +271,7 @@ export function mobileArchiveTranscript(record) {
 // 恢复上下文：通过既有 continue 端点「新建会话 + 注入最近 N 轮」，原存档记录始终保留。
 export function mobileRestoreContext(record) {
   if (!validArchive(record)) return { originalId: null, keepsOriginal: true, injectedTurns: 0, command: null };
-  const turns = Array.isArray(record.messages) ? record.messages.length : 0;
+  const turns = archiveTranscriptCount(record);
   return {
     originalId: record.id,
     continuedFrom: record.id,
@@ -270,12 +288,36 @@ export function mobileRestoreContext(record) {
 const SUMMARY_MAX = 240;
 const oneLine = value => String(value ?? '').replace(/\s+/g, ' ').trim();
 export function archiveSearchSummary(record) {
-  const messages = Array.isArray(record?.messages) ? record.messages : [];
+  const hasMessages = Array.isArray(record?.messages);
+  if (!hasMessages && record?.searchSummary && typeof record.searchSummary === 'object') {
+    const title = (oneLine(record.searchSummary.title) || oneLine(archivedTaskTitleText(record?.taskTitle)) || oneLine(taskTitleSource(record?.prompt))).slice(0, 120);
+    const summary = oneLine(record.searchSummary.summary || '').slice(0, SUMMARY_MAX);
+    return { title, summary };
+  }
+  const messages = hasMessages ? record.messages : [];
   const firstUser = messages.find(message => message?.role === 'user' && message.text);
   const lastAgent = [...messages].reverse().find(message => message?.role !== 'user' && message?.text);
-  const title = oneLine(archivedTaskTitleText(record?.taskTitle) || taskTitleSource(firstUser?.text || record?.prompt)).slice(0, 120);
+  const title = (oneLine(archivedTaskTitleText(record?.taskTitle)) || oneLine(taskTitleSource(firstUser?.text || record?.prompt))).slice(0, 120);
   const summary = oneLine(lastAgent?.text || '').slice(0, SUMMARY_MAX);
   return { title, summary };
+}
+
+export function toArchiveSummary(record) {
+  if (!record || typeof record !== 'object') return record;
+  const { messages: _messages, ...rest } = record;
+  const transcriptCount = archiveTranscriptCount(record);
+  let summaryPatch;
+  if (record.summaryError === true) {
+    summaryPatch = { summaryError: true };
+  } else {
+    try { summaryPatch = { searchSummary: record[ARCHIVE_SEARCH_SUMMARY] ?? archiveSearchSummary(record) }; }
+    catch { summaryPatch = { summaryError: true }; }
+  }
+  const summary = { ...rest, transcriptCount, ...summaryPatch };
+  if (record[ARCHIVE_STAMP]) {
+    Object.defineProperty(summary, ARCHIVE_STAMP, { value: record[ARCHIVE_STAMP], enumerable: false });
+  }
+  return summary;
 }
 
 // design:resume-platform-dropdown / design:resume-no-fallback

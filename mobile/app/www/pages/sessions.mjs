@@ -243,7 +243,14 @@ export function originalPromptText(value) {
 const SUMMARY_MAX = 240;
 // 与 src/session-archive.mjs 的 archiveSearchSummary 同口径（契约测试守门）：只取存档已有元数据，不遍历全文、不建索引。
 export function archiveSearchSummary(record) {
-  const messages = Array.isArray(record?.messages) ? record.messages : [];
+  const hasMessages = Array.isArray(record?.messages);
+  if (!hasMessages && record?.searchSummary && typeof record.searchSummary === 'object') {
+    const title = (flatText(record.searchSummary.title) || flatText(record?.taskTitle)
+      || flatText(originalPromptText(record?.prompt || ''))).slice(0, 120);
+    const summary = flatText(record.searchSummary.summary || '').slice(0, SUMMARY_MAX);
+    return { title, summary };
+  }
+  const messages = hasMessages ? record.messages : [];
   const firstUser = messages.find(message => message?.role === 'user' && message.text);
   const lastAgent = [...messages].reverse().find(message => message?.role !== 'user' && message?.text);
   const title = (flatText(record?.searchSummary?.title) || flatText(record?.taskTitle)
@@ -277,7 +284,7 @@ export function searchSessionList({ query = '', sessions = [], archives = [], ra
   for (const item of Array.isArray(archives) ? archives : []) {
     if (kind !== 'all' && item?.kind !== kind) continue;
     const raw = rawById.get(item.id) || null;
-    const summary = raw ? archiveSearchSummary(raw) : null;
+    const summary = raw && !raw.summaryError ? archiveSearchSummary(raw) : null;
     const degraded = !summary?.summary;
     const sources = sourcesOf([
       ['标题', summary?.title || item.title],
@@ -815,7 +822,9 @@ export function mount(ctx) {
     while (hooks.currentView()?.type === 'sessions') hooks.popView();
     if (name !== 'list' && typeof hooks.pushView === 'function') hooks.pushView({ type: 'sessions', view: name, ...(navId ? { id: navId } : {}) });
   };
+  let archiveOpenSeq = 0;
   const showView = (name, { navId = null } = {}) => {
+    if (name !== 'archive') archiveOpenSeq += 1;
     syncNavStack(name, navId);
     state.view = name;
     sessionPlugins?.enter(name === 'detail' ? navId : null);
@@ -2060,28 +2069,61 @@ export function mount(ctx) {
   artifactsBtn.addEventListener('click', () => { ctx.hooks?.openSessionArtifacts?.(state.session?.id); });
 
   // ---- 归档只读与恢复 ----
+  // shortcut: 移动端会话页最多缓存最近 32 条已打开归档转录, 超出按 FIFO 淘汰重取
+  const archiveTranscriptCache = new Map();
   async function openArchive(record) {
     if (!reader) return;
-    state.archiveRecord = record;
-    const detail = reader.archiveDetail(record);
-    archiveBody.replaceChildren();
-    if (detail.empty) archiveBody.appendChild(node('p', { className: 'hint', text: detail.reason || '会话存档不存在或数据缺失' }));
-    else {
-      archiveBody.appendChild(node('h2', { text: detail.projectLabel || '已归档会话' }));
-      archiveBody.appendChild(node('p', { className: 'sessions-meta', text: `${detail.endStatusLabel || '未知'} · ${detail.transcriptCount} 条转录 · 只读` }));
-      const box = node('div', { className: 'sessions-archive-transcript' });
-      for (const message of detail.messages.items || []) {
-        box.appendChild(node('p', { className: 'sessions-archive-line', text: `${message.role}：${message.text}` }));
+    const seq = ++archiveOpenSeq;
+    const id = record?.id;
+    let resolved = record;
+    let loadError = '';
+    let notFound = false;
+    if (id && !Array.isArray(record?.messages) && typeof reader.readArchive === 'function') {
+      const cached = archiveTranscriptCache.get(id);
+      const stamp = record?.updatedAt || record?.closedAt || '';
+      if (cached && (!stamp || !cached.stamp || cached.stamp === stamp)) {
+        resolved = { ...record, ...cached.session };
+      } else {
+        const loaded = await reader.readArchive(id);
+        if (seq !== archiveOpenSeq) return;
+        if (loaded?.session) {
+          archiveTranscriptCache.delete(id);
+          archiveTranscriptCache.set(id, { session: loaded.session, stamp: stamp || loaded.session.updatedAt || loaded.session.closedAt || '' });
+          while (archiveTranscriptCache.size > 32) archiveTranscriptCache.delete(archiveTranscriptCache.keys().next().value);
+          resolved = { ...record, ...loaded.session };
+        } else {
+          loadError = loaded?.error || '转录读取失败，请返回重试';
+          notFound = Boolean(loaded?.notFound);
+        }
       }
-      archiveBody.appendChild(box);
+    }
+    state.archiveRecord = notFound ? null : resolved;
+    const detail = reader.archiveDetail(notFound ? null : resolved);
+    archiveBody.replaceChildren();
+    if (detail.empty) archiveBody.appendChild(node('p', { className: 'hint', text: loadError || detail.reason || '会话存档不存在或数据缺失' }));
+    else {
+      const count = Array.isArray(resolved?.messages)
+        ? detail.transcriptCount
+        : (Number.isInteger(resolved?.transcriptCount) && resolved.transcriptCount >= 0 ? resolved.transcriptCount : detail.transcriptCount);
+      archiveBody.appendChild(node('h2', { text: detail.projectLabel || '已归档会话' }));
+      archiveBody.appendChild(node('p', { className: 'sessions-meta', text: `${detail.endStatusLabel || '未知'} · ${count} 条转录 · 只读` }));
+      if (loadError) {
+        archiveBody.appendChild(node('p', { className: 'status error', text: loadError }));
+      } else {
+        const box = node('div', { className: 'sessions-archive-transcript' });
+        for (const message of detail.messages.items || []) {
+          box.appendChild(node('p', { className: 'sessions-archive-line', text: `${message.role}：${message.text}` }));
+        }
+        archiveBody.appendChild(box);
+      }
     }
     archiveRestore.hidden = Boolean(detail.empty);
     archiveResume.hidden = Boolean(detail.empty);
-    archiveArtifacts.hidden = Boolean(detail.empty) || !record?.id;
-    renderResumePlatform(record);
-    showView('archive', { navId: record.id });
+    archiveArtifacts.hidden = Boolean(detail.empty) || !resolved?.id;
+    renderResumePlatform(resolved);
+    showView('archive', { navId: record?.id });
     // 平台清单每次进入存档页刷新一次；读取失败保留「默认」，不阻断继续调度。
-    if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; if (state.archiveRecord === record) renderResumePlatform(record); }).catch(() => {});
+    if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; if (state.archiveRecord === resolved) renderResumePlatform(resolved); }).catch(() => {});
   }
   let archivePlatformSignature = '';
   function renderResumePlatform(record) {

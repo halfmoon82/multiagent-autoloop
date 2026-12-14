@@ -95,12 +95,147 @@ test('无结果：total 为 0，覆盖范围文案如实', () => {
 });
 
 test('归档摘要口径与服务端 archiveSearchSummary 一致', async () => {
-  const { archiveSearchSummary: server } = await import('../src/session-archive.mjs');
+  const { archiveSearchSummary: server, toArchiveSummary } = await import('../src/session-archive.mjs');
+  const slimFromFirst = toArchiveSummary(rawArchives[0]);
+  assert.equal(slimFromFirst.messages, undefined);
+  assert.equal(slimFromFirst.transcriptCount, 2);
   const samples = [
-    rawArchives[0], rawArchives[1], null, {}, { prompt: 'p  a\nb' },
+    rawArchives[0], rawArchives[1], slimFromFirst, null, {}, { prompt: 'p  a\nb' },
+    { taskTitle: '回退语义标题', prompt: '首轮原文', searchSummary: { title: '   ', summary: '摘要正文' } },
     { messages: [{ role: 'user', text: 'u1' }, { role: 'agent', text: 'a1' }, { role: 'agent', text: `x${'y'.repeat(400)}` }] },
   ];
   for (const sample of samples) assert.deepEqual(archiveSearchSummary(sample), server(sample));
+});
+
+test('audit-opt-5: 移动端读取器列表阶段只取精简摘要并保留 transcriptCount，点击时按需拉取单条转录且异常安全回退', async () => {
+  const { createSessionsReader } = await import('../mobile/src/features/sessions/browser.mjs');
+  const slimArchive = {
+    id: ID(1),
+    kind: 'design',
+    project: '/p/auto调度',
+    prompt: 'fix11 移除确认执行范围入口',
+    taskTitle: '清理确认入口',
+    transcriptCount: 18,
+    endStatus: 'closed',
+    closedAt: '2026-12-13T01:00:00Z',
+    searchSummary: { title: '清理确认入口', summary: '主人决定移除该入口，防止范围回退与误授权' },
+  };
+  const errArchive = {
+    id: ID(2),
+    kind: 'scheduling',
+    project: '/p/auto调度',
+    prompt: 'fix9 落盘去掉确认按钮',
+    transcriptCount: 3,
+    endStatus: 'closed',
+    summaryError: true,
+  };
+  const calls = [];
+  let failDetail = false;
+  const reader = createSessionsReader({
+    origin: 'https://console.example',
+    getToken: async () => 'device-secret',
+    fetchImpl: async (url, init) => {
+      const pathname = new URL(url).pathname;
+      calls.push([pathname, init?.headers?.['x-device-token'], init?.headers?.['x-archive-summary'] || null]);
+      if (pathname === '/api/mobile/api/sessions') return { ok: true, status: 200, json: async () => ({ sessions: active }) };
+      if (pathname === '/api/mobile/api/session-archives') return { ok: true, status: 200, json: async () => ({ sessions: [slimArchive, errArchive] }) };
+      if (pathname === `/api/mobile/api/session-archives/${ID(1)}`) {
+        if (failDetail) return { ok: false, status: 502, json: async () => ({ error: '隧道暂时中断' }) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ session: { ...slimArchive, messages: rawArchives[0].messages } }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: '会话存档不存在' }) };
+    },
+  });
+
+  const loaded = await reader.load();
+  assert.deepEqual(
+    calls,
+    [
+      ['/api/mobile/api/sessions', 'device-secret', null],
+      ['/api/mobile/api/session-archives', 'device-secret', '1'],
+    ],
+    '列表加载仅在归档列表请求头显式声明 x-archive-summary: 1，不改固定路径且不预取单条转录',
+  );
+  assert.equal(loaded.snapshot.archives[0].transcriptCount, 18, '无 messages 时从精简摘要保留真实 transcriptCount');
+  const hit = searchSessionList({
+    query: '防止范围回退',
+    sessions: loaded.list.sessions.items,
+    archives: loaded.list.archived.items,
+    rawArchives: loaded.rawArchives,
+  });
+  assert.equal(hit.archived.length, 1);
+  assert.deepEqual(hit.archived[0].sources, ['归档摘要']);
+  assert.equal(hit.archived[0].degraded, false);
+
+  const summaryErrHit = searchSessionList({
+    query: 'fix9',
+    sessions: loaded.list.sessions.items,
+    archives: loaded.list.archived.items,
+    rawArchives: loaded.rawArchives,
+  });
+  assert.equal(summaryErrHit.archived[0].degraded, true, 'summaryError 条目安全降级为标题/提示词匹配');
+
+  // 非 UUID 本地直接拦截，不发越界请求
+  const beforeInvalid = calls.length;
+  const invalidRes = await reader.readArchive('../rules.json');
+  assert.equal(invalidRes.session, null);
+  assert.equal(invalidRes.notFound, true);
+  assert.equal(calls.length, beforeInvalid);
+
+  // 正常按需读取单条转录（携带 x-device-token）
+  const detailOk = await reader.readArchive(ID(1));
+  assert.equal(detailOk.error, null);
+  assert.equal(detailOk.session.messages.length, 2);
+  assert.deepEqual(calls.at(-1), [`/api/mobile/api/session-archives/${ID(1)}`, 'device-secret', null]);
+
+  // 异常回退：网络/服务端错误不抛未捕获异常，返回可读错误信息
+  failDetail = true;
+  const detailErr = await reader.readArchive(ID(1));
+  assert.equal(detailErr.session, null);
+  assert.equal(detailErr.notFound, false);
+  assert.match(detailErr.error, /隧道暂时中断/);
+
+  // 真实控制台服务端联调：新版 reader 经 x-archive-summary: 1 拿到无 messages 摘要，旧 APK 不带该头仍拿到完整 messages
+  const { SessionArchive } = await import('../src/session-archive.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'mobile-archive-optin-'));
+  try {
+    const archive = new SessionArchive(root);
+    await archive.save({
+      id: ID(1), kind: 'design', project: '/p/auto调度', prompt: '首轮提示', taskTitle: '清理确认入口',
+      messages: [{ role: 'user', text: '首轮提示' }, { role: 'agent', text: '主人决定移除该入口' }],
+      endStatus: 'closed', closedAt: '2026-12-13T01:00:00Z',
+    });
+    const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+    const bound = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Phone', platform: 'Android' });
+    const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:9', ownerKey: 'k', host: '127.0.0.1', root, deviceAuth, projectRoots: [root] });
+    const url = await listen(server);
+    try {
+      const liveReader = createSessionsReader({
+        origin: url,
+        getToken: async () => bound.deviceToken,
+        fetchImpl: (target, init = {}) => fetch(target, { ...init, headers: { ...(init.headers || {}), 'x-forwarded-proto': 'https' } }),
+      });
+      const liveLoaded = await liveReader.load();
+      assert.equal(liveLoaded.rawArchives[0].messages, undefined, '新版 App 读取器收到精简摘要');
+      assert.equal(liveLoaded.snapshot.archives[0].transcriptCount, 2);
+      const liveDetail = await liveReader.readArchive(ID(1));
+      assert.equal(liveDetail.session.messages.length, 2, '按需拉取单条拿到完整转录');
+
+      const legacyApkRes = await fetch(`${url}/api/mobile/api/session-archives`, {
+        headers: { 'x-device-token': bound.deviceToken, 'x-forwarded-proto': 'https' },
+      });
+      const legacyApkJson = await legacyApkRes.json();
+      assert.equal(legacyApkJson.sessions[0].messages.length, 2, '未更新旧 APK 仍收到完整转录，不显示 0 条或空白');
+    } finally {
+      await close(server);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('App 归档列表显示语义标题，搜索该标题和首轮原文都能命中', async () => {
@@ -138,7 +273,7 @@ test('源码安全口径与设计合同标记', () => {
 // ---------------------------------------------------------------------------
 // 真浏览器链路
 // ---------------------------------------------------------------------------
-async function open(t, { sessions, archivesPayload }) {
+async function open(t, { sessions, archivesPayload, transcriptsById = null }) {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-session-search-ui-'));
   const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards: [], lines: [], spending: {} } : { ok: true }));
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
@@ -148,6 +283,7 @@ async function open(t, { sessions, archivesPayload }) {
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
   const page = await (await browser.newContext({ viewport: { width: 402, height: 874 }, hasTouch: true })).newPage();
   const pageErrors = [];
+  const detailRequests = [];
   page.on('pageerror', error => pageErrors.push(error.message));
   await page.addInitScript(() => {
     let stored = null;
@@ -156,6 +292,16 @@ async function open(t, { sessions, archivesPayload }) {
   });
   await page.route('**/api/mobile/api/sessions', route => route.fulfill({ json: { sessions } }));
   await page.route('**/api/mobile/api/session-archives', route => route.fulfill({ json: { sessions: archivesPayload } }));
+  if (transcriptsById) {
+    await page.route('**/api/mobile/api/session-archives/*', route => {
+      const id = decodeURIComponent(new URL(route.request().url()).pathname.split('/').pop());
+      detailRequests.push(id);
+      const hit = transcriptsById[id];
+      if (hit?.status) return route.fulfill({ status: hit.status, json: hit.body || { error: '读取失败' } });
+      if (!hit) return route.fulfill({ status: 404, json: { error: '会话存档不存在' } });
+      return route.fulfill({ json: { session: hit } });
+    });
+  }
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
   await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
@@ -165,7 +311,7 @@ async function open(t, { sessions, archivesPayload }) {
   await page.locator('#app-main').waitFor({ state: 'visible' });
   await page.locator('[data-tab="sessions"]').click();
   await page.locator('[data-session-id].sessions-item').first().waitFor({ state: 'visible' });
-  return { page, pageErrors };
+  return { page, pageErrors, detailRequests };
 }
 
 const type = (page, text) => page.evaluate(value => {
@@ -281,5 +427,57 @@ test('浏览器：已归档会话只读页提供「产物」入口，点开以�
   assert.equal(calls.found, true, '归档只读页必须有「产物」入口');
   assert.match(calls.text, /产物/);
   assert.deepEqual(calls.seen, [ID(3)], '以归档会话 ID 打开产物浏览器');
+  assert.deepEqual(pageErrors, []);
+});
+
+test('浏览器（audit-opt-5）：列表仅收精简摘要（无 messages），搜索正常命中，点开归档才按需拉取转录；拉取失败安全提示', { skip: browserSkip }, async t => {
+  const sessions = [{ id: 'sess-a', kind: 'scheduling', status: 'idle', project: '/work/auto调度', prompt: '进行中任务', messages: [], updatedAt: '2026-12-13T02:00:00Z' }];
+  const full1 = {
+    id: ID(1), kind: 'design', project: '/work/auto调度', prompt: 'fix11 移除入口', taskTitle: '拆分归档摘要',
+    endStatus: 'closed', closedAt: '2026-12-13T01:00:00Z',
+    messages: [{ role: 'user', text: 'fix11 移除入口' }, { role: 'agent', text: '按需拉取完整转录正文成功' }],
+  };
+  const archivesPayload = [
+    {
+      id: ID(1), kind: 'design', project: '/work/auto调度', prompt: 'fix11 移除入口', taskTitle: '拆分归档摘要',
+      transcriptCount: 2, endStatus: 'closed', closedAt: '2026-12-13T01:00:00Z',
+      searchSummary: { title: '拆分归档摘要', summary: '按需拉取完整转录正文成功' },
+    },
+    {
+      id: ID(2), kind: 'scheduling', project: '/work/auto调度', prompt: '损坏或断网归档',
+      transcriptCount: 5, endStatus: 'closed', closedAt: '2026-12-12T01:00:00Z',
+      searchSummary: { title: '损坏或断网归档', summary: '用于测试转录读取失败回退' },
+    },
+  ];
+  const { page, pageErrors, detailRequests } = await open(t, {
+    sessions,
+    archivesPayload,
+    transcriptsById: {
+      [ID(1)]: full1,
+      [ID(2)]: { status: 502, body: { error: '转录服务暂时不可用' } },
+    },
+  });
+  assert.deepEqual(detailRequests, [], '首屏与列表加载不请求单条转录');
+
+  await type(page, '按需拉取');
+  await page.waitForSelector('[data-hit-kind="archived"]');
+  assert.deepEqual(detailRequests, [], '关键词搜索只消费摘要，不请求单条转录');
+
+  await page.evaluate(() => document.querySelector('[data-hit-kind="archived"]').click());
+  await page.waitForFunction(() => !document.querySelector('[data-view="archive"]').hidden);
+  assert.deepEqual(detailRequests, [ID(1)], '点击归档后才按需请求该条转录');
+  const okText = await page.evaluate(() => document.querySelector('.sessions-archive-body').textContent);
+  assert.match(okText, /2 条转录/);
+  assert.match(okText, /按需拉取完整转录正文成功/);
+
+  await page.evaluate(() => document.querySelector('[data-view="archive"] .sessions-back').click());
+  await type(page, '用于测试转录读取失败回退');
+  await page.waitForSelector('[data-hit-kind="archived"]');
+  await page.evaluate(() => document.querySelector('[data-hit-kind="archived"]').click());
+  await page.waitForFunction(() => !document.querySelector('[data-view="archive"]').hidden);
+  const errText = await page.evaluate(() => document.querySelector('.sessions-archive-body').textContent);
+  assert.match(errText, /5 条转录/);
+  assert.match(errText, /转录服务暂时不可用/);
+  assert.doesNotMatch(errText, /暂无转录记录/, '读取失败不得伪装成空转录');
   assert.deepEqual(pageErrors, []);
 });

@@ -900,6 +900,10 @@ export function renderCards(snapshot, rules = [], sessions = [], sourceAudits = 
 }
 
 // 已归档与历史（默认折叠区）：紧凑条目，提供只读查看与恢复入口。
+const archiveTranscriptCount = record => (Array.isArray(record?.messages)
+  ? record.messages.length
+  : (Number.isInteger(record?.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0));
+
 export function renderArchivedEntries(archived = [], discoveredProjects = []) {
   if (!archived.length) return [el('div', 'empty', '还没有已存档的会话。')];
   const known = new Set(discoveredProjects.map(project => projectName(project.path)));
@@ -907,8 +911,9 @@ export function renderArchivedEntries(archived = [], discoveredProjects = []) {
     const entry = el('div', 'archived-entry');
     entry.dataset.archive = record.id;
     const [label, kind] = ARCHIVE_STATUS[record.endStatus] || ['已存档', ''];
+    const count = archiveTranscriptCount(record);
     const title = el('span', 'archived-entry-title');
-    title.append(el('strong', '', `${record.agent || 'Codex ACP'} · ${record.id.slice(0, 8)}`), document.createTextNode(` · ${projectName(record.project)} · ${record.messages.length} 条转录`));
+    title.append(el('strong', '', `${record.agent || 'Codex ACP'} · ${record.id.slice(0, 8)}`), document.createTextNode(` · ${projectName(record.project)} · ${count} 条转录`));
     const actions = el('span', 'archived-entry-actions');
     const view = el('button', '', '查看'); view.type = 'button'; view.dataset.action = 'view-archive'; view.dataset.id = record.id; view.title = '在右侧工作区只读查看转录';
     const restore = el('button', '', '恢复'); restore.type = 'button'; restore.dataset.action = 'continue-session'; restore.dataset.id = record.id;
@@ -934,11 +939,14 @@ export function renderArchivedSessions(archived = [], discoveredProjects = [], p
   return archived.map(record => {
     const card = el('article', 'run-card archived');
     card.dataset.archive = record.id; card.dataset.ws = `a:${record.id}`; // 供后台刷新时恢复转录滚动位置
+    const hasMessages = Array.isArray(record.messages);
+    const messages = hasMessages ? record.messages : [];
+    const count = archiveTranscriptCount(record);
     const top = el('div', 'run-top');
     const title = el('div');
     title.append(
       el('div', 'run-name', `${record.agent || 'Codex ACP'} · ${record.id.slice(0, 8)}`),
-      el('div', 'row-meta', `${formatTime(record.createdAt)} 开始 · 最后更新 ${formatTime(record.updatedAt)} · 转录 ${record.messages.length} 条${record.truncated ? '（早期已截断）' : ''}`),
+      el('div', 'row-meta', `${formatTime(record.createdAt)} 开始 · 最后更新 ${formatTime(record.updatedAt)} · 转录 ${count} 条${record.truncated ? '（早期已截断）' : ''}`),
     );
     const [label, kind] = ARCHIVE_STATUS[record.endStatus] || ['已存档', ''];
     top.append(title, badge(label, kind));
@@ -947,9 +955,15 @@ export function renderArchivedSessions(archived = [], discoveredProjects = [], p
     if (record.continuedFrom) meta.append(el('span', 'chip', `继续自 ${record.continuedFrom.slice(0, 8)}`));
     card.append(top, meta);
     const log = el('div', 'chat-log');
-    for (const message of record.messages.slice(-6)) log.append(chatBubble(message, record));
-    if (record.messages.length > 6) log.prepend(el('div', 'row-meta', `… 更早 ${record.messages.length - 6} 条（继续时会注入最近 10 轮）`));
-    if (!record.messages.length) log.append(el('div', 'empty', '没有对话记录。'));
+    if (record.transcriptError) {
+      log.append(el('div', 'empty', `转录加载失败：${record.transcriptError}`));
+    } else if (!hasMessages) {
+      log.append(el('div', 'empty', count > 0 ? '正在加载对话转录…' : '没有对话记录。'));
+    } else {
+      for (const message of messages.slice(-6)) log.append(chatBubble(message, record));
+      if (messages.length > 6) log.prepend(el('div', 'row-meta', `… 更早 ${messages.length - 6} 条（继续时会注入最近 10 轮）`));
+      if (!messages.length) log.append(el('div', 'empty', '没有对话记录。'));
+    }
     card.append(log);
     // 已关闭会话仍可查看其显式登记产物（DAG 终态报告/交付物）：复用活跃会话的产物面板与 artifact-list 动作。
     if (artifactsPanel && artifactsPanel.sessionId === record.id) card.append(renderArtifactPanel(record.id, artifactsPanel));

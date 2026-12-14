@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
@@ -444,4 +444,233 @@ test('approve-plan API releases a design session for plan persistence', async ()
     const missingMarker = await fetch(`${url}/api/scheduling-sessions/design-1/approve-plan`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     assert.equal(missingMarker.status, 403);
   } finally { await close(server); }
+});
+
+test('audit-opt-5: /api/session-archives returns slim summaries (>=85% smaller) and loads single transcript on demand with device auth, UUID check and archive scope', async () => {
+  const { createHook } = await import('node:async_hooks');
+  const { SessionArchive, CONTINUATION_TURNS, mobileRestoreContext } = await import('../src/session-archive.mjs');
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { createDeviceView, DEVICE_VIEW } = await import('../desktop/src/device-view.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'archive-split-'));
+  const repo = path.join(root, 'demo-repo');
+  mkdirSync(path.join(repo, '.git'), { recursive: true });
+  writeFileSync(path.join(repo, 'AGENTS.md'), '# demo');
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [], elsewhere: [] }));
+
+  const archive = new SessionArchive(root);
+  const archivedIds = [];
+  for (let i = 0; i < 12; i += 1) {
+    const id = `${String(i + 1).padStart(8, '0')}-1111-4111-8111-000000000000`;
+    archivedIds.push(id);
+    await archive.save({
+      id,
+      kind: i % 2 === 0 ? 'design' : 'scheduling',
+      project: repo,
+      prompt: `第 ${i + 1} 个归档任务首轮说明`,
+      taskTitle: `归档标题 ${i + 1}`,
+      taskTitleLocked: true,
+      messages: Array.from({ length: 30 }, (_, turn) => ({
+        role: turn % 2 === 0 ? 'user' : 'agent',
+        text: `第 ${i + 1} 会话第 ${turn + 1} 轮详细输出 `.padEnd(600, '甲'),
+        at: '2026-12-13T01:00:00.000Z',
+      })),
+      createdAt: '2026-12-13T00:00:00.000Z',
+      updatedAt: `2026-12-13T02:${String(i).padStart(2, '0')}:00.000Z`,
+      closedAt: '2026-12-13T03:00:00.000Z',
+      endStatus: 'closed',
+    });
+  }
+
+  const hubClient = {
+    async postEvent() { return { event: 9100, duplicate: false, routed: true, paused: false }; },
+    async readEvent(hubConfig, eventId) { return { event: eventId, runs: [{ run: 9200, rule: '调度', state: 'claimed', summary: '' }] }; },
+    async cancelRun() { return { ok: true }; },
+  };
+  const manager = new SchedulingSessionManager({
+    cwd: '/x',
+    adapterPath: '/a.js',
+    spawnFn: () => { throw new Error('no spawn'); },
+    archiveRoot: root,
+    hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: { hubUrl: 'http://127.0.0.1:9', ownerKey: 'o', sourceKey: 's' }, hubClient }),
+  });
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const bound = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Phone', platform: 'Android' });
+  const server = createConsoleServer({ ...config, root, rulesFile, projectRoots: [root], deviceAuth }, manager);
+  const url = await listen(server);
+  try {
+    // 创建一个仍在内存活跃的会话（会写穿 console-sessions/<activeId>.json，但不属于已归档范围）
+    const createdRes = await fetch(`${url}/api/scheduling-sessions`, {
+      method: 'POST',
+      headers: writeHeaders,
+      body: JSON.stringify({ kind: 'scheduling', project: repo, prompt: '在途活跃会话' }),
+    });
+    assert.equal(createdRes.status, 201);
+    const activeSession = await createdRes.json();
+    assert.ok(existsSync(path.join(root, 'console-sessions', `${activeSession.id}.json`)), 'active session writes through to disk');
+
+    // 旧客户端兼容（已安装旧 Mac 桌面端与旧 APK 不传 summary=1 / x-archive-summary）：默认仍返回完整 messages
+    const legacyWebRes = await fetch(`${url}/api/session-archives`);
+    assert.equal(legacyWebRes.status, 200);
+    const fullRaw = Buffer.from(await legacyWebRes.arrayBuffer());
+    const legacyWebJson = JSON.parse(fullRaw.toString('utf8'));
+    assert.equal(legacyWebJson.sessions.length, 12);
+    for (const item of legacyWebJson.sessions) {
+      assert.equal(Array.isArray(item.messages), true, 'legacy default archive list must keep messages array');
+      assert.equal(item.messages.length, 30);
+    }
+
+    const slimRes = await fetch(`${url}/api/session-archives?summary=1`);
+    assert.equal(slimRes.status, 200);
+    assert.notEqual(slimRes.headers.get('etag'), legacyWebRes.headers.get('etag'), 'slim and full archive lists must not share ETag');
+    const slimRaw = Buffer.from(await slimRes.arrayBuffer());
+    const slimJson = JSON.parse(slimRaw.toString('utf8'));
+    assert.equal(slimJson.sessions.length, 12);
+    assert.equal(slimJson.sessions.some(item => item.id === activeSession.id), false, 'active session excluded from archive list');
+    for (const item of slimJson.sessions) {
+      assert.equal(item.messages, undefined, 'opt-in summary list must omit full messages');
+      assert.equal(item.transcriptCount, 30);
+      assert.ok(item.searchSummary?.title && item.searchSummary?.summary, 'summary list keeps searchSummary');
+      assert.equal(mobileRestoreContext(item).injectedTurns, CONTINUATION_TURNS, 'slim summary preserves restore injectedTurns');
+    }
+
+    const reduction = 1 - slimRaw.byteLength / fullRaw.byteLength;
+    assert.ok(reduction >= 0.85, `expected >=85% payload reduction, got ${(reduction * 100).toFixed(1)}% (${fullRaw.byteLength} -> ${slimRaw.byteLength})`);
+
+    // 移动端与 Mac 桌面端：旧客户端不带标记保底拿到完整 messages；新版显式带 x-archive-summary: 1 或 ?summary=1 拿到精简摘要
+    const mobileHeaders = { 'x-device-token': bound.deviceToken, 'x-forwarded-proto': 'https' };
+    const legacyMobileRes = await fetch(`${url}/api/mobile/api/session-archives`, { headers: mobileHeaders });
+    assert.equal(legacyMobileRes.status, 200);
+    const legacyMobileList = await legacyMobileRes.json();
+    assert.equal(legacyMobileList.sessions.length, 12);
+    assert.equal(legacyMobileList.sessions[0].messages?.length, 30, 'older APK without opt-in header keeps full messages');
+
+    const mobileSlimHeaderRes = await fetch(`${url}/api/mobile/api/session-archives`, {
+      headers: { ...mobileHeaders, 'x-archive-summary': '1' },
+    });
+    assert.equal(mobileSlimHeaderRes.status, 200);
+    const mobileList = await mobileSlimHeaderRes.json();
+    assert.equal(mobileList.sessions.length, 12);
+    assert.equal(mobileList.sessions[0].messages, undefined);
+    assert.equal(mobileList.sessions[0].transcriptCount, 30);
+
+    const mobileSlimQueryRes = await fetch(`${url}/api/mobile/api/session-archives?summary=1`, { headers: mobileHeaders });
+    assert.equal(mobileSlimQueryRes.status, 200);
+    assert.equal((await mobileSlimQueryRes.json()).sessions[0].messages, undefined);
+
+    // 按需读取单条完整转录：异步读盘不阻塞事件循环，网页 REST、网页查询参数、Mac Desktop 桥接、移动端 REST 全部可达且带 ETag
+    const targetId = archivedIds[0];
+    let asyncReads = 0;
+    const hook = createHook({ init(_id, type) { if (type === 'FSREQPROMISE') asyncReads += 1; } }).enable();
+    let webDetailRes;
+    try { webDetailRes = await fetch(`${url}/api/session-archives/${targetId}`); }
+    finally { hook.disable(); }
+    assert.ok(asyncReads > 0, 'on-demand archive transcript read must use async fs');
+    assert.equal(webDetailRes.status, 200);
+    const detailEtag = webDetailRes.headers.get('etag');
+    assert.ok(detailEtag);
+    const webDetail = await webDetailRes.json();
+    assert.equal(webDetail.session.id, targetId);
+    assert.equal(webDetail.session.messages.length, 30);
+    assert.equal(webDetail.session.transcriptCount, 30);
+
+    const webDetail304 = await fetch(`${url}/api/session-archives/${targetId}`, { headers: { 'if-none-match': detailEtag } });
+    assert.equal(webDetail304.status, 304);
+
+    const queryDetailRes = await fetch(`${url}/api/session-archives?id=${encodeURIComponent(targetId)}`);
+    assert.equal(queryDetailRes.status, 200);
+    assert.equal((await queryDetailRes.json()).session.messages.length, 30);
+
+    // Mac Desktop device-view 兼容：/api/session-archives?id=<uuid> 经 /api/mobile/api/session-archives?id=<uuid> 透传
+    const desktopHandler = createDeviceView({
+      bindingStore: {
+        getConsole: () => ({ id: 'c1', origin: url }),
+        getDeviceToken: () => bound.deviceToken,
+      },
+      consoleId: 'c1',
+      canAccess: () => true,
+      fetchImpl: (target, init = {}) => fetch(target, { ...init, headers: { ...(init.headers || {}), 'x-forwarded-proto': 'https' } }),
+    });
+    const legacyDesktopListRes = await desktopHandler(new Request(`${DEVICE_VIEW}api/session-archives`));
+    assert.equal(legacyDesktopListRes.status, 200);
+    assert.equal((await legacyDesktopListRes.json()).sessions[0].messages?.length, 30, 'older bundled Mac desktop app without ?summary=1 keeps messages');
+
+    const slimDesktopListRes = await desktopHandler(new Request(`${DEVICE_VIEW}api/session-archives?summary=1`));
+    assert.equal(slimDesktopListRes.status, 200);
+    const slimDesktopItem = (await slimDesktopListRes.json()).sessions[0];
+    assert.equal(slimDesktopItem.messages, undefined, 'new Mac desktop app with ?summary=1 receives slim summaries');
+    assert.equal(slimDesktopItem.transcriptCount, 30);
+
+    const desktopDetailRes = await desktopHandler(new Request(`${DEVICE_VIEW}api/session-archives?id=${encodeURIComponent(targetId)}`));
+    assert.equal(desktopDetailRes.status, 200);
+    assert.equal((await desktopDetailRes.json()).session.messages.length, 30);
+
+    const mobileDetailRes = await fetch(`${url}/api/mobile/api/session-archives/${targetId}`, { headers: mobileHeaders });
+    assert.equal(mobileDetailRes.status, 200);
+    assert.equal((await mobileDetailRes.json()).session.messages.length, 30);
+
+    // 设备鉴权：未带或伪造设备令牌一律 401
+    const unauthDetail = await fetch(`${url}/api/mobile/api/session-archives/${targetId}`, { headers: { 'x-forwarded-proto': 'https' } });
+    assert.equal(unauthDetail.status, 401);
+    const badTokenDetail = await fetch(`${url}/api/mobile/api/session-archives/${targetId}`, { headers: { 'x-device-token': 'bad', 'x-forwarded-proto': 'https' } });
+    assert.equal(badTokenDetail.status, 401);
+
+    // UUID 校验：非 UUID / 路径穿越一律 404
+    for (const invalid of ['not-a-uuid', '..%2Frules.json', 'sess-1']) {
+      assert.equal((await fetch(`${url}/api/session-archives/${invalid}`)).status, 404);
+      assert.equal((await fetch(`${url}/api/session-archives?id=${invalid}`)).status, 404);
+      assert.equal((await fetch(`${url}/api/mobile/api/session-archives/${invalid}`, { headers: mobileHeaders })).status, 404);
+    }
+    assert.equal((await fetch(`${url}/api/session-archives?id=`)).status, 404);
+
+    // 归档范围：仍在内存活跃的会话虽已写穿磁盘，按归档详情读取必须返回 404
+    assert.equal((await fetch(`${url}/api/session-archives/${activeSession.id}`)).status, 404);
+    assert.equal((await fetch(`${url}/api/mobile/api/session-archives/${activeSession.id}`, { headers: mobileHeaders })).status, 404);
+
+    // 不存在的合法 UUID 返回 404；单文件损坏时按需详情返回 400 且不影响其余归档
+    assert.equal((await fetch(`${url}/api/session-archives/99999999-9999-4999-8999-999999999999`)).status, 404);
+    const corruptId = '88888888-8888-4888-8888-888888888888';
+    writeFileSync(path.join(root, 'console-sessions', `${corruptId}.json`), '{broken-json');
+    assert.equal((await fetch(`${url}/api/session-archives/${corruptId}`)).status, 400);
+    assert.equal((await fetch(`${url}/api/session-archives/${targetId}`)).status, 200);
+
+    // 网页轮询入口显式携带 ?summary=1，避免退化回全量转录轮询
+    const appSource = readFileSync(new URL('../public/app.mjs', import.meta.url), 'utf8');
+    assert.match(appSource, /\/api\/session-archives\?summary=1/);
+  } finally {
+    await close(server);
+    manager.dispose?.();
+  }
+});
+
+test('audit-opt-5: web archived views render transcriptCount from summaries and safe fallback before/failed transcript load', async t => {
+  const saved = { document: globalThis.document, Option: globalThis.Option };
+  t.after(() => { globalThis.document = saved.document; globalThis.Option = saved.Option; });
+  const makeNode = tag => ({
+    tag, className: '', textContent: '', dataset: {}, children: [], attrs: {},
+    append(...items) { this.children.push(...items); }, prepend(...items) { this.children.unshift(...items); },
+    appendChild(item) { this.children.push(item); return item; },
+    setAttribute(key, value) { this.attrs[key] = value; }, addEventListener() {}, classList: { add() {}, remove() {}, toggle() {} },
+  });
+  globalThis.document = { createElement: makeNode, createTextNode: text => ({ textContent: String(text) }) };
+  globalThis.Option = class { constructor(text, value) { this.text = text; this.value = value; } };
+  const { renderArchivedEntries, renderArchivedSessions } = await import('../public/views.mjs');
+  const textOf = node => (node.textContent || '') + (node.children || []).map(textOf).join('');
+
+  const summaryOnly = {
+    id: '00000001-1111-4111-8111-000000000000',
+    kind: 'design',
+    project: '/p/demo',
+    agent: 'Codex ACP',
+    transcriptCount: 14,
+    createdAt: '2026-12-13T00:00:00.000Z',
+    updatedAt: '2026-12-13T01:00:00.000Z',
+    endStatus: 'closed',
+  };
+  const [entryNode] = renderArchivedEntries([summaryOnly], [{ path: '/p/demo' }]);
+  assert.match(textOf(entryNode), /14 条转录/);
+
+  const [failedCard] = renderArchivedSessions([{ ...summaryOnly, transcriptError: '该存档文件已损坏' }], [{ path: '/p/demo' }]);
+  assert.match(textOf(failedCard), /转录 14 条/);
+  assert.match(textOf(failedCard), /该存档文件已损坏/);
 });
