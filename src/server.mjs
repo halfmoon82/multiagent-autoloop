@@ -28,6 +28,8 @@ import { loadChains, chainRuleNames } from './serial-progress.mjs';
 import { mergeDagProgress } from './overview-progress.mjs';
 import { aggregateProjectUsage } from './project-usage.mjs';
 import { readArchive } from './archive.mjs';
+import { listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload } from './archive-artifacts.mjs';
+import { readableArtifactError } from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
 import { dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
@@ -81,7 +83,7 @@ const FILES = new Map([
   ['/device.mjs', ['device.mjs', 'text/javascript; charset=utf-8']], ['/qr.mjs', ['qr.mjs', 'text/javascript; charset=utf-8']],
   ['/vendor/qrcode-generator.mjs', ['vendor/qrcode-generator.mjs', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']], ['/brand.css', ['brand.css', 'text/css; charset=utf-8']],
-  ['/archive-view.mjs', ['archive-view.mjs', 'text/javascript; charset=utf-8']], ['/archive.css', ['archive.css', 'text/css; charset=utf-8']],
+  ['/archive-view.mjs', ['archive-view.mjs', 'text/javascript; charset=utf-8']], ['/markdown-view.mjs', ['markdown-view.mjs', 'text/javascript; charset=utf-8']], ['/archive.css', ['archive.css', 'text/css; charset=utf-8']],
   ['/session-limit.mjs', ['session-limit.mjs', 'text/javascript; charset=utf-8']],
   ['/session-closeout-setting.mjs', ['session-closeout-setting.mjs', 'text/javascript; charset=utf-8']],
   ['/service-restart.mjs', ['service-restart.mjs', 'text/javascript; charset=utf-8']],
@@ -1573,6 +1575,52 @@ async function handleApi(config, req, res, url) {
       },
     });
     return jsonResponse(res, 200, { archived });
+  }
+  if (['GET', 'HEAD'].includes(req.method) && url.pathname.startsWith('/api/archive/')) {
+    // 已归档任务的产物：只读列出/预览/下载。任务与项目都从归档索引解析，客户端只给 taskId 与相对路径。
+    const taskId = String(url.searchParams.get('taskId') || '').trim();
+    const filePath = String(url.searchParams.get('path') || '');
+    if (!taskId) throw new RequestError(400, '缺少归档任务');
+    let projects = [];
+    try { projects = discoverGitProjects({ roots: config.projectRoots || [], rules: (cachedRuleOptions(config).options.rules || []) }).map(entry => entry.path); }
+    catch { projects = []; }
+    const item = readArchive({ root: config.root, projects }).archived.find(entry => entry.taskId === taskId);
+    if (!item) throw new RequestError(404, '归档任务不存在或已失效');
+    try {
+      if (url.pathname === '/api/archive/artifacts') return jsonResponse(res, 200, { files: listArchiveArtifacts({ root: config.root, item }) });
+      if (url.pathname === '/api/archive/file') return jsonResponse(res, 200, readArchiveArtifact({ item, filePath }));
+      if (url.pathname === '/api/archive/preview') {
+        const file = readArchiveArtifact({ item, filePath });
+        return sendPreviewHtml(res, file.content);
+      }
+      if (url.pathname === '/api/archive/download') {
+        const file = resolveArchiveDownload({ item, filePath });
+        const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
+        const inlineType = url.searchParams.get('inline') === '1' ? INLINE_MIME[path.extname(file.name).toLowerCase()] : null;
+        const headers = {
+          ...securityHeaders(),
+          'content-type': inlineType || 'application/octet-stream',
+          'content-length': String(file.size),
+          'content-disposition': `${inlineType ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+        };
+        if (inlineType === 'application/pdf') {
+          headers['x-frame-options'] = 'SAMEORIGIN';
+          headers['content-security-policy'] = headers['content-security-policy'].replace("frame-ancestors 'none'", "frame-ancestors 'self'");
+        }
+        res.writeHead(200, headers);
+        if (req.method === 'HEAD') return res.end();
+        await new Promise(resolve => {
+          const stream = createReadStream(file.real);
+          stream.on('error', () => { res.destroy(); resolve(); });
+          res.on('close', () => { stream.destroy(); resolve(); });
+          stream.pipe(res);
+        });
+        return true;
+      }
+    } catch (error) {
+      throw new RequestError(400, readableArtifactError(error));
+    }
+    throw new RequestError(404, '没有这个控制台地址');
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
     const options = cachedRuleOptions(config).options;

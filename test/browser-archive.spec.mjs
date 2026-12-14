@@ -19,7 +19,8 @@ writeFileSync(path.join(root, 'done-a-serial.json.done-20261118'), chain(projA, 
 writeFileSync(path.join(root, 'abandoned-b-serial.json.done-20261117'), chain(projB, 'Beta 中途放弃任务', { a: 'done', b: 'pending' }));
 writeFileSync(path.join(root, 'live-serial.json'), chain(projA, 'Alpha 进行中任务', { a: 'done', b: 'in_progress' }));
 mkdirSync(path.join(projA, 'docs', 'dag-plans'), { recursive: true });
-writeFileSync(path.join(projA, 'docs', 'dag-plans', 'plan-a.json'), JSON.stringify({ plan_id: 'plan-a', title: 'Alpha DAG 任务', nodes: [{ id: 'a' }, { id: 'b' }] }));
+writeFileSync(path.join(projA, 'docs', 'report.md'), '# 交付报告\n\n演示产物。\n');
+writeFileSync(path.join(projA, 'docs', 'dag-plans', 'plan-a.json'), JSON.stringify({ plan_id: 'plan-a', title: 'Alpha DAG 任务', nodes: [{ id: 'a', contract: { files: ['docs/report.md'] } }, { id: 'b' }] }));
 mkdirSync(path.join(root, 'dag-runs'), { recursive: true });
 writeFileSync(path.join(root, 'dag-runs', 'dagrun-cancel.json'), JSON.stringify({
   runId: 'dagrun-cancel', planId: 'plan-a', nodeId: '__root__', project: projA, status: 'cancelled',
@@ -82,6 +83,18 @@ try {
   assert.ok(alphaRows.some(text => text.includes('Alpha 全完成任务')), 'alpha serial task row must be shown');
   assert.ok(alphaRows.every(text => !text.includes('Beta')), 'beta rows must be filtered out');
 
+  // 产物入口：展开列出真实存在的交付文件，预览走通用对话框
+  const dagItem = section.locator('.arch-item', { hasText: 'Alpha DAG 任务' });
+  await dagItem.locator('button[data-action="archive-artifacts"]').click();
+  await dagItem.locator('.arch-art-row').first().waitFor();
+  assert.equal(await dagItem.locator('.arch-art-row').count(), 1, '产物列表只列真实存在的计划文件');
+  assert.ok((await dagItem.locator('.arch-art-row').first().innerText()).includes('docs/report.md'));
+  await dagItem.locator('.arch-art-row button[data-action="archive-artifact-view"]').click();
+  await page.locator('#artifact-dialog[open]').waitFor();
+  assert.equal(await page.locator('#artifact-title').innerText(), 'report.md');
+  assert.ok((await page.locator('#artifact-body').innerText()).includes('交付报告'));
+  await page.locator('#artifact-dialog button[data-action="artifact-close"]').click();
+
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   assert.equal(overflow, 0, 'desktop must not overflow horizontally');
 
@@ -90,7 +103,7 @@ try {
   const mobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   assert.equal(mobileOverflow, 0, 'mobile must not overflow horizontally');
   assert.equal(errors.length, 0, errors.join('; '));
-  console.log('PASS browser-archive: collapsed/expanded, grouping, project filter, desktop+mobile overflow');
+  console.log('PASS browser-archive: collapsed/expanded, grouping, project filter, artifacts panel, desktop+mobile overflow');
 } finally {
   if (context) await context.close();
   await close(consoleServer);
