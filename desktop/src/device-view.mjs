@@ -14,7 +14,10 @@ const operation = [
   ['GET', /^\/session-plugins$/, '/desktop-plugins'],
   ['GET', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/panel-frame$/, '/desktop-plugins/$1/panel-frame'],
   ['POST', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(panel|call)$/, '/desktop-plugins/$1/$2'],
-  ['GET', /^\/(session-platforms|session-limit|session-closeout-setting|update-check|dag-plan|dag-preflight)$/, '/$1'],
+  ['GET', /^\/(session-platforms|session-limit|session-closeout-setting|dag-plan|dag-preflight)$/, '/$1'],
+  // /api/mobile/update-check 是 App（APK）检查；Mac 的控制台/Hub 检查走设备只读镜像路由。
+  ['GET', /^\/update-check$/, '/console-update-check'],
+  ['GET', /^\/hub-update-check$/, '/hub-update-check'],
   ['PUT', /^\/(session-limit|session-closeout-setting)$/, '/$1'],
   ['GET', /^\/admin\/(platform-models)$/, '/admin/$1'],
   ['GET', /^\/admin\/(service-restart)$/, '/$1'],

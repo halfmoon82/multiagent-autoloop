@@ -1,0 +1,128 @@
+{
+  "plan_id": "2026-12-13-nomoto-ade-landing",
+  "title": "NoMoTo ADE 品类定位、中英双语落地页、SEO/GEO 与仅网页下载统计",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-13",
+  "decisionRef": "conversation:a4f2c60c-6538-4831-96b2-bd956e204358 主人 2026-12-13 确认中英双语设计稿并放行落盘",
+  "documents": {
+    "prd": "docs/2026-12-13-nomoto-ade-landing-prd.md",
+    "spec": "docs/2026-12-13-nomoto-ade-landing-spec.md",
+    "issues": "docs/2026-12-13-nomoto-ade-landing-issues.md"
+  },
+  "design": {
+    "manifestPath": "docs/design/2026-12-13-nomoto-ade-landing/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-13-nomoto-ade-landing/design-approval.json"
+  },
+  "optionalHighRiskActions": [],
+  "nodes": [
+    {
+      "id": "landing-ade-seo",
+      "title": "保留原十段页面：ADE 品类、完整竞品对比、3 段脱敏演示与中英双语版",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "已确认修订版 PRD/Spec/设计稿；#959 页面文件明细已合并；设计面 public-landing-summary 已批准（需重新确认修订版）；完整对比证据在 docs/2026-12-13-competitor-comparison.md。",
+        "output": "在现有十段式页面上增量修改：首屏 ADE 品类说明；现有对比段内增加 NoMoTo/Orca/Mira 完整对比（含我们的优势与边界）；“多端与自举”段内增加 3 段脱敏实际运行演示；两页统计标记；下载区列 v2.1.0 控制台/Android APK/macOS DMG 与 SHA-256；对比表含“客户端/协作”行与 Slack 边界；新增“三类会话设计”三张卡（会话设计思想、现有语义路由 + 新增“会话语义路由（规划中）”模块、启动挑战 + 源码体检）并链接完整介绍；英文页按同结构翻译；保留原有四层架构、六大机制、三条实践、部署边界与下载卡。",
+        "error_behavior": "任何一页删掉原有十段内容、缺 ADE 说明/完整对比/3 段演示、出现 no more laptop、把 ADE 拼进产品名、竞品绝对化结论或页面可执行脚本，均拒绝交付；演示出现真实项目名/个人路径/token/密钥/真实用户数据即拒绝。",
+        "acceptance_example": "node --test test/nomoto-public-overview.test.mjs 与 npm test 全绿；两页 10 个 section、10 条 FAQ；0 处 no more laptop、0 处 NoMoTo（ADE）/NoMoTo ADE；对比表含 Orca/Mira/来源日期/我们的边界；3 个演示位；v2.1.0 APK/DMG/console 三个直链与 SHA-256；客户端/协作行与“不全面超越 Slack”边界；三类会话设计三张卡与完整介绍链接；新增模块标“规划中”且不冒充已上线；hreflang/canonical/JSON-LD 通过；设计 verifier 通过。",
+        "files": [
+          "scripts/lib/nomoto-site/index.html",
+          "scripts/lib/nomoto-site/en.html",
+          "scripts/lib/nomoto-site/robots.txt",
+          "scripts/lib/nomoto-site/sitemap.xml",
+          "scripts/lib/nomoto-site/llms.txt",
+          "test/nomoto-public-overview.test.mjs",
+          "docs/demo"
+        ],
+        "design": {
+          "surfaceIds": [
+            "public-landing-summary"
+          ]
+        }
+      },
+      "issue": 977,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/977"
+    },
+    {
+      "id": "web-download-stats",
+      "title": "仅网页下载统计：dl. 日志、人数/次数/今日新增、预算与两页同步",
+      "depends_on": [
+        "landing-ade-seo"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "landing-ade-seo 已定义两页统计标记；前置核验已取得真实日志样本、确认日志投递、dl. 绑定与任务机器/凭据。",
+        "output": "在现有 oss-download-stats 上扩展仅网页下载统计：按 dl. 主机过滤，人数/次数/今日新增，30 分钟会话合并，processed_logs 幂等，嵌套标记替换，预算 50/80/100% 与两页同步上传。",
+        "error_behavior": "真实日志无法解析、没有访问域名字段、重复日志会重复计数、统计栏嵌套被截断或预算到 100% 未切回主域名，均拒绝交付；不部署 DNS/日志投递。",
+        "acceptance_example": "node --test test/oss-download-stats.test.mjs 全绿：真实日志 fixture、主机过滤、206 会话合并、重复 ingest 不重复、UTC+8 切日、嵌套替换、预算三档；DB 零明文 IP。",
+        "files": [
+          "scripts/lib/oss-download-stats.mjs",
+          "scripts/oss-release-mirror.mjs",
+          "scripts/site-stats-sync.mjs",
+          "scripts/site-publish.mjs",
+          "scripts/lib/oss-logs.mjs",
+          "test/oss-download-stats.test.mjs",
+          "docs/install/site-stats-ops.md"
+        ]
+      },
+      "issue": 978,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/978"
+    },
+    {
+      "id": "local-web-country-routing",
+      "title": "本机网页控制台按 /cdn-cgi/trace 选 OSS/GitHub；App 不改，Mac 并入 #961",
+      "depends_on": [
+        "web-download-stats"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-3",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "本机网页控制台无 cf-ipcountry；App 经 Cloudflare 隧道已按手机国家分流；Mac 分流并入 #961；#961 已合并或已排在其后。",
+        "output": "src/update-check.mjs 在无 header 时请求 /cdn-cgi/trace，按 loc 选源；显式 source > cf-ipcountry > trace > 默认 OSS；单源失败回退；不改 App/server.mjs/前端 CSP，不放行 dl.。",
+        "error_behavior": "trace 超时或格式错误时不得抛错，默认 OSS；不得把 dl. 加入白名单；不得改动三端下载清单。",
+        "acceptance_example": "node --test test/tri-client-update-check.test.mjs 全绿：CN/US header、CN/US trace、超时默认 OSS、显式 source 优先、sub.nomoto 仍拒绝、dl. 不在白名单。",
+        "files": [
+          "src/update-check.mjs",
+          "test/tri-client-update-check.test.mjs"
+        ]
+      },
+      "issue": 979,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/979"
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：中英双语页面、竞品口径、统计与分流边界",
+      "depends_on": [
+        "landing-ade-seo",
+        "web-download-stats",
+        "local-web-country-routing"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "heavy",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "三个业务节点已合入 main；对照 PRD 12 条成功标准、Spec 与设计基线。",
+        "output": "只读跨模块复审：中英两页事实一致、0 处 no more laptop、0 处 NoMoTo（ADE）/NoMoTo ADE；竞品结论不绝对化；统计只覆盖 dl. 网页下载；预算 100% 切回主域名；三端下载清单未改；App 不改；Mac 并入 #961；设计 verifier 通过。",
+        "error_behavior": "发现 P0–P2 阻断收口并在原 run 返工；不执行 DNS/日志投递/页面上传/搜索提交。",
+        "acceptance_example": "npm test、npm run test:browser、node --test test/nomoto-public-overview.test.mjs test/oss-download-stats.test.mjs test/tri-client-update-check.test.mjs 全绿；独立整合审阅 P0–P2 为 0。",
+        "files": []
+      },
+      "issue": 980,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/980"
+    }
+  ],
+  "revision": 1,
+  "epic_issue": 976,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/976"
+}

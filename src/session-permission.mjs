@@ -174,6 +174,35 @@ function isGhReadOnly(tokens) {
   if (texts[0] !== 'gh') return false;
   return Boolean(GH_READONLY[texts[1]]?.has(texts[2]));
 }
+// 只读 git 子命令 fail-closed 白名单：仅放行无副作用全局参数下的只读检查子命令，
+// 拒绝 -c/-C/--exec-path/--git-dir/--work-tree/--namespace/--super-prefix/--output/--ext-diff/--textconv/ext:: 等。
+const GIT_READONLY_GLOBAL_FLAGS = new Set([
+  '--no-pager',
+  '--no-optional-locks',
+  '--literal-pathspecs',
+  '--noglob-pathspecs',
+  '--icase-pathspecs',
+  '--no-replace-objects',
+  '-P',
+]);
+const GIT_READONLY_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree']);
+const GIT_READONLY_DENIED_ARG = /^(?:--output|--ext-diff|--textconv|--exec|--exec-path|--work-tree|--namespace|--super-prefix|--no-index|--upload-pack|--receive-pack)(?:=|$)/;
+function isGitReadOnly(tokens) {
+  if (!Array.isArray(tokens) || tokens.length < 2 || tokens[0]?.text !== 'git') return false;
+  let i = 1;
+  while (i < tokens.length && tokens[i].text.startsWith('-')) {
+    if (!GIT_READONLY_GLOBAL_FLAGS.has(tokens[i].text)) return false;
+    i += 1;
+  }
+  const sub = tokens[i]?.text;
+  if (!sub || !GIT_READONLY_SUBCOMMANDS.has(sub)) return false;
+  for (let j = i + 1; j < tokens.length; j += 1) {
+    const arg = tokens[j].text;
+    if (GIT_READONLY_DENIED_ARG.test(arg) || /ext::/i.test(arg)) return false;
+    if (sub !== 'ls-files' && /^-o(?:$|.)/.test(arg)) return false;
+  }
+  return true;
+}
 // 元字符检查按引号语义：单引号内完全字面（整体剔除）；双引号内 ()[]{}| 字面但 $ ` 仍会展开（保留判定）；
 // 引号外一律按元字符拒绝。此前对原始串一刀切，rg 'a|(b)' 这类带正则的只读检索全被误判（2026-12-05 主人实证）。
 function hasUnquotedMeta(command) {
@@ -195,7 +224,7 @@ export function isReadOnlyInspectionCommand(command) {
   if (typeof command !== 'string' || hasUnquotedMeta(command)) return false;
   const segments = tokenize(command);
   const allowed = new Set(['cat', 'head', 'tail', 'pwd', 'ls', 'wc', 'grep', 'rg']);
-  return segments.length > 0 && segments.every(tokens => (allowed.has(tokens[0]?.text) || isGhReadOnly(tokens))
+  return segments.length > 0 && segments.every(tokens => (allowed.has(tokens[0]?.text) || isGhReadOnly(tokens) || isGitReadOnly(tokens))
     && !tokens.some(token => /^--(?:pre|hostname-bin)(?:=|$)/.test(token.text)));
 }
 

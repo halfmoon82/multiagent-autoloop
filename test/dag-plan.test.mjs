@@ -573,3 +573,37 @@ test('rework2 retains real Next.js pages UI coverage for both file sources', asy
     });
   }
 });
+
+test('存量原生计划 createPlanDigest 逐字节不变，且 loadNativePlan 不向节点注入任何未声明默认键', () => {
+  const rawObjectPlan = JSON.stringify({
+    plan_id: 'legacy-object-digest-lock',
+    title: 'Legacy Object Plan',
+    nodes: [
+      { id: 'alpha', contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/alpha.mjs'] } },
+      { id: 'beta', depends_on: ['alpha'], files: ['src/beta.mjs'], contract: { input: 'i2', output: 'o2', error_behavior: 'e2', acceptance_example: 'a2' } },
+      { id: 'integration-review', depends_on: ['alpha', 'beta'], integration_review: true, read_only: true, contract: { input: 'ri', output: 'ro', error_behavior: 're', acceptance_example: 'ra', files: [] } },
+    ],
+  }, null, 2);
+  const root = nativeProject('legacy-object-digest-lock', rawObjectPlan);
+  const planFile = path.join(root, 'docs', 'dag-plans', 'legacy-object-digest-lock.json');
+  const beforeBytes = readFileSync(planFile, 'utf8');
+  const loaded = loadNativePlan({ projectRoot: root, planId: 'legacy-object-digest-lock' });
+
+  assert.deepEqual(Object.keys(loaded.nodes[0]).sort(), ['contract', 'id']);
+  assert.deepEqual(Object.keys(loaded.nodes[0].contract).sort(), ['acceptance_example', 'error_behavior', 'files', 'input', 'output']);
+  assert.deepEqual(Object.keys(loaded.nodes[1]).sort(), ['contract', 'depends_on', 'files', 'id']);
+  assert.deepEqual(Object.keys(loaded.nodes[1].contract).sort(), ['acceptance_example', 'error_behavior', 'input', 'output']);
+  assert.equal(readFileSync(planFile, 'utf8'), beforeBytes, 'loadNativePlan 不得改写磁盘计划 JSON');
+
+  const expectedDigest = createPlanDigest({
+    productSpec: {},
+    plan: { plan_id: 'legacy-object-digest-lock', title: 'Legacy Object Plan', source: 'native' },
+    nodes: JSON.parse(rawObjectPlan).nodes,
+    authorizationSnapshot: null,
+  });
+  assert.equal(createPlanDigest({ ...loaded, authorizationSnapshot: null }), expectedDigest);
+  assert.equal(
+    createPlanDigest({ ...loaded, authorizationSnapshot: null }),
+    '90ed51781dc03692dd6646b6c2b20bd42dac2d186ea3c5db5849cdf87c3d49ce',
+  );
+});

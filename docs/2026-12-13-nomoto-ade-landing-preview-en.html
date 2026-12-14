@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoMoTo — Local ADE-class multi-agent development control plane</title>
+<meta name="description" content="NoMoTo means no more tool. A local-first ADE (Agent Development Environment) that turns a task contract into a delivery chain: DAG, isolated worktrees, independent review, merge gates and decision cards.">
+<link rel="canonical" href="https://nomoto.socialmore.net/en.html">
+<link rel="alternate" hreflang="zh-CN" href="https://nomoto.socialmore.net/">
+<link rel="alternate" hreflang="en" href="https://nomoto.socialmore.net/en.html">
+<link rel="alternate" hreflang="x-default" href="https://nomoto.socialmore.net/">
+<style>
+  :root { color-scheme: light; --paper:#f6f8f5; --ink:#182a23; --muted:#435850; --line:#cbd7ce; --accent:#174b39; --accent-ink:#0f3628; --soft:#e8f0eb; --warm:#f3efe6; --card:#fff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.7 "Inter","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif; }
+  a { color:var(--accent); text-underline-offset:3px; }
+  .wrap { width:min(100% - 2.5rem,66rem); margin-inline:auto; }
+  .preview { background:#fff3df; color:#6b3d16; text-align:center; padding:.45rem .8rem; font-size:.82rem; border-bottom:1px solid #e5c8ad; }
+  .preview a { color:#6b3d16; font-weight:700; }
+  header.site { border-bottom:1px solid var(--line); background:#fff; }
+  header.site .row { display:flex; align-items:center; justify-content:space-between; gap:1rem; padding:.75rem 0; }
+  .brand { display:flex; align-items:center; gap:.5rem; font-weight:800; letter-spacing:-.02em; }
+  .mark { width:1.7rem; height:1.7rem; border-radius:.5rem; background:var(--accent); color:#fff; display:grid; place-items:center; font-size:.9rem; }
+  nav { display:flex; gap:.85rem; align-items:center; font-size:.8rem; color:var(--muted); flex-wrap:wrap; }
+  nav a { color:inherit; text-decoration:none; }
+  .lang { border:1px solid var(--line); border-radius:999px; padding:.12rem .55rem; font-size:.76rem; color:var(--accent); text-decoration:none; }
+  section { padding:2.1rem 0; border-bottom:1px solid var(--line); }
+  h1 { font-size:clamp(2.2rem,6vw,3.6rem); line-height:1; letter-spacing:-.05em; margin:.35rem 0 .2rem; }
+  h2 { font-size:clamp(1.35rem,3vw,1.75rem); letter-spacing:-.03em; margin:0 0 .5rem; }
+  h3 { font-size:1rem; margin:1rem 0 .3rem; }
+  .eyebrow { color:var(--accent); font-size:.74rem; font-weight:800; letter-spacing:.12em; text-transform:uppercase; }
+  .meaning { font-size:clamp(1.05rem,2.3vw,1.35rem); font-weight:700; color:var(--accent-ink); margin:.1rem 0 .5rem; }
+  .lead { color:var(--muted); max-width:52rem; }
+  .callout { border-left:4px solid var(--accent); background:var(--warm); padding:.8rem 1rem; border-radius:.45rem; margin:1rem 0; }
+  .facts { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.6rem; margin-top:1rem; }
+  .fact { border:1px solid var(--line); background:#fff; border-radius:.6rem; padding:.6rem .7rem; }
+  .fact b { display:block; font-size:.86rem; }
+  .fact span { color:var(--muted); font-size:.72rem; }
+  .table-wrap { overflow-x:auto; border:1px solid var(--line); border-radius:.7rem; background:#fff; margin-top:.8rem; }
+  table { width:100%; border-collapse:collapse; min-width:760px; font-size:.8rem; }
+  caption { text-align:left; padding:.5rem .65rem; color:var(--muted); font-size:.74rem; }
+  th,td { border-bottom:1px solid var(--line); padding:.5rem .6rem; text-align:left; vertical-align:top; }
+  thead th { background:var(--soft); color:var(--accent-ink); }
+  tbody th { background:#fbfcfa; width:9rem; }
+  tr:last-child td, tr:last-child th { border-bottom:0; }
+  .demo-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.7rem; margin-top:.7rem; }
+  .demo { border:1px solid var(--line); background:#fff; border-radius:.7rem; padding:.7rem; }
+  .poster { aspect-ratio:16/9; border-radius:.45rem; background:linear-gradient(135deg,#174b39,#3f6f58 55%,#d9e7dc); color:#fff; display:flex; flex-direction:column; justify-content:flex-end; padding:.55rem; }
+  .poster span { font-weight:750; font-size:.8rem; } .poster small { opacity:.85; font-size:.65rem; }
+  .demo h4 { margin:.5rem 0 .2rem; font-size:.9rem; } .demo p { margin:0; color:var(--muted); font-size:.78rem; }
+  .stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.6rem; margin:.8rem 0 .4rem; }
+  .stat { border:1px solid var(--line); background:#fff; border-radius:.65rem; padding:.6rem .7rem; }
+  .stat b { display:block; font-size:1.35rem; color:var(--accent-ink); } .stat span { color:var(--muted); font-size:.72rem; }
+  .note { color:var(--muted); font-size:.74rem; }
+  .pkg-list { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.7rem; margin-top:.7rem; }
+  .pkg { border:1px solid var(--line); background:#fff; border-radius:.7rem; padding:.7rem; }
+  .pkg a { display:block; font-size:.78rem; margin-top:.2rem; }
+  .faq details { border-bottom:1px solid var(--line); padding:.5rem 0; }
+  .faq summary { font-weight:700; cursor:pointer; }
+  .faq p { color:var(--muted); margin:.4rem 0 0; }
+  footer { padding:1rem 0 2rem; color:var(--muted); font-size:.75rem; }
+  .session-new { border-style:dashed; border-color:#b58a5a; background:#fffaf3; }
+  .session-new .badge { background:#f7e7d3; color:#8a4b1f; }
+  .session-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.7rem; margin-top:.7rem; }
+  .session { border:1px solid var(--line); background:#fff; border-radius:.7rem; padding:.7rem; }
+  .session h4 { margin:.45rem 0 .2rem; font-size:.88rem; } .session p { margin:0; color:var(--muted); font-size:.78rem; }
+  @media (max-width:900px) { .session-grid { grid-template-columns:1fr 1fr; } }
+  @media (max-width:620px) { .session-grid { grid-template-columns:1fr; } }
+  @media (max-width:900px) { .facts,.stats,.demo-grid,.pkg-list { grid-template-columns:1fr 1fr; } }
+  @media (max-width:620px) { .facts,.stats,.demo-grid,.pkg-list { grid-template-columns:1fr; } nav { display:none; } }
+</style>
+</head>
+<body data-surface-id="public-landing-summary">
+<div class="preview">Design preview · English page · <a href="2026-12-13-nomoto-ade-landing-preview.html">中文 preview</a></div>
+<header class="site"><div class="wrap row"><div class="brand"><span class="mark">N</span>NoMoTo</div><nav><a href="#why">Why</a><a href="#architecture">Architecture</a><a href="#mechanisms">Mechanisms</a><a href="#clients">Clients</a><a href="#boundaries">Boundaries</a><a href="#faq">FAQ</a><a href="#download">Download</a><a class="lang" href="2026-12-13-nomoto-ade-landing-preview.html">中文</a></nav></div></header>
+
+<main>
+<section id="top"><div class="wrap">
+  <div class="eyebrow">Open-source local AI agent control plane · built on Agent Autoloop</div>
+  <h1>NoMoTo</h1>
+  <p class="meaning">NoMoTo means no more tool.</p>
+  <p class="lead">A local-first <strong>ADE (Agent Development Environment)</strong> for developers and tech leads who run several AI coding tools. It turns a task contract into a delivery chain: DAG, isolated worktrees, independent review, merge gates and decision cards.</p>
+  <div class="callout"><strong>Category:</strong> NoMoTo is an ADE-class product. Its default unit of work is a task and its delivery chain, not a single chat or a single agent’s dashboard.</div>
+  <div class="facts">
+    <div class="fact"><b>Up to 5 worktrees</b><span>parallel isolation</span></div>
+    <div class="fact"><b>Heterogeneous agents</b><span>Codex · Claude Code · Antigravity · WorkBuddy</span></div>
+    <div class="fact"><b>Only 6 decision gates</b><span>product / privacy / finance / credentials</span></div>
+    <div class="fact"><b>127.0.0.1 by default</b><span>local secrets and data</span></div>
+  </div>
+</div></section>
+
+<section id="why"><div class="wrap">
+  <h2>Why a local scheduling control plane?</h2>
+  <p class="lead">Strong models are no longer the bottleneck. Long tasks still stall on environment, permissions, rate limits and review handoffs; multiple AI tools still force people to copy context and watch the screen. NoMoTo delegates the loop, and only interrupts you for decisions that are truly yours.</p>
+  <h3>ADE peers compared</h3>
+  <p class="note">All three can run tasks. The difference is the default unit of work, the unattended closure, and the review/merge gate. Full code and doc evidence: <a href="2026-12-13-competitor-comparison.md">detailed comparison</a>. As of 2026-12-13; official pages prevail.</p>
+  <div class="table-wrap ade-compare"><table>
+    <caption>ADE peers · as of 2026-12-13</caption>
+    <thead><tr><th>Dimension</th><th>NoMoTo</th><th>Orca</th><th>Mira</th></tr></thead>
+    <tbody>
+      <tr><th>Default unit</th><td><strong>Task delivery chain</strong></td><td>Agent / workspace; Bots reach Slack/Linear/GitHub</td><td>Team space / multiplayer</td></tr>
+      <tr><th>Execution layer</th><td>ACP + CLI: Codex, Claude Code, Antigravity, WorkBuddy; Hub worker ACP</td><td>Claude, Codex, Copilot, Cursor, Antigravity, Grok, Muse, Pi, OpenCode, etc.</td><td>Unified multi-model/agent entry; implementation details not public</td></tr>
+      <tr><th>Orchestration</th><td>DAG is the default: dependencies, serial chains, up to 5 worktrees, tiering, stall sweep, closeout</td><td>Run/Task/Dispatch/worker/decision gate; task dependencies; experimental</td><td>AI triage, cross-session @handoffs; DAG details not public</td></tr>
+      <tr><th>Unattended closure</th><td>Event rules, cron, background self-healing, rate-limit detour, retry cap, escalation, chain closeout</td><td>Bots on schedule/events (Slack/Linear/GitHub/cron/RRULE); computer must be awake or remote server</td><td>Cloud/team space; schedule details not public</td></tr>
+      <tr><th>Independent review / merge</th><td>Non-author reviewer, P0–P3, review-claim lease, merge by reviewed SHA, max 3 rework rounds</td><td>Diff/inline review, GitHub/GitLab PR review, GitHub auto-merge; independent review/lease not emphasized</td><td>Not public</td></tr>
+      <tr><th>Permissions / security</th><td>Code-level matrix; forced on-request + workspace-write; dedicated CODEX_HOME; audit log</td><td>Chat permission modes; default Full access; agent decides; docs say “not a guarantee”</td><td>Team/cloud permissions; code-level details not public</td></tr>
+      <tr><th>Design / delivery gate</th><td>Manifest, hash freeze, one approval, verifier; no DAG before approval</td><td>Design Mode assists UI edits; approval hash gate not emphasized</td><td>Not public</td></tr>
+      <tr><th>Clients / collaboration</th><td><strong>Web + macOS DMG + Android APK</strong>; product decision cards; local single/small team; multiplayer weaker than Slack/Mira</td><td>macOS/Windows/Linux + iOS/Android; Slack/Linear/GitHub Bots; team reach</td><td>macOS/Windows/Linux + mobile; multiplayer team spaces</td></tr>
+      <tr><th>Cost / ledger</th><td>Per-run/node/project accounting; Codex official-price estimate; fix-ledger</td><td>Usage percentages, account switching, usage tracking; per-task cost ledger not emphasized</td><td>Subscription/credits/team billing</td></tr>
+      <tr><th>Open source / deploy / price</th><td>MIT; self-hosted; free software, bring your own model spend</td><td>MIT; open desktop, self-host/remote; free software, bring your own model spend</td><td>Closed source; free local space + paid team/cloud/credits</td></tr>
+      <tr><th>Best for</th><td>Local data, hard permissions, independent review/merge gates, unattended closure</td><td>Open, hackable, strong desktop UX, many agents, Slack/Linear/GitHub reach</td><td>Multiplayer teams and one multi-model entry point</td></tr>
+      <tr><th>Our boundaries</th><td>No Slack/Linear connectors; no built-in remote VM; no iOS; computer must stay on; lighter team collaboration</td><td>Orchestration still experimental; default Full access needs tightening; review/ledger not the built-in focus</td><td>Closed source; not code-auditable; self-host/security details opaque</td></tr>
+    </tbody>
+  </table></div>
+  <p class="note"><strong>Vs Slack:</strong> NoMoTo’s APK/Mac clients are a task decision entry — project, session and decision card in one context, one tap to reply, no scrolling a channel. Slack is stronger for multi-person channels, permissions, search and integrations. The page says “more focused for one person/small-team task decisions; Slack is stronger for team collaboration”, not “beats Slack at everything”.</p>
+</div></section>
+
+<section id="architecture"><div class="wrap">
+  <h2>Four-layer architecture</h2>
+  <p class="lead">NoMoTo does not rebuild the event queue and does not replace your coding agents. It separates the human decision maker, the NoMoTo control plane, the Agent Autoloop hub and the heterogeneous executors. Each task runs in its own worktree and branch; project source, databases and secrets never enter the control plane repo.</p>
+</div></section>
+
+<section id="mechanisms"><div class="wrap">
+  <h2>Six governance mechanisms</h2>
+  <p class="lead">Background self-healing without a model; code-level permission matrix; up to 5 isolated worktrees with independent review; model-tier routing; design/development/scheduling separation; product-language decision cards with a ledger.</p>
+  <h3>Three session designs: separated by duty and permission, not by model</h3>
+  <p class="lead">NoMoTo separates normal, design and scheduling sessions; a code-level matrix decides what each may do. On the first turn a five-dimension semantic score (S1) decides whether to suggest upgrading to a design session, and one click does the switch. Design challenges and source audits run through the console’s automated orchestration: challenge the brief, cross-model falsify, then engineering review — up to two rounds, read-only, never auto-approved.</p>
+  <div class="session-grid">
+    <article class="session"><span class="badge">Advantage 01 · session design</span><h4>Design, build and schedule are separated</h4><p>Normal sessions write code; design sessions produce PRD/design/DAG and only land after approval; scheduling sessions read state and scripts and only coordinate. A code-level matrix, not a prompt, enforces the boundary.</p></article>
+    <article class="session"><span class="badge">Advantage 02 · semantic session choice (shipped)</span><h4>Semantics decide which session handles the work</h4><p>On the first turn the normal session scores five dimensions (steps, domains, uncertainty, failure cost, toolchain) from 0–5. Only when the total is over 15, at least three parallel nodes can be split out, and the work spans sessions or days, does it print an S1 line; the console then offers a “switch to a design session” card and one click moves the work. Everything else stays in the current session.</p></article>
+    <article class="session"><span class="badge">Advantage 03 · challenge + audit (orchestrated)</span><h4>Challenge before DAG, audit before optimization</h4><p>Both run through the console’s automated orchestration: round 1 challenges the brief, round 2 falsifies it with a different platform and model, round 3 reviews granularity and testability. A source audit runs the same three rounds against high-cost candidates. Two rounds maximum, read-only, no code changes, no auto-approval; conclusions return to the original session.</p></article>
+  </div>
+  <p class="note">Full introduction: <a href="2026-12-13-session-design.md">three session designs with code and doc evidence</a>. Code: S1 scoring and the upgrade card live in <code>src/scheduling-session.mjs</code>; the three-round orchestration lives in <code>src/opt-chain.mjs</code> (design-challenge / source-audit, two rounds max).</p>
+</div></section>
+
+<section id="clients"><div class="wrap">
+  <h2>Web, macOS and Android — plus real demos</h2>
+  <p class="lead">The web console shows run/retry/queue/decision status and DAG progress. The macOS client keeps multiple consoles alive with Keychain isolation. The Android app receives long-form notifications and product decision cards.</p>
+  <h3>Actual run demos (sanitized recordings)</h3>
+  <p class="note">These slots will hold real recordings from a demo project: 0 real project names, 0 personal paths, 0 tokens/secrets, 0 real user data.</p>
+  <div class="demo-grid">
+    <article class="demo"><div class="poster"><span>DAG + isolated worktrees</span><small>8–12s · muted loop</small></div><h4>Parallel agents</h4><p>3 DAG nodes, 3 worktrees, live node progress; the main checkout stays clean.</p></article>
+    <article class="demo"><div class="poster"><span>Independent review + merge gate</span><small>8–12s · muted loop</small></div><h4>Merge after non-author review</h4><p>P0–P3, review-claim lease, merge by reviewed SHA — not a verbal “looks good”.</p></article>
+    <article class="demo"><div class="poster"><span>Mobile decision card</span><small>6–10s · muted loop</small></div><h4>Decide away from the desk</h4><p>The phone receives a product-language card, you pick an option, the task continues.</p></article>
+  </div>
+</div></section>
+
+<section id="practices"><div class="wrap">
+  <h2>Three practices you can take away</h2>
+  <p class="lead">Do not rely on prompts to prevent dangerous operations; put worktree/branch checks and permission decisions in code. Separate rate limits from real failures and cap retries. Define what may interrupt a human, and write decisions into a ledger.</p>
+</div></section>
+
+<section id="boundaries"><div class="wrap">
+  <h2>Deployment, security and honest boundaries</h2>
+  <p class="lead">Two-stage setup: local 127.0.0.1 first, then HTTPS/device credentials/VPN before any remote access. NoMoTo is not a multiplayer team space, has no Slack/Linear connectors or built-in remote VM, and does not ship an iOS client. Those are real boundaries, not marketing footnotes.</p>
+</div></section>
+
+<section id="quickstart"><div class="wrap">
+  <h2>Three-minute agent-assisted install</h2>
+  <p class="lead">Open the repo with your local agent and say: “Read docs/install/playbook.md and install it for me.” The agent handles environment checks, dependencies, runtime config, startup and self-check; it asks you only for authorization or secrets.</p>
+</div></section>
+
+<section id="faq" class="faq"><div class="wrap">
+  <h2>FAQ</h2>
+  <details><summary>What kind of tool is NoMoTo?</summary><p>NoMoTo is an ADE (Agent Development Environment) class product. It treats a task contract and its delivery chain — DAG, isolated worktrees, independent review and merge gates — as the default unit of work.</p></details>
+  <details><summary>How is NoMoTo different from Orca and Mira?</summary><p>All three can run tasks. NoMoTo focuses on the task delivery chain, hard permission matrix, independent review/merge gate, design baseline gate and cost/decision ledger; Orca is stronger in desktop UX, agent breadth, Bots/connectors and remote runtime; Mira is stronger in multiplayer team spaces and a unified multi-model entry.</p></details>
+  <details><summary>Does NoMoTo replace Claude Code or Codex?</summary><p>No. It orchestrates the CLI/ACP agents you already use; it does not replace them.</p></details>
+  <details><summary>Does it modify my main branch?</summary><p>No. Every task runs in its own git worktree and branch; the main checkout stays on the stable line.</p></details>
+  <details><summary>Can I use it without a cloud account?</summary><p>Yes. The control plane and secrets stay local; model usage is billed by the agent/tool you already use.</p></details>
+  <details><summary>What happens when an agent hits a rate limit?</summary><p>NoMoTo records the detour, probes recovery on a cooling schedule, and routes to another platform when needed; the detour does not become a permanent preference.</p></details>
+  <details><summary>Does it review code independently?</summary><p>Yes. A non-author reviewer classifies P0–P3; the merge is gated by a review claim and the reviewed commit SHA. Rework is capped at three rounds.</p></details>
+  <details><summary>Is there an iOS client?</summary><p>No native iOS client in this release. iPhone/iPad users can use the protected HTTPS web console.</p></details>
+  <details><summary>How are downloads counted?</summary><p>Only web downloads from dl.nomoto.socialmore.net are counted; client auto-updates are excluded. The count is deduplicated by hashed IP, with no plaintext IP stored.</p></details>
+  <details><summary>Where can I see the full comparison?</summary><p><a href="2026-12-13-competitor-comparison.md">NoMoTo / Orca / Mira: full comparison with code and doc evidence</a>.</p></details>
+</div></section>
+
+<section id="download"><div class="wrap">
+  <h2>Download and web-only statistics</h2>
+  <div class="stats">
+    <div class="stat"><b>1,284</b><span>people (unique IP estimate)</span></div>
+    <div class="stat"><b>3,916</b><span>downloads (30-min session merge)</span></div>
+    <div class="stat"><b>27</b><span>new today (UTC+8)</span></div>
+    <div class="stat"><b>12-13 11:40</b><span>stats as of · about 1h delay</span></div>
+  </div>
+  <p class="note">Web downloads only (dl.nomoto.socialmore.net); client auto-updates excluded. Hashed IP dedupe, no plaintext IP. Sample numbers in this design preview.</p>
+  <p class="note">Budget-exhausted state: when the monthly stats download budget is used up, download links switch back to the main domain, stats pause, downloads still work; restore is the owner’s call.</p>
+  <div class="pkg-list">
+    <div class="pkg"><strong>Console v2.1.0</strong><span>macOS / Linux · Node 24+</span><a href="https://dl.nomoto.socialmore.net/releases/v2.1.0/multiagent-autoloop-2.1.0.tar.gz">Download tar.gz</a><a href="#">SHA-256</a></div>
+    <div class="pkg"><strong>Android 2.1.0</strong><span>signed APK</span><a href="https://dl.nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk">Download APK</a><a href="#">SHA-256</a></div>
+    <div class="pkg"><strong>macOS client 2.1.0</strong><span>Apple Silicon</span><a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg">Download DMG</a><a href="#">SHA-256</a></div>
+  </div>
+</div></section>
+</main>
+
+<footer><div class="wrap">NoMoTo · local ADE-class multi-agent development control plane · public description and release mirror (https://nomoto.socialmore.net/) · <a class="lang" href="2026-12-13-nomoto-ade-landing-preview.html">中文</a></div></footer>
+</body>
+</html>

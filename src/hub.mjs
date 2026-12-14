@@ -46,7 +46,8 @@ function trimStateCache() {
 async function cachedState(config, path, options) {
   const paged = path.includes('?');
   const ttl = stateCacheMs(options.cacheMs, paged);
-  if (!ttl) return rawHubRequest(config, path, options);
+  // 显式自定义超时不进入共享 single-flight 缓存，避免短超时拖垮并发默认读取，也确保短超时不被长在途请求拖住。
+  if (!ttl || options.timeout !== STATE_DEFAULT_TIMEOUT_MS) return rawHubRequest(config, path, options);
   const cacheKey = `${config.hubUrl}\0${config.ownerKey}\0${path}`;
   const generation = generationOf(config.hubUrl);
   const hit = stateCache.get(cacheKey);
@@ -65,7 +66,10 @@ const STATE_DEFAULT_TIMEOUT_MS = 30000;
 
 export async function hubRequest(config, path, options = {}) {
   const { method = 'GET', auth = 'owner' } = options;
-  if (method === 'GET' && auth === 'owner' && (path === '/v1/state' || path.startsWith('/v1/state?'))) return cachedState(config, path, { timeout: STATE_DEFAULT_TIMEOUT_MS, ...options });
+  if (method === 'GET' && auth === 'owner' && (path === '/v1/state' || path.startsWith('/v1/state?'))) {
+    const timeout = options.timeout ?? STATE_DEFAULT_TIMEOUT_MS;
+    return cachedState(config, path, { ...options, timeout });
+  }
   if (method !== 'GET') {
     // 写之前与写之后各推进一次代际：写进行中发起的读、写之前的在途读都不会在写之后被复用。
     generations.set(config.hubUrl, generationOf(config.hubUrl) + 1);

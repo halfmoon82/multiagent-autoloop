@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createDeviceStore } from '../../src/device-auth.mjs';
-import { createDeviceView } from '../src/device-view.mjs';
+import { createDeviceView, desktopDevicePath } from '../src/device-view.mjs';
 import { loadDesignManifest } from '../../src/design-baseline.mjs';
 import {
   createBindingStore,
@@ -67,6 +67,57 @@ test('source audit proxy preserves a structured upstream rejection', async () =>
   const response = await view(new Request('nomoto://console/api/source-audits', { method: 'POST' }));
   assert.equal(response.status, 400);
   assert.deepEqual(await response.json(), { error: '项目不在列表中' });
+});
+
+test('Mac 控制台/Hub 检查更新映射到设备只读镜像路由，不撞 App 的 APK 检查；交给会话处理映射到会话创建', async () => {
+  assert.equal(desktopDevicePath('GET', '/api/update-check'), '/api/mobile/console-update-check');
+  assert.equal(desktopDevicePath('GET', '/api/hub-update-check'), '/api/mobile/hub-update-check');
+  assert.equal(desktopDevicePath('POST', '/api/update-check'), null);
+  assert.equal(desktopDevicePath('POST', '/api/hub-update-check'), null);
+  assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions'), '/api/mobile/sessions');
+  const seen = [];
+  const view = createDeviceView({
+    consoleId: 'test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: 'https://bound.example' }), getDeviceToken: () => 'fixture-token' },
+    fetchImpl: async (url, init) => { seen.push({ url: String(url), token: init.headers['x-device-token'] }); return Response.json({ status: 'up-to-date' }); },
+  });
+  assert.equal((await view(new Request('nomoto://console/api/update-check?source=github'))).status, 200);
+  assert.equal((await view(new Request('nomoto://console/api/hub-update-check'))).status, 200);
+  assert.deepEqual(seen, [
+    { url: 'https://bound.example/api/mobile/console-update-check?source=github', token: 'fixture-token' },
+    { url: 'https://bound.example/api/mobile/hub-update-check', token: 'fixture-token' },
+  ]);
+});
+
+test('Mac 手动刷新各视图所需只读接口均已映射到设备路由，且不放开设备管理或写权限', () => {
+  const expectedReads = [
+    ['/api/state', '/api/mobile/api/state'],
+    ['/api/rules', '/api/mobile/api/rules'],
+    ['/api/projects', '/api/mobile/api/projects'],
+    ['/api/serial-progress', '/api/mobile/api/serial-progress'],
+    ['/api/session-archives', '/api/mobile/api/session-archives'],
+    ['/api/detours', '/api/mobile/api/detours'],
+    ['/api/project-usage', '/api/mobile/api/project-usage'],
+    ['/api/source-audits', '/api/mobile/api/source-audits'],
+    ['/api/archive', '/api/mobile/api/archive'],
+    ['/api/scheduling-sessions', '/api/mobile/api/sessions'],
+    ['/api/session-plugins', '/api/mobile/desktop-plugins'],
+    ['/api/dag-runs', '/api/mobile/api/dag-runs'],
+    ['/api/dag-runs/dagrun-demo-1', '/api/mobile/api/dag-runs/dagrun-demo-1'],
+    ['/api/dag-plan', '/api/mobile/dag-plan'],
+    ['/api/dag-preflight', '/api/mobile/dag-preflight'],
+    ['/api/admin/platform-models', '/api/mobile/admin/platform-models'],
+    ['/api/session-limit', '/api/mobile/session-limit'],
+    ['/api/session-closeout-setting', '/api/mobile/session-closeout-setting'],
+    ['/api/admin/service-restart', '/api/mobile/service-restart'],
+    ['/api/update-check', '/api/mobile/console-update-check'],
+    ['/api/hub-update-check', '/api/mobile/hub-update-check'],
+  ];
+  for (const [pathname, mapped] of expectedReads) {
+    assert.equal(desktopDevicePath('GET', pathname), mapped, `GET ${pathname}`);
+  }
+  assert.equal(desktopDevicePath('GET', '/api/devices'), null, '设备授权管理仅限网页端，Mac 端必须保持拒绝');
+  assert.equal(desktopDevicePath('POST', '/api/devices/bindings'), null, '设备绑定写接口必须保持拒绝');
 });
 
 function makeTempDir(prefix = 'nomoto-desktop-test-') {

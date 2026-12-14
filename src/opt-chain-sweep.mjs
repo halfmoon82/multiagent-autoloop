@@ -18,10 +18,13 @@ import {
   buildOptStagePrompt,
   buildSourceAuditCard,
   buildSourceAuditDagPlan,
+  extractDesignChallengeMaterial,
   formatOptStageFailures,
   isOptModelDetoured,
   nextOptStage,
   normalizeAuditDirections,
+  normalizeDesignChallengeMaterial,
+  OPT_CHALLENGE_PROPOSAL_PATH,
   OPT_MODES,
   OPT_SWEEP_RULE_NAME,
   optKey,
@@ -127,8 +130,13 @@ function expandFocusDirectory(project, relDir, out, depth = 0) {
   }
 }
 
-function resolveChainLockedFiles({ root, project, session, request, artifacts = null }) {
+function resolveChainLockedFiles({ root, project, session, request, artifacts = null, mode = null, sessionMessages = null }) {
   const locked = new Set();
+  const isDesignChallenge = (mode || request?.mode) === 'design-challenge';
+  let realProject = null;
+  try { realProject = project ? realpathSync.native(project) : null; } catch { realProject = null; }
+  const resolvedProject = project ? path.resolve(project) : null;
+
   const addCandidate = raw => {
     if (typeof raw !== 'string' || !raw.trim()) return;
     let normalized;
@@ -145,9 +153,55 @@ function resolveChainLockedFiles({ root, project, session, request, artifacts = 
     }
     if (/[/.]/.test(normalized) && !/\s/.test(normalized)) locked.add(normalized);
   };
+
+  // 设计挑战广谱引用扫描只收实际存在且位于项目内、<=5MB 的 docs/** 普通文件（拒绝符号链接逃逸与超限大文件）。
+  const addExistingRegularDoc = raw => {
+    if (locked.size >= 200 || typeof raw !== 'string' || !raw.trim() || !project || !realProject) return;
+    const cleaned = raw.trim().replace(/[?#][\s\S]*$/, '').replace(/^\.\//, '');
+    let normalized;
+    try { normalized = normalizeProjectPath(cleaned); } catch { return; }
+    if (!normalized || !normalized.startsWith('docs/') || normalized === OPT_CHALLENGE_PROPOSAL_PATH || isTransientIgnored(normalized)) return;
+    const abs = path.join(project, normalized);
+    try {
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > OPT_MAX_SNAPSHOT_DOC_BYTES) return;
+      if (!isWithin(realProject, realpathSync.native(abs))) return;
+      locked.add(normalized);
+    } catch { /* ignore missing/unreadable */ }
+  };
+
+  const scanMessageDocs = text => {
+    if (typeof text !== 'string' || !text) return;
+    for (const hit of text.matchAll(/\b(docs\/(?:design\/[A-Za-z0-9._/-]+|dag-plans\/[A-Za-z0-9._/-]+|[A-Za-z0-9._/-]*(?:prd|spec|design|issues|plan)[A-Za-z0-9._/-]*)\.(?:md|markdown|html?|json|png|svg|mjs))\b/gi)) {
+      addCandidate(hit[1]);
+    }
+    if (!isDesignChallenge) return;
+    for (const hit of text.matchAll(/file:\/\/([^\s"'<>)\]]+)/gi)) {
+      let decoded = hit[1].replace(/[?#][\s\S]*$/, '').replace(/[.,;:)\]'"`，。、；：！？]+$/, '');
+      try { decoded = decodeURIComponent(decoded); } catch { /* keep raw */ }
+      for (const base of [resolvedProject, realProject].filter(Boolean)) {
+        const rel = path.relative(base, decoded);
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+          addExistingRegularDoc(rel.replaceAll('\\', '/'));
+          break;
+        }
+      }
+    }
+    for (const hit of text.matchAll(/\]\(([^)\s]+)\)/g)) {
+      const target = hit[1].replace(/[?#][\s\S]*$/, '').replace(/^\.\//, '');
+      if (target.startsWith('docs/')) addExistingRegularDoc(target);
+    }
+    for (const hit of text.matchAll(/(?:^|[\s`"'(\[（【《：:,;，。、])(?:\.\/)?(docs\/[^\s`"'<>()\[\]{}（）【】《》，。、；：！？]+)/g)) {
+      addExistingRegularDoc(hit[1].replace(/[.,;:)\]'"`]+$/, ''));
+    }
+  };
+
   for (const item of Array.isArray(request?.focus) ? request.focus : []) addCandidate(item);
   for (const item of Array.isArray(artifacts) ? artifacts : []) {
     addCandidate(typeof item === 'string' ? item : item?.path);
+  }
+  for (const msg of Array.isArray(sessionMessages) ? sessionMessages : []) {
+    if (typeof msg?.text === 'string') scanMessageDocs(msg.text);
   }
   if (root && session && !/[/\\]/.test(session) && !session.includes('..')) {
     const sessDir = path.join(root, 'console-sessions');
@@ -179,13 +233,64 @@ function resolveChainLockedFiles({ root, project, session, request, artifacts = 
           addCandidate(typeof item === 'string' ? item : item?.path);
         }
         for (const msg of Array.isArray(archived?.messages) ? archived.messages : []) {
-          if (msg?.role !== 'agent' || typeof msg.text !== 'string') continue;
-          for (const hit of msg.text.matchAll(/\b(docs\/(?:design\/[A-Za-z0-9._/-]+|dag-plans\/[A-Za-z0-9._/-]+|[A-Za-z0-9._/-]*(?:prd|spec|design|issues|plan)[A-Za-z0-9._/-]*)\.(?:md|markdown|html?|json|png|svg|mjs))\b/gi)) addCandidate(hit[1]);
+          if (typeof msg?.text !== 'string') continue;
+          if (isDesignChallenge || msg?.role === 'agent') scanMessageDocs(msg.text);
         }
       } catch { /* ignore */ }
     }
   }
+  if (isDesignChallenge && project && realProject) {
+    const ledgerRel = 'docs/fix-ledger.jsonl';
+    const ledgerAbs = path.join(project, ledgerRel);
+    try {
+      const st = lstatSync(ledgerAbs);
+      if (!st.isSymbolicLink() && st.isFile() && st.size <= OPT_MAX_SNAPSHOT_DOC_BYTES && isWithin(realProject, realpathSync.native(ledgerAbs))) {
+        locked.add(ledgerRel);
+        for (const line of readFileSync(ledgerAbs, 'utf8').split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          let entry;
+          try { entry = JSON.parse(line); } catch { continue; }
+          if (!entry || entry.status === 'superseded' || !Array.isArray(entry.files)) continue;
+          for (const rel of entry.files) {
+            if (typeof rel === 'string' && rel.trim().replace(/^\.\//, '').startsWith('docs/')) {
+              addExistingRegularDoc(rel);
+            }
+          }
+        }
+      }
+    } catch { /* 台账缺失或不可读不影响冻结 */ }
+  }
   return [...locked].sort();
+}
+
+function loadArchivedChallengeSession(root, session) {
+  if (!root || !session || /[/\\]/.test(session) || session.includes('..')) return null;
+  const sessDir = path.join(root, 'console-sessions');
+  const sessFile = path.join(sessDir, `${session}.json`);
+  if (!existsSync(sessFile)) return null;
+  let archived;
+  try { archived = JSON.parse(readFileSync(sessFile, 'utf8')); }
+  catch { return null; }
+  if (!archived || typeof archived !== 'object') return null;
+  let designConfirm = archived.designConfirm || null;
+  if (!designConfirm) {
+    for (const confirmFile of [path.join(root, `${session}.design-confirm.json`), path.join(sessDir, `${session}.design-confirm.json`)]) {
+      if (!existsSync(confirmFile)) continue;
+      try { designConfirm = JSON.parse(readFileSync(confirmFile, 'utf8')); break; } catch { /* ignore */ }
+    }
+  }
+  const extraArtifacts = [];
+  const regFile = path.join(root, 'session-artifacts', `${session}.json`);
+  if (existsSync(regFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(regFile, 'utf8'));
+      if (Array.isArray(parsed)) extraArtifacts.push(...parsed);
+    } catch { /* ignore */ }
+  }
+  return {
+    session: designConfirm ? { ...archived, designConfirm } : archived,
+    artifacts: extraArtifacts,
+  };
 }
 
 export async function snapshotOptWorkspace(project, { git = defaultGit, isolated = false, lockedFiles = null, chain = null } = {}) {
@@ -427,7 +532,7 @@ function inspectRelativePathInRoot(rootReal, normalized) {
   return lastStat;
 }
 
-export async function createFrozenOptSnapshot(project, { chain = null, lockedFiles = null, git = defaultGit, removeSnapshot = removeWorktree, ownerRoot = null } = {}) {
+export async function createFrozenOptSnapshot(project, { chain = null, lockedFiles = null, challengeMaterial = null, git = defaultGit, removeSnapshot = removeWorktree, ownerRoot = null } = {}) {
   if (!project || !existsSync(project)) throw new Error('目标项目目录不存在，无法创建冻结快照');
   const projectRoot = realpathSync.native(project);
   let dotGitStat = null;
@@ -557,13 +662,28 @@ export async function createFrozenOptSnapshot(project, { chain = null, lockedFil
       }
     }
 
-    if (diffBuffer.length > 0 || copiedDocs.length > 0) {
+    let proposalPath = null;
+    if (isDesignChallenge && challengeMaterial && typeof challengeMaterial.content === 'string' && challengeMaterial.content.trim()) {
+      const normalizedProposal = normalizeProjectPath(challengeMaterial.path || OPT_CHALLENGE_PROPOSAL_PATH);
+      if (!normalizedProposal.startsWith('docs/')) throw new Error(`冻结快照拒绝异常方案物化路径：${normalizedProposal}`);
+      const proposalAbs = path.join(realSnapshot, normalizedProposal);
+      const proposalParent = path.posix.dirname(normalizedProposal);
+      if (proposalParent && proposalParent !== '.') inspectRelativePathInRoot(realSnapshot, proposalParent);
+      mkdirSync(path.dirname(proposalAbs), { recursive: true });
+      if (!isWithin(realSnapshot, realpathSync.native(path.dirname(proposalAbs)))) throw new Error(`冻结快照拒绝越界符号链接：${normalizedProposal}`);
+      if (lexicallyExists(proposalAbs) && lstatSync(proposalAbs).isSymbolicLink()) throw new Error(`冻结快照拒绝越界符号链接：${normalizedProposal}`);
+      writeFileSync(proposalAbs, challengeMaterial.content, { encoding: 'utf8', mode: 0o644 });
+      proposalPath = normalizedProposal;
+    }
+
+    if (diffBuffer.length > 0 || copiedDocs.length > 0 || proposalPath) {
       const dirtyStatus = await git(realSnapshot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
       const allUntracked = String(await git(realSnapshot, ['ls-files', '-z', '--others'])).split('\0').filter(Boolean);
       const checkPaths = new Set([
         ...parseStatusEntries(dirtyStatus).filter(e => !e.deleted).map(e => e.file),
         ...allUntracked,
         ...copiedDocs,
+        ...(proposalPath ? [proposalPath] : []),
       ]);
       for (const rel of checkPaths) {
         let normalized;
@@ -580,8 +700,17 @@ export async function createFrozenOptSnapshot(project, { chain = null, lockedFil
       'commit', '-q', '--allow-empty', '--no-verify', '--no-gpg-sign', '-m', `opt-chain frozen snapshot ${dirName}`,
     ], { env: SNAPSHOT_COMMIT_ENV });
 
+    const frozenDocsSet = new Set(copiedDocs);
+    if (isDesignChallenge) {
+      for (const rel of effectiveLocked) {
+        let normalized;
+        try { normalized = normalizeProjectPath(rel); } catch { continue; }
+        if (!normalized.startsWith('docs/') || normalized === proposalPath) continue;
+        if (existsSync(path.join(realSnapshot, normalized))) frozenDocsSet.add(normalized);
+      }
+    }
     const [snapshotCommit, snapshotTree] = String(await git(realSnapshot, ['rev-parse', 'HEAD', 'HEAD^{tree}'])).trim().split(/\r?\n/);
-    return { snapshotPath: realSnapshot, snapshotCommit, baseline: snapshotTree };
+    return { snapshotPath: realSnapshot, snapshotCommit, baseline: snapshotTree, proposalPath, frozenDocs: [...frozenDocsSet].sort() };
   } catch (error) {
     if (createdOwnedMarker) {
       try {
@@ -896,6 +1025,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
   const evidence = chain => atomic(chain.evidencePath, {
     id: chain.id, mode: chain.mode || 'source-audit', backgroundAudit: Boolean(chain.backgroundAudit),
     project: chain.project, snapshotPath: chain.snapshotPath || null, snapshotCommit: chain.snapshotCommit || null,
+    proposalPath: chain.proposalPath || null, frozenDocs: chain.frozenDocs || [],
     session: chain.session ?? null, planDigest: chain.planDigest ?? null,
     resumedFrom: chain.resumedFrom || null, lockedFiles: chain.lockedFiles || [],
     directions: chain.directions || [], request: chain.request, roster: chain.roster,
@@ -1032,7 +1162,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     if (chain.attempt >= MAX_ATTEMPTS) terminal(chain, `单棒异常重试达到上限：${formatOptStageFailures(chain, cleanReason)}`);
     else { chain.attempt++; chain.eventNo = null; chain.eventId = null; chain.readFailures = 0; chain.deliveryFailures = 0; }
   }
-  async function initialize(state, chain) {
+  async function initialize(state, chain, { challengeMaterial = null } = {}) {
     let environment = null;
     try {
       environment = await readEnvironment();
@@ -1040,12 +1170,16 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       if (chain.roster.mode === 'unavailable') terminal(chain, chain.roster.note);
       else {
         if (customSnapshot) {
-          chain.baseline = await customSnapshot(chain.project, { isolated: true, lockedFiles: chain.lockedFiles, chain });
+          chain.baseline = await customSnapshot(chain.project, { isolated: true, lockedFiles: chain.lockedFiles, chain, challengeMaterial });
+          if (challengeMaterial?.path) chain.proposalPath = challengeMaterial.path;
+          chain.frozenDocs = (chain.lockedFiles || []).filter(f => String(f || '').startsWith('docs/'));
         } else {
-          const frozen = await createFrozenOptSnapshot(chain.project, { chain, lockedFiles: chain.lockedFiles, git, removeSnapshot, ownerRoot: root });
+          const frozen = await createFrozenOptSnapshot(chain.project, { chain, lockedFiles: chain.lockedFiles, challengeMaterial, git, removeSnapshot, ownerRoot: root });
           chain.snapshotPath = frozen.snapshotPath;
           chain.snapshotCommit = frozen.snapshotCommit;
           chain.baseline = frozen.baseline;
+          if (frozen.proposalPath) chain.proposalPath = frozen.proposalPath;
+          chain.frozenDocs = frozen.frozenDocs || [];
         }
         const checkpoint = await recoverCheckpoint(Object.values(state.chains), {
           effectiveMode: chain.mode,
@@ -1073,7 +1207,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     save(state);
     return environment;
   }
-  async function register({ session = null, project, request, consoleUrl, mode, backgroundAudit = false, deferStart = false, planDigest = null, directions, triggerSource = null, artifacts = null }) {
+  async function register({ session = null, project, request, consoleUrl, mode, backgroundAudit = false, deferStart = false, planDigest = null, directions, triggerSource = null, artifacts = null, challengeMaterial, sessionMessages = null }) {
     const effectiveMode = mode || request?.mode || 'source-audit';
     if (!OPT_MODES.includes(effectiveMode)) throw new Error('opt-chain: mode 无效');
     const isBackgroundAudit = effectiveMode === 'source-audit' && (backgroundAudit === true || !session);
@@ -1082,6 +1216,36 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     if (!path.isAbsolute(project || '')) throw new Error('opt-chain 缺少原设计会话或目标工作区');
     request = validateOptRequest(request);
     if (consoleUrl !== undefined) consoleUrl = localConsoleUrl(consoleUrl);
+    if (effectiveMode === 'design-challenge' && planDigest && request.digest && String(planDigest).trim() !== String(request.digest).trim()) {
+      throw new Error('设计挑战 planDigest 与 request.digest 不一致，拒绝发起盲审');
+    }
+    let effectiveDigest = planDigest || request.digest || null;
+    let resolvedMaterial = null;
+    if (effectiveMode === 'design-challenge') {
+      if (challengeMaterial !== undefined) {
+        resolvedMaterial = normalizeDesignChallengeMaterial(challengeMaterial, { expectedDigest: effectiveDigest });
+        effectiveDigest ||= resolvedMaterial.digest;
+      } else {
+        const archived = loadArchivedChallengeSession(root, session);
+        if (archived) {
+          const mergedArtifacts = [...(Array.isArray(artifacts) ? artifacts : []), ...archived.artifacts];
+          const extracted = extractDesignChallengeMaterial(archived.session, { artifacts: mergedArtifacts });
+          const isRealDigest = typeof effectiveDigest === 'string' && /^[0-9a-f]{24}$/.test(effectiveDigest);
+          if (extracted.hasPlan) {
+            if (!effectiveDigest) {
+              resolvedMaterial = extracted;
+              effectiveDigest = extracted.digest;
+            } else if (extracted.digest === effectiveDigest) {
+              resolvedMaterial = extracted;
+            } else if (isRealDigest) {
+              throw new Error('设计挑战方案正文摘要与请求 digest 不一致（方案已变更），拒绝发起盲审');
+            }
+          } else if (!effectiveDigest || isRealDigest) {
+            throw new Error('设计挑战缺少成型方案正文，拒绝发起空哈希盲审');
+          }
+        }
+      }
+    }
     return locked(async () => {
       const state = readState(root);
       const result = { dispatched: [], reported: [], errors: [] };
@@ -1095,7 +1259,6 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         }
       }
       // 同一设计会话同一方案版本：活跃或已完成时幂等复用；先前失败允许重新发起新尝试。
-      const effectiveDigest = planDigest || request.digest || null;
       if (effectiveMode === 'design-challenge' && effectiveDigest) {
         const existing = entries.find(c => c.mode === 'design-challenge' && c.session === session && c.project === project
           && (c.planDigest === effectiveDigest || c.request?.digest === effectiveDigest)
@@ -1119,7 +1282,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         if (oldest.snapshotPath) reclaimSnapshot({ project: oldest.project, worktree: oldest.snapshotPath, chain: oldest, reason: 'state-limit-evict' });
         delete state.chains[oldest.id];
       }
-      const lockedFiles = resolveChainLockedFiles({ root, project, session, request, artifacts });
+      const lockedFiles = resolveChainLockedFiles({ root, project, session, request, artifacts, mode: effectiveMode, sessionMessages });
       const chain = {
         id,
         mode: effectiveMode,
@@ -1138,7 +1301,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         evidence: [],
         evidencePath: path.join(directory, `${id}.json`),
       };
-      if (planDigest) chain.planDigest = String(planDigest);
+      if (effectiveDigest) chain.planDigest = String(effectiveDigest);
       if (isBackgroundAudit) chain.directions = normalizeAuditDirections(directions || request.directions);
       if (triggerSource) chain.triggerSource = String(triggerSource);
       if (consoleUrl) chain.consoleUrl = consoleUrl;
@@ -1150,7 +1313,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         setImmediate(() => { void sweep().catch(error => console.error('后台源码体检启动失败：', redactOptText(error.message, 500))); });
         return structuredClone(chain);
       }
-      const initialEnvironment = await initialize(state, chain);
+      const initialEnvironment = await initialize(state, chain, { challengeMaterial: resolvedMaterial });
       await deliver(state, chain, result, initialEnvironment);
       if (chain.status === 'active') {
         await ensureSweepRuleResumed();

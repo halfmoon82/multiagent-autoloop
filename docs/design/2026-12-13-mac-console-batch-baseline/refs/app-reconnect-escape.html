@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>App 连不上页：立即重试与切换控制台（#975）设计参考</title>
+<style>body{font:14px -apple-system,sans-serif;margin:24px;color:#222;max-width:402px}.card{border:1px solid #ddd;border-radius:12px;padding:14px;margin:12px 0}.primary{background:#0F3D2E;color:#fff;border:0;border-radius:8px;padding:8px 14px}.secondary{background:#fff;border:1px solid #0F3D2E;color:#0F3D2E;border-radius:8px;padding:8px 14px}.hint{color:#666;font-size:12px}.err{color:#b00020}.list div{padding:8px;border-bottom:1px solid #eee}</style></head>
+<body>
+<h1>App「连不上」页四种状态</h1>
+<h2>unreachable</h2>
+<div class="card"><p>长时间连不上：已切换到中台不可达。原页面状态已保留。</p><button class="primary">立即重试</button> <button class="secondary">切换控制台</button><p class="hint">恢复后自动回到原来的页面，不停留在错误页。</p></div>
+<h2>retrying</h2>
+<div class="card"><p>长时间连不上……</p><button class="primary" disabled>正在重试…</button> <button class="secondary">切换控制台</button></div>
+<h2>retry-failed</h2>
+<div class="card"><p>长时间连不上……</p><button class="primary">立即重试</button> <button class="secondary">切换控制台</button><p class="err">11:42:08 重试失败：原因</p></div>
+<h2>console-switcher</h2>
+<div class="card"><b>选择控制台</b><div class="list"><div>公司（当前 · 连不上）</div><div>家里</div></div><p class="hint">点另一台即切换，不需重新绑定；返回回到连不上页。</p></div>
+<p>「立即重试」任何状态下都真正发起一次探测并给出可见结果；「切换控制台」复用现有控制台列表与整页切换。决策出处：主人 2026-12-13 会话第 20 轮。</p>
+</body></html>

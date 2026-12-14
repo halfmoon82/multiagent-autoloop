@@ -13,6 +13,7 @@ import {
 } from './card-router.mjs';
 import { createCardFilterStore, CardFilterError } from './card-filter-store.mjs';
 import {
+  createCardDelegateStore,
   delegateOpenCard,
   resolveDelegateProject,
   resolveProjectFromRunCwd,
@@ -206,6 +207,7 @@ export function createCardRouting({
 } = {}) {
   const initialSnapshot = loadSnapshot(persistFile);
   store = store || createCardFilterStore(initialSnapshot);
+  const resolvedDelegateStore = delegateStore || (root ? createCardDelegateStore({ file: path.join(root, 'card-delegates.json') }) : null);
   const incidents = new Map(); // 同因重复工程故障合并留痕：incidentKey -> sanitized trace
   const restoreIncidents = list => {
     incidents.clear();
@@ -351,7 +353,7 @@ export function createCardRouting({
       const reason = resolutionMeta?.reason || '无法确定已登记的合法项目工作区';
       writeDelegateAudit({
         root: root || resolutionMeta?.root || null,
-        store: delegateStore,
+        store: resolvedDelegateStore,
         onAudit,
         entry: {
           at: new Date(ts).toISOString(),
@@ -391,7 +393,7 @@ export function createCardRouting({
         card: effectiveCard,
         postEvent,
         resolveCard,
-        ...(delegateStore ? { store: delegateStore } : {}),
+        ...(resolvedDelegateStore ? { store: resolvedDelegateStore } : {}),
         ...(root ? { root, projectRoots, rulesFile, consoleDir, requireProject } : (resolveProject ? { resolveProject: resolutionMeta ? () => resolutionMeta : (resolvedProject ? () => resolvedProject : resolveProject) } : {})),
         ...(onAudit ? { onAudit } : {}),
       });
@@ -422,6 +424,7 @@ export function createCardRouting({
 
   const routing = {
     store,
+    delegateStore: resolvedDelegateStore,
     // 对一批 open 卡路由；返回已自动退回的卡 id。单卡失败不影响其他卡；并发调用合并，防止重叠轮询重复派发。
     async routeOpenCards(cards = []) {
       if (running) return running;
@@ -515,19 +518,27 @@ export function createCardRouting({
   return routing;
 }
 
-// 进程内按数据目录共享同一装配（notifier 与 server 各自拿到同一个 store）。
+// 进程内按数据目录共享同一装配（notifier 与 server 各自拿到同一个 store 与持久化台账）。
 const registry = new Map();
 export function getCardRouting(config, overrides = {}) {
   if (!config?.root) return null;
   const key = path.resolve(config.root);
-  if (!registry.has(key)) {
+  const requestedStore = overrides.delegateStore || config.cardDelegateStore || null;
+  const requestedHubUrl = config.hubUrl || null;
+  const hasOverrides = Object.keys(overrides).length > 0;
+  const existing = registry.get(key);
+  const shouldRebuild = !existing
+    || hasOverrides
+    || (requestedStore && requestedStore !== existing.delegateStore)
+    || (requestedHubUrl && requestedHubUrl !== existing.hubUrl);
+  if (shouldRebuild) {
     const defaultActive = overrides.defaultActive ?? true;
     const eagerActivate = overrides.eagerActivate ?? Boolean(config?.hubUrl || overrides.defaultActive === true);
-    registry.set(key, createCardRouting({
+    const delegateStore = requestedStore || createCardDelegateStore({ file: path.join(key, 'card-delegates.json') });
+    const routing = createCardRouting({
       persistFile: path.join(key, 'card-router', 'store.json'),
       postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
       resolveCard: (cardId, reason) => hubRequest(config, `/v1/cards/${cardId}/resolve`, { method: 'POST', body: { reason } }),
-      delegateStore: config.cardDelegateStore,
       root: key,
       projectRoots: config.projectRoots,
       rulesFile: config.rulesFile || null,
@@ -541,9 +552,11 @@ export function getCardRouting(config, overrides = {}) {
       defaultActive,
       eagerActivate,
       ...overrides,
-    }));
+      delegateStore,
+    });
+    registry.set(key, { routing, delegateStore, hubUrl: requestedHubUrl });
   }
-  return registry.get(key);
+  return registry.get(key).routing;
 }
 
 export { CardFilterError };

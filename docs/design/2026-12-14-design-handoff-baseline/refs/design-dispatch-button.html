@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>设计会话一键派发给调度会话（#1010）设计参考 r2</title>
+<style>
+body{font:14px -apple-system,"PingFang SC",sans-serif;margin:24px;color:#222;max-width:760px;background:#fafbfc}
+h1{font-size:18px}h2{font-size:14px;color:#555;margin-top:28px}
+.bar{background:#fff;border:1px solid #d9dde3;border-radius:10px;padding:10px 14px;margin:10px 0;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.info strong{display:block}.info .meta{color:#666;font-size:12px;margin-top:2px}
+.btns{display:flex;gap:8px}
+.btn{border:1px solid #c8cdd4;border-radius:6px;background:#fff;padding:5px 12px;font-size:13px}
+.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+.green{background:#16a34a;border-color:#16a34a;color:#fff}
+.gray{background:#eef0f3;border-color:#d9dde3;color:#9aa1ab}
+.reason{font-size:12px;color:#8a5a00;background:#fff7e6;border:1px solid #f0c36d;border-radius:6px;padding:6px 10px;margin:-4px 0 10px}
+.ok{font-size:12px;color:#0a7d32;margin:-4px 0 10px}.err{font-size:12px;color:#b00020;margin:-4px 0 10px}
+.link{color:#2563eb;text-decoration:underline}
+.phone{width:402px;border:1px solid #ccc;border-radius:22px;background:#fff;padding:12px}
+</style></head>
+<body>
+<h1>设计会话顶栏：「确认计划 · 放行落盘」放行后，同一位置换成「派发调度会话」</h1>
+<p>按钮位置不变，两颗按钮不会同时出现。放行前显示「确认计划 · 放行落盘」；放行后同一位置变成「派发调度会话」。条件不够时置灰并写原因，条件够了变绿。网页、Mac 客户端、手机 App 一致。</p>
+
+<h2>approve-plan（1440x900）：放行前，原按钮照旧</h2>
+<div class="bar"><div class="info"><strong>设计方案把关</strong><div class="meta">阶段：方案评审中 · 未放行落盘</div></div>
+<div class="btns"><button class="btn">启动设计挑战</button><button class="btn primary">确认计划 · 放行落盘</button></div></div>
+
+<h2>dispatch-gray：已放行，但落盘或登记还没完成，同一位置换成灰色的「派发调度会话」</h2>
+<div class="bar"><div class="info"><strong>设计方案把关</strong><div class="meta">阶段：已放行落盘</div></div>
+<div class="btns"><button class="btn">启动设计挑战</button><button class="btn gray" disabled>派发调度会话</button></div></div>
+<div class="reason">还不能派发：计划文件还没标记为已确认（落盘与登记完成后自动变绿）</div>
+
+<h2>dispatch-green：条件具备，按钮变绿</h2>
+<div class="bar"><div class="info"><strong>设计方案把关</strong><div class="meta">阶段：已放行落盘 · 计划已确认</div></div>
+<div class="btns"><button class="btn">启动设计挑战</button><button class="btn green">派发调度会话</button></div></div>
+<div class="ok">点击后交给本项目进行中的调度会话；没有就新建一个</div>
+
+<h2>dispatching：投递中，防重复点击</h2>
+<div class="bar"><div class="info"><strong>设计方案把关</strong></div>
+<div class="btns"><button class="btn">启动设计挑战</button><button class="btn green" disabled style="opacity:.6">正在派发…</button></div></div>
+
+<h2>dispatched：已派发，按钮置灰写「已派发」，可跳转，重复点不再投递</h2>
+<div class="bar"><div class="info"><strong>设计方案把关</strong></div>
+<div class="btns"><button class="btn">启动设计挑战</button><button class="btn gray" disabled>已派发</button></div></div>
+<div class="ok">计划已交给调度会话「multiagent-autoloop 调度」 · <span class="link">打开调度会话</span></div>
+
+<h2>dispatch-failed：失败如实提示，按钮恢复绿色可重试</h2>
+<div class="bar"><div class="info"><strong>设计方案把关</strong></div>
+<div class="btns"><button class="btn">启动设计挑战</button><button class="btn green">派发调度会话</button></div></div>
+<div class="err">没派出去：调度会话已关闭且新建失败，请稍后重试。</div>
+
+<h2>402x874：手机 App 同口径（设计会话卡片的同一按钮位）</h2>
+<div class="phone"><div class="btns"><button class="btn">启动设计挑战</button><button class="btn green">派发调度会话</button></div></div>
+
+<p>规则：「派发调度会话」与「确认计划 · 放行落盘」占同一个按钮位，按是否已放行二选一显示；变绿条件 = 已放行且计划文件已标记为已确认；投递内容 = 已确认计划的口令，与手动复制粘贴一致；同一计划同一摘要只投一次。决策出处：主人 2026-12-14 调度会话第 36 轮「放在确认计划落盘的同一个位置……条件不具备时可以置灰，条件具备之后再变绿」。</p>
+</body></html>

@@ -7,6 +7,10 @@
   <meta name="description" content="NoMoTo 是基于 Agent Autoloop 的本地 AI Agent 调度控制台与随身决策终端。支持 Codex、Claude Code、Antigravity、WorkBuddy 多工具异构路由、最多 5 路隔离 worktree 并行 DAG 开发、独立代码审阅、后台无模型自愈与跨端拍板。">
   <meta name="robots" content="index,follow,max-snippet:-1,max-image-preview:large">
   <link rel="canonical" href="https://nomoto.socialmore.net/">
+  <link rel="alternate" hreflang="zh-CN" href="https://nomoto.socialmore.net/">
+  <link rel="alternate" hreflang="en" href="https://nomoto.socialmore.net/en.html">
+  <link rel="alternate" hreflang="x-default" href="https://nomoto.socialmore.net/">
+  <!-- 设计基线 public-landing-summary：docs/2026-12-13-nomoto-ade-landing-preview.html / docs/2026-12-13-nomoto-ade-landing-preview-en.html -->
   <meta name="theme-color" content="#f6f8f5">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="zh_CN">
@@ -27,11 +31,14 @@
         "name": "NoMoTo",
         "alternateName": "NoMoTo 本地 AI Agent 调度控制台",
         "applicationCategory": "DeveloperApplication",
+        "inLanguage": "zh-CN",
+        "keywords": "ADE, Agent Development Environment, 智能体开发环境, 多 Agent 调度, 并行 DAG 开发, 独立代码审阅",
+        "publisher": { "@id": "https://nomoto.socialmore.net/#organization" },
         "operatingSystem": "macOS, Linux, Android",
-        "softwareVersion": "2.1.0",
+        "softwareVersion": "2.2.0",
         "url": "https://nomoto.socialmore.net/",
         "downloadUrl": "https://nomoto.socialmore.net/#download",
-        "codeRepository": "https://github.com/halfmoon82/nomoto",
+        "codeRepository": "https://github.com/halfmoon82/multiagent-autoloop",
         "isBasedOn": "https://github.com/KKKKhazix/agent-autoloop",
         "description": "NoMoTo 是运行在开发者本机的多 AI 编程 Agent 调度控制面与随身决策终端，站在开源 Agent Autoloop 中台之上，统一调度 Codex、Claude Code、Antigravity、WorkBuddy 等执行者完成隔离 worktree 并行 DAG 开发、后台工程自愈、占座独立审阅与最小门禁人工拍板。",
         "offers": {
@@ -52,13 +59,14 @@
       {
         "@type": "FAQPage",
         "@id": "https://nomoto.socialmore.net/#faq-schema",
+        "inLanguage": "zh-CN",
         "mainEntity": [
           {
             "@type": "Question",
             "name": "NoMoTo 是什么？解决什么核心问题？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "NoMoTo（意为 no more laptop / no more tool）是运行在开发者本地环境的 AI Agent 调度控制台与跨端决策终端。它重点解决两大研发痛点：一是复杂长链开发任务中途环境、权限、频限、测试卡点密集，人一离开电脑任务就停摆；二是多家 AI 编程工具各自为政，额度触顶或跨工具独立审阅时被迫靠人工复制粘贴和盯屏值守。"
+              "text": "NoMoTo（意为 no more tool）是运行在开发者本地环境的 AI Agent 调度控制台与跨端决策终端。它重点解决两大研发痛点：一是复杂长链开发任务中途环境、权限、频限、测试卡点密集，人一离开电脑任务就停摆；二是多家 AI 编程工具各自为政，额度触顶或跨工具独立审阅时被迫靠人工复制粘贴和盯屏值守。"
             }
           },
           {
@@ -116,7 +124,38 @@
               "@type": "Answer",
               "text": "绝不会。在 NoMoTo 的授权契约中，代码合并绝不等于部署、发版、打正式 tag、生产数据变更或真实调度规则改写；所有对外发布、服务重启与不可逆操作都保留独立人工授权门禁。"
             }
+          },
+          {
+            "@type": "Question",
+            "name": "NoMoTo 属于哪类工具？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "NoMoTo 属于 ADE（Agent Development Environment，智能体开发环境）类产品。它把任务合同、隔离 worktree、独立审阅和合并门禁串成一条交付链，而不是只做某一次对话或某一个 Agent 的看板。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "NoMoTo 和 Orca、Mira 有什么区别？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "三家都能跑任务。NoMoTo 以任务交付链为默认工作单位，并把硬权限矩阵、独立审阅/合并门禁、设计基线门禁和成本/决策台账做成代码流程；Orca 的桌面体验、Agent 选择、Bots 连接器和远程能力更强；Mira 的多人协作和多模型统一入口更强。资料截至 2026-12-13，以各自官网/GitHub 为准。"
+            }
           }
+        ]
+      },
+      {
+        "@type": "Organization",
+        "@id": "https://nomoto.socialmore.net/#organization",
+        "name": "NoMoTo",
+        "url": "https://nomoto.socialmore.net/",
+        "sameAs": ["https://github.com/halfmoon82/multiagent-autoloop"]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "@id": "https://nomoto.socialmore.net/#breadcrumb",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "NoMoTo", "item": "https://nomoto.socialmore.net/" },
+          { "@type": "ListItem", "position": 2, "name": "正式版下载", "item": "https://nomoto.socialmore.net/#download" }
         ]
       }
     ]
@@ -377,9 +416,35 @@
       .intro { padding-block: 2.1rem 1.8rem; }
       main section:not(.intro) { padding-block: 1.75rem 1.9rem; }
     }
+    .ade-def { margin:.6rem 0 .2rem; padding:.7rem .9rem; border-left:4px solid var(--accent); background:var(--soft-warm); border-radius:.45rem; color:#3c4a42; }
+    .ade-compare-title { margin:1.3rem 0 .35rem; font-size:1.15rem; }
+    .ade-compare table { min-width:820px; }
+    .ade-compare caption { text-align:left; padding:.55rem .7rem; color:var(--muted); font-size:.76rem; }
+    .ade-compare td, .ade-compare th { font-size:.82rem; }
+    .stats-numbers { display:flex; flex-wrap:wrap; gap:.8rem 1.2rem; margin:.35rem 0 .15rem; }
+    .stats-numbers span { font-size:.9rem; color:var(--muted); }
+    .stats-numbers b { font-size:1.35rem; color:var(--accent-ink); margin-right:.2rem; }
+    .demo-title { margin:1.4rem 0 .35rem; font-size:1.15rem; }
+    .demo-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.8rem; margin-top:.7rem; }
+    .demo-card { border:1px solid var(--line); border-radius:.8rem; background:var(--card); padding:.8rem; }
+    .demo-card h4 { margin:.6rem 0 .25rem; font-size:.95rem; }
+    .demo-card p { margin:0; color:var(--muted); font-size:.84rem; }
+    .demo-poster { aspect-ratio:16/9; border-radius:.55rem; background:linear-gradient(135deg,#174b39,#3f6f58 55%,#d9e7dc); color:#fff; display:flex; flex-direction:column; justify-content:flex-end; padding:.65rem; }
+    .demo-poster span { font-weight:750; font-size:.85rem; }
+    .demo-poster small { opacity:.85; font-size:.68rem; }
+    .lang-switch { display:inline-block; margin-left:.4rem; padding:.1rem .5rem; border:1px solid var(--line); border-radius:999px; font-size:.76rem; text-decoration:none; color:var(--accent); }
+    @media (max-width:900px) { .demo-grid { grid-template-columns:1fr 1fr; } }
+    @media (max-width:620px) { .demo-grid { grid-template-columns:1fr; } }
+    .session-design-title { margin:1.4rem 0 .35rem; font-size:1.15rem; }
+    .session-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.8rem; margin-top:.7rem; }
+    .session-card { border:1px solid var(--line); border-radius:.8rem; background:var(--card); padding:.8rem; }
+    .session-card h4 { margin:.55rem 0 .25rem; font-size:.95rem; }
+    .session-card p { margin:0; color:var(--muted); font-size:.84rem; }
+    @media (max-width:900px) { .session-grid { grid-template-columns:1fr 1fr; } }
+    @media (max-width:620px) { .session-grid { grid-template-columns:1fr; } }
   </style>
 </head>
-<body>
+<body data-surface-id="public-landing-summary">
   <header>
     <div class="wrap">
       <a class="brand" href="#top"><img src="data:image/png;base64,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" alt="NoMoTo 标志" width="34" height="34">NoMoTo</a>
@@ -392,6 +457,7 @@
         <a href="#quickstart">快速上手</a>
         <a href="#faq">常见问题</a>
         <a href="#download">正式版下载</a>
+        <a class="lang-switch" href="en.html" hreflang="en" lang="en">English</a>
       </nav>
     </div>
   </header>
@@ -403,15 +469,17 @@
         <span class="eyebrow">Open-Source Local AI Agent Control Plane · 基于 Agent Autoloop</span>
         <h1 id="product-name">NoMoTo</h1>
         <p class="lead">本地运行的 AI Agent 调度控制台与随身决策终端——让 Agent 替人守夜推进，而不是人守在电脑前伺候 Agent。</p>
+        <p class="summary-def" style="margin-top:.7rem"><strong>官方下载站：</strong><a href="https://nomoto.socialmore.net/">https://nomoto.socialmore.net/</a>——最新正式版安装包、SHA-256 校验值与安装手册均在此，GitHub Releases 为备用源。</p>
         <p class="summary-def">
-          <strong>NoMoTo</strong>（<em>no more laptop / no more tool</em>）是面向重度使用多款 AI 编程工具的开发者与技术负责人的<strong>本地多 Agent 研发控制面</strong>。它站在开源事件中台 <a href="https://github.com/KKKKhazix/agent-autoloop" rel="noopener">Agent Autoloop</a> 之上，把 Codex、Claude Code、Antigravity、WorkBuddy 等异构执行者按<strong>有向无环图（DAG）</strong>组织到各自隔离的 <code>git worktree</code> 中并行开发、后台无模型自愈、占座独立审阅并自动收口；你可以通过网页、macOS 菜单栏客户端或 Android App 随时查看进度，只在真正涉及产品方向、隐私、财务与对外授权的时刻点卡拍板。
+          <strong>NoMoTo</strong>（<em>no more tool</em>）是面向重度使用多款 AI 编程工具的开发者与技术负责人的<strong>本地多 Agent 研发控制面</strong>。它站在开源事件中台 <a href="https://github.com/KKKKhazix/agent-autoloop" rel="noopener">Agent Autoloop</a> 之上，把 Codex、Claude Code、Antigravity、WorkBuddy 等异构执行者按<strong>有向无环图（DAG）</strong>组织到各自隔离的 <code>git worktree</code> 中并行开发、后台无模型自愈、占座独立审阅并自动收口；你可以通过网页、macOS 菜单栏客户端或 Android App 随时查看进度，只在真正涉及产品方向、隐私、财务与对外授权的时刻点卡拍板。
         </p>
+        <p class="ade-def"><strong>品类定位：</strong>NoMoTo 属于 <strong>ADE（Agent Development Environment，智能体开发环境）类产品</strong>：以任务合同和交付链为默认工作单位，而不是只做某一次对话或某一个 Agent 的看板。</p>
         <div class="quote-strip">
           <strong>「连接」与「委托」的分水岭：</strong>远程桌面解决的是「连接」——让你随时随地在手机小屏上看电脑终端；NoMoTo 解决的是「委托」——让你可以合上电脑离开书房，后台持续推进多路研发与审阅，只在必须由人拍板时用一张说人话的决策卡把事办完。
         </div>
         <div class="links">
-          <a class="primary" href="#download">下载正式版本（v2.1.0）</a>
-          <a class="star-btn" href="https://github.com/halfmoon82/nomoto" rel="noopener">★ 在 GitHub 打星</a>
+          <a class="primary" href="#download">下载正式版本（v2.2.0）</a>
+          <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ 在 GitHub 打星</a>
           <a class="ghost-btn" href="#quickstart">3 分钟 Agent 自助安装</a>
         </div>
         <dl class="key-facts" aria-label="NoMoTo 核心工程事实">
@@ -497,6 +565,29 @@
             </tbody>
           </table>
         </div>
+        <h3 class="ade-compare-title">ADE 同类产品对比</h3>
+        <p class="sec-intro">三家都能跑任务；差别在默认工作单位、无人值守闭环和审阅/合并门禁。下表只写公开资料能支持的事实；完整代码与文档证据见 <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-comparison.md" rel="noopener">完整对比</a>，来源清单见 <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-sources.md" rel="noopener">来源存证</a>。</p>
+        <div class="table-wrap ade-compare" role="region" aria-label="ADE 同类产品对比" tabindex="0">
+          <table>
+            <caption>资料截至 2026-12-13，以官网/GitHub 为准</caption>
+            <thead><tr><th scope="col">维度</th><th scope="col">NoMoTo</th><th scope="col">Orca（欧卡）</th><th scope="col">Mira</th></tr></thead>
+            <tbody>
+              <tr><td><strong>默认工作单位</strong></td><td><strong>任务交付链</strong>：任务合同 → DAG → 隔离 worktree → 独立审阅 → 合并</td><td>Agent/工作区；Bots 可接 Slack/Linear/GitHub</td><td>团队空间/多人协作</td></tr>
+              <tr><td><strong>执行层</strong></td><td>ACP + CLI：Codex、Claude Code、Antigravity、WorkBuddy；Hub worker 后台 ACP</td><td>Claude、Codex、Copilot、Cursor、Antigravity、Grok、Muse、Pi、OpenCode 等</td><td>统一多模型/Agent 入口；执行细节公开资料未说明</td></tr>
+              <tr><td><strong>编排</strong></td><td>DAG 是默认模型：依赖、串行链、最多 5 路 worktree、节点分档、卡住巡检、收口</td><td>Run/Task/Dispatch/worker/decision gate；Task 支持依赖；实验性</td><td>AI 分诊、跨会话 @ 交接；是否 DAG 公开资料未说明</td></tr>
+              <tr><td><strong>无人值守</strong></td><td>事件规则、Cron、后台自愈、频限绕行、重试上限、升级纪律、链收口</td><td>Bots 定时/事件触发（Slack/Linear/GitHub/cron/RRULE）；需电脑常开或远程 server</td><td>云端/团队空间；定时/事件细节公开资料未说明</td></tr>
+              <tr><td><strong>独立审阅 / 合并</strong></td><td>非作者 reviewer、P0–P3 分级、review-claim 占座、按受审 SHA 合并、返工最多 3 轮</td><td>Diff/行内评论、GitHub/GitLab PR 审阅、GitHub auto-merge；公开资料未强调独立审阅/占座合并</td><td>公开资料未说明</td></tr>
+              <tr><td><strong>权限 / 安全</strong></td><td>代码级权限矩阵；强制 on-request + workspace-write；专用 CODEX_HOME；权限审计</td><td>聊天权限模式；默认 Full access；权限由 Agent 决定，官方明确“不是保证”</td><td>团队/云端权限；代码级细节公开资料未说明</td></tr>
+              <tr><td><strong>设计 / 交付门禁</strong></td><td>设计清单、哈希冻结、一次批准、verifier、批准后才拆 DAG</td><td>Design Mode 辅助改 UI；公开资料未强调设计批准哈希门禁</td><td>公开资料未说明</td></tr>
+              <tr><td><strong>客户端 / 协作</strong></td><td><strong>Web + macOS DMG + Android APK</strong>；产品语言决策卡；本地单机/小团队，团队多人协作弱于 Slack/Mira</td><td>macOS/Windows/Linux + iOS/Android；Slack/Linear/GitHub Bots；团队可达</td><td>macOS/Windows/Linux + 移动端；多人协作/团队空间</td></tr>
+              <tr><td><strong>成本 / 台账</strong></td><td>按轮次/节点/项目对账；Codex 官价估算；fix-ledger 决策台账</td><td>用量百分比、账号自动切换、usage tracking；公开资料未强调按任务成本台账</td><td>订阅/额度/团队计费；细节以官网为准</td></tr>
+              <tr><td><strong>开源 / 部署 / 价格</strong></td><td>MIT；本地自托管；软件免费，模型费用自带</td><td>MIT；开源桌面，可自托管/远程；软件免费，模型费用自带</td><td>闭源；本地免费空间 + 团队/云端/额度付费</td></tr>
+              <tr><td><strong>适合谁</strong></td><td>重视本地数据、硬权限、独立审阅/合并门禁、无人值守闭环的开发者/技术负责人</td><td>想要开放可改、桌面体验强、Agent 选择多、能接 Slack/Linear/GitHub 的团队/个人</td><td>想要多人协作、统一多模型入口、少自建的团队</td></tr>
+              <tr><td><strong>我们的边界</strong></td><td>无 Slack/Linear 连接器；无内置远程 VM；无 iOS；Agent 目录较窄；需要本机常开；团队协作弱</td><td>编排仍是实验性；默认 Full access 需自行收紧；独立审阅/台账不是内置重点</td><td>闭源，代码级不可审计；自托管/权限细节不透明</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="sec-intro"><strong>和 Slack 比：</strong>NoMoTo 的 APK / Mac 端是“任务拍板入口”——项目、会话、决策卡在一个上下文里，点一下回传，不用在频道里翻上下文；但多人频道、权限、搜索和第三方集成 Slack 更强。单人/小团队任务拍板更聚焦；团队协作 Slack 更强。</p>
       </div>
     </section>
 
@@ -596,6 +687,14 @@
             </ul>
           </article>
         </div>
+        <h3 class="session-design-title">三类会话设计：不是按模型分，是按职责和权限分</h3>
+        <p class="sec-intro">NoMoTo 把会话分成普通、设计、调度三类，各自的权限由代码矩阵裁定；首轮回复会按五维语义评分（S1）判断该不该升级设计会话，达标即出卡、由主人一键改开。设计会话的只读设计挑战与源码体检，由控制台优化编排三棒自动执行：破框质疑 → 异构挑刺 → 工程复核，最多两轮对质，全程只读、不自动放行。</p>
+        <div class="session-grid">
+          <article class="session-card"><span class="badge">优势 01 · 会话设计思想</span><h4>设计、开发、调度分开</h4><p>普通会话写代码；设计会话先出 PRD/设计稿/DAG，确认后才落盘；调度会话只读状态和脚本、只做协调。三类会话的权限由代码矩阵裁定，不靠提示词。</p></article>
+          <article class="session-card"><span class="badge">优势 02 · 语义定会话（已上线）</span><h4>由语义检查决定走哪类会话</h4><p>普通会话首轮按步骤、领域、不确定性、失败代价、工具链五维各 0–5 分求和：总分 &gt;15、能拆出 3 个以上可并行节点、预计跨会话跨天，三条齐备才输出 S1 建议行；控制台随即出「建议改开设计会话」卡，主人一点即切，其余一律留在本会话做完。判定自动，切换由人一键确认。</p></article>
+          <article class="session-card"><span class="badge">优势 03 · 设计挑战 + 源码体检（优化编排）</span><h4>先挑战，再拆 DAG</h4><p>两项都由控制台的优化编排自动跑：第 1 棒破框质疑、第 2 棒异构挑刺（换平台模型独立证伪）、第 3 棒工程复核（拆解粒度与可测试性）；源码体检同一套三棒，改为扫描高耗时/高消耗候选并逐条证伪。最多两轮对质，全程只读、不改代码、不自动放行，结论自动回传原会话。</p></article>
+        </div>
+        <p class="sec-intro">完整介绍：<a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-session-design.md" rel="noopener">三类会话设计（代码与文档证据）</a>。代码位置：S1 五维评分与改开卡片在 <code>src/scheduling-session.mjs</code>；优化编排三棒在 <code>src/opt-chain.mjs</code>（design-challenge / source-audit 两种模式，最多两轮）。</p>
       </div>
     </section>
 
@@ -617,6 +716,13 @@
             <h3>Android 随身决策端（APK）</h3>
             <p>出门在外无需连远程桌面看代码：锁屏即时接收带控制台、项目与会话类型小标题的完整长文回复通知，支持语音转文字发令、一键点选产品决策卡、在线预览设计原型及校验下载构建产物。</p>
           </article>
+        </div>
+        <h3 class="demo-title">实际运行演示（脱敏录屏）</h3>
+        <p class="sec-intro">以下 3 段演示位放实际运行录屏，录制使用 demo 项目：0 真实项目名、0 个人路径、0 token/密钥、0 真实用户数据。录制脚本与脱敏检查单见 <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/demo/README.md" rel="noopener">演示录制说明</a>。</p>
+        <div class="demo-grid">
+          <article class="demo-card"><div class="demo-poster"><span>DAG 并行 + 隔离 worktree</span><small>8–12 秒 · 静音循环</small></div><h4>多 Agent 并行推进</h4><p>3 节点 DAG、3 个 worktree，节点状态实时推进；主工作区不被打脏。</p></article>
+          <article class="demo-card"><div class="demo-poster"><span>独立审阅 + 合并门禁</span><small>8–12 秒 · 静音循环</small></div><h4>非作者审阅后合并</h4><p>P0–P3 分级、review-claim 占座、按受审 SHA 合并；不靠口头“看过了”。</p></article>
+          <article class="demo-card"><div class="demo-poster"><span>手机决策卡</span><small>6–10 秒 · 静音循环</small></div><h4>离开电脑也能拍板</h4><p>手机收到产品语言决策卡，点选后回传控制台，任务继续。</p></article>
         </div>
       </div>
     </section>
@@ -676,7 +782,7 @@
       <div class="wrap">
         <h2 id="quickstart-title">三分钟快速上手：让本机 AI 编程助手照着手册帮你装好</h2>
         <p class="sec-intro">确保本机已安装 <strong>Node.js 24+</strong>、<strong>Git</strong> 与至少一款已登录的 AI 编程 CLI（如 Codex 或 Claude Code）。克隆仓库后，直接用你顺手的本地 AI 编程工具打开目录，发送下面这句话即可按步骤完成环境自检、上游中台核对与本机服务引导：</p>
-        <pre class="cmd">git clone https://github.com/halfmoon82/nomoto.git nomoto
+        <pre class="cmd">git clone https://github.com/halfmoon82/multiagent-autoloop.git nomoto
 cd nomoto
 # 打开本机任意 AI 编程工具，直接对它说：
 请阅读 docs/install/playbook.md，先检查我本机的环境与端口，按手册步骤帮我完成本机安装与最小自检；涉及真实配置写入或服务启动前先向我确认。</pre>
@@ -720,6 +826,14 @@ cd nomoto
             <summary>8. PR 自动合并后会顺手帮我部署生产环境或重启服务吗？</summary>
             <p>不会。代码合并绝不自动授权部署、发正式版 tag、改写生产调度规则或重启宿主服务；所有对外与不可逆操作都必须经过独立授权确认。</p>
           </details>
+          <details class="faq-item">
+            <summary>9. NoMoTo 属于哪类工具？</summary>
+            <p>NoMoTo 属于 ADE（Agent Development Environment，智能体开发环境）类产品。它把任务合同、隔离 worktree、独立审阅和合并门禁串成一条交付链，而不是只做某一次对话或某一个 Agent 的看板。</p>
+          </details>
+          <details class="faq-item">
+            <summary>10. NoMoTo 和 Orca、Mira 有什么区别？</summary>
+            <p>三家都能跑任务。NoMoTo 以任务交付链为默认工作单位，并把硬权限矩阵、独立审阅/合并门禁、设计基线门禁和成本/决策台账做成代码流程；Orca 的桌面体验、Agent 选择、Bots 连接器和远程能力更强；Mira 的多人协作和多模型统一入口更强。完整对比见 <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-comparison.md" rel="noopener">对比文档</a>（资料截至 2026-12-13）。</p>
+          </details>
         </div>
       </div>
     </section>
@@ -728,51 +842,71 @@ cd nomoto
     <section class="install" id="download" aria-labelledby="download-title">
       <div class="wrap">
         <h2 id="download-title">正式版本下载、SHA-256 校验与独立下载统计</h2>
+        <!-- STATS:BEGIN -->
         <div class="stats-bar" role="status">
-          <strong>OSS 独立下载统计（按出口 IP 全站跨版本/跨平台去重）：</strong>暂未接入（正式域名与 OSS/CDN 下载日志管线启用后，在此如实展示累计独立下载 IP 数、统计覆盖起始日期与最近更新时间）。
-          <small>统计口径：仅统计成功下载正式发行包（控制台归档、Android APK、macOS DMG）的独立出口 IP，排除 HTML 访问、校验文件、探测与失败请求；同一出口 IP 跨版本、跨平台或断点重试全站只计 1 次（共享网络出口合并计数）。当前不采集任何客户端运行使用遥测。</small>
+          <strong>网页下载统计（仅统计 dl.nomoto.socialmore.net 的正式包下载）：</strong>
+          <span class="stats-numbers"><span><b data-stat="people">1,284</b> 人</span><span><b data-stat="downloads">3,916</b> 次</span><span><b data-stat="today">27</b> 今日新增</span></span>
+          <small>示例数据：统计任务上线前此处为设计样例，上线后由统计同步任务按真实日志替换。统计截至 <span data-stat="updated">2026-12-13 11:40（UTC+8）</span> · 最多约 1 小时延迟 · 按出口 IP 哈希去重，不存明文 IP；同一 IP 跨版本/跨平台只算 1 人；次数按 30 分钟会话合并；今日按北京时间零点切日；不含客户端自动更新。<a href="#download">刷新</a></small>
+          <small>预算耗尽态：本月统计下载额度已用完时，下载链接切回主域名并提示“本月统计下载额度已用完，下载照常，统计暂停”；恢复由主人决定。</small>
         </div>
+        <!-- STATS:END -->
         <p class="sec-intro" style="margin-top:.9rem">
-          正式版本以同一次批准构建产物为唯一源，同步发布至自有 OSS（<code>https://nomoto.socialmore.net/</code>，中国大陆公网 IP 设备默认高速更新源）与 GitHub Releases（仓库名统一切换后为 <code>halfmoon82/nomoto</code>）。两端提供完全同字节的安装包、SHA-256 校验文件及相对上一正式版的「新增 / 修复」说明。其中网页控制台服务端升级因涉及本机环境、依赖与安全重启核验，在管理后台保留一键<strong>「交给会话处理」</strong>受控升级入口。
+          正式版本以同一次批准构建产物为唯一源，同时发布到本站（<code>https://nomoto.socialmore.net/</code>，安装包经 <code>https://dl.nomoto.socialmore.net/</code> 直连 OSS 下载）与 GitHub Releases（<code>halfmoon82/multiagent-autoloop</code>）。两端提供完全同字节的安装包、SHA-256 校验文件及相对上一正式版的「新增 / 修复」说明。其中网页控制台服务端升级因涉及本机环境、依赖与安全重启核验，在管理后台保留一键<strong>「交给会话处理」</strong>受控升级入口。
         </p>
         <div class="pkg-list">
           <div class="pkg-card">
-            <strong>控制台服务端 v2.1.0（macOS / Linux · 需 Node.js 24+ 与 Agent Autoloop 本机运行目录）</strong>
+            <strong>控制台服务端 v2.2.0（macOS / Linux · 需 Node.js 24+ 与 Agent Autoloop 本机运行目录）</strong>
             <p>
-              <a href="releases/v2.1.0/multiagent-autoloop-2.1.0.tar.gz">OSS 直链下载（tar.gz）</a> ·
-              <a href="releases/v2.1.0/SHA256SUMS-2.1.0" aria-label="控制台 SHA-256 校验文件">OSS SHA-256 校验文件</a> ·
-              <a href="https://github.com/halfmoon82/nomoto/releases/tag/v2.1.0" aria-label="控制台 v2.1.0 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.2.0/multiagent-autoloop-2.2.0.tar.gz">下载 multiagent-autoloop-2.2.0.tar.gz</a>（1.5 MB）·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.2.0/SHA256SUMS-2.2.0" aria-label="控制台 SHA-256 校验文件">SHA-256 校验文件</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.2.0/manifest.json">manifest.json</a>（52 KB）·
+              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.2.0" aria-label="控制台 v2.2.0 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+            </p>
+            <p><small>SHA-256：<code style="word-break:break-all">1944a407e8a5a8b1131a973068db53b3a61b9e3f27cd75e02a51efb082c6afb7</code></small></p>
+            <p>
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.1.0/playbook.md">安装手册 playbook.md</a>（72 KB）·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.1.0/nomoto-install-docs-2.1.0.zip">整套安装文档 zip</a>（97 KB）
             </p>
             <p class="sec-intro" style="margin-top:.5rem">
-              上一版本 v2.0.0：<a href="releases/v2.0.0/multiagent-autoloop-2.0.0.tar.gz">tar.gz</a> ·
-              <a href="releases/v2.0.0/SHA256SUMS-2.0.0">SHA-256 校验文件</a>
+              上一版本 v2.1.0：<a href="https://dl.nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk">签名 APK</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk.sha256">SHA-256 校验文件</a>
+            </p>
+            <p class="sec-intro" style="margin-top:.5rem">
+              上一版本 v2.0.0：<a href="https://dl.nomoto.socialmore.net/releases/v2.0.0/multiagent-autoloop-2.0.0.tar.gz">tar.gz</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.0.0/SHA256SUMS-2.0.0">SHA-256 校验文件</a>
             </p>
           </div>
           <div class="pkg-card">
-            <strong>Android 随身决策客户端 v2.1.0（签名 APK · 锁屏长文通知、语音发令、决策卡拍板与产物校验下载）</strong>
+            <strong>Android 随身决策客户端 v2.2.0（签名 APK · 锁屏长文通知、语音发令、决策卡拍板与产物校验下载）</strong>
             <p>
-              <a href="releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk">OSS 直链下载（签名 APK）</a> ·
-              <a href="releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk.sha256" aria-label="Android APK SHA-256 校验文件">OSS SHA-256 校验文件</a> ·
-              <a href="https://github.com/halfmoon82/nomoto/releases/tag/app-v2.1.0" aria-label="Android 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.2.0/nomoto-2026-12-14-v2.2.0.apk">下载 nomoto-2026-12-14-v2.2.0.apk</a>（5.1 MB）·
+              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.2.0/nomoto-2026-12-14-v2.2.0.apk.sha256" aria-label="Android APK SHA-256 校验文件">SHA-256 校验文件</a> ·
+              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/app-v2.2.0" aria-label="Android 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
             </p>
+            <p><small>SHA-256：<code style="word-break:break-all">1a09c8908cda685f2226ca4ecaaaab381ea4c061052cfc023de74979825436d9</code></small></p>
             <p class="sec-intro" style="margin-top:.5rem">
-              上一版本 v2.0.0：<a href="releases/app-v2.0.0/nomoto-2026-12-09-v2.0.0.apk">签名 APK</a> ·
-              <a href="releases/app-v2.0.0/nomoto-2026-12-09-v2.0.0.apk.sha256">SHA-256 校验文件</a>
+              上一版本 v2.0.0：<a href="https://dl.nomoto.socialmore.net/releases/app-v2.0.0/nomoto-2026-12-09-v2.0.0.apk">签名 APK</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.0.0/nomoto-2026-12-09-v2.0.0.apk.sha256">SHA-256 校验文件</a>
             </p>
           </div>
           <div class="pkg-card">
-            <strong>macOS 桌面客户端 v2.1.0（Apple Silicon arm64 · macOS 13 及以上 · 多控制台保活标签页、钥匙串隔离与菜单栏常驻通知）</strong>
+            <strong>macOS 桌面客户端 v2.2.0（Apple Silicon arm64 · macOS 13 及以上 · 多控制台保活标签页、钥匙串隔离与菜单栏常驻通知）</strong>
             <p>
-              <a href="releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg">OSS 直链下载（DMG）</a> ·
-              <a href="releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg.sha256" aria-label="macOS DMG SHA-256 校验文件">OSS SHA-256 校验文件</a> ·
-              <a href="https://github.com/halfmoon82/nomoto/releases/tag/desktop-v2.1.0" aria-label="Mac 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.2.0/NoMoTo-2.2.0-macOS-arm64.dmg">下载 NoMoTo-2.2.0-macOS-arm64.dmg</a>（112.7 MB）·
+              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.2.0/NoMoTo-2.2.0-macOS-arm64.dmg.sha256" aria-label="macOS DMG SHA-256 校验文件">SHA-256 校验文件</a> ·
+              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v2.2.0" aria-label="Mac 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+            </p>
+            <p><small>SHA-256：<code style="word-break:break-all">3b4b174422f4e5e8ed46a8c9e4692629f070cbc5d5350e92831c8d9333e24546</code></small></p>
+            <p class="sec-intro" style="margin-top:.5rem">
+              上一版本 v2.1.0：<a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg">DMG</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg.sha256">SHA-256 校验文件</a>
             </p>
           </div>
         </div>
         <div class="links">
-          <a class="primary" href="https://github.com/halfmoon82/nomoto/releases" rel="noopener">查看全部 GitHub Releases</a>
-          <a class="star-btn" href="https://github.com/halfmoon82/nomoto" rel="noopener">★ 前往 GitHub 仓库打星</a>
-          <a class="ghost-btn" href="https://github.com/halfmoon82/nomoto/blob/main/docs/install/playbook.md" rel="noopener">阅读 Agent 安装手册（playbook.md）</a>
+          <a class="primary" href="https://github.com/halfmoon82/multiagent-autoloop/releases" rel="noopener">查看全部 GitHub Releases</a>
+          <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ 前往 GitHub 仓库打星</a>
+          <a class="ghost-btn" href="https://dl.nomoto.socialmore.net/releases/v2.1.0/playbook.md">阅读 Agent 安装手册（playbook.md）</a>
         </div>
       </div>
     </section>
@@ -780,7 +914,7 @@ cd nomoto
 
   <footer>
     <div class="wrap">
-      NoMoTo · 本地 AI Agent 调度控制台与随身决策终端 · 公开产品说明与正式发行镜像（https://nomoto.socialmore.net/）
+      NoMoTo · 本地 AI Agent 调度控制台与随身决策终端 · 公开产品说明与正式发行镜像（https://nomoto.socialmore.net/） · <a class="lang-switch" href="en.html" hreflang="en" lang="en">English</a>
     </div>
   </footer>
 </body>

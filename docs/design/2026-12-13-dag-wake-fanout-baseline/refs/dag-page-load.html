@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>DAG 页加载与工程闸门文案（#1003/#995）设计参考</title>
+<style>body{font:14px -apple-system,sans-serif;margin:24px;color:#222;max-width:900px}.card{border:1px solid #d7e5de;border-radius:10px;padding:12px;margin:10px 0}.tag{display:inline-block;border-radius:999px;padding:2px 10px;font-size:12px}.eng{background:#e8f1fb;color:#1d4f7a}.hum{background:#fff4dc;color:#5a3d06}.muted{color:#5f6d67;font-size:12px}</style></head>
+<body>
+<h1>DAG 页：外观不变，只改加载口径与工程闸门文案</h1>
+<h2>active-run-shown</h2><div class="card"><b>在途 DAG</b>：每次刷新只拉在途 run 的完整详情，环形进度与节点卡片与现状一致。</div>
+<h2>history-from-list</h2><div class="card"><b>已归档</b>：终态 run 直接用列表数据显示标题、状态、完成时间，不再逐个拉详情。</div>
+<h2>detail-on-demand</h2><div class="card">点开某个已归档 run 时才拉它的详情；拉取失败就地提示，保留上次成功数据，不让整页空白。</div>
+<h2>gated-engineering</h2><div class="card">节点被工程原因闸住（测试未过、重试用尽、派发错配等）：<span class="tag eng">调度处理中</span> 「调度处理中：verify-failed」<br><span class="muted">只有确需主人拍板的闸门才显示</span> <span class="tag hum">等待人工决策</span></div>
+<p>网页与 Mac 客户端一致。决策出处：主人 2026-12-13 卡 423「合批跑完后和巡检修复一起做」（含第 30 轮确认的工程问题显示调度处理中）。</p>
+</body></html>

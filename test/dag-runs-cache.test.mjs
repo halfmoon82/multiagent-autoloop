@@ -181,3 +181,125 @@ test('#512 P1：同一 Hub run 被 done + claimed 节点共享时不得进终态
     await close(server); await close(hub.server);
   }
 });
+
+test('dag-service 写入口减少同步整目录扫描：create/slotRelease 复用异步增量快照，cancel/revive 单点直读，损坏存储仍 fail-closed', async () => {
+  const t = setup();
+  const nowRef = { t: 200_000_000 };
+  const dagService = createDagService({
+    root: t.root,
+    store: t.store,
+    now: () => nowRef.t,
+    hubEvidence: async () => ({ workerOnline: false, offlineSince: 1 }),
+  });
+
+  const plan = JSON.parse(t.payload(t.projects[0]));
+  const rootA = await dagService.create(plan, t.projects[0]);
+  const rootB = await dagService.create(JSON.parse(t.payload(t.projects[1])), t.projects[1]);
+
+  // 给 rootA 挂一个 claimed 槽位，给 rootB 标一个 blocked 节点
+  const childA = t.store.claim(t.store.createNodeRun(rootA.runId, { nodeId: 'a', role: 'dev' }).runId, { slot: 1 });
+  t.store.updateRun(rootB.runId, { publish: { nodes: { a: { state: 'blocked', blockedRole: 'dev' } } } });
+
+  // 预热一次增量目录缓存
+  const warm = await dagService.readSnapshot();
+  assert.equal(warm.list().length, 2);
+
+  // 监控 store.listRuns：create 冲突检查、slotRelease、cancel、revive 都不得再触发同步整目录扫描
+  const origListRuns = t.store.listRuns;
+  const origGetRun = t.store.getRun;
+  let syncScans = 0;
+  let directReads = 0;
+  t.store.listRuns = () => { syncScans += 1; return origListRuns(); };
+  t.store.getRun = id => { directReads += 1; return origGetRun(id); };
+
+  try {
+    // 1) create 活跃冲突检查走异步增量缓存，0 次同步 listRuns
+    await assert.rejects(
+      () => dagService.create(plan, t.projects[0]),
+      err => err.status === 409 && err.code === 'CONFLICT',
+    );
+    assert.equal(syncScans, 0, 'create 活跃查重不得触发同步 listRuns');
+
+    // 2) slotRelease 走一次异步增量读取（取代原先两次同步 listRuns）
+    const released = await dagService.slotRelease(rootA.runId, 1, { processGroupVerified: true });
+    assert.equal(released.runId, childA.runId);
+    assert.equal(syncScans, 0, 'slotRelease 不得触发同步 listRuns 重复扫描');
+
+    // 3) revive 单点直读目标 root，0 次目录遍历
+    directReads = 0;
+    const revived = dagService.revive(rootB.runId, 'a', { reason: 'blocked-resolved', evidence: 'ok' });
+    assert.equal(revived.nodeId, 'a');
+    assert.equal(syncScans, 0, 'revive 不得触发同步整目录扫描');
+    assert.ok(directReads >= 1, 'revive 应单点读取目标 root');
+
+    // 4) cancel 单点直读目标 root；不存在或越界 ID 直接 404，0 次目录遍历
+    directReads = 0;
+    const cancelled = dagService.cancel(rootB.runId);
+    assert.equal(cancelled.publish.cancelRequested, true);
+    assert.equal(syncScans, 0, 'cancel 不得触发同步整目录扫描');
+    assert.ok(directReads >= 1, 'cancel 应单点读取目标 root');
+    assert.throws(() => dagService.cancel('missing-run-id'), err => err.status === 404);
+    assert.throws(() => dagService.cancel('../rules'), err => err.status === 404);
+    assert.equal(syncScans, 0, '404 / 非法 ID 不得触发同步整目录扫描');
+
+    // 5) 存储损坏即拒绝（fail-closed）
+    writeFileSync(path.join(t.store.directory, 'corrupt-side.json'), '{broken');
+    await assert.rejects(() => dagService.readSnapshot(), { code: 'CORRUPT_STATE' });
+    await assert.rejects(() => dagService.create(plan, t.projects[0]), err => err.status === 500);
+    await assert.rejects(() => dagService.slotRelease(rootA.runId, 1, { processGroupVerified: true }), err => err.status === 500);
+
+    writeFileSync(path.join(t.store.directory, `${rootA.runId}.json`), '{broken-target');
+    assert.throws(() => dagService.cancel(rootA.runId), err => err.status === 500);
+    assert.throws(() => dagService.revive(rootA.runId, 'a', { reason: 'blocked-resolved' }), err => err.status === 500);
+  } finally {
+    t.store.listRuns = origListRuns;
+    t.store.getRun = origGetRun;
+  }
+});
+
+test('renderDagHistory 折叠时不渲染历史行，展开时直接用列表摘要渲染节点数与用量；renderDagDetail 支持历史详情补齐态与错误重试', async () => {
+  const { installFakeDom, byClass, textOf } = await import('./mobile-dag-ring-fake-dom.test.mjs');
+  installFakeDom();
+  const { renderDagHistory, renderDagDetail } = await import('../public/dag-views.mjs');
+
+  const summaryRun = {
+    run: {
+      runId: 'dagrun-hist-1',
+      planId: 'plan-hist',
+      project: '/work/demo',
+      status: 'done',
+      createdAt: '2026-12-10T00:00:00Z',
+      mobileSummary: {
+        nodeCount: 4,
+        usageText: '费用 $0.25 · Token 3,000',
+      },
+    },
+    summaryOnly: true,
+  };
+
+  // 默认折叠：不渲染 .history-row DOM
+  const collapsed = renderDagHistory([summaryRun]);
+  const collapsedList = collapsed.children.find(child => child.id === 'dag-history-list');
+  assert.equal(collapsedList.hidden, true);
+  assert.equal(byClass(collapsed, 'history-row').length, 0, '历史区折叠时不得预渲染历史行');
+  assert.match(textOf(collapsed), /已结束 1 个/);
+
+  // 展开：按列表摘要渲染节点数和用量，无需完整 run.nodes / nodeRuns
+  const expanded = renderDagHistory([summaryRun], { open: true });
+  const expandedList = expanded.children.find(child => child.id === 'dag-history-list');
+  assert.equal(expandedList.hidden, false);
+  const rows = byClass(expanded, 'history-row');
+  assert.equal(rows.length, 1);
+  assert.match(textOf(rows[0]), /plan-hist/);
+  assert.match(textOf(rows[0]), /4 节点/);
+  assert.match(textOf(rows[0]), /\$0\.25/);
+
+  // 历史详情加载中 / 加载失败回退
+  const loadingView = renderDagDetail(summaryRun, { detailLoading: true });
+  assert.match(textOf(loadingView), /plan-hist/);
+  assert.match(textOf(loadingView), /正在加载|补齐/);
+
+  const errorView = renderDagDetail(summaryRun, { detailError: '网关超时' });
+  assert.match(textOf(errorView), /网关超时/);
+  assert.ok(errorView.querySelector?.('[data-dag-detail-retry]') || JSON.stringify(errorView).includes('dagDetailRetry'), '失败回退应提供重试按钮');
+});

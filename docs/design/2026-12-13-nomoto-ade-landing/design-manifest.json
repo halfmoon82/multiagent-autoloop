@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "designId": "nomoto-ade-landing-20261213",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-13-nomoto-ade-landing-preview.html",
+      "sha256": "cd81464ba3059bea8bcd1bf45f5718e0fe1d04a29b5bb543f7ab40246405817f"
+    },
+    {
+      "path": "docs/2026-12-13-nomoto-ade-landing-preview-en.html",
+      "sha256": "7e565ca705b955dc5016d64cce2775ed50a548ed6679b619aec30d174e44ce6a"
+    },
+    {
+      "path": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs",
+      "sha256": "e55f325a4da5626cd27612845d3ce30ade320c27c5110e12927bdc6918310903"
+    },
+    {
+      "path": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.fallback.verify.mjs",
+      "sha256": "c4447f5d48fbffaaa79176a1c6f8dcf4e792e64fbe5cbdb54be1f22729885370"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.verify.mjs",
+  "surfaces": [
+    {
+      "id": "public-landing-summary",
+      "route": "https://nomoto.socialmore.net/ 与 https://nomoto.socialmore.net/en.html 中英双语落地页",
+      "viewports": [
+        "1440x900",
+        "768x1024",
+        "390x844"
+      ],
+      "states": [
+        "zh-default",
+        "en-default",
+        "zh-ade-compare",
+        "en-ade-compare",
+        "zh-demos",
+        "en-demos",
+        "zh-stats",
+        "en-stats",
+        "zh-budget-exhausted",
+        "en-budget-exhausted"
+      ],
+      "interactions": [
+        "switch-language",
+        "download-oss-asset"
+      ],
+      "referencePaths": [
+        "docs/2026-12-13-nomoto-ade-landing-preview.html",
+        "docs/2026-12-13-nomoto-ade-landing-preview-en.html"
+      ]
+    }
+  ],
+  "fallbackVerifierPath": "docs/design/2026-12-13-nomoto-ade-landing/verifiers/landing-ade.fallback.verify.mjs"
+}

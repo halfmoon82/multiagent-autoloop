@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkNode, setup } from './dag-fakes.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { mkNode, setup, fakeRt, fakeWip, fakePublisher, FakeHub } from './dag-fakes.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
-import { evaluateAdvance, isTerminal } from '../src/dag-run.mjs';
+import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore, evaluateAdvance, isTerminal } from '../src/dag-run.mjs';
+import { createPublisher } from '../src/dag-publish.mjs';
 
 const six = () => ['n1', 'n2', 'n3', 'n4', 'n5', 'n6'].map(id => mkNode(id));
 // 驱动一个节点从开发回执到 accepted（两个 tick）。
@@ -948,4 +952,128 @@ test('空 tick 不重写 root：publish 无变化时 updatedAt 不空转，DAG �
   s.receipt('a', 'dev', 'done'); s.clock.t += 1000;
   await s.ctl.tick();                       // 有状态变化时必须落盘
   assert.notEqual(s.store.getRun(s.root.runId).updatedAt, before, '状态变化后更新 root');
+});
+
+// ── #971：回执非阻塞诊断、验证 not-run 与顶层 node.files 台账注入 ──
+test('no-valid-advance 与 hub-terminal-slot-release 持久化去敏 receiptDiag 并只读注入重派提示词，异常 fail-open', async () => {
+  const s = setup([mkNode('a'), mkNode('b')]);
+  await s.ctl.tick(); s.claimAll();
+  const run1 = s.runOf('a', 'dev');
+  const mal = { malformed: true, sample: 'bad output ghp_secretInSample123456' };
+  s.hub.set(run1.hub.hubRunId, { status: 'done', hubRun: 88, receipts: [mal] });
+  await s.ctl.tick();
+
+  const cancelled1 = s.store.getRun(run1.runId);
+  assert.equal(cancelled1.status, 'cancelled');
+  assert.equal(cancelled1.cancelReason, 'attempts-exhausted');
+  assert.equal(cancelled1.hub.receiptDiag.category, 'malformed-receipt');
+  assert.equal(cancelled1.hub.receiptDiag.hubRun, 88);
+  assert.ok(!cancelled1.hub.receiptDiag.sample.includes('ghp_secretInSample123456'));
+  assert.equal(s.ctl.snapshot().nodes.a.lastReceiptDiag.category, 'malformed-receipt');
+
+  const run2 = s.runOf('a', 'dev');
+  assert.equal(run2.attempt, 2);
+  assert.equal(run2.attemptReason, 'no-valid-advance');
+  const retryPrompt = s.hub.last('a', 'dev').prompt;
+  assert.match(retryPrompt, /回执诊断.*malformed-receipt/);
+  assert.ok(!retryPrompt.includes('ghp_secretInSample123456'));
+
+  // 异常 fail-open：getter 抛错绝不阻塞重试或槽位释放
+  const badHubRes = { status: 'done', hubRun: 89 };
+  Object.defineProperty(badHubRes, 'receipts', { get() { throw new Error('corrupt-receipts'); } });
+  const realGet = s.hub.getRun.bind(s.hub);
+  let throwOnce = true;
+  s.hub.getRun = async id => {
+    if (throwOnce && id === run2.hub.hubRunId) { throwOnce = false; return badHubRes; }
+    return realGet(id);
+  };
+  await s.ctl.tick();
+  assert.equal(s.runOf('a', 'dev').attempt, 3, '诊断异常不得阻断失败计数与重派');
+  assert.equal(s.ctl.snapshot().nodes.a.lastReceiptDiag.category, 'unknown');
+
+  // hub-terminal-slot-release 同样记录 receiptDiag（no-receipt）
+  const bDev = s.runOf('b', 'dev');
+  const root = s.store.getRun(s.root.runId);
+  root.publish.nodes.b.state = 'accepted';
+  s.store.updateRun(s.root.runId, { publish: { nodes: root.publish.nodes } });
+  s.hub.set(bDev.hub.hubRunId, { status: 'done', hubRun: 90, receipts: [] });
+  await s.ctl.tick();
+  assert.equal(s.store.getRun(bDev.runId).cancelReason, 'hub-terminal-slot-release');
+  assert.equal(s.store.getRun(bDev.runId).hub.receiptDiag.category, 'no-receipt');
+  assert.equal(s.ctl.snapshot().nodes.b.lastReceiptDiag.category, 'no-receipt');
+});
+
+test('UI 节点前置单测失败时设计验证标记 not-run，重派提示打印验证命令/提交/未执行项，且合并门禁仍 fail-closed', async () => {
+  const ui = mkNode('ui'); ui.contract.design = { surfaceIds: ['overview'] };
+  const baseline = designBaseline();
+  const s = setup([ui], { designBaseline: baseline });
+  const commitSha = '1'.repeat(40);
+  s.publisher.commitPr = async () => ({ prUrl: 'https://x/pr/ui', commit: commitSha });
+
+  let designVerifierCalled = 0;
+  const pub = createPublisher({
+    store: s.store, rootRunId: s.root.runId,
+    rt: {
+      project: '/proj',
+      git: async (_cwd, args) => (args[0] === 'rev-parse' ? `${commitSha}\n` : ''),
+    },
+    gh: { prHead: async () => commitSha, mergePr: async () => ({ mergeCommit: '2'.repeat(40) }) },
+    runTests: async () => ({ exitCode: 1, command: 'npm test', tail: '[verify] npm test (exit=1)\n[stderr]\nAssertionError: broken hook' }),
+    verifyDesign: async () => { designVerifierCalled++; return { ok: true }; },
+  });
+  s.publisher.verify = ctx => pub.verify(ctx);
+
+  await s.ctl.tick(); s.claimAll(); s.receipt('ui', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick();
+  assert.equal(designVerifierCalled, 0, '单测失败短路跳过设计验证');
+  const snap = s.ctl.snapshot().nodes.ui;
+  assert.equal(snap.designStatus, 'not-run');
+  assert.equal(snap.designEvidenceState, 'not-run');
+  assert.equal(snap.designConformance, false);
+
+  const retryPrompt = s.hub.last('ui', 'dev').prompt;
+  assert.match(retryPrompt, /npm test/);
+  assert.match(retryPrompt, new RegExp(commitSha));
+  assert.match(retryPrompt, /designVerify:\s*not-run（因前置单测未通过未执行）/);
+  assert.match(retryPrompt, /AssertionError: broken hook/);
+
+  s.store.registerPr(s.root.runId, 'ui', 'https://x/pr/ui');
+  await assert.rejects(
+    () => pub.merge({
+      nodeId: 'ui', prUrl: 'https://x/pr/ui', commit: commitSha, evidence: null,
+      codeReviewAccepted: true,
+      codeReviewEvidence: { source: 'independent-review', runId: 'rv-1', commit: commitSha },
+      designConformance: snap.designConformance,
+    }),
+    error => ['DESIGN_EVIDENCE_INCOMPLETE', 'DESIGN_CONFORMANCE_REQUIRED'].includes(error.code),
+    'not-run 状态绝不放行合并',
+  );
+});
+
+test('控制器调用 buildLedgerInjection 合并 node.contract.files 与顶层 node.files，命中 Open Factory 台账决策', async () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const topLevelOnlyNode = {
+    id: 'top-files-node',
+    depends_on: [],
+    status: 'pending',
+    files: ['src/hub.mjs', 'src/dag-controller.mjs'],
+    contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] },
+  };
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-ledger-top-'));
+  try {
+    const store = createRunStore({ directory: dir });
+    const root = store.createRun({
+      project: repoRoot, planId: 'p-ledger', planDigest: 'd',
+      confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
+      nodeId: ROOT_NODE, role: 'dev', nodes: [topLevelOnlyNode],
+    });
+    const hub = new FakeHub();
+    const ctl = createController({ store, rootRunId: root.runId, hub, rt: fakeRt(repoRoot), wip: fakeWip(), publisher: fakePublisher() });
+    await ctl.tick();
+    const dispatchedPrompt = hub.last('top-files-node', 'dev').prompt;
+    assert.match(dispatchedPrompt, /decision-open-factory-no-hub-scope-20261213/);
+    assert.match(dispatchedPrompt, /decision-open-factory-fusion-plan-confirmed-20261213/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

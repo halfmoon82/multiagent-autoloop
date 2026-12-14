@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import http from 'node:http';
 import { CardNotifier, macosNotify, toNotificationEvent } from '../src/notifier.mjs';
+import { hubRequest, resetHubStateCache } from '../src/hub.mjs';
 import {
   buildSessionReplyNotification,
   buildTodoNotification,
@@ -459,4 +461,138 @@ test('P1-2 回归：routeFromNotificationClick 按载荷 sessionType 切换到�
   assert.equal(win.location.hash, '#overview');
   assert.equal(noticeBox.hidden, false);
   assert.match(noticeBox.textContent, /总览/);
+});
+
+test('CardNotifier 默认状态读取对齐 /v1/state 30s 超时且不拖垮并发共享读取', async t => {
+  resetHubStateCache();
+  let hits = 0;
+  let onFirstRequest;
+  const firstRequestReceived = new Promise(resolve => { onFirstRequest = resolve; });
+  const server = http.createServer((req, res) => {
+    hits += 1;
+    if (hits === 1) onFirstRequest();
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ cards: [openCard(1, '慢状态种子')] }));
+    }, 5200);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const config = { hubUrl: `http://127.0.0.1:${server.address().port}`, ownerKey: 'owner-k' };
+  const notifier = new CardNotifier({ config, intervalMs: 60000, routing: null, notify: () => {} });
+
+  // notifier 先发起 /v1/state（旧代码带 5s 超时会把共享 single-flight 一起中止）
+  const pollPromise = notifier.poll();
+  await firstRequestReceived;
+  const sharedPromise = hubRequest(config, '/v1/state');
+  const [, shared] = await Promise.all([pollPromise, sharedPromise]);
+  assert.equal(hits, 1, 'CardNotifier 与其他 /v1/state 读取共享单次在途请求');
+  assert.equal(notifier.seeded, true, '5.2s 慢状态读取不再因旧 5s 超时失败');
+  assert.equal(notifier.hubFailures, 0);
+  assert.equal(shared.cards.length, 1);
+});
+
+test('CardNotifier 防止定时轮询重入与堆积，显式并发 poll 串行合并且 stop 取消排队补轮', async () => {
+  let tick = null;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let fetchCount = 0;
+  let onFirstFetch;
+  const firstFetchEntered = new Promise(resolve => { onFirstFetch = resolve; });
+  let releaseFirst;
+  let currentCards = [openCard(1, '种子卡片')];
+  const calls = [];
+
+  const notifier = new CardNotifier({
+    intervalMs: 15000,
+    routing: null,
+    notify: item => calls.push(item),
+    setTimer: fn => { tick = fn; return { unref() {} }; },
+    clearTimer: () => {},
+    fetchState: async () => {
+      fetchCount += 1;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        if (fetchCount === 1) {
+          onFirstFetch();
+          await new Promise(resolve => { releaseFirst = resolve; });
+        }
+        return { cards: currentCards };
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  });
+
+  notifier.start();
+  await firstFetchEntered;
+  assert.equal(fetchCount, 1);
+  // 首次慢读取尚未返回时，定时 tick 多次触发不得重入，也不得排队立即连发二次轮询
+  tick();
+  tick();
+  releaseFirst();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(maxInFlight, 1, '定时 tick 不得并发重入 poll');
+  assert.equal(fetchCount, 1, '在途期间被跳过的定时 tick 不得在结束后立即连发');
+  assert.equal(calls.length, 0);
+
+  // 空闲后定时 tick 正常执行并通知新卡
+  currentCards = [openCard(1, '种子卡片'), openCard(2, '定时新卡')];
+  tick();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(fetchCount, 2);
+  assert.equal(calls.length, 1);
+
+  // 显式并发 poll（如新卡即时触发）串行合并为一次补轮，去重不重复发
+  let onPhase3Fetch;
+  const phase3Entered = new Promise(resolve => { onPhase3Fetch = resolve; });
+  let releaseThird;
+  let phase3Count = 0;
+  notifier.fetchState = async () => {
+    phase3Count += 1;
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      if (phase3Count === 1) {
+        onPhase3Fetch();
+        await new Promise(resolve => { releaseThird = resolve; });
+      }
+      return { cards: currentCards };
+    } finally {
+      inFlight -= 1;
+    }
+  };
+  const p1 = notifier.poll();
+  await phase3Entered;
+  currentCards = [openCard(1, '种子卡片'), openCard(2, '定时新卡'), openCard(3, '即时触发新卡')];
+  const p2 = notifier.poll();
+  const p3 = notifier.poll();
+  releaseThird();
+  await Promise.all([p1, p2, p3]);
+  assert.equal(maxInFlight, 1, '显式并发 poll 必须串行执行');
+  assert.equal(phase3Count, 2, '多次并发显式 poll 合并为至多一次补轮');
+  assert.equal(calls.length, 2, '去重保持一致，新卡仅通知一次');
+
+  // stop() 期间取消已排队的补轮，避免停机后继续发请求
+  let onStopFetch;
+  const stopEntered = new Promise(resolve => { onStopFetch = resolve; });
+  let releaseStop;
+  let stopCount = 0;
+  notifier.fetchState = async () => {
+    stopCount += 1;
+    if (stopCount === 1) {
+      onStopFetch();
+      await new Promise(resolve => { releaseStop = resolve; });
+    }
+    return { cards: currentCards };
+  };
+  const pending = notifier.poll();
+  await stopEntered;
+  notifier.poll();
+  notifier.stop();
+  releaseStop();
+  await pending;
+  assert.equal(stopCount, 1, 'stop() 应取消在途期间排队的补轮');
 });

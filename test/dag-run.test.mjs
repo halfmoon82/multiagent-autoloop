@@ -7,6 +7,7 @@ import path from 'node:path';
 import {
   createRunStore, ALLOWED_ACTIONS, DENIED_ACTIONS, MAX_SLOTS, MAX_ATTEMPTS,
   transition, isTerminal, evaluateSlotRelease, snapshotDigest, TERMINAL_STATUSES, ROOT_NODE,
+  RECEIPT_DIAG_CATEGORIES, redactDiagText, buildReceiptDiag,
 } from '../src/dag-run.mjs';
 
 const setup = () => createRunStore({ directory: mkdtempSync(path.join(tmpdir(), 'dag-run-')) });
@@ -689,4 +690,87 @@ test('createAttempt：waiting 不烧 attempt 预算——同 generation 内 wait
   const gen2 = store.createAttempt(att5.runId, { reason: 'change-approach' });
   assert.equal(gen2.generation, 2);
   assert.equal(gen2.attempt, 1);
+});
+
+// ── #971：回执非阻塞只读诊断（receiptDiag）确定性分类、脱敏与异常静默降级 ──
+test('buildReceiptDiag：覆盖全部确定性类别、凭据脱敏 <=200 字与异常静默降级 unknown', () => {
+  assert.deepEqual(RECEIPT_DIAG_CATEGORIES, [
+    'no-receipt', 'malformed-receipt', 'advance-id-mismatch',
+    'id-mismatch', 'attempt-mismatch', 'terminal-run', 'unknown',
+  ]);
+  const store = setup();
+  const base = store.createRun(baseInput());
+  const claimed = store.claim(base.runId, { slot: 1 });
+  const at = 1_700_000_000_000;
+
+  const noReceipt = buildReceiptDiag({ run: claimed, hubState: 'done', hubRunId: 11, hubRun: 101, receipts: [], at });
+  assert.equal(noReceipt.category, 'no-receipt');
+  assert.equal(noReceipt.receiptCount, 0);
+  assert.equal(noReceipt.hubRunId, 11);
+  assert.equal(noReceipt.hubRun, 101);
+  assert.equal(noReceipt.hubState, 'done');
+
+  const secretSample = `not json Authorization: Bearer secret-bearer-tok ghp_secretToken123456 https://alice:hunter2@example.test/cb?token=qsec API_KEY=my-env-secret --access-token cli-secret ${'x'.repeat(260)}`;
+  const malObj = { malformed: true };
+  Object.defineProperties(malObj, {
+    rawLength: { value: secretSample.length, enumerable: false },
+    sample: { value: redactDiagText(secretSample, 160), enumerable: false },
+  });
+  const malformed = buildReceiptDiag({ run: claimed, hubState: 'done', hubRunId: 12, hubRun: 102, receipts: [malObj], at });
+  assert.equal(malformed.category, 'malformed-receipt');
+  assert.equal(malformed.receiptCount, 1);
+  assert.ok(malformed.sample.length <= 200);
+  assert.ok(malformed.reason.length <= 200);
+  for (const leaked of ['secret-bearer-tok', 'ghp_secretToken123456', 'alice', 'qsec', 'my-env-secret', 'cli-secret']) {
+    assert.ok(!malformed.sample.includes(leaked), `sample 不得残留凭据 ${leaked}`);
+    assert.ok(!malformed.reason.includes(leaked), `reason 不得残留凭据 ${leaked}`);
+  }
+
+  const advMismatch = buildReceiptDiag({
+    run: claimed, hubState: 'done', hubRunId: 13, hubRun: 103, at,
+    receipts: [{ ...validReceipt(claimed), advanceId: 'wrong-advance-id', detail: { tests: 'sk-liveSecret987654321' } }],
+  });
+  assert.equal(advMismatch.category, 'advance-id-mismatch');
+  assert.ok(!advMismatch.sample.includes('sk-liveSecret987654321'));
+  assert.ok(advMismatch.sample.length <= 200);
+
+  const idMismatch = buildReceiptDiag({
+    run: claimed, hubState: 'done', hubRunId: 14, hubRun: 104, at,
+    receipts: [{ ...validReceipt(claimed), nodeId: 'other-node' }],
+  });
+  assert.equal(idMismatch.category, 'id-mismatch');
+
+  const attMismatchDirect = buildReceiptDiag({
+    run: claimed, hubState: 'done', hubRunId: 15, hubRun: 105, at,
+    receipts: [{ ...validReceipt(claimed), attempt: 2 }],
+  });
+  assert.equal(attMismatchDirect.category, 'attempt-mismatch');
+
+  const attMismatchWithOldAdv = buildReceiptDiag({
+    run: { ...claimed, attempt: 2, expectedAdvanceId: `${claimed.runId}:${claimed.nodeId}:${claimed.role}:1:2` },
+    hubState: 'done', hubRunId: 16, hubRun: 106, at,
+    receipts: [{ ...validReceipt(claimed), attempt: 1, advanceId: `${claimed.runId}:${claimed.nodeId}:${claimed.role}:1:1` }],
+  });
+  assert.equal(attMismatchWithOldAdv.category, 'attempt-mismatch');
+
+  store.cancel(claimed.runId, { reason: 'attempts-exhausted' });
+  const cancelledRun = store.getRun(claimed.runId);
+  const terminalDiag = buildReceiptDiag({
+    run: cancelledRun, hubState: 'done', hubRunId: 17, hubRun: 107, at,
+    receipts: [validReceipt(claimed)],
+  });
+  assert.equal(terminalDiag.category, 'terminal-run');
+
+  const unknownExplicit = buildReceiptDiag({
+    run: claimed, hubState: 'done', hubRunId: 18, hubRun: 108, at,
+    receipts: [validReceipt(claimed)],
+    evaluations: [{ receipt: validReceipt(claimed), decision: { verdict: 'stale', reason: 'unclassified-custom' } }],
+  });
+  assert.equal(unknownExplicit.category, 'unknown');
+
+  const poisoned = {};
+  Object.defineProperty(poisoned, 'receipts', { get() { throw new Error('boom-getter-secret-ghp_123456'); } });
+  const degraded = buildReceiptDiag({ run: claimed, hubResult: poisoned, at });
+  assert.equal(degraded.category, 'unknown', '诊断自身异常必须静默降级为 unknown');
+  assert.ok(!JSON.stringify(degraded).includes('ghp_123456'));
 });

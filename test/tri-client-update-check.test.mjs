@@ -33,6 +33,7 @@ import {
   OSS_CATALOG_URL,
   OSS_DOWNLOAD_URL,
   OSS_ORIGIN,
+  OSS_TRACE_URL,
   PROBE_TIMEOUT_MS,
   RELEASES_API,
   RELEASE_REPO,
@@ -588,6 +589,56 @@ test('双源 <=1.5s 探活与互备：国内默认命中 OSS、超时/故障回�
   assert.ok(Date.now() - ghTimeoutStart < 1200, 'GitHub 首选探活挂起也必须在预算内中断回退 OSS');
   assert.equal(ghTimeoutFallback.source, 'oss');
   assert.equal(ghTimeoutFallback.fallbackUsed, true);
+});
+
+test('本机网页无 cf-ipcountry：按 /cdn-cgi/trace 的 loc 选源；显式 source > header > trace > 默认 OSS', async () => {
+  assert.equal(OSS_TRACE_URL, `${OSS_ORIGIN}/cdn-cgi/trace`);
+  assert.equal(isAllowedUpdateUrl(OSS_TRACE_URL), true);
+  assert.equal(isAllowedUpdateUrl('https://dl.nomoto.socialmore.net/cdn-cgi/trace'), false, 'dl. 不在白名单');
+  const traceBody = loc => `fl=1\nip=1.2.3.4\nloc=${loc}\ntls=TLSv1.3\n`;
+  const mk = ({ loc, traceImpl }) => {
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push(url);
+      if (url === OSS_TRACE_URL) return traceImpl ? traceImpl(init) : { ok: true, status: 200, text: async () => traceBody(loc) };
+      if (url === OSS_CATALOG_URL) return { ok: true, status: 200, json: async () => sampleCatalog() };
+      if (url === RELEASES_API) return { ok: true, status: 200, json: async () => [] };
+      throw new Error(`unexpected ${url}`);
+    };
+    return { calls, fetchImpl };
+  };
+  const run = (extra, impl) => checkDualSourceUpdate({ kind: 'console', current: '2.0.0', fetchImpl: impl.fetchImpl, ...extra });
+
+  const cn = mk({ loc: 'CN' });
+  assert.equal((await run({}, cn)).preferredSource, 'oss');
+  const us = mk({ loc: 'US' });
+  assert.equal((await run({}, us)).preferredSource, 'github');
+  assert.ok(us.calls.includes(OSS_TRACE_URL));
+
+  // 显式 source / 有效 header 优先，且不发 trace 请求
+  const explicit = mk({ loc: 'US' });
+  assert.equal((await run({ source: 'oss' }, explicit)).preferredSource, 'oss');
+  assert.equal(explicit.calls.includes(OSS_TRACE_URL), false);
+  const header = mk({ loc: 'US' });
+  assert.equal((await run({ headers: { 'cf-ipcountry': 'CN' } }, header)).preferredSource, 'oss');
+  assert.equal(header.calls.includes(OSS_TRACE_URL), false);
+
+  // trace 超时 / 非 2xx / 格式错误 / 抛错：不抛错，默认 OSS
+  const hung = mk({ traceImpl: init => new Promise((_r, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })) });
+  const t0 = Date.now();
+  assert.equal((await run({ probeTimeoutMs: 60 }, hung)).preferredSource, 'oss');
+  assert.ok(Date.now() - t0 < 1200);
+  for (const traceImpl of [
+    async () => ({ ok: false, status: 500, text: async () => '' }),
+    async () => ({ ok: true, status: 200, text: async () => 'loc=usa\nloc=\n<html>' }),
+    async () => ({ ok: true, status: 200, text: async () => { throw new Error('boom'); } }),
+    async () => { throw new Error('network'); },
+  ]) {
+    const bad = mk({ traceImpl });
+    const r = await run({}, bad);
+    assert.equal(r.preferredSource, 'oss');
+    assert.equal(r.status, 'update-available');
+  }
 });
 
 test('网页管理后台：完整保留「交给会话处理」，预填无 && 串链、保持主工作区常驻 main，支持手动切源', () => {
