@@ -20,6 +20,6 @@
 - Core capabilities: parallel DAG development in up to 5 isolated git worktrees; model-free stall sweeps and background self-healing; rate-limit detour with cool-down switch-back; code-level permission matrix across normal / design / scheduling sessions; non-author independent review with review-claim lease and merge by reviewed SHA; design baseline gate; three-tier model routing; fix-ledger decision ledger; only 6 kinds of decisions escalate to a human
 - Boundaries: no Slack/Linear connectors, no built-in remote VM, no iOS client, the computer must stay on, team collaboration weaker than Slack/Mira
 - License: MIT; software is free, model spend is your own
-- Current release: v2.1.0
+- Current release: v2.2.0
 - Repository: https://github.com/halfmoon82/multiagent-autoloop
 - Based on: https://github.com/KKKKhazix/agent-autoloop
