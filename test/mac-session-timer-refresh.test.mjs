@@ -27,6 +27,32 @@ const getBrowser = () => {
   }
   return sharedBrowserPromise;
 };
+
+test('Mac 设备只读请求遇到一次瞬时网络错误会重试，写请求不会重复发送', async () => {
+  let calls = 0;
+  const view = createDeviceView({
+    consoleId: 'mac-test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: 'https://console.example' }), getDeviceToken: () => 'test-token' },
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) throw new TypeError('connection reset');
+      return Response.json({ ok: true });
+    },
+  });
+  assert.equal((await view(new Request('nomoto://console/api/state'))).status, 200);
+  assert.equal(calls, 2);
+  calls = 0;
+  assert.equal((await view(new Request('nomoto://console/api/scheduling-sessions', { method: 'POST' }))).status, 502);
+  assert.equal(calls, 1);
+  calls = 0;
+  const rejected = createDeviceView({
+    consoleId: 'mac-test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: 'https://console.example' }), getDeviceToken: () => 'test-token' },
+    fetchImpl: async () => { calls += 1; return Response.json({ error: 'unauthorized' }, { status: 401 }); },
+  });
+  assert.equal((await rejected(new Request('nomoto://console/api/state'))).status, 401);
+  assert.equal(calls, 1);
+});
 after(async () => {
   if (sharedBrowserPromise) await (await sharedBrowserPromise).close().catch(() => {});
 });
