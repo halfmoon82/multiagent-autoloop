@@ -13,6 +13,10 @@ import { initSessionPlugins } from './session-plugins.mjs';
 import { refreshArchiveView } from './archive-view.mjs';
 const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
+// shortcut: 浏览器内存最多缓存最近 32 条已打开归档转录, 超出按 FIFO 淘汰重取
+const archivedTranscriptCache = new Map();
+const archivedTranscriptInflight = new Map();
+let archivedViewSeq = 0;
 const $ = id => document.getElementById(id);
 const sidebar = $('session-sidebar');
 const sidebarToggle = $('session-sidebar-toggle');
@@ -477,6 +481,49 @@ function render() {
   restoreFocus(focus);
 }
 // 会话管理屏（设计基线 screen-design）：左侧类型 tab + 会话条目 + 默认折叠的已归档与历史；
+function rememberArchivedTranscript(id, entry) {
+  archivedTranscriptCache.delete(id);
+  archivedTranscriptCache.set(id, entry);
+  while (archivedTranscriptCache.size > 32) archivedTranscriptCache.delete(archivedTranscriptCache.keys().next().value);
+}
+function ensureArchivedTranscript(id) {
+  const key = String(id || '').trim();
+  if (!key) return Promise.resolve(null);
+  const summary = (state.archived || []).find(item => item.id === key);
+  if (summary && Array.isArray(summary.messages)) return Promise.resolve(summary);
+  const cached = archivedTranscriptCache.get(key);
+  if (cached?.session && (!summary?.updatedAt || !cached.updatedAt || cached.updatedAt === summary.updatedAt)) {
+    return Promise.resolve(cached.session);
+  }
+  const existing = archivedTranscriptInflight.get(key);
+  if (existing) return existing;
+  const task = api(`/api/session-archives?id=${encodeURIComponent(key)}`)
+    .then(data => {
+      if (data?.session && Array.isArray(data.session.messages)) {
+        rememberArchivedTranscript(key, { session: data.session, updatedAt: summary?.updatedAt || data.session.updatedAt || '' });
+        return data.session;
+      }
+      rememberArchivedTranscript(key, { transcriptError: '会话存档不存在或数据缺失', updatedAt: summary?.updatedAt || '' });
+      return null;
+    })
+    .catch(error => {
+      rememberArchivedTranscript(key, { transcriptError: error?.message || '无法加载转录', updatedAt: summary?.updatedAt || '' });
+      return null;
+    })
+    .finally(() => { archivedTranscriptInflight.delete(key); });
+  archivedTranscriptInflight.set(key, task);
+  return task;
+}
+function resolveArchivedRecord(summary) {
+  if (!summary) return null;
+  if (Array.isArray(summary.messages)) return summary;
+  const cached = archivedTranscriptCache.get(summary.id);
+  const stampFresh = !summary.updatedAt || !cached?.updatedAt || cached.updatedAt === summary.updatedAt;
+  if (cached?.session && stampFresh) return { ...summary, ...cached.session };
+  if (cached?.transcriptError && stampFresh) return { ...summary, transcriptError: cached.transcriptError };
+  void ensureArchivedTranscript(summary.id).then(() => { if (state.archivedView === summary.id) render(); });
+  return summary;
+}
 // 右侧工作区放选中的会话卡（沿用 Codex App 会话布局）或归档只读视图。工作区按 data-ws 键控替换，钉住输入中的卡片。
 function renderSessionsChrome(sessions) {
   const attention = sessions.filter(session => session.busy || session.pendingPermissions?.length
@@ -525,7 +572,7 @@ function renderSessionsChrome(sessions) {
   $('archived-entries').hidden = !state.archivedOpen;
   replace('archived-entries', renderArchivedEntries(archived, state.projects));
   // 显式打开过归档视图时优先展示（只读），否则跟随选中会话；都没有则空态引导
-  const archive = archived.find(item => item.id === state.archivedView) || null;
+  const archive = resolveArchivedRecord(archived.find(item => item.id === state.archivedView) || null);
   const selected = tabList.find(session => session.id === state.selectedSession) || tabList[0] || null;
   let workspaceNodes;
   if (archive) {
@@ -861,7 +908,7 @@ document.addEventListener('click', async event => {
       catch (error) { await refresh(); throw error; }
       if (choice === 'design' && result.session) {
         showNotice(result.originClosed ? UPGRADE_TEXT.closed : result.closePending ? UPGRADE_TEXT.closePending : `已新建设计会话，并带上了本会话的摘要。本会话没能自动关闭（${result.closeError || '原因未知'}），可以手动关闭。`);
-        state.sessionTab = 'design'; state.selectedSession = result.session.id; state.archivedView = '';
+        state.sessionTab = 'design'; state.selectedSession = result.session.id; state.archivedView = ''; archivedViewSeq += 1;
       } else showNotice(UPGRADE_TEXT.choseStay);
       await refresh(); return;
     }
@@ -895,7 +942,7 @@ document.addEventListener('click', async event => {
       await refresh();
       return;
     }
-    if (action === 'select-session') { state.selectedSession = id; state.archivedView = ''; if (button.dataset.kind) state.sessionTab = button.dataset.kind; render(); return; }
+    if (action === 'select-session') { archivedViewSeq += 1; state.selectedSession = id; state.archivedView = ''; if (button.dataset.kind) state.sessionTab = button.dataset.kind; render(); return; }
     if (action === 'session-attach') { openAttachmentPicker(id); return; }
     if (action === 'session-attachment-remove') {
       const split = id.lastIndexOf(':');
@@ -920,7 +967,7 @@ document.addEventListener('click', async event => {
       await refresh();
       return;
     }
-    if (action === 'view-archive') { if (!state.sessionPlatforms.length) await loadSessionPlatforms(); state.archivedView = id; state.selectedSession = ''; render(); return; }
+    if (action === 'view-archive') { const seq = ++archivedViewSeq; archivedTranscriptCache.delete(id); await Promise.all([!state.sessionPlatforms.length ? loadSessionPlatforms() : null, ensureArchivedTranscript(id)]); if (seq !== archivedViewSeq) return; state.archivedView = id; state.selectedSession = ''; render(); return; }
     if (action === 'design-challenge') {
       const started = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/design-challenge`, { method: 'POST', body: JSON.stringify({}) });
       showToast(`已启动只读设计挑战（${started.chain?.id?.slice(0, 12) || '进行中'}），完成后将自动回传本会话。`);
@@ -952,7 +999,7 @@ document.addEventListener('click', async event => {
       const resumed = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/continue`, { method: 'POST', body: JSON.stringify({ platform }) });
       showNotice(`会话 ${resumed.id.slice(0, 8)} 已从存档继续。`);
       state.projectFilter = resumed.project || '';
-      state.sessionTab = resumed.kind || 'scheduling'; state.selectedSession = resumed.id; state.archivedView = '';
+      state.sessionTab = resumed.kind || 'scheduling'; state.selectedSession = resumed.id; state.archivedView = ''; archivedViewSeq += 1;
       await refresh();
       return;
     }

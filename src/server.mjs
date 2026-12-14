@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
 import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
 import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, ensureProjectDagRoutes, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
-import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, resumeArchivedSession } from './session-archive.mjs';
+import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
@@ -587,7 +587,7 @@ function parseMaxSessionsInput(value) {
 // 失败只报错，不换平台、不回退存档里的旧平台。
 async function continueArchivedSession(config, id, platform) {
   const sessions = config.schedulingSessions;
-  const archived = await sessions.listArchived();
+  const archived = typeof sessions.listArchivedSummaries === 'function' ? await sessions.listArchivedSummaries() : await sessions.listArchived();
   const record = (Array.isArray(archived) ? archived : archived?.sessions || []).find(item => item?.id === id);
   if (!record) throw new RequestError(404, '会话存档不存在');
   const known = findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), record.project);
@@ -1156,7 +1156,9 @@ async function enrichStateCards(config, cards = []) {
     if (archivedLoaded) return;
     archivedLoaded = true;
     try {
-      const archived = await config.schedulingSessions?.listArchived?.();
+      const archived = typeof config.schedulingSessions?.listArchivedSummaries === 'function'
+        ? await config.schedulingSessions.listArchivedSummaries()
+        : await config.schedulingSessions?.listArchived?.();
       addSessions(Array.isArray(archived) ? archived : archived?.sessions);
     } catch { /* 归档列表异常不阻塞状态页 */ }
   };
@@ -1310,23 +1312,59 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/update-check') {
     return jsonResponse(res, 200, await consoleUpdateCheckResult(config, url, req.headers));
   }
-  if (req.method === 'GET' && url.pathname === '/api/session-archives') {
-    const payload = await config.pollProjectionCache.getOrCompute('session-archives', async ({ previous }) => {
-      const raw = await config.schedulingSessions.listArchived();
+  let archiveMatch;
+  if (req.method === 'GET' && (url.pathname === '/api/session-archives' || (archiveMatch = url.pathname.match(/^\/api\/session-archives\/([^/]+)$/)))) {
+    if (archiveMatch || url.searchParams.has('id')) {
+      let requestedId = '';
+      if (archiveMatch) {
+        try { requestedId = decodeURIComponent(archiveMatch[1]); }
+        catch { throw new ArchiveError('会话存档不存在', { status: 404 }); }
+      } else {
+        requestedId = String(url.searchParams.get('id') || '');
+      }
+      const id = String(requestedId).trim();
+      if (!isArchiveId(id)) throw new ArchiveError('会话存档不存在', { status: 404 });
+      let record;
+      if (typeof config.schedulingSessions?.readArchived === 'function') {
+        record = await config.schedulingSessions.readArchived(id);
+      } else {
+        const raw = await config.schedulingSessions?.listArchived?.();
+        const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.sessions) ? raw.sessions : []);
+        record = list.find(item => item?.id === id);
+        if (!record) throw new ArchiveError('会话存档不存在', { status: 404 });
+      }
+      let session;
+      const transcriptCount = Array.isArray(record.messages)
+        ? record.messages.length
+        : (Number.isInteger(record.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0);
+      try {
+        session = { ...record, transcriptCount, searchSummary: record?.[ARCHIVE_SEARCH_SUMMARY] ?? record?.searchSummary ?? archiveSearchSummary(record) };
+      } catch {
+        session = { ...record, transcriptCount, summaryError: true };
+      }
+      return sendCachedJson(req, res, { session }, securityHeaders());
+    }
+    const full = url.searchParams.get('full') === '1';
+    const cacheKey = full ? 'session-archives:full' : 'session-archives:slim';
+    const payload = await config.pollProjectionCache.getOrCompute(cacheKey, async ({ previous }) => {
+      const raw = !full && typeof config.schedulingSessions.listArchivedSummaries === 'function'
+        ? await config.schedulingSessions.listArchivedSummaries()
+        : await config.schedulingSessions.listArchived();
       const sessions = Array.isArray(raw) ? raw : (Array.isArray(raw?.sessions) ? raw.sessions : []);
       const allStamped = sessions.length > 0 && sessions.every(item => item && typeof item === 'object' && item[ARCHIVE_STAMP]);
       const sig = sessions.length === 0
         ? 'empty'
         : allStamped
-          ? `v1:${sessions.map(item => `${item.id}@${item[ARCHIVE_STAMP]}`).join('|')}`
+          ? `${full ? 'full' : 'slim'}:v2:${sessions.map(item => `${item.id}@${item[ARCHIVE_STAMP]}`).join('|')}`
           : null;
       if (sig && previous && previous.signature === sig) {
         return { hit: previous.payload, signature: sig };
       }
-      // 为会话搜索附带只读摘要；单条失败只标 summaryError，不影响列表（客户端降级为标题/项目名匹配）。
+      // 默认只回传精简摘要与 searchSummary，剔除完整 messages；单条摘要失败标 summaryError。
       return {
         value: {
           sessions: sessions.map(item => {
+            if (!full) return toArchiveSummary(item);
             try { return { ...item, searchSummary: item?.[ARCHIVE_SEARCH_SUMMARY] ?? archiveSearchSummary(item) }; }
             catch { return { ...item, summaryError: true }; }
           }),
@@ -1670,13 +1708,25 @@ async function handleApi(config, req, res, url) {
     }
     const dagDetail = /^\/api\/mobile\/api\/dag-runs\/([a-zA-Z0-9_-]+)$/.exec(url.pathname);
     if (dagDetail) return handleApi(config, req, res, new URL(`/api/dag-runs/${dagDetail[1]}`, 'http://localhost'));
+    const archiveDetail = /^\/api\/mobile\/api\/session-archives\/([^/]+)$/.exec(url.pathname);
+    if (archiveDetail) {
+      let decodedId;
+      try { decodedId = decodeURIComponent(archiveDetail[1]); }
+      catch { throw new ArchiveError('会话存档不存在', { status: 404 }); }
+      if (!isArchiveId(decodedId)) throw new ArchiveError('会话存档不存在', { status: 404 });
+      return handleApi(config, req, res, new URL(`/api/session-archives/${decodedId}`, 'http://localhost'));
+    }
     const relayMatch = url.pathname.match(/^\/api\/mobile\/api\/([^/]+)$/);
     if (relayMatch) {
       const target = MOBILE_API_ALLOWLIST.get(relayMatch[1]);
       if (!target) throw new RequestError(404, '该 API 不在移动端允许列表中');
-      // 目标路径来自服务端常量；仅把网页历史分页的游标传给状态查询。
+      // 目标路径来自服务端常量；仅把网页历史分页的游标与归档按需 id 传给对应只读查询。
       const mapped = new URL(target, 'http://localhost');
       if (relayMatch[1] === 'state' && url.searchParams.has('before')) mapped.searchParams.set('before', url.searchParams.get('before'));
+      if (relayMatch[1] === 'session-archives') {
+        if (url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
+        if (url.searchParams.get('full') === '1') mapped.searchParams.set('full', '1');
+      }
       return handleApi(config, req, res, mapped);
     }
     throw new RequestError(404, '没有这个控制台地址');
