@@ -2053,7 +2053,9 @@ export function createConsoleServer(config, schedulingSessions) {
   const pollProjectionCache = config.pollProjectionCache || createProjectionCache({ maxEntries: config.pollCacheMaxEntries ?? 128, now: config.dagEnrichNow });
   const configRef = { current: null };
   wrapSpokenSourceAudit(schedulingSessions, configRef);
-  config = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config), dagEnrichCache, dagHubRunCache, pollProjectionCache };
+  const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache };
+  const cardRouting = config.cardRouting || getCardRouting(baseConfig);
+  config = { ...baseConfig, cardRouting };
   configRef.current = config;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -2128,6 +2130,8 @@ export function createConsoleServer(config, schedulingSessions) {
   });
   // 会话新回复与后台源码体检确认卡的事件源：启动脚本手里只有原始 config，故由 server 暴露只读列表与通知器绑定。
   server.schedulingSessions = schedulingSessions;
+  server.cardRouting = cardRouting;
+  server.cardDelegateStore = cardDelegateStore;
   server.listSessions = () => schedulingSessions.list();
   server.listSourceAudits = () => listSourceAuditsPayload(config);
   server.attachNotifier = notifier => { config._notifier = notifier; };
