@@ -11,6 +11,7 @@ import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 import { initSessionPlugins } from './session-plugins.mjs';
 import { refreshArchiveView } from './archive-view.mjs';
+import { renderMarkdown } from './markdown-view.mjs';
 const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
 // shortcut: 浏览器内存最多缓存最近 32 条已打开归档转录, 超出按 FIFO 淘汰重取
@@ -1083,7 +1084,10 @@ document.addEventListener('click', async event => {
     }
     if (action === 'artifact-download') {
       const filePath = button.dataset.path || '';
-      const url = `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}`;
+      const task = button.dataset.task || '';
+      const url = task
+        ? `/api/archive/download?taskId=${encodeURIComponent(task)}&path=${encodeURIComponent(filePath)}`
+        : `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}`;
       const check = await fetch(url, { method: 'HEAD' });
       if (!check.ok) throw new Error('产物不存在、无法读取或超过下载上限');
       const link = el('a');
@@ -1112,54 +1116,6 @@ document.addEventListener('click', async event => {
   } catch (error) { showActionError(error.message); } finally { button.disabled = false; }
 });
 // 极简 Markdown 渲染：标题/列表/代码块/引用/链接/粗斜体/行内代码，全部走 textContent，无 HTML 注入面
-function renderMarkdown(text) {
-  const container = el('div', 'md-view');
-  let list = null; let code = null;
-  const flushList = () => { if (list) { container.append(list); list = null; } };
-  const inline = (parent, str) => {
-    const pattern = /(\*\*[^*]+\*\*)|(\*[^*]+\*)|(`[^`]+`)|(\[[^\]]+\]\([^)]+\))/g;
-    let last = 0; let match;
-    while ((match = pattern.exec(str))) {
-      if (match.index > last) parent.append(document.createTextNode(str.slice(last, match.index)));
-      const token = match[0];
-      if (token.startsWith('**')) parent.append(el('strong', '', token.slice(2, -2)));
-      else if (token.startsWith('`')) parent.append(el('code', '', token.slice(1, -1)));
-      else if (token.startsWith('*')) parent.append(el('em', '', token.slice(1, -1)));
-      else {
-        // 协议白名单：产物 md 不可信，javascript:/data: 等一律文本化（点击 XSS 防护）
-        const label = token.slice(1, token.indexOf(']'));
-        const url = token.slice(token.indexOf('(') + 1, -1);
-        if (/^(https?:|mailto:|#)/i.test(url) || !/^[a-z][a-z0-9+.-]*:/i.test(url)) {
-          const link = el('a', '', label); link.href = url; link.target = '_blank'; link.rel = 'noreferrer'; parent.append(link);
-        } else parent.append(document.createTextNode(`${label}（${url}）`));
-      }
-      last = match.index + token.length;
-    }
-    if (last < str.length) parent.append(document.createTextNode(str.slice(last)));
-  };
-  for (const rawLine of String(text).split('\n')) {
-    const line = rawLine.replace(/\s+$/, '');
-    if (line.startsWith('```')) { if (code) { container.append(code); code = null; } else code = el('pre', 'md-code'); continue; }
-    if (code) { code.append(document.createTextNode(rawLine + '\n')); continue; }
-    const heading = line.match(/^(#{1,4})\s+(.*)$/);
-    if (heading) { flushList(); const node = el(`h${Math.min(4, heading[1].length)}`); inline(node, heading[2]); container.append(node); continue; }
-    const quote = line.match(/^>\s?(.*)$/);
-    if (quote) { flushList(); const node = el('blockquote', 'md-quote'); inline(node, quote[1]); container.append(node); continue; }
-    const bullet = line.match(/^\s*[-*]\s+(.*)$/);
-    if (bullet) { if (!list || list.dataset.kind !== 'ul') { flushList(); list = el('ul'); list.dataset.kind = 'ul'; } const item = el('li'); inline(item, bullet[1]); list.append(item); continue; }
-    const numbered = line.match(/^\s*\d+\.\s+(.*)$/);
-    if (numbered) { if (!list || list.dataset.kind !== 'ol') { flushList(); list = el('ol'); list.dataset.kind = 'ol'; } const item = el('li'); inline(item, numbered[1]); list.append(item); continue; }
-    if (!line.trim()) { flushList(); continue; }
-    flushList();
-    const para = el('p');
-    inline(para, line);
-    container.append(para);
-  }
-  flushList();
-  if (code) container.append(code);
-  return container;
-}
-
 // 输入体验与 Codex 对齐：Alt 或 Shift+回车在输入框内换行，其余 Enter 直接发送（输入法组词中的回车除外）。
 // 只处理 textarea 自身的回车：焦点在表单内按钮上时保持原生语义（Enter=click，打断还是打断）。
 document.addEventListener('keydown', event => {
