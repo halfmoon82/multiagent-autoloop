@@ -150,9 +150,17 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(download ? downloadTimeoutMs : jsonTimeoutMs)]);
       try {
         const body = request.body ? { body: request.body, duplex: 'half' } : {};
-        const response = await fetchImpl(new URL(remote + search, console.origin), {
+        const target = new URL(remote + search, console.origin);
+        const options = {
           method: request.method === 'HEAD' ? 'GET' : request.method, headers, redirect: 'error', signal, ...body,
-        });
+        };
+        let response;
+        try {
+          response = await fetchImpl(target, options);
+        } catch (error) {
+          if (request.method !== 'GET' || signal.aborted) throw error;
+          response = await fetchImpl(target, options);
+        }
         if (request.method === 'HEAD') {
           await response.body?.cancel();
           return new Response(null, { status: response.status });
