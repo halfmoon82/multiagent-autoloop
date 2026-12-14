@@ -125,7 +125,7 @@ npm run test:browser
 - **发布 tag 必须随附变更说明（2026-12-04 主人定）**：打正式版 tag（控制台 `v<semver>`、App `app-v<semver>`，同一仓库按前缀区分）时，release 正文必须写清「相对同前缀上一个正式版本」的两部分——**新增**（用户能感知到的新能力）与**修复**（用户遇到过的问题），逐条用人话写；不得只写版本号、不得留空、不得用提交列表代替。内容以台账与已合并 PR 为准，只写实际进入该版本的东西，不把未合入的写进去。
 - 这段正文就是用户在「检查更新」里看到的内容：控制台网页与 App 读取 GitHub release 正文（`src/update-check.mjs` 的 notes、`public/update-check.mjs` 的更新说明区、App 端同样的展示）。正文缺失时检查更新只剩版本号，视为发布未完成，不得宣称已发布。
 - 变更说明不写凭据、内部路径、个人数据；打 tag、发 release、部署本身仍须主人单独授权（见上一条）。
-- **正式版必须双端同发（2026-12-14 主人定）**：每个正式版（控制台 `v*`、App `app-v*`、Mac `desktop-v*`）在 GitHub Release 发出后，必须同一轮同步到自家 OSS 下载站（`https://nomoto.socialmore.net` 与 `https://dl.nomoto.socialmore.net`，桶 `nomoto-dl-hk`）：上传该 tag 的全部资产与 `release-notes.md`，把 `catalog.json`、`releases/latest/<kind>.json` 切到新版本，并把首页 `index.html` 换成与新版本一致的内容；随后逐个回读核验链接 200、字节数与 SHA-256 与 GitHub 资产一致。只发 GitHub、OSS 还是旧版本，视为发布未完成，不得宣称已发布；主人明确要求本次不动下载站时，必须在汇报里写明「OSS 未更新，线上仍为 x.y.z」并等指示。
+- **正式版必须双端同发（2026-12-14 主人定）**：每个正式版（控制台 `v*`、App `app-v*`、Mac `desktop-v*`）在 GitHub Release 发出后，必须同一轮同步到自家 OSS 下载站（`https://nomoto.socialmore.net` 与 `https://dl.nomoto.socialmore.net`，桶 `nomoto-dl-hk`）：上传该 tag 的全部资产与 `release-notes.md`，把 `catalog.json`、`releases/latest/<kind>.json` 切到新版本，并把中英两页（`index.html`、`en.html`）与 `robots.txt`、`sitemap.xml`、`llms.txt` 一并换成与新版本一致的内容（首页与英文页必须显式设 public-read，否则覆盖后 403）；随后逐个回读核验链接 200、字节数与 SHA-256 与 GitHub 资产一致。只发 GitHub、OSS 还是旧版本，视为发布未完成，不得宣称已发布；主人明确要求本次不动下载站时，必须在汇报里写明「OSS 未更新，线上仍为 x.y.z」并等指示。
 
 ## 9. 本机服务维护
 
