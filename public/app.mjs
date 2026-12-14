@@ -232,7 +232,7 @@ export function refresh(options = {}) {
   state.loading = true;
   const task = (async () => {
     try {
-      const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state', reqOpts), api('/api/rules', reqOpts), api('/api/projects', reqOpts), api('/api/serial-progress', reqOpts).catch(() => null), api('/api/session-archives', reqOpts).catch(() => ({ sessions: [] })), api('/api/detours', reqOpts).catch(() => ({ detours: [] })), api('/api/project-usage', reqOpts).catch(() => null), isMacDevice ? Promise.resolve({ cards: [] }) : api('/api/delegated-cards', reqOpts).catch(() => ({ cards: [] })), api('/api/source-audits', reqOpts).catch(() => null)]);
+      const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state', reqOpts), api('/api/rules', reqOpts), api('/api/projects', reqOpts), api('/api/serial-progress', reqOpts).catch(() => null), api('/api/session-archives?summary=1', reqOpts).catch(() => ({ sessions: [] })), api('/api/detours', reqOpts).catch(() => ({ detours: [] })), api('/api/project-usage', reqOpts).catch(() => null), isMacDevice ? Promise.resolve({ cards: [] }) : api('/api/delegated-cards', reqOpts).catch(() => ({ cards: [] })), api('/api/source-audits', reqOpts).catch(() => null)]);
       if (sessionsThrow) await sessionsTask;
       else await sessionsTask.catch(() => {});
       if (seq !== fullRefreshSeq || manualReloadScheduled) return;

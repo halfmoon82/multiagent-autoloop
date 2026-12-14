@@ -21,6 +21,9 @@ const MAX_MESSAGE_BYTES = 4096;
 const MAX_ARCHIVE_BYTES = 1024 * 1024;
 const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const isArchiveId = value => ID_PATTERN.test(String(value || ''));
+export const archiveTranscriptCount = record => (Array.isArray(record?.messages)
+  ? record.messages.length
+  : (Number.isInteger(record?.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0));
 
 const SESSION_KINDS = ['normal', 'scheduling', 'design'];
 const iso = value => (typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : null);
@@ -221,9 +224,7 @@ const validArchive = record => record && typeof record === 'object' && !Array.is
 export function mobileArchiveSummaries(records = []) {
   return (Array.isArray(records) ? records : []).filter(validArchive).map(record => {
     const project = String(record.project ?? '').trim();
-    const transcriptCount = Array.isArray(record.messages)
-      ? record.messages.length
-      : (Number.isInteger(record.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0);
+    const transcriptCount = archiveTranscriptCount(record);
     return {
       id: record.id,
       shortId: record.id.slice(0, 8),
@@ -270,9 +271,7 @@ export function mobileArchiveTranscript(record) {
 // 恢复上下文：通过既有 continue 端点「新建会话 + 注入最近 N 轮」，原存档记录始终保留。
 export function mobileRestoreContext(record) {
   if (!validArchive(record)) return { originalId: null, keepsOriginal: true, injectedTurns: 0, command: null };
-  const turns = Array.isArray(record.messages)
-    ? record.messages.length
-    : (Number.isInteger(record.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0);
+  const turns = archiveTranscriptCount(record);
   return {
     originalId: record.id,
     continuedFrom: record.id,
@@ -305,10 +304,8 @@ export function archiveSearchSummary(record) {
 
 export function toArchiveSummary(record) {
   if (!record || typeof record !== 'object') return record;
-  const { messages, ...rest } = record;
-  const transcriptCount = Array.isArray(messages)
-    ? messages.length
-    : (Number.isInteger(record.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0);
+  const { messages: _messages, ...rest } = record;
+  const transcriptCount = archiveTranscriptCount(record);
   let summaryPatch;
   if (record.summaryError === true) {
     summaryPatch = { summaryError: true };

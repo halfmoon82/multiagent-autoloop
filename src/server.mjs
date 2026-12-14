@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
 import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
 import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, ensureProjectDagRoutes, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
-import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
+import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, archiveTranscriptCount, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
@@ -1334,9 +1334,7 @@ async function handleApi(config, req, res, url) {
         if (!record) throw new ArchiveError('会话存档不存在', { status: 404 });
       }
       let session;
-      const transcriptCount = Array.isArray(record.messages)
-        ? record.messages.length
-        : (Number.isInteger(record.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0);
+      const transcriptCount = archiveTranscriptCount(record);
       try {
         session = { ...record, transcriptCount, searchSummary: record?.[ARCHIVE_SEARCH_SUMMARY] ?? record?.searchSummary ?? archiveSearchSummary(record) };
       } catch {
@@ -1344,10 +1342,11 @@ async function handleApi(config, req, res, url) {
       }
       return sendCachedJson(req, res, { session }, securityHeaders());
     }
-    const full = url.searchParams.get('full') === '1';
-    const cacheKey = full ? 'session-archives:full' : 'session-archives:slim';
+    const summaryOnly = url.searchParams.get('full') !== '1'
+      && (url.searchParams.get('summary') === '1' || req.headers['x-archive-summary'] === '1');
+    const cacheKey = summaryOnly ? 'session-archives:slim' : 'session-archives:full';
     const payload = await config.pollProjectionCache.getOrCompute(cacheKey, async ({ previous }) => {
-      const raw = !full && typeof config.schedulingSessions.listArchivedSummaries === 'function'
+      const raw = summaryOnly && typeof config.schedulingSessions.listArchivedSummaries === 'function'
         ? await config.schedulingSessions.listArchivedSummaries()
         : await config.schedulingSessions.listArchived();
       const sessions = Array.isArray(raw) ? raw : (Array.isArray(raw?.sessions) ? raw.sessions : []);
@@ -1355,16 +1354,16 @@ async function handleApi(config, req, res, url) {
       const sig = sessions.length === 0
         ? 'empty'
         : allStamped
-          ? `${full ? 'full' : 'slim'}:v2:${sessions.map(item => `${item.id}@${item[ARCHIVE_STAMP]}`).join('|')}`
+          ? `${summaryOnly ? 'slim' : 'full'}:v2:${sessions.map(item => `${item.id}@${item[ARCHIVE_STAMP]}`).join('|')}`
           : null;
       if (sig && previous && previous.signature === sig) {
         return { hit: previous.payload, signature: sig };
       }
-      // 默认只回传精简摘要与 searchSummary，剔除完整 messages；单条摘要失败标 summaryError。
+      // 显式请求 summary=1 / x-archive-summary: 1 时只回传精简摘要，默认保留完整 messages 兼容旧桌面端与旧 APK。
       return {
         value: {
           sessions: sessions.map(item => {
-            if (!full) return toArchiveSummary(item);
+            if (summaryOnly) return toArchiveSummary(item);
             try { return { ...item, searchSummary: item?.[ARCHIVE_SEARCH_SUMMARY] ?? archiveSearchSummary(item) }; }
             catch { return { ...item, summaryError: true }; }
           }),
@@ -1726,6 +1725,7 @@ async function handleApi(config, req, res, url) {
       if (relayMatch[1] === 'session-archives') {
         if (url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
         if (url.searchParams.get('full') === '1') mapped.searchParams.set('full', '1');
+        else if (url.searchParams.get('summary') === '1' || req.headers['x-archive-summary'] === '1') mapped.searchParams.set('summary', '1');
       }
       return handleApi(config, req, res, mapped);
     }

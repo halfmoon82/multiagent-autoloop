@@ -79,15 +79,15 @@ export function createSessionsReader({ origin = '', fetchImpl, getToken, isActiv
   const stillActive = () => typeof isActive !== 'function' || isActive();
   // 每个接口最近一次往返耗时（毫秒）：定位「服务端 vs 隧道 vs 轮询间隔」延迟来源用，不进入界面数据。
   let lastTimings = [];
-  const read = async path => {
+  const read = async (path, extraHeaders = null) => {
     const startedAt = now();
-    try { return await readOnce(path); }
+    try { return await readOnce(path, extraHeaders); }
     finally { lastTimings = [...lastTimings.filter(item => item.path !== path), { path, ms: Math.round(now() - startedAt) }]; }
   };
-  const readOnce = async path => {
+  const readOnce = async (path, extraHeaders = null) => {
     if (!stillActive()) throw new Error('连接已失效，跳过读取');
     const url = resolveUrl(origin, path);
-    const headers = { accept: 'application/json' };
+    const headers = { accept: 'application/json', ...(extraHeaders || {}) };
     if (typeof getToken === 'function') {
       const token = await getToken();
       if (token) headers['x-device-token'] = token;
@@ -109,7 +109,7 @@ export function createSessionsReader({ origin = '', fetchImpl, getToken, isActiv
   };
   const readArchives = async () => {
     try {
-      const payload = await read(SESSION_READ_PATHS[1]);
+      const payload = await read(SESSION_READ_PATHS[1], { 'x-archive-summary': '1' });
       return { archived: Array.isArray(payload?.sessions) ? payload.sessions : (Array.isArray(payload) ? payload : []) };
     } catch (error) { return { archived: null, archivesError: String(error?.message || error || '读取失败') }; }
   };

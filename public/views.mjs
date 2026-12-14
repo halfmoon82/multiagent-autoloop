@@ -900,6 +900,10 @@ export function renderCards(snapshot, rules = [], sessions = [], sourceAudits = 
 }
 
 // 已归档与历史（默认折叠区）：紧凑条目，提供只读查看与恢复入口。
+const archiveTranscriptCount = record => (Array.isArray(record?.messages)
+  ? record.messages.length
+  : (Number.isInteger(record?.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0));
+
 export function renderArchivedEntries(archived = [], discoveredProjects = []) {
   if (!archived.length) return [el('div', 'empty', '还没有已存档的会话。')];
   const known = new Set(discoveredProjects.map(project => projectName(project.path)));
@@ -907,9 +911,7 @@ export function renderArchivedEntries(archived = [], discoveredProjects = []) {
     const entry = el('div', 'archived-entry');
     entry.dataset.archive = record.id;
     const [label, kind] = ARCHIVE_STATUS[record.endStatus] || ['已存档', ''];
-    const count = Array.isArray(record.messages)
-      ? record.messages.length
-      : (Number.isInteger(record.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0);
+    const count = archiveTranscriptCount(record);
     const title = el('span', 'archived-entry-title');
     title.append(el('strong', '', `${record.agent || 'Codex ACP'} · ${record.id.slice(0, 8)}`), document.createTextNode(` · ${projectName(record.project)} · ${count} 条转录`));
     const actions = el('span', 'archived-entry-actions');
@@ -939,9 +941,7 @@ export function renderArchivedSessions(archived = [], discoveredProjects = [], p
     card.dataset.archive = record.id; card.dataset.ws = `a:${record.id}`; // 供后台刷新时恢复转录滚动位置
     const hasMessages = Array.isArray(record.messages);
     const messages = hasMessages ? record.messages : [];
-    const count = hasMessages
-      ? messages.length
-      : (Number.isInteger(record.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0);
+    const count = archiveTranscriptCount(record);
     const top = el('div', 'run-top');
     const title = el('div');
     title.append(

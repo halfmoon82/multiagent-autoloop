@@ -136,7 +136,7 @@ test('audit-opt-5: 移动端读取器列表阶段只取精简摘要并保留 tra
     getToken: async () => 'device-secret',
     fetchImpl: async (url, init) => {
       const pathname = new URL(url).pathname;
-      calls.push([pathname, init?.headers?.['x-device-token']]);
+      calls.push([pathname, init?.headers?.['x-device-token'], init?.headers?.['x-archive-summary'] || null]);
       if (pathname === '/api/mobile/api/sessions') return { ok: true, status: 200, json: async () => ({ sessions: active }) };
       if (pathname === '/api/mobile/api/session-archives') return { ok: true, status: 200, json: async () => ({ sessions: [slimArchive, errArchive] }) };
       if (pathname === `/api/mobile/api/session-archives/${ID(1)}`) {
@@ -152,7 +152,14 @@ test('audit-opt-5: 移动端读取器列表阶段只取精简摘要并保留 tra
   });
 
   const loaded = await reader.load();
-  assert.deepEqual(calls.map(c => c[0]), ['/api/mobile/api/sessions', '/api/mobile/api/session-archives'], '列表加载不得预取单条转录');
+  assert.deepEqual(
+    calls,
+    [
+      ['/api/mobile/api/sessions', 'device-secret', null],
+      ['/api/mobile/api/session-archives', 'device-secret', '1'],
+    ],
+    '列表加载仅在归档列表请求头显式声明 x-archive-summary: 1，不改固定路径且不预取单条转录',
+  );
   assert.equal(loaded.snapshot.archives[0].transcriptCount, 18, '无 messages 时从精简摘要保留真实 transcriptCount');
   const hit = searchSessionList({
     query: '防止范围回退',
@@ -183,7 +190,7 @@ test('audit-opt-5: 移动端读取器列表阶段只取精简摘要并保留 tra
   const detailOk = await reader.readArchive(ID(1));
   assert.equal(detailOk.error, null);
   assert.equal(detailOk.session.messages.length, 2);
-  assert.deepEqual(calls.at(-1), [`/api/mobile/api/session-archives/${ID(1)}`, 'device-secret']);
+  assert.deepEqual(calls.at(-1), [`/api/mobile/api/session-archives/${ID(1)}`, 'device-secret', null]);
 
   // 异常回退：网络/服务端错误不抛未捕获异常，返回可读错误信息
   failDetail = true;
@@ -191,6 +198,44 @@ test('audit-opt-5: 移动端读取器列表阶段只取精简摘要并保留 tra
   assert.equal(detailErr.session, null);
   assert.equal(detailErr.notFound, false);
   assert.match(detailErr.error, /隧道暂时中断/);
+
+  // 真实控制台服务端联调：新版 reader 经 x-archive-summary: 1 拿到无 messages 摘要，旧 APK 不带该头仍拿到完整 messages
+  const { SessionArchive } = await import('../src/session-archive.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'mobile-archive-optin-'));
+  try {
+    const archive = new SessionArchive(root);
+    await archive.save({
+      id: ID(1), kind: 'design', project: '/p/auto调度', prompt: '首轮提示', taskTitle: '清理确认入口',
+      messages: [{ role: 'user', text: '首轮提示' }, { role: 'agent', text: '主人决定移除该入口' }],
+      endStatus: 'closed', closedAt: '2026-12-13T01:00:00Z',
+    });
+    const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+    const bound = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Phone', platform: 'Android' });
+    const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:9', ownerKey: 'k', host: '127.0.0.1', root, deviceAuth, projectRoots: [root] });
+    const url = await listen(server);
+    try {
+      const liveReader = createSessionsReader({
+        origin: url,
+        getToken: async () => bound.deviceToken,
+        fetchImpl: (target, init = {}) => fetch(target, { ...init, headers: { ...(init.headers || {}), 'x-forwarded-proto': 'https' } }),
+      });
+      const liveLoaded = await liveReader.load();
+      assert.equal(liveLoaded.rawArchives[0].messages, undefined, '新版 App 读取器收到精简摘要');
+      assert.equal(liveLoaded.snapshot.archives[0].transcriptCount, 2);
+      const liveDetail = await liveReader.readArchive(ID(1));
+      assert.equal(liveDetail.session.messages.length, 2, '按需拉取单条拿到完整转录');
+
+      const legacyApkRes = await fetch(`${url}/api/mobile/api/session-archives`, {
+        headers: { 'x-device-token': bound.deviceToken, 'x-forwarded-proto': 'https' },
+      });
+      const legacyApkJson = await legacyApkRes.json();
+      assert.equal(legacyApkJson.sessions[0].messages.length, 2, '未更新旧 APK 仍收到完整转录，不显示 0 条或空白');
+    } finally {
+      await close(server);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('App 归档列表显示语义标题，搜索该标题和首轮原文都能命中', async () => {

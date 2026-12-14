@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
@@ -509,33 +509,54 @@ test('audit-opt-5: /api/session-archives returns slim summaries (>=85% smaller) 
     const activeSession = await createdRes.json();
     assert.ok(existsSync(path.join(root, 'console-sessions', `${activeSession.id}.json`)), 'active session writes through to disk');
 
-    const slimRes = await fetch(`${url}/api/session-archives`);
+    // 旧客户端兼容（已安装旧 Mac 桌面端与旧 APK 不传 summary=1 / x-archive-summary）：默认仍返回完整 messages
+    const legacyWebRes = await fetch(`${url}/api/session-archives`);
+    assert.equal(legacyWebRes.status, 200);
+    const fullRaw = Buffer.from(await legacyWebRes.arrayBuffer());
+    const legacyWebJson = JSON.parse(fullRaw.toString('utf8'));
+    assert.equal(legacyWebJson.sessions.length, 12);
+    for (const item of legacyWebJson.sessions) {
+      assert.equal(Array.isArray(item.messages), true, 'legacy default archive list must keep messages array');
+      assert.equal(item.messages.length, 30);
+    }
+
+    const slimRes = await fetch(`${url}/api/session-archives?summary=1`);
     assert.equal(slimRes.status, 200);
+    assert.notEqual(slimRes.headers.get('etag'), legacyWebRes.headers.get('etag'), 'slim and full archive lists must not share ETag');
     const slimRaw = Buffer.from(await slimRes.arrayBuffer());
     const slimJson = JSON.parse(slimRaw.toString('utf8'));
     assert.equal(slimJson.sessions.length, 12);
     assert.equal(slimJson.sessions.some(item => item.id === activeSession.id), false, 'active session excluded from archive list');
     for (const item of slimJson.sessions) {
-      assert.equal(item.messages, undefined, 'summary list must omit full messages');
+      assert.equal(item.messages, undefined, 'opt-in summary list must omit full messages');
       assert.equal(item.transcriptCount, 30);
       assert.ok(item.searchSummary?.title && item.searchSummary?.summary, 'summary list keeps searchSummary');
       assert.equal(mobileRestoreContext(item).injectedTurns, CONTINUATION_TURNS, 'slim summary preserves restore injectedTurns');
     }
 
-    const fullRes = await fetch(`${url}/api/session-archives?full=1`);
-    assert.equal(fullRes.status, 200);
-    const fullRaw = Buffer.from(await fullRes.arrayBuffer());
     const reduction = 1 - slimRaw.byteLength / fullRaw.byteLength;
     assert.ok(reduction >= 0.85, `expected >=85% payload reduction, got ${(reduction * 100).toFixed(1)}% (${fullRaw.byteLength} -> ${slimRaw.byteLength})`);
 
-    // 移动端列表同样走精简摘要
+    // 移动端与 Mac 桌面端：旧客户端不带标记保底拿到完整 messages；新版显式带 x-archive-summary: 1 或 ?summary=1 拿到精简摘要
     const mobileHeaders = { 'x-device-token': bound.deviceToken, 'x-forwarded-proto': 'https' };
-    const mobileListRes = await fetch(`${url}/api/mobile/api/session-archives`, { headers: mobileHeaders });
-    assert.equal(mobileListRes.status, 200);
-    const mobileList = await mobileListRes.json();
+    const legacyMobileRes = await fetch(`${url}/api/mobile/api/session-archives`, { headers: mobileHeaders });
+    assert.equal(legacyMobileRes.status, 200);
+    const legacyMobileList = await legacyMobileRes.json();
+    assert.equal(legacyMobileList.sessions.length, 12);
+    assert.equal(legacyMobileList.sessions[0].messages?.length, 30, 'older APK without opt-in header keeps full messages');
+
+    const mobileSlimHeaderRes = await fetch(`${url}/api/mobile/api/session-archives`, {
+      headers: { ...mobileHeaders, 'x-archive-summary': '1' },
+    });
+    assert.equal(mobileSlimHeaderRes.status, 200);
+    const mobileList = await mobileSlimHeaderRes.json();
     assert.equal(mobileList.sessions.length, 12);
     assert.equal(mobileList.sessions[0].messages, undefined);
     assert.equal(mobileList.sessions[0].transcriptCount, 30);
+
+    const mobileSlimQueryRes = await fetch(`${url}/api/mobile/api/session-archives?summary=1`, { headers: mobileHeaders });
+    assert.equal(mobileSlimQueryRes.status, 200);
+    assert.equal((await mobileSlimQueryRes.json()).sessions[0].messages, undefined);
 
     // 按需读取单条完整转录：异步读盘不阻塞事件循环，网页 REST、网页查询参数、Mac Desktop 桥接、移动端 REST 全部可达且带 ETag
     const targetId = archivedIds[0];
@@ -570,6 +591,16 @@ test('audit-opt-5: /api/session-archives returns slim summaries (>=85% smaller) 
       canAccess: () => true,
       fetchImpl: (target, init = {}) => fetch(target, { ...init, headers: { ...(init.headers || {}), 'x-forwarded-proto': 'https' } }),
     });
+    const legacyDesktopListRes = await desktopHandler(new Request(`${DEVICE_VIEW}api/session-archives`));
+    assert.equal(legacyDesktopListRes.status, 200);
+    assert.equal((await legacyDesktopListRes.json()).sessions[0].messages?.length, 30, 'older bundled Mac desktop app without ?summary=1 keeps messages');
+
+    const slimDesktopListRes = await desktopHandler(new Request(`${DEVICE_VIEW}api/session-archives?summary=1`));
+    assert.equal(slimDesktopListRes.status, 200);
+    const slimDesktopItem = (await slimDesktopListRes.json()).sessions[0];
+    assert.equal(slimDesktopItem.messages, undefined, 'new Mac desktop app with ?summary=1 receives slim summaries');
+    assert.equal(slimDesktopItem.transcriptCount, 30);
+
     const desktopDetailRes = await desktopHandler(new Request(`${DEVICE_VIEW}api/session-archives?id=${encodeURIComponent(targetId)}`));
     assert.equal(desktopDetailRes.status, 200);
     assert.equal((await desktopDetailRes.json()).session.messages.length, 30);
@@ -602,6 +633,10 @@ test('audit-opt-5: /api/session-archives returns slim summaries (>=85% smaller) 
     writeFileSync(path.join(root, 'console-sessions', `${corruptId}.json`), '{broken-json');
     assert.equal((await fetch(`${url}/api/session-archives/${corruptId}`)).status, 400);
     assert.equal((await fetch(`${url}/api/session-archives/${targetId}`)).status, 200);
+
+    // 网页轮询入口显式携带 ?summary=1，避免退化回全量转录轮询
+    const appSource = readFileSync(new URL('../public/app.mjs', import.meta.url), 'utf8');
+    assert.match(appSource, /\/api\/session-archives\?summary=1/);
   } finally {
     await close(server);
     manager.dispose?.();
