@@ -174,6 +174,13 @@ export function findActiveDetour(config, { blockedAgent, blockedModel } = {}) {
 }
 
 /** 登记一次频限绕行：把指定规则切到替代 Agent，留原始派发的快照。 */
+// 平台口径：去掉受控前缀与分档后缀（含自愈别名 -tier-<档>-<后缀>），只留平台 id。
+const platformOf = id => {
+  const source = sourceAgentId(String(id ?? '').trim());
+  const match = /^(.+?)-tier-/.exec(source);
+  return match ? match[1] : source;
+};
+
 export function recordDetour(config, input, now = new Date()) {
   return withStateLock(config, () => {
     quarantineCorruptDetours(config);
@@ -238,8 +245,10 @@ export function recordDetour(config, input, now = new Date()) {
         const cwd = raw.rules.find(rule => rule.name === ruleNames[0])?.cwd;
         let expected = null;
         try { expected = resolveFallback(kind, blockedAgent, { policy: loadPolicy(config), cwd }); } catch { expected = null; }
-        // 受控调度的 fallbackAgent 已被改写成 coord-acp-<平台>，政策值是原平台，比较前归一到同一形式。
-        if (expected && sourceAgentId(fallbackAgent) !== sourceAgentId(expected)) {
+        // 比较按「平台」口径：受控分支可能生成 coord-acp-<平台> / coord-acp-<平台>-tier-<档>，
+        // 政策解析则可能给裸平台或带档位；它们只要落到同一个平台就合规（档位由保存时的重放补齐）。
+        // 事故（12-13）是 claude 与 codex-full 两个不同平台，必须继续拦住。
+        if (expected && platformOf(fallbackAgent) !== platformOf(expected)) {
           throw new DetourError(`替代平台与政策不符：${kind} 的备用平台是 ${expected}，本次请求 ${fallbackAgent}。确需破例请加 --override-policy --by <登记人> --reason <理由>`);
         }
       }
