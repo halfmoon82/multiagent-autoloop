@@ -55,7 +55,8 @@ cat
   const output = await summarizeLightTaskTitle(root, taskTitleSource('继续修复登录\npassword=fixture-password'));
   assert.equal(output.split('\n')[0], path.parse(root).root);
   assert.doesNotMatch(output, /(?:^|\n)--bare(?:\n|$)/u);
-  assert.match(output, /--print\n--model\nfixture-light\n--permission-mode\nplan\n--tools\n\n--setting-sources\nuser\n--settings\n\{"disableAllHooks":true\}\n--strict-mcp-config\n--disable-slash-commands\n--no-session-persistence\n/u);
+  assert.match(output, /--print\n--model\nfixture-light\n--tools\n\n--setting-sources\nuser\n--settings\n\{"disableAllHooks":true\}\n--strict-mcp-config\n--disable-slash-commands\n--no-session-persistence\n/u);
+  assert.doesNotMatch(output, /--permission-mode/u, 'plan 模式会让模型回计划而不是标题');
   assert.match(output, /继续修复登录/u);
   assert.doesNotMatch(output, /fixture-password|ignored-fixture-option/u);
 
