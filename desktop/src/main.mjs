@@ -1753,6 +1753,7 @@ export function createDesktopApp({
     ? path.join(electron.app.getPath('userData'), 'nomoto-desktop')
     : null);
   downloadManager = createDownloadManager({
+    canResume: consoleId => unlocked && !quitting && Boolean(consoleId && bindingStore.isBound(consoleId)),
     getDownloadsDir: () => (typeof electron.app?.getPath === 'function' ? electron.app.getPath('downloads') : null),
     storePath: resolvedLogDir ? path.join(resolvedLogDir, 'downloads.json') : null,
     shell: electron.shell,

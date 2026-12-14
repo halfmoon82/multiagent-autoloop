@@ -98,6 +98,7 @@ function createFakeDownloadItem({
       total = nextTotal;
       emit('updated', {}, 'progressing');
     },
+    _interrupt() { emit('updated', {}, 'interrupted'); },
     _complete(content = 'file-body') {
       if (done) return;
       if (savePath) {
@@ -118,6 +119,38 @@ function createFakeDownloadItem({
   };
   return item;
 }
+
+test('下载暂时中断时恢复已有任务，保留已下载字节', async t => {
+  const dir = makeTempDir('resume-download-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let resumeCalls = 0;
+  const item = createFakeDownloadItem({ receivedBytes: 400, totalBytes: 1000 });
+  item.canResume = () => true;
+  item.resume = () => { resumeCalls += 1; };
+  const manager = createDownloadManager({ downloadsDir: dir, canResume: () => true });
+  const record = manager.handleWillDownload(item, { consoleId: 'con-a' });
+  item._interrupt();
+  assert.equal(manager.getDownload(record.id).status, 'failed');
+  assert.equal((await manager.retryDownload(record.id)).ok, true);
+  assert.equal(resumeCalls, 1);
+  assert.equal(manager.getDownload(record.id).receivedBytes, 400);
+});
+
+test('中断下载在设备锁定或解绑时不得恢复，解绑会取消底层任务', async t => {
+  const dir = makeTempDir('resume-auth-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let resumeCalls = 0;
+  const item = createFakeDownloadItem({ receivedBytes: 400, totalBytes: 1000 });
+  item.canResume = () => true;
+  item.resume = () => { resumeCalls += 1; };
+  const manager = createDownloadManager({ downloadsDir: dir, canResume: () => false });
+  const record = manager.handleWillDownload(item, { consoleId: 'con-a' });
+  item._interrupt();
+  assert.equal((await manager.retryDownload(record.id)).ok, false);
+  assert.equal(resumeCalls, 0);
+  manager.cancelDownloadsForConsole('con-a');
+  assert.equal(item._wasCancelled(), true);
+});
 
 async function startFakeConsoleServer({ name = '主力控制台' } = {}) {
   const deviceAuth = createDeviceStore();

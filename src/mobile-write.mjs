@@ -4,7 +4,7 @@
 // 并额外要求 x-device-token（由 server 的 requireMobileDevice 验证后传入 ctx.device）。
 // 自包含响应助手与同步 handleMobileWrite 签名，避免改动 server.mjs 或与它形成循环依赖。
 
-import { createReadStream, readFileSync } from 'node:fs';
+import { createReadStream, readFileSync, openSync, closeSync, fstatSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
@@ -461,19 +461,41 @@ async function sessionArtifactFileRoute(res, url, route, ctx) {
   jsonResponse(res, 200, { device: ctx.device, ...file });
 }
 
-async function sessionDownload(res, url, route, ctx) {
+async function sessionDownload(req, res, url, route, ctx) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   const requested = String(url.searchParams.get('path') || '');
   const file = await ctx.config.schedulingSessions.resolveSessionDownload(id, requested);
   const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
-  res.writeHead(200, {
+  const fd = openSync(file.real, 'r');
+  const stat = fstatSync(fd, { bigint: true });
+  const size = Number(stat.size);
+  const etag = `"${stat.dev.toString(16)}-${stat.ino.toString(16)}-${stat.size.toString(16)}-${stat.mtimeNs.toString(16)}-${stat.ctimeNs.toString(16)}"`;
+  let start = 0;
+  let end = size - 1;
+  let partial = false;
+  const range = req.headers.range;
+  const match = typeof range === 'string' && /^bytes=(\d+)-(\d*)$/.exec(range);
+  if (match && (!req.headers['if-range'] || req.headers['if-range'] === etag)) {
+    start = Number(match[1]);
+    end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= size || end < start) {
+      closeSync(fd);
+      res.writeHead(416, { ...securityHeaders(), 'content-range': `bytes */${size}` });
+      return res.end();
+    }
+    partial = true;
+  }
+  res.writeHead(partial ? 206 : 200, {
     ...securityHeaders(),
     'content-type': 'application/octet-stream',
-    'content-length': String(file.size),
+    'content-length': String(partial ? end - start + 1 : size),
+    'accept-ranges': 'bytes',
+    etag,
+    ...(partial ? { 'content-range': `bytes ${start}-${end}/${size}` } : {}),
     'content-disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
   });
   await new Promise(resolve => {
-    const stream = createReadStream(file.real);
+    const stream = createReadStream(file.real, { fd, autoClose: true, ...(partial ? { start, end } : {}) });
     stream.on('error', () => { res.destroy(); resolve(); });
     res.on('close', () => { stream.destroy(); resolve(); });
     stream.pipe(res);
@@ -874,7 +896,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'card-resolve') return await cardResolveRoute(req, res, url, route, ctx, body);
     if (route.key === 'card-delegate') return await cardDelegateRoute(req, res, url, route, ctx);
     if (route.key === 'session-continue') return await sessionContinue(res, url, route, ctx);
-    if (route.key === 'session-download') return await sessionDownload(res, url, route, ctx);
+    if (route.key === 'session-download') return await sessionDownload(req, res, url, route, ctx);
     if (route.key === 'rule-action') return await ruleAction(req, res, url, route, ctx, body);
     if (route.key === 'session-classify') return sessionClassifyRoute(res, body);
     if (route.key === 'admin-platform-models') return await adminPlatformModelsRoute(res, ctx, body, req);

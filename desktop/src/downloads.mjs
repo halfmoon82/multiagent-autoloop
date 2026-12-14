@@ -254,6 +254,7 @@ export function createDownloadManager({
   onChange = () => {},
   onCompleted = () => {},
   onRetry = null,
+  canResume = () => false,
 } = {}) {
   let records = [];
   const activeItems = new Map(); // id -> { item, lastBytes, lastAt }
@@ -276,7 +277,7 @@ export function createDownloadManager({
     const active = [];
     const inactive = [];
     for (const item of records) {
-      if (item.status === 'downloading') {
+      if (item.status === 'downloading' || activeItems.has(item.id)) {
         active.push(item);
         continue;
       }
@@ -485,7 +486,14 @@ export function createDownloadManager({
       record.updatedAt = nowIso();
       if (state === 'interrupted') {
         record.speedBytesPerSec = 0;
+        record.status = 'failed';
+        record.error = describeFailureState(state);
+        flush();
+        emitChangeImmediate();
+        return;
       }
+      record.status = 'downloading';
+      record.error = '';
       emitProgressThrottled();
     });
 
@@ -544,7 +552,7 @@ export function createDownloadManager({
   function cancelDownload(id) {
     const record = records.find(item => item.id === id);
     if (!record) return { ok: false, error: '未找到该下载记录' };
-    if (record.status !== 'downloading') return { ok: false, error: '该下载未在进行中' };
+    if (record.status !== 'downloading' && !(record.status === 'failed' && activeItems.has(id))) return { ok: false, error: '该下载未在进行中' };
     const active = activeItems.get(id);
     if (active) {
       try {
@@ -576,7 +584,7 @@ export function createDownloadManager({
   function cancelDownloadsForConsole(consoleId) {
     if (!consoleId) return;
     for (const record of records) {
-      if (record.consoleId === consoleId && record.status === 'downloading') {
+      if (record.consoleId === consoleId && (record.status === 'downloading' || activeItems.has(record.id))) {
         cancelDownload(record.id);
       }
     }
@@ -587,6 +595,19 @@ export function createDownloadManager({
     if (!record) return { ok: false, error: '未找到该下载记录' };
     if (record.status !== 'failed' && record.status !== 'cancelled') {
       return { ok: false, error: '仅失败或已取消的下载支持重试' };
+    }
+    const active = activeItems.get(id);
+    if (record.status === 'failed' && active && active.item.canResume?.()) {
+      if (!canResume(record.consoleId)) return { ok: false, error: '请先解锁并确认来源控制台仍已绑定' };
+      try {
+        active.item.resume();
+        record.status = 'downloading';
+        record.error = '';
+        record.updatedAt = nowIso();
+        flush();
+        emitChangeImmediate();
+        return { ok: true, item: serializeForUi(record) };
+      } catch { /* 续传不可用时沿用原重试入口 */ }
     }
     if (!isRetryableConsoleDownloadUrl(record.url)) {
       return { ok: false, error: '该下载链接不支持重试，请回到原页面重新发起下载' };
@@ -683,6 +704,9 @@ export function createDownloadManager({
   }
 
   function clearCompleted() {
+    for (const record of records) {
+      if (record.status !== 'downloading' && activeItems.has(record.id)) cancelDownload(record.id);
+    }
     const before = records.length;
     records = records.filter(item => item.status === 'downloading');
     if (records.length !== before) {

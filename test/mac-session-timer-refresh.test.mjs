@@ -53,6 +53,41 @@ test('Mac 设备只读请求遇到一次瞬时网络错误会重试，写请求�
   assert.equal((await rejected(new Request('nomoto://console/api/state'))).status, 401);
   assert.equal(calls, 1);
 });
+
+test('Mac 下载代理透传断点请求与分段响应信息', async () => {
+  let received;
+  const view = createDeviceView({
+    consoleId: 'mac-test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: 'https://console.example' }), getDeviceToken: () => 'test-token' },
+    fetchImpl: async (_url, options) => {
+      received = options.headers;
+      return new Response('cdef', { status: 206, headers: { 'content-type': 'application/octet-stream', 'content-range': 'bytes 2-5/6', 'content-length': '4', 'accept-ranges': 'bytes', etag: '"v1"' } });
+    },
+  });
+  const result = await view(new Request('nomoto://console/api/scheduling-sessions/s/download?path=x.zip', { headers: { range: 'bytes=2-', 'if-range': '"v1"' } }));
+  assert.equal(received.range, 'bytes=2-');
+  assert.equal(received['if-range'], '"v1"');
+  assert.equal(result.status, 206);
+  assert.equal(result.headers.get('content-range'), 'bytes 2-5/6');
+  assert.equal(result.headers.get('etag'), '"v1"');
+  assert.equal(await result.text(), 'cdef');
+  const head = await view(new Request('nomoto://console/api/scheduling-sessions/s/download?path=x.zip', { method: 'HEAD' }));
+  assert.equal(head.headers.get('etag'), '"v1"');
+  assert.equal(head.headers.get('accept-ranges'), 'bytes');
+});
+
+test('Mac 大文件流不因固定时长自动中止，取消请求仍能中止', async () => {
+  let captured;
+  const view = createDeviceView({
+    consoleId: 'mac-test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: 'https://console.example' }), getDeviceToken: () => 'test-token' },
+    fetchImpl: async (_url, options) => { captured = options.signal; return new Response('ok', { headers: { 'content-type': 'application/octet-stream' } }); },
+  });
+  const controller = new AbortController();
+  await view(new Request('nomoto://console/api/scheduling-sessions/s/download?path=x.zip', { signal: controller.signal }));
+  controller.abort();
+  assert.equal(captured.aborted, true);
+});
 after(async () => {
   if (sharedBrowserPromise) await (await sharedBrowserPromise).close().catch(() => {});
 });
