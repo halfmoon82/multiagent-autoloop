@@ -230,6 +230,24 @@ test('绑定设备可下载产物，未绑定全拒；下载走 x-device-token �
   assert.equal((await mobileFetch(ctx.url, '/api/mobile/sessions/missing/download', { token: ctx.deviceToken })).status, 404);
 });
 
+test('设备下载支持带文件版本校验的字节续传', async t => {
+  const ctx = await setup(t);
+  const target = '/api/mobile/sessions/sess-1/download?path=artifact.apk';
+  const full = await mobileFetch(ctx.url, target, { token: ctx.deviceToken });
+  const etag = full.headers.get('etag');
+  assert.ok(etag, '完整下载应提供版本标识');
+  const partial = await mobileFetch(ctx.url, target, { token: ctx.deviceToken, headers: { range: 'bytes=2-', 'if-range': etag } });
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get('content-range'), `bytes 2-${ctx.artifactBytes.length - 1}/${ctx.artifactBytes.length}`);
+  assert.deepEqual(Buffer.from(await partial.arrayBuffer()), ctx.artifactBytes.subarray(2));
+  const changed = await mobileFetch(ctx.url, target, { token: ctx.deviceToken, headers: { range: 'bytes=2-', 'if-range': '"outdated"' } });
+  assert.equal(changed.status, 200);
+  assert.deepEqual(Buffer.from(await changed.arrayBuffer()), ctx.artifactBytes);
+  const invalid = await mobileFetch(ctx.url, target, { token: ctx.deviceToken, headers: { range: `bytes=${ctx.artifactBytes.length}-`, 'if-range': etag } });
+  assert.equal(invalid.status, 416);
+  assert.equal(invalid.headers.get('content-range'), `bytes */${ctx.artifactBytes.length}`);
+});
+
 // ---------- 规则 run / pause / resume ----------
 test('规则 run/pause/resume 复用网页同一规则操作并记录来源设备 id；未绑定全拒', async t => {
   const ctx = await setup(t);

@@ -101,7 +101,7 @@ async function readJsonWithSignal(response, signal) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-export function createDeviceView({ bindingStore, consoleId, canAccess = () => false, fetchImpl = fetch, jsonTimeoutMs = 30000, downloadTimeoutMs = 120000 }) {
+export function createDeviceView({ bindingStore, consoleId, canAccess = () => false, fetchImpl = fetch, jsonTimeoutMs = 30000 }) {
   return async request => {
     const url = new URL(request.url);
     const fail = (status, error) => Response.json({ error }, { status });
@@ -146,8 +146,14 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       const contentType = request.headers.get('content-type');
       if (contentType) headers['content-type'] = contentType;
       const download = remote.endsWith('/download');
+      if (download) {
+        for (const name of ['range', 'if-range']) {
+          const value = request.headers.get(name);
+          if (value) headers[name] = value;
+        }
+      }
       const pluginFrame = remote.startsWith(`${deviceApi}/desktop-plugins/`) && remote.endsWith('/panel-frame');
-      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(download ? downloadTimeoutMs : jsonTimeoutMs)]);
+      const signal = download ? request.signal : AbortSignal.any([request.signal, AbortSignal.timeout(jsonTimeoutMs)]);
       try {
         const body = request.body ? { body: request.body, duplex: 'half' } : {};
         const target = new URL(remote + search, console.origin);
@@ -163,7 +169,12 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         }
         if (request.method === 'HEAD') {
           await response.body?.cancel();
-          return new Response(null, { status: response.status });
+          const safeHeaders = {};
+          for (const name of ['content-length', 'accept-ranges', 'etag', 'last-modified']) {
+            const value = response.headers.get(name);
+            if (value) safeHeaders[name] = value;
+          }
+          return new Response(null, { status: response.status, headers: safeHeaders });
         }
         const type = response.headers.get('content-type') || '';
         if (pluginFrame && response.ok) {
@@ -177,7 +188,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
             'x-content-type-options': 'nosniff', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
           } });
         }
-        const binary = download && response.ok;
+        const binary = download && (response.ok || response.status === 416);
         const inlineType = binary && url.searchParams.get('inline') === '1'
           ? inlineTypes.get(path.extname(url.searchParams.get('path') || '').toLowerCase()) : null;
         if (!binary && !/^application\/json(?:;|$)/i.test(type)) {
@@ -194,9 +205,15 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
             'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
           } });
         }
+        const downloadHeaders = {};
+        for (const name of ['content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified']) {
+          const value = response.headers.get(name);
+          if (value) downloadHeaders[name] = value;
+        }
         return new Response(response.body, { status: response.status, headers: {
           'content-type': inlineType || 'application/octet-stream',
           'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
+          ...downloadHeaders,
           ...(!inlineType ? { 'content-disposition': response.headers.get('content-disposition') || 'attachment' } : {}),
         } });
       } catch {
