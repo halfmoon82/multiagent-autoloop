@@ -363,3 +363,106 @@ test('授权确认页呈现可选高风险动作收益/代价，DAG 详情显示
     rmSync(broot, { recursive: true, force: true }); rmSync(bprofile, { recursive: true, force: true });
   }
 });
+
+test('历史 DAG 不在轮询中预拉详情、折叠区不预渲染行，展开与点开后按需补齐详情且缓存复用', async () => {
+  const hroot = mkdtempSync(path.join(tmpdir(), 'dag-hist-ui-'));
+  const hprofile = mkdtempSync(path.join(tmpdir(), 'dag-hist-profile-'));
+  const hproject = path.join(hroot, 'demo-repo'); mkdirSync(path.join(hproject, '.git'), { recursive: true });
+  const hnodes = [
+    { id: 'a', title: '节点甲', depends_on: [], contract: { input: 'i1', output: '产物甲', error_behavior: 'e1', acceptance_example: 'x1', files: ['src/a.mjs'] } },
+    { id: 'b', title: '节点乙', depends_on: ['a'], contract: { input: 'i2', output: '产物乙', error_behavior: 'e2', acceptance_example: 'x2', files: ['src/b.mjs'] } },
+  ];
+  writeFileSync(path.join(hroot, 'rules.json'), JSON.stringify({ rules: [] }));
+  const hstore = createRunStore({ directory: path.join(hroot, 'dag-runs') });
+  const { ALLOWED_ACTIONS, ROOT_NODE } = await import('../src/dag-run.mjs');
+
+  const histIds = [];
+  for (let i = 1; i <= 3; i += 1) {
+    const run = hstore.createRun({
+      project: hproject, planId: `hist-plan-${i}`, planDigest: String(i).padStart(64, 'a'),
+      nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS], nodes: hnodes,
+    });
+    hstore.cancel(run.runId);
+    histIds.push(run.runId);
+  }
+  const activeRun = hstore.createRun({
+    project: hproject, planId: 'active-plan', planDigest: 'f'.repeat(64),
+    nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS], nodes: hnodes,
+  });
+
+  const hdagService = createDagService({ root: hroot, store: hstore });
+  const hhub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { seq: 1, totals: {}, spending: { today: {} }, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] } : { ok: true }));
+  const hsessions = { async list() { return []; }, async listArchived() { return []; }, dispose() {} };
+  const hserver = createConsoleServer({ hubUrl: hhub.url, ownerKey: 'k', rulesFile: path.join(hroot, 'rules.json'), root: hroot, projectRoots: [hroot], dagService: hdagService }, hsessions);
+  const hurl = await listen(hserver);
+  let hctx;
+  try {
+    hctx = await chromium.launchPersistentContext(hprofile, { channel: 'chrome', headless: true, viewport: { width: 1440, height: 900 } });
+    const page = await hctx.newPage();
+    const pageErrors = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+    const detailRequests = [];
+    page.on('request', req => {
+      const m = new URL(req.url()).pathname.match(/^\/api\/dag-runs\/([^/]+)$/);
+      if (m) detailRequests.push(decodeURIComponent(m[1]));
+    });
+
+    await page.goto(hurl);
+    await page.locator('#dag-overview-list .dag-project').waitFor();
+
+    // 1) 总览实时渲染活跃 DAG，但不得对任何历史 DAG 预拉详情
+    assert.ok(detailRequests.includes(activeRun.runId), '活跃 DAG 必须拉取详情保持总览实时');
+    assert.deepEqual(detailRequests.filter(id => histIds.includes(id)), [], '历史 DAG 不得在轮询中预拉详情');
+
+    // 2) 历史区默认折叠，且折叠态不预渲染历史行 DOM
+    const collapsedState = await page.evaluate(() => ({
+      hidden: document.getElementById('dag-history-list')?.hidden === true,
+      rows: document.querySelectorAll('#dag-history-list .history-row').length,
+      toggleText: document.querySelector('[data-dag-history-toggle]')?.textContent || '',
+    }));
+    assert.equal(collapsedState.hidden, true, '历史区默认折叠');
+    assert.equal(collapsedState.rows, 0, '折叠态不得预渲染历史行 DOM');
+    assert.match(collapsedState.toggleText, /已结束 3 个/);
+
+    // 3) 进入 DAG 视图并展开历史区：按列表摘要渲染 3 行（含节点数），仍不拉历史详情
+    await page.locator('#dag-overview-list [data-dag-open]').first().click();
+    await page.locator('#dag-detail .dag-node').first().waitFor();
+    await page.locator('[data-dag-history-toggle]').click();
+    await page.waitForFunction(() => document.querySelectorAll('#dag-history-list .history-row').length === 3);
+    const expandedText = await page.evaluate(() => document.getElementById('dag-history-list')?.innerText || '');
+    assert.match(expandedText, /hist-plan-1/);
+    assert.match(expandedText, /2 节点/);
+    assert.deepEqual(detailRequests.filter(id => histIds.includes(id)), [], '仅展开历史列表不应拉取历史详情');
+
+    // 4) 点开一个历史运行：按需补齐该运行的完整详情（含节点与授权记录）
+    const targetHist = histIds[0];
+    await page.locator(`#dag-history-list [data-dag-open="${targetHist}"]`).click();
+    await page.waitForFunction(plan => {
+      const box = document.getElementById('dag-detail');
+      return Boolean(box && box.textContent.includes(plan) && box.querySelectorAll('.dag-node').length === 2);
+    }, 'hist-plan-1');
+    const firstHistCount = detailRequests.filter(id => id === targetHist).length;
+    assert.equal(firstHistCount, 1, '点开历史运行应按需拉取 1 次详情');
+    assert.ok((await page.evaluate(() => document.getElementById('dag-detail')?.innerText || '')).includes('执行授权记录'));
+    assert.deepEqual(detailRequests.filter(id => id === histIds[1] || id === histIds[2]), [], '未点开的历史运行仍零请求');
+
+    // 5) 历史详情加载失败时安全回退并提供重试入口，重试后可补齐
+    const failHist = histIds[1];
+    await page.route(`**/api/dag-runs/${failHist}`, route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: '模拟历史详情失败' }) }));
+    await page.locator(`#dag-history-list [data-dag-open="${failHist}"]`).click();
+    await page.locator('[data-dag-detail-retry]').waitFor({ timeout: 5000 });
+    const errText = await page.evaluate(() => document.getElementById('dag-detail')?.innerText || '');
+    assert.match(errText, /模拟历史详情失败/);
+    await page.unroute(`**/api/dag-runs/${failHist}`);
+    await page.locator('[data-dag-detail-retry]').click();
+    await page.waitForFunction(plan => {
+      const box = document.getElementById('dag-detail');
+      return Boolean(box && box.textContent.includes(plan) && box.querySelectorAll('.dag-node').length === 2);
+    }, 'hist-plan-2');
+
+    assert.deepEqual(pageErrors, [], `不得产生页面错误：${pageErrors.join('; ')}`);
+  } finally {
+    if (hctx) await hctx.close(); await close(hserver); await close(hhub.server);
+    rmSync(hroot, { recursive: true, force: true }); rmSync(hprofile, { recursive: true, force: true });
+  }
+});

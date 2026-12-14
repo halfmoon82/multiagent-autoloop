@@ -74,6 +74,8 @@ function resolveActiveSchedulingSessionId({ project, root, schedulingSessions, p
     } catch { /* ignore */ }
   }
 
+  if (preferredSessionId && candidates.has(preferredSessionId)) return preferredSessionId;
+
   if (root) {
     const dir = path.join(root, 'console-sessions');
     let files = [];
@@ -582,12 +584,14 @@ const publicCreation = job => ({
   project: job.project, planId: job.planId, planDigest: job.planDigest, startedAt: job.startedAt, finishedAt: job.finishedAt,
   stage: job.stage, nodeId: job.nodeId, done: job.done, total: job.total, runId: job.runId, error: job.error, text: progressText(job),
 });
-const wrap = fn => { try { return fn(); } catch (error) {
-  if (error instanceof DagServiceError) throw error;
-  if (error?.name === 'DagRunError') throw new DagServiceError(error.message, CODE_STATUS[error.code] || (error.code === 'ENOENT' ? 404 : 400));
-  if (error?.code === 'ENOENT') throw new DagServiceError('run 不存在', 404);
-  throw error;
-}; };
+const wrapError = error => {
+  if (error instanceof DagServiceError) return error;
+  if (error?.name === 'DagRunError') return new DagServiceError(error.message, CODE_STATUS[error.code] || (error.code === 'ENOENT' ? 404 : 400), { code: error.code });
+  if (error?.code === 'ENOENT') return new DagServiceError('run 不存在', 404);
+  return error;
+};
+const wrap = fn => { try { return fn(); } catch (error) { throw wrapError(error); } };
+const wrapAsync = async fn => { try { return await fn(); } catch (error) { throw wrapError(error); } };
 
 // 计划加载：原生 plans 目录优先，旧 vibe 计划作为兼容回退；两者都失败时给可读错误。
 // 原生失败不写盘、不要求 .vibe，失败原因只在回退也失败时才暴露。
@@ -1008,10 +1012,44 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     }
     return dirCache;
   };
+  const isSafeRunId = id => typeof id === 'string' && id.length > 0 && !id.startsWith('.') && !/[/\\\0]/.test(id) && !id.includes('..');
+  const resolveDirectory = () => {
+    const activeStore = lazy || injected;
+    const customReadRuns = injected && typeof injected.readRuns === 'function' && injected.readRuns !== initialReadRuns;
+    return !customReadRuns ? (activeStore ? activeStore.directory : storeDirectory) : null;
+  };
+  const readAllRuns = async () => {
+    const directory = resolveDirectory();
+    if (typeof directory === 'string' && directory) {
+      const cache = ensureDirCache(directory);
+      const snap = await cache.read();
+      return snap.values;
+    }
+    return typeof store.readRuns === 'function' ? await store.readRuns() : store.listRuns();
+  };
   const getRoot = (id, all = wrap(() => store.listRuns())) => {
     const run = all.find(item => item.runId === String(id));
     if (!run || run.nodeId !== ROOT_NODE) throw new DagServiceError('DAG run 不存在', 404);
     return run;
+  };
+  const getRootDirect = id => {
+    const runId = String(id ?? '');
+    const activeStore = lazy || injected;
+    const directory = activeStore ? activeStore.directory : storeDirectory;
+    if (typeof directory === 'string' && directory) {
+      if (!isSafeRunId(runId)) throw new DagServiceError('DAG run 不存在', 404);
+      const resolvedDir = path.resolve(directory);
+      const file = path.resolve(resolvedDir, `${runId}.json`);
+      if (path.dirname(file) !== resolvedDir || !existsSync(file)) {
+        throw new DagServiceError('DAG run 不存在', 404);
+      }
+      if (typeof store.getRun === 'function') {
+        const run = wrap(() => store.getRun(runId));
+        if (!run || run.runId !== runId || run.nodeId !== ROOT_NODE) throw new DagServiceError('DAG run 不存在', 404);
+        return run;
+      }
+    }
+    return getRoot(runId);
   };
   const creations = creationsTableFor(injected, storeDirectory, root); // project → 创建任务（见 create）
   const sentCreationWakes = new Set();
@@ -1111,8 +1149,11 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       selectedOptionalActions: body.selectedOptionalActions ?? [], planOptionalActions,
       confirm: body.confirm, nodeId: ROOT_NODE, role: 'dev', nodes: loaded.nodes, designBaseline: frozenDesign, remoteUrl: mirror?.remoteUrl ?? remoteUrl, mirrorPath: mirror?.mirrorPath ?? null, baseBranch: mirror?.baseBranch ?? null, baseCommit: mirror?.baseCommit ?? null,
     }));
+    dirCache?.invalidate(`${created.runId}.json`);
     if (body.authorizationBasis && typeof body.authorizationBasis === 'object') {
-      return wrap(() => store.updateRun(created.runId, { publish: { authorizationBasis: body.authorizationBasis } }));
+      const updated = wrap(() => store.updateRun(created.runId, { publish: { authorizationBasis: body.authorizationBasis } }));
+      dirCache?.invalidate(`${created.runId}.json`);
+      return updated;
     }
     return created;
   }
@@ -1205,9 +1246,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     listSlim: () => listSlim(store.listRuns()),
     get: id => get(id, wrap(() => store.listRuns())),
     async readSnapshot() {
-      const activeStore = lazy || injected;
-      const customReadRuns = injected && typeof injected.readRuns === 'function' && injected.readRuns !== initialReadRuns;
-      const directory = !customReadRuns ? (activeStore ? activeStore.directory : storeDirectory) : null;
+      const directory = resolveDirectory();
       if (typeof directory === 'string' && directory) {
         const cache = ensureDirCache(directory);
         const snap = await cache.read();
@@ -1299,13 +1338,12 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       const canon = value => { try { return realpathSync.native(String(value)); } catch { return path.resolve(String(value)); } };
       const targetProject = canon(project);
       const sameProj = candidate => Boolean(candidate) && (candidate === project || canon(candidate) === targetProject);
-      const active = wrap(() => store.listRuns()).find(run => sameProj(run.project) && run.nodeId === ROOT_NODE && !isTerminal(run.status));
-      if (active) throw new DagServiceError(`项目 ${project} 已存在活跃 run ${active.runId}（planId ${active.planId}，状态 ${active.status}），每项目最多一个活跃 DAG`, 409, { code: 'CONFLICT' });
       const inflight = creations.get(project) || [...creations.values()].find(item => !item.finishedAt && sameProj(item.project));
       if (inflight && !inflight.finishedAt) {
         if (inflight.planId === loaded.planId && inflight.planDigest === body.planDigest) return inflight.promise;
         throw new DagServiceError(`项目 ${project} 正在创建另一个 DAG（planId ${inflight.planId}，${progressText(inflight)}），等它结束再提交`, 409, { code: 'CREATE_IN_PROGRESS' });
       }
+      const prevJob = creations.get(project) || null;
       const job = {
         project, planId: loaded.planId, planDigest: body.planDigest, startedAt: new Date(now()).toISOString(),
         stage: 'starting', nodeId: null, done: 0, total: 0, finishedAt: null, runId: null, error: null,
@@ -1313,20 +1351,38 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
         preferredSessionId: body?.authorizationBasis?.sessionId || null,
       };
       creations.set(project, job);
-      job.promise = createNow({ body, project, loaded, job }).then(run => {
-        Object.assign(job, { stage: 'created', runId: run.runId, finishedAt: new Date(now()).toISOString() });
-        return run;
-      }, error => {
-        Object.assign(job, { stage: 'failed', error: String(error?.message || error).slice(0, 1000), finishedAt: new Date(now()).toISOString() });
-        if (job.background202) void notifyBackgroundCreationFailed(job);
-        throw error;
-      });
+      const restorePrevJob = () => {
+        if (creations.get(project) !== job) return;
+        if (prevJob) creations.set(project, prevJob);
+        else creations.delete(project);
+      };
+      job.promise = (async () => {
+        let all;
+        try { all = await wrapAsync(readAllRuns); }
+        catch (error) { restorePrevJob(); throw error; }
+        const active = all.find(run => sameProj(run.project) && run.nodeId === ROOT_NODE && !isTerminal(run.status));
+        if (active) {
+          restorePrevJob();
+          throw new DagServiceError(`项目 ${project} 已存在活跃 run ${active.runId}（planId ${active.planId}，状态 ${active.status}），每项目最多一个活跃 DAG`, 409, { code: 'CONFLICT' });
+        }
+        try {
+          const run = await createNow({ body, project, loaded, job });
+          Object.assign(job, { stage: 'created', runId: run.runId, finishedAt: new Date(now()).toISOString() });
+          return run;
+        } catch (error) {
+          Object.assign(job, { stage: 'failed', error: String(error?.message || error).slice(0, 1000), finishedAt: new Date(now()).toISOString() });
+          if (job.background202) void notifyBackgroundCreationFailed(job);
+          throw error;
+        }
+      })();
       return job.promise;
     },
     cancel(id) {
-      const run = getRoot(id);
+      const run = getRootDirect(id);
       if (isTerminal(run.status)) return run;
-      return wrap(() => store.updateRun(id, { publish: { cancelRequested: true, cancelRequestedAt: new Date(now()).toISOString() } }));
+      const updated = wrap(() => store.updateRun(id, { publish: { cancelRequested: true, cancelRequestedAt: new Date(now()).toISOString() } }));
+      dirCache?.invalidate(`${run.runId}.json`);
+      return updated;
     },
     // blocked 复活入口：只写节点待办（授权快照由 createAttempt 逐字继承），控制器下一 tick 执行；
     // evidence 同时写入待办与审计命令文件，便于事后核实谁、以何依据复活了哪个节点。
@@ -1334,7 +1390,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       return createDagFromPassphrase({ root, ...extraConfig, dagService: this }, options);
     },
     revive(id, nodeId, body = {}) {
-      const dagRun = getRoot(id);
+      const dagRun = getRootDirect(id);
       try {
         assertDispatchWorkspace({
           stage: 'pre-enqueue',
@@ -1351,6 +1407,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       }
       const evidence = String(body.evidence ?? body.detail ?? '').slice(0, 500);
       const result = wrap(() => reviveNode(store, dagRun, nodeId, body.reason, { evidence, at: now() }));
+      dirCache?.invalidate(`${dagRun.runId}.json`);
       const dir = path.join(root, 'dag-commands');
       try {
         mkdirSync(dir, { recursive: true });
@@ -1364,10 +1421,10 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       return result;
     },
     async slotRelease(id, slotRaw, body = {}) {
-      const rootRun = getRoot(id);
+      const all = await wrapAsync(readAllRuns);
+      const rootRun = getRoot(id, all);
       const slot = typeof slotRaw === 'number' ? slotRaw : /^[1-9][0-9]*$/.test(String(slotRaw)) ? Number(slotRaw) : NaN;
       if (!Number.isInteger(slot) || slot < 1 || slot > MAX_SLOTS) throw new DagServiceError(`slot 只能是 1-${MAX_SLOTS}`);
-      const all = store.listRuns();
       const holder = all.find(r => belongsToRoot(r, rootRun, all) && r.slot === slot && !isTerminal(r.status));
       if (!holder) throw new DagServiceError(`槽位 ${slot} 没有活跃 run，无需释放`, 404);
       const hub = (await hubEvidence({ run: holder })) || {};
@@ -1376,6 +1433,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       if (!decision.allowed) throw new DagServiceError(`slot-release 被拒绝：${decision.reason}（fail closed）`, 409);
       // 释放成功后再写审计文件：被拒绝/失败的释放不留下“已执行”的假审计；控制器据此把 Hub run 标 abandoned。
       const released = wrap(() => store.releaseSlot(holder.runId, evidence));
+      dirCache?.invalidate(`${holder.runId}.json`);
       // 槽位已经释放，审计写失败（磁盘满/只读）不能把已执行动作回成 5xx——否则调用方重试会得到 404。
       // 留一行日志标出「已释放但无审计」，由运维据 runId 补核。
       const dir = path.join(root, 'dag-commands');

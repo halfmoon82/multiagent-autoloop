@@ -13,8 +13,9 @@ const elapsedSince = iso => {
 
 export function initDag({ api, notify, showView, getProjects, getOverviewContext = () => null, getDagProgress = () => [] }) {
   const $ = id => document.getElementById(id);
-  const s = { details: [], loaded: false, failed: '', loading: false, selectedRun: '', selectedNode: '', slotNote: {}, historyOpen: false, plan: null, planError: '', preflight: null, preflightError: '', checked: false, submitting: false, created: null, authProject: '', optionalGrants: [], serialDetail: null };
+  const s = { details: [], loaded: false, failed: '', loading: false, selectedRun: '', selectedNode: '', slotNote: {}, historyOpen: false, plan: null, planError: '', preflight: null, preflightError: '', checked: false, submitting: false, created: null, authProject: '', optionalGrants: [], serialDetail: null, detailCache: new Map(), detailInflight: new Map(), detailLoading: new Set(), detailErrors: new Map() };
   const post = (path, body = {}) => api(path, { method: 'POST', body: JSON.stringify(body) });
+  const cacheKeyMatches = (cached, run) => Boolean(cached && cached.updatedAt === String(run?.updatedAt || '') && cached.status === String(run?.status || ''));
 
   function banner() {
     const box = $('dag-state');
@@ -37,9 +38,14 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     } else {
       const current = s.details.find(d => d.run.runId === s.selectedRun) || active[0] || s.details[0];
       if (current) s.selectedRun = current.run.runId;
-      stableReplace('dag-detail', current ? [renderDagDetail(current, { selectedNode: s.selectedNode, slotNote: s.slotNote })] : []);
+      stableReplace('dag-detail', current ? [renderDagDetail(current, {
+        selectedNode: s.selectedNode,
+        slotNote: s.slotNote,
+        detailLoading: s.detailLoading.has(current.run.runId),
+        detailError: s.detailErrors.get(current.run.runId) || '',
+      })] : []);
     }
-    const history = renderDagHistory(s.details); history.querySelector('#dag-history-list').hidden = !s.historyOpen;
+    const history = renderDagHistory(s.details, { open: s.historyOpen });
     stableReplace('dag-history', [history]);
     banner();
   }
@@ -68,19 +74,114 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     select.replaceChildren(...[['', projects.length ? '选择目标仓库' : '未发现 Git 项目'], ...projects.map(p => [p.path, p.label || p.name])].map(([value, label]) => { const o = document.createElement('option'); o.value = value; o.textContent = label; return o; }));
     if (projects.some(p => p.path === prev)) select.value = prev;
   }
-  async function refreshDag() {
+  async function fetchDetailFor(run, progressById, prevDetail = null) {
+    try {
+      const detail = await api(`/api/dag-runs/${encodeURIComponent(run.runId)}`);
+      if (!isDagActive(detail?.run || run)) {
+        s.detailCache.set(run.runId, {
+          updatedAt: String((detail?.run || run).updatedAt || run.updatedAt || ''),
+          status: String((detail?.run || run).status || run.status || ''),
+          detail,
+        });
+      }
+      s.detailErrors.delete(run.runId);
+      return detail;
+    } catch (error) {
+      const progress = progressById.get(run.runId);
+      if (error.status === 404 && isDagActive(run) && progress?.nodes?.length) return { run, progress };
+      if (isDagActive(run)) {
+        if (prevDetail) return prevDetail;
+        if (progress?.nodes?.length) return { run, progress };
+        return null;
+      }
+      s.detailErrors.set(run.runId, error?.message || '历史详情加载失败');
+      return prevDetail && !prevDetail.summaryOnly ? prevDetail : { run, summaryOnly: true };
+    }
+  }
+  async function loadRunDetail(runId, { force = false } = {}) {
+    const id = String(runId || '');
+    if (!id) return null;
+    const entry = s.details.find(d => d.run.runId === id);
+    if (!entry) return null;
+    if (!force && !entry.summaryOnly && !entry.progress) return entry;
+    const cached = s.detailCache.get(id);
+    if (!force && cacheKeyMatches(cached, entry.run)) {
+      s.details = s.details.map(item => (item.run.runId === id ? cached.detail : item));
+      s.detailErrors.delete(id);
+      renderAll();
+      return cached.detail;
+    }
+    if (s.detailInflight.has(id)) return s.detailInflight.get(id);
+    s.detailLoading.add(id);
+    s.detailErrors.delete(id);
+    renderAll();
+    const promise = (async () => {
+      try {
+        const detail = await api(`/api/dag-runs/${encodeURIComponent(id)}`);
+        if (!isDagActive(detail?.run || entry.run)) {
+          s.detailCache.set(id, {
+            updatedAt: String((detail?.run || entry.run).updatedAt || entry.run.updatedAt || ''),
+            status: String((detail?.run || entry.run).status || entry.run.status || ''),
+            detail,
+          });
+        }
+        s.details = s.details.map(item => (item.run.runId === id ? detail : item));
+        s.detailErrors.delete(id);
+        return detail;
+      } catch (error) {
+        s.detailErrors.set(id, error?.message || '历史详情加载失败');
+        return null;
+      } finally {
+        s.detailLoading.delete(id);
+        s.detailInflight.delete(id);
+        renderAll();
+      }
+    })();
+    s.detailInflight.set(id, promise);
+    return promise;
+  }
+  function ensureSelectedDetail() {
+    if (s.serialDetail) return;
+    const active = s.details.filter(d => isDagActive(d.run));
+    const current = s.details.find(d => d.run.runId === s.selectedRun) || active[0] || s.details[0];
+    if (current?.summaryOnly && !s.detailLoading.has(current.run.runId) && !s.detailErrors.has(current.run.runId)) {
+      void loadRunDetail(current.run.runId);
+    }
+  }
+  function openRun(runId, nodeId = '') {
+    const id = String(runId || '');
+    const found = s.details.find(d => d.run.runId === id);
+    if (!found) return false;
+    s.serialDetail = null;
+    s.selectedRun = id;
+    s.selectedNode = nodeId ? String(nodeId) : '';
+    renderAll();
+    showView('dag');
+    if (found.summaryOnly) void loadRunDetail(id);
+    return true;
+  }
+  async function refreshDag({ forceDetail = false } = {}) {
     syncProjects();
     if (s.loading) return; s.loading = true;
     try {
       const list = await api('/api/dag-runs');
+      const runs = Array.isArray(list.runs) ? list.runs : [];
       const progressById = new Map(getDagProgress().map(progress => [progress.runId, progress]));
-      const details = await Promise.all((list.runs || []).map(async run => {
-        try {
-          return await api(`/api/dag-runs/${encodeURIComponent(run.runId)}`);
-        } catch (error) {
-          const progress = progressById.get(run.runId);
-          return error.status === 404 && isDagActive(run) && progress?.nodes?.length ? { run, progress } : null;
+      const prevById = new Map(s.details.map(item => [item.run.runId, item]));
+      const liveIds = new Set(runs.map(run => run.runId));
+      for (const id of [...s.detailCache.keys()]) if (!liveIds.has(id)) s.detailCache.delete(id);
+      for (const id of [...s.detailErrors.keys()]) if (!liveIds.has(id)) s.detailErrors.delete(id);
+      const dagVisible = $('view-dag')?.hidden === false;
+      const details = await Promise.all(runs.map(async run => {
+        const prev = prevById.get(run.runId) || null;
+        if (isDagActive(run)) return await fetchDetailFor(run, progressById, prev);
+        const cached = s.detailCache.get(run.runId);
+        const isSelectedVisible = dagVisible && !s.serialDetail && run.runId === s.selectedRun;
+        if (!forceDetail && cacheKeyMatches(cached, run)) return cached.detail;
+        if (isSelectedVisible && (forceDetail || !s.detailErrors.has(run.runId))) {
+          return await fetchDetailFor(run, progressById, prev);
         }
+        return { run, summaryOnly: true };
       }));
       s.details = details.filter(Boolean).sort((a, b) => String(b.run.createdAt).localeCompare(String(a.run.createdAt))); s.failed = ''; s.loaded = true;
       s.creations = Array.isArray(list.creations) ? list.creations : [];
@@ -119,7 +220,12 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
         s.selectedNode = hit.dataset.serialNode; renderAll(); return;
       }
       if ((hit = find('[data-dag-node]'))) { s.serialDetail = null; s.selectedRun = hit.dataset.dagRun || s.selectedRun; s.selectedNode = hit.dataset.dagNode; renderAll(); if (hit.closest('#view-overview')) showView('dag'); return; }
-      if ((hit = find('[data-dag-open]'))) { s.serialDetail = null; s.selectedRun = hit.dataset.dagOpen; s.selectedNode = ''; renderAll(); showView('dag'); return; }
+      if ((hit = find('[data-dag-open]'))) {
+        const id = hit.dataset.dagOpen;
+        if (!openRun(id)) { s.serialDetail = null; s.selectedRun = id; s.selectedNode = ''; renderAll(); showView('dag'); }
+        return;
+      }
+      if ((hit = find('[data-dag-detail-retry]'))) { await loadRunDetail(hit.dataset.dagDetailRetry, { force: true }); return; }
       if (find('[data-dag-history-toggle]')) { s.historyOpen = !s.historyOpen; renderAll(); return; }
       if ((hit = find('[data-dag-cancel]'))) {
         if (!confirm('取消 DAG 运行？将先等待节点 run 终态，再由控制器按证据释放槽位。')) return;
@@ -145,5 +251,5 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     }
   });
   renderAuth(); renderAll();
-  return { refreshDag, openSerialDetail };
+  return { refreshDag, openSerialDetail, openRun, ensureSelectedDetail };
 }

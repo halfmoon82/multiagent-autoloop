@@ -133,9 +133,9 @@ const decisionReceipts = new Map();
 let decisionReceiptEpoch = 0;
 let dagRefreshPromise = null;
 let lastRefreshAt = 0;
-function refreshDagTracked() {
+function refreshDagTracked(options) {
   if (!dagRefreshPromise) {
-    dagRefreshPromise = Promise.resolve(dag.refreshDag()).finally(() => { dagRefreshPromise = null; });
+    dagRefreshPromise = Promise.resolve(dag.refreshDag(options)).finally(() => { dagRefreshPromise = null; });
   }
   return dagRefreshPromise;
 }
@@ -263,7 +263,8 @@ export function refresh(options = {}) {
       for (const [key, receipt] of decisionReceipts) {
         if (decisionEpochAtStart >= receipt.epoch) decisionReceipts.delete(key);
       }
-      render(); if (!skipDag) void refreshDagTracked();
+      const dagVisibleView = state.view === 'overview' || state.view === 'dag';
+      render(); if (!skipDag && (!background || dagVisibleView)) void refreshDagTracked();
     } catch (error) {
       if (seq === fullRefreshSeq && !manualReloadScheduled) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
       if (throwOnError) throw error;
@@ -584,6 +585,7 @@ function syncComposerStatusLine(session) {
 }
 
 let devices;
+let dag;
 let lastDagListError = null;
 let lastAdminLoadError = null;
 let lastUpdateCheckError = null;
@@ -625,17 +627,22 @@ const devicesApi = async (path, options) => {
   }
 };
 function showView(name) {
+  const prevView = state.view;
   state.view = name;
   if (name === 'admin' && !admin.loaded()) admin.load();
   if (name === 'sessions') sessionPlugins.load();
   document.querySelectorAll('.view').forEach(view => { view.hidden = view.id !== `view-${name}`; });
   if (name === 'devices' && devices) devices.onShow();
+  if (name === 'dag') dag?.ensureSelectedDetail?.();
+  if ((name === 'overview' || name === 'dag') && prevView !== 'overview' && prevView !== 'dag' && prevView !== 'authorize' && state.snapshot) {
+    void refreshDagTracked();
+  }
   // 回到某个视图时把可见聊天框停到最新消息（隐藏期间的刷新不碰滚动位置，见 render 里的 offsetHeight 守卫）
   requestAnimationFrame(() => { document.querySelectorAll(`#view-${name} .chat-log`).forEach(log => { log.scrollTop = log.scrollHeight; }); });
   document.querySelectorAll('.nav-item').forEach(item => { const active = item.dataset.view === name; item.classList.toggle('active', active); if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current'); });
 }
 document.querySelectorAll('.nav-item').forEach(item => item.addEventListener('click', () => showView(item.dataset.view)));
-const dag = initDag({ api: dagApi, notify: showNotice, showView, getProjects: () => state.projects,
+dag = initDag({ api: dagApi, notify: showNotice, showView, getProjects: () => state.projects,
   getDagProgress: () => state.serial?.dagRuns || [],
   // DAG 卡片的项目计数/用量行与串行链同源：直接复用总览本轮已拉取的数据，不另发请求
   getOverviewContext: () => (state.snapshot ? { rules: state.rules || [], snapshot: state.snapshot, projectUsage: state.projectUsage || [], usageLoadError: !!state.projectUsageFailed } : null) });
@@ -1604,7 +1611,7 @@ function setRefreshButtonBusy(busy) {
 async function forceRefreshDag() {
   if (dagRefreshPromise) await dagRefreshPromise.catch(() => {});
   lastDagListError = null;
-  await refreshDagTracked();
+  await refreshDagTracked({ forceDetail: state.view === 'dag' });
 }
 async function refreshCurrentView() {
   if (state.view === 'overview') {
@@ -1787,6 +1794,9 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
       : null;
     (nodeEl || overviewRunEl)?.scrollIntoView?.({ block: 'nearest' });
     return { found: true, located: true, fallback: false, view: 'overview', runId: route.runId };
+  }
+  if (dag?.openRun?.(route.runId, route.nodeId)) {
+    return { found: true, located: true, fallback: false, view: state.view, runId: route.runId };
   }
   const openBtn = document.querySelector(`[data-dag-open="${rid}"]`);
   if (openBtn) {
