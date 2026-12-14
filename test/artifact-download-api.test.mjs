@@ -64,6 +64,7 @@ test('GET /download?inline=1 只对图片/PDF 内联渲染，apk 即使带 inlin
   writeFileSync(path.join(cwd, 'work', 'pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   writeFileSync(path.join(cwd, 'work', '方案.pdf'), Buffer.from('%PDF-1.4'));
   writeFileSync(path.join(cwd, 'work', 'app.apk'), 'apk');
+  writeFileSync(path.join(cwd, 'work', 'clip.mp4'), Buffer.from([0, 0, 0, 24]));
   const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:1', ownerKey: 'k' }, stubManager(cwd));
   const url = await listen(server);
   try {
@@ -84,6 +85,10 @@ test('GET /download?inline=1 只对图片/PDF 内联渲染，apk 即使带 inlin
     assert.equal(apk.headers.get('content-type'), 'application/octet-stream');
     assert.match(apk.headers.get('content-disposition'), /^attachment;/, '不可渲染类型不允许内联');
     assert.equal(apk.headers.get('x-frame-options'), 'DENY');
+    const video = await fetch(`${url}/api/scheduling-sessions/one/download?path=${encodeURIComponent('work/clip.mp4')}&inline=1`);
+    assert.equal(video.headers.get('content-type'), 'video/mp4', '视频产物内联播放');
+    assert.match(video.headers.get('content-disposition'), /^inline;/);
+    assert.equal(video.headers.get('x-frame-options'), 'DENY', '视频不放进 iframe');
     const pdfDownload = await fetch(`${url}/api/scheduling-sessions/one/download?path=${encodeURIComponent('work/方案.pdf')}`);
     assert.equal(pdfDownload.headers.get('x-frame-options'), 'DENY', '未带 inline 的 PDF 仍禁止嵌入');
     assert.equal(apk.headers.get('x-frame-options'), 'DENY', '非 PDF 不得放宽 frame 限制');

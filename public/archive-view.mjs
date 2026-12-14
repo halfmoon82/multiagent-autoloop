@@ -201,6 +201,12 @@ async function openArtifact(taskId, filePath) {
     img.src = `/api/archive/download?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent(filePath)}&inline=1`;
     img.alt = '产物图片预览';
     body.append(img);
+  } else if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) {
+    $('artifact-title').textContent = filePath.split('/').pop();
+    const video = el('video', 'artifact-video');
+    video.controls = true; video.autoplay = true; video.loop = true; video.playsInline = true;
+    video.src = `/api/archive/download?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent(filePath)}&inline=1`;
+    body.append(video);
   } else if (ext === 'pdf') {
     $('artifact-title').textContent = filePath.split('/').pop();
     const frame = el('iframe', 'artifact-frame');

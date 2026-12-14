@@ -1068,6 +1068,13 @@ document.addEventListener('click', async event => {
         img.src = `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}&inline=1`;
         img.alt = '产物图片预览';
         body.append(img);
+      } else if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) {
+        // 视频产物：同源内联流 + 原生播放器；不自动全屏、不抢焦点，播完可重播。
+        $('artifact-title').textContent = filePath.split('/').pop();
+        const video = el('video', 'artifact-video');
+        video.controls = true; video.autoplay = true; video.loop = true; video.playsInline = true;
+        video.src = `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}&inline=1`;
+        body.append(video);
       } else if (ext === 'pdf') {
         // PDF：交给浏览器原生阅读器（同源内联流），不额外引入查看器依赖。
         $('artifact-title').textContent = filePath.split('/').pop();
