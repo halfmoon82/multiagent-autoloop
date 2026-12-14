@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 // - 关窗口自动常驻 macOS 顶部菜单栏（官方透明单色图标 old-Tr.png）持续监听并发送 5 类多行原生通知
 // - 彻底退出（Cmd+Q / before-quit）立即停推；解绑立即撤销本地访问、清除分区存储并停发该台通知
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1521,11 +1521,11 @@ function dmgError(code, message) {
   return err;
 }
 
-async function fetchWithAllowedDesktopRedirects(initialUrl, { fetchImpl, signal }) {
+async function fetchWithAllowedDesktopRedirects(initialUrl, { fetchImpl, signal, headers = {} }) {
   let currentUrl = initialUrl;
   for (let hop = 0; hop <= 5; hop += 1) {
     const res = await fetchImpl(currentUrl, {
-      headers: { 'user-agent': 'nomoto-desktop-update' },
+      headers: { 'user-agent': 'nomoto-desktop-update', ...headers },
       redirect: 'manual',
       signal,
     });
@@ -1576,7 +1576,7 @@ export async function downloadAndVerifyDesktopDmg({
   mkdirSync(destDir, { recursive: true });
   const finalDmgPath = path.join(destDir, dmg.name);
   const finalShaPath = path.join(destDir, `${dmg.name}.sha256`);
-  const partPath = path.join(destDir, `.${dmg.name}.part-${process.pid}-${Date.now()}`);
+  let partPath = null;
   let lastNetworkError = null;
 
   for (let i = 0; i < rawCandidates.length; i += 1) {
@@ -1614,14 +1614,26 @@ export async function downloadAndVerifyDesktopDmg({
 
     let fd = null;
     try {
+      partPath = path.join(destDir, `.${dmg.name}.${expectedSha}.part`);
+      let sizeBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+      if (sizeBytes > maxBytes) throw dmgError('DMG_TOO_LARGE', 'DMG 体积超过 300MB 安全上限');
       const dmgRes = await fetchWithAllowedDesktopRedirects(candidate.url, {
         fetchImpl,
         signal: AbortSignal.timeout(600000),
+        ...(sizeBytes ? { headers: { range: `bytes=${sizeBytes}-` } } : {}),
       });
-
-      fd = openSync(partPath, 'w', 0o600);
+      if (sizeBytes && dmgRes.status === 206) {
+        const contentRange = dmgRes.headers?.get?.('content-range') || '';
+        const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange);
+        if (!match || Number(match[1]) !== sizeBytes || Number(match[2]) < sizeBytes || Number(match[2]) >= Number(match[3]) || Number(match[3]) > maxBytes) throw new Error('续传范围不匹配');
+      } else if (sizeBytes && dmgRes.status === 200) {
+        sizeBytes = 0;
+      } else if (sizeBytes) {
+        throw new Error('续传响应不受支持');
+      }
+      fd = openSync(partPath, sizeBytes ? 'a' : 'w', 0o600);
       const hash = createHash('sha256');
-      let sizeBytes = 0;
+      if (sizeBytes) for await (const chunk of createReadStream(partPath, { start: 0, end: sizeBytes - 1 })) hash.update(chunk);
       if (dmgRes.body && typeof dmgRes.body[Symbol.asyncIterator] === 'function') {
         for await (const chunk of dmgRes.body) {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -1662,8 +1674,8 @@ export async function downloadAndVerifyDesktopDmg({
       if (fd !== null) {
         try { closeSync(fd); } catch { /* ignore */ }
       }
-      rmSync(partPath, { force: true });
       if (error?.code === 'DMG_SHA_MISMATCH' || error?.code === 'DMG_TOO_LARGE' || error?.code === 'DMG_BAD_URL') {
+        if (partPath) rmSync(partPath, { force: true });
         throw error;
       }
       lastNetworkError = error;

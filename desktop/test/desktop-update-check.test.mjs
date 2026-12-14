@@ -39,6 +39,56 @@ function createFakeSafeStorage() {
 const DMG_CONTENT = Buffer.from('fake-apple-silicon-dmg-payload-v2.1.0');
 const DMG_SHA = sha256Hex(DMG_CONTENT);
 
+test('桌面更新包中断后从已有字节续传并验证完整 SHA-256', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const name = 'NoMoTo-2.1.0-arm64.dmg';
+  const dmg = { name, url: `https://nomoto.socialmore.net/releases/${name}`, sha256Url: `https://nomoto.socialmore.net/releases/${name}.sha256` };
+  let attempts = 0;
+  let resumedAt = null;
+  const fetchImpl = async (url, options) => {
+    if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  ${name}` };
+    attempts += 1;
+    if (attempts === 1) return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT.subarray(0, 12); throw new Error('connection reset'); })() };
+    resumedAt = options.headers.range;
+    return { ok: true, status: 206, url, headers: new Map([['content-range', `bytes 12-${DMG_CONTENT.length - 1}/${DMG_CONTENT.length}`]]), body: (async function* () { yield DMG_CONTENT.subarray(12); })() };
+  };
+  await assert.rejects(() => downloadAndVerifyDesktopDmg({ dmg, destDir: dir, fetchImpl }), { code: 'DMG_DOWNLOAD_FAILED' });
+  const result = await downloadAndVerifyDesktopDmg({ dmg, destDir: dir, fetchImpl });
+  assert.equal(resumedAt, 'bytes=12-');
+  assert.deepEqual(readFileSync(result.dmgPath), DMG_CONTENT);
+});
+
+test('更新源不支持分段时从头下载；伪造分段不得作为完整安装包', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const name = 'NoMoTo-2.1.0-arm64.dmg';
+  const dmg = { name, url: `https://nomoto.socialmore.net/releases/${name}`, sha256Url: `https://nomoto.socialmore.net/releases/${name}.sha256` };
+  let count = 0;
+  const base = async (url, options) => {
+    if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  ${name}` };
+    count += 1;
+    if (count === 1) return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT.subarray(0, 12); throw new Error('reset'); })() };
+    assert.equal(options.headers.range, 'bytes=12-');
+    return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT; })() };
+  };
+  await assert.rejects(() => downloadAndVerifyDesktopDmg({ dmg, destDir: dir, fetchImpl: base }));
+  const result = await downloadAndVerifyDesktopDmg({ dmg, destDir: dir, fetchImpl: base });
+  assert.deepEqual(readFileSync(result.dmgPath), DMG_CONTENT);
+  const badDir = path.join(dir, 'bad');
+  count = 0;
+  const badRange = async (url, options) => {
+    if (url.endsWith('.sha256')) return { ok: true, status: 200, url, text: async () => `${DMG_SHA}  ${name}` };
+    count += 1;
+    if (count === 1) return { ok: true, status: 200, url, body: (async function* () { yield DMG_CONTENT.subarray(0, 12); throw new Error('reset'); })() };
+    assert.equal(options.headers.range, 'bytes=12-');
+    return { ok: true, status: 206, url, headers: new Map([['content-range', `bytes 11-${DMG_CONTENT.length - 1}/${DMG_CONTENT.length}`]]), body: (async function* () { yield DMG_CONTENT.subarray(11); })() };
+  };
+  await assert.rejects(() => downloadAndVerifyDesktopDmg({ dmg, destDir: badDir, fetchImpl: badRange }));
+  await assert.rejects(() => downloadAndVerifyDesktopDmg({ dmg, destDir: badDir, fetchImpl: badRange }), { code: 'DMG_DOWNLOAD_FAILED' });
+  assert.equal(existsSync(path.join(badDir, name)), false);
+});
+
 function sampleDesktopCatalog(version = '2.1.0') {
   return {
     schema: 1,
