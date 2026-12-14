@@ -1,0 +1,128 @@
+{
+  "plan_id": "2026-12-14-cost-and-design-handoff",
+  "title": "费用部分未上报改写已知+估算+未上报轮数（#862）、体检撞设计门禁一键建设计会话（#1009）、设计会话一键派发调度会话（#1010）",
+  "status": "draft",
+  "decisionRef": "card:424 主人 2026-12-14T00:27:42Z 选「三项合成一个计划：按钮先出样稿给你确认，确认后排在体检任务和巡检修复之后自动开工」；费用口径 decision-cost-partial-known-estimate-20261213；按钮需求 decision-design-gate-jump-and-dispatch-button-20261214",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "design": {
+    "manifestPath": "docs/design/2026-12-14-design-handoff-baseline/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-14-design-handoff-baseline/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "cost-partial-estimate",
+      "title": "费用部分未上报时写已上报+官价估算+未上报轮数，估算模型统一取实采（#862）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "issue": 862,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/862",
+      "contract": {
+        "input": "#862 与台账 decision-cost-partial-known-estimate-20261213：DAG 完成报告 aggregateReportUsage 在任一轮缺证据时整体写「未知（费用未上报）」；官价估算不读每轮实采模型（Antigravity 有 Token 无模型名即放弃）；Codex 执行器会话明细写在运行目录 codex-home/model-*/sessions，priceAccumulatedTurn 与 resolveCodexThreadModel 只查 ~/.codex/sessions；runBilling 单轮内任一 attempt 缺证据即整轮作废。",
+        "output": "①aggregateReportUsage 分别累计实报、官价估算与未上报模型轮数，usageText 形如「已上报 $X · 官价估算 $Y · N 轮未上报（实际更高）· T Token」，只写存在的部分，全缺才写未知并给轮数；②估算模型优先每轮实采模型，缺实采回退该轮执行者在规则里配置的具体模型并标注按配置模型，别名无价目计入未上报写原因不猜；③会话明细同时在 config.root 推导的 codex-home/model-*/sessions 下按 thread_id 查找；④runBilling 单轮部分 attempt 缺证据仍返回已证部分估算并记缺失数，chain-usage missingCostRounds 口径一致；⑤Hub 实报与官价分账、重复回执幂等、无模型轮不计入未上报保持不变。",
+        "error_behavior": "缺证据不填零、不编造模型；路径不写死个人目录；不改 Hub 上游、rules.json、真实运行目录与价目表；Claude 执行端用量回报接通不在范围。",
+        "acceptance_example": "先 RED：test/dag-final-report.test.mjs、test/official-cost.test.mjs、test/run-model.test.mjs、test/chain-usage.test.mjs 增加用例（三轮一实报一仅 Token+实采模型一全无→同时出现实报、估算与 1 轮未上报；会话明细只在临时 root/codex-home/model-x/sessions 时能估算；无实采按配置模型估算并标注；单轮部分 attempt 缺证据仍给部分估算），全用临时目录与假数据；再 npm test 全绿、git diff --check。",
+        "files": [
+          "src/dag-runtime.mjs",
+          "src/official-cost.mjs",
+          "src/run-model.mjs",
+          "src/chain-usage.mjs",
+          "test/dag-final-report.test.mjs",
+          "test/official-cost.test.mjs",
+          "test/run-model.test.mjs",
+          "test/chain-usage.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "design-gate-jump",
+      "title": "源码体检批准撞设计门禁时给「创建设计会话」按钮并预填背景（#1009）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "issue": 1009,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1009",
+      "contract": {
+        "input": "#1009：src/server.mjs decideSourceAuditAction 在 UI 节点缺设计基线时抛 DESIGN_BASELINE_MISSING（400），public/app.mjs 与 mobile/app/www/pages/core.mjs 的批准分支只走通用报错。可复用 openNewSession({ project, kind, prompt })。",
+        "output": "服务端在 DESIGN_BASELINE_MISSING 错误体里附脱敏的 designHandoff（project、auditChainId、UI 优化项标题与文件列表）；网页（Mac 客户端同网页）与手机 App 体检卡在该错误时显示设计参考 refs/design-gate-jump.html 的提示块与「创建设计会话」「暂不改动」按钮；点击以 kind=design、体检所属项目与预填提示词新建设计会话并跳转，创建中防重复、失败如实提示；其他错误不出按钮。",
+        "error_behavior": "设计门禁本身不放宽；预填内容不含凭据与个人路径；创建失败不吞错。",
+        "acceptance_example": "先 RED：服务端用例断言 DESIGN_BASELINE_MISSING 响应带 designHandoff；前端/App 用例断言该错误渲染按钮并以 kind=design 调用新建会话、其他错误不渲染；npm test、npm run test:browser、git diff --check 通过。",
+        "design": {
+          "surfaceIds": [
+            "design-gate-jump"
+          ]
+        },
+        "files": [
+          "src/server.mjs",
+          "public/app.mjs",
+          "mobile/app/www/pages/core.mjs",
+          "test/source-audit-design-gate.test.mjs",
+          "test/browser-source-audit.spec.mjs"
+        ]
+      }
+    },
+    {
+      "id": "design-dispatch-button",
+      "title": "设计会话输入框下方「派发给调度会话」按钮，计划确认后一键投递口令（#1010）",
+      "depends_on": [
+        "design-gate-jump"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "issue": 1010,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1010",
+      "contract": {
+        "input": "#1010：设计会话确认计划后主人需手动复制口令粘到调度会话。已有 POST /api/scheduling-sessions（新建）与 /api/scheduling-sessions/:id/messages（投递），调度会话收到已确认计划口令自动预检建链（#858）。",
+        "output": "新增服务端动作：设计会话计划已确认（planApproved 且计划文件 status=confirmed）时，把口令投递给同项目进行中的调度会话，没有则新建调度会话以口令为首条消息；按计划编号+摘要幂等，记录已派发目标；网页与手机 App 设计会话输入框下方按 refs/design-dispatch-button.html 显示按钮五态（未确认灰+原因、可用写明目标、派发中、已派发可跳转、失败可重试）；Mac 客户端经 desktop/src/device-view.mjs 白名单放行同一路由。",
+        "error_behavior": "不绕过计划确认与执行授权；重复点击不重复投递；目标会话已关闭时新建；失败如实提示。",
+        "acceptance_example": "先 RED：服务端用例覆盖未确认拒绝、投递到现有调度会话、无会话时新建、重复幂等；前端/App 用例覆盖五态；npm test、npm run test:browser、npm --prefix desktop test、git diff --check 通过。",
+        "design": {
+          "surfaceIds": [
+            "design-dispatch-button"
+          ]
+        },
+        "files": [
+          "src/server.mjs",
+          "src/scheduling-session.mjs",
+          "public/views.mjs",
+          "public/app.mjs",
+          "mobile/src/features/sessions/views.mjs",
+          "mobile/src/features/sessions/browser.mjs",
+          "mobile/app/www/pages/sessions.mjs",
+          "desktop/src/device-view.mjs",
+          "test/design-dispatch.test.mjs",
+          "test/browser-design-dispatch.spec.mjs"
+        ]
+      }
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：费用三段式展示、设计门禁跳转、一键派发三端一致",
+      "depends_on": [
+        "cost-partial-estimate",
+        "design-gate-jump",
+        "design-dispatch-button"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "三个业务节点已合入 PR 与独立审阅结论、设计基线两面（design-gate-jump、design-dispatch-button）、台账两条决策。",
+        "output": "只读核对：完成报告与总览按已上报/估算/未上报三段写、无零冒充；两面设计基线全覆盖且网页、Mac 客户端、App 一致；设计门禁未放宽；派发不绕过确认且幂等；在最新主干实跑 npm test、npm run test:browser、npm --prefix desktop test、git diff --check，结论写入 Issue 评论。",
+        "error_behavior": "发现 P0–P2 退回对应节点；只读，不改文件。",
+        "acceptance_example": "整合审阅结论列出三项逐条核对结果与实际运行的测试命令及通过数。",
+        "files": []
+      }
+    }
+  ]
+}

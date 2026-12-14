@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>设计会话一键派发给调度会话（#1010）设计参考</title>
+<style>
+body{font:14px -apple-system,"PingFang SC",sans-serif;margin:24px;color:#222;max-width:760px;background:#fafbfc}
+h1{font-size:18px}h2{font-size:14px;color:#555;margin-top:28px}
+.session{background:#fff;border:1px solid #d9dde3;border-radius:10px;overflow:hidden;margin:10px 0}
+.log{padding:12px 16px;min-height:60px;color:#444;font-size:13px}
+.composer{border-top:1px solid #e3e6ea;padding:10px 12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.input{flex:1;min-width:200px;border:1px solid #d0d4da;border-radius:6px;padding:6px 8px;color:#999}
+.btn{border:1px solid #c8cdd4;border-radius:6px;background:#fff;padding:5px 12px;font-size:13px}
+.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+.dispatch{background:#0f766e;border-color:#0f766e;color:#fff}
+.disabled{background:#eef0f3;border-color:#d9dde3;color:#9aa1ab}
+.hint{width:100%;font-size:12px;color:#666}.ok{color:#0a7d32}.err{color:#b00020}
+.link{color:#2563eb;text-decoration:underline}
+.phone{width:402px;border:1px solid #ccc;border-radius:22px;background:#fff;overflow:hidden}
+</style></head>
+<body>
+<h1>设计会话输入框下方：一键派发给调度会话</h1>
+<p>适用：网页控制台、Mac 客户端（同网页）、手机 App 的设计会话详情。按钮只投递已确认计划的口令，不绕过计划确认和执行授权。</p>
+
+<h2>not-ready（1440x900）：计划还没确认，按钮灰掉并说明原因</h2>
+<div class="session"><div class="log">…设计讨论中…</div>
+<div class="composer"><span class="input">回复设计会话…</span><button class="btn primary">发送</button>
+<button class="btn disabled" disabled>派发给调度会话</button>
+<div class="hint">计划确认并落盘后才能派发</div></div></div>
+
+<h2>ready：计划已确认，按钮可用并写明会派到哪</h2>
+<div class="session"><div class="log">计划 2026-12-14-example 已确认，已落盘并登记事项。</div>
+<div class="composer"><span class="input">回复设计会话…</span><button class="btn primary">发送</button>
+<button class="btn dispatch">派发给调度会话</button>
+<div class="hint">将交给本项目进行中的调度会话「multiagent-autoloop 调度」；没有则新建一个</div></div></div>
+
+<h2>dispatching：投递中，防重复点击</h2>
+<div class="session"><div class="composer"><span class="input">回复设计会话…</span>
+<button class="btn dispatch" disabled style="opacity:.6">正在派发…</button></div></div>
+
+<h2>dispatched：已派发，可跳转；重复点击不再投递</h2>
+<div class="session"><div class="composer"><span class="input">回复设计会话…</span>
+<button class="btn disabled" disabled>已派发</button>
+<div class="hint ok">计划 2026-12-14-example 已交给调度会话「multiagent-autoloop 调度」 · <span class="link">打开调度会话</span></div></div></div>
+
+<h2>dispatch-failed：失败如实提示，可重试</h2>
+<div class="session"><div class="composer"><span class="input">回复设计会话…</span>
+<button class="btn dispatch">派发给调度会话</button>
+<div class="hint err">没派出去：调度会话已关闭且新建失败，请稍后重试。</div></div></div>
+
+<h2>402x874：手机 App 同口径（按钮在输入框下方整行）</h2>
+<div class="phone"><div class="log">计划已确认。</div>
+<div class="composer"><span class="input">回复…</span><button class="btn primary">发送</button>
+<button class="btn dispatch" style="width:100%">派发给调度会话</button></div></div>
+
+<p>规则：投递内容 = 已确认计划的口令（项目、计划编号），与手动复制粘贴的内容一致；优先投给同项目进行中的调度会话，没有就新建调度会话并以口令作为首条消息；同一计划同一摘要只投一次，已投过显示「已派发」和目标会话；调度会话收到口令后照常自动预检建链。决策出处：主人 2026-12-14 调度会话第 34 轮，卡片 424 选项一。</p>
+</body></html>

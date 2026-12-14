@@ -1,0 +1,106 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>两个新按钮样稿（请确认）</title><style>
+body{font:14px -apple-system,"PingFang SC",sans-serif;margin:24px;color:#222;max-width:760px;background:#fafbfc}
+h1{font-size:18px}h2{font-size:14px;color:#555;margin-top:28px}
+.card{background:#fff;border:1px solid #d9dde3;border-radius:10px;padding:14px 16px;margin:10px 0}
+.title{font-weight:600}.meta{color:#666;font-size:12px;margin:4px 0 10px}
+.btn{border:1px solid #c8cdd4;border-radius:6px;background:#fff;padding:5px 12px;font-size:13px;margin-right:8px}
+.primary{background:#2563eb;border-color:#2563eb;color:#fff}.ghost{color:#555}
+.gate{background:#fff7e6;border:1px solid #f0c36d;border-radius:8px;padding:10px 12px;margin-top:10px}
+.gate b{color:#8a5a00}.files{font-size:12px;color:#555;margin:6px 0 10px}
+.busy{opacity:.6}.err{color:#b00020;font-size:12px;margin-top:6px}
+.prompt{white-space:pre-wrap;background:#f4f5f7;border-radius:6px;padding:8px 10px;font-size:12px}
+.phone{width:402px;border:1px solid #ccc;border-radius:22px;padding:14px;background:#fff}
+
+
+body{font:14px -apple-system,"PingFang SC",sans-serif;margin:24px;color:#222;max-width:760px;background:#fafbfc}
+h1{font-size:18px}h2{font-size:14px;color:#555;margin-top:28px}
+.session{background:#fff;border:1px solid #d9dde3;border-radius:10px;overflow:hidden;margin:10px 0}
+.log{padding:12px 16px;min-height:60px;color:#444;font-size:13px}
+.composer{border-top:1px solid #e3e6ea;padding:10px 12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.input{flex:1;min-width:200px;border:1px solid #d0d4da;border-radius:6px;padding:6px 8px;color:#999}
+.btn{border:1px solid #c8cdd4;border-radius:6px;background:#fff;padding:5px 12px;font-size:13px}
+.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+.dispatch{background:#0f766e;border-color:#0f766e;color:#fff}
+.disabled{background:#eef0f3;border-color:#d9dde3;color:#9aa1ab}
+.hint{width:100%;font-size:12px;color:#666}.ok{color:#0a7d32}.err{color:#b00020}
+.link{color:#2563eb;text-decoration:underline}
+.phone{width:402px;border:1px solid #ccc;border-radius:22px;background:#fff;overflow:hidden}
+
+section{border-top:2px solid #ccd;margin-top:32px;padding-top:8px}</style></head><body>
+<h1 style="font-size:20px">请确认：两个新按钮的样稿</h1><p>确认后，这两个按钮会和费用算法修正合成一个任务，排在本项目当前的源码体检任务和巡检修复之后自动开工。网页、Mac 客户端、手机 App 同一个样子。</p>
+<section>
+<h1>批准源码体检时撞上设计门禁：给出「创建设计会话」按钮，不再只报错</h1>
+<p>适用：网页控制台、Mac 客户端（同网页）、手机 App 的体检待决卡片。设计门禁本身不放宽，只补下一步入口。</p>
+
+<h2>gate-blocked（1440x900 / 402x874）：批准后被设计门禁拦下</h2>
+<div class="card">
+  <div class="title">源码优化体检发现 5 项高价值优化（multiagent-autoloop）</div>
+  <div class="meta">体检 opt-1201… · 2026-12-14 08:01</div>
+  <div class="gate">
+    <b>这次优化要改界面，需要先确认设计样稿</b>
+    <div class="files">涉及界面文件：public/app.mjs、public/views.mjs、mobile/app/www/pages/sessions.mjs</div>
+    <button class="btn primary">创建设计会话</button><button class="btn ghost">暂不改动</button>
+  </div>
+</div>
+
+<h2>creating：点击后按钮显示进行中，防重复点击</h2>
+<div class="card"><div class="gate"><b>这次优化要改界面，需要先确认设计样稿</b>
+<div class="files">…</div><button class="btn primary busy" disabled>正在创建设计会话…</button></div></div>
+
+<h2>created：建好后直接跳到新设计会话，输入框已预填背景</h2>
+<div class="card">
+  <div class="title">【设计】multiagent-autoloop · 源码体检界面改动样稿确认</div>
+  <div class="prompt">请为源码优化体检 opt-1201… 中涉及界面的优化项出设计基线并请我确认：
+- 拆分会话归档摘要和按需转录（public/app.mjs、public/views.mjs、mobile/…/sessions.mjs）
+- 减少 DAG 历史详情请求和重复扫描（public/app.mjs、public/dag-app.mjs、public/dag-views.mjs）
+确认后回到体检卡片再次批准，不用重做体检。</div>
+</div>
+
+<h2>create-failed：创建失败如实提示，可重试</h2>
+<div class="card"><div class="gate"><b>这次优化要改界面，需要先确认设计样稿</b>
+<button class="btn primary">创建设计会话</button><button class="btn ghost">暂不改动</button>
+<div class="err">设计会话没建成：已达同时会话上限，请先收起一个会话再试。</div></div></div>
+
+<h2>402x874：手机 App 同口径</h2>
+<div class="phone"><div class="title">源码优化体检（multiagent-autoloop）</div>
+<div class="gate"><b>要改界面，需要先确认设计样稿</b><div class="files">涉及 3 个界面文件</div>
+<button class="btn primary">创建设计会话</button><button class="btn ghost">暂不改动</button></div></div>
+
+<p>规则：只有服务端回「缺设计基线」这一种错误时才出按钮，其他错误照常报错；新会话类型为设计会话，项目预选为体检所属项目；预填内容只含体检编号、界面优化项标题与文件，不含凭据和个人路径；设计基线确认后再次点批准即可建任务链。决策出处：主人 2026-12-14 调度会话第 34 轮，卡片 424 选项一。</p>
+</section><section>
+<h1>设计会话输入框下方：一键派发给调度会话</h1>
+<p>适用：网页控制台、Mac 客户端（同网页）、手机 App 的设计会话详情。按钮只投递已确认计划的口令，不绕过计划确认和执行授权。</p>
+
+<h2>not-ready（1440x900）：计划还没确认，按钮灰掉并说明原因</h2>
+<div class="session"><div class="log">…设计讨论中…</div>
+<div class="composer"><span class="input">回复设计会话…</span><button class="btn primary">发送</button>
+<button class="btn disabled" disabled>派发给调度会话</button>
+<div class="hint">计划确认并落盘后才能派发</div></div></div>
+
+<h2>ready：计划已确认，按钮可用并写明会派到哪</h2>
+<div class="session"><div class="log">计划 2026-12-14-example 已确认，已落盘并登记事项。</div>
+<div class="composer"><span class="input">回复设计会话…</span><button class="btn primary">发送</button>
+<button class="btn dispatch">派发给调度会话</button>
+<div class="hint">将交给本项目进行中的调度会话「multiagent-autoloop 调度」；没有则新建一个</div></div></div>
+
+<h2>dispatching：投递中，防重复点击</h2>
+<div class="session"><div class="composer"><span class="input">回复设计会话…</span>
+<button class="btn dispatch" disabled style="opacity:.6">正在派发…</button></div></div>
+
+<h2>dispatched：已派发，可跳转；重复点击不再投递</h2>
+<div class="session"><div class="composer"><span class="input">回复设计会话…</span>
+<button class="btn disabled" disabled>已派发</button>
+<div class="hint ok">计划 2026-12-14-example 已交给调度会话「multiagent-autoloop 调度」 · <span class="link">打开调度会话</span></div></div></div>
+
+<h2>dispatch-failed：失败如实提示，可重试</h2>
+<div class="session"><div class="composer"><span class="input">回复设计会话…</span>
+<button class="btn dispatch">派发给调度会话</button>
+<div class="hint err">没派出去：调度会话已关闭且新建失败，请稍后重试。</div></div></div>
+
+<h2>402x874：手机 App 同口径（按钮在输入框下方整行）</h2>
+<div class="phone"><div class="log">计划已确认。</div>
+<div class="composer"><span class="input">回复…</span><button class="btn primary">发送</button>
+<button class="btn dispatch" style="width:100%">派发给调度会话</button></div></div>
+
+<p>规则：投递内容 = 已确认计划的口令（项目、计划编号），与手动复制粘贴的内容一致；优先投给同项目进行中的调度会话，没有就新建调度会话并以口令作为首条消息；同一计划同一摘要只投一次，已投过显示「已派发」和目标会话；调度会话收到口令后照常自动预检建链。决策出处：主人 2026-12-14 调度会话第 34 轮，卡片 424 选项一。</p>
+</section></body></html>

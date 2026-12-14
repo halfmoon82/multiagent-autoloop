@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "designId": "design-handoff-2026-12-14",
+  "artifacts": [
+    {
+      "path": "docs/design/2026-12-14-design-handoff-baseline/refs/design-gate-jump.html",
+      "sha256": "86a3a500712737288982709b5655844a3a360b7d47bf5c75420fd9f43814f214"
+    },
+    {
+      "path": "docs/design/2026-12-14-design-handoff-baseline/refs/design-dispatch-button.html",
+      "sha256": "1c625070903cd8b1eec9f8767d95ec213588ff09100c3167aca081696b1511cd"
+    },
+    {
+      "path": "docs/design/2026-12-14-design-handoff-baseline/verifiers/handoff-design.verify.mjs",
+      "sha256": "c5c93a04170dd4370ec3c625b428133c1de5bcd40d6cfaaf5a918ec74c312945"
+    },
+    {
+      "path": "docs/design/2026-12-14-design-handoff-baseline/verifiers/handoff-design-fallback.mjs",
+      "sha256": "6c093c19be42e288a28aa646ccfe3a81dff7b03d5370941ac455c02a4d752d00"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-14-design-handoff-baseline/verifiers/handoff-design.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-14-design-handoff-baseline/verifiers/handoff-design-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "design-gate-jump",
+      "route": "#overview",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "gate-blocked",
+        "creating",
+        "created",
+        "create-failed"
+      ],
+      "interactions": [
+        "gate-button-web",
+        "gate-button-label",
+        "gate-button-app",
+        "create-design-session-prefill"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-14-design-handoff-baseline/refs/design-gate-jump.html"
+      ]
+    },
+    {
+      "id": "design-dispatch-button",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "not-ready",
+        "ready",
+        "dispatching",
+        "dispatched",
+        "dispatch-failed"
+      ],
+      "interactions": [
+        "dispatch-web",
+        "dispatch-app",
+        "dispatch-disabled-until-confirmed",
+        "dispatch-idempotent"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-14-design-handoff-baseline/refs/design-dispatch-button.html"
+      ]
+    }
+  ]
+}
