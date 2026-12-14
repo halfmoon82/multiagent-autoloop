@@ -447,7 +447,8 @@ test('approve-plan API releases a design session for plan persistence', async ()
 });
 
 test('audit-opt-5: /api/session-archives returns slim summaries (>=85% smaller) and loads single transcript on demand with device auth, UUID check and archive scope', async () => {
-  const { SessionArchive } = await import('../src/session-archive.mjs');
+  const { createHook } = await import('node:async_hooks');
+  const { SessionArchive, CONTINUATION_TURNS, mobileRestoreContext } = await import('../src/session-archive.mjs');
   const { createDeviceStore } = await import('../src/device-auth.mjs');
   const { createDeviceView, DEVICE_VIEW } = await import('../desktop/src/device-view.mjs');
   const root = mkdtempSync(path.join(tmpdir(), 'archive-split-'));
@@ -518,6 +519,7 @@ test('audit-opt-5: /api/session-archives returns slim summaries (>=85% smaller) 
       assert.equal(item.messages, undefined, 'summary list must omit full messages');
       assert.equal(item.transcriptCount, 30);
       assert.ok(item.searchSummary?.title && item.searchSummary?.summary, 'summary list keeps searchSummary');
+      assert.equal(mobileRestoreContext(item).injectedTurns, CONTINUATION_TURNS, 'slim summary preserves restore injectedTurns');
     }
 
     const fullRes = await fetch(`${url}/api/session-archives?full=1`);
@@ -535,9 +537,14 @@ test('audit-opt-5: /api/session-archives returns slim summaries (>=85% smaller) 
     assert.equal(mobileList.sessions[0].messages, undefined);
     assert.equal(mobileList.sessions[0].transcriptCount, 30);
 
-    // 按需读取单条完整转录：网页 REST、网页查询参数、Mac Desktop 桥接、移动端 REST 全部可达且带 ETag
+    // 按需读取单条完整转录：异步读盘不阻塞事件循环，网页 REST、网页查询参数、Mac Desktop 桥接、移动端 REST 全部可达且带 ETag
     const targetId = archivedIds[0];
-    const webDetailRes = await fetch(`${url}/api/session-archives/${targetId}`);
+    let asyncReads = 0;
+    const hook = createHook({ init(_id, type) { if (type === 'FSREQPROMISE') asyncReads += 1; } }).enable();
+    let webDetailRes;
+    try { webDetailRes = await fetch(`${url}/api/session-archives/${targetId}`); }
+    finally { hook.disable(); }
+    assert.ok(asyncReads > 0, 'on-demand archive transcript read must use async fs');
     assert.equal(webDetailRes.status, 200);
     const detailEtag = webDetailRes.headers.get('etag');
     assert.ok(detailEtag);

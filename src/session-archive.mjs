@@ -2,6 +2,7 @@
 // 控制台重启后会话留档可回溯、可一键继续。只接受 UUID 文件名，加载做形状校验。
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createIncrementalDirCache } from './hub-state-cache.mjs';
 import { archivedTaskTitleText, taskTitleSource } from './session-title.mjs';
@@ -96,7 +97,7 @@ export class SessionArchive {
   }
 
   #file(id) {
-    if (!ID_PATTERN.test(String(id || ''))) throw new ArchiveError('会话存档不存在', { status: 404 });
+    if (!this.root || !ID_PATTERN.test(String(id || ''))) throw new ArchiveError('会话存档不存在', { status: 404 });
     return path.join(this.root, `${id}.json`);
   }
 
@@ -121,8 +122,9 @@ export class SessionArchive {
   }
 
   async read(id) {
+    const file = this.#file(id);
     let raw;
-    try { raw = readFileSync(this.#file(id), 'utf8'); }
+    try { raw = await readFile(file, 'utf8'); }
     catch { throw new ArchiveError('会话存档不存在', { status: 404 }); }
     let data;
     try { data = JSON.parse(raw); }
@@ -268,7 +270,9 @@ export function mobileArchiveTranscript(record) {
 // 恢复上下文：通过既有 continue 端点「新建会话 + 注入最近 N 轮」，原存档记录始终保留。
 export function mobileRestoreContext(record) {
   if (!validArchive(record)) return { originalId: null, keepsOriginal: true, injectedTurns: 0, command: null };
-  const turns = Array.isArray(record.messages) ? record.messages.length : 0;
+  const turns = Array.isArray(record.messages)
+    ? record.messages.length
+    : (Number.isInteger(record.transcriptCount) && record.transcriptCount >= 0 ? record.transcriptCount : 0);
   return {
     originalId: record.id,
     continuedFrom: record.id,
@@ -287,14 +291,14 @@ const oneLine = value => String(value ?? '').replace(/\s+/g, ' ').trim();
 export function archiveSearchSummary(record) {
   const hasMessages = Array.isArray(record?.messages);
   if (!hasMessages && record?.searchSummary && typeof record.searchSummary === 'object') {
-    const title = oneLine(record.searchSummary.title || archivedTaskTitleText(record?.taskTitle) || taskTitleSource(record?.prompt)).slice(0, 120);
+    const title = (oneLine(record.searchSummary.title) || oneLine(archivedTaskTitleText(record?.taskTitle)) || oneLine(taskTitleSource(record?.prompt))).slice(0, 120);
     const summary = oneLine(record.searchSummary.summary || '').slice(0, SUMMARY_MAX);
     return { title, summary };
   }
   const messages = hasMessages ? record.messages : [];
   const firstUser = messages.find(message => message?.role === 'user' && message.text);
   const lastAgent = [...messages].reverse().find(message => message?.role !== 'user' && message?.text);
-  const title = oneLine(archivedTaskTitleText(record?.taskTitle) || taskTitleSource(firstUser?.text || record?.prompt)).slice(0, 120);
+  const title = (oneLine(archivedTaskTitleText(record?.taskTitle)) || oneLine(taskTitleSource(firstUser?.text || record?.prompt))).slice(0, 120);
   const summary = oneLine(lastAgent?.text || '').slice(0, SUMMARY_MAX);
   return { title, summary };
 }

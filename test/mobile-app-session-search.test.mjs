@@ -101,6 +101,7 @@ test('归档摘要口径与服务端 archiveSearchSummary 一致', async () => {
   assert.equal(slimFromFirst.transcriptCount, 2);
   const samples = [
     rawArchives[0], rawArchives[1], slimFromFirst, null, {}, { prompt: 'p  a\nb' },
+    { taskTitle: '回退语义标题', prompt: '首轮原文', searchSummary: { title: '   ', summary: '摘要正文' } },
     { messages: [{ role: 'user', text: 'u1' }, { role: 'agent', text: 'a1' }, { role: 'agent', text: `x${'y'.repeat(400)}` }] },
   ];
   for (const sample of samples) assert.deepEqual(archiveSearchSummary(sample), server(sample));

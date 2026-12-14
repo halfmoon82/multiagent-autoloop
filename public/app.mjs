@@ -17,6 +17,7 @@ const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'ov
 const archivedTranscriptCache = new Map();
 const archivedTranscriptInflight = new Map();
 let archivedViewSeq = 0;
+function clearArchivedView() { archivedViewSeq += 1; state.archivedView = ''; }
 const $ = id => document.getElementById(id);
 const sidebar = $('session-sidebar');
 const sidebarToggle = $('session-sidebar-toggle');
@@ -499,15 +500,17 @@ function ensureArchivedTranscript(id) {
   if (existing) return existing;
   const task = api(`/api/session-archives?id=${encodeURIComponent(key)}`)
     .then(data => {
+      const latestStamp = ((state.archived || []).find(item => item.id === key) || summary)?.updatedAt || '';
       if (data?.session && Array.isArray(data.session.messages)) {
-        rememberArchivedTranscript(key, { session: data.session, updatedAt: summary?.updatedAt || data.session.updatedAt || '' });
+        rememberArchivedTranscript(key, { session: data.session, updatedAt: latestStamp || data.session.updatedAt || '' });
         return data.session;
       }
-      rememberArchivedTranscript(key, { transcriptError: '会话存档不存在或数据缺失', updatedAt: summary?.updatedAt || '' });
+      rememberArchivedTranscript(key, { transcriptError: '会话存档不存在或数据缺失', updatedAt: latestStamp });
       return null;
     })
     .catch(error => {
-      rememberArchivedTranscript(key, { transcriptError: error?.message || '无法加载转录', updatedAt: summary?.updatedAt || '' });
+      const latestStamp = ((state.archived || []).find(item => item.id === key) || summary)?.updatedAt || '';
+      rememberArchivedTranscript(key, { transcriptError: error?.message || '无法加载转录', updatedAt: latestStamp });
       return null;
     })
     .finally(() => { archivedTranscriptInflight.delete(key); });
@@ -908,7 +911,7 @@ document.addEventListener('click', async event => {
       catch (error) { await refresh(); throw error; }
       if (choice === 'design' && result.session) {
         showNotice(result.originClosed ? UPGRADE_TEXT.closed : result.closePending ? UPGRADE_TEXT.closePending : `已新建设计会话，并带上了本会话的摘要。本会话没能自动关闭（${result.closeError || '原因未知'}），可以手动关闭。`);
-        state.sessionTab = 'design'; state.selectedSession = result.session.id; state.archivedView = ''; archivedViewSeq += 1;
+        state.sessionTab = 'design'; state.selectedSession = result.session.id; clearArchivedView();
       } else showNotice(UPGRADE_TEXT.choseStay);
       await refresh(); return;
     }
@@ -942,7 +945,7 @@ document.addEventListener('click', async event => {
       await refresh();
       return;
     }
-    if (action === 'select-session') { archivedViewSeq += 1; state.selectedSession = id; state.archivedView = ''; if (button.dataset.kind) state.sessionTab = button.dataset.kind; render(); return; }
+    if (action === 'select-session') { clearArchivedView(); state.selectedSession = id; if (button.dataset.kind) state.sessionTab = button.dataset.kind; render(); return; }
     if (action === 'session-attach') { openAttachmentPicker(id); return; }
     if (action === 'session-attachment-remove') {
       const split = id.lastIndexOf(':');
@@ -999,7 +1002,7 @@ document.addEventListener('click', async event => {
       const resumed = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/continue`, { method: 'POST', body: JSON.stringify({ platform }) });
       showNotice(`会话 ${resumed.id.slice(0, 8)} 已从存档继续。`);
       state.projectFilter = resumed.project || '';
-      state.sessionTab = resumed.kind || 'scheduling'; state.selectedSession = resumed.id; state.archivedView = ''; archivedViewSeq += 1;
+      state.sessionTab = resumed.kind || 'scheduling'; state.selectedSession = resumed.id; clearArchivedView();
       await refresh();
       return;
     }
@@ -1441,7 +1444,7 @@ async function createFromDialog() {
   state.attachments[NEW_SESSION_KEY] = [];
   showToast(`${KIND_NAMES[session.kind] || '会话'}已创建并进入${KIND_NAMES[session.kind] || '会话'}列表。`);
   state.projectFilter = session.project || '';
-  state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; state.archivedView = ''; state.sessionQuery = '';
+  state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; clearArchivedView(); state.sessionQuery = '';
   $('session-search').value = '';
   closeNewSession();
   await refresh();
@@ -1485,7 +1488,7 @@ $('conflict-continue').addEventListener('click', async () => {
   const carried = state.attachments[NEW_SESSION_KEY] || [];
   state.attachments[NEW_SESSION_KEY] = [];
   closeNewSession();
-  state.projectFilter = project || ''; state.sessionTab = kind || 'scheduling'; state.selectedSession = sessionId; state.archivedView = ''; state.sessionQuery = '';
+  state.projectFilter = project || ''; state.sessionTab = kind || 'scheduling'; state.selectedSession = sessionId; clearArchivedView(); state.sessionQuery = '';
   $('session-search').value = '';
   // 附件同草稿一样随到旧会话输入框（追加在其已有附件后），不自动发送；须在 refresh 渲染前放好。
   if (carried.length) state.attachments[sessionId] = [...(state.attachments[sessionId] || []), ...carried];
@@ -1761,7 +1764,7 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
   if (view === 'sessions') {
     if (!route.sessionId) {
       if (['normal', 'scheduling', 'design'].includes(route.sessionType)) state.sessionTab = route.sessionType;
-      state.archivedView = '';
+      clearArchivedView();
       showView('sessions');
       render();
       return { found: true, located: true, fallback: false, view: 'sessions' };
@@ -1782,7 +1785,7 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
     }
     state.sessionTab = kind;
     state.selectedSession = target.id;
-    state.archivedView = '';
+    clearArchivedView();
     state.sessionQuery = '';
     if ($('session-search')) $('session-search').value = '';
     if (route.permissionId && document.activeElement && !document.activeElement.isComposing) {
