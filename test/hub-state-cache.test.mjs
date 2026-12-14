@@ -115,6 +115,29 @@ test('不同中台地址互不共享缓存', async t => {
   assert.equal((await hubRequest(b.config, '/v1/state')).version, 2);
 });
 
+test('显式短 timeout 不污染 /v1/state 共享 single-flight，也不被默认长请求拖住', async t => {
+  resetHubStateCache();
+  const hub = await fakeHub({ delayMs: 150 }); t.after(hub.close);
+
+  // 短超时先发起：不得让同批默认 30s 并发请求跟着提前超时
+  const shortFirst = hubRequest(hub.config, '/v1/state', { timeout: 40 });
+  const [, defaultA, defaultB] = await Promise.all([
+    assert.rejects(shortFirst, /连不上 Autoloop 中台/),
+    hubRequest(hub.config, '/v1/state'),
+    hubRequest(hub.config, '/v1/state', { timeout: undefined }),
+  ]);
+  assert.equal(defaultA.version, 1);
+  assert.equal(defaultB.version, 1);
+  assert.equal(hub.hits.state, 2, '短超时独立执行，默认读取仍合并为 1 次 single-flight');
+
+  // 默认请求先发起：后续显式短超时仍按自身超时返回，不被长在途请求拖住
+  resetHubStateCache();
+  const defaultFirst = hubRequest(hub.config, '/v1/state');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await assert.rejects(() => hubRequest(hub.config, '/v1/state', { timeout: 40 }), /连不上 Autoloop 中台/);
+  assert.equal((await defaultFirst).version, 1);
+});
+
 test('#909 预序列化投影缓存：并发 miss 合并、有界淘汰、无条件头回 200+jsonBuffer、条件头命中 304、源失败不拿旧缓存掩盖', async () => {
   const {
     createProjectionCache,
