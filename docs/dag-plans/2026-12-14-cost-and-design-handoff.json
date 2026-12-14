@@ -2,9 +2,9 @@
   "plan_id": "2026-12-14-cost-and-design-handoff",
   "title": "费用部分未上报改写已知+估算+未上报轮数（#862）、体检撞设计门禁一键建设计会话（#1009）、设计会话一键派发调度会话（#1010）",
   "status": "draft",
-  "decisionRef": "card:424 主人 2026-12-14T00:27:42Z 选「三项合成一个计划：按钮先出样稿给你确认，确认后排在体检任务和巡检修复之后自动开工」；费用口径 decision-cost-partial-known-estimate-20261213；按钮需求 decision-design-gate-jump-and-dispatch-button-20261214",
+  "decisionRef": "card:424 主人 2026-12-14T00:27:42Z 选「三项合成一个计划：按钮先出样稿给你确认，确认后排在体检任务和巡检修复之后自动开工」；费用口径 decision-cost-partial-known-estimate-20261213；按钮需求 decision-design-gate-jump-and-dispatch-button-20261214；revision 2：主人 2026-12-14T00:36Z 第 36 轮「第一块关于创建设计会话没问题……派发调度会话按钮就放在确认计划落盘的同一个位置……条件不具备时可以置灰，条件具备之后再变绿」",
   "optionalHighRiskActions": [],
-  "revision": 1,
+  "revision": 2,
   "design": {
     "manifestPath": "docs/design/2026-12-14-design-handoff-baseline/design-manifest.json",
     "approvalPath": "docs/design/2026-12-14-design-handoff-baseline/design-approval.json"
@@ -68,7 +68,7 @@
     },
     {
       "id": "design-dispatch-button",
-      "title": "设计会话输入框下方「派发给调度会话」按钮，计划确认后一键投递口令（#1010）",
+      "title": "设计会话「确认计划 · 放行落盘」放行后同一按钮位换成「派发调度会话」，置灰/变绿，一键投递口令（#1010）",
       "depends_on": [
         "design-gate-jump"
       ],
@@ -80,9 +80,9 @@
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1010",
       "contract": {
         "input": "#1010：设计会话确认计划后主人需手动复制口令粘到调度会话。已有 POST /api/scheduling-sessions（新建）与 /api/scheduling-sessions/:id/messages（投递），调度会话收到已确认计划口令自动预检建链（#858）。",
-        "output": "新增服务端动作：设计会话计划已确认（planApproved 且计划文件 status=confirmed）时，把口令投递给同项目进行中的调度会话，没有则新建调度会话以口令为首条消息；按计划编号+摘要幂等，记录已派发目标；网页与手机 App 设计会话输入框下方按 refs/design-dispatch-button.html 显示按钮五态（未确认灰+原因、可用写明目标、派发中、已派发可跳转、失败可重试）；Mac 客户端经 desktop/src/device-view.mjs 白名单放行同一路由。",
+        "output": "新增服务端动作：设计会话已放行（planApproved）且计划文件 status=confirmed 时，把口令投递给同项目进行中的调度会话，没有则新建调度会话以口令为首条消息；按计划编号+摘要幂等并记录已派发目标。网页（public/views.mjs 设计会话顶栏 session-action-bar-buttons）与手机 App（designSessionActions）在「确认计划 · 放行落盘」同一按钮位按 refs/design-dispatch-button.html 二选一显示：未放行显示原按钮；已放行显示「派发调度会话」——条件不足置灰并给出「还不能派发：…」原因，条件具备变绿，派发中防重复，已派发置灰写「已派发」并给跳转，失败恢复绿色可重试。Mac 客户端经 desktop/src/device-view.mjs 白名单放行同一路由。",
         "error_behavior": "不绕过计划确认与执行授权；重复点击不重复投递；目标会话已关闭时新建；失败如实提示。",
-        "acceptance_example": "先 RED：服务端用例覆盖未确认拒绝、投递到现有调度会话、无会话时新建、重复幂等；前端/App 用例覆盖五态；npm test、npm run test:browser、npm --prefix desktop test、git diff --check 通过。",
+        "acceptance_example": "先 RED：服务端用例覆盖未确认拒绝、投递到现有调度会话、无会话时新建、重复幂等；前端/App 用例断言两按钮同位不并存、放行前后切换、灰/绿条件与五态；npm test、npm run test:browser、npm --prefix desktop test、git diff --check 通过。",
         "design": {
           "surfaceIds": [
             "design-dispatch-button"

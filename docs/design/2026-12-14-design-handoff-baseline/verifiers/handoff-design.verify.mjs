@@ -1,5 +1,5 @@
 // 设计门禁跳转（#1009）+ 一键派发调度会话（#1010）设计 verifier（主）。导出：smoke（批准样例模式）、verify（实现核对模式）。
-// 口径：①体检批准撞设计门禁时出「创建设计会话」按钮，新建 kind=design 会话并预填体检背景；②设计会话计划确认后出「派发给调度会话」按钮，未确认灰掉并写原因，已派发不重复。
+// 口径：①体检批准撞设计门禁时出「创建设计会话」按钮，新建 kind=design 会话并预填体检背景；②设计会话「确认计划 · 放行落盘」放行后同一按钮位换成「派发调度会话」，条件不足置灰写原因、具备变绿，已派发不重复。
 // 实现核对为静态判定：interaction 要求在写范围内出现约定标记（any 任一命中）。
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -9,9 +9,9 @@ const MARKERS = {
   "gate-button-label": { file: "public/app.mjs", any: ["创建设计会话"] },
   "gate-button-app": { file: "mobile/app/www/pages/core.mjs", any: ["创建设计会话"] },
   "create-design-session-prefill": { file: "public/app.mjs", any: ["kind: 'design'", 'kind: "design"'] },
-  "dispatch-web": { file: "public/views.mjs", any: ["派发给调度会话"] },
-  "dispatch-app": { file: "mobile/src/features/sessions/views.mjs", any: ["派发给调度会话"] },
-  "dispatch-disabled-until-confirmed": { file: "public/views.mjs", any: ["计划确认并落盘后才能派发"] },
+  "dispatch-web": { file: "public/views.mjs", any: ["派发调度会话"] },
+  "dispatch-app": { file: "mobile/src/features/sessions/views.mjs", any: ["派发调度会话"] },
+  "dispatch-same-slot-gray-green": { file: "public/views.mjs", any: ["还不能派发"] },
   "dispatch-idempotent": { file: "public/views.mjs", any: ["已派发"] },
 };
 

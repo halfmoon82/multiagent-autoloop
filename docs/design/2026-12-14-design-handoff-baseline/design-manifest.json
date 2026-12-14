@@ -8,11 +8,11 @@
     },
     {
       "path": "docs/design/2026-12-14-design-handoff-baseline/refs/design-dispatch-button.html",
-      "sha256": "1c625070903cd8b1eec9f8767d95ec213588ff09100c3167aca081696b1511cd"
+      "sha256": "cd4dbf5efa54b1cc353e08792da77791672cf53447339204985e8e56aa4f73ed"
     },
     {
       "path": "docs/design/2026-12-14-design-handoff-baseline/verifiers/handoff-design.verify.mjs",
-      "sha256": "c5c93a04170dd4370ec3c625b428133c1de5bcd40d6cfaaf5a918ec74c312945"
+      "sha256": "23a310b31e0a007a9b7ec420f51ef8b4d4002f2e1780883c5bd89e44a22d96b9"
     },
     {
       "path": "docs/design/2026-12-14-design-handoff-baseline/verifiers/handoff-design-fallback.mjs",
@@ -53,8 +53,9 @@
         "402x874"
       ],
       "states": [
-        "not-ready",
-        "ready",
+        "approve-plan",
+        "dispatch-gray",
+        "dispatch-green",
         "dispatching",
         "dispatched",
         "dispatch-failed"
@@ -62,7 +63,7 @@
       "interactions": [
         "dispatch-web",
         "dispatch-app",
-        "dispatch-disabled-until-confirmed",
+        "dispatch-same-slot-gray-green",
         "dispatch-idempotent"
       ],
       "referencePaths": [
