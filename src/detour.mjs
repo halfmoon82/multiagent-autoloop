@@ -5,6 +5,7 @@ import { closeSync, existsSync, openSync, readFileSync, renameSync, statSync, un
 import path from 'node:path';
 import { coordAgentId, sourceAgentId, defaultModelOf } from './session-execution.mjs';
 import { probeCommand as recoveryProbeCommand } from '../scripts/detour-probe.mjs';
+import { classifyKind, loadPolicy, resolveFallback } from './detour-policy.mjs';
 
 export class DetourError extends Error {}
 
@@ -173,6 +174,13 @@ export function findActiveDetour(config, { blockedAgent, blockedModel } = {}) {
 }
 
 /** 登记一次频限绕行：把指定规则切到替代 Agent，留原始派发的快照。 */
+// 平台口径：去掉受控前缀与分档后缀（含自愈别名 -tier-<档>-<后缀>），只留平台 id。
+const platformOf = id => {
+  const source = sourceAgentId(String(id ?? '').trim());
+  const match = /^(.+?)-tier-/.exec(source);
+  return match ? match[1] : source;
+};
+
 export function recordDetour(config, input, now = new Date()) {
   return withStateLock(config, () => {
     quarantineCorruptDetours(config);
@@ -214,15 +222,38 @@ export function recordDetour(config, input, now = new Date()) {
     }
     const controlled = raw.rules.filter(rule => ruleNames.includes(rule.name)
       && controlledAgent(raw.agents[rule.to]));
+    let readOnlyReview = false;
     if (controlled.length) {
       if (controlled.length !== ruleNames.length) throw new DetourError('受控调度与其他业务规则须分别登记绕行');
       const source = sourceAgentId(fallbackAgent);
-      const readOnlyReview = raw.agents[source]?.access === 'read' && controlled.every(rule =>
+      readOnlyReview = raw.agents[source]?.access === 'read' && controlled.every(rule =>
         rule.when?.types?.length === 1 && /^dag\.[^.]+\.review(?:\.(?:standard|heavy))?$/.test(rule.when.types[0]));
       fallbackAgent = readOnlyReview ? source : coordAgentId(fallbackAgent);
       const fallback = raw.agents[fallbackAgent];
       if (!readOnlyReview && !controlledAgent(fallback)) throw new DetourError('替代调度平台缺少受控 ACP 接线');
       if (blockedAgent === fallbackAgent) throw new DetourError('被拦 Agent 和替代 Agent 不能相同');
+    }
+    // 政策闸（2026-12-14）：替代平台必须等于后台工作分配里的备用平台。
+    // 事故背景：12-13 WorkBuddy 429 后，自愈 worker 手工把开发档登记到 Claude，绕过 dev 备用平台 codex-full，跑了一天按量付费。
+    // 确需破例时必须显式 overridePolicy + by（登记人）+ reason（理由），破例记录随绕行落盘，便于事后追责。
+    let override = null;
+    if (!readOnlyReview && !input.overridePolicy) {
+      const kinds = new Set();
+      for (const name of ruleNames) { const kind = classifyKind(name); if (kind) kinds.add(kind); }
+      if (kinds.size === 1) {
+        const kind = [...kinds][0];
+        const cwd = raw.rules.find(rule => rule.name === ruleNames[0])?.cwd;
+        let expected = null;
+        try { expected = resolveFallback(kind, blockedAgent, { policy: loadPolicy(config), cwd }); } catch { expected = null; }
+        // 比较按「平台」口径：受控分支可能生成 coord-acp-<平台> / coord-acp-<平台>-tier-<档>，
+        // 政策解析则可能给裸平台或带档位；它们只要落到同一个平台就合规（档位由保存时的重放补齐）。
+        // 事故（12-13）是 claude 与 codex-full 两个不同平台，必须继续拦住。
+        if (expected && platformOf(fallbackAgent) !== platformOf(expected)) {
+          throw new DetourError(`替代平台与政策不符：${kind} 的备用平台是 ${expected}，本次请求 ${fallbackAgent}。确需破例请加 --override-policy --by <登记人> --reason <理由>`);
+        }
+      }
+    } else if (!readOnlyReview && input.overridePolicy) {
+      override = { by: text(input.by, '破例登记人'), reason: text(input.reason, '破例理由') };
     }
     const snapshots = [];
     for (const name of ruleNames) {
@@ -235,6 +266,7 @@ export function recordDetour(config, input, now = new Date()) {
     const record = {
       id, status: 'detoured', blockedAt: now.toISOString(),
       ...(input.origin ? { origin: String(input.origin) } : {}),
+      ...(override ? { overrideBy: override.by, overrideReason: override.reason, origin: 'manual-override' } : {}),
       blockedAgent, ...(blockedModel ? { blockedModel } : {}), evidence,
       fallbackAgent, rules: snapshots,
       probe: { ...(probeCommand ? { command: probeCommand } : {}), cooldownMinutes },

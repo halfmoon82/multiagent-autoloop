@@ -6,6 +6,7 @@
 //   node scripts/detour.mjs record --id wb-hy4-20261115 --blocked-agent workbuddy --blocked-model hy4free \
 //     --fallback claude --rules "Phase1开发,Phase1审阅" --evidence "WP8 连续 5 次 refusal（429 配额）" \
 //     --probe '["/path/probe.sh"]' --cooldown 30
+// 破例（不按政策备用平台绕行）必须显式加 --override-policy --by <登记人> --reason <理由>，记录随绕行落盘。
 //   node scripts/detour.mjs verify [--id wb-hy4-20261115] [--timeout 120000]
 //   node scripts/detour.mjs revert --id wb-hy4-20261115
 import { spawn } from 'node:child_process';
@@ -135,6 +136,9 @@ try {
       evidence: options.evidence, fallbackAgent: options.fallback,
       ruleNames: String(options.rules || '').split(/[,，]/).map((name) => name.trim()).filter(Boolean),
       probe: { command: probeCommand, cooldownMinutes: Number(options.cooldown || 30) },
+      overridePolicy: options['override-policy'] === true,
+      by: options.by,
+      reason: options.reason,
     });
     console.log(`已登记绕行 ${record.id}：${record.rules.map((rule) => rule.name).join('、')} 切到 ${record.fallbackAgent}`);
   } else if (command === 'verify' || command === 'verify-all') {
