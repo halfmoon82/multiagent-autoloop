@@ -423,6 +423,15 @@ function cachedRuleOptions(config) {
   return entry;
 }
 
+function cachedNoModelAgents(config, agents = null) {
+  try {
+    const list = Array.isArray(agents) ? agents : (cachedRuleOptions(config).options.agents || []);
+    return noModelAgentsOf(config, list);
+  } catch {
+    return new Set();
+  }
+}
+
 const RING_DIGEST = Symbol.for('autoloop.dag.ringDigest');
 const RING_FULL_DIGEST = Symbol.for('autoloop.dag.ringFullDigest');
 const RING_SLIM = Symbol.for('autoloop.dag.ringSlim');
@@ -1233,7 +1242,7 @@ async function enrichStateCards(config, cards = []) {
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
     const payload = await config.pollProjectionCache.getOrCompute('state', async () => {
-      const noModelAgents = noModelAgentsOf(config);
+      const noModelAgents = cachedNoModelAgents(config);
       const settled = await settleTodayHubRuns({ config, noModelAgents });
       const spending = summarizeTodaySpending(settled.state, settled.todayRuns, {
         incomplete: settled.incomplete,
@@ -1469,9 +1478,11 @@ async function handleApi(config, req, res, url) {
     });
   }
   if (req.method === 'GET' && url.pathname === '/api/serial-progress') {
-    const rules = cachedRuleOptions(config).options.rules || [];
+    const options = cachedRuleOptions(config).options;
+    const rules = options.rules || [];
+    const noModelAgents = cachedNoModelAgents(config, options.agents);
     const data = await loadChains({ root: config.root, rules });
-    const usage = await refreshUsage({ config, rules, chains: data.chains });
+    const usage = await refreshUsage({ config, rules, chains: data.chains, noModelAgents });
     for (const chain of data.chains) {
       // loadChains 有 mtime 缓存：拿不到当前链的台账值就必须剥掉旧值，
       // 避免把上一轮（或别的签名下）残留当成当前服务端真累计。
@@ -1496,6 +1507,7 @@ async function handleApi(config, req, res, url) {
     let options = {};
     try { options = cachedRuleOptions(config).options; } catch { /* 缺规则时仍可读取归档 */ }
     const rules = options.rules || [];
+    const noModelAgents = cachedNoModelAgents(config, options.agents || []);
     const adapters = Object.fromEntries((options.agents || []).map(agent => [agent.id, agent.adapter]));
     let projects = [];
     try { projects = discoverGitProjects({ roots: config.projectRoots || [], rules }).map(item => item.path); } catch { projects = []; }
@@ -1503,7 +1515,7 @@ async function handleApi(config, req, res, url) {
     // 最终计费/Token：串行读台账累计（按链词干归属规则），DAG 汇总节点轮次的 Hub 自报用量。
     const pseudoChains = archive.archived.filter(item => item.kind === 'serial').map(item => ({ sourceFile: `${item.source}-serial.json`, project: item.project }));
     let byChain = new Map();
-    if (pseudoChains.length) { try { byChain = (await refreshUsage({ config, rules, chains: pseudoChains }))?.byChain || new Map(); } catch { byChain = new Map(); } }
+    if (pseudoChains.length) { try { byChain = (await refreshUsage({ config, rules, chains: pseudoChains, noModelAgents }))?.byChain || new Map(); } catch { byChain = new Map(); } }
     let dagSnapshot;
     const archived = await attachArchiveUsage(archive.archived, {
       // 链词干没有认领任何规则时不用项目回退（归档链没有活跃链做排除，会把整个项目的用量算给它）；未翻完也不给残缺最终值。
@@ -1526,10 +1538,11 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, { archived });
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
-    const rules = cachedRuleOptions(config).options.rules || [];
-    const noModelAgents = noModelAgentsOf(config);
+    const options = cachedRuleOptions(config).options;
+    const rules = options.rules || [];
+    const noModelAgents = cachedNoModelAgents(config, options.agents);
     const [usage, settled] = await Promise.all([
-      refreshUsage({ config, rules, chains: [] }),
+      refreshUsage({ config, rules, chains: [], noModelAgents }),
       settleTodayHubRuns({ config, noModelAgents }),
     ]);
     return jsonResponse(res, 200, aggregateProjectUsage({

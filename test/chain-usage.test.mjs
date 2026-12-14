@@ -3,11 +3,11 @@
 // 幂等不重复计费，翻页预算截断必须有持久化断点续翻（不得静默封顶）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, statSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, statSync, rmSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
-import { readLedger } from '../src/chain-usage.mjs';
+import { readLedger, refreshUsage, ledgerPath } from '../src/chain-usage.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 // 测试要逐轮验证增量入账，跳过热路径 TTL；断言也绝不依赖固定日历日期。
@@ -638,4 +638,229 @@ test('台账体积有界：计费 id 与 seen 按上限保留最近一段（#88�
     delete process.env.CHAIN_USAGE_SEEN_MAX;
     await close(server); await close(hub.server);
   }
+});
+
+test('多路由按输入缓存用量投影：交替刷新零台账重读，同文件不同节点集合不互相污染', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'chain-usage-proj-cache-'));
+  const file = ledgerPath(root);
+  const { store, handler } = makeHub();
+  const hub = await fakeHub(handler);
+  t.after(async () => {
+    try { chmodSync(file, 0o600); } catch {}
+    await close(hub.server);
+    rmSync(root, { recursive: true, force: true });
+  });
+  writeRuntime(root, [['v6-serial.json', '/p/v6app'], ['mtexec-serial.json', '/p/mt']]);
+  writeAgents(root);
+  const rules = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8')).rules;
+  const config = { hubUrl: hub.url, ownerKey: 'server-secret-key', root, rulesFile: path.join(root, 'rules.json') };
+  store.runs = [
+    withSubject(finished(3, 'V6开发', { input: 100, output: 50, cost: 2.5 }), 'n1'),
+    { ...finished(2, 'V6串行推进', null), agent: 'claude' },
+    finished(1, 'MT开发', { input: 20, output: 10, cost: 1.5 }),
+  ];
+
+  const serialChains = [
+    { sourceFile: 'v6-serial.json', project: '/p/v6app', order: ['n1'], nodes: [{ id: 'n1' }] },
+    { sourceFile: 'mtexec-serial.json', project: '/p/mt', order: ['n1'], nodes: [{ id: 'n1' }] },
+  ];
+  const archivePseudoChains = [
+    { sourceFile: 'v6-serial.json', project: '/p/v6app' },
+  ];
+  const noModelAgents = new Set(['patrol', 'notify']);
+
+  // 首次扫描建立台账并缓存 serial 投影
+  const serial1 = await refreshUsage({ config, rules, chains: serialChains, noModelAgents, ttlMs: 30000 });
+  const callsAfterScan = hub.requests.length;
+  assert.equal(serial1.byChain.get('v6-serial.json').cost, 2.5);
+  assert.equal(serial1.nodesByChain.get('v6-serial.json').n1.id, 3);
+  assert.equal(serial1.byChain.get('v6-serial.json').missingCostRounds, 1);
+
+  // 锁住台账读权限：TTL 内多路由交替刷新与新增路由投影均不得重读 chain-usage.json
+  if (process.getuid?.() !== 0) chmodSync(file, 0o000);
+
+  const project1 = await refreshUsage({ config, rules, chains: [], noModelAgents, ttlMs: 30000 });
+  const archive1 = await refreshUsage({ config, rules, chains: archivePseudoChains, noModelAgents, ttlMs: 30000 });
+  assert.equal(project1.byRule.get('V6开发').cost, 2.5);
+  assert.equal(archive1.byChain.get('v6-serial.json').cost, 2.5);
+  assert.deepEqual(archive1.nodesByChain.get('v6-serial.json'), {}, '归档伪链不带节点定义时不应误带节点轮次');
+
+  // 交替刷新三类路由：必须直接复用各输入对应的缓存投影（零重读、零重建）
+  const serial2 = await refreshUsage({ config, rules, chains: serialChains, noModelAgents, ttlMs: 30000 });
+  const project2 = await refreshUsage({ config, rules, chains: [], noModelAgents, ttlMs: 30000 });
+  const archive2 = await refreshUsage({ config, rules, chains: archivePseudoChains, noModelAgents, ttlMs: 30000 });
+  assert.strictEqual(serial2, serial1, '交替刷新后 serial 投影必须命中自身缓存');
+  assert.strictEqual(project2, project1, '交替刷新后 project 投影必须命中自身缓存');
+  assert.strictEqual(archive2, archive1, '交替刷新后 archive 投影必须命中自身缓存');
+  assert.equal(serial2.nodesByChain.get('v6-serial.json').n1.id, 3, 'archive 投影不得覆盖 serial 的 nodesByChain');
+  assert.equal(hub.requests.length, callsAfterScan, 'TTL 内零中台请求');
+
+  // 输入变化（noModelAgents / chain.nodes）立即产出独立投影，不复用旧缓存
+  const noModelUpdated = await refreshUsage({ config, rules, chains: serialChains, noModelAgents: new Set(['patrol', 'notify', 'claude']), ttlMs: 30000 });
+  assert.notStrictEqual(noModelUpdated, serial1);
+  assert.equal(noModelUpdated.byChain.get('v6-serial.json').missingCostRounds, 0, 'noModelAgents 变化后缺费用统计立即生效');
+  const serialExpanded = [
+    { sourceFile: 'v6-serial.json', project: '/p/v6app', order: ['n1', 'n2'], nodes: [{ id: 'n1' }, { id: 'n2' }] },
+  ];
+  const expanded = await refreshUsage({ config, rules, chains: serialExpanded, noModelAgents, ttlMs: 30000 });
+  assert.notStrictEqual(expanded, serial1);
+});
+
+test('扫描与退避生命周期：新扫描与退避进入/退出均使旧投影失效并保持去重回填与计费语义', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'chain-usage-proj-invalidate-'));
+  const file = ledgerPath(root);
+  let failBefore = false;
+  let extraRun = false;
+  const hub = await fakeHub((req, res) => {
+    if (req.url.includes('before=')) {
+      if (failBefore) return json(res, { error: 'hub 502' }, 502);
+      return json(res, {
+        runs: [finished(1, 'V6串行推进', { input: 10, output: 10, cost: 4 })],
+        hasMore: false,
+        nextBefore: null,
+      });
+    }
+    const runs = [
+      ...(extraRun ? [finished(3, 'V6开发', { input: 5, output: 5, cost: 6 })] : []),
+      finished(2, 'V6串行推进', { input: 10, output: 10, cost: 2 }),
+    ];
+    return json(res, { runs, hasMore: true, nextBefore: 2 });
+  });
+  t.after(async () => {
+    try { chmodSync(file, 0o600); } catch {}
+    await close(hub.server);
+    rmSync(root, { recursive: true, force: true });
+  });
+  writeRuntime(root, [['v6-serial.json', '/p/v6app']]);
+  const rules = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8')).rules;
+  const config = { hubUrl: hub.url, ownerKey: 'server-secret-key', root, rulesFile: path.join(root, 'rules.json') };
+  const serialChains = [{ sourceFile: 'v6-serial.json', project: '/p/v6app', order: ['n1'], nodes: [{ id: 'n1' }] }];
+
+  // 1) 首扫中途 502 进入退避：首扫已落盘页生效，退避期内多路由交替刷新复用退避期投影且零中台请求
+  failBefore = true;
+  const backoffSerial1 = await refreshUsage({ config, rules, chains: serialChains, ttlMs: 250, backoffMs: 500 });
+  assert.equal(backoffSerial1.byChain.get('v6-serial.json').cost, 2);
+  assert.equal(backoffSerial1.byChain.get('v6-serial.json').backfillPending, true);
+  const callsAtBackoff = hub.requests.length;
+
+  if (process.getuid?.() !== 0) chmodSync(file, 0o000);
+  const backoffProj1 = await refreshUsage({ config, rules, chains: [], ttlMs: 250, backoffMs: 500 });
+  const backoffSerial2 = await refreshUsage({ config, rules, chains: serialChains, ttlMs: 250, backoffMs: 500 });
+  const backoffProj2 = await refreshUsage({ config, rules, chains: [], ttlMs: 250, backoffMs: 500 });
+  assert.strictEqual(backoffSerial2, backoffSerial1, '退避期内交替刷新应命中缓存');
+  assert.strictEqual(backoffProj2, backoffProj1, '退避期内 project 路由应命中缓存');
+  assert.equal(backoffProj1.byRule.get('V6串行推进').backfillPending, true);
+  assert.equal(hub.requests.length, callsAtBackoff, '退避期内零中台请求');
+
+  // 2) 退避到期后恢复权限并续翻到底：旧退避投影必须全部失效，不重复计费
+  if (process.getuid?.() !== 0) chmodSync(file, 0o600);
+  failBefore = false;
+  await new Promise(resolve => setTimeout(resolve, 550));
+  const afterBackoffSerial = await refreshUsage({ config, rules, chains: serialChains, ttlMs: 250, backoffMs: 500 });
+  assert.notStrictEqual(afterBackoffSerial, backoffSerial1, '退避后新扫描必须使旧投影失效');
+  assert.equal(afterBackoffSerial.byChain.get('v6-serial.json').cost, 6, '回填补齐旧页且不重复计费');
+  assert.equal(afterBackoffSerial.byChain.get('v6-serial.json').backfillPending, undefined);
+  const afterBackoffProj = await refreshUsage({ config, rules, chains: [], ttlMs: 250, backoffMs: 500 });
+  assert.notStrictEqual(afterBackoffProj, backoffProj1, '非发起方路由在扫描后也必须失效重建');
+  assert.equal(afterBackoffProj.byRule.get('V6串行推进').cost, 6);
+  assert.equal(afterBackoffProj.byRule.get('V6串行推进').backfillPending, undefined);
+
+  // 3) TTL 到期后新轮次入账：新扫描再次使所有路由投影失效
+  extraRun = true;
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const freshProj = await refreshUsage({ config, rules, chains: [], ttlMs: 250, backoffMs: 500 });
+  const freshSerial = await refreshUsage({ config, rules, chains: serialChains, ttlMs: 250, backoffMs: 500 });
+  assert.notStrictEqual(freshProj, afterBackoffProj);
+  assert.notStrictEqual(freshSerial, afterBackoffSerial);
+  assert.equal(freshSerial.byChain.get('v6-serial.json').cost, 12);
+  assert.equal(freshSerial.byChain.get('v6-serial.json').rounds, 3);
+});
+
+test('HTTP 三路由（serial-progress / project-usage / archive）交替刷新基准：零台账重读且耗时有界', async t => {
+  const { root, store, hub, server, url } = await setup([['v6-serial.json', '/p/v6app']]);
+  const file = ledgerPath(root);
+  t.after(async () => {
+    delete process.env.CHAIN_USAGE_TTL_MS;
+    try { chmodSync(file, 0o600); } catch {}
+    await close(server);
+    await close(hub.server);
+  });
+  process.env.CHAIN_USAGE_TTL_MS = '30000';
+  // 写一条已归档串行链让 /api/archive 也走 refreshUsage
+  writeFileSync(path.join(root, 'mt-serial.json.done-20261201'), JSON.stringify({
+    project: '/p/mt', lastNode: 'n1', lastEventAt: isoDaysAgo(2), nodes: { n1: { status: 'done', title: '归档节点' } },
+  }));
+  PAGE = 50;
+  t.after(() => { PAGE = 3; });
+  for (let id = 1; id <= 120; id += 1) {
+    const rule = id % 3 === 0 ? 'MT开发' : (id % 2 === 0 ? 'V6开发' : 'V6串行推进');
+    store.runs.push(withSubject(finished(id, rule, { input: 100, output: 50, cost: 0.5 }), 'n1'));
+  }
+
+  // 首轮触发扫描并生成台账
+  const firstSerial = await (await fetch(`${url}/api/serial-progress`)).json();
+  assert.equal(firstSerial.chains[0].cumulativeUsage.rounds, 80);
+  assert.equal(firstSerial.chains[0].cumulativeUsage.cost, 40);
+  // 锁住台账读权限：三路由连续交替刷新 20 轮（含首次 project-usage 与 archive）均不得触发台账重读
+  if (process.getuid?.() !== 0) chmodSync(file, 0o000);
+  const t0 = performance.now();
+  let beforeAfterFirstCycle = 0;
+  for (let i = 0; i < 20; i += 1) {
+    const [serial, project, archive] = await Promise.all([
+      fetch(`${url}/api/serial-progress`).then(r => r.json()),
+      fetch(`${url}/api/project-usage`).then(r => r.json()),
+      fetch(`${url}/api/archive`).then(r => r.json()),
+    ]);
+    assert.equal(serial.chains[0].cumulativeUsage.cost, 40);
+    assert.equal(serial.chains[0].nodeRounds.n1.id, 119);
+    assert.equal(project.projects.find(item => item.key === 'v6app').cumulative.cost, 40);
+    assert.equal(archive.archived.find(item => item.kind === 'serial' && item.source === 'mt').usage.cost, 20);
+    if (i === 0) beforeAfterFirstCycle = beforeCalls(hub);
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.equal(beforeCalls(hub), beforeAfterFirstCycle, '后续 19 轮交替刷新零额外历史翻页');
+  assert.ok(elapsedMs < 2000, `三路由交替刷新 20 轮耗时过长（实测 ${elapsedMs.toFixed(1)}ms）`);
+});
+
+test('台账外部变更立即使缓存投影失效，且多签名投影缓存有界淘汰与规则无模型通道变更即时生效', async t => {
+  const { root, store, hub, server, url } = await setup([['v6-serial.json', '/p/v6app']]);
+  t.after(async () => {
+    delete process.env.CHAIN_USAGE_TTL_MS;
+    await close(server);
+    await close(hub.server);
+  });
+  process.env.CHAIN_USAGE_TTL_MS = '30000';
+  writeAgents(root);
+  store.runs = [{ ...finished(1, 'V6串行推进', null), agent: 'claude' }];
+
+  // 1) 首扫后命中缓存；修改 rules.json 把 claude 改为无模型通道 command，TTL 内应即时重新投影
+  const before = (await (await fetch(`${url}/api/serial-progress`)).json()).chains[0].cumulativeUsage;
+  assert.equal(before.missingCostRounds, 1);
+  const rulesRaw = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8'));
+  rulesRaw.agents.claude = { use: 'command' };
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify(rulesRaw));
+  const afterAgentChange = (await (await fetch(`${url}/api/serial-progress`)).json()).chains[0].cumulativeUsage;
+  assert.equal(afterAgentChange.missingCostRounds, 0, 'rules.json 无模型通道变更后投影应立即更新');
+
+  // 2) TTL 内外部直接改写 chain-usage.json：stamp 变化必须使旧投影失效并读取新台账
+  const ledger = readLedgerFile(root);
+  ledger.rules['V6串行推进'].cost = 99;
+  ledger.rules['V6串行推进'].costReported = true;
+  writeFileSync(ledgerPath(root), JSON.stringify(ledger));
+  const afterDiskChange = (await (await fetch(`${url}/api/serial-progress`)).json()).chains[0].cumulativeUsage;
+  assert.equal(afterDiskChange.cost, 99, '外部台账文件变更后必须按新台账重建投影');
+
+  // 3) 超过 16 组不同输入签名时有界淘汰（最早的签名被挤出重建，最新的仍命中缓存）
+  const rules = rulesRaw.rules;
+  const cfg = { hubUrl: hub.url, ownerKey: 'server-secret-key', root, rulesFile: path.join(root, 'rules.json') };
+  const first = await refreshUsage({ config: cfg, rules, chains: [{ sourceFile: 'v6-serial.json', project: '/p/v6app', order: ['n0'] }], ttlMs: 30000 });
+  let latest;
+  for (let i = 1; i <= 18; i += 1) {
+    latest = await refreshUsage({ config: cfg, rules, chains: [{ sourceFile: 'v6-serial.json', project: '/p/v6app', order: [`n${i}`] }], ttlMs: 30000 });
+  }
+  const latestAgain = await refreshUsage({ config: cfg, rules, chains: [{ sourceFile: 'v6-serial.json', project: '/p/v6app', order: ['n18'] }], ttlMs: 30000 });
+  assert.strictEqual(latestAgain, latest, '最近使用的输入签名应留在缓存中');
+  const firstAgain = await refreshUsage({ config: cfg, rules, chains: [{ sourceFile: 'v6-serial.json', project: '/p/v6app', order: ['n0'] }], ttlMs: 30000 });
+  assert.notStrictEqual(firstAgain, first, '超出缓存上限后最旧签名应被淘汰');
+  assert.equal(firstAgain.byChain.get('v6-serial.json').cost, 99, '淘汰后重建结果仍准确');
 });

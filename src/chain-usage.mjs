@@ -18,7 +18,7 @@
 //   - 中台故障在本模块内折成 null（调用方回退规则行今日窗口），不把面板打成 502；
 //     故障进入退避，退避期内零中台请求，但仍按已落盘台账重建当前签名下的结果。
 // Codex 官价估算只进入独立字段，不覆盖 Hub 实报费用。
-import { readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, unlinkSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { hubRequest } from './hub.mjs';
 import { chainRuleNames } from './serial-progress.mjs';
@@ -234,25 +234,24 @@ const sumEntries = (entries, backfillPending, noModelAgents) => {
   return totalsOf(acc, backfillPending);
 };
 
-const resultCache = new WeakMap();  // config → { signature, result }
-const nextScanAt = new WeakMap();   // config → 下一次允许真实扫描的时刻（只由真实扫描推进）
-const inFlight = new WeakMap();     // config → { promise, signature }
+// shortcut: 单 config 最多缓存 16 组输入签名投影（LRU 淘汰），覆盖常规多路由及规则/链微调；路由变体大增时再调大。
+const PROJECTION_CACHE_MAX = 16;
+const projectionCache = new WeakMap(); // config → { stamp, snapshot, projections: Map<signature, result> }
+const nextScanAt = new WeakMap();      // config → 下一次允许真实扫描的时刻（只由真实扫描推进）
+const inFlight = new WeakMap();        // config → { promise, signature }
 
 function buildResult({ rules, chains, entries, projects = {}, backfillPending, nodes = {}, noModelAgents = new Set() }) {
   const byRule = new Map();
   for (const name of Object.keys(entries)) byRule.set(name, totalsOf(entries[name], backfillPending, noModelAgents));
   const byChain = new Map();
-  for (const chain of chains || []) {
-    const names = resolveChainRules(chain, rules, chains);
-    if (!names.length) continue;
-    byChain.set(chain.sourceFile, sumEntries(names.map(name => entries[name] || emptyEntry()), backfillPending, noModelAgents));
-  }
   // 每条链的节点最近一轮：链的各规则里同一节点取轮次号最大的那轮。
   const nodesByChain = new Map();
   for (const chain of chains || []) {
+    const names = resolveChainRules(chain, rules, chains);
+    if (names.length) byChain.set(chain.sourceFile, sumEntries(names.map(name => entries[name] || emptyEntry()), backfillPending, noModelAgents));
     const ids = chainNodeIds(chain);
     const out = {};
-    for (const name of resolveChainRules(chain, rules, chains)) {
+    for (const name of names) {
       for (const [nodeId, round] of Object.entries(nodes[name] || {})) {
         if (ids.has(nodeId) && (!out[nodeId] || out[nodeId].id < round.id)) out[nodeId] = { ...round };
       }
@@ -274,42 +273,117 @@ function buildResult({ rules, chains, entries, projects = {}, backfillPending, n
 }
 
 // 当前规则里不跑模型的执行者（按通道类型）；规则读不到时按空集处理，宁可多标「未上报」也不吞掉缺口。
-export function noModelAgentsOf(config) {
-  try { return new Set(readRuleOptions(config).agents.filter(agent => NO_MODEL_ADAPTERS.has(agent.adapter)).map(agent => agent.id)); }
-  catch { return new Set(); }
+export function noModelAgentsOf(config, agents = null) {
+  try {
+    const list = Array.isArray(agents) ? agents : readRuleOptions(config).agents;
+    return new Set((list || []).filter(agent => NO_MODEL_ADAPTERS.has(agent.adapter)).map(agent => agent.id));
+  } catch { return new Set(); }
 }
 
-// 本地按台账重建当前签名下的结果：不打中台，也不推进扫描调度。
-function rebuildFromLedger({ config, rules, chains, signature }) {
-  const ledger = readLedger(config.root);
-  const result = buildResult({ rules, chains, entries: ledger.rules, projects: ledger.projects, backfillPending: !ledger.complete || !ledger.nodesTracked, nodes: ledger.nodes, noModelAgents: noModelAgentsOf(config) });
-  resultCache.set(config, { signature, result });
+const resolveNoModelAgents = (config, noModelAgents) => {
+  if (noModelAgents instanceof Set) return noModelAgents;
+  if (Array.isArray(noModelAgents)) return new Set(noModelAgents.map(cleaned).filter(Boolean));
+  return noModelAgentsOf(config);
+};
+
+function ledgerStamp(root) {
+  try {
+    const st = statSync(ledgerPath(root), { bigint: true });
+    return `${st.ino}:${st.size}:${st.mtimeNs}`;
+  } catch (error) {
+    return error?.code === 'ENOENT' ? 'missing' : null;
+  }
+}
+
+function projectionSignature({ rules = [], chains = [], noModelAgents = new Set() }) {
+  return JSON.stringify({
+    chains: (chains || []).map(chain => [
+      cleaned(chain?.sourceFile),
+      cleaned(chain?.project),
+      [...chainNodeIds(chain)].sort(),
+    ]),
+    rules: (rules || []).map(rule => [
+      cleaned(rule?.name),
+      cleaned(rule?.cwd),
+      cleaned(rule?.serial),
+      Array.isArray(rule?.when?.types) ? rule.when.types.map(cleaned) : null,
+      Array.isArray(rule?.emits?.types) ? rule.emits.types.map(cleaned) : null,
+    ]),
+    noModelAgents: [...noModelAgents].map(cleaned).filter(Boolean).sort(),
+  });
+}
+
+const snapshotOfLedger = ledger => ({
+  entries: ledger.rules,
+  projects: ledger.projects,
+  backfillPending: !ledger.complete || !ledger.nodesTracked,
+  nodes: ledger.nodes,
+});
+
+function setProjection(bucket, signature, result) {
+  bucket.projections.delete(signature);
+  bucket.projections.set(signature, result);
+  while (bucket.projections.size > PROJECTION_CACHE_MAX) {
+    bucket.projections.delete(bucket.projections.keys().next().value);
+  }
   return result;
 }
 
-export function refreshUsage({ config, rules = [], chains = [], ttlMs = numEnv('CHAIN_USAGE_TTL_MS', REFRESH_TTL_MS, { allowZero: true }), backoffMs = numEnv('CHAIN_USAGE_BACKOFF_MS', FAILURE_BACKOFF_MS, { allowZero: true }) } = {}) {
+function resetProjectionCache(config, ledger, signature, result) {
+  const bucket = {
+    stamp: ledgerStamp(config.root),
+    snapshot: snapshotOfLedger(ledger),
+    projections: new Map(),
+  };
+  setProjection(bucket, signature, result);
+  projectionCache.set(config, bucket);
+  return result;
+}
+
+// 本地按输入签名取缓存投影或按内存/磁盘台账重建：不打中台，也不推进扫描调度。
+function projectFromCacheOrLedger({ config, rules, chains, signature, noModelAgents, forceReload = false }) {
+  const stamp = ledgerStamp(config.root);
+  let bucket = forceReload ? null : projectionCache.get(config);
+  if (!bucket || stamp === null || bucket.stamp !== stamp) {
+    const ledger = readLedger(config.root);
+    bucket = {
+      stamp: ledgerStamp(config.root),
+      snapshot: snapshotOfLedger(ledger),
+      projections: new Map(),
+    };
+    projectionCache.set(config, bucket);
+  }
+  if (bucket.projections.has(signature)) {
+    const hit = bucket.projections.get(signature);
+    bucket.projections.delete(signature);
+    bucket.projections.set(signature, hit);
+    return hit;
+  }
+  const result = buildResult({ rules, chains, ...bucket.snapshot, noModelAgents });
+  return setProjection(bucket, signature, result);
+}
+
+export function refreshUsage({ config, rules = [], chains = [], noModelAgents = null, ttlMs = numEnv('CHAIN_USAGE_TTL_MS', REFRESH_TTL_MS, { allowZero: true }), backoffMs = numEnv('CHAIN_USAGE_BACKOFF_MS', FAILURE_BACKOFF_MS, { allowZero: true }) } = {}) {
   if (!config?.root) return Promise.resolve(null);
-  const signature = [
-    ...(chains || []).map(chain => chain?.sourceFile),
-    ...(rules || []).map(rule => `${rule?.name}@${rule?.cwd}`),
-  ].join(',');
+  const resolvedNoModelAgents = resolveNoModelAgents(config, noModelAgents);
+  const signature = projectionSignature({ rules, chains, noModelAgents: resolvedNoModelAgents });
   const shared = inFlight.get(config);
   if (shared) {
     if (shared.signature === signature) return shared.promise;
-    // 共享在途扫描的结果按发起方签名构建：本次签名不同就本地重建，
+    // 共享在途扫描的结果按发起方签名构建：本次签名不同就按新快照本地投影并缓存，
     // 不能被 project-usage 的空链结果吃掉，也不能反向覆盖调度。
-    return shared.promise.then(result => (result === null ? null : rebuildFromLedger({ config, rules, chains, signature })));
+    return shared.promise.then(result => (result === null ? null : projectFromCacheOrLedger({ config, rules, chains, signature, noModelAgents: resolvedNoModelAgents })));
   }
   if (Date.now() < (nextScanAt.get(config) || 0)) {
-    const cached = resultCache.get(config);
-    return Promise.resolve(cached && cached.signature === signature ? cached.result : rebuildFromLedger({ config, rules, chains, signature }));
+    return Promise.resolve(projectFromCacheOrLedger({ config, rules, chains, signature, noModelAgents: resolvedNoModelAgents }));
   }
   const entry = {};
-  const promise = scanOnce({ config, rules, chains, signature, ttlMs }).catch(error => {
+  const promise = scanOnce({ config, rules, chains, signature, noModelAgents: resolvedNoModelAgents, ttlMs }).catch(error => {
     // 中台/落盘故障在本模块内折叠：路由照常 200 并回退今日窗口，不把面板打成 502。
     console.error(`[chain-usage] 台账刷新失败，${Math.round(backoffMs / 1000)}s 内不再扫描中台：${error.message}`);
     nextScanAt.set(config, Date.now() + backoffMs);
-    return rebuildFromLedger({ config, rules, chains, signature });
+    projectionCache.delete(config);
+    return projectFromCacheOrLedger({ config, rules, chains, signature, noModelAgents: resolvedNoModelAgents, forceReload: true });
   }).finally(() => { if (inFlight.get(config) === entry) inFlight.delete(config); });
   entry.promise = promise;
   entry.signature = signature;
@@ -317,10 +391,10 @@ export function refreshUsage({ config, rules = [], chains = [], ttlMs = numEnv('
   return promise;
 }
 
-async function scanOnce({ config, rules, chains, signature, ttlMs }) {
+async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs }) {
   const ledger = readLedger(config.root);
   const index = attemptIndex(config.root);
-  const noModelAgents = noModelAgentsOf(config);
+  const effectiveNoModelAgents = noModelAgents instanceof Set ? noModelAgents : noModelAgentsOf(config);
   const now = Date.now();
   let pruned = false;
   const unsettledMax = numEnv('CHAIN_USAGE_UNSETTLED_MAX', UNSETTLED_MAX);
@@ -466,7 +540,7 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
       const name = cleaned(run.rule);
       if (!known.has(name)) continue;
       const usage = run.usage && typeof run.usage === 'object' ? run.usage : null;
-      const [projected] = attachOfficialCostToRuns({ root: config.root, runs: [run], noModelAgents, index });
+      const [projected] = attachOfficialCostToRuns({ root: config.root, runs: [run], noModelAgents: effectiveNoModelAgents, index });
       const projectedUsage = projected?.usage && typeof projected.usage === 'object' && !Array.isArray(projected.usage) ? projected.usage : usage;
       noteNode(name, id, run, projectedUsage);
       const view = viewFor(name);
@@ -608,7 +682,7 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
   // 稳态（已到底 + 前沿正常停止）保持到底；只有真的到底或本来就是到底态才不降级。
   ledger.complete = reachedBottom || (alreadyComplete && frontierStopped);
   ledger.backfillCursor = ledger.complete ? null : resumeCursor;
-  const result = buildResult({ rules, chains, entries, projects: ledger.projects, backfillPending: !ledger.complete || !ledger.nodesTracked, nodes: ledger.nodes, noModelAgents: noModelAgentsOf(config) });
+  const result = buildResult({ rules, chains, entries, projects: ledger.projects, backfillPending: !ledger.complete || !ledger.nodesTracked, nodes: ledger.nodes, noModelAgents: effectiveNoModelAgents });
   if (dirty || stateChanged) try {
     await withStateLockAsync(config, async () => { persistLedger(config.root, ledger); });
   } catch (error) {
@@ -617,6 +691,5 @@ async function scanOnce({ config, rules, chains, signature, ttlMs }) {
   }
   const settled = ledger.complete && (ledger.nodesTracked || !known.size);   // 节点补翻没完也按回填节奏续翻
   nextScanAt.set(config, Date.now() + (settled ? ttlMs : Math.min(ttlMs, BACKFILL_STEP_MS)));
-  resultCache.set(config, { signature, result });
-  return result;
+  return resetProjectionCache(config, ledger, signature, result);
 }
