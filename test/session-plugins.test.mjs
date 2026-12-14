@@ -702,7 +702,9 @@ process.stdin.on('data', chunk => {
     root,
     home: fakeHome,
     codexHome: codexDir,
-    timeoutMs: 300,
+    // 同一服务里也有真实启动 node 子进程的插件（env-map 握手 + 并发调用）；300ms 在全量并发负载下会误超时。
+    // hang-plugin 永不响应，2s 仍能验证 504 PLUGIN_TIMEOUT。
+    timeoutMs: 2000,
     secretValues: ['custom-owner-key-xyz-888'],
     env: {
       PATH: process.env.PATH,

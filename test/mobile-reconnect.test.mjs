@@ -12,7 +12,7 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 import {
   ShellState, MobileShellError, createReconnectController, reconnectStatusText, attachReconnectLifecycle,
-  createMobileClient, createTokenStore, reloadAfterReconnect,
+  createMobileClient, createTokenStore, reloadAfterReconnect, REQUEST_TIMEOUT_MS,
 } from '../mobile/app/www/shell.mjs';
 
 function fakeClock() {
@@ -103,6 +103,83 @@ test('立即重试 + 恢复回原页：重连页点「立即重试」成功后�
   assert.deepEqual(clock.pending(), [], '成功后取消待定的退避重试');
 });
 
+test('不可达后控制器已停止，立即重试仍探测并恢复原页', async () => {
+  const { state, calls, controller } = setup({ results: [netError(), 'ok'], unreachableAfter: 1 });
+  await controller.attempt();
+  assert.equal(state.unreachable, true);
+  controller.stop();
+  assert.equal(await controller.manualRetry(), true);
+  assert.equal(calls.probe, 2);
+  assert.equal(calls.resume, 1);
+});
+
+test('不可达且旧探测挂起，立即重试发出新请求，晚到的 401 不撤销已恢复的会话', async () => {
+  const state = unlocked();
+  const clock = fakeClock();
+  let finishOld;
+  let requests = 0;
+  let resumes = 0;
+  const tokenStore = createTokenStore();
+  await tokenStore.set('tok');
+  const client = createMobileClient({
+    base: 'https://console.example.com', state, tokenStore,
+    fetchImpl: async () => {
+      requests += 1;
+      if (requests === 1) return new Promise(resolve => { finishOld = resolve; });
+      return Response.json({ device: { name: '当前设备' } });
+    },
+  });
+  state.connectFailure('连接失败');
+  state.unreachable = true;
+  const controller = createReconnectController({
+    state, probe: signal => client.session({ signal }), resumePage: () => { resumes += 1; },
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer, heartbeatMs: 0,
+  });
+  const pending = controller.attempt();
+  await new Promise(resolve => setImmediate(resolve));
+  const retry = controller.manualRetry();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 2);
+  assert.equal(await retry, true);
+  assert.equal(await pending, false);
+  finishOld(Response.json({ error: '旧请求未授权' }, { status: 401 }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await tokenStore.get(), 'tok');
+  assert.equal(state.connection, 'online');
+  assert.equal(resumes, 1);
+});
+
+test('不可达后立即重试失败：永久配置错误不排退避，保留出口与错误原因', async () => {
+  const error = new MobileShellError('INVALID_BASE', '控制台地址格式错误');
+  const { state, clock, calls, controller } = setup({ results: [netError(), error, 'ok'], unreachableAfter: 1 });
+  await controller.attempt();
+  assert.equal(await controller.manualRetry(), false);
+  assert.equal(state.unreachable, true);
+  assert.equal(controller.view().manualError?.message, error.message);
+  assert.deepEqual(clock.pending(), []);
+  assert.equal(await controller.manualRetry(), true);
+  assert.equal(calls.resume, 1);
+  assert.equal(controller.view().manualError, null);
+});
+
+test('手动探测本身挂起时，重试按钮有超时结果，随后继续既有退避', async () => {
+  const state = unlocked();
+  state.unreachable = true;
+  const clock = fakeClock();
+  const controller = createReconnectController({
+    state, probe: () => new Promise(() => {}),
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer, heartbeatMs: 0,
+  });
+  const retry = controller.manualRetry();
+  assert.equal(controller.view().manualRetrying, true);
+  assert.deepEqual(clock.pending(), [REQUEST_TIMEOUT_MS]);
+  await clock.fire();
+  assert.equal(await retry, false);
+  assert.equal(controller.view().manualRetrying, false);
+  assert.match(controller.view().manualError.message, /超时/);
+  assert.deepEqual(clock.pending(), [1000]);
+});
+
 test('切回前台立即探测：不等退避计时，取消已排的重试', async () => {
   const { clock, calls, controller } = setup({ results: [netError(), 'ok'] });
   await controller.attempt();
@@ -166,7 +243,7 @@ test('stop 后不再探测也不排重试（锁定/退出时）', async () => {
 
 test('同一时刻只跑一个探测：并发触发复用同一个 Promise', async () => {
   const { calls, controller } = setup();
-  await Promise.all([controller.attempt(), controller.onForeground(), controller.manualRetry()]);
+  await Promise.all([controller.attempt(), controller.onForeground(), controller.onOnline()]);
   assert.equal(calls.probe, 1);
 });
 
@@ -288,6 +365,78 @@ const browserSkip = (() => {
   } catch { return '无法探测 Playwright Chromium，跳过浏览器回归'; }
 })();
 
+test('浏览器：连不上页和顶部指示器均可打开控制台列表，切换失败或返回后仍可重试', { skip: browserSkip }, async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mobile-reconnect-switch-'));
+  const hub = await fakeHub((req, res) => json(res, { runs: [], cards: [], lines: [], spending: {} }));
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'fake', host: '127.0.0.1', root });
+  const origin = await listen(server);
+  const backup = 'https://backup.example.test';
+  let browser;
+  t.after(async () => { if (browser) await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 402, height: 874 }, bypassCSP: true });
+  let failedProbes = 0;
+  await context.route(`${origin}/api/mobile/session`, route => {
+    failedProbes += 1;
+    return route.abort('connectionrefused');
+  });
+  let backupProbes = 0;
+  await context.route(`${backup}/api/mobile/**`, async route => {
+    const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET, OPTIONS' };
+    if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+    if (new URL(route.request().url()).pathname === '/api/mobile/session') backupProbes += 1;
+    return route.fulfill({ headers, json: { device: { name: '测试设备' }, consoleName: '家里' } });
+  });
+  await context.addInitScript(({ origin, backup }) => {
+    const key = value => `test-console:${value}`;
+    const seeds = {
+      consoles: JSON.stringify([{ origin, name: '公司' }, { origin: backup, name: '家里' }]),
+      'current-console': origin,
+      [`${new URL(origin).host}:device-token`]: 'primary-test-token',
+      [`${new URL(backup).host}:device-token`]: 'backup-test-token',
+    };
+    window.AutoloopConsoleStorage = {
+      async nativeGet({ key: name }) { return { value: sessionStorage.getItem(key(name)) ?? seeds[name] ?? null }; },
+      async nativeSet({ key: name, value }) {
+        if (name === 'current-console' && window.rejectConsoleSelection) return { error: 'test-storage-unavailable' };
+        if (name === 'consoles') return new Promise(() => {});
+        sessionStorage.setItem(key(name), value);
+        return { ok: true };
+      },
+      async nativeSessionGet() { return { unlocked: true }; },
+    };
+  }, { origin, backup });
+  const page = await context.newPage();
+  await page.clock.install();
+  await page.goto(`${origin}/mobile/`);
+  await page.locator(`#console-picker [data-console-origin="${origin}"] button`).click();
+  for (const [index, ms] of [1000, 2000, 4000, 8000].entries()) {
+    await page.waitForFunction(attempt => document.getElementById('reconnect-banner')?.textContent?.includes(`第 ${attempt} 次，退避`), index + 1);
+    await page.clock.runFor(ms);
+  }
+  assert.ok(failedProbes >= 4);
+  await page.locator('#reconnect-switch').click({ timeout: 5000 });
+  const backupButton = page.locator(`#reconnect-console-list [data-console-origin="${backup}"] button`);
+  await backupButton.waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: '返回连不上页' }).click();
+  await page.locator('#reconnect-now').waitFor({ state: 'visible' });
+  await page.locator('#console-indicator').click();
+  await backupButton.waitFor({ state: 'visible' });
+  await page.evaluate(() => window.dispatchEvent(new Event('autoloop:back')));
+  await page.locator('#reconnect-now').waitFor({ state: 'visible' });
+  await page.locator('#reconnect-switch').click();
+  await page.evaluate(() => { window.rejectConsoleSelection = true; });
+  await backupButton.click();
+  await page.waitForFunction(() => /安全存储/.test(document.getElementById('reconnect-switch-error')?.textContent || ''));
+  assert.match(await page.locator('#console-indicator').innerText(), /公司/);
+  assert.equal(await page.evaluate(() => window.AutoloopHooks.consoles.current()), origin);
+  await page.evaluate(() => { window.rejectConsoleSelection = false; });
+  await backupButton.click();
+  await page.waitForFunction(() => document.getElementById('console-indicator')?.textContent?.includes('家里')
+    && document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'), {}, { timeout: 5000 });
+  assert.ok(backupProbes > 0, '整页重建后请求了第二台控制台');
+});
+
 test('浏览器：中台不可达自动退避重连，持续连不上进重连页，恢复后回原页面且输入保留', { skip: browserSkip }, async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-reconnect-'));
   const hub = await fakeHub((req, res) => {
@@ -305,7 +454,11 @@ test('浏览器：中台不可达自动退避重连，持续连不上进重连�
   browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
   let down = false; // 模拟杀掉中台进程：所有控制台 API 连不上
-  await context.route('**/api/mobile/**', route => (down ? route.abort('connectionrefused') : route.continue()));
+  let holdRetry = null;
+  await context.route('**/api/mobile/**', async route => {
+    if (holdRetry && new URL(route.request().url()).pathname === '/api/mobile/session') await holdRetry;
+    return down ? route.abort('connectionrefused') : route.continue();
+  });
   await context.addInitScript(() => {
     let stored = null;
     window.AutoloopSecureStorage = { async get() { return stored; }, async set(v) { stored = v; }, async remove() { stored = null; } };
@@ -354,8 +507,18 @@ test('浏览器：中台不可达自动退避重连，持续连不上进重连�
   assert.equal(await page.evaluate(() => document.querySelector('.content').hidden), true);
   assert.equal(await page.evaluate(() => document.getElementById('app-main').hidden), false, '不回锁屏、不要求重新绑定');
 
-  // 立即重试仍失败：留在重连页。
+  // 立即重试进行中防止重复点击，失败时留在重连页并显示本地时间与原因。
+  const held = Promise.withResolvers();
+  holdRetry = held.promise;
   await page.locator('#reconnect-now').click();
+  const retryStatus = await page.evaluate(() => {
+    const button = document.getElementById('reconnect-now');
+    return { text: button.textContent, disabled: button.disabled };
+  });
+  holdRetry = null;
+  held.resolve();
+  assert.deepEqual(retryStatus, { text: '正在重试…', disabled: true });
+  await page.waitForFunction(() => /\d{2}:\d{2}:\d{2} 重试失败：无法连接控制台/.test(document.getElementById('reconnect-feedback')?.textContent || ''));
   await page.waitForFunction(() => !document.getElementById('reconnect-panel').hidden && /第 6 次/.test(document.getElementById('reconnect-banner').textContent));
 
   // 中台恢复：到点自动重连成功，回到原来的会话页，输入保留。

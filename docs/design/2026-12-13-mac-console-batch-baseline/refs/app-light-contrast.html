@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>App 浅色主题设计挑战与通知控件配色（#981）设计参考</title>
+<style>:root{--ink:#0f3d2e;--line:#d7e5de;--bg:#f4f8f6;--card:#fff}body{font:14px -apple-system,sans-serif;margin:24px;background:var(--bg);color:var(--ink);max-width:402px}.btn{border-radius:10px;padding:8px 12px;border:1px solid var(--line);display:inline-block;margin:4px 0}.run{background:#eef2f0;color:#5f6d67}.go{background:#12805c;color:#fff;border-color:#0e6a4c}.reason{color:#5f6d67;font-size:12px}.step{padding:6px 8px;border-radius:8px;font-size:12px;margin:6px 0;border:1px solid}.done{background:#e3f4ec;color:#0f3d2e;border-color:#b9e0cc}.now{background:#fff4dc;color:#5a3d06;border-color:#f0d9a6}.pending{background:#f1f4f3;color:#46524d;border-color:#dfe6e2}.failed{background:#fdecea;color:#8a1f17;border-color:#f3c4bf}.sw{width:46px;height:28px;border-radius:14px;border:1px solid var(--line);background:#e6ece9;display:inline-block}.sw.on{background:#137c64}.banner{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;color:var(--ink)}</style></head>
+<body>
+<h1>App 浅色主题配色（替换深色硬编码）</h1>
+<h2>challenge-running</h2>
+<span class="btn run">设计挑战运行中（第 1/2 轮）…</span> <span class="btn go">确认计划 · 放行落盘</span>
+<p class="reason">设计挑战运行中（第 1/2 轮），正在只读核验方案，绝不改动…</p>
+<div class="step now">● 第 1 棒 · 破框质疑 · 质疑需求边界与交互漏项中…</div>
+<div class="step pending">○ 第 2 棒 · 异构挑刺 · 等待上棒完成</div>
+<div class="step pending">○ 第 3 棒 · 拆解复核 · 等待上棒完成</div>
+<h2>challenge-done-failed</h2>
+<div class="step done">✓ 第 1 棒 · 破框质疑</div><div class="step failed">✗ 第 2 棒 · 异构挑刺 · 失败原因</div>
+<h2>notify-controls</h2>
+<span class="sw"></span> <span class="sw on"></span>
+<div class="banner">设计确认横幅：浅底深字，输入框与按钮同为卡片底 + 浅边框。</div>
+<p>规则：去除深色主题硬编码色，改用 styles.css 浅色变量或上表浅色值；正文对比度 ≥ 4.5:1；不改布局与文案。决策出处：主人 2026-12-13 第 23 轮（附截图）。</p>
+</body></html>

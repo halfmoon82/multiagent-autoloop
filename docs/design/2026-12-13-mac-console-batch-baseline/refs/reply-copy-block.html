@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>会话回复文本块一键复制框（#842）设计参考</title>
+<style>body{font:14px -apple-system,sans-serif;margin:24px;color:#222;max-width:720px}.bubble{background:#f4f5f7;border-radius:10px;padding:12px 14px;margin:12px 0}.copy-block{position:relative;background:#fff;border:1px solid #d0d4da;border-radius:8px;margin:8px 0}.copy-block pre{margin:0;padding:10px 12px;white-space:pre;overflow-x:auto;font:12px ui-monospace,Menlo,monospace}.copy-block .bar{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #e3e6ea;padding:4px 8px;font-size:12px;color:#666}.copy-block button{border:1px solid #ccc;border-radius:5px;background:#fff;padding:2px 10px}.ok{color:#0a7d32}.err{color:#b00020}</style></head>
+<body>
+<h1>Agent 回复里的独立文本块：一键复制框（网页、App、Mac 客户端一致）</h1>
+<h2>default</h2>
+<div class="bubble">说明文字照常显示。下面是要你复制的口令：
+<div class="copy-block"><div class="bar"><span>text</span><button>复制</button></div><pre>请作为调度会话接手：
+  planId 2026-12-13-example
+  授权：worktree、run-tests、create-pr</pre></div>
+后面的说明也照常显示，不进剪贴板。</div>
+<h2>copied</h2>
+<div class="copy-block"><div class="bar"><span>text</span><button class="ok">已复制</button></div><pre>（同上，按钮短暂显示「已复制」后恢复）</pre></div>
+<h2>copy-failed</h2>
+<div class="copy-block"><div class="bar"><span>text</span><button class="err">复制失败</button></div><pre>（剪贴板不可用且降级也失败时如实提示，不误报成功）</pre></div>
+<h2>plain-quote</h2>
+<div class="bubble">普通正文、引用和行内代码不出现复制框；「短口令」继续沿用原引号复制按钮。</div>
+<p>规则：仅 Agent 回复中三个反引号围起来的独立文本块（任意语言标注）显示复制框；复制内容 = 块内原文（保留换行与缩进），不含围栏和语言标注；用户自己的消息不生成；纯文本安全渲染；复制内容不会被自动执行。决策出处：主人 2026-12-13 会话第 18、19 轮（并入合批 DAG）。</p>
+</body></html>

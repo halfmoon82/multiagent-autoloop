@@ -103,7 +103,12 @@ export function createConsoleNotifier({ config, server, ...options } = {}) {
     || (config?.root ? createNodeEventSource({ directory: path.join(config.root, 'dag-runs') }) : undefined);
   // 内存告警（PRD 8.2）：读 mem-monitor 状态文件，配置缺省关闭（关闭时不产生任何通知）。
   const fetchAlerts = options.fetchAlerts || (config?.root ? createMemAlertSource({ root: config.root }) : undefined);
-  const notifier = new CardNotifier({ config, ...options, notify, fetchSessions, fetchNodeEvents, fetchAlerts, fetchSourceAudits });
+  // 自动退回与控制台共用同一 cardRouting / cardDelegateStore（原始 config 不含 server 装配出的持久化台账）。
+  const effectiveConfig = config && !config.cardDelegateStore && server?.cardDelegateStore
+    ? { ...config, cardDelegateStore: server.cardDelegateStore }
+    : config;
+  const routing = options.routing !== undefined ? options.routing : server?.cardRouting;
+  const notifier = new CardNotifier({ config: effectiveConfig, ...options, routing, notify, fetchSessions, fetchNodeEvents, fetchAlerts, fetchSourceAudits });
   server?.attachNotifier?.(notifier);
   return notifier;
 }
@@ -126,7 +131,7 @@ export class CardNotifier {
     this.routing = routing === undefined ? getCardRouting(config) : routing;
     this.intervalMs = intervalMs;
     this.notify = notify;
-    this.fetchState = fetchState || (() => hubRequest(config, '/v1/state', { timeout: 5000 }));
+    this.fetchState = fetchState || (() => hubRequest(config, '/v1/state'));
     this.fetchNodeEvents = fetchNodeEvents || null;
     this.fetchSourceAudits = typeof fetchSourceAudits === 'function'
       ? fetchSourceAudits
@@ -174,12 +179,13 @@ export class CardNotifier {
   start() {
     if (this.handle) return;
     this.#writeLog({ type: 'start', intervalMs: this.intervalMs });
-    this.poll();
-    this.handle = this.setTimer(() => { this.poll(); }, this.intervalMs);
+    if (!this.#pollPromise) this.poll();
+    this.handle = this.setTimer(() => { if (!this.#pollPromise) this.poll(); }, this.intervalMs);
     this.handle?.unref?.(); // 通知轮询不得阻止进程退出
   }
 
   stop() {
+    this.#pollQueued = false;
     if (!this.handle) return;
     this.clearTimer(this.handle);
     this.handle = null;
@@ -292,7 +298,7 @@ export class CardNotifier {
     }
   }
 
-  async poll() {
+  poll() {
     if (this.#pollPromise) {
       this.#pollQueued = true;
       return this.#pollPromise;
@@ -304,6 +310,7 @@ export class CardNotifier {
       } while (this.#pollQueued);
     })().finally(() => {
       this.#pollPromise = null;
+      this.#pollQueued = false;
     });
     return this.#pollPromise;
   }

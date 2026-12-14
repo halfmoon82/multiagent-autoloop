@@ -31,9 +31,13 @@
 
 /* 断联重连（reconnect）：重连中状态条 + 持续连不上时的重连页；页面本体只隐藏不销毁，恢复即回原页。 */
 .reconnect-banner { margin: 0 0.8rem 0.5rem; font-size: 0.82rem; color: var(--muted, #6b7280); }
-.reconnect-panel { margin: 0.6rem 0.8rem; }
+.reconnect-panel { margin: 0.6rem 0.8rem; min-height: 0; overflow-y: auto; }
 .reconnect-panel .reconnect-error {
   margin: 0 0 0.8rem; padding: 0.7rem 0.8rem; background: #fef2f2; border: 1px solid #fecaca;
   color: #b91c1c; border-radius: 0.6rem; font-size: 0.88rem;
 }
+.reconnect-panel h2 { margin: 0 0 0.6rem; font-size: 1rem; }
+.reconnect-actions { display: flex; gap: 0.6rem; }
+.reconnect-actions > button { flex: 1; }
+.reconnect-actions + .reconnect-error { margin: 0.6rem 0 0; overflow-wrap: anywhere; }
 .reconnect-panel button { width: 100%; min-height: 48px; }

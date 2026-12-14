@@ -1,0 +1,95 @@
+{
+  "plan_id": "2026-12-13-dag-wake-and-fanout",
+  "title": "DAG 巡检唤醒进主调度会话 + DAG 页只拉在途详情（Mac 客户端可读）（Epic #1004）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-13",
+  "decisionRef": "card:423 主人 2026-12-13T12:41:59Z「合批跑完后和巡检修复一起做」（调度会话 64c60e35-9068-4585-a89d-79eff2b67493 第 29–31 轮）",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "epic_issue": 1004,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1004",
+  "design": {
+    "manifestPath": "docs/design/2026-12-13-dag-wake-fanout-baseline/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-13-dag-wake-fanout-baseline/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "dag-wake-routing",
+      "title": "DAG 巡检唤醒优先投递创建 DAG 的调度会话，同因重复显式标注（#995）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#995：src/dag-stall.mjs 发出的 stall/progress 唤醒 subject 为 scheduling:dag-stall:<runId> / scheduling:dag:<runId>（约 310、358 行），Hub「调度会话执行」每次起全新一次性会话；2026-12-13 合批 DAG 13 次唤醒落在 9 个不同会话，根因（派发规则写死旧计划）3.5 小时无人汇总，结果也不进主人所在会话。src/dag-runtime.mjs:675 已有按 rootRun.publish.authorizationBasis.sessionId 解析会话的口径可复用。",
+        "output": "1) 唤醒在 authorizationBasis.sessionId 对应调度会话存活（未关闭/可续接）时，subject 用 scheduling:<sessionId> 投递到该会话，detail 内带 runId/节点/原因；不存活才退回原 run 级 subject，并在 detail 附同 run 近 N 次唤醒的原因摘要（去敏）。2) 同一节点同一失败签名（verify 失败用例集合、worker 回执失败原因归一）连续≥2 次时，唤醒文案显式标注「重复原因（第 N 次）：…，先定位根因，勿原样重派」。3) 保持按事件 ID 去重与冷却，不新增模型调用。",
+        "error_behavior": "会话存活判定失败按不存活退回原路径，不丢唤醒；不改 Hub 内核与规则表；凭据去敏沿用现有口径；不发布、不重启。",
+        "acceptance_example": "npm test 全绿；test/dag-stall.test.mjs 新增：authorizationBasis 会话存活→subject=scheduling:<sessionId>；不存活→原 subject 且附前情摘要；同签名第 2 次起出现重复标注、不同签名不标注；去重与冷却不回归。",
+        "files": [
+          "src/dag-stall.mjs",
+          "src/dag-runtime.mjs",
+          "test/dag-stall.test.mjs",
+          "test/dag-runtime.test.mjs",
+          "docs/scheduling-contract.md"
+        ]
+      },
+      "issue": 995,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/995"
+    },
+    {
+      "id": "dag-page-active-detail",
+      "title": "DAG 页只拉在途 run 详情、终态用列表按需拉，纯工程闸门显示「调度处理中」（#1003，网页 + Mac + App 文案）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#1003：public/dag-app.mjs refreshDag() 对 /api/dag-runs 全部 runs（32 个，31 个终态）Promise.all 拉详情，单次约 13MB；Mac 客户端经 desktop/src/device-view.mjs 远程中继易超时，在途 run 详情失败即消失。App 只读列表正常。gated 文案「等待人工决策」见 public/dag-model.mjs:12/118、mobile/src/core/contract.mjs:26、mobile/src/features/dag-ring/progress.mjs，纯工程闸门（verify-failed、重试用尽、派发错配等）也显示为等待人工决策，主人找不到卡片。设计参考 docs/design/2026-12-13-dag-wake-fanout-baseline/refs/dag-page-load.html。",
+        "output": "refreshDag 只对非终态 run 拉详情（如 fetchActiveDetails/activeRunIds），终态 run 用列表字段渲染已归档；点开归档 run 时按需拉单个详情（loadRunDetail/detailOnDemand），失败就地提示并保留上次成功数据；单个在途详情失败时保留上次成功数据而非整页清空。gated 节点按 gateReason 区分：工程类显示「调度处理中：<原因>」，仅明确需要主人决策的类型保留「等待人工决策」；网页与 App 文案口径一致。",
+        "error_behavior": "外观与布局不变；不改服务端接口；不改 desktop 映射（如必须则仅最小补充只读路由并在 PR 说明）；不发布、不重启、不出 APK/DMG。",
+        "acceptance_example": "npm test 与 npm run test:browser 全绿；新增回归：列表含 30 个终态 + 1 个在途时单次刷新只发 1 个详情请求；点开归档 run 才发其详情请求；在途详情请求失败时保留上次数据；gated verify-failed 显示「调度处理中」、需决策类型仍显示等待人工决策（网页 dag-model 与 App contract/progress 一致）。设计 verifier 三个标记命中。PR 描述写明 Mac 客户端真机读取需主人确认。",
+        "design": {
+          "surfaceIds": [
+            "dag-page-load"
+          ]
+        },
+        "files": [
+          "public/dag-app.mjs",
+          "public/dag-model.mjs",
+          "test/dag-model.test.mjs",
+          "test/browser-dag.spec.mjs",
+          "mobile/src/core/contract.mjs",
+          "mobile/src/features/dag-ring/progress.mjs",
+          "test/mobile-dag-ring.test.mjs"
+        ]
+      },
+      "issue": 1003,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1003"
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：DAG 巡检唤醒与 DAG 页在途详情（#1005）",
+      "depends_on": [
+        "dag-wake-routing",
+        "dag-page-active-detail"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "两个业务节点已合入 PR 与独立审阅结论、设计基线 dag-page-load。",
+        "output": "只读核对：唤醒投递口径与重复标注；网页/Mac 客户端 DAG 页单次刷新只拉在途详情、在途 run 必显示；工程闸门文案网页与 App 一致；运行 npm test、npm run test:browser、npm --prefix desktop test，结论写入 PR/Issue 评论。",
+        "error_behavior": "发现 P0–P2 阻断收口并退回对应节点；真机项如实标为待主人验收；不改文件、不部署。",
+        "acceptance_example": "三套测试全绿；设计面核验通过；独立审阅 P0–P2 清零。",
+        "files": []
+      },
+      "issue": 1005,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1005"
+    }
+  ]
+}

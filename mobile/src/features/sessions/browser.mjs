@@ -8,6 +8,7 @@ import { mobileSessionSummaries, mobileArchiveSummaries, mobileArchiveTranscript
 // 绝不直连网页桌面接口——隧道只转发 /api/mobile/*，直连会被 ingress 404。
 export const SESSION_READ_PATHS = Object.freeze(['/api/mobile/api/sessions', '/api/mobile/api/session-archives']);
 export const SESSION_CONTEXT_KEY = 'nomoto-sessions-context';
+const ARCHIVE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 // ---- 统一「卡已答」状态源（card-two-places，2026-11-26 晨）----
 // fix4 的 markCardAnswered 只改会话页的 state.cards，待办页另持 answeredIds，两处各自为政，
@@ -78,15 +79,15 @@ export function createSessionsReader({ origin = '', fetchImpl, getToken, isActiv
   const stillActive = () => typeof isActive !== 'function' || isActive();
   // 每个接口最近一次往返耗时（毫秒）：定位「服务端 vs 隧道 vs 轮询间隔」延迟来源用，不进入界面数据。
   let lastTimings = [];
-  const read = async path => {
+  const read = async (path, extraHeaders = null) => {
     const startedAt = now();
-    try { return await readOnce(path); }
+    try { return await readOnce(path, extraHeaders); }
     finally { lastTimings = [...lastTimings.filter(item => item.path !== path), { path, ms: Math.round(now() - startedAt) }]; }
   };
-  const readOnce = async path => {
+  const readOnce = async (path, extraHeaders = null) => {
     if (!stillActive()) throw new Error('连接已失效，跳过读取');
     const url = resolveUrl(origin, path);
-    const headers = { accept: 'application/json' };
+    const headers = { accept: 'application/json', ...(extraHeaders || {}) };
     if (typeof getToken === 'function') {
       const token = await getToken();
       if (token) headers['x-device-token'] = token;
@@ -108,7 +109,7 @@ export function createSessionsReader({ origin = '', fetchImpl, getToken, isActiv
   };
   const readArchives = async () => {
     try {
-      const payload = await read(SESSION_READ_PATHS[1]);
+      const payload = await read(SESSION_READ_PATHS[1], { 'x-archive-summary': '1' });
       return { archived: Array.isArray(payload?.sessions) ? payload.sessions : (Array.isArray(payload) ? payload : []) };
     } catch (error) { return { archived: null, archivesError: String(error?.message || error || '读取失败') }; }
   };
@@ -132,9 +133,20 @@ export function createSessionsReader({ origin = '', fetchImpl, getToken, isActiv
     const summaries = mobileSessionSummaries(active)
       .map(item => ({ ...item, planApproved: approved.has(item.id), ...runState(item.id) }))
       .sort((a, b) => recency(b) - recency(a));
+    // 列表拆分后不再回传完整 messages，按 id 从精简摘要补回真实 transcriptCount。
+    const archiveById = new Map((archived || []).filter(item => item?.id).map(item => [item.id, item]));
+    const projectedArchives = archived === null
+      ? null
+      : (summarizedArchives ?? mobileArchiveSummaries(archived).map(item => {
+          const raw = archiveById.get(item.id);
+          const transcriptCount = Array.isArray(raw?.messages)
+            ? raw.messages.length
+            : (Number.isInteger(raw?.transcriptCount) && raw.transcriptCount >= 0 ? raw.transcriptCount : item.transcriptCount);
+          return transcriptCount === item.transcriptCount ? item : { ...item, transcriptCount };
+        }));
     const snapshot = {
       sessions: active === null ? null : summaries,
-      archives: archived === null ? null : (summarizedArchives ?? mobileArchiveSummaries(archived)),
+      archives: projectedArchives,
       currentId: summaries[0]?.id || null,
       ...(sessionsError ? { sessionsError } : {}),
       ...(archivesError ? { archivesError } : {}),
@@ -159,6 +171,44 @@ export function createSessionsReader({ origin = '', fetchImpl, getToken, isActiv
     },
     archiveDetail(record) {
       return buildArchiveDetail(mobileArchiveTranscript(record));
+    },
+    async readArchive(id) {
+      const value = String(id ?? '').trim();
+      if (!ARCHIVE_ID_PATTERN.test(value)) {
+        return { session: null, notFound: true, error: '会话存档不存在或数据缺失' };
+      }
+      if (!stillActive()) {
+        return { session: null, notFound: false, error: '连接已失效，跳过读取' };
+      }
+      let url;
+      try { url = resolveUrl(origin, `${SESSION_READ_PATHS[1]}/${encodeURIComponent(value)}`); }
+      catch (error) { return { session: null, notFound: false, error: String(error?.message || error || '读取失败') }; }
+      const headers = { accept: 'application/json' };
+      if (typeof getToken === 'function') {
+        const token = await getToken();
+        if (token) headers['x-device-token'] = token;
+      }
+      let response;
+      try { response = await doFetch(url, { method: 'GET', headers }); }
+      catch { return { session: null, notFound: false, error: '无法连接控制台，请检查网络或地址' }; }
+      let payload = {};
+      try { payload = await response.json(); }
+      catch {
+        if (response.ok) return { session: null, notFound: false, error: '控制台返回的数据无法解析' };
+      }
+      if (!response.ok) {
+        const msg = typeof payload?.error === 'string' && payload.error.trim()
+          ? payload.error.trim()
+          : `读取失败（${response.status}），请重试`;
+        return { session: null, notFound: response.status === 404, error: msg };
+      }
+      const session = payload && typeof payload.session === 'object' && payload.session
+        ? payload.session
+        : (payload && typeof payload === 'object' && payload.id ? payload : null);
+      if (!session || session.id !== value) {
+        return { session: null, notFound: true, error: '会话存档不存在或数据缺失' };
+      }
+      return { session, notFound: false, error: null };
     },
   };
 }

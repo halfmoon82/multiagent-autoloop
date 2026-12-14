@@ -174,6 +174,147 @@ const OUTCOME_ALIASES = new Map(Object.entries({
 const canonicalOutcome = value => String(value ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-');
 const RECEIPT_STRING_FIELDS = ['advanceId', 'runId', 'nodeId', 'role'];
 
+export const RECEIPT_DIAG_CATEGORIES = Object.freeze([
+  'no-receipt',
+  'malformed-receipt',
+  'advance-id-mismatch',
+  'id-mismatch',
+  'attempt-mismatch',
+  'terminal-run',
+  'unknown',
+]);
+
+export function redactDiagText(value, maxChars = 200) {
+  try {
+    if (typeof value !== 'string' || !value) return '';
+    const cap = Number.isInteger(maxChars) && maxChars > 0 ? maxChars : 200;
+    const window = value.slice(0, Math.max(4096, cap * 16));
+    return window
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']*/gi, '[URL redacted]')
+      .replace(/\b(?:gh[pousr]_|github_pat_|glpat-|npm_|xox[baprs]-|sk-)[A-Za-z0-9_-]+|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, '***')
+      .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
+      .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer ***')
+      .replace(/(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:=| +))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+      .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim()
+      .slice(0, cap);
+  } catch {
+    return '';
+  }
+}
+
+const DIAG_PRIORITY = {
+  'advance-id-mismatch': 3,
+  'attempt-mismatch': 3,
+  'id-mismatch': 3,
+  'terminal-run': 2,
+  'malformed-receipt': 1,
+  unknown: 0,
+};
+
+export function buildReceiptDiag({
+  run = null,
+  hubRunId = null,
+  hubRun = null,
+  hubState = null,
+  receipts = null,
+  hubResult = null,
+  evaluations = null,
+  at = Date.now(),
+} = {}) {
+  const ts = Number.isFinite(at) ? at : Date.now();
+  try {
+    const resolvedHubRunId = hubRunId ?? run?.hub?.hubRunId ?? null;
+    const resolvedHubRun = Number.isInteger(hubRun)
+      ? hubRun
+      : Number.isInteger(hubResult?.hubRun)
+        ? hubResult.hubRun
+        : (run?.hub?.hubRun ?? null);
+    const resolvedHubState = redactDiagText(String(hubState ?? hubResult?.status ?? 'unknown'), 40) || 'unknown';
+    const list = Array.isArray(receipts)
+      ? receipts
+      : hubResult && hubResult.receipts !== undefined
+        ? (Array.isArray(hubResult.receipts) ? hubResult.receipts : null)
+        : [];
+    if (list === null) {
+      return {
+        at: ts, hubRunId: resolvedHubRunId, hubRun: resolvedHubRun, hubState: resolvedHubState,
+        receiptCount: 0, category: 'unknown', reason: 'invalid-receipts-payload', sample: '',
+      };
+    }
+    const receiptCount = list.length;
+    if (receiptCount === 0) {
+      return {
+        at: ts, hubRunId: resolvedHubRunId, hubRun: resolvedHubRun, hubState: resolvedHubState,
+        receiptCount: 0, category: 'no-receipt', reason: 'no-receipt', sample: '',
+      };
+    }
+    const items = Array.isArray(evaluations) && evaluations.length
+      ? evaluations
+      : list.map(receipt => ({
+          receipt,
+          decision: run ? evaluateAdvance(run, receipt) : { verdict: 'invalid', reason: 'unknown' },
+        }));
+    let chosen = null;
+    for (const entry of items) {
+      const receipt = entry?.receipt;
+      const reasonRaw = String(entry?.decision?.reason || (entry?.error ? 'advance-error' : 'unknown'));
+      let category = 'unknown';
+      if (reasonRaw === 'malformed-receipt' || reasonRaw === 'receipt-type' || reasonRaw.startsWith('receipt-field:')) {
+        category = 'malformed-receipt';
+      } else if (reasonRaw === 'id-mismatch') {
+        category = 'id-mismatch';
+      } else if (
+        reasonRaw === 'attempt-mismatch'
+        || (
+          reasonRaw === 'advance-id-mismatch'
+          && run
+          && Number.isInteger(receipt?.generation)
+          && Number.isInteger(receipt?.attempt)
+          && (receipt.generation !== run.generation || receipt.attempt !== run.attempt)
+        )
+      ) {
+        category = 'attempt-mismatch';
+      } else if (reasonRaw === 'advance-id-mismatch') {
+        category = 'advance-id-mismatch';
+      } else if (reasonRaw === 'terminal-run' || reasonRaw === 'no-expected-advance' || reasonRaw === 'superseded-run') {
+        category = 'terminal-run';
+      }
+      let sampleRaw = '';
+      if (receipt && typeof receipt.sample === 'string') sampleRaw = receipt.sample;
+      else if (typeof receipt === 'string') sampleRaw = receipt;
+      else if (receipt && typeof receipt === 'object' && !receipt.malformed) sampleRaw = JSON.stringify(receipt);
+      const rank = DIAG_PRIORITY[category] ?? 0;
+      if (!chosen || rank >= chosen.rank) {
+        chosen = { category, reason: reasonRaw, sample: sampleRaw, rank };
+      }
+    }
+    return {
+      at: ts,
+      hubRunId: resolvedHubRunId,
+      hubRun: resolvedHubRun,
+      hubState: resolvedHubState,
+      receiptCount,
+      category: chosen ? chosen.category : 'unknown',
+      reason: redactDiagText(chosen ? chosen.reason : 'unknown', 200),
+      sample: redactDiagText(chosen ? chosen.sample : '', 200),
+    };
+  } catch {
+    return {
+      at: ts,
+      hubRunId: run?.hub?.hubRunId ?? null,
+      hubRun: run?.hub?.hubRun ?? null,
+      hubState: 'unknown',
+      receiptCount: 0,
+      category: 'unknown',
+      reason: 'diag-exception',
+      sample: '',
+    };
+  }
+}
+
 function detailMalformed(detail) {
   if (detail === undefined || detail === null) return false;
   if (typeof detail !== 'object' || Array.isArray(detail)) return true;

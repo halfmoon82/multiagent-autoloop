@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
 import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
 import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, ensureProjectDagRoutes, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
-import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, resumeArchivedSession } from './session-archive.mjs';
+import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, archiveTranscriptCount, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
@@ -56,6 +56,7 @@ import { loadDesignBaseline } from './design-baseline.mjs';
 import {
   buildSourceAuditDagPlan,
   evaluateDesignChallengeReadiness,
+  extractDesignChallengeMaterial,
   extractSpokenAuditDirections,
   isSourceAuditUiNode,
   isSpokenSourceAuditTrigger,
@@ -115,6 +116,32 @@ const MOBILE_FILES = new Map([
 // 仅接受 kebab 名；..、非 .mjs、符号链接、realpath 逃逸一律 404。
 const MOBILE_SRC = path.join(MODULE_DIR, '..', 'mobile', 'src');
 const KEBAB_SEGMENT = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// 管理后台「检查更新」：服务端读公开发布源（不带令牌），失败如实返回 status:'error'，不抛 5xx。
+// 网络注入点 config.updateFetch 仅供测试。浏览器与 Mac 设备路由共用，保证结果一致。
+function hubUpdateCheckResult(config) {
+  return checkHubUpdate({ root: config.root, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) });
+}
+
+async function consoleUpdateCheckResult(config, url, headers) {
+  const current = readConsoleVersion();
+  if (!current) return { status: 'error', kind: 'console', current: null, error: 'unknown-version', message: '无法读取本地版本号，不能比较。' };
+  // repoPath：本控制台所在仓库根（真实路径），前端「交给会话处理」据此预选项目；不在项目列表里就不预选。
+  let repoPath = null;
+  try { repoPath = realpathSync(path.join(MODULE_DIR, '..')); } catch { /* 取不到就不预选 */ }
+  const rawSource = url.searchParams.get('source');
+  const source = rawSource === 'oss' || rawSource === 'github' ? rawSource : undefined;
+  return {
+    ...(await checkDualSourceUpdate({
+      kind: 'console',
+      current,
+      source,
+      headers,
+      ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
+    })),
+    repoPath,
+  };
+}
+
 function readMobileFile(file, root, type) {
   try {
     const relative = path.relative(root, file);
@@ -396,6 +423,15 @@ function cachedRuleOptions(config) {
   return entry;
 }
 
+function cachedNoModelAgents(config, agents = null) {
+  try {
+    const list = Array.isArray(agents) ? agents : (cachedRuleOptions(config).options.agents || []);
+    return noModelAgentsOf(config, list);
+  } catch {
+    return new Set();
+  }
+}
+
 const RING_DIGEST = Symbol.for('autoloop.dag.ringDigest');
 const RING_FULL_DIGEST = Symbol.for('autoloop.dag.ringFullDigest');
 const RING_SLIM = Symbol.for('autoloop.dag.ringSlim');
@@ -551,7 +587,7 @@ function parseMaxSessionsInput(value) {
 // 失败只报错，不换平台、不回退存档里的旧平台。
 async function continueArchivedSession(config, id, platform) {
   const sessions = config.schedulingSessions;
-  const archived = await sessions.listArchived();
+  const archived = typeof sessions.listArchivedSummaries === 'function' ? await sessions.listArchivedSummaries() : await sessions.listArchived();
   const record = (Array.isArray(archived) ? archived : archived?.sessions || []).find(item => item?.id === id);
   if (!record) throw new RequestError(404, '会话存档不存在');
   const known = findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), record.project);
@@ -754,7 +790,7 @@ function listSourceAuditsPayload(config) {
   return { active, pendingCards, history };
 }
 
-async function triggerDesignChallengeAction(config, sessionId, { source }) {
+async function triggerDesignChallengeAction(config, sessionId, { source, expectedDigest = null }) {
   const sessions = config.schedulingSessions;
   if (!sessions || typeof sessions.list !== 'function') throw new RequestError(503, '会话通道不可用');
   const rawSession = (await sessions.list()).find(item => item?.id === sessionId);
@@ -765,23 +801,43 @@ async function triggerDesignChallengeAction(config, sessionId, { source }) {
   const chains = listOptChainsOf(config);
   const readiness = evaluateDesignChallengeReadiness(session, { ...env, chains });
   if (!readiness.ready) throw new RequestError(409, readiness.reason || '当前暂不适合启动设计挑战');
+  if (expectedDigest && expectedDigest !== readiness.digest) {
+    throw new RequestError(409, '设计方案在发起挑战前已变更（digest 不一致），请刷新后重试');
+  }
+  const material = extractDesignChallengeMaterial(session, env);
+  if (!material.hasPlan || !material.content.trim() || !material.digest) {
+    throw new RequestError(409, '无法提取当前设计会话的成型方案正文，拒绝发起空哈希盲审');
+  }
+  if (material.digest !== readiness.digest) {
+    throw new RequestError(409, '设计方案正文摘要与当前会话版本不一致，请刷新后重试');
+  }
   const sweeper = getOptChainSweeper(config);
   if (!sweeper) throw new RequestError(503, '设计挑战通道不可用（未配置运行目录）');
   const project = session.project || session.cwd;
   if (!project || !path.isAbsolute(project)) throw new RequestError(400, '设计会话缺少有效项目工作区');
-  const chain = await sweeper.register({
-    session: session.id,
-    project,
-    mode: 'design-challenge',
-    planDigest: readiness.digest,
-    triggerSource: `design-button-${source}`,
-    request: {
+  let chain;
+  try {
+    chain = await sweeper.register({
+      session: session.id,
+      project,
       mode: 'design-challenge',
-      goal: redactOptText(`对设计会话「${session.title || session.id.slice(0, 8)}」的当前方案做只读设计挑战：核查需求边界、交互漏项、与现网源码/台账约束冲突、拆解粒度与可测试性`, 2000),
-      digest: readiness.digest,
-      guardrails: ['全程只读核验', '绝不写业务代码', '绝不自动放行计划'],
-    },
-  });
+      planDigest: readiness.digest,
+      triggerSource: `design-button-${source}`,
+      artifacts: Array.isArray(session.artifacts) ? session.artifacts : null,
+      sessionMessages: Array.isArray(session.messages) ? session.messages : null,
+      challengeMaterial: { digest: material.digest, content: material.content, truncated: material.truncated },
+      request: {
+        mode: 'design-challenge',
+        goal: redactOptText(`对设计会话「${session.title || session.id.slice(0, 8)}」的当前方案做只读设计挑战：核查需求边界、交互漏项、与现网源码/台账约束冲突、拆解粒度与可测试性`, 2000),
+        digest: readiness.digest,
+        guardrails: ['全程只读核验', '绝不写业务代码', '绝不自动放行计划'],
+      },
+    });
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+    if (/盲审|digest|不一致|方案正文/.test(error?.message || '')) throw new RequestError(409, error.message);
+    throw error;
+  }
   if (chain.status === 'failed') {
     throw new RequestError(chain.roster?.mode === 'unavailable' ? 409 : 502, chain.error || '启动设计挑战失败');
   }
@@ -1005,12 +1061,13 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
 
 async function mobileDesignChallenge(config, req, res, url, device) {
   checkMobilePostHeaders(req);
-  await readJson(req);
+  const body = await readJson(req);
   const id = decodeURIComponent(url.pathname.match(MOBILE_DESIGN_CHALLENGE)[1]);
+  const expectedDigest = typeof body?.digest === 'string' && body.digest.trim() ? body.digest.trim() : null;
   const fields = { sessionId: id, sourceDeviceId: device?.id };
   const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.design.challenge', fields, result); } catch { /* 审计失败不影响结果 */ } };
   let result;
-  try { result = await triggerDesignChallengeAction(config, id, { source: 'app' }); }
+  try { result = await triggerDesignChallengeAction(config, id, { source: 'app', expectedDigest }); }
   catch (error) { audit('failed'); throw error; }
   audit('ok');
   return jsonResponse(res, 201, { ...result, sourceDeviceId: device?.id });
@@ -1099,7 +1156,9 @@ async function enrichStateCards(config, cards = []) {
     if (archivedLoaded) return;
     archivedLoaded = true;
     try {
-      const archived = await config.schedulingSessions?.listArchived?.();
+      const archived = typeof config.schedulingSessions?.listArchivedSummaries === 'function'
+        ? await config.schedulingSessions.listArchivedSummaries()
+        : await config.schedulingSessions?.listArchived?.();
       addSessions(Array.isArray(archived) ? archived : archived?.sessions);
     } catch { /* 归档列表异常不阻塞状态页 */ }
   };
@@ -1185,7 +1244,7 @@ async function enrichStateCards(config, cards = []) {
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
     const payload = await config.pollProjectionCache.getOrCompute('state', async () => {
-      const noModelAgents = noModelAgentsOf(config);
+      const noModelAgents = cachedNoModelAgents(config);
       const settled = await settleTodayHubRuns({ config, noModelAgents });
       const spending = summarizeTodaySpending(settled.state, settled.todayRuns, {
         incomplete: settled.incomplete,
@@ -1247,47 +1306,64 @@ async function handleApi(config, req, res, url) {
     sendPluginSandboxHtml(res, entry.html);
     return true;
   }
-  // 管理后台「检查更新」：服务端读 GitHub Releases（只读公开 API，不带令牌），按 v* tag 与根 package.json 版本比较。
-  // 网络注入点 config.updateFetch 仅供测试；失败如实返回 status:'error'，不抛 5xx。
   if (req.method === 'GET' && url.pathname === '/api/hub-update-check') {
-    return jsonResponse(res, 200, await checkHubUpdate({ root: config.root, ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}) }));
+    return jsonResponse(res, 200, await hubUpdateCheckResult(config));
   }
   if (req.method === 'GET' && url.pathname === '/api/update-check') {
-    const current = readConsoleVersion();
-    if (!current) return jsonResponse(res, 200, { status: 'error', kind: 'console', current: null, error: 'unknown-version', message: '无法读取本地版本号，不能比较。' });
-    // repoPath：本控制台所在仓库根（真实路径），前端「交给会话处理」据此预选项目；不在项目列表里就不预选。
-    let repoPath = null;
-    try { repoPath = realpathSync(path.join(MODULE_DIR, '..')); } catch { /* 取不到就不预选 */ }
-    const rawSource = url.searchParams.get('source');
-    const source = rawSource === 'oss' || rawSource === 'github' ? rawSource : undefined;
-    return jsonResponse(res, 200, {
-      ...(await checkDualSourceUpdate({
-        kind: 'console',
-        current,
-        source,
-        headers: req.headers,
-        ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
-      })),
-      repoPath,
-    });
+    return jsonResponse(res, 200, await consoleUpdateCheckResult(config, url, req.headers));
   }
-  if (req.method === 'GET' && url.pathname === '/api/session-archives') {
-    const payload = await config.pollProjectionCache.getOrCompute('session-archives', async ({ previous }) => {
-      const raw = await config.schedulingSessions.listArchived();
+  let archiveMatch;
+  if (req.method === 'GET' && (url.pathname === '/api/session-archives' || (archiveMatch = url.pathname.match(/^\/api\/session-archives\/([^/]+)$/)))) {
+    if (archiveMatch || url.searchParams.has('id')) {
+      let requestedId = '';
+      if (archiveMatch) {
+        try { requestedId = decodeURIComponent(archiveMatch[1]); }
+        catch { throw new ArchiveError('会话存档不存在', { status: 404 }); }
+      } else {
+        requestedId = String(url.searchParams.get('id') || '');
+      }
+      const id = String(requestedId).trim();
+      if (!isArchiveId(id)) throw new ArchiveError('会话存档不存在', { status: 404 });
+      let record;
+      if (typeof config.schedulingSessions?.readArchived === 'function') {
+        record = await config.schedulingSessions.readArchived(id);
+      } else {
+        const raw = await config.schedulingSessions?.listArchived?.();
+        const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.sessions) ? raw.sessions : []);
+        record = list.find(item => item?.id === id);
+        if (!record) throw new ArchiveError('会话存档不存在', { status: 404 });
+      }
+      let session;
+      const transcriptCount = archiveTranscriptCount(record);
+      try {
+        session = { ...record, transcriptCount, searchSummary: record?.[ARCHIVE_SEARCH_SUMMARY] ?? record?.searchSummary ?? archiveSearchSummary(record) };
+      } catch {
+        session = { ...record, transcriptCount, summaryError: true };
+      }
+      return sendCachedJson(req, res, { session }, securityHeaders());
+    }
+    const summaryOnly = url.searchParams.get('full') !== '1'
+      && (url.searchParams.get('summary') === '1' || req.headers['x-archive-summary'] === '1');
+    const cacheKey = summaryOnly ? 'session-archives:slim' : 'session-archives:full';
+    const payload = await config.pollProjectionCache.getOrCompute(cacheKey, async ({ previous }) => {
+      const raw = summaryOnly && typeof config.schedulingSessions.listArchivedSummaries === 'function'
+        ? await config.schedulingSessions.listArchivedSummaries()
+        : await config.schedulingSessions.listArchived();
       const sessions = Array.isArray(raw) ? raw : (Array.isArray(raw?.sessions) ? raw.sessions : []);
       const allStamped = sessions.length > 0 && sessions.every(item => item && typeof item === 'object' && item[ARCHIVE_STAMP]);
       const sig = sessions.length === 0
         ? 'empty'
         : allStamped
-          ? `v1:${sessions.map(item => `${item.id}@${item[ARCHIVE_STAMP]}`).join('|')}`
+          ? `${summaryOnly ? 'slim' : 'full'}:v2:${sessions.map(item => `${item.id}@${item[ARCHIVE_STAMP]}`).join('|')}`
           : null;
       if (sig && previous && previous.signature === sig) {
         return { hit: previous.payload, signature: sig };
       }
-      // 为会话搜索附带只读摘要；单条失败只标 summaryError，不影响列表（客户端降级为标题/项目名匹配）。
+      // 显式请求 summary=1 / x-archive-summary: 1 时只回传精简摘要，默认保留完整 messages 兼容旧桌面端与旧 APK。
       return {
         value: {
           sessions: sessions.map(item => {
+            if (summaryOnly) return toArchiveSummary(item);
             try { return { ...item, searchSummary: item?.[ARCHIVE_SEARCH_SUMMARY] ?? archiveSearchSummary(item) }; }
             catch { return { ...item, summaryError: true }; }
           }),
@@ -1439,9 +1515,11 @@ async function handleApi(config, req, res, url) {
     });
   }
   if (req.method === 'GET' && url.pathname === '/api/serial-progress') {
-    const rules = cachedRuleOptions(config).options.rules || [];
+    const options = cachedRuleOptions(config).options;
+    const rules = options.rules || [];
+    const noModelAgents = cachedNoModelAgents(config, options.agents);
     const data = await loadChains({ root: config.root, rules });
-    const usage = await refreshUsage({ config, rules, chains: data.chains });
+    const usage = await refreshUsage({ config, rules, chains: data.chains, noModelAgents });
     for (const chain of data.chains) {
       // loadChains 有 mtime 缓存：拿不到当前链的台账值就必须剥掉旧值，
       // 避免把上一轮（或别的签名下）残留当成当前服务端真累计。
@@ -1466,6 +1544,7 @@ async function handleApi(config, req, res, url) {
     let options = {};
     try { options = cachedRuleOptions(config).options; } catch { /* 缺规则时仍可读取归档 */ }
     const rules = options.rules || [];
+    const noModelAgents = cachedNoModelAgents(config, options.agents || []);
     const adapters = Object.fromEntries((options.agents || []).map(agent => [agent.id, agent.adapter]));
     let projects = [];
     try { projects = discoverGitProjects({ roots: config.projectRoots || [], rules }).map(item => item.path); } catch { projects = []; }
@@ -1473,7 +1552,7 @@ async function handleApi(config, req, res, url) {
     // 最终计费/Token：串行读台账累计（按链词干归属规则），DAG 汇总节点轮次的 Hub 自报用量。
     const pseudoChains = archive.archived.filter(item => item.kind === 'serial').map(item => ({ sourceFile: `${item.source}-serial.json`, project: item.project }));
     let byChain = new Map();
-    if (pseudoChains.length) { try { byChain = (await refreshUsage({ config, rules, chains: pseudoChains }))?.byChain || new Map(); } catch { byChain = new Map(); } }
+    if (pseudoChains.length) { try { byChain = (await refreshUsage({ config, rules, chains: pseudoChains, noModelAgents }))?.byChain || new Map(); } catch { byChain = new Map(); } }
     let dagSnapshot;
     const archived = await attachArchiveUsage(archive.archived, {
       // 链词干没有认领任何规则时不用项目回退（归档链没有活跃链做排除，会把整个项目的用量算给它）；未翻完也不给残缺最终值。
@@ -1496,10 +1575,11 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, { archived });
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
-    const rules = cachedRuleOptions(config).options.rules || [];
-    const noModelAgents = noModelAgentsOf(config);
+    const options = cachedRuleOptions(config).options;
+    const rules = options.rules || [];
+    const noModelAgents = cachedNoModelAgents(config, options.agents);
     const [usage, settled] = await Promise.all([
-      refreshUsage({ config, rules, chains: [] }),
+      refreshUsage({ config, rules, chains: [], noModelAgents }),
       settleTodayHubRuns({ config, noModelAgents }),
     ]);
     return jsonResponse(res, 200, aggregateProjectUsage({
@@ -1568,6 +1648,13 @@ async function handleApi(config, req, res, url) {
     if (req.method === 'POST' && MOBILE_DESIGN_CHALLENGE.test(url.pathname)) return mobileDesignChallenge(config, req, res, url, device);
     if (req.method === 'POST' && url.pathname === MOBILE_SOURCE_AUDITS) return mobileStartSourceAudit(config, req, res, device);
     if (req.method === 'POST' && MOBILE_SOURCE_AUDIT_DECISION.test(url.pathname)) return mobileDecideSourceAudit(config, req, res, url, device);
+    // Mac 客户端检查控制台/Hub 更新：设备令牌只读镜像浏览器接口；/api/mobile/update-check 是 App（APK）检查，不复用。
+    if (req.method === 'GET' && url.pathname === '/api/mobile/console-update-check') {
+      return jsonResponse(res, 200, await consoleUpdateCheckResult(config, url, req.headers));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/mobile/hub-update-check') {
+      return jsonResponse(res, 200, await hubUpdateCheckResult(config));
+    }
     if (req.method === 'GET' && url.pathname === '/api/mobile/update-check') {
       const current = String(url.searchParams.get('current') || '');
       if (!/^\d+\.\d+\.\d+$/.test(current)) return jsonResponse(res, 400, { error: '缺少或不合法的 App 版本号（需为 x.y.z）' });
@@ -1620,13 +1707,26 @@ async function handleApi(config, req, res, url) {
     }
     const dagDetail = /^\/api\/mobile\/api\/dag-runs\/([a-zA-Z0-9_-]+)$/.exec(url.pathname);
     if (dagDetail) return handleApi(config, req, res, new URL(`/api/dag-runs/${dagDetail[1]}`, 'http://localhost'));
+    const archiveDetail = /^\/api\/mobile\/api\/session-archives\/([^/]+)$/.exec(url.pathname);
+    if (archiveDetail) {
+      let decodedId;
+      try { decodedId = decodeURIComponent(archiveDetail[1]); }
+      catch { throw new ArchiveError('会话存档不存在', { status: 404 }); }
+      if (!isArchiveId(decodedId)) throw new ArchiveError('会话存档不存在', { status: 404 });
+      return handleApi(config, req, res, new URL(`/api/session-archives/${decodedId}`, 'http://localhost'));
+    }
     const relayMatch = url.pathname.match(/^\/api\/mobile\/api\/([^/]+)$/);
     if (relayMatch) {
       const target = MOBILE_API_ALLOWLIST.get(relayMatch[1]);
       if (!target) throw new RequestError(404, '该 API 不在移动端允许列表中');
-      // 目标路径来自服务端常量；仅把网页历史分页的游标传给状态查询。
+      // 目标路径来自服务端常量；仅把网页历史分页的游标与归档按需 id 传给对应只读查询。
       const mapped = new URL(target, 'http://localhost');
       if (relayMatch[1] === 'state' && url.searchParams.has('before')) mapped.searchParams.set('before', url.searchParams.get('before'));
+      if (relayMatch[1] === 'session-archives') {
+        if (url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
+        if (url.searchParams.get('full') === '1') mapped.searchParams.set('full', '1');
+        else if (url.searchParams.get('summary') === '1' || req.headers['x-archive-summary'] === '1') mapped.searchParams.set('summary', '1');
+      }
       return handleApi(config, req, res, mapped);
     }
     throw new RequestError(404, '没有这个控制台地址');
@@ -1805,7 +1905,10 @@ async function handleApi(config, req, res, url) {
   // design:confirm-by-click 网页点设计稿确认卡：确认 / 需要修改，来源记 web。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
   // design-challenge-button 网页/Mac 点「启动设计挑战」：仅在系统判断为绿色就绪时启动只读挑战，绝不写代码或自动放行。
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-challenge$/))) return jsonResponse(res, 201, await triggerDesignChallengeAction(config, decodeURIComponent(match[1]), { source: 'web' }));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-challenge$/))) {
+    const expectedDigest = typeof body?.digest === 'string' && body.digest.trim() ? body.digest.trim() : null;
+    return jsonResponse(res, 201, await triggerDesignChallengeAction(config, decodeURIComponent(match[1]), { source: 'web', expectedDigest }));
+  }
   // project-source-audit 总览发起后台源码优化体检与「待我处理」确认卡发布/批准/归档。
   if (req.method === 'POST' && url.pathname === '/api/source-audits') return jsonResponse(res, 201, await startSourceAuditAction(config, body, { source: 'overview-web' }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/source-audits\/([^/]+)\/card$/))) return jsonResponse(res, 200, await publishSourceAuditCard(config, body?.card, decodeURIComponent(match[1])));
@@ -2013,7 +2116,9 @@ export function createConsoleServer(config, schedulingSessions) {
   const pollProjectionCache = config.pollProjectionCache || createProjectionCache({ maxEntries: config.pollCacheMaxEntries ?? 128, now: config.dagEnrichNow });
   const configRef = { current: null };
   wrapSpokenSourceAudit(schedulingSessions, configRef);
-  config = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, cardRouting: config.cardRouting || getCardRouting(config), dagEnrichCache, dagHubRunCache, pollProjectionCache };
+  const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache };
+  const cardRouting = config.cardRouting || getCardRouting(baseConfig);
+  config = { ...baseConfig, cardRouting };
   configRef.current = config;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -2088,6 +2193,8 @@ export function createConsoleServer(config, schedulingSessions) {
   });
   // 会话新回复与后台源码体检确认卡的事件源：启动脚本手里只有原始 config，故由 server 暴露只读列表与通知器绑定。
   server.schedulingSessions = schedulingSessions;
+  server.cardRouting = cardRouting;
+  server.cardDelegateStore = cardDelegateStore;
   server.listSessions = () => schedulingSessions.list();
   server.listSourceAudits = () => listSourceAuditsPayload(config);
   server.attachNotifier = notifier => { config._notifier = notifier; };

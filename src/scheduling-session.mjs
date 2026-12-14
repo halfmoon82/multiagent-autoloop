@@ -16,7 +16,7 @@ import { Readable, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
-import { SessionArchive } from './session-archive.mjs';
+import { ArchiveError, ARCHIVE_SUMMARY, isArchiveId, SessionArchive, toArchiveSummary } from './session-archive.mjs';
 import { readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
@@ -621,6 +621,25 @@ export class SchedulingSessionManager {
       const { sessions } = await this.archive.loadAllDetailed();
       return sessions.filter(item => !this.sessions.has(item.id));
     } catch { return []; }
+  }
+
+  async listArchivedSummaries() {
+    if (!this.archive) return [];
+    await this.#ensureBootMarked();
+    try {
+      const { sessions } = typeof this.archive.loadSummaries === 'function'
+        ? await this.archive.loadSummaries()
+        : await this.archive.loadAllDetailed();
+      return sessions.filter(item => !this.sessions.has(item.id)).map(item => item[ARCHIVE_SUMMARY] ?? toArchiveSummary(item));
+    } catch { return []; }
+  }
+
+  async readArchived(id) {
+    const archiveId = String(id ?? '').trim();
+    if (!isArchiveId(archiveId) || !this.archive) throw new ArchiveError('会话存档不存在', { status: 404 });
+    await this.#ensureBootMarked();
+    if (this.sessions.has(archiveId)) throw new ArchiveError('会话存档不存在', { status: 404 });
+    return this.archive.read(archiveId);
   }
 
   // #92 控制台重启：从 console-sessions 存档恢复调度会话视图，逐个用存档里的数字

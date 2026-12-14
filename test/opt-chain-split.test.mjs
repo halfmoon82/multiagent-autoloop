@@ -9,6 +9,7 @@ import {
   buildOptStagePrompt,
   buildSourceAuditDagPlan,
   evaluateDesignChallengeReadiness,
+  OPT_CHALLENGE_PROPOSAL_PATH,
   optKey,
   parseSourceAuditOutcome,
   selectOptChainRoster,
@@ -1328,4 +1329,108 @@ test('P1-5 & P2-1: real createDagService handles trailing-slash overlap, UI file
   assert.equal(mirrorRetryBody.audit.approvalState, 'approved');
   assert.ok(mirrorRetryBody.dagRun?.runId);
   assert.equal(realDagService.list().filter(r => r.project === repoMirrorSlow).length, 1);
+});
+
+test('HTTP design-challenge materializes proposal into frozen snapshot, freezes untracked docs refs, keeps main clean and rejects stale digest', async t => {
+  const root = fixture(t);
+  const repo = path.join(root, 'repo-self-contained');
+  initGitRepo(repo);
+  mkdirSync(path.join(repo, 'docs'), { recursive: true });
+  writeFileSync(path.join(repo, 'docs', '2026-12-13-runtime-audit.md'), '# Uncommitted Audit Report\n');
+  writeFileSync(path.join(repo, 'docs', '2026-12-13-ledger-report.md'), '# Ledger Referenced Report\n');
+  writeFileSync(path.join(repo, 'docs', 'fix-ledger.jsonl'), JSON.stringify({
+    id: 'decision-no-hub-core',
+    date: '2026-12-13',
+    type: 'decision',
+    title: '禁止改 Hub 核心',
+    summary: '仅改控制面',
+    decisionRef: 'conversation:demo',
+    files: ['docs/2026-12-13-ledger-report.md'],
+    status: 'active',
+  }) + '\n');
+
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {},
+    rules: [{ name: 'demo-rule', cwd: repo, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' }],
+  }));
+  const hub = await fakeHub((_req, res) => json(res, {
+    seq: 1, totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 },
+    spending: { today: { rounds: 0, tokens: 0, cost: 0, missingCost: 0 } },
+    cards: [], agents: [], channels: [], lines: [], runs: [], timers: [], hasMore: false,
+  }));
+  t.after(async () => { await close(hub.server); });
+
+  const session = mkSession({
+    id: 'sess-http-selfcontained',
+    project: repo,
+    cwd: repo,
+    planApproved: false,
+    messages: [
+      { role: 'user', text: '结合 docs/2026-12-13-runtime-audit.md 出方案' },
+      {
+        role: 'agent',
+        text: '# PRD：未落盘设计方案\n## 目标\n成功标准：物化正文进冻结快照。\n非目标：不改 UI。\n```product-spec\n{"title":"未落盘方案"}\n```\n',
+      },
+    ],
+  });
+  const sessions = {
+    async list() { return [session]; },
+    async listArchived() { return []; },
+    async send() { return { ok: true }; },
+    async restoreFromHub() {},
+    dispose() {},
+  };
+
+  const events = [];
+  const runs = new Map();
+  const sweeper = createOptChainSweeper({
+    root,
+    readEnvironment: async () => ({ platforms: PLATFORMS, settings: {}, detours: [] }),
+    postEvent: async ev => { events.push(ev); return { event: events.length }; },
+    readEvent: async id => ({ runs: runs.get(id) || [] }),
+    wake: async () => {},
+  });
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'secret-owner',
+    root,
+    rulesFile,
+    projectRoots: [root],
+    optChainSweeper: sweeper,
+    optEnvironment: () => ({ platforms: PLATFORMS, settings: {}, detours: [] }),
+  }, sessions);
+  const baseUrl = await listen(server);
+  t.after(async () => { await close(server); });
+  const webHeaders = { 'content-type': 'application/json', 'x-console-request': '1' };
+
+  // 1. 传入过期 digest 模拟发起前方案变更 -> 409 拒绝且不改 planApproved
+  const staleRes = await fetch(`${baseUrl}/api/scheduling-sessions/${session.id}/design-challenge`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ digest: 'aaaaaaaaaaaaaaaaaaaaaaaa' }),
+  });
+  assert.equal(staleRes.status, 409);
+  assert.equal(session.planApproved, false);
+  assert.equal(events.length, 0);
+
+  // 2. 正常发起 -> 201，快照内存在绑定 digest 的方案正文与引用 docs/** 报告，主工作区未写脏
+  const okRes = await fetch(`${baseUrl}/api/scheduling-sessions/${session.id}/design-challenge`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: '{}',
+  });
+  assert.equal(okRes.status, 201);
+  const okBody = await okRes.json();
+  const activeChain = sweeper.list().find(c => c.id === okBody.chain.id);
+  assert.ok(activeChain?.snapshotPath);
+  assert.equal(activeChain.proposalPath, OPT_CHALLENGE_PROPOSAL_PATH);
+  assert.equal(existsSync(path.join(repo, OPT_CHALLENGE_PROPOSAL_PATH)), false, '主工作区绝不能出现物化方案文件');
+  const proposalText = readFileSync(path.join(activeChain.snapshotPath, OPT_CHALLENGE_PROPOSAL_PATH), 'utf8');
+  assert.ok(proposalText.includes(activeChain.planDigest));
+  assert.ok(proposalText.includes('未落盘设计方案'));
+  assert.equal(existsSync(path.join(activeChain.snapshotPath, 'docs', '2026-12-13-runtime-audit.md')), true);
+  assert.equal(existsSync(path.join(activeChain.snapshotPath, 'docs', '2026-12-13-ledger-report.md')), true);
+  assert.equal(session.planApproved, false);
 });

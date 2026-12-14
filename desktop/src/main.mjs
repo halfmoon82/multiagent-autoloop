@@ -832,10 +832,13 @@ export function createDesktopNotificationCenter({
 
   function updatePermissionState(next, detail = null) {
     const normalized = normalizeNotificationPermission(next);
+    const nextAuthStatus = (detail && typeof detail === 'object' && detail.authorizationStatus)
+      ? detail.authorizationStatus
+      : (typeof next === 'string' && next.trim() ? next.trim() : normalized);
     if (detail && typeof detail === 'object') {
-      permissionDetail = { ...permissionDetail, ...detail, permission: normalized };
+      permissionDetail = { ...permissionDetail, ...detail, permission: normalized, authorizationStatus: nextAuthStatus };
     } else {
-      permissionDetail = { ...permissionDetail, permission: normalized };
+      permissionDetail = { ...permissionDetail, permission: normalized, authorizationStatus: nextAuthStatus };
     }
     if (permissionState !== normalized) {
       permissionState = normalized;
@@ -847,14 +850,24 @@ export function createDesktopNotificationCenter({
   function applyProbeResult(raw, { recheckAfterSettings = false } = {}) {
     if (raw && typeof raw === 'object' && 'permission' in raw) {
       if (raw.source === 'native-probe') {
-        return updatePermissionState(raw.permission, raw);
+        const fromAuthStatus = raw.authorizationStatus ? normalizeNotificationPermission(raw.authorizationStatus) : 'unknown';
+        const resolved = fromAuthStatus !== 'unknown' ? fromAuthStatus : raw.permission;
+        return updatePermissionState(resolved, raw);
       }
       // 探针不可用时绝不盲目把 denied/unknown 改成 granted
       if (permissionState === 'denied' && !recheckAfterSettings) return permissionState;
       return updatePermissionState('unknown', raw);
     }
-    if (raw === 'granted' || raw === 'denied' || raw === 'unknown') {
-      return updatePermissionState(raw, { source: 'injected-probe' });
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      const lower = trimmed.toLowerCase();
+      if (
+        lower === 'granted' || lower === 'authorized' || lower === 'provisional' || lower === 'ephemeral'
+        || lower === 'denied' || lower === 'notdetermined' || lower === 'not_determined' || lower === 'not-determined'
+        || lower === 'unknown'
+      ) {
+        return updatePermissionState(trimmed, { source: 'injected-probe', authorizationStatus: trimmed });
+      }
     }
     return permissionState;
   }
@@ -930,7 +943,8 @@ export function createDesktopNotificationCenter({
       });
       return false;
     }
-    if (!allowWhenDenied && permissionState === 'denied') {
+    // notDetermined 仅引导首次开启，不提前拦截普通通知以免阻断系统首次通知注册
+    if (!allowWhenDenied && permissionState === 'denied' && permissionDetail.authorizationStatus !== 'notDetermined') {
       deliveryLog.record({
         kind: descriptor.kind,
         key: descriptor.key,

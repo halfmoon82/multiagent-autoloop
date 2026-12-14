@@ -41,6 +41,7 @@ const REPO_ROOT = path.resolve(DESKTOP_ROOT, '..');
 
 export const DEFAULT_MAX_DMG_BYTES = 300 * 1024 * 1024;
 export const DEFAULT_DMG_NAME = 'NoMoTo-macOS-arm64.dmg';
+export const DESKTOP_BUNDLE_ID = 'cool.autoloop.nomoto.desktop';
 export const DEFAULT_OUT_DIR = path.resolve(process.env.NOMOTO_DMG_OUT_DIR || path.join(REPO_ROOT, 'outputs'));
 
 const REQUIRED_DESKTOP_FILES = Object.freeze([
@@ -234,6 +235,26 @@ export function verifyArm64Binary(binaryPath) {
     throw new Error(`可执行文件不包含 Apple Silicon (arm64) 架构：${path.basename(binaryPath)} [${archs.join(', ') || 'unknown'}]`);
   }
   return archs;
+}
+
+export function readBinarySigningIdentifier(binaryPath) {
+  if (!binaryPath || !existsSync(binaryPath)) {
+    throw new Error(`可执行文件缺失：${binaryPath}`);
+  }
+  const res = runTool('/usr/bin/codesign', ['-dv', binaryPath], `读取签名标识 ${path.basename(binaryPath)}`);
+  const output = `${res.stderr || ''}\n${res.stdout || ''}`;
+  const match = /^Identifier=(.+)$/m.exec(output);
+  return match ? match[1].trim() : '';
+}
+
+export function verifyBinarySigningIdentifier(binaryPath, expectedIdentifier = DESKTOP_BUNDLE_ID) {
+  const actual = readBinarySigningIdentifier(binaryPath);
+  if (actual !== expectedIdentifier) {
+    throw new Error(
+      `可执行文件签名标识不一致（${path.basename(binaryPath)}）：实际 ${actual || 'empty'}，预期 ${expectedIdentifier}`,
+    );
+  }
+  return actual;
 }
 
 function thinToArm64IfUniversal(binaryPath) {
@@ -436,7 +457,10 @@ export function verifyBuiltDmg(
       if (!existsSync(appBundle)) throw new Error('挂载的 DMG 中缺失 NoMoTo.app');
       verifyArm64Binary(path.join(appBundle, 'Contents/MacOS/NoMoTo'));
       const packagedNotifyProbe = path.join(appBundle, 'Contents/MacOS/notify-permission');
-      if (existsSync(packagedNotifyProbe)) verifyArm64Binary(packagedNotifyProbe);
+      if (existsSync(packagedNotifyProbe)) {
+        verifyArm64Binary(packagedNotifyProbe);
+        verifyBinarySigningIdentifier(packagedNotifyProbe, DESKTOP_BUNDLE_ID);
+      }
       const bundleIcns = path.join(appBundle, 'Contents/Resources/icon.icns');
       if (!existsSync(bundleIcns)) throw new Error('挂载的 NoMoTo.app 缺失 Contents/Resources/icon.icns');
       const extractedSet = path.join(tmpdir(), `nomoto-icns-check-${process.pid}-${Date.now()}.iconset`);
@@ -604,7 +628,7 @@ export function buildDmg({
         CFBundleExecutable: 'NoMoTo',
         CFBundleName: 'NoMoTo',
         CFBundleDisplayName: 'NoMoTo',
-        CFBundleIdentifier: 'cool.autoloop.nomoto.desktop',
+        CFBundleIdentifier: DESKTOP_BUNDLE_ID,
         CFBundleIconFile: 'icon.icns',
         CFBundleShortVersionString: appVersion,
         CFBundleVersion: appVersion,
@@ -619,10 +643,12 @@ export function buildDmg({
 
     rebrandHelperApps(path.join(appBundleDir, 'Contents/Frameworks'));
 
-    // 原生通知权限探针（UNUserNotificationCenter）：置于 Contents/MacOS 以共享 NoMoTo.app 的 CFBundleIdentifier。
+    // 原生通知权限探针（UNUserNotificationCenter）：置于 Contents/MacOS 且用主程序 CFBundleIdentifier 签名，
+    // 否则 ad-hoc 签名会退回文件名标识，导致 usernoted 以独立身份查询返回 notDetermined。
     const nativeNotifyProbe = path.join(resolvedSource, 'native/notify-permission.swift');
+    let probeBin = '';
     if (existsSync(nativeNotifyProbe)) {
-      const probeBin = path.join(appBundleDir, 'Contents/MacOS/notify-permission');
+      probeBin = path.join(appBundleDir, 'Contents/MacOS/notify-permission');
       runTool(
         '/usr/bin/xcrun',
         ['swiftc', '-target', 'arm64-apple-macos13.0', nativeNotifyProbe, '-o', probeBin],
@@ -630,7 +656,12 @@ export function buildDmg({
       );
       chmodSync(probeBin, 0o755);
       verifyArm64Binary(probeBin);
-      runTool('/usr/bin/codesign', ['--force', '--sign', '-', probeBin], '签名 macOS 原生通知权限探针');
+      runTool(
+        '/usr/bin/codesign',
+        ['--force', '--sign', '-', '--identifier', DESKTOP_BUNDLE_ID, probeBin],
+        '签名 macOS 原生通知权限探针',
+      );
+      verifyBinarySigningIdentifier(probeBin, DESKTOP_BUNDLE_ID);
     }
 
     // 打包前对完整 .app 包再次做敏感文件扫描，确保运行时目录内也未夹带任何凭据/配置
@@ -642,6 +673,9 @@ export function buildDmg({
     });
 
     adHocSignAppBundle(appBundleDir);
+    if (probeBin && existsSync(probeBin)) {
+      verifyBinarySigningIdentifier(probeBin, DESKTOP_BUNDLE_ID);
+    }
 
     symlinkSync('/Applications', path.join(dmgStageDir, 'Applications'));
     copyFileSync(icons.icnsPath, path.join(dmgStageDir, '.VolumeIcon.icns'));

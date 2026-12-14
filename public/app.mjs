@@ -10,7 +10,14 @@ import { mountUpdateCheck, handoffPrompt, pickConsoleProject, mountHubUpdateChec
 import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 import { initSessionPlugins } from './session-plugins.mjs';
+import { refreshArchiveView } from './archive-view.mjs';
+const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
+// shortcut: 浏览器内存最多缓存最近 32 条已打开归档转录, 超出按 FIFO 淘汰重取
+const archivedTranscriptCache = new Map();
+const archivedTranscriptInflight = new Map();
+let archivedViewSeq = 0;
+function clearArchivedView() { archivedViewSeq += 1; state.archivedView = ''; }
 const $ = id => document.getElementById(id);
 const sidebar = $('session-sidebar');
 const sidebarToggle = $('session-sidebar-toggle');
@@ -63,6 +70,10 @@ export const API_GET_TIMEOUT_MS = 10000;
 export const API_WRITE_TIMEOUT_MS = 30000;
 export const SESSION_POLL_TIMEOUT_MS = 8000;
 export const INFLIGHT_STALE_MS = 12000;
+export const MANUAL_REFRESH_TIMEOUT_MS = 10000;
+const MANUAL_REFRESH_RELOAD_KEY = 'autoloop:manual-refresh-reloaded';
+// 消费上一次手动刷新失败触发的整页重载标记：页面加载后的首次/后台自动刷新绝不再触发自动 reload，防止断网或 Mac 客户端无限循环。
+try { if (sessionStorage.getItem(MANUAL_REFRESH_RELOAD_KEY)) sessionStorage.removeItem(MANUAL_REFRESH_RELOAD_KEY); } catch { /* 存储不可用时仅靠内存守卫 */ }
 function createInflightGate({ staleMs = INFLIGHT_STALE_MS, now = () => Date.now() } = {}) {
   let holder = null;
   let since = 0;
@@ -127,9 +138,9 @@ const decisionReceipts = new Map();
 let decisionReceiptEpoch = 0;
 let dagRefreshPromise = null;
 let lastRefreshAt = 0;
-function refreshDagTracked() {
+function refreshDagTracked(options) {
   if (!dagRefreshPromise) {
-    dagRefreshPromise = Promise.resolve(dag.refreshDag()).finally(() => { dagRefreshPromise = null; });
+    dagRefreshPromise = Promise.resolve(dag.refreshDag(options)).finally(() => { dagRefreshPromise = null; });
   }
   return dagRefreshPromise;
 }
@@ -178,18 +189,21 @@ function renderSessionsStandalone() {
   $('session-nav-count').hidden = !sessionCount;
   restoreFocus(focus);
 }
-export function refreshSessions({ force = false } = {}) {
+export function refreshSessions({ force = false, throwOnError = false, timeoutMs = SESSION_POLL_TIMEOUT_MS } = {}) {
   const token = sessionPollGate.begin({ force });
   if (!token) return sessionRefreshPromise || Promise.resolve();
   const seq = ++sessionPollSeq;
   const task = (async () => {
     try {
-      const sessions = await api('/api/scheduling-sessions', { timeoutMs: SESSION_POLL_TIMEOUT_MS });
-      if (seq !== sessionPollSeq) return; // 已被更新一拍接管：丢弃迟到旧轮询结果，防止倒退覆盖
+      const sessions = await api('/api/scheduling-sessions', { timeoutMs });
+      if (seq !== sessionPollSeq || manualReloadScheduled) return; // 已被更新一拍接管或正在整页重载：丢弃迟到结果，防止倒退覆盖
       applyIncomingSessions(sessions);
       if (state.snapshot) render();
       else renderSessionsStandalone();
-    } catch { /* 会话轻刷单次失败不打断界面，由下一拍或全量刷新兜底 */ }
+    } catch (error) {
+      if (throwOnError && seq === sessionPollSeq) throw error;
+      /* 会话轻刷单次失败不打断界面，由下一拍或全量刷新兜底 */
+    }
     finally {
       sessionPollGate.end(token);
       if (sessionRefreshPromise === task) sessionRefreshPromise = null;
@@ -200,8 +214,15 @@ export function refreshSessions({ force = false } = {}) {
 }
 export function refresh(options = {}) {
   const opts = options && typeof options === 'object' && !('preventDefault' in options) ? options : { force: true, clearError: Boolean(options && 'preventDefault' in options) };
-  const { background = false, force = !background, clearError = false } = opts;
-  const sessionsTask = refreshSessions({ force });
+  const { background = false, force = !background, clearError = false, throwOnError = false, skipDag = false, timeoutMs } = opts;
+  const reqOpts = Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {};
+  const sessionsThrow = Boolean(throwOnError && state.view === 'sessions');
+  const sessionsTask = refreshSessions({
+    force,
+    throwOnError: sessionsThrow,
+    ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs: Math.min(SESSION_POLL_TIMEOUT_MS, timeoutMs) } : {}),
+  });
+  sessionsTask.catch(() => {});
   const token = fullRefreshGate.begin({ force });
   if (!token) return refreshPromise || sessionsTask;
   const seq = ++fullRefreshSeq;
@@ -211,9 +232,10 @@ export function refresh(options = {}) {
   state.loading = true;
   const task = (async () => {
     try {
-      const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state'), api('/api/rules'), api('/api/projects'), api('/api/serial-progress').catch(() => null), api('/api/session-archives').catch(() => ({ sessions: [] })), api('/api/detours').catch(() => ({ detours: [] })), api('/api/project-usage').catch(() => null), api('/api/delegated-cards').catch(() => ({ cards: [] })), api('/api/source-audits').catch(() => null)]);
-      await sessionsTask.catch(() => {});
-      if (seq !== fullRefreshSeq) return;
+      const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state', reqOpts), api('/api/rules', reqOpts), api('/api/projects', reqOpts), api('/api/serial-progress', reqOpts).catch(() => null), api('/api/session-archives?summary=1', reqOpts).catch(() => ({ sessions: [] })), api('/api/detours', reqOpts).catch(() => ({ detours: [] })), api('/api/project-usage', reqOpts).catch(() => null), isMacDevice ? Promise.resolve({ cards: [] }) : api('/api/delegated-cards', reqOpts).catch(() => ({ cards: [] })), api('/api/source-audits', reqOpts).catch(() => null)]);
+      if (sessionsThrow) await sessionsTask;
+      else await sessionsTask.catch(() => {});
+      if (seq !== fullRefreshSeq || manualReloadScheduled) return;
       if (sourceAuditData) state.sourceAudits = { active: sourceAuditData.active || [], pendingCards: sourceAuditData.pendingCards || [], history: sourceAuditData.history || [] };
       state.delegatedCards = [...(delegatedData?.cards || []), ...(delegatedData?.failed || [])];
       // 加载失败保留最后成功数据，不把未知当完成（设计基线状态契约）
@@ -246,9 +268,11 @@ export function refresh(options = {}) {
       for (const [key, receipt] of decisionReceipts) {
         if (decisionEpochAtStart >= receipt.epoch) decisionReceipts.delete(key);
       }
-      render(); void refreshDagTracked();
+      const dagVisibleView = state.view === 'overview' || state.view === 'dag';
+      render(); if (!skipDag && (!background || dagVisibleView)) void refreshDagTracked();
     } catch (error) {
-      if (seq === fullRefreshSeq) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
+      if (seq === fullRefreshSeq && !manualReloadScheduled) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
+      if (throwOnError) throw error;
     } finally {
       fullRefreshGate.end(token);
       if (refreshPromise === task) { state.loading = false; refreshPromise = null; }
@@ -458,6 +482,51 @@ function render() {
   restoreFocus(focus);
 }
 // 会话管理屏（设计基线 screen-design）：左侧类型 tab + 会话条目 + 默认折叠的已归档与历史；
+function rememberArchivedTranscript(id, entry) {
+  archivedTranscriptCache.delete(id);
+  archivedTranscriptCache.set(id, entry);
+  while (archivedTranscriptCache.size > 32) archivedTranscriptCache.delete(archivedTranscriptCache.keys().next().value);
+}
+function ensureArchivedTranscript(id) {
+  const key = String(id || '').trim();
+  if (!key) return Promise.resolve(null);
+  const summary = (state.archived || []).find(item => item.id === key);
+  if (summary && Array.isArray(summary.messages)) return Promise.resolve(summary);
+  const cached = archivedTranscriptCache.get(key);
+  if (cached?.session && (!summary?.updatedAt || !cached.updatedAt || cached.updatedAt === summary.updatedAt)) {
+    return Promise.resolve(cached.session);
+  }
+  const existing = archivedTranscriptInflight.get(key);
+  if (existing) return existing;
+  const task = api(`/api/session-archives?id=${encodeURIComponent(key)}`)
+    .then(data => {
+      const latestStamp = ((state.archived || []).find(item => item.id === key) || summary)?.updatedAt || '';
+      if (data?.session && Array.isArray(data.session.messages)) {
+        rememberArchivedTranscript(key, { session: data.session, updatedAt: latestStamp || data.session.updatedAt || '' });
+        return data.session;
+      }
+      rememberArchivedTranscript(key, { transcriptError: '会话存档不存在或数据缺失', updatedAt: latestStamp });
+      return null;
+    })
+    .catch(error => {
+      const latestStamp = ((state.archived || []).find(item => item.id === key) || summary)?.updatedAt || '';
+      rememberArchivedTranscript(key, { transcriptError: error?.message || '无法加载转录', updatedAt: latestStamp });
+      return null;
+    })
+    .finally(() => { archivedTranscriptInflight.delete(key); });
+  archivedTranscriptInflight.set(key, task);
+  return task;
+}
+function resolveArchivedRecord(summary) {
+  if (!summary) return null;
+  if (Array.isArray(summary.messages)) return summary;
+  const cached = archivedTranscriptCache.get(summary.id);
+  const stampFresh = !summary.updatedAt || !cached?.updatedAt || cached.updatedAt === summary.updatedAt;
+  if (cached?.session && stampFresh) return { ...summary, ...cached.session };
+  if (cached?.transcriptError && stampFresh) return { ...summary, transcriptError: cached.transcriptError };
+  void ensureArchivedTranscript(summary.id).then(() => { if (state.archivedView === summary.id) render(); });
+  return summary;
+}
 // 右侧工作区放选中的会话卡（沿用 Codex App 会话布局）或归档只读视图。工作区按 data-ws 键控替换，钉住输入中的卡片。
 function renderSessionsChrome(sessions) {
   const attention = sessions.filter(session => session.busy || session.pendingPermissions?.length
@@ -506,7 +575,7 @@ function renderSessionsChrome(sessions) {
   $('archived-entries').hidden = !state.archivedOpen;
   replace('archived-entries', renderArchivedEntries(archived, state.projects));
   // 显式打开过归档视图时优先展示（只读），否则跟随选中会话；都没有则空态引导
-  const archive = archived.find(item => item.id === state.archivedView) || null;
+  const archive = resolveArchivedRecord(archived.find(item => item.id === state.archivedView) || null);
   const selected = tabList.find(session => session.id === state.selectedSession) || tabList[0] || null;
   let workspaceNodes;
   if (archive) {
@@ -566,23 +635,68 @@ function syncComposerStatusLine(session) {
 }
 
 let devices;
-const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
+let dag;
+let lastDagListError = null;
+let lastAdminLoadError = null;
+let lastUpdateCheckError = null;
+let lastDevicesLoadError = null;
+const dagApi = async (path, options) => {
+  try {
+    const res = await api(path, options);
+    if (path === '/api/dag-runs') lastDagListError = null;
+    return res;
+  } catch (error) {
+    if (path === '/api/dag-runs') lastDagListError = error;
+    throw error;
+  }
+};
+const adminApi = async (path, options) => {
+  const isPlatformGet = path === '/api/admin/platform-models' && (!options?.method || String(options.method).toUpperCase() === 'GET');
+  try {
+    const res = await api(path, options);
+    if (isPlatformGet) lastAdminLoadError = null;
+    return res;
+  } catch (error) {
+    if (isPlatformGet) lastAdminLoadError = error;
+    throw error;
+  }
+};
+const updateApi = async (path, options) => {
+  try { return await api(path, options); }
+  catch (error) { lastUpdateCheckError = error; throw error; }
+};
+const devicesApi = async (path, options) => {
+  const isListGet = path === '/api/devices' && (!options?.method || String(options.method).toUpperCase() === 'GET');
+  try {
+    const res = await api(path, options);
+    if (isListGet) lastDevicesLoadError = null;
+    return res;
+  } catch (error) {
+    if (isListGet) lastDevicesLoadError = error;
+    throw error;
+  }
+};
 function showView(name) {
+  const prevView = state.view;
   state.view = name;
   if (name === 'admin' && !admin.loaded()) admin.load();
   if (name === 'sessions') sessionPlugins.load();
   document.querySelectorAll('.view').forEach(view => { view.hidden = view.id !== `view-${name}`; });
   if (name === 'devices' && devices) devices.onShow();
+  if (name === 'dag') dag?.ensureSelectedDetail?.();
+  if ((name === 'overview' || name === 'dag') && prevView !== 'overview' && prevView !== 'dag' && prevView !== 'authorize' && state.snapshot) {
+    void refreshDagTracked();
+  }
   // 回到某个视图时把可见聊天框停到最新消息（隐藏期间的刷新不碰滚动位置，见 render 里的 offsetHeight 守卫）
   requestAnimationFrame(() => { document.querySelectorAll(`#view-${name} .chat-log`).forEach(log => { log.scrollTop = log.scrollHeight; }); });
   document.querySelectorAll('.nav-item').forEach(item => { const active = item.dataset.view === name; item.classList.toggle('active', active); if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current'); });
 }
 document.querySelectorAll('.nav-item').forEach(item => item.addEventListener('click', () => showView(item.dataset.view)));
-const dag = initDag({ api, notify: showNotice, showView, getProjects: () => state.projects,
+dag = initDag({ api: dagApi, notify: showNotice, showView, getProjects: () => state.projects,
   getDagProgress: () => state.serial?.dagRuns || [],
   // DAG 卡片的项目计数/用量行与串行链同源：直接复用总览本轮已拉取的数据，不另发请求
   getOverviewContext: () => (state.snapshot ? { rules: state.rules || [], snapshot: state.snapshot, projectUsage: state.projectUsage || [], usageLoadError: !!state.projectUsageFailed } : null) });
-const admin = initAdmin({ api, toast: showToast });
+const admin = initAdmin({ api: adminApi, toast: showToast });
 function activeWorkspaceSession() {
   if (state.archivedView) return null;
   const scoped = state.projectFilter
@@ -622,17 +736,17 @@ document.querySelectorAll('.admin-subnav a[data-admin-pane]').forEach(link => li
   });
 }));
 // 软件更新：「交给会话处理」预选本控制台仓库项目 + 普通会话，预填 GitHub 地址与更新命令；不自动创建。
-mountHubUpdateCheck({ api, host: $('hub-update-result'), button: $('hub-update-check'), badge: $('hub-update-badge'),
+const hubUpdateCheck = mountHubUpdateCheck({ api: updateApi, host: $('hub-update-result'), button: $('hub-update-check'), badge: $('hub-update-badge'),
   onHandoff: info => openNewSession({ kind: 'normal', prompt: hubHandoffPrompt(info) }) });
-mountUpdateCheck({
-  api, host: $('update-result'), button: $('update-check'), badge: $('update-badge'),
+const updateCheck = mountUpdateCheck({
+  api: updateApi, host: $('update-result'), button: $('update-check'), badge: $('update-badge'),
   onHandoff: info => openNewSession({ project: pickConsoleProject(state.projects, info.repoPath), kind: 'normal', prompt: handoffPrompt(info) }),
 });
 if (isMacDevice) {
   document.querySelector('[data-go="devices"]')?.remove();
   $('view-devices')?.remove();
 } else {
-  devices = initDevices({ api, notify: showNotice, showView });
+  devices = initDevices({ api: devicesApi, notify: showNotice, showView });
 }
 document.querySelectorAll('[data-go]').forEach(item => item.addEventListener('click', () => showView(item.dataset.go)));
 async function perform(action, id, body = {}) {
@@ -797,7 +911,7 @@ document.addEventListener('click', async event => {
       catch (error) { await refresh(); throw error; }
       if (choice === 'design' && result.session) {
         showNotice(result.originClosed ? UPGRADE_TEXT.closed : result.closePending ? UPGRADE_TEXT.closePending : `已新建设计会话，并带上了本会话的摘要。本会话没能自动关闭（${result.closeError || '原因未知'}），可以手动关闭。`);
-        state.sessionTab = 'design'; state.selectedSession = result.session.id; state.archivedView = '';
+        state.sessionTab = 'design'; state.selectedSession = result.session.id; clearArchivedView();
       } else showNotice(UPGRADE_TEXT.choseStay);
       await refresh(); return;
     }
@@ -831,7 +945,7 @@ document.addEventListener('click', async event => {
       await refresh();
       return;
     }
-    if (action === 'select-session') { state.selectedSession = id; state.archivedView = ''; if (button.dataset.kind) state.sessionTab = button.dataset.kind; render(); return; }
+    if (action === 'select-session') { clearArchivedView(); state.selectedSession = id; if (button.dataset.kind) state.sessionTab = button.dataset.kind; render(); return; }
     if (action === 'session-attach') { openAttachmentPicker(id); return; }
     if (action === 'session-attachment-remove') {
       const split = id.lastIndexOf(':');
@@ -856,7 +970,7 @@ document.addEventListener('click', async event => {
       await refresh();
       return;
     }
-    if (action === 'view-archive') { if (!state.sessionPlatforms.length) await loadSessionPlatforms(); state.archivedView = id; state.selectedSession = ''; render(); return; }
+    if (action === 'view-archive') { const seq = ++archivedViewSeq; archivedTranscriptCache.delete(id); await Promise.all([!state.sessionPlatforms.length ? loadSessionPlatforms() : null, ensureArchivedTranscript(id)]); if (seq !== archivedViewSeq) return; state.archivedView = id; state.selectedSession = ''; render(); return; }
     if (action === 'design-challenge') {
       const started = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/design-challenge`, { method: 'POST', body: JSON.stringify({}) });
       showToast(`已启动只读设计挑战（${started.chain?.id?.slice(0, 12) || '进行中'}），完成后将自动回传本会话。`);
@@ -888,7 +1002,7 @@ document.addEventListener('click', async event => {
       const resumed = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/continue`, { method: 'POST', body: JSON.stringify({ platform }) });
       showNotice(`会话 ${resumed.id.slice(0, 8)} 已从存档继续。`);
       state.projectFilter = resumed.project || '';
-      state.sessionTab = resumed.kind || 'scheduling'; state.selectedSession = resumed.id; state.archivedView = '';
+      state.sessionTab = resumed.kind || 'scheduling'; state.selectedSession = resumed.id; clearArchivedView();
       await refresh();
       return;
     }
@@ -1330,7 +1444,7 @@ async function createFromDialog() {
   state.attachments[NEW_SESSION_KEY] = [];
   showToast(`${KIND_NAMES[session.kind] || '会话'}已创建并进入${KIND_NAMES[session.kind] || '会话'}列表。`);
   state.projectFilter = session.project || '';
-  state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; state.archivedView = ''; state.sessionQuery = '';
+  state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; clearArchivedView(); state.sessionQuery = '';
   $('session-search').value = '';
   closeNewSession();
   await refresh();
@@ -1374,7 +1488,7 @@ $('conflict-continue').addEventListener('click', async () => {
   const carried = state.attachments[NEW_SESSION_KEY] || [];
   state.attachments[NEW_SESSION_KEY] = [];
   closeNewSession();
-  state.projectFilter = project || ''; state.sessionTab = kind || 'scheduling'; state.selectedSession = sessionId; state.archivedView = ''; state.sessionQuery = '';
+  state.projectFilter = project || ''; state.sessionTab = kind || 'scheduling'; state.selectedSession = sessionId; clearArchivedView(); state.sessionQuery = '';
   $('session-search').value = '';
   // 附件同草稿一样随到旧会话输入框（追加在其已有附件后），不自动发送；须在 refresh 渲染前放好。
   if (carried.length) state.attachments[sessionId] = [...(state.attachments[sessionId] || []), ...carried];
@@ -1526,7 +1640,112 @@ projectCreateSubmit.addEventListener('click', () => submitProjectCreate(false));
 projectCreateRetry.addEventListener('click', () => submitProjectCreate(true));
 $('project-filter').addEventListener('change', event => { state.projectFilter = event.target.value; render(); });
 $('clear-project-filter').addEventListener('click', () => { state.projectFilter = ''; render(); });
-$('refresh').addEventListener('click', () => refresh({ force: true, clearError: true }));
+let manualRefreshing = false;
+let manualReloadScheduled = false;
+function formatRefreshTime(date = new Date()) {
+  const pad = value => String(value).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+function setRefreshButtonBusy(busy) {
+  const button = $('refresh');
+  if (!button) return;
+  button.disabled = busy;
+  if (busy) {
+    button.setAttribute('aria-busy', 'true');
+    button.textContent = '刷新中…';
+  } else {
+    button.removeAttribute('aria-busy');
+    button.textContent = '刷新';
+  }
+}
+async function forceRefreshDag() {
+  if (dagRefreshPromise) await dagRefreshPromise.catch(() => {});
+  lastDagListError = null;
+  await refreshDagTracked({ forceDetail: state.view === 'dag' });
+}
+async function refreshCurrentView() {
+  if (state.view === 'overview') {
+    refreshArchiveView();
+    await forceRefreshDag();
+    return;
+  }
+  if (state.view === 'dag') {
+    await forceRefreshDag();
+    if (lastDagListError) throw lastDagListError;
+    return;
+  }
+  if (state.view === 'admin') {
+    if (!$('admin-platform-models')?.hidden) {
+      lastAdminLoadError = null;
+      await admin.load();
+      if (lastAdminLoadError) throw lastAdminLoadError;
+    } else if (!$('admin-updates')?.hidden) {
+      lastUpdateCheckError = null;
+      await Promise.all([updateCheck?.run(), hubUpdateCheck?.run()]);
+      if (lastUpdateCheckError) throw lastUpdateCheckError;
+    } else if (!$('admin-environment')?.hidden) {
+      $('session-limit-retry')?.click();
+    }
+    return;
+  }
+  if (state.view === 'sessions') {
+    await sessionPlugins.load({ silent: true });
+    return;
+  }
+  if (state.view === 'devices') {
+    if (!isMacDevice && devices) {
+      lastDevicesLoadError = null;
+      await devices.onShow();
+      if (lastDevicesLoadError) throw lastDevicesLoadError;
+    }
+    return;
+  }
+  if (state.view === 'authorize') {
+    if ($('authorize-project')?.value && $('authorize-plan')?.value.trim()) {
+      $('authorize-load')?.click();
+    }
+    return;
+  }
+  void refreshDagTracked();
+}
+export async function manualRefresh({ timeoutMs = MANUAL_REFRESH_TIMEOUT_MS, reload = () => location.reload() } = {}) {
+  if (manualRefreshing || manualReloadScheduled) return false;
+  manualRefreshing = true;
+  setRefreshButtonBusy(true);
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error('刷新超时'), { name: 'TimeoutError', code: 'MANUAL_REFRESH_TIMEOUT' }));
+    }, timeoutMs);
+    timer?.unref?.();
+  });
+  deadline.catch(() => {});
+  try {
+    await Promise.race([
+      (async () => {
+        await refresh({ force: true, clearError: true, throwOnError: true, skipDag: true, timeoutMs });
+        await refreshCurrentView();
+      })(),
+      deadline,
+    ]);
+    clearTimeout(timer);
+    setRefreshButtonBusy(false);
+    manualRefreshing = false;
+    showToast(`已刷新 ${formatRefreshTime()}`);
+    return true;
+  } catch (error) {
+    clearTimeout(timer);
+    const reason = error?.message || '请求失败';
+    showActionError(`刷新失败：${reason}；正在重新加载页面…`);
+    if (!manualReloadScheduled) {
+      manualReloadScheduled = true;
+      try { sessionStorage.setItem(MANUAL_REFRESH_RELOAD_KEY, String(Date.now())); } catch { /* 隐私模式忽略 */ }
+      setTimeout(() => { reload(); }, 80);
+    }
+    return false;
+  }
+}
+$('refresh').addEventListener('click', () => { void manualRefresh(); });
 
 // 通知点击直达路由：支持非激活会话类型（normal / design vs 默认 scheduling）、冷开标签首轮快照等待，
 // 以及目标会话/卡片已不存在时安全落回总览并展示降级提示。
@@ -1545,7 +1764,7 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
   if (view === 'sessions') {
     if (!route.sessionId) {
       if (['normal', 'scheduling', 'design'].includes(route.sessionType)) state.sessionTab = route.sessionType;
-      state.archivedView = '';
+      clearArchivedView();
       showView('sessions');
       render();
       return { found: true, located: true, fallback: false, view: 'sessions' };
@@ -1566,7 +1785,7 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
     }
     state.sessionTab = kind;
     state.selectedSession = target.id;
-    state.archivedView = '';
+    clearArchivedView();
     state.sessionQuery = '';
     if ($('session-search')) $('session-search').value = '';
     if (route.permissionId && document.activeElement && !document.activeElement.isComposing) {
@@ -1625,6 +1844,9 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
       : null;
     (nodeEl || overviewRunEl)?.scrollIntoView?.({ block: 'nearest' });
     return { found: true, located: true, fallback: false, view: 'overview', runId: route.runId };
+  }
+  if (dag?.openRun?.(route.runId, route.nodeId)) {
+    return { found: true, located: true, fallback: false, view: state.view, runId: route.runId };
   }
   const openBtn = document.querySelector(`[data-dag-open="${rid}"]`);
   if (openBtn) {
@@ -1691,7 +1913,7 @@ window.__nomotoRouteNotification = ({ view, route } = {}) => {
 // 活跃会话走独立轻量轮询 GET /api/scheduling-sessions，全站重接口每 2 秒独立后台刷新。
 let pollTick = 0;
 setInterval(() => {
-  if (document.hidden) return;
+  if (document.hidden || manualReloadScheduled) return;
   pollTick += 1;
   const selected = activeWorkspaceSession();
   if (selected && (selected.turnStartedAt || selected.busy)) {

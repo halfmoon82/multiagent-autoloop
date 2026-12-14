@@ -6,11 +6,11 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { createController, HUB_TERMINAL } from './dag-controller.mjs';
+import { createController, HUB_TERMINAL, verificationTail } from './dag-controller.mjs';
 import { createGhAdapter } from './dag-gh.mjs';
 import { acquireControllerLock } from './dag-lock.mjs';
 import { createPublisher } from './dag-publish.mjs';
-import { ROOT_NODE, belongsToRoot, createRunStore, isTerminal } from './dag-run.mjs';
+import { ROOT_NODE, belongsToRoot, createRunStore, isTerminal, RECEIPT_DIAG_CATEGORIES, redactDiagText } from './dag-run.mjs';
 import { TERMINAL_STATUS_LABELS } from './node-events.mjs';
 import { registerSessionArtifact, validateArtifactPath } from './artifacts.mjs';
 import { SessionArchive } from './session-archive.mjs';
@@ -121,7 +121,16 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
       const receipts = (hubRun.events || []).filter(e => /\.advance$/.test(e?.type || '')).map(e => {
         try { return JSON.parse(e.detail); } catch { /* 非 JSON：尝试 key=value 纯文本回执 */ }
         const parsed = parsePlainReceipt(e.detail);
-        return parsed ?? { malformed: true };
+        if (parsed) return parsed;
+        const item = { malformed: true };
+        try {
+          const raw = typeof e?.detail === 'string' ? e.detail : '';
+          Object.defineProperties(item, {
+            rawLength: { value: raw.length, enumerable: false, configurable: true },
+            sample: { value: redactDiagText(raw, 160), enumerable: false, configurable: true },
+          });
+        } catch { /* 只读诊断元数据异常静默降级 */ }
+        return item;
       });
       return { status: status === 'nothing' ? 'done' : status, receipts, hubRun: hubRun.run };
     },
@@ -147,15 +156,51 @@ export function detectVerifyCommand(cwd) {
   return { command: 'npm', args: ['test'], label: 'npm test' };
 }
 
-export const defaultRunTests = cwd => new Promise(resolve => {
+export const defaultRunTests = (cwd, { timeoutMs = 20 * 60 * 1000 } = {}) => new Promise(resolve => {
   const home = mkdtempSync(path.join(tmpdir(), 'dag-test-home-'));
   const { command, args, label } = detectVerifyCommand(cwd);
   execFile(command, args, {
-    cwd, timeout: 20 * 60 * 1000, maxBuffer: 32 * 1024 * 1024,
+    cwd, timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024,
     env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME: home, TMPDIR: tmpdir(), NODE_OPTIONS: '' },
-  }, (error, stdout) => {
+  }, (error, stdout, stderr) => {
     rmSync(home, { recursive: true, force: true });
-    resolve({ exitCode: error ? (typeof error.code === 'number' ? error.code : 1) : 0, tail: `[verify] ${label}\n${String(stdout).slice(-2000)}` });
+    const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
+    const timedOut = Boolean(error && (error.killed === true || error.code === 'ETIMEDOUT'));
+    const signal = typeof error?.signal === 'string' && error.signal ? error.signal : null;
+    const meta = timedOut && signal
+      ? `, timeout/signal=${signal}`
+      : timedOut
+        ? ', timeout'
+        : signal
+          ? `, signal=${signal}`
+          : '';
+    const header = `[verify] ${label} (exit=${exitCode}${meta})`;
+    const errClean = String(stderr ?? '').trim() ? verificationTail(String(stderr)).trimEnd() : '';
+    const outClean = String(stdout ?? '').trim() ? verificationTail(String(stdout)).trimEnd() : '';
+    const budget = Math.max(0, 2000 - header.length - 1);
+    let body = '';
+    if (errClean && outClean) {
+      const errHeader = '[stderr]\n';
+      const outHeader = '\n[stdout]\n';
+      const avail = Math.max(0, budget - errHeader.length - outHeader.length);
+      const minOut = Math.min(outClean.length, Math.floor(avail * 0.35));
+      const errAlloc = Math.min(errClean.length, Math.max(0, avail - minOut));
+      const outAlloc = Math.min(outClean.length, Math.max(0, avail - errAlloc));
+      body = `${errHeader}${errClean.slice(-errAlloc)}${outHeader}${outClean.slice(-outAlloc)}`;
+    } else if (errClean) {
+      const errHeader = '[stderr]\n';
+      body = `${errHeader}${errClean.slice(-Math.max(0, budget - errHeader.length))}`;
+    } else if (outClean) {
+      body = outClean.slice(-budget);
+    }
+    const tail = (body ? `${header}\n${body}` : header).slice(0, 2000);
+    resolve({
+      exitCode,
+      command: label,
+      ...(timedOut ? { timedOut: true } : {}),
+      ...(signal ? { signal } : {}),
+      tail,
+    });
   });
 });
 
@@ -438,6 +483,28 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
       const reason = state === 'accepted'
         ? null
         : String(pub.blockedReason || pub.lastError || pub.waiting?.reason || rootRun?.cancelReason || '未完成验收').trim();
+      let receiptDiag = null;
+      try {
+        const rawDiag = pub.lastReceiptDiag ?? devRun?.hub?.receiptDiag ?? revRun?.hub?.receiptDiag ?? null;
+        if (rawDiag && typeof rawDiag === 'object') {
+          const category = RECEIPT_DIAG_CATEGORIES.includes(rawDiag.category) ? rawDiag.category : 'unknown';
+          receiptDiag = {
+            at: rawDiag.at ?? null,
+            hubRunId: rawDiag.hubRunId ?? null,
+            hubRun: Number.isInteger(rawDiag.hubRun) ? rawDiag.hubRun : null,
+            hubState: redactDiagText(String(rawDiag.hubState || 'unknown'), 40) || 'unknown',
+            receiptCount: Number.isInteger(rawDiag.receiptCount) ? rawDiag.receiptCount : 0,
+            category,
+            reason: redactDiagText(String(rawDiag.reason || ''), 200),
+            sample: redactDiagText(String(rawDiag.sample || ''), 200),
+          };
+        }
+      } catch {
+        receiptDiag = {
+          at: null, hubRunId: null, hubRun: null, hubState: 'unknown',
+          receiptCount: 0, category: 'unknown', reason: 'diag-unavailable', sample: '',
+        };
+      }
       return {
         nodeId,
         title: String(node.title || nodeId).trim(),
@@ -450,6 +517,7 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
         reviewStatus,
         tests,
         reason,
+        receiptDiag,
       };
     });
 
@@ -477,6 +545,17 @@ export function collectFinalReportData({ rootRun, nodeRuns = [], deliverables = 
       action: change.action || (target ? `换打法切换至 ${target}` : `升档/换打法重派（${change.role || 'dev'}）`),
       result: change.result || (change.to ? `已切换至 ${change.to}` : '已触发重派'),
       at: change.at || null,
+    });
+  }
+  for (const node of nodes) {
+    if (!node.receiptDiag) continue;
+    const diag = node.receiptDiag;
+    addAction({
+      nodeId: node.nodeId,
+      trigger: `回执缺失诊断（${diag.category}）`,
+      action: `Hub 轮次终态（${diag.hubState}，receipts=${diag.receiptCount}）无生效 advance`,
+      result: diag.reason || diag.category,
+      at: Number.isFinite(diag.at) ? new Date(diag.at).toISOString() : (diag.at || null),
     });
   }
   for (const [nodeId, pub] of Object.entries(pubNodes)) {
@@ -576,7 +655,10 @@ export function renderFinalReportMarkdown(data, { reportPath = null, reportSha25
         ? node.prs.map(item => `${item.prUrl}（${item.kind} · ${item.state}）`).join('、')
         : node.prUrl ? `${node.prUrl}${node.prState ? `（${node.prState}）` : ''}` : '无 PR';
       const revText = `${node.reviewStatus}${node.reviewSha ? ` @ \`${node.reviewSha}\`` : ''}`;
-      lines.push(`- **\`${node.nodeId}\`**（${node.title}）· 状态：\`${node.state}\` · PR：${prText} · 审阅：${revText} · 验证：${node.tests}`);
+      const diagText = node.receiptDiag
+        ? ` · 回执诊断：\`${node.receiptDiag.category}\`${node.receiptDiag.reason ? `（${node.receiptDiag.reason}）` : ''}`
+        : '';
+      lines.push(`- **\`${node.nodeId}\`**（${node.title}）· 状态：\`${node.state}\` · PR：${prText} · 审阅：${revText} · 验证：${node.tests}${diagText}`);
     }
   } else {
     lines.push('- 无业务节点记录');

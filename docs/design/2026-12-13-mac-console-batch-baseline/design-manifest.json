@@ -1,0 +1,119 @@
+{
+  "schema": 1,
+  "designId": "mac-console-batch-2026-12-13",
+  "artifacts": [
+    {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/refs/header-refresh.html",
+      "sha256": "3cb8dca6b04eac1e61f9a09504b3afa08acf401dfc67b71a28f185740bd1827c"
+    },
+    {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/refs/reply-copy-block.html",
+      "sha256": "74d1993125b7ee50fe083e59ccb2e859bcfa0f93129178806ee059f9630e342e"
+    },
+    {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/refs/app-reconnect-escape.html",
+      "sha256": "e68ba70de5e73f4cb15a34d9037941c09716bb351035ec95a986ff47e95c77f1"
+    },
+    {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/refs/app-light-contrast.html",
+      "sha256": "b9222f222c076cbfcf13650e612bd6bd06a14c37ac9c53856c8b17ca2d21ecd8"
+    },
+    {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design.verify.mjs",
+      "sha256": "4ca9f72d7a527b482478a2ae4ef95cbae71d95ed77a0607f767b3dab493b0a61"
+    },
+    {
+      "path": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design-fallback.mjs",
+      "sha256": "0423066ccf3d27c6bf532966bf31622a4eba75e91a3f55cc883344ad8699c27f"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design.verify.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-13-mac-console-batch-baseline/verifiers/batch-design-fallback.mjs",
+  "surfaces": [
+    {
+      "id": "header-refresh",
+      "route": "header#refresh",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "idle",
+        "refreshing",
+        "refreshed",
+        "failed-reload"
+      ],
+      "interactions": [
+        "click-shows-refreshing",
+        "reload-current-view",
+        "success-toast-time",
+        "fallback-page-reload"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-mac-console-batch-baseline/refs/header-refresh.html"
+      ]
+    },
+    {
+      "id": "reply-copy-block",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "default",
+        "copied",
+        "copy-failed",
+        "plain-quote"
+      ],
+      "interactions": [
+        "copy-block-web",
+        "copy-block-app",
+        "copy-full-text",
+        "copy-failure-feedback"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-mac-console-batch-baseline/refs/reply-copy-block.html"
+      ]
+    },
+    {
+      "id": "app-reconnect-escape",
+      "route": "#reconnect",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "unreachable",
+        "retrying",
+        "retry-failed",
+        "console-switcher"
+      ],
+      "interactions": [
+        "app-retry-feedback",
+        "app-retry-always-probes",
+        "app-reconnect-switch-console"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-mac-console-batch-baseline/refs/app-reconnect-escape.html"
+      ]
+    },
+    {
+      "id": "app-light-contrast",
+      "route": "#sessions",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "challenge-running",
+        "challenge-done-failed",
+        "notify-controls"
+      ],
+      "interactions": [
+        "challenge-steps-light",
+        "notify-light-tokens"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-mac-console-batch-baseline/refs/app-light-contrast.html"
+      ]
+    }
+  ]
+}

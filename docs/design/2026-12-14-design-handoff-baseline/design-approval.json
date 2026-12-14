@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "designDigest": "752547e4f4924d772418368c4ef14346a40410202853212aa4d60d2dfaf5cfcd",
+  "confirmedAt": "2026-12-14T00:58:23Z",
+  "confirmedBy": "主人",
+  "decisionRef": "conversation:64c60e35-9068-4585-a89d-79eff2b67493 第 36 轮主人认可「创建设计会话」样稿；card:426 2026-12-14T00:58:23Z 主人选「第二版可以，按这个做」（派发调度会话按钮第二版）",
+  "note": "主人确认两面样稿：design-gate-jump（体检撞设计门禁一键建设计会话）与 design-dispatch-button 第二版（与「确认计划 · 放行落盘」同位二选一，条件不具备置灰、具备变绿）。"
+}

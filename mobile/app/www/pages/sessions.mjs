@@ -12,7 +12,7 @@ const loadQuestionModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
   : () => import('../src/features/question-group/index.mjs');
 
-// 口令解析（网页/App 共用模块，与其余 feature 一样按需加载）：加载失败时退回纯文本气泡。
+// 回复复制（网页/App 共用模块，按需加载）：加载失败时退回纯文本气泡。
 const loadPassphraseModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
   : () => import('../src/features/passphrase/index.mjs');
@@ -243,7 +243,14 @@ export function originalPromptText(value) {
 const SUMMARY_MAX = 240;
 // 与 src/session-archive.mjs 的 archiveSearchSummary 同口径（契约测试守门）：只取存档已有元数据，不遍历全文、不建索引。
 export function archiveSearchSummary(record) {
-  const messages = Array.isArray(record?.messages) ? record.messages : [];
+  const hasMessages = Array.isArray(record?.messages);
+  if (!hasMessages && record?.searchSummary && typeof record.searchSummary === 'object') {
+    const title = (flatText(record.searchSummary.title) || flatText(record?.taskTitle)
+      || flatText(originalPromptText(record?.prompt || ''))).slice(0, 120);
+    const summary = flatText(record.searchSummary.summary || '').slice(0, SUMMARY_MAX);
+    return { title, summary };
+  }
+  const messages = hasMessages ? record.messages : [];
   const firstUser = messages.find(message => message?.role === 'user' && message.text);
   const lastAgent = [...messages].reverse().find(message => message?.role !== 'user' && message?.text);
   const title = (flatText(record?.searchSummary?.title) || flatText(record?.taskTitle)
@@ -277,7 +284,7 @@ export function searchSessionList({ query = '', sessions = [], archives = [], ra
   for (const item of Array.isArray(archives) ? archives : []) {
     if (kind !== 'all' && item?.kind !== kind) continue;
     const raw = rawById.get(item.id) || null;
-    const summary = raw ? archiveSearchSummary(raw) : null;
+    const summary = raw && !raw.summaryError ? archiveSearchSummary(raw) : null;
     const degraded = !summary?.summary;
     const sources = sourcesOf([
       ['标题', summary?.title || item.title],
@@ -860,8 +867,10 @@ export function mount(ctx) {
     while (hooks.currentView()?.type === 'sessions') hooks.popView();
     if (name !== 'list' && typeof hooks.pushView === 'function') hooks.pushView({ type: 'sessions', view: name, ...(navId ? { id: navId } : {}) });
   };
+  let archiveOpenSeq = 0;
   const showView = (name, { navId = null } = {}) => {
     if (name !== 'detail' && titleDialog.open) titleDialog.close();
+    if (name !== 'archive') archiveOpenSeq += 1;
     syncNavStack(name, navId);
     state.view = name;
     sessionPlugins?.enter(name === 'detail' ? navId : null);
@@ -1124,19 +1133,7 @@ export function mount(ctx) {
         button.style.minHeight = '28px';
         button.style.lineHeight = '1.15';
       }
-      if (action.id === 'design-challenge') {
-        if (action.color === 'green') {
-          button.style.background = '#12805c';
-          button.style.borderColor = '#0e6a4c';
-          button.style.color = '#fff';
-        } else {
-          button.style.background = '#2a2f3a';
-          button.style.borderColor = '#3a404d';
-          button.style.color = '#9aa3b2';
-          button.style.opacity = '0.85';
-        }
-        if (action.reason) button.title = action.reason;
-      }
+      if (action.id === 'design-challenge' && action.reason) button.title = action.reason;
       button.addEventListener('click', event => {
         event.stopPropagation();
         if (action.id === 'approve-plan') void approvePlan(session, button);
@@ -1155,7 +1152,6 @@ export function mount(ctx) {
       reasonBox.style.padding = '0';
       reasonBox.style.fontSize = '10.5px';
       reasonBox.style.lineHeight = '1.15';
-      reasonBox.style.color = '#8e98a8';
       reasonBox.style.whiteSpace = 'nowrap';
       reasonBox.style.overflow = 'hidden';
       reasonBox.style.textOverflow = 'ellipsis';
@@ -1167,10 +1163,6 @@ export function mount(ctx) {
     }
     if (Array.isArray(challengeAction?.steps) && challengeAction.steps.length && challengeAction.status === 'running') {
       const strip = node('div', { className: 'sessions-challenge-steps', attrs: { 'data-challenge-steps': session.id } });
-      strip.style.display = 'grid';
-      strip.style.gridTemplateColumns = '1fr';
-      strip.style.gap = '6px';
-      strip.style.marginTop = '8px';
       for (const step of challengeAction.steps) {
         const icon = step.state === 'done' ? '✓' : step.state === 'now' ? '●' : step.state === 'failed' ? '✗' : '○';
         const stepEl = node('div', {
@@ -1178,11 +1170,6 @@ export function mount(ctx) {
           attrs: { 'data-step': step.key || '', 'data-step-state': step.state || 'pending' },
           text: `${icon} ${step.label}${step.detail ? ` · ${step.detail}` : ''}`,
         });
-        stepEl.style.padding = '6px 8px';
-        stepEl.style.borderRadius = '8px';
-        stepEl.style.fontSize = '12px';
-        stepEl.style.border = '1px solid #2b313e';
-        stepEl.style.background = step.state === 'done' ? '#18362a' : step.state === 'now' ? '#362a16' : '#171a21';
         strip.appendChild(stepEl);
       }
       wrap.appendChild(strip);
@@ -1893,22 +1880,42 @@ export function mount(ctx) {
   }
 
   // ---- 消息：虚拟列表 + 流式跟随 + 长按菜单 ----
-  // 口令一键复制：回复里「」/『』括起的口令段附「复制」小按钮，复制内文（不含引号），与网页同口径。
   function bubbleContent(message) {
-    const bubble = node('p', { className: 'sessions-bubble' });
-    if (message.role === '主人') { bubble.textContent = message.text || ''; return bubble; }
-    const parts = passphraseModel ? passphraseModel.splitPassphrases(message.text || '') : [{ type: 'text', text: message.text || '' }];
-    for (const part of parts) {
-      if (part.type !== 'passphrase') { bubble.appendChild(document.createTextNode(part.text)); continue; }
-      const wrap = node('span', { className: 'passphrase' }, [document.createTextNode(`「${part.value}」`)]);
-      const button = node('button', { type: 'button', className: 'copy-phrase', text: '复制', attrs: { title: '复制这句口令（不含引号）' } });
-      button.addEventListener('click', async () => {
-        const ok = await copyText(part.value);
-        button.textContent = ok ? '已复制' : '复制失败';
-        setTimeout(() => { button.textContent = '复制'; }, 1200);
-      });
-      wrap.appendChild(button);
-      bubble.appendChild(wrap);
+    const bubble = node('div', { className: 'sessions-bubble' });
+    if (message.role === '主人' || !passphraseModel) { bubble.textContent = message.text || ''; return bubble; }
+    for (const part of passphraseModel.splitCopyBlocks(message.text)) {
+      if (part.type === 'copy-block') {
+        const button = node('button', { className: 'copy-block-button', text: '复制', attrs: { type: 'button', 'aria-live': 'polite' } });
+        const box = node('div', { className: 'copy-block' }, [
+          node('div', { className: 'copy-block-bar' }, [node('span', { className: 'copy-block-language', text: part.language }), button]),
+          node('pre', { text: part.text }),
+        ]);
+        let reset;
+        button.addEventListener('click', async () => {
+          const ok = await passphraseModel.copyReplyText(part.text);
+          clearTimeout(reset);
+          button.textContent = ok ? '已复制' : '复制失败';
+          box.classList.toggle('copy-block-failed', !ok);
+          reset = setTimeout(() => {
+            button.textContent = '复制';
+            box.classList.remove('copy-block-failed');
+          }, 1200);
+        });
+        bubble.appendChild(box);
+        continue;
+      }
+      for (const phrase of passphraseModel.splitPassphrases(part.text)) {
+        if (phrase.type === 'text') { bubble.appendChild(document.createTextNode(phrase.text)); continue; }
+        const wrap = node('span', { className: 'passphrase' }, [document.createTextNode(`「${phrase.value}」`)]);
+        const button = node('button', { className: 'copy-phrase', text: '复制', attrs: { type: 'button', title: '复制这句口令（不含引号）' } });
+        button.addEventListener('click', async () => {
+          const ok = await copyText(phrase.value);
+          button.textContent = ok ? '已复制' : '复制失败';
+          setTimeout(() => { button.textContent = '复制'; }, 1200);
+        });
+        wrap.appendChild(button);
+        bubble.appendChild(wrap);
+      }
     }
     return bubble;
   }
@@ -2108,28 +2115,61 @@ export function mount(ctx) {
   artifactsBtn.addEventListener('click', () => { ctx.hooks?.openSessionArtifacts?.(state.session?.id); });
 
   // ---- 归档只读与恢复 ----
+  // shortcut: 移动端会话页最多缓存最近 32 条已打开归档转录, 超出按 FIFO 淘汰重取
+  const archiveTranscriptCache = new Map();
   async function openArchive(record) {
     if (!reader) return;
-    state.archiveRecord = record;
-    const detail = reader.archiveDetail(record);
-    archiveBody.replaceChildren();
-    if (detail.empty) archiveBody.appendChild(node('p', { className: 'hint', text: detail.reason || '会话存档不存在或数据缺失' }));
-    else {
-      archiveBody.appendChild(node('h2', { text: detail.projectLabel || '已归档会话' }));
-      archiveBody.appendChild(node('p', { className: 'sessions-meta', text: `${detail.endStatusLabel || '未知'} · ${detail.transcriptCount} 条转录 · 只读` }));
-      const box = node('div', { className: 'sessions-archive-transcript' });
-      for (const message of detail.messages.items || []) {
-        box.appendChild(node('p', { className: 'sessions-archive-line', text: `${message.role}：${message.text}` }));
+    const seq = ++archiveOpenSeq;
+    const id = record?.id;
+    let resolved = record;
+    let loadError = '';
+    let notFound = false;
+    if (id && !Array.isArray(record?.messages) && typeof reader.readArchive === 'function') {
+      const cached = archiveTranscriptCache.get(id);
+      const stamp = record?.updatedAt || record?.closedAt || '';
+      if (cached && (!stamp || !cached.stamp || cached.stamp === stamp)) {
+        resolved = { ...record, ...cached.session };
+      } else {
+        const loaded = await reader.readArchive(id);
+        if (seq !== archiveOpenSeq) return;
+        if (loaded?.session) {
+          archiveTranscriptCache.delete(id);
+          archiveTranscriptCache.set(id, { session: loaded.session, stamp: stamp || loaded.session.updatedAt || loaded.session.closedAt || '' });
+          while (archiveTranscriptCache.size > 32) archiveTranscriptCache.delete(archiveTranscriptCache.keys().next().value);
+          resolved = { ...record, ...loaded.session };
+        } else {
+          loadError = loaded?.error || '转录读取失败，请返回重试';
+          notFound = Boolean(loaded?.notFound);
+        }
       }
-      archiveBody.appendChild(box);
+    }
+    state.archiveRecord = notFound ? null : resolved;
+    const detail = reader.archiveDetail(notFound ? null : resolved);
+    archiveBody.replaceChildren();
+    if (detail.empty) archiveBody.appendChild(node('p', { className: 'hint', text: loadError || detail.reason || '会话存档不存在或数据缺失' }));
+    else {
+      const count = Array.isArray(resolved?.messages)
+        ? detail.transcriptCount
+        : (Number.isInteger(resolved?.transcriptCount) && resolved.transcriptCount >= 0 ? resolved.transcriptCount : detail.transcriptCount);
+      archiveBody.appendChild(node('h2', { text: detail.projectLabel || '已归档会话' }));
+      archiveBody.appendChild(node('p', { className: 'sessions-meta', text: `${detail.endStatusLabel || '未知'} · ${count} 条转录 · 只读` }));
+      if (loadError) {
+        archiveBody.appendChild(node('p', { className: 'status error', text: loadError }));
+      } else {
+        const box = node('div', { className: 'sessions-archive-transcript' });
+        for (const message of detail.messages.items || []) {
+          box.appendChild(node('p', { className: 'sessions-archive-line', text: `${message.role}：${message.text}` }));
+        }
+        archiveBody.appendChild(box);
+      }
     }
     archiveRestore.hidden = Boolean(detail.empty);
     archiveResume.hidden = Boolean(detail.empty);
-    archiveArtifacts.hidden = Boolean(detail.empty) || !record?.id;
-    renderResumePlatform(record);
-    showView('archive', { navId: record.id });
+    archiveArtifacts.hidden = Boolean(detail.empty) || !resolved?.id;
+    renderResumePlatform(resolved);
+    showView('archive', { navId: record?.id });
     // 平台清单每次进入存档页刷新一次；读取失败保留「默认」，不阻断继续调度。
-    if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; if (state.archiveRecord === record) renderResumePlatform(record); }).catch(() => {});
+    if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; if (state.archiveRecord === resolved) renderResumePlatform(resolved); }).catch(() => {});
   }
   let archivePlatformSignature = '';
   function renderResumePlatform(record) {

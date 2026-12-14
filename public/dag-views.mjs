@@ -135,10 +135,44 @@ export function renderDagOverview(details = [], context = null) {
   });
 }
 
+function historyNodeCount(detail) {
+  if (Array.isArray(detail?.run?.nodes)) return detail.run.nodes.filter(node => node.id !== '__root__').length;
+  const ms = detail?.run?.mobileSummary;
+  if (Number.isInteger(ms?.nodeCount)) return ms.nodeCount;
+  if (Number.isInteger(ms?.ring?.summary?.nodeCount)) return ms.ring.summary.nodeCount;
+  if (Array.isArray(ms?.ring?.nodes)) return ms.ring.nodes.length;
+  return 0;
+}
+function historyUsageText(detail) {
+  if (Array.isArray(detail?.nodeRuns)) return formatUsage(sumUsage(detail.nodeRuns));
+  const ms = detail?.run?.mobileSummary;
+  const summaryUsage = reportedText(ms?.usageText, ms?.ring?.summary?.usageText);
+  return summaryUsage === '未上报' ? formatUsage(sumUsage([])) : summaryUsage;
+}
+
 // 运行详情：与串行链共用 renderProgressDetail，只是数据来自 DAG 详情与波次。
-export function renderDagDetail(detail, { selectedNode = '', slotNote = {} } = {}) {
-  const view = dagView(detail);
+export function renderDagDetail(detail, { selectedNode = '', slotNote = {}, detailLoading = false, detailError = '' } = {}) {
   const run = detail.run;
+  if (detail.summaryOnly) {
+    const root = el('div', 'dag-detail'); root.dataset.dagRun = run.runId;
+    const heading = el('div', 'page-heading compact-heading');
+    const left = el('div'); const tl = el('div', 'title-with-badge');
+    tl.append(el('h2', '', planTitle(detail)), badge(run.status || '已结束'));
+    left.append(tl, el('p', 'subtle', `${projectName(run.project)} · ${historyNodeCount(detail)} 节点 · ${historyUsageText(detail)}`));
+    heading.append(left);
+    const body = el('section', 'panel');
+    if (detailError) {
+      body.append(el('p', 'subtle', `历史详情加载失败：${detailError}`));
+      const retry = el('button', 'button secondary', '重试加载详情');
+      retry.type = 'button'; retry.dataset.dagDetailRetry = run.runId;
+      body.append(retry);
+    } else {
+      body.append(el('p', 'subtle', detailLoading ? '正在补齐历史运行详情…' : '正在准备历史运行详情…'));
+    }
+    root.append(heading, body);
+    return root;
+  }
+  const view = dagView(detail);
   const active = isDagActive(run);
   const cancelRequested = Boolean(run.publish?.cancelRequested);
   return renderProgressDetail(view, {
@@ -149,15 +183,23 @@ export function renderDagDetail(detail, { selectedNode = '', slotNote = {} } = {
   });
 }
 
-export function renderDagHistory(details = []) {
+export function renderDagHistory(details = [], { open = false } = {}) {
   const done = details.filter(detail => !isDagActive(detail.run));
   const panel = el('section', 'panel history-runs'); const toggle = el('button', '', ''); toggle.type = 'button'; toggle.dataset.dagHistoryToggle = '1';
   toggle.append(el('span', '', '历史 DAG 运行'), el('small', '', `已结束 ${done.length} 个 · 默认折叠 · 不自动清理`), el('span', '', '⌄'));
-  const list = el('div'); list.id = 'dag-history-list'; list.hidden = true;
+  const list = el('div'); list.id = 'dag-history-list'; list.hidden = !open;
+  if (!open) {
+    // 折叠态不计算节点/用量也不渲染 .history-row 卡片，仅保留轻量 runId 占位供外部路由探测
+    for (const detail of done) {
+      const marker = el('span'); marker.hidden = true; marker.dataset.dagOpen = detail.run.runId;
+      list.append(marker);
+    }
+    panel.append(toggle, list); return panel;
+  }
   if (!done.length) list.append(el('div', 'empty', '还没有已结束的 DAG 运行。'));
   for (const detail of done) {
-    const nodes = buildDagNodes(detail); const row = el('button', 'history-row'); row.type = 'button'; row.dataset.dagOpen = detail.run.runId;
-    row.append(el('strong', '', planTitle(detail)), el('span', '', `${detail.run.status} · ${projectName(detail.run.project)} · ${nodes.length} 节点`), el('span', 'history-usage', formatUsage(sumUsage(detail.nodeRuns || []))), el('span', '', '查看节点 →'));
+    const row = el('button', 'history-row'); row.type = 'button'; row.dataset.dagOpen = detail.run.runId;
+    row.append(el('strong', '', planTitle(detail)), el('span', '', `${detail.run.status} · ${projectName(detail.run.project)} · ${historyNodeCount(detail)} 节点`), el('span', 'history-usage', historyUsageText(detail)), el('span', '', '查看节点 →'));
     list.append(row);
   }
   panel.append(toggle, list); return panel;

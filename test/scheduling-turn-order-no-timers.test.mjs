@@ -480,6 +480,12 @@ test('后台 202 异步 createNow 失败（stage==="failed"）自动向项目活
   assert.equal(schedulingSessions.list()[0].status, 'idle');
 
   let allowFail = false;
+  // 建链失败必须确定地发生在「已经返回 202」之后：若在等待窗口内就抛错，
+  // Promise.race 会先拿到拒绝、直接回错误码（快速失败本身是合理行为），
+  // 本用例就会随机器速度在 CI 上时红时绿（2026-12-13 主干与多个 PR 必红）。
+  // 用闸门把失败推迟到两次 202 断言之后再触发。
+  let releaseCreationFailure = () => {};
+  const creationFailureGate = new Promise(resolve => { releaseCreationFailure = resolve; });
   const baseStore = createRunStore({ directory: path.join(home, 'dag-runs') });
   const store = {
     ...baseStore,
@@ -487,7 +493,9 @@ test('后台 202 异步 createNow 失败（stage==="failed"）自动向项目活
     listRuns: () => baseStore.listRuns(),
     createRun: () => {
       if (!allowFail) throw new Error('unexpected sync createRun');
-      throw new Error('设计预检或镜像构建失败 https://user:ghp_1234567890abcdef@github.com/org/repo.git');
+      return creationFailureGate.then(() => {
+        throw new Error('设计预检或镜像构建失败 https://user:ghp_1234567890abcdef@github.com/org/repo.git');
+      });
     },
   };
   const dagService = createDagService({
@@ -527,6 +535,7 @@ test('后台 202 异步 createNow 失败（stage==="failed"）自动向项目活
   assert.equal(first202.status, 202);
   assert.equal(first202.body.creating, true);
   assert.equal(second202.status, 202);
+  releaseCreationFailure();
 
   const waitUntil = async (predicate, timeoutMs = 2000) => {
     const deadline = Date.now() + timeoutMs;
