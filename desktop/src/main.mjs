@@ -975,13 +975,16 @@ export function createDesktopNotificationCenter({
       status: 'triggered',
     });
     notif.on?.('failed', (_ev, errMsg) => {
+      const tracker = consoleInfo && perConsole.get(consoleInfo.id);
+      if (tracker && descriptor.kind === 'todo-summary') tracker.pendingStartup = true;
+      else tracker?.notified.delete(descriptor.key);
       deliveryLog.update(logEntry.id, {
         status: 'failed',
         deliveredAt: new Date().toISOString(),
-        permission: 'denied',
+        permission: permissionState,
         error: errMsg ? String(errMsg) : 'notification-failed',
       });
-      updatePermissionState('denied', { authorizationStatus: 'deliveryFailed', source: 'electron-event' });
+      void refreshNotificationPermission({ recheckAfterSettings: true });
     });
     notif.on?.('show', () => {
       // macOS 静音/未授权时 Electron 仍可能触发 show 回调；仅记录投递事件，不覆盖权威权限探针结论。
@@ -1113,26 +1116,30 @@ export function createDesktopNotificationCenter({
           onStateChange();
           return;
         }
-        tracker.seeded = true;
-        for (const d of descriptors) tracker.notified.add(d.key);
         const startupSummary = buildStartupPendingSummaryDescriptor({
           consoleInfo,
           pendingCards,
           pendingDesignConfirms,
           pendingPermCount,
         });
-        if (startupSummary) {
-          showNativeNotification(consoleInfo, startupSummary);
-        }
+        if (startupSummary && !showNativeNotification(consoleInfo, startupSummary)) return;
+        tracker.seeded = true;
+        for (const d of descriptors) tracker.notified.add(d.key);
         onStateChange();
         return;
+      }
+
+      if (tracker.pendingStartup && pollComplete) {
+        const summary = buildStartupPendingSummaryDescriptor({ consoleInfo, pendingCards, pendingDesignConfirms, pendingPermCount });
+        tracker.pendingStartup = false;
+        if (summary && !showNativeNotification(consoleInfo, summary)) tracker.pendingStartup = true;
       }
 
       for (const descriptor of descriptors) {
         if (isQuitting || !bindingStore.isBound(consoleId)) break;
         if (tracker.notified.has(descriptor.key)) continue;
         tracker.notified.add(descriptor.key);
-        showNativeNotification(consoleInfo, descriptor);
+        if (!showNativeNotification(consoleInfo, descriptor)) tracker.notified.delete(descriptor.key);
       }
       onStateChange();
     } finally {
