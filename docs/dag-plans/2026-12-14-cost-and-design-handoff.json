@@ -1,8 +1,9 @@
 {
   "plan_id": "2026-12-14-cost-and-design-handoff",
   "title": "费用部分未上报改写已知+估算+未上报轮数（#862）、体检撞设计门禁一键建设计会话（#1009）、设计会话一键派发调度会话（#1010）",
-  "status": "draft",
-  "decisionRef": "card:424 主人 2026-12-14T00:27:42Z 选「三项合成一个计划：按钮先出样稿给你确认，确认后排在体检任务和巡检修复之后自动开工」；费用口径 decision-cost-partial-known-estimate-20261213；按钮需求 decision-design-gate-jump-and-dispatch-button-20261214；revision 2：主人 2026-12-14T00:36Z 第 36 轮「第一块关于创建设计会话没问题……派发调度会话按钮就放在确认计划落盘的同一个位置……条件不具备时可以置灰，条件具备之后再变绿」",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-14",
+  "decisionRef": "card:424 主人 2026-12-14T00:27:42Z 选「三项合成一个计划：按钮先出样稿给你确认，确认后排在体检任务和巡检修复之后自动开工」；费用口径 decision-cost-partial-known-estimate-20261213；按钮需求 decision-design-gate-jump-and-dispatch-button-20261214；revision 2：主人 2026-12-14T00:36Z 第 36 轮「第一块关于创建设计会话没问题……派发调度会话按钮就放在确认计划落盘的同一个位置……条件不具备时可以置灰，条件具备之后再变绿」；确认：card:426 主人 2026-12-14T00:58:23Z 选「第二版可以，按这个做」",
   "optionalHighRiskActions": [],
   "revision": 2,
   "design": {
