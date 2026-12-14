@@ -200,9 +200,11 @@ export function refreshSessions({ force = false, throwOnError = false, timeoutMs
       applyIncomingSessions(sessions);
       if (state.snapshot) render();
       else renderSessionsStandalone();
+      return true;
     } catch (error) {
       if (throwOnError && seq === sessionPollSeq) throw error;
       /* 会话轻刷单次失败不打断界面，由下一拍或全量刷新兜底 */
+      return false;
     }
     finally {
       sessionPollGate.end(token);
@@ -271,7 +273,11 @@ export function refresh(options = {}) {
       const dagVisibleView = state.view === 'overview' || state.view === 'dag';
       render(); if (!skipDag && (!background || dagVisibleView)) void refreshDagTracked();
     } catch (error) {
-      if (seq === fullRefreshSeq && !manualReloadScheduled) { setConnection(false, '连接失败'); showErrorNotice(`无法更新：${error.message}`); }
+      const sessionAvailable = isMacDevice && await sessionsTask.catch(() => false);
+      if (seq === fullRefreshSeq && !manualReloadScheduled) {
+        setConnection(Boolean(sessionAvailable), sessionAvailable ? '已连接 · 数据更新失败' : (isMacDevice ? '连接或数据更新失败' : '连接失败'));
+        showErrorNotice(`无法更新：${error.message}`);
+      }
       if (throwOnError) throw error;
     } finally {
       fullRefreshGate.end(token);
