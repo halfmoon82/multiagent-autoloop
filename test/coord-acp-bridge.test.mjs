@@ -400,4 +400,18 @@ test('read-only primary review detours to a controlled writable fallback after s
   const fallback = resolveFallback('review', rule.to, { policy: loadPolicy(f.config), cwd: f.project });
   recordDetour(f.config, { id: 'readonly-primary', blockedAgent: rule.to, fallbackAgent: fallback, evidence: 'fixture quota', ruleNames: [rule.name] });
   assert.equal(f.read().agents[f.read().rules.find(r => r.name === rule.name).to].use, 'hub-acp');
+  assert.equal(f.read().rules.find(r => r.name === rule.name).to, `coord-acp-${fallback}`);
+});
+test('policy gate still rejects a controlled tier detour to a platform other than the policy fallback', async t => {
+  const f = fixture(t);
+  const input = f.read();
+  input.sources = { console: {} }; input.rules[0].when.source = 'console';
+  input.agents.observer = { use: 'acp', access: 'read', command: ['/fixture/observer'], worker: 'local', model: 'review-exact' };
+  writeFileSync(f.config.rulesFile, JSON.stringify(input));
+  f.settings.platforms.observer = { light: 'o-light', standard: 'o-standard', heavy: 'o-heavy' };
+  f.settings.roles.review = { primary: 'observer', fallback: 'claude' };
+  await applyPlatformModels(f.config, f.settings, { ...options, dagProjects: [f.project] });
+  const rule = f.read().rules.find(r => r.when.types.includes(`dag.${path.basename(f.project)}.review.standard`));
+  assert.throws(() => recordDetour(f.config, { id: 'wrong-platform', blockedAgent: rule.to, fallbackAgent: 'codex-tier-standard',
+    evidence: 'fixture quota', ruleNames: [rule.name] }), /政策不符|替代/);
 });

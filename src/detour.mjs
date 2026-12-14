@@ -238,7 +238,8 @@ export function recordDetour(config, input, now = new Date()) {
         const cwd = raw.rules.find(rule => rule.name === ruleNames[0])?.cwd;
         let expected = null;
         try { expected = resolveFallback(kind, blockedAgent, { policy: loadPolicy(config), cwd }); } catch { expected = null; }
-        if (expected && fallbackAgent !== expected) {
+        // 受控调度的 fallbackAgent 已被改写成 coord-acp-<平台>，政策值是原平台，比较前归一到同一形式。
+        if (expected && sourceAgentId(fallbackAgent) !== sourceAgentId(expected)) {
           throw new DetourError(`替代平台与政策不符：${kind} 的备用平台是 ${expected}，本次请求 ${fallbackAgent}。确需破例请加 --override-policy --by <登记人> --reason <理由>`);
         }
       }
