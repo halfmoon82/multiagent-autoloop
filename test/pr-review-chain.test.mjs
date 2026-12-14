@@ -115,6 +115,30 @@ function fakeSweeper(over = {}) {
 }
 const run = (id, rule, summary, pr = 42) => ({ id, rule, state: 'done', summary, events: [{ type: 'chain.pr.review', subject: `pr-${pr}` }] });
 
+test('worktree 跟踪项回退主项目路由，审阅返工与 head 前进自愈均能继续', async () => {
+  const f = fakeSweeper({ repoOf: async () => 'o/r', rootOf: async () => '/p' });
+  f.world.audit = [];
+  writeFileSync(path.join(f.root, SWEEP_STATE_FILE), JSON.stringify({ prs: { x: { number: 42, repo: 'o/r', project: '/p/.worktrees/x', branch: 'fix/x', session: 'sess-a', round: 1, reviewHead: 'sha1' } }, reported: {} }));
+  f.world.runs = [run(910, 'PR独立审阅', 'VERDICT: CHANGES')];
+  assert.deepEqual((await f.sweeper.sweep()).reworked, [42]);
+  assert.equal(f.posted.at(-1).type, 'chain.pr.rework');
+  assert.match(f.woken.at(-1).text, /已投返工请求/);
+  f.world.runs = [];
+  f.world.prs['fix/x'].headSha = 'sha2';
+  assert.deepEqual((await f.sweeper.sweep()).healed, [42]);
+  assert.equal(JSON.parse(f.posted.at(-1).detail).headSha, 'sha2');
+});
+
+test('worktree 远端不匹配时不回退，不投事件也不回传', async () => {
+  const f = fakeSweeper({ repoOf: async () => 'other/repo', rootOf: async () => '/p' });
+  f.world.audit = [];
+  writeFileSync(path.join(f.root, SWEEP_STATE_FILE), JSON.stringify({ prs: { x: { number: 42, repo: 'o/r', project: '/p/.worktrees/x', branch: 'fix/x', session: 'sess-a', round: 1, reviewHead: 'old' } }, reported: {} }));
+  f.world.runs = [run(910, 'PR独立审阅', 'VERDICT: CHANGES')];
+  await f.sweeper.sweep();
+  assert.deepEqual(f.posted, []);
+  assert.deepEqual(f.woken, []);
+});
+
 test('登记：作者会话开 PR → 向 Hub 投一条审阅请求；重复巡检、重启后都不重复投', async () => {
   const f = fakeSweeper();
   const r1 = await f.sweeper.sweep();
