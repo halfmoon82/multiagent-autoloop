@@ -338,3 +338,52 @@ test('publicDetour 暴露探测次数与冷却，供总览显示自动核实进�
   assert.equal(shown.probeCount, 3);
   assert.equal(shown.cooldownMinutes, 30);
 });
+
+// 政策闸（2026-12-14）：开发备用平台是 codex-full 时，手工登记到 Claude 必须被拒；
+// 破例必须显式带登记人与理由，并随绕行记录落盘。
+function policyFixture() {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-detour-policy-'));
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:50494', owner: 'test' }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({
+    enabled: true,
+    platforms: { workbuddy: { light: 'glm-5.3-flash', standard: 'glm-5.3-flash', heavy: 'minimax-m4' }, 'codex-full': { light: 'qwen3.8-flash', standard: 'kimi-for-coding', heavy: 'k3.1-pro' }, claude: { light: 'haiku', standard: 'sonnet', heavy: 'opus' } },
+    roles: { dev: { primary: 'workbuddy', fallback: 'codex-full' }, review: { primary: 'antigravity', fallback: 'codex-full' }, coord: { primary: 'codex-full', fallback: 'claude' } },
+  }));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: { workbuddy: { name: 'WorkBuddy' }, codex: { name: 'Codex' }, claude: { name: 'Claude Code' } },
+    rules: [{ name: 'DAG·demo·dev', when: { source: 'local', types: ['dag.demo.dev'] }, to: 'workbuddy', cwd: '/tmp/demo', prompt: '开发' }],
+  }, null, 2));
+  return { config: { rulesFile, cliPath: '/unused', root } };
+}
+
+const policyInput = {
+  id: 'wb-policy-1', blockedAgent: 'workbuddy', blockedModel: 'glm-5.3-flash',
+  evidence: '连续 3 次 429', fallbackAgent: 'claude', ruleNames: ['DAG·demo·dev'],
+  probe: { command: ['/bin/true'], cooldownMinutes: 30 },
+};
+
+test('recordDetour 拒绝绕过政策：开发备用平台是 codex-full 时不准手工登记到 Claude', () => {
+  const { config } = policyFixture();
+  assert.throws(() => recordDetour(config, policyInput, T0), /替代平台与政策不符/);
+  const saved = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+  assert.equal(saved.rules[0].to, 'workbuddy', '拒绝时不能改规则');
+});
+
+test('recordDetour 允许按政策备用平台绕行，无需破例标记', () => {
+  const { config } = policyFixture();
+  const record = recordDetour(config, { ...policyInput, fallbackAgent: 'codex-full' }, T0);
+  assert.equal(record.fallbackAgent, 'codex-full');
+  assert.equal(record.overrideBy, undefined);
+});
+
+test('recordDetour 破例必须带登记人与理由，并写入记录', () => {
+  const { config } = policyFixture();
+  assert.throws(() => recordDetour(config, { ...policyInput, overridePolicy: true }, T0), /破例登记人/);
+  const record = recordDetour(config, { ...policyInput, overridePolicy: true, by: 'demo-session', reason: 'codex 也在 429，临时切 Claude' }, T0);
+  assert.equal(record.fallbackAgent, 'claude');
+  assert.equal(record.overrideBy, 'demo-session');
+  assert.match(record.overrideReason, /临时切 Claude/);
+  assert.equal(record.origin, 'manual-override');
+});

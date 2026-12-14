@@ -21,6 +21,7 @@ import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { readDetours, publicDetour } from './detour.mjs';
+import { buildEffectiveRouting } from './effective-routing.mjs';
 import { probeAllPlatforms } from './model-probe.mjs';
 import { loadScores, ECI_ATTRIBUTION } from './eci-scores.mjs';
 import { recommendSettings, rateLimitStats } from './platform-recommend.mjs';
@@ -1275,7 +1276,11 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/admin/platform-models') {
     let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
-    return jsonResponse(res, 200, await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy }));
+    const payload = await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy });
+    // 配置是意图，规则才是实际派发：把当前规则目标与进行中的绕行一起回给后台，避免保存后看起来「没生效」。
+    let routing = [];
+    try { routing = buildEffectiveRouting({ rulesFile: config.rulesFile, detours: readDetours(config) }); } catch { routing = []; }
+    return jsonResponse(res, 200, { ...payload, routing });
   }
   if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config, config.platformCatalog ? { catalog: config.platformCatalog } : {}) });
   // 设计会话附带 designConfirm（设计稿确认卡状态）与 designChallenge（灰/绿设计挑战就绪状态）。

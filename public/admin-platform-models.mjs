@@ -271,6 +271,36 @@ export function initAdmin({ api, toast }) {
     panel.append(list); return panel;
   }
 
+  function routingPanel() {
+    const list = Array.isArray(data.routing) ? data.routing : [];
+    const panel = el('section', 'panel');
+    panel.append(heading('当前实际派发', '配置是意图；这里按规则现值显示，绕行会标出来'));
+    if (!list.length) { panel.append(el('p', 'subtle', '还没有项目接入 DAG。')); return panel; }
+    const table = el('table', 'admin-grid');
+    const head = el('tr');
+    for (const text of ['项目', '工作', '档位', '实际执行者', '状态']) head.append(el('th', '', text));
+    table.append(el('thead')); table.tHead.append(head);
+    const body = el('tbody');
+    for (const entry of list) {
+      for (const route of entry.routes || []) {
+        const tr = el('tr'); tr.dataset.project = entry.name; tr.dataset.role = route.role;
+        tr.append(el('td', 'admin-name', entry.name));
+        tr.append(el('td', '', route.role === 'review' ? '审阅' : '开发'));
+        tr.append(el('td', '', route.tier ? TIER_LABEL[route.tier] || route.tier : '不分档'));
+        tr.append(el('td', '', route.to || '未设置'));
+        const state = el('td');
+        state.append(el('span', `status ${route.detoured ? 'warn' : 'good'}`, route.detoured ? '绕行中' : '按配置'));
+        if (route.detoured && route.detourId) state.append(el('small', 'dim', ` ${route.detourId}`));
+        tr.append(state);
+        body.append(tr);
+      }
+    }
+    table.append(body);
+    panel.append(table);
+    panel.append(el('div', 'note', '绕行是频限时的临时改派：被拦平台恢复后由探针自动回归；破例改到政策以外的平台会要求登记人与理由。'));
+    return panel;
+  }
+
   function previewPanel() {
     const panel = el('section', 'panel'); panel.append(heading('派发预览', '保存前核对'));
     const box = el('div', 'admin-preview'); box.id = 'admin-preview';
@@ -381,7 +411,7 @@ export function initAdmin({ api, toast }) {
   }
 
   function render() {
-    const nodes = [switchPanel(), sessionLimitPanel(), oneClickPanel(), platformPanel(), billingPanel(), rolesPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
+    const nodes = [switchPanel(), sessionLimitPanel(), oneClickPanel(), platformPanel(), billingPanel(), rolesPanel(), routingPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
     if (error) { const box = el('div', 'dialog-error', error); box.setAttribute('role', 'alert'); box.id = 'admin-error'; nodes.push(box); }
     nodes.push(actions());
     return nodes;
