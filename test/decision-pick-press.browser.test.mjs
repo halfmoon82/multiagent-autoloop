@@ -196,8 +196,8 @@ test('App 已选择卡片默认折叠，长标题不挤占回复区，详情可�
   assert.equal(await page.evaluate(() => document.querySelector('[data-decision="d1"]').open), true, '刷新卡片时保留已展开的决策');
   await page.locator('.sessions-detail-title').click();
   assert.equal(await page.locator('.sessions-detail-title').getAttribute('aria-expanded'), 'true');
-  assert.ok(await page.evaluate(() => document.querySelector('.sessions-detail-title').scrollHeight > 60), '长标题展开后可阅读完整内容');
-  await page.locator('.sessions-detail-title').click();
+  assert.equal(await page.locator('.sessions-title-dialog p').innerText(), record.title, '弹层展示完整标题');
+  await page.locator('.sessions-title-dialog button').click();
   await page.setViewportSize({ width: 320, height: 440 });
   await page.waitForTimeout(450);
   assert.ok(await page.evaluate(() => {

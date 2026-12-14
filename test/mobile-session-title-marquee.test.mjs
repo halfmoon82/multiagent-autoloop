@@ -103,7 +103,7 @@ test('手机标题：短标题静止无淡出，标题与窗口变化重测，�
   await page.waitForFunction(() => document.querySelector('.sessions-detail-title')?.textContent === '短标题');
   assert.equal((await measure(page)).animation, null);
   assert.equal((await measure(page)).mask, 'none');
-  session.title = '窗口变化后重新测量的会话标题';
+  session.title = '窗口变化后重新测量的会话标题窗口变化后重新测量';
   await page.waitForFunction(() => Boolean(document.querySelector('.sessions-detail-title')?.getAnimations({ subtree: true }).length));
   const narrow = await measure(page);
   await page.setViewportSize({ width: 1200, height: 812 });
@@ -126,6 +126,14 @@ test('手机标题：短标题静止无淡出，标题与窗口变化重测，�
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.waitForFunction(() => Boolean(document.querySelector('.sessions-detail-title')?.getAnimations({ subtree: true }).length));
   assert.deepEqual(errors, []);
+});
+
+test('Android 返回先关闭标题弹层并保留会话详情', async t => {
+  const { page } = await openDetail(t);
+  await page.locator('.sessions-detail-title').click();
+  await page.evaluate(() => window.dispatchEvent(new Event('autoloop:back')));
+  assert.equal(await page.evaluate(() => document.querySelector('.sessions-title-dialog').open), false);
+  assert.equal(await page.locator('.sessions-composer-input').isVisible(), true);
 });
 
 test('桌面网页负例：不加载手机标题跑马灯样式', async t => {

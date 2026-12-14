@@ -861,6 +861,7 @@ export function mount(ctx) {
     if (name !== 'list' && typeof hooks.pushView === 'function') hooks.pushView({ type: 'sessions', view: name, ...(navId ? { id: navId } : {}) });
   };
   const showView = (name, { navId = null } = {}) => {
+    if (name !== 'detail' && titleDialog.open) titleDialog.close();
     syncNavStack(name, navId);
     state.view = name;
     sessionPlugins?.enter(name === 'detail' ? navId : null);
@@ -2568,6 +2569,11 @@ export function mount(ctx) {
   });
   window.addEventListener('autoloop:view-popped', event => {
     if (event.detail?.type !== 'sessions') return;
+    if (state.view === 'detail' && titleDialog.open) {
+      titleDialog.close();
+      syncNavStack('detail', state.detailSessionId);
+      return;
+    }
     if (state.view === 'detail' && sessionPlugins?.back()) {
       syncNavStack('detail', state.detailSessionId);
       return;
