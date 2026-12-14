@@ -211,6 +211,10 @@ test('浏览器：手机会话按已启用面板激活横滑，沙箱运行后�
   await expect(panel.frameLocator('iframe').locator('#isolation')).toHaveText('isolated');
   await expect(panel.frameLocator('iframe').locator('body')).toHaveAttribute('data-bridge', 'working');
   assert.equal(calls.length, 1);
+  await page.waitForFunction(() => {
+    const rect = document.querySelector('.sessions-plugin-toggle').getBoundingClientRect();
+    return rect.left >= 0 && rect.right <= innerWidth;
+  });
   await swipe(page, cdp, '.sessions-plugin-toggle', 60);
   await expect(chatTab).toHaveAttribute('aria-pressed', 'true');
   await expect(composer).toHaveValue('保留草稿');
