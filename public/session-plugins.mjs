@@ -26,6 +26,8 @@ const ALLOWED_BRIDGE_METHODS = new Set([
   'ui/message',
 ]);
 
+const AUTH_EXPIRED_MESSAGE = '设备授权已失效，请重新绑定或解锁控制台后再试';
+
 export function initSessionPlugins({
   api,
   deviceMode = false,
@@ -46,6 +48,8 @@ export function initSessionPlugins({
     busyId: null,
     scanCandidates: [],
     scanLoading: false,
+    scanImporting: false,
+    scanAuthExpired: false,
     scanError: '',
   };
 
@@ -149,7 +153,7 @@ export function initSessionPlugins({
     btn.setAttribute('aria-controls', 'session-plugin-pane');
     btn.setAttribute('aria-label', '会话插件与隔离面板');
     btn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
-    btn.title = deviceMode ? '查看控制台插件或打开面板' : '查看已配置标准插件、一键导入或打开隔离沙箱面板';
+    btn.title = deviceMode ? '查看控制台插件、一键导入或打开面板' : '查看已配置标准插件、一键导入或打开隔离沙箱面板';
     btn.addEventListener('click', () => {
       if (state.open) closePane();
       else openList();
@@ -178,7 +182,7 @@ export function initSessionPlugins({
       state.listError = '';
     } catch (error) {
       if (seq !== listOpSeq) return state.plugins;
-      state.listError = error.message;
+      state.listError = deviceMode && error?.status === 401 ? AUTH_EXPIRED_MESSAGE : error.message;
       if (!silent && !deviceMode) notify(`读取插件列表失败：${error.message}`);
     }
     syncTriggerButtons();
@@ -592,10 +596,15 @@ export function initSessionPlugins({
     head.append(el('strong', '', deviceMode ? '当前控制台的插件' : '已配置插件（跨全部宿主通用）'));
     const headActions = el('div', 'plugin-pane-actions');
     if (deviceMode) {
+      const importBtn = el('button', 'button primary plugin-btn-sm', '一键导入');
+      importBtn.type = 'button';
+      importBtn.dataset.pluginImportOpen = '1';
+      importBtn.addEventListener('click', () => openImportDialog());
+
       const refreshBtn = el('button', 'button secondary plugin-btn-sm', '刷新列表');
       refreshBtn.type = 'button';
       refreshBtn.addEventListener('click', () => openList());
-      headActions.append(refreshBtn);
+      headActions.append(importBtn, refreshBtn);
     } else {
       const importBtn = el('button', 'button primary plugin-btn-sm', '一键导入');
       importBtn.type = 'button';
@@ -622,7 +631,18 @@ export function initSessionPlugins({
       error.setAttribute('role', 'alert');
       body.append(error);
     } else if (deviceMode && !state.plugins.length) {
-      body.append(el('p', 'plugin-empty', state.loaded ? '当前控制台没有已启用的插件。' : '正在读取插件列表…'));
+      if (!state.loaded) {
+        body.append(el('p', 'plugin-empty', '正在读取插件列表…'));
+      } else {
+        const emptyBox = el('div', 'plugin-empty');
+        emptyBox.append(el('p', 'subtle', '当前控制台没有已启用的插件。支持一键只读导入控制台主机已有的标准 MCP 配置。'));
+        const cta = el('button', 'button primary plugin-btn-sm', '一键导入本机配置');
+        cta.type = 'button';
+        cta.dataset.pluginImportOpen = '1';
+        cta.addEventListener('click', () => openImportDialog());
+        emptyBox.append(cta);
+        body.append(emptyBox);
+      }
     } else if (!state.plugins.length) {
       const emptyBox = el('div', 'plugin-empty');
       emptyBox.append(
@@ -720,67 +740,80 @@ export function initSessionPlugins({
     const dialog = ensureImportDialog();
     const heading = el('div', 'dialog-heading');
     const headingText = el('div');
-    const title = el('h2', '', '一键导入本机已有行业标准插件');
+    const title = el('h2', '', deviceMode ? '一键导入控制台主机已有标准插件' : '一键导入本机已有行业标准插件');
     title.id = 'plugin-import-title';
     headingText.append(
       el('p', 'eyebrow', 'MCP LOCAL IMPORT'),
       title,
-      el('p', 'subtle', '只读扫描本机 Codex / Claude Code / Antigravity 标准 MCP 配置，绝不改写原宿主文件；凭据按环境变量引用，不回显明文。'),
+      el('p', 'subtle', deviceMode
+        ? '只读扫描控制台主机上已有的 Codex / Claude Code / Antigravity 标准 MCP 配置，绝不改写原宿主文件；凭据按环境变量引用，不回显明文。'
+        : '只读扫描本机 Codex / Claude Code / Antigravity 标准 MCP 配置，绝不改写原宿主文件；凭据按环境变量引用，不回显明文。'),
     );
     const closeX = el('button', 'icon-button', '×');
     closeX.type = 'button';
     closeX.setAttribute('aria-label', '关闭');
     closeX.addEventListener('click', () => dialog.close());
-    heading.append(headingText, el('span', 'status good', '只读扫描 · 不改原配置'), closeX);
+    heading.append(headingText, el('span', 'status good', deviceMode ? '主机只读扫描 · 不改原配置' : '只读扫描 · 不改原配置'), closeX);
 
     const body = el('div', 'plugin-import-body');
     if (state.scanLoading) {
-      body.append(el('p', 'subtle', '正在只读扫描本机 Codex / Claude Code / Antigravity 配置…'));
-    } else if (state.scanError) {
-      body.append(el('div', 'dialog-error', state.scanError));
-    } else if (!state.scanCandidates.length) {
-      body.append(el('p', 'subtle', '未在本机 Codex / Claude Code / Antigravity 配置文件中发现可导入的标准 MCP 服务。'));
+      body.append(el('p', 'subtle', deviceMode
+        ? '正在只读扫描控制台主机 Codex / Claude Code / Antigravity 配置…'
+        : '正在只读扫描本机 Codex / Claude Code / Antigravity 配置…'));
     } else {
-      const list = el('div', 'plugin-import-list');
-      for (const candidate of state.scanCandidates) {
-        const selectable = !candidate.duplicate && !candidate.invalid;
-        const label = el('label', `plugin-import-row${selectable ? '' : ' disabled'}`);
-        label.dataset.candidateKey = candidate.candidateKey;
-        const left = el('div', 'plugin-import-left');
-        const checkbox = el('input');
-        checkbox.type = 'checkbox';
-        checkbox.value = candidate.candidateKey;
-        checkbox.checked = selectable;
-        checkbox.disabled = !selectable;
-        checkbox.addEventListener('change', () => updateImportSubmitLabel());
-        const detail = el('div', 'plugin-import-detail');
-        const nameText = `${candidate.name}（来自 ${candidate.hostLabel} · ${candidate.hasPanel ? '带标准面板' : '仅工具'}）`;
-        detail.append(el('strong', '', nameText));
-        const notes = [candidate.transport.toUpperCase()];
-        const refNames = [
-          ...(candidate.envRefs || []),
-          ...Object.values(candidate.headerRefs || {}),
-        ];
-        if (refNames.length) notes.push(`凭据按环境变量引用：${refNames.join(', ')}`);
-        if (candidate.invalidReason) notes.push(`原因：${candidate.invalidReason}`);
-        detail.append(el('div', 'plugin-row-meta', notes.join(' · ')));
-        left.append(checkbox, detail);
-
-        const badge = candidate.invalid
-          ? el('span', 'status bad', '配置非法，已拒绝')
-          : candidate.duplicate
-            ? el('span', 'status', '已存在，自动跳过')
-            : el('span', 'status good', '可导入');
-        label.append(left, badge);
-        list.append(label);
+      if (state.scanError) {
+        const errEl = el('div', 'dialog-error', state.scanError);
+        errEl.setAttribute('role', 'alert');
+        body.append(errEl);
       }
-      body.append(list);
+      if (!state.scanCandidates.length) {
+        if (!state.scanError) {
+          body.append(el('p', 'subtle', deviceMode
+            ? '未在控制台主机的 Codex / Claude Code / Antigravity 配置文件中发现可导入的标准 MCP 服务。'
+            : '未在本机 Codex / Claude Code / Antigravity 配置文件中发现可导入的标准 MCP 服务。'));
+        }
+      } else {
+        const list = el('div', 'plugin-import-list');
+        for (const candidate of state.scanCandidates) {
+          const selectable = !candidate.duplicate && !candidate.invalid;
+          const label = el('label', `plugin-import-row${selectable ? '' : ' disabled'}`);
+          label.dataset.candidateKey = candidate.candidateKey;
+          const left = el('div', 'plugin-import-left');
+          const checkbox = el('input');
+          checkbox.type = 'checkbox';
+          checkbox.value = candidate.candidateKey;
+          checkbox.checked = selectable;
+          checkbox.disabled = !selectable || state.scanAuthExpired || state.scanImporting;
+          checkbox.addEventListener('change', () => updateImportSubmitLabel());
+          const detail = el('div', 'plugin-import-detail');
+          const nameText = `${candidate.name}（来自 ${candidate.hostLabel} · ${candidate.hasPanel ? '带标准面板' : '仅工具'}）`;
+          detail.append(el('strong', '', nameText));
+          const notes = [candidate.transport.toUpperCase()];
+          const refNames = [
+            ...(candidate.envRefs || []),
+            ...Object.values(candidate.headerRefs || {}),
+          ];
+          if (refNames.length) notes.push(`凭据按环境变量引用：${refNames.join(', ')}`);
+          if (candidate.invalidReason) notes.push(`原因：${candidate.invalidReason}`);
+          detail.append(el('div', 'plugin-row-meta', notes.join(' · ')));
+          left.append(checkbox, detail);
+
+          const badge = candidate.invalid
+            ? el('span', 'status bad', '配置非法，已拒绝')
+            : candidate.duplicate
+              ? el('span', 'status', '已存在，自动跳过')
+              : el('span', 'status good', '可导入');
+          label.append(left, badge);
+          list.append(label);
+        }
+        body.append(list);
+      }
     }
 
     const actions = el('div', 'dialog-actions');
     const rescanBtn = el('button', 'button secondary', '重新扫描');
     rescanBtn.type = 'button';
-    rescanBtn.disabled = state.scanLoading;
+    rescanBtn.disabled = state.scanLoading || state.scanImporting;
     rescanBtn.addEventListener('click', () => scanLocalCandidates());
 
     const cancelBtn = el('button', 'button secondary', '取消');
@@ -806,19 +839,26 @@ export function initSessionPlugins({
     const submitBtn = importDialog?.querySelector('#plugin-import-submit');
     if (!submitBtn) return;
     const count = selectedImportKeys().length;
-    submitBtn.textContent = `导入选中的 ${count} 个插件`;
-    submitBtn.disabled = state.scanLoading || count === 0;
+    submitBtn.textContent = state.scanImporting ? '正在导入…' : `导入选中的 ${count} 个插件`;
+    submitBtn.disabled = state.scanLoading || state.scanImporting || state.scanAuthExpired || count === 0;
   }
 
   async function scanLocalCandidates() {
     state.scanLoading = true;
     state.scanError = '';
+    state.scanAuthExpired = false;
+    state.scanCandidates = [];
     renderImportDialog();
     try {
       const data = await api('/api/session-plugins/scan-local');
       state.scanCandidates = Array.isArray(data?.candidates) ? data.candidates : [];
     } catch (error) {
-      state.scanError = `扫描失败：${error.message}`;
+      if (error?.status === 401) {
+        state.scanAuthExpired = true;
+        state.scanError = AUTH_EXPIRED_MESSAGE;
+      } else {
+        state.scanError = `扫描失败：${error.message}`;
+      }
     } finally {
       state.scanLoading = false;
       renderImportDialog();
@@ -833,26 +873,38 @@ export function initSessionPlugins({
 
   async function importSelectedPlugins() {
     const candidateKeys = selectedImportKeys();
-    if (!candidateKeys.length) return;
-    const submitBtn = importDialog?.querySelector('#plugin-import-submit');
-    if (submitBtn) submitBtn.disabled = true;
+    if (!candidateKeys.length || state.scanImporting || state.scanAuthExpired) return;
+    state.scanImporting = true;
+    state.scanError = '';
+    updateImportSubmitLabel();
     try {
       const res = await api('/api/session-plugins/import-local', {
         method: 'POST',
         body: JSON.stringify({ candidateKeys }),
       });
-      if (Array.isArray(res.plugins)) state.plugins = res.plugins;
       const parts = [`已导入 ${res.imported?.length || 0} 个标准插件`];
       if (res.skipped?.length) parts.push(`跳过重复 ${res.skipped.length} 个`);
       if (res.rejected?.length) parts.push(`拒绝非法 ${res.rejected.length} 个`);
       toast(parts.join(' · '));
       importDialog?.close();
-      state.open = true;
-      state.mode = 'list';
-      syncTriggerButtons();
-      renderPane();
+      state.scanImporting = false;
+      if (deviceMode) {
+        await openList();
+      } else {
+        if (Array.isArray(res.plugins)) state.plugins = res.plugins;
+        state.open = true;
+        state.mode = 'list';
+        syncTriggerButtons();
+        renderPane();
+      }
     } catch (error) {
-      state.scanError = `导入失败：${error.message}`;
+      state.scanImporting = false;
+      if (error?.status === 401) {
+        state.scanAuthExpired = true;
+        state.scanError = AUTH_EXPIRED_MESSAGE;
+      } else {
+        state.scanError = `导入失败：${error.message}`;
+      }
       renderImportDialog();
     }
   }
@@ -868,6 +920,7 @@ export function initSessionPlugins({
   }
 
   function openAddDialog() {
+    if (deviceMode) return;
     const dialog = ensureAddDialog();
     const heading = el('div', 'dialog-heading');
     const title = el('h2', '', '添加标准 MCP 插件');

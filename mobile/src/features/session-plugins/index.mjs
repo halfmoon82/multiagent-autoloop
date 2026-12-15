@@ -3,6 +3,7 @@ import { attachTabSwipe } from '../tab-swipe/index.mjs';
 const PATH = '/api/mobile/session-plugins';
 const FRAME_PATH = /^\/api\/session-plugins\/[a-z0-9][a-z0-9._-]{0,63}\/panel-frame\?token=[a-f0-9]{48}$/;
 const PAGES = ['chat', 'plugin'];
+const AUTH_EXPIRED_MESSAGE = '设备授权已失效，请重新绑定或解锁控制台后再试。';
 
 // 仅当无原生壳与全局桥（普通浏览器）或顶层限定消息桥已明确标记 isolated:true 时，才允许挂载沙箱插件 iframe。
 export function isPluginBridgeIsolated(win = globalThis.window) {
@@ -15,9 +16,8 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
   const dialog = node('dialog', { className: 'sessions-plugin-dialog', attrs: { 'aria-label': '会话插件管理' } });
   const list = node('div');
   const status = node('p', { className: 'hint', attrs: { role: 'status', hidden: '' } });
-  const close = node('button', { text: '关闭插件管理', attrs: { type: 'button' } });
+  const close = node('button', { className: 'sessions-plugin-dialog-close', text: '关闭插件管理', attrs: { type: 'button' } });
   close.addEventListener('click', () => dialog.close());
-  dialog.append(node('h2', { text: '会话插件' }), status, list, close);
   view.after(dialog);
 
   let plugins = [];
@@ -30,18 +30,49 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
   let listVersion = 0;
   let busy = false;
   let listError = '';
+  let dialogMode = 'list';
+  let importOpVersion = 0;
+  let importBusy = false;
+  let importAction = '';
+  let importCandidates = [];
+  let importSelected = new Set();
+  let importError = '';
+  let importAuthExpired = false;
+  let importSuccess = '';
 
-  async function request(bound, action = '', pluginId, body) {
+  function resetImportState() {
+    importOpVersion++;
+    dialogMode = 'list';
+    importBusy = false;
+    importAction = '';
+    importCandidates = [];
+    importSelected = new Set();
+    importError = '';
+    importAuthExpired = false;
+    importSuccess = '';
+  }
+
+  async function request(bound, action = '', pluginId = null, body) {
     const token = await bound?.tokenStore.get();
-    if (!token) throw new Error('设备授权已失效');
-    const url = new URL(pluginId ? `${PATH}/${encodeURIComponent(pluginId)}/${action}` : PATH, bound.origin);
+    if (!token) throw Object.assign(new Error(AUTH_EXPIRED_MESSAGE), { status: 401 });
+    const suffix = pluginId ? `/${encodeURIComponent(pluginId)}/${action}` : action ? `/${action}` : '';
+    const url = new URL(`${PATH}${suffix}`, bound.origin);
     const headers = { 'accept': 'application/json', 'x-console-request': '1', 'x-device-token': token };
     if (body !== undefined) headers['content-type'] = 'application/json';
     const res = await fetchJson(url.href, {
       method: body === undefined ? 'GET' : 'POST', headers, redirect: 'error',
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    if (!res.ok) throw new Error('插件操作失败，请重试');
+    if (!res.ok) {
+      let message = res.status === 401 ? AUTH_EXPIRED_MESSAGE : '插件操作失败，请重试';
+      try {
+        const payload = await res.json();
+        if (res.status !== 401 && typeof payload?.error === 'string' && payload.error.trim()) {
+          message = payload.error.trim();
+        }
+      } catch { /* 保留默认文案 */ }
+      throw Object.assign(new Error(message), { status: res.status });
+    }
     return res.json();
   }
 
@@ -85,10 +116,12 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
       plugins = Array.isArray(data.plugins) ? data.plugins : [];
       listError = '';
       syncCatalog();
-    } catch {
-      if (version === listVersion) listError = '暂时无法读取插件列表';
+    } catch (error) {
+      if (version === listVersion) {
+        listError = error?.status === 401 ? AUTH_EXPIRED_MESSAGE : '暂时无法读取插件列表';
+      }
     }
-    if (version === listVersion && dialog.open) renderList();
+    if (version === listVersion && dialog.open && dialogMode === 'list') renderDialog();
   }
 
   function enter(id) {
@@ -100,6 +133,7 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
     busy = false;
     listError = '';
     plugins = [];
+    resetImportState();
     resetPanel();
     syncCatalog();
     if (dialog.open) dialog.close();
@@ -112,23 +146,226 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
     const version = ++listVersion;
     busy = true;
     listError = '';
-    renderList();
+    renderDialog();
     try {
       const data = await request(bound, action, plugin.id, body);
       if (version !== listVersion) return;
       plugins = plugins.map(item => item.id === plugin.id ? data.plugin : item);
       syncCatalog();
-    } catch {
-      if (version === listVersion) listError = '插件操作失败，请重试';
+    } catch (error) {
+      if (version === listVersion) {
+        listError = error?.status === 401 ? AUTH_EXPIRED_MESSAGE : '插件操作失败，请重试';
+      }
     } finally {
       if (version === listVersion) {
         busy = false;
-        renderList();
+        renderDialog();
       }
     }
   }
 
-  function renderList() {
+  async function scanLocalCandidates() {
+    const bound = client;
+    const version = ++importOpVersion;
+    importBusy = true;
+    importAction = 'scan';
+    importError = '';
+    importAuthExpired = false;
+    importCandidates = [];
+    importSelected = new Set();
+    renderDialog();
+    try {
+      const data = await request(bound, 'scan-local');
+      if (version !== importOpVersion || bound !== client) return;
+      importCandidates = Array.isArray(data?.candidates) ? data.candidates : [];
+      importSelected = new Set(
+        importCandidates.filter(c => !c.duplicate && !c.invalid).map(c => c.candidateKey),
+      );
+    } catch (error) {
+      if (version !== importOpVersion || bound !== client) return;
+      if (error?.status === 401) {
+        importAuthExpired = true;
+        importError = AUTH_EXPIRED_MESSAGE;
+      } else {
+        importError = `扫描失败：${error?.message || '暂时无法连接控制台主机，请检查网络后点「重新扫描」或重试。'}`;
+      }
+    } finally {
+      if (version === importOpVersion) {
+        importBusy = false;
+        importAction = '';
+        if (dialog.open) renderDialog();
+      }
+    }
+  }
+
+  async function importSelectedCandidates() {
+    const candidateKeys = [...importSelected];
+    if (!candidateKeys.length || importBusy || importAuthExpired) return;
+    const bound = client;
+    const version = ++importOpVersion;
+    importBusy = true;
+    importAction = 'import';
+    importError = '';
+    renderDialog();
+    try {
+      const data = await request(bound, 'import-local', null, { candidateKeys });
+      if (version !== importOpVersion || bound !== client) return;
+      if (Array.isArray(data?.plugins)) {
+        plugins = data.plugins;
+        syncCatalog();
+      }
+      const parts = [`已导入 ${data?.imported?.length || 0} 个标准插件`];
+      if (data?.skipped?.length) parts.push(`跳过重复 ${data.skipped.length} 个`);
+      if (data?.rejected?.length) parts.push(`拒绝非法 ${data.rejected.length} 个`);
+      importSuccess = parts.join(' · ');
+      dialogMode = 'list';
+      importCandidates = [];
+      importSelected = new Set();
+      importBusy = false;
+      importAction = '';
+      if (dialog.open) renderDialog();
+      void refresh();
+    } catch (error) {
+      if (version !== importOpVersion || bound !== client) return;
+      importBusy = false;
+      importAction = '';
+      if (error?.status === 401) {
+        importAuthExpired = true;
+        importError = AUTH_EXPIRED_MESSAGE;
+      } else {
+        importError = `导入失败：${error?.message || '暂时无法连接控制台主机，请检查网络后点「重新扫描」或重试。'}`;
+      }
+      if (dialog.open) renderDialog();
+    }
+  }
+
+  function openImportView() {
+    importSuccess = '';
+    dialogMode = 'import';
+    void scanLocalCandidates();
+  }
+
+  function renderImportView() {
+    const importState = importAuthExpired
+      ? 'auth-expired'
+      : importError
+        ? 'import-error'
+        : !importBusy && !importCandidates.length
+          ? 'empty-candidates'
+          : 'candidate-list';
+    const wrap = node('div', {
+      className: 'sessions-plugin-import-view',
+      attrs: { 'data-plugin-import-view': '1', 'data-import-state': importState },
+    });
+    const head = node('div', { className: 'sessions-plugin-dialog-head' }, [
+      node('h2', { text: '一键导入本机配置' }),
+      node('span', { className: 'sessions-plugin-pill good', text: '主机只读扫描' }),
+    ]);
+    wrap.append(
+      head,
+      node('p', { className: 'hint', text: '由控制台主机只读扫描 Codex / Claude Code / Antigravity 标准 MCP 配置，不改原文件，不回显明文凭据。' }),
+    );
+    if (importAuthExpired || importError) {
+      wrap.append(node('div', {
+        className: 'sessions-plugin-banner err',
+        text: importAuthExpired ? AUTH_EXPIRED_MESSAGE : importError,
+        attrs: { role: 'alert' },
+      }));
+    }
+
+    const submit = node('button', {
+      className: 'sessions-plugin-import-submit',
+      attrs: { type: 'button', 'data-plugin-import-submit': '1' },
+    });
+    const syncSubmit = () => {
+      const count = importSelected.size;
+      submit.textContent = importBusy && importAction === 'import'
+        ? '正在导入…'
+        : `导入选中的 ${count} 个插件`;
+      submit.disabled = importBusy || importAuthExpired || count === 0;
+    };
+    submit.addEventListener('click', () => { void importSelectedCandidates(); });
+
+    if (importBusy && importAction === 'scan') {
+      wrap.append(node('p', { className: 'hint', text: '正在只读扫描控制台主机配置…', attrs: { role: 'status' } }));
+    } else if (importCandidates.length) {
+      const candidateList = node('div', { className: 'sessions-plugin-import-list' });
+      for (const candidate of importCandidates) {
+        const selectable = !candidate.duplicate && !candidate.invalid;
+        const checkbox = node('input', { attrs: { type: 'checkbox' } });
+        checkbox.checked = selectable && importSelected.has(candidate.candidateKey);
+        checkbox.disabled = !selectable || importBusy || importAuthExpired;
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked) importSelected.add(candidate.candidateKey);
+          else importSelected.delete(candidate.candidateKey);
+          syncSubmit();
+        });
+        const notes = [String(candidate.transport || '').toUpperCase()].filter(Boolean);
+        const refNames = [
+          ...(Array.isArray(candidate.envRefs) ? candidate.envRefs : []),
+          ...Object.values(candidate.headerRefs || {}),
+        ];
+        if (refNames.length) notes.push(`凭据按环境变量引用：${refNames.join(', ')}`);
+        if (candidate.invalidReason) notes.push(`原因：${candidate.invalidReason}`);
+        const detail = node('div', { className: 'sessions-plugin-import-detail' }, [
+          node('strong', { text: `${candidate.name}（来自 ${candidate.hostLabel || candidate.host} · ${candidate.hasPanel ? '带标准面板' : '仅工具'}）` }),
+          node('div', { className: 'sessions-plugin-import-meta', text: notes.join(' · ') }),
+        ]);
+        const pill = candidate.invalid
+          ? node('span', { className: 'sessions-plugin-pill bad', text: '配置非法，已拒绝' })
+          : candidate.duplicate
+            ? node('span', { className: 'sessions-plugin-pill', text: '已存在，自动跳过' })
+            : node('span', { className: 'sessions-plugin-pill good', text: '可导入' });
+        const row = node('label', {
+          className: `sessions-plugin-import-row${selectable ? '' : ' disabled'}`,
+          attrs: { 'data-candidate-key': candidate.candidateKey },
+        }, [
+          node('div', { className: 'sessions-plugin-import-check' }, [checkbox, detail]),
+          pill,
+        ]);
+        candidateList.append(row);
+      }
+      wrap.append(candidateList);
+    } else if (!importError && !importAuthExpired) {
+      wrap.append(node('p', {
+        className: 'hint',
+        text: '未在控制台主机的 Codex / Claude Code / Antigravity 配置中发现可导入的标准 MCP 服务。',
+      }));
+    }
+
+    const rescan = node('button', { text: '重新扫描', attrs: { type: 'button' } });
+    rescan.disabled = importBusy;
+    rescan.addEventListener('click', () => { void scanLocalCandidates(); });
+
+    const backToList = node('button', { text: '返回插件列表', attrs: { type: 'button' } });
+    backToList.disabled = importBusy;
+    backToList.addEventListener('click', () => {
+      dialogMode = 'list';
+      renderDialog();
+    });
+
+    syncSubmit();
+    wrap.append(node('div', { className: 'sessions-plugin-import-actions' }, [rescan, backToList, submit]));
+    dialog.replaceChildren(wrap);
+  }
+
+  function renderDialog() {
+    if (dialogMode === 'import') {
+      renderImportView();
+      return;
+    }
+    const importOpen = node('button', {
+      className: 'sessions-plugin-import-open',
+      text: '一键导入本机配置',
+      attrs: { type: 'button', 'data-plugin-import-open': '1' },
+    });
+    importOpen.disabled = busy;
+    importOpen.addEventListener('click', () => openImportView());
+
+    const head = node('div', { className: 'sessions-plugin-dialog-head' }, [
+      node('h2', { text: '会话插件' }),
+      importOpen,
+    ]);
     status.textContent = listError || (busy ? '正在操作…' : '');
     status.hidden = !status.textContent;
     list.replaceChildren(...plugins.map(plugin => {
@@ -151,6 +388,16 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
       return row;
     }));
     if (!plugins.length && !listError) list.append(node('p', { className: 'hint', text: '没有已配置的插件' }));
+    const children = [head];
+    if (importSuccess) {
+      children.push(node('div', {
+        className: 'sessions-plugin-banner ok',
+        text: importSuccess,
+        attrs: { role: 'status', 'data-import-state': 'import-success' },
+      }));
+    }
+    children.push(status, list, close);
+    dialog.replaceChildren(...children);
   }
 
   function panelGuard() {
@@ -269,14 +516,24 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
   entry.hidden = false;
   entry.addEventListener('click', () => {
     if (client !== getClient()) enter(scope);
-    renderList();
+    dialogMode = 'list';
+    importSuccess = '';
+    renderDialog();
     dialog.showModal();
     if (!busy) void refresh();
   });
   return {
     enter,
     back() {
-      if (dialog.open) { dialog.close(); return true; }
+      if (dialog.open) {
+        if (dialogMode === 'import') {
+          dialogMode = 'list';
+          renderDialog();
+          return true;
+        }
+        dialog.close();
+        return true;
+      }
       return page === 'plugin' && selectPage('chat');
     },
   };
