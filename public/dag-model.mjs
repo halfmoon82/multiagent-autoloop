@@ -1,6 +1,7 @@
 import { billingLabel, addBilling } from '../mobile/src/core/billing.mjs';
-import { gateStatusLabel, isEngineeringGate } from '../mobile/src/core/contract.mjs';
+import { isEngineeringGate, gateText, formatGateSummary } from '../mobile/src/core/contract.mjs';
 import { modelDisplay } from './format.mjs';
+export { gateText, formatGateSummary };
 // DAG 前端数据模型：纯函数，输入 GET /api/dag-runs/:id 的详情，输出节点/波次/分段环/用量。
 // 缺失的 Agent、模型、费用一律如实标注，不编造。
 const STATE = {
@@ -93,14 +94,6 @@ export function waitingSummary(waiting) {
   if (waiting?.escalated) return `等待中（到期时间连续未推进，转调度会话接手）${reason}`;
   return dueAt ? `等待到期（已约自动复活 ${dueAt}）${reason}` : `等待中（未约到期时间，待调度会话接手）${reason}`;
 }
-// gate 原因文案（#455 配套）：区分「真失败满次」与「无合法回执满次」——后者是 worker 汇报没按回执格式
-// 被收下（如纯文本 DEV-BLOCKED），提示去看 worker 汇报原文；未识别的原因保留原文，不编造。
-export function gateText(reason) {
-  const text = String(reason ?? '');
-  if (text === 'outcome:failed') return '真失败满次（worker 回报 failed）';
-  if (text === 'no-valid-advance') return '无合法回执满次（worker 汇报未按回执格式被收下），请查看 worker 汇报原文';
-  return text;
-}
 
 export function buildDagNodes(detail) {
   const run = detail?.run || {}; const planNodes = (run.nodes || []).filter(node => node.id !== '__root__');
@@ -118,16 +111,17 @@ export function buildDagNodes(detail) {
     const rootPrs = (run.prs || []).filter(pr => pr.nodeId === node.id);
     const livePr = rootPrs.filter(pr => pr.state === 'open' || pr.state === 'merged').at(-1);
     const prs = rootPrs.length ? (livePr ? [livePr] : []) : mine.flatMap(item => item.prs || []);
-    const status = nodeStatus(state, saved.gateReason);
+    const gateReason = state === 'gated' ? String(saved.gateReason ?? '').trim() : '';
+    const status = nodeStatus(state, gateReason);
     let summary = node.contract?.output ? `产出契约：${node.contract.output}` : '暂无任务摘要';
     if (state === 'waiting') summary = waitingSummary(saved.waiting);
-    else if (saved.blockedReason) summary = `阻塞：${saved.blockedReason}`;
-    else if (saved.gateReason) summary = `${gateStatusLabel(saved.gateReason)}：${gateText(saved.gateReason)}`;
+    else if (state === 'blocked' && saved.blockedReason) summary = `阻塞：${saved.blockedReason}`;
+    else if (state === 'gated' && gateReason) summary = formatGateSummary(gateReason);
     const warnings = saved.warnings || null;
     const warningText = warnings ? Object.entries(warnings).map(([kind, value]) => `${kind === 'outOfScope' ? '越界' : '设计证据'}：${Array.isArray(value) ? value.join(', ') : value}`).join('；') : '';
     if (warningText) summary = `${summary}｜警示：${warningText}`;
     return {
-      id: node.id, title: node.title || node.id, state, status,
+      id: node.id, title: node.title || node.id, state, status, gateReason,
       wave: review ? lastBusiness + 1 : depth.get(node.id) || 1, dependsOn: node.depends_on || [],
       slot: saved.slot ?? latest?.slot ?? null, branch: saved.branch || '', mergeCommit: saved.mergeCommit || '',
       contract: node.contract || {}, summary,

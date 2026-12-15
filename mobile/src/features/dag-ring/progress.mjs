@@ -5,7 +5,7 @@
 // 点扇区切换节点详情、底部费用汇总条；已归档任务同样画环，折叠在「已归档的任务环」里。
 // 纯函数：不碰 DOM、不依赖 Node 内置模块；所有上游文本由调用方 textContent 渲染。缺失如实标注，不编造。
 import { billingLabel } from '../../core/billing.mjs';
-import { projectName, dagStatusLabel, gateStatusLabel } from '../../core/contract.mjs';
+import { projectName, dagStatusLabel, gateStatusLabel, formatGateSummary } from '../../core/contract.mjs';
 import {
   matchesProject, projectForCard, projectActivity, projectUsageText, chainNodeExecutors, chainUsage,
   chainUsageText, latestChainsByProject, archiveUsageText, formatDateTime, sumUsage, formatUsage,
@@ -82,8 +82,15 @@ export function buildSerialRingView(chain, { usageText = UNKNOWN_USAGE, executor
 
 function gatedNodeLabel(state, rawLabel, gateReason) {
   if (state !== 'gated') return rawLabel || '未知状态';
-  if (gateReason && (!rawLabel || rawLabel === '等待人工决策')) return gateStatusLabel(gateReason);
+  if (gateReason) return gateStatusLabel(gateReason);
   return rawLabel || dagStatusLabel('gated', gateReason);
+}
+function gatedNodeSummary(state, rawSummary, gateReason) {
+  const base = text(rawSummary);
+  if (state !== 'gated' || !gateReason) return base || '暂无任务摘要';
+  const normalized = formatGateSummary(gateReason);
+  const warnIdx = base.indexOf('｜警示：');
+  return warnIdx >= 0 ? `${normalized}${base.slice(warnIdx)}` : normalized;
 }
 
 // ---------- 并行 DAG → 环视图（字段与网页 buildDagView 一致；数据来自服务端 mobileSummary.ring 投影） ----------
@@ -96,7 +103,7 @@ export function buildDagRunRingView(run) {
     const source = object(node);
     const kind = text(source.statusKind) || 'unknown';
     const state = text(source.state);
-    const gateReason = text(source.gateReason);
+    const gateReason = state === 'gated' ? text(source.gateReason) : '';
     const wave = Number.isFinite(source.wave) ? source.wave : 1;
     return {
       id: text(source.id), title: text(source.title) || text(source.id),
@@ -105,7 +112,7 @@ export function buildDagRunRingView(run) {
       state,
       ...(gateReason ? { gateReason } : {}),
       groupOrder: wave, wave,
-      summary: text(source.summary) || '暂无任务摘要',
+      summary: gatedNodeSummary(state, source.summary, gateReason),
       agent: text(source.agent) || '未上报', model: text(source.model) || '未上报',
       usageText: text(source.usageText) || UNKNOWN_USAGE,
       part: '', percent: null, prUrl: text(source.prUrl),
@@ -144,14 +151,14 @@ export function buildAggregatedDagRingView(view) {
     const raw = object(item);
     const kind = text(object(raw.status).kind) || 'unknown';
     const state = text(raw.state);
-    const gateReason = text(raw.gateReason);
+    const gateReason = state === 'gated' ? text(raw.gateReason) : '';
     const wave = Number.isFinite(raw.wave) ? raw.wave : 1;
     return {
       id: text(raw.id), title: text(raw.title) || text(raw.id),
       status: { label: gatedNodeLabel(state, text(object(raw.status).label), gateReason), kind },
       state, // 同 buildDagRunRingView：gated 等待态指针判定用（issue #452）
       ...(gateReason ? { gateReason } : {}),
-      groupOrder: wave, wave, summary: text(raw.summary) || '暂无任务摘要',
+      groupOrder: wave, wave, summary: gatedNodeSummary(state, raw.summary, gateReason),
       agent: '未上报', model: '未上报', usageText: UNKNOWN_USAGE,
       part: '', percent: null, prUrl: text(raw.prUrl).startsWith('https://') ? text(raw.prUrl) : '',
       slot: raw.slot ?? null, branch: text(raw.branch),

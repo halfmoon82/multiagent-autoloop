@@ -41,6 +41,37 @@ export function isEngineeringGate(gateReason) {
 export function gateStatusLabel(gateReason) {
   return isEngineeringGate(gateReason) ? '调度处理中' : '等待人工决策';
 }
+const GATE_TEXT_EXACT = Object.freeze({
+  'outcome:rework': '连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）',
+  'outcome:failed': '真失败满次（worker 回报 failed）',
+  'no-valid-advance': '无合法回执满次（worker 汇报未按回执格式被收下），请查看 worker 汇报原文',
+});
+const GATE_TEXT_PREFIX = Object.freeze([
+  ['verify-failed', '本地验证连续未通过已暂停（待项目调度会话排查并换打法续跑）'],
+  ['nothing-to-publish', '连续多轮无有效提交可发布已暂停（待项目调度会话核实并续跑）'],
+  ['design-deviation', '设计还原校验连续未通过已暂停（待项目调度会话对照设计基线修复）'],
+  ['quarantine', '工作区超时隔离达上限已暂停（待项目调度会话排查并释放续跑）'],
+  ['cancelled', '任务轮次连续被取消已暂停（待项目调度会话排查并续跑）'],
+  ['waiting-unverifiable', '外部等待缺少可核验条件已暂停（待项目调度会话补齐）'],
+  ['auto-escalated', '重试次数已满需换打法（待项目调度会话调整方案续跑）'],
+  ['sensitive-path', '触及敏感路径，需本人确认授权后继续'],
+]);
+// 三端共用暂停原因词表（#766）：把控制器内部原因码译成指明责任方的白话中文，未知自定义原因原样保留。
+export function gateText(reason) {
+  const raw = String(reason ?? '').trim();
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  if (Object.hasOwn(GATE_TEXT_EXACT, lower)) return GATE_TEXT_EXACT[lower];
+  if (lower.startsWith('outcome:')) return '执行未通过达上限已暂停（待项目调度会话排查并换打法续跑）';
+  for (const [prefix, label] of GATE_TEXT_PREFIX) {
+    if (lower === prefix || lower.startsWith(`${prefix}:`)) return label;
+  }
+  return raw;
+}
+export function formatGateSummary(gateReason) {
+  const text = gateText(gateReason);
+  return text ? `${gateStatusLabel(gateReason)}：${text}` : '';
+}
 export const dagStatusLabel = (status, gateReason = '') => (
   status === 'gated' ? gateStatusLabel(gateReason) : (DAG_STATUS_LABELS[status] || statusLabel(status))
 );
