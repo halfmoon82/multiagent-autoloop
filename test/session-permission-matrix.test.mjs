@@ -628,3 +628,70 @@ test('isReadOnlyInspectionCommand：fail-closed 放行安全只读 git 子命令
     'git status; node evil.mjs',
   ]) assert.equal(isReadOnlyInspectionCommand(bad), false, `必须拒绝非只读/危险 git：${bad}`);
 });
+
+// ---- 2026-12-15 repo-visibility-guard：默认私有，公开建仓或改公开普通会话 ask、调度会话 deny ----
+test('repo-visibility-guard: public/unspecified gh repo create, edit --visibility and gh api ask in normal and deny in scheduling', async () => {
+  const guarded = [
+    'gh repo create my-repo',
+    'gh repo create my-repo --public',
+    'gh repo create my-repo --internal',
+    'gh repo create my-repo --private --public',
+    'gh repo create my-repo --description --private',
+    'gh repo new my-repo',
+    'gh repo edit --visibility public',
+    'gh repo edit owner/repo --visibility=internal',
+    'gh api -X POST user/repos -f name=x',
+    'gh api -X POST orgs/my-org/repos -f name=x',
+    'gh api -X POST orgs/{org}/repos -f name=x',
+    'gh api user/repos -f name=x',
+    'gh api -X POST user/repos --input body.json',
+    'gh api -X PATCH repos/o/r -f private=false',
+    'gh api -X PATCH repos/{owner}/{repo} -f private=false',
+    'gh api -X PATCH repos/o/r -F visibility=public',
+    'gh api -X PATCH repos/o/r -f visibility=internal',
+    'gh api -X PATCH repos/o/r --input body.json',
+  ];
+  const normal = await runKind('normal', guarded.map(exec));
+  for (let i = 0; i < guarded.length; i++) {
+    assert.deepEqual(normal.out(i), { outcome: 'selected', optionId: 'deny' }, `normal 应拦截：${guarded[i]}`);
+  }
+  assert.equal(normal.asked.length, guarded.length, 'normal 全部须出主人确认卡');
+  for (const card of normal.asked) {
+    assert.match(card.reason, /将创建或改为公开仓库/, `normal 确认卡理由不符：${card.command} => ${card.reason}`);
+  }
+
+  const scheduling = await runKind('scheduling', guarded.map(exec));
+  for (let i = 0; i < guarded.length; i++) {
+    assert.deepEqual(scheduling.out(i), { outcome: 'selected', optionId: 'deny' }, `scheduling 应硬拒绝：${guarded[i]}`);
+  }
+  assert.equal(scheduling.asked.length, 0, 'scheduling 不出确认卡，直接 deny');
+  assert.equal(scheduling.audit.length, guarded.length);
+  for (const entry of scheduling.audit) {
+    assert.equal(entry.decision, 'denied');
+    assert.match(entry.reason, /将创建或改为公开仓库/, `scheduling 拒绝理由不符：${entry.command} => ${entry.reason}`);
+  }
+});
+
+test('repo-visibility-guard: gh repo create --private and safe gh repo edit/api keep existing verdicts', async () => {
+  const safe = [
+    'gh repo create x --private',
+    'gh repo create x --private --source . --remote origin',
+    'gh repo edit owner/repo --visibility private',
+    'gh repo edit owner/repo --description "hello"',
+    'gh api -X POST user/repos -f name=x -F private=true',
+    'gh api -X POST orgs/my-org/repos -f name=x -F private=true',
+    'gh api user/repos',
+    'gh api -X PATCH repos/o/r -F private=true',
+    'gh api -X PATCH repos/o/r -f description="hello"',
+  ];
+  const normal = await runKind('normal', safe.map(exec));
+  for (let i = 0; i < safe.length; i++) {
+    assert.deepEqual(normal.out(i), { outcome: 'selected', optionId: 'allow' }, `normal 应放行：${safe[i]}`);
+  }
+  assert.equal(normal.asked.length, 0);
+
+  const scheduling = await runKind('scheduling', [exec('gh repo create x --private')]);
+  assert.deepEqual(scheduling.out(0), { outcome: 'selected', optionId: 'deny' });
+  assert.equal(scheduling.asked.length, 0);
+  assert.doesNotMatch(scheduling.audit[0].reason, /将创建或改为公开仓库/, '带 --private 走调度会话既有 execute 拒绝');
+});

@@ -15,6 +15,7 @@ function makeGh(base, state) {
   return async (args, { cwd } = {}) => {
     state.calls.push(args);
     if (state.mode === 'not-logged-in') { const error = new Error('gh auth login'); error.stderr = 'To get started with GitHub CLI, please run: gh auth login'; throw error; }
+    if (args[0] === 'repo' && args[1] === 'view') return '{"visibility":"PRIVATE"}\n';
     const name = args[2]; const bare = path.join(base, `${name}.git`);
     execFileSync('git', ['init', '--bare', '-b', 'main', bare]);
     execFileSync('git', ['remote', 'add', 'origin', bare], { cwd });

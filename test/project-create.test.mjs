@@ -13,10 +13,16 @@ import { fakeHub, json, listen, close } from './helpers.mjs';
 const tmp = prefix => realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 
-// 假 gh：在临时目录建一个裸仓库当"远端"，并按 gh 的 --source/--remote 语义给本地加 origin；不联网、不碰真实账号。
-function fakeGh(base, { fail = null, calls = [] } = {}) {
+// 假 gh：在临时目录建一个裸仓库当"远端"，并按 gh 的 --source/--remote 语义给本地加 origin；支持 repo view 可见性核验；不联网、不碰真实账号。
+function fakeGh(base, { fail = null, viewFail = null, visibility = 'PRIVATE', calls = [] } = {}) {
   const run = async (args, { cwd } = {}) => {
     calls.push({ args, cwd });
+    if (args[0] === 'repo' && args[1] === 'view') {
+      if (viewFail) { const error = new Error(viewFail.message); error.stderr = viewFail.message; throw error; }
+      assert.ok(args.includes('--json') && args[args.indexOf('--json') + 1] === 'visibility', `repo view 必须查询 visibility：${args.join(' ')}`);
+      if (visibility === 'RAW_INVALID') return 'not-json\n';
+      return `${JSON.stringify(visibility === null ? {} : { visibility })}\n`;
+    }
     if (fail) { const error = new Error(fail.message); error.stderr = fail.message; throw error; }
     assert.equal(args[0], 'repo'); assert.equal(args[1], 'create');
     const name = args[2];
@@ -50,7 +56,9 @@ test('成功：建目录 + git init + 初始提交 + 私有远端 + origin + 首
   const result = await createProject({ name: 'my-tool', root, gh });
   const dir = path.join(root, 'my-tool');
   assert.equal(result.path, dir);
+  assert.equal(result.visibility, 'PRIVATE');
   assert.equal(result.remote.url, 'https://github.com/tester/my-tool');
+  assert.equal(result.remote.visibility, 'PRIVATE');
   assert.match(git(dir, 'log', '--format=%s'), /初始/);
   assert.equal(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main');
   assert.equal(git(dir, 'remote', 'get-url', 'origin'), path.join(base, 'my-tool.git'));
@@ -58,8 +66,68 @@ test('成功：建目录 + git init + 初始提交 + 私有远端 + origin + 首
   assert.equal(git(path.join(base, 'my-tool.git'), 'rev-parse', 'main'), git(dir, 'rev-parse', 'HEAD'));
   assert.equal(git(dir, 'rev-parse', '--abbrev-ref', '@{u}'), 'origin/main');
   assert.equal(readFileSync(path.join(dir, 'README.md'), 'utf8').startsWith('# my-tool'), true);
-  assert.equal(gh.calls.length, 1);
-  assert.deepEqual(gh.calls[0].args.slice(0, 3), ['repo', 'create', 'my-tool']);
+  assert.equal(gh.calls.length, 2);
+  assert.deepEqual(gh.calls[0].args, ['repo', 'create', 'my-tool', '--private', '--source', dir, '--remote', 'origin']);
+  assert.deepEqual(gh.calls[1].args, ['repo', 'view', 'tester/my-tool', '--json', 'visibility']);
+});
+
+test('可见性核验：远端实际为 PUBLIC 或 INTERNAL 时按远端失败中止推送并保留本地', async () => {
+  for (const actual of ['PUBLIC', 'INTERNAL']) {
+    const root = tmp('pc-root-'); const base = tmp('pc-remote-');
+    const gh = fakeGh(base, { visibility: actual });
+    const dir = path.join(root, 'leaked-repo');
+    await assert.rejects(createProject({ name: 'leaked-repo', root, gh }), error => {
+      assert.ok(error instanceof ProjectCreateError);
+      assert.equal(error.kind, 'remote');
+      assert.equal(error.code, 'remote-not-private');
+      assert.equal(error.retryable, true);
+      assert.equal(error.project.path, dir);
+      assert.ok(error.message.includes(actual), `错误信息必须写明实际可见性 ${actual}：${error.message}`);
+      return true;
+    });
+    assert.equal(existsSync(path.join(dir, '.git')), true, '本地仓库应保留');
+    // 裸仓库里不应有任何已推送分支
+    assert.throws(() => git(path.join(base, 'leaked-repo.git'), 'rev-parse', '--verify', 'refs/heads/main'));
+  }
+});
+
+test('可见性核验：gh repo view 失败或返回无法解析结果时按远端失败处理且不推送', async () => {
+  for (const opts of [{ viewFail: { message: 'HTTP 500: server error' } }, { visibility: 'RAW_INVALID' }, { visibility: null }]) {
+    const root = tmp('pc-root-'); const base = tmp('pc-remote-');
+    const gh = fakeGh(base, opts);
+    const dir = path.join(root, 'check-fail');
+    await assert.rejects(createProject({ name: 'check-fail', root, gh }), error => {
+      assert.ok(error instanceof ProjectCreateError);
+      assert.equal(error.kind, 'remote');
+      assert.equal(error.code, 'visibility-check-failed');
+      assert.equal(error.retryable, true);
+      assert.equal(error.project.path, dir);
+      return true;
+    });
+    assert.equal(existsSync(path.join(dir, '.git')), true);
+    assert.throws(() => git(path.join(base, 'check-fail.git'), 'rev-parse', '--verify', 'refs/heads/main'));
+  }
+});
+
+test('可见性核验失败后重试：仍为 PUBLIC 时继续拦截，改为 PRIVATE 后不重复建仓并完成推送', async () => {
+  const root = tmp('pc-root-'); const base = tmp('pc-remote-');
+  const dir = path.join(root, 'fix-vis');
+  await assert.rejects(createProject({ name: 'fix-vis', root, gh: fakeGh(base, { visibility: 'PUBLIC' }) }), error => error.code === 'remote-not-private');
+  assert.throws(() => git(path.join(base, 'fix-vis.git'), 'rev-parse', '--verify', 'refs/heads/main'));
+
+  const stillPublic = fakeGh(base, { visibility: 'PUBLIC' });
+  await assert.rejects(retryProjectRemote({ name: 'fix-vis', root, gh: stillPublic }), error => error.code === 'remote-not-private');
+  assert.equal(stillPublic.calls.filter(c => c.args[1] === 'create').length, 0);
+  assert.equal(stillPublic.calls.filter(c => c.args[1] === 'view').length, 1);
+  assert.throws(() => git(path.join(base, 'fix-vis.git'), 'rev-parse', '--verify', 'refs/heads/main'));
+
+  const nowPrivate = fakeGh(base, { visibility: 'PRIVATE' });
+  const result = await retryProjectRemote({ name: 'fix-vis', root, gh: nowPrivate });
+  assert.equal(result.visibility, 'PRIVATE');
+  assert.equal(result.remote.visibility, 'PRIVATE');
+  assert.equal(nowPrivate.calls.filter(c => c.args[1] === 'create').length, 0);
+  assert.equal(nowPrivate.calls.filter(c => c.args[1] === 'view').length, 1);
+  assert.equal(git(path.join(base, 'fix-vis.git'), 'rev-parse', 'main'), git(dir, 'rev-parse', 'HEAD'));
 });
 
 test('名称非法：400 类校验错误，不产生任何目录', async () => {
@@ -142,12 +210,14 @@ test('重试关联：本地已有仓库且无 origin 时补建远端并推送；
   assert.equal(git(path.join(base, 'retry-me.git'), 'rev-parse', 'main'), head);
 });
 
-test('重试关联幂等：origin 已存在时只补推送，不再调用 gh', async () => {
+test('重试关联幂等：origin 已存在时不再建仓，但仍核验可见性后再补推送', async () => {
   const root = tmp('pc-root-'); const base = tmp('pc-remote-');
   await createProject({ name: 'already-linked', root, gh: fakeGh(base) });
   const gh = fakeGh(base);
-  await retryProjectRemote({ name: 'already-linked', root, gh });
-  assert.equal(gh.calls.length, 0);
+  const result = await retryProjectRemote({ name: 'already-linked', root, gh });
+  assert.equal(result.visibility, 'PRIVATE');
+  assert.equal(gh.calls.filter(c => c.args[1] === 'create').length, 0);
+  assert.equal(gh.calls.filter(c => c.args[1] === 'view').length, 1);
 });
 
 test('重试关联：目录不存在或不是本流程创建的仓库时拒绝', async () => {
@@ -166,7 +236,8 @@ test('并发同名：只有一个成功，其余拒绝，目录只创建一次',
   const failed = results.filter(item => item.status === 'rejected');
   assert.equal(failed.length, 2);
   for (const item of failed) assert.ok(['exists', 'busy'].includes(item.reason.code), item.reason.code);
-  assert.equal(gh.calls.length, 1);
+  assert.equal(gh.calls.filter(c => c.args[1] === 'create').length, 1);
+  assert.equal(gh.calls.filter(c => c.args[1] === 'view').length, 1);
 });
 
 test('初始提交不依赖本机 git 身份配置', async () => {
@@ -201,6 +272,7 @@ test('POST /api/projects：创建成功后立即出现在 GET /api/projects（�
     assert.equal(created.body.project.name, 'fresh-one');
     assert.equal(created.body.project.path, path.join(projectsRoot, 'fresh-one'));
     assert.equal(created.body.remote.url, 'https://github.com/tester/fresh-one');
+    assert.equal(created.body.remote.visibility, 'PRIVATE');
     const after = await api(base, 'GET', '/api/projects');
     assert.ok(after.body.projects.some(item => item.path === path.join(projectsRoot, 'fresh-one')));
   });

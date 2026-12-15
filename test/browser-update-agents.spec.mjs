@@ -23,6 +23,7 @@ const snapshot = { seq: 1, totals: { running: 0, queued: 0, retrying: 0, unknown
 const hub = await fakeHub((req, res) => json(res, req.url.startsWith('/v1/state') ? snapshot : {}));
 const sessions = { async list() { return []; }, async listArchived() { return []; }, async restoreFromHub() {}, dispose() {} };
 const fakeGh = async args => {
+  if (args[0] === 'repo' && args[1] === 'view') return '{"visibility":"PRIVATE"}\n';
   const name = args[2]; const bare = path.join(remotes, `${name}.git`);
   execFileSync('git', ['init', '--bare', '-b', 'main', bare]);
   execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: args[args.indexOf('--source') + 1] });

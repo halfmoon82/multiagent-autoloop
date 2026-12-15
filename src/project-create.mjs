@@ -16,6 +16,8 @@ export const DEFAULT_PROJECTS_ROOT = path.join(homedir(), 'Projects');
 const NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_NAME_LENGTH = 100; // GitHub 仓库名上限
 const GH_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const CREATE_VISIBILITY_FLAG = '--private';
+const EXPECTED_VISIBILITY = 'PRIVATE';
 const INITIAL_MESSAGE = 'chore: 初始提交（控制台新建项目）';
 // 全局 git 配置被 hardened 执行器屏蔽，初始提交必须自带身份，不依赖本机 user.name/email。
 const COMMIT_IDENTITY = {
@@ -24,7 +26,7 @@ const COMMIT_IDENTITY = {
 };
 
 export class ProjectCreateError extends Error {
-  constructor(kind, code, message, { status, retryable = false, project = null } = {}) {
+  constructor(kind, code, message, { status, retryable = false, project = null, visibility = undefined } = {}) {
     super(message);
     this.name = 'ProjectCreateError';
     this.kind = kind;
@@ -32,6 +34,7 @@ export class ProjectCreateError extends Error {
     this.status = status ?? (kind === 'validation' ? 400 : kind === 'remote' ? 502 : 500);
     this.retryable = retryable;
     this.project = project;
+    if (visibility !== undefined) this.visibility = visibility;
   }
 }
 
@@ -81,6 +84,32 @@ function classifyPush(error, project) {
   const detail = errorText(error).replace(/\s+/g, ' ').trim().slice(0, 200) || '未知错误';
   return new ProjectCreateError('remote', 'push-failed', `首次推送失败：${detail}。本地仓库已保留，修复后可重试关联。`, { retryable: true, project });
 }
+function classifyVisibilityCheck(error, project) {
+  const detail = errorText(error).replace(/\s+/g, ' ').trim().slice(0, 200) || '未知错误';
+  return new ProjectCreateError('remote', 'visibility-check-failed', `远端可见性核验失败（已中止推送）：${detail}。本地仓库已建好并保留，修复后可重试关联，不会重复建本地目录。`, { retryable: true, project });
+}
+function parseVisibility(stdout) {
+  let parsed;
+  try { parsed = JSON.parse(String(stdout || '').trim()); }
+  catch { return null; }
+  const value = typeof parsed?.visibility === 'string' ? parsed.visibility.trim().toUpperCase() : '';
+  return value || null;
+}
+function repoViewArgs(repoUrl) {
+  const slug = repoUrl && GH_URL.test(repoUrl) ? repoUrl.slice('https://github.com/'.length) : null;
+  return slug ? ['repo', 'view', slug, '--json', 'visibility'] : ['repo', 'view', '--json', 'visibility'];
+}
+async function verifyPrivateVisibility({ gh, repoUrl, target, project }) {
+  let output;
+  try { output = await gh(repoViewArgs(repoUrl), { cwd: target }); }
+  catch (error) { throw classifyVisibilityCheck(error, project); }
+  const visibility = parseVisibility(output);
+  if (!visibility) throw new ProjectCreateError('remote', 'visibility-check-failed', '远端可见性核验失败（已中止推送）：无法解析 gh 返回的 visibility 字段。本地仓库已建好并保留，修复后可重试关联，不会重复建本地目录。', { retryable: true, project });
+  if (visibility !== EXPECTED_VISIBILITY) {
+    throw new ProjectCreateError('remote', 'remote-not-private', `远端仓库实际可见性为 ${visibility}（要求 ${EXPECTED_VISIBILITY}），已中止推送。本地仓库已建好并保留，请将远端仓库改为私有后重试关联。`, { retryable: true, project, visibility });
+  }
+  return visibility;
+}
 
 function resolveRoot(root, { create }) {
   if (typeof root !== 'string' || !path.isAbsolute(root)) throw new ProjectCreateError('local', 'root-unavailable', '项目根目录配置无效（需为绝对路径）', { status: 500 });
@@ -105,7 +134,7 @@ async function remoteUrlOf(git, target) {
   } catch { return null; }
 }
 
-/** gh 创建私有远端并关联 origin（origin 已存在则跳过创建）→ 首次推送。幂等：重复调用只补缺的步骤。 */
+/** gh 创建私有远端并关联 origin（origin 已存在则跳过创建）→ 核验可见性为 PRIVATE → 首次推送。幂等：重复调用只补缺的步骤。 */
 async function linkRemote({ target, name, gh, git }) {
   const project = { name, path: target };
   let hasOrigin = true;
@@ -113,14 +142,16 @@ async function linkRemote({ target, name, gh, git }) {
   let url = null;
   if (!hasOrigin) {
     let output;
-    try { output = await gh(['repo', 'create', name, '--private', '--source', target, '--remote', 'origin'], { cwd: target }); }
+    try { output = await gh(['repo', 'create', name, CREATE_VISIBILITY_FLAG, '--source', target, '--remote', 'origin'], { cwd: target }); }
     catch (error) { throw classifyRemote(error, project); }
     const printed = String(output || '').trim().split(/\s+/).find(item => GH_URL.test(item.replace(/\.git$/, '')));
     url = printed ? printed.replace(/\.git$/, '') : null;
   }
+  const repoUrl = url || await remoteUrlOf(git, target);
+  const visibility = await verifyPrivateVisibility({ gh, repoUrl, target, project });
   try { await git(target, ['push', '-u', 'origin', await currentBranch(git, target)], pushEnv()); }
   catch (error) { throw classifyPush(error, project); }
-  return { name, path: target, remote: { url: url || await remoteUrlOf(git, target) } };
+  return { name, path: target, visibility, remote: { url: repoUrl, visibility } };
 }
 
 async function localSteps({ target, name, git, agentsMd, directDeploy }) {

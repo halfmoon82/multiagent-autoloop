@@ -134,6 +134,7 @@ function fakeGh(base, state) {
   return async args => {
     state.calls.push(args);
     if (state.fail) { const error = new Error(state.fail); error.stderr = state.fail; throw error; }
+    if (args[0] === 'repo' && args[1] === 'view') return '{"visibility":"PRIVATE"}\n';
     assert.ok(args.includes('--private'), '远端必须私有');
     const name = args[2];
     const bare = path.join(base, `${name}.git`);
@@ -165,7 +166,8 @@ test('真实服务端：设备令牌新建项目成功，本地仓库落盘、�
   assert.equal(result.project.path, path.join(ctx.projectsRoot, 'app-made-tool'), '根目录只来自服务端配置');
   assert.equal(result.remoteUrl, 'https://github.com/tester/app-made-tool');
   assert.equal(existsSync(path.join(ctx.projectsRoot, 'app-made-tool', '.git')), true);
-  assert.equal(ctx.gh.calls.length, 1);
+  assert.equal(ctx.gh.calls.filter(args => args[1] === 'create').length, 1);
+  assert.equal(ctx.gh.calls.filter(args => args[1] === 'view').length, 1);
   assert.ok(discoverGitProjects({ roots: [ctx.projectsRoot] }).some(item => item.name === 'app-made-tool'), '发现缓存已失效，新项目可选');
 });
 

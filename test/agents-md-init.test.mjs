@@ -11,6 +11,7 @@ const tmp = prefix => realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 function fakeGh(base) {
   return async (args) => {
+    if (args[0] === 'repo' && args[1] === 'view') return '{"visibility":"PRIVATE"}\n';
     const name = args[2];
     const bare = path.join(base, `${name}.git`);
     execFileSync('git', ['init', '--bare', '-b', 'main', bare]);
