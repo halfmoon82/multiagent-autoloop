@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createPushRegistration, PUSH_TOKEN_PATH, PUSH_PLATFORM } from '../mobile/src/features/push-registration/index.mjs';
+import { attachPushClient, createPushRegistration, PUSH_TOKEN_PATH, PUSH_PLATFORM } from '../mobile/src/features/push-registration/index.mjs';
 
 const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
 const A = 'https://a.example.com';
@@ -213,24 +213,110 @@ test('非法 token（太短/含空白）被忽略；stop 摘掉监听', async ()
   assert.equal(s.win.count('autoloop:push-token'), 0);
 });
 
+test('顶层桥兼容：currentToken 与 takeLaunchRoute 支持同步缓存值与异步 Promise 取值', async () => {
+  const s = setup({
+    consoles: [{ origin: A }],
+    bridge: {
+      start() {},
+      currentToken: () => Promise.resolve('hms-async-token-0009'),
+    },
+  });
+  s.reg.start();
+  await new Promise(r => setTimeout(r, 0));
+  await s.reg.idle();
+  assert.equal(s.fetchImpl.calls.length, 1);
+  assert.equal(s.fetchImpl.calls[0].body.token, 'hms-async-token-0009');
+
+  const opened = [];
+  let routePending = JSON.stringify({ consoleOrigin: A, route: { page: 'session', sessionId: 'sess-async-1' } });
+  const client = attachPushClient({
+    win: makeWin(),
+    bridge: {
+      start() {},
+      takeLaunchRoute: async () => { const v = routePending; routePending = ''; return v; },
+    },
+    fetchImpl: makeFetch(),
+    listConsoles: () => [{ origin: A }],
+    current: () => A,
+    tokenFor: async () => 'dev-a',
+    switchConsole: async () => true,
+    isReady: () => true,
+    notice() {},
+    openSession: (_win, click) => opened.push(click),
+  });
+  await client.drain();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].sessionId, 'sess-async-1');
+  await client.drain();
+  assert.equal(opened.length, 1, '冷启动路由只消费一次');
+  client.stop();
+
+  // 顶层桥在 attachPushClient 之后才由 injectAll 注入/重注入 window.AutoloopPush 时，start 与 drain 仍能动态命中最新桥对象
+  const lateWin = makeWin();
+  const lateFetch = makeFetch();
+  const lateOpened = [];
+  let lateStarted = 0;
+  let lateRoute = JSON.stringify({ consoleOrigin: A, route: { page: 'session', sessionId: 'sess-late-inject' } });
+  const lateClient = attachPushClient({
+    win: lateWin,
+    fetchImpl: lateFetch,
+    listConsoles: () => [{ origin: A }],
+    current: () => A,
+    tokenFor: async () => 'dev-a',
+    switchConsole: async () => true,
+    isReady: () => true,
+    notice() {},
+    openSession: (_win, click) => lateOpened.push(click),
+  });
+  lateWin.AutoloopPush = {
+    start() { lateStarted += 1; },
+    currentToken: () => 'hms-late-token-0010',
+    takeLaunchRoute: () => { const v = lateRoute; lateRoute = ''; return v; },
+  };
+  lateClient.start();
+  await lateClient.registration.idle();
+  assert.equal(lateStarted, 1, 'attachPushClient 未显式传 bridge 时应动态读取最新 win.AutoloopPush');
+  assert.equal(lateFetch.calls.length, 1);
+  assert.equal(lateFetch.calls[0].body.token, 'hms-late-token-0010');
+  await lateClient.drain();
+  assert.equal(lateOpened.length, 1);
+  assert.equal(lateOpened[0].sessionId, 'sess-late-inject');
+  lateClient.stop();
+});
+
 // ---- 原生静态契约（CI 无 Android SDK，只校验源码） ----
 const JAVA = 'mobile/app/native/java/cool/autoloop/console';
 const code = text => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 
-test('清单与 gradle：POST_NOTIFICATIONS、HMS 消息服务注册、Push Kit 依赖', () => {
+test('清单与 gradle：POST_NOTIFICATIONS、HMS 消息服务注册、Push Kit 与 androidx.webkit 依赖', () => {
   const manifest = read('mobile/app/native/manifest-additions.xml');
   assert.match(manifest, /android\.permission\.POST_NOTIFICATIONS/);
   assert.match(manifest, /<service[^>]*android:name="cool\.autoloop\.console\.push\.AutoLoopPushService"[^>]*android:exported="false"/s);
   assert.match(manifest, /com\.huawei\.push\.action\.MESSAGING_EVENT/);
   const gradle = read('mobile/app/native/gradle-dependencies.gradle');
   assert.match(gradle, /implementation\s+"com\.huawei\.hms:push:[\d.]+"/);
+  assert.match(gradle, /implementation\s+"androidx\.webkit:webkit:1\.11\.0"/);
 });
 
-test('原生桥：AutoloopPush 注入名、方法与插件注册；凭据缺失走 NO_CREDENTIALS 降级', () => {
+test('原生桥：移除 addJavascriptInterface，改走 WebMessageListener + isMainFrame 顶层隔离通道；凭据缺失走 NO_CREDENTIALS 降级', () => {
   const plugin = read(`${JAVA}/push/AutoLoopPush.java`);
-  assert.match(plugin, /addJavascriptInterface\s*\([\s\S]*?["']AutoloopPush["']/);
-  for (const method of ['start', 'takeLaunchRoute']) {
-    assert.match(plugin + read(`${JAVA}/push/AutoloopPushBridge.java`), new RegExp(`@JavascriptInterface[\\s\\S]*?public\\s+\\w+\\s+${method}\\s*\\(`));
+  const pushBridge = read(`${JAVA}/push/AutoloopPushBridge.java`);
+  const topBridge = read(`${JAVA}/auth/AutoLoopBridge.java`);
+  assert.doesNotMatch(code(plugin), /addJavascriptInterface\s*\(/, 'AutoLoopPush 不得使用 addJavascriptInterface 向所有子帧暴露桥');
+  assert.doesNotMatch(code(topBridge), /addJavascriptInterface\s*\(/, 'AutoLoopBridge 不得回退 addJavascriptInterface');
+  assert.match(topBridge, /WebViewFeature\.isFeatureSupported\(\s*WebViewFeature\.WEB_MESSAGE_LISTENER\s*\)/);
+  assert.match(topBridge, /WebViewFeature\.isFeatureSupported\(\s*WebViewFeature\.DOCUMENT_START_SCRIPT\s*\)/, '顶层桥须校验 DOCUMENT_START_SCRIPT 能力以确保早于 app.mjs 执行');
+  assert.match(topBridge, /WebViewCompat\.addWebMessageListener\s*\(/);
+  assert.match(topBridge, /WebViewCompat\.addDocumentStartJavaScript\s*\(/, '顶层封装须经 addDocumentStartJavaScript 在页面首脚本前就位');
+  assert.match(code(topBridge), /topDocumentScriptHandler\.remove\s*\(\s*\)/, '状态快照刷新时须先移除旧 ScriptHandler 再重装');
+  assert.match(code(topBridge), /if\s*\(\s*!isMainFrame\s*\)\s*return\s*;/);
+  assert.match(topBridge, /window\.__autoloopBridgeIsolation\s*=\s*\{\s*isolated\s*:\s*true/);
+  assert.match(topBridge, /window\.__autoloopBridgeIsolation\s*=\s*\{\s*isolated\s*:\s*false/);
+  assert.match(topBridge, /window\.AutoloopPush\s*=/);
+  assert.match(code(topBridge), /if\s*\(\s*channelWebViewRef\.get\(\)\s*==\s*webView\s*\)\s*\{\s*injectTopLevelIsolationShim\(\s*webView\s*\)\s*;\s*return\s*;\s*\}/, '后加载插件再次调用 installTopLevelChannel 时须刷新顶层启动快照');
+  assert.match(code(topBridge), /uri\.getUserInfo\(\)/, 'normalizeHttpsOriginRule 须拒绝含 userInfo 的异常 URL');
+  for (const method of ['start', 'takeLaunchRoute', 'currentToken']) {
+    assert.match(pushBridge, new RegExp(`public\\s+\\w+\\s+${method}\\s*\\(`));
   }
   assert.match(plugin, /NO_CREDENTIALS/);
   assert.match(plugin, /autoloop:push-token/);

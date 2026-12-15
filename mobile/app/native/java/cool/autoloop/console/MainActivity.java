@@ -33,6 +33,7 @@ public class MainActivity extends BridgeActivity {
     super.onCreate(savedInstanceState);
 
     final Bridge bridge = getBridge();
+    AutoLoopBridge.installTopLevelChannel(bridge);
     // native-auth 节点只填 AutoLoopWebChromeClient 的实现，不改这里。
     bridge.getWebView().setWebChromeClient(new AutoLoopWebChromeClient());
     // 远程页面每次加载/跳转都会丢掉插件 load 时注入的桥，页面开始与结束时各重注入一次。

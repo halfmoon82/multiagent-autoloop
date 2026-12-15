@@ -47,10 +47,18 @@ test('清单：FOREGROUND_SERVICE 权限与 dataSync 服务声明移除；POST_N
   assert.match(manifest, /cool\.autoloop\.console\.push\.AutoLoopPushService/);
 });
 
-// ---------- 注入名与方法签名 ----------
-test('注入 window.AutoloopNotify：JS 桥以该全局名注册到 WebView', () => {
-  assert.match(plugin, /addJavascriptInterface\s*\(/, '插件必须把 JS 桥注册进 WebView');
-  assert.match(plugin, /["']AutoloopNotify["']/, '注入的全局名必须是 AutoloopNotify');
+// ---------- 注入名与顶层限定消息通道（#906） ----------
+test('注入 window.AutoloopNotify：移除 addJavascriptInterface，改走 WebMessageListener + isMainFrame 顶层隔离桥', () => {
+  const topBridge = readFileSync(path.join(ROOT, 'mobile/app/native/java/cool/autoloop/console/auth/AutoLoopBridge.java'), 'utf8');
+  assert.doesNotMatch(code(plugin), /addJavascriptInterface\s*\(/, 'AutoLoopNotifications 不得使用 addJavascriptInterface 暴露给子帧');
+  assert.doesNotMatch(code(topBridge), /addJavascriptInterface\s*\(/, 'AutoLoopBridge 不得回退 addJavascriptInterface');
+  assert.match(topBridge, /WebViewFeature\.isFeatureSupported\(\s*WebViewFeature\.WEB_MESSAGE_LISTENER\s*\)/);
+  assert.match(topBridge, /WebViewFeature\.isFeatureSupported\(\s*WebViewFeature\.DOCUMENT_START_SCRIPT\s*\)/, '须校验 DOCUMENT_START_SCRIPT 以早于 pages/notify.mjs 挂载就位');
+  assert.match(topBridge, /WebViewCompat\.addWebMessageListener\s*\(/);
+  assert.match(topBridge, /WebViewCompat\.addDocumentStartJavaScript\s*\(/, '须经 addDocumentStartJavaScript 注入 window.AutoloopNotify');
+  assert.match(code(topBridge), /if\s*\(\s*!isMainFrame\s*\)\s*return\s*;/);
+  assert.match(topBridge, /window\s*!==\s*window\.top/, '文档首脚本须显式拦截非顶层帧执行');
+  assert.match(topBridge, /window\.AutoloopNotify\s*=/, '顶层封装的全局名必须是 AutoloopNotify');
 });
 
 test('AutoloopNotify 暴露 notify/cancel/onReply/setBadge/setReplyContext，不再暴露 start/stop', () => {

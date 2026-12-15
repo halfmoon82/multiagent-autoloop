@@ -11,10 +11,13 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONObject;
 
+import cool.autoloop.console.auth.AutoLoopBridge;
+
 /**
- * 华为 Push Kit 原生桥（风格同 AutoLoopNotifications）：load() 注入 window.AutoloopPush，
- * 向 H5 回拨 autoloop:push-token / autoloop:push-status，点击推送回拨 autoloop:notify-open（带 consoleOrigin）。
- * 凭据（agconnect-services.json）构建期注入、不入库；缺省时报 NO_CREDENTIALS，H5 如实标注并回落轮询通知。
+ * 华为 Push Kit 原生桥（#906 起仅经 AutoLoopBridge 顶层限定 WebMessageListener 通道承载 window.AutoloopPush，
+ * 不再向所有子帧暴露 JavascriptInterface）：向 H5 回拨 autoloop:push-token / autoloop:push-status，
+ * 点击推送回拨 autoloop:notify-open（带 consoleOrigin）。凭据（agconnect-services.json）构建期注入、不入库；
+ * 缺省时报 NO_CREDENTIALS，H5 如实标注并回落轮询通知。
  */
 @CapacitorPlugin(name = "AutoloopPush")
 public class AutoLoopPush extends Plugin {
@@ -26,14 +29,16 @@ public class AutoLoopPush extends Plugin {
   // 冷启动点击路由：WebView 就绪前的回拨会丢，暂存给 H5 经 takeLaunchRoute 取走（只取一次）。
   private static volatile String pendingLaunchRoute = "";
   private static volatile String lastToken = "";
+  private volatile AutoloopPushBridge pushBridge;
   private final Handler main = new Handler(Looper.getMainLooper());
 
   @Override
   public void load() {
     super.load();
     instance = this;
-    getBridge().getWebView().addJavascriptInterface(new AutoloopPushBridge(this), "AutoloopPush");
+    pushBridge = new AutoloopPushBridge(this);
     captureLaunchRoute(getActivity() != null ? getActivity().getIntent() : null);
+    AutoLoopBridge.installTopLevelChannel(getBridge());
   }
 
   @Override
@@ -42,6 +47,7 @@ public class AutoLoopPush extends Plugin {
     captureLaunchRoute(intent);
     String route = pendingLaunchRoute;
     if (route != null && !route.isEmpty()) {
+      AutoLoopBridge.syncPushLaunchRoute(route);
       emit("autoloop:notify-open", route);
     }
   }
@@ -68,15 +74,35 @@ public class AutoLoopPush extends Plugin {
     pendingLaunchRoute = payload.toString();
   }
 
+  /** 只读读取暂存的点击路由（供顶层注入缓存快照，不消费）。 */
+  public static String peekLaunchRoute() {
+    String route = pendingLaunchRoute;
+    return route == null ? "" : route;
+  }
+
   /** H5 取走暂存的点击路由（只取一次），无则返回空串。 */
-  static String takeLaunchRoute() {
+  public static String takeLaunchRoute() {
     String route = pendingLaunchRoute;
     pendingLaunchRoute = "";
     return route == null ? "" : route;
   }
 
-  static String currentToken() {
+  public static String currentToken() {
     return lastToken == null ? "" : lastToken;
+  }
+
+  /** 仅由 AutoLoopBridge 顶层限定 WebMessageListener（已校验 isMainFrame 与顶层 HTTPS origin）分发调用。 */
+  public static void handleBridgeMessage(String method) {
+    if ("takeLaunchRoute".equals(method)) {
+      takeLaunchRoute();
+      return;
+    }
+    AutoLoopPush plugin = instance;
+    AutoloopPushBridge bridge = plugin != null ? plugin.pushBridge : null;
+    if (bridge == null) return;
+    if ("start".equals(method)) {
+      bridge.start();
+    }
   }
 
   /** start()：向 HMS 申请 token；缺凭据/初始化失败只回报状态，不抛错、不阻塞启动。 */
@@ -96,6 +122,7 @@ public class AutoLoopPush extends Plugin {
   static void onToken(String token) {
     if (token == null || token.isEmpty()) return;
     lastToken = token;
+    AutoLoopBridge.syncPushToken(token);
     AutoLoopPush plugin = instance;
     if (plugin == null) return;
     try {
