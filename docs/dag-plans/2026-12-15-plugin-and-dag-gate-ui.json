@@ -3,11 +3,11 @@
   "title": "App 插件面板顶层隔离（#906）、DAG 暂停文案白话化与零残留（#766 界面）、远程端一键导入插件（#1063）与项目显式登记表（#1064）",
   "status": "confirmed",
   "confirmed_on": "2026-12-15",
-  "decisionRef": "card:443（2026-12-15T06:37:05Z）主人选「现在开设计会话出稿，确认后加进后续计划一起派发」；card:444（2026-12-15T06:40:33Z）主人选「只开放一键导入，手工添加只留在本机网页」（#1063）；conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 12（2026-12-15T06:46Z，台账 4597f03）主人定项目列表只认批准项目（#1064）；conversation:6e7f463a-eb8e-49cd-8e26-24afa89fd508（2026-12-15T07:08:27Z）主人回复「已确认放行」",
+  "decisionRef": "card:443（2026-12-15T06:37:05Z）主人选「现在开设计会话出稿，确认后加进后续计划一起派发」；card:444（2026-12-15T06:40:33Z）主人选「只开放一键导入，手工添加只留在本机网页」（#1063）；conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 12（2026-12-15T06:46Z，台账 4597f03）主人定项目列表只认批准项目（#1064）；conversation:6e7f463a-eb8e-49cd-8e26-24afa89fd508（2026-12-15T07:08:27Z）主人回复「已确认放行」；conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 16（2026-12-15T07:40Z）主人：Mac 端通知跳一下就没了，没点掉就应该一直在，要求修复",
   "epic_issue": 1065,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1065",
   "optionalHighRiskActions": [],
-  "revision": 1,
+  "revision": 2,
   "design": {
     "manifestPath": "docs/design/2026-12-15-plugin-and-dag-gate-ui/design-manifest.json",
     "approvalPath": "docs/design/2026-12-15-plugin-and-dag-gate-ui/design-approval.json"
@@ -163,13 +163,38 @@
       }
     },
     {
+      "id": "mac-notify-persistent-style",
+      "title": "Mac 客户端通知默认常驻到主人点掉为止，系统设成「临时」时在现有权限状态行提示改为常驻",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "主人 2026-12-15 反馈：Mac 客户端通知弹出后几秒自动消失，来不及看。macOS 对每个 App 的通知有两种样式：横幅/临时（自动消失）与提醒/常驻（点掉才消失），新装 App 默认是横幅。desktop/scripts/build-dmg.mjs 生成的 Info.plist 没有声明 NSUserNotificationAlertStyle；desktop/src/main.mjs showNativeNotification 用 electron.Notification 发通知；desktop/native/notify-permission.swift 探针只回传 authorizationStatus/alertSetting/soundSetting，不回传 alertStyle。",
+        "output": "1) build-dmg 在主程序 Info.plist 写入 NSUserNotificationAlertStyle=alert，请求系统把 NoMoTo 的默认样式设为常驻（首次安装生效；已安装用户以系统设置为准）。2) notify-permission 探针增加回传 UNNotificationSettings.alertStyle（none/banner/alert），desktop/src/notifications.mjs 解析后放进权限详情。3) 样式为 banner 时，在现有通知权限状态那一行的说明文字里提示「通知会自动消失，可在系统设置把 NoMoTo 改为常驻」，复用已有的「打开系统通知设置」入口，不新增界面元素、不改布局。4) 不改通知内容、声音与点击路由。",
+        "error_behavior": "探针拿不到 alertStyle 时不提示、不当作异常；不尝试越过系统设置强制改样式；不改设备绑定、权限请求流程；不打包发布 DMG、不打 tag、不重启服务；真机效果由主人安装新 DMG 后验收。",
+        "acceptance_example": "npm --prefix desktop test 全绿（PR 描述列出通过数）；desktop/test/dmg-build.test.mjs 断言 Info.plist 含 NSUserNotificationAlertStyle=alert；desktop/test/desktop-notifications.test.mjs 新增：探针返回 alertStyle=banner 时权限说明含改为常驻的提示，alert/none/缺失时不提示；原有权限三态映射不回归。PR 描述写明真机验收步骤。",
+        "files": [
+          "desktop/scripts/build-dmg.mjs",
+          "desktop/native/notify-permission.swift",
+          "desktop/src/notifications.mjs",
+          "desktop/test/dmg-build.test.mjs",
+          "desktop/test/desktop-notifications.test.mjs"
+        ]
+      },
+      "issue": null,
+      "issue_url": null
+    },
+    {
       "id": "integration-review",
       "title": "只读整合审阅：四项界面、设备安全边界与三端设计一致性",
       "depends_on": [
         "dag-gate-wording-ui",
         "mobile-plugin-panel-bridge",
         "remote-plugin-local-import",
-        "approved-projects-registry"
+        "approved-projects-registry",
+        "mac-notify-persistent-style"
       ],
       "integration_after": [],
       "parallel_group": null,
@@ -182,7 +207,7 @@
       "original_issue": null,
       "contract": {
         "input": "四个业务节点（#1066、#1067、#1069、#1070）的实际 PR 合并证据、主干最新代码与已批准设计基线 docs/design/2026-12-15-plugin-and-dag-gate-ui/design-manifest.json。",
-        "output": "逐条只读核对：1) 四个节点 PR 已真实合并入 main（不把节点 done 等同合并）；2) #766 界面部分在网页、Mac、App 共用同一白话词表且复活/合并后零残留；3) #906 Android 推送与通知源码已彻底移除 addJavascriptInterface、仅向顶层 origin 开放并校验 isMainFrame，H5 旧桥/无通道 fail-closed 生效且推送通知测试不回归；4) #1063 Mac 与 App 一键导入主机插件可用、手工添加仅留本机网页且设备无命令注入面；5) #1064 项目列表只认 approved-projects.json、Agent 临时仓库与规则 cwd 不再混入、移出项目零删盘且在途提醒生效、远程禁传任意路径；6) 汇总实跑测试结果与待主人授权打包后的 Android/Mac 真机验收项。",
+        "output": "逐条只读核对：1) 四个节点 PR 已真实合并入 main（不把节点 done 等同合并）；2) #766 界面部分在网页、Mac、App 共用同一白话词表且复活/合并后零残留；3) #906 Android 推送与通知源码已彻底移除 addJavascriptInterface、仅向顶层 origin 开放并校验 isMainFrame，H5 旧桥/无通道 fail-closed 生效且推送通知测试不回归；4) #1063 Mac 与 App 一键导入主机插件可用、手工添加仅留本机网页且设备无命令注入面；5) #1064 项目列表只认 approved-projects.json、Agent 临时仓库与规则 cwd 不再混入、移出项目零删盘且在途提醒生效、远程禁传任意路径；6) 汇总实跑测试结果与待主人授权打包后的 Android/Mac 真机验收项。 另核对 Mac 通知默认常驻声明与「临时」样式提示，真机效果未验收如实列出。",
         "error_behavior": "发现任何满足拦截三条件的 P0–P2 问题立即退回对应业务节点返工；工作区严格只读。",
         "acceptance_example": "列出四个业务节点合并 PR 号、提交 SHA、独立审阅结论，以及主干上 npm test、npm run test:browser、npm --prefix desktop test、git diff --check 的实际通过计数，逐个给出 #906、#766（结合控制器节点）、#1063、#1064 的可关闭结论或剩余真机验收清单。",
         "files": []
