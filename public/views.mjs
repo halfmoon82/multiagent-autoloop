@@ -512,7 +512,47 @@ function designChallengeButtonSpec(challenge) {
   return { text: '启动设计挑战（暂不可用）', cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'blocked', reason: challenge.reason || '当前暂不适合启动设计挑战。', steps: [] };
 }
 
-export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [] } = {}) {
+// 设计会话放行后同位「派发调度会话」五态模型（refs/design-dispatch-button.html）：
+// 仅在 planApproved=true 后渲染，与「确认计划 · 放行落盘」占同一按钮位二选一，永不并存。
+function designDispatchButtonSpec(dispatch, ui = null) {
+  if (ui?.dispatching === true) {
+    return { text: '正在派发…', cls: 'challenge-btn green', disabled: true, color: 'green', state: 'dispatching', reason: '', hint: '', error: '', targetSessionId: null, targetSessionTitle: '' };
+  }
+  if (dispatch?.status === 'dispatched' || dispatch?.dispatched === true) {
+    return {
+      text: '已派发',
+      cls: 'challenge-btn disabled',
+      disabled: true,
+      color: 'grey',
+      state: 'dispatched',
+      reason: '',
+      hint: '',
+      error: '',
+      targetSessionId: dispatch.targetSessionId || null,
+      targetSessionTitle: String(dispatch.targetSessionTitle || ''),
+    };
+  }
+  if (ui?.error) {
+    return { text: '派发调度会话', cls: 'challenge-btn green', disabled: false, color: 'green', state: 'dispatch-failed', reason: '', hint: '', error: String(ui.error), targetSessionId: null, targetSessionTitle: '' };
+  }
+  if (dispatch?.ready && dispatch?.color === 'green') {
+    return { text: '派发调度会话', cls: 'challenge-btn green', disabled: false, color: 'green', state: 'dispatch-green', reason: '', hint: '点击后交给本项目进行中的调度会话；没有就新建一个', error: '', targetSessionId: null, targetSessionTitle: '' };
+  }
+  return {
+    text: '派发调度会话',
+    cls: 'challenge-btn disabled',
+    disabled: true,
+    color: 'grey',
+    state: 'dispatch-gray',
+    reason: String(dispatch?.reason || '还不能派发：计划文件还没标记为已确认（落盘与登记完成后自动变绿）'),
+    hint: '',
+    error: '',
+    targetSessionId: null,
+    targetSessionTitle: '',
+  };
+}
+
+export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [], dispatchState = null } = {}) {
   const card = el('article', 'run-card session-card');
   card.dataset.session = session.id; card.dataset.ws = `s:${session.id}`;
   const top = el('div', 'run-top');
@@ -546,15 +586,20 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   card.append(...renderCloseoutAskCard(session));
 
   const closed = ['closing', 'closed'].includes(session.status);
-  // 设计会话顶栏操作区（design-challenge-button）：与「确认计划 · 放行落盘」并列，系统判断灰/绿并展示原因与三棒进度。
+  // 设计会话顶栏操作区（design-challenge-button + design-dispatch-button）：
+  // 放行前右侧显示「确认计划 · 放行落盘」；放行后同一按钮位换成「派发调度会话」（灰/绿/派发中/已派发/失败五态），两按钮永不并存。
   if ((session.kind || 'scheduling') === 'design' && !closed) {
     const spec = designChallengeButtonSpec(session.designChallenge);
+    const dispatchSpec = session.planApproved ? designDispatchButtonSpec(session.designDispatch, dispatchState) : null;
     const bar = el('div', 'session-action-bar');
     bar.dataset.challengeBar = session.id;
     const stageInfo = el('div', 'session-action-bar-info');
+    const stageText = !session.planApproved
+      ? '阶段：方案评审中 · 未放行落盘'
+      : (dispatchSpec && dispatchSpec.state !== 'dispatch-gray' ? '阶段：已放行落盘 · 计划已确认' : '阶段：已放行落盘');
     stageInfo.append(
       el('strong', '', '设计方案把关'),
-      el('div', 'row-meta', session.planApproved ? '阶段：已放行落盘' : '阶段：方案评审中 · 未放行落盘'),
+      el('div', 'row-meta', stageText),
     );
     const barButtons = el('div', 'session-action-bar-buttons');
     const challengeBtn = button(spec.text, 'design-challenge', session.id, spec.cls);
@@ -563,9 +608,48 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     challengeBtn.dataset.challengeStatus = spec.status;
     if (spec.reason) challengeBtn.title = spec.reason;
     barButtons.append(challengeBtn);
-    if (!session.planApproved) barButtons.append(button('确认计划 · 放行落盘', 'approve-plan', session.id, 'primary'));
+    if (!session.planApproved) {
+      barButtons.append(button('确认计划 · 放行落盘', 'approve-plan', session.id, 'primary'));
+    } else if (dispatchSpec) {
+      const dispatchBtn = button(dispatchSpec.text, 'dispatch-plan', session.id, dispatchSpec.cls);
+      dispatchBtn.disabled = dispatchSpec.disabled;
+      dispatchBtn.dataset.dispatchState = dispatchSpec.state;
+      dispatchBtn.dataset.dispatchColor = dispatchSpec.color;
+      if (dispatchSpec.state === 'dispatching') dispatchBtn.style.opacity = '0.6';
+      if (dispatchSpec.reason) dispatchBtn.title = dispatchSpec.reason;
+      barButtons.append(dispatchBtn);
+    }
     bar.append(stageInfo, barButtons);
     card.append(bar);
+    if (dispatchSpec) {
+      let dispatchBanner = null;
+      if (dispatchSpec.state === 'dispatch-gray' && dispatchSpec.reason) {
+        dispatchBanner = el('div', 'challenge-banner warn', dispatchSpec.reason);
+      } else if (dispatchSpec.state === 'dispatch-green' && dispatchSpec.hint) {
+        dispatchBanner = el('div', 'challenge-banner ok', dispatchSpec.hint);
+      } else if (dispatchSpec.state === 'dispatched') {
+        dispatchBanner = el('div', 'challenge-banner ok');
+        const label = dispatchSpec.targetSessionTitle || (dispatchSpec.targetSessionId ? dispatchSpec.targetSessionId.slice(0, 8) : '调度会话');
+        dispatchBanner.append(`计划已交给调度会话「${label}」`);
+        if (dispatchSpec.targetSessionId) {
+          dispatchBanner.append(' · ');
+          const jump = button('打开调度会话', 'open-dispatched-session', dispatchSpec.targetSessionId);
+          jump.style.padding = '1px 8px';
+          jump.style.fontSize = '12px';
+          dispatchBanner.append(jump);
+        }
+      } else if (dispatchSpec.state === 'dispatch-failed' && dispatchSpec.error) {
+        dispatchBanner = el('div', 'challenge-banner', `没派出去：${dispatchSpec.error}`);
+        dispatchBanner.style.background = '#fbeaea';
+        dispatchBanner.style.color = '#b00020';
+        dispatchBanner.style.border = '1px solid #e8caca';
+      }
+      if (dispatchBanner) {
+        dispatchBanner.dataset.dispatchBanner = session.id;
+        dispatchBanner.dataset.dispatchState = dispatchSpec.state;
+        card.append(dispatchBanner);
+      }
+    }
     if (spec.reason) {
       const reasonBanner = el('div', `challenge-banner ${spec.status === 'ready' || spec.status === 'done' ? 'ok' : 'warn'}`, spec.reason);
       reasonBanner.dataset.challengeReason = session.id;

@@ -17,6 +17,7 @@ const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'ov
 // shortcut: 浏览器内存最多缓存最近 32 条已打开归档转录, 超出按 FIFO 淘汰重取
 const archivedTranscriptCache = new Map();
 const archivedTranscriptInflight = new Map();
+const designDispatchUi = new Map();
 let archivedViewSeq = 0;
 function clearArchivedView() { archivedViewSeq += 1; state.archivedView = ''; }
 const $ = id => document.getElementById(id);
@@ -671,7 +672,7 @@ function renderSessionsChrome(sessions) {
   if (archive) {
     workspaceNodes = renderArchivedSessions([archive], state.projects, state.sessionPlatforms, state.resumePlatformChoice, state.artifactsPanel);
   } else if (selected) {
-    const card = renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: state.artifactsPanel, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [] });
+    const card = renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: state.artifactsPanel, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [], dispatchState: designDispatchUi.get(selected.id) || null });
     sessionPlugins.attachComposerButton(card, selected);
     workspaceNodes = [card];
   } else {
@@ -681,6 +682,19 @@ function renderSessionsChrome(sessions) {
   if (selected && !archive) {
     const liveCard = document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(selected.id)}"]`);
     if (liveCard && workspaceNodes[0] && liveCard !== workspaceNodes[0]) {
+      const liveBar = liveCard.querySelector('.session-action-bar');
+      const freshBar = workspaceNodes[0].querySelector('.session-action-bar');
+      if (liveBar && freshBar && liveBar.innerHTML !== freshBar.innerHTML) liveBar.replaceWith(freshBar);
+      const liveBanner = liveCard.querySelector('[data-dispatch-banner]');
+      const freshBanner = workspaceNodes[0].querySelector('[data-dispatch-banner]');
+      if (liveBanner && freshBanner) {
+        if (liveBanner.outerHTML !== freshBanner.outerHTML) liveBanner.replaceWith(freshBanner);
+      } else if (freshBanner) {
+        const anchor = liveCard.querySelector('.session-action-bar');
+        if (anchor) anchor.after(freshBanner);
+      } else if (liveBanner) {
+        liveBanner.remove();
+      }
       const liveLog = liveCard.querySelector('.chat-log');
       const freshLog = workspaceNodes[0].querySelector('.chat-log');
       const sel = document.getSelection?.();
@@ -1122,8 +1136,48 @@ document.addEventListener('click', async event => {
     if (action === 'approve-plan') {
       if (!confirm('确认计划已定稿？放行后该设计会话将退出 Plan Mode 并获得本仓库工作区写权限，立即落盘计划文档并登记 GitHub 事项（AGENTS.md §10）。')) return;
       const released = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/approve-plan`, { method: 'POST', body: JSON.stringify({}) });
+      designDispatchUi.delete(id);
       showToast(`会话 ${released.id.slice(0, 8)} 已放行：退出 Plan Mode，可落盘与登记。`);
       await refresh();
+      return;
+    }
+    if (action === 'dispatch-plan') {
+      if (designDispatchUi.get(id)?.dispatching) return;
+      designDispatchUi.set(id, { dispatching: true, error: '' });
+      render();
+      try {
+        const result = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/dispatch-plan`, { method: 'POST', body: JSON.stringify({}) });
+        designDispatchUi.delete(id);
+        const target = state.sessions.find(item => item.id === id);
+        if (target && result.designDispatch) target.designDispatch = result.designDispatch;
+        showToast(result.idempotent
+          ? `该计划已派发给调度会话「${result.targetSessionTitle || result.targetSessionId?.slice(0, 8) || '调度'}」。`
+          : `计划已交给调度会话「${result.targetSessionTitle || result.targetSessionId?.slice(0, 8) || '调度'}」。`);
+        await refresh();
+      } catch (error) {
+        designDispatchUi.set(id, { dispatching: false, error: error?.message || '派发失败，请稍后重试' });
+        render();
+      }
+      return;
+    }
+    if (action === 'open-dispatched-session') {
+      let target = state.sessions.find(item => item.id === id) || null;
+      if (!target) {
+        await refresh();
+        target = state.sessions.find(item => item.id === id) || null;
+      }
+      if (target) {
+        state.projectFilter = target.project || '';
+        state.sessionTab = target.kind || 'scheduling';
+        state.selectedSession = target.id;
+        clearArchivedView();
+        state.sessionQuery = '';
+        if ($('session-search')) $('session-search').value = '';
+        showView('sessions');
+        render();
+      } else {
+        showToast('未找到对应的进行中调度会话，可能已归档。');
+      }
       return;
     }
     if (action === 'design-authorize') { showView('authorize'); return; }

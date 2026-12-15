@@ -301,6 +301,11 @@ export function createSessionsWrite(client, { fetchImpl } = {}) {
       if (!value) throw new Error('会话不存在或已失效');
       return call(`/api/mobile/sessions/${value}/approve-plan`, {});
     },
+    dispatchPlan(id, { planId } = {}) {
+      const value = encodeURIComponent(String(id ?? '').trim());
+      if (!value) throw new Error('会话不存在或已失效');
+      return call(`/api/mobile/sessions/${value}/dispatch-plan`, planId ? { planId: String(planId) } : {});
+    },
     sendMessage(id, { text, interrupt = false, attachments = [] } = {}) {
       const value = encodeURIComponent(String(id ?? '').trim());
       if (!value) throw new Error('会话不存在或已失效');

@@ -274,13 +274,93 @@ export function formatDesignChallengeAction(challenge) {
   };
 }
 
-// 设计会话卡片的操作按钮：「启动设计挑战」（服务端带 designChallenge 时并列展示）与「确认计划·放行落盘」（仅未放行时出现）。
-export function designSessionActions(session = null) {
+// 设计会话放行后同位「派发调度会话」按钮视图模型（refs/design-dispatch-button.html）：
+// 服务端未带 designDispatch 时返回 null，保持旧用例兼容。
+export function formatDesignDispatchAction(dispatch, ui = null) {
+  if (!dispatch || typeof dispatch !== 'object') return null;
+  if (ui?.dispatching === true) {
+    return {
+      id: 'dispatch-plan',
+      label: '正在派发…',
+      color: 'green',
+      state: 'dispatching',
+      disabled: true,
+      reason: '',
+      hint: '',
+      error: '',
+      targetSessionId: null,
+      targetSessionTitle: '',
+    };
+  }
+  if (dispatch.status === 'dispatched' || dispatch.dispatched === true) {
+    return {
+      id: 'dispatch-plan',
+      label: '已派发',
+      color: 'grey',
+      state: 'dispatched',
+      disabled: true,
+      reason: '',
+      hint: '',
+      error: '',
+      targetSessionId: dispatch.targetSessionId || null,
+      targetSessionTitle: String(dispatch.targetSessionTitle || ''),
+    };
+  }
+  if (ui?.error) {
+    return {
+      id: 'dispatch-plan',
+      label: '派发调度会话',
+      color: 'green',
+      state: 'dispatch-failed',
+      disabled: false,
+      reason: '',
+      hint: '',
+      error: String(ui.error),
+      targetSessionId: null,
+      targetSessionTitle: '',
+    };
+  }
+  if (dispatch.ready && dispatch.color === 'green') {
+    return {
+      id: 'dispatch-plan',
+      label: '派发调度会话',
+      color: 'green',
+      state: 'dispatch-green',
+      disabled: false,
+      reason: '',
+      hint: '点击后交给本项目进行中的调度会话；没有就新建一个',
+      error: '',
+      targetSessionId: null,
+      targetSessionTitle: '',
+    };
+  }
+  return {
+    id: 'dispatch-plan',
+    label: '派发调度会话',
+    color: 'grey',
+    state: 'dispatch-gray',
+    disabled: true,
+    reason: String(dispatch.reason || '还不能派发：计划文件还没标记为已确认（落盘与登记完成后自动变绿）'),
+    hint: '',
+    error: '',
+    targetSessionId: null,
+    targetSessionTitle: '',
+  };
+}
+
+// 设计会话卡片的操作按钮：「启动设计挑战」（服务端带 designChallenge 时并列展示）；
+// 另一位置按是否已放行二选一：未放行显示「确认计划 · 放行落盘」，已放行显示「派发调度会话」。
+export function designSessionActions(session = null, { dispatchUi = null } = {}) {
   if (!session || session.kind !== 'design') return [];
   const actions = [];
   const challenge = formatDesignChallengeAction(session.designChallenge);
   if (challenge) actions.push(challenge);
-  if (session.planApproved !== true) actions.push({ id: 'approve-plan', label: '确认计划 · 放行落盘', primary: true });
+  if (session.planApproved !== true) {
+    actions.push({ id: 'approve-plan', label: '确认计划 · 放行落盘', primary: true });
+  } else {
+    const dispatch = formatDesignDispatchAction(session.designDispatch, dispatchUi);
+    if (dispatch) actions.push(dispatch);
+  }
   return actions;
 }
 
