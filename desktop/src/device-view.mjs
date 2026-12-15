@@ -12,6 +12,8 @@ const publicReads = new Set(['state', 'projects', 'rules', 'dag-runs', 'archive'
   'session-archives', 'detours', 'serial-progress', 'project-usage', 'source-audits']);
 const operation = [
   ['GET', /^\/session-plugins$/, '/desktop-plugins'],
+  ['GET', /^\/session-plugins\/scan-local$/, '/session-plugins/scan-local'],
+  ['POST', /^\/session-plugins\/import-local$/, '/session-plugins/import-local'],
   ['GET', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/panel-frame$/, '/desktop-plugins/$1/panel-frame'],
   ['POST', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(panel|call)$/, '/desktop-plugins/$1/$2'],
   ['GET', /^\/(session-platforms|session-limit|session-closeout-setting|dag-plan|dag-preflight)$/, '/$1'],

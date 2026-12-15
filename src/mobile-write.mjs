@@ -72,6 +72,8 @@ function withImageMeta(artifact, sessionId, task) {
 // 路由表：method + 路径模式 + 稳定 key。后续节点按 key 覆盖实现，不改这张表。
 export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-plugins', method: 'GET', pattern: /^\/api\/mobile\/session-plugins$/ },
+  { key: 'session-plugins-scan-local', method: 'GET', pattern: /^\/api\/mobile\/session-plugins\/scan-local$/ },
+  { key: 'session-plugins-import-local', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/import-local$/ },
   { key: 'session-plugins', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(enabled|discover|panel|call|reconnect)$/ },
   { key: 'card-answer', method: 'POST', pattern: /^\/api\/mobile\/cards\/([^/]+)\/answer$/ },
   { key: 'card-authorize', method: 'POST', pattern: /^\/api\/mobile\/cards\/([^/]+)\/authorize$/ },
@@ -835,6 +837,75 @@ function pluginSummary({ id, name, enabled, hasPanel, description, toolsCount })
   return { id, name, enabled, hasPanel, description, toolsCount };
 }
 
+function localCandidateSummary(item) {
+  return {
+    candidateKey: String(item?.candidateKey ?? ''),
+    id: String(item?.id ?? ''),
+    name: String(item?.name ?? ''),
+    description: typeof item?.description === 'string' ? item.description : '',
+    host: String(item?.host ?? ''),
+    hostLabel: String(item?.hostLabel ?? ''),
+    transport: String(item?.transport ?? ''),
+    hasPanel: Boolean(item?.hasPanel),
+    envRefs: Array.isArray(item?.envRefs) ? item.envRefs.map(String) : [],
+    headerRefs: item?.headerRefs && typeof item.headerRefs === 'object' && !Array.isArray(item.headerRefs)
+      ? Object.fromEntries(Object.entries(item.headerRefs).map(([k, v]) => [String(k), String(v)]))
+      : {},
+    duplicate: Boolean(item?.duplicate),
+    duplicateOf: item?.duplicateOf ?? null,
+    invalid: Boolean(item?.invalid),
+    invalidReason: item?.invalidReason ?? null,
+  };
+}
+
+function localImportOutcomeSummary({ candidateKey, id, host, reason }) {
+  return { candidateKey, id, host, reason };
+}
+
+// 远程端一键导入本机配置（#1063 / 卡 444）：只读扫描主机配置并仅按 candidateKeys 导入，绝不接收自定义命令/参数/URL。
+async function sessionPluginsLocalRoute(req, res, route, ctx, body) {
+  const service = ctx.config.sessionPlugins;
+  if (!service) fail(503, '会话插件通道不可用');
+  if (route.key === 'session-plugins-scan-local') {
+    try {
+      const candidates = (service.scanLocal() ?? []).map(localCandidateSummary);
+      return jsonResponse(res, 200, { candidates, scannedAt: new Date().toISOString() });
+    } catch (error) {
+      if (error instanceof SessionPluginError) fail(error.status, SAFE_ERRORS[error.status] || '插件操作失败，请重新连接');
+      throw error;
+    }
+  }
+  const action = 'session.plugin.import.local'; // 审计动作受 device-auth 正则约束只允许小写字母与点（对应契约 session.plugin.import_local）
+  const keys = Object.keys(body || {});
+  const raw = keys.length === 1 && keys[0] === 'candidateKeys' ? body.candidateKeys : null;
+  const valid = Array.isArray(raw) && raw.length > 0 && raw.length <= 200
+    && raw.every(item => typeof item === 'string' && item.trim().length > 0);
+  if (!valid) {
+    auditFailure(ctx, req, action, { sourceDeviceId: ctx.device.id, reason: 'invalid_payload' });
+    fail(400);
+  }
+  try {
+    const result = await service.importLocal({ candidateKeys: raw });
+    const imported = (result?.imported ?? []).map(pluginSummary);
+    const skipped = (result?.skipped ?? []).map(localImportOutcomeSummary);
+    const rejected = (result?.rejected ?? []).map(localImportOutcomeSummary);
+    const plugins = (result?.plugins ?? []).map(pluginSummary);
+    audit(ctx, req, action, {
+      sourceDeviceId: ctx.device.id,
+      requestedCount: raw.length,
+      importedCount: imported.length,
+      skippedCount: skipped.length,
+      rejectedCount: rejected.length,
+      importedIds: imported.map(item => item.id).join(','),
+    });
+    return jsonResponse(res, 200, { imported, skipped, rejected, plugins });
+  } catch (error) {
+    auditFailure(ctx, req, action, { sourceDeviceId: ctx.device.id, requestedCount: raw.length });
+    if (error instanceof SessionPluginError) fail(error.status, SAFE_ERRORS[error.status] || '插件操作失败，请重新连接');
+    throw error;
+  }
+}
+
 const PLUGIN_PANEL_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'"><meta name="referrer" content="no-referrer">`;
 const PLUGIN_PANEL_LIFECYCLE = '<script>addEventListener("pagehide",()=>parent.postMessage({method:"ui/panel-unloaded"},"*"),{once:true})</script>';
 
@@ -890,6 +961,9 @@ async function sessionPluginsRoute(req, res, url, route, ctx, body) {
 async function executeWrite(route, req, res, url, ctx) {
   try {
     const body = req.method === 'GET' ? {} : await readJson(req, ['session-message', 'session-create'].includes(route.key) ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
+    if (route.key === 'session-plugins-scan-local' || route.key === 'session-plugins-import-local') {
+      return await sessionPluginsLocalRoute(req, res, route, ctx, body);
+    }
     if (route.key === 'session-plugins') return await sessionPluginsRoute(req, res, url, route, ctx, body);
     if (route.key === 'sync') return await syncRoute(req, res, url, ctx, body);
     if (route.key === 'card-answer' || route.key === 'card-authorize') return await cardWrite(route, req, res, url, ctx, body);

@@ -37,7 +37,22 @@ test('Mac device view uses only enabled panels on its bound console', async t =>
     const bind = () => deviceAuth.bindDevice({
       token: deviceAuth.createBinding('admin').token, name: 'Test Mac', platform: 'macOS',
     });
-    const sessionPlugins = createSessionPluginService();
+    const scanHome = path.join(root, `home-${name}`);
+    const codexDir = path.join(scanHome, '.codex');
+    mkdirSync(codexDir, { recursive: true });
+    writeFileSync(path.join(codexDir, 'config.toml'), `
+[mcp_servers.host_tool]
+command = "${process.execPath}"
+args = ["-e", "/* host tool */"]
+
+[mcp_servers.host_tool.env]
+API_SECRET = "sk-mac-never-leak-123"
+`);
+    const sessionPlugins = createSessionPluginService({
+      home: scanHome,
+      codexHome: codexDir,
+      secretValues: ['sk-mac-never-leak-123'],
+    });
     await sessionPlugins.addPlugin({
       id: 'canvas.v1', name, transport: 'stdio', command: process.execPath, args: [fixture],
       hasPanel: true, panelUri: 'ui://design-canvas/panel',
@@ -73,7 +88,35 @@ test('Mac device view uses only enabled panels on its bound console', async t =>
     }
   }
   assert.equal((await call(view(home, office.token), base)).status, 401);
-  assert.equal((await call(workView, base + '/scan-local')).status, 403);
+  // #1063（卡 444）：Mac deviceView 开放一键导入本机配置，手工添加仍 403，且响应不含 command/args/url/明文凭据
+  const scanRes = await call(workView, base + '/scan-local');
+  assert.equal(scanRes.status, 200);
+  const { candidates } = await scanRes.json();
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].id, 'host_tool');
+  for (const key of ['command', 'args', 'url', 'panelUri', 'originFile', 'env', 'headers']) {
+    assert.ok(!Object.hasOwn(candidates[0], key), `scan-local 候选不应包含 ${key}`);
+  }
+  assert.ok(!JSON.stringify(candidates).includes('sk-mac-never-leak-123'));
+  assert.equal((await call(workView, base + '/import-local', {
+    candidateKeys: [candidates[0].candidateKey],
+    command: process.execPath,
+  })).status, 400);
+  const importRes = await call(workView, base + '/import-local', {
+    candidateKeys: [candidates[0].candidateKey],
+  });
+  assert.equal(importRes.status, 200);
+  const importBody = await importRes.json();
+  assert.deepEqual(importBody.imported.map(item => item.id), ['host_tool']);
+  for (const item of [...importBody.imported, ...importBody.plugins]) {
+    for (const key of ['command', 'args', 'url', 'panelUri', 'env', 'headers', 'envRefs', 'headerRefs']) {
+      assert.ok(!Object.hasOwn(item, key), `import-local 插件不应包含 ${key}`);
+    }
+  }
+  assert.ok(!JSON.stringify(importBody).includes('sk-mac-never-leak-123'));
+  assert.equal((await call(workView, base, {
+    id: 'manual', name: '手工插件', transport: 'stdio', command: process.execPath,
+  })).status, 403);
   assert.equal((await call(workView, base + '/disabled/panel', {})).status, 400);
   assert.equal((await call(workView, base + '/canvas.v1/panel', { uri: 'ui://other/resource' })).status, 400);
   const panelResponse = await call(workView, base + '/canvas.v1/panel', {});
