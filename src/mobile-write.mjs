@@ -14,6 +14,7 @@ import {
   ApprovedProjectsError,
   collectProjectActivityMap,
   discoverGitProjects,
+  ensureApprovedProjectsRegistry,
   findProject,
   invalidateProjectsCache,
   registerApprovedProjects,
@@ -347,7 +348,7 @@ async function sessionContinue(res, url, route, ctx) {
   const record = list.find(item => item?.id === id);
   if (!record) fail(404);
   // 不放宽网页侧校验：项目必须仍在已发现仓库列表中。
-  const known = findProject(knownProjects(ctx.config, readRuleOptions(ctx.config).rules || []), record.project);
+  const known = findProject(await ensureKnownProjects(ctx.config, readRuleOptions(ctx.config).rules || []), record.project);
   if (!known) fail(400);
   const result = await sessions.continueSession(id);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
@@ -570,7 +571,7 @@ async function adminPlatformModelsRoute(res, ctx, body, req) {
     jsonResponse(res, 200, await readPlatformModelsAsync(config, { policy }));
     return;
   }
-  const dagProjects = knownProjects(config, readRuleOptions(config).rules || []).map(item => item.path);
+  const dagProjects = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).map(item => item.path);
   let result;
   try { result = await applyPlatformModels(config, body, { check: config.platformCheck || defaultCheck, dagProjects }); }
   catch (error) { auditFailure(ctx, req, 'admin.platform.models', { sourceDeviceId: device.id }); throw error; }
@@ -604,7 +605,7 @@ async function sessionCreateRoute(res, body, ctx, req) {
   const sessions = ctx.config.schedulingSessions;
   if (!sessions || typeof sessions.start !== 'function') fail(503, '会话通道不可用');
   const project = String(body.project || '');
-  const known = knownProjects(ctx.config, readRuleOptions(ctx.config).rules || []).find(item => item.path === project);
+  const known = (await ensureKnownProjects(ctx.config, readRuleOptions(ctx.config).rules || [])).find(item => item.path === project);
   if (!known) fail(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
   const prompt = String(body.prompt ?? '').trim();
   if (!prompt) fail(400, '请先输入首轮提示词，再创建会话');
@@ -693,14 +694,24 @@ function knownProjects(config, rules = []) {
   return discoverGitProjects({
     roots: config.projectRoots || [],
     rules,
-    ...(config.root ? { home: config.root, exclude: [config.root] } : {}),
+    ...(config.root ? { home: config.root, exclude: [config.root] } : { exclude: [] }),
   });
 }
 
+async function ensureKnownProjects(config, rules = []) {
+  if (config.root) {
+    await ensureApprovedProjectsRegistry(
+      { roots: config.projectRoots || [], home: config.root, exclude: [config.root] },
+      { rules, timeoutMs: 1000, bestEffort: true },
+    );
+  }
+  return knownProjects(config, rules);
+}
+
 // 项目必须来自已发现的 Git 仓库列表，与网页 /api/dag-* 一致。
-function knownProject(ctx, project) {
+async function knownProject(ctx, project) {
   const wanted = path.resolve(String(project || ''));
-  const known = knownProjects(ctx.config, readRuleOptions(ctx.config).rules || []).find(item => item.path === wanted);
+  const known = (await ensureKnownProjects(ctx.config, readRuleOptions(ctx.config).rules || [])).find(item => item.path === wanted);
   if (!known || !String(project || '').trim()) fail(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
   return known;
 }
@@ -709,7 +720,7 @@ function knownProject(ctx, project) {
 async function dagReadRoute(route, res, url, ctx) {
   const dag = ctx.config.dagService;
   if (!dag) fail(503, 'DAG 通道不可用');
-  const known = knownProject(ctx, url.searchParams.get('project'));
+  const known = await knownProject(ctx, url.searchParams.get('project'));
   const planId = url.searchParams.get('planId');
   jsonResponse(res, 200, route.key === 'dag-plan' ? await dag.preview(known.path, planId) : dag.preflight(known.path, planId));
 }
@@ -719,7 +730,7 @@ async function dagReadRoute(route, res, url, ctx) {
 async function dagRunCreateRoute(res, ctx, body, req) {
   const dag = ctx.config.dagService;
   if (!dag || typeof dag.create !== 'function') fail(503, 'DAG 通道不可用');
-  const known = knownProject(ctx, body.project);
+  const known = await knownProject(ctx, body.project);
   if (body.confirm !== true) fail(400, '请先逐条阅读并勾选确认后再提交');
   if (!Array.isArray(body.confirmedActionIds) || !body.confirmedActionIds.length) fail(400, '请先勾选需授权的动作');
   const payload = {
@@ -790,7 +801,7 @@ async function projectsRegistryRoute(req, res, route, ctx, body) {
   try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
 
   if (route.key === 'projects-candidates') {
-    const projects = knownProjects(config, rules);
+    const projects = await ensureKnownProjects(config, rules);
     const rawCandidates = scanProjectCandidates({
       roots: config.projectRoots || [],
       ...(config.root ? { home: config.root, exclude: [config.root] } : {}),
@@ -861,7 +872,7 @@ async function projectsRegistryRoute(req, res, route, ctx, body) {
     fail(400, '请求无效');
   }
   const wanted = body.project.trim();
-  const projects = knownProjects(config, rules);
+  const projects = await ensureKnownProjects(config, rules);
   const target = projects.find(p => p.path === wanted || p.mobileSummary?.id === wanted || (p.aliases || []).includes(wanted));
   if (!target) {
     auditFailure(ctx, req, action, { sourceDeviceId: device.id, reason: 'not_registered' });

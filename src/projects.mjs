@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { withStateLock, withStateLockAsync } from './detour.mjs';
+import { DetourError, withStateLockAsync } from './detour.mjs';
 import { isTerminal } from './dag-run.mjs';
 
 export const APPROVED_PROJECTS_FILE = 'approved-projects.json';
@@ -311,15 +311,35 @@ function buildInitialMigrationProjects({ roots = [], rules = [], runtimeHome, ex
     }));
 }
 
-function ensureApprovedRegistrySync({ roots = [], rules = [], exclude = [], runtimeHome }) {
+// 只读视图：已落盘时直接读登记表，未落盘时仅在内存中计算初始快照，绝不取同步锁或写磁盘（保证 doctor / dryRun 零写入且持锁调用不死锁）。
+function resolveEffectiveRegistry({ roots = [], rules = [], exclude = [], runtimeHome }) {
   const existing = readRegistryUnlocked(runtimeHome);
   if (existing) return existing;
-  return withStateLock({ root: runtimeHome }, () => {
-    const again = readRegistryUnlocked(runtimeHome);
-    if (again) return again;
-    const projects = buildInitialMigrationProjects({ roots, rules, runtimeHome, exclude });
-    return writeRegistryUnlocked(runtimeHome, { projects, removed: [] });
-  });
+  const projects = buildInitialMigrationProjects({ roots, rules, runtimeHome, exclude });
+  return { schema: APPROVED_SCHEMA, updatedAt: null, projects, removed: [] };
+}
+
+/**
+ * 异步状态锁内完成一次性升级迁移快照落盘（0600 原子写入）；已存在登记表时无锁直接返回。
+ */
+export async function ensureApprovedProjectsRegistry(config = {}, { rules = [], timeoutMs = 15000, bestEffort = false } = {}) {
+  const roots = resolveRootsFromInput(config);
+  const exclude = config.exclude !== undefined ? config.exclude : (config.root ? [config.root] : [process.env.AGENT_AUTOLOOP_HOME]);
+  const runtimeHome = resolveRuntimeHome({ home: config.home, root: config.root, exclude });
+  if (!runtimeHome) return null;
+  const existing = readRegistryUnlocked(runtimeHome);
+  if (existing) return existing;
+  try {
+    return await withStateLockAsync({ root: runtimeHome }, async () => {
+      const again = readRegistryUnlocked(runtimeHome);
+      if (again) return again;
+      const projects = buildInitialMigrationProjects({ roots, rules, runtimeHome, exclude });
+      return writeRegistryUnlocked(runtimeHome, { projects, removed: [] });
+    }, { timeoutMs });
+  } catch (error) {
+    if (bestEffort && error instanceof DetourError) return readRegistryUnlocked(runtimeHome);
+    throw error;
+  }
 }
 
 function materializeRegisteredProjects(registry, rules = []) {
@@ -429,7 +449,7 @@ export function scanProjectCandidates(options = {}) {
   const runtimeHome = resolveRuntimeHome({ home: options.home, root: options.root, exclude });
   let registeredProjects = [];
   if (runtimeHome) {
-    const registry = ensureApprovedRegistrySync({ roots, rules: options.rules || [], exclude, runtimeHome });
+    const registry = resolveEffectiveRegistry({ roots, rules: options.rules || [], exclude, runtimeHome });
     registeredProjects = materializeRegisteredProjects(registry);
   }
   return scanCandidatesUnlocked({ roots, runtimeHome, exclude, registeredProjects }).map(({ realPath, ...publicItem }) => publicItem);
@@ -642,10 +662,10 @@ export async function collectProjectActivityMap(projects = [], { dagService, sch
 }
 
 // exclude：不参与发现的目录（默认控制台运行目录 AGENT_AUTOLOOP_HOME，里面的 app 等是运行时副本）。
-export function discoverGitProjects({ roots = [], rules = [], exclude = [process.env.AGENT_AUTOLOOP_HOME], home } = {}) {
-  const runtimeHome = resolveRuntimeHome({ home, exclude });
+export function discoverGitProjects({ roots = [], rules = [], exclude = [process.env.AGENT_AUTOLOOP_HOME], home, root } = {}) {
+  const runtimeHome = resolveRuntimeHome({ home, root, exclude });
   if (runtimeHome) {
-    const registry = ensureApprovedRegistrySync({ roots, rules, exclude, runtimeHome });
+    const registry = resolveEffectiveRegistry({ roots, rules, exclude, runtimeHome });
     return withMobileSummaries(materializeRegisteredProjects(registry, rules));
   }
 

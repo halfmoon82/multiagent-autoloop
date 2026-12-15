@@ -28,6 +28,7 @@ import {
   ApprovedProjectsError,
   collectProjectActivityMap,
   discoverGitProjects,
+  ensureApprovedProjectsRegistry,
   findProject,
   invalidateProjectsCache,
   readExcludedProjectPaths,
@@ -593,8 +594,18 @@ function knownProjects(config, rules = []) {
   return discoverGitProjects({
     roots: config.projectRoots || [],
     rules,
-    ...(config.root ? { home: config.root, exclude: [config.root] } : {}),
+    ...(config.root ? { home: config.root, exclude: [config.root] } : { exclude: [] }),
   });
+}
+
+async function ensureKnownProjects(config, rules = []) {
+  if (config.root) {
+    await ensureApprovedProjectsRegistry(
+      { roots: config.projectRoots || [], home: config.root, exclude: [config.root] },
+      { rules, timeoutMs: 1000, bestEffort: true },
+    );
+  }
+  return knownProjects(config, rules);
 }
 
 function invalidateProjectDiscovery(config) {
@@ -616,7 +627,7 @@ async function continueArchivedSession(config, id, platform) {
   const archived = typeof sessions.listArchivedSummaries === 'function' ? await sessions.listArchivedSummaries() : await sessions.listArchived();
   const record = (Array.isArray(archived) ? archived : archived?.sessions || []).find(item => item?.id === id);
   if (!record) throw new RequestError(404, '会话存档不存在');
-  const known = findProject(knownProjects(config, readRuleOptions(config).rules || []), record.project);
+  const known = findProject(await ensureKnownProjects(config, readRuleOptions(config).rules || []), record.project);
   if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
   if (platform !== undefined && platform !== null && typeof platform !== 'string') throw new RequestError(400, '平台必须是字符串');
   let tieringEnabled = false;
@@ -1509,7 +1520,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/projects') {
     const rules = cachedRuleOptions(config).options.rules || [];
-    const projects = knownProjects(config, rules);
+    const projects = await ensureKnownProjects(config, rules);
     const excludedProjects = readExcludedProjectPaths(config, rules);
     return jsonResponse(res, 200, {
       projects,
@@ -1519,7 +1530,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/projects/candidates') {
     const rules = cachedRuleOptions(config).options.rules || [];
-    const projects = knownProjects(config, rules);
+    const projects = await ensureKnownProjects(config, rules);
     const candidates = scanProjectCandidates({
       roots: config.projectRoots || [],
       ...(config.root ? { home: config.root, exclude: [config.root] } : {}),
@@ -1564,7 +1575,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && (url.pathname === '/api/dag-plan' || url.pathname === '/api/dag-preflight')) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const known = knownProjects(config, cachedRuleOptions(config).options.rules || []).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
+    const known = (await ensureKnownProjects(config, cachedRuleOptions(config).options.rules || [])).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     return jsonResponse(res, 200, url.pathname === '/api/dag-plan' ? await config.dagService.preview(known.path, url.searchParams.get('planId')) : config.dagService.preflight(known.path, url.searchParams.get('planId')));
   }
@@ -1707,7 +1718,7 @@ async function handleApi(config, req, res, url) {
     const noModelAgents = cachedNoModelAgents(config, options.agents || []);
     const adapters = Object.fromEntries((options.agents || []).map(agent => [agent.id, agent.adapter]));
     let projects = [];
-    try { projects = knownProjects(config, rules).map(item => item.path); } catch { projects = []; }
+    try { projects = (await ensureKnownProjects(config, rules)).map(item => item.path); } catch { projects = []; }
     const archive = readArchive({ root: config.root, projects });
     // 最终计费/Token：串行读台账累计（按链词干归属规则），DAG 汇总节点轮次的 Hub 自报用量。
     const pseudoChains = archive.archived.filter(item => item.kind === 'serial').map(item => ({ sourceFile: `${item.source}-serial.json`, project: item.project }));
@@ -1740,7 +1751,7 @@ async function handleApi(config, req, res, url) {
     const filePath = String(url.searchParams.get('path') || '');
     if (!taskId) throw new RequestError(400, '缺少归档任务');
     let projects = [];
-    try { projects = knownProjects(config, (cachedRuleOptions(config).options.rules || [])).map(entry => entry.path); }
+    try { projects = (await ensureKnownProjects(config, (cachedRuleOptions(config).options.rules || []))).map(entry => entry.path); }
     catch { projects = []; }
     const item = readArchive({ root: config.root, projects }).archived.find(entry => entry.taskId === taskId);
     if (!item) throw new RequestError(404, '归档任务不存在或已失效');
@@ -2050,7 +2061,7 @@ async function handleApi(config, req, res, url) {
     if (!wanted) throw new RequestError(400, '缺少要移出的项目');
     let rules = [];
     try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
-    const projects = knownProjects(config, rules);
+    const projects = await ensureKnownProjects(config, rules);
     const target = projects.find(p => p.path === wanted || (p.aliases || []).includes(wanted)) || findProject(projects, wanted);
     if (!target) throw new RequestError(404, '该项目不在已登记项目列表中');
     const activityMap = await collectProjectActivityMap([target], config);
@@ -2082,7 +2093,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/scheduling-sessions') {
     const project = String(body.project || '');
-    const known = knownProjects(config, readRuleOptions(config).rules || []).find(item => item.path === project);
+    const known = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).find(item => item.path === project);
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     // 创建流：首轮提示词必填，创建完成前会话不执行任何轮次。
     // design:newsession-default-normal kind 缺省恒为普通会话，不再按首句分类；显式 kind 视为用户手动选择，始终优先。
@@ -2097,7 +2108,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/dag-runs') {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const known = knownProjects(config, readRuleOptions(config).rules || []).find(item => item.path === path.resolve(String(body.project || '')));
+    const known = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).find(item => item.path === path.resolve(String(body.project || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     let createBody = body;
     if (!body.authorizationBasis) {
@@ -2155,7 +2166,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/admin/platform-models/probe') return jsonResponse(res, 200, await runOneClickProbe(config));
   if (req.method === 'PUT' && url.pathname === '/api/admin/platform-models') {
     // DAG 分档规则只为控制台已发现的 Git 项目生成；事件类型由 dagEventType 统一计算（与派发方一致）。
-    const dagProjects = knownProjects(config, readRuleOptions(config).rules || []).map(item => item.path);
+    const dagProjects = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).map(item => item.path);
     return jsonResponse(res, 200, await applyPlatformModels(config, body, { check: config.platformCheck || defaultCheck, dagProjects }));
   }
   let match;

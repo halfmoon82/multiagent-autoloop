@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import {
   APPROVED_PROJECTS_FILE,
   discoverGitProjects,
+  ensureApprovedProjectsRegistry,
   scanProjectCandidates,
   registerApprovedProjects,
   unregisterApprovedProject,
@@ -25,6 +26,9 @@ import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { createDeviceView, desktopDevicePath } from '../desktop/src/device-view.mjs';
 import { resolveWorkerLaunch } from '../src/console-acp-worker.mjs';
+import { withStateLock, withStateLockAsync } from '../src/detour.mjs';
+import { runDoctor } from '../src/doctor.mjs';
+import { migrateSessionWiring } from '../src/session-wiring-migration.mjs';
 import { verify as verifyDesign } from '../docs/design/2026-12-15-plugin-and-dag-gate-ui/verifier.mjs';
 import { close, fakeHub, json, listen } from './helpers.mjs';
 
@@ -91,6 +95,23 @@ test('① 首次升级自动迁移既有 8 个项目到 approved-projects.json�
   mkdirSync(wtSibling, { recursive: true });
   writeFileSync(path.join(wtSibling, '.git'), `gitdir: ${path.join(mainRepo, '.git', 'worktrees', 'slot-1')}\n`);
 
+  const registryFile = path.join(runtimeHome, APPROVED_PROJECTS_FILE);
+  const preview = discoverGitProjects({
+    roots: [projectsRoot, runtimeHome],
+    home: runtimeHome,
+    exclude: [runtimeHome],
+    rules: [{ name: 'dag-slot', cwd: wtInside }],
+  });
+  assert.equal(preview.length, 8);
+  assert.equal(existsSync(registryFile), false, '只读 discoverGitProjects 不直接落盘登记表');
+
+  await ensureApprovedProjectsRegistry({
+    roots: [projectsRoot, runtimeHome],
+    home: runtimeHome,
+    exclude: [runtimeHome],
+  }, {
+    rules: [{ name: 'dag-slot', cwd: wtInside }],
+  });
   const migrated = discoverGitProjects({
     roots: [projectsRoot, runtimeHome],
     home: runtimeHome,
@@ -103,7 +124,6 @@ test('① 首次升级自动迁移既有 8 个项目到 approved-projects.json�
     [...initialNames].sort(),
   );
 
-  const registryFile = path.join(runtimeHome, APPROVED_PROJECTS_FILE);
   assert.equal(existsSync(registryFile), true, 'approved-projects.json 必须落盘');
   if (process.platform !== 'win32') {
     assert.equal(statSync(registryFile).mode & 0o777, 0o600, '登记表文件权限必须是 0600');
@@ -467,4 +487,146 @@ test('⑥ 设计基线 verifier：approved-projects-registry 四个交互标记�
     ],
   );
   assert.equal(result.captures.length, 10, '2 viewports × 5 states = 10 captures');
+});
+
+test('⑦ P1/P2 回归：只读路径（doctor / migrateSessionWiring dryRun / discoverGitProjects）零写入，已持状态锁时首次发现与 --maintenance 升级迁移不死锁且请求路径不阻塞事件循环', async t => {
+  const workDir = tmp('ap-lock-ro-');
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  const runtimeHome = path.join(workDir, 'runtime');
+  const projectsRoot = path.join(workDir, 'projects');
+  const projAlpha = path.join(projectsRoot, 'alpha-service');
+  initRealRepo(projAlpha);
+  mkdirSync(path.join(runtimeHome, 'app', 'bin'), { recursive: true });
+  writeFileSync(path.join(runtimeHome, 'app', 'bin', 'agent-autoloop.ts'), '// stub\n');
+
+  const configJson = {
+    url: 'http://127.0.0.1:1',
+    owner: 'k',
+    worker: { name: 'local', capacity: 4 },
+    source: { name: 'console', key: 'test-key' },
+    projectRoots: [projectsRoot],
+    projectsRoot,
+  };
+  const pair = { primary: 'codex', fallback: 'claude' };
+  const settingsJson = {
+    enabled: false,
+    roles: { coord: pair, dev: pair, review: { primary: 'claude', fallback: 'codex' } },
+    sessions: { coord: { tier: 'standard' } },
+    platforms: {},
+  };
+  const rulesJson = {
+    sources: { console: {} },
+    agents: {
+      codex: { name: 'Codex', worker: 'local', use: 'codex', model: 'gpt-5' },
+      claude: { name: 'Claude', worker: 'local', use: 'claude', model: 'sonnet' },
+    },
+    rules: [
+      { name: 'coord', when: { source: 'console', types: ['scheduling.message'] }, to: 'codex', cwd: ROOT, prompt: 'x' },
+    ],
+  };
+  writeFileSync(path.join(runtimeHome, 'config.json'), JSON.stringify(configJson));
+  writeFileSync(path.join(runtimeHome, 'platform-models.json'), JSON.stringify(settingsJson));
+  writeFileSync(path.join(runtimeHome, 'rules.json'), JSON.stringify(rulesJson));
+
+  const registryFile = path.join(runtimeHome, APPROVED_PROJECTS_FILE);
+  const snapshotRuntimeFiles = () => {
+    const out = [];
+    const walk = dir => {
+      for (const entry of ['config.json', 'platform-models.json', 'rules.json', APPROVED_PROJECTS_FILE, '.console-state.lock']) {
+        const p = path.join(dir, entry);
+        if (existsSync(p)) out.push(`${entry}:${statSync(p).size}`);
+      }
+    };
+    walk(runtimeHome);
+    return out.sort();
+  };
+  const beforeSnap = snapshotRuntimeFiles();
+
+  // P2-a: migrateSessionWiring dryRun（不传 --project / projects）零写入，不得生成 approved-projects.json
+  const dryResult = await migrateSessionWiring({
+    root: runtimeHome,
+    consoleDir: ROOT,
+    dryRun: true,
+  });
+  assert.deepEqual(dryResult.projects, [projAlpha]);
+  assert.equal(existsSync(registryFile), false, 'migrateSessionWiring dryRun 不得落盘 approved-projects.json');
+  assert.deepEqual(snapshotRuntimeFiles(), beforeSnap, 'dryRun 后运行目录零改动');
+
+  // P2-b: runDoctor local 阶段零写入，不得生成 approved-projects.json
+  const consoleHtml = '<title>NoMoTo</title><script type="module" src="/app.mjs"></script>';
+  const hubState = { now: '2026-12-15T00:00:00Z', totals: {}, lines: [], agents: [], runs: [], cards: [] };
+  const fakeDoctorFetch = async reqUrl => new Response(
+    new URL(reqUrl).pathname === '/api/state' ? JSON.stringify(hubState) : consoleHtml,
+    { headers: { 'content-type': new URL(reqUrl).pathname === '/api/state' ? 'application/json' : 'text/html' } },
+  );
+  await runDoctor({
+    phase: 'local',
+    home: runtimeHome,
+    fetch: fakeDoctorFetch,
+    projectRootProbe: () => ({ exists: true, gitRoot: true }),
+  });
+  assert.equal(existsSync(registryFile), false, 'doctor 只读自检不得落盘 approved-projects.json');
+  assert.deepEqual(snapshotRuntimeFiles(), beforeSnap, 'doctor 后运行目录零改动');
+
+  // P1-a: 已持有同步/异步状态锁时首次调用 discoverGitProjects 与 scanProjectCandidates 不死锁且零写入
+  const inSyncLock = withStateLock({ root: runtimeHome }, () => discoverGitProjects({
+    roots: [projectsRoot],
+    home: runtimeHome,
+    exclude: [runtimeHome],
+  }), { timeoutMs: 300 });
+  assert.deepEqual(inSyncLock.map(p => p.path), [projAlpha]);
+
+  const inAsyncLock = await withStateLockAsync({ root: runtimeHome }, async () => ({
+    discovered: discoverGitProjects({ roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome] }),
+    candidates: scanProjectCandidates({ roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome] }),
+  }), { timeoutMs: 300 });
+  assert.deepEqual(inAsyncLock.discovered.map(p => p.path), [projAlpha]);
+  assert.equal(inAsyncLock.candidates[0]?.name, 'alpha-service');
+  assert.equal(existsSync(registryFile), false, '纯发现/候选扫描不得在锁内偷写 approved-projects.json');
+
+  // P1-b: migrateSessionWiring --maintenance（不传 projects，内部已持状态锁调 planSessionWiring → discoverGitProjects）不死锁
+  const applied = await migrateSessionWiring({
+    root: runtimeHome,
+    consoleDir: ROOT,
+    maintenance: true,
+    assertOffline: async () => {},
+    check: async () => {},
+  });
+  assert.equal(applied.changed, true);
+
+  // P1-c: 请求路径首次迁移使用异步锁，并发持锁时不通过 Atomics.wait 阻塞事件循环
+  assert.equal(existsSync(registryFile), false);
+  const hub = await fakeHub((_req, res) => json(res, { runs: [], cards: [], lines: [], totals: {}, spending: {} }));
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'k',
+    host: '127.0.0.1',
+    root: runtimeHome,
+    rulesFile: path.join(runtimeHome, 'rules.json'),
+    projectRoots: [projectsRoot],
+    projectsRoot,
+  }, false);
+  const base = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); });
+
+  let timerDelayMs = 0;
+  let releaseHolder;
+  const lockReady = new Promise(resolve => {
+    withStateLockAsync({ root: runtimeHome }, async () => {
+      resolve();
+      await new Promise(r => { releaseHolder = r; });
+    });
+  });
+  await lockReady;
+  const t0 = Date.now();
+  const timerCheck = new Promise(resolve => setTimeout(() => {
+    timerDelayMs = Date.now() - t0;
+    releaseHolder();
+    resolve();
+  }, 40));
+  const [res] = await Promise.all([fetch(`${base}/api/projects`), timerCheck]);
+  assert.equal(res.status, 200);
+  assert.ok(timerDelayMs < 500, `事件循环不得被同步锁卡住（实际定时器耗时 ${timerDelayMs}ms）`);
+  assert.equal(existsSync(registryFile), true, '异步锁释放后首次 /api/projects 完成迁移落盘');
 });

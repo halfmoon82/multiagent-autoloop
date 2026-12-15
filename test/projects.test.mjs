@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { discoverGitProjects, findProject } from '../src/projects.mjs';
+import { APPROVED_PROJECTS_FILE, discoverGitProjects, ensureApprovedProjectsRegistry, findProject } from '../src/projects.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { listen, close } from './helpers.mjs';
 
@@ -107,7 +107,7 @@ test('lists one project per real directory: symlinked or moved paths become alia
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('skips linked git worktrees, timestamped agent workspaces and the console runtime home', () => {
+test('skips linked git worktrees, timestamped agent workspaces and the console runtime home', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'projects-worktree-'));
   try {
     const main = path.join(root, 'main-repo');
@@ -123,7 +123,10 @@ test('skips linked git worktrees, timestamped agent workspaces and the console r
     mkdirSync(path.join(home, 'app', '.git'), { recursive: true });
     const projects = discoverGitProjects({ roots: [root], exclude: [home] });
     assert.deepEqual(projects.map(project => project.name), ['main-repo', 'with-sub']);
+    assert.equal(existsSync(path.join(home, APPROVED_PROJECTS_FILE)), false, '只读发现不落盘 approved-projects.json');
     // 一次性升级迁移写入 runtime-home/approved-projects.json 后，新增规则 cwd、.worktrees 与临时 git 仓库均不再自动并入列表
+    await ensureApprovedProjectsRegistry({ roots: [root], exclude: [home] });
+    assert.equal(existsSync(path.join(home, APPROVED_PROJECTS_FILE)), true);
     mkdirSync(path.join(root, 'agent-temp-repo', '.git'), { recursive: true });
     const ruleRepo = path.join(root, 'unapproved-rule-repo');
     mkdirSync(path.join(ruleRepo, '.git'), { recursive: true });
