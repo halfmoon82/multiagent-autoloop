@@ -516,6 +516,8 @@ export function openDownloadStatsDb({ dbPath, secretPath, createSecretIfMissing 
         downloads: Number(countSessionsStmt.get()?.cnt || 0),
         today: Number(countDailyStmt.get(nowUtc8.slice(0, 10))?.cnt || 0),
         updatedAt: meta.get('last_ingest_at') || null,
+        // 页面「统计截至」显示日志覆盖到的时间（coverage_end），不是同步运行时间：OSS 日志分批投递，两者可差数小时
+        coverageEnd: meta.get('coverage_end') || null,
         month: nowUtc8.slice(0, 7),
         budget: evaluateDownloadBudget({ monthBytes, budgetCny, unitPricePerGb }),
       };
@@ -561,7 +563,7 @@ const WEB_STATS_TEXT = Object.freeze({
     today: '今日新增',
     updated: iso => (iso ? formatUtc8Minute(iso) : '尚无成功统计'),
     asOf: '统计截至',
-    footnote: '最多约 1 小时延迟 · 按出口 IP 哈希去重，不存明文 IP；同一 IP 跨版本/跨平台只算 1 人；次数按 30 分钟会话合并；今日按北京时间零点切日；不含客户端自动更新。',
+    footnote: '日志由阿里云分批投递，通常延迟数小时（偶发更久） · 按出口 IP 哈希去重，不存明文 IP；同一 IP 跨版本/跨平台只算 1 人；次数按 30 分钟会话合并；今日按北京时间零点切日；不含客户端自动更新。',
     refresh: '刷新',
     exhausted: '本月统计下载额度已用完，下载照常，统计暂停。',
   },
@@ -572,7 +574,7 @@ const WEB_STATS_TEXT = Object.freeze({
     today: 'new today',
     updated: iso => (iso ? formatUtc8Minute(iso).replace('（UTC+8）', ' (UTC+8)') : 'no successful run yet'),
     asOf: 'Stats as of',
-    footnote: 'up to about 1 hour delay · deduplicated by hashed egress IP, no plaintext IP stored; one IP counts as 1 person across versions/platforms; downloads merged by 30-minute session; “today” starts at midnight Beijing time; client auto-updates excluded. ',
+    footnote: 'log delivery by Alibaba Cloud is batched and usually delayed by several hours (occasionally longer) · deduplicated by hashed egress IP, no plaintext IP stored; one IP counts as 1 person across versions/platforms; downloads merged by 30-minute session; “today” starts at midnight Beijing time; client auto-updates excluded. ',
     refresh: 'Refresh',
     exhausted: 'This month\'s stats download budget is used up; downloads still work, stats are paused.',
   },
@@ -580,11 +582,12 @@ const WEB_STATS_TEXT = Object.freeze({
 
 function renderWebStatsBarHtml(summary, lang) {
   const t = WEB_STATS_TEXT[lang === 'en' ? 'en' : 'zh'];
+  const shownAt = summary.coverageEnd || summary.updatedAt || null;
   const lines = [
     '<div class="stats-bar" role="status">',
     `          <strong>${t.title}</strong>`,
     `          <span class="stats-numbers"><span><b data-stat="people">${formatCount(summary.people)}</b> ${t.people}</span><span><b data-stat="downloads">${formatCount(summary.downloads)}</b> ${t.downloads}</span><span><b data-stat="today">${formatCount(summary.today)}</b> ${t.today}</span></span>`,
-    `          <small>${t.asOf} <span data-stat="updated">${t.updated(summary.updatedAt)}</span> · ${t.footnote}<a href="#download">${t.refresh}</a></small>`,
+    `          <small>${t.asOf} <span data-stat="updated">${t.updated(shownAt)}</span> · ${t.footnote}<a href="#download">${t.refresh}</a></small>`,
   ];
   if (summary.budget?.exhausted) lines.push(`          <small data-stat="budget">${t.exhausted}</small>`);
   lines.push('        </div>');

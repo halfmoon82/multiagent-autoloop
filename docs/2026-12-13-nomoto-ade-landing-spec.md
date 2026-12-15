@@ -13,7 +13,7 @@
 - 落地页文案：**保留现有十段式页面和原有内容**，只做增量修改；NoMoTo 名称不变；保留“NoMoTo 意为 no more tool”；删除 no more laptop；增加 ADE 品类说明；在现有对比段内增加 Orca/Mira 同类对比；在“多端与自举”段内增加 3 段脱敏实际运行演示。
 - 中英双语：中文页 `index.html` + 英文页 `en.html`，英文页按同结构翻译，静态切换，不加页面脚本；App 不做英语化。
 - SEO/GEO 技术项：JSON-LD 扩展、`robots.txt`、`sitemap.xml`、`llms.txt`、canonical/description、移动端与无障碍检查。
-- 仅网页下载的真实统计：`dl.nomoto.socialmore.net` 直连 OSS；人数、次数、今日新增；约 1 小时延迟；无页面脚本。
+- 仅网页下载的真实统计：`dl.nomoto.socialmore.net` 直连 OSS；人数、次数、今日新增；日志由阿里云分批投递、通常延迟数小时；无页面脚本。
 - 本机网页控制台的国家判断：无 `cf-ipcountry` 时请求 `/cdn-cgi/trace`；App 不改；Mac 并入 #961。
 
 ### 1.2 本轮不做
@@ -109,7 +109,7 @@
   <!-- STATS:END -->
   ```
 - 三个数字用稳定属性：`data-stat="people"`、`data-stat="downloads"`、`data-stat="today"`；时间用 `data-stat="updated"`。
-- 脚注口径：仅统计网页下载（`dl.nomoto.socialmore.net`），不含客户端自动更新；按出口 IP 哈希去重，不存明文 IP；同一 IP 跨版本/跨平台只算 1 人；次数按 30 分钟会话合并；今日按北京时间零点切日；统计最多约 1 小时延迟。
+- 脚注口径：仅统计网页下载（`dl.nomoto.socialmore.net`），不含客户端自动更新；按出口 IP 哈希去重，不存明文 IP；同一 IP 跨版本/跨平台只算 1 人；次数按 30 分钟会话合并；今日按北京时间零点切日；日志由阿里云分批投递，通常延迟数小时（偶发更久）。
 - 预算耗尽状态：预算到 100% 时，下载链接切回主域名，统计栏显示“本月统计下载额度已用完，下载照常，统计暂停”；恢复由主人决定。
 - 页面不运行任何可执行脚本，只保留 1 段 `application/ld+json`。
 
@@ -173,7 +173,7 @@
 - **人数** = `count(global_sources)`；跨版本/跨平台全站去重。
 - **次数** = `count(download_sessions)`；同一 `(ip_hash, asset_key)` 的请求，若距上一条 `last_at` ≤ 30 分钟，归入同一会话；超过 30 分钟插入新会话；200 和 206 都参与；HEAD/304 不计。
 - **今日新增** = `count(daily_ips where day = 北京时间今天)`；首次出现的 IP 才插入。
-- **统计截至** = 最近一次成功 ingest 的完成时间（`stats_meta.last_ingest_at`）。
+- **统计截至** = 已处理日志中最新的请求时间（`stats_meta.coverage_end`），表示数字覆盖到何时；同步是否成功另看运行日志与 `stats_meta.last_ingest_at`。
 - 重复读取同一日志对象：先查 `processed_logs.object_key`，存在则跳过；写入时用 `INSERT OR IGNORE`；处理成功后再记录 object_key/ETag，保证幂等。
 
 ### 4.4 日志拉取与调度

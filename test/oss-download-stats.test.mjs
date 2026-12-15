@@ -314,6 +314,9 @@ test('成对标记替换：嵌套统计栏整体替换不截断页面；标记�
   assert.match(inner, /data-stat="today">27</);
   assert.match(inner, /data-stat="updated">2026-12-13 11:40（UTC\+8）</);
   assert.doesNotMatch(out, /旧|示例数据/);
+  // 「统计截至」显示日志覆盖时间而非同步运行时间；缺 coverageEnd 时回落到 updatedAt
+  const covered = renderLandingPageStats(NESTED_PAGE(), { ...summary, coverageEnd: '2026-12-15T02:11:30.000Z' });
+  assert.match(covered, /data-stat="updated">2026-12-15 10:11（UTC\+8）/);
   assert.ok(out.includes('<div class="after"><p>下载卡保留</p></div>\n<code>'), '标记之后的内容必须完整保留');
   assert.ok(out.endsWith('</section></body></html>'));
   assert.equal((inner.match(/<div\b/g) || []).length, (inner.match(/<\/div>/g) || []).length);
