@@ -4,6 +4,8 @@ Agent Autoloop 本地化运行环境（上游内核跟随最新版本，不锁�
 
 本仓库不包含 Autoloop 上游完整内核，也不保存真实规则、模型凭据、运行数据库或目标项目代码。
 
+> 长文：[为什么有了 Claude Code、Antigravity WorkBuddy 和 Codex 之后，还要自己做一套 NoMoTo](docs/2026-12-15-nomoto-harness-article.md)——论 Harness 之上的 Harness。
+
 ## 功能
 
 - 总览：运行、排队、重试、失联、待调度处理、Token、费用和最近五条概要。

@@ -14,4 +14,8 @@
     <xhtml:link rel="alternate" hreflang="en" href="https://nomoto.socialmore.net/en.html"/>
     <xhtml:link rel="alternate" hreflang="x-default" href="https://nomoto.socialmore.net/"/>
   </url>
+  <url>
+    <loc>https://nomoto.socialmore.net/harness.html</loc>
+    <lastmod>2026-12-15</lastmod>
+  </url>
 </urlset>

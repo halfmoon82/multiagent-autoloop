@@ -10,7 +10,7 @@ import { openDownloadStatsDb, renderLandingPageStats } from './lib/oss-download-
 import { createOssClient, sha256Hex } from './lib/oss-logs.mjs';
 
 export const SITE_DIR = fileURLToPath(new URL('./lib/nomoto-site/', import.meta.url));
-export const SITE_FILES = ['index.html', 'en.html', 'robots.txt', 'sitemap.xml', 'llms.txt'];
+export const SITE_FILES = ['index.html', 'en.html', 'harness.html', 'robots.txt', 'sitemap.xml', 'llms.txt'];
 
 const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -46,7 +46,10 @@ export function loadWebSummary(env, { now } = {}) {
 
 export function renderSiteFile(path, summary) {
   const content = readFileSync(path, 'utf8');
-  return path.endsWith('.html') ? renderLandingPageStats(content, summary) : content;
+  // 只有带统计栏标记的页面才渲染统计数字；长文页没有下载统计，原样发布。
+  return path.endsWith('.html') && content.includes('<!-- STATS:BEGIN -->')
+    ? renderLandingPageStats(content, summary)
+    : content;
 }
 
 // 逐个上传并回读校验；回读不一致时把上一版传回去再报错，页面不会停在坏版本。
