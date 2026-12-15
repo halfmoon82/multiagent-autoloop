@@ -3,9 +3,9 @@
   "title": "调度闭环收尾：审阅链回传与空等、费用文案、仓库可见性、审阅重试卡死与建链失败可见",
   "status": "confirmed",
   "confirmed_on": "2026-12-15",
-  "decisionRef": "conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 4（2026-12-15T04:00Z）主人：#1055 不能并入当前 DAG 就单独做；turn 5（2026-12-15T05:19Z）主人：「把 1058 和 1055 一起合在一起，等当前这个 DAG 做完之后就派发这个新的计划」；card:442（2026-12-15T05:30Z）主人选「改成『N 轮无法估算（原因），实际更高』，和最新的 DAG 汇总报告说法统一，并入下一条审阅链计划一起做」；turn 8（2026-12-15T05:31Z）主人：新建时自动创建 GitHub 远端仓库没有指定私有还是公开，有风险，需要加进去（沿用 2026-11-29 decision-project-create-with-remote「默认私有、公开需另行明确授权」）；turn 9（2026-12-15T06:25Z）主人：「再看一下 GitHub 上还有没有没有人管的 open 项目，一起加入到后续计划中」——纳入 #911、#766 的控制器部分、#769，#823 并入 pr-rework-idle-guard，#778 并入 pr-chain-callback 核验；#766 界面文案与 #906 改界面需设计确认，另行处理",
+  "decisionRef": "conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 4（2026-12-15T04:00Z）主人：#1055 不能并入当前 DAG 就单独做；turn 5（2026-12-15T05:19Z）主人：「把 1058 和 1055 一起合在一起，等当前这个 DAG 做完之后就派发这个新的计划」；card:442（2026-12-15T05:30Z）主人选「改成『N 轮无法估算（原因），实际更高』，和最新的 DAG 汇总报告说法统一，并入下一条审阅链计划一起做」；turn 8（2026-12-15T05:31Z）主人：新建时自动创建 GitHub 远端仓库没有指定私有还是公开，有风险，需要加进去（沿用 2026-11-29 decision-project-create-with-remote「默认私有、公开需另行明确授权」）；turn 9（2026-12-15T06:25Z）主人：「再看一下 GitHub 上还有没有没有人管的 open 项目，一起加入到后续计划中」——纳入 #911、#766 的控制器部分、#769，#823 并入 pr-rework-idle-guard，#778 并入 pr-chain-callback 核验；#766 界面文案与 #906 改界面需设计确认，另行处理；turn 13（2026-12-15T07:09Z）主人：设计会话点了确认放行后会话没收到提示，每次还得手动输入「已确认放行」，要求修复",
   "optionalHighRiskActions": [],
-  "revision": 5,
+  "revision": 6,
   "epic_issue": 1055,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1055",
   "nodes": [
@@ -159,6 +159,27 @@
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/769"
     },
     {
+      "id": "design-approve-notify",
+      "title": "设计会话点「确认计划 · 放行落盘」后自动告诉会话已放行，主人不用再手动输入「已确认放行」",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "src/scheduling-session.mjs approvePlan 只切换沙箱与 Plan Mode、写 planApproved=true 并持久化，不向会话发任何消息；网页（public/app.mjs approve-plan）、App（src/mobile-write.mjs session.approve）都调用它。设计会话里的 Agent 收不到放行事件，主人每次都要再手动输入一次「已确认放行」它才开始落盘（2026-12-15 设计会话 38ef61e1 实证：07:08 主人手动输入）。",
+        "output": "1) approvePlan 成功（首次从未放行变为放行）后，自动向该会话投递一条固定的放行通知轮（如「【控制台】主人已在界面确认计划并放行落盘：现在可以写工作区，请按 AGENTS.md §10 立即落盘并登记 GitHub 事项」）：会话空闲时直接发起；正在回复时排进队列，不打断当前回复；转录里标明来自控制台，不冒充主人原话。2) 重复点击、已放行再调用、放行失败时不发通知；网页和 App 两个入口都走同一路径。3) 通知文本只讲放行与落盘，不改 §10 的授权范围。",
+        "error_behavior": "投递失败不回滚放行，返回结果带 notifyError 并记日志，界面照常显示已放行；会话已关闭时不投递；不改沙箱切换与模型核验；不发布、不重启服务。",
+        "acceptance_example": "npm test 全绿；test/scheduling-session.test.mjs 新增：首次放行后会话收到一条控制台放行通知；会话正在运行时通知进入队列且不打断；重复放行不再发；放行失败不发；投递失败时放行仍成功且返回 notifyError。",
+        "files": [
+          "src/scheduling-session.mjs",
+          "test/scheduling-session.test.mjs"
+        ]
+      },
+      "issue": null,
+      "issue_url": null
+    },
+    {
       "id": "integration-review",
       "title": "只读整合审阅：调度闭环收尾全部节点",
       "depends_on": [
@@ -167,7 +188,8 @@
         "billing-unpriced-label",
         "repo-visibility-guard",
         "dag-review-retry-gate",
-        "dag-create-failure-visible"
+        "dag-create-failure-visible",
+        "design-approve-notify"
       ],
       "integration_after": [],
       "parallel_group": null,
@@ -177,7 +199,7 @@
       "read_only": true,
       "contract": {
         "input": "两个业务节点的实际 PR 合并证据与 #1055、#1058 原始验收清单。",
-        "output": "逐条核对 #1055、#1058 期望与负例在主干上成立：超限复审、复查空转上限、reviewHead 补取、card.answered 续跑结论回传、唤醒回落、作者会话归属；确认两节点对 src/pr-review-sweep.mjs 的改动合并后无互相覆盖；记录合并后仍需调度方做的规则重建事项。 另核对费用「N 轮无法估算（原因）」在网页、App、Mac 与 DAG 汇总报告四处同一输入文案一致。 另核对新建项目创建后可见性核验与权限层公开建仓/改公开确认在主干上成立。 另核对 #911 审阅重试与闸门角色、#769 建链失败可见、#823 审阅僵死判定、#778 findings 落评论；逐个 Issue 给出可关闭或剩余缺口的结论（#766 只核控制器部分，界面文案另行处理）。",
+        "output": "逐条核对 #1055、#1058 期望与负例在主干上成立：超限复审、复查空转上限、reviewHead 补取、card.answered 续跑结论回传、唤醒回落、作者会话归属；确认两节点对 src/pr-review-sweep.mjs 的改动合并后无互相覆盖；记录合并后仍需调度方做的规则重建事项。 另核对费用「N 轮无法估算（原因）」在网页、App、Mac 与 DAG 汇总报告四处同一输入文案一致。 另核对新建项目创建后可见性核验与权限层公开建仓/改公开确认在主干上成立。 另核对 #911 审阅重试与闸门角色、#769 建链失败可见、#823 审阅僵死判定、#778 findings 落评论；逐个 Issue 给出可关闭或剩余缺口的结论（#766 只核控制器部分，界面文案另行处理）。 另核对设计会话放行后自动收到放行通知、无需主人再手动输入。",
         "error_behavior": "发现 P0-P2 退回对应节点；不得把节点 done 等同已合并；工作区只读。",
         "acceptance_example": "列出两节点 PR、独立审阅结论与 npm test 实际结果；对照两个 Issue 的验收逐条给出证据。",
         "files": []
