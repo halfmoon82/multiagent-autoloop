@@ -955,7 +955,7 @@ test('安全边界补充：safeStorage 不可用 fail-closed、服务端撤销(4
   await desktopApp.tabManager.probeTab(conA.id);
   verifiedAt = new Date();
   serverA.setName('公司');
-  await desktopApp.notifier.pollConsole(conA.id);
+  await desktopApp.notifier.pollHealth(conA.id);
   assert.equal(desktopApp.tabManager.listTabs().find(tab => tab.consoleId === conA.id).name, '公司');
   assert.equal(store.getDeviceToken(conA.id), originalA);
 

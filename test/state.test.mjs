@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const configFor = url => ({ hubUrl: url, ownerKey: 'server-secret', host: '127.0.0.1' });
@@ -38,6 +39,132 @@ test('hub network failures and malformed responses become readable 502 errors', 
     assert.equal(response.status, 502);
     assert.match((await response.json()).error, /中台/);
   } finally { await close(offline); }
+});
+
+test('device session stays reachable while historical usage is being projected', { timeout: 6000 }, async () => {
+  const hub = await fakeHub((_req, res) => json(res, { seq: 12, runs: [], cards: [] }));
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const deviceAuth = createDeviceStore();
+  const { deviceToken } = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'usage regression', platform: 'macOS' });
+  const server = createConsoleServer({
+    ...configFor(hub.url),
+    deviceAuth,
+    usageProjector: { project: async () => { started.resolve(); return finish.promise; } },
+  }, false);
+  const url = await listen(server);
+  const state = fetch(`${url}/api/state`, { signal: AbortSignal.timeout(4500) });
+  try {
+    const first = await Promise.race([started.promise.then(() => 'projection'), state.then(() => 'response')]);
+    assert.equal(first, 'projection');
+    const device = await fetch(`${url}/api/mobile/session`, {
+      headers: { 'x-device-token': deviceToken },
+      signal: AbortSignal.timeout(2000),
+    });
+    assert.equal(device.status, 200);
+    await device.arrayBuffer();
+    finish.resolve({ frontRuns: [], todayRuns: [] });
+    assert.equal((await (await state).json()).seq, 12);
+  } finally {
+    finish.resolve({ frontRuns: [], todayRuns: [] });
+    await state.catch(() => {});
+    await close(server);
+    await close(hub.server);
+  }
+});
+
+test('bound clients keep the previous status while a slow refresh is in flight', async t => {
+  let release;
+  let started;
+  const refreshStarted = new Promise(resolve => { started = resolve; });
+  const snapshot = seq => ({ seq, runs: [], cards: [], lines: [] });
+  let current = 1;
+  let slow = false;
+  const hub = await fakeHub((req, res) => {
+    if (!slow) return json(res, snapshot(current));
+    release = () => json(res, snapshot(current));
+    started();
+  });
+  const deviceAuth = createDeviceStore();
+  const devices = ['macOS', 'Android'].map(platform => deviceAuth.bindDevice({
+    token: deviceAuth.createBinding().token, name: platform, platform,
+  }));
+  const server = createConsoleServer({ ...configFor(hub.url), deviceAuth });
+  const url = await listen(server);
+  const read = (device, endpoint = 'api/state') => fetch(`${url}/api/mobile/${endpoint}`, {
+    headers: { 'x-device-token': device.deviceToken },
+    signal: AbortSignal.timeout(3500),
+  });
+  const prevCacheMs = process.env.HUB_STATE_CACHE_MS;
+  process.env.HUB_STATE_CACHE_MS = '0';
+  t.after(async () => {
+    release?.();
+    if (prevCacheMs === undefined) delete process.env.HUB_STATE_CACHE_MS;
+    else process.env.HUB_STATE_CACHE_MS = prevCacheMs;
+    await close(server);
+    await close(hub.server);
+  });
+  assert.equal((await (await read(devices[0])).json()).seq, 1);
+  slow = true;
+  const refreshes = Promise.all(devices.map(device => read(device)));
+  await refreshStarted;
+  const sessions = await Promise.all(devices.map(device => read(device, 'session')));
+  assert.deepEqual(sessions.map(response => response.status), [200, 200]);
+  for (const response of await refreshes) {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-nomoto-state-stale'), '1');
+    assert.equal((await response.json()).seq, 1);
+  }
+  assert.equal(hub.requests.length, 2, 'one initial read and one shared refresh');
+  current = 2;
+  slow = false;
+  const fresh = read(devices[0]);
+  release();
+  release = null;
+  const response = await fresh;
+  assert.equal(response.headers.get('x-nomoto-state-stale'), null);
+  assert.equal((await response.json()).seq, 2);
+});
+
+test('an intervening console write invalidates the device fallback', async t => {
+  let release;
+  let started;
+  const refreshStarted = new Promise(resolve => { started = resolve; });
+  const snapshot = seq => ({ seq, runs: [], cards: [], lines: [] });
+  let slow = false;
+  const hub = await fakeHub((req, res) => {
+    if (req.method === 'POST') return json(res, { ok: true });
+    if (!slow) return json(res, snapshot(1));
+    release = () => json(res, snapshot(2));
+    started();
+  });
+  const deviceAuth = createDeviceStore();
+  const device = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Mac', platform: 'macOS' });
+  const server = createConsoleServer({ ...configFor(hub.url), deviceAuth });
+  const url = await listen(server);
+  const read = (signal) => fetch(`${url}/api/mobile/api/state`, {
+    headers: { 'x-device-token': device.deviceToken }, signal,
+  });
+  const prevCacheMs = process.env.HUB_STATE_CACHE_MS;
+  process.env.HUB_STATE_CACHE_MS = '0';
+  t.after(async () => {
+    release?.();
+    if (prevCacheMs === undefined) delete process.env.HUB_STATE_CACHE_MS;
+    else process.env.HUB_STATE_CACHE_MS = prevCacheMs;
+    await close(server);
+    await close(hub.server);
+  });
+  assert.equal((await (await read()).json()).seq, 1);
+  slow = true;
+  const pending = assert.rejects(read(AbortSignal.timeout(2800)), { name: 'TimeoutError' });
+  await refreshStarted;
+  const write = await fetch(`${url}/api/runs/12/cancel`, {
+    method: 'POST',
+    headers: { 'x-console-request': '1', 'content-type': 'application/json', origin: url },
+    body: '{}',
+  });
+  assert.equal(write.status, 200);
+  await pending;
 });
 
 test('#909 GET /api/state 支持 ETag：无条件头返回 200+完整 JSON，带匹配 If-None-Match 返回 304，源变化与故障立即生效', async () => {

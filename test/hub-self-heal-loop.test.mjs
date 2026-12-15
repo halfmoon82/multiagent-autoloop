@@ -21,6 +21,14 @@ import {
 import { fakeAcp } from './fake-acp.mjs';
 import { mkNode, setup } from './dag-fakes.mjs';
 
+test('self-heal sweep reads run history asynchronously', async t => {
+  const { store } = setup([mkNode('a')]);
+  const read = t.mock.method(store, 'readRuns');
+  t.mock.method(store, 'listRuns', () => { throw new Error('synchronous history scan'); });
+  await sweepDagSelfHeal({ store });
+  assert.ok(read.mock.callCount() > 0);
+});
+
 function initGitRepo(dir) {
   mkdirSync(dir, { recursive: true });
   execFileSync('git', ['init', '-q', '-b', 'main', dir]);
@@ -756,9 +764,9 @@ test('Pass 2 守卫：跳过 gated 与 attempts-exhausted 节点（3 轮 0 次�
   await sRole.blockNow('rv', 'review');
   await sRole.ctl.tick();
   assert.equal(sRole.ctl.snapshot().nodes.rv.state, 'blocked');
-  // 让同代 dev 轮排在列表最前，复现 listRuns 顺序决定 latestChild 的情形
-  const origList = sRole.store.listRuns.bind(sRole.store);
-  sRole.store.listRuns = () => origList().sort((a, b) => (a.role === 'dev' ? -1 : 0) - (b.role === 'dev' ? -1 : 0));
+  // 让同代 dev 轮排在列表最前，复现读取顺序决定 latestChild 的情形。
+  const readRuns = sRole.store.readRuns;
+  sRole.store.readRuns = async () => (await readRuns()).sort((a, b) => (a.role === 'dev' ? -1 : 0) - (b.role === 'dev' ? -1 : 0));
   await sweepDagSelfHeal({
     store: sRole.store,
     directory: sRole.directory,

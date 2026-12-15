@@ -57,6 +57,7 @@ async function startFakeConsoleServer({ name = '主力控制台' } = {}) {
   let dagRunsPayload = { runs: [], creations: [] };
   let sourceAuditsPayload = { active: [], pendingCards: [], history: [] };
   let failEndpoints = new Set();
+  let unchangedStateResponses = 0;
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -79,7 +80,16 @@ async function startFakeConsoleServer({ name = '主力控制台' } = {}) {
         const device = deviceAuth.touch(token);
         if (failEndpoints.has(url.pathname)) return send(503, { error: 'simulated timeout' });
         if (req.method === 'GET' && url.pathname === '/api/mobile/session') return send(200, { device, consoleName: name, secure: true });
-        if (req.method === 'GET' && url.pathname === '/api/mobile/api/state') return send(200, statePayload);
+        if (req.method === 'GET' && url.pathname === '/api/mobile/api/state') {
+          const etag = '"' + Buffer.from(JSON.stringify(statePayload)).toString('base64url') + '"';
+          res.setHeader('etag', etag);
+          if (req.headers['if-none-match'] === etag) {
+            unchangedStateResponses++;
+            res.writeHead(304).end();
+            return;
+          }
+          return send(200, statePayload);
+        }
         if (req.method === 'GET' && url.pathname === '/api/mobile/api/sessions') return send(200, sessionsPayload);
         if (req.method === 'GET' && url.pathname === '/api/mobile/api/dag-runs') return send(200, dagRunsPayload);
         if (req.method === 'GET' && url.pathname === '/api/mobile/api/source-audits') return send(200, sourceAuditsPayload);
@@ -100,6 +110,7 @@ async function startFakeConsoleServer({ name = '主力控制台' } = {}) {
     setDagRuns: next => { dagRunsPayload = next; },
     setSourceAudits: next => { sourceAuditsPayload = next; },
     setFailEndpoints: list => { failEndpoints = new Set(list); },
+    unchangedStateResponses: () => unchangedStateResponses,
     createBinding: (opts = {}) => deviceAuth.createBinding('admin', { origin, ...opts }),
     close: () => new Promise(resolve => server.close(resolve)),
   };
@@ -882,6 +893,9 @@ test('轮询失败（全离线或单接口超时 503）保留上次角标不归�
   await notifier.pollConsole(con.id);
   assert.equal(tabManager.getConsoleHealth(con.id).unreadCount, 3);
   assert.equal(fake.notifications.length, 1, '首轮恢复完整后应汇总提醒 1 条而非刷屏');
+  await notifier.pollConsole(con.id);
+  assert.equal(server.unchangedStateResponses(), 1);
+  assert.equal(fake.notifications.length, 1);
 
   // 1) 仅 /api/mobile/api/state 超时失败（sessions 仍 200）：绝不能把角标清零！
   server.setFailEndpoints(['/api/mobile/api/state']);
@@ -893,9 +907,17 @@ test('轮询失败（全离线或单接口超时 503）保留上次角标不归�
   await notifier.pollConsole(con.id);
   assert.equal(tabManager.getConsoleHealth(con.id).unreadCount, 3, 'source-audits 失败时必须保留上次角标不归零');
 
-  // 3) state + sessions 同时失败进入离线：依然保留上次角标不归零
+  // 3) 业务刷新失败时，独立探活成功，不打掉连接和角标。
   server.setFailEndpoints(['/api/mobile/api/state', '/api/mobile/api/sessions']);
   await notifier.pollConsole(con.id);
+  assert.equal(tabManager.getConsoleHealth(con.id).status, 'online');
+  assert.equal(tabManager.getConsoleHealth(con.id).unreadCount, 3);
+
+  server.setFailEndpoints(['/api/mobile/api/state', '/api/mobile/api/sessions', '/api/mobile/session']);
+  await notifier.pollHealth(con.id);
+  await notifier.pollHealth(con.id);
+  assert.equal(tabManager.getConsoleHealth(con.id).status, 'online');
+  await notifier.pollHealth(con.id);
   assert.equal(tabManager.getConsoleHealth(con.id).status, 'offline');
   assert.equal(tabManager.getConsoleHealth(con.id).unreadCount, 3, '离线后必须保留上次角标不归零');
 
@@ -909,7 +931,8 @@ test('轮询失败（全离线或单接口超时 503）保留上次角标不归�
     ],
     nodeEvents: [],
   });
-  await notifier.pollConsole(con.id);
+  await notifier.pollHealth(con.id);
+  assert.equal(tabManager.getConsoleHealth(con.id).status, 'online');
   assert.equal(tabManager.getConsoleHealth(con.id).unreadCount, 0);
 });
 

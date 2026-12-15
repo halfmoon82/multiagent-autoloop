@@ -51,6 +51,7 @@ import { readableArtifactError } from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
 import { dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
+import { createUsageProjector } from './usage-projection-worker.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns, slimDagRing } from './dag-service.mjs';
 import { createProjectionCache, sendCachedJson } from './hub-state-cache.mjs';
@@ -349,12 +350,12 @@ function requireSecureTransport(req) {
   if (forwarded && forwarded.split(',')[0].trim().toLowerCase() !== 'https') throw new RequestError(403, '远程访问必须使用 HTTPS');
 }
 // 设备级授权：解除授权后同一凭据立即失效；只返回该设备自身的公开信息。
-function requireMobileDevice(req, config) {
+function requireMobileDevice(req, config, options) {
   const token = req.headers['x-device-token'];
   if (!config.deviceAuth || typeof token !== 'string' || !config.deviceAuth.isAuthorizedToken(token)) {
     throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
   }
-  const device = typeof config.deviceAuth.touch === 'function' ? config.deviceAuth.touch(token) : null;
+  const device = typeof config.deviceAuth.touch === 'function' ? config.deviceAuth.touch(token, options) : null;
   if (!device) throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
   return device;
 }
@@ -1386,9 +1387,17 @@ async function enrichStateCards(config, cards = []) {
   return out;
 }
 
-async function handleApi(config, req, res, url) {
+const DEVICE_STATE_WAIT_MS = 2000;
+const DEVICE_STATE_MAX_AGE_MS = 60_000;
+function recentDeviceState(cache) {
+  const snapshot = cache.get('state', { ttlMs: DEVICE_STATE_MAX_AGE_MS });
+  return Array.isArray(snapshot?.value?.runs) && Array.isArray(snapshot?.value?.cards) ? snapshot : null;
+}
+
+async function handleApi(config, req, res, url, { deviceRelay = false } = {}) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
-    const payload = await config.pollProjectionCache.getOrCompute('state', async () => {
+    const cache = config.pollProjectionCache;
+    const refresh = cache.getOrCompute('state', async () => {
       const noModelAgents = cachedNoModelAgents(config);
       const settled = await settleTodayHubRuns({ config, noModelAgents });
       const spending = summarizeTodaySpending(settled.state, settled.todayRuns, {
@@ -1407,7 +1416,20 @@ async function handleApi(config, req, res, url) {
         signature: null,
       };
     });
-    return sendCachedJson(req, res, payload, securityHeaders());
+    if (deviceRelay && recentDeviceState(cache)) {
+      let timer;
+      try {
+        const payload = await Promise.race([
+          refresh,
+          new Promise(resolve => { timer = setTimeout(resolve, DEVICE_STATE_WAIT_MS, null); }),
+        ]);
+        if (payload) return sendCachedJson(req, res, payload, securityHeaders());
+        // An intervening write may invalidate the snapshot while the read is pending.
+        const stale = recentDeviceState(cache);
+        if (stale) return sendCachedJson(req, res, stale, { ...securityHeaders(), 'x-nomoto-state-stale': '1' });
+      } finally { clearTimeout(timer); }
+    }
+    return sendCachedJson(req, res, await refresh, securityHeaders());
   }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = cachedRuleOptions(config).options; return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
   if (req.method === 'GET' && url.pathname === '/api/admin/service-restart') {
@@ -1429,13 +1451,19 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config, config.platformCatalog ? { catalog: config.platformCatalog } : {}) });
   // 设计会话附带 designConfirm（设计稿确认卡状态）、designChallenge（灰/绿设计挑战就绪状态）与 designDispatch（已放行后派发调度会话就绪状态）。
   if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') {
-    const list = await config.schedulingSessions.list();
-    const withConfirm = config.designConfirm ? config.designConfirm.annotate(list) : list;
-    const withChallenge = await annotateDesignChallenges(config, withConfirm);
-    return jsonResponse(res, 200, annotateDesignDispatches(config, withChallenge));
+    const id = url.searchParams.get('id');
+    if (id && !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new RequestError(400, '会话 ID 无效');
+    const payload = await config.pollProjectionCache.getOrCompute(id ? `session:${id}` : 'sessions', async () => {
+      const list = await config.schedulingSessions.list(id ? { id } : undefined);
+      const selected = id ? list.filter(session => session.id === id) : list;
+      const withConfirm = config.designConfirm ? config.designConfirm.annotate(selected) : selected;
+      const withChallenge = await annotateDesignChallenges(config, withConfirm);
+      return annotateDesignDispatches(config, withChallenge);
+    });
+    return sendCachedJson(req, res, payload, securityHeaders());
   }
   if (req.method === 'GET' && url.pathname === '/api/source-audits') {
-    return jsonResponse(res, 200, listSourceAuditsPayload(config));
+    return sendCachedJson(req, res, listSourceAuditsPayload(config), securityHeaders());
   }
   if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, sessionLimitPayload(config));
   if (req.method === 'GET' && url.pathname === '/api/session-closeout-setting') return jsonResponse(res, 200, { enabled: readSessionCloseoutSetting(config.root) });
@@ -1714,7 +1742,7 @@ async function handleApi(config, req, res, url) {
       else delete chain.cumulativeUsage;
     }
     // 原生 DAG run 进度（只读、白名单）：并列追加，串行链字段不变；运行目录缺失/损坏降级并在 dagRunsMeta 如实标注。
-    return jsonResponse(res, 200, mergeDagProgress(data, { directory: config.root ? path.join(config.root, 'dag-runs') : '' }));
+    return jsonResponse(res, 200, await mergeDagProgress(data, { directory: config.root ? path.join(config.root, 'dag-runs') : '' }));
   }
   if (req.method === 'GET' && url.pathname === '/api/archive') {
     // 只读：规则文件缺失/损坏时退回只用项目根发现，不影响归档读取。
@@ -1861,6 +1889,10 @@ async function handleApi(config, req, res, url) {
         device: config.deviceAuth.revokeDevice(selfDevice.id, { type: 'device', deviceId: selfDevice.id, token: deviceToken }),
       });
     }
+    if (url.pathname === '/api/mobile/session' && url.searchParams.get('probe') === '1') {
+      const device = requireMobileDevice(req, config, { recordActivity: false });
+      return jsonResponse(res, 200, { device, secure: true, consoleName: config.consoleName || null });
+    }
     const device = requireMobileDevice(req, config);
     if (url.pathname === DESKTOP_PLUGINS || url.pathname.startsWith(DESKTOP_PLUGINS + '/')) {
       return desktopPlugins(config, req, res, url, device);
@@ -1946,12 +1978,13 @@ async function handleApi(config, req, res, url) {
       // 目标路径来自服务端常量；仅把网页历史分页的游标与归档按需 id 传给对应只读查询。
       const mapped = new URL(target, 'http://localhost');
       if (relayMatch[1] === 'state' && url.searchParams.has('before')) mapped.searchParams.set('before', url.searchParams.get('before'));
+      if (relayMatch[1] === 'sessions' && url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
       if (relayMatch[1] === 'session-archives') {
         if (url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
         if (url.searchParams.get('full') === '1') mapped.searchParams.set('full', '1');
         else if (url.searchParams.get('summary') === '1' || req.headers['x-archive-summary'] === '1') mapped.searchParams.set('summary', '1');
       }
-      return handleApi(config, req, res, mapped);
+      return handleApi(config, req, res, mapped, { deviceRelay: true });
     }
     throw new RequestError(404, '没有这个控制台地址');
   }
@@ -2398,7 +2431,8 @@ export function createConsoleServer(config, schedulingSessions) {
   const pollProjectionCache = config.pollProjectionCache || createProjectionCache({ maxEntries: config.pollCacheMaxEntries ?? 128, now: config.dagEnrichNow });
   const configRef = { current: null };
   wrapSpokenSourceAudit(schedulingSessions, configRef);
-  const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache };
+  const usageProjector = config.usageProjector || (config.root ? createUsageProjector(config.root) : null);
+  const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector };
   const cardRouting = config.cardRouting || getCardRouting(baseConfig);
   config = { ...baseConfig, cardRouting };
   configRef.current = config;
@@ -2488,6 +2522,6 @@ export function createConsoleServer(config, schedulingSessions) {
     huawei: config.huaweiPush, consoleName: config.consoleName || null, publicHost: config.publicHost || null, listTargets: () => deviceAuth.listPushTargets(),
     log: record => { try { console.error(JSON.stringify(record)); } catch { /* 忽略编码异常 */ } notifyLog(record); },
   });
-  server.on('close', () => { schedulingSessions.dispose?.(); sessionPlugins?.dispose?.(); });
+  server.on('close', () => { schedulingSessions.dispose?.(); sessionPlugins?.dispose?.(); usageProjector?.dispose?.(); });
   return server;
 }

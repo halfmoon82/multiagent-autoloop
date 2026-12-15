@@ -203,11 +203,13 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
       return Boolean(authorizedByToken(token));
     },
 
-    touch(token) {
+    touch(token, { recordActivity = true } = {}) {
       const device = authorizedByToken(token);
       if (!device) return null;
-      device.lastActiveAt = stamp();
-      flush();
+      if (recordActivity) {
+        device.lastActiveAt = stamp();
+        flush();
+      }
       return publicDevice(device);
     },
 

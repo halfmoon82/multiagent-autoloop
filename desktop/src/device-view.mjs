@@ -221,6 +221,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           if (!jsonRead) payload = await readJsonWithSignal(response, signal);
           return Response.json(payload, { status: response.status, headers: {
             'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
+            ...(response.headers.get('x-nomoto-state-stale') === '1' ? { 'x-nomoto-state-stale': '1' } : {}),
           } });
         }
         const downloadHeaders = {};

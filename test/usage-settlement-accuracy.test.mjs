@@ -9,6 +9,7 @@ import { aggregateProjectUsage } from '../src/project-usage.mjs';
 import { resolveChainRules } from '../src/chain-usage.mjs';
 import { attachArchiveUsage, sumRunUsage } from '../src/archive-usage.mjs';
 import { settleTodayHubRuns } from '../src/usage-settlement.mjs';
+import { createUsageProjector } from '../src/usage-projection-worker.mjs';
 import { createDagService } from '../src/dag-service.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createPlanDigest } from '../src/vibe-plan.mjs';
@@ -907,6 +908,7 @@ test('真机大轮次 P2 回归：1500 轮带运行目录快照与日志时稳�
     projectRoots: [path.dirname(project)],
     usageNow: () => now,
     timeZone: 'Asia/Shanghai',
+    usageProjector: createUsageProjector(root),
   };
   const server = createConsoleServer(cfg, { async list() { return []; }, async listArchived() { return []; }, dispose() {} });
   const url = await listen(server);

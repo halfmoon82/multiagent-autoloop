@@ -2,13 +2,14 @@
 // 转成与 public/progress-view.mjs 的 buildDagView 同构的 view（kind:'dag'），并入 /api/serial-progress。
 // 只在途 run 进进度区；已完结 run 由 /api/archive 收进「已归档」（2026-11-30 主人定，两端一致）。
 // 白名单字段出服务端：不带运行目录路径、授权快照、远端地址等原始 run 字段；损坏文件跳过并计数。
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { buildDagNodes, groupWaves, donutModel, dagRunSummary, segmentColor } from '../public/dag-model.mjs';
 import { isTerminal, ROOT_NODE } from './dag-run.mjs';
 
 const MAX_FILE_BYTES = 1024 * 1024;
 const CACHE_TTL_MS = 1000;
+const BATCH_SIZE = 16;
 
 const text = (value, max = 300) => String(value ?? '').slice(0, max);
 const httpUrl = value => (/^https?:\/\//.test(String(value || '')) ? text(value, 300) : '');
@@ -54,29 +55,44 @@ export function buildDagProgressView(run) {
 
 const cache = new Map();
 
-// 同步、只读。目录缺失/不可读 → degraded:true（调用方仍返回串行链）；单文件损坏 → skipped 计数。
 export function loadDagProgress({ directory, now = () => Date.now() } = {}) {
-  if (!directory) return { runs: [], skipped: 0, degraded: true, reason: 'DAG 运行目录未配置' };
+  if (!directory) return Promise.resolve({ runs: [], skipped: 0, degraded: true, reason: 'DAG 运行目录未配置' });
   const hit = cache.get(directory);
-  if (hit && now() - hit.at < CACHE_TTL_MS) return hit.result;
-  let names;
-  try { names = readdirSync(directory).filter(name => name.endsWith('.json') && !name.startsWith('.')); }
-  catch {
-    const result = { runs: [], skipped: 0, degraded: true, reason: 'DAG 运行目录缺失或不可读' };
+  if (hit?.pending) return hit.pending;
+  if (hit && now() - hit.at < CACHE_TTL_MS) return Promise.resolve(hit.result);
+  const pending = scanDagProgress(directory).then(result => {
     cache.set(directory, { at: now(), result });
     return result;
+  }, error => {
+    cache.delete(directory);
+    throw error;
+  });
+  cache.set(directory, { pending });
+  return pending;
+}
+
+// 目录不可读时仍返回串行链，单文件损坏只增加 skipped。
+async function scanDagProgress(directory) {
+  let names;
+  try { names = (await readdir(directory)).filter(name => name.endsWith('.json') && !name.startsWith('.')); }
+  catch {
+    return { runs: [], skipped: 0, degraded: true, reason: 'DAG 运行目录缺失或不可读' };
   }
   const roots = [];
   let skipped = 0;
-  for (const name of names) {
-    try {
-      const file = path.join(directory, name);
-      if (statSync(file).size > MAX_FILE_BYTES) { skipped += 1; continue; }
-      const data = JSON.parse(readFileSync(file, 'utf8'));
-      if (!data || typeof data !== 'object' || Array.isArray(data) || !text(data.runId).trim()) { skipped += 1; continue; }
-      if (data.nodeId !== ROOT_NODE) continue; // 节点轮次不是 run 本身
-      roots.push(data);
-    } catch { skipped += 1; }
+  for (let offset = 0; offset < names.length; offset += BATCH_SIZE) {
+    const batch = await Promise.all(names.slice(offset, offset + BATCH_SIZE).map(async name => {
+      try {
+        const file = path.join(directory, name);
+        if ((await stat(file)).size > MAX_FILE_BYTES) return null;
+        const data = JSON.parse(await readFile(file, 'utf8'));
+        return data && typeof data === 'object' && !Array.isArray(data) && text(data.runId).trim() ? data : null;
+      } catch { return null; }
+    }));
+    for (const data of batch) {
+      if (!data) skipped += 1;
+      else if (data.nodeId === ROOT_NODE) roots.push(data);
+    }
   }
   const stamp = run => Date.parse(run.updatedAt || run.createdAt || '') || 0;
   const views = roots.sort((a, b) => stamp(b) - stamp(a)).map(run => {
@@ -85,15 +101,13 @@ export function loadDagProgress({ directory, now = () => Date.now() } = {}) {
   // 2026-11-30 主人定：已完结 run 收进「已归档」（/api/archive 全量列出），不再滞留项目任务进度区——
   // 与 App 端 2026-11-25 口径一致（活跃项直接展示环，完成的收进已归档）。进度区只留在途 run。
   const active = views.filter(item => !isTerminal(item.run.status));
-  const result = { runs: active.map(item => item.view), skipped, degraded: false };
-  cache.set(directory, { at: now(), result });
-  return result;
+  return { runs: active.map(item => item.view), skipped, degraded: false };
 }
 
 // 并入 /api/serial-progress：串行链字段原样保留，只追加 dagRuns 与 dagRunsMeta；任何异常降级为仅串行链。
-export function mergeDagProgress(serial, options = {}) {
+export async function mergeDagProgress(serial, options = {}) {
   let result;
-  try { result = loadDagProgress(options); }
+  try { result = await loadDagProgress(options); }
   catch { result = { runs: [], skipped: 0, degraded: true, reason: 'DAG 进度读取失败' }; }
   return { ...serial, dagRuns: result.runs, dagRunsMeta: { skipped: result.skipped, degraded: result.degraded, reason: result.reason || null } };
 }

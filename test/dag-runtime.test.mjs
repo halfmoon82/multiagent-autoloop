@@ -185,30 +185,34 @@ test('blocked 证据（2026-11-22 回执韧性）：已派发以 Hub run 活性�
 
 const mkRoot = (store, project = '/proj') => store.createRun({ project, planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')] });
 
-test('runtime heartbeat refreshes while publisher verification is still in flight', async () => {
+test('runtime heartbeat refreshes while publisher verification is still in flight', { timeout: 5000 }, async () => {
   const s = setup([mkNode('a')]);
   await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
   let release;
   s.publisher.verify = () => new Promise(resolve => { release = resolve; });
   const mgr = startDagControllers({ config: { root: s.directory }, store: s.store, request: async () => ({}),
     build: async () => s.ctl, setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {} });
-  let finished = false;
-  const tick = mgr.tickOnce().then(() => { finished = true; });
   try {
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(finished, true);
+    await mgr.tickOnce();
     const lock = path.join(s.directory, `${s.root.runId}.controller.lock`);
     utimesSync(lock, new Date(1000), new Date(1000));
     await mgr.tickOnce();
     assert.ok(statSync(lock).mtimeMs > 1000);
     assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
     assert.ok(s.ctl.snapshot().nodes.a.verifying);
-  } finally { release?.({ ok: true }); await tick; mgr.stop(); }
+  } finally { release?.({ ok: true }); mgr.stop(); }
 });
 
-test('startDagControllers wakes tickOnce automatically when async verification settles', async () => {
+test('startDagControllers wakes tickOnce automatically when async verification settles', { timeout: 5000 }, async () => {
   const s = setup([mkNode('a')]);
   let release;
+  const { promise: reviewDispatched, resolve: dispatchObserved } = Promise.withResolvers();
+  const dispatch = s.hub.dispatch.bind(s.hub);
+  s.hub.dispatch = async request => {
+    const result = await dispatch(request);
+    if (request.run.role === 'review') dispatchObserved();
+    return result;
+  };
   s.publisher.verify = () => new Promise(resolve => { release = resolve; });
   const mgr = startDagControllers({
     config: { root: s.directory }, store: s.store, request: async () => ({}),
@@ -225,7 +229,8 @@ test('startDagControllers wakes tickOnce automatically when async verification s
     assert.ok(s.store.getRun(s.root.runId).publish.nodes.a.verifying);
     assert.equal(s.hub.last('a', 'review'), undefined);
     release({ ok: true, tests: { exitCode: 0 } });
-    for (let i = 0; i < 50 && !s.hub.last('a', 'review'); i++) await new Promise(resolve => setImmediate(resolve));
+    await reviewDispatched;
+    await mgr.tickOnce();
     assert.ok(s.hub.last('a', 'review'), 'verify settlement must wake tickOnce without waiting for poll timer');
     assert.equal(s.store.getRun(s.root.runId).publish.nodes.a.verifying, undefined);
   } finally { release?.({ ok: true }); mgr.stop(); }
@@ -235,6 +240,7 @@ test('overlapping tickOnce calls coalesce into a trailing run, including calls d
   const dir = mkdtempSync(path.join(tmpdir(), 'dag-rerun-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = createRunStore({ directory: path.join(dir, 'dag-runs') }); mkRoot(store);
+  store.readRuns = async () => store.listRuns(); // Test the scheduler interleaving with a deterministic disk fixture.
   const releases = []; let ticks = 0; let active = 0; let maxActive = 0;
   const mgr = startDagControllers({ config: { root: dir }, store, request: async () => ({}),
     setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
@@ -288,10 +294,10 @@ test('a synchronous wake at tick startup stays single-flight and runs once after
     } }) });
   await mgr.tickOnce();
   const before = ticks; hold = true;
-  const listRuns = store.listRuns.bind(store); let wake = true;
-  store.listRuns = () => {
+  let wake = true;
+  store.readRuns = async () => {
     if (wake) { wake = false; mgr.tickOnce(); }
-    return listRuns();
+    return store.listRuns();
   };
   const tick = mgr.tickOnce();
   const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -316,6 +322,29 @@ test('stop before the scheduled startup tick prevents adoption and leaves no con
     setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
     build: async () => { built++; return { async tick() {} }; } });
   const tick = mgr.tickOnce(); mgr.stop(); await tick;
+  assert.equal(built, 0);
+  assert.throws(() => statSync(path.join(store.directory, `${root.runId}.controller.lock`)), { code: 'ENOENT' });
+});
+
+test('stop while reading DAG history prevents adoption after disk results arrive', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-stop-disk-read-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const root = mkRoot(store);
+  const initial = store.listRuns();
+  let finishRead;
+  let built = 0;
+  const diskRead = new Promise(resolve => { finishRead = resolve; });
+  store.readRuns = t.mock.fn(() => diskRead);
+  const mgr = startDagControllers({ config: { root: dir }, store, request: async () => ({}),
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+    build: async () => { built++; return { async tick() {} }; } });
+  const tick = mgr.tickOnce();
+  await new Promise(resolve => setImmediate(resolve));
+  mgr.stop();
+  finishRead(initial);
+  await tick;
+  assert.equal(store.readRuns.mock.callCount(), 1);
   assert.equal(built, 0);
   assert.throws(() => statSync(path.join(store.directory, `${root.runId}.controller.lock`)), { code: 'ENOENT' });
 });

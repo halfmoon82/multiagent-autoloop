@@ -26,8 +26,8 @@ import { withStateLockAsync, DetourError } from './detour.mjs';
 import { readRuleOptions } from './rules.mjs';
 import { NO_MODEL_ADAPTERS } from './dag-service.mjs';
 import { addBilling, collectUnpricedReasons } from '../mobile/src/core/billing.mjs';
-import { attemptIndex, attachOfficialCostToRuns, hasBillingSnapshot, runBilling } from './official-cost.mjs';
-import { hasMeasuredUsage, normalizeProjectRoot } from './usage-settlement.mjs';
+import { attemptIndex } from './official-cost.mjs';
+import { hasMeasuredUsage, normalizeProjectRoot, projectChainBilling } from './usage-settlement.mjs';
 
 export const LEDGER_FILE = 'chain-usage.json';
 const LEDGER_VERSION = 4;
@@ -398,8 +398,11 @@ export function refreshUsage({ config, rules = [], chains = [], noModelAgents = 
 
 async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs }) {
   const ledger = readLedger(config.root);
-  const index = attemptIndex(config.root);
-  const effectiveNoModelAgents = noModelAgents instanceof Set ? noModelAgents : noModelAgentsOf(config);
+  const index = config.usageProjector ? null : attemptIndex(config.root);
+  const effectiveNoModelAgents = resolveNoModelAgents(config, noModelAgents);
+  const projectBilling = input => config.usageProjector
+    ? config.usageProjector.project({ ...input, noModelAgents: effectiveNoModelAgents }, { chain: true })
+    : projectChainBilling({ ...input, config, noModelAgents: effectiveNoModelAgents, index });
   const now = Date.now();
   let pruned = false;
   const unsettledMax = numEnv('CHAIN_USAGE_UNSETTLED_MAX', UNSETTLED_MAX);
@@ -558,12 +561,16 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
     wroteSinceChange = true;
   };
 
-  const processPage = state => {
+  const processPage = async state => {
     const unique = new Map();
     for (const run of state?.runs || []) {
       const id = Number(run?.id);
       if (isNum(id) && !unique.has(id)) unique.set(id, run);
     }
+    const billable = [...unique.values()].filter(run => known.has(cleaned(run.rule)));
+    const projectedById = billable.length
+      ? new Map((await projectBilling({ runs: billable })).map(run => [Number(run.id), run]))
+      : new Map();
     let pageMin = Infinity;
     let unseenFinished = false;
     for (const run of unique.values()) {
@@ -577,7 +584,7 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
       const name = cleaned(run.rule);
       if (!known.has(name)) continue;
       const usage = run.usage && typeof run.usage === 'object' ? run.usage : null;
-      const [projected] = attachOfficialCostToRuns({ root: config.root, runs: [run], noModelAgents: effectiveNoModelAgents, index });
+      const projected = projectedById.get(id);
       const projectedUsage = projected?.usage && typeof projected.usage === 'object' && !Array.isArray(projected.usage) ? projected.usage : usage;
       noteNode(name, id, run, projectedUsage);
       const view = viewFor(name);
@@ -634,7 +641,7 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
   let before = null;
   while (pages < maxPages) {
     const state = await fetchState(before);
-    const { unseenFinished } = processPage(state);
+    const { unseenFinished } = await processPage(state);
     pages += 1;
     const next = nextCursor(state);
     if (next == null) { reachedBottom = true; break; }
@@ -655,7 +662,7 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
   for (const id of probes.slice(0, probeMax)) {
     if (pages >= maxPages) break;   // 预算用满：该 id 留在 unsettled，下轮继续，不丢账
     const state = await fetchState(id + 1);
-    processPage(state);
+    await processPage(state);
     pages += 1;
     flush();
   }
@@ -667,7 +674,7 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
     let cursor = resumeCursor;
     while (pages < maxPages && isNum(cursor)) {
       const state = await fetchState(cursor);
-      processPage(state);
+      await processPage(state);
       pages += 1;
       const next = nextCursor(state);
       if (next == null) { reachedBottom = true; break; }
@@ -683,7 +690,7 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
     let cursor = ledger.nodesCursor;
     while (pages < maxPages) {
       const state = await fetchState(cursor);
-      processPage(state);
+      await processPage(state);
       pages += 1;
       const next = nextCursor(state);
       dirty = true; wroteSinceChange = false;
@@ -696,19 +703,24 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
 
   // Historical attempts may acquire a retry/stdout or lose evidence after leaving
   // the Hub front page. Reconcile from local snapshots without refetching Hub history.
+  const reconcile = [];
   for (const [name, entry] of Object.entries(entries)) {
     for (const [key, prev] of Object.entries(entry.billingByRun)) {
       const id = Number(key);
-      if (checkedBilling.has(id)) continue;
-      if (!Object.keys(prev.billing).length && !hasBillingSnapshot(index, id)) continue;
-      if (!index.has(id) && !prev.billing.priced && !prev.billing.subscription && !prev.billing.unavailable) continue;
-      const fields = runBilling({ root: config.root, runId: id, index, attempts: prev.attempts, agent: prev.agent });
-      recordBilling(entry, id, fields, prev.rawCost, prev.attempts, prev.agent, true);
-      for (const round of Object.values(ledger.nodes[name] || {})) {
-        if (round.id !== id) continue;
-        const { billing, officialCost, unpricedReason, unpricedModel, ...raw } = round.usage || {};
-        round.usage = { ...raw, ...fields };
-      }
+      if (!checkedBilling.has(id)) reconcile.push({ id, name, entry, prev });
+    }
+  }
+  const reconciled = reconcile.length ? await projectBilling({
+    reconcile: reconcile.map(({ id, prev }) => ({ id, billing: prev.billing, attempts: prev.attempts, agent: prev.agent })),
+  }) : [];
+  for (const [offset, { id, name, entry, prev }] of reconcile.entries()) {
+    const fields = reconciled[offset];
+    if (checkedBilling.has(id) || !fields) continue;
+    recordBilling(entry, id, fields, prev.rawCost, prev.attempts, prev.agent, true);
+    for (const round of Object.values(ledger.nodes[name] || {})) {
+      if (round.id !== id) continue;
+      const { billing, officialCost, unpricedReason, unpricedModel, ...raw } = round.usage || {};
+      round.usage = { ...raw, ...fields };
     }
   }
 

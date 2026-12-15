@@ -31,7 +31,7 @@ test('hub 排队中：每 tick 刷新 updatedAt 心跳，dag-stall 不以排队�
   const ageMs = Date.now() - new Date(run.updatedAt).getTime();
   assert.ok(ageMs < 5000, `排队期间 updatedAt 应刷新（实际落后 ${ageMs}ms）`);
   // 评估时刻=心跳刚过的真实现在：since≈now，不得报卡住
-  const stalls = findDagClaimedStalls(s.store.listRuns(), { now: Date.now() });
+  const stalls = await findDagClaimedStalls(s.store.listRuns(), { now: Date.now() });
   assert.equal(stalls.length, 0, '排队等待不得触发 claimed 卡住');
 });
 
@@ -45,7 +45,7 @@ test('worker 已接单（hub claimed）后停止心跳：超过阈值仍如实�
   await s.ctl.tick();                        // 已接单：不刷新 updatedAt
   const run = s.runOf('a');
   assert.ok(new Date(run.updatedAt).getTime() <= t0 + 2000, '接单后不再心跳');
-  const stalls = findDagClaimedStalls(s.store.listRuns(), { now: t0 + CLAIMED_STALL_THRESHOLD_MS + 60_000 });
+  const stalls = await findDagClaimedStalls(s.store.listRuns(), { now: t0 + CLAIMED_STALL_THRESHOLD_MS + 60_000 });
   assert.equal(stalls.length, 1, '真实 worker 超时仍要报');
   assert.equal(stalls[0].claimedStall, true);
 });
@@ -65,7 +65,7 @@ test('hub 持续 queued 超过心跳上限：停止刷新，按最后心跳如�
   const run = s.runOf('a');
   const ageMs = Date.now() - new Date(run.updatedAt).getTime();
   assert.ok(ageMs > 29 * 60 * 1000, `超上限后不得再心跳（updatedAt 仍落后 ${Math.round(ageMs / 60000)} 分钟）`);
-  const stalls = findDagClaimedStalls(s.store.listRuns(), { now: Date.now() });
+  const stalls = await findDagClaimedStalls(s.store.listRuns(), { now: Date.now() });
   assert.equal(stalls.length, 1, '排队过久无人接单必须报出来');
 });
 
@@ -96,7 +96,7 @@ test('排队后接单：queuedSinceMs 被清（null 语义）、不再心跳，�
   await s.ctl.tick();
   const ageMs = Date.now() - new Date(s.runOf('a').updatedAt).getTime();
   assert.ok(ageMs > 29 * 60 * 1000, `接单后不得再心跳（updatedAt 落后 ${Math.round(ageMs / 60000)} 分钟）`);
-  const stalls = findDagClaimedStalls(s.store.listRuns(), { now: Date.now() });
+  const stalls = await findDagClaimedStalls(s.store.listRuns(), { now: Date.now() });
   assert.equal(stalls.length, 1, '已接单不回执必须报出来');
   assert.equal(stalls[0].queuedStall, false);
 });
@@ -110,7 +110,7 @@ test('超上限文案：排队过久与 worker 不回执可区分（queuedStall 
   ageRun(s, 'a', 'dev');
   s.clock.t = t0 + 2 * 60 * 60 * 1000 + 60_000;
   await s.ctl.tick();
-  const stalls = findDagClaimedStalls(s.store.listRuns(), { now: Date.now() });
+  const stalls = await findDagClaimedStalls(s.store.listRuns(), { now: Date.now() });
   assert.equal(stalls.length, 1);
   assert.equal(stalls[0].queuedStall, true);
   assert.match(stalls[0].error, /排队 \d+ 分钟仍未被 worker 接单/);

@@ -3,7 +3,7 @@
 // 纯逻辑 + 可注入存储目录；不执行进程操作、不调用模型、不访问 Hub。
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { createIncrementalDirCache } from './hub-state-cache.mjs';
 import { withStateLock } from './detour.mjs';
 import { repoFromRemote } from './pr-review-chain.mjs';
 import path from 'node:path';
@@ -621,14 +621,18 @@ export function createRunStore({ directory } = {}) {
     return parseRun(contents);
   };
   const getRun = runId => loadFile(runFile(text(runId)));
+  const isRunFile = name => name.endsWith('.json') && !name.startsWith('.');
+  const history = createIncrementalDirCache({
+    directory, isEntryFile: isRunFile, parseFile: parseRun, onReadError: unreadable, batchSize: 16,
+  });
   const saveRun = run => {
     const target = runFile(run.runId);
     const tmp = path.join(directory, `.${run.runId}.json.tmp-${process.pid}-${tmpCounter++}`);
     writeFileSync(tmp, JSON.stringify({ ...run, updatedAt: iso() }, null, 2) + '\n', { mode: 0o600 });
     renameSync(tmp, target);
+    history.invalidate(path.basename(target));
     return getRun(run.runId);
   };
-  const isRunFile = name => name.endsWith('.json') && !name.startsWith('.');
   const listRuns = () => {
     if (!existsSync(directory)) return [];
     return readdirSync(directory)
@@ -637,19 +641,7 @@ export function createRunStore({ directory } = {}) {
       .map(name => loadFile(path.join(directory, name)));
   };
   async function readRuns() {
-    let names;
-    try { names = (await readdir(directory)).filter(isRunFile); }
-    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-    const runs = [];
-    // shortcut: 每批最多 16 次文件读取，数量持续增长时改用运行索引。
-    for (let offset = 0; offset < names.length; offset += 16) {
-      const batch = await Promise.all(names.slice(offset, offset + 16).map(async name => {
-        const contents = await readFile(path.join(directory, name), 'utf8').catch(error => { throw unreadable(error); });
-        return parseRun(contents);
-      }));
-      runs.push(...batch);
-    }
-    return runs;
+    return structuredClone((await history.read()).values);
   }
   const nodeKey = run => `${run.project}${run.planId}${run.nodeId}:${run.role}`;
   const currentRunFor = (project, planId, nodeId, role, rootRunId = null) => {
