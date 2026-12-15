@@ -5,6 +5,7 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { defaultModelOf, resolveSessionExecution, buildCoordExecutors, coordAgentId, sourceAgentId, isCoordAgent, withoutModelArguments } from './session-execution.mjs';
 import { fileURLToPath } from 'node:url';
 import { probeAcp } from './acp-probe.mjs';
@@ -14,7 +15,7 @@ import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHas
 import { readDetours, updateDetoursUnlocked, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { consumes, dagEventType, dagPlatformEventType, dagPlatformRuleName, isDagPlatformRule } from './dag-routing.mjs';
-import { REVIEW_RULE, REWORK_RULE, generatedPrRules, resolvePrRoute } from './pr-review-chain.mjs';
+import { REVIEW_RULE, REWORK_RULE, generatedPrRules, resolvePrRoute, tieredPrType } from './pr-review-chain.mjs';
 import { effectivePolicy } from './detour-policy.mjs';
 import { runtimeValidationContext, readRuntimeValidation, beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { consoleAcpPluginPath, workerPluginSource, hubAcpPluginPath, hubWorkerPluginSource } from './console-acp-plugin.mjs';
@@ -38,6 +39,7 @@ const isLegacyGeneratedTierRule = rule => {
 };
 const consoleWorkerScript = fileURLToPath(new URL('../scripts/console-acp-worker.mjs', import.meta.url));
 const hubWorkerScript = fileURLToPath(new URL('../scripts/hub-acp-worker.mjs', import.meta.url));
+const prRouterScript = fileURLToPath(new URL('../scripts/pr-dispatch-router.mjs', import.meta.url));
 // 需要写权限的工作：开发与调度会话不能落到只读执行者上（审阅可以只读）。
 const WRITE_ROLES = new Set(['dev', 'coord']);
 // 会话能直接开的平台：Codex（内置 Codex ACP 适配器，带只读/工作区写沙箱）、Claude Code（claude-agent-acp）、
@@ -438,8 +440,14 @@ const ownedTierRule = rule => isOwnedTierRule(rule) || (parseTierAgent(rule.to) 
 
 export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], roleOverrides = {} } = {}) {
   const next = JSON.parse(JSON.stringify(raw));
-  for (const id of Object.keys(next.agents)) if (parseTierAgent(id)) delete next.agents[id];
-  next.rules = next.rules.filter(rule => !ownedTierRule(rule) && !isDagPlatformRule(rule));
+  const priorPrRouters = Object.fromEntries(Object.entries(next.agents).filter(([id, agent]) => id.startsWith('pr-dispatch-router-') && agent?.use === 'command'));
+  for (const id of Object.keys(next.agents)) if (parseTierAgent(id) || Object.hasOwn(priorPrRouters, id)) delete next.agents[id];
+  const prBaseRules = new Map(next.rules.filter(rule => rule.when?.types?.length === 1 && /\.pr\.(review|rework)$/.test(rule.when.types[0])).map(rule => [rule.name, rule.when.types[0]]));
+  const isPrTierRule = rule => {
+    const match = /^(.*)·pr-tier-(light|standard|heavy)$/.exec(rule.name || '');
+    return Boolean(match && prBaseRules.has(match[1]) && rule.when?.types?.length === 1 && rule.when.types[0] === tieredPrType(prBaseRules.get(match[1]), match[2]));
+  };
+  next.rules = next.rules.filter(rule => !ownedTierRule(rule) && !isDagPlatformRule(rule) && !isPrTierRule(rule));
   const coordRules = next.rules.filter(rule => rule.when?.types?.includes('scheduling.message'));
   if (!settings.enabled) {
     for (const rule of coordRules) { const parsed = parseTierAgent(sourceAgentId(rule.to)); if (parsed) rule.to = parsed.platform; }
@@ -511,6 +519,35 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
       next.rules.push(...rules);
     }
   }
+  // PR base routes preserve queued events; new requests use the matching risk-tier receiver.
+  const prRules = [];
+  for (const rule of next.rules) {
+    const types = rule.when?.types || [];
+    if (types.length !== 1 || !/\.pr\.(review|rework)$/.test(types[0])) continue;
+    const role = types[0].endsWith('.review') ? 'review' : 'dev';
+    const platform = sourceAgentId(projectRoles(rule.cwd)[role].primary);
+    if (!next.agents[platform]) throw new PlatformModelsError(`PR ${role} 平台 ${platform} 未登记`);
+    const tiers = settings.enabled ? (role === 'review' ? ['standard', 'heavy'] : TIERS) : [];
+    const tiered = settings.enabled && Boolean(settings.platforms?.[platform]);
+    if (settings.enabled && !tiered && platform === sourceAgentId(settings.roles[role].primary)) throw new PlatformModelsError(`PR ${role} 平台 ${platform} 未配置模型档位`);
+    rule.to = tiered ? tierAgentId(platform, 'heavy') : platform;
+    for (const tier of tiered ? tiers : []) {
+      const name = `${rule.name}·pr-tier-${tier}`, type = tieredPrType(types[0], tier);
+      if (next.rules.some(existing => existing.name === name || consumes(existing, rule.when.source, type)) || prRules.some(existing => existing.name === name || consumes(existing, rule.when.source, type))) throw new PlatformModelsError(`PR ${type} 接收订阅冲突`);
+      prRules.push({ ...structuredClone(rule), name, when: { ...rule.when, types: [type] }, to: tierAgentId(platform, tier) });
+    }
+    if (tiered) {
+      const worker = next.agents[platform].worker;
+      if (!worker) throw new PlatformModelsError(`PR ${role} 平台 ${platform} 缺少 worker`);
+      const routerId = `pr-dispatch-router-${createHash('sha256').update(worker).digest('hex').slice(0, 12)}`;
+      next.agents[routerId] = { name: 'PR 分档路由', worker, use: 'command', command: [process.execPath, prRouterScript] };
+      rule.to = routerId;
+    }
+  }
+  const prRouters = { ...priorPrRouters, ...Object.fromEntries(Object.entries(next.agents).filter(([id]) => id.startsWith('pr-dispatch-router-'))) };
+  for (const id of Object.keys(prRouters)) delete next.agents[id];
+  for (const id of Object.keys(prRouters).sort()) next.agents[id] = prRouters[id];
+  next.rules.push(...prRules);
   // 分档规则每次重建都会被摘掉再追加，放在最后才能让重复保存的规则顺序不变
   next.rules.push(...generated);
   const overridePairs = Object.values(roleOverrides).flatMap(section => ROLES.flatMap(role => section[role] ? [section[role]] : []));
@@ -529,6 +566,13 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
   });
   const bridgePlatforms = [...writableRoles, ...approachPlatforms];
   const controlled = buildCoordExecutors(next, settings, { coordPairs: [...coordPairs, ...bridgePlatforms.map(id => ({ primary: id, fallback: id }))] });
+  for (const rule of controlled.rules) if ((rule.when?.types || []).some(type => /\.pr\.(review|rework)$/.test(type)) || prRules.some(prRule => prRule.name === rule.name)) {
+    if (controlled.agents[rule.to]?.use === 'command') continue;
+    if (controlled.agents[rule.to]?.access === 'read') continue;
+    const target = coordAgentId(rule.to);
+    if (!controlled.agents[target]) throw new PlatformModelsError(`PR 路由执行者 ${target} 不可用`);
+    rule.to = target;
+  }
   for (const rule of controlled.rules) if (dagRules.some(base => rule.name === base.name || (GENERATED_RULE.test(rule.name) && rule.name.startsWith(base.name + '·')))) {
     // A deliberately read-only reviewer retains its read adapter; never widen it just to materialize a bridge.
     if (controlled.agents[rule.to]?.access !== 'read') rule.to = coordAgentId(rule.to);
@@ -603,7 +647,7 @@ function reconcileDetours(detours, { raw, next, coordNames, at }) {
       // 分档规则的重放目标必须同档：fallback 是裸平台/基础执行者时映射到对应分档执行者（与 resolveFallback 同一约定），
       // 不把裸平台名写到分档规则上——否则档位模型漂移，且下次保存无法识别规则归属（2026-12-07 保存被拒事故）。
       let target = detour.fallbackAgent;
-      const tier = GENERATED_RULE.exec(rule.name)?.[1];
+      const tier = GENERATED_RULE.exec(rule.name)?.[1] || /·pr-tier-(light|standard|heavy)$/.exec(rule.name)?.[1];
       if (tier && !parseTierAgent(target)) {
         const plain = tierAgentId(sourceAgentId(target), tier);
         const coord = coordAgentId(plain);
