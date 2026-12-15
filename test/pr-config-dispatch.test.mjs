@@ -1,0 +1,68 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildRules } from '../src/platform-models.mjs';
+import { prDispatchTier, prDispatchType, resolvePrRoute, tieredPrType } from '../src/pr-review-chain.mjs';
+import { completePrFiles } from '../src/pr-files.mjs';
+import { routePrEvents } from '../src/pr-dispatch-router.mjs';
+
+const pair = (primary, fallback) => ({ primary, fallback });
+const raw = { sources: { local: {} }, agents: {
+  old: { name: 'old', use: 'codex', worker: 'w', access: 'full', model: 'obsolete' },
+  review: { name: 'review', use: 'codex', worker: 'w', access: 'full', model: 'base' },
+  dev: { name: 'dev', use: 'claude', worker: 'w', access: 'full', model: 'base' },
+}, rules: [
+  { name: 'PR独立审阅', when: { source: 'local', types: ['chain.pr.review'] }, to: 'old', cwd: '/control', prompt: 'review' },
+  { name: 'PR返工', when: { source: 'local', types: ['chain.pr.rework'] }, to: 'old', cwd: '/control', prompt: 'rework' },
+] };
+const cfg = { enabled: true, platforms: { review: { light: 'r1', standard: 'r2', heavy: 'r3' }, dev: { light: 'd1', standard: 'd2', heavy: 'd3' } },
+  roles: { review: pair('review', 'dev'), dev: pair('dev', 'review'), coord: pair('dev', 'review') }, sessions: { coord: { tier: 'standard' } } };
+
+test('PR 风险分档有审阅底线，文件不完整时拒绝派发', () => {
+  assert.equal(prDispatchTier(['src/a.mjs'], 'review'), 'standard');
+  assert.equal(prDispatchTier(['src/auth.mjs'], 'review'), 'heavy');
+  assert.equal(prDispatchTier(['src/a.mjs'], 'dev'), 'light');
+  assert.throws(() => prDispatchTier(null, 'dev'), /文件清单/);
+  assert.throws(() => prDispatchType([{ when: { types: ['chain.pr.review.heavy'] } }], 'chain.pr.review', 'standard'), /缺少/);
+  assert.ok(tieredPrType(`${'x'.repeat(54)}.pr.review`, 'standard').length <= 64);
+});
+
+test('文件分页必须完整且 head 不变，敏感文件不因截断漏判', async () => {
+  const input = { repo: 'a/b', number: 5, headSha: 'sha1', changedFiles: 2, files: [{ path: 'src/a' }] };
+  const execute = async (_gh, args) => args[0] === 'api'
+    ? { stdout: JSON.stringify([[{ filename: 'src/a' }], [{ filename: 'src/auth.mjs' }]]) }
+    : { stdout: JSON.stringify({ headRefOid: 'sha1' }) };
+  const files = await completePrFiles(input, { execute });
+  assert.equal(prDispatchTier(files, 'review'), 'heavy');
+  await assert.rejects(completePrFiles(input, { execute: async (_gh, args) => args[0] === 'api' ? execute(_gh, args) : { stdout: '{"headRefOid":"changed"}' } }), /提交已改变/);
+  await assert.rejects(completePrFiles({ ...input, changedFiles: 3001 }, { execute }), /上限/);
+});
+
+test('已有 PR 路由迁移按角色、档位与项目覆盖，保存改变即重建且幂等', () => {
+  const first = buildRules(raw, cfg, { dagProjects: ['/new'] });
+  const route = resolvePrRoute(first.rules, '/control');
+  assert.equal(first.agents[first.rules.find(r => r.name === route.reviewRule).to].use, 'command');
+  assert.equal(first.rules.find(r => r.name === `${route.reviewRule}·pr-tier-standard`).to, 'coord-acp-review-tier-standard');
+  assert.equal(first.rules.find(r => r.name === `${route.reworkRule}·pr-tier-light`).to, 'coord-acp-dev-tier-light');
+  const next = structuredClone(cfg); next.platforms.review.standard = 'r-new'; next.roles.review = pair('dev', 'review');
+  const second = buildRules(first, next, { dagProjects: ['/new'], roleOverrides: { '/control': { review: pair('review', 'dev') } } });
+  assert.equal(second.rules.find(r => r.name === `${route.reviewRule}·pr-tier-standard`).to, 'coord-acp-review-tier-standard');
+  assert.equal(second.agents['coord-acp-review-tier-standard'].model, 'r-new');
+  assert.deepEqual(buildRules(second, next, { dagProjects: ['/new'], roleOverrides: { '/control': { review: pair('review', 'dev') } } }), second);
+});
+
+test('旧闭环事件先读取最新 PR 文件和路由再派发，仓库不符时拒绝', async () => {
+  const source = structuredClone(raw); source.rules[0].emits = { source: 'local', types: ['chain.pr.rework'] };
+  const config = buildRules(source, cfg, {}), posted = [];
+  const event = { id: 'old-1', type: 'chain.pr.rework', subject: 'pr-4', detail: JSON.stringify({ pr: 4, repo: 'a/b' }) };
+  const execute = async (_gh, args) => args[0] === 'api'
+    ? { stdout: JSON.stringify([[{ filename: 'src/a.mjs' }]]) }
+    : { stdout: JSON.stringify({ state: 'OPEN', headRefOid: 'sha', changedFiles: 1 }) };
+  const opts = { events: [event], project: '/control', rules: config.rules, repoOf: async () => 'a/b', execute, postEvent: async e => { posted.push(e); return { routed: ['PR返工·pr-tier-light'] }; } };
+  await routePrEvents(opts);
+  assert.equal(posted[0].type, 'chain.pr.rework.light');
+  assert.equal(posted[0].subject, 'pr-4');
+  await routePrEvents(opts);
+  assert.equal(posted[1].id, posted[0].id, '重试复用同一事件标识');
+  await assert.rejects(routePrEvents({ ...opts, repoOf: async () => 'other/repo' }), /不匹配/);
+  assert.equal(posted.length, 2);
+});

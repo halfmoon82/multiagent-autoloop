@@ -31,6 +31,7 @@ const MAX_MERGE_RETRIES = 3;
 const TERMINAL_RUN_STATES = new Set(['done', 'completed', 'succeeded', 'cancelled', 'canceled', 'failed', 'nothing', 'error', 'timeout', 'refusal', 'refused']);
 const runFinishedAt = run => Date.parse(run?.finished_at ?? run?.finishedAt ?? '') || null;
 const runPrNumber = run => (run?.events || []).map(event => prNumberFromSubject(event?.subject)).find(Boolean) || null;
+const matchesPrRule = (actual, base) => Boolean(base && (actual === base || ['light', 'standard', 'heavy'].some(tier => actual === `${base}·pr-tier-${tier}`)));
 // 审阅轮次僵死自愈（#790，2026-12-09 PR #784 实证：claimed 50 分钟无输出、head 未变，巡检原逻辑不重派）。
 // 阈值可用环境变量覆盖；连续重试后仍僵死则停止自动重试并唤醒作者会话。
 const STUCK_REVIEW_MS = Number(process.env.PR_REVIEW_STUCK_MS) > 0 ? Number(process.env.PR_REVIEW_STUCK_MS) : 20 * 60_000;
@@ -375,11 +376,12 @@ export function createPrReviewSweeper({
         if (!item?.number) continue;
         const route = await routeForItem(item);
         if (!route) continue;
-        for (const name of [route.reviewRule, route.reworkRule].filter(Boolean)) tracked.set(`${name}#${item.number}`, { item, route, review: name === route.reviewRule });
+        for (const name of [route.reviewRule, route.reworkRule].filter(Boolean)) for (const suffix of ['', '·pr-tier-light', '·pr-tier-standard', '·pr-tier-heavy']) tracked.set(`${name}${suffix}#${item.number}`, { item, route, review: name === route.reviewRule });
       }
       const runs = (await readRuns()) || [];
       for (const run of runs) {
         if (run?.state !== 'done') continue;
+        if (String(run.agent || '').startsWith('pr-dispatch-router-') || String(run.summary || '').startsWith('PR 分档路由已投递 ')) continue;
         const number = (run.events || []).map(event => prNumberFromSubject(event?.subject)).find(Boolean);
         const hit = number ? tracked.get(`${run.rule}#${number}`) : null;
         if (!hit) continue; // 不是本巡检登记的 PR（人工或其他会话触发），不插手
@@ -404,7 +406,7 @@ export function createPrReviewSweeper({
             let priorReview = item.priorReview || null;
             if (!priorReview || Number(priorReview.round) !== round) {
               const prevReviewRun = [...runs]
-                .filter(r => r?.rule === route.reviewRule && r?.state === 'done' && runPrNumber(r) === number && parseReviewVerdict(r.summary).kind === 'changes')
+                .filter(r => matchesPrRule(r?.rule, route.reviewRule) && r?.state === 'done' && runPrNumber(r) === number && parseReviewVerdict(r.summary).kind === 'changes')
                 .sort((a, b) => (runFinishedAt(b) || Number(b.id) || 0) - (runFinishedAt(a) || Number(a.id) || 0))[0];
               if (prevReviewRun) priorReview = buildPriorReviewClue(root, prevReviewRun, { round, headSha: item.reviewHead || null, verdict: 'changes' });
               if (priorReview) item.priorReview = priorReview;
@@ -508,12 +510,12 @@ export function createPrReviewSweeper({
         const route = await routeForItem(item);
         const withinHealGrace = Boolean(item.lastHealAt && at - item.lastHealAt < HEAL_GRACE_MS);
         const inflight = route
-          ? runs.filter(run => (run.rule === route.reviewRule || run.rule === route.reworkRule)
+          ? runs.filter(run => (matchesPrRule(run.rule, route.reviewRule) || matchesPrRule(run.rule, route.reworkRule))
             && !TERMINAL_RUN_STATES.has(String(run.state ?? '').toLowerCase()) && runPrNumber(run) === item.number)
           : [];
         // 僵死审阅自愈（#790）：审阅 run 接了单超阈值仍无终态 → 取消、按真实 holder 释放占位、按同 head 重投（事件 ID 加后缀绕开去重）。
         const stuck = (!item.stuck && route && !withinHealGrace)
-          ? inflight.find(run => run.rule === route.reviewRule && Date.parse(run.createdAt || run.created_at || '') && at - Date.parse(run.createdAt || run.created_at) >= STUCK_REVIEW_MS)
+          ? inflight.find(run => matchesPrRule(run.rule, route.reviewRule) && Date.parse(run.createdAt || run.created_at || '') && at - Date.parse(run.createdAt || run.created_at) >= STUCK_REVIEW_MS)
           : null;
         if (stuck) {
           const retries = Number(item.stuckRetry?.count) || 0;
@@ -584,7 +586,7 @@ export function createPrReviewSweeper({
         // 老条目/返工后基线未知：先钉住当前 head，之后的变动才能被识别（本轮不动作）。
         if (head && !item.reviewHead) { item.reviewHead = head; continue; }
         // 死锁 b：最新审阅结论 CLEAN 但过了宽限仍 open。
-        const latestReview = runs.filter(run => run.rule === route.reviewRule && run.state === 'done' && runPrNumber(run) === item.number)
+        const latestReview = runs.filter(run => matchesPrRule(run.rule, route.reviewRule) && run.state === 'done' && runPrNumber(run) === item.number)
           .sort((a, b) => (runFinishedAt(b) || 0) - (runFinishedAt(a) || 0))[0];
         if (!latestReview || parseReviewVerdict(latestReview.summary).kind !== 'clean') continue;
         const finishedAt = runFinishedAt(latestReview);
