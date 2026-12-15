@@ -577,10 +577,55 @@ export function mount(ctx) {
     heading, newButton, searchRow, filters, currentBox, listBox, archivedToggle, archivedBox,
   ]);
 
-  const detailTitle = node('button', { className: 'sessions-detail-title', attrs: { type: 'button', 'aria-expanded': 'false' } });
+  const detailTitleText = node('span', { className: 'sessions-detail-title-text' });
+  const detailTitle = node('button', { className: 'sessions-detail-title', attrs: { type: 'button', 'aria-expanded': 'false', 'aria-haspopup': 'dialog' } }, [detailTitleText]);
+  const titleDialogText = node('p');
+  const titleDialogClose = node('button', { type: 'button', text: '关闭' });
+  const titleDialog = node('dialog', { className: 'sessions-title-dialog', attrs: { 'aria-label': '完整会话标题' } }, [titleDialogText, titleDialogClose]);
   detailTitle.addEventListener('click', () => {
-    detailTitle.setAttribute('aria-expanded', String(detailTitle.getAttribute('aria-expanded') !== 'true'));
+    titleDialogText.textContent = detailTitleText.textContent;
+    titleDialog.showModal();
+    detailTitle.setAttribute('aria-expanded', 'true');
   });
+  titleDialogClose.addEventListener('click', () => titleDialog.close());
+  titleDialog.addEventListener('close', () => detailTitle.setAttribute('aria-expanded', 'false'));
+  const titleReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let titleAnimation = null;
+  let titleMeasurement = '';
+  const measureTitle = () => {
+    const width = detailTitle.clientWidth;
+    const textWidth = detailTitleText.scrollWidth;
+    const key = JSON.stringify([detailTitleText.textContent, width, textWidth, titleReducedMotion.matches]);
+    if (key === titleMeasurement) return;
+    titleMeasurement = key;
+    titleAnimation?.cancel();
+    titleAnimation = null;
+    const overflow = textWidth - width;
+    const scrolling = width > 0 && overflow > 1 && !titleReducedMotion.matches;
+    detailTitle.classList.toggle('is-scrolling', scrolling);
+    if (!scrolling) return;
+    // Leave the last glyph before the 18px fade; each end rests for 1.5s at a fixed 24px/s.
+    const distance = overflow + 18;
+    const duration = distance / 24 * 1000 + 3000;
+    const pause = 1500 / duration;
+    titleAnimation = detailTitleText.animate([
+      { transform: 'translateX(0px)', offset: 0 },
+      { transform: 'translateX(0px)', offset: pause },
+      { transform: `translateX(-${distance}px)`, offset: 1 - pause },
+      { transform: `translateX(-${distance}px)`, offset: 1 },
+    ], { duration, iterations: Infinity, easing: 'linear' });
+  };
+  const titleObserver = new ResizeObserver(measureTitle);
+  titleObserver.observe(detailTitle);
+  titleObserver.observe(detailTitleText);
+  titleReducedMotion.addEventListener('change', measureTitle);
+  const setDetailTitle = text => {
+    if (detailTitleText.textContent !== text) {
+      detailTitleText.textContent = text;
+      if (titleDialog.open) titleDialogText.textContent = text;
+    }
+    measureTitle();
+  };
   const detailMeta = node('span', { className: 'sessions-detail-meta' });
   const detailPrompt = node('button', { type: 'button', className: 'sessions-detail-prompt', attrs: { hidden: '' } });
   const artifactsBtn = node('button', { type: 'button', className: 'sessions-artifacts-btn' }, [
@@ -768,7 +813,7 @@ export function mount(ctx) {
 
   const menuCopy = node('button', { type: 'button', text: '复制' });
   const menu = node('div', { className: 'sessions-menu', attrs: { hidden: '' } }, [menuCopy]);
-  host.replaceChildren(banner, listView, detailView, archiveView, newView, menu, pcMask, pcSheet);
+  host.replaceChildren(banner, listView, detailView, archiveView, newView, menu, pcMask, pcSheet, titleDialog);
   renderIcons(host);
 
   const views = { list: listView, detail: detailView, archive: archiveView, new: newView };
@@ -834,6 +879,7 @@ export function mount(ctx) {
   };
   let archiveOpenSeq = 0;
   const showView = (name, { navId = null } = {}) => {
+    if (name !== 'detail' && titleDialog.open) titleDialog.close();
     if (name !== 'archive') archiveOpenSeq += 1;
     syncNavStack(name, navId);
     state.view = name;
@@ -1435,7 +1481,7 @@ export function mount(ctx) {
       const restored = qmodel.restoreGroup(state.savedGroup);
       state.group = smodel ? smodel.pruneQuestionGroup(restored, smodel.openCardsBySession(state.cards, session, qmodel.cardsForSession).map(card => String(card.id))) : restored;
     }
-    detailTitle.textContent = session.title || '会话';
+    setDetailTitle(session.title || '会话');
     state.permissionKey = (session.pendingPermissions || []).map(item => item.id).join(',');
     state.decisionKey = decisionKeyOf(decisionsFor(session.id));
     renderDetailActions();
@@ -1720,7 +1766,7 @@ export function mount(ctx) {
         else messageWindow.scrollTop = keepScroll;
       }
       state.session = session;
-      detailTitle.textContent = session.title || '会话';
+      setDetailTitle(session.title || '会话');
       renderDetailMeta(session);
     } catch { /* 轮询静默失败，等下一轮 */ } finally { refreshGate.end(token); }
   }
@@ -2575,6 +2621,11 @@ export function mount(ctx) {
   });
   window.addEventListener('autoloop:view-popped', event => {
     if (event.detail?.type !== 'sessions') return;
+    if (state.view === 'detail' && titleDialog.open) {
+      titleDialog.close();
+      syncNavStack('detail', state.detailSessionId);
+      return;
+    }
     if (state.view === 'detail' && sessionPlugins?.back()) {
       syncNavStack('detail', state.detailSessionId);
       return;
