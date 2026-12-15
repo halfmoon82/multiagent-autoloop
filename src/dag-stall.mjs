@@ -163,11 +163,17 @@ export function createWakeHistoryStore({ file = null, maxPerRun = WAKE_HISTORY_P
         if (!existing.length) {
           byRun.set(runId, clean);
         } else {
-          // 优先按事件 ID 合并磁盘与内存，避免多持有者互相覆盖或同时间戳不同事件被误去重。
+          // 优先按事件 ID 合并磁盘与内存，避免多持有者互相覆盖或同时间戳不同事件被误去重；
+          // 按时间升序稳定排序后再截断，避免内存里已被磁盘淘汰的旧条目排到末尾破坏最近记录与连续计数。
           const keyOf = e => (e.id ? `id:${e.id}\0${e.nodeId}` : `${e.at}\0${e.kind}\0${e.nodeId}\0${e.reason}`);
           const merged = new Map();
-          for (const item of [...clean, ...existing]) merged.set(keyOf(item), item);
-          byRun.set(runId, [...merged.values()].slice(-maxPerRun));
+          for (const item of [...existing, ...clean]) merged.set(keyOf(item), item);
+          const ordered = [...merged.values()].sort((a, b) => {
+            const ta = Date.parse(a.at);
+            const tb = Date.parse(b.at);
+            return Number.isFinite(ta) && Number.isFinite(tb) ? ta - tb : 0;
+          });
+          byRun.set(runId, ordered.slice(-maxPerRun));
         }
       }
     } catch { /* 损坏历史按空表处理，不阻断唤醒 */ }
@@ -225,6 +231,8 @@ function extractVerifyFailedCases(source) {
   const add = raw => {
     const clean = redactError(String(raw ?? ''))
       .replace(/\s*\(\d+(?:\.\d+)?\s*(?:ms|s|m)\)\s*$/i, '')
+      .replace(/^[^\s]*?\.worktrees\/dag-[^\s/'"),;]+\//, '')
+      .replace(/\/(?:private\/)?(?:tmp|var\/folders)\/[^\s'"),;]+/g, '<tmp>')
       .replace(/\s+/g, ' ')
       .trim();
     if (clean && !/^failing tests:?$/i.test(clean)) cases.add(clean.slice(0, 120));

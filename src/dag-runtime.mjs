@@ -793,6 +793,7 @@ export function isSchedulingSessionLive(sessionId, { runtimeRoot = null, schedul
     if (existsSync(hubFile)) {
       const hub = JSON.parse(readFileSync(hubFile, 'utf8'));
       if (!hub || hub.closed === true) return false;
+      if (hub.sessionId && hub.sessionId !== sid) return false;
       if (hub.subject && hub.subject !== `scheduling:${sid}`) return false;
       if (Number.isSafeInteger(hub.lastEventId) && hub.lastEventId > 0) return true;
     }

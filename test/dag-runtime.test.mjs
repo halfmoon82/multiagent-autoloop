@@ -588,6 +588,10 @@ test('authorizationSessionId 与 isSchedulingSessionLive：内存优先、磁盘
     writeFileSync(path.join(dir, `${sid}.hub.json`), JSON.stringify({ sessionId: sid, subject: `scheduling:${sid}`, lastEventId: 18, closed: false }));
     assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root }), true);
 
+    // Hub 旁车 sessionId 不匹配 → false
+    writeFileSync(path.join(dir, `${sid}.hub.json`), JSON.stringify({ sessionId: '99999999-9999-4999-8999-999999999999', subject: `scheduling:${sid}`, lastEventId: 18, closed: false }));
+    assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root }), false);
+
     // Hub 旁车标 closed:true → false
     writeFileSync(path.join(dir, `${sid}.hub.json`), JSON.stringify({ sessionId: sid, subject: `scheduling:${sid}`, lastEventId: 18, closed: true }));
     assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root }), false);

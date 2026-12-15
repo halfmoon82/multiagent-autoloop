@@ -873,3 +873,46 @@ test('createDagStallSweeper：按 config.root 校验 authorizationBasis 会话�
   assert.equal(posted[0].subject, `scheduling:${SEED_SID}`);
   assert.deepEqual(store.listRuns().map(r => r.runId), [root.runId], 'wake-sent 与 wake-history 均在 dag-runs 外');
 });
+
+test('唤醒历史多持有者超过上限淘汰时保持时间顺序与连续签名计数', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'wake-hist-evict-'));
+  const file = path.join(dir, 'dag-runs-wake-history.json');
+  const h1 = createWakeHistoryStore({ file, maxPerRun: 3 });
+  const h2 = createWakeHistoryStore({ file, maxPerRun: 3 });
+  h1.record({ eventId: 'e1', runId: 'r1', nodeId: 'a', kind: 'stall', reason: 'old-err', signature: 'reason:old', at: '2026-12-15T01:00:00.000Z' });
+  h1.record({ eventId: 'e2', runId: 'r1', nodeId: 'a', kind: 'stall', reason: 'same-err', signature: 'reason:same', at: '2026-12-15T02:00:00.000Z' });
+  h1.record({ eventId: 'e3', runId: 'r1', nodeId: 'a', kind: 'stall', reason: 'same-err', signature: 'reason:same', at: '2026-12-15T03:00:00.000Z' });
+  // 第二个持有者写入第 4 条触发淘汰 e1，磁盘保留 [e2, e3, e4]
+  h2.record({ eventId: 'e4', runId: 'r1', nodeId: 'a', kind: 'stall', reason: 'same-err', signature: 'reason:same', at: '2026-12-15T04:00:00.000Z' });
+  // h1 重读合并后不得把已淘汰的旧条目 e1 排到末尾
+  assert.deepEqual(h1.recent('r1', 3).map(x => x.at), [
+    '2026-12-15T02:00:00.000Z',
+    '2026-12-15T03:00:00.000Z',
+    '2026-12-15T04:00:00.000Z',
+  ]);
+  assert.equal(h1.consecutiveCount('r1', 'a', 'reason:same'), 3);
+});
+
+test('verify 失败用例归一：剥离长 worktree 路径前缀，跨槽位一致且不同长文件名不误碰撞', () => {
+  const s1 = normalizeFailureSignature({
+    verifyResult: {
+      exitCode: 1,
+      tail: '✖ /Users/smy/.agent-autoloop/dag-mirrors/411cfe3dbb70b0efe1c88b8a/.worktrees/dag-dagrun-mxo5f1zm-94000ca0-slot-1/test/usage-settlement-accuracy.test.mjs (51.08ms)',
+    },
+  });
+  const s2 = normalizeFailureSignature({
+    verifyResult: {
+      exitCode: 1,
+      tail: '✖ /Users/smy/.agent-autoloop/dag-mirrors/411cfe3dbb70b0efe1c88b8a/.worktrees/dag-dagrun-mxo5f1zm-94000ca0-slot-2/test/usage-settlement-accuracy.test.mjs (19.22ms)',
+    },
+  });
+  const s3 = normalizeFailureSignature({
+    verifyResult: {
+      exitCode: 1,
+      tail: '✖ /Users/smy/.agent-autoloop/dag-mirrors/411cfe3dbb70b0efe1c88b8a/.worktrees/dag-dagrun-mxo5f1zm-94000ca0-slot-1/test/usage-other-case.test.mjs (12.00ms)',
+    },
+  });
+  assert.equal(s1.signature, s2.signature, '换槽位跑同一失败用例必须归一为同一签名');
+  assert.notEqual(s1.signature, s3.signature, '长 worktree 路径下不同测试文件不得截断碰撞');
+  assert.deepEqual(s1.cases, ['test/usage-settlement-accuracy.test.mjs']);
+});
