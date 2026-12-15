@@ -1,14 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import http from 'node:http';
+
+const execFileAsync = promisify(execFile);
 import { claimMarker, createReviewClaims, parseClaims } from '../src/review-claim.mjs';
 import {
   CLAIM_RELEASE_AUDIT_FILE,
+  SWEEP_STATE_FILE,
+  checkSweepVersion,
   createPrReviewSweeper,
+  mergeExternalTables,
   readClaimReleaseAudit,
+  recordRegisteredPr,
+  resolveRunPr,
 } from '../src/pr-review-sweep.mjs';
 
 const T0 = Date.parse('2026-12-12T10:00:00Z');
@@ -238,4 +248,351 @@ test('翻出 /v1/state 首页的终态 run 经 findRun 补查及同 run 更高 a
   }];
   await retryRig.sweeper.sweep();
   assert.deepEqual(retryRig.releasedCalls, [{ repo: 'o/r', pr: 42, holder: 'hub-pr-review-8300-1' }]);
+});
+
+test('card.answered 续跑审阅 run（subject 为空）追溯到原 PR 并唤醒作者会话、记入 reported 且不重复（#1058）', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1058-card-'));
+  const clock = { t: Date.parse('2026-12-15T06:00:00Z') };
+  const woken = [];
+  const logs = [];
+  const rules = [
+    { name: 'PR独立审阅·loacl-token-mcp', cwd: '/proj/ltm', when: { source: 'local', types: ['prchain.loacl-token-mcp.pr.review'] } },
+    { name: 'PR独立审阅·loacl-token-mcp·pr-tier-standard', cwd: '/proj/ltm', when: { source: 'local', types: ['prchain.loacl-token-mcp.pr.review.standard'] } },
+  ];
+  recordRegisteredPr(root, {
+    repo: 'halfmoon82/loacl-token-mcp',
+    pr: 15,
+    branch: 'feat/benchmark-plan-docs',
+    session: '581335f5-1111-4111-8111-111111111111',
+    project: '/proj/ltm',
+    round: 1,
+    at: clock.t - 60_000,
+  });
+
+  // 场景 A：通过卡片 answer_event + about 原审阅事件 ID 追溯；场景 B：通过 worker context.json 追溯；场景 C：无法对应 PR 写明跳过原因。
+  const cards = [
+    {
+      id: 410,
+      answer_event: 'ev-card-ans-11067',
+      about: '确认设计后继续审阅 console:pr-review:halfmoon82_loacl-token-mcp:15:deadbeef1234',
+      state: 'decided',
+    },
+  ];
+  const ctxDir = path.join(root, 'worker', 'runs', '11061-1');
+  mkdirSync(ctxDir, { recursive: true });
+  writeFileSync(path.join(ctxDir, 'context.json'), JSON.stringify({
+    events: [{ id: 'ev-card-ans-11061', type: 'card.answered', subject: '' }],
+    answers: [{ id: 409, about: 'loacl-token-mcp PR #15 待主人确认' }],
+  }));
+
+  const runs = [
+    {
+      id: 11061,
+      rule: 'PR独立审阅·loacl-token-mcp·pr-tier-standard',
+      state: 'done',
+      summary: 'VERDICT: APPROVE-PENDING-CONFIRM\n需要主人确认基准指标口径',
+      events: [{ id: 'ev-card-ans-11061', type: 'card.answered', subject: '' }],
+    },
+    {
+      id: 11067,
+      rule: 'PR独立审阅·loacl-token-mcp·pr-tier-standard',
+      state: 'done',
+      summary: 'MERGED: #15\n验证全绿已合并',
+      events: [{ id: 'ev-card-ans-11067', type: 'card.answered', subject: '' }],
+    },
+    {
+      id: 11099,
+      rule: 'PR独立审阅·loacl-token-mcp·pr-tier-standard',
+      state: 'done',
+      summary: 'BLOCKED: 缺少上下文',
+      events: [{ id: 'ev-orphan', type: 'card.answered', subject: '' }],
+    },
+  ];
+
+  // resolveRunPr 可独立复用（供 #1055 timer.due 等节点复用）
+  assert.equal(resolveRunPr(runs[0], { root, runs, cards }).number, 15);
+  assert.equal(resolveRunPr(runs[1], { root, runs, cards }).number, 15);
+  const orphan = resolveRunPr(runs[2], { root, runs, cards });
+  assert.equal(orphan.number, null);
+  assert.ok(orphan.reason, '对应不到 PR 时应给出明确原因');
+
+  const sweeper = createPrReviewSweeper({
+    root,
+    now: () => clock.t,
+    log: line => logs.push(line),
+    readAudit: async () => [],
+    lookupPr: async () => null,
+    readRules: async () => rules,
+    repoOf: async () => 'halfmoon82/loacl-token-mcp',
+    postEvent: async () => {},
+    readRuns: async () => runs,
+    readCards: async () => cards,
+    wake: async (id, text) => { woken.push({ id, text }); },
+  });
+
+  const r1 = await sweeper.sweep();
+  assert.deepEqual(r1.reported, [15, 15]);
+  assert.equal(woken.length, 2);
+  assert.equal(woken[0].id, '581335f5-1111-4111-8111-111111111111');
+  assert.match(woken[0].text, /主人确认/);
+  assert.equal(woken[1].id, '581335f5-1111-4111-8111-111111111111');
+  assert.match(woken[1].text, /已合并/);
+  assert.ok(logs.some(line => /11099/.test(line) && /跳过/.test(line)), '对应不到 PR 的 run 跳过并写明原因');
+
+  const state = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(state.reported['run-11061']?.pr, 15);
+  assert.equal(state.reported['run-11067']?.verdict, 'merged');
+  assert.equal(state.prs['halfmoon82/loacl-token-mcp#feat/benchmark-plan-docs']?.done, true);
+
+  // 下一轮巡检不重复唤醒
+  const r2 = await sweeper.sweep();
+  assert.deepEqual(r2.reported, []);
+  assert.equal(woken.length, 2);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('needs-owner 与 blocked 结论均唤醒作者会话；唤醒失败留痕下轮重试、成功后不重复（#1058）', async () => {
+  const rig = makeSweeperRig();
+  await rig.sweeper.sweep();
+  let shouldFail = true;
+  const retryingWoken = [];
+  const sweeper = createPrReviewSweeper({
+    root: rig.root,
+    now: () => rig.clock.t,
+    log: line => rig.logs.push(line),
+    readAudit: async () => [],
+    lookupPr: async ({ head }) => rig.world.prs[head] ?? null,
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async () => {},
+    readRuns: async () => rig.world.runs,
+    wake: async (id, text) => {
+      if (shouldFail) throw new Error('控制台暂不可达');
+      retryingWoken.push({ id, text });
+    },
+  });
+
+  rig.world.runs = [
+    { id: 2001, rule: 'PR独立审阅', state: 'done', summary: 'NEED-DESIGN-CONFIRM\n界面方案未确认', events: [{ subject: 'pr-42' }] },
+    { id: 2002, rule: 'PR独立审阅', state: 'done', summary: 'BLOCKED: 缺少测试命令', events: [{ subject: 'pr-42' }] },
+  ];
+
+  const r1 = await sweeper.sweep();
+  assert.deepEqual(r1.reported, []);
+  assert.equal(r1.errors.length, 2, '唤醒失败必须留痕，不能静默跳过');
+  const stateAfterFail = JSON.parse(readFileSync(path.join(rig.root, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(stateAfterFail.reported['run-2001'], undefined);
+  assert.equal(stateAfterFail.reported['run-2002'], undefined);
+
+  shouldFail = false;
+  const r2 = await sweeper.sweep();
+  assert.deepEqual(r2.reported, [42, 42]);
+  assert.equal(retryingWoken.length, 2);
+  assert.match(retryingWoken[0].text, /主人确认/);
+  assert.match(retryingWoken[1].text, /阻塞/);
+
+  // 成功后下轮不再重复唤醒
+  const r3 = await sweeper.sweep();
+  assert.deepEqual(r3.reported, []);
+  assert.equal(retryingWoken.length, 2);
+  rmSync(rig.root, { recursive: true, force: true });
+});
+
+test('作者会话不存在时回落项目活跃调度会话，优先 PR 所属 DAG 的 authorizationBasis.sessionId（#1058）', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1058-fallback-'));
+  const clock = { t: Date.parse('2026-12-15T06:30:00Z') };
+  const dagAuthSid = '11111111-1111-4111-8111-111111111111';
+  const otherSchedSid = '22222222-2222-4222-8222-222222222222';
+  const goneSid = '99999999-9999-4999-8999-999999999999';
+
+  mkdirSync(path.join(root, 'dag-runs'), { recursive: true });
+  writeFileSync(path.join(root, 'dag-runs', 'dagrun-abc.json'), JSON.stringify({
+    runId: 'dagrun-abc',
+    project: '/p',
+    updatedAt: '2026-12-15T06:20:00Z',
+    publish: { authorizationBasis: { sessionId: dagAuthSid } },
+    prs: [{ prUrl: 'https://github.com/o/r/pull/42', prNumber: 42, repo: 'o/r', branch: 'feat/fallback', state: 'open' }],
+  }));
+
+  recordRegisteredPr(root, { repo: 'o/r', pr: 42, branch: 'feat/fallback', session: goneSid, project: '/p', round: 1, at: clock.t - 60_000 });
+
+  const woken = [];
+  let liveSessions = [
+    { id: otherSchedSid, kind: 'scheduling', project: '/p', status: 'idle', updatedAt: '2026-12-15T06:29:00Z' },
+    { id: dagAuthSid, kind: 'scheduling', project: '/p', status: 'idle', updatedAt: '2026-12-15T06:10:00Z' },
+  ];
+  const runs = [{ id: 3001, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #42', events: [{ subject: 'pr-42' }] }];
+
+  const sweeper = createPrReviewSweeper({
+    root,
+    now: () => clock.t,
+    log: () => {},
+    readAudit: async () => [],
+    lookupPr: async () => null,
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async () => {},
+    readRuns: async () => runs,
+    listSessions: async () => liveSessions,
+    wake: async (id, text) => {
+      if (id === goneSid) {
+        const err = new Error('调度会话不存在');
+        err.status = 404;
+        throw err;
+      }
+      woken.push({ id, text });
+    },
+  });
+
+  // 场景 A：DAG authorizationBasis.sessionId 存活 → 优先唤醒它（即使另一个调度会话更新时间更新）
+  await sweeper.sweep();
+  assert.equal(woken.length, 1);
+  assert.equal(woken[0].id, dagAuthSid, '应优先回落 PR 所属 DAG 的 authorizationBasis.sessionId');
+
+  // 场景 B：DAG 授权会话已关闭 → 回落项目另一个活跃调度会话
+  liveSessions = [
+    { id: dagAuthSid, kind: 'scheduling', project: '/p', status: 'closed', updatedAt: '2026-12-15T06:10:00Z' },
+    { id: otherSchedSid, kind: 'scheduling', project: '/p', status: 'idle', updatedAt: '2026-12-15T06:29:00Z' },
+  ];
+  runs.push({ id: 3002, rule: 'PR独立审阅', state: 'done', summary: 'BLOCKED: CI 故障', events: [{ subject: 'pr-42' }] });
+  await sweeper.sweep();
+  assert.equal(woken.length, 2);
+  assert.equal(woken[1].id, otherSchedSid, 'DAG 授权会话关闭后应回落同项目活跃调度会话');
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('调度轮登记的 PR 作者取控制台调度会话 id，审计扫描不再生成无 repo 重复条目（#1058）', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1058-author-'));
+  const clock = { t: Date.parse('2026-12-15T07:00:00Z') };
+  const schedSid = '581335f5-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const workerSid = 'af36a02c-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+  // 控制台真实调度会话在 console-sessions/ 有存档；worker 会话 af36a02c 无存档，仅在 console-worker-continuations 或运行态存在
+  mkdirSync(path.join(root, 'console-sessions'), { recursive: true });
+  writeFileSync(path.join(root, 'console-sessions', `${schedSid}.json`), JSON.stringify({
+    id: schedSid,
+    kind: 'scheduling',
+    project: '/p',
+    endStatus: 'active',
+    updatedAt: '2026-12-15T06:55:00Z',
+  }));
+  mkdirSync(path.join(root, 'console-worker-continuations'), { recursive: true });
+  writeFileSync(path.join(root, 'console-worker-continuations', `${workerSid}.json`), JSON.stringify({
+    scheduling: true,
+    parentSession: schedSid,
+    session: { sessionId: workerSid },
+  }));
+
+  const posted = [];
+  const sweeper = createPrReviewSweeper({
+    root,
+    now: () => clock.t,
+    log: () => {},
+    readAudit: async () => [{
+      at: '2026-12-15T06:56:00Z',
+      kind: 'normal',
+      decision: 'allowed',
+      toolKind: 'execute',
+      session: workerSid,
+      project: '/p',
+      command: 'gh pr create --head feat/benchmark-plan-docs --base main --title "bench"',
+    }],
+    lookupPr: async () => ({ number: 15, title: 'bench', headSha: 'sha15', repo: 'halfmoon82/loacl-token-mcp' }),
+    readRules: async () => RULES,
+    repoOf: async () => 'halfmoon82/loacl-token-mcp',
+    postEvent: async event => { posted.push(event); },
+    readRuns: async () => [],
+    wake: async () => {},
+  });
+
+  await sweeper.sweep();
+  assert.equal(posted.length, 1);
+  assert.equal(JSON.parse(posted[0].detail).authorSession, schedSid, '审阅请求 authorSession 必须是控制台调度会话 ID');
+
+  const state = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(state.prs['#feat/benchmark-plan-docs'], undefined, '不得生成无 repo 的 #branch 条目');
+  assert.equal(state.prs['halfmoon82/loacl-token-mcp#feat/benchmark-plan-docs']?.session, schedSid);
+
+  // 并发/外部合并存在无 repo 重复条目时，自动归并消除重复
+  const merged = mergeExternalTables(
+    { prs: { '#feat/benchmark-plan-docs': { number: 15, repo: 'halfmoon82/loacl-token-mcp', session: workerSid, branch: 'feat/benchmark-plan-docs', round: 1 } }, reported: {} },
+    { prs: { 'halfmoon82/loacl-token-mcp#feat/benchmark-plan-docs': { number: 15, repo: 'halfmoon82/loacl-token-mcp', session: schedSid, branch: 'feat/benchmark-plan-docs', round: 1 } }, reported: {} },
+  );
+  assert.equal(merged.prs['#feat/benchmark-plan-docs'], undefined, 'mergeExternalTables 必须消除无 repo 重复条目');
+  assert.equal(merged.prs['halfmoon82/loacl-token-mcp#feat/benchmark-plan-docs']?.number, 15);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('版本自检：与当前发行版不一致时输出可见告警，CLI --json 与日志均报出（#1058）', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1058-ver-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const oldDir = path.join(root, 'releases', 'v1.9.8');
+  const newDir = path.join(root, 'releases', 'v2.2.0');
+  mkdirSync(oldDir, { recursive: true });
+  mkdirSync(newDir, { recursive: true });
+  writeFileSync(path.join(oldDir, 'package.json'), JSON.stringify({ name: 'multiagent-autoloop', version: '1.9.8' }));
+  writeFileSync(path.join(newDir, 'package.json'), JSON.stringify({ name: 'multiagent-autoloop', version: '2.2.0' }));
+
+  const mismatch = checkSweepVersion({ scriptDir: oldDir, root });
+  assert.equal(mismatch.mismatch, true);
+  assert.equal(mismatch.scriptVersion, '1.9.8');
+  assert.equal(mismatch.currentVersion, '2.2.0');
+  assert.match(mismatch.warning, /1\.9\.8.*2\.2\.0/);
+
+  const aligned = checkSweepVersion({ scriptDir: newDir, root });
+  assert.equal(aligned.mismatch, false);
+  assert.equal(aligned.warning, null);
+
+  // CLI 端到端验证：当当前发行版（AUTOLOOP_EXPECTED_VERSION 或 releases）高于当前脚本时，--json 与 stderr 日志均可见告警
+  const hub = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(req.url === '/api/scheduling-sessions' ? [] : { runs: [], cards: [] }));
+  });
+  await new Promise(resolve => hub.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => hub.close(resolve)));
+
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({
+    url: `http://127.0.0.1:${hub.address().port}`,
+    owner: 'owner-k',
+    source: { name: 'local', key: 'src-k' },
+  }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [] }));
+  // 在 releases 中放一个更高版本号触发自检不一致
+  const newerDir = path.join(root, 'releases', 'v9.9.9');
+  mkdirSync(newerDir, { recursive: true });
+  writeFileSync(path.join(newerDir, 'package.json'), JSON.stringify({ name: 'multiagent-autoloop', version: '9.9.9' }));
+
+  const cli = await execFileAsync(process.execPath, [
+    path.resolve('scripts/pr-review-sweep.mjs'),
+    '--console', `http://127.0.0.1:${hub.address().port}`,
+    '--json',
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, AGENT_AUTOLOOP_HOME: root },
+    timeout: 15000,
+  });
+  const json = JSON.parse(cli.stdout);
+  assert.equal(json.versionCheck?.mismatch, true);
+  assert.equal(json.versionCheck?.currentVersion, '9.9.9');
+  assert.match(json.versionCheck?.warning || '', /9\.9\.9/);
+  assert.match(cli.stderr, /版本不一致/);
+});
+
+test('CHANGES 结论回传作者会话与返工事件附带 findings 摘要（#778）', async () => {
+  const rig = makeSweeperRig();
+  await rig.sweeper.sweep();
+  rig.world.runs = [{
+    id: 5001,
+    rule: 'PR独立审阅',
+    state: 'done',
+    summary: 'VERDICT: CHANGES\n1. P1 src/auth.mjs:42 未校验空令牌\n2. P2 src/auth.mjs:88 缺少单测',
+    events: [{ type: 'chain.pr.review', subject: 'pr-42' }],
+  }];
+  await rig.sweeper.sweep();
+  assert.equal(rig.woken.length, 1);
+  assert.match(rig.woken[0].text, /P1 src\/auth\.mjs:42 未校验空令牌/);
+  const reworkEv = rig.posted.find(e => e.type === 'chain.pr.rework');
+  assert.ok(reworkEv);
+  assert.match(JSON.parse(reworkEv.detail).findingsSummary || '', /P1 src\/auth\.mjs:42/);
+  rmSync(rig.root, { recursive: true, force: true });
 });
