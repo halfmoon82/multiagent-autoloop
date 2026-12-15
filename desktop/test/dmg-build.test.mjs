@@ -466,6 +466,10 @@ test('体积上限守门（< 300MB）与 Apple Silicon 真机可挂载 DMG + 同
 
     const mainExec = path.join(appBundle, 'Contents/MacOS/NoMoTo');
     assert.ok(existsSync(mainExec), '主可执行文件必须重命名为 NoMoTo');
+    const plistJson = spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(appBundle, 'Contents/Info.plist')], { encoding: 'utf8' });
+    assert.equal(plistJson.status, 0, `读取 Info.plist 失败: ${plistJson.stderr}`);
+    const parsedPlist = JSON.parse(plistJson.stdout);
+    assert.equal(parsedPlist.NSUserNotificationAlertStyle, 'alert', '主程序 Info.plist 必须声明 NSUserNotificationAlertStyle=alert');
     const lipo = spawnSync('/usr/bin/lipo', ['-archs', mainExec], { encoding: 'utf8' });
     assert.equal(lipo.status, 0);
     assert.equal(lipo.stdout.trim(), 'arm64', '主可执行文件必须为纯正 Apple Silicon arm64');

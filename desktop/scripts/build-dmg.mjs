@@ -455,6 +455,13 @@ export function verifyBuiltDmg(
       attached = true;
       const appBundle = path.join(mnt, 'NoMoTo.app');
       if (!existsSync(appBundle)) throw new Error('挂载的 DMG 中缺失 NoMoTo.app');
+      const mainPlist = path.join(appBundle, 'Contents/Info.plist');
+      if (!existsSync(mainPlist)) throw new Error('挂载的 NoMoTo.app 缺失 Contents/Info.plist');
+      const plistJson = runTool('/usr/bin/plutil', ['-convert', 'json', '-o', '-', mainPlist], '核验 Info.plist 通知样式');
+      const parsedPlist = JSON.parse(plistJson.stdout || '{}');
+      if (parsedPlist.NSUserNotificationAlertStyle !== 'alert') {
+        throw new Error(`NoMoTo.app Info.plist NSUserNotificationAlertStyle 必须为 alert（实际：${parsedPlist.NSUserNotificationAlertStyle || 'missing'}）`);
+      }
       verifyArm64Binary(path.join(appBundle, 'Contents/MacOS/NoMoTo'));
       const packagedNotifyProbe = path.join(appBundle, 'Contents/MacOS/notify-permission');
       if (existsSync(packagedNotifyProbe)) {
@@ -635,6 +642,8 @@ export function buildDmg({
         LSMinimumSystemVersion: '13.0',
         LSApplicationCategoryType: 'public.app-category.developer-tools',
         NSCameraUsageDescription: '用于扫描 NoMoTo 控制台绑定二维码',
+        // 请求系统将首次安装的默认通知样式设为常驻（提醒）；已安装用户仍以系统设置为准。
+        NSUserNotificationAlertStyle: 'alert',
       },
       {
         LSArchitecturePriority: ['arm64'],
