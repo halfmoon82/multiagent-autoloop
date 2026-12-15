@@ -22,6 +22,7 @@ import {
   collectFinalReportData,
   startDagControllers,
 } from '../src/dag-runtime.mjs';
+import { attachOfficialCostToNodeRuns } from '../src/official-cost.mjs';
 import { nodeDoneEventsFromRoot, terminalReportEventFromRoot } from '../src/node-events.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { reviveNode } from '../src/dag-controller.mjs';
@@ -1212,4 +1213,29 @@ test('R6 · #862：终态报告部分轮次缺证据时分别写已上报、官�
   assert.match(reportMd, /已上报 \$0\.80/);
   assert.match(reportMd, /官价估算 \$0\.51（按配置模型）/);
   assert.match(reportMd, /1 轮未上报（实际更高）/);
+
+  // 5) 在表模型（如 gpt-6.2-sol）因长上下文缺会话明细无法计价时，报告仅记未上报，绝不误写「模型别名 gpt-6.2-sol 无官价」
+  const dir934 = path.join(runtimeRoot, 'worker', 'runs', '934-1');
+  mkdirSync(dir934, { recursive: true });
+  writeFileSync(path.join(dir934, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir934, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-934',
+    billingUsage: {
+      version: 1,
+      provider: 'openai',
+      sessionId: '99991111-2222-3333-4444-555566667777',
+      rows: [{ model: 'gpt-6.2-sol', usage: { input_tokens: 300_000, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 10_000 } }],
+    },
+  }));
+  const longCtxNodeRuns = attachOfficialCostToNodeRuns({
+    root: runtimeRoot,
+    homeDir: runtimeRoot,
+    nodeRuns: [
+      { runId: 'nr-long', nodeId: 'n1', role: 'dev', status: 'done', hub: { hubRun: 934 }, hubAttempts: 1, agent: 'codex' },
+    ],
+  });
+  const longCtxReport = collectFinalReportData({ rootRun: partialRoot, nodeRuns: longCtxNodeRuns });
+  assert.equal(longCtxReport.usage.missingCostRounds, 1);
+  assert.doesNotMatch(longCtxReport.usageText, /模型别名 gpt-6\.2-sol 无官价/);
 });

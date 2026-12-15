@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { readBillingSnapshot } from './billing-snapshot.mjs';
 import { calculateProviderCost, PRICE_DATE, OPENAI_PRICE_SOURCE, SHORT_CONTEXT_MAX_INPUT, tokenCount } from './provider-cost.mjs';
-import { ClaudeUsageCollector, nativeClaudeBillingUsage, nativeGoogleBillingUsage } from './provider-usage.mjs';
+import { ClaudeUsageCollector, extractProviderUsage, nativeClaudeBillingUsage, nativeGoogleBillingUsage } from './provider-usage.mjs';
 import { canonicalPlatformFromHint, extractRunUsageFromLogs } from './hub-acp-usage.mjs';
 import { codexSessionBases, resolveRunModel } from './run-model.mjs';
 
@@ -127,12 +127,52 @@ function priceHubUsageWithModel(provider, model, hubUsage) {
   return null;
 }
 
-function completedUsageEvents(file) {
+const ZERO_USAGE = {
+  openai: { input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 0 },
+  anthropic: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 },
+  google: { promptTokenCount: 0, cachedContentTokenCount: 0, candidatesTokenCount: 0, thoughtsTokenCount: 0, totalTokenCount: 0 },
+};
+
+function isModelInPriceTable(provider, model) {
+  if (typeof model !== 'string' || !model) return false;
+  const normalized = providerFromPlatform(provider);
+  if (normalized) return calculateProviderCost({ provider: normalized, model, usage: ZERO_USAGE[normalized] }) !== null;
+  return Object.entries(ZERO_USAGE).some(([p, usage]) => calculateProviderCost({ provider: p, model, usage }) !== null);
+}
+
+function completedUsageEvents(file, platform = null) {
   const events = [];
   let threadId = null;
   let claude = new ClaudeUsageCollector();
   let directModel = null;
-  let pendingStreamUsage = null;
+  const pendingKeyedUsage = new Map();
+  let pendingCumulativeUsage = null;
+  const clearPendingUsage = () => {
+    pendingKeyedUsage.clear();
+    pendingCumulativeUsage = null;
+  };
+  const takePendingUsage = () => {
+    let hubUsage = null;
+    if (pendingKeyedUsage.size) {
+      let input = 0; let output = 0; let hasCached = false; let cached = 0; let hasCacheWrite = false; let cacheWrite = 0;
+      for (const item of pendingKeyedUsage.values()) {
+        input += item.input;
+        output += item.output;
+        if (tokenCount(item.cached)) { hasCached = true; cached += item.cached; }
+        if (tokenCount(item.cacheWrite) && item.cacheWrite > 0) { hasCacheWrite = true; cacheWrite += item.cacheWrite; }
+      }
+      hubUsage = { input, output, ...(hasCached ? { cached } : {}), ...(hasCacheWrite ? { cacheWrite } : {}) };
+    } else if (pendingCumulativeUsage) {
+      hubUsage = {
+        input: pendingCumulativeUsage.input,
+        output: pendingCumulativeUsage.output,
+        ...(tokenCount(pendingCumulativeUsage.cached) ? { cached: pendingCumulativeUsage.cached } : {}),
+        ...(tokenCount(pendingCumulativeUsage.cacheWrite) && pendingCumulativeUsage.cacheWrite > 0 ? { cacheWrite: pendingCumulativeUsage.cacheWrite } : {}),
+      };
+    }
+    clearPendingUsage();
+    return hubUsage;
+  };
   let text;
   try { text = readFileSync(file, 'utf8'); } catch { return events; }
   for (const line of text.split(/\r?\n/)) {
@@ -141,26 +181,30 @@ function completedUsageEvents(file) {
     if (typeof event?.model === 'string' && event.model && !event.model.startsWith(' <') && !event.model.includes('<')) directModel = event.model;
     else if (typeof event?.message?.model === 'string' && event.message.model && !event.message.model.includes('<')) directModel = event.message.model;
     if (event?.type === 'thread.started' && typeof event.thread_id === 'string') threadId = event.thread_id;
-    else if (event?.type === 'turn.completed') events.push({ threadId, usage: event.usage });
-    else if (event?.type === 'turn.failed' || (event?.finished === true && event.error)) events.push({ providerResult: true, evidence: null });
-    else if (event?.type === 'assistant') claude.observe(event);
+    else if (event?.type === 'turn.completed') {
+      events.push({ threadId, usage: event.usage });
+      clearPendingUsage();
+    } else if (event?.type === 'turn.failed' || (event?.finished === true && event.error)) {
+      events.push({ providerResult: true, evidence: null });
+      clearPendingUsage();
+    } else if (event?.type === 'assistant') claude.observe(event);
     else if (event?.type === 'usage_update' || event?.sessionUpdate === 'usage_update') {
-      const u = event.usage;
-      if (u && typeof u === 'object' && 'input_tokens' in u && 'output_tokens' in u) {
-        const cached = u.cached_input_tokens ?? 0;
-        const cacheWrite = u.cache_write_input_tokens ?? 0;
-        if ([u.input_tokens, u.output_tokens, cached, cacheWrite].every(tokenCount)) {
-          pendingStreamUsage = { input: u.input_tokens, output: u.output_tokens, ...(cached > 0 ? { cached } : {}), ...(cacheWrite > 0 ? { cacheWrite } : {}) };
-        }
+      const extracted = extractProviderUsage({ platform, event });
+      if (extracted && tokenCount(extracted.input) && tokenCount(extracted.output)) {
+        const key = typeof event.id === 'string' && event.id ? event.id
+          : typeof event.messageId === 'string' && event.messageId ? event.messageId : null;
+        if (key) pendingKeyedUsage.set(key, extracted);
+        else pendingCumulativeUsage = extracted;
+        for (const m of extracted.models || []) if (m && !m.startsWith(' <') && !m.includes('<')) directModel = m;
       }
     } else if (event?.type === 'result') {
+      const pendingStreamUsage = takePendingUsage();
       let evidence = event.billingUsage || nativeClaudeBillingUsage(event, claude) || nativeGoogleBillingUsage(event);
       if (!evidence && pendingStreamUsage) {
         evidence = { version: 1, provider: 'acp', rows: [], hubUsage: pendingStreamUsage };
       }
       events.push({ evidence, identity: event.session || event.uuid || null, providerResult: true, directModel });
       claude = new ClaudeUsageCollector();
-      pendingStreamUsage = null;
     }
   }
   return events;
@@ -240,7 +284,7 @@ function priceSingleAttempt(attempt, { root, homeDir, resolveActualModel, config
   if (!Array.isArray(files) || !files.length) return { priced: null };
   const events = [];
   for (const name of files) {
-    const found = completedUsageEvents(path.join(dir, name));
+    const found = completedUsageEvents(path.join(dir, name), platform || platformHint);
     if (!found.length) return { priced: null };
     events.push(...found);
   }
@@ -274,7 +318,12 @@ function priceSingleAttempt(attempt, { root, homeDir, resolveActualModel, config
         const provider = providerFromPlatform(evidence.provider) || resolvedProvider;
         const priced = priceHubUsageWithModel(provider, candidateModel, evidence.hubUsage);
         if (!priced) {
-          return { priced: null, unpricedReason: 'alias-unpriced', unpricedModel: candidateModel };
+          return {
+            priced: null,
+            ...(!isModelInPriceTable(provider, candidateModel)
+              ? { unpricedReason: 'alias-unpriced', unpricedModel: candidateModel }
+              : {}),
+          };
         }
         if (!candidateActual && configuredModel) usedConfiguredFallback = true;
         amount += priced.amount;
@@ -284,11 +333,17 @@ function priceSingleAttempt(attempt, { root, homeDir, resolveActualModel, config
         continue;
       }
       for (const row of evidence.rows) {
+        const rowModel = typeof row?.model === 'string' && row.model.trim() ? row.model.trim() : null;
         const priced = calculateProviderCost({ provider: evidence.provider, model: row?.model, usage: row?.usage })
           || (evidence.provider === 'openai' && row?.usage?.input_tokens > SHORT_CONTEXT_MAX_INPUT
             ? priceAccumulatedTurn(homeDir, evidence.sessionId, row.usage, root) : null);
         if (!priced) {
-          return { priced: null, ...(typeof row?.model === 'string' && row.model ? { unpricedReason: 'alias-unpriced', unpricedModel: row.model } : {}) };
+          return {
+            priced: null,
+            ...(rowModel && !isModelInPriceTable(evidence.provider, rowModel)
+              ? { unpricedReason: 'alias-unpriced', unpricedModel: rowModel }
+              : {}),
+          };
         }
         if (evidence.provider === 'openai' && priced.model !== row.model) return { priced: null };
         amount += priced.amount;

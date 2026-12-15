@@ -393,11 +393,6 @@ function aggregateReportUsage(rootRun, nodeRuns = []) {
   const rootUsage = rootRun?.publish?.usage || rootRun?.usage;
   if (rootUsage) {
     add(rootUsage, null, { isRound: false });
-    // 兼容仅在 rootRun.publish.usage 预置汇总而 nodeRuns 无独立用量的单测夹具：已被覆盖的账面不误判为未上报。
-    if (cost !== null || officialCost !== null) {
-      const childHadAnyUsage = (Array.isArray(nodeRuns) ? nodeRuns : []).some(r => r?.usage || r?.publish?.usage);
-      if (!childHadAnyUsage) missingCostRounds = 0;
-    }
   }
 
   const totalTokens = tokens || (input + output);
