@@ -48,7 +48,9 @@ export function calculateProviderCost({ provider, model, usage, perRequest = fal
       + (tokens.cache_creation?.ephemeral_5m_input_tokens || 0) * rates[3] + (tokens.cache_creation?.ephemeral_1h_input_tokens || 0) * rates[4]) / 1_000_000;
     source = 'anthropic-standard-api'; sourceUrl = 'https://platform.claude.com/docs/en/about-claude/pricing';
   } else if (provider === 'google') {
-    const rates = Object.hasOwn(GEMINI, model) ? GEMINI[model] : null;
+    const baseModel = /^(gemini-4-neon)-(?:low|medium|high|xhigh)$/.exec(model)?.[1]
+      || /^(gemini-4-carbon)-(?:low|medium|high)$/.exec(model)?.[1] || model;
+    const rates = Object.hasOwn(GEMINI, baseModel) ? GEMINI[baseModel] : null;
     const { promptTokenCount: input, cachedContentTokenCount: cached, candidatesTokenCount: output, thoughtsTokenCount: thinking, totalTokenCount: total } = usage;
     if (!rates || ![input, cached, output, thinking, total].every(tokenCount) || cached > input || total !== input + output + thinking
       || (usage.toolUsePromptTokenCount != null && usage.toolUsePromptTokenCount !== 0)) return null;

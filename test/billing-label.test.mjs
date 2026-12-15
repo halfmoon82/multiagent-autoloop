@@ -26,7 +26,7 @@ import { createDeviceView, DEVICE_VIEW } from '../desktop/src/device-view.mjs';
 
 test('formatUnpricedReason maps known codes, empty and unknown inputs consistently', () => {
   assert.equal(formatUnpricedReason('model-missing'), '缺少模型证据');
-  assert.equal(formatUnpricedReason('alias-unpriced', 'gemini-4-neon-high'), '模型别名 gemini-4-neon-high 无官价');
+  assert.equal(formatUnpricedReason('alias-unpriced', 'gemini-4-neon-unknown'), '模型别名 gemini-4-neon-unknown 无官价');
   assert.equal(formatUnpricedReason('alias-unpriced', 'X'), '模型别名 X 无官价');
   assert.equal(formatUnpricedReason('alias-unpriced', ''), '模型别名无官价');
   assert.equal(formatUnpricedReason('alias-unpriced'), '模型别名无官价');
@@ -144,7 +144,7 @@ test('official-cost propagates unpricedReasons through runBilling, JSON serializ
   });
   makeAttempt('1-2', 'pay-as-you-go', {
     type: 'result', session: 's-1-2', finished: true,
-    billingUsage: { version: 1, provider: 'google', rows: [{ model: 'gemini-4-neon-high', usage: { promptTokenCount: 10_000, cachedContentTokenCount: 0, candidatesTokenCount: 1_000, thoughtsTokenCount: 0, totalTokenCount: 11_000 } }] },
+    billingUsage: { version: 1, provider: 'google', rows: [{ model: 'gemini-4-neon-unknown', usage: { promptTokenCount: 10_000, cachedContentTokenCount: 0, candidatesTokenCount: 1_000, thoughtsTokenCount: 0, totalTokenCount: 11_000 } }] },
   });
 
   // Run 2: model-missing
@@ -156,19 +156,19 @@ test('official-cost propagates unpricedReasons through runBilling, JSON serializ
   // Run 3: duplicate alias-unpriced (same alias as Run 1)
   makeAttempt('3-1', 'pay-as-you-go', {
     type: 'result', session: 's-3-1', finished: true,
-    billingUsage: { version: 1, provider: 'google', rows: [{ model: 'gemini-4-neon-high', usage: { promptTokenCount: 8_000, cachedContentTokenCount: 0, candidatesTokenCount: 800, thoughtsTokenCount: 0, totalTokenCount: 8_800 } }] },
+    billingUsage: { version: 1, provider: 'google', rows: [{ model: 'gemini-4-neon-unknown', usage: { promptTokenCount: 8_000, cachedContentTokenCount: 0, candidatesTokenCount: 800, thoughtsTokenCount: 0, totalTokenCount: 8_800 } }] },
   });
 
   const single = runBilling({ root, homeDir: emptyHome, runId: 1, attempts: 2 });
   assert.deepEqual(single.billing, { priced: 1, unavailable: 1 }, 'runBilling keeps enumerable billing keys backwards compatible');
   assert.equal(single.unpricedReason, 'alias-unpriced');
-  assert.equal(single.unpricedModel, 'gemini-4-neon-high');
+  assert.equal(single.unpricedModel, 'gemini-4-neon-unknown');
   assert.deepEqual(JSON.parse(JSON.stringify(single.billing)), {
     priced: 1,
     unavailable: 1,
-    unpricedReasons: ['模型别名 gemini-4-neon-high 无官价'],
+    unpricedReasons: ['模型别名 gemini-4-neon-unknown 无官价'],
   });
-  assert.match(billingLabel(single), /官价估算 \$0\.25.*1 轮无法估算（模型别名 gemini-4-neon-high 无官价），实际更高/);
+  assert.match(billingLabel(single), /官价估算 \$0\.25.*1 轮无法估算（模型别名 gemini-4-neon-unknown 无官价），实际更高/);
 
   const now = new Date().toISOString();
   const runs = [1, 2, 3].map(id => ({ id, rule: 'r', state: 'done', finishedAt: now, claimedAt: now, usage: null }));
@@ -178,12 +178,12 @@ test('official-cost propagates unpricedReasons through runBilling, JSON serializ
   const spending = JSON.parse(JSON.stringify(summarizeTodaySpending({ runs: projected }, projected)));
   const overview = buildOverview({ available: { state: true }, state: { spending } });
   const webOverview = formatCost(spending.today);
-  assert.equal(webOverview, '官价估算 $0.25 · 3 轮无法估算（模型别名 gemini-4-neon-high 无官价、缺少模型证据），实际更高');
+  assert.equal(webOverview, '官价估算 $0.25 · 3 轮无法估算（模型别名 gemini-4-neon-unknown 无官价、缺少模型证据），实际更高');
   assert.ok(overview.usage.includes(webOverview), overview.usage);
 
   // 项目今日
   const proj = JSON.parse(JSON.stringify(aggregateProjectUsage({ state: { runs: projected }, rules: [{ name: 'r', cwd: '/proj' }] })));
-  const expectedPhrase = '官价估算 $0.25 · 3 轮无法估算（模型别名 gemini-4-neon-high 无官价、缺少模型证据），实际更高';
+  const expectedPhrase = '官价估算 $0.25 · 3 轮无法估算（模型别名 gemini-4-neon-unknown 无官价、缺少模型证据），实际更高';
   assert.ok(webSections.projectUsageText('项目今日', proj.projects[0].today).includes(expectedPhrase));
   assert.ok(mobileDag.projectUsageText('项目今日', proj.projects[0].today).includes(expectedPhrase));
 
@@ -203,7 +203,7 @@ test('official-cost propagates unpricedReasons through runBilling, JSON serializ
   // 单轮展示（网页 vs App）
   const serializedRun1 = JSON.parse(JSON.stringify(projected[0]));
   assert.equal(webSections.billingText(serializedRun1), mobileBillingText(serializedRun1));
-  assert.match(webSections.billingText(serializedRun1), /1 轮无法估算（模型别名 gemini-4-neon-high 无官价），实际更高/);
+  assert.match(webSections.billingText(serializedRun1), /1 轮无法估算（模型别名 gemini-4-neon-unknown 无官价），实际更高/);
 });
 
 test('Web, App, Mac and dag-runtime final report share identical unpriced reason phrasing', async () => {

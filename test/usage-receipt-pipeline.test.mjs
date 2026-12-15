@@ -270,10 +270,10 @@ test('official-cost 与日志探针协同：补齐 Hub 缺失 Token 与实报费
   assert.ok(nativeGoogleBillingUsage(geminiNativeEvent));
   writeAttempt(root, 202, 1, { platform: 'antigravity', mode: 'pay-as-you-go', stdout: [geminiNativeEvent] });
 
-  // Run 203：Antigravity 未知显示别名 gemini-4-neon-high -> 补齐 Token，officialCost 必须保持 undefined（不猜测）
+  // Run 203：Antigravity 未知显示别名 -> 补齐 Token，officialCost 必须保持 undefined（不猜测）
   writeAttempt(root, 203, 1, {
     platform: 'antigravity', mode: 'pay-as-you-go',
-    stdout: [{ ...geminiNativeEvent, uuid: 'u-203', model: 'gemini-4-neon-high' }],
+    stdout: [{ ...geminiNativeEvent, uuid: 'u-203', model: 'gemini-4-neon-unknown' }],
   });
 
   // Run 204：WorkBuddy 套餐原生 stream-json -> 补齐 Token，credits 不当美元，officialCost 保持 undefined
