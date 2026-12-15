@@ -54,6 +54,49 @@ test('Mac 设备只读请求遇到一次瞬时网络错误会重试，写请求�
   assert.equal(calls, 1);
 });
 
+test('Mac 只读 JSON 响应体中断仅重试一次，写操作及 HTTP 错误不重试', async () => {
+  let calls = 0;
+  const interrupted = status => new Response(new ReadableStream({
+    start(controller) { controller.error(new TypeError('connection reset')); },
+  }), { status, headers: { 'content-type': 'application/json' } });
+  const view = createDeviceView({
+    consoleId: 'mac-test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: 'https://console.example' }), getDeviceToken: () => 'test-token' },
+    fetchImpl: async () => ++calls === 1 ? interrupted(200) : Response.json({ ok: true }),
+  });
+  const result = await view(new Request('nomoto://console/api/state'));
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { ok: true });
+  assert.equal(calls, 2);
+  calls = 0;
+  assert.equal((await view(new Request('nomoto://console/api/scheduling-sessions', { method: 'POST' }))).status, 502);
+  assert.equal(calls, 1);
+  calls = 0;
+  const errorView = createDeviceView({
+    consoleId: 'mac-test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: 'https://console.example' }), getDeviceToken: () => 'test-token' },
+    fetchImpl: async () => { calls++; return interrupted(503); },
+  });
+  assert.equal((await errorView(new Request('nomoto://console/api/state'))).status, 502);
+  assert.equal(calls, 1);
+  calls = 0;
+  const invalidView = createDeviceView({
+    consoleId: 'mac-test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: 'https://console.example' }), getDeviceToken: () => 'test-token' },
+    fetchImpl: async () => { calls++; return new Response('{', { headers: { 'content-type': 'application/json' } }); },
+  });
+  assert.equal((await invalidView(new Request('nomoto://console/api/state'))).status, 502);
+  assert.equal(calls, 1, '无效 JSON 不属于可重试传输错误');
+  calls = 0;
+  const repeatedView = createDeviceView({
+    consoleId: 'mac-test', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ origin: 'https://console.example' }), getDeviceToken: () => 'test-token' },
+    fetchImpl: async () => { calls++; return interrupted(200); },
+  });
+  assert.equal((await repeatedView(new Request('nomoto://console/api/state'))).status, 502);
+  assert.equal(calls, 2, '传输连续失败时最多请求两次');
+});
+
 test('Mac 下载代理透传断点请求与分段响应信息', async () => {
   let received;
   const view = createDeviceView({
