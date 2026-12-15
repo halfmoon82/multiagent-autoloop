@@ -15,6 +15,7 @@ import {
   SWEEP_STATE_FILE,
   checkSweepVersion,
   createPrReviewSweeper,
+  dedupeTrackedPrs,
   mergeExternalTables,
   readClaimReleaseAudit,
   recordRegisteredPr,
@@ -269,12 +270,15 @@ test('card.answered 续跑审阅 run（subject 为空）追溯到原 PR 并唤�
     at: clock.t - 60_000,
   });
 
-  // 场景 A：通过卡片 answer_event + about 原审阅事件 ID 追溯；场景 B：通过 worker context.json 追溯；场景 C：无法对应 PR 写明跳过原因。
+  // 场景 A：通过真实 /v1/state 卡片形状（数字 answer_event + title/text，无 about）追溯；
+  // 场景 B：通过 worker context.json（answers[].about）追溯；
+  // 场景 C：卡片已结案离开 /v1/state 时由 MERGED: #<n> 兜底；场景 D：无法对应 PR 写明跳过原因。
   const cards = [
     {
       id: 410,
-      answer_event: 'ev-card-ans-11067',
-      about: '确认设计后继续审阅 console:pr-review:halfmoon82_loacl-token-mcp:15:deadbeef1234',
+      answer_event: 33891,
+      title: 'loacl-token-mcp PR #15 基准指标确认',
+      text: '确认后继续推进审阅',
       state: 'decided',
     },
   ];
@@ -294,11 +298,18 @@ test('card.answered 续跑审阅 run（subject 为空）追溯到原 PR 并唤�
       events: [{ id: 'ev-card-ans-11061', type: 'card.answered', subject: '' }],
     },
     {
+      id: 11064,
+      rule: 'PR独立审阅·loacl-token-mcp·pr-tier-standard',
+      state: 'done',
+      summary: 'BLOCKED: 等待补充实测日志',
+      events: [{ id: 33891, type: 'card.answered', subject: '' }],
+    },
+    {
       id: 11067,
       rule: 'PR独立审阅·loacl-token-mcp·pr-tier-standard',
       state: 'done',
       summary: 'MERGED: #15\n验证全绿已合并',
-      events: [{ id: 'ev-card-ans-11067', type: 'card.answered', subject: '' }],
+      events: [{ id: 33899, type: 'card.answered', subject: '' }],
     },
     {
       id: 11099,
@@ -312,7 +323,8 @@ test('card.answered 续跑审阅 run（subject 为空）追溯到原 PR 并唤�
   // resolveRunPr 可独立复用（供 #1055 timer.due 等节点复用）
   assert.equal(resolveRunPr(runs[0], { root, runs, cards }).number, 15);
   assert.equal(resolveRunPr(runs[1], { root, runs, cards }).number, 15);
-  const orphan = resolveRunPr(runs[2], { root, runs, cards });
+  assert.equal(resolveRunPr(runs[2], { root, runs, cards }).number, 15);
+  const orphan = resolveRunPr(runs[3], { root, runs, cards });
   assert.equal(orphan.number, null);
   assert.ok(orphan.reason, '对应不到 PR 时应给出明确原因');
 
@@ -331,23 +343,26 @@ test('card.answered 续跑审阅 run（subject 为空）追溯到原 PR 并唤�
   });
 
   const r1 = await sweeper.sweep();
-  assert.deepEqual(r1.reported, [15, 15]);
-  assert.equal(woken.length, 2);
+  assert.deepEqual(r1.reported, [15, 15, 15]);
+  assert.equal(woken.length, 3);
   assert.equal(woken[0].id, '581335f5-1111-4111-8111-111111111111');
   assert.match(woken[0].text, /主人确认/);
   assert.equal(woken[1].id, '581335f5-1111-4111-8111-111111111111');
-  assert.match(woken[1].text, /已合并/);
+  assert.match(woken[1].text, /阻塞/);
+  assert.equal(woken[2].id, '581335f5-1111-4111-8111-111111111111');
+  assert.match(woken[2].text, /已合并/);
   assert.ok(logs.some(line => /11099/.test(line) && /跳过/.test(line)), '对应不到 PR 的 run 跳过并写明原因');
 
   const state = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
   assert.equal(state.reported['run-11061']?.pr, 15);
+  assert.equal(state.reported['run-11064']?.pr, 15);
   assert.equal(state.reported['run-11067']?.verdict, 'merged');
   assert.equal(state.prs['halfmoon82/loacl-token-mcp#feat/benchmark-plan-docs']?.done, true);
 
   // 下一轮巡检不重复唤醒
   const r2 = await sweeper.sweep();
   assert.deepEqual(r2.reported, []);
-  assert.equal(woken.length, 2);
+  assert.equal(woken.length, 3);
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -595,4 +610,37 @@ test('CHANGES 结论回传作者会话与返工事件附带 findings 摘要（#7
   assert.ok(reworkEv);
   assert.match(JSON.parse(reworkEv.detail).findingsSummary || '', /P1 src\/auth\.mjs:42/);
   rmSync(rig.root, { recursive: true, force: true });
+});
+
+test('dedupeTrackedPrs 批量去重复用单次会话/续接索引，保留控制台调度会话而非 worker 会话（#1058）', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1058-dedupe-'));
+  const schedSid = '581335f5-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const workerSid = 'af36a02c-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  mkdirSync(path.join(root, 'console-sessions'), { recursive: true });
+  writeFileSync(path.join(root, 'console-sessions', `${schedSid}.json`), JSON.stringify({
+    id: schedSid, kind: 'scheduling', project: '/p', endStatus: 'active', updatedAt: '2026-12-15T06:55:00Z',
+  }));
+  const contDir = path.join(root, 'console-worker-continuations');
+  mkdirSync(contDir, { recursive: true });
+  for (let i = 0; i < 60; i += 1) {
+    writeFileSync(path.join(contDir, `req-${i}.json`), JSON.stringify({
+      scheduling: true, parentSession: schedSid, session: { sessionId: `worker-noise-${i}` },
+    }));
+  }
+  writeFileSync(path.join(contDir, 'req-target.json'), JSON.stringify({
+    scheduling: true, parentSession: schedSid, session: { sessionId: workerSid },
+  }));
+
+  const prs = {};
+  for (let i = 1; i <= 15; i += 1) {
+    prs[`o/r#feat/b-${i}`] = { number: i, repo: 'o/r', branch: `feat/b-${i}`, session: workerSid, round: 1 };
+    prs[`#feat/b-${i}`] = { number: i, repo: null, branch: `feat/b-${i}`, session: schedSid, round: 2 };
+  }
+  dedupeTrackedPrs(prs, { root });
+  for (let i = 1; i <= 15; i += 1) {
+    assert.equal(prs[`#feat/b-${i}`], undefined);
+    assert.equal(prs[`o/r#feat/b-${i}`]?.session, schedSid);
+    assert.equal(prs[`o/r#feat/b-${i}`]?.round, 2);
+  }
+  rmSync(root, { recursive: true, force: true });
 });

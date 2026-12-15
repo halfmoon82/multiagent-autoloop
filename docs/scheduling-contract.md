@@ -436,7 +436,7 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 
 ## 19. PR 审阅链回传、作者归属与版本自检（2026-12-15，#1058 / #778）
 
-背景：#1058 实证确认卡续跑（`card.answered`，`subject` 为空）的审阅 run（如输出 `MERGED: #15`）无法通过 `prNumberFromSubject` 匹配 PR 被静默跳过；旧发行版（如 v1.9.8）巡检脚本缺少分档后缀与 worktree 路由回退导致 `APPROVE-PENDING-CONFIRM` 漏回传；审计扫描把调度轮 worker 会话误记成作者并产生无 repo 的 `#<branch>` 重复条目。
+背景：#1058 实证两类漏回传根因：① 确认卡续跑（`card.answered`，`subject` 为空）的审阅 run（如 run 11061/11067，其中 11067 输出 `MERGED: #15`）无法通过 `prNumberFromSubject` 匹配 PR 被静默跳过；② run 11055（`subject=pr-15`、`APPROVE-PENDING-CONFIRM`）在 v1.9.8 巡检中路由本身正常，但审计扫描把调度轮 worker 会话误记成作者并生成无 repo 重复条目 `#<branch>` 覆盖了正确会话，导致唤醒返回 404（巡检 run 11063/11071 输出：`已登记 PR #15（会话 af36a02c）`、`回传失败：调度会话不存在`），`reported` 未落盘。另巡检规则仍指向旧发行版（如 v1.9.8）存在版本漂移隐患，因此增加启动版本自检。
 
 - **run → PR 追溯（`src/pr-review-sweep.mjs` `resolveRunPr`）**：回传与自愈统一按以下顺序解析 run 所属 PR（供后续返工/定时复查节点复用）：① `run.events[]` 的 `subject`、事件 ID（`console:pr-review:` / `console:pr-rework:`）、`detail` 与 `summary`；② `card.answered` 关联卡片（按 `answer_event` / `cardId` 查卡片的 `events`、`run_id`、`about`、`title`、`text`）；③ 父 run / 续跑 session 链；④ `worker/runs/<runId>-<attempt>/context.json`（含 `events`、`answers`、`decided`、`open`、`timers`、`waiting`）；⑤ `MERGED: #<n>` 首行兜底。对应不到 PR 的审阅/返工规则 run 跳过并写明原因。
 - **结论回传与回落唤醒**：`MERGED`、`needs-owner`（`APPROVE-PENDING-CONFIRM` / `NEED-DESIGN-CONFIRM`）、`CHANGES`、`BLOCKED` 均叫醒登记时的作者会话；唤醒失败留痕并下轮重试（不写 `reported`，不静默跳过），成功后按 `run-<id>` 去重不重复唤醒。作者会话缺失、不存在或已关闭时，回落该项目活跃调度会话——优先 PR 所属 DAG 的 `publish.authorizationBasis.sessionId`，其次同项目最近更新的活跃调度会话。

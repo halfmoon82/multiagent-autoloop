@@ -204,8 +204,10 @@ function extractPrFromEvent(event) {
 function extractCardIdsFromEvent(event) {
   const ids = [];
   if (!event || typeof event !== 'object') return ids;
-  const m = /^card\.answered:(\d+)$/.exec(String(event.subject ?? '').trim());
-  if (m) ids.push(m[1]);
+  for (const field of [event.subject, event.id]) {
+    const m = /^card\.answered:(\d+)$/.exec(String(field ?? '').trim());
+    if (m) ids.push(m[1]);
+  }
   const detail = parseJsonSafe(event.detail);
   for (const cand of [detail?.cardId, detail?.card_id, detail?.card?.id]) {
     if (cand !== undefined && cand !== null && String(cand).trim()) ids.push(String(cand).trim());
@@ -589,14 +591,52 @@ function dagRunMatchesPr(dagRun, item, projectPaths) {
   return false;
 }
 
-function findWorkerContinuationParent(root, sessionId) {
+function readExactContinuationParent(root, sessionId) {
   if (!root || !sessionId) return null;
-  const dir = path.join(root, 'console-worker-continuations');
-  if (!existsSync(dir)) return null;
-  const exact = readJson(path.join(dir, `${sessionId}.json`), null);
+  const exact = readJson(path.join(root, 'console-worker-continuations', `${sessionId}.json`), null);
   if (exact?.scheduling === true && typeof exact.parentSession === 'string' && exact.parentSession.trim()) {
     return exact.parentSession.trim();
   }
+  return null;
+}
+
+function createSessionLookupCache(root) {
+  let disk = null;
+  let continuationIndex = null;
+  const getDisk = () => (disk ||= readDiskConsoleSessions(root));
+  const getContinuationParent = sessionId => {
+    if (!root || !sessionId) return null;
+    if (continuationIndex !== null) return continuationIndex.get(sessionId) || null;
+    const exact = readExactContinuationParent(root, sessionId);
+    if (exact) return exact;
+    continuationIndex = new Map();
+    const dir = path.join(root, 'console-worker-continuations');
+    if (existsSync(dir)) {
+      let names = [];
+      try { names = readdirSync(dir); } catch { names = []; }
+      for (const name of names) {
+        if (!name.endsWith('.json') || name.endsWith('.failure.json')) continue;
+        const saved = readJson(path.join(dir, name), null);
+        if (!saved || saved.scheduling !== true || typeof saved.parentSession !== 'string' || !saved.parentSession.trim()) continue;
+        const parent = saved.parentSession.trim();
+        const stem = name.slice(0, -5);
+        if (stem && !continuationIndex.has(stem)) continuationIndex.set(stem, parent);
+        if (saved.session?.sessionId && !continuationIndex.has(saved.session.sessionId)) continuationIndex.set(saved.session.sessionId, parent);
+        if (saved.workerSessionId && !continuationIndex.has(saved.workerSessionId)) continuationIndex.set(saved.workerSessionId, parent);
+      }
+    }
+    return continuationIndex.get(sessionId) || null;
+  };
+  return { getDisk, getContinuationParent };
+}
+
+function findWorkerContinuationParent(root, sessionId, cache = null) {
+  if (!root || !sessionId) return null;
+  if (cache) return cache.getContinuationParent(sessionId);
+  const exact = readExactContinuationParent(root, sessionId);
+  if (exact) return exact;
+  const dir = path.join(root, 'console-worker-continuations');
+  if (!existsSync(dir)) return null;
   let names = [];
   try { names = readdirSync(dir); } catch { return null; }
   for (const name of names) {
@@ -608,10 +648,10 @@ function findWorkerContinuationParent(root, sessionId) {
   return null;
 }
 
-function isLikelyWorkerSession(root, sessionId, liveSessions = null) {
+function isLikelyWorkerSession(root, sessionId, liveSessions = null, cache = null) {
   if (!sessionId) return false;
-  if (findWorkerContinuationParent(root, sessionId)) return true;
-  const disk = readDiskConsoleSessions(root);
+  if (readExactContinuationParent(root, sessionId)) return true;
+  const disk = cache ? cache.getDisk() : readDiskConsoleSessions(root);
   if (disk.byId.has(sessionId)) {
     const rec = disk.byId.get(sessionId);
     return Boolean(rec.workerSession);
@@ -619,10 +659,12 @@ function isLikelyWorkerSession(root, sessionId, liveSessions = null) {
   if (Array.isArray(liveSessions)) {
     const live = liveSessions.find(s => s?.id === sessionId);
     if (live?.workerSession || live?.workerParent) return true;
-    if (live && disk.count > 0 && !disk.byId.has(sessionId) && live.kind === 'normal' && live.taskTitleLocked) return true;
+    if (live && disk.count > 0 && live.kind === 'normal' && live.taskTitleLocked) return true;
     if (!live && disk.count > 0) return true;
+  } else if (disk.count > 0) {
+    return true;
   }
-  return disk.count > 0 && !disk.byId.has(sessionId);
+  return Boolean(findWorkerContinuationParent(root, sessionId, cache));
 }
 
 /**
@@ -630,7 +672,7 @@ function isLikelyWorkerSession(root, sessionId, liveSessions = null) {
  * 优先 PR 所属 DAG 的 authorizationBasis.sessionId（存活时）；否则回落项目活跃调度会话（按最近更新优先）。
  */
 export async function resolveFallbackSchedulingSession({
-  root = null, item = {}, sessions = null, dagRuns = null, rootOf = null, excludeSessionId = null,
+  root = null, item = {}, sessions = null, dagRuns = null, rootOf = null, excludeSessionId = null, cache = null,
 } = {}) {
   const projectPaths = [];
   if (item?.project) {
@@ -643,7 +685,7 @@ export async function resolveFallbackSchedulingSession({
     }
   }
   const hasLive = Array.isArray(sessions);
-  const disk = !hasLive ? readDiskConsoleSessions(root) : null;
+  const disk = !hasLive ? (cache ? cache.getDisk() : readDiskConsoleSessions(root)) : null;
   const pool = hasLive ? sessions : (disk?.list || []);
   const activeScheduling = pool.filter(s => {
     if (!s || !s.id || s.id === excludeSessionId) return false;
@@ -686,17 +728,17 @@ export async function resolveFallbackSchedulingSession({
  * 从调度轮（worker 会话）发起的登记或审计条目，自动解析为控制台调度会话 ID，不把临时 worker 会话记成作者。
  */
 export async function resolveAuthorSession({
-  root = null, session = null, project = null, sessions = null, dagRuns = null, repo = null, pr = null, branch = null, rootOf = null, entry = null,
+  root = null, session = null, project = null, sessions = null, dagRuns = null, repo = null, pr = null, branch = null, rootOf = null, entry = null, cache = null,
 } = {}) {
   const explicitParent = String(entry?.workerParent || entry?.parentSession || '').trim();
   if (explicitParent) return { session: explicitParent, resolvedFromWorker: true, source: 'audit-parent' };
   const raw = String(session || '').trim() || null;
   if (!raw) return { session: null, resolvedFromWorker: false, source: 'missing' };
 
-  const contParent = findWorkerContinuationParent(root, raw);
+  const contParent = findWorkerContinuationParent(root, raw, cache);
   if (contParent) return { session: contParent, resolvedFromWorker: true, source: 'worker-continuation' };
 
-  const disk = readDiskConsoleSessions(root);
+  const disk = cache ? cache.getDisk() : readDiskConsoleSessions(root);
   if (disk.byId.has(raw)) {
     const archived = disk.byId.get(raw);
     if (archived.workerSession && archived.workerParent) {
@@ -714,7 +756,7 @@ export async function resolveAuthorSession({
   const suspectWorker = Boolean(entry?.workerSession || entry?.workerScheduling || disk.count > 0 || Array.isArray(sessions));
   if (suspectWorker) {
     const fallback = await resolveFallbackSchedulingSession({
-      root, item: { project, repo, number: pr, branch }, sessions, dagRuns, rootOf, excludeSessionId: raw,
+      root, item: { project, repo, number: pr, branch }, sessions, dagRuns, rootOf, excludeSessionId: raw, cache,
     });
     if (fallback?.sessionId) {
       return { session: fallback.sessionId, resolvedFromWorker: true, source: fallback.source };
@@ -760,10 +802,11 @@ export function findTrackedPrByNumber(prs, repo, number) {
 }
 
 /** 清理跟踪表里与有 repo 键指向同一 PR 的无 repo 重复条目（#<branch>），保留更完整的状态与有效作者会话。 */
-export function dedupeTrackedPrs(prs, { root = null, sessions = null } = {}) {
+export function dedupeTrackedPrs(prs, { root = null, sessions = null, cache = null } = {}) {
   if (!prs || typeof prs !== 'object') return prs;
   const entries = Object.entries(prs);
   const qualified = entries.filter(([key]) => !key.startsWith('#') && key.includes('#'));
+  const lookupCache = root ? (cache || createSessionLookupCache(root)) : null;
   for (const [bareKey, bareItem] of entries) {
     if (!bareKey.startsWith('#') || !bareItem || typeof bareItem !== 'object') continue;
     const bareBranch = bareKey.slice(1);
@@ -779,8 +822,12 @@ export function dedupeTrackedPrs(prs, { root = null, sessions = null } = {}) {
     });
     if (!match) continue;
     const [qKey, qItem] = match;
-    const qSessionBad = !qItem.session || (root && isLikelyWorkerSession(root, qItem.session, sessions));
-    const bareSessionGood = Boolean(bareItem.session) && !(root && isLikelyWorkerSession(root, bareItem.session, sessions));
+    let resolvedSession = qItem.session || bareItem.session || null;
+    if (qItem.session !== bareItem.session) {
+      const qSessionBad = !qItem.session || (root && isLikelyWorkerSession(root, qItem.session, sessions, lookupCache));
+      const bareSessionGood = Boolean(bareItem.session) && !(root && isLikelyWorkerSession(root, bareItem.session, sessions, lookupCache));
+      if (qSessionBad && bareSessionGood) resolvedSession = bareItem.session;
+    }
     prs[qKey] = {
       ...bareItem,
       ...qItem,
@@ -790,7 +837,7 @@ export function dedupeTrackedPrs(prs, { root = null, sessions = null } = {}) {
       stuck: Boolean(qItem.stuck || bareItem.stuck),
       reviewHead: qItem.reviewHead || bareItem.reviewHead || null,
       priorReview: qItem.priorReview || bareItem.priorReview || undefined,
-      session: (qSessionBad && bareSessionGood) ? bareItem.session : (qItem.session || bareItem.session || null),
+      session: resolvedSession,
     };
     if (prs[qKey].priorReview === undefined) delete prs[qKey].priorReview;
     delete prs[bareKey];
@@ -925,8 +972,9 @@ export function createPrReviewSweeper({
         cachedDagRuns = readDagRunsFromDisk(root);
         return cachedDagRuns;
       };
+      const sessionCache = createSessionLookupCache(root);
       const hasBareTrackedKeys = Object.keys(state.prs).some(k => k.startsWith('#'));
-      if (hasBareTrackedKeys) dedupeTrackedPrs(state.prs, { root, sessions: await getLiveSessions() });
+      if (hasBareTrackedKeys) dedupeTrackedPrs(state.prs, { root, sessions: await getLiveSessions(), cache: sessionCache });
 
       const trackedRoutes = new Map();
       const routeForItem = async item => {
@@ -992,7 +1040,7 @@ export function createPrReviewSweeper({
         if (existingKey && state.prs[existingKey]?.number) continue;
         const author = await resolveAuthorSession({
           root, session: created.session, project: created.project, sessions: await getLiveSessions(), dagRuns: await getDagRuns(),
-          repo, pr: pr.number, branch: created.head, rootOf, entry: created,
+          repo, pr: pr.number, branch: created.head, rootOf, entry: created, cache: sessionCache,
         });
         const effectiveSession = author.session || created.session;
         const key = (created.repo || author.resolvedFromWorker) ? `${repo || ''}#${created.head}` : `${created.repo || ''}#${created.head}`;
