@@ -364,7 +364,7 @@ test('授权确认页呈现可选高风险动作收益/代价，DAG 详情显示
   }
 });
 
-test('历史 DAG 不在轮询中预拉详情、折叠区不预渲染行，展开与点开后按需补齐详情且缓存复用', async () => {
+test('30 个终态 + 1 个在途时单次刷新只发 1 个详情请求；点开归档才按需拉详情；在途详情失败保留上次数据（#1003）', async () => {
   const hroot = mkdtempSync(path.join(tmpdir(), 'dag-hist-ui-'));
   const hprofile = mkdtempSync(path.join(tmpdir(), 'dag-hist-profile-'));
   const hproject = path.join(hroot, 'demo-repo'); mkdirSync(path.join(hproject, '.git'), { recursive: true });
@@ -377,7 +377,7 @@ test('历史 DAG 不在轮询中预拉详情、折叠区不预渲染行，展开
   const { ALLOWED_ACTIONS, ROOT_NODE } = await import('../src/dag-run.mjs');
 
   const histIds = [];
-  for (let i = 1; i <= 3; i += 1) {
+  for (let i = 1; i <= 30; i += 1) {
     const run = hstore.createRun({
       project: hproject, planId: `hist-plan-${i}`, planDigest: String(i).padStart(64, 'a'),
       nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS], nodes: hnodes,
@@ -388,6 +388,14 @@ test('历史 DAG 不在轮询中预拉详情、折叠区不预渲染行，展开
   const activeRun = hstore.createRun({
     project: hproject, planId: 'active-plan', planDigest: 'f'.repeat(64),
     nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS], nodes: hnodes,
+  });
+  hstore.updateRun(activeRun.runId, {
+    publish: {
+      nodes: {
+        a: { state: 'gated', gateReason: 'verify-failed' },
+        b: { state: 'pending' },
+      },
+    },
   });
 
   const hdagService = createDagService({ root: hroot, store: hstore });
@@ -410,11 +418,35 @@ test('历史 DAG 不在轮询中预拉详情、折叠区不预渲染行，展开
     await page.goto(hurl);
     await page.locator('#dag-overview-list .dag-project').waitFor();
 
-    // 1) 总览实时渲染活跃 DAG，但不得对任何历史 DAG 预拉详情
+    // 1) 总览实时渲染活跃 DAG，但不得对任何历史 DAG 预拉详情；单次手动刷新只发 1 个在途详情请求
     assert.ok(detailRequests.includes(activeRun.runId), '活跃 DAG 必须拉取详情保持总览实时');
-    assert.deepEqual(detailRequests.filter(id => histIds.includes(id)), [], '历史 DAG 不得在轮询中预拉详情');
+    assert.deepEqual(detailRequests.filter(id => histIds.includes(id)), [], '30 个历史 DAG 不得在轮询中预拉详情');
+    const overviewText = await page.evaluate(() => document.getElementById('dag-overview-list')?.innerText || '');
+    assert.match(overviewText, /调度处理中：verify-failed/, '工程闸门在总览卡片显示「调度处理中：verify-failed」');
+    assert.doesNotMatch(overviewText, /等待人工决策/, '工程闸门不得误标「等待人工决策」');
 
-    // 2) 历史区默认折叠，且折叠态不预渲染历史行 DOM
+    detailRequests.length = 0;
+    const singleRefreshDetail = page.waitForResponse(res => new URL(res.url()).pathname === `/api/dag-runs/${activeRun.runId}`);
+    await page.locator('#refresh').click();
+    await singleRefreshDetail;
+    await page.waitForTimeout(200);
+    assert.deepEqual(detailRequests, [activeRun.runId], '列表含 30 个终态 + 1 个在途时，单次刷新必须只发 1 个在途详情请求');
+
+    // 2) 在途详情请求失败时保留上次成功数据，不得把在途卡清空
+    await page.route(`**/api/dag-runs/${activeRun.runId}`, route => route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: '模拟远程中继超时' }) }));
+    const failedActiveResp = page.waitForResponse(res => new URL(res.url()).pathname === `/api/dag-runs/${activeRun.runId}` && res.status() === 502);
+    await page.locator('#refresh').click();
+    await failedActiveResp;
+    await page.waitForTimeout(200);
+    const preservedOverview = await page.evaluate(() => ({
+      cards: document.querySelectorAll('#dag-overview-list .dag-project').length,
+      text: document.getElementById('dag-overview-list')?.innerText || '',
+    }));
+    assert.equal(preservedOverview.cards, 1, '在途详情请求失败时必须保留上次成功渲染的活跃 DAG 卡片');
+    assert.match(preservedOverview.text, /active-plan/, '在途详情失败时上次数据不得清空');
+    await page.unroute(`**/api/dag-runs/${activeRun.runId}`);
+
+    // 3) 历史区默认折叠，且折叠态不预渲染历史行 DOM
     const collapsedState = await page.evaluate(() => ({
       hidden: document.getElementById('dag-history-list')?.hidden === true,
       rows: document.querySelectorAll('#dag-history-list .history-row').length,
@@ -422,19 +454,21 @@ test('历史 DAG 不在轮询中预拉详情、折叠区不预渲染行，展开
     }));
     assert.equal(collapsedState.hidden, true, '历史区默认折叠');
     assert.equal(collapsedState.rows, 0, '折叠态不得预渲染历史行 DOM');
-    assert.match(collapsedState.toggleText, /已结束 3 个/);
+    assert.match(collapsedState.toggleText, /已结束 30 个/);
 
-    // 3) 进入 DAG 视图并展开历史区：按列表摘要渲染 3 行（含节点数），仍不拉历史详情
+    // 4) 进入 DAG 视图并展开历史区：按列表摘要渲染 30 行（含节点数），仍不拉历史详情
     await page.locator('#dag-overview-list [data-dag-open]').first().click();
     await page.locator('#dag-detail .dag-node').first().waitFor();
+    const activeDetailText = await page.evaluate(() => document.getElementById('dag-detail')?.innerText || '');
+    assert.match(activeDetailText, /调度处理中/, 'DAG 详情页工程闸门同样显示「调度处理中」');
     await page.locator('[data-dag-history-toggle]').click();
-    await page.waitForFunction(() => document.querySelectorAll('#dag-history-list .history-row').length === 3);
+    await page.waitForFunction(() => document.querySelectorAll('#dag-history-list .history-row').length === 30);
     const expandedText = await page.evaluate(() => document.getElementById('dag-history-list')?.innerText || '');
     assert.match(expandedText, /hist-plan-1/);
     assert.match(expandedText, /2 节点/);
     assert.deepEqual(detailRequests.filter(id => histIds.includes(id)), [], '仅展开历史列表不应拉取历史详情');
 
-    // 4) 点开一个历史运行：按需补齐该运行的完整详情（含节点与授权记录）
+    // 5) 点开一个历史运行：按需补齐该运行的完整详情（含节点与授权记录）
     const targetHist = histIds[0];
     await page.locator(`#dag-history-list [data-dag-open="${targetHist}"]`).click();
     await page.waitForFunction(plan => {
@@ -444,9 +478,9 @@ test('历史 DAG 不在轮询中预拉详情、折叠区不预渲染行，展开
     const firstHistCount = detailRequests.filter(id => id === targetHist).length;
     assert.equal(firstHistCount, 1, '点开历史运行应按需拉取 1 次详情');
     assert.ok((await page.evaluate(() => document.getElementById('dag-detail')?.innerText || '')).includes('执行授权记录'));
-    assert.deepEqual(detailRequests.filter(id => id === histIds[1] || id === histIds[2]), [], '未点开的历史运行仍零请求');
+    assert.deepEqual(detailRequests.filter(id => histIds.slice(1).includes(id)), [], '未点开的其余 29 个历史运行仍零请求');
 
-    // 5) 历史详情加载失败时安全回退并提供重试入口，重试后可补齐
+    // 6) 历史详情加载失败时安全回退并提供重试入口，重试后可补齐
     const failHist = histIds[1];
     await page.route(`**/api/dag-runs/${failHist}`, route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: '模拟历史详情失败' }) }));
     await page.locator(`#dag-history-list [data-dag-open="${failHist}"]`).click();

@@ -17,7 +17,10 @@ import { buildDagRing } from '../src/dag-model.mjs';
 import { mobileDagSummaries } from '../src/dag-service.mjs';
 import {
   buildDagRingView, selectRing, buildNodeDetailView, RING_TASK_PREFIX,
+  buildDagRunRingView, buildAggregatedDagRingView, ringPointerTitle,
 } from '../mobile/src/features/dag-ring/index.mjs';
+import { dagStatusLabel, gateStatusLabel } from '../mobile/src/core/contract.mjs';
+import { buildDagNodes } from '../public/dag-model.mjs';
 
 const planNodes = [
   { id: 'a', title: '账户', depends_on: [], contract: {
@@ -180,6 +183,59 @@ test('selectRing：切换选中环只改选中态，节点明细可点击查看�
   assert.match(detail.contract.find(row => row.label === '输入').value, /账户需求/);
   assert.ok(detail.evidence.some(row => row.value === 'https://example.com/pr/9'));
   assert.ok(detail.evidence.every(row => typeof row.value === 'string'), '全部证据为可安全渲染的纯字符串');
+});
+
+test('gated 工程闸门与人工决策文案双端一致：contract/progress 与网页 dag-model 同口径（#1003）', () => {
+  const gatedRun = {
+    ...run,
+    runId: 'dagrun-gate-parity',
+    nodes: [
+      { id: 'eng', title: '工程单测', depends_on: [], contract: { output: '单测修复' } },
+      { id: 'hum', title: '方案拍板', depends_on: [], contract: { output: '人工确认' } },
+    ],
+    publish: {
+      nodes: {
+        eng: { state: 'gated', gateReason: 'verify-failed' },
+        hum: { state: 'gated', gateReason: 'owner-decision' },
+      },
+    },
+  };
+  const webNodes = buildDagNodes({ run: gatedRun, nodeRuns: [] });
+  const appRing = buildDagRunRingView({ ...gatedRun, mobileSummary: mobileDagSummaries([gatedRun], [])[0] });
+  const webEng = webNodes.find(n => n.id === 'eng');
+  const webHum = webNodes.find(n => n.id === 'hum');
+  const appEng = appRing.nodes.find(n => n.id === 'eng');
+  const appHum = appRing.nodes.find(n => n.id === 'hum');
+
+  assert.equal(dagStatusLabel('gated', 'verify-failed'), '调度处理中');
+  assert.equal(gateStatusLabel('dispatch-mismatch'), '调度处理中');
+  assert.equal(dagStatusLabel('gated', 'owner-decision'), '等待人工决策');
+  assert.equal(webEng.status.label, '调度处理中');
+  assert.equal(appEng.status.label, '调度处理中');
+  assert.equal(webEng.summary, '调度处理中：verify-failed');
+  assert.equal(appEng.summary, '调度处理中：verify-failed');
+  assert.equal(ringPointerTitle(appEng), '调度处理中：工程单测');
+  assert.equal(webHum.status.label, '等待人工决策');
+  assert.equal(appHum.status.label, '等待人工决策');
+  assert.equal(webHum.summary, '等待人工决策：owner-decision');
+  assert.equal(appHum.summary, '等待人工决策：owner-decision');
+  assert.equal(ringPointerTitle(appHum), '等待人工决策：方案拍板');
+
+  // 聚合视图即使收到带 gateReason 的旧标签节点，也按同口径归一
+  const agg = buildAggregatedDagRingView({
+    runId: 'dagrun-agg-gate',
+    project: '/work/demo',
+    planId: 'p',
+    percent: 20,
+    nodes: [
+      { id: 'eng', title: '工程单测', wave: 1, state: 'gated', gateReason: 'verify-failed', status: { kind: 'blocked', label: '等待人工决策' } },
+      { id: 'hum', title: '方案拍板', wave: 1, state: 'gated', gateReason: 'owner-decision', status: { kind: 'blocked', label: '等待人工决策' } },
+    ],
+  });
+  assert.equal(agg.nodes.find(n => n.id === 'eng').status.label, '调度处理中');
+  assert.equal(ringPointerTitle(agg.nodes.find(n => n.id === 'eng')), '调度处理中：工程单测');
+  assert.equal(agg.nodes.find(n => n.id === 'hum').status.label, '等待人工决策');
+  assert.equal(ringPointerTitle(agg.nodes.find(n => n.id === 'hum')), '等待人工决策：方案拍板');
 });
 
 // ---------------------------------------------------------------------------

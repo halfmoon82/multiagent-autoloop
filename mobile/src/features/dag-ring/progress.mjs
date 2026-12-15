@@ -5,7 +5,7 @@
 // 点扇区切换节点详情、底部费用汇总条；已归档任务同样画环，折叠在「已归档的任务环」里。
 // 纯函数：不碰 DOM、不依赖 Node 内置模块；所有上游文本由调用方 textContent 渲染。缺失如实标注，不编造。
 import { billingLabel } from '../../core/billing.mjs';
-import { projectName } from '../../core/contract.mjs';
+import { projectName, dagStatusLabel, gateStatusLabel } from '../../core/contract.mjs';
 import {
   matchesProject, projectForCard, projectActivity, projectUsageText, chainNodeExecutors, chainUsage,
   chainUsageText, latestChainsByProject, archiveUsageText, formatDateTime, sumUsage, formatUsage,
@@ -80,6 +80,12 @@ export function buildSerialRingView(chain, { usageText = UNKNOWN_USAGE, executor
   };
 }
 
+function gatedNodeLabel(state, rawLabel, gateReason) {
+  if (state !== 'gated') return rawLabel || '未知状态';
+  if (gateReason && (!rawLabel || rawLabel === '等待人工决策')) return gateStatusLabel(gateReason);
+  return rawLabel || dagStatusLabel('gated', gateReason);
+}
+
 // ---------- 并行 DAG → 环视图（字段与网页 buildDagView 一致；数据来自服务端 mobileSummary.ring 投影） ----------
 export function buildDagRunRingView(run) {
   const summary = object(object(run).mobileSummary);
@@ -89,12 +95,15 @@ export function buildDagRunRingView(run) {
   const nodes = array(ring.nodes).map(node => {
     const source = object(node);
     const kind = text(source.statusKind) || 'unknown';
+    const state = text(source.state);
+    const gateReason = text(source.gateReason);
     const wave = Number.isFinite(source.wave) ? source.wave : 1;
     return {
       id: text(source.id), title: text(source.title) || text(source.id),
-      status: { label: text(source.statusLabel) || '未知状态', kind },
+      status: { label: gatedNodeLabel(state, text(source.statusLabel), gateReason), kind },
       // 原始节点状态（dev/review/gated/…）：gated 的 kind 与「阻塞」同为 blocked，等待态指针靠 state 区分（issue #452）。
-      state: text(source.state),
+      state,
+      ...(gateReason ? { gateReason } : {}),
       groupOrder: wave, wave,
       summary: text(source.summary) || '暂无任务摘要',
       agent: text(source.agent) || '未上报', model: text(source.model) || '未上报',
@@ -134,11 +143,14 @@ export function buildAggregatedDagRingView(view) {
   const nodes = source.nodes.map(item => {
     const raw = object(item);
     const kind = text(object(raw.status).kind) || 'unknown';
+    const state = text(raw.state);
+    const gateReason = text(raw.gateReason);
     const wave = Number.isFinite(raw.wave) ? raw.wave : 1;
     return {
       id: text(raw.id), title: text(raw.title) || text(raw.id),
-      status: { label: text(object(raw.status).label) || '未知状态', kind },
-      state: text(raw.state), // 同 buildDagRunRingView：gated 等待态指针判定用（issue #452）
+      status: { label: gatedNodeLabel(state, text(object(raw.status).label), gateReason), kind },
+      state, // 同 buildDagRunRingView：gated 等待态指针判定用（issue #452）
+      ...(gateReason ? { gateReason } : {}),
       groupOrder: wave, wave, summary: text(raw.summary) || '暂无任务摘要',
       agent: '未上报', model: '未上报', usageText: UNKNOWN_USAGE,
       part: '', percent: null, prUrl: text(raw.prUrl).startsWith('https://') ? text(raw.prUrl) : '',
@@ -191,8 +203,14 @@ export function ringPointerMode(sector) {
   return null;
 }
 export function ringPointerTitle(sector, mode = ringPointerMode(sector)) {
-  // 等待态措辞取节点状态标签：gated=等待人工决策、waiting=等待到期（#456），不互相冒用。
-  if (mode === 'waiting') return `${text(sector?.status?.label) || '等待'}：${text(sector?.title)}`;
+  // 等待态措辞取节点状态标签：gated 按 gateReason 区分调度处理中/等待人工决策、waiting=等待到期（#456/#1003），不互相冒用。
+  if (mode === 'waiting') {
+    const state = text(sector?.state);
+    const label = state === 'gated'
+      ? gatedNodeLabel(state, text(sector?.status?.label), text(sector?.gateReason))
+      : (text(sector?.status?.label) || '等待');
+    return `${label}：${text(sector?.title)}`;
+  }
   return `进行中：${text(sector?.title)}（${text(sector?.status?.label)}）`;
 }
 

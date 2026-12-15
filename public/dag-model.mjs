@@ -1,4 +1,5 @@
 import { billingLabel, addBilling } from '../mobile/src/core/billing.mjs';
+import { gateStatusLabel, isEngineeringGate } from '../mobile/src/core/contract.mjs';
 import { modelDisplay } from './format.mjs';
 // DAG 前端数据模型：纯函数，输入 GET /api/dag-runs/:id 的详情，输出节点/波次/分段环/用量。
 // 缺失的 Agent、模型、费用一律如实标注，不编造。
@@ -12,7 +13,12 @@ const STATE = {
   gated: { label: '等待人工决策', kind: 'blocked', icon: '!' },
   cancelled: { label: '已取消', kind: 'pending', icon: '×' },
 };
-export const nodeStatus = state => STATE[state] || { label: '未知状态', kind: 'unknown', icon: '?' };
+const GATED_ENGINEERING = { label: '调度处理中', kind: 'blocked', icon: '!' };
+export const nodeStatus = (state, gateReason = '') => (
+  state === 'gated' && isEngineeringGate(gateReason)
+    ? GATED_ENGINEERING
+    : (STATE[state] || { label: '未知状态', kind: 'unknown', icon: '?' })
+);
 const TERMINAL = new Set(['done', 'cancelled', 'abandoned', 'blocked_unknown']);
 const isNum = value => typeof value === 'number' && Number.isFinite(value);
 
@@ -112,15 +118,16 @@ export function buildDagNodes(detail) {
     const rootPrs = (run.prs || []).filter(pr => pr.nodeId === node.id);
     const livePr = rootPrs.filter(pr => pr.state === 'open' || pr.state === 'merged').at(-1);
     const prs = rootPrs.length ? (livePr ? [livePr] : []) : mine.flatMap(item => item.prs || []);
+    const status = nodeStatus(state, saved.gateReason);
     let summary = node.contract?.output ? `产出契约：${node.contract.output}` : '暂无任务摘要';
     if (state === 'waiting') summary = waitingSummary(saved.waiting);
     else if (saved.blockedReason) summary = `阻塞：${saved.blockedReason}`;
-    else if (saved.gateReason) summary = `等待人工决策：${gateText(saved.gateReason)}`;
+    else if (saved.gateReason) summary = `${gateStatusLabel(saved.gateReason)}：${gateText(saved.gateReason)}`;
     const warnings = saved.warnings || null;
     const warningText = warnings ? Object.entries(warnings).map(([kind, value]) => `${kind === 'outOfScope' ? '越界' : '设计证据'}：${Array.isArray(value) ? value.join(', ') : value}`).join('；') : '';
     if (warningText) summary = `${summary}｜警示：${warningText}`;
     return {
-      id: node.id, title: node.title || node.id, state, status: nodeStatus(state),
+      id: node.id, title: node.title || node.id, state, status,
       wave: review ? lastBusiness + 1 : depth.get(node.id) || 1, dependsOn: node.depends_on || [],
       slot: saved.slot ?? latest?.slot ?? null, branch: saved.branch || '', mergeCommit: saved.mergeCommit || '',
       contract: node.contract || {}, summary,
