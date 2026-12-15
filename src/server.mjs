@@ -946,6 +946,58 @@ function resolveProjectDesignBaseline(projectRoot, explicit = null) {
   return null;
 }
 
+function sanitizeDesignHandoffText(value, limit = 200) {
+  return redactOptText(String(value ?? ''), limit * 2)
+    .replace(/(?:\/Users\/|\/home\/)[^\s"'`,;）)】]+/g, '[已脱敏路径]')
+    .replace(/\b[A-Za-z]:[\\/]Users[\\/][^\s"'`,;）)】]+/gi, '[已脱敏路径]')
+    .replace(/~\/[^\s"'`,;）)】]+/g, '[已脱敏路径]')
+    .trim()
+    .slice(0, limit);
+}
+
+function sanitizeDesignHandoffFile(file) {
+  const clean = String(file ?? '').replaceAll('\\', '/').replace(/^\.\//, '').trim();
+  if (!clean || clean.startsWith('/') || clean.startsWith('~') || /^[A-Za-z]:\//.test(clean) || clean.split('/').includes('..')) return null;
+  if (/(?:^|\/)(?:Users|home)\//i.test(clean)) return null;
+  return redactOptText(clean, 240);
+}
+
+function buildSourceAuditDesignHandoff(chain, uiNodes) {
+  const auditChainId = sanitizeDesignHandoffText(chain?.id || '', 120);
+  const items = [];
+  const fileSet = new Set();
+  for (const node of uiNodes) {
+    const rawFiles = Array.isArray(node?.contract?.files) ? node.contract.files : (Array.isArray(node?.files) ? node.files : []);
+    const files = [];
+    for (const f of rawFiles) {
+      const safe = sanitizeDesignHandoffFile(f);
+      if (safe && !files.includes(safe)) {
+        files.push(safe);
+        fileSet.add(safe);
+      }
+    }
+    const title = sanitizeDesignHandoffText(node?.title || node?.id || '界面优化项', 160);
+    if (title || files.length) items.push({ title: title || '界面优化项', files });
+  }
+  const files = [...fileSet];
+  const titles = items.map(item => item.title);
+  const lines = items.map(item => `- ${item.title}${item.files.length ? `（${item.files.join('、')}）` : ''}`);
+  const prompt = [
+    `请为源码优化体检 ${auditChainId || '本次体检'} 中涉及界面的优化项出设计基线并请我确认：`,
+    ...(lines.length ? lines : [`- 界面优化项（${files.join('、') || '界面文件'}）`]),
+    '确认后回到体检卡片再次批准，不用重做体检。',
+  ].join('\n');
+  return {
+    project: String(chain?.project || ''),
+    projectLabel: sanitizeDesignHandoffText(path.basename(String(chain?.project || '')) || '', 120),
+    auditChainId,
+    items,
+    titles,
+    files,
+    prompt,
+  };
+}
+
 function isChainOwnedPlanFile(planFile, chainId) {
   if (!existsSync(planFile)) return false;
   try {
@@ -989,11 +1041,12 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
 
     const uiNodes = (Array.isArray(plan?.nodes) ? plan.nodes : []).filter(n => !n?.integration_review && n?.id !== 'integration-review' && isSourceAuditUiNode(n));
     if (uiNodes.length > 0 && !plan?.design) {
-      const uiFiles = [...new Set(uiNodes.flatMap(n => n?.contract?.files || []))];
+      const designHandoff = buildSourceAuditDesignHandoff(chain, uiNodes);
+      const uiFiles = designHandoff.files;
       throw new DagServiceError(
         `本次源码优化涉及前端界面（UI）文件（${uiFiles.join('、')}），但目标项目缺少已提交并批准的设计基线（design-manifest.json 与 design-approval.json），已按 UI 设计门禁拒绝自动建 DAG；请先在设计会话确认设计基线后再批准，或选择暂不改动。`,
         400,
-        { code: 'DESIGN_BASELINE_MISSING' },
+        { code: 'DESIGN_BASELINE_MISSING', details: { designHandoff } },
       );
     }
 
@@ -2196,7 +2249,7 @@ export function createConsoleServer(config, schedulingSessions) {
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
       const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
-      return jsonResponse(res, status, { error: error.message, ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
+      return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
     } finally {
       if (isWrite) pollProjectionCache.invalidate();
     }
