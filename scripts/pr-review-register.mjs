@@ -7,14 +7,25 @@
 // 审阅链要求事件带作者会话（结论回传与返工都按它找会话），缺 --session 不投递，免得投出必被 BLOCKED 的事件。
 // 退出码：0 已投递（含中台按 PR+head 去重的重复投递）；1 参数错误/查不到配置；2 未投递（PR 不可登记）。
 import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { loadConsoleConfig } from '../src/config.mjs';
 import { hubRequest } from '../src/hub.mjs';
 import { canonicalizeRepo } from '../src/pr-review-chain.mjs';
-import { registerPrForReview, recordRegisteredPr } from '../src/pr-review-sweep.mjs';
+import { gitMainCheckout, registerPrForReview, recordRegisteredPr, resolveAuthorSession } from '../src/pr-review-sweep.mjs';
 
 const execFileAsync = promisify(execFile);
+const GH_FALLBACK = existsSync('/opt/homebrew/bin/gh') ? '/opt/homebrew/bin/gh' : (existsSync('/usr/local/bin/gh') ? '/usr/local/bin/gh' : null);
+async function execGh(ghArgs, opts) {
+  const primary = process.env.AUTOLOOP_GH || 'gh';
+  try { return await execFileAsync(primary, ghArgs, opts); }
+  catch (error) {
+    if (error?.code === 'ENOENT' && !process.env.AUTOLOOP_GH && GH_FALLBACK) {
+      return execFileAsync(GH_FALLBACK, ghArgs, opts);
+    }
+    throw error;
+  }
+}
 
 function args(argv = process.argv.slice(2)) {
   const out = {};
@@ -46,14 +57,28 @@ catch (error) { console.error(`没跑成：${error.message}`); process.exit(1); 
 // 在会话项目目录里查 PR（仓库由 --repo 决定；线上未执行更名前由 registerPrForReview 自动按等价别名回退）。
 const lookupPr = async ({ repo: name, pr: number }) => {
   const ghArgs = ['pr', 'view', String(number), '--repo', name, '--json', 'number,state,title,isDraft,headRefName,headRefOid'];
-  const { stdout } = await execFileAsync('gh', ghArgs, { timeout: 30000, maxBuffer: 1024 * 1024 });
+  const { stdout } = await execGh(ghArgs, { timeout: 30000, maxBuffer: 1024 * 1024 });
   const data = JSON.parse(stdout || 'null');
   if (!data) return null;
   return { number: data.number, state: data.state, title: data.title, isDraft: data.isDraft, headRefName: data.headRefName, headSha: data.headRefOid, repo: name };
 };
 
+// 从调度轮登记的 PR：若传入的是调度轮 worker 会话 ID，自动解析为控制台调度会话 ID，避免结论回传找不到会话。
+const resolvedAuthor = await resolveAuthorSession({
+  root: config.root,
+  session,
+  project: process.cwd(),
+  repo,
+  pr,
+  rootOf: gitMainCheckout,
+});
+const effectiveSession = resolvedAuthor.session || session;
+if (resolvedAuthor.resolvedFromWorker) {
+  console.error(`[pr-review-register] 检测到调度轮 worker 会话 ${session}，已改为控制台调度会话 ${effectiveSession}`);
+}
+
 const result = await registerPrForReview({
-  repo, pr, round, session,
+  repo, pr, round, session: effectiveSession,
   project: process.cwd(), // 按当前目录（PR 所在项目）找该项目的审阅规则
   rules: JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules || [],
   lookupPr,
@@ -62,7 +87,7 @@ const result = await registerPrForReview({
 if (!result.registered) { console.error(`未投递：${result.reason}`); process.exit(2); }
 // 写巡检跟踪表：不写的话 CHANGES 结论不会被串返工（巡检只认自己登记的 PR）。
 const registeredRepo = result.repo || repo;
-try { recordRegisteredPr(config.root, { repo: registeredRepo, pr: result.number, branch: result.branch, session, project: process.cwd(), round }); }
+try { recordRegisteredPr(config.root, { repo: registeredRepo, pr: result.number, branch: result.branch, session: effectiveSession, project: process.cwd(), round }); }
 catch (error) { console.error(`跟踪表写入失败（审阅仍会跑，CHANGES 返工需人工串）：${error.message}`); }
 console.log(`已登记审阅：${registeredRepo} PR #${result.number}（事件 ${result.event}${result.duplicate ? '，中台已有同一条，按重复处理' : ''}）。审阅与合并由 Hub 链承接，别自己派 reviewer、别轮询。`);
 process.exit(0);

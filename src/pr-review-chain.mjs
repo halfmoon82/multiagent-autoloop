@@ -175,16 +175,30 @@ export function parseReviewVerdict(summary) {
 }
 
 /**
+ * 从审阅/返工轮输出的正文（去掉第一行结论）提取 findings / 原因摘要，用于 #778 回传兜底与返工事件附带。
+ */
+export function extractFindingsSummary(summary, maxChars = 1200) {
+  const lines = String(summary ?? '').trim().split(/\r?\n/);
+  if (lines.length <= 1) return '';
+  const body = lines.slice(1).join('\n').trim();
+  if (!body) return '';
+  return clip(body, maxChars);
+}
+
+/**
  * 审阅结论回传给作者会话的唤醒文案。无模型生成；只陈述机器证据和下一步，不替会话做决定。
  * 返回 null 表示这个结论不需要叫醒作者（例如他人占位、无法识别）。
  */
-export function buildReviewReport({ verdict, pr, round = 1 } = {}) {
+export function buildReviewReport({ verdict, pr, round = 1, findingsSummary = '' } = {}) {
   const v = verdict?.kind;
   const head = `【PR 审阅结论】PR #${pr}（第 ${round} 轮）：${clip(verdict?.line ?? '', 120)}`;
+  const extra = typeof findingsSummary === 'string' && findingsSummary.trim()
+    ? `\n审阅轮输出摘要：\n${clip(findingsSummary.trim(), 1200)}`
+    : '';
   if (v === 'merged') return `${head}\n独立审阅已无 P0–P2 并已合并。请收尾：回收本 PR 的 worktree 与本地分支，核对台账是否需要补条目；不要重复合并。`;
-  if (v === 'changes') return `${head}\n独立审阅发现 P0–P2，已投返工请求（findings 在 PR 评论与返工事件里）。你不需要自己再派审阅者或等通知；返工修完后会自动请求复审。第 ${MAX_REVIEW_ROUNDS} 轮仍未清零时，请把分歧点汇报给主人。`;
-  if (v === 'needs-owner') return `${head}\n审阅停在需要主人确认的事项（设计假设或设计稿），不会自动合并。请把待确认项写清楚交给主人。`;
-  if (v === 'blocked') return `${head}\n审阅或返工被阻塞，需要你看一下原因再决定是否重新请求审阅。`;
+  if (v === 'changes') return `${head}\n独立审阅发现 P0–P2，已投返工请求（findings 在 PR 评论与返工事件里）。你不需要自己再派审阅者或等通知；返工修完后会自动请求复审。第 ${MAX_REVIEW_ROUNDS} 轮仍未清零时，请把分歧点汇报给主人。${extra}`;
+  if (v === 'needs-owner') return `${head}\n审阅停在需要主人确认的事项（设计假设或设计稿），不会自动合并。请把待确认项写清楚交给主人。${extra}`;
+  if (v === 'blocked') return `${head}\n审阅或返工被阻塞，需要你看一下原因再决定是否重新请求审阅。${extra}`;
   return null;
 }
 
@@ -255,6 +269,29 @@ export function resolvePrRoute(rules, project) {
 export function prNumberFromSubject(subject) {
   const m = /(?:^|-)pr-(\d+)$/.exec(String(subject ?? ''));
   return m ? Number(m[1]) : null;
+}
+
+/** 审阅/返工事件 ID（console:pr-review:<repo>:<n>:… / console:pr-rework:<repo>:<n>:…）→ PR 号。 */
+export function prNumberFromEventId(id) {
+  const m = /console:pr-(?:review|rework):[^:\s]+:(\d+)(?::|$)/.exec(String(id ?? ''));
+  return m && Number(m[1]) > 0 ? Number(m[1]) : null;
+}
+
+/** 从卡片 about/文本、timer about、事件 detail 等自由文本里提取明确的 PR 号（避免误把 REWORK-DONE 计数当 PR 号）。 */
+export function prNumberFromText(text) {
+  const raw = String(text ?? '');
+  if (!raw) return null;
+  const fromEventId = prNumberFromEventId(raw);
+  if (fromEventId) return fromEventId;
+  const fromUrl = /github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)\b/i.exec(raw);
+  if (fromUrl && Number(fromUrl[1]) > 0) return Number(fromUrl[1]);
+  const fromHash = /(?:^|[\s（(\[：:,，/])(?:[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\s+)?PR\s*#(\d+)\b/i.exec(raw);
+  if (fromHash && Number(fromHash[1]) > 0) return Number(fromHash[1]);
+  const fromSlug = /(?:^|[\s（(\[：:,，\-])pr-(\d+)(?=$|[\s）)\]:：,，.。])/i.exec(raw);
+  if (fromSlug && Number(fromSlug[1]) > 0) return Number(fromSlug[1]);
+  const merged = parseReviewVerdict(raw);
+  if (merged.kind === 'merged' && merged.pr > 0) return merged.pr;
+  return null;
 }
 
 const CLAIM_SCRIPT = fileURLToPath(new URL('../scripts/review-claim.mjs', import.meta.url));
