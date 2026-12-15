@@ -307,7 +307,7 @@ export async function gitMainCheckout(project) {
  * - wake(sessionId, text)：唤醒作者会话。
  */
 export function createPrReviewSweeper({
-  root, readAudit, lookupPr, resolveBranch = async () => null, readRules, repoOf = gitRepoOf, postEvent, readRuns, wake, now = () => Date.now(), log = console.log,
+  root, readAudit, lookupPr, resolveBranch = async () => null, readRules, repoOf = gitRepoOf, rootOf = gitMainCheckout, postEvent, readRuns, wake, now = () => Date.now(), log = console.log,
   // 僵死审阅轮次自愈（#790）与终态真实持有者即时释放（#938）：取消卡住的 run、查询并按真实 holder 释放占位。
   cancelRun = null, releaseClaim = null, inspectClaim = null, findRun = null,
 } = {}) {
@@ -322,6 +322,14 @@ export function createPrReviewSweeper({
     const at = now();
     try {
       const rules = (await readRules()) || [];
+      const trackedRoutes = new Map();
+      const routeForItem = async item => {
+        if (trackedRoutes.has(item)) return trackedRoutes.get(item);
+        let route = resolvePrRoute(rules, item.project);
+        if (!route && item.repo) route = (await prRouteFor({ repo: item.repo, project: item.project, rules, repoOf, rootOf })).route || null;
+        trackedRoutes.set(item, route);
+        return route;
+      };
       // 1. 登记：作者会话开了 PR → 请求审阅。
       for (const created of findCreatedPrs(await readAudit(), { now: at })) {
         if (!created.head) {
@@ -346,7 +354,7 @@ export function createPrReviewSweeper({
         if (existingKey && state.prs[existingKey]?.number) continue;
         const key = `${created.repo || ''}#${created.head}`;
         // 按 PR 所在项目路由：项目远端必须就是 PR 仓库，且项目已有审阅规则
-        const routed = await prRouteFor({ repo, project: created.project, rules, repoOf });
+        const routed = await prRouteFor({ repo, project: created.project, rules, repoOf, rootOf });
         if (!routed.ok) {
           if (!state.unrouted[key]) { state.unrouted[key] = at; log(`[pr-review-chain] 未登记 ${repo || '?'} PR #${pr.number}：${routed.reason}`); }
           continue;
@@ -365,7 +373,7 @@ export function createPrReviewSweeper({
       const tracked = new Map();
       for (const item of Object.values(state.prs)) {
         if (!item?.number) continue;
-        const route = resolvePrRoute(rules, item.project);
+        const route = await routeForItem(item);
         if (!route) continue;
         for (const name of [route.reviewRule, route.reworkRule].filter(Boolean)) tracked.set(`${name}#${item.number}`, { item, route, review: name === route.reviewRule });
       }
@@ -497,7 +505,7 @@ export function createPrReviewSweeper({
       //    合并/关闭的 PR 标 done 停止跟踪；真实 holder 已进入终态的残留占位不受自愈宽限期限制、立即释放。
       for (const item of Object.values(state.prs)) {
         if (!item?.number || item.done) continue;
-        const route = resolvePrRoute(rules, item.project);
+        const route = await routeForItem(item);
         const withinHealGrace = Boolean(item.lastHealAt && at - item.lastHealAt < HEAL_GRACE_MS);
         const inflight = route
           ? runs.filter(run => (run.rule === route.reviewRule || run.rule === route.reworkRule)
