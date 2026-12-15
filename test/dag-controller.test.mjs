@@ -681,7 +681,7 @@ test('开发重试到第 3 次尝试时只是排队等 worker，不得按“排�
 });
 
 // ---- 2026-11-19 device-binding 卡住回归 ----
-test('变基重审后审阅被取消：开发原槽位重试不得继承审阅基准（否则永远没有提交可发）', async () => {
+test('变基重审后审阅被取消走审阅重试；审阅打回时开发原槽位重试不得继承审阅基准（否则永远没有提交可发）', async () => {
   const s = setup([mkNode('a')]);
   await s.ctl.tick(); s.claimAll();
   s.receipt('a', 'dev', 'done'); await s.ctl.tick(); // 发布 → 派发审阅
@@ -699,17 +699,25 @@ test('变基重审后审阅被取消：开发原槽位重试不得继承审阅�
   await s.ctl.tick();
   n = s.store.getRun(s.root.runId).publish.nodes.a;
   assert.equal(n.prepareBase, rebasedHead);
-  // 重审排队满次被取消，控制器退回开发重试
+  // #911：重审被取消后保留 role=review 重试审阅，不再误退回开发
   const review2 = s.runOf('a', 'review');
   s.hub.set(review2.hub.hubRunId, { status: 'cancelled' });
   s.store.cancel(review2.runId, { reason: 'attempts-exhausted' });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'review');
+  assert.equal(s.runOf('a', 'review').attempt, 3);
+  assert.equal(s.runOf('a', 'dev').attempt, 1);
+  // 重审打回 rework 才退回开发重试：仍不得继承等于节点提交的审阅基准
+  const releasesBefore = s.wip.calls.filter(c => c[0] === 'release').length;
+  s.claimAll();
+  s.receipt('a', 'review', 'rework');
   await s.ctl.tick();
   n = s.store.getRun(s.root.runId).publish.nodes.a;
   assert.notEqual(n.prepareBase, n.commit, '开发重试不得拿“等于节点提交”的审阅基准当基底');
   // 夹具控制器未注入 baseRef，默认基底是 origin/main（线上运行时为 refs/heads/<baseBranch>）。
   assert.equal(n.prepareBase, 'origin/main', '必须释放审阅槽位并在冻结基底重新 prepare');
   assert.equal(s.runOf('a', 'dev').attempt, 2);
-  assert.ok(s.wip.calls.some(c => c[0] === 'release'), '换基底前按纪律释放槽位（WIP 保全）');
+  assert.ok(s.wip.calls.filter(c => c[0] === 'release').length > releasesBefore, '换基底前按纪律释放槽位（WIP 保全）');
   assert.ok(s.hub.last('a'), '开发重试必须真正派发出去');
 });
 
@@ -1076,4 +1084,96 @@ test('控制器调用 buildLedgerInjection 合并 node.contract.files 与顶层 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ── #911：审阅 no-valid-advance 重试走 review 路径 + 旧无 role 待办在 dev 满次时 gate 一次不空转 ──
+test('#911 审阅 no-valid-advance 重试走 review 路径（即使 dev 已满 3 次也不退回 dev 或空转）', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick();
+  // dev 先失败 2 次，第 3 次成功进入审阅（dev.attempt === 3）
+  for (let i = 0; i < 2; i++) { s.claimAll(); s.receipt('a', 'dev', 'failed'); await s.ctl.tick(); }
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.runOf('a', 'dev').attempt, 3);
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'review');
+
+  const devDispatchesBefore = s.hub.dispatched.filter(d => d.run.role === 'dev').length;
+  const commitPrBefore = s.publisher.calls.filter(c => c[0] === 'commitPr').length;
+
+  // 审阅 attempt 1 终态但无合法回执（no-valid-advance）
+  const rv1 = s.runOf('a', 'review');
+  s.hub.set(rv1.hub.hubRunId, { status: 'done', receipts: [] });
+  await s.ctl.tick();
+
+  const nodeAfter1 = s.ctl.snapshot().nodes.a;
+  assert.equal(nodeAfter1.state, 'review', '审阅失败重试必须停留在 review 路径');
+  assert.equal(nodeAfter1.lastError, null, '不得每 tick 抛 CHANGE_APPROACH_REQUIRED');
+  assert.equal(s.runOf('a', 'review').attempt, 2);
+  assert.equal(s.runOf('a', 'review').attemptReason, 'no-valid-advance');
+  assert.equal(s.hub.dispatched.filter(d => d.run.role === 'dev').length, devDispatchesBefore, '不得重跑开发');
+  assert.equal(s.publisher.calls.filter(c => c[0] === 'commitPr').length, commitPrBefore, '不得重复发布 PR');
+
+  // 审阅连续 3 次 no-valid-advance 后换打法（gen 2，角色隔离在 review），再 3 次后 gate 且 gatedRole=review
+  for (const expected of [
+    { gen: 1, att: 3, reason: 'no-valid-advance' },
+    { gen: 2, att: 1, reason: 'change-approach' },
+    { gen: 2, att: 2, reason: 'no-valid-advance' },
+    { gen: 2, att: 3, reason: 'no-valid-advance' },
+  ]) {
+    const cur = s.runOf('a', 'review');
+    s.hub.set(cur.hub.hubRunId, { status: 'done', receipts: [] });
+    await s.ctl.tick();
+    assert.equal(s.ctl.snapshot().nodes.a.state, 'review');
+    assert.equal(s.runOf('a', 'review').generation, expected.gen);
+    assert.equal(s.runOf('a', 'review').attempt, expected.att);
+    assert.equal(s.runOf('a', 'review').attemptReason, expected.reason);
+  }
+  assert.ok(s.ctl.snapshot().approachChanges.some(c => c.nodeId === 'a' && c.role === 'review' && c.generation === 2));
+
+  const rvLast = s.runOf('a', 'review');
+  s.hub.set(rvLast.hub.hubRunId, { status: 'done', receipts: [] });
+  await s.ctl.tick();
+  const gated = s.ctl.snapshot().nodes.a;
+  assert.equal(gated.state, 'gated');
+  assert.equal(gated.gatedRole, 'review');
+  assert.equal(gated.gateReason, 'no-valid-advance');
+  assert.equal(gated.slot, null);
+});
+
+test('#911 旧状态文件缺 role 的 retry 待办在 dev 已达上限时 gate 一次并留原因，后续 tick 不重复报错', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick();
+  for (let i = 0; i < 2; i++) { s.claimAll(); s.receipt('a', 'dev', 'failed'); await s.ctl.tick(); }
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.runOf('a', 'dev').attempt, 3);
+
+  // 注入旧版控制器留下的无 role retry todo（n.state='dev', n.todo={kind:'retry', reason:'no-valid-advance', newSlot:false}）
+  const rv = s.runOf('a', 'review');
+  s.hub.set(rv.hub.hubRunId, { status: 'done', receipts: [] });
+  s.store.cancel(rv.runId, { reason: 'attempts-exhausted' });
+  const root = s.store.getRun(s.root.runId);
+  root.publish.nodes.a.state = 'dev';
+  root.publish.nodes.a.todo = { kind: 'retry', reason: 'no-valid-advance', newSlot: false };
+  s.store.updateRun(s.root.runId, { publish: { nodes: root.publish.nodes } });
+
+  const dispatchedBefore = s.hub.dispatched.length;
+  const tick1 = await s.ctl.tick();
+  const n1 = tick1.nodes.a;
+  assert.equal(n1.state, 'gated', '捕获 CHANGE_APPROACH_REQUIRED 后立即 gate 一次');
+  assert.equal(n1.gatedRole, 'dev');
+  assert.match(n1.gateReason, /auto-escalated.*3|换打法/);
+  assert.equal(n1.todo, null);
+  assert.equal(n1.lastError, null);
+  assert.equal(n1.slot, null);
+  assert.ok(tick1.progress.some(p => p.nodeId === 'a' && p.to === 'gated'));
+
+  // 后续多次 tick 不再报错、不再重派、不再重复唤醒
+  const tick2 = await s.ctl.tick();
+  const tick3 = await s.ctl.tick();
+  assert.equal(s.hub.dispatched.length, dispatchedBefore);
+  assert.equal(tick2.nodes.a.state, 'gated');
+  assert.equal(tick2.nodes.a.lastError, null);
+  assert.equal(tick2.nodes.a.errorCount, undefined);
+  assert.equal(tick2.progress.length, 0);
+  assert.equal(tick3.nodes.a.lastError, null);
+  assert.equal(tick3.progress.length, 0);
 });

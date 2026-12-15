@@ -172,3 +172,78 @@ test('代码审阅 rework 阻断摘要直达 outcome:rework 重派 dev 与 rewor
   await f.ctl.tick();
   assert.equal(f.runOf('c', 'dev').attempt, 2, '返工重派正常推进不被阻断');
 });
+
+test('#766 审阅 rework 触发 gate 时 gatedRole 记为 dev，复活走开发返工（不走审阅）', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick();
+  // dev 走完 gen 1 三次失败 → 换打法进 gen 2，再失败两次到 gen 2 attempt 3 后交付进入 review
+  for (let i = 0; i < 5; i++) { s.claimAll(); s.receipt('a', 'dev', 'failed'); await s.ctl.tick(); }
+  assert.equal(s.runOf('a', 'dev').generation, 2);
+  assert.equal(s.runOf('a', 'dev').attempt, 3);
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'review');
+
+  const reviewDispatchesBefore = s.hub.dispatched.filter(d => d.run.role === 'review').length;
+  s.claimAll();
+  s.receipt('a', 'review', 'rework', { detail: { pr: 99, head: 'sha-a', p0: 0, p1: 1, p2: 0, p3: 0, tests: 'P1: 需补边界校验' } });
+  await s.ctl.tick();
+
+  const gated = s.ctl.snapshot().nodes.a;
+  assert.equal(gated.state, 'gated');
+  assert.equal(gated.gateReason, 'outcome:rework');
+  assert.equal(gated.gatedRole, 'dev', '审阅打回触发 gate 时责任角色必须是返工方 dev');
+  assert.equal(gated.todo, null);
+  assert.equal(gated.slot, null);
+
+  s.ctl.revive('a', 'gated-resolved', { evidence: '已确认返工方案' });
+  await s.ctl.tick();
+  const revived = s.ctl.snapshot().nodes.a;
+  assert.equal(revived.state, 'dev', '复活必须走开发返工而非审阅');
+  assert.equal(s.runOf('a', 'dev').generation, 3);
+  assert.equal(s.runOf('a', 'dev').attempt, 1);
+  assert.equal(s.runOf('a', 'dev').attemptReason, 'change-approach');
+  assert.equal(s.hub.dispatched.filter(d => d.run.role === 'review').length, reviewDispatchesBefore, '不得误派审阅');
+  assert.match(s.hub.last('a', 'dev').prompt, /需补边界校验/);
+});
+
+test('#911 dev 状态支持合理原因 dag.revive：换打法/阻塞已解均可恢复，满次不放宽 MAX_ATTEMPTS', async () => {
+  // 1) 运行中 claimed dev 卡住：change-approach 换槽重派，非法原因仍拒绝
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll();
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+  assert.throws(() => s.ctl.revive('a', 'gated-resolved'), /REVIVE_REASON_REQUIRED|只能是/);
+  assert.throws(() => s.ctl.revive('a', 'whatever'), /REVIVE_REASON_REQUIRED|只能是/);
+
+  s.ctl.revive('a', 'change-approach', { evidence: 'worker 失联，换打法重派' });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+  assert.equal(s.runOf('a', 'dev').attempt, 2);
+  assert.equal(s.runOf('a', 'dev').attemptReason, 'change-approach');
+  assert.ok(s.ctl.snapshot().approachChanges.some(c => c.nodeId === 'a' && c.role === 'dev'));
+  assert.equal(s.ctl.snapshot().nodes.a.lastError, null);
+
+  // 2) dev 终态但仍占槽位且 attempt 未满：blocked-resolved 释放旧槽并干净重派（不报 SLOT_STATE_MISMATCH）
+  const t = setup([mkNode('a')]);
+  await t.ctl.tick(); t.claimAll();
+  const dev1 = t.runOf('a', 'dev');
+  t.hub.set(dev1.hub.hubRunId, { status: 'done', receipts: [] });
+  t.store.cancel(dev1.runId, { reason: 'attempts-exhausted' });
+  t.ctl.revive('a', 'blocked-resolved', { evidence: '环境恢复，重试' });
+  await t.ctl.tick();
+  assert.equal(t.ctl.snapshot().nodes.a.state, 'dev');
+  assert.equal(t.runOf('a', 'dev').attempt, 2);
+  assert.equal(t.runOf('a', 'dev').attemptReason, 'blocked-resolved');
+  assert.equal(t.ctl.snapshot().nodes.a.lastError, null);
+
+  // 3) dev 已满 3 次时 blocked-resolved 不放宽 MAX_ATTEMPTS（自动 gate 一次）；change-approach 正常进 gen 2
+  const u = setup([mkNode('a')]);
+  await u.ctl.tick();
+  for (let i = 0; i < 2; i++) { u.claimAll(); u.receipt('a', 'dev', 'failed'); await u.ctl.tick(); }
+  u.claimAll();
+  assert.equal(u.runOf('a', 'dev').attempt, 3);
+  u.ctl.revive('a', 'blocked-resolved', { evidence: '尝试同打法复活' });
+  await u.ctl.tick();
+  assert.equal(u.ctl.snapshot().nodes.a.state, 'gated', '满 3 次用 blocked-resolved 必须自动 gate，不放宽 MAX_ATTEMPTS');
+  assert.equal(u.ctl.snapshot().nodes.a.gatedRole, 'dev');
+  assert.equal(u.ctl.snapshot().nodes.a.todo, null);
+});

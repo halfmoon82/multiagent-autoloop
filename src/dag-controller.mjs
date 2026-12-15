@@ -148,7 +148,12 @@ export function loadNodeStates(root) {
 // blocked / gated 都可被调度会话复活：gated 节点必然已尝试满次（change-approach 是唯一出口），
 // revive reason 映射规则——blocked 用 blocked-resolved/change-approach；gated 用 gated-resolved/change-approach，
 // 且 gated-resolved 内部也映射为 change-approach（换新代重派，与审阅底线的失败留痕一致）。
-const REVIVE_REASONS = { blocked: ['blocked-resolved', 'change-approach'], gated: ['gated-resolved', 'change-approach'], waiting: ['blocked-resolved', 'change-approach'] };
+const REVIVE_REASONS = {
+  blocked: ['blocked-resolved', 'change-approach'],
+  gated: ['gated-resolved', 'change-approach'],
+  waiting: ['blocked-resolved', 'change-approach'],
+  dev: ['blocked-resolved', 'change-approach'],
+};
 // 复审 P2-1（#455）：过去的 dueAt 不得同 tick 立即复活（tick 内 park→reviewWaiting→runTodo 同圈完成，
 // date-only dueAt 到期日早上窗口未满会无限重派、waiting 不烧 attempt 永不 gate——每圈一班真实模型费用）。
 // 两道闸：过去的 dueAt 给最小停靠冷却；连续「dueAt 未推进」满 WAIT_STALL_LIMIT 次转调度会话接手（与重试纪律满 3 同构）。
@@ -196,7 +201,10 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
   if (root.publish?.cancelRequested || isTerminal(root.status)) throw new DagRunError('DAG_TERMINAL', 'DAG 已取消/终结，不得复活节点');
   // gated 节点尝试必已满次，只有换打法才能出新 attempt；外部传的 gated-resolved 语义等价于换打法，内部统一记 change-approach。
   const effectiveReason = n.state === 'gated' ? 'change-approach' : reason;
-  const role = n.state === 'gated' ? (n.gatedRole || 'dev') : n.state === 'waiting' ? (n.waiting?.role || 'dev') : (n.blockedRole || 'dev');
+  const role = n.state === 'gated' ? (n.gatedRole || 'dev')
+    : n.state === 'waiting' ? (n.waiting?.role || 'dev')
+    : n.state === 'dev' ? 'dev'
+    : (n.blockedRole || 'dev');
   if (n.state === 'waiting' && n.waiting?.patchWait && effectiveReason !== 'change-approach') {
     // 无活跃修复 PR 时同步报错并给登记指引：不写会被 runTodo 静默清掉的待办（复审 P2）。
     const patches = registeredPatches(root, nodeId, n.waiting);
@@ -534,22 +542,28 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     n.slot = null; return true;
   }
 
-  async function gate(root, st, id, reason) { const n = st.nodes[id]; n.gatedRole = n.state === 'review' ? 'review' : 'dev'; n.state = 'gated'; n.todo = null; n.gateReason = reason; n.gateAt = now(); await releaseNodeSlot(root, st, id); }
+  async function gate(root, st, id, reason, role = null) {
+    const n = st.nodes[id];
+    n.gatedRole = role === 'review' ? 'review' : role === 'dev' ? 'dev' : (n.state === 'review' ? 'review' : 'dev');
+    n.state = 'gated'; n.todo = null; n.gateReason = reason; n.gateAt = now();
+    await releaseNodeSlot(root, st, id);
+  }
 
   // 失败计数：累计 3 次先换打法（保存 WIP、换模型），换打法后仍满 3 次才 gate。
   // 满次判定按有效失败次数（waiting 班不烧预算，#455）；attempt 编号仍单调递增。
   async function failure(root, st, id, run, reason, { newSlot = false } = {}) {
     const n = st.nodes[id];
+    const role = run?.role === 'review' ? 'review' : 'dev';
     const attempt = effectiveAttempt(store.listRuns(), run);
-    if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason);
+    if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason, role);
     if (attempt >= MAX_ATTEMPTS) {
       const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, run, n),
-        nextTier: tierOf(root, id, run.role, { tierBump: (n.tierBump || 0) + 1 }) });
+        nextTier: tierOf(root, id, role, { tierBump: (n.tierBump || 0) + 1 }) });
       if (n.slot != null) await wip.saveWip(rt, { slot: n.slot, nodeId: id, attempt: run.attempt });
-      applyApproach(root, st, id, approach, run.generation + 1);
-      n.todo = { kind: 'retry', reason: 'change-approach', newSlot };
-    } else n.todo = { kind: 'retry', reason, newSlot };
-    n.state = 'dev';
+      applyApproach(root, st, id, approach, run.generation + 1, role);
+      n.todo = { kind: 'retry', reason: 'change-approach', newSlot, role };
+    } else n.todo = { kind: 'retry', reason, newSlot, role };
+    n.state = role;
   }
 
   const designEvidenceCurrent = (root, id, n) => {
@@ -1129,26 +1143,32 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   // 以新 attempt 重派某角色。review 角色从节点已提交的 commit 起步（不重跑开发）；
   // 换槽位时 review 用一次性分支名，避免与旧槽位已检出的 PR 分支冲突。
-  async function reattempt(root, st, id, role, reason, newSlot) {
-    const n = st.nodes[id]; let slot = n.slot;
+  async function reattempt(root, st, id, role, reason, newSlot, { prepare = true } = {}) {
+    const n = st.nodes[id];
+    const hadSlot = n.slot != null;
+    let slot = n.slot;
     if (newSlot || slot == null) { slot = freeSlot(root, st, id); if (slot == null) return false; }
-    const stamp = now().toString(36);
-    const prepBranch = role === 'dev' ? (newSlot || n.slot == null ? `${n.branch.replace(/-att[0-9a-z]+$/, '')}-att${stamp}` : n.branch) : `${n.branch}-rv${stamp}`;
-    if (role === 'dev') n.branch = prepBranch;
     const prev = latest(root, id, role);
     let run;
     try {
       run = store.createAttempt(prev.runId, { reason });
     } catch (error) {
-      // 复活/重派用 blocked-resolved 但 attempt 已满 3：状态机拒绝并要求换打法。
+      // 复活/重派用非 change-approach 但 attempt 已满 3：状态机拒绝并要求换打法。
       // 自动升级 gate（等待人工决策）并清空待办，避免下一 tick 同一错误空转重试。
       if (error?.code === 'CHANGE_APPROACH_REQUIRED') {
-        await gate(root, st, id, `auto-escalated: ${msg(error)}`);
+        await gate(root, st, id, `auto-escalated: ${msg(error)}`, role);
         return true;
       }
       throw error;
     }
     n.todo = null; n.state = role; n.blockedRole = null; n.blockedReason = null; n.waiting = null; n.slot = slot;
+    if (!prepare && !newSlot && hadSlot) {
+      await start(root, st, id, run, slot, { prepare: false });
+      return true;
+    }
+    const stamp = now().toString(36);
+    const prepBranch = role === 'dev' ? (newSlot || !hadSlot ? `${n.branch.replace(/-att[0-9a-z]+$/, '')}-att${stamp}` : n.branch) : `${n.branch}-rv${stamp}`;
+    if (role === 'dev') n.branch = prepBranch;
     // 记录 prepare 基准：queued 补发时重跑 prepare 必须沿用同一基准（review 用原 commit）。
     n.prepareBase = role === 'dev' ? null : n.commit;
     const prepared = await rt.prepare({ slot, nodeId: id, branch: prepBranch, base: n.prepareBase || baseRef });
@@ -1216,7 +1236,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         todo.reason = 'patch-merged';
       }
       const prev = latest(root, id, role);
+      if (n.slot != null && prev && isTerminal(prev.status)) {
+        const released = await releaseNodeSlot(root, st, id);
+        if (!released) { n.lastError = '复活前需释放旧槽位，但旧 Hub run 尚未终态，下一轮重试'; return; }
+      }
       if (todo.reason === 'change-approach') {
+        if (freeSlot(root, st, id) == null) return;
         const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, prev, n),
           nextTier: tierOf(root, id, role, { tierBump: (n.tierBump || 0) + 1 }) });
         applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(store.listRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role);
@@ -1232,8 +1257,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         if (!released) { n.lastError = '原槽位需重备但槽位暂不能安全释放（Hub run 未终态），下一轮再试'; return; }
         await reattempt(root, st, id, role, reason, true); return;
       }
-      const run = store.createAttempt(latest(root, id, 'dev').runId, { reason });
-      n.todo = null; n.state = 'dev'; await start(root, st, id, run, n.slot, { prepare: false }); return;
+      await reattempt(root, st, id, 'dev', reason, false, { prepare: false }); return;
+    }
+    if (role === 'review' && todo.newSlot === false && n.slot != null) {
+      await reattempt(root, st, id, 'review', reason, false, { prepare: false }); return;
     }
     await reattempt(root, st, id, role, reason, Boolean(todo.newSlot));
   }
