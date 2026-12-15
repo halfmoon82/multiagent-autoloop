@@ -26,7 +26,10 @@ const MARK = /<!-- review-claim:v1 (\{[^\n]*?\}) -->/;
 const HUB_REVIEW_RUN_SEG = /^[A-Za-z0-9._:]{1,40}$/;
 const HUB_REVIEW_ATTEMPT = /^[1-9][0-9]{0,5}$/;
 const HUB_REVIEW_HOLDER_RE = /^hub-pr-review-([A-Za-z0-9._:]+?)-([1-9][0-9]*)$/;
-export const DEFAULT_TTL_MS = 3 * 3600_000;
+// 占位有效期（2026-12-15 主人定：3 小时 → 30 分钟）。3 小时太长：2026-12-15 一次审阅方
+// 进程挂死，占位压了 3 个半小时没人能动，作者只能干等；30 分钟够审一个小 PR，
+// 超时视为放弃、他人可接手。返工复审用同一标识重新 claim 即续期，正常复审不受影响。
+export const DEFAULT_TTL_MS = 30 * 60_000;
 
 const check = (re, value, label) => {
   const text = String(value ?? '').trim();

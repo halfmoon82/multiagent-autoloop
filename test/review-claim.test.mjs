@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createReviewClaims, parseClaims, claimMarker, hubReviewHolder, parseHubReviewHolder } from '../src/review-claim.mjs';
+import { DEFAULT_TTL_MS, createReviewClaims, parseClaims, claimMarker, hubReviewHolder, parseHubReviewHolder } from '../src/review-claim.mjs';
+
+// 占位有效期是操作手感的一部分：3 小时曾让一次挂死的审阅把作者卡了三个半小时，
+// 2026-12-15 定为 30 分钟。锁住它，免得顺手改回去没人发现。
+test('默认占位有效期是 30 分钟', () => {
+  assert.equal(DEFAULT_TTL_MS, 30 * 60_000);
+});
 
 // 假 gh：内存里维护 PR 的 head 与评论列表，按调用顺序给评论打服务器时间。
 function fakeGh({ head = 'aaa1111', comments = [], clock = { t: Date.parse('2026-11-19T03:00:00Z') } } = {}) {
