@@ -138,7 +138,7 @@ test('运行中 run 与非 Hub 占位照旧保护；僵死取消时按真实 hol
   assert.equal(parseClaims(rig.claimRig.comments, rig.clock.t).active?.holder, 'hub-pr-review-8200-1');
 
   // 超过僵死阈值被取消 → 按真实 holder hub-pr-review-8200-1 精确释放（不再误拼 hub-pr-review-42）
-  rig.clock.t += 25 * 60_000;
+  rig.clock.t += 45 * 60_000;
   await rig.sweeper.sweep();
   assert.deepEqual(cancelled, [8200]);
   assert.deepEqual(rig.releasedCalls, [{ repo: 'o/r', pr: 42, holder: 'hub-pr-review-8200-1' }]);
@@ -643,4 +643,334 @@ test('dedupeTrackedPrs 批量去重复用单次会话/续接索引，保留控�
     assert.equal(prs[`o/r#feat/b-${i}`]?.round, 2);
   }
   rmSync(root, { recursive: true, force: true });
+});
+
+test('超限复审：round=3 CHANGES 后 head 前进发起一次超限复审，同 head 不重复；超限复审仍 CHANGES 交调度并停止自动循环（#1055）', async () => {
+  const rig = makeSweeperRig();
+  await rig.sweeper.sweep(); // round 1, reviewHead = sha1
+  // 推进到第 3 轮 CHANGES
+  rig.world.runs = [{ id: 101, rule: 'PR独立审阅', state: 'done', summary: 'VERDICT: CHANGES\n1. P1 fix1', events: [{ type: 'chain.pr.review', subject: 'pr-42' }] }];
+  await rig.sweeper.sweep();
+  rig.world.prs['feat/938'].headSha = 'sha2';
+  rig.world.runs.push({ id: 102, rule: 'PR返工', state: 'done', summary: 'REWORK-DONE: 1', events: [{ type: 'chain.pr.rework', subject: 'pr-42' }] });
+  await rig.sweeper.sweep();
+  rig.world.runs.push({ id: 103, rule: 'PR独立审阅', state: 'done', summary: 'VERDICT: CHANGES\n1. P1 fix2', events: [{ type: 'chain.pr.review', subject: 'pr-42' }] });
+  await rig.sweeper.sweep();
+  rig.world.prs['feat/938'].headSha = 'sha3';
+  rig.world.runs.push({ id: 104, rule: 'PR返工', state: 'done', summary: 'REWORK-DONE: 1', events: [{ type: 'chain.pr.rework', subject: 'pr-42' }] });
+  await rig.sweeper.sweep();
+  rig.world.runs.push({ id: 105, rule: 'PR独立审阅', state: 'done', summary: 'VERDICT: CHANGES\n1. P1 fix3', events: [{ type: 'chain.pr.review', subject: 'pr-42' }] });
+  const beforeOver = rig.posted.length;
+  await rig.sweeper.sweep();
+  assert.equal(rig.posted.length, beforeOver, '满 3 轮 CHANGES 不自动派返工');
+
+  // 作者推送新提交 sha4 → 发起一次超限复审
+  rig.world.prs['feat/938'].headSha = 'sha4';
+  rig.clock.t += 20 * 60_000;
+  const rOver = await rig.sweeper.sweep();
+  assert.deepEqual(rOver.healed, [42]);
+  const overEv = rig.posted.at(-1);
+  assert.equal(overEv.type, 'chain.pr.review');
+  assert.match(overEv.summary, /超限复审/);
+  const overDetail = JSON.parse(overEv.detail);
+  assert.equal(overDetail.headSha, 'sha4');
+  assert.equal(overDetail.overLimit, true);
+  assert.equal(overDetail.round, 4);
+
+  // 同 head 再跑不重复派审
+  rig.clock.t += 20 * 60_000;
+  const countAfterOver = rig.posted.length;
+  const rDup = await rig.sweeper.sweep();
+  assert.deepEqual(rDup.healed, []);
+  assert.equal(rig.posted.length, countAfterOver, '同一 head 不重复发起超限复审');
+
+  // 超限复审仍 CHANGES → 唤醒调度会话并停止自动循环，后续 head 再前进也不再派审
+  const wokenBefore = rig.woken.length;
+  rig.world.runs.push({ id: 106, rule: 'PR独立审阅', state: 'done', summary: 'VERDICT: CHANGES\n1. P1 仍未修清', events: [{ type: 'chain.pr.review', subject: 'pr-42' }] });
+  await rig.sweeper.sweep();
+  assert.equal(rig.posted.length, countAfterOver, '超限复审 CHANGES 不再自动派返工');
+  assert.equal(rig.woken.length, wokenBefore + 1);
+  assert.match(rig.woken.at(-1).text, /超限复审.*停止自动循环|已停止自动循环/);
+  assert.match(rig.woken.at(-1).text, /P1 仍未修清/);
+
+  rig.world.prs['feat/938'].headSha = 'sha5';
+  rig.clock.t += 20 * 60_000;
+  const rStopped = await rig.sweeper.sweep();
+  assert.deepEqual(rStopped.healed, []);
+  assert.equal(rig.posted.length, countAfterOver, '停止自动循环后不再自动派审');
+  rmSync(rig.root, { recursive: true, force: true });
+});
+
+test('timer.due 返工轮 REWORK-DONE: 1 关联到 PR 并触发超限复审；REWORK-DONE: 0 不重复派审且仅通知一次调度会话（#1055）', async () => {
+  const rig = makeSweeperRig();
+  await rig.sweeper.sweep();
+  const statePath = path.join(rig.root, SWEEP_STATE_FILE);
+  const st = JSON.parse(readFileSync(statePath, 'utf8'));
+  const key = Object.keys(st.prs)[0];
+  st.prs[key].round = 3;
+  st.prs[key].reviewHead = 'sha3';
+  st.prs[key].lastReviewedHead = 'sha3';
+  writeFileSync(statePath, JSON.stringify(st));
+
+  // timer.due 返工轮（subject 为空），通过 worker/runs/<runId>-1/context.json 里的 timers 关联 PR #42
+  const runDir1 = path.join(rig.root, 'worker', 'runs', '301-1');
+  mkdirSync(runDir1, { recursive: true });
+  writeFileSync(path.join(runDir1, 'context.json'), JSON.stringify({
+    events: [{ id: 'timer:301', type: 'timer.due', subject: '' }],
+    timers: [{ key: 'pr-42-rework-check', about: '复查 PR 42 返工状态' }],
+  }));
+  rig.world.prs['feat/938'].headSha = '3b67fc13';
+  rig.world.runs = [{
+    id: 301,
+    rule: 'PR返工',
+    state: 'done',
+    summary: 'REWORK-DONE: 1\n修复测试边界并推送 3b67fc13',
+    events: [{ id: 'timer:301', type: 'timer.due', subject: '' }],
+  }];
+  const r1 = await rig.sweeper.sweep();
+  assert.deepEqual(r1.reworked, [42]);
+  const ev = rig.posted.at(-1);
+  assert.equal(ev.type, 'chain.pr.review');
+  const detail = JSON.parse(ev.detail);
+  assert.equal(detail.headSha, '3b67fc13', '必须使用真实 head，不用 rework-<runId> 占位');
+  assert.equal(detail.overLimit, true);
+
+  // 后续 timer.due 空查 REWORK-DONE: 0（head 未前进）不触发复审，仅一次通知调度会话
+  const countAfter = rig.posted.length;
+  for (const runId of [302, 303]) {
+    const dir = path.join(rig.root, 'worker', 'runs', `${runId}-1`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'context.json'), JSON.stringify({
+      events: [{ id: `timer:${runId}`, type: 'timer.due', subject: '' }],
+      timers: [{ key: 'pr-42-rework-check', about: '复查 PR #42' }],
+    }));
+    rig.world.runs.push({
+      id: runId,
+      rule: 'PR返工',
+      state: 'done',
+      summary: 'REWORK-DONE: 0\n等待复审，无新改动',
+      events: [{ id: `timer:${runId}`, type: 'timer.due', subject: '' }],
+    });
+  }
+  const wokenBefore = rig.woken.length;
+  await rig.sweeper.sweep();
+  assert.equal(rig.posted.length, countAfter, 'REWORK-DONE: 0 且 head 未变不得派审');
+  assert.equal(rig.woken.length, wokenBefore + 1, '同 head 多次 REWORK-DONE: 0 最多通知调度会话一次');
+  assert.match(rig.woken.at(-1).text, /REWORK-DONE: 0|未产生新改动/);
+  rmSync(rig.root, { recursive: true, force: true });
+});
+
+test('查 head 失败时 reviewHead 保持待补且不派审，下一轮取到真实 head 后正常比较触发复审（#1055）', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1055-head-pending-'));
+  const clock = { t: T0 };
+  const posted = [];
+  const woken = [];
+  let lookupFails = false;
+  let currentHead = 'sha1';
+  const sweeper = createPrReviewSweeper({
+    root,
+    now: () => clock.t,
+    log: () => {},
+    readAudit: async () => [{
+      at: '2026-12-12T09:55:00Z',
+      kind: 'normal',
+      decision: 'allowed',
+      toolKind: 'execute',
+      session: 'sess-author',
+      project: '/p',
+      command: 'gh pr create --head feat/1055 --base main --title "fix 1055"',
+    }],
+    lookupPr: async () => {
+      if (lookupFails) throw new Error('gh api timeout');
+      return { number: 42, title: 'fix 1055', headSha: currentHead, repo: 'o/r' };
+    },
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async ev => { posted.push(ev); },
+    readRuns: async () => runs,
+    wake: async (id, text) => { woken.push({ id, text }); },
+  });
+  const runs = [];
+  await sweeper.sweep(); // 登记 reviewHead = sha1
+  assert.equal(posted.length, 1);
+
+  // 返工完成时查 head 失败 → 不派审、不置空 reviewHead、保留待补标记、记录错误
+  lookupFails = true;
+  currentHead = 'sha2';
+  runs.push(
+    { id: 401, rule: 'PR独立审阅', state: 'done', summary: 'VERDICT: CHANGES', events: [{ type: 'chain.pr.review', subject: 'pr-42' }] },
+    { id: 402, rule: 'PR返工', state: 'done', summary: 'REWORK-DONE: 1', events: [{ type: 'chain.pr.rework', subject: 'pr-42' }] },
+  );
+  const rFail = await sweeper.sweep();
+  assert.ok(rFail.errors.some(e => /gh api timeout|head/.test(e)), '查 head 失败必须记入错误');
+  assert.equal(posted.filter(e => e.type === 'chain.pr.review').length, 1, '查不到真实 head 不得派审');
+  const stFail = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  const itemFail = Object.values(stFail.prs)[0];
+  assert.equal(itemFail.reviewHead, 'sha1', '查 head 失败不得清空原 reviewHead');
+  assert.equal(itemFail.reviewHeadPending, true, '必须保留 reviewHeadPending 待补标记');
+  assert.equal(stFail.reported['run-402'], undefined, '未派审的返工 run 不记 reported，下轮重试');
+
+  // 下一轮查 head 恢复并返回 sha2 → 清除待补标记并用真实 head sha2 发起复审
+  lookupFails = false;
+  const rOk = await sweeper.sweep();
+  assert.deepEqual(rOk.reworked, [42]);
+  const reviews = posted.filter(e => e.type === 'chain.pr.review');
+  assert.equal(reviews.length, 2);
+  assert.equal(JSON.parse(reviews.at(-1).detail).headSha, 'sha2');
+  assert.doesNotMatch(reviews.at(-1).id, /rework-/);
+  const stOk = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  const itemOk = Object.values(stOk.prs)[0];
+  assert.equal(itemOk.reviewHead, 'sha2');
+  assert.equal(itemOk.reviewHeadPending, undefined);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('作者会话不存在且项目无活跃调度会话时，走原 run 级 scheduling.message 唤醒并保留原因（#1055）', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1055-run-wake-'));
+  const clock = { t: T0 };
+  const posted = [];
+  recordRegisteredPr(root, { repo: 'o/r', pr: 42, branch: 'feat/no-sched', session: 'gone-session-id', project: '/p', round: 1, at: clock.t - 60_000 });
+  const sweeper = createPrReviewSweeper({
+    root,
+    now: () => clock.t,
+    log: () => {},
+    readAudit: async () => [],
+    lookupPr: async () => null,
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async ev => { posted.push(ev); },
+    readRuns: async () => [{ id: 501, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #42', events: [{ subject: 'pr-42' }] }],
+    listSessions: async () => [], // 无任何活跃调度会话
+    wake: async () => { const err = new Error('调度会话不存在'); err.status = 404; throw err; },
+  });
+  const res = await sweeper.sweep();
+  assert.deepEqual(res.reported, [42]);
+  const wakeEv = posted.find(e => e.type === 'scheduling.message');
+  assert.ok(wakeEv, '无活跃调度会话时必须回落为 run 级 scheduling.message 唤醒');
+  const detail = JSON.parse(wakeEv.detail);
+  assert.equal(detail.project, '/p');
+  assert.match(detail.fallbackReason || '', /不存在|无活跃调度会话/);
+  assert.match(detail.text || '', /MERGED: #42/);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('审阅僵死判定（#823）：接单超 20 分钟但仍有输出增长不被取消；无心跳超阈值或进程不存在才取消，重试上限与升级文案不回归', async () => {
+  const cancelled = [];
+  const rig = makeSweeperRig({
+    initialHolder: 'hub-pr-review-8400-1',
+    cancelRun: async id => { cancelled.push(id); },
+  });
+  await rig.sweeper.sweep();
+
+  // 场景 A：接单 25 分钟（超旧 20 分钟阈值），默认 45 分钟阈值下不取消
+  rig.clock.t += 25 * 60_000;
+  rig.world.runs = [{
+    id: 8400,
+    rule: 'PR独立审阅',
+    state: 'claimed',
+    createdAt: new Date(rig.clock.t - 25 * 60_000).toISOString(),
+    events: [{ type: 'chain.pr.review', subject: 'pr-42' }],
+  }];
+  await rig.sweeper.sweep();
+  assert.deepEqual(cancelled, [], '默认阈值放宽后，接单 25 分钟的审阅 run 不得被取消');
+
+  // 场景 B：即使超过 45 分钟（或自定义 20 分钟阈值），但 worker 输出仍在增长 → 不得取消
+  const runDir = path.join(rig.root, 'worker', 'runs', '8400-1');
+  mkdirSync(runDir, { recursive: true });
+  const stdoutLog = path.join(runDir, 'stdout-1.log');
+  writeFileSync(stdoutLog, 'running npm test...\n');
+  rig.clock.t += 25 * 60_000; // 接单已达 50 分钟
+  await rig.sweeper.sweep(); // 首次观测输出增长（0 -> 20 bytes）
+  assert.deepEqual(cancelled, [], '输出仍在增长时即使超阈值也不得取消');
+
+  rig.clock.t += 10 * 60_000; // 接单 60 分钟，又写入新输出
+  writeFileSync(stdoutLog, 'running npm test...\nrunning npm run test:browser...\n');
+  await rig.sweeper.sweep();
+  assert.deepEqual(cancelled, [], '持续有输出增长不得取消');
+
+  // 场景 C：停止输出且静默超过静默窗口（15 分钟）→ 判定僵死并取消
+  rig.clock.t += 20 * 60_000;
+  await rig.sweeper.sweep();
+  assert.deepEqual(cancelled, [8400], '无心跳且无输出增长超阈值才取消');
+
+  // 场景 D：接单超阈值且 worker PID 已不存在 → 即使刚写过输出也立即判定僵死取消
+  const deadCancelled = [];
+  const deadRoot = mkdtempSync(path.join(tmpdir(), 'pr-sweep-823-deadpid-'));
+  const deadClock = { t: T0 };
+  const deadSweeper = createPrReviewSweeper({
+    root: deadRoot,
+    now: () => deadClock.t,
+    log: () => {},
+    readAudit: async () => rig.world.audit,
+    lookupPr: async () => ({ number: 42, title: 'fix 823', headSha: 'sha1', repo: 'o/r' }),
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async () => {},
+    readRuns: async () => deadRuns,
+    wake: async () => {},
+    cancelRun: async id => { deadCancelled.push(id); },
+    releaseClaim: async () => {},
+    isProcessAlive: pid => pid !== 999999,
+  });
+  const deadRuns = [];
+  await deadSweeper.sweep();
+  deadClock.t += 50 * 60_000;
+  deadRuns.push({
+    id: 8500,
+    rule: 'PR独立审阅',
+    state: 'claimed',
+    pid: 999999,
+    heartbeatAt: new Date(deadClock.t - 60_000).toISOString(),
+    createdAt: new Date(deadClock.t - 50 * 60_000).toISOString(),
+    events: [{ type: 'chain.pr.review', subject: 'pr-42' }],
+  });
+  await deadSweeper.sweep();
+  assert.deepEqual(deadCancelled, [8500], '进程已不存在且超阈值时必须取消');
+
+  // 场景 E：环境变量 PR_REVIEW_STUCK_MS 覆盖仍然生效（接单超 20 分钟但有心跳不取消，无心跳才取消）
+  const prevEnv = process.env.PR_REVIEW_STUCK_MS;
+  process.env.PR_REVIEW_STUCK_MS = String(20 * 60_000);
+  try {
+    const envCancelled = [];
+    const envRoot = mkdtempSync(path.join(tmpdir(), 'pr-sweep-823-env-'));
+    const envClock = { t: T0 };
+    const envRuns = [];
+    const envSweeper = createPrReviewSweeper({
+      root: envRoot,
+      now: () => envClock.t,
+      log: () => {},
+      readAudit: async () => rig.world.audit,
+      lookupPr: async () => ({ number: 42, title: 'fix env', headSha: 'sha1', repo: 'o/r' }),
+      readRules: async () => RULES,
+      repoOf: async () => 'o/r',
+      postEvent: async () => {},
+      readRuns: async () => envRuns,
+      wake: async () => {},
+      cancelRun: async id => { envCancelled.push(id); },
+      releaseClaim: async () => {},
+    });
+    await envSweeper.sweep();
+    envClock.t += 25 * 60_000;
+    envRuns.push({
+      id: 8600,
+      rule: 'PR独立审阅',
+      state: 'claimed',
+      heartbeatAt: new Date(envClock.t - 2 * 60_000).toISOString(),
+      createdAt: new Date(envClock.t - 25 * 60_000).toISOString(),
+      events: [{ type: 'chain.pr.review', subject: 'pr-42' }],
+    });
+    await envSweeper.sweep();
+    assert.deepEqual(envCancelled, [], 'PR_REVIEW_STUCK_MS=20min 时有近期心跳不取消');
+
+    envClock.t += 20 * 60_000; // 心跳已停 22 分钟
+    await envSweeper.sweep();
+    assert.deepEqual(envCancelled, [8600], 'PR_REVIEW_STUCK_MS=20min 且无心跳超静默窗后取消');
+    rmSync(envRoot, { recursive: true, force: true });
+  } finally {
+    if (prevEnv === undefined) delete process.env.PR_REVIEW_STUCK_MS;
+    else process.env.PR_REVIEW_STUCK_MS = prevEnv;
+  }
+
+  rmSync(deadRoot, { recursive: true, force: true });
+  rmSync(rig.root, { recursive: true, force: true });
 });

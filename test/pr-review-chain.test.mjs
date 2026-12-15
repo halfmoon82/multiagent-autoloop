@@ -62,6 +62,9 @@ test('审阅结论解析：MERGED / CHANGES / CLEAN / 待主人确认 / 占位�
   assert.equal(parseReviewVerdict('NEED-DESIGN-CONFIRM').kind, 'needs-owner');
   assert.equal(parseReviewVerdict('SKIPPED: 他人占位 sched-rev-525').kind, 'skipped');
   assert.equal(parseReviewVerdict('REWORK-DONE: 3').kind, 'rework-done');
+  assert.equal(parseReviewVerdict('REWORK-DONE: 3').count, 3);
+  assert.equal(parseReviewVerdict('REWORK-DONE: 0').kind, 'rework-done');
+  assert.equal(parseReviewVerdict('REWORK-DONE: 0').count, 0);
   assert.equal(parseReviewVerdict('REWORK-BLOCKED: 缺权限').kind, 'blocked');
   assert.equal(parseReviewVerdict('').kind, 'unknown');
   assert.equal(parseReviewVerdict('我觉得没问题').kind, 'unknown');
@@ -347,6 +350,8 @@ test('生成规则与路由契约：生成的事件类型 == 路由解析出的�
   assert.ok(prChainEventType('/w/' + 'x'.repeat(100), 'review').length <= 64, '事件类型截短到 64 字符');
   assert.match(review.prompt, /--repo <detail\.repo>/, '合并命令按事件里的仓库，不写死');
   assert.doesNotMatch(review.prompt, /--head <审过的完整提交> --delete-branch/, '合并命令不删远端分支');
+  assert.match(review.prompt, /禁止.*(?:timers|later)/i, '审阅提示词必须明令禁止自设定时复查');
+  assert.match(rework.prompt, /禁止.*(?:timers|later)/i, '返工提示词必须明令禁止自设定时复查');
   assert.equal(prNumberFromSubject('liuxue-pr-12'), 12);
   assert.equal(prNumberFromSubject('pr-7'), 7);
   assert.equal(prNumberFromSubject('dag-x'), null);
@@ -466,13 +471,13 @@ test('自愈：PR 已合并/关闭 → 标记 done 停止跟踪；merged 结论�
   assert.deepEqual(g.posted.filter(e => e.id.includes('merge-retry')), []);
 });
 
-// #790：审阅 run 接单超阈值仍无终态（claimed 僵死、head 未变）→ 取消 + 释放占位 + 同 head 重投。
+// #790 / #823：审阅 run 接单超阈值且无心跳/输出增长 → 取消 + 释放占位 + 同 head 重投。
 test('自愈：审阅僵死轮次取消、释放占位并按同 head 重投（#790）', async () => {
   const cancelled = []; const released = [];
   const f = fakeSweeper({ cancelRun: async id => { cancelled.push(id); }, releaseClaim: async input => { released.push(input); } });
   await f.sweeper.sweep(); // 首次登记，钉住 reviewHead
-  f.clock.t += 25 * 60 * 1000;
-  f.world.runs = [{ id: 900, rule: 'PR独立审阅', state: 'claimed', createdAt: new Date(f.clock.t - 25 * 60 * 1000).toISOString(), events: [{ type: 'chain.pr.review', subject: 'pr-42' }] }];
+  f.clock.t += 50 * 60 * 1000;
+  f.world.runs = [{ id: 900, rule: 'PR独立审阅', state: 'claimed', createdAt: new Date(f.clock.t - 50 * 60 * 1000).toISOString(), events: [{ type: 'chain.pr.review', subject: 'pr-42' }] }];
   const result = await f.sweeper.sweep();
   assert.ok(result.healed.includes(42), '僵死轮次必须被自愈');
   assert.deepEqual(cancelled, [900]);
@@ -488,8 +493,8 @@ test('自愈：连续僵死达上限后停止自动重试并唤醒作者会话�
   const f = fakeSweeper({ cancelRun: async () => {}, releaseClaim: async () => {} });
   await f.sweeper.sweep();
   for (let round = 1; round <= 3; round += 1) {
-    f.clock.t += 25 * 60 * 1000;
-    f.world.runs = [{ id: 900 + round, rule: 'PR独立审阅', state: 'claimed', createdAt: new Date(f.clock.t - 25 * 60 * 1000).toISOString(), events: [{ type: 'chain.pr.review', subject: 'pr-42' }] }];
+    f.clock.t += 50 * 60 * 1000;
+    f.world.runs = [{ id: 900 + round, rule: 'PR独立审阅', state: 'claimed', createdAt: new Date(f.clock.t - 50 * 60 * 1000).toISOString(), events: [{ type: 'chain.pr.review', subject: 'pr-42' }] }];
     await f.sweeper.sweep();
   }
   assert.ok(f.woken.some(item => /僵死/.test(item.text) && /PR #42/.test(item.text)), '超过重试上限必须升级唤醒作者会话');
