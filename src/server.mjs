@@ -13,7 +13,13 @@ import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, ensure
 import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, archiveTranscriptCount, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
-import { SchedulingSessionManager, SchedulingSessionError } from './scheduling-session.mjs';
+import {
+  SchedulingSessionManager,
+  SchedulingSessionError,
+  createDesignDispatchStore,
+  evaluateDesignDispatchReadiness,
+  dispatchDesignPlan,
+} from './scheduling-session.mjs';
 import { createDesignConfirmService, DesignConfirmError, isSpokenConfirm } from './design-confirm.mjs';
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
 import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
@@ -667,6 +673,7 @@ async function designConfirmAction(config, id, body, { source }) {
 }
 const MOBILE_DESIGN_CONFIRM = /^\/api\/mobile\/sessions\/([^/]+)\/design-confirm$/;
 const MOBILE_DESIGN_CHALLENGE = /^\/api\/mobile\/sessions\/([^/]+)\/design-challenge$/;
+const MOBILE_DESIGN_DISPATCH = /^\/api\/mobile\/sessions\/([^/]+)\/dispatch-plan$/;
 const MOBILE_SOURCE_AUDITS = '/api/mobile/source-audits';
 const MOBILE_SOURCE_AUDIT_DECISION = /^\/api\/mobile\/source-audits\/([^/]+)\/decision$/;
 
@@ -754,6 +761,35 @@ async function annotateDesignChallenges(config, list) {
   return list.map(session => ((session?.kind || 'scheduling') === 'design'
     ? { ...session, designChallenge: evaluateDesignChallengeReadiness(session, { ...env, chains }) }
     : session));
+}
+
+function getDesignDispatchStore(config) {
+  if (!config._designDispatchStore) {
+    config._designDispatchStore = createDesignDispatchStore({
+      root: config.root || config.schedulingSessions?.archive?.root || null,
+    });
+  }
+  return config._designDispatchStore;
+}
+
+function annotateDesignDispatches(config, list) {
+  if (!Array.isArray(list) || !list.some(item => (item?.kind || 'scheduling') === 'design')) return list;
+  const store = getDesignDispatchStore(config);
+  return list.map(session => ((session?.kind || 'scheduling') === 'design'
+    ? { ...session, designDispatch: evaluateDesignDispatchReadiness(session, { store }) }
+    : session));
+}
+
+async function dispatchDesignPlanAction(config, sessionId, body, { source }) {
+  const planId = typeof body?.planId === 'string' && body.planId.trim() ? body.planId.trim() : null;
+  return await dispatchDesignPlan({
+    sessions: config.schedulingSessions,
+    sessionId,
+    store: getDesignDispatchStore(config),
+    designConfirm: config.designConfirm || null,
+    planId,
+    source,
+  });
 }
 
 function listSourceAuditsPayload(config) {
@@ -1129,6 +1165,19 @@ async function mobileDesignChallenge(config, req, res, url, device) {
   return jsonResponse(res, 201, { ...result, sourceDeviceId: device?.id });
 }
 
+async function mobileDesignDispatch(config, req, res, url, device) {
+  checkMobilePostHeaders(req);
+  const body = await readJson(req);
+  const id = decodeURIComponent(url.pathname.match(MOBILE_DESIGN_DISPATCH)[1]);
+  const fields = { sessionId: id, sourceDeviceId: device?.id };
+  const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.design.dispatch', fields, result); } catch { /* 审计失败不影响结果 */ } };
+  let result;
+  try { result = await dispatchDesignPlanAction(config, id, body, { source: 'app' }); }
+  catch (error) { audit('failed'); throw error; }
+  audit('ok');
+  return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
+}
+
 async function mobileStartSourceAudit(config, req, res, device) {
   checkMobilePostHeaders(req);
   const body = await readJson(req);
@@ -1338,11 +1387,12 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, { ...payload, routing });
   }
   if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config, config.platformCatalog ? { catalog: config.platformCatalog } : {}) });
-  // 设计会话附带 designConfirm（设计稿确认卡状态）与 designChallenge（灰/绿设计挑战就绪状态）。
+  // 设计会话附带 designConfirm（设计稿确认卡状态）、designChallenge（灰/绿设计挑战就绪状态）与 designDispatch（已放行后派发调度会话就绪状态）。
   if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') {
     const list = await config.schedulingSessions.list();
     const withConfirm = config.designConfirm ? config.designConfirm.annotate(list) : list;
-    return jsonResponse(res, 200, await annotateDesignChallenges(config, withConfirm));
+    const withChallenge = await annotateDesignChallenges(config, withConfirm);
+    return jsonResponse(res, 200, annotateDesignDispatches(config, withChallenge));
   }
   if (req.method === 'GET' && url.pathname === '/api/source-audits') {
     return jsonResponse(res, 200, listSourceAuditsPayload(config));
@@ -1752,6 +1802,7 @@ async function handleApi(config, req, res, url) {
     if (req.method === 'POST' && MOBILE_DECISION.test(url.pathname)) return mobileDecision(config, req, res, url, device);
     if (req.method === 'POST' && MOBILE_DESIGN_CONFIRM.test(url.pathname)) return mobileDesignConfirm(config, req, res, url, device);
     if (req.method === 'POST' && MOBILE_DESIGN_CHALLENGE.test(url.pathname)) return mobileDesignChallenge(config, req, res, url, device);
+    if (req.method === 'POST' && MOBILE_DESIGN_DISPATCH.test(url.pathname)) return mobileDesignDispatch(config, req, res, url, device);
     if (req.method === 'POST' && url.pathname === MOBILE_SOURCE_AUDITS) return mobileStartSourceAudit(config, req, res, device);
     if (req.method === 'POST' && MOBILE_SOURCE_AUDIT_DECISION.test(url.pathname)) return mobileDecideSourceAudit(config, req, res, url, device);
     // Mac 客户端检查控制台/Hub 更新：设备令牌只读镜像浏览器接口；/api/mobile/update-check 是 App（APK）检查，不复用。
@@ -2027,6 +2078,7 @@ async function handleApi(config, req, res, url) {
   // design:upgrade-open-design / design:upgrade-stay 网页点「建议改开设计会话」卡：choice = design | stay，来源记 web。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/upgrade$/))) return jsonResponse(res, 200, await config.schedulingSessions.upgradeSession(decodeURIComponent(match[1]), String(body.choice ?? ''), { by: '主人', source: 'web' }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/)))return jsonResponse(res, 200, await config.schedulingSessions.approvePlan(decodeURIComponent(match[1])));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/dispatch-plan$/))) return jsonResponse(res, 200, await dispatchDesignPlanAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/messages$/))) return jsonResponse(res, 200, await config.schedulingSessions.send(decodeURIComponent(match[1]), body.text, { interrupt: body.interrupt === true, attachments: Array.isArray(body.attachments) ? body.attachments : [] }));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/rules\/([^/]+)$/))) return jsonResponse(res, 200, await saveRule(config, body, decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/rules\/([^/]+)\/(run|pause|resume)$/))) {

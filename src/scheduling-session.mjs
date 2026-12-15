@@ -27,6 +27,8 @@ import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom,
 import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
 import { ROOT_NODE } from './dag-run.mjs';
 import { createDagService, createDagFromPassphrase, parseDispatchPassphrase } from './dag-service.mjs';
+import { loadNativePlan, assertDesignCoverage } from './dag-plan.mjs';
+import { createPlanDigest } from './vibe-plan.mjs';
 import { assertDispatchWorkspace, assertWorkerStartWorkspace } from './dag-wiring.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { resolveProjectWorkspace } from './projects.mjs';
@@ -2053,6 +2055,11 @@ ${manifest}`;
     return toPublicSession(record);
   }
 
+  async dispatchPlan(id, { planId = null, source = 'web', store = null } = {}) {
+    const dispatchStore = store || (this._designDispatchStore ||= createDesignDispatchStore({ root: this.archive?.root || null }));
+    return dispatchDesignPlan({ sessions: this, sessionId: String(id || ''), store: dispatchStore, planId, source, now: () => this.now() });
+  }
+
   async close(id) {
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
@@ -3163,4 +3170,400 @@ ${manifest}`;
     this.sessions.delete(record.id);
     try { record.child?.kill('SIGTERM'); } catch {}
   }
+}
+
+// ---- #1010 设计会话确认计划后一键派发调度会话 ----
+const DISPATCH_PLAN_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const DISPATCH_PLAN_PATH_RE = /(?:^|[^A-Za-z0-9_-])docs[\\/]dag-plans[\\/]([a-z0-9]+(?:-[a-z0-9]+)*)\.json\b/gi;
+
+function normalizeDispatchProject(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  try { return realpathSync(raw); } catch { return path.resolve(raw); }
+}
+
+function sameDispatchProject(left, right) {
+  const a = normalizeDispatchProject(left);
+  const b = normalizeDispatchProject(right);
+  return Boolean(a && b && a === b);
+}
+
+export function buildDispatchPassphrase({ planId, planDigest }) {
+  const id = String(planId || '').trim();
+  const digest = String(planDigest || '').trim();
+  return digest
+    ? `按已确认计划 docs/dag-plans/${id}.json 建链派发。planDigest: ${digest}`
+    : `按已确认计划 docs/dag-plans/${id}.json 建链派发。`;
+}
+
+export function createDesignDispatchStore({ root = null } = {}) {
+  const file = root ? path.join(root, 'design-dispatches.json') : null;
+  const byKey = new Map();
+  const inFlight = new Map();
+  let lastMtimeMs = -1;
+
+  const keyOf = (project, planId, planDigest) => `${normalizeDispatchProject(project)}::${String(planId || '')}::${String(planDigest || '')}`;
+
+  const syncFromDisk = () => {
+    if (!file) return;
+    let mtimeMs = -1;
+    try { mtimeMs = statSync(file).mtimeMs; } catch { return; }
+    if (mtimeMs === lastMtimeMs) return;
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      const entries = parsed && typeof parsed === 'object' && parsed.byKey && typeof parsed.byKey === 'object' ? parsed.byKey : {};
+      byKey.clear();
+      for (const [k, v] of Object.entries(entries)) {
+        if (v && typeof v === 'object' && v.targetSessionId) byKey.set(k, v);
+      }
+      lastMtimeMs = mtimeMs;
+    } catch { /* 损坏文件不阻塞读取，保持现有内存态 */ }
+  };
+
+  const persist = () => {
+    if (!file) return;
+    try {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmp, JSON.stringify({ version: 1, byKey: Object.fromEntries(byKey) }, null, 2), { mode: 0o600 });
+      renameSync(tmp, file);
+      try { lastMtimeMs = statSync(file).mtimeMs; } catch { lastMtimeMs = -1; }
+    } catch { console.error('[design-dispatch] 派发记录写入失败，仅保留在内存'); }
+  };
+
+  return {
+    keyOf,
+    inFlight,
+    get(project, planId, planDigest) {
+      if (!project || !planId || !planDigest) return null;
+      syncFromDisk();
+      return byKey.get(keyOf(project, planId, planDigest)) || null;
+    },
+    set(record) {
+      if (!record?.project || !record?.planId || !record?.planDigest) return record;
+      syncFromDisk();
+      byKey.set(keyOf(record.project, record.planId, record.planDigest), record);
+      persist();
+      return record;
+    },
+  };
+}
+
+function inferDesignPlanId(session) {
+  const artifacts = Array.isArray(session?.artifacts) ? session.artifacts : [];
+  for (let i = artifacts.length - 1; i >= 0; i -= 1) {
+    const candidate = typeof artifacts[i] === 'string' ? artifacts[i] : String(artifacts[i]?.path || '');
+    const m = candidate.match(/(?:^|[\\/])docs[\\/]dag-plans[\\/]([a-z0-9]+(?:-[a-z0-9]+)*)\.json$/i);
+    if (m) return m[1].toLowerCase();
+  }
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const text = String(messages[i]?.text || '');
+    if (!text) continue;
+    let last = null;
+    for (const m of text.matchAll(DISPATCH_PLAN_PATH_RE)) last = m[1].toLowerCase();
+    if (last) return last;
+  }
+  if (session?.designConfirm?.status === 'confirmed') {
+    const confirmId = String(session.designConfirm.planId || '').trim().toLowerCase();
+    if (DISPATCH_PLAN_ID.test(confirmId)) return confirmId;
+  }
+  return null;
+}
+
+export function resolveDesignSessionPlan(session, { planId = null } = {}) {
+  const rawProject = String(session?.project || session?.cwd || '').trim();
+  if (!rawProject || !path.isAbsolute(rawProject)) {
+    return { ok: false, code: 'PROJECT_MISSING', planId: null, planTitle: null, planDigest: null, reason: '还不能派发：设计会话缺少有效项目工作区' };
+  }
+  const projectRoot = normalizeDispatchProject(rawProject);
+  const explicit = planId != null ? String(planId).trim().toLowerCase() : null;
+  if (explicit && !DISPATCH_PLAN_ID.test(explicit)) {
+    return { ok: false, code: 'INVALID_PLAN_ID', planId: explicit, planTitle: null, planDigest: null, reason: '还不能派发：计划编号格式无效' };
+  }
+  const resolvedId = explicit || inferDesignPlanId(session);
+  if (!resolvedId) {
+    return { ok: false, code: 'PLAN_MISSING', planId: null, planTitle: null, planDigest: null, reason: '还不能派发：计划文件尚未落盘（落盘与登记完成后自动变绿）' };
+  }
+  const planFile = path.join(projectRoot, 'docs', 'dag-plans', `${resolvedId}.json`);
+  if (!existsSync(planFile)) {
+    return { ok: false, code: 'PLAN_MISSING', planId: resolvedId, planTitle: null, planDigest: null, reason: `还不能派发：计划文件尚未落盘（docs/dag-plans/${resolvedId}.json）` };
+  }
+  let rawPlan;
+  try { rawPlan = JSON.parse(readFileSync(planFile, 'utf8')); }
+  catch {
+    return { ok: false, code: 'PLAN_INVALID', planId: resolvedId, planTitle: null, planDigest: null, reason: '还不能派发：计划文件不是合法 JSON' };
+  }
+  if (!rawPlan || Array.isArray(rawPlan) || typeof rawPlan !== 'object') {
+    return { ok: false, code: 'PLAN_INVALID', planId: resolvedId, planTitle: null, planDigest: null, reason: '还不能派发：计划文件格式无效' };
+  }
+  const planTitle = typeof rawPlan.title === 'string' && rawPlan.title.trim() ? rawPlan.title.trim() : resolvedId;
+  if (rawPlan.status !== 'confirmed') {
+    return { ok: false, code: 'PLAN_NOT_CONFIRMED', planId: resolvedId, planTitle, planDigest: null, reason: '还不能派发：计划文件还没标记为已确认（落盘与登记完成后自动变绿）' };
+  }
+  let loaded;
+  try {
+    loaded = loadNativePlan({ projectRoot, planId: resolvedId });
+    if (loaded.designBaseline) {
+      assertDesignCoverage({ designBaseline: loaded.designBaseline, nodes: loaded.nodes });
+      if (!loaded.designBaseline.manifest.fallbackVerifierPath || loaded.designBaseline.manifest.fallbackVerifierPath === loaded.designBaseline.manifest.verifierPath) {
+        throw new Error('UI 计划缺少独立备用采集 verifier');
+      }
+    }
+  } catch (error) {
+    return { ok: false, code: error?.code || 'PLAN_INVALID', planId: resolvedId, planTitle, planDigest: null, reason: `还不能派发：计划预检未通过（${safeMessage(error)}）` };
+  }
+  const planDigest = createPlanDigest({ ...loaded, authorizationSnapshot: null });
+  return {
+    ok: true,
+    projectRoot,
+    planId: resolvedId,
+    planTitle: loaded.plan?.title || planTitle,
+    planDigest,
+    planPath: `docs/dag-plans/${resolvedId}.json`,
+    passphrase: buildDispatchPassphrase({ planId: resolvedId, planDigest }),
+  };
+}
+
+export function evaluateDesignDispatchReadiness(session, { store = null, planId = null } = {}) {
+  if (!session || (session.kind || 'scheduling') !== 'design') return null;
+  const plan = resolveDesignSessionPlan(session, { planId });
+  const project = session.project || session.cwd || '';
+  if (session.planApproved !== true) {
+    return {
+      status: 'unapproved',
+      ready: false,
+      color: 'grey',
+      dispatched: false,
+      reason: '还不能派发：尚未确认计划并放行落盘',
+      planId: plan.planId || null,
+      planTitle: plan.planTitle || null,
+      planDigest: plan.planDigest || null,
+      planReady: plan.ok === true,
+      planReason: plan.ok ? '' : plan.reason,
+      targetSessionId: null,
+      targetSessionTitle: null,
+      dispatchedAt: null,
+    };
+  }
+  if (['closing', 'closed'].includes(session.status)) {
+    return {
+      status: 'blocked',
+      ready: false,
+      color: 'grey',
+      dispatched: false,
+      reason: '还不能派发：设计会话已关闭',
+      planId: plan.planId || null,
+      planTitle: plan.planTitle || null,
+      planDigest: plan.planDigest || null,
+      planReady: plan.ok === true,
+      planReason: plan.ok ? '' : plan.reason,
+      targetSessionId: null,
+      targetSessionTitle: null,
+      dispatchedAt: null,
+    };
+  }
+  if (Array.isArray(session.decisions) && session.decisions.some(card => card?.status === 'pending')) {
+    return {
+      status: 'blocked',
+      ready: false,
+      color: 'grey',
+      dispatched: false,
+      reason: '还不能派发：还有未决定的产品决策卡',
+      planId: plan.planId || null,
+      planTitle: plan.planTitle || null,
+      planDigest: plan.planDigest || null,
+      planReady: plan.ok === true,
+      planReason: plan.ok ? '' : plan.reason,
+      targetSessionId: null,
+      targetSessionTitle: null,
+      dispatchedAt: null,
+    };
+  }
+  if (!plan.ok) {
+    return {
+      status: 'blocked',
+      ready: false,
+      color: 'grey',
+      dispatched: false,
+      code: plan.code,
+      reason: plan.reason,
+      planId: plan.planId || null,
+      planTitle: plan.planTitle || null,
+      planDigest: null,
+      planReady: false,
+      planReason: plan.reason,
+      targetSessionId: null,
+      targetSessionTitle: null,
+      dispatchedAt: null,
+    };
+  }
+  const existing = store?.get(project, plan.planId, plan.planDigest) || null;
+  if (existing) {
+    return {
+      status: 'dispatched',
+      ready: false,
+      color: 'grey',
+      dispatched: true,
+      reason: '',
+      planId: plan.planId,
+      planTitle: plan.planTitle,
+      planDigest: plan.planDigest,
+      planReady: true,
+      planReason: '',
+      targetSessionId: existing.targetSessionId,
+      targetSessionTitle: existing.targetSessionTitle || '',
+      targetCreated: Boolean(existing.targetCreated),
+      dispatchedAt: existing.dispatchedAt || null,
+    };
+  }
+  return {
+    status: 'ready',
+    ready: true,
+    color: 'green',
+    dispatched: false,
+    reason: '',
+    planId: plan.planId,
+    planTitle: plan.planTitle,
+    planDigest: plan.planDigest,
+    planReady: true,
+    planReason: '',
+    targetSessionId: null,
+    targetSessionTitle: null,
+    dispatchedAt: null,
+  };
+}
+
+function isClosedTargetError(error) {
+  const status = Number(error?.status || 0);
+  const msg = String(error?.message || '');
+  if (status === 404) return true;
+  if (status === 409 && /已关闭|不存在|closed/i.test(msg)) return true;
+  return /会话已关闭|会话不存在/.test(msg);
+}
+
+export async function dispatchDesignPlan({ sessions, sessionId, store, designConfirm = null, planId = null, source = 'web', now = () => new Date() }) {
+  if (!sessions || typeof sessions.list !== 'function') throw new SchedulingSessionError('会话通道不可用', { status: 503 });
+  const allSessions = await sessions.list();
+  const rawSession = (Array.isArray(allSessions) ? allSessions : []).find(item => item?.id === sessionId);
+  if (!rawSession) throw new SchedulingSessionError('会话不存在（已关闭的会话请先在已归档列表继续）', { status: 404 });
+  const session = designConfirm && typeof designConfirm.annotate === 'function'
+    ? designConfirm.annotate([rawSession])[0]
+    : rawSession;
+  if ((session.kind || 'scheduling') !== 'design') throw new SchedulingSessionError('只有设计会话支持派发调度会话', { status: 400 });
+  if (['closing', 'closed'].includes(session.status)) throw new SchedulingSessionError('设计会话已关闭，无法派发', { status: 409 });
+  if (session.planApproved !== true) throw new SchedulingSessionError('还不能派发：请先确认计划并放行落盘', { status: 409 });
+  if (Array.isArray(session.decisions) && session.decisions.some(card => card?.status === 'pending')) {
+    throw new SchedulingSessionError('还不能派发：还有未决定的产品决策卡', { status: 409 });
+  }
+  const plan = resolveDesignSessionPlan(session, { planId });
+  if (!plan.ok) throw new SchedulingSessionError(plan.reason, { status: 409 });
+
+  const project = session.project || session.cwd;
+  const activeStore = store || createDesignDispatchStore();
+  const existing = activeStore.get(project, plan.planId, plan.planDigest);
+  if (existing) {
+    return {
+      ok: true,
+      idempotent: true,
+      dispatched: true,
+      created: false,
+      planId: plan.planId,
+      planTitle: plan.planTitle,
+      planDigest: plan.planDigest,
+      passphrase: existing.passphrase || plan.passphrase,
+      targetSessionId: existing.targetSessionId,
+      targetSessionTitle: existing.targetSessionTitle || '',
+      dispatchedAt: existing.dispatchedAt,
+      designDispatch: evaluateDesignDispatchReadiness(session, { store: activeStore, planId: plan.planId }),
+    };
+  }
+
+  const key = activeStore.keyOf(project, plan.planId, plan.planDigest);
+  if (activeStore.inFlight.has(key)) {
+    const settled = await activeStore.inFlight.get(key);
+    return {
+      ...settled,
+      idempotent: true,
+      created: false,
+      designDispatch: evaluateDesignDispatchReadiness(session, { store: activeStore, planId: plan.planId }),
+    };
+  }
+
+  const run = (async () => {
+    const candidates = (Array.isArray(allSessions) ? allSessions : [])
+      .filter(item => item
+        && item.id !== session.id
+        && (item.kind || 'scheduling') === 'scheduling'
+        && item.workerSession !== true
+        && !['closing', 'closed', 'error'].includes(item.status)
+        && sameDispatchProject(item.project || item.cwd, project))
+      .sort((a, b) => Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0));
+
+    let target = candidates[0] || null;
+    let created = false;
+
+    const createSchedulingSession = async closedPrevious => {
+      if (typeof sessions.start !== 'function') throw new SchedulingSessionError('当前无法新建调度会话', { status: 503 });
+      try {
+        const started = await sessions.start({ kind: 'scheduling', project, prompt: plan.passphrase });
+        created = true;
+        return started;
+      } catch (startError) {
+        const status = Number(startError?.status);
+        const code = status >= 400 && status < 600 ? status : 502;
+        const msg = closedPrevious
+          ? `调度会话已关闭且新建失败：${safeMessage(startError)}`
+          : `新建调度会话失败：${safeMessage(startError)}`;
+        throw new SchedulingSessionError(msg, { status: code });
+      }
+    };
+
+    if (target) {
+      if (typeof sessions.send !== 'function') throw new SchedulingSessionError('会话发送通道不可用', { status: 503 });
+      try {
+        const delivered = await sessions.send(target.id, plan.passphrase);
+        target = delivered?.id ? delivered : target;
+      } catch (sendError) {
+        if (!isClosedTargetError(sendError)) throw sendError;
+        target = await createSchedulingSession(true);
+      }
+    } else {
+      target = await createSchedulingSession(false);
+    }
+
+    const targetTitle = String(target?.title || '').trim() || `${path.basename(project)} 调度`;
+    const record = {
+      designSessionId: session.id,
+      project: normalizeDispatchProject(project),
+      planId: plan.planId,
+      planTitle: plan.planTitle,
+      planDigest: plan.planDigest,
+      passphrase: plan.passphrase,
+      targetSessionId: target.id,
+      targetSessionTitle: targetTitle,
+      targetCreated: created,
+      dispatchedAt: now().toISOString(),
+      source,
+    };
+    activeStore.set(record);
+    return {
+      ok: true,
+      idempotent: false,
+      dispatched: true,
+      created,
+      planId: plan.planId,
+      planTitle: plan.planTitle,
+      planDigest: plan.planDigest,
+      passphrase: plan.passphrase,
+      targetSessionId: target.id,
+      targetSessionTitle: targetTitle,
+      dispatchedAt: record.dispatchedAt,
+      designDispatch: evaluateDesignDispatchReadiness(session, { store: activeStore, planId: plan.planId }),
+    };
+  })();
+
+  activeStore.inFlight.set(key, run);
+  try { return await run; }
+  finally { activeStore.inFlight.delete(key); }
 }

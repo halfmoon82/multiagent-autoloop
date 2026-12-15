@@ -379,7 +379,9 @@ export function decisionCardNodes(session, onPick, drafts = new Map()) {
   return nodes;
 }
 const decisionKeyOf = entry => JSON.stringify([(entry?.decisions || []).map(item => `${item.id}:${item.status}`), (entry?.decisionRejects || []).map(item => item.id),
-  entry?.upgrade ? `${entry.upgrade.status}:${entry.upgrade.error || ''}` : '', entry?.closeoutAsk ? `${entry.closeoutAsk.status}:${entry.closeoutAsk.error || ''}` : '']);
+  entry?.upgrade ? `${entry.upgrade.status}:${entry.upgrade.error || ''}` : '', entry?.closeoutAsk ? `${entry.closeoutAsk.status}:${entry.closeoutAsk.error || ''}` : '',
+  entry?.designChallenge ? `${entry.designChallenge.status}:${entry.designChallenge.ready}:${entry.designChallenge.round || 0}` : '',
+  entry?.designDispatch ? `${entry.designDispatch.status}:${entry.designDispatch.ready}:${entry.designDispatch.planDigest || ''}:${entry.designDispatch.targetSessionId || ''}:${entry.designDispatch.reason || ''}` : '']);
 
 // 新建页默认态提示（设计稿 ①，与网页同文案）。
 // design:newsession-attach —— 新建会话与会话内 composer 共用的附件读取与多选口径（单个 5MB、合计 30MB，与网页一致）。
@@ -963,20 +965,22 @@ export function mount(ctx) {
     detailActions.replaceChildren(...(row ? [row] : []), ...permissionCards(state.session), ...decisions, ...upgrade, ...closeoutAsk);
   }
 
-  // 决策卡与设计挑战状态：会话投影只放行既定展示字段，这里从同一次会话读取的原始响应里按 id 捕获（不多打请求）。
+  // 决策卡、设计挑战与一键派发状态：会话投影只放行既定展示字段，这里从同一次会话读取的原始响应里按 id 捕获（不多打请求）。
   const rawDecisions = new Map();
-  const decisionsFor = id => rawDecisions.get(id) || { decisions: [], decisionRejects: [], designChallenge: null };
+  const dispatchUiMap = new Map();
+  const decisionsFor = id => rawDecisions.get(id) || { decisions: [], decisionRejects: [], designChallenge: null, designDispatch: null };
   const captureDecisions = payload => {
     const list = Array.isArray(payload) ? payload : (Array.isArray(payload?.sessions) ? payload.sessions : []);
     rawDecisions.clear();
     for (const item of list) {
-      if (item && typeof item.id === 'string' && (Array.isArray(item.decisions) || Array.isArray(item.decisionRejects) || item.upgrade || item.closeoutAsk || item.designChallenge)) {
+      if (item && typeof item.id === 'string' && (Array.isArray(item.decisions) || Array.isArray(item.decisionRejects) || item.upgrade || item.closeoutAsk || item.designChallenge || item.designDispatch)) {
         rawDecisions.set(item.id, {
           decisions: Array.isArray(item.decisions) ? item.decisions : [],
           decisionRejects: Array.isArray(item.decisionRejects) ? item.decisionRejects : [],
           upgrade: item.kind === 'normal' && item.upgrade && typeof item.upgrade === 'object' ? item.upgrade : null,
           closeoutAsk: item.closeoutAsk && typeof item.closeoutAsk === 'object' ? item.closeoutAsk : null,
           designChallenge: item.kind === 'design' && item.designChallenge && typeof item.designChallenge === 'object' ? item.designChallenge : null,
+          designDispatch: item.kind === 'design' && item.designDispatch && typeof item.designDispatch === 'object' ? item.designDispatch : null,
         });
       }
     }
@@ -1111,19 +1115,24 @@ export function mount(ctx) {
     }
   }
 
-  // 设计会话顶栏并列按钮：「启动设计挑战」（灰/绿系统判断 + 原因 + 三棒进度）与「确认计划 · 放行落盘」。
+  // 设计会话顶栏并列按钮：「启动设计挑战」（灰/绿系统判断 + 原因 + 三棒进度）；另一位置按是否已放行二选一显示「确认计划 · 放行落盘」或「派发调度会话」。
   function designActionsRow(session) {
-    const challenge = decisionsFor(session.id).designChallenge || session.designChallenge || null;
-    const enriched = challenge ? { ...session, designChallenge: challenge } : session;
-    const items = smodel ? smodel.designSessionActions(enriched) : [];
+    const entry = decisionsFor(session.id);
+    const challenge = entry.designChallenge || session.designChallenge || null;
+    const dispatch = entry.designDispatch || session.designDispatch || null;
+    const enriched = (challenge || dispatch)
+      ? { ...session, ...(challenge ? { designChallenge: challenge } : {}), ...(dispatch ? { designDispatch: dispatch } : {}) }
+      : session;
+    const items = smodel ? smodel.designSessionActions(enriched, { dispatchUi: dispatchUiMap.get(session.id) || null }) : [];
     if (!items.length) return null;
     const wrap = node('div', { className: 'sessions-design-wrap', attrs: { 'data-design-wrap': session.id } });
     wrap.style.margin = '0';
     const row = node('div', { className: 'sessions-design-actions', attrs: { 'data-design-actions': session.id } });
-    if (challenge) row.style.marginTop = '0';
+    if (challenge || dispatch) row.style.marginTop = '0';
     let challengeAction = null;
+    let dispatchAction = null;
     for (const action of items) {
-      const extraCls = action.id === 'design-challenge'
+      const extraCls = (action.id === 'design-challenge' || action.id === 'dispatch-plan')
         ? (action.color === 'green' ? ' challenge-green' : ' challenge-grey')
         : (action.primary ? ' primary' : '');
       const attrs = { 'data-action': action.id, 'data-session-id': session.id };
@@ -1132,6 +1141,11 @@ export function mount(ctx) {
         attrs['data-challenge-status'] = action.status || 'blocked';
         challengeAction = action;
       }
+      if (action.id === 'dispatch-plan') {
+        attrs['data-dispatch-color'] = action.color || 'grey';
+        attrs['data-dispatch-state'] = action.state || 'dispatch-gray';
+        dispatchAction = action;
+      }
       const button = node('button', {
         type: 'button',
         className: `sessions-design-btn${extraCls}`,
@@ -1139,21 +1153,64 @@ export function mount(ctx) {
         text: action.label,
       });
       if (action.disabled) button.disabled = true;
-      if (challenge) {
+      if (action.id === 'dispatch-plan' && action.state === 'dispatching') button.style.opacity = '0.6';
+      if (challenge || dispatch) {
         button.style.fontSize = '11px';
         button.style.padding = '3px 6px';
         button.style.minHeight = '28px';
         button.style.lineHeight = '1.15';
       }
-      if (action.id === 'design-challenge' && action.reason) button.title = action.reason;
+      if ((action.id === 'design-challenge' || action.id === 'dispatch-plan') && action.reason) button.title = action.reason;
       button.addEventListener('click', event => {
         event.stopPropagation();
         if (action.id === 'approve-plan') void approvePlan(session, button);
         if (action.id === 'design-challenge' && !button.disabled) void triggerDesignChallenge(session, button);
+        if (action.id === 'dispatch-plan' && !button.disabled) void triggerDesignDispatch(session, button);
       });
       row.appendChild(button);
     }
     wrap.appendChild(row);
+    if (dispatchAction) {
+      let banner = null;
+      if (dispatchAction.state === 'dispatch-gray' && dispatchAction.reason) {
+        banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.reason });
+        banner.style.color = '#8a5a00';
+      } else if (dispatchAction.state === 'dispatch-green' && dispatchAction.hint) {
+        banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.hint });
+        banner.style.color = '#0a7d32';
+      } else if (dispatchAction.state === 'dispatched') {
+        const label = dispatchAction.targetSessionTitle || (dispatchAction.targetSessionId ? dispatchAction.targetSessionId.slice(0, 8) : '调度会话');
+        const children = [node('span', { text: `计划已交给调度会话「${label}」` })];
+        if (dispatchAction.targetSessionId) {
+          children.push(node('span', { text: ' · ' }));
+          const jump = node('button', {
+            type: 'button',
+            className: 'sessions-design-btn',
+            attrs: { 'data-action': 'open-dispatched-session', 'data-target-session': dispatchAction.targetSessionId },
+            text: '打开调度会话',
+          });
+          jump.style.padding = '1px 6px';
+          jump.style.fontSize = '11px';
+          jump.style.minHeight = '22px';
+          jump.addEventListener('click', event => {
+            event.stopPropagation();
+            void openDispatchedSession(dispatchAction.targetSessionId);
+          });
+          children.push(jump);
+        }
+        banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state } }, children);
+        banner.style.color = '#0a7d32';
+      } else if (dispatchAction.state === 'dispatch-failed' && dispatchAction.error) {
+        banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: `没派出去：${dispatchAction.error}` });
+        banner.style.color = '#b00020';
+      }
+      if (banner) {
+        banner.style.margin = '4px 0 0';
+        banner.style.fontSize = '11px';
+        banner.style.lineHeight = '1.35';
+        wrap.appendChild(banner);
+      }
+    }
     if (challengeAction?.reason) {
       const reasonBox = node('div', {
         className: 'sessions-challenge-reason',
@@ -1186,7 +1243,46 @@ export function mount(ctx) {
       }
       wrap.appendChild(strip);
     }
-    return challengeAction ? wrap : row;
+    return (challengeAction || dispatchAction) ? wrap : row;
+  }
+
+  async function triggerDesignDispatch(session, button) {
+    if (!write) return;
+    if (dispatchUiMap.get(session.id)?.dispatching) return;
+    dispatchUiMap.set(session.id, { dispatching: true, error: '' });
+    if (button) button.disabled = true;
+    applyFilters();
+    if (state.view === 'detail' && state.session?.id === session.id) renderDetailActions();
+    try {
+      const data = await write.dispatchPlan(session.id);
+      dispatchUiMap.delete(session.id);
+      const entry = decisionsFor(session.id);
+      if (data?.designDispatch) rawDecisions.set(session.id, { ...entry, designDispatch: data.designDispatch });
+      state.decisionKey = decisionKeyOf(decisionsFor(session.id));
+      ctx.hooks?.haptic?.success?.();
+      showBanner('');
+      applyFilters();
+      if (state.view === 'detail' && state.session?.id === session.id) renderDetailActions();
+      void (state.view === 'detail' ? refreshDetail({ force: true }) : load({ quiet: true }));
+    } catch (error) {
+      dispatchUiMap.set(session.id, { dispatching: false, error: error?.message || '请重试' });
+      applyFilters();
+      if (state.view === 'detail' && state.session?.id === session.id) renderDetailActions();
+    }
+  }
+
+  async function openDispatchedSession(targetId) {
+    if (!targetId) return;
+    let target = (state.snapshot?.sessions || []).find(item => item.id === targetId) || null;
+    if (!target) {
+      await load({ quiet: true });
+      target = (state.snapshot?.sessions || []).find(item => item.id === targetId) || null;
+    }
+    if (target) {
+      await openSession(target);
+    } else {
+      showBanner('未找到对应的进行中调度会话，可能已归档。');
+    }
   }
 
   async function triggerDesignChallenge(session, button) {
@@ -1221,10 +1317,21 @@ export function mount(ctx) {
       await write.approvePlan(session.id);
       for (const item of state.snapshot?.sessions || []) if (item.id === session.id) item.planApproved = true;
       session.planApproved = true;
+      dispatchUiMap.delete(session.id);
+      const entry = decisionsFor(session.id);
+      if (entry.designDispatch) {
+        const prev = entry.designDispatch;
+        const nextDispatch = prev.planReady
+          ? { ...prev, status: 'ready', ready: true, color: 'green', reason: '' }
+          : { ...prev, status: 'blocked', ready: false, color: 'grey', reason: prev.planReason || '还不能派发：计划文件还没标记为已确认（落盘与登记完成后自动变绿）' };
+        rawDecisions.set(session.id, { ...entry, designDispatch: nextDispatch });
+        state.decisionKey = decisionKeyOf(decisionsFor(session.id));
+      }
       showBanner('');
       ctx.hooks?.haptic?.success?.();
       applyFilters();
       if (state.view === 'detail' && state.session?.id === session.id) renderDetailActions();
+      if (entry.designDispatch) void (state.view === 'detail' ? refreshDetail({ force: true }) : load({ quiet: true }));
     } catch (error) {
       showBanner(`放行落盘失败：${error?.message || '请重试'}`);
       button.disabled = false;
