@@ -410,6 +410,36 @@ test('三态映射契约：authorized→granted、denied→denied、notDetermine
   await app.notifier.refreshNotificationPermission();
   assert.equal(app.getStateSnapshot().notificationPermission, 'granted');
   assert.ok(fake.getTray().menu.template.some(item => item.label?.includes('通知：已授权')));
+  await app.notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 2, '恢复授权后补发此前未能投递的待办');
+  fake.notifications[1].emit('failed', null, 'delivery failed');
+  assert.equal(app.getStateSnapshot().notificationPermission, 'granted', '投递错误不等于权限被拒');
+  await app.notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 3, '系统报告投递失败后允许恢复再试');
+});
+
+test('首次待办汇总未发出后恢复授权会补发', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer();
+  t.after(() => server.close());
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({ bindCode: server.createBinding().qrPayload, deviceName: 'Mac' });
+  server.setState({ cards: [{ id: 1, state: 'open', title: '待办', createdAt: '2026-12-13T01:00:00Z' }] });
+  const fake = createFakeElectron({ userDataDir: dir });
+  const notifier = createDesktopNotificationCenter({ bindingStore, tabManager: createTabManager({ bindingStore, electron: fake.electron }), electron: fake.electron, pollIntervalMs: 0, checkNotificationPermission: () => 'denied' });
+  await notifier.refreshNotificationPermission();
+  await notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 0);
+  notifier.setNotificationPermission('granted');
+  await notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 1);
+  assert.match(fake.notifications[0].options.title, /汇总/);
+  fake.notifications[0].emit('failed', null, 'delivery failed');
+  notifier.setNotificationPermission('granted');
+  await notifier.pollConsole(con.id);
+  assert.equal(fake.notifications.length, 2, '系统报告汇总投递失败后可重试');
 });
 
 test('权限三态提示与菜单一致：探针不可用显示「无法确认通知权限」而非「已开启」，一键打开系统通知设置', async t => {
