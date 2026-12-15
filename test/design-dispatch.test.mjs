@@ -411,3 +411,126 @@ test('mobile write client dispatchPlan & Mac desktopDevicePath whitelist', async
     null,
   );
 });
+
+test('design dispatch does not fall back to unrelated latest confirmed plan in docs/dag-plans or unconfirmed designConfirm', async t => {
+  const root = mkdtempSync(path.resolve('.design-dispatch-no-fallback-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const repo = path.join(root, 'demo-project');
+  initGitRepo(repo);
+
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: { codex: { name: 'Codex', use: 'codex' } },
+    rules: [{ name: 'demo-rule', cwd: repo, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' }],
+  }));
+
+  const hub = await fakeHub((_req, res) => json(res, {
+    seq: 1,
+    totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 },
+    spending: { today: { rounds: 0, tokens: 0, cost: 0, missingCost: 0 } },
+    cards: [], agents: [], channels: [], lines: [], runs: [], timers: [], hasMore: false,
+  }));
+  t.after(() => close(hub.server));
+
+  // Unrelated confirmed plan written in docs/dag-plans by another session
+  const unrelatedPlanId = '2026-12-03-unrelated-confirmed';
+  writePlan(repo, unrelatedPlanId, { status: 'confirmed', title: '他会话已确认计划' });
+
+  const sentCalls = [];
+  const startCalls = [];
+  const designSess = makeSession({
+    id: 'sess-design-unlinked',
+    project: repo,
+    planApproved: true,
+    artifacts: [],
+    messages: [{ role: 'agent', text: '本会话只讨论需求，尚未落盘计划文件。', at: '2026-12-15T05:01:00Z' }],
+  });
+  const schedExisting = makeSession({
+    id: 'sess-sched-existing',
+    kind: 'scheduling',
+    project: repo,
+    title: 'demo-project 调度',
+    status: 'idle',
+  });
+  const liveSessions = [designSess, schedExisting];
+
+  let designConfirmView = null;
+  const designConfirm = {
+    annotate(list) {
+      return list.map(s => (s.id === designSess.id && designConfirmView ? { ...s, designConfirm: designConfirmView } : s));
+    },
+  };
+
+  const sessions = {
+    async list() { return liveSessions; },
+    async listArchived() { return []; },
+    async send(id, text) { sentCalls.push({ id, text }); return schedExisting; },
+    async start(opts) { startCalls.push(opts); return schedExisting; },
+    async restoreFromHub() {},
+    dispose() {},
+  };
+
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret-test',
+    root,
+    rulesFile,
+    projectRoots: [root],
+    designConfirm,
+    optEnvironment: () => ({ platforms: [], settings: {}, detours: [] }),
+  }, sessions);
+  const baseUrl = await listen(server);
+  t.after(() => close(server));
+
+  // 1. No session-scoped plan reference: unrelated latest confirmed plan in docs/dag-plans must stay grey & reject dispatch
+  const list1 = await (await fetch(`${baseUrl}/api/scheduling-sessions`)).json();
+  const item1 = list1.find(s => s.id === designSess.id);
+  assert.equal(item1.designDispatch.ready, false);
+  assert.equal(item1.designDispatch.color, 'grey');
+  assert.equal(item1.designDispatch.code, 'PLAN_MISSING');
+  assert.equal(item1.designDispatch.planId, null);
+  assert.match(item1.designDispatch.reason, /^还不能派发：/);
+
+  const post1 = await fetch(`${baseUrl}/api/scheduling-sessions/${designSess.id}/dispatch-plan`, {
+    method: 'POST', headers: WEB_HEADERS, body: '{}',
+  });
+  assert.equal(post1.status, 409);
+  assert.equal(sentCalls.length, 0);
+  assert.equal(startCalls.length, 0);
+
+  // 2. Pending (auto-scanned, unconfirmed) designConfirm pointing at unrelated plan must ALSO stay grey & reject dispatch
+  designConfirmView = { status: 'pending', planId: unrelatedPlanId, digest: 'abc123' };
+  const list2 = await (await fetch(`${baseUrl}/api/scheduling-sessions`)).json();
+  const item2 = list2.find(s => s.id === designSess.id);
+  assert.equal(item2.designDispatch.ready, false);
+  assert.equal(item2.designDispatch.color, 'grey');
+  assert.equal(item2.designDispatch.planId, null);
+
+  const post2 = await fetch(`${baseUrl}/api/scheduling-sessions/${designSess.id}/dispatch-plan`, {
+    method: 'POST', headers: WEB_HEADERS, body: '{}',
+  });
+  assert.equal(post2.status, 409);
+  assert.equal(sentCalls.length, 0);
+  assert.equal(startCalls.length, 0);
+
+  // 3. Explicitly confirmed designConfirm on THIS session makes GET and POST agree and dispatch cleanly
+  const ownPlanId = '2026-12-15-own-confirmed';
+  writePlan(repo, ownPlanId, { status: 'confirmed', title: '本会话设计稿对应计划' });
+  designConfirmView = { status: 'confirmed', planId: ownPlanId, digest: 'def456' };
+  const list3 = await (await fetch(`${baseUrl}/api/scheduling-sessions`)).json();
+  const item3 = list3.find(s => s.id === designSess.id);
+  assert.equal(item3.designDispatch.ready, true);
+  assert.equal(item3.designDispatch.color, 'green');
+  assert.equal(item3.designDispatch.planId, ownPlanId);
+
+  const post3 = await fetch(`${baseUrl}/api/scheduling-sessions/${designSess.id}/dispatch-plan`, {
+    method: 'POST', headers: WEB_HEADERS, body: '{}',
+  });
+  assert.equal(post3.status, 200);
+  const body3 = await post3.json();
+  assert.equal(body3.planId, ownPlanId);
+  assert.equal(sentCalls.length, 1);
+  assert.equal(parseDispatchPassphrase(sentCalls[0].text).planId, ownPlanId);
+});

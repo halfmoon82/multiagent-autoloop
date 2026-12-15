@@ -786,6 +786,7 @@ async function dispatchDesignPlanAction(config, sessionId, body, { source }) {
     sessions: config.schedulingSessions,
     sessionId,
     store: getDesignDispatchStore(config),
+    designConfirm: config.designConfirm || null,
     planId,
     source,
   });

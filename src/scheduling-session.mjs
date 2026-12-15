@@ -3249,7 +3249,7 @@ export function createDesignDispatchStore({ root = null } = {}) {
   };
 }
 
-function inferDesignPlanId(session, projectRoot) {
+function inferDesignPlanId(session) {
   const artifacts = Array.isArray(session?.artifacts) ? session.artifacts : [];
   for (let i = artifacts.length - 1; i >= 0; i -= 1) {
     const candidate = typeof artifacts[i] === 'string' ? artifacts[i] : String(artifacts[i]?.path || '');
@@ -3264,21 +3264,11 @@ function inferDesignPlanId(session, projectRoot) {
     for (const m of text.matchAll(DISPATCH_PLAN_PATH_RE)) last = m[1].toLowerCase();
     if (last) return last;
   }
-  const confirmId = String(session?.designConfirm?.planId || '').trim().toLowerCase();
-  if (DISPATCH_PLAN_ID.test(confirmId)) return confirmId;
-  const plansDir = path.join(projectRoot, 'docs', 'dag-plans');
-  let names = [];
-  try { names = readdirSync(plansDir).filter(name => name.endsWith('.json')); } catch { return null; }
-  let newest = null;
-  for (const name of names) {
-    const id = name.slice(0, -5);
-    if (!DISPATCH_PLAN_ID.test(id)) continue;
-    try {
-      const mtimeMs = statSync(path.join(plansDir, name)).mtimeMs;
-      if (!newest || mtimeMs > newest.mtimeMs) newest = { id, mtimeMs };
-    } catch { /* skip unreadable */ }
+  if (session?.designConfirm?.status === 'confirmed') {
+    const confirmId = String(session.designConfirm.planId || '').trim().toLowerCase();
+    if (DISPATCH_PLAN_ID.test(confirmId)) return confirmId;
   }
-  return newest?.id || null;
+  return null;
 }
 
 export function resolveDesignSessionPlan(session, { planId = null } = {}) {
@@ -3291,7 +3281,7 @@ export function resolveDesignSessionPlan(session, { planId = null } = {}) {
   if (explicit && !DISPATCH_PLAN_ID.test(explicit)) {
     return { ok: false, code: 'INVALID_PLAN_ID', planId: explicit, planTitle: null, planDigest: null, reason: '还不能派发：计划编号格式无效' };
   }
-  const resolvedId = explicit || inferDesignPlanId(session, projectRoot);
+  const resolvedId = explicit || inferDesignPlanId(session);
   if (!resolvedId) {
     return { ok: false, code: 'PLAN_MISSING', planId: null, planTitle: null, planDigest: null, reason: '还不能派发：计划文件尚未落盘（落盘与登记完成后自动变绿）' };
   }
@@ -3452,11 +3442,14 @@ function isClosedTargetError(error) {
   return /会话已关闭|会话不存在/.test(msg);
 }
 
-export async function dispatchDesignPlan({ sessions, sessionId, store, planId = null, source = 'web', now = () => new Date() }) {
+export async function dispatchDesignPlan({ sessions, sessionId, store, designConfirm = null, planId = null, source = 'web', now = () => new Date() }) {
   if (!sessions || typeof sessions.list !== 'function') throw new SchedulingSessionError('会话通道不可用', { status: 503 });
   const allSessions = await sessions.list();
-  const session = (Array.isArray(allSessions) ? allSessions : []).find(item => item?.id === sessionId);
-  if (!session) throw new SchedulingSessionError('会话不存在（已关闭的会话请先在已归档列表继续）', { status: 404 });
+  const rawSession = (Array.isArray(allSessions) ? allSessions : []).find(item => item?.id === sessionId);
+  if (!rawSession) throw new SchedulingSessionError('会话不存在（已关闭的会话请先在已归档列表继续）', { status: 404 });
+  const session = designConfirm && typeof designConfirm.annotate === 'function'
+    ? designConfirm.annotate([rawSession])[0]
+    : rawSession;
   if ((session.kind || 'scheduling') !== 'design') throw new SchedulingSessionError('只有设计会话支持派发调度会话', { status: 400 });
   if (['closing', 'closed'].includes(session.status)) throw new SchedulingSessionError('设计会话已关闭，无法派发', { status: 409 });
   if (session.planApproved !== true) throw new SchedulingSessionError('还不能派发：请先确认计划并放行落盘', { status: 409 });
