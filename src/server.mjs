@@ -1383,14 +1383,15 @@ async function enrichStateCards(config, cards = []) {
   return out;
 }
 
-const DEVICE_STATE_WAIT_MS = 2000;
-const DEVICE_STATE_MAX_AGE_MS = 60_000;
-function recentDeviceState(cache) {
-  const snapshot = cache.get('state', { ttlMs: DEVICE_STATE_MAX_AGE_MS });
+const STATE_PROJECTION_WAIT_MS = 2000;
+const STATE_SNAPSHOT_MAX_AGE_MS = 60_000;
+const LIVE_HUB_STATE_TIMEOUT_MS = 1800;
+function recentConsoleState(cache) {
+  const snapshot = cache.get('state', { ttlMs: STATE_SNAPSHOT_MAX_AGE_MS });
   return Array.isArray(snapshot?.value?.runs) && Array.isArray(snapshot?.value?.cards) ? snapshot : null;
 }
 
-async function handleApi(config, req, res, url, { deviceRelay = false } = {}) {
+async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/state') {
     const cache = config.pollProjectionCache;
     const refresh = cache.getOrCompute('state', async () => {
@@ -1412,20 +1413,24 @@ async function handleApi(config, req, res, url, { deviceRelay = false } = {}) {
         signature: null,
       };
     });
-    if (deviceRelay && recentDeviceState(cache)) {
-      let timer;
-      try {
-        const payload = await Promise.race([
-          refresh,
-          new Promise(resolve => { timer = setTimeout(resolve, DEVICE_STATE_WAIT_MS, null); }),
-        ]);
-        if (payload) return sendCachedJson(req, res, payload, securityHeaders());
-        // An intervening write may invalidate the snapshot while the read is pending.
-        const stale = recentDeviceState(cache);
-        if (stale) return sendCachedJson(req, res, stale, { ...securityHeaders(), 'x-nomoto-state-stale': '1' });
-      } finally { clearTimeout(timer); }
-    }
-    return sendCachedJson(req, res, await refresh, securityHeaders());
+    let timer;
+    try {
+      const payload = await Promise.race([
+        refresh,
+        new Promise(resolve => { timer = setTimeout(resolve, STATE_PROJECTION_WAIT_MS, null); }),
+      ]);
+      if (payload) return sendCachedJson(req, res, payload, securityHeaders());
+    } finally { clearTimeout(timer); }
+
+    // Read after the budget because intervening writes invalidate the cached snapshot.
+    const previous = recentConsoleState(cache);
+    if (previous) return sendCachedJson(req, res, previous, { ...securityHeaders(), 'x-nomoto-state-stale': '1' });
+    const live = cache.getOrCompute('state:live', async () => {
+      const state = await hubRequest(config, '/v1/state', { timeout: LIVE_HUB_STATE_TIMEOUT_MS });
+      if (!Array.isArray(state?.runs) || !Array.isArray(state?.cards)) return { value: null, signature: null };
+      return { ...state, spending: summarizeTodaySpending(state, [], { incomplete: true }) };
+    }).then(result => result.value ? result : refresh, () => refresh);
+    return sendCachedJson(req, res, await Promise.race([refresh, live]), securityHeaders());
   }
   if (req.method === 'GET' && url.pathname === '/api/rules') { const options = cachedRuleOptions(config).options; return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
   if (req.method === 'GET' && url.pathname === '/api/admin/service-restart') {
@@ -1983,7 +1988,7 @@ async function handleApi(config, req, res, url, { deviceRelay = false } = {}) {
         if (url.searchParams.get('full') === '1') mapped.searchParams.set('full', '1');
         else if (url.searchParams.get('summary') === '1' || req.headers['x-archive-summary'] === '1') mapped.searchParams.set('summary', '1');
       }
-      return handleApi(config, req, res, mapped, { deviceRelay: true });
+      return handleApi(config, req, res, mapped);
     }
     throw new RequestError(404, '没有这个控制台地址');
   }

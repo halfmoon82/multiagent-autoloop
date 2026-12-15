@@ -73,6 +73,34 @@ test('device session stays reachable while historical usage is being projected',
   }
 });
 
+test('cold console and device state can read current Hub tasks while usage is still pending', { timeout: 8000 }, async t => {
+  const run = { id: 12, state: 'claimed', rule: 'live' };
+  const hub = await fakeHub((_req, res) => json(res, { seq: 12, runs: [run], cards: [] }));
+  const finish = Promise.withResolvers();
+  const deviceAuth = createDeviceStore();
+  const { deviceToken } = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'slow usage', platform: 'macOS' });
+  const server = createConsoleServer({
+    ...configFor(hub.url),
+    deviceAuth,
+    usageProjector: { project: async () => finish.promise },
+  }, false);
+  const url = await listen(server);
+  t.after(async () => { finish.resolve({ frontRuns: [run], todayRuns: [] }); await close(server); await close(hub.server); });
+  const responses = await Promise.all([
+    fetch(`${url}/api/state`, { signal: AbortSignal.timeout(4200) }),
+    fetch(`${url}/api/mobile/api/state`, { headers: { 'x-device-token': deviceToken }, signal: AbortSignal.timeout(4200) }),
+  ]);
+  for (const response of responses) {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-nomoto-state-stale'), null);
+    const state = await response.json();
+    assert.deepEqual(state.runs, [run]);
+    assert.equal(state.spending.today.incomplete, true);
+    assert.equal(state.spending.today.cost, null);
+  }
+  assert.equal(hub.requests.length, 2, 'the full read and the bounded live read each run once');
+});
+
 test('bound clients keep the previous status while a slow refresh is in flight', async t => {
   let release;
   let started;
@@ -127,7 +155,7 @@ test('bound clients keep the previous status while a slow refresh is in flight',
 });
 
 test('an intervening console write invalidates the device fallback', async t => {
-  let release;
+  const release = [];
   let started;
   const refreshStarted = new Promise(resolve => { started = resolve; });
   const snapshot = seq => ({ seq, runs: [], cards: [], lines: [] });
@@ -135,7 +163,7 @@ test('an intervening console write invalidates the device fallback', async t => 
   const hub = await fakeHub((req, res) => {
     if (req.method === 'POST') return json(res, { ok: true });
     if (!slow) return json(res, snapshot(1));
-    release = () => json(res, snapshot(2));
+    release.push(() => json(res, snapshot(2)));
     started();
   });
   const deviceAuth = createDeviceStore();
@@ -148,7 +176,7 @@ test('an intervening console write invalidates the device fallback', async t => 
   const prevCacheMs = process.env.HUB_STATE_CACHE_MS;
   process.env.HUB_STATE_CACHE_MS = '0';
   t.after(async () => {
-    release?.();
+    for (const finish of release) finish();
     if (prevCacheMs === undefined) delete process.env.HUB_STATE_CACHE_MS;
     else process.env.HUB_STATE_CACHE_MS = prevCacheMs;
     await close(server);
