@@ -37,7 +37,7 @@ export function attachPushClient({
     const stashed = takeStashedPushRoute(storage);
     if (stashed) await apply(stashed);
     let launch = null;
-    try { const raw = bridge?.takeLaunchRoute?.(); launch = raw ? JSON.parse(raw) : null; } catch { launch = null; }
+    try { const raw = await bridge?.takeLaunchRoute?.(); launch = raw ? JSON.parse(raw) : null; } catch { launch = null; }
     if (launch && parsePushRoute(launch)) await apply(launch);
   }
   return {

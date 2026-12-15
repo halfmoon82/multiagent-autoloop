@@ -15,9 +15,9 @@ import java.util.Set;
 import cool.autoloop.console.push.AutoLoopPushService;
 
 /**
- * window.AutoloopNotify 的原生实现。JS 侧传 JSON 字符串，@JavascriptInterface 方法
- * 切回主线程执行 notify/cancel/onReply/setBadge/setReplyContext；onReply 注册 JS 回调名，
- * 直复到达时由桥回拨该回调，供 H5 更新本地状态。
+ * 顶层限定通道（AutoLoopBridge WebMessageListener）分发的 AutoloopNotify 原生动作实现，不再直接注入 WebView 子帧。
+ * 主线程执行 notify/cancel/clearNotifications/pruneNotifications/onReply/setBadge/setReplyContext；
+ * onReply 注册 JS 回调名，直复到达时由插件回拨该回调，供 H5 更新本地状态。
  * 2026-12-01 起常驻保活移除（decision-remove-keepalive-20261201）：不再有 start/stop 前台服务；
  * setReplyContext 下发直复上下文（设备令牌+基址），供 RemoteInput 直复回写答案。
  */

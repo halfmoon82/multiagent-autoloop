@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createPushRegistration, PUSH_TOKEN_PATH, PUSH_PLATFORM } from '../mobile/src/features/push-registration/index.mjs';
+import { attachPushClient, createPushRegistration, PUSH_TOKEN_PATH, PUSH_PLATFORM } from '../mobile/src/features/push-registration/index.mjs';
 
 const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
 const A = 'https://a.example.com';
@@ -213,24 +213,73 @@ test('非法 token（太短/含空白）被忽略；stop 摘掉监听', async ()
   assert.equal(s.win.count('autoloop:push-token'), 0);
 });
 
+test('顶层桥兼容：currentToken 与 takeLaunchRoute 支持同步缓存值与异步 Promise 取值', async () => {
+  const s = setup({
+    consoles: [{ origin: A }],
+    bridge: {
+      start() {},
+      currentToken: () => Promise.resolve('hms-async-token-0009'),
+    },
+  });
+  s.reg.start();
+  await new Promise(r => setTimeout(r, 0));
+  await s.reg.idle();
+  assert.equal(s.fetchImpl.calls.length, 1);
+  assert.equal(s.fetchImpl.calls[0].body.token, 'hms-async-token-0009');
+
+  const opened = [];
+  let routePending = JSON.stringify({ consoleOrigin: A, route: { page: 'session', sessionId: 'sess-async-1' } });
+  const client = attachPushClient({
+    win: makeWin(),
+    bridge: {
+      start() {},
+      takeLaunchRoute: async () => { const v = routePending; routePending = ''; return v; },
+    },
+    fetchImpl: makeFetch(),
+    listConsoles: () => [{ origin: A }],
+    current: () => A,
+    tokenFor: async () => 'dev-a',
+    switchConsole: async () => true,
+    isReady: () => true,
+    notice() {},
+    openSession: (_win, click) => opened.push(click),
+  });
+  await client.drain();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].sessionId, 'sess-async-1');
+  await client.drain();
+  assert.equal(opened.length, 1, '冷启动路由只消费一次');
+  client.stop();
+});
+
 // ---- 原生静态契约（CI 无 Android SDK，只校验源码） ----
 const JAVA = 'mobile/app/native/java/cool/autoloop/console';
 const code = text => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 
-test('清单与 gradle：POST_NOTIFICATIONS、HMS 消息服务注册、Push Kit 依赖', () => {
+test('清单与 gradle：POST_NOTIFICATIONS、HMS 消息服务注册、Push Kit 与 androidx.webkit 依赖', () => {
   const manifest = read('mobile/app/native/manifest-additions.xml');
   assert.match(manifest, /android\.permission\.POST_NOTIFICATIONS/);
   assert.match(manifest, /<service[^>]*android:name="cool\.autoloop\.console\.push\.AutoLoopPushService"[^>]*android:exported="false"/s);
   assert.match(manifest, /com\.huawei\.push\.action\.MESSAGING_EVENT/);
   const gradle = read('mobile/app/native/gradle-dependencies.gradle');
   assert.match(gradle, /implementation\s+"com\.huawei\.hms:push:[\d.]+"/);
+  assert.match(gradle, /implementation\s+"androidx\.webkit:webkit:1\.11\.0"/);
 });
 
-test('原生桥：AutoloopPush 注入名、方法与插件注册；凭据缺失走 NO_CREDENTIALS 降级', () => {
+test('原生桥：移除 addJavascriptInterface，改走 WebMessageListener + isMainFrame 顶层隔离通道；凭据缺失走 NO_CREDENTIALS 降级', () => {
   const plugin = read(`${JAVA}/push/AutoLoopPush.java`);
-  assert.match(plugin, /addJavascriptInterface\s*\([\s\S]*?["']AutoloopPush["']/);
-  for (const method of ['start', 'takeLaunchRoute']) {
-    assert.match(plugin + read(`${JAVA}/push/AutoloopPushBridge.java`), new RegExp(`@JavascriptInterface[\\s\\S]*?public\\s+\\w+\\s+${method}\\s*\\(`));
+  const pushBridge = read(`${JAVA}/push/AutoloopPushBridge.java`);
+  const topBridge = read(`${JAVA}/auth/AutoLoopBridge.java`);
+  assert.doesNotMatch(code(plugin), /addJavascriptInterface\s*\(/, 'AutoLoopPush 不得使用 addJavascriptInterface 向所有子帧暴露桥');
+  assert.doesNotMatch(code(topBridge), /addJavascriptInterface\s*\(/, 'AutoLoopBridge 不得回退 addJavascriptInterface');
+  assert.match(topBridge, /WebViewFeature\.isFeatureSupported\(\s*WebViewFeature\.WEB_MESSAGE_LISTENER\s*\)/);
+  assert.match(topBridge, /WebViewCompat\.addWebMessageListener\s*\(/);
+  assert.match(code(topBridge), /if\s*\(\s*!isMainFrame\s*\)\s*return\s*;/);
+  assert.match(topBridge, /window\.__autoloopBridgeIsolation\s*=\s*\{\s*isolated\s*:\s*true/);
+  assert.match(topBridge, /window\.__autoloopBridgeIsolation\s*=\s*\{\s*isolated\s*:\s*false/);
+  assert.match(topBridge, /window\.AutoloopPush\s*=/);
+  for (const method of ['start', 'takeLaunchRoute', 'currentToken']) {
+    assert.match(pushBridge, new RegExp(`public\\s+\\w+\\s+${method}\\s*\\(`));
   }
   assert.match(plugin, /NO_CREDENTIALS/);
   assert.match(plugin, /autoloop:push-token/);

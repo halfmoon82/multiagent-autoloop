@@ -64,8 +64,11 @@ export function createNotifyBridge({
   const has = method => Boolean(api && typeof api[method] === 'function');
   const call = (method, ...args) => {
     if (!has(method)) return undefined;
-    try { return api[method](...args); }
-    catch { return undefined; } // 桥调用失败静默降级，不影响 App 主流程
+    try {
+      const out = api[method](...args);
+      if (out && typeof out.catch === 'function') out.catch(() => {});
+      return out;
+    } catch { return undefined; } // 桥调用失败静默降级，不影响 App 主流程
   };
 
   const pushContext = payload => {
@@ -242,18 +245,32 @@ export function setActiveSession(win, sessionId) {
   if (!win || typeof win !== 'object') return false;
   const id = str(sessionId).trim() || null;
   win.AutoloopActiveSession = id;
-  try { if (typeof win.AutoloopNotify?.setActiveSession === 'function') win.AutoloopNotify.setActiveSession(id || ''); }
-  catch { /* 原生桥失败不影响页面 */ }
+  try {
+    if (typeof win.AutoloopNotify?.setActiveSession === 'function') {
+      const out = win.AutoloopNotify.setActiveSession(id || '');
+      if (out && typeof out.catch === 'function') out.catch(() => {});
+    }
+  } catch { /* 原生桥失败不影响页面 */ }
   return true;
 }
 
-// 冷启动点击路由：原生在 WebView 就绪前收到点击 Intent，事件会丢，故暂存一份由 H5 挂载后来取（只取一次）。
+function parseLaunchRouteValue(value) {
+  const raw = str(value).trim();
+  if (!raw) return null;
+  const route = JSON.parse(raw);
+  return route && typeof route === 'object' && !Array.isArray(route) ? route : null;
+}
+
+// 冷启动点击路由：原生在 WebView 就绪前收到点击 Intent，事件会丢，故暂存一份由 H5 挂载后来取（只取一次，兼容同步缓存与异步返回）。
 export function takeLaunchRoute(win) {
   if (!win || typeof win !== 'object' || typeof win.AutoloopNotify?.takeLaunchRoute !== 'function') return null;
   try {
-    const raw = str(win.AutoloopNotify.takeLaunchRoute()).trim();
-    if (!raw) return null;
-    const route = JSON.parse(raw);
-    return route && typeof route === 'object' && !Array.isArray(route) ? route : null;
+    const out = win.AutoloopNotify.takeLaunchRoute();
+    if (out && typeof out.then === 'function') {
+      return Promise.resolve(out).then(v => {
+        try { return parseLaunchRouteValue(v); } catch { return null; }
+      }, () => null);
+    }
+    return parseLaunchRouteValue(out);
   } catch { return null; }
 }

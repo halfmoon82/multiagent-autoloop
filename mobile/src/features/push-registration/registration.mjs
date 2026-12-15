@@ -102,8 +102,15 @@ export function createPushRegistration({
     if (!bridge || typeof bridge.start !== 'function') setStatus({ available: false, reason: 'NO_BRIDGE' });
     else {
       try {
-        bridge.start();
-        if (typeof bridge.currentToken === 'function') acceptToken(bridge.currentToken()); // 冷启动早于监听的 token 不丢
+        const startedOut = bridge.start();
+        if (startedOut && typeof startedOut.catch === 'function') {
+          startedOut.catch(() => setStatus({ available: false, reason: 'BRIDGE_ERROR' }));
+        }
+        if (typeof bridge.currentToken === 'function') {
+          const initial = bridge.currentToken(); // 冷启动早于监听的 token 不丢，兼容同步缓存与异步返回
+          if (initial && typeof initial.then === 'function') void Promise.resolve(initial).then(acceptToken).catch(() => {});
+          else acceptToken(initial);
+        }
       } catch { setStatus({ available: false, reason: 'BRIDGE_ERROR' }); }
     }
     return () => {

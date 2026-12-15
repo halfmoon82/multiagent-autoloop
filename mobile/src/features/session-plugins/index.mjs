@@ -4,6 +4,13 @@ const PATH = '/api/mobile/session-plugins';
 const FRAME_PATH = /^\/api\/session-plugins\/[a-z0-9][a-z0-9._-]{0,63}\/panel-frame\?token=[a-f0-9]{48}$/;
 const PAGES = ['chat', 'plugin'];
 
+// 仅当无原生推送/通知全局桥（普通浏览器）或顶层限定消息桥已明确标记 isolated:true 时，才允许挂载沙箱插件 iframe。
+export function isPluginBridgeIsolated(win = globalThis.window) {
+  const marker = win?.__autoloopBridgeIsolation;
+  if (marker !== undefined) return marker?.isolated === true;
+  return !win?.AutoloopPush && !win?.AutoloopNotify;
+}
+
 export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entry, getClient, isActive, onPage, fetchJson }) {
   const dialog = node('dialog', { className: 'sessions-plugin-dialog', attrs: { 'aria-label': '会话插件管理' } });
   const list = node('div');
@@ -52,7 +59,7 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
     chat.inert = page !== 'chat';
     panel.inert = page !== 'plugin';
     for (const [key, tab] of Object.entries(tabs)) tab.setAttribute('aria-pressed', String(page === key));
-    if (page === 'plugin' && !panel.firstChild) void openPanel();
+    if (page === 'plugin' && (!panel.firstChild || panel.querySelector('.sessions-plugin-guard'))) void openPanel();
     if (changed) onPage(page);
     return changed;
   }
@@ -146,6 +153,31 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
     if (!plugins.length && !listError) list.append(node('p', { className: 'hint', text: '没有已配置的插件' }));
   }
 
+  function panelGuard() {
+    resetPanel();
+    const back = node('button', {
+      className: 'sessions-plugin-guard-btn',
+      text: '返回对话（草稿已保留）',
+      attrs: { type: 'button' },
+    });
+    back.addEventListener('click', () => { selectPage('chat'); });
+    const card = node('div', {
+      className: 'sessions-plugin-guard',
+      attrs: { role: 'status', 'data-plugin-guard': 'bridge-isolation' },
+    }, [
+      node('strong', { text: '当前 App 版本无法安全隔离插件面板' }),
+      node('p', { text: '为防止第三方插件调用手机推送与系统通知权限，已暂停显示此插件界面。会话正常聊天与 AI 工具调用不受影响；请升级新版 NoMoTo App（或更新系统 Android System WebView）后再打开面板。' }),
+      node('div', { className: 'sessions-plugin-guard-actions' }, [back]),
+    ]);
+    panel.append(card);
+    const ctxText = panel.previousElementSibling?.querySelector?.('.sessions-context-text');
+    if (ctxText) {
+      queueMicrotask(() => {
+        if (panel.contains(card)) ctxText.textContent = '插件 · 安全保护已生效';
+      });
+    }
+  }
+
   function panelError() {
     resetPanel();
     const retry = node('button', { text: '重新连接插件', attrs: { type: 'button' } });
@@ -154,6 +186,10 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
   }
 
   async function openPanel(reconnect = false) {
+    if (!isPluginBridgeIsolated(window)) {
+      panelGuard();
+      return;
+    }
     resetPanel();
     const version = panelVersion;
     const plugin = selected;

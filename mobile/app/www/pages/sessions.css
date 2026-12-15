@@ -257,6 +257,19 @@
 .sessions-plugin-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .sessions-plugin-context { flex: none; margin-bottom: 0.55rem; }
 .sessions-plugin-panel iframe { width: 100%; flex: 1 1 auto; min-height: 0; border: 0; }
+/* 原生桥未隔离时的安全兜底提示卡（#906 Surface 1 channel-unavailable-guard，文字对比度 ≥ 7:1） */
+.sessions-plugin-guard {
+  padding: 0.85rem; border: 1px solid #edd08a; border-radius: 0.65rem;
+  background: #fff6e0; color: #6e4805;
+}
+.sessions-plugin-guard strong { display: block; margin-bottom: 0.35rem; font-size: 0.88rem; }
+.sessions-plugin-guard p { margin: 0.25rem 0 0.65rem; font-size: 0.78rem; line-height: 1.55; }
+.sessions-plugin-guard-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.sessions-plugin-guard-btn {
+  width: auto; min-height: 2.75rem; margin: 0; padding: 0.4rem 0.75rem;
+  border: 1px solid #bfd2c9; border-radius: 0.45rem; background: #fff; color: var(--ink);
+  font: inherit; font-size: 0.78rem; font-weight: 500;
+}
 .sessions-plugin-dialog {
   width: min(26rem, calc(100% - 2rem)); max-height: 80dvh; padding: 1rem; border: 1px solid var(--line);
   border-radius: 8px; background: var(--card); color: var(--ink);

@@ -2,7 +2,7 @@ package cool.autoloop.console.push;
 
 import android.webkit.JavascriptInterface;
 
-/** window.AutoloopPush 的原生实现：start 申请 token，takeLaunchRoute 取冷启动点击路由，currentToken 补取早到的 token。 */
+/** 顶层限定通道（AutoLoopBridge WebMessageListener）分发的 AutoloopPush 原生动作实现，不再直接注入 WebView 子帧。 */
 final class AutoloopPushBridge {
   private final AutoLoopPush plugin;
 
