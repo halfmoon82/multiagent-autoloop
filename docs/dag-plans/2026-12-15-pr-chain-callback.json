@@ -3,9 +3,9 @@
   "title": "调度闭环收尾：审阅链回传与空等、费用文案、仓库可见性、审阅重试卡死与建链失败可见",
   "status": "confirmed",
   "confirmed_on": "2026-12-15",
-  "decisionRef": "conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 4（2026-12-15T04:00Z）主人：#1055 不能并入当前 DAG 就单独做；turn 5（2026-12-15T05:19Z）主人：「把 1058 和 1055 一起合在一起，等当前这个 DAG 做完之后就派发这个新的计划」；card:442（2026-12-15T05:30Z）主人选「改成『N 轮无法估算（原因），实际更高』，和最新的 DAG 汇总报告说法统一，并入下一条审阅链计划一起做」；turn 8（2026-12-15T05:31Z）主人：新建时自动创建 GitHub 远端仓库没有指定私有还是公开，有风险，需要加进去（沿用 2026-11-29 decision-project-create-with-remote「默认私有、公开需另行明确授权」）；turn 9（2026-12-15T06:25Z）主人：「再看一下 GitHub 上还有没有没有人管的 open 项目，一起加入到后续计划中」——纳入 #911、#766 的控制器部分、#769，#823 并入 pr-rework-idle-guard，#778 并入 pr-chain-callback 核验；#766 界面文案与 #906 改界面需设计确认，另行处理；turn 13（2026-12-15T07:09Z）主人：设计会话点了确认放行后会话没收到提示，每次还得手动输入「已确认放行」，要求修复",
+  "decisionRef": "conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 4（2026-12-15T04:00Z）主人：#1055 不能并入当前 DAG 就单独做；turn 5（2026-12-15T05:19Z）主人：「把 1058 和 1055 一起合在一起，等当前这个 DAG 做完之后就派发这个新的计划」；card:442（2026-12-15T05:30Z）主人选「改成『N 轮无法估算（原因），实际更高』，和最新的 DAG 汇总报告说法统一，并入下一条审阅链计划一起做」；turn 8（2026-12-15T05:31Z）主人：新建时自动创建 GitHub 远端仓库没有指定私有还是公开，有风险，需要加进去（沿用 2026-11-29 decision-project-create-with-remote「默认私有、公开需另行明确授权」）；turn 9（2026-12-15T06:25Z）主人：「再看一下 GitHub 上还有没有没有人管的 open 项目，一起加入到后续计划中」——纳入 #911、#766 的控制器部分、#769，#823 并入 pr-rework-idle-guard，#778 并入 pr-chain-callback 核验；#766 界面文案与 #906 改界面需设计确认，另行处理；turn 13（2026-12-15T07:09Z）主人：设计会话点了确认放行后会话没收到提示，每次还得手动输入「已确认放行」，要求修复；turn 14（2026-12-15T07:29Z）主人：「把那个 1068 也放到这个后面这个计划来吧」",
   "optionalHighRiskActions": [],
-  "revision": 6,
+  "revision": 7,
   "epic_issue": 1055,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1055",
   "nodes": [
@@ -180,6 +180,29 @@
       "issue_url": null
     },
     {
+      "id": "mac-notify-click-route",
+      "title": "Mac 客户端点击系统通知后直达来源控制台对应的会话、待办或 DAG 节点（#1068）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#1068：MacBook Pro 真机能收到 NoMoTo 通知，但点击后到不了对应页面；Android APK 同类通知可以跳转。desktop/src/main.mjs 已有 dispatchNotificationRoute（按标签是否打开、是否加载中、是否需重连决定立即派发或挂起 pendingRoute，向页面注入 window.__nomotoPendingNotificationRoute 并派发 nomoto:notification-click 事件），desktop/src/notifications.mjs 构造通知与 route，desktop/test 有模拟测试。实际断点未知，需先按真机路径复现定位，不预设根因。",
+        "output": "1) 先写能复现真机断点的回归测试（例如系统通知 click 回调未绑定或被回收、关窗常驻时窗口未显示/未聚焦、did-finish-load 后 pendingRoute 未派发、页面监听在注入之后才挂上、多控制台时 consoleId 对不上），再最小修复。2) 点击真实业务通知后：显示并聚焦主窗口，切到来源控制台标签（未打开则打开并等加载完成），打开对应会话、待办或 DAG 节点；行为对齐手机端现有通知类型与路由。3) 覆盖窗口前台、后台、关窗后常驻菜单栏、目标标签已打开或需加载、多个控制台切换；未绑定或目标失效时给出清晰提示，不跳到错误页面。4) PR 描述写明真机验收步骤（安装本分支构建的 DMG，在已授权通知的 Mac 上点击真实通知），由主人验收。",
+        "error_behavior": "保持设备绑定、权限与路由校验，不暴露令牌、不绕过解锁；只改 Mac 客户端（desktop/）。若定位到断点在控制台网页的通知事件监听（public/），停止并在 PR 与回执里写明证据，由调度方另走设计门禁处理，不在本节点改 public/；不改手机端既有行为，不改通知声音与界面；不打包发布 DMG、不打 tag、不重启服务。",
+        "acceptance_example": "npm --prefix desktop test 与 npm test 全绿（PR 描述列出通过数）；新增回归先在修复前失败：关窗常驻时点击通知会显示并聚焦窗口并派发路由；目标标签未打开时加载完成后才派发且只派发一次；多控制台按 consoleId 切到正确标签；未绑定或目标失效时提示且不跳错页；同一通知重复点击不重复打开。真机点击未验收如实标注。",
+        "files": [
+          "desktop/src/main.mjs",
+          "desktop/src/notifications.mjs",
+          "desktop/test/desktop-notifications.test.mjs",
+          "desktop/test/desktop-tabs-binding.test.mjs"
+        ]
+      },
+      "issue": 1068,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1068"
+    },
+    {
       "id": "integration-review",
       "title": "只读整合审阅：调度闭环收尾全部节点",
       "depends_on": [
@@ -189,7 +212,8 @@
         "repo-visibility-guard",
         "dag-review-retry-gate",
         "dag-create-failure-visible",
-        "design-approve-notify"
+        "design-approve-notify",
+        "mac-notify-click-route"
       ],
       "integration_after": [],
       "parallel_group": null,
@@ -199,7 +223,7 @@
       "read_only": true,
       "contract": {
         "input": "两个业务节点的实际 PR 合并证据与 #1055、#1058 原始验收清单。",
-        "output": "逐条核对 #1055、#1058 期望与负例在主干上成立：超限复审、复查空转上限、reviewHead 补取、card.answered 续跑结论回传、唤醒回落、作者会话归属；确认两节点对 src/pr-review-sweep.mjs 的改动合并后无互相覆盖；记录合并后仍需调度方做的规则重建事项。 另核对费用「N 轮无法估算（原因）」在网页、App、Mac 与 DAG 汇总报告四处同一输入文案一致。 另核对新建项目创建后可见性核验与权限层公开建仓/改公开确认在主干上成立。 另核对 #911 审阅重试与闸门角色、#769 建链失败可见、#823 审阅僵死判定、#778 findings 落评论；逐个 Issue 给出可关闭或剩余缺口的结论（#766 只核控制器部分，界面文案另行处理）。 另核对设计会话放行后自动收到放行通知、无需主人再手动输入。",
+        "output": "逐条核对 #1055、#1058 期望与负例在主干上成立：超限复审、复查空转上限、reviewHead 补取、card.answered 续跑结论回传、唤醒回落、作者会话归属；确认两节点对 src/pr-review-sweep.mjs 的改动合并后无互相覆盖；记录合并后仍需调度方做的规则重建事项。 另核对费用「N 轮无法估算（原因）」在网页、App、Mac 与 DAG 汇总报告四处同一输入文案一致。 另核对新建项目创建后可见性核验与权限层公开建仓/改公开确认在主干上成立。 另核对 #911 审阅重试与闸门角色、#769 建链失败可见、#823 审阅僵死判定、#778 findings 落评论；逐个 Issue 给出可关闭或剩余缺口的结论（#766 只核控制器部分，界面文案另行处理）。 另核对设计会话放行后自动收到放行通知、无需主人再手动输入。 另核对 #1068 Mac 通知点击直达的回归与各场景覆盖，真机点击未验收如实列出。",
         "error_behavior": "发现 P0-P2 退回对应节点；不得把节点 done 等同已合并；工作区只读。",
         "acceptance_example": "列出两节点 PR、独立审阅结论与 npm test 实际结果；对照两个 Issue 的验收逐条给出证据。",
         "files": []
