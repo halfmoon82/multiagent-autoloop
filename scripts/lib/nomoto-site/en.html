@@ -432,6 +432,12 @@
     .demo-poster { aspect-ratio:16/9; border-radius:.55rem; background:linear-gradient(135deg,#174b39,#3f6f58 55%,#d9e7dc); color:#fff; display:flex; flex-direction:column; justify-content:flex-end; padding:.65rem; }
     .demo-poster span { font-weight:750; font-size:.85rem; }
     .demo-poster small { opacity:.85; font-size:.68rem; }
+
+    .demo-poster { position:relative; overflow:hidden; }
+    .demo-video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+    .demo-caption { position:absolute; left:0; right:0; bottom:0; padding:.65rem; background:linear-gradient(180deg,transparent,rgba(0,0,0,.55)); }
+    .demo-caption span { display:block; font-weight:750; font-size:.85rem; }
+    .demo-caption small { opacity:.85; font-size:.68rem; }
     .lang-switch { display:inline-block; margin-left:.4rem; padding:.1rem .5rem; border:1px solid var(--line); border-radius:999px; font-size:.76rem; text-decoration:none; color:var(--accent); }
     @media (max-width:900px) { .demo-grid { grid-template-columns:1fr 1fr; } }
     @media (max-width:620px) { .demo-grid { grid-template-columns:1fr; } }
@@ -718,11 +724,11 @@
           </article>
         </div>
         <h3 class="demo-title">Actual run demos (sanitized recordings)</h3>
-        <p class="sec-intro">These 3 demo slots hold real run recordings made with a demo project: 0 real project names, 0 personal paths, 0 tokens/secrets, 0 real user data. Recording scripts and the sanitization checklist: <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/demo/README.md" rel="noopener">demo recording notes</a>.</p>
+        <p class="sec-intro">These clips come from the real console and a real GitHub review page, recorded with a demo project and sanitized: no real project names, personal paths, tokens or user data. Videos loop silently.</p>
         <div class="demo-grid">
-          <article class="demo-card"><div class="demo-poster"><span>DAG + isolated worktrees</span><small>8–12s · muted loop</small></div><h4>Parallel agents</h4><p>3 DAG nodes, 3 worktrees, live node progress; the main checkout stays clean.</p></article>
-          <article class="demo-card"><div class="demo-poster"><span>Independent review + merge gate</span><small>8–12s · muted loop</small></div><h4>Merge after non-author review</h4><p>P0–P3 severity, review-claim lease, merge by reviewed SHA — not a verbal “looks good”.</p></article>
-          <article class="demo-card"><div class="demo-poster"><span>Mobile decision card</span><small>6–10s · muted loop</small></div><h4>Decide away from the desk</h4><p>The phone receives a product-language decision card, you pick an option, it goes back to the console and the task continues.</p></article>
+          <article class="demo-card"><div class="demo-poster"><video class="demo-video" autoplay muted loop playsinline preload="metadata" poster="demo/clip1-dag-poster.png"><source src="demo/clip1-dag.mp4" type="video/mp4"></video><div class="demo-caption"><span>DAG + isolated worktrees</span><small>12s · muted loop</small></div></div><h4>Parallel agents</h4><p>5 DAG nodes, 3 waves, 4 isolated worktrees, live progress; the main checkout stays clean.</p></article>
+          <article class="demo-card"><div class="demo-poster"><video class="demo-video" autoplay muted loop playsinline preload="metadata" poster="demo/clip2-review-poster.png"><source src="demo/clip2-review.mp4" type="video/mp4"></video><div class="demo-caption"><span>Independent review + merge gate</span><small>10s · muted loop</small></div></div><h4>Merge after non-author review</h4><p>Merged badge, P0–P3 severity, merge by reviewed commit — not a verbal “looks good”.</p></article>
+          <article class="demo-card"><div class="demo-poster"><span>Mobile decision card</span><small>Coming soon</small></div><h4>Decide away from the desk</h4><p>The phone receives a product-language decision card, you pick an option, it goes back to the console and the task continues.</p></article>
         </div>
       </div>
     </section>

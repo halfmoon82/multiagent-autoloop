@@ -133,6 +133,11 @@ for (const page of PAGES) {
     const clients = html.match(/<section id="clients"[\s\S]*?<\/section>/)?.[0] || '';
     assert.equal((clients.match(/class="demo-card"/g) || []).length, 3, '“多端与自举”段内必须有 3 个演示位');
     assert.equal((html.match(/class="demo-card"/g) || []).length, 3);
+    // 演示位：真实录屏视频 2 段（静音循环），并移除面向内部的录制说明文案
+    assert.equal((clients.match(/class="demo-video"/g) || []).length, 2, '两个演示位必须内嵌真实视频');
+    assert.match(clients, /demo\/clip1-dag\.mp4/);
+    assert.match(clients, /demo\/clip2-review\.mp4/);
+    assert.doesNotMatch(text, /0 真实项目名|0 personal paths|0 tokens\/secrets/, '面向用户的段落不得保留内部录制说明');
 
     // 9) 统计栏成对标记、四个 data-stat 与预算耗尽口径；标记内无嵌套 <div>，保持运行时成对替换安全
     assert.equal((html.match(/<!-- STATS:BEGIN -->/g) || []).length, 1);
