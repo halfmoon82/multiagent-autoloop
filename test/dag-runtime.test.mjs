@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createController } from '../src/dag-controller.mjs';
-import { createBlockedEvidence, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, startDagControllers, MIN_POLL_MS } from '../src/dag-runtime.mjs';
+import { createBlockedEvidence, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, startDagControllers, MIN_POLL_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ensureMirror } from '../src/dag-mirror.mjs';
 import { buildRules } from '../src/platform-models.mjs';
@@ -556,5 +556,122 @@ test('defaultRunTests 同时采集 stderr+stdout、优先保留 stderr 断言栈
     assert.match(timedOut.tail, /before hang/);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('authorizationSessionId 与 isSchedulingSessionLive：内存优先、磁盘兼容 Hub 续接、异常 fail-closed', () => {
+  const sid = '22222222-2222-4222-8222-222222222222';
+  assert.equal(authorizationSessionId({ publish: { authorizationBasis: { sessionId: sid } } }), sid);
+  assert.equal(authorizationSessionId({ publish: {} }), null);
+
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-session-live-'));
+  try {
+    const dir = path.join(root, 'console-sessions');
+    mkdirSync(dir, { recursive: true });
+    // 无存档时返回 false
+    assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root }), false);
+
+    // 活跃调度会话存档 → true
+    writeFileSync(path.join(dir, `${sid}.json`), JSON.stringify({ id: sid, kind: 'scheduling', endStatus: 'active', closedAt: null }));
+    assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root }), true);
+
+    // 内存标记已关闭时优先于磁盘 → false
+    const closedMem = { sessions: new Map([[sid, { id: sid, kind: 'scheduling', status: 'closed', closed: true }]]) };
+    assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root, schedulingSessions: closedMem }), false);
+
+    // 内存活跃 → true
+    const liveMem = { sessions: new Map([[sid, { id: sid, kind: 'scheduling', status: 'idle', closed: false }]]) };
+    assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root, schedulingSessions: liveMem }), true);
+
+    // 重启后 interrupted 但有未关闭 Hub 旁车 → 可续接 → true
+    writeFileSync(path.join(dir, `${sid}.json`), JSON.stringify({ id: sid, kind: 'scheduling', endStatus: 'interrupted', closedAt: null }));
+    writeFileSync(path.join(dir, `${sid}.hub.json`), JSON.stringify({ sessionId: sid, subject: `scheduling:${sid}`, lastEventId: 18, closed: false }));
+    assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root }), true);
+
+    // Hub 旁车标 closed:true → false
+    writeFileSync(path.join(dir, `${sid}.hub.json`), JSON.stringify({ sessionId: sid, subject: `scheduling:${sid}`, lastEventId: 18, closed: true }));
+    assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root }), false);
+
+    // 非调度会话（normal）→ false
+    writeFileSync(path.join(dir, `${sid}.json`), JSON.stringify({ id: sid, kind: 'normal', endStatus: 'active', closedAt: null }));
+    rmSync(path.join(dir, `${sid}.hub.json`), { force: true });
+    assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root }), false);
+
+    // 越界 ID 或损坏 JSON 或 getter 抛错 → fail-closed 返回 false 不抛异常
+    assert.equal(isSchedulingSessionLive('../escape', { runtimeRoot: root }), false);
+    writeFileSync(path.join(dir, `${sid}.json`), '{broken-json');
+    assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root }), false);
+    const throwingSessions = { get sessions() { throw new Error('boom'); } };
+    assert.equal(isSchedulingSessionLive(sid, { runtimeRoot: root, schedulingSessions: throwingSessions }), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('startDagControllers：progress 唤醒优先投递存活 authorizationBasis 会话，关闭后退回 run 级 subject 并附前情摘要', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-ctrl-wake-'));
+  const sid = '33333333-3333-4333-8333-333333333333';
+  try {
+    const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+    const root = mkRoot(store, 'p-wake');
+    store.updateRun(root.runId, {
+      publish: {
+        authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: sid },
+        nodes: { a: { state: 'blocked', blockedReason: 'first-block' } },
+      },
+    });
+    const sessionsMap = new Map([[sid, { id: sid, kind: 'scheduling', status: 'idle', closed: false }]]);
+    const posted = [];
+    let phase = 1;
+    let firstDoneResolve;
+    const firstDone = new Promise(resolve => { firstDoneResolve = resolve; });
+    const mgr = startDagControllers({
+      config: { root: dir },
+      store,
+      directory: path.join(dir, 'dag-runs'),
+      schedulingSessions: { sessions: sessionsMap },
+      request: async (_cfg, url, opts) => {
+        if (url === '/v1/events') {
+          posted.push(opts.body);
+          if (posted.length === 1) firstDoneResolve();
+        }
+        return { event: posted.length };
+      },
+      build: async () => ({
+        tick: async () => {
+          if (phase === 1) {
+            phase = 1.5;
+            return { progress: [{ nodeId: 'a', from: 'dev', to: 'blocked', at: 1000 }] };
+          }
+          if (phase === 2) {
+            phase = 3;
+            store.updateRun(root.runId, { publish: { nodes: { a: { state: 'gated', gateReason: 'second-gate' } } } });
+            return { progress: [{ nodeId: 'a', from: 'blocked', to: 'gated', at: 2000 }] };
+          }
+          return { progress: [] };
+        },
+      }),
+      setIntervalFn: () => ({ unref() {} }),
+      clearIntervalFn() {},
+    });
+    await firstDone;
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].subject, `scheduling:${sid}`, '活跃会话收到 progress 唤醒');
+    const d1 = JSON.parse(posted[0].detail);
+    assert.equal(d1.runId, root.runId);
+    assert.deepEqual(d1.nodes, ['a']);
+
+    // 关闭会话后再次触发 progress → 退回 scheduling:dag:<runId> 并附第 1 次唤醒的前情摘要
+    sessionsMap.set(sid, { id: sid, kind: 'scheduling', status: 'closed', closed: true });
+    phase = 2;
+    await mgr.tickOnce();
+    mgr.stop();
+    assert.equal(posted.length, 2);
+    assert.equal(posted[1].subject, `scheduling:dag:${root.runId}`, '会话关闭后退回 run 级 subject');
+    const d2 = JSON.parse(posted[1].detail);
+    assert.ok(Array.isArray(d2.recentWakes) && d2.recentWakes.length === 1, '退回后附同 run 近期唤醒摘要');
+    assert.match(d2.text, /前情摘要/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

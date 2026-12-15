@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { hubRequest } from './hub.mjs';
 import { createRunStore, isTerminal, ROOT_NODE, MAX_ATTEMPTS, belongsToRoot, effectiveAttempt, rootIdentity } from './dag-run.mjs';
 import { reviveNode } from './dag-controller.mjs';
-import { createBlockedEvidence } from './dag-runtime.mjs';
+import { createBlockedEvidence, authorizationSessionId, isSchedulingSessionLive } from './dag-runtime.mjs';
 
 export const STALL_THRESHOLD_MS = 10 * 60 * 1000;
 export const CLAIMED_STALL_THRESHOLD_MS = 30 * 60 * 1000; // claimed 是 worker 在跑，正常长任务可能超 10 分钟，阈值放宽到 30 分钟
@@ -65,6 +65,10 @@ export function createWorkerActivityProbe({ home, now = Date.now, windowMs = WOR
 export const BLOCKED_STALL_THRESHOLD_MS = 60 * 60 * 1000; // blocked 先由控制器证据复查自愈（秒级~分钟级），1 小时无人接手才是真孤儿
 const ERROR_LIMIT = 600;
 const SENT_LIMIT = 2000; // 已投递事件 ID 保留上限，超出丢弃最旧；防文件无界增长
+const WAKE_HISTORY_PER_RUN = 20;
+const WAKE_HISTORY_MAX_RUNS = 200;
+export const RECENT_WAKE_SUMMARY_LIMIT = 5;
+const DETAIL_MAX_BYTES = 4000;
 
 // 唤醒去重表的唯一路径定义（卡住巡检与进度唤醒共用）：放在 run 目录「旁边」而非里面——
 // run 目录下每个 *.json 都会被 listRuns 当作 run 读取，混入非 run 文件会让 DAG 控制器整体 fail closed（#181 回归）。
@@ -118,12 +122,351 @@ export function createSentStore({ file, load = true } = {}) {
   };
 }
 
-// 错误原文可能带 URL 凭据或 GitHub token；进中台前抹掉。
+// 错误原文可能带 URL 凭据、GitHub token 或 API key；进中台前抹掉。
 export function redactError(text) {
   return String(text ?? '')
     .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1***@')
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,})/g, '***')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{16,})\b/g, '***')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{16,}/gi, 'Bearer ***')
     .slice(0, ERROR_LIMIT);
+}
+
+// 唤醒历史文件（与 wakeSentFile 同口径）：放在 dag-runs 目录之外，避免 listRuns 误当 run 解析。
+export function wakeHistoryFile(directory) {
+  return path.join(path.dirname(directory), `${path.basename(directory)}-wake-history.json`);
+}
+
+function sanitizeWakeEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const id = typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim().slice(0, 160) : null;
+  const at = typeof entry.at === 'string' && entry.at ? entry.at : new Date().toISOString();
+  const kind = String(entry.kind || 'wake').slice(0, 32);
+  const nodeId = String(entry.nodeId || ROOT_NODE).slice(0, 80);
+  const reason = redactError(entry.reason || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+  const signature = typeof entry.signature === 'string' && entry.signature.trim()
+    ? redactError(entry.signature).trim().slice(0, 240)
+    : null;
+  return { ...(id ? { id } : {}), at, kind, nodeId, reason, ...(signature ? { signature } : {}) };
+}
+
+export function createWakeHistoryStore({ file = null, maxPerRun = WAKE_HISTORY_PER_RUN, maxRuns = WAKE_HISTORY_MAX_RUNS } = {}) {
+  const byRun = new Map();
+  const loadFromDisk = () => {
+    if (!file || !existsSync(file)) return;
+    try {
+      const raw = JSON.parse(readFileSync(file, 'utf8'));
+      const src = raw?.byRun && typeof raw.byRun === 'object' && !Array.isArray(raw.byRun) ? raw.byRun : {};
+      for (const [runId, list] of Object.entries(src)) {
+        if (!Array.isArray(list)) continue;
+        const clean = list.map(sanitizeWakeEntry).filter(Boolean).slice(-maxPerRun);
+        const existing = byRun.get(runId) || [];
+        if (!existing.length) {
+          byRun.set(runId, clean);
+        } else {
+          // 优先按事件 ID 合并磁盘与内存，避免多持有者互相覆盖或同时间戳不同事件被误去重。
+          const keyOf = e => (e.id ? `id:${e.id}\0${e.nodeId}` : `${e.at}\0${e.kind}\0${e.nodeId}\0${e.reason}`);
+          const merged = new Map();
+          for (const item of [...clean, ...existing]) merged.set(keyOf(item), item);
+          byRun.set(runId, [...merged.values()].slice(-maxPerRun));
+        }
+      }
+    } catch { /* 损坏历史按空表处理，不阻断唤醒 */ }
+  };
+  const writeToDisk = () => {
+    if (!file) return;
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const entries = [...byRun.entries()].slice(-maxRuns);
+    const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+    try {
+      writeFileSync(tmp, JSON.stringify({ version: 1, byRun: Object.fromEntries(entries) }), { mode: 0o600 });
+      renameSync(tmp, file);
+    } finally {
+      try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
+    }
+  };
+  loadFromDisk();
+  return {
+    recent(runId, limit = RECENT_WAKE_SUMMARY_LIMIT) {
+      if (!runId) return [];
+      loadFromDisk();
+      const list = byRun.get(runId) || [];
+      return list.slice(-limit).map(({ at, kind, nodeId, reason }) => ({ at, kind, nodeId, reason }));
+    },
+    consecutiveCount(runId, nodeId, signature) {
+      if (!runId || !nodeId || !signature) return 0;
+      loadFromDisk();
+      const list = (byRun.get(runId) || []).filter(item => item.nodeId === nodeId && item.signature);
+      let count = 0;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i].signature === signature) count += 1;
+        else break;
+      }
+      return count;
+    },
+    record({ eventId = null, runId, nodeId = ROOT_NODE, kind = 'wake', reason = '', signature = null, at = new Date().toISOString() } = {}) {
+      if (!runId) return;
+      loadFromDisk();
+      const entry = sanitizeWakeEntry({ id: eventId || randomUUID(), at, kind, nodeId, reason, signature });
+      if (!entry) return;
+      const prev = byRun.get(runId) || [];
+      byRun.delete(runId); // 移到末尾以保留最近活跃 run
+      byRun.set(runId, [...prev, entry].slice(-maxPerRun));
+      while (byRun.size > maxRuns) {
+        const oldest = byRun.keys().next().value;
+        byRun.delete(oldest);
+      }
+      try { writeToDisk(); } catch { /* 历史写盘失败不阻断唤醒 */ }
+    },
+  };
+}
+
+function extractVerifyFailedCases(source) {
+  const cases = new Set();
+  const add = raw => {
+    const clean = redactError(String(raw ?? ''))
+      .replace(/\s*\(\d+(?:\.\d+)?\s*(?:ms|s|m)\)\s*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (clean && !/^failing tests:?$/i.test(clean)) cases.add(clean.slice(0, 120));
+  };
+  if (Array.isArray(source?.failedTests)) {
+    for (const item of source.failedTests) add(item);
+  }
+  const text = typeof source === 'string'
+    ? source
+    : String(source?.tail || source?.summary || source?.stderr || source?.stdout || '');
+  if (text) {
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let m = /^✖\s+(.+)$/.exec(trimmed);
+      if (m) { add(m[1]); continue; }
+      m = /^not ok\s+\d+\s*-\s*(.+?)(?:\s+#.*)?$/i.exec(trimmed);
+      if (m) { add(m[1]); continue; }
+      m = /^FAILED\s+([^\s]+)(?:\s+-.*)?$/.exec(trimmed);
+      if (m) { add(m[1]); continue; }
+      m = /^---\s+FAIL:\s+([^\s(]+)/.exec(trimmed);
+      if (m) { add(m[1]); continue; }
+      m = /^test\s+([^\s]+)\s+\.\.\.\s+FAILED$/i.exec(trimmed);
+      if (m) { add(m[1]); continue; }
+      m = /^●\s+(.+)$/.exec(trimmed);
+      if (m) { add(m[1]); continue; }
+    }
+  }
+  return [...cases].sort();
+}
+
+export function normalizeFailureReason(raw) {
+  const redacted = redactError(String(raw ?? ''));
+  if (!redacted.trim()) return '';
+  return redacted
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '<ts>')
+    .replace(/\/(?:private\/)?(?:tmp|var\/folders)\/[^\s'"),;]+/g, '<tmp>')
+    .replace(/\.worktrees\/dag-[^\s/'"),;]+/g, '.worktrees/<slot>')
+    .replace(/\bdagrun-[a-z0-9]+-[0-9a-f]+\b/gi, '<run>')
+    .replace(/\bHub\s+run\s+\d+\b/gi, 'Hub run <n>')
+    .replace(/\bg\d+a\d+\b/gi, '<ga>')
+    .replace(/\b(?:attempt|gen|generation|pid|port)\s*[:=#]?\s*\d+\b/gi, '<n>')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|sec|secs|seconds?|s|min|mins|minutes?)\b/gi, '<dur>')
+    .replace(/(?:已|约|超过|在|第)?\s*\d+\s*(?:分钟|秒|小时|次)/g, '<dur>')
+    .replace(/\b(?=[0-9a-f]{7,40}\b)(?:(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}|[0-9a-f]{12,40})\b/gi, '<sha>')
+    .replace(/:\d+:\d+\b/g, ':<line>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .slice(0, 240);
+}
+
+// 失败签名归一：优先提取 verify 失败用例集合（排序去重，忽略顺序与耗时），其次归一 worker 回执或报错原因。
+export function normalizeFailureSignature({ verifyResult = null, tests = null, reason = null, error = null } = {}) {
+  const verifyObj = verifyResult || tests || null;
+  const verifyFailed = Boolean(
+    verifyObj && typeof verifyObj === 'object'
+    && (verifyObj.ok === false || (Number.isInteger(verifyObj.exitCode) && verifyObj.exitCode !== 0)
+      || (Array.isArray(verifyObj.failedTests) && verifyObj.failedTests.length > 0)),
+  );
+  const cases = verifyFailed
+    ? extractVerifyFailedCases(verifyObj)
+    : extractVerifyFailedCases(String(reason || error || ''));
+  if (cases.length) {
+    const shown = cases.slice(0, 5).join('、') + (cases.length > 5 ? ` 等 ${cases.length} 项` : '');
+    return {
+      kind: 'verify',
+      signature: `verify:${cases.join('|')}`.slice(0, 240),
+      label: `verify 失败用例（${shown}）`,
+      cases,
+    };
+  }
+  const raw = verifyFailed
+    ? (verifyObj.tail || verifyObj.summary || reason || error || '')
+    : (reason || error || '');
+  const norm = normalizeFailureReason(raw);
+  if (!norm) return { kind: null, signature: null, label: '', cases: [] };
+  const label = redactError(String(raw)).replace(/\s+/g, ' ').trim().slice(0, 120);
+  return {
+    kind: verifyFailed ? 'verify' : 'reason',
+    signature: `${verifyFailed ? 'verify' : 'reason'}:${norm}`.slice(0, 240),
+    label,
+    cases: [],
+  };
+}
+
+function receiptFailureOf(run) {
+  if (!run || typeof run !== 'object') return null;
+  const verifyObj = run.verifyResult || run.tests || null;
+  if (verifyObj && (verifyObj.ok === false || (Number.isInteger(verifyObj.exitCode) && verifyObj.exitCode !== 0) || verifyObj.failedTests?.length)) {
+    return normalizeFailureSignature({ verifyResult: verifyObj });
+  }
+  const detail = run.appliedAdvance?.result?.detail;
+  const outcome = run.outcome || run.appliedAdvance?.result?.outcome || null;
+  if (outcome === 'failed' || outcome === 'rework') {
+    const reason = detail?.tests || detail?.reason || detail?.error || detail?.malformedOutcome || outcome;
+    return normalizeFailureSignature({ reason });
+  }
+  return null;
+}
+
+function childRunsOf(rootRun, nodeId, runs) {
+  if (!rootRun || !nodeId || !Array.isArray(runs)) return [];
+  return runs
+    .filter(r => r && r.nodeId === nodeId && belongsToRoot(r, rootRun, runs))
+    .sort((a, b) => (a.generation - b.generation) || (a.attempt - b.attempt));
+}
+
+function latestFailedReceiptReason(rootRun, nodeId, runs) {
+  const children = childRunsOf(rootRun, nodeId, runs);
+  for (let i = children.length - 1; i >= 0; i -= 1) {
+    const run = children[i];
+    if (run.outcome === 'waiting') continue;
+    const outcome = run.outcome || run.appliedAdvance?.result?.outcome || null;
+    if (outcome === 'failed' || outcome === 'rework') {
+      const detail = run.appliedAdvance?.result?.detail || {};
+      const text = detail.tests || detail.reason || detail.error || detail.malformedOutcome || '';
+      if (String(text).trim()) return String(text);
+    }
+    break;
+  }
+  return null;
+}
+
+function consecutiveAttemptStreak(rootRun, nodeId, signature, runs) {
+  if (!signature || !rootRun || !nodeId || !Array.isArray(runs)) return 0;
+  const children = childRunsOf(rootRun, nodeId, runs);
+  let count = 0;
+  for (let i = children.length - 1; i >= 0; i -= 1) {
+    const run = children[i];
+    if (run.outcome === 'waiting') continue;
+    const sig = receiptFailureOf(run)?.signature || null;
+    if (!sig) break;
+    if (sig === signature) count += 1;
+    else break;
+  }
+  return count;
+}
+
+const GENERIC_REASON_RE = /^(?:verify-failed|failed|rework|blocked_unknown|等待人工决策)$/i;
+
+function resolveNodeFailureSignature({ rootRun, nodeId, fallbackError = '', verifyResult = null, tests = null, runs = null } = {}) {
+  const node = rootRun?.publish?.nodes?.[nodeId] || null;
+  const errStr = String(fallbackError || '').trim();
+  const explicitVerify = verifyResult || tests || null;
+  if (explicitVerify) {
+    const sig = normalizeFailureSignature({ verifyResult: explicitVerify, reason: errStr });
+    if (sig.signature) return sig;
+  }
+  const nodeVerify = node?.verifyResult || node?.tests || null;
+  const nodeVerifyFailed = Boolean(
+    nodeVerify && (nodeVerify.ok === false || (Number.isInteger(nodeVerify.exitCode) && nodeVerify.exitCode !== 0) || nodeVerify.failedTests?.length),
+  );
+  if (nodeVerifyFailed && (!errStr || GENERIC_REASON_RE.test(errStr) || node?.gateReason === 'verify-failed')) {
+    const sig = normalizeFailureSignature({ verifyResult: nodeVerify });
+    if (sig.signature) return sig;
+  }
+  if (!errStr || GENERIC_REASON_RE.test(errStr)) {
+    const receiptReason = latestFailedReceiptReason(rootRun, nodeId, runs);
+    if (receiptReason) {
+      const sig = normalizeFailureSignature({ reason: receiptReason });
+      if (sig.signature) return sig;
+    }
+  }
+  return normalizeFailureSignature({ error: errStr || node?.lastError || node?.gateReason || node?.blockedReason || '' });
+}
+
+function computeNodeRepeat({ rootRun, nodeId, current, runs = null, wakeHistory = null }) {
+  if (!current?.signature || !nodeId || nodeId === ROOT_NODE) {
+    return { count: 0, signature: current?.signature || null, label: current?.label || '' };
+  }
+  const priorWakes = wakeHistory?.consecutiveCount?.(rootRun?.runId, nodeId, current.signature) || 0;
+  const wakeStreak = priorWakes + 1;
+  const attemptStreak = consecutiveAttemptStreak(rootRun, nodeId, current.signature, runs);
+  return {
+    count: Math.max(wakeStreak, attemptStreak),
+    signature: current.signature,
+    label: current.label,
+  };
+}
+
+function formatRepeatAnnotation(repeat) {
+  if (!repeat || repeat.count < 2 || !repeat.label) return null;
+  return `重复原因（第 ${repeat.count} 次）：${repeat.label}，先定位根因，勿原样重派`;
+}
+
+function resolveWakeTarget(rootRun, { runtimeRoot = null, schedulingSessions = null, isSessionLive = null } = {}) {
+  const sessionId = authorizationSessionId(rootRun);
+  if (!sessionId || /\s|[\\/]/.test(sessionId)) return { sessionId: null, live: false };
+  try {
+    const live = typeof isSessionLive === 'function'
+      ? Boolean(isSessionLive(sessionId, { rootRun, runtimeRoot, schedulingSessions }))
+      : isSchedulingSessionLive(sessionId, { runtimeRoot, schedulingSessions });
+    return { sessionId, live };
+  } catch {
+    // 会话存活判定失败按不存活退回原路径，不丢唤醒。
+    return { sessionId, live: false };
+  }
+}
+
+function normalizeRecentWakes(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(-RECENT_WAKE_SUMMARY_LIMIT).map(item => ({
+    at: typeof item?.at === 'string' ? item.at : null,
+    kind: String(item?.kind || 'wake').slice(0, 32),
+    nodeId: String(item?.nodeId || ROOT_NODE).slice(0, 80),
+    reason: redactError(item?.reason || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+  })).filter(item => item.reason);
+}
+
+function formatPriorWakeSummary(recentWakes) {
+  if (!recentWakes.length) return null;
+  const lines = recentWakes.map((item, idx) => `${idx + 1}. [${item.nodeId}/${item.kind}] ${item.reason}`);
+  return `前情摘要（同链近 ${recentWakes.length} 次唤醒）：\n${lines.join('\n')}`;
+}
+
+function serializeBoundedDetail(payload, maxBytes = DETAIL_MAX_BYTES) {
+  const copy = { ...payload };
+  let out = JSON.stringify(copy);
+  if (Buffer.byteLength(out) <= maxBytes) return out;
+  if (Array.isArray(copy.recentWakes) && copy.recentWakes.length) {
+    const trimmed = copy.recentWakes.map(item => ({ ...item, reason: item.reason.slice(0, 80) }));
+    copy.recentWakes = trimmed;
+    out = JSON.stringify(copy);
+    while (Buffer.byteLength(out) > maxBytes && copy.recentWakes.length) {
+      copy.recentWakes = copy.recentWakes.slice(1);
+      out = JSON.stringify(copy);
+    }
+  }
+  if (Buffer.byteLength(out) > maxBytes && typeof copy.reason === 'string') {
+    copy.reason = copy.reason.slice(0, 160);
+    out = JSON.stringify(copy);
+  }
+  if (Buffer.byteLength(out) > maxBytes && typeof copy.text === 'string') {
+    let limit = Math.max(200, copy.text.length - Math.ceil((Buffer.byteLength(out) - maxBytes) / 1.5) - 32);
+    while (Buffer.byteLength(out) > maxBytes && limit > 80) {
+      copy.text = `${copy.text.slice(0, limit)}…`;
+      out = JSON.stringify(copy);
+      limit = Math.floor(limit * 0.8);
+    }
+  }
+  return out;
 }
 
 export function findDagStalls(runs, { now = Date.now(), thresholdMs = STALL_THRESHOLD_MS } = {}) {
@@ -294,37 +637,174 @@ export function findDagControllerStalled(runs, { directory, now = Date.now(), th
 
 const seg = value => String(value).replace(/[^A-Za-z0-9._-]/g, '_');
 
-// 状态变化唤醒：一轮 tick 里值得调度会话知道的变化（dev/review/accepted/blocked/gated），
+// 状态变化唤醒：一轮 tick 里值得调度会话知道的变化（blocked/gated/整链完成），
 // 合并成一条 scheduling.message，同一批变化只投一次；瞬时错误不叫醒（归卡住巡检）。
-export function buildProgressEvent(rootRun, snapshot) {
-  const lines = snapshot.progress.map(p => `${p.nodeId}: ${p.from ?? '?'} → ${p.to}`).join('、');
+export function buildProgressEvent(rootRun, snapshot, options = {}) {
+  const target = resolveWakeTarget(rootRun, options);
+  const progress = Array.isArray(snapshot?.progress) ? snapshot.progress : [];
+  const lines = progress.map(p => `${p.nodeId}: ${p.from ?? '?'} → ${p.to}`).join('、');
+  const nodes = progress.map(p => p.nodeId);
+  const reasonParts = [];
+  const repeatedFailures = [];
+  const recordedSignals = [];
+
+  for (const item of progress) {
+    const node = rootRun?.publish?.nodes?.[item.nodeId] || null;
+    if (item.nodeId === ROOT_NODE) {
+      reasonParts.push(`${item.nodeId}: ${item.from ?? '?'} → ${item.to}`);
+      continue;
+    }
+    const rawReason = item.reason || node?.gateReason || node?.blockedReason || node?.lastError || node?.waiting?.reason || '';
+    const part = rawReason
+      ? `${item.nodeId}: ${item.from ?? '?'} → ${item.to}（${redactError(rawReason).slice(0, 120)}）`
+      : `${item.nodeId}: ${item.from ?? '?'} → ${item.to}`;
+    reasonParts.push(part);
+
+    if (['blocked', 'gated', 'waiting'].includes(item.to)) {
+      const current = resolveNodeFailureSignature({
+        rootRun,
+        nodeId: item.nodeId,
+        fallbackError: rawReason,
+        verifyResult: item.verifyResult,
+        tests: item.tests,
+        runs: options.runs,
+      });
+      const repeat = computeNodeRepeat({
+        rootRun,
+        nodeId: item.nodeId,
+        current,
+        runs: options.runs,
+        wakeHistory: options.wakeHistory,
+      });
+      recordedSignals.push({ nodeId: item.nodeId, reason: current.label || part, signature: current.signature });
+      if (repeat.count >= 2) {
+        repeatedFailures.push({ nodeId: item.nodeId, count: repeat.count, signature: repeat.signature, reason: repeat.label });
+      }
+    }
+  }
+
+  const reason = redactError(reasonParts.join('；') || lines).slice(0, 300);
+  const recentWakes = target.live
+    ? null
+    : normalizeRecentWakes(options.recentWakes ?? options.wakeHistory?.recent?.(rootRun.runId));
+  const repeatLines = repeatedFailures.map(item =>
+    `${item.nodeId}：${formatRepeatAnnotation({ count: item.count, label: item.reason })}`);
+  const priorBlock = recentWakes?.length ? formatPriorWakeSummary(recentWakes) : null;
+
   const text = [
     `DAG 推进：链 ${rootRun.runId}（计划 ${rootRun.planId}）本轮有节点状态变化：${lines}。`,
     `根 run 状态 ${rootRun.status}；detail.progress 为本次变化明细。`,
+    ...repeatLines,
+    ...(priorBlock ? [priorBlock] : []),
     '请按调度契约接手：blocked/gated 节点定位根因后换打法或 revive、需要人决定的才升级；整条链完成（progress 含 __root__:done）则先核实收口（PR 合并、工作区回收），再产出主人可读的完成报告：计划名、节点与 PR、测试摘要、产物路径与校验和（无产物就写明无产物）、失败与返工记录（费用未上报按既有口径写明，字段缺失标未知，不编造）；把完成报告投递为「整条链完成」通知（dag.chain.complete 事件）并写入调度会话转录。报告发出后本轮结束。',
   ].join('\n');
   // 事件 ID 由进度内容派生：同一批变化重放幂等，换一批变化即新事件；进程重启也能自愈。
-  const digest = createHash('sha1').update(JSON.stringify(snapshot.progress)).digest('hex').slice(0, 12);
-  return {
+  const digest = createHash('sha1').update(JSON.stringify(progress)).digest('hex').slice(0, 12);
+  const detailObj = {
+    project: rootRun.project,
+    runId: rootRun.runId,
+    planId: rootRun.planId,
+    ...(nodes.length === 1 ? { nodeId: nodes[0] } : {}),
+    nodes,
+    reason,
+    text,
+    progress,
+    ...(repeatedFailures.length ? { repeatedFailures } : {}),
+    ...(recentWakes !== null ? { recentWakes } : {}),
+  };
+  const event = {
     id: `console:dag-progress:${seg(rootRun.runId)}:${digest}`,
-    subject: `scheduling:dag:${seg(rootRun.runId)}`,
+    subject: target.live ? `scheduling:${seg(target.sessionId)}` : `scheduling:dag:${seg(rootRun.runId)}`,
     type: 'scheduling.message',
     summary: `DAG 推进：${rootRun.planId}`.slice(0, 80),
-    detail: JSON.stringify({ project: rootRun.project, text, progress: snapshot.progress }),
+    detail: serializeBoundedDetail(detailObj),
   };
+  Object.defineProperty(event, '_wakeMeta', {
+    value: {
+      runId: rootRun.runId,
+      kind: 'progress',
+      reason,
+      signals: recordedSignals.length ? recordedSignals : [{ nodeId: nodes[0] || ROOT_NODE, reason, signature: null }],
+    },
+    enumerable: false,
+  });
+  return event;
 }
 
-export function createProgressNotifier({ post, sent = new Set(), log = console.error } = {}) {
+export function createProgressNotifier({
+  post,
+  sent = new Set(),
+  log = console.error,
+  runtimeRoot = null,
+  schedulingSessions = null,
+  isSessionLive = null,
+  wakeHistory = null,
+  getRuns = null,
+  now = Date.now,
+} = {}) {
   return async (rootRun, snapshot) => {
     if (!snapshot?.progress?.length) return;
-    const event = buildProgressEvent(rootRun, snapshot);
+    let runs = null;
+    if (typeof getRuns === 'function') {
+      try { runs = getRuns(); } catch { runs = null; }
+    }
+    const event = buildProgressEvent(rootRun, snapshot, {
+      runtimeRoot,
+      schedulingSessions,
+      isSessionLive,
+      wakeHistory,
+      runs,
+    });
     if (sent.has(event.id)) return;
-    try { await post(event); sent.add(event.id); }
-    catch (error) { log(`[dag-progress] 唤醒投递失败 ${rootRun?.runId ?? event.id}：${error.message}`); }
+    try {
+      await post(event);
+      sent.add(event.id);
+      if (wakeHistory?.record && event._wakeMeta) {
+        const at = new Date(now()).toISOString();
+        for (const sig of event._wakeMeta.signals) {
+          wakeHistory.record({
+            eventId: event.id,
+            runId: event._wakeMeta.runId,
+            nodeId: sig.nodeId,
+            kind: 'progress',
+            reason: sig.reason || event._wakeMeta.reason,
+            signature: sig.signature,
+            at,
+          });
+        }
+      }
+    } catch (error) {
+      log(`[dag-progress] 唤醒投递失败 ${rootRun?.runId ?? event.id}：${error.message}`);
+    }
   };
 }
 
-export function buildStallEvent(stall, now = Date.now()) {
+export function buildStallEvent(stall, now = Date.now(), options = {}) {
+  const rootRun = options.rootRun || stall.rootRun || (stall.authorizationBasis ? { runId: stall.runId, publish: { authorizationBasis: stall.authorizationBasis } } : null);
+  const target = resolveWakeTarget(rootRun, options);
+  const safeError = redactError(stall.error);
+  const current = stall.controllerStalled
+    ? normalizeFailureSignature({ error: safeError })
+    : resolveNodeFailureSignature({
+      rootRun,
+      nodeId: stall.nodeId,
+      fallbackError: safeError,
+      verifyResult: stall.verifyResult,
+      tests: stall.tests,
+      runs: options.runs,
+    });
+  const repeat = options.repeat || computeNodeRepeat({
+    rootRun: rootRun || { runId: stall.runId },
+    nodeId: stall.nodeId,
+    current,
+    runs: options.runs,
+    wakeHistory: options.wakeHistory,
+  });
+  const repeatLine = formatRepeatAnnotation(repeat);
+  const recentWakes = target.live
+    ? null
+    : normalizeRecentWakes(options.recentWakes ?? options.wakeHistory?.recent?.(stall.runId));
+  const priorBlock = recentWakes?.length ? formatPriorWakeSummary(recentWakes) : null;
   const minutes = Math.max(1, Math.round((now - stall.since) / 60000));
   const text = [
     `DAG 节点卡住：链 ${stall.runId}（计划 ${stall.planId}）的节点 ${stall.nodeId}（状态 ${stall.state ?? '未知'}）`,
@@ -337,7 +817,9 @@ export function buildStallEvent(stall, now = Date.now()) {
           : stall.waitingDormant
             ? `自 ${new Date(stall.since).toISOString()} 起节点停靠在 waiting 且无自动复活计划（约 ${minutes} 分钟），控制器不会自动重派。`
             : `自 ${new Date(stall.since).toISOString()} 起同一错误已连续出现 ${stall.count} 次（约 ${minutes} 分钟），控制器每轮自动重试但没有进展。`,
-    `错误原文：${redactError(stall.error)}`,
+    `错误原文：${safeError}`,
+    ...(repeatLine ? [repeatLine] : []),
+    ...(priorBlock ? [priorBlock] : []),
     '请按调度契约处理：先定位根因（读控制台 dag-runs 状态与相关源码/配置），工程问题自行修复或派 worker 修复并做最小验证；',
     stall.controllerStalled
       ? '先看控制台进程与控制台日志确认卡在哪一步（槽位恢复/外部调用/Hub 探测）；进程还在但一轮 tick 挂住时，重启控制台可恢复，但会中断正在跑的会话，须先记录影响并如实汇报。核实后本轮结束。'
@@ -353,64 +835,98 @@ export function buildStallEvent(stall, now = Date.now()) {
             ? 'blocked 控制器不会自动重派：定位根因后调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=blocked-resolved 或 change-approach）；需要用户决策的升级发卡。核实后本轮结束。'
             : '修好后控制器下一轮会自动重试，无需手工重派。只有用户掌握的凭据/授权才向用户提问。核实后本轮结束。',
   ].join('\n');
-  return {
+  const detailObj = {
+    project: stall.project,
+    runId: stall.runId,
+    planId: stall.planId,
+    nodeId: stall.nodeId,
+    reason: safeError,
+    text,
+    ...(repeat.count >= 2 ? { repeat: { count: repeat.count, signature: repeat.signature, reason: repeat.label } } : {}),
+    ...(recentWakes !== null ? { recentWakes } : {}),
+  };
+  const event = {
     id: `console:dag-stall:${seg(stall.runId)}:${seg(stall.nodeId)}:${stall.since}`,
-    subject: `scheduling:dag-stall:${seg(stall.runId)}`,
+    subject: target.live ? `scheduling:${seg(target.sessionId)}` : `scheduling:dag-stall:${seg(stall.runId)}`,
     type: 'scheduling.message',
     summary: `DAG 节点卡住：${stall.nodeId}`.slice(0, 80),
-    detail: JSON.stringify({ project: stall.project, text }),
+    detail: serializeBoundedDetail(detailObj),
   };
+  Object.defineProperty(event, '_wakeMeta', {
+    value: {
+      runId: stall.runId,
+      nodeId: stall.nodeId,
+      kind: 'stall',
+      reason: current.label || safeError,
+      signature: current.signature,
+    },
+    enumerable: false,
+  });
+  return event;
 }
 
 // sent 记本进程已被中台收下的事件 ID，避免每轮重复投递；进程重启后由中台按事件 ID 去重兜底。
-export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.now(), thresholdMs = STALL_THRESHOLD_MS, directory = null,
-  cooldownMs = WAKE_COOLDOWN_MS, lastWoke = new Map(), workerActivity = null } = {}) {
+export async function sweepDagStalls({
+  runs,
+  post,
+  sent = new Set(),
+  now = Date.now(),
+  thresholdMs = STALL_THRESHOLD_MS,
+  directory = null,
+  cooldownMs = WAKE_COOLDOWN_MS,
+  lastWoke = new Map(),
+  workerActivity = null,
+  runtimeRoot = null,
+  schedulingSessions = null,
+  isSessionLive = null,
+  wakeHistory = null,
+} = {}) {
   const result = { posted: [], errors: [] };
+  const rootsById = new Map();
+  for (const r of runs || []) {
+    if (r && r.nodeId === ROOT_NODE) rootsById.set(r.runId, r);
+  }
+  const historyStore = wakeHistory || (directory ? createWakeHistoryStore({ file: wakeHistoryFile(directory) }) : null);
   // 冷却 + 合并：一轮巡检里同一条链只叫一次（多个节点/多种故障合并成第一条），且 30 分钟内不再叫第二次。
   // 代价是同一链的其他故障要等冷却过去才报；收益是正常抖动不会连环烧一轮调度会话。
   const cooled = runId => Number.isFinite(lastWoke.get(runId)) && now - lastWoke.get(runId) < cooldownMs;
-  for (const node of findDagControllerStalled(runs, { directory, now })) {
-    const event = buildStallEvent(node, now);
-    if (sent.has(event.id) || cooled(node.runId)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
-    catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
-  }
-  for (const node of findDagWaitingNeedsReview(runs, { now })) {
-    const event = buildStallEvent(node, now);
-    if (sent.has(event.id) || cooled(node.runId)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
-    catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
-  }
-  for (const stall of findDagStalls(runs, { now, thresholdMs })) {
-    const event = buildStallEvent(stall, now);
-    if (sent.has(event.id) || cooled(stall.runId)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(stall.runId, now); }
-    catch (error) { result.errors.push(`${stall.runId}/${stall.nodeId}：${error.message}`); }
-  }
-  for (const node of findDagClaimedStalls(runs, { now, thresholdMs: CLAIMED_STALL_THRESHOLD_MS, workerActivity })) {
-    const event = buildStallEvent(node, now);
-    if (sent.has(event.id) || cooled(node.runId)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
-    catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
-  }
-  for (const node of findDagGated(runs, { now, thresholdMs })) {
-    const event = buildStallEvent(node, now);
-    if (sent.has(event.id) || cooled(node.runId)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
-    catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
-  }
-  for (const node of findDagBlockedDormant(runs, { now })) {
-    const event = buildStallEvent(node, now);
-    if (sent.has(event.id) || cooled(node.runId)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
-    catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
-  }
-  for (const node of findDagWaitingDormant(runs, { now })) {
-    const event = buildStallEvent(node, now);
-    if (sent.has(event.id) || cooled(node.runId)) continue;
-    try { await post(event); sent.add(event.id); result.posted.push(event.id); lastWoke.set(node.runId, now); }
-    catch (error) { result.errors.push(`${node.runId}/${node.nodeId}：${error.message}`); }
-  }
+  const deliver = async item => {
+    const event = buildStallEvent(item, now, {
+      rootRun: rootsById.get(item.runId) || null,
+      runs,
+      runtimeRoot,
+      schedulingSessions,
+      isSessionLive,
+      wakeHistory: historyStore,
+    });
+    if (sent.has(event.id) || cooled(item.runId)) return;
+    try {
+      await post(event);
+      sent.add(event.id);
+      result.posted.push(event.id);
+      lastWoke.set(item.runId, now);
+      if (historyStore?.record && event._wakeMeta) {
+        historyStore.record({
+          eventId: event.id,
+          runId: event._wakeMeta.runId,
+          nodeId: event._wakeMeta.nodeId,
+          kind: 'stall',
+          reason: event._wakeMeta.reason,
+          signature: event._wakeMeta.signature,
+          at: new Date(now).toISOString(),
+        });
+      }
+    } catch (error) {
+      result.errors.push(`${item.runId}/${item.nodeId}：${error.message}`);
+    }
+  };
+  for (const node of findDagControllerStalled(runs, { directory, now })) await deliver(node);
+  for (const node of findDagWaitingNeedsReview(runs, { now })) await deliver(node);
+  for (const stall of findDagStalls(runs, { now, thresholdMs })) await deliver(stall);
+  for (const node of findDagClaimedStalls(runs, { now, thresholdMs: CLAIMED_STALL_THRESHOLD_MS, workerActivity })) await deliver(node);
+  for (const node of findDagGated(runs, { now, thresholdMs })) await deliver(node);
+  for (const node of findDagBlockedDormant(runs, { now })) await deliver(node);
+  for (const node of findDagWaitingDormant(runs, { now })) await deliver(node);
   return result;
 }
 
@@ -418,12 +934,13 @@ export async function sweepDagStalls({ runs, post, sent = new Set(), now = Date.
 export function createDagStallSweeper({ config, directory = path.join(config.root, 'dag-runs'), intervalMs = 5 * 60 * 1000,
   thresholdMs = STALL_THRESHOLD_MS, hub = hubRequest, log = console.log, setTimer = setInterval, clearTimer = clearInterval,
   sent = null, workerActivity = undefined, selfHeal = true, inspectDelivery = inspectNodeDelivery, revive = null,
-  blockedEvidence = null } = {}) {
+  blockedEvidence = null, schedulingSessions = null, isSessionLive = null, wakeHistory = null } = {}) {
   // worker 存活证据（本机中台才看得到）：默认读 <运行目录>/worker/runs/<轮次号>-*/ 的最新文件时间。
   const workerProbe = workerActivity === undefined ? createWorkerActivityProbe({ home: config.root }) : workerActivity;
   const store = createRunStore({ directory });
-  // sent 持久化到 dag-runs 旁的文件（wakeSentFile）；服务重启不重投已发过的卡住/恢复事件。可由调用方注入（共享给进度唤醒）。
+  // sent 与唤醒历史持久化到 dag-runs 旁的文件；服务重启不重投、退回路径保留近期唤醒前情。
   const sentStore = sent || createSentStore({ file: wakeSentFile(directory) });
+  const historyStore = wakeHistory || createWakeHistoryStore({ file: wakeHistoryFile(directory) });
   const post = event => hub(config, '/v1/events', { method: 'POST', body: event, auth: 'source' });
   const hasHub = Boolean(config?.hubUrl);
   const readHubEvent = hasHub ? eventNo => hub(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' }) : null;
@@ -452,7 +969,11 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
           });
         } catch (error) { log(`[dag-self-heal] 后台自愈巡检异常：${error.message}`); }
       }
-      const result = await sweepDagStalls({ runs: store.listRuns(), post, sent: sentStore, thresholdMs, directory, lastWoke, workerActivity: workerProbe });
+      const result = await sweepDagStalls({
+        runs: store.listRuns(), post, sent: sentStore, thresholdMs, directory, lastWoke,
+        workerActivity: workerProbe, runtimeRoot: config?.root || null,
+        schedulingSessions, isSessionLive, wakeHistory: historyStore,
+      });
       for (const id of result.posted) log(`[dag-stall] 已唤醒调度会话：${id}`);
       if (result.errors.length) log(`[dag-stall] 投递失败（下轮重试）：${result.errors.join('；')}`);
     } catch (error) { log(`[dag-stall] 巡检失败：${error.message}`); }

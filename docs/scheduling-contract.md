@@ -304,7 +304,14 @@ cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手
   `detail={project,text}`，由现有「调度会话执行」规则接住，同一条链复用同一事项会话。
 - **去重**：事件 ID `console:dag-stall:<runId>:<nodeId>:<errorSince>`，中台对重复 ID 不重复执行，同一次卡住最多唤醒一次；进程内另记已投递 ID 免重复请求。投递失败下轮重试。
 - **处理**：唤醒文本要求调度方定位根因、工程问题自行修复或派 worker、修好后由控制器自动重试；只有用户掌握的凭据/授权才提问；文本以「核实后本轮结束」收尾，防止单轮空转。
-- **安全**：错误原文进中台前抹掉 URL 凭据与 GitHub token，截断至 600 字符。
+- **唤醒路由与前情摘要（2026-12-15，#995）**：
+  - `progress` 与 `stall` 唤醒优先解析根 run 的 `publish.authorizationBasis.sessionId`（复用 `src/dag-runtime.mjs` 口径），仅当该调度会话存活（未关闭，或在控制台重启后仍存在未关闭的有效 `.hub.json` 旁车可续接）时，使用 `subject=scheduling:<sessionId>` 直投回创建该 DAG 的调度会话，`detail` 内带 `runId`、节点与原因，不另起一次性孤儿会话。
+  - 会话不存在、已关闭/异常或存活判定抛错时，fail-closed 退回原 run 级 `subject`（`scheduling:dag:<runId>` / `scheduling:dag-stall:<runId>`），并在 `detail.recentWakes` 与正文前情摘要中附同 run 近 5 次唤醒的去敏原因摘要，不丢唤醒。
+  - 持久化唤醒历史保存在 `dag-runs` 旁的 `*-wake-history.json`（与 `*-wake-sent.json` 同口径，不写入 `dag-runs/` 目录内），由进度唤醒与卡住巡检共享。
+- **同因重复故障显式标注（2026-12-15，#995）**：
+  - 同一节点同一失败签名（verify 失败用例集合排序去重，或 worker 回执/报错原因去时间戳、runId、耗时、临时路径与 SHA 归一）连续出现 ≥2 次时（跨唤醒历史或跨连续失败子 run），唤醒文案显式标注「`重复原因（第 N 次）：<归一摘要>，先定位根因，勿原样重派`」；不同签名不标注。
+  - 原有按事件 ID 去重与 30 分钟链级冷却不变，不新增模型调用，不改 Hub 内核与规则表。
+- **安全**：错误原文与前情摘要进中台前抹掉 URL 凭据、GitHub token、API key 与 Bearer 凭据，正文截断并确保 `detail` 不超 4000 字节。
 - **开关**：`AUTOLOOP_DAG_STALL=0`（或 `AUTOLOOP_DAG=0`）关闭。不新增中台规则、不改协议字段。
 
 ### 13.2 链终结收口被取代的非终态 run（2026-11-20）

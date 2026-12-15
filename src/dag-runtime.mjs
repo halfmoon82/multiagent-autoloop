@@ -14,7 +14,7 @@ import { ROOT_NODE, belongsToRoot, createRunStore, isTerminal, RECEIPT_DIAG_CATE
 import { TERMINAL_STATUS_LABELS } from './node-events.mjs';
 import { registerSessionArtifact, validateArtifactPath } from './artifacts.mjs';
 import { SessionArchive } from './session-archive.mjs';
-import { createProgressNotifier, createSentStore, wakeSentFile } from './dag-stall.mjs';
+import { createProgressNotifier, createSentStore, createWakeHistoryStore, wakeHistoryFile, wakeSentFile } from './dag-stall.mjs';
 import { createSlotRuntime, seg } from './dag-slots.mjs';
 import { createSharedDeps } from './dag-deps.mjs';
 import * as wip from './dag-wip.mjs';
@@ -753,8 +753,57 @@ function sessionMentions(rec, needle) {
   return false;
 }
 
+export function authorizationSessionId(rootRun) {
+  const raw = String(rootRun?.publish?.authorizationBasis?.sessionId || '').trim();
+  return raw || null;
+}
+
+// 判定调度会话是否存活（未关闭/可续接）：优先看内存活跃会话表，其次看磁盘存档与 Hub 旁车；
+// 任何读盘或访问异常按不存活 fail-closed 返回 false，绝不阻断或丢失唤醒。
+export function isSchedulingSessionLive(sessionId, { runtimeRoot = null, schedulingSessions = null } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid || /\s|[\\/]/.test(sid)) return false;
+  try {
+    const checkRecord = rec => Boolean(
+      rec
+      && (rec.kind || 'scheduling') === 'scheduling'
+      && !rec.closed
+      && !['closing', 'closed', 'error'].includes(rec.status)
+      && rec.hub?.closed !== true,
+    );
+    const sessions = schedulingSessions?.sessions;
+    if (sessions && typeof sessions.has === 'function' && sessions.has(sid)) {
+      return checkRecord(sessions.get(sid));
+    }
+    if (typeof schedulingSessions?.list === 'function') {
+      const listed = schedulingSessions.list();
+      if (Array.isArray(listed)) {
+        const hit = listed.find(item => item?.id === sid);
+        if (hit) return checkRecord(hit);
+      }
+    }
+    if (!runtimeRoot || !SESSION_UUID_RE.test(sid)) return false;
+    const sessionsDir = path.join(runtimeRoot, 'console-sessions');
+    const archiveFile = path.join(sessionsDir, `${sid}.json`);
+    if (!existsSync(archiveFile)) return false;
+    const rec = JSON.parse(readFileSync(archiveFile, 'utf8'));
+    if (!rec || (rec.kind || 'scheduling') !== 'scheduling') return false;
+    if (rec.closedAt || ['closed', 'error'].includes(rec.endStatus)) return false;
+    const hubFile = path.join(sessionsDir, `${sid}.hub.json`);
+    if (existsSync(hubFile)) {
+      const hub = JSON.parse(readFileSync(hubFile, 'utf8'));
+      if (!hub || hub.closed === true) return false;
+      if (hub.subject && hub.subject !== `scheduling:${sid}`) return false;
+      if (Number.isSafeInteger(hub.lastEventId) && hub.lastEventId > 0) return true;
+    }
+    return rec.endStatus === 'active';
+  } catch {
+    return false;
+  }
+}
+
 function resolveBoundSessionId({ rootRun, runtimeRoot, explicitSessionId = null, schedulingSessions = null } = {}) {
-  const direct = String(explicitSessionId || rootRun?.publish?.authorizationBasis?.sessionId || rootRun?.sessionId || '').trim();
+  const direct = String(explicitSessionId || authorizationSessionId(rootRun) || rootRun?.sessionId || '').trim();
   if (direct) return direct;
   if (!rootRun?.project) return null;
   const target = normalizeProjectKey(rootRun.project);
@@ -1145,9 +1194,19 @@ export function startDagControllers({ config, store, directory = path.join(confi
   const controllers = new Map(); // rootRunId → { ctl, lock } | { pending:true }
   let inflight = null; let stopped = false; let pendingRerun = false;
   const every = Math.max(MIN_POLL_MS, Number(intervalMs) || MIN_POLL_MS);
-  // sent 持久化：重启后同批状态变化不重复投递。与卡住巡检共用同一去重表文件。
-  const progressSent = rest.progressSent || createSentStore({ file: wakeSentFile(runStore.directory || directory) });
-  const notifyProgress = createProgressNotifier({ post: event => request(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }), sent: progressSent });
+  // sent 持久化：重启后同批状态变化不重复投递。与卡住巡检共用同一去重表与唤醒历史文件。
+  const runsDir = runStore.directory || directory;
+  const progressSent = rest.progressSent || createSentStore({ file: wakeSentFile(runsDir) });
+  const wakeHistory = rest.wakeHistory || createWakeHistoryStore({ file: wakeHistoryFile(runsDir) });
+  const notifyProgress = createProgressNotifier({
+    post: event => request(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
+    sent: progressSent,
+    runtimeRoot: config?.root || null,
+    schedulingSessions,
+    isSessionLive: rest.isSessionLive,
+    wakeHistory,
+    getRuns: () => runStore.listRuns(),
+  });
 
   async function adopt(rootRun) {
     if (controllers.has(rootRun.runId)) return;
@@ -1235,13 +1294,13 @@ export function startDagControllers({ config, store, directory = path.join(confi
           // tick 是单飞的，某一步挂住就再也不会写 publish，界面上只看到节点不动（2026-12-04 事故）。
           try { if (held.lock?.file) { const stamp = new Date(); utimesSync(held.lock.file, stamp, stamp); } }
           catch { /* 心跳刷新失败不影响推进，由巡检按旧心跳报警 */ }
-          // tick 已持久化后再叫醒：中台侧按 subject 串起同一链的事项，重复事件 ID 去重。
-          if (snap?.progress?.length) {
-            try { await notifyProgress(rootRun, snap); }
-            catch (error) { log(`[dag-progress] 唤醒投递失败 ${rootRun.runId}：${msg(error)}`); }
-          }
           let latestRoot = null;
           try { latestRoot = runStore.getRun(rootRun.runId); } catch { latestRoot = null; }
+          // tick 已持久化后再叫醒：优先投递存活 authorizationBasis 调度会话，重复事件 ID 去重。
+          if (snap?.progress?.length) {
+            try { await notifyProgress(latestRoot || rootRun, snap); }
+            catch (error) { log(`[dag-progress] 唤醒投递失败 ${rootRun.runId}：${msg(error)}`); }
+          }
           if (latestRoot && isTerminal(latestRoot.status)) {
             await ensureFinalReport(latestRoot, { liveTransition: true });
           }
