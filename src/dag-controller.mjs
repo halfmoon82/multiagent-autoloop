@@ -205,6 +205,15 @@ export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Da
     : n.state === 'waiting' ? (n.waiting?.role || 'dev')
     : n.state === 'dev' ? 'dev'
     : (n.blockedRole || 'dev');
+  if (n.state === 'dev' && typeof store?.listRuns === 'function') {
+    const all = store.listRuns();
+    const prev = all
+      .filter(r => belongsToRoot(r, root, all) && r.nodeId === String(nodeId) && r.role === 'dev')
+      .reduce((best, r) => !best || r.generation > best.generation || (r.generation === best.generation && r.attempt > best.attempt) ? r : best, null);
+    if (prev?.status === 'unknown') {
+      throw new DagRunError('RUN_UNKNOWN', `节点 ${nodeId} 最新 dev run ${prev.runId} 处于 unknown（不可取消），请等待隔离或 slot-release 流程`);
+    }
+  }
   if (n.state === 'waiting' && n.waiting?.patchWait && effectiveReason !== 'change-approach') {
     // 无活跃修复 PR 时同步报错并给登记指引：不写会被 runTodo 静默清掉的待办（复审 P2）。
     const patches = registeredPatches(root, nodeId, n.waiting);
@@ -1235,8 +1244,45 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         }
         todo.reason = 'patch-merged';
       }
-      const prev = latest(root, id, role);
-      if (n.slot != null && prev && isTerminal(prev.status)) {
+      let prev = latest(root, id, role);
+      if (prev && !isTerminal(prev.status)) {
+        if (prev.status === 'unknown') {
+          n.todo = null;
+          n.lastError = '旧 run 处于 unknown（不可取消），取消本次复活待办以走 unknown 隔离流程';
+          return;
+        }
+        if (n.slot == null && freeSlot(root, st, id) == null) return;
+        if (prev.hub?.hubRunId) {
+          const h = await hub.getRun(prev.hub.hubRunId);
+          if (h.status === 'unknown') {
+            store.markUnknown(prev.runId, { at: now() });
+            n.todo = null;
+            n.lastError = '旧 Hub run 状态 unknown（不可取消），已转入 unknown 观察流程';
+            return;
+          }
+          if (!HUB_TERMINAL.has(h.status)) {
+            await hub.cancel(prev.hub.hubRunId);
+            const after = await hub.getRun(prev.hub.hubRunId);
+            if (after.status === 'unknown') {
+              store.markUnknown(prev.runId, { at: now() });
+              n.todo = null;
+              n.lastError = '复活前取消旧 Hub run 返回 unknown（不可取消），已转入 unknown 观察流程';
+              return;
+            }
+            if (!HUB_TERMINAL.has(after.status)) {
+              n.lastError = '复活前取消旧 Hub run 尚未终态，下一轮重试';
+              return;
+            }
+          }
+        } else if (prev.status === 'claimed') {
+          // fail closed：claimed 但从未拿到 hubRunId，无法确认 Hub 侧是否已终态，不得取消或放槽位。
+          n.lastError = '复活前旧 run 缺少 hubRunId，无法确认 Hub 终态，下一轮重试';
+          return;
+        }
+        // 使用 attempts-exhausted 原因收口旧 run，使后续 createAttempt（换打法/重派）合法且项目无非终态残留。
+        prev = store.cancel(prev.runId, { reason: 'attempts-exhausted' });
+      }
+      if (n.slot != null) {
         const released = await releaseNodeSlot(root, st, id);
         if (!released) { n.lastError = '复活前需释放旧槽位，但旧 Hub run 尚未终态，下一轮重试'; return; }
       }

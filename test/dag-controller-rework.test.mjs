@@ -1,6 +1,7 @@
 // PR #52 返工回归：blocked 复活、无 hubRunId 槽位 fail closed、abandoned review 原 commit 重派、verify 改槽位。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ALLOWED_ACTIONS, ROOT_NODE, isTerminal } from '../src/dag-run.mjs';
 import { mkNode, setup } from './dag-fakes.mjs';
 
 async function blockDev(s, id = 'a') {
@@ -235,15 +236,97 @@ test('#911 dev 状态支持合理原因 dag.revive：换打法/阻塞已解均�
   assert.equal(t.runOf('a', 'dev').attemptReason, 'blocked-resolved');
   assert.equal(t.ctl.snapshot().nodes.a.lastError, null);
 
-  // 3) dev 已满 3 次时 blocked-resolved 不放宽 MAX_ATTEMPTS（自动 gate 一次）；change-approach 正常进 gen 2
+  // 3) dev 已满 3 次时 blocked-resolved 不放宽 MAX_ATTEMPTS（自动 gate 一次）；旧 claimed run 须已取消且释放槽位
   const u = setup([mkNode('a')]);
   await u.ctl.tick();
   for (let i = 0; i < 2; i++) { u.claimAll(); u.receipt('a', 'dev', 'failed'); await u.ctl.tick(); }
   u.claimAll();
-  assert.equal(u.runOf('a', 'dev').attempt, 3);
+  const dev3 = u.runOf('a', 'dev');
+  assert.equal(dev3.attempt, 3);
   u.ctl.revive('a', 'blocked-resolved', { evidence: '尝试同打法复活' });
   await u.ctl.tick();
   assert.equal(u.ctl.snapshot().nodes.a.state, 'gated', '满 3 次用 blocked-resolved 必须自动 gate，不放宽 MAX_ATTEMPTS');
   assert.equal(u.ctl.snapshot().nodes.a.gatedRole, 'dev');
   assert.equal(u.ctl.snapshot().nodes.a.todo, null);
+  assert.equal(u.ctl.snapshot().nodes.a.slot, null, 'gate 后槽位必须已释放');
+  assert.equal(u.store.getRun(dev3.runId).status, 'cancelled', '自动 gate 前旧 claimed run 须已终态取消');
+  assert.equal(u.store.slotUsage('/proj'), 0, 'gate 后不得残留占槽');
+});
+
+test('#911 返工：claimed dev 复活前先取消旧 run（Hub+store）并释放槽位，链收尾无残留且可新建 DAG', async () => {
+  // 1) claimed dev + change-approach：取消旧 run（Hub+store）、释放旧槽、不双跑，链收尾后项目无非终态 run 且新 createRun 不 CONFLICT
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll();
+  const dev1 = s.runOf('a', 'dev');
+  assert.equal(dev1.status, 'claimed');
+  assert.equal(s.store.slotUsage('/proj'), 1);
+
+  s.ctl.revive('a', 'change-approach', { evidence: 'worker 僵死，换打法重派' });
+  await s.ctl.tick();
+
+  assert.ok(s.hub.cancelled.includes(dev1.hub.hubRunId), '必须先向 Hub 取消旧 run');
+  assert.equal((await s.hub.getRun(dev1.hub.hubRunId)).status, 'cancelled', '旧 Hub run 必须已终态');
+  assert.equal(s.store.getRun(dev1.runId).status, 'cancelled', '旧 store run 必须已终态取消');
+  assert.ok(s.wip.calls.some(c => c[0] === 'release'), '复活重派前必须释放旧槽位');
+  const dev2 = s.runOf('a', 'dev');
+  assert.equal(dev2.attempt, 2);
+  assert.equal(dev2.status, 'claimed');
+  assert.equal(s.store.slotUsage('/proj'), 1, '不能双 worker 同时占槽');
+
+  // 驱动新 attempt 完成并通过审阅，整条链收尾
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  s.claimAll(); s.receipt('a', 'review', 'accepted'); await s.ctl.tick();
+  assert.equal(s.store.getRun(s.root.runId).status, 'done');
+  assert.equal(s.store.slotUsage('/proj'), 0, '链收尾后不得残留槽位占用');
+  assert.deepEqual(
+    s.store.listRuns().filter(r => r.project === '/proj' && !isTerminal(r.status)),
+    [],
+    '链收尾后项目不得有任何非终态 run',
+  );
+  const nextRoot = s.store.createRun({
+    project: '/proj', planId: 'p2', planDigest: 'd2',
+    confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
+    nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('b')],
+  });
+  assert.equal(nextRoot.status, 'queued', '同项目新建 DAG 不得报 CONFLICT');
+
+  // 2) Hub 取消未确认终态时 fail closed：不取消 store、不双派；下一轮 Hub 确认终态后再重派
+  const t = setup([mkNode('a')]);
+  await t.ctl.tick(); t.claimAll();
+  const tDev1 = t.runOf('a', 'dev');
+  const origCancel = t.hub.cancel.bind(t.hub);
+  t.hub.cancel = async id => { t.hub.cancelled.push(id); return {}; }; // 模拟 Hub 暂未落终态
+  t.ctl.revive('a', 'change-approach', { evidence: '测试 fail closed' });
+  await t.ctl.tick();
+  assert.equal(t.store.getRun(tDev1.runId).status, 'claimed', 'Hub 未终态前不得取消 store run');
+  assert.equal(t.runOf('a', 'dev').runId, tDev1.runId, 'Hub 未终态前不得双派新 attempt');
+  assert.equal(t.hub.dispatched.length, 1);
+  assert.match(t.ctl.snapshot().nodes.a.lastError || '', /尚未终态/);
+
+  t.hub.cancel = origCancel;
+  await t.ctl.tick();
+  assert.equal(t.store.getRun(tDev1.runId).status, 'cancelled');
+  assert.equal(t.runOf('a', 'dev').attempt, 2);
+  assert.equal(t.store.slotUsage('/proj'), 1);
+
+  // 3) 5 槽全满时复活 claimed dev：先取消并释放本节点槽位，再复用空槽重派
+  const f = setup(['n1', 'n2', 'n3', 'n4', 'n5'].map(id => mkNode(id)));
+  await f.ctl.tick(); f.claimAll();
+  const n1Dev1 = f.runOf('n1', 'dev');
+  assert.equal(f.store.slotUsage('/proj'), 5);
+  f.ctl.revive('n1', 'change-approach', { evidence: '满槽换打法复活' });
+  await f.ctl.tick();
+  assert.equal(f.store.getRun(n1Dev1.runId).status, 'cancelled');
+  assert.equal(f.runOf('n1', 'dev').attempt, 2);
+  assert.equal(f.store.slotUsage('/proj'), 5);
+
+  // 4) dev run 处于 unknown（不可取消）时拒绝 revive，且不调用 hub.cancel
+  const u = setup([mkNode('a')]);
+  await u.ctl.tick(); u.claimAll();
+  const uDev1 = u.runOf('a', 'dev');
+  u.hub.set(uDev1.hub.hubRunId, { status: 'unknown' });
+  await u.ctl.tick();
+  assert.equal(u.runOf('a', 'dev').status, 'unknown');
+  assert.throws(() => u.ctl.revive('a', 'change-approach'), /RUN_UNKNOWN|unknown/);
+  assert.deepEqual(u.hub.cancelled, [], 'unknown 不可取消');
 });
