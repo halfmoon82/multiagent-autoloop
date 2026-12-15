@@ -140,6 +140,42 @@ test('HTTP worker 传递执行上下文并在 ACP spawn 前冻结快照', async 
   }), 'completed');
 });
 
+test('卡片退回调度的定时复查轮在续接档案缺失时仍按调度身份派发，不被工作区闸门拒掉（run-44522）', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-card-timer-'));
+  execFileSync('git', ['init', root], { stdio: 'ignore' });
+  const project = mkdtempSync(path.join(tmpdir(), 'console-worker-card-project-'));
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const command = ['/fixture/codebuddy', '--acp', '--permission-mode', 'default'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { use: 'console-acp', access: 'edit', command } }, rules: [{ name: '调度会话执行', cwd: project }] }));
+  // 定时复查轮的资料只有 timer.due：没有 scheduling.message，也没有会话 UUID 的 subject。
+  const runDir = path.join(root, 'worker', 'runs', '44522-2');
+  mkdirSync(runDir, { recursive: true });
+  const contextFile = path.join(runDir, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'timer.due', subject: 'scheduling:card-delegate:346' }] }));
+  const fake = fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const manager = new SchedulingSessionManager({ cwd: root, archiveRoot: root, hubScheduling: false, spawnFn: () => fake.child });
+  const server = createConsoleServer({ root, rulesFile, projectRoots: [root], hubUrl: 'http://127.0.0.1:1' }, manager);
+  const fetchFn = async (url, options) => {
+    const response = await request(server, options.body ? JSON.parse(options.body) : undefined, { url: new URL(url).pathname, method: options.method });
+    return { ok: response.status < 400, json: async () => response.body };
+  };
+  try {
+    // 没有续接（上层改开新会话后就是这样）：按调度身份在规则 cwd 跑起来，不再撞工作区闸门。
+    assert.equal(await runConsoleWorker({ access: 'edit', command, cwd: project, prompt: 'fixture', contextFile }, {
+      consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {},
+    }), '完成');
+    assert.equal(manager.list().length, 0);
+    // 续接 id 没有完成档案（首轮超时，run-44522 第 2、3 轮实况）：必须报「确定续不上」，
+    // 上层 worker 才会改开新会话；不能再被 cwd 闸门先拦下，那条错误只会在同一死会话上反复重试。
+    const output = [];
+    await assert.rejects(runConsoleWorker({ access: 'edit', command, cwd: project, prompt: 'fixture', contextFile, resume: randomUUID() }, {
+      consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: value => output.push(value),
+    }), /requires a completed matching worker request/);
+    assert.ok(!output.some(value => value.started === true), '确定续不上时不得报 started');
+  } finally { manager.dispose(); }
+});
+
 test('调度 worker 接受由现有规则明确登记的项目，即使不在项目根目录下', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'console-worker-rules-'));
   const project = mkdtempSync(path.join(tmpdir(), 'console-worker-registered-'));
