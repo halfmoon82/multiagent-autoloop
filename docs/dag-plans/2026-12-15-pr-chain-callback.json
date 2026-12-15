@@ -1,11 +1,11 @@
 {
   "plan_id": "2026-12-15-pr-chain-callback",
-  "title": "PR 审阅链闭环、费用「无法估算」文案与新建仓库可见性守护（#1055 + #1058 + 卡 442）",
+  "title": "调度闭环收尾：审阅链回传与空等、费用文案、仓库可见性、审阅重试卡死与建链失败可见",
   "status": "confirmed",
   "confirmed_on": "2026-12-15",
-  "decisionRef": "conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 4（2026-12-15T04:00Z）主人：#1055 不能并入当前 DAG 就单独做；turn 5（2026-12-15T05:19Z）主人：「把 1058 和 1055 一起合在一起，等当前这个 DAG 做完之后就派发这个新的计划」；card:442（2026-12-15T05:30Z）主人选「改成『N 轮无法估算（原因），实际更高』，和最新的 DAG 汇总报告说法统一，并入下一条审阅链计划一起做」；turn 8（2026-12-15T05:31Z）主人：新建时自动创建 GitHub 远端仓库没有指定私有还是公开，有风险，需要加进去（沿用 2026-11-29 decision-project-create-with-remote「默认私有、公开需另行明确授权」）",
+  "decisionRef": "conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 4（2026-12-15T04:00Z）主人：#1055 不能并入当前 DAG 就单独做；turn 5（2026-12-15T05:19Z）主人：「把 1058 和 1055 一起合在一起，等当前这个 DAG 做完之后就派发这个新的计划」；card:442（2026-12-15T05:30Z）主人选「改成『N 轮无法估算（原因），实际更高』，和最新的 DAG 汇总报告说法统一，并入下一条审阅链计划一起做」；turn 8（2026-12-15T05:31Z）主人：新建时自动创建 GitHub 远端仓库没有指定私有还是公开，有风险，需要加进去（沿用 2026-11-29 decision-project-create-with-remote「默认私有、公开需另行明确授权」）；turn 9（2026-12-15T06:25Z）主人：「再看一下 GitHub 上还有没有没有人管的 open 项目，一起加入到后续计划中」——纳入 #911、#766 的控制器部分、#769，#823 并入 pr-rework-idle-guard，#778 并入 pr-chain-callback 核验；#766 界面文案与 #906 改界面需设计确认，另行处理",
   "optionalHighRiskActions": [],
-  "revision": 4,
+  "revision": 5,
   "epic_issue": 1055,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1055",
   "nodes": [
@@ -19,7 +19,7 @@
       "complexity": "standard",
       "contract": {
         "input": "#1058 现场：loacl-token-mcp PR #15 由调度会话 581335f5 登记审阅；审阅 run 11055（subject=pr-15，APPROVE-PENDING-CONFIRM）、11061/11067（由 card.answered 续跑，subject 为空，11067 输出 MERGED: #15）均未回传作者会话，pr-review-chain-state.json 的 reported 无记录。src/pr-review-sweep.mjs 回传循环用 prNumberFromSubject(run.events[].subject) 对应 PR，card.answered 续跑的 run 对应不上即被跳过；run 11055 未回传原因待查，线索是规则「PR审阅链巡检」执行 release 1.9.8 的 scripts/pr-review-sweep.mjs、登记脚本用较新版本。另有审计扫描把调度轮 worker 会话 af36a02c 登记成作者、并产生无 repo 的重复条目 #feat/benchmark-plan-docs。",
-        "output": "1) 回传循环按「run 关联的审阅请求或卡片所属的 PR」对应：card.answered 等续跑 run 能追溯到原 pr-<n> 审阅请求（如卡片 about/events 里的原审阅事件 id console:pr-review:<repo>:<n>:…，或 run 资料里的 PR 号），抽成一个可复用的解析函数供 #1055 节点复用。2) MERGED、needs-owner（APPROVE-PENDING-CONFIRM/NEED-DESIGN-CONFIRM）、blocked 结论都叫醒登记时的作者会话；唤醒失败留痕并下轮重试，不静默跳过；作者会话不存在时回落项目活跃调度会话（优先 PR 所属 DAG 的 authorizationBasis.sessionId）。3) 查清 run 11055 未回传的根因并修复或在 PR 描述写明结论；巡检脚本启动时做版本自检（与当前发行版不一致时在 --json 输出与日志里明确报出），不在本 PR 内改真实 rules.json。4) 从调度轮登记的 PR，作者会话取控制台调度会话 id，不取调度轮 worker 会话 id；审计扫描不再生成无 repo 的重复条目。",
+        "output": "1) 回传循环按「run 关联的审阅请求或卡片所属的 PR」对应：card.answered 等续跑 run 能追溯到原 pr-<n> 审阅请求（如卡片 about/events 里的原审阅事件 id console:pr-review:<repo>:<n>:…，或 run 资料里的 PR 号），抽成一个可复用的解析函数供 #1055 节点复用。2) MERGED、needs-owner（APPROVE-PENDING-CONFIRM/NEED-DESIGN-CONFIRM）、blocked 结论都叫醒登记时的作者会话；唤醒失败留痕并下轮重试，不静默跳过；作者会话不存在时回落项目活跃调度会话（优先 PR 所属 DAG 的 authorizationBasis.sessionId）。3) 查清 run 11055 未回传的根因并修复或在 PR 描述写明结论；巡检脚本启动时做版本自检（与当前发行版不一致时在 --json 输出与日志里明确报出），不在本 PR 内改真实 rules.json。4) 从调度轮登记的 PR，作者会话取控制台调度会话 id，不取调度轮 worker 会话 id；审计扫描不再生成无 repo 的重复条目。 5) #778：核验 CHANGES 结论的 findings 已落到 PR 评论（审阅提示词自 #950 起要求先写 PR 评论）；若仍有只回传摘要不落评论的路径，回传时附上审阅轮输出中的 findings 摘要；核验结论写进 PR 描述以便关闭 #778。",
         "error_behavior": "对应不到 PR 的 run 仍跳过但写明原因；唤醒失败不丢、可重试且同一 run 不重复唤醒；不改 Hub 上游内核与真实 rules.json（规则执行路径的切换另行由调度方在合并后按后台配置重建）；不发布、不部署、不重启服务、不改凭据。",
         "acceptance_example": "npm test 全绿（PR 描述列出通过数）；test/pr-review-sweep.test.mjs 新增：card.answered 续跑的审阅 run 输出 MERGED → 作者会话收到唤醒且 reported 记录；needs-owner/blocked 同样唤醒；唤醒失败下轮重试、成功后不重复；作者会话不存在→回落项目调度会话；调度轮登记的 PR 作者取调度会话 id、不产生无 repo 重复条目；版本自检不一致时输出可见告警。git diff --check 通过。",
         "files": [
@@ -46,10 +46,10 @@
       "status": "planned",
       "complexity": "standard",
       "contract": {
-        "input": "#1055 现场：halfmoon82/A2A-fingerprint PR 89 第 3 轮审阅 CHANGES 后（round=3 达 MAX_REVIEW_ROUNDS），「PR返工·MCP A2A」定时复查轮在复查里修复并推送 3b67fc13、输出 REWORK-DONE: 1，之后 7 次空查均 REWORK-DONE: 0 并在回执自设 later，Hub 全空闲 3.5 小时无人复审。根因：1) src/console-acp-worker.mjs stripSchedulingTimersFromReceipt 只对 scheduling 轮剥离 timers/later，PR 返工/审阅规则（src/pr-review-chain.mjs 生成）不受约束；2) src/pr-review-sweep.mjs 回传循环只认 subject=pr-<号> 的 run，timer.due 轮（subject 为空）的 REWORK-DONE 不被识别；且 round 达上限后不再串审阅；3) rework-done 分支与自愈在查不到真实 head 时把 reviewHead 置空，下一轮只钉基线不动作，head 不再变化就永远不触发；4) wake(item.session) 目标会话已不存在时唤醒丢失。",
-        "output": "1) PR 返工/审阅类规则（PR独立审阅、PR返工 及其 ·<项目> / ·pr-tier-<档> 变体）的回执：自设 later/timers 连续 2 次结论不变（同一 PR、同一结论首行）即不再续排，改为一次事件化通知项目调度会话；或直接按调度轮口径剥离并在提示词写明禁止自设复查，二选一以最小改动实现并在 PR 描述说明取舍。2) 达到轮次上限后，若 PR 真实 head 相对最后一次审阅的 head 前进，或作者侧任一返工轮（含 timer.due 定时复查轮，按 run 资料里的 PR 号/事件 ID 关联）报 REWORK-DONE: n>0，巡检发起一次「超限复审」审阅事件（事件 ID 按 head 幂等）；超限复审仍 CHANGES 时交给项目调度会话并停止自动循环。3) reviewHead 不再用 rework-<runId> 占位或置空后永久失效：查不到真实 head 时保留待补标记，下一轮重试取真实 head；取到后与最后审阅 head 比较决定是否复审。4) 唤醒目标会话不存在或不可续接时，回落到该项目的活跃调度会话（优先该 PR 所属 DAG 的 authorizationBasis.sessionId），都没有时走原 run 级唤醒并保留原因。5) 文档 docs/scheduling-contract.md 同步写明返工/审阅会话的复查约束与超限复审口径。 6) 与 #1058 节点共享 src/pr-review-sweep.mjs：本节点只改回传循环里的轮次上限/超限复审与自愈 reviewHead 段落，「run 对应 PR」与唤醒回落由 #1058 节点负责，本节点在其合并后的主干上实现并复用其解析结果。",
+        "input": "#1055 现场：halfmoon82/A2A-fingerprint PR 89 第 3 轮审阅 CHANGES 后（round=3 达 MAX_REVIEW_ROUNDS），「PR返工·MCP A2A」定时复查轮在复查里修复并推送 3b67fc13、输出 REWORK-DONE: 1，之后 7 次空查均 REWORK-DONE: 0 并在回执自设 later，Hub 全空闲 3.5 小时无人复审。根因：1) src/console-acp-worker.mjs stripSchedulingTimersFromReceipt 只对 scheduling 轮剥离 timers/later，PR 返工/审阅规则（src/pr-review-chain.mjs 生成）不受约束；2) src/pr-review-sweep.mjs 回传循环只认 subject=pr-<号> 的 run，timer.due 轮（subject 为空）的 REWORK-DONE 不被识别；且 round 达上限后不再串审阅；3) rework-done 分支与自愈在查不到真实 head 时把 reviewHead 置空，下一轮只钉基线不动作，head 不再变化就永远不触发；4) wake(item.session) 目标会话已不存在时唤醒丢失。 并入 #823：src/pr-review-sweep.mjs STUCK_REVIEW_MS 固定 20 分钟，把仍在跑全量测试与浏览器套件的正常审阅判为僵死并取消（2026-12-09 PR #796 连续取消 2 次后升级主人）。",
+        "output": "1) PR 返工/审阅类规则（PR独立审阅、PR返工 及其 ·<项目> / ·pr-tier-<档> 变体）的回执：自设 later/timers 连续 2 次结论不变（同一 PR、同一结论首行）即不再续排，改为一次事件化通知项目调度会话；或直接按调度轮口径剥离并在提示词写明禁止自设复查，二选一以最小改动实现并在 PR 描述说明取舍。2) 达到轮次上限后，若 PR 真实 head 相对最后一次审阅的 head 前进，或作者侧任一返工轮（含 timer.due 定时复查轮，按 run 资料里的 PR 号/事件 ID 关联）报 REWORK-DONE: n>0，巡检发起一次「超限复审」审阅事件（事件 ID 按 head 幂等）；超限复审仍 CHANGES 时交给项目调度会话并停止自动循环。3) reviewHead 不再用 rework-<runId> 占位或置空后永久失效：查不到真实 head 时保留待补标记，下一轮重试取真实 head；取到后与最后审阅 head 比较决定是否复审。4) 唤醒目标会话不存在或不可续接时，回落到该项目的活跃调度会话（优先该 PR 所属 DAG 的 authorizationBasis.sessionId），都没有时走原 run 级唤醒并保留原因。5) 文档 docs/scheduling-contract.md 同步写明返工/审阅会话的复查约束与超限复审口径。 6) 与 #1058 节点共享 src/pr-review-sweep.mjs：本节点只改回传循环里的轮次上限/超限复审与自愈 reviewHead 段落，「run 对应 PR」与唤醒回落由 #1058 节点负责，本节点在其合并后的主干上实现并复用其解析结果。 7) #823：审阅僵死判定不再只看接单时长，需同时满足 Hub run 无心跳/无输出增长或进程已不存在才取消；默认阈值放宽到可覆盖全量测试+浏览器回归的时长（PR 描述写明取值依据），保留环境变量覆盖。",
         "error_behavior": "查 PR/head 失败按原错误记录、不派审、下一轮重试，不丢事件；同一 head 不重复派审；会话连续空查达上限后不再产生新 run；不改 Hub 上游内核与 rules.json 真实规则（规则提示词改动只在 src/pr-review-chain.mjs 生成器内，由后台保存时重建）；不合并其他项目 PR、不发布、不部署、不重启服务、不改凭据。",
-        "acceptance_example": "npm test 全绿（并在 PR 描述列出通过数）；test/pr-review-sweep.test.mjs 新增：round=3 CHANGES 后 head 前进→发起一次超限复审，同 head 再跑不重复；timer.due 返工轮 REWORK-DONE: 1 被关联到对应 PR 并触发复审；查 head 失败→reviewHead 保持待补、下一轮取到真实 head 后正常比较；唤醒会话不存在→回落项目调度会话。test/console-acp-worker.test.mjs 或 test/pr-review-chain.test.mjs 新增：返工/审阅规则回执连续 2 次同结论自设 later 时不再续排（或被剥离）并产生一次调度通知；调度轮剥离逻辑不回归。git diff --check 通过。",
+        "acceptance_example": "npm test 全绿（并在 PR 描述列出通过数）；test/pr-review-sweep.test.mjs 新增：round=3 CHANGES 后 head 前进→发起一次超限复审，同 head 再跑不重复；timer.due 返工轮 REWORK-DONE: 1 被关联到对应 PR 并触发复审；查 head 失败→reviewHead 保持待补、下一轮取到真实 head 后正常比较；唤醒会话不存在→回落项目调度会话。test/console-acp-worker.test.mjs 或 test/pr-review-chain.test.mjs 新增：返工/审阅规则回执连续 2 次同结论自设 later 时不再续排（或被剥离）并产生一次调度通知；调度轮剥离逻辑不回归。git diff --check 通过。 #823：接单超 20 分钟但仍有输出增长的审阅 run 不被取消；无心跳超阈值才取消，取消次数上限与升级文案不回归。",
         "files": [
           "src/pr-review-sweep.mjs",
           "src/pr-review-chain.mjs",
@@ -113,13 +113,61 @@
       "issue_url": null
     },
     {
+      "id": "dag-review-retry-gate",
+      "title": "审阅无结论重试不再走开发路径卡死，审阅打回返工时闸门记在返工方（#911 + #766 控制器部分）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#911：审阅 no-valid-advance 后 src/dag-controller.mjs failure() 置 n.todo={kind:'retry'} 不带 role，runTodo 默认 role=dev，createAttempt 抛 CHANGE_APPROACH_REQUIRED 未被 reattempt 捕获，节点不 gate、每 tick 重复报错（11 分钟 48 次），且 REVIVE_REASONS.dev 为空无法人工复活。#766 控制器部分：gate() 在 review 返回 rework 时按 n.state 把 gatedRole 记为 review，复活走错角色。",
+        "output": "1) 审阅失败产生的 retry todo 带 role=review，重试走审阅路径。2) reattempt 捕获 CHANGE_APPROACH_REQUIRED 后 gate 节点一次并留原因，不再每 tick 重复报错。3) dev 角色在合理原因下可 dag.revive。4) review 返回 rework 触发 gate 时 gatedRole 记为 dev（返工方）。",
+        "error_behavior": "不放宽 MAX_ATTEMPTS 与授权、合并门禁；旧 run 状态文件兼容（缺 role 的 retry 按原逻辑推断）；不改界面文件；不发布、不重启服务。",
+        "acceptance_example": "npm test 全绿；新增回归：审阅 no-valid-advance 重试走 review 路径；dev 已达上限时节点被 gate 一次、不重复报错；dev 可 revive；review rework gate 后 gatedRole=dev 且复活走开发返工。",
+        "files": [
+          "src/dag-controller.mjs",
+          "test/dag-controller-rework.test.mjs",
+          "test/dag-controller.test.mjs"
+        ]
+      },
+      "issue": 911,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/911",
+      "related_issues": [
+        766
+      ]
+    },
+    {
+      "id": "dag-create-failure-visible",
+      "title": "DAG 创建失败原因不再 10 分钟后静默消失：落审计、保留可查、重启后可知（#769）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#769：dag.create 后台任务失败后，src/dag-service.mjs 的 creations 结果按 CREATION_RESULT_TTL_MS（10 分钟）清掉，不写日志，控制台重启丢失在途任务，主人看不到创建成功还是失败。#827 只补了镜像同步的网络重试，失败可见性未修。",
+        "output": "1) 创建失败与成功的终态结果落到 AGENT_AUTOLOOP_HOME 下的创建审计（追加式、去敏），GET /api/dag-runs 的 creations[] 在 TTL 过后仍能从审计读到最近的终态（有条数上限）。2) 控制台重启时把未完成的在途创建标记为「已中断」并保留原因，不当成功也不静默丢弃。3) 失败唤醒沿用现有 notifyBackgroundCreationFailed，不重复发。",
+        "error_behavior": "审计写入失败不影响创建本身，只记日志；不记录凭据、remote 令牌或完整命令；不改建链授权与预检；不改界面文件；不发布、不重启服务。",
+        "acceptance_example": "npm test 全绿；test/dag-service.test.mjs 新增：失败创建 TTL 过后 creations[] 仍返回该失败及原因；模拟重启后在途创建显示已中断；审计内容不含凭据；成功路径与 409/202 行为不回归。",
+        "files": [
+          "src/dag-service.mjs",
+          "test/dag-service.test.mjs"
+        ]
+      },
+      "issue": 769,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/769"
+    },
+    {
       "id": "integration-review",
-      "title": "只读整合审阅：审阅链两项闭环、费用文案与仓库可见性守护",
+      "title": "只读整合审阅：调度闭环收尾全部节点",
       "depends_on": [
         "pr-chain-callback",
         "pr-rework-idle-guard",
         "billing-unpriced-label",
-        "repo-visibility-guard"
+        "repo-visibility-guard",
+        "dag-review-retry-gate",
+        "dag-create-failure-visible"
       ],
       "integration_after": [],
       "parallel_group": null,
@@ -129,7 +177,7 @@
       "read_only": true,
       "contract": {
         "input": "两个业务节点的实际 PR 合并证据与 #1055、#1058 原始验收清单。",
-        "output": "逐条核对 #1055、#1058 期望与负例在主干上成立：超限复审、复查空转上限、reviewHead 补取、card.answered 续跑结论回传、唤醒回落、作者会话归属；确认两节点对 src/pr-review-sweep.mjs 的改动合并后无互相覆盖；记录合并后仍需调度方做的规则重建事项。 另核对费用「N 轮无法估算（原因）」在网页、App、Mac 与 DAG 汇总报告四处同一输入文案一致。 另核对新建项目创建后可见性核验与权限层公开建仓/改公开确认在主干上成立。",
+        "output": "逐条核对 #1055、#1058 期望与负例在主干上成立：超限复审、复查空转上限、reviewHead 补取、card.answered 续跑结论回传、唤醒回落、作者会话归属；确认两节点对 src/pr-review-sweep.mjs 的改动合并后无互相覆盖；记录合并后仍需调度方做的规则重建事项。 另核对费用「N 轮无法估算（原因）」在网页、App、Mac 与 DAG 汇总报告四处同一输入文案一致。 另核对新建项目创建后可见性核验与权限层公开建仓/改公开确认在主干上成立。 另核对 #911 审阅重试与闸门角色、#769 建链失败可见、#823 审阅僵死判定、#778 findings 落评论；逐个 Issue 给出可关闭或剩余缺口的结论（#766 只核控制器部分，界面文案另行处理）。",
         "error_behavior": "发现 P0-P2 退回对应节点；不得把节点 done 等同已合并；工作区只读。",
         "acceptance_example": "列出两节点 PR、独立审阅结论与 npm test 实际结果；对照两个 Issue 的验收逐条给出证据。",
         "files": []
