@@ -475,7 +475,7 @@ test('统计同步端到端：拉取日志 → 两页同步上传（no-cache）�
   await assert.rejects(() => runSiteStatsSync({ argv: [], env: { ...env, OSS_LOG_BUCKET: '' }, fetchImpl: oss.fetchImpl, now }), /OSS_LOG_BUCKET/);
 });
 
-test('页面发布：需 --confirm-publish；上传五个文件；回读校验失败时回传上一版并报错', async t => {
+test('页面发布：需 --confirm-publish；上传六个文件；回读校验失败时回传上一版并报错', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'site-publish-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const siteDir = join(dir, 'site');
@@ -483,6 +483,7 @@ test('页面发布：需 --confirm-publish；上传五个文件；回读校验�
   mkdirSync(siteDir);
   writeFileSync(join(siteDir, 'index.html'), NESTED_PAGE());
   writeFileSync(join(siteDir, 'en.html'), NESTED_PAGE('en'));
+  writeFileSync(join(siteDir, 'harness.html'), '<!doctype html><title>长文</title><p>无统计栏的页面原样发布</p>');
   for (const f of ['robots.txt', 'sitemap.xml', 'llms.txt']) writeFileSync(join(siteDir, f), `${f}\n`);
   const site = new Map();
   const { fetchImpl } = fakeOss({ 'nomoto-site': site });
@@ -495,12 +496,13 @@ test('页面发布：需 --confirm-publish；上传五个文件；回读校验�
   await assert.rejects(() => runSitePublish({ argv: ['--site-dir', siteDir], env, fetchImpl }), /--confirm-publish/);
   assert.equal(site.size, 0);
   const dry = await runSitePublish({ argv: ['--site-dir', siteDir, '--dry-run', '--out-dir', outDir], env, fetchImpl });
-  assert.equal(dry.files.length, 5);
+  assert.equal(dry.files.length, 6);
+  assert.equal(readFileSync(join(outDir, 'harness.html'), 'utf8'), '<!doctype html><title>长文</title><p>无统计栏的页面原样发布</p>');
   assert.match(readFileSync(join(outDir, 'index.html'), 'utf8'), /data-stat="people">0</);
   assert.equal(site.size, 0);
 
   const pub = await runSitePublish({ argv: ['--site-dir', siteDir, '--confirm-publish'], env, fetchImpl });
-  assert.deepEqual(pub.published.map(p => p.key), ['index.html', 'en.html', 'robots.txt', 'sitemap.xml', 'llms.txt']);
+  assert.deepEqual(pub.published.map(p => p.key), ['index.html', 'en.html', 'harness.html', 'robots.txt', 'sitemap.xml', 'llms.txt']);
   assert.equal(site.get('sitemap.xml').headers['content-type'], 'application/xml; charset=utf-8');
   assert.equal(site.get('index.html').headers['cache-control'], 'no-cache');
 

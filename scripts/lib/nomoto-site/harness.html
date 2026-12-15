@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>为什么有了 Claude Code、Antigravity WorkBuddy 和 Codex 之后，还要自己做一套 NoMoTo</title>
+  <meta name="description" content="Harness 只回答「一个 agent 怎么把一件事干好」。做产品还要回答：该不该做、怎么拆、谁在你不看屏幕时接着做、做完谁来验。这篇长文讲 NoMoTo 为什么是 Harness 之上的 Harness，以及三类会话、设计挑战、源码体检、跨平台编排和 33 天实测数据。">
+  <meta name="robots" content="index,follow,max-snippet:-1,max-image-preview:large">
+  <link rel="canonical" href="https://nomoto.socialmore.net/harness.html">
+  <link rel="alternate" hreflang="zh-CN" href="https://nomoto.socialmore.net/harness.html">
+  <meta name="theme-color" content="#f6f8f5">
+  <meta property="og:type" content="article">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:site_name" content="NoMoTo">
+  <meta property="og:title" content="论 Harness 之上的 Harness 的重要性">
+  <meta property="og:description" content="为什么有了 Claude Code、Antigravity WorkBuddy 和 Codex 之后，还要自己做一套 NoMoTo。">
+  <meta property="og:url" content="https://nomoto.socialmore.net/harness.html">
+  <meta name="twitter:card" content="summary">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Article",
+    "headline": "为什么有了 Claude Code、Antigravity WorkBuddy 和 Codex 之后，还要自己做一套 NoMoTo",
+    "alternativeHeadline": "论 Harness 之上的 Harness 的重要性",
+    "inLanguage": "zh-CN",
+    "datePublished": "2026-12-15",
+    "dateModified": "2026-12-15",
+    "author": { "@type": "Organization", "name": "NoMoTo" },
+    "publisher": { "@type": "Organization", "name": "NoMoTo", "url": "https://nomoto.socialmore.net/" },
+    "mainEntityOfPage": "https://nomoto.socialmore.net/harness.html",
+    "about": ["AI Agent 编排", "Harness", "多 Agent 调度"]
+  }
+  </script>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f6f8f5;
+      --ink: #182a23;
+      --muted: #435850;
+      --line: #cbd7ce;
+      --accent: #174b39;
+      --accent-ink: #0f3628;
+      --soft: #e8f0eb;
+      --soft-warm: #f3efe6;
+      --card: #ffffff;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      overflow-wrap: break-word;
+      font: 17px/1.85 "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+    a:hover { color: var(--accent-ink); }
+    .bar {
+      position: sticky; top: 0; z-index: 10;
+      display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+      padding: .7rem clamp(1rem, 4vw, 2.5rem);
+      background: rgba(246,248,245,.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--line);
+    }
+    .brand { display: inline-flex; align-items: center; gap: .55rem; font-weight: 700; letter-spacing: .01em; color: var(--ink); text-decoration: none; }
+    .brand svg { width: 26px; height: 26px; }
+    .bar nav { display: flex; gap: 1rem; font-size: .9rem; }
+    .bar nav a { color: var(--muted); text-decoration: none; font-weight: 550; }
+    .bar nav a:hover { color: var(--accent); text-decoration: underline; }
+    main { padding: clamp(1.5rem, 4vw, 3rem) 1rem 4rem; }
+    article { max-width: 780px; margin: 0 auto; }
+    .kicker { margin: 0 0 .7rem; font-size: .8rem; letter-spacing: .14em; text-transform: uppercase; color: var(--accent); font-weight: 700; }
+    h1 { margin: 0; font-size: clamp(1.75rem, 4.4vw, 2.6rem); line-height: 1.28; letter-spacing: -.01em; }
+    .sub { margin: .6rem 0 0; font-size: clamp(1.05rem, 2.4vw, 1.3rem); color: var(--muted); font-weight: 500; }
+    .meta { margin: 1rem 0 0; font-size: .88rem; color: var(--muted); }
+    article > hr { border: 0; border-top: 1px solid var(--line); margin: 2rem 0; }
+    h2 { margin: 2.6rem 0 .9rem; font-size: clamp(1.25rem, 3vw, 1.55rem); line-height: 1.45; letter-spacing: -.005em; }
+    h2 .num { color: var(--accent); margin-right: .45rem; font-variant-numeric: tabular-nums; }
+    h3 { margin: 1.8rem 0 .6rem; font-size: 1.12rem; }
+    p { margin: 0 0 1.05rem; }
+    strong { font-weight: 700; }
+    blockquote {
+      margin: 1.3rem 0; padding: .9rem 1.15rem;
+      background: var(--soft-warm); border-left: 3px solid var(--accent);
+      border-radius: 0 8px 8px 0; color: var(--ink);
+    }
+    blockquote p { margin: 0; }
+    ul, ol { margin: 0 0 1.1rem; padding-left: 1.35rem; }
+    li { margin: .35rem 0; }
+    .table-wrap { overflow-x: auto; margin: 1.1rem 0 1.4rem; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+    table { width: 100%; border-collapse: collapse; font-size: .93rem; line-height: 1.6; min-width: 520px; }
+    th, td { padding: .65rem .8rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+    th { background: var(--soft); font-weight: 700; color: var(--accent-ink); white-space: nowrap; }
+    tr:last-child td { border-bottom: 0; }
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: .7rem; margin: 1.3rem 0 1.6rem;
+    }
+    .stat { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: .8rem .9rem; }
+    .stat b { display: block; font-size: 1.35rem; line-height: 1.3; color: var(--accent-ink); font-variant-numeric: tabular-nums; }
+    .stat span { display: block; margin-top: .15rem; font-size: .8rem; color: var(--muted); }
+    .note {
+      margin: 1.3rem 0; padding: .85rem 1rem; border-radius: 10px;
+      background: var(--soft); font-size: .92rem; color: var(--muted);
+    }
+    .cta {
+      margin: 2.2rem 0 0; padding: 1.2rem 1.3rem; border-radius: 12px;
+      background: var(--card); border: 1px solid var(--line);
+    }
+    .cta h3 { margin-top: 0; }
+    .cta ul { margin-bottom: 0; }
+    footer { border-top: 1px solid var(--line); padding: 1.6rem 1rem 2.4rem; text-align: center; color: var(--muted); font-size: .85rem; }
+    footer a { color: var(--muted); }
+    @media (max-width: 520px) {
+      .bar nav { gap: .7rem; font-size: .82rem; }
+      body { font-size: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="/" aria-label="NoMoTo 首页">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#174b39"/><path d="M16 44V20h7l9 12 9-12h7v24h-7V31l-9 11-9-11v13z" fill="#f6f8f5"/></svg>
+      NoMoTo
+    </a>
+    <nav aria-label="页面导航">
+      <a href="/">产品介绍</a>
+      <a href="/en.html">English</a>
+      <a href="/#download">下载</a>
+    </nav>
+  </header>
+
+  <main>
+    <article>
+      <p class="kicker">长文 · Harness 之上的 Harness</p>
+      <h1>为什么有了 Claude Code、Antigravity WorkBuddy 和 Codex 之后，还要自己做一套 NoMoTo</h1>
+      <p class="sub">论 Harness 之上的 Harness 的重要性</p>
+      <p class="meta">控制台 v2.2.0 · Android App v2.2.0 · macOS 客户端 v2.2.0 · 2026-12-15</p>
+      <hr>
+
+      <p>今年 AI 编程圈最热的一个词是 Harness。</p>
+      <p>年初大家比的是模型分数，年中开始比的是另一件事：同一个模型，装进不同的壳里，干活能力能差出一大截。会自己读项目、自己拆步骤、自己调工具、自己跑测试、自己看报错再改的那一层，就是 Harness。Claude Code 是 Harness，Codex 是 Harness，Antigravity、WorkBuddy 也是 Harness。</p>
+      <p>我用这几个用了一整年，真心觉得它们很好。今年交付效率的提升，有一大半不在模型，在 Harness。</p>
+      <p>但我后来发现，Harness 只回答了一个问题：<strong>一个 agent 怎么把一件事干好。</strong></p>
+      <p>它没有回答另外四个问题：<strong>这件事该不该做、该拆成几件、谁在你不看屏幕的时候接着做、做完谁来验。</strong></p>
+      <p>而这四个问题，才决定一个想法能不能变成产品。</p>
+      <p>所以这篇文章不是要跟谁比高低。我想讲清楚的是：在 Harness 之上，还需要一层 Harness——一层负责「把很多个 Harness 组织成一条能交付的流水线」的东西。NoMoTo 就是这一层。</p>
+
+      <h2><span class="num">01</span>Harness 的天花板：它只对一个会话负责</h2>
+      <p>先说清楚 Harness 强在哪。</p>
+      <p>它把模型从「会聊天」变成了「会干活」：知道先读哪些文件，知道改完要跑测试，知道报错要回看日志，知道什么时候该停下来问人。一个训练有素的工程师怎么工作，它就尽量照着做。</p>
+      <p>但它有两条绕不过去的边界。</p>
+      <p><strong>第一，它只活在一个会话里。</strong> 会话结束，上下文结束，编排结束。它不会在凌晨三点想起「昨天那个分支还没合并」，也不会在你睡觉时把一条卡住的任务换个方法再试一遍。</p>
+      <p><strong>第二，它只看得见自己。</strong> 它不知道另一个窗口里的 Claude 正在改同一个文件，不知道今天的模型额度还剩多少，不知道这次改动该由谁来独立审一遍。它也不知道，你其实只想拍板「这个功能做不做」，不想听「请选择 useLegacyLoader 还是 useStreamingLoader」。</p>
+      <p>这两条边界叠在一起，就出现了那个熟悉的画面：</p>
+      <blockquote><p>名义上是 AI 在干活，实际上是人坐在屏幕前，当回车键确认员。</p></blockquote>
+      <p>不是 Harness 不够强，是它站的位置只能管一个会话。<strong>一个会话之外的事，需要有另一层来接。</strong></p>
+
+      <h2><span class="num">02</span>四个 Harness 管不了的问题</h2>
+      <h3>问题一：需求没收敛，就开始写</h3>
+      <p>拿到一句「帮我做个会员积分系统」，Harness 可以立刻开工。它会写得很像样，但做出来的东西和你脑子里想的往往不是一回事。</p>
+      <p>问题不在写代码，在写之前：目标用户是谁、成功标准是什么、哪些明确不做、失败了怎么办。这五件事没定，写得越快，返工越大。</p>
+      <h3>问题二：计划没拆，就开始并行</h3>
+      <p>一个中等需求，拆成六个节点，三个能同时做、三个有先后依赖。Harness 不负责这件事。你让它并行，它可能把有依赖的两个节点同时开工，最后合不起来；你让它串行，它又慢得像单线程。</p>
+      <p>拆解、依赖、并行度、谁能碰哪些文件——这是编排问题，不是编码问题。</p>
+      <h3>问题三：人不在，链就停</h3>
+      <p>权限弹窗、模型频限、依赖装不上、产物校验失败、会话超时。这些都不罕见，但只要人不在，任何一个小卡点都能让整条链停在原地，等到第二天。</p>
+      <p>所谓「全自动」，最后变成「人肉值守」。</p>
+      <h3>问题四：自己写，自己审</h3>
+      <p>让同一个会话写完再自己检查，它大概率会说「已完成，测试通过」。这不是它撒谎，是它天然只能站在自己的视角看问题。</p>
+      <p>真正能拦住问题的审阅，必须换一个人、换一个平台、换一份上下文，而且要先占座、只认审过的那一版代码。</p>
+      <p>这四个问题，一个都不是模型能力问题。它们是<strong>组织问题</strong>：谁定方向、谁拆活、谁推进、谁验收。</p>
+      <p>组织问题，只能用一层「组织」来解决。</p>
+
+      <h2><span class="num">03</span>NoMoTo 站在哪：四层，各管各的</h2>
+      <p>NoMoTo 不是又一个 Harness，也不重写底层的事件中台。它把整件事分成四层：</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>层</th><th>谁</th><th>只负责</th></tr></thead>
+        <tbody>
+          <tr><td>第一层</td><td>你</td><td>产品方向、业务取舍、外部授权</td></tr>
+          <tr><td>第二层</td><td>NoMoTo 控制面</td><td>拆解与编排、会话与权限、巡检与自愈、审阅与合并、成本与台账</td></tr>
+          <tr><td>第三层</td><td>Agent Autoloop 中台</td><td>确定性事件总线、定时与事件触发、队列与并发、运行事实记录</td></tr>
+          <tr><td>第四层</td><td>各家 Harness</td><td>Codex、Claude Code、Antigravity、WorkBuddy 等，在隔离副本里真正动手</td></tr>
+        </tbody>
+      </table></div>
+      <p>第三层是开源上游（Agent Autoloop），不随本项目分发，安装时按手册单独获取。NoMoTo 做的是第二层——<strong>站在中台之上、Harness 之上的那一层控制面。</strong></p>
+      <p>它把「对话」变成「工序」：一个想法进来，先变成 PRD，再变成带依赖的计划，再变成一条条在独立分支里执行的任务，每个任务都有审阅、有验收、有记录。人只在真正需要业务判断的地方出现。</p>
+
+      <h2><span class="num">04</span>为什么必须把会话分成三类</h2>
+      <p>这是 NoMoTo 最重要的一个设计决定，也是最容易被误解的一个。</p>
+      <p>很多工具只有一种会话：你说什么它做什么。看起来很自由，实际会把三种完全不同的工作混在一起——想方案、写代码、管流程。混在一起会出两个问题：<strong>视角冲突</strong>和<strong>权限冲突</strong>。</p>
+      <ul>
+        <li>设计的时候顺手把代码写了，方案就再也没有被认真质疑过；</li>
+        <li>调度的时候顺手改了业务代码，出了问题没人说得清是谁改的；</li>
+        <li>写代码的会话同时拥有合并权限，等于运动员兼裁判。</li>
+      </ul>
+      <p>所以 NoMoTo 把会话硬分成三类，每类只做自己该做的事：</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>会话类型</th><th>只做</th><th>硬边界</th></tr></thead>
+        <tbody>
+          <tr><td>设计会话</td><td>把模糊需求收敛成 PRD、Spec、设计稿和 DAG 计划</td><td>计划确认前只读；设计稿冻结并批准后才允许拆 DAG；不直接写业务代码</td></tr>
+          <tr><td>普通会话</td><td>在项目工作区里开发、测试、开 PR</td><td>只能在独立分支和隔离副本里改；直推主干会被拦下出决策卡</td></tr>
+          <tr><td>调度会话</td><td>读状态、看失败原因、修环境、派活、恢复任务</td><td>只读运行状态；不碰目标项目业务代码；合并与项目写入一律拒绝</td></tr>
+        </tbody>
+      </table></div>
+      <p>关键在于：<strong>这些边界不是写在提示词里求它遵守，是写在代码里强制执行的。</strong></p>
+      <p>每一次权限判断都走同一张矩阵，不认识的请求一律拒绝（fail closed），每次裁定都写审计。每个会话还有自己独立的配置目录，强制「有需要就问」，绝不继承你电脑上那句「所有操作都不用确认」的万能设置。</p>
+      <p>这就是三类会话真正的价值：不是分工好看，是<strong>每一类都被关在自己的笼子里，越界会被机械地拦住。</strong></p>
+
+      <h2><span class="num">05</span>它怎么「知道」该开哪种会话</h2>
+      <p>这是最近问得最多的一个问题：我怎么知道一个需求该开设计会话还是普通会话？</p>
+      <p>答案是：<strong>系统自己判断，你点一下确认。</strong></p>
+      <p>流程是这样的。普通会话接到需求的第一轮，会按五个维度给自己打分：步骤数、涉及领域、不确定性、失败代价、工具链复杂度，每项 0–5 分。同时满足三条——总分超过 15、能拆出三个以上可同时开工的节点、预计跨会话或跨天——它才会在回复里单独输出一行建议，控制台识别到这行，弹出一张「建议改开设计会话」的卡，你点一下，就切过去。</p>
+      <p>没达标就留在当前会话做完。拿不准，不升级。</p>
+      <p>另一条路由管的是「这张卡该找谁」。系统会把待处理的卡片先分类：工程故障、测试、构建、重构这类，转给调度会话自己修，不打扰你；只有产品功能、个人隐私、财务、对外影响、凭据、以及所有办法都试过仍失败这六类，才会送到你面前。卡片还要过一道产品语言质量门：满是技术黑话、不说收益和代价、不给推荐理由的，退回重写。</p>
+      <p>这里要说一句实话：<strong>判断是自动的，切换不是偷偷发生的。</strong> 系统只负责把判断摆到你面前，最后一键由你按。我们不希望某天醒来发现会话类型被悄悄改掉了。</p>
+
+      <h2><span class="num">06</span>写给「不懂」的人：六件不用会的事</h2>
+      <p>这一段我想用一位产品经理的原话开头，因为它几乎把问题说全了：</p>
+      <blockquote><p>原来也不懂什么 AGENTS.md，也不懂什么 Git 工程规范，也不懂怎么写好一个 PRD，也不懂怎么给一个计划设计并行串行依赖，更不懂怎么让 agent 给你不眠不休地把排定的计划干完、做高质量交付。而且你还没办法整天坐在屏幕前点点。</p></blockquote>
+      <p>这段话里的六件事，正好对应 NoMoTo 的六层接手：</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>你不会的</th><th>谁替你兜住</th><th>具体怎么兜</th></tr></thead>
+        <tbody>
+          <tr><td>不懂 AGENTS.md、工程规范</td><td>会话权限矩阵</td><td>规范不靠你记，靠代码执行：三类会话各有硬边界，越界直接被拦</td></tr>
+          <tr><td>不懂 Git</td><td>隔离副本与分支纪律</td><td>每个任务自动开独立副本和分支；审阅先占座；合并只认审过的那一版</td></tr>
+          <tr><td>不会写 PRD</td><td>设计会话</td><td>按问题、目标、成功标准、非目标、用户场景五个话题引导你，产出 PRD、Spec、Issue 和计划，全部落盘</td></tr>
+          <tr><td>不会拆并行串行</td><td>DAG 编排</td><td>把计划拆成节点和依赖，能并行的最多五路同时开工，最后强制过一个只读整合审阅</td></tr>
+          <tr><td>不会让 agent 不眠不休</td><td>巡检与自愈</td><td>无模型脚本定时扫卡点；工程故障自己修；同一招三次不行强制换打法；频限自动绕行；长等待有明确唤醒条件</td></tr>
+          <tr><td>没法整天盯屏</td><td>三端决策入口</td><td>网页、Mac 菜单栏、Android 手机；系统推送直达锁屏，点「同意 / 拒绝」或说两句话就能结束一件事</td></tr>
+        </tbody>
+      </table></div>
+      <p>这不是说完全不用学。第一次要装，要授权，要学会拍板。但<strong>你不需要先成为一个工程师，才有资格用工程师的工具。</strong></p>
+      <p>产品经理该做的是产品判断：这个功能值不值得做、这个取舍对不对、这件事能不能对外。剩下的——环境、分支、依赖、测试、审阅、合并、重试——是系统的活。</p>
+      <p>这也是我一直说的那句话：<strong>只要产品经理能把产品经理的事做好，就行了。</strong></p>
+
+      <h2><span class="num">07</span>三个新能力</h2>
+      <p>这一版加了三件我最近用得最多的东西。</p>
+      <h3>设计挑战：在拆计划之前，先找人挑刺</h3>
+      <p>设计会话最容易出的问题，是方案看起来很顺，拆完才发现有个前提根本站不住。</p>
+      <p>所以拆 DAG 之前，可以点一下「启动设计挑战」。系统会开一条只读的挑战链，三棒：</p>
+      <ol>
+        <li><strong>破框</strong>：先质疑需求边界和交互漏项；</li>
+        <li><strong>证伪</strong>：换另一个平台或模型，对着现有代码和约束逐条挑刺；</li>
+        <li><strong>复核</strong>：检查拆解粒度和可测试性。</li>
+      </ol>
+      <p>最多两轮，不写代码、不建分支、不自动放行。结论回到设计会话，作为证据摆在你面前——它不替你做决定，但会在你决定之前，把最容易翻车的地方先翻一遍。</p>
+      <h3>源码体检：优化之前，先看清代码</h3>
+      <p>「帮我优化一下性能」是最容易凭印象干的活。真实情况往往是：你以为的瓶颈不是瓶颈，你准备删的代码有人在用。</p>
+      <p>「源码优化体检」也是一条只读链：先全量扫高耗时、高消耗的候选，再换平台对着源码和测试逐条证伪，最后整理一份存活清单和对应的 DAG 方案。结论以待批准的卡片回到你面前，批准后才建 DAG 去改。</p>
+      <p>它治的不是「不会改」，是「没看清就改」。</p>
+      <h3>跨平台编排：一个任务，谁合适谁上</h3>
+      <p>你手上可能同时有 Codex、Claude Code、Antigravity、WorkBuddy。它们各有擅长的场景，也各有各的额度窗口。</p>
+      <p>NoMoTo 把它们统一登记、实证探查（能装、能登录、能握手才算可用），然后按节点分三档：简单节点用轻档，常规节点用标准档，复杂节点用重档；审阅和敏感节点有底线，不许为了省钱降级。某个平台触发频限，就按冷却节奏换到同档备用平台继续，不计失败次数，额度恢复后自动切回原来的默认平台。</p>
+      <p>还有一条很实用的：<strong>审阅必须换平台。</strong> 写代码的是 A，审代码的就得是 B。同一个模型自己审自己，等于没审。</p>
+      <h3>顺便说一下 macOS 客户端</h3>
+      <p>以前只有网页和 Android。现在有了 macOS 客户端（Apple Silicon）：关掉窗口后常驻顶部菜单栏，多台控制台可以各开一个保活标签，五类事件走系统原生通知，点开就是长文详情；软件更新也能在客户端里检查，交给会话完成本机升级。</p>
+      <p>对整天在 Mac 上工作的人来说，这才是「不用打开浏览器也能知道现在发生了什么」。</p>
+
+      <h2><span class="num">08</span>33 天的账：不是更快地写，是删掉了等待</h2>
+      <p>这套东西是不是有用，最好的证据是它自己的开发过程。下面每个数字都可以在仓库和运行库里核对，统计到 2026-12-15 中午。</p>
+      <div class="stats">
+        <div class="stat"><b>33 天</b><span>2026-11-13 至今</span></div>
+        <div class="stat"><b>936 次</b><span>提交，平均 28 次/天</span></div>
+        <div class="stat"><b>668 个</b><span>已合并 PR，平均 20 个/天</span></div>
+        <div class="stat"><b>52 份</b><span>DAG 计划，254 个节点</span></div>
+        <div class="stat"><b>36 份</b><span>设计冻结并批准</span></div>
+        <div class="stat"><b>354 个</b><span>测试文件</span></div>
+        <div class="stat"><b>51,612 次</b><span>调度运行，完成 15,282 次</span></div>
+        <div class="stat"><b>$544</b><span>已上报成本，约 ¥3,900</span></div>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>指标</th><th>数值</th><th>口径</th></tr></thead>
+        <tbody>
+          <tr><td>代码量</td><td>新增 47,882 行，删除 16,903 行</td><td><code>git log --shortstat</code></td></tr>
+          <tr><td>正式发布</td><td>31 个 tag</td><td>控制台 / App / Mac 三端</td></tr>
+          <tr><td>DAG 计划</td><td>52 份，254 个节点</td><td><code>docs/dag-plans/</code></td></tr>
+          <tr><td>设计挑战与源码体检</td><td>21 条只读链</td><td>优化编排记录</td></tr>
+          <tr><td>决策与修复台账</td><td>395 条</td><td><code>docs/fix-ledger.jsonl</code></td></tr>
+          <tr><td>Token（已上报）</td><td>输入 27.5 亿，缓存 30.9 亿，输出 1,372 万</td><td>各次运行上报</td></tr>
+          <tr><td>成本（已上报）</td><td>544 美元，约 3,900 元</td><td>按运行 Token 与官方价估算</td></tr>
+        </tbody>
+      </table></div>
+      <p>这套系统做出来的第一个大项目，就是它自己：网页控制台、Android App、macOS 客户端、官网两页，全部由它派发、审阅、合并。36 次设计冻结产出了 52 份 DAG 计划，52 份计划拆出 254 个节点，254 个节点落成了 668 个合并 PR。这条从「想法」到「上线」的链路，本身就是一次完整的自举。</p>
+      <p><strong>几个能说明问题的对比：</strong></p>
+      <ul>
+        <li>第一周平均每天 22 次提交，第四周 38 次；同期合并 PR 从每天 17 个涨到 24 个。系统越跑越顺，人没有多花时间。</li>
+        <li>最近一周（12/09–12/15）合并了 156 个 PR。按同样的每周额度算，这在过去是很难想象的——不是模型变聪明了，是原来花在「等确认、等重试、等我有空看」上的时间被删掉了。</li>
+        <li>每个合并 PR 的已上报成本约 0.81 美元，平均消耗约 410 万输入 Token（大部分是缓存）。换句话说，一个可审阅、可合并、有测试的改动，成本不到一杯咖啡。</li>
+      </ul>
+      <div class="note">口径说明：成本只统计了上报了 Token 的运行，不含订阅额度内的调用；「之前没有 NoMoTo 的时候」没有可比的仓库数据，所以上面的前后对比用的是这套系统上线后第一个月和最近一周的实测，而不是拍脑袋的倍数。但这些数字真正说明的不是「AI 写得多快」——一个 PR 从想法到合并，中间有设计、拆解、开发、审阅、返工、合并六道工序。以前慢，慢在工序之间的等待；现在快，快在这些等待被系统接管了。</div>
+
+      <h2><span class="num">09</span>它不做什么</h2>
+      <p>把边界说清楚，比把能力说满更重要。</p>
+      <ul>
+        <li><strong>单机、单用户。</strong> 不要端口转发裸奔；公网访问必须加 HTTPS 和设备级凭证。</li>
+        <li><strong>手机只有 Android。</strong> iOS 没有原生客户端，iPhone 用受保护的网页端。</li>
+        <li><strong>Windows 还没有安装引导。</strong> 控制台本身跨平台，但引导手册目前覆盖 macOS 和 Linux。</li>
+        <li><strong>上游内核不随本项目分发。</strong> 安装时由你的 agent 给出地址、征得同意后获取。</li>
+        <li><strong>合并不等于部署。</strong> 发布、部署、生产数据变更、凭据轮换，永远单独授权，不在这条流水线里自动做。</li>
+        <li><strong>设计挑战和源码体检是只读发现，不是修复。</strong> 修复仍然走计划、开发、审阅。</li>
+      </ul>
+
+      <h2><span class="num">10</span>怎么开始</h2>
+      <div class="cta">
+        <h3>产品介绍与下载</h3>
+        <ul>
+          <li>产品介绍页（含三端下载、SHA-256、下载统计）：<a href="/">nomoto.socialmore.net</a></li>
+          <li>English：<a href="/en.html">nomoto.socialmore.net/en.html</a></li>
+          <li>GitHub（源码与全部 Release）：<a href="https://github.com/halfmoon82/multiagent-autoloop">halfmoon82/multiagent-autoloop</a></li>
+          <li>最新正式版：<a href="https://github.com/halfmoon82/multiagent-autoloop/releases/latest">releases/latest</a></li>
+          <li>macOS 客户端（Apple Silicon）：<a href="/#download">下载页</a></li>
+        </ul>
+      </div>
+      <p>最省事的装法还是那一句：用你的 AI 编程工具打开仓库，对它说——</p>
+      <blockquote><p>「读 docs/install/playbook.md，帮我装好。」</p></blockquote>
+      <p>它会做环境检查、依赖安装、运行目录与配置、启动和自检，只在你授权或输密钥时找你。</p>
+
+      <h2>后记</h2>
+      <p>回到标题里的问题：有了 Claude Code、Antigravity WorkBuddy、Codex，为什么还要自己做一套 NoMoTo？</p>
+      <p>因为它们解决的是「一个很聪明的员工，怎么把一件事干好」。而做产品要的是「一群员工，怎么在没有你盯着的时候，把一串有依赖的事按顺序干完，并且干对」。</p>
+      <p>前者是 Harness。后者是 Harness 之上的 Harness。</p>
+      <p>这一年我最大的变化，不是写代码变快了，是<strong>我可以在不打开电脑的情况下，让一件事继续往前走。</strong> 它需要我的时候会叫我；不需要我的时候，我可以去骑车、去开会、去陪家人。</p>
+      <p>工具越强，人越应该后退一步。退到只做判断的位置上。</p>
+      <hr>
+      <p class="meta">NoMoTo · 控制台 v2.2.0 · Android App v2.2.0 · macOS 客户端 v2.2.0 ｜ 写于 2026-12-15</p>
+    </article>
+  </main>
+
+  <footer>
+    <p><a href="/">NoMoTo 产品介绍</a> · <a href="/en.html">English</a> · <a href="https://github.com/halfmoon82/multiagent-autoloop">GitHub</a></p>
+    <p>NoMoTo — no more tool.</p>
+  </footer>
+</body>
+</html>

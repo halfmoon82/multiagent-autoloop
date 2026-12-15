@@ -6,6 +6,7 @@
 
 - 中文: https://nomoto.socialmore.net/
 - English: https://nomoto.socialmore.net/en.html
+- 长文：为什么是 Harness 之上的 Harness / Long read: https://nomoto.socialmore.net/harness.html
 - Download / 下载: https://nomoto.socialmore.net/#download
 - ADE peers comparison / 同类产品对比: https://nomoto.socialmore.net/#why
 - Full comparison (NoMoTo / Orca / Mira, as of 2026-12-13): https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-comparison.md

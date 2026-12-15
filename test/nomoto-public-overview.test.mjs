@@ -198,11 +198,12 @@ test('robots.txt / sitemap.xml / llms.txt：允许主流爬虫、收录两页、
 
   const sitemap = readFileSync(join(SITE_DIR, 'sitemap.xml'), 'utf8');
   const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1]);
-  assert.deepEqual(locs, ['https://nomoto.socialmore.net/', 'https://nomoto.socialmore.net/en.html']);
-  assert.equal((sitemap.match(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/g) || []).length, 2);
+  assert.deepEqual(locs, ['https://nomoto.socialmore.net/', 'https://nomoto.socialmore.net/en.html', 'https://nomoto.socialmore.net/harness.html']);
+  assert.equal((sitemap.match(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/g) || []).length, 3);
 
   const llms = readFileSync(join(SITE_DIR, 'llms.txt'), 'utf8');
   assert.ok(llms.includes('https://nomoto.socialmore.net/') && llms.includes('https://nomoto.socialmore.net/en.html'));
+  assert.ok(llms.includes('https://nomoto.socialmore.net/harness.html'));
   assert.match(llms, /ADE \(Agent Development Environment/);
   assert.ok(llms.includes('no more tool'));
   assert.ok(llms.includes(`v${CURRENT_VERSION}`));
@@ -210,6 +211,21 @@ test('robots.txt / sitemap.xml / llms.txt：允许主流爬虫、收录两页、
     assert.doesNotMatch(file, /no more laptop/i);
     assert.deepEqual(scanSensitiveText(file, 'site-seo-file'), []);
   }
+});
+
+test('长文页：可独立索引、回链产品页与 GitHub、无脚本与敏感信息', () => {
+  const html = readFileSync(join(SITE_DIR, 'harness.html'), 'utf8');
+  assert.match(html, /<html lang="zh-CN">/);
+  assert.match(html, /<link rel="canonical" href="https:\/\/nomoto\.socialmore\.net\/harness\.html">/);
+  assert.match(html, /<h1>[^<]*NoMoTo<\/h1>/);
+  assert.ok(html.includes('Harness 之上的 Harness'));
+  assert.equal((html.match(/<script\b/g) || []).length, 1, '只允许 1 个 JSON-LD <script>');
+  assert.match(html, /"@type": "Article"/);
+  assert.ok(html.includes('href="/"'), '必须回链产品介绍页');
+  assert.ok(html.includes('https://github.com/halfmoon82/multiagent-autoloop'), '必须给出 GitHub 入口');
+  assert.ok(html.includes('macOS'), '必须提到 macOS 客户端');
+  assert.doesNotMatch(html, /no more laptop/i);
+  assert.deepEqual(scanSensitiveText(html, 'site-article'), []);
 });
 
 test('冻结设计基线主/备 verifier（public-landing-summary）在实现页上通过', async t => {
