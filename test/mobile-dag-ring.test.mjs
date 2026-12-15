@@ -14,12 +14,13 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { createDagService } from '../src/dag-service.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 import { buildDagRing } from '../src/dag-model.mjs';
+import { buildDagProgressView } from '../src/overview-progress.mjs';
 import { mobileDagSummaries } from '../src/dag-service.mjs';
 import {
   buildDagRingView, selectRing, buildNodeDetailView, RING_TASK_PREFIX,
   buildDagRunRingView, buildAggregatedDagRingView, ringPointerTitle,
 } from '../mobile/src/features/dag-ring/index.mjs';
-import { dagStatusLabel, gateStatusLabel } from '../mobile/src/core/contract.mjs';
+import { dagStatusLabel, gateStatusLabel, formatGateSummary } from '../mobile/src/core/contract.mjs';
 import { buildDagNodes } from '../public/dag-model.mjs';
 
 const planNodes = [
@@ -212,13 +213,15 @@ test('gated 工程闸门与人工决策文案双端一致：contract/progress �
   assert.equal(dagStatusLabel('gated', 'owner-decision'), '等待人工决策');
   assert.equal(webEng.status.label, '调度处理中');
   assert.equal(appEng.status.label, '调度处理中');
-  assert.equal(webEng.summary, '调度处理中：verify-failed');
-  assert.equal(appEng.summary, '调度处理中：verify-failed');
+  assert.equal(webEng.summary, '调度处理中：本地验证连续未通过已暂停（待项目调度会话排查并换打法续跑）');
+  assert.equal(appEng.summary, '调度处理中：本地验证连续未通过已暂停（待项目调度会话排查并换打法续跑）');
+  assert.equal(appEng.gateReason, 'verify-failed');
   assert.equal(ringPointerTitle(appEng), '调度处理中：工程单测');
   assert.equal(webHum.status.label, '等待人工决策');
   assert.equal(appHum.status.label, '等待人工决策');
   assert.equal(webHum.summary, '等待人工决策：owner-decision');
   assert.equal(appHum.summary, '等待人工决策：owner-decision');
+  assert.equal(appHum.gateReason, 'owner-decision');
   assert.equal(ringPointerTitle(appHum), '等待人工决策：方案拍板');
 
   // 聚合视图即使收到带 gateReason 的旧标签节点，也按同口径归一
@@ -233,9 +236,101 @@ test('gated 工程闸门与人工决策文案双端一致：contract/progress �
     ],
   });
   assert.equal(agg.nodes.find(n => n.id === 'eng').status.label, '调度处理中');
+  assert.equal(agg.nodes.find(n => n.id === 'eng').summary, '调度处理中：本地验证连续未通过已暂停（待项目调度会话排查并换打法续跑）');
   assert.equal(ringPointerTitle(agg.nodes.find(n => n.id === 'eng')), '调度处理中：工程单测');
   assert.equal(agg.nodes.find(n => n.id === 'hum').status.label, '等待人工决策');
+  assert.equal(agg.nodes.find(n => n.id === 'hum').summary, '等待人工决策：owner-decision');
   assert.equal(ringPointerTitle(agg.nodes.find(n => n.id === 'hum')), '等待人工决策：方案拍板');
+});
+
+test('三端一致性与复活零残留：gated 内部码译为人话，dev/review/accepted 恢复产出契约且不透传历史 gateReason（#766）', () => {
+  const mixedRun = {
+    ...run,
+    runId: 'dagrun-gate-wording-766',
+    nodes: [
+      { id: 'g-rework', title: '返工上限', depends_on: [], contract: { output: '计费修正' } },
+      { id: 'g-design', title: '设计偏离', depends_on: [], contract: { output: '面板还原' } },
+      { id: 'g-sens', title: '敏感路径', depends_on: [], contract: { output: '凭据变更' } },
+      { id: 'r-dev', title: '复活开发', depends_on: [], contract: { output: '恢复开发产物' } },
+      { id: 'r-rev', title: '复活审阅', depends_on: [], contract: { output: '恢复审阅产物' } },
+      { id: 'r-acc', title: '已合并', depends_on: [], contract: { output: '已合并产物' } },
+    ],
+    publish: {
+      nodes: {
+        'g-rework': { state: 'gated', gateReason: 'outcome:rework' },
+        'g-design': { state: 'gated', gateReason: 'design-deviation' },
+        'g-sens': { state: 'gated', gateReason: 'sensitive-path' },
+        'r-dev': { state: 'dev', gateReason: 'outcome:rework' },
+        'r-rev': { state: 'review', gateReason: 'outcome:rework' },
+        'r-acc': { state: 'accepted', gateReason: 'outcome:rework' },
+      },
+    },
+  };
+  const webNodes = buildDagNodes({ run: mixedRun, nodeRuns: [] });
+  const ringData = buildDagRing(mixedRun, []);
+  const appRing = buildDagRunRingView({ ...mixedRun, mobileSummary: mobileDagSummaries([mixedRun], [])[0] });
+  const progressData = buildDagProgressView(mixedRun);
+  const appAgg = buildAggregatedDagRingView(progressData);
+
+  const expectRework = '调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）';
+  const expectDesign = '调度处理中：设计还原校验连续未通过已暂停（待项目调度会话对照设计基线修复）';
+  const expectSens = '等待人工决策：触及敏感路径，需本人确认授权后继续';
+
+  for (const [label, list] of [['web', webNodes], ['ring', ringData.nodes], ['app-ring', appRing.nodes], ['progress', progressData.nodes], ['app-agg', appAgg.nodes]]) {
+    const byId = id => list.find(n => n.id === id);
+    assert.equal(byId('g-rework').summary, expectRework, `${label} outcome:rework`);
+    assert.doesNotMatch(byId('g-rework').summary, /outcome:rework/, `${label} 不裸露 outcome:rework`);
+    assert.equal(byId('g-rework').gateReason, 'outcome:rework', `${label} gated 保留 gateReason`);
+    assert.equal(byId('g-design').summary, expectDesign, `${label} design-deviation`);
+    assert.equal(byId('g-sens').summary, expectSens, `${label} sensitive-path`);
+
+    for (const [id, expectedOut] of [['r-dev', '产出契约：恢复开发产物'], ['r-rev', '产出契约：恢复审阅产物'], ['r-acc', '产出契约：已合并产物']]) {
+      const node = byId(id);
+      assert.equal(node.summary, expectedOut, `${label} ${id} 恢复产出契约`);
+      assert.doesNotMatch(node.summary, /调度处理中|等待人工决策|outcome:rework|连续返工/, `${label} ${id} 无旧暂停残留`);
+      assert.ok(!node.gateReason, `${label} ${id} 非 gated 态不保留 gateReason`);
+    }
+  }
+
+  // 防御历史载荷：即便上游对象在非 gated 节点携带了残留 gateReason，progress.mjs 也必须剥离且不覆写摘要；
+  // 而 gated 节点携带原始英文码旧摘要时，progress.mjs 必须用 formatGateSummary 归一。
+  const sanitizedRing = buildDagRunRingView({
+    runId: 'dagrun-legacy-payload',
+    project: '/work/demo',
+    planId: 'legacy',
+    mobileSummary: {
+      runId: 'dagrun-legacy-payload',
+      project: '/work/demo',
+      planId: 'legacy',
+      ring: {
+        ring: { percent: 50 },
+        summary: { totalWaves: 1, currentWave: 1, slotsUsed: 0, quarantined: [] },
+        nodes: [
+          { id: 'n-gated', title: '暂停', wave: 1, state: 'gated', statusKind: 'blocked', statusLabel: '等待人工决策', gateReason: 'outcome:rework', summary: '等待人工决策：outcome:rework' },
+          { id: 'n-revived', title: '复活', wave: 1, state: 'dev', statusKind: 'active', statusLabel: '开发中', gateReason: 'outcome:rework', summary: '产出契约：正常摘要' },
+        ],
+      },
+    },
+  });
+  assert.equal(sanitizedRing.nodes[0].status.label, '调度处理中');
+  assert.equal(sanitizedRing.nodes[0].summary, formatGateSummary('outcome:rework'));
+  assert.equal(sanitizedRing.nodes[1].gateReason, undefined);
+  assert.equal(sanitizedRing.nodes[1].summary, '产出契约：正常摘要');
+
+  const sanitizedAgg = buildAggregatedDagRingView({
+    runId: 'dagrun-legacy-agg',
+    project: '/work/demo',
+    planId: 'legacy',
+    percent: 50,
+    nodes: [
+      { id: 'n-gated', title: '暂停', wave: 1, state: 'gated', status: { kind: 'blocked', label: '等待人工决策' }, gateReason: 'outcome:rework', summary: '等待人工决策：outcome:rework' },
+      { id: 'n-revived', title: '复活', wave: 1, state: 'accepted', status: { kind: 'done', label: '已合并' }, gateReason: 'outcome:rework', summary: '产出契约：已合并摘要' },
+    ],
+  });
+  assert.equal(sanitizedAgg.nodes[0].status.label, '调度处理中');
+  assert.equal(sanitizedAgg.nodes[0].summary, formatGateSummary('outcome:rework'));
+  assert.equal(sanitizedAgg.nodes[1].gateReason, undefined);
+  assert.equal(sanitizedAgg.nodes[1].summary, '产出契约：已合并摘要');
 });
 
 // ---------------------------------------------------------------------------

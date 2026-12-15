@@ -25,12 +25,16 @@ function runStatus(run, nodes) {
 export function buildDagProgressView(run) {
   const detail = { run, nodeRuns: [] };
   const raw = buildDagNodes(detail);
-  const nodes = raw.map(node => ({
-    id: text(node.id, 80), title: text(node.title, 120), state: text(node.state, 40), status: node.status,
-    wave: node.wave, groupOrder: node.wave, group: `第 ${node.wave} 波`, dependsOn: (node.dependsOn || []).map(id => text(id, 80)),
-    slot: node.slot ?? null, branch: text(node.branch, 200), prUrl: httpUrl(node.prUrl),
-    summary: text(node.summary, 300), percent: Math.round(donutModel([node]).percent), color: segmentColor(node),
-  }));
+  const nodes = raw.map(node => {
+    const gateReason = node.state === 'gated' ? text(node.gateReason, 200).trim() : '';
+    return {
+      id: text(node.id, 80), title: text(node.title, 120), state: text(node.state, 40), status: node.status,
+      ...(gateReason ? { gateReason } : {}),
+      wave: node.wave, groupOrder: node.wave, group: `第 ${node.wave} 波`, dependsOn: (node.dependsOn || []).map(id => text(id, 80)),
+      slot: node.slot ?? null, branch: text(node.branch, 200), prUrl: httpUrl(node.prUrl),
+      summary: text(node.summary, 300), percent: Math.round(donutModel([node]).percent), color: segmentColor(node),
+    };
+  });
   const sum = dagRunSummary(detail, raw);
   const current = nodes.find(node => ['active', 'review'].includes(node.status.kind)) || nodes.find(node => node.status.kind !== 'done') || null;
   const groups = groupWaves(nodes).map(wave => ({ label: `第 ${wave.wave} 波`, nodes: wave.nodes.map(node => node.id) }));

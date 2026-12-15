@@ -422,7 +422,8 @@ test('30 个终态 + 1 个在途时单次刷新只发 1 个详情请求；点开
     assert.ok(detailRequests.includes(activeRun.runId), '活跃 DAG 必须拉取详情保持总览实时');
     assert.deepEqual(detailRequests.filter(id => histIds.includes(id)), [], '30 个历史 DAG 不得在轮询中预拉详情');
     const overviewText = await page.evaluate(() => document.getElementById('dag-overview-list')?.innerText || '');
-    assert.match(overviewText, /调度处理中：verify-failed/, '工程闸门在总览卡片显示「调度处理中：verify-failed」');
+    assert.match(overviewText, /调度处理中：本地验证连续未通过已暂停（待项目调度会话排查并换打法续跑）/, '工程闸门在总览卡片显示白话中文暂停说明');
+    assert.doesNotMatch(overviewText, /verify-failed/, '总览卡片不得裸露内部状态码 verify-failed');
     assert.doesNotMatch(overviewText, /等待人工决策/, '工程闸门不得误标「等待人工决策」');
 
     detailRequests.length = 0;
@@ -498,5 +499,97 @@ test('30 个终态 + 1 个在途时单次刷新只发 1 个详情请求；点开
   } finally {
     if (hctx) await hctx.close(); await close(hserver); await close(hhub.server);
     rmSync(hroot, { recursive: true, force: true }); rmSync(hprofile, { recursive: true, force: true });
+  }
+});
+
+test('DAG 暂停文案人话化且节点复活/合并后不残留旧 gateReason（#766）', async () => {
+  const groot = mkdtempSync(path.join(tmpdir(), 'dag-gate-wording-ui-'));
+  const gprofile = mkdtempSync(path.join(tmpdir(), 'dag-gate-wording-profile-'));
+  const gproject = path.join(groot, 'demo-repo'); mkdirSync(path.join(gproject, '.git'), { recursive: true });
+  const gnodes = [
+    { id: 'rework-node', title: '返工暂停节点', depends_on: [], contract: { input: 'i1', output: '返工节点产物', error_behavior: 'e1', acceptance_example: 'x1', files: ['src/a.mjs'] } },
+    { id: 'sens-node', title: '敏感路径节点', depends_on: [], contract: { input: 'i2', output: '敏感节点产物', error_behavior: 'e2', acceptance_example: 'x2', files: ['src/b.mjs'] } },
+    { id: 'revived-node', title: '复活已合并节点', depends_on: [], contract: { input: 'i3', output: '已合并正常产物', error_behavior: 'e3', acceptance_example: 'x3', files: ['src/c.mjs'] } },
+  ];
+  writeFileSync(path.join(groot, 'rules.json'), JSON.stringify({ rules: [] }));
+  const gstore = createRunStore({ directory: path.join(groot, 'dag-runs') });
+  const { ALLOWED_ACTIONS, ROOT_NODE } = await import('../src/dag-run.mjs');
+  const activeRun = gstore.createRun({
+    project: gproject, planId: 'gate-wording-plan', planDigest: 'd'.repeat(64),
+    nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS], nodes: gnodes,
+  });
+  gstore.updateRun(activeRun.runId, {
+    publish: {
+      nodes: {
+        'rework-node': { state: 'gated', gateReason: 'outcome:rework' },
+        'sens-node': { state: 'gated', gateReason: 'sensitive-path' },
+        'revived-node': { state: 'accepted', gateReason: 'outcome:rework' },
+      },
+    },
+  });
+  const gdagService = createDagService({ root: groot, store: gstore });
+  const ghub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { seq: 1, totals: {}, spending: { today: {} }, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] } : { ok: true }));
+  const gsessions = { async list() { return []; }, async listArchived() { return []; }, dispose() {} };
+  const gserver = createConsoleServer({ hubUrl: ghub.url, ownerKey: 'k', rulesFile: path.join(groot, 'rules.json'), root: groot, projectRoots: [groot], dagService: gdagService }, gsessions);
+  const gurl = await listen(gserver);
+  let gctx;
+  try {
+    gctx = await chromium.launchPersistentContext(gprofile, { channel: 'chrome', headless: true, viewport: { width: 1440, height: 900 } });
+    const page = await gctx.newPage();
+    const pageErrors = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    await page.goto(gurl);
+    await page.locator('#dag-overview-list .dag-project').waitFor();
+    const overviewText = await page.evaluate(() => document.getElementById('dag-overview-list')?.innerText || '');
+    assert.match(overviewText, /调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）/);
+    assert.doesNotMatch(overviewText, /outcome:rework/);
+
+    await page.locator('#dag-overview-list [data-dag-open]').first().click();
+    await page.locator('#dag-detail .dag-node').first().waitFor();
+
+    await page.locator('#dag-detail [data-dag-node="rework-node"]').click();
+    const reworkDetail = await page.evaluate(() => document.getElementById('dag-node-detail')?.innerText || '');
+    assert.match(reworkDetail, /调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）/);
+    assert.doesNotMatch(reworkDetail, /outcome:rework/);
+
+    await page.locator('#dag-detail [data-dag-node="sens-node"]').click();
+    const sensDetail = await page.evaluate(() => document.getElementById('dag-node-detail')?.innerText || '');
+    assert.match(sensDetail, /等待人工决策：触及敏感路径，需本人确认授权后继续/);
+    assert.doesNotMatch(sensDetail, /sensitive-path/);
+
+    await page.locator('#dag-detail [data-dag-node="revived-node"]').click();
+    const revivedDetail = await page.evaluate(() => document.getElementById('dag-node-detail')?.innerText || '');
+    assert.match(revivedDetail, /产出契约：已合并正常产物/);
+    assert.doesNotMatch(revivedDetail, /调度处理中|等待人工决策|outcome:rework|连续返工/);
+
+    // 复活进入 dev/review 同样不得残留历史 gateReason
+    gstore.updateRun(activeRun.runId, {
+      publish: {
+        nodes: {
+          'rework-node': { state: 'dev', gateReason: 'outcome:rework' },
+          'sens-node': { state: 'review', gateReason: 'sensitive-path' },
+          'revived-node': { state: 'accepted', gateReason: 'outcome:rework' },
+        },
+      },
+    });
+    const refreshed = page.waitForResponse(res => new URL(res.url()).pathname === `/api/dag-runs/${activeRun.runId}`);
+    await page.locator('#refresh').click();
+    await refreshed;
+    await page.waitForFunction(() => document.getElementById('dag-detail')?.textContent?.includes('产出契约：返工节点产物'), null, { timeout: 6000 });
+    await page.locator('#dag-detail [data-dag-node="rework-node"]').click();
+    const devDetail = await page.evaluate(() => document.getElementById('dag-node-detail')?.innerText || '');
+    assert.match(devDetail, /产出契约：返工节点产物/);
+    assert.doesNotMatch(devDetail, /调度处理中|等待人工决策|outcome:rework|连续返工/);
+
+    await page.locator('#dag-detail [data-dag-node="sens-node"]').click();
+    const reviewDetail = await page.evaluate(() => document.getElementById('dag-node-detail')?.innerText || '');
+    assert.match(reviewDetail, /产出契约：敏感节点产物/);
+    assert.doesNotMatch(reviewDetail, /调度处理中|等待人工决策|sensitive-path/);
+
+    assert.deepEqual(pageErrors, [], `不得产生页面错误：${pageErrors.join('; ')}`);
+  } finally {
+    if (gctx) await gctx.close(); await close(gserver); await close(ghub.server);
+    rmSync(groot, { recursive: true, force: true }); rmSync(gprofile, { recursive: true, force: true });
   }
 });

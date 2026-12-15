@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDagNodes, groupWaves, donutModel, sumUsage, dagRunSummary, formatUsage, nodeStatus } from '../public/dag-model.mjs';
+import { buildDagNodes, groupWaves, donutModel, sumUsage, dagRunSummary, formatUsage, nodeStatus, gateText, formatGateSummary } from '../public/dag-model.mjs';
+import { gateText as contractGateText, formatGateSummary as contractFormatGateSummary } from '../mobile/src/core/contract.mjs';
 
 const plan = [
   { id: 'a', title: '账户', depends_on: [], contract: { output: '账户表', files: ['src/a.mjs'] } },
@@ -190,24 +191,77 @@ test('gate 文案区分「真失败满次」与「无合法回执满次」，后
   assert.match(noAdvance.summary, /worker 汇报原文/);
   const [other] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: 'quarantine' } }));
   assert.equal(other.status.label, '调度处理中');
-  assert.match(other.summary, /^调度处理中：quarantine/, '工程类 gate 原因保留原文并标「调度处理中」');
+  assert.equal(other.summary, '调度处理中：工作区超时隔离达上限已暂停（待项目调度会话排查并释放续跑）');
+  assert.doesNotMatch(other.summary, /quarantine/);
 });
 
-test('gated 按 gateReason 区分工程类（调度处理中）与需主人决策类（等待人工决策）（#1003）', () => {
+test('gated 按 gateReason 区分工程类（调度处理中）与需主人决策类（等待人工决策）（#1003/#766）', () => {
   for (const reason of ['verify-failed', 'attempts-exhausted', '重试用尽', 'dispatch-mismatch', '派发错配', 'auto-escalated: CHANGE_APPROACH_REQUIRED']) {
     assert.equal(nodeStatus('gated', reason).label, '调度处理中', reason);
     assert.equal(nodeStatus('gated', reason).kind, 'blocked', reason);
     const [node] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: reason } }));
     assert.equal(node.status.label, '调度处理中', reason);
-    assert.equal(node.summary, `调度处理中：${reason}`, reason);
+    assert.equal(node.summary, formatGateSummary(reason), reason);
+    assert.equal(node.gateReason, reason, reason);
     assert.doesNotMatch(node.summary, /等待人工决策/, reason);
   }
   for (const reason of ['owner-decision', 'manual-decision', 'sensitive-path', '需要主人决策：选择计费口径']) {
     assert.equal(nodeStatus('gated', reason).label, '等待人工决策', reason);
     const [node] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: reason } }));
     assert.equal(node.status.label, '等待人工决策', reason);
-    assert.equal(node.summary, `等待人工决策：${reason}`, reason);
+    assert.equal(node.summary, formatGateSummary(reason), reason);
+    assert.equal(node.gateReason, reason, reason);
   }
+});
+
+test('gateText/formatGateSummary：三端共用词表把全部内部枚举译为白话中文，未知中文原样保留（#766）', () => {
+  assert.equal(gateText, contractGateText, 'public/dag-model.mjs 直接复用并重导出 contract.mjs 的 gateText');
+  assert.equal(formatGateSummary, contractFormatGateSummary, 'public/dag-model.mjs 直接复用并重导出 contract.mjs 的 formatGateSummary');
+
+  const cases = [
+    ['outcome:rework', '调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）'],
+    ['outcome:failed', '调度处理中：真失败满次（worker 回报 failed）'],
+    ['outcome:timeout', '调度处理中：执行未通过达上限已暂停（待项目调度会话排查并换打法续跑）'],
+    ['no-valid-advance', '调度处理中：无合法回执满次（worker 汇报未按回执格式被收下），请查看 worker 汇报原文'],
+    ['verify-failed', '调度处理中：本地验证连续未通过已暂停（待项目调度会话排查并换打法续跑）'],
+    ['verify-failed:npm test', '调度处理中：本地验证连续未通过已暂停（待项目调度会话排查并换打法续跑）'],
+    ['nothing-to-publish', '调度处理中：连续多轮无有效提交可发布已暂停（待项目调度会话核实并续跑）'],
+    ['design-deviation', '调度处理中：设计还原校验连续未通过已暂停（待项目调度会话对照设计基线修复）'],
+    ['quarantine', '调度处理中：工作区超时隔离达上限已暂停（待项目调度会话排查并释放续跑）'],
+    ['cancelled', '调度处理中：任务轮次连续被取消已暂停（待项目调度会话排查并续跑）'],
+    ['waiting-unverifiable', '调度处理中：外部等待缺少可核验条件已暂停（待项目调度会话补齐）'],
+    ['waiting-unverifiable:missing-dueAt', '调度处理中：外部等待缺少可核验条件已暂停（待项目调度会话补齐）'],
+    ['auto-escalated', '调度处理中：重试次数已满需换打法（待项目调度会话调整方案续跑）'],
+    ['auto-escalated: CHANGE_APPROACH_REQUIRED', '调度处理中：重试次数已满需换打法（待项目调度会话调整方案续跑）'],
+    ['sensitive-path', '等待人工决策：触及敏感路径，需本人确认授权后继续'],
+    ['请主人确认上线窗口', '等待人工决策：请主人确认上线窗口'],
+  ];
+  for (const [reason, expected] of cases) {
+    assert.equal(formatGateSummary(reason), expected, reason);
+    const [node] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: reason } }));
+    assert.equal(node.summary, expected, reason);
+    assert.equal(node.gateReason, reason, reason);
+  }
+  const [rework] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: 'outcome:rework' } }));
+  assert.doesNotMatch(rework.summary, /outcome:rework/);
+  assert.equal(formatGateSummary(''), '');
+});
+
+test('buildDagNodes 状态作用域收紧：非 gated/blocked 态不残留历史 gateReason 与 blockedReason（#766）', () => {
+  for (const state of ['dev', 'review', 'accepted', 'pending', 'cancelled']) {
+    const [node] = buildDagNodes(waitingDetail({
+      w: { state, gateReason: 'outcome:rework', blockedReason: '历史阻塞原因' },
+    }));
+    assert.equal(node.gateReason, '', `${state} 态输出 gateReason 必须为空串`);
+    assert.equal(node.summary, '产出契约：采样数据', `${state} 态必须恢复正常产出契约摘要`);
+    assert.doesNotMatch(node.summary, /调度处理中|等待人工决策|outcome:rework|连续返工|历史阻塞/, state);
+  }
+  // blocked 态只读 blockedReason，不读历史 gateReason
+  const [blocked] = buildDagNodes(waitingDetail({
+    w: { state: 'blocked', blockedReason: '上游失败', gateReason: 'outcome:rework' },
+  }));
+  assert.equal(blocked.gateReason, '');
+  assert.equal(blocked.summary, '阻塞：上游失败');
 });
 
 test('等待态文案：dueAt 连续未推进转人工的等待如实显示，不再显示已约自动复活（#455 P2-1 配套）', () => {

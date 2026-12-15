@@ -20,11 +20,13 @@ function evidenceOf(node) {
 // 节点视图：契约四段原样带出（点击节点可查看输入/输出/异常行为/验收示例），证据单独成列。
 function nodeView(node) {
   const contract = object(node.contract);
+  const gateReason = node.state === 'gated' ? text(node.gateReason) : '';
   return {
     id: node.id,
     title: node.title,
     wave: node.wave,
     state: node.state,
+    ...(gateReason ? { gateReason } : {}),
     statusLabel: node.status.label,
     statusKind: node.status.kind,
     slot: node.slot ?? null,
