@@ -180,7 +180,7 @@ test('浏览器：手机会话按已启用面板激活横滑，沙箱运行后�
   await page.locator('[data-tab="sessions"]').click();
   await page.locator('.sessions-item[data-session-id="sess-a"]').first().click();
   const chat = page.locator('.sessions-message-window');
-  const pages = page.locator('.sessions-plugin-pages');
+  const pages = page.locator('.sessions-plugin-toggle');
   const composer = page.locator('.sessions-composer textarea');
   const pluginTab = pages.getByRole('button', { name: '插件' });
   const chatTab = pages.getByRole('button', { name: '对话' });
@@ -211,7 +211,11 @@ test('浏览器：手机会话按已启用面板激活横滑，沙箱运行后�
   await expect(panel.frameLocator('iframe').locator('#isolation')).toHaveText('isolated');
   await expect(panel.frameLocator('iframe').locator('body')).toHaveAttribute('data-bridge', 'working');
   assert.equal(calls.length, 1);
-  await swipe(page, cdp, '.sessions-plugin-pages', 100);
+  await page.waitForFunction(() => {
+    const rect = document.querySelector('.sessions-plugin-toggle').getBoundingClientRect();
+    return rect.left >= 0 && rect.right <= innerWidth;
+  });
+  await swipe(page, cdp, '.sessions-plugin-toggle', 60);
   await expect(chatTab).toHaveAttribute('aria-pressed', 'true');
   await expect(composer).toHaveValue('保留草稿');
   await pluginTab.click();

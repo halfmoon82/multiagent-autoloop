@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoMoTo 手机端 · 会话页「对话 / 插件」切换压缩设计稿</title>
+<style>
+  :root { --ink:#17322a; --brand-ink:#0f5a3f; --mint:#e3f4ea; --line:#d9e6df; --secondary:#5d6f68; --bg:#f3f8f5; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "PingFang SC", "Noto Sans SC", sans-serif; background:#eef1ef; color:var(--ink); }
+  header.doc { max-width:1180px; margin:0 auto; padding:24px 20px 8px; }
+  header.doc h1 { font-size:20px; margin:0 0 8px; }
+  header.doc p { margin:4px 0; font-size:14px; line-height:1.6; color:#33453e; }
+  .grid { max-width:1180px; margin:0 auto; padding:12px 20px 32px; display:flex; flex-wrap:wrap; gap:28px; }
+  .col { display:flex; flex-direction:column; align-items:center; gap:8px; }
+  .col h2 { font-size:15px; margin:0; }
+  .col .tag { font-size:12px; color:#8a5a00; background:#fff3d6; padding:2px 8px; border-radius:999px; }
+  .col .tag.new { color:#0f5a3f; background:var(--mint); }
+  .phone { width:360px; height:740px; border-radius:30px; border:10px solid #1c1f1e; background:var(--bg); overflow:hidden; display:flex; flex-direction:column; position:relative; }
+  .status { height:24px; background:#6b6f6d; }
+  .top { padding:8px 12px 6px; display:flex; align-items:center; gap:8px; }
+  .logo { width:34px; height:34px; border-radius:8px; background:#fff; border:1px solid var(--line); display:grid; place-items:center; color:#2f9be0; font-weight:700; }
+  .brand b { font-size:17px; display:block; } .brand span { font-size:11px; color:var(--secondary); }
+  .sel { margin-left:auto; border:1px solid var(--line); background:#fff; border-radius:12px; padding:6px 12px; font-size:12px; }
+  .hero { padding:4px 12px 8px; display:flex; align-items:flex-start; gap:8px; }
+  .hero .back { font-size:18px; padding-top:2px; }
+  .hero .t { flex:1; } .hero .t b { font-size:16px; display:block; line-height:1.3; } .hero .t span { font-size:11px; color:var(--secondary); }
+  .hero .art { font-size:12px; border:1px solid var(--line); background:#fff; border-radius:999px; padding:4px 10px; }
+  .hero .plug { font-size:16px; }
+  /* 现状：独占一行的大胶囊 */
+  .pager-old { align-self:center; display:flex; gap:4px; padding:4px; margin:0 0 6px; border:1px solid var(--line); border-radius:999px; position:relative; }
+  .pager-old button { min-height:44px; padding:6px 15px; border:0; border-radius:999px; background:transparent; font-size:15px; color:var(--ink); }
+  .pager-old button.on { background:var(--mint); color:var(--brand-ink); }
+  .body { padding:0 12px; flex:1; display:flex; flex-direction:column; min-height:0; }
+  .ctx { display:flex; align-items:center; gap:8px; padding:6px 6px 6px 11px; border:1px solid var(--line); border-radius:12px; background:#fff; color:var(--secondary); font-size:11px; min-height:36px; }
+  .ctx .txt { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* 新：同一行右侧的小切换 */
+  .seg { flex:none; display:flex; padding:2px; border:1px solid var(--line); border-radius:999px; background:#f7faf8; }
+  .seg button { height:24px; padding:0 9px; border:0; border-radius:999px; background:transparent; font-size:11px; color:var(--secondary); }
+  .seg button.on { background:var(--mint); color:var(--brand-ink); font-weight:600; }
+  .tools { display:flex; gap:7px; margin:8px 0; }
+  .tools span { padding:5px 10px; border:1px solid var(--line); border-radius:999px; background:#fff; color:var(--secondary); font-size:11px; }
+  .msgs { flex:1; min-height:0; background:#fff; border:1px solid var(--line); border-radius:12px; padding:10px 12px; font-size:13px; line-height:1.7; overflow:hidden; }
+  .msgs p { margin:0 0 8px; }
+  .composer { margin:8px 0; border:1px solid var(--line); border-radius:16px; background:#fff; padding:10px 12px; font-size:13px; color:#97a39e; height:84px; position:relative; }
+  .composer .send { position:absolute; right:10px; bottom:8px; width:34px; height:34px; border-radius:50%; background:#e7ecea; }
+  .tab { height:54px; background:#fff; border-top:1px solid var(--line); display:flex; justify-content:space-around; align-items:center; font-size:11px; color:var(--secondary); }
+  .tab .on { color:var(--brand-ink); font-weight:700; }
+  .mark { outline:2px dashed #e08a00; outline-offset:2px; }
+  .mark-new { outline:2px dashed #1f9d63; outline-offset:2px; }
+  .panel { flex:1; min-height:0; margin-top:8px; background:#fff; border:1px solid var(--line); border-radius:12px; padding:10px; font-size:12px; color:var(--secondary); }
+  .panel .ph { height:100%; border-radius:8px; background:repeating-linear-gradient(135deg,#f3f7f5 0 10px,#eaf1ed 10px 20px); display:grid; place-items:center; text-align:center; line-height:1.6; }
+  .note { max-width:1180px; margin:0 auto; padding:0 20px 40px; font-size:14px; line-height:1.7; }
+  .note table { border-collapse:collapse; width:100%; background:#fff; }
+  .note td, .note th { border:1px solid #d6dfdb; padding:8px 10px; text-align:left; vertical-align:top; }
+  .note th { background:#f4f8f6; }
+</style>
+</head>
+<body>
+<header class="doc">
+  <h1>NoMoTo 手机端 · 会话页「对话 / 插件」切换压缩设计稿</h1>
+  <p><b>问题</b>：会话装了带面板的插件后，标题下面会多出一整行「对话 | 插件」大胶囊（约 58 像素高）。手机屏幕本来就小，这一行把消息区挤掉了一截。</p>
+  <p><b>改法</b>：去掉这一整行，改成一个小切换（约 28 像素高），放进「项目 … · 会话上下文」那一行的最右边。插件页顶部也放同一行（左边写插件名，右边同一个小切换），保证切过去还能切回来。左右滑动切换保留不变。</p>
+  <p><b>省出的高度</b>：约 58 像素，全部还给消息区（大约多显示 2 行消息）。没装带面板插件的会话，界面和现在完全一样。</p>
+</header>
+
+<div class="grid">
+  <!-- 现状 -->
+  <div class="col">
+    <span class="tag">现状</span>
+    <h2>① 对话页（现在）</h2>
+    <div class="phone">
+      <div class="status"></div>
+      <div class="top"><div class="logo">✕</div><div class="brand"><b>NoMoTo</b><span>控制台：公司</span></div><div class="sel">全部 ▾</div></div>
+      <div class="hero"><span class="back">‹</span><div class="t"><b>评审 open-factory-spec 借鉴点</b><span>普通会话 · Codex · 待命</span></div><span class="art">📄 产物</span><span class="plug">🔌</span></div>
+      <div class="pager-old mark"><button class="on">对话</button><button>插件</button></div>
+      <div class="body">
+        <div class="ctx"><span class="txt">项目 multiagent-autoloop · 会话上下文</span></div>
+        <div class="tools"><span>会话详情</span><span>排队消息 0</span></div>
+        <div class="msgs"><p>已完成一轮实际运行记录审计，并按你的三个目标重新排序优化建议。完整报告在「运行审计与优化判断」。</p><p>审计中最值得继续追踪的是两条路径：</p></div>
+        <div class="composer">继续补充，或使用语音…<span class="send"></span></div>
+      </div>
+      <div class="tab"><span>总览</span><span>规则</span><span class="on">会话</span><span>轮次</span><span>待办</span><span>管理后台</span></div>
+    </div>
+    <span style="font-size:12px;color:#8a5a00">橙色虚线：独占一整行的大切换</span>
+  </div>
+
+  <!-- 新：对话页 -->
+  <div class="col">
+    <span class="tag new">改后</span>
+    <h2>② 对话页（改后）</h2>
+    <div class="phone">
+      <div class="status"></div>
+      <div class="top"><div class="logo">✕</div><div class="brand"><b>NoMoTo</b><span>控制台：公司</span></div><div class="sel">全部 ▾</div></div>
+      <div class="hero"><span class="back">‹</span><div class="t"><b>评审 open-factory-spec 借鉴点</b><span>普通会话 · Codex · 待命</span></div><span class="art">📄 产物</span><span class="plug">🔌</span></div>
+      <div class="body">
+        <div class="ctx"><span class="txt">项目 multiagent-autoloop · 会话上下文</span><span class="seg mark-new"><button class="on">对话</button><button>插件</button></span></div>
+        <div class="tools"><span>会话详情</span><span>排队消息 0</span></div>
+        <div class="msgs"><p>已完成一轮实际运行记录审计，并按你的三个目标重新排序优化建议。完整报告在「运行审计与优化判断」。</p><p>审计中最值得继续追踪的是两条路径：</p><p>1. 会话插件的面板在手机端的占位与切换……</p><p>2. 长文通知的折叠与展开……</p></div>
+        <div class="composer">继续补充，或使用语音…<span class="send"></span></div>
+      </div>
+      <div class="tab"><span>总览</span><span>规则</span><span class="on">会话</span><span>轮次</span><span>待办</span><span>管理后台</span></div>
+    </div>
+    <span style="font-size:12px;color:#1f9d63">绿色虚线：同一行右侧的小切换</span>
+  </div>
+
+  <!-- 新：插件页 -->
+  <div class="col">
+    <span class="tag new">改后</span>
+    <h2>③ 插件页（改后）</h2>
+    <div class="phone">
+      <div class="status"></div>
+      <div class="top"><div class="logo">✕</div><div class="brand"><b>NoMoTo</b><span>控制台：公司</span></div><div class="sel">全部 ▾</div></div>
+      <div class="hero"><span class="back">‹</span><div class="t"><b>评审 open-factory-spec 借鉴点</b><span>普通会话 · Codex · 待命</span></div><span class="art">📄 产物</span><span class="plug">🔌</span></div>
+      <div class="body">
+        <div class="ctx"><span class="txt">插件 · A2A Fingerprint Expert Workbench</span><span class="seg mark-new"><button>对话</button><button class="on">插件</button></span></div>
+        <div class="panel"><div class="ph">插件面板<br>（高度比现在多约 58 像素）</div></div>
+        <div style="height:8px"></div>
+      </div>
+      <div class="tab"><span>总览</span><span>规则</span><span class="on">会话</span><span>轮次</span><span>待办</span><span>管理后台</span></div>
+    </div>
+    <span style="font-size:12px;color:#1f9d63">切到插件页后，同一位置仍能一点切回对话</span>
+  </div>
+</div>
+
+<div class="note">
+  <table>
+    <tr><th>项目</th><th>说明</th></tr>
+    <tr><td>小切换尺寸</td><td>高约 28 像素，字号与「会话上下文」那行一致；实际可点区域不小于 44×44 像素，手指好点，但视觉上不占高度。</td></tr>
+    <tr><td>项目名太长时</td><td>左侧文字省略号截断，小切换永远完整显示在最右边。</td></tr>
+    <tr><td>不变的部分</td><td>标题栏右上角的 🔌 入口、左右滑动切换页面、没有插件的会话、电脑网页端，全部不变。</td></tr>
+    <tr><td>改动范围</td><td>只改手机 App 会话详情页的这一处布局，不改插件本身和其他页面。</td></tr>
+  </table>
+</div>
+</body>
+</html>

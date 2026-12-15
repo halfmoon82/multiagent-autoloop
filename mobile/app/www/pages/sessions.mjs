@@ -596,7 +596,8 @@ export function mount(ctx) {
     node('div', { className: 'sessions-detail-title-block' }, [detailTitle, detailMeta]),
     artifactsBtn, pluginEntry,
   ]);
-  const detailContext = node('div', { className: 'sessions-context-bar' });
+  const detailContextText = node('span', { className: 'sessions-context-text' });
+  const detailContext = node('div', { className: 'sessions-context-bar' }, [detailContextText]);
   const infoToggle = node('button', { type: 'button', className: 'sessions-info-toggle', text: '会话详情', attrs: { 'aria-expanded': 'false' } });
   const queueToggle = node('button', { type: 'button', className: 'sessions-queue-toggle', attrs: { 'aria-expanded': 'false' } });
   const sessionTools = node('div', { className: 'sessions-tools' }, [infoToggle, queueToggle]);
@@ -668,14 +669,23 @@ export function mount(ctx) {
     chat: node('button', { text: '对话', attrs: { type: 'button', 'aria-pressed': 'true' } }),
     plugin: node('button', { text: '插件', attrs: { type: 'button', 'aria-pressed': 'false' } }),
   };
-  const pluginPager = node('div', { className: 'sessions-plugin-pages', attrs: { role: 'group', 'aria-label': '会话页面', hidden: '' } }, Object.values(pluginTabs));
+  const pluginPager = node('div', { className: 'sessions-plugin-toggle', attrs: { role: 'group', 'aria-label': '会话页面', hidden: '' } }, Object.values(pluginTabs));
+  detailContext.append(pluginPager);
   const chatPage = node('div', { className: 'sessions-chat-page' }, [
     detailTop, messageWindow, backBottom, queuePreview, attachmentInput, composerNote, composerRow,
   ]);
   const pluginPanel = node('section', { className: 'sessions-plugin-panel', attrs: { 'aria-label': '插件面板', hidden: '' } });
-  const pluginTrack = node('div', { className: 'sessions-plugin-track' }, [chatPage, pluginPanel]);
+  const pluginContextText = node('span', { className: 'sessions-context-text', text: '插件' });
+  const pluginContext = node('div', { className: 'sessions-context-bar sessions-plugin-context' }, [pluginContextText]);
+  const pluginPage = node('div', { className: 'sessions-plugin-page' }, [pluginContext, pluginPanel]);
+  // 面板模块会替换加载/错误/iframe 内容，页头留在外面；名称取实际 iframe 的标题。
+  new MutationObserver(() => {
+    const name = pluginPanel.querySelector('iframe')?.title;
+    pluginContextText.textContent = name ? `插件 · ${name}` : '插件';
+  }).observe(pluginPanel, { childList: true });
+  const pluginTrack = node('div', { className: 'sessions-plugin-track' }, [chatPage, pluginPage]);
   const detailView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'detail', hidden: '' } }, [
-    detailHero, pluginPager, pluginTrack,
+    detailHero, pluginTrack,
   ]);
 
   const archiveBody = node('div', { className: 'sessions-archive-body' });
@@ -865,6 +875,8 @@ export function mount(ctx) {
       node, view: detailView, chat: chatPage, pager: pluginPager, tabs: pluginTabs, panel: pluginPanel,
       entry: pluginEntry, getClient: () => ctx.client, isActive: () => !host.hidden && state.view === 'detail',
       onPage: page => {
+        (page === 'plugin' ? pluginContext : detailContext).append(pluginPager);
+        pluginPage.inert = page !== 'plugin';
         detailBack.setAttribute('aria-label', page === 'plugin' ? '返回对话' : '返回会话列表');
         fitDetail();
         if (page === 'chat') regrow();
@@ -1441,7 +1453,7 @@ export function mount(ctx) {
 
   function renderDetailMeta(session) {
     detailMeta.textContent = [session?.kindLabel, session?.platformLabel || session?.agent, session?.model, session?.statusLabel].filter(Boolean).join(' · ');
-    detailContext.textContent = `项目 ${session?.projectLabel || '未识别'} · 会话上下文`;
+    detailContextText.textContent = `项目 ${session?.projectLabel || '未识别'} · 会话上下文`;
     renderRunStatus(session);
     const queue = Array.isArray(session?.queue) ? session.queue : [];
     queueToggle.textContent = `排队消息 ${queue.length}`;
