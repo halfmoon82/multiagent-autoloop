@@ -13,7 +13,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import {
-  buildReviewReport, buildReviewRequest, canonicalizeRepo, extractFindingsSummary, parsePrCreate, parseReviewVerdict,
+  MAX_REVIEW_ROUNDS, buildReviewReport, buildReviewRequest, canonicalizeRepo, extractFindingsSummary, parsePrCreate, parseReviewVerdict,
   prNumberFromEventId, prNumberFromSubject, prNumberFromText, repoAliasesFor, repoFromRemote, resolvePrRoute, reviewRoundsExhausted, sameRepo,
 } from './pr-review-chain.mjs';
 import { parseHubReviewHolder } from './review-claim.mjs';
@@ -188,7 +188,7 @@ function extractPrFromEvent(event) {
       const n = prNumberFromEventId(candidate);
       if (n) return { number: n, source: 'event-detail-id' };
     }
-    for (const candidate of [detail.about, detail.text, detail.summary, detail.title, detail.card?.about, detail.card?.title]) {
+    for (const candidate of [detail.about, detail.text, detail.summary, detail.title, detail.key, detail.card?.about, detail.card?.title]) {
       const n = prNumberFromText(candidate);
       if (n) return { number: n, source: 'event-detail-text' };
     }
@@ -322,10 +322,120 @@ export function resolveRunPr(run, { root = null, runs = [], cards = [], readRunC
   const eventDesc = events.map(e => `${e?.type || '?'}:${e?.subject || '无subject'}`).join('、') || '无事件';
   return { number: null, source: null, reason: `run 事件（${eventDesc}）、关联卡片与资料中均未解析到 PR 号` };
 }
-// 审阅轮次僵死自愈（#790，2026-12-09 PR #784 实证：claimed 50 分钟无输出、head 未变，巡检原逻辑不重派）。
-// 阈值可用环境变量覆盖；连续重试后仍僵死则停止自动重试并唤醒作者会话。
-const STUCK_REVIEW_MS = Number(process.env.PR_REVIEW_STUCK_MS) > 0 ? Number(process.env.PR_REVIEW_STUCK_MS) : 20 * 60_000;
+// 审阅轮次僵死自愈（#790 / #823）：默认阈值 45 分钟以覆盖全量单测 + 浏览器回归套件耗时，
+// 且须同时满足无心跳/无输出增长（默认静默窗 15 分钟，与 dag-stall WORKER_ACTIVITY_WINDOW_MS 一致）或进程已不存在才取消。
+// 阈值均支持环境变量覆盖（PR_REVIEW_STUCK_MS / PR_REVIEW_SILENCE_MS）；连续重试达上限后停止自动重试并唤醒作者会话。
+export const DEFAULT_STUCK_REVIEW_MS = 45 * 60_000;
+export const DEFAULT_REVIEW_SILENCE_MS = 15 * 60_000;
 const MAX_STUCK_REVIEW_RETRIES = 2;
+
+function resolveStuckReviewMs(override = null) {
+  const fromOpt = Number(override);
+  if (Number.isFinite(fromOpt) && fromOpt > 0) return fromOpt;
+  const fromEnv = Number(process.env.PR_REVIEW_STUCK_MS);
+  return Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : DEFAULT_STUCK_REVIEW_MS;
+}
+
+function resolveReviewSilenceMs(override = null, stuckMs = DEFAULT_STUCK_REVIEW_MS) {
+  const fromOpt = Number(override);
+  if (Number.isFinite(fromOpt) && fromOpt > 0) return fromOpt;
+  const fromEnv = Number(process.env.PR_REVIEW_SILENCE_MS);
+  if (Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
+  return Math.min(DEFAULT_REVIEW_SILENCE_MS, stuckMs);
+}
+
+function defaultIsProcessAlive(pid) {
+  const n = positiveInt(pid);
+  if (!n) return null;
+  try { process.kill(n, 0); return true; }
+  catch (error) { return error?.code === 'EPERM'; }
+}
+
+function realHeadSha(value) {
+  const s = typeof value === 'string' ? value.trim() : '';
+  if (!s || /^(?:rework-|merge-retry-)/i.test(s)) return null;
+  return s;
+}
+
+function extractHeadShaFromRun(run) {
+  for (const ev of Array.isArray(run?.events) ? run.events : []) {
+    const detail = parseJsonSafe(ev?.detail);
+    const sha = realHeadSha(detail?.headSha ?? detail?.head_sha);
+    if (sha) return sha;
+  }
+  return null;
+}
+
+function probeReviewRunWorkerDir(root, run) {
+  const runId = run?.id;
+  if (!root || runId == null) return { dirFound: false, outputBytes: 0, lastOutputAt: null, pid: null };
+  const runsDir = path.join(root, 'worker', 'runs');
+  const prefix = `${runId}-`;
+  let attempts = [];
+  try {
+    attempts = readdirSync(runsDir)
+      .filter(name => name.startsWith(prefix))
+      .map(name => {
+        const suffix = name.slice(prefix.length);
+        return /^[1-9][0-9]*$/.test(suffix) ? { attempt: Number(suffix), dir: path.join(runsDir, name) } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.attempt - a.attempt);
+  } catch { return { dirFound: false, outputBytes: 0, lastOutputAt: null, pid: null }; }
+  if (!attempts.length) return { dirFound: false, outputBytes: 0, lastOutputAt: null, pid: null };
+  const targetAttempt = positiveInt(run?.attempt ?? run?.attempts);
+  const picked = (targetAttempt && attempts.find(a => a.attempt === targetAttempt)) || attempts[0];
+  let files = [];
+  try { files = readdirSync(picked.dir); } catch { return { dirFound: true, outputBytes: 0, lastOutputAt: null, pid: null }; }
+  let outputBytes = 0;
+  let lastOutputAt = null;
+  let pid = null;
+  for (const name of files) {
+    if (name === 'context.json' || /^command-\d+\.sh$/.test(name)) continue;
+    const full = path.join(picked.dir, name);
+    if (name === 'pid' || name === 'worker.pid') {
+      try { pid = positiveInt(readFileSync(full, 'utf8').trim()) || pid; } catch { /* ignore */ }
+      continue;
+    }
+    try {
+      const st = statSync(full);
+      if (!st.isFile()) continue;
+      outputBytes += st.size;
+      if (st.mtimeMs > (lastOutputAt || 0)) lastOutputAt = st.mtimeMs;
+    } catch { /* ignore */ }
+  }
+  return { dirFound: true, outputBytes, lastOutputAt, pid };
+}
+
+function assessReviewRunLiveness(run, { root, at, startedAt, prevProbe = null, stuckMs, silenceMs, isProcessAlive = defaultIsProcessAlive } = {}) {
+  const dirProbe = probeReviewRunWorkerDir(root, run);
+  const pid = positiveInt(run?.pid ?? run?.workerPid ?? run?.worker_pid ?? dirProbe.pid);
+  const processDead = Boolean(pid && isProcessAlive(pid) === false);
+
+  const hubOutput = Number(run?.outputBytes ?? run?.output_bytes ?? run?.stdoutBytes ?? run?.stdout_bytes);
+  const outputBytes = Math.max(dirProbe.outputBytes, Number.isFinite(hubOutput) && hubOutput > 0 ? hubOutput : 0);
+  const mtimeUsable = Boolean(dirProbe.lastOutputAt && dirProbe.lastOutputAt <= at + 60_000);
+  const prevBytes = Number(prevProbe?.outputBytes) || 0;
+  const outputGrew = prevProbe ? outputBytes > prevBytes : (outputBytes > 0 && !mtimeUsable);
+
+  let lastActivityAt = Number(prevProbe?.lastActivityAt) || 0;
+  if (mtimeUsable && dirProbe.lastOutputAt > lastActivityAt) lastActivityAt = dirProbe.lastOutputAt;
+  for (const field of [run?.heartbeatAt, run?.heartbeat_at, run?.lastOutputAt, run?.last_output_at, run?.lastActivityAt, run?.last_activity_at]) {
+    const ts = Date.parse(field || '');
+    if (Number.isFinite(ts) && ts > lastActivityAt) lastActivityAt = ts;
+  }
+  for (const field of [run?.updatedAt, run?.updated_at]) {
+    const ts = Date.parse(field || '');
+    if (Number.isFinite(ts) && ts > startedAt && ts > lastActivityAt) lastActivityAt = ts;
+  }
+  if (outputGrew && at > lastActivityAt) lastActivityAt = at;
+
+  const nextProbe = { outputBytes, lastActivityAt: lastActivityAt || null, seenAt: at };
+  const elapsed = at - startedAt;
+  const silentMs = at - (lastActivityAt || startedAt);
+  const stuck = elapsed >= stuckMs && (processDead || (!outputGrew && silentMs >= silenceMs));
+  return { stuck, processDead, outputGrew, lastActivityAt: lastActivityAt || null, silentMs, probe: nextProbe };
+}
 
 const execFileAsync = promisify(execFile);
 const readJson = (file, fallback) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; } };
@@ -511,7 +621,7 @@ export function isSessionUnavailableError(error) {
   if (!error) return false;
   if (Number(error.status) === 404 || error.code === 'SESSION_NOT_FOUND') return true;
   const msg = String(error?.message || error || '');
-  return /调度会话不存在|会话不存在|会话已关闭|会话处于异常状态|session.*(?:not found|closed|unavailable)|返回\s*404/i.test(msg);
+  return /调度会话不存在|会话不存在|会话已关闭|会话已结束|会话处于异常状态|不可续接|session.*(?:not found|closed|unavailable)|返回\s*404/i.test(msg);
 }
 
 function readDiskConsoleSessions(root) {
@@ -835,11 +945,18 @@ export function dedupeTrackedPrs(prs, { root = null, sessions = null, cache = nu
       round: Math.max(Number(qItem.round) || 1, Number(bareItem.round) || 1),
       done: Boolean(qItem.done || bareItem.done),
       stuck: Boolean(qItem.stuck || bareItem.stuck),
-      reviewHead: qItem.reviewHead || bareItem.reviewHead || null,
+      reviewHead: realHeadSha(qItem.reviewHead) || realHeadSha(bareItem.reviewHead) || null,
+      lastReviewedHead: realHeadSha(qItem.lastReviewedHead) || realHeadSha(bareItem.lastReviewedHead) || undefined,
+      reviewHeadPending: (qItem.reviewHeadPending || bareItem.reviewHeadPending) && !(realHeadSha(qItem.reviewHead) || realHeadSha(bareItem.reviewHead)) ? true : undefined,
+      overLimitReviewHead: qItem.overLimitReviewHead || bareItem.overLimitReviewHead || undefined,
+      overLimitReviewActive: Boolean(qItem.overLimitReviewActive || bareItem.overLimitReviewActive) || undefined,
+      overLimitStopped: Boolean(qItem.overLimitStopped || bareItem.overLimitStopped) || undefined,
       priorReview: qItem.priorReview || bareItem.priorReview || undefined,
       session: resolvedSession,
     };
-    if (prs[qKey].priorReview === undefined) delete prs[qKey].priorReview;
+    for (const optKey of ['lastReviewedHead', 'reviewHeadPending', 'overLimitReviewHead', 'overLimitReviewActive', 'overLimitStopped', 'priorReview']) {
+      if (prs[qKey][optKey] === undefined) delete prs[qKey][optKey];
+    }
     delete prs[bareKey];
   }
   return prs;
@@ -850,7 +967,7 @@ export function dedupeTrackedPrs(prs, { root = null, sessions = null, cache = nu
  * 不写的话，审阅出 CHANGES 时巡检回传循环认不出这条 run（「不是本巡检登记的 PR，不插手」），
  * 返工永远不会被串上——2026-12-07 PR #701 实证：round 1 CHANGES 后卡死一夜。
  */
-export function recordRegisteredPr(root, { repo, pr, branch, session = null, project = null, round = 1, at = Date.now() } = {}) {
+export function recordRegisteredPr(root, { repo, pr, branch, session = null, project = null, round = 1, headSha = null, at = Date.now() } = {}) {
   if (!root || !branch || !Number.isSafeInteger(Number(pr))) return false;
   const stateFile = path.join(root, SWEEP_STATE_FILE);
   const state = readJson(stateFile, { prs: {}, reported: {} });
@@ -872,7 +989,11 @@ export function recordRegisteredPr(root, { repo, pr, branch, session = null, pro
     return true; // 幂等：同分支（含新旧等价仓库名）同 PR 重复登记不改动
   }
   const key = existingKey || `${rawRepo}#${branch}`;
-  state.prs[key] = { number: Number(pr), repo: rawRepo || null, session, project, branch, round, at };
+  const validHead = realHeadSha(headSha);
+  state.prs[key] = {
+    number: Number(pr), repo: rawRepo || null, session, project, branch, round, at,
+    ...(validHead ? { reviewHead: validHead, lastReviewedHead: validHead } : {}),
+  };
   dedupeTrackedPrs(state.prs, { root });
   writeJsonAtomic(stateFile, state);
   return true;
@@ -935,8 +1056,9 @@ export async function gitMainCheckout(project) {
  */
 export function createPrReviewSweeper({
   root, readAudit, lookupPr, resolveBranch = async () => null, readRules, repoOf = gitRepoOf, rootOf = gitMainCheckout, postEvent, readRuns, readCards = async () => [], listSessions = null, readDagRuns = null, wake, now = () => Date.now(), log = console.log,
-  // 僵死审阅轮次自愈（#790）与终态真实持有者即时释放（#938）：取消卡住的 run、查询并按真实 holder 释放占位。
+  // 僵死审阅轮次自愈（#790 / #823）与终态真实持有者即时释放（#938）：取消卡住的 run、查询并按真实 holder 释放占位。
   cancelRun = null, releaseClaim = null, inspectClaim = null, findRun = null,
+  stuckReviewMs = null, reviewSilenceMs = null, isProcessAlive = defaultIsProcessAlive,
 } = {}) {
   if (!root) throw new Error('PR 审阅巡检需要运行目录');
   const stateFile = path.join(root, SWEEP_STATE_FILE);
@@ -944,8 +1066,10 @@ export function createPrReviewSweeper({
   async function sweep() {
     const result = { requested: [], reported: [], reworked: [], healed: [], releasedClaims: [], errors: [] };
     const cancelledRunIds = new Set();
+    const effectiveStuckMs = resolveStuckReviewMs(stuckReviewMs);
+    const effectiveSilenceMs = resolveReviewSilenceMs(reviewSilenceMs, effectiveStuckMs);
     const state = readJson(stateFile, { prs: {}, reported: {} });
-    state.prs ||= {}; state.reported ||= {}; state.resolved ||= {}; state.unrouted ||= {};
+    state.prs ||= {}; state.reported ||= {}; state.resolved ||= {}; state.unrouted ||= {}; state.runProbes ||= {};
     const at = now();
     try {
       const rules = (await readRules()) || [];
@@ -985,7 +1109,7 @@ export function createPrReviewSweeper({
         return route;
       };
 
-      const deliverWake = async (item, message) => {
+      const deliverWake = async (item, message, { runId = null } = {}) => {
         const primary = String(item?.session || '').trim() || null;
         const sessions = await getLiveSessions();
         const primaryKnownGone = Boolean(
@@ -996,12 +1120,31 @@ export function createPrReviewSweeper({
           const fallback = await resolveFallbackSchedulingSession({
             root, item, sessions, dagRuns: await getDagRuns(), rootOf, excludeSessionId: primary,
           });
-          if (!fallback?.sessionId) {
-            throw new Error(reasonLabel || '作者会话不可用且该项目无活跃调度会话可回落');
+          if (fallback?.sessionId) {
+            await wake(fallback.sessionId, message);
+            log(`[pr-review-chain] 作者会话 ${primary ? primary.slice(0, 8) : '缺失'} 不可用，已回落至 ${fallback.sessionId.slice(0, 8)}（${fallback.source}）回传 ${item.repo || ''} PR #${item.number}`);
+            return { sessionId: fallback.sessionId, fallbackFrom: primary, fallbackSource: fallback.source };
           }
-          await wake(fallback.sessionId, message);
-          log(`[pr-review-chain] 作者会话 ${primary ? primary.slice(0, 8) : '缺失'} 不可用，已回落至 ${fallback.sessionId.slice(0, 8)}（${fallback.source}）回传 ${item.repo || ''} PR #${item.number}`);
-          return { sessionId: fallback.sessionId, fallbackFrom: primary, fallbackSource: fallback.source };
+          if (item?.project && path.isAbsolute(item.project) && typeof postEvent === 'function') {
+            const canonicalItemRepo = canonicalizeRepo(item.repo) || item.repo || 'unknown';
+            const wakeEventId = `console:pr-review-wake:${String(canonicalItemRepo).replace(/[^A-Za-z0-9._-]/g, '_')}:${item.number}:${runId ?? at}`;
+            await postEvent({
+              id: wakeEventId,
+              type: 'scheduling.message',
+              subject: `pr-review-wake-${item.number}`,
+              summary: `PR #${item.number} 审阅结论唤醒（无活跃调度会话，走 run 级回落）`,
+              detail: JSON.stringify({
+                project: item.project,
+                pr: item.number,
+                repo: item.repo || null,
+                fallbackReason: reasonLabel,
+                text: `${message}\n（注：${reasonLabel}，已走 run 级唤醒）`,
+              }),
+            });
+            log(`[pr-review-chain] ${reasonLabel}，已走 run 级 scheduling.message 唤醒（${item.repo || ''} PR #${item.number}）`);
+            return { sessionId: null, fallbackFrom: primary, fallbackSource: 'run-level-scheduling-event', fallbackReason: reasonLabel };
+          }
+          throw new Error(reasonLabel || '作者会话不可用且该项目无活跃调度会话可回落');
         };
 
         if (!primary || primaryKnownGone) {
@@ -1054,7 +1197,12 @@ export function createPrReviewSweeper({
         try {
           await postEvent(buildReviewRequest({ repo, pr: pr.number, branch: created.head, headSha: pr.headSha, session: effectiveSession, project: created.project, round: 1, type: route.reviewType, subject: route.subject(pr.number) }));
         } catch (error) { result.errors.push(`${repo} PR #${pr.number}：投审阅请求失败：${error.message}`); continue; }
-        state.prs[key] = { number: pr.number, repo, session: effectiveSession, project: created.project, branch: created.head, round: 1, at, reviewHead: pr.headSha || null };
+        const initialHead = realHeadSha(pr.headSha);
+        state.prs[key] = {
+          number: pr.number, repo, session: effectiveSession, project: created.project, branch: created.head, round: 1, at,
+          reviewHead: initialHead,
+          ...(initialHead ? { lastReviewedHead: initialHead } : { reviewHeadPending: true }),
+        };
         result.requested.push(pr.number);
         log(`[pr-review-chain] 已登记审阅：${repo} PR #${pr.number}（会话 ${String(effectiveSession).slice(0, 8)}${author.resolvedFromWorker ? '，已由调度轮解析' : ''}，规则 ${route.reviewRule}）`);
       }
@@ -1109,51 +1257,127 @@ export function createPrReviewSweeper({
         const subject = route.subject(number);
         try {
           // 项目自带闭环（审阅规则自己发返工）时只转告结论；轮次按审阅结论计数
+          let overrideReportVerdict = null;
           if (review && ['changes', 'clean', 'needs-owner'].includes(verdict.kind)) {
-            item.priorReview = buildPriorReviewClue(root, run, { round, headSha: item.reviewHead || null, verdict: verdict.kind });
+            const reviewedHead = extractHeadShaFromRun(run) || realHeadSha(item.reviewHead) || realHeadSha(item.lastReviewedHead) || null;
+            if (reviewedHead) {
+              item.lastReviewedHead = reviewedHead;
+              if (!realHeadSha(item.reviewHead)) { item.reviewHead = reviewedHead; delete item.reviewHeadPending; }
+            }
+            item.priorReview = buildPriorReviewClue(root, run, { round, headSha: reviewedHead, verdict: verdict.kind });
           }
-          if (!route.selfLoop && review && verdict.kind === 'changes' && route.reworkType && !reviewRoundsExhausted(round)) {
+          if (review && verdict.kind === 'changes' && (item.overLimitReviewActive || round > MAX_REVIEW_ROUNDS)) {
+            item.overLimitReviewActive = false;
+            item.overLimitStopped = true;
+            item.stuck = true;
+            overrideReportVerdict = { ...verdict, kind: 'over-limit-changes' };
+          } else if (!route.selfLoop && review && verdict.kind === 'changes' && route.reworkType && !reviewRoundsExhausted(round)) {
             const canonicalItemRepo = canonicalizeRepo(item.repo) || item.repo;
             await postEvent({ id: `console:pr-rework:${String(canonicalItemRepo).replace(/[^A-Za-z0-9._-]/g, '_')}:${number}:${run.id}`, type: route.reworkType, subject, summary: `PR #${number} 返工（第 ${round} 轮审阅有 P0–P2）`,
               detail: JSON.stringify({ pr: number, branch: item.branch, repo: item.repo, round, reviewRun: run.id, ...(findingsSummary ? { findingsSummary } : {}) }) });
             result.reworked.push(number);
           } else if (!route.selfLoop && !review && verdict.kind === 'rework-done') {
+            let prInfo = null;
+            try { prInfo = await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }); }
+            catch (error) {
+              item.reviewHeadPending = true;
+              result.errors.push(`${item.repo} PR #${number}：返工后查 PR head 失败：${error.message}`);
+              continue;
+            }
+            if (!prInfo?.number) {
+              item.done = true;
+              delete item.reviewHeadPending;
+              state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: verdict.kind, closed: true };
+              continue;
+            }
+            const realHead = realHeadSha(prInfo.headSha);
+            if (!realHead) {
+              item.reviewHeadPending = true;
+              result.errors.push(`${item.repo} PR #${number}：返工后未查到 PR 真实 head，保留待补标记下轮重试`);
+              continue;
+            }
+            delete item.reviewHeadPending;
+            const baselineHead = realHeadSha(item.reviewHead) || realHeadSha(item.lastReviewedHead);
+            const headAdvanced = Boolean(baselineHead && realHead !== baselineHead);
+            if (verdict.count === 0 && !headAdvanced) {
+              // 空查 REWORK-DONE: 0 且 head 未前进：不派复审，同一 head 仅通知一次项目调度会话
+              if (item.emptyReworkNotifiedHead !== realHead) {
+                const emptyText = buildReviewReport({ verdict: { ...verdict, kind: 'rework-empty' }, pr: number, round, findingsSummary });
+                const formattedEmpty = item.repo ? emptyText.replace(`PR #${number}`, `${item.repo} PR #${number}`) : emptyText;
+                const wokenEmpty = await deliverWake(item, formattedEmpty, { runId: run.id });
+                item.emptyReworkNotifiedHead = realHead;
+                result.reported.push(number);
+                state.reported[reportKey] = {
+                  at, pr: number, repo: item.repo, verdict: 'rework-empty',
+                  session: wokenEmpty.sessionId,
+                  ...(wokenEmpty.fallbackSource ? { fallbackFrom: wokenEmpty.fallbackFrom, fallbackSource: wokenEmpty.fallbackSource, ...(wokenEmpty.fallbackReason ? { fallbackReason: wokenEmpty.fallbackReason } : {}) } : {}),
+                };
+              } else {
+                state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: 'rework-empty', skippedDuplicate: true };
+              }
+              continue;
+            }
+            if (item.overLimitStopped) {
+              log(`[pr-review-chain] ${item.repo || ''} PR #${number} 超限复审后已停止自动循环，跳过返工 run ${run.id}`);
+              state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: verdict.kind, skippedOverLimitStopped: true };
+              continue;
+            }
+            const isOverLimit = reviewRoundsExhausted(round);
+            if (isOverLimit && item.overLimitReviewHead === realHead) {
+              state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: verdict.kind, skippedDuplicateOverLimit: true };
+              continue;
+            }
             const nextRound = round + 1;
             let priorReview = item.priorReview || null;
             if (!priorReview || Number(priorReview.round) !== round) {
               const prevReviewRun = [...runs]
                 .filter(r => matchesPrRule(r?.rule, route.reviewRule) && r?.state === 'done' && runPrNumber(r) === number && parseReviewVerdict(r.summary).kind === 'changes')
                 .sort((a, b) => (runFinishedAt(b) || Number(b.id) || 0) - (runFinishedAt(a) || Number(a.id) || 0))[0];
-              if (prevReviewRun) priorReview = buildPriorReviewClue(root, prevReviewRun, { round, headSha: item.reviewHead || null, verdict: 'changes' });
+              if (prevReviewRun) priorReview = buildPriorReviewClue(root, prevReviewRun, { round, headSha: baselineHead, verdict: 'changes' });
               if (priorReview) item.priorReview = priorReview;
             }
-            await postEvent(buildReviewRequest({
-              repo: item.repo, pr: number, branch: item.branch, headSha: `rework-${run.id}`, session: item.session, project: item.project, round: nextRound,
+            const reviewEvent = buildReviewRequest({
+              repo: item.repo, pr: number, branch: item.branch, headSha: realHead, session: item.session, project: item.project, round: nextRound,
               type: route.reviewType, subject, ...(nextRound >= 2 && priorReview ? { priorReview } : {}),
-            }));
+              ...(isOverLimit ? { overLimit: true } : {}),
+            });
+            if (!isOverLimit && baselineHead && realHead === baselineHead) {
+              reviewEvent.id = `${reviewEvent.id}:r${nextRound}`;
+            } else if (isOverLimit && baselineHead && realHead === baselineHead) {
+              reviewEvent.id = `${reviewEvent.id}:over-limit`;
+            }
+            await postEvent(reviewEvent);
             item.round = nextRound; // 投成功后才推进轮次，失败重试不会多算
-            // 返工后真实 head 已变：钉新基线，之后的 head 前进才能被自愈识别（查不到就置空，下轮自愈先补基线）
-            try { item.reviewHead = (await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }))?.headSha || null; }
-            catch { item.reviewHead = null; }
+            item.reviewHead = realHead;
+            delete item.emptyReworkNotifiedHead;
+            if (isOverLimit) {
+              item.overLimitReviewHead = realHead;
+              item.overLimitReviewActive = true;
+            }
             result.reworked.push(number);
           }
-          const reportVerdict = review && reviewRoundsExhausted(round) && verdict.kind === 'changes'
-            ? { ...verdict, kind: 'blocked' }
-            : verdict;
+          const reportVerdict = overrideReportVerdict
+            || (review && reviewRoundsExhausted(round) && verdict.kind === 'changes'
+              ? { ...verdict, kind: 'blocked' }
+              : verdict);
           const text = review
             ? buildReviewReport({ verdict: reportVerdict, pr: number, round, findingsSummary })
             : (['blocked', 'needs-owner'].includes(verdict.kind) ? buildReviewReport({ verdict, pr: number, round, findingsSummary }) : null);
           let wokenMeta = null;
           if (text) {
             const formatted = item.repo ? text.replace(`PR #${number}`, `${item.repo} PR #${number}`) : text;
-            wokenMeta = await deliverWake(item, formatted);
+            wokenMeta = await deliverWake(item, formatted, { runId: run.id });
             result.reported.push(number);
           }
           if (route.selfLoop && review) item.round = round + 1;
+          if (review && ['merged', 'clean'].includes(verdict.kind)) item.overLimitReviewActive = false;
           if (review && verdict.kind === 'merged') item.done = true; // 已合并：停止跟踪与自愈
           state.reported[reportKey] = {
-            at, pr: number, repo: item.repo, verdict: verdict.kind,
-            ...(wokenMeta ? { session: wokenMeta.sessionId, ...(wokenMeta.fallbackSource ? { fallbackFrom: wokenMeta.fallbackFrom, fallbackSource: wokenMeta.fallbackSource } : {}) } : {}),
+            at, pr: number, repo: item.repo, verdict: overrideReportVerdict ? overrideReportVerdict.kind : verdict.kind,
+            ...(wokenMeta ? {
+              session: wokenMeta.sessionId,
+              ...(wokenMeta.fallbackSource ? { fallbackFrom: wokenMeta.fallbackFrom, fallbackSource: wokenMeta.fallbackSource, ...(wokenMeta.fallbackReason ? { fallbackReason: wokenMeta.fallbackReason } : {}) } : {}),
+            } : {}),
           };
         } catch (error) { result.errors.push(`${item.repo} PR #${number}：回传失败：${error.message}`); }
       }
@@ -1232,6 +1456,7 @@ export function createPrReviewSweeper({
       //    a) 审阅期间作者又推了提交——旧 head 的结论被「审后有新提交」拒合，新 head 无人审；
       //    b) 审阅通过但当时 CI 未跑完——审阅员收工，之后无人合并。
       //    合并/关闭的 PR 标 done 停止跟踪；真实 holder 已进入终态的残留占位不受自愈宽限期限制、立即释放。
+      const activeProbeIds = new Set();
       for (const item of Object.values(state.prs)) {
         if (!item?.number || item.done) continue;
         const route = await routeForItem(item);
@@ -1240,10 +1465,23 @@ export function createPrReviewSweeper({
           ? runs.filter(run => (matchesPrRule(run.rule, route.reviewRule) || matchesPrRule(run.rule, route.reworkRule))
             && !TERMINAL_RUN_STATES.has(String(run.state ?? '').toLowerCase()) && runPrNumber(run) === item.number)
           : [];
-        // 僵死审阅自愈（#790）：审阅 run 接了单超阈值仍无终态 → 取消、按真实 holder 释放占位、按同 head 重投（事件 ID 加后缀绕开去重）。
-        const stuck = (!item.stuck && route && !withinHealGrace)
-          ? inflight.find(run => matchesPrRule(run.rule, route.reviewRule) && Date.parse(run.createdAt || run.created_at || '') && at - Date.parse(run.createdAt || run.created_at) >= STUCK_REVIEW_MS)
-          : null;
+        // 僵死审阅自愈（#790 / #823）：接单超阈值且同时满足无心跳/无输出增长或进程已不存在才取消、释放占位并按同 head 重投。
+        let stuck = null;
+        if (!item.stuck && route && !withinHealGrace) {
+          for (const run of inflight) {
+            if (!matchesPrRule(run.rule, route.reviewRule)) continue;
+            const startedAt = Date.parse(run.createdAt || run.created_at || run.claimedAt || run.claimed_at || '');
+            if (!Number.isFinite(startedAt)) continue;
+            const probeKey = String(run.id);
+            activeProbeIds.add(probeKey);
+            const assessment = assessReviewRunLiveness(run, {
+              root, at, startedAt, prevProbe: state.runProbes[probeKey] || null,
+              stuckMs: effectiveStuckMs, silenceMs: effectiveSilenceMs, isProcessAlive,
+            });
+            state.runProbes[probeKey] = assessment.probe;
+            if (assessment.stuck) { stuck = run; break; }
+          }
+        }
         if (stuck) {
           const retries = Number(item.stuckRetry?.count) || 0;
           if (!cancelRun || !releaseClaim) {
@@ -1254,7 +1492,7 @@ export function createPrReviewSweeper({
           if (retries >= MAX_STUCK_REVIEW_RETRIES) {
             item.stuck = true;
             await reconcileTerminalClaims(item);
-            try { await deliverWake(item, `【PR 审阅链】${item.repo ? `${item.repo} ` : ''}PR #${item.number} 的审阅会话连续 ${retries} 次僵死（接单 ${Math.round((at - Date.parse(stuck.createdAt || stuck.created_at)) / 60000)} 分钟无结论），已停止自动重试，请人工查看。`); }
+            try { await deliverWake(item, `【PR 审阅链】${item.repo ? `${item.repo} ` : ''}PR #${item.number} 的审阅会话连续 ${retries} 次僵死（接单 ${Math.round((at - Date.parse(stuck.createdAt || stuck.created_at)) / 60000)} 分钟无结论），已停止自动重试，请人工查看。`, { runId: stuck.id }); }
             catch (error) { result.errors.push(`${item.repo} PR #${item.number}：僵死升级唤醒失败：${error.message}`); }
             log(`[pr-review-chain] 审阅连续 ${retries} 次僵死：${item.repo} PR #${item.number} 停止自动重试，已升级作者会话`);
             continue;
@@ -1268,11 +1506,12 @@ export function createPrReviewSweeper({
             catch (error) { result.errors.push(`${item.repo} PR #${item.number}：释放僵死占位失败（继续重投，审阅会先试占位）：${error.message}`); }
           }
           let prHead = null;
-          try { prHead = (await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }))?.headSha || null; } catch { prHead = null; }
+          try { prHead = realHeadSha((await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }))?.headSha); } catch { prHead = null; }
           const roundNum = Number(item.round) || 1;
           const event = buildReviewRequest({
-            repo: item.repo, pr: item.number, branch: item.branch, headSha: prHead || undefined, session: item.session, project: item.project,
+            repo: item.repo, pr: item.number, branch: item.branch, headSha: prHead || realHeadSha(item.reviewHead) || undefined, session: item.session, project: item.project,
             round: roundNum, type: route.reviewType, subject: route.subject(item.number),
+            ...(item.overLimitReviewActive ? { overLimit: true } : {}),
             ...(roundNum >= 2 && item.priorReview ? { priorReview: item.priorReview } : {}),
           });
           event.id = `${event.id}:stuck-retry-${retries + 1}`;
@@ -1290,12 +1529,41 @@ export function createPrReviewSweeper({
         if (busy) continue;
         let pr = null;
         try { pr = await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }); }
-        catch (error) { result.errors.push(`${item.repo} PR #${item.number}：自愈查 PR 失败：${error.message}`); continue; }
-        if (!pr?.number) { item.done = true; continue; } // gh 只查 open：查不到 = 已合并或关闭
-        const head = pr.headSha || null;
-        if (head && item.reviewHead && head !== item.reviewHead) {
+        catch (error) {
+          item.reviewHeadPending = true;
+          result.errors.push(`${item.repo} PR #${item.number}：自愈查 PR 失败：${error.message}`);
+          continue;
+        }
+        if (!pr?.number) { item.done = true; delete item.reviewHeadPending; continue; } // gh 只查 open：查不到 = 已合并或关闭
+        const head = realHeadSha(pr.headSha);
+        if (!head) {
+          item.reviewHeadPending = true;
+          result.errors.push(`${item.repo} PR #${item.number}：自愈未查到 PR 真实 head，保留待补标记下轮重试`);
+          continue;
+        }
+        delete item.reviewHeadPending;
+        const baselineHead = realHeadSha(item.reviewHead) || realHeadSha(item.lastReviewedHead);
+        if (baselineHead && head !== baselineHead) {
           // 死锁 a：head 前进。事件 ID 按 head 幂等，同一 head 不会重复派。
           const roundNum = Number(item.round) || 1;
+          const isOverLimit = reviewRoundsExhausted(roundNum);
+          if (isOverLimit) {
+            if (item.overLimitStopped || item.overLimitReviewHead === head) continue;
+            const nextRound = roundNum + 1;
+            try {
+              await postEvent(buildReviewRequest({
+                repo: item.repo, pr: item.number, branch: item.branch, headSha: head, session: item.session, project: item.project,
+                round: nextRound, type: route.reviewType, subject: route.subject(item.number),
+                overLimit: true,
+                ...(item.priorReview ? { priorReview: item.priorReview } : {}),
+              }));
+            } catch (error) { result.errors.push(`${item.repo} PR #${item.number}：超限复审投递失败：${error.message}`); continue; }
+            item.round = nextRound; item.reviewHead = head; item.overLimitReviewHead = head; item.overLimitReviewActive = true;
+            item.lastHealAt = at; item.reheadAt = at; delete item.emptyReworkNotifiedHead;
+            result.healed.push(item.number);
+            log(`[pr-review-chain] 超限后 head 前进自愈：${item.repo} PR #${item.number} 对新提交 ${String(head).slice(0, 8)} 发起超限复审（第 ${nextRound} 轮）`);
+            continue;
+          }
           try {
             await postEvent(buildReviewRequest({
               repo: item.repo, pr: item.number, branch: item.branch, headSha: head, session: item.session, project: item.project,
@@ -1303,13 +1571,14 @@ export function createPrReviewSweeper({
               ...(roundNum >= 2 && item.priorReview ? { priorReview: item.priorReview } : {}),
             }));
           } catch (error) { result.errors.push(`${item.repo} PR #${item.number}：新提交重派审阅失败：${error.message}`); continue; }
-          item.reviewHead = head; item.lastHealAt = at; item.reheadAt = at;
+          item.reviewHead = head; item.lastHealAt = at; item.reheadAt = at; delete item.emptyReworkNotifiedHead;
           result.healed.push(item.number);
           log(`[pr-review-chain] head 前进自愈：${item.repo} PR #${item.number} 对新提交 ${String(head).slice(0, 8)} 重派审阅`);
           continue;
         }
-        // 老条目/返工后基线未知：先钉住当前 head，之后的变动才能被识别（本轮不动作）。
-        if (head && !item.reviewHead) { item.reviewHead = head; continue; }
+        // 老条目首次见真实 head：钉住基线，之后的变动才能被识别（本轮不动作）。
+        if (!baselineHead) { item.reviewHead = head; continue; }
+        item.reviewHead = head;
         // 死锁 b：最新审阅结论 CLEAN 但过了宽限仍 open。
         const latestReview = runs.filter(run => matchesPrRule(run.rule, route.reviewRule) && run.state === 'done' && runPrNumber(run) === item.number)
           .sort((a, b) => (runFinishedAt(b) || 0) - (runFinishedAt(a) || 0))[0];
@@ -1321,7 +1590,7 @@ export function createPrReviewSweeper({
         const retries = Number(item.mergeRetry?.count) || 0;
         if (retries >= MAX_MERGE_RETRIES) {
           item.stuck = true;
-          try { await deliverWake(item, `【PR 审阅链】${item.repo ? `${item.repo} ` : ''}PR #${item.number} 审阅通过但合并重试 ${retries} 次仍未完成，已停止自动重试，请人工查看（常见原因：CI 持续失败或审阅占位冲突）。`); }
+          try { await deliverWake(item, `【PR 审阅链】${item.repo ? `${item.repo} ` : ''}PR #${item.number} 审阅通过但合并重试 ${retries} 次仍未完成，已停止自动重试，请人工查看（常见原因：CI 持续失败或审阅占位冲突）。`, { runId: latestReview.id }); }
           catch (error) { result.errors.push(`${item.repo} PR #${item.number}：卡住升级唤醒失败：${error.message}`); }
           log(`[pr-review-chain] 合并重试 ${retries} 次仍未完成：${item.repo} PR #${item.number} 停止自动重试，已升级作者会话`);
           continue;
@@ -1334,6 +1603,9 @@ export function createPrReviewSweeper({
         item.mergeRetry = { count: retries + 1, at }; item.lastHealAt = at;
         result.healed.push(item.number);
         log(`[pr-review-chain] 合并未完成自愈：${item.repo} PR #${item.number} 重派合并审阅（第 ${retries + 1} 次）`);
+      }
+      for (const probeKey of Object.keys(state.runProbes)) {
+        if (!activeProbeIds.has(probeKey)) delete state.runProbes[probeKey];
       }
     } catch (error) {
       result.errors.push(`巡检失败：${error.message}`);

@@ -443,3 +443,22 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **CHANGES findings 回传兜底（#778）**：审阅提示词模板（`src/pr-review-chain.mjs`、`src/pr-review-wiring.mjs`）均要求先写 PR 评论再释放占位并输出 `VERDICT: CHANGES`；回传作者会话文案与投出的返工事件 `detail` 同时附带审阅轮输出正文中的 `findingsSummary`（截断至 1200 字），防止旧提示词或未写评论路径导致 findings 丢失。
 - **作者归属与无 repo 去重**：从调度轮登记的 PR（`scripts/pr-review-register.mjs` 与审计扫描共用 `resolveAuthorSession`）将调度轮临时 worker 会话解析为控制台调度会话 ID，不再将 worker 会话记成作者；审计扫描、CLI 登记与外部表合并（`mergeExternalTables` / `dedupeTrackedPrs`）统一归并无 repo 的 `#<branch>` 重复条目。
 - **启动版本自检（`checkSweepVersion`）**：`scripts/pr-review-sweep.mjs` 启动时比对自身 `package.json` 版本与运行目录当前发行版（`releases/current`、`current`、`console`、`releases/*` 或控制面规则指向版本）；不一致时在 `--json` 输出（`versionCheck` / `warnings`）与错误日志里明确告警，不自动改写真实 `rules.json`。
+
+## 20. PR 返工/审阅复查约束、超限复审与审阅僵死活性判定（2026-12-15，#1055 / #823）
+
+背景：#1055 现场中，PR 达 `MAX_REVIEW_ROUNDS`（3 轮）`CHANGES` 后，返工 `timer.due` 轮在复查里修复并推送提交、输出 `REWORK-DONE: 1`，随后连续 7 次空查均报 `REWORK-DONE: 0` 并在回执自设 `later`，中台空转 3.5 小时无人复审；另 #823 中 `STUCK_REVIEW_MS` 固定 20 分钟且只看接单时长，导致仍在跑全量单测与浏览器回归套件的正常审阅被误判僵死取消。
+
+- **返工/审阅规则禁止自设定时复查（沿用调度轮剥离口径）**：
+  - 规则生成器（`src/pr-review-chain.mjs` `generatedPrRules`）与 `src/console-acp-worker.mjs` 在 `PR独立审阅`、`PR返工` 及其 `·<项目>` / `·pr-tier-<档>` 变体提示词中明确禁止在回执自设 `timers` / `later` 定时复查闹钟（PR 审阅与返工闭环由控制台 0 Token 巡检事件驱动）。
+  - `src/console-acp-worker.mjs` 对 PR 审阅/返工轮（含对应事件类型及 `timer.due` / `card.answered` 续跑）沿用 `stripSchedulingTimersFromReceipt` 自动剥离 `timers` 与非 `cancel: true` 的 `later` 条目，同时保留 `cancel: true` 与合法 `events` / `ask` / `resolve`。
+  - 返工轮输出 `REWORK-DONE: 0` 且 PR 真实 head 未前进时，巡检不触发复审，对同一 head 最多通知一次项目调度会话（不形成空查循环）。
+- **超限复审口径（达 `MAX_REVIEW_ROUNDS` 后）**：
+  - PR 达轮次上限并产出 `CHANGES` 后，若后续 PR 真实 head 相对最后一次审阅的 head 前进，或作者侧任一返工轮（含 `timer.due` 定时复查轮，经 `resolveRunPr` 追溯关联 PR）报 `REWORK-DONE: n>0`，巡检发起一次「超限复审」审阅事件（`detail.overLimit=true`，事件 ID 按真实 head 幂等，同一 head 不重复派审）。
+  - 若超限复审结果仍为 `VERDICT: CHANGES`，巡检将结论与 `findingsSummary` 交给项目调度会话，并标记停止自动循环（不再自动派返工或后续超限复审）；若超限复审通过合并（`MERGED`）或 `CLEAN`，按既有终态/合并宽限路径收敛。
+- **真实 `reviewHead` 待补与重试**：
+  - 返工完成与自愈路径不再使用 `rework-<runId>` 占位，也不再在查不到真实 head 时将既有 `reviewHead` 置空。
+  - 查 PR / 真实 head 失败时记入错误、保留 `reviewHeadPending: true` 且不派审（返工 run 不写 `reported`），下一轮取到真实 head 后清除待补标记，并与最后审阅 head 比较决定是否复审。
+- **唤醒回落兜底**：目标作者会话不存在、已关闭或不可续接时，依次回落至 PR 所属 DAG 的 `authorizationBasis.sessionId` → 同项目活跃调度会话 → 若均不可用则发一次 run 级 `scheduling.message` 事件并保留不可用原因。
+- **审阅僵死活性判定（#823）**：
+  - 审阅僵死默认阈值放宽至 `DEFAULT_STUCK_REVIEW_MS = 45` 分钟（覆盖全量单测、浏览器回归套件与 CI 核验耗时），支持 `PR_REVIEW_STUCK_MS` 环境变量覆盖；静默窗口 `DEFAULT_REVIEW_SILENCE_MS = 15` 分钟（与 `dag-stall` `WORKER_ACTIVITY_WINDOW_MS` 一致），支持 `PR_REVIEW_SILENCE_MS` 覆盖。
+  - 接单超过阈值后，不再仅凭时长取消，须同时满足「Hub run 无心跳且 `worker/runs/<runId>-<attempt>/` 无输出增长超过静默窗」或「worker 进程 PID 已不存在」才执行取消、释放占位与重投；连续僵死重试上限（2 次）与升级唤醒文案维持不变。

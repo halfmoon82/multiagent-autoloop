@@ -1159,3 +1159,53 @@ test('PR 复审优先续接上一轮审阅会话核对返工增量；不可续�
     }
   }
 });
+
+test('PR 返工与审阅规则（含项目/分档变体及 timer.due 续跑）回执自动剥离自设 later/timers，保留 cancel:true 且不回归普通轮（#1055）', async () => {
+  const receiptWithLater = {
+    later: [
+      { key: 'poll-pr-89', at: '2026-12-15T12:00:00+08:00', about: '30 分钟后复查 PR #89' },
+      { key: 'old-timer', cancel: true },
+    ],
+    timers: [{ key: 'legacy-poll', at: '2026-12-15T12:00:00+08:00', about: '空查' }],
+    ask: [{ title: '需确认', text: '测试保留 ask', options: ['好'], recommend: 0, about: '保留', key: 'keep-ask' }],
+  };
+  const replyText = `REWORK-DONE: 0\n\`\`\`agent-autoloop\n${JSON.stringify(receiptWithLater)}\n\`\`\``;
+
+  const variants = [
+    { label: 'PR返工·MCP A2A (timer.due)', prompt: 'Agent 自动化中台按规则「PR返工·MCP A2A」把这件活派给你。', events: [{ id: 'timer:1', type: 'timer.due', subject: '' }] },
+    { label: 'PR返工·pr-tier-light', prompt: 'Agent 自动化中台按规则「PR返工·pr-tier-light」把这件活派给你。', events: [{ id: 'console:pr-rework:o_r:89:1', type: 'chain.pr.rework.light', subject: 'pr-89' }] },
+    { label: 'PR独立审阅·demo·pr-tier-standard', prompt: 'Agent 自动化中台按规则「PR独立审阅·demo·pr-tier-standard」把这件活派给你。', events: [{ id: 'console:pr-review:o_r:89:sha1', type: 'prchain.demo.pr.review.standard', subject: 'pr-89' }] },
+  ];
+
+  for (const [idx, variant] of variants.entries()) {
+    const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replyText } }] });
+    const ctxFile = path.join(f.root, 'worker', 'runs', `950${idx}-1`, 'context.json');
+    mkdirSync(path.dirname(ctxFile), { recursive: true });
+    writeFileSync(ctxFile, JSON.stringify({ events: variant.events }));
+    try {
+      const out = await runConsoleWorker({ ...f.turn, contextFile: ctxFile, prompt: variant.prompt }, f.client);
+      const parsed = JSON.parse(out.split('```agent-autoloop\n')[1].split('\n```')[0]);
+      assert.equal(parsed.timers, undefined, `${variant.label} 必须剥离 timers`);
+      assert.deepEqual(parsed.later, [{ key: 'old-timer', cancel: true }], `${variant.label} 必须剥离非 cancel later 并保留 cancel:true`);
+      assert.deepEqual(parsed.ask, receiptWithLater.ask, `${variant.label} 必须保留合法 ask`);
+      const sentPrompt = f.fakes[0].requests.find(item => item.method === 'session/prompt').params.prompt[0].text;
+      assert.match(sentPrompt, /禁止.*(?:timers|later)/i, `${variant.label} 提示词应注入禁止自设复查约束`);
+    } finally {
+      f.manager.dispose();
+    }
+  }
+
+  // 非调度、非 PR 审阅/返工规则仍原样保留 later/timers
+  const plain = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replyText } }] });
+  const plainCtx = path.join(plain.root, 'worker', 'runs', '9599-1', 'context.json');
+  mkdirSync(path.dirname(plainCtx), { recursive: true });
+  writeFileSync(plainCtx, JSON.stringify({ events: [{ id: 'ev-plain', type: 'custom.task', subject: 'other' }] }));
+  try {
+    const plainOut = await runConsoleWorker({ ...plain.turn, contextFile: plainCtx, prompt: '普通自定义规则执行' }, plain.client);
+    const parsed = JSON.parse(plainOut.split('```agent-autoloop\n')[1].split('\n```')[0]);
+    assert.equal(parsed.later.length, 2, '非调度且非 PR 审阅/返工规则的 later 应原样保留');
+    assert.equal(parsed.timers.length, 1);
+  } finally {
+    plain.manager.dispose();
+  }
+});

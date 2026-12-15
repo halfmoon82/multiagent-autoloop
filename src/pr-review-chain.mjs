@@ -133,7 +133,7 @@ export function reviewRequestId({ repo, pr, head }) {
  * 审阅请求的 Hub 事件：subject=pr-<号>（规则提示词按它找 PR），detail 带 pr/branch/author 会话，
  * 供审阅结论回传。type 沿用规则已有的触发类型 chain.pr.review。
  */
-export function buildReviewRequest({ repo, pr, branch, headSha = '', session = null, project = null, round = 1, type = 'chain.pr.review', subject = null, priorReview = null } = {}) {
+export function buildReviewRequest({ repo, pr, branch, headSha = '', session = null, project = null, round = 1, type = 'chain.pr.review', subject = null, priorReview = null, overLimit = false } = {}) {
   if (!Number.isSafeInteger(Number(pr)) || Number(pr) <= 0) throw new Error('缺少有效的 PR 号');
   const literalRepo = String(repo ?? '').trim();
   const canonical = canonicalizeRepo(literalRepo);
@@ -142,7 +142,9 @@ export function buildReviewRequest({ repo, pr, branch, headSha = '', session = n
     id: reviewRequestId({ repo: canonical, pr: Number(pr), head: headSha }),
     type,
     subject: subject || `pr-${Number(pr)}`,
-    summary: clip(`PR #${Number(pr)} 独立审阅（作者会话自动登记，第 ${round} 轮）`, 80),
+    summary: clip(overLimit
+      ? `PR #${Number(pr)} 超限复审（第 ${round} 轮）`
+      : `PR #${Number(pr)} 独立审阅（作者会话自动登记，第 ${round} 轮）`, 80),
     detail: JSON.stringify({
       pr: Number(pr),
       branch: branch ?? null,
@@ -151,6 +153,7 @@ export function buildReviewRequest({ repo, pr, branch, headSha = '', session = n
       authorSession: session,
       project,
       round,
+      ...(overLimit ? { overLimit: true } : {}),
       ...(priorReview && typeof priorReview === 'object' ? { priorReview } : {}),
     }),
   };
@@ -169,7 +172,10 @@ export function parseReviewVerdict(summary) {
   if (/^VERDICT:\s*(CLEAN|APPROVE)\b/.test(line) && !/PENDING-CONFIRM/.test(line)) return { kind: 'clean', line };
   if (/PENDING-CONFIRM|NEED-DESIGN-CONFIRM/.test(line)) return { kind: 'needs-owner', line };
   if (/^SKIPPED:/.test(line)) return { kind: 'skipped', line };
-  if (/^(REWORK-DONE|REWORK):/.test(line)) return { kind: 'rework-done', line };
+  if (/^(REWORK-DONE|REWORK):/.test(line)) {
+    const cnt = /^(?:REWORK-DONE|REWORK):\s*(\d+)\b/.exec(line);
+    return { kind: 'rework-done', count: cnt ? Number(cnt[1]) : null, line };
+  }
   if (/^(REWORK-BLOCKED|BLOCKED):/.test(line)) return { kind: 'blocked', line };
   return { kind: 'unknown', line };
 }
@@ -198,6 +204,8 @@ export function buildReviewReport({ verdict, pr, round = 1, findingsSummary = ''
   if (v === 'merged') return `${head}\n独立审阅已无 P0–P2 并已合并。请收尾：回收本 PR 的 worktree 与本地分支，核对台账是否需要补条目；不要重复合并。`;
   if (v === 'changes') return `${head}\n独立审阅发现 P0–P2，已投返工请求（findings 在 PR 评论与返工事件里）。你不需要自己再派审阅者或等通知；返工修完后会自动请求复审。第 ${MAX_REVIEW_ROUNDS} 轮仍未清零时，请把分歧点汇报给主人。${extra}`;
   if (v === 'needs-owner') return `${head}\n审阅停在需要主人确认的事项（设计假设或设计稿），不会自动合并。请把待确认项写清楚交给主人。${extra}`;
+  if (v === 'over-limit-changes') return `${head}\n超限复审仍发现 P0–P2，已停止自动循环，请项目调度会话接手处理分歧。${extra}`;
+  if (v === 'rework-empty') return `${head}\nPR 返工本轮未产生新改动（REWORK-DONE: 0），未触发复审且不再续排定时复查，请项目调度会话确认下一步。${extra}`;
   if (v === 'blocked') return `${head}\n审阅或返工被阻塞，需要你看一下原因再决定是否重新请求审阅。${extra}`;
   return null;
 }
@@ -285,9 +293,9 @@ export function prNumberFromText(text) {
   if (fromEventId) return fromEventId;
   const fromUrl = /github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)\b/i.exec(raw);
   if (fromUrl && Number(fromUrl[1]) > 0) return Number(fromUrl[1]);
-  const fromHash = /(?:^|[\s（(\[：:,，/])(?:[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\s+)?PR\s*#(\d+)\b/i.exec(raw);
+  const fromHash = /(?:^|[\s（(\[：:,，/])(?:[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\s+)?PR(?:\s*#|\s+)(\d+)\b/i.exec(raw);
   if (fromHash && Number(fromHash[1]) > 0) return Number(fromHash[1]);
-  const fromSlug = /(?:^|[\s（(\[：:,，\-])pr-(\d+)(?=$|[\s）)\]:：,，.。])/i.exec(raw);
+  const fromSlug = /(?:^|[\s（(\[：:,，\-_])pr-(\d+)(?=$|[\s）)\]:：,，.。\-_])/i.exec(raw);
   if (fromSlug && Number(fromSlug[1]) > 0) return Number(fromSlug[1]);
   const merged = parseReviewVerdict(raw);
   if (merged.kind === 'merged' && merged.pr > 0) return merged.pr;
@@ -311,6 +319,7 @@ export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
       `4. 设计稿门：PR 描述含「【设计稿未写死】」「假设」「待主人确认」等字样，或 diff 改了界面却没有主人确认过的设计稿记录 → 不合并，先释放本轮占位再输出第一行「VERDICT: APPROVE-PENDING-CONFIRM」或「NEED-DESIGN-CONFIRM」并列出待确认项。`,
       `5. 合并：P0–P2 清零、gh 报 mergeable 且无冲突、验证全绿，视为已获合并授权（2026-11-30 主人定，2026-12-06 扩展到控制台全部项目），执行 ${claim('merge')} --head <审过的完整提交>。不加 --delete-branch，不删远端分支；不得直接 gh pr merge 或 git push main。退出码 3（审后有新提交/CI 未绿）不合并，如实说明。成功后 git worktree remove .worktrees/review-tmp-<n> --force && git branch -D review/tmp-<n>，输出第一行「MERGED: #<n>」，其后附审阅要点与验证命令结果。`,
       `6. 有 P0–P2：不合并，先写 PR 评论并执行 ${claim('release')} 释放本轮占位，再输出第一行「VERDICT: CHANGES」，其后逐条 findings（编号/文件:行/证据/修法）。全程只动这一个 PR 与其分支。`,
+      `7. 回执约束：禁止在回执中自设 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台无模型巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。`,
     ].join('\n'),
   };
   const rework = {
@@ -319,6 +328,7 @@ export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
       '你是开发 worker。事件 subject=pr-<编号>，detail 含 pr/branch/repo/reviewRun；审阅 findings 见 PR 评论与该审阅轮输出（核实后再修，不盲从）。',
       'git fetch origin；在该分支既有 worktree 工作，不存在则 git worktree add .worktrees/<kebab> origin/<分支>。逐条修复并补回归测试；按本项目 AGENTS.md 的测试命令全量跑绿；小步提交 push 到原分支（不新开 PR、不合并、不 force push、不删远端分支、不直推 main）。',
       '输出第一行「REWORK-DONE: <条数>」或「REWORK-BLOCKED: <原因>」，其后附逐条处理说明。',
+      '禁止在回执中自设 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台无模型巡检事件驱动；无改动或被阻塞时直接输出 REWORK-DONE: 0 或 REWORK-BLOCKED: <原因>）。',
     ].join('\n'),
   };
   return [review, rework];

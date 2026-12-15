@@ -76,7 +76,21 @@ const REPAIR_PREFIX = '你上一条消息的回执读不懂（';
 const REPAIR_SUFFIX = '）。你做过的事不要重做，也不要调用任何工具，只把最后一条消息按格式重写一遍：第一行是结论，末尾一个标记为 agent-autoloop 的代码块，里面是合法的 JSON。';
 const SCHEDULING_RECEIPT_FENCE = /(?<=^|\n)([ \t]*```agent-autoloop[ \t]*\r?\n)([\s\S]*?)(\r?\n[ \t]*```[ \t]*(?=\r?\n|$))/g;
 
-export function stripSchedulingTimersFromReceipt(text, { log = console.error } = {}) {
+export function isPrChainRuleName(name) {
+  return /^(?:PR独立审阅|PR返工)(?:·.+)?$/.test(String(name ?? '').trim());
+}
+
+export function isPrChainTurn({ rule = null, prompt = '', events = [] } = {}) {
+  if (isPrChainRuleName(rule)) return true;
+  const ruleFromPrompt = /按规则「([^」]+)」/.exec(String(prompt ?? ''))?.[1];
+  if (isPrChainRuleName(ruleFromPrompt)) return true;
+  const list = Array.isArray(events) ? events : [];
+  if (list.some(ev => typeof ev?.type === 'string' && /\.pr\.(?:review|rework)(?:\.(?:light|standard|heavy))?$/.test(ev.type))) return true;
+  if (list.some(ev => typeof ev?.id === 'string' && /^console:pr-(?:review|rework):/.test(ev.id))) return true;
+  return false;
+}
+
+export function stripSchedulingTimersFromReceipt(text, { log = console.error, label = '调度轮' } = {}) {
   if (typeof text !== 'string' || !text.includes('```agent-autoloop')) return text;
   return text.replace(SCHEDULING_RECEIPT_FENCE, (full, open, body, close) => {
     let parsed;
@@ -95,7 +109,7 @@ export function stripSchedulingTimersFromReceipt(text, { log = console.error } =
       if (cancels.length) next.later = cancels;
       else delete next.later;
     }
-    log(`[console-acp-worker] 调度轮回执已自动剥离 timers 轮询闹钟（共 ${timersCount + pollingLater} 项）`);
+    log(`[console-acp-worker] ${label}回执已自动剥离 timers 轮询闹钟（共 ${timersCount + pollingLater} 项）`);
     return `${open}${JSON.stringify(next)}${close}`;
   });
 }
@@ -364,9 +378,11 @@ export class ConsoleWorkerRequests {
       }
     }
     if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。禁止在调度轮回执中设置 timers / later 定时复查闹钟（由控制台 0 Token 巡检事件驱动唤醒）。';
+    const prChain = !scheduling && Boolean(body.prChain || prior?.prChain || isPrChainTurn({ rule: body.rule, prompt: body.prompt }));
+    if (prChain) prompt += '\n【PR 审阅链回执约束】禁止在回执中设置 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台 0 Token 巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。';
     const rawParentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
     const parentSession = resolveEffectiveWorkerParent(this.manager, config.root, rawParentSession, target.project);
-    const entry = { fingerprint, binding, scheduling, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
+    const entry = { fingerprint, binding, scheduling, prChain, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
       resumeFrom: body.resume || null,
       resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding, launchIdentity },
       threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
@@ -414,7 +430,8 @@ export class ConsoleWorkerRequests {
     const rawText = current?.messages?.filter(item => item.role === 'agent').at(-1)?.text
       ?.replace(/(\S)([ \t]*```agent-autoloop[ \t]*\r?\n)/g, '$1\n$2');
     if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.hasPendingPermissions || current.pendingPermissions?.length || !rawText?.trim()) throw new Error('worker ended without a completed text response');
-    const text = entry.scheduling === true ? stripSchedulingTimersFromReceipt(rawText) : rawText;
+    const stripLabel = entry.scheduling === true ? '调度轮' : (entry.prChain === true ? 'PR 审阅/返工轮' : null);
+    const text = stripLabel ? stripSchedulingTimersFromReceipt(rawText, { label: stripLabel }) : rawText;
     // 所有完成的 worker 请求都落续接档案（不止调度轮）：控制台重启后 card.answered 投递、裸 resume 与回执修复才能恢复（#707/#708）。
     // shortcut: 档案只增不清，量随 worker 请求数增长；单文件 <10KB，积压成问题时再加清理。
     if (entry.root && entry.session?.sessionId) {
@@ -423,7 +440,7 @@ export class ConsoleWorkerRequests {
       const tmp = `${file}.${randomUUID()}.tmp`;
       try {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(tmp, JSON.stringify({ binding: entry.binding, scheduling: entry.scheduling === true, parentSession: entry.parentSession,
+        writeFileSync(tmp, JSON.stringify({ binding: entry.binding, scheduling: entry.scheduling === true, ...(entry.prChain ? { prChain: true } : {}), parentSession: entry.parentSession,
           session: { sessionId: entry.threadSessionId || entry.session.sessionId }, reply: text, resumeBinding: entry.resumeBinding || null }), { mode: 0o600 });
         renameSync(tmp, file);
       } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
@@ -562,6 +579,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     // 1 秒内反复失败（2026-12-09 run-35839、2026-12-10 run-36687/36083）。
     // 只有「确定续不上」（没有已完成档案/身份不符）时不预发；其它失败（控制台临时错误、网络）
     // 保持旧语义：报原会话已开始，让 Hub 稍后在同一会话重试，避免用空上下文另开一段。
+    const prChain = !scheduling && !dagContext && isPrChainTurn({ rule: turn.rule, prompt: turn.prompt, events });
     const priorReview = (!turn.resume && !scheduling && !dagContext) ? extractPriorReviewContext(events, stateRoot) : null;
     if (priorReview) {
       let resumed = false;
@@ -570,7 +588,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         try {
           session = await request('/api/worker-sessions', {
             requestId, command: turn.command, model: turn.model, cwd, prompt: resumePrompt,
-            resume: priorReview.continuationId, scheduling: false, parentSession: null,
+            resume: priorReview.continuationId, scheduling: false, ...(prChain ? { prChain: true } : {}), parentSession: null,
             ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}),
           });
           resumed = true;
@@ -585,13 +603,13 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         const fallbackPrompt = `${turn.prompt}\n\n【复审回退上下文（第 ${priorReview.round} 轮新开独立审阅）】上一轮审阅会话不可续接，已自动回退新开独立审阅。上一轮（第 ${priorReview.priorRound} 轮${priorReview.runId != null ? `，run ${priorReview.runId}` : ''}，基准 head: ${priorReview.headSha || '未知'}）结论摘要如下（作为返工核对线索，仍须以非作者独立视角核实当前最新代码与测试）：\n${fallbackSummary}`;
         session = await request('/api/worker-sessions', {
           requestId, command: turn.command, model: turn.model, cwd, prompt: fallbackPrompt,
-          scheduling: false, parentSession: null,
+          scheduling: false, ...(prChain ? { prChain: true } : {}), parentSession: null,
           ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}),
         });
       }
     } else {
       try {
-        session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, schedulingLane, parentSession,
+        session = await request('/api/worker-sessions', { requestId, command: turn.command, model: turn.model, cwd, prompt: turn.prompt, resume: turn.resume, scheduling, schedulingLane, ...(prChain ? { prChain: true } : {}), parentSession,
           ...(turn.contextFile ? { billingContextFile: turn.contextFile } : {}), ...(dagContext ? { dagContext } : {}) });
       } catch (error) {
         const gone = isDeterministicResumeRejection(error);
@@ -614,8 +632,9 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         const text = current.messages?.filter(item => item.role === 'agent').at(-1)?.text;
         if (current.stopReason !== 'end_turn' || !text?.trim()) throw new Error('worker ended without a completed text response');
         const completed = await request(`/api/worker-sessions/${requestId}/finish`, {});
-        const finalText = scheduling && typeof completed.text === 'string'
-          ? stripSchedulingTimersFromReceipt(completed.text)
+        const stripLabel = scheduling ? '调度轮' : (prChain ? 'PR 审阅/返工轮' : null);
+        const finalText = stripLabel && typeof completed.text === 'string'
+          ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel })
           : completed.text;
         emit({ type: 'result', subtype: 'success', result: finalText, session: requestId, text: finalText, finished: true,
           ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) });
