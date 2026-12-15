@@ -10,7 +10,16 @@ import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
 import path from 'node:path';
 import { hubRequest, HubError } from './hub.mjs';
-import { discoverGitProjects, findProject } from './projects.mjs';
+import {
+  ApprovedProjectsError,
+  collectProjectActivityMap,
+  discoverGitProjects,
+  findProject,
+  invalidateProjectsCache,
+  registerApprovedProjects,
+  scanProjectCandidates,
+  unregisterApprovedProject,
+} from './projects.mjs';
 import { readRuleOptions, defaultCheck } from './rules.mjs';
 import { readPlatformModelsAsync, applyPlatformModels, sessionPlatformsAsync, PlatformModelsError } from './platform-models.mjs';
 import { loadPolicy } from './detour-policy.mjs';
@@ -108,6 +117,9 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'dag-plan', method: 'GET', pattern: /^\/api\/mobile\/dag-plan$/ },
   { key: 'dag-preflight', method: 'GET', pattern: /^\/api\/mobile\/dag-preflight$/ },
   { key: 'project-create', method: 'POST', pattern: /^\/api\/mobile\/projects$/ },
+  { key: 'projects-candidates', method: 'GET', pattern: /^\/api\/mobile\/projects\/candidates$/ },
+  { key: 'projects-import-candidates', method: 'POST', pattern: /^\/api\/mobile\/projects\/import-candidates$/ },
+  { key: 'projects-remove', method: 'POST', pattern: /^\/api\/mobile\/projects\/remove$/ },
   { key: 'session-limit', method: 'GET', pattern: /^\/api\/mobile\/session-limit$/ },
   { key: 'session-limit', method: 'PUT', pattern: /^\/api\/mobile\/session-limit$/ },
   { key: 'session-closeout-setting', method: 'GET', pattern: /^\/api\/mobile\/session-closeout-setting$/ },
@@ -335,7 +347,7 @@ async function sessionContinue(res, url, route, ctx) {
   const record = list.find(item => item?.id === id);
   if (!record) fail(404);
   // 不放宽网页侧校验：项目必须仍在已发现仓库列表中。
-  const known = findProject(discoverGitProjects({ roots: ctx.config.projectRoots || [], rules: readRuleOptions(ctx.config).rules || [] }), record.project);
+  const known = findProject(knownProjects(ctx.config, readRuleOptions(ctx.config).rules || []), record.project);
   if (!known) fail(400);
   const result = await sessions.continueSession(id);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
@@ -558,7 +570,7 @@ async function adminPlatformModelsRoute(res, ctx, body, req) {
     jsonResponse(res, 200, await readPlatformModelsAsync(config, { policy }));
     return;
   }
-  const dagProjects = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).map(item => item.path);
+  const dagProjects = knownProjects(config, readRuleOptions(config).rules || []).map(item => item.path);
   let result;
   try { result = await applyPlatformModels(config, body, { check: config.platformCheck || defaultCheck, dagProjects }); }
   catch (error) { auditFailure(ctx, req, 'admin.platform.models', { sourceDeviceId: device.id }); throw error; }
@@ -592,7 +604,7 @@ async function sessionCreateRoute(res, body, ctx, req) {
   const sessions = ctx.config.schedulingSessions;
   if (!sessions || typeof sessions.start !== 'function') fail(503, '会话通道不可用');
   const project = String(body.project || '');
-  const known = discoverGitProjects({ roots: ctx.config.projectRoots || [], rules: readRuleOptions(ctx.config).rules || [] }).find(item => item.path === project);
+  const known = knownProjects(ctx.config, readRuleOptions(ctx.config).rules || []).find(item => item.path === project);
   if (!known) fail(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
   const prompt = String(body.prompt ?? '').trim();
   if (!prompt) fail(400, '请先输入首轮提示词，再创建会话');
@@ -677,10 +689,18 @@ async function sessionUpgradeRoute(res, url, route, ctx, req, body) {
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
 }
 
+function knownProjects(config, rules = []) {
+  return discoverGitProjects({
+    roots: config.projectRoots || [],
+    rules,
+    ...(config.root ? { home: config.root, exclude: [config.root] } : {}),
+  });
+}
+
 // 项目必须来自已发现的 Git 仓库列表，与网页 /api/dag-* 一致。
 function knownProject(ctx, project) {
   const wanted = path.resolve(String(project || ''));
-  const known = discoverGitProjects({ roots: ctx.config.projectRoots || [], rules: readRuleOptions(ctx.config).rules || [] }).find(item => item.path === wanted);
+  const known = knownProjects(ctx.config, readRuleOptions(ctx.config).rules || []).find(item => item.path === wanted);
   if (!known || !String(project || '').trim()) fail(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
   return known;
 }
@@ -719,7 +739,8 @@ async function dagRunCreateRoute(res, ctx, body, req) {
 // 根目录只信服务端配置，请求里只取 name、retryRemote、agentsMd、directDeploy，其余字段（如 root）一律忽略。
 // 远端失败时本地已保留，同样让项目发现缓存失效，App 刷新后项目立即可选。
 function invalidateProjectDiscovery(config) {
-  discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
+  invalidateProjectsCache();
+  if (!config.root) discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
 }
 async function projectCreateRoute(res, ctx, body, req) {
   const { config } = ctx;
@@ -732,13 +753,151 @@ async function projectCreateRoute(res, ctx, body, req) {
   try {
     created = retry ? await retryProjectRemote(options) : await createProject(options);
   } catch (error) {
-    if (error instanceof ProjectCreateError && error.project) invalidateProjectDiscovery(config);
+    if (error instanceof ProjectCreateError && error.project?.path) {
+      if (config.root) {
+        let rules = [];
+        try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+        await registerApprovedProjects(config, [error.project.path], { source: 'created', rules }).catch(() => {});
+      }
+      invalidateProjectDiscovery(config);
+    }
     auditFailure(ctx, req, action, fields);
     throw error;
+  }
+  if (config.root) {
+    let rules = [];
+    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    await registerApprovedProjects(config, [created.path], { source: 'created', rules });
   }
   invalidateProjectDiscovery(config);
   audit(ctx, req, action, fields);
   jsonResponse(res, retry ? 200 : 201, { project: { name: created.name, path: created.path }, remote: created.remote });
+}
+
+// 远程端项目登记表管理（#1064 / 卡 444）：只读扫描脱敏候选、严格只收 candidateKeys 加入、按已登记标识移出（绝不删主机任何文件）。
+function remoteProjectCandidateSummary(item) {
+  return {
+    candidateKey: String(item?.candidateKey || ''),
+    name: String(item?.name || ''),
+    locationHint: '主机已有 Git 仓库 · 勾选后加入列表',
+    alreadyRegistered: Boolean(item?.alreadyRegistered),
+  };
+}
+
+async function projectsRegistryRoute(req, res, route, ctx, body) {
+  const { config, device } = ctx;
+  let rules = [];
+  try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+
+  if (route.key === 'projects-candidates') {
+    const projects = knownProjects(config, rules);
+    const rawCandidates = scanProjectCandidates({
+      roots: config.projectRoots || [],
+      ...(config.root ? { home: config.root, exclude: [config.root] } : {}),
+      rules,
+    });
+    const activityMap = await collectProjectActivityMap(projects, config);
+    const registered = projects.map(item => ({
+      id: item.path,
+      name: item.name,
+      source: item.source || 'migrated',
+      ...(activityMap.get(item.path) || { activeDagRuns: 0, activeSessions: 0, activeSchedulingSessions: 0 }),
+    }));
+    return jsonResponse(res, 200, {
+      candidates: rawCandidates.map(remoteProjectCandidateSummary),
+      registered,
+      scannedAt: new Date().toISOString(),
+    });
+  }
+
+  if (route.key === 'projects-import-candidates') {
+    const action = 'project.import.candidates';
+    const keys = Object.keys(body || {});
+    const rawKeys = keys.length === 1 && keys[0] === 'candidateKeys' ? body.candidateKeys : null;
+    const valid = Array.isArray(rawKeys) && rawKeys.length > 0 && rawKeys.length <= 200
+      && rawKeys.every(item => typeof item === 'string' && /^proj_[a-f0-9]{24}$/.test(item.trim()));
+    if (!valid) {
+      auditFailure(ctx, req, action, {
+        sourceDeviceId: device.id,
+        reason: keys.some(k => k !== 'candidateKeys') ? 'forbidden_field' : 'invalid_payload',
+      });
+      fail(400, '远程设备只能勾选候选项目加入，禁止提交任意路径');
+    }
+    try {
+      const result = await registerApprovedProjects(config, rawKeys, {
+        source: 'imported',
+        onlyCandidateKeys: true,
+        rules,
+      });
+      invalidateProjectDiscovery(config);
+      audit(ctx, req, action, {
+        sourceDeviceId: device.id,
+        requestedCount: rawKeys.length,
+        addedCount: result.added.length,
+        addedNames: result.added.map(p => p.name).join(','),
+      });
+      return jsonResponse(res, 200, {
+        added: result.added.map(p => ({ id: p.path, name: p.name, path: p.path, source: p.source })),
+        skipped: (result.skipped || []).map(p => ({ id: p.path, name: p.name })),
+        projects: result.projects,
+      });
+    } catch (error) {
+      auditFailure(ctx, req, action, { sourceDeviceId: device.id, requestedCount: rawKeys.length });
+      if (error instanceof ApprovedProjectsError) fail(error.status, SAFE_ERRORS[error.status] || '项目候选加入失败');
+      throw error;
+    }
+  }
+
+  const action = 'project.remove';
+  const allowed = new Set(['project', 'confirmActive']);
+  const keys = Object.keys(body || {});
+  if (!body || typeof body !== 'object' || !keys.length || keys.some(k => !allowed.has(k))
+    || typeof body.project !== 'string' || !body.project.trim()
+    || (body.confirmActive !== undefined && typeof body.confirmActive !== 'boolean')) {
+    auditFailure(ctx, req, action, {
+      sourceDeviceId: device.id,
+      reason: keys.some(k => !allowed.has(k)) ? 'forbidden_field' : 'invalid_payload',
+    });
+    fail(400, '请求无效');
+  }
+  const wanted = body.project.trim();
+  const projects = knownProjects(config, rules);
+  const target = projects.find(p => p.path === wanted || p.mobileSummary?.id === wanted || (p.aliases || []).includes(wanted));
+  if (!target) {
+    auditFailure(ctx, req, action, { sourceDeviceId: device.id, reason: 'not_registered' });
+    fail(404, '目标项目不在已登记列表中');
+  }
+  const activityMap = await collectProjectActivityMap([target], config);
+  const active = activityMap.get(target.path) || { activeDagRuns: 0, activeSessions: 0, activeSchedulingSessions: 0 };
+  if ((active.activeDagRuns > 0 || active.activeSessions > 0) && body.confirmActive !== true) {
+    return jsonResponse(res, 409, {
+      error: '该项目仍有在途 DAG 或活跃会话；移出仅取消列表登记，不删主机文件与仓库，请确认后继续',
+      code: 'PROJECT_ACTIVE_CONFIRM_REQUIRED',
+      requiresConfirm: true,
+      project: { id: target.path, name: target.name, path: target.path },
+      active,
+    });
+  }
+  try {
+    const outcome = await unregisterApprovedProject(config, target.path);
+    invalidateProjectDiscovery(config);
+    audit(ctx, req, action, {
+      sourceDeviceId: device.id,
+      projectName: target.name,
+      confirmActive: body.confirmActive === true,
+      activeDagRuns: active.activeDagRuns,
+      activeSessions: active.activeSessions,
+    });
+    return jsonResponse(res, 200, {
+      removed: { id: outcome.removed.path, name: outcome.removed.name, path: outcome.removed.path },
+      active,
+      projects: outcome.projects,
+    });
+  } catch (error) {
+    auditFailure(ctx, req, action, { sourceDeviceId: device.id, projectName: target.name });
+    if (error instanceof ApprovedProjectsError) fail(error.status, SAFE_ERRORS[error.status] || '移出项目失败');
+    throw error;
+  }
 }
 
 // 管理后台「最大会话数」的 App 通道：与网页 /api/session-limit 同一份数据与校验，走设备鉴权。
@@ -982,6 +1141,9 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-upgrade') return await sessionUpgradeRoute(res, url, route, ctx, req, body);
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);
     if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
+    if (route.key === 'projects-candidates' || route.key === 'projects-import-candidates' || route.key === 'projects-remove') {
+      return await projectsRegistryRoute(req, res, route, ctx, body);
+    }
     if (route.key === 'session-limit') return await sessionLimitRoute(res, ctx, body, req);
     if (route.key === 'session-closeout-setting') return await sessionCloseoutSettingRoute(res, ctx, body, req);
     if (route.key === 'update-check') return await updateCheckRoute(res, url, ctx);

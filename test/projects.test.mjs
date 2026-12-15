@@ -123,8 +123,16 @@ test('skips linked git worktrees, timestamped agent workspaces and the console r
     mkdirSync(path.join(home, 'app', '.git'), { recursive: true });
     const projects = discoverGitProjects({ roots: [root], exclude: [home] });
     assert.deepEqual(projects.map(project => project.name), ['main-repo', 'with-sub']);
-    const ruled = discoverGitProjects({ roots: [root], exclude: [home], rules: [{ name: 'r', cwd: worktree }] });
-    assert.ok(ruled.some(project => project.path === worktree), '规则显式指向的 worktree 仍保留');
+    // 一次性升级迁移写入 runtime-home/approved-projects.json 后，新增规则 cwd、.worktrees 与临时 git 仓库均不再自动并入列表
+    mkdirSync(path.join(root, 'agent-temp-repo', '.git'), { recursive: true });
+    const ruleRepo = path.join(root, 'unapproved-rule-repo');
+    mkdirSync(path.join(ruleRepo, '.git'), { recursive: true });
+    const ruled = discoverGitProjects({
+      roots: [root],
+      exclude: [home],
+      rules: [{ name: 'r-wt', cwd: worktree }, { name: 'r-new', cwd: ruleRepo }],
+    });
+    assert.deepEqual(ruled.map(project => project.name), ['main-repo', 'with-sub'], '登记表落盘后不再自动并入新仓库、规则 cwd 或 .worktrees');
     assert.ok(discoverGitProjects({ roots: [worktree] }).some(project => project.path === worktree), '显式根目录的 worktree 保留');
     const lonely = mkdtempSync(path.join(tmpdir(), 'projects-lonely-'));
     const lonelyTree = path.join(lonely, 'checkout');
