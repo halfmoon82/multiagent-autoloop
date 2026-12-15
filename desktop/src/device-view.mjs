@@ -26,6 +26,8 @@ const operation = [
   ['PUT', /^\/admin\/(platform-models)$/, '/admin/$1'],
   ['POST', /^\/admin\/(service-restart)$/, '/$1'],
   ['POST', /^\/(dag-runs|projects|source-audits|session-classify)$/, '/$1'],
+  ['GET', /^\/projects\/candidates$/, '/projects/candidates'],
+  ['POST', /^\/projects\/(import-candidates|remove)$/, '/projects/$1'],
   ['POST', /^\/source-audits\/([^/]+)\/decision$/, '/source-audits/$1/decision'],
   ['POST', /^\/cards\/([^/]+)\/(answer|authorize|resolve|delegate)$/, '/cards/$1/$2'],
   ['POST', /^\/rules\/([^/]+)\/(run|pause|resume)$/, '/rules/$1/$2'],

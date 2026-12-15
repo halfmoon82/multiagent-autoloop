@@ -21,7 +21,7 @@
       <!-- design:brand-star-link 空心星标：同一仓库页，由使用者登录 GitHub 后自己点 Star；不持凭据、不显示星数 -->
       <a class="brand-star" href="https://github.com/halfmoon82/multiagent-autoloop" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 上给项目加星（新窗口）" title="在 GitHub 上给项目加星">☆</a>
     </span>
-    <div class="header-actions"><label class="project-filter">项目 <select id="project-filter" aria-label="按项目筛选"></select></label><button id="new-project-entry" class="icon-button project-create-entry" type="button" aria-label="新建项目" title="新建项目">＋</button><button id="clear-project-filter" class="text-button" type="button" hidden>全部</button><span id="connection" class="connection" role="status"><span class="dot"></span>正在连接</span><button class="button secondary device-entry" data-go="devices" type="button" aria-label="设备授权"><span class="device-entry-text">设备授权</span><span id="device-count" class="count" hidden>0</span></button><button id="refresh" class="button secondary" type="button">刷新</button></div>
+    <div class="header-actions"><label class="project-filter">项目 <select id="project-filter" aria-label="按项目筛选"></select></label><button id="new-project-entry" class="icon-button project-create-entry" type="button" aria-label="新建项目" title="新建项目">＋</button><button id="manage-projects-entry" class="button secondary project-manage-entry" type="button" aria-label="管理项目" title="管理已登记项目或添加已有项目"><span class="project-manage-label">管理项目</span><span id="manage-projects-count" class="project-manage-count"></span></button><button id="clear-project-filter" class="text-button" type="button" hidden>全部</button><span id="connection" class="connection" role="status"><span class="dot"></span>正在连接</span><button class="button secondary device-entry" data-go="devices" type="button" aria-label="设备授权"><span class="device-entry-text">设备授权</span><span id="device-count" class="count" hidden>0</span></button><button id="refresh" class="button secondary" type="button">刷新</button></div>
   </header>
   <nav class="navigation" aria-label="控制台工作区">
     <button class="nav-item active" data-view="overview" aria-current="page">总览</button>
@@ -141,6 +141,11 @@
     <div id="project-create-ok" class="project-create-ok" role="status" hidden></div>
     <div id="project-create-error" class="dialog-error" role="alert" hidden></div>
     <div class="dialog-actions"><span id="project-create-busy" class="project-create-busy" role="status" hidden>正在创建（本地 → 远端 → 推送）…</span><button class="button secondary js-close-project-create" type="button">取消</button><button id="project-create-retry" class="button secondary" type="button" hidden>重试关联远端</button><button id="project-create-submit" class="button primary" type="button" disabled>创建项目</button></div>
+  </dialog>
+  <dialog id="project-manage-dialog" class="new-session-dialog project-manage-dialog" aria-labelledby="project-manage-title">
+    <div class="dialog-heading"><div><p class="eyebrow">PROJECT REGISTRY</p><h2 id="project-manage-title">管理控制台项目</h2><p id="project-manage-subtitle" class="subtle">仅展示已批准登记的项目（Agent 自建临时仓库与 .worktrees 不会自动混入）。点「添加已有项目」勾选候选加入；「移出列表」只取消登记，绝不删除本地文件、Git 仓库或远端。</p></div><button class="icon-button js-close-project-manage" type="button" aria-label="关闭">×</button></div>
+    <div id="project-manage-body" class="project-manage-body" aria-live="polite"></div>
+    <div class="dialog-actions"><button class="button secondary js-close-project-manage" type="button">关闭</button></div>
   </dialog>
   <dialog id="source-audit-dialog" class="new-session-dialog source-audit-dialog" aria-labelledby="source-audit-dialog-title">
     <div class="dialog-heading"><div><p class="eyebrow">SOURCE AUDIT</p><h2 id="source-audit-dialog-title">发起后台源码优化体检</h2><p class="subtle">免开会话，Hub 后台只读扫描并异构挑刺；筛出高价值存活项后才在「待我处理」发确认卡，无发现静默归档。</p></div><button class="icon-button js-close-source-audit" type="button" aria-label="关闭">×</button></div>

@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
+import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
@@ -13,7 +13,7 @@ import { initSessionPlugins } from './session-plugins.mjs';
 import { refreshArchiveView } from './archive-view.mjs';
 import { renderMarkdown } from './markdown-view.mjs';
 const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
-const state = { snapshot: null, rules: [], sessions: [], projects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
+const state = { snapshot: null, rules: [], sessions: [], projects: [], excludedProjects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] } };
 // shortcut: 浏览器内存最多缓存最近 32 条已打开归档转录, 超出按 FIFO 淘汰重取
 const archivedTranscriptCache = new Map();
 const archivedTranscriptInflight = new Map();
@@ -120,6 +120,9 @@ export async function api(path, options = {}) {
       if (data.idempotent) error.idempotent = true;
       if (data.alreadyAnswered) error.alreadyAnswered = true;
       if (data.conflict) error.conflict = data.conflict; // 同项目同类型已有会话：界面据此给出继续/替换
+      if (data.active) error.active = data.active;
+      if (data.requiresConfirm) error.requiresConfirm = true;
+      if (data.project) error.project = data.project;
       if (data.kind) { error.kind = data.kind; error.code = data.code; error.retryable = data.retryable === true; error.project = data.project || null; } // 新建项目：本地/远端分类与重试入口
       throw error;
     }
@@ -345,7 +348,7 @@ export function refresh(options = {}) {
           if (fb.status === 'answered' && cardEpochAtStart >= fb.epoch && !activeIds.has(cid)) cardFeedback.delete(cid);
         }
       }
-      state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.projects = labelProjects(projectData.projects || []); state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; lastRefreshAt = Date.now(); setConnection(true, '已连接');
+      state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.projects = labelProjects(projectData.projects || []); state.excludedProjects = Array.isArray(projectData.excludedProjects) ? projectData.excludedProjects : []; state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; lastRefreshAt = Date.now(); setConnection(true, '已连接');
       if (noticeError || clearError || (actionErrorAt > 0 && (!background || refreshStartedAt >= actionErrorAt + 2500))) {
         clearNotifyFallbackNotice();
         showNotice('');
@@ -392,13 +395,18 @@ function labelProjects(projects) {
 }
 
 function syncProjectFilter() {
+  const manageCount = $('manage-projects-count');
+  if (manageCount) manageCount.textContent = state.projects.length ? `（${state.projects.length}）` : '';
   const select = $('project-filter');
   if (hasLiveInteraction(select)) return; // 下拉展开或聚焦时不动选项，避免打断选择
+  const excludedSet = new Set(state.excludedProjects || []);
   const byPath = new Map(state.projects.map(project => [project.path, project]));
   const legacy = collectProjects({ rules: state.rules, runs: state.snapshot.runs || [], cards: state.snapshot.cards || [], sessions: state.sessions });
   for (const value of [...legacy, ...state.createdProjects]) {
     const projectPath = String(value || '').trim();
-    if (projectPath.startsWith('/') && !byPath.has(projectPath)) byPath.set(projectPath, { path: projectPath, name: projectName(projectPath), label: projectName(projectPath) });
+    if (projectPath.startsWith('/') && !excludedSet.has(projectPath) && !byPath.has(projectPath)) {
+      byPath.set(projectPath, { path: projectPath, name: projectName(projectPath), label: projectName(projectPath) });
+    }
   }
   const counts = new Map();
   for (const project of byPath.values()) counts.set(project.name, (counts.get(project.name) || 0) + 1);
@@ -1765,6 +1773,7 @@ async function submitProjectCreate(retry) {
   try {
     const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(retry ? { name, retryRemote: true } : { name, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked }) });
     const created = result.project;
+    state.excludedProjects = (state.excludedProjects || []).filter(p => p !== created.path);
     if (!state.createdProjects.includes(created.path)) state.createdProjects.push(created.path);
     state.projectFilter = created.path;
     const ok = $('project-create-ok');
@@ -1783,6 +1792,224 @@ async function submitProjectCreate(retry) {
 }
 $('new-project-entry').addEventListener('click', openProjectCreate);
 projectCreateDialog.querySelectorAll('.js-close-project-create').forEach(button => button.addEventListener('click', () => projectCreateDialog.close()));
+
+// ---- 项目显式登记表管理（顶栏「管理项目」· #1064）----
+const projectManageDialog = $('project-manage-dialog');
+const projectManageBody = $('project-manage-body');
+const projectManageState = {
+  mode: 'list',
+  loading: false,
+  busy: false,
+  authExpired: false,
+  error: '',
+  notice: '',
+  candidates: [],
+  registered: [],
+  selectedKeys: new Set(),
+  confirmRemove: null,
+};
+
+function paintProjectManage() {
+  if (!projectManageBody) return;
+  const sub = $('project-manage-subtitle');
+  if (sub && isMacDevice) {
+    sub.textContent = '按远程安全口径：只从控制台主机扫描出的候选仓库中勾选加入，或将已有项目移出列表（不提供任意路径输入框，移出不删主机文件与仓库）。';
+  }
+  projectManageBody.replaceChildren(renderProjectManageBody(projectManageState, { deviceMode: isMacDevice }));
+}
+
+async function loadProjectManageData({ keepSelection = false } = {}) {
+  projectManageState.loading = true;
+  projectManageState.error = '';
+  paintProjectManage();
+  try {
+    const data = await api('/api/projects/candidates');
+    projectManageState.authExpired = false;
+    projectManageState.candidates = Array.isArray(data?.candidates) ? data.candidates : [];
+    projectManageState.registered = Array.isArray(data?.registered)
+      ? data.registered
+      : state.projects.map(p => ({ name: p.name, path: p.path, source: p.source || 'migrated', activeDagRuns: 0, activeSessions: 0 }));
+    if (!keepSelection) {
+      projectManageState.selectedKeys = new Set();
+    } else {
+      const validKeys = new Set(projectManageState.candidates.filter(c => !c.alreadyRegistered).map(c => c.candidateKey));
+      projectManageState.selectedKeys = new Set([...projectManageState.selectedKeys].filter(k => validKeys.has(k)));
+    }
+  } catch (error) {
+    if (isMacDevice && error?.status === 401) {
+      projectManageState.authExpired = true;
+      projectManageState.error = '设备授权已失效，请重新绑定或解锁控制台后再试。';
+    } else {
+      projectManageState.error = error?.message || '读取项目候选列表失败';
+    }
+    if (!projectManageState.registered.length) {
+      projectManageState.registered = state.projects.map(p => ({ name: p.name, path: p.path, source: p.source || 'migrated', activeDagRuns: 0, activeSessions: 0 }));
+    }
+  } finally {
+    projectManageState.loading = false;
+    paintProjectManage();
+  }
+}
+
+function openProjectManage(initialMode = 'list') {
+  if (!projectManageDialog) return;
+  projectManageState.mode = initialMode;
+  projectManageState.error = '';
+  projectManageState.notice = '';
+  projectManageState.confirmRemove = null;
+  projectManageState.selectedKeys = new Set();
+  projectManageState.registered = state.projects.map(p => ({ name: p.name, path: p.path, source: p.source || 'migrated', activeDagRuns: 0, activeSessions: 0 }));
+  paintProjectManage();
+  if (!projectManageDialog.open) projectManageDialog.showModal();
+  void loadProjectManageData();
+}
+
+async function submitImportProjectCandidates() {
+  const keys = [...projectManageState.selectedKeys];
+  if (!keys.length || projectManageState.busy || projectManageState.authExpired) return;
+  projectManageState.busy = true;
+  projectManageState.error = '';
+  projectManageState.notice = '';
+  paintProjectManage();
+  try {
+    const result = await api('/api/projects/import-candidates', {
+      method: 'POST',
+      body: JSON.stringify({ candidateKeys: keys }),
+    });
+    const addedCount = Array.isArray(result?.added) ? result.added.length : keys.length;
+    for (const item of result?.added || []) {
+      const p = item.path || item.id;
+      state.excludedProjects = (state.excludedProjects || []).filter(x => x !== p);
+    }
+    projectManageState.selectedKeys = new Set();
+    projectManageState.mode = 'list';
+    projectManageState.notice = `✓ 已将 ${addedCount} 个项目加入列表。`;
+    await refresh();
+    await loadProjectManageData();
+    showToast(`已加入 ${addedCount} 个项目`);
+  } catch (error) {
+    if (isMacDevice && error?.status === 401) {
+      projectManageState.authExpired = true;
+      projectManageState.error = '设备授权已失效，请重新绑定或解锁控制台后再试。';
+    } else {
+      projectManageState.error = `✗ ${error?.message || '加入项目失败'}`;
+    }
+  } finally {
+    projectManageState.busy = false;
+    paintProjectManage();
+  }
+}
+
+async function submitConfirmRemoveProject() {
+  const target = projectManageState.confirmRemove;
+  if (!target || projectManageState.busy || projectManageState.authExpired) return;
+  const projectId = target.path || target.id;
+  const hasActive = Number(target.activeDagRuns) > 0 || Number(target.activeSessions) > 0;
+  projectManageState.busy = true;
+  projectManageState.error = '';
+  projectManageState.notice = '';
+  paintProjectManage();
+  try {
+    await api('/api/projects/remove', {
+      method: 'POST',
+      body: JSON.stringify({ project: projectId, ...(hasActive ? { confirmActive: true } : {}) }),
+    });
+    state.createdProjects = state.createdProjects.filter(p => p !== projectId);
+    if (!state.excludedProjects.includes(projectId)) state.excludedProjects.push(projectId);
+    if (state.projectFilter === projectId) state.projectFilter = '';
+    projectManageState.confirmRemove = null;
+    projectManageState.notice = `✓ 已将「${target.name}」移出项目列表（本地文件与仓库均未改动，随时可重新加回）。`;
+    await refresh();
+    await loadProjectManageData();
+    showToast(`已将 ${target.name} 移出列表`);
+  } catch (error) {
+    if (error?.status === 409 && error?.active) {
+      projectManageState.confirmRemove = {
+        ...target,
+        activeDagRuns: Number(error.active.activeDagRuns) || 0,
+        activeSessions: Number(error.active.activeSessions) || 0,
+      };
+    } else if (isMacDevice && error?.status === 401) {
+      projectManageState.authExpired = true;
+      projectManageState.error = '设备授权已失效，请重新绑定或解锁控制台后再试。';
+    } else {
+      projectManageState.error = `✗ ${error?.message || '移出项目失败'}`;
+    }
+  } finally {
+    projectManageState.busy = false;
+    paintProjectManage();
+  }
+}
+
+$('manage-projects-entry')?.addEventListener('click', () => openProjectManage('list'));
+projectManageDialog?.querySelectorAll('.js-close-project-manage').forEach(btn => btn.addEventListener('click', () => projectManageDialog.close()));
+projectManageBody?.addEventListener('change', event => {
+  const input = event.target;
+  if (input?.tagName === 'INPUT' && input.type === 'checkbox' && input.dataset.candidateKey) {
+    if (input.checked) projectManageState.selectedKeys.add(input.dataset.candidateKey);
+    else projectManageState.selectedKeys.delete(input.dataset.candidateKey);
+    paintProjectManage();
+  }
+});
+projectManageBody?.addEventListener('click', event => {
+  const btn = event.target.closest('button[data-action]');
+  if (!btn) return;
+  const action = btn.dataset.action;
+  if (action === 'pm-open-candidates') {
+    projectManageState.mode = 'candidates';
+    projectManageState.confirmRemove = null;
+    projectManageState.notice = '';
+    projectManageState.error = '';
+    void loadProjectManageData({ keepSelection: true });
+    return;
+  }
+  if (action === 'pm-rescan') {
+    projectManageState.notice = '';
+    projectManageState.error = '';
+    void loadProjectManageData({ keepSelection: true });
+    return;
+  }
+  if (action === 'pm-back-list') {
+    projectManageState.mode = 'list';
+    projectManageState.error = '';
+    paintProjectManage();
+    return;
+  }
+  if (action === 'pm-open-create') {
+    projectManageDialog.close();
+    openProjectCreate();
+    return;
+  }
+  if (action === 'pm-import-selected') {
+    void submitImportProjectCandidates();
+    return;
+  }
+  if (action === 'pm-ask-remove') {
+    const projectId = btn.dataset.project;
+    const found = projectManageState.registered.find(p => (p.path || p.id) === projectId)
+      || state.projects.find(p => p.path === projectId);
+    if (found) {
+      projectManageState.notice = '';
+      projectManageState.error = '';
+      projectManageState.confirmRemove = {
+        name: found.name || projectName(projectId),
+        path: found.path || found.id || projectId,
+        activeDagRuns: Number(found.activeDagRuns) || 0,
+        activeSessions: Number(found.activeSessions) || 0,
+      };
+      paintProjectManage();
+    }
+    return;
+  }
+  if (action === 'pm-cancel-remove') {
+    projectManageState.confirmRemove = null;
+    paintProjectManage();
+    return;
+  }
+  if (action === 'pm-confirm-remove') {
+    void submitConfirmRemoveProject();
+  }
+});
 projectCreateName.addEventListener('input', () => { resetProjectCreateFeedback(); createPathPreview(); });
 projectCreateName.addEventListener('keydown', event => { if (event.key === 'Enter' && !projectCreateSubmit.disabled) { event.preventDefault(); submitProjectCreate(false); } });
 projectCreateSubmit.addEventListener('click', () => submitProjectCreate(false));

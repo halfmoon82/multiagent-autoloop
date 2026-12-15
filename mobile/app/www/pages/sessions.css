@@ -406,8 +406,11 @@
 .sessions-permission-actions { display: flex; gap: 0.4rem; }
 .sessions-permission-actions .sessions-design-btn { min-height: 40px; }
 
-/* ---- 新建项目：头部「＋」与 bottom sheet（app-project-create） ---- */
-.sessions-heading { position: relative; padding-right: 3rem; }
+/* ---- 新建项目与管理项目：头部「＋」/「管理项目」与 bottom sheet（app-project-create / #1064） ---- */
+.sessions-heading { position: relative; padding-right: 7.6rem; }
+.sessions-project-manage-btn { position: absolute; top: 0; right: 3.1rem; min-height: 44px; width: auto; margin: 0; padding: 0 0.65rem; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: 0.7rem; background: #fff; color: var(--brand); font-size: 0.76rem; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.sessions-new-project-row { display: grid; gap: 0.4rem; }
+.sessions-new-manage-projects-btn { justify-self: end; width: auto; min-height: 32px; margin: 0; padding: 0.25rem 0.6rem; border: 1px solid var(--line); border-radius: 8px; background: #f4f9f7; color: var(--brand); font-size: 0.72rem; font-weight: 600; }
 .sessions-project-create-btn { position: absolute; top: 0; right: 0; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: 0.7rem; background: #fff; color: var(--brand); cursor: pointer; }
 .sessions-project-create-btn [data-icon] { width: 1.2rem; height: 1.2rem; }
 .project-create-mask { position: fixed; inset: 0; z-index: 40; background: rgba(16, 63, 52, 0.4); }

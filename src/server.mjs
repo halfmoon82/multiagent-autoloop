@@ -24,7 +24,18 @@ import { createDesignConfirmService, DesignConfirmError, isSpokenConfirm } from 
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
 import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
 import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
-import { discoverGitProjects, findProject } from './projects.mjs';
+import {
+  ApprovedProjectsError,
+  collectProjectActivityMap,
+  discoverGitProjects,
+  ensureApprovedProjectsRegistry,
+  findProject,
+  invalidateProjectsCache,
+  readExcludedProjectPaths,
+  registerApprovedProjects,
+  scanProjectCandidates,
+  unregisterApprovedProject,
+} from './projects.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { readDetours, publicDetour } from './detour.mjs';
 import { buildEffectiveRouting } from './effective-routing.mjs';
@@ -579,10 +590,32 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
   return { runs: nextRuns, enrichSig };
 }
 
-// discoverGitProjects 有 30 秒缓存且不对外提供失效入口；换一个带哨兵根目录的调用会使缓存键失配，
-// 下一次真实调用必然重扫，新建的项目因此立即可见。哨兵目录不存在，扫描无副作用。
+function projectRegistryConfig(config) {
+  return { ...config, home: config.root || null, exclude: config.root ? [config.root] : [] };
+}
+
+function knownProjects(config, rules = []) {
+  return discoverGitProjects({
+    roots: config.projectRoots || [],
+    rules,
+    home: config.root || null,
+    exclude: config.root ? [config.root] : [],
+  });
+}
+
+async function ensureKnownProjects(config, rules = []) {
+  if (config.root) {
+    await ensureApprovedProjectsRegistry(
+      { roots: config.projectRoots || [], home: config.root, exclude: [config.root] },
+      { rules, timeoutMs: 1000, bestEffort: true },
+    );
+  }
+  return knownProjects(config, rules);
+}
+
 function invalidateProjectDiscovery(config) {
-  discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
+  invalidateProjectsCache();
+  if (!config.root) discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`], home: null, exclude: [] });
 }
 
 function parseMaxSessionsInput(value) {
@@ -599,7 +632,7 @@ async function continueArchivedSession(config, id, platform) {
   const archived = typeof sessions.listArchivedSummaries === 'function' ? await sessions.listArchivedSummaries() : await sessions.listArchived();
   const record = (Array.isArray(archived) ? archived : archived?.sessions || []).find(item => item?.id === id);
   if (!record) throw new RequestError(404, '会话存档不存在');
-  const known = findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), record.project);
+  const known = findProject(await ensureKnownProjects(config, readRuleOptions(config).rules || []), record.project);
   if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
   if (platform !== undefined && platform !== null && typeof platform !== 'string') throw new RequestError(400, '平台必须是字符串');
   let tieringEnabled = false;
@@ -889,7 +922,14 @@ async function triggerDesignChallengeAction(config, sessionId, { source, expecte
 
 async function startSourceAuditAction(config, body, { source }) {
   const projectRaw = String(body?.project || '').trim();
-  const known = findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }), projectRaw);
+  const rules = readRuleOptions(config).rules || [];
+  const hasExplicitRegistry = Boolean(config.root && existsSync(path.join(config.root, 'approved-projects.json')));
+  const known = findProject(
+    hasExplicitRegistry
+      ? knownProjects(config, rules)
+      : discoverGitProjects({ roots: config.projectRoots || [], rules, home: null, exclude: [] }),
+    projectRaw,
+  );
   if (!projectRaw || !known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
   const sweeper = getOptChainSweeper(config);
   if (!sweeper) throw new RequestError(503, '源码优化体检通道不可用（未配置运行目录）');
@@ -1483,7 +1523,34 @@ async function handleApi(config, req, res, url) {
     });
     return sendCachedJson(req, res, payload, securityHeaders());
   }
-  if (req.method === 'GET' && url.pathname === '/api/projects') return jsonResponse(res, 200, { projects: discoverGitProjects({ roots: config.projectRoots || [], rules: cachedRuleOptions(config).options.rules || [] }), projectsRoot: config.projectsRoot || DEFAULT_PROJECTS_ROOT });
+  if (req.method === 'GET' && url.pathname === '/api/projects') {
+    const rules = cachedRuleOptions(config).options.rules || [];
+    const projects = await ensureKnownProjects(config, rules);
+    const excludedProjects = config.root ? readExcludedProjectPaths(projectRegistryConfig(config), rules) : [];
+    return jsonResponse(res, 200, {
+      projects,
+      projectsRoot: config.projectsRoot || DEFAULT_PROJECTS_ROOT,
+      excludedProjects,
+    });
+  }
+  if (req.method === 'GET' && url.pathname === '/api/projects/candidates') {
+    const rules = cachedRuleOptions(config).options.rules || [];
+    const projects = await ensureKnownProjects(config, rules);
+    const candidates = scanProjectCandidates({
+      roots: config.projectRoots || [],
+      home: config.root || null,
+      exclude: config.root ? [config.root] : [],
+      rules,
+    });
+    const activityMap = await collectProjectActivityMap(projects, config);
+    const registered = projects.map(item => ({
+      name: item.name,
+      path: item.path,
+      source: item.source || 'migrated',
+      ...(activityMap.get(item.path) || { activeDagRuns: 0, activeSessions: 0, activeSchedulingSessions: 0 }),
+    }));
+    return jsonResponse(res, 200, { candidates, registered, scannedAt: new Date().toISOString() });
+  }
   if (req.method === 'GET' && url.pathname === '/api/card-router') {
     if (!config.cardRouting) throw new RequestError(503, '卡片路由不可用（未配置数据目录）');
     return jsonResponse(res, 200, config.cardRouting.status());
@@ -1514,7 +1581,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && (url.pathname === '/api/dag-plan' || url.pathname === '/api/dag-preflight')) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const known = discoverGitProjects({ roots: config.projectRoots || [], rules: cachedRuleOptions(config).options.rules || [] }).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
+    const known = (await ensureKnownProjects(config, cachedRuleOptions(config).options.rules || [])).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     return jsonResponse(res, 200, url.pathname === '/api/dag-plan' ? await config.dagService.preview(known.path, url.searchParams.get('planId')) : config.dagService.preflight(known.path, url.searchParams.get('planId')));
   }
@@ -1657,7 +1724,7 @@ async function handleApi(config, req, res, url) {
     const noModelAgents = cachedNoModelAgents(config, options.agents || []);
     const adapters = Object.fromEntries((options.agents || []).map(agent => [agent.id, agent.adapter]));
     let projects = [];
-    try { projects = discoverGitProjects({ roots: config.projectRoots || [], rules }).map(item => item.path); } catch { projects = []; }
+    try { projects = (await ensureKnownProjects(config, rules)).map(item => item.path); } catch { projects = []; }
     const archive = readArchive({ root: config.root, projects });
     // 最终计费/Token：串行读台账累计（按链词干归属规则），DAG 汇总节点轮次的 Hub 自报用量。
     const pseudoChains = archive.archived.filter(item => item.kind === 'serial').map(item => ({ sourceFile: `${item.source}-serial.json`, project: item.project }));
@@ -1690,7 +1757,7 @@ async function handleApi(config, req, res, url) {
     const filePath = String(url.searchParams.get('path') || '');
     if (!taskId) throw new RequestError(400, '缺少归档任务');
     let projects = [];
-    try { projects = discoverGitProjects({ roots: config.projectRoots || [], rules: (cachedRuleOptions(config).options.rules || []) }).map(entry => entry.path); }
+    try { projects = (await ensureKnownProjects(config, (cachedRuleOptions(config).options.rules || []))).map(entry => entry.path); }
     catch { projects = []; }
     const item = readArchive({ root: config.root, projects }).archived.find(entry => entry.taskId === taskId);
     if (!item) throw new RequestError(404, '归档任务不存在或已失效');
@@ -1948,18 +2015,75 @@ async function handleApi(config, req, res, url) {
   const continueMatch = req.method === 'POST' ? url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/continue$/) : null;
   if (continueMatch) return jsonResponse(res, 201, await continueArchivedSession(config, decodeURIComponent(continueMatch[1]), body.platform));
   if (req.method === 'POST' && url.pathname === '/api/projects') {
-    // 根目录只信服务端配置，不接受请求指定；远端失败后本地已存在，同样让发现缓存失效，项目立即可选。
+    // 根目录只信服务端配置，不接受请求指定；创建成功后写入显式项目登记表（含远端失败但本地已保留的项目）。
     const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd: body.agentsMd === true, directDeploy: body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
     try {
       const created = body.retryRemote === true ? await retryProjectRemote(options) : await createProject(options);
+      if (config.root) {
+        let rules = [];
+        try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+        await registerApprovedProjects(config, [created.path], { source: 'created', rules });
+      }
       invalidateProjectDiscovery(config);
       try { await ensureProjectDagRoutes(config, created.path, { check: config.platformCheck || defaultCheck }); }
       catch (error) { throw new ProjectCreateError('local', 'wiring-failed', `项目已创建并保留，但 DAG 接线失败：${error.message}。修复原因后在平台与模型中重新保存以补接线，不要重新创建项目或远端。`, { status: 503, retryable: true, project: { name: created.name, path: created.path } }); }
       return jsonResponse(res, body.retryRemote === true ? 200 : 201, { project: { name: created.name, path: created.path }, remote: created.remote });
     } catch (error) {
-      if (error instanceof ProjectCreateError && error.project) invalidateProjectDiscovery(config);
+      if (error instanceof ProjectCreateError && error.project?.path) {
+        if (config.root) {
+          let rules = [];
+          try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+          await registerApprovedProjects(config, [error.project.path], { source: 'created', rules }).catch(() => {});
+        }
+        invalidateProjectDiscovery(config);
+      }
       throw error;
     }
+  }
+  if (req.method === 'POST' && url.pathname === '/api/projects/import-candidates') {
+    const keys = Object.keys(body || {});
+    const rawKeys = keys.length === 1 && keys[0] === 'candidateKeys' ? body.candidateKeys : null;
+    if (!Array.isArray(rawKeys) || !rawKeys.length || rawKeys.length > 200 || !rawKeys.every(k => typeof k === 'string' && k.trim())) {
+      throw new RequestError(400, '只允许通过扫描出的 candidateKeys 勾选加入项目');
+    }
+    let rules = [];
+    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    const result = await registerApprovedProjects(projectRegistryConfig(config), rawKeys, { source: 'imported', onlyCandidateKeys: true, rules });
+    for (const added of result.added) {
+      await ensureProjectDagRoutes(config, added.path, { check: config.platformCheck || defaultCheck }).catch(() => {});
+    }
+    invalidateProjectDiscovery(config);
+    return jsonResponse(res, 200, result);
+  }
+  if (req.method === 'POST' && url.pathname === '/api/projects/remove') {
+    const allowed = new Set(['project', 'confirmActive']);
+    if (!body || typeof body !== 'object' || Object.keys(body).some(k => !allowed.has(k))) {
+      throw new RequestError(400, '移出请求参数不合法');
+    }
+    if (body.confirmActive !== undefined && typeof body.confirmActive !== 'boolean') {
+      throw new RequestError(400, 'confirmActive 必须是布尔值');
+    }
+    const wanted = String(body.project || '').trim();
+    if (!wanted) throw new RequestError(400, '缺少要移出的项目');
+    let rules = [];
+    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    const projects = await ensureKnownProjects(config, rules);
+    const target = projects.find(p => p.path === wanted || (p.aliases || []).includes(wanted)) || findProject(projects, wanted);
+    if (!target) throw new RequestError(404, '该项目不在已登记项目列表中');
+    const activityMap = await collectProjectActivityMap([target], config);
+    const active = activityMap.get(target.path) || { activeDagRuns: 0, activeSessions: 0, activeSchedulingSessions: 0 };
+    if ((active.activeDagRuns > 0 || active.activeSessions > 0) && body.confirmActive !== true) {
+      return jsonResponse(res, 409, {
+        error: '该项目当前仍有在途 DAG 或活跃会话；移出列表不会中断任务或删除任何文件，请确认后再移出',
+        code: 'PROJECT_ACTIVE_CONFIRM_REQUIRED',
+        requiresConfirm: true,
+        project: { name: target.name, path: target.path },
+        active,
+      });
+    }
+    const outcome = await unregisterApprovedProject(projectRegistryConfig(config), target.path);
+    invalidateProjectDiscovery(config);
+    return jsonResponse(res, 200, { removed: outcome.removed, active, projects: outcome.projects });
   }
   const workerAction = url.pathname.match(/^\/api\/worker-sessions\/([^/]+)\/(cancel|finish)$/);
   if (req.method === 'POST' && (url.pathname === '/api/worker-sessions' || workerAction)) {
@@ -1975,7 +2099,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/scheduling-sessions') {
     const project = String(body.project || '');
-    const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === project);
+    const known = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).find(item => item.path === project);
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     // 创建流：首轮提示词必填，创建完成前会话不执行任何轮次。
     // design:newsession-default-normal kind 缺省恒为普通会话，不再按首句分类；显式 kind 视为用户手动选择，始终优先。
@@ -1990,7 +2114,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/dag-runs') {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const known = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).find(item => item.path === path.resolve(String(body.project || '')));
+    const known = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).find(item => item.path === path.resolve(String(body.project || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     let createBody = body;
     if (!body.authorizationBasis) {
@@ -2048,7 +2172,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/admin/platform-models/probe') return jsonResponse(res, 200, await runOneClickProbe(config));
   if (req.method === 'PUT' && url.pathname === '/api/admin/platform-models') {
     // DAG 分档规则只为控制台已发现的 Git 项目生成；事件类型由 dagEventType 统一计算（与派发方一致）。
-    const dagProjects = discoverGitProjects({ roots: config.projectRoots || [], rules: readRuleOptions(config).rules || [] }).map(item => item.path);
+    const dagProjects = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).map(item => item.path);
     return jsonResponse(res, 200, await applyPlatformModels(config, body, { check: config.platformCheck || defaultCheck, dagProjects }));
   }
   let match;
@@ -2300,8 +2424,8 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
-      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
-      return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
+      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError || error instanceof ApprovedProjectsError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
+      return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof ApprovedProjectsError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
     } finally {
       if (isWrite) pollProjectionCache.invalidate();
     }
