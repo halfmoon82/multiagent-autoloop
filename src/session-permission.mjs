@@ -134,7 +134,9 @@ function tokenize(command, onWriteRedirect = () => {}) {
     if (ch === "'" || ch === '"') { quote = ch; quoted = true; has = true; continue; }
     if (ch === '\\' && i + 1 < command.length) { text += command[++i]; has = true; continue; }
     if (/\s/.test(ch) && ch !== '\n') { endToken(); continue; }
-    if (';&|\n(){}'.includes(ch)) { endSegment(); continue; }
+    if (';&|\n()'.includes(ch)) { endSegment(); continue; }
+    // POSIX 里 { } 只有独立成词时才是命令分组；词内花括号（如 gh api repos/{owner}/{repo}）属于参数本体。
+    if ((ch === '{' || ch === '}') && !has && (i + 1 === command.length || /[\s;&|\n(){}]/.test(command[i + 1]))) { endSegment(); continue; }
     if (ch === '>' || ch === '<') {
       // 重定向不作为 push refspec；写目标另交工作区裁定，不能随参数一起丢弃。
       if (/^[0-9]+$/.test(text)) { text = ''; has = false; } // fd 数字前缀（`2>` 的 2）不是参数
