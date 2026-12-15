@@ -25,12 +25,13 @@ import { chainRuleNames } from './serial-progress.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
 import { readRuleOptions } from './rules.mjs';
 import { NO_MODEL_ADAPTERS } from './dag-service.mjs';
-import { addBilling } from '../mobile/src/core/billing.mjs';
+import { addBilling, collectUnpricedReasons } from '../mobile/src/core/billing.mjs';
 import { attemptIndex, attachOfficialCostToRuns, hasBillingSnapshot, runBilling } from './official-cost.mjs';
 import { hasMeasuredUsage, normalizeProjectRoot } from './usage-settlement.mjs';
 
 export const LEDGER_FILE = 'chain-usage.json';
 const LEDGER_VERSION = 4;
+const BILLING_STATES = ['subscription', 'priced', 'unavailable', 'unknown'];
 const LEGACY_VERSIONS = new Set([1, 2, 3]);
 const REFRESH_TTL_MS = 30000;
 const BACKFILL_STEP_MS = 5000;   // 未到底时两次深翻之间的最小间隔
@@ -205,8 +206,12 @@ const missingOf = (acc, noModelAgents) => {
 };
 
 const totalsOf = (acc, backfillPending, noModelAgents = new Set()) => {
+  const hasBilling = BILLING_STATES.some(state => acc.billing?.[state] > 0);
+  const billing = hasBilling ? { ...acc.billing } : null;
+  if (billing && !(billing.unavailable > 0)) delete billing.unpricedReasons;
+  if (billing && Array.isArray(billing.unpricedReasons)) billing.unpricedReasons = [...billing.unpricedReasons];
   const totals = {
-    ...(Object.values(acc.billing).some(Boolean) ? { billing: { ...acc.billing } } : {}),
+    ...(billing ? { billing } : {}),
     input: acc.input,
     output: acc.output,
     tokens: acc.input + acc.output,
@@ -473,8 +478,35 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
   };
 
   const checkedBilling = new Set();
+  function syncUnpricedReasons(entry) {
+    delete entry.billing.unpricedReasons;
+    if (!(entry.billing.unavailable > 0)) return;
+    const rebuilt = { billing: {} };
+    let trackedUnavailable = 0;
+    for (const rec of Object.values(entry.billingByRun || {})) {
+      const count = rec?.billing?.unavailable > 0 ? rec.billing.unavailable : 0;
+      if (!count) continue;
+      trackedUnavailable += count;
+      addBilling(rebuilt, rec.billing);
+    }
+    if (entry.billing.unavailable > trackedUnavailable) {
+      addBilling(rebuilt, { unavailable: entry.billing.unavailable - trackedUnavailable });
+    }
+    if (rebuilt.billing.unpricedReasons?.length) {
+      entry.billing.unpricedReasons = rebuilt.billing.unpricedReasons;
+    }
+  }
+
   function recordBilling(entry, id, fields, rawCost, attempts, agent, counted) {
-    const billing = fields?.billing || {};
+    const rawBilling = fields?.billing || {};
+    const billing = {};
+    for (const key of BILLING_STATES) {
+      if (rawBilling[key] > 0) billing[key] = rawBilling[key];
+    }
+    if (billing.unavailable > 0) {
+      const reasons = collectUnpricedReasons(fields, rawBilling);
+      if (reasons.length) billing.unpricedReasons = reasons;
+    }
     const amount = fields?.officialCost?.amount ?? null;
     const missing = !rawCost && Boolean(billing.unknown || billing.unavailable);
     const next = { billing, amount, missing, rawCost, attempts, agent };
@@ -485,11 +517,15 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
     }
     checkedBilling.add(id);
     if (JSON.stringify(previous) === JSON.stringify(next)) return;
-    for (const [key, n] of Object.entries(previous?.billing || {})) {
+    for (const key of BILLING_STATES) {
+      const n = previous?.billing?.[key];
+      if (!(n > 0)) continue;
       entry.billing[key] = Math.max(0, (entry.billing[key] || 0) - n);
       if (!entry.billing[key]) delete entry.billing[key];
     }
-    addBilling(entry, billing);
+    for (const key of BILLING_STATES) {
+      if (billing[key] > 0) entry.billing[key] = (entry.billing[key] || 0) + billing[key];
+    }
     entry.officialCost += (amount ?? 0) - (previous?.amount ?? 0);
     entry.officialCostReported = Boolean(entry.billing.priced);
     if (!entry.officialCostReported) entry.officialCost = 0;
@@ -498,6 +534,7 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
     entry.missingCostRounds = Math.max(0, entry.missingCostRounds + delta);
     if (agent && delta) entry.missingByAgent[agent] = Math.max(0, (entry.missingByAgent[agent] || 0) + delta);
     entry.billingByRun[id] = next;
+    syncUnpricedReasons(entry);
     dirty = true; wroteSinceChange = false;
   }
   const fetchState = before => hubRequest(config, '/v1/state' + (before == null ? '' : `?before=${before}`), { cacheMs: 0 });

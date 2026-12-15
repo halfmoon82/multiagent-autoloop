@@ -18,6 +18,9 @@ const runs = modes.map((mode, i) => {
   if (id === 2) writeFileSync(path.join(dir, 'stdout-1.log'), JSON.stringify({ type: 'result', billingUsage: {
     version: 1, provider: 'openai', rows: [{ model: 'gpt-6.1-sol', usage: { input_tokens: 100000, output_tokens: 10000, cached_input_tokens: 25000, cache_write_input_tokens: 0 } }],
   } }));
+  if (id === 3) writeFileSync(path.join(dir, 'stdout-1.log'), JSON.stringify({ type: 'result', billingUsage: {
+    version: 1, provider: 'openai', rows: [{ model: 'gpt-6.1-sol-alias', usage: { input_tokens: 10000, output_tokens: 1000, cached_input_tokens: 0, cache_write_input_tokens: 0 } }],
+  } }));
   const at = new Date().toISOString();
   return { id, state: 'done', claimedAt: at, finishedAt: at, createdAt: at, attempts: 1, rule: '费用核对', agent: 'fixture', summary: '费用示例 ' + id, usage: { cost: 2, input: 10 }, events: [] };
 });
@@ -30,7 +33,7 @@ let browser;
 try {
   browser = await chromium.launch({ channel: 'chrome' });
   const page = await browser.newPage();
-  const labels = ['实报 $8.00', '套餐用量', '官价估算 $0.25', '无法计算', '计费方式未确定'];
+  const labels = ['实报 $8.00', '套餐用量', '官价估算 $0.25', '1 轮无法估算（模型别名 gpt-6.1-sol-alias 无官价），实际更高', '计费方式未确定'];
   for (const surface of ['web', 'app']) {
     if (surface === 'web') await page.goto(url);
     else {

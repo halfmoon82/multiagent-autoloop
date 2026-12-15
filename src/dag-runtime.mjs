@@ -29,6 +29,7 @@ import { collectHubRuns, withHubUsage } from './dag-service.mjs';
 import { readRuleOptions } from './rules.mjs';
 import { attachOfficialCostToNodeRuns } from './official-cost.mjs';
 import { resolveRunModel } from './run-model.mjs';
+import { collectUnpricedReasons } from '../mobile/src/core/billing.mjs';
 
 export { dagEventType } from './dag-routing.mjs';
 
@@ -362,10 +363,8 @@ function aggregateReportUsage(rootRun, nodeRuns = []) {
         if (offObj?.modelBasis === 'configured' || offObj?.configuredModelFallback) configuredFallbackRounds += 1;
         else actualEstimateRounds += 1;
       }
-      if (u.unpricedReason === 'alias-unpriced') {
-        unpricedReasons.add(u.unpricedModel ? `模型别名 ${u.unpricedModel} 无官价` : '模型别名无官价');
-      } else if (u.unpricedReason === 'model-missing') {
-        unpricedReasons.add('缺少模型证据');
+      for (const reasonText of collectUnpricedReasons(u)) {
+        unpricedReasons.add(reasonText);
       }
     }
     if (isRound && !noModel) {
