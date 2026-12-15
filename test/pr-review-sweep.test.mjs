@@ -28,7 +28,7 @@ const RULES = [
   { name: 'PR返工', cwd: '/p', when: { source: 'local', types: ['chain.pr.rework'] } },
 ];
 
-function makePrClaimRig({ head = 'sha1', initialHolder = null, clock = { t: T0 } } = {}) {
+function makePrClaimRig({ head = 'sha1', initialHolder = null, clock = { t: T0 }, ttlMs } = {}) {
   const comments = initialHolder
     ? [{ body: claimMarker({ holder: initialHolder, head, state: 'active' }), createdAt: new Date(clock.t - 60_000).toISOString() }]
     : [];
@@ -43,14 +43,14 @@ function makePrClaimRig({ head = 'sha1', initialHolder = null, clock = { t: T0 }
     }
     throw new Error(`unexpected gh ${args.join(' ')}`);
   };
-  const claims = createReviewClaims({ runner, now: () => clock.t });
+  const claims = createReviewClaims({ runner, now: () => clock.t, ...(ttlMs ? { ttlMs } : {}) });
   return { comments, claims };
 }
 
-function makeSweeperRig({ initialHolder = null, cancelRun = null } = {}) {
+function makeSweeperRig({ initialHolder = null, cancelRun = null, ttlMs } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'pr-review-sweep-938-'));
   const clock = { t: T0 };
-  const claimRig = makePrClaimRig({ initialHolder, clock });
+  const claimRig = makePrClaimRig({ initialHolder, clock, ttlMs });
   const posted = [];
   const woken = [];
   const logs = [];
@@ -123,6 +123,8 @@ test('运行中 run 与非 Hub 占位照旧保护；僵死取消时按真实 hol
   const rig = makeSweeperRig({
     initialHolder: 'hub-pr-review-8200-1',
     cancelRun: async id => { cancelled.push(id); },
+    // 僵死阈值 45 分钟 > 默认占位有效期 30 分钟；此用例要覆盖「占位仍有效时按真实 holder 释放」，故放宽 TTL
+    ttlMs: 3 * 60 * 60_000,
   });
   await rig.sweeper.sweep();
   // 运行中（未超僵死阈值）→ 绝不释放
