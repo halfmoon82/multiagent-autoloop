@@ -83,7 +83,13 @@ async function readJsonWithSignal(response, signal) {
   const cancelReader = () => { reader.cancel().catch(() => {}); };
   try {
     while (true) {
-      const { done, value } = await readWithSignal(reader.read(), signal, cancelReader);
+      let part;
+      try { part = await readWithSignal(reader.read(), signal, cancelReader); }
+      catch (error) {
+        if (signal?.aborted) throw error;
+        throw Object.assign(new Error('响应体传输中断', { cause: error }), { code: 'RESPONSE_STREAM_ERROR' });
+      }
+      const { done, value } = part;
       if (done) break;
       if (value) {
         const buf = Buffer.from(value);
@@ -160,12 +166,20 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         const options = {
           method: request.method === 'HEAD' ? 'GET' : request.method, headers, redirect: 'error', signal, ...body,
         };
-        let response;
-        try {
-          response = await fetchImpl(target, options);
-        } catch (error) {
-          if (request.method !== 'GET' || signal.aborted) throw error;
-          response = await fetchImpl(target, options);
+        let response, payload, jsonRead = false;
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            response = await fetchImpl(target, options);
+            const type = response.headers.get('content-type') || '';
+            if (request.method === 'GET' && response.ok && !download && !pluginFrame && /^application\/json(?:;|$)/i.test(type)) {
+              payload = await readJsonWithSignal(response, signal);
+              jsonRead = true;
+            }
+            break;
+          } catch (error) {
+            if (request.method !== 'GET' || signal.aborted || attempt > 0 || (response && error.code !== 'RESPONSE_STREAM_ERROR')) throw error;
+            response = null;
+          }
         }
         if (request.method === 'HEAD') {
           await response.body?.cancel();
@@ -200,7 +214,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           return fail(404, '当前控制台版本尚未提供 Mac 插件接口，请更新控制台服务');
         }
         if (!binary) {
-          const payload = await readJsonWithSignal(response, signal);
+          if (!jsonRead) payload = await readJsonWithSignal(response, signal);
           return Response.json(payload, { status: response.status, headers: {
             'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
           } });
