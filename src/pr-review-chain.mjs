@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
+import { nodeTier } from './dag-tier.mjs';
 import { fileURLToPath } from 'node:url';
 
 export const REVIEW_RULE = 'PR独立审阅';
@@ -197,6 +198,22 @@ export function reviewRoundsExhausted(round) {
 // 保证「生成的规则」=「投递的事件」。项目已有自己的 <前缀>.pr.review 规则（本仓库的 chain.pr.review、
 // 留学辅导的 liuxue.pr.review）时沿用它，不再生成。
 const PR_SUFFIX = '.pr.review';
+export function prDispatchTier(files, role) {
+  if (!Array.isArray(files) || files.length === 0 || files.some(file => typeof file !== 'string' || !file)) throw new Error('PR 文件清单缺失或可能不完整，无法判定派发档位');
+  return nodeTier({ files }, role === 'review' ? 'review' : 'dev');
+}
+
+export function tieredPrType(type, tier) {
+  const suffix = `.${tier}`;
+  return type.length + suffix.length <= 64 ? type + suffix : `${type.slice(0, 64 - suffix.length - 9)}-${sha(type).slice(0, 8)}${suffix}`;
+}
+
+export function prDispatchType(rules, baseType, tier) {
+  const type = tieredPrType(baseType, tier);
+  if (rules.some(rule => rule.when?.types?.includes(type))) return type;
+  if (rules.some(rule => (rule.when?.types?.includes(baseType) && /-tier-(light|standard|heavy)$/.test(rule.to || '')) || ['light', 'standard', 'heavy'].some(level => rule.when?.types?.includes(tieredPrType(baseType, level))))) throw new Error(`PR 派发缺少 ${tier} 档规则`);
+  return baseType;
+}
 const seg = value => String(value).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
 export function prChainEventType(project, role) {
   let slug = seg(path.basename(String(project)));

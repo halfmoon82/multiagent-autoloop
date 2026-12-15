@@ -159,9 +159,9 @@ test('project PR review routes: generated per project, existing project-owned ch
   const review = resolvePrRoute(first.rules, '/projects/old');
   assert.equal(review.reviewType, prChainEventType('/projects/old', 'review'));
   assert.equal(review.reworkType, prChainEventType('/projects/old', 'rework'));
-  assert.equal(first.rules.find(rule => rule.name === review.reviewRule).to, 'claude', '执行者沿用本仓库「PR独立审阅」的配置');
+  assert.equal(first.agents[first.rules.find(rule => rule.name === review.reviewRule).to].use, 'command', '旧事件经分档路由进入当前配置');
   assert.equal(resolvePrRoute(first.rules, '/projects/liuxue').reviewType, 'liuxue.pr.review', '专属规则沿用，不再生成');
   assert.equal(resolvePrRoute(first.rules, '/control').reviewType, 'chain.pr.review');
-  assert.equal(first.rules.filter(rule => /^PR(独立审阅|返工)·/.test(rule.name)).length, 2, '只给没有审阅规则的 /projects/old 生成一对');
+  assert.equal(first.rules.filter(rule => /^PR(独立审阅|返工)·/.test(rule.name) && !rule.name.includes('·pr-tier-')).length, 2, '只给没有审阅规则的 /projects/old 生成一对');
   assert.deepEqual(buildRules(first, input, { dagProjects: ['/projects/old', '/projects/liuxue', '/control'] }), first, '重复保存不变');
 });
