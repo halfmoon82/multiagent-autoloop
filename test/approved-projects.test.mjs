@@ -670,3 +670,34 @@ test('⑧ P2 回归：AGENT_AUTOLOOP_HOME 指向已有 approved-projects.json �
   assert.equal(run.status, 0, `projects.test.mjs 在 AGENT_AUTOLOOP_HOME 指向已有登记表时应全绿:\n${run.stdout}\n${run.stderr}`);
   assert.equal(readFileSync(registryFile, 'utf8'), seededJson, '外部 AGENT_AUTOLOOP_HOME/approved-projects.json 不得被测试改写');
 });
+
+test('⑨ P1 回归：首次迁移与未落盘只读视图不收 roots 外的控制面仓库（规则 cwd 指向控制台仓库），但保留 roots 外被业务规则引用的项目；不依赖当前检出位置', async t => {
+  const workDir = tmp('ap-ctrl-plane-');
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+  const runtimeHome = path.join(workDir, 'runtime');
+  const projectsRoot = path.join(workDir, 'projects');
+  const projAlpha = path.join(projectsRoot, 'alpha-service');
+  initRealRepo(projAlpha);
+  mkdirSync(path.join(runtimeHome, 'app'), { recursive: true });
+  // 控制面仓库建在临时目录（非 .worktrees 路径），模拟主检出 / CI 中控制台规则 cwd 指向的控制台仓库
+  const consoleRepo = path.join(workDir, 'console-checkout');
+  initRealRepo(consoleRepo, {
+    'package.json': JSON.stringify({ name: 'multiagent-autoloop' }),
+    'src/server.mjs': '// stub\n',
+  });
+  const outsideBiz = path.join(workDir, 'outside-biz');
+  initRealRepo(outsideBiz);
+  const rules = [
+    { name: 'coord', when: { source: 'console', types: ['scheduling.message'] }, to: 'codex', cwd: consoleRepo, prompt: 'x' },
+    { name: 'biz', when: { source: 'console', types: ['task.run'] }, to: 'codex', cwd: outsideBiz, prompt: 'x' },
+  ];
+  const options = { roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome], rules };
+  const registryFile = path.join(runtimeHome, APPROVED_PROJECTS_FILE);
+
+  assert.deepEqual(discoverGitProjects(options).map(p => p.path), [projAlpha, outsideBiz], '未落盘只读视图不得收控制面仓库');
+  assert.equal(existsSync(registryFile), false);
+
+  await ensureApprovedProjectsRegistry({ roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome] }, { rules });
+  const saved = JSON.parse(readFileSync(registryFile, 'utf8'));
+  assert.deepEqual(saved.projects.map(p => p.path), [projAlpha, outsideBiz], '首次迁移快照不得收控制面仓库');
+});

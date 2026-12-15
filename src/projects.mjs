@@ -39,6 +39,14 @@ function linkedWorktreeMain(dir) {
     return match ? realOf(path.resolve(dir, match[1])) : null;
   } catch { return null; }
 }
+// 与 dag-wiring.mjs 同口径的控制台安装特征
+function hasConsoleInstallSignature(dir) {
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    if (!['multiagent-autoloop', 'nomoto'].includes(pkg?.name)) return false;
+    return existsSync(path.join(dir, 'src', 'server.mjs')) || existsSync(path.join(dir, 'scripts', 'sched-action.mjs'));
+  } catch { return false; }
+}
 const inside = (dir, root) => dir === root || dir.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
 function isValidGitWorkspace(dir) {
@@ -300,6 +308,8 @@ function buildInitialMigrationProjects({ roots = [], rules = [], runtimeHome, ex
     if (!isValidGitWorkspace(key)) continue;
     const existing = found.get(real);
     if (!existing) {
+      // roots 外的控制台仓库只是控制面规则（调度/动作执行）的运行目录，不是最初已批准的业务项目
+      if (hasConsoleInstallSignature(key)) continue;
       found.set(real, { name: path.basename(key), path: key, aliases: [] });
       continue;
     }
