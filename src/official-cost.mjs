@@ -5,6 +5,7 @@ import { calculateProviderCost, PRICE_DATE, OPENAI_PRICE_SOURCE, SHORT_CONTEXT_M
 import { ClaudeUsageCollector, extractProviderUsage, nativeClaudeBillingUsage, nativeGoogleBillingUsage } from './provider-usage.mjs';
 import { canonicalPlatformFromHint, extractRunUsageFromLogs } from './hub-acp-usage.mjs';
 import { codexSessionBases, resolveRunModel } from './run-model.mjs';
+import { attachUnpricedReasons, DEFAULT_UNPRICED_REASON, formatUnpricedReason } from '../mobile/src/core/billing.mjs';
 
 export const OFFICIAL_COST_PRICE_DATE = PRICE_DATE;
 export const OFFICIAL_COST_SOURCE = OPENAI_PRICE_SOURCE;
@@ -385,6 +386,8 @@ function priceAttempts(attempts, { root, homeDir, actualModel = null, resolveAct
   let usedConfiguredFallback = false;
   let unpricedReason = null;
   let unpricedModel = null;
+  const unpricedReasons = new Set();
+  let unpricedWithoutReason = false;
   const sources = new Map();
   const seen = new Map();
   let lazyActual = actualModel;
@@ -402,9 +405,15 @@ function priceAttempts(attempts, { root, homeDir, actualModel = null, resolveAct
     const outcome = priceSingleAttempt(attempt, { root, homeDir, resolveActualModel: getActual, configuredModel, platformHint, seen });
     if (!outcome.priced) {
       unpricedPaygAttempts += 1;
-      if (!unpricedReason && outcome.unpricedReason) {
-        unpricedReason = outcome.unpricedReason;
-        unpricedModel = outcome.unpricedModel || null;
+      if (outcome.unpricedReason) {
+        if (!unpricedReason) {
+          unpricedReason = outcome.unpricedReason;
+          unpricedModel = outcome.unpricedModel || null;
+        }
+        const reasonText = formatUnpricedReason(outcome.unpricedReason, outcome.unpricedModel);
+        if (reasonText) unpricedReasons.add(reasonText);
+      } else {
+        unpricedWithoutReason = true;
       }
       continue;
     }
@@ -414,6 +423,9 @@ function priceAttempts(attempts, { root, homeDir, actualModel = null, resolveAct
     if (outcome.priced.usedConfiguredFallback) usedConfiguredFallback = true;
     for (const m of outcome.priced.models) models.add(m);
     for (const [k, v] of outcome.priced.sources) sources.set(k, v);
+  }
+  if (unpricedReasons.size > 0 && unpricedWithoutReason) {
+    unpricedReasons.add(DEFAULT_UNPRICED_REASON);
   }
 
   const officialCost = completed ? {
@@ -436,6 +448,7 @@ function priceAttempts(attempts, { root, homeDir, actualModel = null, resolveAct
     unpricedPaygAttempts,
     unpricedReason,
     unpricedModel,
+    unpricedReasons: [...unpricedReasons],
   };
 }
 
@@ -532,10 +545,13 @@ export function runBilling({
       officialCost.missingAttempts = missingAttempts;
     }
   }
+  if (billing.unavailable && pricedOutcome?.unpricedReasons?.length) {
+    attachUnpricedReasons(billing, pricedOutcome.unpricedReasons);
+  }
   return {
     billing,
     ...(officialCost ? { officialCost } : {}),
-    ...(!officialCost && pricedOutcome?.unpricedReason ? {
+    ...(billing.unavailable && pricedOutcome?.unpricedReason ? {
       unpricedReason: pricedOutcome.unpricedReason,
       ...(pricedOutcome.unpricedModel ? { unpricedModel: pricedOutcome.unpricedModel } : {}),
     } : {}),

@@ -37,7 +37,7 @@ test('immutable attempt evidence determines four states, raw cost and retry cove
     const labels = projected.map(r => format(r));
     assert.match(labels[0], /套餐用量/);
     assert.match(labels[1], /openai-standard-api.*2026-12-09/);
-    assert.match(labels[2], /按量.*无法计算/);
+    assert.match(labels[2], /1 轮无法估算（缺用量记录），实际更高/);
     assert.match(labels[3], /计费方式未确定/);
     for (const i of [0, 2, 3]) assert.doesNotMatch(labels[i], /官价估算/);
   }
@@ -70,6 +70,12 @@ test('Web and App distinguish all four states in existing run, project, overview
     web.projectUsageText('项目今日', totals), mobile.projectUsageText('项目累计', totals),
     dag.formatUsage(dag.sumUsage([{ usage }])), mobile.formatUsage(mobile.sumUsage([{ usage }])),
     mobile.chainUsageText(totals), mobile.archiveUsageText(totals), archiveUsageLabel(totals)]) {
-    for (const phrase of ['套餐用量', '官价估算 $0.25', '无法计算', '计费方式未确定', '$8.00']) assert.ok(label.includes(phrase), label);
+    for (const phrase of ['套餐用量', '官价估算 $0.25', '1 轮无法估算（缺用量记录），实际更高', '计费方式未确定', '$8.00']) assert.ok(label.includes(phrase), label);
   }
+  const pricedWithAlias = { officialCost: { amount: 0.25 }, billing: { priced: 1, unavailable: 1 }, unpricedReason: 'alias-unpriced', unpricedModel: 'X' };
+  assert.equal(web.billingText({ usage: pricedWithAlias }), '官价估算 $0.25 · 1 轮无法估算（模型别名 X 无官价），实际更高');
+  assert.equal(billingText({ usage: pricedWithAlias }), '官价估算 $0.25 · 1 轮无法估算（模型别名 X 无官价），实际更高');
+  const twoNoReason = { billing: { unavailable: 2 } };
+  assert.equal(web.billingText({ usage: twoNoReason }), '2 轮无法估算（缺用量记录）');
+  assert.equal(billingText({ usage: twoNoReason }), '2 轮无法估算（缺用量记录）');
 });
