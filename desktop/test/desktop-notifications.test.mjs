@@ -183,10 +183,11 @@ function createFakeElectron({ userDataDir = null } = {}) {
     BrowserWindow: FakeBrowserWindow,
     WebContentsView: class {
       constructor() {
+        this.lastBounds = null;
         this.webContents = { on() {}, loadURL: async () => {}, isDestroyed: () => false, send() {} };
       }
       setVisible() {}
-      setBounds() {}
+      setBounds(bounds) { this.lastBounds = bounds; }
     },
     Tray: FakeTray,
     Notification: FakeNotification,
@@ -221,6 +222,7 @@ test('原生 Swift 通知权限探针源码存在、不触发授权弹窗，无 
   const source = readFileSync(swiftPath, 'utf8');
   assert.match(source, /UNUserNotificationCenter/);
   assert.match(source, /getNotificationSettings/);
+  assert.match(source, /alertStyle/);
   assert.doesNotMatch(source, /requestAuthorization/, '探针只读查询权限，不得弹额外授权请求');
 
   const tmp = makeTempDir('nomoto-swift-probe-');
@@ -235,6 +237,7 @@ test('原生 Swift 通知权限探针源码存在、不触发授权弹窗，无 
   assert.ok(['granted', 'denied', 'unknown'].includes(parsed.permission));
   assert.equal(parsed.permission, 'unknown', '无 .app bundle 时应诚实返回 unknown 而非假定 granted');
   assert.equal(parsed.authorizationStatus, 'noBundleIdentifier');
+  assert.equal(parsed.alertStyle, 'unknown');
 
   // 置于带 CFBundleIdentifier 的最小 .app 包内并用同一标识签名：首次未授权（notDetermined）不得映射为 unknown
   const testBundleId = `cool.autoloop.nomoto.probe-test-${process.pid}`;
@@ -266,6 +269,132 @@ test('原生 Swift 通知权限探针源码存在、不触发授权弹窗，无 
   assert.notEqual(bundledParsed.permission, 'unknown', 'notDetermined 必须与读不到区分，不得映射为 unknown');
   assert.equal(bundledParsed.permission, 'denied', 'notDetermined 应按既有三态口径映射到 denied（未授权）以引导首次授权');
   assert.equal(bundledParsed.bundleIdentifier, testBundleId);
+  assert.ok(['none', 'banner', 'alert', 'unknown'].includes(bundledParsed.alertStyle), `探针应回传合法 alertStyle，实际: ${bundledParsed.alertStyle}`);
+});
+
+test('通知样式 alertStyle=banner 时提示改为常驻，alert/none/缺失时不提示，且不回归三态映射与壳/菜单同步', async t => {
+  const bannerParsed = parseNativePermissionOutput(JSON.stringify({
+    permission: 'granted',
+    authorizationStatus: 'authorized',
+    alertSetting: 'enabled',
+    soundSetting: 'enabled',
+    alertStyle: 'banner',
+  }));
+  assert.equal(bannerParsed.permission, 'granted');
+  assert.equal(bannerParsed.alertStyle, 'banner');
+
+  const bannerDesc = describeNotificationPermission(bannerParsed);
+  assert.equal(bannerDesc.state, 'granted');
+  assert.equal(bannerDesc.alertStyle, 'banner');
+  assert.equal(bannerDesc.actionLabel, '打开系统通知设置');
+  assert.match(bannerDesc.bannerText, /通知会自动消失，可在系统设置把 NoMoTo 改为常驻/);
+  assert.match(bannerDesc.trayLabel, /通知：已授权/);
+  assert.match(bannerDesc.trayLabel, /通知会自动消失，可在系统设置把 NoMoTo 改为常驻/);
+  assert.equal(bannerDesc.isAlert, true);
+
+  const bannerByArgs = describeNotificationPermission('granted', { alertStyle: 'banner' });
+  assert.match(bannerByArgs.bannerText, /通知会自动消失，可在系统设置把 NoMoTo 改为常驻/);
+
+  // alert / none / 缺失 / 无法识别时均不提示且不当作异常
+  for (const rawStyle of ['alert', 'none', undefined, '', 'unexpected']) {
+    const parsed = parseNativePermissionOutput(JSON.stringify({
+      permission: 'granted',
+      authorizationStatus: 'authorized',
+      alertSetting: 'enabled',
+      soundSetting: 'enabled',
+      ...(rawStyle !== undefined ? { alertStyle: rawStyle } : {}),
+    }));
+    const expectedStyle = rawStyle === 'alert' || rawStyle === 'none' ? rawStyle : 'unknown';
+    assert.equal(parsed.alertStyle, expectedStyle);
+    const desc = describeNotificationPermission(parsed);
+    assert.equal(desc.state, 'granted');
+    assert.equal(desc.bannerText, '', `alertStyle=${String(rawStyle)} 不应提示改为常驻`);
+    assert.equal(desc.trayLabel, 'NoMoTo 桌面端 · 通知：已授权');
+    assert.equal(desc.isAlert, false);
+  }
+
+  // denied / unknown 下即使带 alertStyle=banner 仍保持原有权限三态文案，不混入常驻提示
+  const deniedBanner = describeNotificationPermission('denied', { alertStyle: 'banner' });
+  assert.equal(deniedBanner.state, 'denied');
+  assert.match(deniedBanner.bannerText, /未授权/);
+  assert.doesNotMatch(deniedBanner.bannerText, /改为常驻/);
+  const unknownBanner = describeNotificationPermission('unknown', { alertStyle: 'banner' });
+  assert.equal(unknownBanner.state, 'unknown');
+  assert.match(unknownBanner.bannerText, /无法确认通知权限/);
+  assert.doesNotMatch(unknownBanner.bannerText, /改为常驻/);
+
+  // 壳层通知权限状态行文案与横幅显隐同步（复用既有横幅与「打开系统通知设置」入口）
+  const shellBanner = formatShellPermissionState('granted', 'tabs', { alertStyle: 'banner' });
+  assert.equal(shellBanner.state, 'granted');
+  assert.equal(shellBanner.showBanner, true);
+  assert.match(shellBanner.bannerText, /通知会自动消失，可在系统设置把 NoMoTo 改为常驻/);
+  assert.equal(shellBanner.actionLabel, '打开系统通知设置');
+  for (const style of ['alert', 'none', 'unknown', undefined]) {
+    const view = formatShellPermissionState('granted', 'tabs', style ? { alertStyle: style } : null);
+    assert.equal(view.showBanner, false, `shell alertStyle=${String(style)} 不应显示横幅`);
+    assert.equal(view.bannerText, '');
+  }
+
+  // 主进程集成：探针返回 banner -> 权限详情/菜单栏/状态快照透传并提示；改为 alert 后自动消除提示
+  const dir = makeTempDir('nomoto-notify-style-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '主力控制台' });
+  t.after(async () => { await server.close(); });
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '主力控制台',
+  });
+
+  const fake = createFakeElectron({ userDataDir: dir });
+  let nextProbe = {
+    permission: 'granted',
+    authorizationStatus: 'authorized',
+    alertSetting: 'enabled',
+    soundSetting: 'enabled',
+    alertStyle: 'banner',
+    source: 'native-probe',
+  };
+  const app = createDesktopApp({
+    bindingStore,
+    electron: fake.electron,
+    pollIntervalMs: 0,
+    authenticate: async () => true,
+    checkNotificationPermission: () => nextProbe,
+    dataDir: dir,
+  });
+  await app.start();
+  await app.unlock();
+
+  assert.equal(app.getStateSnapshot().notificationPermission, 'granted');
+  assert.equal(app.getStateSnapshot().notificationPermissionDetail.alertStyle, 'banner');
+  const tabWithBanner = app.tabManager.getTab(con.id);
+  assert.ok(tabWithBanner?.view?.lastBounds, '已打开控制台标签应设置视图边界');
+  const yWithBanner = tabWithBanner.view.lastBounds.y;
+  assert.ok(
+    fake.getTray().menu.template.some(item => item.label?.includes('通知会自动消失，可在系统设置把 NoMoTo 改为常驻')),
+    'alertStyle=banner 时菜单栏权限状态行应包含改为常驻提示',
+  );
+
+  // 切到 alert 后刷新（权限仍为 granted，仅 alertStyle 变化），应同步撤销提示并回收横幅高度
+  nextProbe = {
+    permission: 'granted',
+    authorizationStatus: 'authorized',
+    alertSetting: 'enabled',
+    soundSetting: 'enabled',
+    alertStyle: 'alert',
+    source: 'native-probe',
+  };
+  await app.notifier.refreshNotificationPermission();
+  assert.equal(app.getStateSnapshot().notificationPermissionDetail.alertStyle, 'alert');
+  assert.ok(tabWithBanner.view.lastBounds.y < yWithBanner, '切回 alert 后应回收横幅占位高度');
+  assert.ok(
+    !fake.getTray().menu.template.some(item => item.label?.includes('改为常驻')),
+    'alertStyle=alert 时菜单栏不应再显示改为常驻提示',
+  );
+  assert.ok(fake.getTray().menu.template.some(item => item.label === 'NoMoTo 桌面端 · 通知：已授权'));
 });
 
 test('三态映射契约：authorized→granted、denied→denied、notDetermined→denied（不归为 unknown），读不到仍为 unknown', async t => {

@@ -9,6 +9,8 @@ export const DEFAULT_NOTIFICATION_SOUND = 'Glass';
 export const MAX_DELIVERY_LOG_ENTRIES = 200;
 export const MAX_ACTIVE_NOTIFICATIONS = MAX_DELIVERY_LOG_ENTRIES;
 export const PERMISSION_STATES = Object.freeze(['granted', 'denied', 'unknown']);
+export const NOTIFICATION_ALERT_STYLES = Object.freeze(['none', 'banner', 'alert', 'unknown']);
+export const BANNER_PERSISTENT_HINT = '通知会自动消失，可在系统设置把 NoMoTo 改为常驻';
 const VALID_SESSION_TYPES = new Set(['normal', 'scheduling', 'design']);
 const INVALID_ROUTE_MESSAGE = '该通知对应的目标已失效或不受支持，未能打开对应页面。';
 
@@ -35,22 +37,44 @@ export function normalizeNotificationPermission(value) {
   return 'unknown';
 }
 
-export function describeNotificationPermission(permission) {
-  const state = normalizeNotificationPermission(permission);
+export function normalizeNotificationAlertStyle(value) {
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (raw === 'none' || raw === 'banner' || raw === 'alert') return raw;
+  return 'unknown';
+}
+
+export function describeNotificationPermission(permission, detail = null) {
+  const isDetailArg = Boolean(permission && typeof permission === 'object' && !Array.isArray(permission));
+  const sourceDetail = isDetailArg
+    ? permission
+    : (detail && typeof detail === 'object' && !Array.isArray(detail) ? detail : null);
+  const fromAuthStatus = isDetailArg && sourceDetail?.authorizationStatus
+    ? normalizeNotificationPermission(sourceDetail.authorizationStatus)
+    : 'unknown';
+  const fromPerm = normalizeNotificationPermission(
+    isDetailArg ? (sourceDetail.permission ?? sourceDetail.status) : permission,
+  );
+  const state = isDetailArg && fromAuthStatus !== 'unknown' ? fromAuthStatus : fromPerm;
+  const alertStyle = normalizeNotificationAlertStyle(sourceDetail?.alertStyle);
   if (state === 'granted') {
+    const isTemporaryBanner = alertStyle === 'banner';
     return {
       state: 'granted',
+      alertStyle,
       shortLabel: '已授权',
       label: '通知：已授权',
-      trayLabel: 'NoMoTo 桌面端 · 通知：已授权',
-      bannerText: '',
+      trayLabel: isTemporaryBanner
+        ? `NoMoTo 桌面端 · 通知：已授权（${BANNER_PERSISTENT_HINT}）`
+        : 'NoMoTo 桌面端 · 通知：已授权',
+      bannerText: isTemporaryBanner ? `${BANNER_PERSISTENT_HINT}。` : '',
       actionLabel: '打开系统通知设置',
-      isAlert: false,
+      isAlert: isTemporaryBanner,
     };
   }
   if (state === 'denied') {
     return {
       state: 'denied',
+      alertStyle,
       shortLabel: '未授权',
       label: '通知：未授权',
       trayLabel: 'NoMoTo 桌面端 · 通知：未授权',
@@ -61,6 +85,7 @@ export function describeNotificationPermission(permission) {
   }
   return {
     state: 'unknown',
+    alertStyle,
     shortLabel: '无法确认',
     label: '无法确认通知权限',
     trayLabel: 'NoMoTo 桌面端 · 无法确认通知权限',
@@ -73,7 +98,13 @@ export function describeNotificationPermission(permission) {
 export function parseNativePermissionOutput(stdout) {
   const text = String(stdout ?? '').trim();
   if (!text) {
-    return { permission: 'unknown', authorizationStatus: 'emptyOutput', alertSetting: 'unknown', soundSetting: 'unknown' };
+    return {
+      permission: 'unknown',
+      authorizationStatus: 'emptyOutput',
+      alertSetting: 'unknown',
+      soundSetting: 'unknown',
+      alertStyle: 'unknown',
+    };
   }
   try {
     const parsed = JSON.parse(text);
@@ -88,6 +119,7 @@ export function parseNativePermissionOutput(stdout) {
         authorizationStatus: rawAuthStatus || permission,
         alertSetting: redactMeta(parsed.alertSetting || 'unknown', 40) || 'unknown',
         soundSetting: redactMeta(parsed.soundSetting || 'unknown', 40) || 'unknown',
+        alertStyle: normalizeNotificationAlertStyle(parsed.alertStyle),
         ...(bundleIdentifier ? { bundleIdentifier } : {}),
       };
     }
@@ -95,7 +127,7 @@ export function parseNativePermissionOutput(stdout) {
   const permission = normalizeNotificationPermission(text);
   const compact = text.toLowerCase().replace(/[_-]/g, '');
   const authorizationStatus = compact === 'notdetermined' ? 'notDetermined' : permission;
-  return { permission, authorizationStatus, alertSetting: 'unknown', soundSetting: 'unknown' };
+  return { permission, authorizationStatus, alertSetting: 'unknown', soundSetting: 'unknown', alertStyle: 'unknown' };
 }
 
 export function resolveNotifyPermissionProbePath({
@@ -131,6 +163,7 @@ export function probeMacNotificationPermission({
       authorizationStatus: 'unsupportedPlatform',
       alertSetting: 'unknown',
       soundSetting: 'unknown',
+      alertStyle: 'unknown',
       source: 'unsupported',
     });
   }
@@ -141,6 +174,7 @@ export function probeMacNotificationPermission({
       authorizationStatus: 'probeUnavailable',
       alertSetting: 'unknown',
       soundSetting: 'unknown',
+      alertStyle: 'unknown',
       source: 'unavailable',
     });
   }
@@ -153,6 +187,7 @@ export function probeMacNotificationPermission({
             authorizationStatus: 'probeError',
             alertSetting: 'unknown',
             soundSetting: 'unknown',
+            alertStyle: 'unknown',
             source: 'error',
           });
           return;
@@ -165,6 +200,7 @@ export function probeMacNotificationPermission({
         authorizationStatus: 'probeError',
         alertSetting: 'unknown',
         soundSetting: 'unknown',
+        alertStyle: 'unknown',
         source: 'error',
       });
     }

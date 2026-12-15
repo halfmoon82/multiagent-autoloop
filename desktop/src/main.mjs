@@ -28,6 +28,7 @@ import {
   createDeliveryLog,
   describeNotificationPermission,
   normalizeDesktopNotificationRoute,
+  normalizeNotificationAlertStyle,
   normalizeNotificationPermission,
   probeMacNotificationPermission,
 } from './notifications.mjs';
@@ -946,20 +947,23 @@ export function createDesktopNotificationCenter({
     authorizationStatus: permissionState === 'denied' ? 'notSupported' : 'notChecked',
     alertSetting: 'unknown',
     soundSetting: 'unknown',
+    alertStyle: 'unknown',
     source: 'initial',
   };
 
   function updatePermissionState(next, detail = null) {
+    const prevAlertStyle = permissionDetail.alertStyle;
     const normalized = normalizeNotificationPermission(next);
     const nextAuthStatus = (detail && typeof detail === 'object' && detail.authorizationStatus)
       ? detail.authorizationStatus
       : (typeof next === 'string' && next.trim() ? next.trim() : normalized);
     if (detail && typeof detail === 'object') {
-      permissionDetail = { ...permissionDetail, ...detail, permission: normalized, authorizationStatus: nextAuthStatus };
+      const nextAlertStyle = 'alertStyle' in detail ? normalizeNotificationAlertStyle(detail.alertStyle) : 'unknown';
+      permissionDetail = { ...permissionDetail, ...detail, permission: normalized, authorizationStatus: nextAuthStatus, alertStyle: nextAlertStyle };
     } else {
       permissionDetail = { ...permissionDetail, permission: normalized, authorizationStatus: nextAuthStatus };
     }
-    if (permissionState !== normalized) {
+    if (permissionState !== normalized || prevAlertStyle !== permissionDetail.alertStyle) {
       permissionState = normalized;
       onStateChange();
     }
@@ -1930,7 +1934,11 @@ export function createDesktopApp({
     },
     getTopOffset: ({ activeTab }) => {
       let y = TABBAR_HEIGHT;
-      if (notifier?.getNotificationPermission?.() === 'denied') y += BANNER_HEIGHT;
+      const permState = notifier?.getNotificationPermission?.();
+      const permDetail = notifier?.getNotificationPermissionDetail?.();
+      if (permState === 'denied' || (permState === 'granted' && permDetail?.alertStyle === 'banner')) {
+        y += BANNER_HEIGHT;
+      }
       if (activeTab && activeTab.status === 'offline') y += BANNER_HEIGHT;
       return y;
     },
@@ -2029,6 +2037,7 @@ export function createDesktopApp({
       consoles,
       totalUnread,
       notificationPermission: notifier.getNotificationPermission(),
+      notificationPermissionDetail: notifier.getNotificationPermissionDetail(),
       notificationRouteNotice: notificationRouteNotice ? { ...notificationRouteNotice } : null,
       windowState: getWindowLifecycleState(),
       settings: bindingStore.getSettings(),
@@ -2063,7 +2072,10 @@ export function createDesktopApp({
     if (!tray || tray.destroyed) return;
     tray.setTitle?.(snapshot.totalUnread > 0 ? `● ${snapshot.totalUnread}` : '');
     tray.setToolTip?.('NoMoTo 桌面端 · 关闭窗口后仍常驻菜单栏持续收通知');
-    const permInfo = describeNotificationPermission(snapshot.notificationPermission);
+    const permInfo = describeNotificationPermission(
+      snapshot.notificationPermission,
+      snapshot.notificationPermissionDetail,
+    );
     const consoleItems = snapshot.uiMode === 'locked'
       ? [{ label: '解锁 NoMoTo', click: () => { revealWindow(); void unlock(); } }]
       : snapshot.consoles.length

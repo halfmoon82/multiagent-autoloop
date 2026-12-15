@@ -41,15 +41,17 @@ async function detectQrTextsFromBitmap(source) {
   throw new Error('BARCODE_UNSUPPORTED');
 }
 
-export function formatShellPermissionState(permission, uiMode = 'tabs') {
+export function formatShellPermissionState(permission, uiMode = 'tabs', detail = null) {
   const state = permission === 'granted' ? 'granted' : (permission === 'denied' ? 'denied' : 'unknown');
+  const alertStyle = String(detail?.alertStyle ?? '').trim().toLowerCase();
   if (state === 'granted') {
+    const isTemporaryBanner = alertStyle === 'banner';
     return {
       state: 'granted',
       pillText: '通知：已授权',
-      bannerText: '',
+      bannerText: isTemporaryBanner ? '通知会自动消失，可在系统设置把 NoMoTo 改为常驻。' : '',
       actionLabel: '打开系统通知设置',
-      showBanner: false,
+      showBanner: isTemporaryBanner,
     };
   }
   if (state === 'denied') {
@@ -685,7 +687,11 @@ function mountShellUi() {
     renderTabs(state);
     renderDownloads(state);
 
-    const permView = formatShellPermissionState(state.notificationPermission, state.uiMode);
+    const permView = formatShellPermissionState(
+      state.notificationPermission,
+      state.uiMode,
+      state.notificationPermissionDetail,
+    );
     if (els.btnNotifyPerm) {
       els.btnNotifyPerm.dataset.permission = permView.state;
       els.btnNotifyPerm.textContent = permView.pillText;
