@@ -644,6 +644,38 @@ export function mount(ctx) {
   // 本机刚回答成功的卡：Hub 状态重读前也不再显示（失败不进此集合，卡与选项原样保留）。
   const answeredIds = new Set();
   const decidedAuditIds = new Set();
+  const designGateStates = new Map(); // auditId -> { handoff, creating: false, error: '' }
+  const auditDecisionFailures = new Map(); // auditId -> server error payload (code, designHandoff)
+
+  function normalizeDesignHandoff(raw, item) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const auditChainId = String(src.auditChainId || item?.id || '').trim();
+    const project = String(src.project || item?.project || '').trim();
+    const items = Array.isArray(src.items)
+      ? src.items.map(entry => ({
+        title: String(entry?.title || '界面优化项').trim(),
+        files: Array.isArray(entry?.files) ? entry.files.map(f => String(f || '').trim()).filter(Boolean) : [],
+      })).filter(entry => entry.title || entry.files.length)
+      : [];
+    const files = Array.isArray(src.files)
+      ? src.files.map(f => String(f || '').trim()).filter(Boolean)
+      : [...new Set(items.flatMap(entry => entry.files))];
+    const prompt = typeof src.prompt === 'string' && src.prompt.trim() ? src.prompt.trim() : '';
+    return { project, auditChainId, items, files, prompt };
+  }
+
+  function buildDesignGatePrompt(handoff) {
+    if (handoff?.prompt) return handoff.prompt;
+    const chainId = handoff?.auditChainId || '本次体检';
+    const items = Array.isArray(handoff?.items) ? handoff.items : [];
+    const files = Array.isArray(handoff?.files) ? handoff.files : [];
+    const lines = items.map(entry => `- ${entry.title}${entry.files?.length ? `（${entry.files.join('、')}）` : ''}`);
+    return [
+      `请为源码优化体检 ${chainId} 中涉及界面的优化项出设计基线并请我确认：`,
+      ...(lines.length ? lines : [`- 界面优化项（${files.join('、') || '界面文件'}）`]),
+      '确认后回到体检卡片再次批准，不用重做体检。',
+    ].join('\n');
+  }
   // 统一「卡已答」状态源（sessions 功能模块，2026-11-26 review P2-1）：
   // 在会话窗办结的卡，待办列表与角标同源收起；状态源变化时立即重渲染，不等切页或下拉刷新。
   let answeredSource = null;
@@ -746,7 +778,23 @@ export function mount(ctx) {
   let auditClient = null;
   const getAuditClient = () => {
     if (!auditClient && coreModel && typeof coreModel.createSourceAuditClient === 'function') {
-      auditClient = coreModel.createSourceAuditClient(ctx.client);
+      const request = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
+      auditClient = coreModel.createSourceAuditClient(ctx.client, request ? {
+        fetchImpl: async (url, init) => {
+          const response = await request(url, init);
+          const match = /\/source-audits\/([^/]+)\/decision$/.exec(String(url));
+          if (!response.ok && match) {
+            const auditId = decodeURIComponent(match[1]);
+            const origJson = response.json.bind(response);
+            response.json = async () => {
+              const data = await origJson();
+              if (data && typeof data === 'object') auditDecisionFailures.set(auditId, data);
+              return data;
+            };
+          }
+          return response;
+        },
+      } : {});
     }
     return auditClient;
   };
@@ -997,7 +1045,8 @@ export function mount(ctx) {
           box.appendChild(node('p', { className: 'core-meta', text: `存活 · ${finding.title}（${finding.benefit || '—'}）` }));
         }
         const errNode = node('p', { className: 'status error', attrs: { hidden: '' } });
-        if (item.approvalReason) {
+        const gate = designGateStates.get(String(item.id)) || null;
+        if (item.approvalReason && !gate) {
           errNode.textContent = String(item.approvalReason);
           errNode.hidden = false;
         }
@@ -1006,10 +1055,12 @@ export function mount(ctx) {
         const dismissBtn = node('button', { type: 'button', className: 'core-action', attrs: { 'data-source-audit-action': 'dismiss', 'data-audit-id': item.id }, text: '暂不改动（仅归档体检报告）' });
         const decide = async action => {
           approveBtn.disabled = true; dismissBtn.disabled = true; errNode.hidden = true;
+          auditDecisionFailures.delete(String(item.id));
           try {
             const client = getAuditClient();
             if (!client) throw new Error('体检通道未就绪，请刷新后重试');
             const res = await client.decide(item.id, action);
+            designGateStates.delete(String(item.id));
             const stillPending = res?.creating || res?.pending || res?.audit?.approvalState === 'pending';
             if (!stillPending) {
               decidedAuditIds.add(String(item.id));
@@ -1023,6 +1074,16 @@ export function mount(ctx) {
               approveBtn.disabled = false; dismissBtn.disabled = false;
             }
           } catch (error) {
+            const failure = auditDecisionFailures.get(String(item.id)) || null;
+            auditDecisionFailures.delete(String(item.id));
+            const code = error?.code || failure?.code || '';
+            const handoffRaw = error?.designHandoff || failure?.designHandoff || null;
+            if (action === 'approve' && code === 'DESIGN_BASELINE_MISSING') {
+              designGateStates.set(String(item.id), { handoff: normalizeDesignHandoff(handoffRaw, item), creating: false, error: '' });
+              renderCurrent();
+              return;
+            }
+            if (action === 'approve') designGateStates.delete(String(item.id));
             errNode.textContent = String(error?.message || '提交失败');
             errNode.hidden = false;
             approveBtn.disabled = false; dismissBtn.disabled = false;
@@ -1032,6 +1093,85 @@ export function mount(ctx) {
         dismissBtn.addEventListener('click', () => { void decide('dismiss'); });
         actions.append(approveBtn, dismissBtn);
         box.append(actions, errNode);
+        if (gate) {
+          const gateBox = node('div', {
+            className: 'source-audit-design-gate',
+            attrs: {
+              'data-design-gate': item.id,
+              'data-design-gate-state': gate.creating ? 'creating' : gate.error ? 'create-failed' : 'gate-blocked',
+            },
+          });
+          gateBox.style.cssText = 'background:#fff7e6;border:1px solid #f0c36d;border-radius:8px;padding:10px 12px;margin-top:10px;color:#222;word-break:break-word;overflow-wrap:anywhere;';
+          const heading = node('strong', { text: '这次优化要改界面，需要先确认设计样稿' });
+          heading.style.cssText = 'color:#8a5a00;display:block;';
+          gateBox.appendChild(heading);
+          const files = gate.handoff?.files || [];
+          if (files.length) {
+            const filesEl = node('p', { attrs: { 'data-design-gate-files': '' }, text: `涉及界面文件：${files.join('、')}` });
+            filesEl.style.cssText = 'font-size:12px;color:#555;margin:6px 0 10px;';
+            gateBox.appendChild(filesEl);
+          }
+          const gateActions = node('div', { className: 'core-actions' });
+          const createBtn = node('button', {
+            type: 'button',
+            className: 'core-action primary',
+            attrs: { 'data-design-gate-action': 'create', 'data-audit-id': item.id },
+            text: gate.creating ? '正在创建设计会话…' : '创建设计会话',
+          });
+          createBtn.disabled = Boolean(gate.creating);
+          if (gate.creating) createBtn.style.opacity = '0.6';
+          const cancelBtn = node('button', {
+            type: 'button',
+            className: 'core-action',
+            attrs: { 'data-design-gate-action': 'dismiss', 'data-audit-id': item.id },
+            text: '暂不改动',
+          });
+          cancelBtn.disabled = Boolean(gate.creating);
+          createBtn.addEventListener('click', () => {
+            void (async () => {
+              if (gate.creating) return;
+              gate.creating = true;
+              gate.error = '';
+              renderCurrent();
+              try {
+                const sessionWrite = await getCardWrite();
+                if (!sessionWrite || typeof sessionWrite.createSession !== 'function') {
+                  throw new Error('会话通道未就绪，请刷新后重试');
+                }
+                const project = String(gate.handoff?.project || item.project || '').trim();
+                if (!project) throw new Error('未识别体检所属项目，请刷新后重试');
+                const prompt = buildDesignGatePrompt(gate.handoff);
+                const created = await sessionWrite.createSession({ project, kind: 'design', prompt });
+                designGateStates.delete(String(item.id));
+                renderCurrent();
+                const sessionId = String(created?.id || created?.session?.id || '').trim();
+                if (sessionId) {
+                  window.AutoloopPendingSession = sessionId;
+                  window.AutoloopPendingPermission = null;
+                  window.AutoloopNav?.selectTab?.('sessions');
+                  try {
+                    window.dispatchEvent(new CustomEvent('autoloop:open-session', { detail: { sessionId } }));
+                  } catch { /* ignore */ }
+                } else {
+                  window.AutoloopNav?.selectTab?.('sessions');
+                }
+              } catch (error) {
+                gate.creating = false;
+                gate.error = String(error?.message || '请重试');
+                renderCurrent();
+              }
+            })();
+          });
+          cancelBtn.addEventListener('click', () => { void decide('dismiss'); });
+          gateActions.append(createBtn, cancelBtn);
+          gateBox.appendChild(gateActions);
+          if (gate.error) {
+            const gateErr = node('p', { attrs: { 'data-design-gate-error': '' }, text: `设计会话没建成：${gate.error}` });
+            gateErr.style.cssText = 'color:#b00020;font-size:12px;margin-top:6px;';
+            gateBox.appendChild(gateErr);
+          }
+          box.appendChild(gateBox);
+        }
         refs.todos.prepend(box);
       }
     }
@@ -1080,6 +1220,7 @@ export function mount(ctx) {
       String(item?.cardId || item?.card?.id || `audit-${item?.id || ''}`),
     ]));
     for (const id of decidedAuditIds) if (!pendingAuditKeys.has(id)) decidedAuditIds.delete(id);
+    for (const id of designGateStates.keys()) if (!pendingAuditKeys.has(id)) designGateStates.delete(id);
     const projectScope = activeFilter && !activeFilter.isAll ? String(activeFilter.selectedLabel || activeFilter.selectedId || '') : '';
     // 隐藏集合 = 本页刚答的卡 ∪ 统一状态源里所有本机已办结的卡（含会话窗答的），角标计数同源。
     const hiddenIds = currentHiddenIds();

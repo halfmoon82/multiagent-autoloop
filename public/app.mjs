@@ -115,6 +115,7 @@ export async function api(path, options = {}) {
       const error = new Error(data.error || `请求失败（${response.status}）`);
       error.status = response.status;
       if (data.code) error.code = data.code;
+      if (data.designHandoff) error.designHandoff = data.designHandoff;
       if (data.idempotent) error.idempotent = true;
       if (data.alreadyAnswered) error.alreadyAnswered = true;
       if (data.conflict) error.conflict = data.conflict; // 同项目同类型已有会话：界面据此给出继续/替换
@@ -134,6 +135,86 @@ let fullRefreshSeq = 0;
 let sessionPollSeq = 0;
 const cardFeedback = new Map(); // cardId -> { status: 'submitting' | 'answered' | 'pending', answer, error, epoch }
 let cardFeedbackEpoch = 0;
+const sourceAuditDesignGates = new Map(); // auditId -> { handoff, creating: false, error: '' }
+
+function normalizeDesignHandoff(raw, audit = null, fallbackId = '') {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const auditChainId = String(src.auditChainId || audit?.id || fallbackId || '').trim();
+  const project = String(src.project || audit?.project || '').trim();
+  const items = Array.isArray(src.items)
+    ? src.items.map(item => ({
+      title: String(item?.title || '界面优化项').trim(),
+      files: Array.isArray(item?.files) ? item.files.map(f => String(f || '').trim()).filter(Boolean) : [],
+    })).filter(item => item.title || item.files.length)
+    : [];
+  const files = Array.isArray(src.files)
+    ? src.files.map(f => String(f || '').trim()).filter(Boolean)
+    : [...new Set(items.flatMap(item => item.files))];
+  const prompt = typeof src.prompt === 'string' && src.prompt.trim() ? src.prompt.trim() : '';
+  return { project, auditChainId, items, files, prompt };
+}
+
+function buildDesignGatePrompt(handoff) {
+  if (handoff?.prompt) return handoff.prompt;
+  const chainId = handoff?.auditChainId || '本次体检';
+  const items = Array.isArray(handoff?.items) ? handoff.items : [];
+  const files = Array.isArray(handoff?.files) ? handoff.files : [];
+  const lines = items.map(item => `- ${item.title}${item.files?.length ? `（${item.files.join('、')}）` : ''}`);
+  return [
+    `请为源码优化体检 ${chainId} 中涉及界面的优化项出设计基线并请我确认：`,
+    ...(lines.length ? lines : [`- 界面优化项（${files.join('、') || '界面文件'}）`]),
+    '确认后回到体检卡片再次批准，不用重做体检。',
+  ].join('\n');
+}
+
+function decorateSourceAuditDesignGates(cardNodes, pendingAudits = []) {
+  const liveIds = new Set((pendingAudits || []).map(item => String(item?.id || '')).filter(Boolean));
+  for (const key of sourceAuditDesignGates.keys()) {
+    if (!liveIds.has(String(key))) sourceAuditDesignGates.delete(key);
+  }
+  for (const card of cardNodes) {
+    const chainId = card?.dataset?.sourceAuditCard;
+    if (!chainId) continue;
+    const gate = sourceAuditDesignGates.get(chainId);
+    if (!gate) continue;
+    const box = el('div', 'source-audit-design-gate');
+    box.dataset.designGate = chainId;
+    box.dataset.designGateState = gate.creating ? 'creating' : gate.error ? 'create-failed' : 'gate-blocked';
+    box.style.cssText = 'background:#fff7e6;border:1px solid #f0c36d;border-radius:8px;padding:10px 12px;margin-top:10px;color:#222;word-break:break-word;overflow-wrap:anywhere;';
+    const heading = el('strong', '', '这次优化要改界面，需要先确认设计样稿');
+    heading.style.cssText = 'color:#8a5a00;display:block;';
+    box.append(heading);
+    const files = gate.handoff?.files || [];
+    if (files.length) {
+      const filesEl = el('div', 'row-meta', `涉及界面文件：${files.join('、')}`);
+      filesEl.dataset.designGateFiles = '';
+      filesEl.style.cssText = 'font-size:12px;color:#555;margin:6px 0 10px;';
+      box.append(filesEl);
+    }
+    const actions = el('div', 'actions');
+    actions.style.marginTop = '8px';
+    const createBtn = el('button', 'button primary', gate.creating ? '正在创建设计会话…' : '创建设计会话');
+    createBtn.type = 'button';
+    createBtn.dataset.action = 'source-audit-design-session';
+    createBtn.dataset.id = chainId;
+    createBtn.disabled = Boolean(gate.creating);
+    if (gate.creating) createBtn.style.opacity = '0.6';
+    const dismissBtn = el('button', 'button secondary', '暂不改动');
+    dismissBtn.type = 'button';
+    dismissBtn.dataset.action = 'source-audit-dismiss';
+    dismissBtn.dataset.id = chainId;
+    dismissBtn.disabled = Boolean(gate.creating);
+    actions.append(createBtn, dismissBtn);
+    box.append(actions);
+    if (gate.error) {
+      const errEl = el('div', '', `设计会话没建成：${gate.error}`);
+      errEl.dataset.designGateError = '';
+      errEl.style.cssText = 'color:#b00020;font-size:12px;margin-top:6px;';
+      box.append(errEl);
+    }
+    card.append(box);
+  }
+}
 const decisionSubmissions = new Set();
 const decisionReceipts = new Map();
 let decisionReceiptEpoch = 0;
@@ -472,7 +553,9 @@ function render() {
   progressState.className = `state-banner ${state.serialFailed ? 'error' : 'loading'}`;
   const work = renderWorkSections(view.snapshot, view.rules, agentNameMap(), state.detours || [], state.delegatedCards || []);
   replace('running-list', work.running); replace('retrying-list', work.retrying); replace('done-list', work.doneToday); replace('attention-list', work.attention); replace('environment-list', renderEnvironment(state.snapshot)); replace('timer-list', renderTimers({ ...state.snapshot, timers: timersForProject(state.snapshot.timers || [], state.rules, filter) }));
-  replace('rules-list', renderRules(view.snapshot, view.rules, state.models)); renderSessionsChrome(view.sessions); replace('runs-list', renderRuns(view.snapshot, view.rules)); replaceKeyedPreserving('cards-list', renderCards(view.snapshot, view.rules, view.sessions, scopedAudits, cardFeedback), 'card', state.skipPinOnce); state.skipPinOnce = null;
+  const cardNodes = renderCards(view.snapshot, view.rules, view.sessions, scopedAudits, cardFeedback);
+  decorateSourceAuditDesignGates(cardNodes, state.sourceAudits?.pendingCards || []);
+  replace('rules-list', renderRules(view.snapshot, view.rules, state.models)); renderSessionsChrome(view.sessions); replace('runs-list', renderRuns(view.snapshot, view.rules)); replaceKeyedPreserving('cards-list', cardNodes, 'card', state.skipPinOnce); state.skipPinOnce = null;
   syncProjectFilter();
   document.querySelectorAll('form[data-action="answer-text"]').forEach(form => { if (draftAnswers[form.dataset.id] !== undefined && form.elements.answer.value !== draftAnswers[form.dataset.id]) { form.elements.answer.value = draftAnswers[form.dataset.id]; autoGrow(form.elements.answer); } });
   document.querySelectorAll('form[data-action="session-message"]').forEach(form => { if (draftMessages[form.dataset.id] !== undefined && form.elements.message.value !== draftMessages[form.dataset.id]) { form.elements.message.value = draftMessages[form.dataset.id]; autoGrow(form.elements.message); } });
@@ -986,11 +1069,54 @@ document.addEventListener('click', async event => {
     }
     if (action === 'source-audit-approve' || action === 'source-audit-dismiss') {
       const op = action === 'source-audit-approve' ? 'approve' : 'dismiss';
-      const decided = await api(`/api/source-audits/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify({ action: op }) });
-      showNotice(op === 'approve'
-        ? `已批准并自动创建优化 DAG（${decided.dagRun?.runId || decided.dagRun?.planId || '已启动'}）。`
-        : '已归档体检报告，未改动代码。');
-      await refresh();
+      try {
+        const decided = await api(`/api/source-audits/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify({ action: op }) });
+        sourceAuditDesignGates.delete(id);
+        showNotice(op === 'approve'
+          ? `已批准并自动创建优化 DAG（${decided.dagRun?.runId || decided.dagRun?.planId || '已启动'}）。`
+          : '已归档体检报告，未改动代码。');
+        await refresh();
+        return;
+      } catch (error) {
+        if (op === 'approve' && error?.code === 'DESIGN_BASELINE_MISSING') {
+          const audit = (state.sourceAudits?.pendingCards || []).find(item => String(item?.id) === String(id)) || null;
+          sourceAuditDesignGates.set(id, { handoff: normalizeDesignHandoff(error.designHandoff, audit, id), creating: false, error: '' });
+          render();
+          return;
+        }
+        if (op === 'approve') { sourceAuditDesignGates.delete(id); render(); }
+        throw error;
+      }
+    }
+    if (action === 'source-audit-design-session') {
+      const gate = sourceAuditDesignGates.get(id);
+      if (!gate || gate.creating) return;
+      gate.creating = true;
+      gate.error = '';
+      render();
+      try {
+        const project = String(gate.handoff?.project || '').trim();
+        if (!project) throw new Error('未识别体检所属项目，请刷新后重试');
+        const prompt = buildDesignGatePrompt(gate.handoff);
+        const session = await api('/api/scheduling-sessions', {
+          method: 'POST',
+          body: JSON.stringify({ project, kind: 'design', prompt }),
+        });
+        sourceAuditDesignGates.delete(id);
+        showToast('设计会话已创建并进入设计会话列表。');
+        state.projectFilter = session.project || '';
+        state.sessionTab = session.kind || 'design';
+        state.selectedSession = session.id;
+        clearArchivedView();
+        state.sessionQuery = '';
+        if ($('session-search')) $('session-search').value = '';
+        showView('sessions');
+        await refresh();
+      } catch (error) {
+        gate.creating = false;
+        gate.error = error?.message || '创建失败，请重试';
+        render();
+      }
       return;
     }
     if (action === 'approve-plan') {
