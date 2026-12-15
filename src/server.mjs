@@ -590,11 +590,16 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
   return { runs: nextRuns, enrichSig };
 }
 
+function projectRegistryConfig(config) {
+  return { ...config, home: config.root || null, exclude: config.root ? [config.root] : [] };
+}
+
 function knownProjects(config, rules = []) {
   return discoverGitProjects({
     roots: config.projectRoots || [],
     rules,
-    ...(config.root ? { home: config.root, exclude: [config.root] } : { exclude: [] }),
+    home: config.root || null,
+    exclude: config.root ? [config.root] : [],
   });
 }
 
@@ -610,7 +615,7 @@ async function ensureKnownProjects(config, rules = []) {
 
 function invalidateProjectDiscovery(config) {
   invalidateProjectsCache();
-  if (!config.root) discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
+  if (!config.root) discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`], home: null, exclude: [] });
 }
 
 function parseMaxSessionsInput(value) {
@@ -922,7 +927,7 @@ async function startSourceAuditAction(config, body, { source }) {
   const known = findProject(
     hasExplicitRegistry
       ? knownProjects(config, rules)
-      : discoverGitProjects({ roots: config.projectRoots || [], rules, exclude: [] }),
+      : discoverGitProjects({ roots: config.projectRoots || [], rules, home: null, exclude: [] }),
     projectRaw,
   );
   if (!projectRaw || !known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
@@ -1521,7 +1526,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/projects') {
     const rules = cachedRuleOptions(config).options.rules || [];
     const projects = await ensureKnownProjects(config, rules);
-    const excludedProjects = readExcludedProjectPaths(config, rules);
+    const excludedProjects = config.root ? readExcludedProjectPaths(projectRegistryConfig(config), rules) : [];
     return jsonResponse(res, 200, {
       projects,
       projectsRoot: config.projectsRoot || DEFAULT_PROJECTS_ROOT,
@@ -1533,7 +1538,8 @@ async function handleApi(config, req, res, url) {
     const projects = await ensureKnownProjects(config, rules);
     const candidates = scanProjectCandidates({
       roots: config.projectRoots || [],
-      ...(config.root ? { home: config.root, exclude: [config.root] } : {}),
+      home: config.root || null,
+      exclude: config.root ? [config.root] : [],
       rules,
     });
     const activityMap = await collectProjectActivityMap(projects, config);
@@ -2042,7 +2048,7 @@ async function handleApi(config, req, res, url) {
     }
     let rules = [];
     try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
-    const result = await registerApprovedProjects(config, rawKeys, { source: 'imported', onlyCandidateKeys: true, rules });
+    const result = await registerApprovedProjects(projectRegistryConfig(config), rawKeys, { source: 'imported', onlyCandidateKeys: true, rules });
     for (const added of result.added) {
       await ensureProjectDagRoutes(config, added.path, { check: config.platformCheck || defaultCheck }).catch(() => {});
     }
@@ -2075,7 +2081,7 @@ async function handleApi(config, req, res, url) {
         active,
       });
     }
-    const outcome = await unregisterApprovedProject(config, target.path);
+    const outcome = await unregisterApprovedProject(projectRegistryConfig(config), target.path);
     invalidateProjectDiscovery(config);
     return jsonResponse(res, 200, { removed: outcome.removed, active, projects: outcome.projects });
   }

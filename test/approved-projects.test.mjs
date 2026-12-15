@@ -7,9 +7,9 @@
 // ④ 移出有在途 DAG / 未关闭会话的项目先返回 409 在途摘要，confirmActive:true 后从列表移除，但磁盘文件、.git 与提交完好无损；
 // ⑤ Mac desktopDevicePath / createDeviceView 与 App 设备接口可扫描候选加入和移出，传 raw path 被 400 拒绝并记录设备审计（auditFailure）；
 // ⑥ 设计基线 verifier（Surface 4 approved-projects-registry 四个交互标记）通过。
-import test from 'node:test';
+import test, { beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -18,6 +18,7 @@ import {
   APPROVED_PROJECTS_FILE,
   discoverGitProjects,
   ensureApprovedProjectsRegistry,
+  invalidateProjectsCache,
   scanProjectCandidates,
   registerApprovedProjects,
   unregisterApprovedProject,
@@ -34,6 +35,18 @@ import { close, fakeHub, json, listen } from './helpers.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmp = prefix => realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
+
+let savedAutoloopHome;
+beforeEach(() => {
+  savedAutoloopHome = process.env.AGENT_AUTOLOOP_HOME;
+  delete process.env.AGENT_AUTOLOOP_HOME;
+  invalidateProjectsCache();
+});
+afterEach(() => {
+  if (savedAutoloopHome === undefined) delete process.env.AGENT_AUTOLOOP_HOME;
+  else process.env.AGENT_AUTOLOOP_HOME = savedAutoloopHome;
+  invalidateProjectsCache();
+});
 
 function initRealRepo(dir, files = { 'README.md': '# hello\n' }) {
   mkdirSync(dir, { recursive: true });
@@ -629,4 +642,31 @@ test('⑦ P1/P2 回归：只读路径（doctor / migrateSessionWiring dryRun / d
   assert.equal(res.status, 200);
   assert.ok(timerDelayMs < 500, `事件循环不得被同步锁卡住（实际定时器耗时 ${timerDelayMs}ms）`);
   assert.equal(existsSync(registryFile), true, '异步锁释放后首次 /api/projects 完成迁移落盘');
+});
+
+test('⑧ P2 回归：AGENT_AUTOLOOP_HOME 指向已有 approved-projects.json 的目录时，test/projects.test.mjs 仍全绿且外部登记表零改动', t => {
+  const foreignHome = tmp('ap-env-home-');
+  const foreignRepos = tmp('ap-env-repos-');
+  t.after(() => {
+    rmSync(foreignHome, { recursive: true, force: true });
+    rmSync(foreignRepos, { recursive: true, force: true });
+  });
+  const seededRepo = path.join(foreignRepos, 'seeded-only-repo');
+  mkdirSync(path.join(seededRepo, '.git'), { recursive: true });
+  const registryFile = path.join(foreignHome, APPROVED_PROJECTS_FILE);
+  const seededJson = `${JSON.stringify({
+    schema: 1,
+    updatedAt: '2026-12-15T00:00:00.000Z',
+    projects: [{ path: seededRepo, name: 'seeded-only-repo', aliases: [], source: 'migrated', addedAt: '2026-12-15T00:00:00.000Z' }],
+  }, null, 2)}\n`;
+  writeFileSync(registryFile, seededJson, { mode: 0o600 });
+
+  const run = spawnSync(process.execPath, ['--test', path.join(ROOT, 'test/projects.test.mjs')], {
+    cwd: ROOT,
+    env: { ...process.env, AGENT_AUTOLOOP_HOME: foreignHome },
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+  assert.equal(run.status, 0, `projects.test.mjs 在 AGENT_AUTOLOOP_HOME 指向已有登记表时应全绿:\n${run.stdout}\n${run.stderr}`);
+  assert.equal(readFileSync(registryFile, 'utf8'), seededJson, '外部 AGENT_AUTOLOOP_HOME/approved-projects.json 不得被测试改写');
 });

@@ -11,6 +11,8 @@ import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { close, fakeHub, json, listen } from './helpers.mjs';
 
+delete process.env.AGENT_AUTOLOOP_HOME;
+
 const hasBundledChromium = (() => { try { return existsSync(chromium.executablePath()); } catch { return false; } })();
 const hasSystemChrome = process.platform === 'darwin'
   && existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');

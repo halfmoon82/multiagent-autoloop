@@ -112,13 +112,24 @@ export function invalidateProjectsCache() {
   cache = { key: null, at: 0, value: [] };
 }
 
+function resolveDefaultExclude({ home, root, exclude } = {}) {
+  if (exclude !== undefined) return exclude;
+  if (home !== undefined) return typeof home === 'string' && home.trim() ? [home.trim()] : [];
+  if (root !== undefined) return typeof root === 'string' && root.trim() ? [root.trim()] : [];
+  return [process.env.AGENT_AUTOLOOP_HOME];
+}
+
 function resolveRuntimeHome({ home, root, exclude } = {}) {
-  const explicit = typeof home === 'string' && home.trim()
-    ? home.trim()
-    : (typeof root === 'string' && root.trim() ? root.trim() : null);
-  const candidate = explicit
-    || (Array.isArray(exclude) && typeof exclude[0] === 'string' && exclude[0].trim() ? exclude[0].trim() : null)
-    || (typeof process.env.AGENT_AUTOLOOP_HOME === 'string' && process.env.AGENT_AUTOLOOP_HOME.trim() ? process.env.AGENT_AUTOLOOP_HOME.trim() : null);
+  let candidate = null;
+  if (home !== undefined) {
+    candidate = typeof home === 'string' ? home.trim() : null;
+  } else if (root !== undefined) {
+    candidate = typeof root === 'string' ? root.trim() : null;
+  } else if (exclude !== undefined) {
+    candidate = Array.isArray(exclude) && typeof exclude[0] === 'string' ? exclude[0].trim() : null;
+  } else if (typeof process.env.AGENT_AUTOLOOP_HOME === 'string') {
+    candidate = process.env.AGENT_AUTOLOOP_HOME.trim();
+  }
   if (!candidate || /[\x00-\x1f\x7f]/.test(candidate) || !path.isAbsolute(candidate)) return null;
   try {
     return statSync(candidate).isDirectory() ? path.resolve(candidate) : null;
@@ -324,7 +335,7 @@ function resolveEffectiveRegistry({ roots = [], rules = [], exclude = [], runtim
  */
 export async function ensureApprovedProjectsRegistry(config = {}, { rules = [], timeoutMs = 15000, bestEffort = false } = {}) {
   const roots = resolveRootsFromInput(config);
-  const exclude = config.exclude !== undefined ? config.exclude : (config.root ? [config.root] : [process.env.AGENT_AUTOLOOP_HOME]);
+  const exclude = resolveDefaultExclude(config);
   const runtimeHome = resolveRuntimeHome({ home: config.home, root: config.root, exclude });
   if (!runtimeHome) return null;
   const existing = readRegistryUnlocked(runtimeHome);
@@ -445,7 +456,7 @@ function scanCandidatesUnlocked({ roots = [], runtimeHome = null, exclude = [], 
  */
 export function scanProjectCandidates(options = {}) {
   const roots = resolveRootsFromInput(options);
-  const exclude = options.exclude !== undefined ? options.exclude : [process.env.AGENT_AUTOLOOP_HOME];
+  const exclude = resolveDefaultExclude(options);
   const runtimeHome = resolveRuntimeHome({ home: options.home, root: options.root, exclude });
   let registeredProjects = [];
   if (runtimeHome) {
@@ -460,7 +471,7 @@ export function scanProjectCandidates(options = {}) {
  */
 export async function registerApprovedProjects(config = {}, pathsOrKeys = [], { source = 'imported', onlyCandidateKeys = false, rules = [] } = {}) {
   const roots = resolveRootsFromInput(config);
-  const exclude = config.exclude !== undefined ? config.exclude : (config.root ? [config.root] : [process.env.AGENT_AUTOLOOP_HOME]);
+  const exclude = resolveDefaultExclude(config);
   const runtimeHome = resolveRuntimeHome({ home: config.home, root: config.root, exclude });
   if (!runtimeHome) {
     throw new ApprovedProjectsError('未配置控制台运行目录，无法写入项目登记表', { status: 503, code: 'RUNTIME_HOME_MISSING' });
@@ -555,7 +566,7 @@ export async function registerApprovedProjects(config = {}, pathsOrKeys = [], { 
  */
 export async function unregisterApprovedProject(config = {}, projectIdOrPath) {
   const roots = resolveRootsFromInput(config);
-  const exclude = config.exclude !== undefined ? config.exclude : (config.root ? [config.root] : [process.env.AGENT_AUTOLOOP_HOME]);
+  const exclude = resolveDefaultExclude(config);
   const runtimeHome = resolveRuntimeHome({ home: config.home, root: config.root, exclude });
   if (!runtimeHome) {
     throw new ApprovedProjectsError('未配置控制台运行目录，无法修改项目登记表', { status: 503, code: 'RUNTIME_HOME_MISSING' });
@@ -598,7 +609,7 @@ export async function unregisterApprovedProject(config = {}, projectIdOrPath) {
  * 返回已显式移出或未批准的本地 Git 规则目录列表，供前端顶栏筛选器过滤历史记录回流。
  */
 export function readExcludedProjectPaths(config = {}, rules = []) {
-  const exclude = config.exclude !== undefined ? config.exclude : (config.root ? [config.root] : [process.env.AGENT_AUTOLOOP_HOME]);
+  const exclude = resolveDefaultExclude(config);
   const runtimeHome = resolveRuntimeHome({ home: config.home, root: config.root, exclude });
   if (!runtimeHome) return [];
   const registry = readRegistryUnlocked(runtimeHome);
@@ -661,8 +672,10 @@ export async function collectProjectActivityMap(projects = [], { dagService, sch
   return stats;
 }
 
-// exclude：不参与发现的目录（默认控制台运行目录 AGENT_AUTOLOOP_HOME，里面的 app 等是运行时副本）。
-export function discoverGitProjects({ roots = [], rules = [], exclude = [process.env.AGENT_AUTOLOOP_HOME], home, root } = {}) {
+// exclude：不参与发现的目录（未显式传 home/root/exclude 时默认回退 AGENT_AUTOLOOP_HOME）。
+export function discoverGitProjects(options = {}) {
+  const { roots = [], rules = [], home, root } = options;
+  const exclude = resolveDefaultExclude(options);
   const runtimeHome = resolveRuntimeHome({ home, root, exclude });
   if (runtimeHome) {
     const registry = resolveEffectiveRegistry({ roots, rules, exclude, runtimeHome });

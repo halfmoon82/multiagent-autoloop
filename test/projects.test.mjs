@@ -1,14 +1,31 @@
-import test from 'node:test';
+import test, { beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { APPROVED_PROJECTS_FILE, discoverGitProjects, ensureApprovedProjectsRegistry, findProject } from '../src/projects.mjs';
+import { APPROVED_PROJECTS_FILE, discoverGitProjects, ensureApprovedProjectsRegistry, findProject, invalidateProjectsCache } from '../src/projects.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { listen, close } from './helpers.mjs';
 
+const tempDirs = [];
+let savedAutoloopHome;
+
+beforeEach(() => {
+  savedAutoloopHome = process.env.AGENT_AUTOLOOP_HOME;
+  delete process.env.AGENT_AUTOLOOP_HOME;
+  invalidateProjectsCache();
+});
+
+afterEach(() => {
+  if (savedAutoloopHome === undefined) delete process.env.AGENT_AUTOLOOP_HOME;
+  else process.env.AGENT_AUTOLOOP_HOME = savedAutoloopHome;
+  invalidateProjectsCache();
+  while (tempDirs.length) rmSync(tempDirs.pop(), { recursive: true, force: true });
+});
+
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'projects-fixture-'));
+  tempDirs.push(root);
   mkdirSync(path.join(root, 'alpha', '.git'), { recursive: true });
   mkdirSync(path.join(root, 'plain-dir'));
   mkdirSync(path.join(root, '.hidden', '.git'), { recursive: true });
@@ -144,4 +161,69 @@ test('skips linked git worktrees, timestamped agent workspaces and the console r
     assert.ok(discoverGitProjects({ roots: [lonely] }).some(project => project.path === lonelyTree), '主仓库不在列表时 worktree 照常列出');
     rmSync(lonely, { recursive: true, force: true });
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('isolates explicit no-home discovery and rootless console server when AGENT_AUTOLOOP_HOME already has approved-projects.json', async () => {
+  const root = fixture();
+  const foreignHome = mkdtempSync(path.join(tmpdir(), 'projects-foreign-home-'));
+  const foreignRoot = mkdtempSync(path.join(tmpdir(), 'projects-foreign-repos-'));
+  tempDirs.push(foreignHome, foreignRoot);
+  const foreignRepo = path.join(foreignRoot, 'foreign-approved');
+  mkdirSync(path.join(foreignRepo, '.git'), { recursive: true });
+  const registryPath = path.join(foreignHome, APPROVED_PROJECTS_FILE);
+  const initialRegistry = `${JSON.stringify({
+    schema: 1,
+    updatedAt: '2026-12-15T00:00:00.000Z',
+    projects: [{ path: foreignRepo, name: 'foreign-approved', aliases: [], source: 'migrated', addedAt: '2026-12-15T00:00:00.000Z' }],
+    removed: [path.join(root, 'alpha')],
+  }, null, 2)}\n`;
+  writeFileSync(registryPath, initialRegistry, { mode: 0o600 });
+  process.env.AGENT_AUTOLOOP_HOME = foreignHome;
+
+  assert.deepEqual(
+    discoverGitProjects({ roots: [root] }).map(project => project.name),
+    ['foreign-approved'],
+    '未传 home/root/exclude 时默认回退读取 AGENT_AUTOLOOP_HOME 登记表',
+  );
+  assert.deepEqual(
+    discoverGitProjects({ roots: [root], exclude: [] }).map(project => project.name),
+    ['alpha', 'beta'],
+    '显式 exclude: [] 不得回退读取 AGENT_AUTOLOOP_HOME 登记表',
+  );
+  assert.deepEqual(
+    discoverGitProjects({ roots: [root], home: null }).map(project => project.name),
+    ['alpha', 'beta'],
+    '显式 home: null 不得回退读取 AGENT_AUTOLOOP_HOME 登记表',
+  );
+
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [], elsewhere: [] }));
+  const server = createConsoleServer(
+    { hubUrl: 'http://127.0.0.1:1', ownerKey: 'server-secret', host: '127.0.0.1', projectRoots: [root], rulesFile },
+    { list: async () => [], start: async () => { throw new Error('unused'); }, close: async () => { throw new Error('unused'); } },
+  );
+  const url = await listen(server);
+  try {
+    const res = await fetch(`${url}/api/projects`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body.projects.map(project => project.name), ['alpha', 'beta']);
+    assert.deepEqual(body.excludedProjects, []);
+
+    const candRes = await fetch(`${url}/api/projects/candidates`);
+    assert.equal(candRes.status, 200);
+    const candBody = await candRes.json();
+    assert.deepEqual(candBody.candidates.map(item => item.name), ['alpha', 'beta']);
+    assert.ok(candBody.candidates.every(item => item.alreadyRegistered === false));
+
+    const removeRes = await fetch(`${url}/api/projects/remove`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+      body: JSON.stringify({ project: path.join(root, 'alpha') }),
+    });
+    assert.equal(removeRes.status, 503);
+    assert.equal(readFileSync(registryPath, 'utf8'), initialRegistry, '无 config.root 的服务端不得改写外部 AGENT_AUTOLOOP_HOME 登记表');
+  } finally {
+    await close(server);
+  }
 });

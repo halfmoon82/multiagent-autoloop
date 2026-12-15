@@ -690,11 +690,16 @@ async function sessionUpgradeRoute(res, url, route, ctx, req, body) {
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
 }
 
+function projectRegistryConfig(config) {
+  return { ...config, home: config.root || null, exclude: config.root ? [config.root] : [] };
+}
+
 function knownProjects(config, rules = []) {
   return discoverGitProjects({
     roots: config.projectRoots || [],
     rules,
-    ...(config.root ? { home: config.root, exclude: [config.root] } : { exclude: [] }),
+    home: config.root || null,
+    exclude: config.root ? [config.root] : [],
   });
 }
 
@@ -751,7 +756,7 @@ async function dagRunCreateRoute(res, ctx, body, req) {
 // 远端失败时本地已保留，同样让项目发现缓存失效，App 刷新后项目立即可选。
 function invalidateProjectDiscovery(config) {
   invalidateProjectsCache();
-  if (!config.root) discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`] });
+  if (!config.root) discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`], home: null, exclude: [] });
 }
 async function projectCreateRoute(res, ctx, body, req) {
   const { config } = ctx;
@@ -804,7 +809,8 @@ async function projectsRegistryRoute(req, res, route, ctx, body) {
     const projects = await ensureKnownProjects(config, rules);
     const rawCandidates = scanProjectCandidates({
       roots: config.projectRoots || [],
-      ...(config.root ? { home: config.root, exclude: [config.root] } : {}),
+      home: config.root || null,
+      exclude: config.root ? [config.root] : [],
       rules,
     });
     const activityMap = await collectProjectActivityMap(projects, config);
@@ -835,7 +841,7 @@ async function projectsRegistryRoute(req, res, route, ctx, body) {
       fail(400, '远程设备只能勾选候选项目加入，禁止提交任意路径');
     }
     try {
-      const result = await registerApprovedProjects(config, rawKeys, {
+      const result = await registerApprovedProjects(projectRegistryConfig(config), rawKeys, {
         source: 'imported',
         onlyCandidateKeys: true,
         rules,
@@ -890,7 +896,7 @@ async function projectsRegistryRoute(req, res, route, ctx, body) {
     });
   }
   try {
-    const outcome = await unregisterApprovedProject(config, target.path);
+    const outcome = await unregisterApprovedProject(projectRegistryConfig(config), target.path);
     invalidateProjectDiscovery(config);
     audit(ctx, req, action, {
       sourceDeviceId: device.id,
