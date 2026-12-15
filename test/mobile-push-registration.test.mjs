@@ -250,6 +250,38 @@ test('顶层桥兼容：currentToken 与 takeLaunchRoute 支持同步缓存值�
   await client.drain();
   assert.equal(opened.length, 1, '冷启动路由只消费一次');
   client.stop();
+
+  // 顶层桥在 attachPushClient 之后才由 injectAll 注入/重注入 window.AutoloopPush 时，start 与 drain 仍能动态命中最新桥对象
+  const lateWin = makeWin();
+  const lateFetch = makeFetch();
+  const lateOpened = [];
+  let lateStarted = 0;
+  let lateRoute = JSON.stringify({ consoleOrigin: A, route: { page: 'session', sessionId: 'sess-late-inject' } });
+  const lateClient = attachPushClient({
+    win: lateWin,
+    fetchImpl: lateFetch,
+    listConsoles: () => [{ origin: A }],
+    current: () => A,
+    tokenFor: async () => 'dev-a',
+    switchConsole: async () => true,
+    isReady: () => true,
+    notice() {},
+    openSession: (_win, click) => lateOpened.push(click),
+  });
+  lateWin.AutoloopPush = {
+    start() { lateStarted += 1; },
+    currentToken: () => 'hms-late-token-0010',
+    takeLaunchRoute: () => { const v = lateRoute; lateRoute = ''; return v; },
+  };
+  lateClient.start();
+  await lateClient.registration.idle();
+  assert.equal(lateStarted, 1, 'attachPushClient 未显式传 bridge 时应动态读取最新 win.AutoloopPush');
+  assert.equal(lateFetch.calls.length, 1);
+  assert.equal(lateFetch.calls[0].body.token, 'hms-late-token-0010');
+  await lateClient.drain();
+  assert.equal(lateOpened.length, 1);
+  assert.equal(lateOpened[0].sessionId, 'sess-late-inject');
+  lateClient.stop();
 });
 
 // ---- 原生静态契约（CI 无 Android SDK，只校验源码） ----
@@ -278,6 +310,8 @@ test('原生桥：移除 addJavascriptInterface，改走 WebMessageListener + is
   assert.match(topBridge, /window\.__autoloopBridgeIsolation\s*=\s*\{\s*isolated\s*:\s*true/);
   assert.match(topBridge, /window\.__autoloopBridgeIsolation\s*=\s*\{\s*isolated\s*:\s*false/);
   assert.match(topBridge, /window\.AutoloopPush\s*=/);
+  assert.match(code(topBridge), /if\s*\(\s*channelWebViewRef\.get\(\)\s*==\s*webView\s*\)\s*\{\s*injectTopLevelIsolationShim\(\s*webView\s*\)\s*;\s*return\s*;\s*\}/, '后加载插件再次调用 installTopLevelChannel 时须刷新顶层启动快照');
+  assert.match(code(topBridge), /uri\.getUserInfo\(\)/, 'normalizeHttpsOriginRule 须拒绝含 userInfo 的异常 URL');
   for (const method of ['start', 'takeLaunchRoute', 'currentToken']) {
     assert.match(pushBridge, new RegExp(`public\\s+\\w+\\s+${method}\\s*\\(`));
   }

@@ -80,13 +80,16 @@ public final class AutoLoopBridge {
 
   private AutoLoopBridge() {}
 
-  /** 规范化顶层 HTTPS origin 规则（scheme://host[:port]）；拒绝非 https 与任何含 * 的通配主机。 */
+  /** 规范化顶层 HTTPS origin 规则（scheme://host[:port]）；拒绝非 https、含 userInfo 与任何含 * 的通配主机。 */
   static String normalizeHttpsOriginRule(String rawUrl) {
     if (rawUrl == null || rawUrl.isEmpty()) return null;
     Uri uri = Uri.parse(rawUrl.trim());
     String scheme = uri.getScheme();
     String host = uri.getHost();
-    if (!"https".equalsIgnoreCase(scheme) || host == null || host.isEmpty() || host.contains("*")) {
+    String userInfo = uri.getUserInfo();
+    if (!"https".equalsIgnoreCase(scheme)
+        || (userInfo != null && !userInfo.isEmpty())
+        || host == null || host.isEmpty() || host.contains("*")) {
       return null;
     }
     int port = uri.getPort();
@@ -122,7 +125,10 @@ public final class AutoLoopBridge {
 
   private static void installTopLevelChannelOnMain(Bridge bridge, WebView webView) {
     webViewRef = new WeakReference<>(webView);
-    if (channelWebViewRef.get() == webView) return;
+    if (channelWebViewRef.get() == webView) {
+      injectTopLevelIsolationShim(webView);
+      return;
+    }
     final Set<String> allowedOrigins = resolveAllowedOrigins(bridge);
     boolean isolated = false;
     if (!allowedOrigins.isEmpty()

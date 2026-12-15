@@ -13,9 +13,10 @@ export const PUSH_UNAVAILABLE_TEXT = '系统推送不可用，已使用轮询通
  * 不再交给只认当前控制台的旧处理，避免在错误的控制台里误开会话。
  */
 export function attachPushClient({
-  win, storage = null, bridge = win?.AutoloopPush || null, fetchImpl, listConsoles, current, tokenFor,
+  win, storage = null, bridge, fetchImpl, listConsoles, current, tokenFor,
   switchConsole, isReady, notice, openSession, onStatus, onUnauthorized,
 }) {
+  const resolveBridge = () => (bridge !== undefined ? bridge : (win?.AutoloopPush || null));
   const registration = createPushRegistration({ win, bridge, listConsoles, tokenFor, fetchImpl, onStatus, onUnauthorized });
   const apply = raw => applyPushRoute({ raw, win, storage, consoles: listConsoles, current, switchConsole, notice, openSession });
 
@@ -37,7 +38,7 @@ export function attachPushClient({
     const stashed = takeStashedPushRoute(storage);
     if (stashed) await apply(stashed);
     let launch = null;
-    try { const raw = await bridge?.takeLaunchRoute?.(); launch = raw ? JSON.parse(raw) : null; } catch { launch = null; }
+    try { const raw = await resolveBridge()?.takeLaunchRoute?.(); launch = raw ? JSON.parse(raw) : null; } catch { launch = null; }
     if (launch && parsePushRoute(launch)) await apply(launch);
   }
   return {

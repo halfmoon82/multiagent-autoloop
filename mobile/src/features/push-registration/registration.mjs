@@ -8,10 +8,11 @@ export const DEFAULT_RETRY_DELAYS_MS = [3000, 6000, 12000, 24000, 48000]; // 同
 const TOKEN_PATTERN = /^[\x21-\x7e]{8,4096}$/; // 与服务端 PUSH_TOKEN_PATTERN 一致
 
 export function createPushRegistration({
-  win, bridge = null, listConsoles, tokenFor, fetchImpl = globalThis.fetch?.bind(globalThis),
+  win, bridge, listConsoles, tokenFor, fetchImpl = globalThis.fetch?.bind(globalThis),
   setTimer = setTimeout, clearTimer = clearTimeout, retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
   onStatus = null, onUnauthorized = null,
 } = {}) {
+  const resolveBridge = () => (bridge !== undefined ? bridge : (win?.AutoloopPush || null));
   let pushToken = null;
   let status = { available: true, reason: '' };
   let started = false;
@@ -99,15 +100,16 @@ export function createPushRegistration({
     started = true;
     win?.addEventListener?.(PUSH_TOKEN_EVENT, onTokenEvent);
     win?.addEventListener?.(PUSH_STATUS_EVENT, onStatusEvent);
-    if (!bridge || typeof bridge.start !== 'function') setStatus({ available: false, reason: 'NO_BRIDGE' });
+    const activeBridge = resolveBridge();
+    if (!activeBridge || typeof activeBridge.start !== 'function') setStatus({ available: false, reason: 'NO_BRIDGE' });
     else {
       try {
-        const startedOut = bridge.start();
+        const startedOut = activeBridge.start();
         if (startedOut && typeof startedOut.catch === 'function') {
           startedOut.catch(() => setStatus({ available: false, reason: 'BRIDGE_ERROR' }));
         }
-        if (typeof bridge.currentToken === 'function') {
-          const initial = bridge.currentToken(); // 冷启动早于监听的 token 不丢，兼容同步缓存与异步返回
+        if (typeof activeBridge.currentToken === 'function') {
+          const initial = activeBridge.currentToken(); // 冷启动早于监听的 token 不丢，兼容同步缓存与异步返回
           if (initial && typeof initial.then === 'function') void Promise.resolve(initial).then(acceptToken).catch(() => {});
           else acceptToken(initial);
         }

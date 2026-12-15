@@ -4,7 +4,7 @@
 // 3) 真实浏览器沙箱回归（402x874 触屏）：① 顶层隔离桥就绪时横滑打开沙箱面板可用，iframe 内 AutoloopPush / AutoloopNotify / AutoloopTopBridge 均为 undefined 且无法越界读 parent/top，切回对话保留草稿；
 //    ② 旧版未隔离桥与 isolated:false 两类环境均不创建 iframe、不请求面板内容，显示「当前 App 版本无法安全隔离插件面板」与「返回对话」按钮，点按切回对话保留草稿；
 // 4) 设计基线 verifier（Surface 1 mobile-plugin-panel-bridge 三个交互标记）通过。
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -103,6 +103,15 @@ const hasSystemChrome = process.platform === 'darwin'
   && existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
 const channel = process.env.AUTOLOOP_TEST_BROWSER_CHANNEL || (!hasBundledChromium && hasSystemChrome ? 'chrome' : undefined);
 const browserSkip = !channel && !hasBundledChromium && 'Playwright Chromium 未安装';
+
+let sharedBrowserPromise = null;
+function getSharedBrowser() {
+  if (!sharedBrowserPromise) sharedBrowserPromise = chromium.launch({ channel, headless: true });
+  return sharedBrowserPromise;
+}
+after(async () => {
+  if (sharedBrowserPromise) await (await sharedBrowserPromise).close().catch(() => {});
+});
 
 const probePanelHtml = `<!doctype html>
 <html lang="zh-CN"><body>
@@ -242,9 +251,9 @@ async function bindAndOpenSession(page, url, deviceAuth) {
 
 test('浏览器回归 ①：顶层隔离桥启用时横滑打开沙箱面板可用，iframe 内原生桥全为 undefined，切回对话保留草稿', { skip: browserSkip }, async t => {
   const { url, deviceAuth, counts } = await createMobilePluginServer(t);
-  const browser = await chromium.launch({ channel, headless: true });
-  t.after(() => browser.close());
+  const browser = await getSharedBrowser();
   const context = await browser.newContext({ viewport: { width: 402, height: 874 }, hasTouch: true });
+  t.after(() => context.close());
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
   const pageErrors = [];
@@ -308,11 +317,10 @@ test('浏览器回归 ①：顶层隔离桥启用时横滑打开沙箱面板可�
 });
 
 test('浏览器回归 ②：旧版未隔离全局桥与 isolated:false 均 fail-closed 不创建 iframe，显示安全提示卡并支持点按返回对话保留草稿', { skip: browserSkip }, async t => {
-  const browser = await chromium.launch({ channel, headless: true });
-  t.after(() => browser.close());
+  const browser = await getSharedBrowser();
+  const { url, deviceAuth, counts } = await createMobilePluginServer(t);
 
   for (const mode of ['legacy-global-bridge', 'channel-unsupported']) {
-    const { url, deviceAuth, counts } = await createMobilePluginServer(t);
     const context = await browser.newContext({ viewport: { width: 402, height: 874 }, hasTouch: true });
     const page = await context.newPage();
     const pageErrors = [];
