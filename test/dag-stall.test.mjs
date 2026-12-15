@@ -6,7 +6,7 @@ import { ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createSentStore, wakeSentFile, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
+import { createSentStore, wakeSentFile, wakeHistoryFile, createWakeHistoryStore, normalizeFailureSignature, buildProgressEvent, createProgressNotifier, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
 
 const pushFails = s => { s.publisher.commitPr = async () => { throw new Error("git push failed: could not read Username for 'https://github.com': terminal prompts disabled"); }; };
 const toReview = async s => { await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); };
@@ -548,4 +548,371 @@ test('claimed 超时巡检：sweep 把存活探测透传下去，worker 活着�
   assert.equal(posted.filter(e => e.id.includes('dag-stall')).length, 0);
   await sweepDagStalls({ runs: s.store.listRuns(), post, sent: new Set(), now: due, workerActivity: () => null });
   assert.equal(posted.filter(e => e.id.includes('dag-stall')).length, 1, '无证据时照常投递');
+});
+
+// ── #995：唤醒路由至创建 DAG 的调度会话 + 退回前情摘要 + 同失败签名重复标注 ──
+const SEED_SID = '11111111-1111-4111-8111-111111111111';
+
+function writeSessionArchive(runtimeRoot, sid, record, hub = null) {
+  const dir = path.join(runtimeRoot, 'console-sessions');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, `${sid}.json`), JSON.stringify({
+    version: 1,
+    id: sid,
+    kind: 'scheduling',
+    project: '/proj',
+    messages: [],
+    createdAt: '2026-12-13T01:00:00.000Z',
+    updatedAt: '2026-12-13T01:05:00.000Z',
+    closedAt: null,
+    endStatus: 'active',
+    ...record,
+  }, null, 2));
+  if (hub !== null) {
+    writeFileSync(path.join(dir, `${sid}.hub.json`), JSON.stringify({
+      sessionId: sid,
+      subject: `scheduling:${sid}`,
+      lastEventId: 10,
+      closed: false,
+      ...hub,
+    }, null, 2));
+  }
+}
+
+test('唤醒路由：authorizationBasis 会话存活（含重启后 Hub 可续接）→ subject=scheduling:<sessionId> 且 detail 含 runId/节点/原因', async () => {
+  const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'wake-route-live-'));
+  writeSessionArchive(runtimeRoot, SEED_SID, { endStatus: 'interrupted' }, { lastEventId: 42, closed: false });
+
+  const now = 1_700_000_000_000;
+  const old = now - STALL_THRESHOLD_MS - 1;
+  const root = {
+    runId: 'dagrun-live-0001',
+    nodeId: ROOT_NODE,
+    status: 'running',
+    project: '/proj',
+    planId: 'p-live',
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: SEED_SID },
+      nodes: {
+        a: { state: 'dev', lastError: 'dispatch rule pinned old plan', errorSince: old, errorCount: 3 },
+      },
+    },
+  };
+  const posted = [];
+  const wakeHistory = createWakeHistoryStore();
+  await sweepDagStalls({
+    runs: [root],
+    post: async ev => { posted.push(ev); return { event: 1 }; },
+    sent: new Set(),
+    now,
+    runtimeRoot,
+    wakeHistory,
+  });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].subject, `scheduling:${SEED_SID}`, 'stall 唤醒直投存活的 authorizationBasis 会话');
+  const stallDetail = JSON.parse(posted[0].detail);
+  assert.equal(stallDetail.runId, 'dagrun-live-0001');
+  assert.equal(stallDetail.nodeId, 'a');
+  assert.match(stallDetail.reason, /dispatch rule pinned old plan/);
+  assert.equal(stallDetail.recentWakes, undefined, '存活会话已有上下文，不附退回前情摘要');
+
+  const progressPosted = [];
+  const notify = createProgressNotifier({
+    post: async ev => { progressPosted.push(ev); return { event: 2 }; },
+    sent: new Set(),
+    runtimeRoot,
+    wakeHistory,
+  });
+  await notify(root, { progress: [{ nodeId: 'a', from: 'dev', to: 'blocked', at: now }] });
+  assert.equal(progressPosted.length, 1);
+  assert.equal(progressPosted[0].subject, `scheduling:${SEED_SID}`, 'progress 唤醒直投存活的 authorizationBasis 会话');
+  const progDetail = JSON.parse(progressPosted[0].detail);
+  assert.equal(progDetail.runId, 'dagrun-live-0001');
+  assert.deepEqual(progDetail.nodes, ['a']);
+  assert.ok(progDetail.reason && progDetail.reason.includes('a'), 'progress detail 带原因');
+  assert.equal(progDetail.recentWakes, undefined);
+});
+
+test('唤醒路由：authorizationBasis 会话已关闭或存活判定异常 → 退回原 run 级 subject 并附同 run 去敏前情摘要', async () => {
+  const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'wake-route-fallback-'));
+  writeSessionArchive(runtimeRoot, SEED_SID, { endStatus: 'active' });
+
+  const now = 1_700_000_000_000;
+  const wakeHistory = createWakeHistoryStore({ file: wakeHistoryFile(path.join(runtimeRoot, 'dag-runs')) });
+  const baseRoot = (error, since) => ({
+    runId: 'dagrun-fb-0001',
+    nodeId: ROOT_NODE,
+    status: 'running',
+    project: '/proj',
+    planId: 'p-fb',
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: SEED_SID },
+      nodes: { a: { state: 'dev', lastError: error, errorSince: since, errorCount: 2 } },
+    },
+  });
+
+  const posted = [];
+  const sent = new Set();
+  const lastWoke = new Map();
+  // 第 1 次：会话存活，含敏感 token 的报错记入唤醒历史（必须去敏）
+  await sweepDagStalls({
+    runs: [baseRoot('push https://u:secretpass@github.com/o/r.git failed token ghp_1234567890abcdef', now - STALL_THRESHOLD_MS - 1)],
+    post: async ev => { posted.push(ev); return { event: 1 }; },
+    sent,
+    lastWoke,
+    now,
+    runtimeRoot,
+    wakeHistory,
+  });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].subject, `scheduling:${SEED_SID}`);
+
+  // 会话关闭后，过冷却触发第 2 次唤醒 → 退回原 run 级 subject 且附前情摘要（去敏）
+  writeSessionArchive(runtimeRoot, SEED_SID, { endStatus: 'closed', closedAt: '2026-12-13T02:00:00.000Z' }, { closed: true });
+  const t2 = now + WAKE_COOLDOWN_MS + 1000;
+  await sweepDagStalls({
+    runs: [baseRoot('another error after close', t2 - STALL_THRESHOLD_MS - 1)],
+    post: async ev => { posted.push(ev); return { event: 2 }; },
+    sent,
+    lastWoke,
+    now: t2,
+    runtimeRoot,
+    wakeHistory,
+  });
+  assert.equal(posted.length, 2);
+  assert.equal(posted[1].subject, 'scheduling:dag-stall:dagrun-fb-0001', '关闭会话退回原 run 级 subject');
+  const d2 = JSON.parse(posted[1].detail);
+  assert.equal(d2.runId, 'dagrun-fb-0001');
+  assert.equal(d2.nodeId, 'a');
+  assert.ok(Array.isArray(d2.recentWakes) && d2.recentWakes.length === 1, '退回路径附同 run 近期唤醒摘要');
+  assert.doesNotMatch(posted[1].detail, /secretpass|ghp_1234567890abcdef/, '前情摘要不得泄露凭据');
+  assert.match(d2.text, /前情摘要/, '唤醒文案包含前情摘要');
+  assert.ok(Buffer.byteLength(posted[1].detail) <= 4000);
+
+  // 存活判定抛错 → fail-closed 退回原路径，不丢唤醒（progress 路径同样验证）
+  const progressPosted = [];
+  const notify = createProgressNotifier({
+    post: async ev => { progressPosted.push(ev); return { event: 3 }; },
+    sent: new Set(),
+    runtimeRoot,
+    wakeHistory,
+    isSessionLive: () => { throw new Error('probe crashed'); },
+  });
+  await notify(baseRoot('still blocked', t2), { progress: [{ nodeId: 'a', from: 'dev', to: 'gated', at: t2 }] });
+  assert.equal(progressPosted.length, 1, '存活判定抛错不丢唤醒');
+  assert.equal(progressPosted[0].subject, 'scheduling:dag:dagrun-fb-0001');
+  const pd = JSON.parse(progressPosted[0].detail);
+  assert.ok(Array.isArray(pd.recentWakes) && pd.recentWakes.length === 2, 'progress 退回附同 run 近 N 次唤醒原因摘要');
+  assert.doesNotMatch(progressPosted[0].detail, /secretpass|ghp_1234567890abcdef/);
+  assert.match(pd.text, /前情摘要/);
+});
+
+test('重复失败签名标注：verify 失败用例集合归一，第 2 次起标注「重复原因（第 N 次）」，换签名不标注', async () => {
+  const wakeHistory = createWakeHistoryStore();
+  const sent = new Set();
+  const lastWoke = new Map();
+  const posted = [];
+  const post = async ev => { posted.push(ev); return { event: posted.length + 1 }; };
+
+  const mkRun = (tail, since) => ({
+    runId: 'dagrun-sig-0001',
+    nodeId: ROOT_NODE,
+    status: 'running',
+    project: '/proj',
+    planId: 'p-sig',
+    publish: {
+      nodes: {
+        a: {
+          state: 'gated',
+          gateReason: 'verify-failed',
+          gateAt: since,
+          tests: { exitCode: 1, command: 'npm test', tail },
+        },
+      },
+    },
+  });
+
+  // 1st wake: verify fails with {alpha, beta}
+  const t1 = 1_700_000_000_000;
+  await sweepDagStalls({
+    runs: [mkRun('[verify] npm test (exit=1)\n✖ test alpha (12.4ms)\n✖ test beta (8.1ms)', t1 - STALL_THRESHOLD_MS - 1)],
+    post, sent, lastWoke, now: t1, wakeHistory,
+  });
+  assert.equal(posted.length, 1);
+  assert.doesNotMatch(JSON.parse(posted[0].detail).text, /重复原因/, '首次出现不标注重复原因');
+
+  // 2nd wake: same failing test set in different order & durations -> 第 2 次
+  const t2 = t1 + WAKE_COOLDOWN_MS + 1000;
+  await sweepDagStalls({
+    runs: [mkRun('[verify] npm test (exit=1)\n✖ test beta (91.0ms)\n✖ test alpha (3.2ms)', t2 - STALL_THRESHOLD_MS - 1)],
+    post, sent, lastWoke, now: t2, wakeHistory,
+  });
+  assert.equal(posted.length, 2);
+  const text2 = JSON.parse(posted[1].detail).text;
+  assert.match(text2, /重复原因（第 2 次）：.*先定位根因，勿原样重派/);
+
+  // 3rd wake: same failing test set again -> 第 3 次
+  const t3 = t2 + WAKE_COOLDOWN_MS + 1000;
+  await sweepDagStalls({
+    runs: [mkRun('[verify] npm test (exit=1)\n✖ test alpha (5.0ms)\n✖ test beta (6.0ms)', t3 - STALL_THRESHOLD_MS - 1)],
+    post, sent, lastWoke, now: t3, wakeHistory,
+  });
+  assert.equal(posted.length, 3);
+  assert.match(JSON.parse(posted[2].detail).text, /重复原因（第 3 次）：.*先定位根因，勿原样重派/);
+
+  // 4th wake: different failing test case -> 不标注重复原因
+  const t4 = t3 + WAKE_COOLDOWN_MS + 1000;
+  await sweepDagStalls({
+    runs: [mkRun('[verify] npm test (exit=1)\n✖ test gamma (4.0ms)', t4 - STALL_THRESHOLD_MS - 1)],
+    post, sent, lastWoke, now: t4, wakeHistory,
+  });
+  assert.equal(posted.length, 4);
+  assert.doesNotMatch(JSON.parse(posted[3].detail).text, /重复原因/, '不同失败签名不标注');
+});
+
+test('重复失败签名标注：worker 回执失败原因归一（连续子 run 相同原因首次唤醒即标第 N 次；不同原因不标）', () => {
+  const sigA1 = normalizeFailureSignature({ reason: '派发规则写死旧计划 2026-12-12-old dagrun-aaa-11111111 g1a1 at 2026-12-13T10:00:00Z (120ms)' });
+  const sigA2 = normalizeFailureSignature({ reason: '派发规则写死旧计划 2026-12-12-old dagrun-bbb-22222222 g1a2 at 2026-12-13T11:30:00Z (450ms)' });
+  const sigB = normalizeFailureSignature({ reason: 'TypeError: cannot read properties of undefined' });
+  assert.ok(sigA1.signature);
+  assert.equal(sigA1.signature, sigA2.signature, '同根因不同时间戳/runId/耗时归一为同一签名');
+  assert.notEqual(sigA1.signature, sigB.signature, '不同失败原因签名不同');
+
+  const root = {
+    runId: 'dagrun-rec-0001',
+    nodeId: ROOT_NODE,
+    status: 'running',
+    project: '/proj',
+    planId: 'p-rec',
+    publish: {
+      nodes: { a: { state: 'gated', gateReason: 'failed', gateAt: 1000 } },
+    },
+  };
+  const sameChildren = [
+    { runId: 'dagrun-c1-11111111', rootRunId: root.runId, project: '/proj', planId: 'p-rec', nodeId: 'a', role: 'dev', generation: 1, attempt: 1, status: 'done', outcome: 'failed', appliedAdvance: { result: { outcome: 'failed', detail: { tests: '派发规则写死旧计划 2026-12-12-old at 2026-12-13T10:00:00Z (120ms)' } } } },
+    { runId: 'dagrun-c2-22222222', rootRunId: root.runId, project: '/proj', planId: 'p-rec', nodeId: 'a', role: 'dev', generation: 1, attempt: 2, status: 'done', outcome: 'failed', appliedAdvance: { result: { outcome: 'failed', detail: { tests: '派发规则写死旧计划 2026-12-12-old at 2026-12-13T10:25:00Z (380ms)' } } } },
+  ];
+  const evRepeat = buildProgressEvent(root, { progress: [{ nodeId: 'a', from: 'dev', to: 'gated', at: 2000 }] }, { runs: [root, ...sameChildren] });
+  assert.match(JSON.parse(evRepeat.detail).text, /重复原因（第 2 次）：.*先定位根因，勿原样重派/);
+
+  const diffChildren = [
+    sameChildren[0],
+    { ...sameChildren[1], appliedAdvance: { result: { outcome: 'failed', detail: { tests: 'SyntaxError: unexpected token }' } } } },
+  ];
+  const evDiff = buildProgressEvent(root, { progress: [{ nodeId: 'a', from: 'dev', to: 'gated', at: 2000 }] }, { runs: [root, ...diffChildren] });
+  assert.doesNotMatch(JSON.parse(evDiff.detail).text, /重复原因/, '连续两次不同回执原因不标注');
+});
+
+test('唤醒路由不破坏事件 ID 去重、冷却与 dag-runs 目录洁净', async () => {
+  const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'wake-route-dedup-'));
+  const runsDir = path.join(runtimeRoot, 'dag-runs');
+  mkdirSync(runsDir, { recursive: true });
+  writeSessionArchive(runtimeRoot, SEED_SID, { endStatus: 'active' });
+
+  const histFile = wakeHistoryFile(runsDir);
+  assert.notEqual(path.dirname(histFile), runsDir, 'wake-history 必须放在 dag-runs 目录之外');
+  const wakeHistory = createWakeHistoryStore({ file: histFile });
+
+  const now = 1_700_000_000_000;
+  const old = now - STALL_THRESHOLD_MS - 1;
+  const mkRun = (err, since) => ({
+    runId: 'dagrun-dedup-0001',
+    nodeId: ROOT_NODE,
+    status: 'running',
+    project: '/proj',
+    planId: 'p-dedup',
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: SEED_SID },
+      nodes: { a: { state: 'dev', lastError: err, errorSince: since, errorCount: 2 } },
+    },
+  });
+
+  const posted = [];
+  const sent = new Set();
+  const lastWoke = new Map();
+  const post = async ev => { posted.push(ev); return { event: posted.length + 1 }; };
+
+  await sweepDagStalls({ runs: [mkRun('err-1', old)], post, sent, lastWoke, now, directory: runsDir, runtimeRoot, wakeHistory });
+  // 同事件 ID 去重
+  await sweepDagStalls({ runs: [mkRun('err-1', old)], post, sent, lastWoke, now: now + WAKE_COOLDOWN_MS + 1000, directory: runsDir, runtimeRoot, wakeHistory });
+  assert.equal(posted.length, 1, '同事件 ID 过冷却也不重投');
+  // 冷却期内新事件 ID 仍被拦下
+  await sweepDagStalls({ runs: [mkRun('err-2', now + 1000)], post, sent, lastWoke, now: now + 60_000, directory: runsDir, runtimeRoot, wakeHistory });
+  assert.equal(posted.length, 1, '冷却期内新事件不投递');
+  // listRuns 不受 wake-history 文件影响
+  assert.deepEqual(createRunStore({ directory: runsDir }).listRuns(), []);
+});
+
+test('createDagStallSweeper：按 config.root 校验 authorizationBasis 会话存活并路由至 scheduling:<sessionId>', async () => {
+  const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'sweeper-wake-route-'));
+  const runsDir = path.join(runtimeRoot, 'dag-runs');
+  mkdirSync(runsDir, { recursive: true });
+  writeSessionArchive(runtimeRoot, SEED_SID, { endStatus: 'active' });
+  const store = createRunStore({ directory: runsDir });
+  const root = store.createRun({
+    project: '/proj', planId: 'p-sweeper', planDigest: 'd1',
+    confirmedActionIds: ['run-tests'], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')],
+  });
+  const since = Date.now() - STALL_THRESHOLD_MS - 60_000;
+  store.updateRun(root.runId, {
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: SEED_SID },
+      nodes: { a: { state: 'dev', lastError: 'pinned old plan', errorSince: since, errorCount: 3 } },
+    },
+  });
+  const posted = [];
+  const sweeper = createDagStallSweeper({
+    config: { root: runtimeRoot },
+    directory: runsDir,
+    hub: async (_cfg, _url, opts) => { posted.push(opts.body); return { event: 1 }; },
+    selfHeal: false,
+    log: () => {},
+  });
+  await sweeper.tick();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].subject, `scheduling:${SEED_SID}`);
+  assert.deepEqual(store.listRuns().map(r => r.runId), [root.runId], 'wake-sent 与 wake-history 均在 dag-runs 外');
+});
+
+test('唤醒历史多持有者超过上限淘汰时保持时间顺序与连续签名计数', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'wake-hist-evict-'));
+  const file = path.join(dir, 'dag-runs-wake-history.json');
+  const h1 = createWakeHistoryStore({ file, maxPerRun: 3 });
+  const h2 = createWakeHistoryStore({ file, maxPerRun: 3 });
+  h1.record({ eventId: 'e1', runId: 'r1', nodeId: 'a', kind: 'stall', reason: 'old-err', signature: 'reason:old', at: '2026-12-15T01:00:00.000Z' });
+  h1.record({ eventId: 'e2', runId: 'r1', nodeId: 'a', kind: 'stall', reason: 'same-err', signature: 'reason:same', at: '2026-12-15T02:00:00.000Z' });
+  h1.record({ eventId: 'e3', runId: 'r1', nodeId: 'a', kind: 'stall', reason: 'same-err', signature: 'reason:same', at: '2026-12-15T03:00:00.000Z' });
+  // 第二个持有者写入第 4 条触发淘汰 e1，磁盘保留 [e2, e3, e4]
+  h2.record({ eventId: 'e4', runId: 'r1', nodeId: 'a', kind: 'stall', reason: 'same-err', signature: 'reason:same', at: '2026-12-15T04:00:00.000Z' });
+  // h1 重读合并后不得把已淘汰的旧条目 e1 排到末尾
+  assert.deepEqual(h1.recent('r1', 3).map(x => x.at), [
+    '2026-12-15T02:00:00.000Z',
+    '2026-12-15T03:00:00.000Z',
+    '2026-12-15T04:00:00.000Z',
+  ]);
+  assert.equal(h1.consecutiveCount('r1', 'a', 'reason:same'), 3);
+});
+
+test('verify 失败用例归一：剥离长 worktree 路径前缀，跨槽位一致且不同长文件名不误碰撞', () => {
+  const s1 = normalizeFailureSignature({
+    verifyResult: {
+      exitCode: 1,
+      tail: '✖ /Users/smy/.agent-autoloop/dag-mirrors/411cfe3dbb70b0efe1c88b8a/.worktrees/dag-dagrun-mxo5f1zm-94000ca0-slot-1/test/usage-settlement-accuracy.test.mjs (51.08ms)',
+    },
+  });
+  const s2 = normalizeFailureSignature({
+    verifyResult: {
+      exitCode: 1,
+      tail: '✖ /Users/smy/.agent-autoloop/dag-mirrors/411cfe3dbb70b0efe1c88b8a/.worktrees/dag-dagrun-mxo5f1zm-94000ca0-slot-2/test/usage-settlement-accuracy.test.mjs (19.22ms)',
+    },
+  });
+  const s3 = normalizeFailureSignature({
+    verifyResult: {
+      exitCode: 1,
+      tail: '✖ /Users/smy/.agent-autoloop/dag-mirrors/411cfe3dbb70b0efe1c88b8a/.worktrees/dag-dagrun-mxo5f1zm-94000ca0-slot-1/test/usage-other-case.test.mjs (12.00ms)',
+    },
+  });
+  assert.equal(s1.signature, s2.signature, '换槽位跑同一失败用例必须归一为同一签名');
+  assert.notEqual(s1.signature, s3.signature, '长 worktree 路径下不同测试文件不得截断碰撞');
+  assert.deepEqual(s1.cases, ['test/usage-settlement-accuracy.test.mjs']);
 });
