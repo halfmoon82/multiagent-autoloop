@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "designId": "unified-handoff-2026-12-15",
+  "artifacts": [
+    {
+      "path": "docs/design/2026-12-14-design-handoff-baseline/refs/design-gate-jump.html",
+      "sha256": "86a3a500712737288982709b5655844a3a360b7d47bf5c75420fd9f43814f214"
+    },
+    {
+      "path": "docs/design/2026-12-14-design-handoff-baseline/refs/design-dispatch-button.html",
+      "sha256": "cd4dbf5efa54b1cc353e08792da77791672cf53447339204985e8e56aa4f73ed"
+    },
+    {
+      "path": "docs/design/2026-12-14-design-handoff-baseline/verifiers/handoff-design.verify.mjs",
+      "sha256": "23a310b31e0a007a9b7ec420f51ef8b4d4002f2e1780883c5bd89e44a22d96b9"
+    },
+    {
+      "path": "docs/design/2026-12-14-design-handoff-baseline/verifiers/handoff-design-fallback.mjs",
+      "sha256": "6c093c19be42e288a28aa646ccfe3a81dff7b03d5370941ac455c02a4d752d00"
+    },
+    {
+      "path": "docs/design/2026-12-13-dag-wake-fanout-baseline/refs/dag-page-load.html",
+      "sha256": "af59d1398f001a609e2c1ccb691376d511e6e7dec21ff6cf3f622fe721e0b2fe"
+    },
+    {
+      "path": "docs/design/2026-12-13-dag-wake-fanout-baseline/verifiers/dag-design.verify.mjs",
+      "sha256": "f9f70ecbebca2f83061e91ed7fd27b29d348a8146da4852b9756ed581e1d49d5"
+    },
+    {
+      "path": "docs/design/2026-12-13-dag-wake-fanout-baseline/verifiers/dag-design-fallback.mjs",
+      "sha256": "186f31b9252f498b431390944ca11867686db3777e76084aa6327fc9cb7cd747"
+    },
+    {
+      "path": "docs/design/2026-12-15-unified-handoff/verifier.mjs",
+      "sha256": "a91627faf01d0c355d1e7fe8c4b1e010fdd131da3735acccc46eccce912d3397"
+    },
+    {
+      "path": "docs/design/2026-12-15-unified-handoff/fallback.mjs",
+      "sha256": "07487305f1d7cd03234c9ddf0134c79f8f8992425cebf3d830aeb988272f4e96"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-15-unified-handoff/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-15-unified-handoff/fallback.mjs",
+  "surfaces": [
+    {
+      "id": "design-gate-jump",
+      "route": "#overview",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "gate-blocked",
+        "creating",
+        "created",
+        "create-failed"
+      ],
+      "interactions": [
+        "gate-button-web",
+        "gate-button-label",
+        "gate-button-app",
+        "create-design-session-prefill"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-14-design-handoff-baseline/refs/design-gate-jump.html"
+      ]
+    },
+    {
+      "id": "design-dispatch-button",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "approve-plan",
+        "dispatch-gray",
+        "dispatch-green",
+        "dispatching",
+        "dispatched",
+        "dispatch-failed"
+      ],
+      "interactions": [
+        "dispatch-web",
+        "dispatch-app",
+        "dispatch-same-slot-gray-green",
+        "dispatch-idempotent"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-14-design-handoff-baseline/refs/design-dispatch-button.html"
+      ]
+    },
+    {
+      "id": "dag-page-load",
+      "route": "#dag",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "active-run-shown",
+        "history-from-list",
+        "detail-on-demand",
+        "gated-engineering"
+      ],
+      "interactions": [
+        "active-detail-only",
+        "detail-on-demand",
+        "gated-engineering-label"
+      ],
+      "referencePaths": [
+        "docs/design/2026-12-13-dag-wake-fanout-baseline/refs/dag-page-load.html"
+      ]
+    }
+  ]
+}

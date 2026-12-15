@@ -1,0 +1,202 @@
+{
+  "plan_id": "2026-12-15-unified-handoff",
+  "title": "费用、DAG 巡检和设计会话交接统一计划",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-15",
+  "decisionRef": "2026-12-15 本会话主人确认合并旧计划，先核对已完成与在途、沿用原设计；card:423、card:426",
+  "epic_issue": 1047,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1047",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "design": {
+    "manifestPath": "docs/design/2026-12-15-unified-handoff/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-15-unified-handoff/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "dag-wake-routing",
+      "title": "DAG 巡检唤醒优先投递创建 DAG 的调度会话，同因重复显式标注（#995）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#995：src/dag-stall.mjs 发出的 stall/progress 唤醒 subject 为 scheduling:dag-stall:<runId> / scheduling:dag:<runId>（约 310、358 行），Hub「调度会话执行」每次起全新一次性会话；2026-12-13 合批 DAG 13 次唤醒落在 9 个不同会话，根因（派发规则写死旧计划）3.5 小时无人汇总，结果也不进主人所在会话。src/dag-runtime.mjs:675 已有按 rootRun.publish.authorizationBasis.sessionId 解析会话的口径可复用。",
+        "output": "1) 唤醒在 authorizationBasis.sessionId 对应调度会话存活（未关闭/可续接）时，subject 用 scheduling:<sessionId> 投递到该会话，detail 内带 runId/节点/原因；不存活才退回原 run 级 subject，并在 detail 附同 run 近 N 次唤醒的原因摘要（去敏）。2) 同一节点同一失败签名（verify 失败用例集合、worker 回执失败原因归一）连续≥2 次时，唤醒文案显式标注「重复原因（第 N 次）：…，先定位根因，勿原样重派」。3) 保持按事件 ID 去重与冷却，不新增模型调用。",
+        "error_behavior": "会话存活判定失败按不存活退回原路径，不丢唤醒；不改 Hub 内核与规则表；凭据去敏沿用现有口径；不发布、不重启。",
+        "acceptance_example": "npm test 全绿；test/dag-stall.test.mjs 新增：authorizationBasis 会话存活→subject=scheduling:<sessionId>；不存活→原 subject 且附前情摘要；同签名第 2 次起出现重复标注、不同签名不标注；去重与冷却不回归。",
+        "files": [
+          "src/dag-stall.mjs",
+          "src/dag-runtime.mjs",
+          "test/dag-stall.test.mjs",
+          "test/dag-runtime.test.mjs",
+          "docs/scheduling-contract.md"
+        ]
+      },
+      "issue": 1048,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1048",
+      "original_issue": 995
+    },
+    {
+      "id": "dag-page-active-detail",
+      "title": "DAG 页只拉在途 run 详情、终态用列表按需拉，纯工程闸门显示「调度处理中」（#1003，网页 + Mac + App 文案）",
+      "depends_on": [
+        "dag-wake-routing"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "#1003：public/dag-app.mjs refreshDag() 对 /api/dag-runs 全部 runs（32 个，31 个终态）Promise.all 拉详情，单次约 13MB；Mac 客户端经 desktop/src/device-view.mjs 远程中继易超时，在途 run 详情失败即消失。App 只读列表正常。gated 文案「等待人工决策」见 public/dag-model.mjs:12/118、mobile/src/core/contract.mjs:26、mobile/src/features/dag-ring/progress.mjs，纯工程闸门（verify-failed、重试用尽、派发错配等）也显示为等待人工决策，主人找不到卡片。设计参考 docs/design/2026-12-13-dag-wake-fanout-baseline/refs/dag-page-load.html。 已合并 #1012：先逐条核验已有行为，只补剩余缺口。",
+        "output": "refreshDag 只对非终态 run 拉详情（如 fetchActiveDetails/activeRunIds），终态 run 用列表字段渲染已归档；点开归档 run 时按需拉单个详情（loadRunDetail/detailOnDemand），失败就地提示并保留上次成功数据；单个在途详情失败时保留上次成功数据而非整页清空。gated 节点按 gateReason 区分：工程类显示「调度处理中：<原因>」，仅明确需要主人决策的类型保留「等待人工决策」；网页与 App 文案口径一致。",
+        "error_behavior": "外观与布局不变；不改服务端接口；不改 desktop 映射（如必须则仅最小补充只读路由并在 PR 说明）；不发布、不重启、不出 APK/DMG。",
+        "acceptance_example": "npm test 与 npm run test:browser 全绿；新增回归：列表含 30 个终态 + 1 个在途时单次刷新只发 1 个详情请求；点开归档 run 才发其详情请求；在途详情请求失败时保留上次数据；gated verify-failed 显示「调度处理中」、需决策类型仍显示等待人工决策（网页 dag-model 与 App contract/progress 一致）。设计 verifier 三个标记命中。PR 描述写明 Mac 客户端真机读取需主人确认。",
+        "design": {
+          "surfaceIds": [
+            "dag-page-load"
+          ]
+        },
+        "files": [
+          "public/dag-app.mjs",
+          "public/dag-model.mjs",
+          "test/dag-model.test.mjs",
+          "test/browser-dag.spec.mjs",
+          "mobile/src/core/contract.mjs",
+          "mobile/src/features/dag-ring/progress.mjs",
+          "test/mobile-dag-ring.test.mjs"
+        ]
+      },
+      "issue": 1049,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1049",
+      "original_issue": 1003
+    },
+    {
+      "id": "cost-partial-estimate",
+      "title": "费用部分未上报时写已上报+官价估算+未上报轮数，估算模型统一取实采（#862）",
+      "depends_on": [
+        "dag-wake-routing"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "issue": 1050,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1050",
+      "contract": {
+        "input": "#862 与台账 decision-cost-partial-known-estimate-20261213：DAG 完成报告 aggregateReportUsage 在任一轮缺证据时整体写「未知（费用未上报）」；官价估算不读每轮实采模型（Antigravity 有 Token 无模型名即放弃）；Codex 执行器会话明细写在运行目录 codex-home/model-*/sessions，priceAccumulatedTurn 与 resolveCodexThreadModel 只查 ~/.codex/sessions；runBilling 单轮内任一 attempt 缺证据即整轮作废。",
+        "output": "①aggregateReportUsage 分别累计实报、官价估算与未上报模型轮数，usageText 形如「已上报 $X · 官价估算 $Y · N 轮未上报（实际更高）· T Token」，只写存在的部分，全缺才写未知并给轮数；②估算模型优先每轮实采模型，缺实采回退该轮执行者在规则里配置的具体模型并标注按配置模型，别名无价目计入未上报写原因不猜；③会话明细同时在 config.root 推导的 codex-home/model-*/sessions 下按 thread_id 查找；④runBilling 单轮部分 attempt 缺证据仍返回已证部分估算并记缺失数，chain-usage missingCostRounds 口径一致；⑤Hub 实报与官价分账、重复回执幂等、无模型轮不计入未上报保持不变。",
+        "error_behavior": "缺证据不填零、不编造模型；路径不写死个人目录；不改 Hub 上游、rules.json、真实运行目录与价目表；Claude 执行端用量回报接通不在范围。",
+        "acceptance_example": "先 RED：test/dag-final-report.test.mjs、test/official-cost.test.mjs、test/run-model.test.mjs、test/chain-usage.test.mjs 增加用例（三轮一实报一仅 Token+实采模型一全无→同时出现实报、估算与 1 轮未上报；会话明细只在临时 root/codex-home/model-x/sessions 时能估算；无实采按配置模型估算并标注；单轮部分 attempt 缺证据仍给部分估算），全用临时目录与假数据；再 npm test 全绿、git diff --check。",
+        "files": [
+          "src/dag-runtime.mjs",
+          "src/official-cost.mjs",
+          "src/run-model.mjs",
+          "src/chain-usage.mjs",
+          "test/dag-final-report.test.mjs",
+          "test/official-cost.test.mjs",
+          "test/run-model.test.mjs",
+          "test/chain-usage.test.mjs"
+        ]
+      },
+      "original_issue": 862
+    },
+    {
+      "id": "design-gate-jump",
+      "title": "源码体检批准撞设计门禁时给「创建设计会话」按钮并预填背景（#1009）",
+      "depends_on": [
+        "dag-page-active-detail"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "issue": 1051,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1051",
+      "contract": {
+        "input": "#1009：src/server.mjs decideSourceAuditAction 在 UI 节点缺设计基线时抛 DESIGN_BASELINE_MISSING（400），public/app.mjs 与 mobile/app/www/pages/core.mjs 的批准分支只走通用报错。可复用 openNewSession({ project, kind, prompt })。",
+        "output": "服务端在 DESIGN_BASELINE_MISSING 错误体里附脱敏的 designHandoff（project、auditChainId、UI 优化项标题与文件列表）；网页（Mac 客户端同网页）与手机 App 体检卡在该错误时显示设计参考 refs/design-gate-jump.html 的提示块与「创建设计会话」「暂不改动」按钮；点击以 kind=design、体检所属项目与预填提示词新建设计会话并跳转，创建中防重复、失败如实提示；其他错误不出按钮。",
+        "error_behavior": "设计门禁本身不放宽；预填内容不含凭据与个人路径；创建失败不吞错。",
+        "acceptance_example": "先 RED：服务端用例断言 DESIGN_BASELINE_MISSING 响应带 designHandoff；前端/App 用例断言该错误渲染按钮并以 kind=design 调用新建会话、其他错误不渲染；npm test、npm run test:browser、git diff --check 通过。",
+        "design": {
+          "surfaceIds": [
+            "design-gate-jump"
+          ]
+        },
+        "files": [
+          "src/server.mjs",
+          "public/app.mjs",
+          "mobile/app/www/pages/core.mjs",
+          "test/source-audit-design-gate.test.mjs",
+          "test/browser-source-audit.spec.mjs"
+        ]
+      },
+      "original_issue": 1009
+    },
+    {
+      "id": "design-dispatch-button",
+      "title": "设计会话「确认计划 · 放行落盘」放行后同一按钮位换成「派发调度会话」，置灰/变绿，一键投递口令（#1010）",
+      "depends_on": [
+        "design-gate-jump"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "issue": 1052,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1052",
+      "contract": {
+        "input": "#1010：设计会话确认计划后主人需手动复制口令粘到调度会话。已有 POST /api/scheduling-sessions（新建）与 /api/scheduling-sessions/:id/messages（投递），调度会话收到已确认计划口令自动预检建链（#858）。",
+        "output": "新增服务端动作：设计会话已放行（planApproved）且计划文件 status=confirmed 时，把口令投递给同项目进行中的调度会话，没有则新建调度会话以口令为首条消息；按计划编号+摘要幂等并记录已派发目标。网页（public/views.mjs 设计会话顶栏 session-action-bar-buttons）与手机 App（designSessionActions）在「确认计划 · 放行落盘」同一按钮位按 refs/design-dispatch-button.html 二选一显示：未放行显示原按钮；已放行显示「派发调度会话」——条件不足置灰并给出「还不能派发：…」原因，条件具备变绿，派发中防重复，已派发置灰写「已派发」并给跳转，失败恢复绿色可重试。Mac 客户端经 desktop/src/device-view.mjs 白名单放行同一路由。",
+        "error_behavior": "不绕过计划确认与执行授权；重复点击不重复投递；目标会话已关闭时新建；失败如实提示。",
+        "acceptance_example": "先 RED：服务端用例覆盖未确认拒绝、投递到现有调度会话、无会话时新建、重复幂等；前端/App 用例断言两按钮同位不并存、放行前后切换、灰/绿条件与五态；npm test、npm run test:browser、npm --prefix desktop test、git diff --check 通过。",
+        "design": {
+          "surfaceIds": [
+            "design-dispatch-button"
+          ]
+        },
+        "files": [
+          "src/server.mjs",
+          "src/scheduling-session.mjs",
+          "public/views.mjs",
+          "public/app.mjs",
+          "mobile/src/features/sessions/views.mjs",
+          "mobile/src/features/sessions/browser.mjs",
+          "mobile/app/www/pages/sessions.mjs",
+          "desktop/src/device-view.mjs",
+          "test/design-dispatch.test.mjs",
+          "test/browser-design-dispatch.spec.mjs"
+        ]
+      },
+      "original_issue": 1010
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：五项及三端设计一致性",
+      "depends_on": [
+        "dag-wake-routing",
+        "dag-page-active-detail",
+        "cost-partial-estimate",
+        "design-gate-jump",
+        "design-dispatch-button"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "所有节点的实际 PR 合并证据、现有实现与两份已批准设计。",
+        "output": "核对全部业务验收与真实合并，网页、Mac、App 一致，费用口径、去重、授权和旧任务兼容；查找遗漏并记录未验收真机项。",
+        "error_behavior": "发现 P0-P2 退回；不得将节点 done 等同已合并。",
+        "acceptance_example": "列出每节点 PR、独立审阅及 npm test、npm run test:browser、npm --prefix desktop test 的实际结果；工作区只读。",
+        "files": []
+      },
+      "original_issue": null,
+      "issue": 1053,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1053"
+    }
+  ]
+}
