@@ -14,6 +14,8 @@ import { collectFinalReportData } from '../src/dag-runtime.mjs';
 import { aggregateProjectUsage } from '../src/project-usage.mjs';
 import { sumRunUsage } from '../src/archive-usage.mjs';
 import { summarizeTodaySpending } from '../src/usage-settlement.mjs';
+import { refreshUsage } from '../src/chain-usage.mjs';
+import { fakeHub, json, close } from './helpers.mjs';
 import { buildOverview } from '../mobile/src/core/pages.mjs';
 import { billingText as mobileBillingText, archiveUsageLabel } from '../mobile/src/core/contract.mjs';
 import * as webSections from '../public/status-sections.mjs';
@@ -250,4 +252,83 @@ test('Web, App, Mac and dag-runtime final report share identical unpriced reason
   }).join('、');
   assert.equal(expectedReasons, '模型别名 X 无官价、缺少模型证据、原因未知');
   assert.ok(report.usageText.includes(expectedReasons), report.usageText);
+});
+
+test('chain-usage ledger reload preserves other runs unpricedReasons on recalculation and reclaims resolved reasons', async t => {
+  const prevTtl = process.env.CHAIN_USAGE_TTL_MS;
+  process.env.CHAIN_USAGE_TTL_MS = '0';
+  const root = mkdtempSync(path.join(tmpdir(), 'billing-label-ledger-'));
+  const now = new Date().toISOString();
+  const runs = [
+    { id: 1, rule: 'r', agent: 'a1', state: 'done', attempts: 1, claimedAt: now, finishedAt: now, usage: null, events: [] },
+    { id: 2, rule: 'r', agent: 'a1', state: 'done', attempts: 1, claimedAt: now, finishedAt: now, usage: null, events: [] },
+  ];
+  const hub = await fakeHub((req, res) => {
+    json(res, { runs, hasMore: false, nextBefore: null });
+  });
+  t.after(async () => {
+    if (prevTtl === undefined) delete process.env.CHAIN_USAGE_TTL_MS;
+    else process.env.CHAIN_USAGE_TTL_MS = prevTtl;
+    await close(hub.server);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const writeAttempt = (name, stdoutObj) => {
+    const dir = path.join(root, 'worker', 'runs', name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'billing-snapshot.json'), JSON.stringify({ platform: 'antigravity', mode: 'pay-as-you-go' }));
+    writeFileSync(path.join(dir, 'stdout-1.log'), JSON.stringify(stdoutObj));
+  };
+
+  // Run 1: alias-unpriced (X); Run 2: model-missing
+  writeAttempt('1-1', {
+    type: 'result', session: 's-1-1', finished: true,
+    billingUsage: { version: 1, provider: 'google', rows: [{ model: 'X', usage: { promptTokenCount: 10_000, cachedContentTokenCount: 0, candidatesTokenCount: 1_000, thoughtsTokenCount: 0, totalTokenCount: 11_000 } }] },
+  });
+  writeAttempt('2-1', {
+    type: 'result', session: 's-2-1', finished: true,
+    billingUsage: { version: 1, provider: 'acp', rows: [], hubUsage: { input: 5_000, output: 500 } },
+  });
+
+  const rules = [{ name: 'r', cwd: '/proj' }];
+  const scanFresh = () => refreshUsage({
+    config: { hubUrl: hub.url, ownerKey: 'k', root },
+    rules,
+    chains: [],
+    ttlMs: 0,
+  });
+
+  // 1) 首次扫描写入 chain-usage.json 台账
+  const first = await scanFresh();
+  assert.equal(billingLabel(first.byRule.get('r')), '2 轮无法估算（模型别名 X 无官价、缺少模型证据）');
+
+  // 2) 从台账 JSON 读回后重算 Run 2（模拟 metadata 变化触发 recordBilling 减扣重加）
+  runs[1] = { ...runs[1], agent: 'a2' };
+  const afterRecalc = await scanFresh();
+  assert.equal(
+    billingLabel(afterRecalc.byRule.get('r')),
+    '2 轮无法估算（模型别名 X 无官价、缺少模型证据）',
+    '重算 Run 2 后不得破坏 Run 1 的原因（不得退化成「缺用量记录」）',
+  );
+
+  // 3) 台账读回后 Run 2 补全为可估价：必须收回 Run 2 的旧原因「缺少模型证据」
+  writeAttempt('2-1', {
+    type: 'result', session: 's-2-1', finished: true,
+    billingUsage: { version: 1, provider: 'openai', rows: [{ model: 'gpt-6.1-sol', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }] },
+  });
+  const afterRun2Priced = await scanFresh();
+  assert.equal(
+    billingLabel(afterRun2Priced.byRule.get('r')),
+    '官价估算 $0.25 · 1 轮无法估算（模型别名 X 无官价），实际更高',
+    'Run 2 转为可估价后须收回其旧原因「缺少模型证据」',
+  );
+
+  // 4) Run 1 也转为可估价：unavailable 归零且不残留 unpricedReasons
+  writeAttempt('1-1', {
+    type: 'result', session: 's-1-1', finished: true,
+    billingUsage: { version: 1, provider: 'openai', rows: [{ model: 'gpt-6.1-sol', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }] },
+  });
+  const afterAllPriced = await scanFresh();
+  assert.deepEqual(afterAllPriced.byRule.get('r').billing, { priced: 2 });
+  assert.equal(billingLabel(afterAllPriced.byRule.get('r')), '官价估算 $0.51');
 });
