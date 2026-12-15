@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "designId": "plugin-and-dag-gate-ui-2026-12-15",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-15-plugin-and-dag-gate-design.html",
+      "sha256": "6176a9a2ccafbc8887057dbbe02af5e4463583f6acb49820df705108f2855ef5"
+    },
+    {
+      "path": "docs/design/2026-12-15-plugin-and-dag-gate-ui/verifier.mjs",
+      "sha256": "529d38511c96a72e6e1980c6e2a3e67ace3b088c8085690e75b3b90954028d26"
+    },
+    {
+      "path": "docs/design/2026-12-15-plugin-and-dag-gate-ui/fallback.mjs",
+      "sha256": "5a906640751c6c53e18cc1df74b6e149e43ba5318aaa4a330abdb16bdad93cac"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-15-plugin-and-dag-gate-ui/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-15-plugin-and-dag-gate-ui/fallback.mjs",
+  "surfaces": [
+    {
+      "id": "mobile-plugin-panel-bridge",
+      "route": "#sessions",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "panel-available",
+        "channel-unavailable-guard",
+        "device-acceptance-guide"
+      ],
+      "interactions": [
+        "top-level-message-bridge",
+        "panel-fail-closed-guard",
+        "panel-return-chat-draft"
+      ],
+      "referencePaths": [
+        "docs/2026-12-15-plugin-and-dag-gate-design.html"
+      ]
+    },
+    {
+      "id": "dag-gate-wording-ui",
+      "route": "#overview",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "gated-human-readable",
+        "revived-or-merged-clean"
+      ],
+      "interactions": [
+        "rework-human-wording",
+        "three-ends-shared-gate-text",
+        "gated-state-no-residue"
+      ],
+      "referencePaths": [
+        "docs/2026-12-15-plugin-and-dag-gate-design.html"
+      ]
+    },
+    {
+      "id": "remote-plugin-local-import",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "candidate-list",
+        "empty-candidates",
+        "import-success",
+        "import-error",
+        "auth-expired"
+      ],
+      "interactions": [
+        "device-plugin-import-routes",
+        "mac-device-plugin-import",
+        "app-plugin-import-states"
+      ],
+      "referencePaths": [
+        "docs/2026-12-15-plugin-and-dag-gate-design.html"
+      ]
+    },
+    {
+      "id": "approved-projects-registry",
+      "route": "#overview",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "project-selector",
+        "add-existing-candidates",
+        "add-existing-empty",
+        "remove-confirmation",
+        "remote-project-registry"
+      ],
+      "interactions": [
+        "explicit-approved-projects-store",
+        "add-existing-project-candidates",
+        "remove-project-non-destructive-confirm",
+        "remote-project-candidates-guard"
+      ],
+      "referencePaths": [
+        "docs/2026-12-15-plugin-and-dag-gate-design.html"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,192 @@
+{
+  "plan_id": "2026-12-15-plugin-and-dag-gate-ui",
+  "title": "App 插件面板顶层隔离（#906）、DAG 暂停文案白话化与零残留（#766 界面）、远程端一键导入插件（#1063）与项目显式登记表（#1064）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-15",
+  "decisionRef": "card:443（2026-12-15T06:37:05Z）主人选「现在开设计会话出稿，确认后加进后续计划一起派发」；card:444（2026-12-15T06:40:33Z）主人选「只开放一键导入，手工添加只留在本机网页」（#1063）；conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 12（2026-12-15T06:46Z，台账 4597f03）主人定项目列表只认批准项目（#1064）；conversation:6e7f463a-eb8e-49cd-8e26-24afa89fd508（2026-12-15T07:08:27Z）主人回复「已确认放行」",
+  "epic_issue": 1065,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1065",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "design": {
+    "manifestPath": "docs/design/2026-12-15-plugin-and-dag-gate-ui/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-15-plugin-and-dag-gate-ui/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "dag-gate-wording-ui",
+      "title": "网页、Mac、App 共用 DAG 暂停原因白话词表，节点复活或合并后不残留旧原因（#766 界面部分）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "issue": 1066,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1066",
+      "original_issue": 766,
+      "contract": {
+        "input": "#766 界面部分与 #1060 已合并现状：mobile/src/core/contract.mjs 已有 isEngineeringGate/gateStatusLabel（工程类显示「调度处理中」、需拍板类保留「等待人工决策」），但 public/dag-model.mjs 的 gateText 仅翻译了 outcome:failed 与 no-valid-advance，outcome:rework 等内部状态码仍原样裸露；且 buildDagNodes（public/dag-model.mjs:175-176）对 saved.blockedReason 与 saved.gateReason 未限定 state==='blocked' / state==='gated'，mobile/src/features/dag-ring/progress.mjs 也无条件读取 source.gateReason，导致节点复活进入 dev/review 或最终 accepted 后任务摘要仍残留旧暂停文案。控制器角色修复已在 2026-12-15-pr-chain-callback 的 dag-review-retry-gate 节点承接，本节点绝不触碰 src/dag-controller.mjs。",
+        "output": "1) 在 mobile/src/core/contract.mjs 新增并导出三端共用的 gateText(reason) 与 formatGateSummary(gateReason)：outcome:rework 译为「连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）」，verify-failed、nothing-to-publish、design-deviation、quarantine、cancelled、waiting-unverifiable:*、auto-escalated:* 与其他 outcome:* 全部译为指明待项目调度会话处理的白话中文，sensitive-path 译为「触及敏感路径，需本人确认授权后继续」（前缀为等待人工决策），未知自定义中文原因原样保留；public/dag-model.mjs 复用并重导出 gateText 与 formatGateSummary。2) public/dag-model.mjs buildDagNodes 严格限定 else if (state === 'blocked' && saved.blockedReason) 与 else if (state === 'gated' && saved.gateReason)，非 gated 状态输出的 gateReason 为空串并回退节点正常产出契约摘要。3) src/dag-model.mjs 与 src/overview-progress.mjs 仅在 node.state === 'gated' 时透传 gateReason；mobile/src/features/dag-ring/progress.mjs（buildDagRunRingView、buildAggregatedDagRingView）仅在 state === 'gated' 时保留 gateReason 并用 formatGateSummary 归一暂停摘要，非 gated 态不残留历史暂停文案。网页、Mac 客户端、手机 App 三端同一输入输出完全一致。",
+        "error_behavior": "不改变节点状态机与控制器落盘字段（历史 saved.gateReason 在存储层可保留供审计，仅界面层按当前 state 展示）；不改界面布局与环形配色；不触碰 src/dag-controller.mjs 与 2026-12-15-pr-chain-callback 的任何文件；不发布、不重启服务。",
+        "acceptance_example": "先 RED 后实现：test/dag-model.test.mjs、test/mobile-dag-ring.test.mjs、test/browser-dag.spec.mjs 新增回归——gated + outcome:rework 在网页与 App 均显示「调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）」且不含裸 outcome:rework；verify-failed / design-deviation / sensitive-path 各自命中白话文案；节点带历史 gateReason='outcome:rework' 但 state 变为 dev、review、accepted 时，三端摘要均恢复为「产出契约：…」且无旧暂停文案残留；设计 verifier（dag-gate-wording-ui 三个标记）通过；npm test、npm run test:browser、git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "dag-gate-wording-ui"
+          ]
+        },
+        "files": [
+          "mobile/src/core/contract.mjs",
+          "public/dag-model.mjs",
+          "src/dag-model.mjs",
+          "src/overview-progress.mjs",
+          "mobile/src/features/dag-ring/progress.mjs",
+          "test/dag-model.test.mjs",
+          "test/mobile-dag-ring.test.mjs",
+          "test/browser-dag.spec.mjs"
+        ]
+      }
+    },
+    {
+      "id": "mobile-plugin-panel-bridge",
+      "title": "Android 推送/通知原生桥仅向控制台顶层开放并解除 App 插件面板阻断（#906）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "issue": 1067,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1067",
+      "original_issue": 906,
+      "contract": {
+        "input": "#906：AutoLoopPush.java:35 与 AutoLoopNotifications.java:38 使用 WebView.addJavascriptInterface 注入 AutoloopPush / AutoloopNotify，Android WebView 会把该接口暴露给所有子帧（含 opaque origin 严格沙箱插件 iframe），插件面板可越权调用原生推送与通知桥。已批准设计见 docs/2026-12-15-plugin-and-dag-gate-design.html Surface 1（panel-available、channel-unavailable-guard、device-acceptance-guide）。",
+        "output": "1) mobile/app/native/gradle-dependencies.gradle 显式声明 androidx.webkit:webkit:1.11.0；AutoLoopPush.java 与 AutoLoopNotifications.java 移除 addJavascriptInterface 调用，改由顶层限定消息通道（WebViewCompat.addWebMessageListener 检查 WebViewFeature.WEB_MESSAGE_LISTENER，allowedOriginRules 仅放行宿主顶层 HTTPS origin 如 https://localhost 及 Bridge 配置顶层 origin，严禁用 '*'，且回调内强制 if (!isMainFrame) return;）承载推送与通知原生调用；顶层页面经 AutoLoopBridge 注入 window.__autoloopBridgeIsolation = { isolated: true } 与同契约的 window.AutoloopPush / window.AutoloopNotify 封装（含启动期缓存的 takeLaunchRoute / currentToken 及事件回拨）；系统 WebView 不支持 WEB_MESSAGE_LISTENER 时不注册任何 JavascriptInterface，仅在顶层标记 isolated: false。2) mobile/src/features/push-registration/ 与 mobile/src/features/notifications/bridge.mjs 兼容新顶层桥，推送 token 登记、点击跳转、系统通知、角标与锁屏直复零回归。3) mobile/src/features/session-plugins/index.mjs 在 openPanel 挂载 iframe 前做隔离能力判定：若检测到未带 isolated:true 却存在 window.AutoloopPush || window.AutoloopNotify（旧版未隔离壳）或 isolated===false（通道不可用），fail-closed 拒绝挂载 iframe，渲染含「当前 App 版本无法安全隔离插件面板」说明与「返回对话」（调用 selectPage('chat') 并保留草稿）的安全提示卡；隔离就绪环境下正常渲染严格沙箱面板并保持横滑与草稿保留。4) PR 描述附设计稿中的 5 步 Android/鸿蒙真机验收说明。",
+        "error_behavior": "绝不在 WEB_MESSAGE_LISTENER 不可用时回退 addJavascriptInterface；沙箱 iframe（opaque 'null' origin）在任何分支下均拿不到 AutoloopPush、AutoloopNotify 与底层消息桥；不在本节点构建签名 APK、不发布、不改凭据。",
+        "acceptance_example": "先 RED 后实现：更新 test/mobile-push-registration.test.mjs 与 test/mobile-native-notify.test.mjs 断言 Java 源码已无 addJavascriptInterface('AutoloopPush'/'AutoloopNotify')、使用 addWebMessageListener + isMainFrame 校验且推送/通知功能全绿；新增 test/mobile-plugin-bridge-isolation.test.mjs（含浏览器沙箱回归）：① 顶层隔离桥启用时横滑打开面板可用，沙箱 iframe 内读取 AutoloopPush / AutoloopNotify / 原生消息对象均为 undefined，切回对话保留草稿；② 模拟旧版未隔离桥或 isolated:false 时不创建 iframe，显示「当前 App 版本无法安全隔离插件面板」与「返回对话」按钮且点按回对话保留草稿；设计 verifier（mobile-plugin-panel-bridge 三个标记）通过；npm test、git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "mobile-plugin-panel-bridge"
+          ]
+        },
+        "files": [
+          "mobile/app/native/gradle-dependencies.gradle",
+          "mobile/app/native/java/cool/autoloop/console/MainActivity.java",
+          "mobile/app/native/java/cool/autoloop/console/auth/AutoLoopBridge.java",
+          "mobile/app/native/java/cool/autoloop/console/push/AutoLoopPush.java",
+          "mobile/app/native/java/cool/autoloop/console/push/AutoloopPushBridge.java",
+          "mobile/app/native/java/cool/autoloop/console/notify/AutoLoopNotifications.java",
+          "mobile/app/native/java/cool/autoloop/console/notify/AutoloopNotifyBridge.java",
+          "mobile/src/features/push-registration/index.mjs",
+          "mobile/src/features/push-registration/registration.mjs",
+          "mobile/src/features/notifications/bridge.mjs",
+          "mobile/src/features/session-plugins/index.mjs",
+          "mobile/app/www/pages/sessions.css",
+          "test/mobile-push-registration.test.mjs",
+          "test/mobile-native-notify.test.mjs",
+          "test/mobile-plugin-bridge-isolation.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "remote-plugin-local-import",
+      "title": "Mac 客户端与手机 App 插件页开放一键导入主机已有配置，手工添加仅留本机网页（#1063）",
+      "depends_on": [
+        "mobile-plugin-panel-bridge"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "issue": 1069,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1069",
+      "original_issue": 1063,
+      "contract": {
+        "input": "#1063 与主人卡 444 决定（台账 decision-remote-plugin-import-only-20261215，局部放宽 decision-macos-bound-console-plugins-20261211）：远程端（Mac 客户端 deviceMode、手机 App）只开放「一键导入本机配置」，由控制台主机扫描并导入主机已有配置，设备不能提交命令或参数；手工添加只留在本机网页。已批准设计见 docs/2026-12-15-plugin-and-dag-gate-design.html Surface 3。",
+        "output": "1) src/mobile-write.mjs 在 /api/mobile/session-plugins 下新增两条设备鉴权路由：GET /api/mobile/session-plugins/scan-local（只读调用 service.scanLocal()，白名单输出脱敏候选字段，剔除命令、参数、服务 URL、panelUri 与明文凭据）与 POST /api/mobile/session-plugins/import-local（请求体严格只允许非空字符串数组 candidateKeys，含 command/args/url/ids 等多余字段一律 400；调用 service.importLocal({ candidateKeys })，返回经 pluginSummary 脱敏的结果，并记录设备级审计 session.plugin.import_local，失败记 auditFailure）。2) desktop/src/device-view.mjs 白名单新增 GET /session-plugins/scan-local 与 POST /session-plugins/import-local 映射；POST /session-plugins（手工添加）继续拒绝（403）。3) public/session-plugins.mjs 在 deviceMode 下展示顶部「一键导入」与空列表「一键导入本机配置」按钮（不展示「＋ 手动添加」），导入成功后重拉列表对齐当前控制台插件，401 提示「设备授权已失效，请重新绑定或解锁控制台后再试」。4) mobile/src/features/session-plugins/index.mjs 与 mobile/app/www/pages/sessions.css 在手机 App 会话插件弹窗加入「一键导入本机配置」视图，完整实现候选列表、无候选空态、导入成功刷新、扫描/导入失败重试、401 设备授权失效禁用提交五态（无手工添加入口）。",
+        "error_behavior": "绝不开放远程手工添加插件路由或表单；绝不向设备回显插件 command/args/url/明文密钥；触碰 #898 相关台账条目时在 PR 描述按实写明 ledger-waiver（引用 card:444 decision-remote-plugin-import-only-20261215）；不打包 DMG/APK、不重启服务。",
+        "acceptance_example": "先 RED 后实现：更新 test/session-plugins.test.mjs Mac deviceView 用例（scan-local 与 import-local 返回 200 且响应不含 command/args/url，POST /api/session-plugins 手工添加仍 403）；新增 test/remote-plugin-local-import.test.mjs 覆盖设备路由鉴权、多余 command/args 字段 400 拦截、设备审计记录、Mac deviceMode 与手机 App 五态（候选勾选导入、无候选、成功、失败、401 授权失效）及无手工添加按钮；设计 verifier（remote-plugin-local-import 三个标记）通过；npm test、npm --prefix desktop test、git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "remote-plugin-local-import"
+          ]
+        },
+        "files": [
+          "src/mobile-write.mjs",
+          "desktop/src/device-view.mjs",
+          "public/session-plugins.mjs",
+          "mobile/src/features/session-plugins/index.mjs",
+          "mobile/app/www/pages/sessions.css",
+          "test/session-plugins.test.mjs",
+          "test/remote-plugin-local-import.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "approved-projects-registry",
+      "title": "项目列表改为显式登记表，三端只认批准项目并支持候选勾选加入与安全移出（#1064）",
+      "depends_on": [
+        "remote-plugin-local-import"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-3",
+      "status": "planned",
+      "complexity": "heavy",
+      "issue": 1070,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1070",
+      "original_issue": 1064,
+      "contract": {
+        "input": "#1064（台账 decision-project-list-allowlist-20261215）：src/projects.mjs discoverGitProjects 递归扫 4 层并调用 mergeRuleProjects 并入任意规则 cwd，导致 Agent 自建临时仓库混入可选项目。主人要求只出现初始化批准、NoMoTo 新建/添加、主人主动勾选加入三类项目；升级带入当前既有项目（本机 8 个）供后续按需移出；移出不删文件/仓库/远端且有在途 DAG 或会话时提醒；远程端按卡 444 口径可勾选候选加入或移出、禁传任意路径。注意不触碰 2026-12-15-pr-chain-callback 已占用的 src/project-create.mjs、src/console-acp-worker.mjs、src/dag-service.mjs。已批准设计见 docs/2026-12-15-plugin-and-dag-gate-design.html Surface 4。",
+        "output": "1) src/projects.mjs 新增运行目录下 approved-projects.json 显式登记表（状态锁内 0600 原子写入）：当存在有效运行目录（home / exclude[0] / AGENT_AUTOLOOP_HOME）且 approved-projects.json 尚未创建时，执行一次性升级迁移快照（收录当前既有有效项目、剔除 .worktrees 链接副本与运行目录自身）；登记表落盘后 discoverGitProjects 只返回登记表中的有效 Git 仓库，不再自动收录新出现的目录仓库，也不再通过 mergeRuleProjects 将规则 cwd 或 DAG worktree 并入项目列表（console-acp-worker 等既有调用方自动生效，无需改其文件）；导出 scanProjectCandidates（只读扫描配置根生成带不透明 candidateKey 的候选清单，标注已在列表中条目并过滤 .worktrees）、registerApprovedProjects、unregisterApprovedProject（仅改登记表，绝不删任何项目文件、.git 或远端）。2) src/server.mjs 与 src/mobile-write.mjs 在新建项目成功后（含本地已创建、远端失败待重试的 error.project）自动调用 registerApprovedProjects 登记；新增本机与设备侧候选扫描（GET /api/projects/candidates、GET /api/mobile/projects/candidates，附已登记项目的在途 DAG 与活跃会话数）、按候选键加入（POST /api/projects/import-candidates、POST /api/mobile/projects/import-candidates，设备侧严格只收 candidateKeys，传 path 等字段一律 400 并记 auditFailure）、移出列表（POST /api/projects/remove、POST /api/mobile/projects/remove，有在途 DAG 或未关闭会话且未传 confirmActive:true 时返回 409 与在途摘要供前端确认，记录设备审计）；desktop/src/device-view.mjs 白名单映射上述三条项目路由。3) 网页与 Mac 客户端（public/index.html、public/app.mjs、public/views.mjs、public/styles.css）在顶栏项目选择器旁保留「＋」新建项目按钮并新增「管理项目」入口与弹窗，覆盖已登记列表、添加已有项目候选列表与无候选空态、移出确认（含在途 DAG/会话琥珀色提醒与不删文件说明）；手机 App（mobile/app/www/pages/project-filter.mjs、project-filter.css、sessions.mjs、sessions.css）提供同口径远程项目管理面板（无任意路径输入框，含 401 授权失效提示）。",
+        "error_behavior": "移出项目在任何分支下均不得删除或修改目标仓库磁盘文件、Git 引用或远端仓库；远程设备提交任意路径一律 400 拒绝并审计；不改动 src/project-create.mjs、src/console-acp-worker.mjs、src/dag-service.mjs；既有新建项目与项目筛选回归不破；不重启服务、不发布。",
+        "acceptance_example": "先 RED 后实现：更新 test/projects.test.mjs 并新增 test/approved-projects.test.mjs 与 test/browser-approved-projects.spec.mjs——① 首次升级自动迁移既有项目到 approved-projects.json，此后在扫描根下新 git init 的临时仓库、新增规则 cwd、.worktrees 均不出现在 /api/projects、新建会话与新建 DAG 校验中；② POST /api/projects 新建项目自动登记立即可选；③ 扫描候选只列未删仓库，勾选 candidateKeys 后才进入列表，无未登记仓库时显示空态；④ 移出有在途 DAG/会话的项目先返回 409 在途提醒、确认移出后从列表消失但磁盘目录与 .git 完好无损，且刷新后不会自动重现；⑤ Mac deviceView 与 App 设备接口可扫描候选加入和移出，传 raw path 被 400 拒绝并留审计；设计 verifier（approved-projects-registry 四个标记）通过；npm test、npm run test:browser、npm --prefix desktop test、git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "approved-projects-registry"
+          ]
+        },
+        "files": [
+          "src/projects.mjs",
+          "src/server.mjs",
+          "src/mobile-write.mjs",
+          "desktop/src/device-view.mjs",
+          "public/index.html",
+          "public/app.mjs",
+          "public/views.mjs",
+          "public/styles.css",
+          "mobile/app/www/pages/project-filter.mjs",
+          "mobile/app/www/pages/project-filter.css",
+          "mobile/app/www/pages/sessions.mjs",
+          "mobile/app/www/pages/sessions.css",
+          "test/projects.test.mjs",
+          "test/approved-projects.test.mjs",
+          "test/browser-approved-projects.spec.mjs"
+        ]
+      }
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：四项界面、设备安全边界与三端设计一致性",
+      "depends_on": [
+        "dag-gate-wording-ui",
+        "mobile-plugin-panel-bridge",
+        "remote-plugin-local-import",
+        "approved-projects-registry"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "issue": 1071,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1071",
+      "original_issue": null,
+      "contract": {
+        "input": "四个业务节点（#1066、#1067、#1069、#1070）的实际 PR 合并证据、主干最新代码与已批准设计基线 docs/design/2026-12-15-plugin-and-dag-gate-ui/design-manifest.json。",
+        "output": "逐条只读核对：1) 四个节点 PR 已真实合并入 main（不把节点 done 等同合并）；2) #766 界面部分在网页、Mac、App 共用同一白话词表且复活/合并后零残留；3) #906 Android 推送与通知源码已彻底移除 addJavascriptInterface、仅向顶层 origin 开放并校验 isMainFrame，H5 旧桥/无通道 fail-closed 生效且推送通知测试不回归；4) #1063 Mac 与 App 一键导入主机插件可用、手工添加仅留本机网页且设备无命令注入面；5) #1064 项目列表只认 approved-projects.json、Agent 临时仓库与规则 cwd 不再混入、移出项目零删盘且在途提醒生效、远程禁传任意路径；6) 汇总实跑测试结果与待主人授权打包后的 Android/Mac 真机验收项。",
+        "error_behavior": "发现任何满足拦截三条件的 P0–P2 问题立即退回对应业务节点返工；工作区严格只读。",
+        "acceptance_example": "列出四个业务节点合并 PR 号、提交 SHA、独立审阅结论，以及主干上 npm test、npm run test:browser、npm --prefix desktop test、git diff --check 的实际通过计数，逐个给出 #906、#766（结合控制器节点）、#1063、#1064 的可关闭结论或剩余真机验收清单。",
+        "files": []
+      }
+    }
+  ]
+}

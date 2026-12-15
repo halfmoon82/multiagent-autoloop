@@ -1,0 +1,798 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设计基线（已确认）：App 插件面板隔离（#906）、DAG 暂停文案（#766）、远程一键导入插件（#1063）、项目显式登记表（#1064）</title>
+<style>
+  :root {
+    --bg: #f6faf8;
+    --card: #ffffff;
+    --ink: #172620;
+    --muted: #5a6b64;
+    --line: #d7e5de;
+    --brand: #157a65;
+    --brand-ink: #0d4f41;
+    --mint: #e3f4ee;
+    --blue-bg: #e8f1fb;
+    --blue-ink: #1d4f7a;
+    --amber-bg: #fff6e0;
+    --amber-line: #edd08a;
+    --amber-ink: #6e4805;
+    --red-bg: #fdf0f0;
+    --red-line: #efb8b8;
+    --red-ink: #9c1c1c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 28px 24px 64px;
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+    color: var(--ink);
+    background: var(--bg);
+  }
+  .page { max-width: 1180px; margin: 0 auto; }
+  header.hero {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 20px 24px;
+    margin-bottom: 24px;
+  }
+  .eyebrow {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--brand);
+    margin: 0 0 4px;
+  }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  h2 { font-size: 17px; margin: 0 0 6px; }
+  h3 { font-size: 14px; margin: 18px 0 8px; color: var(--brand-ink); }
+  p { margin: 6px 0; }
+  .subtle { color: var(--muted); font-size: 13px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--line);
+    background: var(--bg);
+  }
+  .pill.good { background: var(--mint); color: var(--brand-ink); border-color: #bce0d4; }
+  .pill.eng { background: var(--blue-bg); color: var(--blue-ink); border-color: #c5dcf5; }
+  .pill.warn { background: var(--amber-bg); color: var(--amber-ink); border-color: var(--amber-line); }
+  .pill.bad { background: var(--red-bg); color: var(--red-ink); border-color: var(--red-line); }
+
+  section.surface {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 22px 24px;
+    margin-bottom: 28px;
+  }
+  .surface-head {
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 14px;
+    margin-bottom: 16px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(390px, 1fr));
+    gap: 20px;
+    align-items: start;
+  }
+
+  /* 手机仿真框（402px 视口） */
+  .phone {
+    width: 100%;
+    max-width: 402px;
+    border: 2px solid #c9d8d1;
+    border-radius: 24px;
+    background: #fcfefd;
+    padding: 14px;
+    box-shadow: 0 6px 18px rgb(21 122 101 / 6%);
+  }
+  .phone-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+    font-size: 13px;
+  }
+  .phone-title {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ctx-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 8px 0 10px;
+    padding: 5px 8px;
+    background: #f0f6f3;
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .seg-toggle {
+    display: inline-flex;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 2px;
+    background: #fff;
+  }
+  .seg-toggle span {
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    color: var(--ink);
+  }
+  .seg-toggle span.active {
+    background: var(--mint);
+    color: var(--brand-ink);
+    font-weight: 600;
+  }
+  .sandbox-box {
+    border: 1px dashed #9ec8ba;
+    border-radius: 10px;
+    background: #f9fcfa;
+    padding: 14px;
+    min-height: 186px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .guard-box {
+    border: 1px solid var(--amber-line);
+    border-radius: 10px;
+    background: var(--amber-bg);
+    padding: 14px;
+    color: var(--amber-ink);
+  }
+  .guard-box strong { display: block; font-size: 14px; margin-bottom: 6px; }
+
+  /* 桌面 / Mac 仿真卡片 */
+  .desktop-card {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: #fcfefd;
+    padding: 16px;
+  }
+  .pane-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 12px;
+  }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 5px 12px;
+    border-radius: 7px;
+    border: 1px solid #bfd2c9;
+    background: #fff;
+    color: var(--ink);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  .btn.disabled { background: #eef2f0; border-color: var(--line); color: #94a39d; }
+
+  .row-item {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: #fff;
+    margin-bottom: 8px;
+  }
+  .row-item.muted-row { background: #f6f8f7; color: var(--muted); }
+  .row-meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .check-line { display: flex; gap: 8px; align-items: flex-start; }
+
+  .banner-ok {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--mint);
+    color: var(--brand-ink);
+    font-size: 12.5px;
+    margin-bottom: 10px;
+  }
+  .banner-err {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--red-bg);
+    border: 1px solid var(--red-line);
+    color: var(--red-ink);
+    font-size: 12.5px;
+    margin-bottom: 10px;
+  }
+
+  table.spec-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    margin: 10px 0;
+  }
+  table.spec-table th, table.spec-table td {
+    border: 1px solid var(--line);
+    padding: 8px 10px;
+    text-align: left;
+    vertical-align: top;
+  }
+  table.spec-table th { background: #f0f6f3; font-weight: 600; }
+  .checklist { margin: 8px 0 0; padding-left: 20px; }
+  .checklist li { margin-bottom: 6px; }
+  .ring-mini {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: #fff;
+    margin-bottom: 10px;
+  }
+  .donut {
+    width: 52px;
+    height: 52px;
+    border-radius: 50%;
+    background: conic-gradient(#157a65 0% 50%, #d59a37 50% 75%, #cfdad6 75% 100%);
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+  .donut span {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: #fff;
+    display: grid;
+    place-items: center;
+    font-size: 11px;
+    font-weight: 700;
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="hero">
+    <p class="eyebrow">NoMoTo Design Review · 2026-12-15</p>
+    <h1>四项界面改动设计样稿（已确认 · 2026-12-15）</h1>
+    <p class="subtle">依据卡片 443、卡片 444 与 2026-12-15 主人最新决定编制，覆盖：<strong>① 手机 App 插件面板与原生桥顶层隔离（#906）</strong>、<strong>② DAG 节点暂停文案白话化与复活/合并后不残留（#766 界面部分，网页 + Mac + App 共用）</strong>、<strong>③ Mac 客户端与手机 App 插件页「一键导入本机配置」（#1063，手工添加仅留本机网页）</strong>、<strong>④ 项目列表改为显式登记表（#1064，网页 + Mac + App 只认批准项目，支持添加已有候选与安全移出）</strong>。</p>
+    <div class="pill-row">
+      <span class="pill good">Surface 1：mobile-plugin-panel-bridge（#906）</span>
+      <span class="pill eng">Surface 2：dag-gate-wording-ui（#766）</span>
+      <span class="pill good">Surface 3：remote-plugin-local-import（#1063）</span>
+      <span class="pill eng">Surface 4：approved-projects-registry（#1064）</span>
+    </div>
+  </header>
+
+  <!-- ==================== SURFACE 1: #906 ==================== -->
+  <section class="surface" id="surface-mobile-plugin-panel-bridge" data-surface-id="mobile-plugin-panel-bridge">
+    <div class="surface-head">
+      <p class="eyebrow">Surface 1 · GitHub #906 · 手机端 402×874</p>
+      <h2>① 手机 App 插件面板：推送/通知原生桥仅对顶层开放，解除面板阻断</h2>
+      <p class="subtle">Android 原生壳去掉向所有 frame 暴露的全局桥，改为只向控制台顶层页面开放消息通道；沙箱插件面板拿不到任何手机推送与通知能力。旧版未隔离壳或系统组件不支持时，自动停用面板并给出安全说明。</p>
+    </div>
+
+    <div class="grid-2">
+      <!-- 状态 A：面板正常可用 -->
+      <div data-state="panel-available">
+        <h3>状态 A（panel-available）：新通道已就绪，横滑/点按正常使用插件面板</h3>
+        <div class="phone">
+          <div class="phone-bar">
+            <span>‹ 对话</span>
+            <span class="phone-title">架构评审与画板推演</span>
+            <span>🔌 · 产物</span>
+          </div>
+          <div class="ctx-strip">
+            <span>插件 · 设计画布</span>
+            <div class="seg-toggle">
+              <span>对话</span>
+              <span class="active">插件</span>
+            </div>
+          </div>
+          <div class="sandbox-box">
+            <div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <strong>设计画布（MCP Apps 面板）</strong>
+                <span class="pill good">严格沙箱已隔离</span>
+              </div>
+              <p class="subtle">插件在独立无源沙箱内渲染，仅能通过受控消息请求当前面板已登记的工具；无法访问手机推送、系统通知、本地安全存储或控制台登录凭证。</p>
+            </div>
+            <div class="btns" style="margin-top:12px;">
+              <span class="btn primary">应用选定方案 B</span>
+              <span class="subtle">向右横滑随时回对话，输入框草稿保留</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 状态 B：新通道不可用时的安全提示 -->
+      <div data-state="channel-unavailable-guard">
+        <h3>状态 B（channel-unavailable-guard）：旧版 App 或系统组件不支持隔离时的安全提示</h3>
+        <div class="phone">
+          <div class="phone-bar">
+            <span>‹ 对话</span>
+            <span class="phone-title">架构评审与画板推演</span>
+            <span>🔌 · 产物</span>
+          </div>
+          <div class="ctx-strip">
+            <span>插件 · 安全保护已生效</span>
+            <div class="seg-toggle">
+              <span>对话</span>
+              <span class="active">插件</span>
+            </div>
+          </div>
+          <div class="guard-box" role="status">
+            <strong>当前 App 版本无法安全隔离插件面板</strong>
+            <p style="font-size:12.5px;margin:4px 0 10px;">为防止第三方插件调用手机推送与系统通知权限，已暂停显示此插件界面。会话正常聊天与 AI 工具调用不受影响；请升级新版 NoMoTo App（或更新系统 Android System WebView）后再打开面板。</p>
+            <div class="btns">
+              <span class="btn">返回对话（草稿已保留）</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div data-state="device-acceptance-guide" style="margin-top:18px;padding-top:14px;border-top:1px solid var(--line);">
+      <h3>状态 C（device-acceptance-guide）：Android / 鸿蒙真机验收说明</h3>
+      <ol class="checklist">
+        <li><strong>面板正常打开与横滑</strong>：安装新版 APK 后进入任意会话，点右上角插件图标启用一个「带面板」插件；上下文行右侧出现「对话 / 插件」胶囊切换，向左横滑或点「插件」均可打开插件界面。</li>
+        <li><strong>草稿保留与返回手势</strong>：先在底部输入框输入一段未发送草稿，切到「插件」页操作插件按钮后，向右横滑或按手机系统返回键回到「对话」页，原草稿一字不差保留。</li>
+        <li><strong>沙箱无越权能力</strong>：插件沙箱内无法访问手机推送与通知接口（自动化测试同步植入隔离探针断言沙箱帧内原生桥不可见）。</li>
+        <li><strong>推送与通知零回归</strong>：App 冷启动推送登记状态正常；触发「待我处理」「会话回复」通知、通知栏直接回复以及点通知跳转到对应会话均照常工作。</li>
+        <li><strong>旧环境安全兜底</strong>：在未升级原生隔离通道的旧壳环境中切换到「插件」页，稳定显示状态 B 的黄底安全提示卡，不加载插件网页、不崩溃。</li>
+      </ol>
+    </div>
+  </section>
+
+  <!-- ==================== SURFACE 2: #766 ==================== -->
+  <section class="surface" id="surface-dag-gate-wording-ui" data-surface-id="dag-gate-wording-ui">
+    <div class="surface-head">
+      <p class="eyebrow">Surface 2 · GitHub #766 界面部分 · 网页 + Mac 客户端 + 手机 App 三端同源词表</p>
+      <h2>② DAG 节点暂停文案：去掉内部状态码，复活或合并后不残留旧原因</h2>
+      <p class="subtle">在 #1060 已将纯工程闸门徽标改为「调度处理中」的基础上，补齐剩余两处界面缺口：① 把 <code>outcome:rework</code> 等内部代码全部译为指明责任方的白话中文；② 节点复活运行或已合并后立即恢复正常任务摘要，不再残留历史暂停文案。控制器角色修复已在另一计划 <code>dag-review-retry-gate</code> 中承接，不重复改动。</p>
+    </div>
+
+    <div class="grid-2">
+      <!-- 状态 A & B：暂停时的工程文案 vs 人工决策文案 -->
+      <div class="desktop-card" data-state="gated-human-readable">
+        <div class="pane-head">
+          <strong>暂停期间（state = gated）：网页 / Mac / App 同一套人话</strong>
+          <span class="pill eng">三端共用词表</span>
+        </div>
+
+        <div class="row-item">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+              <strong>billing-unpriced-label</strong>
+              <span class="pill eng">调度处理中</span>
+            </div>
+            <div class="subtle"><strong>当前任务摘要：</strong>调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）</div>
+            <div class="row-meta">原误导文案：<del>等待人工决策：outcome:rework</del> → 现明确由项目调度会话接手，无需主人找卡片审批</div>
+          </div>
+        </div>
+
+        <div class="row-item" style="margin-bottom:0;">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+              <strong>prod-credential-rotate</strong>
+              <span class="pill warn">等待人工决策</span>
+            </div>
+            <div class="subtle"><strong>当前任务摘要：</strong>等待人工决策：触及敏感路径，需本人确认授权后继续</div>
+            <div class="row-meta">仅真正需要主人拍板（敏感路径、外部凭据或明确人工确认）时才显示「等待人工决策」</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 状态 C：复活或合并后不残留 -->
+      <div class="phone" data-state="revived-or-merged-clean">
+        <div class="phone-bar">
+          <span class="phone-title">总览 · 项目任务进度（App / 网页同口径）</span>
+          <span class="pill good">已复活 / 已合并</span>
+        </div>
+        <div class="ring-mini" style="margin-top:10px;">
+          <div class="donut"><span>67%</span></div>
+          <div>
+            <strong style="font-size:13px;">multiagent-autoloop · 并行 DAG</strong>
+            <div class="row-meta">6 个节点 · 第 2/3 波 · 点扇区看详情</div>
+          </div>
+        </div>
+
+        <div class="row-item">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+              <strong>节点复活进入开发（state = dev）</strong>
+              <span class="pill good">● 开发中</span>
+            </div>
+            <div class="subtle">产出契约：费用无法估算时写明轮数与原因，三端文案一致。</div>
+            <div class="row-meta">底层历史 <code>gateReason</code> 虽保留供审计，界面不再显示旧「调度处理中 / 等待人工决策」</div>
+          </div>
+        </div>
+
+        <div class="row-item" style="margin-bottom:0;">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+              <strong>节点 PR 已合并（state = accepted）</strong>
+              <span class="pill good">✓ 已合并</span>
+            </div>
+            <div class="subtle">产出契约：费用无法估算时写明轮数与原因，三端文案一致。</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <h3>三端统一内部原因白话对照表（零英文内部枚举外露）</h3>
+    <table class="spec-table">
+      <thead>
+        <tr>
+          <th>控制器内部原因码</th>
+          <th>状态标签</th>
+          <th>三端统一展示摘要</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>outcome:rework</code></td>
+          <td><span class="pill eng">调度处理中</span></td>
+          <td>调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）</td>
+        </tr>
+        <tr>
+          <td><code>outcome:failed</code></td>
+          <td><span class="pill eng">调度处理中</span></td>
+          <td>调度处理中：真失败满次（worker 回报 failed）</td>
+        </tr>
+        <tr>
+          <td><code>no-valid-advance</code></td>
+          <td><span class="pill eng">调度处理中</span></td>
+          <td>调度处理中：无合法回执满次（worker 汇报未按回执格式被收下），请查看 worker 汇报原文</td>
+        </tr>
+        <tr>
+          <td><code>verify-failed</code></td>
+          <td><span class="pill eng">调度处理中</span></td>
+          <td>调度处理中：本地验证连续未通过已暂停（待项目调度会话排查并换打法续跑）</td>
+        </tr>
+        <tr>
+          <td><code>design-deviation</code></td>
+          <td><span class="pill eng">调度处理中</span></td>
+          <td>调度处理中：设计还原校验连续未通过已暂停（待项目调度会话对照设计基线修复）</td>
+        </tr>
+        <tr>
+          <td><code>nothing-to-publish</code> / <code>quarantine</code> / <code>cancelled</code> / <code>auto-escalated:*</code></td>
+          <td><span class="pill eng">调度处理中</span></td>
+          <td>全部译为对应中文说明（无有效提交可发布 / 工作区超时隔离 / 轮次连续被取消 / 重试已满需换打法），不裸露英文码</td>
+        </tr>
+        <tr>
+          <td><code>sensitive-path</code> 或含明确人工确认标记</td>
+          <td><span class="pill warn">等待人工决策</span></td>
+          <td>等待人工决策：触及敏感路径，需本人确认授权后继续（或原中文决策说明）</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- ==================== SURFACE 3: #1063 ==================== -->
+  <section class="surface" id="surface-remote-plugin-local-import" data-surface-id="remote-plugin-local-import">
+    <div class="surface-head">
+      <p class="eyebrow">Surface 3 · GitHub #1063（卡 444 决定）· Mac 客户端 1440×900 + 手机 App 402×874</p>
+      <h2>③ Mac 客户端与手机 App 插件页：开放「一键导入本机配置」，手工添加仅留本机网页</h2>
+      <p class="subtle">远程端只是操作界面：点击「一键导入」后由<strong>控制台主机</strong>只读扫描主机上已有的 Codex / Claude Code / Antigravity 标准 MCP 配置，列出候选供勾选导入；不展示「＋ 手动添加」入口，设备接口不接受任何自定义命令、参数或地址，所有导入操作记入设备审计日志。</p>
+    </div>
+
+    <div class="grid-2">
+      <!-- Mac 客户端（deviceMode）：插件抽屉 + 候选列表弹窗 -->
+      <div class="desktop-card" data-state="candidate-list">
+        <div class="pane-head">
+          <strong>Mac 客户端 · 当前控制台的插件（无「＋ 手动添加」）</strong>
+          <div class="btns">
+            <span class="btn primary">一键导入</span>
+            <span class="btn">刷新列表</span>
+            <span class="btn">收起</span>
+          </div>
+        </div>
+
+        <div style="border:1px solid var(--line);border-radius:10px;padding:14px;background:#fff;">
+          <div class="pane-head" style="margin-bottom:10px;">
+            <div>
+              <p class="eyebrow" style="margin-bottom:2px;">MCP LOCAL IMPORT</p>
+              <strong>一键导入控制台主机已有标准插件</strong>
+            </div>
+            <span class="pill good">主机只读扫描 · 不改原配置</span>
+          </div>
+
+          <div class="row-item">
+            <div class="check-line">
+              <input type="checkbox" checked disabled style="margin-top:4px;accent-color:#157a65;">
+              <div>
+                <strong>设计画布（来自 Antigravity · 带标准面板）</strong>
+                <div class="row-meta">STDIO · 凭据按环境变量引用：FIGMA_TOKEN（不回显明文）</div>
+              </div>
+            </div>
+            <span class="pill good">可导入</span>
+          </div>
+
+          <div class="row-item muted-row">
+            <div class="check-line">
+              <input type="checkbox" disabled style="margin-top:4px;">
+              <div>
+                <strong>GitHub 检索（来自 Codex · 仅工具）</strong>
+                <div class="row-meta">STDIO · 与已有插件重复</div>
+              </div>
+            </div>
+            <span class="pill">已存在，自动跳过</span>
+          </div>
+
+          <div class="row-item muted-row">
+            <div class="check-line">
+              <input type="checkbox" disabled style="margin-top:4px;">
+              <div>
+                <strong>broken-mcp（来自 Claude Code · 仅工具）</strong>
+                <div class="row-meta">HTTP · 原因：缺少有效服务地址</div>
+              </div>
+            </div>
+            <span class="pill bad">配置非法，已拒绝</span>
+          </div>
+
+          <div class="btns" style="justify-content:flex-end;margin-top:10px;">
+            <span class="btn">重新扫描</span>
+            <span class="btn">取消</span>
+            <span class="btn primary">导入选中的 1 个插件</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 手机 App：会话插件管理弹窗 + 四种反馈状态 -->
+      <div class="phone">
+        <div class="phone-bar">
+          <span class="phone-title">手机 App · 会话插件弹窗</span>
+          <span class="btns"><span class="btn primary" style="padding:3px 10px;font-size:12px;">一键导入本机配置</span></span>
+        </div>
+
+        <div data-state="import-success" style="margin-top:10px;">
+          <div class="banner-ok">已导入 1 个标准插件 · 跳过重复 1 个</div>
+          <div class="row-item">
+            <div class="check-line">
+              <input type="checkbox" checked disabled style="margin-top:3px;accent-color:#157a65;">
+              <div>
+                <strong>设计画布</strong>
+                <div class="row-meta">带面板 · 已启用</div>
+              </div>
+            </div>
+            <span class="btn" style="padding:3px 9px;font-size:12px;">打开面板</span>
+          </div>
+        </div>
+
+        <div data-state="empty-candidates" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);">
+          <strong style="font-size:12.5px;">状态 B（empty-candidates · 无候选）：</strong>
+          <p class="subtle" style="margin:4px 0 6px;">未在控制台主机的 Codex / Claude Code / Antigravity 配置中发现可导入的标准 MCP 服务。</p>
+          <div class="btns"><span class="btn">重新扫描</span><span class="btn">返回插件列表</span></div>
+        </div>
+
+        <div data-state="import-error" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);">
+          <strong style="font-size:12.5px;">状态 D（import-error · 扫描或导入失败）：</strong>
+          <div class="banner-err" style="margin:6px 0 0;">导入失败：暂时无法连接控制台主机，请检查网络后点「重新扫描」或重试。</div>
+        </div>
+
+        <div data-state="auth-expired" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);">
+          <strong style="font-size:12.5px;">状态 E（auth-expired · 设备授权失效 401）：</strong>
+          <div class="banner-err" style="margin:6px 0;">设备授权已失效，请重新绑定或解锁控制台后再试。</div>
+          <div class="btns"><span class="btn disabled">导入选中的 1 个插件（已禁用）</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SURFACE 4: #1064 ==================== -->
+  <section class="surface" id="surface-approved-projects-registry" data-surface-id="approved-projects-registry">
+    <div class="surface-head">
+      <p class="eyebrow">Surface 4 · GitHub #1064 · 网页 1440×900 + Mac 客户端 + 手机 App 402×874</p>
+      <h2>④ 项目列表改为显式登记表：只出现主人批准的项目，Agent 自建临时仓库不再混入</h2>
+      <p class="subtle">网页、Mac、手机 App 的项目选择器以及新建调度/设计会话、DAG 建链全部只读显式登记表（升级时自动带入当前 8 个项目作为初始登记，之后可随时移出）。目录扫描仅在点「添加已有项目」时用来列候选，勾选后才登记；规则 <code>cwd</code> 与 DAG <code>worktree</code> 不再自动并入列表；移出列表只取消登记，绝不删本地文件、仓库或远端。</p>
+    </div>
+
+    <div class="grid-2">
+      <!-- 状态 A：项目选择器 + 已登记项目管理（本机网页 1440×900） -->
+      <div class="desktop-card" data-state="project-selector">
+        <div class="pane-head">
+          <strong>状态 A（project-selector）：顶栏项目选择器与已登记列表</strong>
+          <span class="pill good">仅认显式登记表</span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 12px;background:#f0f6f3;border:1px solid var(--line);border-radius:9px;margin-bottom:12px;">
+          <span style="font-size:12.5px;font-weight:600;">项目</span>
+          <span class="btn" style="min-width:190px;justify-content:space-between;">multiagent-autoloop <span>▾</span></span>
+          <span class="btn" title="新建项目（创建后自动登记）">＋</span>
+          <span class="btn primary">管理项目（8）</span>
+          <span class="subtle" style="font-size:12px;">全部</span>
+        </div>
+
+        <p class="subtle" style="margin:0 0 10px;">下拉仅展示已登记的 8 个项目（<code>ActionLoop_MCP</code>、<code>ai-marketing-platform</code>、<code>CFO</code>、<code>FDE</code>、<code>loacl-token-mcp</code>、<code>local</code>、<code>MCP A2A</code>、<code>multiagent-autoloop</code>）；Agent 在目录里 <code>git init</code> 的临时仓库或 <code>.worktrees</code> 不会出现。</p>
+
+        <div style="border:1px solid var(--line);border-radius:10px;padding:12px;background:#fff;">
+          <div class="pane-head" style="margin-bottom:8px;">
+            <strong>已登记项目（8 个）</strong>
+            <div class="btns">
+              <span class="btn primary">＋ 添加已有项目</span>
+              <span class="btn">新建项目</span>
+            </div>
+          </div>
+
+          <div class="row-item">
+            <div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <strong>multiagent-autoloop</strong>
+                <span class="pill">初始登记</span>
+                <span class="pill eng">1 条在途 DAG · 1 个调度会话</span>
+              </div>
+              <div class="row-meta">本机网页显示路径：~/Documents/Codex/multiagent-autoloop</div>
+            </div>
+            <span class="btn">移出列表</span>
+          </div>
+
+          <div class="row-item" style="margin-bottom:0;">
+            <div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <strong>local</strong>
+                <span class="pill">初始登记</span>
+              </div>
+              <div class="row-meta">当前无在途 DAG 或活跃会话</div>
+            </div>
+            <span class="btn">移出列表</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 状态 B & C：添加已有项目的候选列表 + 空态 -->
+      <div class="desktop-card" data-state="add-existing-candidates">
+        <div class="pane-head">
+          <strong>状态 B（add-existing-candidates）：「添加已有项目」候选勾选</strong>
+          <span class="pill good">扫描仅列候选 · 勾选才登记</span>
+        </div>
+
+        <div class="row-item">
+          <div class="check-line">
+            <input type="checkbox" checked disabled style="margin-top:4px;accent-color:#157a65;">
+            <div>
+              <strong>open-factory-demo</strong>
+              <div class="row-meta">位于已配置项目根目录 · 标准 Git 仓库</div>
+            </div>
+          </div>
+          <span class="pill good">可加入</span>
+        </div>
+
+        <div class="row-item">
+          <div class="check-line">
+            <input type="checkbox" disabled style="margin-top:4px;">
+            <div>
+              <strong>agent-scratch-eval</strong>
+              <div class="row-meta">未勾选前绝不进入任何项目下拉与调度范围</div>
+            </div>
+          </div>
+          <span class="pill">待勾选</span>
+        </div>
+
+        <div class="row-item muted-row">
+          <div class="check-line">
+            <input type="checkbox" disabled style="margin-top:4px;">
+            <div>
+              <strong>multiagent-autoloop</strong>
+              <div class="row-meta">已在项目列表中（自动跳过，且 .worktrees 子工作区已过滤）</div>
+            </div>
+          </div>
+          <span class="pill">已在列表中</span>
+        </div>
+
+        <div class="btns" style="justify-content:flex-end;margin-top:10px;">
+          <span class="btn">重新扫描</span>
+          <span class="btn">返回已登记列表</span>
+          <span class="btn primary">加入选中的 1 个项目</span>
+        </div>
+
+        <div data-state="add-existing-empty" style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--line);">
+          <strong style="font-size:12.5px;">状态 C（add-existing-empty · 无可新加的候选空态）：</strong>
+          <p class="subtle" style="margin:4px 0 8px;">未发现尚未加入的已有 Git 仓库（主机项目根目录下的有效项目均已在列表中）。如需从零建仓，请点「新建项目」。</p>
+          <div class="btns">
+            <span class="btn">重新扫描</span>
+            <span class="btn">新建项目</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-top:20px;">
+      <!-- 状态 D：移出列表确认（含在途 DAG / 调度会话提示） -->
+      <div class="desktop-card" data-state="remove-confirmation">
+        <div class="pane-head">
+          <strong>状态 D（remove-confirmation）：移出列表确认与在途任务提示</strong>
+          <span class="pill warn">只取消登记 · 不删任何文件</span>
+        </div>
+
+        <div class="guard-box" role="alert" style="margin-bottom:12px;">
+          <strong>确认将「multiagent-autoloop」移出项目列表？</strong>
+          <p style="font-size:12.5px;margin:4px 0 8px;"><strong>在途提醒：</strong>该项目当前仍有 <strong>1 条在途 DAG</strong> 与 <strong>1 个活跃调度会话</strong>。移出列表不会强行中断在途任务，但该项目将立即从项目筛选、新建会话与新建 DAG 的可选列表中隐藏。</p>
+          <p style="font-size:12.5px;margin:0 0 10px;">此操作<strong>只取消列表登记</strong>：不会删除本地文件夹、不会删除 Git 仓库与提交历史、也不会删除或改动 GitHub 远端仓库；之后随时可在「添加已有项目」中勾选加回。</p>
+          <div class="btns" style="justify-content:flex-end;">
+            <span class="btn">暂不移出</span>
+            <span class="btn primary" style="background:#9c4a08;border-color:#9c4a08;">知晓在途影响，确认移出列表</span>
+          </div>
+        </div>
+
+        <div class="row-item" style="margin-bottom:0;">
+          <div>
+            <strong>无在途任务时（例如移出「local」）：</strong>
+            <div class="row-meta">仅提示「移出后不再显示在可选项目中，不删本地文件、仓库与远端，随时可从添加已有项目重新加回」+「取消 / 确认移出列表」。</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 状态 E：远程端版本（Mac 客户端 + 手机 App 402×874，不接受任意路径） -->
+      <div data-state="remote-project-registry">
+        <h3 style="margin-top:0;">状态 E（remote-project-registry）：远程端（Mac 客户端 / 手机 App）同口径</h3>
+        <div class="phone">
+          <div class="phone-bar">
+            <span class="phone-title">手机 App / Mac · 管理控制台项目</span>
+            <span class="pill good">主机候选勾选</span>
+          </div>
+
+          <div class="ctx-strip">
+            <span>当前控制台：公司（8 个已登记项目）</span>
+            <span class="btn primary" style="padding:2px 8px;font-size:11.5px;">＋ 添加已有</span>
+          </div>
+
+          <p class="subtle" style="font-size:12px;margin:4px 0 8px;">按卡片 444 安全口径：远程设备只从控制台主机扫描出的候选仓库中勾选加入，或将已有项目移出列表；<strong>不提供任意路径输入框</strong>，每次变更记录设备审计。</p>
+
+          <div class="row-item">
+            <div class="check-line">
+              <input type="checkbox" checked disabled style="margin-top:3px;accent-color:#157a65;">
+              <div>
+                <strong>open-factory-demo</strong>
+                <div class="row-meta">主机已有 Git 仓库 · 勾选后加入列表</div>
+              </div>
+            </div>
+            <span class="pill good">可加入</span>
+          </div>
+
+          <div class="row-item">
+            <div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <strong>local</strong>
+                <span class="pill">已登记</span>
+              </div>
+              <div class="row-meta">移出仅取消列表展示，不删主机文件与仓库</div>
+            </div>
+            <span class="btn" style="padding:3px 9px;font-size:12px;">移出</span>
+          </div>
+
+          <div class="btns" style="justify-content:flex-end;margin-top:8px;">
+            <span class="btn">重新扫描主机</span>
+            <span class="btn primary">加入选中项目（1）</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+</body>
+</html>
