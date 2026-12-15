@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createDeviceStore } from '../../src/device-auth.mjs';
 import { loadDesignManifest } from '../../src/design-baseline.mjs';
 import { createBindingStore } from '../src/binding-store.mjs';
+import { routeFromNotificationClick } from '../../public/notify-banner.mjs';
 import {
   buildDesktopNotificationsFromPoll,
   createDesktopApp,
@@ -19,10 +20,13 @@ import {
 import {
   DEFAULT_NOTIFICATION_SOUND,
   MAX_DELIVERY_LOG_ENTRIES,
+  buildNotificationRouteScript,
+  buildStartupPendingSummaryDescriptor,
   countPendingTodos,
   createDeliveryLog,
   describeNotificationPermission,
   isPendingTodoCard,
+  normalizeDesktopNotificationRoute,
   normalizeNotificationPermission,
   parseNativePermissionOutput,
   probeMacNotificationPermission,
@@ -798,4 +802,230 @@ test('设计基线 mac-notify-permission 实现校验器通过', async t => {
     approvedSamples: [],
   });
   assert.equal(result.ok, true, JSON.stringify(result.checks.filter(c => !c.ok), null, 2));
+});
+
+test('#1068 路由校验、启动汇总直达权限会话与页面监听后挂载不丢失路由', async () => {
+  // 1) 各类有效路由（对齐手机端 todos / session / node-delivery / dag）校验与 targetUrl 收敛
+  const todoNorm = normalizeDesktopNotificationRoute(
+    { route: { page: 'todos', cardId: 312 }, targetUrl: 'https://console.example/#cards' },
+    { consoleOrigin: 'https://console.example' },
+  );
+  assert.equal(todoNorm.ok, true);
+  assert.equal(todoNorm.route.view, 'cards');
+  assert.equal(todoNorm.route.cardId, '312');
+  assert.equal(todoNorm.targetUrl, 'https://console.example/#cards');
+
+  const dagNorm = normalizeDesktopNotificationRoute(
+    { route: { page: 'dag', runId: 'dagrun-1', nodeId: 'n1' }, targetUrl: 'javascript:alert(1)' },
+    { consoleOrigin: 'https://console.example' },
+  );
+  assert.equal(dagNorm.ok, true);
+  assert.equal(dagNorm.route.page, 'node-delivery');
+  assert.equal(dagNorm.route.view, 'overview');
+  assert.equal(dagNorm.route.runId, 'dagrun-1');
+  assert.equal(dagNorm.route.nodeId, 'n1');
+  assert.equal(dagNorm.targetUrl, 'https://console.example/#overview', '非法/跨站 targetUrl 必须收敛到同源安全锚点');
+
+  // 2) 无效路由必须明确拒绝并给出可读提示，不注入错误目标
+  for (const invalid of [
+    null,
+    {},
+    { route: { page: 'unknown-page' } },
+    { route: { page: 'session', permissionId: 'perm-1' } },
+    { route: { page: 'node-delivery', nodeId: 'node-only' } },
+  ]) {
+    const res = normalizeDesktopNotificationRoute(invalid, { consoleOrigin: 'https://console.example' });
+    assert.equal(res.ok, false, `无效路由 ${JSON.stringify(invalid)} 必须被拒绝`);
+    assert.equal(res.code, 'INVALID_ROUTE');
+    assert.match(res.message, /失效|不支持/);
+  }
+
+  // 3) 启动汇总：仅有待允许操作（无待办卡/设计确认）时应直达对应会话而非空待办页
+  const permSummary = buildStartupPendingSummaryDescriptor({
+    consoleInfo: { id: 'con_0123456789abcdef', name: '主力控制台', origin: 'https://console.example' },
+    pendingCards: [],
+    pendingDesignConfirms: 0,
+    pendingPermCount: 1,
+    pendingPermTarget: { sessionId: 'sess-perm-1', sessionType: 'design', permissionId: 'perm-9' },
+  });
+  assert.equal(permSummary.consoleId, 'con_0123456789abcdef');
+  assert.equal(permSummary.route.page, 'session');
+  assert.equal(permSummary.route.view, 'sessions');
+  assert.equal(permSummary.route.sessionId, 'sess-perm-1');
+  assert.equal(permSummary.route.sessionType, 'design');
+  assert.equal(permSummary.route.permissionId, 'perm-9');
+  assert.equal(permSummary.targetUrl, 'https://console.example/#sessions');
+
+  // 4) 页面监听在注入之后才挂上：DOMContentLoaded / load 后补发一次且不重复派发
+  const runScriptInStub = (script, { initialReadyState = 'complete', attachBeforeRun = false } = {}) => {
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const received = [];
+    const add = (map, type, fn, opts) => {
+      if (!map.has(type)) map.set(type, []);
+      map.get(type).push({ fn, once: Boolean(opts?.once) });
+    };
+    const emit = (map, type, event) => {
+      const list = [...(map.get(type) || [])];
+      for (const entry of list) {
+        if (entry.once) {
+          const rest = (map.get(type) || []).filter(item => item !== entry);
+          map.set(type, rest);
+        }
+        entry.fn(event);
+      }
+    };
+    const doc = {
+      readyState: initialReadyState,
+      addEventListener: (type, fn, opts) => add(docListeners, type, fn, opts),
+    };
+    const win = {
+      __nomotoPendingNotificationRoute: null,
+      addEventListener: (type, fn, opts) => add(winListeners, type, fn, opts),
+      dispatchEvent: event => emit(winListeners, event.type, event),
+    };
+    const attachListener = ({ clearPending = true } = {}) => {
+      win.addEventListener('nomoto:notification-click', ev => {
+        if (clearPending) win.__nomotoPendingNotificationRoute = null;
+        received.push(ev.detail);
+      });
+    };
+    if (attachBeforeRun) attachListener();
+    const fn = new Function('window', 'document', 'CustomEvent', script);
+    fn(win, doc, class FakeCustomEvent { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } });
+    return {
+      win,
+      doc,
+      received,
+      attachListener,
+      fireDomReady: () => { doc.readyState = 'interactive'; emit(docListeners, 'DOMContentLoaded', { type: 'DOMContentLoaded' }); },
+      fireLoad: () => { doc.readyState = 'complete'; emit(winListeners, 'load', { type: 'load' }); },
+    };
+  };
+
+  const payload = { consoleId: 'con_0123456789abcdef', route: { page: 'session', view: 'sessions', sessionId: 'sess-late' }, targetUrl: '#sessions' };
+  const script = buildNotificationRouteScript(payload);
+
+  // 4a) 注入时页面已就绪且监听已挂载：立即可路由且仅一次
+  const readyCase = runScriptInStub(script, { initialReadyState: 'complete', attachBeforeRun: true });
+  assert.equal(readyCase.received.length, 1);
+  assert.equal(readyCase.received[0].route.sessionId, 'sess-late');
+
+  // 4b) 注入时页面仍在 loading，监听在 DOMContentLoaded 时才挂上（仅监听事件未读 pending）：load 后补发且仅一次
+  const lateEventOnly = runScriptInStub(script, { initialReadyState: 'loading', attachBeforeRun: false });
+  assert.equal(lateEventOnly.received.length, 0);
+  assert.equal(lateEventOnly.win.__nomotoPendingNotificationRoute.route.sessionId, 'sess-late');
+  lateEventOnly.attachListener({ clearPending: true });
+  lateEventOnly.fireDomReady();
+  lateEventOnly.fireLoad();
+  assert.equal(lateEventOnly.received.length, 1, '页面监听在注入之后挂上时应补发一次且不重复');
+
+  // 4c) 注入时页面在 loading，notify-banner 挂上时主动消费了 __nomotoPendingNotificationRoute：后续 load 不得重复派发
+  const bannerConsumed = runScriptInStub(script, { initialReadyState: 'loading', attachBeforeRun: false });
+  bannerConsumed.win.__nomotoRouteNotification = ({ view, route }) => {
+    bannerConsumed.received.push({ view, route });
+    return { view, located: true, fallback: false };
+  };
+  bannerConsumed.win.addEventListener('nomoto:notification-click', ev => {
+    routeFromNotificationClick(bannerConsumed.win, ev.detail);
+  });
+  if (bannerConsumed.win.__nomotoPendingNotificationRoute) {
+    const pending = bannerConsumed.win.__nomotoPendingNotificationRoute;
+    bannerConsumed.win.__nomotoPendingNotificationRoute = null;
+    routeFromNotificationClick(bannerConsumed.win, pending);
+  }
+  bannerConsumed.fireDomReady();
+  bannerConsumed.fireLoad();
+  assert.equal(bannerConsumed.received.length, 1, '已被 notify-banner 主动消费的 pendingRoute 在 load 后不得重复派发');
+  assert.equal(bannerConsumed.received[0].view, 'sessions');
+  assert.equal(bannerConsumed.received[0].route.sessionId, 'sess-late');
+});
+
+test('#1068 通知实例强引用防 GC 回收：close 不丢点击监听，failed/unbind/quit 正确释放', async t => {
+  const dir = makeTempDir('nomoto-notify-retain-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '主力控制台' });
+  t.after(async () => { await server.close(); });
+
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '主力控制台',
+  });
+
+  // 不在测试数组强引用 Notification，仅通过 WeakRef + lastListeners 验证主进程确实强持有活跃通知实例。
+  const weakRefs = [];
+  const lastEmitters = [];
+  const fake = createFakeElectron({ userDataDir: dir });
+  class EphemeralNotification {
+    static isSupported() { return true; }
+    constructor(options = {}) {
+      this.options = options;
+      const listeners = new Map();
+      this.on = (event, fn) => {
+        if (!listeners.has(event)) listeners.set(event, []);
+        listeners.get(event).push(fn);
+      };
+      this.show = () => {};
+      weakRefs.push(new WeakRef(this));
+      lastEmitters.push((event, ...args) => {
+        for (const fn of listeners.get(event) || []) fn(...args);
+      });
+    }
+  }
+  fake.electron.Notification = EphemeralNotification;
+
+  const routed = [];
+  const tabManager = {
+    ...createTabManager({ bindingStore, electron: fake.electron }),
+    dispatchNotificationRoute: async (consoleId, payload) => {
+      routed.push({ consoleId, payload });
+      return true;
+    },
+  };
+  const notifier = createDesktopNotificationCenter({
+    bindingStore,
+    tabManager,
+    electron: fake.electron,
+    pollIntervalMs: 0,
+    checkNotificationPermission: () => 'granted',
+    logDir: dir,
+  });
+  await notifier.refreshNotificationPermission();
+  await notifier.pollConsole(con.id); // 首轮种子
+
+  server.setState({
+    cards: [{ id: 901, state: 'open', title: '通知中心待点击事项', project: 'demo', createdAt: '2026-12-15T01:00:00Z' }],
+    nodeEvents: [],
+  });
+  await notifier.pollConsole(con.id);
+  assert.equal(notifier.getActiveNotificationCount(), 1, '已发出的系统通知必须被主进程强持有以防 GC 回收 click 回调');
+  assert.ok(weakRefs[0].deref(), '通知实例应保持存活');
+
+  // 模拟 macOS 横幅自动收进通知中心触发 close：仍应保留在活跃集合中并可响应点击
+  lastEmitters[0]('close');
+  assert.equal(notifier.getActiveNotificationCount(), 1, 'close 后横幅可能仍在 macOS 通知中心，不得提前释放引用');
+  lastEmitters[0]('click');
+  assert.equal(routed.length, 1);
+  assert.equal(routed[0].consoleId, con.id);
+  assert.equal(routed[0].payload.route.cardId, '901');
+
+  // 投递失败（failed）释放引用且保留 #1029 重试能力
+  server.setState({
+    cards: [
+      { id: 901, state: 'open', title: '通知中心待点击事项', project: 'demo', createdAt: '2026-12-15T01:00:00Z' },
+      { id: 902, state: 'open', title: '投递失败后重试事项', project: 'demo', createdAt: '2026-12-15T01:01:00Z' },
+    ],
+    nodeEvents: [],
+  });
+  await notifier.pollConsole(con.id);
+  assert.equal(notifier.getActiveNotificationCount(), 2);
+  lastEmitters[1]('failed', null, 'delivery-failed');
+  assert.equal(notifier.getActiveNotificationCount(), 1, 'failed 后必须释放该失败通知实例引用');
+
+  // 退出清理释放全部活跃通知引用
+  notifier.stopAllForQuit();
+  assert.equal(notifier.getActiveNotificationCount(), 0, '退出时必须释放全部活跃通知引用');
 });
