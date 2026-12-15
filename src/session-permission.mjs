@@ -20,6 +20,10 @@ const PUSH_DENIED_FLAGS = new Set(['--force', '--force-if-includes', '--delete',
 // 与 push 同等分析的推送子命令：send-pack 是 push 的底层传输命令（旧名 push-pack），
 // refspec 语义一致，直推受保护分支同样弹卡/走落盘核验（main 既有缺口，2026-11-30 补上）。
 const PUSH_LIKE_SUBS = new Set(['push', 'send-pack', 'push-pack']);
+const REPO_VISIBILITY_REASON = '将创建或改为公开仓库';
+const GH_REPO_CREATE_VALUE_FLAGS = new Set(['-d', '--description', '-g', '--gitignore', '-h', '--homepage', '-l', '--license', '-r', '--remote', '-s', '--source', '-t', '--team', '-p', '--template']);
+const GH_REPO_EDIT_VALUE_FLAGS = new Set(['--add-topic', '--default-branch', '-d', '--description', '-h', '--homepage', '--remove-topic', '--squash-merge-commit-message']);
+const GH_API_VALUE_FLAGS = new Set(['--cache', '-H', '--header', '--hostname', '-q', '--jq', '-p', '--preview', '-t', '--template']);
 
 export const deny = reason => ({ allow: false, reason });
 export const permit = reason => ({ allow: true, reason });
@@ -292,6 +296,125 @@ function analyzePush(args) {
   return verdict;
 }
 
+function analyzeGhApi(rest) {
+  let method = null;
+  let hasField = false;
+  let hasInput = false;
+  let parseError = false;
+  let endpoint = null;
+  let afterDoubleDash = false;
+  const fields = [];
+  const pushField = (pair) => {
+    const eq = pair.indexOf('=');
+    if (eq <= 0) { parseError = true; return; }
+    fields.push({ key: pair.slice(0, eq), value: pair.slice(eq + 1) });
+  };
+  for (let i = 0; i < rest.length; i += 1) {
+    let arg = rest[i];
+    if (!afterDoubleDash && arg === '--') { afterDoubleDash = true; continue; }
+    if (!afterDoubleDash && arg.startsWith('-')) {
+      // -i 是 gh api 唯一常见单字母布尔短选项，拆掉以便识别 -iX POST / -if ...
+      if (/^-i[A-Za-z]/.test(arg)) arg = `-${arg.slice(2)}`;
+      if (arg === '-X' || arg === '--method') {
+        if (i + 1 >= rest.length) { parseError = true; continue; }
+        method = rest[++i].toUpperCase();
+        continue;
+      }
+      if (arg.startsWith('--method=')) {
+        method = arg.slice('--method='.length).toUpperCase();
+        if (!method) parseError = true;
+        continue;
+      }
+      if (arg.startsWith('-X') && arg.length > 2) { method = arg.slice(2).toUpperCase(); continue; }
+      if (arg === '-f' || arg === '--raw-field' || arg === '-F' || arg === '--field') {
+        hasField = true;
+        if (i + 1 >= rest.length) { parseError = true; continue; }
+        pushField(rest[++i]);
+        continue;
+      }
+      if (arg.startsWith('--raw-field=')) { hasField = true; pushField(arg.slice('--raw-field='.length)); continue; }
+      if (arg.startsWith('--field=')) { hasField = true; pushField(arg.slice('--field='.length)); continue; }
+      if ((arg.startsWith('-f') || arg.startsWith('-F')) && arg.length > 2) { hasField = true; pushField(arg.slice(2)); continue; }
+      if (arg === '--input') {
+        hasInput = true;
+        if (i + 1 >= rest.length) { parseError = true; continue; }
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith('--input=')) { hasInput = true; continue; }
+      if (GH_API_VALUE_FLAGS.has(arg)) { i += 1; continue; }
+      continue;
+    }
+    if (!endpoint) endpoint = arg;
+  }
+  const normalized = endpoint
+    ? endpoint.replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0].replace(/^\/+|\/+$/g, '')
+    : '';
+  const effectiveMethod = method || (hasField || hasInput ? 'POST' : 'GET');
+  if (/^(?:user\/repos|orgs\/[^/]+\/repos)$/i.test(normalized)) {
+    if (effectiveMethod === 'POST' || (parseError && method !== 'GET')) {
+      if (hasInput || parseError) return ask(`${REPO_VISIBILITY_REASON}（gh api POST ${normalized} 参数无法确认 private=true），需要主人确认`);
+      const privateFields = fields.filter(f => f.key === 'private');
+      const visibilityFields = fields.filter(f => f.key === 'visibility');
+      const isPrivate = privateFields.length > 0
+        && privateFields.every(f => f.value.toLowerCase() === 'true')
+        && visibilityFields.every(f => f.value.toLowerCase() === 'private');
+      if (!isPrivate) return ask(`${REPO_VISIBILITY_REASON}（gh api POST ${normalized} 未设置 private=true），需要主人确认`);
+    }
+    return permit('gh api 仓库创建检查通过');
+  }
+  if (/^repos\/[^/]+\/[^/]+$/i.test(normalized)) {
+    if (effectiveMethod === 'PATCH' || effectiveMethod === 'POST') {
+      if (hasInput || parseError) return ask(`${REPO_VISIBILITY_REASON}（gh api ${effectiveMethod} ${normalized} 参数无法确认未改为公开），需要主人确认`);
+      const makesPublic = fields.some(f =>
+        (f.key === 'private' && f.value.toLowerCase() !== 'true')
+        || (f.key === 'visibility' && f.value.toLowerCase() !== 'private'));
+      if (makesPublic) return ask(`${REPO_VISIBILITY_REASON}（gh api ${effectiveMethod} ${normalized} 修改了仓库可见性），需要主人确认`);
+    }
+    return permit('gh api 仓库更新检查通过');
+  }
+  if (!normalized && parseError) return ask('gh api 参数无法完整解析，需要主人确认');
+  return permit('非仓库可见性 gh api 命令');
+}
+
+function analyzeGh(args) {
+  if (args[0] === 'repo' && (args[1] === 'create' || args[1] === 'new')) {
+    let isPrivate = false;
+    let nonPrivate = false;
+    for (let i = 2; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === '--') break;
+      if (GH_REPO_CREATE_VALUE_FLAGS.has(arg)) { i += 1; continue; }
+      if (arg === '--private' || /^--private=true$/i.test(arg)) { isPrivate = true; continue; }
+      if (arg === '--public' || arg === '--internal' || /^--(public|internal)=true$/i.test(arg) || /^--private=(?!true$)/i.test(arg)) {
+        nonPrivate = true;
+      }
+    }
+    if (nonPrivate || !isPrivate) return ask(`${REPO_VISIBILITY_REASON}（gh repo ${args[1]} 未显式指定 --private），需要主人确认`);
+    return permit('gh repo create --private');
+  }
+  if (args[0] === 'repo' && args[1] === 'edit') {
+    for (let i = 2; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === '--') break;
+      if (GH_REPO_EDIT_VALUE_FLAGS.has(arg)) { i += 1; continue; }
+      if (arg === '--visibility') {
+        const value = args[i + 1];
+        if (!value || value.toLowerCase() !== 'private') return ask(`${REPO_VISIBILITY_REASON}（gh repo edit --visibility=${value || '<missing>'}），需要主人确认`);
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith('--visibility=')) {
+        const value = arg.slice('--visibility='.length);
+        if (value.toLowerCase() !== 'private') return ask(`${REPO_VISIBILITY_REASON}（gh repo edit --visibility=${value || '<missing>'}），需要主人确认`);
+      }
+    }
+    return permit('gh repo edit 未改为公开');
+  }
+  if (args[0] === 'api') return analyzeGhApi(args.slice(1));
+  return permit('非仓库可见性 gh 命令');
+}
+
 function analyzeSegment(tokens, depth) {
   let list = tokens.slice();
   const stripAssignments = () => { while (list.length && !list[0].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[0].text)) list.shift(); };
@@ -330,6 +453,7 @@ function analyzeSegment(tokens, depth) {
       return verdict;
     }
   }
+  if (command === 'gh') return analyzeGh(list.slice(1).map(token => token.text));
   return permit('非 push 命令');
 }
 
@@ -520,7 +644,15 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
     }
     return result(kind === 'scheduling' ? deny('调度会话只能编辑 AGENT_AUTOLOOP_HOME/scripts') : ask('写入越出项目工作区，需要主人确认'));
   }
-  if (kind === 'scheduling') return result(deny(`调度会话不允许 ${toolKind}（shell/网络/合并等远端动作由派发的 worker 执行）`));
+  if (kind === 'scheduling') {
+    if (toolKind === 'execute' && command) {
+      const analysis = analyzeCommand(command);
+      if (analysis.reason?.includes(REPO_VISIBILITY_REASON)) {
+        return result(deny(analysis.reason.replace(/，需要主人确认$/, '，调度会话禁止执行')));
+      }
+    }
+    return result(deny(`调度会话不允许 ${toolKind}（shell/网络/合并等远端动作由派发的 worker 执行）`));
+  }
   // 以下普通会话与设计会话（放行前后同口径）：GitHub 推送 feature 分支 / 开 PR / 合并 PR 已由主人预授权给所有会话。
   if (toolKind === 'fetch') return result(permit('网络访问'));
   if (toolKind === 'execute') {

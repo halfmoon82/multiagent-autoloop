@@ -95,6 +95,7 @@ test('POST new project installs DAG routes using saved settings before reporting
   const rulesFile = path.join(root, 'rules.json'); writeFileSync(rulesFile, JSON.stringify(raw()));
   writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify(settings(false)));
   const server = createConsoleServer({ root, rulesFile, projectsRoot, projectRoots: [projectsRoot], platformCheck: async () => {}, projectCreateGh: async args => {
+    if (args[0] === 'repo' && args[1] === 'view') return '{"visibility":"PRIVATE"}\n';
     const bare = path.join(root, `${args[2]}.git`);
     execFileSync('git', ['init', '--bare', '-b', 'main', bare], { cwd: root, stdio: 'ignore' });
     execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: args[args.indexOf('--source') + 1], stdio: 'ignore' });

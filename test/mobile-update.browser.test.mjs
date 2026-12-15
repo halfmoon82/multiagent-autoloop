@@ -26,6 +26,7 @@ test('App：软件更新三态 + 下载安装桥 + 新建项目 AGENTS.md 选项
     return { ok: true, json: async () => [rel('v999.0.0'), rel('app-v999.0.0', assets)] };
   };
   const fakeGh = async args => {
+    if (args[0] === 'repo' && args[1] === 'view') return '{"visibility":"PRIVATE"}\n';
     const name = args[2]; const bare = path.join(remotes, `${name}.git`);
     execFileSync('git', ['init', '--bare', '-b', 'main', bare]);
     execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: args[args.indexOf('--source') + 1] });
