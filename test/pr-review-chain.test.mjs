@@ -115,6 +115,30 @@ function fakeSweeper(over = {}) {
 }
 const run = (id, rule, summary, pr = 42) => ({ id, rule, state: 'done', summary, events: [{ type: 'chain.pr.review', subject: `pr-${pr}` }] });
 
+test('分档审阅和返工事件接续当前 PR，活跃轮次不重复重派', async () => {
+  const rules = [...RULES,
+    { name: 'PR独立审阅·pr-tier-standard', cwd: '/p', when: { source: 'local', types: ['chain.pr.review.standard'] } },
+    { name: 'PR独立审阅·pr-tier-heavy', cwd: '/p', when: { source: 'local', types: ['chain.pr.review.heavy'] } },
+    { name: 'PR返工·pr-tier-light', cwd: '/p', when: { source: 'local', types: ['chain.pr.rework.light'] } },
+    { name: 'PR返工·pr-tier-heavy', cwd: '/p', when: { source: 'local', types: ['chain.pr.rework.heavy'] } },
+  ];
+  const f = fakeSweeper({ readRules: async () => rules });
+  f.world.prs['fix/x'].files = ['src/a.mjs'];
+  await f.sweeper.sweep();
+  assert.equal(f.posted.at(-1).type, 'chain.pr.review');
+  f.world.runs = [run(910, 'PR独立审阅·pr-tier-standard', 'VERDICT: CHANGES')];
+  await f.sweeper.sweep();
+  assert.equal(f.posted.at(-1).type, 'chain.pr.rework');
+  f.world.runs.push(run(911, 'PR返工·pr-tier-light', 'REWORK-DONE: 1'));
+  await f.sweeper.sweep();
+  assert.equal(f.posted.at(-1).type, 'chain.pr.review');
+  const count = f.posted.length;
+  f.world.runs.push({ ...run(912, 'PR独立审阅·pr-tier-standard', ''), state: 'claimed' });
+  f.world.prs['fix/x'].headSha = 'sha2';
+  await f.sweeper.sweep();
+  assert.equal(f.posted.length, count);
+});
+
 test('登记：作者会话开 PR → 向 Hub 投一条审阅请求；重复巡检、重启后都不重复投', async () => {
   const f = fakeSweeper();
   const r1 = await f.sweeper.sweep();
