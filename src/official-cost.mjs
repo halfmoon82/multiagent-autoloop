@@ -4,48 +4,193 @@ import { readBillingSnapshot } from './billing-snapshot.mjs';
 import { calculateProviderCost, PRICE_DATE, OPENAI_PRICE_SOURCE, SHORT_CONTEXT_MAX_INPUT, tokenCount } from './provider-cost.mjs';
 import { ClaudeUsageCollector, nativeClaudeBillingUsage, nativeGoogleBillingUsage } from './provider-usage.mjs';
 import { canonicalPlatformFromHint, extractRunUsageFromLogs } from './hub-acp-usage.mjs';
+import { codexSessionBases, resolveRunModel } from './run-model.mjs';
 
 export const OFFICIAL_COST_PRICE_DATE = PRICE_DATE;
 export const OFFICIAL_COST_SOURCE = OPENAI_PRICE_SOURCE;
 export const calculateCodexOfficialCost = options => calculateProviderCost({ ...options, provider: 'openai' });
 
+const rulesAgentCache = new Map();
+function readRulesAgents(root) {
+  if (!root) return {};
+  const file = path.join(root, 'rules.json');
+  try {
+    const st = statSync(file, { bigint: true });
+    const stamp = `${st.ino}:${st.size}:${st.mtimeNs}`;
+    const hit = rulesAgentCache.get(file);
+    if (hit && hit.stamp === stamp) return hit.agents;
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    const agents = raw?.agents && typeof raw.agents === 'object' && !Array.isArray(raw.agents) ? raw.agents : {};
+    rulesAgentCache.set(file, { stamp, agents });
+    if (rulesAgentCache.size > 32) rulesAgentCache.delete(rulesAgentCache.keys().next().value);
+    return agents;
+  } catch {
+    rulesAgentCache.delete(file);
+    return {};
+  }
+}
+
+function explicitAgentModel(agent, agents = {}, seen = new Set()) {
+  if (!agent || typeof agent !== 'object') return null;
+  if (Array.isArray(agent.command)) {
+    for (let i = 1; i < agent.command.length; i += 1) {
+      const arg = agent.command[i];
+      if ((arg === '--model' || arg === '-m') && typeof agent.command[i + 1] === 'string' && agent.command[i + 1].trim()) {
+        return agent.command[i + 1].trim();
+      }
+      const eq = /^(?:--model|-m)=(.+)$/.exec(String(arg || ''));
+      if (eq?.[1]?.trim()) return eq[1].trim();
+      if (agent.use === 'codex') {
+        const override = (arg === '-c' || arg === '--config') ? agent.command[++i] : /^(?:--config|-c)=(.*)$/.exec(String(arg || ''))?.[1];
+        const match = /^\s*model\s*=\s*(.+?)\s*$/.exec(override || '');
+        if (match) {
+          try { return JSON.parse(match[1]); }
+          catch { return match[1].replace(/^['"]|['"]$/g, ''); }
+        }
+      }
+    }
+  }
+  if (typeof agent.model === 'string' && agent.model.trim()) return agent.model.trim();
+  if (['hub-session', 'console-session'].includes(agent.command?.[0]) && agent.command[1]) {
+    const sourceId = agent.command[1];
+    if (!seen.has(sourceId)) {
+      seen.add(sourceId);
+      return explicitAgentModel(agents[sourceId], agents, seen);
+    }
+  }
+  return null;
+}
+
+function resolveConfiguredModel(root, agentId, explicitConfigured = null) {
+  const direct = typeof explicitConfigured === 'string' && explicitConfigured.trim() && !['未配置', '模型待选择'].includes(explicitConfigured.trim())
+    ? explicitConfigured.trim()
+    : null;
+  if (direct) return direct;
+  const id = String(agentId || '').trim();
+  if (!root || !id) return null;
+  const agents = readRulesAgents(root);
+  return explicitAgentModel(agents[id], agents);
+}
+
+function providerFromPlatform(platform) {
+  const key = String(platform || '').trim().toLowerCase();
+  if (key === 'openai' || key === 'codex') return 'openai';
+  if (key === 'anthropic' || key === 'claude') return 'anthropic';
+  if (key === 'google' || key === 'gemini' || key === 'antigravity') return 'google';
+  return null;
+}
+
+function priceHubUsageWithModel(provider, model, hubUsage) {
+  if (!provider || typeof model !== 'string' || !model || !hubUsage || typeof hubUsage !== 'object') return null;
+  const { input, output, cached = 0, cacheWrite = 0 } = hubUsage;
+  if (![input, output, cached, cacheWrite].every(tokenCount) || cached + cacheWrite > input) return null;
+  if (provider === 'google') {
+    if (cacheWrite > 0) return null;
+    return calculateProviderCost({
+      provider: 'google',
+      model,
+      usage: {
+        promptTokenCount: input,
+        cachedContentTokenCount: cached,
+        candidatesTokenCount: output,
+        thoughtsTokenCount: 0,
+        totalTokenCount: input + output,
+      },
+    });
+  }
+  if (provider === 'openai') {
+    if (cacheWrite > 0) return null;
+    return calculateProviderCost({
+      provider: 'openai',
+      model,
+      usage: {
+        input_tokens: input,
+        cached_input_tokens: cached,
+        cache_write_input_tokens: 0,
+        output_tokens: output,
+      },
+    });
+  }
+  if (provider === 'anthropic') {
+    if (cacheWrite > 0) return null;
+    return calculateProviderCost({
+      provider: 'anthropic',
+      model,
+      usage: {
+        input_tokens: input - cached,
+        cache_read_input_tokens: cached,
+        cache_creation_input_tokens: 0,
+        output_tokens: output,
+      },
+    });
+  }
+  return null;
+}
+
 function completedUsageEvents(file) {
   const events = [];
   let threadId = null;
   let claude = new ClaudeUsageCollector();
+  let directModel = null;
+  let pendingStreamUsage = null;
   let text;
   try { text = readFileSync(file, 'utf8'); } catch { return events; }
   for (const line of text.split(/\r?\n/)) {
     let event;
     try { event = JSON.parse(line); } catch { continue; }
+    if (typeof event?.model === 'string' && event.model && !event.model.startsWith(' <') && !event.model.includes('<')) directModel = event.model;
+    else if (typeof event?.message?.model === 'string' && event.message.model && !event.message.model.includes('<')) directModel = event.message.model;
     if (event?.type === 'thread.started' && typeof event.thread_id === 'string') threadId = event.thread_id;
     else if (event?.type === 'turn.completed') events.push({ threadId, usage: event.usage });
     else if (event?.type === 'turn.failed' || (event?.finished === true && event.error)) events.push({ providerResult: true, evidence: null });
     else if (event?.type === 'assistant') claude.observe(event);
-    else if (event?.type === 'result') {
-      events.push({ evidence: event.billingUsage || nativeClaudeBillingUsage(event, claude) || nativeGoogleBillingUsage(event), identity: event.session || event.uuid || null, providerResult: true });
+    else if (event?.type === 'usage_update' || event?.sessionUpdate === 'usage_update') {
+      const u = event.usage;
+      if (u && typeof u === 'object' && 'input_tokens' in u && 'output_tokens' in u) {
+        const cached = u.cached_input_tokens ?? 0;
+        const cacheWrite = u.cache_write_input_tokens ?? 0;
+        if ([u.input_tokens, u.output_tokens, cached, cacheWrite].every(tokenCount)) {
+          pendingStreamUsage = { input: u.input_tokens, output: u.output_tokens, ...(cached > 0 ? { cached } : {}), ...(cacheWrite > 0 ? { cacheWrite } : {}) };
+        }
+      }
+    } else if (event?.type === 'result') {
+      let evidence = event.billingUsage || nativeClaudeBillingUsage(event, claude) || nativeGoogleBillingUsage(event);
+      if (!evidence && pendingStreamUsage) {
+        evidence = { version: 1, provider: 'acp', rows: [], hubUsage: pendingStreamUsage };
+      }
+      events.push({ evidence, identity: event.session || event.uuid || null, providerResult: true, directModel });
       claude = new ClaudeUsageCollector();
+      pendingStreamUsage = null;
     }
   }
   return events;
 }
 
-function priceAccumulatedTurn(homeDir, threadId, usage) {
+function priceAccumulatedTurn(homeDir, threadId, usage, root = null) {
   if (!/^[a-f0-9-]{36}$/i.test(threadId)) return null;
   if (!['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens'].every(key => tokenCount(usage?.[key]))) return null;
-  const files = [];
-  const base = path.join(homeDir, '.codex', 'sessions');
-  try {
-    for (const year of readdirSync(base)) for (const month of readdirSync(path.join(base, year))) {
-      for (const day of readdirSync(path.join(base, year, month))) {
-        const dir = path.join(base, year, month, day);
-        for (const name of readdirSync(dir)) if (name.includes(threadId) && name.endsWith('.jsonl')) files.push(path.join(dir, name));
+  const bases = codexSessionBases(homeDir, root);
+  if (!bases.length) return null;
+  let matchedFile = null;
+  for (const base of bases) {
+    const files = [];
+    try {
+      for (const year of readdirSync(base)) for (const month of readdirSync(path.join(base, year))) {
+        for (const day of readdirSync(path.join(base, year, month))) {
+          const dir = path.join(base, year, month, day);
+          for (const name of readdirSync(dir)) if (name.includes(threadId) && name.endsWith('.jsonl')) files.push(path.join(dir, name));
+        }
       }
+    } catch { continue; }
+    if (files.length > 1) return null;
+    if (files.length === 1) {
+      if (matchedFile && matchedFile !== files[0]) return null;
+      matchedFile = files[0];
     }
-  } catch { return null; }
-  if (files.length !== 1) return null;
+  }
+  if (!matchedFile) return null;
   let lines;
-  try { lines = readFileSync(files[0], 'utf8').split(/\r?\n/); } catch { return null; }
+  try { lines = readFileSync(matchedFile, 'utf8').split(/\r?\n/); } catch { return null; }
   const keys = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'cache_write_input_tokens'];
   let previous = Object.fromEntries(keys.map(key => [key, 0]));
   let turn = null;
@@ -90,63 +235,133 @@ function priceAccumulatedTurn(homeDir, threadId, usage) {
   return !sawTurn && knownModels.size === 1 ? calculateCodexOfficialCost({ model: [...knownModels][0], usage }) : null;
 }
 
-function priceAttempts(attempts, homeDir) {
-  let amount = 0;
-  const models = new Set();
-  let completed = 0;
-  const sources = new Map();
-  const seen = new Map();
+function priceSingleAttempt(attempt, { root, homeDir, resolveActualModel, configuredModel, platformHint, seen }) {
+  const { dir, files, platform } = attempt;
+  if (!Array.isArray(files) || !files.length) return { priced: null };
   const events = [];
-  for (const { dir, mode, files } of attempts) {
-    if (mode === 'subscription') continue;
-    if (mode !== 'pay-as-you-go') { events.push({ mode }); continue; }
-    for (const name of files) {
-      const found = completedUsageEvents(path.join(dir, name));
-      events.push(...(found.length ? found.map(event => ({ ...event, mode })) : [{ mode: 'unknown' }]));
-    }
-    if (!files.length) events.push({ mode: 'unknown' });
+  for (const name of files) {
+    const found = completedUsageEvents(path.join(dir, name));
+    if (!found.length) return { priced: null };
+    events.push(...found);
   }
+  let amount = 0;
+  let completed = 0;
+  const models = new Set();
+  const sources = new Map();
+  let usedConfiguredFallback = false;
+  let unpricedReason = null;
+  let unpricedModel = null;
+  const resolvedProvider = providerFromPlatform(platform || platformHint);
+  const attemptDirectModel = events.map(e => e.directModel).filter(Boolean).at(-1) || null;
+
   for (const event of events) {
-    if (event.mode === 'subscription') continue;
-    if (event.mode !== 'pay-as-you-go') {
-      return null;
-    }
     if (event.providerResult) {
       const evidence = event.evidence;
       if (event.identity) {
-        const fingerprint = JSON.stringify([event.mode, evidence]);
+        const fingerprint = JSON.stringify([attempt.mode, evidence]);
         if (seen.has(event.identity)) {
           if (seen.get(event.identity) === fingerprint) continue;
-          return null;
+          return { priced: null };
         }
         seen.set(event.identity, fingerprint);
       }
-      if (evidence?.version !== 1 || !Array.isArray(evidence.rows) || !evidence.rows.length || evidence.rows.length > 4096) return null;
+      if (evidence?.version !== 1 || !Array.isArray(evidence.rows) || evidence.rows.length > 4096) return { priced: null };
+      if (!evidence.rows.length) {
+        if (!evidence.hubUsage) return { priced: null };
+        const candidateActual = event.directModel || attemptDirectModel || (typeof resolveActualModel === 'function' ? resolveActualModel() : null) || null;
+        const candidateModel = candidateActual || configuredModel || null;
+        if (!candidateModel) return { priced: null, unpricedReason: 'model-missing' };
+        const provider = providerFromPlatform(evidence.provider) || resolvedProvider;
+        const priced = priceHubUsageWithModel(provider, candidateModel, evidence.hubUsage);
+        if (!priced) {
+          return { priced: null, unpricedReason: 'alias-unpriced', unpricedModel: candidateModel };
+        }
+        if (!candidateActual && configuredModel) usedConfiguredFallback = true;
+        amount += priced.amount;
+        models.add(priced.model);
+        if (priced.source) sources.set(priced.source, { source: priced.source, sourceUrl: priced.sourceUrl, priceDate: priced.priceDate, coverage: priced.coverage });
+        completed += 1;
+        continue;
+      }
       for (const row of evidence.rows) {
         const priced = calculateProviderCost({ provider: evidence.provider, model: row?.model, usage: row?.usage })
           || (evidence.provider === 'openai' && row?.usage?.input_tokens > SHORT_CONTEXT_MAX_INPUT
-            ? priceAccumulatedTurn(homeDir, evidence.sessionId, row.usage) : null);
-        if (!priced) return null;
-        if (evidence.provider === 'openai' && priced.model !== row.model) return null;
-        amount += priced.amount; models.add(priced.model);
+            ? priceAccumulatedTurn(homeDir, evidence.sessionId, row.usage, root) : null);
+        if (!priced) {
+          return { priced: null, ...(typeof row?.model === 'string' && row.model ? { unpricedReason: 'alias-unpriced', unpricedModel: row.model } : {}) };
+        }
+        if (evidence.provider === 'openai' && priced.model !== row.model) return { priced: null };
+        amount += priced.amount;
+        models.add(priced.model);
         if (priced.source) sources.set(priced.source, { source: priced.source, sourceUrl: priced.sourceUrl, priceDate: priced.priceDate, coverage: priced.coverage });
       }
-      completed++;
+      completed += 1;
       continue;
     }
     const unique = events.filter(other => other.threadId === event.threadId &&
       ['input_tokens', 'cached_input_tokens', 'output_tokens', 'cache_write_input_tokens'].every(key => (other.usage?.[key] ?? 0) === (event.usage?.[key] ?? 0))).length === 1;
     const priced = event.threadId && (unique || event.usage?.input_tokens <= SHORT_CONTEXT_MAX_INPUT)
-      ? priceAccumulatedTurn(homeDir, event.threadId, event.usage) : null;
-    if (!priced) {
-      return null;
-    }
+      ? priceAccumulatedTurn(homeDir, event.threadId, event.usage, root) : null;
+    if (!priced) return { priced: null };
     amount += priced.amount;
     models.add(priced.model);
     sources.set('openai-standard-api', { source: 'openai-standard-api', sourceUrl: OFFICIAL_COST_SOURCE, priceDate: PRICE_DATE, coverage: 'text-tokens-standard-per-request-or-short-context' });
     completed += 1;
   }
-  const result = completed ? {
+
+  if (!completed) return { priced: null, ...(unpricedReason ? { unpricedReason, unpricedModel } : {}) };
+  return {
+    priced: {
+      amount,
+      models,
+      sources,
+      completed,
+      usedConfiguredFallback,
+    },
+  };
+}
+
+function priceAttempts(attempts, { root, homeDir, actualModel = null, resolveActualModel = null, configuredModel = null, platformHint = null } = {}) {
+  let amount = 0;
+  const models = new Set();
+  let completed = 0;
+  let pricedAttempts = 0;
+  let unpricedPaygAttempts = 0;
+  let usedConfiguredFallback = false;
+  let unpricedReason = null;
+  let unpricedModel = null;
+  const sources = new Map();
+  const seen = new Map();
+  let lazyActual = actualModel;
+  let lazyResolved = Boolean(actualModel);
+  const getActual = () => {
+    if (!lazyResolved) {
+      lazyResolved = true;
+      lazyActual = typeof resolveActualModel === 'function' ? resolveActualModel() : null;
+    }
+    return lazyActual;
+  };
+
+  for (const attempt of attempts) {
+    if (attempt.mode !== 'pay-as-you-go') continue;
+    const outcome = priceSingleAttempt(attempt, { root, homeDir, resolveActualModel: getActual, configuredModel, platformHint, seen });
+    if (!outcome.priced) {
+      unpricedPaygAttempts += 1;
+      if (!unpricedReason && outcome.unpricedReason) {
+        unpricedReason = outcome.unpricedReason;
+        unpricedModel = outcome.unpricedModel || null;
+      }
+      continue;
+    }
+    pricedAttempts += 1;
+    amount += outcome.priced.amount;
+    completed += outcome.priced.completed;
+    if (outcome.priced.usedConfiguredFallback) usedConfiguredFallback = true;
+    for (const m of outcome.priced.models) models.add(m);
+    for (const [k, v] of outcome.priced.sources) sources.set(k, v);
+  }
+
+  const officialCost = completed ? {
     amount,
     currency: 'USD',
     source: sources.size === 1 ? [...sources.keys()][0] : 'official-standard-api',
@@ -156,8 +371,17 @@ function priceAttempts(attempts, homeDir) {
     coverage: 'text-tokens-standard',
     models: [...models].sort(),
     completedTurns: completed,
+    modelBasis: usedConfiguredFallback ? 'configured' : 'actual',
+    ...(usedConfiguredFallback ? { configuredModelFallback: true } : {}),
   } : null;
-  return result;
+
+  return {
+    officialCost,
+    pricedAttempts,
+    unpricedPaygAttempts,
+    unpricedReason,
+    unpricedModel,
+  };
 }
 
 // Build the directory index once per Hub page, not once per historical run.
@@ -180,31 +404,47 @@ export function attemptIndex(root) {
 // Polls may repeatedly project the same run into several views. File metadata and
 // immutable modes invalidate immediately; the TTL also refreshes external rollout evidence.
 const priceCache = new Map();
-function cachedPrice(attempts, homeDir, key, at) {
+function cachedPrice(attempts, context, key, at) {
   const signature = [];
   for (const attempt of attempts) {
     if (attempt.mode !== 'pay-as-you-go') continue;
     try {
       attempt.files = readdirSync(attempt.dir).filter(name => /^stdout-\d+\.log$/.test(name)).sort();
-      if (!attempt.files.length) return null;
+      signature.push([attempt.dir, attempt.files.length]);
       for (const file of attempt.files) {
         const stat = statSync(path.join(attempt.dir, file));
         signature.push([attempt.dir, file, stat.size, stat.ctimeMs]);
       }
-    } catch { return null; }
+    } catch {
+      attempt.files = [];
+      signature.push([attempt.dir, 'unreadable']);
+    }
   }
-  const stamp = JSON.stringify(signature);
+  const stamp = JSON.stringify([signature, context.actualModel || null, context.configuredModel || null, context.platformHint || null]);
   const cached = priceCache.get(key);
   if (cached?.stamp === stamp && at - cached.at < 15_000) return cached.result;
-  const result = priceAttempts(attempts, homeDir);
+  const result = priceAttempts(attempts, context);
   priceCache.set(key, { stamp, at, result });
   if (priceCache.size > 1024) priceCache.delete(priceCache.keys().next().value);
   return result;
 }
 
-export function runBilling({ root, homeDir = process.env.HOME, runId, attempts: expected, index = attemptIndex(root), now = Date.now }) {
-  const dirs = index.get(Number(runId)) || [];
-  const attempts = dirs.map(({ dir }) => ({ dir, mode: readBillingSnapshot(dir)?.mode || 'unknown' }));
+export function runBilling({
+  root,
+  homeDir = process.env.HOME,
+  runId,
+  attempts: expected,
+  agent = null,
+  actualModel = null,
+  configuredModel = null,
+  index = attemptIndex(root),
+  now = Date.now,
+}) {
+  const dirs = [...(index.get(Number(runId)) || [])].sort((a, b) => a.number - b.number);
+  const attempts = dirs.map(({ dir }) => {
+    const snap = readBillingSnapshot(dir);
+    return { dir, mode: snap?.mode || 'unknown', platform: snap?.platform || null };
+  });
   const billing = {};
   const observed = new Set(dirs.map(d => d.number));
   const last = Math.max(1, Number.isSafeInteger(expected) ? expected : 0, ...observed);
@@ -214,17 +454,43 @@ export function runBilling({ root, homeDir = process.env.HOME, runId, attempts: 
     const state = mode === 'pay-as-you-go' ? 'unavailable' : mode;
     billing[state] = (billing[state] || 0) + 1;
   }
-  // Unknown attempts or incomplete paid evidence invalidate the whole estimate.
-  const officialCost = !billing.unknown && billing.unavailable && homeDir ? cachedPrice(attempts, homeDir, JSON.stringify([root, homeDir, runId]), now()) : null;
-  if (officialCost) {
-    billing.priced = billing.unavailable;
-    delete billing.unavailable;
+  const resolvedConfigured = billing.unavailable ? resolveConfiguredModel(root, agent, configuredModel) : null;
+  const platformHint = billing.unavailable && agent ? canonicalPlatformFromHint(agent) : null;
+  const resolveActual = () => actualModel || (root && Number.isInteger(Number(runId)) ? resolveRunModel({ root, homeDir, runId, terminal: false, index, now }) : null);
+  const pricedOutcome = billing.unavailable && (homeDir || root)
+    ? cachedPrice(
+      attempts,
+      { root, homeDir, actualModel: actualModel || null, resolveActualModel: resolveActual, configuredModel: resolvedConfigured, platformHint },
+      JSON.stringify([root, homeDir, runId, agent || '', actualModel || '', resolvedConfigured || '']),
+      now(),
+    )
+    : null;
+  let officialCost = pricedOutcome?.officialCost ? { ...pricedOutcome.officialCost } : null;
+  if (officialCost && pricedOutcome.pricedAttempts > 0) {
+    billing.priced = pricedOutcome.pricedAttempts;
+    const remainingUnavailable = (billing.unavailable || 0) - pricedOutcome.pricedAttempts;
+    if (remainingUnavailable > 0) billing.unavailable = remainingUnavailable;
+    else delete billing.unavailable;
+    const missingAttempts = (billing.unknown || 0) + (billing.unavailable || 0);
+    if (missingAttempts > 0) {
+      officialCost.partial = true;
+      officialCost.missingAttempts = missingAttempts;
+    }
   }
-  return { billing, ...(officialCost ? { officialCost } : {}) };
+  return {
+    billing,
+    ...(officialCost ? { officialCost } : {}),
+    ...(!officialCost && pricedOutcome?.unpricedReason ? {
+      unpricedReason: pricedOutcome.unpricedReason,
+      ...(pricedOutcome.unpricedModel ? { unpricedModel: pricedOutcome.unpricedModel } : {}),
+    } : {}),
+  };
 }
 
 export function probeCodexRun(options = {}) {
-  return runBilling(options).officialCost || null;
+  const { billing, officialCost } = runBilling(options);
+  if (!officialCost || billing.unknown || billing.unavailable) return null;
+  return officialCost;
 }
 
 const finiteNonNeg = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -249,7 +515,7 @@ function hydrateObservedUsage(raw, observed) {
 }
 
 function withBilling(run, fields, observed = null) {
-  const { officialCost, billing, ...raw } = run.usage || {};
+  const { officialCost, billing, unpricedReason, unpricedModel, ...raw } = run.usage || {};
   return { ...run, usage: { ...hydrateObservedUsage(raw, observed), ...fields } };
 }
 
@@ -269,7 +535,15 @@ export function attachOfficialCostToRuns({ root, homeDir, runs = [], noModelAgen
     if (!run?.finishedAt && !['done', 'nothing'].includes(run?.state)) return run;
     if (!run.usage && !run.claimedAt && !['done', 'nothing'].includes(run.state)) return run;
     if (run.usageNoModel || (noModelAgents.has(run.agent) && !hasBillingSnapshot(index, run.id))) return { ...run, usageNoModel: true };
-    const fields = runBilling({ root, homeDir, runId: run.id, attempts: run.attempts, index });
+    const fields = runBilling({
+      root,
+      homeDir,
+      runId: run.id,
+      attempts: run.attempts,
+      agent: run.agent,
+      actualModel: run.actualModel,
+      index,
+    });
     return withBilling(run, fields, safeRunLogUsage(root, run.id, index, run.agent));
   });
 }
@@ -281,7 +555,16 @@ export function attachOfficialCostToNodeRuns({ root, homeDir, nodeRuns = [] } = 
     if (!Number.isSafeInteger(runId) || ['queued', 'claimed', 'running'].includes(run.status)) return run;
     if (run.usageNoModel && !hasBillingSnapshot(index, runId)) return run;
     const { usageNoModel, ...modelRun } = run;
-    const fields = runBilling({ root, homeDir, runId, attempts: run.hubAttempts, index });
+    const fields = runBilling({
+      root,
+      homeDir,
+      runId,
+      attempts: run.hubAttempts,
+      agent: run.agent,
+      actualModel: run.actualModel,
+      configuredModel: run.model,
+      index,
+    });
     return withBilling(modelRun, fields, safeRunLogUsage(root, runId, index, run.agent));
   });
 }
