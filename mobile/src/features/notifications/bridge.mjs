@@ -48,7 +48,8 @@ export function createNotifyPreference({ storage = null } = {}) {
 }
 
 export function createNotifyBridge({
-  bridge = null,
+  win = undefined,
+  bridge = undefined,
   preference = createNotifyPreference(),
   getDeviceToken = async () => null,
   getBaseUrl = () => '',
@@ -60,10 +61,17 @@ export function createNotifyBridge({
   let sessionsSeeded = false;
   let lastContext = null; // 已下发的直复上下文（内容不变不重复写原生偏好）
 
-  const api = bridge && typeof bridge === 'object' ? bridge : null;
-  const has = method => Boolean(api && typeof api[method] === 'function');
+  const resolveApi = () => {
+    const candidate = bridge !== undefined ? bridge : win?.AutoloopNotify;
+    return candidate && typeof candidate === 'object' ? candidate : null;
+  };
+  const has = method => {
+    const api = resolveApi();
+    return Boolean(api && typeof api[method] === 'function');
+  };
   const call = (method, ...args) => {
-    if (!has(method)) return undefined;
+    const api = resolveApi();
+    if (!api || typeof api[method] !== 'function') return undefined;
     try {
       const out = api[method](...args);
       if (out && typeof out.catch === 'function') out.catch(() => {});

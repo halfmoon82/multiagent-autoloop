@@ -1,10 +1,12 @@
 package cool.autoloop.console.auth;
 
 import android.net.Uri;
+import android.os.Handler;
 import android.os.Looper;
 import android.webkit.WebView;
 
 import androidx.webkit.JavaScriptReplyProxy;
+import androidx.webkit.ScriptHandler;
 import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
@@ -74,9 +76,14 @@ public final class AutoLoopBridge {
           + "startCamera:function(){return window.Capacitor.nativePromise('AutoloopQrScan','startCamera',{});},"
           + "pickImage:function(){return window.Capacitor.nativePromise('AutoloopQrScan','pickImage',{});}};";
 
+  private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
   private static WeakReference<WebView> webViewRef = new WeakReference<>(null);
   private static WeakReference<WebView> channelWebViewRef = new WeakReference<>(null);
+  private static Set<String> channelAllowedOrigins = Collections.emptySet();
+  private static ScriptHandler topDocumentScriptHandler = null;
+  private static String lastDocumentStartScript = null;
   private static volatile boolean channelIsolated = false;
+  private static volatile String channelUnsupportedReason = "WEB_MESSAGE_LISTENER_UNSUPPORTED";
 
   private AutoLoopBridge() {}
 
@@ -111,13 +118,13 @@ public final class AutoLoopBridge {
     return Collections.unmodifiableSet(rules);
   }
 
-  /** 在 WebView 上安装仅向宿主顶层 HTTPS origin 开放的消息通道；不支持时不注册全局桥并标记 isolated:false。 */
+  /** 在 WebView 上安装仅向宿主顶层 HTTPS origin 开放的消息通道与文档首脚本；不支持时不注册全局桥并标记 isolated:false。 */
   public static void installTopLevelChannel(Bridge bridge) {
     if (bridge == null) return;
     WebView webView = bridge.getWebView();
     if (webView == null) return;
     if (Looper.myLooper() != Looper.getMainLooper()) {
-      webView.post(() -> installTopLevelChannelOnMain(bridge, webView));
+      MAIN_HANDLER.post(() -> installTopLevelChannelOnMain(bridge, webView));
       return;
     }
     installTopLevelChannelOnMain(bridge, webView);
@@ -129,10 +136,16 @@ public final class AutoLoopBridge {
       injectTopLevelIsolationShim(webView);
       return;
     }
+    clearDocumentStartScriptOnMain();
     final Set<String> allowedOrigins = resolveAllowedOrigins(bridge);
+    channelAllowedOrigins = allowedOrigins;
+    boolean hasMessageListener = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER);
+    boolean hasDocStartScript = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
     boolean isolated = false;
-    if (!allowedOrigins.isEmpty()
-        && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+    String reason = !hasMessageListener
+        ? "WEB_MESSAGE_LISTENER_UNSUPPORTED"
+        : (!hasDocStartScript ? "DOCUMENT_START_SCRIPT_UNSUPPORTED" : "CHANNEL_INSTALL_FAILED");
+    if (!allowedOrigins.isEmpty() && hasMessageListener && hasDocStartScript) {
       try {
         WebViewCompat.addWebMessageListener(
             webView,
@@ -149,11 +162,13 @@ public final class AutoLoopBridge {
               handleTopBridgeMessage(data, replyProxy);
             });
         isolated = true;
+        reason = "";
       } catch (Exception ignored) {
         isolated = false;
       }
     }
     channelIsolated = isolated;
+    channelUnsupportedReason = reason;
     channelWebViewRef = new WeakReference<>(webView);
     injectTopLevelIsolationShim(webView);
   }
@@ -171,6 +186,9 @@ public final class AutoLoopBridge {
       } else {
         return;
       }
+      if ("takeLaunchRoute".equals(method)) {
+        refreshDocumentStartSnapshot();
+      }
       if (!id.isEmpty() && replyProxy != null) {
         JSONObject ack = new JSONObject();
         ack.put("id", id);
@@ -180,29 +198,75 @@ public final class AutoLoopBridge {
     } catch (Exception ignored) { /* 非法消息静默丢弃，不影响宿主 */ }
   }
 
-  private static void injectTopLevelIsolationShim(WebView webView) {
-    if (webView == null) return;
-    if (!channelIsolated) {
-      webView.evaluateJavascript(
-          "window.__autoloopBridgeIsolation={isolated:false,reason:'WEB_MESSAGE_LISTENER_UNSUPPORTED'};",
-          null);
+  private static void clearDocumentStartScriptOnMain() {
+    if (topDocumentScriptHandler != null) {
+      try {
+        topDocumentScriptHandler.remove();
+      } catch (Exception ignored) { /* WebView 已销毁时忽略 */ }
+      topDocumentScriptHandler = null;
+    }
+    lastDocumentStartScript = null;
+  }
+
+  private static boolean refreshDocumentStartScriptOnMain(WebView webView, String js) {
+    if (webView == null
+        || channelAllowedOrigins.isEmpty()
+        || !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+      return false;
+    }
+    if (topDocumentScriptHandler != null && js.equals(lastDocumentStartScript)) {
+      return true;
+    }
+    clearDocumentStartScriptOnMain();
+    try {
+      topDocumentScriptHandler = WebViewCompat.addDocumentStartJavaScript(
+          webView, js, channelAllowedOrigins);
+      if (topDocumentScriptHandler != null) {
+        lastDocumentStartScript = js;
+        return true;
+      }
+    } catch (Exception ignored) {
+      topDocumentScriptHandler = null;
+    }
+    return false;
+  }
+
+  private static void refreshDocumentStartSnapshot() {
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      MAIN_HANDLER.post(AutoLoopBridge::refreshDocumentStartSnapshot);
       return;
+    }
+    WebView webView = channelWebViewRef.get();
+    if (webView == null) return;
+    refreshDocumentStartScriptOnMain(webView, buildTopLevelIsolationShim());
+  }
+
+  static String buildTopLevelIsolationShim() {
+    if (!channelIsolated) {
+      String reason = JSONObject.quote(
+          channelUnsupportedReason == null || channelUnsupportedReason.isEmpty()
+              ? "WEB_MESSAGE_LISTENER_UNSUPPORTED"
+              : channelUnsupportedReason);
+      return "if(window===window.top)window.__autoloopBridgeIsolation={isolated:false,reason:" + reason + "};";
     }
     String pushRoute = JSONObject.quote(AutoLoopPush.peekLaunchRoute());
     String pushToken = JSONObject.quote(AutoLoopPush.currentToken());
     String notifyRoute = JSONObject.quote(AutoLoopNotifications.peekLaunchRoute());
-    String js = "(function(){"
+    return "(function(){"
+        + "if(window!==window.top)return;"
         + "var ch=window." + TOP_BRIDGE_NAME + ";"
         + "if(!ch||typeof ch.postMessage!=='function'){"
         + "window.__autoloopBridgeIsolation={isolated:false,reason:'ORIGIN_NOT_ALLOWED'};"
         + "return;}"
         + "window.__autoloopBridgeIsolation={isolated:true,channel:'WebMessageListener'};"
         + "var st=window.__autoloopTopState=window.__autoloopTopState||"
-        + "{pushRoute:'',lastTakenPushRoute:'',pushToken:'',notifyRoute:'',lastTakenNotifyRoute:''};"
+        + "{installed:false,pushRoute:'',lastTakenPushRoute:'',pushToken:'',notifyRoute:'',lastTakenNotifyRoute:''};"
         + "var pr=" + pushRoute + ",pt=" + pushToken + ",nr=" + notifyRoute + ";"
         + "if(pr&&pr!==st.lastTakenPushRoute)st.pushRoute=pr;"
         + "if(pt)st.pushToken=pt;"
         + "if(nr&&nr!==st.lastTakenNotifyRoute)st.notifyRoute=nr;"
+        + "if(st.installed&&window.AutoloopPush&&window.AutoloopNotify)return;"
+        + "st.installed=true;"
         + "var post=function(p){ch.postMessage(JSON.stringify(p));};"
         + "window.AutoloopPush={"
         + "start:function(){post({target:'push',method:'start'});},"
@@ -221,20 +285,40 @@ public final class AutoLoopBridge {
         + "setBadge:function(c){var n=Number(c);post({target:'notify',method:'setBadge',count:isFinite(n)&&n>=0?Math.floor(n):0});}"
         + "};"
         + "})();";
+  }
+
+  private static void injectTopLevelIsolationShim(WebView webView) {
+    if (webView == null) return;
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      MAIN_HANDLER.post(() -> injectTopLevelIsolationShim(webView));
+      return;
+    }
+    String js = buildTopLevelIsolationShim();
+    if (channelWebViewRef.get() == webView) {
+      if (!refreshDocumentStartScriptOnMain(webView, js) && channelIsolated) {
+        channelIsolated = false;
+        channelUnsupportedReason = "DOCUMENT_START_SCRIPT_FAILED";
+        js = buildTopLevelIsolationShim();
+        refreshDocumentStartScriptOnMain(webView, js);
+      }
+    }
     webView.evaluateJavascript(js, null);
   }
 
   public static void syncPushToken(String token) {
+    refreshDocumentStartSnapshot();
     evalOnMain("if(window.__autoloopTopState)window.__autoloopTopState.pushToken="
         + JSONObject.quote(token == null ? "" : token) + ";");
   }
 
   public static void syncPushLaunchRoute(String route) {
+    refreshDocumentStartSnapshot();
     evalOnMain("if(window.__autoloopTopState){window.__autoloopTopState.lastTakenPushRoute='';"
         + "window.__autoloopTopState.pushRoute=" + JSONObject.quote(route == null ? "" : route) + ";}");
   }
 
   public static void syncNotifyLaunchRoute(String route) {
+    refreshDocumentStartSnapshot();
     evalOnMain("if(window.__autoloopTopState){window.__autoloopTopState.lastTakenNotifyRoute='';"
         + "window.__autoloopTopState.notifyRoute=" + JSONObject.quote(route == null ? "" : route) + ";}");
   }
@@ -245,7 +329,7 @@ public final class AutoLoopBridge {
     if (Looper.myLooper() == Looper.getMainLooper()) {
       webView.evaluateJavascript(js, null);
     } else {
-      webView.post(() -> webView.evaluateJavascript(js, null));
+      MAIN_HANDLER.post(() -> webView.evaluateJavascript(js, null));
     }
   }
 

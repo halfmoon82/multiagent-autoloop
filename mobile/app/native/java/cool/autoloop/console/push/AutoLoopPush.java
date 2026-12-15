@@ -102,8 +102,6 @@ public class AutoLoopPush extends Plugin {
     if (bridge == null) return;
     if ("start".equals(method)) {
       bridge.start();
-    } else if ("currentToken".equals(method)) {
-      bridge.currentToken();
     }
   }
 

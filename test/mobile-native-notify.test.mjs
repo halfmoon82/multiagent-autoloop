@@ -53,8 +53,11 @@ test('注入 window.AutoloopNotify：移除 addJavascriptInterface，改走 WebM
   assert.doesNotMatch(code(plugin), /addJavascriptInterface\s*\(/, 'AutoLoopNotifications 不得使用 addJavascriptInterface 暴露给子帧');
   assert.doesNotMatch(code(topBridge), /addJavascriptInterface\s*\(/, 'AutoLoopBridge 不得回退 addJavascriptInterface');
   assert.match(topBridge, /WebViewFeature\.isFeatureSupported\(\s*WebViewFeature\.WEB_MESSAGE_LISTENER\s*\)/);
+  assert.match(topBridge, /WebViewFeature\.isFeatureSupported\(\s*WebViewFeature\.DOCUMENT_START_SCRIPT\s*\)/, '须校验 DOCUMENT_START_SCRIPT 以早于 pages/notify.mjs 挂载就位');
   assert.match(topBridge, /WebViewCompat\.addWebMessageListener\s*\(/);
+  assert.match(topBridge, /WebViewCompat\.addDocumentStartJavaScript\s*\(/, '须经 addDocumentStartJavaScript 注入 window.AutoloopNotify');
   assert.match(code(topBridge), /if\s*\(\s*!isMainFrame\s*\)\s*return\s*;/);
+  assert.match(topBridge, /window\s*!==\s*window\.top/, '文档首脚本须显式拦截非顶层帧执行');
   assert.match(topBridge, /window\.AutoloopNotify\s*=/, '顶层封装的全局名必须是 AutoloopNotify');
 });
 

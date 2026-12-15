@@ -305,7 +305,10 @@ test('原生桥：移除 addJavascriptInterface，改走 WebMessageListener + is
   assert.doesNotMatch(code(plugin), /addJavascriptInterface\s*\(/, 'AutoLoopPush 不得使用 addJavascriptInterface 向所有子帧暴露桥');
   assert.doesNotMatch(code(topBridge), /addJavascriptInterface\s*\(/, 'AutoLoopBridge 不得回退 addJavascriptInterface');
   assert.match(topBridge, /WebViewFeature\.isFeatureSupported\(\s*WebViewFeature\.WEB_MESSAGE_LISTENER\s*\)/);
+  assert.match(topBridge, /WebViewFeature\.isFeatureSupported\(\s*WebViewFeature\.DOCUMENT_START_SCRIPT\s*\)/, '顶层桥须校验 DOCUMENT_START_SCRIPT 能力以确保早于 app.mjs 执行');
   assert.match(topBridge, /WebViewCompat\.addWebMessageListener\s*\(/);
+  assert.match(topBridge, /WebViewCompat\.addDocumentStartJavaScript\s*\(/, '顶层封装须经 addDocumentStartJavaScript 在页面首脚本前就位');
+  assert.match(code(topBridge), /topDocumentScriptHandler\.remove\s*\(\s*\)/, '状态快照刷新时须先移除旧 ScriptHandler 再重装');
   assert.match(code(topBridge), /if\s*\(\s*!isMainFrame\s*\)\s*return\s*;/);
   assert.match(topBridge, /window\.__autoloopBridgeIsolation\s*=\s*\{\s*isolated\s*:\s*true/);
   assert.match(topBridge, /window\.__autoloopBridgeIsolation\s*=\s*\{\s*isolated\s*:\s*false/);

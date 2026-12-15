@@ -4,11 +4,11 @@ const PATH = '/api/mobile/session-plugins';
 const FRAME_PATH = /^\/api\/session-plugins\/[a-z0-9][a-z0-9._-]{0,63}\/panel-frame\?token=[a-f0-9]{48}$/;
 const PAGES = ['chat', 'plugin'];
 
-// 仅当无原生推送/通知全局桥（普通浏览器）或顶层限定消息桥已明确标记 isolated:true 时，才允许挂载沙箱插件 iframe。
+// 仅当无原生壳与全局桥（普通浏览器）或顶层限定消息桥已明确标记 isolated:true 时，才允许挂载沙箱插件 iframe。
 export function isPluginBridgeIsolated(win = globalThis.window) {
   const marker = win?.__autoloopBridgeIsolation;
   if (marker !== undefined) return marker?.isolated === true;
-  return !win?.AutoloopPush && !win?.AutoloopNotify;
+  return !win?.Capacitor && !win?.AutoloopPush && !win?.AutoloopNotify;
 }
 
 export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entry, getClient, isActive, onPage, fetchJson }) {
