@@ -1,6 +1,6 @@
 // 控制台 DAG 服务：创建/列表/详情/取消/slot-release。服务端生成授权快照；证据缺失 fail closed。
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { loadConsoleConfig } from './config.mjs';
 import { postSchedulingEvent as defaultPostSchedulingEvent } from './hub.mjs';
@@ -29,12 +29,59 @@ export class DagServiceError extends Error {
   }
 }
 const CODE_STATUS = { CONFLICT: 409, RELEASE_DENIED: 409, CORRUPT_STATE: 500 };
-const CREATION_RESULT_TTL_MS = 10 * 60 * 1000;
+export const CREATION_RESULT_TTL_MS = 10 * 60 * 1000;
+export const CREATION_AUDIT_FILE = 'dag-creations.jsonl';
+export const CREATION_AUDIT_MAX_RESULTS = 20;
+const CREATION_AUDIT_TAIL_BYTES = 256 * 1024;
+const COMPLETED_CREATION_ID_LIMIT = 200;
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const redactCreationError = value => String(value ?? '')
-  .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1***@')
-  .replace(/\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{16,})\b/g, '***')
+  .replace(/Command failed:\s*[^\r\n]+/gi, '命令执行失败')
+  .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+  .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@')
+  .replace(/([?&](?:access_token|token|api[_-]?key|key|secret|password|passwd|auth|signature|sig|credential)=)[^&\s"'<>]+/gi, '$1***')
+  .replace(/(-c\s+["']?http\.[^\s=]*extraheader=)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)/gi, '$1***')
+  .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
+  .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}/gi, '$1 ***')
+  .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+)/g, '***')
+  .replace(/(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:=| +))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+  .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+  .replace(/[\r\n\t]+/g, ' ')
+  .trim()
   .slice(0, 600);
+
+function canonicalProjectPath(value) {
+  try { return realpathSync.native(String(value)); }
+  catch { return path.resolve(String(value)); }
+}
+
+const stageLabelForInterrupt = stage => {
+  if (stage === 'design-preflight') return '设计预检';
+  if (stage === 'mirror') return '同步远端镜像';
+  return '校验计划';
+};
+
+function statAuditFile(file) {
+  try {
+    const st = statSync(file);
+    if (!st.isFile()) return null;
+    return { size: st.size, sig: `${st.ino}:${st.size}:${st.mtimeMs}` };
+  } catch { return null; }
+}
+
+function readAuditTailText(file, size) {
+  if (size <= 0) return '';
+  if (size <= CREATION_AUDIT_TAIL_BYTES) return readFileSync(file, 'utf8');
+  // shortcut: 仅读末尾 256KB 窗口恢复最近创建终态与在途记录，日志超大后如需全历史检索应改用分段轮转索引
+  const fd = openSync(file, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(CREATION_AUDIT_TAIL_BYTES);
+    const bytesRead = readSync(fd, buf, 0, CREATION_AUDIT_TAIL_BYTES, size - CREATION_AUDIT_TAIL_BYTES);
+    const chunk = buf.subarray(0, bytesRead).toString('utf8');
+    const nl = chunk.indexOf('\n');
+    return nl >= 0 ? chunk.slice(nl + 1) : '';
+  } finally { closeSync(fd); }
+}
 
 function resolveActiveSchedulingSessionId({ project, root, schedulingSessions, preferredSessionId = null } = {}) {
   if (!project) return null;
@@ -112,6 +159,22 @@ const DAG_CREATE_WAIT_MS = 20_000;
 const PENDING = Symbol('pending');
 // 同一个 dag-runs 目录在 server 与会话管理器之间共享在途创建表，使口令 202 后台预检对 GET /api/dag-runs 立即可见且幂等去重。
 const SHARED_CREATIONS = new Map();
+const COMPLETED_CREATION_IDS = new WeakMap();
+let nextCreationSeq = 0;
+function completedIdsFor(table) {
+  let set = COMPLETED_CREATION_IDS.get(table);
+  if (!set) { set = new Set(); COMPLETED_CREATION_IDS.set(table, set); }
+  return set;
+}
+function rememberCompletedCreationId(table, creationId) {
+  if (!creationId) return;
+  const set = completedIdsFor(table);
+  set.add(creationId);
+  if (set.size > COMPLETED_CREATION_ID_LIMIT) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+}
 function creationsTableFor(injected, storeDirectory, root) {
   if (injected && !injected.directory) return new Map();
   const dir = injected?.directory || storeDirectory || (root ? path.join(root, 'dag-runs') : null);
@@ -577,12 +640,15 @@ export function progressText(job) {
   if (job.stage === 'design-preflight') return `设计预检 ${job.done}/${job.total} 个 UI 节点${job.nodeId ? `（当前 ${job.nodeId}）` : ''}`;
   if (job.stage === 'mirror') return '设计预检已通过，正在同步远端镜像';
   if (job.stage === 'created') return `已创建 ${job.runId}`;
+  if (job.interrupted) return `已中断：${job.error || '控制台重启，在途创建未完成'}`;
   if (job.stage === 'failed') return `创建失败：${job.error}`;
   return '正在校验计划';
 }
 const publicCreation = job => ({
   project: job.project, planId: job.planId, planDigest: job.planDigest, startedAt: job.startedAt, finishedAt: job.finishedAt,
-  stage: job.stage, nodeId: job.nodeId, done: job.done, total: job.total, runId: job.runId, error: job.error, text: progressText(job),
+  stage: job.stage, nodeId: job.nodeId, done: job.done, total: job.total, runId: job.runId, error: job.error,
+  ...(job.interrupted ? { interrupted: true } : {}),
+  text: progressText(job),
 });
 const wrapError = error => {
   if (error instanceof DagServiceError) return error;
@@ -1053,6 +1119,199 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
   };
   const creations = creationsTableFor(injected, storeDirectory, root); // project → 创建任务（见 create）
   const sentCreationWakes = new Set();
+  const auditFile = root ? path.join(root, CREATION_AUDIT_FILE) : null;
+  let auditCache = { sig: null, records: [] };
+
+  function appendCreationAudit(entry) {
+    if (!auditFile) return false;
+    const payload = {
+      schema: 1,
+      event: entry.event,
+      creationId: entry.creationId,
+      project: entry.project,
+      planId: entry.planId,
+      planDigest: entry.planDigest ?? null,
+      stage: entry.stage,
+      ...(entry.interrupted ? { interrupted: true } : {}),
+      nodeId: entry.nodeId ?? null,
+      done: Number.isFinite(entry.done) ? entry.done : 0,
+      total: Number.isFinite(entry.total) ? entry.total : 0,
+      startedAt: entry.startedAt ?? null,
+      finishedAt: entry.finishedAt ?? null,
+      runId: entry.runId ?? null,
+      error: entry.error != null ? redactCreationError(entry.error) : null,
+      at: entry.at || new Date(now()).toISOString(),
+    };
+    try {
+      mkdirSync(path.dirname(auditFile), { recursive: true });
+      appendFileSync(auditFile, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+      auditCache = { sig: null, records: [] };
+      return true;
+    } catch (error) {
+      log(`[dag] 创建审计写入失败（不影响创建本身）：planId=${entry.planId} event=${entry.event}：${redactCreationError(error?.message || error)}`);
+      return false;
+    }
+  }
+
+  function activeInProcessCreationIds() {
+    const ids = new Set(completedIdsFor(creations));
+    for (const job of creations.values()) {
+      if (job?.creationId) ids.add(job.creationId);
+    }
+    return ids;
+  }
+
+  function readAuditCreations({ reconcile = true } = {}) {
+    if (!auditFile) return [];
+    const info = statAuditFile(auditFile);
+    if (!info) {
+      auditCache = { sig: null, records: [] };
+      return [];
+    }
+    const inProcessIds = activeInProcessCreationIds();
+    if (auditCache.sig === info.sig) {
+      const hasOrphan = reconcile && auditCache.records.some(rec => !rec.finishedAt && !inProcessIds.has(rec.creationId));
+      if (!hasOrphan) return auditCache.records;
+    }
+    let text = '';
+    try { text = readAuditTailText(auditFile, info.size); }
+    catch (error) {
+      log(`[dag] 创建审计读取失败：${redactCreationError(error?.message || error)}`);
+      return [];
+    }
+    const byId = new Map();
+    let order = 0;
+    for (const rawLine of text.split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let rec;
+      try { rec = JSON.parse(line); } catch { continue; }
+      if (!rec || typeof rec !== 'object' || !rec.creationId || !rec.project || !rec.planId) continue;
+      order += 1;
+      const existing = byId.get(rec.creationId);
+      const isTerminalEvent = rec.event === 'finished' || rec.event === 'interrupted' || Boolean(rec.finishedAt);
+      if (existing?.finishedAt && !isTerminalEvent) continue;
+      const interrupted = Boolean(rec.interrupted || rec.event === 'interrupted' || existing?.interrupted);
+      const safeError = rec.error != null ? redactCreationError(rec.error) : (existing?.error ?? null);
+      byId.set(rec.creationId, {
+        creationId: String(rec.creationId),
+        project: String(rec.project),
+        planId: String(rec.planId),
+        planDigest: rec.planDigest ?? existing?.planDigest ?? null,
+        startedAt: rec.startedAt ?? existing?.startedAt ?? rec.at ?? null,
+        finishedAt: isTerminalEvent ? (rec.finishedAt || rec.at || new Date(now()).toISOString()) : null,
+        stage: rec.stage || existing?.stage || 'starting',
+        nodeId: rec.nodeId ?? existing?.nodeId ?? null,
+        done: Number.isFinite(rec.done) ? rec.done : (existing?.done ?? 0),
+        total: Number.isFinite(rec.total) ? rec.total : (existing?.total ?? 0),
+        runId: isTerminalEvent ? (rec.runId ?? null) : (existing?.runId ?? null),
+        error: safeError,
+        interrupted,
+        auditOrder: order,
+      });
+    }
+    let appendedInterrupted = false;
+    if (reconcile) {
+      for (const rec of byId.values()) {
+        if (rec.finishedAt || inProcessIds.has(rec.creationId)) continue;
+        const interruptedAt = new Date(now()).toISOString();
+        const reason = `控制台重启，在途创建已中断（中断前阶段：${stageLabelForInterrupt(rec.stage)}）`;
+        order += 1;
+        rec.stage = 'failed';
+        rec.interrupted = true;
+        rec.finishedAt = interruptedAt;
+        rec.runId = null;
+        rec.error = reason;
+        rec.auditOrder = order;
+        const wrote = appendCreationAudit({
+          event: 'interrupted',
+          creationId: rec.creationId,
+          project: rec.project,
+          planId: rec.planId,
+          planDigest: rec.planDigest,
+          stage: 'failed',
+          interrupted: true,
+          nodeId: rec.nodeId,
+          done: rec.done,
+          total: rec.total,
+          startedAt: rec.startedAt,
+          finishedAt: interruptedAt,
+          runId: null,
+          error: reason,
+          at: interruptedAt,
+        });
+        log(`[dag] 检测到重启前未完成的在途创建，已标记为已中断（project=${rec.project} planId=${rec.planId}）：${reason}`);
+        if (wrote) appendedInterrupted = true;
+      }
+    }
+    const records = [...byId.values()];
+    const nextInfo = appendedInterrupted ? statAuditFile(auditFile) : info;
+    auditCache = { sig: nextInfo?.sig || null, records };
+    return records;
+  }
+
+  function listMergedCreations() {
+    const auditRecords = readAuditCreations({ reconcile: true });
+    const auditOrderById = new Map(auditRecords.map(rec => [rec.creationId, rec.auditOrder]));
+    const byPlan = new Map();
+    const recordTimeMs = item => Date.parse(item.finishedAt || item.startedAt || '') || 0;
+    const consider = (item, rank) => {
+      const key = `${canonicalProjectPath(item.project)}\0${item.planId}`;
+      const prev = byPlan.get(key);
+      if (!prev) { byPlan.set(key, { item, rank }); return; }
+      const itemLive = !item.finishedAt;
+      const prevLive = !prev.item.finishedAt;
+      if (itemLive !== prevLive) {
+        if (itemLive) byPlan.set(key, { item, rank });
+        return;
+      }
+      if (item.creationId && prev.item.creationId && item.creationId === prev.item.creationId) {
+        if (rank.inMemory && !prev.rank.inMemory) byPlan.set(key, { item, rank });
+        return;
+      }
+      const diffMs = recordTimeMs(item) - recordTimeMs(prev.item);
+      if (diffMs > 0) { byPlan.set(key, { item, rank }); return; }
+      if (diffMs < 0) return;
+      if (rank.auditOrder !== prev.rank.auditOrder) {
+        if (rank.auditOrder > prev.rank.auditOrder) byPlan.set(key, { item, rank });
+        return;
+      }
+      if (rank.seq > prev.rank.seq) byPlan.set(key, { item, rank });
+    };
+
+    for (const rec of auditRecords) {
+      consider(rec, { inMemory: false, auditOrder: rec.auditOrder, seq: 0 });
+    }
+    const currentNow = now();
+    for (const job of creations.values()) {
+      if (!job) continue;
+      if (job.finishedAt && auditFile && auditOrderById.has(job.creationId) && currentNow - Date.parse(job.finishedAt) >= CREATION_RESULT_TTL_MS) {
+        continue;
+      }
+      if (job.finishedAt && !auditFile && currentNow - Date.parse(job.finishedAt) >= CREATION_RESULT_TTL_MS) {
+        continue;
+      }
+      const matchedOrder = job.creationId && auditOrderById.has(job.creationId)
+        ? auditOrderById.get(job.creationId)
+        : Number.MAX_SAFE_INTEGER;
+      consider(job, { inMemory: true, auditOrder: matchedOrder, seq: job.seq || 0 });
+    }
+
+    const entries = [...byPlan.values()];
+    const cmpDesc = (a, b) => (recordTimeMs(b.item) - recordTimeMs(a.item))
+      || (b.rank.auditOrder - a.rank.auditOrder)
+      || (b.rank.seq - a.rank.seq);
+    const inflight = entries.filter(e => !e.item.finishedAt).sort(cmpDesc);
+    const terminal = entries.filter(e => Boolean(e.item.finishedAt)).sort(cmpDesc).slice(0, CREATION_AUDIT_MAX_RESULTS);
+    return [...inflight, ...terminal].map(e => publicCreation(e.item));
+  }
+
+  // 仅在审计文件已存在时于启动阶段把上次异常退出留下的在途创建标记为「已中断」；
+  // 审计文件不存在时不碰磁盘，保持惰性启动语义。
+  if (auditFile && existsSync(auditFile)) {
+    try { readAuditCreations({ reconcile: true }); }
+    catch (error) { log(`[dag] 启动读取创建审计失败：${redactCreationError(error?.message || error)}`); }
+  }
 
   async function notifyBackgroundCreationFailed(job) {
     if (!job || job.stage !== 'failed' || !job.background202 || job.wakeNotified || job.wakeNotifying) return;
@@ -1125,6 +1384,19 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
   async function createNow({ body, project, loaded, job }) {
     const designNodes = loaded.nodes.filter(item => item.contract?.design != null).length;
     Object.assign(job, { stage: designNodes ? 'design-preflight' : 'mirror', total: designNodes });
+    appendCreationAudit({
+      event: 'started',
+      creationId: job.creationId,
+      project: job.project,
+      planId: job.planId,
+      planDigest: job.planDigest,
+      stage: job.stage,
+      nodeId: job.nodeId,
+      done: job.done,
+      total: job.total,
+      startedAt: job.startedAt,
+      at: job.startedAt,
+    });
     const depsCache = designNodes ? createDepsCache() : null;
     let frozenDesign;
     try {
@@ -1134,6 +1406,21 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       });
     } finally { depsCache?.dispose(); }
     Object.assign(job, { stage: 'mirror', nodeId: null, done: job.total });
+    if (designNodes > 0) {
+      appendCreationAudit({
+        event: 'progress',
+        creationId: job.creationId,
+        project: job.project,
+        planId: job.planId,
+        planDigest: job.planDigest,
+        stage: 'mirror',
+        nodeId: null,
+        done: job.total,
+        total: job.total,
+        startedAt: job.startedAt,
+        at: new Date(now()).toISOString(),
+      });
+    }
     // 计划未声明的高风险动作即便勾选也不写入：planOptionalActions 作为授权白名单交给 store 校验。
     const planOptionalActions = optionalActionOptions(loaded).map(a => a.id);
     // run 创建时冻结用户确认的 remote URL；之后 worker 改 remote.origin.url/insteadOf 不影响 push 目标。
@@ -1311,9 +1598,17 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       checks.push({ id: 'capabilities', label: 'Codex 能力记录', ok: caps.ok, message: caps.ok ? '能力记录有效' : `${caps.error.message}。${caps.error.remediation || ''}` });
       return { project, planId: id || null, source: 'vibe', checks };
     },
-    // 创建中的 DAG（含最近 10 分钟内结束的结果）：给 GET /api/dag-runs、界面与调度会话看「正在预检第几个节点 / 失败原因」。
-    creations: () => [...creations.values()].filter(job => !job.finishedAt || now() - Date.parse(job.finishedAt) < CREATION_RESULT_TTL_MS).map(publicCreation),
-    creationOf: project => { const job = creations.get(project); return job ? publicCreation(job) : null; },
+    // 创建中的 DAG 及最近持久化终态（含超过 TTL 的失败/成功与重启已中断）：给 GET /api/dag-runs、界面与调度会话看进度和失败原因。
+    creations: () => listMergedCreations(),
+    creationOf: project => {
+      const direct = creations.get(project);
+      if (direct) return publicCreation(direct);
+      const target = canonicalProjectPath(project);
+      for (const job of creations.values()) {
+        if (job && canonicalProjectPath(job.project) === target) return publicCreation(job);
+      }
+      return listMergedCreations().find(item => item.project === project || canonicalProjectPath(item.project) === target) || null;
+    },
     markBackgroundCreation(project, wakeContext = null) {
       const canon = value => { try { return realpathSync.native(String(value)); } catch { return path.resolve(String(value)); } };
       const target = canon(project);
@@ -1345,10 +1640,13 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       }
       const prevJob = creations.get(project) || null;
       const job = {
+        creationId: `dagcreate-${now().toString(36)}-${randomBytes(4).toString('hex')}`,
         project, planId: loaded.planId, planDigest: body.planDigest, startedAt: new Date(now()).toISOString(),
         stage: 'starting', nodeId: null, done: 0, total: 0, finishedAt: null, runId: null, error: null,
+        interrupted: false,
         background202: false, wakeNotified: false, wakeContexts: [],
         preferredSessionId: body?.authorizationBasis?.sessionId || null,
+        seq: ++nextCreationSeq,
       };
       creations.set(project, job);
       const restorePrevJob = () => {
@@ -1367,10 +1665,49 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
         }
         try {
           const run = await createNow({ body, project, loaded, job });
-          Object.assign(job, { stage: 'created', runId: run.runId, finishedAt: new Date(now()).toISOString() });
+          const finishedAt = new Date(now()).toISOString();
+          Object.assign(job, { stage: 'created', runId: run.runId, finishedAt });
+          rememberCompletedCreationId(creations, job.creationId);
+          appendCreationAudit({
+            event: 'finished',
+            creationId: job.creationId,
+            project: job.project,
+            planId: job.planId,
+            planDigest: job.planDigest,
+            stage: 'created',
+            nodeId: null,
+            done: job.done,
+            total: job.total,
+            startedAt: job.startedAt,
+            finishedAt,
+            runId: run.runId,
+            error: null,
+            at: finishedAt,
+          });
           return run;
         } catch (error) {
-          Object.assign(job, { stage: 'failed', error: String(error?.message || error).slice(0, 1000), finishedAt: new Date(now()).toISOString() });
+          const failedStage = job.stage;
+          const finishedAt = new Date(now()).toISOString();
+          const safeError = redactCreationError(error?.message || error);
+          Object.assign(job, { stage: 'failed', error: safeError, finishedAt });
+          rememberCompletedCreationId(creations, job.creationId);
+          appendCreationAudit({
+            event: 'finished',
+            creationId: job.creationId,
+            project: job.project,
+            planId: job.planId,
+            planDigest: job.planDigest,
+            stage: 'failed',
+            nodeId: job.nodeId,
+            done: job.done,
+            total: job.total,
+            startedAt: job.startedAt,
+            finishedAt,
+            runId: null,
+            error: safeError,
+            at: finishedAt,
+          });
+          log(`[dag] 创建失败（project=${job.project} planId=${job.planId} stage=${failedStage}）：${safeError}`);
           if (job.background202) void notifyBackgroundCreationFailed(job);
           throw error;
         }
