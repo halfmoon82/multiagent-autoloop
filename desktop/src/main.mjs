@@ -18,13 +18,16 @@ import {
 } from './downloads.mjs';
 import {
   DEFAULT_NOTIFICATION_SOUND,
+  MAX_ACTIVE_NOTIFICATIONS,
   MAX_DELIVERY_LOG_ENTRIES,
+  buildNotificationRouteScript,
   buildStartupPendingSummaryDescriptor,
   buildTestNotificationDescriptor,
   collectPendingTodoCards,
   countPendingDesignConfirms,
   createDeliveryLog,
   describeNotificationPermission,
+  normalizeDesktopNotificationRoute,
   normalizeNotificationPermission,
   probeMacNotificationPermission,
 } from './notifications.mjs';
@@ -220,6 +223,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
     pushDescriptor({
       kind: 'todo',
       key: `todo:${id}:${rev}`,
+      consoleId: consoleInfo?.id || null,
       title: 'Autoloop 有待您决策的事项',
       subtitle: `${consoleName} · ${project} · 待办 #${cleanOneLine(id, 40)}`,
       longBody,
@@ -243,6 +247,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       pushDescriptor({
         kind: 'chain-done',
         key: `chain-done:${runId}:${String(ev.completedAt ?? ev.id ?? '').trim()}`,
+        consoleId: consoleInfo?.id || null,
         title: 'Autoloop 整条链已完成',
         subtitle: `${consoleName} · ${project} · 整链完成`,
         longBody,
@@ -268,6 +273,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       pushDescriptor({
         kind: 'node-done',
         key: `node-done:${runId}:${nodeId}:${advanceId}`,
+        consoleId: consoleInfo?.id || null,
         title: 'Autoloop 节点已完成',
         subtitle: `${consoleName} · ${project} · ${nodeId ? `节点 ${cleanOneLine(nodeId, 48)}` : '节点完成'}`,
         longBody: cleanMultiLine(parts.filter(Boolean).join('\n\n'), 1600),
@@ -278,6 +284,8 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
   }
 
   let pendingPermCount = 0;
+  let pendingPermTarget = null;
+  let pendingDesignSessionId = null;
 
   // 4. 会话新回复（session-reply） & 5. 待我允许（permission-request）
   for (const session of sessionList) {
@@ -285,6 +293,10 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
     const sessionId = String(session.id ?? '').trim();
     if (!sessionId) continue;
     const sessionType = SESSION_TYPE_LABELS[session.kind] ? session.kind : 'scheduling';
+    if (!pendingDesignSessionId && session.kind === 'design' && session.designConfirm && typeof session.designConfirm === 'object') {
+      const ds = String(session.designConfirm.status ?? '').trim().toLowerCase();
+      if (ds !== 'confirmed' && ds !== 'approved' && ds !== 'dismissed') pendingDesignSessionId = sessionId;
+    }
     const typeLabel = SESSION_TYPE_LABELS[sessionType];
     const title = cleanOneLine(session.title ?? session.prompt ?? '会话', 120) || '会话';
     const project = projectLabel(session.project ?? session.cwd);
@@ -301,6 +313,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       pushDescriptor({
         kind: 'session-reply',
         key: `session-reply:${sessionId}:${agentCount}@${replyAt}`,
+        consoleId: consoleInfo?.id || null,
         title: `Autoloop ${typeLabel}有新回复`,
         subtitle: `${consoleName} · ${project} · ${typeLabel}`,
         longBody: fullText ? cleanMultiLine(`${title}\n\n${fullText}`, 1600) : `${title}（${typeLabel}有新回复 · 项目 ${project}）`,
@@ -315,6 +328,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       pendingPermCount += 1;
       const first = pending[0];
       const permissionId = String(first.id).trim();
+      if (!pendingPermTarget) pendingPermTarget = { sessionId, sessionType, permissionId };
       const toolKind = cleanOneLine(first.toolKind ?? '操作', 60) || '操作';
       const summary = cleanOneLine(first.title ?? `${toolKind} 待允许`, 160) || `${toolKind} 待允许`;
       const reason = cleanMultiLine(first.reason ?? '', 1000);
@@ -323,6 +337,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       pushDescriptor({
         kind: 'permission-request',
         key: `permission-request:${sessionId}:${permissionId}`,
+        consoleId: consoleInfo?.id || null,
         title: `Autoloop ${typeLabel}有待您允许的操作`,
         subtitle: `${consoleName} · ${project} · ${typeLabel}`,
         longBody: cleanMultiLine(`会话「${title}」有待允许操作\n\n${opLine}\n${reasonLine}`, 1600),
@@ -338,6 +353,8 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
     pendingCards: openCards,
     pendingDesignConfirms,
     pendingPermCount,
+    pendingDesignSessionId,
+    pendingPermTarget,
   };
 }
 
@@ -354,6 +371,7 @@ export function createTabManager({
   isOverlayOpen = null,
   onWillDownload = null,
   getNotificationPermission = null,
+  onRouteNotice = null,
   canAccess = () => true,
 } = {}) {
   const resolveWindow = () => (typeof getMainWindow === 'function' ? getMainWindow() : mainWindow);
@@ -362,6 +380,24 @@ export function createTabManager({
   const wiredPartitions = new Set();
   let activeConsoleId = null;
   let manageVisible = false;
+  let lastRouteNotice = null;
+
+  function emitRouteNotice(code, message, consoleId = null) {
+    lastRouteNotice = {
+      at: new Date().toISOString(),
+      code,
+      message,
+      consoleId: consoleId || null,
+    };
+    onRouteNotice?.({ ...lastRouteNotice });
+    onChange();
+  }
+
+  function clearRouteNotice() {
+    if (!lastRouteNotice) return;
+    lastRouteNotice = null;
+    onRouteNotice?.(null);
+  }
 
   function ensureHealth(consoleId) {
     if (!consoleHealth.has(consoleId)) {
@@ -707,13 +743,10 @@ export function createTabManager({
   }
 
   async function executeRouteInView(view, payload) {
-    const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
-    const script = [
-      `window.__nomotoPendingNotificationRoute = ${serialized};`,
-      `window.dispatchEvent(new CustomEvent('nomoto:notification-click', { detail: ${serialized} }));`,
-    ].join(' ');
+    if (!view?.webContents || view.webContents.isDestroyed?.()) return false;
+    const script = buildNotificationRouteScript(payload);
     try {
-      await view.webContents?.executeJavaScript?.(script);
+      await view.webContents.executeJavaScript?.(script, true);
       return true;
     } catch {
       return false;
@@ -721,25 +754,61 @@ export function createTabManager({
   }
 
   async function dispatchNotificationRoute(consoleId, payload = {}) {
-    if (!canAccess() || !bindingStore.isBound(consoleId)) return false;
-    const wasOpen = tabs.has(consoleId);
-    const tab = wasOpen ? openTab(consoleId) : openTab(consoleId, { pendingRoute: payload });
+    const targetConsoleId = String(consoleId ?? '').trim();
+    const payloadConsoleId = String(payload?.consoleId ?? '').trim();
+    if (payloadConsoleId && payloadConsoleId !== targetConsoleId) {
+      emitRouteNotice('CONSOLE_MISMATCH', '来源控制台标识不匹配，已取消跳转。', targetConsoleId || payloadConsoleId);
+      return false;
+    }
+    if (!canAccess()) {
+      emitRouteNotice('APP_LOCKED', '请先解锁 NoMoTo 后查看通知对应页面。', targetConsoleId || null);
+      return false;
+    }
+    if (!targetConsoleId || !bindingStore.isBound(targetConsoleId)) {
+      emitRouteNotice('CONSOLE_UNBOUND', '该通知来源的控制台未绑定或授权已失效，无法打开对应页面。', targetConsoleId || null);
+      return false;
+    }
+    const consoleInfo = bindingStore.getConsole(targetConsoleId);
+    const normalized = normalizeDesktopNotificationRoute(payload, { consoleOrigin: consoleInfo?.origin || '' });
+    if (!normalized.ok) {
+      emitRouteNotice(normalized.code, normalized.message, targetConsoleId);
+      return false;
+    }
+    clearRouteNotice();
+    const routePayload = {
+      consoleId: targetConsoleId,
+      consoleOrigin: consoleInfo?.origin || '',
+      route: normalized.route,
+      targetUrl: normalized.targetUrl,
+      ...(payload?.notificationKey ? { notificationKey: String(payload.notificationKey) } : {}),
+    };
+    const wasOpen = tabs.has(targetConsoleId);
+    const tab = wasOpen ? openTab(targetConsoleId) : openTab(targetConsoleId, { pendingRoute: routePayload });
+    tab.view.webContents?.focus?.();
     if (!wasOpen) {
       // 冷开已关闭标签：具生命周期能力的真实视图必须等 did-finish-load 后再派发，防止在导航完成前丢失事件。
       if (!tab.pendingRoute) return true;
       if (supportsLoadLifecycle(tab.view)) return true;
       tab.pendingRoute = null;
-      return executeRouteInView(tab.view, payload);
+      return executeRouteInView(tab.view, routePayload);
     }
-    if (tab.loading || tab.view.webContents?.isLoading?.()) {
-      tab.pendingRoute = payload;
+    if (tab.loading || tab.view.webContents?.isLoading?.() || tab.view.webContents?.isLoadingMainFrame?.()) {
+      tab.pendingRoute = routePayload;
       return true;
     }
     if (tab.loadFailed || needsReloadAfterReconnect(tab)) {
-      tab.pendingRoute = payload;
-      return loadTabUrl(tab);
+      tab.pendingRoute = routePayload;
+      const loaded = await loadTabUrl(tab);
+      if (!loaded) {
+        emitRouteNotice('CONSOLE_OFFLINE', '来源控制台暂时无法连接，请检查网络后重试。', targetConsoleId);
+      }
+      return loaded;
     }
-    return executeRouteInView(tab.view, payload);
+    if (supportsLoadLifecycle(tab.view) && !tab.hasLoaded) {
+      tab.pendingRoute = routePayload;
+      return true;
+    }
+    return executeRouteInView(tab.view, routePayload);
   }
 
   function broadcastNotificationPermission(permission) {
@@ -793,6 +862,7 @@ export function createTabManager({
     getTab: id => tabs.get(id) || null,
     getActiveConsoleId: () => activeConsoleId,
     getConsoleHealth: id => ({ ...(consoleHealth.get(id) || { status: 'online', lastError: null, unreadCount: 0 }) }),
+    getLastRouteNotice: () => (lastRouteNotice ? { ...lastRouteNotice } : null),
   };
 }
 
@@ -811,14 +881,63 @@ export function createDesktopNotificationCenter({
   maxDeliveryLog = MAX_DELIVERY_LOG_ENTRIES,
   onStateChange = () => {},
   onUnbind = null,
+  onRevealWindow = null,
+  onRouteNotice = null,
 } = {}) {
   const resolveWindow = () => (typeof getMainWindow === 'function' ? getMainWindow() : mainWindow);
   const perConsole = new Map(); // consoleId -> { seeded, notified: Set }
   const inFlight = new Set(); // consoleId 并发防重入
+  // 强持有活跃 Notification 实例，防止 macOS 下 V8 GC 回收导致点击通知中心历史条目时 click 回调丢失。
+  const activeNotifications = new Map(); // logEntry.id -> { notif, consoleId, key }
   const deliveryLog = createDeliveryLog({
     filePath: logDir ? path.join(logDir, 'notification-delivery-log.json') : null,
     maxEntries: maxDeliveryLog,
   });
+
+  function retainNotification(entryId, record) {
+    activeNotifications.set(entryId, record);
+    while (activeNotifications.size > MAX_ACTIVE_NOTIFICATIONS) {
+      const oldest = activeNotifications.keys().next().value;
+      if (oldest === undefined) break;
+      activeNotifications.delete(oldest);
+    }
+  }
+
+  function releaseNotificationsForConsole(consoleId) {
+    for (const [entryId, record] of activeNotifications.entries()) {
+      if (record.consoleId === consoleId) activeNotifications.delete(entryId);
+    }
+  }
+
+  function revealWindowForClick({ closeOverlays = false } = {}) {
+    if (typeof onRevealWindow === 'function') {
+      onRevealWindow({ closeOverlays });
+      return;
+    }
+    electron.app?.show?.();
+    const win = resolveWindow();
+    if (win && !win.isDestroyed?.()) {
+      if (win.isMinimized?.()) win.restore?.();
+      win.show?.();
+      win.moveTop?.();
+      win.focus?.();
+    }
+    electron.app?.focus?.({ steal: true });
+    tabManager?.syncVisibilityAndBounds?.();
+  }
+
+  function reportBlockedClick(code, message, consoleId = null) {
+    const notice = { at: new Date().toISOString(), code, message, consoleId: consoleId || null };
+    if (typeof onRouteNotice === 'function') {
+      onRouteNotice(notice);
+      return;
+    }
+    const win = resolveWindow();
+    Promise.resolve(electron.dialog?.showMessageBox?.(
+      win && !win.isDestroyed?.() ? win : undefined,
+      { type: 'info', title: 'NoMoTo', message, buttons: ['知道了'] },
+    )).catch(() => {});
+  }
   let isQuitting = false;
   let timer = null;
   let permissionState = electron.Notification?.isSupported?.() === false ? 'denied' : 'unknown';
@@ -974,7 +1093,9 @@ export function createDesktopNotificationCenter({
       sound,
       status: 'triggered',
     });
+    retainNotification(logEntry.id, { notif, consoleId: consoleInfo?.id || null, key: descriptor.key });
     notif.on?.('failed', (_ev, errMsg) => {
+      activeNotifications.delete(logEntry.id);
       const tracker = consoleInfo && perConsole.get(consoleInfo.id);
       if (tracker && descriptor.kind === 'todo-summary') tracker.pendingStartup = true;
       else tracker?.notified.delete(descriptor.key);
@@ -997,30 +1118,57 @@ export function createDesktopNotificationCenter({
     if (typeof onClick === 'function') {
       notif.on?.('click', () => {
         if (isQuitting) return;
-        const win = resolveWindow();
-        if (win && !win.isDestroyed?.()) {
-          if (win.isMinimized?.()) win.restore?.();
-          win.show?.();
-          win.focus?.();
-        }
-        electron.app?.focus?.({ steal: true });
+        revealWindowForClick({ closeOverlays: false });
         onClick();
       });
     } else if (consoleInfo && descriptor.route) {
+      const targetConsoleId = String(consoleInfo.id || '').trim();
+      const targetOrigin = String(consoleInfo.origin || '').trim();
+      let clickDispatched = false;
+      let clickInFlight = false;
       notif.on?.('click', () => {
-        if (isQuitting || !bindingStore.isBound(consoleInfo.id)) return;
-        const win = resolveWindow();
-        if (win && !win.isDestroyed?.()) {
-          if (win.isMinimized?.()) win.restore?.();
-          win.show?.();
-          win.focus?.();
+        if (isQuitting) return;
+        if (!targetConsoleId || !bindingStore.isBound(targetConsoleId)) {
+          revealWindowForClick({ closeOverlays: false });
+          deliveryLog.update(logEntry.id, { status: 'click-blocked', reason: 'CONSOLE_UNBOUND' });
+          reportBlockedClick('CONSOLE_UNBOUND', '该通知来源的控制台未绑定或授权已失效，无法打开对应页面。', targetConsoleId || null);
+          return;
         }
-        electron.app?.focus?.({ steal: true });
-        void tabManager.dispatchNotificationRoute(consoleInfo.id, {
-          consoleId: consoleInfo.id,
-          consoleOrigin: consoleInfo.origin,
-          route: descriptor.route,
-          targetUrl: descriptor.targetUrl,
+        revealWindowForClick({ closeOverlays: true });
+        if (clickDispatched || clickInFlight) {
+          if (tabManager.getTab?.(targetConsoleId)) {
+            try { tabManager.switchTab?.(targetConsoleId); } catch { /* ignore */ }
+          }
+          return;
+        }
+        const normalized = normalizeDesktopNotificationRoute(
+          { route: descriptor.route, targetUrl: descriptor.targetUrl, consoleOrigin: targetOrigin },
+          { consoleOrigin: targetOrigin },
+        );
+        if (!normalized.ok) {
+          deliveryLog.update(logEntry.id, { status: 'click-blocked', reason: normalized.code });
+          reportBlockedClick(normalized.code, normalized.message, targetConsoleId);
+          return;
+        }
+        clickInFlight = true;
+        const dispatchPromise = Promise.resolve(tabManager.dispatchNotificationRoute(targetConsoleId, {
+          consoleId: targetConsoleId,
+          consoleOrigin: targetOrigin,
+          notificationKey: descriptor.key,
+          route: normalized.route,
+          targetUrl: normalized.targetUrl,
+        }));
+        dispatchPromise.then(ok => {
+          clickInFlight = false;
+          if (ok) {
+            clickDispatched = true;
+            deliveryLog.update(logEntry.id, { status: 'clicked' });
+          } else {
+            deliveryLog.update(logEntry.id, { status: 'click-blocked' });
+          }
+        }, () => {
+          clickInFlight = false;
+          deliveryLog.update(logEntry.id, { status: 'click-failed' });
         });
       });
     }
@@ -1049,6 +1197,7 @@ export function createDesktopNotificationCenter({
 
   async function unbindAndCleanup(consoleId) {
     perConsole.delete(consoleId);
+    releaseNotificationsForConsole(consoleId);
     const existing = bindingStore.getConsole(consoleId);
     const partition = existing?.partition || null;
     const result = await bindingStore.unbindConsole(consoleId);
@@ -1091,7 +1240,7 @@ export function createDesktopNotificationCenter({
 
       tabManager.markOnline(consoleId);
       consoleInfo = bindingStore.getConsole(consoleId);
-      const { descriptors, unreadCount, pendingCards, pendingDesignConfirms, pendingPermCount } = buildDesktopNotificationsFromPoll({
+      const { descriptors, unreadCount, pendingCards, pendingDesignConfirms, pendingPermCount, pendingDesignSessionId, pendingPermTarget } = buildDesktopNotificationsFromPoll({
         consoleInfo,
         state: stateRes.ok ? stateRes.data : {},
         sessions: sessionsRes.ok ? sessionsRes.data : [],
@@ -1121,6 +1270,8 @@ export function createDesktopNotificationCenter({
           pendingCards,
           pendingDesignConfirms,
           pendingPermCount,
+          pendingDesignSessionId,
+          pendingPermTarget,
         });
         if (startupSummary && !showNativeNotification(consoleInfo, startupSummary)) return;
         tracker.seeded = true;
@@ -1130,7 +1281,14 @@ export function createDesktopNotificationCenter({
       }
 
       if (tracker.pendingStartup && pollComplete) {
-        const summary = buildStartupPendingSummaryDescriptor({ consoleInfo, pendingCards, pendingDesignConfirms, pendingPermCount });
+        const summary = buildStartupPendingSummaryDescriptor({
+          consoleInfo,
+          pendingCards,
+          pendingDesignConfirms,
+          pendingPermCount,
+          pendingDesignSessionId,
+          pendingPermTarget,
+        });
         tracker.pendingStartup = false;
         if (summary && !showNativeNotification(consoleInfo, summary)) tracker.pendingStartup = true;
       }
@@ -1167,6 +1325,7 @@ export function createDesktopNotificationCenter({
       timer = null;
     }
     perConsole.clear();
+    activeNotifications.clear();
   }
 
   return {
@@ -1178,6 +1337,7 @@ export function createDesktopNotificationCenter({
     sendTestNotification,
     notifyDownloadCompleted,
     getDeliveryLog: limit => deliveryLog.list(limit),
+    getActiveNotificationCount: () => activeNotifications.size,
     getNotificationPermission: () => permissionState,
     getNotificationPermissionDetail: () => ({ ...permissionDetail }),
     refreshNotificationPermission,
@@ -1715,6 +1875,7 @@ export function createDesktopApp({
   let pendingPermissionRecheck = false;
   let mainWindow = null;
   let tray = null;
+  let notificationRouteNotice = null;
   let desktopUpdate = {
     status: 'idle',
     kind: 'desktop',
@@ -1742,6 +1903,17 @@ export function createDesktopApp({
     updateTrayMenu(snapshot);
   };
 
+  const handleNotificationRouteNotice = notice => {
+    notificationRouteNotice = notice ? { ...notice } : null;
+    pushStateToRenderer();
+    if (notice?.message) {
+      Promise.resolve(electron.dialog?.showMessageBox?.(
+        mainWindow && !mainWindow.isDestroyed?.() ? mainWindow : undefined,
+        { type: 'info', title: 'NoMoTo', message: notice.message, buttons: ['知道了'] },
+      )).catch(() => {});
+    }
+  };
+
   let notifier;
   let downloadManager;
   const tabManager = createTabManager({
@@ -1751,6 +1923,7 @@ export function createDesktopApp({
     preloadPath,
     canAccess: () => unlocked && !quitting,
     onChange: pushStateToRenderer,
+    onRouteNotice: handleNotificationRouteNotice,
     onRevoked: async consoleId => {
       downloadManager?.cancelDownloadsForConsole?.(consoleId);
       if (notifier) await notifier.unbindAndCleanup(consoleId);
@@ -1818,6 +1991,10 @@ export function createDesktopApp({
     onUnbind: consoleId => {
       downloadManager?.cancelDownloadsForConsole?.(consoleId);
     },
+    onRevealWindow: ({ closeOverlays = false } = {}) => {
+      revealWindow({ closeOverlays });
+    },
+    onRouteNotice: handleNotificationRouteNotice,
     onStateChange: () => {
       tabManager.syncVisibilityAndBounds();
       pushStateToRenderer();
@@ -1852,6 +2029,7 @@ export function createDesktopApp({
       consoles,
       totalUnread,
       notificationPermission: notifier.getNotificationPermission(),
+      notificationRouteNotice: notificationRouteNotice ? { ...notificationRouteNotice } : null,
       windowState: getWindowLifecycleState(),
       settings: bindingStore.getSettings(),
       desktopUpdate: { ...desktopUpdate },
@@ -1865,12 +2043,20 @@ export function createDesktopApp({
     };
   }
 
-  function revealWindow() {
-    if (!mainWindow || mainWindow.isDestroyed?.()) return;
-    if (mainWindow.isMinimized?.()) mainWindow.restore?.();
-    mainWindow.show?.();
-    mainWindow.focus?.();
+  function revealWindow({ closeOverlays = false } = {}) {
+    electron.app?.show?.();
+    if (closeOverlays && downloadManager?.isPanelOpen?.()) {
+      downloadManager.setPanelOpen(false);
+    }
+    if (mainWindow && !mainWindow.isDestroyed?.()) {
+      if (mainWindow.isMinimized?.()) mainWindow.restore?.();
+      mainWindow.show?.();
+      mainWindow.moveTop?.();
+      mainWindow.focus?.();
+    }
+    electron.app?.focus?.({ steal: true });
     tabManager.syncVisibilityAndBounds();
+    pushStateToRenderer();
   }
 
   function updateTrayMenu(snapshot = getStateSnapshot()) {

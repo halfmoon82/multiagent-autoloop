@@ -1739,3 +1739,219 @@ test('P1-2 回归：会话通知携带真实 sessionType（normal/design），�
   assert.match(script, /"sessionId":"sess-cold-design"/);
   assert.match(script, /"sessionType":"design"/);
 });
+
+test('#1068 真机断点回归：关窗常驻+遮罩唤醒、冷开单次派发、多控制台 consoleId 校验、未绑定/无效目标提示与重复点击去重', async t => {
+  const dir = makeTempDir('nomoto-notify-click-1068-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const serverA = await startFakeConsoleServer({ name: '公司控制台' });
+  const serverB = await startFakeConsoleServer({ name: '家里控制台' });
+  t.after(async () => { await serverA.close(); await serverB.close(); });
+
+  const store = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await store.load();
+  const { console: conA } = await store.bindConsole({ bindCode: serverA.createBinding().qrPayload, deviceName: 'Mac', consoleName: '公司控制台' });
+  const { console: conB } = await store.bindConsole({ bindCode: serverB.createBinding().qrPayload, deviceName: 'Mac', consoleName: '家里控制台' });
+
+  const fake = createFakeElectron();
+  let appShowCalls = 0;
+  let appFocusStealCalls = 0;
+  let winMoveTopCalls = 0;
+  const dialogMessages = [];
+  const BaseView = fake.electron.WebContentsView;
+  const BaseWin = fake.electron.BrowserWindow;
+  fake.electron.app.show = () => { appShowCalls += 1; };
+  fake.electron.app.focus = opts => { if (opts?.steal) appFocusStealCalls += 1; };
+  fake.electron.dialog = {
+    showMessageBox: async (_win, opts) => {
+      dialogMessages.push(opts);
+      return { response: 0 };
+    },
+  };
+  fake.electron.BrowserWindow = class extends BaseWin {
+    constructor(opts) {
+      super(opts);
+      this.minimized = false;
+    }
+    isMinimized() { return this.minimized; }
+    minimize() { this.minimized = true; this.focused = false; }
+    restore() { this.minimized = false; this.visible = true; }
+    moveTop() { winMoveTopCalls += 1; }
+  };
+  fake.electron.WebContentsView = class extends BaseView {
+    constructor(opts) {
+      super(opts);
+      this.currentUrl = 'about:blank';
+      this.loadingFlag = false;
+      this.focusedCount = 0;
+      this.pendingFinish = null;
+      this.webContents.getURL = () => this.currentUrl;
+      this.webContents.isLoading = () => this.loadingFlag;
+      this.webContents.isLoadingMainFrame = () => this.loadingFlag;
+      this.webContents.focus = () => { this.focusedCount += 1; };
+      this.webContents.loadURL = url => {
+        this.loadedUrls.push(url);
+        this.loadingFlag = true;
+        this.currentUrl = url;
+        return new Promise(resolve => {
+          this.pendingFinish = () => {
+            this.loadingFlag = false;
+            this.webContents.emit('did-finish-load');
+            resolve();
+          };
+        });
+      };
+    }
+  };
+
+  const desktopApp = createDesktopApp({
+    authenticate: async () => true,
+    bindingStore: store,
+    electron: fake.electron,
+    pollIntervalMs: 0,
+    checkNotificationPermission: () => 'granted',
+    dataDir: dir,
+  });
+  await desktopApp.start();
+  await desktopApp.unlock();
+  // 首开 conA 完成加载
+  const tabA = desktopApp.tabManager.getTab(conA.id);
+  tabA.view.pendingFinish();
+  await desktopApp.notifier.pollAll(); // 首轮种子
+
+  // 场景 1：关窗常驻菜单栏 + 打开了下载浮层 + 收到家里控制台（未开标签）的新会话通知
+  desktopApp.downloadManager.setPanelOpen(true);
+  assert.equal(desktopApp.downloadManager.isPanelOpen(), true);
+  assert.equal(tabA.view.visible, false, '下载浮层打开时标签视图被遮挡');
+  desktopApp.mainWindow.close();
+  assert.equal(desktopApp.mainWindow.isVisible(), false);
+  assert.equal(desktopApp.getWindowLifecycleState(), 'window-closed');
+
+  serverB.setSessions({
+    sessions: [{
+      id: 'sess-b-1068',
+      kind: 'normal',
+      title: '家里台排查会话',
+      cwd: '/repo/home',
+      messages: [{ role: 'agent', at: '2026-12-15T02:00:00Z', text: '已定位问题，请点击通知查看。' }],
+    }],
+  });
+  await desktopApp.notifier.pollConsole(conB.id);
+  assert.equal(fake.notifications.length, 1);
+  const notifB = fake.notifications[0];
+
+  // 点击通知：应 unhide + 显示聚焦窗口 + 关闭下载浮层 + 切到 conB 并挂起 pendingRoute 等 did-finish-load
+  notifB.click();
+  assert.ok(appShowCalls >= 1, '关窗常驻点击通知必须调用 app.show 唤醒隐藏应用');
+  assert.ok(appFocusStealCalls >= 1, '点击通知必须调用 app.focus({ steal: true }) 抢回前台焦点');
+  assert.equal(desktopApp.mainWindow.isVisible(), true, '点击通知必须显示主窗口');
+  assert.equal(desktopApp.mainWindow.isFocused(), true, '点击通知必须聚焦主窗口');
+  assert.ok(winMoveTopCalls >= 1, '点击通知应置顶主窗口');
+  assert.equal(desktopApp.downloadManager.isPanelOpen(), false, '点击业务通知必须关闭遮挡标签的下载浮层');
+  assert.equal(desktopApp.tabManager.getActiveConsoleId(), conB.id, '多控制台必须按 consoleId 切到家里控制台');
+  const tabB = desktopApp.tabManager.getTab(conB.id);
+  assert.ok(tabB);
+  assert.equal(tabB.view.visible, true, '切到目标标签后 WebContentsView 必须可见');
+  assert.equal(tabB.view.executedScripts.length, 0, '目标标签未加载完成前不得提前派发路由');
+
+  // 场景 2：同一通知在冷开加载中重复点击，不得重复 loadURL；加载完成后只派发一次
+  notifB.click();
+  assert.equal(tabB.view.loadedUrls.length, 1, '同一通知重复点击不得重复加载标签');
+  tabB.view.pendingFinish();
+  assert.equal(tabB.view.executedScripts.length, 1, 'did-finish-load 后应派发且仅派发一次');
+  assert.match(tabB.view.executedScripts[0], /"sessionId":"sess-b-1068"/);
+  assert.equal(tabA.view.executedScripts.length, 0, '不得误路由到公司控制台标签');
+
+  // did-finish-load 再次触发（如子资源/重复事件）也不得重复派发
+  tabB.view.webContents.emit('did-finish-load');
+  assert.equal(tabB.view.executedScripts.length, 1);
+
+  // 场景 3：同一通知在已打开标签上再次重复点击，仍唤醒聚焦窗口但不重复派发路由
+  desktopApp.mainWindow.minimize();
+  assert.equal(desktopApp.mainWindow.isMinimized(), true);
+  notifB.click();
+  assert.equal(desktopApp.mainWindow.isMinimized(), false, '重复点击仍应恢复最小化窗口');
+  assert.equal(desktopApp.mainWindow.isFocused(), true);
+  assert.equal(tabB.view.executedScripts.length, 1, '同一通知重复点击不得重复派发打开路由');
+
+  // 场景 4：多控制台切回公司台（窗口在后台且目标标签已打开），不重载标签并正确派发 DAG 节点路由
+  desktopApp.mainWindow.blur();
+  assert.equal(desktopApp.getWindowLifecycleState(), 'background');
+  serverA.setState({
+    cards: [],
+    nodeEvents: [{
+      type: 'dag.node.advance',
+      outcome: 'done',
+      runId: 'dagrun-a-1',
+      nodeId: 'mac-notify-click-route',
+      advanceId: 'adv-a-1',
+      project: '/repo/company',
+      summary: '节点已完成',
+    }],
+  });
+  await desktopApp.notifier.pollConsole(conA.id);
+  const notifA = fake.notifications[1];
+  notifA.click();
+  assert.equal(desktopApp.mainWindow.isFocused(), true);
+  assert.equal(desktopApp.tabManager.getActiveConsoleId(), conA.id);
+  assert.equal(tabA.view.loadedUrls.length, 1, '已打开健康标签切换不得重载');
+  assert.equal(tabA.view.executedScripts.length, 1);
+  assert.match(tabA.view.executedScripts[0], /"runId":"dagrun-a-1"/);
+  assert.match(tabA.view.executedScripts[0], /"nodeId":"mac-notify-click-route"/);
+
+  // 场景 5：多控制台 consoleId 对不上时拒绝跨台派发并给出清晰提示
+  const mismatchOk = await desktopApp.tabManager.dispatchNotificationRoute(conA.id, {
+    consoleId: conB.id,
+    route: { page: 'todos', cardId: 99 },
+  });
+  assert.equal(mismatchOk, false, 'consoleId 不匹配必须拒绝派发');
+  assert.equal(tabA.view.executedScripts.length, 1);
+  assert.equal(tabB.view.executedScripts.length, 1);
+  assert.equal(desktopApp.getStateSnapshot().notificationRouteNotice?.code, 'CONSOLE_MISMATCH');
+
+  // 场景 6：目标失效/非法路由给出清晰提示且不注入错误脚本、不跳错页
+  const invalidOk = await desktopApp.tabManager.dispatchNotificationRoute(conA.id, {
+    consoleId: conA.id,
+    route: { page: 'non-existent-page' },
+  });
+  assert.equal(invalidOk, false, '非法路由目标必须拒绝');
+  assert.equal(tabA.view.executedScripts.length, 1, '非法路由不得向页面注入脚本');
+  assert.equal(desktopApp.getStateSnapshot().notificationRouteNotice?.code, 'INVALID_ROUTE');
+  assert.ok(dialogMessages.some(m => /失效|不支持/.test(m.message || '')), '目标失效时应给出清晰用户提示');
+
+  // 场景 7：来源控制台解绑后点击旧通知，给出清晰提示、不打开已解绑标签、不跳错页
+  serverB.setState({
+    cards: [{ id: 777, state: 'open', title: '解绑前待办', project: 'home', createdAt: '2026-12-15T02:05:00Z' }],
+    nodeEvents: [],
+  });
+  await desktopApp.notifier.pollConsole(conB.id);
+  const staleNotifB = fake.notifications[2];
+  await desktopApp.notifier.unbindAndCleanup(conB.id);
+  assert.equal(store.isBound(conB.id), false);
+
+  staleNotifB.click();
+  assert.equal(desktopApp.tabManager.getTab(conB.id), null, '已解绑控制台旧通知绝不可重新打开标签');
+  assert.equal(desktopApp.tabManager.getActiveConsoleId(), conA.id, '应停留在有效已绑定标签，不跳错页');
+  assert.equal(desktopApp.getStateSnapshot().notificationRouteNotice?.code, 'CONSOLE_UNBOUND');
+  assert.ok(dialogMessages.some(m => /未绑定|已失效/.test(m.message || '')), '来源未绑定时应给出清晰用户提示');
+
+  // 场景 8：锁定态下派发通知路由不得绕过解锁，并给出解锁提示
+  const lockedFake = createFakeElectron();
+  const lockedDialogs = [];
+  lockedFake.electron.dialog = { showMessageBox: async (_w, opts) => { lockedDialogs.push(opts); return { response: 0 }; } };
+  const lockedApp = createDesktopApp({
+    authenticate: async () => false,
+    bindingStore: store,
+    electron: lockedFake.electron,
+    pollIntervalMs: 0,
+    dataDir: dir,
+  });
+  await lockedApp.start();
+  const lockedOk = await lockedApp.tabManager.dispatchNotificationRoute(conA.id, {
+    consoleId: conA.id,
+    route: { page: 'todos', cardId: 1 },
+  });
+  assert.equal(lockedOk, false, '未解锁时不得绕过解锁打开控制台标签');
+  assert.equal(lockedApp.tabManager.getTab(conA.id), null);
+  assert.equal(lockedApp.getStateSnapshot().notificationRouteNotice?.code, 'APP_LOCKED');
+  assert.ok(lockedDialogs.some(m => /解锁/.test(m.message || '')));
+});

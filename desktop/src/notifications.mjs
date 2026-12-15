@@ -7,7 +7,10 @@ import path from 'node:path';
 
 export const DEFAULT_NOTIFICATION_SOUND = 'Glass';
 export const MAX_DELIVERY_LOG_ENTRIES = 200;
+export const MAX_ACTIVE_NOTIFICATIONS = MAX_DELIVERY_LOG_ENTRIES;
 export const PERMISSION_STATES = Object.freeze(['granted', 'denied', 'unknown']);
+const VALID_SESSION_TYPES = new Set(['normal', 'scheduling', 'design']);
+const INVALID_ROUTE_MESSAGE = '该通知对应的目标已失效或不受支持，未能打开对应页面。';
 
 const META_SECRET_PATTERNS = Object.freeze([
   [/\b(token|password|passwd|secret|api[_-]?key|apikey|private[_-]?key|credentials?|authorization)\s*[:=]\s*\S+/gi, '$1=[已隐藏]'],
@@ -331,6 +334,8 @@ export function buildStartupPendingSummaryDescriptor({
   pendingCards = [],
   pendingDesignConfirms = 0,
   pendingPermCount = 0,
+  pendingDesignSessionId = null,
+  pendingPermTarget = null,
 } = {}) {
   const total = pendingCards.length + pendingDesignConfirms + pendingPermCount;
   if (total <= 0) return null;
@@ -343,16 +348,134 @@ export function buildStartupPendingSummaryDescriptor({
   if (previews.length) parts.push(previews.join('\n'));
   if (pendingDesignConfirms > 0) parts.push(`含 ${pendingDesignConfirms} 项设计稿待确认`);
   if (pendingPermCount > 0) parts.push(`含 ${pendingPermCount} 项会话操作待允许`);
+
+  let route = { page: 'todos', view: 'cards', cardId: pendingCards[0]?.id ?? null };
+  let targetUrl = `${origin}/#cards`;
+  if (pendingCards.length === 0 && pendingDesignConfirms > 0) {
+    route = { page: 'todos', view: 'cards', cardId: pendingDesignSessionId ? `design-${pendingDesignSessionId}` : null };
+  } else if (pendingCards.length === 0 && pendingPermCount > 0) {
+    const sid = String(pendingPermTarget?.sessionId ?? '').trim();
+    const stype = String(pendingPermTarget?.sessionType ?? '').trim();
+    const pid = String(pendingPermTarget?.permissionId ?? '').trim();
+    route = {
+      page: 'session',
+      view: 'sessions',
+      ...(sid ? { sessionId: sid } : {}),
+      ...(sid && VALID_SESSION_TYPES.has(stype) ? { sessionType: stype } : {}),
+      ...(sid && pid ? { permissionId: pid } : {}),
+    };
+    targetUrl = `${origin}/#sessions`;
+  }
+
   return {
     kind: 'todo-summary',
     key: `todo-summary:startup:${total}`,
+    consoleId: consoleInfo?.id || null,
     title: 'NoMoTo 待您处理事项汇总',
     subtitle: `${consoleName} · ${total} 条待处理`,
     longBody: parts.join('\n\n'),
     sound: DEFAULT_NOTIFICATION_SOUND,
-    route: { page: 'todos', view: 'cards', cardId: pendingCards[0]?.id ?? null },
-    targetUrl: `${origin}/#cards`,
+    route,
+    targetUrl,
   };
+}
+
+function cleanRouteId(value) {
+  if (value === undefined || value === null) return '';
+  const text = String(value).replace(/[\x00-\x1f\x7f]+/g, '').trim();
+  if (!text) return '';
+  return Array.from(text).slice(0, 120).join('');
+}
+
+function sanitizeRouteTargetUrl(rawTarget, view, consoleOrigin = '') {
+  let safeOrigin = '';
+  if (consoleOrigin) {
+    try {
+      const parsed = new URL(String(consoleOrigin).trim());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') safeOrigin = parsed.origin;
+    } catch { /* ignore */ }
+  }
+  const fallback = safeOrigin ? `${safeOrigin}/#${view}` : `#${view}`;
+  const raw = String(rawTarget || '').trim();
+  if (!raw) return fallback;
+  if (/^#[a-z0-9_-]{1,32}$/i.test(raw)) return safeOrigin ? `${safeOrigin}/${raw}` : raw;
+  try {
+    const parsed = new URL(raw);
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && safeOrigin && parsed.origin === safeOrigin) {
+      const hash = /^#[a-z0-9_-]{1,32}$/i.test(parsed.hash) ? parsed.hash : `#${view}`;
+      return `${safeOrigin}/${hash}`;
+    }
+  } catch { /* ignore */ }
+  return fallback;
+}
+
+// 校验并归一化桌面端通知点击路由（对齐手机端 todos / session / node-delivery / dag 口径，拒绝未知或残缺目标）。
+export function normalizeDesktopNotificationRoute(payload, { consoleOrigin = '' } = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { ok: false, code: 'INVALID_ROUTE', message: INVALID_ROUTE_MESSAGE };
+  }
+  const raw = (payload.route && typeof payload.route === 'object' && !Array.isArray(payload.route))
+    ? payload.route
+    : ((payload.click && typeof payload.click === 'object' && !Array.isArray(payload.click)) ? payload.click : payload);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'INVALID_ROUTE', message: INVALID_ROUTE_MESSAGE };
+  }
+  const rawPage = String(raw.page || raw.view || '').trim().toLowerCase();
+  let page = '';
+  let view = '';
+  if (rawPage === 'todos' || rawPage === 'cards') {
+    page = 'todos';
+    view = 'cards';
+  } else if (rawPage === 'session' || rawPage === 'sessions') {
+    page = 'session';
+    view = 'sessions';
+  } else if (rawPage === 'node-delivery' || rawPage === 'dag') {
+    page = 'node-delivery';
+    view = 'overview';
+  } else if (rawPage === 'overview') {
+    page = 'overview';
+    view = 'overview';
+  } else {
+    return { ok: false, code: 'INVALID_ROUTE', message: INVALID_ROUTE_MESSAGE };
+  }
+
+  const cardId = cleanRouteId(raw.cardId ?? payload.cardId);
+  const sessionId = cleanRouteId(raw.sessionId ?? payload.sessionId);
+  const permissionId = cleanRouteId(raw.permissionId ?? payload.permissionId);
+  const runId = cleanRouteId(raw.runId ?? payload.runId);
+  const nodeId = cleanRouteId(raw.nodeId ?? payload.nodeId);
+  const rawType = String(raw.sessionType ?? raw.sessionKind ?? payload.sessionType ?? payload.sessionKind ?? '').trim();
+  const sessionType = VALID_SESSION_TYPES.has(rawType) ? rawType : '';
+
+  if (view === 'sessions' && permissionId && !sessionId) {
+    return { ok: false, code: 'INVALID_ROUTE', message: '该通知对应的会话操作目标已失效或缺少会话标识，未能打开对应页面。' };
+  }
+  if (view === 'overview' && nodeId && !runId) {
+    return { ok: false, code: 'INVALID_ROUTE', message: '该通知对应的任务节点目标已失效或缺少运行标识，未能打开对应页面。' };
+  }
+
+  const route = {
+    page,
+    view,
+    ...(view === 'cards' && cardId ? { cardId } : {}),
+    ...(view === 'sessions' && sessionId ? { sessionId } : {}),
+    ...(view === 'sessions' && sessionType ? { sessionType } : {}),
+    ...(view === 'sessions' && permissionId ? { permissionId } : {}),
+    ...(view === 'overview' && runId ? { runId } : {}),
+    ...(view === 'overview' && nodeId ? { nodeId } : {}),
+  };
+  const targetUrl = sanitizeRouteTargetUrl(
+    payload.targetUrl || payload.deepLink || '',
+    view,
+    consoleOrigin || payload.consoleOrigin || '',
+  );
+  return { ok: true, view, route, targetUrl };
+}
+
+// 构造注入控制台页面的路由派发脚本：页面已就绪时立即单次派发；监听尚未挂载时保留 pending 并在 DOMContentLoaded/load 后补发且不重复。
+export function buildNotificationRouteScript(payload) {
+  const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
+  return `(() => { const payload = ${serialized}; window.__nomotoPendingNotificationRoute = payload; const dispatchOnce = () => { if (window.__nomotoPendingNotificationRoute !== payload) return false; window.dispatchEvent(new CustomEvent('nomoto:notification-click', { detail: payload })); return window.__nomotoPendingNotificationRoute !== payload; }; const rs = typeof document === 'object' && document ? document.readyState : 'complete'; if (rs !== 'loading' && dispatchOnce()) return true; const retry = () => { dispatchOnce(); }; if (rs === 'loading' && typeof document?.addEventListener === 'function') document.addEventListener('DOMContentLoaded', retry, { once: true }); if (rs !== 'complete' && typeof window?.addEventListener === 'function') window.addEventListener('load', retry, { once: true }); else if (window.__nomotoPendingNotificationRoute === payload && typeof window.__nomotoRouteNotification !== 'function' && typeof setTimeout === 'function') setTimeout(retry, 50); return true; })();`;
 }
 
 export function buildTestNotificationDescriptor({ permission = 'unknown' } = {}) {
