@@ -225,8 +225,10 @@ test('长文页：可独立索引、回链产品页与 GitHub、无脚本与敏�
   assert.equal((html.match(/<script\b/g) || []).length, 1, '只允许 1 个 JSON-LD <script>');
   assert.match(html, /"@type": "Article"/);
   assert.ok(html.includes('href="/"'), '必须回链产品介绍页');
-  const hrefs = [...html.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
-  assert.ok(hrefs.includes('https://github.com/halfmoon82/multiagent-autoloop'), '必须给出 GitHub 入口');
+  assert.ok(
+    [...html.matchAll(/href="([^"]+)"/g)].some((m) => m[1] === 'https://github.com/halfmoon82/multiagent-autoloop'),
+    '必须给出 GitHub 入口',
+  );
   assert.ok(html.includes('macOS'), '必须提到 macOS 客户端');
   assert.doesNotMatch(html, /no more laptop/i);
   assert.deepEqual(scanSensitiveText(html, 'site-article'), []);
