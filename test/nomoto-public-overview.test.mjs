@@ -163,7 +163,10 @@ for (const page of PAGES) {
     assert.match(html, page.prevArchive);
     assert.ok(html.includes(`href="${DL}v2.0.0/multiagent-autoloop-2.0.0.tar.gz"`));
     for (const tag of [`v${CURRENT_VERSION}`, `app-v${CURRENT_VERSION}`, `desktop-v${CURRENT_VERSION}`]) {
-      assert.ok(html.includes(`https://github.com/halfmoon82/multiagent-autoloop/releases/tag/${tag}`), `GitHub 备用缺 ${tag}`);
+      assert.ok(
+        [...html.matchAll(/href="([^"]+)"/g)].some((m) => m[1] === `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/${tag}`),
+        `GitHub 备用缺 ${tag}`,
+      );
     }
 
     // 11) 严格脱敏：0 凭据/本机路径、仅 1 个品牌标志图
@@ -222,7 +225,8 @@ test('长文页：可独立索引、回链产品页与 GitHub、无脚本与敏�
   assert.equal((html.match(/<script\b/g) || []).length, 1, '只允许 1 个 JSON-LD <script>');
   assert.match(html, /"@type": "Article"/);
   assert.ok(html.includes('href="/"'), '必须回链产品介绍页');
-  assert.ok(html.includes('https://github.com/halfmoon82/multiagent-autoloop'), '必须给出 GitHub 入口');
+  const hrefs = [...html.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(hrefs.includes('https://github.com/halfmoon82/multiagent-autoloop'), '必须给出 GitHub 入口');
   assert.ok(html.includes('macOS'), '必须提到 macOS 客户端');
   assert.doesNotMatch(html, /no more laptop/i);
   assert.deepEqual(scanSensitiveText(html, 'site-article'), []);
