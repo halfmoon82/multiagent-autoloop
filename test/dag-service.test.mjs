@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createRunStore, buildGrantRecord, snapshotIntact, ALLOWED_ACTIONS, ROOT_NODE } from '../src/dag-run.mjs';
-import { createDagService, slimDagRing } from '../src/dag-service.mjs';
+import { createDagService, createDagBounded, slimDagRing, CREATION_AUDIT_FILE, CREATION_AUDIT_MAX_RESULTS, CREATION_RESULT_TTL_MS } from '../src/dag-service.mjs';
+import { loadNativePlan } from '../src/dag-plan.mjs';
+import { createPlanDigest } from '../src/vibe-plan.mjs';
+import { loadDesignManifest } from '../src/design-baseline.mjs';
 import { buildDagRingView, selectRing, buildNodeDetailView } from '../mobile/src/features/dag-ring/index.mjs';
 import { buildProjectProgress } from '../mobile/src/features/dag-ring/progress.mjs';
 import { buildAuthorization, buildOverview } from '../mobile/src/core/pages.mjs';
@@ -318,4 +322,409 @@ test('#935 同步建链失败不误发后台唤醒，仅 HTTP 202 后台异步 c
   assert.equal(wakes.length, 1);
   assert.equal(wakes[0].type, 'scheduling.message');
   assert.equal(wakes[0].subject, `scheduling:${sessionId}`);
+});
+
+function makeNativePlanProject(base, planId = '2026-12-15-audit-plan', { projectName = 'repo' } = {}) {
+  const project = path.join(base, projectName);
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  mkdirSync(path.join(project, 'docs', 'dag-plans'), { recursive: true });
+  writeFileSync(path.join(project, 'docs', 'dag-plans', `${planId}.json`), JSON.stringify({
+    plan_id: planId,
+    title: `测试计划 ${planId}`,
+    status: 'confirmed',
+    nodes: [{
+      id: 'only-node',
+      title: '单节点',
+      depends_on: [],
+      contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/x.mjs'] },
+    }],
+  }));
+  const loaded = loadNativePlan({ projectRoot: project, planId });
+  const planDigest = createPlanDigest({ ...loaded, authorizationSnapshot: null });
+  return {
+    project,
+    planId,
+    planDigest,
+    payload: extra => ({
+      planId,
+      planDigest,
+      confirm: true,
+      confirmedActionIds: [...ALLOWED_ACTIONS],
+      ...extra,
+    }),
+  };
+}
+
+test('#769 失败创建在 TTL 过后 creations[] 仍从审计返回原因，不重复唤醒；成功后最新终态覆盖同计划旧失败且有条数上限', async t => {
+  const base = makeFixtureDir(t, 'dag-audit-ttl');
+  const { project, planId, payload } = makeNativePlanProject(base, '2026-12-15-ttl-plan');
+  const sessionId = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+  mkdirSync(path.join(base, 'console-sessions'), { recursive: true });
+  writeFileSync(path.join(base, 'console-sessions', `${sessionId}.json`), JSON.stringify({
+    id: sessionId, kind: 'scheduling', project, endStatus: 'active',
+    createdAt: '2026-12-15T00:00:00Z', updatedAt: '2026-12-15T00:01:00Z', messages: [],
+  }));
+  writeFileSync(path.join(base, 'console-sessions', `${sessionId}.hub.json`), JSON.stringify({
+    sessionId, subject: `scheduling:${sessionId}`, turn: 1, lastEventId: 200,
+  }));
+
+  let clock = Date.parse('2026-12-15T08:00:00Z');
+  let shouldFail = true;
+  const wakes = [];
+  const logs = [];
+  const store = createRunStore({ directory: path.join(base, 'dag-runs') });
+  const wrappedStore = {
+    ...store,
+    directory: store.directory,
+    listRuns: () => store.listRuns(),
+    readRuns: () => store.readRuns(),
+    getRun: id => store.getRun(id),
+    updateRun: (id, patch) => store.updateRun(id, patch),
+    createRun: input => {
+      if (shouldFail) throw new Error('镜像同步超时：无法连接远端');
+      return store.createRun(input);
+    },
+  };
+  const service = createDagService({
+    root: base,
+    store: wrappedStore,
+    now: () => clock,
+    log: msg => logs.push(String(msg)),
+    postSchedulingEvent: async event => { wakes.push(event); return { event: 1 }; },
+  });
+
+  // 走 202 后台失败路径：记审计、触发一次唤醒
+  const res202 = await createDagBounded({ root: base, dagService: service, dagCreateWaitMs: 0 }, payload(), project);
+  assert.equal(res202.status, 202);
+  const deadline = Date.now() + 2000;
+  while (service.creationOf(project)?.stage !== 'failed' || wakes.length < 1) {
+    if (Date.now() > deadline) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(wakes.length, 1);
+  assert.ok(logs.some(line => line.includes('镜像同步超时')), '创建失败应写脱敏日志');
+
+  const auditPath = path.join(base, CREATION_AUDIT_FILE);
+  assert.equal(existsSync(auditPath), true, '应在 AGENT_AUTOLOOP_HOME 下落盘创建审计');
+  const auditLinesAfterFail = readFileSync(auditPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.ok(auditLinesAfterFail.some(r => r.event === 'started' && r.planId === planId));
+  assert.ok(auditLinesAfterFail.some(r => r.event === 'finished' && r.stage === 'failed' && r.error.includes('镜像同步超时')));
+
+  // 越过 CREATION_RESULT_TTL_MS（10 分钟）后，creations[] 仍能从审计读到该失败及原因，且不重复发唤醒
+  clock += CREATION_RESULT_TTL_MS + 5 * 60 * 1000;
+  const afterTtl = service.creations();
+  assert.equal(afterTtl.length, 1);
+  assert.equal(afterTtl[0].stage, 'failed');
+  assert.equal(afterTtl[0].planId, planId);
+  assert.match(afterTtl[0].error, /镜像同步超时/);
+  assert.match(afterTtl[0].text, /创建失败：.*镜像同步超时/);
+  assert.equal(service.creationOf(project)?.stage, 'failed');
+  assert.equal(wakes.length, 1, 'TTL 后查询审计不得重复发唤醒');
+
+  // 修复后重新提交同一计划成功：creations[] 反映最新成功终态，而审计仍保留追加历史
+  shouldFail = false;
+  clock += 10_000;
+  const createdRun = await service.create(payload(), project);
+  assert.ok(createdRun.runId);
+  clock += CREATION_RESULT_TTL_MS + 60_000;
+  const afterRetrySuccess = service.creations();
+  assert.equal(afterRetrySuccess.length, 1);
+  assert.equal(afterRetrySuccess[0].stage, 'created');
+  assert.equal(afterRetrySuccess[0].runId, createdRun.runId);
+  assert.match(afterRetrySuccess[0].text, /已创建 /);
+  const auditLinesAfterSuccess = readFileSync(auditPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.ok(auditLinesAfterSuccess.length > auditLinesAfterFail.length, '审计文件为追加式，保留失败与成功两条记录');
+  assert.ok(auditLinesAfterSuccess.some(r => r.event === 'finished' && r.stage === 'failed'));
+  assert.ok(auditLinesAfterSuccess.some(r => r.event === 'finished' && r.stage === 'created' && r.runId === createdRun.runId));
+
+  // 条数上限校验：超过 CREATION_AUDIT_MAX_RESULTS 个不同计划终态时，creations[] 按上限裁剪并最新在前
+  const capBase = makeFixtureDir(t, 'dag-audit-cap');
+  const capStore = createRunStore({ directory: path.join(capBase, 'dag-runs') });
+  let capClock = Date.parse('2026-12-15T09:00:00Z');
+  const capService = createDagService({
+    root: capBase,
+    store: {
+      ...capStore,
+      directory: capStore.directory,
+      listRuns: () => capStore.listRuns(),
+      readRuns: () => capStore.readRuns(),
+      createRun: () => { throw new Error('统一模拟失败'); },
+    },
+    now: () => capClock,
+    log() {},
+  });
+  const totalPlans = CREATION_AUDIT_MAX_RESULTS + 5;
+  for (let i = 1; i <= totalPlans; i += 1) {
+    capClock += 1000;
+    const pid = `2026-12-15-cap-${String(i).padStart(2, '0')}`;
+    const p = makeNativePlanProject(capBase, pid, { projectName: `repo-${i}` });
+    await assert.rejects(() => capService.create(p.payload(), p.project), /统一模拟失败/);
+  }
+  capClock += CREATION_RESULT_TTL_MS + 60_000;
+  const capped = capService.creations();
+  assert.equal(capped.length, CREATION_AUDIT_MAX_RESULTS, `creations[] 应受上限 ${CREATION_AUDIT_MAX_RESULTS} 约束`);
+  assert.equal(capped[0].planId, `2026-12-15-cap-${String(totalPlans).padStart(2, '0')}`, '最新终态应排在最前');
+});
+
+test('#769 模拟控制台重启：在途创建标记为「已中断」并保留原因，不当成功也不静默丢弃，重提不受阻塞', async t => {
+  const base = makeFixtureDir(t, 'dag-restart-origin');
+  const { project, planId, payload } = makeNativePlanProject(base, '2026-12-15-inflight-plan');
+  let clock = Date.parse('2026-12-15T10:00:00Z');
+
+  let releaseCreate;
+  const gate = new Promise(resolve => { releaseCreate = resolve; });
+  t.after(() => releaseCreate?.());
+
+  const store1 = createRunStore({ directory: path.join(base, 'dag-runs') });
+  const slowStore = {
+    ...store1,
+    directory: store1.directory,
+    listRuns: () => store1.listRuns(),
+    readRuns: () => store1.readRuns(),
+    createRun: input => store1.createRun(input),
+  };
+  // 借助真实原生设计基线计划让 createNow 在 design-preflight 的 resolveDesignCommit 挂起
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const uiPlanId = 'console-hub-native-and-card-routing';
+  const uiPlan = JSON.parse(readFileSync(path.join(repoRoot, 'docs', 'dag-plans', `${uiPlanId}.json`), 'utf8'));
+  for (const node of uiPlan.nodes.filter(item => item.contract?.design)) {
+    delete node.contract.design.states;
+    delete node.contract.design.viewports;
+    delete node.contract.design.interactions;
+  }
+  writeFileSync(path.join(project, 'docs', 'dag-plans', `${uiPlanId}.json`), JSON.stringify(uiPlan));
+  cpSync(path.join(repoRoot, 'docs', 'design', '2026-11-16-parallel-dag'), path.join(project, 'docs', 'design', '2026-11-16-parallel-dag'), { recursive: true });
+  cpSync(path.join(repoRoot, 'docs', 'prd', uiPlanId), path.join(project, 'docs', 'prd', uiPlanId), { recursive: true });
+  const manifestPath = uiPlan.design.manifestPath;
+  const manifest = JSON.parse(readFileSync(path.join(project, manifestPath), 'utf8'));
+  manifest.fallbackVerifierPath = 'docs/design/2026-11-16-parallel-dag/render.mjs';
+  writeFileSync(path.join(project, manifestPath), JSON.stringify(manifest));
+  const designDigest = loadDesignManifest({ projectRoot: project, manifestPath }).designDigest;
+  writeFileSync(path.join(project, uiPlan.design.approvalPath), JSON.stringify({ schema: 1, designDigest, confirmedAt: '2026-12-15T00:00:00.000Z' }));
+  const loadedUi = loadNativePlan({ projectRoot: project, planId: uiPlanId });
+  const uiDigest = createPlanDigest({ ...loadedUi, authorizationSnapshot: null });
+  const uiPayload = { planId: uiPlanId, planDigest: uiDigest, confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS] };
+
+  const service1 = createDagService({
+    root: base,
+    store: slowStore,
+    now: () => clock,
+    log() {},
+    resolveDesignCommit: async () => { await gate; return 'a'.repeat(40); },
+    smokeApprovedDesign: async () => ({ ok: true, status: 'pass', evidence: { collector: 'approved-sample' } }),
+    verifyDesign: async () => ({ ok: true, status: 'pass', evidence: { collector: 'fallback' } }),
+  });
+
+  // 启动 202 后台创建，挂起在 design-preflight
+  const res202 = await createDagBounded({ root: base, dagService: service1, dagCreateWaitMs: 10 }, uiPayload, project);
+  assert.equal(res202.status, 202);
+  const auditOrigin = path.join(base, CREATION_AUDIT_FILE);
+  assert.equal(existsSync(auditOrigin), true, '在途创建进入 createNow 时即应写 started 审计');
+
+  // 同进程另一个 createDagService 实例共享在途表，不得误把当前活跃创建标成已中断
+  const siblingService = createDagService({ root: base, store: slowStore, now: () => clock, log() {} });
+  const siblingCreations = siblingService.creations();
+  assert.equal(siblingCreations.length, 1);
+  assert.equal(siblingCreations[0].finishedAt, null);
+  assert.equal(siblingCreations[0].interrupted, undefined);
+
+  // 模拟控制台重启：把审计文件拷入全新运行目录（等价于新进程无内存 SHARED_CREATIONS）
+  const restartedRoot = makeFixtureDir(t, 'dag-restart-newproc');
+  copyFileSync(auditOrigin, path.join(restartedRoot, CREATION_AUDIT_FILE));
+  const restartedStore = createRunStore({ directory: path.join(restartedRoot, 'dag-runs') });
+  const wakesAfterRestart = [];
+  const restartedLogs = [];
+  clock += 30_000;
+  const restartedService = createDagService({
+    root: restartedRoot,
+    store: restartedStore,
+    now: () => clock,
+    log: msg => restartedLogs.push(String(msg)),
+    postSchedulingEvent: async event => { wakesAfterRestart.push(event); return { event: 1 }; },
+    resolveDesignCommit: async () => 'a'.repeat(40),
+    smokeApprovedDesign: async () => ({ ok: true, status: 'pass', evidence: { collector: 'approved-sample' } }),
+  });
+
+  const listAfterRestart = restartedService.creations();
+  assert.equal(listAfterRestart.length, 1);
+  assert.equal(listAfterRestart[0].planId, uiPlanId);
+  assert.equal(listAfterRestart[0].stage, 'failed', '已中断不当成功，且兼容现有界面错误横幅');
+  assert.equal(listAfterRestart[0].interrupted, true);
+  assert.equal(listAfterRestart[0].runId, null);
+  assert.ok(listAfterRestart[0].finishedAt, '已中断应带终态时间戳，不再阻塞后续重提');
+  assert.match(listAfterRestart[0].text, /已中断/);
+  assert.match(listAfterRestart[0].error, /控制台重启.*已中断/);
+  assert.equal(restartedService.creationOf(project)?.interrupted, true);
+  assert.equal(wakesAfterRestart.length, 0, '重启恢复已中断不得重复/误发后台唤醒');
+
+  // 再次重启读取：幂等，不重复追加 interrupted 行
+  const auditCountAfterFirstRestart = readFileSync(path.join(restartedRoot, CREATION_AUDIT_FILE), 'utf8').trim().split('\n').length;
+  const restartedAgainRoot = makeFixtureDir(t, 'dag-restart-again');
+  copyFileSync(path.join(restartedRoot, CREATION_AUDIT_FILE), path.join(restartedAgainRoot, CREATION_AUDIT_FILE));
+  const thirdService = createDagService({
+    root: restartedAgainRoot,
+    store: createRunStore({ directory: path.join(restartedAgainRoot, 'dag-runs') }),
+    now: () => clock + 60_000,
+    log() {},
+  });
+  assert.equal(thirdService.creations()[0].interrupted, true);
+  const auditCountAfterSecondRestart = readFileSync(path.join(restartedAgainRoot, CREATION_AUDIT_FILE), 'utf8').trim().split('\n').length;
+  assert.equal(auditCountAfterSecondRestart, auditCountAfterFirstRestart, '已标记中断的记录不得在后续重启重复追加');
+
+  // 重启后允许重新提交同一计划并正常成功
+  const retryRun = await restartedService.create(payload(), project);
+  assert.ok(retryRun.runId);
+  assert.equal(restartedService.creationOf(project)?.stage, 'created');
+
+  // 释放原 gate 让 service1 干净收尾
+  releaseCreate();
+  await new Promise(resolve => setTimeout(resolve, 20));
+});
+
+test('#769 审计与日志严格去敏（不含凭据、remote 令牌或完整命令），且审计写入失败不影响创建本身', async t => {
+  const base = makeFixtureDir(t, 'dag-audit-redact');
+  const { project, payload } = makeNativePlanProject(base, '2026-12-15-redact-plan');
+  const logs = [];
+  const store = createRunStore({ directory: path.join(base, 'dag-runs') });
+  const secretTokens = [
+    'ghp_SecretToken1234567890',
+    'basic_secret_header_val',
+    'querySecret99',
+    'eyJhbGciOiJIUzI1NiJ9',
+    'sigSecretValue',
+    'sk-projSecretKey1234567890abcdef',
+    'mySecretApiKey',
+    'remote_pass_xyz',
+    'git -c http.extraheader',
+  ];
+  const failingService = createDagService({
+    root: base,
+    store: {
+      ...store,
+      directory: store.directory,
+      listRuns: () => store.listRuns(),
+      readRuns: () => store.readRuns(),
+      createRun: () => {
+        throw new Error(
+          'Command failed: git -c http.extraheader=AUTHORIZATION:basic_secret_header_val clone https://x-access-token:ghp_SecretToken1234567890@github.com/org/private.git?token=querySecret99\n'
+          + 'fatal: auth failed for https://bot:remote_pass_xyz@github.com/org/private.git Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sigSecretValue sk-projSecretKey1234567890abcdef api_key=mySecretApiKey',
+        );
+      },
+    },
+    log: msg => logs.push(String(msg)),
+  });
+
+  await assert.rejects(
+    () => failingService.create(payload(), project),
+    /fatal: auth failed/,
+  );
+
+  const rawAudit = readFileSync(path.join(base, CREATION_AUDIT_FILE), 'utf8');
+  const creations = failingService.creations();
+  const joinedLogs = logs.join('\n');
+  for (const secret of secretTokens) {
+    assert.equal(rawAudit.includes(secret), false, `审计文件不得包含敏感内容：${secret}`);
+    assert.equal(JSON.stringify(creations).includes(secret), false, `creations[] 不得包含敏感内容：${secret}`);
+    assert.equal(joinedLogs.includes(secret), false, `日志不得包含敏感内容：${secret}`);
+  }
+  assert.match(creations[0].error, /fatal: auth failed/, '去敏后仍保留可读故障根因');
+
+  // 审计写入失败（路径被目录占用触发 EISDIR）：不影响创建本身，只记日志
+  const brokenBase = makeFixtureDir(t, 'dag-audit-unwritable');
+  const brokenPlan = makeNativePlanProject(brokenBase, '2026-12-15-unwritable-plan');
+  mkdirSync(path.join(brokenBase, CREATION_AUDIT_FILE), { recursive: true });
+  const brokenLogs = [];
+  const brokenStore = createRunStore({ directory: path.join(brokenBase, 'dag-runs') });
+  const brokenService = createDagService({
+    root: brokenBase,
+    store: brokenStore,
+    log: msg => brokenLogs.push(String(msg)),
+  });
+  const okRun = await brokenService.create(brokenPlan.payload(), brokenPlan.project);
+  assert.ok(okRun.runId, '审计写入失败不得阻塞 DAG 创建成功');
+  assert.ok(brokenLogs.some(line => line.includes('审计')), '审计写入失败应记日志');
+});
+
+test('#769 成功路径与 409/202 行为不回归：同计划复用、异计划 409、活跃 run 409 不污染审计', async t => {
+  const base = makeFixtureDir(t, 'dag-audit-compat');
+  const p1 = makeNativePlanProject(base, '2026-12-15-compat-a');
+  const p2 = makeNativePlanProject(base, '2026-12-15-compat-b');
+  const store = createRunStore({ directory: path.join(base, 'dag-runs') });
+  const service = createDagService({ root: base, store, log() {} });
+
+  // 成功创建
+  const created = await service.create(p1.payload(), p1.project);
+  assert.ok(created.runId);
+  const auditPath = path.join(base, CREATION_AUDIT_FILE);
+  const linesAfterCreate = readFileSync(auditPath, 'utf8').trim().split('\n');
+  assert.equal(linesAfterCreate.length, 2, '一次成功创建应写入 started + finished 共 2 条审计');
+
+  // 已有活跃 run 时提交返回 409 CONFLICT，且不写多余审计
+  await assert.rejects(
+    () => service.create(p2.payload(), p1.project),
+    err => err.status === 409 && err.code === 'CONFLICT',
+  );
+  const linesAfter409 = readFileSync(auditPath, 'utf8').trim().split('\n');
+  assert.equal(linesAfter409.length, 2, '409 CONFLICT 不应写入多余审计或污染已有结果');
+  assert.equal(service.creations()[0].stage, 'created');
+
+  // 在途 202 同计划复用 + 异计划 409 CREATE_IN_PROGRESS：不重复写 started 审计
+  const slowBase = makeFixtureDir(t, 'dag-audit-202-reuse');
+  const slowProj = path.join(slowBase, 'repo');
+  mkdirSync(path.join(slowProj, '.git'), { recursive: true });
+  mkdirSync(path.join(slowProj, 'docs', 'dag-plans'), { recursive: true });
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const uiPlanId = 'console-hub-native-and-card-routing';
+  const uiPlan = JSON.parse(readFileSync(path.join(repoRoot, 'docs', 'dag-plans', `${uiPlanId}.json`), 'utf8'));
+  for (const node of uiPlan.nodes.filter(item => item.contract?.design)) {
+    delete node.contract.design.states;
+    delete node.contract.design.viewports;
+    delete node.contract.design.interactions;
+  }
+  writeFileSync(path.join(slowProj, 'docs', 'dag-plans', `${uiPlanId}.json`), JSON.stringify(uiPlan));
+  cpSync(path.join(repoRoot, 'docs', 'design', '2026-11-16-parallel-dag'), path.join(slowProj, 'docs', 'design', '2026-11-16-parallel-dag'), { recursive: true });
+  cpSync(path.join(repoRoot, 'docs', 'prd', uiPlanId), path.join(slowProj, 'docs', 'prd', uiPlanId), { recursive: true });
+  const manifestPath = uiPlan.design.manifestPath;
+  const manifest = JSON.parse(readFileSync(path.join(slowProj, manifestPath), 'utf8'));
+  manifest.fallbackVerifierPath = 'docs/design/2026-11-16-parallel-dag/render.mjs';
+  writeFileSync(path.join(slowProj, manifestPath), JSON.stringify(manifest));
+  const designDigest = loadDesignManifest({ projectRoot: slowProj, manifestPath }).designDigest;
+  writeFileSync(path.join(slowProj, uiPlan.design.approvalPath), JSON.stringify({ schema: 1, designDigest, confirmedAt: '2026-12-15T00:00:00.000Z' }));
+  const loadedUi = loadNativePlan({ projectRoot: slowProj, planId: uiPlanId });
+  const uiDigest = createPlanDigest({ ...loadedUi, authorizationSnapshot: null });
+  const uiPayload = { planId: uiPlanId, planDigest: uiDigest, confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS] };
+  const otherPlan = makeNativePlanProject(slowBase, '2026-12-15-other-plan', { projectName: 'repo' });
+
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release?.());
+  const slowStore = createRunStore({ directory: path.join(slowBase, 'dag-runs') });
+  const slowService = createDagService({
+    root: slowBase,
+    store: slowStore,
+    log() {},
+    resolveDesignCommit: async () => { await gate; return 'a'.repeat(40); },
+    smokeApprovedDesign: async () => ({ ok: true, status: 'pass', evidence: { collector: 'approved-sample' } }),
+    verifyDesign: async () => ({ ok: true, status: 'pass', evidence: { collector: 'fallback' } }),
+  });
+
+  const first202 = await createDagBounded({ root: slowBase, dagService: slowService, dagCreateWaitMs: 10 }, uiPayload, slowProj);
+  assert.equal(first202.status, 202);
+  const second202 = await createDagBounded({ root: slowBase, dagService: slowService, dagCreateWaitMs: 10 }, uiPayload, slowProj);
+  assert.equal(second202.status, 202, '同计划重提继续返回 202 复用在途任务');
+  await assert.rejects(
+    () => slowService.create(otherPlan.payload(), slowProj),
+    err => err.status === 409 && err.code === 'CREATE_IN_PROGRESS',
+  );
+  const slowAuditPath = path.join(slowBase, CREATION_AUDIT_FILE);
+  const inflightLines = readFileSync(slowAuditPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(inflightLines.filter(r => r.event === 'started').length, 1, '同计划复用与异计划 409 均不写重复 started 审计');
+
+  release();
+  const deadline = Date.now() + 5000;
+  while (slowService.creationOf(slowProj)?.stage !== 'created') {
+    if (Date.now() > deadline) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(slowService.creationOf(slowProj)?.stage, 'created');
 });
