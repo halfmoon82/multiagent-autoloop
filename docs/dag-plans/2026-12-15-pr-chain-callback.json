@@ -1,11 +1,11 @@
 {
   "plan_id": "2026-12-15-pr-chain-callback",
-  "title": "PR 审阅链闭环与费用「无法估算」文案（#1055 + #1058 + 卡 442）",
+  "title": "PR 审阅链闭环、费用「无法估算」文案与新建仓库可见性守护（#1055 + #1058 + 卡 442）",
   "status": "confirmed",
   "confirmed_on": "2026-12-15",
-  "decisionRef": "conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 4（2026-12-15T04:00Z）主人：#1055 不能并入当前 DAG 就单独做；turn 5（2026-12-15T05:19Z）主人：「把 1058 和 1055 一起合在一起，等当前这个 DAG 做完之后就派发这个新的计划」；card:442（2026-12-15T05:30Z）主人选「改成『N 轮无法估算（原因），实际更高』，和最新的 DAG 汇总报告说法统一，并入下一条审阅链计划一起做」",
+  "decisionRef": "conversation:66388ce2-174a-4f99-bf9b-c9df7045e08e turn 4（2026-12-15T04:00Z）主人：#1055 不能并入当前 DAG 就单独做；turn 5（2026-12-15T05:19Z）主人：「把 1058 和 1055 一起合在一起，等当前这个 DAG 做完之后就派发这个新的计划」；card:442（2026-12-15T05:30Z）主人选「改成『N 轮无法估算（原因），实际更高』，和最新的 DAG 汇总报告说法统一，并入下一条审阅链计划一起做」；turn 8（2026-12-15T05:31Z）主人：新建时自动创建 GitHub 远端仓库没有指定私有还是公开，有风险，需要加进去（沿用 2026-11-29 decision-project-create-with-remote「默认私有、公开需另行明确授权」）",
   "optionalHighRiskActions": [],
-  "revision": 3,
+  "revision": 4,
   "epic_issue": 1055,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1055",
   "nodes": [
@@ -89,12 +89,37 @@
       "issue_url": null
     },
     {
+      "id": "repo-visibility-guard",
+      "title": "新建 GitHub 仓库必须显式私有并在创建后核验；Agent 自行建仓或改为公开须主人确认",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "控制台「新建项目」（src/project-create.mjs linkRemote）调用 gh repo create <name> --private，但创建后不核验实际可见性，测试只断言前三个参数（test/project-create.test.mjs:62），去掉 --private 不会变红。会话里的 Agent 也可以自己执行 gh repo create / gh repo edit --visibility / gh api 建仓，权限层（src/session-permission.mjs）对这些命令没有专门规则，可见性全凭提示词。既有决定 decision-project-create-with-remote（2026-11-29）：默认私有，公开需另行明确授权。",
+        "output": "1) project-create：建仓参数显式且只允许 --private；创建后用 gh repo view --json visibility 核验为 PRIVATE，不是则按远端失败返回结构化错误（不推送、保留本地可重试），并在错误里写明实际可见性；返回结果带 visibility，三端已有的「私有」字样以它为准。2) 权限层：会话命令里出现 gh repo create 且未带 --private（含带 --public/--internal）、gh repo edit 带 --visibility 非 private、gh api 以 POST 调 user/repos 或 orgs/<org>/repos 且 private 不为 true、或 PATCH repos/<o>/<r> 设置 private=false/visibility 非 private 时，普通会话一律 ask 主人确认、调度会话 deny，理由写明「将创建或改为公开仓库」；带 --private 的 gh repo create 维持现有判定。3) AGENTS.md §6 配置与安全补一句：新建远端仓库默认私有，公开须主人明确授权（scheduling-contract.md 由同计划其他节点修改，本节点不动它）。",
+        "error_behavior": "核验查询失败按远端失败处理、不推送；权限判定解析不了的 gh 写命令沿用现有 fail-closed/ask 口径，不放宽；不改已有仓库的可见性，不调用真实 GitHub（测试用假 gh）；不发布、不重启服务、不改凭据。",
+        "acceptance_example": "npm test 全绿（PR 描述列出通过数）；test/project-create.test.mjs 断言完整参数含 --private，假 gh 返回 PUBLIC 时创建以远端失败结束且未推送；test/session-permission-matrix.test.mjs 新增：gh repo create x（无可见性参数）、--public、--internal、gh repo edit --visibility public、gh api -X POST user/repos 不带 private=true、gh api -X PATCH repos/o/r -f private=false → 普通会话 ask、调度会话 deny；gh repo create x --private 判定不回归。git diff --check 通过。",
+        "files": [
+          "src/project-create.mjs",
+          "src/session-permission.mjs",
+          "test/project-create.test.mjs",
+          "test/session-permission-matrix.test.mjs",
+          "AGENTS.md"
+        ]
+      },
+      "issue": null,
+      "issue_url": null
+    },
+    {
       "id": "integration-review",
-      "title": "只读整合审阅：审阅链两项闭环与费用文案",
+      "title": "只读整合审阅：审阅链两项闭环、费用文案与仓库可见性守护",
       "depends_on": [
         "pr-chain-callback",
         "pr-rework-idle-guard",
-        "billing-unpriced-label"
+        "billing-unpriced-label",
+        "repo-visibility-guard"
       ],
       "integration_after": [],
       "parallel_group": null,
@@ -104,7 +129,7 @@
       "read_only": true,
       "contract": {
         "input": "两个业务节点的实际 PR 合并证据与 #1055、#1058 原始验收清单。",
-        "output": "逐条核对 #1055、#1058 期望与负例在主干上成立：超限复审、复查空转上限、reviewHead 补取、card.answered 续跑结论回传、唤醒回落、作者会话归属；确认两节点对 src/pr-review-sweep.mjs 的改动合并后无互相覆盖；记录合并后仍需调度方做的规则重建事项。 另核对费用「N 轮无法估算（原因）」在网页、App、Mac 与 DAG 汇总报告四处同一输入文案一致。",
+        "output": "逐条核对 #1055、#1058 期望与负例在主干上成立：超限复审、复查空转上限、reviewHead 补取、card.answered 续跑结论回传、唤醒回落、作者会话归属；确认两节点对 src/pr-review-sweep.mjs 的改动合并后无互相覆盖；记录合并后仍需调度方做的规则重建事项。 另核对费用「N 轮无法估算（原因）」在网页、App、Mac 与 DAG 汇总报告四处同一输入文案一致。 另核对新建项目创建后可见性核验与权限层公开建仓/改公开确认在主干上成立。",
         "error_behavior": "发现 P0-P2 退回对应节点；不得把节点 done 等同已合并；工作区只读。",
         "acceptance_example": "列出两节点 PR、独立审阅结论与 npm test 实际结果；对照两个 Issue 的验收逐条给出证据。",
         "files": []
