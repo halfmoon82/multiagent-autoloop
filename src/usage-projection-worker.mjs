@@ -1,12 +1,13 @@
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { projectChainBilling, projectUsageRuns } from './usage-settlement.mjs';
+import { projectDagNodeRuns } from './official-cost.mjs';
 
 const PROJECT_TIMEOUT_MS = 60_000;
 
 if (!isMainThread && workerData?.usageProjection) {
-  parentPort.on('message', ({ id, input, chain }) => {
+  parentPort.on('message', ({ id, input, chain, dag }) => {
     try {
-      const project = chain ? projectChainBilling : projectUsageRuns;
+      const project = dag ? projectDagNodeRuns : chain ? projectChainBilling : projectUsageRuns;
       parentPort.postMessage({ id, result: project({ ...input, config: workerData }) });
     } catch (error) {
       parentPort.postMessage({ id, error: { message: error.message } });
@@ -52,14 +53,14 @@ export function createUsageProjector(root) {
   }
 
   return {
-    async project(input, { chain = false } = {}) {
+    async project(input, { chain = false, dag = false } = {}) {
       const current = worker ??= start();
       current.ref();
       const id = ++nextId;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => stop(current, new Error('Usage projection timed out')), PROJECT_TIMEOUT_MS);
         pending.set(id, { resolve, reject, timer });
-        try { current.postMessage({ id, input, chain }); }
+        try { current.postMessage({ id, input, chain, dag }); }
         catch (error) {
           finish(id, error);
           if (!pending.size) current.unref();
