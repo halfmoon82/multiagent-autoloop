@@ -42,7 +42,16 @@ test('Gemini 标准价格包含 thinking 输出，未知别名与缺分类不猜
   for (const invalid of [{ ...usage, thoughtsTokenCount: undefined }, { ...usage, cachedContentTokenCount: undefined }, { ...usage, totalTokenCount: 120_000 }]) {
     assert.equal(calculateProviderCost({ provider: 'google', model: 'gemini-4-neon', usage: invalid }), null);
   }
-  assert.equal(calculateProviderCost({ provider: 'google', model: 'gemini-4-neon-high', usage }), null);
+  for (const [model, expected] of [['gemini-4-neon-low', 0.37875], ['gemini-4-neon-medium', 0.37875],
+    ['gemini-4-neon-high', 0.37875], ['gemini-4-neon-xhigh', 0.37875],
+    ['gemini-4-carbon-low', 0.505], ['gemini-4-carbon-medium', 0.505], ['gemini-4-carbon-high', 0.505]]) {
+    const result = calculateProviderCost({ provider: 'google', model, usage });
+    assert.equal(result?.amount, expected, model);
+    assert.equal(result.model, model);
+  }
+  for (const model of ['gemini-4-carbon-xhigh', 'gemini-4-neon-unknown', 'gemini-4-neon-high-extra']) {
+    assert.equal(calculateProviderCost({ provider: 'google', model, usage }), null);
+  }
 });
 
 test('Codex ACP prompt quota 是本轮增量且 input 不含缓存；上下文占用不能替代', () => {

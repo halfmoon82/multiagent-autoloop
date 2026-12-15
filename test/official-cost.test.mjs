@@ -227,7 +227,7 @@ test('R6 · #862：估算模型优先每轮实采模型，缺实采回退 rules.
     billingUsage: { version: 1, provider: 'acp', sessionId: 's-712', rows: [], hubUsage: { input: 100_000, cached: 25_000, output: 10_000 } },
   }));
 
-  // 713: 配置为无官价别名 gemini-4-neon-high → 不猜测，保持 unavailable 并给出 unpricedReason
+  // 713: 配置模型包含思考等级，按基础模型价格估算并保留原名
   const dir713 = path.join(root, 'worker', 'runs', '713-1');
   mkdirSync(dir713, { recursive: true });
   writeFileSync(path.join(dir713, 'billing-snapshot.json'), JSON.stringify({ platform: 'antigravity', mode: 'pay-as-you-go' }));
@@ -258,11 +258,9 @@ test('R6 · #862：估算模型优先每轮实采模型，缺实采回退 rules.
   assert.equal(projected[1].usage.officialCost.configuredModelFallback, true);
   assert.deepEqual(projected[1].usage.officialCost.models, ['gemini-4-neon']);
 
-  // 别名无价目：绝不猜测费用，保留 unavailable 并记录原因
-  assert.equal(projected[2].usage.officialCost, undefined);
-  assert.deepEqual(projected[2].usage.billing, { unavailable: 1 });
-  assert.equal(projected[2].usage.unpricedReason, 'alias-unpriced');
-  assert.equal(projected[2].usage.unpricedModel, 'gemini-4-neon-high');
+  assert.equal(projected[2].usage.officialCost.amount, 0.37875);
+  assert.equal(projected[2].usage.officialCost.modelBasis, 'configured');
+  assert.deepEqual(projected[2].usage.officialCost.models, ['gemini-4-neon-high']);
 });
 
 test('R6 · #862：runBilling 单轮部分 attempt 缺证据时仍返回已证 attempt 估算并如实记录缺失数', t => {
