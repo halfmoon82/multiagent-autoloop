@@ -665,11 +665,11 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
       if (checkedBilling.has(id)) continue;
       if (!Object.keys(prev.billing).length && !hasBillingSnapshot(index, id)) continue;
       if (!index.has(id) && !prev.billing.priced && !prev.billing.subscription && !prev.billing.unavailable) continue;
-      const fields = runBilling({ root: config.root, runId: id, index, attempts: prev.attempts });
+      const fields = runBilling({ root: config.root, runId: id, index, attempts: prev.attempts, agent: prev.agent });
       recordBilling(entry, id, fields, prev.rawCost, prev.attempts, prev.agent, true);
       for (const round of Object.values(ledger.nodes[name] || {})) {
         if (round.id !== id) continue;
-        const { billing, officialCost, ...raw } = round.usage || {};
+        const { billing, officialCost, unpricedReason, unpricedModel, ...raw } = round.usage || {};
         round.usage = { ...raw, ...fields };
       }
     }

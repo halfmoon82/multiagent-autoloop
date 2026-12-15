@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { resolveRunModel, attachActualModels } from '../src/run-model.mjs';
+import { resolveCodexThreadModel, resolveRunModel, attachActualModels } from '../src/run-model.mjs';
 import { formatModel, modelDisplay } from '../public/format.mjs';
 import { formatModel as mobileFormatModel, modelDisplay as mobileModelDisplay } from '../mobile/src/core/contract.mjs';
 
@@ -83,4 +83,25 @@ test('在途（queued/claimed）轮次不写入终态缓存：跑完后再解析
   assert.equal(resolveRunModel({ root, runId: 201, terminal: false }), null, '在途暂无实采');
   writeFileSync(path.join(dir, 'stdout-1.log'), '{"type":"system","model":"claude-opus-5-5"}\n');
   assert.equal(resolveRunModel({ root, runId: 201, terminal: true }), 'claude-opus-5-5', 'queued 不永久缓存 null（P2 回归）');
+});
+
+test('R6 · #862：Codex 执行器会话明细仅在临时 root/codex-home/model-*/sessions 下时也能按 thread_id 采到实采模型', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'run-model-codex-home-'));
+  const emptyHome = mkdtempSync(path.join(tmpdir(), 'run-model-empty-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(emptyHome, { recursive: true, force: true }); });
+
+  const threadId = '99991111-2222-3333-4444-555566667777';
+  const runDir = path.join(root, 'worker', 'runs', '301-1');
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(path.join(runDir, 'stdout-1.log'), JSON.stringify({ type: 'thread.started', thread_id: threadId }) + '\n');
+
+  const isolatedSessions = path.join(root, 'codex-home', 'model-deadbeef0123', 'sessions', '2026', '12', '15');
+  mkdirSync(isolatedSessions, { recursive: true });
+  writeFileSync(
+    path.join(isolatedSessions, `rollout-2026-12-15T12-00-00-${threadId}.jsonl`),
+    '{"type":"session_meta","payload":{"model":"gpt-6.2-sol"}}\n',
+  );
+
+  assert.equal(resolveCodexThreadModel(emptyHome, threadId, { root }), 'gpt-6.2-sol');
+  assert.equal(resolveRunModel({ root, homeDir: emptyHome, runId: 301 }), 'gpt-6.2-sol');
 });

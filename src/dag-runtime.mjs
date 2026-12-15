@@ -25,6 +25,10 @@ import { loadEnabledTiers } from './dag-tier.mjs';
 import { createCrossPlatformApproachChooser, NO_CROSS_PLATFORM_ROUTE } from './dag-approach.mjs';
 import { dagAgentHost, dagEventType, dagPlatformRoute, dagRoute, dagRouteTarget, dagSource, isDagHostDetoured, readDagRules } from './dag-routing.mjs';
 import { readDetours } from './detour.mjs';
+import { collectHubRuns, withHubUsage } from './dag-service.mjs';
+import { readRuleOptions } from './rules.mjs';
+import { attachOfficialCostToNodeRuns } from './official-cost.mjs';
+import { resolveRunModel } from './run-model.mjs';
 
 export { dagEventType } from './dag-routing.mjs';
 
@@ -321,48 +325,98 @@ function aggregateReportUsage(rootRun, nodeRuns = []) {
   let tokens = 0;
   let cost = null;
   let officialCost = null;
-  const add = (usage, dedupKey = null) => {
-    if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return;
+  let modelRounds = 0;
+  let missingCostRounds = 0;
+  let configuredFallbackRounds = 0;
+  let actualEstimateRounds = 0;
+  const unpricedReasons = new Set();
+
+  const add = (usage, dedupKey = null, { isRound = false, noModel = false } = {}) => {
     if (dedupKey) {
       if (seenHub.has(dedupKey)) return;
       seenHub.add(dedupKey);
     }
-    const i = Number(usage.input ?? usage.inputTokens ?? 0);
-    const o = Number(usage.output ?? usage.outputTokens ?? 0);
-    const c = Number(usage.cached ?? usage.cachedTokens ?? 0);
-    const t = Number(usage.tokens ?? usage.totalTokens ?? 0);
-    if (Number.isFinite(i) && i > 0) input += i;
-    if (Number.isFinite(o) && o > 0) output += o;
-    if (Number.isFinite(c) && c > 0) cached += c;
-    if (Number.isFinite(t) && t > 0) tokens += t;
-    else if (Number.isFinite(i + o) && i + o > 0) tokens += i + o;
-    const rep = Number(usage.cost ?? usage.costUsd);
-    if (usage.cost != null || usage.costUsd != null) {
-      if (Number.isFinite(rep)) cost = (cost ?? 0) + rep;
+    const u = usage && typeof usage === 'object' && !Array.isArray(usage) ? usage : null;
+    let hasRepCost = false;
+    let hasOffCost = false;
+    if (u) {
+      const i = Number(u.input ?? u.inputTokens ?? 0);
+      const o = Number(u.output ?? u.outputTokens ?? 0);
+      const c = Number(u.cached ?? u.cachedTokens ?? 0);
+      const t = Number(u.tokens ?? u.totalTokens ?? 0);
+      if (Number.isFinite(i) && i > 0) input += i;
+      if (Number.isFinite(o) && o > 0) output += o;
+      if (Number.isFinite(c) && c > 0) cached += c;
+      if (Number.isFinite(t) && t > 0) tokens += t;
+      else if (Number.isFinite(i + o) && i + o > 0) tokens += i + o;
+      const rep = Number(u.cost ?? u.costUsd);
+      if ((u.cost != null || u.costUsd != null) && Number.isFinite(rep)) {
+        cost = (cost ?? 0) + rep;
+        hasRepCost = true;
+      }
+      const offObj = u.officialCost && typeof u.officialCost === 'object' && !Array.isArray(u.officialCost) ? u.officialCost : null;
+      const off = Number(offObj ? offObj.amount : (u.officialCost ?? u.officialCostUsd));
+      if ((offObj?.amount != null || (!offObj && (u.officialCost != null || u.officialCostUsd != null))) && Number.isFinite(off)) {
+        officialCost = (officialCost ?? 0) + off;
+        hasOffCost = true;
+        if (offObj?.modelBasis === 'configured' || offObj?.configuredModelFallback) configuredFallbackRounds += 1;
+        else actualEstimateRounds += 1;
+      }
+      if (u.unpricedReason === 'alias-unpriced') {
+        unpricedReasons.add(u.unpricedModel ? `模型别名 ${u.unpricedModel} 无官价` : '模型别名无官价');
+      } else if (u.unpricedReason === 'model-missing') {
+        unpricedReasons.add('缺少模型证据');
+      }
     }
-    const off = Number(usage.officialCost ?? usage.officialCostUsd);
-    if (usage.officialCost != null || usage.officialCostUsd != null) {
-      if (Number.isFinite(off)) officialCost = (officialCost ?? 0) + off;
+    if (isRound && !noModel) {
+      modelRounds += 1;
+      const counts = u?.billing;
+      const exempt = Boolean(counts?.subscription && !counts.unknown && !counts.unavailable && !counts.priced);
+      const partialUnpriced = Boolean(counts && (counts.unknown || counts.unavailable));
+      if (!exempt && (!hasRepCost && (!hasOffCost || partialUnpriced))) {
+        missingCostRounds += 1;
+      }
     }
   };
+
   for (const run of Array.isArray(nodeRuns) ? nodeRuns : []) {
-    const key = run?.hub?.hubRun != null ? `hub:${run.hub.hubRun}` : run?.hub?.hubRunId != null ? `hub:${run.hub.hubRunId}` : run?.runId ? `run:${run.runId}` : null;
-    add(run?.usage || run?.publish?.usage, key);
+    if (!run || ['queued', 'claimed', 'running'].includes(String(run.status || ''))) continue;
+    const key = run?.hub?.hubRun != null
+      ? (run?.hub?.attemptIsolated && run?.hub?.attempt != null ? `hub:${run.hub.hubRun}#${run.hub.attempt}` : `hub:${run.hub.hubRun}`)
+      : run?.hub?.hubRunId != null
+        ? `hub-event:${run.hub.hubRunId}`
+        : run?.runId
+          ? `run:${run.runId}`
+          : null;
+    add(run?.usage || run?.publish?.usage, key, { isRound: true, noModel: Boolean(run?.usageNoModel) });
   }
-  add(rootRun?.publish?.usage || rootRun?.usage, null);
+  const rootUsage = rootRun?.publish?.usage || rootRun?.usage;
+  if (rootUsage) {
+    add(rootUsage, null, { isRound: false });
+  }
+
   const totalTokens = tokens || (input + output);
   const tokenPart = totalTokens > 0 ? `${totalTokens.toLocaleString('en-US')} Token` : '';
-  let usageText;
-  if (cost !== null) {
-    usageText = `$${cost.toFixed(2)}${officialCost !== null ? `（官价估算 $${officialCost.toFixed(2)}）` : ''}${tokenPart ? ` · ${tokenPart}` : ''}`;
-  } else if (officialCost !== null) {
-    usageText = `官价估算 $${officialCost.toFixed(2)}${tokenPart ? ` · ${tokenPart}` : ''}`;
-  } else if (tokenPart) {
-    usageText = `${tokenPart} · 费用未上报`;
-  } else {
-    usageText = '未知（费用未上报）';
+  const parts = [];
+  if (cost !== null) parts.push(`已上报 $${cost.toFixed(2)}`);
+  if (officialCost !== null) {
+    const basisNote = configuredFallbackRounds > 0
+      ? (actualEstimateRounds > 0 ? '（部分按配置模型）' : '（按配置模型）')
+      : '';
+    parts.push(`官价估算 $${officialCost.toFixed(2)}${basisNote}`);
   }
-  return { input, output, cached, tokens: totalTokens, cost, officialCost, usageText };
+  if (missingCostRounds > 0 && (cost !== null || officialCost !== null)) {
+    const reasonText = unpricedReasons.size ? `，${[...unpricedReasons].join('、')}` : '';
+    parts.push(`${missingCostRounds} 轮未上报（实际更高${reasonText}）`);
+  }
+  if (parts.length) {
+    if (tokenPart) parts.push(tokenPart);
+    return { input, output, cached, tokens: totalTokens, cost, officialCost, rounds: modelRounds, missingCostRounds, usageText: parts.join(' · ') };
+  }
+  const reasonSuffix = unpricedReasons.size ? `，${[...unpricedReasons].join('、')}` : '';
+  const missingLabel = missingCostRounds > 0 ? `${missingCostRounds} 轮费用未上报${reasonSuffix}` : `费用未上报${reasonSuffix}`;
+  const usageText = tokenPart ? `${tokenPart} · ${missingLabel}` : `未知（${missingLabel}）`;
+  return { input, output, cached, tokens: totalTokens, cost, officialCost, rounds: modelRounds, missingCostRounds, usageText };
 }
 
 function collectDeliverables(rootRun, extraDeliverables = []) {
@@ -965,10 +1019,47 @@ async function appendCloseoutToArchive({ runtimeRoot, sessionId, message, runId,
   return true;
 }
 
+async function enrichFinalReportNodeRuns({ nodeRuns = [], config = null, request = null } = {}) {
+  if (!Array.isArray(nodeRuns) || !nodeRuns.length || !config?.root) return nodeRuns;
+  const wanted = [...new Set(nodeRuns.map(r => r?.hub?.hubRun).filter(Number.isInteger))];
+  if (!wanted.length) return nodeRuns;
+  let adapters = {};
+  let models = {};
+  try {
+    const rulesFile = config.rulesFile || path.join(config.root, 'rules.json');
+    if (existsSync(rulesFile)) {
+      const opts = readRuleOptions({ ...config, rulesFile });
+      adapters = Object.fromEntries((opts.agents || []).map(a => [a.id, a.adapter]));
+      models = Object.fromEntries((opts.agents || []).filter(a => a.model).map(a => [a.id, a.model]));
+    }
+  } catch { /* rules.json 不可读时不阻断报告生成 */ }
+
+  let hubRuns = [];
+  const fetchFn = typeof request === 'function' ? request : (config.hubUrl ? hubRequest : null);
+  if (fetchFn) {
+    try {
+      hubRuns = await collectHubRuns(
+        before => fetchFn(config, '/v1/state' + (before == null ? '' : `?before=${before}`)),
+        wanted,
+        { maxPages: Math.max(12, wanted.length + 1) },
+      );
+    } catch { /* Hub 不可达时保留本地日志探针能力 */ }
+  }
+  const withHub = hubRuns.length ? withHubUsage({ nodeRuns }, hubRuns, models, adapters).nodeRuns : nodeRuns;
+  const withActual = withHub.map(nr => {
+    const hubRun = nr?.hub?.hubRun;
+    if (!Number.isInteger(hubRun) || nr.actualModel) return nr;
+    const actualModel = resolveRunModel({ root: config.root, runId: hubRun, terminal: !['queued', 'claimed', 'running'].includes(String(nr?.status || '')) });
+    return actualModel ? { ...nr, actualModel } : nr;
+  });
+  return attachOfficialCostToNodeRuns({ root: config.root, nodeRuns: withActual });
+}
+
 export async function deliverDagFinalReport({
   rootRun,
   store = null,
   config = null,
+  request = null,
   nodeRuns = null,
   deliverables = [],
   selfHealActions = [],
@@ -998,7 +1089,9 @@ export async function deliverDagFinalReport({
     const all = store.listRuns();
     allChildRuns = all.filter(r => r && r.nodeId !== ROOT_NODE && belongsToRoot(r, rootRun, all));
   }
-  const data = collectFinalReportData({ rootRun, nodeRuns: allChildRuns, deliverables, selfHealActions, now });
+  const hasModelChild = allChildRuns.some(r => r && !r.usageNoModel && !['queued', 'claimed', 'running'].includes(String(r.status || '')));
+  const enrichedChildRuns = await enrichFinalReportNodeRuns({ nodeRuns: allChildRuns, config, request });
+  const data = collectFinalReportData({ rootRun, nodeRuns: enrichedChildRuns, deliverables, selfHealActions, now });
   const reportPath = state.reportPath || finalReportPath(rootRun, { now });
 
   // 阶段 1：按 runId 幂等生成并落盘完整 Markdown 报告
@@ -1017,7 +1110,7 @@ export async function deliverDagFinalReport({
       finishedAt: data.finishedAt,
       durationText: data.durationText,
       usageText: data.usageText,
-      cost: data.usage.cost != null || data.usage.officialCost != null || data.usage.tokens > 0 ? data.usageText : null,
+      cost: data.usage.cost != null || data.usage.officialCost != null || data.usage.tokens > 0 || (hasModelChild && data.usage.missingCostRounds > 0) ? data.usageText : null,
       nodes: data.nodes,
       deliverables: data.deliverables,
       selfHealActions: data.selfHealActions,
@@ -1244,7 +1337,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
     }
     if (!rootRun.project || !existsSync(rootRun.project)) return;
     try {
-      await deliverFinalReport({ rootRun, store: runStore, config, deliverMessage, schedulingSessions, log });
+      await deliverFinalReport({ rootRun, store: runStore, config, request, deliverMessage, schedulingSessions, log });
     } catch (error) {
       log(`[dag-final-report] 终态报告交付异常 ${rootRun.runId}：${msg(error)}`);
     }

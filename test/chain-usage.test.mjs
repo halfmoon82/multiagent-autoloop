@@ -864,3 +864,52 @@ test('台账外部变更立即使缓存投影失效，且多签名投影缓存�
   assert.notStrictEqual(firstAgain, first, '超出缓存上限后最旧签名应被淘汰');
   assert.equal(firstAgain.byChain.get('v6-serial.json').cost, 99, '淘汰后重建结果仍准确');
 });
+
+test('R6 · #862：chain-usage 单轮部分 attempt 缺证据时累计已证官价估算并计入 missingCostRounds，配置模型回退同样入账', async t => {
+  const { root, store, hub, server, chainUsageOf } = await setup([['v6-serial.json', '/p/v6app']]);
+  t.after(async () => { await close(server); await close(hub.server); });
+
+  const rulesRaw = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8'));
+  rulesRaw.agents = {
+    claude: { use: 'claude', model: 'claude-opus-5-5' },
+    'agy-std': { use: 'hub-acp', command: ['/usr/local/bin/agy', 'acp', '--model', 'gemini-4-neon'], model: 'gemini-4-neon' },
+    patrol: { use: 'command', command: ['node', 'scan.mjs'] },
+  };
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify(rulesRaw));
+
+  // Run 10: 2 attempts，attempt 1 有完整官价证据 ($0.2525)，attempt 2 缺失 → 部分估算入账且该轮仍计 missingCostRounds=1
+  const dir10 = path.join(root, 'worker', 'runs', '10-1');
+  mkdirSync(dir10, { recursive: true });
+  writeFileSync(path.join(dir10, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir10, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-10-1',
+    billingUsage: {
+      version: 1,
+      provider: 'openai',
+      rows: [{ model: 'gpt-6.1-sol', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }],
+    },
+  }));
+
+  // Run 11: Antigravity 无实采模型但有 Token，按 rules.json 配置模型 gemini-4-neon 完整估算 ($0.37875) → missingCostRounds 不增
+  const dir11 = path.join(root, 'worker', 'runs', '11-1');
+  mkdirSync(dir11, { recursive: true });
+  writeFileSync(path.join(dir11, 'billing-snapshot.json'), JSON.stringify({ platform: 'antigravity', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir11, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-11-1',
+    finished: true,
+    billingUsage: { version: 1, provider: 'acp', sessionId: 's-11', rows: [], hubUsage: { input: 100_000, cached: 25_000, output: 10_000 } },
+  }));
+
+  store.runs = [
+    { ...finished(12, 'V6串行推进', null), agent: 'patrol' }, // 无模型轮不计 missingCostRounds
+    { ...finished(11, 'V6开发', null), agent: 'agy-std', attempts: 1 },
+    { ...finished(10, 'V6开发', null), agent: 'claude', attempts: 2 },
+  ];
+
+  const usage = await chainUsageOf();
+  assert.equal(usage.rounds, 3);
+  assert.ok(Math.abs(usage.officialCost - (0.2525 + 0.37875)) < 1e-9, `应累计部分估算与配置模型回退估算：${JSON.stringify(usage)}`);
+  assert.equal(usage.missingCostRounds, 1, '仅部分 attempt 缺证据的 run 10 计 1 轮未完整上报，无模型轮与完整估算轮不计');
+});

@@ -22,6 +22,7 @@ import {
   collectFinalReportData,
   startDagControllers,
 } from '../src/dag-runtime.mjs';
+import { attachOfficialCostToNodeRuns } from '../src/official-cost.mjs';
 import { nodeDoneEventsFromRoot, terminalReportEventFromRoot } from '../src/node-events.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { reviveNode } from '../src/dag-controller.mjs';
@@ -1069,4 +1070,172 @@ test('终态报告只读汇总节点回执诊断 receiptDiag（去敏有界）�
   const md = renderFinalReportMarkdown(data);
   assert.match(md, /advance-id-mismatch/);
   assert.ok(!md.includes('leak-in-report-123'));
+});
+
+test('R6 · #862：终态报告部分轮次缺证据时分别写已上报、官价估算与未上报轮数，无模型轮不计未上报，全缺写未知并给轮数', async t => {
+  const { runtimeRoot, project } = makeWorkspace(t);
+  const store = createRunStore({ directory: path.join(runtimeRoot, 'dag-runs') });
+
+  // 1) 三轮模型轮（一实报 $1.25、一仅 Token + 实采官价估算 $0.38、一全无）+ 一轮无模型轮
+  const partialRoot = seedRootRun(store, project, {
+    planId: 'plan-partial-cost',
+    status: 'done',
+    nodes: [
+      { id: 'n1', title: '实报节点' },
+      { id: 'n2', title: '估算节点' },
+      { id: 'n3', title: '缺证节点' },
+    ],
+    prs: [],
+    publish: {
+      nodes: {
+        n1: { state: 'accepted' },
+        n2: { state: 'accepted' },
+        n3: { state: 'accepted' },
+      },
+    },
+  });
+  const partialData = collectFinalReportData({
+    rootRun: partialRoot,
+    nodeRuns: [
+      { runId: 'nr-1', nodeId: 'n1', role: 'dev', status: 'done', hub: { hubRun: 901 }, usage: { input: 1000, output: 500, cost: 1.25 } },
+      { runId: 'nr-1-dup', nodeId: 'n1', role: 'review', status: 'done', hub: { hubRun: 901 }, usage: { input: 1000, output: 500, cost: 1.25 } },
+      { runId: 'nr-2', nodeId: 'n2', role: 'dev', status: 'done', hub: { hubRun: 902 }, usage: { input: 100_000, output: 10_000, officialCost: { amount: 0.37875, modelBasis: 'actual' }, billing: { priced: 1 } } },
+      { runId: 'nr-3', nodeId: 'n3', role: 'dev', status: 'done', hub: { hubRun: 903 }, usage: null },
+      { runId: 'nr-4', nodeId: 'n3', role: 'review', status: 'done', hub: { hubRun: 904 }, usageNoModel: true, usage: null },
+    ],
+  });
+  assert.equal(partialData.usage.cost, 1.25);
+  assert.ok(Math.abs(partialData.usage.officialCost - 0.37875) < 1e-9);
+  assert.equal(partialData.usage.missingCostRounds, 1, '重复 hubRun 去重且无模型轮不计入未上报');
+  assert.equal(partialData.usage.tokens, 111_500);
+  assert.equal(
+    partialData.usageText,
+    '已上报 $1.25 · 官价估算 $0.38 · 1 轮未上报（实际更高） · 111,500 Token',
+  );
+
+  // 2) 按配置模型回退估算时，usageText 标注「按配置模型」；别名无价目时写明原因并计入未上报
+  const fallbackData = collectFinalReportData({
+    rootRun: partialRoot,
+    nodeRuns: [
+      {
+        runId: 'nr-cfg', nodeId: 'n1', role: 'dev', status: 'done', hub: { hubRun: 911 },
+        usage: { input: 10_000, output: 1_000, officialCost: { amount: 0.505, modelBasis: 'configured' }, billing: { priced: 1 } },
+      },
+      {
+        runId: 'nr-alias', nodeId: 'n2', role: 'dev', status: 'done', hub: { hubRun: 912 },
+        usage: { input: 5_000, output: 500, billing: { unavailable: 1 }, unpricedReason: 'alias-unpriced', unpricedModel: 'gemini-4-neon-high' },
+      },
+    ],
+  });
+  assert.match(fallbackData.usageText, /官价估算 \$0\.51（按配置模型）/);
+  assert.match(fallbackData.usageText, /1 轮未上报（实际更高/);
+  assert.match(fallbackData.usageText, /无官价/);
+
+  // 3) 全部模型轮均缺证据时才写「未知」并给出轮数
+  const allMissingData = collectFinalReportData({
+    rootRun: partialRoot,
+    nodeRuns: [
+      { runId: 'nr-m1', nodeId: 'n1', role: 'dev', status: 'done', hub: { hubRun: 921 }, usage: null },
+      { runId: 'nr-m2', nodeId: 'n2', role: 'dev', status: 'done', hub: { hubRun: 922 }, usage: null },
+    ],
+  });
+  assert.equal(allMissingData.usage.missingCostRounds, 2);
+  assert.equal(allMissingData.usageText, '未知（2 轮费用未上报）');
+
+  // 4) deliverDagFinalReport 在节点自身未预填 usage 时从运行目录与 Hub 证据拉取实报、实采官价估算与未上报轮数
+  const rulesFile = path.join(runtimeRoot, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    agents: {
+      claude: { name: 'Claude', use: 'claude', model: 'claude-opus-5-5' },
+      'coord-acp-antigravity-tier-heavy': { name: 'AGY', use: 'hub-acp', command: ['/usr/local/bin/agy', 'acp', '--model', 'gemini-4-carbon'], model: 'gemini-4-carbon' },
+      patrol: { name: 'Patrol', use: 'command', command: ['node', 'scan.mjs'] },
+    },
+    rules: [],
+  }));
+  // Hub run 932: Antigravity ACP 仅有标准 Token 用量、无实采模型名 → 回退执行者配置模型 gemini-4-carbon 估算并标注
+  const dir932 = path.join(runtimeRoot, 'worker', 'runs', '932-1');
+  mkdirSync(dir932, { recursive: true });
+  writeFileSync(path.join(dir932, 'billing-snapshot.json'), JSON.stringify({ platform: 'antigravity', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir932, 'stdout-1.log'), JSON.stringify({
+    type: 'result', session: 'req-932', finished: true, text: 'ok',
+    billingUsage: { version: 1, provider: 'acp', sessionId: 's-932', rows: [], hubUsage: { input: 100_000, cached: 25_000, output: 10_000 } },
+  }));
+
+  const liveRoot = seedRootRun(store, project, { planId: 'plan-live-hub-report', status: 'queued' });
+  const r1 = store.createNodeRun(liveRoot.runId, { nodeId: 'passphrase-guard', role: 'dev' });
+  store.claim(r1.runId, { slot: 1 });
+  store.updateRun(r1.runId, { hub: { hubRunId: 1, hubRun: 931 } });
+  store.advance(r1.runId, {
+    advanceId: `${r1.runId}:passphrase-guard:dev:1:1`,
+    runId: r1.runId, nodeId: 'passphrase-guard', role: 'dev', generation: 1, attempt: 1,
+    outcome: 'done', detail: { prUrl: 'https://github.com/halfmoon82/nomoto/pull/895', commit: '932a10e', tests: 'ok' },
+  });
+  const r2 = store.createNodeRun(liveRoot.runId, { nodeId: 'final-report-delivery', role: 'dev' });
+  store.claim(r2.runId, { slot: 2 });
+  store.updateRun(r2.runId, { hub: { hubRunId: 2, hubRun: 932 } });
+  store.advance(r2.runId, {
+    advanceId: `${r2.runId}:final-report-delivery:dev:1:1`,
+    runId: r2.runId, nodeId: 'final-report-delivery', role: 'dev', generation: 1, attempt: 1,
+    outcome: 'done', detail: { prUrl: 'https://github.com/halfmoon82/nomoto/pull/908', commit: 'abcdef1', tests: 'ok' },
+  });
+  const r3 = store.createNodeRun(liveRoot.runId, { nodeId: 'final-report-delivery', role: 'review' });
+  store.claim(r3.runId, { slot: 1 });
+  store.updateRun(r3.runId, { hub: { hubRunId: 3, hubRun: 933 } });
+  store.advance(r3.runId, {
+    advanceId: `${r3.runId}:final-report-delivery:review:1:1`,
+    runId: r3.runId, nodeId: 'final-report-delivery', role: 'review', generation: 1, attempt: 1,
+    outcome: 'accepted', detail: { pr: 908, head: 'abcdef1', p0: 0, p1: 0, p2: 0, p3: 0, tests: 'ok' },
+  });
+  store.finishRoot(liveRoot.runId, 'done');
+
+  const fakeRequest = async (_cfg, endpoint) => {
+    if (String(endpoint).startsWith('/v1/state')) {
+      return {
+        runs: [
+          { id: 931, agent: 'claude', state: 'done', attempts: 1, finishedAt: '2026-12-11T05:30:00Z', usage: { input: 2000, output: 500, cost: 0.80 } },
+          { id: 932, agent: 'coord-acp-antigravity-tier-heavy', state: 'done', attempts: 1, finishedAt: '2026-12-11T05:40:00Z', usage: null },
+          { id: 933, agent: 'claude', state: 'done', attempts: 1, finishedAt: '2026-12-11T05:50:00Z', usage: null },
+        ],
+      };
+    }
+    return {};
+  };
+
+  const delivered = await deliverDagFinalReport({
+    rootRun: store.getRun(liveRoot.runId),
+    store,
+    config: { root: runtimeRoot, rulesFile },
+    request: fakeRequest,
+    deliverMessage: async () => {},
+  });
+  assert.equal(delivered.ok, true);
+  const reportMd = readFileSync(path.join(project, delivered.reportPath), 'utf8');
+  assert.match(reportMd, /已上报 \$0\.80/);
+  assert.match(reportMd, /官价估算 \$0\.51（按配置模型）/);
+  assert.match(reportMd, /1 轮未上报（实际更高）/);
+
+  // 5) 在表模型（如 gpt-6.2-sol）因长上下文缺会话明细无法计价时，报告仅记未上报，绝不误写「模型别名 gpt-6.2-sol 无官价」
+  const dir934 = path.join(runtimeRoot, 'worker', 'runs', '934-1');
+  mkdirSync(dir934, { recursive: true });
+  writeFileSync(path.join(dir934, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir934, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-934',
+    billingUsage: {
+      version: 1,
+      provider: 'openai',
+      sessionId: '99991111-2222-3333-4444-555566667777',
+      rows: [{ model: 'gpt-6.2-sol', usage: { input_tokens: 300_000, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 10_000 } }],
+    },
+  }));
+  const longCtxNodeRuns = attachOfficialCostToNodeRuns({
+    root: runtimeRoot,
+    homeDir: runtimeRoot,
+    nodeRuns: [
+      { runId: 'nr-long', nodeId: 'n1', role: 'dev', status: 'done', hub: { hubRun: 934 }, hubAttempts: 1, agent: 'codex' },
+    ],
+  });
+  const longCtxReport = collectFinalReportData({ rootRun: partialRoot, nodeRuns: longCtxNodeRuns });
+  assert.equal(longCtxReport.usage.missingCostRounds, 1);
+  assert.doesNotMatch(longCtxReport.usageText, /模型别名 gpt-6\.2-sol 无官价/);
 });

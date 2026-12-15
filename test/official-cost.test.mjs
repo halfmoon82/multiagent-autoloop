@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { attachOfficialCostToRuns, calculateCodexOfficialCost, probeCodexRun } from '../src/official-cost.mjs';
+import { attachOfficialCostToRuns, calculateCodexOfficialCost, probeCodexRun, runBilling } from '../src/official-cost.mjs';
 const payg = dir => writeFileSync(path.join(dir, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
 
 test('calculateCodexOfficialCost uses official Standard input, cached input and output rates', () => {
@@ -166,4 +166,255 @@ test('attachOfficialCostToRuns preserves Hub cost and annotates only completed C
   assert.equal(typeof missingCost.usage.officialCost.amount, 'number');
   assert.equal(reportedCost.usage.cost, 0.02);
   assert.equal(typeof reportedCost.usage.officialCost.amount, 'number');
+});
+
+test('R6 · #862：Codex 会话明细仅落在临时 root/codex-home/model-x/sessions 时也能按 thread_id 估算官价', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-codex-home-'));
+  const emptyHome = mkdtempSync(path.join(tmpdir(), 'official-cost-empty-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(emptyHome, { recursive: true, force: true }); });
+
+  const threadId = '77771111-2222-3333-4444-555566667777';
+  const dir = path.join(root, 'worker', 'runs', '701-1');
+  mkdirSync(dir, { recursive: true });
+  payg(dir);
+  writeFileSync(path.join(dir, 'stdout-1.log'), [
+    JSON.stringify({ type: 'thread.started', thread_id: threadId }),
+    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }),
+  ].join('\n'));
+
+  const isolatedSessionDir = path.join(root, 'codex-home', 'model-abcdef123456', 'sessions', '2026', '12', '15');
+  mkdirSync(isolatedSessionDir, { recursive: true });
+  writeFileSync(path.join(isolatedSessionDir, `rollout-${threadId}.jsonl`), '{"type":"session_meta","model":"gpt-6.1-sol"}\n');
+
+  const priced = probeCodexRun({ root, homeDir: emptyHome, runId: 701 });
+  assert.ok(priced, '应在 root/codex-home/model-*/sessions 下命中会话明细');
+  assert.equal(priced.amount, 0.2525);
+  assert.deepEqual(priced.models, ['gpt-6.1-sol']);
+});
+
+test('R6 · #862：估算模型优先每轮实采模型，缺实采回退 rules.json 配置具体模型并标注，别名无价目如实写原因不猜', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-model-fallback-'));
+  const emptyHome = mkdtempSync(path.join(tmpdir(), 'official-cost-fallback-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(emptyHome, { recursive: true, force: true }); });
+
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({
+    agents: {
+      'antigravity-tier-standard': { use: 'hub-acp', command: ['/usr/local/bin/agy', 'acp', '--model', 'gemini-4-neon'], model: 'gemini-4-neon' },
+      'coord-acp-antigravity-tier-standard': { use: 'hub-acp', command: ['hub-session', 'antigravity-tier-standard'], model: 'gemini-4-neon' },
+      'agy-alias': { use: 'hub-acp', command: ['/usr/local/bin/agy', 'acp', '--model', 'gemini-4-neon-high'], model: 'gemini-4-neon-high' },
+    },
+    rules: [],
+  }));
+
+  // 711: 实采模型 gemini-4-carbon 优先于执行者配置模型 gemini-4-neon
+  const dir711 = path.join(root, 'worker', 'runs', '711-1');
+  mkdirSync(dir711, { recursive: true });
+  writeFileSync(path.join(dir711, 'billing-snapshot.json'), JSON.stringify({ platform: 'antigravity', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir711, 'stdout-1.log'), [
+    JSON.stringify({ type: 'system', model: 'gemini-4-carbon' }),
+    JSON.stringify({
+      type: 'result', session: 'req-711', finished: true,
+      billingUsage: { version: 1, provider: 'acp', sessionId: 's-711', rows: [], hubUsage: { input: 100_000, cached: 25_000, output: 10_000 } },
+    }),
+  ].join('\n'));
+
+  // 712: 无实采模型 → 回退 rules.json 配置的具体模型 gemini-4-neon，标注 modelBasis='configured'
+  const dir712 = path.join(root, 'worker', 'runs', '712-1');
+  mkdirSync(dir712, { recursive: true });
+  writeFileSync(path.join(dir712, 'billing-snapshot.json'), JSON.stringify({ platform: 'antigravity', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir712, 'stdout-1.log'), JSON.stringify({
+    type: 'result', session: 'req-712', finished: true,
+    billingUsage: { version: 1, provider: 'acp', sessionId: 's-712', rows: [], hubUsage: { input: 100_000, cached: 25_000, output: 10_000 } },
+  }));
+
+  // 713: 配置为无官价别名 gemini-4-neon-high → 不猜测，保持 unavailable 并给出 unpricedReason
+  const dir713 = path.join(root, 'worker', 'runs', '713-1');
+  mkdirSync(dir713, { recursive: true });
+  writeFileSync(path.join(dir713, 'billing-snapshot.json'), JSON.stringify({ platform: 'antigravity', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir713, 'stdout-1.log'), JSON.stringify({
+    type: 'result', session: 'req-713', finished: true,
+    billingUsage: { version: 1, provider: 'acp', sessionId: 's-713', rows: [], hubUsage: { input: 100_000, cached: 25_000, output: 10_000 } },
+  }));
+
+  const now = '2026-12-15T01:00:00Z';
+  const projected = attachOfficialCostToRuns({
+    root,
+    homeDir: emptyHome,
+    runs: [
+      { id: 711, agent: 'coord-acp-antigravity-tier-standard', state: 'done', finishedAt: now, claimedAt: now, usage: null },
+      { id: 712, agent: 'coord-acp-antigravity-tier-standard', state: 'done', finishedAt: now, claimedAt: now, usage: null },
+      { id: 713, agent: 'agy-alias', state: 'done', finishedAt: now, claimedAt: now, usage: null },
+    ],
+  });
+
+  // gemini-4-carbon: (75_000 * 4 + 25_000 * 0.2 + 10_000 * 20) / 1e6 = 0.505
+  assert.equal(projected[0].usage.officialCost.amount, 0.505);
+  assert.equal(projected[0].usage.officialCost.modelBasis, 'actual');
+  assert.deepEqual(projected[0].usage.officialCost.models, ['gemini-4-carbon']);
+
+  // gemini-4-neon: (75_000 * 3 + 25_000 * 0.15 + 10_000 * 15) / 1e6 = 0.37875
+  assert.equal(projected[1].usage.officialCost.amount, 0.37875);
+  assert.equal(projected[1].usage.officialCost.modelBasis, 'configured');
+  assert.equal(projected[1].usage.officialCost.configuredModelFallback, true);
+  assert.deepEqual(projected[1].usage.officialCost.models, ['gemini-4-neon']);
+
+  // 别名无价目：绝不猜测费用，保留 unavailable 并记录原因
+  assert.equal(projected[2].usage.officialCost, undefined);
+  assert.deepEqual(projected[2].usage.billing, { unavailable: 1 });
+  assert.equal(projected[2].usage.unpricedReason, 'alias-unpriced');
+  assert.equal(projected[2].usage.unpricedModel, 'gemini-4-neon-high');
+});
+
+test('R6 · #862：runBilling 单轮部分 attempt 缺证据时仍返回已证 attempt 估算并如实记录缺失数', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-partial-attempt-'));
+  const emptyHome = mkdtempSync(path.join(tmpdir(), 'official-cost-partial-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(emptyHome, { recursive: true, force: true }); });
+
+  // Attempt 1：完整按量计价证据 ($0.2525)
+  const dir1 = path.join(root, 'worker', 'runs', '720-1');
+  mkdirSync(dir1, { recursive: true });
+  payg(dir1);
+  writeFileSync(path.join(dir1, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-720-1',
+    billingUsage: {
+      version: 1,
+      provider: 'openai',
+      rows: [{ model: 'gpt-6.1-sol', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }],
+    },
+  }));
+
+  // Attempt 2：按量快照但 stdout 为空（缺证据 -> unavailable）
+  const dir2 = path.join(root, 'worker', 'runs', '720-2');
+  mkdirSync(dir2, { recursive: true });
+  payg(dir2);
+
+  // Attempt 3：Hub 报告 attempts=3，但第 3 次目录缺失（缺快照 -> unknown）
+  const res = runBilling({ root, homeDir: emptyHome, runId: 720, attempts: 3 });
+  assert.ok(res.officialCost, '单轮部分 attempt 缺证据仍应返回已证部分估算');
+  assert.equal(res.officialCost.amount, 0.2525);
+  assert.equal(res.officialCost.partial, true);
+  assert.equal(res.officialCost.missingAttempts, 2);
+  assert.deepEqual(res.billing, { priced: 1, unavailable: 1, unknown: 1 });
+});
+
+test('R6 · #862：usage_update 兜底对带键更新按键覆盖并逐键累加、无键累计更新保留最新且不被上下文帧冲掉（与 Hub 口径一致）', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-usage-update-'));
+  const emptyHome = mkdtempSync(path.join(tmpdir(), 'official-cost-usage-update-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(emptyHome, { recursive: true, force: true }); });
+
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({
+    agents: {
+      'codex-acp': { use: 'hub-acp', command: ['/usr/local/bin/codex-acp', '--model', 'gpt-6.2-sol'], model: 'gpt-6.2-sol' },
+      'agy-acp': { use: 'hub-acp', command: ['/usr/local/bin/agy', 'acp', '--model', 'gemini-4-neon'], model: 'gemini-4-neon' },
+    },
+    rules: [],
+  }));
+
+  // 731: 带 messageId 的多消息更新（m1 分片更新 + m2 新增消息）必须按键合并累加为 101_000 / 10_100
+  const dir731 = path.join(root, 'worker', 'runs', '731-1');
+  mkdirSync(dir731, { recursive: true });
+  writeFileSync(path.join(dir731, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir731, 'stdout-1.log'), [
+    JSON.stringify({ type: 'usage_update', messageId: 'm1', usage: { input_tokens: 50_000, output_tokens: 2_000 } }),
+    JSON.stringify({ type: 'usage_update', messageId: 'm1', usage: { input_tokens: 100_000, output_tokens: 10_000 } }),
+    JSON.stringify({ type: 'usage_update', messageId: 'm2', usage: { input_tokens: 1_000, output_tokens: 100 } }),
+    JSON.stringify({ type: 'result', session: 'req-731', finished: true }),
+  ].join('\n'));
+
+  // 732: 无键累计更新取最后一条有效 Token 帧，且后续仅含 used/size 的上下文帧不得覆盖
+  const dir732 = path.join(root, 'worker', 'runs', '732-1');
+  mkdirSync(dir732, { recursive: true });
+  writeFileSync(path.join(dir732, 'billing-snapshot.json'), JSON.stringify({ platform: 'antigravity', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir732, 'stdout-1.log'), [
+    JSON.stringify({ sessionUpdate: 'usage_update', usage: { input_tokens: 40_000, cached_input_tokens: 10_000, output_tokens: 4_000 } }),
+    JSON.stringify({ sessionUpdate: 'usage_update', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, output_tokens: 10_000 } }),
+    JSON.stringify({ sessionUpdate: 'usage_update', used: 200_000, size: 1_000_000 }),
+    JSON.stringify({ type: 'result', session: 'req-732', finished: true }),
+  ].join('\n'));
+
+  const now = '2026-12-15T02:00:00Z';
+  const [keyedRun, cumulativeRun] = attachOfficialCostToRuns({
+    root,
+    homeDir: emptyHome,
+    runs: [
+      { id: 731, agent: 'codex-acp', state: 'done', finishedAt: now, claimedAt: now, usage: null },
+      { id: 732, agent: 'agy-acp', state: 'done', finishedAt: now, claimedAt: now, usage: null },
+    ],
+  });
+
+  // Hub 回填的 Token 与官价估算必须同源一致：gpt-6.2-sol (101_000 * 2 + 10_100 * 10) / 1e6 = 0.303
+  assert.equal(keyedRun.usage.input, 101_000);
+  assert.equal(keyedRun.usage.output, 10_100);
+  assert.ok(keyedRun.usage.officialCost, '带键 usage_update 兜底必须产出官价估算');
+  assert.ok(Math.abs(keyedRun.usage.officialCost.amount - 0.303) < 1e-12);
+
+  // gemini-4-neon: (75_000 * 3 + 25_000 * 0.15 + 10_000 * 15) / 1e6 = 0.37875
+  assert.equal(cumulativeRun.usage.input, 100_000);
+  assert.equal(cumulativeRun.usage.cached, 25_000);
+  assert.equal(cumulativeRun.usage.output, 10_000);
+  assert.ok(cumulativeRun.usage.officialCost, '无键累计 usage_update 兜底必须产出官价估算');
+  assert.ok(Math.abs(cumulativeRun.usage.officialCost.amount - 0.37875) < 1e-12);
+});
+
+test('R6 · #862：在表模型因长上下文缺会话明细或缓存细分缺失无法计价时不误标 alias-unpriced，仅表外模型标别名无官价', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-unpriced-reason-'));
+  const emptyHome = mkdtempSync(path.join(tmpdir(), 'official-cost-unpriced-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(emptyHome, { recursive: true, force: true }); });
+
+  // 741: rows 分支 gpt-6.2-sol（在价目表）但 input > 272_000 且无会话明细 → 不得误标 alias-unpriced
+  const dir741 = path.join(root, 'worker', 'runs', '741-1');
+  mkdirSync(dir741, { recursive: true });
+  payg(dir741);
+  writeFileSync(path.join(dir741, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-741',
+    billingUsage: {
+      version: 1,
+      provider: 'openai',
+      sessionId: '88881111-2222-3333-4444-555566667777',
+      rows: [{ model: 'gpt-6.2-sol', usage: { input_tokens: 300_000, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 10_000 } }],
+    },
+  }));
+
+  // 742: rows 分支 gpt-6.2-sol-fast（不在价目表）→ 如实标 alias-unpriced
+  const dir742 = path.join(root, 'worker', 'runs', '742-1');
+  mkdirSync(dir742, { recursive: true });
+  payg(dir742);
+  writeFileSync(path.join(dir742, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-742',
+    billingUsage: {
+      version: 1,
+      provider: 'openai',
+      rows: [{ model: 'gpt-6.2-sol-fast', usage: { input_tokens: 10_000, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 1_000 } }],
+    },
+  }));
+
+  // 743: hubUsage 分支 gpt-6.2-sol（在价目表）因 input > 272_000 无法按短上下文估价 → 同样不得误标 alias-unpriced
+  const dir743 = path.join(root, 'worker', 'runs', '743-1');
+  mkdirSync(dir743, { recursive: true });
+  writeFileSync(path.join(dir743, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir743, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-743',
+    billingUsage: { version: 1, provider: 'acp', rows: [], hubUsage: { input: 300_000, output: 10_000 } },
+  }));
+
+  const r741 = runBilling({ root, homeDir: emptyHome, runId: 741, attempts: 1 });
+  assert.equal(r741.officialCost, undefined);
+  assert.deepEqual(r741.billing, { unavailable: 1 });
+  assert.equal(r741.unpricedReason, undefined);
+  assert.equal(r741.unpricedModel, undefined);
+
+  const r742 = runBilling({ root, homeDir: emptyHome, runId: 742, attempts: 1 });
+  assert.equal(r742.officialCost, undefined);
+  assert.deepEqual(r742.billing, { unavailable: 1 });
+  assert.equal(r742.unpricedReason, 'alias-unpriced');
+  assert.equal(r742.unpricedModel, 'gpt-6.2-sol-fast');
+
+  const r743 = runBilling({ root, homeDir: emptyHome, runId: 743, attempts: 1, configuredModel: 'gpt-6.2-sol' });
+  assert.equal(r743.officialCost, undefined);
+  assert.deepEqual(r743.billing, { unavailable: 1 });
+  assert.equal(r743.unpricedReason, undefined);
 });
