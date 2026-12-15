@@ -25,7 +25,25 @@ export const DAG_STATUS_LABELS = Object.freeze({
   queued: '排队中', claimed: '运行中', running: '运行中', done: '已完成',
   cancelled: '已取消', abandoned: '已放弃', blocked_unknown: '失联待核实', gated: '等待人工决策',
 });
-export const dagStatusLabel = status => DAG_STATUS_LABELS[status] || statusLabel(status);
+// gated 闸门原因分类（#1003）：纯工程闸门（测试未过、重试用尽、派发错配、无合法回执、槽位隔离等）
+// 显示「调度处理中」，仅需主人决策或已升级给主人的闸门保留「等待人工决策」；网页与 App 共用同一判定。
+const HUMAN_DECISION_GATE_RE = /(?:^|[:_\-\s])(?:owner|human|manual|user)[-_ ]?(?:decision|approval)|decision[-_ ]?required|needs[-_ ]?decision|approval[-_ ]?required|sensitive[-_ ]?path|credentials|auth[-_ ]?required|人工决策|主人决策|需要决策|需人工|等待人工决策|需主人|人工确认|人工授权/i;
+const ENGINEERING_GATE_RE = /^(?:verify[-_ ]?failed|outcome:|no[-_ ]?valid[-_ ]?advance|quarantine|cancelled|nothing[-_ ]?to[-_ ]?publish|design[-_ ]?deviation|waiting[-_ ]?unverifiable(?::|$)|auto[-_ ]?escalated(?::|$)|attempts?[-_ ]?exhausted|retr(?:y|ies)[-_ ]?exhausted|max[-_ ]?attempts|dispatch[-_ ]?(?:mismatch|failed|error)|rule[-_ ]?mismatch|plan[-_ ]?mismatch|timeout|stalled|rate[-_ ]?limit|quota)|verify[-_ ]?failed|测试未过|验证失败|重试用尽|重试耗尽|派发错配|派发失败|无合法回执|回执失败|无可发布|超时|频限/i;
+export function isHumanDecisionGate(gateReason) {
+  const raw = String(gateReason ?? '').trim();
+  return Boolean(raw) && HUMAN_DECISION_GATE_RE.test(raw);
+}
+export function isEngineeringGate(gateReason) {
+  const raw = String(gateReason ?? '').trim();
+  if (!raw || HUMAN_DECISION_GATE_RE.test(raw)) return false;
+  return ENGINEERING_GATE_RE.test(raw);
+}
+export function gateStatusLabel(gateReason) {
+  return isEngineeringGate(gateReason) ? '调度处理中' : '等待人工决策';
+}
+export const dagStatusLabel = (status, gateReason = '') => (
+  status === 'gated' ? gateStatusLabel(gateReason) : (DAG_STATUS_LABELS[status] || statusLabel(status))
+);
 
 export const CARD_STATE_LABELS = Object.freeze({ open: '待处理', decided: '已回答', closed: '已结案' });
 export const cardStateLabel = state => CARD_STATE_LABELS[state] || state || '未知';

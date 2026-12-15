@@ -181,13 +181,33 @@ test('等待态文案：缺 dueAt 如实显示待调度会话接手，不编造�
 
 test('gate 文案区分「真失败满次」与「无合法回执满次」，后者提示查看 worker 汇报原文（#455 配套）', () => {
   const [real] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: 'outcome:failed' } }));
-  assert.match(real.summary, /真失败满次/);
+  assert.equal(real.status.label, '调度处理中');
+  assert.match(real.summary, /^调度处理中：真失败满次/);
   assert.doesNotMatch(real.summary, /无合法回执/);
   const [noAdvance] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: 'no-valid-advance' } }));
-  assert.match(noAdvance.summary, /无合法回执满次/);
+  assert.equal(noAdvance.status.label, '调度处理中');
+  assert.match(noAdvance.summary, /^调度处理中：无合法回执满次/);
   assert.match(noAdvance.summary, /worker 汇报原文/);
   const [other] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: 'quarantine' } }));
-  assert.match(other.summary, /等待人工决策：quarantine/, '未识别的 gate 原因保留原文');
+  assert.equal(other.status.label, '调度处理中');
+  assert.match(other.summary, /^调度处理中：quarantine/, '工程类 gate 原因保留原文并标「调度处理中」');
+});
+
+test('gated 按 gateReason 区分工程类（调度处理中）与需主人决策类（等待人工决策）（#1003）', () => {
+  for (const reason of ['verify-failed', 'attempts-exhausted', '重试用尽', 'dispatch-mismatch', '派发错配', 'auto-escalated: CHANGE_APPROACH_REQUIRED']) {
+    assert.equal(nodeStatus('gated', reason).label, '调度处理中', reason);
+    assert.equal(nodeStatus('gated', reason).kind, 'blocked', reason);
+    const [node] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: reason } }));
+    assert.equal(node.status.label, '调度处理中', reason);
+    assert.equal(node.summary, `调度处理中：${reason}`, reason);
+    assert.doesNotMatch(node.summary, /等待人工决策/, reason);
+  }
+  for (const reason of ['owner-decision', 'manual-decision', 'sensitive-path', '需要主人决策：选择计费口径']) {
+    assert.equal(nodeStatus('gated', reason).label, '等待人工决策', reason);
+    const [node] = buildDagNodes(waitingDetail({ w: { state: 'gated', gateReason: reason } }));
+    assert.equal(node.status.label, '等待人工决策', reason);
+    assert.equal(node.summary, `等待人工决策：${reason}`, reason);
+  }
 });
 
 test('等待态文案：dueAt 连续未推进转人工的等待如实显示，不再显示已约自动复活（#455 P2-1 配套）', () => {

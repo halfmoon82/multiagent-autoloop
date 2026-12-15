@@ -90,7 +90,7 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
       const progress = progressById.get(run.runId);
       if (error.status === 404 && isDagActive(run) && progress?.nodes?.length) return { run, progress };
       if (isDagActive(run)) {
-        if (prevDetail) return prevDetail;
+        if (prevDetail && !prevDetail.summaryOnly) return prevDetail;
         if (progress?.nodes?.length) return { run, progress };
         return null;
       }
@@ -160,6 +160,21 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     if (found.summaryOnly) void loadRunDetail(id);
     return true;
   }
+  // #1003：单次刷新只对在途 run 拉详情，终态 run 用列表字段渲染已归档，点开才经 loadRunDetail 按需拉取。
+  async function fetchActiveDetails(runs, { progressById, prevById, dagVisible, forceDetail }) {
+    const activeRunIds = new Set(runs.filter(run => isDagActive(run)).map(run => run.runId));
+    return Promise.all(runs.map(async run => {
+      const prev = prevById.get(run.runId) || null;
+      if (activeRunIds.has(run.runId)) return await fetchDetailFor(run, progressById, prev);
+      const cached = s.detailCache.get(run.runId);
+      const isSelectedVisible = dagVisible && !s.serialDetail && run.runId === s.selectedRun;
+      if ((!forceDetail || !isSelectedVisible) && cacheKeyMatches(cached, run)) return cached.detail;
+      if (isSelectedVisible && (forceDetail || !s.detailErrors.has(run.runId))) {
+        return await fetchDetailFor(run, progressById, prev);
+      }
+      return { run, summaryOnly: true };
+    }));
+  }
   async function refreshDag({ forceDetail = false } = {}) {
     syncProjects();
     if (s.loading) return; s.loading = true;
@@ -172,17 +187,7 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
       for (const id of [...s.detailCache.keys()]) if (!liveIds.has(id)) s.detailCache.delete(id);
       for (const id of [...s.detailErrors.keys()]) if (!liveIds.has(id)) s.detailErrors.delete(id);
       const dagVisible = $('view-dag')?.hidden === false;
-      const details = await Promise.all(runs.map(async run => {
-        const prev = prevById.get(run.runId) || null;
-        if (isDagActive(run)) return await fetchDetailFor(run, progressById, prev);
-        const cached = s.detailCache.get(run.runId);
-        const isSelectedVisible = dagVisible && !s.serialDetail && run.runId === s.selectedRun;
-        if (!forceDetail && cacheKeyMatches(cached, run)) return cached.detail;
-        if (isSelectedVisible && (forceDetail || !s.detailErrors.has(run.runId))) {
-          return await fetchDetailFor(run, progressById, prev);
-        }
-        return { run, summaryOnly: true };
-      }));
+      const details = await fetchActiveDetails(runs, { progressById, prevById, dagVisible, forceDetail });
       s.details = details.filter(Boolean).sort((a, b) => String(b.run.createdAt).localeCompare(String(a.run.createdAt))); s.failed = ''; s.loaded = true;
       s.creations = Array.isArray(list.creations) ? list.creations : [];
     } catch (error) { s.failed = error.message; }
