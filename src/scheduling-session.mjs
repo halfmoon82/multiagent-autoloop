@@ -437,6 +437,8 @@ function defaultReviewDispatch(hubConfig) {
   return { lookupPr, post: event => postReviewRequestEvent(hubConfig(), event), readRules };
 }
 
+const PLAN_APPROVED_NOTIFY_TEXT = '【控制台】主人已在界面确认计划并放行落盘：现在可以写工作区，请按 AGENTS.md §10 立即落盘并登记 GitHub 事项';
+
 export class SchedulingSessionManager {
   constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined } = {}) {
     this.cwd = path.resolve(cwd);
@@ -2049,10 +2051,52 @@ ${manifest}`;
       if (record.use === 'acp' && record.model) await this.#verifyAcpModel(record);
     }
     catch (error) { this.#recordRuntimeValidation(record, false, error); throw error; }
+    if (record.planApproved) return toPublicSession(record);
     record.planApproved = true;
     record.updatedAt = this.now().toISOString();
     this.#persist(record);
-    return toPublicSession(record);
+    const notifyError = this.#deliverPlanApprovedNotice(record);
+    return { ...toPublicSession(record), ...(notifyError ? { notifyError } : {}) };
+  }
+
+  // 首次放行成功后自动告知设计会话：空闲即刻发轮，运行中排进队列不打断当前回复，转录标明来自控制台。
+  // 投递失败不回滚放行状态，仅记日志并把 notifyError 带回调用方。
+  #deliverPlanApprovedNotice(record) {
+    if (record.closed || ['closing', 'closed'].includes(record.status) || this.sessions.get(record.id) !== record) return null;
+    try {
+      if (record.status === 'error') throw new Error(record.error ? `会话处于异常状态（${record.error}）` : '会话处于异常状态');
+      if (!record.connection?.agent || !record.sessionId) throw new Error('会话连接已断开');
+      if (record.child?.stdin?.writableEnded || record.child?.stdin?.destroyed) throw new Error('会话输入通道已关闭');
+      this.#assertNotRestarting();
+      this.#checkWorkspace(record);
+      if (record.status === 'idle') {
+        this.#pushMessage(record, 'system', PLAN_APPROVED_NOTIFY_TEXT);
+        const message = record.messages.at(-1);
+        try {
+          this.#runTurn(record, PLAN_APPROVED_NOTIFY_TEXT);
+        } catch (error) {
+          record.messages = record.messages.filter(entry => entry !== message);
+          record.updatedAt = this.now().toISOString();
+          this.#persist(record);
+          throw error;
+        }
+        return null;
+      }
+      record.queue.push({
+        id: randomUUID(),
+        text: PLAN_APPROVED_NOTIFY_TEXT,
+        at: this.now().toISOString(),
+        system: true,
+        transcriptRole: 'system',
+      });
+      record.updatedAt = this.now().toISOString();
+      this.#persist(record);
+      return null;
+    } catch (error) {
+      const notifyError = safeMessage(error);
+      console.error(`[approve-plan] 会话 ${record.id.slice(0, 8)} 放行通知投递失败：${notifyError}`);
+      return notifyError;
+    }
   }
 
   async dispatchPlan(id, { planId = null, source = 'web', store = null } = {}) {
@@ -3145,6 +3189,8 @@ ${manifest}`;
       if (!next.system) {
         if (!isCloseoutNudge(next.text)) this.#startTaskTitle(record, next.text);
         this.#pushMessage(record, 'user', next.text);
+      } else if (next.transcriptRole) {
+        this.#pushMessage(record, next.transcriptRole, next.text);
       }
       this.#runTurn(record, next.promptNote ? `${next.text}${next.promptNote}` : next.text);
       break;

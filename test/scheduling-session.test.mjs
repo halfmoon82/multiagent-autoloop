@@ -1528,3 +1528,147 @@ test('#935 Hub 调度会话连续发两条消息时维护 pendingEventIds，前�
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('design approvePlan: 空闲首次放行后自动发送控制台放行通知轮，转录标明来自控制台，重复放行不再发', async () => {
+  const fake = controlledAdapter();
+  const home = mkdtempSync(path.join(tmpdir(), 'approve-notify-idle-'));
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    spawnFn: () => fake.process,
+    archiveRoot: home,
+  });
+  try {
+    const started = await manager.start({ kind: 'design', prompt: '请设计方案并拆解 DAG', project: fixtureProject('owner-alpha/design-idle') });
+    await waitFor(() => fake.prompts.length === 1);
+    fake.endTurn(fake.prompts[0], '计划已定稿');
+    await waitFor(() => manager.list()[0]?.status === 'idle');
+
+    const approved = await manager.approvePlan(started.id);
+    assert.equal(approved.planApproved, true);
+    assert.equal(approved.notifyError, undefined);
+    await waitFor(() => fake.prompts.length === 2);
+
+    const notifyPrompt = fake.prompts[1].params.prompt[0].text;
+    assert.match(notifyPrompt, /^【控制台】/, '放行通知必须标明来自控制台');
+    assert.match(notifyPrompt, /放行落盘/);
+    assert.match(notifyPrompt, /AGENTS\.md §10/);
+
+    const systemNotices = approved.messages.filter(m => m.role === 'system' && m.text.startsWith('【控制台】'));
+    assert.equal(systemNotices.length, 1, '转录里有一条 role=system 的控制台放行通知');
+    assert.equal(systemNotices[0].text, notifyPrompt);
+    assert.equal(approved.messages.filter(m => m.role === 'user' && m.text.includes('放行落盘')).length, 0, '不得冒充主人原话');
+
+    fake.endTurn(fake.prompts[1], '已落盘并登记 GitHub 事项');
+    await waitFor(() => manager.list()[0]?.status === 'idle');
+
+    const again = await manager.approvePlan(started.id);
+    assert.equal(again.planApproved, true);
+    assert.equal(again.notifyError, undefined);
+    assert.equal(fake.prompts.length, 2, '重复放行不得再次发送通知轮');
+    assert.equal(again.messages.filter(m => m.role === 'system' && m.text.startsWith('【控制台】')).length, 1, '重复放行不得重复写转录');
+  } finally {
+    await manager.close(manager.list()[0]?.id).catch(() => {});
+    manager.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('design approvePlan: 会话正在回复时放行通知进入队列且不打断当前轮，本轮结束后发出', async () => {
+  const fake = controlledAdapter();
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    spawnFn: () => fake.process,
+  });
+  try {
+    const started = await manager.start({ kind: 'design', prompt: '设计并拆解任务', project: fixtureProject('owner-alpha/design-busy') });
+    await waitFor(() => fake.prompts.length === 1);
+    assert.equal(manager.list()[0].status, 'running');
+
+    const approved = await manager.approvePlan(started.id);
+    assert.equal(approved.planApproved, true);
+    assert.equal(approved.notifyError, undefined);
+    assert.equal(approved.status, 'running', '正在回复时不得打断当前轮');
+    assert.equal(fake.prompts.length, 1, '当前轮未结束前不得抢发通知轮');
+    assert.equal(fake.requests.filter(r => r.method === 'session/cancel').length, 0, '不得向适配器发 session/cancel');
+    assert.equal(approved.queuedCount, 0, '控制台通知不算主人排队消息');
+
+    // 主人清空草稿队列不应把控制台放行通知清掉
+    await manager.clearQueued(started.id);
+
+    fake.endTurn(fake.prompts[0], '这是定稿说明');
+    await waitFor(() => fake.prompts.length === 2);
+    const notifyPrompt = fake.prompts[1].params.prompt[0].text;
+    assert.match(notifyPrompt, /^【控制台】/);
+    assert.match(notifyPrompt, /放行落盘/);
+
+    fake.endTurn(fake.prompts[1], '已完成落盘');
+    await waitFor(() => manager.list()[0]?.status === 'idle');
+    const roles = manager.list()[0].messages.map(m => `${m.role}:${m.text.slice(0, 5)}`);
+    assert.equal(roles[1], 'agent:这是定稿说');
+    assert.equal(roles[2], 'system:【控制台】');
+    assert.equal(roles[3], 'agent:已完成落盘');
+  } finally {
+    await manager.close(manager.list()[0]?.id).catch(() => {});
+    manager.dispose();
+  }
+});
+
+test('design approvePlan: 放行失败时不发送放行通知', async () => {
+  const fake = fakeAcp({ permissions: [], collaborationMismatch: true });
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    spawnFn: () => fake.child,
+  });
+  try {
+    const started = await manager.start({ kind: 'design', prompt: '设计方案', project: fixtureProject('owner-alpha/design-fail') });
+    await waitFor(() => manager.list()[0]?.status === 'idle');
+    const promptCountBefore = fake.requests.filter(r => r.method === 'session/prompt').length;
+
+    await assert.rejects(() => manager.approvePlan(started.id), /协作模式/);
+    const current = manager.list()[0];
+    assert.equal(current.planApproved, false);
+    assert.equal(fake.requests.filter(r => r.method === 'session/prompt').length, promptCountBefore, '放行失败不得发通知轮');
+    assert.equal(current.messages.filter(m => m.role === 'system').length, 0);
+  } finally {
+    manager.dispose();
+  }
+});
+
+test('design approvePlan: 投递失败时不回滚放行，返回 notifyError 并记日志', async () => {
+  const fake = fakeAcp({ permissions: [], promptError: 'upstream turn error' });
+  const home = mkdtempSync(path.join(tmpdir(), 'approve-notify-err-'));
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    spawnFn: () => fake.child,
+    archiveRoot: home,
+  });
+  const errors = [];
+  const originalError = console.error;
+  console.error = (...args) => { errors.push(args.map(String).join(' ')); };
+  try {
+    const started = await manager.start({ kind: 'design', prompt: '设计方案', project: fixtureProject('owner-alpha/design-notify-err') });
+    await waitFor(() => manager.list()[0]?.status === 'error');
+    const promptCountBefore = fake.requests.filter(r => r.method === 'session/prompt').length;
+
+    const approved = await manager.approvePlan(started.id);
+    assert.equal(approved.planApproved, true, '投递失败不得回滚放行状态');
+    assert.equal(typeof approved.notifyError, 'string');
+    assert.ok(approved.notifyError.length > 0, '返回结果必须包含 notifyError');
+    assert.equal(manager.list()[0].planApproved, true, '会话列表照常显示已放行');
+    assert.equal(fake.requests.filter(r => r.method === 'session/prompt').length, promptCountBefore, '无法投递时不再发 prompt');
+    assert.equal(approved.messages.filter(m => m.role === 'system' && m.text.startsWith('【控制台】')).length, 0, '未送达时不写假转录');
+    assert.ok(errors.some(line => line.includes('放行通知投递失败')), '投递失败必须记录日志');
+  } finally {
+    console.error = originalError;
+    manager.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
