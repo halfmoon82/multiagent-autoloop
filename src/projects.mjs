@@ -639,11 +639,11 @@ export function readExcludedProjectPaths(config = {}, rules = []) {
     const cwd = rule?.cwd;
     if (!cwd || typeof cwd !== 'string' || /[\x00-\x1f\x7f]/.test(cwd)) continue;
     const key = path.resolve(cwd);
-    const valid = isValidGitWorkspace(key);
-    const real = valid ? realOf(key) : key;
+    if (!isValidGitWorkspace(key)) continue;
+    const real = realOf(key);
     if (!approvedReals.has(real)) {
       excluded.add(key);
-      if (valid) excluded.add(real);
+      excluded.add(real);
     }
   }
   return [...excluded];

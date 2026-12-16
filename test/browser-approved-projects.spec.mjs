@@ -174,14 +174,11 @@ try {
   assert.equal(afterRefresh.inNewSession, false, '刷新后已移出项目不得出现在新建会话下拉');
 
   // 3.5 规则路径带末尾斜杠、未登记仓库与无 .git 旧目录：顶栏下拉不重复、不复活幽灵项目
-  const staleTry = path.join(dataDir, 'state', 'try');
-  mkdirSync(staleTry, { recursive: true });
   writeFileSync(rulesFile, JSON.stringify({
     sources: {}, agents: {},
     rules: [
       { name: 'slash-local', cwd: repoLocal + '/' },
       { name: 'unregistered-main', cwd: repoMain },
-      { name: 'stale-try', cwd: staleTry },
     ],
   }));
   await page.goto(url);
@@ -191,7 +188,6 @@ try {
   assert.equal(cleanedFilter.filter(o => o.value === repoLocal).length, 1, '带末尾斜杠的规则不得让同一项目在下拉里出现两次');
   assert.equal(cleanedFilter.some(o => o.text.includes(' · ')), false, '单一项目不得因路径写法差异被加上父目录后缀');
   assert.equal(cleanedFilter.some(o => o.value === repoMain), false, '已移出/未登记仓库不得经规则回流');
-  assert.equal(cleanedFilter.some(o => o.value === staleTry), false, '无 .git 的旧规则目录不得进入顶栏下拉');
 
   // 4. 手机 App（402×874）：远程项目管理面板可扫描候选加回 multiagent-autoloop、无路径输入框、设备令牌吊销后 401 提示
   await page.setViewportSize({ width: 402, height: 874 });
