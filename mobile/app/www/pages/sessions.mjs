@@ -146,7 +146,7 @@ export function previewProjectPaths(name) {
  * success / invalid（名称非法）/ local-error（本地失败，未产生变更）/ remote-error（远端失败，本地保留可重试）/ network-error。
  * 不抛异常：界面按结局就地展示。
  */
-export async function requestProjectCreate(client, { name, retryRemote = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
+export async function requestProjectCreate(client, { name, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
   const clean = String(name ?? '').trim();
   const check = validateProjectName(clean);
   if (!check.ok) return { status: 'invalid', message: check.message };
@@ -160,7 +160,13 @@ export async function requestProjectCreate(client, { name, retryRemote = false, 
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
       // 子选项依赖父选项：只有 agentsMd 严格为 true 才带 directDeploy；缺省不带字段，与旧请求逐字一致。
-      body: JSON.stringify(retryRemote ? { name: clean, retryRemote: true } : agentsMd === true ? { name: clean, agentsMd: true, directDeploy: directDeploy === true } : { name: clean }),
+      body: JSON.stringify(
+        retryWiring
+          ? { name: clean, retryWiring: true }
+          : (retryRemote
+            ? { name: clean, retryRemote: true }
+            : (agentsMd === true ? { name: clean, agentsMd: true, directDeploy: directDeploy === true } : { name: clean })),
+      ),
     });
   } catch { return { status: 'network-error', message: '无法连接控制台，操作未提交，请重试' }; }
   let payload = {};
@@ -172,6 +178,16 @@ export async function requestProjectCreate(client, { name, retryRemote = false, 
   }
   const message = String(payload?.error || `操作失败（${response.status}），请重试`);
   if (payload?.kind === 'validation') return { status: 'invalid', message };
+  if (payload?.kind === 'wiring') {
+    const project = payload.project?.path ? { name: String(payload.project.name || clean), path: String(payload.project.path) } : null;
+    return {
+      status: 'wiring-error',
+      message,
+      retryable: payload.retryable !== false,
+      project,
+      remoteUrl: payload?.remote?.url ? String(payload.remote.url) : null,
+    };
+  }
   if (payload?.kind === 'remote') {
     const project = payload.project?.path ? { name: String(payload.project.name || clean), path: String(payload.project.path) } : null;
     return { status: 'remote-error', message, retryable: payload.retryable !== false, project };
@@ -2347,7 +2363,7 @@ export function mount(ctx) {
   }
 
   // ---- 新建项目（app-project-create） ----
-  const pc = { busy: false, retryName: null, closeTimer: null };
+  const pc = { busy: false, retryName: null, retryMode: null, closeTimer: null };
   const pcShow = (el, text) => { el.textContent = text || ''; el.hidden = !text; };
   const pcClearMessages = () => {
     pcShow(pcOk, ''); pcShow(pcErr, ''); pcShow(pcBusy, '');
@@ -2377,7 +2393,7 @@ export function mount(ctx) {
   };
   const openProjectCreate = () => {
     if (pc.closeTimer) { clearTimeout(pc.closeTimer); pc.closeTimer = null; }
-    pc.busy = false; pc.retryName = null;
+    pc.busy = false; pc.retryName = null; pc.retryMode = null;
     pcName.value = ''; pcAgents.checked = false; pcDeploy.checked = false;
     pcClearMessages();
     pcSubmit.textContent = '创建项目';
@@ -2427,19 +2443,32 @@ export function mount(ctx) {
     if (pc.busy) return;
     const name = pcName.value.trim();
     if (!validateProjectName(name).ok) { pcRefresh(); return; }
-    const retry = pc.retryName === name;
+    const isRetry = pc.retryName === name;
+    const retryWiring = isRetry && pc.retryMode === 'wiring';
+    const retryRemote = isRetry && pc.retryMode !== 'wiring';
     pc.busy = true;
     pcClearMessages();
-    pcShow(pcBusy, retry ? '正在重试关联远端（创建远端 → 推送）…' : '正在创建（本地 → 远端 → 推送）…');
+    pcShow(pcBusy, retryWiring
+      ? '正在补齐后台规则接线（零远端 Git 操作）…'
+      : (retryRemote ? '正在重试关联远端（创建远端 → 推送）…' : '正在创建（本地 → 远端 → 推送）…'));
     pcRefresh();
-    const outcome = await requestProjectCreate(ctx.client, { name, retryRemote: retry, agentsMd: pcAgents.checked, directDeploy: pcAgents.checked && pcDeploy.checked });
+    const outcome = await requestProjectCreate(ctx.client, {
+      name,
+      retryRemote,
+      retryWiring,
+      agentsMd: pcAgents.checked,
+      directDeploy: pcAgents.checked && pcDeploy.checked,
+    });
     pc.busy = false;
     pcShow(pcBusy, '');
     if (outcome.status === 'success') {
       pc.retryName = null;
+      pc.retryMode = null;
       adoptCreatedProject(outcome.project);
       ctx.hooks?.haptic?.success?.();
-      pcShow(pcOk, `✓ 创建成功：本地 + GitHub 私有远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
+      pcShow(pcOk, retryWiring
+        ? `✓ 规则接线已补齐：${outcome.project.name} 已保留在项目列表并选中。`
+        : `✓ 创建成功：本地 + GitHub 私有远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
       if (outcome.remoteUrl && /^https:\/\/github\.com\//.test(outcome.remoteUrl)) {
         pcRemoteLink.href = outcome.remoteUrl;
         pcRemoteLink.textContent = outcome.remoteUrl.replace(/^https:\/\//, '');
@@ -2450,10 +2479,25 @@ export function mount(ctx) {
       pc.closeTimer = setTimeout(() => { pc.closeTimer = null; closeProjectCreate(); }, 1500);
       return;
     }
+    if (outcome.status === 'wiring-error') {
+      if (outcome.project) adoptCreatedProject(outcome.project);
+      if (outcome.remoteUrl && /^https:\/\/github\.com\//.test(outcome.remoteUrl)) {
+        pcRemoteLink.href = outcome.remoteUrl;
+        pcRemoteLink.textContent = outcome.remoteUrl.replace(/^https:\/\//, '');
+        pcRemoteLink.hidden = false;
+      }
+      pc.retryName = outcome.retryable ? name : null;
+      pc.retryMode = outcome.retryable ? 'wiring' : null;
+      pcShow(pcErr, `✗ ${outcome.message}`);
+      pcRefresh();
+      if (outcome.retryable) pcSubmit.textContent = '补齐规则接线';
+      return;
+    }
     if (outcome.status === 'remote-error') {
       // 本地已建好并保留：项目立即可选；再点同名提交只补远端，不重复建本地目录。
       if (outcome.project) adoptCreatedProject(outcome.project);
       pc.retryName = outcome.retryable ? name : null;
+      pc.retryMode = outcome.retryable ? 'remote' : null;
       pcShow(pcErr, `✗ ${outcome.message}`);
       pcRefresh();
       if (outcome.retryable) pcSubmit.textContent = '重试关联远端';
@@ -2466,8 +2510,8 @@ export function mount(ctx) {
   pcCancel.addEventListener('click', closeProjectCreate);
   pcMask.addEventListener('click', closeProjectCreate);
   pcName.addEventListener('input', () => {
-    // 名称改动即作废「重试关联」状态与旧提示，回到普通创建。
-    if (pc.retryName && pcName.value.trim() !== pc.retryName) { pc.retryName = null; pcSubmit.textContent = '创建项目'; }
+    // 名称改动即作废「重试关联 / 补齐规则接线」状态与旧提示，回到普通创建。
+    if (pc.retryName && pcName.value.trim() !== pc.retryName) { pc.retryName = null; pc.retryMode = null; pcSubmit.textContent = '创建项目'; }
     pcClearMessages();
     pcRefresh();
   });

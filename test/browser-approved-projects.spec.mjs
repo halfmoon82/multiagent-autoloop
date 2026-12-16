@@ -21,6 +21,7 @@ const channel = process.env.AUTOLOOP_TEST_BROWSER_CHANNEL || (!hasBundledChromiu
 const tmp = prefix => realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
 const dataDir = tmp('browser-ap-data-');
 const projectsRoot = tmp('browser-ap-proj-');
+const fakeUserHome = tmp('browser-ap-home-');
 const profileDir = tmp('browser-ap-profile-');
 
 function initRepo(dir, markerText = 'safe') {
@@ -37,7 +38,30 @@ initRepo(repoMain, 'main-must-survive');
 initRepo(repoLocal, 'local-must-survive');
 
 const rulesFile = path.join(dataDir, 'rules.json');
-writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+const pair = { primary: 'codex', fallback: 'claude' };
+writeFileSync(path.join(dataDir, 'platform-models.json'), JSON.stringify({
+  enabled: true,
+  platforms: {
+    codex: { light: 'c-light', standard: 'c-standard', heavy: 'c-heavy' },
+    claude: { light: 'a-light', standard: 'a-standard', heavy: 'a-heavy' },
+  },
+  roles: { coord: pair, dev: pair, review: { primary: 'claude', fallback: 'codex' } },
+  sessions: { coord: { tier: 'standard' } },
+}));
+writeFileSync(rulesFile, JSON.stringify({
+  sources: { console: {} },
+  agents: {
+    codex: { use: 'codex', worker: 'local', model: 'c-exact' },
+    claude: { use: 'claude', worker: 'local', model: 'a-exact' },
+  },
+  rules: [
+    { name: '调度会话执行', when: { source: 'console', types: ['scheduling.message'] }, to: 'codex', cwd: repoMain },
+    { name: 'PR独立审阅', when: { source: 'console', types: ['chain.pr.review'] }, to: 'claude', cwd: repoMain, resume: false },
+  ],
+}));
+
+let failWiringFor = 'home-dev-tool';
+let ghCalls = 0;
 
 const deviceAuth = createDeviceStore({ file: path.join(dataDir, 'device-auth.json') });
 const bound = deviceAuth.bindDevice({
@@ -89,6 +113,13 @@ const server = createConsoleServer({
   rulesFile,
   projectRoots: [projectsRoot],
   projectsRoot,
+  userHome: fakeUserHome,
+  projectCreateGh: async () => { ghCalls += 1; throw new Error('不应调用 gh'); },
+  platformCheck: async (_cfg, draft) => {
+    if (failWiringFor && draft && readFileSync(draft, 'utf8').includes(failWiringFor)) {
+      throw new Error('模拟平台规则校验暂时繁忙');
+    }
+  },
   deviceAuth,
   dagService: dagServiceFake,
 }, sessionsFake);
@@ -108,9 +139,13 @@ try {
   await page.goto(url);
   await page.getByRole('heading', { name: '今天的自动化' }).waitFor();
 
-  // 1. 首次升级已迁移 repoMain 与 repoLocal；此后新 git init 的临时仓库不出现在顶栏下拉与新建会话下拉
+  // 1. 首次升级已迁移 repoMain 与 repoLocal；此后新建的本地仓库（配置根 + 安全主目录 ~/Developer，且排除 ~/Desktop）不自动混入下拉
   const repoCandidate = path.join(projectsRoot, 'open-factory-demo');
+  const repoHomeDev = path.join(fakeUserHome, 'Developer', 'home-dev-tool');
+  const repoDesktopForbidden = path.join(fakeUserHome, 'Desktop', 'never-scan-desktop');
   initRepo(repoCandidate, 'candidate-repo');
+  initRepo(repoHomeDev, 'home-dev-repo');
+  initRepo(repoDesktopForbidden, 'desktop-forbidden');
 
   await page.locator('#refresh').click();
   const beforeOptions = await page.evaluate(() => ({
@@ -124,27 +159,74 @@ try {
   assert.equal(beforeOptions.filterNames.includes('open-factory-demo'), false, '未批准仓库不得进入顶栏项目下拉');
   assert.equal(beforeOptions.sessionNames.includes('open-factory-demo'), false, '未批准仓库不得进入新建会话项目下拉');
 
-  // 2. 打开「管理项目」→「添加已有项目」：无任意路径输入框，勾选 open-factory-demo 加入后进入空态且下拉立即可见
+  // 2. 打开「管理项目」→「扫描本地项目」→「全选」→「一键导入 NoMoTo（已选 2 个）」→ 模拟部分接线失败后点「补齐规则接线」
   await page.locator('#manage-projects-entry').click();
   await page.locator('#project-manage-dialog').waitFor({ state: 'visible' });
-  assert.match(await page.locator('#project-manage-dialog').innerText(), /已登记项目/);
+  const listViewText = await page.locator('#project-manage-dialog').innerText();
+  assert.match(listViewText, /已登记项目/);
+  assert.match(listViewText, /扫描本地项目/);
 
   await page.locator('#project-manage-dialog [data-action="pm-open-candidates"]').click();
-  await page.waitForFunction(() => document.getElementById('project-manage-dialog')?.innerText?.includes('open-factory-demo'));
-  const hasTextInput = await page.evaluate(() => Boolean(document.querySelector('#project-manage-dialog input[type="text"]')));
-  assert.equal(hasTextInput, false, '候选勾选视图不得提供任意路径文本输入框');
-
-  await page.evaluate(() => {
-    const box = [...document.querySelectorAll('#project-manage-dialog input[type="checkbox"][data-candidate-key]')]
-      .find(el => !el.disabled);
-    box?.click();
+  await page.waitForFunction(() => {
+    const text = document.getElementById('project-manage-dialog')?.innerText || '';
+    return text.includes('open-factory-demo') && text.includes('home-dev-tool');
   });
-  await page.locator('#project-manage-dialog [data-action="pm-import-selected"]').click();
-  await page.waitForFunction(() => [...document.querySelectorAll('#project-filter option')].some(o => o.textContent.trim() === 'open-factory-demo'));
+  const candViewCheck = await page.evaluate(() => {
+    const dlg = document.getElementById('project-manage-dialog');
+    const text = dlg?.innerText || '';
+    return {
+      hasTextInput: Boolean(dlg?.querySelector('input[type="text"]')),
+      hasDesktop: text.includes('never-scan-desktop'),
+      hasAlreadyRegisteredInCand: [...dlg.querySelectorAll('[data-state="add-existing-candidates"] strong')]
+        .some(n => n.textContent.trim() === 'multiagent-autoloop' || n.textContent.trim() === 'local'),
+      hasForbiddenCopy: text.includes('一键导入工作台') || text.includes('一键导入到工作台'),
+    };
+  });
+  assert.equal(candViewCheck.hasTextInput, false, '候选勾选视图不得提供任意路径文本输入框');
+  assert.equal(candViewCheck.hasDesktop, false, '~/Desktop 下的仓库必须被硬排除');
+  assert.equal(candViewCheck.hasAlreadyRegisteredInCand, false, '候选视图只列出尚未纳入的仓库');
+  assert.equal(candViewCheck.hasForbiddenCopy, false, '严禁出现一键导入工作台文案');
 
-  // 再次切到「添加已有项目」验证无未登记候选空态（add-existing-empty）
+  // 点「全选」→「清空」→「全选」→ 按钮显示「一键导入 NoMoTo（已选 2 个）」
+  await page.locator('#project-manage-dialog [data-action="pm-select-all"]').click();
+  await page.waitForFunction(() => {
+    const btn = document.querySelector('#project-manage-dialog [data-action="pm-import-selected"]');
+    return btn && btn.textContent.includes('一键导入 NoMoTo（已选 2 个）');
+  });
+  await page.locator('#project-manage-dialog [data-action="pm-clear-all"]').click();
+  await page.waitForFunction(() => {
+    const btn = document.querySelector('#project-manage-dialog [data-action="pm-import-selected"]');
+    return btn && btn.disabled && btn.textContent.includes('请勾选要导入的项目');
+  });
+  await page.locator('#project-manage-dialog [data-action="pm-select-all"]').click();
+  await page.waitForFunction(() => {
+    const btn = document.querySelector('#project-manage-dialog [data-action="pm-import-selected"]');
+    return btn && btn.textContent.includes('一键导入 NoMoTo（已选 2 个）');
+  });
+
+  await page.locator('#project-manage-dialog [data-action="pm-import-selected"]').click();
+  await page.waitForFunction(() => {
+    const opts = [...document.querySelectorAll('#project-filter option')].map(o => o.textContent.trim());
+    const dlgText = document.getElementById('project-manage-dialog')?.innerText || '';
+    return opts.includes('open-factory-demo') && opts.includes('home-dev-tool') && dlgText.includes('补齐规则接线');
+  });
+
+  // 点「补齐规则接线」（retryWiring: true）：远端 gh 调用严格为 0，规则补齐后提示成功且按钮消失
+  failWiringFor = null;
+  await page.evaluate(() => {
+    document.querySelector('#project-manage-dialog [data-action="pm-retry-wiring"]')?.click();
+  });
+  await page.waitForFunction(() => {
+    const dlg = document.getElementById('project-manage-dialog');
+    return dlg && !dlg.querySelector('[data-action="pm-retry-wiring"]') && dlg.innerText.includes('已补齐');
+  });
+  assert.equal(ghCalls, 0, '补齐规则接线期间远端 gh 调用次数必须严格为 0');
+  const savedRulesAfterWire = JSON.parse(readFileSync(rulesFile, 'utf8')).rules;
+  assert.equal(savedRulesAfterWire.some(r => r.when?.types?.includes('dag.home-dev-tool.dev')), true, '补接线后必须生成新项目 DAG 规则');
+
+  // 再次切到「扫描本地项目」验证无未纳入候选空态（add-existing-empty）
   await page.locator('#project-manage-dialog [data-action="pm-open-candidates"]').click();
-  await page.waitForFunction(() => document.getElementById('project-manage-dialog')?.innerText?.includes('未发现尚未加入的已有 Git 仓库'));
+  await page.waitForFunction(() => document.getElementById('project-manage-dialog')?.innerText?.includes('未发现尚未纳入的本地 Git 项目'));
   await page.locator('#project-manage-dialog [data-action="pm-back-list"]').click();
 
   // 3. 移出有在途 DAG + 会话的 multiagent-autoloop：弹出在途琥珀色提醒与不删文件说明，确认后消失且磁盘文件完好、刷新不重现
@@ -213,14 +295,19 @@ try {
   const mobileHasPathInput = await page.evaluate(() => Boolean(document.querySelector('.project-manage-sheet input[type="text"]')));
   assert.equal(mobileHasPathInput, false, '手机 App 项目管理面板绝不提供任意路径输入框');
 
-  // 切到候选列表加回刚才移出的 multiagent-autoloop
+  // 切到「扫描本地项目」→「全选」→「一键导入 NoMoTo（已选 1 个）」加回刚才移出的 multiagent-autoloop
   await page.evaluate(() => document.querySelector('.project-manage-sheet [data-action="mpm-open-candidates"]')?.click());
   await page.waitForFunction(() => document.querySelector('.project-manage-sheet')?.innerText?.includes('multiagent-autoloop'));
-  await page.evaluate(() => {
-    const box = [...document.querySelectorAll('.project-manage-sheet input[type="checkbox"][data-candidate-key]')]
-      .find(el => !el.disabled);
-    box?.click();
+  await page.evaluate(() => document.querySelector('.project-manage-sheet [data-action="mpm-select-all"]')?.click());
+  await page.waitForFunction(() => {
+    const btn = document.querySelector('.project-manage-sheet [data-action="mpm-import-selected"]');
+    return btn && btn.textContent.includes('一键导入 NoMoTo（已选 1 个）');
   });
+  const mobileForbiddenCopy = await page.evaluate(() => {
+    const text = document.querySelector('.project-manage-sheet')?.innerText || '';
+    return text.includes('一键导入工作台') || text.includes('一键导入到工作台');
+  });
+  assert.equal(mobileForbiddenCopy, false, '手机端严禁出现一键导入工作台文案');
   await page.evaluate(() => document.querySelector('.project-manage-sheet [data-action="mpm-import-selected"]')?.click());
   await page.waitForFunction(() => [...document.querySelectorAll('#project-filter option')].some(o => o.textContent.trim() === 'multiagent-autoloop'));
 
@@ -237,5 +324,5 @@ try {
   await context?.close().catch(() => {});
   await close(server).catch(() => {});
   await close(hub.server).catch(() => {});
-  for (const d of [dataDir, projectsRoot, profileDir]) rmSync(d, { recursive: true, force: true });
+  for (const d of [dataDir, projectsRoot, fakeUserHome, profileDir]) rmSync(d, { recursive: true, force: true });
 }
