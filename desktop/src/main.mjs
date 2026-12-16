@@ -1562,10 +1562,11 @@ export function createDesktopNotificationCenter({
         dagRuns: dagRunsRes.ok ? dagRunsRes.data : null,
         sourceAudits: sourceAuditsRes.ok ? sourceAuditsRes.data : null,
       });
-      // 仅在全部待办数据源完整成功（旧控制台 source-audits 404 除外）时更新角标与完成首轮种子；
+      // 仅在全部待办与通知数据源完整成功（旧控制台 source-audits / dag-runs 404 除外）时更新角标与完成首轮种子；
       // 部分超时/5xx 保留上次角标不归零，且首轮未完整成功前不提前置 seeded 以免恢复后刷屏。
       const auditsComplete = sourceAuditsRes.ok || sourceAuditsRes.status === 404;
-      const pollComplete = stateRes.ok && sessionsRes.ok && auditsComplete;
+      const dagRunsComplete = dagRunsRes.ok || dagRunsRes.status === 404;
+      const pollComplete = stateRes.ok && sessionsRes.ok && auditsComplete && dagRunsComplete;
       if (pollComplete) {
         tabManager.setUnreadCount(consoleId, unreadCount);
       }

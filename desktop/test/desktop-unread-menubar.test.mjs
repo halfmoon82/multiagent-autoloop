@@ -80,6 +80,7 @@ async function startFakeConsoleServer({ name = '主力控制台' } = {}) {
     createBinding: (opts = {}) => deviceAuth.createBinding('admin', { origin, ...opts }),
     setState: next => { statePayload = next; },
     setSessions: next => { sessionsPayload = next; },
+    setDagRuns: next => { dagRunsPayload = next; },
     setSourceAudits: next => { sourceAuditsPayload = next; },
     setFailEndpoints: list => { failEndpoints = new Set(list); },
     close: () => new Promise(resolve => server.close(resolve)),
@@ -947,4 +948,33 @@ test('边界回归：系统通知权限拒绝期新消息照进菜单栏、陈�
   resolveBannerRoute({ found: true, located: true, view: 'sessions', sessionId: 'sess-banner-after-clear' });
   await new Promise(r => setTimeout(r, 20));
   assert.equal(app.getStateSnapshot().totalUnread, 1, '已标已读后点击旧横幅不得误清点击期间新到的消息');
+
+  // 4) 首轮启动若 /api/mobile/api/dag-runs 暂回 503，下一轮恢复时历史已完结 DAG 节点与整链绝不可误刷进菜单栏未读
+  const dagBootServer = await startFakeConsoleServer({ name: '历史链机' });
+  t.after(async () => { await dagBootServer.close(); });
+  dagBootServer.setDagRuns({
+    runs: [{
+      runId: 'dagrun-hist-old',
+      nodeId: '__root__',
+      planId: 'hist-plan',
+      project: '/work/proj-hist',
+      status: 'done',
+      finishedAt: '2026-12-15T12:00:00Z',
+      prs: [{ nodeId: 'node-hist', state: 'merged', prUrl: 'https://example.invalid/pr/9', mergeCommit: 'deadbeef' }],
+    }],
+  });
+  dagBootServer.setFailEndpoints(['/api/mobile/api/dag-runs']);
+  const { console: conHist } = await bindingStore.bindConsole({
+    bindCode: dagBootServer.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '历史链机',
+  });
+  await app.notifier.pollConsole(conHist.id);
+  dagBootServer.setFailEndpoints([]);
+  await app.notifier.pollConsole(conHist.id);
+  assert.equal(
+    app.notifier.listUnreadNotifications().some(item => item.consoleId === conHist.id),
+    false,
+    '首轮 dag-runs 503 恢复后历史已完结 DAG 记录不得误记为菜单栏未读',
+  );
 });
