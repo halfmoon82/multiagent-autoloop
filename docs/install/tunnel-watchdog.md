@@ -25,7 +25,7 @@
     {
       "id": "console-mobile",
       "label": "com.cloudflare.autoloop-mobile-tunnel",
-      "configPath": "/Users/<you>/.cloudflared/autoloop-mobile-config.yml",
+      "configPath": "~/.cloudflared/autoloop-mobile-config.yml",
       "probeHost": "auto.example.com",
       "probePath": "/mobile/"
     }
