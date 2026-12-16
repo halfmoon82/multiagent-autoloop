@@ -12,12 +12,18 @@ const execFileAsync = promisify(execFile);
 import { claimMarker, createReviewClaims, parseClaims } from '../src/review-claim.mjs';
 import {
   CLAIM_RELEASE_AUDIT_FILE,
+  MAX_PENDING_WAKE_ATTEMPTS,
   SWEEP_STATE_FILE,
+  WAKE_AUDIT_FILE,
+  buildWakeEventId,
+  buildWakeKey,
   checkSweepVersion,
   createPrReviewSweeper,
   dedupeTrackedPrs,
+  formatWakeMarker,
   mergeExternalTables,
   readClaimReleaseAudit,
+  readWakeAudit,
   recordRegisteredPr,
   resolveRunPr,
 } from '../src/pr-review-sweep.mjs';
@@ -975,4 +981,356 @@ test('审阅僵死判定（#823）：接单超 20 分钟但仍有输出增长不
 
   rmSync(deadRoot, { recursive: true, force: true });
   rmSync(rig.root, { recursive: true, force: true });
+});
+
+test('唤醒审计与解耦重试：首次会话唤醒失败落去敏审计，即使 item.done=true 下轮仍自动重试直至 deliveredAt，同结论不同 run 不重复唤醒，且超 12 次封顶（#1088）', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1088-retry-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const clock = { t: T0 };
+  const woken = [];
+  const comments = [];
+  let shouldFail = true;
+  let runs = [];
+
+  recordRegisteredPr(root, {
+    repo: 'halfmoon82/multiagent-autoloop',
+    pr: 42,
+    branch: 'feat/1088',
+    session: 'sess-author',
+    project: '/Users/alice/secret-proj',
+    round: 1,
+    at: clock.t - 60_000,
+  });
+
+  const sweeper = createPrReviewSweeper({
+    root,
+    now: () => clock.t,
+    log: () => {},
+    readAudit: async () => [],
+    lookupPr: async () => null,
+    readRules: async () => [{ name: 'PR独立审阅', cwd: '/Users/alice/secret-proj', when: { source: 'local', types: ['chain.pr.review'] } }],
+    repoOf: async () => 'halfmoon82/multiagent-autoloop',
+    postEvent: async () => ({ routed: ['r1'] }),
+    readRuns: async () => runs,
+    wake: async (id, text) => {
+      if (shouldFail) {
+        throw new Error('POST /Users/alice/secret-proj failed with Bearer secret_token_1234567890abcdef and ghp_1234567890abcdef1234');
+      }
+      woken.push({ id, text });
+    },
+    commentPr: async ({ repo, pr, body }) => {
+      comments.push({ repo, pr, body });
+      return { ok: true };
+    },
+  });
+
+  const expectedKey = buildWakeKey('halfmoon82/multiagent-autoloop', 42, 'merged');
+  assert.equal(expectedKey, 'halfmoon82/nomoto#42:merged');
+
+  // Sweep 1：MERGED 审阅 run 回传，首次唤醒失败 → item.done=true 但 pendingWake 未 deliveredAt，pr-review-wakes.jsonl 留去敏失败记录
+  runs = [{ id: 9001, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #42', events: [{ subject: 'pr-42' }] }];
+  const r1 = await sweeper.sweep();
+  assert.deepEqual(r1.reported, []);
+  assert.equal(r1.errors.length, 1);
+  assert.equal(woken.length, 0);
+  assert.equal(comments.length, 0);
+
+  const st1 = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  const item1 = Object.values(st1.prs)[0];
+  assert.equal(item1.done, true, 'PR 已合并应置 item.done=true 停止返工/僵死自愈');
+  assert.equal(item1.pendingWake?.wakeKey, expectedKey);
+  assert.equal(item1.pendingWake?.deliveredAt, null);
+  assert.equal(item1.pendingWake?.attempts, 1);
+
+  const audits1 = readWakeAudit(root);
+  assert.equal(audits1.length, 1);
+  for (const field of ['at', 'repo', 'pr', 'runId', 'verdict', 'wakeKey', 'targetSession', 'channel', 'ok', 'fallbackSource', 'reason', 'markerOk', 'markerError']) {
+    assert.ok(field in audits1[0], `pr-review-wakes.jsonl 必须包含字段 ${field}`);
+  }
+  assert.equal(audits1[0].ok, false);
+  assert.equal(audits1[0].wakeKey, expectedKey);
+  assert.equal(audits1[0].verdict, 'merged');
+  assert.equal(audits1[0].runId, '9001');
+  assert.equal(audits1[0].targetSession, 'sess-author');
+  assert.equal(audits1[0].channel, 'session');
+  assert.equal(audits1[0].markerOk, null);
+  assert.equal(audits1[0].markerError, null);
+  const rawAudit1 = readFileSync(path.join(root, WAKE_AUDIT_FILE), 'utf8');
+  assert.doesNotMatch(rawAudit1, /\/Users\/alice\/secret-proj/, '审计日志不得包含本地绝对路径');
+  assert.doesNotMatch(rawAudit1, /secret_token_1234567890abcdef|ghp_1234567890abcdef1234/, '审计日志不得包含令牌或凭据');
+
+  // Sweep 2：即使 item.done=true 且原 run 已滚出 /v1/state，仍自动重试直至 deliveredAt，并附去重尾注与 PR 机器评论
+  shouldFail = false;
+  runs = [];
+  clock.t += 5 * 60_000;
+  const r2 = await sweeper.sweep();
+  assert.deepEqual(r2.reported, [42]);
+  assert.equal(woken.length, 1);
+  assert.equal(woken[0].id, 'sess-author');
+  assert.match(woken[0].text, /【PR 审阅结论】/);
+  assert.match(woken[0].text, new RegExp(expectedKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0].body, formatWakeMarker({ pr: 42, verdict: 'merged', at: new Date(clock.t).toISOString() }));
+  assert.doesNotMatch(comments[0].body, /\/Users\/alice/);
+
+  const st2 = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  const item2 = Object.values(st2.prs)[0];
+  assert.equal(item2.pendingWake?.deliveredAt, clock.t);
+  assert.equal(item2.pendingWake?.markerAt, clock.t);
+
+  const audits2 = readWakeAudit(root);
+  assert.equal(audits2.length, 2);
+  assert.equal(audits2[1].ok, true);
+  assert.equal(audits2[1].markerOk, true);
+  assert.equal(audits2[1].markerError, null);
+
+  // Sweep 3：同结论不同 run 到来 → 按 wakeKey 幂等去重，不再重复唤醒也不再追加评论
+  runs = [{ id: 9002, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #42', events: [{ subject: 'pr-42' }] }];
+  clock.t += 5 * 60_000;
+  const r3 = await sweeper.sweep();
+  assert.deepEqual(r3.reported, []);
+  assert.equal(woken.length, 1, '同结论不同 run 绝不重复唤醒');
+  assert.equal(comments.length, 1, '已写入 PR 机器评论不再重复追加');
+
+  // 重试封顶验证：最多 12 次尝试后停止重试
+  const capRoot = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1088-cap-'));
+  t.after(() => rmSync(capRoot, { recursive: true, force: true }));
+  recordRegisteredPr(capRoot, { repo: 'o/r', pr: 77, branch: 'feat/cap', session: 'sess-cap', project: '/p', round: 1, at: clock.t });
+  let attempts = 0;
+  const capSweeper = createPrReviewSweeper({
+    root: capRoot,
+    now: () => clock.t,
+    log: () => {},
+    readAudit: async () => [],
+    lookupPr: async () => null,
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async () => ({ routed: ['r1'] }),
+    readRuns: async () => [{ id: 9500, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #77', events: [{ subject: 'pr-77' }] }],
+    wake: async () => { attempts += 1; throw new Error('session timeout'); },
+  });
+  for (let i = 0; i < MAX_PENDING_WAKE_ATTEMPTS + 3; i += 1) {
+    clock.t += 5 * 60_000;
+    await capSweeper.sweep();
+  }
+  assert.equal(attempts, MAX_PENDING_WAKE_ATTEMPTS, 'pendingWake 重试次数必须封顶在 12 次');
+  assert.equal(readWakeAudit(capRoot).length, MAX_PENDING_WAKE_ATTEMPTS);
+});
+
+test('Hub 回落事件返回 routed:[] 时不判成功并留痕重试，稳定事件 ID 且 routed 非空后置 deliveredAt（#1088）', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1088-routed-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const clock = { t: T0 };
+  const posted = [];
+  let hubResponse = { ok: true, routed: [] };
+
+  recordRegisteredPr(root, { repo: 'o/r', pr: 55, branch: 'feat/routed', session: 'gone-sid', project: '/p', round: 1, at: clock.t - 60_000 });
+  const sweeper = createPrReviewSweeper({
+    root,
+    now: () => clock.t,
+    log: () => {},
+    readAudit: async () => [],
+    lookupPr: async () => null,
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async ev => { posted.push(ev); return hubResponse; },
+    readRuns: async () => [{ id: 6001, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #55', events: [{ subject: 'pr-55' }] }],
+    listSessions: async () => [],
+    wake: async () => { const err = new Error('调度会话不存在'); err.status = 404; throw err; },
+  });
+
+  // Sweep 1：Hub 返回 routed: [] → 判失败，不置 deliveredAt，写审计留痕
+  const r1 = await sweeper.sweep();
+  assert.deepEqual(r1.reported, []);
+  assert.equal(r1.errors.length, 1);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].id, buildWakeEventId('o/r', 55, 'merged'));
+  assert.equal(posted[0].id, 'console:pr-review-wake:o_r:55:merged');
+
+  const st1 = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  const item1 = Object.values(st1.prs)[0];
+  assert.equal(item1.pendingWake?.deliveredAt, null);
+  assert.equal(item1.pendingWake?.attempts, 1);
+  const audits1 = readWakeAudit(root);
+  assert.equal(audits1.length, 1);
+  assert.equal(audits1[0].channel, 'hub-event');
+  assert.equal(audits1[0].ok, false);
+  assert.equal(audits1[0].fallbackSource, 'run-level-scheduling-event');
+  assert.match(audits1[0].reason || '', /routed/);
+
+  // Sweep 2：Hub 返回 routed: ['sched-rule'] → 判成功，置 deliveredAt
+  hubResponse = { ok: true, routed: ['sched-rule'] };
+  clock.t += 5 * 60_000;
+  const r2 = await sweeper.sweep();
+  assert.deepEqual(r2.reported, [55]);
+  assert.equal(posted.length, 2);
+  assert.equal(posted[1].id, 'console:pr-review-wake:o_r:55:merged');
+
+  const st2 = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  const item2 = Object.values(st2.prs)[0];
+  assert.equal(item2.pendingWake?.deliveredAt, clock.t);
+  const audits2 = readWakeAudit(root);
+  assert.equal(audits2.length, 2);
+  assert.equal(audits2[1].ok, true);
+  assert.equal(audits2[1].channel, 'hub-event');
+
+  // Sweep 3：已 deliveredAt 不再重复发事件
+  clock.t += 5 * 60_000;
+  const r3 = await sweeper.sweep();
+  assert.deepEqual(r3.reported, []);
+  assert.equal(posted.length, 2);
+});
+
+test('PR 从 open 列表消失时单查真实状态：MERGED 补建 pendingWake 唤醒一次，未合并 CLOSED 静默收口（#1088）', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1088-disappear-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const clock = { t: T0 };
+  const woken = [];
+  const stateQueries = [];
+  const prStates = {
+    61: { state: 'MERGED', merged: true, mergedAt: '2026-12-12T09:59:00Z' },
+    62: { state: 'CLOSED', merged: false, mergedAt: null },
+  };
+  let runs = [];
+
+  recordRegisteredPr(root, { repo: 'o/r', pr: 61, branch: 'feat/merged-early', session: 'sess-61', project: '/p', round: 1, at: clock.t - 60_000 });
+  recordRegisteredPr(root, { repo: 'o/r', pr: 62, branch: 'feat/closed-unmerged', session: 'sess-62', project: '/p', round: 1, at: clock.t - 60_000 });
+
+  const sweeper = createPrReviewSweeper({
+    root,
+    now: () => clock.t,
+    log: () => {},
+    readAudit: async () => [],
+    lookupPr: async () => null, // 两个 PR 均已从 open 列表消失
+    lookupPrState: async ({ repo, pr }) => {
+      stateQueries.push({ repo, pr });
+      return prStates[pr] || null;
+    },
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async () => ({ routed: ['r1'] }),
+    readRuns: async () => runs,
+    wake: async (id, text) => { woken.push({ id, text }); },
+  });
+
+  // Sweep 1：#61 查到 MERGED → 补建 pendingWake 并立即唤醒；#62 查到 CLOSED → 静默标 done 不唤醒
+  const r1 = await sweeper.sweep();
+  assert.deepEqual(stateQueries.map(q => q.pr).sort(), [61, 62], '消失的 PR 各单查一次真实状态');
+  assert.deepEqual(r1.reported, [61]);
+  assert.equal(woken.length, 1);
+  assert.equal(woken[0].id, 'sess-61');
+  assert.match(woken[0].text, /PR #61/);
+  assert.match(woken[0].text, /MERGED: #61/);
+
+  const st1 = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(st1.prs['o/r#feat/merged-early']?.done, true);
+  assert.equal(st1.prs['o/r#feat/merged-early']?.pendingWake?.deliveredAt, clock.t);
+  assert.equal(st1.prs['o/r#feat/closed-unmerged']?.done, true);
+  assert.equal(st1.prs['o/r#feat/closed-unmerged']?.pendingWake, undefined);
+
+  // Sweep 2：迟到的 MERGED 审阅 run 回来，也不重复唤醒，也不再查询 PR 状态
+  runs = [{ id: 7061, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #61', events: [{ subject: 'pr-61' }] }];
+  clock.t += 5 * 60_000;
+  const r2 = await sweeper.sweep();
+  assert.deepEqual(r2.reported, []);
+  assert.equal(woken.length, 1, '补救唤醒后迟到的 MERGED run 不得重复唤醒');
+  assert.equal(stateQueries.length, 2, '已标 done 后不再重复查 PR 状态');
+});
+
+test('PR 机器评论失败只记 markerError，下轮只补标记或封顶放弃，作者会话仅收到 1 次唤醒（#1088）', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1088-marker-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const clock = { t: T0 };
+  const woken = [];
+  let commentAttempts = 0;
+  let commentShouldFail = true;
+
+  recordRegisteredPr(root, { repo: 'o/r', pr: 88, branch: 'feat/marker', session: 'sess-88', project: '/p', round: 1, at: clock.t - 60_000 });
+  const sweeper = createPrReviewSweeper({
+    root,
+    now: () => clock.t,
+    log: () => {},
+    readAudit: async () => [],
+    lookupPr: async () => null,
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async () => ({ routed: ['r1'] }),
+    readRuns: async () => [{ id: 8088, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #88', events: [{ subject: 'pr-88' }] }],
+    wake: async (id, text) => { woken.push({ id, text }); },
+    commentPr: async ({ body }) => {
+      commentAttempts += 1;
+      if (commentShouldFail) throw new Error('gh comment 403 at /Users/bob/repo with ghp_9999999999abcdef');
+      return { ok: true, body };
+    },
+  });
+
+  // Sweep 1：会话唤醒成功，PR 评论失败 → deliveredAt 已置位，仅记 markerError
+  const r1 = await sweeper.sweep();
+  assert.deepEqual(r1.reported, [88]);
+  assert.equal(woken.length, 1);
+  assert.equal(commentAttempts, 1);
+
+  const st1 = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  const item1 = st1.prs['o/r#feat/marker'];
+  assert.equal(item1.pendingWake?.deliveredAt, clock.t);
+  assert.equal(item1.pendingWake?.markerPending, true);
+  assert.ok(item1.pendingWake?.markerError);
+  assert.doesNotMatch(item1.pendingWake.markerError, /\/Users\/bob|ghp_9999999999abcdef/);
+
+  const audits1 = readWakeAudit(root);
+  assert.equal(audits1.length, 1);
+  assert.equal(audits1[0].ok, true);
+  assert.equal(audits1[0].markerOk, false);
+  assert.ok(audits1[0].markerError);
+  assert.doesNotMatch(audits1[0].markerError, /\/Users\/bob|ghp_9999999999abcdef/);
+
+  // Sweep 2：评论仍失败 → 只补评论，绝不再唤醒作者会话
+  clock.t += 5 * 60_000;
+  await sweeper.sweep();
+  assert.equal(woken.length, 1, '评论重试期间绝不重复唤醒作者会话');
+  assert.equal(commentAttempts, 2);
+
+  // Sweep 3：评论恢复成功 → 补标完成，作者会话全程仅 1 次唤醒
+  commentShouldFail = false;
+  clock.t += 5 * 60_000;
+  await sweeper.sweep();
+  assert.equal(woken.length, 1);
+  assert.equal(commentAttempts, 3);
+  const st3 = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(st3.prs['o/r#feat/marker']?.pendingWake?.markerPending, false);
+  assert.equal(st3.prs['o/r#feat/marker']?.pendingWake?.markerAt, clock.t);
+
+  // Sweep 4：评论已成功，不再发评论也不再唤醒
+  clock.t += 5 * 60_000;
+  await sweeper.sweep();
+  assert.equal(woken.length, 1);
+  assert.equal(commentAttempts, 3);
+
+  // 评论持续失败时封顶放弃（最多尝试 3 次），作者会话全程仅收到 1 次唤醒
+  const capRoot = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1088-marker-cap-'));
+  t.after(() => rmSync(capRoot, { recursive: true, force: true }));
+  const capWoken = [];
+  let capComments = 0;
+  recordRegisteredPr(capRoot, { repo: 'o/r', pr: 89, branch: 'feat/marker-cap', session: 'sess-89', project: '/p', round: 1, at: clock.t - 60_000 });
+  const capSweeper = createPrReviewSweeper({
+    root: capRoot,
+    now: () => clock.t,
+    log: () => {},
+    readAudit: async () => [],
+    lookupPr: async () => null,
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async () => ({ routed: ['r1'] }),
+    readRuns: async () => [{ id: 8089, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #89', events: [{ subject: 'pr-89' }] }],
+    wake: async (id, text) => { capWoken.push({ id, text }); },
+    commentPr: async () => { capComments += 1; throw new Error('gh comment 500'); },
+  });
+  for (let i = 0; i < 6; i += 1) {
+    clock.t += 5 * 60_000;
+    await capSweeper.sweep();
+  }
+  assert.equal(capWoken.length, 1, '评论持续失败封顶期间作者会话绝不重复唤醒');
+  assert.equal(capComments, 3, 'PR 评论补标失败达上限后停止重试');
+  const capState = JSON.parse(readFileSync(path.join(capRoot, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(capState.prs['o/r#feat/marker-cap']?.pendingWake?.markerPending, false);
 });

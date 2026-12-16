@@ -20,6 +20,11 @@ import { parseHubReviewHolder } from './review-claim.mjs';
 
 export const SWEEP_STATE_FILE = 'pr-review-chain-state.json';
 export const CLAIM_RELEASE_AUDIT_FILE = 'pr-review-claim-releases.jsonl';
+export const WAKE_AUDIT_FILE = 'pr-review-wakes.jsonl';
+export const MAX_PENDING_WAKE_ATTEMPTS = 12;
+const MAX_WAKE_MARKER_ATTEMPTS = 3;
+const MAX_WAKE_AUDIT_BYTES = 512 * 1024;
+const TERMINAL_WAKE_VERDICTS = new Set(['merged', 'blocked', 'needs-owner', 'over-limit-changes']);
 const AUDIT_FILE = 'permission-audit.jsonl';
 const MAX_AUDIT_BYTES = 4 * 1024 * 1024; // 只读审计文件末尾这么多字节：巡检看最近的，不扫全量
 const MAX_RELEASE_AUDIT_BYTES = 256 * 1024;
@@ -468,6 +473,101 @@ function appendClaimReleaseAudit(root, record) {
   try {
     if (statSync(file).size > MAX_RELEASE_AUDIT_BYTES) {
       writeFileSync(file, readClaimReleaseAudit(root, 50).map(row => `${JSON.stringify(row)}\n`).join(''), { mode: 0o600 });
+    }
+  } catch { /* 轮转失败不阻断巡检 */ }
+}
+
+/** 唤醒日志与 PR 评论脱敏：剥离本地绝对路径、URL 凭据、令牌与常见密钥。 */
+export function redactWakeText(value, maxLen = 300) {
+  if (value == null) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  return raw
+    .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1***@')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{16,})\b/g, '***')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}/gi, 'Bearer ***')
+    .replace(/\b(token|api[_-]?key|secret|password|authorization)\s*([:=])\s*[^\s,'";)}\]]+/gi, '$1$2***')
+    .replace(/file:\/\/\/[^\s'"`)\]}>,，；;）]+/gi, '<path>')
+    .replace(/(?:^|[\s([{'",:：=（])\/(?:Users|home|private|var|tmp|opt|etc|Volumes|root)\/[^\s'"`)\]}>,，；;）]+/g, m => {
+      const lead = m.startsWith('/') ? '' : m[0];
+      return `${lead}<path>`;
+    })
+    .replace(/[A-Za-z]:\\[^\s'"`)\]}>,，；;）]+/g, '<path>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+/** 稳定唤醒幂等键：<canonicalRepo>#<pr>:<verdict>。 */
+export function buildWakeKey(repo, pr, verdict) {
+  const canonical = canonicalizeRepo(repo) || String(repo || 'unknown').trim() || 'unknown';
+  const kind = String(verdict || 'unknown').trim() || 'unknown';
+  return `${canonical}#${Number(pr)}:${kind}`;
+}
+
+/** Hub 回落事件稳定幂等 ID：console:pr-review-wake:<repo>:<pr>:<verdict>。 */
+export function buildWakeEventId(repo, pr, verdict) {
+  const canonical = canonicalizeRepo(repo) || String(repo || 'unknown').trim() || 'unknown';
+  const safeRepo = String(canonical).replace(/[^A-Za-z0-9._-]/g, '_');
+  const safeVerdict = String(verdict || 'unknown').trim().replace(/[^A-Za-z0-9._-]/g, '_') || 'unknown';
+  return `console:pr-review-wake:${safeRepo}:${Number(pr)}:${safeVerdict}`;
+}
+
+/** PR 脱敏机器评论标记（供作者会话自查，仅含 pr/verdict/at）。 */
+export function formatWakeMarker({ pr, verdict, at }) {
+  const iso = typeof at === 'string' && at ? at : new Date(at ?? Date.now()).toISOString();
+  return `<!-- autoloop-review-wake:v1 ${JSON.stringify({ pr: Number(pr), verdict: String(verdict || 'unknown').trim(), at: iso })} -->`;
+}
+
+function appendWakeFooter(message, wakeKey) {
+  const text = String(message ?? '');
+  const footer = `<!-- autoloop-review-wake-key:${wakeKey} -->`;
+  return text.includes(footer) ? text : `${text}\n${footer}`;
+}
+
+function isWakeDelivered(item, wakeKey) {
+  if (!item || !wakeKey) return false;
+  if (item.deliveredWakes && item.deliveredWakes[wakeKey]?.deliveredAt) return true;
+  return Boolean(item.pendingWake && item.pendingWake.wakeKey === wakeKey && item.pendingWake.deliveredAt);
+}
+
+/** 读取 PR 审阅唤醒投递审计记录（按时间顺序返回最近 limit 条）。 */
+export function readWakeAudit(root, limit = 100) {
+  if (!root) return [];
+  let raw;
+  try { raw = readFileSync(path.join(root, WAKE_AUDIT_FILE), 'utf8'); }
+  catch { return []; }
+  const rows = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try { rows.push(JSON.parse(line)); } catch { /* 跳过坏行 */ }
+  }
+  return rows.slice(-limit);
+}
+
+function appendWakeAudit(root, record) {
+  if (!root) return;
+  const file = path.join(root, WAKE_AUDIT_FILE);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const safeRecord = {
+    at: record.at,
+    repo: record.repo ?? null,
+    pr: record.pr ?? null,
+    runId: record.runId != null ? String(record.runId) : null,
+    verdict: record.verdict ?? null,
+    wakeKey: record.wakeKey ?? null,
+    targetSession: record.targetSession ?? null,
+    channel: record.channel ?? 'none',
+    ok: Boolean(record.ok),
+    fallbackSource: record.fallbackSource ?? null,
+    reason: redactWakeText(record.reason),
+    markerOk: record.markerOk ?? null,
+    markerError: redactWakeText(record.markerError),
+  };
+  appendFileSync(file, `${JSON.stringify(safeRecord)}\n`, { mode: 0o600 });
+  try {
+    if (statSync(file).size > MAX_WAKE_AUDIT_BYTES) {
+      writeFileSync(file, readWakeAudit(root, 500).map(row => `${JSON.stringify(row)}\n`).join(''), { mode: 0o600 });
     }
   } catch { /* 轮转失败不阻断巡检 */ }
 }
@@ -938,6 +1038,12 @@ export function dedupeTrackedPrs(prs, { root = null, sessions = null, cache = nu
       const bareSessionGood = Boolean(bareItem.session) && !(root && isLikelyWorkerSession(root, bareItem.session, sessions, lookupCache));
       if (qSessionBad && bareSessionGood) resolvedSession = bareItem.session;
     }
+    const mergedDeliveredWakes = { ...(bareItem.deliveredWakes || {}), ...(qItem.deliveredWakes || {}) };
+    const pickedPendingWake = (qItem.pendingWake?.deliveredAt ? qItem.pendingWake : null)
+      || (bareItem.pendingWake?.deliveredAt ? bareItem.pendingWake : null)
+      || qItem.pendingWake
+      || bareItem.pendingWake
+      || undefined;
     prs[qKey] = {
       ...bareItem,
       ...qItem,
@@ -952,9 +1058,12 @@ export function dedupeTrackedPrs(prs, { root = null, sessions = null, cache = nu
       overLimitReviewActive: Boolean(qItem.overLimitReviewActive || bareItem.overLimitReviewActive) || undefined,
       overLimitStopped: Boolean(qItem.overLimitStopped || bareItem.overLimitStopped) || undefined,
       priorReview: qItem.priorReview || bareItem.priorReview || undefined,
+      pendingWake: pickedPendingWake,
+      deliveredWakes: Object.keys(mergedDeliveredWakes).length ? mergedDeliveredWakes : undefined,
+      wakeMarkerAt: qItem.wakeMarkerAt || bareItem.wakeMarkerAt || undefined,
       session: resolvedSession,
     };
-    for (const optKey of ['lastReviewedHead', 'reviewHeadPending', 'overLimitReviewHead', 'overLimitReviewActive', 'overLimitStopped', 'priorReview']) {
+    for (const optKey of ['lastReviewedHead', 'reviewHeadPending', 'overLimitReviewHead', 'overLimitReviewActive', 'overLimitStopped', 'priorReview', 'pendingWake', 'deliveredWakes', 'wakeMarkerAt']) {
       if (prs[qKey][optKey] === undefined) delete prs[qKey][optKey];
     }
     delete prs[bareKey];
@@ -1055,7 +1164,7 @@ export async function gitMainCheckout(project) {
  * - wake(sessionId, text)：唤醒作者会话。
  */
 export function createPrReviewSweeper({
-  root, readAudit, lookupPr, resolveBranch = async () => null, readRules, repoOf = gitRepoOf, rootOf = gitMainCheckout, postEvent, readRuns, readCards = async () => [], listSessions = null, readDagRuns = null, wake, now = () => Date.now(), log = console.log,
+  root, readAudit, lookupPr, lookupPrState = null, commentPr = null, resolveBranch = async () => null, readRules, repoOf = gitRepoOf, rootOf = gitMainCheckout, postEvent, readRuns, readCards = async () => [], listSessions = null, readDagRuns = null, wake, now = () => Date.now(), log = console.log,
   // 僵死审阅轮次自愈（#790 / #823）与终态真实持有者即时释放（#938）：取消卡住的 run、查询并按真实 holder 释放占位。
   cancelRun = null, releaseClaim = null, inspectClaim = null, findRun = null,
   stuckReviewMs = null, reviewSilenceMs = null, isProcessAlive = defaultIsProcessAlive,
@@ -1066,6 +1175,7 @@ export function createPrReviewSweeper({
   async function sweep() {
     const result = { requested: [], reported: [], reworked: [], healed: [], releasedClaims: [], errors: [] };
     const cancelledRunIds = new Set();
+    const attemptedWakeKeysThisSweep = new Set();
     const effectiveStuckMs = resolveStuckReviewMs(stuckReviewMs);
     const effectiveSilenceMs = resolveReviewSilenceMs(reviewSilenceMs, effectiveStuckMs);
     const state = readJson(stateFile, { prs: {}, reported: {} });
@@ -1109,7 +1219,11 @@ export function createPrReviewSweeper({
         return route;
       };
 
-      const deliverWake = async (item, message, { runId = null } = {}) => {
+      const deliverWake = async (item, message, { runId = null, verdict = 'unknown', wakeKey = null } = {}) => {
+        const canonicalItemRepo = canonicalizeRepo(item?.repo) || item?.repo || 'unknown';
+        const effectiveVerdict = String(verdict || 'unknown').trim() || 'unknown';
+        const effectiveWakeKey = wakeKey || buildWakeKey(canonicalItemRepo, item?.number, effectiveVerdict);
+        const messageWithFooter = appendWakeFooter(message, effectiveWakeKey);
         const primary = String(item?.session || '').trim() || null;
         const sessions = await getLiveSessions();
         const primaryKnownGone = Boolean(
@@ -1118,45 +1232,368 @@ export function createPrReviewSweeper({
         );
         const tryFallback = async (reasonLabel) => {
           const fallback = await resolveFallbackSchedulingSession({
-            root, item, sessions, dagRuns: await getDagRuns(), rootOf, excludeSessionId: primary,
+            root, item, sessions, dagRuns: await getDagRuns(), rootOf, excludeSessionId: primary, cache: sessionCache,
           });
           if (fallback?.sessionId) {
-            await wake(fallback.sessionId, message);
-            log(`[pr-review-chain] 作者会话 ${primary ? primary.slice(0, 8) : '缺失'} 不可用，已回落至 ${fallback.sessionId.slice(0, 8)}（${fallback.source}）回传 ${item.repo || ''} PR #${item.number}`);
-            return { sessionId: fallback.sessionId, fallbackFrom: primary, fallbackSource: fallback.source };
+            try {
+              await wake(fallback.sessionId, messageWithFooter);
+              log(`[pr-review-chain] 作者会话 ${primary ? primary.slice(0, 8) : '缺失'} 不可用，已回落至 ${fallback.sessionId.slice(0, 8)}（${fallback.source}）回传 ${item.repo || ''} PR #${item.number}`);
+              return {
+                ok: true,
+                sessionId: fallback.sessionId,
+                targetSession: fallback.sessionId,
+                channel: 'fallback-session',
+                fallbackFrom: primary,
+                fallbackSource: fallback.source,
+                fallbackReason: null,
+                reason: primary ? `作者会话 ${primary.slice(0, 8)} 不可用，已回落 ${fallback.source}` : `缺少作者会话，已回落 ${fallback.source}`,
+                wakeKey: effectiveWakeKey,
+              };
+            } catch (error) {
+              return {
+                ok: false,
+                sessionId: fallback.sessionId,
+                targetSession: fallback.sessionId,
+                channel: 'fallback-session',
+                fallbackFrom: primary,
+                fallbackSource: fallback.source,
+                fallbackReason: reasonLabel,
+                reason: error?.message || String(error),
+                error,
+                wakeKey: effectiveWakeKey,
+              };
+            }
           }
           if (item?.project && path.isAbsolute(item.project) && typeof postEvent === 'function') {
-            const canonicalItemRepo = canonicalizeRepo(item.repo) || item.repo || 'unknown';
-            const wakeEventId = `console:pr-review-wake:${String(canonicalItemRepo).replace(/[^A-Za-z0-9._-]/g, '_')}:${item.number}:${runId ?? at}`;
-            await postEvent({
-              id: wakeEventId,
-              type: 'scheduling.message',
-              subject: `pr-review-wake-${item.number}`,
-              summary: `PR #${item.number} 审阅结论唤醒（无活跃调度会话，走 run 级回落）`,
-              detail: JSON.stringify({
-                project: item.project,
-                pr: item.number,
-                repo: item.repo || null,
+            const wakeEventId = buildWakeEventId(canonicalItemRepo, item.number, effectiveVerdict);
+            try {
+              const postRes = await postEvent({
+                id: wakeEventId,
+                type: 'scheduling.message',
+                subject: `pr-review-wake-${item.number}`,
+                summary: `PR #${item.number} 审阅结论唤醒（无活跃调度会话，走 run 级回落）`,
+                detail: JSON.stringify({
+                  project: item.project,
+                  pr: item.number,
+                  repo: item.repo || null,
+                  verdict: effectiveVerdict,
+                  wakeKey: effectiveWakeKey,
+                  runId: runId ?? null,
+                  fallbackReason: reasonLabel,
+                  text: `${messageWithFooter}\n（注：${reasonLabel}，已走 run 级唤醒）`,
+                }),
+              });
+              if (Array.isArray(postRes?.routed) && postRes.routed.length === 0) {
+                const err = new Error('Hub 回落事件路由为空（routed: []），未投递到任何规则');
+                return {
+                  ok: false,
+                  sessionId: null,
+                  targetSession: null,
+                  channel: 'hub-event',
+                  fallbackFrom: primary,
+                  fallbackSource: 'run-level-scheduling-event',
+                  fallbackReason: reasonLabel,
+                  reason: err.message,
+                  error: err,
+                  wakeKey: effectiveWakeKey,
+                };
+              }
+              log(`[pr-review-chain] ${reasonLabel}，已走 run 级 scheduling.message 唤醒（${item.repo || ''} PR #${item.number}）`);
+              return {
+                ok: true,
+                sessionId: null,
+                targetSession: null,
+                channel: 'hub-event',
+                fallbackFrom: primary,
+                fallbackSource: 'run-level-scheduling-event',
                 fallbackReason: reasonLabel,
-                text: `${message}\n（注：${reasonLabel}，已走 run 级唤醒）`,
-              }),
-            });
-            log(`[pr-review-chain] ${reasonLabel}，已走 run 级 scheduling.message 唤醒（${item.repo || ''} PR #${item.number}）`);
-            return { sessionId: null, fallbackFrom: primary, fallbackSource: 'run-level-scheduling-event', fallbackReason: reasonLabel };
+                reason: reasonLabel,
+                wakeKey: effectiveWakeKey,
+              };
+            } catch (error) {
+              return {
+                ok: false,
+                sessionId: null,
+                targetSession: null,
+                channel: 'hub-event',
+                fallbackFrom: primary,
+                fallbackSource: 'run-level-scheduling-event',
+                fallbackReason: reasonLabel,
+                reason: error?.message || String(error),
+                error,
+                wakeKey: effectiveWakeKey,
+              };
+            }
           }
-          throw new Error(reasonLabel || '作者会话不可用且该项目无活跃调度会话可回落');
+          const err = new Error(reasonLabel || '作者会话不可用且该项目无活跃调度会话可回落');
+          return {
+            ok: false,
+            sessionId: null,
+            targetSession: primary,
+            channel: 'none',
+            fallbackFrom: primary,
+            fallbackSource: null,
+            fallbackReason: reasonLabel,
+            reason: err.message,
+            error: err,
+            wakeKey: effectiveWakeKey,
+          };
         };
 
         if (!primary || primaryKnownGone) {
           return tryFallback(primary ? `作者会话 ${primary} 不存在或已关闭，且该项目无活跃调度会话` : '缺少作者会话且该项目无活跃调度会话');
         }
         try {
-          await wake(primary, message);
-          return { sessionId: primary };
+          await wake(primary, messageWithFooter);
+          return {
+            ok: true,
+            sessionId: primary,
+            targetSession: primary,
+            channel: 'session',
+            fallbackFrom: null,
+            fallbackSource: null,
+            fallbackReason: null,
+            reason: null,
+            wakeKey: effectiveWakeKey,
+          };
         } catch (error) {
-          if (!isSessionUnavailableError(error)) throw error;
+          if (!isSessionUnavailableError(error)) {
+            return {
+              ok: false,
+              sessionId: primary,
+              targetSession: primary,
+              channel: 'session',
+              fallbackFrom: null,
+              fallbackSource: null,
+              fallbackReason: null,
+              reason: error?.message || String(error),
+              error,
+              wakeKey: effectiveWakeKey,
+            };
+          }
           return tryFallback(`作者会话 ${primary} 不可用（${error.message}）且该项目无活跃调度会话`);
         }
+      };
+
+      const tryWriteWakeMarker = async (item, pendingWake) => {
+        if (typeof commentPr !== 'function') {
+          pendingWake.markerPending = false;
+          return { markerOk: null, markerError: null };
+        }
+        if (item.wakeMarkerAt || pendingWake.markerAt) {
+          pendingWake.markerPending = false;
+          return { markerOk: true, markerError: null };
+        }
+        const markerBody = formatWakeMarker({
+          pr: item.number,
+          verdict: pendingWake.verdict,
+          at: new Date(pendingWake.deliveredAt || at).toISOString(),
+        });
+        try {
+          await lookupWithRepoAliases(commentPr, { repo: item.repo, pr: item.number, body: markerBody, project: item.project });
+          item.wakeMarkerAt = at;
+          pendingWake.markerAt = at;
+          pendingWake.markerPending = false;
+          pendingWake.markerError = null;
+          return { markerOk: true, markerError: null };
+        } catch (error) {
+          const safeErr = redactWakeText(error?.message || String(error)) || 'PR 机器评论写入失败';
+          pendingWake.markerAttempts = (Number(pendingWake.markerAttempts) || 0) + 1;
+          pendingWake.markerError = safeErr;
+          pendingWake.markerPending = pendingWake.markerAttempts < MAX_WAKE_MARKER_ATTEMPTS;
+          log(`[pr-review-chain] ${item.repo || ''} PR #${item.number} 写入唤醒机器评论失败（第 ${pendingWake.markerAttempts}/${MAX_WAKE_MARKER_ATTEMPTS} 次，不重唤会话）：${safeErr}`);
+          return { markerOk: false, markerError: safeErr };
+        }
+      };
+
+      const deliverAuditedWake = async (item, message, { runId = null, verdict = 'unknown', wakeKey = null } = {}) => {
+        const outcome = await deliverWake(item, message, { runId, verdict, wakeKey });
+        appendWakeAudit(root, {
+          at: new Date(at).toISOString(),
+          repo: canonicalizeRepo(item?.repo) || item?.repo || null,
+          pr: item?.number ?? null,
+          runId,
+          verdict,
+          wakeKey: outcome.wakeKey,
+          targetSession: outcome.targetSession,
+          channel: outcome.channel,
+          ok: outcome.ok,
+          fallbackSource: outcome.fallbackSource,
+          reason: outcome.reason,
+          markerOk: null,
+          markerError: null,
+        });
+        if (!outcome.ok) throw outcome.error || new Error(outcome.reason || '唤醒失败');
+        return outcome;
+      };
+
+      const ensurePendingWake = (item, { verdict, runId = null, reportKey = null, text }) => {
+        const wakeKey = buildWakeKey(item.repo, item.number, verdict);
+        if (item.pendingWake && item.pendingWake.wakeKey === wakeKey) {
+          if (!item.pendingWake.text && text) item.pendingWake.text = text;
+          if (item.pendingWake.runId == null && runId != null) item.pendingWake.runId = runId;
+          if (!item.pendingWake.reportKey && reportKey) item.pendingWake.reportKey = reportKey;
+          return item.pendingWake;
+        }
+        item.pendingWake = {
+          wakeKey,
+          verdict,
+          runId: runId ?? null,
+          reportKey: reportKey ?? null,
+          text,
+          createdAt: at,
+          attempts: 0,
+          lastAttemptAt: null,
+          lastError: null,
+          deliveredAt: null,
+          channel: null,
+          targetSession: null,
+          fallbackSource: null,
+          markerAt: null,
+          markerPending: false,
+          markerAttempts: 0,
+          markerError: null,
+          exhaustedAt: null,
+        };
+        return item.pendingWake;
+      };
+
+      const attemptPendingWake = async (item, pendingWake) => {
+        attemptedWakeKeysThisSweep.add(pendingWake.wakeKey);
+        const auditRepo = canonicalizeRepo(item?.repo) || item?.repo || null;
+        if (pendingWake.deliveredAt) {
+          if (pendingWake.markerPending && !item.wakeMarkerAt && typeof commentPr === 'function') {
+            const marker = await tryWriteWakeMarker(item, pendingWake);
+            if (marker.markerOk === true && item.deliveredWakes?.[pendingWake.wakeKey]) {
+              item.deliveredWakes[pendingWake.wakeKey].markerAt = at;
+            }
+            appendWakeAudit(root, {
+              at: new Date(at).toISOString(),
+              repo: auditRepo,
+              pr: item.number,
+              runId: pendingWake.runId,
+              verdict: pendingWake.verdict,
+              wakeKey: pendingWake.wakeKey,
+              targetSession: pendingWake.targetSession ?? null,
+              channel: 'marker-only',
+              ok: true,
+              fallbackSource: pendingWake.fallbackSource ?? null,
+              reason: null,
+              markerOk: marker.markerOk,
+              markerError: marker.markerError,
+            });
+          }
+          return { ok: true, alreadyDelivered: true };
+        }
+        if ((Number(pendingWake.attempts) || 0) >= MAX_PENDING_WAKE_ATTEMPTS) {
+          pendingWake.exhaustedAt ||= at;
+          return { ok: false, exhausted: true, reason: pendingWake.lastError || `已达唤醒重试上限（${MAX_PENDING_WAKE_ATTEMPTS} 次）` };
+        }
+        const outcome = await deliverWake(item, pendingWake.text, {
+          runId: pendingWake.runId,
+          verdict: pendingWake.verdict,
+          wakeKey: pendingWake.wakeKey,
+        });
+        pendingWake.attempts = (Number(pendingWake.attempts) || 0) + 1;
+        pendingWake.lastAttemptAt = at;
+        if (!outcome.ok) {
+          pendingWake.lastError = redactWakeText(outcome.reason) || '唤醒失败';
+          if (pendingWake.attempts >= MAX_PENDING_WAKE_ATTEMPTS) pendingWake.exhaustedAt = at;
+          appendWakeAudit(root, {
+            at: new Date(at).toISOString(),
+            repo: auditRepo,
+            pr: item.number,
+            runId: pendingWake.runId,
+            verdict: pendingWake.verdict,
+            wakeKey: pendingWake.wakeKey,
+            targetSession: outcome.targetSession,
+            channel: outcome.channel,
+            ok: false,
+            fallbackSource: outcome.fallbackSource,
+            reason: outcome.reason,
+            markerOk: null,
+            markerError: null,
+          });
+          return { ok: false, outcome, exhausted: Boolean(pendingWake.exhaustedAt) };
+        }
+        pendingWake.deliveredAt = at;
+        pendingWake.lastError = null;
+        pendingWake.channel = outcome.channel;
+        pendingWake.targetSession = outcome.targetSession;
+        pendingWake.fallbackSource = outcome.fallbackSource;
+        item.deliveredWakes ||= {};
+        item.deliveredWakes[pendingWake.wakeKey] = {
+          deliveredAt: at,
+          runId: pendingWake.runId,
+          channel: outcome.channel,
+          targetSession: outcome.targetSession,
+          fallbackSource: outcome.fallbackSource,
+        };
+        const marker = await tryWriteWakeMarker(item, pendingWake);
+        if (marker.markerOk === true) item.deliveredWakes[pendingWake.wakeKey].markerAt = at;
+        appendWakeAudit(root, {
+          at: new Date(at).toISOString(),
+          repo: auditRepo,
+          pr: item.number,
+          runId: pendingWake.runId,
+          verdict: pendingWake.verdict,
+          wakeKey: pendingWake.wakeKey,
+          targetSession: outcome.targetSession,
+          channel: outcome.channel,
+          ok: true,
+          fallbackSource: outcome.fallbackSource,
+          reason: outcome.fallbackReason || outcome.reason || null,
+          markerOk: marker.markerOk,
+          markerError: marker.markerError,
+        });
+        if (pendingWake.reportKey && !state.reported[pendingWake.reportKey]) {
+          state.reported[pendingWake.reportKey] = {
+            at,
+            pr: item.number,
+            repo: item.repo,
+            verdict: pendingWake.verdict,
+            wakeKey: pendingWake.wakeKey,
+            session: outcome.sessionId,
+            ...(outcome.fallbackSource ? { fallbackFrom: outcome.fallbackFrom, fallbackSource: outcome.fallbackSource, ...(outcome.fallbackReason ? { fallbackReason: outcome.fallbackReason } : {}) } : {}),
+          };
+        }
+        return { ok: true, outcome, marker };
+      };
+
+      const handleDisappearedPr = async (item, { knownState = null } = {}) => {
+        const mergedKey = buildWakeKey(item.repo, item.number, 'merged');
+        if (isWakeDelivered(item, mergedKey) || item.pendingWake?.wakeKey === mergedKey) {
+          item.done = true;
+          delete item.reviewHeadPending;
+          return { closed: true, merged: true };
+        }
+        let upperState = knownState ? String(knownState).toUpperCase() : '';
+        let isMerged = upperState === 'MERGED';
+        if (!upperState && typeof lookupPrState === 'function') {
+          try {
+            const prState = await lookupWithRepoAliases(lookupPrState, { repo: item.repo, pr: item.number, project: item.project });
+            upperState = String(prState?.state || '').toUpperCase();
+            isMerged = upperState === 'MERGED' || Boolean(prState?.merged) || Boolean(prState?.mergedAt);
+          } catch (error) {
+            result.errors.push(`${item.repo} PR #${item.number}：查 PR 真实状态失败：${error.message}`);
+            return { closed: false, merged: false };
+          }
+        }
+        if (upperState === 'OPEN') return { closed: false, merged: false };
+        item.done = true;
+        delete item.reviewHeadPending;
+        if (isMerged) {
+          const rawMerged = buildReviewReport({
+            verdict: { kind: 'merged', pr: item.number, line: `MERGED: #${item.number}` },
+            pr: item.number,
+            round: Number(item.round) || 1,
+          });
+          const formattedMerged = item.repo ? rawMerged.replace(`PR #${item.number}`, `${item.repo} PR #${item.number}`) : rawMerged;
+          ensurePendingWake(item, { verdict: 'merged', runId: null, reportKey: null, text: formattedMerged });
+          log(`[pr-review-chain] ${item.repo || ''} PR #${item.number} 已合入（open 列表消失），补建 merged 待唤醒`);
+          return { closed: true, merged: true };
+        }
+        return { closed: true, merged: false };
       };
 
       // 1. 登记：作者会话开了 PR → 请求审阅。
@@ -1285,9 +1722,9 @@ export function createPrReviewSweeper({
               continue;
             }
             if (!prInfo?.number) {
-              item.done = true;
-              delete item.reviewHeadPending;
-              state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: verdict.kind, closed: true };
+              const disappeared = await handleDisappearedPr(item);
+              if (!disappeared.closed) continue;
+              state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: verdict.kind, closed: true, ...(disappeared.merged ? { merged: true } : {}) };
               continue;
             }
             const realHead = realHeadSha(prInfo.headSha);
@@ -1304,7 +1741,7 @@ export function createPrReviewSweeper({
               if (item.emptyReworkNotifiedHead !== realHead) {
                 const emptyText = buildReviewReport({ verdict: { ...verdict, kind: 'rework-empty' }, pr: number, round, findingsSummary });
                 const formattedEmpty = item.repo ? emptyText.replace(`PR #${number}`, `${item.repo} PR #${number}`) : emptyText;
-                const wokenEmpty = await deliverWake(item, formattedEmpty, { runId: run.id });
+                const wokenEmpty = await deliverAuditedWake(item, formattedEmpty, { runId: run.id, verdict: 'rework-empty' });
                 item.emptyReworkNotifiedHead = realHead;
                 result.reported.push(number);
                 state.reported[reportKey] = {
@@ -1360,20 +1797,43 @@ export function createPrReviewSweeper({
             || (review && reviewRoundsExhausted(round) && verdict.kind === 'changes'
               ? { ...verdict, kind: 'blocked' }
               : verdict);
+          const effectiveVerdict = reportVerdict.kind;
           const text = review
             ? buildReviewReport({ verdict: reportVerdict, pr: number, round, findingsSummary })
             : (['blocked', 'needs-owner'].includes(verdict.kind) ? buildReviewReport({ verdict, pr: number, round, findingsSummary }) : null);
+          if (review && ['merged', 'clean'].includes(verdict.kind)) item.overLimitReviewActive = false;
+          if (review && verdict.kind === 'merged') item.done = true; // 已合并：停止跟踪与自愈，唤醒由 pendingWake 独立驱动
           let wokenMeta = null;
+          let wakeKey = null;
           if (text) {
             const formatted = item.repo ? text.replace(`PR #${number}`, `${item.repo} PR #${number}`) : text;
-            wokenMeta = await deliverWake(item, formatted, { runId: run.id });
-            result.reported.push(number);
+            if (TERMINAL_WAKE_VERDICTS.has(effectiveVerdict)) {
+              wakeKey = buildWakeKey(item.repo, number, effectiveVerdict);
+              if (isWakeDelivered(item, wakeKey)) {
+                if (route.selfLoop && review) item.round = round + 1;
+                state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: effectiveVerdict, wakeKey, skippedDuplicateWake: true };
+                continue;
+              }
+              const pw = ensurePendingWake(item, { verdict: effectiveVerdict, runId: run.id, reportKey, text: formatted });
+              const attemptRes = await attemptPendingWake(item, pw);
+              if (!attemptRes.ok) {
+                if (attemptRes.exhausted) {
+                  state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: effectiveVerdict, wakeKey, wakeExhausted: true };
+                }
+                result.errors.push(`${item.repo} PR #${number}：回传失败：${attemptRes.outcome?.reason || attemptRes.reason || '唤醒失败'}`);
+                continue;
+              }
+              wokenMeta = attemptRes.outcome;
+              result.reported.push(number);
+            } else {
+              wokenMeta = await deliverAuditedWake(item, formatted, { runId: run.id, verdict: effectiveVerdict });
+              result.reported.push(number);
+            }
           }
           if (route.selfLoop && review) item.round = round + 1;
-          if (review && ['merged', 'clean'].includes(verdict.kind)) item.overLimitReviewActive = false;
-          if (review && verdict.kind === 'merged') item.done = true; // 已合并：停止跟踪与自愈
           state.reported[reportKey] = {
             at, pr: number, repo: item.repo, verdict: overrideReportVerdict ? overrideReportVerdict.kind : verdict.kind,
+            ...(wakeKey ? { wakeKey } : {}),
             ...(wokenMeta ? {
               session: wokenMeta.sessionId,
               ...(wokenMeta.fallbackSource ? { fallbackFrom: wokenMeta.fallbackFrom, fallbackSource: wokenMeta.fallbackSource, ...(wokenMeta.fallbackReason ? { fallbackReason: wokenMeta.fallbackReason } : {}) } : {}),
@@ -1388,7 +1848,10 @@ export function createPrReviewSweeper({
         let claimState;
         try { claimState = await inspectClaim({ repo: item.repo, pr: item.number }); }
         catch (error) { result.errors.push(`${item.repo} PR #${item.number}：查占位状态失败：${error.message}`); return; }
-        if (claimState?.state && String(claimState.state).toUpperCase() !== 'OPEN') { item.done = true; return; }
+        if (claimState?.state && String(claimState.state).toUpperCase() !== 'OPEN') {
+          await handleDisappearedPr(item, { knownState: claimState.state });
+          return;
+        }
         const candidates = Array.isArray(claimState?.live) && claimState.live.length
           ? claimState.live
           : (claimState?.active ? [claimState.active] : []);
@@ -1492,7 +1955,7 @@ export function createPrReviewSweeper({
           if (retries >= MAX_STUCK_REVIEW_RETRIES) {
             item.stuck = true;
             await reconcileTerminalClaims(item);
-            try { await deliverWake(item, `【PR 审阅链】${item.repo ? `${item.repo} ` : ''}PR #${item.number} 的审阅会话连续 ${retries} 次僵死（接单 ${Math.round((at - Date.parse(stuck.createdAt || stuck.created_at)) / 60000)} 分钟无结论），已停止自动重试，请人工查看。`, { runId: stuck.id }); }
+            try { await deliverAuditedWake(item, `【PR 审阅链】${item.repo ? `${item.repo} ` : ''}PR #${item.number} 的审阅会话连续 ${retries} 次僵死（接单 ${Math.round((at - Date.parse(stuck.createdAt || stuck.created_at)) / 60000)} 分钟无结论），已停止自动重试，请人工查看。`, { runId: stuck.id, verdict: 'stuck' }); }
             catch (error) { result.errors.push(`${item.repo} PR #${item.number}：僵死升级唤醒失败：${error.message}`); }
             log(`[pr-review-chain] 审阅连续 ${retries} 次僵死：${item.repo} PR #${item.number} 停止自动重试，已升级作者会话`);
             continue;
@@ -1534,7 +1997,7 @@ export function createPrReviewSweeper({
           result.errors.push(`${item.repo} PR #${item.number}：自愈查 PR 失败：${error.message}`);
           continue;
         }
-        if (!pr?.number) { item.done = true; delete item.reviewHeadPending; continue; } // gh 只查 open：查不到 = 已合并或关闭
+        if (!pr?.number) { await handleDisappearedPr(item); continue; } // gh 只查 open：查不到时单查真实状态区分 MERGED 与 CLOSED
         const head = realHeadSha(pr.headSha);
         if (!head) {
           item.reviewHeadPending = true;
@@ -1590,7 +2053,7 @@ export function createPrReviewSweeper({
         const retries = Number(item.mergeRetry?.count) || 0;
         if (retries >= MAX_MERGE_RETRIES) {
           item.stuck = true;
-          try { await deliverWake(item, `【PR 审阅链】${item.repo ? `${item.repo} ` : ''}PR #${item.number} 审阅通过但合并重试 ${retries} 次仍未完成，已停止自动重试，请人工查看（常见原因：CI 持续失败或审阅占位冲突）。`, { runId: latestReview.id }); }
+          try { await deliverAuditedWake(item, `【PR 审阅链】${item.repo ? `${item.repo} ` : ''}PR #${item.number} 审阅通过但合并重试 ${retries} 次仍未完成，已停止自动重试，请人工查看（常见原因：CI 持续失败或审阅占位冲突）。`, { runId: latestReview.id, verdict: 'merge-stuck' }); }
           catch (error) { result.errors.push(`${item.repo} PR #${item.number}：卡住升级唤醒失败：${error.message}`); }
           log(`[pr-review-chain] 合并重试 ${retries} 次仍未完成：${item.repo} PR #${item.number} 停止自动重试，已升级作者会话`);
           continue;
@@ -1607,15 +2070,51 @@ export function createPrReviewSweeper({
       for (const probeKey of Object.keys(state.runProbes)) {
         if (!activeProbeIds.has(probeKey)) delete state.runProbes[probeKey];
       }
+
+      // 4. 独立于 item.done 的 pendingWake 投递重试与 PR 机器评论补标：
+      //    即使 PR 已合入置 item.done=true，只要 pendingWake 未 deliveredAt 且重试 < 12，每轮继续投递；
+      //    已 deliveredAt 但评论失败的条目仅补评论，绝不再唤醒作者会话。
+      for (const item of Object.values(state.prs)) {
+        const pw = item?.pendingWake;
+        if (!pw || !pw.wakeKey || !item?.number) continue;
+        if (attemptedWakeKeysThisSweep.has(pw.wakeKey)) continue;
+        if (pw.deliveredAt) {
+          if (pw.markerPending && !item.wakeMarkerAt && typeof commentPr === 'function') {
+            await attemptPendingWake(item, pw);
+          }
+          continue;
+        }
+        if (pw.exhaustedAt || (Number(pw.attempts) || 0) >= MAX_PENDING_WAKE_ATTEMPTS) {
+          pw.exhaustedAt ||= at;
+          continue;
+        }
+        const res = await attemptPendingWake(item, pw);
+        if (res.ok && !res.alreadyDelivered) {
+          result.reported.push(item.number);
+        } else if (!res.ok) {
+          result.errors.push(`${item.repo} PR #${item.number}：待补唤醒失败（第 ${pw.attempts}/${MAX_PENDING_WAKE_ATTEMPTS} 次）：${res.outcome?.reason || res.reason || '唤醒失败'}`);
+        }
+      }
     } catch (error) {
       result.errors.push(`巡检失败：${error.message}`);
     }
     // 巡检跑的这一小会儿里，登记 CLI 可能已把新 PR 写进状态文件；落盘前并回来，不整文件覆写抹掉。
     try { mergeExternalTables(state, readJson(stateFile, null)); } catch { /* 读不到就按内存态落盘 */ }
-    // 状态只保留最近的条目，防止无界增长。
+    // 状态只保留最近的条目，防止无界增长（保留仍在重试中的 pendingWake 条目）。
     for (const table of ['prs', 'reported', 'resolved', 'unrouted']) {
       const keys = Object.keys(state[table]);
-      if (keys.length > STATE_LIMIT) for (const key of keys.slice(0, keys.length - STATE_LIMIT)) delete state[table][key];
+      if (keys.length > STATE_LIMIT) {
+        let excess = keys.length - STATE_LIMIT;
+        for (const key of keys) {
+          if (excess <= 0) break;
+          if (table === 'prs') {
+            const pw = state.prs[key]?.pendingWake;
+            if (pw && !pw.deliveredAt && !pw.exhaustedAt && (Number(pw.attempts) || 0) < MAX_PENDING_WAKE_ATTEMPTS) continue;
+          }
+          delete state[table][key];
+          excess -= 1;
+        }
+      }
     }
     try { writeJsonAtomic(stateFile, state); } catch (error) { result.errors.push(`状态落盘失败：${error.message}`); }
     if (result.errors.length) log(`[pr-review-chain] 部分失败（下轮重试）：${result.errors.join('；')}`);
