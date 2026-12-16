@@ -543,6 +543,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const n = st.nodes[id];
     n.tier = tierOf(root, id, run.role, n);
     const target = roleTarget(n, run.role);
+    const dispatchedAtMs = now();
     const res = await hub.dispatch({
       run, slot: n.slot, worktree: rt.slotPath(n.slot), branch: n.branch,
       expectedAdvanceId: run.expectedAdvanceId, model: target.model ?? null, tier: n.tier,
@@ -563,7 +564,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         persist(root, st);
       }
     }
-    store.updateRun(run.runId, { hub: { hubRunId: res.hubRunId, dispatchedAtMs: now(), ...(res.target ? { dispatchTarget: res.target } : {}) } });
+    store.updateRun(run.runId, { hub: { hubRunId: res.hubRunId, dispatchedAtMs, ...(res.target ? { dispatchTarget: res.target } : {}) } });
   }
   async function start(root, st, id, run, slot, { prepare }) {
     assertNodeDesignSnapshot(root, root.nodes.find(node => node.id === id));
@@ -1050,7 +1051,18 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       }
       if (cards && (n.waiting?.anchor === 'owner-decision' || n.waiting?.cardId != null)) {
         const list = await loadCardsOnce();
-        const hit = list ? findAnsweredWaitingCard(list, root, id, n) : null;
+        let hit = list ? findAnsweredWaitingCard(list, root, id, n) : null;
+        if (!hit && list && n.waiting.hubRun == null && n.waiting.hubRunId != null
+          && typeof hub?.getRun === 'function'
+          && list.some(c => c && (c.runId ?? c.run_id) != null)) {
+          try {
+            const h = await hub.getRun(n.waiting.hubRunId);
+            if (Number.isInteger(h?.hubRun)) {
+              n.waiting.hubRun = h.hubRun;
+              hit = findAnsweredWaitingCard(list, root, id, n);
+            }
+          } catch { /* ignore */ }
+        }
         if (hit) {
           const at = now();
           const { card, answerText } = hit;
@@ -1158,6 +1170,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           if (n.artifactIssue && n.prUrl) {
             const redo = checkArtifactDelivery(root.project, declaredArtifacts(root.nodes.find(x => x.id === id), run.appliedAdvance?.result?.detail).concat(n.artifactIssue.problems.map(p => p.path)));
             if (!redo.ok) return blockForArtifacts(root, st, id, redo.problems);
+            delete n.lastOwnerDecision;
             n.state = 'review'; n.todo = { kind: 'review' }; return;
           }
           // 只读整合审阅节点：复核通过且零改动是正常收口，不是实现失败。它是链上最后一道独立复核，

@@ -1324,4 +1324,13 @@ test('#1073 已停靠 waiting 或已终态/已被取代的 DAG 节点轮次收�
   assert.equal(startCalls, 0, '已终态/已被取代轮次绝不得调用 manager.start');
   assert.equal(res.shortCircuit, true);
   assert.match(res.text, /DAG 控制器.*接管.*复活/);
+
+  // 5) 复活后的新 attempt 2（claimed）即使 root.publish.nodes 尚未刷新旧 waiting.runId，也不得被误短路
+  const revivedRun = store.createAttempt(claimed.runId, { reason: 'blocked-resolved' });
+  const revivedClaimed = store.claim(revivedRun.runId, { slot: 3 });
+  assert.equal(
+    inspectDagRunShortCircuit(f.root, { runId: revivedClaimed.runId, generation: revivedClaimed.generation, attempt: revivedClaimed.attempt }),
+    null,
+    '复活后的新 attempt 2（waiting.runId 指向旧 attempt 1）不得被误短路',
+  );
 });

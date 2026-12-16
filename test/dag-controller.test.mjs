@@ -1434,3 +1434,34 @@ test('#1073 无空闲槽位时保留复活 todo 与回答证据，待槽位释�
   assert.equal(longAttempt.decisionAnswer.answerText.length, 800, '回答文本必须限长 800 字');
   assert.throws(() => sLong.store.createAttempt(longAttempt.runId, { reason: 'retry', decisionAnswer: { answerText: '   ' } }), /BAD_INPUT|有效回答文本/);
 });
+
+test('#1073 parkWaiting 时尚未拿到 hubRun 编号时，reviewWaiting 延迟补查 hubRun 仍按 card.run_id 匹配复活', async () => {
+  const cardList = [];
+  const cards = { async list() { return cardList; }, async resolve() { return {}; } };
+  const s = setup([mkNode('n1')], { cards });
+  await s.ctl.tick(); s.claimAll();
+  const r1 = s.runOf('n1', 'dev');
+  // 停靠时 hub.getRun 尚未返回 hubRun 整数（例如仅返回终态 status），先按既有逻辑停靠并释放槽位
+  s.receipt('n1', 'dev', 'waiting', { detail: { anchor: 'owner-decision', dueAt: new Date(s.clock.t + 24 * 3600_000).toISOString(), reason: '等主人确认' } });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n1.state, 'waiting');
+  assert.equal(s.ctl.snapshot().nodes.n1.waiting.hubRun ?? null, null);
+
+  // 随后 Hub 侧可查到该事件的整数 hubRun=45001，主人回答的卡片仅带 run_id=45001（无 cardId、与事件号 hubRunId 不同）
+  s.hub.set(r1.hub.hubRunId, { status: 'done', hubRun: 45001 });
+  s.clock.t += 5000;
+  cardList.push({
+    id: 701,
+    state: 'resolved',
+    run_id: 45001,
+    lane: 'dag-n1',
+    title: '延迟 hubRun 确认',
+    answer: '按延迟补查到的 hubRun 决策推进',
+    created_at: new Date(s.clock.t - 1000).toISOString(),
+    decided_at: new Date(s.clock.t).toISOString(),
+  });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n1.state, 'dev');
+  assert.equal(s.runOf('n1', 'dev').attempt, 2);
+  assert.match(s.hub.last('n1', 'dev').prompt, /主人决策卡 #701 已答复（请严格按此决定继续推进，勿重复发卡）：按延迟补查到的 hubRun 决策推进/);
+});

@@ -75,7 +75,8 @@ export function inspectDagRunShortCircuit(rootDir, dagRef) {
     )
       || (Number.isInteger(dagRef.generation) && run.generation > dagRef.generation)
       || (Number.isInteger(dagRef.attempt) && (!Number.isInteger(dagRef.generation) || run.generation === dagRef.generation) && run.attempt > dagRef.attempt);
-    const isWaiting = run.outcome === 'waiting' || nodeState?.state === 'waiting';
+    const isWaiting = run.outcome === 'waiting'
+      || (nodeState?.state === 'waiting' && (!nodeState.waiting?.runId || nodeState.waiting.runId === run.runId));
     const runTerminal = isTerminal(run.status) || run.status === 'failed' || Boolean(root && (isTerminal(root.status) || root.publish?.cancelRequested));
     if (!isWaiting && !runTerminal && !superseded) return null;
     const reason = isWaiting ? 'waiting' : superseded ? 'superseded' : 'terminal';
