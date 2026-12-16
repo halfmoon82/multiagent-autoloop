@@ -1706,30 +1706,31 @@ test('菜单栏未读等待定位回执，离线保留，待办结案、全部�
   const { promise, resolve } = Promise.withResolvers();
   view.webContents.executeJavaScript = () => promise;
   fake.notifications.at(-1).click();
-  setReplyCount(2);
+  setReplyCount(3);
   await app.notifier.pollAll();
-  assert.equal(tray.title, '● 2');
+  const unreadWhileRouting = tray.title;
   resolve({ located: true });
   await new Promise(setImmediate);
-  assert.equal(tray.title, '● 1');
+  assert.equal(unreadWhileRouting, '● 3', '同一轮拉到的两条新回复都计入未读');
+  assert.equal(tray.title, '● 2');
 
   const clickUnread = () => tray.menu.template.find(item => item.label.includes('调度会话')).click();
   view.webContents.executeJavaScript = async () => ({ offline: true, found: false });
   clickUnread();
   await new Promise(setImmediate);
   assert.equal(app.getStateSnapshot().notificationRouteNotice.code, 'CONSOLE_OFFLINE');
-  assert.equal(tray.title, '● 1');
+  assert.equal(tray.title, '● 2');
   view.webContents.executeJavaScript = async () => ({ found: false });
   clickUnread();
   await new Promise(setImmediate);
   assert.equal(app.getStateSnapshot().notificationRouteNotice.code, 'TARGET_GONE');
   assert.equal(tray.title, '');
 
-  setReplyCount(3);
+  setReplyCount(4);
   await app.notifier.pollAll();
   tray.menu.template.find(item => item.label === '全部标为已读').click();
   assert.equal(tray.title, '');
-  setReplyCount(4);
+  setReplyCount(5);
   await app.notifier.pollAll();
   await app.notifier.unbindAndCleanup(con.id);
   assert.equal(tray.title, '');

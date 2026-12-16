@@ -111,16 +111,16 @@ export function createUnreadStore({ filePath = null } = {}) {
       const item = entries.get(unreadTarget(consoleId, targetKind, route)?.mergeKey);
       return item ? { ...item, route: { ...item.route } } : null;
     },
-    add(consoleInfo, descriptor, { seed = false } = {}) {
+    add(consoleInfo, descriptor, { seed = false, count = 1 } = {}) {
       const meta = recordMeta(consoleInfo, descriptor.kind, descriptor.route, descriptor.projectLabel);
       if (!meta) return null;
       const previous = entries.get(meta.mergeKey);
       if (previous && seed) return { ...previous, route: { ...previous.route } };
       const now = new Date().toISOString();
       // Existing targets keep contiguous sequence numbers so overlapping reads only remove each message once.
-      const seq = (previous?.seq ?? highSeq) + 1;
+      const seq = (previous?.seq ?? highSeq) + count;
       highSeq = Math.max(highSeq, seq);
-      const item = { ...meta, count: (previous?.count ?? 0) + 1, seq, firstAt: previous?.firstAt ?? now, updatedAt: now };
+      const item = { ...meta, count: (previous?.count ?? 0) + count, seq, firstAt: previous?.firstAt ?? now, updatedAt: now };
       entries.delete(meta.mergeKey);
       entries.set(meta.mergeKey, item);
       if (entries.size > LIMIT) entries.delete(entries.keys().next().value);

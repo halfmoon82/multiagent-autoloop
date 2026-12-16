@@ -319,6 +319,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       pushDescriptor({
         kind: 'session-reply',
         key: `session-reply:${sessionId}:${agentCount}@${replyAt}`,
+        agentReplyCount: agentCount,
         consoleId: consoleInfo?.id || null,
         title: `Autoloop ${typeLabel}有新回复`,
         subtitle: `${consoleName} · ${project} · ${typeLabel}`,
@@ -1342,7 +1343,7 @@ export function createDesktopNotificationCenter({
 
       let tracker = perConsole.get(consoleId);
       if (!tracker) {
-        tracker = { seeded: false, notified: new Set(), unreadObserved: new Set(), unreadSeeded: false };
+        tracker = { seeded: false, notified: new Set(), unreadObserved: new Set(), sessionReplyCounts: new Map(), unreadSeeded: false };
         perConsole.set(consoleId, tracker);
       }
       if (stateRes.ok && auditsComplete && Array.isArray(stateRes.data?.cards)) {
@@ -1352,8 +1353,14 @@ export function createDesktopNotificationCenter({
       if (tracker.unreadSeeded || pollComplete) {
         for (const descriptor of descriptors) {
           if (tracker.unreadObserved.has(descriptor.key)) continue;
+          let count = 1;
+          if (descriptor.kind === 'session-reply') {
+            const { route: { sessionId }, agentReplyCount } = descriptor;
+            count = Math.max(1, agentReplyCount - (tracker.sessionReplyCounts.get(sessionId) ?? 0));
+            tracker.sessionReplyCounts.set(sessionId, agentReplyCount);
+          }
           if (tracker.unreadSeeded || descriptor.kind === 'todo') {
-            unreadStore.add(consoleInfo, descriptor, { seed: !tracker.unreadSeeded });
+            unreadStore.add(consoleInfo, descriptor, { seed: !tracker.unreadSeeded, count });
           }
           tracker.unreadObserved.add(descriptor.key);
         }
