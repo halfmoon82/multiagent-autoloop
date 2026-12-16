@@ -103,7 +103,7 @@ export function probeEdge({ host, path: probePath = '/', edgeIp, timeoutMs = 600
       res.resume();
     });
     req.on('timeout', () => { req.destroy(new Error('timeout')); });
-    req.on('error', error => finish({ kind: 'network-error', error: error.message }));
+    req.on('error', error => finish({ kind: 'network-error', reason: error.message }));
     req.end();
   });
 }
@@ -138,8 +138,11 @@ export function decide(state, results, now, limits = LIMITS) {
     }
     cur.fails = (cur.fails || 0) + 1;
     cur.lastReason = result.reason;
-    if (allNetworkDown && result.kind === 'network-error') {
-      cur.phase = 'wan-down';
+    if (result.kind === 'network-error') {
+      // 跨境到 Cloudflare 站点段 IP 可能单独超时/重置；隧道真死会由边缘明确回 1033。
+      // 纯网络错误只记录不可达，不重启隧道（避免跨境抖动引发误重启）。
+      if (cur.phase !== 'unreachable') actions.push({ id, type: 'log', message: allNetworkDown ? '本机网络不可达，跳过隧道重启' : `边缘探测超时（不重启隧道）：${result.reason}` });
+      cur.phase = allNetworkDown ? 'wan-down' : 'unreachable';
       next.tunnels[id] = cur;
       continue;
     }

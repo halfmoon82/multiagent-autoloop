@@ -96,3 +96,13 @@ test('runOnce: 进程消失仅触发 1 次受限重启，状态文件小巧且�
     assert.equal(lines.length, 3);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('decide: 单隧道连续网络超时（跨境站点段劣化）不重启隧道，仅边缘明确 1033 才重启', () => {
+  let st = null;
+  for (let i = 0; i < 5; i++) {
+    const r = decide(st, { a: { kind: 'network-error', reason: 'timeout' }, b: { kind: 'healthy', status: 200 } }, T0 + i * 3 * MIN);
+    assert.equal(restarts(r).length, 0);
+    st = r.state;
+  }
+  assert.equal(st.tunnels.a.phase, 'unreachable');
+});
