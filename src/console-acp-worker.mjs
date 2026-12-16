@@ -6,7 +6,7 @@ import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs
 import { localConsoleUrl, workerPluginSource } from './console-acp-plugin.mjs';
 import { resolveProjectFromRunCwd } from './card-delegate.mjs';
 import { discoverGitProjects, findProject } from './projects.mjs';
-import { createRunStore, isTerminal, rootIdentity, currentRootOf } from './dag-run.mjs';
+import { belongsToRoot, createRunStore, isTerminal, rootIdentity, currentRootOf } from './dag-run.mjs';
 import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
 import { canonicalPlatformId } from './platform-models.mjs';
@@ -14,18 +14,40 @@ import { runtimeValidationContext } from './acp-runtime-validation.mjs';
 import { captureBillingSnapshot } from './billing-snapshot.mjs';
 import { resolveRunContinuationId } from './pr-review-sweep.mjs';
 
-export function resolveDagWorkerContext(config, context) {
-  if (!config.root || !context || typeof context.runId !== 'string') throw new Error('DAG 工作区资料缺失');
+function dagWorkerRun(config, runId) {
+  if (!config.root || typeof runId !== 'string') throw new Error('DAG 工作区资料缺失');
   const store = createRunStore({ directory: path.join(config.root, 'dag-runs') });
   const all = store.listRuns();
-  const run = all.find(item => item.runId === context.runId);
-  const identity = run && rootIdentity(run, all);
+  const run = all.find(item => item.runId === runId);
   const root = currentRootOf(run, all);
-  if (!run || !root || isTerminal(root.status) || root.publish?.cancelRequested || isTerminal(run.status)) throw new Error('DAG 已取消/终结或节点不存在（terminal）');
-  if (run.status !== 'claimed' || context.rootRunId !== identity || context.project !== run.project || context.nodeId !== run.nodeId || context.role !== run.role || context.generation !== run.generation || context.attempt !== run.attempt || context.expectedAdvanceId !== run.expectedAdvanceId || context.slot !== run.slot) throw new Error('DAG 派发资料过期（stale）或与已接单节点不符');
+  if (!run || !root) throw new Error('DAG 已取消/终结或节点不存在（terminal）');
+  const node = root.publish?.nodes?.[run.nodeId];
+  const settled = isTerminal(root.status) || root.publish?.cancelRequested || isTerminal(run.status) || run.status === 'waiting'
+    || (node?.state === 'waiting' && node.waiting?.runId === run.runId)
+    || all.some(item => item.nodeId === run.nodeId && item.role === run.role && belongsToRoot(item, root, all)
+      && (item.generation > run.generation || (item.generation === run.generation && item.attempt > run.attempt)));
+  return { run, root, identity: rootIdentity(run, all), settled };
+}
+
+const dagDispatchId = run => run.expectedAdvanceId ?? run.appliedAdvance?.advanceId ?? `${run.runId}:${run.nodeId}:${run.role}:${run.generation}:${run.attempt}`;
+
+function checkDagDispatch({ run, identity }, context) {
+  if (context.rootRunId !== identity || context.project !== run.project || context.nodeId !== run.nodeId || context.role !== run.role || context.generation !== run.generation || context.attempt !== run.attempt || context.expectedAdvanceId !== dagDispatchId(run) || context.slot !== run.slot) throw new Error('DAG 派发资料过期（stale）或与已接单节点不符');
+}
+
+function dagWorkerWorkspace(target, worktree) {
+  const { run, root, settled } = target;
+  if (settled) throw new Error('DAG 已取消/终结（terminal）');
+  if (run.status !== 'claimed') throw new Error('DAG 派发资料过期（stale）或与已接单节点不符');
   const expected = path.join(root.mirrorPath || run.project, '.worktrees', `dag-${root.runId}-slot-${run.slot}`);
-  if (typeof context.worktree !== 'string' || !path.isAbsolute(context.worktree) || realpathSync.native(context.worktree) !== realpathSync.native(expected)) throw new Error('DAG worktree 与控制器分配工作区不符');
+  if (typeof worktree !== 'string' || !path.isAbsolute(worktree) || realpathSync.native(worktree) !== realpathSync.native(expected)) throw new Error('DAG worktree 与控制器分配工作区不符');
   return realpathSync.native(expected);
+}
+
+export function resolveDagWorkerContext(config, context) {
+  const target = dagWorkerRun(config, context?.runId);
+  checkDagDispatch(target, context);
+  return dagWorkerWorkspace(target, context.worktree);
 }
 
 export { localConsoleUrl, workerPluginSource };
@@ -44,7 +66,7 @@ function workerFullAccess(config, raw, id, agent) {
 }
 
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
-export function resolveWorkerLaunch(config, body, { priorWorkspace = false } = {}) {
+export function resolveWorkerLaunch(config, body, { priorWorkspace = false, dagWorkspace = null } = {}) {
   assertNoDispatchMaintenance(config.root);
   let cwd;
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
@@ -54,7 +76,7 @@ export function resolveWorkerLaunch(config, body, { priorWorkspace = false } = {
     try { return isWithin(realpathSync.native(root), cwd); } catch { return false; }
   });
   const registeredProject = body.scheduling === true && cwd && findProject(discoverGitProjects({ roots: config.projectRoots || [], rules: raw.rules || [], exclude: [config.root] }), cwd);
-  const dagWorkspace = body.dagContext ? resolveDagWorkerContext(config, body.dagContext) : null;
+  if (body.dagContext && !dagWorkspace) dagWorkspace = resolveDagWorkerContext(config, body.dagContext);
   if (dagWorkspace && dagWorkspace !== cwd) throw new Error('DAG worker cwd 与控制器工作区不符');
   // priorWorkspace：续接已完成请求时，工作区沿用原请求派发时已核验的 cwd（如 DAG mirror 内的槽位 worktree，位于项目根之外）。
   if (!cwd || !existsSync(path.join(cwd, '.git')) || (!priorWorkspace && !inRoot && !registeredProject && !dagWorkspace)) throw new Error('worker cwd must be a Git workspace inside a registered project root or a registered scheduling project');
@@ -248,12 +270,26 @@ export class ConsoleWorkerRequests {
       try { prior = JSON.parse(readFileSync(path.join(config.root, 'console-worker-continuations', `${requestIdentity(body.resume)}.json`), 'utf8')); }
       catch { /* no durable scheduling continuation */ }
     }
+    let priorBinding;
+    try { priorBinding = JSON.parse(prior?.binding); } catch { /* invalid continuation */ }
+    // 场外续接只有原请求绑定里的 DAG 身份，旧 cwd 可能已经分给别的节点。
+    const priorDag = body.resume && !body.scheduling && !prior?.scheduling && typeof prior?.reply === 'string'
+      && Array.isArray(priorBinding) && priorBinding.length === (['console-session', 'hub-session'].includes(priorBinding[1]?.[0]) ? 6 : 5);
+    if (priorDag && (JSON.stringify(priorBinding[1]) !== JSON.stringify(body.command) || (priorBinding[2] || null) !== (body.model || null))) {
+      throw new Error('resume or receipt repair requires a completed matching worker request');
+    }
+    const dagTarget = body.dagContext || priorDag ? dagWorkerRun(config, body.dagContext?.runId ?? priorBinding.at(-2)) : null;
+    if (body.dagContext) checkDagDispatch(dagTarget, body.dagContext);
+    if (priorDag && (priorBinding.at(-2) !== dagTarget.run.runId || priorBinding.at(-1) !== dagDispatchId(dagTarget.run))) {
+      throw new Error('DAG 派发资料过期（stale）或与已接单节点不符');
+    }
+    if (dagTarget?.settled) return Promise.resolve({ completedText: 'DAG 控制器已接管此轮卡片答复，并根据节点状态处理复活。' });
+    const dagWorkspace = dagTarget ? dagWorkerWorkspace(dagTarget, body.dagContext ? body.dagContext.worktree : priorBinding[0]) : null;
     // 续接档案指向的工作区可能已被回收（DAG 收尾清空 mirror 的 .worktrees）。此时续接不可能成立：
     // 2026-12-11 run-39241 把已删除的槽位路径当 cwd 派出去，三次重试撞同一条校验，被当成临时失败反复重试。
     const priorWorkspaceGone = Boolean(body.resume && prior) && (() => {
       try {
-        const candidate = JSON.parse(prior.binding);
-        return !(Array.isArray(candidate) && typeof candidate[0] === 'string' && existsSync(path.join(candidate[0], '.git')));
+        return !(Array.isArray(priorBinding) && typeof priorBinding[0] === 'string' && existsSync(path.join(priorBinding[0], '.git')));
       } catch { return true; }
     })();
     const requestedCwdMissing = typeof body.cwd !== 'string' || !path.isAbsolute(body.cwd) || !existsSync(path.join(body.cwd, '.git'));
@@ -272,10 +308,10 @@ export class ConsoleWorkerRequests {
     // 否则重试每一轮都撞工作区闸门（run-44522：首轮 30 分钟超时后连续两轮被拒）。
     const schedulingRetry = Boolean(body.resume && !prior && body.schedulingLane === true);
     const requestBody = reusePriorWorkspace
-      ? { ...body, cwd: JSON.parse(prior.binding)[0], ...(prior.scheduling ? { scheduling: true } : {}) }
+      ? { ...body, cwd: priorBinding[0], ...(prior.scheduling ? { scheduling: true } : {}) }
       : schedulingRetry ? { ...body, scheduling: true } : body;
     // 非调度原请求的工作区可能不在项目根内（DAG mirror 槽位）；只有命中已完成原请求时才放宽登记校验。
-    const target = resolveWorkerLaunch(config, requestBody, { priorWorkspace: reusePriorWorkspace && !prior.scheduling });
+    const target = resolveWorkerLaunch(config, requestBody, { priorWorkspace: reusePriorWorkspace && !prior.scheduling, dagWorkspace });
     const launch = target.launch;
     // Bridge commands stay constant when their registered source changes; bind the effective launcher too.
     const launchBinding = ['console-session', 'hub-session'].includes(body.command?.[0]) ? [createHash('sha256').update(JSON.stringify([
@@ -289,7 +325,7 @@ export class ConsoleWorkerRequests {
     const launchIdentity = launchBinding.length ? createHash('sha256').update(JSON.stringify([
       launch.platform, launch.use, launch.command, unwrapProgram(launch.program) || null, launch.args || [],
     ])).digest('hex') : null;
-    const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null, ...launchBinding, ...(body.dagContext ? [body.dagContext.runId, body.dagContext.expectedAdvanceId] : [])]);
+    const binding = JSON.stringify([requestBody.cwd, body.command, body.model || null, ...launchBinding, ...(dagTarget ? [dagTarget.run.runId, dagTarget.run.expectedAdvanceId] : [])]);
     const contextFile = this.contextFile || body.billingContextFile || null;
     const fingerprint = JSON.stringify([binding, body.prompt, body.resume || null, requestBody.scheduling === true, body.parentSession || null, contextFile]);
     const existing = this.requests.get(id);
@@ -489,7 +525,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   if (dagEvents.length) {
     if (schedulingEvents.length || dagEvents.length !== 1) throw new Error('DAG 任务事件批次不唯一');
     try { dagContext = JSON.parse(dagEvents[0].detail); } catch { throw new Error('DAG 事件资料无法读取'); }
-    if (!dagContext?.worktree || !path.isAbsolute(dagContext.worktree) || !dagContext.runId) throw new Error('DAG 缺少控制器工作区');
+    if (typeof dagContext?.runId !== 'string') throw new Error('DAG 缺少控制器轮次');
     cwd = dagContext.worktree;
   }
   if (schedulingEvents.length) {
@@ -617,6 +653,11 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         throw error;
       }
     }
+    if (typeof session?.completedText === 'string') {
+      const text = session.completedText;
+      emit({ type: 'result', subtype: 'success', result: text, session: turn.resume || requestId, text, finished: true });
+      return text;
+    }
     emit({ session: requestId, started: true });
     for (;;) {
       signal?.throwIfAborted();
@@ -644,11 +685,13 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     }
   } finally {
     // Cleanup must not replace a confirmed reply (including asks) or the original business failure.
-    try {
-      const cleanup = await request(`/api/worker-sessions/${requestId}/cancel`, {}, null);
-      if (cleanup.cleanupWarning) emit({ session: requestId, cleanupWarning: cleanup.cleanupWarning });
-    } catch (error) {
-      emit({ session: requestId, cleanupWarning: `Worker cleanup not confirmed: ${error.message}` });
+    if (typeof session?.completedText !== 'string') {
+      try {
+        const cleanup = await request(`/api/worker-sessions/${requestId}/cancel`, {}, null);
+        if (cleanup.cleanupWarning) emit({ session: requestId, cleanupWarning: cleanup.cleanupWarning });
+      } catch (error) {
+        emit({ session: requestId, cleanupWarning: `Worker cleanup not confirmed: ${error.message}` });
+      }
     }
   }
 }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -11,6 +12,7 @@ import { createConsoleServer } from '../src/server.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeAcp, ALLOW_ONCE, waitFor } from './fake-acp.mjs';
 import { ConsoleWorkerRequests, resolveWorkerLaunch, runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
+import { ALLOWED_ACTIONS, createRunStore, ROOT_NODE } from '../src/dag-run.mjs';
 
 test('worker continues beyond 30 minutes until a completed result arrives', async t => {
   let now = 0;
@@ -572,6 +574,61 @@ test('续接档案的工作区已被回收时判为「续不上」，不在已�
     { requestId: randomUUID(), command, cwd: root, prompt: '继续', resume }), /requires a completed matching worker request/);
   assert.equal(started, 0, '不得在已删除的工作区上启动任何一轮');
 });
+
+for (const status of ['waiting', 'terminal', 'superseded']) {
+  test(`DAG 卡片答复续接在 ${status} 时零启动、零槽位探查`, async t => {
+    const root = mkdtempSync(path.join(tmpdir(), 'console-worker-dag-card-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const store = createRunStore({ directory: path.join(root, 'dag-runs') });
+    const dag = store.createRun({ project: root, planId: 'fixture', planDigest: 'fixture', nodeId: ROOT_NODE, role: 'dev',
+      nodes: [], confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true });
+    const run = store.claim(store.createNodeRun(dag.runId, { nodeId: 'a', role: 'dev' }).runId, { slot: 1 });
+    if (status === 'waiting') store.updateRun(dag.runId, { publish: { nodes: { a: { state: 'waiting', waiting: { runId: run.runId } } } } });
+    if (status === 'terminal') store.advance(run.runId, { ...run, advanceId: run.expectedAdvanceId, outcome: 'done' });
+    if (status === 'superseded') store.createAttempt(run.runId, { reason: 'retry' });
+    const slot = path.join(root, '.worktrees', `dag-${dag.runId}-slot-1`);
+    mkdirSync(path.join(slot, '.git'), { recursive: true });
+    const command = ['/fixture/codebuddy', '--acp'];
+    const rulesFile = path.join(root, 'rules.json');
+    writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { use: 'console-acp', access: 'edit', command } } }));
+    const resume = randomUUID();
+    const continuations = path.join(root, 'console-worker-continuations');
+    mkdirSync(continuations);
+    writeFileSync(path.join(continuations, `${resume}.json`), JSON.stringify({
+      binding: JSON.stringify([slot, command, null, run.runId, run.expectedAdvanceId]), scheduling: false,
+      session: { sessionId: 'old-session' }, reply: '等答复', resumeBinding: { cwd: slot, command, model: null },
+    }));
+    const contextFile = path.join(root, 'context.json');
+    writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'card.answered' }] }));
+    const probes = [];
+    const inspect = fn => (file, ...args) => {
+      if (typeof file === 'string' && (file === slot || file.startsWith(slot + path.sep))) probes.push(file);
+      return fn(file, ...args);
+    };
+    const exists = t.mock.method(fs, 'existsSync', inspect(fs.existsSync));
+    const realpath = t.mock.method(fs.realpathSync, 'native', inspect(fs.realpathSync.native));
+    syncBuiltinESMExports();
+    t.after(() => { exists.mock.restore(); realpath.mock.restore(); syncBuiltinESMExports(); });
+    let starts = 0;
+    const manager = { start: async () => { starts += 1; throw new Error('ACP must not start'); }, list: () => [] };
+    const requests = new ConsoleWorkerRequests(manager);
+    const calls = [];
+    const output = [];
+    const reply = await runConsoleWorker({ access: 'edit', command, cwd: slot, prompt: '主人已答复', resume, contextFile }, {
+      requestFn: async (endpoint, body) => {
+        calls.push(endpoint);
+        if (endpoint === '/api/worker-sessions') return requests.start({ root, rulesFile, projectRoots: [root] }, body);
+        if (endpoint.endsWith('/cancel')) return requests.cancel(body.requestId || endpoint.split('/')[3]);
+        throw new Error(`unexpected endpoint ${endpoint}`);
+      }, emit: event => output.push(event),
+    });
+    assert.match(reply, /DAG 控制器.*接管/);
+    assert.equal(output.at(-1).finished, true);
+    assert.equal(starts, 0);
+    assert.deepEqual(probes, []);
+    assert.deepEqual(calls, ['/api/worker-sessions']);
+  });
+}
 
 test('调度续接在模型轮换后仍续接原会话（卡 323 / run-35241）', async () => {
   // 2026-12-09：平台模型从 kimi-for-coding 换到 deepseek-v4.1-flash 后，旧续接档案的绑定里模型名过期，
