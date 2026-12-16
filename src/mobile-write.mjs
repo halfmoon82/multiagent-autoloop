@@ -97,6 +97,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-classify', method: 'POST', pattern: /^\/api\/mobile\/session-classify$/ },
   { key: 'admin-platform-models', method: 'GET', pattern: /^\/api\/mobile\/admin\/platform-models$/ },
   { key: 'admin-platform-models', method: 'PUT', pattern: /^\/api\/mobile\/admin\/platform-models$/ },
+  { key: 'admin-platform-models-probe', method: 'POST', pattern: /^\/api\/mobile\/admin\/platform-models\/probe$/ },
   { key: 'session-queue-clear', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/clear$/ },
   { key: 'session-queue-update', method: 'PUT', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)$/ },
   { key: 'session-queue-move', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)\/move$/ },
@@ -577,6 +578,13 @@ async function adminPlatformModelsRoute(res, ctx, body, req) {
   catch (error) { auditFailure(ctx, req, 'admin.platform.models', { sourceDeviceId: device.id }); throw error; }
   audit(ctx, req, 'admin.platform.models', { sourceDeviceId: device.id });
   jsonResponse(res, 200, { ...result, sourceDeviceId: device.id });
+}
+
+async function adminPlatformModelsProbeRoute(res, ctx, req) {
+  if (typeof ctx.oneClickProbe !== 'function') throw new WriteError(501, '当前控制台不支持一键探测');
+  const result = await ctx.oneClickProbe();
+  audit(ctx, req, 'admin.platform.models.probe', { sourceDeviceId: ctx.device.id });
+  jsonResponse(res, 200, result);
 }
 
 // 服务重启：与网页 /api/admin/service-restart 同一 consoleRestartManager（互斥/门禁/审计一致），
@@ -1150,6 +1158,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'rule-action') return await ruleAction(req, res, url, route, ctx, body);
     if (route.key === 'session-classify') return sessionClassifyRoute(res, body);
     if (route.key === 'admin-platform-models') return await adminPlatformModelsRoute(res, ctx, body, req);
+    if (route.key === 'admin-platform-models-probe') return await adminPlatformModelsProbeRoute(res, ctx, req);
     if (route.key === 'session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(ctx.config) });
     if (route.key === 'session-create') return await sessionCreateRoute(res, body, ctx, req);
     if (route.key === 'session-close') return await sessionCloseRoute(res, url, route, ctx, req);

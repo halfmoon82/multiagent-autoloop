@@ -24,6 +24,7 @@ const operation = [
   ['GET', /^\/admin\/(platform-models)$/, '/admin/$1'],
   ['GET', /^\/admin\/(service-restart)$/, '/$1'],
   ['PUT', /^\/admin\/(platform-models)$/, '/admin/$1'],
+  ['POST', /^\/admin\/platform-models\/probe$/, '/admin/platform-models/probe'],
   ['POST', /^\/admin\/(service-restart)$/, '/$1'],
   ['POST', /^\/(dag-runs|projects|source-audits|session-classify)$/, '/$1'],
   ['GET', /^\/projects\/candidates$/, '/projects/candidates'],
@@ -163,7 +164,9 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         }
       }
       const pluginFrame = remote.startsWith(`${deviceApi}/desktop-plugins/`) && remote.endsWith('/panel-frame');
-      const signal = download ? request.signal : AbortSignal.any([request.signal, AbortSignal.timeout(jsonTimeoutMs)]);
+      // 一键探测含真实模型请求（单模型上限 40s），不能用普通 JSON 30s 超时掐断。
+      const timeoutMs = remote.endsWith('/admin/platform-models/probe') ? Math.max(jsonTimeoutMs, 120000) : jsonTimeoutMs;
+      const signal = download ? request.signal : AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]);
       try {
         const body = request.body ? { body: request.body, duplex: 'half' } : {};
         const target = new URL(remote + search, console.origin);

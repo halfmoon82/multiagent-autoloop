@@ -218,7 +218,8 @@ export function mountHubUpdateCheck({ api, host, button, badge, onHandoff } = {}
     const tone = isNew ? 'new' : isLatest ? 'ok' : 'err';
     badge.className = `status ${tone}`; badge.textContent = isNew ? '有新版本' : isLatest ? '已是最新' : unknown ? '无法确定' : '检查失败';
     host.className = `update-result show ${tone}`;
-    const title = isNew ? `发现 Hub 新版本 ${result.tag}（当前 v${result.current}）。` : isLatest ? `当前 v${result.current} 已是最新。` : result.message || '检查失败，请重试。';
+    const patchNote = Number(result.localCommits) > 0 ? `（含 ${result.localCommits} 个本地补丁提交${result.headShort ? ' ' + result.headShort : ''}）` : '';
+    const title = isNew ? `发现 Hub 新版本 ${result.tag}（当前 v${result.current}${patchNote}）。` : isLatest ? `当前 v${result.current}${patchNote} 已是最新。` : result.message || '检查失败，请重试。';
     const nodes = [make('p', 'update-title', title)];
     if (isNew || unknown) {
       if (isNew && result.notes) nodes.push(make('pre', 'update-notes', result.notes));
