@@ -414,6 +414,15 @@ function materializeRegisteredProjects(registry, rules = []) {
       byReal.set(real, { name: path.basename(cwd), path: cwd, aliases: [], source: 'migrated' });
     }
   }
+  // 规则里的软链接/旧路径若指向同一已登记仓库，记入 aliases 供前端归并，不再单列为重复项目。
+  for (const rule of rules || []) {
+    const cwd = rule?.cwd;
+    if (!cwd || typeof cwd !== 'string' || /[\x00-\x1f\x7f]/.test(cwd)) continue;
+    const key = path.resolve(cwd);
+    if (!isValidGitWorkspace(key)) continue;
+    const existing = byReal.get(realOf(key));
+    if (existing && existing.path !== key && !existing.aliases.includes(key)) existing.aliases.push(key);
+  }
   return [...byReal.values()]
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.path.localeCompare(b.path));
 }

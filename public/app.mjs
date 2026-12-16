@@ -441,18 +441,24 @@ function syncProjectFilter() {
   if (manageCount) manageCount.textContent = state.projects.length ? `（${state.projects.length}）` : '';
   const select = $('project-filter');
   if (hasLiveInteraction(select)) return; // 下拉展开或聚焦时不动选项，避免打断选择
-  const excludedSet = new Set(state.excludedProjects || []);
-  const byPath = new Map(state.projects.map(project => [project.path, project]));
+  const cleanPath = value => String(value || '').trim().replace(/\/+$/, '');
+  const excludedSet = new Set((state.excludedProjects || []).map(cleanPath));
+  const byPath = new Map();
+  for (const project of state.projects) {
+    byPath.set(cleanPath(project.path), project);
+    for (const alias of project.aliases || []) byPath.set(cleanPath(alias), project);
+  }
   const legacy = collectProjects({ rules: state.rules, runs: state.snapshot.runs || [], cards: state.snapshot.cards || [], sessions: state.sessions });
   for (const value of [...legacy, ...state.createdProjects]) {
-    const projectPath = String(value || '').trim();
+    const projectPath = cleanPath(value);
     if (projectPath.startsWith('/') && !excludedSet.has(projectPath) && !byPath.has(projectPath)) {
       byPath.set(projectPath, { path: projectPath, name: projectName(projectPath), label: projectName(projectPath) });
     }
   }
+  const uniqueProjects = [...new Set(byPath.values())];
   const counts = new Map();
-  for (const project of byPath.values()) counts.set(project.name, (counts.get(project.name) || 0) + 1);
-  const projects = [...byPath.values()].map(project => ({ ...project, label: counts.get(project.name) > 1 && !project.label?.includes(' · ') ? `${project.name} · ${project.path.slice(0, project.path.lastIndexOf('/'))}` : project.label || project.name }));
+  for (const project of uniqueProjects) counts.set(project.name, (counts.get(project.name) || 0) + 1);
+  const projects = uniqueProjects.map(project => ({ ...project, label: counts.get(project.name) > 1 && !project.label?.includes(' · ') ? `${project.name} · ${project.path.slice(0, project.path.lastIndexOf('/'))}` : project.label || project.name }));
   if (state.projectFilter && !byPath.has(state.projectFilter)) state.projectFilter = '';
   const entries = [['', '全部项目', ''], ...projects.map(project => [project.path, project.label, project.path])];
   select.replaceChildren(...entries.map(([value, label, title]) => {
