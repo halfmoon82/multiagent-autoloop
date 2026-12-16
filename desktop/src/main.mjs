@@ -32,6 +32,7 @@ import {
   normalizeNotificationPermission,
   probeMacNotificationPermission,
 } from './notifications.mjs';
+import { createUnreadStore } from './unread-store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(__dirname, '..');
@@ -45,6 +46,7 @@ export const DESKTOP_LEGACY_RELEASES_API = `https://api.github.com/repos/${DESKT
 export const DESKTOP_OSS_ORIGIN = 'https://nomoto.socialmore.net';
 export const DESKTOP_OSS_CATALOG_URL = `${DESKTOP_OSS_ORIGIN}/catalog.json`;
 export const DESKTOP_PROBE_TIMEOUT_MS = 1500;
+const NOTIFICATION_ROUTE_TIMEOUT_MS = 15_000;
 export const DESKTOP_MAX_DMG_BYTES = 300 * 1024 * 1024;
 const DESKTOP_TAG_PREFIX = 'desktop-v';
 const DESKTOP_SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
@@ -224,6 +226,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
     pushDescriptor({
       kind: 'todo',
       key: `todo:${id}:${rev}`,
+      projectLabel: project,
       consoleId: consoleInfo?.id || null,
       title: 'Autoloop 有待您决策的事项',
       subtitle: `${consoleName} · ${project} · 待办 #${cleanOneLine(id, 40)}`,
@@ -248,6 +251,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       pushDescriptor({
         kind: 'chain-done',
         key: `chain-done:${runId}:${String(ev.completedAt ?? ev.id ?? '').trim()}`,
+        projectLabel: project,
         consoleId: consoleInfo?.id || null,
         title: 'Autoloop 整条链已完成',
         subtitle: `${consoleName} · ${project} · 整链完成`,
@@ -274,6 +278,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       pushDescriptor({
         kind: 'node-done',
         key: `node-done:${runId}:${nodeId}:${advanceId}`,
+        projectLabel: project,
         consoleId: consoleInfo?.id || null,
         title: 'Autoloop 节点已完成',
         subtitle: `${consoleName} · ${project} · ${nodeId ? `节点 ${cleanOneLine(nodeId, 48)}` : '节点完成'}`,
@@ -314,6 +319,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       pushDescriptor({
         kind: 'session-reply',
         key: `session-reply:${sessionId}:${agentCount}@${replyAt}`,
+        projectLabel: project,
         consoleId: consoleInfo?.id || null,
         title: `Autoloop ${typeLabel}有新回复`,
         subtitle: `${consoleName} · ${project} · ${typeLabel}`,
@@ -338,6 +344,7 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
       pushDescriptor({
         kind: 'permission-request',
         key: `permission-request:${sessionId}:${permissionId}`,
+        projectLabel: project,
         consoleId: consoleInfo?.id || null,
         title: `Autoloop ${typeLabel}有待您允许的操作`,
         subtitle: `${consoleName} · ${project} · ${typeLabel}`,
@@ -455,7 +462,7 @@ export function createTabManager({
     return sess;
   }
 
-  function openTab(consoleId, options = {}) {
+  function openTab(consoleId) {
     if (!canAccess()) throw new Error('请先解锁 NoMoTo');
     if (!bindingStore.isBound(consoleId)) {
       throw new Error('该控制台未绑定或授权已失效，无法进入主界面');
@@ -516,7 +523,7 @@ export function createTabManager({
       name: consoleInfo.name,
       partition,
       view,
-      pendingRoute: options?.pendingRoute || null,
+      pendingRoute: null,
       loading: false,
       loadFailed: false,
       hasLoaded: false,
@@ -533,6 +540,7 @@ export function createTabManager({
       if (errorCode === -3 || isMainFrame === false) return;
       tab.loading = false;
       tab.loadFailed = true;
+      finishPendingRoute(tab, { offline: true });
       health.status = 'offline';
       health.lastError = desc ? `网络异常（${cleanOneLine(desc, 80)}）` : '无法连接控制台，请检查网络';
       syncVisibilityAndBounds();
@@ -556,11 +564,7 @@ export function createTabManager({
       if (health.status !== 'revoked') {
         health.status = 'online';
         health.lastError = null;
-        if (tab.pendingRoute) {
-          const nextRoute = tab.pendingRoute;
-          tab.pendingRoute = null;
-          void executeRouteInView(tab.view, nextRoute);
-        }
+        finishPendingRoute(tab, { loaded: true });
         syncVisibilityAndBounds();
         onChange();
       }
@@ -593,6 +597,7 @@ export function createTabManager({
     const tab = tabs.get(consoleId);
     if (!tab) return false;
     tabs.delete(consoleId);
+    finishPendingRoute(tab, { offline: true });
     try { resolveWindow()?.contentView?.removeChildView?.(tab.view); } catch { /* ignore */ }
     try { tab.view.webContents?.destroy?.(); } catch { /* ignore */ }
     if (activeConsoleId === consoleId) {
@@ -611,6 +616,7 @@ export function createTabManager({
     const partition = partitionOverride || tab?.partition || null;
     if (tab) {
       tabs.delete(consoleId);
+      finishPendingRoute(tab, { offline: true });
       try { resolveWindow()?.contentView?.removeChildView?.(tab.view); } catch { /* ignore */ }
       try { tab.view.webContents?.destroy?.(); } catch { /* ignore */ }
     }
@@ -690,6 +696,7 @@ export function createTabManager({
         tab.loading = false;
         if (error?.code === 'ERR_ABORTED' || tabs.get(tab.consoleId) !== tab) return false;
         tab.loadFailed = true;
+        finishPendingRoute(tab, { offline: true });
         const health = ensureHealth(tab.consoleId);
         if (health.status !== 'revoked') {
           health.status = 'offline';
@@ -745,14 +752,14 @@ export function createTabManager({
   }
 
   async function executeRouteInView(view, payload) {
-    if (!view?.webContents || view.webContents.isDestroyed?.()) return false;
-    const script = buildNotificationRouteScript(payload);
-    try {
-      await view.webContents.executeJavaScript?.(script, true);
-      return true;
-    } catch {
-      return false;
-    }
+    if (!view?.webContents || view.webContents.isDestroyed?.()) return null;
+    return view.webContents.executeJavaScript?.(buildNotificationRouteScript(payload), true);
+  }
+
+  function finishPendingRoute(tab, result) {
+    const pending = tab.pendingRoute;
+    tab.pendingRoute = null;
+    pending?.(result);
   }
 
   async function dispatchNotificationRoute(consoleId, payload = {}) {
@@ -771,6 +778,7 @@ export function createTabManager({
       return false;
     }
     const consoleInfo = bindingStore.getConsole(targetConsoleId);
+    const token = bindingStore.getDeviceToken(targetConsoleId);
     const normalized = normalizeDesktopNotificationRoute(payload, { consoleOrigin: consoleInfo?.origin || '' });
     if (!normalized.ok) {
       emitRouteNotice(normalized.code, normalized.message, targetConsoleId);
@@ -784,33 +792,55 @@ export function createTabManager({
       targetUrl: normalized.targetUrl,
       ...(payload?.notificationKey ? { notificationKey: String(payload.notificationKey) } : {}),
     };
-    const wasOpen = tabs.has(targetConsoleId);
-    const tab = wasOpen ? openTab(targetConsoleId) : openTab(targetConsoleId, { pendingRoute: routePayload });
+    const tab = openTab(targetConsoleId);
     tab.view.webContents?.focus?.();
-    if (!wasOpen) {
-      // 冷开已关闭标签：具生命周期能力的真实视图必须等 did-finish-load 后再派发，防止在导航完成前丢失事件。
-      if (!tab.pendingRoute) return true;
-      if (supportsLoadLifecycle(tab.view)) return true;
-      tab.pendingRoute = null;
-      return executeRouteInView(tab.view, routePayload);
-    }
-    if (tab.loading || tab.view.webContents?.isLoading?.() || tab.view.webContents?.isLoadingMainFrame?.()) {
-      tab.pendingRoute = routePayload;
-      return true;
-    }
-    if (tab.loadFailed || needsReloadAfterReconnect(tab)) {
-      tab.pendingRoute = routePayload;
-      const loaded = await loadTabUrl(tab);
-      if (!loaded) {
-        emitRouteNotice('CONSOLE_OFFLINE', '来源控制台暂时无法连接，请检查网络后重试。', targetConsoleId);
+    let finishLoad;
+    let timer;
+    const route = async () => {
+      const wc = tab.view.webContents;
+      const loading = tab.loading || wc?.isLoading?.() || wc?.isLoadingMainFrame?.();
+      const reload = !loading && needsReloadAfterReconnect(tab);
+      if (reload || (supportsLoadLifecycle(tab.view) && (loading || !tab.hasLoaded))) {
+        finishPendingRoute(tab, { superseded: true });
+        const ready = Promise.withResolvers();
+        finishLoad = ready.resolve;
+        tab.pendingRoute = finishLoad;
+        if (reload) void loadTabUrl(tab).then(ok => { if (!ok) finishLoad({ offline: true }); }, () => finishLoad({ offline: true }));
+        const status = await ready.promise;
+        if (!status.loaded) return status;
       }
-      return loaded;
+      return executeRouteInView(tab.view, routePayload);
+    };
+    let result;
+    try {
+      result = await Promise.race([
+        route(),
+        new Promise(resolve => { timer = setTimeout(() => resolve({ offline: true }), NOTIFICATION_ROUTE_TIMEOUT_MS); }),
+      ]);
+    } catch {
+      result = { offline: true };
+    } finally {
+      clearTimeout(timer);
+      if (finishLoad && tab.pendingRoute === finishLoad) finishPendingRoute(tab, { offline: true });
     }
-    if (supportsLoadLifecycle(tab.view) && !tab.hasLoaded) {
-      tab.pendingRoute = routePayload;
-      return true;
+    if (result?.superseded) return false;
+    if (!canAccess()) {
+      emitRouteNotice('APP_LOCKED', '请先解锁 NoMoTo 后查看通知对应页面。', targetConsoleId);
+      return false;
     }
-    return executeRouteInView(tab.view, routePayload);
+    if (!bindingStore.isBound(targetConsoleId) || bindingStore.getDeviceToken(targetConsoleId) !== token) {
+      emitRouteNotice('CONSOLE_UNBOUND', '该通知来源的控制台未绑定或授权已失效，无法打开对应页面。', targetConsoleId);
+      return false;
+    }
+    if (tabs.get(targetConsoleId) !== tab || !result || result.offline || tab.status === 'offline') {
+      emitRouteNotice('CONSOLE_OFFLINE', '来源控制台暂时无法连接或定位超时，请检查网络后重试。', targetConsoleId);
+      return false;
+    }
+    if (result.found === false) {
+      emitRouteNotice('TARGET_NOT_FOUND', cleanOneLine(result.reason, 160) || '该通知对应的目标已归档或已处理。', targetConsoleId);
+      return result;
+    }
+    return result.found === true || result.located === true;
   }
 
   function broadcastNotificationPermission(permission) {
@@ -894,6 +924,7 @@ export function createDesktopNotificationCenter({
   const activeNotifications = new Map(); // logEntry.id -> { notif, consoleId, key }
   const probes = new Map();
   const notificationResponses = new Map();
+  const unreadStore = createUnreadStore({ filePath: logDir ? path.join(logDir, 'unread-notifications.json') : null });
   const deliveryLog = createDeliveryLog({
     filePath: logDir ? path.join(logDir, 'notification-delivery-log.json') : null,
     maxEntries: maxDeliveryLog,
@@ -942,6 +973,20 @@ export function createDesktopNotificationCenter({
       win && !win.isDestroyed?.() ? win : undefined,
       { type: 'info', title: 'NoMoTo', message, buttons: ['知道了'] },
     )).catch(() => {});
+  }
+
+  async function openUnreadNotification(consoleId, descriptor) {
+    const watermark = unreadStore.watermark(consoleId, descriptor);
+    revealWindowForClick({ closeOverlays: bindingStore.isBound(consoleId) });
+    const result = await tabManager.dispatchNotificationRoute(consoleId, {
+      consoleId,
+      notificationKey: descriptor.key,
+      route: descriptor.route,
+      targetUrl: descriptor.targetUrl,
+    });
+    if ((result === true || result?.found === false) && watermark
+        && unreadStore.clearUpTo(watermark.mergeKey, watermark)) onStateChange();
+    return result === true;
   }
   let isQuitting = false;
   let timer = null;
@@ -1141,7 +1186,6 @@ export function createDesktopNotificationCenter({
       });
     } else if (consoleInfo && descriptor.route) {
       const targetConsoleId = String(consoleInfo.id || '').trim();
-      const targetOrigin = String(consoleInfo.origin || '').trim();
       let clickDispatched = false;
       let clickInFlight = false;
       notif.on?.('click', () => {
@@ -1152,30 +1196,15 @@ export function createDesktopNotificationCenter({
           reportBlockedClick('CONSOLE_UNBOUND', '该通知来源的控制台未绑定或授权已失效，无法打开对应页面。', targetConsoleId || null);
           return;
         }
-        revealWindowForClick({ closeOverlays: true });
         if (clickDispatched || clickInFlight) {
+          revealWindowForClick({ closeOverlays: true });
           if (tabManager.getTab?.(targetConsoleId)) {
             try { tabManager.switchTab?.(targetConsoleId); } catch { /* ignore */ }
           }
           return;
         }
-        const normalized = normalizeDesktopNotificationRoute(
-          { route: descriptor.route, targetUrl: descriptor.targetUrl, consoleOrigin: targetOrigin },
-          { consoleOrigin: targetOrigin },
-        );
-        if (!normalized.ok) {
-          deliveryLog.update(logEntry.id, { status: 'click-blocked', reason: normalized.code });
-          reportBlockedClick(normalized.code, normalized.message, targetConsoleId);
-          return;
-        }
         clickInFlight = true;
-        const dispatchPromise = Promise.resolve(tabManager.dispatchNotificationRoute(targetConsoleId, {
-          consoleId: targetConsoleId,
-          consoleOrigin: targetOrigin,
-          notificationKey: descriptor.key,
-          route: normalized.route,
-          targetUrl: normalized.targetUrl,
-        }));
+        const dispatchPromise = openUnreadNotification(targetConsoleId, descriptor);
         dispatchPromise.then(ok => {
           clickInFlight = false;
           if (ok) {
@@ -1217,6 +1246,7 @@ export function createDesktopNotificationCenter({
     const result = await bindingStore.unbindConsole(consoleId);
     if (!result.removed || bindingStore.getConsole(consoleId)) return result;
     perConsole.delete(consoleId);
+    unreadStore.clearConsole(consoleId);
     releaseNotificationsForConsole(consoleId);
     probes.delete(consoleId);
     notificationResponses.delete(consoleId);
@@ -1306,8 +1336,18 @@ export function createDesktopNotificationCenter({
 
       let tracker = perConsole.get(consoleId);
       if (!tracker) {
-        tracker = { seeded: false, notified: new Set() };
+        tracker = { seeded: false, notified: new Set(), unreadSeeded: false, unreadSeen: new Set() };
         perConsole.set(consoleId, tracker);
+      }
+      if (stateRes.ok && auditsComplete) unreadStore.clearClosedTodos(consoleId, descriptors);
+      if (!tracker.unreadSeeded && pollComplete) {
+        unreadStore.recordAll(consoleInfo, descriptors.filter(item => item.kind === 'todo'), { seed: true });
+        tracker.unreadSeeded = true;
+        for (const descriptor of descriptors) tracker.unreadSeen.add(descriptor.key);
+      } else if (tracker.unreadSeeded) {
+        const fresh = descriptors.filter(descriptor => !tracker.unreadSeen.has(descriptor.key));
+        unreadStore.recordAll(consoleInfo, fresh);
+        for (const descriptor of fresh) tracker.unreadSeen.add(descriptor.key);
       }
       if (!tracker.seeded) {
         if (!pollComplete) {
@@ -1322,7 +1362,10 @@ export function createDesktopNotificationCenter({
           pendingDesignSessionId,
           pendingPermTarget,
         });
-        if (startupSummary && !showNativeNotification(consoleInfo, startupSummary)) return;
+        if (startupSummary && !showNativeNotification(consoleInfo, startupSummary)) {
+          onStateChange();
+          return;
+        }
         tracker.seeded = true;
         for (const d of descriptors) tracker.notified.add(d.key);
         onStateChange();
@@ -1397,6 +1440,9 @@ export function createDesktopNotificationCenter({
     start,
     stopAllForQuit,
     unbindAndCleanup,
+    openUnreadNotification,
+    getUnreadNotifications: () => unreadStore.list(),
+    markAllRead() { if (unreadStore.clearAll()) onStateChange(); },
     sendTestNotification,
     notifyDownloadCompleted,
     getDeliveryLog: limit => deliveryLog.list(limit),
@@ -2129,7 +2175,9 @@ export function createDesktopApp({
 
   function updateTrayMenu(snapshot = getStateSnapshot()) {
     if (!tray || tray.destroyed) return;
-    tray.setTitle?.(snapshot.totalUnread > 0 ? `● ${snapshot.totalUnread}` : '');
+    const unread = notifier.getUnreadNotifications();
+    const totalUnread = unread.reduce((total, item) => total + item.count, 0);
+    tray.setTitle?.(totalUnread > 0 ? `● ${totalUnread}` : '');
     tray.setToolTip?.('NoMoTo 桌面端 · 关闭窗口后仍常驻菜单栏持续收通知');
     const permInfo = describeNotificationPermission(
       snapshot.notificationPermission,
@@ -2150,6 +2198,16 @@ export function createDesktopApp({
       : [{ label: '尚未绑定控制台（点击绑定）', click: () => { revealWindow(); } }];
 
     const template = [
+      ...(totalUnread ? [
+        { label: `未读通知（${totalUnread}）`, enabled: false },
+        ...unread.map(item => ({
+          label: `▤ ${item.count}  ${[snapshot.uiMode === 'locked' ? '' : item.consoleName,
+            snapshot.uiMode === 'locked' ? '' : item.projectLabel, item.targetLabel].filter(Boolean).join(' · ')}`,
+          click: () => { void notifier.openUnreadNotification(item.consoleId, item); },
+        })),
+        { label: '全部标为已读', click: () => notifier.markAllRead() },
+      ] : [{ label: '当前无未读通知', enabled: false }]),
+      { type: 'separator' },
       { label: permInfo.trayLabel, enabled: true, click: () => { void openNotificationSettings(); } },
       { label: '打开系统通知设置', click: () => { void openNotificationSettings(); } },
       { label: '发送测试通知', click: () => { notifier.sendTestNotification(); } },

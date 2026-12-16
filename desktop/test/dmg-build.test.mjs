@@ -112,8 +112,8 @@ function createCompiledElectronAppFixture(baseDir, { arch = 'arm64' } = {}) {
   <key>CFBundleDisplayName</key><string>Electron</string>
   <key>CFBundleIconFile</key><string>electron.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>35.0.0</string>
-  <key>CFBundleVersion</key><string>35.0.0</string>
+  <key>CFBundleShortVersionString</key><string>42.11.18</string>
+  <key>CFBundleVersion</key><string>42.11.18</string>
 </dict>
 </plist>
 `,
@@ -301,6 +301,17 @@ test('build-dmg.mjs --dry-run 预检通过；缺少 Electron.app 或混入 x86_6
       /arm64|Apple Silicon/,
     );
   }
+});
+
+test('显式选中的旧 Electron.app 在打包前被拒绝', { skip: !IS_MAC_ARM64 }, t => {
+  const tmp = makeTempDir();
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const electronAppPath = createCompiledElectronAppFixture(tmp);
+  const plistPath = path.join(electronAppPath, 'Contents/Info.plist');
+  writeFileSync(plistPath, readFileSync(plistPath, 'utf8').replaceAll('42.11.18', '35.0.0'));
+  const outDir = path.join(tmp, 'output');
+  assert.throws(() => buildDmg({ electronAppPath, outDir }), /Electron.*35\.0\.0.*42/);
+  assert.equal(existsSync(outDir), false);
 });
 
 test('敏感文件、运行目录与缺失核心文件拦截：混入 rules.json、密钥、AGENT_AUTOLOOP_HOME 或私钥文本均必须失败退出', { skip: !IS_MAC_ARM64 }, t => {
