@@ -296,7 +296,15 @@ try {
   assert.equal(mobileHasPathInput, false, '手机 App 项目管理面板绝不提供任意路径输入框');
 
   // 切到「扫描本地项目」→「全选」→「一键导入 NoMoTo（已选 1 个）」加回刚才移出的 multiagent-autoloop
-  await page.evaluate(() => document.querySelector('.project-manage-sheet [data-action="mpm-open-candidates"]')?.click());
+  // 面板首次加载期间按钮因 pmState.loading 处于 disabled，点击会被忽略，须等其可用再点
+  const clickWhenEnabled = async selector => {
+    await page.waitForFunction(sel => {
+      const btn = document.querySelector(sel);
+      return Boolean(btn && !btn.disabled);
+    }, selector);
+    await page.evaluate(sel => document.querySelector(sel).click(), selector);
+  };
+  await clickWhenEnabled('.project-manage-sheet [data-action="mpm-open-candidates"]');
   await page.waitForFunction(() => document.querySelector('.project-manage-sheet')?.innerText?.includes('multiagent-autoloop'));
   await page.evaluate(() => document.querySelector('.project-manage-sheet [data-action="mpm-select-all"]')?.click());
   await page.waitForFunction(() => {
@@ -315,7 +323,7 @@ try {
   for (const dev of deviceAuth.listDevices()) {
     if (dev.status === 'authorized') deviceAuth.revokeDevice(dev.id, { type: 'admin' });
   }
-  await page.evaluate(() => document.querySelector('.project-manage-sheet [data-action="mpm-rescan"], .project-manage-sheet [data-action="mpm-open-candidates"]')?.click());
+  await clickWhenEnabled('.project-manage-sheet [data-action="mpm-rescan"], .project-manage-sheet [data-action="mpm-open-candidates"]');
   await page.waitForFunction(() => document.querySelector('.project-manage-sheet')?.innerText?.includes('授权已失效'));
 
   assert.deepEqual(errors, []);
