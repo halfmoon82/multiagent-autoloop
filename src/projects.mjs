@@ -1,15 +1,33 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, openSync, readSync, closeSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readdir as readdirAsync } from 'node:fs/promises';
+import { performance } from 'node:perf_hooks';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DetourError, withStateLockAsync } from './detour.mjs';
 import { isTerminal } from './dag-run.mjs';
 
 export const APPROVED_PROJECTS_FILE = 'approved-projects.json';
+export const MAX_SCAN_DIRS = 400;
+export const MAX_SCAN_MS = 800;
+const SAFE_HOME_MAX_DEPTH = 3;
+const SAFE_HOME_CODE_DIRS = Object.freeze([
+  'Projects', 'Developer', 'Code', 'Workspace', 'Workspaces', 'repos', 'src', 'Documents',
+]);
+const HOME_HARD_EXCLUDED_DIRS = Object.freeze([
+  'Desktop', 'Library', 'Downloads', 'Pictures', 'Movies', 'Music', '.Trash', 'Mobile Documents',
+]);
+const EXTERNAL_VOLUME_PREFIXES = Object.freeze(['/Volumes', '/Network', '/media', '/mnt', '/run/media']);
+const CANDIDATE_CACHE_TTL_MS = 10 * 60 * 1000;
+const CANDIDATE_CACHE_MAX = 1000;
+const candidatePathCache = new Map();
+const inFlightCandidateScans = new Map();
 const APPROVED_SCHEMA = 1;
 const CANDIDATE_KEY_RE = /^proj_[a-f0-9]{24}$/;
 const MAX_DEPTH = 4;
 const CACHE_TTL_MS = 30000;
 let cache = { key: null, at: 0, value: [] };
+let registryMutationSeq = 0;
 const SKIP_DIRS = new Set(['node_modules', 'Library', 'Pods', 'vendor']);
 // 运行目录内的控制面运行态子目录：即便测试把 projectRoots 指到 runtimeHome，也绝不当作业务项目迁入。
 const RUNTIME_INTERNAL_DIRS = new Set(['app', 'dag-mirrors', 'console-sessions', 'worker', 'source-audits', 'dag-runs', '.worktrees']);
@@ -118,6 +136,7 @@ function withMobileSummaries(projects) {
 
 export function invalidateProjectsCache() {
   cache = { key: null, at: 0, value: [] };
+  registryMutationSeq += 1;
 }
 
 function resolveDefaultExclude({ home, root, exclude } = {}) {
@@ -167,10 +186,11 @@ function isExcludedByRuntime(dirPath, dirReal, runtimeHome, rootReals, excludedL
     const homeResolved = path.resolve(runtimeHome);
     const homeReal = realOf(homeResolved);
     if ((dirPath === homeResolved || dirReal === homeReal) && isRuntimeHomeSelfExcluded(runtimeHome, rootReals)) return true;
-    // 运行目录不是显式项目根时，其下全部目录一并排除；若是测试夹具显式把 root 设为项目根，仅排除控制面运行态子目录
-    if (!rootReals.has(homeReal)) {
+    const inExplicitSubRoot = [...rootReals].some(r => r !== homeReal && inside(dirReal, r));
+    // 运行目录不是显式项目根时，其下全部目录一并排除；若是测试夹具显式把 root 或其非内部子目录设为项目根，仅排除控制面运行态子目录
+    if (!rootReals.has(homeReal) && !inExplicitSubRoot) {
       if (inside(dirPath, homeResolved) || inside(dirReal, homeReal)) return true;
-    } else if (dirPath !== homeResolved && dirReal !== homeReal) {
+    } else if (dirPath !== homeResolved && dirReal !== homeReal && inside(dirReal, homeReal)) {
       const rel = path.relative(homeReal, dirReal);
       const top = rel.split(path.sep)[0];
       if (top && RUNTIME_INTERNAL_DIRS.has(top)) return true;
@@ -350,11 +370,11 @@ export async function ensureApprovedProjectsRegistry(config = {}, { rules = [], 
   if (!runtimeHome) return null;
   const existing = readRegistryUnlocked(runtimeHome);
   if (existing) return existing;
+  const projects = buildInitialMigrationProjects({ roots, rules, runtimeHome, exclude });
   try {
     return await withStateLockAsync({ root: runtimeHome }, async () => {
       const again = readRegistryUnlocked(runtimeHome);
       if (again) return again;
-      const projects = buildInitialMigrationProjects({ roots, rules, runtimeHome, exclude });
       return writeRegistryUnlocked(runtimeHome, { projects, removed: [] });
     }, { timeoutMs });
   } catch (error) {
@@ -418,6 +438,26 @@ function materializeRegisteredProjects(registry, rules = []) {
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.path.localeCompare(b.path));
 }
 
+export function findRegisteredProject(config, { project, name } = {}) {
+  if (!config.root) return null;
+  const registry = readRegistryUnlocked(config.root);
+  const projects = registry?.projects || [];
+  let target;
+  if (project) {
+    target = projects.find(item => item.path === project || item.aliases.includes(project));
+  } else {
+    const named = projects.filter(item => item.name === name);
+    const inCreateRoot = config.projectsRoot && named.find(item => path.dirname(item.path) === path.resolve(config.projectsRoot));
+    target = inCreateRoot || (named.length === 1 ? named[0] : null);
+  }
+  return target && isValidGitWorkspace(target.path) ? target : null;
+}
+
+export function readRegisteredProjects(config, rules = []) {
+  const registry = config.root ? readRegistryUnlocked(config.root) : null;
+  return withMobileSummaries(materializeRegisteredProjects(registry, rules));
+}
+
 function candidateKeyFor(runtimeHome, realPath) {
   const digest = createHash('sha256')
     .update(`approved-project-candidate:v1:${runtimeHome || ''}\0${realPath}`)
@@ -426,58 +466,551 @@ function candidateKeyFor(runtimeHome, realPath) {
   return `proj_${digest}`;
 }
 
-function locationHintFor(projectPath, rootDir) {
-  if (!rootDir) return '位于已配置项目根目录 · 标准 Git 仓库';
-  const rel = path.relative(rootDir, projectPath);
-  const parts = rel.split(path.sep).filter(Boolean);
-  if (parts.length > 1) return `位于已配置项目根目录（${parts.slice(0, -1).join('/')}） · 标准 Git 仓库`;
-  return '位于已配置项目根目录 · 标准 Git 仓库';
+function candidateCacheSlot(runtimeHome, candidateKey) {
+  return `${runtimeHome ? path.resolve(runtimeHome) : ''}\0${candidateKey}`;
 }
 
-function scanCandidatesUnlocked({ roots = [], runtimeHome = null, exclude = [], registeredProjects = [] }) {
-  const registeredByReal = new Map();
-  for (const item of registeredProjects) {
-    registeredByReal.set(realOf(item.path), item);
+function rememberCandidatePath(runtimeHome, candidateKey, entry) {
+  const nowMs = Date.now();
+  if (candidatePathCache.size >= CANDIDATE_CACHE_MAX) {
+    for (const [k, v] of candidatePathCache) {
+      if (v.expiresAt <= nowMs || candidatePathCache.size >= CANDIDATE_CACHE_MAX) {
+        candidatePathCache.delete(k);
+      }
+      if (candidatePathCache.size < CANDIDATE_CACHE_MAX - 32) break;
+    }
   }
-  const { found } = scanRootsRepositories({ roots, runtimeHome, exclude, skipLinkedWorktrees: true });
-  const candidates = [...found.entries()]
-    .filter(([, project]) => !project.worktreeOf || !found.has(project.worktreeOf))
-    .map(([real, project]) => {
-      const registered = registeredByReal.get(real);
-      const displayPath = registered ? registered.path : project.path;
-      return {
-        candidateKey: candidateKeyFor(runtimeHome, real),
-        name: registered ? registered.name : project.name,
-        path: displayPath,
+  candidatePathCache.set(candidateCacheSlot(runtimeHome, candidateKey), {
+    realPath: entry.realPath,
+    path: entry.path,
+    name: entry.name,
+    userHome: entry.userHome || null,
+    allowedRoots: entry.allowedRoots || [],
+    expiresAt: nowMs + CANDIDATE_CACHE_TTL_MS,
+  });
+}
+
+function lookupCandidatePath(runtimeHome, candidateKey) {
+  const key = candidateCacheSlot(runtimeHome, candidateKey);
+  const hit = candidatePathCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    candidatePathCache.delete(key);
+    return null;
+  }
+  return hit;
+}
+
+function resolveScanUserHome(options = {}) {
+  if (options.userHome === null || options.userHome === false) return null;
+  // 显式无运行目录（home: null，如无 root 的隔离测试服务）不回退扫描宿主机真实主目录，除非显式指定 userHome
+  if (options.userHome === undefined && options.home === null) return null;
+  const raw = typeof options.userHome === 'string' && options.userHome.trim()
+    ? options.userHome.trim()
+    : (typeof process.env.AUTOLOOP_USER_HOME === 'string' && process.env.AUTOLOOP_USER_HOME.trim()
+      ? process.env.AUTOLOOP_USER_HOME.trim()
+      : homedir());
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw) || !path.isAbsolute(raw)) return null;
+  try {
+    return statSync(raw).isDirectory() ? path.resolve(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildHardExclusionChecker({ userHome = null, configuredRoots = [], allowedToolRoots = [] } = {}) {
+  const explicitAllowed = [...configuredRoots, ...allowedToolRoots]
+    .filter(p => typeof p === 'string' && p && !/[\x00-\x1f\x7f]/.test(p) && path.isAbsolute(p))
+    .flatMap(p => [path.resolve(p), realOf(path.resolve(p))]);
+  const userHomeVariants = userHome ? [path.resolve(userHome), realOf(path.resolve(userHome))] : [];
+  const forbiddenHomePrefixes = [];
+  for (const uh of userHomeVariants) {
+    for (const sub of HOME_HARD_EXCLUDED_DIRS) {
+      forbiddenHomePrefixes.push(path.join(uh, sub));
+    }
+  }
+  const tmpRoots = [...new Set([tmpdir(), '/tmp', '/private/tmp', '/var/folders', '/private/var/folders'].filter(Boolean).flatMap(p => [path.resolve(p), realOf(p)]))];
+
+  const isLexicalExcluded = targetPath => {
+    if (!targetPath || /[\x00-\x1f\x7f]/.test(targetPath) || !path.isAbsolute(targetPath)) return true;
+    const resolved = path.resolve(targetPath);
+    if (forbiddenHomePrefixes.some(prefix => inside(resolved, prefix))) return true;
+    if (EXTERNAL_VOLUME_PREFIXES.some(vol => inside(resolved, vol)) && !explicitAllowed.some(root => inside(resolved, root))) {
+      return true;
+    }
+    const inAllowedOrUserHome = explicitAllowed.some(root => inside(resolved, root))
+      || userHomeVariants.some(uh => inside(resolved, uh));
+    if (!inAllowedOrUserHome && tmpRoots.some(tr => inside(resolved, tr))) {
+      return true;
+    }
+    return false;
+  };
+
+  const isRealExcluded = realPath => isLexicalExcluded(realPath);
+
+  return { isLexicalExcluded, isRealExcluded };
+}
+
+function readHeadUtf8(filePath, maxBytes = 16384) {
+  let fd = null;
+  try {
+    const lst = lstatSync(filePath);
+    if (!lst.isFile() || lst.size <= 0) return '';
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(Math.min(maxBytes, lst.size));
+    const bytes = readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, bytes).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== null) { try { closeSync(fd); } catch { /* ignore */ } }
+  }
+}
+
+function collectJsonPathHints(value, out, depth = 0) {
+  if (depth > 4 || value == null || out.size >= 120) return;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length > 1 && trimmed.length < 1024 && !/[\x00-\x1f\x7f]/.test(trimmed) && path.isAbsolute(trimmed)) {
+      out.add(trimmed);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value.slice(0, 80)) collectJsonPathHints(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) {
+      if (['cwd', 'path', 'projectPath', 'originalPath', 'workspace', 'root', 'projects', 'active-workspace-roots', 'electron-saved-workspace-roots', 'entries'].includes(k) || depth <= 1) {
+        collectJsonPathHints(v, out, depth + 1);
+      }
+    }
+  }
+}
+
+function extractToolRecordedPaths({ userHome, hardExclusion, overBudget, visitDir }, readDirFn) {
+  const hints = new Set();
+
+  // 1) ~/.codex 只读工作区记录（config.toml 的 [projects."..."] 与全局状态工作区列表，绝不读凭据字段）
+  const codexDir = path.join(userHome, '.codex');
+  const canReadCodex = !hardExclusion.isRealExcluded(realOf(codexDir)) && visitDir();
+  const codexToml = canReadCodex ? readHeadUtf8(path.join(codexDir, 'config.toml'), 262144) : '';
+  if (codexToml) {
+    for (const match of codexToml.matchAll(/^\s*\[projects\.(?:"([^"\r\n]+)"|'([^'\r\n]+)')\]/gm)) {
+      if (overBudget() || hints.size >= 120) break;
+      const p = (match[1] || match[2] || '').trim();
+      if (p && path.isAbsolute(p)) hints.add(p);
+    }
+  }
+  for (const jsonName of ['.codex-global-state.json', 'projects.json', 'workspaces.json']) {
+    if (!canReadCodex || overBudget() || hints.size >= 120) break;
+    const raw = readHeadUtf8(path.join(codexDir, jsonName), 262144);
+    if (!raw) continue;
+    try { collectJsonPathHints(JSON.parse(raw), hints); } catch { /* ignore malformed */ }
+  }
+
+  // 2) ~/.claude/projects 只读记录
+  const claudeProjectsDir = path.join(userHome, '.claude', 'projects');
+  if (!overBudget()) {
+    const entries = readDirFn(claudeProjectsDir);
+    if (entries) {
+      for (const entry of entries.slice(0, 80)) {
+        if (overBudget() || hints.size >= 120) break;
+        const full = path.join(claudeProjectsDir, entry.name);
+        if (entry.isSymbolicLink?.()) {
+          try {
+            const target = realpathSync.native(full);
+            if (!inside(target, path.join(userHome, '.claude'))) hints.add(target);
+          } catch { /* ignore broken link */ }
+        }
+        if (entry.isFile?.() && /\.(?:json|jsonl)$/i.test(entry.name)) {
+          const head = readHeadUtf8(full, 16384);
+          for (const line of head.split('\n').slice(0, 5)) {
+            if (!line.trim()) continue;
+            try { collectJsonPathHints(JSON.parse(line), hints); } catch { /* ignore */ }
+          }
+          try { collectJsonPathHints(JSON.parse(head), hints); } catch { /* ignore */ }
+          continue;
+        }
+        if (entry.isDirectory?.()) {
+          const subEntries = readDirFn(full);
+          if (!subEntries) continue;
+          let inspected = 0;
+          for (const sub of subEntries) {
+            if (inspected >= 4 || overBudget() || hints.size >= 120) break;
+            if (!sub.isFile?.() || !/\.(?:json|jsonl)$/i.test(sub.name)) continue;
+            inspected += 1;
+            const head = readHeadUtf8(path.join(full, sub.name), 16384);
+            try {
+              collectJsonPathHints(JSON.parse(head), hints);
+              continue;
+            } catch { /* try jsonl lines */ }
+            for (const line of head.split('\n').slice(0, 5)) {
+              if (!line.trim()) continue;
+              try { collectJsonPathHints(JSON.parse(line), hints); } catch { /* ignore */ }
+            }
+          }
+        }
+      }
+    }
+  }
+  return [...hints];
+}
+
+function locationHintFor(projectPath, rootInfo, userHome) {
+  if (rootInfo?.kind === 'configured' && rootInfo.rootDir) {
+    const rel = path.relative(rootInfo.rootDir, projectPath);
+    const parts = rel.split(path.sep).filter(Boolean);
+    if (parts.length > 1) return `位于已配置项目根目录（${parts.slice(0, -1).join('/')}） · 本地 Git 仓库`;
+    return '位于已配置项目根目录 · 本地 Git 仓库';
+  }
+  if (userHome && inside(projectPath, userHome)) {
+    const rel = path.relative(userHome, projectPath).split(path.sep).filter(Boolean).join('/');
+    if (rel) return `${rel} · 本地 Git 仓库`;
+  }
+  if (rootInfo?.kind === 'tool') return '本地编码工作区记录 · 本地 Git 仓库';
+  return '本地 Git 仓库';
+}
+
+function createScanContext(options = {}) {
+  const startedAt = performance.now();
+  const baseRoots = resolveRootsFromInput(options);
+  const extraProjectsRoot = typeof options.projectsRoot === 'string' && options.projectsRoot.trim()
+    ? [options.projectsRoot.trim()]
+    : [];
+  const configuredRoots = [...new Set([...baseRoots, ...extraProjectsRoot]
+    .filter(item => typeof item === 'string' && item.trim() && !/[\x00-\x1f\x7f]/.test(item) && path.isAbsolute(item.trim()))
+    .map(item => path.resolve(item.trim())))];
+  const exclude = resolveDefaultExclude(options);
+  const runtimeHome = resolveRuntimeHome({ home: options.home, root: options.root, exclude });
+  const userHome = resolveScanUserHome(options);
+  const allowedToolRoots = Array.isArray(options.allowedToolRoots) ? options.allowedToolRoots : [];
+  const rules = Array.isArray(options.rules) ? options.rules : [];
+
+  const registry = runtimeHome ? readRegistryUnlocked(runtimeHome) : null;
+  const legacyRoots = new Set(baseRoots.filter(root => typeof root === 'string' && path.isAbsolute(root)).map(root => path.resolve(root)));
+  const registeredProjects = materializeRegisteredProjects(registry, rules);
+  const registeredReals = new Set(registeredProjects.map(item => realOf(item.path)));
+  const rootReals = new Set(configuredRoots.map(r => realOf(r)));
+  const excludedList = [...new Set((Array.isArray(exclude) ? exclude : [])
+    .filter(item => typeof item === 'string' && item)
+    .flatMap(item => [path.resolve(item), realOf(item)]))];
+  const hardExclusion = buildHardExclusionChecker({ userHome, configuredRoots, allowedToolRoots });
+
+  const stats = {
+    visitedDirs: 0,
+    maxDirs: MAX_SCAN_DIRS,
+    elapsedMs: 0,
+    maxMs: MAX_SCAN_MS,
+    skippedPermissionCount: 0,
+  };
+  let truncated = false;
+  const found = new Map();
+  const sourceRoots = [...rootReals, ...(userHome ? [realOf(userHome)] : [])];
+  const remainingMs = () => MAX_SCAN_MS - (performance.now() - startedAt);
+
+  const overBudget = () => {
+    if (truncated) return true;
+    if (stats.visitedDirs >= MAX_SCAN_DIRS || remainingMs() <= 0) {
+      truncated = true;
+      return true;
+    }
+    return false;
+  };
+
+  const considerGitCandidate = (dir, depth, rootInfo) => {
+    if (!dir || /[\x00-\x1f\x7f]/.test(dir)) return false;
+    const key = path.resolve(dir);
+    const base = path.basename(key);
+    if (JUNK_NAME.test(base) || DATED_DIR.test(base)) return false;
+    if (hardExclusion.isLexicalExcluded(key)) return true;
+    const real = realOf(key);
+    if (hardExclusion.isRealExcluded(real)) return true;
+    const sourceRoot = sourceRoots.find(root => inside(real, root));
+    if (WORKTREES_SEG_RE.test(sourceRoot ? path.relative(sourceRoot, real) : real)) return true;
+    if (runtimeHome && (key === path.resolve(runtimeHome) || real === realOf(runtimeHome)) && isRuntimeHomeSelfExcluded(runtimeHome, rootReals)) {
+      return depth > 0;
+    }
+    if (isExcludedByRuntime(key, real, runtimeHome, rootReals, excludedList)) return true;
+    if (depth < (rootInfo.minDepth || 0)) return false;
+    try {
+      if (resolveProjectWorkspace(key) !== real) return true;
+    } catch {
+      return false;
+    }
+    const worktreeOf = linkedWorktreeMain(key);
+    if (worktreeOf) return true;
+    // A fresh registry will migrate configured roots and rule-owned repositories.
+    if (runtimeHome && !registry && (legacyRoots.has(rootInfo.rootDir) || rootInfo.kind === 'rule')) return true;
+    if (rootInfo.kind === 'rule' && hasConsoleInstallSignature(key) && !configuredRoots.some(r => inside(key, r) || inside(real, realOf(r)))) {
+      return true;
+    }
+    if (!found.has(real)) {
+      found.set(real, {
+        name: path.basename(key),
+        path: key,
         realPath: real,
-        locationHint: locationHintFor(project.path, project.rootDir),
-        alreadyRegistered: Boolean(registered),
-      };
-    })
-    .sort((a, b) => Number(a.alreadyRegistered) - Number(b.alreadyRegistered)
-      || a.name.localeCompare(b.name, 'zh-CN')
-      || a.path.localeCompare(b.path));
-  return candidates;
+        rootInfo,
+      });
+    }
+    return true;
+  };
+
+  const scanTargets = [];
+  const seenRoots = new Set();
+  for (const rootDir of configuredRoots) {
+    if (hardExclusion.isLexicalExcluded(rootDir)) continue;
+    seenRoots.add(rootDir);
+    scanTargets.push({ rootDir, maxDepth: MAX_DEPTH, minDepth: 0, kind: 'configured' });
+  }
+  if (userHome) {
+    for (const sub of SAFE_HOME_CODE_DIRS) {
+      const safeDir = path.join(userHome, sub);
+      if (seenRoots.has(safeDir) || hardExclusion.isLexicalExcluded(safeDir)) continue;
+      if (!existsSync(safeDir)) continue;
+      seenRoots.add(safeDir);
+      scanTargets.push({ rootDir: safeDir, maxDepth: SAFE_HOME_MAX_DEPTH, minDepth: 1, kind: 'safe-home' });
+    }
+  }
+
+  const finalize = () => {
+    stats.elapsedMs = Math.round(performance.now() - startedAt);
+    if (remainingMs() <= 0) truncated = true;
+    const candidates = [...found.values()]
+      .filter(project => !registeredReals.has(project.realPath))
+      .map(project => {
+        const candidateKey = candidateKeyFor(runtimeHome, project.realPath);
+        rememberCandidatePath(runtimeHome, candidateKey, {
+          realPath: project.realPath,
+          path: project.path,
+          name: project.name,
+          userHome,
+          allowedRoots: [...configuredRoots, ...allowedToolRoots],
+        });
+        return {
+          candidateKey,
+          name: project.name,
+          path: project.path,
+          locationHint: locationHintFor(project.path, project.rootInfo, userHome),
+          alreadyRegistered: false,
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.path.localeCompare(b.path));
+    return {
+      candidates,
+      truncated,
+      scanStats: { ...stats },
+    };
+  };
+
+  return {
+    userHome,
+    rules,
+    runtimeHome,
+    hardExclusion,
+    stats,
+    overBudget,
+    remainingMs,
+    visitDir: () => {
+      if (overBudget()) return false;
+      stats.visitedDirs += 1;
+      return true;
+    },
+    considerGitCandidate,
+    scanTargets,
+    finalize,
+    markTruncated: () => { truncated = true; },
+  };
+}
+
+function considerRecordedHint(rawHint, kind, ctx) {
+  if (!rawHint || typeof rawHint !== 'string' || /[\x00-\x1f\x7f]/.test(rawHint) || !path.isAbsolute(rawHint)) return;
+  let cur = path.resolve(rawHint);
+  for (let up = 0; up <= 2; up += 1) {
+    if (ctx.hardExclusion.isLexicalExcluded(cur)) return;
+    if (ctx.userHome && cur === ctx.userHome) return;
+    const parent = path.dirname(cur);
+    if (parent === cur) return;
+    if (!ctx.visitDir()) return;
+    if (ctx.considerGitCandidate(cur, 0, { kind, minDepth: 0 })) return;
+    cur = parent;
+  }
 }
 
 /**
- * 只读扫描配置根目录下的候选 Git 仓库（用于「添加已有项目」）：
- * 生成不透明 candidateKey，标注 alreadyRegistered，自动排除 .worktrees 与运行目录。
+ * shortcut: 按需有界只读扫描（<= 400 目录 / <= 800ms），不启全盘 fs.watch 常驻监听；当本机单工作区目录超 400 层宽树时按项目根目录细分配置升级。
+ * 只读扫描配置根目录、用户主目录安全代码目录、rules 与本地编码工具记录中的未纳入本地 Git 仓库。
  */
 export function scanProjectCandidates(options = {}) {
+  const ctx = createScanContext(options);
+  const readdirFn = typeof options.readdirImpl === 'function' ? options.readdirImpl : readdirSync;
+
+  const readDir = dir => {
+    if (ctx.hardExclusion.isLexicalExcluded(dir) || ctx.hardExclusion.isRealExcluded(realOf(dir))) return null;
+    try {
+      return readdirFn(dir, { withFileTypes: true });
+    } catch (error) {
+      if (!error?.code) throw error;
+      if (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'ENOENT') {
+        ctx.stats.skippedPermissionCount += 1;
+      }
+      return null;
+    }
+  };
+
+  const walk = (dir, depth, target) => {
+    if (depth > target.maxDepth) return;
+    if (ctx.hardExclusion.isLexicalExcluded(dir)) return;
+    if (!ctx.visitDir()) return;
+    if (ctx.considerGitCandidate(dir, depth, target)) return;
+    if (depth === target.maxDepth) return;
+    const entries = readDir(dir);
+    if (!entries) return;
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+      if (DATED_DIR.test(entry.name) || JUNK_NAME.test(entry.name)) continue;
+      if (ctx.overBudget()) return;
+      if (ctx.runtimeHome && realOf(dir) === realOf(ctx.runtimeHome) && RUNTIME_INTERNAL_DIRS.has(entry.name)) continue;
+      const child = path.join(dir, entry.name);
+      if (ctx.hardExclusion.isLexicalExcluded(child)) continue;
+      walk(child, depth + 1, target);
+    }
+  };
+
+  for (const target of ctx.scanTargets) {
+    if (ctx.overBudget()) break;
+    walk(target.rootDir, 0, target);
+  }
+
+  if (ctx.rules.length && !ctx.overBudget()) {
+    for (const rule of ctx.rules) {
+      if (ctx.overBudget()) break;
+      if (typeof rule?.cwd === 'string') considerRecordedHint(rule.cwd, 'rule', ctx);
+    }
+  }
+  if (ctx.userHome && !ctx.overBudget()) {
+    const toolPaths = extractToolRecordedPaths(ctx, dir => ctx.visitDir() ? readDir(dir) : null);
+    for (const hint of toolPaths) {
+      if (ctx.overBudget()) break;
+      considerRecordedHint(hint, 'tool', ctx);
+    }
+  }
+
+  return ctx.finalize();
+}
+
+/**
+ * 进程内同源单飞异步候选扫描（HTTP 路由使用：并发重复点击「扫描本地项目」共享同一轮有界遍历且不阻塞事件循环）。
+ */
+export function scanProjectCandidatesSingleFlight(options = {}) {
   const roots = resolveRootsFromInput(options);
   const exclude = resolveDefaultExclude(options);
   const runtimeHome = resolveRuntimeHome({ home: options.home, root: options.root, exclude });
-  let registeredProjects = [];
-  if (runtimeHome) {
-    const registry = resolveEffectiveRegistry({ roots, rules: options.rules || [], exclude, runtimeHome });
-    registeredProjects = materializeRegisteredProjects(registry);
+  const userHome = resolveScanUserHome(options);
+  const flightKey = JSON.stringify({
+    seq: registryMutationSeq,
+    runtimeHome: runtimeHome || '',
+    roots: roots.map(r => String(r || '')).sort(),
+    projectsRoot: String(options.projectsRoot || ''),
+    userHome: userHome || '',
+  });
+  if (inFlightCandidateScans.has(flightKey)) {
+    return inFlightCandidateScans.get(flightKey);
   }
-  return scanCandidatesUnlocked({ roots, runtimeHome, exclude, registeredProjects }).map(({ realPath, ...publicItem }) => publicItem);
+
+  const run = (async () => {
+    const ctx = createScanContext(options);
+    const asyncReaddir = typeof options.asyncReaddirImpl === 'function' ? options.asyncReaddirImpl : readdirAsync;
+
+    const readDirAsync = async dir => {
+      if (ctx.hardExclusion.isLexicalExcluded(dir) || ctx.hardExclusion.isRealExcluded(realOf(dir))) return null;
+      let timer;
+      try {
+        return await Promise.race([
+          asyncReaddir(dir, { withFileTypes: true }),
+          new Promise(resolve => {
+            timer = setTimeout(() => {
+              ctx.markTruncated();
+              resolve(null);
+            }, Math.max(0, ctx.remainingMs()));
+          }),
+        ]);
+      } catch (error) {
+        if (!error?.code) throw error;
+        if (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'ENOENT') {
+          ctx.stats.skippedPermissionCount += 1;
+        }
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const walkAsync = async (dir, depth, target) => {
+      if (depth > target.maxDepth) return;
+      if (ctx.hardExclusion.isLexicalExcluded(dir)) return;
+      if (!ctx.visitDir()) return;
+      if (ctx.considerGitCandidate(dir, depth, target)) return;
+      if (depth === target.maxDepth) return;
+      const entries = await readDirAsync(dir);
+      if (!entries) return;
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+        if (DATED_DIR.test(entry.name) || JUNK_NAME.test(entry.name)) continue;
+        if (ctx.overBudget()) return;
+        if (ctx.runtimeHome && realOf(dir) === realOf(ctx.runtimeHome) && RUNTIME_INTERNAL_DIRS.has(entry.name)) continue;
+        const child = path.join(dir, entry.name);
+        if (ctx.hardExclusion.isLexicalExcluded(child)) continue;
+        await walkAsync(child, depth + 1, target);
+      }
+    };
+
+    for (const target of ctx.scanTargets) {
+      if (ctx.overBudget()) break;
+      await walkAsync(target.rootDir, 0, target);
+    }
+
+    if (ctx.rules.length && !ctx.overBudget()) {
+      for (const rule of ctx.rules) {
+        if (ctx.overBudget()) break;
+        if (typeof rule?.cwd === 'string') considerRecordedHint(rule.cwd, 'rule', ctx);
+      }
+    }
+    if (ctx.userHome && !ctx.overBudget()) {
+      const syncReadDirForTools = dir => {
+        if (!ctx.visitDir() || ctx.hardExclusion.isLexicalExcluded(dir) || ctx.hardExclusion.isRealExcluded(realOf(dir))) return null;
+        try {
+          return readdirSync(dir, { withFileTypes: true });
+        } catch (error) {
+          if (!error?.code) throw error;
+          if (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'ENOENT') {
+            ctx.stats.skippedPermissionCount += 1;
+          }
+          return null;
+        }
+      };
+      const toolPaths = extractToolRecordedPaths(ctx, syncReadDirForTools);
+      for (const hint of toolPaths) {
+        if (ctx.overBudget()) break;
+        considerRecordedHint(hint, 'tool', ctx);
+      }
+    }
+
+    return ctx.finalize();
+  })();
+
+  inFlightCandidateScans.set(flightKey, run);
+  return run.finally(() => {
+    if (inFlightCandidateScans.get(flightKey) === run) {
+      inFlightCandidateScans.delete(flightKey);
+    }
+  });
 }
 
 /**
  * 在状态锁内将候选键或新建项目路径写入 approved-projects.json（0600 原子替换）。
+ * 锁内只对预解析真实路径做 Git 工作区与排除校验，绝不在状态锁内重跑 400 目录遍历。
  */
 export async function registerApprovedProjects(config = {}, pathsOrKeys = [], { source = 'imported', onlyCandidateKeys = false, rules = [] } = {}) {
   const roots = resolveRootsFromInput(config);
@@ -490,52 +1023,81 @@ export async function registerApprovedProjects(config = {}, pathsOrKeys = [], { 
     throw new ApprovedProjectsError('请选择至少一个要加入的候选项目', { status: 400, code: 'INVALID_CANDIDATES' });
   }
   const normalizedSource = ['migrated', 'created', 'imported'].includes(source) ? source : 'imported';
-  return withStateLockAsync({ root: runtimeHome }, async () => {
-    let registry = readRegistryUnlocked(runtimeHome);
-    if (!registry) {
-      const initial = buildInitialMigrationProjects({ roots, rules, runtimeHome, exclude });
-      registry = writeRegistryUnlocked(runtimeHome, { projects: initial, removed: [] });
+
+  // 锁外完成首次迁移（若尚未落盘）与候选键预解析，确保状态锁内严格零目录树遍历
+  if (!existsSync(registryFilePath(runtimeHome))) {
+    await ensureApprovedProjectsRegistry(config, { rules });
+  }
+
+  const preResolved = [];
+  for (const rawItem of pathsOrKeys) {
+    if (typeof rawItem !== 'string' || !rawItem.trim() || /[\x00-\x1f\x7f]/.test(rawItem)) {
+      throw new ApprovedProjectsError('候选项目标识不合法', { status: 400, code: 'INVALID_CANDIDATE_KEY' });
     }
+    const token = rawItem.trim();
+    if (CANDIDATE_KEY_RE.test(token)) {
+      const cached = lookupCandidatePath(runtimeHome, token);
+      if (!cached) {
+        throw new ApprovedProjectsError('候选项目不存在或已失效，请重新扫描后再勾选', { status: 400, code: 'CANDIDATE_NOT_FOUND' });
+      }
+      preResolved.push({ kind: 'candidate', token, cached });
+    } else if (onlyCandidateKeys || !path.isAbsolute(token)) {
+      throw new ApprovedProjectsError('候选项目不存在或已失效，请重新扫描后再勾选', { status: 400, code: 'CANDIDATE_NOT_FOUND' });
+    } else {
+      preResolved.push({ kind: 'path', token });
+    }
+  }
+
+  return withStateLockAsync({ root: runtimeHome }, async () => {
+    const registry = readRegistryUnlocked(runtimeHome) || { schema: APPROVED_SCHEMA, updatedAt: null, projects: [], removed: [] };
     const existingList = [...registry.projects];
     const byReal = new Map(existingList.map(item => [realOf(item.path), item]));
-    const candidates = scanCandidatesUnlocked({ roots, runtimeHome, exclude, registeredProjects: existingList });
-    const byKey = new Map(candidates.map(c => [c.candidateKey, c]));
 
     const added = [];
     const skipped = [];
     const removedSet = new Set(registry.removed || []);
     const now = new Date().toISOString();
 
-    for (const rawItem of pathsOrKeys) {
-      if (typeof rawItem !== 'string' || !rawItem.trim() || /[\x00-\x1f\x7f]/.test(rawItem)) {
-        throw new ApprovedProjectsError('候选项目标识不合法', { status: 400, code: 'INVALID_CANDIDATE_KEY' });
-      }
-      const token = rawItem.trim();
+    for (const item of preResolved) {
       let resolvedPath = null;
       let resolvedName = null;
       let real = null;
 
-      if (byKey.has(token)) {
-        const hit = byKey.get(token);
-        resolvedPath = hit.path;
-        resolvedName = hit.name;
-        real = hit.realPath;
-      } else if (onlyCandidateKeys || CANDIDATE_KEY_RE.test(token) || !path.isAbsolute(token)) {
-        throw new ApprovedProjectsError('候选项目不存在或已失效，请重新扫描后再勾选', { status: 400, code: 'CANDIDATE_NOT_FOUND' });
+      if (item.kind === 'candidate') {
+        const { cached, token } = item;
+        const checker = buildHardExclusionChecker({
+          userHome: cached.userHome,
+          configuredRoots: roots,
+          allowedToolRoots: cached.allowedRoots,
+        });
+        if (checker.isLexicalExcluded(cached.path) || checker.isRealExcluded(cached.realPath)) {
+          throw new ApprovedProjectsError('候选项目位于受保护系统目录，拒绝导入', { status: 400, code: 'INVALID_PROJECT_PATH' });
+        }
+        try {
+          real = resolveProjectWorkspace(cached.path);
+        } catch {
+          throw new ApprovedProjectsError('候选项目不存在或已失效，请重新扫描后再勾选', { status: 400, code: 'CANDIDATE_NOT_FOUND' });
+        }
+        if (candidateKeyFor(runtimeHome, real) !== token || checker.isRealExcluded(real)) {
+          throw new ApprovedProjectsError('候选项目路径已变化，请重新扫描后再勾选', { status: 400, code: 'CANDIDATE_NOT_FOUND' });
+        }
+        resolvedPath = path.resolve(cached.path);
+        resolvedName = cached.name || path.basename(resolvedPath);
       } else {
         try {
-          real = resolveProjectWorkspace(token);
+          real = resolveProjectWorkspace(item.token);
         } catch (error) {
           throw new ApprovedProjectsError(error.message, { status: 400, code: 'INVALID_PROJECT_PATH' });
         }
-        resolvedPath = path.resolve(token);
-        if (resolvedPath === path.resolve(runtimeHome) || real === realOf(runtimeHome)) {
-          throw new ApprovedProjectsError('控制台运行目录自身不能登记为业务项目', { status: 400, code: 'RUNTIME_HOME_REJECTED' });
-        }
-        if (WORKTREES_SEG_RE.test(resolvedPath) && linkedWorktreeMain(resolvedPath)) {
-          throw new ApprovedProjectsError('禁止直接将 .worktrees 链接副本登记为独立项目', { status: 400, code: 'WORKTREE_REJECTED' });
-        }
+        resolvedPath = path.resolve(item.token);
         resolvedName = path.basename(resolvedPath);
+      }
+
+      if (resolvedPath === path.resolve(runtimeHome) || real === realOf(runtimeHome)) {
+        throw new ApprovedProjectsError('控制台运行目录自身不能登记为业务项目', { status: 400, code: 'RUNTIME_HOME_REJECTED' });
+      }
+      if ((WORKTREES_SEG_RE.test(resolvedPath) || WORKTREES_SEG_RE.test(real)) && linkedWorktreeMain(resolvedPath)) {
+        throw new ApprovedProjectsError('禁止直接将 .worktrees 链接副本登记为独立项目', { status: 400, code: 'WORKTREE_REJECTED' });
       }
 
       removedSet.delete(resolvedPath);

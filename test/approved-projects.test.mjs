@@ -10,19 +10,23 @@
 import test, { beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   APPROVED_PROJECTS_FILE,
+  MAX_SCAN_DIRS,
+  MAX_SCAN_MS,
   discoverGitProjects,
   ensureApprovedProjectsRegistry,
   invalidateProjectsCache,
   scanProjectCandidates,
+  scanProjectCandidatesSingleFlight,
   registerApprovedProjects,
   unregisterApprovedProject,
 } from '../src/projects.mjs';
+import { verify as verifySurface2Design } from '../docs/design/2026-12-16-mac-notify-and-reliability/verifier.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { createDeviceView, desktopDevicePath } from '../desktop/src/device-view.mjs';
@@ -242,6 +246,7 @@ test('②③④ 服务端全链路：未登记仓库不可开会话/DAG，新建
     rulesFile,
     projectRoots: [projectsRoot],
     projectsRoot,
+    userHome: null,
     projectCreateGh: fakeGh(remotes, ghState),
     dagService: dagServiceFake,
   }, sessionsFake);
@@ -296,6 +301,10 @@ test('②③④ 服务端全链路：未登记仓库不可开会话/DAG，新建
   );
 
   // 4. GET /api/projects/candidates 扫描出未登记的 open-factory-demo（带不透明 candidateKey）
+  const listOnly = await (await fetch(`${base}/api/projects/candidates?scan=0`)).json();
+  assert.deepEqual(listOnly.candidates, []);
+  assert.equal(listOnly.scanStats, null);
+  assert.equal(listOnly.registered.length, 3);
   const candRes = await fetch(`${base}/api/projects/candidates`);
   assert.equal(candRes.status, 200);
   const candBody = await candRes.json();
@@ -303,7 +312,9 @@ test('②③④ 服务端全链路：未登记仓库不可开会话/DAG，新建
   assert.ok(demoCand, '应扫描出未登记候选 open-factory-demo');
   assert.equal(demoCand.alreadyRegistered, false);
   assert.match(demoCand.candidateKey, /^proj_[a-f0-9]{24}$/);
-  assert.equal(candBody.candidates.find(c => c.name === 'existing-alpha')?.alreadyRegistered, true);
+  assert.equal(candBody.candidates.some(c => c.name === 'existing-alpha'), false, '候选列表只返回尚未纳入工作台的仓库');
+  assert.equal(candBody.truncated, false);
+  assert.ok(typeof candBody.scanStats?.visitedDirs === 'number');
 
   // 传 raw path 给 import-candidates 被 400 拒绝
   const rawImport = await post('/api/projects/import-candidates', { path: unapprovedPath });
@@ -386,6 +397,7 @@ test('⑤ Mac deviceView 与 App 设备接口：候选脱敏、按 candidateKeys
     rulesFile,
     projectRoots: [projectsRoot],
     projectsRoot,
+    userHome: null,
     deviceAuth,
     dagService: { list: () => activeDags, listSlim: () => activeDags, creations: () => [] },
   }, { list: async () => [], listArchived: async () => [] });
@@ -591,11 +603,12 @@ test('⑦ P1/P2 回归：只读路径（doctor / migrateSessionWiring dryRun / d
   assert.deepEqual(inSyncLock.map(p => p.path), [projAlpha]);
 
   const inAsyncLock = await withStateLockAsync({ root: runtimeHome }, async () => ({
-    discovered: discoverGitProjects({ roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome] }),
-    candidates: scanProjectCandidates({ roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome] }),
+    discovered: discoverGitProjects({ roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome], userHome: null }),
+    scan: scanProjectCandidates({ roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome], userHome: null }),
   }), { timeoutMs: 300 });
   assert.deepEqual(inAsyncLock.discovered.map(p => p.path), [projAlpha]);
-  assert.equal(inAsyncLock.candidates[0]?.name, 'alpha-service');
+  assert.deepEqual(inAsyncLock.scan.candidates, [], 'alpha-service 在未落盘有效初始视图中已纳入，候选仅返回未纳入仓库');
+  assert.equal(inAsyncLock.scan.truncated, false);
   assert.equal(existsSync(registryFile), false, '纯发现/候选扫描不得在锁内偷写 approved-projects.json');
 
   // P1-b: migrateSessionWiring --maintenance（不传 projects，内部已持状态锁调 planSessionWiring → discoverGitProjects）不死锁
@@ -694,10 +707,245 @@ test('⑨ P1 回归：首次迁移与未落盘只读视图不收 roots 外的控
   const options = { roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome], rules };
   const registryFile = path.join(runtimeHome, APPROVED_PROJECTS_FILE);
 
-  assert.deepEqual(discoverGitProjects(options).map(p => p.path), [projAlpha, outsideBiz], '未落盘只读视图不得收控制面仓库');
+  const expected = workDir.split(path.sep).includes('.worktrees') ? [projAlpha] : [projAlpha, outsideBiz];
+  assert.deepEqual(discoverGitProjects(options).map(p => p.path), expected, '未落盘只读视图不得收控制面仓库或 .worktrees 内的规则目录');
   assert.equal(existsSync(registryFile), false);
 
   await ensureApprovedProjectsRegistry({ roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome] }, { rules });
   const saved = JSON.parse(readFileSync(registryFile, 'utf8'));
-  assert.deepEqual(saved.projects.map(p => p.path), [projAlpha, outsideBiz], '首次迁移快照不得收控制面仓库');
+  assert.deepEqual(saved.projects.map(p => p.path), expected, '首次迁移快照不得收控制面仓库或 .worktrees 内的规则目录');
+});
+
+test('⑩ 有界只读本地扫描（#1103）：安全代码目录与编码工具记录发现、~/Desktop 硬排除、EPERM 跳过计数、>400 目录截断、单飞复用、仅列未纳入与状态锁内零重扫', async t => {
+  const workDir = tmp('ap-bounded-scan-');
+  const strayTmp = tmp('ap-stray-tmp-');
+  t.after(() => {
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(strayTmp, { recursive: true, force: true });
+  });
+
+  assert.equal(MAX_SCAN_DIRS, 400);
+  assert.equal(MAX_SCAN_MS, 800);
+
+  const runtimeHome = path.join(workDir, 'runtime');
+  const configuredRoot = path.join(workDir, 'configured-root');
+  const fakeUserHome = path.join(workDir, 'user-home');
+  mkdirSync(runtimeHome, { recursive: true });
+  mkdirSync(configuredRoot, { recursive: true });
+  mkdirSync(fakeUserHome, { recursive: true });
+
+  // 1) 已登记仓库（不得出现在 candidates）
+  const registeredRepo = path.join(configuredRoot, 'already-in-nomoto');
+  initRealRepo(registeredRepo);
+  await ensureApprovedProjectsRegistry({ roots: [configuredRoot], home: runtimeHome, exclude: [runtimeHome] });
+
+  // 2) 安全代码目录（~/Developer、~/Documents/Codex、~/Code/team/sub）与编码工具记录（~/.codex、~/.claude/projects）
+  const devRepo = path.join(fakeUserHome, 'Developer', 'mac-helper');
+  const docRepo = path.join(fakeUserHome, 'Documents', 'Codex', 'doc-agent');
+  const deepSafeRepo = path.join(fakeUserHome, 'Code', 'org', 'team', 'deep-ok'); // depth 3 under ~/Code
+  const tooDeepRepo = path.join(fakeUserHome, 'Code', 'a', 'b', 'c', 'too-deep-4'); // depth 4 under ~/Code -> 超限不扫
+  const codexRecordedRepo = path.join(fakeUserHome, 'external-safe', 'codex-recorded');
+  const claudeRecordedRepo = path.join(fakeUserHome, 'external-safe', 'claude-recorded');
+  const ruleRecordedRepo = path.join(fakeUserHome, 'external-safe', 'rule-recorded');
+  for (const repo of [devRepo, docRepo, deepSafeRepo, tooDeepRepo, codexRecordedRepo, claudeRecordedRepo, ruleRecordedRepo]) {
+    initRealRepo(repo);
+  }
+
+  // 硬排除目录：~/Desktop、~/Downloads、~/Library、~/.Trash、.worktrees 独立仓库及未配置的临时目录 strayTmp
+  const standaloneWorktreeRepo = path.join(fakeUserHome, 'external-safe', '.worktrees', 'standalone-wt-repo');
+  for (const forbidden of [
+    path.join(fakeUserHome, 'Desktop', 'secret-desktop-repo'),
+    path.join(fakeUserHome, 'Downloads', 'dl-repo'),
+    path.join(fakeUserHome, 'Library', 'Mobile Documents', 'icloud-repo'),
+    path.join(fakeUserHome, '.Trash', 'trashed-repo'),
+    standaloneWorktreeRepo,
+    path.join(strayTmp, 'ephemeral-tmp-repo'),
+  ]) {
+    initRealRepo(forbidden);
+  }
+
+  // ~/.codex 与 ~/.claude/projects 记录（含指向 ~/Desktop、.worktrees 和临时目录的脏记录，必须同样被硬排除）
+  mkdirSync(path.join(fakeUserHome, '.codex'), { recursive: true });
+  writeFileSync(
+    path.join(fakeUserHome, '.codex', 'config.toml'),
+    `[projects."${codexRecordedRepo}"]\ntrust_level = "trusted"\n[projects."${standaloneWorktreeRepo}"]\ntrust_level = "trusted"\n[projects."${path.join(fakeUserHome, 'Desktop', 'secret-desktop-repo')}"]\ntrust_level = "trusted"\n[projects."${path.join(strayTmp, 'ephemeral-tmp-repo')}"]\ntrust_level = "trusted"\n`,
+  );
+  mkdirSync(path.join(fakeUserHome, '.claude', 'projects', '-ext-claude-recorded'), { recursive: true });
+  writeFileSync(
+    path.join(fakeUserHome, '.claude', 'projects', '-ext-claude-recorded', 'sessions-index.json'),
+    JSON.stringify({ originalPath: claudeRecordedRepo }),
+  );
+
+  // 模拟 EPERM 目录跳过计数（不中断同级扫描）及软链指向 ~/Desktop 的逃逸拦截
+  const lockedDir = path.join(fakeUserHome, 'Projects', 'locked-folder');
+  const unlockedSibling = path.join(fakeUserHome, 'Projects', 'sibling-repo');
+  const brokenRepo = path.join(fakeUserHome, 'Projects', 'missing-gitdir');
+  mkdirSync(lockedDir, { recursive: true });
+  initRealRepo(unlockedSibling);
+  mkdirSync(brokenRepo);
+  writeFileSync(path.join(brokenRepo, '.git'), 'gitdir: ../removed-gitdir\n');
+  symlinkSync(path.join(fakeUserHome, 'Desktop'), path.join(fakeUserHome, 'src'));
+
+  let epermInjected = 0;
+  const customReaddir = (target, opts) => {
+    if (path.resolve(target) === path.resolve(lockedDir)) {
+      epermInjected += 1;
+      const err = new Error('operation not permitted');
+      err.code = 'EPERM';
+      throw err;
+    }
+    if (path.resolve(target).startsWith(path.resolve(path.join(fakeUserHome, 'Desktop')))) {
+      throw new Error('FATAL: 绝不允许读取 ~/Desktop 触发 macOS TCC 弹窗');
+    }
+    return readdirSync(target, opts);
+  };
+
+  const scanRes = scanProjectCandidates({
+    roots: [configuredRoot],
+    home: runtimeHome,
+    exclude: [runtimeHome],
+    userHome: fakeUserHome,
+    rules: [{ name: 'r1', cwd: ruleRecordedRepo }],
+    readdirImpl: customReaddir,
+  });
+
+  assert.equal(scanRes.truncated, false);
+  assert.ok(epermInjected >= 1);
+  assert.ok(scanRes.scanStats.skippedPermissionCount >= 1, 'EPERM 必须计入 skippedPermissionCount');
+  const foundNames = scanRes.candidates.map(c => c.name).sort();
+  assert.deepEqual(foundNames, [
+    'claude-recorded',
+    'codex-recorded',
+    'deep-ok',
+    'doc-agent',
+    'mac-helper',
+    'rule-recorded',
+    'sibling-repo',
+  ]);
+  assert.equal(scanRes.candidates.some(c => c.name === 'already-in-nomoto'), false, '已纳入项目不得返回');
+  assert.equal(scanRes.candidates.some(c => c.name === 'secret-desktop-repo'), false, '~/Desktop 必须硬排除');
+  assert.equal(scanRes.candidates.some(c => c.name === 'ephemeral-tmp-repo'), false, '未配置临时目录必须排除');
+  assert.equal(scanRes.candidates.some(c => c.name === 'too-deep-4'), false, '主目录安全目录超过深度 3 不得扫描');
+
+  // 状态锁内零重扫：registerApprovedProjects 只用内存预解析真实路径校验，绝不在锁内调用目录遍历
+  const pickedKeys = scanRes.candidates.slice(0, 2).map(c => c.candidateKey);
+  let readdirCallsDuringRegister = 0;
+  const regOutcome = await registerApprovedProjects(
+    {
+      roots: [configuredRoot],
+      home: runtimeHome,
+      exclude: [runtimeHome],
+      readdirImpl: () => {
+        readdirCallsDuringRegister += 1;
+        throw new Error('禁止在 registerApprovedProjects 状态锁内遍历目录');
+      },
+    },
+    pickedKeys,
+    { source: 'imported', onlyCandidateKeys: true },
+  );
+  assert.equal(readdirCallsDuringRegister, 0, '状态锁内目录遍历次数必须严格为 0');
+  assert.equal(regOutcome.added.length, 2);
+
+  // > 400 目录硬预算截断：创建 420 个普通子目录，触发 MAX_SCAN_DIRS = 400 立即截断并返回 truncated: true
+  const hugeRoot = path.join(workDir, 'huge-root');
+  mkdirSync(hugeRoot, { recursive: true });
+  for (let i = 0; i < 420; i += 1) {
+    mkdirSync(path.join(hugeRoot, `dir-${String(i).padStart(3, '0')}`));
+  }
+  initRealRepo(path.join(hugeRoot, 'dir-001', 'early-repo'));
+  const truncatedRes = scanProjectCandidates({
+    roots: [hugeRoot],
+    home: runtimeHome,
+    exclude: [runtimeHome],
+    userHome: null,
+  });
+  assert.equal(truncatedRes.truncated, true, '>400 目录必须立即截断返回 truncated: true');
+  assert.ok(truncatedRes.scanStats.visitedDirs <= 400, `访问目录数不得超过 400，实际 ${truncatedRes.scanStats.visitedDirs}`);
+
+  const shallowRoot = path.join(workDir, 'shallow-repos');
+  for (let i = 0; i < 401; i += 1) {
+    mkdirSync(path.join(shallowRoot, `repo-${i}`, '.git'), { recursive: true });
+  }
+  const shallowScan = scanProjectCandidates({ roots: [shallowRoot], home: runtimeHome, userHome: null });
+  assert.equal(shallowScan.truncated, true, '找到 Git 标记的浅层仓库也须计入目录预算');
+  assert.ok(shallowScan.scanStats.visitedDirs <= MAX_SCAN_DIRS);
+  assert.ok(shallowScan.candidates.length < MAX_SCAN_DIRS);
+
+  // 单飞复用：并发同源异步扫描共享同一在途 Promise，底层遍历仅执行 1 次
+  let asyncDirReads = 0;
+  const slowAsyncReaddir = async (target, opts) => {
+    asyncDirReads += 1;
+    await new Promise(r => setTimeout(r, 5));
+    return readdirSync(target, opts);
+  };
+  const [sf1, sf2] = await Promise.all([
+    scanProjectCandidatesSingleFlight({ roots: [configuredRoot], home: runtimeHome, exclude: [runtimeHome], userHome: null, asyncReaddirImpl: slowAsyncReaddir }),
+    scanProjectCandidatesSingleFlight({ roots: [configuredRoot], home: runtimeHome, exclude: [runtimeHome], userHome: null, asyncReaddirImpl: slowAsyncReaddir }),
+  ]);
+  assert.deepEqual(sf1.candidates, sf2.candidates);
+  assert.equal(asyncDirReads, 1, '并发同源单飞扫描只应读取根目录 1 次');
+
+  const deadlineScan = await scanProjectCandidatesSingleFlight({
+    roots: [configuredRoot],
+    home: runtimeHome,
+    userHome: null,
+    asyncReaddirImpl: () => new Promise(() => {}),
+  });
+  assert.equal(deadlineScan.truncated, true);
+  assert.equal(deadlineScan.scanStats.visitedDirs, 1, '慢目录达到时间上限后返回已有结果');
+
+  // 登记表写入后立即发起的新扫描不得复用变更前的在途旧扫描快照
+  const freshRepo = path.join(configuredRoot, 'fresh-import-race');
+  initRealRepo(freshRepo);
+  let releaseStaleScan;
+  const staleGate = new Promise(resolve => { releaseStaleScan = resolve; });
+  let gatedCalls = 0;
+  const stalePromise = scanProjectCandidatesSingleFlight({
+    roots: [configuredRoot],
+    home: runtimeHome,
+    exclude: [runtimeHome],
+    userHome: null,
+    asyncReaddirImpl: async (target, opts) => {
+      gatedCalls += 1;
+      await staleGate;
+      return readdirSync(target, opts);
+    },
+  });
+  const preKey = scanProjectCandidates({ roots: [configuredRoot], home: runtimeHome, exclude: [runtimeHome], userHome: null })
+    .candidates.find(c => c.name === 'fresh-import-race')?.candidateKey;
+  assert.ok(preKey);
+  await registerApprovedProjects({ roots: [configuredRoot], home: runtimeHome, exclude: [runtimeHome] }, [preKey], { source: 'imported', onlyCandidateKeys: true });
+  const postImportScanPromise = scanProjectCandidatesSingleFlight({
+    roots: [configuredRoot],
+    home: runtimeHome,
+    exclude: [runtimeHome],
+    userHome: null,
+  });
+  releaseStaleScan();
+  const [, postImportScan] = await Promise.all([stalePromise, postImportScanPromise]);
+  assert.equal(gatedCalls, 1);
+  assert.equal(postImportScan.candidates.some(c => c.name === 'fresh-import-race'), false, '导入写入登记表后的新扫描不得复用变更前在途结果');
+});
+
+test('⑪ 设计基线 verifier：project-scan-local-import 四个交互标记全部命中且无禁用文案', async t => {
+  const evidenceDir = tmp('ap-s2-design-ev-');
+  t.after(() => rmSync(evidenceDir, { recursive: true, force: true }));
+  const manifest = JSON.parse(readFileSync(path.join(ROOT, 'docs/design/2026-12-16-mac-notify-and-reliability/design-manifest.json'), 'utf8'));
+  const result = await verifySurface2Design({
+    worktree: ROOT,
+    evidenceDir,
+    contract: { surfaceIds: ['project-scan-local-import'] },
+    designBaseline: { manifest },
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+  assert.deepEqual(
+    result.checks.map(c => [c.id, c.ok]),
+    [
+      ['click-scan-local-projects', true],
+      ['multi-select-one-click-import', true],
+      ['auto-wire-on-import', true],
+      ['bounded-local-scan-budget', true],
+    ],
+  );
+  assert.equal(result.captures.length, 8, '2 viewports × 4 states = 8 captures');
 });
