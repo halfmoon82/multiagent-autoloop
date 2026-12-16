@@ -83,7 +83,7 @@ function compositeOverWhite(decoded, { roundOuterCorners = false } = {}) {
 }
 
 // 构造真实编译的 macOS Electron.app 夹具（含主二进制、Helper.app 与带符号链接的 Electron Framework.framework）。
-function createCompiledElectronAppFixture(baseDir, { arch = 'arm64' } = {}) {
+function createCompiledElectronAppFixture(baseDir, { arch = 'arm64', version = '42.11.18' } = {}) {
   const appDir = path.join(baseDir, 'Electron.app');
   const contentsDir = path.join(appDir, 'Contents');
   const macosDir = path.join(contentsDir, 'MacOS');
@@ -112,8 +112,8 @@ function createCompiledElectronAppFixture(baseDir, { arch = 'arm64' } = {}) {
   <key>CFBundleDisplayName</key><string>Electron</string>
   <key>CFBundleIconFile</key><string>electron.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>35.0.0</string>
-  <key>CFBundleVersion</key><string>35.0.0</string>
+  <key>CFBundleShortVersionString</key><string>${version}</string>
+  <key>CFBundleVersion</key><string>${version}</string>
 </dict>
 </plist>
 `,
@@ -301,6 +301,15 @@ test('build-dmg.mjs --dry-run 预检通过；缺少 Electron.app 或混入 x86_6
       /arm64|Apple Silicon/,
     );
   }
+});
+
+test('打包拒绝显式选中的 Electron 41，且不会生成 DMG', { skip: !IS_MAC_ARM64 }, t => {
+  const tmp = makeTempDir();
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const electronAppPath = createCompiledElectronAppFixture(path.join(tmp, 'electron41'), { version: '41.0.0' });
+  const outDir = path.join(tmp, 'old-runtime');
+  assert.throws(() => buildDmg({ electronAppPath, outDir }), /Electron.*41.*42/);
+  assert.equal(existsSync(outDir), false);
 });
 
 test('敏感文件、运行目录与缺失核心文件拦截：混入 rules.json、密钥、AGENT_AUTOLOOP_HOME 或私钥文本均必须失败退出', { skip: !IS_MAC_ARM64 }, t => {

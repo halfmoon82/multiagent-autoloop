@@ -18,9 +18,10 @@ const META_SECRET_PATTERNS = Object.freeze([
   [/\b(token|password|passwd|secret|api[_-]?key|apikey|private[_-]?key|credentials?|authorization)\s*[:=]\s*\S+/gi, '$1=[已隐藏]'],
   [/\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[A-Za-z0-9_\-]+/gi, '[已隐藏]'],
   [/\bBearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer [已隐藏]'],
+  [/[a-f0-9]{64}/gi, '[已隐藏]'],
 ]);
 
-function redactMeta(value, max = 120) {
+export function redactMeta(value, max = 120) {
   let text = String(value ?? '');
   for (const [pattern, replacement] of META_SECRET_PATTERNS) text = text.replace(pattern, replacement);
   text = text.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -508,10 +509,27 @@ export function normalizeDesktopNotificationRoute(payload, { consoleOrigin = '' 
   return { ok: true, view, route, targetUrl };
 }
 
-// 构造注入控制台页面的路由派发脚本：页面已就绪时立即单次派发；监听尚未挂载时保留 pending 并在 DOMContentLoaded/load 后补发且不重复。
+// 页面提供立即定位和等待首轮刷新两种回执。
 export function buildNotificationRouteScript(payload) {
   const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
-  return `(() => { const payload = ${serialized}; window.__nomotoPendingNotificationRoute = payload; const dispatchOnce = () => { if (window.__nomotoPendingNotificationRoute !== payload) return false; window.dispatchEvent(new CustomEvent('nomoto:notification-click', { detail: payload })); return window.__nomotoPendingNotificationRoute !== payload; }; const rs = typeof document === 'object' && document ? document.readyState : 'complete'; if (rs !== 'loading' && dispatchOnce()) return true; const retry = () => { dispatchOnce(); }; if (rs === 'loading' && typeof document?.addEventListener === 'function') document.addEventListener('DOMContentLoaded', retry, { once: true }); if (rs !== 'complete' && typeof window?.addEventListener === 'function') window.addEventListener('load', retry, { once: true }); else if (window.__nomotoPendingNotificationRoute === payload && typeof window.__nomotoRouteNotification !== 'function' && typeof setTimeout === 'function') setTimeout(retry, 50); return true; })();`;
+  return `(async () => {
+    const { route } = ${serialized};
+    const until = Date.now() + 3000;
+    while (typeof window.__nomotoRouteNotification !== 'function') {
+      if (Date.now() >= until) return { timedOut: true };
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    let result = await window.__nomotoRouteNotification({ view: route.view, route });
+    if (result?.pending) result = await result.promise;
+    // 已打包页面的异步回执可能省略 found，刷新失败时会保留旧快照。
+    const missing = result?.found === false
+      || (result?.found === undefined && result?.located === false && result.fallback && result.reason);
+    if (missing && !result.offline) {
+      return document.getElementById('connection')?.textContent === '已连接'
+        ? { ...result, found: false } : { ...result, offline: true };
+    }
+    return result;
+  })();`;
 }
 
 export function buildTestNotificationDescriptor({ permission = 'unknown' } = {}) {
