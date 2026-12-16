@@ -1,0 +1,981 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>可交互设计稿（已确认）：Mac 菜单栏未读通知（#1068）与「扫描本地项目」一键导入 NoMoTo</title>
+<style>
+  :root {
+    --bg: #f4f7f5;
+    --card: #ffffff;
+    --ink: #18241f;
+    --muted: #586962;
+    --line: #d6e2dc;
+    --brand: #157a65;
+    --brand-ink: #0d4f41;
+    --mint: #e3f4ee;
+    --blue-bg: #e8f1fb;
+    --blue-ink: #1d4f7a;
+    --amber-bg: #fff6e0;
+    --amber-line: #ebd08b;
+    --amber-ink: #6e4805;
+    --red-bg: #fdf0f0;
+    --red-line: #efb8b8;
+    --red-ink: #991f1f;
+    --bar-bg: #232724;
+    --menu-bg: #f7f8f7;
+    --menu-border: #c5cdc8;
+    --menu-hover: #dce9e3;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px 16px 56px;
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+    color: var(--ink);
+    background: var(--bg);
+  }
+  .page { max-width: 1140px; margin: 0 auto; }
+  header.hero {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 18px 20px;
+    margin-bottom: 20px;
+  }
+  .eyebrow {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--brand);
+    margin: 0 0 4px;
+  }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  h2 { font-size: 16.5px; margin: 0 0 6px; }
+  h3 { font-size: 14px; margin: 0 0 6px; color: var(--brand-ink); }
+  p { margin: 6px 0; }
+  .subtle { color: var(--muted); font-size: 13px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--line);
+    background: var(--bg);
+  }
+  .pill.good { background: var(--mint); color: var(--brand-ink); border-color: #bce0d4; }
+  .pill.info { background: var(--blue-bg); color: var(--blue-ink); border-color: #c5dcf5; }
+  .pill.warn { background: var(--amber-bg); color: var(--amber-ink); border-color: var(--amber-line); }
+
+  section.surface {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 20px;
+    margin-bottom: 22px;
+  }
+  .demo-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    margin: 12px 0 14px;
+    background: #f6faf8;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+  .demo-bar-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--brand-ink);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 18px;
+    margin-top: 14px;
+  }
+  .state-card {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: #fafcfb;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .state-card.is-live {
+    border-color: var(--brand);
+    box-shadow: 0 0 0 2px rgba(21, 122, 101, 0.12);
+  }
+  .state-head {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--line);
+    background: #ffffff;
+  }
+  .state-tag {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--brand-ink);
+    background: var(--mint);
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-bottom: 4px;
+  }
+  .mac-screen {
+    padding: 0 0 18px;
+    background: #eef2f0;
+    flex: 1;
+  }
+  .menubar {
+    height: 34px;
+    background: var(--bar-bg);
+    color: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    font-size: 13px;
+  }
+  .tray-pill {
+    background: #474e49;
+    border-radius: 5px;
+    padding: 3px 9px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .tray-pill.empty {
+    background: transparent;
+    color: #d6ddd9;
+  }
+  .menu-wrap {
+    display: flex;
+    justify-content: flex-end;
+    padding: 0 12px;
+  }
+  .menu {
+    width: min(334px, 100%);
+    background: var(--menu-bg);
+    border: 1px solid var(--menu-border);
+    border-top: 0;
+    border-radius: 0 0 9px 9px;
+    box-shadow: 0 8px 18px rgba(0, 0, 0, 0.12);
+    padding: 6px;
+    font-size: 13px;
+  }
+  .row, button.row {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    font: inherit;
+    color: inherit;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+    padding: 4px 9px;
+    border-radius: 5px;
+  }
+  button.row { cursor: pointer; }
+  button.row:hover, .row.active { background: var(--menu-hover); }
+  .row.unread { font-weight: 500; }
+  .row.muted { color: #77857e; }
+  .icon {
+    width: 18px;
+    text-align: center;
+    color: var(--brand);
+    flex-shrink: 0;
+  }
+  .badge {
+    min-width: 22px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--brand);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .badge.warn { background: #b96b00; }
+  .name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sub {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  hr {
+    border: 0;
+    border-top: 1px solid #d5dbd7;
+    margin: 5px 8px;
+  }
+  .window-banner {
+    margin: 12px 12px 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .window-banner.amber {
+    background: var(--amber-bg);
+    border: 1px solid var(--amber-line);
+    color: var(--amber-ink);
+  }
+  .window-banner.red {
+    background: var(--red-bg);
+    border: 1px solid var(--red-line);
+    color: var(--red-ink);
+  }
+  .window-banner.mint {
+    background: var(--mint);
+    border: 1px solid #b7dfd1;
+    color: var(--brand-ink);
+  }
+
+  /* Surface 2：管理项目 › 扫描本地项目 多选一键导入 NoMoTo 交互仿真 */
+  .modal-body {
+    padding: 14px;
+    background: #f3f6f4;
+    flex: 1;
+  }
+  .dialog-box {
+    background: #ffffff;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px;
+    box-shadow: 0 4px 12px rgba(15, 45, 35, 0.05);
+  }
+  .dialog-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 10px;
+  }
+  .btn-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .btn, button.btn {
+    font: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 5px 11px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 600;
+    border: 1px solid var(--line);
+    background: #ffffff;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  button.btn:hover:not(:disabled) { border-color: #9ab5aa; }
+  button.btn:disabled {
+    opacity: 0.52;
+    cursor: not-allowed;
+  }
+  .btn.primary, button.btn.primary {
+    background: var(--brand);
+    border-color: var(--brand);
+    color: #ffffff;
+  }
+  .btn.amber, button.btn.amber {
+    background: #b96b00;
+    border-color: #b96b00;
+    color: #ffffff;
+  }
+  .btn.ghost, button.btn.ghost {
+    background: #f4f7f5;
+    color: var(--brand-ink);
+  }
+  .btn.is-active {
+    background: var(--mint);
+    border-color: var(--brand);
+    color: var(--brand-ink);
+  }
+  .toolbar-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    background: #f6faf8;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    margin-bottom: 8px;
+    font-size: 12px;
+  }
+  .cand-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .cand-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #ffffff;
+  }
+  label.cand-row { cursor: pointer; }
+  .cand-row.checked {
+    border-color: #8cc9b7;
+    background: #f6fcf9;
+  }
+  .cand-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+  }
+  .cand-left input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    margin: 3px 0 0;
+    accent-color: var(--brand);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .cand-meta {
+    font-size: 11.5px;
+    color: var(--muted);
+    word-break: break-all;
+  }
+  .dialog-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+  .empty-state {
+    text-align: center;
+    padding: 18px 12px;
+    background: #f8fbf9;
+    border: 1px dashed var(--line);
+    border-radius: 8px;
+  }
+
+  .notes {
+    padding: 12px 14px;
+    font-size: 12.5px;
+    color: var(--muted);
+    border-top: 1px solid var(--line);
+    background: #ffffff;
+  }
+  .contract-list {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    font-size: 13px;
+  }
+  .contract-list li { margin: 5px 0; }
+  @media (max-width: 480px) {
+    body { padding: 12px 10px 40px; }
+    section.surface, header.hero { padding: 14px; }
+    .grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="hero">
+    <p class="eyebrow">NoMoTo Interactive Design Baseline · 已确认（2 个可交互设计面）</p>
+    <h1>Mac 菜单栏未读通知（#1068）与「管理项目 › 扫描本地项目」一键导入 NoMoTo</h1>
+    <p class="subtle">本设计稿支持直接点击交互（遵守台账 <code>decision-design-draft-interactive-html</code>）：可直接点击菜单栏未读项测试「定位确认后按水位线消未读 / 断线保留 / 全部已读」，也可勾选候选仓库测试「全选 / 清空 / 一键导入 NoMoTo / 接线失败独立补接线」。</p>
+    <div class="pills">
+      <span class="pill good">Surface 1: mac-menubar-unread（可点击演示）</span>
+      <span class="pill info">Surface 2: project-scan-local-import（可勾选导入演示）</span>
+      <span class="pill good">状态：主人已确认放行（2026-12-16）</span>
+    </div>
+  </header>
+
+  <!-- ==================== SURFACE 1 ==================== -->
+  <section class="surface" data-surface="mac-menubar-unread">
+    <h2>Surface 1：Mac 顶部菜单栏未读中心（四种状态 + 实时点击交互）</h2>
+    <p class="subtle">覆盖视口：Mac 桌面端菜单栏与主窗口提示条（<code>1440x900</code>），同时支持手机产物页窄屏直接操作预览（<code>402x874</code>）。</p>
+
+    <div class="demo-bar" aria-label="Surface 1 交互控制栏">
+      <span class="demo-bar-label">交互演示开关：</span>
+      <button type="button" class="btn ghost is-active" id="s1-mode-online">远端机在线（点击定位清除）</button>
+      <button type="button" class="btn ghost" id="s1-mode-offline">模拟远端机离线（点击保留未读）</button>
+      <button type="button" class="btn ghost" id="s1-add-inflight">模拟点击期间新到 +1 消息</button>
+      <button type="button" class="btn ghost" id="s1-mark-all">全部标为已读</button>
+      <button type="button" class="btn" id="s1-reset">重置未读演示</button>
+    </div>
+
+    <div class="grid">
+      <!-- 状态 1A：可点击的实时菜单栏未读列表 -->
+      <article class="state-card is-live" data-state="unread-grouped-list" data-interaction="merge-by-session-and-persist">
+        <div class="state-head">
+          <span class="state-tag">实时交互面板 · unread-grouped-list</span>
+          <h3>点击下方任一未读行体验定位清除 / 离线保留</h3>
+        </div>
+        <div class="mac-screen">
+          <div class="menubar">
+            <strong>NoMoTo</strong>
+            <span class="tray-pill" id="s1-live-pill">◉ &nbsp; 4</span>
+          </div>
+          <div id="s1-live-banner" class="window-banner mint" hidden></div>
+          <div class="menu-wrap">
+            <div class="menu" aria-label="菜单栏未读列表实时交互">
+              <div id="s1-live-rows"></div>
+              <hr>
+              <div class="row" id="s1-remote-status"><span class="name">● 主力机 / 远端机（在线）</span></div>
+              <button type="button" class="row" id="s1-menu-mark-all"><span class="name">全部标为已读</span></button>
+              <hr>
+              <div class="row"><span class="name">打开 NoMoTo</span></div>
+              <div class="row"><span class="name">管理与绑定控制台</span></div>
+              <div class="row"><span class="name">彻底退出 NoMoTo（Cmd+Q）</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="notes">
+          按水位线（<code>upToSeq</code>）清除本次点击覆盖的未读数：若点击跳转途中同一会话刚到新消息，只扣减旧未读、保留新消息计数；若目标待办已在窗口或手机处理完，下次轮询自动同步消掉对应未读。
+        </div>
+      </article>
+
+      <!-- 状态 1B：无未读空态定态参照 -->
+      <article class="state-card" data-state="cleared-empty-state" data-interaction="click-route-ack-clear">
+        <div class="state-head">
+          <span class="state-tag">状态 1B · cleared-empty-state</span>
+          <h3>定位确认后清除 &amp; 无未读空态</h3>
+        </div>
+        <div class="mac-screen">
+          <div class="menubar">
+            <strong>NoMoTo</strong>
+            <span class="tray-pill empty">◉</span>
+          </div>
+          <div class="menu-wrap">
+            <div class="menu" aria-label="菜单栏无未读空态">
+              <div class="row muted">
+                <span class="icon">✓</span>
+                <span class="name">当前无未读通知</span>
+              </div>
+              <hr>
+              <div class="row"><span class="name">● 主力机（在线）</span></div>
+              <div class="row"><span class="name">● 远端机（在线）</span></div>
+              <hr>
+              <div class="row"><span class="name">打开 NoMoTo</span></div>
+              <div class="row"><span class="name">管理与绑定控制台</span></div>
+              <div class="row"><span class="name">检查桌面端更新…</span></div>
+              <hr>
+              <div class="row"><span class="name">彻底退出 NoMoTo（Cmd+Q）</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="notes">
+          系统通知与菜单栏点击均等待页面 <code>__nomotoRouteNotification</code> 回执：定位成功才清；若控制台在线且明确回执「会话已归档/待办已处理」，提示并清理死项，绝不永久卡死在菜单栏。
+        </div>
+      </article>
+
+      <!-- 状态 1C：离线/锁定保留未读定态参照 -->
+      <article class="state-card" data-state="offline-retained-alert" data-interaction="retain-unread-on-failure">
+        <div class="state-head">
+          <span class="state-tag">状态 1C · offline-retained-alert</span>
+          <h3>断线或未解锁：保留未读并提示</h3>
+        </div>
+        <div class="mac-screen">
+          <div class="menubar">
+            <strong>NoMoTo</strong>
+            <span class="tray-pill">◉ &nbsp; 1</span>
+          </div>
+          <div class="window-banner red">
+            来源控制台「远端机」暂时无法连接，未读通知已保留；恢复连接后可再次从菜单栏点按直达。
+          </div>
+          <div class="menu-wrap">
+            <div class="menu" aria-label="离线保留未读态">
+              <div class="row unread">
+                <span class="icon">◷</span>
+                <span class="badge warn">1</span>
+                <span class="name">远端机 · 项目 C · 待我决定</span>
+                <span class="sub">离线保留</span>
+              </div>
+              <hr>
+              <div class="row"><span class="name">○ 远端机（断线重连中）</span></div>
+              <div class="row"><span class="name">管理与绑定控制台</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="notes">
+          控制台离线、加载超时或客户端未解锁时保留未读不误删；解除绑定某台控制台时立即清空该台所属未读记录。
+        </div>
+      </article>
+
+      <!-- 状态 1D：临时横幅提示常驻定态参照 -->
+      <article class="state-card" data-state="banner-style-hint" data-interaction="open-system-notification-settings">
+        <div class="state-head">
+          <span class="state-tag">状态 1D · banner-style-hint</span>
+          <h3>系统设为「临时横幅」时的权限行提示</h3>
+        </div>
+        <div class="mac-screen">
+          <div class="menubar">
+            <strong>NoMoTo</strong>
+            <span class="tray-pill">◉ &nbsp; 2</span>
+          </div>
+          <div class="window-banner amber">
+            通知会自动消失，可在系统设置把 NoMoTo 改为常驻提醒；即便弹窗消失，未点开的消息也会保留在顶部菜单栏。
+          </div>
+          <div class="menu-wrap">
+            <div class="menu" aria-label="临时横幅提示态">
+              <div class="row unread">
+                <span class="icon">▤</span>
+                <span class="badge">2</span>
+                <span class="name">主力机 · 项目 A · 调度会话</span>
+              </div>
+              <hr>
+              <div class="row"><span class="name">通知：已授权（建议改为常驻）</span></div>
+              <div class="row active"><span class="name">打开系统通知设置</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="notes">
+          切换至新版 macOS 通知通道（Electron 42+）并默认声明常驻样式；系统若设为临时横幅，既给设置入口提示，又由菜单栏未读列表兜底。
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- ==================== SURFACE 2 ==================== -->
+  <section class="surface" data-surface="project-scan-local-import">
+    <h2>Surface 2：「管理项目 › 扫描本地项目」多选一键导入 NoMoTo（网页 / Mac / 手机 App 同源）</h2>
+    <p class="subtle">覆盖视口：网页与 Mac 客户端弹窗（<code>1440x900</code>）、手机 App 底部管理抽屉（<code>402x874</code>）。勾选下方复选框可直接测试「全选 / 清空 / 一键导入 NoMoTo（已选 N 个） / 规则待补接线独立重试」。</p>
+
+    <div class="demo-bar" aria-label="Surface 2 交互控制栏">
+      <span class="demo-bar-label">导入演示开关：</span>
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+        <input type="checkbox" id="s2-simulate-wiring-fail">
+        <span>模拟个别项目导入后规则待补接线（演示独立「补齐规则接线」，零远端 Git 推送）</span>
+      </label>
+      <button type="button" class="btn" id="s2-reset">重置扫描与导入演示</button>
+    </div>
+
+    <div class="grid">
+      <!-- 状态 2A：管理项目主视图（实时更新已纳管项目与「扫描本地项目」按钮） -->
+      <article class="state-card is-live" data-state="manage-entry-with-scan" data-interaction="click-scan-local-projects">
+        <div class="state-head">
+          <span class="state-tag">状态 2A · manage-entry-with-scan（实时联动）</span>
+          <h3>管理项目主视图：点击「扫描本地项目」</h3>
+        </div>
+        <div class="modal-body">
+          <div class="dialog-box">
+            <div id="s2-import-banner" class="window-banner mint" style="margin:0 0 10px;" hidden></div>
+            <div class="dialog-top">
+              <strong id="s2-registered-title">已纳管项目（2 个示例）</strong>
+              <div class="btn-row">
+                <button type="button" class="btn primary" id="s2-trigger-scan">扫描本地项目</button>
+                <button type="button" class="btn" disabled>新建项目</button>
+              </div>
+            </div>
+            <div class="cand-list" id="s2-registered-list"></div>
+          </div>
+        </div>
+        <div class="notes">
+          三端「管理项目」顶栏统一提供「扫描本地项目」主按钮；当新建或导入的项目处于「已入库、后台规则待补齐」状态时，提供独立的「补齐规则接线」按钮（只补后台规则，不重复推送远端仓库）。
+        </div>
+      </article>
+
+      <!-- 状态 2B：可勾选多选 + 全选/清空 + 一键导入 NoMoTo -->
+      <article class="state-card is-live" data-state="scan-unregistered-candidates" data-interaction="multi-select-one-click-import">
+        <div class="state-head">
+          <span class="state-tag">状态 2B · scan-unregistered-candidates（实时勾选）</span>
+          <h3>多选未纳入的本地 Git 工作区 &amp; 一键导入 NoMoTo</h3>
+        </div>
+        <div class="modal-body">
+          <div class="dialog-box">
+            <div class="dialog-top">
+              <strong id="s2-scan-heading">扫描本地项目（发现 3 个未纳入仓库）</strong>
+              <span class="sub" id="s2-scan-budget">扫描耗时 42ms · 访问 68/400 目录</span>
+            </div>
+            <div class="toolbar-strip">
+              <span>仅列出尚未纳入的本地 Git 仓库（单批最多 200 个）</span>
+              <div class="btn-row">
+                <button type="button" class="btn ghost" id="s2-select-all">全选</button>
+                <button type="button" class="btn ghost" id="s2-clear-all">清空</button>
+              </div>
+            </div>
+            <div class="cand-list" id="s2-candidate-list"></div>
+            <div class="dialog-foot">
+              <button type="button" class="btn" id="s2-rescan">重新扫描</button>
+              <button type="button" class="btn primary" id="s2-import-btn">一键导入 NoMoTo（已选 2 个）</button>
+            </div>
+          </div>
+        </div>
+        <div class="notes">
+          有界扫描配置目录与常见代码工作区（排除 <code>~/Desktop</code> 等高危系统授权目录，单次硬预算 <code>&lt;= 400</code> 目录 / <code>&lt;= 800ms</code>，遇权限拒绝自动跳过，超限标记 <code>truncated</code>）。
+        </div>
+      </article>
+
+      <!-- 状态 2C：导入成功与部分待补接线定态参照 -->
+      <article class="state-card" data-state="import-success-and-wired" data-interaction="auto-wire-on-import">
+        <div class="state-head">
+          <span class="state-tag">状态 2C · import-success-and-wired</span>
+          <h3>导入完成（含个别项目规则待补接线的独立重试态）</h3>
+        </div>
+        <div class="modal-body">
+          <div class="dialog-box">
+            <div class="window-banner mint" style="margin:0 0 8px;">
+              已将 2 个本地项目导入 NoMoTo 并配齐后台规则。
+            </div>
+            <div class="window-banner amber" style="margin:0 0 10px;">
+              其中 1 个项目已保留在列表中，但后台规则尚未配齐（平台分档尚未保存），可点右侧「补齐规则接线」单独重试（不执行任何远端 Git 推送）。
+            </div>
+            <div class="cand-list">
+              <div class="cand-row">
+                <div>
+                  <strong>ftune</strong>
+                  <div class="cand-meta">已导入 · 任务与审阅规则已就绪</div>
+                </div>
+                <span class="pill good">已就绪</span>
+              </div>
+              <div class="cand-row">
+                <div>
+                  <strong>open-montage-tools</strong>
+                  <div class="cand-meta">已导入保留 · 后台规则待补接线</div>
+                </div>
+                <span class="pill warn">待补接线</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="notes">
+          统一返回 <code>{ added, skipped, wiringFailed }</code>：即使规则接线失败，项目也已安全写入登记表并立即可见，用户点「补齐规则接线」只跑规则生成，零远端 Git 副作用。
+        </div>
+      </article>
+
+      <!-- 状态 2D：无未纳入新仓库空态参照 -->
+      <article class="state-card" data-state="scan-empty-state" data-interaction="rescan-or-back">
+        <div class="state-head">
+          <span class="state-tag">状态 2D · scan-empty-state</span>
+          <h3>无可导入新仓库空态</h3>
+        </div>
+        <div class="modal-body">
+          <div class="dialog-box">
+            <div class="dialog-top">
+              <strong>扫描本地项目</strong>
+              <span class="sub">0 个未纳入仓库</span>
+            </div>
+            <div class="empty-state">
+              <strong>未发现尚未纳入的本地 Git 项目</strong>
+              <p class="subtle">已扫描本机配置目录与常用代码工作区，现有本地 Git 仓库均已在 NoMoTo 项目列表中。</p>
+            </div>
+          </div>
+        </div>
+        <div class="notes">
+          远程端（Mac 客户端、手机 App）继续严格只传不透明候选键列表并记录设备审计，严禁提交任意路径；状态锁内绝不重复做全盘目录遍历。
+        </div>
+      </article>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  // ===== Surface 1 实时交互逻辑（水位线消未读 / 断线保留 / 全部已读） =====
+  const initialUnread = () => [
+    { key: 'c1:s-a', consoleId: 'c1', remote: false, icon: '▤', warn: false, count: 2, seq: 2, label: '主力机 · 项目 A · 调度会话' },
+    { key: 'c1:s-b', consoleId: 'c1', remote: false, icon: '▤', warn: false, count: 1, seq: 1, label: '主力机 · 项目 B · 普通会话' },
+    { key: 'c2:card-c', consoleId: 'c2', remote: true, icon: '◷', warn: true, count: 1, seq: 1, label: '远端机 · 项目 C · 待我决定' },
+  ];
+  let s1Items = initialUnread();
+  let s1RemoteOffline = false;
+  let s1InflightIncoming = false;
+
+  const s1Pill = document.getElementById('s1-live-pill');
+  const s1Rows = document.getElementById('s1-live-rows');
+  const s1Banner = document.getElementById('s1-live-banner');
+  const s1RemoteStatus = document.getElementById('s1-remote-status');
+  const s1BtnOnline = document.getElementById('s1-mode-online');
+  const s1BtnOffline = document.getElementById('s1-mode-offline');
+  const s1BtnInflight = document.getElementById('s1-add-inflight');
+  const s1MenuMarkAll = document.getElementById('s1-menu-mark-all');
+
+  function showS1Banner(text, tone) {
+    if (!text) {
+      s1Banner.hidden = true;
+      s1Banner.textContent = '';
+      return;
+    }
+    s1Banner.className = `window-banner ${tone || 'mint'}`;
+    s1Banner.textContent = text;
+    s1Banner.hidden = false;
+  }
+
+  function renderS1() {
+    const total = s1Items.reduce((sum, item) => sum + item.count, 0);
+    s1Pill.textContent = total > 0 ? `◉   ${total}` : '◉';
+    s1Pill.classList.toggle('empty', total === 0);
+    s1MenuMarkAll.hidden = total === 0;
+    s1RemoteStatus.innerHTML = '';
+    const statusSpan = document.createElement('span');
+    statusSpan.className = 'name';
+    statusSpan.textContent = s1RemoteOffline ? '○ 远端机（断线重连中） · ● 主力机（在线）' : '● 主力机 / 远端机（在线）';
+    s1RemoteStatus.appendChild(statusSpan);
+
+    s1BtnOnline.classList.toggle('is-active', !s1RemoteOffline);
+    s1BtnOffline.classList.toggle('is-active', s1RemoteOffline);
+    s1BtnInflight.classList.toggle('is-active', s1InflightIncoming);
+
+    s1Rows.innerHTML = '';
+    if (!s1Items.length) {
+      const emptyRow = document.createElement('div');
+      emptyRow.className = 'row muted';
+      emptyRow.textContent = '✓  当前无未读通知';
+      s1Rows.appendChild(emptyRow);
+      return;
+    }
+    for (const item of s1Items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'row unread';
+      const icon = document.createElement('span');
+      icon.className = 'icon';
+      icon.textContent = item.icon;
+      const badge = document.createElement('span');
+      badge.className = `badge${item.warn ? ' warn' : ''}`;
+      badge.textContent = String(item.count);
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = item.label;
+      btn.append(icon, badge, name);
+      if (item.remote && s1RemoteOffline) {
+        const sub = document.createElement('span');
+        sub.className = 'sub';
+        sub.textContent = '离线保留';
+        btn.appendChild(sub);
+      }
+      btn.addEventListener('click', () => {
+        const clickedSeq = item.seq;
+        const clickedCount = item.count;
+        if (item.remote && s1RemoteOffline) {
+          showS1Banner(`来源控制台「远端机」暂时无法连接，「${item.label}」未读已原样保留。`, 'red');
+          renderS1();
+          return;
+        }
+        if (s1InflightIncoming) {
+          item.seq += 1;
+          item.count = Math.max(1, item.count - clickedCount + 1);
+          s1InflightIncoming = false;
+          showS1Banner(`已定位到「${item.label}」并按水位线清除旧未读 ${clickedCount} 条；点击期间新到的 1 条消息已保留！`, 'amber');
+          renderS1();
+          return;
+        }
+        if (item.seq <= clickedSeq) {
+          s1Items = s1Items.filter(entry => entry.key !== item.key);
+        }
+        showS1Banner(`页面定位回执成功：已直达「${item.label}」并清除 ${clickedCount} 条未读。`, 'mint');
+        renderS1();
+      });
+      s1Rows.appendChild(btn);
+    }
+  }
+
+  s1BtnOnline.addEventListener('click', () => { s1RemoteOffline = false; showS1Banner('已切换为在线模式：点击任意未读行将在定位确认后清除。', 'mint'); renderS1(); });
+  s1BtnOffline.addEventListener('click', () => { s1RemoteOffline = true; showS1Banner('已模拟「远端机」离线：请点击「远端机 · 项目 C」验证保留未读。', 'amber'); renderS1(); });
+  s1BtnInflight.addEventListener('click', () => {
+    s1InflightIncoming = !s1InflightIncoming;
+    showS1Banner(s1InflightIncoming ? '已开启「点击期间新到 +1 消息」模拟：现在点击任意未读行，将只清旧消息并保留新到的 1 条。' : '', 'amber');
+    renderS1();
+  });
+  const markAllRead = () => { s1Items = []; showS1Banner('已将全部菜单栏未读通知标为已读。', 'mint'); renderS1(); };
+  document.getElementById('s1-mark-all').addEventListener('click', markAllRead);
+  s1MenuMarkAll.addEventListener('click', markAllRead);
+  document.getElementById('s1-reset').addEventListener('click', () => {
+    s1Items = initialUnread();
+    s1RemoteOffline = false;
+    s1InflightIncoming = false;
+    showS1Banner('', 'mint');
+    renderS1();
+  });
+  renderS1();
+
+  // ===== Surface 2 实时交互逻辑（扫描本地项目 → 多选/全选 → 一键导入 NoMoTo / 独立补接线） =====
+  const initialRegistered = () => [
+    { name: 'multiagent-autoloop', meta: '初始登记 · 1 个活跃会话', wiringPending: false },
+    { name: 'health-service-core', meta: '初始登记 · 任务与审阅规则已就绪', wiringPending: false },
+  ];
+  const initialCandidates = () => [
+    { key: 'proj_1', name: 'ftune', hint: 'Projects/ftune · 本地 Git 仓库', selected: true },
+    { key: 'proj_2', name: 'local-token-mcp', hint: 'Documents/Codex/local-token-mcp · 本地 Git 仓库', selected: true },
+    { key: 'proj_3', name: 'open-montage-tools', hint: 'Developer/open-montage-tools · 本地 Git 仓库', selected: false },
+  ];
+  let s2Registered = initialRegistered();
+  let s2Candidates = initialCandidates();
+
+  const s2RegTitle = document.getElementById('s2-registered-title');
+  const s2RegList = document.getElementById('s2-registered-list');
+  const s2CandList = document.getElementById('s2-candidate-list');
+  const s2ScanHeading = document.getElementById('s2-scan-heading');
+  const s2ImportBtn = document.getElementById('s2-import-btn');
+  const s2Banner = document.getElementById('s2-import-banner');
+  const s2SimWiringFail = document.getElementById('s2-simulate-wiring-fail');
+
+  function showS2Banner(text, tone) {
+    if (!text) {
+      s2Banner.hidden = true;
+      s2Banner.textContent = '';
+      return;
+    }
+    s2Banner.className = `window-banner ${tone || 'mint'}`;
+    s2Banner.textContent = text;
+    s2Banner.hidden = false;
+  }
+
+  function renderS2() {
+    s2RegTitle.textContent = `已纳管项目（${s2Registered.length} 个）`;
+    s2RegList.innerHTML = '';
+    for (const proj of s2Registered) {
+      const row = document.createElement('div');
+      row.className = 'cand-row';
+      const info = document.createElement('div');
+      const strong = document.createElement('strong');
+      strong.textContent = proj.name;
+      const meta = document.createElement('div');
+      meta.className = 'cand-meta';
+      meta.textContent = proj.meta;
+      info.append(strong, meta);
+      const actions = document.createElement('div');
+      actions.className = 'btn-row';
+      if (proj.wiringPending) {
+        const wireBtn = document.createElement('button');
+        wireBtn.type = 'button';
+        wireBtn.className = 'btn amber';
+        wireBtn.textContent = '补齐规则接线';
+        wireBtn.addEventListener('click', () => {
+          proj.wiringPending = false;
+          proj.meta = '已补齐后台任务与审阅规则（零远端 Git 操作）';
+          showS2Banner(`「${proj.name}」后台任务派发与独立审阅规则已补齐！`, 'mint');
+          renderS2();
+        });
+        actions.appendChild(wireBtn);
+      } else {
+        const tag = document.createElement('span');
+        tag.className = 'pill good';
+        tag.textContent = '已纳管';
+        actions.appendChild(tag);
+      }
+      row.append(info, actions);
+      s2RegList.appendChild(row);
+    }
+
+    s2ScanHeading.textContent = s2Candidates.length
+      ? `扫描本地项目（发现 ${s2Candidates.length} 个未纳入仓库）`
+      : '扫描本地项目（0 个未纳入仓库）';
+
+    s2CandList.innerHTML = '';
+    if (!s2Candidates.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.innerHTML = '<strong>未发现尚未纳入的本地 Git 项目</strong><p class="subtle">本机已扫描到的有效仓库均已导入 NoMoTo。</p>';
+      s2CandList.appendChild(empty);
+    } else {
+      for (const item of s2Candidates) {
+        const row = document.createElement('label');
+        row.className = `cand-row${item.selected ? ' checked' : ''}`;
+        const left = document.createElement('div');
+        left.className = 'cand-left';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = item.selected;
+        cb.addEventListener('change', () => {
+          item.selected = cb.checked;
+          renderS2();
+        });
+        const textWrap = document.createElement('div');
+        const title = document.createElement('strong');
+        title.textContent = item.name;
+        const meta = document.createElement('div');
+        meta.className = 'cand-meta';
+        meta.textContent = item.hint;
+        textWrap.append(title, meta);
+        left.append(cb, textWrap);
+        const pill = document.createElement('span');
+        pill.className = `pill${item.selected ? ' good' : ''}`;
+        pill.textContent = item.selected ? '已选中' : '可勾选';
+        row.append(left, pill);
+        s2CandList.appendChild(row);
+      }
+    }
+
+    const selectedCount = s2Candidates.filter(item => item.selected).length;
+    s2ImportBtn.disabled = selectedCount === 0;
+    s2ImportBtn.textContent = selectedCount > 0 ? `一键导入 NoMoTo（已选 ${selectedCount} 个）` : '请勾选要导入的项目';
+  }
+
+  document.getElementById('s2-select-all').addEventListener('click', () => {
+    s2Candidates.forEach(item => { item.selected = true; });
+    renderS2();
+  });
+  document.getElementById('s2-clear-all').addEventListener('click', () => {
+    s2Candidates.forEach(item => { item.selected = false; });
+    renderS2();
+  });
+  const triggerRescan = () => {
+    showS2Banner(`已完成只读扫描：当前还有 ${s2Candidates.length} 个尚未纳入的本地 Git 仓库。`, 'mint');
+    renderS2();
+  };
+  document.getElementById('s2-trigger-scan').addEventListener('click', triggerRescan);
+  document.getElementById('s2-rescan').addEventListener('click', triggerRescan);
+  s2ImportBtn.addEventListener('click', () => {
+    const chosen = s2Candidates.filter(item => item.selected);
+    if (!chosen.length) return;
+    const simulateFail = s2SimWiringFail.checked;
+    chosen.forEach((item, idx) => {
+      const failThis = simulateFail && idx === chosen.length - 1;
+      s2Registered.unshift({
+        name: item.name,
+        wiringPending: failThis,
+        meta: failThis ? '已导入保留 · 后台规则待补接线（点右侧按钮单独重试）' : '刚刚导入 · 任务与审阅规则已就绪',
+      });
+    });
+    const chosenKeys = new Set(chosen.map(item => item.key));
+    s2Candidates = s2Candidates.filter(item => !chosenKeys.has(item.key));
+    if (simulateFail) {
+      const last = chosen[chosen.length - 1].name;
+      showS2Banner(`已导入 ${chosen.length} 个项目（${chosen.map(c => c.name).join('、')}）；其中「${last}」规则待补接线，可点「补齐规则接线」单独重试。`, 'amber');
+    } else {
+      showS2Banner(`已将 ${chosen.length} 个本地项目（${chosen.map(c => c.name).join('、')}）一键导入 NoMoTo，并自动配齐任务派发与独立审阅规则！`, 'mint');
+    }
+    renderS2();
+  });
+  document.getElementById('s2-reset').addEventListener('click', () => {
+    s2Registered = initialRegistered();
+    s2Candidates = initialCandidates();
+    s2SimWiringFail.checked = false;
+    showS2Banner('', 'mint');
+    renderS2();
+  });
+  renderS2();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "designId": "mac-notify-and-reliability-2026-12-16",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-16-mac-notify-and-reliability-design.html",
+      "sha256": "5282ef4bee96d4c8414f0c8524696459b4bc5121648a0ed5869dadd25fbb78a3"
+    },
+    {
+      "path": "docs/design/2026-12-16-mac-notify-and-reliability/verifier.mjs",
+      "sha256": "30bc6a01c736b3d825ac72c38b1c7983aecb9219abca3ed52379cde8ed624451"
+    },
+    {
+      "path": "docs/design/2026-12-16-mac-notify-and-reliability/fallback.mjs",
+      "sha256": "269813bb0b4600d8035cc7d72e21f3b8f87bac5e8b08a0650f466e1eb83b16b0"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-16-mac-notify-and-reliability/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-16-mac-notify-and-reliability/fallback.mjs",
+  "surfaces": [
+    {
+      "id": "mac-menubar-unread",
+      "route": "#menubar",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "unread-grouped-list",
+        "cleared-empty-state",
+        "offline-retained-alert",
+        "banner-style-hint"
+      ],
+      "interactions": [
+        "merge-by-session-and-persist",
+        "click-route-ack-clear",
+        "retain-unread-on-failure",
+        "open-system-notification-settings"
+      ],
+      "referencePaths": [
+        "docs/2026-12-16-mac-notify-and-reliability-design.html"
+      ]
+    },
+    {
+      "id": "project-scan-local-import",
+      "route": "#overview",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "manage-entry-with-scan",
+        "scan-unregistered-candidates",
+        "import-success-and-wired",
+        "scan-empty-state"
+      ],
+      "interactions": [
+        "click-scan-local-projects",
+        "multi-select-one-click-import",
+        "auto-wire-on-import",
+        "bounded-local-scan-budget"
+      ],
+      "referencePaths": [
+        "docs/2026-12-16-mac-notify-and-reliability-design.html"
+      ]
+    }
+  ]
+}

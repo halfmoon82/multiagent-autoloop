@@ -1,0 +1,189 @@
+{
+  "plan_id": "2026-12-16-mac-notify-and-reliability",
+  "title": "Mac 菜单栏未读通知（#1068）、管理项目扫描本地项目一键导入 NoMoTo（#1090）、协同回传自愈（#1088/#1073/#874）与 Playbook 同步",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-16",
+  "decisionRef": "d-iteration-scope-20261216（2026-12-16T05:06:42.719Z 主人 App 卡片选「合并桌面通知与四项待修缺口，并核对已交付旧单」）；conversation:c40957d6-45ff-4f7a-a8e2-06a5f90ef356 2026-12-16T14:44+08:00 主人补充「管理项目增加扫描本地项目多选导入」& 15:09+08:00 定按钮文案「一键导入 NoMoTo」；opt-chain:opt-110cda1134a8b37dc1a5d4e3 跨平台设计挑战补漏；2026-12-16T15:55:21+08:00 控制台放行落盘 & 15:55:36+08:00 主人确认放行并要求同步更新 Playbook",
+  "epic_issue": 1101,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1101",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "design": {
+    "manifestPath": "docs/design/2026-12-16-mac-notify-and-reliability/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-16-mac-notify-and-reliability/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "mac-notify-unread-menubar",
+      "title": "升级 Electron 42+ 新通知通道并实现顶部菜单栏未读列表与双入口水位线点击直达（#1068）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "issue": 1102,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1102",
+      "original_issue": 1068,
+      "contract": {
+        "input": "1) 已安装的桌面端使用 Electron 35（旧版 NSUserNotificationCenter），macOS usernoted 以 LegacyConnection 拒绝投递；npm 已核实 Electron 42.11.18 可用（迁移至 UNUserNotificationCenter）。2) 主人已确认可交互设计稿 docs/2026-12-16-mac-notify-and-reliability-design.html Surface 1（mac-menubar-unread）：系统通知弹窗消失后，未点开通知常驻顶部菜单栏、按会话/待办合并计数、重启保留、本地不存敏感消息正文；点击菜单栏或系统通知（#1068，PR #1081 已合入基础路由）均须等待页面实际定位确认后按水位线清除。3) desktop/package.json 当前 test 脚本漏跑 desktop-notifications.test.mjs。",
+        "output": "1) desktop/package.json 将 devDependencies.electron 升至 ^42.11.18，并在 scripts.test 中加入 test/desktop-notifications.test.mjs 与新增 test/desktop-unread-menubar.test.mjs；desktop/scripts/build-dmg.mjs 校验实际打包选中的 Electron 主版本 >= 42（低于 42 立即抛错拒绝打包），保持 Info.plist NSUserNotificationAlertStyle=alert 与「打开系统通知设置」引导。2) 新增 desktop/src/unread-store.mjs（0600 原子 tmp+rename 持久化 unread-notifications.json，上限 200 条）：仅存脱敏字段（mergeKey、consoleId、consoleName、kind、projectLabel、targetLabel、count、seq、firstAt、updatedAt、route），绝不写消息正文或令牌；同控制台同会话（或同待办）合并累加 count 与单调 seq（提供 clearUpTo(mergeKey, { upToSeq }) 水位线清除）；首次同步 seeded 只将当前仍 open 的待办纳入（同 mergeKey 不重复累加），绝不把历史空闲/归档会话算成未读；后续轮询若发现待办卡已不再处于 open 列表（已在窗口或手机端处理）则自动清除该待办未读；unbindAndCleanup 立即清空对应控制台全部未读。3) desktop/src/main.mjs updateTrayMenu 顶部显示总未读数，菜单前部渲染可点击未读项与「全部标为已读」（无未读显示置灰「当前无未读通知」）；系统通知点击与菜单栏未读行点击共用 dispatchNotificationRoute 等待页面 window.__nomotoRouteNotification 返回值：返回 found:true / located:true 时按点击时刻记录的 upToSeq 调用水位线清除（点击期间新到 seq > upToSeq 的消息保留剩余计数）；返回 offline:true、加载失败/超时、APP_LOCKED 或 CONSOLE_UNBOUND 时保留未读并调用 emitRouteNotice 提示；控制台在线且明确返回 found:false（目标已归档或已处理）时清除死项并透出提示。4) 确保设计 verifier 四个交互标记（unread + upToSeq、dispatchNotificationRoute + 全部标为已读、CONSOLE_OFFLINE/APP_LOCKED、打开系统通知设置 + NSUserNotificationAlertStyle）全部命中。",
+        "error_behavior": "绝不把聊天正文、卡片详情或设备令牌写入 unread-notifications.json；不触碰 desktop/ 以外任何文件（不改 public/app.mjs）；不自动替换 /Applications/NoMoTo.app、不打发布 tag、不重启线上服务；PR 描述写明构建新 DMG 后的真机验收步骤。",
+        "acceptance_example": "先 RED 后实现：1) desktop/test/dmg-build.test.mjs 断言 Electron 主版本 < 42（含显式传入旧二进制）被拒绝打包、>= 42 通过且 Info.plist 含 NSUserNotificationAlertStyle=alert；2) 新增 desktop/test/desktop-unread-menubar.test.mjs 覆盖同会话合并计数、重启保留、不含消息正文、upToSeq 水位线清除（点击期间新到 +1 消息不被误清）、离线/APP_LOCKED 保留未读并提示、在线 found:false 死项清理、轮询待办已结案自动消未读、解绑即清与「全部标为已读」；3) 设计 verifier（mac-menubar-unread 四个标记）通过；npm --prefix desktop test（确认跑完含通知与未读在内全部桌面单测）与 git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "mac-menubar-unread"
+          ]
+        },
+        "files": [
+          "desktop/package.json",
+          "desktop/scripts/build-dmg.mjs",
+          "desktop/src/main.mjs",
+          "desktop/src/notifications.mjs",
+          "desktop/src/unread-store.mjs",
+          "desktop/test/dmg-build.test.mjs",
+          "desktop/test/desktop-notifications.test.mjs",
+          "desktop/test/desktop-tabs-binding.test.mjs",
+          "desktop/test/desktop-unread-menubar.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "project-local-scan-and-wiring",
+      "title": "管理项目新增「扫描本地项目」多选「一键导入 NoMoTo」、统一新建/导入规则接线与独立补接线并更新 Playbook（#1090）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "issue": 1103,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1103",
+      "original_issue": 1090,
+      "contract": {
+        "input": "1) 主人确认可交互设计稿 Surface 2（project-scan-local-import）：三端「管理项目」增加「扫描本地项目」按钮，把尚未纳入但有本地 Git 仓库的工作区扫进候选，多选（含全选/清空）后点击「一键导入 NoMoTo」（严禁写「一键导入工作台」），并要求同步更新 docs/install/playbook.md。2) #1090：src/mobile-write.mjs 的 projectCreateRoute 与 projects-import-candidates 未调用 ensureProjectDagRoutes；且跨平台设计挑战证实 src/server.mjs import-candidates 吞掉了接线错误，而新建项目抛 kind:'local' 的 wiring-failed 会让网页（public/app.mjs）与手机（mobile/app/www/pages/sessions.mjs）丢掉已创建项目，若改映射为 kind:'remote' 又会误触发 retryProjectRemote 执行远端 git push。3) 注意与在途/已合入的 #1098（手机顶部唯一管理项目入口）保持兼容，绝不在 sessions.mjs 重新引入重复「管理项目」入口。",
+        "output": "1) src/projects.mjs 扩展有界只读扫描：除配置 projectRoots 与 projectsRoot 外，扫描用户主目录下安全代码目录（Projects、Developer、Code、Workspace、Workspaces、repos、src 及 Documents 子目录，深度上限 3；硬排除 ~/Desktop、~/Library、~/Downloads、~/Pictures、~/Movies、~/Music、~/.Trash、Mobile Documents 及未显式配置外置卷）及既有 rules 与本地编码工具（~/.codex、~/.claude/projects）记录的有效本地 Git 根；实施硬预算（MAX_SCAN_DIRS = 400、MAX_SCAN_MS = 800、单飞复用、遇 EPERM/EACCES/ENOENT 跳过计数、超限立即截断返回 { candidates, truncated: true, scanStats }）；候选列表只返回尚未纳入工作台的仓库（剔除 alreadyRegistered、.worktrees、运行目录与临时目录）；进程内存缓存短效 candidateKey -> realPath 映射，registerApprovedProjects 在状态锁内只校验预解析真实路径，绝不在锁内重跑 400 目录遍历。2) src/server.mjs 与 src/mobile-write.mjs 收敛共用接线与独立补接线：POST /api/projects 与 POST /api/mobile/projects 创建成功并写入 approved-projects.json 后统一调用 ensureProjectDagRoutes，失败时返回 503 { error, kind: 'wiring', code: 'wiring-failed', retryable: true, project, remote }；支持 { name, retryWiring: true }（及已登记项目的补接线重试）仅执行 ensureProjectDagRoutes（远端 Git 调用严格为 0 次）；POST /api(/mobile)/projects/import-candidates 同样逐项调用 ensureProjectDagRoutes 并统一返回 { added, skipped, wiringFailed: [{ id, name, reason, retryable: true }], projects }（失败项仍保留在 added 与登记表中），远程端继续只收 candidateKeys 并记设备审计。3) public/views.mjs、public/app.mjs、mobile/app/www/pages/project-filter.mjs 将入口按钮统一为「扫描本地项目」，候选视图仅列未纳入仓库，支持多选、「全选」/「清空」（单批上限 200）、主按钮「一键导入 NoMoTo（已选 N 个）」及 truncated 提示；public/app.mjs、project-filter.mjs 与 mobile/app/www/pages/sessions.mjs（仅改 requestProjectCreate / submitProjectCreate 错误分支，保留 #1098 顶部单一管理入口）识别 kind === 'wiring' 与 wiringFailed，保留项目并提供「补齐规则接线」（发送 retryWiring: true）。4) 同步更新 docs/install/playbook.md（升级/新增项目表与 §1.6 项目登记表段落，写明顶栏「管理项目 → 扫描本地项目 → 多选 → 一键导入 NoMoTo」与独立「补齐规则接线」口径）；根 package.json test:browser 追加 node test/browser-approved-projects.spec.mjs。",
+        "error_behavior": "严禁出现「一键导入工作台」或「一键导入到工作台」文案；严禁放开远程设备提交任意路径；严禁在 retryWiring 时触发 gh repo create 或 git push；严禁扫描 ~/Desktop 或在状态锁内遍历目录树；不触碰 desktop/（device-view.mjs 已有 /projects/* 路由无需改动，如需补 retry-wiring 仅用既有 POST /api/projects body retryWiring:true 复用已放行路由，零 desktop/ 文件写入！）。",
+        "acceptance_example": "先 RED 后实现：1) test/approved-projects.test.mjs 覆盖安全代码目录发现、~/Desktop 排除、EPERM 跳过、>400 目录截断返回 truncated:true、仅返回未纳入仓库、状态锁内零重扫；2) test/mobile-write-api.test.mjs 与 test/mobile-app-project-create.test.mjs 断言手机新建项目（#1090）与三端导入项目均自动生成 DAG/PR 审阅规则（assertDagConsumers & resolvePrRoute 通过），模拟接线失败返回 503 kind:'wiring' 且保留项目，点「补齐规则接线」（retryWiring:true）补齐规则且远端 gh/git 调用计数严格为 0，批量导入部分失败返回 wiringFailed；3) test/browser-approved-projects.spec.mjs 覆盖「扫描本地项目」→「全选」→「一键导入 NoMoTo（已选 N 个）」→ 补齐规则接线交互；4) 设计 verifier（project-scan-local-import 四个标记）通过，test/install-skill-links.test.mjs、npm test、npm run test:browser、git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "project-scan-local-import"
+          ]
+        },
+        "files": [
+          "package.json",
+          "src/projects.mjs",
+          "src/server.mjs",
+          "src/mobile-write.mjs",
+          "public/views.mjs",
+          "public/app.mjs",
+          "mobile/app/www/pages/project-filter.mjs",
+          "mobile/app/www/pages/sessions.mjs",
+          "docs/install/playbook.md",
+          "test/approved-projects.test.mjs",
+          "test/mobile-write-api.test.mjs",
+          "test/mobile-app-project-create.test.mjs",
+          "test/browser-approved-projects.spec.mjs"
+        ]
+      }
+    },
+    {
+      "id": "pr-review-wake-audit-retry",
+      "title": "审阅结论唤醒落可查日志、与完结解耦端到端幂等重试并留单次已回传标记（#1088）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "issue": 1104,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1104",
+      "original_issue": 1088,
+      "contract": {
+        "input": "#1088 现场与设计挑战结论：同日 8 个 PR 有 2 次合并后作者会话未收到「【PR 审阅结论】」唤醒，且运行目录无任何唤醒投递日志；src/pr-review-sweep.mjs 当前按 run-${run.id} 在发送后记 state.reported，若 PR 先在 GitHub 合并被标 item.done=true、或会话消息超时/中断、或 Hub 回落事件 routed 为空，都会丢唤醒或缺乏端到端幂等。",
+        "output": "1) 在 AGENT_AUTOLOOP_HOME 新增追加式去敏日志 pr-review-wakes.jsonl，记录每次唤醒尝试（at、repo、pr、runId、verdict、wakeKey、targetSession、channel、ok、fallbackSource、reason、markerOk、markerError）。2) 在 state.prs[key] 引入独立于 item.done 的 pendingWake（按 wakeKey = <canonicalRepo>#<pr>:<terminalVerdict> 稳定标识）：即使 PR 已合并置 item.done=true 停止返工/僵死自愈，只要 pendingWake 未置 deliveredAt 且重试次数 < 12，每轮巡检继续投递；当跟踪中且尚未回传终态结论的 PR 从 open 列表消失时，单查一次 PR 真实状态，确为 MERGED 则补建 merged pendingWake 唤醒作者会话，未合并 CLOSED 才静默收口。3) 会话唤醒与 Hub 回落事件携带稳定幂等键（事件 ID console:pr-review-wake:<repo>:<pr>:<verdict>），Hub 回落事件若响应含 routed 数组则须 routed.length > 0 才置 deliveredAt（否则记失败下轮重试）。4) deliveredAt 确认成功后，最多向该 PR 追加一次脱敏机器评论 <!-- autoloop-review-wake:v1 {\"pr\":<n>,\"verdict\":\"<kind>\",\"at\":\"<iso>\"} --> 供作者会话自查；评论失败仅记 markerError（下轮只补标记或封顶放弃），绝不重复向作者会话发送唤醒消息。",
+        "error_behavior": "日志与 PR 标记不得包含本地绝对路径、令牌或凭据；不改审阅分级与合并门禁；不改真实 rules.json 与 Hub 上游内核；不触碰其他节点文件。",
+        "acceptance_example": "先 RED 后实现：test/pr-review-sweep.test.mjs 新增回归——① 首次会话唤醒失败时 pr-review-wakes.jsonl 留失败记录，即使 item.done=true 下轮仍自动重试直至 deliveredAt，随后同结论不同 run 不重复唤醒；② Hub 回落事件返回 routed:[] 时不判成功并留痕重试；③ PR 在审阅 run 回传前已 MERGED 从 open 列表消失 → 识别 MERGED 并补发一次唤醒（未合并 CLOSED 不误发）；④ PR 机器评论失败只记 markerError，作者会话仅收到 1 次唤醒；npm test 与 git diff --check 全绿。",
+        "files": [
+          "src/pr-review-sweep.mjs",
+          "scripts/pr-review-sweep.mjs",
+          "test/pr-review-sweep.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "dag-waiting-card-revive",
+      "title": "等待主人决定的节点答卡后下周期携带回答原文恢复，已停靠旧轮次零进程收口（#1073）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "issue": 1105,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1105",
+      "original_issue": 1073,
+      "contract": {
+        "input": "#1073 现场与设计挑战结论：DAG 节点以 outcome=waiting、anchor=owner-decision 停靠并释放槽位后，主人回答了决策卡（如卡 446），但：1) Hub 触发的 card.answered 续接轮在 src/console-acp-worker.mjs 撞上 stale 报错（且不能误碰可能已被其他节点复用的 slot worktree 或空起 ACP 进程）；2) src/dag-controller.mjs parkWaiting 未存 anchor/卡身份，reviewWaiting 不检查已答卡片，且 runTodo -> reattempt -> prompt() 完全丢弃了 todo.evidence，导致复活后的新 worker 拿不到主人回答原文。",
+        "output": "1) src/dag-controller.mjs（及必要的 src/dag-run.mjs 字段校验）：parkWaiting 持久化记录 anchor、cardId（若回执提供）、hubRunId、rootRunId、nodeId、generation、attempt；reviewWaiting 对 anchor === 'owner-decision'（或关联了本次等待卡片）的 waiting 节点检查 cards.list()，严格校验卡片归属当前根 run 与本次等待轮次（优先匹配 cardId 或 card.runId === hubRunId，否则校验 laneCardsOf 且不早于本次 attempt 启动）且未在持久化 n.revivedCardIds（上限 50）中出现；一旦卡片已非 open 且含 answer 或 choice，立即将 card.id 记入 n.revivedCardIds，排入 n.todo = { kind: 'revive', reason: 'blocked-resolved', role: n.waiting.role || 'dev', cardId: card.id, answerText, evidence, at: now(), auto: true }。2) runTodo -> reattempt -> store.createAttempt 及节点状态 n.lastOwnerDecision 持久化保存本次卡片问题与回答文本（去敏限长 800 字），在 prompt() 生成派发提示词时显式注入「主人决策卡 #<id> 已答复（请严格按此决定继续推进，勿重复发卡）：<回答原文>」（重试间同样保留直至节点推进过本阶段）。3) src/console-acp-worker.mjs 在解析/校验任何 slot worktree 及调用 manager.start 拉起子进程之前，先检查目标 DAG 节点 run 状态：若该 run 已进入 waiting、终态或已被更高 generation/attempt 取代，立即以 0 子进程启动短路返回干净完成回执（写明已由 DAG 控制器按卡片答复接管复活），绝不抛 stale 错误烧重试，也绝不访问旧 slot 目录。",
+        "error_behavior": "同名节点跨不同根 run 的历史已答卡片不得误触发当前节点复活；无空闲槽位或并发达上限时 todo 原样保留待下一可用周期派发，不丢回答证据；不改 Hub 上游内核与其他节点文件。",
+        "acceptance_example": "先 RED 后实现：1) test/dag-controller.test.mjs 新增：waiting(owner-decision, dueAt=+24h) → 假 Hub 卡片获答（自由文本与选项两类）→ 下个控制器 tick 内进入 revive 并派发新 attempt，断言新 worker 收到的 prompt 原文包含主人的回答内容；同卡后续 tick 与模拟控制器重启后不重复复活；跨根 run 同名节点旧 decided 卡不误触发；无空槽时保留 todo 待槽位释放后携带同一回答派发；2) test/console-acp-worker.test.mjs 新增：针对已停靠 waiting 或已终态 DAG 节点轮次的 card.answered 续接请求，子进程启动计数严格为 0、不读取/校验已复用的旧 slot worktree，且返回干净收口结果；npm test 与 git diff --check 全绿。",
+        "files": [
+          "src/dag-controller.mjs",
+          "src/dag-run.mjs",
+          "src/console-acp-worker.mjs",
+          "test/dag-controller.test.mjs",
+          "test/console-acp-worker.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "service-restart-wrapper-force",
+      "title": "受控重启识别包装脚本单链、强制模式放行 Hub 子进程落中断审计并更新维护手册（#874）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "issue": 1106,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1106",
+      "original_issue": 874,
+      "related_issues": [
+        994
+      ],
+      "contract": {
+        "input": "1) 今日升级 Hub v1.13.2/v1.13.3 实证：src/service-restart.mjs identify('hub') 在 preflight 的 force 分支之前检查 unitPids(found).length !== 1 并直接拒绝，导致主人明确授权 force=true 时仍无法重启带子进程的 Hub。2) #874：LaunchAgent 使用包装脚本（如 autoloop-with-secrets.sh -> node）启动服务时，单元内天然存在 jobPid -> listenerPid 父子单链，且 verify() 校验失败时未打印期望与实际的 unit/cwd/pid 差异。3) 在途 #994：test/service-restart.test.mjs 脱离执行者用例未等待维护锁释放存在竞态；主人要求同步更新维护 Playbook/Runbook。",
+        "output": "1) src/service-restart.mjs 保持端口唯一监听进程与唯一用户监管单元（launchd/systemd）严格核验不放宽；在进程表中计算 found.jobPid 到监听 pid 的线性父子链 wrapperChain：非强制（force=false）重启 Hub 时，若 unitPids(found) 全部落在 wrapperChain 单链上则判定无额外子进程并放行，仅当存在链外分支进程时阻止；强制（force=true）重启 Hub 时放行链外额外子进程，并将链外进程信息合并写入操作记录的 interrupted 清单（含两源状态空闲但存在链外进程，以及独立执行者在 runRestart 停服前复查新发现的进程，去重后最多保留 20 条，超出附总条数说明）。2) verify() 校验不符时，错误原因明确列出期望（unit、cwd、旧 pid）与实际（unit、cwd、新 pid）对比。3) test/service-restart.test.mjs 修复脱离执行者用例未等待维护锁释放的竞态（收口 #994），并补齐包装单链与强制多进程回归。4) 同步更新 docs/install/skills/configuring-runtime/runtime-lifecycle.md（升级与重启章节补充包装脚本单链监管支持与主人授权中断时的 --force 强制重启及中断记录核查口径）。",
+        "error_behavior": "绝不放宽多监听进程、未知监管单元或跨目标请求校验；绝不把 launchctl print 中的环境变量写入日志或操作记录；不在测试或本节点中重启真实本机服务。",
+        "acceptance_example": "先 RED 后实现：test/service-restart.test.mjs 新增回归——① 包装脚本单链（jobPid -> listenerPid 共 2 进程）在 force=false 空闲模式下重启 Hub 判定通过且 verify 成功；② 单元内含链外第 3 个子进程时 force=false 阻止、force=true 放行且预检与停服前复查的链外进程均记入 interrupted；③ verify 单元或目录不符时错误文本包含期望与实际的 unit/cwd/pid；④ 脱离执行者用例等待维护锁释放连续重跑无竞态；test/install-skill-links.test.mjs、npm test 与 git diff --check 全绿。",
+        "files": [
+          "src/service-restart.mjs",
+          "docs/install/skills/configuring-runtime/runtime-lifecycle.md",
+          "test/service-restart.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：五项业务合并证据、双设计面校验器、Playbook 同步及 17 项已上线历史单据复核",
+      "depends_on": [
+        "mac-notify-unread-menubar",
+        "project-local-scan-and-wiring",
+        "pr-review-wake-audit-retry",
+        "dag-waiting-card-revive",
+        "service-restart-wrapper-force"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "issue": 1107,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1107",
+      "contract": {
+        "input": "全部 5 个业务节点的实际合并提交、独立审阅结论、可交互设计基线 docs/2026-12-16-mac-notify-and-reliability-design.html 与主备 verifier、docs/install/playbook.md 及 runtime-lifecycle.md 更新，以及 docs/2026-12-16-mac-notify-and-reliability-issues.md 中的 17 项历史开放单据清单。",
+        "output": "1) 逐节点核对真实合并到 main 的提交、独立审阅 P0–P2 清零证据、跨平台设计挑战 7 项补漏落地情况，以及 Playbook（docs/install/playbook.md 与 runtime-lifecycle.md）与实际代码行为一致性。2) 核对双设计面（mac-menubar-unread 与 project-scan-local-import）主/备 verifier、npm test、npm run test:browser、npm --prefix desktop test、git diff --check 全绿证据（注：原普通会话旧标题所涉本机 Hub 升级已在 PRD 非目标明确排除，不判漏项）。3) 逐单核对 issues.md 所列 17 个已合入历史 open issues 在当前 main 的代码与回归测试存在性，输出可直接供关闭历史单据的核验表与 Mac 新 DMG 真机待验收步骤。",
+        "error_behavior": "发现任何满足拦截三条件的 P0–P2 问题或 Playbook 漏更新时，按 #857 原 DAG 整合审阅返工契约报 waiting(anchor=upstream) 触发修复复审；绝不把节点 done 等同于 PR 已合并；全程保持工作区只读。",
+        "acceptance_example": "汇报列出 5 个业务节点的合并 PR 号与 commit SHA、主备设计校验器与三套自动化测试的实际通过数量、Playbook 核对结论、17 个历史单据逐单核验结果及 Mac 真机待验收清单；工作区零修改。",
+        "files": []
+      }
+    }
+  ]
+}
