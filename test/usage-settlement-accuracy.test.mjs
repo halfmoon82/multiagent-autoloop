@@ -942,6 +942,8 @@ test('真机大轮次 P2 回归：1500 轮带运行目录快照与日志时稳�
   t.after(async () => { await close(server); await close(hub.server); });
 
   // 1. Cold start settles all 1,500 runs ($0.2525 * 1500 = $378.75, 110,000 * 1500 = 165,000,000 tokens).
+  // Await hydration explicitly so the HTTP assertion does not race the production fallback budget.
+  await settleTodayHubRuns({ config: cfg, now });
   const initialState = await fetch(`${url}/api/state`).then(r => r.json());
   assert.equal(initialState.spending.today.rounds, 1500);
   assert.deepEqual(initialState.spending.today.billing, { priced: 1500 });
