@@ -7,7 +7,8 @@
 //   4) 探测只读响应头与前 4 KB 正文即断开，DoH 结果缓存 10 分钟；日志仅在状态变化时写入且 1 MB 轮转。
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, readFileSync, writeFileSync, renameSync, statSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, renameSync, statSync, mkdirSync, realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import https from 'node:https';
 import dns from 'node:dns';
@@ -253,7 +254,7 @@ export function buildLaunchdPlist({ label, scriptPath, configPath, logFile, inte
 `;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const args = process.argv.slice(2);
   const idx = args.indexOf('--config');
   const configPath = idx >= 0 ? args[idx + 1] : null;

@@ -4,6 +4,9 @@ import { mkdtempSync, readFileSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { classifyHttp, makeEdgeLookup, decide, runOnce, probeEdge } from '../scripts/cloudflared-watchdog.mjs';
 
 const T0 = Date.parse('2026-12-16T07:00:00Z');
@@ -105,4 +108,18 @@ test('decide: 单隧道连续网络超时（跨境站点段劣化）不重启隧
     st = r.state;
   }
   assert.equal(st.tunnels.a.phase, 'unreachable');
+});
+
+test('CLI 入口：脚本路径含中文和空格时仍会执行（--once 写出 state.json）', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'wd-调度 空格-'));
+  try {
+    const src = fileURLToPath(new URL('../scripts/', import.meta.url));
+    const dir = path.join(root, '看门狗');
+    mkdirSync(dir, { recursive: true });
+    execFileSync('cp', ['-R', src + '.', dir]);
+    const cfg = path.join(root, 'c.json');
+    writeFileSync(cfg, JSON.stringify({ tunnels: [] }));
+    execFileSync(process.execPath, [path.join(dir, 'cloudflared-watchdog.mjs'), '--once', '--config', cfg], { stdio: 'pipe', timeout: 20000 });
+    assert.ok(existsSync(path.join(root, 'state.json')), 'state.json 应被写出');
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
