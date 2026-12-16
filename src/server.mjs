@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
 import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, ensureProjectDagRoutes, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
 import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, archiveTranscriptCount, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
@@ -32,8 +32,9 @@ import {
   findProject,
   invalidateProjectsCache,
   readExcludedProjectPaths,
+  readRegisteredProjects,
   registerApprovedProjects,
-  scanProjectCandidates,
+  scanProjectCandidatesSingleFlight,
   unregisterApprovedProject,
 } from './projects.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
@@ -69,7 +70,14 @@ import { createPushDispatcher } from './push-dispatch.mjs';
 import { createNotificationLog } from './notification-log.mjs';
 import { checkDualSourceUpdate, checkMobileAppUpdate, readConsoleVersion } from './update-check.mjs';
 import { checkHubUpdate } from './hub-update-check.mjs';
-import { handleMobileWrite, redeemPreviewTicket, sendPreviewHtml } from './mobile-write.mjs';
+import {
+  handleMobileWrite,
+  redeemPreviewTicket,
+  retryRegisteredProjectWiring,
+  sendPreviewHtml,
+  wireCreatedProjectRoutes,
+  wireImportedProjectsBatch,
+} from './mobile-write.mjs';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { createWhisperTranscriber, audioExtension, parseMultipartAudio, WhisperError, MAX_AUDIO_BYTES } from './whisper-transcribe.mjs';
 import { createSessionPluginService, SessionPluginError } from './session-plugins.mjs';
@@ -1565,9 +1573,11 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/projects/candidates') {
     const rules = cachedRuleOptions(config).options.rules || [];
-    const projects = await ensureKnownProjects(config, rules);
-    const candidates = scanProjectCandidates({
+    const projects = readRegisteredProjects(config, rules);
+    const scan = url.searchParams.get('scan') === '0' ? null : await scanProjectCandidatesSingleFlight({
       roots: config.projectRoots || [],
+      projectsRoot: config.projectsRoot,
+      userHome: config.userHome,
       home: config.root || null,
       exclude: config.root ? [config.root] : [],
       rules,
@@ -1579,7 +1589,13 @@ async function handleApi(config, req, res, url) {
       source: item.source || 'migrated',
       ...(activityMap.get(item.path) || { activeDagRuns: 0, activeSessions: 0, activeSchedulingSessions: 0 }),
     }));
-    return jsonResponse(res, 200, { candidates, registered, scannedAt: new Date().toISOString() });
+    return jsonResponse(res, 200, {
+      candidates: scan?.candidates || [],
+      truncated: scan?.truncated || false,
+      scanStats: scan?.scanStats || null,
+      registered,
+      scannedAt: new Date().toISOString(),
+    });
   }
   if (req.method === 'GET' && url.pathname === '/api/card-router') {
     if (!config.cardRouting) throw new RequestError(503, '卡片路由不可用（未配置数据目录）');
@@ -2053,7 +2069,10 @@ async function handleApi(config, req, res, url) {
   const continueMatch = req.method === 'POST' ? url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/continue$/) : null;
   if (continueMatch) return jsonResponse(res, 201, await continueArchivedSession(config, decodeURIComponent(continueMatch[1]), body.platform));
   if (req.method === 'POST' && url.pathname === '/api/projects') {
-    // 根目录只信服务端配置，不接受请求指定；创建成功后写入显式项目登记表（含远端失败但本地已保留的项目）。
+    if (body?.retryWiring === true) {
+      return jsonResponse(res, 200, await retryRegisteredProjectWiring(config, body));
+    }
+    // 根目录只信服务端配置，不接受请求指定；创建成功后写入显式项目登记表（含远端失败或规则接线失败但本地已保留的项目）。
     const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd: body.agentsMd === true, directDeploy: body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
     try {
       const created = body.retryRemote === true ? await retryProjectRemote(options) : await createProject(options);
@@ -2063,8 +2082,7 @@ async function handleApi(config, req, res, url) {
         await registerApprovedProjects(config, [created.path], { source: 'created', rules });
       }
       invalidateProjectDiscovery(config);
-      try { await ensureProjectDagRoutes(config, created.path, { check: config.platformCheck || defaultCheck }); }
-      catch (error) { throw new ProjectCreateError('local', 'wiring-failed', `项目已创建并保留，但 DAG 接线失败：${error.message}。修复原因后在平台与模型中重新保存以补接线，不要重新创建项目或远端。`, { status: 503, retryable: true, project: { name: created.name, path: created.path } }); }
+      await wireCreatedProjectRoutes(config, created);
       return jsonResponse(res, body.retryRemote === true ? 200 : 201, { project: { name: created.name, path: created.path }, remote: created.remote });
     } catch (error) {
       if (error instanceof ProjectCreateError && error.project?.path) {
@@ -2087,11 +2105,14 @@ async function handleApi(config, req, res, url) {
     let rules = [];
     try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
     const result = await registerApprovedProjects(projectRegistryConfig(config), rawKeys, { source: 'imported', onlyCandidateKeys: true, rules });
-    for (const added of result.added) {
-      await ensureProjectDagRoutes(config, added.path, { check: config.platformCheck || defaultCheck }).catch(() => {});
-    }
+    const wiringFailed = await wireImportedProjectsBatch(config, result.added);
     invalidateProjectDiscovery(config);
-    return jsonResponse(res, 200, result);
+    return jsonResponse(res, 200, {
+      added: result.added.map(p => ({ id: p.path, name: p.name, path: p.path, source: p.source })),
+      skipped: result.skipped,
+      wiringFailed,
+      projects: result.projects,
+    });
   }
   if (req.method === 'POST' && url.pathname === '/api/projects/remove') {
     const allowed = new Set(['project', 'confirmActive']);
@@ -2470,7 +2491,7 @@ export function createConsoleServer(config, schedulingSessions) {
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
       const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError || error instanceof ApprovedProjectsError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
-      return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof ApprovedProjectsError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) } : {}) });
+      return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof ApprovedProjectsError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}), ...(error.remote !== undefined ? { remote: error.remote } : {}) } : {}) });
     } finally {
       if (isWrite) pollProjectionCache.invalidate();
     }

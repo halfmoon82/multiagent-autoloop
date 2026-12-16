@@ -16,13 +16,15 @@ import {
   discoverGitProjects,
   ensureApprovedProjectsRegistry,
   findProject,
+  findRegisteredProject,
   invalidateProjectsCache,
+  readRegisteredProjects,
   registerApprovedProjects,
-  scanProjectCandidates,
+  scanProjectCandidatesSingleFlight,
   unregisterApprovedProject,
 } from './projects.mjs';
 import { readRuleOptions, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, sessionPlatformsAsync, PlatformModelsError } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, ensureProjectDagRoutes, sessionPlatformsAsync, PlatformModelsError } from './platform-models.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { reconcile, syncPrompt, createSyncState } from '../mobile/src/features/device-sync/index.mjs';
 import { classifySessionRequest } from './session-classify.mjs';
@@ -31,6 +33,7 @@ import { SessionPluginError } from './session-plugins.mjs';
 import { DagServiceError, createDagBounded } from './dag-service.mjs';
 import { delegateOpenCard, resolveProjectFromRunCwd, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
+import { redactDiagText } from './dag-run.mjs';
 import { checkForUpdate } from './update-check.mjs';
 import { saveMaxSessions, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
 
@@ -212,22 +215,29 @@ async function readJson(req, maxBytes = 65536) {
 function writeError(res, error) {
   if (res.writableEnded) return;
   const status = error instanceof WriteError ? error.status
-    : error instanceof HubError && error.status >= 400 && error.status < 500 ? error.status
-      : error?.status >= 400 && error?.status < 500 ? error.status
-        : 502;
+    : (error instanceof ProjectCreateError || error instanceof ApprovedProjectsError) && error.status >= 400 && error.status < 600 ? error.status
+      : error instanceof HubError && error.status >= 400 && error.status < 500 ? error.status
+        : error?.status >= 400 && error?.status < 500 ? error.status
+          : 502;
   // 本地会话态错误（已关闭/异常等）的 message 本就是给用户看的中文文案，与网页端同口径透传；
   // 其余非 WriteError 一律回落固定文案，不回显 Hub 错误体或内部细节。
   // PlatformModelsError 与网页端同口径：校验文案（如「三档要么都填，要么都不填」）直接给人看，不吞成「请求无效」。
   const passthrough = error?.message && (
-    ((error instanceof SchedulingSessionError || error instanceof PlatformModelsError || error instanceof DagServiceError) && status >= 400 && status < 500)
+    ((error instanceof SchedulingSessionError || error instanceof PlatformModelsError || error instanceof DagServiceError || error instanceof ApprovedProjectsError) && status >= 400 && status < 500)
     // 退回事务的冷却/循环/结案失败文案本身就是给用户看的，且 502 分支要说明「重试不重复派发」。
     || (error instanceof CardDelegateError && status >= 400 && status < 600)
-    // 新建项目的文案（名称不合法/同名已存在/gh 未登录等）就是给人看的，与网页端同口径透传。
+    // 新建项目与规则补接线（503 kind:'wiring'）的文案就是给人看的，与网页端同口径透传。
     || (error instanceof ProjectCreateError && status >= 400 && status < 600)
   ) ? error.message : null;
-  // 新建项目失败与网页 /api/projects 同口径：kind/code/retryable/project 供 App 分类展示（远端失败保留本地可重试）。
+  // 新建项目失败与网页 /api/projects 同口径：kind/code/retryable/project/remote 供 App 分类展示（远端失败或接线失败均保留本地可重试）。
   const projectFields = error instanceof ProjectCreateError
-    ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}) }
+    ? {
+      kind: error.kind,
+      code: error.code,
+      retryable: error.retryable,
+      ...(error.project ? { project: error.project } : {}),
+      ...(error.remote !== undefined ? { remote: error.remote } : {}),
+    }
     : {};
   jsonResponse(res, status, { error: error instanceof WriteError ? error.message : passthrough || (SAFE_ERRORS[status] || '操作暂时不可用，请稍后重试'), ...projectFields });
 }
@@ -759,15 +769,102 @@ async function dagRunCreateRoute(res, ctx, body, req) {
   jsonResponse(res, outcome.status, outcome.body);
 }
 
-// 新建项目：与网页 /api/projects 同一 createProject/retryProjectRemote。
-// 根目录只信服务端配置，请求里只取 name、retryRemote、agentsMd、directDeploy，其余字段（如 root）一律忽略。
-// 远端失败时本地已保留，同样让项目发现缓存失效，App 刷新后项目立即可选。
+function cleanWiringReason(error) {
+  return redactDiagText(error?.message, 220) || '后台规则接线失败';
+}
+
+function buildWiringFailedError(project, error, remote = null) {
+  const reason = cleanWiringReason(error);
+  const err = new ProjectCreateError(
+    'wiring',
+    'wiring-failed',
+    `项目已保留，但后台规则接线失败：${reason}。可点「补齐规则接线」单独重试（不执行任何远端 Git 创建或推送）。`,
+    {
+      status: 503,
+      retryable: true,
+      project: { name: project.name, path: project.path },
+    },
+  );
+  err.remote = remote ?? null;
+  return err;
+}
+
+export async function wireCreatedProjectRoutes(config, created) {
+  try {
+    await ensureProjectDagRoutes(config, created.path, { check: config.platformCheck || defaultCheck });
+  } catch (error) {
+    throw buildWiringFailedError(created, error, created.remote ?? null);
+  }
+}
+
+export async function wireImportedProjectsBatch(config, addedItems = []) {
+  const wiringFailed = [];
+  for (const item of addedItems) {
+    try {
+      await ensureProjectDagRoutes(config, item.path, { check: config.platformCheck || defaultCheck });
+    } catch (error) {
+      wiringFailed.push({
+        id: item.path,
+        name: item.name,
+        reason: cleanWiringReason(error),
+        retryable: true,
+      });
+    }
+  }
+  return wiringFailed;
+}
+
+export async function retryRegisteredProjectWiring(config, { project, name } = {}) {
+  const wantedProject = typeof project === 'string' ? project.trim() : '';
+  const wantedName = typeof name === 'string' ? name.trim() : '';
+  if (!wantedProject && !wantedName) {
+    throw new ApprovedProjectsError('缺少要补齐规则接线的项目标识', { status: 400, code: 'INVALID_PROJECT_ID' });
+  }
+  const target = findRegisteredProject({ ...config, projectsRoot: config.projectsRoot || DEFAULT_PROJECTS_ROOT }, {
+    project: wantedProject,
+    name: wantedName,
+  });
+  if (!target) {
+    throw new ApprovedProjectsError('该项目不在已登记项目列表中，无法补齐规则接线', { status: 404, code: 'PROJECT_NOT_REGISTERED' });
+  }
+  try {
+    const result = await ensureProjectDagRoutes(config, target.path, { check: config.platformCheck || defaultCheck });
+    if (result.skipped === 'platform-settings-missing') throw new Error('请先保存平台与模型设置');
+  } catch (error) {
+    throw buildWiringFailedError(target, error, null);
+  }
+  return {
+    ok: true,
+    wired: true,
+    project: { id: target.path, name: target.name, path: target.path },
+    remote: null,
+  };
+}
+
+// 新建项目与独立补接线：与网页 /api/projects 共用同一 createProject / retryProjectRemote / ensureProjectDagRoutes。
+// 根目录只信服务端配置；retryWiring 仅对已登记项目执行 ensureProjectDagRoutes（远端 Git 调用严格 0 次）。
 function invalidateProjectDiscovery(config) {
   invalidateProjectsCache();
   if (!config.root) discoverGitProjects({ roots: [...(config.projectRoots || []), `\0refresh-${Date.now()}`], home: null, exclude: [] });
 }
 async function projectCreateRoute(res, ctx, body, req) {
   const { config } = ctx;
+  if (body?.retryWiring === true) {
+    const fields = {
+      projectName: String(body.name ?? '').slice(0, 100),
+      project: String(body.project ?? '').slice(0, 260),
+      retryWiring: true,
+      sourceDeviceId: ctx.device.id,
+    };
+    try {
+      const wired = await retryRegisteredProjectWiring(config, body);
+      audit(ctx, req, 'project.wiring.retry', fields);
+      return jsonResponse(res, 200, wired);
+    } catch (error) {
+      auditFailure(ctx, req, 'project.wiring.retry', fields);
+      throw error;
+    }
+  }
   const retry = body.retryRemote === true;
   const agentsMd = body.agentsMd === true;
   const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
@@ -794,11 +891,17 @@ async function projectCreateRoute(res, ctx, body, req) {
     await registerApprovedProjects(config, [created.path], { source: 'created', rules });
   }
   invalidateProjectDiscovery(config);
+  try {
+    await wireCreatedProjectRoutes(config, created);
+  } catch (error) {
+    auditFailure(ctx, req, action, { ...fields, code: 'wiring_failed' });
+    throw error;
+  }
   audit(ctx, req, action, fields);
   jsonResponse(res, retry ? 200 : 201, { project: { name: created.name, path: created.path }, remote: created.remote });
 }
 
-// 远程端项目登记表管理（#1064 / 卡 444）：只读扫描脱敏候选、严格只收 candidateKeys 加入、按已登记标识移出（绝不删主机任何文件）。
+// 远程端项目登记表管理（#1064 / #1103）：只读扫描脱敏候选、严格只收 candidateKeys 加入并自动接线、按已登记标识移出（绝不删主机任何文件）。
 function remoteProjectCandidateSummary(item) {
   return {
     candidateKey: String(item?.candidateKey || ''),
@@ -808,15 +911,17 @@ function remoteProjectCandidateSummary(item) {
   };
 }
 
-async function projectsRegistryRoute(req, res, route, ctx, body) {
+async function projectsRegistryRoute(req, res, route, ctx, body, url) {
   const { config, device } = ctx;
   let rules = [];
   try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
 
   if (route.key === 'projects-candidates') {
-    const projects = await ensureKnownProjects(config, rules);
-    const rawCandidates = scanProjectCandidates({
+    const projects = readRegisteredProjects(config, rules);
+    const scan = url.searchParams.get('scan') === '0' ? null : await scanProjectCandidatesSingleFlight({
       roots: config.projectRoots || [],
+      projectsRoot: config.projectsRoot,
+      userHome: config.userHome,
       home: config.root || null,
       exclude: config.root ? [config.root] : [],
       rules,
@@ -829,7 +934,9 @@ async function projectsRegistryRoute(req, res, route, ctx, body) {
       ...(activityMap.get(item.path) || { activeDagRuns: 0, activeSessions: 0, activeSchedulingSessions: 0 }),
     }));
     return jsonResponse(res, 200, {
-      candidates: rawCandidates.map(remoteProjectCandidateSummary),
+      candidates: (scan?.candidates || []).map(remoteProjectCandidateSummary),
+      truncated: scan?.truncated || false,
+      scanStats: scan?.scanStats || null,
       registered,
       scannedAt: new Date().toISOString(),
     });
@@ -854,16 +961,19 @@ async function projectsRegistryRoute(req, res, route, ctx, body) {
         onlyCandidateKeys: true,
         rules,
       });
+      const wiringFailed = await wireImportedProjectsBatch(config, result.added);
       invalidateProjectDiscovery(config);
       audit(ctx, req, action, {
         sourceDeviceId: device.id,
         requestedCount: rawKeys.length,
         addedCount: result.added.length,
+        wiringFailedCount: wiringFailed.length,
         addedNames: result.added.map(p => p.name).join(','),
       });
       return jsonResponse(res, 200, {
         added: result.added.map(p => ({ id: p.path, name: p.name, path: p.path, source: p.source })),
         skipped: (result.skipped || []).map(p => ({ id: p.path, name: p.name })),
+        wiringFailed,
         projects: result.projects,
       });
     } catch (error) {
@@ -1168,7 +1278,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);
     if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
     if (route.key === 'projects-candidates' || route.key === 'projects-import-candidates' || route.key === 'projects-remove') {
-      return await projectsRegistryRoute(req, res, route, ctx, body);
+      return await projectsRegistryRoute(req, res, route, ctx, body, url);
     }
     if (route.key === 'session-limit') return await sessionLimitRoute(res, ctx, body, req);
     if (route.key === 'session-closeout-setting') return await sessionCloseoutSettingRoute(res, ctx, body, req);

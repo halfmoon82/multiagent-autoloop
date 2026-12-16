@@ -9,10 +9,12 @@ const loadViewModel = typeof window === 'undefined'
 
 export { loadViewModel };
 
+export const MOBILE_PROJECTS_CREATE_PATH = '/api/mobile/projects';
 export const MOBILE_PROJECTS_CANDIDATES_PATH = '/api/mobile/projects/candidates';
 export const MOBILE_PROJECTS_IMPORT_PATH = '/api/mobile/projects/import-candidates';
 export const MOBILE_PROJECTS_REMOVE_PATH = '/api/mobile/projects/remove';
 export const AUTH_EXPIRED_PROJECT_MESSAGE = '设备授权已失效，请重新绑定或解锁控制台后再试。';
+const MAX_MOBILE_IMPORT_BATCH = 200;
 
 const SOURCE_LABELS = Object.freeze({
   migrated: '初始登记',
@@ -67,8 +69,9 @@ async function callMobileProjectsApi(client, pathname, { method = 'GET', body, f
   return { ok: true, status: response.status, authExpired: false, message: '', data };
 }
 
-export function fetchMobileProjectCandidates(client, opts) {
-  return callMobileProjectsApi(client, MOBILE_PROJECTS_CANDIDATES_PATH, { method: 'GET', ...opts });
+export function fetchMobileProjectCandidates(client, { scan = true, ...opts } = {}) {
+  const pathname = scan ? MOBILE_PROJECTS_CANDIDATES_PATH : `${MOBILE_PROJECTS_CANDIDATES_PATH}?scan=0`;
+  return callMobileProjectsApi(client, pathname, { method: 'GET', ...opts });
 }
 
 export function importMobileProjectCandidates(client, candidateKeys, opts) {
@@ -83,6 +86,14 @@ export function removeMobileProject(client, project, { confirmActive = false, ..
   return callMobileProjectsApi(client, MOBILE_PROJECTS_REMOVE_PATH, {
     method: 'POST',
     body: confirmActive ? { project, confirmActive: true } : { project },
+    ...opts,
+  });
+}
+
+export function retryMobileProjectWiring(client, { project, name } = {}, opts) {
+  return callMobileProjectsApi(client, MOBILE_PROJECTS_CREATE_PATH, {
+    method: 'POST',
+    body: { project, name: name || '', retryWiring: true },
     ...opts,
   });
 }
@@ -136,7 +147,7 @@ export function mount(ctx) {
     ]),
     node('p', {
       className: 'mpm-subtle',
-      text: '仅从控制台主机扫描出的候选仓库中勾选加入，或将已有项目移出列表；不提供任意路径输入，移出绝不删主机文件与仓库。',
+      text: '点「扫描本地项目」从主机未纳入的 Git 工作区多选后「一键导入 NoMoTo」，或将已有项目移出列表；禁传任意路径，移出绝不删主机文件与仓库。',
     }),
     sheetBody,
   ]);
@@ -164,9 +175,12 @@ export function mount(ctx) {
     authExpired: false,
     error: '',
     notice: '',
+    truncated: false,
+    scanStats: null,
     registered: [],
     candidates: [],
     selectedKeys: new Set(),
+    wiringFailedMap: new Map(),
     confirmRemove: null,
   };
 
@@ -180,8 +194,13 @@ export function mount(ctx) {
     }
 
     if (pmState.mode === 'candidates') {
+      const unregistered = pmState.candidates.filter(c => !c.alreadyRegistered);
       children.push(node('div', { className: 'mpm-section-head' }, [
-        node('strong', { text: '添加已有项目（主机候选）' }),
+        node('strong', {
+          text: pmState.loading
+            ? '扫描本地项目'
+            : (unregistered.length ? `扫描本地项目（发现 ${unregistered.length} 个未纳入仓库）` : '扫描本地项目（0 个未纳入仓库）'),
+        }),
         node('button', {
           className: 'mpm-btn secondary',
           text: '返回列表',
@@ -189,19 +208,24 @@ export function mount(ctx) {
         }),
       ]));
 
+      if (pmState.truncated) {
+        children.push(node('div', {
+          className: 'mpm-banner err',
+          text: '已达快速扫描上限（单次最多访问 400 个目录 / 800ms），当前仅展示前段已发现的未纳入仓库。',
+          attrs: { role: 'status' },
+        }));
+      }
+
       if (pmState.loading) {
-        children.push(node('p', { className: 'mpm-empty', text: '正在只读扫描控制台主机候选仓库…' }));
+        children.push(node('p', { className: 'mpm-empty', text: '正在有界只读扫描控制台主机未纳入的本地 Git 仓库…' }));
         sheetBody.replaceChildren(...children);
         return;
       }
 
-      const unregistered = pmState.candidates.filter(c => !c.alreadyRegistered);
-      const already = pmState.candidates.filter(c => c.alreadyRegistered);
-
       if (!unregistered.length) {
         children.push(node('div', { className: 'mpm-empty-card', attrs: { 'data-state': 'add-existing-empty' } }, [
-          node('strong', { text: '未发现尚未加入的已有 Git 仓库' }),
-          node('p', { className: 'mpm-subtle', text: '主机配置根目录下的有效仓库均已在项目列表中。如需从零建仓，请在会话页点「＋」新建项目。' }),
+          node('strong', { text: '未发现尚未纳入的本地 Git 项目' }),
+          node('p', { className: 'mpm-subtle', text: '已扫描主机配置目录与常用代码工作区，有效本地 Git 仓库均已在 NoMoTo 项目列表中。如需从零建仓，请在会话页点「＋」新建项目。' }),
           node('div', { className: 'mpm-actions' }, [
             node('button', {
               className: 'mpm-btn secondary',
@@ -219,38 +243,58 @@ export function mount(ctx) {
         return;
       }
 
+      const selectedCount = [...pmState.selectedKeys].filter(k => unregistered.some(c => c.candidateKey === k)).length;
+      children.push(node('div', { className: 'mpm-section-head' }, [
+        node('span', { className: 'mpm-subtle', text: '仅列未纳入仓库（单批最多 200 个）' }),
+        node('div', { className: 'mpm-actions' }, [
+          node('button', {
+            className: 'mpm-btn secondary',
+            text: '全选',
+            attrs: { type: 'button', 'data-action': 'mpm-select-all', ...(pmState.busy || pmState.authExpired ? { disabled: '' } : {}) },
+          }),
+          node('button', {
+            className: 'mpm-btn secondary',
+            text: '清空',
+            attrs: {
+              type: 'button',
+              'data-action': 'mpm-clear-all',
+              ...(pmState.busy || pmState.authExpired || selectedCount === 0 ? { disabled: '' } : {}),
+            },
+          }),
+        ]),
+      ]));
+
       const listEl = node('div', { className: 'mpm-list', attrs: { 'data-state': 'add-existing-candidates' } });
-      for (const item of [...unregistered, ...already]) {
-        const checked = !item.alreadyRegistered && pmState.selectedKeys.has(item.candidateKey);
+      for (const item of unregistered) {
+        const checked = pmState.selectedKeys.has(item.candidateKey);
         const checkbox = node('input', {
           attrs: {
             type: 'checkbox',
             'data-candidate-key': item.candidateKey,
-            ...(item.alreadyRegistered || pmState.busy || pmState.authExpired ? { disabled: '' } : {}),
+            ...(pmState.busy || pmState.authExpired ? { disabled: '' } : {}),
           },
         });
-        checkbox.checked = Boolean(item.alreadyRegistered || checked);
-        const row = node('label', { className: `mpm-row${item.alreadyRegistered ? ' muted' : ''}` }, [
+        checkbox.checked = Boolean(checked);
+        const row = node('label', { className: 'mpm-row' }, [
           node('div', { className: 'mpm-row-left' }, [
             checkbox,
             node('div', { className: 'mpm-row-info' }, [
               node('strong', { text: item.name || '未命名仓库' }),
               node('div', {
                 className: 'mpm-row-meta',
-                text: item.alreadyRegistered ? '已在项目列表中' : (item.locationHint || '主机已有 Git 仓库 · 勾选后加入列表'),
+                text: item.locationHint || '主机已有 Git 仓库 · 勾选后导入',
               }),
             ]),
           ]),
           node('span', {
-            className: `mpm-pill${item.alreadyRegistered ? '' : (checked ? ' good' : '')}`,
-            text: item.alreadyRegistered ? '已在列表中' : (checked ? '可加入' : '待勾选'),
+            className: `mpm-pill${checked ? ' good' : ''}`,
+            text: checked ? '已选中' : '待勾选',
           }),
         ]);
         listEl.appendChild(row);
       }
       children.push(listEl);
 
-      const selectedCount = [...pmState.selectedKeys].filter(k => unregistered.some(c => c.candidateKey === k)).length;
       const submitDisabled = pmState.busy || pmState.authExpired || selectedCount === 0;
       children.push(node('div', { className: 'mpm-actions' }, [
         node('button', {
@@ -260,7 +304,7 @@ export function mount(ctx) {
         }),
         node('button', {
           className: 'mpm-btn primary',
-          text: selectedCount > 0 ? `加入选中项目（${selectedCount}）` : '勾选后加入列表',
+          text: selectedCount > 0 ? `一键导入 NoMoTo（已选 ${selectedCount} 个）` : '请勾选要导入的项目',
           attrs: { type: 'button', 'data-action': 'mpm-import-selected', ...(submitDisabled ? { disabled: '' } : {}) },
         }),
       ]));
@@ -272,8 +316,8 @@ export function mount(ctx) {
       node('strong', { text: `已登记项目（${pmState.registered.length} 个）` }),
       node('button', {
         className: 'mpm-btn primary',
-        text: '＋ 添加已有',
-        attrs: { type: 'button', 'data-action': 'mpm-open-candidates', ...(pmState.busy ? { disabled: '' } : {}) },
+        text: '扫描本地项目',
+        attrs: { type: 'button', 'data-action': 'mpm-open-candidates', ...(pmState.busy || pmState.loading ? { disabled: '' } : {}) },
       }),
     ]));
 
@@ -291,7 +335,7 @@ export function mount(ctx) {
       }
       guardChildren.push(node('p', {
         className: 'mpm-guard-safe',
-        text: '此操作只取消列表登记：不会删除主机本地文件、Git 仓库或 GitHub 远端；随时可在「＋ 添加已有」中重新加回。',
+        text: '此操作只取消列表登记：不会删除主机本地文件、Git 仓库或 GitHub 远端；随时可在「扫描本地项目」中重新导入。',
       }));
       guardChildren.push(node('div', { className: 'mpm-actions' }, [
         node('button', {
@@ -315,29 +359,49 @@ export function mount(ctx) {
     if (pmState.loading && !pmState.registered.length) {
       children.push(node('p', { className: 'mpm-empty', text: '正在读取已登记项目…' }));
     } else if (!pmState.registered.length) {
-      children.push(node('p', { className: 'mpm-empty', text: '当前暂无已登记项目，可点「＋ 添加已有」从主机候选仓库勾选加入。' }));
+      children.push(node('p', { className: 'mpm-empty', text: '当前暂无已登记项目，可点「扫描本地项目」从主机未纳入仓库多选一键导入 NoMoTo。' }));
     } else {
       const listEl = node('div', { className: 'mpm-list' });
       for (const item of pmState.registered) {
         const projectId = item.id || item.path;
+        const wiringReason = pmState.wiringFailedMap.get(projectId) || item.wiringFailedReason || '';
         const activeText = formatActiveSummary(item);
         const pills = [node('span', { className: 'mpm-pill', text: SOURCE_LABELS[item.source] || '已登记' })];
         if (activeText) pills.push(node('span', { className: 'mpm-pill warn', text: activeText }));
+        if (wiringReason) pills.push(node('span', { className: 'mpm-pill warn', text: '待补接线' }));
+        const rowActions = [];
+        if (wiringReason) {
+          rowActions.push(node('button', {
+            className: 'mpm-btn primary amber',
+            text: '补齐规则接线',
+            attrs: {
+              type: 'button',
+              'data-action': 'mpm-retry-wiring',
+              'data-project': projectId,
+              'data-project-name': item.name || '',
+              ...(pmState.busy || pmState.authExpired ? { disabled: '' } : {}),
+            },
+          }));
+        }
+        rowActions.push(node('button', {
+          className: 'mpm-btn secondary',
+          text: '移出列表',
+          attrs: {
+            type: 'button',
+            'data-action': 'mpm-ask-remove',
+            'data-project': projectId,
+            ...(pmState.busy || pmState.authExpired ? { disabled: '' } : {}),
+          },
+        }));
         listEl.appendChild(node('div', { className: 'mpm-row' }, [
           node('div', { className: 'mpm-row-info' }, [
             node('div', { className: 'mpm-title-line' }, [node('strong', { text: item.name || projectId }), ...pills]),
-            node('div', { className: 'mpm-row-meta', text: '移出仅取消列表展示，不删主机文件与仓库' }),
+            node('div', {
+              className: 'mpm-row-meta',
+              text: wiringReason ? `后台规则待补接线（${wiringReason}）` : '移出仅取消列表展示，不删主机文件与仓库',
+            }),
           ]),
-          node('button', {
-            className: 'mpm-btn secondary',
-            text: '移出列表',
-            attrs: {
-              type: 'button',
-              'data-action': 'mpm-ask-remove',
-              'data-project': projectId,
-              ...(pmState.busy || pmState.authExpired ? { disabled: '' } : {}),
-            },
-          }),
+          node('div', { className: 'mpm-actions' }, rowActions),
         ]));
       }
       children.push(listEl);
@@ -350,7 +414,7 @@ export function mount(ctx) {
     pmState.loading = true;
     pmState.error = '';
     paintSheet();
-    const res = await fetchMobileProjectCandidates(ctx.client);
+    const res = await fetchMobileProjectCandidates(ctx.client, { scan: pmState.mode === 'candidates' });
     pmState.loading = false;
     if (!res.ok) {
       pmState.authExpired = res.authExpired;
@@ -359,6 +423,8 @@ export function mount(ctx) {
       return;
     }
     pmState.authExpired = false;
+    pmState.truncated = Boolean(res.data?.truncated);
+    pmState.scanStats = res.data?.scanStats || null;
     pmState.candidates = Array.isArray(res.data?.candidates) ? res.data.candidates : [];
     pmState.registered = Array.isArray(res.data?.registered) ? res.data.registered : [];
     if (!keepSelection) {
@@ -397,7 +463,7 @@ export function mount(ctx) {
   }
 
   async function handleImportSelected() {
-    const keys = [...pmState.selectedKeys];
+    const keys = [...pmState.selectedKeys].slice(0, MAX_MOBILE_IMPORT_BATCH);
     if (!keys.length || pmState.busy || pmState.authExpired) return;
     pmState.busy = true;
     pmState.error = '';
@@ -411,13 +477,51 @@ export function mount(ctx) {
       paintSheet();
       return;
     }
-    const addedCount = Array.isArray(res.data?.added) ? res.data.added.length : keys.length;
+    const addedList = Array.isArray(res.data?.added) ? res.data.added : [];
+    const addedCount = addedList.length || keys.length;
+    const wiringFailed = Array.isArray(res.data?.wiringFailed) ? res.data.wiringFailed : [];
+    for (const item of addedList) {
+      pmState.wiringFailedMap.delete(item.id || item.path);
+    }
+    for (const wf of wiringFailed) {
+      if (wf?.id) pmState.wiringFailedMap.set(wf.id, wf.reason || '后台规则待补接线');
+    }
     pmState.selectedKeys = new Set();
     pmState.mode = 'list';
-    pmState.notice = `✓ 已加入 ${addedCount} 个项目。`;
     await reloadFilter();
     notifyProjectsChanged();
     await scanSheetData();
+    if (wiringFailed.length) {
+      const failedNames = wiringFailed.map(w => `「${w.name || w.id}」`).join('、');
+      pmState.error = `已导入 ${addedCount} 个项目（均已保留）；其中 ${failedNames} 规则接线未完成（${wiringFailed[0].reason}），可点「补齐规则接线」重试。`;
+      pmState.notice = '';
+    } else {
+      pmState.notice = `✓ 已将 ${addedCount} 个本地项目一键导入 NoMoTo，并配齐后台规则。`;
+    }
+    paintSheet();
+  }
+
+  async function handleRetryWiring(projectId, projectName) {
+    if (!projectId || pmState.busy || pmState.authExpired) return;
+    pmState.busy = true;
+    pmState.error = '';
+    pmState.notice = '';
+    paintSheet();
+    const res = await retryMobileProjectWiring(ctx.client, { project: projectId, name: projectName });
+    pmState.busy = false;
+    if (!res.ok) {
+      pmState.authExpired = res.authExpired;
+      pmState.wiringFailedMap.set(projectId, res.message);
+      pmState.error = res.message;
+      paintSheet();
+      return;
+    }
+    pmState.wiringFailedMap.delete(projectId);
+    await reloadFilter();
+    notifyProjectsChanged();
+    await scanSheetData();
+    pmState.notice = `✓ 「${projectName || projectId}」后台规则接线已补齐！`;
+    paintSheet();
   }
 
   async function handleConfirmRemove() {
@@ -446,6 +550,7 @@ export function mount(ctx) {
       return;
     }
     pmState.confirmRemove = null;
+    pmState.wiringFailedMap.delete(projectId);
     pmState.notice = `✓ 已将「${target.name}」移出列表（主机本地文件与仓库未受影响）。`;
     await reloadFilter();
     notifyProjectsChanged();
@@ -459,8 +564,16 @@ export function mount(ctx) {
     const input = event.target;
     if (input?.tagName === 'INPUT' && input.type === 'checkbox' && input.getAttribute('data-candidate-key')) {
       const key = input.getAttribute('data-candidate-key');
-      if (input.checked) pmState.selectedKeys.add(key);
-      else pmState.selectedKeys.delete(key);
+      if (input.checked) {
+        if (pmState.selectedKeys.size >= MAX_MOBILE_IMPORT_BATCH) {
+          input.checked = false;
+          pmState.notice = `单批最多导入 ${MAX_MOBILE_IMPORT_BATCH} 个项目。`;
+        } else {
+          pmState.selectedKeys.add(key);
+        }
+      } else {
+        pmState.selectedKeys.delete(key);
+      }
       paintSheet();
     }
   });
@@ -474,6 +587,25 @@ export function mount(ctx) {
       pmState.notice = '';
       pmState.error = '';
       void scanSheetData({ keepSelection: true });
+      return;
+    }
+    if (action === 'mpm-select-all') {
+      const unregistered = pmState.candidates.filter(c => !c.alreadyRegistered);
+      pmState.selectedKeys = new Set(unregistered.slice(0, MAX_MOBILE_IMPORT_BATCH).map(c => c.candidateKey));
+      pmState.notice = unregistered.length > MAX_MOBILE_IMPORT_BATCH
+        ? `单批最多导入 ${MAX_MOBILE_IMPORT_BATCH} 个项目，已自动勾选前 ${MAX_MOBILE_IMPORT_BATCH} 个。`
+        : '';
+      paintSheet();
+      return;
+    }
+    if (action === 'mpm-clear-all') {
+      pmState.selectedKeys = new Set();
+      pmState.notice = '';
+      paintSheet();
+      return;
+    }
+    if (action === 'mpm-retry-wiring') {
+      void handleRetryWiring(btn.getAttribute('data-project'), btn.getAttribute('data-project-name'));
       return;
     }
     if (action === 'mpm-rescan') {
