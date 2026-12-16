@@ -2,7 +2,7 @@
 // 依赖全部注入（store/hub/rt/wip/publisher），便于离线测试。
 import { readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
-import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot, buildReceiptDiag, redactDiagText } from './dag-run.mjs';
+import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot, buildReceiptDiag, redactDiagText, normalizeDecisionAnswer } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
 import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
@@ -185,10 +185,72 @@ const patchActive = p => Boolean(p) && !['closed', 'superseded'].includes(p.stat
 // 只认本轮补丁等待（waitRunId 对上停靠的那一班 waiting.runId）登记的修复 PR：上一轮返工的旧登记不带进下一轮。
 const registeredPatches = (root, nodeId, waiting) => structuredClone((root.publish?.reworkPatches?.[nodeId] || []).filter(p => p && p.waitRunId === waiting?.runId));
 const WAIT_HISTORY_LIMIT = 20; // 审计有界：长链多次等待不无限增长
+const REVIVED_CARD_IDS_LIMIT = 50; // 去重集合有界：单节点持久记录已触发复活的卡片 ID
+const OWNER_DECISION_ANSWER_LIMIT = 800;
 const pushWaitHistory = (n, entry) => {
   n.waitHistory ||= [];
   n.waitHistory.push(entry);
   if (n.waitHistory.length > WAIT_HISTORY_LIMIT) n.waitHistory.splice(0, n.waitHistory.length - WAIT_HISTORY_LIMIT);
+};
+const pushRevivedCardId = (n, cardId) => {
+  if (cardId === null || cardId === undefined || String(cardId).trim() === '') return;
+  n.revivedCardIds ||= [];
+  if (!n.revivedCardIds.some(existing => String(existing) === String(cardId))) {
+    n.revivedCardIds.push(cardId);
+    if (n.revivedCardIds.length > REVIVED_CARD_IDS_LIMIT) {
+      n.revivedCardIds.splice(0, n.revivedCardIds.length - REVIVED_CARD_IDS_LIMIT);
+    }
+  }
+};
+const normalizeCardId = value => {
+  if (value === null || value === undefined) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  return /^\d+$/.test(trimmed) && Number.isSafeInteger(Number(trimmed)) ? Number(trimmed) : trimmed.slice(0, 80);
+};
+const parseTimestampMs = value => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return NaN;
+};
+const extractCardAnswerText = card => {
+  if (!card || typeof card !== 'object') return '';
+  const opts = Array.isArray(card.options) ? card.options : [];
+  const optionAt = raw => {
+    if (raw === null || raw === undefined) return null;
+    const trimmed = String(raw).trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const idx = Number(trimmed);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= opts.length) return null;
+    const item = opts[idx];
+    const label = typeof item === 'string' ? item : (item && typeof item === 'object' ? String(item.label ?? item.text ?? '') : String(item ?? ''));
+    return label.trim() || null;
+  };
+  const hasChoice = card.choice !== undefined && card.choice !== null && String(card.choice).trim() !== '';
+  const choiceOpt = hasChoice ? optionAt(card.choice) : null;
+  const choiceText = hasChoice ? (choiceOpt || String(card.choice).trim()) : '';
+  if (card.answer && typeof card.answer === 'object' && !Array.isArray(card.answer)) {
+    const ansOpt = optionAt(card.answer.choice);
+    const ansText = String(card.answer.text ?? '').trim();
+    if (ansOpt && ansText && ansText !== ansOpt) return `${ansOpt}（${ansText}）`;
+    const combined = ansText || ansOpt || String(card.answer.choice ?? '').trim();
+    if (combined) return combined;
+  } else if (card.answer !== undefined && card.answer !== null && String(card.answer).trim() !== '') {
+    const direct = String(card.answer).trim();
+    if (choiceOpt && direct === String(card.choice).trim()) return choiceOpt;
+    return direct;
+  }
+  return choiceText;
+};
+const extractCardQuestion = card => {
+  if (!card || typeof card !== 'object') return null;
+  const title = String(card.title ?? card.question ?? '').trim();
+  const body = String(card.text ?? '').trim();
+  const raw = title && body && title !== body ? `${title}：${body}` : (title || body);
+  return raw ? (redactDiagText(raw, 400) || null) : null;
 };
 export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Date.now() } = {}) {
   const st = loadNodeStates(root);
@@ -384,6 +446,19 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     );
     if (run.attemptReason) lines.push(`本次重派原因：${run.attemptReason}`);
     try {
+      const ownerDecision = run.decisionAnswer
+        || (n.lastOwnerDecision && (!n.lastOwnerDecision.role || n.lastOwnerDecision.role === run.role) ? n.lastOwnerDecision : null);
+      if (ownerDecision?.answerText) {
+        const safeAnswer = redactDiagText(String(ownerDecision.answerText), OWNER_DECISION_ANSWER_LIMIT);
+        if (safeAnswer) {
+          const cardTag = ownerDecision.cardId != null ? `#${ownerDecision.cardId} ` : '';
+          lines.push(`主人决策卡 ${cardTag}已答复（请严格按此决定继续推进，勿重复发卡）：${safeAnswer}`);
+          const safeQuestion = ownerDecision.question ? redactDiagText(String(ownerDecision.question), 400) : '';
+          if (safeQuestion) lines.push(`原决策卡问题：${safeQuestion}`);
+        }
+      }
+    } catch { /* 卡片决策提示拼装异常静默降级 */ }
+    try {
       if (n.lastReceiptDiag && ['no-valid-advance', 'change-approach'].includes(run.attemptReason)) {
         const diag = n.lastReceiptDiag;
         const reason = diag.reason ? ` reason=${redactDiagText(String(diag.reason), 200)}` : '';
@@ -468,6 +543,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const n = st.nodes[id];
     n.tier = tierOf(root, id, run.role, n);
     const target = roleTarget(n, run.role);
+    const dispatchedAtMs = now();
     const res = await hub.dispatch({
       run, slot: n.slot, worktree: rt.slotPath(n.slot), branch: n.branch,
       expectedAdvanceId: run.expectedAdvanceId, model: target.model ?? null, tier: n.tier,
@@ -488,7 +564,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         persist(root, st);
       }
     }
-    store.updateRun(run.runId, { hub: { hubRunId: res.hubRunId, ...(res.target ? { dispatchTarget: res.target } : {}) } });
+    store.updateRun(run.runId, { hub: { hubRunId: res.hubRunId, dispatchedAtMs, ...(res.target ? { dispatchTarget: res.target } : {}) } });
   }
   async function start(root, st, id, run, slot, { prepare }) {
     assertNodeDesignSnapshot(root, root.nodes.find(node => node.id === id));
@@ -534,6 +610,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       if (!run.hub?.hubRunId) continue;
       // slot-release 前置：该槽位最近 Hub run 必须已终态；执行前再查一次。
       const hubRun = await hub.getRun(run.hub.hubRunId);
+      if (Number.isInteger(hubRun.hubRun) && run.hub.hubRun !== hubRun.hubRun) {
+        store.updateRun(run.runId, { hub: { hubRun: hubRun.hubRun } });
+        if (n.waiting?.runId === run.runId && n.waiting.hubRun == null) n.waiting.hubRun = hubRun.hubRun;
+      }
       if (!HUB_TERMINAL.has(hubRun.status)) return false;
       // Hub 已终态但 store 里这条 run 还非终态（回执丢了/没收下）：先照回执收敛，收不动就带原因取消。
       // 否则 store.claim 与 usedSlots 都按「非终态 run」算占用，槽位看着空了却拿不回来（2026-11-19 device-binding）。
@@ -664,6 +744,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       delete n.rebasedTo;
     } else {
       n.state = 'review'; n.todo = verifying.after === 'merge' ? null : { kind: 'review' };
+      delete n.lastOwnerDecision;
       if (verifying.after === 'merge') delete n.rebasedTo;
     }
     delete n.verifying; verifications.delete(id);
@@ -710,13 +791,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   // 节点关联卡片结案（#713）：DAG worker 发的卡带 lane=dag-<nodeId>；节点验收/取消/被 revive 接手后，
   // 同 lane 残留的 open/decided 卡必须结案，不得永久挂着「等待后续执行」误导主人。
   // 项目归属双保险：card.project / card.rule 与原项目不符时不关（不同项目可能有同名节点）。
-  const laneCardsOf = (list, root, id) => {
+  const matchesNodeLane = (card, root, id) => {
     const lane = `dag-${id}`;
+    const segLane = `dag-${seg(id)}`;
     const projectName = path.basename(root.project || '');
-    return (Array.isArray(list) ? list : []).filter(card => card?.lane === lane && ['open', 'decided'].includes(card?.state)
+    return Boolean(card && (card.lane === lane || card.lane === segLane)
       && (!card.project || !root.project || card.project === root.project)
       && (!card.rule || !projectName || String(card.rule).includes(projectName)));
   };
+  const laneCardsOf = (list, root, id) => (Array.isArray(list) ? list : [])
+    .filter(card => matchesNodeLane(card, root, id) && ['open', 'decided'].includes(card?.state));
   async function closeLaneCards(root, id, reason) {
     if (!cards) return;
     for (const card of laneCardsOf(await cards.list(), root, id)) {
@@ -732,14 +816,25 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const n = st.nodes[id];
     const detail = run.appliedAdvance?.result?.detail || {};
     const at = now();
+    const anchor = String(detail.anchor ?? '').trim() || null;
+    const cardId = normalizeCardId(detail.cardId ?? detail.card_id);
+    const hubRunId = run.hub?.hubRunId ?? null;
+    const hubRun = Number.isInteger(run.hub?.hubRun) ? run.hub.hubRun : null;
+    const attemptStartedAtMs = Number.isFinite(run.hub?.dispatchedAtMs)
+      ? run.hub.dispatchedAtMs
+      : (Number.isFinite(parseTimestampMs(run.createdAt)) ? parseTimestampMs(run.createdAt) : at);
     if (patchWait) {
       const count = key => (Number.isFinite(Number(detail[key])) ? Number(detail[key]) : 0);
       const reviewedBase = n.prepareBase || (detail.head ? String(detail.head).slice(0, 80) : null);
       n.state = 'waiting'; n.todo = null;
       n.blockedRole = null; n.blockedReason = null;
       n.waiting = {
-        role: run.role, runId: run.runId, generation: run.generation, attempt: run.attempt,
+        role: run.role, runId: run.runId, rootRunId: root.runId, nodeId: id, generation: run.generation, attempt: run.attempt,
         anchor: 'upstream',
+        cardId,
+        hubRunId,
+        ...(hubRun != null ? { hubRun } : {}),
+        attemptStartedAtMs,
         reviewedBase,
         head: detail.head ? String(detail.head).slice(0, 80) : reviewedBase,
         patches: [],
@@ -771,7 +866,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     n.state = 'waiting'; n.todo = null;
     n.blockedRole = null; n.blockedReason = null;
     n.waiting = {
-      role: run.role, runId: run.runId, generation: run.generation, attempt: run.attempt,
+      role: run.role, runId: run.runId, rootRunId: root.runId, nodeId: id, generation: run.generation, attempt: run.attempt,
+      anchor, cardId, hubRunId,
+      ...(hubRun != null ? { hubRun } : {}),
+      attemptStartedAtMs,
       dueAt: due ? due.iso : null, reportedDueAtMs: due ? due.ms : null, dueAtMs, needsReview,
       stallCount, escalated,
       reason: String(detail.reason ?? detail.tests ?? '').slice(0, 300) || null, at,
@@ -874,9 +972,65 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     return evidence;
   }
 
-  // waiting 到期自动复活（#455）：等价调度会话手工 dag.revive——写 revive 待办，由 runTodo 以新 attempt 重派；
-  // 复活动作写 waitHistory 审计并 log。到期前不动；无 dueAt 的等待不自动复活（进 waiting 时已唤醒调度会话）。
+  // 严格校验已答复卡片归属当前根 run 与本次等待轮次（#1073）：
+  // 1) 优先匹配 waiting.cardId；2) 其次匹配 card.runId/run_id === hubRunId/hubRun/runId；
+  // 3) 仅无显式 cardId/runId 时按 laneCardsOf 归属且创建/作答时间不早于本次 attempt 启动。
+  function findAnsweredWaitingCard(cardList, root, id, n) {
+    const w = n.waiting || {};
+    const revivedSet = new Set((Array.isArray(n.revivedCardIds) ? n.revivedCardIds : []).map(item => String(item)));
+    const expectedRoot = String(w.rootRunId || root.runId);
+    const attemptStartMs = Number.isFinite(w.attemptStartedAtMs) ? w.attemptStartedAtMs : (Number.isFinite(w.at) ? w.at : 0);
+    const knownRunIds = new Set([w.hubRunId, w.hubRun, w.runId].filter(v => v !== null && v !== undefined && String(v).trim() !== '').map(v => String(v)));
+    const candidates = [];
+    for (const card of Array.isArray(cardList) ? cardList : []) {
+      if (!card || typeof card !== 'object') continue;
+      if (card.id === null || card.id === undefined || String(card.id).trim() === '') continue;
+      if (revivedSet.has(String(card.id))) continue;
+      if (String(card.state || 'open') === 'open') continue;
+      const rawAnswer = extractCardAnswerText(card);
+      if (!rawAnswer) continue;
+      const answerText = redactDiagText(rawAnswer, OWNER_DECISION_ANSWER_LIMIT);
+      if (!answerText) continue;
+      const cardRootId = card.rootRunId ?? card.root_run_id ?? null;
+      if (cardRootId != null && String(cardRootId) !== expectedRoot) continue;
+      if (card.project && root.project && card.project !== root.project) continue;
+      const cardRunId = card.runId ?? card.run_id ?? null;
+      let priority = 0;
+      if (w.cardId != null) {
+        if (String(card.id) !== String(w.cardId)) continue;
+        priority = 3;
+      } else if (cardRunId != null && String(cardRunId).trim() !== '') {
+        if (!knownRunIds.has(String(cardRunId))) continue;
+        priority = 2;
+      } else {
+        if (!matchesNodeLane(card, root, id)) continue;
+        const createdMs = parseTimestampMs(card.createdAt ?? card.created_at);
+        const decidedMs = parseTimestampMs(card.decidedAt ?? card.decided_at ?? card.answeredAt ?? card.answered_at);
+        if (!Number.isFinite(createdMs) && !Number.isFinite(decidedMs)) continue;
+        if (Number.isFinite(createdMs) && createdMs < attemptStartMs) continue;
+        if (Number.isFinite(decidedMs) && decidedMs < attemptStartMs) continue;
+        priority = 1;
+      }
+      const sortMs = parseTimestampMs(card.decidedAt ?? card.decided_at ?? card.answeredAt ?? card.answered_at ?? card.createdAt ?? card.created_at);
+      candidates.push({ card, answerText, priority, sortMs: Number.isFinite(sortMs) ? sortMs : 0 });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => b.priority - a.priority || b.sortMs - a.sortMs || (Number(b.card.id) || 0) - (Number(a.card.id) || 0));
+    return candidates[0];
+  }
+
+  // waiting 到期自动复活（#455）与主人决策卡获答自动复活（#1073）：
+  // 写 revive 待办，由 runTodo 以新 attempt 重派；复活动作写 waitHistory 审计并 log。
   async function reviewWaiting(root, st) {
+    let cardList = null;
+    let cardListLoaded = false;
+    const loadCardsOnce = async () => {
+      if (cardListLoaded) return cardList;
+      cardListLoaded = true;
+      try { cardList = await cards.list(); }
+      catch (error) { cardList = null; log(`[dag] 读取决策卡片列表失败（下轮重试）：${msg(error)}`); }
+      return cardList;
+    };
     for (const [id, n] of Object.entries(st.nodes)) {
       if (n.state !== 'waiting' || n.todo) continue;
       if (n.waiting?.patchWait) {
@@ -894,6 +1048,42 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         n.todo = { kind: 'revive', reason: 'patch-merged', role: n.waiting.role || 'dev', evidence, at: now(), auto: true };
         log(`[dag] 整合审阅节点 ${id} ${evidence}，在原根 run 自动复审`);
         continue;
+      }
+      if (cards && (n.waiting?.anchor === 'owner-decision' || n.waiting?.cardId != null)) {
+        const list = await loadCardsOnce();
+        let hit = list ? findAnsweredWaitingCard(list, root, id, n) : null;
+        if (!hit && list && n.waiting.hubRun == null && n.waiting.hubRunId != null
+          && typeof hub?.getRun === 'function'
+          && list.some(c => c && (c.runId ?? c.run_id) != null)) {
+          try {
+            const h = await hub.getRun(n.waiting.hubRunId);
+            if (Number.isInteger(h?.hubRun)) {
+              n.waiting.hubRun = h.hubRun;
+              hit = findAnsweredWaitingCard(list, root, id, n);
+            }
+          } catch { /* ignore */ }
+        }
+        if (hit) {
+          const at = now();
+          const { card, answerText } = hit;
+          const question = extractCardQuestion(card);
+          const evidence = redactDiagText(`主人决策卡 #${card.id} 已答复：${answerText}`, 500);
+          pushRevivedCardId(n, card.id);
+          pushWaitHistory(n, { ...n.waiting, revivedAt: at, auto: true, cardId: card.id, evidence });
+          n.todo = {
+            kind: 'revive',
+            reason: 'blocked-resolved',
+            role: n.waiting.role || 'dev',
+            cardId: card.id,
+            ...(question ? { question } : {}),
+            answerText,
+            evidence,
+            at,
+            auto: true,
+          };
+          log(`[dag] 节点 ${id} 主人决策卡 #${card.id} 已答复，排入复活待办`);
+          continue;
+        }
       }
       if (!Number.isFinite(n.waiting?.dueAtMs) || now() < n.waiting.dueAtMs) continue;
       pushWaitHistory(n, { ...n.waiting, revivedAt: now(), auto: true });
@@ -964,6 +1154,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const noPr = root.nodes.find(x => x.id === id)?.producesPr === false;
     if (run.role === 'dev' && noPr) {
       store.registerDeployEvidence(root.runId, id, { runId: run.runId, generation: run.generation, attempt: run.attempt, detail: run.appliedAdvance?.result?.detail ?? null });
+      delete n.lastOwnerDecision;
       n.state = 'review'; n.todo = { kind: 'review' }; n.lastError = null; return;
     }
     if (run.role === 'dev') {
@@ -979,6 +1170,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           if (n.artifactIssue && n.prUrl) {
             const redo = checkArtifactDelivery(root.project, declaredArtifacts(root.nodes.find(x => x.id === id), run.appliedAdvance?.result?.detail).concat(n.artifactIssue.problems.map(p => p.path)));
             if (!redo.ok) return blockForArtifacts(root, st, id, redo.problems);
+            delete n.lastOwnerDecision;
             n.state = 'review'; n.todo = { kind: 'review' }; return;
           }
           // 只读整合审阅节点：复核通过且零改动是正常收口，不是实现失败。它是链上最后一道独立复核，
@@ -990,7 +1182,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
             if (detail.patchWait === true || ['p0', 'p1', 'p2'].some(key => Number(detail[key]) > 0)) {
               return parkWaiting(root, st, id, run, { patchWait: true });
             }
-            n.state = 'accepted'; n.lastError = null;
+            n.state = 'accepted'; n.lastError = null; delete n.lastOwnerDecision;
             await releaseNodeSlot(root, st, id);
             return;
           }
@@ -1012,7 +1204,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (noPr) {
       // 无 PR 节点：只有独立审阅明确 accepted（核对过进程/端口、线上版本、产物校验和）才验收；其余重审。
       if (run.outcome !== 'accepted') { n.state = 'review'; n.todo = { kind: 'review' }; return; }
-      n.state = 'accepted'; n.lastError = null;
+      n.state = 'accepted'; n.lastError = null; delete n.lastOwnerDecision;
       await releaseNodeSlot(root, st, id);
       return;
     }
@@ -1078,7 +1270,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     }
     store.markPrMerged(root.runId, n.prUrl, { mergeCommit: merged.mergeCommit });
     await publisher.baseline({ nodeId: id, mergeCommit: merged.mergeCommit });
-    n.state = 'accepted'; n.mergeCommit = merged.mergeCommit;
+    n.state = 'accepted'; n.mergeCommit = merged.mergeCommit; delete n.lastOwnerDecision;
     await releaseNodeSlot(root, st, id);
   }
 
@@ -1160,15 +1352,17 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   // 以新 attempt 重派某角色。review 角色从节点已提交的 commit 起步（不重跑开发）；
   // 换槽位时 review 用一次性分支名，避免与旧槽位已检出的 PR 分支冲突。
-  async function reattempt(root, st, id, role, reason, newSlot, { prepare = true } = {}) {
+  async function reattempt(root, st, id, role, reason, newSlot, { prepare = true, decisionAnswer = null } = {}) {
     const n = st.nodes[id];
     const hadSlot = n.slot != null;
     let slot = n.slot;
     if (newSlot || slot == null) { slot = await freeSlot(root, st, id); if (slot == null) return false; }
     const prev = await latest(root, id, role);
+    const effectiveDecision = decisionAnswer
+      || (n.lastOwnerDecision?.answerText && (!n.lastOwnerDecision.role || n.lastOwnerDecision.role === role) ? n.lastOwnerDecision : null);
     let run;
     try {
-      run = store.createAttempt(prev.runId, { reason });
+      run = store.createAttempt(prev.runId, { reason, ...(effectiveDecision ? { decisionAnswer: effectiveDecision } : {}) });
     } catch (error) {
       // 复活/重派用非 change-approach 但 attempt 已满 3：状态机拒绝并要求换打法。
       // 自动升级 gate（等待人工决策）并清空待办，避免下一 tick 同一错误空转重试。
@@ -1179,6 +1373,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       throw error;
     }
     n.todo = null; n.state = role; n.blockedRole = null; n.blockedReason = null; n.waiting = null; n.slot = slot;
+    if (run.decisionAnswer) n.lastOwnerDecision = { ...run.decisionAnswer, role };
     if (!prepare && !newSlot && hadSlot) {
       await start(root, st, id, run, slot, { prepare: false });
       return true;
@@ -1300,7 +1495,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           nextTier: tierOf(root, id, role, { tierBump: (n.tierBump || 0) + 1 }) });
         applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(await readRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role);
       }
-      await reattempt(root, st, id, role, todo.reason, true); return;
+      const decisionAnswer = todo.answerText
+        ? normalizeDecisionAnswer({ cardId: todo.cardId ?? null, question: todo.question ?? null, answerText: todo.answerText, at: todo.at ?? now() })
+        : (todo.decisionAnswer ? normalizeDecisionAnswer(todo.decisionAnswer) : null);
+      await reattempt(root, st, id, role, todo.reason, true, { decisionAnswer }); return;
     }
     const reason = todo.reason === 'change-approach' || (role === 'review' && (await latest(root, id, role)).attempt >= MAX_ATTEMPTS) ? 'change-approach' : (todo.reason || 'retry');
     if (role === 'dev' && todo.newSlot === false) { // 原槽位重试：保持分支与槽位
