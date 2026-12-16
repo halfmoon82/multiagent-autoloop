@@ -746,22 +746,24 @@ test('⑩ 有界只读本地扫描（#1103）：安全代码目录与编码工�
     initRealRepo(repo);
   }
 
-  // 硬排除目录：~/Desktop、~/Downloads、~/Library、~/.Trash 及未配置的临时目录 strayTmp
+  // 硬排除目录：~/Desktop、~/Downloads、~/Library、~/.Trash、.worktrees 独立仓库及未配置的临时目录 strayTmp
+  const standaloneWorktreeRepo = path.join(workDir, 'external-safe', '.worktrees', 'standalone-wt-repo');
   for (const forbidden of [
     path.join(fakeUserHome, 'Desktop', 'secret-desktop-repo'),
     path.join(fakeUserHome, 'Downloads', 'dl-repo'),
     path.join(fakeUserHome, 'Library', 'Mobile Documents', 'icloud-repo'),
     path.join(fakeUserHome, '.Trash', 'trashed-repo'),
+    standaloneWorktreeRepo,
     path.join(strayTmp, 'ephemeral-tmp-repo'),
   ]) {
     initRealRepo(forbidden);
   }
 
-  // ~/.codex 与 ~/.claude/projects 记录（含指向 ~/Desktop 和临时目录的脏记录，必须同样被硬排除）
+  // ~/.codex 与 ~/.claude/projects 记录（含指向 ~/Desktop、.worktrees 和临时目录的脏记录，必须同样被硬排除）
   mkdirSync(path.join(fakeUserHome, '.codex'), { recursive: true });
   writeFileSync(
     path.join(fakeUserHome, '.codex', 'config.toml'),
-    `[projects."${codexRecordedRepo}"]\ntrust_level = "trusted"\n[projects."${path.join(fakeUserHome, 'Desktop', 'secret-desktop-repo')}"]\ntrust_level = "trusted"\n[projects."${path.join(strayTmp, 'ephemeral-tmp-repo')}"]\ntrust_level = "trusted"\n`,
+    `[projects."${codexRecordedRepo}"]\ntrust_level = "trusted"\n[projects."${standaloneWorktreeRepo}"]\ntrust_level = "trusted"\n[projects."${path.join(fakeUserHome, 'Desktop', 'secret-desktop-repo')}"]\ntrust_level = "trusted"\n[projects."${path.join(strayTmp, 'ephemeral-tmp-repo')}"]\ntrust_level = "trusted"\n`,
   );
   mkdirSync(path.join(fakeUserHome, '.claude', 'projects', '-ext-claude-recorded'), { recursive: true });
   writeFileSync(
@@ -866,6 +868,38 @@ test('⑩ 有界只读本地扫描（#1103）：安全代码目录与编码工�
   ]);
   assert.deepEqual(sf1.candidates, sf2.candidates);
   assert.equal(asyncDirReads, 1, '并发同源单飞扫描只应读取根目录 1 次');
+
+  // 登记表写入后立即发起的新扫描不得复用变更前的在途旧扫描快照
+  const freshRepo = path.join(configuredRoot, 'fresh-import-race');
+  initRealRepo(freshRepo);
+  let releaseStaleScan;
+  const staleGate = new Promise(resolve => { releaseStaleScan = resolve; });
+  let gatedCalls = 0;
+  const stalePromise = scanProjectCandidatesSingleFlight({
+    roots: [configuredRoot],
+    home: runtimeHome,
+    exclude: [runtimeHome],
+    userHome: null,
+    asyncReaddirImpl: async (target, opts) => {
+      gatedCalls += 1;
+      await staleGate;
+      return readdirSync(target, opts);
+    },
+  });
+  const preKey = scanProjectCandidates({ roots: [configuredRoot], home: runtimeHome, exclude: [runtimeHome], userHome: null })
+    .candidates.find(c => c.name === 'fresh-import-race')?.candidateKey;
+  assert.ok(preKey);
+  await registerApprovedProjects({ roots: [configuredRoot], home: runtimeHome, exclude: [runtimeHome] }, [preKey], { source: 'imported', onlyCandidateKeys: true });
+  const postImportScanPromise = scanProjectCandidatesSingleFlight({
+    roots: [configuredRoot],
+    home: runtimeHome,
+    exclude: [runtimeHome],
+    userHome: null,
+  });
+  releaseStaleScan();
+  const [, postImportScan] = await Promise.all([stalePromise, postImportScanPromise]);
+  assert.equal(gatedCalls, 1);
+  assert.equal(postImportScan.candidates.some(c => c.name === 'fresh-import-race'), false, '导入写入登记表后的新扫描不得复用变更前在途结果');
 });
 
 test('⑪ 设计基线 verifier：project-scan-local-import 四个交互标记全部命中且无禁用文案', async t => {

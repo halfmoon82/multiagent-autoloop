@@ -26,6 +26,7 @@ const CANDIDATE_KEY_RE = /^proj_[a-f0-9]{24}$/;
 const MAX_DEPTH = 4;
 const CACHE_TTL_MS = 30000;
 let cache = { key: null, at: 0, value: [] };
+let registryMutationSeq = 0;
 const SKIP_DIRS = new Set(['node_modules', 'Library', 'Pods', 'vendor']);
 // 运行目录内的控制面运行态子目录：即便测试把 projectRoots 指到 runtimeHome，也绝不当作业务项目迁入。
 const RUNTIME_INTERNAL_DIRS = new Set(['app', 'dag-mirrors', 'console-sessions', 'worker', 'source-audits', 'dag-runs', '.worktrees']);
@@ -134,6 +135,7 @@ function withMobileSummaries(projects) {
 
 export function invalidateProjectsCache() {
   cache = { key: null, at: 0, value: [] };
+  registryMutationSeq += 1;
 }
 
 function resolveDefaultExclude({ home, root, exclude } = {}) {
@@ -506,7 +508,7 @@ function buildHardExclusionChecker({ userHome = null, configuredRoots = [], allo
       forbiddenHomePrefixes.push(path.join(uh, sub));
     }
   }
-  const tmpRoots = [...new Set([tmpdir(), '/tmp', '/private/tmp'].filter(Boolean).flatMap(p => [path.resolve(p), realOf(p)]))];
+  const tmpRoots = [...new Set([tmpdir(), '/tmp', '/private/tmp', '/var/folders', '/private/var/folders'].filter(Boolean).flatMap(p => [path.resolve(p), realOf(p)]))];
 
   const isLexicalExcluded = targetPath => {
     if (!targetPath || /[\x00-\x1f\x7f]/.test(targetPath) || !path.isAbsolute(targetPath)) return true;
@@ -709,6 +711,9 @@ function createScanContext(options = {}) {
     if (isExcludedByRuntime(key, real, runtimeHome, rootReals, excludedList)) return true;
     if (depth < (rootInfo.minDepth || 0)) return false;
     if (!isValidGitWorkspace(key)) return false;
+    const matchingRoot = configuredRoots.find(r => inside(key, r) || inside(real, realOf(r)));
+    const worktreeCheckTarget = matchingRoot ? path.relative(realOf(matchingRoot), real) : real;
+    if (WORKTREES_SEG_RE.test(worktreeCheckTarget)) return true;
     const worktreeOf = linkedWorktreeMain(key);
     if (worktreeOf) return true;
     if (rootInfo.kind === 'rule' && hasConsoleInstallSignature(key) && !configuredRoots.some(r => inside(key, r) || inside(real, realOf(r)))) {
@@ -871,6 +876,7 @@ export function scanProjectCandidatesSingleFlight(options = {}) {
   const runtimeHome = resolveRuntimeHome({ home: options.home, root: options.root, exclude });
   const userHome = resolveScanUserHome(options);
   const flightKey = JSON.stringify({
+    seq: registryMutationSeq,
     runtimeHome: runtimeHome || '',
     roots: roots.map(r => String(r || '')).sort(),
     projectsRoot: String(options.projectsRoot || ''),

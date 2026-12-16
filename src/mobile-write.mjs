@@ -760,7 +760,11 @@ async function dagRunCreateRoute(res, ctx, body, req) {
 }
 
 function cleanWiringReason(error) {
-  const msg = String(error?.message || '后台规则接线失败').replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
+  const msg = String(error?.message || '后台规则接线失败')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [已隐藏]')
+    .replace(/\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[A-Za-z0-9_-]+/gi, '[已隐藏]')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .trim();
   return msg.slice(0, 220) || '后台规则接线失败';
 }
 

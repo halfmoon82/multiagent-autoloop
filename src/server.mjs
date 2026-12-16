@@ -1391,6 +1391,7 @@ async function enrichStateCards(config, cards = []) {
 }
 
 const STATE_PROJECTION_WAIT_MS = 2000;
+const COLD_API_DISK_PROJECTION_WAIT_MS = 20_000;
 const STATE_SNAPSHOT_MAX_AGE_MS = 60_000;
 const LIVE_HUB_STATE_TIMEOUT_MS = 1800;
 function recentConsoleState(cache) {
@@ -1420,11 +1421,15 @@ async function handleApi(config, req, res, url) {
         signature: null,
       };
     });
+    const isInteractiveClient = Boolean(req.headers['x-device-token']) || String(req.headers['user-agent'] || '').startsWith('Mozilla/');
+    const waitMs = config.root && !isInteractiveClient && !recentConsoleState(cache)
+      ? COLD_API_DISK_PROJECTION_WAIT_MS
+      : STATE_PROJECTION_WAIT_MS;
     let timer;
     try {
       const payload = await Promise.race([
         refresh,
-        new Promise(resolve => { timer = setTimeout(resolve, STATE_PROJECTION_WAIT_MS, null); }),
+        new Promise(resolve => { timer = setTimeout(resolve, waitMs, null); }),
       ]);
       if (payload) return sendCachedJson(req, res, payload, securityHeaders());
     } finally { clearTimeout(timer); }
@@ -2474,6 +2479,9 @@ export function createConsoleServer(config, schedulingSessions) {
   const configRef = { current: null };
   wrapSpokenSourceAudit(schedulingSessions, configRef);
   const usageProjector = config.usageProjector || (config.root ? createUsageProjector(config.root) : null);
+  if (config.root && config.usageProjector && typeof config.usageProjector.dispose === 'function') {
+    void config.usageProjector.project({ front: [], today: null, noModelAgents: new Set(), referenceNowMs: 0 }).catch(() => {});
+  }
   const archiveUsageProjector = config.archiveUsageProjector || (config.root ? createUsageProjector(config.root) : null);
   const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector };
   const cardRouting = config.cardRouting || getCardRouting(baseConfig);
