@@ -13,6 +13,7 @@ import {
 import { isProjectName } from '../src/project-create.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+delete process.env.AGENT_AUTOLOOP_HOME;
 const read = rel => readFileSync(path.join(REPO, rel), 'utf8');
 const client = { origin: 'https://console.example', tokenStore: { get: async () => 'dev-token' } };
 const reply = (status, payload) => async () => ({ ok: status < 400, status, json: async () => payload });
@@ -76,6 +77,33 @@ test('远端失败：分类为 remote，本地保留，可重试关联并带 ret
     fetchImpl: async (url, init) => { body = JSON.parse(init.body); return reply(200, { project: { name: 'half', path: '/p/half' }, remote: { url: 'https://github.com/halfmoon82/half' } })(); },
   });
   assert.deepEqual(body, { name: 'half', retryRemote: true });
+  assert.equal(retried.status, 'success');
+});
+
+test('接线失败（503 kind:wiring）：分类为 wiring-error，保留项目与远端链接，retryWiring 只发补接线请求', async () => {
+  const outcome = await requestProjectCreate(client, { name: 'wired-app' }, {
+    fetchImpl: reply(503, {
+      error: '项目已创建并保留，但后台规则接线失败：平台分档校验未通过',
+      kind: 'wiring',
+      code: 'wiring-failed',
+      retryable: true,
+      project: { name: 'wired-app', path: '/p/wired-app' },
+      remote: { url: 'https://github.com/halfmoon82/wired-app' },
+    }),
+  });
+  assert.equal(outcome.status, 'wiring-error');
+  assert.equal(outcome.retryable, true);
+  assert.deepEqual(outcome.project, { name: 'wired-app', path: '/p/wired-app' });
+  assert.equal(outcome.remoteUrl, 'https://github.com/halfmoon82/wired-app');
+
+  let body = null;
+  const retried = await requestProjectCreate(client, { name: 'wired-app', retryWiring: true }, {
+    fetchImpl: async (_url, init) => {
+      body = JSON.parse(init.body);
+      return reply(200, { project: { name: 'wired-app', path: '/p/wired-app' }, remote: null })();
+    },
+  });
+  assert.deepEqual(body, { name: 'wired-app', retryWiring: true });
   assert.equal(retried.status, 'success');
 });
 
@@ -212,4 +240,74 @@ test('真实服务端：未绑定设备的令牌被拒绝，不建任何东西',
   assert.notEqual(result.status, 'success');
   assert.equal(existsSync(path.join(ctx.projectsRoot, 'no-auth-tool')), false);
   assert.equal(ctx.gh.calls.length, 0);
+});
+
+import { assertDagConsumers } from '../src/dag-wiring.mjs';
+import { prChainEventType, resolvePrRoute } from '../src/pr-review-chain.mjs';
+
+test('真实服务端（#1090）：手机新建项目自动配齐 DAG/PR 规则；接线失败返回 wiring-error 保留项目，retryWiring 零远端 gh 调用补齐', async t => {
+  const hub = await fakeHub((_req, res) => json(res, {}));
+  const data = tmp('apc-wire-data-');
+  const projectsRoot = tmp('apc-wire-proj-');
+  const remotes = tmp('apc-wire-rem-');
+  const rulesFile = path.join(data, 'rules.json');
+  const pair = { primary: 'codex', fallback: 'claude' };
+  writeFileSync(path.join(data, 'platform-models.json'), JSON.stringify({
+    enabled: true,
+    platforms: {
+      codex: { light: 'c-light', standard: 'c-standard', heavy: 'c-heavy' },
+      claude: { light: 'a-light', standard: 'a-standard', heavy: 'a-heavy' },
+    },
+    roles: { coord: pair, dev: pair, review: { primary: 'claude', fallback: 'codex' } },
+    sessions: { coord: { tier: 'standard' } },
+  }));
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { console: {} },
+    agents: {
+      codex: { use: 'codex', worker: 'local', model: 'c-exact' },
+      claude: { use: 'claude', worker: 'local', model: 'a-exact' },
+    },
+    rules: [
+      { name: '调度会话执行', when: { source: 'console', types: ['scheduling.message'] }, to: 'codex', cwd: REPO },
+      { name: 'PR独立审阅', when: { source: 'console', types: ['chain.pr.review'] }, to: 'claude', cwd: REPO, resume: false },
+    ],
+  }));
+  const deviceAuth = createDeviceStore({ file: path.join(data, 'device-auth.json') });
+  const token = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: '测试手机', platform: 'Android' }).deviceToken;
+  const gh = { calls: [], fail: null };
+  let failWiring = true;
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'k',
+    host: '127.0.0.1',
+    root: data,
+    rulesFile,
+    projectRoots: [projectsRoot],
+    projectsRoot,
+    userHome: null,
+    projectCreateGh: fakeGh(remotes, gh),
+    platformCheck: async () => { if (failWiring) throw new Error('模拟规则草稿校验暂不可用'); },
+    deviceAuth,
+  }, false);
+  const origin = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); });
+  const appClient = { origin, tokenStore: { get: async () => token } };
+
+  // 1) 创建成功但规则接线失败 → 503 wiring-error，项目保留在已登记列表且带回远端链接
+  const first = await requestProjectCreate(appClient, { name: 'app-wire-demo' });
+  assert.equal(first.status, 'wiring-error', JSON.stringify(first));
+  assert.equal(first.retryable, true);
+  assert.equal(first.remoteUrl, 'https://github.com/tester/app-wire-demo');
+  const createdPath = path.join(projectsRoot, 'app-wire-demo');
+  assert.equal(first.project?.path, createdPath);
+  assert.ok(discoverGitProjects({ roots: [projectsRoot], home: data, exclude: [data] }).some(p => p.name === 'app-wire-demo'));
+
+  // 2) 点「补齐规则接线」（retryWiring: true）→ 远端 gh 调用增量严格为 0，DAG + PR 审阅规则全部就绪
+  const ghCountBefore = gh.calls.length;
+  failWiring = false;
+  const fixed = await requestProjectCreate(appClient, { name: 'app-wire-demo', retryWiring: true });
+  assert.equal(fixed.status, 'success', JSON.stringify(fixed));
+  assert.equal(gh.calls.length, ghCountBefore, 'retryWiring 严禁触发任何 gh repo create / view');
+  assert.doesNotThrow(() => assertDagConsumers({ rulesFile, source: 'console', project: createdPath, tiers: true }));
+  assert.equal(resolvePrRoute(JSON.parse(readFileSync(rulesFile, 'utf8')).rules, createdPath).reviewType, prChainEventType(createdPath, 'review'));
 });

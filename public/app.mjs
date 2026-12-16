@@ -123,7 +123,7 @@ export async function api(path, options = {}) {
       if (data.active) error.active = data.active;
       if (data.requiresConfirm) error.requiresConfirm = true;
       if (data.project) error.project = data.project;
-      if (data.kind) { error.kind = data.kind; error.code = data.code; error.retryable = data.retryable === true; error.project = data.project || null; } // 新建项目：本地/远端分类与重试入口
+      if (data.kind) { error.kind = data.kind; error.code = data.code; error.retryable = data.retryable === true; error.project = data.project || null; if (data.remote !== undefined) error.remote = data.remote; } // 新建项目：本地/远端/接线分类与重试入口
       throw error;
     }
     if (onStale && response.headers?.get('x-nomoto-state-stale') === '1') onStale();
@@ -1789,6 +1789,7 @@ const projectCreateName = $('project-create-name');
 const projectCreateSubmit = $('project-create-submit');
 const projectCreateRetry = $('project-create-retry');
 let projectCreateBusy = false;
+let projectCreateRetryMode = null;
 function createPathPreview() { // pathPreview：名称变化时实时刷新「将创建」的本地路径与远端地址
   const name = projectCreateName.value.trim();
   projectCreateName.classList.toggle('invalid', name.length > 0 && !projectNameValid(name));
@@ -1813,37 +1814,67 @@ function setProjectCreateBusy(busy) {
   projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; agentsCheck.disabled = busy; deployCheck.disabled = busy; createPathPreview();
 }
 function openProjectCreate() {
+  projectCreateRetryMode = null; projectCreateRetry.textContent = '重试关联远端';
   projectCreateName.value = ''; agentsCheck.checked = false; deployCheck.checked = false; paintAgentsOptions(); resetProjectCreateFeedback(); setProjectCreateBusy(false);
   projectCreateDialog.showModal(); projectCreateName.focus();
 }
-async function submitProjectCreate(retry) {
+async function submitProjectCreate(retryMode) {
   const name = projectCreateName.value.trim();
   if (projectCreateBusy || !projectNameValid(name)) return;
+  const isWiringRetry = retryMode === 'wiring';
+  const isRemoteRetry = retryMode === 'remote' || retryMode === true;
+  $('project-create-busy').textContent = isWiringRetry
+    ? '正在补齐后台规则接线（零远端 Git 操作）…'
+    : (isRemoteRetry ? '正在重试关联远端（创建远端 → 推送）…' : '正在创建（本地 → 远端 → 推送）…');
   resetProjectCreateFeedback(); setProjectCreateBusy(true);
   try {
-    const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(retry ? { name, retryRemote: true } : { name, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked }) });
+    const payload = isWiringRetry
+      ? { name, retryWiring: true }
+      : (isRemoteRetry
+        ? { name, retryRemote: true }
+        : { name, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
+    const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(payload) });
+    projectCreateRetryMode = null;
     const created = result.project;
     state.excludedProjects = (state.excludedProjects || []).filter(p => p !== created.path);
     if (!state.createdProjects.includes(created.path)) state.createdProjects.push(created.path);
     state.projectFilter = created.path;
     const ok = $('project-create-ok');
-    ok.textContent = `✓ 创建成功：本地仓库 + GitHub 私有远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
+    ok.textContent = isWiringRetry
+      ? `✓ 规则接线已补齐：${created.name} 已保留在项目列表中并自动选中，可直接新建调度会话。`
+      : `✓ 创建成功：本地仓库 + GitHub 私有远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
     if (result.remote?.url) { ok.append(document.createTextNode(' 远端：')); const link = el('a', '', result.remote.url); link.href = result.remote.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; ok.append(link); }
     ok.hidden = false;
     render(); refresh();
-    showToast(`项目 ${created.name} 已创建并选中`);
+    showToast(isWiringRetry ? `项目 ${created.name} 规则接线已补齐` : `项目 ${created.name} 已创建并选中`);
     setTimeout(() => { if (projectCreateDialog.open && !projectCreateBusy) projectCreateDialog.close(); }, 1500);
   } catch (error) {
     const box = $('project-create-error');
     box.textContent = `✗ ${error.message}`; box.dataset.kind = error.kind || 'request'; box.hidden = false;
-    // 远端失败：本地已建好，刷新列表让它可选，并给出重试入口；本地失败什么都没留下，无需重试。
-    if (error.kind === 'remote' && error.retryable) { projectCreateRetry.hidden = false; if (error.project?.path && !state.createdProjects.includes(error.project.path)) state.createdProjects.push(error.project.path); refresh(); }
+    if (error.kind === 'wiring' && error.retryable) {
+      projectCreateRetryMode = 'wiring';
+      projectCreateRetry.textContent = '补齐规则接线';
+      projectCreateRetry.hidden = false;
+      if (error.project?.path) {
+        state.excludedProjects = (state.excludedProjects || []).filter(p => p !== error.project.path);
+        if (!state.createdProjects.includes(error.project.path)) state.createdProjects.push(error.project.path);
+        state.projectFilter = error.project.path;
+      }
+      render(); refresh();
+    } else if (error.kind === 'remote' && error.retryable) {
+      projectCreateRetryMode = 'remote';
+      projectCreateRetry.textContent = '重试关联远端';
+      projectCreateRetry.hidden = false;
+      if (error.project?.path && !state.createdProjects.includes(error.project.path)) state.createdProjects.push(error.project.path);
+      refresh();
+    }
   } finally { setProjectCreateBusy(false); }
 }
 $('new-project-entry').addEventListener('click', openProjectCreate);
 projectCreateDialog.querySelectorAll('.js-close-project-create').forEach(button => button.addEventListener('click', () => projectCreateDialog.close()));
 
 // ---- 项目显式登记表管理（顶栏「管理项目」· #1064）----
+const MAX_PROJECT_IMPORT_BATCH = 200;
 const projectManageDialog = $('project-manage-dialog');
 const projectManageBody = $('project-manage-body');
 const projectManageState = {
@@ -1853,17 +1884,22 @@ const projectManageState = {
   authExpired: false,
   error: '',
   notice: '',
+  truncated: false,
+  scanStats: null,
   candidates: [],
   registered: [],
   selectedKeys: new Set(),
+  wiringFailedMap: new Map(),
   confirmRemove: null,
 };
 
 function paintProjectManage() {
   if (!projectManageBody) return;
   const sub = $('project-manage-subtitle');
-  if (sub && isMacDevice) {
-    sub.textContent = '按远程安全口径：只从控制台主机扫描出的候选仓库中勾选加入，或将已有项目移出列表（不提供任意路径输入框，移出不删主机文件与仓库）。';
+  if (sub) {
+    sub.textContent = isMacDevice
+      ? '按远程安全口径：点「扫描本地项目」多选主机未纳入仓库后「一键导入 NoMoTo」，或将已有项目移出列表（不提供任意路径输入框，移出不删主机文件与仓库）。'
+      : '仅展示已纳入的工作区项目。点「扫描本地项目」多选未纳入的本地 Git 工作区后「一键导入 NoMoTo」；「移出列表」只取消登记，绝不删除本地文件、Git 仓库或远端。';
   }
   projectManageBody.replaceChildren(renderProjectManageBody(projectManageState, { deviceMode: isMacDevice }));
 }
@@ -1875,6 +1911,8 @@ async function loadProjectManageData({ keepSelection = false } = {}) {
   try {
     const data = await api('/api/projects/candidates');
     projectManageState.authExpired = false;
+    projectManageState.truncated = Boolean(data?.truncated);
+    projectManageState.scanStats = data?.scanStats || null;
     projectManageState.candidates = Array.isArray(data?.candidates) ? data.candidates : [];
     projectManageState.registered = Array.isArray(data?.registered)
       ? data.registered
@@ -1915,7 +1953,7 @@ function openProjectManage(initialMode = 'list') {
 }
 
 async function submitImportProjectCandidates() {
-  const keys = [...projectManageState.selectedKeys];
+  const keys = [...projectManageState.selectedKeys].slice(0, MAX_PROJECT_IMPORT_BATCH);
   if (!keys.length || projectManageState.busy || projectManageState.authExpired) return;
   projectManageState.busy = true;
   projectManageState.error = '';
@@ -1926,23 +1964,66 @@ async function submitImportProjectCandidates() {
       method: 'POST',
       body: JSON.stringify({ candidateKeys: keys }),
     });
-    const addedCount = Array.isArray(result?.added) ? result.added.length : keys.length;
-    for (const item of result?.added || []) {
+    const addedList = Array.isArray(result?.added) ? result.added : [];
+    const addedCount = addedList.length || keys.length;
+    const wiringFailed = Array.isArray(result?.wiringFailed) ? result.wiringFailed : [];
+    for (const item of addedList) {
       const p = item.path || item.id;
       state.excludedProjects = (state.excludedProjects || []).filter(x => x !== p);
+      projectManageState.wiringFailedMap.delete(p);
+    }
+    for (const wf of wiringFailed) {
+      if (wf?.id) projectManageState.wiringFailedMap.set(wf.id, wf.reason || '后台规则待补接线');
     }
     projectManageState.selectedKeys = new Set();
     projectManageState.mode = 'list';
-    projectManageState.notice = `✓ 已将 ${addedCount} 个项目加入列表。`;
     await refresh();
     await loadProjectManageData();
-    showToast(`已加入 ${addedCount} 个项目`);
+    if (wiringFailed.length) {
+      const failedNames = wiringFailed.map(w => `「${w.name || w.id}」`).join('、');
+      projectManageState.error = `已导入 ${addedCount} 个项目（均已保留在列表中）；其中 ${failedNames} 规则接线未完成（${wiringFailed[0].reason}），可点「补齐规则接线」单独重试。`;
+      projectManageState.notice = '';
+    } else {
+      projectManageState.notice = `✓ 已将 ${addedCount} 个本地项目一键导入 NoMoTo，并配齐后台规则。`;
+    }
+    showToast(`已导入 ${addedCount} 个项目`);
   } catch (error) {
     if (isMacDevice && error?.status === 401) {
       projectManageState.authExpired = true;
       projectManageState.error = '设备授权已失效，请重新绑定或解锁控制台后再试。';
     } else {
-      projectManageState.error = `✗ ${error?.message || '加入项目失败'}`;
+      projectManageState.error = `✗ ${error?.message || '导入项目失败'}`;
+    }
+  } finally {
+    projectManageState.busy = false;
+    paintProjectManage();
+  }
+}
+
+async function submitRetryProjectWiring(projectId, projectName) {
+  if (!projectId || projectManageState.busy || projectManageState.authExpired) return;
+  projectManageState.busy = true;
+  projectManageState.error = '';
+  projectManageState.notice = '';
+  paintProjectManage();
+  try {
+    await api('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify({ project: projectId, name: projectName || '', retryWiring: true }),
+    });
+    projectManageState.wiringFailedMap.delete(projectId);
+    await refresh();
+    await loadProjectManageData();
+    projectManageState.notice = `✓ 「${projectName || projectId}」后台任务派发与独立审阅规则已补齐！`;
+    showToast(`已补齐 ${projectName || '项目'} 规则接线`);
+  } catch (error) {
+    if (isMacDevice && error?.status === 401) {
+      projectManageState.authExpired = true;
+      projectManageState.error = '设备授权已失效，请重新绑定或解锁控制台后再试。';
+    } else {
+      const reason = error?.message || '补齐规则接线失败';
+      projectManageState.wiringFailedMap.set(projectId, reason);
+      projectManageState.error = `✗ ${reason}`;
     }
   } finally {
     projectManageState.busy = false;
@@ -1965,6 +2046,7 @@ async function submitConfirmRemoveProject() {
       body: JSON.stringify({ project: projectId, ...(hasActive ? { confirmActive: true } : {}) }),
     });
     state.createdProjects = state.createdProjects.filter(p => p !== projectId);
+    projectManageState.wiringFailedMap.delete(projectId);
     if (!state.excludedProjects.includes(projectId)) state.excludedProjects.push(projectId);
     if (state.projectFilter === projectId) state.projectFilter = '';
     projectManageState.confirmRemove = null;
@@ -1996,8 +2078,16 @@ projectManageDialog?.querySelectorAll('.js-close-project-manage').forEach(btn =>
 projectManageBody?.addEventListener('change', event => {
   const input = event.target;
   if (input?.tagName === 'INPUT' && input.type === 'checkbox' && input.dataset.candidateKey) {
-    if (input.checked) projectManageState.selectedKeys.add(input.dataset.candidateKey);
-    else projectManageState.selectedKeys.delete(input.dataset.candidateKey);
+    if (input.checked) {
+      if (projectManageState.selectedKeys.size >= MAX_PROJECT_IMPORT_BATCH) {
+        input.checked = false;
+        projectManageState.notice = `单批最多导入 ${MAX_PROJECT_IMPORT_BATCH} 个项目。`;
+      } else {
+        projectManageState.selectedKeys.add(input.dataset.candidateKey);
+      }
+    } else {
+      projectManageState.selectedKeys.delete(input.dataset.candidateKey);
+    }
     paintProjectManage();
   }
 });
@@ -2011,6 +2101,25 @@ projectManageBody?.addEventListener('click', event => {
     projectManageState.notice = '';
     projectManageState.error = '';
     void loadProjectManageData({ keepSelection: true });
+    return;
+  }
+  if (action === 'pm-select-all') {
+    const unregistered = projectManageState.candidates.filter(c => !c.alreadyRegistered);
+    projectManageState.selectedKeys = new Set(unregistered.slice(0, MAX_PROJECT_IMPORT_BATCH).map(c => c.candidateKey));
+    projectManageState.notice = unregistered.length > MAX_PROJECT_IMPORT_BATCH
+      ? `单批最多导入 ${MAX_PROJECT_IMPORT_BATCH} 个项目，已自动勾选前 ${MAX_PROJECT_IMPORT_BATCH} 个。`
+      : '';
+    paintProjectManage();
+    return;
+  }
+  if (action === 'pm-clear-all') {
+    projectManageState.selectedKeys = new Set();
+    projectManageState.notice = '';
+    paintProjectManage();
+    return;
+  }
+  if (action === 'pm-retry-wiring') {
+    void submitRetryProjectWiring(btn.dataset.project, btn.dataset.projectName);
     return;
   }
   if (action === 'pm-rescan') {
@@ -2060,10 +2169,10 @@ projectManageBody?.addEventListener('click', event => {
     void submitConfirmRemoveProject();
   }
 });
-projectCreateName.addEventListener('input', () => { resetProjectCreateFeedback(); createPathPreview(); });
+projectCreateName.addEventListener('input', () => { projectCreateRetryMode = null; resetProjectCreateFeedback(); createPathPreview(); });
 projectCreateName.addEventListener('keydown', event => { if (event.key === 'Enter' && !projectCreateSubmit.disabled) { event.preventDefault(); submitProjectCreate(false); } });
 projectCreateSubmit.addEventListener('click', () => submitProjectCreate(false));
-projectCreateRetry.addEventListener('click', () => submitProjectCreate(true));
+projectCreateRetry.addEventListener('click', () => submitProjectCreate(projectCreateRetryMode || 'remote'));
 $('project-filter').addEventListener('change', event => { state.projectFilter = event.target.value; render(); });
 $('clear-project-filter').addEventListener('click', () => { state.projectFilter = ''; render(); });
 let manualRefreshing = false;

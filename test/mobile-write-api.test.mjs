@@ -746,3 +746,207 @@ test('移动端服务重启：平台不支持时 GET supported:false、POST 501'
   const post = await mobileFetch(url, '/api/mobile/service-restart', { method: 'POST', token: ctx.deviceToken, body: { target: 'console', requestId: crypto.randomUUID() } });
   assert.equal(post.status, 501);
 });
+
+// ---------- #1090 / #1103：手机新建项目与三端导入统一自动接线 + 503 kind:'wiring' 保留项目 + 零远端 Git 独立补接线 ----------
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, realpathSync } from 'node:fs';
+import { assertDagConsumers } from '../src/dag-wiring.mjs';
+import { prChainEventType, resolvePrRoute } from '../src/pr-review-chain.mjs';
+
+test('手机新建项目（#1090）与三端批量导入自动生成 DAG/PR 规则；接线失败返回 503 kind:wiring 保留项目，retryWiring 零远端 Git 调用补齐', async t => {
+  const ctx = await setup(t);
+  const rawProjectsDir = path.join(ctx.root, 'projects');
+  const remotesDir = path.join(ctx.root, 'remotes');
+  mkdirSync(rawProjectsDir, { recursive: true });
+  mkdirSync(remotesDir, { recursive: true });
+  const projectsRoot = realpathSync(rawProjectsDir);
+
+  const rulesFile = path.join(ctx.root, 'rules.json');
+  const pair = { primary: 'codex', fallback: 'claude' };
+  writeFileSync(path.join(ctx.root, 'platform-models.json'), JSON.stringify({
+    enabled: true,
+    platforms: {
+      codex: { light: 'c-light', standard: 'c-standard', heavy: 'c-heavy' },
+      claude: { light: 'a-light', standard: 'a-standard', heavy: 'a-heavy' },
+    },
+    roles: { coord: pair, dev: pair, review: { primary: 'claude', fallback: 'codex' } },
+    sessions: { coord: { tier: 'standard' } },
+  }));
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { console: {} },
+    agents: {
+      codex: { use: 'codex', worker: 'local', model: 'c-exact' },
+      claude: { use: 'claude', worker: 'local', model: 'a-exact' },
+    },
+    rules: [
+      { name: '调度会话执行', when: { source: 'console', types: ['scheduling.message'] }, to: 'codex', cwd: WORKTREE },
+      { name: 'PR独立审阅', when: { source: 'console', types: ['chain.pr.review'] }, to: 'claude', cwd: WORKTREE, resume: false },
+    ],
+  }));
+
+  let ghCalls = 0;
+  let failCheckReason = null;
+  const fakeGh = async (args, { cwd } = {}) => {
+    ghCalls += 1;
+    if (args[0] === 'repo' && args[1] === 'view') return '{"visibility":"PRIVATE"}\n';
+    const name = args[2];
+    const bare = path.join(remotesDir, `${name}.git`);
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+    const targetCwd = cwd || args[args.indexOf('--source') + 1];
+    execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: targetCwd });
+    return `https://github.com/tester/${name}\n`;
+  };
+  const platformCheck = async () => {
+    if (failCheckReason) throw new Error(failCheckReason);
+  };
+
+  const server = createConsoleServer({
+    hubUrl: ctx.hub.url,
+    ownerKey: 'owner-key',
+    sourceKey: 'source-key',
+    host: '127.0.0.1',
+    root: ctx.root,
+    rulesFile,
+    projectsRoot,
+    projectRoots: [projectsRoot],
+    userHome: null,
+    deviceAuth: ctx.store,
+    projectCreateGh: fakeGh,
+    platformCheck,
+  }, ctx.sessions);
+  const url = await listen(server);
+  t.after(() => close(server));
+  const auth = { token: ctx.deviceToken };
+
+  // 1) 手机端正常新建项目（#1090）：自动写入 approved-projects.json 并生成 DAG + PR 审阅/返工规则
+  const okCreate = await mobileFetch(url, '/api/mobile/projects', { method: 'POST', body: { name: 'mobile-wired-ok' }, ...auth });
+  assert.equal(okCreate.status, 201);
+  const okCreatePath = path.join(projectsRoot, 'mobile-wired-ok');
+  assert.doesNotThrow(() => assertDagConsumers({ rulesFile, source: 'console', project: okCreatePath, tiers: true }));
+  const okRules = JSON.parse(readFileSync(rulesFile, 'utf8')).rules;
+  assert.equal(resolvePrRoute(okRules, okCreatePath).reviewType, prChainEventType(okCreatePath, 'review'));
+  assert.equal(resolvePrRoute(okRules, okCreatePath).reworkType, prChainEventType(okCreatePath, 'rework'));
+
+  // 2) 手机端新建项目遇到接线失败：返回 503 kind:'wiring'，保留项目，点「补齐规则接线」（retryWiring:true）gh 调用严格 0 增量
+  failCheckReason = '中台规则草稿暂时无法校验';
+  const failCreate = await mobileFetch(url, '/api/mobile/projects', { method: 'POST', body: { name: 'mobile-wire-retry' }, ...auth });
+  assert.equal(failCreate.status, 503);
+  const failCreateBody = await failCreate.json();
+  assert.equal(failCreateBody.kind, 'wiring');
+  assert.equal(failCreateBody.code, 'wiring-failed');
+  assert.equal(failCreateBody.retryable, true);
+  assert.equal(failCreateBody.project?.name, 'mobile-wire-retry');
+  assert.equal(failCreateBody.remote?.url, 'https://github.com/tester/mobile-wire-retry');
+
+  const projectsAfterFail = await (await fetch(`${url}/api/projects`)).json();
+  assert.equal(projectsAfterFail.projects.some(p => p.name === 'mobile-wire-retry'), true, '接线失败的项目必须保留在已登记列表中');
+
+  const ghBeforeRetry = ghCalls;
+  failCheckReason = null;
+  const retryRes = await mobileFetch(url, '/api/mobile/projects', {
+    method: 'POST',
+    body: { name: 'mobile-wire-retry', retryWiring: true },
+    ...auth,
+  });
+  assert.equal(retryRes.status, 200);
+  assert.equal(ghCalls, ghBeforeRetry, 'retryWiring 期间远端 gh/git 调用次数必须严格为 0');
+  const retryProjectPath = path.join(projectsRoot, 'mobile-wire-retry');
+  assert.doesNotThrow(() => assertDagConsumers({ rulesFile, source: 'console', project: retryProjectPath, tiers: true }));
+  assert.equal(resolvePrRoute(JSON.parse(readFileSync(rulesFile, 'utf8')).rules, retryProjectPath).reviewType, prChainEventType(retryProjectPath, 'review'));
+
+  // 3) 批量导入候选（Mac deviceView / 手机 / 网页同源）：部分失败返回 wiringFailed 且保留在 added 与登记表中，随后用 retryWiring 单独补齐
+  const candA = path.join(projectsRoot, 'import-good');
+  const candB = path.join(projectsRoot, 'import-partial-fail');
+  for (const dir of [candA, candB]) {
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+    writeFileSync(path.join(dir, 'README.md'), '# demo\n');
+    execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.com', 'add', '.'], { cwd: dir });
+    execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.com', 'commit', '-q', '-m', 'init'], { cwd: dir });
+  }
+
+  const macView = createDeviceView({
+    consoleId: 'mac-c1',
+    canAccess: () => true,
+    bindingStore: {
+      getConsole: () => ({ origin: url }),
+      getDeviceToken: () => ctx.deviceToken,
+    },
+  });
+  const scanRes = await macView(new Request('nomoto://console/api/projects/candidates'));
+  const scanBody = await scanRes.json();
+  const keyA = scanBody.candidates.find(c => c.name === 'import-good')?.candidateKey;
+  const keyB = scanBody.candidates.find(c => c.name === 'import-partial-fail')?.candidateKey;
+  assert.ok(keyA && keyB);
+
+  let checkCounter = 0;
+  failCheckReason = null;
+  const origCheck = platformCheck;
+  // 第 1 个候选通过，第 2 个候选校验抛错模拟部分接线失败
+  server.closeAllConnections?.();
+  let failOnSecond = true;
+  const checkWithSecondFail = async (_cfg, draft) => {
+    checkCounter += 1;
+    if (failOnSecond && draft && readFileSync(draft, 'utf8').includes('import-partial-fail')) {
+      throw new Error('模拟第二个候选接线失败');
+    }
+    return origCheck();
+  };
+  // 通过更新共享 failCheckReason 钩子模拟第 2 项失败
+  let callIdx = 0;
+  failCheckReason = null;
+  const server2 = createConsoleServer({
+    hubUrl: ctx.hub.url,
+    ownerKey: 'owner-key',
+    sourceKey: 'source-key',
+    host: '127.0.0.1',
+    root: ctx.root,
+    rulesFile,
+    projectsRoot,
+    projectRoots: [projectsRoot],
+    userHome: null,
+    deviceAuth: ctx.store,
+    projectCreateGh: fakeGh,
+    platformCheck: async (_cfg, draft) => {
+      callIdx += 1;
+      return checkWithSecondFail(_cfg, draft);
+    },
+  }, ctx.sessions);
+  const url2 = await listen(server2);
+  t.after(() => close(server2));
+
+  const macView2 = createDeviceView({
+    consoleId: 'mac-c2',
+    canAccess: () => true,
+    bindingStore: {
+      getConsole: () => ({ origin: url2 }),
+      getDeviceToken: () => ctx.deviceToken,
+    },
+  });
+  const importRes = await macView2(new Request('nomoto://console/api/projects/import-candidates', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ candidateKeys: [keyA, keyB] }),
+  }));
+  assert.equal(importRes.status, 200);
+  const importBody = await importRes.json();
+  assert.equal(importBody.added.length, 2, '部分接线失败时两个项目均须保留在 added 中');
+  assert.equal(importBody.wiringFailed.length, 1);
+  assert.equal(importBody.wiringFailed[0].name, 'import-partial-fail');
+  assert.equal(importBody.wiringFailed[0].retryable, true);
+  assert.doesNotThrow(() => assertDagConsumers({ rulesFile, source: 'console', project: candA, tiers: true }));
+
+  // 通过既有放行的 POST nomoto://console/api/projects 发送 retryWiring:true（零 desktop/ 改动）补齐规则接线，ghCalls 严格不变
+  failOnSecond = false;
+  const ghBeforeMacRetry = ghCalls;
+  const macRetryRes = await macView2(new Request('nomoto://console/api/projects', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project: importBody.wiringFailed[0].id, name: 'import-partial-fail', retryWiring: true }),
+  }));
+  assert.equal(macRetryRes.status, 200);
+  assert.equal(ghCalls, ghBeforeMacRetry, 'Mac/手机导入项补接线远端 gh 调用严格为 0');
+  assert.doesNotThrow(() => assertDagConsumers({ rulesFile, source: 'console', project: candB, tiers: true }));
+  assert.equal(resolvePrRoute(JSON.parse(readFileSync(rulesFile, 'utf8')).rules, candB).reviewType, prChainEventType(candB, 'review'));
+  assert.ok(callIdx >= 2);
+});

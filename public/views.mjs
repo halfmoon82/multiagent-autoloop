@@ -1296,6 +1296,7 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
   const registered = Array.isArray(pm.registered) ? pm.registered : [];
   const candidates = Array.isArray(pm.candidates) ? pm.candidates : [];
   const selectedKeys = pm.selectedKeys instanceof Set ? pm.selectedKeys : new Set();
+  const wiringFailedMap = pm.wiringFailedMap instanceof Map ? pm.wiringFailedMap : new Map();
 
   if (pm.error) {
     const err = el('div', 'dialog-error project-manage-banner', pm.error);
@@ -1309,31 +1310,40 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
   }
 
   if (pm.mode === 'candidates') {
+    const unregistered = candidates.filter(c => !c.alreadyRegistered);
     const head = el('div', 'project-manage-head');
+    const budgetText = pm.scanStats && typeof pm.scanStats.visitedDirs === 'number'
+      ? `耗时 ${pm.scanStats.elapsedMs ?? 0}ms · 访问 ${pm.scanStats.visitedDirs}/${pm.scanStats.maxDirs || 400} 目录`
+      : (deviceMode ? '主机候选勾选 · 禁传任意路径' : '有界只读扫描 · 仅列未纳入仓库');
     head.append(
-      el('strong', '', deviceMode ? '添加主机已有项目' : '添加已有项目'),
-      el('span', 'status good', deviceMode ? '主机候选勾选 · 禁传任意路径' : '扫描仅列候选 · 勾选才登记'),
+      el('strong', '', pm.loading
+        ? '扫描本地项目'
+        : (unregistered.length ? `扫描本地项目（发现 ${unregistered.length} 个未纳入仓库）` : '扫描本地项目（0 个未纳入仓库）')),
+      el('span', 'status good', budgetText),
     );
     root.append(head);
 
     if (deviceMode) {
-      root.append(el('p', 'subtle project-manage-note', '按远程安全口径：只从控制台主机扫描出的候选仓库中勾选加入，不提供任意路径输入框，每次变更记录设备审计。'));
+      root.append(el('p', 'subtle project-manage-note', '按远程安全口径：只从控制台主机有界扫描出的未纳入候选仓库中多选导入，不提供任意路径输入框，每次变更记录设备审计。'));
+    }
+
+    if (pm.truncated) {
+      const trunc = el('div', 'dialog-error project-manage-banner', '已达快速扫描上限（单次最多访问 400 个目录 / 800ms），当前仅展示前段已发现的未纳入本地 Git 仓库。');
+      trunc.setAttribute('role', 'status');
+      root.append(trunc);
     }
 
     if (pm.loading) {
-      root.append(el('p', 'subtle project-manage-empty', '正在只读扫描主机项目根目录下的候选仓库…'));
+      root.append(el('p', 'subtle project-manage-empty', '正在有界只读扫描本机未纳入的 Git 工作区…'));
       return root;
     }
-
-    const unregistered = candidates.filter(c => !c.alreadyRegistered);
-    const alreadyInList = candidates.filter(c => c.alreadyRegistered);
 
     if (!unregistered.length) {
       const emptyBox = el('div', 'project-manage-empty-box');
       emptyBox.dataset.state = 'add-existing-empty';
       emptyBox.append(
-        el('strong', '', '无可新加的候选仓库'),
-        el('p', 'subtle', '未发现尚未加入的已有 Git 仓库（主机项目根目录下的有效项目均已在列表中）。如需从零建仓，请点「新建项目」。'),
+        el('strong', '', '未发现尚未纳入的本地 Git 项目'),
+        el('p', 'subtle', '已扫描本机配置目录与常用代码工作区，现有本地 Git 仓库均已在 NoMoTo 项目列表中。如需从零建仓，请点「新建项目」。'),
       );
       const btns = el('div', 'project-manage-actions');
       const rescanBtn = el('button', 'button secondary', '重新扫描');
@@ -1348,28 +1358,42 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
       return root;
     }
 
+    const count = [...selectedKeys].filter(key => unregistered.some(c => c.candidateKey === key)).length;
+    const toolbar = el('div', 'project-manage-head');
+    toolbar.append(el('span', 'subtle', '仅列出尚未纳入的本地 Git 仓库（单批最多 200 个）'));
+    const toolBtns = el('div', 'project-manage-head-btns');
+    const selectAllBtn = el('button', 'button secondary', '全选');
+    selectAllBtn.type = 'button'; selectAllBtn.dataset.action = 'pm-select-all';
+    selectAllBtn.disabled = Boolean(pm.busy || pm.authExpired);
+    const clearAllBtn = el('button', 'button secondary', '清空');
+    clearAllBtn.type = 'button'; clearAllBtn.dataset.action = 'pm-clear-all';
+    clearAllBtn.disabled = Boolean(pm.busy || pm.authExpired || count === 0);
+    toolBtns.append(selectAllBtn, clearAllBtn);
+    toolbar.append(toolBtns);
+    root.append(toolbar);
+
     const listBox = el('div', 'project-manage-list');
     listBox.dataset.state = 'add-existing-candidates';
-    for (const item of [...unregistered, ...alreadyInList]) {
-      const checked = !item.alreadyRegistered && selectedKeys.has(item.candidateKey);
-      const row = el('label', `project-manage-row${item.alreadyRegistered ? ' muted' : ''}`);
+    for (const item of unregistered) {
+      const checked = selectedKeys.has(item.candidateKey);
+      const row = el('label', 'project-manage-row');
       const left = el('div', 'project-manage-left');
       const check = el('input');
       check.type = 'checkbox';
       check.dataset.candidateKey = item.candidateKey;
-      check.checked = Boolean(item.alreadyRegistered || checked);
-      check.disabled = Boolean(item.alreadyRegistered || pm.busy || pm.authExpired);
+      check.checked = Boolean(checked);
+      check.disabled = Boolean(pm.busy || pm.authExpired);
       const info = el('div', 'project-manage-info');
       info.append(el('strong', '', item.name || '未命名仓库'));
-      const metaText = item.alreadyRegistered
-        ? '已在项目列表中（自动跳过，且 .worktrees 子工作区已过滤）'
-        : (!deviceMode && item.path ? `${item.locationHint || '标准 Git 仓库'} · ${item.path}` : (item.locationHint || '位于已配置项目根目录 · 标准 Git 仓库'));
+      const metaText = !deviceMode && item.path
+        ? `${item.locationHint || '本地 Git 仓库'} · ${item.path}`
+        : (item.locationHint || '主机已有 Git 仓库 · 勾选后加入列表');
       info.append(el('div', 'row-meta', metaText));
       left.append(check, info);
       const pill = el(
         'span',
-        `status${item.alreadyRegistered ? '' : (checked ? ' good' : '')}`,
-        item.alreadyRegistered ? '已在列表中' : (checked ? '可加入' : '待勾选'),
+        `status${checked ? ' good' : ''}`,
+        checked ? '已选中' : '待勾选',
       );
       row.append(left, pill);
       listBox.append(row);
@@ -1381,8 +1405,7 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
     rescanBtn.type = 'button'; rescanBtn.dataset.action = 'pm-rescan'; rescanBtn.disabled = Boolean(pm.busy);
     const backBtn = el('button', 'button secondary', '返回已登记列表');
     backBtn.type = 'button'; backBtn.dataset.action = 'pm-back-list'; backBtn.disabled = Boolean(pm.busy);
-    const count = [...selectedKeys].filter(key => unregistered.some(c => c.candidateKey === key)).length;
-    const importBtn = el('button', 'button primary', count > 0 ? `加入选中的 ${count} 个项目` : '勾选后加入列表');
+    const importBtn = el('button', 'button primary', count > 0 ? `一键导入 NoMoTo（已选 ${count} 个）` : '请勾选要导入的项目');
     importBtn.type = 'button'; importBtn.dataset.action = 'pm-import-selected';
     importBtn.disabled = Boolean(pm.busy || pm.authExpired || count === 0);
     actions.append(rescanBtn, backBtn, importBtn);
@@ -1393,11 +1416,11 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
   const head = el('div', 'project-manage-head');
   head.append(el('strong', '', `已登记项目（${registered.length} 个）`));
   const headBtns = el('div', 'project-manage-head-btns');
-  const addExistingBtn = el('button', 'button primary', '＋ 添加已有项目');
-  addExistingBtn.type = 'button'; addExistingBtn.dataset.action = 'pm-open-candidates'; addExistingBtn.disabled = Boolean(pm.busy);
+  const scanLocalBtn = el('button', 'button primary', '扫描本地项目');
+  scanLocalBtn.type = 'button'; scanLocalBtn.dataset.action = 'pm-open-candidates'; scanLocalBtn.disabled = Boolean(pm.busy);
   const newProjBtn = el('button', 'button secondary', '新建项目');
   newProjBtn.type = 'button'; newProjBtn.dataset.action = 'pm-open-create'; newProjBtn.disabled = Boolean(pm.busy || pm.authExpired);
-  headBtns.append(addExistingBtn, newProjBtn);
+  headBtns.append(scanLocalBtn, newProjBtn);
   head.append(headBtns);
   root.append(head);
 
@@ -1412,7 +1435,7 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
       const activeText = formatProjectActivePill(target);
       guard.append(el('p', 'project-remove-warn', `在途提醒：该项目当前仍有 ${activeText}。移出列表不会强行中断在途任务，但该项目将立即从项目筛选、新建会话与新建 DAG 的可选列表中隐藏。`));
     }
-    guard.append(el('p', 'project-remove-safe', '此操作只取消列表登记：不会删除本地文件夹、不会删除 Git 仓库与提交历史、也不会删除或改动 GitHub 远端仓库；之后随时可在「添加已有项目」中勾选加回。'));
+    guard.append(el('p', 'project-remove-safe', '此操作只取消列表登记：不会删除本地文件夹、不会删除 Git 仓库与提交历史、也不会删除或改动 GitHub 远端仓库；之后随时可在「扫描本地项目」中勾选加回。'));
     const guardBtns = el('div', 'project-manage-actions');
     const cancelBtn = el('button', 'button secondary', '暂不移出');
     cancelBtn.type = 'button'; cancelBtn.dataset.action = 'pm-cancel-remove'; cancelBtn.disabled = Boolean(pm.busy);
@@ -1434,7 +1457,7 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
   }
 
   if (!registered.length) {
-    root.append(el('p', 'subtle project-manage-empty', '当前暂无已登记项目。可点「＋ 添加已有项目」勾选已有仓库，或点「新建项目」创建新仓库。'));
+    root.append(el('p', 'subtle project-manage-empty', '当前暂无已登记项目。可点「扫描本地项目」多选一键导入 NoMoTo，或点「新建项目」创建新仓库。'));
     return root;
   }
 
@@ -1442,6 +1465,7 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
   listBox.dataset.state = 'project-selector';
   for (const item of registered) {
     const projectId = item.path || item.id;
+    const wiringReason = wiringFailedMap.get(projectId) || item.wiringFailedReason || '';
     const row = el('div', 'project-manage-row');
     const info = el('div', 'project-manage-info');
     const titleLine = el('div', 'project-manage-title-line');
@@ -1451,17 +1475,30 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
     );
     const activeSummary = formatProjectActivePill(item);
     if (activeSummary) titleLine.append(el('span', 'status warn', activeSummary));
+    if (wiringReason) titleLine.append(el('span', 'status warn', '待补接线'));
     info.append(titleLine);
-    const meta = deviceMode
+    const baseMeta = deviceMode
       ? (activeSummary ? '移出仅取消列表展示，不删主机文件与仓库' : '当前无在途 DAG 或活跃会话 · 移出不删主机文件与仓库')
       : `${projectId}${activeSummary ? '' : ' · 当前无在途 DAG 或活跃会话'}`;
+    const meta = wiringReason ? `后台规则待补接线（${wiringReason}） · ${baseMeta}` : baseMeta;
     info.append(el('div', 'row-meta', meta));
+    const rowBtns = el('div', 'project-manage-head-btns');
+    if (wiringReason) {
+      const wireBtn = el('button', 'button primary project-amber-btn', '补齐规则接线');
+      wireBtn.type = 'button';
+      wireBtn.dataset.action = 'pm-retry-wiring';
+      wireBtn.dataset.project = projectId;
+      wireBtn.dataset.projectName = item.name || '';
+      wireBtn.disabled = Boolean(pm.busy || pm.authExpired);
+      rowBtns.append(wireBtn);
+    }
     const removeBtn = el('button', 'button secondary', '移出列表');
     removeBtn.type = 'button';
     removeBtn.dataset.action = 'pm-ask-remove';
     removeBtn.dataset.project = projectId;
     removeBtn.disabled = Boolean(pm.busy || pm.authExpired);
-    row.append(info, removeBtn);
+    rowBtns.append(removeBtn);
+    row.append(info, rowBtns);
     listBox.append(row);
   }
   root.append(listBox);
