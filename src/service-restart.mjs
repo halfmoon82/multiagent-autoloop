@@ -17,6 +17,7 @@ const REQUEST_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HANDOFF_TIMEOUT_MS = 30000;
 const MAX_ATTEMPTS = 3;
+const INTERRUPTED_LIMIT = 20;
 const EXECUTOR_SCRIPT = fileURLToPath(new URL('../scripts/service-restart.mjs', import.meta.url));
 
 export class RestartError extends Error {
@@ -27,9 +28,15 @@ export const restartDir = root => path.join(root, 'service-restart');
 // 执行者（launchd 一次性任务）stdout/stderr 日志位置：必须在系统盘，不能随运行目录上外置卷。
 export const executorLogFile = (operationId, tmpdir = os.tmpdir()) => path.join(tmpdir, `autoloop-restart-${operationId}.log`);
 const lockDir = root => path.join(restartDir(root), 'active');
+const interruptionOverflowFile = root => path.join(lockDir(root), 'interruption-overflow.json');
 const recordFile = (root, id) => path.join(restartDir(root), `${id}.json`);
 const pointerFile = (root, requestId) => path.join(restartDir(root), `request-${createHash('sha256').update(requestId).digest('hex')}.json`);
 const clip = value => String(value ?? '').replace(/\s+/g, ' ').slice(0, 240);
+
+function summarizeInterrupted(items) {
+  if (items.length <= INTERRUPTED_LIMIT) return items;
+  return [...items.slice(0, INTERRUPTED_LIMIT - 1), `共 ${items.length} 项可能中断（仅列前 ${INTERRUPTED_LIMIT - 1} 项）`];
+}
 
 // 维护门：重启锁存在期间，控制台侧新派发（会话轮次、DAG、console-acp worker）一律拒绝。
 export function isRestartActive(root) { return Boolean(root) && existsSync(lockDir(root)); }
@@ -109,8 +116,11 @@ export function createRestartManager({ root, preflight, handoff }) {
       // force（2026-12-07 主人授权）：跳过空闲门禁，把将被中断的会话/run 清单写进记录供审计与界面确认。
       const check = await preflight(target, { force });
       if (!check?.ok) return { operationId: null, target, phase: 'blocked', reason: clip(check?.reason || '无法确认安全状态'), blockers: (check?.items || []).slice(0, 5) };
+      const interrupted = force ? [...new Set(check.interrupted)] : [];
+      // 溢出条目只在维护锁内暂存，供执行者精确去重计数；释放锁时一并清理。
+      if (interrupted.length > INTERRUPTED_LIMIT) await writeJson(interruptionOverflowFile(root), interrupted.slice(INTERRUPTED_LIMIT - 1));
       const record = { operationId, requestId, target, phase: 'handoff', createdAt: new Date().toISOString(), identity: check.identity,
-        ...(force ? { force: true, interrupted: (check?.interrupted || []).slice(0, 10) } : {}) };
+        ...(force ? { force: true, interrupted: summarizeInterrupted(interrupted) } : {}) };
       await writeJson(recordFile(root, operationId), record);
       await writeJson(pointerFile(root, requestId), { operationId, target });
       handoffStarted = true;
@@ -149,8 +159,8 @@ export function consoleRestartManager(config, req) {
   config.serviceRestart = adapter ? createRestartManager({ root: config.root, preflight: adapter.preflight, handoff: adapter.handoff }) : null;
   return config.serviceRestart;
 }
-// 浏览器/手机只看阶段与脱敏原因；进程号、监管单元、目录与接管证据留在私有记录里。
-export const publicRestartRecord = record => record && Object.fromEntries(['operationId', 'target', 'phase', 'stage', 'attempt', 'reason', 'detail', 'blocked', 'blockers', 'force', 'interrupted', 'createdAt', 'finishedAt'].filter(key => record[key] !== undefined).map(key => [key, record[key]]));
+// 浏览器/手机只看阶段与脱敏原因；目标身份与接管证据留在本机操作记录里。
+export const publicRestartRecord = record => record && Object.fromEntries(['operationId', 'target', 'phase', 'stage', 'attempt', 'reason', 'detail', 'blocked', 'blockers', 'force', 'interrupted', 'createdAt', 'finishedAt'].filter(key => record[key] !== undefined).map(key => [key, key === 'reason' ? record.publicReason ?? record.reason : record[key]]));
 
 // 执行者：在独立监管任务里跑完「认领 → 证明脱离 → 复查空闲 → 重启 → 验证 → 有界恢复」。
 export async function runRestart({ root, operationId, deps }) {
@@ -173,17 +183,31 @@ export async function runRestart({ root, operationId, deps }) {
     if (!check?.ok) return finish('failed', { stage: 'checking', blocked: true, reason: clip(`停止前复查未通过，服务未停止：${check?.reason}`) });
     const { pid, unit } = check.identity || {};
     if (pid !== record.identity?.pid || unit !== record.identity?.unit) return finish('failed', { stage: 'checking', reason: '目标进程或监管单元在交接期间发生变化，服务未停止' });
+    if (record.force) {
+      const initial = record.interrupted ?? [];
+      const overflow = await readJson(interruptionOverflowFile(root));
+      const beforeHandoff = overflow ? initial.slice(0, -1).concat(overflow) : initial;
+      const items = [...new Set(beforeHandoff.concat(check.interrupted ?? []))];
+      await updateRecord(root, operationId, { interrupted: summarizeInterrupted(items) });
+    }
     let reason = '';
+    let publicReason;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      publicReason = undefined;
       await updateRecord(root, operationId, { phase: 'restarting', attempt });
       try { await deps.restart(record.identity); }
       catch (error) { reason = clip(`重启命令失败：${error.message}`); continue; }
       await updateRecord(root, operationId, { phase: 'verifying', attempt });
       const result = await deps.verify(record.target, record.identity);
       if (result?.ok) return finish('succeeded', { attempt, newPid: result.pid, detail: clip(result.detail) });
-      reason = clip(result?.reason || '未确认新进程健康');
+      reason = result?.reason || '未确认新进程健康';
+      publicReason = result?.publicReason;
     }
-    return finish('failed', { stage: 'verifying', attempt: MAX_ATTEMPTS, reason: clip(`已有界重试 ${MAX_ATTEMPTS} 次仍未恢复：${reason}`) });
+    const prefix = `已有界重试 ${MAX_ATTEMPTS} 次仍未恢复：`;
+    return finish('failed', { stage: 'verifying', attempt: MAX_ATTEMPTS,
+      reason: publicReason ? prefix + reason : clip(prefix + reason),
+      ...(publicReason ? { publicReason: prefix + publicReason } : {}),
+    });
   } catch (error) {
     return finish('failed', { stage: 'executor', reason: clip(error.message) });
   }
@@ -238,7 +262,13 @@ const loopbackPort = url => {
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-export function createSystemAdapter({ root, config, consolePort, platform = process.platform, exec = execFile, uid = os.userInfo().uid, home = os.homedir(), tmpdir = os.tmpdir(), readSessions, fetchImpl = fetch, verifyTimeoutMs = 60000 }) {
+function ancestors(pid, parents) {
+  const chain = new Set();
+  for (let current = pid; current > 1 && !chain.has(current); current = parents.get(current)) chain.add(current);
+  return [...chain];
+}
+
+export function createSystemAdapter({ root, config, consolePort, platform = process.platform, exec = execFile, uid = os.userInfo().uid, home = os.homedir(), tmpdir = os.tmpdir(), readSessions, fetchImpl = fetch, readSystemFile = readFileSafe, verifyTimeoutMs = 60000 }) {
   if (!['darwin', 'linux'].includes(platform)) return null;
   const kind = platform === 'darwin' ? 'launchd' : 'systemd';
   const ports = { console: Number(consolePort) || null, hub: loopbackPort(config.hubUrl) };
@@ -259,34 +289,53 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
   }
   async function unitOf(pid) {
     if (platform === 'linux') {
-      const cgroup = readFileSafe(`/proc/${pid}/cgroup`)?.split('\n').find(line => line.startsWith('0::'))?.slice(3) || '';
+      const cgroup = readSystemFile(`/proc/${pid}/cgroup`)?.split('\n').find(line => line.startsWith('0::'))?.slice(3) || '';
       const unit = cgroup.match(/\/user@\d+\.service\/(?:[^/]+\/)*([\w@.-]+\.service)$/)?.[1];
       return unit ? { unit, cgroup } : null;
     }
-    const table = await processTable();
-    const parent = new Map(table);
-    const chain = new Set();
-    for (let current = pid; current > 1 && !chain.has(current); current = parent.get(current)) chain.add(current);
     const dir = path.join(home, 'Library', 'LaunchAgents');
     const labels = existsSync(dir) ? readdirSync(dir).filter(name => /^[\w.-]+\.plist$/.test(name)).map(name => name.slice(0, -6)) : [];
-    const matches = [];
+    const jobs = [];
     for (const label of labels) {
       // 只解析 pid 行；launchctl print 含环境值，整段输出绝不写入记录或日志。
       const out = await run(exec, 'launchctl', ['print', `gui/${uid}/${label}`]).catch(() => '');
       const jobPid = Number(out.match(/^\s*pid = (\d+)$/m)?.[1]);
-      if (chain.has(jobPid)) matches.push({ unit: label, jobPid });
+      if (jobPid > 1) jobs.push({ unit: label, jobPid });
     }
-    return matches.length === 1 ? matches[0] : null;
-  }
-  async function unitPids(found) {
-    if (platform === 'linux') return (readFileSafe(path.join('/sys/fs/cgroup', found.cgroup, 'cgroup.procs')) || '').split(/\s+/).filter(Boolean).map(Number);
     const table = await processTable();
+    const chain = ancestors(pid, new Map(table));
+    const matches = jobs.filter(job => chain.includes(job.jobPid));
+    return matches.length === 1 ? { ...matches[0], table, chain } : null;
+  }
+  function unitPids(found) {
+    if (platform === 'linux') return (readSystemFile(path.join('/sys/fs/cgroup', found.cgroup, 'cgroup.procs')) || '').split(/\s+/).filter(Boolean).map(Number);
     const tree = new Set([found.jobPid]);
-    for (let grew = true; grew;) { grew = false; for (const [pid, ppid] of table) if (tree.has(ppid) && !tree.has(pid)) { tree.add(pid); grew = true; } }
+    for (let grew = true; grew;) { grew = false; for (const [pid, ppid] of found.table) if (tree.has(ppid) && !tree.has(pid)) { tree.add(pid); grew = true; } }
     return [...tree];
   }
 
-  async function identify(target) {
+  async function hubExtraPids(found, pid) {
+    let members = unitPids(found);
+    if (!members.includes(pid)) return null;
+    if (members.length === 1) return [];
+    let { jobPid, chain } = found;
+    if (platform === 'linux') {
+      const mainPid = await run(exec, 'systemctl', ['--user', 'show', '--property=MainPID', '--value', '--', found.unit]).catch(() => '');
+      jobPid = Number(mainPid.trim());
+      chain = ancestors(pid, new Map(await processTable()));
+      // MainPID 查询期间可能出现新的 worker，按最新的 cgroup 成员判定中断范围。
+      members = unitPids(found);
+      if (!members.includes(pid)) return null;
+    }
+    const jobIndex = chain.indexOf(jobPid);
+    const wrapperChain = jobIndex < 0 ? [pid] : chain.slice(0, jobIndex + 1);
+    // 只有整条父子链都属于监管单元，才把包装进程排除出中断清单。
+    const unitMembers = new Set(members);
+    const wrappers = new Set(wrapperChain.every(member => unitMembers.has(member)) ? wrapperChain : [pid]);
+    return members.filter(member => !wrappers.has(member));
+  }
+
+  async function identify(target, { force = false } = {}) {
     const port = ports[target];
     if (!port) return { ok: false, reason: target === 'hub' ? 'Hub 不是本机地址，不能从这里重启' : '未配置控制台端口' };
     const pid = await listenerPid(port);
@@ -294,10 +343,14 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     if (!pid) return { ok: false, reason: '目标没有在监听；若是监管任务被卸载，请按运行时 runbook 重新登记，不在这里猜测' };
     const found = await unitOf(pid);
     if (!found) return { ok: false, reason: `未找到唯一的${kind === 'launchd' ? '用户 LaunchAgent' : '用户 systemd 服务'}监管该进程（自定义或未支持的监管）` };
-    // Hub 与 worker 同进程（标准 `agent-autoloop up`）时随 Hub 一起重启，由两源空闲门禁保证 worker 手上无活（2026-12-07 主人定）；
-    // 单元内另有子进程时无法确认它们不是在途工作，仍阻止。
-    if (target === 'hub' && (await unitPids(found)).length !== 1) return { ok: false, reason: 'Hub 监管单元内还有其他进程（可能是在途 worker），无法确认不受影响，已阻止' };
-    return { ok: true, identity: { target, kind, pid, unit: found.unit, cwd: await processCwd(pid) } };
+    let interrupted = [];
+    if (target === 'hub') {
+      const extraPids = await hubExtraPids(found, pid);
+      if (!extraPids) return { ok: false, reason: '无法确认 Hub 监听进程属于该监管单元，已阻止' };
+      interrupted = extraPids.map(pid => `Hub 监管单元进程 PID ${pid}`);
+      if (!force && interrupted.length) return { ok: false, reason: 'Hub 监管单元内还有其他进程（可能是在途 worker），无法确认不受影响，已阻止', items: interrupted };
+    }
+    return { ok: true, identity: { target, kind, pid, unit: found.unit, cwd: await processCwd(pid) }, ...(force ? { interrupted } : {}) };
   }
   async function sessionsIdle() {
     if (readSessions) {
@@ -311,14 +364,14 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     return judgeSessions(response?.ok ? await response.json().catch(() => null) : null);
   }
   async function preflight(target, { force = false } = {}) {
-    const found = await identify(target);
+    const found = await identify(target, { force });
     if (!found.ok) return found;
     const hub = judgeHub(await hubRequest(config, '/v1/state', { cacheMs: 0 }).catch(() => null));
     const sessions = await sessionsIdle();
     const blockers = [hub, sessions].filter(item => !item.idle);
-    if (!blockers.length) return found;
     // force：空闲门禁整体跳过（含 Hub 挂死读不到状态），把将被中断的清单交回记录与界面。
-    if (force) return { ...found, interrupted: blockers.flatMap(item => item.items || [item.reason]) };
+    if (force) return { ...found, interrupted: [...blockers.flatMap(item => item.items || [item.reason]), ...found.interrupted] };
+    if (!blockers.length) return found;
     const blocker = blockers[0];
     return { ok: false, reason: blocker.reason, items: blocker.items || [] };
   }
@@ -357,7 +410,10 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
       throw error;
     }
     const diag = kind === 'launchd'
-      ? await run(exec, 'launchctl', ['print', `gui/${uid}/${label(record)}`], 5000).then(out => `（执行者任务：${out.trim().split('\n').slice(0, 3).join('；') || '无输出'}）`, error => `（执行者任务查询失败：${error.message}）`)
+      ? await run(exec, 'launchctl', ['print', `gui/${uid}/${label(record)}`], 5000).then(out => {
+        const lines = out.split('\n').map(line => line.trim()).filter(line => /^(?:state = [a-z ]+|pid = \d+|last exit code = -?\d+)$/.test(line));
+        return `（执行者任务：${lines.join('；') || '无状态或退出码'}）`;
+      }, () => '（执行者任务查询失败）')
       : '';
     await failHandoff(`独立执行者未在时限内接管，服务未停止${diag}`);
     throw new RestartError(504, '独立执行者未在时限内确认接管');
@@ -391,7 +447,7 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
       const found = await unitOf(pid);
       const cwd = await processCwd(pid);
       if (found?.unit !== old.unit || cwd !== old.cwd) {
-        mismatch = `新监听进程的监管单元或目录与原服务不符（单元 ${found?.unit ?? '未登记'}，目录 ${cwd ?? '未取到'}）`;
+        mismatch = `新监听进程的监管单元或目录与原服务不符（期望：单元 ${old.unit}，目录 ${old.cwd ?? '未取到'}，旧 PID ${old.pid}；实际：单元 ${found?.unit ?? '未登记'}，目录 ${cwd ?? '未取到'}，新 PID ${pid}）`;
         continue;
       }
       mismatch = null;
@@ -400,7 +456,8 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
       const other = target === 'console' ? await healthy('hub') : await fetchImpl(`http://127.0.0.1:${ports.console}/api/state`, { signal: AbortSignal.timeout(5000) }).then(r => r.ok, () => false);
       return { ok: true, pid, detail: target === 'console' ? `Hub 连接${other ? '正常' : '暂不可用'}` : `控制台重连${other ? '正常' : '暂未确认'}` };
     }
-    return { ok: false, reason: mismatch ? `超时：${mismatch}` : '超时：未确认目标新进程与健康状态' };
+    if (mismatch) return { ok: false, reason: `超时：${mismatch}`, publicReason: '超时：新监听进程的监管单元或目录与原服务不符' };
+    return { ok: false, reason: '超时：未确认目标新进程与健康状态' };
   }
   async function cleanup(record) {
     if (kind !== 'launchd') return;
