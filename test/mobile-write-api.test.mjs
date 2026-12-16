@@ -132,6 +132,8 @@ async function setup(t, { cards = [], conflictCards = new Set(), boomCards = new
     deviceAuth: store,
     // 平台模型保存的 CLI 校验换成桩：本测试只验网关与审计链路，不跑真实 cli check。
     platformCheck: async () => {},
+    modelProbeOptions: { run: async () => ({ stdout: 'OK' }), acp: async () => ({ stdout: 'OK' }) },
+    scoreOptions: { fetchFn: async () => { throw new Error('offline'); } },
   }, sessions);
   const url = await listen(server);
   t.after(async () => { await close(server); await close(hub.server); rmSync(sessions.workspace, { recursive: true, force: true }); });
@@ -478,6 +480,19 @@ test('平台与模型走设备鉴权移动网关：未绑定 401，绑定可读�
 // 回归：保存成功路径的审计动作名必须过 device-auth 的 /^[a-z][a-z.]{1,40}$/ 校验。
 // 曾用带连字符的 'admin.platform-models'，保存实际写盘成功后审计抛 400，
 // 手机端收到「请求无效」误以为保存失败（2026-11-23 真机事故）。
+test('平台与模型一键探测经移动网关：未绑定 401，绑定返回建议并留审计', async t => {
+  const ctx = await setup(t);
+  const route = '/api/mobile/admin/platform-models/probe';
+  assert.equal((await mobileFetch(ctx.url, route, { method: 'POST', body: {} })).status, 401);
+  const res = await mobileFetch(ctx.url, route, { method: 'POST', token: ctx.deviceToken, body: {} });
+  if (res.status !== 200) assert.fail(await res.text());
+  const body = await res.json();
+  assert.ok(Array.isArray(body.probes) && body.suggestion?.settings);
+  assert.equal(body.scores.source, 'snapshot');
+  const audit = JSON.parse(readFileSync(path.join(ctx.root, 'device-auth.json'), 'utf8')).audit || [];
+  assert.ok(audit.some(entry => entry.action === 'admin.platform.models.probe' && entry.result === 'ok'));
+});
+
 test('平台与模型经移动网关保存成功：200、落盘且审计留痕', async t => {
   const ctx = await setup(t);
   writeFileSync(path.join(ctx.root, 'rules.json'), JSON.stringify({

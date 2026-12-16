@@ -33,7 +33,10 @@ test('非精确 tag、修改或非官方来源都不得宣称已是最新，允�
     writeFileSync(path.join(f.app, 'file'), 'changed');
     assert.equal((await checkHubUpdate({ root: f.root, fetchImpl: fetchRelease })).status, 'unknown');
     f.git('add', 'file'); f.git('commit', '-m', 'local change');
-    assert.equal((await checkHubUpdate({ root: f.root, fetchImpl: fetchRelease })).status, 'unknown');
+    const patched = await checkHubUpdate({ root: f.root, fetchImpl: fetchRelease });
+    assert.equal(patched.status, 'update-available');
+    assert.equal(patched.current, '1.2.0');
+    assert.equal(patched.localCommits, 1);
     f.git('remote', 'set-url', 'origin', 'https://example.org/untrusted.git');
     assert.equal((await checkHubUpdate({ root: f.root, fetchImpl: fetchRelease })).status, 'unknown');
   } finally { rmSync(f.root, { recursive: true, force: true }); }

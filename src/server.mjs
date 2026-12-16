@@ -1908,7 +1908,7 @@ async function handleApi(config, req, res, url) {
         return origEnd(chunk, ...rest);
       };
     }
-    if (handleMobileWrite(req, res, url, { device, config })) return true;
+    if (handleMobileWrite(req, res, url, { device, config, oneClickProbe: () => runOneClickProbe(config) })) return true;
     // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。
     // POST/DELETE /api/mobile/push-token；GET/PUT /api/mobile/notify-prefs。
     if (url.pathname === '/api/mobile/push-token' || url.pathname === '/api/mobile/notify-prefs') {
