@@ -1428,7 +1428,8 @@ async function handleApi(config, req, res, url) {
     const live = cache.getOrCompute('state:live', async () => {
       const state = await hubRequest(config, '/v1/state', { timeout: LIVE_HUB_STATE_TIMEOUT_MS });
       if (!Array.isArray(state?.runs) || !Array.isArray(state?.cards)) return { value: null, signature: null };
-      return { ...state, spending: summarizeTodaySpending(state, [], { incomplete: true }) };
+      const cards = await enrichStateCards(config, state.cards);
+      return { ...state, cards, spending: summarizeTodaySpending(state, [], { incomplete: true }) };
     }).then(result => result.value ? result : refresh, () => refresh);
     return sendCachedJson(req, res, await Promise.race([refresh, live]), securityHeaders());
   }

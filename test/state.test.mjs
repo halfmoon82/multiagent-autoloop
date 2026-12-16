@@ -75,7 +75,9 @@ test('device session stays reachable while historical usage is being projected',
 
 test('cold console and device state can read current Hub tasks while usage is still pending', { timeout: 8000 }, async t => {
   const run = { id: 12, state: 'claimed', rule: 'live' };
-  const hub = await fakeHub((_req, res) => json(res, { seq: 12, runs: [run], cards: [] }));
+  const card = { id: 8, lane: 'scheduling:local-s', state: 'open' };
+  const project = '/workspace/acme-project';
+  const hub = await fakeHub((_req, res) => json(res, { seq: 12, runs: [run], cards: [card] }));
   const finish = Promise.withResolvers();
   const deviceAuth = createDeviceStore();
   const { deviceToken } = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'slow usage', platform: 'macOS' });
@@ -83,7 +85,7 @@ test('cold console and device state can read current Hub tasks while usage is st
     ...configFor(hub.url),
     deviceAuth,
     usageProjector: { project: async () => finish.promise },
-  }, false);
+  }, { list: () => [{ id: 'local-s', project }] });
   const url = await listen(server);
   t.after(async () => { finish.resolve({ frontRuns: [run], todayRuns: [] }); await close(server); await close(hub.server); });
   const responses = await Promise.all([
@@ -95,6 +97,7 @@ test('cold console and device state can read current Hub tasks while usage is st
     assert.equal(response.headers.get('x-nomoto-state-stale'), null);
     const state = await response.json();
     assert.deepEqual(state.runs, [run]);
+    assert.deepEqual(state.cards, [{ ...card, project }]);
     assert.equal(state.spending.today.incomplete, true);
     assert.equal(state.spending.today.cost, null);
   }

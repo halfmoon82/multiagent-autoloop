@@ -336,8 +336,8 @@ export function refresh(options = {}) {
       const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([
         (!macAuto || view !== 'sessions' || !state.snapshot)
           ? api('/api/state', { ...reqOpts, onStale: () => { staleState = true; } }) : undefined,
-        due(view === 'rules' || !state.snapshot, '/api/rules'),
-        due(!state.snapshot, '/api/projects'),
+        api('/api/rules', reqOpts),
+        api('/api/projects', reqOpts),
         due(progress, '/api/serial-progress').catch(() => null),
         due(view === 'sessions' && state.archivedOpen, '/api/session-archives?summary=1').catch(() => null),
         due(progress || view === 'admin', '/api/detours').catch(() => null),
@@ -401,8 +401,9 @@ export function refresh(options = {}) {
       const dagVisibleView = state.view === 'overview' || state.view === 'dag';
       render(); if (!skipDag && (!background || dagVisibleView)) void refreshDagTracked();
     } catch (error) {
+      const connected = isMacDevice && (Boolean(state.snapshot) || await sessionsTask.catch(() => false));
       if (seq === fullRefreshSeq && !manualReloadScheduled) {
-        setConnection(isMacDevice && Boolean(state.snapshot), isMacDevice ? '数据更新延迟' : '连接失败');
+        setConnection(connected, isMacDevice ? '数据更新延迟' : '连接失败');
         showErrorNotice(`无法更新：${error.message}`);
       }
       if (throwOnError) throw error;
@@ -2346,12 +2347,8 @@ setInterval(() => {
   }
   if (isMacDevice) {
     if (pollTick % 5 === 0) {
-      if (state.view === 'sessions') {
-        void refreshSessions();
-        if (!state.snapshot || state.archivedOpen) void refresh({ background: true });
-      } else {
-        void refresh({ background: true });
-      }
+      if (state.view === 'sessions') void refreshSessions();
+      void refresh({ background: true });
     } else if (state.view === 'sessions' && selected && (selected.turnStartedAt || selected.busy)) {
       void refreshSessions({ id: selected.id });
     }

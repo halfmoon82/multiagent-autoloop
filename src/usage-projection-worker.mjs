@@ -4,11 +4,29 @@ import { projectDagNodeRuns } from './official-cost.mjs';
 
 const PROJECT_TIMEOUT_MS = 60_000;
 
+function billingForTransport(row) {
+  const billing = row?.billing;
+  return typeof billing?.toJSON === 'function' ? { ...row, billing: billing.toJSON() } : row;
+}
+
+function runForTransport(run) {
+  const usage = billingForTransport(run?.usage);
+  return usage === run?.usage ? run : { ...run, usage };
+}
+
 if (!isMainThread && workerData?.usageProjection) {
   parentPort.on('message', ({ id, input, chain, dag }) => {
     try {
       const project = dag ? projectDagNodeRuns : chain ? projectChainBilling : projectUsageRuns;
-      parentPort.postMessage({ id, result: project({ ...input, config: workerData }) });
+      const projection = project({ ...input, config: workerData });
+      // Structured clone omits the non-enumerable unpriced reasons on billing records.
+      const result = Array.isArray(projection)
+        ? projection.map(chain && input.reconcile ? billingForTransport : runForTransport)
+        : {
+            frontRuns: projection.frontRuns.map(runForTransport),
+            todayRuns: projection.todayRuns.map(runForTransport),
+          };
+      parentPort.postMessage({ id, result });
     } catch (error) {
       parentPort.postMessage({ id, error: { message: error.message } });
     }

@@ -1214,15 +1214,14 @@ export function createDesktopNotificationCenter({
   }
 
   async function unbindAndCleanup(consoleId) {
+    const result = await bindingStore.unbindConsole(consoleId);
+    if (!result.removed || bindingStore.getConsole(consoleId)) return result;
     perConsole.delete(consoleId);
     releaseNotificationsForConsole(consoleId);
     probes.delete(consoleId);
     notificationResponses.delete(consoleId);
-    const existing = bindingStore.getConsole(consoleId);
-    const partition = existing?.partition || null;
-    const result = await bindingStore.unbindConsole(consoleId);
     onUnbind?.(consoleId);
-    await tabManager.destroyTabAndClearPartition(consoleId, partition || result.partition);
+    await tabManager.destroyTabAndClearPartition(consoleId, result.partition);
     onStateChange();
     return result;
   }
@@ -2405,7 +2404,6 @@ export function createDesktopApp({
     });
     handleShell('desktop:unbind-console', async (_ev, consoleId) => {
       const res = await notifier.unbindAndCleanup(consoleId);
-      downloadManager.cancelDownloadsForConsole(consoleId);
       return { ok: true, ...res, state: getStateSnapshot() };
     });
     handleShell('desktop:rename-console', (_ev, payload = {}) => {

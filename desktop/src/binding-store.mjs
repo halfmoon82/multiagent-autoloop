@@ -514,6 +514,7 @@ export function createBindingStore({
         }
       }
 
+      if (findEntry(consoleId) !== entry) return { removed: false, id: consoleId, origin: null, partition: null };
       const snapshotConsoles = state.consoles;
       state.consoles = state.consoles.filter(item => item.id !== entry.id);
       try {
