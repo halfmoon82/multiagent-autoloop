@@ -205,6 +205,31 @@ export function redactDiagText(value, maxChars = 200) {
   }
 }
 
+export function normalizeDecisionAnswer(input) {
+  if (input === undefined || input === null) return null;
+  if (typeof input === 'string') {
+    const answerText = redactDiagText(input, 800);
+    if (!answerText) throw new DagRunError('BAD_INPUT', 'decisionAnswer 缺少有效回答文本');
+    return { cardId: null, question: null, answerText, at: iso() };
+  }
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    throw new DagRunError('BAD_INPUT', 'decisionAnswer 必须是对象或非空字符串');
+  }
+  const rawCardId = input.cardId ?? null;
+  let cardId = null;
+  if (rawCardId !== null && rawCardId !== undefined && String(rawCardId).trim() !== '') {
+    const trimmed = String(rawCardId).trim();
+    cardId = /^\d+$/.test(trimmed) && Number.isSafeInteger(Number(trimmed)) ? Number(trimmed) : redactDiagText(trimmed, 80);
+  }
+  const question = input.question != null ? (redactDiagText(String(input.question), 400) || null) : null;
+  const answerText = redactDiagText(String(input.answerText ?? input.answer ?? input.text ?? ''), 800);
+  if (!answerText) throw new DagRunError('BAD_INPUT', 'decisionAnswer 缺少有效回答文本');
+  const at = typeof input.at === 'number' && Number.isFinite(input.at)
+    ? new Date(input.at).toISOString()
+    : (typeof input.at === 'string' && input.at.trim() ? input.at.trim().slice(0, 64) : iso());
+  return { cardId, question, answerText, at };
+}
+
 const DIAG_PRIORITY = {
   'advance-id-mismatch': 3,
   'attempt-mismatch': 3,
@@ -760,9 +785,10 @@ export function createRunStore({ directory } = {}) {
       });
     },
 
-    createAttempt(prevRunId, { reason } = {}) {
+    createAttempt(prevRunId, { reason, decisionAnswer } = {}) {
       return withRunLock(prevRunId, () => {
         const prev = getRun(prevRunId);
+        const normalizedDecision = normalizeDecisionAnswer(decisionAnswer);
         const all = listRuns();
         const identity = rootIdentity(prev, all);
         if (!identity && all.some(item => item.nodeId === ROOT_NODE && item.project === prev.project && item.planId === prev.planId)) {
@@ -805,6 +831,7 @@ export function createRunStore({ directory } = {}) {
           unknownSince: null, quarantine: false, nodes: prev.nodes,
           authorizationSnapshot: prev.authorizationSnapshot, designBaseline: prev.designBaseline || null, remoteUrl: prev.remoteUrl || null, mirrorPath: prev.mirrorPath || null, baseBranch: prev.baseBranch || null, baseCommit: prev.baseCommit || null,
           supersedes: prev.runId, attemptReason: reason ?? null,
+          ...(normalizedDecision ? { decisionAnswer: normalizedDecision } : {}),
           revivedFrom: ['blocked_unknown'].includes(prev.status) ? prev.runId : null,
           reviveReason: ['blocked_unknown'].includes(prev.status) ? (reason ?? null) : null,
           createdAt: iso(), updatedAt: iso(),

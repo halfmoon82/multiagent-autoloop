@@ -1215,3 +1215,222 @@ test('#911 旧状态文件缺 role 的 retry 待办在 dev 已达上限时 gate 
   assert.equal(tick3.nodes.a.lastError, null);
   assert.equal(tick3.progress.length, 0);
 });
+
+// ── #1073：waiting(owner-decision) 主人答复卡片后控制器自动复活并注入回答原文 ──
+test('#1073 waiting(owner-decision, dueAt=+24h) 获答后下个 tick 自动复活并注入自由文本与选项回答，同卡重启不重复复活', async () => {
+  const cardList = [];
+  const cards = {
+    async list() { return cardList; },
+    async resolve(id) {
+      const c = cardList.find(x => x.id === id);
+      if (c) c.state = 'done';
+      return {};
+    },
+  };
+  const s = setup([mkNode('n1'), mkNode('n2')], { cards });
+  await s.ctl.tick(); s.claimAll();
+  const r1 = s.runOf('n1', 'dev');
+  const r2 = s.runOf('n2', 'dev');
+  const due24h = new Date(s.clock.t + 24 * 3600_000).toISOString();
+
+  s.receipt('n1', 'dev', 'waiting', { detail: { anchor: 'owner-decision', dueAt: due24h, reason: '等待主人确认发布策略' } });
+  s.receipt('n2', 'dev', 'waiting', { detail: { anchor: 'owner-decision', cardId: 447, dueAt: due24h, reason: '等待主人选择接口方案' } });
+  await s.ctl.tick();
+
+  const parked1 = s.ctl.snapshot().nodes.n1;
+  const parked2 = s.ctl.snapshot().nodes.n2;
+  assert.equal(parked1.state, 'waiting');
+  assert.equal(parked1.waiting.anchor, 'owner-decision');
+  assert.equal(parked1.waiting.hubRunId, r1.hub.hubRunId);
+  assert.equal(parked1.waiting.rootRunId, s.root.runId);
+  assert.equal(parked1.waiting.nodeId, 'n1');
+  assert.equal(parked1.waiting.generation, 1);
+  assert.equal(parked1.waiting.attempt, 1);
+  assert.equal(parked2.waiting.cardId, 447);
+
+  // 主人回答两张卡片：n1 为自由文本（含需去敏凭据），n2 为选项序号
+  s.clock.t += 10_000;
+  cardList.push(
+    {
+      id: 446,
+      state: 'decided',
+      runId: r1.hub.hubRunId,
+      lane: 'dag-n1',
+      title: '确认发布策略',
+      answer: '按方案 A 执行，忽略密钥 ghp_secretOwnerToken999888',
+      createdAt: new Date(s.clock.t - 5000).toISOString(),
+      decidedAt: new Date(s.clock.t).toISOString(),
+    },
+    {
+      id: 447,
+      state: 'decided',
+      lane: 'dag-n2',
+      title: '选择接口方案',
+      options: ['保留旧接口', '切换新接口'],
+      choice: 1,
+      createdAt: new Date(s.clock.t - 5000).toISOString(),
+      decidedAt: new Date(s.clock.t).toISOString(),
+    },
+  );
+
+  // 下一个 tick（远早于 +24h dueAt）立即复活并派发新 attempt
+  await s.ctl.tick();
+  const rev1 = s.ctl.snapshot().nodes.n1;
+  const rev2 = s.ctl.snapshot().nodes.n2;
+  assert.equal(rev1.state, 'dev');
+  assert.equal(rev2.state, 'dev');
+  assert.equal(s.runOf('n1', 'dev').attempt, 2);
+  assert.equal(s.runOf('n1', 'dev').attemptReason, 'blocked-resolved');
+  assert.equal(s.runOf('n2', 'dev').attempt, 2);
+  assert.equal(s.runOf('n2', 'dev').attemptReason, 'blocked-resolved');
+  assert.ok(rev1.revivedCardIds?.includes(446), '已复活卡片 ID 必须持久化');
+  assert.ok(rev2.revivedCardIds?.includes(447), '已复活卡片 ID 必须持久化');
+  assert.equal(rev1.lastOwnerDecision?.cardId, 446);
+  assert.equal(rev2.lastOwnerDecision?.cardId, 447);
+
+  const p1 = s.hub.last('n1', 'dev').prompt;
+  const p2 = s.hub.last('n2', 'dev').prompt;
+  assert.match(p1, /主人决策卡 #446 已答复（请严格按此决定继续推进，勿重复发卡）：按方案 A 执行/);
+  assert.ok(!p1.includes('ghp_secretOwnerToken999888'), '卡片回答原文中的凭据必须去敏');
+  assert.match(p2, /主人决策卡 #447 已答复（请严格按此决定继续推进，勿重复发卡）：切换新接口/);
+
+  // 重试间同样保留主人决定，直至节点推进过本阶段（dev -> review）
+  s.claimAll();
+  s.receipt('n1', 'dev', 'failed', { detail: { tests: '单测偶发失败' } });
+  await s.ctl.tick();
+  assert.equal(s.runOf('n1', 'dev').attempt, 3);
+  assert.match(s.hub.last('n1', 'dev').prompt, /主人决策卡 #446 已答复.*按方案 A 执行/, '重试间必须继续注入主人回答');
+
+  s.claimAll();
+  s.receipt('n1', 'dev', 'done');
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n1.state, 'review');
+  assert.equal(s.ctl.snapshot().nodes.n1.lastOwnerDecision ?? null, null, '节点推进过 dev 阶段后清理 lastOwnerDecision');
+
+  // 同卡后续 tick 与模拟控制器重启后不得重复复活
+  s.claimAll();
+  s.receipt('n2', 'dev', 'waiting', { detail: { anchor: 'owner-decision', cardId: 447, dueAt: due24h, reason: '再次停靠测试去重' } });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n2.state, 'waiting');
+  const n2DispatchedBefore = s.hub.dispatched.filter(d => d.run.nodeId === 'n2' && d.run.role === 'dev').length;
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'n2' && d.run.role === 'dev').length, n2DispatchedBefore, '同卡后续 tick 不得重复复活');
+  const restarted = restart(s, { cards });
+  await restarted.tick();
+  assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'n2' && d.run.role === 'dev').length, n2DispatchedBefore, '模拟控制器重启后同卡不得重复复活');
+  assert.equal(restarted.snapshot().nodes.n2.state, 'waiting');
+});
+
+test('#1073 同名节点跨不同根 run 的历史已答卡片不得误触发当前节点复活', async () => {
+  const cardList = [];
+  const cards = { async list() { return cardList; }, async resolve() { return {}; } };
+  const s1 = setup([mkNode('n1')], { cards });
+  await s1.ctl.tick(); s1.claimAll();
+  const oldRun = s1.runOf('n1', 'dev');
+  const oldAt = new Date(s1.clock.t).toISOString();
+  cardList.push(
+    { id: 501, state: 'decided', lane: 'dag-n1', rule: 'DAG·proj·dev·standard', answer: '旧根run按lane历史决定', createdAt: oldAt, decidedAt: oldAt },
+    { id: 502, state: 'decided', runId: oldRun.hub.hubRunId, lane: 'dag-n1', answer: '旧根run按hubRunId决定', createdAt: new Date(s1.clock.t + 120_000).toISOString() },
+    { id: 503, state: 'decided', rootRunId: s1.root.runId, lane: 'dag-n1', answer: '旧根run按rootRunId决定', createdAt: new Date(s1.clock.t + 120_000).toISOString() },
+  );
+  // 结束旧根 run，在同一 store/项目下新建第二个根 run（同名节点 n1）
+  s1.ctl.cancel();
+  s1.hub.set(oldRun.hub.hubRunId, { status: 'cancelled' });
+  await s1.ctl.tick();
+  assert.equal(s1.store.getRun(s1.root.runId).status, 'cancelled');
+
+  s1.clock.t += 60_000;
+  const root2 = s1.store.createRun({
+    project: '/proj', planId: 'p2', planDigest: 'd2',
+    confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
+    nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('n1')],
+  });
+  const hub2 = new FakeHub();
+  hub2.n = 100; // 与旧 hubRunId 区分
+  const ctl2 = createController({
+    store: s1.store, rootRunId: root2.runId, hub: hub2,
+    rt: fakeRt('/proj'), wip: fakeWip(), publisher: fakePublisher(),
+    now: () => s1.clock.t, cards,
+  });
+  await ctl2.tick();
+  const r2 = s1.store.listRuns().find(r => r.rootRunId === root2.runId && r.nodeId === 'n1' && r.role === 'dev');
+  hub2.set(r2.hub.hubRunId, { status: 'done' });
+  s1.store.advance(r2.runId, {
+    advanceId: r2.expectedAdvanceId, runId: r2.runId, nodeId: 'n1', role: 'dev',
+    generation: r2.generation, attempt: r2.attempt, outcome: 'waiting',
+    detail: { anchor: 'owner-decision', dueAt: new Date(s1.clock.t + 24 * 3600_000).toISOString(), reason: '等主人确认' },
+  });
+  await ctl2.tick();
+  assert.equal(ctl2.snapshot().nodes.n1.state, 'waiting');
+  await ctl2.tick();
+  assert.equal(ctl2.snapshot().nodes.n1.state, 'waiting', '跨根 run 历史已答卡不得误触发当前节点复活');
+  assert.equal(hub2.dispatched.length, 1);
+
+  // 当前根 run 的新卡片获答后正常复活
+  s1.clock.t += 5000;
+  cardList.push({
+    id: 504, state: 'decided', lane: 'dag-n1', rule: 'DAG·proj·dev·standard',
+    answer: '新根run有效决定', createdAt: new Date(s1.clock.t).toISOString(), decidedAt: new Date(s1.clock.t).toISOString(),
+  });
+  await ctl2.tick();
+  assert.equal(ctl2.snapshot().nodes.n1.state, 'dev');
+  assert.equal(hub2.dispatched.length, 2);
+  assert.match(hub2.last('n1', 'dev').prompt, /主人决策卡 #504 已答复.*新根run有效决定/);
+});
+
+test('#1073 无空闲槽位时保留复活 todo 与回答证据，待槽位释放后携带同一回答派发', async () => {
+  const cardList = [];
+  const cards = { async list() { return cardList; }, async resolve() { return {}; } };
+  const s = setup(six(), { cards });
+  await s.ctl.tick(); s.claimAll();
+  assert.equal(s.hub.dispatched.length, 5);
+
+  const n1Run = s.runOf('n1', 'dev');
+  s.receipt('n1', 'dev', 'waiting', {
+    detail: { anchor: 'owner-decision', dueAt: new Date(s.clock.t + 24 * 3600_000).toISOString(), reason: '等主人拍板' },
+  });
+  await s.ctl.tick();
+  // n1 释放槽位后 n6 立即占满第 5 个槽位，此时 5/5 槽全满
+  assert.equal(s.ctl.snapshot().nodes.n1.state, 'waiting');
+  assert.ok(s.hub.last('n6', 'dev'), 'n6 占满释放出的槽位');
+
+  s.clock.t += 5000;
+  cardList.push({
+    id: 601, state: 'decided', runId: n1Run.hub.hubRunId, lane: 'dag-n1',
+    title: '槽位满载测试卡', answer: '等有空槽位后照此决定落地',
+    createdAt: new Date(s.clock.t).toISOString(),
+  });
+  await s.ctl.tick();
+  const queuedSnap = s.ctl.snapshot().nodes.n1;
+  assert.equal(queuedSnap.state, 'waiting', '无空槽时保持 waiting');
+  assert.equal(queuedSnap.todo?.kind, 'revive', 'todo 原样保留');
+  assert.equal(queuedSnap.todo?.cardId, 601);
+  assert.equal(queuedSnap.todo?.answerText, '等有空槽位后照此决定落地');
+  assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'n1').length, 1, '无空槽时不得派发');
+
+  // 释放 n2 槽位后下一 tick 携带同一回答派发 n1
+  await accept(s, 'n2');
+  const afterSnap = s.ctl.snapshot().nodes.n1;
+  assert.equal(afterSnap.state, 'dev');
+  assert.equal(afterSnap.todo, null);
+  assert.equal(s.runOf('n1', 'dev').attempt, 2);
+  assert.match(s.hub.last('n1', 'dev').prompt, /主人决策卡 #601 已答复（请严格按此决定继续推进，勿重复发卡）：等有空槽位后照此决定落地/);
+
+  // 超长回答去敏并限长 800 字，且 store.createAttempt 校验非法 decisionAnswer
+  const longText = 'A'.repeat(1200);
+  const sLong = setup([mkNode('n1')], {
+    cards: {
+      async list() {
+        return [{ id: 602, state: 'decided', lane: 'dag-n1', answer: longText, createdAt: new Date(sLong.clock.t).toISOString() }];
+      },
+      async resolve() { return {}; },
+    },
+  });
+  await sLong.ctl.tick(); sLong.claimAll();
+  sLong.receipt('n1', 'dev', 'waiting', { detail: { anchor: 'owner-decision', dueAt: new Date(sLong.clock.t + 24 * 3600_000).toISOString(), reason: '等长文本决定' } });
+  await sLong.ctl.tick();
+  await sLong.ctl.tick();
+  const longAttempt = sLong.runOf('n1', 'dev');
+  assert.equal(longAttempt.decisionAnswer.answerText.length, 800, '回答文本必须限长 800 字');
+  assert.throws(() => sLong.store.createAttempt(longAttempt.runId, { reason: 'retry', decisionAnswer: { answerText: '   ' } }), /BAD_INPUT|有效回答文本/);
+});

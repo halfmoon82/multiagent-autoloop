@@ -28,6 +28,64 @@ export function resolveDagWorkerContext(config, context) {
   return realpathSync.native(expected);
 }
 
+function extractDagRefFromBinding(binding) {
+  if (typeof binding !== 'string' || !binding) return null;
+  let arr;
+  try { arr = JSON.parse(binding); } catch { return null; }
+  if (!Array.isArray(arr) || arr.length < 5) return null;
+  const runId = arr[arr.length - 2];
+  const expectedAdvanceId = arr[arr.length - 1];
+  if (typeof runId !== 'string' || !runId || typeof expectedAdvanceId !== 'string' || !expectedAdvanceId.startsWith(`${runId}:`)) return null;
+  const parts = expectedAdvanceId.slice(runId.length + 1).split(':');
+  const attempt = parts.length >= 4 && /^\d+$/.test(parts[parts.length - 1]) ? Number(parts[parts.length - 1]) : null;
+  const generation = parts.length >= 4 && /^\d+$/.test(parts[parts.length - 2]) ? Number(parts[parts.length - 2]) : null;
+  const role = parts.length >= 4 ? parts[parts.length - 3] : null;
+  const nodeId = parts.length >= 4 ? parts.slice(0, -3).join(':') : null;
+  return { runId, nodeId, role, generation, attempt, expectedAdvanceId };
+}
+
+function extractDagRef(body, prior) {
+  if (body?.dagContext && typeof body.dagContext.runId === 'string' && body.dagContext.runId.trim()) return body.dagContext;
+  if (prior?.dagContext && typeof prior.dagContext.runId === 'string' && prior.dagContext.runId.trim()) return prior.dagContext;
+  return extractDagRefFromBinding(prior?.binding);
+}
+
+// #1073：在解析/校验任何 slot worktree 及拉起 ACP 子进程之前，先查目标 DAG 节点 run 状态。
+// 若该轮次已停靠 waiting、进入终态或已被更高 generation/attempt 取代，零子进程短路安静收口，绝不访问旧槽位目录。
+export function inspectDagRunShortCircuit(rootDir, dagRef) {
+  if (!rootDir || !dagRef || typeof dagRef.runId !== 'string' || !dagRef.runId.trim()) return null;
+  const dagDir = path.join(rootDir, 'dag-runs');
+  if (!existsSync(dagDir)) return null;
+  try {
+    const store = createRunStore({ directory: dagDir });
+    const all = store.listRuns();
+    const run = all.find(item => item.runId === dagRef.runId);
+    if (!run) return null;
+    const identity = rootIdentity(run, all);
+    const root = currentRootOf(run, all);
+    const nodeState = root?.publish?.nodes?.[run.nodeId] || null;
+    const superseded = all.some(other =>
+      other.runId !== run.runId
+      && other.project === run.project
+      && other.planId === run.planId
+      && other.nodeId === run.nodeId
+      && other.role === run.role
+      && rootIdentity(other, all) === identity
+      && (other.generation > run.generation || (other.generation === run.generation && other.attempt > run.attempt)),
+    )
+      || (Number.isInteger(dagRef.generation) && run.generation > dagRef.generation)
+      || (Number.isInteger(dagRef.attempt) && (!Number.isInteger(dagRef.generation) || run.generation === dagRef.generation) && run.attempt > dagRef.attempt);
+    const isWaiting = run.outcome === 'waiting' || nodeState?.state === 'waiting';
+    const runTerminal = isTerminal(run.status) || run.status === 'failed' || Boolean(root && (isTerminal(root.status) || root.publish?.cancelRequested));
+    if (!isWaiting && !runTerminal && !superseded) return null;
+    const reason = isWaiting ? 'waiting' : superseded ? 'superseded' : 'terminal';
+    const text = `已由 DAG 控制器按卡片答复接管复活，旧停靠轮次安静收口（${run.nodeId} / ${run.runId}，状态：${reason}）。`;
+    return { shortCircuit: true, reason, runId: run.runId, nodeId: run.nodeId, status: run.status, text };
+  } catch {
+    return null;
+  }
+}
+
 export { localConsoleUrl, workerPluginSource };
 
 function workerFullAccess(config, raw, id, agent) {
@@ -248,6 +306,33 @@ export class ConsoleWorkerRequests {
       try { prior = JSON.parse(readFileSync(path.join(config.root, 'console-worker-continuations', `${requestIdentity(body.resume)}.json`), 'utf8')); }
       catch { /* no durable scheduling continuation */ }
     }
+    const shortCircuit = inspectDagRunShortCircuit(config.root, extractDagRef(body, prior));
+    if (shortCircuit) {
+      const existing = this.requests.get(id);
+      if (existing?.cancelled) throw new Error('worker request was cancelled; refusing late startup');
+      const scFingerprint = JSON.stringify(['dag-short-circuit', shortCircuit.runId, shortCircuit.reason, body.prompt ?? '', body.resume || null]);
+      if (existing) {
+        if (existing.fingerprint !== scFingerprint) throw new Error('worker request identity has a different payload');
+        return existing.promise;
+      }
+      const synthetic = {
+        id: `short-circuit:${id}`,
+        status: 'idle',
+        shortCircuit: true,
+        text: shortCircuit.text,
+        reason: shortCircuit.reason,
+        dagRunId: shortCircuit.runId,
+      };
+      const entry = {
+        fingerprint: scFingerprint,
+        shortCircuit: true,
+        reply: shortCircuit.text,
+        cancelled: false,
+        promise: Promise.resolve(synthetic),
+      };
+      this.requests.set(id, entry);
+      return entry.promise;
+    }
     // 续接档案指向的工作区可能已被回收（DAG 收尾清空 mirror 的 .worktrees）。此时续接不可能成立：
     // 2026-12-11 run-39241 把已删除的槽位路径当 cwd 派出去，三次重试撞同一条校验，被当成临时失败反复重试。
     const priorWorkspaceGone = Boolean(body.resume && prior) && (() => {
@@ -382,8 +467,21 @@ export class ConsoleWorkerRequests {
     if (prChain) prompt += '\n【PR 审阅链回执约束】禁止在回执中设置 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台 0 Token 巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。';
     const rawParentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
     const parentSession = resolveEffectiveWorkerParent(this.manager, config.root, rawParentSession, target.project);
+    const dagMeta = body.dagContext?.runId
+      ? {
+          runId: body.dagContext.runId,
+          rootRunId: body.dagContext.rootRunId ?? null,
+          nodeId: body.dagContext.nodeId ?? null,
+          role: body.dagContext.role ?? null,
+          generation: body.dagContext.generation ?? null,
+          attempt: body.dagContext.attempt ?? null,
+          expectedAdvanceId: body.dagContext.expectedAdvanceId ?? null,
+          slot: body.dagContext.slot ?? null,
+        }
+      : (prior?.dagContext || null);
     const entry = { fingerprint, binding, scheduling, prChain, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
       resumeFrom: body.resume || null,
+      ...(dagMeta ? { dagContext: dagMeta } : {}),
       resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding, launchIdentity },
       threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
     if (contextFile) {
@@ -441,6 +539,7 @@ export class ConsoleWorkerRequests {
       try {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         writeFileSync(tmp, JSON.stringify({ binding: entry.binding, scheduling: entry.scheduling === true, ...(entry.prChain ? { prChain: true } : {}), parentSession: entry.parentSession,
+          ...(entry.dagContext ? { dagContext: entry.dagContext } : {}),
           session: { sessionId: entry.threadSessionId || entry.session.sessionId }, reply: text, resumeBinding: entry.resumeBinding || null }), { mode: 0o600 });
         renameSync(tmp, file);
       } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
@@ -552,6 +651,30 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   }
   if (turn.access !== 'edit') throw new Error('console-acp requires explicit edit access');
   let requestId = randomUUID();
+  if (stateRoot) {
+    let localDagRef = dagContext;
+    if (!localDagRef && typeof turn.resume === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(turn.resume)) {
+      try {
+        const saved = JSON.parse(readFileSync(path.join(stateRoot, 'console-worker-continuations', `${turn.resume}.json`), 'utf8'));
+        localDagRef = extractDagRef(null, saved);
+      } catch { /* ignore */ }
+    }
+    if (!localDagRef) {
+      for (const ev of events) {
+        if (ev?.type !== 'card.answered') continue;
+        try {
+          const parsed = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : ev.detail;
+          const rid = parsed?.dagRunId || parsed?.runId;
+          if (typeof rid === 'string' && rid.startsWith('dagrun-')) { localDagRef = { runId: rid }; break; }
+        } catch { /* ignore */ }
+      }
+    }
+    const localShortCircuit = inspectDagRunShortCircuit(stateRoot, localDagRef);
+    if (localShortCircuit) {
+      emit({ type: 'result', subtype: 'success', result: localShortCircuit.text, session: requestId, text: localShortCircuit.text, finished: true });
+      return localShortCircuit.text;
+    }
+  }
   const request = async (endpoint, body, requestSignal = signal) => {
     if (requestFn) {
       const deadline = requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(requestTimeoutMs)]) : AbortSignal.timeout(requestTimeoutMs);
@@ -616,6 +739,13 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         if (turn.resume && !gone) emit({ session: turn.resume, started: true });
         throw error;
       }
+    }
+    if (session?.shortCircuit === true) {
+      const finalText = typeof session.text === 'string' && session.text.trim()
+        ? session.text
+        : '已由 DAG 控制器按卡片答复接管复活，旧停靠轮次安静收口。';
+      emit({ type: 'result', subtype: 'success', result: finalText, session: requestId, text: finalText, finished: true });
+      return finalText;
     }
     emit({ session: requestId, started: true });
     for (;;) {

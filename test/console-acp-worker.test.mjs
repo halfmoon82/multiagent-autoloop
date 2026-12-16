@@ -1209,3 +1209,119 @@ test('PR 返工与审阅规则（含项目/分档变体及 timer.due 续跑）�
     plain.manager.dispose();
   }
 });
+
+test('#1073 已停靠 waiting 或已终态/已被取代的 DAG 节点轮次收到 card.answered 续接时，0 子进程短路且不触碰旧 slot worktree', async t => {
+  const { createRunStore, ALLOWED_ACTIONS, ROOT_NODE } = await import('../src/dag-run.mjs');
+  const f = workerFixture({
+    loadSession: true,
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已发卡并停靠 waiting' } }],
+  });
+  t.after(() => f.manager.dispose());
+
+  // 1) 在 f.root 下建立真实 DAG 根 run + 节点 attempt 1 + 槽位 worktree，并完成首轮派发以落续接档案
+  const store = createRunStore({ directory: path.join(f.root, 'dag-runs') });
+  const project = path.join(f.root, 'proj');
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const mirror = path.join(f.root, 'mirror');
+  const slotWorktree = path.join(mirror, '.worktrees', `dag-slot-test`);
+  const rootRun = store.createRun({
+    project, mirrorPath: mirror, planId: 'p-1073', planDigest: 'd-1073',
+    nodeId: ROOT_NODE, role: 'dev', confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS],
+    nodes: [{ id: 'n1', depends_on: [], contract: { files: ['src/n1.mjs'] } }],
+  });
+  const realSlotWorktree = path.join(mirror, '.worktrees', `dag-${rootRun.runId}-slot-1`);
+  mkdirSync(realSlotWorktree, { recursive: true });
+  execFileSync('git', ['init', realSlotWorktree], { stdio: 'ignore' });
+
+  const nodeRun = store.createNodeRun(rootRun.runId, { nodeId: 'n1', role: 'dev' });
+  const claimed = store.claim(nodeRun.runId, { slot: 1 });
+  const dagContext = {
+    project, rootRunId: rootRun.runId, runId: claimed.runId, nodeId: 'n1', role: 'dev',
+    generation: claimed.generation, attempt: claimed.attempt, slot: 1,
+    worktree: realSlotWorktree, expectedAdvanceId: claimed.expectedAdvanceId,
+  };
+  const ctx1 = path.join(f.root, 'worker', 'runs', '10730-1', 'context.json');
+  mkdirSync(path.dirname(ctx1), { recursive: true });
+  writeFileSync(ctx1, JSON.stringify({
+    events: [{ id: `dag:${claimed.runId}`, type: 'dag.proj.dev.standard', subject: 'dag-n1', detail: JSON.stringify(dagContext) }],
+  }));
+  const firstOut = [];
+  await runConsoleWorker({ ...f.turn, contextFile: ctx1, prompt: '首轮 DAG 开发' }, { ...f.client, emit: v => firstOut.push(v) });
+  const firstSession = firstOut.at(-1).session;
+  assert.equal(f.fakes.length, 1, '首轮正常启动 1 个 ACP 子进程');
+
+  // 2) 节点停靠 waiting，并模拟旧 slot worktree 被其他节点复用（甚至已被彻底移除，绝对不可读取/校验）
+  store.advance(claimed.runId, {
+    advanceId: claimed.expectedAdvanceId, runId: claimed.runId, nodeId: 'n1', role: 'dev',
+    generation: 1, attempt: 1, outcome: 'waiting',
+    detail: { anchor: 'owner-decision', dueAt: '2026-12-18T00:00:00.000Z', reason: '等主人答复卡 446' },
+  });
+  store.updateRun(rootRun.runId, {
+    publish: { nodes: { n1: { state: 'waiting', slot: null, waiting: { anchor: 'owner-decision', runId: claimed.runId } } } },
+  });
+  rmSync(realSlotWorktree, { recursive: true, force: true });
+
+  // 3) Hub 投递 card.answered 续接请求（经 runConsoleWorker，含带 contextFile 与无 contextFile 走 HTTP 服务端两条路径）：
+  // 必须 0 子进程启动、不访问被复用的旧 slot worktree，且返回干净收口
+  const ctxAnswer = path.join(f.root, 'worker', 'runs', '10731-1', 'context.json');
+  mkdirSync(path.dirname(ctxAnswer), { recursive: true });
+  writeFileSync(ctxAnswer, JSON.stringify({
+    events: [{ id: 'ev-card-446', type: 'card.answered', subject: 'card.answered:446', detail: JSON.stringify({ cardId: 446 }) }],
+    answers: [{ id: 446, text: '按方案 A 推进' }],
+  }));
+  const answerOut = [];
+  const waitingReply = await runConsoleWorker(
+    { ...f.turn, cwd: realSlotWorktree, contextFile: ctxAnswer, resume: firstSession, prompt: '主人已答复卡 446' },
+    { ...f.client, emit: v => answerOut.push(v) },
+  );
+  assert.equal(f.fakes.length, 1, '已停靠 waiting 的 card.answered 续接子进程启动计数必须严格为 0');
+  assert.match(waitingReply, /DAG 控制器.*接管.*复活/);
+  assert.ok(answerOut.some(item => item.type === 'result' && item.finished === true), '应输出干净完成回执事件');
+
+  // 无 contextFile 的裸 HTTP resume 路径同样在 ConsoleWorkerRequests.start 层零子进程短路，且不碰被其他节点复用的旧 slot 目录
+  mkdirSync(realSlotWorktree, { recursive: true });
+  writeFileSync(path.join(realSlotWorktree, 'other-node-sentinel.txt'), 'reused-by-other-node');
+  const httpOut = [];
+  const httpReply = await runConsoleWorker(
+    { ...f.turn, cwd: realSlotWorktree, resume: firstSession, prompt: '主人已答复卡 446（HTTP 路径）' },
+    { ...f.client, emit: v => httpOut.push(v) },
+  );
+  assert.equal(f.fakes.length, 1, 'HTTP 续接路径子进程启动计数同样必须严格为 0');
+  assert.match(httpReply, /DAG 控制器.*接管.*复活/);
+  assert.equal(readFileSync(path.join(realSlotWorktree, 'other-node-sentinel.txt'), 'utf8'), 'reused-by-other-node');
+  assert.ok(httpOut.some(item => item.type === 'result' && item.finished === true));
+
+  // 4) 已终态（cancelled）与已被更高 attempt 取代的旧轮次同样通过 ConsoleWorkerRequests.start 零子进程短路，不访问旧 slot 目录
+  const n2Run1 = store.createNodeRun(rootRun.runId, { nodeId: 'n2', role: 'dev' });
+  const n2Claimed1 = store.claim(n2Run1.runId, { slot: 2 });
+  const { inspectDagRunShortCircuit } = await import('../src/console-acp-worker.mjs');
+  assert.equal(inspectDagRunShortCircuit(f.root, { runId: n2Claimed1.runId }), null, '仍在途的 claimed 节点不得被误短路');
+  store.cancel(n2Claimed1.runId, { reason: 'attempts-exhausted' });
+  const n2Run2 = store.createAttempt(n2Claimed1.runId, { reason: 'blocked-resolved' });
+  assert.equal(n2Run2.attempt, 2);
+
+  // 构造历史续接档案（仅 binding，无显式 dagContext，旧 slot 指向被其他节点复用的非 git 路径）
+  const legacyResume = randomUUID();
+  writeFileSync(path.join(f.root, 'console-worker-continuations', `${legacyResume}.json`), JSON.stringify({
+    binding: JSON.stringify([slotWorktree, f.command, null, n2Claimed1.runId, n2Claimed1.expectedAdvanceId]),
+    scheduling: false,
+    parentSession: null,
+    session: { sessionId: 'old-acp-session' },
+    reply: '旧轮次输出',
+    resumeBinding: { cwd: slotWorktree, command: f.command, model: null, launchBinding: [] },
+  }));
+
+  let startCalls = 0;
+  const requests = new ConsoleWorkerRequests({
+    start: async () => { startCalls += 1; throw new Error('must not spawn subprocess'); },
+    list: () => [],
+  });
+  const res = await requests.start(
+    { root: f.root, rulesFile: path.join(f.root, 'rules.json'), projectRoots: [f.root] },
+    { requestId: randomUUID(), command: f.command, cwd: slotWorktree, prompt: '主人答复续接', resume: legacyResume },
+  );
+  assert.equal(startCalls, 0, '已终态/已被取代轮次绝不得调用 manager.start');
+  assert.equal(res.shortCircuit, true);
+  assert.match(res.text, /DAG 控制器.*接管.*复活/);
+});
