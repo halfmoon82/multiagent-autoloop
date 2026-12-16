@@ -1345,8 +1345,10 @@ export function createDesktopNotificationCenter({
         tracker = { seeded: false, notified: new Set(), unreadObserved: new Set(), unreadSeeded: false };
         perConsole.set(consoleId, tracker);
       }
-      const todoIds = new Set(pendingCards.map(card => String(card.id ?? card.cardId ?? '').trim()));
-      if (pollComplete && Array.isArray(stateRes.data?.cards)) unreadStore.reconcileTodos(consoleId, todoIds);
+      if (stateRes.ok && auditsComplete && Array.isArray(stateRes.data?.cards)) {
+        const todoIds = new Set(pendingCards.map(card => String(card.id ?? card.cardId ?? '').trim()));
+        unreadStore.reconcileTodos(consoleId, todoIds);
+      }
       if (tracker.unreadSeeded || pollComplete) {
         for (const descriptor of descriptors) {
           if (tracker.unreadObserved.has(descriptor.key)) continue;

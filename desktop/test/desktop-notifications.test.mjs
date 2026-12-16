@@ -1026,6 +1026,9 @@ test('#1068 路由校验、启动汇总直达权限会话与等待页面实际�
   const connection = textContent => ({ getElementById: () => ({ textContent }) });
   assert.equal((await run(win, connection('已连接'))).found, false);
   assert.equal((await run(win, connection('数据更新延迟'))).offline, true);
+  win.__nomotoRouteNotification = () => ({ found: false });
+  assert.equal((await run(win, connection('已连接'))).found, false);
+  assert.equal((await run(win, connection('数据更新延迟'))).offline, true);
 });
 
 test('#1068 通知实例强引用防 GC 回收：close 不丢点击监听，failed/unbind/quit 正确释放', async t => {

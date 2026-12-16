@@ -521,8 +521,10 @@ export function buildNotificationRouteScript(payload) {
     }
     let result = await window.__nomotoRouteNotification({ view: route.view, route });
     if (result?.pending) result = await result.promise;
-    // 已打包页面的异步回执省略 found，刷新失败时会保留旧快照。
-    if (result?.located === false && result.fallback && !result.offline && result.reason && result.found === undefined) {
+    // 已打包页面的异步回执可能省略 found，刷新失败时会保留旧快照。
+    const missing = result?.found === false
+      || (result?.found === undefined && result?.located === false && result.fallback && result.reason);
+    if (missing && !result.offline) {
       return document.getElementById('connection')?.textContent === '已连接'
         ? { ...result, found: false } : { ...result, offline: true };
     }

@@ -1668,7 +1668,11 @@ test('菜单栏未读等待定位回执，离线保留，待办结案、全部�
   await store.load();
   const { console: con } = await store.bindConsole({ bindCode: server.createBinding().qrPayload });
   const fake = createFakeElectron();
+  let sessionsOffline = false;
   const app = createDesktopApp({ bindingStore: store, electron: fake.electron,
+    fetchImpl: (url, init) => sessionsOffline && new URL(url).pathname === '/api/mobile/api/sessions'
+      ? Promise.resolve(Response.json({}, { status: 503 }))
+      : fetch(url, init),
     pollIntervalMs: 0, authenticate: async () => true, checkNotificationPermission: () => 'granted', dataDir: dir });
   await app.start();
   t.after(() => app.quit());
@@ -1685,10 +1689,12 @@ test('菜单栏未读等待定位回执，离线保留，待办结案、全部�
   assert.equal(tray.title, '● 1');
   await app.unlock();
   const view = app.tabManager.getTab(con.id).view;
+  sessionsOffline = true;
   server.setState({ cards: [] });
   await app.notifier.pollAll();
   assert.equal(tray.title, '');
   assert.ok(tray.menu.template.some(item => item.label === '当前无未读通知' && item.enabled === false));
+  sessionsOffline = false;
 
   const setReplyCount = count => server.setSessions({ sessions: [historical, {
     id: 'new-session', kind: 'scheduling', project: '项目 A',
