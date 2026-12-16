@@ -345,3 +345,9 @@ test('chainUsageText：缺费用与回填中在环形详情同口径标注（#88
   const empty = chainUsageText({ tokens: 0, backfillPending: false, missingCostRounds: 0 });
   assert.match(empty, /暂无用量/);
 });
+
+test('matchesProject treats trailing slashes as the same canonical directory', () => {
+  const projects = [{ name: 'auto调度', path: '/Volumes/Storage/auto调度', aliases: [] }];
+  assert.equal(matchesProject('/Volumes/Storage/auto调度/', '/Volumes/Storage/auto调度', projects), true);
+  assert.equal(matchesProject('/Volumes/Storage/auto调度', '/Volumes/Storage/auto调度/', projects), true);
+});

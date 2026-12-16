@@ -99,13 +99,19 @@ export function splitRunSections(snapshot, models = {}, now = new Date(), rules 
   };
 }
 
+const stripTrailingSlash = value => value.replace(/\/+$/, '') || value;
+
 export function matchesProject(value, filter, projects = []) {
   if (!filter) return true;
   const selected = String(filter).trim();
   const actual = String(value || '').trim();
   if (pathLike(selected)) {
-    // 迁移或软链造成的旧路径（/api/projects 的 aliases）算同一项目。
-    if (pathLike(actual)) return actual === selected || Boolean(projects.find(project => project.path === selected)?.aliases?.includes(actual));
+    // 迁移或软链造成的旧路径（/api/projects 的 aliases）算同一项目；规则末尾多写的斜杠不算新项目。
+    if (pathLike(actual)) {
+      const cleanActual = stripTrailingSlash(actual);
+      const cleanSelected = stripTrailingSlash(selected);
+      return cleanActual === cleanSelected || Boolean(projects.find(project => stripTrailingSlash(project.path) === cleanSelected)?.aliases?.some(alias => stripTrailingSlash(alias) === cleanActual));
+    }
     const name = projectName(selected);
     const sameName = projects.filter(project => projectName(project.path || project.name || '') === name);
     return sameName.length === 1 && projectName(actual) === name;

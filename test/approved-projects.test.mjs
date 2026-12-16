@@ -10,7 +10,7 @@
 import test, { beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +20,7 @@ import {
   ensureApprovedProjectsRegistry,
   invalidateProjectsCache,
   scanProjectCandidates,
+  readExcludedProjectPaths,
   registerApprovedProjects,
   unregisterApprovedProject,
 } from '../src/projects.mjs';
@@ -700,4 +701,37 @@ test('⑨ P1 回归：首次迁移与未落盘只读视图不收 roots 外的控
   await ensureApprovedProjectsRegistry({ roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome] }, { rules });
   const saved = JSON.parse(readFileSync(registryFile, 'utf8'));
   assert.deepEqual(saved.projects.map(p => p.path), [projAlpha, outsideBiz], '首次迁移快照不得收控制面仓库');
+});
+
+test('⑦ 软链接规则路径归并进已登记项目 aliases，失效/非 Git 规则目录列入 excludedProjects 防前端回流', async t => {
+  const runtimeHome = tmp('ap-alias-home-');
+  const projectsRoot = tmp('ap-alias-root-');
+  const outside = tmp('ap-alias-out-');
+  t.after(() => { for (const d of [runtimeHome, projectsRoot, outside]) rmSync(d, { recursive: true, force: true }); });
+
+  const realRepo = path.join(outside, 'g个人健康', 'health-service-core');
+  initRealRepo(realRepo);
+  const linkRepo = path.join(projectsRoot, 'health-service-core');
+  symlinkSync(realRepo, linkRepo, 'dir');
+  await ensureApprovedProjectsRegistry({ roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome] }, { rules: [{ name: 'init', cwd: linkRepo }] });
+  invalidateProjectsCache();
+
+  const plainDir = path.join(outside, 'state', 'try');
+  mkdirSync(plainDir, { recursive: true });
+  const goneDir = path.join(outside, '已改名旧目录');
+  const rules = [
+    { name: 'r-link', cwd: linkRepo },
+    { name: 'r-slash', cwd: realRepo + '/' },
+    { name: 'r-plain', cwd: plainDir },
+    { name: 'r-gone', cwd: goneDir },
+  ];
+  const config = { roots: [projectsRoot], home: runtimeHome, exclude: [runtimeHome] };
+  const projects = discoverGitProjects({ ...config, rules });
+  assert.equal(projects.length, 1, '软链接与带斜杠路径不得产生重复项目');
+  assert.equal(projects[0].path, linkRepo);
+  assert.ok(projects[0].aliases.includes(realRepo), `规则中的软链接真身路径应记入 aliases：${JSON.stringify(projects[0])}`);
+
+  const excluded = readExcludedProjectPaths(config, rules);
+  assert.ok(excluded.includes(plainDir), '无 .git 的旧规则目录必须列入排除，避免前端下拉复活');
+  assert.ok(excluded.includes(goneDir), '已不存在的旧规则目录必须列入排除，避免前端下拉复活');
 });
