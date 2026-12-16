@@ -291,7 +291,7 @@ function createFakeElectron() {
         },
         executeJavaScript: async code => {
           this.executedScripts.push(code);
-          return true;
+          return { located: true };
         },
         on: (event, fn) => {
           if (!this.listeners.has(event)) this.listeners.set(event, []);
@@ -858,8 +858,9 @@ test('五类多行长文通知：前台/后台/关窗常驻菜单栏三态送达
   assert.equal(win.isVisible(), true, '点击通知必须唤醒已隐藏的窗口');
   assert.equal(desktopApp.tabManager.getActiveConsoleId(), conB.id, '点击家里台通知必须切到家里台标签');
   const tabBView = desktopApp.tabManager.getTab(conB.id).view;
+  await new Promise(setImmediate);
   assert.ok(
-    tabBView.executedScripts.some(code => code.includes('nomoto:notification-click') && code.includes('sess-reply-2')),
+    tabBView.executedScripts.some(code => code.includes('__nomotoRouteNotification') && code.includes('sess-reply-2')),
     '点击会话回复通知必须把 sessionId 路由进对应控制台标签',
   );
 
@@ -867,8 +868,9 @@ test('五类多行长文通知：前台/后台/关窗常驻菜单栏三态送达
   todoNotif.click();
   assert.equal(desktopApp.tabManager.getActiveConsoleId(), conA.id);
   const tabAView = desktopApp.tabManager.getTab(conA.id).view;
+  await new Promise(setImmediate);
   assert.ok(
-    tabAView.executedScripts.some(code => code.includes('nomoto:notification-click') && code.includes('312')),
+    tabAView.executedScripts.some(code => code.includes('__nomotoRouteNotification') && code.includes('312')),
     '点击待办通知必须把 cardId 路由进公司台标签',
   );
 
@@ -1197,7 +1199,7 @@ test('P2 回归：reconnectTab 不依赖测试替身专有属性，真实视图�
   assert.equal(tab.status, 'offline');
   await tabManager.dispatchNotificationRoute(con.id, { route: { page: 'todos', cardId: 77 } });
   assert.equal(loadCalls, 3, '加载失败的视图收到通知点击时应重新加载');
-  assert.ok(executedScripts.some(s => s.includes('nomoto:notification-click') && s.includes('77')));
+  assert.ok(executedScripts.some(s => s.includes('__nomotoRouteNotification') && s.includes('77')));
 });
 
 test('P3 与 CodeQL 回归：通知 failed 事件自动触发权限提示并支持设置返回恢复；超长斜杠输入线性耗时', async t => {
@@ -1657,6 +1659,77 @@ test('迟到的解绑响应保留同一控制台的新绑定和标签', async t 
   assert.equal(fake.partitions.get(rebound.partition).clearedStorageCount, 0);
 });
 
+test('菜单栏未读等待定位回执，离线保留，待办结案、全部已读和解绑即时更新', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '主力机' });
+  t.after(() => server.close());
+  const store = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await store.load();
+  const { console: con } = await store.bindConsole({ bindCode: server.createBinding().qrPayload });
+  const fake = createFakeElectron();
+  const app = createDesktopApp({ bindingStore: store, electron: fake.electron,
+    pollIntervalMs: 0, authenticate: async () => true, checkNotificationPermission: () => 'granted', dataDir: dir });
+  await app.start();
+  t.after(() => app.quit());
+  const tray = fake.getTray();
+  const historical = { id: 'historical', kind: 'scheduling', project: '项目 A', messages: [{ role: 'agent', text: '历史正文' }] };
+  const openCard = { id: 7, state: 'open', title: '待办私密详情', project: '项目 A' };
+  server.setSessions({ sessions: [historical] });
+  server.setState({ cards: [openCard] });
+  await app.notifier.pollAll();
+  assert.equal(tray.title, '● 1');
+  assert.ok(tray.menu.template.some(item => item.label === '1 · 未读通知'));
+  assert.equal(await app.notifier.openUnread(app.notifier.listUnread()[0]), false);
+  assert.equal(app.getStateSnapshot().notificationRouteNotice.code, 'APP_LOCKED');
+  assert.equal(tray.title, '● 1');
+  await app.unlock();
+  const view = app.tabManager.getTab(con.id).view;
+  server.setState({ cards: [] });
+  await app.notifier.pollAll();
+  assert.equal(tray.title, '');
+  assert.ok(tray.menu.template.some(item => item.label === '当前无未读通知' && item.enabled === false));
+
+  const setReplyCount = count => server.setSessions({ sessions: [historical, {
+    id: 'new-session', kind: 'scheduling', project: '项目 A',
+    messages: Array.from({ length: count }, (_, i) => ({ role: 'agent', at: String(i), text: '私密正文' })),
+  }] });
+  setReplyCount(1);
+  await app.notifier.pollAll();
+  assert.equal(tray.title, '● 1');
+  const { promise, resolve } = Promise.withResolvers();
+  view.webContents.executeJavaScript = () => promise;
+  fake.notifications.at(-1).click();
+  setReplyCount(2);
+  await app.notifier.pollAll();
+  assert.equal(tray.title, '● 2');
+  resolve({ located: true });
+  await new Promise(setImmediate);
+  assert.equal(tray.title, '● 1');
+
+  const clickUnread = () => tray.menu.template.find(item => item.label.includes('调度会话')).click();
+  view.webContents.executeJavaScript = async () => ({ offline: true, found: false });
+  clickUnread();
+  await new Promise(setImmediate);
+  assert.equal(app.getStateSnapshot().notificationRouteNotice.code, 'CONSOLE_OFFLINE');
+  assert.equal(tray.title, '● 1');
+  view.webContents.executeJavaScript = async () => ({ found: false });
+  clickUnread();
+  await new Promise(setImmediate);
+  assert.equal(app.getStateSnapshot().notificationRouteNotice.code, 'TARGET_GONE');
+  assert.equal(tray.title, '');
+
+  setReplyCount(3);
+  await app.notifier.pollAll();
+  tray.menu.template.find(item => item.label === '全部标为已读').click();
+  assert.equal(tray.title, '');
+  setReplyCount(4);
+  await app.notifier.pollAll();
+  await app.notifier.unbindAndCleanup(con.id);
+  assert.equal(tray.title, '');
+  assert.deepEqual(JSON.parse(readFileSync(path.join(dir, 'unread-notifications.json'), 'utf8')), []);
+});
+
 test('P1-2 回归：会话通知携带真实 sessionType（normal/design），且关闭标签后点击通知冷开重连须等 did-finish-load 后再派发路由', async t => {
   const dir = makeTempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1763,7 +1836,7 @@ test('P1-2 回归：会话通知携带真实 sessionType（normal/design），�
   assert.equal(reopenedTab.view.executedScripts.length, 0, '冷开标签在 did-finish-load 前不得提前派发路由脚本');
 
   // 冷开加载尚未完成期间若再次收到新点击路由，应只更新 pendingRoute，不得中断在途加载重复调用 loadURL
-  await desktopApp.tabManager.dispatchNotificationRoute(con.id, {
+  const routeResult = desktopApp.tabManager.dispatchNotificationRoute(con.id, {
     consoleId: con.id,
     consoleOrigin: con.origin,
     route: { page: 'session', view: 'sessions', sessionId: 'sess-cold-design', sessionType: 'design' },
@@ -1774,10 +1847,10 @@ test('P1-2 回归：会话通知携带真实 sessionType（normal/design），�
 
   // 页面加载完成（did-finish-load）后立即派发一次路由，包含 sessionType 与冷开待消费载荷
   reopenedTab.view.pendingFinish();
+  assert.equal(await routeResult, true);
   assert.equal(reopenedTab.view.executedScripts.length, 1, 'did-finish-load 后必须派发一次路由脚本');
   const script = reopenedTab.view.executedScripts[0];
-  assert.match(script, /__nomotoPendingNotificationRoute/);
-  assert.match(script, /nomoto:notification-click/);
+  assert.match(script, /__nomotoRouteNotification/);
   assert.match(script, /"sessionId":"sess-cold-design"/);
   assert.match(script, /"sessionType":"design"/);
 });

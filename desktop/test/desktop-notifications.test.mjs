@@ -10,7 +10,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createDeviceStore } from '../../src/device-auth.mjs';
 import { loadDesignManifest } from '../../src/design-baseline.mjs';
 import { createBindingStore } from '../src/binding-store.mjs';
-import { routeFromNotificationClick } from '../../public/notify-banner.mjs';
 import {
   buildDesktopNotificationsFromPoll,
   createDesktopApp,
@@ -956,7 +955,7 @@ test('设计基线 mac-notify-permission 实现校验器通过', async t => {
   assert.equal(result.ok, true, JSON.stringify(result.checks.filter(c => !c.ok), null, 2));
 });
 
-test('#1068 路由校验、启动汇总直达权限会话与页面监听后挂载不丢失路由', async () => {
+test('#1068 路由校验、启动汇总直达权限会话与等待页面实际定位', async () => {
   // 1) 各类有效路由（对齐手机端 todos / session / node-delivery / dag）校验与 targetUrl 收敛
   const todoNorm = normalizeDesktopNotificationRoute(
     { route: { page: 'todos', cardId: 312 }, targetUrl: 'https://console.example/#cards' },
@@ -1008,89 +1007,25 @@ test('#1068 路由校验、启动汇总直达权限会话与页面监听后挂�
   assert.equal(permSummary.route.permissionId, 'perm-9');
   assert.equal(permSummary.targetUrl, 'https://console.example/#sessions');
 
-  // 4) 页面监听在注入之后才挂上：DOMContentLoaded / load 后补发一次且不重复派发
-  const runScriptInStub = (script, { initialReadyState = 'complete', attachBeforeRun = false } = {}) => {
-    const docListeners = new Map();
-    const winListeners = new Map();
-    const received = [];
-    const add = (map, type, fn, opts) => {
-      if (!map.has(type)) map.set(type, []);
-      map.get(type).push({ fn, once: Boolean(opts?.once) });
-    };
-    const emit = (map, type, event) => {
-      const list = [...(map.get(type) || [])];
-      for (const entry of list) {
-        if (entry.once) {
-          const rest = (map.get(type) || []).filter(item => item !== entry);
-          map.set(type, rest);
-        }
-        entry.fn(event);
-      }
-    };
-    const doc = {
-      readyState: initialReadyState,
-      addEventListener: (type, fn, opts) => add(docListeners, type, fn, opts),
-    };
-    const win = {
-      __nomotoPendingNotificationRoute: null,
-      addEventListener: (type, fn, opts) => add(winListeners, type, fn, opts),
-      dispatchEvent: event => emit(winListeners, event.type, event),
-    };
-    const attachListener = ({ clearPending = true } = {}) => {
-      win.addEventListener('nomoto:notification-click', ev => {
-        if (clearPending) win.__nomotoPendingNotificationRoute = null;
-        received.push(ev.detail);
-      });
-    };
-    if (attachBeforeRun) attachListener();
-    const fn = new Function('window', 'document', 'CustomEvent', script);
-    fn(win, doc, class FakeCustomEvent { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } });
-    return {
-      win,
-      doc,
-      received,
-      attachListener,
-      fireDomReady: () => { doc.readyState = 'interactive'; emit(docListeners, 'DOMContentLoaded', { type: 'DOMContentLoaded' }); },
-      fireLoad: () => { doc.readyState = 'complete'; emit(winListeners, 'load', { type: 'load' }); },
-    };
+  const route = { page: 'session', view: 'sessions', sessionId: 'sess-late' };
+  const run = new Function('window', 'document', `return ${buildNotificationRouteScript({ route })}`);
+  const received = [];
+  const win = {};
+  const { promise, resolve } = Promise.withResolvers();
+  const ack = run(win, {});
+  win.__nomotoRouteNotification = payload => {
+    received.push(payload);
+    return { pending: true, promise };
   };
+  resolve({ found: true });
+  assert.deepEqual(await ack, { found: true });
+  assert.deepEqual(received, [{ view: 'sessions', route }]);
 
-  const payload = { consoleId: 'con_0123456789abcdef', route: { page: 'session', view: 'sessions', sessionId: 'sess-late' }, targetUrl: '#sessions' };
-  const script = buildNotificationRouteScript(payload);
-
-  // 4a) 注入时页面已就绪且监听已挂载：立即可路由且仅一次
-  const readyCase = runScriptInStub(script, { initialReadyState: 'complete', attachBeforeRun: true });
-  assert.equal(readyCase.received.length, 1);
-  assert.equal(readyCase.received[0].route.sessionId, 'sess-late');
-
-  // 4b) 注入时页面仍在 loading，监听在 DOMContentLoaded 时才挂上（仅监听事件未读 pending）：load 后补发且仅一次
-  const lateEventOnly = runScriptInStub(script, { initialReadyState: 'loading', attachBeforeRun: false });
-  assert.equal(lateEventOnly.received.length, 0);
-  assert.equal(lateEventOnly.win.__nomotoPendingNotificationRoute.route.sessionId, 'sess-late');
-  lateEventOnly.attachListener({ clearPending: true });
-  lateEventOnly.fireDomReady();
-  lateEventOnly.fireLoad();
-  assert.equal(lateEventOnly.received.length, 1, '页面监听在注入之后挂上时应补发一次且不重复');
-
-  // 4c) 注入时页面在 loading，notify-banner 挂上时主动消费了 __nomotoPendingNotificationRoute：后续 load 不得重复派发
-  const bannerConsumed = runScriptInStub(script, { initialReadyState: 'loading', attachBeforeRun: false });
-  bannerConsumed.win.__nomotoRouteNotification = ({ view, route }) => {
-    bannerConsumed.received.push({ view, route });
-    return { view, located: true, fallback: false };
-  };
-  bannerConsumed.win.addEventListener('nomoto:notification-click', ev => {
-    routeFromNotificationClick(bannerConsumed.win, ev.detail);
-  });
-  if (bannerConsumed.win.__nomotoPendingNotificationRoute) {
-    const pending = bannerConsumed.win.__nomotoPendingNotificationRoute;
-    bannerConsumed.win.__nomotoPendingNotificationRoute = null;
-    routeFromNotificationClick(bannerConsumed.win, pending);
-  }
-  bannerConsumed.fireDomReady();
-  bannerConsumed.fireLoad();
-  assert.equal(bannerConsumed.received.length, 1, '已被 notify-banner 主动消费的 pendingRoute 在 load 后不得重复派发');
-  assert.equal(bannerConsumed.received[0].view, 'sessions');
-  assert.equal(bannerConsumed.received[0].route.sessionId, 'sess-late');
+  const legacyFallback = { located: false, fallback: true, reason: '目标已归档' };
+  win.__nomotoRouteNotification = () => ({ pending: true, promise: Promise.resolve(legacyFallback) });
+  const connection = textContent => ({ getElementById: () => ({ textContent }) });
+  assert.equal((await run(win, connection('已连接'))).found, false);
+  assert.equal((await run(win, connection('数据更新延迟'))).offline, true);
 });
 
 test('#1068 通知实例强引用防 GC 回收：close 不丢点击监听，failed/unbind/quit 正确释放', async t => {
@@ -1162,7 +1097,7 @@ test('#1068 通知实例强引用防 GC 回收：close 不丢点击监听，fail
   lastEmitters[0]('click');
   assert.equal(routed.length, 1);
   assert.equal(routed[0].consoleId, con.id);
-  assert.equal(routed[0].payload.route.cardId, '901');
+  assert.equal(String(routed[0].payload.route.cardId), '901');
 
   // 投递失败（failed）释放引用且保留 #1029 重试能力
   server.setState({
@@ -1176,6 +1111,9 @@ test('#1068 通知实例强引用防 GC 回收：close 不丢点击监听，fail
   assert.equal(notifier.getActiveNotificationCount(), 2);
   lastEmitters[1]('failed', null, 'delivery-failed');
   assert.equal(notifier.getActiveNotificationCount(), 1, 'failed 后必须释放该失败通知实例引用');
+  await notifier.pollConsole(con.id);
+  assert.equal(notifier.getActiveNotificationCount(), 2, '投递失败后仍需尝试补发');
+  assert.equal(notifier.listUnread().find(item => item.route.cardId === '902').count, 1, '补发不重复增加未读计数');
 
   // 退出清理释放全部活跃通知引用
   notifier.stopAllForQuit();
