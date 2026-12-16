@@ -28,6 +28,273 @@ const RULES = [
   { name: 'PR返工', cwd: '/p', when: { source: 'local', types: ['chain.pr.rework'] } },
 ];
 
+function makeWakeRig(t, overrides = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-review-wake-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  recordRegisteredPr(root, { repo: 'O/R', pr: 42, branch: 'feat/wake', session: 'sess-author', project: '/p', at: T0 });
+  const runs = [];
+  const readState = () => JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  const item = () => readState().prs['O/R#feat/wake'];
+  const audit = () => readFileSync(path.join(root, 'pr-review-wakes.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const options = {
+    root, now: () => T0, log: () => {}, readAudit: async () => [], readRules: async () => RULES,
+    readRuns: async () => runs, lookupPr: async () => ({ number: 42, headSha: 'sha1' }),
+    wake: async () => {}, postEvent: async () => {}, ...overrides,
+  };
+  const sweep = () => createPrReviewSweeper(options).sweep();
+  const merged = id => ({ id, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #42', events: [{ subject: 'pr-42' }] });
+  return { root, sweep, item, audit, runs, merged };
+}
+
+test('合并唤醒失败落盘，PR done 且原 run 滚出窗口后继续重试，同结论的新 run 去重', async t => {
+  const attempts = [];
+  const rig = makeWakeRig(t, { wake: async (id, _text, { eventId }) => {
+    attempts.push([id, eventId]);
+    if (attempts.length === 1) throw new Error('timeout /Users/private/run token=secret');
+  } });
+  rig.runs.push(rig.merged(101));
+  assert.deepEqual((await rig.sweep()).reported, []);
+  assert.equal(rig.item().done, true);
+  assert.equal(rig.item().pendingWake['o/r#42:merged'].deliveredAt, undefined);
+  assert.equal(rig.audit()[0].ok, false);
+  assert.doesNotMatch(JSON.stringify(rig.audit()), /private|secret/);
+  rig.runs.length = 0;
+  assert.deepEqual((await rig.sweep()).reported, [42]);
+  assert.ok(rig.item().pendingWake['o/r#42:merged'].deliveredAt);
+  rig.runs.push(rig.merged(102));
+  await rig.sweep();
+  assert.deepEqual(attempts, Array.from({ length: 2 }, () => ['sess-author', 'console:pr-review-wake:o/r:42:merged']));
+  assert.deepEqual(rig.audit().map(row => [row.ok, row.runId, row.channel]), [[false, 101, 'session'], [true, 101, 'session']]);
+});
+
+test('同 PR 两个不同 run 的 needs-owner 各唤醒一次，同一 run 重复出现不重复唤醒', async t => {
+  const woken = [];
+  const rig = makeWakeRig(t, { wake: async (id, text, { eventId }) => { woken.push([text, eventId]); } });
+  const needsOwner = (id, why) => ({ id, rule: 'PR独立审阅', state: 'done', summary: `NEED-DESIGN-CONFIRM\n${why}`, events: [{ subject: 'pr-42' }] });
+  rig.runs.push(needsOwner(201, '界面方案未确认'));
+  await rig.sweep();
+  rig.runs.push(needsOwner(202, '计费口径未确认'));
+  await rig.sweep();
+  await rig.sweep();
+  assert.equal(woken.length, 2);
+  assert.match(woken[0][0], /界面方案/);
+  assert.match(woken[1][0], /计费口径/);
+  assert.notEqual(woken[0][1], woken[1][1]);
+  assert.deepEqual(rig.audit().map(row => [row.ok, row.runId]), [[true, 201], [true, 202]]);
+});
+
+test('Hub 回落空路由持续失败并留痕，后续有路由才确认送达', async t => {
+  const events = [];
+  const rig = makeWakeRig(t, {
+    listSessions: async () => [],
+    postEvent: async event => {
+      events.push(event);
+      return { routed: events.length === 1 ? [] : ['调度'] };
+    },
+  });
+  rig.runs.push(rig.merged(103));
+  await rig.sweep();
+  assert.equal(rig.item().pendingWake['o/r#42:merged'].deliveredAt, undefined);
+  assert.equal(rig.audit()[0].ok, false);
+  assert.equal(rig.audit()[0].channel, 'hub');
+  await rig.sweep();
+  assert.ok(rig.item().pendingWake['o/r#42:merged'].deliveredAt);
+  assert.deepEqual(events.map(e => e.id), Array(2).fill('console:pr-review-wake:o/r:42:merged'));
+  assert.equal(rig.audit().at(-1).fallbackSource, 'run-level-scheduling-event');
+});
+
+test('Hub 确认空路由才换投递 ID，响应丢失沿用同一 ID', async t => {
+  const ids = [];
+  const woken = [];
+  const key = 'console:pr-review-wake:o/r:42:merged';
+  const rig = makeWakeRig(t, {
+    listSessions: async () => ids.length < 2 ? [] : [{ id: 'sess-author', status: 'idle' }],
+    wake: async id => { woken.push(id); },
+    postEvent: async event => {
+      assert.equal(JSON.parse(event.detail).idempotencyKey, key);
+      ids.push(event.id);
+      if (event.id === key) return { event: 10, routed: [] };
+      if (ids.length === 2) throw new Error('response lost');
+      return { event: 11, duplicate: true, routed: ['调度'] };
+    },
+  });
+  rig.runs.push(rig.merged(105));
+  for (let i = 0; i < 4; i += 1) await rig.sweep();
+  assert.deepEqual(ids, [key, `${key}:retry-1`, `${key}:retry-1`]);
+  assert.deepEqual(woken, []);
+  assert.deepEqual(rig.audit().map(row => row.ok), [false, false, true]);
+});
+
+test('待送达的合并唤醒最多尝试十二轮', async t => {
+  const rig = makeWakeRig(t, { wake: async () => { throw new Error('timeout'); } });
+  rig.runs.push(rig.merged(106));
+  for (let i = 0; i < 14; i += 1) await rig.sweep();
+  assert.equal(rig.audit().length, 12);
+  assert.equal(rig.item().pendingWake['o/r#42:merged'].attempts, 12);
+});
+
+test('开放列表查不到时按 PR 号核实，MERGED 补回传，CLOSED 静默收口', async t => {
+  for (const state of ['MERGED', 'CLOSED']) {
+    const lookups = [];
+    const messages = [];
+    const rig = makeWakeRig(t, {
+      lookupPr: async () => null,
+      lookupPrState: async query => { lookups.push(query); return { number: 42, state }; },
+      wake: async (_id, text) => { messages.push(text); },
+    });
+    await rig.sweep();
+    await rig.sweep();
+    assert.equal(rig.item().done, true);
+    assert.equal(lookups.filter(q => q.pr === 42).length, 1);
+    if (state === 'MERGED') {
+      assert.equal(messages.length, 1);
+      assert.match(messages[0], /已合并/);
+      assert.doesNotMatch(messages[0], /独立审阅已无/);
+    } else {
+      assert.deepEqual(messages, []);
+    }
+  }
+});
+
+test('按 PR 号查不到明确状态时保留跟踪，下轮核实后补发', async t => {
+  let queries = 0;
+  const rig = makeWakeRig(t, {
+    lookupPr: async () => null,
+    lookupPrState: async () => {
+      if (++queries === 1) throw new Error('network error');
+      return { number: 42, state: 'MERGED' };
+    },
+  });
+  assert.equal((await rig.sweep()).errors.length, 1);
+  assert.equal(rig.item().done, undefined);
+  assert.deepEqual((await rig.sweep()).reported, [42]);
+  assert.equal(rig.item().done, true);
+});
+
+test('机器评论失败只补标记，送达写入状态后才调用评论', async t => {
+  const messages = [];
+  const markers = [];
+  const rig = makeWakeRig(t, {
+    wake: async (_id, text) => { messages.push(text); },
+    ensureWakeMarker: async ({ body }) => {
+      assert.ok(rig.item().pendingWake['o/r#42:merged'].deliveredAt);
+      markers.push(body);
+      if (markers.length === 1) throw new Error('gh stderr /Users/private/run token=secret');
+    },
+  });
+  rig.runs.push(rig.merged(104));
+  await rig.sweep();
+  assert.equal(rig.audit().at(-1).ok, true);
+  assert.equal(rig.audit().at(-1).markerOk, false);
+  assert.ok(rig.audit().at(-1).markerError);
+  assert.doesNotMatch(JSON.stringify(rig.audit()), /private|secret/);
+  await rig.sweep();
+  await rig.sweep();
+  assert.equal(messages.length, 1);
+  assert.deepEqual(markers, Array(2).fill('<!-- autoloop-review-wake:v1 {"pr":42,"verdict":"merged","at":"2026-12-12T10:00:00.000Z"} -->'));
+  assert.equal(rig.audit().at(-1).markerOk, true);
+});
+
+test('CLI 从已关闭会话转录与 PR 评论恢复丢失的写入响应', async t => {
+  const rig = makeWakeRig(t);
+  const { root } = rig;
+  const key = 'console:pr-review-wake:o/r:42:merged';
+  const session = { id: 'sess-author', status: 'idle', messages: [] };
+  const fallbacks = [];
+  const hub = http.createServer(async (req, res) => {
+    let payload;
+    if (req.url === '/v1/state') payload = { runs: [rig.merged(107)], cards: [] };
+    else if (req.method === 'GET') payload = [session];
+    else {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const message = JSON.parse(body);
+      if (req.url === '/api/scheduling-sessions/sess-author/messages') {
+        session.messages.push({ role: 'user', ...message });
+        session.status = 'closed';
+        req.socket.destroy();
+        return;
+      }
+      fallbacks.push(message);
+      payload = { routed: ['调度'] };
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise(resolve => hub.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => hub.close(resolve)));
+  const url = `http://127.0.0.1:${hub.address().port}`;
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url, owner: 'test', source: { name: 'local', key: 'test' } }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: RULES }));
+  const gh = path.join(root, 'fake-gh.cjs');
+  const comments = path.join(root, 'comments.jsonl');
+  writeFileSync(gh, `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const file = ${JSON.stringify(comments)};
+if (args[0] === 'api') {
+  const rows = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\\n').map(JSON.parse) : [];
+  console.log(JSON.stringify([rows]));
+} else if (args[1] === 'comment') {
+  fs.appendFileSync(file, JSON.stringify({ body: args.at(-1) }) + '\\n');
+  process.exitCode = 1;
+} else {
+  process.exitCode = 2;
+}
+`, { mode: 0o700 });
+  const sweep = () => execFileAsync(process.execPath, ['scripts/pr-review-sweep.mjs', '--console', url, '--json'], {
+    env: { ...process.env, AGENT_AUTOLOOP_HOME: root, AUTOLOOP_GH: gh }, timeout: 15000,
+  });
+  await sweep();
+  await sweep();
+  await sweep();
+  assert.equal(session.messages.length, 1);
+  assert.equal(session.messages[0].idempotencyKey, key);
+  assert.ok(session.messages[0].text.endsWith(`<!-- ${key} -->`));
+  assert.deepEqual(fallbacks, []);
+  assert.equal(readFileSync(comments, 'utf8').trim().split('\n').length, 1);
+  assert.deepEqual(rig.audit().map(row => [row.ok, row.markerOk]), [[false, null], [true, false], [true, true]]);
+});
+
+test('CLI 用事件来源身份确认响应丢失前已路由的 Hub 回落', async t => {
+  const { root, item, audit, merged } = makeWakeRig(t);
+  const ids = [];
+  const readAuth = [];
+  const hub = http.createServer(async (req, res) => {
+    let payload = [];
+    if (req.url === '/v1/state') payload = { runs: [merged(108)], cards: [] };
+    if (req.url === '/v1/events/10') {
+      readAuth.push(req.headers.authorization);
+      if (req.headers.authorization !== 'Bearer source-fixture') res.statusCode = 401;
+      else payload = { event: 10, routed: true, runs: [{ run: 11, state: 'queued' }] };
+    }
+    if (req.method === 'POST' && req.url === '/v1/events') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      ids.push(JSON.parse(body).id);
+      if (ids.length === 1) return req.socket.destroy();
+      payload = { event: 10, duplicate: true, routed: [] };
+    }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise(resolve => hub.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => hub.close(resolve)));
+  const url = `http://127.0.0.1:${hub.address().port}`;
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url, owner: 'owner-fixture', source: { name: 'local', key: 'source-fixture' } }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: RULES }));
+  const sweep = () => execFileAsync(process.execPath, ['scripts/pr-review-sweep.mjs', '--console', url, '--json'], {
+    env: { ...process.env, AGENT_AUTOLOOP_HOME: root, AUTOLOOP_GH: path.join(root, 'missing-gh') }, timeout: 15000,
+  });
+  await sweep();
+  assert.equal(audit()[0].ok, false);
+  await sweep();
+  await sweep();
+  assert.deepEqual(readAuth, ['Bearer source-fixture']);
+  assert.deepEqual(ids, Array(2).fill('console:pr-review-wake:o/r:42:merged'));
+  assert.ok(item().pendingWake['o/r#42:merged'].deliveredAt);
+});
+
 function makePrClaimRig({ head = 'sha1', initialHolder = null, clock = { t: T0 }, ttlMs } = {}) {
   const comments = initialHolder
     ? [{ body: claimMarker({ holder: initialHolder, head, state: 'active' }), createdAt: new Date(clock.t - 60_000).toISOString() }]
