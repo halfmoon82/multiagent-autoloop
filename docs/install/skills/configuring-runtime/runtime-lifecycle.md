@@ -34,7 +34,7 @@
 # BK 沿用 §0.2 定义的值；官方命令负责创建它（私有 0700）
 agent-autoloop backup "$BK"                                        # 输出 hub.db master.key config.json rules.json（及 secrets.env）
 # 官方备份之后再手工补存平台与插件状态（目录与文件按实际存在为准，缺的跳过）
-for f in platform-models.json detour-policy.json; do [ -e "$AGENT_AUTOLOOP_HOME/$f" ] && cp -p "$AGENT_AUTOLOOP_HOME/$f" "$BK/"; done
+for f in platform-models.json detour-policy.json approved-projects.json; do [ -e "$AGENT_AUTOLOOP_HOME/$f" ] && cp -p "$AGENT_AUTOLOOP_HOME/$f" "$BK/"; done
 for d in plugins acp-runtime-validation; do [ -e "$AGENT_AUTOLOOP_HOME/$d" ] && cp -Rp "$AGENT_AUTOLOOP_HOME/$d" "$BK/"; done
 git -C "$KERNEL_APP" rev-parse HEAD > "$BK/app-commit.txt"      # 代码回滚目标
 # 先确认文件真实存在且非空，再校验：对不存在的路径 sqlite3 会新建一个空库并返回 ok，那是假通过
@@ -60,7 +60,7 @@ git -C "$KERNEL_APP" checkout <最新tag>
 - **回滚**：`git -C "$KERNEL_APP" checkout "$OLD"` → 重跑 `npm run test:quick` → 恢复服务并如实汇报；数据库回滚须先停 Hub（过 §0 门禁），再用 `$BK` 里的备份文件覆盖，不用静默降级冒充成功。
 - 若上游提供官方 updater 命令，同样先过 §0.2 再执行（它可能立即重启服务）；否则按上面手工 checkout。
 - 重启中台服务：一律走 §4 的共用安全重启入口（`service-restart.mjs restart --target hub` 或管理后台「重启 Hub 中台」），它自带空闲门禁、身份核验和健康验证；不要在会话里手敲 kickstart。
-6. **升级后验证**：`agent-autoloop status` 在线；`node scripts/doctor.mjs --phase local` 退出码 0；`config.json`、`platform-models.json`、`detour-policy.json` 与备份逐字节一致（预期不变）；用户角色、三档、规则与项目根保持。CLI 升级使旧 `recent-success` 证明失效——按 SKILL.md 证据阶梯第 5 层对精确模型重做最小实跑（须有推理授权），过期状态只写「待重新验证」，不沿用旧绿灯。
+6. **升级后验证**：`agent-autoloop status` 在线；`node scripts/doctor.mjs --phase local` 退出码 0；`config.json`、`platform-models.json`、`detour-policy.json` 与备份逐字节一致（预期不变）；`approved-projects.json` 首次升级时由控制台生成，之后与备份保留的登记一致、不重置 `removed`；用户角色、三档、规则与项目根保持。CLI 升级使旧 `recent-success` 证明失效——按 SKILL.md 证据阶梯第 5 层对精确模型重做最小实跑（须有推理授权），过期状态只写「待重新验证」，不沿用旧绿灯。
 
 ## 3. 控制台登录自启（launchd / systemd）
 
