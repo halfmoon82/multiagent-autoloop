@@ -184,7 +184,7 @@ export const RECEIPT_DIAG_CATEGORIES = Object.freeze([
   'unknown',
 ]);
 
-export function redactDiagText(value, maxChars = 200) {
+export function redactDiagText(value, maxChars = 200, { multiline = false } = {}) {
   try {
     if (typeof value !== 'string' || !value) return '';
     const cap = Number.isInteger(maxChars) && maxChars > 0 ? maxChars : 200;
@@ -197,7 +197,7 @@ export function redactDiagText(value, maxChars = 200) {
       .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer ***')
       .replace(/(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:=| +))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
       .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
-      .replace(/[\r\n\t]+/g, ' ')
+      .replace(multiline ? /\r\n?/g : /[\r\n\t]+/g, multiline ? '\n' : ' ')
       .trim()
       .slice(0, cap);
   } catch {
@@ -760,7 +760,7 @@ export function createRunStore({ directory } = {}) {
       });
     },
 
-    createAttempt(prevRunId, { reason } = {}) {
+    createAttempt(prevRunId, { reason, ownerDecision } = {}) {
       return withRunLock(prevRunId, () => {
         const prev = getRun(prevRunId);
         const all = listRuns();
@@ -805,6 +805,11 @@ export function createRunStore({ directory } = {}) {
           unknownSince: null, quarantine: false, nodes: prev.nodes,
           authorizationSnapshot: prev.authorizationSnapshot, designBaseline: prev.designBaseline || null, remoteUrl: prev.remoteUrl || null, mirrorPath: prev.mirrorPath || null, baseBranch: prev.baseBranch || null, baseCommit: prev.baseCommit || null,
           supersedes: prev.runId, attemptReason: reason ?? null,
+          ...(ownerDecision ? { ownerDecision: {
+            cardId: ownerDecision.cardId,
+            question: String(ownerDecision.question ?? '').slice(0, 800),
+            answerText: String(ownerDecision.answerText).slice(0, 800),
+          } } : {}),
           revivedFrom: ['blocked_unknown'].includes(prev.status) ? prev.runId : null,
           reviveReason: ['blocked_unknown'].includes(prev.status) ? (reason ?? null) : null,
           createdAt: iso(), updatedAt: iso(),

@@ -154,6 +154,135 @@ import { findDagStalls } from '../src/dag-stall.mjs';
 import { buildDagProgressView } from '../src/overview-progress.mjs';
 const restart = (s, extra = {}) => createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher, now: () => s.clock.t, ...extra });
 
+for (const { state, answer, choice, options, reply, explicit } of [
+  { state: 'decided', answer: '按原方案继续\n保留现有设置', reply: '按原方案继续\n保留现有设置' },
+  { state: 'resolved', choice: 0, options: ['只修复续接', '暂停'], reply: '只修复续接', explicit: true },
+]) {
+  test(`主人决策卡提前复活并在重启及重试后保留答复（${reply}）`, async t => {
+    const card = { id: 446, state: 'open', title: '接下来怎么做？', text: `API_KEY=fixture-secret ${'问'.repeat(900)}` };
+    const cards = { list: async () => [card], resolve: async () => {} };
+    const s = setup([mkNode('a')], { cards });
+    t.after(() => rmSync(s.directory, { recursive: true, force: true }));
+    await s.ctl.tick(); s.claimAll();
+    const first = s.runOf('a');
+    if (!explicit) {
+      card.run_id = 13305;
+      s.hub.set(first.hub.hubRunId, { hubRun: card.run_id });
+    }
+    const dueAt = new Date(s.clock.t + 24 * 3600_000).toISOString();
+    s.receipt('a', 'dev', 'waiting', { detail: { anchor: 'owner-decision', dueAt, reason: '等本人确认', ...(explicit ? { cardId: '446' } : {}) } });
+    await s.ctl.tick();
+    const parked = s.ctl.snapshot().nodes.a;
+    assert.equal(parked.state, 'waiting');
+    assert.equal(parked.slot, null);
+    Object.assign(card, { state, answer, choice, options });
+    const ctl = restart(s, { cards }); await ctl.tick();
+    const second = s.runOf('a');
+    assert.equal(second.attempt, 2);
+    assert.equal(parked.waiting.anchor, 'owner-decision');
+    assert.equal(parked.waiting.cardId, explicit ? 446 : null);
+    assert.equal(parked.waiting.hubRunId, card.run_id ?? null);
+    assert.equal(parked.waiting.rootRunId, s.root.runId);
+    assert.equal(parked.waiting.nodeId, 'a');
+    assert.ok(s.hub.last('a').prompt.includes(`主人决策卡 #446 已答复（请严格按此决定继续推进，勿重复发卡）：${reply}`));
+    const saved = s.store.getRun(s.root.runId).publish.nodes.a;
+    assert.deepEqual(saved.revivedCardIds, [446]);
+    assert.equal(saved.lastOwnerDecision.answerText, reply);
+    assert.ok(saved.lastOwnerDecision.question.length <= 800);
+    assert.ok(!JSON.stringify(saved.lastOwnerDecision).includes('fixture-secret'));
+    assert.deepEqual(second.ownerDecision, saved.lastOwnerDecision);
+
+    s.claimAll(); s.receipt('a', 'dev', 'failed');
+    await restart(s, { cards }).tick();
+    assert.equal(s.runOf('a').attempt, 3);
+    assert.ok(s.hub.last('a').prompt.includes(reply));
+    s.claimAll(); s.receipt('a', 'dev', 'waiting', { detail: { anchor: 'owner-decision', cardId: 446, dueAt, reason: '等本人确认' } });
+    await restart(s, { cards }).tick(); await ctl.tick();
+    assert.equal(s.runOf('a').attempt, 3, '已消费卡片在控制器重启后也不能再次复活节点');
+  });
+}
+
+test('只用本轮卡片复活，槽位或并发满时跨重启保留答复', async t => {
+  const lane = { lane: 'dag-n1', project: '/proj', state: 'decided' };
+  const listed = [];
+  const cards = { list: async () => listed, resolve: async () => {} };
+  const nodes = six();
+  const s = setup(nodes, { cards });
+  t.after(() => rmSync(s.directory, { recursive: true, force: true }));
+  await s.ctl.tick(); s.claimAll();
+  const first = s.runOf('n1');
+  s.hub.set(first.hub.hubRunId, { hubRun: 13305 });
+  const otherRoot = 'dagrun-other-root';
+  listed.push(
+    { ...lane, id: 501, rootRunId: otherRoot, createdAt: first.createdAt, answer: '另一条 DAG' },
+    { ...lane, id: 502, createdAt: new Date(Date.parse(first.createdAt) - 1).toISOString(), answer: '上一轮答复' },
+    { ...lane, id: 503, run_id: 13306, createdAt: first.createdAt, answer: '另一个轮次的答复' },
+    { ...lane, id: 504, createdAt: first.createdAt, state: 'open', answer: '未确认' },
+    { ...lane, id: 506, key: 'run:13307:ask:1', createdAt: first.createdAt, answer: '另一条 DAG 的答复' },
+  );
+  s.receipt('n1', 'dev', 'waiting', { detail: { anchor: 'owner-decision', dueAt: new Date(s.clock.t + 24 * 3600_000).toISOString(), reason: '等本人确认' } });
+  await s.ctl.tick();
+  assert.equal(s.runOf('n1').runId, first.runId);
+  assert.equal(s.ctl.snapshot().nodes.n1.todo, null);
+  assert.ok(s.hub.last('n6'), '其他节点占用已释放槽位');
+  s.clock.t += 24 * 3600_000;
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n1.todo.reason, 'waiting-due');
+  listed.push({ ...lane, id: 505, created_at: first.createdAt, answer: { text: '按这次答复继续' } });
+  await s.ctl.tick();
+  const todo = s.store.getRun(s.root.runId).publish.nodes.n1.todo;
+  assert.equal(todo?.cardId, 505);
+  assert.equal(todo.answerText, '按这次答复继续');
+  s.ctl.revive('n1', 'blocked-resolved', { evidence: '确认可继续' });
+  assert.deepEqual(s.store.getRun(s.root.runId).publish.nodes.n1.todo, todo);
+  listed.length = 0;
+  let limit = 5;
+  const throttle = { refresh: () => ({ enabled: true, limit }) };
+  const limited = restart(s, { cards, throttle }); await limited.tick();
+  s.claimAll(); s.receipt('n2', 'dev', 'done'); await limited.tick();
+  s.claimAll(); s.receipt('n2', 'review', 'accepted');
+  limit = 4;
+  await limited.tick();
+  assert.equal(limited.snapshot().nodes.n2.state, 'accepted');
+  assert.deepEqual(limited.snapshot().nodes.n1.todo, todo);
+  await restart(s, { cards }).tick();
+  assert.equal(s.runOf('n1').attempt, 2);
+  assert.ok(s.hub.last('n1').prompt.includes(todo.answerText));
+});
+
+test('旧停靠记录从原回执找回决策卡，派发中断后收养已写盘的轮次', async t => {
+  const listed = [];
+  const cards = { list: async () => listed, resolve: async () => {} };
+  const s = setup([mkNode('a')], { cards });
+  t.after(() => rmSync(s.directory, { recursive: true, force: true }));
+  await s.ctl.tick(); s.claimAll();
+  const first = s.runOf('a');
+  s.hub.set(first.hub.hubRunId, { hubRun: 13305 });
+  const dueAt = new Date(s.clock.t + 24 * 3600_000).toISOString();
+  s.receipt('a', 'dev', 'waiting', { detail: { anchor: 'owner-decision', dueAt, reason: '等本人确认' } });
+  await s.ctl.tick();
+  const { nodes } = s.store.getRun(s.root.runId).publish;
+  for (const key of ['anchor', 'cardId', 'hubRunId', 'rootRunId', 'nodeId', 'attemptStartedAt']) delete nodes.a.waiting[key];
+  s.store.updateRun(s.root.runId, { publish: { nodes } });
+  assert.equal(s.store.getRun(first.runId).hub.hubRun, undefined, '旧记录只保存了 Hub 派发事件号');
+  listed.push({ id: 446, key: 'run:13305:ask:1', state: 'decided', answer: '恢复派发' });
+  const createAttempt = s.store.createAttempt;
+  const interrupted = t.mock.method(s.store, 'createAttempt', (...args) => {
+    createAttempt(...args);
+    throw new Error('interrupted after persisting attempt');
+  });
+  await restart(s, { cards }).tick();
+  interrupted.mock.restore();
+  const queued = s.runOf('a');
+  assert.equal(queued.attempt, 2);
+  assert.equal(queued.status, 'queued');
+  assert.equal(s.hub.dispatched.length, 1);
+  await restart(s, { cards }).tick();
+  assert.equal(s.runOf('a').runId, queued.runId);
+  assert.equal(s.hub.dispatched.length, 2);
+  assert.ok(s.hub.last('a').prompt.includes('恢复派发'));
+});
+
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
 test('slow verifies are bounded to two while reviewed nodes merge and ready nodes dispatch', { timeout: 5000 }, async () => {
