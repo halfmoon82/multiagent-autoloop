@@ -20,7 +20,7 @@ const META_SECRET_PATTERNS = Object.freeze([
   [/\bBearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer [已隐藏]'],
 ]);
 
-function redactMeta(value, max = 120) {
+export function redactMeta(value, max = 120) {
   let text = String(value ?? '');
   for (const [pattern, replacement] of META_SECRET_PATTERNS) text = text.replace(pattern, replacement);
   text = text.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -508,10 +508,32 @@ export function normalizeDesktopNotificationRoute(payload, { consoleOrigin = '' 
   return { ok: true, view, route, targetUrl };
 }
 
-// 构造注入控制台页面的路由派发脚本：页面已就绪时立即单次派发；监听尚未挂载时保留 pending 并在 DOMContentLoaded/load 后补发且不重复。
+// 冷开标签由主进程等待加载。只回传定位结果，并兼容页面旧版返回的 pending.promise。
 export function buildNotificationRouteScript(payload) {
   const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
-  return `(() => { const payload = ${serialized}; window.__nomotoPendingNotificationRoute = payload; const dispatchOnce = () => { if (window.__nomotoPendingNotificationRoute !== payload) return false; window.dispatchEvent(new CustomEvent('nomoto:notification-click', { detail: payload })); return window.__nomotoPendingNotificationRoute !== payload; }; const rs = typeof document === 'object' && document ? document.readyState : 'complete'; if (rs !== 'loading' && dispatchOnce()) return true; const retry = () => { dispatchOnce(); }; if (rs === 'loading' && typeof document?.addEventListener === 'function') document.addEventListener('DOMContentLoaded', retry, { once: true }); if (rs !== 'complete' && typeof window?.addEventListener === 'function') window.addEventListener('load', retry, { once: true }); else if (window.__nomotoPendingNotificationRoute === payload && typeof window.__nomotoRouteNotification !== 'function' && typeof setTimeout === 'function') setTimeout(retry, 50); return true; })();`;
+  return `(async () => {
+    if (typeof window.__nomotoRouteNotification !== 'function') return null;
+    const payload = ${serialized};
+    const initial = await window.__nomotoRouteNotification({ view: payload.route.view, route: payload.route });
+    const result = initial?.pending ? await initial.promise : initial;
+    if (!result || result.superseded) return result;
+    if (result.offline) return { offline: true };
+    if (result.found === true || result.located === true) return { found: true };
+    const reason = typeof result.reason === 'string' ? result.reason : '';
+    if (result.found === false) return { found: false, reason };
+    if (result.located === false && result.fallback && reason) {
+      const connection = document.querySelector('#connection.online');
+      if (connection?.textContent?.trim() !== '已连接') return { offline: true };
+      // 旧页面的总连接指示可在线，但单个会话、待办或任务链数据源可能刷新失败。
+      const { view, cardId } = payload.route;
+      const endpoint = view === 'sessions' || cardId?.startsWith('design-') ? '/api/scheduling-sessions'
+        : view === 'overview' ? '/api/dag-runs' : cardId?.startsWith('audit-') ? '/api/source-audits' : '/api/state';
+      const response = await window.fetch(endpoint, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+      if (!response.ok || response.headers.get('x-nomoto-state-stale') === '1') return { offline: true };
+      return { found: false, reason };
+    }
+    return null;
+  })()`;
 }
 
 export function buildTestNotificationDescriptor({ permission = 'unknown' } = {}) {

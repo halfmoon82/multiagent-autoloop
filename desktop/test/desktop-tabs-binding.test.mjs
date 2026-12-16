@@ -9,6 +9,7 @@ import http from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createDeviceStore } from '../../src/device-auth.mjs';
 import { createDeviceView, desktopDevicePath } from '../src/device-view.mjs';
@@ -289,7 +290,7 @@ function createFakeElectron() {
         },
         executeJavaScript: async code => {
           this.executedScripts.push(code);
-          return true;
+          return { found: true };
         },
         on: (event, fn) => {
           if (!this.listeners.has(event)) this.listeners.set(event, []);
@@ -857,7 +858,7 @@ test('五类多行长文通知：前台/后台/关窗常驻菜单栏三态送达
   assert.equal(desktopApp.tabManager.getActiveConsoleId(), conB.id, '点击家里台通知必须切到家里台标签');
   const tabBView = desktopApp.tabManager.getTab(conB.id).view;
   assert.ok(
-    tabBView.executedScripts.some(code => code.includes('nomoto:notification-click') && code.includes('sess-reply-2')),
+    tabBView.executedScripts.some(code => code.includes('__nomotoRouteNotification') && code.includes('sess-reply-2')),
     '点击会话回复通知必须把 sessionId 路由进对应控制台标签',
   );
 
@@ -866,7 +867,7 @@ test('五类多行长文通知：前台/后台/关窗常驻菜单栏三态送达
   assert.equal(desktopApp.tabManager.getActiveConsoleId(), conA.id);
   const tabAView = desktopApp.tabManager.getTab(conA.id).view;
   assert.ok(
-    tabAView.executedScripts.some(code => code.includes('nomoto:notification-click') && code.includes('312')),
+    tabAView.executedScripts.some(code => code.includes('__nomotoRouteNotification') && code.includes('312')),
     '点击待办通知必须把 cardId 路由进公司台标签',
   );
 
@@ -1130,7 +1131,7 @@ test('P2 回归：reconnectTab 不依赖测试替身专有属性，真实视图�
             if (!listeners.has(ev)) listeners.set(ev, []);
             listeners.get(ev).push(fn);
           },
-          executeJavaScript: async code => { executedScripts.push(code); return true; },
+          executeJavaScript: async code => { executedScripts.push(code); return { found: true }; },
           setWindowOpenHandler() {},
           isDestroyed: () => false,
           destroy() {},
@@ -1195,7 +1196,7 @@ test('P2 回归：reconnectTab 不依赖测试替身专有属性，真实视图�
   assert.equal(tab.status, 'offline');
   await tabManager.dispatchNotificationRoute(con.id, { route: { page: 'todos', cardId: 77 } });
   assert.equal(loadCalls, 3, '加载失败的视图收到通知点击时应重新加载');
-  assert.ok(executedScripts.some(s => s.includes('nomoto:notification-click') && s.includes('77')));
+  assert.ok(executedScripts.some(s => s.includes('__nomotoRouteNotification') && s.includes('77')));
 });
 
 test('P3 与 CodeQL 回归：通知 failed 事件自动触发权限提示并支持设置返回恢复；超长斜杠输入线性耗时', async t => {
@@ -1761,7 +1762,7 @@ test('P1-2 回归：会话通知携带真实 sessionType（normal/design），�
   assert.equal(reopenedTab.view.executedScripts.length, 0, '冷开标签在 did-finish-load 前不得提前派发路由脚本');
 
   // 冷开加载尚未完成期间若再次收到新点击路由，应只更新 pendingRoute，不得中断在途加载重复调用 loadURL
-  await desktopApp.tabManager.dispatchNotificationRoute(con.id, {
+  const routeReady = desktopApp.tabManager.dispatchNotificationRoute(con.id, {
     consoleId: con.id,
     consoleOrigin: con.origin,
     route: { page: 'session', view: 'sessions', sessionId: 'sess-cold-design', sessionType: 'design' },
@@ -1772,10 +1773,10 @@ test('P1-2 回归：会话通知携带真实 sessionType（normal/design），�
 
   // 页面加载完成（did-finish-load）后立即派发一次路由，包含 sessionType 与冷开待消费载荷
   reopenedTab.view.pendingFinish();
+  assert.equal(await routeReady, true);
   assert.equal(reopenedTab.view.executedScripts.length, 1, 'did-finish-load 后必须派发一次路由脚本');
   const script = reopenedTab.view.executedScripts[0];
-  assert.match(script, /__nomotoPendingNotificationRoute/);
-  assert.match(script, /nomoto:notification-click/);
+  assert.match(script, /__nomotoRouteNotification/);
   assert.match(script, /"sessionId":"sess-cold-design"/);
   assert.match(script, /"sessionType":"design"/);
 });
@@ -1897,6 +1898,7 @@ test('#1068 真机断点回归：关窗常驻+遮罩唤醒、冷开单次派发�
   notifB.click();
   assert.equal(tabB.view.loadedUrls.length, 1, '同一通知重复点击不得重复加载标签');
   tabB.view.pendingFinish();
+  await setImmediate();
   assert.equal(tabB.view.executedScripts.length, 1, 'did-finish-load 后应派发且仅派发一次');
   assert.match(tabB.view.executedScripts[0], /"sessionId":"sess-b-1068"/);
   assert.equal(tabA.view.executedScripts.length, 0, '不得误路由到公司控制台标签');

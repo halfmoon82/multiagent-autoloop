@@ -48,6 +48,7 @@ const REQUIRED_DESKTOP_FILES = Object.freeze([
   'package.json',
   'src/main.mjs',
   'src/notifications.mjs',
+  'src/unread-store.mjs',
   'src/preload.mjs',
   'src/binding-store.mjs',
   'src/shell.html',
@@ -73,6 +74,7 @@ const FORBIDDEN_EXACT_FILES = new Set([
   'config.json',
   'plugins.json',
   'bindings.json',
+  'unread-notifications.json',
   'detours.json',
   'detour-policy.json',
   'platform-models.json',
@@ -344,6 +346,13 @@ function setPlistStrings(plistPath, entries, jsonEntries = {}) {
   }
 }
 
+function verifyElectronVersion(electronApp) {
+  const plist = path.join(electronApp, 'Contents/Info.plist');
+  const version = runTool('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', plist], '读取 Electron 运行时版本').stdout.trim();
+  const major = Number(/^(\d+)\.\d+\.\d+(?:[-+][\w.-]+)?$/.exec(version)?.[1]);
+  if (!(major >= 42)) throw new Error(`Electron 运行时版本 ${version || '未知'} 不满足打包要求（主版本须 ≥ 42）`);
+}
+
 function rebrandHelperApps(frameworksDir) {
   if (!existsSync(frameworksDir)) return;
   for (const entry of readdirSync(frameworksDir, { withFileTypes: true })) {
@@ -534,6 +543,12 @@ export function buildDmg({
   const pkgRaw = JSON.parse(readFileSync(path.join(resolvedSource, 'package.json'), 'utf8'));
   const appVersion = String(pkgRaw.version || '2.0.0').trim() || '2.0.0';
 
+  const resolvedElectronApp = dryRun ? null : resolveElectronApp({ sourceDir: resolvedSource, electronAppPath, allowAutoElectron });
+  if (resolvedElectronApp) {
+    verifyElectronVersion(resolvedElectronApp);
+    verifyArm64Binary(path.join(resolvedElectronApp, 'Contents/MacOS/Electron'));
+  }
+
   const workDir = mkdtempSync(path.join(tmpdir(), 'nomoto-dmg-build-'));
   const targetDmgPath = path.join(resolvedOutDir, safeDmgName);
   const targetShaPath = `${targetDmgPath}.sha256`;
@@ -603,15 +618,7 @@ export function buildDmg({
       };
     }
 
-    // 4) 解析并核验 Apple Silicon (arm64) Electron.app 运行时
-    const resolvedElectronApp = resolveElectronApp({
-      sourceDir: resolvedSource,
-      electronAppPath,
-      allowAutoElectron,
-    });
-    verifyArm64Binary(path.join(resolvedElectronApp, 'Contents/MacOS/Electron'));
-
-    // 5) 使用 ditto 保留 Framework 内部符号链接构建 NoMoTo.app 与 DMG 拖拽卷目录
+    // 4) 使用 ditto 保留 Framework 内部符号链接构建 NoMoTo.app 与 DMG 拖拽卷目录
     const dmgStageDir = path.join(workDir, 'dmg-stage');
     mkdirSync(dmgStageDir, { recursive: true });
     const appBundleDir = path.join(dmgStageDir, 'NoMoTo.app');
