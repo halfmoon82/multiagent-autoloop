@@ -2403,6 +2403,11 @@ function wrapSpokenSourceAudit(sessions, configRef) {
   Object.defineProperty(sessions, SPOKEN_AUDIT_WRAPPED, { value: true });
 }
 
+// 反向代理（cloudflared/nginx）与三端会复用空闲连接：Node 默认 5s 过短，代理复用半关闭连接时易触发 connection reset。
+// 75s 对齐 nginx 默认 keepalive_timeout；headersTimeout 须大于 keepAliveTimeout（Node 要求），空闲连接仍按上限回收。
+export const SERVER_KEEP_ALIVE_TIMEOUT_MS = 75_000;
+export const SERVER_HEADERS_TIMEOUT_MS = 80_000;
+
 export function createConsoleServer(config, schedulingSessions) {
   const sessionPlugins = config.sessionPlugins === false ? null : (config.sessionPlugins || createSessionPluginService({
     root: config.root || null,
@@ -2501,6 +2506,8 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     return jsonResponse(res, 404, { error: '没有这个控制台地址' });
   });
+  server.keepAliveTimeout = SERVER_KEEP_ALIVE_TIMEOUT_MS;
+  server.headersTimeout = SERVER_HEADERS_TIMEOUT_MS;
   server.on('listening', () => {
     const address = server.address();
     if (address && typeof address === 'object') {
