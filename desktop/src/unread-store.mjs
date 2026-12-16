@@ -252,6 +252,14 @@ export function createUnreadStore({
         flush();
         return { cleared, remaining: 0, removed: true };
       }
+      if (kept.length === seqList.length && existing.count === kept.length) {
+        return {
+          cleared: 0,
+          remaining: existing.count,
+          removed: false,
+          item: cloneStoredItem(existing),
+        };
+      }
       const prevCount = existing.count;
       existing.count = kept.length;
       watermarks.set(key, kept);
@@ -359,5 +367,7 @@ export function createUnreadStore({
       for (const item of itemsByKey.values()) total += item.count;
       return total;
     },
+
+    currentSeq: () => nextSeq - 1,
   };
 }

@@ -844,7 +844,19 @@ export function createTabManager({
   }
 
   async function executeRouteOutcome(tab, routePayload) {
-    const outcome = await executeRouteInView(tab.view, routePayload);
+    let outcome = await executeRouteInView(tab.view, routePayload);
+    if (outcome.clearDeadUnread && typeof bindingStore.verifyConsoleSession === 'function') {
+      const probe = await bindingStore.verifyConsoleSession(tab.consoleId, { probe: true });
+      if (!probe.ok) {
+        if (probe.revoked) {
+          if (typeof onRevoked === 'function') await onRevoked(tab.consoleId);
+          emitRouteNotice('CONSOLE_UNBOUND', '该通知来源的控制台未绑定或授权已失效，无法打开对应页面。', tab.consoleId);
+          return { ok: false, code: 'CONSOLE_UNBOUND', retainUnread: false };
+        }
+        markOffline(tab.consoleId, probe.error || '无法连接控制台，正在自动重连');
+        outcome = { ok: false, code: 'CONSOLE_OFFLINE', offline: true, retainUnread: true };
+      }
+    }
     if (outcome.offline) {
       emitRouteNotice('CONSOLE_OFFLINE', '来源控制台暂时无法连接，未读通知已保留；恢复连接后可再次点按直达。', tab.consoleId);
     } else if (outcome.clearDeadUnread) {
@@ -1332,7 +1344,9 @@ export function createDesktopNotificationCenter({
           return;
         }
         const targetMergeKey = mergeKeyForNotificationRoute(targetConsoleId, normalized.route);
-        const clickedUpToSeq = targetMergeKey ? (unreadStore.get(targetMergeKey)?.seq ?? null) : null;
+        const clickedUpToSeq = targetMergeKey
+          ? (unreadStore.get(targetMergeKey)?.seq ?? unreadStore.currentSeq())
+          : unreadStore.currentSeq();
         clickInFlight = true;
         const dispatchPromise = routeAndResolveUnread({
           consoleId: targetConsoleId,
@@ -1402,7 +1416,7 @@ export function createDesktopNotificationCenter({
     const effectiveMergeKey = mergeKey || mergeKeyForNotificationRoute(targetConsoleId, route);
     const clickedUpToSeq = Number.isFinite(upToSeq)
       ? Number(upToSeq)
-      : (effectiveMergeKey ? (unreadStore.get(effectiveMergeKey)?.seq ?? null) : null);
+      : (effectiveMergeKey ? (unreadStore.get(effectiveMergeKey)?.seq ?? unreadStore.currentSeq()) : unreadStore.currentSeq());
 
     if (revealBeforeDispatch) {
       const uiMode = tabManager.getUiMode?.();
@@ -1584,6 +1598,22 @@ export function createDesktopNotificationCenter({
           tracker.unreadSeeded = true;
         }
       }
+      if (tracker.unreadSeeded) {
+        for (const descriptor of descriptors) {
+          if (isQuitting || !bindingStore.isBound(consoleId)) break;
+          if (!tracker.unreadRecorded.has(descriptor.key)) {
+            tracker.unreadRecorded.add(descriptor.key);
+            unreadStore.record({
+              consoleId,
+              consoleName: consoleInfo?.name || '本机控制台',
+              kind: descriptor.kind,
+              projectLabel: descriptor.projectLabel,
+              targetLabel: descriptor.targetLabel,
+              route: descriptor.route,
+            });
+          }
+        }
+      }
       if (!tracker.seeded) {
         if (!pollComplete) {
           onStateChange();
@@ -1622,17 +1652,6 @@ export function createDesktopNotificationCenter({
 
       for (const descriptor of descriptors) {
         if (isQuitting || !bindingStore.isBound(consoleId)) break;
-        if (tracker.unreadSeeded && !tracker.unreadRecorded.has(descriptor.key)) {
-          tracker.unreadRecorded.add(descriptor.key);
-          unreadStore.record({
-            consoleId,
-            consoleName: consoleInfo?.name || '本机控制台',
-            kind: descriptor.kind,
-            projectLabel: descriptor.projectLabel,
-            targetLabel: descriptor.targetLabel,
-            route: descriptor.route,
-          });
-        }
         if (tracker.notified.has(descriptor.key)) continue;
         tracker.notified.add(descriptor.key);
         if (!showNativeNotification(consoleInfo, descriptor)) tracker.notified.delete(descriptor.key);

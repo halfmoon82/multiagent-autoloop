@@ -838,3 +838,113 @@ test('设计基线 mac-menubar-unread 主/备 verifier 与证据矩阵完整性�
   });
   assert.equal(fallbackRes.ok, true);
 });
+
+test('边界回归：系统通知权限拒绝期新消息照进菜单栏、陈旧页面快照下控制台断线不误删未读、已清空后点旧横幅不误清在途新消息', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '主力机' });
+  t.after(async () => { await server.close(); });
+
+  // 启动存量含 1 条 open 待办，且系统通知权限为 denied（首轮 startupSummary 无法弹出，tracker.seeded 保持 false 等补发）
+  server.setState({
+    cards: [{ id: 501, state: 'open', title: '待办 501', project: '/work/proj-denied', createdAt: '2026-12-16T05:00:00Z' }],
+    nodeEvents: [],
+  });
+
+  const bindingStore = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await bindingStore.load();
+  const { console: con } = await bindingStore.bindConsole({
+    bindCode: server.createBinding().qrPayload,
+    deviceName: 'Mac',
+    consoleName: '主力机',
+  });
+
+  let routeHandler = (_partition, args) => ({ found: true, located: true, view: args?.view || 'sessions' });
+  const fake = createControllableElectron({
+    userDataDir: dir,
+    onRouteInPartition: (partition, args) => routeHandler(partition, args),
+  });
+  let currentPerm = 'denied';
+  const app = createDesktopApp({
+    bindingStore,
+    electron: fake.electron,
+    pollIntervalMs: 0,
+    authenticate: async () => true,
+    checkNotificationPermission: () => currentPerm,
+    dataDir: dir,
+  });
+  await app.start();
+  await app.unlock();
+
+  // 1) 权限 denied 下首轮轮询：open 待办 #501 进入菜单栏未读；下一轮新会话回复到达时即便系统横幅仍被拒，也必须立即进入菜单栏未读
+  await app.notifier.pollConsole(con.id);
+  assert.equal(app.getStateSnapshot().totalUnread, 1);
+  server.setSessions({
+    sessions: [{
+      id: 'sess-denied-new',
+      kind: 'scheduling',
+      title: '权限拒绝期新会话',
+      cwd: '/work/proj-denied',
+      messages: [{ role: 'agent', at: '2026-12-16T05:01:00Z', text: '权限拒绝期回复' }],
+    }],
+  });
+  await app.notifier.pollConsole(con.id);
+  assert.equal(app.getStateSnapshot().totalUnread, 2, '系统通知权限为 denied 时后续新会话回复仍必须进入菜单栏未读');
+
+  // 2) 已打开标签存有旧页面快照时控制台突断线（/api/mobile/session 返回 503，页面回执 located:false 且未标 offline）：探活失败必须保留未读并报 CONSOLE_OFFLINE
+  app.tabManager.openTab(con.id);
+  server.setFailEndpoints(['/api/mobile/session']);
+  routeHandler = () => ({ located: false, fallback: true, view: 'overview', reason: '旧快照未找到目标' });
+  const deniedRow = fake.getTray().menu.template.find(item => item.mergeKey === `session:${con.id}:sess-denied-new`);
+  assert.ok(deniedRow);
+  await deniedRow.click();
+  assert.equal(app.notifier.getUnreadNotification(`session:${con.id}:sess-denied-new`)?.count, 1, '控制台实际断线时不得按 found:false 误删未读');
+  assert.equal(app.getStateSnapshot().notificationRouteNotice?.code, 'CONSOLE_OFFLINE');
+  server.setFailEndpoints([]);
+  app.tabManager.markOnline(con.id);
+
+  // 3) 恢复权限并清空菜单栏全部未读后，点击此前留存的系统通知横幅，且跳转在途又新到 1 条同会话消息 -> 在途新消息不得被 upToSeq:null 误清
+  currentPerm = 'granted';
+  app.notifier.setNotificationPermission('granted');
+  await app.notifier.pollConsole(con.id);
+  server.setSessions({
+    sessions: [{
+      id: 'sess-banner-after-clear',
+      kind: 'normal',
+      title: '横幅后置点击会话',
+      cwd: '/work/proj-denied',
+      messages: [{ role: 'agent', at: '2026-12-16T05:02:00Z', text: '第一条横幅消息' }],
+    }],
+  });
+  await app.notifier.pollConsole(con.id);
+  const banner = fake.notifications.at(-1);
+  assert.ok(banner);
+  app.notifier.markAllUnreadRead();
+  assert.equal(app.getStateSnapshot().totalUnread, 0);
+
+  let resolveBannerRoute;
+  routeHandler = (_partition, args) => ({
+    view: args?.view || 'sessions',
+    pending: true,
+    promise: new Promise(resolve => { resolveBannerRoute = resolve; }),
+  });
+  banner.click();
+  await new Promise(r => setTimeout(r, 10));
+  server.setSessions({
+    sessions: [{
+      id: 'sess-banner-after-clear',
+      kind: 'normal',
+      title: '横幅后置点击会话',
+      cwd: '/work/proj-denied',
+      messages: [
+        { role: 'agent', at: '2026-12-16T05:02:00Z', text: '第一条横幅消息' },
+        { role: 'agent', at: '2026-12-16T05:03:00Z', text: '旧横幅点击在途新到的第二条消息' },
+      ],
+    }],
+  });
+  await app.notifier.pollConsole(con.id);
+  assert.equal(app.getStateSnapshot().totalUnread, 1);
+  resolveBannerRoute({ found: true, located: true, view: 'sessions', sessionId: 'sess-banner-after-clear' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(app.getStateSnapshot().totalUnread, 1, '已标已读后点击旧横幅不得误清点击期间新到的消息');
+});
