@@ -8,11 +8,14 @@
 // 单项失败只打印、退出码仍为 0（巡检不阻塞主流程，下轮重试）；读不到运行目录配置才以 1 退出。
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { loadConsoleConfig } from '../src/config.mjs';
-import { hubRequest } from '../src/hub.mjs';
+import { withStateLockAsync } from '../src/detour.mjs';
+import { hubRequest, readSchedulingEvent } from '../src/hub.mjs';
+import { numericEventId } from '../src/hub-scheduling-session.mjs';
+import { canonicalizeRepo } from '../src/pr-review-chain.mjs';
 import { checkSweepVersion, createPrReviewSweeper, readRecentAudit } from '../src/pr-review-sweep.mjs';
 import { createReviewClaims } from '../src/review-claim.mjs';
 
@@ -63,16 +66,48 @@ const base = localConsole(options.console || process.env.AUTOLOOP_CONSOLE_URL ||
 // gh 绝对路径：launchd 环境 PATH 不含 homebrew，裸 'gh' 会 ENOENT（2026-12-09 巡检实证），按 AGENTS §9 写绝对路径。
 const GH = process.env.AUTOLOOP_GH || (existsSync('/opt/homebrew/bin/gh') ? '/opt/homebrew/bin/gh' : (existsSync('/usr/local/bin/gh') ? '/usr/local/bin/gh' : 'gh'));
 
-// 按分支查 open PR：在会话项目目录里跑 gh（仓库由该目录的 git 远端决定，--repo 缺省时不猜）。
-async function lookupPr({ repo, head, project }) {
+// 分支查询只看 open；已知 PR 号时可核实 MERGED / CLOSED。
+async function lookupPr({ repo, head, pr, project }) {
   const cwd = project && path.isAbsolute(project) ? project : process.cwd();
-  const ghArgs = ['pr', 'list', '--state', 'open', '--head', head, '--limit', '5', '--json', 'number,title,headRefOid,url', ...(repo ? ['--repo', repo] : [])];
+  const ghArgs = pr
+    ? ['pr', 'view', String(pr), '--json', 'number,state']
+    : ['pr', 'list', '--state', 'open', '--head', head, '--limit', '5', '--json', 'number,title,headRefOid,url'];
+  if (repo) ghArgs.push('--repo', repo);
   const { stdout } = await execFileAsync(GH, ghArgs, { cwd, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
-  const list = JSON.parse(stdout || '[]');
+  const list = JSON.parse(stdout);
+  if (pr) return list;
   const hit = Array.isArray(list) ? list[0] : null;
   if (!hit?.number) return null;
   const match = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(String(hit.url ?? ''));
   return { number: hit.number, title: hit.title, headSha: hit.headRefOid, repo: repo || (match ? match[1] : null) };
+}
+
+async function ensureWakeMarker({ repo, pr, verdict, body }) {
+  const canonical = canonicalizeRepo(repo);
+  if (!canonical) throw new Error('PR 仓库缺失');
+  const options = { timeout: 30000, maxBuffer: 16 * 1024 * 1024 };
+  // 先查同结论标记，覆盖 GitHub 已写入但请求响应中断的情况。
+  const { stdout } = await execFileAsync(GH, [
+    'api', '--paginate', '--slurp', `repos/${canonical}/issues/${pr}/comments?per_page=100`,
+  ], options);
+  const prefix = `<!-- autoloop-review-wake:v1 {"pr":${pr},"verdict":"${verdict}","at":"`;
+  if (JSON.parse(stdout).flat().some(comment => String(comment.body || '').startsWith(prefix))) return;
+  await execFileAsync(GH, ['pr', 'comment', String(pr), '--repo', canonical, '--body', body], options);
+}
+
+async function wakeSession(id, text, { eventId, retry }) {
+  const tail = `<!-- ${eventId} -->`;
+  if (retry) {
+    const sessions = await consoleFetch(base, `/api/scheduling-sessions?id=${encodeURIComponent(id)}`);
+    const session = Array.isArray(sessions) ? sessions.find(entry => entry.id === id) : null;
+    // 本地和 Hub 会话均通过现有会话视图暴露转录和排队消息。
+    if ([...(session?.messages || []).filter(message => message.role === 'user'), ...(session?.queued || [])]
+      .some(message => String(message.text || '').trimEnd().endsWith(tail))) return;
+  }
+  return consoleFetch(base, `/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, {
+    method: 'POST',
+    body: { text: `${text}\n\n${tail}`, idempotencyKey: eventId },
+  });
 }
 
 // 缺 --head 时回退：会话项目目录当前所在分支。
@@ -110,18 +145,31 @@ const readHubState = () => {
   return cachedStatePromise;
 };
 
+async function postEvent(event) {
+  const posted = await hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' });
+  if (event.id.startsWith('console:pr-review-wake:') && posted?.duplicate
+    && Array.isArray(posted.routed) && !posted.routed.length && numericEventId(posted)) {
+    const previous = await readSchedulingEvent(config, posted.event);
+    if (previous?.routed !== true && !Array.isArray(previous?.routed)) throw new Error('未核实到 Hub 事件路由');
+    return { ...posted, routed: previous.routed };
+  }
+  return posted;
+}
+
 const sweeper = createPrReviewSweeper({
   root: config.root,
   readAudit: () => readRecentAudit(path.join(config.root, 'permission-audit.jsonl')),
   lookupPr,
+  lookupPrState: lookupPr,
   resolveBranch,
   readRules: () => (rawRules || JSON.parse(readFileSync(config.rulesFile, 'utf8'))).rules || [],
-  postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
+  postEvent,
   readRuns: async () => (await readHubState())?.runs || [],
   readCards: async () => (await readHubState())?.cards || [],
   listSessions: () => consoleFetch(base, '/api/scheduling-sessions', { timeoutMs: 5000 }).catch(() => null),
   findRun: findHubRun,
-  wake: (id, text) => consoleFetch(base, `/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: { text } }),
+  wake: wakeSession,
+  ensureWakeMarker,
   // 僵死审阅自愈（#790）与终态真实 holder 占位即时释放（#938）：取消卡住的 run、读取并精确释放已终态 run 的占位。
   cancelRun: id => hubRequest(config, `/v1/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: {} }),
   inspectClaim: ({ repo, pr }) => reviewClaims.inspect({ repo, pr }),
@@ -129,7 +177,16 @@ const sweeper = createPrReviewSweeper({
   log: line => console.error(line),
 });
 
-const result = await sweeper.sweep();
+const lockDir = path.join(config.root, '.pr-review-sweep');
+let result;
+try {
+  mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  result = await withStateLockAsync({ root: lockDir }, sweeper.sweep, { timeoutMs: 100, staleMs: 30 * 60_000 });
+}
+catch (error) {
+  console.error(`[pr-review-chain] 巡检无法取得状态锁：${error.message}`);
+  process.exit(0);
+}
 const output = {
   ...result,
   versionCheck,
