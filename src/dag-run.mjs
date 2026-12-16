@@ -27,7 +27,7 @@ export const GRANT_SCHEMA = 2;
 export const ROOT_NODE = '__root__';
 export const MAX_SLOTS = 5;
 export const MAX_ATTEMPTS = 3;
-export const MAX_GENERATION = 10;
+export const MAX_GENERATION = 12; // 2026-12-16 主人授权（卡片 439 选 A）：10 代在「每次机械变基都要重审」的链上不够用，主流程仍走独立审阅
 export const QUARANTINE_AFTER_MS = 15 * 60 * 1000;
 export const SLOT_RELEASE_MIN_OFFLINE_MS = 24 * 3600 * 1000;
 
