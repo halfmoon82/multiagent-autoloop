@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import net from 'node:net';
 import path from 'node:path';
 import { createRestartManager, createSystemAdapter, isRestartActive, judgeHub, judgeSessions, readRecord, restartDir, runRestart } from '../src/service-restart.mjs';
+import { close, fakeHub, json } from './helpers.mjs';
 
 mkdirSync(path.resolve('test-results'), { recursive: true });
 const tempRoot = t => {
@@ -254,17 +255,17 @@ test('restart uses kickstart -k / systemctl restart and never boots out the targ
 test('handoff bootstraps a one-shot job and waits for the executor to claim it', async t => {
   const holder = {};
   const { root, home, tmpdir, adapter, calls } = darwinAdapter(t, { handlers: { launchctl: args => {
-    if (args[0] === 'bootstrap') holder.done = sleep(50).then(() => runRestart({ root: holder.root, operationId: holder.id, deps: deps() }));
+    if (args[0] === 'bootstrap') {
+      holder.id = JSON.parse(readFileSync(path.join(restartDir(holder.root), 'active', 'owner.json'), 'utf8')).operationId;
+      holder.done = sleep(50).then(() => runRestart({ root: holder.root, operationId: holder.id, deps: deps() }));
+    }
     return '';
   } } });
   const manager = createRestartManager({ root, preflight: idle, handoff: adapter.handoff });
   holder.root = root;
   holder.home = home;
   holder.tmpdir = tmpdir;
-  const started = manager.start({ target: 'console', requestId: 'request-1' });
-  await sleep(20);
-  holder.id = JSON.parse(readFileSync(path.join(restartDir(root), 'active', 'owner.json'), 'utf8')).operationId;
-  const record = await started;
+  const record = await manager.start({ target: 'console', requestId: 'request-1' });
   assert.notEqual(record.phase, 'handoff');
   const bootstrap = calls.find(call => call[1] === 'bootstrap');
   assert.equal(bootstrap[2], 'gui/501');
@@ -421,7 +422,7 @@ test('the detached executor completes the restart after the host and its group a
   assert.notEqual(done.newPid, oldPid);
   assert.throws(() => process.kill(oldPid, 0));
   assert.equal(await fetch(`http://127.0.0.1:${port}/`).then(r => r.ok), true);
-  assert.equal(existsSync(path.join(restartDir(root), 'active')), false);
+  assert.equal(await waitFor(() => !existsSync(path.join(restartDir(root), 'active'))), true, '执行者终结后应释放维护锁目录');
 });
 
 // —— 强制重启（2026-12-07 主人授权）：force 跳过空闲门禁，中断清单写入记录 ——
@@ -476,4 +477,184 @@ test('judge* 给出具体忙碌项：run 编号与会话标题进入 items', () 
   const sessions = judgeSessions([{ status: 'running', prompt: '修复登录页样式', id: 's1' }, { status: 'idle' }]);
   assert.equal(sessions.idle, false);
   assert.ok(sessions.items[0].includes('修复登录页样式'));
+});
+
+// —— 包装脚本单链、强制多进程审计合并与 verify 差异诊断（#874）——
+test('包装脚本单链（jobPid -> listenerPid）在 force=false 空闲模式下允许重启 Hub 且 verify 成功', async t => {
+  const hub = await fakeHub((req, res) => json(res, { runs: [] }));
+  t.after(() => close(hub.server));
+  const hubPort = new URL(hub.url).port;
+  let phase = 'before';
+  const { adapter } = darwinAdapter(t, {
+    extra: { config: { hubUrl: hub.url, ownerKey: 'k' }, readSessions: () => [], verifyTimeoutMs: 4000, fetchImpl: async () => ({ ok: true }) },
+    handlers: {
+      lsof: args => {
+        if (args.includes(`-iTCP:${hubPort}`)) return phase === 'before' ? '300\n' : '500\n';
+        if (args.includes('cwd')) return 'p1\nn/app\n';
+        return '';
+      },
+      ps: () => phase === 'before'
+        ? '  1 0\n 290 1\n 300 290\n'
+        : '  1 0\n 490 1\n 500 490\n',
+      launchctl: args => args[0] === 'print' && args[1].endsWith('svc.hub')
+        ? `\tpid = ${phase === 'before' ? 290 : 490}\n\tenvironment = {\n\t\tSECRET_TOKEN => super-secret-value\n\t}\n`
+        : '',
+    },
+  });
+  const found = await adapter.identify('hub');
+  assert.equal(found.ok, true, found.reason);
+  assert.deepEqual(found.identity, { target: 'hub', kind: 'launchd', pid: 300, unit: 'svc.hub', cwd: '/app' });
+  const pre = await adapter.preflight('hub', { force: false });
+  assert.equal(pre.ok, true, pre.reason);
+  assert.equal(pre.interrupted, undefined);
+  phase = 'after';
+  const verified = await adapter.verify('hub', found.identity);
+  assert.equal(verified.ok, true, verified.reason);
+  assert.equal(verified.pid, 500);
+});
+
+test('Hub 单元含链外第 3 个子进程时 force=false 阻止、force=true 放行并把预检与复查链外进程均记入 interrupted', async t => {
+  const hub = await fakeHub((req, res) => json(res, { runs: [] }));
+  t.after(() => close(hub.server));
+  const hubPort = new URL(hub.url).port;
+  let psOut = '  1 0\n 290 1\n 300 290\n 301 300\n';
+  const { root, adapter } = darwinAdapter(t, {
+    extra: { config: { hubUrl: hub.url, ownerKey: 'k' }, readSessions: () => [] },
+    handlers: {
+      lsof: args => args.includes(`-iTCP:${hubPort}`) ? '300\n' : args.includes('cwd') ? 'p1\nn/app\n' : '',
+      ps: () => psOut,
+      launchctl: args => args[0] === 'print' && args[1].endsWith('svc.hub')
+        ? '\tpid = 290\n\tenvironment = {\n\t\tSECRET_TOKEN => must-not-leak\n\t}\n'
+        : '',
+    },
+  });
+  // 非强制阻止（含链外分支进程 301）
+  const blockedId = await adapter.identify('hub', { force: false });
+  assert.equal(blockedId.ok, false);
+  assert.match(blockedId.reason, /worker|其他进程/);
+  assert.doesNotMatch(JSON.stringify(blockedId), /must-not-leak/);
+  const blockedPre = await adapter.preflight('hub', { force: false });
+  assert.equal(blockedPre.ok, false);
+
+  // 两源空闲但存在链外进程：force=true 放行且 interrupted 记入 301
+  const forcedId = await adapter.identify('hub', { force: true });
+  assert.equal(forcedId.ok, true, forcedId.reason);
+  assert.deepEqual(forcedId.extraPids, [301]);
+  const forcedPre = await adapter.preflight('hub', { force: true });
+  assert.equal(forcedPre.ok, true, forcedPre.reason);
+  assert.ok(Array.isArray(forcedPre.interrupted) && forcedPre.interrupted.some(item => item.includes('301')), JSON.stringify(forcedPre));
+
+  // 两源忙碌且同时存在链外进程：force=true 将在途 run、会话与链外子进程一并合入 interrupted
+  const busyHub = await fakeHub((req, res) => json(res, { runs: [{ id: 77, state: 'claimed' }] }));
+  t.after(() => close(busyHub.server));
+  const busyPort = new URL(busyHub.url).port;
+  const { adapter: busyAdapter } = darwinAdapter(t, {
+    extra: { config: { hubUrl: busyHub.url, ownerKey: 'k' }, readSessions: () => [{ status: 'running', prompt: '处理中会话', id: 's-busy' }] },
+    handlers: {
+      lsof: args => args.includes(`-iTCP:${busyPort}`) ? '300\n' : args.includes('cwd') ? 'p1\nn/app\n' : '',
+      ps: () => '  1 0\n 290 1\n 300 290\n 301 300\n',
+      launchctl: args => args[0] === 'print' && args[1].endsWith('svc.hub') ? '\tpid = 290\n' : '',
+    },
+  });
+  const busyForce = await busyAdapter.preflight('hub', { force: true });
+  assert.equal(busyForce.ok, true, busyForce.reason);
+  assert.ok(busyForce.interrupted.some(item => item.includes('#77')), JSON.stringify(busyForce.interrupted));
+  assert.ok(busyForce.interrupted.some(item => item.includes('处理中会话')), JSON.stringify(busyForce.interrupted));
+  assert.ok(busyForce.interrupted.some(item => item.includes('301')), JSON.stringify(busyForce.interrupted));
+
+  // 全流程：start 写入 301，停服前复查新发现 302，两者去重合并写入操作记录
+  const manager = createRestartManager({ root, preflight: adapter.preflight, handoff: async () => {} });
+  const started = await manager.start({ target: 'hub', requestId: 'hub-force-1', force: true });
+  assert.equal(started.phase, 'handoff');
+  assert.ok(started.interrupted.some(item => item.includes('301')), JSON.stringify(started.interrupted));
+
+  psOut = '  1 0\n 290 1\n 300 290\n 301 300\n 302 290\n';
+  const done = await runRestart({
+    root,
+    operationId: started.operationId,
+    deps: {
+      graceMs: 0,
+      escapeEvidence: async () => ({ ok: true, detail: 'isolated' }),
+      preflight: adapter.preflight,
+      restart: async () => {},
+      verify: async () => ({ ok: true, pid: 500, detail: '控制台重连正常' }),
+    },
+  });
+  assert.equal(done.phase, 'succeeded', JSON.stringify(done));
+  const saved = await readRecord(root, started.operationId);
+  assert.equal(saved.interrupted.filter(item => item.includes('301')).length, 1, '301 应去重只记一次');
+  assert.equal(saved.interrupted.filter(item => item.includes('302')).length, 1, '停服前复查新发现的 302 应合并写入');
+  assert.doesNotMatch(JSON.stringify(saved), /must-not-leak/, 'launchctl 环境变量不得写入操作记录');
+});
+
+test('force 合并 interrupted 去重上限 20 条且超出附等共 N 项计数', async t => {
+  const root = tempRoot(t);
+  const initial = Array.from({ length: 15 }, (_, i) => `Hub 监管单元链外子进程（PID ${400 + i}）`);
+  const recheck = [
+    ...initial.slice(10),
+    ...Array.from({ length: 10 }, (_, i) => `Hub 监管单元链外子进程（PID ${500 + i}）`),
+  ];
+  let call = 0;
+  const preflight = async (target, { force } = {}) => {
+    assert.equal(force, true);
+    call++;
+    return { ok: true, identity: { target: 'hub', kind: 'launchd', pid: 300, unit: 'svc.hub', cwd: '/app' }, interrupted: call === 1 ? initial : recheck };
+  };
+  const manager = createRestartManager({ root, preflight, handoff: async () => {} });
+  const started = await manager.start({ target: 'hub', requestId: 'hub-cap-1', force: true });
+  assert.equal(started.interrupted.length, 15);
+  const done = await runRestart({
+    root,
+    operationId: started.operationId,
+    deps: {
+      graceMs: 0,
+      escapeEvidence: async () => ({ ok: true, detail: 'isolated' }),
+      preflight,
+      restart: async () => {},
+      verify: async () => ({ ok: true, pid: 600, detail: 'ok' }),
+    },
+  });
+  assert.equal(done.phase, 'succeeded');
+  const saved = await readRecord(root, started.operationId);
+  const realItems = saved.interrupted.filter(item => !/等共\s*\d+\s*项/.test(item));
+  const summary = saved.interrupted.find(item => /等共\s*25\s*项/.test(item));
+  assert.equal(realItems.length, 20, `应最多保留 20 条真实项，实际 ${realItems.length}`);
+  assert.ok(summary, `超出 20 条应附等共 25 项说明：${JSON.stringify(saved.interrupted)}`);
+});
+
+test('force=true 绝不放宽多监听进程、未知监管单元或非本机 Hub 校验', async t => {
+  const multi = darwinAdapter(t, { handlers: { lsof: args => args.includes('-iTCP:3350') ? '300\n301\n' : '' } });
+  const multiRes = await multi.adapter.identify('hub', { force: true });
+  assert.equal(multiRes.ok, false);
+  assert.match(multiRes.reason, /多个监听进程/);
+
+  const unknown = darwinAdapter(t, { handlers: { launchctl: () => '' } });
+  const unknownRes = await unknown.adapter.identify('hub', { force: true });
+  assert.equal(unknownRes.ok, false);
+  assert.match(unknownRes.reason, /未找到唯一/);
+
+  const remote = createSystemAdapter({ root: tempRoot(t), config: { hubUrl: 'https://hub.example.com' }, consolePort: 50761, platform: 'darwin', exec: fakeExec({}, []) });
+  const remoteRes = await remote.identify('hub', { force: true });
+  assert.equal(remoteRes.ok, false);
+  assert.match(remoteRes.reason, /不是本机/);
+});
+
+test('verify 单元或目录不符时错误原因明确包含期望与实际的 unit/cwd/pid', async t => {
+  const cwdMismatch = darwinAdapter(t, {
+    extra: { verifyTimeoutMs: 300, fetchImpl: async () => ({ ok: true }) },
+    handlers: { lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('cwd') ? 'n/elsewhere\n' : '' },
+  });
+  const r1 = await cwdMismatch.adapter.verify('console', { ...identity, pid: 99 });
+  assert.equal(r1.ok, false);
+  assert.match(r1.reason, /期望\s*\(unit=svc\.console,\s*cwd=\/app,\s*旧pid=99\)\s*vs\s*实际\s*\(unit=svc\.console,\s*cwd=\/elsewhere,\s*新pid=100\)/);
+
+  const unitMismatch = darwinAdapter(t, {
+    extra: { verifyTimeoutMs: 300, fetchImpl: async () => ({ ok: true }) },
+    handlers: {
+      launchctl: args => args[0] === 'print' && args[1].endsWith('other') ? '\tpid = 100\n' : '',
+    },
+  });
+  const r2 = await unitMismatch.adapter.verify('console', { ...identity, pid: 99 });
+  assert.equal(r2.ok, false);
+  assert.match(r2.reason, /期望\s*\(unit=svc\.console,\s*cwd=\/app,\s*旧pid=99\)\s*vs\s*实际\s*\(unit=other,\s*cwd=\/app,\s*新pid=100\)/);
 });

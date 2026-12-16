@@ -17,6 +17,7 @@ const REQUEST_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HANDOFF_TIMEOUT_MS = 30000;
 const MAX_ATTEMPTS = 3;
+const MAX_INTERRUPTED = 20;
 const EXECUTOR_SCRIPT = fileURLToPath(new URL('../scripts/service-restart.mjs', import.meta.url));
 
 export class RestartError extends Error {
@@ -30,6 +31,24 @@ const lockDir = root => path.join(restartDir(root), 'active');
 const recordFile = (root, id) => path.join(restartDir(root), `${id}.json`);
 const pointerFile = (root, requestId) => path.join(restartDir(root), `request-${createHash('sha256').update(requestId).digest('hex')}.json`);
 const clip = value => String(value ?? '').replace(/\s+/g, ' ').slice(0, 240);
+const formatExtraPid = pid => `Hub 监管单元链外子进程（PID ${pid}）`;
+function mergeInterrupted(...lists) {
+  const seen = new Set();
+  let prevTotal = 0;
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const text = clip(raw).trim();
+      if (!text) continue;
+      const overflow = text.match(/^…*等共\s*(\d+)\s*项$/);
+      if (overflow) { prevTotal = Math.max(prevTotal, Number(overflow[1])); continue; }
+      seen.add(text);
+    }
+  }
+  const items = [...seen];
+  const total = Math.max(items.length, prevTotal);
+  return total <= MAX_INTERRUPTED ? items : [...items.slice(0, MAX_INTERRUPTED), `等共 ${total} 项`];
+}
 
 // 维护门：重启锁存在期间，控制台侧新派发（会话轮次、DAG、console-acp worker）一律拒绝。
 export function isRestartActive(root) { return Boolean(root) && existsSync(lockDir(root)); }
@@ -110,7 +129,7 @@ export function createRestartManager({ root, preflight, handoff }) {
       const check = await preflight(target, { force });
       if (!check?.ok) return { operationId: null, target, phase: 'blocked', reason: clip(check?.reason || '无法确认安全状态'), blockers: (check?.items || []).slice(0, 5) };
       const record = { operationId, requestId, target, phase: 'handoff', createdAt: new Date().toISOString(), identity: check.identity,
-        ...(force ? { force: true, interrupted: (check?.interrupted || []).slice(0, 10) } : {}) };
+        ...(force ? { force: true, interrupted: mergeInterrupted(check?.interrupted) } : {}) };
       await writeJson(recordFile(root, operationId), record);
       await writeJson(pointerFile(root, requestId), { operationId, target });
       handoffStarted = true;
@@ -173,6 +192,9 @@ export async function runRestart({ root, operationId, deps }) {
     if (!check?.ok) return finish('failed', { stage: 'checking', blocked: true, reason: clip(`停止前复查未通过，服务未停止：${check?.reason}`) });
     const { pid, unit } = check.identity || {};
     if (pid !== record.identity?.pid || unit !== record.identity?.unit) return finish('failed', { stage: 'checking', reason: '目标进程或监管单元在交接期间发生变化，服务未停止' });
+    if (record.force === true && Array.isArray(check.interrupted) && check.interrupted.length) {
+      await updateRecord(root, operationId, { interrupted: mergeInterrupted(record.interrupted, check.interrupted) });
+    }
     let reason = '';
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       await updateRecord(root, operationId, { phase: 'restarting', attempt });
@@ -278,15 +300,30 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     }
     return matches.length === 1 ? matches[0] : null;
   }
-  async function unitPids(found) {
+  async function unitPids(found, table) {
     if (platform === 'linux') return (readFileSafe(path.join('/sys/fs/cgroup', found.cgroup, 'cgroup.procs')) || '').split(/\s+/).filter(Boolean).map(Number);
-    const table = await processTable();
+    const rows = table || await processTable();
     const tree = new Set([found.jobPid]);
-    for (let grew = true; grew;) { grew = false; for (const [pid, ppid] of table) if (tree.has(ppid) && !tree.has(pid)) { tree.add(pid); grew = true; } }
+    for (let grew = true; grew;) { grew = false; for (const [pid, ppid] of rows) if (tree.has(ppid) && !tree.has(pid)) { tree.add(pid); grew = true; } }
     return [...tree];
   }
+  function wrapperChain(pid, found, table, pids) {
+    const parent = new Map(table);
+    const chain = new Set();
+    const unitSet = new Set(pids);
+    for (let current = pid; current > 1 && !chain.has(current); current = parent.get(current)) {
+      if (found.jobPid) {
+        chain.add(current);
+        if (current === found.jobPid) break;
+      } else {
+        if (!unitSet.has(current)) break;
+        chain.add(current);
+      }
+    }
+    return chain;
+  }
 
-  async function identify(target) {
+  async function identify(target, { force = false } = {}) {
     const port = ports[target];
     if (!port) return { ok: false, reason: target === 'hub' ? 'Hub 不是本机地址，不能从这里重启' : '未配置控制台端口' };
     const pid = await listenerPid(port);
@@ -294,10 +331,20 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     if (!pid) return { ok: false, reason: '目标没有在监听；若是监管任务被卸载，请按运行时 runbook 重新登记，不在这里猜测' };
     const found = await unitOf(pid);
     if (!found) return { ok: false, reason: `未找到唯一的${kind === 'launchd' ? '用户 LaunchAgent' : '用户 systemd 服务'}监管该进程（自定义或未支持的监管）` };
-    // Hub 与 worker 同进程（标准 `agent-autoloop up`）时随 Hub 一起重启，由两源空闲门禁保证 worker 手上无活（2026-12-07 主人定）；
-    // 单元内另有子进程时无法确认它们不是在途工作，仍阻止。
-    if (target === 'hub' && (await unitPids(found)).length !== 1) return { ok: false, reason: 'Hub 监管单元内还有其他进程（可能是在途 worker），无法确认不受影响，已阻止' };
-    return { ok: true, identity: { target, kind, pid, unit: found.unit, cwd: await processCwd(pid) } };
+    // Hub 与 worker 同进程（标准 `agent-autoloop up`）或经包装脚本单链（jobPid -> ... -> listenerPid）启动时，
+    // 单元内无链外分支进程即由两源空闲门禁放行（2026-12-07 主人定 + #874）；存在链外进程时非强制阻止，force=true 放行并记入中断审计。
+    let extraPids = [];
+    if (target === 'hub') {
+      const table = platform === 'linux' ? await processTable().catch(() => []) : await processTable();
+      const pids = await unitPids(found, table);
+      const chain = wrapperChain(pid, found, table, pids);
+      const chainValid = pids.length > 0 && chain.has(pid) && (!found.jobPid || chain.has(found.jobPid));
+      extraPids = (chainValid ? pids.filter(item => !chain.has(item)) : pids.filter(item => item !== pid)).sort((a, b) => a - b);
+      if ((!chainValid || extraPids.length) && !force) {
+        return { ok: false, reason: 'Hub 监管单元内还有其他进程（可能是在途 worker），无法确认不受影响，已阻止', items: extraPids.map(formatExtraPid), extraPids };
+      }
+    }
+    return { ok: true, identity: { target, kind, pid, unit: found.unit, cwd: await processCwd(pid) }, ...(extraPids.length ? { extraPids } : {}) };
   }
   async function sessionsIdle() {
     if (readSessions) {
@@ -311,14 +358,15 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     return judgeSessions(response?.ok ? await response.json().catch(() => null) : null);
   }
   async function preflight(target, { force = false } = {}) {
-    const found = await identify(target);
+    const found = await identify(target, { force });
     if (!found.ok) return found;
+    const extraInterrupted = (found.extraPids || []).map(formatExtraPid);
     const hub = judgeHub(await hubRequest(config, '/v1/state', { cacheMs: 0 }).catch(() => null));
     const sessions = await sessionsIdle();
     const blockers = [hub, sessions].filter(item => !item.idle);
-    if (!blockers.length) return found;
+    if (!blockers.length) return extraInterrupted.length ? { ...found, interrupted: mergeInterrupted(extraInterrupted) } : found;
     // force：空闲门禁整体跳过（含 Hub 挂死读不到状态），把将被中断的清单交回记录与界面。
-    if (force) return { ...found, interrupted: blockers.flatMap(item => item.items || [item.reason]) };
+    if (force) return { ...found, interrupted: mergeInterrupted(blockers.flatMap(item => item.items || [item.reason]), extraInterrupted) };
     const blocker = blockers[0];
     return { ok: false, reason: blocker.reason, items: blocker.items || [] };
   }
@@ -391,7 +439,7 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
       const found = await unitOf(pid);
       const cwd = await processCwd(pid);
       if (found?.unit !== old.unit || cwd !== old.cwd) {
-        mismatch = `新监听进程的监管单元或目录与原服务不符（单元 ${found?.unit ?? '未登记'}，目录 ${cwd ?? '未取到'}）`;
+        mismatch = `新监听进程的监管单元或目录与原服务不符：期望 (unit=${old.unit ?? '未知'}, cwd=${old.cwd ?? '未知'}, 旧pid=${old.pid ?? '未知'}) vs 实际 (unit=${found?.unit ?? '未登记'}, cwd=${cwd ?? '未取到'}, 新pid=${pid})`;
         continue;
       }
       mismatch = null;

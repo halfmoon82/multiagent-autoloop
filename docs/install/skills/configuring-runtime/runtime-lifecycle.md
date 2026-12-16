@@ -59,7 +59,7 @@ git -C "$KERNEL_APP" checkout <最新tag>
 
 - **回滚**：`git -C "$KERNEL_APP" checkout "$OLD"` → 重跑 `npm run test:quick` → 恢复服务并如实汇报；数据库回滚须先停 Hub（过 §0 门禁），再用 `$BK` 里的备份文件覆盖，不用静默降级冒充成功。
 - 若上游提供官方 updater 命令，同样先过 §0.2 再执行（它可能立即重启服务）；否则按上面手工 checkout。
-- 重启中台服务：一律走 §4 的共用安全重启入口（`service-restart.mjs restart --target hub` 或管理后台「重启 Hub 中台」），它自带空闲门禁、身份核验和健康验证；不要在会话里手敲 kickstart。
+- 重启中台服务：一律走 §4 的共用安全重启入口（`service-restart.mjs restart --target hub` 或管理后台「重启 Hub 中台」），它自带空闲门禁、包装脚本单链身份核验和健康验证；不要在会话里手敲 kickstart。若因服务卡死或在途子进程被默认门禁阻止，须先获主人明确授权中断，再按 §4 强制重启口径执行并核查中断记录。
 6. **升级后验证**：`agent-autoloop status` 在线；`node scripts/doctor.mjs --phase local` 退出码 0；`config.json`、`platform-models.json`、`detour-policy.json` 与备份逐字节一致（预期不变）；`approved-projects.json` 首次升级时由控制台生成，之后与备份保留的登记一致、不重置 `removed`；用户角色、三档、规则与项目根保持。CLI 升级使旧 `recent-success` 证明失效——按 SKILL.md 证据阶梯第 5 层对精确模型重做最小实跑（须有推理授权），过期状态只写「待重新验证」，不沿用旧绿灯。
 
 ## 3. 控制台登录自启（launchd / systemd）
@@ -110,9 +110,10 @@ node "$CONSOLE_APP/scripts/service-restart.mjs" restart --target hub --console-p
 node "$CONSOLE_APP/scripts/service-restart.mjs" status --operation <操作编号>
 ```
 
-- **它做什么**：上维护锁（期间控制台拒绝新会话轮次、DAG 与 console-acp 派发）→ 读 Hub run 与本机会话两源空闲（读不到即阻塞）→ 把监听进程绑定到唯一的用户 LaunchAgent / 用户 systemd 单元 → 交给一次性独立任务（macOS `launchctl bootstrap` 临时 job，Linux `systemd-run --user` 临时单元）→ 执行者证明已脱离目标监管后再复查空闲 → `launchctl kickstart -k` / `systemctl --user restart` → 以「新 PID + 同一监管单元与目录 + 健康响应」判定成功，失败有界重试 3 次。
-- **退出码**：0 成功；1 失败；2 参数错误；3 被阻塞或已有重启在进行。没有跳过空闲检查的强制选项。
-- **Hub 与 worker 同进程**（标准 `agent-autoloop up`，`up.pid` 即 Hub 监听进程）时，两源空闲通过即连同 worker 一起重启（2026-12-07 主人定）；Hub 的监管单元内另有子进程时仍阻止，因为无法确认它们不是在途工作。
+- **它做什么**：上维护锁（期间控制台拒绝新会话轮次、DAG 与 console-acp 派发）→ 读 Hub run 与本机会话两源空闲（读不到即阻塞）→ 把监听进程绑定到唯一的用户 LaunchAgent / 用户 systemd 单元 → 交给一次性独立任务（macOS `launchctl bootstrap` 临时 job，Linux `systemd-run --user` 临时单元）→ 执行者证明已脱离目标监管后再复查空闲 → `launchctl kickstart -k` / `systemctl --user restart` → 以「新 PID + 同一监管单元与目录 + 健康响应」判定成功，失败有界重试 3 次；监管单元或目录不符时，失败原因会明确列出期望（`unit`、`cwd`、`旧pid`）与实际（`unit`、`cwd`、`新pid`）对比。
+- **退出码**：0 成功；1 失败；2 参数错误；3 被阻塞或已有重启在进行。终端救援 CLI（`scripts/service-restart.mjs`）维持**不提供 `--force`**（2026-12-07 主人定：避免终端绕过空闲门禁）。
+- **Hub 与 worker 同进程及包装脚本单链监管**：标准 `agent-autoloop up`（`up.pid` 即 Hub 监听进程）以及 LaunchAgent / systemd 通过包装脚本单链拉起监听进程（`jobPid -> ... -> listenerPid`，例如 `autoloop-with-secrets.sh -> node`）且单元内无链外分支进程时，两源空闲通过即放行重启（2026-12-07 主人定）；单元内存在单链之外的分支子进程时，非强制模式仍阻止，因为无法确认它们不是在途工作。
+- **主人明确授权中断时的强制重启（`force=true`）与中断记录核查**：仅在主人明确授权中断（例如服务卡死形成空闲门禁死循环，或确认允许中断 Hub 单元内的链外子进程）时，经管理后台网页 / App 被阻止后的「强制重启？」二次确认触发内核 `force: true`（救援 CLI 不支持 `--force`）。强制模式跳过两源空闲门禁并放行 Hub 链外子进程，但**绝不放宽**端口唯一监听进程、唯一用户监管单元与本机地址校验；预检及独立执行者停服前复查发现的在途 run、会话与链外子进程会去重合并写入 `$AGENT_AUTOLOOP_HOME/service-restart/<操作编号>.json` 的 `interrupted` 清单（最多保留 20 条，超出附 `等共 N 项` 计数）。执行后用 `node "$CONSOLE_APP/scripts/service-restart.mjs" status --operation <操作编号>` 核查 `phase` 与 `interrupted` 审计记录。
 - **状态与日志**：`$AGENT_AUTOLOOP_HOME/service-restart/<操作编号>.json`（0600）；执行者日志在系统临时目录 `autoloop-restart-<操作编号>.log`（执行者 plist 暂存 `~/Library/LaunchAgents`，两处都必须避开可能为 noowners 外置卷的运行目录，否则 launchd 拒绝 bootstrap 或执行者秒退）；不含环境值或 launchctl 全量输出。
 - **禁止**：在控制台承载的会话里裸执行 `launchctl bootout` 卸载控制台再等下一条命令拉起——宿主一卸载，后续命令就永远不会执行，KeepAlive 也不会复活被 bootout 的 job（2026-12-06 事故）。需要改 plist / 单元（换版本、换路径）时按 §3 在维护窗口由独立终端整体执行，不在控制台会话里分两轮做。
 - **不支持的情形**：目标未在监听（例如 job 已被卸载）、自定义监管、非本机 Hub —— 入口如实拒绝，按 §3 用独立终端恢复。
