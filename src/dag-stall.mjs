@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { hubRequest } from './hub.mjs';
 import { createRunStore, isTerminal, ROOT_NODE, MAX_ATTEMPTS, belongsToRoot, effectiveAttempt, rootIdentity } from './dag-run.mjs';
 import { reviveNode } from './dag-controller.mjs';
@@ -25,11 +26,11 @@ export function createWorkerActivityProbe({ home, now = Date.now, windowMs = WOR
   if (!home) return () => null;
   const base = path.join(home, 'worker', 'runs');
   let listing = null;      // { at, byRun: Map<number, string[]> }
-  const dirsFor = id => {
+  const dirsFor = async id => {
     if (!listing || now() - listing.at > listingTtlMs) {
       const byRun = new Map();
       let names = [];
-      try { names = readdirSync(base); } catch { return null; }
+      try { names = await readdir(base); } catch { return null; }
       for (const name of names) {
         const hit = /^(\d+)-(\d+)$/.exec(name);
         if (!hit) continue;
@@ -42,20 +43,20 @@ export function createWorkerActivityProbe({ home, now = Date.now, windowMs = WOR
     return listing.byRun.get(id) || [];
   };
   // 返回 { active, at } —— at 是该轮次 worker 目录里最新文件时间；找不到任何记录返回 null（未知）。
-  return run => {
+  return async run => {
     const id = run?.hub?.hubRun;
     if (!Number.isInteger(id)) return null;
-    const dirs = dirsFor(id);
+    const dirs = await dirsFor(id);
     if (!dirs) return null;
     if (!dirs.length) return { active: false, at: null };
     let newest = 0;
     for (const name of dirs) {
       const dir = path.join(base, name);
-      try { const st = statSync(dir); if (st.mtimeMs > newest) newest = st.mtimeMs; } catch { /* 目录刚好被回收 */ }
+      try { const st = await stat(dir); if (st.mtimeMs > newest) newest = st.mtimeMs; } catch { /* 目录刚好被回收 */ }
       let files = [];
-      try { files = readdirSync(dir); } catch { files = []; }
+      try { files = await readdir(dir); } catch { files = []; }
       for (const file of files) {
-        try { const st = statSync(path.join(dir, file)); if (st.mtimeMs > newest) newest = st.mtimeMs; } catch { /* 忽略 */ }
+        try { const st = await stat(path.join(dir, file)); if (st.mtimeMs > newest) newest = st.mtimeMs; } catch { /* 忽略 */ }
       }
     }
     if (!newest) return { active: false, at: null };
@@ -515,7 +516,7 @@ export function findDagGated(runs, { now = Date.now(), thresholdMs = STALL_THRES
 // 不是失败（不 gate），但长期没人接手值得调度方知道。
 // since 用 updatedAt（claimed 迁移时间；中台排队期间控制器会刷新心跳，故也可能是最后心跳时间）；
 // 同一节点同一 since 只报一次（事件 id 含 since，中台按 id 去重）。
-export function findDagClaimedStalls(runs, { now = Date.now(), thresholdMs = CLAIMED_STALL_THRESHOLD_MS, workerActivity = null } = {}) {
+export async function findDagClaimedStalls(runs, { now = Date.now(), thresholdMs = CLAIMED_STALL_THRESHOLD_MS, workerActivity = null } = {}) {
   const stalled = [];
   for (const run of runs || []) {
     if (!run || run.nodeId !== ROOT_NODE || isTerminal(run.status) || run.publish?.cancelRequested) continue;
@@ -533,7 +534,7 @@ export function findDagClaimedStalls(runs, { now = Date.now(), thresholdMs = CLA
       const queuedStall = Number(latest.hub?.queuedSinceMs) > 0;
       // 存活证据优先于时间：worker 还在写输出就是正常长任务，不叫醒调度会话（见 WORKER_ACTIVITY_WINDOW_MS）。
       let activity = null;
-      if (typeof workerActivity === 'function') { try { activity = workerActivity(latest); } catch { activity = null; } }
+      if (typeof workerActivity === 'function') { try { activity = await workerActivity(latest); } catch { activity = null; } }
       if (activity?.active) continue;
       const idleMinutes = activity && Number.isFinite(activity.at) ? Math.max(0, Math.round((now - activity.at) / 60000)) : null;
       stalled.push({ runId: run.runId, planId: run.planId, project: run.project, nodeId, state: node.state,
@@ -931,7 +932,7 @@ export async function sweepDagStalls({
   for (const node of findDagControllerStalled(runs, { directory, now })) await deliver(node);
   for (const node of findDagWaitingNeedsReview(runs, { now })) await deliver(node);
   for (const stall of findDagStalls(runs, { now, thresholdMs })) await deliver(stall);
-  for (const node of findDagClaimedStalls(runs, { now, thresholdMs: CLAIMED_STALL_THRESHOLD_MS, workerActivity })) await deliver(node);
+  for (const node of await findDagClaimedStalls(runs, { now, thresholdMs: CLAIMED_STALL_THRESHOLD_MS, workerActivity })) await deliver(node);
   for (const node of findDagGated(runs, { now, thresholdMs })) await deliver(node);
   for (const node of findDagBlockedDormant(runs, { now })) await deliver(node);
   for (const node of findDagWaitingDormant(runs, { now })) await deliver(node);
@@ -978,7 +979,7 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
         } catch (error) { log(`[dag-self-heal] 后台自愈巡检异常：${error.message}`); }
       }
       const result = await sweepDagStalls({
-        runs: store.listRuns(), post, sent: sentStore, thresholdMs, directory, lastWoke,
+        runs: await store.readRuns(), post, sent: sentStore, thresholdMs, directory, lastWoke,
         workerActivity: workerProbe, runtimeRoot: config?.root || null,
         schedulingSessions, isSessionLive, wakeHistory: historyStore,
       });
@@ -1255,7 +1256,8 @@ export async function sweepDagSelfHeal({
   log = () => {},
 } = {}) {
   const effectiveStore = store || (directory ? createRunStore({ directory }) : null);
-  const allRuns = effectiveStore ? effectiveStore.listRuns() : (runs || []);
+  const readRuns = () => effectiveStore ? (effectiveStore.readRuns?.() ?? effectiveStore.listRuns()) : (runs || []);
+  const allRuns = await readRuns();
   const activeRoots = allRuns.filter(r => r && r.nodeId === ROOT_NODE && !isTerminal(r.status) && !r.publish?.cancelRequested);
   const summary = { receiptsSynthesized: [], freshRevives: [], shortTurns: [], actionEscalations: [], waitingParked: [], errors: [] };
   if (!activeRoots.length) return summary;
@@ -1323,7 +1325,7 @@ export async function sweepDagSelfHeal({
     if (!['blocked', 'gated', 'waiting'].includes(node.state)) continue;
     if (node.state === 'waiting' && node.waiting?.patchWait) continue;
 
-    const latestChild = (effectiveStore ? effectiveStore.listRuns() : allRuns)
+    const latestChild = (await readRuns())
       .filter(r => belongsToRoot(r, freshRoot, allRuns) && r.nodeId === nodeId)
       .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0] || null;
     const childKey = latestChild?.runId || 'no-child';
@@ -1379,7 +1381,7 @@ export async function sweepDagSelfHeal({
     if (effectiveStore) {
       // 是否延后到自愈巡检按等待角色的最新子轮判断：同代 dev/review 并存时 latestChild 可能是另一角色。
       const waitRole = node.gatedRole || node.blockedRole || node.waiting?.role || latestChild?.role || 'dev';
-      const roleChild = effectiveStore.listRuns()
+      const roleChild = (await readRuns())
         .filter(r => belongsToRoot(r, freshRoot, allRuns) && r.nodeId === nodeId && r.role === waitRole)
         .sort((a, b) => (b.generation - a.generation) || (b.attempt - a.attempt))[0] || null;
       const waiting = parkNodeWaiting(effectiveStore, freshRoot, nodeId, {
@@ -1404,7 +1406,7 @@ export async function sweepDagSelfHeal({
 
   // Pass 1b：blocked_unknown 转入的 selfHeal waiting 到期复活（使用状态机允许的 blocked-resolved / change-approach）
   {
-    const currentRuns = effectiveStore ? effectiveStore.listRuns() : allRuns;
+    const currentRuns = await readRuns();
     for (const rootRun of activeRoots) {
       const freshRoot = effectiveStore ? effectiveStore.getRun(rootRun.runId) : rootRun;
       if (!freshRoot || isTerminal(freshRoot.status) || freshRoot.publish?.cancelRequested) continue;
@@ -1477,7 +1479,7 @@ export async function sweepDagSelfHeal({
       : null;
 
   if (loadHubEvent || checkBlockedEvidence) {
-    const currentRuns = effectiveStore ? effectiveStore.listRuns() : allRuns;
+    const currentRuns = await readRuns();
     for (const rootRun of activeRoots) {
       const freshRoot = effectiveStore ? effectiveStore.getRun(rootRun.runId) : rootRun;
       if (!freshRoot || isTerminal(freshRoot.status) || freshRoot.publish?.cancelRequested) continue;

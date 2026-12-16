@@ -90,7 +90,7 @@ function createInflightGate({ staleMs = INFLIGHT_STALE_MS, now = () => Date.now(
   };
 }
 export async function api(path, options = {}) {
-  const { timeoutMs: customTimeout, ...fetchOptions } = options;
+  const { timeoutMs: customTimeout, onStale, ...fetchOptions } = options;
   const method = String(fetchOptions.method || 'GET').toUpperCase();
   const timeoutMs = Number.isFinite(customTimeout) && customTimeout > 0
     ? customTimeout
@@ -126,6 +126,7 @@ export async function api(path, options = {}) {
       if (data.kind) { error.kind = data.kind; error.code = data.code; error.retryable = data.retryable === true; error.project = data.project || null; } // 新建项目：本地/远端分类与重试入口
       throw error;
     }
+    if (onStale && response.headers?.get('x-nomoto-state-stale') === '1') onStale();
     return data;
   } finally {
     clearTimeout(timer);
@@ -275,15 +276,22 @@ function renderSessionsStandalone() {
   $('session-nav-count').hidden = !sessionCount;
   restoreFocus(focus);
 }
-export function refreshSessions({ force = false, throwOnError = false, timeoutMs = SESSION_POLL_TIMEOUT_MS } = {}) {
+export function refreshSessions({ force = false, throwOnError = false, timeoutMs = SESSION_POLL_TIMEOUT_MS, id = null } = {}) {
   const token = sessionPollGate.begin({ force });
   if (!token) return sessionRefreshPromise || Promise.resolve();
   const seq = ++sessionPollSeq;
   const task = (async () => {
     try {
-      const sessions = await api('/api/scheduling-sessions', { timeoutMs });
+      const sessions = await api(id ? `/api/scheduling-sessions?id=${encodeURIComponent(id)}` : '/api/scheduling-sessions', { timeoutMs });
       if (seq !== sessionPollSeq || manualReloadScheduled) return; // 已被更新一拍接管或正在整页重载：丢弃迟到结果，防止倒退覆盖
-      applyIncomingSessions(sessions);
+      if (id) {
+        const list = Array.isArray(sessions) ? sessions : sessions?.sessions;
+        if (!Array.isArray(list)) return false;
+        const updated = list.find(item => item.id === id);
+        applyIncomingSessions(state.sessions.flatMap(item => item.id === id ? (updated ? [updated] : []) : [item]));
+      } else {
+        applyIncomingSessions(sessions);
+      }
       if (state.snapshot) render();
       else renderSessionsStandalone();
       return true;
@@ -303,9 +311,12 @@ export function refreshSessions({ force = false, throwOnError = false, timeoutMs
 export function refresh(options = {}) {
   const opts = options && typeof options === 'object' && !('preventDefault' in options) ? options : { force: true, clearError: Boolean(options && 'preventDefault' in options) };
   const { background = false, force = !background, clearError = false, throwOnError = false, skipDag = false, timeoutMs } = opts;
+  const macAuto = isMacDevice && background;
+  const view = state.view;
+  const progress = view === 'overview' || view === 'dag' || view === 'authorize';
   const reqOpts = Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {};
   const sessionsThrow = Boolean(throwOnError && state.view === 'sessions');
-  const sessionsTask = refreshSessions({
+  const sessionsTask = macAuto && view === 'sessions' ? Promise.resolve() : refreshSessions({
     force,
     throwOnError: sessionsThrow,
     ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs: Math.min(SESSION_POLL_TIMEOUT_MS, timeoutMs) } : {}),
@@ -320,19 +331,32 @@ export function refresh(options = {}) {
   state.loading = true;
   const task = (async () => {
     try {
-      const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([api('/api/state', reqOpts), api('/api/rules', reqOpts), api('/api/projects', reqOpts), api('/api/serial-progress', reqOpts).catch(() => null), api('/api/session-archives?summary=1', reqOpts).catch(() => ({ sessions: [] })), api('/api/detours', reqOpts).catch(() => ({ detours: [] })), api('/api/project-usage', reqOpts).catch(() => null), isMacDevice ? Promise.resolve({ cards: [] }) : api('/api/delegated-cards', reqOpts).catch(() => ({ cards: [] })), api('/api/source-audits', reqOpts).catch(() => null)]);
+      let staleState = false;
+      const due = (enabled, route) => !macAuto || enabled ? api(route, reqOpts) : Promise.resolve(undefined);
+      const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([
+        (!macAuto || view !== 'sessions' || !state.snapshot)
+          ? api('/api/state', { ...reqOpts, onStale: () => { staleState = true; } }) : undefined,
+        api('/api/rules', reqOpts),
+        api('/api/projects', reqOpts),
+        due(progress, '/api/serial-progress').catch(() => null),
+        due(view === 'sessions' && state.archivedOpen, '/api/session-archives?summary=1').catch(() => null),
+        due(progress || view === 'admin', '/api/detours').catch(() => null),
+        due(progress && Boolean(state.projectFilter), '/api/project-usage').catch(() => null),
+        isMacDevice ? undefined : api('/api/delegated-cards', reqOpts).catch(() => ({ cards: [] })),
+        due(progress || view === 'cards', '/api/source-audits').catch(() => null),
+      ]);
       if (sessionsThrow) await sessionsTask;
-      else await sessionsTask.catch(() => {});
+      else if (!macAuto) await sessionsTask.catch(() => {});
       if (seq !== fullRefreshSeq || manualReloadScheduled) return;
       if (sourceAuditData) state.sourceAudits = { active: sourceAuditData.active || [], pendingCards: sourceAuditData.pendingCards || [], history: sourceAuditData.history || [] };
-      state.delegatedCards = [...(delegatedData?.cards || []), ...(delegatedData?.failed || [])];
+      if (delegatedData) state.delegatedCards = [...(delegatedData.cards || []), ...(delegatedData.failed || [])];
       // 加载失败保留最后成功数据，不把未知当完成（设计基线状态契约）
-      state.projectUsage = projectUsage?.projects || [];
-      state.projectUsageFailed = !projectUsage;
-      state.serialFailed = !serial;
+      if (projectUsage) state.projectUsage = projectUsage.projects || [];
+      if (projectUsage !== undefined) state.projectUsageFailed = !projectUsage;
+      if (serial !== undefined) state.serialFailed = !serial;
       if (serial) state.serial = serial;
       else if (!state.serial) state.serial = { chains: [] };
-      state.archived = archives?.sessions || [];
+      if (archives) state.archived = archives.sessions || [];
       if (Array.isArray(snapshot?.cards)) {
         snapshot.cards = snapshot.cards.map(card => {
           const fb = cardFeedback.get(String(card?.id));
@@ -348,7 +372,25 @@ export function refresh(options = {}) {
           if (fb.status === 'answered' && cardEpochAtStart >= fb.epoch && !activeIds.has(cid)) cardFeedback.delete(cid);
         }
       }
-      state.detours = detourData?.detours || []; state.models = ruleData.models || {}; snapshot.models = state.models; state.snapshot = snapshot; state.rules = ruleData.rules || []; state.projects = labelProjects(projectData.projects || []); state.excludedProjects = Array.isArray(projectData.excludedProjects) ? projectData.excludedProjects : []; state.projectsRoot = projectData.projectsRoot || state.projectsRoot; state.agents = ruleData.agents || []; state.sources = ruleData.sources || []; lastRefreshAt = Date.now(); setConnection(true, '已连接');
+      if (detourData) state.detours = detourData.detours || [];
+      if (ruleData) {
+        state.models = ruleData.models || {};
+        state.rules = ruleData.rules || [];
+        state.agents = ruleData.agents || [];
+        state.sources = ruleData.sources || [];
+      }
+      if (projectData) {
+        state.projects = labelProjects(projectData.projects || []);
+        state.excludedProjects = Array.isArray(projectData.excludedProjects) ? projectData.excludedProjects : [];
+        state.projectsRoot = projectData.projectsRoot || state.projectsRoot;
+      }
+      if (snapshot && (!staleState || !state.snapshot)) state.snapshot = snapshot;
+      if (state.snapshot) state.snapshot.models = state.models;
+      lastRefreshAt = Date.now();
+      if (snapshot || !macAuto) {
+        const delayed = staleState || (macAuto && [serial, archives, detourData, projectUsage, sourceAuditData].includes(null));
+        setConnection(true, delayed ? '数据更新延迟' : '已连接');
+      }
       if (noticeError || clearError || (actionErrorAt > 0 && (!background || refreshStartedAt >= actionErrorAt + 2500))) {
         clearNotifyFallbackNotice();
         showNotice('');
@@ -359,9 +401,9 @@ export function refresh(options = {}) {
       const dagVisibleView = state.view === 'overview' || state.view === 'dag';
       render(); if (!skipDag && (!background || dagVisibleView)) void refreshDagTracked();
     } catch (error) {
-      const sessionAvailable = isMacDevice && await sessionsTask.catch(() => false);
+      const connected = isMacDevice && (Boolean(state.snapshot) || await sessionsTask.catch(() => false));
       if (seq === fullRefreshSeq && !manualReloadScheduled) {
-        setConnection(Boolean(sessionAvailable), sessionAvailable ? '已连接 · 数据更新失败' : (isMacDevice ? '连接或数据更新失败' : '连接失败'));
+        setConnection(connected, isMacDevice ? '数据更新延迟' : '连接失败');
         showErrorNotice(`无法更新：${error.message}`);
       }
       if (throwOnError) throw error;
@@ -796,6 +838,10 @@ function showView(name) {
   document.querySelectorAll('.view').forEach(view => { view.hidden = view.id !== `view-${name}`; });
   if (name === 'devices' && devices) devices.onShow();
   if (name === 'dag') dag?.ensureSelectedDetail?.();
+  if (isMacDevice && name !== prevView) {
+    if (name === 'sessions') void refreshSessions();
+    else void refresh({ background: true });
+  }
   if ((name === 'overview' || name === 'dag') && prevView !== 'overview' && prevView !== 'dag' && prevView !== 'authorize' && state.snapshot) {
     void refreshDagTracked();
   }
@@ -1493,7 +1539,11 @@ document.addEventListener('change', async event => {
 });
 $('new-rule').addEventListener('click', () => openRuleForm({ agents: state.agents, sources: state.sources, projects: state.projects, api, onSaved: refresh }));
 $('authorize-back').addEventListener('click', () => showView('sessions'));
-$('archived-toggle').addEventListener('click', () => { state.archivedOpen = !state.archivedOpen; render(); });
+$('archived-toggle').addEventListener('click', () => {
+  state.archivedOpen = !state.archivedOpen;
+  render();
+  if (isMacDevice && state.archivedOpen) void refresh({ background: true });
+});
 document.querySelectorAll('.session-kind-tabs [data-kind]').forEach(tab => tab.addEventListener('click', () => { state.sessionTab = tab.dataset.kind; state.selectedSession = ''; state.sessionQuery = ''; $('session-search').value = ''; render(); }));
 $('session-search').addEventListener('input', event => { state.sessionQuery = event.target.value; render(); });
 
@@ -2295,6 +2345,15 @@ setInterval(() => {
   if (selected && (selected.turnStartedAt || selected.busy)) {
     syncComposerStatusLine(selected);
   }
+  if (isMacDevice) {
+    if (pollTick % 5 === 0) {
+      if (state.view === 'sessions') void refreshSessions();
+      void refresh({ background: true });
+    } else if (state.view === 'sessions' && selected && (selected.turnStartedAt || selected.busy)) {
+      void refreshSessions({ id: selected.id });
+    }
+    return;
+  }
   const inFlight = (state.sessions || []).some(session => session.turnStartedAt || session.busy);
   if (inFlight || state.view === 'sessions' || pollTick % 2 === 0) {
     void refreshSessions();
@@ -2304,4 +2363,4 @@ setInterval(() => {
   }
 }, 1000);
 sessionPlugins.load();
-refresh();
+refresh({ background: isMacDevice });

@@ -9,6 +9,7 @@ import { aggregateProjectUsage } from '../src/project-usage.mjs';
 import { resolveChainRules } from '../src/chain-usage.mjs';
 import { attachArchiveUsage, sumRunUsage } from '../src/archive-usage.mjs';
 import { settleTodayHubRuns } from '../src/usage-settlement.mjs';
+import { createUsageProjector } from '../src/usage-projection-worker.mjs';
 import { createDagService } from '../src/dag-service.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createPlanDigest } from '../src/vibe-plan.mjs';
@@ -254,6 +255,10 @@ test('共用 hubRunId 全局去重：多节点/重试引用同一 Hub 轮次在�
     { id: 42, rule: 'shared-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: nowIso, claimedAt: nowIso, finishedAt: nowIso, usage: { input: 1000, output: 200, cost: 0.20 } },
   ];
 
+  const archiveStarted = Promise.withResolvers();
+  const releaseArchive = Promise.withResolvers();
+  const archiveProjector = createUsageProjector(root);
+  let archiveProjections = 0;
   const dagStore = createRunStore({ directory: path.join(root, 'dag-runs') });
   const dagService = createDagService({ root, store: dagStore });
   const hub = await fakeHub(handler);
@@ -266,6 +271,15 @@ test('共用 hubRunId 全局去重：多节点/重试引用同一 Hub 轮次在�
     rulesFile,
     projectRoots: [root],
     dagService,
+    archiveUsageProjector: {
+      async project(input, options) {
+        archiveProjections++;
+        archiveStarted.resolve();
+        await releaseArchive.promise;
+        return archiveProjector.project(input, options);
+      },
+      dispose: () => archiveProjector.dispose(),
+    },
     usageNow: () => now,
     timeZone: 'Asia/Shanghai',
   }, sessions);
@@ -306,8 +320,22 @@ test('共用 hubRunId 全局去重：多节点/重试引用同一 Hub 轮次在�
   });
   dagStore.finishRoot(rootRun.runId, 'done');
 
-  const [archiveBody, projBody, stateBody] = await Promise.all([
-    fetch(`${url}/api/archive`).then(r => r.json()),
+  const readArchive = () => fetch(`${url}/api/archive`, { signal: AbortSignal.timeout(4000) }).then(r => r.json());
+  const archiveReads = Promise.all([readArchive(), readArchive()]);
+  const first = await Promise.race([archiveStarted.promise.then(() => 'projection'), archiveReads.then(() => 'response')]);
+  try {
+    assert.equal(first, 'projection');
+    const health = await fetch(`${url}/api/session-limit`, { signal: AbortSignal.timeout(1000) });
+    assert.equal(health.status, 200);
+    await health.arrayBuffer();
+  } finally {
+    releaseArchive.resolve();
+    await archiveReads;
+  }
+  const [archiveBody, archivedAgain] = await archiveReads;
+  assert.deepEqual(archivedAgain, archiveBody);
+  assert.equal(archiveProjections, 1);
+  const [projBody, stateBody] = await Promise.all([
     fetch(`${url}/api/project-usage`).then(r => r.json()),
     fetch(`${url}/api/state`).then(r => r.json()),
   ]);
@@ -907,6 +935,7 @@ test('真机大轮次 P2 回归：1500 轮带运行目录快照与日志时稳�
     projectRoots: [path.dirname(project)],
     usageNow: () => now,
     timeZone: 'Asia/Shanghai',
+    usageProjector: createUsageProjector(root),
   };
   const server = createConsoleServer(cfg, { async list() { return []; }, async listArchived() { return []; }, dispose() {} });
   const url = await listen(server);

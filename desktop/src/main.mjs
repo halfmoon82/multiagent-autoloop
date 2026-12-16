@@ -718,14 +718,15 @@ export function createTabManager({
 
   async function reconnectTab(consoleId) {
     const result = await probeTab(consoleId);
-    const tab = tabs.get(consoleId);
-    if (result.ok && tab && needsReloadAfterReconnect(tab)) {
-      const loaded = await loadTabUrl(tab);
-      if (!loaded) {
-        return { ok: false, offline: true, error: tab.lastError || '重新加载控制台页面失败' };
-      }
+    if (result.ok && !await reloadFailedTab(consoleId)) {
+      return { ok: false, offline: true, error: tabs.get(consoleId)?.lastError || '重新加载控制台页面失败' };
     }
     return result;
+  }
+
+  async function reloadFailedTab(consoleId) {
+    const tab = tabs.get(consoleId);
+    return !tab || !needsReloadAfterReconnect(tab) || loadTabUrl(tab);
   }
 
   function setUnreadCount(consoleId, count) {
@@ -852,6 +853,7 @@ export function createTabManager({
     showManageView,
     probeTab,
     reconnectTab,
+    reloadFailedTab,
     markOffline,
     markOnline,
     setUnreadCount,
@@ -890,6 +892,8 @@ export function createDesktopNotificationCenter({
   const inFlight = new Set(); // consoleId 并发防重入
   // 强持有活跃 Notification 实例，防止 macOS 下 V8 GC 回收导致点击通知中心历史条目时 click 回调丢失。
   const activeNotifications = new Map(); // logEntry.id -> { notif, consoleId, key }
+  const probes = new Map();
+  const notificationResponses = new Map();
   const deliveryLog = createDeliveryLog({
     filePath: logDir ? path.join(logDir, 'notification-delivery-log.json') : null,
     maxEntries: maxDeliveryLog,
@@ -941,6 +945,7 @@ export function createDesktopNotificationCenter({
   }
   let isQuitting = false;
   let timer = null;
+  let healthTimer = null;
   let permissionState = electron.Notification?.isSupported?.() === false ? 'denied' : 'unknown';
   let permissionDetail = {
     permission: permissionState,
@@ -1022,24 +1027,33 @@ export function createDesktopNotificationCenter({
     );
   }
 
-  async function fetchConsoleJson(origin, token, pathname) {
+  async function fetchConsoleJson(origin, token, pathname, snapshots) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
     timeout.unref?.();
     try {
+      const previous = snapshots.get(pathname);
       const response = await fetchImpl(new URL(pathname, origin).toString(), {
         method: 'GET',
         headers: {
           accept: 'application/json',
           'x-console-request': '1',
           'x-device-token': token,
+          ...(previous ? { 'if-none-match': previous.etag } : {}),
         },
         signal: controller.signal,
       });
       if (response.status === 401) return { ok: false, revoked: true, status: 401 };
+      if (response.headers.get('x-nomoto-state-stale') === '1') {
+        await response.body?.cancel();
+        return { ok: false, status: response.status };
+      }
+      if (response.status === 304 && previous) return { ok: true, status: 304, data: previous.data };
       if (!response.ok) return { ok: false, offline: true, status: response.status };
-      let data = {};
-      try { data = await response.json(); } catch { /* ignore */ }
+      const data = await response.json();
+      const etag = response.headers.get('etag');
+      if (etag) snapshots.set(pathname, { etag, data });
+      else snapshots.delete(pathname);
       return { ok: true, status: response.status, data };
     } catch {
       return { ok: false, offline: true, status: null };
@@ -1200,15 +1214,47 @@ export function createDesktopNotificationCenter({
   }
 
   async function unbindAndCleanup(consoleId) {
+    const result = await bindingStore.unbindConsole(consoleId);
+    if (!result.removed || bindingStore.getConsole(consoleId)) return result;
     perConsole.delete(consoleId);
     releaseNotificationsForConsole(consoleId);
-    const existing = bindingStore.getConsole(consoleId);
-    const partition = existing?.partition || null;
-    const result = await bindingStore.unbindConsole(consoleId);
+    probes.delete(consoleId);
+    notificationResponses.delete(consoleId);
     onUnbind?.(consoleId);
-    await tabManager.destroyTabAndClearPartition(consoleId, partition || result.partition);
+    await tabManager.destroyTabAndClearPartition(consoleId, result.partition);
     onStateChange();
     return result;
+  }
+
+  async function pollHealth(consoleId) {
+    if (isQuitting || !bindingStore.isBound(consoleId)) return;
+    const token = bindingStore.getDeviceToken(consoleId);
+    if (!token) return;
+    let probe = probes.get(consoleId);
+    if (probe?.token !== token) {
+      probe = { token, pending: false, failures: 0 };
+      probes.set(consoleId, probe);
+    }
+    if (probe.pending) return;
+    probe.pending = true;
+    try {
+      const previousName = bindingStore.getConsole(consoleId)?.name;
+      const result = await bindingStore.verifyConsoleSession(consoleId, { probe: true });
+      if (isQuitting || bindingStore.getDeviceToken(consoleId) !== token) return;
+      if (result.revoked) {
+        await unbindAndCleanup(consoleId);
+      } else if (result.ok) {
+        probe.failures = 0;
+        const recovered = tabManager.getConsoleHealth(consoleId).status === 'offline';
+        tabManager.markOnline(consoleId);
+        if (result.consoleName !== previousName) onStateChange();
+        if (recovered) await Promise.all([tabManager.reloadFailedTab(consoleId), pollConsole(consoleId)]);
+      } else if (++probe.failures >= 3 && tabManager.getConsoleHealth(consoleId).status !== 'offline') {
+        tabManager.markOffline(consoleId, '无法连接控制台，正在自动重连');
+      }
+    } finally {
+      probe.pending = false;
+    }
   }
 
   async function pollConsole(consoleId) {
@@ -1219,30 +1265,29 @@ export function createDesktopNotificationCenter({
 
     inFlight.add(consoleId);
     try {
-      const lastVerifiedAt = Date.parse(consoleInfo.lastActiveAt) || 0;
-      const refreshName = !perConsole.has(consoleId) || tabManager.getConsoleHealth(consoleId).status === 'offline'
-        || Date.now() - lastVerifiedAt >= 60_000;
-      const [stateRes, sessionsRes, dagRunsRes, sourceAuditsRes, sessionRes] = await Promise.all([
-        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/state'),
-        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/sessions'),
-        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/dag-runs'),
-        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/source-audits'),
-        refreshName ? bindingStore.verifyConsoleSession(consoleId) : null,
+      let snapshots = notificationResponses.get(consoleId);
+      if (snapshots?.token !== token) {
+        snapshots = { token, responses: new Map() };
+        notificationResponses.set(consoleId, snapshots);
+      }
+      const [stateRes, sessionsRes, dagRunsRes, sourceAuditsRes] = await Promise.all([
+        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/state', snapshots.responses),
+        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/sessions', snapshots.responses),
+        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/dag-runs', snapshots.responses),
+        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/source-audits', snapshots.responses),
       ]);
 
       // 异步拉取期间若已解绑或已触发彻底退出，立刻中止，严禁补发滞留通知。
       if (isQuitting || !bindingStore.isBound(consoleId) || bindingStore.getDeviceToken(consoleId) !== token) return;
 
-      if (stateRes.revoked || sessionsRes.revoked || dagRunsRes.revoked || sourceAuditsRes.revoked || sessionRes?.revoked) {
+      if (stateRes.revoked || sessionsRes.revoked || dagRunsRes.revoked || sourceAuditsRes.revoked) {
         await unbindAndCleanup(consoleId);
         return;
       }
       if (!stateRes.ok && !sessionsRes.ok) {
-        tabManager.markOffline(consoleId, '无法连接控制台，正在自动重连');
         return;
       }
 
-      tabManager.markOnline(consoleId);
       consoleInfo = bindingStore.getConsole(consoleId);
       const { descriptors, unreadCount, pendingCards, pendingDesignConfirms, pendingPermCount, pendingDesignSessionId, pendingPermTarget } = buildDesktopNotificationsFromPoll({
         consoleInfo,
@@ -1312,14 +1357,23 @@ export function createDesktopNotificationCenter({
   async function pollAll() {
     if (isQuitting) return;
     const list = bindingStore.listConsoles();
-    await Promise.all(list.map(item => pollConsole(item.id)));
+    await Promise.all(list.filter(item => tabManager.getConsoleHealth(item.id).status !== 'offline').map(item => pollConsole(item.id)));
+  }
+
+  async function pollAllHealth() {
+    if (isQuitting) return;
+    const consoles = bindingStore.listConsoles();
+    await Promise.all(consoles.map(item => pollHealth(item.id)));
   }
 
   function start() {
     if (timer || !pollIntervalMs || pollIntervalMs <= 0) return;
     void pollAll();
+    void pollAllHealth();
     timer = setInterval(() => { void pollAll(); }, pollIntervalMs);
     timer.unref?.();
+    healthTimer = setInterval(() => { void pollAllHealth(); }, 5000);
+    healthTimer.unref?.();
   }
 
   function stopAllForQuit() {
@@ -1328,11 +1382,16 @@ export function createDesktopNotificationCenter({
       clearInterval(timer);
       timer = null;
     }
+    clearInterval(healthTimer);
+    healthTimer = null;
+    probes.clear();
+    notificationResponses.clear();
     perConsole.clear();
     activeNotifications.clear();
   }
 
   return {
+    pollHealth,
     pollConsole,
     pollAll,
     start,
@@ -2345,7 +2404,6 @@ export function createDesktopApp({
     });
     handleShell('desktop:unbind-console', async (_ev, consoleId) => {
       const res = await notifier.unbindAndCleanup(consoleId);
-      downloadManager.cancelDownloadsForConsole(consoleId);
       return { ok: true, ...res, state: getStateSnapshot() };
     });
     handleShell('desktop:rename-console', (_ev, payload = {}) => {

@@ -242,8 +242,10 @@ test('模拟 /api/state 与 /api/project-usage 挂起 20 秒时，底部「已�
   page.on('pageerror', err => pageErrors.push(err.message));
 
   let hangHeavyApis = false;
+  let selectedReads = 0;
   await page.route('http://device.test/**', async route => {
     const reqUrl = new URL(route.request().url());
+    if (reqUrl.pathname === '/api/scheduling-sessions' && reqUrl.searchParams.get('id') === sessionRecord.id) selectedReads++;
     if (hangHeavyApis && (reqUrl.pathname.startsWith('/api/state') || reqUrl.pathname.startsWith('/api/project-usage'))) {
       await new Promise(resolve => {
         const timer = setTimeout(resolve, 20000);
@@ -259,10 +261,14 @@ test('模拟 /api/state 与 /api/project-usage 挂起 20 秒时，底部「已�
       headers: req.headers(),
       ...(rawBody ? { body: rawBody } : {}),
     }));
+    let body = Buffer.from(await response.arrayBuffer());
+    if (reqUrl.pathname === '/app.mjs') {
+      body = Buffer.from(body.toString().replace("const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';", 'const isMacDevice = true;'));
+    }
     await route.fulfill({
       status: response.status,
       headers: Object.fromEntries(response.headers),
-      body: Buffer.from(await response.arrayBuffer()),
+      body,
     }).catch(() => {});
   });
 
@@ -317,6 +323,7 @@ test('模拟 /api/state 与 /api/project-usage 挂起 20 秒时，底部「已�
   }, null, { timeout: 2600 });
   const refreshLatency = Date.now() - switchedAt;
   assert.ok(refreshLatency < 2600, `活跃会话新回复与状态应在 1–2 秒内刷新，实测 ${refreshLatency}ms`);
+  assert.ok(selectedReads > 0, 'Mac 的出字轮询只请求当前会话');
 
   hangHeavyApis = false;
   while (releaseHangs.length) releaseHangs.pop()();

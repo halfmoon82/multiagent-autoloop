@@ -18,7 +18,7 @@ export class HubError extends Error {
 // 中台状态共享缓存（2026-11-20 中台卡顿根因：中台单线程同步读库，内存紧张时每次 /v1/state 都要
 // 逐页从磁盘读，整个中台随之停摆；控制台通知、台账、DAG、会话、接口各自轮询，重复加重负载）。
 // 缓存 owner 身份的 GET /v1/state 首页与 ?before= 翻页：
-//   - 有效期内与并发请求共享同一次中台请求（single-flight），每个调用方拿独立副本；
+//   - 在途请求合并，成功后开始计算有效期；每个调用方拿独立副本；
 //   - 首页默认 1s；历史翻页只增不删，默认 3s，同页重复/并发只打一次中台；
 //   - 控制台对中台的任何写请求都会让缓存代际失效，写之前发起的在途读不会在写之后被复用；
 //   - 失败不缓存；HUB_STATE_CACHE_MS / HUB_STATE_PAGE_CACHE_MS 或调用方 cacheMs=0 关闭。
@@ -26,7 +26,7 @@ export class HubError extends Error {
 const DEFAULT_STATE_CACHE_MS = 1000;
 const DEFAULT_STATE_PAGE_CACHE_MS = 3000;
 const STATE_CACHE_MAX_ENTRIES = 64;
-const stateCache = new Map();   // `${hubUrl}\0${ownerKey}\0${path}` → { generation, at, promise }
+const stateCache = new Map();   // `${hubUrl}\0${ownerKey}\0${path}` → { generation, completedAt, promise }
 const generations = new Map();  // hubUrl → 写代际
 const generationOf = hubUrl => generations.get(hubUrl) || 0;
 export function resetHubStateCache() { stateCache.clear(); generations.clear(); }
@@ -51,11 +51,17 @@ async function cachedState(config, path, options) {
   const cacheKey = `${config.hubUrl}\0${config.ownerKey}\0${path}`;
   const generation = generationOf(config.hubUrl);
   const hit = stateCache.get(cacheKey);
-  if (hit && hit.generation === generation && Date.now() - hit.at < ttl) return structuredClone(await hit.promise);
-  const entry = { generation, at: Date.now(), promise: rawHubRequest(config, path, options) };
+  if (hit && hit.generation === generation && (hit.completedAt === null || Date.now() - hit.completedAt < ttl)) {
+    return structuredClone(await hit.promise);
+  }
+  const entry = { generation, completedAt: null, promise: rawHubRequest(config, path, options) };
   stateCache.set(cacheKey, entry);
   trimStateCache();
-  try { return structuredClone(await entry.promise); }
+  try {
+    const state = await entry.promise;
+    entry.completedAt = Date.now();
+    return structuredClone(state);
+  }
   catch (error) { if (stateCache.get(cacheKey) === entry) stateCache.delete(cacheKey); throw error; }
 }
 

@@ -276,16 +276,20 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     try { const s = throttle?.refresh?.(now()); mem = s?.enabled ? { ...s, limit: Math.max(1, Math.min(MAX_SLOTS, Number(s.limit) || MAX_SLOTS)) } : null; }
     catch (error) { mem = null; log(`[dag] 读取内存降级状态失败，按正常处理：${msg(error)}`); }
   };
-  const instanceRuns = root => { const all = store.listRuns(); return all.filter(r => belongsToRoot(r, root, all)); };
-  const inflight = root => instanceRuns(root).filter(r => r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status)).length;
-  const atLimit = root => Boolean(mem && inflight(root) >= mem.limit);
+  const readRuns = () => store.readRuns?.() ?? store.listRuns();
+  const instanceRuns = async root => {
+    const all = await readRuns();
+    return all.filter(r => belongsToRoot(r, root, all));
+  };
+  const inflight = async root => (await instanceRuns(root)).filter(r => r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status)).length;
+  const atLimit = async root => Boolean(mem && await inflight(root) >= mem.limit);
   const persistThrottle = root => {
     const saved = root.publish?.memThrottle;
     const next = mem || (saved ? { enabled: false, limit: MAX_SLOTS, max: MAX_SLOTS, phase: 'normal', reason: '内存降级未启用' } : null);
     if (next && JSON.stringify(saved) !== JSON.stringify(next)) store.updateRun(root.runId, { publish: { memThrottle: next } });
   };
   const nodeList = root => (root.nodes || []).filter(node => node.id !== ROOT_NODE);
-  const latest = (root, nodeId, role) => instanceRuns(root)
+  const latest = async (root, nodeId, role) => (await instanceRuns(root))
     .filter(r => r.nodeId === nodeId && r.role === role)
     .reduce((best, r) => !best || r.generation > best.generation || (r.generation === best.generation && r.attempt > best.attempt) ? r : best, null);
   // 空 tick 不重写 root：控制器每 15s 跑一轮，若无节点状态变化仍落盘会让 updatedAt 空转，
@@ -307,12 +311,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   const load = root => loadNodeStates(root);
 
-  const usedSlots = (root, st, except) => {
-    const used = new Set(store.listRuns().filter(r => r.project === root.project && r.slot != null && !isTerminal(r.status)).map(r => r.slot));
+  const usedSlots = async (root, st, except) => {
+    const used = new Set((await readRuns()).filter(r => r.project === root.project && r.slot != null && !isTerminal(r.status)).map(r => r.slot));
     for (const [id, n] of Object.entries(st.nodes)) if (id !== except && n.slot != null) used.add(n.slot);
     return used;
   };
-  const freeSlot = (root, st, except) => { const used = usedSlots(root, st, except); for (let s = 1; s <= MAX_SLOTS; s++) if (!used.has(s)) return s; return null; };
+  const freeSlot = async (root, st, except) => {
+    const used = await usedSlots(root, st, except);
+    for (let s = 1; s <= MAX_SLOTS; s++) if (!used.has(s)) return s;
+    return null;
+  };
 
   const prompt = (root, id, run, n) => {
     const node = root.nodes.find(x => x.id === id) || {};
@@ -519,7 +527,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const n = st.nodes[id]; if (n.slot == null) return true;
     if (verifications.has(id) && !verifications.get(id).done) return false;
     for (const role of ['dev', 'review']) {
-      const run = latest(root, id, role);
+      const run = await latest(root, id, role);
       if (!run || run.slot !== n.slot) continue;
       // fail closed：存活 run 若从未拿到 hubRunId（send 未成功），无法证明 Hub 侧终态，不得放槽位。
       if (!isTerminal(run.status) && !run.hub?.hubRunId) return false;
@@ -546,7 +554,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         }
       }
     }
-    const last = latest(root, id, 'dev');
+    const last = await latest(root, id, 'dev');
     await wip.releaseSlotWorktree(rt, { slot: n.slot, nodeId: id, attempt: last?.attempt || 1 });
     n.slot = null; return true;
   }
@@ -563,7 +571,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   async function failure(root, st, id, run, reason, { newSlot = false } = {}) {
     const n = st.nodes[id];
     const role = run?.role === 'review' ? 'review' : 'dev';
-    const attempt = effectiveAttempt(store.listRuns(), run);
+    const attempt = effectiveAttempt(await readRuns(), run);
     if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason, role);
     if (attempt >= MAX_ATTEMPTS) {
       const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, run, n),
@@ -652,14 +660,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'verify-changed-slot';
       await releaseNodeSlot(root, st, id);
     } else if (!ver.ok) {
-      await failure(root, st, id, (verifying.runId && store.getRun(verifying.runId)) || latest(root, id, 'dev'), 'verify-failed');
+      await failure(root, st, id, (verifying.runId && store.getRun(verifying.runId)) || await latest(root, id, 'dev'), 'verify-failed');
       delete n.rebasedTo;
     } else {
       n.state = 'review'; n.todo = verifying.after === 'merge' ? null : { kind: 'review' };
       if (verifying.after === 'merge') delete n.rebasedTo;
     }
     delete n.verifying; verifications.delete(id);
-    if (ver.ok && !ver.slotStateChanged && verifying.after === 'merge') return onDone(root, st, id, latest(root, id, 'review'));
+    if (ver.ok && !ver.slotStateChanged && verifying.after === 'merge') return onDone(root, st, id, await latest(root, id, 'review'));
   }
 
   // 保持 n.state 为既有枚举（dev/review），避免未改前端/移动端把未知 state 渲染为「未知状态」；靠持久化 n.verifying 标记与重启恢复。
@@ -950,7 +958,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       if (anchorProblem) return failure(root, st, id, run, `waiting-unverifiable:${anchorProblem}`);
       return parkWaiting(root, st, id, run);
     }
-    if (!SUCCESS.has(run.outcome)) return failure(root, st, id, run.role === 'dev' ? run : latest(root, id, 'dev'), `outcome:${run.outcome}`);
+    if (!SUCCESS.has(run.outcome)) return failure(root, st, id, run.role === 'dev' ? run : await latest(root, id, 'dev'), `outcome:${run.outcome}`);
     // producesPr:false（部署类节点）：交付物是线上状态而非提交，dev 完成回执不走 commitPr，直接进独立审阅核对部署证据。
     // 未声明的节点行为不变：无提交仍按 nothing-to-publish 失败重派。
     const noPr = root.nodes.find(x => x.id === id)?.producesPr === false;
@@ -1010,13 +1018,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     }
     if (!designEvidenceCurrent(root, id, n)) {
       // 同 SHA 证据丢失/失效：自动补验，并重新创建独立 review；不直接 merge，也不重新确认设计。
-      const dev = latest(root, id, 'dev');
+      const dev = await latest(root, id, 'dev');
       return verifyNode(root, st, id, dev);
     }
     if (designDeviation(root, id, n)) {
       // 设计未通过是正常实现返工，不是异常门禁。即使 reviewer 误判 accepted 也不能合并。
       recordDesignRework(id, n, run);
-      return failure(root, st, id, latest(root, id, 'dev'), 'design-deviation');
+      return failure(root, st, id, await latest(root, id, 'dev'), 'design-deviation');
     }
     if (root.nodes.find(node => node.id === id)?.contract?.design && n.designConformance !== true) {
       // checks 全绿也只说明证据内容；缺显式设计结论时重新补验并重审，不能把内部判定当成 designConformance。
@@ -1026,11 +1034,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     // PR 在审阅后被变基/强推：审阅基准已不等于远端 head。绝不合并未审提交——
     // 在新 head 上补跑测试，下一阶段以新 attempt 重派独立审阅，通过后再合并同一 SHA。
     if (n.rebasedTo && n.rebasedTo === n.commit) {
-      return verifyNode(root, st, id, latest(root, id, 'dev'), 'merge');
+      return verifyNode(root, st, id, await latest(root, id, 'dev'), 'merge');
     }
     // 产物落盘核验：合并（收口）前主 checkout 必须真有产物；缺失/不一致不收口、叫调度会话重做交付步骤。
     {
-      const dev = latest(root, id, 'dev');
+      const dev = await latest(root, id, 'dev');
       const declared = declaredArtifacts(root.nodes.find(x => x.id === id), dev?.appliedAdvance?.result?.detail);
       if (declared.length) {
         const check = checkArtifactDelivery(root.project, declared);
@@ -1043,7 +1051,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       codeReviewAccepted: n.codeReviewAccepted, codeReviewEvidence: n.codeReviewEvidence, designConformance: n.designConformance }); }
     catch (error) {
       const head = String(error?.head ?? '');
-      if (error?.code === 'DESIGN_DEVIATION') { recordDesignRework(id, n, run); return failure(root, st, id, latest(root, id, 'dev'), 'design-deviation'); }
+      if (error?.code === 'DESIGN_DEVIATION') { recordDesignRework(id, n, run); return failure(root, st, id, await latest(root, id, 'dev'), 'design-deviation'); }
       if (error?.code === 'CODE_REVIEW_REQUIRED') {
         n.codeReviewAccepted = false; n.codeReviewStatus = 'missing'; n.codeReviewEvidence = null;
         n.state = 'review'; n.todo = { kind: 'review' }; return;
@@ -1078,7 +1086,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const n = st.nodes[id];
     if (n.verifying) return advanceVerification(root, st, id);
     if (!['dev', 'review'].includes(n.state) || n.todo) return;
-    const run = latest(root, id, n.state); if (!run) return;
+    const run = await latest(root, id, n.state); if (!run) return;
     if (run.status === 'queued' || run.status === 'claimed') {
       if (!run.hub?.hubRunId) {
         // 派发中断补发：claimed 已备好槽位只补 send；queued 说明 prepare/send 抛错前
@@ -1156,8 +1164,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const n = st.nodes[id];
     const hadSlot = n.slot != null;
     let slot = n.slot;
-    if (newSlot || slot == null) { slot = freeSlot(root, st, id); if (slot == null) return false; }
-    const prev = latest(root, id, role);
+    if (newSlot || slot == null) { slot = await freeSlot(root, st, id); if (slot == null) return false; }
+    const prev = await latest(root, id, role);
     let run;
     try {
       run = store.createAttempt(prev.runId, { reason });
@@ -1200,7 +1208,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   async function runTodo(root, st, id) {
     const n = st.nodes[id]; const todo = n.todo;
     // 内存降级：在跑数已达本轮上限时待办原样保留，有空位再派（不拒单、不丢单、不记失败）。
-    if (atLimit(root)) return;
+    if (await atLimit(root)) return;
     if (todo.kind === 'review') {
       if (todo.rebase) {
         // 变基重审：槽位记录绑定的是开发期的 branch/base，直接复用会被 fail closed 拒绝；
@@ -1222,7 +1230,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         }
         return;
       }
-      const prev = latest(root, id, 'review');
+      const prev = await latest(root, id, 'review');
       const run = prev ? store.createAttempt(prev.runId, { reason: prev.attempt >= MAX_ATTEMPTS ? 'change-approach' : 'rework-cycle' }) : store.createNodeRun(root.runId, { nodeId: id, role: 'review' });
       n.todo = null; await start(root, st, id, run, n.slot, { prepare: false }); return;
     }
@@ -1244,14 +1252,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         }
         todo.reason = 'patch-merged';
       }
-      let prev = latest(root, id, role);
+      let prev = await latest(root, id, role);
       if (prev && !isTerminal(prev.status)) {
         if (prev.status === 'unknown') {
           n.todo = null;
           n.lastError = '旧 run 处于 unknown（不可取消），取消本次复活待办以走 unknown 隔离流程';
           return;
         }
-        if (n.slot == null && freeSlot(root, st, id) == null) return;
+        if (n.slot == null && await freeSlot(root, st, id) == null) return;
         if (prev.hub?.hubRunId) {
           const h = await hub.getRun(prev.hub.hubRunId);
           if (h.status === 'unknown') {
@@ -1287,14 +1295,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         if (!released) { n.lastError = '复活前需释放旧槽位，但旧 Hub run 尚未终态，下一轮重试'; return; }
       }
       if (todo.reason === 'change-approach') {
-        if (freeSlot(root, st, id) == null) return;
+        if (await freeSlot(root, st, id) == null) return;
         const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, prev, n),
           nextTier: tierOf(root, id, role, { tierBump: (n.tierBump || 0) + 1 }) });
-        applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(store.listRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role);
+        applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(await readRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role);
       }
       await reattempt(root, st, id, role, todo.reason, true); return;
     }
-    const reason = todo.reason === 'change-approach' || (role === 'review' && latest(root, id, role).attempt >= MAX_ATTEMPTS) ? 'change-approach' : (todo.reason || 'retry');
+    const reason = todo.reason === 'change-approach' || (role === 'review' && (await latest(root, id, role)).attempt >= MAX_ATTEMPTS) ? 'change-approach' : (todo.reason || 'retry');
     if (role === 'dev' && todo.newSlot === false) { // 原槽位重试：保持分支与槽位
       if (!devSlotReusable(id, n)) {
         // 槽位已被审阅 prepare 改成本节点的 commit 基准/审阅分支：直接复用会让 prepareBase == commit，
@@ -1317,7 +1325,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     for (const id of Object.keys(st.nodes)) {
       const n = st.nodes[id];
       if (n.state !== 'blocked' || n.todo) continue;
-      const run = latest(root, id, n.blockedRole || 'dev');
+      const run = await latest(root, id, n.blockedRole || 'dev');
       if (!run || run.status !== 'blocked_unknown') continue;
       let decision;
       try { decision = await blockedEvidence({ root, nodeId: id, run, node: n }); }
@@ -1343,14 +1351,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         // 设计快照错误按节点隔离，且必须早于收养、槽位、prepare、claim 与 Hub 操作。
         assertNodeDesignSnapshot(root, node);
         // 崩溃恢复：run 已存在而节点仍 pending 时收养，避免 NODE_EXISTS 死锁。
-        const existing = latest(root, node.id, 'dev');
+        const existing = await latest(root, node.id, 'dev');
         if (existing) {
-          const adopted = existing.slot ?? freeSlot(root, st, node.id); if (adopted == null) break;
+          const adopted = existing.slot ?? await freeSlot(root, st, node.id); if (adopted == null) break;
           n.state = 'dev'; n.slot = adopted; n.prepareBase = null;
           await advanceNode(root, st, node.id); continue;
         }
-        if (atLimit(root)) break; // 内存降级：新单保持 pending，有空位即派
-        const slot = freeSlot(root, st, node.id); if (slot == null) break;
+        if (await atLimit(root)) break; // 内存降级：新单保持 pending，有空位即派
+        const slot = await freeSlot(root, st, node.id); if (slot == null) break;
         const run = store.createNodeRun(root.runId, { nodeId: node.id, role: 'dev' });
         n.state = 'dev'; await start(root, st, node.id, run, slot, { prepare: true });
       } catch (error) { n.lastError = msg(error); }
@@ -1361,19 +1369,19 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     for (const id of Object.keys(st.nodes)) {
       const n = st.nodes[id]; if (['accepted', 'cancelled'].includes(n.state) && n.slot == null) continue;
       for (const role of ['dev', 'review']) {
-        const run = latest(root, id, role); if (!run || isTerminal(run.status) || run.status === 'unknown') continue;
+        const run = await latest(root, id, role); if (!run || isTerminal(run.status) || run.status === 'unknown') continue;
         if (run.hub?.hubRunId) {
           if (!HUB_TERMINAL.has((await hub.getRun(run.hub.hubRunId)).status)) { await hub.cancel(run.hub.hubRunId); if (!HUB_TERMINAL.has((await hub.getRun(run.hub.hubRunId)).status)) continue; }
         }
         store.cancel(run.runId, { reason: 'dag-cancel' });
       }
-      const live = ['dev', 'review'].map(role => latest(root, id, role)).filter(r => r && !isTerminal(r.status));
+      const live = (await Promise.all(['dev', 'review'].map(role => latest(root, id, role)))).filter(r => r && !isTerminal(r.status));
       if (!live.length && await releaseNodeSlot(root, st, id)) {
         delete n.verifying; verifications.delete(id);
         n.state = n.state === 'accepted' ? 'accepted' : 'cancelled';
       }
     }
-    const left = instanceRuns(root).some(r => r.runId !== root.runId && r.slot != null && !isTerminal(r.status));
+    const left = (await instanceRuns(root)).some(r => r.runId !== root.runId && r.slot != null && !isTerminal(r.status));
     if (!left && Object.values(st.nodes).every(n => n.slot == null)) store.finishRoot(root.runId, 'cancelled');
   }
 

@@ -1358,9 +1358,11 @@ export function startDagControllers({ config, store, directory = path.join(confi
   };
   async function runOnce() {
     try {
-      let roots;
-      try { roots = runStore.listRuns().filter(run => run.nodeId === ROOT_NODE); }
+      let runs;
+      try { runs = typeof runStore.readRuns === 'function' ? await runStore.readRuns() : runStore.listRuns(); }
       catch (error) { log(`[dag] 读取 dag-runs 失败（fail closed，本轮不推进）：${msg(error)}`); return; }
+      if (stopped) return;
+      const roots = runs.filter(run => run.nodeId === ROOT_NODE);
       if (!cutoff) {
         cutoff = loadOrInitFinalReportCutoff({
           mode: finalReportCutoff,
@@ -1372,6 +1374,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
         });
       }
       for (const rootRun of roots) {
+        if (stopped) return;
         if (isTerminal(rootRun.status)) {
           const held = controllers.get(rootRun.runId); held?.lock?.release(); controllers.delete(rootRun.runId);
           await pruneSlots(rootRun);

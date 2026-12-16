@@ -422,6 +422,21 @@ test('P2-3 listRuns 遇损坏 run 文件 fail closed：不得静默忽略而放�
   assert.throws(() => store.slotUsage('demo-project'), error => error.code === 'CORRUPT_STATE');
 });
 
+test('readRuns observes external changes and protects cached data from callers', async () => {
+  const store = setup();
+  const run = store.createRun(baseInput());
+  const file = path.join(store.directory, `${run.runId}.json`);
+  const [first] = await store.readRuns();
+  first.status = 'failed';
+  assert.equal((await store.readRuns())[0].status, 'queued');
+
+  const other = createRunStore({ directory: store.directory });
+  other.claim(run.runId, { slot: 1 });
+  assert.equal((await store.readRuns())[0].status, 'claimed');
+  writeFileSync(file, '{broken');
+  await assert.rejects(store.readRuns(), { code: 'CORRUPT_STATE' });
+});
+
 test('P3 createAttempt 前置状态守卫：用户取消的 run 不得再派生 attempt；attempts-exhausted 取消仍可换打法', () => {
   const store = setup();
   const run = store.createRun(baseInput());

@@ -34,6 +34,18 @@ test('并发读 /v1/state 合并成一次中台请求，短时间内重复读命
   assert.equal(hub.hits.state, 1, '缓存有效期内不再打中台');
 });
 
+test('a pending Hub state read is shared past the TTL and freshness starts on completion', async t => {
+  resetHubStateCache();
+  const hub = await fakeHub({ delayMs: 85 }); t.after(hub.close);
+  const first = hubRequest(hub.config, '/v1/state', { cacheMs: 20 });
+  await new Promise(resolve => setTimeout(resolve, 35));
+  const second = hubRequest(hub.config, '/v1/state', { cacheMs: 20 });
+  await Promise.all([first, second]);
+  assert.equal(hub.hits.state, 1);
+  await hubRequest(hub.config, '/v1/state', { cacheMs: 20 });
+  assert.equal(hub.hits.state, 1);
+});
+
 test('每个调用方拿到独立副本，改动不会污染其他调用方', async t => {
   resetHubStateCache();
   const hub = await fakeHub(); t.after(hub.close);

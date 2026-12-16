@@ -55,7 +55,12 @@ try {
     const selector = surface === 'web' ? '#summary .metric:nth-child(3) .metric-note' : '[data-overview-cost]';
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });
-      await page.waitForFunction(({ selector, labels }) => labels.every(label => document.querySelector(selector)?.innerText.includes(label)), { selector, labels });
+      try {
+        await page.waitForFunction(({ selector, labels }) => labels.every(label => document.querySelector(selector)?.innerText.includes(label)), { selector, labels });
+      } catch (error) {
+        const actual = await page.evaluate(selector => document.querySelector(selector)?.innerText, selector);
+        throw new Error(`${surface} billing text at ${width}px: ${JSON.stringify(actual)}`, { cause: error });
+      }
       const fits = await page.evaluate(selector => {
         const el = document.querySelector(selector);
         const range = document.createRange(); range.selectNodeContents(el);

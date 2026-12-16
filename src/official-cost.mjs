@@ -639,3 +639,13 @@ export function attachOfficialCostToNodeRuns({ root, homeDir, nodeRuns = [] } = 
     return withBilling(modelRun, fields, safeRunLogUsage(root, runId, index, run.agent));
   });
 }
+
+export function projectDagNodeRuns({ config, nodeRuns }) {
+  const root = config.root;
+  return attachOfficialCostToNodeRuns({ root, nodeRuns }).map(run => {
+    const runId = run?.hub?.hubRun;
+    if (!Number.isInteger(runId)) return run;
+    const actualModel = resolveRunModel({ root, runId, terminal: !['queued', 'claimed', 'running'].includes(String(run.status || '')) });
+    return actualModel ? { ...run, actualModel } : run;
+  });
+}

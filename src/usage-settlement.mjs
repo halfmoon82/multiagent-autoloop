@@ -5,7 +5,7 @@ import path from 'node:path';
 import { hubRequest } from './hub.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
 import { addBilling } from '../mobile/src/core/billing.mjs';
-import { attemptIndex, attachOfficialCostToRuns } from './official-cost.mjs';
+import { attemptIndex, attachOfficialCostToRuns, hasBillingSnapshot, runBilling } from './official-cost.mjs';
 import { attachActualModels } from './run-model.mjs';
 
 export const DEFAULT_USAGE_TIMEZONE = 'Asia/Shanghai';
@@ -581,6 +581,39 @@ function numEnv(name, fallback) {
   return Number.isSafeInteger(raw) && raw > 0 ? raw : fallback;
 }
 
+export function projectUsageRuns({ config, front, today, noModelAgents, referenceNowMs }) {
+  const index = cachedAttemptIndex(config?.root);
+  const scanId = nextScanSeq++;
+  const verifyKeys = new Set();
+  for (const run of front) {
+    if (verifyKeys.size >= FRONT_FILE_VERIFY_LIMIT) break;
+    if (!run || isRunActive(run)) continue;
+    const key = hubRunSettlementKey(run);
+    if (key) verifyKeys.add(key);
+  }
+  const context = { config, root: config?.root, noModelAgents, index, verifyKeys, scanId, referenceNowMs };
+  const frontRuns = projectRunsWithCache({
+    ...context,
+    runs: attachActualModels({ root: config?.root, runs: front }),
+  });
+  const todayRuns = today === null ? [] : dedupeHubRuns(projectRunsWithCache({
+    ...context,
+    runs: today,
+    rollingLimit: ROLLING_FILE_VERIFY_LIMIT,
+  })).filter(isSettledUsageRun);
+  return { frontRuns, todayRuns };
+}
+
+export function projectChainBilling({ config, runs, reconcile, noModelAgents, index = cachedAttemptIndex(config?.root) }) {
+  const root = config?.root;
+  if (!reconcile) return attachOfficialCostToRuns({ root, runs, noModelAgents, index });
+  return reconcile.map(({ id, billing, attempts, agent }) => {
+    if (!Object.keys(billing).length && !hasBillingSnapshot(index, id)) return null;
+    if (!index.has(id) && !billing.priced && !billing.subscription && !billing.unavailable) return null;
+    return runBilling({ root, runId: id, index, attempts, agent });
+  });
+}
+
 export async function settleTodayHubRuns({ config, frontState = null, now = null, timeZone = null, noModelAgents = new Set() } = {}) {
   const referenceNow = now instanceof Date ? now : (typeof config?.usageNow === 'function' ? config.usageNow() : new Date());
   const tz = resolveUsageTimeZone(timeZone || config?.timeZone || config?.timezone);
@@ -775,48 +808,16 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
     }
     if (dirty) await persistSettlementLedger(config, ledger);
 
-    const scanId = nextScanSeq++;
-    const referenceNowMs = referenceNow.getTime();
-    const index = cachedAttemptIndex(config?.root);
-    const frontVerifyKeys = new Set();
-    for (const run of Array.isArray(state?.runs) ? state.runs : []) {
-      if (frontVerifyKeys.size >= FRONT_FILE_VERIFY_LIMIT) break;
-      if (!run || isRunActive(run)) continue;
-      const key = hubRunSettlementKey(run);
-      if (key) frontVerifyKeys.add(key);
-    }
-    const frontRuns = projectRunsWithCache({
-      config,
-      root: config?.root,
-      noModelAgents,
-      index,
-      runs: attachActualModels({ root: config?.root, runs: state?.runs }),
-      verifyKeys: frontVerifyKeys,
-      scanId,
-      referenceNowMs,
-    });
-
     const incomplete = fetchFailed;
     const backfillPending = incomplete || topGapOpen || !ledger.complete || unprobedDropped.size > 0;
-    if (incomplete) {
-      return { state, frontRuns, todayRuns: [], incomplete: true, backfillPending: true, now: referenceNow, timeZone: tz };
-    }
-
-    const mergedRaw = dedupeHubRuns([...Object.values(ledger.runs), ...(Array.isArray(state?.runs) ? state.runs : [])]);
-    const todayCandidates = mergedRaw.filter(run => !isRunActive(run) && settlementDayKey(run.finishedAt || run.createdAt, tz) === dayKey);
-    const projectedToday = projectRunsWithCache({
-      config,
-      root: config?.root,
-      noModelAgents,
-      index,
-      runs: todayCandidates,
-      verifyKeys: frontVerifyKeys,
-      rollingLimit: ROLLING_FILE_VERIFY_LIMIT,
-      scanId,
-      referenceNowMs,
-    });
-    const todayRuns = dedupeHubRuns(projectedToday).filter(isSettledUsageRun);
-    return { state, frontRuns, todayRuns, incomplete: false, backfillPending, now: referenceNow, timeZone: tz };
+    const front = Array.isArray(state?.runs) ? state.runs : [];
+    const today = incomplete ? null : dedupeHubRuns([...Object.values(ledger.runs), ...front])
+      .filter(run => !isRunActive(run) && settlementDayKey(run.finishedAt || run.createdAt, tz) === dayKey);
+    const input = { front, today, noModelAgents, referenceNowMs: referenceNow.getTime() };
+    const projection = config?.usageProjector
+      ? await config.usageProjector.project(input)
+      : projectUsageRuns({ ...input, config });
+    return { state, ...projection, incomplete, backfillPending, now: referenceNow, timeZone: tz };
   };
 
   if (!frontState && config && typeof config === 'object') {

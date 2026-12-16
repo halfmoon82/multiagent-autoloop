@@ -10,6 +10,7 @@ import { decodeQrMatrix } from './qr-helpers.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const root = mkdtempSync(path.join(tmpdir(), 'console-browser-data-'));
+writeFileSync(path.join(root, 'config.json'), JSON.stringify({ projectRoots: [root] }));
 const demoRepo = path.join(root, 'demo-repo'); mkdirSync(path.join(demoRepo, '.git'), { recursive: true });
 const duplicateRepoA = path.join(root, 'workspace-a', 'repo'); mkdirSync(path.join(duplicateRepoA, '.git'), { recursive: true });
 const duplicateRepoB = path.join(root, 'workspace-b', 'repo'); mkdirSync(path.join(duplicateRepoB, '.git'), { recursive: true });
@@ -225,6 +226,8 @@ try {
     assert.equal(await locator.inputValue(), `占位${commitText}`, 'committed IME text must land in the input intact');
     assert.equal(await page.evaluate(() => window.__imeEvents.filter(type => type === 'compositionend').length), 1, 'exactly one composition must commit');
   };
+  await page.waitForFunction(() => [...document.querySelectorAll('#project-filter option')]
+    .some(option => option.textContent === '全部项目'));
   const filterOptions = await page.locator('#project-filter').locator('option').allInnerTexts();
   assert.ok(filterOptions.includes('全部项目'), 'project filter must offer an explicit 全部 option');
   const canonicalProjects = [demoRepo, duplicateRepoA, duplicateRepoB].sort();
@@ -394,7 +397,7 @@ try {
   const resolveCard=page.locator('.decision-card').filter({hasText:'直接结案测试'}); await resolveCard.getByRole('button',{name:'结案',exact:true}).click();
   // 退回调度：一键退回产生 Hub 事件，成功后原卡结案；原选项和答案保持不变
   const delegateBefore = hubEvents.length;
-  snapshot.cards.push({ id: 12, state: 'open', title: '退回调度测试卡', text: '这是一个产品语言背景。', options: ['保留', '取消'], rule: 'beta 巡检', createdAt: '2026-11-17T00:00:00Z' });
+  snapshot.cards.push({ id: 12, state: 'open', title: '退回调度测试卡', text: '这是一个产品语言背景。', options: ['保留', '取消'], rule: 'demo 巡检', project: demoRepo, createdAt: '2026-11-17T00:00:00Z' });
   // 硬等待在慢机器上会错过 2s 轮询窗口（本机实测抖动），改为等卡片选项真正渲染出来
   const delegateCard = page.locator('.decision-card').filter({ hasText: '退回调度测试卡' });
   await delegateCard.getByRole('button', { name: '保留', exact: true }).waitFor({ timeout: 6000 });

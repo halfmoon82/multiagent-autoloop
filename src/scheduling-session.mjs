@@ -514,14 +514,15 @@ export class SchedulingSessionManager {
     return this.runtimeRoot ? loadEnabledAcpMcpServers(this.runtimeRoot, { capabilities }) : [];
   }
 
-  list() {
+  list({ id } = {}) {
     const sessions = [...this.sessions.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const selected = id ? sessions.filter(record => record.id === id) : sessions;
     // #100：前端轮询时顺带对活跃 Hub 会话做节流对账。只更新记录状态，不改 list 的同步返回形状。
-    this.#reconcileActiveHubSessions(sessions);
+    this.#reconcileActiveHubSessions(selected);
     // Hub 会话没有 ACP 分片通道：运行中从本机 worker stdout 回显部分输出到 liveText（1s 节流），
     // 让 App/网页的流式气泡对 Hub 会话同样生效（2026-11-25 真机反馈：Hub 会话整条等对账无增量）。
-    this.#streamActiveHubSessions(sessions);
-    return sessions.map(record => {
+    this.#streamActiveHubSessions(selected);
+    return selected.map(record => {
       const view = toPublicSession(record);
       // A bridged worker stays pollable, but its user-facing authorization belongs only to its Hub parent.
       if (record.workerParent && sessions.some(parent => parent.id === record.workerParent && parent.hub && sameProject(parent.project, record.project))) view.pendingPermissions = [];

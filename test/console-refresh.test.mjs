@@ -427,7 +427,7 @@ test('接口超过约 10 秒无结果时超时兜底触发一次整页重新加�
   assert.equal(navigations, navBefore + 1, '超时重载后持续失败不得再次自动 reload');
 });
 
-test('Mac 单项数据失败时不把仍能读取会话的连接显示为断线', { skip: browserSkip }, async t => {
+test('Mac 业务数据刷新失败时保留上次页面并提示更新延迟', { skip: browserSkip }, async t => {
   const fixture = await startFixture();
   const browser = await getBrowser();
   const context = await browser.newContext();
@@ -438,24 +438,34 @@ test('Mac 单项数据失败时不把仍能读取会话的连接显示为断线'
     const source = (await response.text()).replace("const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';", 'const isMacDevice = true;');
     await route.fulfill({ response, body: source });
   });
-  let failRules = false;
+  let failState = true;
   let failSessions = false;
-  await page.route('**/api/rules', route => failRules
-    ? route.fulfill({ status: 503, json: { error: '规则暂不可用' } })
+  await page.route('**/api/state', route => failState
+    ? route.fulfill({ status: 503, json: { error: '状态暂不可用' } })
     : route.continue());
   await page.route('**/api/scheduling-sessions', route => failSessions
     ? route.fulfill({ status: 503, json: { error: '会话暂不可用' } })
     : route.continue());
   await page.goto(fixture.url);
+  await page.waitForFunction(() => document.querySelector('#connection')?.textContent === '数据更新延迟', null, { timeout: 7000 });
+  assert.equal(await page.locator('#connection').getAttribute('class'), 'connection online');
+  failState = false;
   await page.waitForFunction(() => document.querySelector('#connection')?.textContent?.includes('已连接'));
-  failRules = true;
-  await page.waitForFunction(() => document.querySelector('#connection')?.textContent?.includes('数据更新失败'), null, { timeout: 7000 });
-  assert.match(await page.locator('#connection').innerText(), /已连接/);
+  failState = true;
+  await page.waitForFunction(() => document.querySelector('#connection')?.textContent === '数据更新延迟', null, { timeout: 7000 });
+  assert.equal(await page.locator('#connection').getAttribute('class'), 'connection online');
   failSessions = true;
-  await page.waitForFunction(() => document.querySelector('#connection')?.textContent === '连接或数据更新失败', null, { timeout: 7000 });
-  failRules = false;
+  await page.waitForResponse(response => response.url().endsWith('/api/scheduling-sessions') && response.status() === 503);
+  assert.equal(await page.locator('#connection').getAttribute('class'), 'connection online');
+  failState = false;
   failSessions = false;
   await page.waitForFunction(() => document.querySelector('#connection')?.textContent === '已连接', null, { timeout: 7000 });
+
+  await page.getByRole('button', { name: '会话管理', exact: false }).click();
+  await page.route('**/api/projects', route => route.fulfill({
+    json: { projects: [{ name: '新登记项目', path: '/workspace/new-approved-project' }] },
+  }));
+  await page.waitForFunction(() => Boolean(document.querySelector('#new-session-project option[value="/workspace/new-approved-project"]')), null, { timeout: 7000 });
 });
 
 test('Mac 客户端设备视图（createDeviceView）下手动刷新在总览/管理后台一致可用，不因未映射接口误报失败', { skip: browserSkip }, async t => {

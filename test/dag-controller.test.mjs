@@ -9,6 +9,50 @@ import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore, evaluateAdvance, isTerminal
 import { createPublisher } from '../src/dag-publish.mjs';
 
 const six = () => ['n1', 'n2', 'n3', 'n4', 'n5', 'n6'].map(id => mkNode(id));
+
+test('steady polling reads DAG runs asynchronously while a device request can complete', { timeout: 6000 }, async t => {
+  const { createConsoleServer } = await import('../src/server.mjs');
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { listen, close } = await import('./helpers.mjs');
+  const s = setup([mkNode('n1'), mkNode('n2')]);
+  await s.ctl.tick();
+  s.claimAll();
+
+  const deviceAuth = createDeviceStore();
+  const { deviceToken } = deviceAuth.bindDevice({
+    token: deviceAuth.createBinding().token, name: 'Mac regression', platform: 'macOS',
+  });
+  const server = createConsoleServer({ host: '127.0.0.1', deviceAuth }, false);
+  const url = await listen(server);
+  t.after(() => close(server));
+
+  const readStarted = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const list = s.store.readRuns;
+  t.mock.method(s.store, 'readRuns', async () => {
+    readStarted.resolve();
+    await resume.promise;
+    return list();
+  });
+  const syncRead = t.mock.method(s.store, 'listRuns', () => { throw new Error('synchronous history scan'); });
+  const query = t.mock.method(s.hub, 'getRun');
+  const tick = s.ctl.tick();
+  try {
+    const first = await Promise.race([tick.then(() => 'tick'), readStarted.promise.then(() => 'read')]);
+    assert.equal(first, 'read');
+    const response = await fetch(`${url}/api/mobile/session`, {
+      headers: { 'x-device-token': deviceToken }, signal: AbortSignal.timeout(2000),
+    });
+    assert.equal(response.status, 200);
+    await response.json();
+  } finally {
+    resume.resolve();
+    await tick;
+  }
+  assert.equal(syncRead.mock.callCount(), 0);
+  assert.equal(query.mock.callCount(), 2);
+});
+
 // 驱动一个节点从开发回执到 accepted（两个 tick）。
 async function accept(s, id) {
   s.claimAll(); s.receipt(id, 'dev', 'done'); await s.ctl.tick();
@@ -112,7 +156,7 @@ const restart = (s, extra = {}) => createController({ store: s.store, rootRunId:
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
-test('slow verifies are bounded to two while reviewed nodes merge and ready nodes dispatch', async () => {
+test('slow verifies are bounded to two while reviewed nodes merge and ready nodes dispatch', { timeout: 5000 }, async () => {
   const s = setup([mkNode('slow'), mkNode('second'), mkNode('queued'), mkNode('fast'), mkNode('next', ['fast'])]);
   await s.ctl.tick(); s.claimAll();
   s.receipt('fast', 'dev', 'done'); await s.ctl.tick();
@@ -120,11 +164,8 @@ test('slow verifies are bounded to two while reviewed nodes merge and ready node
   s.publisher.verify = input => cleaning ? Promise.resolve({ ok: true }) : new Promise(resolve => { started.push(input.nodeId); releases.push(() => resolve({ ok: true })); });
   for (const id of ['slow', 'second', 'queued']) s.receipt(id, 'dev', 'done');
   s.receipt('fast', 'review', 'accepted');
-  let finished = false;
-  const tick = s.ctl.tick().then(() => { finished = true; });
   try {
-    await turn();
-    assert.equal(finished, true, 'tick and heartbeat must not wait for verify');
+    await s.ctl.tick(); // Must finish while both verification promises are still pending.
     assert.deepEqual(started, ['slow', 'second']);
     assert.equal(s.ctl.snapshot().nodes.queued.state, 'dev');
     assert.ok(s.ctl.snapshot().nodes.queued.verifying?.commit, 'queued verification persists verifying metadata');
@@ -137,23 +178,21 @@ test('slow verifies are bounded to two while reviewed nodes merge and ready node
     releases.shift()(); await turn(); await s.ctl.tick();
     assert.deepEqual(started, ['slow', 'second', 'queued']);
     assert.ok(s.hub.last('slow', 'review'));
-  } finally { cleaning = true; for (const release of releases) release(); await tick; }
+  } finally { cleaning = true; for (const release of releases) release(); }
 });
 
-test('critical memory limits verification to one; queued verification does not burn attempts', async () => {
+test('critical memory limits verification to one; queued verification does not burn attempts', { timeout: 5000 }, async () => {
   const s = setup([mkNode('a'), mkNode('b'), mkNode('c')]);
   let critical = true;
   const ctl = createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher,
     throttle: { refresh: () => ({ enabled: true, limit: 3, phase: critical ? 'degraded' : 'normal', monitor: { level: critical ? 'critical' : 'normal' } }) } });
   await ctl.tick(); s.claimAll();
   for (const id of ['a', 'b', 'c']) s.receipt(id, 'dev', 'done');
-  const releases = []; const started = []; let cleaning = false; let finished = false;
+  const releases = []; const started = []; let cleaning = false;
   s.publisher.verify = input => cleaning ? Promise.resolve({ ok: true }) : new Promise(resolve => { started.push(input.nodeId); releases.push(() => resolve({ ok: true })); });
-  const tick = ctl.tick().then(() => { finished = true; });
   try {
-    await turn();
+    await ctl.tick(); // Verification remains pending under the critical-memory limit.
     assert.deepEqual(started, ['a']);
-    assert.equal(finished, true, 'critical memory queue must not block tick');
     await ctl.tick();
     assert.equal(s.runOf('b').attempt, 1);
     assert.equal(s.runOf('b').failures, 0);
@@ -164,17 +203,16 @@ test('critical memory limits verification to one; queued verification does not b
     assert.deepEqual(started, ['a', 'b'], 'existing verification stays alive, no new one starts');
     releases.shift()(); await turn(); await ctl.tick();
     assert.deepEqual(started, ['a', 'b', 'c']);
-  } finally { cleaning = true; for (const release of releases) release(); await tick; }
+  } finally { cleaning = true; for (const release of releases) release(); }
 });
 
-test('persisted verifying state recovers the exact SHA without republishing or retrying development', async () => {
+test('persisted verifying state recovers the exact SHA without republishing or retrying development', { timeout: 5000 }, async () => {
   const s = setup([mkNode('a')]);
   await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
   let release;
   s.publisher.verify = () => new Promise(resolve => { release = resolve; });
-  const tick = s.ctl.tick();
   try {
-    await turn();
+    await s.ctl.tick();
     const saved = s.store.getRun(s.root.runId).publish.nodes.a;
     assert.equal(saved.state, 'dev');
     assert.equal(saved.verifying?.commit, saved.commit);
@@ -186,7 +224,7 @@ test('persisted verifying state recovers the exact SHA without republishing or r
     assert.equal(s.publisher.calls.filter(call => call[0] === 'commitPr').length, 1);
     assert.equal(s.runOf('a').attempt, 1);
     assert.ok(s.hub.last('a', 'review'));
-  } finally { release?.({ ok: true }); await tick; }
+  } finally { release?.({ ok: true }); }
 });
 
 test('verify-failed retry includes bounded sanitized failure output, including secrets before the truncation edge', async () => {
@@ -203,13 +241,13 @@ test('verify-failed retry includes bounded sanitized failure output, including s
   assert.ok(!prompt.includes('old-output-marker'));
 });
 
-test('cancel does not release a slot while its asynchronous verifier is using it', async () => {
+test('cancel does not release a slot while its asynchronous verifier is using it', { timeout: 5000 }, async () => {
   const s = setup([mkNode('a')]);
   await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
   let release;
   s.publisher.verify = () => new Promise(resolve => { release = resolve; });
-  const tick = s.ctl.tick(); await turn();
   try {
+    await s.ctl.tick();
     s.ctl.cancel(); await s.ctl.tick();
     assert.equal(s.wip.calls.filter(call => call[0] === 'release').length, 0);
     assert.notEqual(s.ctl.snapshot().status, 'cancelled');
@@ -217,16 +255,16 @@ test('cancel does not release a slot while its asynchronous verifier is using it
     assert.equal(s.ctl.snapshot().status, 'cancelled');
     assert.equal(s.ctl.snapshot().nodes.a.verifying, undefined);
     assert.equal(s.hub.last('a', 'review'), undefined, 'late completion cannot dispatch a reviewer');
-  } finally { release?.({ ok: true }); await tick; }
+  } finally { release?.({ ok: true }); }
 });
 
-test('async infrastructure errors recover verification on the same attempt without republishing', async () => {
+test('async infrastructure errors recover verification on the same attempt without republishing', { timeout: 5000 }, async () => {
   const s = setup([mkNode('a')]);
   await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
   let reject;
   s.publisher.verify = () => new Promise((resolve, fail) => { reject = fail; });
-  const tick = s.ctl.tick(); await turn();
-  reject(new Error('verifier process unavailable')); await tick; await turn();
+  await s.ctl.tick();
+  reject(new Error('verifier process unavailable')); await turn();
   await s.ctl.tick();
   assert.match(s.ctl.snapshot().nodes.a.lastError, /verifier process unavailable/);
   assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');

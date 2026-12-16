@@ -955,7 +955,7 @@ test('安全边界补充：safeStorage 不可用 fail-closed、服务端撤销(4
   await desktopApp.tabManager.probeTab(conA.id);
   verifiedAt = new Date();
   serverA.setName('公司');
-  await desktopApp.notifier.pollConsole(conA.id);
+  await desktopApp.notifier.pollHealth(conA.id);
   assert.equal(desktopApp.tabManager.listTabs().find(tab => tab.consoleId === conA.id).name, '公司');
   assert.equal(store.getDeviceToken(conA.id), originalA);
 
@@ -1613,6 +1613,46 @@ test('P1-3 回归：Mac 解绑先撤销服务端令牌（原令牌立即 401、�
     headers: { 'x-device-token': otherDevice.deviceToken },
   });
   assert.equal(otherSessionRes.status, 200, '他设备令牌不得受本设备解绑影响');
+});
+
+test('迟到的解绑响应保留同一控制台的新绑定和标签', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ name: '重连测试台' });
+  t.after(async () => { await server.close(); });
+
+  const revokeStarted = Promise.withResolvers();
+  const revokeResponse = Promise.withResolvers();
+  const bindingStore = createBindingStore({
+    dir,
+    safeStorage: createFakeSafeStorage(),
+    fetchImpl(url, options) {
+      if (new URL(url).pathname !== '/api/mobile/revoke') return fetch(url, options);
+      revokeStarted.resolve();
+      return revokeResponse.promise;
+    },
+  });
+  await bindingStore.load();
+  const bind = () => bindingStore.bindConsole({ bindCode: server.createBinding().qrPayload, deviceName: 'Mac' });
+  const { console: original } = await bind();
+  const originalToken = bindingStore.getDeviceToken(original.id);
+  const fake = createFakeElectron();
+  const tabManager = createTabManager({ bindingStore, electron: fake.electron });
+  const notifier = createDesktopNotificationCenter({ bindingStore, tabManager, electron: fake.electron, pollIntervalMs: 0 });
+  const unbinding = notifier.unbindAndCleanup(original.id);
+  await revokeStarted.promise;
+
+  const { console: rebound } = await bind();
+  const replacementToken = bindingStore.getDeviceToken(rebound.id);
+  assert.equal(rebound.id, original.id);
+  assert.notEqual(replacementToken, originalToken);
+  tabManager.openTab(rebound.id);
+  revokeResponse.resolve(new Response('{}', { status: 401 }));
+
+  assert.equal((await unbinding).removed, false);
+  assert.equal(bindingStore.getDeviceToken(rebound.id), replacementToken);
+  assert.ok(tabManager.getTab(rebound.id));
+  assert.equal(fake.partitions.get(rebound.partition).clearedStorageCount, 0);
 });
 
 test('P1-2 回归：会话通知携带真实 sessionType（normal/design），且关闭标签后点击通知冷开重连须等 did-finish-load 后再派发路由', async t => {

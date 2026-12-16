@@ -237,9 +237,9 @@ test('claimed 超时巡检：节点已派发但 worker 未接单超阈值 → �
   await s.ctl.tick(); s.claimAll(); // 派发并被 worker 接单 → claimed，但 worker 不回执
   assert.equal(s.runOf('a').status, 'claimed');
   // 未达阈值不报（now 只比 since 晚 1ms）
-  assert.deepEqual(findDagClaimedStalls(s.store.listRuns(), { now: Date.now() + 1 }), []);
+  assert.deepEqual(await findDagClaimedStalls(s.store.listRuns(), { now: Date.now() + 1 }), []);
   // 超阈值报
-  const stalled = findDagClaimedStalls(s.store.listRuns(), { now: Date.now() + CLAIMED_STALL_THRESHOLD_MS });
+  const stalled = await findDagClaimedStalls(s.store.listRuns(), { now: Date.now() + CLAIMED_STALL_THRESHOLD_MS });
   assert.equal(stalled.length, 1);
   assert.equal(stalled[0].nodeId, 'a');
   assert.equal(stalled[0].state, 'dev');
@@ -260,7 +260,7 @@ test('claimed 超时巡检：终态/新 run 不误报', async () => {
   // dev run 已 done（终态），review run claimed 未达阈值 → 都不报
   assert.equal(s.runOf('a').status, 'done');
   assert.equal(s.runOf('a', 'review').status, 'claimed');
-  assert.deepEqual(findDagClaimedStalls(s.store.listRuns(), { now: Date.now() + 1000 }), [], '终态+未达阈值不报');
+  assert.deepEqual(await findDagClaimedStalls(s.store.listRuns(), { now: Date.now() + 1000 }), [], '终态+未达阈值不报');
 });
 
 test('claimed 超时巡检：异项目同 nodeId 的 claimed run 不误取', async () => {
@@ -270,7 +270,7 @@ test('claimed 超时巡检：异项目同 nodeId 的 claimed run 不误取', asy
   const other = s.store.createRun({ project: '/other', planId: 'p9', planDigest: 'd', nodeId: 'a', role: 'dev', nodes: s.root.nodes, confirmedActionIds: ['run-tests'], confirm: true });
   // 异项目 run 也是 claimed 状态，slot 用空闲的 2
   s.store.claim(other.runId, { slot: 2, expectedAdvanceId: 'x' });
-  const stalled = findDagClaimedStalls(s.store.listRuns(), { now: Date.now() + CLAIMED_STALL_THRESHOLD_MS });
+  const stalled = await findDagClaimedStalls(s.store.listRuns(), { now: Date.now() + CLAIMED_STALL_THRESHOLD_MS });
   assert.equal(stalled.length, 1);
   assert.equal(stalled[0].runId, s.root.runId, '报的是本链 run，不是异项目 run');
   const ownDevRun = s.store.listRuns().find(r => r.project === '/proj' && r.nodeId === 'a' && r.role === 'dev');
@@ -497,7 +497,7 @@ test('sweep：不同链互不影响冷却', async () => {
   assert.equal(posted.length, 2, '两条不同的链各叫一次');
 });
 
-test('worker 存活探测：按 hub 轮次号找 worker 运行目录，看最新文件时间判断是否还在跑', () => {
+test('worker 存活探测：按 hub 轮次号找 worker 运行目录，看最新文件时间判断是否还在跑', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'worker-home-'));
   const dir = path.join(home, 'worker', 'runs', '26005-1');
   mkdirSync(dir, { recursive: true });
@@ -508,16 +508,16 @@ test('worker 存活探测：按 hub 轮次号找 worker 运行目录，看最新
   utimesSync(log, at, at);
   utimesSync(dir, at, at);
   const alive = createWorkerActivityProbe({ home, now: () => now });
-  assert.equal(alive({ hub: { hubRun: 26005 } }).active, true, '一分钟前还在写输出 → 活跃');
+  assert.equal((await alive({ hub: { hubRun: 26005 } })).active, true, '一分钟前还在写输出 → 活跃');
 
   const stale = new Date(now - WORKER_ACTIVITY_WINDOW_MS - 60_000);
   utimesSync(log, stale, stale);
   utimesSync(dir, stale, stale);
   const idle = createWorkerActivityProbe({ home, now: () => now });
-  assert.equal(idle({ hub: { hubRun: 26005 } }).active, false, '超过窗口没有新输出 → 不算活跃');
+  assert.equal((await idle({ hub: { hubRun: 26005 } })).active, false, '超过窗口没有新输出 → 不算活跃');
 
-  assert.equal(alive({ hub: {} }), null, '没有轮次号 → 未知');
-  assert.deepEqual(alive({ hub: { hubRun: 999999 } }), { active: false, at: null }, '有轮次号但没有 worker 目录 → 无证据');
+  assert.equal(await alive({ hub: {} }), null, '没有轮次号 → 未知');
+  assert.deepEqual(await alive({ hub: { hubRun: 999999 } }), { active: false, at: null }, '有轮次号但没有 worker 目录 → 无证据');
   assert.equal(createWorkerActivityProbe({})({ hub: { hubRun: 26005 } }), null, '没有运行目录时不做探测');
 });
 
@@ -526,14 +526,14 @@ test('claimed 超时巡检：worker 仍在写输出时不误报，输出停滞�
   await s.ctl.tick(); s.claimAll();
   const runs = s.store.listRuns();
   const due = Date.now() + CLAIMED_STALL_THRESHOLD_MS;
-  assert.deepEqual(findDagClaimedStalls(runs, { now: due, workerActivity: () => ({ active: true, at: Date.now() }) }), [],
+  assert.deepEqual(await findDagClaimedStalls(runs, { now: due, workerActivity: () => ({ active: true, at: Date.now() }) }), [],
     'worker 活着就不叫醒调度会话');
 
-  const stale = findDagClaimedStalls(runs, { now: due, workerActivity: () => ({ active: false, at: due - 40 * 60_000 }) });
+  const stale = await findDagClaimedStalls(runs, { now: due, workerActivity: () => ({ active: false, at: due - 40 * 60_000 }) });
   assert.equal(stale.length, 1);
   assert.match(stale[0].error, /最后一次输出在 40 分钟前/);
 
-  const unknown = findDagClaimedStalls(runs, { now: due, workerActivity: () => null });
+  const unknown = await findDagClaimedStalls(runs, { now: due, workerActivity: () => null });
   assert.equal(unknown.length, 1, '看不到存活证据时按原口径上报');
   assert.match(unknown[0].error, /claimed.*未回执/);
 });
@@ -544,7 +544,7 @@ test('claimed 超时巡检：sweep 把存活探测透传下去，worker 活着�
   const posted = [];
   const post = async e => { posted.push(e); return { event: 1 }; };
   const due = Date.now() + CLAIMED_STALL_THRESHOLD_MS;
-  await sweepDagStalls({ runs: s.store.listRuns(), post, sent: new Set(), now: due, workerActivity: () => ({ active: true, at: due }) });
+  await sweepDagStalls({ runs: s.store.listRuns(), post, sent: new Set(), now: due, workerActivity: async () => ({ active: true, at: due }) });
   assert.equal(posted.filter(e => e.id.includes('dag-stall')).length, 0);
   await sweepDagStalls({ runs: s.store.listRuns(), post, sent: new Set(), now: due, workerActivity: () => null });
   assert.equal(posted.filter(e => e.id.includes('dag-stall')).length, 1, '无证据时照常投递');

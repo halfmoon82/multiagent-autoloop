@@ -406,7 +406,7 @@ export function createBindingStore({
       return { console: toPublicConsole(nextEntry), created: existingIndex < 0 };
     },
 
-    async verifyConsoleSession(consoleId) {
+    async verifyConsoleSession(consoleId, { probe = false } = {}) {
       const entry = findEntry(consoleId);
       const token = entry ? vault.get(entry.id) : null;
       if (!entry || !token) {
@@ -415,7 +415,7 @@ export function createBindingStore({
       try {
         const { response, data } = await fetchJsonWithTimeout(
           fetchImpl,
-          new URL('/api/mobile/session', entry.origin).toString(),
+          new URL(probe ? '/api/mobile/session?probe=1' : '/api/mobile/session', entry.origin).toString(),
           {
             method: 'GET',
             headers: {
@@ -424,7 +424,7 @@ export function createBindingStore({
               'x-device-token': token,
             },
           },
-          timeoutMs,
+          probe ? Math.min(timeoutMs, 2500) : timeoutMs,
         );
         if (response.status === 401) {
           return { ok: false, status: 401, revoked: true, error: '设备授权已失效，请重新绑定' };
@@ -435,6 +435,9 @@ export function createBindingStore({
         if (findEntry(consoleId) !== entry || vault.get(entry.id) !== token) {
           return { ok: false, status: null, offline: true, error: '绑定已变更，请重试' };
         }
+        if (probe && !data?.device) return { ok: false, status: response.status, offline: true, error: '控制台探活响应无效' };
+        const previousName = entry.name;
+        const previousNameFromHost = entry.nameFromHost;
         if (typeof data?.consoleName === 'string' && data.consoleName.trim()) {
           entry.name = sanitizeConsoleName(data.consoleName, entry.origin, 60);
           entry.nameFromHost = true;
@@ -442,8 +445,12 @@ export function createBindingStore({
           entry.name = sanitizeConsoleName('', entry.origin);
           entry.nameFromHost = false;
         }
-        entry.lastActiveAt = now().toISOString();
-        flushMeta();
+        const at = now();
+        if (!probe || at.getTime() - (Date.parse(entry.lastActiveAt) || 0) >= 60_000
+          || entry.name !== previousName || entry.nameFromHost !== previousNameFromHost) {
+          entry.lastActiveAt = at.toISOString();
+          flushMeta();
+        }
         return { ok: true, status: 200, device: data?.device || null, consoleName: entry.name };
       } catch (error) {
         return { ok: false, status: null, offline: true, error: error?.message || '网络超时，正在自动重连' };
@@ -507,6 +514,7 @@ export function createBindingStore({
         }
       }
 
+      if (findEntry(consoleId) !== entry) return { removed: false, id: consoleId, origin: null, partition: null };
       const snapshotConsoles = state.consoles;
       state.consoles = state.consoles.filter(item => item.id !== entry.id);
       try {
