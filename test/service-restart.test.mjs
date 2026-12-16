@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { createRestartManager, createSystemAdapter, isRestartActive, judgeHub, judgeSessions, readRecord, restartDir, runRestart } from '../src/service-restart.mjs';
+import { createRestartManager, createSystemAdapter, isRestartActive, judgeHub, judgeSessions, publicRestartRecord, readRecord, restartDir, runRestart } from '../src/service-restart.mjs';
 import { fakeHub, json, close } from './helpers.mjs';
 
 mkdirSync(path.resolve('test-results'), { recursive: true });
@@ -256,6 +256,21 @@ test('Hub restart is blocked while other processes run under its supervision uni
   assert.equal((await solo.adapter.identify('hub')).ok, true);
 });
 
+test('Hub detects a worker that starts while launchd supervision is being resolved', async t => {
+  let workerStarted = false;
+  const { adapter } = darwinAdapter(t, { handlers: {
+    ps: () => '300 1\n' + (workerStarted ? '310 300\n' : ''),
+    launchctl: args => {
+      if (!args[1].endsWith('svc.hub')) return '';
+      workerStarted = true;
+      return '\tpid = 300\n';
+    },
+  } });
+  const found = await adapter.identify('hub');
+  assert.equal(found.ok, false);
+  assert.match(found.reason, /worker/);
+});
+
 test('an idle Hub under a wrapper can restart and verify its new listener', async t => {
   const { root, adapter } = await wrappedHub(t);
   const manager = createRestartManager({ root, preflight: adapter.preflight, handoff: record =>
@@ -343,6 +358,24 @@ test('systemd recognizes a wrapper chain only when it reaches the unit MainPID',
   assert.equal((await adapter.identify('hub')).ok, false);
   const forced = await adapter.identify('hub', { force: true });
   assert.deepEqual(forced.interrupted, ['Hub 监管单元进程 PID 300']);
+});
+
+test('Hub detects a worker that starts while systemd resolves the wrapper MainPID', async t => {
+  const cgroup = '/user.slice/user-501.slice/user@501.service/app.slice/svc.hub.service';
+  let workerStarted = false;
+  const adapter = createSystemAdapter({
+    root: tempRoot(t), config: { hubUrl: 'http://127.0.0.1:3350' }, platform: 'linux',
+    exec: fakeExec({ lsof: '301\n', ps: () => '300 1\n301 300\n' + (workerStarted ? '310 301\n' : ''),
+      systemctl: () => { workerStarted = true; return '300\n'; } }, []),
+    readSystemFile: file => {
+      if (file === '/proc/301/cgroup') return `0::${cgroup}\n`;
+      if (file === `/sys/fs/cgroup${cgroup}/cgroup.procs`) return '300\n301\n' + (workerStarted ? '310\n' : '');
+      return null;
+    },
+  });
+  const found = await adapter.identify('hub');
+  assert.equal(found.ok, false);
+  assert.deepEqual(found.items, ['Hub 监管单元进程 PID 310']);
 });
 
 // 2026-12-07 主人定：标准安装 `agent-autoloop up` 让 Hub 与 worker 同进程；空闲门禁通过即允许连同 worker 一起重启。
@@ -464,13 +497,22 @@ test('verify never reports success while the old process still answers', async t
   assert.match(result.reason, /超时/);
 });
 
-test('verify rejects a new listener that stays under a different supervision unit or directory', async t => {
+test('verify records a supervision or directory mismatch with private process details', async t => {
+  const oldCwd = `/app/${'workspace/'.repeat(30)}console`;
   const { adapter } = darwinAdapter(t, { extra: { verifyTimeoutMs: 300, fetchImpl: async () => ({ ok: true }) }, handlers: {
     lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('cwd') ? 'n/elsewhere\n' : '',
   } });
-  const result = await adapter.verify('console', { ...identity, unit: 'svc.expected', pid: 99 });
-  assert.equal(result.ok, false);
-  assert.match(result.reason, /超时.*不符.*期望.*svc\.expected.*\/app.*99.*实际.*svc\.console.*\/elsewhere.*100/);
+  const expected = { ...identity, unit: 'svc.expected', cwd: oldCwd, pid: 99 };
+  const preflight = async () => ({ ok: true, identity: expected });
+  const { root, operationId } = await handedOff(t, preflight);
+  const done = await runRestart({ root, operationId, deps: deps({ preflight, verify: adapter.verify }) });
+  assert.equal(done.phase, 'failed');
+  const record = await readRecord(root, operationId);
+  assert.match(record.reason, /超时.*不符.*期望.*svc\.expected.*\/app.*99.*实际.*svc\.console.*\/elsewhere.*100/);
+  assert.ok(record.reason.includes(oldCwd));
+  const publicRecord = publicRestartRecord(record);
+  assert.match(publicRecord.reason, /超时.*不符/);
+  assert.doesNotMatch(JSON.stringify(publicRecord), /svc\.(?:expected|console)|\/app|\/elsewhere|PID/);
 });
 
 test('verify 认得出 lsof 在非 UTF-8 环境下转义的中文目录（2026-12-12 控制台重启实况）', async t => {
