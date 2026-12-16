@@ -550,12 +550,8 @@ export function mount(ctx) {
   bannerRetry.addEventListener('click', () => { void reload(); });
   banner.appendChild(bannerRetry);
 
-  // 头部「＋」：纯图标，打开新建项目 bottom sheet（aria-label/title 均为「新建项目」）；旁边提供「管理项目」（添加已有 / 移出列表）。
-  const projectManageBtn = node('button', {
-    type: 'button', className: 'sessions-project-manage-btn',
-    text: '管理项目',
-    attrs: { 'aria-label': '管理项目', title: '管理项目（添加已有或移出列表）', 'data-action': 'manage-projects' },
-  });
+  // 头部「＋」：纯图标，打开新建项目 bottom sheet（aria-label/title 均为「新建项目」）。
+  // 「管理项目」只在顶部全局入口出现（project-filter），会话页不再重复放。
   const projectCreateBtn = node('button', {
     type: 'button', className: 'sessions-project-create-btn icon-btn',
     attrs: { 'aria-label': '新建项目', title: '新建项目', 'data-action': 'new-project' },
@@ -564,7 +560,6 @@ export function mount(ctx) {
     node('p', { className: 'eyebrow', text: 'SESSIONS' }),
     node('h1', { className: 'page-title', text: '会话管理' }),
     node('p', { className: 'page-subtitle', text: '对话、调度与 PRD 设计，各就其位。' }),
-    projectManageBtn,
     projectCreateBtn,
   ]);
   const newButton = node('button', { type: 'button', className: 'sessions-new-btn primary-btn full-btn', text: '＋ 新建会话' });
@@ -757,13 +752,7 @@ export function mount(ctx) {
   ]);
 
   const newProjects = node('select', { className: 'sessions-project-select', attrs: { 'aria-label': '项目工作区' } });
-  const newManageProjectsBtn = node('button', {
-    type: 'button',
-    className: 'sessions-new-manage-projects-btn',
-    text: '管理项目（添加已有 / 移出列表）',
-    attrs: { 'data-action': 'manage-projects' },
-  });
-  const newProjectsBox = node('div', { className: 'sessions-new-project-row' }, [newProjects, newManageProjectsBtn]);
+  const newProjectsBox = node('div', { className: 'sessions-new-project-row' }, [newProjects]);
   const newPrompt = node('textarea', {
     className: 'sessions-new-prompt',
     attrs: { rows: '2', placeholder: '例如：设计移动端控制台并拆解产品需求…', 'aria-label': '首轮提示词' },
@@ -2411,8 +2400,7 @@ export function mount(ctx) {
       ctx.hooks.projectFilter.openManage('list');
     }
   };
-  projectManageBtn.addEventListener('click', openRemoteProjectManage);
-  newManageProjectsBtn.addEventListener('click', openRemoteProjectManage);
+  // 管理项目入口统一在顶部，会话页不再挂监听。
   window.addEventListener('autoloop:projects-changed', () => {
     void ctx.client.api('projects').then(result => {
       if (!Array.isArray(result?.projects)) return;
