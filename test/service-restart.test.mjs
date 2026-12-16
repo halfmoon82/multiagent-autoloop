@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import net from 'node:net';
 import path from 'node:path';
 import { createRestartManager, createSystemAdapter, isRestartActive, judgeHub, judgeSessions, readRecord, restartDir, runRestart } from '../src/service-restart.mjs';
+import { fakeHub, json, close } from './helpers.mjs';
 
 mkdirSync(path.resolve('test-results'), { recursive: true });
 const tempRoot = t => {
@@ -208,6 +209,34 @@ function darwinAdapter(t, { handlers = {}, upPid, extra = {} } = {}) {
   return { root, home, tmpdir, adapter, calls };
 }
 
+async function fakeHubConfig(t, runs = []) {
+  const { url, server } = await fakeHub((req, res) => json(res, { runs }));
+  t.after(() => close(server));
+  return { hubUrl: url, ownerKey: 'fixture-key' };
+}
+
+async function wrappedHub(t, { initialWorkers = [], recheckWorkers = [], runs = [], sessions = [] } = {}) {
+  const config = await fakeHubConfig(t, runs);
+  const hubPort = new URL(config.hubUrl).port;
+  let workers = initialWorkers;
+  let jobPid = 300;
+  const handlers = {
+    lsof: args => args.includes('cwd') ? 'n/app\n' : args.includes(`-iTCP:${hubPort}`) ? `${jobPid + 1}\n` : '',
+    ps: () => `1 0\n${jobPid} 1\n${jobPid + 1} ${jobPid}\n${workers.map(pid => `${pid} ${jobPid + 1}`).join('\n')}\n`,
+    launchctl: args => {
+      if (args[0] === 'print' && args[1].endsWith('svc.hub')) return `\tpid = ${jobPid}\n\tenvironment = {\n\t\tTOKEN => fake-launchd-secret\n\t}\n`;
+      if (args[0] === 'kickstart') { jobPid += 100; workers = []; }
+      return '';
+    },
+  };
+  return darwinAdapter(t, { handlers, extra: {
+    config,
+    readSessions: () => { workers = recheckWorkers; return sessions; },
+    fetchImpl: async () => ({ ok: true }),
+    verifyTimeoutMs: 100,
+  } });
+}
+
 test('launchd identity binds the listener to exactly one LaunchAgent', async t => {
   const { adapter } = darwinAdapter(t);
   const found = await adapter.identify('console');
@@ -225,6 +254,95 @@ test('Hub restart is blocked while other processes run under its supervision uni
   assert.match((await darwinAdapter(t).adapter.identify('hub')).reason, /worker/);
   const solo = darwinAdapter(t, { handlers: { ps: '  1 0\n 300 1\n' } });
   assert.equal((await solo.adapter.identify('hub')).ok, true);
+});
+
+test('an idle Hub under a wrapper can restart and verify its new listener', async t => {
+  const { root, adapter } = await wrappedHub(t);
+  const manager = createRestartManager({ root, preflight: adapter.preflight, handoff: record =>
+    runRestart({ root, operationId: record.operationId, deps: deps({
+      preflight: adapter.preflight, restart: adapter.restart, verify: adapter.verify,
+    }) }) });
+  const done = await manager.start({ target: 'hub', requestId: 'wrapped-hub' });
+  assert.equal(done.phase, 'succeeded', done.reason);
+  assert.equal(done.identity.pid, 301);
+  assert.equal(done.newPid, 401);
+});
+
+test('force audits workers from both checks even when Hub and console report idle', async t => {
+  const { root, adapter } = await wrappedHub(t, { initialWorkers: [310], recheckWorkers: [310, 311] });
+  const manager = createRestartManager({ root, preflight: adapter.preflight, handoff: async () => {} });
+  const blocked = await manager.start({ target: 'hub', requestId: 'normal' });
+  assert.equal(blocked.phase, 'blocked');
+  assert.match(blocked.reason, /worker/);
+  assert.deepEqual(blocked.blockers, ['Hub 监管单元进程 PID 310']);
+  const forced = await manager.start({ target: 'hub', requestId: 'forced', force: true });
+  assert.equal(forced.phase, 'handoff', forced.reason);
+  assert.deepEqual(forced.interrupted, ['Hub 监管单元进程 PID 310']);
+  const restart = async identity => {
+    const current = await readRecord(root, forced.operationId);
+    assert.deepEqual(current.interrupted, ['Hub 监管单元进程 PID 310', 'Hub 监管单元进程 PID 311']);
+    await adapter.restart(identity);
+  };
+  const done = await runRestart({ root, operationId: forced.operationId, deps: deps({
+    preflight: adapter.preflight, restart, verify: adapter.verify,
+  }) });
+  assert.equal(done.phase, 'succeeded', done.reason);
+  assert.deepEqual(done.interrupted, ['Hub 监管单元进程 PID 310', 'Hub 监管单元进程 PID 311']);
+  assert.doesNotMatch(JSON.stringify(done), /fake-launchd-secret/);
+});
+
+test('force caps the interruption list and reports the exact deduplicated total across both checks', async t => {
+  const { root, adapter } = await wrappedHub(t, {
+    initialWorkers: Array.from({ length: 22 }, (_, index) => 310 + index),
+    recheckWorkers: [310, 331, 332],
+    runs: [{ id: 7, state: 'claimed' }],
+    sessions: [{ prompt: '测试会话', status: 'running' }],
+  });
+  const manager = createRestartManager({ root, preflight: adapter.preflight, handoff: async () => {} });
+  const forced = await manager.start({ target: 'hub', requestId: 'many-workers', force: true });
+  assert.equal(forced.phase, 'handoff', forced.reason);
+  assert.equal(forced.interrupted.length, 20);
+  assert.match(forced.interrupted.at(-1), /共 24 项/);
+  const done = await runRestart({ root, operationId: forced.operationId, deps: deps({ preflight: adapter.preflight }) });
+  assert.equal(done.phase, 'succeeded', done.reason);
+  assert.equal(done.interrupted.length, 20);
+  assert.deepEqual(done.interrupted.slice(0, 2), ['Hub run #7（claimed）', '会话「测试会话」（running）']);
+  assert.match(done.interrupted.at(-1), /共 25 项/);
+});
+
+test('force still refuses missing or ambiguous supervision and multiple listeners', async t => {
+  for (const [handlers, reason] of [
+    [{ launchctl: '' }, /未找到唯一/],
+    [{ launchctl: args => args[0] === 'print' ? '\tpid = 300\n' : '' }, /未找到唯一/],
+    [{ lsof: '300\n301\n' }, /多个监听进程/],
+  ]) {
+    const { adapter } = darwinAdapter(t, { handlers });
+    const check = await adapter.preflight('hub', { force: true });
+    assert.equal(check.ok, false);
+    assert.match(check.reason, reason);
+  }
+});
+
+test('systemd recognizes a wrapper chain only when it reaches the unit MainPID', async t => {
+  const cgroup = '/user.slice/user-501.slice/user@501.service/app.slice/svc.hub.service';
+  const calls = [];
+  let mainPid = 300;
+  const adapter = createSystemAdapter({
+    root: tempRoot(t), config: { hubUrl: 'http://127.0.0.1:3350' }, platform: 'linux',
+    exec: fakeExec({ lsof: '301\n', ps: '300 200\n301 300\n', systemctl: () => `${mainPid}\n` }, calls),
+    readSystemFile: file => ({
+      '/proc/301/cgroup': `0::${cgroup}\n`,
+      [`/sys/fs/cgroup${cgroup}/cgroup.procs`]: '300\n301\n',
+    })[file] ?? null,
+  });
+  const wrapped = await adapter.identify('hub');
+  assert.equal(wrapped.ok, true, wrapped.reason);
+  assert.equal(wrapped.identity.unit, 'svc.hub.service');
+  assert.deepEqual(calls.find(([file]) => file === 'systemctl'), ['systemctl', '--user', 'show', '--property=MainPID', '--value', '--', 'svc.hub.service']);
+  mainPid = 200;
+  assert.equal((await adapter.identify('hub')).ok, false);
+  const forced = await adapter.identify('hub', { force: true });
+  assert.deepEqual(forced.interrupted, ['Hub 监管单元进程 PID 300']);
 });
 
 // 2026-12-07 主人定：标准安装 `agent-autoloop up` 让 Hub 与 worker 同进程；空闲门禁通过即允许连同 worker 一起重启。
@@ -313,7 +431,8 @@ test('a failed executor bootstrap records the real reason immediately and frees 
 
 // 同实证：bootstrap 成功但执行者未认领时，立刻附执行者任务诊断落失败并释放锁，迟到的执行者不会再动作。
 test('an unclaimed handoff fails fast with executor job diagnostics', async t => {
-  const { root, adapter } = darwinAdapter(t, { handlers: { launchctl: args => args[0] === 'print' && args[1].includes('restart.') ? 'state = not running\n\tlast exit code = 78\n' : '' } });
+  const { root, adapter } = darwinAdapter(t, { handlers: { launchctl: args => args[0] === 'print' && args[1].includes('restart.')
+    ? 'environment = {\n\tTOKEN => fake-launchd-secret\n}\nstate = not running\n\tlast exit code = 78\n' : '' } });
   const operationId = '12345678-1234-1234-1234-123456789abc';
   mkdirSync(path.join(restartDir(root), 'active'), { recursive: true });
   writeFileSync(path.join(restartDir(root), `${operationId}.json`), JSON.stringify({ operationId, requestId: 'request-1', target: 'console', phase: 'handoff', createdAt: new Date().toISOString(), identity }));
@@ -322,6 +441,7 @@ test('an unclaimed handoff fails fast with executor job diagnostics', async t =>
   assert.equal(record.phase, 'failed');
   assert.equal(record.stage, 'handoff');
   assert.match(record.reason, /last exit code = 78/);
+  assert.doesNotMatch(record.reason, /fake-launchd-secret/);
   assert.equal(existsSync(path.join(restartDir(root), 'active')), false);
   // 迟到的执行者看到记录已终结，直接返回，不会认领也不会重启。
   const late = await runRestart({ root, operationId, deps: { graceMs: 0, escapeEvidence: async () => ({ ok: true }), preflight: idle, restart: async () => { throw new Error('不应重启'); }, verify: async () => ({ ok: true, pid: 1 }) } });
@@ -348,16 +468,17 @@ test('verify rejects a new listener that stays under a different supervision uni
   const { adapter } = darwinAdapter(t, { extra: { verifyTimeoutMs: 300, fetchImpl: async () => ({ ok: true }) }, handlers: {
     lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('cwd') ? 'n/elsewhere\n' : '',
   } });
-  const result = await adapter.verify('console', { ...identity, pid: 99 });
+  const result = await adapter.verify('console', { ...identity, unit: 'svc.expected', pid: 99 });
   assert.equal(result.ok, false);
-  assert.match(result.reason, /超时.*不符/);
+  assert.match(result.reason, /超时.*不符.*期望.*svc\.expected.*\/app.*99.*实际.*svc\.console.*\/elsewhere.*100/);
 });
 
 test('verify 认得出 lsof 在非 UTF-8 环境下转义的中文目录（2026-12-12 控制台重启实况）', async t => {
   // 执行者是 launchd 一次性任务，环境里没有 LANG：lsof 会把 /Volumes/Storage/auto调度 打成
   // \xe8\xb0\x83\xe5\xba\xa6 这种转义形式；直接与识别时读到的原样路径比较永远不等，
   // 于是「重启其实成功了」被判成不符，三次有界重试后整单记 failed（本次实况）。
-  const { adapter } = darwinAdapter(t, { extra: { verifyTimeoutMs: 4000, fetchImpl: async () => ({ ok: true }) }, handlers: {
+  const config = await fakeHubConfig(t);
+  const { adapter } = darwinAdapter(t, { extra: { config, verifyTimeoutMs: 4000, fetchImpl: async () => ({ ok: true }) }, handlers: {
     lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('cwd') ? 'n/Volumes/Storage/auto\\xe8\\xb0\\x83\\xe5\\xba\\xa6\n' : '',
   } });
   const result = await adapter.verify('console', { ...identity, pid: 99, cwd: '/Volumes/Storage/auto调度' });
@@ -376,7 +497,8 @@ test('verify waits out a listener still registering with launchd/lsof (2026-12-1
   // 重启后第一秒：pid 已换、launchctl 能查到单元，但 lsof 的 cwd 还读不到/仍是旧值；
   // 旧实现当场返回「不符」，外部重试遂反复重启（约 3 小时）。现在应继续等到一致再判成功。
   let cwdQueries = 0;
-  const { adapter } = darwinAdapter(t, { extra: { verifyTimeoutMs: 4000, fetchImpl: async () => ({ ok: true }) }, handlers: {
+  const config = await fakeHubConfig(t);
+  const { adapter } = darwinAdapter(t, { extra: { config, verifyTimeoutMs: 4000, fetchImpl: async () => ({ ok: true }) }, handlers: {
     lsof: args => args.includes('-iTCP:50761') ? '100\n' : args.includes('cwd') ? (++cwdQueries === 1 ? 'p1\nn/elsewhere\n' : 'p1\nn/app\n') : '',
   } });
   const result = await adapter.verify('console', { ...identity, pid: 99 });
@@ -416,7 +538,10 @@ test('the detached executor completes the restart after the host and its group a
   const { root, port, oldPid } = await startFake(t, 'safe');
   const accepted = await fetch(`http://127.0.0.1:${port}/restart`).then(r => r.json());
   assert.ok(['accepted', 'restarting', 'verifying', 'succeeded'].includes(accepted.phase));
-  const done = await waitFor(async () => { const record = await readRecord(root, accepted.operationId); return ['succeeded', 'failed'].includes(record?.phase) && record; });
+  const done = await waitFor(async () => {
+    const record = await readRecord(root, accepted.operationId);
+    return ['succeeded', 'failed'].includes(record?.phase) && !isRestartActive(root) && record;
+  });
   assert.equal(done?.phase, 'succeeded', JSON.stringify(done));
   assert.notEqual(done.newPid, oldPid);
   assert.throws(() => process.kill(oldPid, 0));
