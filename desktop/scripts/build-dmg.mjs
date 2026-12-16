@@ -42,12 +42,14 @@ const REPO_ROOT = path.resolve(DESKTOP_ROOT, '..');
 export const DEFAULT_MAX_DMG_BYTES = 300 * 1024 * 1024;
 export const DEFAULT_DMG_NAME = 'NoMoTo-macOS-arm64.dmg';
 export const DESKTOP_BUNDLE_ID = 'cool.autoloop.nomoto.desktop';
+export const MIN_ELECTRON_MAJOR = 42;
 export const DEFAULT_OUT_DIR = path.resolve(process.env.NOMOTO_DMG_OUT_DIR || path.join(REPO_ROOT, 'outputs'));
 
 const REQUIRED_DESKTOP_FILES = Object.freeze([
   'package.json',
   'src/main.mjs',
   'src/notifications.mjs',
+  'src/unread-store.mjs',
   'src/preload.mjs',
   'src/binding-store.mjs',
   'src/shell.html',
@@ -78,6 +80,8 @@ const FORBIDDEN_EXACT_FILES = new Set([
   'platform-models.json',
   'closeouts.jsonl',
   'fix-ledger.jsonl',
+  'notification-delivery-log.json',
+  'unread-notifications.json',
   'master.key',
   '.npmrc',
   '.netrc',
@@ -333,6 +337,41 @@ function resolveElectronApp({ sourceDir, electronAppPath, allowAutoElectron = tr
   throw new Error(
     '未找到 Apple Silicon (arm64) Electron.app 运行时：请先在 desktop 目录准备 Electron 依赖或通过 --electron-app 指定路径，禁止静默产出空壳坏包',
   );
+}
+
+export function verifyElectronRuntimeVersion(electronAppPath, { minMajor = MIN_ELECTRON_MAJOR } = {}) {
+  const absApp = path.resolve(electronAppPath);
+  const candidates = [];
+  const plistPath = path.join(absApp, 'Contents/Info.plist');
+  if (existsSync(plistPath)) {
+    const plistJson = runTool('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath], '读取 Electron.app Info.plist 版本');
+    const parsed = JSON.parse(plistJson.stdout || '{}');
+    const plistVer = String(parsed.CFBundleShortVersionString || parsed.CFBundleVersion || '').trim();
+    if (plistVer) candidates.push({ source: 'Info.plist', raw: plistVer });
+  }
+  const siblingVersionFile = path.join(path.dirname(absApp), 'version');
+  if (existsSync(siblingVersionFile) && statSync(siblingVersionFile).isFile()) {
+    const fileVer = readFileSync(siblingVersionFile, 'utf8').trim();
+    if (fileVer) candidates.push({ source: 'version', raw: fileVer });
+  }
+  if (!candidates.length) {
+    throw new Error(`无法识别 Electron.app 运行时版本（要求主版本 >= ${minMajor} 以启用 UNUserNotificationCenter 新通知通道）`);
+  }
+  let resolvedVersion = '';
+  for (const item of candidates) {
+    const match = /^v?(\d+)\.\d+/.exec(item.raw);
+    if (!match) {
+      throw new Error(`Electron.app (${item.source}) 版本格式无效：${item.raw}（要求主版本 >= ${minMajor}）`);
+    }
+    const major = Number.parseInt(match[1], 10);
+    if (!Number.isFinite(major) || major < minMajor) {
+      throw new Error(
+        `Electron 运行时版本过低（${item.source}=${item.raw}）：要求主版本 >= ${minMajor} 以启用 UNUserNotificationCenter，拒绝使用旧版 NSUserNotificationCenter 打包`,
+      );
+    }
+    if (!resolvedVersion) resolvedVersion = item.raw.replace(/^v/, '');
+  }
+  return resolvedVersion;
 }
 
 function setPlistStrings(plistPath, entries, jsonEntries = {}) {
@@ -603,12 +642,13 @@ export function buildDmg({
       };
     }
 
-    // 4) 解析并核验 Apple Silicon (arm64) Electron.app 运行时
+    // 4) 解析并核验 Apple Silicon (arm64) Electron.app 运行时与主版本（>= 42，UNUserNotificationCenter）
     const resolvedElectronApp = resolveElectronApp({
       sourceDir: resolvedSource,
       electronAppPath,
       allowAutoElectron,
     });
+    verifyElectronRuntimeVersion(resolvedElectronApp);
     verifyArm64Binary(path.join(resolvedElectronApp, 'Contents/MacOS/Electron'));
 
     // 5) 使用 ditto 保留 Framework 内部符号链接构建 NoMoTo.app 与 DMG 拖拽卷目录

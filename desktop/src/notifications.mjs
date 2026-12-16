@@ -508,10 +508,110 @@ export function normalizeDesktopNotificationRoute(payload, { consoleOrigin = '' 
   return { ok: true, view, route, targetUrl };
 }
 
-// 构造注入控制台页面的路由派发脚本：页面已就绪时立即单次派发；监听尚未挂载时保留 pending 并在 DOMContentLoaded/load 后补发且不重复。
+// 构造注入控制台页面的路由派发脚本：页面已就绪时立即单次派发并捕获 window.__nomotoRouteNotification 结构化返回值；
+// 监听尚未挂载时保留 pending 并在 DOMContentLoaded/load 或 nomoto:notification-route 后单次补发且不重复调用。
 export function buildNotificationRouteScript(payload) {
   const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
-  return `(() => { const payload = ${serialized}; window.__nomotoPendingNotificationRoute = payload; const dispatchOnce = () => { if (window.__nomotoPendingNotificationRoute !== payload) return false; window.dispatchEvent(new CustomEvent('nomoto:notification-click', { detail: payload })); return window.__nomotoPendingNotificationRoute !== payload; }; const rs = typeof document === 'object' && document ? document.readyState : 'complete'; if (rs !== 'loading' && dispatchOnce()) return true; const retry = () => { dispatchOnce(); }; if (rs === 'loading' && typeof document?.addEventListener === 'function') document.addEventListener('DOMContentLoaded', retry, { once: true }); if (rs !== 'complete' && typeof window?.addEventListener === 'function') window.addEventListener('load', retry, { once: true }); else if (window.__nomotoPendingNotificationRoute === payload && typeof window.__nomotoRouteNotification !== 'function' && typeof setTimeout === 'function') setTimeout(retry, 50); return true; })();`;
+  return `(() => {
+    const payload = ${serialized};
+    const toPlain = res => {
+      if (!res || typeof res !== 'object') return res === false ? { located: false } : true;
+      const out = {};
+      if (typeof res.found === 'boolean') out.found = res.found;
+      if (typeof res.located === 'boolean') out.located = res.located;
+      if (res.offline) out.offline = true;
+      if (res.fallback) out.fallback = true;
+      if (res.superseded) out.superseded = true;
+      if (typeof res.view === 'string') out.view = res.view;
+      if (typeof res.reason === 'string') out.reason = res.reason;
+      return out;
+    };
+    const unwrapOutcome = outcome => {
+      if (outcome && outcome.pending && typeof outcome.promise?.then === 'function') {
+        return outcome.promise.then(toPlain, () => ({ located: false, offline: true }));
+      }
+      return toPlain(outcome);
+    };
+    window.__nomotoPendingNotificationRoute = payload;
+    const dispatchOnce = () => {
+      if (window.__nomotoPendingNotificationRoute !== payload) return { done: false };
+      let called = false;
+      let captured;
+      const orig = typeof window.__nomotoRouteNotification === 'function' ? window.__nomotoRouteNotification : null;
+      if (orig) {
+        window.__nomotoRouteNotification = function (...args) {
+          window.__nomotoRouteNotification = orig;
+          called = true;
+          captured = orig.apply(this, args);
+          return captured;
+        };
+      }
+      try {
+        window.dispatchEvent(new CustomEvent('nomoto:notification-click', { detail: payload }));
+      } finally {
+        if (orig && window.__nomotoRouteNotification !== orig) {
+          window.__nomotoRouteNotification = orig;
+        }
+      }
+      if (window.__nomotoPendingNotificationRoute !== payload) {
+        return { done: true, value: called ? unwrapOutcome(captured) : true };
+      }
+      if (orig && !called) {
+        window.__nomotoPendingNotificationRoute = null;
+        const view = (payload && payload.route && payload.route.view) || 'overview';
+        captured = orig.call(window, { view, route: (payload && payload.route) || {}, targetUrl: (payload && payload.targetUrl) || '', payload });
+        return { done: true, value: unwrapOutcome(captured) };
+      }
+      return { done: false };
+    };
+    const rs = typeof document === 'object' && document ? document.readyState : 'complete';
+    if (rs !== 'loading') {
+      const immediate = dispatchOnce();
+      if (immediate.done) return immediate.value;
+    }
+    return new Promise(resolve => {
+      let settled = false;
+      let timer = null;
+      const finish = val => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      };
+      if (typeof window?.addEventListener === 'function') {
+        window.addEventListener('nomoto:notification-route', ev => {
+          if (window.__nomotoPendingNotificationRoute !== payload) finish(toPlain(ev && ev.detail ? ev.detail : { located: true }));
+        }, { once: true });
+      }
+      const scheduleFinalCheck = () => {
+        if (settled) return;
+        if (typeof setTimeout === 'function') {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => {
+            const res = dispatchOnce();
+            finish(res.done ? res.value : { located: false, offline: true });
+          }, 50);
+          timer?.unref?.();
+        } else {
+          finish({ located: false, offline: true });
+        }
+      };
+      const retry = () => {
+        const res = dispatchOnce();
+        if (res.done) finish(res.value);
+      };
+      if (rs === 'loading' && typeof document?.addEventListener === 'function') document.addEventListener('DOMContentLoaded', retry, { once: true });
+      if (rs !== 'complete' && typeof window?.addEventListener === 'function') {
+        window.addEventListener('load', () => {
+          const res = dispatchOnce();
+          if (res.done) finish(res.value);
+          else scheduleFinalCheck();
+        }, { once: true });
+      } else if (window.__nomotoPendingNotificationRoute === payload && typeof window.__nomotoRouteNotification !== 'function') {
+        scheduleFinalCheck();
+      }
+    });
+  })();`;
 }
 
 export function buildTestNotificationDescriptor({ permission = 'unknown' } = {}) {

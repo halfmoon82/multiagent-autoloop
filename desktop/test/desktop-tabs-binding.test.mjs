@@ -1761,7 +1761,7 @@ test('P1-2 回归：会话通知携带真实 sessionType（normal/design），�
   assert.equal(reopenedTab.view.executedScripts.length, 0, '冷开标签在 did-finish-load 前不得提前派发路由脚本');
 
   // 冷开加载尚未完成期间若再次收到新点击路由，应只更新 pendingRoute，不得中断在途加载重复调用 loadURL
-  await desktopApp.tabManager.dispatchNotificationRoute(con.id, {
+  const pendingSecondRoute = desktopApp.tabManager.dispatchNotificationRoute(con.id, {
     consoleId: con.id,
     consoleOrigin: con.origin,
     route: { page: 'session', view: 'sessions', sessionId: 'sess-cold-design', sessionType: 'design' },
@@ -1772,6 +1772,8 @@ test('P1-2 回归：会话通知携带真实 sessionType（normal/design），�
 
   // 页面加载完成（did-finish-load）后立即派发一次路由，包含 sessionType 与冷开待消费载荷
   reopenedTab.view.pendingFinish();
+  const secondRouteRes = await pendingSecondRoute;
+  assert.equal(secondRouteRes.ok, true);
   assert.equal(reopenedTab.view.executedScripts.length, 1, 'did-finish-load 后必须派发一次路由脚本');
   const script = reopenedTab.view.executedScripts[0];
   assert.match(script, /__nomotoPendingNotificationRoute/);
@@ -1939,21 +1941,21 @@ test('#1068 真机断点回归：关窗常驻+遮罩唤醒、冷开单次派发�
   assert.match(tabA.view.executedScripts[0], /"nodeId":"mac-notify-click-route"/);
 
   // 场景 5：多控制台 consoleId 对不上时拒绝跨台派发并给出清晰提示
-  const mismatchOk = await desktopApp.tabManager.dispatchNotificationRoute(conA.id, {
+  const mismatchRes = await desktopApp.tabManager.dispatchNotificationRoute(conA.id, {
     consoleId: conB.id,
     route: { page: 'todos', cardId: 99 },
   });
-  assert.equal(mismatchOk, false, 'consoleId 不匹配必须拒绝派发');
+  assert.equal(mismatchRes.ok, false, 'consoleId 不匹配必须拒绝派发');
   assert.equal(tabA.view.executedScripts.length, 1);
   assert.equal(tabB.view.executedScripts.length, 1);
   assert.equal(desktopApp.getStateSnapshot().notificationRouteNotice?.code, 'CONSOLE_MISMATCH');
 
   // 场景 6：目标失效/非法路由给出清晰提示且不注入错误脚本、不跳错页
-  const invalidOk = await desktopApp.tabManager.dispatchNotificationRoute(conA.id, {
+  const invalidRes = await desktopApp.tabManager.dispatchNotificationRoute(conA.id, {
     consoleId: conA.id,
     route: { page: 'non-existent-page' },
   });
-  assert.equal(invalidOk, false, '非法路由目标必须拒绝');
+  assert.equal(invalidRes.ok, false, '非法路由目标必须拒绝');
   assert.equal(tabA.view.executedScripts.length, 1, '非法路由不得向页面注入脚本');
   assert.equal(desktopApp.getStateSnapshot().notificationRouteNotice?.code, 'INVALID_ROUTE');
   assert.ok(dialogMessages.some(m => /失效|不支持/.test(m.message || '')), '目标失效时应给出清晰用户提示');
@@ -1986,11 +1988,11 @@ test('#1068 真机断点回归：关窗常驻+遮罩唤醒、冷开单次派发�
     dataDir: dir,
   });
   await lockedApp.start();
-  const lockedOk = await lockedApp.tabManager.dispatchNotificationRoute(conA.id, {
+  const lockedRes = await lockedApp.tabManager.dispatchNotificationRoute(conA.id, {
     consoleId: conA.id,
     route: { page: 'todos', cardId: 1 },
   });
-  assert.equal(lockedOk, false, '未解锁时不得绕过解锁打开控制台标签');
+  assert.equal(lockedRes.ok, false, '未解锁时不得绕过解锁打开控制台标签');
   assert.equal(lockedApp.tabManager.getTab(conA.id), null);
   assert.equal(lockedApp.getStateSnapshot().notificationRouteNotice?.code, 'APP_LOCKED');
   assert.ok(lockedDialogs.some(m => /解锁/.test(m.message || '')));

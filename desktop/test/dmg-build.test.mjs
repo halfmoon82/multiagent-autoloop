@@ -83,7 +83,7 @@ function compositeOverWhite(decoded, { roundOuterCorners = false } = {}) {
 }
 
 // 构造真实编译的 macOS Electron.app 夹具（含主二进制、Helper.app 与带符号链接的 Electron Framework.framework）。
-function createCompiledElectronAppFixture(baseDir, { arch = 'arm64' } = {}) {
+function createCompiledElectronAppFixture(baseDir, { arch = 'arm64', version = '42.11.18', versionFile = null } = {}) {
   const appDir = path.join(baseDir, 'Electron.app');
   const contentsDir = path.join(appDir, 'Contents');
   const macosDir = path.join(contentsDir, 'MacOS');
@@ -100,6 +100,9 @@ function createCompiledElectronAppFixture(baseDir, { arch = 'arm64' } = {}) {
   assert.equal(compile.status, 0, `clang 编译 ${arch} 夹具失败: ${compile.stderr}`);
   chmodSync(mainBin, 0o755);
 
+  const plistVersionEntries = version === null
+    ? ''
+    : `  <key>CFBundleShortVersionString</key><string>${version}</string>\n  <key>CFBundleVersion</key><string>${version}</string>\n`;
   writeFileSync(
     path.join(contentsDir, 'Info.plist'),
     `<?xml version="1.0" encoding="UTF-8"?>
@@ -112,12 +115,13 @@ function createCompiledElectronAppFixture(baseDir, { arch = 'arm64' } = {}) {
   <key>CFBundleDisplayName</key><string>Electron</string>
   <key>CFBundleIconFile</key><string>electron.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>35.0.0</string>
-  <key>CFBundleVersion</key><string>35.0.0</string>
-</dict>
+${plistVersionEntries}</dict>
 </plist>
 `,
   );
+  if (versionFile !== null) {
+    writeFileSync(path.join(baseDir, 'version'), `${versionFile}\n`);
+  }
   writeFileSync(path.join(resDir, 'default_app.asar'), 'placeholder');
   writeFileSync(path.join(resDir, 'electron.icns'), 'placeholder');
 
@@ -595,4 +599,83 @@ test('build-dmg 编译并 ad-hoc 签名原生通知权限探针（Contents/MacOS
   assert.equal(badSign.status, 0);
   assert.notEqual(readBinarySigningIdentifier(badBin), DESKTOP_BUNDLE_ID);
   assert.throws(() => verifyBinarySigningIdentifier(badBin, DESKTOP_BUNDLE_ID), /签名标识不一致/);
+});
+
+test('Electron 主版本守门：低于 42（含显式传入旧二进制或旧 version 文件）一律拒绝打包，>= 42 通过且 Info.plist 保持 NSUserNotificationAlertStyle=alert', { skip: !IS_MAC_ARM64 }, t => {
+  const tmp = makeTempDir();
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const pkg = JSON.parse(readFileSync(path.join(DESKTOP_ROOT, 'package.json'), 'utf8'));
+  const declaredMajor = Number.parseInt(String(pkg.devDependencies?.electron || '').replace(/^[^\d]*/, ''), 10);
+  assert.ok(declaredMajor >= 42, `desktop/package.json electron 依赖主版本必须 >= 42（实际: ${pkg.devDependencies?.electron}）`);
+
+  const cleanSrc = path.join(tmp, 'clean-src');
+  copyCleanDesktopSource(cleanSrc);
+
+  // 1) 显式传入 Electron 35（旧版 NSUserNotificationCenter）必须拒绝打包且不残留 DMG
+  const legacy35App = createCompiledElectronAppFixture(path.join(tmp, 'electron-35'), { version: '35.0.0' });
+  const legacy35Out = path.join(tmp, 'out-35');
+  assert.throws(
+    () => buildDmg({
+      sourceDir: cleanSrc,
+      outDir: legacy35Out,
+      electronAppPath: legacy35App,
+    }),
+    /42|UNUserNotificationCenter|版本/,
+  );
+  assert.ok(!existsSync(path.join(legacy35Out, DEFAULT_DMG_NAME)), '旧版 Electron 35 被拒后不得产出 DMG');
+
+  // 2) CLI --electron-app 传入 Electron 41（边界 < 42）或同目录 version 文件为 35.0.0 同样必须非零拒绝
+  const legacy41App = createCompiledElectronAppFixture(path.join(tmp, 'electron-41'), { version: '41.9.3' });
+  const cliLegacy = spawnSync(
+    process.execPath,
+    [
+      path.join(DESKTOP_ROOT, 'scripts/build-dmg.mjs'),
+      '--source-dir', cleanSrc,
+      '--out-dir', path.join(tmp, 'out-41'),
+      '--electron-app', legacy41App,
+    ],
+    { cwd: REPO_ROOT, encoding: 'utf8' },
+  );
+  assert.notEqual(cliLegacy.status, 0, 'Electron 41.x (< 42) 必须非零拒绝打包');
+  assert.match(`${cliLegacy.stderr}\n${cliLegacy.stdout}`, /42/);
+
+  const mismatchVerFileApp = createCompiledElectronAppFixture(path.join(tmp, 'electron-verfile-old'), {
+    version: '42.11.18',
+    versionFile: '35.2.0',
+  });
+  assert.throws(
+    () => buildDmg({
+      sourceDir: cleanSrc,
+      outDir: path.join(tmp, 'out-verfile-old'),
+      electronAppPath: mismatchVerFileApp,
+    }),
+    /42/,
+  );
+
+  // 3) Electron 42.11.18 (>= 42) 正常通过且产物 Info.plist 保持 NSUserNotificationAlertStyle=alert
+  const modern42App = createCompiledElectronAppFixture(path.join(tmp, 'electron-42'), {
+    version: '42.11.18',
+    versionFile: '42.11.18',
+  });
+  const okOut = path.join(tmp, 'out-42');
+  const built = buildDmg({
+    sourceDir: cleanSrc,
+    outDir: okOut,
+    electronAppPath: modern42App,
+  });
+  assert.ok(existsSync(built.dmgPath));
+  const mnt = path.join(tmp, 'mnt-42');
+  mkdirSync(mnt, { recursive: true });
+  const attach = spawnSync('/usr/bin/hdiutil', ['attach', '-readonly', '-nobrowse', '-noverify', '-mountpoint', mnt, built.dmgPath], { encoding: 'utf8' });
+  assert.equal(attach.status, 0, `hdiutil attach 失败: ${attach.stderr}`);
+  try {
+    const plistJson = spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(mnt, 'NoMoTo.app/Contents/Info.plist')], { encoding: 'utf8' });
+    assert.equal(plistJson.status, 0);
+    const parsed = JSON.parse(plistJson.stdout);
+    assert.equal(parsed.NSUserNotificationAlertStyle, 'alert');
+  } finally {
+    const detach = spawnSync('/usr/bin/hdiutil', ['detach', mnt], { encoding: 'utf8' });
+    if (detach.status !== 0) spawnSync('/usr/bin/hdiutil', ['detach', '-force', mnt], { encoding: 'utf8' });
+  }
 });

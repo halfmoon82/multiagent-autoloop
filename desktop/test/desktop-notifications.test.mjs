@@ -1174,8 +1174,13 @@ test('#1068 通知实例强引用防 GC 回收：close 不丢点击监听，fail
   });
   await notifier.pollConsole(con.id);
   assert.equal(notifier.getActiveNotificationCount(), 2);
+  assert.equal(notifier.getUnreadNotification(`todo:${con.id}:902`)?.count, 1);
   lastEmitters[1]('failed', null, 'delivery-failed');
   assert.equal(notifier.getActiveNotificationCount(), 1, 'failed 后必须释放该失败通知实例引用');
+  // #1029 补发系统通知时，不得将同一待办的菜单栏未读计数重复 +1
+  await notifier.pollConsole(con.id);
+  assert.equal(notifier.getActiveNotificationCount(), 2, 'failed 释放记账后下一轮应补发系统通知');
+  assert.equal(notifier.getUnreadNotification(`todo:${con.id}:902`)?.count, 1, '系统通知补发不得重复累加菜单栏未读计数');
 
   // 退出清理释放全部活跃通知引用
   notifier.stopAllForQuit();
