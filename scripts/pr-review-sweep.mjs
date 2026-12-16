@@ -75,6 +75,31 @@ async function lookupPr({ repo, head, project }) {
   return { number: hit.number, title: hit.title, headSha: hit.headRefOid, repo: repo || (match ? match[1] : null) };
 }
 
+// 跟踪中 PR 从 open 列表消失时单查真实状态，区分 MERGED（补发唤醒）与未合并 CLOSED（静默收口）。
+async function lookupPrState({ repo, pr, project }) {
+  const cwd = project && path.isAbsolute(project) ? project : process.cwd();
+  const ghArgs = ['pr', 'view', String(pr), '--json', 'state,mergedAt,title,url', ...(repo ? ['--repo', repo] : [])];
+  const { stdout } = await execFileAsync(GH, ghArgs, { cwd, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
+  const data = JSON.parse(stdout || '{}');
+  const state = String(data?.state || '').toUpperCase();
+  return {
+    number: Number(pr),
+    state,
+    merged: state === 'MERGED' || Boolean(data?.mergedAt),
+    mergedAt: data?.mergedAt || null,
+    title: data?.title || null,
+    url: data?.url || null,
+  };
+}
+
+// deliveredAt 确认成功后，向 PR 追加脱敏机器评论标记供作者会话自查。
+async function commentPr({ repo, pr, body, project }) {
+  const cwd = project && path.isAbsolute(project) ? project : process.cwd();
+  const ghArgs = ['pr', 'comment', String(pr), '--body', String(body), ...(repo ? ['--repo', repo] : [])];
+  await execFileAsync(GH, ghArgs, { cwd, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
+  return { ok: true };
+}
+
 // 缺 --head 时回退：会话项目目录当前所在分支。
 async function resolveBranch({ project }) {
   if (!project || !path.isAbsolute(project)) return null;
@@ -114,6 +139,8 @@ const sweeper = createPrReviewSweeper({
   root: config.root,
   readAudit: () => readRecentAudit(path.join(config.root, 'permission-audit.jsonl')),
   lookupPr,
+  lookupPrState,
+  commentPr,
   resolveBranch,
   readRules: () => (rawRules || JSON.parse(readFileSync(config.rulesFile, 'utf8'))).rules || [],
   postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
