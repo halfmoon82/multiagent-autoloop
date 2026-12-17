@@ -13,11 +13,28 @@ export const HUB_SCHEDULING_AGENT_LABEL = 'Hub 事项';
 export const HUB_RECONCILE_INTERVAL_MS = 5000;
 
 export class HubSchedulingError extends Error {
-  constructor(message, { status = 502 } = {}) {
+  constructor(message, { status = 502, retryable = null, turnId = null } = {}) {
     super(message);
     this.name = 'HubSchedulingError';
     this.status = status;
+    this.retryable = retryable === null ? (status >= 500 || status === 429) : Boolean(retryable);
+    if (turnId) this.turnId = turnId;
   }
+}
+
+// #1147：核验 console-sessions 磁盘侧是否已标记关闭（<id>.hub.json closed:true 或主存档 <id>.json endStatus:'closed'）。
+export function isHubSessionClosedOnDisk(archiveDir, sessionId) {
+  if (!archiveDir || !sessionId) return false;
+  const id = String(sessionId);
+  try {
+    const hub = JSON.parse(readFileSync(path.join(archiveDir, `${id}.hub.json`), 'utf8'));
+    if (hub && hub.closed === true) return true;
+  } catch { /* 无旁车或未落盘 */ }
+  try {
+    const main = JSON.parse(readFileSync(path.join(archiveDir, `${id}.json`), 'utf8'));
+    if (main && (main.endStatus === 'closed' || main.status === 'closed' || main.closed === true)) return true;
+  } catch { /* 无主存档或未落盘 */ }
+  return false;
 }
 
 const safeMessage = error => String(error?.message || error || '未知错误').replace(/[\r\n]+/g, ' ');
@@ -243,14 +260,14 @@ export class HubSchedulingSessionAdapter {
         ? '没有匹配的调度规则或规则未接线'
         : '中台不可用或调度未接线';
       const status = clientStatus >= 400 && clientStatus < 500 ? clientStatus : 502;
-      throw new HubSchedulingError(`${reason}：${safeMessage(error)}（输入已保留，未派生本地进程）`, { status });
+      throw new HubSchedulingError(`${reason}：${safeMessage(error)}（输入已保留，未派生本地进程）`, { status, turnId });
     }
     if (Array.isArray(result?.routed) && result.routed.length === 0) {
       this.unroutedAttempts.set(turnId, attempt + 1);
       this.pendingPayloads.delete(turnId);
       this.#saveTurn(turnId);
       const reason = Array.isArray(result.paused) && result.paused.length ? '匹配的调度规则已暂停' : '没有匹配的调度规则';
-      throw new HubSchedulingError(`${reason}：消息已记录但未派发。恢复规则后请重新发送`, { status: 503 });
+      throw new HubSchedulingError(`${reason}：消息已记录但未派发。恢复规则后请重新发送`, { status: 503, turnId });
     }
     this.posted.set(turnId, result);
     this.#saveTurn(turnId);
