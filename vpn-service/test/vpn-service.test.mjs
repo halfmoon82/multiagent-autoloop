@@ -517,20 +517,25 @@ test('客户端长连接 /v1/tunnel/device upgrade 多路复用帧双向透传�
     }
   });
 
-  const sendDeviceMuxReq = (streamId, reqPath) => new Promise(resolve => {
+  const sendDeviceMuxReq = (streamId, reqPath, headers = {}) => new Promise(resolve => {
     responses.set(streamId, { status: null, chunks: [], resolve });
-    devWs.sendBinary(encodeMuxPacket(MUX_FRAME.STREAM_OPEN, streamId, Buffer.from(JSON.stringify({ method: 'GET', path: reqPath }), 'utf8')));
+    devWs.sendBinary(encodeMuxPacket(MUX_FRAME.STREAM_OPEN, streamId, Buffer.from(JSON.stringify({ method: 'GET', path: reqPath, headers }), 'utf8')));
     devWs.sendBinary(encodeMuxPacket(MUX_FRAME.STREAM_END, streamId));
   });
 
-  const [allowedRes, deniedRes] = await Promise.all([
+  const [allowedRes, deniedRes, mismatchMuxRes, crlfMuxRes] = await Promise.all([
     sendDeviceMuxReq(1, '/api/mobile/session?probe=1'),
     sendDeviceMuxReq(2, '/api/devices'),
+    sendDeviceMuxReq(3, '/api/mobile/session', { 'x-device-token': 'f'.repeat(64) }),
+    sendDeviceMuxReq(4, '/api/mobile/session?probe=1\r\nx-injected: 1'),
   ]);
   assert.equal(allowedRes.status, 200);
   assert.equal(allowedRes.body.muxOk, true);
   assert.equal(allowedRes.body.path, '/api/mobile/session?probe=1');
   assert.equal(deniedRes.status, 403);
+  assert.equal(mismatchMuxRes.status, 401, '长连接子流夹带与票据不一致的 x-device-token 必须在边缘 401 拦截');
+  assert.equal(mismatchMuxRes.body.code, 'TOKEN_TICKET_MISMATCH');
+  assert.equal(crlfMuxRes.status, 403, '长连接子流路径含 CR/LF 必须 403 拦截');
 });
 
 test('票据与 x-device-token 不一致时拒绝 401；空闲 /v1/tunnel/device 长连接在设备吊销时 1 秒内主动断开；单块 >4MB 载荷自动分片不炸毁隧道', async t => {

@@ -373,3 +373,38 @@ test('回环转发完整透传 Range/If-Range 断点续传头，且单次 >4MB �
   const gotBuf = Buffer.from(await bigRes.arrayBuffer());
   assert.equal(gotBuf.length, bigPayload.length);
 });
+
+test('lanBindHost 为 0.0.0.0 时 lanOrigin 与中转注册 directEndpoints 自动通告私网网卡 IPv4 而非 127.0.0.1', async t => {
+  const root = makeTempDir(t, 'app-vpn-lan-adv-');
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const fakeConsole = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const consolePort = await listen(fakeConsole);
+  t.after(() => closeServer(fakeConsole));
+
+  const vpnSvc = createVpnServiceServer({});
+  const vpnPort = await listen(vpnSvc.server);
+  const relayOrigin = `http://127.0.0.1:${vpnPort}`;
+  t.after(() => closeServer(vpnSvc.server));
+
+  const appVpn = createAppVpnHost({
+    root,
+    consolePort,
+    deviceAuth: store,
+    relayOrigin,
+    enableLanBridge: true,
+    lanBindHost: '0.0.0.0',
+    getNetworkInterfaces: () => ({
+      lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', internal: true }],
+      en0: [{ address: '192.168.31.77', netmask: '255.255.255.0', family: 'IPv4', internal: false }],
+    }),
+  });
+  const started = await appVpn.start();
+  t.after(() => appVpn.stop());
+
+  assert.match(started.lanOrigin, /^http:\/\/192\.168\.31\.77:\d+$/);
+  const registeredHost = vpnSvc.hosts.get(appVpn.identity.peerId);
+  assert.deepEqual(registeredHost.directEndpoints, [started.lanOrigin]);
+});

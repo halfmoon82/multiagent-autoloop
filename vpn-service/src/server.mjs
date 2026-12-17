@@ -345,7 +345,18 @@ export function verifyDeviceTicket(signPublicKey, ticket, { peerId, now = () => 
 
 function normalizeRelayMobilePath(rawSubpath, search = '') {
   if (typeof rawSubpath !== 'string' || !rawSubpath) return null;
-  if (rawSubpath.includes('\\') || rawSubpath.includes('\0') || /%2e|%2f|%5c/i.test(rawSubpath)) return null;
+  if (
+    rawSubpath.includes('\\') ||
+    rawSubpath.includes('\0') ||
+    rawSubpath.includes('\r') ||
+    rawSubpath.includes('\n') ||
+    /%2e|%2f|%5c|%00/i.test(rawSubpath)
+  ) {
+    return null;
+  }
+  if (typeof search === 'string' && (search.includes('\0') || search.includes('\r') || search.includes('\n'))) {
+    return null;
+  }
   let decoded;
   try {
     decoded = decodeURIComponent(rawSubpath);
@@ -393,7 +404,7 @@ export function createVpnServiceServer({
   pushDataDir = process.env.PUSH_SERVICE_DATA_DIR || null,
   now = () => Date.now(),
   rateLimit = {},
-  maxRelayBytesPerSec = DEFAULT_RELAY_RATE_BYTES_PER_SEC,
+  maxRelayBytesPerSec = Number(process.env.VPN_SERVICE_MAX_RELAY_BYTES_PER_SEC) || DEFAULT_RELAY_RATE_BYTES_PER_SEC,
   largeStreamThresholdBytes = DEFAULT_LARGE_STREAM_THRESHOLD_BYTES,
   maxSkewMs = 5 * 60 * 1000,
   tls = null,
@@ -917,6 +928,43 @@ export function createVpnServiceServer({
           devChannel.sendBinary(encodeMuxPacket(MUX_FRAME.STREAM_END, frame.streamId));
           return;
         }
+        const safeMetaHeaders = {};
+        if (meta.headers && typeof meta.headers === 'object') {
+          for (const [hk, hv] of Object.entries(meta.headers)) {
+            const lk = hk.toLowerCase();
+            if (typeof hv === 'string' && SAFE_RELAY_HEADERS.includes(lk)) safeMetaHeaders[lk] = hv;
+          }
+        }
+        if (!safeMetaHeaders['x-device-token'] && typeof req.headers['x-device-token'] === 'string') {
+          safeMetaHeaders['x-device-token'] = req.headers['x-device-token'];
+        }
+        const streamToken = typeof safeMetaHeaders['x-device-token'] === 'string'
+          ? safeMetaHeaders['x-device-token'].trim()
+          : '';
+        const streamTokenHash = streamToken ? sha256Hex(streamToken) : null;
+        if (streamToken && auth.tokenHash && streamTokenHash !== auth.tokenHash) {
+          devChannel.sendBinary(encodeMuxPacket(
+            MUX_FRAME.STREAM_HEADERS,
+            frame.streamId,
+            Buffer.from(JSON.stringify({ status: 401, headers: { 'content-type': 'application/json' } }), 'utf8'),
+          ));
+          devChannel.sendBinary(encodeMuxPacket(
+            MUX_FRAME.STREAM_DATA,
+            frame.streamId,
+            Buffer.from(JSON.stringify({ error: '设备令牌与通道票据不匹配', code: 'TOKEN_TICKET_MISMATCH' }), 'utf8'),
+          ));
+          devChannel.sendBinary(encodeMuxPacket(MUX_FRAME.STREAM_END, frame.streamId));
+          return;
+        }
+        if (streamTokenHash && host.revokedTokenHashes.has(streamTokenHash)) {
+          devChannel.sendBinary(encodeMuxPacket(
+            MUX_FRAME.STREAM_RST,
+            frame.streamId,
+            Buffer.from(JSON.stringify({ status: 403, code: 'DEVICE_REVOKED' }), 'utf8'),
+          ));
+          devChannel.close();
+          return;
+        }
         const rate = limiter.check({ peerId, deviceInstallId: auth.deviceInstallId });
         if (!rate.allowed) {
           devChannel.sendBinary(encodeMuxPacket(
@@ -948,7 +996,7 @@ export function createVpnServiceServer({
         session.streams.set(hostStreamId, {
           streamId: hostStreamId,
           deviceId: auth.deviceId,
-          tokenHash: auth.tokenHash,
+          tokenHash: auth.tokenHash || streamTokenHash,
           deviceInstallId: auth.deviceInstallId,
           onHeaders(hdr) {
             chain = chain.then(() => {
@@ -990,16 +1038,6 @@ export function createVpnServiceServer({
           },
         });
 
-        const safeMetaHeaders = {};
-        if (meta.headers && typeof meta.headers === 'object') {
-          for (const [hk, hv] of Object.entries(meta.headers)) {
-            const lk = hk.toLowerCase();
-            if (typeof hv === 'string' && SAFE_RELAY_HEADERS.includes(lk)) safeMetaHeaders[lk] = hv;
-          }
-        }
-        if (!safeMetaHeaders['x-device-token'] && typeof req.headers['x-device-token'] === 'string') {
-          safeMetaHeaders['x-device-token'] = req.headers['x-device-token'];
-        }
         session.channel.sendBinary(encodeMuxPacket(
           MUX_FRAME.STREAM_OPEN,
           hostStreamId,

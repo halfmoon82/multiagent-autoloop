@@ -452,7 +452,9 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
       if (!binding) throw new DeviceAuthError(400, '绑定二维码无效', 'BINDING_INVALID');
       if (binding.destroyedAt) throw new DeviceAuthError(410, '绑定二维码已作废，请重新生成', 'BINDING_DESTROYED');
       if (binding.usedAt) {
-        const code = binding.consumedVia && binding.consumedVia !== 'legacy-token' ? 'BINDING_ALREADY_USED' : 'BINDING_USED';
+        const code = (consumedVia !== 'legacy-token' || (binding.consumedVia && binding.consumedVia !== 'legacy-token'))
+          ? 'BINDING_ALREADY_USED'
+          : 'BINDING_USED';
         throw new DeviceAuthError(409, '绑定二维码已使用', code);
       }
       if (Date.parse(binding.expiresAt) <= now().getTime()) {

@@ -442,4 +442,14 @@ test('三码单次原子消费：二维码、备用绑定串、6 位对位码任
   assert.equal(loser.reason.status, 409);
   assert.equal(loser.reason.code, 'BINDING_ALREADY_USED');
   assert.equal(raceMgr.activePortCount(), 0);
+
+  // 先经裸 token（扫码端拆出 #bind=<64hex>）消费后，再用完整备用串 URI 走 bindDevice 二次兑换同样返回 409 BINDING_ALREADY_USED
+  const mixedBind = store.createBinding('admin', {
+    vpn: { route: 'https://vpn.nomoto.example.cn', peerId: 'peer_mixed', fp: 'fp_mixed' },
+  });
+  store.bindDevice({ token: mixedBind.token, name: '先扫码端', platform: 'Android' });
+  assert.throws(
+    () => store.bindDevice({ token: mixedBind.backupCode, name: '后粘贴端', platform: 'macOS' }),
+    err => err instanceof DeviceAuthError && err.status === 409 && err.code === 'BINDING_ALREADY_USED',
+  );
 });

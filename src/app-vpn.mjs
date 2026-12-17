@@ -1,6 +1,7 @@
 // 控制台主机应用级 VPN 身份密钥管理（0600 vpn-host-key.json）、出站多路复用连接与 127.0.0.1 回环零提权转发守卫。
 import http from 'node:http';
 import https from 'node:https';
+import os from 'node:os';
 import {
   chmodSync,
   existsSync,
@@ -18,6 +19,7 @@ import {
   sign,
 } from 'node:crypto';
 import { consoleIdForPeer } from './device-auth.mjs';
+import { isPrivateLanIp } from './wifi-pair.mjs';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_WS_FRAME_BYTES = 4 * 1024 * 1024;
@@ -47,6 +49,16 @@ const MUX_FRAME = Object.freeze({
 
 function sha256Hex(value) {
   return createHash('sha256').update(value).digest('hex');
+}
+
+function resolveLanAdvertiseHost(lanBindHost, networkInterfaces) {
+  if (lanBindHost && lanBindHost !== '0.0.0.0' && lanBindHost !== '::') return lanBindHost;
+  const entries = Object.values(networkInterfaces || {}).flat().filter(Boolean);
+  for (const entry of entries) {
+    const isV4 = entry.family === 'IPv4' || entry.family === 4;
+    if (isV4 && !entry.internal && isPrivateLanIp(entry.address)) return entry.address;
+  }
+  return '127.0.0.1';
 }
 
 export function ensureVpnHostKey({ root = process.env.AGENT_AUTOLOOP_HOME, keyFile = null } = {}) {
@@ -367,6 +379,7 @@ export function createAppVpnHost({
   enableLanBridge = false,
   lanBindHost = '127.0.0.1',
   lanPort = 0,
+  getNetworkInterfaces = () => os.networkInterfaces(),
   autoReconnect = true,
   reconnectDelayMs = 600,
   now = () => Date.now(),
@@ -799,7 +812,7 @@ export function createAppVpnHost({
           lanServer.once('error', reject);
           lanServer.listen(lanPort, lanBindHost, () => {
             const addr = lanServer.address();
-            const hostForUrl = lanBindHost === '0.0.0.0' ? '127.0.0.1' : lanBindHost;
+            const hostForUrl = resolveLanAdvertiseHost(lanBindHost, getNetworkInterfaces());
             lanOrigin = `http://${hostForUrl}:${addr.port}`;
             resolve();
           });
