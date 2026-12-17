@@ -19,7 +19,7 @@ const output = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const snapshot = {
   seq: 1, totals: { running: 8, queued: 8, retrying: 8, unknown: 8, doneToday: 9 },
   spending: { today: { rounds: 4, tokens: 1234, cost: 0.12, missingCost: 0 } },
-  cards: [{ id: 9, state: 'open', title: '是否继续测试', text: '这是一个不产生模型费用的假卡片。', options: ['继续', '暂停'], rule: 'beta 巡检', createdAt: '2026-11-14T05:00:00Z' }, { id: 10, state: 'open', title: '直接结案测试', text: '不需要继续执行。', options: [] }, { id: 11, state: 'open', title: '恢复测试', text: '规则同名卡片不得误认项目。', options: [] }],
+  cards: [{ id: 9, state: 'open', title: '是否继续测试', text: '这是一个不产生模型费用的假卡片。', options: ['继续', '暂停'], rule: 'beta 巡检', createdAt: '2026-11-14T05:00:00Z' }, { id: 10, state: 'open', title: '直接结案测试', text: '不需要继续执行。', options: [] }, { id: 11, state: 'open', title: '恢复测试', text: '规则同名卡片不得误认项目。', options: ['继续核对归属', '保持现状'] }],
   agents: [{ id: 'fake', name: '无模型 Agent', worker: 'test', online: true }], channels: [{ id: 'desktop', name: '桌面通知', online: true }],
   lines: [
     { name: '恢复测试', paused: null, totals: { running: 1, queued: 0, retrying: 0, unknown: 0, done: 4, nothing: 1, doneToday: 2 }, usage: { input: 800, output: 200, cost: 0.5 } },
@@ -299,10 +299,17 @@ try {
   const recoveryCard = page.locator('.rule-card').filter({ hasText: '恢复测试' });
   // 后台每 2s 会读 /v1/state，按 pause 路径计数才不会把轮询算成误调用
   const pauseCalls = () => hub.requests.filter(request => request.url.includes('/pause')).length;
-  const beforeDismiss = pauseCalls(); acceptDialogs = false;
-  await recoveryCard.locator('[data-action="pause"]').click(); await page.waitForTimeout(150);
-  assert.equal(pauseCalls(), beforeDismiss, 'dismissing pause must not call the hub'); acceptDialogs = true;
-  await recoveryCard.locator('[data-action="pause"]').click(); await recoveryCard.locator('[data-action="resume"]').waitFor();
+  const beforeDismiss = pauseCalls();
+  await recoveryCard.locator('[data-action="pause"]').click();
+  await recoveryCard.locator('[data-inline-prompt="pause"] input').press('Escape');
+  await recoveryCard.locator('[data-inline-prompt]').waitFor({ state: 'hidden' });
+  assert.equal(pauseCalls(), beforeDismiss, 'cancelling inline pause must not call the hub');
+  await recoveryCard.locator('[data-action="pause"]').click();
+  await recoveryCard.locator('[data-inline-prompt="pause"] input').fill('浏览器回归暂停');
+  await recoveryCard.locator('[data-inline-action="confirm"]').click();
+  await recoveryCard.locator('[data-action="resume"]').waitFor();
+  assert.equal(pauseCalls(), beforeDismiss + 1, 'inline pause submits exactly once');
+  assert.equal(JSON.parse(hub.requests.findLast(request => request.url.includes('/pause')).body).reason, '浏览器回归暂停');
   await recoveryCard.locator('[data-action="resume"]').click(); await recoveryCard.locator('[data-action="pause"]').waitFor();
   await recoveryCard.locator('[data-action="run"]').click();
   await page.getByRole('button', { name: '执行轮次', exact: true }).click();
@@ -394,7 +401,18 @@ try {
   await page.waitForTimeout(3500);
   await page.locator('.nav-item[data-view="cards"]').click(); // 回到插入前的视图，后续断言在待我处理页继续
   await page.getByRole('button', { name: '继续', exact: true }).click();
-  const resolveCard=page.locator('.decision-card').filter({hasText:'直接结案测试'}); await resolveCard.getByRole('button',{name:'结案',exact:true}).click();
+  const resolveCard=page.locator('.decision-card').filter({hasText:'直接结案测试'});
+  const resolveCalls = () => hub.requests.filter(request => request.url === '/v1/cards/10/resolve').length;
+  const beforeResolve = resolveCalls();
+  await resolveCard.getByRole('button',{name:'结案',exact:true}).click();
+  await resolveCard.locator('[data-inline-action="cancel"]').click();
+  assert.equal(resolveCalls(), beforeResolve, 'cancelling inline resolve must not call the hub');
+  await resolveCard.getByRole('button',{name:'结案',exact:true}).click();
+  await resolveCard.locator('[data-inline-prompt="resolve"] input').fill('浏览器回归结案');
+  await resolveCard.locator('[data-inline-prompt="resolve"] input').press('Enter');
+  await page.waitForFunction(() => ![...document.querySelectorAll('.decision-card')].some(card => card.textContent.includes('直接结案测试')));
+  assert.equal(resolveCalls(), beforeResolve + 1, 'inline resolve submits exactly once');
+  assert.equal(JSON.parse(hub.requests.findLast(request => request.url === '/v1/cards/10/resolve').body).reason, '浏览器回归结案');
   // 退回调度：一键退回产生 Hub 事件，成功后原卡结案；原选项和答案保持不变
   const delegateBefore = hubEvents.length;
   snapshot.cards.push({ id: 12, state: 'open', title: '退回调度测试卡', text: '这是一个产品语言背景。', options: ['保留', '取消'], rule: 'demo 巡检', project: demoRepo, createdAt: '2026-11-17T00:00:00Z' });
@@ -857,7 +875,7 @@ try {
   assert.equal(await page.getByRole('button', { name: '打断', exact: true }).count(), 1, 'busy 时必须提供打断按钮');
   await msgInput.fill('补充：先看 NAS 部署');
   await page.getByRole('button', { name: '排队', exact: true }).click(); // session-composer：运行中发送键变「排队」
-  await page.waitForTimeout(300);
+  await page.waitForFunction(() => document.getElementById('notice')?.textContent.includes('排队'), null, { timeout: 6000 });
   assert.deepEqual(record.sendCalls.at(-1), { text: '补充：先看 NAS 部署', interrupt: false }, 'busy 时发送默认排队，不打断当前轮');
   assert.ok((await page.locator('#notice').innerText()).includes('排队'), 'queued sends must say they will follow after the turn');
   await page.getByRole('button', { name: '补充：先看 NAS 部署', exact: true }).waitFor({ timeout: 5000 });

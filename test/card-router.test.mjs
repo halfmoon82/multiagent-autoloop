@@ -2,10 +2,78 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   HUMAN_GATES, DEFAULT_RULES, extractFeatures, routeCard, routeCardAsync, applyRoute,
+  shouldHideCardFromHumanTodo,
 } from '../src/card-router.mjs';
+import { createCardRouting } from '../src/card-routing.mjs';
+import { createCardDelegateStore } from '../src/card-delegate.mjs';
 
 const card = (title, text = '', extra = {}) => ({ id: 1, state: 'open', title, text, options: ['是', '否'], project: '/demo', ...extra });
 const ctx = (extra = {}) => ({ rules: DEFAULT_RULES, ruleVersion: 'v1', mode: 'active', ...extra });
+
+for (const options of [[], ['先构建', '先测试']]) {
+  test(`合格工程卡未退回时仍可见（${options.length} 个选项）`, () => {
+    const c = card('构建与测试顺序确认', '当前构建报错，需要安排测试。', { options });
+    const decision = routeCard(c, ctx());
+    assert.equal(decision.autoRoute, true);
+    assert.equal(Boolean(decision.qualityRejected), false);
+    const routing = createCardRouting({ defaultActive: true });
+    assert.equal(shouldHideCardFromHumanTodo(c, { mode: 'active' }), false);
+    assert.equal(shouldHideCardFromHumanTodo(c, routing), false);
+  });
+
+  for (const failure of ['PROJECT_UNRESOLVED', 'DELEGATE_LOOP']) {
+    test(`合格工程卡退回失败后仅在有效退避期隐藏（${failure}，${options.length} 个选项）`, async () => {
+      let clock = 1000;
+      const failures = [];
+      const delegateStore = createCardDelegateStore();
+      if (failure === 'DELEGATE_LOOP') {
+        for (let revision = 1; revision <= 3; revision += 1) {
+          delegateStore.set(`prior-${revision}`, { originId: '1', revision, status: 'delegated' });
+        }
+      }
+      const routing = createCardRouting({
+        defaultActive: true, delegateStore,
+        now: () => clock, retryAfterMs: 100,
+        requireProject: true,
+        resolveProject: () => failure === 'PROJECT_UNRESOLVED' ? null : '/demo',
+        postEvent: async () => { throw new Error('失败卡不得产生新事件'); },
+        resolveCard: async () => { throw new Error('失败卡不得结案'); },
+        onAudit: entry => failures.push(entry.code),
+        onError: error => failures.push(error.code),
+      });
+      const c = card('构建与测试顺序确认', '当前构建报错，需要安排测试。', { options, revision: 4, originId: 1 });
+      assert.deepEqual(await routing.routeOpenCards([c]), []);
+      assert.ok(failures.includes(failure), JSON.stringify(failures));
+      const decisions = routing.store.decisions();
+      assert.equal(decisions.at(-1).route, 'scheduler');
+      assert.equal(c.state, 'open');
+      assert.equal(shouldHideCardFromHumanTodo(c, routing), true, '有效退避期仍隐藏');
+      assert.equal(shouldHideCardFromHumanTodo(c, routing.status()), true);
+      clock += 100;
+      assert.equal(shouldHideCardFromHumanTodo(c, routing), false, '退避到期后不得永久隐藏');
+      assert.equal(shouldHideCardFromHumanTodo(c, routing.status()), false);
+    });
+  }
+}
+
+test('待办过滤保留质量退回、Hub 失败通知及显式抑制，但人工门禁与兜底卡可见', () => {
+  const active = { mode: 'active' };
+  const single = card('接下来是否继续处理', '等待下一步安排。', { options: ['继续'] });
+  assert.equal(shouldHideCardFromHumanTodo(single, active), true);
+  const notice = card('自动处理没跑完', '不再自动重试', { key: 'run:42:failing', kind: 'notice', options: ['已处理'] });
+  assert.equal(shouldHideCardFromHumanTodo(notice, active), true);
+  const normal = card('构建与测试顺序确认');
+  for (const key of ['suppressedCardIds', 'delegatedIds', 'backoffIds', 'qualityRejectedIds']) {
+    assert.equal(shouldHideCardFromHumanTodo(normal, { ...active, [key]: ['1'] }), true, key);
+  }
+  const human = card('是否购买付费套餐', '预算需要确认');
+  const routing = createCardRouting({ defaultActive: true });
+  for (const c of [single, notice, human, { ...single, fallbackPresented: true }]) {
+    const want = c === single || c === notice;
+    assert.equal(shouldHideCardFromHumanTodo(c, active), want);
+    assert.equal(shouldHideCardFromHumanTodo(c, routing), want);
+  }
+});
 
 test('六类人工门禁各自命中即 human，且永不自动路由', () => {
   const samples = {
