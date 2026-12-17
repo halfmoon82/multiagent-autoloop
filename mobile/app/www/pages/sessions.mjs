@@ -521,6 +521,32 @@ export function mount(ctx) {
     void load({ quiet: true });
   });
   let pendingOpener = null;
+  const questionComposingSet = new Set();
+  let questionPressTarget = null;
+  document.addEventListener('compositionstart', event => { if (event?.target) questionComposingSet.add(event.target); }, true);
+  document.addEventListener('compositionend', event => { if (event?.target) questionComposingSet.delete(event.target); }, true);
+  document.addEventListener('pointerdown', event => { questionPressTarget = event?.target || null; }, true);
+  document.addEventListener('pointerup', () => { questionPressTarget = null; }, true);
+  document.addEventListener('pointercancel', () => { questionPressTarget = null; }, true);
+  document.addEventListener('pointerleave', event => { if (!event?.relatedTarget) questionPressTarget = null; }, true);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('blur', () => { questionPressTarget = null; questionComposingSet.clear(); });
+  }
+  const hasQuestionLiveInteraction = cardEl => {
+    if (!cardEl) return false;
+    if (cardEl.querySelector?.('[data-inline-prompt]')) return true;
+    if (ctx.hooks?.isVoiceActive?.(cardEl)) return true;
+    for (const target of questionComposingSet) {
+      if (target === cardEl || cardEl.contains?.(target)) return true;
+    }
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && (active === cardEl || cardEl.contains?.(active))) {
+      const tag = String(active.tagName || active.tag || '').toUpperCase();
+      if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT' || active.isContentEditable) return true;
+    }
+    if (questionPressTarget && (questionPressTarget === cardEl || cardEl.contains?.(questionPressTarget))) return true;
+    return false;
+  };
 
   const state = {
     kind: 'all', query: '', search: null, archivedExpanded: false, error: '',
@@ -1896,10 +1922,25 @@ export function mount(ctx) {
     } catch { /* 轮询静默失败，等下一轮 */ } finally { refreshGate.end(token); }
   }
 
-  function renderQuestion() {
-    questionBox.replaceChildren();
+  function renderQuestion({ forceReplaceId = null } = {}) {
+    const existingCard = questionBox.querySelector?.('.sessions-question-card');
+    const existingId = existingCard?.getAttribute?.('data-question-id') || '';
+    const isAnsweredLocal = existingId && (
+      (forceReplaceId !== null && String(forceReplaceId) === existingId)
+      || Boolean(smodel?.isCardAnsweredLocal ? smodel.isCardAnsweredLocal(existingId) : smodel?.locallyAnsweredIds?.()?.includes?.(existingId))
+    );
+    const keepPinned = Boolean(existingCard && existingId && !isAnsweredLocal && hasQuestionLiveInteraction(existingCard));
+
     pendingStrip.hidden = true;
     if (!qmodel || !state.group || !state.group.questions.length) {
+      if (keepPinned) {
+        questionBox.hidden = false;
+        for (const child of [...(questionBox.children || [])]) {
+          if (child !== existingCard) child.remove ? child.remove() : questionBox.removeChild(child);
+        }
+        return;
+      }
+      questionBox.replaceChildren();
       // 普通会话不使用 Hub 问题卡片；没有真实问题时保持干净，不显示误导性的空问题提示。
       questionBox.hidden = true;
       return;
@@ -1913,18 +1954,38 @@ export function mount(ctx) {
     for (let i = 0; i < binding.total; i += 1) {
       track.appendChild(node('span', { className: i < binding.answeredCount ? 'done' : '' }));
     }
-    questionBox.appendChild(node('div', { className: 'sessions-progress' }, [
+    const progressEl = node('div', { className: 'sessions-progress' }, [
       node('strong', { text: `需要您的回答 · ${binding.answeredCount}/${binding.total}` }),
       track,
-    ]));
+    ]);
 
-    if (binding.active) {
+    let cardToMount = null;
+    if (keepPinned) {
+      cardToMount = existingCard;
+      if (binding.active && String(binding.active.id) === existingId) {
+        let errEl = existingCard.querySelector?.('[data-question-error]');
+        if (binding.active.state === 'failed') {
+          if (!errEl) {
+            errEl = node('p', { className: 'status error', attrs: { 'data-question-error': '' } });
+            const h3 = existingCard.querySelector?.('h3');
+            if (h3?.after) h3.after(errEl);
+            else existingCard.prepend(errEl);
+          }
+          errEl.textContent = binding.active.error || '提交失败，请重试';
+        } else if (errEl) {
+          errEl.remove?.();
+        }
+      }
+    } else if (binding.active) {
       const active = binding.active;
-      const card = node('div', { className: 'sessions-question-card' }, [
+      const card = node('div', {
+        className: 'sessions-question-card',
+        attrs: { 'data-question-id': String(active.id), 'data-card-id': String(active.id) },
+      }, [
         node('span', { className: 'sessions-question-count', text: `问题 ${binding.answeredCount + 1} / ${binding.total} · ${active.kindLabel}` }),
         node('h3', { text: active.prompt }),
       ]);
-      if (active.state === 'failed') card.appendChild(node('p', { className: 'status error', text: active.error || '提交失败，请重试' }));
+      if (active.state === 'failed') card.appendChild(node('p', { className: 'status error', attrs: { 'data-question-error': '' }, text: active.error || '提交失败，请重试' }));
       if (active.answerInput === 'choice') {
         const options = node('div', { className: 'sessions-options' });
         for (const option of active.options) {
@@ -1946,6 +2007,8 @@ export function mount(ctx) {
           attrs: { rows: '2', placeholder: active.answerInput === 'voice' ? '输入或口述回答，文字可编辑' : '输入回答…', 'aria-label': '问题回答' },
         });
         input.value = active.draft;
+        input.addEventListener('compositionstart', () => { questionComposingSet.add(input); });
+        input.addEventListener('compositionend', () => { questionComposingSet.delete(input); });
         input.addEventListener('input', () => {
           state.group = qmodel.setDraft(state.group, active.id, input.value);
           state.drafts.question = input.value;
@@ -1965,9 +2028,9 @@ export function mount(ctx) {
       });
       submit.addEventListener('click', () => { void submitQuestion(active); });
       card.appendChild(submit);
-      questionBox.appendChild(card);
+      cardToMount = card;
     } else {
-      questionBox.appendChild(node('p', { className: 'hint', text: '全部问题均已回答，内容已保留在会话中' }));
+      cardToMount = node('p', { className: 'hint', text: '全部问题均已回答，内容已保留在会话中' });
     }
 
     const answered = node('div', { className: 'sessions-answered' });
@@ -1985,7 +2048,16 @@ export function mount(ctx) {
       row.appendChild(toggle);
       answered.appendChild(row);
     }
-    if (answered.childElementCount) questionBox.appendChild(answered);
+
+    if (keepPinned && existingCard.parentElement === questionBox) {
+      for (const child of [...(questionBox.children || [])]) {
+        if (child !== existingCard) child.remove ? child.remove() : questionBox.removeChild(child);
+      }
+      questionBox.insertBefore(progressEl, existingCard);
+      if (answered.childElementCount) questionBox.appendChild(answered);
+    } else {
+      questionBox.replaceChildren(progressEl, cardToMount, ...(answered.childElementCount ? [answered] : []));
+    }
   }
 
   async function submitQuestion(active) {
@@ -2009,6 +2081,9 @@ export function mount(ctx) {
         : qmodel.submitAnswer(state.group, active.id, active.kind === 'choice' ? active.selected : payload.text, { ok: true });
       ctx.hooks?.haptic?.success?.();
       ctx.hooks?.notify?.refresh?.({ force: true });
+      renderQuestion({ forceReplaceId: active.id });
+      saveContext();
+      return;
     } catch (error) {
       state.group = qmodel.submitAnswer(state.group, active.id, null, { ok: false, error: error?.message || '提交失败，请重试' });
     }
@@ -2774,7 +2849,7 @@ export function mount(ctx) {
     observer.observe(main, { attributes: true, attributeFilter: ['hidden'] });
   }
   ctx.hooks?.projectFilter?.onChange?.(() => { applyFilters(); });
-  window.addEventListener('online', () => { void load(); });
+  window.addEventListener('online', () => { void load({ quiet: true }); });
   // 定时自动刷新与下拉刷新：只在当前 Tab 是会话且停在列表时整页重取（详情页有自己的 1~5 秒轮询）。
   // 自动刷新静默（失败不弹横幅，保留旧数据）；下拉是主人主动操作，失败照常提示。
   window.addEventListener('autoloop:tab-refresh', event => {
@@ -2830,7 +2905,15 @@ export function mount(ctx) {
   window.addEventListener('autoloop:sessions-stream', event => { appendStream(event.detail?.text); });
   window.addEventListener('autoloop:sessions-voice', event => {
     if (!qmodel || !state.group || !event.detail?.text || !bindingActiveId()) return;
-    state.group = qmodel.appendVoiceDraft(state.group, bindingActiveId(), event.detail.text);
+    const targetId = bindingActiveId();
+    state.group = qmodel.appendVoiceDraft(state.group, targetId, event.detail.text);
+    const pinnedInput = questionBox.querySelector?.(`.sessions-question-card[data-question-id="${String(targetId)}"] .sessions-question-input`);
+    if (pinnedInput) {
+      const nextDraft = qmodel.buildQuestionGroupBinding(state.group).active?.draft ?? pinnedInput.value;
+      pinnedInput.value = nextDraft;
+      const submitBtn = questionBox.querySelector?.('.sessions-question-submit');
+      if (submitBtn) submitBtn.disabled = !String(nextDraft).trim();
+    }
     renderQuestion();
     saveContext();
   });
