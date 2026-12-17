@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { RestartError, consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
 import { createReadStream } from 'node:fs';
 import { classifySessionRequest } from './session-classify.mjs';
-import { existsSync, mkdirSync, readFileSync, readdirSync, lstatSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, lstatSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,10 +62,12 @@ import { addBilling } from '../mobile/src/core/billing.mjs';
 import { attachOfficialCostToRuns, projectDagNodeRuns } from './official-cost.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
-import { CardDelegateError, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, readCardProjectionFromHubDb, resolveDelegateProject, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
+import { CardDelegateError, CONTROL_PLANE_PROJECT_LABEL, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, readCardProjectionFromHubDb, resolveDelegateProject, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
 import { detectConsoleOrRuntimeDir } from './dag-wiring.mjs';
-import { getCardRouting, CardFilterError } from './card-routing.mjs';
+import { getCardRouting, CardFilterError, shouldHideCardFromHumanTodo, decorateFallbackHumanCard } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
+import { createAppVpnHost, validateAppVpnForwardPath } from './app-vpn.mjs';
+import { createWifiPairManager } from './wifi-pair.mjs';
 import { createPushDispatcher } from './push-dispatch.mjs';
 import { createNotificationLog } from './notification-log.mjs';
 import { checkDualSourceUpdate, checkMobileAppUpdate, readConsoleVersion } from './update-check.mjs';
@@ -93,6 +95,7 @@ import {
   optStageAgentId,
   optStageEventType,
   redactOptText,
+  resolveSourceAuditFindingSubset,
   SOURCE_AUDIT_DIRECTIONS,
   summarizeOptChainProgress,
 } from './opt-chain.mjs';
@@ -882,30 +885,38 @@ async function triggerDesignChallengeAction(config, sessionId, { source, expecte
     throw new RequestError(409, '设计方案在发起挑战前已变更（digest 不一致），请刷新后重试');
   }
   const material = extractDesignChallengeMaterial(session, env);
-  if (!material.hasPlan || !material.content.trim() || !material.digest) {
-    throw new RequestError(409, '无法提取当前设计会话的成型方案正文，拒绝发起空哈希盲审');
+  if ((!material.hasPlan && !material.hasWish) || !material.content.trim() || !material.digest) {
+    throw new RequestError(409, '无法提取当前设计会话的有效需求愿景或成型方案正文，拒绝发起空哈希盲审');
   }
   if (material.digest !== readiness.digest) {
-    throw new RequestError(409, '设计方案正文摘要与当前会话版本不一致，请刷新后重试');
+    throw new RequestError(409, '设计方案或愿景摘要与当前会话版本不一致，请刷新后重试');
   }
   const sweeper = getOptChainSweeper(config);
   if (!sweeper) throw new RequestError(503, '设计挑战通道不可用（未配置运行目录）');
   const project = session.project || session.cwd;
   if (!project || !path.isAbsolute(project)) throw new RequestError(400, '设计会话缺少有效项目工作区');
+  const phase = readiness.phase || material.phase || 'plan';
   let chain;
   try {
     chain = await sweeper.register({
       session: session.id,
       project,
       mode: 'design-challenge',
+      challengePhase: phase,
       planDigest: readiness.digest,
+      wishDigest: material.wishDigest || null,
       triggerSource: `design-button-${source}`,
       artifacts: Array.isArray(session.artifacts) ? session.artifacts : null,
       sessionMessages: Array.isArray(session.messages) ? session.messages : null,
-      challengeMaterial: { digest: material.digest, content: material.content, truncated: material.truncated },
+      challengeMaterial: { phase, digest: material.digest, content: material.content, truncated: material.truncated },
       request: {
         mode: 'design-challenge',
-        goal: redactOptText(`对设计会话「${session.title || session.id.slice(0, 8)}」的当前方案做只读设计挑战：核查需求边界、交互漏项、与现网源码/台账约束冲突、拆解粒度与可测试性`, 2000),
+        goal: redactOptText(
+          phase === 'early-wish'
+            ? `对设计会话「${session.title || session.id.slice(0, 8)}」的早期痛点愿景（early-wish）做 100 倍破框挑战：第 1 棒大胆许愿升维、第 2 棒回读原始源码与台账去伪存真，按双轨回传工程漏项与大胆升维提案`
+            : `对设计会话「${session.title || session.id.slice(0, 8)}」的当前方案做 100 倍只读设计挑战：核查需求边界、交互漏项、与现网源码/台账约束冲突、拆解粒度与大胆升维空间`,
+          2000,
+        ),
         digest: readiness.digest,
         guardrails: ['全程只读核验', '绝不写业务代码', '绝不自动放行计划'],
       },
@@ -1094,16 +1105,29 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
   if (!['approve', 'dismiss'].includes(action)) throw new RequestError(400, '操作必须是 approve 或 dismiss');
   const sweeper = getOptChainSweeper(config);
   if (!sweeper || typeof sweeper.approveSourceAudit !== 'function') throw new RequestError(503, '源码优化体检通道不可用');
+  const hasSelectedKey = Boolean(body && typeof body === 'object' && Object.prototype.hasOwnProperty.call(body, 'selectedFindingIds'));
+  const rawSelectedIds = hasSelectedKey ? body.selectedFindingIds : undefined;
   const existingChain = listOptChainsOf(config).find(item => item?.id === String(chainId || ''));
-  const preliminaryPlan = action === 'approve' && typeof config.sourceAuditCreateDag !== 'function' && existingChain?.auditOutcome
-    ? buildSourceAuditDagPlan(existingChain, existingChain.auditOutcome)
+  let subset = null;
+  if (action === 'approve' && existingChain?.status === 'done' && existingChain?.auditOutcome?.hasHighValue) {
+    try {
+      subset = resolveSourceAuditFindingSubset(existingChain, rawSelectedIds, { requireExplicitForV2: true });
+    } catch (subsetError) {
+      throw new RequestError(subsetError?.status || 400, subsetError.message);
+    }
+  }
+  const subsetOutcome = subset && existingChain?.auditOutcome
+    ? { ...existingChain.auditOutcome, findings: subset.selectedFindings }
+    : existingChain?.auditOutcome;
+  const preliminaryPlan = action === 'approve' && typeof config.sourceAuditCreateDag !== 'function' && subsetOutcome
+    ? buildSourceAuditDagPlan(existingChain, subsetOutcome)
     : null;
   const hasUiNodes = Boolean(preliminaryPlan?.nodes?.some(n => !n?.integration_review && n?.id !== 'integration-review' && isSourceAuditUiNode(n)));
   const resolvedDesign = hasUiNodes && existingChain
     ? resolveProjectDesignBaseline(existingChain.project, body?.design || existingChain?.design)
     : null;
   const overridePlan = preliminaryPlan
-    ? (resolvedDesign ? buildSourceAuditDagPlan(existingChain, existingChain.auditOutcome, { designBaseline: resolvedDesign }) : preliminaryPlan)
+    ? (resolvedDesign ? buildSourceAuditDagPlan(existingChain, subsetOutcome, { designBaseline: resolvedDesign }) : preliminaryPlan)
     : undefined;
 
   const createDag = async (chain, plan) => {
@@ -1167,6 +1191,7 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
   try {
     updated = await sweeper.approveSourceAudit(chainId, {
       approve: action === 'approve',
+      ...(subset ? { selectedFindingIds: subset.approvedFindingIds } : (hasSelectedKey ? { selectedFindingIds: rawSelectedIds } : {})),
       by: '主人',
       source,
       createDag,
@@ -1174,7 +1199,7 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
     });
   } catch (error) {
     if (error instanceof RequestError || error instanceof DagServiceError) throw error;
-    throw new RequestError(400, error.message);
+    throw new RequestError(error?.status || 400, error.message);
   }
   if (action === 'dismiss' && updated?.project && updated?.candidatePlan?.plan_id) {
     const planId = updated.candidatePlan.plan_id;
@@ -1200,7 +1225,9 @@ async function mobileDesignChallenge(config, req, res, url, device) {
   checkMobilePostHeaders(req);
   const body = await readJson(req);
   const id = decodeURIComponent(url.pathname.match(MOBILE_DESIGN_CHALLENGE)[1]);
-  const expectedDigest = typeof body?.digest === 'string' && body.digest.trim() ? body.digest.trim() : null;
+  const expectedDigest = typeof body?.digest === 'string' && body.digest.trim()
+    ? body.digest.trim()
+    : (typeof body?.wishDigest === 'string' && body.wishDigest.trim() ? body.wishDigest.trim() : null);
   const fields = { sessionId: id, sourceDeviceId: device?.id };
   const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.design.challenge', fields, result); } catch { /* 审计失败不影响结果 */ } };
   let result;
@@ -1321,8 +1348,16 @@ async function enrichStateCards(config, cards = []) {
   }));
 
   const out = [];
-  for (const card of cards) {
-    if (!card || typeof card !== 'object') { out.push(card); continue; }
+  for (const rawCard of cards) {
+    if (!rawCard || typeof rawCard !== 'object') { out.push(rawCard); continue; }
+    if (!rawCard.state || rawCard.state === 'open') {
+      if (shouldHideCardFromHumanTodo(rawCard, config.cardRouting)) continue;
+    }
+    const card = (!rawCard.state || rawCard.state === 'open')
+      ? (typeof config.cardRouting?.decorateHumanCard === 'function'
+        ? config.cardRouting.decorateHumanCard(rawCard)
+        : (rawCard.fallbackPresented ? decorateFallbackHumanCard(rawCard) : rawCard))
+      : rawCard;
     const lane = typeof card.lane === 'string' ? card.lane.trim() : '';
     let fromSession = lane ? sessionProjects.get(lane) : '';
     if (lane && !fromSession) {
@@ -1357,6 +1392,13 @@ async function enrichStateCards(config, cards = []) {
       out.push(card.project === resolved.project ? card : { ...card, project: resolved.project });
       continue;
     }
+    if (resolved?.controlPlaneMaintenance) {
+      const label = resolved.projectLabel || CONTROL_PLANE_PROJECT_LABEL;
+      const next = { ...card, project: label, projectLabel: label, controlPlaneMaintenance: true };
+      delete next.cwd;
+      out.push(next);
+      continue;
+    }
     if (!lane && config.root && Number.isSafeInteger(Number(card.id)) && Number(card.id) > 0) {
       const projLane = String(readCardProjectionFromHubDb(config.root, Number(card.id))?.lane || '').trim();
       if (projLane) {
@@ -1374,14 +1416,22 @@ async function enrichStateCards(config, cards = []) {
     }
     const direct = String(card.project || card.cwd || '').trim();
     if (direct && isConsoleOrRuntime(direct)) {
-      const next = { ...card, project: '未识别' };
+      const ruleObj = card.rule ? rules.find(item => item?.name === card.rule) : null;
+      const isCtrl = Boolean(card.rule && (CONTROL_PLANE_RULES.has(String(card.rule).trim()) || isControlPlaneRuleEntry(ruleObj)));
+      const next = isCtrl
+        ? { ...card, project: CONTROL_PLANE_PROJECT_LABEL, projectLabel: CONTROL_PLANE_PROJECT_LABEL, controlPlaneMaintenance: true }
+        : { ...card, project: '未识别' };
       delete next.cwd;
       out.push(next);
       continue;
     }
     if (!direct && card.rule) {
       const ruleObj = rules.find(item => item?.name === card.rule);
-      if (CONTROL_PLANE_RULES.has(String(card.rule).trim()) || isControlPlaneRuleEntry(ruleObj) || (ruleObj?.cwd && isConsoleOrRuntime(ruleObj.cwd))) {
+      if (CONTROL_PLANE_RULES.has(String(card.rule).trim()) || isControlPlaneRuleEntry(ruleObj)) {
+        out.push({ ...card, project: CONTROL_PLANE_PROJECT_LABEL, projectLabel: CONTROL_PLANE_PROJECT_LABEL, controlPlaneMaintenance: true });
+        continue;
+      }
+      if (ruleObj?.cwd && isConsoleOrRuntime(ruleObj.cwd)) {
         out.push({ ...card, project: '未识别' });
         continue;
       }
@@ -1869,7 +1919,17 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/closeouts') return jsonResponse(res, 200, { closeouts: readCloseouts(config.root) });
   if (req.method === 'GET' && url.pathname === '/api/devices') {
     if (!config.deviceAuth) throw new RequestError(503, '设备授权通道不可用（未配置数据目录）');
-    return jsonResponse(res, 200, { devices: config.deviceAuth.listDevices(), audit: config.deviceAuth.listAudit() });
+    return jsonResponse(res, 200, {
+      devices: config.deviceAuth.listDevices(),
+      audit: config.deviceAuth.listAudit(),
+      vpn: config._vpnController?.getStatus?.() || { enabled: false, running: false, available: false },
+    });
+  }
+  if (req.method === 'GET' && url.pathname === '/api/devices/vpn') {
+    if (!config.deviceAuth) throw new RequestError(503, '设备授权通道不可用（未配置数据目录）');
+    return jsonResponse(res, 200, {
+      vpn: config._vpnController?.getStatus?.() || { enabled: false, running: false, available: false },
+    });
   }
   if (req.method === 'POST' && url.pathname === '/api/session-classify') {
     const body = await readJson(req);
@@ -1887,7 +1947,11 @@ async function handleApi(config, req, res, url) {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '绑定内容必须是 JSON');
       if (!config.deviceAuth) throw new RequestError(503, '设备授权通道不可用（未配置数据目录）');
       const bindBody = await readJson(req);
-      return jsonResponse(res, 201, { ...config.deviceAuth.bindDevice(bindBody), consoleName: config.consoleName || null });
+      const bound = config.deviceAuth.bindDevice(bindBody);
+      const payload = config._vpnController
+        ? config._vpnController.enrichMobileBindResult(bound, bindBody)
+        : { ...bound, consoleName: config.consoleName || null };
+      return jsonResponse(res, 201, payload);
     }
     if (req.method !== 'GET' && url.pathname === '/api/mobile/session') throw new RequestError(404, '没有这个控制台地址');
     // 设备令牌自撤销：仅限当前 x-device-token 撤销本设备自身（一并清除推送登记），沿用 Host/Origin、x-console-request 与 JSON 校验。
@@ -1961,7 +2025,17 @@ async function handleApi(config, req, res, url) {
         return origEnd(chunk, ...rest);
       };
     }
-    if (handleMobileWrite(req, res, url, { device, config, oneClickProbe: () => runOneClickProbe(config) })) return true;
+    if (handleMobileWrite(req, res, url, {
+      device,
+      config,
+      oneClickProbe: () => runOneClickProbe(config),
+      annotateDesignSession: async session => {
+        if (!session || (session.kind || 'scheduling') !== 'design') return session;
+        const withConfirm = config.designConfirm ? config.designConfirm.annotate([session]) : [session];
+        const withChallenge = await annotateDesignChallenges(config, withConfirm);
+        return annotateDesignDispatches(config, withChallenge)[0] || session;
+      },
+    })) return true;
     // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。
     // POST/DELETE /api/mobile/push-token；GET/PUT /api/mobile/notify-prefs。
     if (url.pathname === '/api/mobile/push-token' || url.pathname === '/api/mobile/notify-prefs') {
@@ -2246,7 +2320,9 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
   // design-challenge-button 网页/Mac 点「启动设计挑战」：仅在系统判断为绿色就绪时启动只读挑战，绝不写代码或自动放行。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-challenge$/))) {
-    const expectedDigest = typeof body?.digest === 'string' && body.digest.trim() ? body.digest.trim() : null;
+    const expectedDigest = typeof body?.digest === 'string' && body.digest.trim()
+      ? body.digest.trim()
+      : (typeof body?.wishDigest === 'string' && body.wishDigest.trim() ? body.wishDigest.trim() : null);
     return jsonResponse(res, 201, await triggerDesignChallengeAction(config, decodeURIComponent(match[1]), { source: 'web', expectedDigest }));
   }
   // project-source-audit 总览发起后台源码优化体检与「待我处理」确认卡发布/批准/归档。
@@ -2342,10 +2418,19 @@ async function handleApi(config, req, res, url) {
     const state = await hubRequest(config, '/v1/state');
     const card = (state?.cards || []).find(item => Number(item?.id) === id);
     if (!card) throw new RequestError(404, '卡片不存在或已结案');
+    const consoleDir = path.resolve(MODULE_DIR, '..');
     const delegated = await delegateOpenCard({
       card,
       store: config.cardDelegateStore,
-      resolveProject: item => resolveProjectFromRunCwd(config.root, item),
+      root: config.root || null,
+      projectRoots: config.projectRoots,
+      rulesFile: config.rulesFile || null,
+      consoleDir,
+      resolveProject: item => resolveDelegateProject(config.root || null, item, {
+        projectRoots: config.projectRoots,
+        rulesFile: config.rulesFile || null,
+        consoleDir,
+      }),
       postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
       resolveCard: (cardId, reason) => hubRequest(config, `/v1/cards/${cardId}/resolve`, { method: 'POST', body: { reason } }),
     });
@@ -2354,9 +2439,21 @@ async function handleApi(config, req, res, url) {
   // 设备授权管理后台：与规则/会话写操作共用 checkWrite，不新增弱认证入口。
   if (url.pathname.startsWith('/api/devices')) {
     if (!config.deviceAuth) throw new RequestError(503, '设备授权通道不可用（未配置数据目录）');
+    if ((req.method === 'POST' || req.method === 'PUT') && url.pathname === '/api/devices/vpn') {
+      if (!config._vpnController) throw new RequestError(503, '应用级 VPN 控制器未初始化');
+      if (typeof body.enabled !== 'boolean') throw new RequestError(400, '参数 enabled 必须是布尔值');
+      const status = await config._vpnController.setEnabled({
+        enabled: body.enabled,
+        relayOrigin: body.relayOrigin,
+      });
+      return jsonResponse(res, 200, { ok: true, vpn: status });
+    }
     if (req.method === 'POST' && url.pathname === '/api/devices/bindings') {
       const origin = config.publicHost ? `https://${config.publicHost}` : requestOrigin(req);
-      return jsonResponse(res, 201, config.deviceAuth.createBinding('admin', { origin }));
+      const created = config._vpnController
+        ? await config._vpnController.createBinding({ origin })
+        : config.deviceAuth.createBinding('admin', { origin });
+      return jsonResponse(res, 201, created);
     }
     if (req.method === 'POST' && url.pathname === '/api/devices/bind') return jsonResponse(res, 201, config.deviceAuth.bindDevice(body));
     let deviceMatch;
@@ -2382,6 +2479,7 @@ const NULL_SESSIONS = {
 // 只在设计会话、非打断、整句是明确确认句式、且卡片待确认/已失效时记录；其余按普通消息发送。
 const SPOKEN_WRAPPED = Symbol.for('autoloop.designConfirm.spoken');
 function wrapSpokenConfirm(sessions, service) {
+  if (sessions && typeof sessions === 'object' && service && !sessions.designConfirm) sessions.designConfirm = service;
   if (!sessions || typeof sessions.send !== 'function' || typeof sessions.list !== 'function' || sessions[SPOKEN_WRAPPED]) return;
   const send = sessions.send.bind(sessions);
   sessions.send = async (id, text, options = {}) => {
@@ -2422,6 +2520,240 @@ function wrapSpokenSourceAudit(sessions, configRef) {
     return send(id, text, options);
   };
   Object.defineProperty(sessions, SPOKEN_AUDIT_WRAPPED, { value: true });
+}
+
+function normalizeVpnRelayOrigin(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw !== 'string') throw new RequestError(400, '官方通道中转地址格式无效');
+  try {
+    const u = new URL(raw.trim());
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+    const okHttps = u.protocol === 'https:' || u.protocol === 'wss:';
+    const okLocal = local && (u.protocol === 'http:' || u.protocol === 'ws:');
+    if ((!okHttps && !okLocal) || u.username || u.password || u.hash || (u.pathname !== '/' && u.pathname !== '')) {
+      throw new Error();
+    }
+    return u.origin;
+  } catch {
+    throw new RequestError(400, '官方通道中转地址必须是 HTTPS/WSS 站点根地址（仅本机调试允许 HTTP）');
+  }
+}
+
+function createConsoleVpnController(configRef) {
+  let enabled = false;
+  let relayOrigin = null;
+  let appVpnHost = null;
+  let wifiPairManager = null;
+
+  const settingsPath = () => {
+    const root = configRef.current?.root;
+    return root ? path.join(root, 'app-vpn.json') : null;
+  };
+
+  function loadPersisted() {
+    const cfg = configRef.current || {};
+    const initialRelay = cfg.vpnRelayOrigin || cfg.appVpn?.relayOrigin || process.env.AUTOLOOP_VPN_RELAY_ORIGIN || null;
+    if (initialRelay) {
+      try { relayOrigin = normalizeVpnRelayOrigin(initialRelay); } catch { relayOrigin = null; }
+    }
+    if (cfg.appVpn?.enabled === true) enabled = true;
+    const file = settingsPath();
+    if (file && existsSync(file)) {
+      try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8'));
+        if (typeof parsed?.enabled === 'boolean') enabled = parsed.enabled;
+        if (typeof parsed?.relayOrigin === 'string' && parsed.relayOrigin.trim()) {
+          relayOrigin = normalizeVpnRelayOrigin(parsed.relayOrigin);
+        }
+      } catch { /* 损坏配置保持默认关闭，fail-closed */ }
+    }
+  }
+
+  function persistSettings() {
+    const file = settingsPath();
+    if (!file) return;
+    try {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmp, `${JSON.stringify({ enabled, relayOrigin }, null, 2)}\n`, { mode: 0o600 });
+      renameSync(tmp, file);
+    } catch { /* ignore */ }
+  }
+
+  function ensureWifiPair() {
+    const cfg = configRef.current;
+    if (!wifiPairManager && cfg?.deviceAuth) {
+      wifiPairManager = createWifiPairManager({
+        deviceAuth: cfg.deviceAuth,
+        ...(cfg.wifiPair && typeof cfg.wifiPair === 'object' ? cfg.wifiPair : {}),
+      });
+    }
+    return wifiPairManager;
+  }
+
+  async function startHostIfReady() {
+    const cfg = configRef.current;
+    if (!enabled || !cfg) return;
+    const keyFile = cfg.appVpn?.keyFile || null;
+    if (!cfg.root && !keyFile) {
+      throw new RequestError(503, '官方免域名通道需要配置控制台运行目录（AGENT_AUTOLOOP_HOME）');
+    }
+    const consolePort = Number(cfg.port);
+    if (!Number.isInteger(consolePort) || consolePort <= 0) return;
+
+    if (appVpnHost) {
+      await appVpnHost.stop();
+      appVpnHost = null;
+    }
+    appVpnHost = createAppVpnHost({
+      root: cfg.root,
+      keyFile,
+      consolePort,
+      deviceAuth: cfg.deviceAuth,
+      relayOrigin,
+      enableLanBridge: cfg.appVpn?.enableLanBridge ?? true,
+      lanBindHost: cfg.appVpn?.lanBindHost || '0.0.0.0',
+      lanPort: cfg.appVpn?.lanPort || 0,
+      ...(cfg.appVpn?.directEndpoints ? { directEndpoints: cfg.appVpn.directEndpoints } : {}),
+    });
+    await appVpnHost.start();
+  }
+
+  function getStatus() {
+    const cfg = configRef.current;
+    const available = Boolean(cfg?.root || cfg?.appVpn?.keyFile);
+    const hostStatus = appVpnHost?.getStatus?.() || null;
+    const wifiStatus = wifiPairManager?.getStatus?.() || {
+      active: false,
+      listeningPorts: 0,
+      tcpPort: null,
+      udpPort: null,
+      bindingId: null,
+      expiresAt: null,
+    };
+    return {
+      enabled,
+      available,
+      running: Boolean(hostStatus?.running),
+      peerId: hostStatus?.peerId || null,
+      consoleId: hostStatus?.consoleId || null,
+      hostPubKeyFp: hostStatus?.hostPubKeyFp || null,
+      relayOrigin: relayOrigin || null,
+      relayConnected: Boolean(hostStatus?.relayConnected),
+      lanOrigin: hostStatus?.lanOrigin || null,
+      bindScheme: 'autoloop://bind',
+      wifiPair: wifiStatus,
+    };
+  }
+
+  return {
+    onListening() {
+      loadPersisted();
+      if (enabled) {
+        startHostIfReady().catch(err => {
+          console.error(`[console] 启动官方应用级 VPN 通道失败：${err.message}`);
+        });
+      }
+    },
+    async setEnabled({ enabled: nextEnabled, relayOrigin: nextRelay } = {}) {
+      if (nextRelay !== undefined) {
+        relayOrigin = normalizeVpnRelayOrigin(nextRelay);
+      }
+      enabled = Boolean(nextEnabled);
+      if (enabled) {
+        await startHostIfReady();
+      } else {
+        if (wifiPairManager) await wifiPairManager.closeWindow();
+        if (appVpnHost) {
+          await appVpnHost.stop();
+          appVpnHost = null;
+        }
+      }
+      persistSettings();
+      return getStatus();
+    },
+    async createBinding({ origin }) {
+      const cfg = configRef.current;
+      if (!enabled) {
+        return cfg.deviceAuth.createBinding('admin', { origin });
+      }
+      if (!appVpnHost) await startHostIfReady();
+      if (!appVpnHost) {
+        return cfg.deviceAuth.createBinding('admin', { origin });
+      }
+      const binding = appVpnHost.createThreeWayBinding('admin', { origin });
+      const hostStatus = appVpnHost.getStatus();
+      const wifi = ensureWifiPair();
+      let wifiStatus = null;
+      if (wifi) {
+        const baseWindowOpts = {
+          bindingId: binding.bindingId,
+          consoleId: hostStatus.consoleId,
+          consoleName: cfg.consoleName || null,
+          peerId: hostStatus.peerId,
+          hostPubKeyFp: hostStatus.hostPubKeyFp,
+          lanOrigin: hostStatus.lanOrigin,
+          vpnRoute: relayOrigin || null,
+          issueVpnTicket: opts => appVpnHost.issueTicket(opts),
+        };
+        const preferredUdpPort = cfg.wifiPair?.udpPort ?? 41761;
+        try {
+          wifiStatus = await wifi.openWindow({ ...baseWindowOpts, udpPort: preferredUdpPort });
+        } catch (err) {
+          if (err?.code === 'EADDRINUSE' && preferredUdpPort !== 0) {
+            wifiStatus = await wifi.openWindow({ ...baseWindowOpts, udpPort: 0 });
+          } else {
+            throw err;
+          }
+        }
+      }
+      return {
+        ...binding,
+        peerId: hostStatus.peerId,
+        consoleId: hostStatus.consoleId,
+        hostPubKeyFp: hostStatus.hostPubKeyFp,
+        lanOrigin: hostStatus.lanOrigin,
+        vpnRoute: relayOrigin || null,
+        wifiPair: wifiStatus,
+      };
+    },
+    enrichMobileBindResult(bound, bindBody = {}) {
+      const cfg = configRef.current;
+      if (!enabled || !appVpnHost) {
+        return { ...bound, consoleName: cfg?.consoleName || null };
+      }
+      const hostStatus = appVpnHost.getStatus();
+      const installId = typeof bindBody?.deviceInstallId === 'string' && bindBody.deviceInstallId.trim()
+        ? bindBody.deviceInstallId.trim()
+        : null;
+      const vpnTicket = installId
+        ? appVpnHost.issueTicket({
+            deviceToken: bound.deviceToken,
+            deviceId: bound.device?.id || null,
+            deviceInstallId: installId,
+          })
+        : null;
+      return {
+        ...bound,
+        consoleName: cfg?.consoleName || null,
+        peerId: hostStatus.peerId,
+        consoleId: hostStatus.consoleId,
+        hostPubKeyFp: hostStatus.hostPubKeyFp,
+        lanOrigin: hostStatus.lanOrigin || null,
+        vpnRoute: relayOrigin || null,
+        ...(vpnTicket ? { vpnTicket } : {}),
+      };
+    },
+    getStatus,
+    dispose() {
+      const wm = wifiPairManager;
+      const host = appVpnHost;
+      wifiPairManager = null;
+      appVpnHost = null;
+      void wm?.dispose?.();
+      void host?.stop?.();
+    },
+  };
 }
 
 // 反向代理（cloudflared/nginx）与三端会复用空闲连接：Node 默认 5s 过短，代理复用半关闭连接时易触发 connection reset。
@@ -2465,10 +2797,19 @@ export function createConsoleServer(config, schedulingSessions) {
   const usageProjector = config.usageProjector || (config.root ? createUsageProjector(config.root) : null);
   const archiveUsageProjector = config.archiveUsageProjector || (config.root ? createUsageProjector(config.root) : null);
   const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector };
-  const cardRouting = config.cardRouting || getCardRouting(baseConfig);
-  config = { ...baseConfig, cardRouting };
+  const cardRouting = config.cardRouting === false ? null : (config.cardRouting || getCardRouting(baseConfig));
+  const vpnController = createConsoleVpnController(configRef);
+  config = { ...baseConfig, cardRouting, _vpnController: vpnController };
   configRef.current = config;
   const server = http.createServer(async (req, res) => {
+    if (req.headers['x-app-vpn-forward'] !== undefined) {
+      if (!validateAppVpnForwardPath(req.url || '')) {
+        return jsonResponse(res, 403, {
+          error: '应用级 VPN 回环转发仅允许访问 /api/mobile/* 设备接口，严禁访问管理后台',
+          code: 'APP_VPN_FORBIDDEN_PATH',
+        });
+      }
+    }
     const url = new URL(req.url, 'http://localhost');
     const host = req.headers.host?.split(':')[0]?.toLowerCase();
     const isPublicHost = Boolean(config.publicHost) && req.headers.host?.toLowerCase() === config.publicHost;
@@ -2535,6 +2876,7 @@ export function createConsoleServer(config, schedulingSessions) {
       config.port = address.port;
       try { refreshConsoleAcpPlugin(config); }
       catch (error) { console.error(`[console] 刷新 Antigravity ACP 桥接地址失败：${error.message}`); }
+      vpnController.onListening();
     }
   });
   // §6.3 重启后按 Hub 事项恢复调度会话视图；由启动脚本在 listen 后调用。失败只记录，不阻止控制台启动。
@@ -2556,7 +2898,13 @@ export function createConsoleServer(config, schedulingSessions) {
     huawei: config.huaweiPush, consoleName: config.consoleName || null, publicHost: config.publicHost || null, listTargets: () => deviceAuth.listPushTargets(),
     log: record => { try { console.error(JSON.stringify(record)); } catch { /* 忽略编码异常 */ } notifyLog(record); },
   });
+  const rawServerClose = server.close.bind(server);
+  server.close = callback => {
+    vpnController.dispose();
+    return rawServerClose(callback);
+  };
   server.on('close', () => {
+    vpnController.dispose();
     schedulingSessions.dispose?.();
     sessionPlugins?.dispose?.();
     usageProjector?.dispose?.();

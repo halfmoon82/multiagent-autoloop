@@ -106,8 +106,21 @@
     <section id="view-devices" class="view" hidden aria-labelledby="devices-title">
       <div class="page-heading"><div><p class="eyebrow">DEVICE ACCESS</p><h1 id="devices-title">设备授权管理</h1><p class="subtle">在这个后台绑定、查看和解除移动设备授权；只有网页管理后台能解除任意设备。页面不保存也不显示设备凭证。</p></div><button id="device-refresh" class="button secondary" type="button">刷新</button></div>
       <div id="device-state" class="state-banner" role="status" hidden></div>
+      <section class="panel" id="device-vpn-panel" aria-labelledby="device-vpn-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="device-vpn-title">官方免域名远程通道（内嵌应用级 VPN）</h2>
+            <span class="subtle">免买域名、免外部账号、不占系统全局 VPN · 同 Wi-Fi 6 位对位码 + 一次性二维码 + 一键复制完整备用绑定码三合一</span>
+          </div>
+          <div class="panel-heading-actions">
+            <span id="device-vpn-status" class="status">未启用 · 自有域名或本机模式</span>
+            <button id="device-vpn-toggle" class="button secondary" type="button">开启官方免域名通道</button>
+          </div>
+        </div>
+        <div id="device-vpn-body" class="list"></div>
+      </section>
       <div class="work-grid">
-        <section class="panel"><div class="panel-heading"><h2>绑定新设备</h2><span class="subtle">一次性二维码 · 5 分钟内有效 · 由设备扫码完成绑定</span></div><button id="device-qr-create" class="button primary" type="button">生成一次性二维码</button><div id="device-qr" class="device-qr" hidden></div></section>
+        <section class="panel"><div class="panel-heading"><h2>绑定新设备</h2><span class="subtle">一次性二维码 · 10 分钟内单次消费 · 支持扫码、同 Wi-Fi 6 位对位码或一键复制粘贴</span></div><button id="device-qr-create" class="button primary" type="button">生成一次性二维码</button><div id="device-qr" class="device-qr" hidden></div></section>
         <section class="panel"><div class="panel-heading"><h2>已绑定设备</h2><span class="subtle" id="device-count-label">共 0 台</span></div><div id="device-list" class="list"></div></section>
       </div>
       <section class="panel"><div class="panel-heading"><h2>审计记录</h2><span class="subtle">生成二维码、绑定、重命名、解除均可追溯</span></div><div id="device-audit" class="list"></div></section>

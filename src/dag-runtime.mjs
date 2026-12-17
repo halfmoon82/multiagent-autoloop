@@ -243,6 +243,19 @@ export function sharedDepsFor(root, options = {}) {
   return sharedDepsByRoot.get(root);
 }
 
+// /v1/state 的 cards 只含未结案（open）卡片，主人已经答复的卡片落在 recentCards（state=done）
+// ——2026-12-17 苏州话链 t4-smoke-verify 事故：控制器只读 cards，owner-decision 停靠等不到答复，
+// 节点只能干等到远期 dueAt 或人工 revive（主人答复后整条链静默停住）。两段并集去重，同 id 以 cards 段为准。
+export function mergeHubCards(state) {
+  const byId = new Map();
+  for (const card of [...(state?.cards || []), ...(state?.recentCards || [])]) {
+    const id = Number(card?.id);
+    if (!Number.isSafeInteger(id) || id <= 0 || byId.has(id)) continue;
+    byId.set(id, card);
+  }
+  return [...byId.values()];
+}
+
 export async function createDagRuntime({ rootRun, config, store, request = hubRequest, gh, runTests = defaultRunTests, verifyDesign = defaultVerifyDesign, readToken, git, now = Date.now, chooseApproach = createCrossPlatformApproachChooser({ config }), sharedDeps = sharedDepsFor(config?.root), onVerifySettled = null } = {}) {
   if (!rootRun.mirrorPath || !rootRun.baseCommit) throw new Error('DAG run 缺少控制器 mirror/base 快照，拒绝在 worker 可写仓库执行');
   const rt = createSlotRuntime({ project: rootRun.mirrorPath, gitDir: rootRun.mirrorPath, runId: rootRun.runId, ...(git ? { git } : {}), ...(sharedDeps ? { depsSource: sharedDeps.resolve } : {}) });
@@ -253,7 +266,7 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
   const baseRef = rootRun.baseBranch ? `refs/heads/${rootRun.baseBranch}` : 'origin/main';
   // 节点关联卡片结案通道（#713）：只读 /v1/state 卡片列表 + 按 id 结案，失败由控制器兜底不阻断 DAG。
   const cards = {
-    list: async () => (await request(config, '/v1/state'))?.cards || [],
+    list: async () => mergeHubCards(await request(config, '/v1/state')),
     resolve: (id, reason) => request(config, `/v1/cards/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: { reason } }),
   };
   return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled });
