@@ -20,7 +20,7 @@
 // Codex 官价估算只进入独立字段，不覆盖 Hub 实报费用。
 import { readFileSync, writeFileSync, renameSync, unlinkSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { hubRequest } from './hub.mjs';
+import { createUsageRunsReader } from './hub-usage-db.mjs';
 import { chainRuleNames } from './serial-progress.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
 import { readRuleOptions } from './rules.mjs';
@@ -35,13 +35,11 @@ const BILLING_STATES = ['subscription', 'priced', 'unavailable', 'unknown'];
 const LEGACY_VERSIONS = new Set([1, 2, 3]);
 const REFRESH_TTL_MS = 30000;
 const BACKFILL_STEP_MS = 5000;   // 未到底时两次深翻之间的最小间隔
-const MAX_PAGES_PER_REFRESH = 100;
 const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 const UNSETTLED_MAX = 500;
 // 陈旧未完成轮次的定向核实：它们完成后可能已掉出首页窗口（中台只把 active 轮次并入
 // 首页），不主动去捞就永久漏计。按 ?before=<id+1> 精确捞回该轮次补计，每轮限额，
 // 捞不完的留在册里下轮继续（不丢账）。
-const UNSETTLED_PROBE_MAX = 20;
 const FAILURE_BACKOFF_MS = 60000;
 const NODE_SUBJECTS_MAX = 100;   // 每条规则最多记多少个 subject 的最近一轮（单链节点数远小于此）
 
@@ -98,10 +96,26 @@ function validNodes(value) {
   return out;
 }
 
+
+// 老台账没有水位时，从已入账的轮次号推出起点，避免从头重放历史（重放会重算已记过的轮次）。
+function inferWatermark(ledger) {
+  let max = -1;
+  for (const entry of Object.values(ledger?.rules || {})) {
+    for (const id of entry?.counted || []) if (isNum(id) && id > max) max = id;
+    for (const key of Object.keys(entry?.billingByRun || {})) { const id = Number(key); if (isNum(id) && id > max) max = id; }
+    for (const item of entry?.pending || []) { const id = Number(item?.id ?? item); if (isNum(id) && id > max) max = id; }
+    for (const id of entry?.unsettled || []) if (isNum(id) && id > max) max = id;
+  }
+  for (const byNode of Object.values(ledger?.nodes || {})) {
+    for (const round of Object.values(byNode || {})) { const id = Number(round?.id); if (isNum(id) && id > max) max = id; }
+  }
+  return max;
+}
+
 export function readLedger(root) {
   // nodes：{ [规则]: { [节点 id]: { id, agent, state, usage } } }——串行节点自己的最近一轮（触发事件 subject = 节点 id）。
   // nodesTracked：台账从建账起就在记节点；老台账（建账时还没这个字段）需要额外补翻一遍历史，nodesCursor 是补翻断点。
-  const blank = { version: LEDGER_VERSION, seen: [], rules: {}, projects: {}, complete: false, backfillCursor: null, updatedAt: null, nodes: {}, nodesTracked: true, nodesCursor: null };
+  const blank = { version: LEDGER_VERSION, rules: {}, projects: {}, complete: false, watermark: null, updatedAt: null, nodes: {}, nodesTracked: true, nodesCursor: null };
   if (!root) return blank;
   let data;
   try { data = JSON.parse(readFileSync(ledgerPath(root), 'utf8')); }
@@ -115,7 +129,6 @@ export function readLedger(root) {
     return { ...blank, projects: data.projects || {} };
   }
   const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : null;
-  const seen = new Set(idList(data.seen));
   // 规则名→项目 的历史映射（#88）：规则改名/删除后，旧条目的历史仍能归到原项目，不再落「未识别」。
   const projects = {};
   for (const [name, project] of Object.entries(data.projects && typeof data.projects === 'object' ? data.projects : {})) {
@@ -130,8 +143,6 @@ export function readLedger(root) {
       // 只剔 id 不降级是不够的：坏数据里剔不动的深 id 依旧会被前沿判定当成已覆盖，
       // 结果静默漏计还宣称已到底。降级后会走历史回填，缺口自己补回来。
       droppedEntry = true;
-      for (const id of idList(entry?.counted)) seen.delete(id);
-      for (const item of (Array.isArray(entry?.pending) ? entry.pending : [])) seen.delete(isNum(item) ? item : Number(item?.id));
       continue;
     }
     // 旧台账只记了缺费用总数，没记是哪个执行者：无法剔除不需要模型的轮次，整本作废重翻一遍历史
@@ -153,11 +164,10 @@ export function readLedger(root) {
   }
   return {
     ...blank,
-    seen: [...seen].sort((a, b) => a - b),
     projects,
     rules,
     complete: droppedEntry ? false : (data.version >= 3 && data.complete === true),
-    backfillCursor: isNum(data.backfillCursor) ? data.backfillCursor : null,
+    watermark: isNum(data.watermark) ? data.watermark : null,
     updatedAt,
     nodes: validNodes(data.nodes),
     nodesTracked: data.version >= 4 && data.nodesTracked === true,
@@ -408,7 +418,6 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
   const unsettledMax = numEnv('CHAIN_USAGE_UNSETTLED_MAX', UNSETTLED_MAX);
   // 台账体积上限（#88）：去重集合与每规则计费 id 只保留最近一段，避免线性增长（可经环境变量覆盖）。
   const countedMax = numEnv('CHAIN_USAGE_COUNTED_MAX', 5000);
-  const seenMax = numEnv('CHAIN_USAGE_SEEN_MAX', 20000);
   for (const entry of Object.values(ledger.rules)) {
     // 超时未完成轮次不再阻塞前沿：转入不阻塞的 unsettled；溢出只累计计数，不静默丢账。
     const fresh = [];
@@ -444,7 +453,6 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
       dirty = true; wroteSinceChange = false;
     }
   };
-  const seen = new Set(ledger.seen);
   const entries = ledger.rules;
   let dirty = false;   // 本轮是否有需要落盘的变化（入账、在册增删、断点推进）
   let wroteSinceChange = false;
@@ -540,23 +548,18 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
     syncUnpricedReasons(entry);
     dirty = true; wroteSinceChange = false;
   }
-  const fetchState = before => hubRequest(config, '/v1/state' + (before == null ? '' : `?before=${before}`), { cacheMs: 0 });
-  const nextCursor = state => (Number.isSafeInteger(state?.nextBefore) && state.nextBefore > 0 ? state.nextBefore : null);
-  const alreadyComplete = ledger.complete === true;
-  // resumeCursor：最深（最小 id）的未扫描点，单调变深，绝不被浅处的游标覆盖。
-  let resumeCursor = isNum(ledger.backfillCursor) ? ledger.backfillCursor : null;
-  const remember = next => {
-    if (!isNum(next)) return;
-    const advanced = !isNum(resumeCursor) || next < resumeCursor;
-    resumeCursor = isNum(resumeCursor) ? Math.min(resumeCursor, next) : next;
-    if (advanced) { dirty = true; wroteSinceChange = false; }   // 断点推进本身也要落盘
-  };
+  // 增量来源：本地中台库按轮次编号水位读取（不再走 /v1/state 翻页；实测 500 轮 9ms，一页状态查询要 5–19 秒）。
+  const readRuns = typeof config.usageRuns === 'function' ? config.usageRuns : createUsageRunsReader(config.root);
+  const batchSize = numEnv('CHAIN_USAGE_BATCH', 500);
+  const maxRuns = numEnv('CHAIN_USAGE_MAX_RUNS', 2000);
+  let watermark = isNum(ledger.watermark) ? ledger.watermark : inferWatermark(ledger);
+  let persistedWatermark = watermark;
+  let processed = 0;
+  let caughtUp = false;
   const flush = () => {
     if (!dirty || wroteSinceChange) return;   // 稳态零写入：没有新入账就不重抄整本台账
-    ledger.seen = [...seen].sort((a, b) => a - b);
-    if (ledger.seen.length > seenMax) ledger.seen = ledger.seen.slice(-seenMax);
-    ledger.complete = false;
-    ledger.backfillCursor = resumeCursor;
+    ledger.watermark = watermark;
+    persistedWatermark = watermark;
     persistLedger(config.root, ledger);
     wroteSinceChange = true;
   };
@@ -571,16 +574,8 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
     const projectedById = billable.length
       ? new Map((await projectBilling({ runs: billable })).map(run => [Number(run.id), run]))
       : new Map();
-    let pageMin = Infinity;
-    let unseenFinished = false;
     for (const run of unique.values()) {
       const id = Number(run.id);
-      pageMin = Math.min(pageMin, id);
-      if (!seen.has(id)) {
-        seen.add(id);
-        dirty = true; wroteSinceChange = false;
-        if (run.finishedAt) unseenFinished = true;
-      }
       const name = cleaned(run.rule);
       if (!known.has(name)) continue;
       const usage = run.usage && typeof run.usage === 'object' ? run.usage : null;
@@ -627,78 +622,25 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
         if (isNum(projectedUsage.cost)) { view.entry.cost += projectedUsage.cost; view.entry.costReported = true; }
       }
     }
-    return { unseenFinished, pageMin };
   };
 
-  // 预算至少要给历史回填与探针留一页，否则配置成 1 时阶段一吃掉唯一一页、永不到底。
-  const maxPages = Math.max(numEnv('CHAIN_USAGE_MAX_PAGES', MAX_PAGES_PER_REFRESH), 2);
   if (pruned) dirty = true;
-  let pages = 0;
-  let reachedBottom = false;
-  let frontierStopped = false;
-
-  // 阶段一：从最新往旧的增量前沿扫描。
-  let before = null;
-  while (pages < maxPages) {
-    const state = await fetchState(before);
-    const { unseenFinished } = await processPage(state);
-    pages += 1;
-    const next = nextCursor(state);
-    if (next == null) { reachedBottom = true; break; }
-    remember(next);
-    before = next;
-    flush();
-    if (!unseenFinished) { frontierStopped = true; break; }
-  }
-
-  // 阶段 1.5：在册未完成轮次定向核实（见 UNSETTLED_PROBE_MAX 注释）。
-  const probes = [];
-  for (const view of views.values()) {
-    for (const id of view.entry.unsettled) if (!view.counted.has(id)) probes.push(id);
-    for (const item of view.entry.pending) if (!view.counted.has(item.id)) probes.push(item.id);
-  }
-  probes.sort((a, b) => a - b);   // 升序：先核实最深（最容易掉出首页窗口）的在册轮次
-  const probeMax = numEnv('CHAIN_USAGE_PROBE_MAX', UNSETTLED_PROBE_MAX);
-  for (const id of probes.slice(0, probeMax)) {
-    if (pages >= maxPages) break;   // 预算用满：该 id 留在 unsettled，下轮继续，不丢账
-    const state = await fetchState(id + 1);
-    await processPage(state);
-    pages += 1;
-    flush();
-  }
-
-  // 阶段二：历史回填。台账从未到底过，就必须从最深未扫描点继续往下翻；
-  // 预算用满则把游标留在盘上，下一轮接着翻（这里不会跳过中间区段：
-  // 游标只指向"没见过"的那一侧，浅处都已进 seen）。
-  if (!reachedBottom && !alreadyComplete && isNum(resumeCursor)) {
-    let cursor = resumeCursor;
-    while (pages < maxPages && isNum(cursor)) {
-      const state = await fetchState(cursor);
-      await processPage(state);
-      pages += 1;
-      const next = nextCursor(state);
-      if (next == null) { reachedBottom = true; break; }
-      remember(next);
-      cursor = next;
-      flush();
+  while (processed < maxRuns) {
+    const want = Math.min(batchSize, maxRuns - processed);
+    const runs = await readRuns(watermark, want);
+    if (!Array.isArray(runs) || !runs.length) { caughtUp = true; break; }
+    await processPage({ runs });
+    // 水位只推进到「本批第一条未结束轮次」之前：在跑轮次下一轮还要再读一次（结束后刷新用量）。
+    let blocked = false;
+    for (const run of runs) {
+      if (!run?.finishedAt) { blocked = true; break; }
+      const id = Number(run?.id);
+      if (isNum(id) && id > watermark) watermark = id;
     }
-  }
-
-  // 阶段三：老台账补记节点轮次。建账时还没记节点的台账，费用早已到底，节点记录却是空的——
-  // 额外从首页往旧补翻一遍（counted 去重，费用不会重复入账），断点 nodesCursor 逐页落盘，翻到底后转为 nodesTracked。
-  if (!ledger.nodesTracked && known.size) {
-    let cursor = ledger.nodesCursor;
-    while (pages < maxPages) {
-      const state = await fetchState(cursor);
-      await processPage(state);
-      pages += 1;
-      const next = nextCursor(state);
-      dirty = true; wroteSinceChange = false;
-      if (next == null) { ledger.nodesTracked = true; ledger.nodesCursor = null; break; }
-      cursor = next;
-      ledger.nodesCursor = next;
-      flush();
-    }
+    if (blocked) caughtUp = true;   // 后面都是未结束轮次，本轮到此为止
+    processed += runs.length;
+    flush();
+    if (runs.length < want) { caughtUp = true; break; }
   }
 
   // Historical attempts may acquire a retry/stdout or lose evidence after leaving
@@ -724,21 +666,19 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
     }
   }
 
-  const stateChanged = ledger.complete !== (reachedBottom || (alreadyComplete && frontierStopped))
-    || (isNum(ledger.backfillCursor) ? ledger.backfillCursor : null) !== (reachedBottom || (alreadyComplete && frontierStopped) ? null : resumeCursor);
-  ledger.seen = [...seen].sort((a, b) => a - b);
-  if (ledger.seen.length > seenMax) { ledger.seen = ledger.seen.slice(-seenMax); dirty = true; wroteSinceChange = false; }
-  // 稳态（已到底 + 前沿正常停止）保持到底；只有真的到底或本来就是到底态才不降级。
-  ledger.complete = reachedBottom || (alreadyComplete && frontierStopped);
-  ledger.backfillCursor = ledger.complete ? null : resumeCursor;
-  const result = buildResult({ rules, chains, entries, projects: ledger.projects, backfillPending: !ledger.complete || !ledger.nodesTracked, nodes: ledger.nodes, noModelAgents: effectiveNoModelAgents });
-  if (dirty || stateChanged) try {
+  const wasComplete = ledger.complete === true;
+  ledger.watermark = watermark;
+  ledger.complete = caughtUp;
+  if (caughtUp) ledger.nodesTracked = true;
+  ledger.nodesCursor = null;
+  const result = buildResult({ rules, chains, entries, projects: ledger.projects, backfillPending: !ledger.complete, nodes: ledger.nodes, noModelAgents: effectiveNoModelAgents });
+  if (dirty || wasComplete !== caughtUp || persistedWatermark !== watermark) try {
     await withStateLockAsync(config, async () => { persistLedger(config.root, ledger); });
   } catch (error) {
     if (!(error instanceof DetourError)) throw error;
-    console.error(`[chain-usage] 收尾落盘遇到状态锁，保留逐页进度：${error.message}`);
+    console.error(`[chain-usage] 收尾落盘遇到状态锁，保留水位：${error.message}`);
   }
-  const settled = ledger.complete && (ledger.nodesTracked || !known.size);   // 节点补翻没完也按回填节奏续翻
+  const settled = ledger.complete;
   nextScanAt.set(config, Date.now() + (settled ? ttlMs : Math.min(ttlMs, BACKFILL_STEP_MS)));
   return resetProjectionCache(config, ledger, signature, result);
 }

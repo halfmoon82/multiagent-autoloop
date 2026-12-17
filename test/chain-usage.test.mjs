@@ -66,7 +66,9 @@ async function setup(chains = [['v6-serial.json', '/p/v6app'], ['mtexec-serial.j
   writeRuntime(root, chains);
   const { store, handler } = makeHub();
   const hub = await fakeHub(handler);
-  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret-key', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json') });
+  // 台账改读「本地中台库增量」：用同一份 store 注入读取器（按 id 升序、只取已结束轮次）。
+  const usageRuns = async (after, limit) => store.runs.filter(run => run.id > after).sort((a, b) => a.id - b.id).slice(0, limit);
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret-key', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), usageRuns });
   const url = await listen(server);
   const progress = async () => (await fetch(`${url}/api/serial-progress`)).json();
   const chainUsageOf = async () => (await progress()).chains.find(item => item.sourceFile === 'v6-serial.json')?.cumulativeUsage;
@@ -89,7 +91,7 @@ test('v2 费用台账迁移为可重建状态，以便历史轮次补算官价�
     writeFileSync(path.join(root, 'chain-usage.json'), JSON.stringify({ version: 2, seen: [9], complete: true, rules: { 'V6开发': { counted: [9], cost: 1, input: 10, output: 2, rounds: 1, missingCostRounds: 0 } } }));
     const ledger = readLedger(root);
     assert.equal(ledger.version, 4);
-    assert.deepEqual(ledger.seen, []);
+    assert.equal(ledger.watermark, null);
     assert.deepEqual(ledger.rules, {});
     assert.equal(ledger.complete, false);
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -225,61 +227,34 @@ test('项目累计走全量翻页台账，今日只算当天完成轮次', async
   } finally { await close(server); await close(hub.server); }
 });
 
-test('翻页预算截断：断点持久化，下一轮续翻补全更早历史，未补全时如实标注', async () => {
+test('增量水位：只按轮次编号读新增，超上限分批续读且不重放', async () => {
   const { store, hub, server, chainUsageOf, root } = await setup([['v6-serial.json', '/p/v6app']]);
   try {
-    for (let id = 0; id < 10; id += 1) store.runs.push(finished(id, 'V6串行推进', { input: 1, output: 1, cost: 1 }));
-    process.env.CHAIN_USAGE_MAX_PAGES = '2';
+    for (let id = 1; id <= 10; id += 1) store.runs.push(finished(id, 'V6串行推进', { input: 1, output: 1, cost: 1 }));
+    process.env.CHAIN_USAGE_MAX_RUNS = '4';
     const partial = await chainUsageOf();
-    assert.equal(partial.rounds, 6, '预算截断只入账已翻到的 2 页');
-    assert.equal(partial.backfillPending, true, '未翻到底必须透出补全中，不得冒充全量');
-    assert.equal(readLedgerFile(root).backfillCursor > 0, true, '截断点必须落盘');
-    assert.equal(readLedgerFile(root).complete, false);
-    delete process.env.CHAIN_USAGE_MAX_PAGES;
+    assert.equal(partial.rounds, 4, '单轮最多处理 4 轮');
+    assert.equal(partial.backfillPending, true, '没追上必须如实标注');
+    assert.equal(readLedgerFile(root).watermark, 4, '水位必须落盘');
+    delete process.env.CHAIN_USAGE_MAX_RUNS;
     const done = await chainUsageOf();
-    assert.equal(done.rounds, 10, '下一轮从断点续翻，更早历史补全');
+    assert.equal(done.rounds, 10, '下一轮从水位继续，不重放已入账轮次');
     assert.equal(done.cost, 10);
     assert.equal(done.backfillPending, undefined);
-    assert.equal(readLedgerFile(root).complete, true);
-    assert.equal(readLedgerFile(root).backfillCursor, null);
-  } finally { delete process.env.CHAIN_USAGE_MAX_PAGES; await close(server); await close(hub.server); }
+    assert.equal(readLedgerFile(root).watermark, 10);
+  } finally { delete process.env.CHAIN_USAGE_MAX_RUNS; await close(server); await close(hub.server); }
 });
-
-test('陈旧 pending 转入不阻塞记账：不再全量深翻，完成后靠定向探针补计一分不丢', async () => {
-  const { store, hub, server, chainUsageOf, root } = await setup([['v6-serial.json', '/p/v6app']]);
+test('未跑完的轮次不入账：跑完后由下一次增量补计，不依赖全量重扫', async () => {
+  const { store, hub, server, chainUsageOf } = await setup([['v6-serial.json', '/p/v6app']]);
   try {
-    // 预置台账（旧形态：pending 是纯 id 数组 + 陈旧 updatedAt）：10/9/8 已计，run 7 三天前就看到还没完成。
-    writeFileSync(path.join(root, 'chain-usage.json'), JSON.stringify({
-      version: 4, complete: true, updatedAt: isoDaysAgo(3), nodesTracked: true,   // 本例只测陈旧 pending，历史迁移另有专项
-      seen: [8, 9, 10],
-      rules: {
-        'V6串行推进': { counted: [10, 9, 8], pending: [7], input: 3, output: 3, cost: 3, costReported: true, officialCost: 0, officialCostReported: false, officialCostByRun: {}, rounds: 3, missingCostRounds: 0 },
-      },
-    }));
-    store.runs = [
-      finished(10, 'V6串行推进', { input: 1, output: 1, cost: 1 }),
-      finished(9, 'V6串行推进', { input: 1, output: 1, cost: 1 }),
-      finished(8, 'V6串行推进', { input: 1, output: 1, cost: 1 }),
-      open(7, 'V6串行推进'),
-    ];
-    const first = await chainUsageOf();
-    assert.equal(first.cost, 3, '已计轮次不得被重算');
-    const ledger = readLedgerFile(root);
-    assert.deepEqual(ledger.rules['V6串行推进'].unsettled, [7], '陈旧轮次转入不阻塞的记账册');
-    assert.deepEqual(ledger.rules['V6串行推进'].pending, []);
-    assert.ok(ledger.complete, '不阻塞前沿：台账不必保持未到底状态');
-    const callsAfterFirst = beforeCalls(hub);
-    assert.ok(callsAfterFirst <= 1, `陈旧轮次只允许定向核实，实测 ${callsAfterFirst} 次历史翻页`);
-    // 它三天后才完成：此时 run 7 既不在首页最新 3 条里，也不再是 active 轮次。
-    store.runs[3] = finished(7, 'V6串行推进', { input: 1, output: 1, cost: 7 });
-    const after = await chainUsageOf();
-    assert.equal(after.cost, 10, '长期未完成轮次完成后照样入账，一分不丢');
-    assert.equal(after.rounds, 4);
-    assert.deepEqual(readLedgerFile(root).rules['V6串行推进'].unsettled, []);
-    assert.ok(beforeCalls(hub) - callsAfterFirst <= 2, '补计只花定向探针的少量请求');
+    store.runs = [open(1, 'V6串行推进')];
+    assert.equal((await chainUsageOf()).rounds ?? 0, 0, '在跑轮次不计轮次');
+    store.runs = [finished(1, 'V6串行推进', { input: 1, output: 1, cost: 1 })];
+    const done = await chainUsageOf();
+    assert.equal(done.rounds, 1, '完成后按同一轮次号补计入账');
+    assert.equal(done.cost, 1);
   } finally { await close(server); await close(hub.server); }
 });
-
 test('unsettled 册满时溢出只计数不静默丢账', async () => {
   const { store, hub, server, chainUsageOf, root } = await setup([['v6-serial.json', '/p/v6app']]);
   try {
@@ -297,46 +272,6 @@ test('unsettled 册满时溢出只计数不静默丢账', async () => {
     assert.equal(usage.unresolvedRounds, 3);
     assert.equal(usage.cost, 1, '溢出轮次未完成前不计费，也不冒充已计');
   } finally { delete process.env.CHAIN_USAGE_UNSETTLED_MAX; await close(server); await close(hub.server); }
-});
-
-test('翻页中途失败：已扫页进度与断点落盘，退避期内零中台请求且按台账重建结果', async () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'chain-usage-'));
-  writeRuntime(root, [['v6-serial.json', '/p/v6app']]);
-  let failBefore = true;
-  const hub = await fakeHub((req, res) => {
-    if (req.url.includes('before=')) {
-      if (failBefore) { json(res, { error: 'hub 抖动' }, 502); return; }
-      return json(res, { runs: [finished(1, 'V6串行推进', { input: 1, output: 1, cost: 1 })], hasMore: false, nextBefore: null });
-    }
-    return json(res, {
-      runs: [finished(3, 'V6串行推进', { input: 1, output: 1, cost: 1 }), finished(2, 'V6串行推进', { input: 1, output: 1, cost: 1 })],
-      hasMore: true, nextBefore: 2,
-    });
-  });
-  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret-key', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json') });
-  const url = await listen(server);
-  const ofChain = async () => (await (await fetch(`${url}/api/serial-progress`)).json()).chains[0].cumulativeUsage;
-  try {
-    // 台账已到底（complete=true），本次只需回填断点之外的旧区：中途 502 → 断点在盘上。
-    writeFileSync(path.join(root, 'chain-usage.json'), JSON.stringify({
-      version: 2, complete: false, backfillCursor: null, updatedAt: isoToday(), seen: [], rules: {},
-    }));
-    const firstResponse = await fetch(`${url}/api/serial-progress`);
-    assert.equal(firstResponse.status, 200, '中台抖动不能把项目进度面板打成 502');
-    const firstBody = await firstResponse.json();
-    assert.ok(firstBody.chains.length > 0, '链进度照常返回');
-    const ledger = readLedgerFile(root);
-    assert.equal(ledger.rules['V6串行推进'].cost, 2, '翻页失败前已扫页的进度必须落盘');
-    assert.equal(ledger.backfillCursor, 2, '续翻断点必须落盘');
-    const calls = hub.requests.length;
-    failBefore = false;
-    const second = await ofChain();
-    assert.equal(hub.requests.length, calls, '退避期内不再发起任何中台请求');
-    assert.equal(second.cost, 2, '退避期按已落盘台账重建，不丢弃断点进度');
-    assert.equal(second.backfillPending, true, '尚未补全到底时保持如实标注');
-    const third = await ofChain();
-    assert.equal(third.cost, second.cost, '故障后的读数走台账，不回到今日窗口冒充');
-  } finally { await close(server); await close(hub.server); }
 });
 
 test('跨路由共享在途扫描：链累计不被 project-usage 的空链结果吃掉', async () => {
@@ -530,7 +465,7 @@ test('节点最近一轮：只认触发事件 subject=节点 id 的轮次，取�
     store.runs[0] = withSubject(finished(6, 'V6开发', { input: 2, output: 3, cost: 0.5 }), 'n1');
     assert.deepEqual((await ofNode()).n1, { id: 6, agent: 'claude', state: 'done', usage: { input: 2, output: 3, cost: 0.5, billing: { unknown: 1 } } }, '跑完后补上自报用量');
     assert.equal((await progress()).chains[0].cumulativeUsage.cost, 2.52, '节点记录不影响费用累计（5+3+2+6 四轮，Other 规则不计）');
-    assert.ok(hub.requests.length > 0);
+    assert.equal(hub.requests.length, 0, '台账不再向中台发请求');
   } finally { await close(server); await close(hub.server); }
 });
 
@@ -621,9 +556,8 @@ test('规则改名后旧台账归属不丢：仍计入原项目而不是「未�
   } finally { await close(server); await close(hub.server); }
 });
 
-test('台账体积有界：计费 id 与 seen 按上限保留最近一段（#88）', async () => {
+test('台账体积有界：计费 id 按上限保留最近一段（#88）', async () => {
   process.env.CHAIN_USAGE_COUNTED_MAX = '2';
-  process.env.CHAIN_USAGE_SEEN_MAX = '3';
   const { root, store, hub, server, chainUsageOf } = await setup();
   try {
     store.runs = [finished(5, 'V6串行推进', { input: 1, output: 0 }), finished(4, 'V6串行推进', { input: 1, output: 0 }),
@@ -632,10 +566,9 @@ test('台账体积有界：计费 id 与 seen 按上限保留最近一段（#88�
     assert.equal(usage.rounds, 4, '轮次仍完整计数');
     const ledger = readLedgerFile(root);
     assert.ok(ledger.rules['V6串行推进'].counted.length <= 2, `counted 必须封顶：${ledger.rules['V6串行推进'].counted.length}`);
-    assert.ok(ledger.seen.length <= 3, `seen 必须封顶：${ledger.seen.length}`);
+    assert.equal(ledger.watermark, 5, '水位照常推进，不靠 seen 记覆盖');
   } finally {
     delete process.env.CHAIN_USAGE_COUNTED_MAX;
-    delete process.env.CHAIN_USAGE_SEEN_MAX;
     await close(server); await close(hub.server);
   }
 });
@@ -653,7 +586,8 @@ test('多路由按输入缓存用量投影：交替刷新零台账重读，同�
   writeRuntime(root, [['v6-serial.json', '/p/v6app'], ['mtexec-serial.json', '/p/mt']]);
   writeAgents(root);
   const rules = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8')).rules;
-  const config = { hubUrl: hub.url, ownerKey: 'server-secret-key', root, rulesFile: path.join(root, 'rules.json') };
+  const usageRuns = async (after, limit) => store.runs.filter(run => run.id > after).sort((a, b) => a.id - b.id).slice(0, limit);
+  const config = { hubUrl: hub.url, ownerKey: 'server-secret-key', root, rulesFile: path.join(root, 'rules.json'), usageRuns };
   store.runs = [
     withSubject(finished(3, 'V6开发', { input: 100, output: 50, cost: 2.5 }), 'n1'),
     { ...finished(2, 'V6串行推进', null), agent: 'claude' },
@@ -706,74 +640,42 @@ test('多路由按输入缓存用量投影：交替刷新零台账重读，同�
   assert.notStrictEqual(expanded, serial1);
 });
 
-test('扫描与退避生命周期：新扫描与退避进入/退出均使旧投影失效并保持去重回填与计费语义', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'chain-usage-proj-invalidate-'));
+test('读取失败与恢复：退避期各路由复用投影，恢复后补计且旧投影失效', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'chain-usage-backoff-'));
   const file = ledgerPath(root);
-  let failBefore = false;
-  let extraRun = false;
-  const hub = await fakeHub((req, res) => {
-    if (req.url.includes('before=')) {
-      if (failBefore) return json(res, { error: 'hub 502' }, 502);
-      return json(res, {
-        runs: [finished(1, 'V6串行推进', { input: 10, output: 10, cost: 4 })],
-        hasMore: false,
-        nextBefore: null,
-      });
-    }
-    const runs = [
-      ...(extraRun ? [finished(3, 'V6开发', { input: 5, output: 5, cost: 6 })] : []),
-      finished(2, 'V6串行推进', { input: 10, output: 10, cost: 2 }),
-    ];
-    return json(res, { runs, hasMore: true, nextBefore: 2 });
-  });
+  const store = { runs: [finished(2, 'V6串行推进', { input: 10, output: 10, cost: 2 })], fail: false };
+  const usageRuns = async (after, limit) => {
+    if (store.fail) throw new Error('db 暂不可读');
+    return store.runs.filter(run => run.id > after).sort((a, b) => a.id - b.id).slice(0, limit);
+  };
   t.after(async () => {
     try { chmodSync(file, 0o600); } catch {}
-    await close(hub.server);
     rmSync(root, { recursive: true, force: true });
   });
   writeRuntime(root, [['v6-serial.json', '/p/v6app']]);
   const rules = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8')).rules;
-  const config = { hubUrl: hub.url, ownerKey: 'server-secret-key', root, rulesFile: path.join(root, 'rules.json') };
-  const serialChains = [{ sourceFile: 'v6-serial.json', project: '/p/v6app', order: ['n1'], nodes: [{ id: 'n1' }] }];
+  const config = { hubUrl: 'http://127.0.0.1:1', ownerKey: 'k', root, rulesFile: path.join(root, 'rules.json'), usageRuns };
+  const chains = [{ sourceFile: 'v6-serial.json', project: '/p/v6app', order: ['n1'], nodes: [{ id: 'n1' }] }];
 
-  // 1) 首扫中途 502 进入退避：首扫已落盘页生效，退避期内多路由交替刷新复用退避期投影且零中台请求
-  failBefore = true;
-  const backoffSerial1 = await refreshUsage({ config, rules, chains: serialChains, ttlMs: 250, backoffMs: 500 });
-  assert.equal(backoffSerial1.byChain.get('v6-serial.json').cost, 2);
-  assert.equal(backoffSerial1.byChain.get('v6-serial.json').backfillPending, true);
-  const callsAtBackoff = hub.requests.length;
+  const first = await refreshUsage({ config, rules, chains, ttlMs: 250, backoffMs: 400 });
+  assert.equal(first.byChain.get('v6-serial.json').cost, 2);
 
-  if (process.getuid?.() !== 0) chmodSync(file, 0o000);
-  const backoffProj1 = await refreshUsage({ config, rules, chains: [], ttlMs: 250, backoffMs: 500 });
-  const backoffSerial2 = await refreshUsage({ config, rules, chains: serialChains, ttlMs: 250, backoffMs: 500 });
-  const backoffProj2 = await refreshUsage({ config, rules, chains: [], ttlMs: 250, backoffMs: 500 });
-  assert.strictEqual(backoffSerial2, backoffSerial1, '退避期内交替刷新应命中缓存');
-  assert.strictEqual(backoffProj2, backoffProj1, '退避期内 project 路由应命中缓存');
-  assert.equal(backoffProj1.byRule.get('V6串行推进').backfillPending, true);
-  assert.equal(hub.requests.length, callsAtBackoff, '退避期内零中台请求');
+  store.fail = true;
+  store.runs.push(finished(5, 'V6开发', { input: 5, output: 5, cost: 3 }));
+  const failedSerial = await refreshUsage({ config, rules, chains, ttlMs: 250, backoffMs: 400 });
+  const failedProj = await refreshUsage({ config, rules, chains: [], ttlMs: 250, backoffMs: 400 });
+  assert.equal(failedSerial.byChain.get('v6-serial.json').cost, 2, '失败时沿用已入账结果');
+  assert.equal(readLedgerFile(root).watermark, 2, '失败不得推进水位');
+  const sameSerial = await refreshUsage({ config, rules, chains, ttlMs: 250, backoffMs: 400 });
+  assert.strictEqual(sameSerial, failedSerial, '退避期内命中缓存');
 
-  // 2) 退避到期后恢复权限并续翻到底：旧退避投影必须全部失效，不重复计费
-  if (process.getuid?.() !== 0) chmodSync(file, 0o600);
-  failBefore = false;
-  await new Promise(resolve => setTimeout(resolve, 550));
-  const afterBackoffSerial = await refreshUsage({ config, rules, chains: serialChains, ttlMs: 250, backoffMs: 500 });
-  assert.notStrictEqual(afterBackoffSerial, backoffSerial1, '退避后新扫描必须使旧投影失效');
-  assert.equal(afterBackoffSerial.byChain.get('v6-serial.json').cost, 6, '回填补齐旧页且不重复计费');
-  assert.equal(afterBackoffSerial.byChain.get('v6-serial.json').backfillPending, undefined);
-  const afterBackoffProj = await refreshUsage({ config, rules, chains: [], ttlMs: 250, backoffMs: 500 });
-  assert.notStrictEqual(afterBackoffProj, backoffProj1, '非发起方路由在扫描后也必须失效重建');
-  assert.equal(afterBackoffProj.byRule.get('V6串行推进').cost, 6);
-  assert.equal(afterBackoffProj.byRule.get('V6串行推进').backfillPending, undefined);
-
-  // 3) TTL 到期后新轮次入账：新扫描再次使所有路由投影失效
-  extraRun = true;
-  await new Promise(resolve => setTimeout(resolve, 300));
-  const freshProj = await refreshUsage({ config, rules, chains: [], ttlMs: 250, backoffMs: 500 });
-  const freshSerial = await refreshUsage({ config, rules, chains: serialChains, ttlMs: 250, backoffMs: 500 });
-  assert.notStrictEqual(freshProj, afterBackoffProj);
-  assert.notStrictEqual(freshSerial, afterBackoffSerial);
-  assert.equal(freshSerial.byChain.get('v6-serial.json').cost, 12);
-  assert.equal(freshSerial.byChain.get('v6-serial.json').rounds, 3);
+  store.fail = false;
+  await new Promise(resolve => setTimeout(resolve, 450));
+  const fresh = await refreshUsage({ config, rules, chains, ttlMs: 250, backoffMs: 400 });
+  assert.equal(fresh.byChain.get('v6-serial.json').cost, 5, '恢复后补计新增轮次');
+  const freshProj = await refreshUsage({ config, rules, chains: [], ttlMs: 250, backoffMs: 400 });
+  assert.notStrictEqual(freshProj, failedProj, '恢复后旧投影失效');
+  assert.equal(freshProj.byRule.get('V6开发').cost, 3);
 });
 
 test('HTTP 三路由（serial-progress / project-usage / archive）交替刷新基准：零台账重读且耗时有界', async t => {

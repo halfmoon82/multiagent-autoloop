@@ -174,6 +174,7 @@ test('跨页同日归集与取消/失败已生用量入账：消除总览与项�
   const sessions = { async list() { return []; }, async listArchived() { return []; }, dispose() {} };
   const server = createConsoleServer({
     hubUrl: hub.url,
+    usageRuns: async (after, limit) => hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit),
     ownerKey: 'secret-owner',
     host: '127.0.0.1',
     root,
@@ -265,6 +266,7 @@ test('共用 hubRunId 全局去重：多节点/重试引用同一 Hub 轮次在�
   const sessions = { async list() { return []; }, async listArchived() { return []; }, dispose() {} };
   const server = createConsoleServer({
     hubUrl: hub.url,
+    usageRuns: async (after, limit) => hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit),
     ownerKey: 'secret-owner',
     host: '127.0.0.1',
     root,
@@ -418,6 +420,7 @@ test('规范化项目根建账：同名尾目录双项目独立建账并附父�
   const hub = await fakeHub(handler);
   const server = createConsoleServer({
     hubUrl: hub.url,
+    usageRuns: async (after, limit) => hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit),
     ownerKey: 'secret-owner',
     host: '127.0.0.1',
     root,
@@ -488,6 +491,7 @@ test('Hub 翻页不可达时保持保守如实展示未上报，绝不写入偏�
   const hub = await fakeHub(handler);
   const server = createConsoleServer({
     hubUrl: hub.url,
+    usageRuns: async (after, limit) => hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit),
     ownerKey: 'secret-owner',
     host: '127.0.0.1',
     root,
@@ -583,6 +587,7 @@ test('回归：首页并入旧在途轮次不掩盖中间翻页缺口、深处�
   const hub = await fakeHub(handler);
   const server = createConsoleServer({
     hubUrl: hub.url,
+    usageRuns: async (after, limit) => hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit),
     ownerKey: 'secret-owner',
     host: '127.0.0.1',
     root,
@@ -725,6 +730,7 @@ test('真机规模 P1 回归：PAGE=60 × 12 天 6300 轮首次扫描在昨日�
   const hub = await fakeHub(countedHandler);
   const server = createConsoleServer({
     hubUrl: hub.url,
+    usageRuns: async (after, limit) => hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit),
     ownerKey: 'secret-owner',
     host: '127.0.0.1',
     root,
