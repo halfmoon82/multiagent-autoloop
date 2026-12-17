@@ -8,6 +8,7 @@ import {
   createPullRefreshGesture, createVersionWatcher, extractMobileAssetVersion, isBundledShell,
   readSessionValue, writeSessionValue, restoreTab, REFRESH_TAB_KEY, REFRESH_VERSION_KEY,
   reloadAfterReconnect, TAB_REFRESH_EVENT, createAutoRefresher,
+  resolveConsoleRouteLabel,
 } from './shell.mjs';
 import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
 import { createNativeScanSession, nativeScanBridge } from './native-scan.mjs';
@@ -146,6 +147,8 @@ function boot() {
     bindCard: $('bind-card'), unlockCard: $('unlock-card'), toast: $('toast'),
     baseUrl: $('base-url'), bindName: $('bind-name'), bindPayload: $('bind-payload'), bindSubmit: $('bind-submit'), bindStatus: $('bind-status'),
     scanBind: $('scan-bind'), albumBind: $('album-bind'), scanCancel: $('scan-cancel'), scanVideo: $('scan-video'), scanStatus: $('scan-status'),
+    wifiDiscoverBtn: $('wifi-discover-btn'), wifiDiscoverStatus: $('wifi-discover-status'), wifiPairCode: $('wifi-pair-code'), wifiPairSubmit: $('wifi-pair-submit'),
+    pasteBindSubmit: $('paste-bind-submit'), routeModeBadge: $('route-mode-badge'), settingsRouteStatus: $('settings-route-status'),
     unlock: $('unlock'), lockError: $('lock-error'),
     deviceName: $('device-name'), consoleIndicator: $('console-indicator'), connectionStatus: $('connection-status'),
     connectionError: $('connection-error'), reconnect: $('reconnect'), rebind: $('rebind'),
@@ -259,10 +262,69 @@ function boot() {
   let showMobileTodosBanner = () => {};
   let syncMobilePostLoadDom = () => {};
 
+  const rawWindowFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+  let vpnTransport = null;
+  let activeRouteMode = 'custom-domain';
+  let singleVpnPeerMeta = null;
+  let discoveredWifiConsole = null;
+  const vpnTransportReady = import('./src/features/vpn-bind/index.mjs').then(mod => {
+    vpnTransport = mod.createMobileVpnTransport({
+      ...(rawWindowFetch ? { fetchImpl: rawWindowFetch } : {}),
+      onRouteChange: ({ state: nextRouteState }) => {
+        activeRouteMode = nextRouteState || 'custom-domain';
+        render();
+      },
+    });
+    return vpnTransport;
+  }).catch(() => null);
+  const ensureVpnTransport = async () => vpnTransport || vpnTransportReady;
+
+  const currentPeerMeta = () => {
+    if (hub.enabled) return hub.registry?.currentEntry?.() || null;
+    return singleVpnPeerMeta;
+  };
+
+  // 子页面（如 pages/sessions.mjs 的 fetchWithTimeout / globalThis.fetch）直接请求当前控制台 /api/mobile/* 时，
+  // 统一收口到当前官方通道 peer 传输（直连优先 -> 官方 vpn-service 中转）；自有域名无 peerId 时零干预原样放行。
+  if (rawWindowFetch) {
+    window.fetch = (input, init) => {
+      const peerMeta = currentPeerMeta();
+      if (peerMeta?.peerId && vpnTransport) {
+        const urlStr = typeof input === 'string'
+          ? input
+          : (typeof URL !== 'undefined' && input instanceof URL ? input.toString() : String(input?.url || ''));
+        try {
+          const parsed = new URL(urlStr, window.location.origin);
+          const activeBase = consoleBase();
+          const activeOrigin = activeBase ? new URL(activeBase, window.location.origin).origin : null;
+          const matchesActivePeer = parsed.origin === activeOrigin
+            || (peerMeta.vpnRoute && parsed.origin === new URL(peerMeta.vpnRoute).origin)
+            || (peerMeta.lanOrigin && parsed.origin === new URL(peerMeta.lanOrigin).origin);
+          if (matchesActivePeer && parsed.pathname.startsWith('/api/mobile/')) {
+            const mergedInit = (typeof Request !== 'undefined' && input instanceof Request && !init)
+              ? { method: input.method, headers: input.headers }
+              : init;
+            return vpnTransport.createFetchForConsole(peerMeta)(`${parsed.pathname}${parsed.search}`, mergedInit);
+          }
+        } catch { /* 非标准 URL 输入原样走原生 fetch */ }
+      }
+      return rawWindowFetch(input, init);
+    };
+  }
+
   const getClient = () => {
     const base = consoleBase();
+    const peerMeta = currentPeerMeta();
+    const peerFetch = peerMeta?.peerId && vpnTransport ? vpnTransport.createFetchForConsole(peerMeta) : null;
     if (!client || clientBase !== base || clientTokens !== tokenStore) {
-      const rawClient = createMobileClient({ base, state, tokenStore, onTransportError, timeline: startup }); // 内部强制 HTTPS / 站点根校验
+      const rawClient = createMobileClient({
+        base,
+        state,
+        tokenStore,
+        onTransportError,
+        timeline: startup,
+        ...(peerFetch ? { fetchImpl: peerFetch } : {}),
+      }); // 内部强制 HTTPS / 站点根校验
       const origApi = rawClient.api.bind(rawClient);
       rawClient.api = async key => {
         const epochAtStart = mobileCardEpoch;
@@ -317,12 +379,24 @@ function boot() {
     return client;
   };
 
-  const connectionLabel = () => ({
-    connecting: '正在连接…',
-    online: '已安全连接',
-    offline: '网络已断开，等待重连',
-    error: '连接异常，准备重试',
-  })[state.connection] || '未连接';
+  const currentRouteLabel = () => {
+    const meta = currentPeerMeta();
+    return resolveConsoleRouteLabel({
+      peerId: meta?.peerId || null,
+      routeMode: activeRouteMode,
+      connection: state.connection,
+    });
+  };
+
+  const connectionLabel = () => {
+    const routeText = currentRouteLabel();
+    return ({
+      connecting: '正在连接…',
+      online: `已安全连接 · ${routeText}`,
+      offline: `网络已断开，等待重连 · ${routeText}`,
+      error: `连接异常，准备重试 · ${routeText}`,
+    })[state.connection] || '未连接';
+  };
 
   // ---- 路由与接缝 ----
   const hooks = createDefaultHooks();
@@ -947,6 +1021,15 @@ function boot() {
       if (els.consoleIndicator.textContent !== label) els.consoleIndicator.textContent = label;
       els.consoleIndicator.title = String(currentConsole.origin || consoleName);
     }
+    const routeBadgeText = currentRouteLabel();
+    if (els.routeModeBadge) {
+      els.routeModeBadge.hidden = !showMain;
+      if (els.routeModeBadge.textContent !== routeBadgeText) els.routeModeBadge.textContent = routeBadgeText;
+    }
+    if (els.settingsRouteStatus) {
+      const nextSettingsRoute = `当前链路状态：${routeBadgeText}`;
+      if (els.settingsRouteStatus.textContent !== nextSettingsRoute) els.settingsRouteStatus.textContent = nextSettingsRoute;
+    }
     els.connectionStatus.setAttribute('aria-label', connectionLabel());
     els.connectionStatus.title = connectionLabel();
     els.connectionStatus.dataset.state = state.connection;
@@ -962,11 +1045,30 @@ function boot() {
 
   // 手工粘贴与扫码共用同一条绑定路径：一次性载荷只在内存里流转，不写日志/存储。
   // 多控制台：添加 = 在该地址上绑定；绑定成功才写入清单（地址非法/不可达不写入，就地报错）。
-  async function bindHubConsole(payloadText) {
+  async function bindHubConsole(payloadText, targetMeta = null) {
     const wasUnlocked = state.canShowMain();
-    await hub.registry.addConsole({ base: els.baseUrl.value }, (origin, consoleTokens) =>
-      createMobileClient({ base: origin, state, tokenStore: consoleTokens })
-        .bind(payloadText, els.bindName.value || 'Android 设备', 'Android'));
+    await hub.registry.addConsole({
+      base: targetMeta?.kind === 'official-vpn' ? targetMeta.route : els.baseUrl.value,
+      ...(targetMeta?.kind === 'official-vpn' ? {
+        peerId: targetMeta.peerId,
+        hostPubKeyFp: targetMeta.fp,
+        vpnRoute: targetMeta.route,
+      } : {}),
+    }, async (origin, consoleTokens) => {
+      const vt = targetMeta?.kind === 'official-vpn' ? await ensureVpnTransport() : null;
+      if (targetMeta?.kind === 'official-vpn' && vt) {
+        const res = await vt.bindWithBackupOrQr({
+          payloadText,
+          name: els.bindName.value || 'Android 设备',
+          platform: 'Android',
+        });
+        await consoleTokens.set(res.deviceToken);
+        state.setToken(res.deviceToken);
+        return res;
+      }
+      return createMobileClient({ base: origin, state, tokenStore: consoleTokens })
+        .bind(payloadText, els.bindName.value || 'Android 设备', 'Android');
+    });
     notifyConsoles();
     if (wasUnlocked) {
       // 已解锁时添加：新控制台即当前，整页重建连接上下文并直接进入，免重复生物识别。
@@ -998,8 +1100,24 @@ function boot() {
         if (!els.baseUrl.value.trim()) throw new MobileShellError('LEGACY_BIND_BASE', '旧版绑定码不含控制台地址，请重新生成二维码，或填写控制台地址后重试');
         normalizeBaseUrl(els.baseUrl.value);
       }
-      if (hub.enabled) bindMessage = await bindHubConsole(payloadText);
-      else {
+      if (hub.enabled) bindMessage = await bindHubConsole(payloadText, target);
+      else if (target.kind === 'official-vpn') {
+        const vt = await ensureVpnTransport();
+        if (!vt) throw new MobileShellError('VPN_UNAVAILABLE', '官方通道模块未就绪，请重试');
+        const res = await vt.bindWithBackupOrQr({
+          payloadText,
+          name: els.bindName.value || 'Android 设备',
+          platform: 'Android',
+        });
+        await tokenStore.set(res.deviceToken);
+        state.setToken(res.deviceToken);
+        singleVpnPeerMeta = res;
+        activeRouteMode = 'relay';
+        client = null;
+        bindMessage = '绑定成功，请通过生物识别解锁';
+      } else {
+        singleVpnPeerMeta = null;
+        activeRouteMode = 'custom-domain';
         await getClient().bind(payloadText, els.bindName.value || 'Android 设备', 'Android');
         bindMessage = '绑定成功，请通过生物识别解锁';
       }
@@ -1025,6 +1143,91 @@ function boot() {
     if (bindPending || scanSession) return;
     showScanStatus('');
     void doBind(els.bindPayload.value);
+  });
+
+  els.pasteBindSubmit?.addEventListener('click', async () => {
+    if (bindPending || scanSession) return;
+    showScanStatus('');
+    let code = els.bindPayload.value.trim();
+    if (!code && navigator.clipboard?.readText) {
+      try {
+        code = (await navigator.clipboard.readText()).trim();
+        if (code) els.bindPayload.value = code;
+      } catch { /* 无剪贴板权限时由输入框承接 */ }
+    }
+    void doBind(code);
+  });
+
+  els.wifiDiscoverBtn?.addEventListener('click', async () => {
+    const vt = await ensureVpnTransport();
+    if (!vt) return;
+    if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = '正在扫描同 Wi-Fi 控制台…';
+    try {
+      const res = await vt.discoverWifi();
+      if (res?.found) {
+        discoveredWifiConsole = res;
+        if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = `已发现同 Wi-Fi 控制台：「${res.consoleName || 'NoMoTo 控制台'}」，请输入 6 位对位码`;
+      } else if (els.wifiDiscoverStatus) {
+        els.wifiDiscoverStatus.textContent = '未发现开启 10 分钟配对窗口的同 Wi-Fi 控制台（也可直接粘贴完整备用绑定码）';
+      }
+    } catch (error) {
+      if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = error?.message || '局域网扫描失败，请改用备用绑定码粘贴连接';
+    }
+  });
+
+  els.wifiPairSubmit?.addEventListener('click', async () => {
+    const vt = await ensureVpnTransport();
+    if (bindPending || scanSession || !vt) return;
+    const pin = els.wifiPairCode?.value?.trim() || '';
+    bindPending = true;
+    bindMessage = '';
+    render();
+    try {
+      const res = await vt.pairWithSixDigitCode({
+        pairCode: pin,
+        name: els.bindName.value || 'Android 设备',
+        platform: 'Android',
+        host: discoveredWifiConsole?.host,
+        tcpPort: discoveredWifiConsole?.tcpPort,
+        udpPort: discoveredWifiConsole?.udpPort,
+      });
+      const targetOrigin = res.lanOrigin || res.vpnRoute || window.location.origin;
+      if (hub.enabled) {
+        await hub.registry.addConsole({
+          base: targetOrigin,
+          name: res.consoleName || undefined,
+          peerId: res.peerId,
+          hostPubKeyFp: res.hostPubKeyFp,
+          lanOrigin: res.lanOrigin,
+          vpnRoute: res.vpnRoute,
+        }, async (_origin, consoleTokens) => {
+          await consoleTokens.set(res.deviceToken);
+          state.setToken(res.deviceToken);
+          return res;
+        });
+        notifyConsoles();
+        tokenStore = hub.registry.tokenStoreFor(hub.registry.current());
+        if (!hub.booted) hub.booted = hub.registry.current();
+        hub.adding = false;
+        hub.enterAfterUnlock = true;
+      } else {
+        await tokenStore.set(res.deviceToken);
+        state.setToken(res.deviceToken);
+        singleVpnPeerMeta = res;
+        window.AutoloopConsoleBase = targetOrigin;
+        els.baseUrl.value = targetOrigin;
+      }
+      activeRouteMode = res.lanOrigin ? 'p2p' : 'relay';
+      client = null;
+      if (els.wifiPairCode) els.wifiPairCode.value = '';
+      bindMessage = '同 Wi-Fi 6 位码配对成功（已同时开通内外网凭证），请通过生物识别解锁';
+      render();
+    } catch (error) {
+      bindMessage = error?.message || '6 位对位码验证失败，请核对电脑屏幕上的数字';
+      render();
+    } finally {
+      bindPending = false;
+    }
   });
 
   // 取景框收起后文案会上移：把状态行滚进可视区，保证失败原因手机上看得见（非浏览器环境无此方法时忽略）。
@@ -1148,6 +1351,9 @@ function boot() {
     void (async () => {
       cancelRetry();
       const prevOrigin = consoleBase();
+      const prevMeta = currentPeerMeta();
+      if (prevMeta?.consoleId) vpnTransport?.disconnectPeer?.(prevMeta.consoleId);
+      singleVpnPeerMeta = null;
       hasInitialContent = false;
       clearTodoDraftsForOrigin(prevOrigin);
       clearPageContext();
@@ -1473,6 +1679,8 @@ function boot() {
   async function removeConsole(origin) {
     if (!hub.enabled) return;
     const wasCurrent = origin === hub.registry.current();
+    const removedEntry = hub.registry.list().find(item => item.origin === origin) || null;
+    if (removedEntry?.consoleId) vpnTransport?.disconnectPeer?.(removedEntry.consoleId);
     // 解绑：先趁凭证还在向该控制台注销 push token（失败只丢注销，不挡解绑）。
     if (push) { try { await push.unregister(origin, await hub.registry.tokenStoreFor(origin).get()); } catch { /* 同上 */ } }
     clearTodoDraftsForOrigin(origin);

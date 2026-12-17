@@ -22,7 +22,15 @@ function stripControlChars(value) {
   return String(value ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-export function normalizeConsoleOrigin(raw, { allowLocalHttp = true } = {}) {
+function isPrivateLanHost(hostname) {
+  const parts = String(hostname || '').split('.');
+  if (parts.length !== 4 || !parts.every(p => /^\d{1,3}$/.test(p))) return false;
+  const nums = parts.map(Number);
+  if (nums.some(n => n < 0 || n > 255)) return false;
+  return nums[0] === 10 || (nums[0] === 172 && nums[1] >= 16 && nums[1] <= 31) || (nums[0] === 192 && nums[1] === 168);
+}
+
+export function normalizeConsoleOrigin(raw, { allowLocalHttp = true, allowPrivateLanHttp = false } = {}) {
   if (typeof raw !== 'string' || !raw.trim()) {
     throw new DesktopBindingError('INVALID_ORIGIN', '请填写控制台地址');
   }
@@ -42,13 +50,14 @@ export function normalizeConsoleOrigin(raw, { allowLocalHttp = true } = {}) {
     throw new DesktopBindingError('INVALID_ORIGIN', '控制台地址只能是站点根地址');
   }
   const isLocal = allowLocalHttp && LOCAL_HOSTNAMES.has(parsed.hostname);
-  if (parsed.protocol !== 'https:' && !isLocal) {
+  const isPrivateLan = allowPrivateLanHttp && isPrivateLanHost(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !isLocal && !isPrivateLan) {
     throw new DesktopBindingError('INSECURE_ORIGIN', '远程访问必须使用 HTTPS');
   }
   return parsed.origin;
 }
 
-// 严格解析网页端「设备授权管理」生成的一次性绑定码/二维码载荷；错误提示绝不复述输入内容。
+// 严格解析网页端「设备授权管理」生成的一次性绑定码/二维码载荷（含官方通道 autoloop://bind?route=...）；错误提示绝不复述输入内容。
 export function parseBindCode(raw) {
   if (typeof raw !== 'string') {
     throw new DesktopBindingError('INVALID_BIND', '请粘贴目标控制台生成的完整绑定码或二维码内容');
@@ -58,6 +67,24 @@ export function parseBindCode(raw) {
   if (schemeMatch) return { origin: null, token: schemeMatch[1] };
   const bareMatch = /^([0-9a-f]{64})$/.exec(value);
   if (bareMatch) return { origin: null, token: bareMatch[1] };
+  if (value.startsWith('autoloop://bind?')) {
+    try {
+      const u = new URL(value);
+      const keys = [...u.searchParams.keys()];
+      const allowed = new Set(['route', 'peer', 'fp', 'token']);
+      if (!u.username && !u.password && !u.hash && keys.length === 4 && keys.every(k => allowed.has(k))) {
+        const token = u.searchParams.get('token') || '';
+        const peerId = (u.searchParams.get('peer') || '').trim();
+        const fp = (u.searchParams.get('fp') || '').trim();
+        const routeRaw = (u.searchParams.get('route') || '').trim();
+        if (/^[0-9a-f]{64}$/.test(token) && peerId && fp && routeRaw) {
+          const normalizedRoute = normalizeConsoleOrigin(routeRaw.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:'));
+          return { origin: null, token, route: normalizedRoute, peerId, fp };
+        }
+      }
+    } catch { /* fallthrough */ }
+    throw new DesktopBindingError('INVALID_BIND', '绑定码格式无效，请在目标控制台网页端重新生成');
+  }
   try {
     const url = new URL(value);
     const hashMatch = /^#bind=([0-9a-f]{64})$/.exec(url.hash);
@@ -66,6 +93,12 @@ export function parseBindCode(raw) {
     }
   } catch { /* 统一安全提示，绝不回显令牌 */ }
   throw new DesktopBindingError('INVALID_BIND', '绑定码格式无效，请在目标控制台网页端重新生成');
+}
+
+export function consoleIdForPeer(peerId) {
+  const safe = typeof peerId === 'string' ? peerId.trim() : '';
+  if (!safe) throw new DesktopBindingError('INVALID_PEER', '控制台 peerId 无效');
+  return `con_${createHash('sha256').update(safe).digest('hex').slice(0, 16)}`;
 }
 
 export function consoleIdForOrigin(origin) {
@@ -186,6 +219,7 @@ async function fetchJsonWithTimeout(fetchImpl, url, options = {}, timeoutMs = DE
 export function createBindingStore({
   dir,
   safeStorage,
+  vpnClient = null,
   fetchImpl = (...args) => globalThis.fetch(...args),
   now = () => new Date(),
   timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -201,12 +235,25 @@ export function createBindingStore({
     consoles: [],
   };
 
+  function resolveRouteLabelForEntry(entry) {
+    if (!entry.peerId) return '自有域名';
+    const st = vpnClient?.getRouteState?.(entry.id, { hasPeer: true });
+    return st?.label || (entry.lanOrigin ? '点对点直连' : '官方兜底中转');
+  }
+
   function toPublicConsole(entry) {
     return {
       id: entry.id,
       origin: entry.origin,
       name: entry.name,
       ...(entry.nameFromHost ? { nameFromHost: true } : {}),
+      ...(entry.peerId ? {
+        peerId: entry.peerId,
+        hostPubKeyFp: entry.hostPubKeyFp || null,
+        lanOrigin: entry.lanOrigin || null,
+        vpnRoute: entry.vpnRoute || null,
+      } : {}),
+      routeLabel: resolveRouteLabelForEntry(entry),
       deviceId: entry.deviceId,
       deviceName: entry.deviceName,
       platform: entry.platform || 'macOS',
@@ -226,6 +273,12 @@ export function createBindingStore({
         origin: entry.origin,
         name: entry.name,
         ...(entry.nameFromHost ? { nameFromHost: true } : {}),
+        ...(entry.peerId ? {
+          peerId: entry.peerId,
+          hostPubKeyFp: entry.hostPubKeyFp || null,
+          lanOrigin: entry.lanOrigin || null,
+          vpnRoute: entry.vpnRoute || null,
+        } : {}),
         deviceId: entry.deviceId,
         deviceName: entry.deviceName,
         platform: entry.platform || 'macOS',
@@ -237,6 +290,84 @@ export function createBindingStore({
 
   function findEntry(consoleId) {
     return state.consoles.find(item => item.id === consoleId) || null;
+  }
+
+  function getVpnTicket(consoleId) {
+    try { return vault.get(`${consoleId}:vpn-ticket`); } catch { return null; }
+  }
+
+  function syncPeerWithVpnClient(entry) {
+    if (!entry?.peerId || !vpnClient?.registerConsolePeer) return;
+    let token = null;
+    try { token = vault.get(entry.id); } catch { token = null; }
+    vpnClient.registerConsolePeer({
+      consoleId: entry.id,
+      peerId: entry.peerId,
+      hostPubKeyFp: entry.hostPubKeyFp || null,
+      lanOrigin: entry.lanOrigin || null,
+      vpnRoute: entry.vpnRoute || null,
+      vpnTicket: getVpnTicket(entry.id),
+      deviceToken: token,
+    });
+  }
+
+  function saveBoundConsole({
+    id,
+    origin,
+    peerId = null,
+    hostPubKeyFp = null,
+    lanOrigin = null,
+    vpnRoute = null,
+    vpnTicket = null,
+    deviceToken,
+    device,
+    hostConsoleName = null,
+    customConsoleName = '',
+    safeDeviceName,
+    safePlatform,
+  }) {
+    const existingIndex = state.consoles.findIndex(item => item.id === id);
+    const previousToken = existingIndex >= 0 ? vault.get(id) : null;
+    const previousTicket = existingIndex >= 0 ? getVpnTicket(id) : null;
+    const snapshotConsoles = state.consoles.map(item => ({ ...item }));
+    const nextEntry = {
+      id,
+      origin,
+      ...(peerId ? {
+        peerId,
+        hostPubKeyFp: hostPubKeyFp || state.consoles[existingIndex]?.hostPubKeyFp || null,
+        lanOrigin: lanOrigin || state.consoles[existingIndex]?.lanOrigin || null,
+        vpnRoute: vpnRoute || state.consoles[existingIndex]?.vpnRoute || null,
+      } : {}),
+      name: sanitizeConsoleName(hostConsoleName || customConsoleName, origin, hostConsoleName ? 60 : 40),
+      nameFromHost: Boolean(hostConsoleName),
+      deviceId: String(device?.id || ''),
+      deviceName: safeDeviceName,
+      platform: safePlatform,
+      boundAt: String(device?.boundAt || now().toISOString()),
+      lastActiveAt: now().toISOString(),
+    };
+
+    try {
+      vault.set(id, deviceToken);
+      if (vpnTicket) vault.set(`${id}:vpn-ticket`, vpnTicket);
+      if (existingIndex >= 0) state.consoles[existingIndex] = nextEntry;
+      else state.consoles.push(nextEntry);
+      state.defaultDeviceName = safeDeviceName;
+      flushMeta();
+    } catch (error) {
+      state.consoles = snapshotConsoles;
+      try {
+        if (previousToken) vault.set(id, previousToken);
+        else vault.remove(id);
+        if (previousTicket) vault.set(`${id}:vpn-ticket`, previousTicket);
+        else vault.remove(`${id}:vpn-ticket`);
+      } catch { /* 回滚失败不覆盖原始错误 */ }
+      throw error;
+    }
+
+    syncPeerWithVpnClient(nextEntry);
+    return { console: toPublicConsole(nextEntry), created: existingIndex < 0 };
   }
 
   return {
@@ -253,15 +384,22 @@ export function createBindingStore({
         const seen = new Set();
         for (const item of Array.isArray(parsed?.consoles) ? parsed.consoles : []) {
           try {
-            const origin = normalizeConsoleOrigin(item?.origin);
-            const id = consoleIdForOrigin(origin);
+            const peerId = typeof item?.peerId === 'string' && item.peerId.trim() ? item.peerId.trim() : null;
+            const origin = normalizeConsoleOrigin(item?.origin, { allowPrivateLanHttp: Boolean(peerId) });
+            const id = peerId ? consoleIdForPeer(peerId) : consoleIdForOrigin(origin);
             if (seen.has(id)) continue;
             // 无有效钥匙串令牌的条目不视为已绑定（fail-closed）
             if (!vault.has(id) || !vault.get(id)) continue;
             seen.add(id);
-            state.consoles.push({
+            const entry = {
               id,
               origin,
+              ...(peerId ? {
+                peerId,
+                hostPubKeyFp: item?.hostPubKeyFp ? String(item.hostPubKeyFp) : null,
+                lanOrigin: item?.lanOrigin ? String(item.lanOrigin) : null,
+                vpnRoute: item?.vpnRoute ? String(item.vpnRoute) : null,
+              } : {}),
               name: sanitizeConsoleName(item?.name, origin, item?.nameFromHost ? 60 : 40),
               nameFromHost: item?.nameFromHost === true,
               deviceId: String(item?.deviceId || ''),
@@ -269,7 +407,9 @@ export function createBindingStore({
               platform: stripControlChars(item?.platform) || 'macOS',
               boundAt: String(item?.boundAt || now().toISOString()),
               lastActiveAt: item?.lastActiveAt ? String(item.lastActiveAt) : null,
-            });
+            };
+            state.consoles.push(entry);
+            syncPeerWithVpnClient(entry);
           } catch { /* 丢弃损坏条目，不阻断其他控制台 */ }
         }
       } catch {
@@ -330,8 +470,95 @@ export function createBindingStore({
       return this.getSettings();
     },
 
+    async pairWifiConsole({
+      host = '127.0.0.1',
+      udpPort = null,
+      tcpPort = null,
+      pairCode,
+      deviceName,
+      consoleName = '',
+      platform = 'macOS',
+    } = {}) {
+      if (!vpnClient?.pairWithSixDigitCode) {
+        throw new DesktopBindingError('VPN_UNAVAILABLE', '当前环境未启用同 Wi-Fi 6 位码通道桥');
+      }
+      const safeDeviceName = sanitizeDeviceName(deviceName, state.defaultDeviceName);
+      const safePlatform = stripControlChars(platform) || 'macOS';
+      let paired;
+      try {
+        paired = await vpnClient.pairWithSixDigitCode({
+          host,
+          udpPort,
+          tcpPort,
+          pairCode,
+          name: safeDeviceName,
+          platform: safePlatform,
+        });
+      } catch (err) {
+        throw new DesktopBindingError(err?.code || 'PAIR_FAILED', err?.message || '同 Wi-Fi 6 位码配对失败', err?.status || 400);
+      }
+      const origin = normalizeConsoleOrigin(paired.lanOrigin || paired.vpnRoute || 'http://127.0.0.1', {
+        allowPrivateLanHttp: true,
+      });
+      const id = paired.peerId ? consoleIdForPeer(paired.peerId) : consoleIdForOrigin(origin);
+      return saveBoundConsole({
+        id,
+        origin,
+        peerId: paired.peerId || null,
+        hostPubKeyFp: paired.hostPubKeyFp || null,
+        lanOrigin: paired.lanOrigin || null,
+        vpnRoute: paired.vpnRoute || null,
+        vpnTicket: paired.vpnTicket || null,
+        deviceToken: paired.deviceToken,
+        device: paired.device,
+        hostConsoleName: paired.consoleName,
+        customConsoleName: consoleName,
+        safeDeviceName,
+        safePlatform,
+      });
+    },
+
     async bindConsole({ bindCode, fallbackOrigin = '', deviceName, consoleName, platform = 'macOS' } = {}) {
       const parsed = parseBindCode(bindCode);
+      const safeDeviceName = sanitizeDeviceName(deviceName, state.defaultDeviceName);
+      const safePlatform = stripControlChars(platform) || 'macOS';
+
+      if (parsed.route && parsed.peerId) {
+        if (!vpnClient?.bindWithOfficialCode) {
+          throw new DesktopBindingError('VPN_UNAVAILABLE', '官方免域名通道桥尚未初始化');
+        }
+        let bound;
+        try {
+          bound = await vpnClient.bindWithOfficialCode({
+            bindCode: String(bindCode).trim(),
+            name: safeDeviceName,
+            platform: safePlatform,
+          });
+        } catch (err) {
+          if (err?.status === 410) throw new DesktopBindingError('BIND_EXPIRED', '绑定码已过期，请在目标控制台网页端重新生成', 410);
+          if (err?.status === 409) throw new DesktopBindingError('BIND_USED', '绑定码已使用，请在目标控制台网页端重新生成', 409);
+          if (err?.status === 400) throw new DesktopBindingError('BIND_INVALID', '绑定码无效，请在目标控制台网页端重新生成', 400);
+          throw new DesktopBindingError('BIND_FAILED', err?.message || '官方通道绑定失败，请稍后重试', err?.status || 502);
+        }
+        const origin = normalizeConsoleOrigin(bound.lanOrigin || parsed.route, { allowPrivateLanHttp: true });
+        const id = consoleIdForPeer(parsed.peerId);
+        return saveBoundConsole({
+          id,
+          origin,
+          peerId: parsed.peerId,
+          hostPubKeyFp: parsed.fp,
+          lanOrigin: bound.lanOrigin || null,
+          vpnRoute: parsed.route,
+          vpnTicket: bound.vpnTicket || null,
+          deviceToken: bound.deviceToken,
+          device: bound.device,
+          hostConsoleName: bound.consoleName,
+          customConsoleName: consoleName,
+          safeDeviceName,
+          safePlatform,
+        });
+      }
+
       const fallbackTrimmed = typeof fallbackOrigin === 'string' ? fallbackOrigin.trim() : '';
       let origin = parsed.origin;
       if (fallbackTrimmed) {
@@ -344,8 +571,6 @@ export function createBindingStore({
       if (!origin) {
         throw new DesktopBindingError('ORIGIN_REQUIRED', '旧版绑定码缺少控制台地址，请填写备用控制台地址');
       }
-      const safeDeviceName = sanitizeDeviceName(deviceName, state.defaultDeviceName);
-      const safePlatform = stripControlChars(platform) || 'macOS';
 
       const { response, data } = await fetchJsonWithTimeout(
         fetchImpl,
@@ -372,38 +597,23 @@ export function createBindingStore({
         throw new DesktopBindingError('BIND_FAILED', '绑定失败：服务端未返回设备凭证');
       }
 
-      const id = consoleIdForOrigin(origin);
-      const existingIndex = state.consoles.findIndex(item => item.id === id);
-      const previousToken = existingIndex >= 0 ? vault.get(id) : null;
-      const snapshotConsoles = state.consoles.map(item => ({ ...item }));
-      const nextEntry = {
+      const peerId = typeof data?.peerId === 'string' && data.peerId.trim() ? data.peerId.trim() : null;
+      const id = peerId ? consoleIdForPeer(peerId) : consoleIdForOrigin(origin);
+      return saveBoundConsole({
         id,
         origin,
-        name: sanitizeConsoleName(data?.consoleName || consoleName, origin, data?.consoleName ? 60 : 40),
-        nameFromHost: Boolean(data?.consoleName),
-        deviceId: String(data?.device?.id || ''),
-        deviceName: safeDeviceName,
-        platform: safePlatform,
-        boundAt: String(data?.device?.boundAt || now().toISOString()),
-        lastActiveAt: now().toISOString(),
-      };
-
-      try {
-        vault.set(id, data.deviceToken);
-        if (existingIndex >= 0) state.consoles[existingIndex] = nextEntry;
-        else state.consoles.push(nextEntry);
-        state.defaultDeviceName = safeDeviceName;
-        flushMeta();
-      } catch (error) {
-        state.consoles = snapshotConsoles;
-        try {
-          if (previousToken) vault.set(id, previousToken);
-          else vault.remove(id);
-        } catch { /* 回滚失败不覆盖原始错误 */ }
-        throw error;
-      }
-
-      return { console: toPublicConsole(nextEntry), created: existingIndex < 0 };
+        peerId,
+        hostPubKeyFp: data?.hostPubKeyFp || null,
+        lanOrigin: data?.lanOrigin || null,
+        vpnRoute: data?.vpnRoute || null,
+        vpnTicket: data?.vpnTicket || null,
+        deviceToken: data.deviceToken,
+        device: data.device,
+        hostConsoleName: data?.consoleName,
+        customConsoleName: consoleName,
+        safeDeviceName,
+        safePlatform,
+      });
     },
 
     async verifyConsoleSession(consoleId, { probe = false } = {}) {
@@ -412,21 +622,41 @@ export function createBindingStore({
       if (!entry || !token) {
         return { ok: false, status: 401, revoked: true, error: '该控制台尚未绑定或授权已失效' };
       }
+      const sessionPath = probe ? '/api/mobile/session?probe=1' : '/api/mobile/session';
       try {
-        const { response, data } = await fetchJsonWithTimeout(
-          fetchImpl,
-          new URL(probe ? '/api/mobile/session?probe=1' : '/api/mobile/session', entry.origin).toString(),
-          {
-            method: 'GET',
-            headers: {
-              accept: 'application/json',
-              'x-console-request': '1',
-              'x-device-token': token,
+        let response;
+        let data = {};
+        if (entry.peerId && vpnClient?.fetchForConsole) {
+          response = await vpnClient.fetchForConsole(
+            { ...entry, vpnTicket: getVpnTicket(entry.id), deviceToken: token },
+            sessionPath,
+            {
+              method: 'GET',
+              headers: {
+                accept: 'application/json',
+                'x-console-request': '1',
+                'x-device-token': token,
+              },
+              signal: AbortSignal.timeout(probe ? Math.min(timeoutMs, 2500) : timeoutMs),
             },
-          },
-          probe ? Math.min(timeoutMs, 2500) : timeoutMs,
-        );
-        if (response.status === 401) {
+          );
+          try { data = await response.json(); } catch { data = {}; }
+        } else {
+          ({ response, data } = await fetchJsonWithTimeout(
+            fetchImpl,
+            new URL(sessionPath, entry.origin).toString(),
+            {
+              method: 'GET',
+              headers: {
+                accept: 'application/json',
+                'x-console-request': '1',
+                'x-device-token': token,
+              },
+            },
+            probe ? Math.min(timeoutMs, 2500) : timeoutMs,
+          ));
+        }
+        if (response.status === 401 || (response.status === 403 && data?.code === 'DEVICE_REVOKED')) {
           return { ok: false, status: 401, revoked: true, error: '设备授权已失效，请重新绑定' };
         }
         if (!response.ok) {
@@ -479,21 +709,40 @@ export function createBindingStore({
         let response;
         let data;
         try {
-          ({ response, data } = await fetchJsonWithTimeout(
-            fetchImpl,
-            new URL('/api/mobile/revoke', entry.origin).toString(),
-            {
-              method: 'POST',
-              headers: {
-                accept: 'application/json',
-                'content-type': 'application/json',
-                'x-console-request': '1',
-                'x-device-token': token,
+          if (entry.peerId && vpnClient?.fetchForConsole) {
+            response = await vpnClient.fetchForConsole(
+              { ...entry, vpnTicket: getVpnTicket(entry.id), deviceToken: token },
+              '/api/mobile/revoke',
+              {
+                method: 'POST',
+                headers: {
+                  accept: 'application/json',
+                  'content-type': 'application/json',
+                  'x-console-request': '1',
+                  'x-device-token': token,
+                },
+                body: JSON.stringify({}),
+                signal: AbortSignal.timeout(timeoutMs),
               },
-              body: JSON.stringify({}),
-            },
-            timeoutMs,
-          ));
+            );
+            try { data = await response.json(); } catch { data = {}; }
+          } else {
+            ({ response, data } = await fetchJsonWithTimeout(
+              fetchImpl,
+              new URL('/api/mobile/revoke', entry.origin).toString(),
+              {
+                method: 'POST',
+                headers: {
+                  accept: 'application/json',
+                  'content-type': 'application/json',
+                  'x-console-request': '1',
+                  'x-device-token': token,
+                },
+                body: JSON.stringify({}),
+              },
+              timeoutMs,
+            ));
+          }
         } catch {
           throw new DesktopBindingError(
             'REVOKE_FAILED',
@@ -524,6 +773,8 @@ export function createBindingStore({
         throw error;
       }
       vault.remove(entry.id);
+      vault.remove(`${entry.id}:vpn-ticket`);
+      vpnClient?.disconnectConsolePeer?.(entry.id, 'UNBOUND');
       return { removed: true, id: entry.id, origin: entry.origin, partition };
     },
   };

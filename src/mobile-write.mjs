@@ -31,7 +31,7 @@ import { classifySessionRequest } from './session-classify.mjs';
 import { SchedulingSessionError } from './scheduling-session.mjs';
 import { SessionPluginError } from './session-plugins.mjs';
 import { DagServiceError, createDagBounded } from './dag-service.mjs';
-import { delegateOpenCard, resolveProjectFromRunCwd, CardDelegateError } from './card-delegate.mjs';
+import { delegateOpenCard, resolveDelegateProject, resolveProjectFromRunCwd, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { redactDiagText } from './dag-run.mjs';
 import { checkForUpdate } from './update-check.mjs';
@@ -341,7 +341,13 @@ async function cardDelegateRoute(req, res, url, route, ctx) {
     result = await delegateOpenCard({
       card,
       store: config.cardDelegateStore,
-      resolveProject: item => resolveProjectFromRunCwd(config.root, item),
+      root: config.root || null,
+      projectRoots: config.projectRoots,
+      rulesFile: config.rulesFile || null,
+      resolveProject: item => resolveDelegateProject(config.root || null, item, {
+        projectRoots: config.projectRoots,
+        rulesFile: config.rulesFile || null,
+      }),
       postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
       resolveCard: (id, reason) => hubRequest(config, `/v1/cards/${id}/resolve`, { method: 'POST', body: { reason } }),
     });
