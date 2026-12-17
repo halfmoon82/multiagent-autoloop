@@ -25,11 +25,11 @@ import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-h
 import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText, isHubSessionClosedOnDisk } from './hub-scheduling-session.mjs';
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
 import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
-import { ROOT_NODE } from './dag-run.mjs';
-import { createDagService, createDagFromPassphrase, parseDispatchPassphrase } from './dag-service.mjs';
+import { ALLOWED_ACTIONS, ROOT_NODE, isTerminal } from './dag-run.mjs';
+import { createDagService, createDagBounded, createDagFromPassphrase, parseDispatchPassphrase } from './dag-service.mjs';
 import { loadNativePlan, assertDesignCoverage } from './dag-plan.mjs';
 import { createPlanDigest } from './vibe-plan.mjs';
-import { assertDispatchWorkspace, assertWorkerStartWorkspace } from './dag-wiring.mjs';
+import { assertDagConsumers, assertDispatchWorkspace, assertWorkerStartWorkspace } from './dag-wiring.mjs';
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
@@ -807,7 +807,7 @@ export class SchedulingSessionManager {
     if (isRestartActive(this.runtimeRoot)) throw new SchedulingSessionError('控制台或 Hub 正在安全重启，暂不接受新任务，请稍后再试', { status: 503 });
   }
 
-  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, precreatedDag = null, onDagPrepared = null } = {}) {
+  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null } = {}) {
     workerSignal?.throwIfAborted();
     this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
@@ -898,11 +898,24 @@ export class SchedulingSessionManager {
     }
     let acpSchedulingPassphrase = null;
     if (allowPassphrase && sessionKind === 'scheduling' && !this.hubScheduling) {
-      acpSchedulingPassphrase = await this.#maybeCreateDagFromPassphrase({
-        sessionId: null,
-        project: projectId,
-        text: titleInput,
-      });
+      acpSchedulingPassphrase = precreatedDag
+        ? precreatedDag
+        : await this.#maybeCreateDagFromPassphrase({
+          sessionId: null,
+          project: projectId,
+          text: titleInput,
+          compatApprovedDesign,
+        });
+      if (typeof onDagPrepared === 'function') {
+        await onDagPrepared({
+          sessionId: null,
+          targetSessionId: null,
+          targetSessionTitle: taskTitle || '',
+          passphraseDag: acpSchedulingPassphrase,
+          runId: acpSchedulingPassphrase?.runId || null,
+          created: true,
+        });
+      }
       if (acpSchedulingPassphrase) {
         text = `${text}${passphraseContextNote(acpSchedulingPassphrase)}`;
       }
@@ -918,7 +931,7 @@ export class SchedulingSessionManager {
       }
       const startup = { fingerprint };
       this.startingHubSessions.set(sessionCwd, startup);
-      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, rawPassphraseInput: allowPassphrase ? titleInput : null, guide: base, continuedFrom, taskTitle, taskTitleLocked: inheritedTitleLocked, titleInput, startup, precreatedDag, onDagPrepared });
+      startup.promise = this.#startHubSession({ projectId, sessionCwd, text, rawPassphraseInput: allowPassphrase ? titleInput : null, guide: base, continuedFrom, taskTitle, taskTitleLocked: inheritedTitleLocked, titleInput, startup, precreatedDag, onDagPrepared, compatApprovedDesign });
       try { return await startup.promise; }
       finally { this.startingHubSessions.delete(sessionCwd); }
     }
@@ -1271,7 +1284,7 @@ export class SchedulingSessionManager {
     };
   }
 
-  async #startHubSession({ projectId, sessionCwd, text: rawText, rawPassphraseInput = rawText, guide = '', continuedFrom, taskTitle, taskTitleLocked = Boolean(continuedFrom), titleInput, startup, precreatedDag = null, onDagPrepared = null }) {
+  async #startHubSession({ projectId, sessionCwd, text: rawText, rawPassphraseInput = rawText, guide = '', continuedFrom, taskTitle, taskTitleLocked = Boolean(continuedFrom), titleInput, startup, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null }) {
     const file = this.runtimeRoot ? path.join(this.runtimeRoot, 'scheduling-delivery', `start-${createHash('sha256').update(projectId).digest('hex')}.json`) : null;
     let candidateId = randomUUID();
     if (file && existsSync(file)) {
@@ -1361,17 +1374,28 @@ export class SchedulingSessionManager {
         sessionId: id,
         project: projectId,
         text: rawPassphraseInput,
+        compatApprovedDesign,
       }) : null);
     if (passphraseDag) record.passphraseDag = passphraseDag;
     if (typeof onDagPrepared === 'function') {
-      await onDagPrepared({
-        sessionId: id,
-        targetSessionId: id,
-        targetSessionTitle: record.taskTitle || '',
-        passphraseDag,
-        runId: passphraseDag?.runId || null,
-        created: true,
-      });
+      try {
+        await onDagPrepared({
+          sessionId: id,
+          targetSessionId: id,
+          targetSessionTitle: record.taskTitle || '',
+          passphraseDag,
+          runId: passphraseDag?.runId || null,
+          created: true,
+        });
+      } catch (error) {
+        if (error?.dagPrecheckFailed) {
+          if (file) { try { unlinkSync(file); } catch { /* ignore */ } }
+          if (this.archive) {
+            await this.archive.save({ ...record, status: 'closed', endStatus: 'closed', updatedAt: this.now().toISOString() }).catch(() => {});
+          }
+        }
+        throw error;
+      }
     }
     const effectiveGuide = passphraseDag ? `${guide}${passphraseContextNote(passphraseDag)}` : guide;
     const text = await this.#hubTurnText({ id, project: projectId, messages: [], guide: effectiveGuide }, turn, rawText);
@@ -1428,7 +1452,7 @@ export class SchedulingSessionManager {
   }
 
   // §6.3 send：向同一 subject 发新事件；重复 id 幂等；失败保留输入，不回退 ACP。
-  async #sendToHub(record, raw, { interrupt, maxPrompt = 4000, passphraseInput, precreatedDag = null, onDagPrepared = null }) {
+  async #sendToHub(record, raw, { interrupt, maxPrompt = 4000, passphraseInput, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null }) {
     record.hub.pendingMessages ||= [];
     record.hub.pendingEventIds ||= [];
     record.hub.reconciledRunIds ||= [];
@@ -1529,6 +1553,7 @@ export class SchedulingSessionManager {
         sessionId: record.id,
         project: record.project,
         text: rawPassphrase,
+        compatApprovedDesign,
       }) : null);
     if (passphraseDag) record.passphraseDag = passphraseDag;
     else if (record.passphraseDag && !record.passphraseDag.ok) delete record.passphraseDag;
@@ -1614,7 +1639,7 @@ export class SchedulingSessionManager {
     return toPublicSession(record);
   }
 
-  async send(id, text, { interrupt = false, attachments = [], passphraseInput, precreatedDag = null, onDagPrepared = null } = {}) {
+  async send(id, text, { interrupt = false, attachments = [], passphraseInput, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null } = {}) {
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     if (record.hub && this.archive?.root && isHubSessionClosedOnDisk(this.archive.root, record.id)) {
@@ -1680,20 +1705,33 @@ ${manifest}`;
     if (record.hub) {
       if (record.hubSending) throw new SchedulingSessionError('上一条消息正在发送，请稍后重试', { status: 409 });
       record.hubSending = true;
-      try { return await this.#sendToHub(record, enriched, { interrupt, maxPrompt: promptLimit, passphraseInput: candidatePassphrase, precreatedDag, onDagPrepared }); }
+      try { return await this.#sendToHub(record, enriched, { interrupt, maxPrompt: promptLimit, passphraseInput: candidatePassphrase, precreatedDag, onDagPrepared, compatApprovedDesign }); }
       finally { record.hubSending = false; }
     }
     const applyNonHubPassphrase = async () => {
       if (record.workerSession || !candidatePassphrase) return null;
       const recordKind = record.kind || 'scheduling';
       if (recordKind === 'scheduling') {
-        const passphraseDag = await this.#maybeCreateDagFromPassphrase({
-          sessionId: record.id,
-          project: record.project,
-          text: candidatePassphrase,
-        });
+        const passphraseDag = precreatedDag
+          ? precreatedDag
+          : await this.#maybeCreateDagFromPassphrase({
+            sessionId: record.id,
+            project: record.project,
+            text: candidatePassphrase,
+            compatApprovedDesign,
+          });
         if (passphraseDag) record.passphraseDag = passphraseDag;
         else if (record.passphraseDag && !record.passphraseDag.ok) delete record.passphraseDag;
+        if (typeof onDagPrepared === 'function') {
+          await onDagPrepared({
+            sessionId: record.id,
+            targetSessionId: record.id,
+            targetSessionTitle: record.taskTitle || '',
+            passphraseDag,
+            runId: passphraseDag?.runId || null,
+            created: false,
+          });
+        }
         return passphraseDag;
       }
       if (parseDispatchPassphrase(candidatePassphrase).isPassphraseCandidate) {
@@ -2501,7 +2539,187 @@ ${manifest}`;
     };
   }
 
-  async #maybeCreateDagFromPassphrase({ sessionId, project, text }) {
+  async #createCompatDagFromApprovedDesign(cfg, { sessionId, project, parsed, compatApprovedDesign }) {
+    try {
+      if (Array.isArray(parsed.requestedHighRiskActions) && parsed.requestedHighRiskActions.length) {
+        return {
+          ok: false,
+          created: false,
+          status: 403,
+          code: 'HIGH_RISK_ACTION_DENIED',
+          reason: `口令建链仅授权已确认计划的常规开发与审阅动作，拒绝未批准的高风险动作（${[...new Set(parsed.requestedHighRiskActions)].join('、')}）`,
+        };
+      }
+      const workspace = assertDispatchWorkspace({
+        stage: 'pre-enqueue',
+        kind: 'dispatch',
+        project,
+        expectedProject: parsed.projectPathHint || null,
+        runtimeRoot: cfg.root || null,
+        consoleDir: cfg.consoleDir || null,
+        rulesFile: cfg.rulesFile || null,
+        projectRoots: cfg.projectRoots || null,
+      });
+      const realProject = workspace.projectRoot;
+      const { exists, raw: rawPlan, parseError } = readRawDesignPlan(realProject, parsed.planId);
+      if (!exists) {
+        return { ok: false, created: false, status: 400, code: 'WRONG_PROJECT_OR_PLAN_MISSING', reason: `当前绑定项目未找到原生计划 docs/dag-plans/${parsed.planId}.json` };
+      }
+      if (parseError || !rawPlan) {
+        return { ok: false, created: false, status: 400, code: 'PLAN_LOAD_FAILED', reason: `原生计划 ${parsed.planId}.json 不是合法 JSON` };
+      }
+      if (!isPlanStatusCompatAllowed(rawPlan, { planApproved: true })) {
+        return {
+          ok: false,
+          created: false,
+          status: 409,
+          code: 'PLAN_NOT_CONFIRMED',
+          reason: `计划 ${parsed.planId} 状态为 ${String(rawPlan.status ?? '未填写')}，不满足兼容放行条件`,
+        };
+      }
+      if (typeof rawPlan.project === 'string' && rawPlan.project.trim() && path.isAbsolute(rawPlan.project.trim())) {
+        assertDispatchWorkspace({
+          stage: 'pre-enqueue',
+          kind: 'dispatch',
+          project,
+          expectedProject: rawPlan.project.trim(),
+          runtimeRoot: cfg.root || null,
+        });
+      }
+      const loaded = runDesignPlanPrecheck(realProject, parsed.planId);
+      const actualDigest = createPlanDigest({ ...loaded, authorizationSnapshot: null });
+      const expectedDigest = compatApprovedDesign.planDigest || parsed.planDigest || null;
+      if (expectedDigest && expectedDigest !== actualDigest) {
+        const code = loaded.designBaseline ? 'DESIGN_DIGEST_MISMATCH' : 'PLAN_DIGEST_MISMATCH';
+        return { ok: false, created: false, status: 409, code, reason: `${code}：口令携带的 planDigest 与服务端已落盘计划不一致，计划已变更需重新确认` };
+      }
+      if (cfg.rulesFile && !cfg.sourceKey) {
+        let runtime = {};
+        let tiers = false;
+        if (cfg.root) {
+          try { runtime = JSON.parse(readFileSync(path.join(cfg.root, 'config.json'), 'utf8')); } catch { runtime = {}; }
+          try { tiers = JSON.parse(readFileSync(path.join(cfg.root, 'platform-models.json'), 'utf8')).enabled === true; } catch { tiers = false; }
+        }
+        try {
+          const rawRules = JSON.parse(readFileSync(cfg.rulesFile, 'utf8'));
+          const source = cfg.sourceName || runtime.source?.name
+            || (Object.keys(rawRules?.sources || {}).length === 1 ? Object.keys(rawRules.sources)[0] : null);
+          assertDagConsumers({
+            rulesFile: cfg.rulesFile,
+            rules: rawRules,
+            source,
+            project,
+            tiers,
+            controlRoot: cfg.root || null,
+            consoleDir: cfg.consoleDir || null,
+            projectRoots: cfg.projectRoots || null,
+            verifyWorkspace: true,
+          });
+        } catch (wiringError) {
+          return { ok: false, created: false, status: 409, code: 'DAG_WIRING_REQUIRED', reason: safeMessage(wiringError) };
+        }
+      }
+      if (!cfg.dagService) {
+        return { ok: false, created: false, status: 503, code: 'DAG_SERVICE_UNAVAILABLE', reason: 'DAG 服务未配置运行目录，无法建链' };
+      }
+      const allRoots = cfg.dagService.list();
+      const active = allRoots.find(run => sameDispatchProject(run.project, project) && !isTerminal(run.status));
+      if (active) {
+        if (active.planId === loaded.planId && active.planDigest === actualDigest) {
+          const fullActive = cfg.dagService.get(active.runId).run;
+          if (fullActive.publish?.cancelRequested) {
+            return { ok: false, created: false, status: 409, code: 'CONFLICT', reason: `计划 ${loaded.planId} 的上一轮 run ${active.runId} 正在取消收尾中，请等取消完成后再重新建链` };
+          }
+          return {
+            ok: true,
+            created: false,
+            status: 200,
+            reused: true,
+            creating: false,
+            planId: loaded.planId,
+            planDigest: actualDigest,
+            runId: fullActive.runId,
+            creation: null,
+          };
+        }
+        if (active.planId === loaded.planId) {
+          return { ok: false, created: false, status: 409, code: 'PLAN_DIGEST_MISMATCH', reason: `计划 ${loaded.planId} 的 planDigest 已变更（当前活跃 run ${active.runId}），请重新确认范围` };
+        }
+        return { ok: false, created: false, status: 409, code: 'CONFLICT', reason: `项目 ${project} 已存在活跃 DAG ${active.runId}（planId=${active.planId}），每项目最多一个活跃 DAG` };
+      }
+      const inflight = cfg.dagService.creationOf?.(project)
+        || cfg.dagService.creationOf?.(realProject)
+        || cfg.dagService.creations?.().find(job => !job.finishedAt && sameDispatchProject(job.project, project))
+        || null;
+      const inflightActive = Boolean(inflight && !inflight.finishedAt);
+      if (!inflightActive) {
+        const latestSamePlan = allRoots
+          .filter(run => sameDispatchProject(run.project, project) && run.planId === loaded.planId)
+          .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0] || null;
+        if (latestSamePlan && latestSamePlan.status === 'done' && latestSamePlan.planDigest === actualDigest) {
+          const fullDone = cfg.dagService.get(latestSamePlan.runId).run;
+          return {
+            ok: true,
+            created: false,
+            status: 200,
+            reused: true,
+            creating: false,
+            planId: loaded.planId,
+            planDigest: actualDigest,
+            runId: fullDone.runId,
+            creation: null,
+          };
+        }
+      }
+      const authorizationBasis = {
+        mode: 'design-dispatch-compat',
+        designSessionId: compatApprovedDesign.designSessionId || null,
+        sessionKind: 'scheduling',
+        sessionId: sessionId || null,
+        project: String(project).trim(),
+        projectRoot: realProject,
+        planId: loaded.planId,
+        planDigest: actualDigest,
+        designDigest: loaded.designBaseline?.designDigest || null,
+        confirmedOn: rawPlan.confirmed_on || null,
+        decisionRef: rawPlan.decisionRef || null,
+        epic: rawPlan.github?.epic || null,
+        authorizedAt: this.now().toISOString(),
+      };
+      const out = await createDagBounded(cfg, {
+        planId: loaded.planId,
+        planDigest: actualDigest,
+        remoteUrl: '',
+        confirm: true,
+        confirmedActionIds: [...ALLOWED_ACTIONS],
+        selectedOptionalActions: [],
+        authorizationBasis,
+      }, project);
+      const reused = Boolean(out.body?.reused);
+      const creating = out.status === 202 || Boolean(out.body?.creating);
+      return {
+        ok: true,
+        created: !reused,
+        status: out.status,
+        reused,
+        creating,
+        planId: loaded.planId,
+        planDigest: actualDigest,
+        runId: out.body?.runId || out.body?.creation?.runId || null,
+        creation: out.body?.creation || null,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        created: false,
+        status: error?.status || 409,
+        code: error?.code || 'PASSPHRASE_PRECHECK_FAILED',
+        reason: safeMessage(error),
+      };
+    }
+  }
+
+  async #maybeCreateDagFromPassphrase({ sessionId, project, text, compatApprovedDesign = null }) {
     if (!text || isCloseoutNudge(text)) return null;
     const parsed = parseDispatchPassphrase(text);
     if (!parsed.isPassphraseCandidate) return null;
@@ -2534,6 +2752,18 @@ ${manifest}`;
         creation: outcome.body?.creation || null,
       };
     } catch (error) {
+      if (error?.code === 'PLAN_NOT_CONFIRMED'
+        && compatApprovedDesign?.planApproved === true
+        && parsed.ok
+        && compatApprovedDesign.planId === parsed.planId
+        && (!compatApprovedDesign.planDigest || !parsed.planDigest || compatApprovedDesign.planDigest === parsed.planDigest)) {
+        return await this.#createCompatDagFromApprovedDesign(cfg, {
+          sessionId,
+          project,
+          parsed,
+          compatApprovedDesign,
+        });
+      }
       return {
         ok: false,
         created: false,
@@ -3492,12 +3722,13 @@ export function resolveDesignSessionPlan(session, { planId = null } = {}) {
     availablePlanIds,
     planTitle: loaded.plan?.title || planTitle,
     planDigest,
+    statusCompat: rawPlan.status !== 'confirmed',
     planPath: `docs/dag-plans/${resolvedId}.json`,
     passphrase: buildDispatchPassphrase({ planId: resolvedId, planDigest }),
   };
 }
 
-function findActiveRunForPlan({ sessions = null, dagService = null, project, planId } = {}) {
+function findActiveRunForPlan({ sessions = null, dagService = null, project, planId, planDigest = null } = {}) {
   if (!project || !planId) return null;
   const service = dagService || sessions?.dagService || sessions?.hubScheduling?.hubConfig?.dagService || null;
   if (!service || typeof service.list !== 'function') return null;
@@ -3507,6 +3738,7 @@ function findActiveRunForPlan({ sessions = null, dagService = null, project, pla
     return allRoots.find(run => run
       && run.runId
       && run.planId === planId
+      && (!planDigest || !run.planDigest || run.planDigest === planDigest)
       && sameDispatchProject(run.project, project)
       && !DAG_TERMINAL_STATUSES.has(String(run.status || '').toLowerCase())) || null;
   } catch {
@@ -3637,7 +3869,7 @@ export function evaluateDesignDispatchReadiness(session, { store = null, planId 
     };
   }
   const existing = store?.get(project, plan.planId, plan.planDigest) || null;
-  const activeRun = existing?.runId ? null : findActiveRunForPlan({ dagService, project, planId: plan.planId });
+  const activeRun = existing?.runId ? null : findActiveRunForPlan({ dagService, project, planId: plan.planId, planDigest: plan.planDigest });
   const existingRunId = existing?.runId || activeRun?.runId || null;
   if (existing && existing.deliveryStatus === 'pending') {
     return {
@@ -3704,11 +3936,24 @@ export function evaluateDesignDispatchReadiness(session, { store = null, planId 
 }
 
 function isClosedTargetError(error) {
+  if (error?.dagPrecheckFailed) return false;
   const status = Number(error?.status || 0);
   const msg = String(error?.message || '');
   if (status === 404) return true;
   if (status === 409 && /已关闭|不存在|closed/i.test(msg)) return true;
   return /会话已关闭|会话不存在/.test(msg);
+}
+
+function createPassphraseRejectionError(passphraseDag) {
+  const status = Number(passphraseDag?.status);
+  const code = passphraseDag?.code || 'PASSPHRASE_PRECHECK_FAILED';
+  const reason = passphraseDag?.reason || '口令预检未通过';
+  const err = new SchedulingSessionError(`派发建链失败（${code}）：${reason}`, {
+    status: status >= 400 && status < 600 ? status : 409,
+  });
+  err.dagPrecheckFailed = true;
+  err.passphraseDag = passphraseDag;
+  return err;
 }
 
 export async function dispatchDesignPlan({ sessions, sessionId, store, designConfirm = null, planId = null, source = 'web', dagService = null, now = () => new Date() }) {
@@ -3784,13 +4029,16 @@ export async function dispatchDesignPlan({ sessions, sessionId, store, designCon
         && !isCandidateSessionClosed(item, { sessions, store: activeStore, archivedById }))
       .sort((a, b) => Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0));
 
-    const activeRun = existing?.runId ? null : findActiveRunForPlan({ sessions, dagService, project, planId: plan.planId });
+    const activeRun = existing?.runId ? null : findActiveRunForPlan({ sessions, dagService, project, planId: plan.planId, planDigest: plan.planDigest });
     let knownRunId = existing?.runId || activeRun?.runId || null;
     let knownTargetId = existing?.targetSessionId || null;
     let knownTargetTitle = existing?.targetSessionTitle || '';
     const specDigest = session.specDigest || existing?.specDigest || plan.planDigest;
     const precreatedDag = knownRunId
       ? { ok: true, created: false, reused: true, creating: false, planId: plan.planId, planDigest: plan.planDigest, runId: knownRunId }
+      : null;
+    const compatApprovedDesign = plan.statusCompat
+      ? { planApproved: true, designSessionId: session.id, planId: plan.planId, planDigest: plan.planDigest }
       : null;
 
     const persistPending = ({ runId = knownRunId, targetSessionId = knownTargetId, targetSessionTitle = knownTargetTitle, targetCreated = false, deliveryError = null } = {}) => {
@@ -3822,6 +4070,9 @@ export async function dispatchDesignPlan({ sessions, sessionId, store, designCon
     };
 
     const onDagPrepared = ({ sessionId: preparedSessionId, targetSessionId: preparedTargetId, targetSessionTitle: preparedTitle, runId: preparedRunId, passphraseDag, created: preparedCreated }) => {
+      if (passphraseDag && passphraseDag.ok === false) {
+        throw createPassphraseRejectionError(passphraseDag);
+      }
       const rid = preparedRunId || passphraseDag?.runId || null;
       const tid = preparedTargetId || preparedSessionId || null;
       if (tid) knownTargetId = tid;
@@ -3873,12 +4124,14 @@ export async function dispatchDesignPlan({ sessions, sessionId, store, designCon
           project,
           prompt: plan.passphrase,
           ...(precreatedDag ? { precreatedDag } : {}),
+          ...(compatApprovedDesign ? { compatApprovedDesign } : {}),
           onDagPrepared,
         });
         created = true;
         return started;
       } catch (startError) {
-        const fallbackRunId = startError?.runId || startError?.passphraseDag?.runId || knownRunId || findActiveRunForPlan({ sessions, dagService, project, planId: plan.planId })?.runId || null;
+        if (startError?.dagPrecheckFailed) throw startError;
+        const fallbackRunId = startError?.runId || startError?.passphraseDag?.runId || knownRunId || findActiveRunForPlan({ sessions, dagService, project, planId: plan.planId, planDigest: plan.planDigest })?.runId || null;
         if (fallbackRunId) {
           const pendingRecord = persistPending({
             runId: fallbackRunId,
@@ -3903,6 +4156,7 @@ export async function dispatchDesignPlan({ sessions, sessionId, store, designCon
       try {
         const delivered = await sessions.send(target.id, plan.passphrase, {
           ...(precreatedDag ? { precreatedDag } : {}),
+          ...(compatApprovedDesign ? { compatApprovedDesign } : {}),
           onDagPrepared,
         });
         target = delivered?.id ? delivered : target;
@@ -3910,7 +4164,7 @@ export async function dispatchDesignPlan({ sessions, sessionId, store, designCon
         if (isClosedTargetError(sendError)) {
           target = await createSchedulingSession(true);
         } else {
-          const fallbackRunId = sendError?.runId || sendError?.passphraseDag?.runId || knownRunId || findActiveRunForPlan({ sessions, dagService, project, planId: plan.planId })?.runId || null;
+          const fallbackRunId = sendError?.runId || sendError?.passphraseDag?.runId || knownRunId || findActiveRunForPlan({ sessions, dagService, project, planId: plan.planId, planDigest: plan.planDigest })?.runId || null;
           if (fallbackRunId) {
             const pendingRecord = persistPending({
               runId: fallbackRunId,
@@ -3955,7 +4209,11 @@ export async function dispatchDesignPlan({ sessions, sessionId, store, designCon
       };
     }
 
-    const resolvedRunId = target?.passphraseDag?.runId || knownRunId || findActiveRunForPlan({ sessions, dagService, project, planId: plan.planId })?.runId || null;
+    if (target?.passphraseDag && target.passphraseDag.ok === false) {
+      throw createPassphraseRejectionError(target.passphraseDag);
+    }
+
+    const resolvedRunId = target?.passphraseDag?.runId || knownRunId || findActiveRunForPlan({ sessions, dagService, project, planId: plan.planId, planDigest: plan.planDigest })?.runId || null;
     const targetTitle = String(target?.title || '').trim() || `${path.basename(project)} 调度`;
     const nowIso = now().toISOString();
     const record = {

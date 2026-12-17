@@ -1013,3 +1013,243 @@ test('#1147: pending delivery falls back to new scheduling session if original t
   assert.equal(runStore.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 1);
   assert.equal(postedTurns.at(-1).sessionId, second.targetSessionId);
 });
+
+test('#1146 rework: dispatching approved unmarked plan creates real DAG run; manual passphrase on unmarked plan still rejected', async t => {
+  const root = realpathSync.native(mkdtempSync(path.resolve('.design-dispatch-1146-real-dag-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const repo = path.join(root, 'demo-project');
+  initGitRepo(repo);
+  const planId = '2026-12-17-unmarked-dispatch';
+  mkdirSync(path.join(repo, 'docs', 'dag-plans'), { recursive: true });
+  writeFileSync(path.join(repo, 'docs', 'dag-plans', `${planId}.json`), JSON.stringify({
+    plan_id: planId,
+    title: '未写 status 字段但已放行的真实派发计划',
+    nodes: [
+      {
+        id: 'backend-node',
+        title: '后端改动',
+        depends_on: [],
+        contract: {
+          input: '需求输入',
+          output: '完成实现',
+          error_behavior: '失败报错',
+          acceptance_example: 'npm test 通过',
+          files: ['src/demo.mjs'],
+        },
+      },
+    ],
+  }, null, 2));
+
+  const rulesFile = writeDagRulesForDispatch(root, repo, { consoleDir: root });
+  const runStore = createRunStore({ directory: path.join(root, 'dag-runs') });
+  const rawDagService = createDagService({ root, store: runStore });
+
+  let dagCreateCalls = 0;
+  const dagService = {
+    ...rawDagService,
+    async create(...args) {
+      dagCreateCalls += 1;
+      return rawDagService.create(...args);
+    },
+  };
+
+  const postedTurns = [];
+  const hubAdapter = {
+    hubConfig: { root, rulesFile, sourceKey: 'src-secret', sourceName: 'local', projectRoots: [root], consoleDir: root, dagService },
+    async postTurn(turn) {
+      postedTurns.push(turn);
+      return { event: 400 + postedTurns.length, duplicate: false, routed: ['调度会话执行'], paused: [] };
+    },
+    async readStatus({ eventId }) {
+      return { event: eventId, routed: ['调度会话执行'], paused: [], runs: [{ run: 800 + eventId, rule: '调度会话执行', state: 'claimed', attempts: 1, error: null }] };
+    },
+    async readState() {
+      return { runs: [], cards: [], lines: [] };
+    },
+    async cancelRun() {},
+  };
+
+  const fakeDesign = fakeAcp({ permissions: [] });
+  const manager = new SchedulingSessionManager({
+    cwd: root,
+    archiveRoot: root,
+    hubScheduling: hubAdapter,
+    dagService,
+    rulesFile,
+    projectRoots: [root],
+    consoleDir: root,
+    adapterPath: '/fixed/acp.js',
+    spawnFn: () => fakeDesign.child,
+  });
+  t.after(() => manager.dispose());
+
+  // 1) 未经放行设计会话、在普通调度会话手输口令仍必须因 PLAN_NOT_CONFIRMED 拒建链
+  const manualSched = await manager.start({
+    kind: 'scheduling',
+    project: repo,
+    prompt: `按已确认计划 docs/dag-plans/${planId}.json 建链派发。`,
+  });
+  assert.equal(manualSched.passphraseDag?.ok, false);
+  assert.equal(manualSched.passphraseDag?.code, 'PLAN_NOT_CONFIRMED');
+  assert.equal(dagCreateCalls, 0);
+  assert.equal(runStore.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 0);
+
+  // 2) 已放行设计会话点击派发：真实建链、runId 非空、写入 delivered 且不发预检失败提示
+  const designSess = await manager.start({ kind: 'design', project: repo, prompt: '设计未标状态计划' });
+  await manager.approvePlan(designSess.id);
+  manager.sessions.get(designSess.id).artifacts = [{ path: `docs/dag-plans/${planId}.json`, at: '2026-12-17T10:00:00Z' }];
+
+  const dispatchStore = createDesignDispatchStore({ root });
+  const beforeTurns = postedTurns.length;
+  const result = await dispatchDesignPlan({
+    sessions: manager,
+    sessionId: designSess.id,
+    store: dispatchStore,
+    planId,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.dispatched, true);
+  assert.equal(result.deliveryStatus, 'delivered');
+  assert.equal(result.deliveryPending, false);
+  assert.ok(result.runId, '兼容计划实际派发必须产出真实 runId，绝不能是 null');
+  assert.equal(result.existingRunId, result.runId);
+  assert.equal(dagCreateCalls, 1, '兼容计划必须真实调用 dagService.create 建链');
+  const rootRuns = runStore.listRuns().filter(r => r.nodeId === ROOT_NODE);
+  assert.equal(rootRuns.length, 1);
+  assert.equal(rootRuns[0].runId, result.runId);
+  assert.equal(rootRuns[0].planId, planId);
+
+  const dispatchTurn = postedTurns[beforeTurns];
+  assert.ok(dispatchTurn, '应向目标调度会话投递启动通知');
+  const ctxMatch = dispatchTurn.text.match(/本轮完整资料（[^）]+）：([^\n；]+\.md)/);
+  assert.ok(ctxMatch, '启动通知应附带本轮资料文件路径');
+  const ctxText = readFileSync(ctxMatch[1], 'utf8');
+  assert.doesNotMatch(ctxText, /口令预检未自动建链/, '已成功建链不应注入预检失败上下文');
+  assert.match(ctxText, /口令预检已自动建链/, '本轮资料应包含已自动建链提示');
+  assert.match(ctxText, new RegExp(result.runId), '本轮资料应包含真实 runId');
+
+  const persisted = JSON.parse(readFileSync(path.join(root, 'design-dispatches.json'), 'utf8'));
+  const entries = Object.values(persisted.byKey || {});
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].deliveryStatus, 'delivered');
+  assert.equal(entries[0].runId, result.runId);
+
+  // 3) 再次派发走幂等，不重复建链也不重复发消息
+  const dup = await dispatchDesignPlan({
+    sessions: manager,
+    sessionId: designSess.id,
+    store: dispatchStore,
+    planId,
+  });
+  assert.equal(dup.idempotent, true);
+  assert.equal(dup.runId, result.runId);
+  assert.equal(dagCreateCalls, 1);
+  assert.equal(postedTurns.length, beforeTurns + 1);
+});
+
+test('#1146 rework: passphraseDag.ok === false rejects dispatch without persisting delivered, allowing retry once blocker is cleared', async t => {
+  const root = realpathSync.native(mkdtempSync(path.resolve('.design-dispatch-reject-fail-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const repo = path.join(root, 'demo-project');
+  initGitRepo(repo);
+  const planId = '2026-12-17-precheck-reject';
+  writePlan(repo, planId, { status: 'confirmed', title: '预检失败不得落 delivered 验证' });
+
+  // 故意先写缺 DAG 消费者规则的 rules.json，触发 DAG_WIRING_REQUIRED（passphraseDag.ok === false）
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: { codex: { name: 'Codex', use: 'codex' } },
+    rules: [],
+  }));
+
+  const runStore = createRunStore({ directory: path.join(root, 'dag-runs') });
+  const dagService = createDagService({ root, store: runStore });
+
+  const postedTurns = [];
+  const hubAdapter = {
+    hubConfig: { root, rulesFile, sourceKey: 'src-secret', sourceName: 'local', projectRoots: [root], consoleDir: root, dagService },
+    async postTurn(turn) {
+      postedTurns.push(turn);
+      return { event: 500 + postedTurns.length, duplicate: false, routed: ['调度会话执行'], paused: [] };
+    },
+    async readStatus({ eventId }) {
+      return { event: eventId, routed: ['调度会话执行'], paused: [], runs: [{ run: 900 + eventId, rule: '调度会话执行', state: 'claimed', attempts: 1, error: null }] };
+    },
+    async readState() {
+      return { runs: [], cards: [], lines: [] };
+    },
+    async cancelRun() {},
+  };
+
+  const fakeDesign = fakeAcp({ permissions: [] });
+  const manager = new SchedulingSessionManager({
+    cwd: root,
+    archiveRoot: root,
+    hubScheduling: hubAdapter,
+    dagService,
+    rulesFile,
+    projectRoots: [root],
+    consoleDir: root,
+    adapterPath: '/fixed/acp.js',
+    spawnFn: () => fakeDesign.child,
+  });
+  t.after(() => manager.dispose());
+
+  const sched = await manager.start({ kind: 'scheduling', project: repo, prompt: '已有调度会话' });
+  const designSess = await manager.start({ kind: 'design', project: repo, prompt: '设计预检失败场景' });
+  await manager.approvePlan(designSess.id);
+  manager.sessions.get(designSess.id).artifacts = [{ path: `docs/dag-plans/${planId}.json`, at: '2026-12-17T10:00:00Z' }];
+
+  const dispatchStore = createDesignDispatchStore({ root });
+  const beforeTurns = postedTurns.length;
+
+  // 1) 建链预检失败（DAG_WIRING_REQUIRED）：必须明确拒绝，绝不写入 delivered，也不向调度会话发误导消息
+  await assert.rejects(
+    () => dispatchDesignPlan({ sessions: manager, sessionId: designSess.id, store: dispatchStore, planId }),
+    err => {
+      assert.equal(err.status, 409);
+      assert.match(err.message, /DAG_WIRING_REQUIRED|派发建链失败/);
+      return true;
+    },
+  );
+  assert.equal(postedTurns.length, beforeTurns, '建链预检被拒时不得向调度会话投递启动通知');
+  assert.equal(existsSync(path.join(root, 'design-dispatches.json')), false, '建链失败不得写入 design-dispatches.json');
+
+  const readinessAfterFail = evaluateDesignDispatchReadiness(manager.sessions.get(designSess.id), { store: dispatchStore, planId });
+  assert.equal(readinessAfterFail.ready, true, '预检失败未落 delivered，修复阻塞后必须仍可再次点击派发');
+  assert.equal(readinessAfterFail.dispatched, false);
+
+  // 2) 补齐 DAG 消费者规则后重试：同一计划可重新派发并真实建链
+  writeDagRulesForDispatch(root, repo, { consoleDir: root });
+  const retried = await dispatchDesignPlan({ sessions: manager, sessionId: designSess.id, store: dispatchStore, planId });
+  assert.equal(retried.ok, true);
+  assert.equal(retried.dispatched, true);
+  assert.equal(retried.targetSessionId, sched.id);
+  assert.ok(retried.runId, '修复阻塞后重试必须建出真实 runId');
+  assert.equal(runStore.listRuns().filter(r => r.nodeId === ROOT_NODE).length, 1);
+  assert.equal(postedTurns.length, beforeTurns + 1);
+
+  // 3) 无在途调度会话（走 #startHubSession 路径）且预检失败（如项目已有另一条活跃 DAG → CONFLICT）：
+  // 同样必须拒绝且不发 Hub 消息、不落 delivered、不留 active 幽灵会话
+  await manager.close(sched.id);
+  const planId2 = '2026-12-17-precheck-conflict';
+  writePlan(repo, planId2, { status: 'confirmed', title: '冲突计划不得落 delivered' });
+  manager.sessions.get(designSess.id).artifacts = [{ path: `docs/dag-plans/${planId2}.json`, at: '2026-12-17T11:00:00Z' }];
+  const turnsBeforeConflict = postedTurns.length;
+  await assert.rejects(
+    () => dispatchDesignPlan({ sessions: manager, sessionId: designSess.id, store: dispatchStore, planId: planId2 }),
+    err => {
+      assert.equal(err.status, 409);
+      assert.match(err.message, /CONFLICT|派发建链失败/);
+      return true;
+    },
+  );
+  assert.equal(postedTurns.length, turnsBeforeConflict, '新建调度会话路径预检被拒时不得发 Hub 消息');
+  const conflictReadiness = evaluateDesignDispatchReadiness(manager.sessions.get(designSess.id), { store: dispatchStore, planId: planId2 });
+  assert.equal(conflictReadiness.ready, true, 'CONFLICT 拒绝后未落 delivered，仍可稍后重试');
+  assert.equal(conflictReadiness.dispatched, false);
+});
