@@ -158,7 +158,7 @@ function tokenize(command, onWriteRedirect = () => {}) {
           if (/\s/.test(c) || ';&|(){}'.includes(c)) break;
           j += 1;
         }
-        if (ch === '>') onWriteRedirect(command.slice(start, j));
+        if (ch === '>') onWriteRedirect(command.slice(start, j), segments.length);
       }
       i = j - 1;
       continue;
@@ -236,28 +236,74 @@ export function isReadOnlyInspectionCommand(command) {
 
 // Shell output files are not represented by ACP edit locations. Resolve literal targets
 // with the same realpath boundary; expansions or changed shell scopes require a card.
+// 2026-12-17：`cd` 后带重定向前一律出卡，曾让后台 worker（不能问人）被整轮拒绝——
+// 实测 `cd X && cmd 2>/dev/null`、`cd X && python y.py > log` 都因此死掉。现改为按段顺序跟踪
+// 字面量 cd：能静态确定的目录就按 realpath 判工作区边界，判不了（变量/通配/pushd/popd/cd 无参）
+// 才维持出卡。放行面不扩大：任何一次重定向仍必须落在项目工作区内（/dev/null 除外）。
+const CD_LITERAL_META = /[$`~*?\[\]{}]/;
+function literalCdDir(words) {
+  return words.length === 2 && words[1].text !== '' && !words[1].text.startsWith('-') && !CD_LITERAL_META.test(words[1].text)
+    ? words[1].text : null;
+}
+function commandWords(tokens) {
+  let i = 0;
+  while (i < tokens.length && !tokens[i].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i].text)) i += 1;
+  return tokens.slice(i);
+}
 function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChanged = false) {
   if (depth > 4) return ask('命令写入范围无法确定，需要主人确认');
   const targets = [];
-  const segments = tokenize(command, target => targets.push(target));
-  const heads = segments.map(segmentHead).filter(Boolean);
-  const changed = directoryChanged || heads.some(head => ['cd', 'pushd', 'popd'].includes(head.name));
-  if (targets.length && changed) return ask('命令内切换目录后的写入范围需要主人确认');
-  for (const raw of targets) {
+  const segments = tokenize(command, (raw, index) => targets.push({ raw, segment: index }));
+  const initial = path.resolve(cwd || workspace || '.');
+  let current = initial;
+  let dynamic = Boolean(directoryChanged);
+  const checkTarget = (raw, dir) => {
     const parsed = tokenize(raw);
     const target = parsed[0]?.[0]?.text;
     if (!target || parsed.length !== 1 || parsed[0].length !== 1 || /[$`~*?\[\]{}]/.test(raw)) return ask('命令重定向写入范围无法确定，需要主人确认');
-    if (target !== '/dev/null' && !isWithin(workspace, path.resolve(cwd || workspace || '.', target))) return ask('命令重定向写入越出项目工作区，需要主人确认');
-  }
-  for (const head of heads) {
-    if (SHELLS.has(head.name)) {
-      const flag = head.args.findIndex(arg => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
-      if (flag >= 0 && head.args[flag + 1]) {
-        const verdict = commandWriteBoundary(head.args[flag + 1], workspace, cwd, depth + 1, changed);
+    if (target !== '/dev/null' && !isWithin(workspace, path.resolve(dir, target))) return ask('命令重定向写入越出项目工作区，需要主人确认');
+    return null;
+  };
+  for (let index = 0; index < segments.length; index += 1) {
+    const tokens = segments[index];
+    const head = segmentHead(tokens);
+    const words = commandWords(tokens);
+    const cd = words.length > 0 && path.basename(words[0].text) === 'cd' ? literalCdDir(words) : null;
+    const before = current;
+    if (words.length > 0 && path.basename(words[0].text) === 'cd') {
+      if (cd !== null) {
+        current = path.resolve(before, cd);
+        if (path.isAbsolute(cd)) dynamic = false; // 绝对路径 cd 之后目录重新确定
+      } else dynamic = true;
+    } else if (head && (head.name === 'pushd' || head.name === 'popd')) dynamic = true;
+    const dir = words.length > 0 && path.basename(words[0].text) === 'cd' ? before : current;
+    const written = targets.filter(item => item.segment === index);
+    if (written.length) {
+      if (dynamic) return ask('命令内切换目录后的写入范围需要主人确认');
+      for (const item of written) {
+        const verdict = checkTarget(item.raw, dir);
         if (verdict) return verdict;
       }
-    } else if (head.name === 'eval') {
-      const verdict = commandWriteBoundary(head.args.join(' '), workspace, cwd, depth + 1, changed);
+    }
+    if (head && SHELLS.has(head.name)) {
+      const flag = head.args.findIndex(arg => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
+      if (flag >= 0 && head.args[flag + 1]) {
+        // 目录不确定时，内层写入以未知目录为基准，不能按外层 cwd 放行，故把状态带进递归。
+        const verdict = commandWriteBoundary(head.args[flag + 1], workspace, dir, depth + 1, dynamic);
+        if (verdict) return verdict;
+      }
+    } else if (head && head.name === 'eval') {
+      const verdict = commandWriteBoundary(head.args.join(' '), workspace, dir, depth + 1, dynamic);
+      if (verdict) return verdict;
+    }
+  }
+  // 重定向落在最后一个命令词之后（`cd X && > log`、`( … ) > build.log`、`echo $(pwd) > f`）时，
+  // 它记下的段号等于当时已收集的段数，循环匹配不到；这些目标必须补判，否则会静默放过工作区外写入。
+  for (const item of targets.filter(item => item.segment >= segments.length)) {
+    if (dynamic) return ask('命令内切换目录后的写入范围需要主人确认');
+    // 子壳里的 cd 不影响外层目录，两条基准都要落在工作区内才算确定在范围内。
+    for (const dir of new Set([initial, current])) {
+      const verdict = checkTarget(item.raw, dir);
       if (verdict) return verdict;
     }
   }
