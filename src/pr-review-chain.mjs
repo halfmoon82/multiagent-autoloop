@@ -164,8 +164,12 @@ export function buildReviewRequest({ repo, pr, branch, headSha = '', session = n
  * MERGED: #<n> | VERDICT: CHANGES | VERDICT: CLEAN <sha> | VERDICT: APPROVE-PENDING-CONFIRM
  * REWORK-DONE: <n> | REWORK-BLOCKED: <原因> | SKIPPED: <原因> | BLOCKED: <原因> | NEED-DESIGN-CONFIRM
  */
-export function parseReviewVerdict(summary) {
-  const line = String(summary ?? '').trim().split('\n')[0].trim();
+// 结论行必须独立成行：模型常先在前面写一两句过程（2026-12-17 实证 run 60711 第三行才是 VERDICT: CHANGES），
+// 只认第一行会把真结论当 unknown 丢掉、返工与合并都不触发。允许结论行落在开头几行，但必须整行以判定词开头，
+// 避免正文里顺口提到的「VERDICT: CLEAN」被误判。
+const VERDICT_SCAN_LINES = 10;
+
+function verdictOfLine(line) {
   let m;
   if ((m = /^MERGED:\s*#?(\d+)/.exec(line))) return { kind: 'merged', pr: Number(m[1]), line };
   if (/^VERDICT:\s*CHANGES\b/.test(line)) return { kind: 'changes', line };
@@ -177,7 +181,19 @@ export function parseReviewVerdict(summary) {
     return { kind: 'rework-done', count: cnt ? Number(cnt[1]) : null, line };
   }
   if (/^(REWORK-BLOCKED|BLOCKED):/.test(line)) return { kind: 'blocked', line };
-  return { kind: 'unknown', line };
+  return null;
+}
+
+export function parseReviewVerdict(summary) {
+  const lines = String(summary ?? '').trim().split('\n').map(part => part.trim());
+  const first = lines[0] ?? '';
+  const direct = verdictOfLine(first);
+  if (direct) return direct;
+  for (const line of lines.slice(1, VERDICT_SCAN_LINES)) {
+    const found = line && verdictOfLine(line);
+    if (found) return found;
+  }
+  return { kind: 'unknown', line: first };
 }
 
 /**
