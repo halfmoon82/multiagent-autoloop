@@ -124,8 +124,12 @@ export function mount(ctx) {
     attrs: { type: 'button', 'data-action': 'open-project-manage', 'aria-label': '管理项目' },
   });
   const status = node('span', { className: 'pf-status', attrs: { 'aria-live': 'polite', hidden: '' } });
-  const bar = node('div', { className: 'project-filter-bar' }, [label, select, clear, manageBtn]);
+  const bar = node('div', { className: 'project-filter-bar' }, [label, select, clear]);
   root.replaceChildren(bar, status);
+  // 全局唯一入口：管理项目挂在头部 grid 第二行，宽度与「选项目 + 设置」两列合计一致。
+  const headerMeta = root.closest('.header-meta');
+  manageBtn.classList.add('project-manage-global');
+  if (headerMeta) headerMeta.append(manageBtn); else bar.append(manageBtn);
 
   // 远程项目管理 bottom sheet（挂在 body，不改变 #project-filter-root 的 bar + status 结构）
   document.querySelectorAll('.project-manage-mask, .project-manage-sheet').forEach(el => el.remove());
