@@ -66,3 +66,21 @@ test('旧闭环事件先读取最新 PR 文件和路由再派发，仓库不符�
   await assert.rejects(routePrEvents({ ...opts, repoOf: async () => 'other/repo' }), /不匹配/);
   assert.equal(posted.length, 2);
 });
+
+test('头提交已变化的旧事件跳过而不拖垮整轮，同轮里的新提交事件照常分档', async () => {
+  const config = buildRules(structuredClone(raw), cfg, {}), posted = [];
+  const execute = async (_gh, args) => args[0] === 'api'
+    ? { stdout: JSON.stringify([[{ filename: 'src/a.mjs' }]]) }
+    : { stdout: JSON.stringify({ state: 'OPEN', headRefOid: 'new', changedFiles: 1 }) };
+  const opts = { project: '/control', rules: config.rules, repoOf: async () => 'a/b', execute, postEvent: async (event) => { posted.push(event); return { routed: ['PR独立审阅·pr-tier-standard'] }; } };
+  const stale = { id: 'old-2', type: 'chain.pr.review', subject: 'pr-6', detail: JSON.stringify({ pr: 6, repo: 'a/b', headSha: 'old' }) };
+  const fresh = { id: 'new-2', type: 'chain.pr.review', subject: 'pr-6', detail: JSON.stringify({ pr: 6, repo: 'a/b', headSha: 'new' }) };
+  const only = await routePrEvents({ ...opts, events: [stale] });
+  assert.deepEqual(only, { dispatched: 0, stale: [6] }, '全是旧提交时不判失败，交给巡检按新提交重投');
+  assert.equal(posted.length, 0);
+  const both = await routePrEvents({ ...opts, events: [stale, fresh] });
+  assert.deepEqual(both, { dispatched: 1, stale: [6] });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'chain.pr.review.standard');
+  await assert.rejects(routePrEvents({ ...opts, events: [{ id: 'x', type: 'other.type', subject: 'pr-6' }] }), /没有可分档/, '没有旧提交原因的纯空轮仍算失败');
+});
